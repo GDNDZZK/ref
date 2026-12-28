@@ -1,276 +1,1621 @@
-# Checks every push and pull request: formatting, clippy and Rust tests on Linux, macOS and Windows,
-# the web frontend checks and the GUI build and tests.
-name: CI
-
+# One diagnostic push only. D selects this workflow; all jobs check out G instead.
+name: RC12 M4 green diagnostics
 on:
   push:
-    branches: ["**", "!release-meta"]
-  pull_request:
-
-# A newer push to the same branch cancels the older run.
-concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
-
+    branches: [validation/rc12-m4-green]
 permissions:
   contents: read
-
 env:
-  CARGO_TERM_COLOR: always
-  MACOSX_DEPLOYMENT_TARGET: "15.0"
+  SOURCE: &source '9793322503c6224dcb376a50e81e34a183b25904'
+  CARGO_TERM_COLOR: never
+defaults:
+  run:
+    shell: bash
 
 jobs:
-  lint:
-    name: fmt + clippy
+  clippy:
+    if: &diagnostic >-
+      github.repository == 'GDNDZZK/ref' && github.event_name == 'push' &&
+      github.ref_type == 'branch' && github.ref == 'refs/heads/validation/rc12-m4-green' &&
+      github.event.created == true && github.event.deleted == false && github.run_attempt == '1'
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/web-build
-      - uses: dtolnay/rust-toolchain@stable
+      - &checkout-source
+        uses: actions/checkout@v7
         with:
-          components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo fmt --all --check
-      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-
-  test:
-    name: test (${{ matrix.os }})
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-24.04, macos-26, windows-2025]
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/web-build
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      # --no-fail-fast: run every crate's tests and report all failures at once.
-      - name: Test
-        shell: bash
-        run: |
-          set -o pipefail
-          cargo test --workspace --locked --no-fail-fast 2>&1 | tee test.log
-
-      # Repeats the output of every failed test at the end of the log, in the run summary and
-      # as an error annotation on the run page (annotations are readable without logging in).
-      - name: Show failed tests
-        if: failure()
-        shell: bash
-        run: |
-          # cargo prints each binary's failure details between two `failures:` lines.
-          awk '/^failures:$/ { inside = !inside; next } inside' test.log > failures.txt || true
-          cat failures.txt
-          { echo '### Failed tests (${{ matrix.os }})'; echo '```'; cat failures.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
-          msg=$(head -c 60000 failures.txt)
-          msg=${msg//'%'/'%25'}; msg=${msg//$'\r'/'%0D'}; msg=${msg//$'\n'/'%0A'}
-          echo "::error title=Failed tests (${{ matrix.os }})::$msg"
-
-  windows-setup:
-    name: Windows Setup (offline fixtures)
-    runs-on: windows-2025
-    timeout-minutes: 90
-    env:
-      TARGET: x86_64-pc-windows-msvc
-    steps:
-      - uses: actions/checkout@v7
-        with:
+          ref: *source
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
+          fetch-depth: 1
+      - &verify-source
+        name: Verify pinned pristine source and parent environment
+        run: &verify-script |
+          set -euo pipefail
+          exec 2>/dev/null
+          [[ $GITHUB_SHA =~ ^[0-9a-f]{40}$ && $GITHUB_RUN_ID =~ ^[0-9]+$ && $GITHUB_RUN_ATTEMPT == 1 ]]
+          [[ $GITHUB_REF == refs/heads/validation/rc12-m4-green && $GITHUB_REPOSITORY == GDNDZZK/ref ]]
+          [[ $GITHUB_JOB =~ ^(server-focus|workspace-test|sys-exact|clippy)$ ]]
+          git_version=$(git --version)
+          [[ $git_version =~ ^git\ version\ ([0-9]+\.[0-9]+\.[0-9]+)$ ]]
+          echo "D=$GITHUB_SHA G=$SOURCE ref=$GITHUB_REF run=$GITHUB_RUN_ID attempt=1 job=$GITHUB_JOB git=${BASH_REMATCH[1]}"
+          head=$(git rev-parse --verify HEAD)
+          tree=$(git rev-parse --verify 'HEAD^{tree}')
+          patch=$(git rev-parse --verify HEAD:crates/server/src/subscription_patch.rs)
+          subscriptions=$(git rev-parse --verify HEAD:crates/server/tests/subscriptions.rs)
+          proxy=$(git rev-parse --verify HEAD:crates/sys/src/proxy.rs)
+          [[ $tree == 8872656311cb9851bc79ca50ce329664470163d1 && $patch == acf77094dbbc5831b36f6d503bebf288e3f12a95 ]]
+          [[ $subscriptions == f7e85cd85b21e42d566a16329fc35172a1ca8b32 && $proxy == 61f5baec82fb670418d9b8cfe270dfa5a7f39791 ]]
+          lock=$(git rev-parse --verify HEAD:Cargo.lock)
+          ci=$(git rev-parse --verify HEAD:.github/workflows/ci.yml)
+          [[ $lock == af709fed0d672f7a76ace6ff687f76ac09f4dcc6 && $ci == 5f5bba52c310b7f03dbf52aaa5fedcda687175e7 ]]
+          status=$(git status --porcelain=v1 --untracked-files=all)
+          [[ $EUID -ne 0 && "$head" == "$SOURCE" && -z "$status" && $CARGO_TERM_COLOR == never ]]
+          for var in REF_TEST_SYNTHETIC_72E9 REF_UPDATE_FIXTURES REF_TEST_SUBSCRIPTION_WRITER_ROOT REF_TEST_STORE_{POINT,PATH,GATE} \
+                     REF_TEST_UPDATE_{EXPLICIT_ROOT,MODE} REF_TEST_EXPLICIT_LAYER REF_CONFIG REF_STATE_DIR \
+                     REF_DATA_DIR REF_UPDATE_API_BASE OPENCODE_CONFIG OPENCODE_CONFIG_DIR OPENCODE_CONFIG_CONTENT \
+                     RUST_TEST_THREADS RUST_TEST_NOCAPTURE RUSTC_BOOTSTRAP CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER; do
+            [[ ! -v $var ]]
+          done
+          for var in $(compgen -e); do
+            case "$var" in
+              CARGO_TARGET_*|CARGO_BUILD_*|CARGO_PROFILE_*|CARGO_ENCODED_*|CARGO_LOG|CARGO_TERM_VERBOSE|CARGO_RUNNER|CARGO_INCREMENTAL|\
+              RUSTC|RUSTDOC|RUSTC_*|RUSTFLAGS|RUSTDOCFLAGS|RUST_LOG|RUST_BACKTRACE|RUST_LIB_BACKTRACE|RUST_TEST_*|RUSTDOC_LOG|LIBTEST_*|\
+              REF_LOG|REF_TRACE*|RUST_TRACE*|CLIPPY_CONF_DIR|CLIPPY_ARGS|LD_PRELOAD|BASH_ENV|BASH_XTRACEFD|RUNNER_DEBUG) exit 1 ;;
+            esac
+          done
+          echo PRISTINE_G_OK
+      - &setup-pnpm
+        uses: pnpm/action-setup@v6
         with:
-          targets: ${{ env.TARGET }}
-      - uses: TheMrMilchmann/setup-msvc-dev@v4
+          package_json_file: web/package.json
+          cache: false
+      - &setup-node
+        uses: actions/setup-node@v7
         with:
-          arch: x64
-      - name: Prepare Ninja for the standalone GUI gate
-        run: |
-          if (!(Get-Command ninja -ErrorAction SilentlyContinue)) { choco install ninja -y }
-          ninja --version
-      - &windows-toolchain
-        name: Check the Windows Rust toolchain
-        if: runner.os == 'Windows'
-        shell: pwsh
-        env:
-          TRIPLE: ${{ matrix.target || env.TARGET }}
-        run: |
-          . ./scripts/windows/build-setup.ps1 -LoadFunctions
-          Assert-RustToolchain $env:TRIPLE
-      - name: Check locked workspace metadata
-        run: cargo metadata --locked --format-version 1 | Out-Null
-      - name: Check Windows maintenance transactions
-        run: cargo test --locked -p ref-win-install --features maint-cli --target $env:TARGET
-      - name: Check ZIP and Setup release metadata
-        run: python .github/scripts/sync-release-meta.py --self-test
-      - name: Install verified Inno Setup 7.1.1 (x86)
-        run: ./scripts/windows/build-setup.ps1 -InstallCompiler "$env:RUNNER_TEMP\inno"
-      - name: Build native launcher
-        run: |
-          New-Item -Type Directory "$env:RUNNER_TEMP\launcher"
-          rustc --edition=2024 --target $env:TARGET -O scripts/windows/ref-launcher.rs -o "$env:RUNNER_TEMP\launcher\ref.exe"
-      - name: Check isolated Setup, startup, recovery and server handoff
-        env:
-          HOSTED: ${{ runner.environment }}
-        run: |
-          ./scripts/windows/test-setup.ps1 -Target $env:TARGET -FixtureRoot "RefTest-$env:GITHUB_RUN_ID"
-
-  web:
-    name: web (types, lint, tests, generated files)
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/web-install
-      - name: Check
+          node-version: 24
+          package-manager-cache: false
+      - &web-install
+        name: Install locked Web dependencies
         working-directory: web
-        shell: bash
         run: |
-          set -o pipefail
-          pnpm check 2>&1 | tee ../check.log
-
-      # Repeats the end of the output in the run summary and as an error annotation.
-      - name: Show check output
-        if: failure()
-        shell: bash
-        run: |
-          tail -n 200 check.log > failures.txt || true
-          cat failures.txt
-          { echo '### pnpm check'; echo '```'; cat failures.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
-          msg=$(head -c 60000 failures.txt)
-          msg=${msg//'%'/'%25'}; msg=${msg//$'\r'/'%0D'}; msg=${msg//$'\n'/'%0A'}
-          echo "::error title=pnpm check::$msg"
-
-      # The page's crypto libraries (@noble/*) and the rest of what ships in the bundle.
-      - name: Audit runtime dependencies
+          set -euo pipefail
+          unset GITHUB_OUTPUT GITHUB_ENV GITHUB_PATH GITHUB_STEP_SUMMARY GITHUB_STATE
+          pnpm install --frozen-lockfile >/dev/null 2>&1
+      - &web-versions
+        name: Verify locked Web tools
         working-directory: web
-        run: pnpm audit --prod
-
-  gui:
-    name: gui (${{ matrix.os }})
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-24.04, windows-2025, macos-26]
-        include:
-          - os: windows-2025
-            target: x86_64-pc-windows-msvc
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target || '' }}
-      - *windows-toolchain
-      - uses: Swatinem/rust-cache@v2
-      - uses: ./.github/actions/gui-deps
-      - uses: ./.github/actions/web-install
-
-      # Two of the GUI tests start the real backend.
-      - name: Build ref-server
-        shell: bash
         run: |
-          # Git Bash puts its own /usr/bin/link (GNU ln) before the MSVC linker that rustc runs.
-          [[ "$RUNNER_OS" == Windows ]] && mv /usr/bin/link.exe /usr/bin/link-gnu.exe
-          cargo build -p ref-server --locked
-          path="$PWD/target/debug/ref-server"
-          # Git Bash writes /d/a/... for D:\a\...; CMake, the tests and ref-server's launcher need
-          # a path Windows understands (D:/a/...).
-          [[ "$RUNNER_OS" == Windows ]] && path="$(cygpath -m "$path.exe")"
-          echo "REF_SERVER_BIN=$path" >> "$GITHUB_ENV"
-
-      - uses: ./.github/actions/gui-build
-        with:
-          cache-key: ci
-          cmake-args: >-
-            -DREF_SERVER=${{ env.REF_SERVER_BIN }} -DREF_GUI_REQUIRE_MERMAID=ON -DREF_GUI_REQUIRE_MATH=ON
-            ${{ matrix.target && format('-DREF_GUI_RUST_TARGET={0}', matrix.target) || '' }}
-
-      - name: Test
-        shell: bash
-        env:
-          QT_QPA_PLATFORM: offscreen
-          REF_GUI_REQUIRE_MERMAID: "1"
-          REF_GUI_REQUIRE_MATH: "1"
+          set -euo pipefail
+          exec 2>/dev/null
+          node_version=$(node --version)
+          pnpm_version=$(pnpm --version)
+          [[ $node_version =~ ^v24\.[0-9]+\.[0-9]+$ && $pnpm_version == 12.26.0 ]]
+          echo "Node=$node_version pnpm=$pnpm_version"
+      - &vite-assets
+        name: Build fresh Vite assets for ref-web
+        working-directory: web
         run: |
-          set -o pipefail
-          # Windows has no rpath: the DLLs are found through PATH. A path with a drive letter
-          # (D:/a/...) would be split at the colon by bash, so it goes in as /d/a/....
-          qt_bin="$REF_QT_DIR/bin"
-          deps_bin="$REF_DEPS_DIR/prefix/bin"
-          if command -v cygpath > /dev/null; then
-            qt_bin="$(cygpath -u "$qt_bin")"
-            deps_bin="$(cygpath -u "$deps_bin")"
-          fi
-          export PATH="$qt_bin:$deps_bin:$PATH"
-          export QML_IMPORT_PATH="$REF_DEPS_DIR/prefix/lib/qml"
-          # Bound hung GUI tests to 5 minutes instead of ctest's 25-minute default
-          # (tst_main_window alone runs 60+ full QML window tests and takes ~115s on macOS).
-          ctest --test-dir "$REF_GUI_BUILD_DIR" --output-on-failure --timeout 300 2>&1 | tee ctest.log && exit 0
-          # On Windows, each QtTest also writes its first-run log to $REF_GUI_BUILD_DIR/qt-<name>.txt
-          # via CMakeLists.txt; append those captured logs without rerunning the tests.
-          failed_list="$REF_GUI_BUILD_DIR/Testing/Temporary/LastTestsFailed.log"
-          if [[ "$RUNNER_OS" == Windows && -f "$failed_list" ]]; then
-            {
-              while IFS=: read -r _ name || [[ -n "$name" ]]; do
-                name="${name%$'\r'}"
-                [[ -n "$name" ]] || continue
-                echo "----- $name (first-run log) -----"
-                log="$REF_GUI_BUILD_DIR/qt-$name.txt"
-                if [[ -f "$log" ]]; then
-                  cat "$log" 2>&1 || echo "(failed to read log: $log)"
-                else
-                  echo "(no first-run log written: $log)"
-                fi
-              done < "$failed_list"
-            } 2>&1 | tee -a ctest.log
-          fi
-          exit 1
-
-      - name: Show failed GUI tests
-        if: failure()
-        shell: bash
+          set -euo pipefail
+          [[ ! -e dist && ! -L dist ]]
+          unset GITHUB_OUTPUT GITHUB_ENV GITHUB_PATH GITHUB_STEP_SUMMARY GITHUB_STATE
+          pnpm exec vite build >/dev/null 2>&1
+          [[ -d dist && ! -L dist && -f dist/index.html && ! -L dist/index.html && -s dist/index.html ]]
+      - name: Install pinned Rust with Clippy
         run: |
-          tail -n 300 ctest.log > failures.txt || true
-          cat failures.txt
-          { echo '### GUI tests (${{ matrix.os }})'; echo '```'; cat failures.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
-          msg=$(head -c 60000 failures.txt)
-          msg=${msg//'%'/'%25'}; msg=${msg//$'\r'/'%0D'}; msg=${msg//$'\n'/'%0A'}
-          echo "::error title=GUI tests (${{ matrix.os }})::$msg"
+          set -euo pipefail
+          rustup toolchain install 1.101.0 --profile minimal --component clippy --no-self-update >/dev/null 2>&1
+          echo RUSTUP_TOOLCHAIN=1.101.0 >>"$GITHUB_ENV"
+      - &rust-versions
+        name: Record versions and require reviewed stable interfaces
+        run: |
+          set -euo pipefail
+          exec 2>/dev/null
+          rust=$(rustc -Vv)
+          cargo_version=$(cargo --version)
+          python_version=$(python3 --version)
+          [[ $python_version =~ ^Python\ 3\.[0-9]+\.[0-9]+$ ]]
+          grep -Fxq 'host: x86_64-unknown-linux-gnu' <<<"$rust"
+          grep -Fxq 'commit-hash: 4fe83d837d4fb63f0c49e9bf5c74ea07cb8ced25' <<<"$rust"
+          grep -Fxq 'release: 1.101.0' <<<"$rust"
+          [[ $cargo_version =~ ^cargo\ 1\.101\.0\ \(6b5fa4792\ [0-9]{4}-[0-9]{2}-[0-9]{2}\)$ ]]
+          echo "rustc=1.101.0 commit=4fe83d837d4fb63f0c49e9bf5c74ea07cb8ced25 host=x86_64-unknown-linux-gnu Cargo=1.101.0 commit=6b5fa4792 $python_version"
+      - *verify-source
+      - name: Strict Clippy with private diagnostics
+        timeout-minutes: 13
+        run: |
+          set -euo pipefail
+          exec 2>/dev/null
+          unset GITHUB_OUTPUT GITHUB_ENV GITHUB_PATH GITHUB_STEP_SUMMARY GITHUB_STATE
+          version=$(cargo clippy --version)
+          [[ $version =~ ^clippy\ 0\.1\.101\ \(4fe83d837[d]?\ [0-9]{4}-[0-9]{2}-[0-9]{2}\)$ ]]
+          echo Clippy=0.1.101
+          R=$(mktemp -d "$RUNNER_TEMP/clippy.XXXXXXXX")
+          identity=$(stat -c '%d:%i:%a:%u' -- "$R")
+          cleanup() {
+            local rc=$? now
+            if [[ ${R%/*} == "$RUNNER_TEMP" && ${R##*/} =~ ^clippy\.[A-Za-z0-9]{8}$ && -d $R && ! -L $R ]] &&
+                now=$(stat -c '%d:%i:%a:%u' -- "$R") && [[ $now == "$identity" && $now == *:700:"$EUID" ]] &&
+                rm -rf -- "$R" && [[ ! -e $R && ! -L $R ]]; then
+              echo CLEANUP_OK
+            else
+              echo CLEANUP_FAILED
+              if (( !rc )); then rc=1; fi
+            fi
+            exit "$rc"
+          }
+          trap cleanup EXIT
+          (umask 077; set -C; : >"$R/clippy.out"; : >"$R/clippy.err")
+          if timeout --verbose -k 15s 12m cargo clippy --workspace --all-targets --locked --color never -- -D warnings \
+              >"$R/clippy.out" 2>"$R/clippy.err"; then rc=0; else rc=$?; fi
+          if python3 -I -u - "$R/clippy.out" "$R/clippy.err" "$rc" 2>/dev/null <<'PY'
+          import os, re, subprocess, sys
+          from pathlib import Path
+          try:
+              out, err, rc = sys.argv[1:]
+              source = set(subprocess.check_output(['git','ls-tree','-rz','--name-only',os.environ['SOURCE'],'--','crates']).decode().split('\0'))
+              def channel(path):
+                  data = Path(path).read_bytes()
+                  text = re.sub(r'\x1b\[[0-9;]*m','',data.decode()).replace('\r\n','\n').replace('\r','\n')
+                  if data and not data.endswith(b'\n') or re.search(r'[\x00-\x08\x0b-\x1f\x7f-\x9f\ufffd]',text):
+                      raise ValueError()
+                  return text
+              if channel(out):
+                  raise ValueError()
+              text = channel(err)
+              finished = errors = expired = 0
+              stage = 'unknown'
+              for row in text.split('\n'):
+                  line = row.strip(' \t')
+                  if line.startswith('timeout: sending signal '):
+                      expired += 1
+                  if re.fullmatch(r'Finished `dev` profile \[[^\]]+\] target\(s\) in [0-9.ms ]+',line):
+                      finished += 1
+                  if not errors:
+                      if line.startswith(('Downloading ', 'Updating ', 'error: failed to download', 'error: failed to get')):
+                          stage = 'dependency'
+                      elif line.startswith(('Compiling ', 'Checking ')):
+                          stage = 'compile-check'
+                      elif line.startswith(('error: linking with', 'error: linker ')):
+                          stage = 'link'
+                  if re.match(r'^error[:\[]', line):
+                      errors += 1
+                  for code in re.findall(r'^error\[(E[0-9]{4})\]', line):
+                      print('compiler', code)
+                  if line.startswith(('= help:', '= note:')) and 'clippy::' in line:
+                      print('lint unknown')
+                  loc = re.fullmatch(r'--> (crates/[a-zA-Z0-9_/-]+\.rs):([0-9]+):([0-9]+)', line)
+                  if errors and loc:
+                      path = next((s for s in source if s == loc[1]),None)
+                      if path:
+                          row,col = int(loc[2]),int(loc[3])
+                          src = subprocess.check_output(['git','show',os.environ['SOURCE']+':'+path],timeout=3).decode().splitlines()
+                          if 1 <= row <= len(src) and 1 <= col <= len(src[row-1])+1:
+                              print('location',path,row,col)
+              print('clippy finished', finished, 'errors', errors, 'timeout_signals', expired,
+                    'stage', 'timeout' if expired else 'finished' if finished else stage)
+              status = int(bool(expired or errors or finished != 1 or int(rc)))
+          except BaseException:
+              print('CLIPPY_REPORT_FAILED')
+              status = 2
+          sys.exit(status)
+          PY
+          then audit=0; else audit=$?; fi
+          echo "clippy rc=$rc audit=$audit"
+          if (( rc )); then exit "$rc"; fi
+          exit "$audit"
 
-  # The tests of use-after-free and lifetime fixes only fail under AddressSanitizer. Debug,
-  # because the optimizer's -Wmaybe-uninitialized warnings are errors in the sanitizer build.
-  gui-sanitizers:
-    name: gui tests with ASan and UBSan
+  server-focus:
+    if: *diagnostic
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - uses: ./.github/actions/gui-deps
-      - uses: ./.github/actions/web-install
-
-      - name: Build ref-server
+      - *checkout-source
+      - *verify-source
+      - &stable
+        name: Install pinned Rust
         run: |
-          cargo build -p ref-server --locked
-          echo "REF_SERVER_BIN=$PWD/target/debug/ref-server" >> "$GITHUB_ENV"
-
-      - uses: ./.github/actions/gui-build
-        with:
-          build-type: Debug
-          cache-key: ci-asan
-          cmake-args: -DREFGUI_SANITIZE=ON -DREF_SERVER=${{ env.REF_SERVER_BIN }} -DREF_GUI_REQUIRE_MERMAID=ON -DREF_GUI_REQUIRE_MATH=ON
-
-      # Any ASan, UBSan or LeakSanitizer report ends the test that hit it with an error.
-      - name: Test
-        env:
-          QT_QPA_PLATFORM: offscreen
-          REF_GUI_REQUIRE_MERMAID: "1"
-          REF_GUI_REQUIRE_MATH: "1"
-          ASAN_OPTIONS: halt_on_error=1:detect_leaks=1
-          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+          set -euo pipefail
+          rustup toolchain install 1.101.0 --profile minimal --no-self-update >/dev/null 2>&1
+          echo RUSTUP_TOOLCHAIN=1.101.0 >>"$GITHUB_ENV"
+      - *rust-versions
+      - *verify-source
+      - &report-core
+        name: Prepare private process and parent receipt reader
+        id: report
         run: |
-          export REF_STATE_DIR="$RUNNER_TEMP/ref-state" REF_DATA_DIR="$RUNNER_TEMP/ref-data"
-          export QML_IMPORT_PATH="$REF_DEPS_DIR/prefix/lib/qml"
-          ctest --test-dir "$REF_GUI_BUILD_DIR" -E '^(tst_main_window|tst_app_smoke)$' --output-on-failure --timeout 300
-          # Both tst_main_window and tst_app_smoke load Main.qml with its Qt 6.12 secondary window (FloatingBallWindow),
-          # which triggers an internal Qt QQmlPropertyCapture/QQuickWindow LSan false positive on teardown; keep ASan/UBSan enabled.
-          ASAN_OPTIONS=halt_on_error=1:detect_leaks=0 \
-            ctest --test-dir "$REF_GUI_BUILD_DIR" -R '^(tst_main_window|tst_app_smoke)$' --output-on-failure --timeout 300
+          set -euo pipefail
+          exec 2>/dev/null
+          R=$(mktemp -d "$RUNNER_TEMP/rc12.XXXXXXXX")
+          trap 'rm -rf -- "$R" || echo CLEANUP_FAILED' EXIT
+          [[ $R == /* && ! $R =~ [[:space:]] && -d $R && ! -L $R ]]
+          identity=$(stat -c '%d:%i:%a:%u' -- "$R")
+          [[ $identity == *:700:"$EUID" ]]
+          umask 077
+          set -C
+          cat >"$R/report.py" <<'PY'
+          import hashlib, json, os, re, signal, subprocess, sys, tempfile, time
+          from collections import Counter, defaultdict
+          from pathlib import Path
+          from time import monotonic
+
+          root = Path(__file__).resolve().parent
+          workspace = Path(os.environ['GITHUB_WORKSPACE']).resolve()
+          cargo = ['cargo', 'test', '--locked', '--color', 'never', '-p', 'ref-server']
+          pretty = ['--format', 'pretty', '--color', 'never']
+          first = 'reload_all_preserves_new_session_mcp_and_aborts_hung_connecting_mcp'
+          exact = {'update': 'update::tests::drift_stops_update_before_network',
+                   'hub': 'hub::tests::explicit_loader_paths_follow_load_in'}
+          p_pins = {
+              'subscription_patch': (19, '6b9c1e1fcb443c7a91bd658cab045eb85b1b7e5852b0870780481c93fbc231db'),
+              'subscription_store': (21, 'c856808f08774043f1cd4df231eb1ade0234da9e110a3463dc8b80ecc640cb78'),
+              'update': (1, '74ebe16547c2fff4df3862a46c0d90b1d8396bd1da305b4921912286a7f68f34'),
+              'config_files': (6, '38a47d2d3c3bc491d3a8966a7b0f5af5bcb868e4631c66b70af8e42e857129b6'),
+              'ws': (8, 'de5fcffe8d945c2ccd8f2331b0b8cf037632cbd0fd53c643a73081298a5b42af'),
+              'hub': (1, 'dad6072ba5e36c11f36168b441c355ff5ba870572a861e215606f3ea3909d40a'),
+              'test-observer': (9, '884a7b9b58558dd53b65b36c7e32f043312815333bf7c1b1c4d5bbe37643546a'),
+              'test-subscriptions': (22, 'f1f259f2454e5dba7da25bfd8755d09792fbcea433c3c4dfab01858d3804ae7b'),
+              'test-config_reload': (16, '2cffbc27a4104584e907232e4343132ee0cec81289b241eb127b6dda9131a08f'),
+              'test-ws': (11, '014d1da4a0f4ad70190cc46e7ef36b96bf3ead9f75f856333446b3a0bf69819d'),
+          }
+          previous_pins = {
+              'subscription_patch': (16, 'dc35fed027b90d44e5661e0f5de66684dca8307d25b381893efd0501352fe53e'),
+              'subscription_store': (19, '01d1f34330dddc96e5ca6c530d8976bae74250cbb90a8307d5bc7e7dcf49f6e2'),
+              'test-subscriptions': (19, '1a795c82c115520359f8ab6cddc41b5a65210397538619f4413f18c02cebcda9'),
+              'test-config_reload': (15, '09498e79b0888a942b0712cc9f887f8ad651d07f23510a344bfd8536b6298601'),
+          }
+          server = ('ref-server','lib','ref_server')
+          reload_key = ('ref-server','test','config_reload')
+          subscriptions = ('ref-server','test','subscriptions')
+          sys_key = ('ref-sys','lib','ref_sys')
+          slow = 'proxy::tests::gsettings_timeout_helper_kills_slow_child'
+          unit_cases = ['subscription_patch::tests::creation_and_conditional_rule_pins',
+                        'subscription_patch::tests::inherited_and_shared_recipients',
+                        'subscription_patch::tests::masked_model_and_direct_body_routes']
+          integration_cases = ['conditional_agent_permissions_survive_refresh',
+                               'subscription_routes_do_not_move_prompts',
+                               'rc11_subscription_migration_starts_without_pins']
+          first_six = [(server,n) for n in unit_cases] + [(subscriptions,n) for n in integration_cases]
+          store_cases = ['subscription_store::tests::added_parent_cannot_lose_its_first_lock',
+                         'subscription_store::tests::reverse_parent_upgrades_follow_file_id_order']
+          deletion = 'local_delete_checks_the_actual_default_slot'
+          additions = {'subscription_patch': unit_cases, 'subscription_store': store_cases,
+                       'test-subscriptions': integration_cases, 'test-config_reload': [deletion]}
+          pins = {**p_pins,
+                  'subscription_patch': (31,'6d1405d3f2e22b12bad678039777ba7c546e827f256cbb61a7c69e0ee7be52a8'),
+                  'test-subscriptions': (33,'c4237a43f1acd621464b75339b966cc60fc8ec720c65ad67b3e860e2cfb47047')}
+          totals = {server:284, **{('ref-server','test',g[5:]):p[0] for g,p in pins.items() if g.startswith('test-')}}
+          lib_digest = 'e85588f06dbb86438f89cdadcfc3c7259270ed6013138d4948a7a6b38fc3bc4a'
+          m4_it = ['m4_a3_alias','m4_a4_alias','m4_a4_lower','m4_spawn_mask','m4_fallback_lower',
+                   'm4_fallback_hide','m4_reload_child','m4_reload_disabled','m4_default_mask',
+                   'm4_variant_wire','m4_narrow_spawn']
+          m4_unit = ['subscription_patch::tests::'+n for n in m4_it]
+          paired = [(server,n) for n in m4_unit]+[(subscriptions,n) for n in m4_it]
+          cross = (server,'subscription_patch::tests::m4_cross_default_routes')
+          priority = paired + [cross] + first_six
+          # (child heads, successful child tails); eight killed writers have no tail.
+          children = {
+              server: {
+                  'subscription_store::tests::shared_target_process_barrier': (2,0),
+                  'subscription_store::tests::killed_decisions_and_interrupted_repair': (6,0),
+                  store_cases[0]: (5,5),
+                  'subscription_store::tests::candidate_survives_relock': (3,3),
+                  'subscription_store::tests::pending_precedes_lock_error': (1,1),
+                  exact['update']: (5,5),
+              },
+              subscriptions: {'unsafe_effective_never_loaded': (13,13)},
+          }
+          ansi = re.compile(r'\x1b\[[0-9;]*m')
+          controls = re.compile(r'[\x00-\x08\x0b-\x1f\x7f-\x9f]')
+          ident = r'[A-Za-z_]\w*(?:::[A-Za-z_]\w*)*'
+          header = re.compile(r'running (1 test|(?:0|[2-9]|[1-9][0-9]+) tests)')
+          summary = re.compile(r'test result: (ok|FAILED)\. ([0-9]+) passed; ([0-9]+) failed; ([0-9]+) ignored; '
+                               r'([0-9]+) measured; ([0-9]+) filtered out; finished in [0-9]+(?:\.[0-9]+)?s')
+          cleanup_issues = interrupted = first_rc = 0
+          waiting = False
+          current = {}
+
+          def interrupt(signum: int, frame: object) -> None:
+              global interrupted
+              if not interrupted:
+                  interrupted = signum
+                  if waiting:
+                      raise KeyboardInterrupt()
+
+          def normalized(data: bytes) -> str:
+              if data and not data.endswith(b'\n'):
+                  raise ValueError('truncated')
+              text = ansi.sub('',data.decode()).replace('\r\n','\n').replace('\r','\n')
+              if controls.search(text) or '\ufffd' in text:
+                  raise ValueError('channel')
+              return text
+
+          def location(path: str, row: int, col: int) -> str:
+              package = current.get('key',('',))[0]
+              if package:
+                  prefix = 'crates/'+package.removeprefix('ref-')+'/'
+                  if not path.startswith('crates/'):
+                      path = prefix+path
+                  if not path.startswith(prefix):
+                      return 'unknown'
+              path = sources.get(path)
+              if path and type(row) is int and type(col) is int:
+                  src = subprocess.check_output(['git','show',os.environ['SOURCE']+':'+path],
+                                                timeout=3,stderr=subprocess.DEVNULL).decode().splitlines()
+                  if 1 <= row <= len(src) and 1 <= col <= len(src[row-1])+1:
+                      return f'{path}:{row}:{col}'
+              return 'unknown'
+
+          PY
+          echo "identity=$identity" >>"$GITHUB_OUTPUT"
+          echo "root=$R" >>"$GITHUB_OUTPUT"
+          trap - EXIT
+      - &report-invoke
+        name: Bound isolated invocations and require immediate process group exit
+        env: &report-env
+          R: ${{ steps.report.outputs.root }}
+          REPORT_ID: ${{ steps.report.outputs.identity }}
+        run: |
+          set -euo pipefail
+          exec 2>/dev/null
+          cat >>"$R/report.py" <<'PY'
+
+          def invoke(argv: list[str], seconds: float) -> tuple[int, bytes, bytes, bool]:
+              global cleanup_issues, waiting, first_rc
+              start = monotonic()
+              if (root/'unreaped').exists():
+                  raise RuntimeError('cleanup')
+              until = min(start+seconds, deadline-15, current.get('group_end',deadline))
+              p = Path(tempfile.mkdtemp(dir=root))
+              current.update(path=p, start=start, sequence=time.monotonic_ns(), until=until)
+              if mode != 'runner':
+                  print('START',current['mode'],*current['key'],current.get('name',''),
+                        f'at={start-started:.2f}s limit={max(0,until-start):.3f}s')
+
+              doc = current['mode'] == 'doc'
+              if current['mode'] in ('binary','exact','reload'):
+                  parent = p / 'parent'
+                  # Even zero-test harnesses must truncate the marker themselves.
+                  with os.fdopen(os.open(parent, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'wb') as f:
+                      f.write(b'unopened')
+                  argv = [*argv, '--logfile', str(parent)]
+              with os.fdopen(os.open(p/'start.json', os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'w') as f:
+                  json.dump({**current, 'path': p.name, 'cwd': str(Path.cwd())}, f)
+              expired = False
+              clean = True
+              rc = None
+              flags = os.O_RDWR | os.O_CREAT | os.O_EXCL
+              with (os.fdopen(os.open(p/'out', flags, 0o600), 'r+b') as out,
+                    os.fdopen(os.open(p/'err', flags, 0o600), 'r+b') as err):
+                  if interrupted or until <= monotonic():
+                      expired = not interrupted
+                  else:
+                      active = p/'active'
+                      active.touch(mode=0o600,exist_ok=False)
+                      proc = subprocess.Popen(argv, start_new_session=True, stdout=None if doc else out,
+                                              stderr=None if doc else err)
+                      current['dispatched'] = True
+                      def send(sig: int) -> bool:
+                          try:
+                              os.killpg(proc.pid, sig)
+                              return True
+                          except ProcessLookupError:
+                              return False
+
+                      def drained(until: float) -> bool:
+                          while True:
+                              if proc.poll() is not None and not send(0):
+                                  return True
+                              left = until-monotonic()
+                              if left <= 0:
+                                  return False
+                              time.sleep(min(0.05,left))
+
+                      try:
+                          waiting = True
+                          if not interrupted:
+                              proc.wait(timeout=max(0, until-monotonic()))
+                              expired = monotonic() > until
+                      except subprocess.TimeoutExpired:
+                          expired = True
+                      except KeyboardInterrupt:
+                          if not interrupted:
+                              raise
+                      finally:
+                          waiting = False
+                          try:
+                              if not drained(monotonic()):
+                                  clean = False
+                                  cleanup_issues += 1
+                                  send(signal.SIGTERM)
+                                  if not drained(monotonic()+10):
+                                      send(signal.SIGKILL)
+                                      if not drained(monotonic()+3):
+                                          raise RuntimeError('cleanup')
+                          except BaseException:
+                              (root/'unreaped').touch(mode=0o600)
+                              raise
+                      active.unlink()
+                      rc = proc.returncode
+                      if mode != 'runner' and rc and not first_rc:
+                          first_rc = rc
+                  try:
+                      out.seek(0)
+                      err.seek(0)
+                      data, errors = out.read(), err.read()
+                  except OSError:
+                      if mode == 'runner':
+                          raise
+                      data = errors = b''
+                      current['channel_error'] = True
+                      print('CHANNEL_READ_FAILED')
+              current['dispatched'] = rc is not None
+              end = monotonic()
+              receipt = dict(path=p.name, sequence=current['sequence'], start=start, end=end, elapsed=end-start,
+                             dispatched=current['dispatched'], timeout=expired, signal=max(0,-rc) if rc else 0,
+                             rc=rc, interrupted=interrupted, clean=clean, drained=True)
+              try:
+                  with os.fdopen(os.open(p/'end.json', os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'w') as f:
+                      json.dump(receipt, f)
+                  if not current.get('channel_error'):
+                      current['receipt'] = receipt
+              except OSError:
+                  if mode == 'runner':
+                      raise
+                  print('END_RECEIPT_FAILED')
+              if mode != 'runner':
+                  print('END',current['mode'],*current['key'],current.get('name',''),
+                        f"dispatched={current['dispatched']} rc={rc} signal={receipt['signal']} timeout={expired}",
+                        f'interrupted={interrupted} immediate={clean} drained=True elapsed={end-start:.3f}s')
+              return rc if rc is not None else 125, data, errors, expired
+
+          def diagnose(out: bytes, err: bytes, action: str) -> str:
+              stage = 'unknown'
+              try:
+                  stderr = normalized(err)
+                  for line in stderr.split('\n'):
+                      line = line.strip(' \t')
+                      if line.startswith(('Downloading ', 'Updating ', 'error: failed to download', 'error: failed to get')):
+                          stage = 'dependency'
+                      elif line.startswith(('Compiling ', 'error: could not compile ')) and stage != 'link':
+                          stage = 'compile'
+                      elif line.startswith(('error: linking with', 'error: linker ')):
+                          stage = 'link'
+                      elif line.startswith('Running '):
+                          return action
+                      if stage in ('compile','link') and (m := re.fullmatch(r'error\[(E[0-9]{4})\]: .*',line)):
+                          print('compiler',m[1])
+              except malformed:
+                  return 'diagnostic-invalid'
+              return stage
+
+          def parent_rows(path: Path) -> dict[str, str]:
+              rows = {}
+              with path.open('rb') as records:
+                  for raw in records:
+                      m = re.fullmatch(r'(ok|failed|failed: [^\r\n]+|ignored) ('+ident+r')\n', raw.decode(), re.ASCII)
+                      if not m or controls.search(m[1]) or '\ufffd' in m[1] or m[2] in rows:
+                          raise ValueError('parent')
+                      rows[m[2]] = 'failed' if m[1].startswith('failed') else m[1]
+              return rows
+          PY
+      - &report-suites
+        name: Define suite and exact-case reconciliation
+        env: *report-env
+        run: |
+          set -euo pipefail
+          exec 2>/dev/null
+          cat >>"$R/report.py" <<'PY'
+
+          def private_files(directory: Path, names: tuple[str,...]) -> None:
+              if (directory.parent != root or directory.is_symlink() or not directory.is_dir()
+                      or directory.stat().st_mode & 0o777 != 0o700):
+                  raise ValueError('directory')
+              for name in names:
+                  path = directory/name
+                  if (path.is_symlink() or not path.is_file() or path.stat().st_mode & 0o777 != 0o600
+                          or path.stat().st_nlink != 1 or path.stat().st_uid != os.geteuid()):
+                      raise ValueError('receipt')
+
+          def verify_receipt(directory: Path, begin: dict, end: dict, limit: int = 240) -> None:
+              rc = end['rc']
+              if (begin['path'] != directory.name or end['path'] != directory.name or begin['start'] != end['start']
+                      or not 0 < begin['start'] <= end['end'] or end['elapsed'] != end['end'] - begin['start']
+                      or not begin['start'] < begin['until'] <= min(deadline-15,begin['start']+limit)
+                      or end['sequence'] != begin['sequence'] or end['drained'] is not True
+                      or end['dispatched'] is not (rc is not None)
+                      or not (directory/'err').is_file() or type(begin['sequence']) is not int
+                      or type(end['timeout']) is not bool or type(end['clean']) is not bool
+                      or type(end['interrupted']) is not int or type(end['signal']) is not int
+                      or rc is not None and (type(rc) is not int or end['signal'] != max(0,-rc))):
+                  raise ValueError('metadata')
+
+          def audit_suite(key: tuple[str,str,str], directory: Path) -> dict:
+              private_files(directory,('start.json','end.json','parent','out','err'))
+              begin = json.loads((directory/'start.json').read_bytes())
+              end = json.loads((directory/'end.json').read_bytes())
+              verify_receipt(directory,begin,end)
+              rc = end['rc']
+              if mode != 'audit' and (begin['mode'] != current['mode'] or tuple(begin['key']) != key
+                      or begin['sequence'] != current['sequence'] or begin['until'] != current['until']
+                      or begin.get('name') != current.get('name') or begin.get('total') != current.get('total')
+                      or end != current['receipt'] or Path(begin['cwd']) != workspace):
+                  raise ValueError('identity')
+              reason = ('interrupted' if end['interrupted'] else 'budget-not-dispatched' if rc is None
+                        else 'binary-timeout' if end['timeout'] or end['end'] > deadline
+                        else 'cleanup' if not end['clean'] else 'signal' if end['signal'] else 'open')
+              result = dict(key=key, n=None, rows={}, reason=reason, complete=False, ok=False, tails=0, long=0)
+              data = (directory/'out').read_bytes()
+              text = normalized(data)
+              normalized((directory/'err').read_bytes())
+              lines = [s.strip(' \t') for s in text.split('\n') if s.strip(' \t')]
+              if lines and (h := header.fullmatch(lines[0])):
+                  result['n'] = int(h[1].split()[0])
+              n = result['n']
+              # The failure body is not a source of heads, children or long-test hints.
+              body = lines[:lines.index('failures:')] if 'failures:' in lines else lines
+              result['long'] = sum(bool(re.fullmatch(r'test .+ has been running for over [0-9]+ seconds', line))
+                                   for line in body)
+              try:
+                  rows = parent_rows(directory/'parent')
+              except (OSError,ValueError):
+                  if reason == 'open':
+                      raise
+                  result['counts'] = ('unknown',)*3
+                  return result
+              counts = tuple(list(rows.values()).count(v) for v in ('ok','failed','ignored'))
+              result.update(rows=rows, counts=counts)
+              tail = summary.fullmatch(lines[-1]) if lines and data.endswith(b'\n') else None
+              nested = body[1:-1] if len(body) == len(lines) else body[1:]
+              heads = [s for s in nested if s.startswith('running ')]
+              tails = [summary.fullmatch(s) for s in nested if s.startswith('test result:')]
+              result['tails'] = int(bool(tail)) + sum(bool(m) for m in tails)
+              if reason != 'open':
+                  return result
+              result['reason'] = 'evidence'
+              if (n is None or not tail or n != len(rows) or controls.search(text) or '\ufffd' in text
+                      or any('\t' in s for s in lines if s.startswith(('running ', 'test result:')))
+                      or ('failures:' in lines) != bool(counts[1])):
+                  return result
+              one = begin['mode'] == 'exact'
+              total = begin['total'] if one else n
+              if one and (n != 1 or set(rows) != {begin['name']} or total < 1):
+                  return result
+              if not n and key not in empty_allowed:
+                  return result
+              if (tuple(map(int, tail.groups()[1:])) != (*counts,0,total-n)
+                      or tail[1] != ('FAILED' if counts[1] else 'ok') or rc != (101 if counts[1] else 0)):
+                  return result
+              # Only seven pinned parents can spawn another libtest. Never count its output.
+              allowed = [v for name,v in children.get(key,{}).items() if name in rows]
+              maxima = (sum(a for a,b in allowed), sum(b for a,b in allowed))
+              result['reason'] = 'nested'
+              if (any(h != 'running 1 test' for h in heads) or len(tails) > len(heads)
+                      or len(heads) > maxima[0] or len(tails) > maxima[1]
+                      or not counts[1] and (len(heads),len(tails)) != maxima
+                      or any(not m or m[1] != 'ok' or tuple(map(int,m.groups()[1:])) != (1,0,0,0,total-1) for m in tails)
+                      or not counts[1] and any(s == 'FAILED' or s.endswith(' ... FAILED') for s in body)):
+                  return result
+              result['five'] = (*counts,0,total-n)
+              result['nested'] = (len(heads),len(tails))
+              if counts[1]:
+                  result['sections'] = failure_sections(text,rows)
+              result.update(complete=True, ok=not counts[1], reason='failed' if counts[1] else 'ok')
+              return result
+
+          def confirmed(out: bytes, name: str, path: Path) -> bool:
+              suite = audit_suite(current['key'],path.parent)
+              valid = suite['n'] == 1 and suite['rows'].get(name) in ('ok','failed') and suite['complete']
+              counts = '/'.join(map(str,suite['five'])) if valid else 'unknown'
+              print('parent',name,suite['rows'].get(name,'unknown'),'counts',counts,'reason',suite['reason'],
+                    'nested',suite.get('nested','unknown'))
+              if not valid:
+                  return False
+              if not suite['ok']:
+                  report_failure(current['key'],name,suite)
+                  return False
+              if current['key'] == sys_key:
+                  lines = [s for s in normalized(out).split('\n') if s]
+                  return (len(lines) == 3 and lines[:2] == ['running 1 test',f'test {name} ... ok']
+                          and bool(summary.fullmatch(lines[2])))
+              return True
+
+          def failure_sections(text: str, rows: dict[str,str]) -> dict[str,list[str]]:
+              # A failed harness must account for each failed parent exactly once on both lists.
+              failed = {n for n,state in rows.items() if state == 'failed'}
+              lines = text.rstrip('\n').split('\n')
+              start,finish = [i for i,s in enumerate(lines) if s == 'failures:']
+              names = [s for s in lines[finish+1:-1] if s]
+              if (len(names) != len(failed) or set(names) != {'    '+n for n in failed}
+                      or not summary.fullmatch(lines[-1])):
+                  raise ValueError('failure-list')
+              sections = {}
+              current_body = None
+              for line in lines[start+1:finish]:
+                  match = re.fullmatch(r'---- ('+ident+r') stdout ----',line,re.ASCII)
+                  if match:
+                      if match[1] not in failed or match[1] in sections:
+                          raise ValueError('duplicate')
+                      current_body = sections[match[1]] = []
+                  elif line.lstrip().startswith(('running ','test result:','failures:', '---- ', 'test ')):
+                      raise ValueError('ambiguous')
+                  elif current_body is not None:
+                      current_body.append(line)
+                  elif line:
+                      raise ValueError('outside')
+              if set(sections) != failed:
+                  raise ValueError('missing')
+              return sections
+
+          PY
+      - &report-findings
+        name: Reconcile frozen failure locations without replay
+        env: *report-env
+        run: |
+          set -euo pipefail
+          exec 2>/dev/null
+          cat >>"$R/report.py" <<'PY'
+
+          def classify(key: tuple[str,str,str], name: str, body: list[str]) -> dict[str,str]:
+              gap = dict(location='unknown',kind='unknown',finding='unknown',phase='EVIDENCE_GAP')
+              try:
+                  indices = [i for i,s in enumerate(body) if 'panicked at ' in s]
+                  if len(indices) != 1 or indices[0]+1 >= len(body):
+                      return gap
+                  i = indices[0]
+                  msg = body[i+1]
+                  m = re.fullmatch(r"thread '"+re.escape(name)+r"'(?: \([0-9]+\))? panicked at "
+                                   r'((?:crates/[\w-]+/)?(?:src|tests)/[\w/-]+\.rs):([1-9][0-9]*):([1-9][0-9]*):',body[i])
+                  if not m or not msg or key != current.get('key'):
+                      return gap
+                  row,col = int(m[2]),int(m[3])
+                  loc = location(m[1],row,col)
+                  if loc == 'unknown':
+                      return gap
+                  info = {**gap,'location':loc}
+                  path = loc.split(':')[0]
+                  line = subprocess.check_output(['git','cat-file','blob',os.environ['SOURCE']+':'+path],
+                                                 stderr=subprocess.DEVNULL,timeout=3).decode().splitlines()[row-1]
+                  point = row,col
+                  case = key,name
+                  if case not in priority:
+                      return info
+                  index = priority.index(case)+1
+                  if key == subscriptions and path == 'crates/server/tests/subscriptions.rs':
+                      refresh = 12 <= index <= 21 and point == (2631,17)
+                      save = index == 22 and point == (3362,13)
+                      if refresh or save:
+                          template = re.fullmatch(r'panic!\("([^"\\]+)"\);?',line[col-1:])
+                          if template and msg == template[1].replace('{tag}',name.removeprefix('m4_')):
+                              return dict(location=loc,kind='PANIC',phase='REFRESH' if refresh else 'INITIAL_SAVE',
+                                          finding='FIRST_REFRESH_ACCEPTED' if refresh else 'INITIAL_SAVE_TRUST_REQUIRED')
+                      if ((12 <= index <= 21 and point == (2633,13)) or (index == 22 and point == (3361,13))):
+                          if line[col-1:].startswith('assert_eq!') and msg.startswith('assertion `left == right` failed'):
+                              info['phase'] = 'WRONG_RESULT'
+                      return info
+                  if key != server or path != 'crates/server/src/subscription_patch.rs':
+                      return info
+                  if ((point == (3365,67) and 1 <= index <= 10) or (point == (3457,62) and 5 <= index <= 10)
+                          or (point == (3542,26) and index == 11)) and line[col-2:].startswith('.unwrap_err()'):
+                      info['phase'] = {3365:'PARTIAL_PREVIEW',3457:'ITEMS_PREVIEW',3542:'GRANT_PREVIEW'}[row]
+                      return info
+                  def unwrap(method,variant):
+                      return 'called `Result::'+method+'()` on an `'+variant+'` value: '
+                  accepted = unwrap('unwrap_err','Ok')+'Document'+'(..)'
+                  rejected = unwrap('unwrap','Err')
+                  if ((1 <= index <= 4 and point == (3375,39)) or (index == 24 and point == (3280,43))
+                          or ((5 <= index <= 10 or index in (23,25,26)) and point == (2908,49))):
+                      if 'rebase(' in line and line[col-2:].startswith('.unwrap_err()') and msg == accepted:
+                          return dict(location=loc,kind='UNWRAP_ERR_GOT_OK',phase='REBASE',
+                                      finding='CROSS_OPEN_ACCEPTED' if index == 23 else 'REBASE_ACCEPTED')
+                  if point == (2927,34) and 'propose(' in line and line[col-2:].startswith('.unwrap()'):
+                      if index == 11 and msg == rejected+'TrustRequired':
+                          return dict(location=loc,kind='UNWRAP_GOT_ERR',phase='INITIAL_SAVE',
+                                      finding='INITIAL_PROPOSE_TRUST_REQUIRED')
+                      info['phase'] = 'FIXTURE'
+                  if (index == 23 and point == (3045,61) and 'rebase(' in line and line[col-2:].startswith('.unwrap()')
+                          and re.fullmatch(re.escape(rejected)+r'(?:Invalid|Limit|TrustRequired|InvalidReset|Stale|Unavailable|'
+                                           r'Conflict\(\[(?:"(?:[^"\\]|\\.)*"(?:, "(?:[^"\\]|\\.)*")*)?\]\))',msg)):
+                      return dict(location=loc,kind='UNWRAP_GOT_ERR',phase='REBASE',finding='CROSS_MASKED_REJECTED')
+                  if (((point == (2909,9) and (5 <= index <= 10 or index in (23,25,26)))
+                       or (point == (3375,9) and 1 <= index <= 4)) and line[col-1:].startswith('assert_eq!')
+                          and msg.startswith('assertion `left == right` failed')):
+                      info['phase'] = 'WRONG_RESULT'
+                  return info
+              except malformed:
+                  return gap
+
+          def report_failure(key, name, suite):
+              # Only callers with fixed keys and a reconciled failed parent reach this point.
+              current['key'] = key
+              detail = classify(key,name,suite['sections'][name])
+              print('failure',*key,name,detail['location'],detail['kind'],detail['finding'],detail['phase'])
+
+          def first_evidence(name: str, directory: Path, total: int) -> dict:
+              result = dict(state='INCOMPLETE', parent='unknown', counts='unknown', location='unknown',
+                            kind='unknown', finding='unknown', phase='EVIDENCE_GAP', reason='invalid-evidence')
+              try:
+                  receipt = current['receipt']
+                  if not receipt['dispatched']:
+                      return {**result,'state':'NOT_RUN','reason':'no-dispatch'}
+                  private_files(directory,('start.json','end.json','parent','out','err'))
+                  if (directory/'parent').read_bytes() == b'unopened':
+                      err = normalized((directory/'err').read_bytes())
+                      result['parent'] = 'unopened'
+                      if (receipt['rc'] and not receipt['signal'] and not receipt['timeout'] and receipt['clean']
+                              and not receipt['interrupted'] and not (directory/'out').stat().st_size
+                              and re.search(r'(?m)^error: could not compile ',err) and not re.search(r'(?m)^ *Running ',err)):
+                          result.update(state='NOT_RUN', reason='build-failed',phase='BUILD')
+                      return result
+                  suite = audit_suite(current['key'],directory)
+                  result['parent'] = suite['rows'].get(name,'unknown')
+                  text = normalized((directory/'out').read_bytes())
+                  if not suite['complete']:
+                      return {**result, 'reason':suite['reason']}
+                  lines = [line for line in text.split('\n') if line]
+                  failed = not suite['ok']
+                  outcome = 'FAILED' if failed else 'ok'
+                  tail = summary.fullmatch(lines[-1])
+                  counts = (int(not failed),int(failed),0,0,total-1)
+                  if (len(lines) < 3 or lines[:2] != ['running 1 test',f'test {name} ... {outcome}']
+                          or receipt['rc'] != (101 if failed else 0) or not tail or tail[1] != outcome
+                          or tuple(map(int,tail.groups()[1:])) != counts):
+                      return result
+                  result['counts'] = '/'.join(map(str,counts))
+                  if not failed:
+                      if len(lines) == 3:
+                          result.update(state='PASS',reason='ok')
+                      return result
+                  if (len(lines) < 8 or lines[2:4] != ['failures:',f'---- {name} stdout ----']
+                          or lines[-3:-1] != ['failures:', '    '+name]):
+                      return result
+                  result.update(state='FAIL',reason='failed')
+                  result.update(classify(current['key'],name,suite['sections'][name]))
+              except malformed:
+                  result.update(state='INCOMPLETE',reason='invalid-evidence')
+              return result
+
+          def record(case,state,**fields):
+              key,name = case
+              receipts[case] = state
+              print('priority',priority.index(case)+1,*key,name,state,
+                    'parent',fields.get('parent','unknown'),'counts',fields.get('counts','unknown'),
+                    'reason',fields['reason'],'location',fields.get('location','unknown'),
+                    'kind',fields.get('kind','unknown'),'finding',fields.get('finding','unknown'),
+                    'phase',fields.get('phase','EVIDENCE_GAP'),
+                    'controls','verified' if state == 'PASS' else 'not_reached' if state == 'NOT_RUN' else 'unknown')
+              if case in paired:
+                  print('comparison',name,'BASELINE_UNVERIFIED')
+              elif case == cross:
+                  print('scope',name,'GREEN_ONLY')
+              elif key == server and name in unit_cases:
+                  print('comparison',name,'OLD_ACCEPTANCE_TO_PASS' if state == 'PASS' else
+                        'REBASE_ACCEPTED' if fields.get('finding') == 'REBASE_ACCEPTED' else
+                        'OTHER_FAILURE' if state == 'FAIL' else 'UNVERIFIED')
+
+          PY
+      - &report-groups
+        name: Define pinned rosters and shared active-time budgets
+        env: *report-env
+        run: |
+          set -euo pipefail
+          exec 2>/dev/null
+          cat >>"$R/report.py" <<'PY'
+
+          def digest(names) -> str:
+              return hashlib.sha256(b''.join(n.encode()+b'\0' for n in sorted(names,key=str.encode))).hexdigest()
+
+          def select_group(group: str, names) -> list[str]:
+              return sorted((n for n in names if group.startswith('test-') or n == exact.get(group)
+                             or group not in exact and n.startswith(group+'::tests::')),key=str.encode)
+
+          def pinned(group: str, names: list[str]) -> bool:
+              layer = set(names)
+              if group not in pins or len(layer) != len(names) or (len(layer),digest(layer)) != pins[group]:
+                  return False
+              if group in ('subscription_patch','test-subscriptions'):
+                  new = {n for n in layer if n.split('::')[-1].startswith('m4_')}
+                  if group == 'subscription_patch':
+                      if (new != set(m4_unit+[cross[1]]) or len(new) != 12
+                              or digest(new) != '0a043c2f916aa02b5aa1656c61ed1f7568b388f5a4fbbeb6d1516181b861cc3c'
+                              or digest(new-{cross[1]}) != '93c8c84761d73a53fb670888808552c0b7e1f34232609680a446fab41d0f6c53'
+                              or digest(layer-{cross[1]}) != 'a01bfbfcde7f8e7323f328637c8c7a72dda096475824f7e93cc1e7a73cc35c32'):
+                          return False
+                  elif (new != set(m4_it) or len(new) != 11
+                        or digest(new) != 'ef0b75f3850f9ac954b8e857151923b75075dc5969c2249ebad30603755bad05'):
+                      return False
+                  layer -= new
+              if (len(layer),digest(layer)) != p_pins[group]:
+                  return False
+              if group in additions:
+                  if not set(additions[group]) <= layer:
+                      return False
+                  layer -= set(additions[group])
+                  return (len(layer),digest(layer)) == previous_pins[group]
+              return True
+
+          def roster_ok(cases: set[tuple[tuple[str,str,str],str]]) -> bool:
+              def roster_digest(items):
+                  return digest(('lib' if k == server else k[2])+'\0'+n for k,n in items)
+              new = set(paired+[cross])
+              old = cases-new
+              return (len(cases) == 137 and len(new) == 23 and len(old) == 114 and set(priority) <= cases
+                      and {k for k,n in cases} == set(totals) and sum(k == server for k,n in cases) == 68
+                      and roster_digest(cases) == 'cc8e4e427a15aa628077dd3ef4addf9eceaaaa416de6f3eeb9fdaa626fbe33df'
+                      and roster_digest(old) == '55760a822736ff05a03bd0741cc22fbdc2c2a849a04a13ddb02c3f486a1bdef9')
+
+          def collect(target: list[str]) -> list[str]:
+              key = server if target == ['--lib'] else ('ref-server','test',target[1])
+              if interrupted or deadline-15 <= monotonic():
+                  print('NOT_RUN list',*key,'interrupt-or-budget')
+                  return []
+              current.clear()
+              current.update(mode='list',key=key)
+              rc,out,err,expired = invoke([*cargo,*target,'--','--list','--format','terse','--color','never'],
+                                          480 if key == server else 180)
+              names = []
+              valid = False
+              try:
+                  p = current['path']
+                  private_files(p,('start.json','end.json','out','err'))
+                  begin = json.loads((p/'start.json').read_bytes())
+                  end = json.loads((p/'end.json').read_bytes())
+                  verify_receipt(p,begin,end,480 if key == server else 180)
+                  normalized(err)
+                  lines = normalized(out).split('\n')
+                  matches = [re.fullmatch('('+ident+'): test',s,re.ASCII) for s in lines[:-1]]
+                  names = sorted((m[1] for m in matches if m),key=str.encode)
+                  valid = (not rc and not expired and not interrupted and end == current['receipt'] and end['clean']
+                           and begin['sequence'] == end['sequence'] and tuple(begin['key']) == key and begin['mode'] == 'list'
+                           and begin['path'] == end['path'] == p.name and begin['start'] == end['start']
+                           and begin['until'] == current['until'] and end['dispatched'] and not end['signal']
+                           and end['drained'] and not end['interrupted'] and not end['timeout'] and end['rc'] == 0
+                           and Path(begin['cwd']) == workspace
+                           and out.endswith(b'\n') and not lines[-1] and len(names) == len(matches) == len(set(names)) == totals[key])
+              except malformed:
+                  print('invalid-list-evidence')
+              print('list',*key,'valid',valid,'count',len(names),'expected',totals[key])
+              if not valid:
+                  print('stage',diagnose(out,err,'list'))
+                  return []
+              # A bad group digest blocks only that group. Never emit or dispatch an unpinned name.
+              return names
+
+          PY
+      - &report-batches
+        name: Define exact segments and independent default-concurrency reload
+        env: *report-env
+        run: |
+          set -euo pipefail
+          exec 2>/dev/null
+          cat >>"$R/report.py" <<'PY'
+
+          def run_reload(names: list[str]) -> bool:
+              if interrupted or deadline-15 <= monotonic():
+                  print('NOT_RUN reload interrupt-or-budget')
+                  return False
+              current.clear()
+              current.update(mode='reload',key=reload_key)
+              rc,out,err,expired = invoke([*cargo,'--test','config_reload','--',*pretty],240)
+              valid = False
+              try:
+                  suite = audit_suite(reload_key,current['path'])
+                  valid = (suite['ok'] and suite['rows'] == dict.fromkeys(names,'ok') and len(names) == 16
+                           and first in names and deletion in names)
+                  print('reload',suite['reason'],'N',suite['n'],'observed',suite.get('five','unknown'),'long',suite['long'])
+                  for name in names:
+                      print('reload parent',name,suite['rows'].get(name,'unknown'))
+                      if suite['complete'] and suite['rows'].get(name) == 'failed':
+                          report_failure(reload_key,name,suite)
+              except malformed:
+                  print('reload missing-or-invalid')
+              if not valid:
+                  print('stage',diagnose(out,err,'execute'))
+              print('reload default concurrency','16/16' if valid else 'unconfirmed')
+              return valid and not expired and not rc and not interrupted
+
+          def run_group(target: list[str], group: str, names: list[str], batch: list[str]) -> bool:
+              key = server if target == ['--lib'] else ('ref-server','test',target[1])
+              until = monotonic()+remaining[group]
+              cases = [(key,n) for n in batch]
+              matched = pinned(group,names)
+              print('GROUP',group,'count',len(names),'expected',pins[group][0],'matched',matched,'batch',len(batch))
+              if (not matched or not set(batch) <= set(names) or len(set(batch)) != len(batch)
+                      or scheduled.intersection(cases)):
+                  print('NOT_RUN',group,'collection-or-schedule-invalid')
+                  for case in priority:
+                      if case in cases and case not in scheduled:
+                          record(case,'NOT_RUN',reason='collection')
+                  remaining[group] = until-monotonic()
+                  print('segment',group,'ok',False,f'remaining={remaining[group]:.3f}s')
+                  return False
+              expected.update((key,n) for n in names)
+              scheduled.update(cases)
+              planned.extend(cases)
+              valid = True
+              for case in cases:
+                  name = case[1]
+                  if interrupted or min(until,deadline-15) <= monotonic():
+                      valid = False
+                      print('NOT_RUN',group,name,'dispatched=False reason=interrupt-or-budget')
+                      if case in priority:
+                          record(case,'NOT_RUN',reason='interrupt-or-budget')
+                      continue
+                  current.clear()
+                  current.update(mode='exact',key=key,name=name,total=totals[key],group_end=until)
+                  rc,out,err,expired = invoke([*cargo,*target,'--','--exact',name,'--test-threads=1',*pretty],90)
+                  if current['dispatched']:
+                      attempted.add(case)
+                      order.append(case)
+                  if case in priority:
+                      result = first_evidence(name,current['path'],totals[key])
+                      state = result['state']
+                      record(case,**result)
+                      ok = state == 'PASS'
+                  else:
+                      try:
+                          ok = confirmed(out,name,current['path']/'parent')
+                      except malformed:
+                          print('parent',name,'unknown counts=unknown')
+                          ok = False
+                      state = 'PASS' if ok else 'NOT_RUN' if not current['dispatched'] else 'TIMEOUT' if expired else 'NONPASS'
+                  if ok and current['dispatched'] and not rc and not expired and not interrupted:
+                      passed.add(case)
+                  else:
+                      valid = False
+                      print('stage',diagnose(out,err,'execute'),'evidence' if not rc else 'process')
+                  print('exact',group,name,state)
+              remaining[group] = until-monotonic()
+              valid = valid and remaining[group] >= 0
+              print('segment',group,'ok',valid,f'remaining={remaining[group]:.3f}s')
+              return valid
+          PY
+      - &report-targets
+        name: Define fixed target inventory and bounded Cargo runner
+        env: *report-env
+        run: |
+          set -euo pipefail
+          exec 2>/dev/null
+          cat >>"$R/report.py" <<'PY'
+
+          # Inventory is independent of the build stream; no path layout or stem inference.
+          libs = 'client config llm mcp proto server sys tools win-install'.split()
+          bins = {'server':'ref-server', 'tui':'ref', 'web':'ref-web'}
+          integrations = {
+              'llm':'transport', 'mcp':'http stdio', 'win-install':'ownership',
+              'server':('agent_switch config_reload engine explicit_url goal instructions mock mock_backend '
+                        'mock_cleanup notify observer question shell_complete standalone subscriptions ws'),
+              'web':'access channel image_get instances mock observer tls web',
+          }
+          packages = {'ref-'+p:workspace/'crates'/p for p in set(libs)|set(bins)}
+          # Counts use the same reviewed order as the literal target lists, never the artifact stream.
+          lib_counts = [19,63,64,6,30,284,16,61,0]
+          bin_counts = [0,400,72]
+          it_counts = {'llm':[12], 'mcp':[8,7], 'win-install':[0],
+                       'server':[15,16,59,1,16,7,26,3,2,12,9,11,2,3,33,11],
+                       'web':[9,10,5,8,8,10,7,19]}
+          inventory, sizes, docs = {}, {}, {}
+          for lib,n in zip(libs,lib_counts,strict=True):
+              pkg = 'ref-'+lib
+              name = pkg.replace('-','_')
+              inventory[pkg,'lib',name] = packages[pkg]/'src/lib.rs'
+              sizes[pkg,'lib',name] = n
+              docs[name] = (pkg,'doc',name)
+          for (folder,name),n in zip(bins.items(),bin_counts,strict=True):
+              pkg = 'ref-'+folder
+              inventory[pkg,'bin',name] = packages[pkg]/'src/main.rs'
+              sizes[pkg,'bin',name] = n
+          for folder,targets in integrations.items():
+              pkg = 'ref-'+folder
+              for name,n in zip(targets.split(),it_counts[folder],strict=True):
+                  inventory[pkg,'test',name] = packages[pkg]/'tests'/(name+'.rs')
+                  sizes[pkg,'test',name] = n
+          empty_allowed = {('ref-server','bin','ref-server'), ('ref-win-install','lib','ref_win_install'),
+                           ('ref-win-install','test','ownership')}
+          build = workspace/'target'
+          malformed = (OSError,ValueError,KeyError,TypeError,AttributeError,IndexError,subprocess.SubprocessError)
+          stats = Counter()
+          doc_stream = []
+
+          def runner(argv: list[str], root: Path, deadline: float) -> int:
+              raw = Path(argv[0])
+              exe = raw.resolve()
+              mode = 'invalid'
+              host = os.environ.get('CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER')
+              if (host == f'python3 -I -u {root}/report.py runner' and not raw.is_symlink() and exe.is_file() and os.access(exe,os.X_OK)
+                      and Path.cwd() in packages.values() and not (root/'unreaped').exists()):
+                  if exe.is_relative_to(build) and argv[1:] == pretty:
+                      mode = 'binary'
+                  elif (exe.parent.parent == Path(tempfile.gettempdir()).resolve()
+                        and re.fullmatch(r'rustdoctest[\w-]+',exe.parent.name) and exe.name == 'rust_out'
+                        and Path.cwd() in [packages[k[0]] for k in docs.values()]):
+                      mode = 'doc'
+              current.update(mode=mode,exe=str(exe))
+              if mode == 'invalid' or interrupted or (root/'stopped').exists() or deadline-15 <= monotonic():
+                  p = Path(tempfile.mkdtemp(dir=root))
+                  with os.fdopen(os.open(p/'start.json', os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600),'w') as f:
+                      json.dump(dict(**current,path=p.name,cwd=str(Path.cwd()),start=monotonic(),
+                                     sequence=time.monotonic_ns(),rejected=mode=='invalid'),f)
+                  return 125
+              rc,_,_,expired = invoke(argv, min(240,deadline-15-monotonic()))
+              if interrupted:
+                  (root/'stopped').touch(mode=0o600)
+              if expired:
+                  return 124
+              if interrupted or cleanup_issues:
+                  return 125
+              return 128-rc if rc < 0 else rc
+
+          def artifacts(stdout: Path) -> dict[Path, tuple[str,str,str]]:
+              entries = []
+              with stdout.open('rb') as stream:
+                  for line in stream:
+                      try:
+                          if not line.endswith(b'\n') or controls.search(line.decode()) or '\ufffd' in line.decode():
+                              raise ValueError('event')
+                          msg = json.loads(line)
+                          reason = msg['reason']
+                          if reason == 'build-finished':
+                              stats['built'] = int(msg['success'] is True and line.endswith(b'\n'))
+                              doc_stream.extend(stream)
+                              break
+                          if reason == 'compiler-message':
+                              info = msg['message']
+                              if info['level'] == 'error':
+                                  manifest = Path(msg['manifest_path']).resolve()
+                                  pkg = next((k for k,v in packages.items() if manifest == v/'Cargo.toml'),None)
+                                  current['key'] = (pkg or 'unknown','compile','')
+                                  stats['compiler-errors'] += 1
+                                  code = (info.get('code') or {}).get('code','')
+                                  if re.fullmatch('E[0-9]{4}',code):
+                                      print('compiler',code)
+                                  if info['message'].startswith(('linking with','linker ')):
+                                      stats['link'] += 1
+                                  for span in info['spans']:
+                                      if span['is_primary']:
+                                          loc = location(span['file_name'],span['line_start'],span['column_start'])
+                                          if loc != 'unknown':
+                                              print('location',loc)
+                              continue
+                          if reason == 'build-script-executed':
+                              continue
+                          if reason != 'compiler-artifact':
+                              raise ValueError('reason')
+                          if msg['profile']['test'] is not True or not msg['executable']:
+                              continue
+                          stats['artifacts'] += 1
+                          target = msg['target']
+                          manifest = Path(msg['manifest_path']).resolve()
+                          pkg = next((k for k,v in packages.items() if manifest == v/'Cargo.toml'), None)
+                          kind, = target['kind']
+                          key = pkg,kind,target['name']
+                          exe = Path(msg['executable']).resolve()
+                          if (key not in inventory or Path(target['src_path']).resolve() != inventory[key]
+                                  or not exe.is_relative_to(build) or not exe.is_file() or not os.access(exe,os.X_OK)):
+                              raise ValueError('unrecognized')
+                          entries.append((exe,key))
+                      except malformed:
+                          stats['bad-event'] += 1
+              paths = Counter(path for path,key in entries)
+              identities = Counter(key for path,key in entries)
+              unique = {path:key for path,key in entries if paths[path] == identities[key] == 1}
+              stats['conflicts'] += len(entries)-len(unique)
+              return unique
+          PY
+      - &report-audit
+        name: Define independent workspace coverage audit
+        env: *report-env
+        run: |
+          set -euo pipefail
+          exec 2>/dev/null
+          cat >>"$R/report.py" <<'PY'
+
+          def workspace_receipt(key, p, begin, end):
+              private_files(p,('start.json','end.json','out','err'))
+              verify_receipt(p,begin,end)
+              print('START',*key,f"at={begin['start']-(deadline-1200):.3f}s limit={begin['until']-begin['start']:.3f}s")
+              print('END',*key,'dispatched',end['dispatched'],'interrupted',end['interrupted'],
+                    f"rc={end['rc']} signal={end['signal']} elapsed={end['elapsed']:.3f}s",
+                    f"timeout={end['timeout']} immediate={end['clean']} drained={end['drained']}")
+
+          def audit_workspace(stdout: Path, stderr: Path, root: Path, rc: int) -> int:
+              mapping = artifacts(stdout)
+              raw = stderr.read_bytes()
+              if raw and not raw.endswith(b'\n'):
+                  stats['bad-channel'] += 1
+              original = raw.decode(errors='replace').replace('\r','\n').split('\n')
+              labels = []
+              for row in original:
+                  original_line = row.strip(' \t')
+                  line = ansi.sub('', original_line).strip(' \t')
+                  for word in ['Running','Doc-tests']:
+                      stats[word+'-raw'] += int(original_line.startswith(word+' '))
+                      stats[word] += int(line.startswith(word+' '))
+                  if line.startswith('timeout: sending signal '):
+                      stats['outer-timeout'] += 1
+                  if line.startswith('Doc-tests'):
+                      m = re.fullmatch(r'Doc-tests +([A-Za-z0-9_-]+)',line)
+                      labels.append(docs.get(m[1].replace('-','_')) if m else None)
+                  if controls.search(line) or '\ufffd' in line:
+                      stats['bad-channel'] += 1
+              stats['cleanup'] = int((root/'unreaped').exists() or any(root.glob('*/active')))
+              stats['budget'] += int((root/'stopped').exists())
+              if rc or not stats['built']:
+                  stage = diagnose(b'',raw,'execute')
+                  print('stage', 'outer-timeout' if stats['outer-timeout'] else 'link' if stats['link'] else stage)
+              starts = defaultdict(list)
+              seen = set()
+              complete = {}
+              successful = set()
+              records = {}
+              sequences = set()
+              for p in root.iterdir():
+                  if not p.is_dir():
+                      continue
+                  stats['start-files'] += int((p/'start.json').is_file())
+                  stats['end-files'] += int((p/'end.json').is_file())
+                  try:
+                      begin = json.loads((p/'start.json').read_bytes())
+                      if begin['path'] != p.name or 'rejected' in begin:
+                          if begin.get('rejected') is False:
+                              stats['budget'] += 1
+                          raise ValueError('dispatch')
+                      if (p.is_symlink() or p.stat().st_mode & 0o777 != 0o700
+                              or type(begin['sequence']) is not int or begin['sequence'] in sequences):
+                          raise ValueError('identity')
+                      sequences.add(begin['sequence'])
+                      exe = Path(begin['exe'])
+                      if begin['mode'] == 'doc':
+                          stats['doc-tools'] += 1
+                          end = json.loads((p/'end.json').read_bytes())
+                          workspace_receipt(('doc-tool',),p,begin,end)
+                          if (end['path'] != p.name or end['start'] != begin['start'] or end['rc'] != 0
+                                  or end['interrupted'] or not end['clean'] or end['timeout'] or not end['drained']
+                                  or not end['dispatched'] or end['signal'] or end['sequence'] != begin['sequence']
+                                  or not begin['start'] <= end['end'] <= deadline
+                                  or not begin['start'] < begin['until'] <= min(deadline-15,begin['start']+240)
+                                  or end['elapsed'] != end['end']-begin['start']):
+                              raise ValueError('doc-tool')
+                          continue
+                      key = mapping[exe]
+                      if begin['mode'] != 'binary' or Path(begin['cwd']) != packages[key[0]]:
+                          raise ValueError('identity')
+                      starts[key].append(p)
+                  except malformed:
+                      stats['orphan'] += 1
+              for key in sorted(inventory):
+                  paths = starts[key]
+                  if not paths:
+                      stats['unpaired'] += int(key in mapping.values())
+                      print(*key,'no-start' if key in mapping.values() else 'no-artifact')
+                      continue
+                  seen.add(key)
+                  if len(paths) != 1:
+                      stats['conflicts'] += len(paths)
+                      print(*key, 'duplicate-start')
+                      continue
+                  p = paths[0]
+                  try:
+                      begin = json.loads((p/'start.json').read_bytes())
+                      end = json.loads((p/'end.json').read_bytes())
+                      if end['rc'] is None:
+                          stats['budget'] += 1
+                          seen.remove(key)
+                      elif type(end['rc']) is not int:
+                          raise ValueError('rc')
+                      if type(end['timeout']) is bool:
+                          stats['binary-timeout'] += int(end['timeout'] and end['rc'] is not None)
+                      stats['cleanup'] += int(not end['clean'])
+                      workspace_receipt(key,p,begin,end)
+                      suite = audit_suite(key,p)
+                      print('parent totals',*key,'counts',suite.get('five','unknown'),'nested',suite.get('nested','unknown'))
+                      stats['summaries'] += suite['tails']
+                      stats['long'] += suite['long']
+                      a,b,c = suite['counts']
+                      n = suite['n']
+                      gap = n-a-b-c if n is not None and type(a) is int and n >= a+b+c else 'unknown'
+                      print(*key,suite['reason'],'N',n if n is not None else 'unknown','expected',sizes[key],
+                            'closed' if suite['complete'] else 'partial',
+                            f"passed={a} failed={b} ignored={c} gap={gap} long={suite['long']}")
+                      if suite['complete'] and not suite['ok']:
+                          # Only known keys can be named. Never assign one thread's panic to another.
+                          known = {name for k,name in priority if k == key}
+                          if key == sys_key:
+                              known.update([slow,'tests::terminate_and_kill_tree'])
+                          for group in pins:
+                              target = ('ref-server','test',group[5:]) if group.startswith('test-') else server
+                              if target == key:
+                                  names = select_group(group,suite['rows'])
+                                  if pinned(group,names):
+                                      known.update(names)
+                          for name in sorted(known.intersection(suite['sections'])):
+                              report_failure(key,name,suite)
+                      if suite['complete']:
+                          records[key] = suite['rows']
+                          complete[key] = suite['counts']
+                          if suite['ok']:
+                              successful.add(key)
+                  except malformed:
+                      stats['bad-receipt'] += 1
+                      try:
+                          partial = Counter(parent_rows(p/'parent').values())
+                          data = (p/'out').read_bytes()
+                          head = ansi.sub('',data.decode(errors='replace')).replace('\r','\n').lstrip(' \t\n').split('\n')[0]
+                          h = header.fullmatch(head)
+                          print(*key,'incomplete N',int(h[1].split()[0]) if h else 'unknown',
+                                'partial ok/failed/ignored',partial['ok'],partial['failed'],partial['ignored'])
+                      except malformed:
+                          print(*key,'incomplete partial unknown')
+
+              return audit_coverage(mapping,labels,seen,complete,successful,records,rc)
+          PY
+      - &report-coverage
+        name: Verify document pairs, target counts and required closed parents
+        env: *report-env
+        run: |
+          set -euo pipefail
+          exec 2>/dev/null
+          cat >>"$R/report.py" <<'PY'
+
+          def audit_coverage(mapping,labels,seen,complete,successful,records,rc) -> int:
+              # Only rustdoc can write post-build stdout. Never shift a later suite
+              # onto a missing header: reconcile the complete two streams first.
+              doc_targets = set(docs.values())
+              seen.update(doc_targets.intersection(labels))
+              segments = []
+              pending = None
+              outcomes = Counter()
+              valid = len(labels) == 9 and set(labels) == doc_targets and stats['built'] == 1
+              for line in doc_stream:
+                  text = ansi.sub('',line.decode(errors='replace')).strip(' \t\r\n')
+                  if not line.endswith(b'\n') or controls.search(text) or '\ufffd' in text:
+                      valid = False
+                  if not text:
+                      continue
+                  if h := header.fullmatch(text):
+                      if pending is not None:
+                          valid = False
+                      pending = int(h[1].split()[0])
+                      outcomes.clear()
+                  elif m := summary.fullmatch(text):
+                      stats['doc-summaries'] += 1
+                      a,b,c,d,e = map(int,m.groups()[1:])
+                      if (pending != a+b+c or d or e or b or c or m[1] != 'ok'
+                              or a != outcomes['ok'] or outcomes['failed'] or outcomes['ignored']):
+                          valid = False
+                      segments.append((a,b,c))
+                      pending = None
+                  elif pending is not None and (case := re.fullmatch(r'test .+ \.\.\. (ok|FAILED|ignored)',text)):
+                      outcomes[case[1].lower()] += 1
+                  elif pending is None and re.fullmatch(r'all doctests ran in [0-9.]+s; merged doctests compilation took [0-9.]+s',text):
+                      continue
+                  else:
+                      valid = False
+              if valid and pending is None and len(segments) == 9:
+                  for key,counts in zip(labels,segments,strict=True):
+                      print(*key,'closed passed/failed/ignored', *counts)
+                      complete[key] = counts
+                      successful.add(key)
+              else:
+                  print('docs unverified labels',len(labels),'segments',len(segments))
+                  for key in sorted(doc_targets - seen):
+                      print(*key,'missing-doc')
+
+              library = records.get(server,{})
+              checks = [len(library) == 284 and digest(library) == lib_digest,
+                        set(records) == set(sizes) and all(len(records[k]) == n for k,n in sizes.items()),
+                        {k for k,n in sizes.items() if not n} == empty_allowed]
+              roster = set()
+              focus_ok = 0
+              for group,pin in pins.items():
+                  key = ('ref-server','test',group[5:]) if group.startswith('test-') else server
+                  rows = records.get(key,{})
+                  names = select_group(group,rows)
+                  matched = pinned(group,names)
+                  count = sum(rows[n]=='ok' for n in names)
+                  if matched:
+                      roster.update((key,n) for n in names)
+                      focus_ok += count
+                  print('focus',group,'matched',matched,'passed',count,'expected',pin[0])
+                  checks.append(matched and count == pin[0])
+              matched = roster_ok(roster)
+              checks.append(focus_ok == 137 and matched)
+              print('server closed focus',focus_ok,'expected',137,'library-match',checks[0],'target-sizes',checks[1],'roster',matched)
+              rows = records.get(sys_key,{})
+              matched = (len(rows) == 16 and set(rows.values()) == {'ok'} and slow in rows
+                         and 'tests::terminate_and_kill_tree' in rows
+                         and digest(rows) == '48dda6b2d25ed7d9f06a1363533aa45eba7c931b91b20b158415ec6ee1e9e8ba')
+              checks.append(matched)
+              print('sys closed matched',matched,'count',len(rows))
+              for key,name in [*priority, *((server,n) for n in store_cases), (reload_key,deletion),
+                               (reload_key,first), (server,'subscription_store::tests::migration_at_table_limit'),
+                               (server,'subscription_store::tests::migration_is_per_row'),
+                               (('ref-proto','lib','ref_proto'),'tests::compat::config_subscription_fields_optional_and_roundtrip'),
+                               (('ref-proto','lib','ref_proto'),'tests::compat::reset_target_is_explicit'),
+                               (('ref-proto','lib','ref_proto'),'tests::compat::reset_preview_keeps_draft_changes_distinct_from_saved_ids'),
+                               (('ref-proto','lib','ref_proto'),'tests::fixtures::fixtures_are_up_to_date'),
+                               (('ref-proto','lib','ref_proto'),'tests::bindings::typescript_bindings_are_up_to_date')]:
+                  ok = records.get(key,{}).get(name) == 'ok'
+                  print('required',*key,name,records.get(key,{}).get(name,'unverified'))
+                  checks.append(ok)
+              ignored = {(key,name) for key,rows in records.items() for name,state in rows.items() if state == 'ignored'}
+              checks.append(ignored == {(('ref-config','lib','ref_config'),'tests::real_config_sanity')})
+              print('native ignore only',checks[-1])
+              for name in ('Running-raw','Running','Doc-tests-raw','Doc-tests','built','artifacts','start-files',
+                           'end-files','doc-tools','summaries','doc-summaries','long','budget','binary-timeout',
+                           'outer-timeout','cleanup','orphan','unpaired','conflicts','bad-event','bad-channel',
+                           'bad-receipt','compiler-errors'):
+                  print(name,stats[name])
+              expected = set(inventory)|doc_targets
+              for label,targets in [('binaries',set(inventory)),('docs',doc_targets),('workspace',expected)]:
+                  done = targets.intersection(complete)
+                  a,b,c = (sum(complete[k][i] for k in done) for i in range(3))
+                  print(label,f'expected={len(targets)} started={len(targets & seen)} completed={len(done)}',
+                        f'incomplete={len((targets & seen)-done)} not_seen={len(targets-seen)}',
+                        f'closed_only collected={a+b+c} executed={a+b} passed={a} failed={b} ignored={c} measured=0 filtered=0',
+                        'unconfirmed_cases',0 if done == targets else 'unknown')
+              bad = ('compiler-errors','budget','outer-timeout','binary-timeout','cleanup','orphan','unpaired',
+                     'conflicts','bad-event','bad-channel','bad-receipt')
+              # A drift check on closed records only, never a substitute for the 49 receipts.
+              checks.append(done == expected and (a+b+c,a+b,c) == (1344,1343,1))
+              print('workspace-counts-match', checks[-1])
+              return int(not (all(checks) and successful == seen == expected and len(expected) == 49 and not rc
+                              and stats['artifacts'] == len(mapping) == 40 and stats['built']
+                              and stats['start-files'] == stats['end-files'] == 40 + stats['doc-tools']
+                              and not any(stats[k] for k in bad)))
+          PY
+      - &report-entry
+        name: Select focus, sys-exact, runner or audit (no raw fallback)
+        env: *report-env
+        run: |
+          set -euo pipefail
+          exec 2>/dev/null
+          cat >>"$R/report.py" <<'PY'
+
+          try:
+              started = monotonic()
+              mode = sys.argv[1]
+              meta = root.stat()
+              script = root/'report.py'
+              identity = f'{meta.st_dev}:{meta.st_ino}:{meta.st_mode & 0o777:o}:{meta.st_uid}'
+              if (identity != os.environ['REPORT_ID'] or meta.st_uid != os.geteuid() or meta.st_mode & 0o777 != 0o700
+                      or root.parent != Path(os.environ['RUNNER_TEMP']) or not re.fullmatch(r'rc12\.[A-Za-z0-9]{8}',root.name)
+                      or script != Path(__file__) or script.is_symlink() or not script.is_file()
+                      or script.stat().st_mode & 0o777 != 0o600 or script.stat().st_nlink != 1):
+                  raise ValueError('private-root')
+              if mode in ('focus','sys-exact','runner'):
+                  signal.signal(signal.SIGTERM, interrupt)
+                  signal.signal(signal.SIGINT, interrupt)
+              if mode != 'runner':
+                  sources = {s:s for s in subprocess.check_output(['git','ls-tree','-rz','--name-only',os.environ['SOURCE'],'--','crates']).decode().split('\0')
+                             if re.fullmatch(r'crates/[a-zA-Z0-9_/-]+\.rs',s)}
+              if sys.argv[1:] == ['sys-exact']:
+                  deadline = started + 270
+                  current.update(mode='exact', key=sys_key, name=slow, total=16)
+                  rc,out,err,expired = invoke(['cargo','test','--locked','--color','never','-p','ref-sys','--lib',
+                                               '--','--exact',slow,'--test-threads=1',*pretty],240)
+                  valid = False
+                  try:
+                      valid = confirmed(out,slow,current['path']/'parent')
+                  except malformed:
+                      print('sys-exact missing-or-invalid')
+                  if not valid:
+                      print('stage', diagnose(out,err,'execute'))
+                  status = int(not (valid and current['dispatched'] and not rc and not expired and not cleanup_issues
+                                    and not interrupted and monotonic() <= deadline))
+                  print('sys-exact', 'FAIL' if status else 'PASS', 'cleanup',cleanup_issues,
+                        'parent=ok counts=1/0/0/0/15' if valid else 'unverified')
+              elif sys.argv[1:] == ['focus']:
+                  deadline = started + 24*60
+                  with os.fdopen(os.open(root/'deadline', os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600),'w') as f:
+                      f.write(str(deadline))
+                  remaining = dict.fromkeys(pins,240.0)
+                  segments = defaultdict(list)
+                  expected,scheduled,attempted,passed = set(),set(),set(),set()
+                  receipts = dict.fromkeys(priority,'UNKNOWN')
+                  planned = []
+                  order = []
+                  lib_target = ['--lib']
+                  sub_target = ['--test','subscriptions']
+                  reload_target = ['--test','config_reload']
+                  patch,sub,reload = 'subscription_patch','test-subscriptions','test-config_reload'
+                  library = collect(lib_target)
+                  patch_names = select_group(patch,library)
+                  library_ok = len(library) == totals[server] and digest(library) == lib_digest
+                  print('full library matched',library_ok)
+                  segments[patch].append(run_group(lib_target,patch,patch_names,m4_unit))
+                  sub_names = collect(sub_target)
+                  segments[sub].append(run_group(sub_target,sub,sub_names,m4_it))
+                  segments[patch].append(run_group(lib_target,patch,patch_names,[cross[1]]+unit_cases))
+                  segments[sub].append(run_group(sub_target,sub,sub_names,integration_cases))
+                  reload_names = collect(reload_target)
+                  segments[reload].append(run_group(reload_target,reload,reload_names,[first]))
+                  reload_pass = run_reload(reload_names) if pinned(reload,reload_names) else None
+                  segments[reload].append(run_group(reload_target,reload,reload_names,[n for n in reload_names if n != first]))
+                  for group in pins:
+                      if not group.startswith('test-'):
+                          names = select_group(group,library)
+                          batch = [n for n in names if (server,n) not in priority]
+                          segments[group].append(run_group(lib_target,group,names,batch))
+                  for test in ['observer','subscriptions','ws']:
+                      target = ['--test',test]
+                      group = 'test-'+test
+                      names = sub_names if group == sub else collect(target)
+                      batch = [n for n in names if (('ref-server','test',test),n) not in priority]
+                      segments[group].append(run_group(target,group,names,batch))
+                  lib = sum(k == server for k,n in passed)
+                  stages = {**dict.fromkeys(pins,1),patch:3,sub:3,reload:2}
+                  missing = [g for g in pins if len(segments[g]) != stages[g] or not all(segments[g])]
+                  for label,keys in [('paired',paired),('green-only',[cross]),('first-six',first_six),('priority',priority)]:
+                      states = Counter(receipts[case] for case in keys)
+                      print(label,'total',len(keys),*(f'{k}={states[k]}' for k in ('PASS','FAIL','NOT_RUN','INCOMPLETE','UNKNOWN')))
+                  ordered = (order == planned and order[:29] == priority and order[29:30] == [(reload_key,first)])
+                  roster = roster_ok(expected)
+                  print('ordered',ordered,'roster',roster,'failed-or-incomplete groups',*missing)
+                  print('reload independent','not-run' if reload_pass is None else 'pass' if reload_pass else 'fail')
+                  print(f'focus lib={lib}/68 integrations={len(passed)-lib}/69 passed={len(passed)}/137',
+                        f'attempted={len(attempted)} nonpass={len(attempted-passed)} not_dispatched={137-len(attempted)}',
+                        f'cleanup={cleanup_issues} elapsed={monotonic()-started:.2f}s')
+                  status = int(not (library_ok and roster and len(segments) == 10 and not missing and reload_pass and lib == 68
+                                    and states['PASS'] == 29 and ordered and len(order) == len(expected) == 137
+                                    and expected == scheduled == attempted == passed
+                                    and not cleanup_issues and not interrupted and monotonic() <= deadline))
+              else:
+                  deadline = float((root/'deadline').read_text())
+                  if mode == 'runner' and len(sys.argv) >= 3:
+                      status = runner(sys.argv[2:],root,deadline)
+                  elif mode == 'audit' and len(sys.argv) == 3:
+                      status = audit_workspace(root/'cargo.out',root/'cargo.err',root,int(sys.argv[2]))
+                  else:
+                      raise ValueError('mode')
+              if mode in ('focus','sys-exact'):
+                  print('first_rc',first_rc,'interrupted',interrupted,'audit',status)
+                  status = first_rc or status or int(bool(interrupted))
+          except BaseException:
+              print('GROUP_NOT_REAPED' if (root/'unreaped').exists() else 'REPORT_EXCEPTION',file=sys.stderr if sys.argv[1:2] == ['runner'] else sys.stdout)
+              if sys.argv[1:2] == ['runner']:
+                  (root/'stopped').touch(mode=0o600)
+              status = first_rc or 125
+          if status < 0:
+              status = 128-status
+          sys.exit(status)
+          PY
+      - name: 22 paired, cross, old six, T, full config_reload and balance of 137 distinct exact cases
+        id: focus
+        timeout-minutes: 26
+        env: *report-env
+        run: |
+          set -euo pipefail
+          unset GITHUB_OUTPUT GITHUB_ENV GITHUB_PATH GITHUB_STEP_SUMMARY GITHUB_STATE
+          if python3 -I -u "$R/report.py" focus 2>/dev/null; then rc=0; else rc=$?; fi
+          echo "focus rc=$rc"
+          exit "$rc"
+      - name: Verify source after focused tests
+        if: ${{ !cancelled() && (steps.focus.outcome == 'success' || steps.focus.outcome == 'failure') }}
+        run: *verify-script
+      - &clean-reports
+        name: Delete private diagnostics
+        if: ${{ !cancelled() && steps.report.outputs.root != '' }}
+        env: *report-env
+        run: |
+          set -euo pipefail
+          exec 2>/dev/null
+          [[ ${R%/*} == "$RUNNER_TEMP" && ${R##*/} =~ ^rc12\.[A-Za-z0-9]{8}$ && -d $R && ! -L $R ]]
+          identity=$(stat -c '%d:%i:%a:%u' -- "$R")
+          [[ $identity == "$REPORT_ID" && $identity == *:700:"$EUID" ]]
+          shopt -s nullglob
+          active=("$R"/*/active)
+          if [[ -e $R/unreaped || -L $R/unreaped || ${#active[@]} != 0 ]]; then
+            echo UNSAFE_CLEANUP
+            exit 1
+          fi
+          rm -rf -- "$R" 2>/dev/null || { echo CLEANUP_FAILED; exit 1; }
+          [[ ! -e $R && ! -L $R ]]
+          echo CLEANUP_OK
+
+  workspace-test:
+    if: *diagnostic
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - *checkout-source
+      - *verify-source
+      - *setup-pnpm
+      - *setup-node
+      - *web-install
+      - *web-versions
+      - *vite-assets
+      - *stable
+      - *rust-versions
+      - *verify-source
+      - &require-sleep
+        name: Verify external sleep prerequisite
+        run: |
+          set -euo pipefail
+          if command_path=$(type -P sleep 2>/dev/null) && [[ -f $command_path && -x $command_path ]] &&
+              "$command_path" 0 >/dev/null 2>&1; then
+            echo SLEEP_PREREQUISITE_OK
+          else
+            echo SLEEP_PREREQUISITE_FAILED
+            exit 1
+          fi
+      - *report-core
+      - *report-invoke
+      - *report-suites
+      - *report-findings
+      - *report-groups
+      - *report-batches
+      - *report-targets
+      - *report-audit
+      - *report-coverage
+      - *report-entry
+      - name: Single workspace run at default concurrency and independent receipt audit
+        id: tests
+        timeout-minutes: 22
+        env: *report-env
+        run: |
+          set -euo pipefail
+          exec 2>/dev/null
+          unset GITHUB_OUTPUT GITHUB_ENV GITHUB_PATH GITHUB_STEP_SUMMARY GITHUB_STATE
+          host=$(rustc -Vv)
+          grep -Fxq 'host: x86_64-unknown-linux-gnu' <<<"$host"
+          [[ $R == /* && ! $R =~ [[:space:]] ]]
+          (umask 077; set -C; : >"$R/cargo.out"; : >"$R/cargo.err"; python3 -I -c 'import time; print(time.monotonic()+1200)' >"$R/deadline")
+          export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="python3 -I -u $R/report.py runner"
+          if timeout --verbose --signal=TERM --kill-after=15s 20m cargo test --workspace --locked --no-fail-fast \
+              --color never --message-format=json -- --format pretty --color never >"$R/cargo.out" 2>"$R/cargo.err"; then
+            rc=0
+          else
+            rc=$?
+          fi
+          if python3 -I -u "$R/report.py" audit "$rc" 2>/dev/null; then audit=0; else audit=$?; fi
+          echo "workspace rc=$rc audit=$audit"
+          if (( rc )); then exit "$rc"; fi
+          exit "$audit"
+      - name: Verify full source after workspace tests
+        if: ${{ !cancelled() && (steps.tests.outcome == 'success' || steps.tests.outcome == 'failure') }}
+        run: *verify-script
+      - name: Verify fixtures and generated TypeScript stayed read-only
+        if: ${{ !cancelled() && (steps.tests.outcome == 'success' || steps.tests.outcome == 'failure') }}
+        run: |
+          set -euo pipefail
+          exec 2>/dev/null
+          head=$(git rev-parse --verify HEAD)
+          status=$(git status --porcelain=v1 --untracked-files=all -- crates/proto/fixtures web/src/proto/generated)
+          [[ $head == "$SOURCE" && -z $status ]]
+      - *clean-reports
+
+  sys-exact:
+    if: *diagnostic
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - *checkout-source
+      - *verify-source
+      - *stable
+      - *rust-versions
+      - *verify-source
+      - *require-sleep
+      - *report-core
+      - *report-invoke
+      - *report-suites
+      - *report-findings
+      - *report-groups
+      - *report-batches
+      - *report-targets
+      - *report-audit
+      - *report-coverage
+      - *report-entry
+      - name: Cold exact sys timeout helper and immediate group check
+        id: sys_exact
+        timeout-minutes: 5
+        env: *report-env
+        run: |
+          set -euo pipefail
+          unset GITHUB_OUTPUT GITHUB_ENV GITHUB_PATH GITHUB_STEP_SUMMARY GITHUB_STATE
+          if python3 -I -u "$R/report.py" sys-exact 2>/dev/null; then rc=0; else rc=$?; fi
+          echo "sys-exact rc=$rc"
+          exit "$rc"
+      - name: Verify source after sys exact
+        if: ${{ !cancelled() && (steps.sys_exact.outcome == 'success' || steps.sys_exact.outcome == 'failure') }}
+        run: *verify-script
+      - *clean-reports
