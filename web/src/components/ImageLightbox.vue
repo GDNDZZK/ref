@@ -65,9 +65,12 @@ const currentIndex = computed(() =>
   items.value.length === 0 ? 0 : clamp(localIndex.value, 0, items.value.length - 1),
 )
 const currentItem = computed(() => items.value[currentIndex.value])
-const pictureKey = computed(() =>
-  JSON.stringify([currentIndex.value, currentItem.value?.selectionId, currentItem.value?.url]),
-)
+const pictureKey = computed((): string => {
+  const item = currentItem.value
+  return item?.selectionId !== undefined
+    ? JSON.stringify(['selection', item.selectionId, item.url])
+    : JSON.stringify(['index', currentIndex.value, item?.url])
+})
 const hasMultiple = computed(() => items.value.length > 1)
 const canPrev = computed(() => currentIndex.value > 0)
 const canNext = computed(() => currentIndex.value < items.value.length - 1)
