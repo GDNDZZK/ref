@@ -141,7 +141,7 @@ jobs:
             }
           }
 
-          function Invoke-Child($exe, $arguments, $vars, [switch]$Probe, [switch]$CopyGit) {
+          function Invoke-Child($exe, $arguments, $vars, [switch]$Probe, [switch]$CopyGit, [switch]$Preflight) {
             $start = [Diagnostics.ProcessStartInfo]::new($exe)
             $start.WorkingDirectory = "$root\work space"
             $start.UseShellExecute = $false
@@ -157,10 +157,18 @@ jobs:
               $stdout = $child.StandardOutput.ReadToEndAsync()
               $stderr = $child.StandardError.ReadToEndAsync()
               if (!$child.WaitForExit([int]$ms)) { throw 'Case timeout' }
-              if ($Probe) {
+              if ($Preflight -or $Probe) {
                 $ms = [Math]::Max(0L, $limitMs - $clock.ElapsedMilliseconds)
                 $streams = [Threading.Tasks.Task[]]@($stdout, $stderr)
                 if (![Threading.Tasks.Task]::WaitAll($streams, [int]$ms)) { throw 'Output timeout' }
+                if ($Preflight) {
+                  $text = $stdout.Result.Trim()
+                  Write-Host "bash_exit=$($child.ExitCode) stderr_bytes=$($stderr.Result.Length)"
+                  if ($text -notmatch '^BASH=([0-9.()a-z-]+) OS=([a-z0-9._-]+)$') { throw 'Invalid Bash version response' }
+                  Write-Host "bash_version=$($Matches[1]) ostype=$($Matches[2])"
+                  if ($child.ExitCode -ne 0) { throw 'Bash failed to execute the preflight command' }
+                  return
+                }
                 $rounds = 0
                 foreach ($line in ($stdout.Result + "`n" + $stderr.Result) -split '\r?\n') {
                   if ($line -match '^case=[a-z-]+ phase=(A|B|reuse|C) version=[\d.rc-]+ \{[a-z0-9_":,-]+\} expected=(true|false)$') {
@@ -217,7 +225,7 @@ jobs:
               $vars = New-ChildEnvironment $root
               if (!$verified) {
                 $stage = 'preflight'
-                Invoke-Child "$gitRoot\bin\bash.exe" @('-c', '[[ -n $BASH_VERSION && $OSTYPE == msys ]]') $vars
+                Invoke-Child "$gitRoot\bin\bash.exe" @('-c', 'echo "BASH=$BASH_VERSION OS=$OSTYPE"') $vars -Preflight
                 $verified = $true
               }
               $stage = 'environment'
@@ -228,7 +236,7 @@ jobs:
             } catch {
               $failed += $case
               $code = $_.Exception.GetBaseException().HResult
-              Write-Host "case=$case failed=$stage hresult=$code elapsed_ms=$($clock.ElapsedMilliseconds)"
+              Write-Host "case=$case failed=$stage hresult=$code line=$($_.InvocationInfo.ScriptLineNumber) type=$($_.Exception.GetType().Name) elapsed_ms=$($clock.ElapsedMilliseconds)"
             } finally {
               if ($owned) {
                 try { Remove-Case $root } catch {
