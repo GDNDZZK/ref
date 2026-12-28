@@ -3,6 +3,9 @@
 mod handoff;
 mod process;
 
+pub(super) use handoff::check_private;
+pub(super) use process::is_receiver;
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -10,12 +13,13 @@ use anyhow::{Context, Result, anyhow, ensure};
 use ref_config::ProxyConfig;
 use ref_proto::UpdatePhase;
 use ref_win_install::package::MAX_ARCHIVE_BYTES;
-use ref_win_install::{Decision, Digest, Id, Locked, PackageSpec, txn};
+use ref_win_install::{Decision, Digest, Id, Identity, Locked, Outcome, PackageSpec, txn};
 use serde::{Deserialize, Serialize};
 
 use super::apply::{self, UpdatePlan};
 use super::github::GithubRelease;
 use super::install::{self, InstallLayout, PackageKind};
+use super::resume::{ManagedResult, Restart};
 use super::{resume, semver};
 use crate::hub::Hub;
 use crate::util::lock;
@@ -243,8 +247,7 @@ pub(super) async fn run_pipeline(
     let from_version = ref_proto::APP_VERSION.to_owned();
     let to_version = semver::normalize_version(&release.tag);
     let dir = resume::handoff_dir(state_dir, stage.root.owner().install_id, stage.tx)?;
-    std::fs::create_dir_all(dir.parent().context("invalid handoff path")?)?;
-    std::fs::create_dir(&dir).context("cannot reserve update session directory")?;
+    resume::reserve(&dir)?;
     let mut process = UpdatePlan {
         server_pid: std::process::id(),
         server_exe: layout.install_dir.join("ref-server.exe"),
@@ -275,7 +278,13 @@ pub(super) async fn run_pipeline(
     // No queue has been drained until the child has verified the complete
     // preparation and replied READY. No await/cancellation point before GO.
     let pending = lock(&hub.update.pending_update_tool).clone();
-    let suspended = match resume::suspend_live_sessions(hub, &dir, &from_version, &to_version, pending) {
+    let publish = |resume: &resume::UpdateResume| {
+        let envelope = resume::ManagedResume {
+            install_id: stage.root.owner().install_id, tx_id: stage.tx, resume: resume.clone(),
+        };
+        resume::publish_once(&resume::resume_path(&dir), &serde_json::to_vec(&envelope)?)
+    };
+    let suspended = match resume::suspend_with(hub, &from_version, &to_version, pending, publish) {
         Ok(suspended) => suspended,
         Err(e) => return stage.fail(e),
     };
@@ -283,7 +292,7 @@ pub(super) async fn run_pipeline(
         Ok(()) => stage.armed = false,
         Err(handoff::GoFailure::NotSent(e)) => {
             resume::restore_suspended_queues(hub, suspended.sessions);
-            let error = match std::fs::remove_file(resume::resume_path(&dir)) {
+            let error = match resume::discard_ungranted(&dir, stage.tx) {
                 Ok(()) => anyhow!("GO not sent: {e}"),
                 Err(cleanup) => anyhow!("GO not sent: {e}; cannot remove stale resume: {cleanup}"),
             };
@@ -306,13 +315,41 @@ pub(super) async fn run_pipeline(
     Ok(())
 }
 
-fn report(dir: &Path, plan: &UpdatePlan, error: String) -> Result<()> {
-    resume::write_result(dir, &resume::UpdateResultFile {
-        created_at_ms: ref_proto::now_ms(),
-        from_version: plan.from_version.clone(),
-        to_version: plan.to_version.clone(),
-        error,
-    })
+fn report(dir: &Path, result: &ManagedResult) -> Result<()> {
+    resume::publish_once(&resume::result_path(dir), &serde_json::to_vec(result)?)
+        .context("cannot publish final restart feedback")
+}
+
+fn check_decision(owner: &Identity, result: &ManagedResult, decision: Decision) -> Result<()> {
+    let last = txn::last(owner)?.context("missing maintenance decision")?;
+    ensure!(last.tx_id == result.tx_id && last.decision == decision
+        && last.from_version == result.from_version && last.to_version == result.to_version,
+        "stale maintenance decision");
+    let expected = if decision == Decision::Committed { &result.to_version } else { &result.from_version };
+    ensure!(txn::current_version(owner)? == *expected, "unexpected installed version");
+    Ok(())
+}
+
+fn decide(root: &mut Locked, processes: &[process::ProcessRef], result: &ManagedResult) -> Result<Outcome> {
+    if let Err(e) = process::wait(root, processes) {
+        txn::abort(root, result.tx_id).with_context(|| format!("{e:#}; cannot cancel update"))?;
+        return Err(e);
+    }
+    let outcome = txn::apply(root, result.tx_id)?;
+    ensure!(outcome.tx_id == result.tx_id && outcome.from_version == result.from_version
+        && outcome.to_version == result.to_version, "unexpected maintenance result");
+    ensure!(outcome.decision != Decision::Cancelled, "update cancelled");
+    Ok(outcome)
+}
+
+fn restart(
+    owner: &Identity, plan: &UpdatePlan, outcome: &Outcome, processes: &[process::ProcessRef],
+    result: &mut ManagedResult,
+) -> Result<()> {
+    let guard = ref_sys::install_gate::enter_product(&plan.server_exe)?.context("missing installation")?;
+    ensure!(guard.owner() == owner, "installation changed before restart");
+    check_decision(owner, result, outcome.decision)?;
+    process::relaunch_managed(owner, plan, outcome, processes, &mut result.receiver)
 }
 
 /// Hidden helper mode. No path, archive, version or PID from IPC supplies the
@@ -330,45 +367,69 @@ pub fn run_managed(nonce: &str) -> Result<()> {
     let processes = process::verify(ctx, &plan.created, &root.owner().app)?;
     channel.ready()?;
 
-    let (outcome, failure) = match process::wait(&mut root, &processes) {
-        Err(e) => (txn::abort(&root, plan.tx_id)?, Some(format!("Update cancelled: {e:#}"))),
-        Ok(()) => {
-            let outcome = txn::apply(&root, plan.tx_id)
-                .context("cannot confirm installation; check .ref-setup and run verified ref-maint.exe recover")?;
-            let failure = match outcome.decision {
-                Decision::Committed => None,
-                Decision::RolledBack => Some(format!(
-                    "Update failed and was rolled back: {}",
-                    outcome.failure.as_deref().unwrap_or("installation conflict")
-                )),
-                Decision::Cancelled => Some("Update was cancelled".to_owned()),
+    let owner = root.owner().clone();
+    let mut result = ManagedResult {
+        install_id: owner.install_id, tx_id: plan.tx_id,
+        from_version: ctx.from_version.clone(), to_version: ctx.to_version.clone(),
+        created_at_ms: 0, decision: None, restart: Restart::NotAttempted, receiver: None, error: None,
+    };
+    // Keep exactly one writer reference across the exclusive -> shared run
+    // transition and final publication. No fallible early return after GO.
+    let _writer_lease;
+    let status = match decide(&mut root, &processes, &result) {
+        Err(e) => {
+            let cancelled = check_decision(&owner, &result, Decision::Cancelled);
+            let message = match cancelled {
+                Ok(()) => {
+                    result.decision = Some(Decision::Cancelled);
+                    "Update cancelled; automatic restart skipped"
+                }
+                Err(_) => "Installation uncertain; preserve .ref-setup and run verified ref-maint.exe recover",
             };
-            (outcome, failure)
+            result.error = Some(message.into());
+            Err(e.context(message))
+        }
+        Ok(outcome) => {
+            result.decision = Some(outcome.decision);
+            let rolled_back = outcome.decision == Decision::RolledBack;
+            let lease = root.writer().try_clone().map_err(anyhow::Error::from).and_then(|file| {
+                handoff::private_disk(&file)?;
+                Ok(file)
+            });
+            let attempt = match lease {
+                Ok(file) => {
+                    _writer_lease = file;
+                    drop(root);
+                    restart(&owner, ctx, &outcome, &processes, &mut result)
+                }
+                Err(e) => Err(e),
+            };
+            match attempt {
+                Ok(()) => {
+                    result.restart = Restart::Started;
+                    if rolled_back {
+                        result.error = Some("Update rolled back; previous version restarted".into());
+                        Err(anyhow!("update rolled back"))
+                    } else {
+                        Ok(())
+                    }
+                }
+                Err(e) => {
+                    result.restart = Restart::Failed;
+                    let message = if rolled_back {
+                        "Update rolled back but restart failed"
+                    } else {
+                        "Update committed but restart failed"
+                    };
+                    result.error = Some(message.into());
+                    Err(e.context(message))
+                }
+            }
         }
     };
-    ensure!(outcome.tx_id == plan.tx_id && outcome.from_version == ctx.from_version
-        && outcome.to_version == ctx.to_version, "unexpected maintenance result");
-    // Release exclusive run access, then reacquire the same shared gate as a
-    // normal product. Never launch a mixed tree after an uncertain write.
-    let owner = root.owner().clone();
-    drop(root);
-    let _guard = ref_sys::install_gate::enter_product(&ctx.server_exe)?.context("missing installation")?;
-    let last = txn::last(&owner)?.context("missing maintenance decision")?;
-    ensure!(last.tx_id == outcome.tx_id && last.decision == outcome.decision, "stale maintenance decision");
-    let expected = if outcome.decision == Decision::Committed { &ctx.to_version } else { &ctx.from_version };
-    ensure!(txn::current_version(&owner)? == *expected, "unexpected installed version");
-    if let Some(error) = &failure {
-        let _ = report(&dir, ctx, error.clone());
-    }
-    if let Err(e) = process::relaunch_managed(&owner, ctx, &outcome, &processes) {
-        let message = format!("{}; restart failed: {e:#}", failure.as_deref().unwrap_or("Update committed"));
-        let _ = report(&dir, ctx, message.clone());
-        return Err(anyhow!(message));
-    }
-    if let Some(error) = failure {
-        return Err(anyhow!(error));
-    }
-    Ok(())
+    result.created_at_ms = ref_proto::now_ms();
+    report(&dir, &result).with_context(|| result.error.clone().unwrap_or_else(|| "restart completed".into()))?;
+    status
 }
 
 #[cfg(all(test, ref_setup_fixture))]
@@ -380,7 +441,7 @@ mod tests {
     #[tokio::test]
     async fn cancel_partial_download() -> Result<()> {
         let base = Path::new(env!("REF_SETUP_FIXTURE_ROOT"));
-        let owner = super::super::fixture_owner(&base.join("handoff/ref"));
+        let owner = super::super::fixture_owner(&base.join("handoff").join("ref"));
         let name = format!("ref-all-v0.0.2-{}.zip", owner.target);
         let archive = base.join(&name);
         let bytes = std::fs::read(&archive)?;

@@ -303,8 +303,14 @@ async fn serve(
     #[cfg(not(windows))]
     ref_server::update::cleanup_stale_artifacts();
     let running = ref_server::start(opts, &bind, port, auth).await?;
-    ref_server::update::restore_after_update(&running.hub).await;
-    ref_server::last_open::start(&running.hub).await;
+    #[cfg(windows)]
+    let managed = expected.is_some();
+    #[cfg(not(windows))]
+    let managed = false;
+    if !managed {
+        ref_server::update::restore_after_update(&running.hub).await;
+        ref_server::last_open::start(&running.hub).await;
+    }
     let info = InstanceInfo {
         pid,
         port: running.addr.port(),
@@ -319,6 +325,10 @@ async fn serve(
     *lock(&running.hub.instance) = Some(info.clone());
     let dir = ref_proto::instances_dir().map_err(anyhow::Error::msg)?;
     let inst_file = instance::write_instance(&dir, &info)?;
+    if managed {
+        ref_server::update::restore_after_update(&running.hub).await;
+        ref_server::last_open::start(&running.hub).await;
+    }
     tracing::info!(port = info.port, %bind, idle_timeout, "ref-server listening");
     eprintln!(
         "ref-server listening on ws://{}:{} (pid {pid})",

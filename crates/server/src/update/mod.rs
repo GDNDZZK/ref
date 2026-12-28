@@ -55,6 +55,7 @@ struct UpdateState {
     total_bytes: Option<u64>,
     error: Option<String>,
     just_updated_from: Option<String>,
+    restoring: bool,
 }
 
 /// Combined outcome of [`UpdateManager::check_update`], pairing the status snapshot with an
@@ -107,7 +108,11 @@ impl UpdateManager {
             just_updated_from: None,
         });
         let mgr = Self {
-            state: Mutex::new(UpdateState::default()),
+            state: Mutex::new(UpdateState {
+                #[cfg(windows)]
+                restoring: matches!(&scope, Ok(Some(_))),
+                ..Default::default()
+            }),
             is_mock,
             state_dir,
             layout,
@@ -297,7 +302,9 @@ impl UpdateManager {
             };
 
         #[cfg(windows)]
-        let blocked = if self.is_mock {
+        let blocked = if st.restoring {
+            Some("Waiting for update restart feedback".to_owned())
+        } else if self.is_mock {
             None
         } else {
             match (self.update_scope(), &st.latest_release, ref_proto::RELEASE_TARGET) {
@@ -414,6 +421,7 @@ impl UpdateManager {
                 hub.broadcast_update_status(&status);
 
                 if cfg.update.auto_download
+                    && status.phase != UpdatePhase::Error && status.error.is_none()
                     && status.can_apply_update
                     && let (Some(rel), Some(layout), Some(target)) =
                         (release, self.layout.clone(), ref_proto::RELEASE_TARGET)
@@ -438,7 +446,7 @@ impl UpdateManager {
     ) {
         {
             let mut st = lock(&self.state);
-            if Self::is_busy_phase(st.phase) {
+            if st.restoring || Self::is_busy_phase(st.phase) || st.phase == UpdatePhase::Error || st.error.is_some() {
                 return;
             }
             st.phase = UpdatePhase::Downloading;
@@ -533,7 +541,7 @@ impl UpdateManager {
 
         let busy = {
             let mut st = lock(&self.state);
-            if Self::is_busy_phase(st.phase) {
+            if st.restoring || Self::is_busy_phase(st.phase) {
                 true
             } else {
                 st.phase = UpdatePhase::Checking;
@@ -839,7 +847,7 @@ impl UpdateManager {
         // Single-flight guard: return current status if an update is already in progress.
         {
             let st = lock(&self.state);
-            if Self::is_busy_phase(st.phase) {
+            if st.restoring || Self::is_busy_phase(st.phase) {
                 return Ok(self.build_status(&st, true));
             }
         }
@@ -953,7 +961,7 @@ impl UpdateManager {
         // Transition atomically to Downloading (re-checking single-flight under lock).
         let initial_status = {
             let mut st = lock(&self.state);
-            if Self::is_busy_phase(st.phase) {
+            if st.restoring || Self::is_busy_phase(st.phase) {
                 return Ok(self.build_status(&st, true));
             }
             st.phase = UpdatePhase::Downloading;
@@ -1204,10 +1212,35 @@ fn resolve_include_prerelease(override_flag: Option<bool>, cfg_prerelease: bool)
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn startup_download_preserves_error() {
+        let dir = std::env::temp_dir().join(crate::util::random_hex(16));
+        let hub = make_test_hub(&dir, "https://example.invalid", false, "restart");
+        let release = github::GithubRelease {
+            tag: "v9.0.0".into(), name: None, body: None, published_at: None,
+            html_url: String::new(), prerelease: false, assets: Vec::new(),
+        };
+        let layout = install::InstallLayout {
+            kind: install::PackageKind::All, install_dir: dir.clone(), macos_app_only: false,
+        };
+        hub.update.set_post_update_error("restart failed".into());
+        for restoring in [false, true] {
+            lock(&hub.update.state).restoring = restoring;
+            hub.update.predownload_in_background(&hub, &release, &layout, install::windows_target(),
+                &ref_config::ProxyConfig::Direct).await;
+            let status = hub.update.status_for(true);
+            assert_eq!(status.phase, UpdatePhase::Error);
+            assert_eq!(status.error.as_deref(), Some("restart failed"));
+            if restoring { assert!(!status.can_apply_update); }
+        }
+        if dir.exists() { std::fs::remove_dir_all(dir).unwrap(); }
+    }
+
     #[cfg(all(windows, ref_setup_fixture))]
     #[test]
     fn managed_preflight_precedes_probe() {
-        let app = std::path::Path::new(env!("REF_SETUP_FIXTURE_ROOT")).join("handoff/ref");
+        let app = std::path::Path::new(env!("REF_SETUP_FIXTURE_ROOT")).join("handoff").join("ref");
         let mut manager = UpdateManager::new(false, None);
         manager.scope = Ok(Some(fixture_owner(&app)));
         manager.set_cached_writable(true);

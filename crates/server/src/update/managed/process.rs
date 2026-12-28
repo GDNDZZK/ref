@@ -66,6 +66,22 @@ fn owned_process(pid: u32, expected: &Path) -> Result<Option<ProcessRef>> {
     }))
 }
 
+pub(in crate::update) fn is_receiver(app: &Path, receiver: Option<(u32, u64)>) -> Result<bool> {
+    use windows_sys::Win32::Foundation::ERROR_INVALID_PARAMETER;
+
+    let Some((pid, created)) = receiver else { return Ok(true) };
+    ensure!(pid != 0 && created != 0, "invalid restart receiver");
+    let server = match owned_process(pid, &app.join("ref-server.exe")) {
+        Ok(Some(server)) => server,
+        Ok(None) => bail!("unexpected receiver image"),
+        Err(e) if e.downcast_ref::<io::Error>().and_then(io::Error::raw_os_error)
+            == Some(ERROR_INVALID_PARAMETER as i32) => return Ok(true),
+        Err(e) => return Err(e),
+    };
+    ensure!(created == server.created, "restart receiver identity changed");
+    Ok(pid == std::process::id() || server.exited()?)
+}
+
 pub(super) fn verify_server(pid: u32, image: &Path, created: u64) -> Result<()> {
     let server = owned_process(pid, image)?.context("wrong update server image")?;
     ensure!(server.created == created && !server.exited()?, "update server changed");
@@ -116,19 +132,29 @@ pub(super) fn wait(root: &mut Locked, processes: &[ProcessRef]) -> Result<()> {
     }
 }
 
+fn relaunch_version<'a>(plan: &'a UpdatePlan, decision: Decision) -> Result<&'a str> {
+    match decision {
+        Decision::Committed => Ok(&plan.to_version),
+        Decision::RolledBack => Ok(&plan.from_version),
+        Decision::Cancelled => bail!("cancelled updates cannot restart automatically"),
+    }
+}
+
 pub(super) fn relaunch_managed(
     owner: &Identity,
     plan: &UpdatePlan,
     outcome: &Outcome,
     processes: &[ProcessRef],
+    receiver: &mut Option<(u32, u64)>,
 ) -> Result<()> {
-    let expected = if outcome.decision == Decision::Committed { &plan.to_version } else { &plan.from_version };
+    let expected = relaunch_version(plan, outcome.decision)?;
     ensure!(processes[0].exited()?, "old server still running");
     let _server = txn::pin_entry(owner, "ref-server.exe")?;
     let started = ref_proto::now_ms();
     let mut server = build_detached_command(&plan.server_exe, &plan.server_args, Some(&plan.server_cwd)).spawn()?;
     let pid = server.id();
     let child = owned_process(pid, &plan.server_exe)?.context("unexpected server image after restart")?;
+    *receiver = Some((pid, child.created));
     let path = plan.state_dir.join("instances").join(format!("{pid}.json"));
     let deadline = Instant::now() + SERVER_READY_WAIT;
     loop {
@@ -139,7 +165,7 @@ pub(super) fn relaunch_managed(
             && let Ok(info) = serde_json::from_slice::<ref_proto::InstanceInfo>(&bytes)
             && info.pid == pid && info.started_at >= started
         {
-            ensure!(&info.version == expected, "unexpected server version after restart");
+            ensure!(info.version == expected, "unexpected server version after restart");
             break;
         }
         ensure!(Instant::now() < deadline, "server restart timed out");
@@ -157,6 +183,19 @@ pub(super) fn relaunch_managed(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancelled_never_relaunches() {
+        let plan = UpdatePlan {
+            server_pid: 1, server_exe: PathBuf::new(), server_args: Vec::new(),
+            server_cwd: PathBuf::new(), clients: Vec::new(), install_dir: PathBuf::new(),
+            staging_root: PathBuf::new(), backup_dir: PathBuf::new(), macos_app_only: false,
+            state_dir: PathBuf::new(), from_version: "1".into(), to_version: "2".into(),
+        };
+        assert!(relaunch_version(&plan, Decision::Cancelled).is_err());
+        assert_eq!(relaunch_version(&plan, Decision::RolledBack).unwrap(), "1");
+        assert_eq!(relaunch_version(&plan, Decision::Committed).unwrap(), "2");
+    }
 
     #[test]
     fn verifies_image_and_creation_time_instead_of_trusting_pid() {

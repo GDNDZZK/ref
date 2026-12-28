@@ -1265,7 +1265,7 @@ mod tests {
     #[cfg(all(windows, ref_setup_fixture))]
     #[test]
     fn startup_cleanup_is_a_gate() {
-        let app = Path::new(env!("REF_SETUP_FIXTURE_ROOT")).join("handoff/ref");
+        let app = Path::new(env!("REF_SETUP_FIXTURE_ROOT")).join("handoff").join("ref");
         let owner = super::super::fixture_owner(&app);
         // This test binary is not the installed server. Never fall back to portable cleanup.
         assert!(cleanup_stale_artifacts(Some(&owner)).is_err());
@@ -1282,7 +1282,7 @@ mod tests {
     #[test]
     fn portable_nested_install_is_untouched() {
         #[cfg(ref_setup_fixture)]
-        let root = Path::new(env!("REF_SETUP_FIXTURE_ROOT")).join("handoff/portable-cases");
+        let root = Path::new(env!("REF_SETUP_FIXTURE_ROOT")).join("handoff").join("portable-cases");
         #[cfg(not(ref_setup_fixture))]
         let root = temp_dir("nested");
         for (index, parent) in ["docs", STAGING_DIR_NAME, ".ref-update-staging/extracted", BACKUP_DIR_NAME]
@@ -1322,13 +1322,13 @@ mod tests {
     fn portable_registered_install_is_untouched() {
         let root = Path::new(env!("REF_SETUP_FIXTURE_ROOT")).join("handoff");
         let app = root.join("portable");
-        let installed = app.join("docs/ref");
+        let installed = app.join("docs").join("ref");
         let owner = super::super::fixture_owner(&installed);
         let mut plan = sample_plan(&root, std::process::id());
         plan.install_dir = app.clone();
         plan.server_exe = app.join("ref-server.exe");
         plan.backup_dir = app.join(BACKUP_DIR_NAME);
-        plan.staging_root = app.join(STAGING_DIR_NAME).join("extracted/ref-all-v2");
+        plan.staging_root = app.join(STAGING_DIR_NAME).join("extracted").join("ref-all-v2");
         std::fs::create_dir_all(plan.staging_root.join("docs")).unwrap();
         std::fs::write(plan.staging_root.join("ref-server.exe"), b"new").unwrap();
         std::fs::write(&plan.server_exe, b"old").unwrap();

@@ -54,7 +54,7 @@ fn pipe_name(nonce: &str) -> Result<Vec<u16>> {
     Ok(format!(r"\\.\pipe\ref-update-{nonce}").encode_utf16().chain([0]).collect())
 }
 
-fn user_dacl() -> Result<Vec<u8>> {
+fn user_sid() -> Result<String> {
     #[repr(C)]
     struct User {
         token: TOKEN_USER,
@@ -76,7 +76,65 @@ fn user_dacl() -> Result<Vec<u8>> {
         ensure!(LocalFree(text.cast()).is_null(), "cannot release SID");
         sid
     };
-    Ok(format!("D:P(A;;GA;;;{})\0", sid.to_str()?).into_bytes())
+    Ok(sid.into_string()?)
+}
+
+fn user_dacl() -> Result<Vec<u8>> {
+    Ok(format!("D:P(A;;GA;;;{})\0", user_sid()?).into_bytes())
+}
+
+pub(in crate::update) fn check_private(file: &File) -> Result<()> {
+    use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT};
+    use windows_sys::Win32::Security::{
+        ACCESS_ALLOWED_ACE, ACE_HEADER, DACL_SECURITY_INFORMATION, GetAce, INHERIT_ONLY_ACE,
+        IsValidAcl, IsValidSid, OWNER_SECURITY_INFORMATION, PSID,
+    };
+    use windows_sys::Win32::System::SystemServices::{ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE};
+
+    let user = user_sid()?;
+    let mut owner = null_mut();
+    let mut acl = null_mut();
+    let mut descriptor = null_mut();
+    // SAFETY: the descriptor owns both pointers and all ACEs until LocalFree.
+    let code = unsafe {
+        GetSecurityInfo(file.as_raw_handle(), SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            &mut owner, null_mut(), &mut acl, null_mut(), &mut descriptor)
+    };
+    if code != 0 { return Err(io::Error::from_raw_os_error(code as i32).into()); }
+    let trusted = |sid: PSID, inherit_only: bool| -> Result<()> {
+        let mut text = null_mut();
+        let name = unsafe {
+            ensure!(!sid.is_null() && IsValidSid(sid) != 0, "invalid handoff SID");
+            ok(ConvertSidToStringSidA(sid, &mut text))?;
+            let name = CStr::from_ptr(text.cast()).to_owned();
+            ensure!(LocalFree(text.cast()).is_null(), "cannot release handoff SID");
+            name
+        };
+        let sid = name.to_str()?;
+        ensure!(sid == user || matches!(sid, "S-1-5-18" | "S-1-5-32-544")
+            || (inherit_only && sid == "S-1-3-0"), "update handoff is not private");
+        Ok(())
+    };
+    let result = (|| -> Result<()> {
+        trusted(owner, false)?;
+        unsafe {
+            ensure!(!acl.is_null() && IsValidAcl(acl) != 0, "invalid handoff DACL");
+            for index in 0..(*acl).AceCount {
+                let mut entry = null_mut();
+                ok(GetAce(acl, index.into(), &mut entry))?;
+                let header = &*entry.cast::<ACE_HEADER>();
+                if u32::from(header.AceType) == ACCESS_DENIED_ACE_TYPE { continue; }
+                ensure!(u32::from(header.AceType) == ACCESS_ALLOWED_ACE_TYPE
+                    && usize::from(header.AceSize) >= size_of::<ACCESS_ALLOWED_ACE>(),
+                    "unsupported handoff permission");
+                let ace = entry.cast::<ACCESS_ALLOWED_ACE>();
+                trusted((&raw mut (*ace).SidStart).cast(), u32::from(header.AceFlags) & INHERIT_ONLY_ACE != 0)?;
+            }
+        }
+        Ok(())
+    })();
+    ensure!(unsafe { LocalFree(descriptor) }.is_null(), "cannot release handoff descriptor");
+    result
 }
 
 fn launch(exe: &Path, nonce: &str) -> Result<OwnedHandle> {

@@ -11,6 +11,24 @@ use crate::hub::Hub;
 use crate::session::{Session, SessionState, user_message};
 use crate::util::write_atomic;
 
+#[cfg(windows)]
+use anyhow::{Context, ensure};
+#[cfg(windows)]
+use ref_win_install::{Decision, Id, Identity, Outcome, txn};
+#[cfg(windows)]
+use std::fs::File;
+#[cfg(windows)]
+use std::io::{self, Read, Write};
+#[cfg(windows)]
+use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+#[cfg(windows)]
+use windows_sys::Win32::Storage::FileSystem::{
+    BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_INFO,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
+    FILE_READ_ATTRIBUTES, FILE_RENAME_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    FileDispositionInfo, FileRenameInfo, GetFileInformationByHandle, READ_CONTROL, SetFileInformationByHandle,
+};
+
 /// TTL for `update-resume.json` and `update-result.json` (10 minutes).
 pub const RESUME_TTL_MS: i64 = 10 * 60 * 1000;
 /// Allowed future clock skew when validating file timestamps (1 minute).
@@ -78,6 +96,38 @@ pub struct UpdateResultFile {
     pub error: String,
 }
 
+#[cfg(windows)]
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ManagedResume {
+    pub install_id: Id,
+    pub tx_id: Id,
+    pub resume: UpdateResume,
+}
+
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) enum Restart {
+    Started,
+    Failed,
+    NotAttempted,
+}
+
+#[cfg(windows)]
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ManagedResult {
+    pub install_id: Id,
+    pub tx_id: Id,
+    pub from_version: String,
+    pub to_version: String,
+    pub created_at_ms: i64,
+    pub decision: Option<Decision>,
+    pub restart: Restart,
+    pub receiver: Option<(u32, u64)>,
+    pub error: Option<String>,
+}
+
 pub fn resume_path(state_dir: &Path) -> PathBuf {
     state_dir.join(RESUME_FILE)
 }
@@ -92,22 +142,148 @@ pub(super) fn handoff_dir(
     install: ref_win_install::Id,
     tx: ref_win_install::Id,
 ) -> anyhow::Result<PathBuf> {
-    use std::os::windows::fs::MetadataExt;
-    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+    ensure!(state.is_absolute() && !state.components().any(|c| c == std::path::Component::ParentDir),
+        "expected an absolute state directory");
+    Ok(state.join("updates").join(install.to_string()).join(tx.to_string()))
+}
 
-    let mut dir = state.to_owned();
-    for component in ["updates".to_owned(), install.to_string(), tx.to_string()] {
-        dir.push(component);
-        match std::fs::symlink_metadata(&dir) {
-            Ok(m) => anyhow::ensure!(
-                m.is_dir() && m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0,
-                "unsafe update handoff directory {}", dir.display()
-            ),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.into()),
+// Reject reparse points component by component and deny directory renames
+// for the duration of each operation. Missing ancestors are never created
+// while reading. Only the final transaction directory must be brand new.
+#[cfg(windows)]
+fn pin_dir(dir: &Path, reserve: bool) -> anyhow::Result<Option<Vec<File>>> {
+    let state = dir.ancestors().nth(3).context("missing state directory")?;
+    let mut pins = Vec::new();
+    for path in dir.ancestors().collect::<Vec<_>>().into_iter().rev() {
+        if reserve && path.starts_with(state) && path != state {
+            match std::fs::create_dir(path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists && path != dir => {}
+                Err(e) => return Err(e.into()),
+            }
         }
+        let private = path.starts_with(state);
+        let access = FILE_READ_ATTRIBUTES | if private { READ_CONTROL } else { 0 };
+        let file = File::options().read(true).access_mode(access)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE).open(path);
+        let file = match file {
+            Err(e) if !reserve && e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            other => other?,
+        };
+        verify_object(&file, true)?;
+        if private { super::managed::check_private(&file)?; }
+        pins.push(file);
     }
-    Ok(dir)
+    Ok(Some(pins))
+}
+
+#[cfg(windows)]
+pub(super) fn reserve(dir: &Path) -> anyhow::Result<()> {
+    pin_dir(dir, true)?.context("missing handoff directory")?;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn verify_object(file: &File, dir: bool) -> anyhow::Result<()> {
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    ensure!(info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT == 0
+        && file.metadata()?.is_dir() == dir, "unsafe handoff object");
+    if !dir {
+        ensure!(info.nNumberOfLinks == 1, "aliased handoff file");
+        super::managed::check_private(file)?;
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn rename_once(file: &File, target: &Path) -> anyhow::Result<()> {
+    use std::mem::{offset_of, size_of};
+    use std::os::windows::ffi::OsStrExt;
+
+    let name: Vec<u16> = std::path::absolute(target)?.as_os_str().encode_wide().collect();
+    let bytes = name.len() * size_of::<u16>();
+    let size = size_of::<FILE_RENAME_INFO>() + bytes;
+    let mut buf = vec![0usize; size.div_ceil(size_of::<usize>())];
+    let info = buf.as_mut_ptr().cast::<FILE_RENAME_INFO>();
+    // SAFETY: word-aligned and zeroed (ReplaceIfExists = FALSE). Allocate
+    // the variable name tail in the same buffer and rename the open object.
+    let renamed = unsafe {
+        (*info).FileNameLength = bytes.try_into()?;
+        let start = info.byte_add(offset_of!(FILE_RENAME_INFO, FileName)).cast::<u16>();
+        std::ptr::copy_nonoverlapping(name.as_ptr(), start, name.len());
+        SetFileInformationByHandle(file.as_raw_handle(), FileRenameInfo, info.cast(), size.try_into()?)
+    };
+    if renamed == 0 { return Err(io::Error::last_os_error().into()); }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn delete_open(file: &File) -> anyhow::Result<()> {
+    let info = FILE_DISPOSITION_INFO { DeleteFile: true };
+    let removed = unsafe {
+        SetFileInformationByHandle(file.as_raw_handle(), FileDispositionInfo,
+            (&raw const info).cast(), std::mem::size_of_val(&info) as u32)
+    };
+    if removed == 0 { return Err(io::Error::last_os_error().into()); }
+    Ok(())
+}
+
+#[cfg(windows)]
+pub(super) fn publish_once(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+    let dir = path.parent().context("missing update directory")?;
+    let _pins = pin_dir(dir, false)?.context("missing update directory")?;
+    let temp = dir.join(format!("{}.tmp", crate::util::random_hex(32)));
+    let mut file = File::options().create_new(true).write(true)
+        .access_mode(FILE_GENERIC_WRITE | FILE_READ_ATTRIBUTES | DELETE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).share_mode(FILE_SHARE_READ).open(temp)?;
+    let publish = (|| -> anyhow::Result<()> {
+        verify_object(&file, false)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        rename_once(&file, path)
+    })();
+    if let Err(e) = publish {
+        delete_open(&file).with_context(|| format!("{e:#}; cannot remove unpublished handoff"))?;
+        return Err(e);
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn read_envelope<T: serde::de::DeserializeOwned + Serialize>(
+    path: &Path, exclusive: bool,
+) -> anyhow::Result<Option<(File, T)>> {
+    let mut options = File::options();
+    options.read(true).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    if exclusive {
+        options.access_mode(FILE_GENERIC_READ | DELETE).share_mode(0);
+    } else {
+        options.share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE);
+    }
+    let mut file = match options.open(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        other => other?,
+    };
+    verify_object(&file, false)?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    let value: T = serde_json::from_slice(&bytes).map_err(|_| anyhow::anyhow!("invalid update envelope"))?;
+    // Reject unknown/defaulted nested fields without changing the portable codec.
+    ensure!(serde_json::to_value(&value)? == serde_json::from_slice::<serde_json::Value>(&bytes)?,
+        "incompatible update envelope");
+    Ok(Some((file, value)))
+}
+
+#[cfg(windows)]
+pub(super) fn discard_ungranted(dir: &Path, tx: Id) -> anyhow::Result<()> {
+    let _pins = pin_dir(dir, false)?.context("missing handoff directory")?;
+    let (file, data) = read_envelope::<ManagedResume>(&resume_path(dir), true)?.context("missing resume")?;
+    ensure!(data.tx_id == tx, "wrong resume to discard");
+    delete_open(&file)
 }
 
 #[cfg(windows)]
@@ -121,12 +297,7 @@ fn managed_success(outcome: &ref_win_install::Outcome, running: &str, target: &s
 fn attempt(
     hub: &Hub,
     state: &Path,
-) -> anyhow::Result<Option<(PathBuf, Option<(ref_win_install::Outcome, std::fs::File)>)>> {
-    use std::os::windows::fs::OpenOptionsExt;
-    use windows_sys::Win32::Storage::FileSystem::{
-        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-    };
-
+) -> anyhow::Result<Option<(PathBuf, Option<Outcome>)>> {
     let Some(owner) = hub.update.checked_scope().map_err(anyhow::Error::msg)? else {
         return Ok(Some((state.to_owned(), None)));
     };
@@ -134,18 +305,91 @@ fn attempt(
         return Ok(None);
     };
     let dir = handoff_dir(state, owner.install_id, last.tx_id)?;
-    // Serialize consumption of both files if two servers start concurrently.
-    // No persistent mutex, and no fall-through to another attempt on failure.
-    let claim = std::fs::OpenOptions::new()
-        .read(true)
-        .share_mode(0)
-        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(&dir);
-    match claim {
-        Ok(file) => Ok(Some((dir, Some((last, file))))),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e.into()),
+    Ok(Some((dir, Some(last))))
+}
+
+#[cfg(windows)]
+const CLAIMED_FILE: &str = "update-resume.claimed";
+#[cfg(windows)]
+const FEEDBACK_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
+
+#[cfg(windows)]
+fn verify_resume(data: &ManagedResume, owner: &Identity, last: &Outcome) -> anyhow::Result<()> {
+    ensure!(data.install_id == owner.install_id && data.tx_id == last.tx_id, "wrong resume transaction");
+    let resume = &data.resume;
+    ensure!(is_fresh(resume.created_at_ms, ref_proto::now_ms()), "expired update resume");
+    ensure!(resume.updated_from == last.from_version && resume.updated_to == last.to_version,
+        "wrong resume versions");
+    let mut ids = HashSet::new();
+    ensure!(resume.sessions.iter().all(|s| ids.insert(s.id.as_str())), "duplicate suspended session");
+    if let Some(tool) = &resume.pending_update_tool {
+        ensure!(tool.from_version == last.from_version && tool.to_version == last.to_version
+            && ids.contains(tool.session_id.as_str()), "wrong pending update tool");
     }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn verify_result(result: &ManagedResult, owner: &Identity, last: &Outcome) -> anyhow::Result<bool> {
+    ensure!(result.install_id == owner.install_id && result.tx_id == last.tx_id
+        && result.from_version == last.from_version && result.to_version == last.to_version,
+        "wrong restart transaction or versions");
+    ensure!(is_fresh(result.created_at_ms, ref_proto::now_ms()), "expired restart feedback");
+    ensure!(result.decision == Some(last.decision), "unconfirmed installation decision; inspect .ref-setup");
+    ensure!(last.decision != Decision::Cancelled && result.restart != Restart::NotAttempted,
+        "update cancelled or restart not attempted; inspect the suspended sessions manually");
+    match result.restart {
+        Restart::Started => {
+            ensure!(result.receiver.is_some(), "missing restart receiver");
+            ensure!(result.error.is_none() == (last.decision == Decision::Committed), "conflicting restart feedback");
+        }
+        Restart::Failed => ensure!(result.error.is_some(), "missing restart error"),
+        Restart::NotAttempted => unreachable!(),
+    }
+    super::managed::is_receiver(&owner.app, result.receiver)
+}
+
+#[cfg(windows)]
+async fn claim_managed(
+    dir: &Path, owner: &Identity, last: &Outcome,
+) -> anyhow::Result<Option<(UpdateResume, ManagedResult)>> {
+    let Some(_pins) = pin_dir(dir, false)? else { return Ok(None) };
+    let resume = resume_path(dir);
+    let Some((file, data)) = read_envelope::<ManagedResume>(&resume, false)? else { return Ok(None) };
+    verify_resume(&data, owner, last)?;
+    drop((file, data));
+    let result = result_path(dir);
+    let until = tokio::time::Instant::now() + FEEDBACK_WAIT;
+    loop {
+        if let Some((_, feedback)) = read_envelope::<ManagedResult>(&result, false)? {
+            if !verify_result(&feedback, owner, last)? { return Ok(None); }
+            break;
+        }
+        ensure!(tokio::time::Instant::now() < until, "restart feedback unconfirmed; inspect the update handoff");
+        tokio::time::sleep(super::apply::PROCESS_POLL_INTERVAL).await;
+    }
+    // Only this open object can be renamed. A competing reader may win or
+    // force both to stop, but can never execute a second copy.
+    let Some((file, data)) = read_envelope::<ManagedResume>(&resume, true)? else { return Ok(None) };
+    let (_report, feedback) = read_envelope::<ManagedResult>(&result, true)?.context("restart feedback lost")?;
+    verify_resume(&data, owner, last)?;
+    if !verify_result(&feedback, owner, last)? { return Ok(None); }
+    let latest = txn::last(owner)?.context("lost maintenance decision")?;
+    ensure!(latest.tx_id == last.tx_id && latest.decision == last.decision
+        && latest.from_version == last.from_version && latest.to_version == last.to_version,
+        "update decision changed");
+    let expected = if last.decision == Decision::Committed { &last.to_version } else { &last.from_version };
+    ensure!(txn::current_version(owner)? == *expected, "installed generation changed");
+    rename_once(&file, &dir.join(CLAIMED_FILE)).context("cannot claim suspended sessions")?;
+    delete_open(&file).context("cannot clear claimed sessions; inspect manually")?;
+    Ok(Some((data.resume, feedback)))
+}
+
+#[cfg(windows)]
+fn restart_succeeded(last: &Outcome, result: &ManagedResult, running: &str, target: &str) -> bool {
+    managed_success(last, running, target) && result.restart == Restart::Started
+        && result.receiver.is_some_and(|(pid, _)| pid == std::process::id())
+        && result.error.is_none()
 }
 
 pub(crate) fn infer_resume_kind(st: &SessionState) -> ResumeKind {
@@ -196,6 +440,16 @@ pub fn suspend_live_sessions(
     to_version: &str,
     pending_tool: Option<PendingUpdateTool>,
 ) -> anyhow::Result<UpdateResume> {
+    suspend_with(hub, from_version, to_version, pending_tool, |resume| write_resume(state_dir, resume))
+}
+
+pub(super) fn suspend_with(
+    hub: &Hub,
+    from_version: &str,
+    to_version: &str,
+    pending_tool: Option<PendingUpdateTool>,
+    publish: impl FnOnce(&UpdateResume) -> anyhow::Result<()>,
+) -> anyhow::Result<UpdateResume> {
     let mut sessions = Vec::new();
     for s in hub.sessions() {
         let mut st = s.lock();
@@ -225,7 +479,7 @@ pub fn suspend_live_sessions(
         sessions,
         pending_update_tool: pending_tool,
     };
-    if let Err(e) = write_resume(state_dir, &resume) {
+    if let Err(e) = publish(&resume) {
         restore_suspended_queues(hub, resume.sessions);
         return Err(e);
     }
@@ -433,24 +687,40 @@ pub(crate) fn resume_by_kind(
     crate::engine::submit(hub, session, msg);
 }
 
-/// Called right after `ref_server::start` (non-mock): consumes `update-result.json` and
-/// `update-resume.json`, restores live sessions + pending queues, settles any deferred update
-/// tool call, and resumes interrupted sessions.
+/// Managed startup publishes its instance first: the helper cannot provide
+/// restart feedback until it has verified that exact instance.
 pub async fn restore_after_update(hub: &Arc<Hub>) {
+    #[cfg(windows)]
+    struct RestoreGuard<'a>(&'a Hub);
+    #[cfg(windows)]
+    impl Drop for RestoreGuard<'_> {
+        fn drop(&mut self) {
+            crate::util::lock(&self.0.update.state).restoring = false;
+            self.0.broadcast_update_status(&self.0.update.status_for(true));
+        }
+    }
+    #[cfg(windows)]
+    let _guard = crate::util::lock(&hub.update.state).restoring.then(|| RestoreGuard(hub));
     let Some(state_dir) = hub.opts.state_dir.as_deref() else {
+        #[cfg(windows)]
+        if _guard.is_some() { hub.update.set_post_update_error("Missing update state directory".into()); }
         return;
     };
     #[cfg(windows)]
-    let (dir, managed) = match attempt(hub, state_dir) {
-        Ok(Some(attempt)) => attempt,
+    match attempt(hub, state_dir) {
         Ok(None) => return,
+        Ok(Some((dir, Some(last)))) => {
+            if let Err(e) = restore_managed(hub, &dir, &last).await {
+                hub.update.set_post_update_error(format!("Cannot resume update: {e:#}"));
+            }
+            return;
+        }
         Err(e) => {
             hub.update.set_post_update_error(format!("Cannot verify update handoff: {e:#}"));
             return;
         }
-    };
-    #[cfg(windows)]
-    let state_dir = dir.as_path();
+        Ok(Some((_, None))) => {}
+    }
     let update_err = consume_result(state_dir);
     let error_text = update_err.as_ref().map(|r| r.error.clone());
     let had_error = if let Some(res) = update_err {
@@ -472,26 +742,29 @@ pub async fn restore_after_update(hub: &Arc<Hub>) {
 
     let update_succeeded =
         should_mark_just_updated(had_error, ref_proto::APP_VERSION, &resume.updated_to);
-    let pending_tool = resume.pending_update_tool.as_ref();
-    #[cfg(windows)]
-    let update_succeeded = match managed {
-        Some((outcome, _claim)) => {
-            let success = update_succeeded
-                && outcome.from_version == resume.updated_from
-                && managed_success(&outcome, ref_proto::APP_VERSION, &resume.updated_to)
-                && pending_tool.is_none_or(|pt| {
-                    pt.from_version == resume.updated_from && pt.to_version == resume.updated_to
-                });
-            if !success && !had_error {
-                hub.update.set_post_update_error(format!(
-                    "Update {} did not complete as requested ({:?})", outcome.tx_id, outcome.decision
-                ));
-            }
-            success
-        }
-        None => update_succeeded,
-    };
+    restore_sessions(hub, resume, update_succeeded, error_text).await;
+}
 
+#[cfg(windows)]
+async fn restore_managed(hub: &Arc<Hub>, dir: &Path, last: &Outcome) -> anyhow::Result<()> {
+    let owner = hub.update.checked_scope().map_err(anyhow::Error::msg)?.context("installation changed")?;
+    let Some((resume, result)) = claim_managed(dir, &owner, last).await? else { return Ok(()) };
+    let success = restart_succeeded(last, &result, ref_proto::APP_VERSION, &resume.updated_to);
+    let error = if success {
+        None
+    } else {
+        let message = result.error.unwrap_or_else(|| "Automatic restart not confirmed for this instance".into());
+        hub.update.set_post_update_error(message.clone());
+        Some(message)
+    };
+    restore_sessions(hub, resume, success, error).await;
+    Ok(())
+}
+
+async fn restore_sessions(
+    hub: &Arc<Hub>, resume: UpdateResume, update_succeeded: bool, error_text: Option<String>,
+) {
+    let pending_tool = resume.pending_update_tool.as_ref();
     let mut restored = 0usize;
     for entry in resume.sessions {
         let id = entry.id.clone();
@@ -1043,6 +1316,95 @@ mod tests {
         assert!(!result_path(&dir).exists());
 
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(all(windows, ref_setup_fixture))]
+    #[tokio::test]
+    async fn claim_managed_once() -> anyhow::Result<()> {
+        let base = Path::new(env!("REF_SETUP_FIXTURE_ROOT")).join("handoff");
+        let owner = super::super::fixture_owner(&base.join("ref"));
+        let last = txn::last(&owner)?.unwrap();
+        assert_eq!(last.decision, Decision::Committed);
+        let state = base.join("claim-state");
+        std::fs::create_dir(&state)?;
+        let dir = handoff_dir(&state, owner.install_id, last.tx_id)?;
+        assert!(claim_managed(&dir, &owner, &last).await?.is_none());
+        reserve(&dir)?;
+        assert!(reserve(&dir).is_err());
+        let resume = ManagedResume {
+            install_id: owner.install_id, tx_id: last.tx_id,
+            resume: UpdateResume {
+                created_at_ms: ref_proto::now_ms(), updated_from: last.from_version.clone(),
+                updated_to: last.to_version.clone(), sessions: Vec::new(), pending_update_tool: None,
+            },
+        };
+        let path = resume_path(&dir);
+        let result = result_path(&dir);
+        let data = serde_json::to_vec(&resume)?;
+        publish_once(&path, &data)?;
+        assert!(publish_once(&path, b"unexpected").is_err());
+        assert_eq!(std::fs::read(&path)?, data);
+        let pending = claim_managed(&dir, &owner, &last);
+        tokio::pin!(pending);
+        assert!(futures_util::poll!(&mut pending).is_pending());
+        let mut feedback = ManagedResult {
+            install_id: owner.install_id, tx_id: last.tx_id, created_at_ms: ref_proto::now_ms(),
+            from_version: last.from_version.clone(), to_version: last.to_version.clone(),
+            decision: Some(last.decision), restart: Restart::Failed, receiver: None,
+            error: Some("Update committed but restart failed".into()),
+        };
+        feedback.tx_id.0[0] ^= 1;
+        publish_once(&result, &serde_json::to_vec(&feedback)?)?;
+        assert!(pending.await.is_err());
+        assert!(path.is_file());
+        feedback.tx_id = last.tx_id;
+        feedback.to_version.push('x');
+        assert!(verify_result(&feedback, &owner, &last).is_err());
+        feedback.to_version.pop();
+        feedback.created_at_ms -= RESUME_TTL_MS + 1;
+        assert!(verify_result(&feedback, &owner, &last).is_err());
+        feedback.created_at_ms = ref_proto::now_ms();
+        std::fs::write(&result, b"{}")?;
+        assert!(claim_managed(&dir, &owner, &last).await.is_err());
+        std::fs::write(&result, serde_json::to_vec(&feedback)?)?;
+        let deny_delete = File::options().read(true).share_mode(FILE_SHARE_READ).open(&path)?;
+        assert!(claim_managed(&dir, &owner, &last).await.is_err());
+        drop(deny_delete);
+        let claimed = dir.join(CLAIMED_FILE);
+        std::fs::write(&claimed, b"existing")?;
+        assert!(claim_managed(&dir, &owner, &last).await.is_err());
+        assert_eq!(std::fs::read(&claimed)?, b"existing");
+        std::fs::remove_file(claimed)?;
+        let (a, b) = tokio::join!(claim_managed(&dir, &owner, &last), claim_managed(&dir, &owner, &last));
+        assert_ne!(a?.is_some(), b?.is_some());
+        assert!(claim_managed(&dir, &owner, &last).await?.is_none());
+        assert!(!path.exists());
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn restart_feedback_precedes_success() {
+        let mut last = Outcome {
+            tx_id: Id([1; 16]), decision: Decision::Committed, failure: None,
+            from_version: "1.0.0".into(), to_version: "2.0.0".into(),
+        };
+        let mut result = ManagedResult {
+            install_id: Id([2; 16]), tx_id: last.tx_id, created_at_ms: ref_proto::now_ms(),
+            from_version: last.from_version.clone(), to_version: last.to_version.clone(),
+            decision: Some(Decision::Committed), restart: Restart::Failed,
+            receiver: Some((std::process::id(), 1)), error: Some("frontend failed".into()),
+        };
+        let version = "2.0.0";
+        assert!(!restart_succeeded(&last, &result, version, version));
+        result.restart = Restart::Started;
+        assert!(!restart_succeeded(&last, &result, version, version));
+        result.error = None;
+        assert!(restart_succeeded(&last, &result, version, version));
+        result.receiver = None;
+        assert!(!restart_succeeded(&last, &result, version, version));
+        last.decision = Decision::RolledBack;
+        assert!(!restart_succeeded(&last, &result, version, version));
     }
 
     #[cfg(windows)]
