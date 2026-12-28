@@ -36,6 +36,36 @@ describe('ImageLightbox', () => {
     wrapper.unmount()
   })
 
+  it.each([
+    { selectionId: 1, object: 'b' },
+    { selectionId: 2, object: 'a' },
+  ])('old image error cannot poison same index %#', async ({ selectionId, object }) => {
+    const first = { url: `${location.origin}/a`, caption: 'a', selectionId: 1, decodeFailed: vi.fn() }
+    const next = { url: `${location.origin}/${object}`, caption: 'b', selectionId, decodeFailed: vi.fn() }
+    const wrapper = mount(ImageLightbox, {
+      props: { images: [first] },
+      attachTo: document.body,
+      global: { plugins: [createAppI18n(['en'])] },
+    })
+    try {
+      const old = document.querySelector('.scrim img')!
+      document.querySelector<HTMLButtonElement>('.zoom-in')!.click()
+      await nextTick()
+      expect(old.classList.contains('zoomed')).toBe(true)
+      await wrapper.setProps({ images: [next] })
+      old.dispatchEvent(new Event('error'))
+      expect(first.decodeFailed).not.toHaveBeenCalled()
+      expect(next.decodeFailed).not.toHaveBeenCalled()
+      expect(old.isConnected).toBe(false)
+      const current = document.querySelector('.scrim img')!
+      expect(current.classList.contains('zoomed')).toBe(false)
+      current.dispatchEvent(new Event('error'))
+      expect(next.decodeFailed).toHaveBeenCalledOnce()
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
   it('prevents wheel events on the lightbox scrim and image from scrolling behind it and zooms', async () => {
     const wrapper = mount(ImageLightbox, {
       props: { url: 'https://example.invalid/pic.png', caption: 'pic' },

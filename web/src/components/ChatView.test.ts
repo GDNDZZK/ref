@@ -121,6 +121,42 @@ async function mountImageChat(initial: ReturnType<typeof snapshot>) {
   }
 }
 
+const AFTER_VERSION_EXPIRY = 300_001
+
+async function beginRenewal(chat: Awaited<ReturnType<typeof mountImageChat>>, elapsed: number) {
+  const { wrapper, getImage, current } = chat
+  const thumb = wrapper.get('button.thumb')
+  const enter = observers.get(thumb.element)!
+  const first = imageLink('a')
+  getImage.mockResolvedValueOnce(first)
+  enter(true)
+  await flushPromises()
+  await thumb.trigger('click')
+  await flushPromises()
+  expect(current()).toBe(first.url)
+  expect(getImage.mock.calls.filter(([, id]) => id === 'u:1:0')).toHaveLength(1)
+  const old = document.querySelector('.scrim img')!
+  enter(false)
+  await nextTick()
+  expect(current()).toBe(first.url)
+
+  let resolve!: (link: typeof first) => void
+  let reject!: (error: Error) => void
+  const pending = new Promise<typeof first>((done, fail) => {
+    resolve = done
+    reject = fail
+  })
+  vi.spyOn(performance, 'now').mockReturnValue(performance.now() + elapsed)
+  getImage.mockReturnValueOnce(pending)
+  enter(true)
+  await flushPromises()
+  expect(getImage).toHaveBeenLastCalledWith('ses_1', 'u:1:0', false)
+  expect(thumb.find('img').exists()).toBe(false)
+  expect(current()).toBeUndefined()
+  expect(document.querySelector('.scrim .loading-placeholder')).not.toBeNull()
+  return { thumb, old, resolve, reject }
+}
+
 function makeBlock(key: string, messageId = `m-${key}`): Block {
   return {
     kind: 'markdown',
@@ -251,6 +287,154 @@ describe('ChatView scroll geometry', () => {
     observers.clear()
     instances.clear()
     globalThis.ResizeObserver = originalResizeObserver
+  })
+
+  it.each([
+    { elapsed: AFTER_VERSION_EXPIRY, object: 'b' },
+    { elapsed: 31_000, object: 'a' },
+  ])('open selection follows a renewed thumbnail %#', async ({ elapsed, object }) => {
+    const chat = await mountImageChat(snapshot([attachments('u')]))
+    try {
+      const { thumb, old, resolve } = await beginRenewal(chat, elapsed)
+      expect(chat.getImage.mock.calls).toEqual([
+        ['ses_1', 'u:1:0', false],
+        ['ses_1', 'u:1:0', false],
+      ])
+      const renewed = imageLink(object)
+      resolve(renewed)
+      await flushPromises()
+      expect(thumb.get('img').attributes('src')).toBe(renewed.url)
+      expect(chat.current()).toBe(renewed.url)
+      expect(document.querySelector('.scrim .loading-placeholder')).toBeNull()
+      old.dispatchEvent(new Event('error'))
+      await flushPromises()
+      expect(chat.current()).toBe(renewed.url)
+      expect(thumb.get('img').attributes('src')).toBe(renewed.url)
+      expect(chat.getImage).toHaveBeenCalledTimes(2)
+    } finally {
+      chat.dispose()
+    }
+  })
+
+  it('follows an explicit thumbnail retry after the opening lease check failed', async () => {
+    const { wrapper, getImage, current, dispose } = await mountImageChat(snapshot([attachments('u')]))
+    try {
+      const thumb = wrapper.get('button.thumb')
+      const first = imageLink('a')
+      getImage.mockResolvedValueOnce(first).mockRejectedValueOnce(new RefError('offline', 'preview_timeout'))
+      observers.get(thumb.element)!(true)
+      await flushPromises()
+      vi.spyOn(performance, 'now').mockReturnValue(first.expiresAt + 1)
+      await thumb.trigger('click')
+      await flushPromises()
+      expect(current()).toBeUndefined()
+      expect(document.querySelector('.scrim .preview-error')?.textContent).toContain('Image timed out')
+      expect(thumb.text()).toContain('Retry')
+      expect(getImage).toHaveBeenCalledTimes(2)
+
+      const renewed = imageLink('b')
+      getImage.mockResolvedValueOnce(renewed)
+      await thumb.trigger('click')
+      await flushPromises()
+      expect(getImage).toHaveBeenCalledTimes(3)
+      expect(getImage).toHaveBeenLastCalledWith('ses_1', 'u:1:0', true)
+      expect(thumb.get('img').attributes('src')).toBe(renewed.url)
+      expect(current()).toBe(renewed.url)
+      expect(document.querySelector('.scrim [role=status]')).toBeNull()
+    } finally {
+      dispose()
+    }
+  })
+
+  it('blocks cached links and prefetch on an unrecorded selection failure', async () => {
+    const initial = snapshot([attachments('u', 2)])
+    const { wrapper, session, getImage, current, dispose } = await mountImageChat(initial)
+    try {
+      const thumb = wrapper.get('button.thumb')
+      const first = imageLink('a')
+      getImage.mockResolvedValueOnce(first)
+      observers.get(thumb.element)!(true)
+      await flushPromises()
+      vi.spyOn(session, 'imageUrl').mockRejectedValueOnce(new RefError('offline', 'preview_unbound'))
+      await thumb.trigger('click')
+      await flushPromises()
+      expect(thumb.get('img').attributes('src')).toBe(first.url)
+      expect(current()).toBeUndefined()
+      expect(document.querySelector('.scrim .preview-error')?.textContent).toContain('Image unavailable')
+      expect(getImage).toHaveBeenCalledOnce()
+    } finally {
+      dispose()
+    }
+  })
+
+  it.each([
+    { action: 'navigate', reject: false },
+    { action: 'page', reject: false },
+    { action: 'pane', reject: true },
+    { action: 'close', reject: false },
+    { action: 'replace', reject: false },
+    { action: 'replace', reject: true },
+    { action: 'session', reject: false },
+    { action: 'disconnect', reject: true },
+  ])('ignores a late thumbnail renewal after selection release %#', async ({ action, reject }) => {
+    const navigate = action === 'navigate'
+    const initial = snapshot([attachments('u', navigate ? 2 : 1)])
+    const chat = await mountImageChat(initial)
+    const { wrapper, getImage, session, current } = chat
+    let other: ChatSession | undefined
+    try {
+      const loads = vi.spyOn(session, 'imageUrl')
+      if (navigate) getImage.mockImplementation(() => Promise.resolve(imageLink('c')))
+      const renewal = await beginRenewal(chat, AFTER_VERSION_EXPIRY)
+      const selection = loads.mock.calls[1]![2]!
+      expect(selection.aborted).toBe(false)
+      let expected: string | undefined
+      switch (action) {
+        case 'navigate':
+          window.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight' }))
+          expected = imageLink('c').url
+          break
+        case 'page':
+          vi.spyOn(document, 'hidden', 'get').mockReturnValue(true)
+          document.dispatchEvent(new Event('visibilitychange'))
+          break
+        case 'pane':
+          chat.paneVisible.value = false
+          break
+        case 'close':
+          window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))
+          break
+        case 'replace':
+          getImage.mockResolvedValueOnce(imageLink('d'))
+          session.applyEvent({ type: 'message', message: attachments('u') })
+          expected = imageLink('d').url
+          break
+        case 'session':
+          other = chatSessionWith({ getImage, attach: vi.fn().mockResolvedValue(initial) })
+          await other.attach(true)
+          await wrapper.setProps({ session: other })
+          break
+        case 'disconnect':
+          session.suspendImagePreviews()
+          session.invalidateStoredImages()
+          break
+      }
+      await flushPromises()
+      expect(selection.aborted).toBe(true)
+      expect(current()).toBe(expected)
+      const count = getImage.mock.calls.length
+      if (reject) renewal.reject(new RefError('offline', 'preview_timeout'))
+      else renewal.resolve(imageLink('b'))
+      await flushPromises()
+      expect(getImage).toHaveBeenCalledTimes(count)
+      expect(current()).toBe(expected)
+      expect(document.querySelector('.scrim .preview-error')).toBeNull()
+      if (!expected && action !== 'page') expect(document.querySelector('.scrim')).toBeNull()
+      if (action === 'replace') expect(renewal.thumb.get('img').attributes('src')).toBe(expected)
+    } finally {
+      chat.dispose()
+      other?.dispose()
+    }
   })
 
   it('refreshes only a replaced binding in the thumbnail and open lightbox, ignoring late replies', async () => {
