@@ -116,24 +116,30 @@ async fn start_proved(env: &mut Env, extra_args: &[&str]) -> (ChildGuard, u16) {
 
 async fn retire(env: Env, mut web: Web, mut backend: ChildGuard, port: u16) {
     env.check_web(&mut web, None);
-    #[cfg(unix)]
-    {
-        assert!(ref_sys::terminate(web.pid()), "O08");
-        assert!(web.wait_exit().await.success(), "O09");
-    }
-    #[cfg(windows)]
-    {
-        web.kill_hard();
-        assert!(web.wait_exit().await.code() == Some(1), "O10");
-    }
+    startup_exit(async {
+        #[cfg(unix)]
+        {
+            assert!(ref_sys::terminate(web.pid()), "O08");
+            assert!(web.wait_exit().await.success(), "O09");
+        }
+        #[cfg(windows)]
+        {
+            web.kill_startup();
+            assert!(web.wait_exit().await.code() == Some(1), "O10");
+        }
+    })
+    .await;
     drop(web);
     // Idle -1: the same direct server must still be alive after Web has gone.
     env.direct_instance(&mut backend.0, port, -1);
-    #[cfg(unix)]
-    assert!(ref_sys::terminate(backend.0.id()), "O11");
-    #[cfg(windows)]
-    startup_ok(backend.0.kill(), "O12");
-    wait_direct(&mut backend.0).await;
+    startup_exit(async {
+        #[cfg(unix)]
+        assert!(ref_sys::terminate(backend.0.id()), "O11");
+        #[cfg(windows)]
+        startup_ok(backend.0.kill(), "O12");
+        wait_direct(&mut backend.0).await;
+    })
+    .await;
     drop(backend);
     env.finish_startup();
 }

@@ -209,10 +209,13 @@ async fn without_an_explicit_server_ref_web_starts_the_backend_beside_it() {
 
     // Stopping ref-web closes the keepalive connection so ref-server exits too.
     env.check_web(&mut web, Some(backend));
-    assert!(ref_sys::terminate(web.pid()), "M20");
-    assert!(web.wait_exit().await.success(), "M21");
+    startup_exit(async {
+        assert!(ref_sys::terminate(web.pid()), "M20");
+        assert!(web.wait_exit().await.success(), "M21");
+    })
+    .await;
     drop(web);
-    wait_auto_exit(backend).await;
+    startup_exit(wait_auto_exit(backend)).await;
     env.finish_startup();
 }
 
@@ -260,10 +263,13 @@ async fn ref_web_keeps_an_already_running_backend_alive_when_other_frontends_lea
     env.direct_instance(&mut guard.0, port, 0);
     env.check_web(&mut web, None);
 
-    assert!(ref_sys::terminate(web.pid()), "M26");
-    assert!(web.wait_exit().await.success(), "M27");
+    startup_exit(async {
+        assert!(ref_sys::terminate(web.pid()), "M26");
+        assert!(web.wait_exit().await.success(), "M27");
+    })
+    .await;
     drop(web);
-    wait_direct(&mut guard.0).await;
+    startup_exit(wait_direct(&mut guard.0)).await;
     assert!(process_gone(backend), "M28");
     drop(guard);
     env.finish_startup();
@@ -282,16 +288,22 @@ async fn stopping_the_backend_does_not_respawn_it_from_keepalive() {
 
     env.check_web(&mut web, Some(backend));
     let same = env.startup_instance(None, Some(web.pid()), 0);
-    assert!(same.pid == backend && ref_sys::terminate(backend), "M30");
-    wait_auto_exit(backend).await;
+    startup_exit(async {
+        assert!(same.pid == backend && ref_sys::terminate(backend), "M30");
+        wait_auto_exit(backend).await;
+    })
+    .await;
     env.check_backend_retired();
     env.check_web(&mut web, None);
     tokio::time::sleep(KEEPALIVE_SETTLE).await;
     assert!(live_backend_pids(&env).is_empty(), "M31");
     env.check_backend_retired();
     env.check_web(&mut web, None);
-    assert!(ref_sys::terminate(web.pid()), "M32");
-    assert!(web.wait_exit().await.success(), "M33");
+    startup_exit(async {
+        assert!(ref_sys::terminate(web.pid()), "M32");
+        assert!(web.wait_exit().await.success(), "M33");
+    })
+    .await;
     drop(web);
     env.finish_startup();
 }

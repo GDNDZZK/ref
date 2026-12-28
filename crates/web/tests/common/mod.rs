@@ -173,6 +173,9 @@ impl Env {
         let deadline = std::time::Instant::now() + START_TIMEOUT;
         let status = loop {
             if let Some(status) = child.try_wait().unwrap() {
+                if self.startup.is_some() {
+                    assert!(std::time::Instant::now() < deadline, "S13");
+                }
                 break status;
             }
             if std::time::Instant::now() >= deadline {
@@ -308,6 +311,12 @@ pub(crate) async fn startup_step<T>(until: Instant, step: impl Future<Output = T
     let value = startup_ok(tokio::time::timeout_at(until, step).await, "S01");
     assert!(Instant::now() < until, "S02");
     value
+}
+
+// Include the stop signal (if any) and reject even a successful poll observed too late.
+pub(crate) async fn startup_exit(step: impl Future<Output = ()>) {
+    let until = Instant::now() + STEP_TIMEOUT;
+    startup_step(until, step).await;
 }
 
 impl Env {
@@ -837,6 +846,12 @@ impl Web {
     pub fn kill_hard(&mut self) {
         self.child.kill().unwrap();
         self.child.wait().unwrap();
+    }
+
+    // Leave exit observation to wait_exit within the same startup_exit deadline.
+    #[cfg(windows)]
+    pub(crate) fn kill_startup(&mut self) {
+        startup_ok(self.child.kill(), "P39");
     }
 
     pub fn cert_path(&self) -> PathBuf {
