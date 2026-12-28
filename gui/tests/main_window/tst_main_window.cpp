@@ -12698,35 +12698,53 @@ void TestMainWindow::goalInjectionRendersCollapsedAndExpandsAsMarkdownWithoutWar
 	QVERIFY(chatView);
 	auto* chatContentItem = chatView->property("contentItem").value<QQuickItem*>();
 	QVERIFY(chatContentItem);
-	const auto clickInChat = [&](QQuickItem* target, const QPointF& localPt) {
+	// A loaded header can have a size before its Column has moved it below the prose and resized the clipped row.
+	const auto entriesPlaced = [&] {
+		const auto* first = goalEntries.at(0);
+		const auto* file = goalEntries.at(1);
+		const auto* last = goalEntries.at(2);
+		return first->height() > 0 && file->height() >= fileHeader->height() && last->height() > 0
+		       && file->y() >= first->y() + first->height() && last->y() >= file->y() + file->height()
+		       && last->mapToItem(panel, QPointF(0, last->height())).y() <= panel->height()
+		       && panel->mapToItem(userBlock, QPointF(0, panel->height())).y() <= userBlock->height();
+	};
+	QTRY_VERIFY(entriesPlaced());
+	const auto clickInChat = [&](QQuickItem* target) {
+		QVERIFY(QMetaObject::invokeMethod(chatView, "forceLayout"));
+		const auto center = [target] { return target->mapToScene(target->boundingRect().center()).toPoint(); };
 		const auto inChatViewport = [&] {
-			const qreal chatTop = chatView->mapToScene(QPointF(0.0, 0.0)).y();
-			const qreal chatBottom = chatTop + chatView->height();
-			const qreal ptY = target->mapToScene(localPt).y();
+			const QPointF point = center();
+			if(!target->isVisible() || !target->isEnabled() || !target->contains(target->mapFromScene(point)))
+				return false;
+			for(auto* parent = target->parentItem(); parent; parent = parent->parentItem())
+			{
+				if(parent->clip() && !parent->contains(parent->mapFromScene(point)))
+					return false;
+			}
 			const qreal minVisibleY = chatView->property("atYBeginning").toBool() ? 4.0 : 48.0;
-			return ptY >= chatTop + minVisibleY && ptY <= chatBottom - 4.0;
+			return chatView->boundingRect().adjusted(4, minVisibleY, -4, -4).contains(chatView->mapFromScene(point))
+			       && window->contentItem()->contains(point);
 		};
 		if(!inChatViewport() || (chatView->property("following").toBool() && !chatView->property("atYEnd").toBool()))
 		{
 			chatView->setProperty("following", false);
-			QMetaObject::invokeMethod(chatView, "stopScrollMotion");
+			QVERIFY(QMetaObject::invokeMethod(chatView, "stopScrollMotion"));
 			const qreal targetY = target->mapToItem(chatContentItem, QPointF(0.0, 0.0)).y();
 			const qreal minY = chatView->property("minContentY").toReal();
 			const qreal maxY = chatView->property("maxContentY").toReal();
 			const qreal desiredY = std::clamp(targetY - 64.0, minY, maxY);
-			QMetaObject::invokeMethod(chatView, "scrollTo", Q_ARG(QVariant, desiredY), Q_ARG(QVariant, false));
+			QVERIFY(QMetaObject::invokeMethod(chatView, "scrollTo", Q_ARG(QVariant, desiredY), Q_ARG(QVariant, false)));
 		}
 		QTRY_VERIFY(inChatViewport());
-		QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, target->mapToScene(localPt).toPoint());
+		QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, center());
 	};
 	const qreal collapsedPanelHeight = panel->height();
-	clickInChat(fileHeader, QPointF(fileHeader->width() / 2.0, fileHeader->height() / 2.0));
-	QTRY_VERIFY([&] {
-		goalProses = findAllVisibleByName(userBlock, u"goalContextText"_s);
-		return goalProses.size() == 2
-		       && goalEntries.at(1)->property("expanded").toBool()
-		       && panel->height() > collapsedPanelHeight;
-	}());
+	clickInChat(fileHeader);
+	QTRY_VERIFY(goalEntries.at(1)->property("expanded").toBool());
+	QTRY_COMPARE(findAllVisibleByName(userBlock, u"goalContextText"_s).size(), 2);
+	QTRY_VERIFY(panel->height() > collapsedPanelHeight);
+	QTRY_VERIFY(entriesPlaced());
+	goalProses = findAllVisibleByName(userBlock, u"goalContextText"_s);
 	const QVariantList secondGoalSegments = goalProses.at(1)->property("segments").toList();
 	QCOMPARE(secondGoalSegments.size(), 1);
 	QCOMPARE(secondGoalSegments.at(0).toMap().value(u"kind"_s).toString(), u"markdown"_s);
@@ -12742,13 +12760,11 @@ void TestMainWindow::goalInjectionRendersCollapsedAndExpandsAsMarkdownWithoutWar
 	QTRY_VERIFY(fileDoc->textDocument()->toPlainText().contains(u"Spec"_s));
 	QVERIFY(!fileDoc->textDocument()->toPlainText().contains(u"<file"_s));
 
-	clickInChat(fileHeader, QPointF(fileHeader->width() / 2.0, fileHeader->height() / 2.0));
-	QTRY_VERIFY([&] {
-		goalProses = findAllVisibleByName(userBlock, u"goalContextText"_s);
-		return goalProses.size() == 1
-		       && !goalEntries.at(1)->property("expanded").toBool()
-		       && std::abs(panel->height() - collapsedPanelHeight) <= 1.0;
-	}());
+	clickInChat(fileHeader);
+	QTRY_VERIFY(!goalEntries.at(1)->property("expanded").toBool());
+	QTRY_COMPARE(findAllVisibleByName(userBlock, u"goalContextText"_s).size(), 1);
+	QTRY_VERIFY(std::abs(panel->height() - collapsedPanelHeight) <= 1.0);
+	QTRY_VERIFY(entriesPlaced());
 
 	QQuickItem* spawnBlock = nullptr;
 	QTRY_VERIFY([&] {
@@ -12772,7 +12788,7 @@ void TestMainWindow::goalInjectionRendersCollapsedAndExpandsAsMarkdownWithoutWar
 	QCOMPARE(findByName(spawnBlock, u"goalContextText"_s), nullptr);
 	QTRY_VERIFY(spawnBlock->height() > 0.0);
 
-	clickInChat(spawnToggle, QPointF(spawnToggle->width() / 2.0, spawnToggle->height() / 2.0));
+	clickInChat(spawnToggle);
 	QList<QQuickItem*> spawnGoalProses;
 	QList<QQuickItem*> spawnGoalPaths;
 	QList<QQuickItem*> spawnGoalEntries;
