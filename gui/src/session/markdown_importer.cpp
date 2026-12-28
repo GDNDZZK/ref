@@ -986,34 +986,6 @@ struct ImporterState
 		return 0;
 	}
 
-	// Preprocessing may mistake escaped path parentheses for inline TeX.
-	QString imageAttribute(const MD_ATTRIBUTE& attr) const
-	{
-		QString value = resolveAttribute(attr);
-		if(context.cjkEmphasis)
-		{
-			value.remove(CjkEmphasisSentinel);
-		}
-		qsizetype pos = 0;
-		while((pos = value.indexOf(MathPlaceholderOpen, pos)) >= 0)
-		{
-			const qsizetype close = value.indexOf(MathPlaceholderClose, pos + 1);
-			if(close < 0)
-			{
-				break;
-			}
-			const auto idx = decodeMathIndex(QStringView(value).sliced(pos + 1, close - pos - 1));
-			if(!idx || *idx >= mathTokens.size())
-			{
-				break;
-			}
-			const QString& literal = mathTokens.at(*idx).literal;
-			value.replace(pos, close - pos + 1, literal);
-			pos += literal.size();
-		}
-		return value;
-	}
-
 	int enterSpan(MD_SPANTYPE type, const void* detail)
 	{
 		flushTextBuffer();
@@ -1050,8 +1022,8 @@ struct ImporterState
 		case MD_SPAN_IMG:
 		{
 			const auto* imgDetail = static_cast<const MD_SPAN_IMG_DETAIL*>(detail);
-			const QString src = imageAttribute(imgDetail->src);
-			imageSpanStack.append(InlineImageAnchor{src, {}, imageAttribute(imgDetail->title),
+			const QString src = resolveAttribute(imgDetail->src);
+			imageSpanStack.append(InlineImageAnchor{src, {}, resolveAttribute(imgDetail->title),
 			                                         charFormatStack.back().anchorHref(), cursor.position()});
 			pushLinkFormat(src);
 			break;

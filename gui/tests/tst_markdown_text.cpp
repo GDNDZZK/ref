@@ -929,6 +929,13 @@ void TestMarkdownText::recordsOnlyImageSpans()
 		}
 		QCOMPARE(actual, vector.value(u"sources"_s).toArray());
 	}
+	const QString mixed = u"$x$ ![图](a&#xE000;&#xE010;&#xE001;) ![图](a\\(甲&amp;乙\\).png \"$title$\")"_s;
+	const auto attrs = importMarkdown(&doc, mixed, testStyle(), importContextFor(mixed));
+	QCOMPARE(attrs.inlineMath.size(), 1);
+	QCOMPARE(attrs.inlineImages.size(), 2);
+	QCOMPARE(attrs.inlineImages.first().src, u"a\uE000\uE010\uE001"_s);
+	QCOMPARE(attrs.inlineImages.last().src, u"a(甲&乙).png"_s);
+	QCOMPARE(attrs.inlineImages.last().title, u"$title$"_s);
 	const QString defs = refgui::session::imageReferenceDefinitions(u"```\n[r]: code\n```\n\n[r]: first\n[r]: last");
 	const QString cell = defs + u"\n![b][r] ![no][missing]"_s;
 	const auto refs = importMarkdown(&doc, cell, testStyle(), importContextFor(cell));

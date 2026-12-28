@@ -18,7 +18,6 @@ struct InlineMathToken
 {
 	QString tex;
 	QString fallback; // latexToUnicode(tex), without Markdown escaping
-	QString literal; // parsed as a Markdown attribute, not TeX
 };
 
 struct PreparedMarkdown

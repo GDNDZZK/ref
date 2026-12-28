@@ -802,6 +802,9 @@ QString makeInlineMathMarker(qsizetype index)
 	return marker;
 }
 
+qsizetype linkRefDefLineEnd(QStringView text, qsizetype lineStart);
+qsizetype linkDestinationEnd(QStringView text, qsizetype openParenPos);
+
 QString prepareInlineSegment(QStringView markdown, bool mathPlaceholders, QList<InlineMathToken>& inlineMath)
 {
 	QString out;
@@ -812,6 +815,22 @@ QString prepareInlineSegment(QStringView markdown, bool mathPlaceholders, QList<
 		const QChar current = markdown.at(i);
 		const QChar next = i + 1 < markdown.size() ? markdown.at(i + 1) : QChar();
 
+		// Leave attributes verbatim for md4c. Escaped parentheses in a path are not TeX.
+		qsizetype linkEnd = -1;
+		if(current == u']' && next == u'(')
+		{
+			linkEnd = linkDestinationEnd(markdown, i + 1);
+		}
+		else if(i == 0 || markdown.at(i - 1) == u'\n')
+		{
+			linkEnd = linkRefDefLineEnd(markdown, i);
+		}
+		if(linkEnd > i)
+		{
+			out += markdown.sliced(i, linkEnd - i);
+			i = linkEnd;
+			continue;
+		}
 		if(mathPlaceholders && current == u'\\' && next == u'(')
 		{
 			const qsizetype close = findClosingParenMath(markdown, i);
@@ -821,7 +840,7 @@ QString prepareInlineSegment(QStringView markdown, bool mathPlaceholders, QList<
 				if(!inner.trimmed().isEmpty())
 				{
 					const QString marker = makeInlineMathMarker(inlineMath.size());
-					inlineMath.append(InlineMathToken{inner.toString(), latexToUnicode(inner), u"("_s + inner.toString() + u")"_s});
+					inlineMath.append(InlineMathToken{inner.toString(), latexToUnicode(inner)});
 					out += marker;
 					i = close + 2;
 					continue;
@@ -850,7 +869,7 @@ QString prepareInlineSegment(QStringView markdown, bool mathPlaceholders, QList<
 					if(!inner.trimmed().isEmpty())
 					{
 						const QString marker = makeInlineMathMarker(inlineMath.size());
-						inlineMath.append(InlineMathToken{inner.toString(), latexToUnicode(inner), u"$$"_s + inner.toString() + u"$$"_s});
+						inlineMath.append(InlineMathToken{inner.toString(), latexToUnicode(inner)});
 						out += marker;
 						i = close + 2;
 						continue;
@@ -867,7 +886,7 @@ QString prepareInlineSegment(QStringView markdown, bool mathPlaceholders, QList<
 				if(!inner.trimmed().isEmpty())
 				{
 					const QString marker = makeInlineMathMarker(inlineMath.size());
-					inlineMath.append(InlineMathToken{inner.toString(), latexToUnicode(inner), u"$"_s + inner.toString() + u"$"_s});
+					inlineMath.append(InlineMathToken{inner.toString(), latexToUnicode(inner)});
 					out += marker;
 					i = close + 1;
 					continue;
