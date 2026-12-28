@@ -252,6 +252,7 @@ Column {
 	opacity: enabled ? 1 : Theme.disabledOpacity
 
 	Text {
+		textFormat: Text.PlainText
 		visible: rulesEditor.mode === "unsupported" || (rulesEditor.hasValidationError && !rulesEditor.hasEmptyToolRule)
 		width: parent.width
 		text: qsTr("Rules cannot be represented in this order. Keep each tool together with unique patterns or use JSON.")

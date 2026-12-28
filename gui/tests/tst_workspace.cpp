@@ -545,11 +545,19 @@ public:
 		}
 		else if(op == u"get_config_files"_s)
 		{
+			const QJsonObject file{{u"file"_s, u"ref.json"_s},
+			                       {u"active"_s, true},
+			                       {u"exists"_s, true},
+			                       {u"summary"_s, u""_s},
+			                       {u"modified_at"_s, 0},
+			                       {u"size"_s, 4}};
 			m_fake.respond(request, {{u"config_dir"_s, u"/work/.ref"_s},
-			                         {u"files"_s, QJsonArray()},
+			                         {u"files"_s, QJsonArray{file}},
 			                         {u"selected_file"_s, u"ref.json"_s},
 			                         {u"raw_text"_s, u"{\n}\n"_s},
-			                         {u"parsed"_s, QJsonObject()}});
+			                         {u"parsed"_s, QJsonObject()},
+			                         {u"env_status"_s, QJsonObject()},
+			                         {u"has_jsonc_override"_s, false}});
 		}
 		else if(op == u"mcp_status"_s)
 		{
@@ -2555,12 +2563,25 @@ void TestWorkspace::reloadAndConfigCommandsUpdateStateAndDeduplicateBroadcast()
 	QTRY_COMPARE(f.workspace->config()->models().first().toMap().value(u"id"_s).toString(), u"gpt-5"_s);
 	QTRY_COMPARE(toasts.count(), 1);
 	QCOMPARE(toasts.at(0).at(0).toString(), refgui::workspace::ToastLevel::Warn);
+
+	// Load the active file as ConfigDialog does on completion.
+	auto* editor = f.workspace->configEditor();
+	editor->open(f.workspace->effectiveCwd());
+	QTRY_VERIFY(!editor->isBusy());
+	QVERIFY(editor->errorText().isEmpty());
+	QVERIFY(editor->canEdit());
+	QVERIFY(editor->isSelectedFileActive());
+	QCOMPARE(editor->selectedFile(), u"ref.json"_s);
+	QCOMPARE(f.stub.requests(u"reload_config"_s).size(), 1);
+	QCOMPARE(f.stub.requests(u"get_config"_s).size(), getConfigsBefore + 1);
+
 	// ConfigEditorController::reloadFromDisk() also suppresses duplicate get_config on config_changed broadcast.
 	const qsizetype getConfigsBeforeEditorReload = f.stub.requests(u"get_config"_s).size();
-	f.workspace->configEditor()->reloadFromDisk();
-	QTRY_VERIFY(!f.workspace->configEditor()->isLoading());
+	editor->reloadFromDisk();
+	QTRY_VERIFY(!editor->isLoading());
 	QCOMPARE(f.stub.requests(u"reload_config"_s).size(), 2);
 	QCOMPARE(f.stub.requests(u"get_config"_s).size(), getConfigsBeforeEditorReload);
+	QVERIFY(editor->errorText().isEmpty());
 }
 
 void TestWorkspace::directArgumentsForModelsAgentsVariantsSessionsAndMultiClose()
