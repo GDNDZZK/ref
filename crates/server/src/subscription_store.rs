@@ -696,11 +696,17 @@ impl StoreGuard {
     fn reorder(
         &self, add: Option<(FileId, PathBuf, File)>, writer: Option<FileId>, stable: bool,
     ) -> Result<()> {
-        self.check_lock().inspect_err(|_| self.lost.set(true))?;
+        let adding = add.is_some();
+        let invalidate_add = |_: &ApiError| {
+            if adding {
+                self.lost.set(true);
+            }
+        };
+        self.check_lock().inspect_err(invalidate_add)?;
         let mut ids = BTreeMap::new();
         for (id, parent) in self.parents.borrow().iter() {
             let prior = parent.file.as_ref().map(|f| file_id(f, true)).transpose()
-                .inspect_err(|_| self.lost.set(true))?;
+                .inspect_err(invalidate_add)?;
             ids.insert(*id, prior);
         }
         let mut parents = self.parents.take();
@@ -759,17 +765,21 @@ impl StoreGuard {
             parent.stable = stable;
             parent.check(*id)?;
         }
+        let busy = if let (Some((id, seen)), Some(_)) = (&added, &skipped) {
+            Some((id, seen, parents.remove(id).ok_or_else(stale)?))
+        } else {
+            None
+        };
+        self.parents.replace(parents);
         self.reads.borrow().verify(&self.dir)?;
-        if let (Some((id, seen)), Some(_)) = (&added, &skipped) {
-            let parent = parents.remove(id).ok_or_else(stale)?;
+        if let Some((id, seen, parent)) = busy {
             if directory_id(&parent.dir)? != *id {
                 return Err(stale());
             }
             check_held(&parent.dir.join(PARENT_LOCK), Some(seen))?;
         }
-        self.parents.replace(parents);
         self.lost.set(false);
-        self.check_lock().inspect_err(|_| self.lost.set(true))?;
+        self.check_lock().inspect_err(invalidate_add)?;
         if let Some(err) = skipped { return Err(err); }
         Ok(())
     }
@@ -3171,8 +3181,15 @@ mod tests {
         }
     }
 
+    fn private_root() -> Root {
+        let root = Root(std::env::temp_dir().join(format!("ref-store-{}", token())));
+        directory(&root.0, true).unwrap();
+        check_parent(&root.0).unwrap();
+        root
+    }
+
     fn ordered_parents() -> [Root; 2] {
-        let mut roots = [Root::new(), Root::new()];
+        let mut roots = [private_root(), private_root()];
         roots.sort_by_key(|root| directory_id(&root.0).unwrap());
         assert!(directory_id(&roots[0].0).unwrap() < directory_id(&roots[1].0).unwrap());
         for root in &roots {
@@ -3292,8 +3309,8 @@ mod tests {
         let [low, high] = ordered_parents();
         let l = directory_id(&low.0).unwrap();
         let h = directory_id(&high.0).unwrap();
-        let a = Root::new();
-        let b = Root::new();
+        let a = private_root();
+        let b = private_root();
         let jobs = [
             (&a.0, high.0.join("a.json"), low.0.join("aq.json")),
             (&b.0, low.0.join("b.json"), high.0.join("bq.json")),
