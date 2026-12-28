@@ -22,9 +22,13 @@ describe('renderMarkdown', () => {
     const source = '[before ![**bold** ![inner](skip)][r] after](https://page.example/)'
     const part = `${source}\n\n\`\`\`\n[r]: wrong\n\`\`\`\n\n[r]: ./图.gif "标题"`
     const { html, images } = renderPreviewMarkdown(source, true, part)
-    expect(images).toEqual([
-      { src: './图.gif', title: '标题', alt: 'bold inner', outerHref: 'https://page.example/' },
-    ])
+    expect(images).toHaveLength(1)
+    expect(images[0]).toEqual({
+      src: './图.gif',
+      title: '标题',
+      alt: 'bold inner',
+      outerHref: 'https://page.example/',
+    })
     const host = document.createElement('div')
     host.innerHTML = html
     expect(host.querySelector('a [data-preview]')).toBeNull()
