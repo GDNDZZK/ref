@@ -452,16 +452,30 @@ pub(super) fn suspend_with(
     publish: impl FnOnce(&UpdateResume) -> anyhow::Result<()>,
 ) -> anyhow::Result<UpdateResume> {
     let mut sessions = Vec::new();
+    let mut captured_tool = if cfg!(windows) { None } else { pending_tool.clone() };
     for s in hub.sessions() {
         let mut st = s.lock();
         if st.closed {
             continue;
         }
         st.force_persist = true;
-        let is_pending_tool_session = pending_tool
-            .as_ref()
-            .is_some_and(|pt| pt.session_id == s.id);
-        let kind = if is_pending_tool_session {
+        let kind = if let Some(tool) = pending_tool.as_ref().filter(|pt| pt.session_id == s.id) {
+            #[cfg(windows)]
+            if matches!(&hub.update.scope, Ok(Some(_))) {
+                let part = st.find_message(&tool.message_id)
+                    .and_then(|index| st.messages[index].parts.get(tool.part_index));
+                let running = matches!(part, Some(ref_proto::Part::Tool {
+                    call_id, name, state: ToolState::Running, ..
+                }) if call_id == &tool.call_id && name == "ref_update");
+                if !running || tool.from_version != from_version || tool.to_version != to_version {
+                    drop(st);
+                    restore_suspended_queues(hub, sessions);
+                    anyhow::bail!("update tool changed before session handoff");
+                }
+            }
+            // The caller may have closed while the helper was preparing.
+            // Never bind an absent session to the remaining live queues.
+            captured_tool = Some(tool.clone());
             ResumeKind::None
         } else {
             infer_resume_kind(&st)
@@ -478,7 +492,7 @@ pub(super) fn suspend_with(
         updated_from: from_version.to_string(),
         updated_to: to_version.to_string(),
         sessions,
-        pending_update_tool: pending_tool,
+        pending_update_tool: captured_tool,
     };
     if let Err(e) = publish(&resume) {
         restore_suspended_queues(hub, resume.sessions);
@@ -1082,6 +1096,48 @@ mod tests {
 
         crate::ops::shutdown_all(&hub).await;
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn closed_update_caller_does_not_discard_other_queues() {
+        let dir = temp_dir("closed-caller");
+        let mut opts = crate::HubOptions::new(dir.join("data"));
+        opts.home = None;
+        opts.state_dir = Some(dir.join("state"));
+        let hub = Hub::new(opts);
+        let cwd = dir.to_string_lossy();
+        let caller = test_session("ses_a", &cwd, SessionStatus::Running, vec![]);
+        let waiting = test_session("ses_b", &cwd, SessionStatus::Idle, vec![]);
+        let message = user_message(MessageSource::Human, "queued".into(), vec![]);
+        waiting.lock().queue.push_back(message.clone());
+        hub.insert_session(caller.clone());
+        hub.insert_session(waiting.clone());
+        let pending = PendingUpdateTool {
+            session_id: caller.id.clone(), message_id: "msg_a".into(), call_id: "call_a".into(),
+            part_index: 0, from_version: "1".into(), to_version: "2".into(),
+        };
+        caller.lock().closed = true;
+        let failed = suspend_with(&hub, "1", "2", Some(pending.clone()), |snapshot| {
+            assert!(snapshot.pending_update_tool.is_none());
+            anyhow::bail!("publication failed before GO")
+        });
+        assert!(failed.is_err());
+        assert_eq!(waiting.lock().queue.front().unwrap().id, message.id);
+        assert!(hub.remove_session(&caller.id).is_some());
+        let snapshot = suspend_with(&hub, "1", "2", Some(pending), |snapshot| {
+            assert!(snapshot.pending_update_tool.is_none());
+            assert_eq!(snapshot.sessions.len(), 1);
+            assert_eq!(snapshot.sessions[0].id, waiting.id);
+            Ok(())
+        }).unwrap();
+        assert!(waiting.lock().queue.is_empty());
+        for entry in snapshot.sessions { load_suspended(&hub, entry).await.unwrap(); }
+        assert!(hub.session(&caller.id).is_none());
+        assert_eq!(waiting.lock().queue.len(), 1);
+        assert_eq!(waiting.lock().queue.front().unwrap().id, message.id);
+        crate::ops::shutdown_all(&hub).await;
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
