@@ -18,10 +18,10 @@ enum StashResumeKind {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct StashedResume {
+pub(crate) struct StashedResume {
     kind: StashResumeKind,
     #[serde(default)]
-    pending_queue: Vec<Message>,
+    pub(crate) pending_queue: Vec<Message>,
 }
 
 fn default_group_name() -> String {
@@ -547,6 +547,30 @@ mod tests {
             false,
             false,
         )
+    }
+
+    #[tokio::test]
+    async fn queued_attachment_survives_stash() {
+        use crate::attachments::Key;
+        use crate::attachments::tests::{cold, picture};
+        let (hub, dir) = test_hub("attachment");
+        let s = make_session("ses_image", 1);
+        hub.insert_session(s.clone());
+        let image = hub.store.attachments().unwrap().publish(picture()).unwrap();
+        let key = Key::parse(&image).unwrap().unwrap();
+        let queued = user_message(MessageSource::Human, "held".into(), vec![image]);
+        s.lock().queue.push_back(queued.clone());
+        stash_live_session(&hub, &s).await.unwrap();
+        assert!(hub.store.load(&s.id).unwrap().messages.is_empty());
+        hub.store.close().unwrap();
+        drop(cold(&dir, 1));
+        assert!(cold(&dir, 604_800_001).read(&key).is_ok());
+        let store = crate::store::Store::new(dir.clone());
+        let json = store.take_stashed_resume(&s.id).unwrap().unwrap();
+        let resume: StashedResume = serde_json::from_str(&json).unwrap();
+        assert_eq!(resume.pending_queue[0].id, queued.id);
+        store.close().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]

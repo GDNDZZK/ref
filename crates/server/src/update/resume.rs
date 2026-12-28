@@ -672,7 +672,10 @@ pub(super) fn suspend_with(
         sessions,
         pending_update_tool: captured_tool,
     };
-    if let Err(e) = publish(&resume) {
+    let published = crate::attachments::pin_handoff(&hub.store, &resume)
+        .map_err(anyhow::Error::msg)
+        .and_then(|()| publish(&resume));
+    if let Err(e) = published {
         restore_suspended_queues(hub, resume.sessions);
         return Err(e);
     }
@@ -686,9 +689,24 @@ pub(crate) fn restore_suspended_queues(hub: &Hub, sessions: Vec<SuspendedSession
             && let Some(s) = hub.session(&entry.id)
         {
             let mut st = s.lock();
-            for msg in entry.queue.into_iter().rev() {
-                st.queue.push_front(msg);
+            if st.closed || !hub.session(&entry.id).is_some_and(|live| Arc::ptr_eq(&live, &s)) {
+                continue;
             }
+            let mut existing: HashSet<_> = st
+                .messages
+                .iter()
+                .chain(st.queue.iter())
+                .map(|m| m.id.clone())
+                .collect();
+            for msg in entry.queue.into_iter().rev() {
+                if existing.insert(msg.id.clone()) {
+                    st.queue.push_front(msg);
+                }
+            }
+            drop(st);
+            // A run can have completed and saved the drained queue while
+            // publication was in progress. Enqueue the restored snapshot too.
+            crate::ops::persist(hub, &s);
         }
     }
 }
@@ -978,7 +996,7 @@ async fn restore_sessions(
 ) {
     let pending_tool = resume.pending_update_tool.as_ref();
     let mut restored = 0usize;
-    for entry in resume.sessions {
+    for entry in resume.sessions.iter().cloned() {
         let id = entry.id.clone();
         let (session, kind) = match load_suspended(hub, entry).await {
             Ok(loaded) => loaded,
@@ -1029,7 +1047,17 @@ async fn restore_sessions(
         "restored live sessions after restart"
     );
     if update_succeeded {
-        hub.update.set_just_updated_from(Some(resume.updated_from));
+        hub.update.set_just_updated_from(Some(resume.updated_from.clone()));
+    }
+    if restored == resume.sessions.len() && resume.sessions.iter().any(|s| !s.queue.is_empty()) {
+        let store = hub.store.clone();
+        let retired = tokio::task::spawn_blocking(move || {
+            crate::attachments::retire_handoff(&store, &resume)
+        })
+        .await;
+        if !matches!(retired, Ok(Ok(()))) {
+            tracing::warn!("retaining unconfirmed attachment handoff");
+        }
     }
 }
 
@@ -1201,6 +1229,76 @@ mod tests {
         assert_eq!(parsed.sessions.len(), 1);
         assert_eq!(parsed.sessions[0].kind, ResumeKind::None);
         assert_eq!(parsed.pending_update_tool, None);
+    }
+
+    #[tokio::test]
+    async fn failed_handoff_preserves_arrivals_without_duplicate_delivery() {
+        let dir = temp_dir("handoff-queue");
+        let hub = Hub::new(crate::HubOptions::new(dir.join("data")));
+        let s = test_session("ses_queue", "/", SessionStatus::Idle, vec![]);
+        hub.insert_session(s.clone());
+        let make = |text: &str| user_message(MessageSource::Human, text.into(), vec![]);
+        let delivered = make("delivered");
+        s.lock().queue.extend([delivered.clone(), make("held")]);
+        let result = suspend_with(&hub, "1", "2", None, |_| {
+            {
+                let mut st = s.lock();
+                st.messages.push(delivered);
+                st.queue.push_back(make("later"));
+            }
+            crate::ops::persist(&hub, &s);
+            anyhow::bail!("simulated publication failure")
+        });
+        assert!(result.is_err());
+        let saved = hub.store.load(&s.id).unwrap();
+        let order: Vec<_> = saved.messages.iter().map(Message::raw_text).collect();
+        assert_eq!(order, ["delivered", "held", "later"]);
+        assert_eq!(s.lock().queue.len(), 2);
+        hub.store.close().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn handoff_pins_until_persisted() {
+        use crate::attachments::tests::{cold, picture};
+        use crate::attachments::{Key, retire_handoff};
+        let dir = temp_dir("pins");
+        let data = dir.join("data");
+        let hub = Hub::new(crate::HubOptions::new(data.clone()));
+        let s = test_session("ses_pins", "/", SessionStatus::Idle, vec![]);
+        hub.insert_session(s.clone());
+        let image = hub.store.attachments().unwrap().publish(picture()).unwrap();
+        let key = Key::parse(&image).unwrap().unwrap();
+        let msg = user_message(MessageSource::Human, "queued".into(), vec![image]);
+        s.lock().queue.push_back(msg.clone());
+        let handoff = data.join("attachments/.handoff");
+        let failed = suspend_with(&hub, "1", "2", None, |_| {
+            assert_eq!(handoff.read_dir()?.count(), 1);
+            anyhow::bail!("simulated uncertain publication")
+        });
+        assert!(failed.is_err());
+        assert_eq!(s.lock().queue.front().unwrap().id, msg.id);
+        assert!(hub.store.load_message(&s.id, &msg.id).unwrap().is_some());
+        let resume = suspend_with(&hub, "1", "3", None, |_| Ok(())).unwrap();
+        crate::ops::persist(&hub, &s);
+        assert!(hub.store.load_message(&s.id, &msg.id).unwrap().is_none());
+        assert!(retire_handoff(&hub.store, &resume).is_err());
+        assert_eq!(handoff.read_dir().unwrap().count(), 2);
+        hub.store.close().unwrap();
+        drop(cold(&data, 1));
+        assert!(cold(&data, 604_800_001).read(&key).is_ok());
+        let store = crate::store::Store::new(data);
+        let mut wrong = msg.clone();
+        wrong.parts.pop();
+        s.lock().messages.push(wrong);
+        store.save(s.persisted());
+        assert!(retire_handoff(&store, &resume).is_err());
+        s.lock().messages[0] = msg;
+        store.save(s.persisted());
+        retire_handoff(&store, &resume).unwrap();
+        assert_eq!(handoff.read_dir().unwrap().count(), 1);
+        store.close().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]

@@ -13,16 +13,17 @@
 //! Legacy JSON files (`<data_dir>/sessions/<id>.json`) are imported once on startup; the
 //! directory is then renamed to `sessions.imported`.
 
+use crate::attachments::{self, Depot};
 use ref_proto::{Message, SessionInfo, compute_layout_meta};
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter, types::Value as SqlValue};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::hash::Hasher;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
-const SCHEMA_VERSION: i64 = 5;
+const SCHEMA_VERSION: i64 = 6;
 
 /// Database file name inside the data directory.
 const DB_FILE: &str = "ref.db";
@@ -241,6 +242,7 @@ enum Cmd {
         session_id: String,
         reply: Reply<Vec<RawGroup>>,
     },
+    Attachments(Reply<Arc<Depot>>),
     Flush(Reply<()>),
     Close(Reply<()>),
 }
@@ -267,6 +269,7 @@ pub(crate) fn normalize_filter(value: Option<String>) -> Option<String> {
 impl Store {
     /// Opens (or creates) `<data_dir>/ref.db` on a background thread.
     pub fn new(data_dir: PathBuf) -> Store {
+        let data_dir = std::path::absolute(&data_dir).unwrap_or(data_dir);
         let path = data_dir.join(DB_FILE);
         let (tx, rx) = mpsc::channel();
         let p2 = path.clone();
@@ -283,6 +286,12 @@ impl Store {
             .send(f(tx))
             .map_err(|_| STORE_UNAVAILABLE.to_string())?;
         rx.recv().map_err(|_| STORE_UNAVAILABLE.to_string())?
+    }
+
+    /// Blocking checkout. The returned Arc keeps the cold-sweep lease alive
+    /// even if a concurrent Close drops the database thread's reference.
+    pub(crate) fn attachments(&self) -> Result<Arc<Depot>, String> {
+        self.call(Cmd::Attachments)
     }
 
     /// Queue an incremental save (non-blocking). Sessions without messages that were never
@@ -764,7 +773,15 @@ fn hash_json<T: Serialize>(v: &T) -> u64 {
 }
 
 fn open(data_dir: &Path, path: &Path) -> DbResult<Connection> {
-    std::fs::create_dir_all(data_dir)
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder
+        .recursive(true)
+        .create(data_dir)
         .map_err(|e| format!("cannot create {}: {e}", data_dir.display()))?;
     let conn =
         Connection::open(path).map_err(|e| format!("cannot open {}: {e}", path.display()))?;
@@ -945,6 +962,32 @@ fn migrate(conn: &Connection) -> DbResult<()> {
         )
         .map_err(|e| format!("migrating the schema to v5 failed: {e}"))?;
     }
+    if v < 6 {
+        // Serialize concurrent v5 openers before deciding who creates the
+        // identity. No scan, backfill, or rewrite of historical messages.
+        let tx =
+            rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+        let current: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        match current {
+            5 => {
+                tx.execute_batch(
+                    "CREATE TABLE attachment_store (
+                         singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+                         id TEXT NOT NULL,
+                         bound INTEGER NOT NULL CHECK(bound IN (0,1))
+                     );",
+                )?;
+                tx.execute(
+                    "INSERT INTO attachment_store(singleton, id, bound) VALUES(1, ?1, 0)",
+                    [crate::util::random_hex(32)],
+                )?;
+                tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+            }
+            SCHEMA_VERSION => {}
+            _ => return Err(format!("unexpected schema version {current} during migration").into()),
+        }
+        tx.commit()?;
+    }
     Ok(())
 }
 
@@ -956,11 +999,19 @@ fn db_thread(data_dir: &Path, path: &Path, rx: mpsc::Receiver<Cmd>) {
             None
         }
     };
-    if let Some(c) = conn.as_mut()
-        && let Err(e) = import_json(c, data_dir)
-    {
-        tracing::warn!("importing legacy JSON sessions failed: {e}");
-    }
+    let mut depot = conn.as_mut().and_then(|db| {
+        let allow_gc = import_json(db, data_dir).unwrap_or_else(|e| {
+            tracing::warn!("importing legacy JSON sessions failed: {e}");
+            false
+        });
+        match attachments::open(data_dir, db, allow_gc) {
+            Ok(depot) => Some(depot),
+            Err(_) => {
+                tracing::warn!("attachment storage unavailable; check the matching database and mount");
+                None
+            }
+        }
+    });
     let mut total_sessions: usize = conn
         .as_ref()
         .and_then(|c| {
@@ -1212,8 +1263,17 @@ fn db_thread(data_dir: &Path, path: &Path, rx: mpsc::Receiver<Cmd>) {
                         finish_restore_group_member(db, &group_id, &session_id),
                     );
                 }
+                Cmd::Attachments(r) => {
+                    let result = depot
+                        .as_ref()
+                        .filter(|d| d.matches_database(db))
+                        .cloned()
+                        .ok_or_else(|| StoreError(attachments::Failure::Unavailable.message()));
+                    answer(r, result);
+                }
                 Cmd::Flush(r) => answer(r, Ok(())),
                 Cmd::Close(r) => {
+                    depot = None;
                     conn = None;
                     cache.clear();
                     answer(r, Ok(()));
@@ -1271,6 +1331,7 @@ fn fail(c: Cmd, msg: &str) {
         Cmd::PageForExcluding { reply, .. } => answer(reply, Err(m)),
         Cmd::Infos(_, r) => answer(r, Err(m)),
         Cmd::DeleteSession(_, r) => answer(r, Err(m)),
+        Cmd::Attachments(r) => answer(r, Err(m)),
         Cmd::Flush(r) => answer(r, Err(m)),
         Cmd::SetPinned(_, _, r) => answer(r, Err(m)),
         Cmd::SetStashedResume(_, _, r) => answer(r, Err(m)),
@@ -2397,13 +2458,18 @@ fn finish_restore_group_member(
     list_groups_raw(db)
 }
 /// One-time import of `<data_dir>/sessions/*.json`; the directory is renamed afterwards.
-fn import_json(db: &mut Connection, data_dir: &Path) -> DbResult<()> {
+/// Returns whether the import was complete enough for a cold sweep.
+fn import_json(db: &mut Connection, data_dir: &Path) -> DbResult<bool> {
     let dir = data_dir.join("sessions");
-    let Ok(rd) = std::fs::read_dir(&dir) else {
-        return Ok(());
+    let rd = match std::fs::read_dir(&dir) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+        Err(e) => return Err(e.to_string().into()),
     };
     let mut files: Vec<PathBuf> = rd
-        .flatten()
+        .collect::<std::io::Result<Vec<_>>>()
+        .map_err(|e| e.to_string())?
+        .into_iter()
         .map(|e| e.path())
         .filter(|p| {
             p.file_name()
@@ -2436,6 +2502,11 @@ fn import_json(db: &mut Connection, data_dir: &Path) -> DbResult<()> {
                 continue;
             }
         };
+        if !p.messages.iter().all(attachments::valid_import) {
+            tracing::warn!("skipping legacy JSON session with an unsupported image reference");
+            skipped += 1;
+            continue;
+        }
         if exists(&tx, &p.info.id)? {
             continue;
         }
@@ -2486,7 +2557,7 @@ fn import_json(db: &mut Connection, data_dir: &Path) -> DbResult<()> {
         DB_FILE,
         target.display()
     );
-    Ok(())
+    Ok(skipped == 0)
 }
 
 #[cfg(test)]
@@ -2567,6 +2638,171 @@ mod tests {
             .unwrap()
             .map(|r| r.unwrap())
             .collect()
+    }
+
+    #[test]
+    fn v5_inline_and_v6_refs_reopen() {
+        use crate::attachments::{Key, tests::picture};
+        let dir = tmp();
+        let path = dir.join(DB_FILE);
+        let mut legacy = msg("legacy", "inline");
+        let old = ImageData::new("image/png", "aGlzdG9yeQ==");
+        legacy.parts.push(Part::Image {
+            image: old.clone(),
+            name: None,
+        });
+        let original = serde_json::to_string(&legacy).unwrap();
+        {
+            // Construct a pre-attachment v5 database before the first Store checkout.
+            let mut db = open(&dir, &path).unwrap();
+            db.execute_batch("DROP TABLE attachment_store; PRAGMA user_version=5;").unwrap();
+            let p = persisted("s", "/", 1, vec![legacy]);
+            let mut count = 0;
+            save(&mut db, &mut HashMap::new(), &mut count, &p).unwrap();
+        }
+        let store = Store::new(dir.clone());
+        let mut p = store.load("s").unwrap();
+        assert_eq!(serde_json::to_string(&p.messages[0]).unwrap(), original);
+        let depot = store.attachments().unwrap();
+        let new = depot.publish(picture()).unwrap();
+        let key = Key::parse(&new).unwrap().unwrap();
+        let mut mixed = msg("mixed", "old + new");
+        for image in [old.clone(), new.clone()] {
+            mixed.parts.push(Part::Image { image, name: None });
+        }
+        p.messages.push(mixed.clone());
+        store.save(p);
+        let mut p = store.load("s").unwrap();
+        p.info.name = "changed".into();
+        store.save(p);
+        store.close().unwrap();
+        drop(depot);
+        let sessions = dir.join("sessions");
+        std::fs::create_dir(&sessions).unwrap();
+        let forged = persisted("forged", "/", 1, vec![mixed]);
+        std::fs::write(sessions.join("forged.json"), serde_json::to_vec(&forged).unwrap()).unwrap();
+        let store = Store::new(dir.clone());
+        assert!(!store.exists("forged"));
+        assert!(dir.join("sessions.imported/forged.json").is_file());
+        let db = Connection::open(&path).unwrap();
+        let saved: String = db
+            .query_row("SELECT data FROM messages WHERE seq=0", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(saved, original);
+        let rows = store.load_messages_range("s", 0, 2).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(matches!(&rows[1].parts[1], Part::Image {image, ..} if image == &old));
+        assert!(matches!(&rows[1].parts[2], Part::Image {image, ..} if image == &new));
+        let (page, _, _) = store.load_messages_before("s", 2, 10, 1 << 20).unwrap();
+        assert!(matches!(&page[1].parts[2], Part::Image {image, ..}
+            if image.id.as_deref() == Some("mixed:2:0")));
+        assert!(store.attachments().unwrap().read(&key).is_ok());
+        store.close().unwrap();
+        db.pragma_update(None, "user_version", SCHEMA_VERSION + 1).unwrap();
+        assert!(migrate(&db).is_err());
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn closed_store_cannot_publish() {
+        let dir = tmp();
+        let store = Store::new(dir.clone());
+        assert!(store.attachments().is_ok());
+        store.close().unwrap();
+        assert!(store.attachments().is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn wrong_database_never_sweeps() {
+        let dir = tmp();
+        let store = Store::new(dir.clone());
+        let img = store.attachments().unwrap().publish(attachments::tests::picture()).unwrap();
+        let key = attachments::Key::parse(&img).unwrap().unwrap();
+        store.close().unwrap();
+        let backup = tmp();
+        std::fs::rename(&store.path, backup.join(DB_FILE)).unwrap();
+        let other = Store::new(dir.clone());
+        other.flush().unwrap();
+        assert!(other.attachments().is_err());
+        assert!(!dir.join("attachments/.gc").exists());
+        other.close().unwrap();
+        std::fs::rename(dir.join("attachments"), backup.join("attachments")).unwrap();
+        let moved = Store::new(backup.clone());
+        assert!(moved.attachments().unwrap().read(&key).is_ok());
+        moved.close().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        std::fs::remove_dir_all(backup).unwrap();
+    }
+
+    #[test]
+    fn lost_depot_never_rebinds() {
+        use crate::attachments::{Failure, Key, tests::picture};
+        let dir = tmp();
+        let root = dir.join("attachments");
+        let path = dir.join(DB_FILE);
+        let store = Store::new(dir.clone());
+        store.close().unwrap();
+        // Simulate interruption after persisting the private marker, before
+        // committing the initial bound bit. Only the matching marker exists.
+        Connection::open(&path)
+            .unwrap()
+            .execute("UPDATE attachment_store SET bound=0", [])
+            .unwrap();
+        let store = Store::new(dir.clone());
+        let depot = store.attachments().unwrap();
+        let image = depot.publish(picture()).unwrap();
+        let key = Key::parse(&image).unwrap().unwrap();
+        let mut m = msg("m", "preserved");
+        m.parts.push(Part::Image { image, name: None });
+        m.parts.push(Part::Image {
+            image: picture(),
+            name: None,
+        });
+        store.save(persisted("s", "/", 1, vec![m]));
+        let marker = root.join(".store-id");
+        let hidden = dir.join("hidden-id");
+        std::fs::rename(&marker, &hidden).unwrap();
+        assert_eq!(depot.read(&key), Err(Failure::Unavailable));
+        assert!(depot.publish(picture()).is_err());
+        drop(depot);
+        store.close().unwrap();
+        let store = Store::new(dir.clone());
+        assert!(store.attachments().is_err());
+        assert!(!marker.exists());
+        let p = store.load("s").unwrap();
+        assert_eq!(p.messages[0].raw_text(), "preserved");
+        assert!(matches!(&p.messages[0].parts[2], Part::Image {image, ..} if image == &picture()));
+        store.close().unwrap();
+        std::fs::rename(&hidden, &marker).unwrap();
+        let saved = dir.join("unmounted");
+        #[cfg(unix)]
+        {
+            let store = Store::new(dir.clone());
+            let depot = store.attachments().unwrap();
+            std::fs::rename(&root, &saved).unwrap();
+            assert_eq!(depot.read(&key), Err(Failure::Unavailable));
+            assert!(depot.publish(picture()).is_err());
+            store.close().unwrap();
+        }
+        #[cfg(windows)]
+        std::fs::rename(&root, &saved).unwrap();
+        let store = Store::new(dir.clone());
+        assert!(store.attachments().is_err());
+        assert!(!root.exists());
+        store.close().unwrap();
+        std::fs::create_dir(&root).unwrap();
+        let store = Store::new(dir.clone());
+        assert!(store.attachments().is_err());
+        assert!(!marker.exists());
+        store.close().unwrap();
+        std::fs::remove_dir(&root).unwrap();
+        std::fs::rename(saved, root).unwrap();
+        let store = Store::new(dir.clone());
+        assert!(store.attachments().unwrap().read(&key).is_ok());
+        store.close().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// Files this process has open below `dir` (Linux only).

@@ -55,6 +55,11 @@ impl From<PreviewError> for ApiError {
     }
 }
 
+/// Pure byte validation/transcoding, under the attachment worker budget.
+pub(crate) fn checked_attachment(bytes: &[u8]) -> Result<ImageData> {
+    decode::decode_preview(bytes, false)
+}
+
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
     let permit = WORKERS.try_acquire().map_err(|_| Busy)?;
     tokio::task::spawn_blocking(move || {
