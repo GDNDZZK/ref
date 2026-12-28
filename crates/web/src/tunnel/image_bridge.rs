@@ -1250,9 +1250,12 @@ fn error(id: u64, code: &'static str) -> UpMessage {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use serde_json::{Value, json};
+    use std::sync::mpsc;
+    use std::thread;
+    use tokio::sync::oneshot;
 
     fn bridge(web_readonly: bool, backend_readonly: bool) -> ImageBridge {
         let mut bridge = ImageBridge::new(
@@ -1393,6 +1396,219 @@ mod tests {
         let link = b.store.prepare_data(&pending, &image.mime, &image.data).unwrap();
         b.converting.insert(id, pending.deadline);
         b.jobs.spawn(async move { (pending, Ok(link)) });
+    }
+
+    // The worker drops its input after prepare_data, before returning its
+    // permit. This gates that tail only, not decoding or the commit itself.
+    struct ReturnGate {
+        data: Vec<u8>,
+        entered: Option<oneshot::Sender<thread::ThreadId>>,
+        resume: mpsc::Receiver<()>,
+        left: Option<oneshot::Sender<bool>>,
+    }
+
+    impl AsRef<[u8]> for ReturnGate {
+        fn as_ref(&self) -> &[u8] {
+            &self.data
+        }
+    }
+
+    impl Drop for ReturnGate {
+        fn drop(&mut self) {
+            if let Some(entered) = self.entered.take() {
+                let _ = entered.send(thread::current().id());
+            }
+            let released = self.resume.recv_timeout(Duration::from_secs(5)).is_ok();
+            if let Some(left) = self.left.take() {
+                let _ = left.send(released);
+            }
+        }
+    }
+
+    async fn park_conversion(
+        b: &mut ImageBridge,
+        id: u64,
+        key: &str,
+    ) -> (Generation, mpsc::Sender<()>, oneshot::Receiver<bool>) {
+        forward(b, request(id, key));
+        let generation = b.pending[&id].generation.clone();
+        assert!(b.store.current(&generation));
+        let data = serde_json::to_vec(&answer(id)).unwrap();
+        assert_eq!(image_hint(&data), Some(id));
+        let (entered, arrival) = oneshot::channel();
+        let (release, resume) = mpsc::channel();
+        let (left, departed) = oneshot::channel();
+        let owner = ReturnGate {
+            data,
+            entered: Some(entered),
+            resume,
+            left: Some(left),
+        };
+        let wire = UpMessage::Binary(axum::body::Bytes::from_owner(owner));
+        let caller = thread::current().id();
+        assert!(matches!(b.begin_response(wire), Ok(Dispatch::Done(None))));
+        assert!(!b.pending.contains_key(&id) && b.converting.contains_key(&id));
+        assert!(arrival.await.unwrap() != caller, "conversion ran inline");
+        (generation, release, departed)
+    }
+
+    // Only the isolated pump child calls this. Its single five-second deadline
+    // covers all arrivals, releases, completions and semaphore observations.
+    pub(in crate::tunnel) async fn real_conversion_slots() {
+        let store = Arc::new(ImageStore::new());
+        let open = || {
+            let mut b = ImageBridge::new(store.clone(), "http://localhost".into(), false);
+            forward(&mut b, json!({"id":1, "op":"hello", "token":null}));
+            let hello = success(1, json!({"readonly":false}));
+            assert!(receive(&mut b, hello.clone()) == hello);
+            assert!(b.scope.is_some());
+            b
+        };
+        let ledger = |b: &ImageBridge, ids: &[u64], free: usize| {
+            assert!(b.ordinary.is_empty() && b.pending.is_empty() && b.discarded.is_empty());
+            assert_eq!(b.jobs.len(), ids.len());
+            assert_eq!(b.converting.len(), ids.len());
+            assert!(ids.iter().all(|id| b.converting.contains_key(id)));
+            assert_eq!(GLOBAL_CONVERSIONS.available_permits(), free);
+        };
+        let failed = |frame: Value, id: u64, code: &str| {
+            let expected = json!({
+                "kind":"response", "id":id, "ok":false, "result":null,
+                "error":"Image unavailable.", "code":code,
+            });
+            assert!(frame == expected, "wrong preview failure for {id}");
+        };
+        let busy = |b: &mut ImageBridge, id: u64, key: &str| {
+            forward(b, request(id, key));
+            assert!(store.current(&b.pending[&id].generation));
+            // Never park a synchronous rejection on the calling thread.
+            failed(receive(b, answer(id)), id, "preview_busy");
+        };
+        let mut scopes = HashSet::new();
+        let mut link = |reply: UpMessage, id: u64| {
+            let frame = read(reply);
+            let image = &frame["result"]["image"];
+            for field in ["scope", "object", "bind"] {
+                let hex = image[field].as_str().unwrap();
+                assert_eq!(hex.len(), 64);
+                assert!(hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+            }
+            assert!(scopes.insert(image["scope"].as_str().unwrap().to_owned()));
+            let expected = json!({"image":{
+                "scope":image["scope"], "object":image["object"], "bind":image["bind"],
+                "mime":"image/gif", "size":34, "ttl_ms":30_000,
+            }});
+            assert!(frame == success(id, expected), "wrong preview link for {id}");
+        };
+        let release = |send: mpsc::Sender<()>, left: oneshot::Receiver<bool>| async move {
+            send.send(()).unwrap();
+            assert!(left.await.unwrap(), "worker left without explicit release");
+        };
+        let one_back = || async {
+            let one = GLOBAL_CONVERSIONS.acquire().await.unwrap();
+            assert!(GLOBAL_CONVERSIONS.try_acquire().is_err());
+            drop(one);
+            assert_eq!(GLOBAL_CONVERSIONS.available_permits(), 1);
+        };
+
+        // C-local: a third fresh response loses with two global slots idle.
+        assert_eq!(MAX_CONVERSIONS, 2);
+        assert_eq!(GLOBAL_CONVERSIONS.available_permits(), 4);
+        let (mut a, mut b, mut d) = (open(), open(), open());
+        let (a1, send_a1, left_a1) = park_conversion(&mut a, 11, "a1:0:0").await;
+        ledger(&a, &[11], 3);
+        let (a2, send_a2, left_a2) = park_conversion(&mut a, 12, "a2:0:0").await;
+        ledger(&a, &[11, 12], 2);
+        busy(&mut a, 13, "a3:0:0");
+        ledger(&a, &[11, 12], 2);
+
+        // C-global: an idle third bridge cannot convert, but correlation,
+        // revocation and the envelope check still precede admission.
+        let (b1, send_b1, left_b1) = park_conversion(&mut b, 21, "b1:0:0").await;
+        ledger(&b, &[21], 1);
+        let (b2, send_b2, left_b2) = park_conversion(&mut b, 22, "b2:0:0").await;
+        ledger(&b, &[21, 22], 0);
+        ledger(&d, &[], 0);
+        busy(&mut d, 31, "d1:0:0");
+        ledger(&d, &[], 0);
+        forward(&mut d, json!({"id":32, "op":"ping"}));
+        assert!(d.ordinary.contains_key(&32));
+        let pong = UpMessage::text(success(32, json!({})).to_string());
+        assert!(d.response(pong.clone()).unwrap() == Some(pong));
+        ledger(&d, &[], 0);
+        forward(&mut d, request(33, "stale:0:0"));
+        assert!(store.current(&d.pending[&33].generation));
+        d.invalidate(Some("s"), Some("stale"), None);
+        assert!(!store.current(&d.pending[&33].generation));
+        failed(receive(&mut d, answer(33)), 33, "preview_unbound");
+        ledger(&d, &[], 0);
+
+        const MD_PLUS_ONE: usize = 27_966_124 + 1;
+        forward(&mut d, request(34, &format!("md:m0:{}", "a".repeat(64))));
+        assert!(d.pending[&34].markdown && store.current(&d.pending[&34].generation));
+        let mut over = Vec::with_capacity(MD_PLUS_ONE);
+        serde_json::to_writer(&mut over, &answer(34)).unwrap();
+        over.resize(MD_PLUS_ONE, b' ');
+        let over = UpMessage::binary(over);
+        assert_eq!(over.len(), MD_PLUS_ONE);
+        assert_eq!(image_hint(payload(&over)), Some(34));
+        let Dispatch::Done(Some(reply)) = d.begin_response(over).unwrap() else {
+            panic!("oversized image reached inspection or conversion");
+        };
+        failed(read(reply), 34, "preview_limit");
+        ledger(&d, &[], 0);
+
+        // C-abort: closing A revokes both generations, but the two already
+        // running workers keep their permits until individually released.
+        assert!(store.current(&a1) && store.current(&a2));
+        drop(a);
+        assert!(!store.current(&a1) && !store.current(&a2));
+        ledger(&d, &[], 0);
+        busy(&mut d, 35, "d5:0:0");
+        ledger(&d, &[], 0);
+        release(send_a1, left_a1).await;
+        one_back().await;
+        let (d6, send_d6, left_d6) = park_conversion(&mut d, 36, "d6:0:0").await;
+        ledger(&d, &[36], 0);
+        busy(&mut d, 37, "d7:0:0");
+        ledger(&d, &[36], 0);
+
+        // C-unclaimed: one global slot is free while both local jobs are
+        // still registered. Only B1 can be ready at the first completed().
+        assert!(store.current(&b1) && store.current(&b2));
+        forward(&mut b, request(23, "b1:0:0"));
+        let refusal = receive(&mut b, denied(23, "preview_permission"));
+        failed(refusal, 23, "preview_permission");
+        assert!(!store.current(&b1) && store.current(&b2));
+        ledger(&b, &[21, 22], 0);
+        release(send_b1, left_b1).await;
+        one_back().await;
+        ledger(&b, &[21, 22], 1);
+        busy(&mut b, 24, "b4:0:0");
+        ledger(&b, &[21, 22], 1);
+        failed(read(b.completed().await.unwrap()), 21, "preview_unbound");
+        ledger(&b, &[22], 1);
+        release(send_b2, left_b2).await;
+        link(b.completed().await.unwrap(), 22);
+        ledger(&b, &[], 2);
+        release(send_d6, left_d6).await;
+        link(d.completed().await.unwrap(), 36);
+        ledger(&d, &[], 3);
+        release(send_a2, left_a2).await;
+        let all = GLOBAL_CONVERSIONS.acquire_many(4).await.unwrap();
+        assert!(GLOBAL_CONVERSIONS.try_acquire().is_err());
+        drop(all);
+        assert!(store.current(&b2) && store.current(&d6));
+        drop((b, d));
+        assert!(!store.current(&b2) && !store.current(&d6));
+
+        let mut fresh = open();
+        ledger(&fresh, &[], 4);
+        forward(&mut fresh, request(41, "fresh:0:0"));
+        let reply = UpMessage::binary(serde_json::to_vec(&answer(41)).unwrap());
+        assert!(matches!(fresh.begin_response(reply), Ok(Dispatch::Done(None))));
+        link(fresh.completed().await.unwrap(), 41);
+        ledger(&fresh, &[], 4);
     }
 
     #[tokio::test]

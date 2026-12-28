@@ -1780,6 +1780,12 @@ mod tests {
     }
 
     async fn saturated_pump() {
+        let until = Instant::now() + Duration::from_secs(5);
+        tokio::time::timeout_at(until, image_bridge::tests::real_conversion_slots())
+            .await
+            .unwrap();
+        assert!(Instant::now() <= until, "conversion checks timed out");
+
         let listener = TcpListener::bind((LOOPBACK, 0)).await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
         let mut state = test_state(url.clone());
@@ -2023,7 +2029,7 @@ mod tests {
 
     #[tokio::test]
     async fn pump_holds_slots_until_workers_return() {
-        // Isolate SLOW_WORK even in the default parallel libtest run.
+        // Isolate both process-wide pools even in the default parallel libtest run.
         const NAME: &str = "tunnel::tests::pump_holds_slots_until_workers_return";
         const MARKER: &str = "isolated-slow-pool";
         let child_args = [
