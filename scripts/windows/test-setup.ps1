@@ -238,12 +238,12 @@ function Complete-Suite([hashtable] $Evidence) {
 
 function Assert-EvidenceFields([hashtable] $Data, [string] $Section) {
     $schema = @{
-        evidence = 'target status assetID asset sourceSHA256 sourceBytes signature sliceSHA256 slice toolVersion toolSHA256 physicalSize solid method blocks rawNameFidelity coderTopology basicCompatibility entryCount fileCount maxRelativeLength unpackedBytes treeSHA256 unicodeVectorSHA256 reviewFiles runtimeBefore scriptReview initialization'
+        evidence = 'target status assetID asset sourceSHA256 sourceBytes signature sliceSHA256 slice toolVersion toolSHA256 physicalSize solid method blocks blockMapSHA256 encryptedEntries rawNameFidelity coderTopology basicCompatibility entryCount fileCount maxRelativeLength unpackedBytes treeSHA256 unicodeVectorSHA256 reviewFiles runtimeBefore scriptReview initialization'
         signature = 'status policy publisher certificateSHA256 timestampUTC timestampAuthority timestampCertificateSHA256 offset bytes'
         slice = 'start nextOffset nextSize nextStart end bytes headerHex magic version startCRC32 nextCRC32 encodedHeader tailBytes zeroPadding sha256 config'
         config = 'offset bytes runProgram'
         blocks = 'block method bytes files'
-        reviewFiles = 'path bytes sha256 lines'
+        reviewFiles = 'path bytes sha256'
         runtimeBefore = 'prefix nativeGitSHA256 markerPresent markerSHA256 dllCount dllInventorySHA256'
     }
     $keys = $schema[$Section].Split(' ')
@@ -258,6 +258,10 @@ function Assert-EvidenceFields([hashtable] $Data, [string] $Section) {
             Assert-EvidenceFields $value $key
         } elseif ($key -eq 'markerSHA256' -and $null -eq $value) {
             if ($Data.markerPresent) { throw 'Missing marker digest' }
+        } elseif ($key -match 'SHA256$') {
+            if ($value -isnot [string] -or $value -cnotmatch '\A[0-9a-f]{64}\z') { throw 'Invalid digest' }
+        } elseif ($key -eq 'encryptedEntries') {
+            if (($value -isnot [long] -and $value -isnot [int]) -or $value -ne 0) { throw 'Unexpected encryption' }
         } elseif ($key -eq 'timestampUTC' -and $value -is [datetime]) {
             continue
         } elseif ($key -eq 'path') {
