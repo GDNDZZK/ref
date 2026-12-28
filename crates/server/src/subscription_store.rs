@@ -2954,7 +2954,7 @@ mod tests {
                 .args(["--exact", "subscription_store::tests::shared_target_process_barrier"])
                 .env(CHILD, &a.0)
                 .env("REF_TEST_STORE_POINT", "installed")
-                .env("REF_TEST_STORE_PATH", &path)
+                .env("REF_TEST_STORE_PATH", resolve_profile(&a.0, None, name).unwrap().path)
                 .env("REF_TEST_STORE_GATE", &a.0)
                 .spawn().unwrap();
             let until = Instant::now() + Duration::from_secs(10);
@@ -3094,9 +3094,10 @@ mod tests {
                 fs::remove_file(dir.join("paused")).unwrap();
             };
             if point == "installed" {
-                kill(point, &path);
+                let target = resolve_profile(dir, None, TEAM).unwrap().path;
+                kill(point, &target);
                 assert_eq!(fs::read(&path).unwrap(), NEW);
-                kill("repaired", &path);
+                kill("repaired", &target);
             } else {
                 kill(point, dir);
             }
