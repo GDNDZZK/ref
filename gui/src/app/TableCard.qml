@@ -15,6 +15,7 @@ Rectangle {
 	property var tableRows: []
 	property bool streaming: false
 	property var imageContext: ({})
+	property var previewChat: null
 	signal imageActivated(var picture)
 	signal previewImagesChanged(var entries)
 
@@ -207,6 +208,7 @@ Rectangle {
 								textFormat: TextEdit.MarkdownText
 								markdownSource: headerCell.modelData
 								imageContext: card.cellContext(headerCell.modelData, 0, headerCell.index)
+								previewChat: card.previewChat
 								onImageActivated: picture => card.imageActivated(picture)
 								onPreviewImagesChanged: entries => card.previewImagesChanged(entries)
 								streaming: card.streaming
@@ -281,6 +283,7 @@ Rectangle {
 									textFormat: TextEdit.MarkdownText
 									markdownSource: bodyCell.modelData
 									imageContext: card.cellContext(bodyCell.modelData, bodyRow.index + 1, bodyCell.index)
+									previewChat: card.previewChat
 									onImageActivated: picture => card.imageActivated(picture)
 									onPreviewImagesChanged: entries => card.previewImagesChanged(entries)
 									streaming: card.streaming

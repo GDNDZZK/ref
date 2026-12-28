@@ -11,6 +11,9 @@ TextEdit {
 	property bool highlightImageTokens: false
 	property string markdownSource: ""
 	property var imageContext: ({})
+	property var previewChat: null
+	property bool trackingImageLayout: false
+	property real trackedY: -1
 	signal imageActivated(var picture)
 	signal previewImagesChanged(var entries)
 	readonly property real effectiveDpr: Math.max(1, (Screen.devicePixelRatio || 1) * UiScale.factor)
@@ -46,6 +49,11 @@ TextEdit {
 			Links.open(link)
 	}
 	onWidthChanged: markdown.resizeImages(width)
+
+	Connections {
+		target: prose.previewChat && prose.imageContext.sessionId ? prose.previewChat.session : null
+		function onPreviewRetrying(imageId) { markdown.previewRetrying(imageId) }
+	}
 
 	// Only pending images need viewport checks. Include the document line and every clipping ancestor.
 	Timer {
@@ -85,6 +93,28 @@ TextEdit {
 	MarkdownDocument {
 		id: markdown
 		imageContext: prose.imageContext
+		onImageLayoutChanging: {
+			const chat = prose.previewChat
+			prose.trackingImageLayout = !!chat && chat.capturePreviewAnchor()
+			if (!prose.trackingImageLayout)
+				return
+			const y = prose.mapFromItem(chat, 0, 0).y
+			prose.trackedY = -1
+			if (y > 0 && y < prose.height) {
+				const pos = prose.positionAt(0, y)
+				markdown.trackPosition(pos)
+				prose.trackedY = prose.positionToRectangle(pos).y
+			}
+		}
+		onImageLayoutChanged: {
+			if (!prose.trackingImageLayout || !prose.previewChat)
+				return
+			prose.trackingImageLayout = false
+			const chat = prose.previewChat
+			if (prose.trackedY >= 0)
+				chat.anchorOffset += prose.positionToRectangle(markdown.trackedPosition()).y - prose.trackedY
+			chat.restoreAnchor()
+		}
 		onImageActivated: picture => prose.imageActivated(picture)
 		onPreviewImagesChanged: entries => prose.previewImagesChanged(entries)
 		onOpenLink: address => Links.open(address)

@@ -102,10 +102,15 @@ public:
 	Q_INVOKABLE bool activateInlineImage(const QString& link);
 	Q_INVOKABLE QString inlineImageTip(const QString& link) const;
 	Q_INVOKABLE QString copyText(int start, int end) const;
+	Q_INVOKABLE void previewRetrying(const QString& id);
+	Q_INVOKABLE void trackPosition(int position);
+	Q_INVOKABLE int trackedPosition() const { return m_readingCursor.position(); }
 
 signals:
 	void imageContextChanged();
 	void imageActionsChanged();
+	void imageLayoutChanging();
+	void imageLayoutChanged();
 	void imageActivated(const QVariantMap& picture);
 	void previewImagesChanged(const QVariantList& entries);
 	void openLink(const QString& address);
@@ -190,6 +195,7 @@ private:
 	QList<MathSpan> m_tailMath;
 	bool m_completed = false;
 	QVariantMap m_imageContext;
+	QTextCursor m_readingCursor;
 	QList<InlineImageSpan> m_images;
 	QHash<QString, QQuickImageResponse*> m_responses;
 	qreal m_columnWidth = 0;

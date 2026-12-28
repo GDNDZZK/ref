@@ -223,9 +223,20 @@ Item {
 			box.close()
 	}
 
+	onPreviewsAllowedChanged: {
+		const box = lightboxLoader.item as Lightbox
+		if (!previewsAllowed && box && box.image && box.image.preview)
+			box.close()
+	}
+
 	Connections {
 		target: pane.session
 		function onReadyChanged() { pane.refreshPictures() }
+		function onPreviewRetrying(id) {
+			const box = lightboxLoader.item as Lightbox
+			if (box)
+				box.refreshPreview(id)
+		}
 	}
 
 	Connections {

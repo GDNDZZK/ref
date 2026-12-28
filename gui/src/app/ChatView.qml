@@ -209,6 +209,13 @@ ListView {
 		return -1
 	}
 
+	function capturePreviewAnchor() {
+		if (following || trimmingWindow || prepending || settlingPrepend || batchRemoving || pendingJumpToEnd || pendingJumpSeq !== -2 || anchorSeq >= 0)
+			return false
+		captureAnchor()
+		return anchorSeq >= 0
+	}
+
 	function captureAnchor() {
 		if (!session || count === 0) {
 			anchorSeq = -1

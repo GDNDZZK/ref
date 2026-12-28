@@ -345,8 +345,45 @@ void MarkdownDocument::requestInlineImages(QQuickItem* item)
 	}
 }
 
+void MarkdownDocument::trackPosition(int position)
+{
+	m_readingCursor = QTextCursor(m_textDocument);
+	m_readingCursor.setPosition(position);
+}
+
+void MarkdownDocument::previewRetrying(const QString& id)
+{
+	if(m_responses.contains(id))
+	{
+		return;
+	}
+	bool changed = false;
+	for(auto& span : m_images)
+	{
+		if(span.id != id || (span.error.isEmpty() && span.thumbnail.isNull()))
+		{
+			continue;
+		}
+		if(!changed)
+		{
+			emit imageLayoutChanging();
+			changed = true;
+		}
+		span.thumbnail = {};
+		span.error.clear();
+		span.retry = false;
+		writeImage(span);
+	}
+	if(changed)
+	{
+		emit imageActionsChanged();
+		emit imageLayoutChanged();
+	}
+}
+
 void MarkdownDocument::applyInlineImage(const QString& id, const QImage& image, const QString& error)
 {
+	emit imageLayoutChanging();
 	for(auto& span : m_images)
 	{
 		if(span.id != id || !span.cursor.hasSelection())
@@ -360,6 +397,7 @@ void MarkdownDocument::applyInlineImage(const QString& id, const QImage& image, 
 		writeImage(span);
 	}
 	emit imageActionsChanged();
+	emit imageLayoutChanged();
 }
 
 QVariantList MarkdownDocument::imageActions() const
@@ -423,6 +461,7 @@ bool MarkdownDocument::activateInlineImage(const QString& link)
 		else if(link.endsWith(u"/retry"))
 		{
 			const QString id = span.id;
+			emit imageLayoutChanging();
 			for(auto& other : m_images)
 			{
 				if(other.id == id)
@@ -433,6 +472,7 @@ bool MarkdownDocument::activateInlineImage(const QString& link)
 				}
 			}
 			emit imageActionsChanged();
+			emit imageLayoutChanged();
 		}
 		else
 		{

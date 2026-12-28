@@ -25,6 +25,7 @@ Block {
 		tableRows: block.tableRows
 		streaming: block.streaming
 		imageContext: block.contextForImages(block.previewContext, block.messageId, block.partIndex, block.timeEnd)
+		previewChat: block.chat
 		onImageActivated: picture => block.chat.imageClicked(picture)
 		onPreviewImagesChanged: entries => {
 			if (block.chat && block.chat.model)

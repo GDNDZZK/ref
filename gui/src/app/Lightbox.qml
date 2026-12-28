@@ -13,6 +13,10 @@ Item {
 	property int currentIndex: -1
 	property int retrySerial: 0
 	onImageChanged: retrySerial = 0
+	function refreshPreview(id) {
+		if (image && image.preview && image.id === id && picture.status !== Image.Loading)
+			retrySerial = -Math.abs(retrySerial) - 1
+	}
 	property real zoom: 1.0
 	property real panX: 0
 	property real panY: 0
@@ -321,7 +325,8 @@ Item {
 					: (lightbox.image && lightbox.image.sourceUrl
 						? lightbox.image.sourceUrl
 						: (lightbox.image && lightbox.image.id ? "image://chatimage/" + lightbox.sessionId + "/" + lightbox.image.id
-							+ (lightbox.retrySerial ? "?retry=" + lightbox.retrySerial : "") : ""))
+							+ (lightbox.retrySerial > 0 ? "?retry=" + lightbox.retrySerial
+								: (lightbox.retrySerial < 0 ? "?refresh=" + -lightbox.retrySerial : "")) : ""))
 				cache: false
 			}
 
@@ -369,6 +374,15 @@ Item {
 		}
 	}
 
+	Text {
+		z: 10
+		anchors.centerIn: parent
+		visible: !!lightbox.image && lightbox.image.preview === true && picture.status === Image.Loading
+		text: qsTr("Loading…")
+		color: "white"
+		font.pixelSize: Theme.fontSize
+	}
+
 	TextButton {
 		id: retryButton
 		z: 10
@@ -376,7 +390,7 @@ Item {
 		visible: !!lightbox.image && lightbox.image.preview === true && picture.status === Image.Error
 		activeFocusOnTab: visible
 		text: qsTr("Preview unavailable · Retry")
-		onClicked: ++lightbox.retrySerial
+		onClicked: lightbox.retrySerial = Math.abs(lightbox.retrySerial) + 1
 	}
 
 	CircleButton {

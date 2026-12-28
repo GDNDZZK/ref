@@ -90,6 +90,7 @@ struct Flight
 	QString sessionId;
 	QString imageId;
 	bool preview;
+	bool retry;
 	QList<TicketPtr> waiting;
 };
 using FlightPtr = std::shared_ptr<Flight>;
@@ -144,25 +145,24 @@ public:
 			emit ticket->fetched({}, Unavailable);
 			return;
 		}
-		const qsizetype retry = key.indexOf(u"?retry=");
-		if(retry > slash)
+		const qsizetype query = key.lastIndexOf(u'?');
+		const bool retry = query > slash && key.mid(query).startsWith(u"?retry=");
+		if(retry || (query > slash && key.mid(query).startsWith(u"?refresh=")))
 		{
-			key.truncate(retry);
-			m_errors.remove(key);
-			m_cache.remove(key);
-		}
-		if(const QString* error = m_errors.object(key))
-		{
-			emit ticket->fetched({}, *error);
-			return;
+			key.truncate(query);
 		}
 		if(const FlightPtr active = m_flights.value(key))
 		{
 			active->waiting.append(ticket);
 			return;
 		}
+		if(const QString* error = m_errors.object(key); error && !retry)
+		{
+			emit ticket->fetched({}, *error);
+			return;
+		}
 		const QString id = key.mid(slash + 1);
-		auto flight = std::make_shared<Flight>(Flight{key, key.left(slash), id, refgui::session::isPreviewId(id), {ticket}});
+		auto flight = std::make_shared<Flight>(Flight{key, key.left(slash), id, refgui::session::isPreviewId(id), retry, {ticket}});
 		m_flights.insert(key, flight);
 		if(!flight->preview)
 		{
@@ -256,6 +256,12 @@ private:
 		{
 			finish(flight, Unavailable);
 			co_return;
+		}
+		if(flight->preview && flight->retry)
+		{
+			m_errors.remove(flight->key);
+			m_cache.remove(flight->key);
+			emit session->previewRetrying(flight->imageId);
 		}
 		if(const QByteArray* bytes = m_cache.object(flight->key))
 		{

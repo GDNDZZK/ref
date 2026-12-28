@@ -3313,6 +3313,10 @@ $ARGUMENTS</translation>
 <context>
     <name>Lightbox</name>
     <message>
+        <source>Loading…</source>
+        <translation>加载中…</translation>
+    </message>
+    <message>
         <source>Preview unavailable · Retry</source>
         <translation>无法预览 · 重试</translation>
     </message>
