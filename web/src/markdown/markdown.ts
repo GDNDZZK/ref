@@ -97,8 +97,11 @@ function extendedCheckbox(mark: '~' | '-'): string {
   let label: string
   try {
     label = translate(`todo.${key}`)
-  } catch {
+  } catch (error) {
     // Standalone Markdown rendering can run before the app sets up i18n.
+    if (!(error instanceof Error) || error.message !== 'the interface language has not been set up') {
+      throw error
+    }
     label = LOCALES.en.todo[key]
   }
   return (
