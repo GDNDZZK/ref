@@ -187,9 +187,18 @@ impl UpdateManager {
         }
     }
 
+    #[cfg(windows)]
+    fn update_scope(&self) -> install::CheckedScope {
+        let scope = self.checked_scope()?;
+        if let Some(owner) = &scope {
+            ref_win_install::txn::update_allowed(owner).map_err(|e| e.to_string())?;
+        }
+        Ok(scope)
+    }
+
     fn probe_layout(&self, layout: &install::InstallLayout) -> bool {
         #[cfg(windows)]
-        match self.checked_scope() {
+        match self.update_scope() {
             Err(_) => return false,
             Ok(Some(owner)) => return install::managed_writable(&owner.app),
             Ok(None) => {
@@ -287,7 +296,21 @@ impl UpdateManager {
                 None => (None, None, None, false, false, false),
             };
 
+        #[cfg(windows)]
+        let blocked = if self.is_mock {
+            None
+        } else {
+            match (self.update_scope(), &st.latest_release, ref_proto::RELEASE_TARGET) {
+                (Err(e), _, _) => Some(e),
+                (Ok(Some(owner)), Some(release), Some(target)) if has_update => {
+                    install::managed_eligible(&owner, release, target).err()
+                }
+                _ => None,
+            }
+        };
         let should_probe_writable = has_update && is_release_build && !self.is_mock && has_assets;
+        #[cfg(windows)]
+        let should_probe_writable = should_probe_writable && blocked.is_none();
         let writable = if !should_probe_writable {
             false
         } else if Self::is_busy_phase(st.phase) {
@@ -316,13 +339,6 @@ impl UpdateManager {
             });
         #[cfg(windows)]
         let (can_apply_update, cannot_apply_reason) = {
-            let blocked = match (&self.scope, &st.latest_release, ref_proto::RELEASE_TARGET) {
-                (Err(e), _, _) => Some(e.clone()),
-                (Ok(Some(owner)), Some(release), Some(target)) if has_update => {
-                    install::managed_eligible(owner, release, target).err()
-                }
-                _ => None,
-            };
             match blocked {
                 Some(reason) => (false, Some(reason)),
                 None => (can_apply_update, cannot_apply_reason),
@@ -434,12 +450,21 @@ impl UpdateManager {
         hub.broadcast_update_status(&status);
 
         #[cfg(windows)]
-        if !matches!(&self.scope, Ok(None)) {
+        if !matches!(self.checked_scope(), Ok(None)) {
             let result = managed::managed_stage(hub, release, layout, proxy, true).await;
-            if let Err(e) = result {
-                tracing::warn!("managed update pre-download failed: {e:#}");
+            {
+                let mut st = lock(&self.state);
+                st.downloaded_bytes = 0;
+                st.total_bytes = None;
+                st.phase = UpdatePhase::Idle;
+                if let Err(e) = result {
+                    tracing::warn!("managed update pre-download failed: {e:#}");
+                    if !e.is::<managed::CleanDownloadFailure>() {
+                        st.phase = UpdatePhase::Error;
+                        st.error = Some(format!("{e:#}"));
+                    }
+                }
             }
-            lock(&self.state).phase = UpdatePhase::Idle;
             hub.broadcast_update_status(&self.status_for(true));
             return;
         }
@@ -829,7 +854,7 @@ impl UpdateManager {
             return Err("Auto-update is only supported in official release builds.".into());
         }
         #[cfg(windows)]
-        let owner = self.checked_scope()?;
+        self.update_scope()?;
         let Some(layout) = self.layout.clone() else {
             return Err("Cannot detect installation layout for auto-update.".into());
         };
@@ -883,7 +908,7 @@ impl UpdateManager {
         };
 
         #[cfg(windows)]
-        if let Some(owner) = owner {
+        if let Some(owner) = self.checked_scope()? {
             install::managed_eligible(&owner, &release, target)?;
         }
         let has_assets = install::release_has_matching_assets(
@@ -1178,6 +1203,23 @@ fn resolve_include_prerelease(override_flag: Option<bool>, cfg_prerelease: bool)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(windows, ref_setup_fixture))]
+    #[test]
+    fn managed_preflight_precedes_probe() {
+        let app = std::path::Path::new(env!("REF_SETUP_FIXTURE_ROOT")).join("handoff/ref");
+        let mut manager = UpdateManager::new(false, None);
+        manager.scope = Ok(Some(fixture_owner(&app)));
+        manager.set_cached_writable(true);
+        let layout = install::InstallLayout {
+            kind: install::PackageKind::All, install_dir: app, macos_app_only: false,
+        };
+        assert!(manager.checked_scope().is_err());
+        assert!(!manager.probe_layout(&layout));
+        let status = manager.status_for(true);
+        assert!(!status.can_apply_update);
+        assert_eq!(status.cannot_apply_reason, manager.checked_scope().err());
+    }
 
     #[test]
     fn default_include_prerelease_follows_current_channel() {

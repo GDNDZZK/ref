@@ -28,14 +28,119 @@ pub(super) struct ManagedStage {
     generation: u64,
     sha: Digest,
     updater: PathBuf,
+    work: Option<txn::Workspace>,
     armed: bool,
+}
+
+impl ManagedStage {
+    fn begin(root: Locked, spec: &PackageSpec) -> Result<Self> {
+        let work = txn::begin(&root, spec)?;
+        Ok(Self {
+            root, tx: work.tx_id, generation: work.generation, sha: spec.archive_sha256,
+            updater: PathBuf::new(), work: Some(work), armed: true,
+        })
+    }
+
+    fn cancel(&mut self) -> Result<()> {
+        if !std::mem::take(&mut self.armed) {
+            return Ok(());
+        }
+        let result = match self.work.take() {
+            Some(work) if !work.cached => txn::discard(&self.root, work),
+            other => {
+                drop(other);
+                txn::abort(&self.root, self.tx)
+            }
+        };
+        result.map(drop).with_context(|| format!(
+            "cannot settle update {}; preserve .ref-setup and run verified ref-maint.exe recover", self.tx
+        ))
+    }
+
+    fn fail<T>(&mut self, error: anyhow::Error) -> Result<T> {
+        match self.cancel() {
+            Ok(()) => Err(error),
+            Err(cleanup) => Err(cleanup.context(format!("{error:#}"))),
+        }
+    }
+
+    fn finish(mut self, cache_only: bool) -> Result<Option<Self>> {
+        let work = self.work.take().context("missing update workspace")?;
+        if cache_only {
+            if let Err(e) = txn::cache(&self.root, work) {
+                return self.fail(e.into());
+            }
+            self.armed = false;
+            return Ok(None);
+        }
+        self.updater = match txn::prepare(&self.root, work) {
+            Ok(path) => path,
+            Err(e) => return self.fail(e.into()),
+        };
+        if let Err(e) = txn::validate(&self.root, self.tx, self.generation, self.sha) {
+            return self.fail(e.into());
+        }
+        Ok(Some(self))
+    }
 }
 
 impl Drop for ManagedStage {
     fn drop(&mut self) {
-        if self.armed && let Err(e) = txn::abort(&self.root, self.tx) {
-            tracing::error!("cannot cancel update preparation: {e}; check .ref-setup before retrying");
+        if let Err(e) = self.cancel() {
+            tracing::error!("{e:#}");
         }
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct CleanDownloadFailure;
+
+impl std::fmt::Display for CleanDownloadFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("managed download stopped")
+    }
+}
+
+struct DownloadGuard<'a> {
+    stage: &'a mut ManagedStage,
+    hub: &'a Arc<Hub>,
+    cache_only: bool,
+    armed: bool,
+}
+
+impl Drop for DownloadGuard<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let failure = self.stage.cancel().err();
+        let message = match &failure {
+            Some(e) => format!("{e:#}"),
+            None => "Managed download cancelled".into(),
+        };
+        tracing::warn!(tx = %self.stage.tx, "{message}");
+        let hub = self.hub;
+        if hub.shutdown.is_cancelled() {
+            return;
+        }
+        {
+            let mut st = lock(&hub.update.state);
+            if st.phase != UpdatePhase::Downloading {
+                return;
+            }
+            st.downloaded_bytes = 0;
+            st.total_bytes = None;
+            if self.cache_only && failure.is_none() {
+                st.phase = UpdatePhase::Idle;
+            } else {
+                st.phase = UpdatePhase::Error;
+                st.error = Some(message.clone());
+            }
+        }
+        if !self.cache_only {
+            super::fail_pending_update_tool(hub, &message);
+        }
+        hub.broadcast_update_status(&hub.update.status_for(true));
     }
 }
 
@@ -70,19 +175,15 @@ pub(super) async fn managed_stage(
         archive_name: name,
         archive_sha256: sha,
     };
-    let (mut stage, mut work) = tokio::task::spawn_blocking(move || -> Result<_> {
+    let mut stage = tokio::task::spawn_blocking(move || -> Result<_> {
         let root = ref_win_install::lock(&owner, false)?;
         ensure!(txn::current_version(root.owner())? == ref_proto::APP_VERSION, "installed version changed");
-        let work = txn::begin(&root, &spec)?;
-        let stage = ManagedStage {
-            root, tx: work.tx_id, generation: work.generation, sha,
-            updater: PathBuf::new(), armed: true,
-        };
-        Ok((stage, work))
+        ManagedStage::begin(root, &spec)
     }).await??;
-    // Account for the bytes actually written, even if the request failed.
-    if !work.cached {
+    if stage.work.as_ref().is_some_and(|w| !w.cached) {
+        let mut guard = DownloadGuard { stage: &mut stage, hub, cache_only, armed: true };
         let download = async {
+            let work = guard.stage.work.as_mut().context("missing download workspace")?;
             let (response, total) = apply::asset_response(asset, proxy).await?;
             ensure!(total.is_none_or(|n| n <= MAX_ARCHIVE_BYTES), "oversized archive");
             let progress = |done| {
@@ -100,29 +201,22 @@ pub(super) async fn managed_stage(
             work.archive.sync_all()?;
             progress(done);
             Ok::<_, anyhow::Error>(())
-        }.await;
-        if let Err(e) = download {
-            stage.armed = false;
-            txn::discard(&stage.root, work).context("Cannot account for incomplete download; check .ref-setup")?;
-            return Err(e);
+        };
+        let result = tokio::select! {
+            biased;
+            _ = hub.shutdown.cancelled() => Err(anyhow!("server shutting down")),
+            result = download => result,
+        };
+        guard.armed = false;
+        if let Err(e) = result {
+            return guard.stage.fail(e.context(CleanDownloadFailure));
         }
     }
     phase(hub, UpdatePhase::Verifying);
     if !cache_only {
         phase(hub, UpdatePhase::Extracting);
     }
-    tokio::task::spawn_blocking(move || {
-        let mut stage = stage;
-        if cache_only {
-            txn::cache(&stage.root, work)?;
-            stage.armed = false;
-            Ok(None)
-        } else {
-            stage.updater = txn::prepare(&stage.root, work)?;
-            txn::validate(&stage.root, stage.tx, stage.generation, stage.sha)?;
-            Ok(Some(stage))
-        }
-    }).await?
+    tokio::task::spawn_blocking(move || stage.finish(cache_only)).await?
 }
 
 #[derive(Serialize, Deserialize)]
@@ -258,4 +352,82 @@ pub fn run_managed(handles: &str) -> Result<()> {
         return Err(anyhow!(error));
     }
     Ok(())
+}
+
+#[cfg(all(test, ref_setup_fixture))]
+mod tests {
+    use std::io::Write;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn cancel_partial_download() -> Result<()> {
+        let base = Path::new(env!("REF_SETUP_FIXTURE_ROOT"));
+        let owner = super::super::fixture_owner(&base.join("handoff/ref"));
+        let name = format!("ref-all-v0.0.2-{}.zip", owner.target);
+        let archive = base.join(&name);
+        let bytes = std::fs::read(&archive)?;
+        let spec = PackageSpec {
+            tag: "v0.0.2".into(), display_version: "0.0.2".into(), target: owner.target.clone(),
+            archive_name: name, archive_sha256: apply::compute_file_sha256(&archive)?.parse()?,
+        };
+        let begin = || -> Result<_> {
+            ManagedStage::begin(ref_win_install::lock(&owner, false)?, &spec)
+        };
+        let hub = Hub::new(crate::HubOptions::new(base.join("handoff/test-data")));
+        for cache_only in [true, false] {
+            for count in [0, bytes.len() / 2, bytes.len()] {
+                let mut stage = begin()?;
+                let tx = stage.tx;
+                phase(&hub, UpdatePhase::Downloading);
+                let mut pending = Box::pin(async {
+                    let guard = DownloadGuard { stage: &mut stage, hub: &hub, cache_only, armed: true };
+                    guard.stage.work.as_mut().unwrap().archive.write_all(&bytes[..count]).unwrap();
+                    std::future::pending::<()>().await;
+                    drop(guard);
+                });
+                assert!(futures_util::poll!(&mut pending).is_pending());
+                drop(pending);
+                assert!(!stage.armed && stage.work.is_none());
+                drop(stage);
+                let last = txn::last(&owner)?.unwrap();
+                assert_eq!(last.tx_id, tx);
+                assert_eq!(last.decision, Decision::Cancelled);
+                let expected = if cache_only { UpdatePhase::Idle } else { UpdatePhase::Error };
+                assert_eq!(lock(&hub.update.state).phase, expected);
+            }
+        }
+        let mut stage = begin()?;
+        stage.work.as_mut().unwrap().archive.write_all(b"partial")?;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(async move {
+            tx.send(()).unwrap();
+            std::future::pending::<()>().await;
+            drop(stage);
+        });
+        rx.await?;
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+
+        let stage = begin()?;
+        let queued = move || stage.finish(false);
+        drop(queued);
+        let mut stage = begin()?;
+        stage.work.as_mut().unwrap().archive.write_all(&bytes)?;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        drop(tokio::task::spawn_blocking(move || {
+            assert!(stage.finish(true).unwrap().is_none());
+            tx.send(()).unwrap();
+        }));
+        rx.await?;
+        let mut cached = begin()?;
+        assert!(cached.work.as_ref().unwrap().cached);
+        assert!(cached.fail::<()>(anyhow!("explicit failure")).is_err());
+        assert!(!cached.armed);
+        drop(cached);
+        let root = ref_win_install::lock(&owner, true)?;
+        assert_eq!(txn::recover(&root)?.decision, Decision::Cancelled);
+        assert!(txn::collect(&root)?.is_empty());
+        Ok(())
+    }
 }

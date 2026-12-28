@@ -1060,33 +1060,52 @@ fn cleanup_self_binary() {
     }
 }
 
-/// Cleans stale `ref-updater-*` binaries, `ref-update-plan-*.json` files in temp_dir,
-/// and leftover `.ref-update-staging` in `install_dir` on normal `ref-server` startup.
-pub fn cleanup_stale_artifacts() {
-    #[cfg(windows)]
-    match super::install::detect_scope() {
-        Err(_) => return,
-        Ok(Some(owner)) => {
-            if let Ok(root) = ref_win_install::lock(&owner, false) {
-                let _ = ref_win_install::txn::collect(&root);
-            }
-            return;
+#[cfg(windows)]
+fn collect_managed(owner: &ref_win_install::Identity) -> Result<()> {
+    let root = match ref_win_install::lock(owner, false) {
+        Ok(root) => root,
+        Err(e) if e.writer_busy() => {
+            tracing::info!("deferring startup cleanup: writer in use");
+            return Ok(());
         }
-        Ok(None) => {}
+        Err(e) => return Err(e.into()),
+    };
+    // The library returns a single item only for a verified running helper.
+    match ref_win_install::txn::collect(&root)?.as_slice() {
+        [] => Ok(()),
+        [_] => {
+            tracing::info!("deferring startup cleanup: updater still running");
+            Ok(())
+        }
+        _ => bail!("unexpected remaining installation debris"),
     }
-    #[cfg(windows)]
-    if portable::portable_temp().is_err() {
-        return;
+}
+
+#[cfg(windows)]
+pub fn cleanup_stale_artifacts(expected: Option<&ref_win_install::Identity>) -> Result<()> {
+    super::install::ensure_server_ready(expected)?;
+    if let Some(owner) = expected {
+        return collect_managed(owner).context(
+            "startup cleanup failed; preserve .ref-setup and check with verified ref-maint.exe recover",
+        );
     }
+    match portable::portable_temp() {
+        Ok(()) => cleanup_stale_temp_files(&std::env::temp_dir()),
+        Err(e) => tracing::warn!("skipping temporary updater cleanup: {e:#}"),
+    }
+    if let Some(layout) = detect_install_layout()
+        && let Err(e) = clear_portable_scratch(&layout.install_dir, PortableScratch::Staging)
+    {
+        tracing::warn!("preserving portable staging: {e}");
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn cleanup_stale_artifacts() {
     cleanup_stale_temp_files(&std::env::temp_dir());
     if let Some(layout) = detect_install_layout() {
-        #[cfg(windows)]
-        if let Err(e) = clear_portable_scratch(&layout.install_dir, PortableScratch::Staging) {
-            tracing::warn!("preserving portable staging: {e}");
-        }
-        #[cfg(not(windows))]
         let staging = layout.install_dir.join(STAGING_DIR_NAME);
-        #[cfg(not(windows))]
         if staging.exists() {
             let _ = std::fs::remove_dir_all(staging);
         }
@@ -1241,6 +1260,22 @@ mod tests {
         assert!(validate_archive_entry("C:\\evil.exe").is_err());
         assert!(validate_archive_entry("../escape").is_err());
         assert!(validate_archive_entry("ref-all/../../escape").is_err());
+    }
+
+    #[cfg(all(windows, ref_setup_fixture))]
+    #[test]
+    fn startup_cleanup_is_a_gate() {
+        let app = Path::new(env!("REF_SETUP_FIXTURE_ROOT")).join("handoff/ref");
+        let owner = super::super::fixture_owner(&app);
+        // This test binary is not the installed server. Never fall back to portable cleanup.
+        assert!(cleanup_stale_artifacts(Some(&owner)).is_err());
+        let writer = ref_win_install::lock(&owner, false).unwrap();
+        collect_managed(&owner).unwrap();
+        drop(writer);
+        collect_managed(&owner).unwrap();
+        let mut wrong = owner.clone();
+        wrong.install_id.0[0] ^= 1;
+        assert!(collect_managed(&wrong).is_err());
     }
 
     #[cfg(windows)]

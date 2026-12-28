@@ -179,6 +179,8 @@ fn main() {
             std::process::exit(instance::EXIT_FAILURE);
         }
     };
+    #[cfg(windows)]
+    let expected = _run_guard.as_ref().map(|guard| guard.owner());
     let code = rt.block_on(async move {
         if cli.status {
             return instance::status(cli.json).await;
@@ -189,7 +191,7 @@ fn main() {
         let result = if cli.mock {
             serve_mock(cli.port, cli.idle_timeout).await
         } else {
-            serve(cli).await
+            serve(cli, #[cfg(windows)] expected).await
         };
         match result {
             Ok(()) => instance::EXIT_OK,
@@ -247,9 +249,12 @@ fn random_distinct_token(other: &str) -> String {
     }
 }
 
-async fn serve(cli: Cli) -> anyhow::Result<()> {
+async fn serve(
+    cli: Cli,
+    #[cfg(windows)] expected: Option<&ref_win_install::Identity>,
+) -> anyhow::Result<()> {
     #[cfg(windows)]
-    ref_server::update::install::ensure_server_ready()?;
+    ref_server::update::install::ensure_server_ready(expected)?;
     let pid = std::process::id();
     let log = match cli.log.clone() {
         Some(p) => p,
@@ -260,6 +265,11 @@ async fn serve(cli: Cli) -> anyhow::Result<()> {
     };
     if let Err(e) = init_logging(&log) {
         eprintln!("ref-server: cannot open log file {}: {e}", log.display());
+    }
+    #[cfg(windows)]
+    {
+        ref_server::update::cleanup_stale_artifacts(expected)?;
+        ref_server::update::install::ensure_server_ready(expected)?;
     }
     let allow = allowed_hosts(&cli);
     let bind = bind_address(&cli, &allow);
@@ -290,6 +300,7 @@ async fn serve(cli: Cli) -> anyhow::Result<()> {
     opts.server_cwd = std::env::current_dir().ok();
     opts.is_mock = false;
     opts.state_dir = ref_proto::state_dir().ok();
+    #[cfg(not(windows))]
     ref_server::update::cleanup_stale_artifacts();
     let running = ref_server::start(opts, &bind, port, auth).await?;
     ref_server::update::restore_after_update(&running.hub).await;
