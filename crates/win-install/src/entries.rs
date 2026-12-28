@@ -23,7 +23,7 @@ const GUI: &str = "ref-gui.exe";
 pub(crate) enum EntryAction {
     Plan(EntryFlags),
     Commit(bool),
-    Shortcuts { desktop: bool, menu: bool },
+    Shortcuts { desktop: bool, menu: bool, verify_only: bool },
     Read,
 }
 
@@ -551,11 +551,7 @@ pub(crate) fn snapshot(root: &Locked, mode: Mode) -> R<PinnedReceipt> {
         return Err(invalid());
     }
     if mode == Mode::SlotWrite {
-        node.file().sync_all().map_err(MaintenanceError::from).map_err(at("state"))?;
-        let bytes = read_bytes(node.file()).map_err(at("state"))?;
-        if image_hash(&bytes) != record.image_hash {
-            return Err(invalid());
-        }
+        record.resync(node.file()).map_err(at("state"))?;
     }
     if mode == Mode::Modify {
         fs::check_movable(&node).map_err(at("state"))?;
@@ -581,8 +577,8 @@ pub(crate) fn entries(root: &Locked, action: EntryAction) -> R<EntryReceipt> {
         EntryAction::Read => return Ok(record.receipt),
         EntryAction::Plan(flags) => record.receipt.plan(flags)?,
         EntryAction::Commit(added) => record.receipt.commit(added)?,
-        EntryAction::Shortcuts { desktop, menu } => {
-            record.install_links(root, file, Selection { desktop, menu })?;
+        EntryAction::Shortcuts { desktop, menu, verify_only } => {
+            record.install_links(file, Selection { desktop, menu }, verify_only)?;
             return Ok(record.receipt);
         }
     }
@@ -599,28 +595,55 @@ fn directory(path: &Path) -> R<Node> {
 }
 
 impl Envelope {
-    fn install_links(&mut self, root: &Locked, file: &File, selected: Selection) -> R<()> {
-        self.receipt.select(selected)?;
-        if !self.receipt.sealed {
-            self.persist(file)?;
+    fn resync(&self, file: &File) -> R<()> {
+        file.sync_all()?;
+        if image_hash(&read_bytes(file)?) != self.image_hash {
+            return Err(invalid());
         }
+        Ok(())
+    }
+
+    fn verify_links(&self, file: &File, selected: Selection) -> R<()> {
+        if !self.receipt.sealed {
+            return Err(invalid());
+        }
+        retry(self.receipt.selection == Some(selected))?;
+        selected.check_literal(&self.app)?;
+        let mut pins = Vec::new();
+        for link in &self.receipt.shortcuts {
+            let original = link
+                .original(self.receipt.menu_dir.as_ref(), Mode::Read)
+                .and_then(|node| node.ok_or_else(conflict))
+                .map_err(at(link.kind.field()))?;
+            pins.push(original);
+        }
+        self.resync(file).map_err(at("state"))
+    }
+
+    fn install_links(&mut self, file: &File, selected: Selection, verify_only: bool) -> R<()> {
+        // A closed owner gate must never turn a replayed earlier image into a new write.
+        if verify_only || self.receipt.sealed {
+            return self.verify_links(file, selected);
+        }
+        self.receipt.select(selected)?;
+        self.persist(file)?;
         // Keep all three objects pinned through the final group acknowledgement.
         let mut pins = Vec::new();
-        let app = &root.owner().app;
-        selected.check_literal(app)?;
+        let app = self.app.clone();
+        selected.check_literal(&app)?;
         if selected.desktop {
             let desktop = shell::folder(Kind::Desktop)
                 .and_then(|path| directory(&path))
                 .map_err(at("desktop"))?;
             let node = self
-                .publish(file, app, &desktop, Kind::Desktop)
+                .publish(file, &app, &desktop, Kind::Desktop)
                 .map_err(at("desktop"))?;
             pins.push(node);
         }
         if selected.menu {
             let menu = self.menu_dir(file).map_err(at("menu"))?;
             for kind in [Kind::Menu, Kind::Folder] {
-                let node = self.publish(file, app, &menu, kind).map_err(at("menu"))?;
+                let node = self.publish(file, &app, &menu, kind).map_err(at("menu"))?;
                 pins.push(node);
             }
         }
@@ -735,7 +758,7 @@ impl Shortcut {
         Ok(crate::digest(node.file())? == self.sha256)
     }
 
-    fn remove(&self, menu: Option<&MenuDir>) -> R<u32> {
+    fn original(&self, menu: Option<&MenuDir>, mode: Mode) -> R<Option<Node>> {
         let base = shell::folder(self.kind)?;
         let (parent, base_id) = if self.kind == Kind::Desktop {
             (base.clone(), self.parent)
@@ -744,29 +767,35 @@ impl Shortcut {
         };
         let path = parent.join(self.kind.name());
         if path.as_os_str() != self.path.as_os_str() {
-            return Ok(1);
+            return Err(conflict());
         }
         let Some(_known) = original_directory(&base, base_id)? else {
-            return Ok(0);
+            return Ok(None);
         };
         let _menu = if self.kind == Kind::Desktop {
             None
         } else {
             let Some(dir) = original_directory(&parent, self.parent)? else {
-                return Ok(0);
+                return Ok(None);
             };
             Some(dir)
         };
-        let Some(node) = fs::open(&path, Mode::Modify)? else {
-            return Ok(0);
+        let Some(node) = fs::open(&path, mode)? else {
+            return Ok(None);
         };
         if self.kind != Kind::Desktop && node.ancestor(&base) != Some(base_id) {
-            return Ok(1);
+            return Err(conflict());
         }
         if !self.matches(&node)? {
-            return Ok(1);
+            return Err(conflict());
         }
-        fs::remove(node)?;
+        Ok(Some(node))
+    }
+
+    fn remove(&self, menu: Option<&MenuDir>) -> R<u32> {
+        if let Some(node) = self.original(menu, Mode::Modify)? {
+            fs::remove(node)?;
+        }
         Ok(0)
     }
 }
@@ -1505,7 +1534,7 @@ mod tests {
         write_link(copy.file(), &bytes, link.sha256)?;
         let copy_id = copy.id();
         drop(copy);
-        assert_eq!(link.remove(None)?, 1);
+        assert_eq!(retain_changed(link.remove(None))?, 1);
         let copy = crate::required(&link.path, Mode::Modify)?;
         assert_eq!(copy.id(), copy_id);
         fs::remove(copy)?;
@@ -1514,7 +1543,7 @@ mod tests {
         let changed = crate::required(&link.path, Mode::SlotWrite)?;
         changed.file().write_all(&[bytes[0] ^ 1])?;
         drop(changed);
-        assert_eq!(link.remove(None)?, 1);
+        assert_eq!(retain_changed(link.remove(None))?, 1);
         let restore = crate::required(&link.path, Mode::SlotWrite)?;
         assert_eq!(restore.id(), link.id);
         write_link(restore.file(), &bytes, link.sha256)
@@ -1530,7 +1559,7 @@ mod tests {
         let dir = directory(&app)?;
         drop(fs::create(&dir, GUI, false)?);
         let ledger = fs::create(&dir, RECEIPT, false)?;
-        let file = ledger.file();
+        let mut file = ledger.file();
         let mut record = envelope(EntryReceipt::default());
         record.app = app.clone();
         record.persist(file)?;
@@ -1538,7 +1567,9 @@ mod tests {
         record.persist(file)?;
         record.receipt.commit(true)?;
         record.persist(file)?;
-        record.receipt.select(Selection { desktop: true, menu: true })?;
+        let committed = read_bytes(file)?;
+        let both = Selection { desktop: true, menu: true };
+        record.receipt.select(both)?;
         record.persist(file)?;
 
         let desktop = shell::folder(Kind::Desktop)?;
@@ -1565,12 +1596,41 @@ mod tests {
         assert_eq!(occupied.kind, ErrorKind::Conflict);
         drop(menu);
 
+        record.install_links(file, both, false)?;
+        let sealed = read_bytes(file)?;
+        assert!(record.receipt.sealed);
+        record.install_links(file, both, true)?;
+        assert!(record.install_links(file, NONE, true).is_err());
+        assert_eq!(read_bytes(file)?, sealed);
+
         assert_eq!(before.receipt.remove_links()?, 1);
         assert_eq!(partial.receipt.remove_links()?, 1);
         let folder = record.receipt.find(Kind::Folder).unwrap();
         assert!(folder.matches(&crate::required(&folder.path, Mode::Read)?)?);
         assert_eq!(record.receipt.remove_links()?, 0);
         assert_eq!(record.receipt.remove_links()?, 0);
+        assert!(record.install_links(file, both, true).is_err());
+        assert_eq!(read_bytes(file)?, sealed);
+
+        // Replay a valid old image between the owner's gate decision and the actual open.
+        let id = ledger.id();
+        file.rewind()?;
+        file.write_all(&committed)?;
+        drop(ledger);
+        let path = app.join(RECEIPT);
+        let reopened = crate::required(&path, Mode::SlotWrite)?;
+        assert_eq!(reopened.id(), id);
+        let mut old = decode_frames(&read_bytes(reopened.file())?, INSTALL, &app)?;
+        for selected in [both, NONE] {
+            let error = old.install_links(reopened.file(), selected, true).unwrap_err();
+            assert_eq!((error.kind, error.stage), (ErrorKind::NeedsRecovery, "state"));
+        }
+        assert_eq!(read_bytes(reopened.file())?, committed);
+        assert!(fs::open(&desktop.join(Kind::Desktop.name()), Mode::Read)?.is_none());
+        assert!(fs::open(&shell::folder(Kind::Menu)?.join(MENU_DIR), Mode::Read)?.is_none());
+        drop(reopened);
+        let ledger = crate::required(&path, Mode::Modify)?;
+        assert_eq!(ledger.id(), id);
         fs::remove(ledger)?;
         fs::remove(crate::required(&app.join(GUI), Mode::Modify)?)?;
         drop(dir);

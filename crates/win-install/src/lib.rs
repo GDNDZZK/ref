@@ -215,6 +215,7 @@ pub struct Identity {
     pub app: PathBuf,
     pub target: String,
     kind: String,
+    initial_version: String,
     created_app_dir: bool,
     directory: FileId,
     identity_file: FileId,
@@ -254,12 +255,18 @@ impl Identity {
     fn verify(&self, key: &store::Key, uninstalling: bool) -> R<()> {
         ensure(self.schema == 1 && self.app_id == APP_ID && self.sid == fs::user_sid()?
             && self.kind == "all" && self.target == TARGET && self.install_id.0 != [0; 16])?;
+        ensure(!self.initial_version.is_empty() && self.initial_version.len() < 128)?;
         check_app(&self.app)?;
         let app = required(&self.app, Mode::Read)?;
         self.check(&app, self.directory, true)?;
+        self.checked("work", self.work, true, Mode::Read)?;
+        let _pins = self.pin_fixed(uninstalling)?;
+        key.verify(self)
+    }
+
+    fn pin_fixed(&self, uninstalling: bool) -> R<[Node; 4]> {
         let control = required(&self.control_path(), Mode::Read)?;
         self.check(&control, self.control, true)?;
-        self.checked("work", self.work, true, Mode::Read)?;
         let maint = self.checked(MAINT, self.maintenance_id, false, Mode::Read)?;
         let launcher = self.checked(LAUNCHER, self.launcher_id, false, Mode::Read)?;
         ensure(launcher.ancestor(&self.control_path().join("bin")) == Some(self.bin))?;
@@ -268,7 +275,7 @@ impl Identity {
         let (exe, dat) = uninstall_files(&control, &self.uninstaller, uninstalling)?;
         self.check(&exe, self.uninstall_id, false)?;
         self.check(&dat, self.uninstall_data, false)?;
-        key.verify(self)
+        Ok([maint, launcher, exe, dat])
     }
 }
 

@@ -231,7 +231,12 @@ fn interrupt_child() {
     let id = work.tx_id;
     io::copy(&mut zip, &mut work.archive).unwrap();
     txn::prepare(&root, work).unwrap();
-    txn::apply(&root, id).unwrap();
+    let result = txn::apply(&root, id);
+    if command[1] == 2 {
+        assert_eq!(result.unwrap_err().kind, ErrorKind::Busy);
+    } else {
+        result.unwrap();
+    }
 }
 
 struct Driver {
@@ -241,10 +246,14 @@ struct Driver {
 
 impl Driver {
     fn start(case: u8, recover: bool) -> Self {
+        Self::spawn(case, u8::from(recover))
+    }
+
+    fn spawn(case: u8, mode: u8) -> Self {
         let mut child = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "interrupt_child", "--ignored", "--nocapture"])
             .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
-        child.stdin.as_mut().unwrap().write_all(&[case, u8::from(recover)]).unwrap();
+        child.stdin.as_mut().unwrap().write_all(&[case, mode]).unwrap();
         let events = BufReader::new(child.stdout.take().unwrap());
         Self { child, events }
     }
@@ -376,7 +385,10 @@ fn decision_reentry() {
     overwrite(&backups[0], &originals[0]);
     display("unrelated");
     reject();
-    display("0.0.2");
+    display("0.0.1");
+    maintenance(&owner, "check", 0);
+    assert_eq!(slots(&owner), before);
+    assert!(txn::collect(&lock(&owner, true).unwrap()).is_err());
     restored(&owner, Decision::Committed, 2, &path);
 }
 
@@ -384,7 +396,7 @@ fn decision_reentry() {
 fn rollback_positions() {
     let owner = fixture("rollback_positions");
     let path = fixture_path();
-    let mut child = Driver::start(2, false);
+    let mut child = Driver::spawn(2, 2);
     let index = child.pause("backup", 0);
     let (_, state) = active(&owner);
     let dir = tx_dir(&owner, &state);
@@ -395,7 +407,8 @@ fn rollback_positions() {
     // The second backup can succeed, but the held entry forces a real reverse pass.
     child.pause("restore", 0);
     child.resume();
-    assert!(!child.child.wait().unwrap().success());
+    assert!(child.child.wait().unwrap().success());
+    assert_eq!(active(&owner).1["phase"], "Prepared");
     drop((backup, last));
     restored(&owner, Decision::RolledBack, 1, &path);
     let ops = state["pending"]["ops"].as_array().unwrap();
@@ -427,6 +440,36 @@ fn work_residue() {
     let path = fixture_path();
     let (_, spec) = archive(fixture_root(), 2);
     let root = lock(&owner, true).unwrap();
+    let download = || {
+        let (mut zip, _) = archive(fixture_root(), 2);
+        zip.rewind().unwrap();
+        let mut work = txn::begin(&root, &spec).unwrap();
+        assert!(!work.cached);
+        io::copy(&mut zip, &mut work.archive).unwrap();
+        work
+    };
+    let server = owner.app.join("ref-server.exe");
+    let permissions = fs::metadata(&server).unwrap().permissions();
+    let mut readonly = permissions.clone();
+    readonly.set_readonly(true);
+    fs::set_permissions(&server, readonly).unwrap();
+    let work = download();
+    let id = work.tx_id;
+    assert_eq!(txn::prepare(&root, work).unwrap_err().kind, ErrorKind::Conflict);
+    assert_eq!(txn::abort(&root, id).unwrap().decision, Decision::Cancelled);
+    fs::set_permissions(&server, permissions).unwrap();
+    let work = download();
+    let cache = control(&owner).join("work").join(work.tx_id.to_string());
+    txn::cache(&root, work).unwrap();
+    let ready = slots(&owner);
+    fs::remove_file(cache.join("package.zip")).unwrap();
+    assert!(txn::begin(&root, &spec).is_err());
+    assert_eq!(ready, slots(&owner));
+    assert!(matches!(classify(&owner.app, TARGET), Scope::Managed(_)));
+    let (_, different) = archive(fixture_root(), 3);
+    let work = txn::begin(&root, &different).unwrap();
+    assert!(!cache.try_exists().unwrap());
+    txn::discard(&root, work).unwrap();
     let mut work = txn::begin(&root, &spec).unwrap();
     work.archive.write_all(b"partial").unwrap();
     assert_eq!(txn::discard(&root, work).unwrap().decision, Decision::Cancelled);

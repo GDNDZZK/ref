@@ -551,15 +551,22 @@ fn next_workspace(root: &Locked, state: &mut State, spec: &PackageSpec) -> R<Wor
         candidate: None, ops: Vec::new(),
     });
     ensure(tx.spec == *spec && tx.generation == generation)?;
+    // Never publish Preparing just to discover an unusable cache entry.
+    let pinned = if cached {
+        verify_work(root, &tx, Layout::Before)?;
+        let dir = tx.directory(root)?;
+        let zip = required(&dir.path().join("package.zip"), Mode::Read)?;
+        work_proof(tx.archive.as_ref().ok_or_else(recovery)?.matches(&zip)?)?;
+        Some(zip)
+    } else {
+        None
+    };
     let tx_id = tx.tx_id;
     state.phase = if generation == 0 { Phase::Installing } else { Phase::Preparing };
     state.pending = Some(tx.clone());
     persist(root, state)?;
     let result = (|| {
-        let node = if cached {
-            let dir = tx.directory(root)?;
-            let zip = required(&dir.path().join("package.zip"), Mode::Read)?;
-            ensure(tx.archive.as_ref().ok_or_else(recovery)?.matches(&zip)?)?;
+        let node = if let Some(zip) = pinned {
             zip
         } else {
             let dir = fs::create(&root.work, &tx_id.to_string(), true)?;
@@ -842,6 +849,14 @@ fn check_moves(root: &Locked, state: &State, tx: &Txn, mode: Mode) -> R<()> {
     let new = tx.candidate.as_ref().ok_or_else(recovery)?;
     let new_area = tx.area(root, true)?;
     let old_area = tx.area(root, false)?;
+    // Retired directories stay in A until cleanup. Test delete access before
+    // committing to a generation whose cleanup might otherwise be impossible.
+    for op in &tx.ops {
+        if op.absent || !matches!(op.before, Some(Item::Dir(_))) { continue }
+        let item = op.before.as_ref().ok_or_else(recovery)?;
+        let node = verified(product(root, state.current()?, &op.path, mode)?, item, &op.path)?;
+        fs::check_movable(&node)?;
+    }
     for i in positions(&tx.ops, false) {
         let op = &tx.ops[i];
         let old = state.current()?;
@@ -1073,6 +1088,10 @@ fn reverse_moves(root: &Locked, state: &State, tx: &Txn) -> R<()> {
 
 fn verify_decision(root: &Locked, state: &State) -> R<Vec<Node>> {
     prove(root.run.is_some() && store::resync(root)? == *state)?;
+    check_decision(root, state)
+}
+
+fn check_decision(root: &Locked, state: &State) -> R<Vec<Node>> {
     let Some(Garbage::Switch(tx)) = &state.garbage else { return Err(recovery()) };
     let committed = state.last.as_ref().ok_or_else(recovery)?.decision == Decision::Committed;
     let cleaning = matches!(state.phase, Phase::Ready | Phase::Installing);
@@ -1409,11 +1428,24 @@ fn frozen(state: &State, snapshot: &entries::PinnedReceipt) -> R<Removal> {
 }
 
 fn check_display(root: &Locked, state: &State) -> R<()> {
-    if let Some(m) = &state.current { return display(root, m.version(), None, false) }
-    if let Some(last) = &state.last { return display(root, &last.from_version, None, false) }
-    if let Some(tx) = &state.pending { return display(root, &tx.old_display, None, false) }
-    // Identity can be bound before even the first Installing intent exists.
-    prove(!store::Key::existing(false)?.display()?.is_empty())
+    display(root, expected_display(&root.owner, state), None, false)
+}
+
+fn expected_display<'a>(owner: &'a Identity, state: &'a State) -> &'a str {
+    state.current.as_ref().map_or(owner.initial_version.as_str(), Manifest::version)
+}
+
+fn check_removal(root: &Locked, state: &State) -> R<()> {
+    if state.phase == Phase::Prepared {
+        return check_positions(root, state, state.pending.as_ref().ok_or_else(recovery)?);
+    }
+    if let Some(Garbage::Switch(tx)) = &state.garbage {
+        // Read-only veto: recovery will revalidate and sync before making any change.
+        let _pins = check_decision(root, state)?;
+        let actual = store::Key::existing(false)?.display()?;
+        return prove(actual == tx.old_display || actual == tx.spec.display_version);
+    }
+    check_display(root, state)
 }
 
 fn remove_plan(root: &Locked) -> R<Removal> {
@@ -1533,7 +1565,8 @@ fn create_identity(app: &Node, uninstall: &Path, spec: &PackageSpec, created: bo
     let work = fs::create(&control, "work", true)?;
     let owner = Identity {
         schema: 1, install_id, app_id: APP_ID.into(), sid, app: app.path().into(),
-        target: spec.target.clone(), kind: "all".into(), created_app_dir: created,
+        target: spec.target.clone(), kind: "all".into(), initial_version: spec.display_version.clone(),
+        created_app_dir: created,
         directory: app.id(), control: control.id(), bin: bin.id(), identity_file: record.id(),
         slots: [store::create_slot(&control, install_id, 0)?, store::create_slot(&control, install_id, 1)?],
         writer: writer.id(), run: run.id(), work: work.id(),
@@ -1614,6 +1647,10 @@ fn init_from_setup(archive: &Path, manifest: &Path, uninstall: &Path, created: b
     }
     let owner = create_identity(&app, uninstall, &spec, created)?;
     let publish = || -> R<()> {
+        #[cfg(ref_setup_fixture)]
+        if owner.app == Path::new(env!("REF_SETUP_FIXTURE_ROOT")).join("init-bound/ref") {
+            return Err(MaintenanceError::new(ErrorKind::Io, "state"));
+        }
         let root = lock(&owner, true)?;
         let mut state = load(&root)?;
         let mut work = next_workspace(&root, &mut state, &spec)?;
@@ -1636,6 +1673,7 @@ fn init_from_setup(archive: &Path, manifest: &Path, uninstall: &Path, created: b
 struct Tail {
     owner: Identity,
     _control: Node,
+    _fixed: [Node; 4],
     record: Node,
     receipt: entries::PinnedReceipt,
     work: Option<Node>,
@@ -1647,6 +1685,7 @@ struct Tail {
 fn reserve_tail(root: Locked, state: &State) -> R<Tail> {
     prove(load(&root)? == *state && state.phase == Phase::Removing)?;
     check_display(&root, state)?;
+    let fixed = root.owner.pin_fixed(root.uninstalling)?;
     let receipt = entries::snapshot(&root, Mode::Modify)?;
     frozen(state, &receipt)?;
     let Locked { work, control, writer, run, owner, .. } = root;
@@ -1681,7 +1720,9 @@ fn reserve_tail(root: Locked, state: &State) -> R<Tail> {
     let key = store::Key::existing(false)?;
     key.verify(&owner)?;
     key.anchors(owner.install_id, hash)?;
-    Ok(Tail { owner, _control: control, record, receipt, work, slots, writer, run })
+    prove(key.display()? == expected_display(&owner, state))?;
+    ensure(fs::open(&owner.uninstaller.with_extension("msg"), Mode::Read)?.is_none())?;
+    Ok(Tail { owner, _control: control, _fixed: fixed, record, receipt, work, slots, writer, run })
 }
 
 // After this boundary, a partial teardown requires manual inspection.
@@ -1733,16 +1774,29 @@ pub fn maintain(action: Action) -> R<Report> {
     maintain_bound(&owner, action, uninstalling).map_err(|e| e.bound(&owner))
 }
 
+fn pin_gui(root: &Locked, state: &State) -> R<Node> {
+    let path = fs::parse_rel("ref-gui.exe")?;
+    let m = state.current()?;
+    let item = m.items.get(&path).ok_or_else(recovery)?;
+    let node = product(root, m, &path, Mode::Read)?.ok_or_else(recovery)?;
+    prove(item.matches(&node)?)?;
+    Ok(node)
+}
+
 fn maintain_bound(owner: &Identity, action: Action, uninstalling: bool) -> R<Report> {
     let mut report = Report { id: Some(owner.install_id), created: owner.created_app_dir, ..Report::default() };
     if matches!(action, Action::Init { .. }) { return Ok(report) }
     let mut root = acquire(owner, None, uninstalling)?;
     if uninstalling || matches!(action, Action::Recover) { root.exclusive_run()?; }
+    let check = matches!(action, Action::Check);
+    let mut state = load(&root).map_err(field("state"))?;
     let change = match action {
         Action::Check | Action::Read => EntryAction::Read,
         Action::Plan { added, existed, sep } => EntryAction::Plan(entries::EntryFlags { added, existed, sep }),
         Action::Commit(added) => EntryAction::Commit(added),
-        Action::Shortcuts { desktop, menu } => EntryAction::Shortcuts { desktop, menu },
+        Action::Shortcuts { desktop, menu } => EntryAction::Shortcuts {
+            desktop, menu, verify_only: !state.entry_open,
+        },
         Action::RemovePlan => {
             let flags = remove_plan(&root)?.confirmed;
             report.added = flags.added;
@@ -1757,11 +1811,11 @@ fn maintain_bound(owner: &Identity, action: Action, uninstalling: bool) -> R<Rep
         }
         Action::Recover => {
             recover(&root)?;
+            state = load(&root)?;
             EntryAction::Read
         }
         Action::Init { .. } => return Err(identity_error()),
     };
-    let mut state = load(&root).map_err(field("state"))?;
     prove(state.phase != Phase::RemovedPayload)?;
     let receipt = if state.phase == Phase::Removing {
         prove(matches!(change, EntryAction::Read))?;
@@ -1770,7 +1824,11 @@ fn maintain_bound(owner: &Identity, action: Action, uninstalling: bool) -> R<Rep
         frozen(&state, &pinned)?;
         pinned.receipt
     } else if matches!(change, EntryAction::Read) {
-        if state.phase == Phase::Ready { check_display(&root, &state)?; }
+        if check {
+            check_removal(&root, &state)?;
+        } else if state.phase == Phase::Ready {
+            check_display(&root, &state)?;
+        }
         let receipt = entries(&root, change)?;
         check_receipt(&state, &receipt)?;
         receipt
@@ -1779,9 +1837,8 @@ fn maintain_bound(owner: &Identity, action: Action, uninstalling: bool) -> R<Rep
             && state.cache.is_none() && state.garbage.is_none())?;
         check_display(&root, &state)?;
         let seal = matches!(change, EntryAction::Shortcuts { .. });
-        if !state.entry_open {
-            prove(seal && entries(&root, EntryAction::Read)?.sealed)?;
-        }
+        prove(state.entry_open || seal)?;
+        let _gui = if seal { Some(pin_gui(&root, &state).map_err(field("state"))?) } else { None };
         prove(store::resync(&root).map_err(field("state"))? == state)?;
         let receipt = entries(&root, change)?;
         if seal {
@@ -2018,7 +2075,8 @@ mod tests {
             let root = lock(&owner, true).unwrap();
             entries(&root, EntryAction::Plan(other)).unwrap();
             entries(&root, EntryAction::Commit(other.added)).unwrap();
-            entries(&root, EntryAction::Shortcuts { desktop: false, menu: false }).unwrap();
+            let seal = EntryAction::Shortcuts { desktop: false, menu: false, verify_only: false };
+            entries(&root, seal).unwrap();
             let snapshot = entries::snapshot(&root, Mode::Read).unwrap();
             assert!(snapshot.receipt.sealed);
             assert_eq!(snapshot.receipt.confirmed, other);
@@ -2188,6 +2246,20 @@ mod tests {
         let portable = fixture_root().join("ref-all-v0.0.1-".to_owned() + TARGET);
         assert_start(&portable, 41);
         assert!(!portable.join(CONTROL).try_exists().unwrap());
+        let gui = app.join("ref-gui.exe");
+        let saved = fixture_root().join("generations/saved-gui");
+        let before = evidence(&app);
+        std::fs::rename(&gui, &saved).unwrap();
+        for replacement in [false, true] {
+            if replacement { std::fs::copy(&saved, &gui).unwrap(); }
+            let action = Action::Shortcuts { desktop: false, menu: false };
+            let err = maintain_bound(&owner, action, false).unwrap_err();
+            assert_eq!((err.kind, err.stage), (ErrorKind::NeedsRecovery, "state"));
+            maintain_bound(&owner, Action::Check, true).unwrap();
+            assert_eq!(evidence(&app), before);
+        }
+        std::fs::remove_file(&gui).unwrap();
+        std::fs::rename(&saved, &gui).unwrap();
         let run = owner.control_path().join("run.lock");
         let mut file = File::options().write(true).open(&run).unwrap();
         file.write_all(b"unexpected").unwrap();
