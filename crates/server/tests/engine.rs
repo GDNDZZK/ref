@@ -3074,6 +3074,168 @@ fn undo_rechecks_the_entire_disk_prefix() {
     });
 }
 
+fn assert_no_withdrawal(conn: &Conn) {
+    assert!(!events(conn).iter().any(|e| {
+        matches!(e, SessionEvent::Reset { .. } | SessionEvent::Queue { .. })
+    }));
+}
+
+#[tokio::test]
+async fn undo_stops_only_original_stream() {
+    let _fixture = ATTACHMENT_FIXTURE.lock().await;
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let before = gate.clone();
+    let (m, hub, _, s) = run_turn(
+        Arc::new(move |n, _| match n {
+            0 => Reply::BeforeFirst(before.clone()),
+            _ => Reply::Hang("partial".into()),
+        }),
+        "undo-stream",
+    )
+    .await;
+    s.lock().title_started = true;
+    let conn = attached_conn(&hub, &s).await;
+    for n in 1..=2 {
+        prompt(&hub, &s, "recover");
+        wait_until("request sent", TIMEOUT, || m.count() == n).await;
+        if n == 2 {
+            wait_session(&s, "partial", |s| last_text(s) == "partial").await;
+        }
+        let live = messages(&s);
+        assert_eq!(live.len(), 2);
+        assert!(live[1].role == Role::Assistant);
+        assert_eq!(live[1].raw_text().is_empty(), n == 1);
+        let undone = call(&hub, &conn, undo_request(&s, None)).await;
+        assert!(undone["text"] == "recover" && undone["images"] == json!([]));
+        assert!(s.lock().run.is_none() && messages(&s).is_empty());
+        let changes = events(&conn);
+        assert_eq!(
+            changes.iter().filter(|e| matches!(e, SessionEvent::Reset { .. })).count(),
+            1
+        );
+        assert_eq!(m.count(), n);
+    }
+    gate.notify_one();
+    // Neither a Human-sourced assistant nor a summary is an editable prompt.
+    let mut assistant = history_text("not a draft");
+    assistant.role = Role::Assistant;
+    for row in [assistant, summary_row()] {
+        let req = undo_request(&s, Some(row.id.clone()));
+        s.lock().messages.push(row);
+        assert!(call(&hub, &conn, req).await == json!({"text":"", "images":[]}));
+        assert!(messages(&s).is_empty());
+    }
+}
+
+#[tokio::test]
+async fn unrestorable_undo_does_not_cancel_the_run() {
+    let _fixture = ATTACHMENT_FIXTURE.lock().await;
+    let m = mock(Arc::new(|_, _| Reply::Text("ok".into()))).await;
+    let (hub, work) = hub(vision_config(&m), "undo-budget");
+    let s = session(&hub, &work, MAIN_SESSION, BUILD).await;
+    s.lock().title_started = true;
+    let conn = attached_conn(&hub, &s).await;
+    let img = tiny_png(32);
+    let send = image_prompt(&s, "missing", std::slice::from_ref(&img));
+    call(&hub, &conn, send).await;
+    wait_idle(&s).await;
+    let path = original_path(&hub, &img);
+    make_writable(&path);
+    assert!(std::fs::remove_file(path).is_ok());
+    let missing = messages(&s)[0].clone();
+    // JSON escaping crosses 64 MiB without allocating a full frame. The old
+    // inline image's name, like the text-only body, counts towards the limit.
+    let large = || "\0".repeat(11 << 20);
+    let mut legacy = history_text("");
+    legacy.parts.push(Part::Image {
+        image: tiny_png(33),
+        name: Some(large()),
+    });
+    let release = hold_queue(&hub, &s);
+    let cancel = s.lock().run.as_ref().expect("running").cancel.clone();
+    conn.out.drain();
+    for (target, code) in [
+        (missing, Some("attachment_missing")),
+        (history_text(&large()), None),
+        (legacy, None),
+    ] {
+        let id = target.id.clone();
+        s.lock().messages = vec![target];
+        let req = undo_request(&s, None);
+        let result = ref_server::api::handle(&hub, &conn, req).await;
+        assert!(matches!(result, Err(e) if e.code == code && (code.is_some()
+            || e.message == "Image limits exceeded. Try fewer or smaller images.")));
+        assert!(!cancel.is_cancelled() && s.lock().messages[0].id == id);
+        assert_no_withdrawal(&conn);
+    }
+    s.lock().messages.clear();
+    assert!(release.send(()).is_ok());
+    wait_idle(&s).await;
+    assert_eq!(m.count(), 1);
+}
+
+fn withdraw_request(s: &Session, id: &str) -> Request {
+    Request::RemoveQueued {
+        session_id: s.id.clone(),
+        message_id: id.into(),
+    }
+}
+
+#[tokio::test]
+async fn undo_never_discards_queue() {
+    let _fixture = ATTACHMENT_FIXTURE.lock().await;
+    let m = mock(Arc::new(|_, _| Reply::Text("ok".into()))).await;
+    let (hub, work) = hub(vision_config(&m), "undo-queued");
+    let s = session(&hub, &work, MAIN_SESSION, BUILD).await;
+    s.lock().title_started = true;
+    let conn = attached_conn(&hub, &s).await;
+    let img = tiny_png(34);
+    let target = image_prompt(&s, "target", std::slice::from_ref(&img));
+    call(&hub, &conn, target).await;
+    wait_idle(&s).await;
+    let run = ref_server::engine::start_custom_run(&hub, &s, |_, _, cancel| async move {
+        cancel.cancelled().await;
+    });
+    assert!(run.is_ok());
+    let queued = image_prompt(&s, "queued", std::slice::from_ref(&img));
+    assert!(call(&hub, &conn, queued).await["queued"] == true);
+    prompt(&hub, &s, "second");
+    let queue = s.lock().queue.clone();
+    assert_eq!(queue.len(), 2);
+    let history = messages(&s);
+    let cancel = s.lock().run.as_ref().expect("running").cancel.clone();
+    let path = original_path(&hub, &img);
+    make_writable(&path);
+    assert!(std::fs::remove_file(path).is_ok());
+    for busy in [true, false] {
+        if !busy {
+            // Model handoff rollback restoring the same queue to a now-idle run.
+            s.lock().queue.clear();
+            ref_server::engine::abort(&hub, &s, true);
+            wait_idle(&s).await;
+            s.lock().queue = queue.clone();
+            ref_server::ops::persist(&hub, &s);
+        }
+        let rows = history_rows(&hub, &s);
+        conn.out.drain();
+        for mid in [None, Some(history[1].id.clone())] {
+            let req = undo_request(&s, mid);
+            let result = ref_server::api::handle(&hub, &conn, req).await;
+            assert!(matches!(result, Err(e) if e.code.is_none()
+                && e.message == "Process or remove queued messages before undo."));
+            assert_eq!(s.lock().run.is_some(), busy);
+            assert_eq!(cancel.is_cancelled(), !busy);
+            assert!(json!(s.lock().queue) == json!(queue));
+            assert!(json!(messages(&s)) == json!(history));
+            assert!(history_rows(&hub, &s) == rows);
+            assert_no_withdrawal(&conn);
+        }
+    }
+    let remove = withdraw_request(&s, &queue[1].id);
+    assert!(call(&hub, &conn, remove).await["text"] == "second");
+    assert!(s.lock().queue[0].id == queue[0].id && m.count() == 1);
+}
+
 /// Hold the queue at a real run boundary without relying on a sleep.
 fn hold_queue(hub: &Arc<Hub>, s: &Arc<Session>) -> tokio::sync::oneshot::Sender<()> {
     let (tx, rx) = tokio::sync::oneshot::channel();
@@ -3082,6 +3244,203 @@ fn hold_queue(hub: &Arc<Hub>, s: &Arc<Session>) -> tokio::sync::oneshot::Sender<
     })
     .unwrap();
     tx
+}
+
+// In single_worker, enqueue the read behind a gate and wait for its completion
+// without polling the continuation that decides whether to deliver the draft.
+async fn finish_read<F: std::future::Future>(request: std::pin::Pin<&mut F>) {
+    let (release, gate) = std::sync::mpsc::channel();
+    let worker = tokio::task::spawn_blocking(move || gate.recv_timeout(TIMEOUT));
+    assert!(futures_util::poll!(request).is_pending());
+    assert!(release.send(()).is_ok());
+    assert!(matches!(worker.await, Ok(Ok(()))));
+    assert!(tokio::task::spawn_blocking(|| ()).await.is_ok());
+}
+
+#[test]
+fn withdrawal_is_single_winner() {
+    single_worker(async {
+        use ref_server::api::handle;
+        let _fixture = ATTACHMENT_FIXTURE.lock().await;
+        let m = mock(Arc::new(|_, _| Reply::Text("ok".into()))).await;
+        let (hub, work) = hub(vision_config(&m), "withdrawal");
+        let s = session(&hub, &work, MAIN_SESSION, BUILD).await;
+        s.lock().title_started = true;
+        let conn = attached_conn(&hub, &s).await;
+        let img = tiny_png(35);
+        for deliver in [false, true] {
+            let release = hold_queue(&hub, &s);
+            let req = image_prompt(&s, "withdraw", std::slice::from_ref(&img));
+            assert!(call(&hub, &conn, req).await["queued"] == true);
+            let original = s.lock().queue[0].clone();
+            let remove = withdraw_request(&s, &original.id);
+            conn.out.drain();
+            let mut pending = std::pin::pin!(handle(&hub, &conn, remove.clone()));
+            finish_read(pending.as_mut()).await;
+            if !deliver {
+                let won = call(&hub, &conn, remove.clone()).await;
+                assert!(won == json!({"removed":true, "text":"withdraw", "images":[img]}));
+            }
+            assert!(release.send(()).is_ok());
+            wait_idle(&s).await;
+            assert!(matches!(pending.await, Ok(v) if v == json!({"removed":false})));
+            assert!(call(&hub, &conn, remove).await == json!({"removed":false}));
+            let frames = events(&conn);
+            let queues = frames.iter().filter(|event| {
+                matches!(event, SessionEvent::Queue { messages } if messages.is_empty())
+            });
+            assert_eq!(queues.count(), 1);
+            assert!(!frames.iter().any(|e| matches!(e, SessionEvent::Reset { .. })));
+            assert_eq!(messages(&s).iter().filter(|v| v.id == original.id).count(), usize::from(deliver));
+            assert_eq!(m.count(), usize::from(deliver));
+        }
+        assert!(m.bodies()[0].to_string().contains(&img.data));
+    });
+}
+
+#[test]
+fn restoration_rechecks_authority_and_exact_binding() {
+    single_worker(async {
+        use ref_server::api::handle;
+        let _fixture = ATTACHMENT_FIXTURE.lock().await;
+        let m = mock(Arc::new(|_, _| Reply::Text("ok".into()))).await;
+        let (hub, work) = hub(vision_config(&m), "withdraw-recheck");
+        let s = session(&hub, &work, MAIN_SESSION, BUILD).await;
+        s.lock().title_started = true;
+        let owner = attached_conn(&hub, &s).await;
+        let img = tiny_png(36);
+        let req = image_prompt(&s, "before", std::slice::from_ref(&img));
+        call(&hub, &owner, req).await;
+        wait_idle(&s).await;
+        let original = messages(&s)[0].clone();
+        for queued in [false, true] {
+            let mut draft = original.clone();
+            let req = if queued {
+                draft.id = history_text("queued").id;
+                withdraw_request(&s, &draft.id)
+            } else {
+                undo_request(&s, None)
+            };
+            let replace = |row| {
+                let mut st = s.lock();
+                if queued {
+                    st.queue = [row].into();
+                } else {
+                    st.messages[0] = row;
+                }
+            };
+            replace(draft.clone());
+            for index in [0, 1] {
+                let mut pending = std::pin::pin!(handle(&hub, &owner, req.clone()));
+                finish_read(pending.as_mut()).await;
+                let mut changed = draft.clone();
+                match &mut changed.parts[index] {
+                    Part::Text { text, .. } => *text = "edited".into(),
+                    Part::Image { name, .. } => *name = Some("edited".into()),
+                    _ => panic!("draft fixture"),
+                }
+                replace(changed);
+                let result = pending.await;
+                if queued {
+                    assert!(matches!(result, Ok(v) if v == json!({"removed":false})));
+                } else {
+                    assert!(matches!(result, Err(e) if e.code.is_none()));
+                }
+                assert_no_withdrawal(&owner);
+                replace(draft.clone());
+            }
+            if queued {
+                s.lock().queue.push_back(draft);
+                assert!(call(&hub, &owner, req).await == json!({"removed":false}));
+                assert_eq!(s.lock().queue.len(), 2);
+                s.lock().queue.pop_back();
+            }
+        }
+        let queue = s.lock().queue.clone();
+        for missing in [false, true] {
+            if missing {
+                let path = original_path(&hub, &img);
+                make_writable(&path);
+                assert!(std::fs::remove_file(path).is_ok());
+            }
+            for kill in [false, true] {
+                let client = hello_conn(&hub);
+                let remove = withdraw_request(&s, &queue[0].id);
+                let mut pending = std::pin::pin!(handle(&hub, &client, remove));
+                finish_read(pending.as_mut()).await;
+                s.lock().queue.clear();
+                let mut undo = std::pin::pin!(handle(&hub, &client, undo_request(&s, None)));
+                finish_read(undo.as_mut()).await;
+                if kill {
+                    client.kill.cancel();
+                } else {
+                    client.lock().readonly = true;
+                }
+                assert!(matches!(undo.await, Err(e) if e.code.is_none()));
+                s.lock().queue = queue.clone();
+                assert!(matches!(pending.await, Err(e) if e.code.is_none()));
+                assert!(json!(s.lock().queue) == json!(queue));
+                assert!(messages(&s)[0].id == original.id);
+                assert_no_withdrawal(&owner);
+            }
+        }
+    });
+}
+
+#[test]
+fn undo_rejects_a_replaced_run_or_live_window() {
+    single_worker(async {
+        use ref_server::api::handle;
+        let _fixture = ATTACHMENT_FIXTURE.lock().await;
+        let m = mock(Arc::new(|_, _| Reply::Text("ok".into()))).await;
+        let (hub, work) = hub(vision_config(&m), "undo-recheck");
+        let s = session(&hub, &work, MAIN_SESSION, BUILD).await;
+        s.lock().title_started = true;
+        let conn = attached_conn(&hub, &s).await;
+        let req = image_prompt(&s, "original", &[tiny_png(37)]);
+        call(&hub, &conn, req).await;
+        wait_idle(&s).await;
+        let original = messages(&s);
+        let undo = || handle(&hub, &conn, undo_request(&s, Some(original[0].id.clone())));
+        for running in [false, true] {
+            let release = running.then(|| hold_queue(&hub, &s));
+            let mut pending = std::pin::pin!(undo());
+            finish_read(pending.as_mut()).await;
+            if let Some(release) = release {
+                assert!(release.send(()).is_ok());
+                wait_idle(&s).await;
+            }
+            // An intervening run can start AND stop with all message IDs unchanged.
+            assert!(hold_queue(&hub, &s).send(()).is_ok());
+            wait_idle(&s).await;
+            assert!(matches!(pending.await, Err(e) if e.code.is_none()));
+            assert!(json!(messages(&s)) == json!(original));
+            assert_no_withdrawal(&conn);
+        }
+        let mut changed = std::pin::pin!(undo());
+        finish_read(changed.as_mut()).await;
+        s.lock().window_start_seq = 1;
+        assert!(changed.await.is_err());
+        s.lock().window_start_seq = 0;
+        let release = hold_queue(&hub, &s);
+        let mut arrived = std::pin::pin!(undo());
+        finish_read(arrived.as_mut()).await;
+        prompt(&hub, &s, "arrived");
+        assert!(arrived.await.is_err());
+        assert!(!s.lock().run.as_ref().expect("original run").cancel.is_cancelled());
+        assert!(release.send(()).is_ok());
+        wait_idle(&s).await;
+        assert!(m.count() == 2 && m.bodies()[1].to_string().contains("arrived"));
+        let mut old = std::pin::pin!(undo());
+        finish_read(old.as_mut()).await;
+        ref_server::ops::close_session(&hub, &s).await;
+        call(&hub, &conn, attach_request(&s, None)).await;
+        let rows = history_rows(&hub, &s);
+        assert!(old.await.is_err());
+        assert!(history_rows(&hub, &s) == rows);
+        let reopened = hub.session(&s.id).expect("reopened");
+        assert!(messages(&reopened)[0].id == original[0].id);
+    });
 }
 
 #[tokio::test]
