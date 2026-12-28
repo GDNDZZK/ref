@@ -81,7 +81,14 @@ const adding = ref(false)
 const chosenPresetId = ref<ProviderPresetId>('anthropic')
 const newProviderId = ref('')
 const initialSuggestion = ref('')
-const currentSuggestion = ref('')
+const idEdited = ref(false)
+const providerIdInput = computed({
+  get: (): string => newProviderId.value,
+  set(value: string): void {
+    idEdited.value = true
+    newProviderId.value = value
+  },
+})
 const openProviders = reactive(new Map<string, boolean>())
 const customProxyMode = reactive(new Set<string>())
 const customProxyDrafts = reactive(new Map<string, string>())
@@ -184,24 +191,25 @@ function cancelAddProvider(): void {
   adding.value = false
   newProviderId.value = ''
   initialSuggestion.value = ''
-  currentSuggestion.value = ''
+  idEdited.value = false
 }
 
 usePendingAddition(pendingAddition, cancelAddProvider)
 
 function startAddProvider(): void {
+  if (adding.value) return
+  idEdited.value = false
   adding.value = true
   selectPreset('anthropic')
-  initialSuggestion.value = currentSuggestion.value
+  initialSuggestion.value = newProviderId.value
 }
 
 function selectPreset(id: string): void {
   const found = PROVIDER_PRESETS.find((preset) => preset.id === id) ?? PROVIDER_PRESETS[0]!
   chosenPresetId.value = found.id
-  const baseId = found.providerId || 'custom-provider'
-  const suggestion = uniqueObjectKey(providersObj.value, baseId)
-  if (newProviderId.value === currentSuggestion.value) newProviderId.value = suggestion
-  currentSuggestion.value = suggestion
+  if (!idEdited.value) {
+    newProviderId.value = uniqueObjectKey(providersObj.value, found.providerId || 'custom-provider')
+  }
 }
 
 function buildPresetEntry(preset: ProviderPreset): JsonObject {
@@ -488,7 +496,7 @@ function baseUrlPlaceholderFor(id: string): string {
       </FormRow>
       <FormRow :label="t('config.editor.providers.providerIdLabel')">
         <input
-          v-model="newProviderId"
+          v-model="providerIdInput"
           type="text"
           class="text-input mono"
           spellcheck="false"
