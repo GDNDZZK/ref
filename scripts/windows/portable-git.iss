@@ -28,51 +28,28 @@ const
   GitSetupScript = 'post-install.bat';
   GitMissingFile = 2;
   GitInvalidAttributes = $FFFFFFFF;
-  GitFixedDrive = 3;
   GitPollIntervalMs = 100;
   GitMaxPolls = 300;
   GitReadDenyWrite = $0020; // fmOpenRead or fmShareDenyWrite
 
 function GitAttributes(Name: String): DWORD;
   external 'GetFileAttributesW@kernel32.dll stdcall setuponly';
-function GitDriveType(Root: String): UINT;
-  external 'GetDriveTypeW@kernel32.dll stdcall setuponly';
 
 function GitText(English, Chinese: String): String;
 begin
   if ActiveLanguage = 'zhCN' then Result := Chinese else Result := English;
 end;
 
-// Do not follow network PATH entries, relative paths or directory links during probing.
-function GitLocalDirectory(Dir: String): Boolean;
+function GitCandidate(Path: String; var Probe: TGitProbe): Boolean;
 var
-  I: Integer;
-  Attr: DWORD;
+  State: Integer;
 begin
-  Result := False;
-  if Copy(Dir, 2, 2) <> ':\' then Exit;
-  if GitDriveType(Copy(Dir, 1, 3)) <> GitFixedDrive then Exit;
-  Dir := AddBackslash(Dir);
-  for I := 4 to Length(Dir) do begin
-    if Dir[I] <> '\' then Continue;
-    Attr := GitAttributes(Copy(Dir, 1, I - 1));
-    if (Attr and (FILE_ATTRIBUTE_REPARSE_POINT or FILE_ATTRIBUTE_DIRECTORY)) <>
-        FILE_ATTRIBUTE_DIRECTORY then Exit;
+  State := ProbeLocalFile(Path);
+  if State = LocalFileUnknown then begin
+    Probe.Source := 'unknown';
+    Probe.Conflict := Path;
   end;
-  Result := True;
-end;
-
-function GitCandidate(Dir, Name: String): String;
-var
-  Path: String;
-  Attr: DWORD;
-begin
-  Result := '';
-  Path := AddBackslash(Dir) + Name;
-  if not GitLocalDirectory(ExtractFileDir(Path)) then Exit;
-  Attr := GitAttributes(Path);
-  if (Attr and (FILE_ATTRIBUTE_DIRECTORY or FILE_ATTRIBUTE_REPARSE_POINT)) = 0 then
-    Result := Path;
+  Result := State = LocalFilePresent;
 end;
 
 procedure GitPathCommands(const Dirs: TArrayOfString; var Probe: TGitProbe);
@@ -80,13 +57,24 @@ var
   I, J: Integer;
   Names: TArrayOfString;
   Candidate: String;
+  State: Integer;
 begin
-  Names := ['git.com', 'git.exe', 'git.bat', 'git.cmd'];
+  Names := ['git.com', 'git.exe', 'git.bat', 'git.cmd', 'git.ps1'];
   for I := 0 to GetArrayLength(Dirs) - 1 do begin
     if Dirs[I] = '' then Continue;
+    State := ProbeLocalDirectory(Dirs[I]);
+    if State = LocalFileMissing then Continue;
+    if State <> LocalFilePresent then begin
+      Probe.Source := 'unknown';
+      Probe.Conflict := Dirs[I];
+      Exit;
+    end;
     for J := 0 to GetArrayLength(Names) - 1 do begin
-      Candidate := GitCandidate(Dirs[I], Names[J]);
-      if Candidate = '' then Continue;
+      Candidate := AddBackslash(Dirs[I]) + Names[J];
+      if not GitCandidate(Candidate, Probe) then begin
+        if Probe.Source = 'unknown' then Exit;
+        Continue;
+      end;
       if Probe.Conflict = '' then Probe.Conflict := Candidate;
       if Names[J] = 'git.exe' then begin
         Probe.FirstGit := Candidate;
@@ -96,20 +84,24 @@ begin
   end;
 end;
 
-function GitPair(Root, Source: String; var Probe: TGitProbe): Boolean;
+// Stop looking on either a proven pair or an uncheckable higher-priority path.
+function GitPairResolved(Root, Source: String; var Probe: TGitProbe): Boolean;
 var
   Shell: String;
 begin
-  Result := False;
-  Shell := GitCandidate(Root, GitShell);
-  if Shell = '' then Exit;
-  if (Source <> 'path') and (GitCandidate(Root, GitWrapper) = '') then Exit;
+  Shell := AddBackslash(Root) + GitShell;
+  Result := GitCandidate(Shell, Probe);
+  if Result and (Source <> 'path') then
+    Result := GitCandidate(AddBackslash(Root) + GitWrapper, Probe);
+  if not Result then begin
+    Result := Probe.Source = 'unknown';
+    Exit;
+  end;
   Probe.Bash := Shell;
   Probe.Source := Source;
   Probe.Root := Root;
   Probe.Usable := True;
   Probe.Conflict := '';
-  Result := True;
 end;
 
 procedure GitFallback(const Dirs: TArrayOfString; var Probe: TGitProbe);
@@ -122,16 +114,19 @@ begin
   for I := 0 to GetArrayLength(Names) - 1 do begin
     for J := 0 to GetArrayLength(Dirs) - 1 do begin
       if Dirs[J] = '' then Continue;
-      Candidate := GitCandidate(Dirs[J], Names[I]);
-      if Candidate = '' then Continue;
+      Candidate := AddBackslash(Dirs[J]) + Names[I];
       Lower := LowerCase(Candidate);
       if (Pos('\windows\system32\', Lower) <> 0) or (Pos('\windowsapps\', Lower) <> 0) then
         Continue;
+      if not GitCandidate(Candidate, Probe) then begin
+        if Probe.Source = 'unknown' then Exit;
+        Continue;
+      end;
       Probe.Source := 'fallback';
       Probe.Bash := Candidate;
       // A shell alone is not Git Bash. A Git bin on PATH can still supply a pair.
       if (Names[I] = 'bash.exe') and SameText(ExtractFileName(Dirs[J]), 'bin') then
-        if GitPair(ExtractFileDir(Dirs[J]), 'fallback', Probe) then Exit;
+        if GitPairResolved(ExtractFileDir(Dirs[J]), 'fallback', Probe) then Exit;
       Exit;
     end;
   end;
@@ -154,19 +149,19 @@ begin
   if Probe.FirstGit <> '' then begin
     Root := ExtractFileDir(Probe.FirstGit);
     for I := 1 to 3 do begin
-      if GitPair(Root, 'path', Probe) then Break;
+      if GitPairResolved(Root, 'path', Probe) then Break;
       Root := ExtractFileDir(Root);
     end;
   end;
-  if not Probe.Usable then begin
+  if Probe.Source = 'missing' then begin
     for I := 0 to GetArrayLength(Bases) - 1 do begin
       if Bases[I] = '' then Continue;
       Root := AddBackslash(Bases[I]);
-      if GitPair(Root + 'Git', 'standard', Probe) then Break;
-      if GitPair(Root + 'Programs\Git', 'standard', Probe) then Break;
+      if GitPairResolved(Root + 'Git', 'standard', Probe) then Break;
+      if GitPairResolved(Root + 'Programs\Git', 'standard', Probe) then Break;
     end;
   end;
-  if not Probe.Usable then GitFallback(Dirs, Probe);
+  if Probe.Source = 'missing' then GitFallback(Dirs, Probe);
   Result := Probe;
 end;
 
@@ -365,7 +360,7 @@ function GitDirectoryID(Path: String): String;
 var
   Directory: Boolean;
 begin
-  if not GitLocalDirectory(Path) then GitUnsafe(Path);
+  if ProbeLocalDirectory(Path) <> LocalFilePresent then GitUnsafe(Path);
   Result := GitIdentity(Path, Directory);
   if not Directory then GitUnsafe(Path);
 end;
@@ -393,7 +388,7 @@ var
   Names: TStringList;
 begin
   Result := '';
-  if not GitLocalDirectory(ExtractFileDir(Path)) then GitUnsafe(Path);
+  if ProbeLocalDirectory(ExtractFileDir(Path)) <> LocalFilePresent then GitUnsafe(Path);
   if GitAttributes(Path) = GitInvalidAttributes then begin
     if DLLGetLastError = GitMissingFile then Exit;
     GitUnsafe(Path);
@@ -494,13 +489,15 @@ var
   I: Integer;
 begin
   Result := False;
-  if not GitLocalDirectory(Tree) then GitUnsafe(Tree);
+  if ProbeLocalDirectory(Tree) <> LocalFilePresent then GitUnsafe(Tree);
   Required := [GitWrapper, GitShell, 'usr\bin\bash.exe', 'git-bash.exe',
     '{#GitRuntime}\bin\git.exe', 'LICENSE.txt'];
   for I := 0 to GetArrayLength(Required) - 1 do
-    if GitCandidate(Tree, Required[I]) = '' then GitUnsafe(Tree + '\' + Required[I]);
+    if ProbeLocalFile(Tree + '\' + Required[I]) <> LocalFilePresent then
+      GitUnsafe(Tree + '\' + Required[I]);
   if Initialize then begin
-    if GitCandidate(Tree, GitSetupScript) = '' then GitUnsafe(Tree + '\' + GitSetupScript);
+    if ProbeLocalFile(Tree + '\' + GitSetupScript) <> LocalFilePresent then
+      GitUnsafe(Tree + '\' + GitSetupScript);
     GitInspect(Tree, '', nil);
   end;
   GitRunChecks(Tree, Initialize);
@@ -620,6 +617,10 @@ var
 begin
   Result := '';
   if not Plan.WantPortable or Plan.Git.Usable then Exit;
+  if Plan.Git.Source = 'unknown' then begin
+    Result := CustomMessage('GitUnavailable');
+    Exit;
+  end;
   try
     Stage.FinalDir := AddBackslash(Plan.RootDir) + 'git';
     // post-install.bat expands its own path in an unquoted CD command.
