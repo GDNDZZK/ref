@@ -185,17 +185,17 @@ async fn first_prompt_injects_goal_text_file_and_image_without_mutating_user_par
 
     let body = &m.bodies()[0];
     let first = &non_system(body)[0];
-    assert_eq!(first["role"], "user");
+    assert!(first["role"] == "user");
     let text = user_message_text(first);
-    assert!(text.contains("<session_goal>"), "{text}");
-    assert!(text.contains("Goal text"), "{text}");
-    assert!(text.contains("Spec body line"), "{text}");
-    assert!(text.contains("hello"), "{text}");
-    assert!(has_image_url(first, "image/png"), "{first:#?}");
+    assert!(text.contains("<session_goal>"));
+    assert!(text.contains("Goal text"));
+    assert!(text.contains("Spec body line"));
+    assert!(text.contains("hello"));
+    assert!(has_image_url(first, "image/png"));
 
     // Original user message parts stay clean; goal_context carries the injection.
     let msg = messages(&s)[0].clone();
-    assert_eq!(msg.raw_text(), "hello");
+    assert!(msg.raw_text() == "hello");
     assert!(msg.goal_context.is_some());
     assert_eq!(msg.goal_context.as_ref().unwrap().images.len(), 1);
 
@@ -206,7 +206,7 @@ async fn first_prompt_injects_goal_text_file_and_image_without_mutating_user_par
         .id
         .clone()
         .expect("stub id");
-    assert_eq!(stub_id, ref_proto::goal_image_id(&msg.id, 0));
+    assert!(stub_id == ref_proto::goal_image_id(&msg.id, 0));
     let fetched = call(
         &hub,
         &conn,
@@ -216,8 +216,8 @@ async fn first_prompt_injects_goal_text_file_and_image_without_mutating_user_par
         },
     )
     .await;
-    assert_eq!(fetched["image"]["mime"], "image/png");
-    assert_eq!(fetched["image"]["data"], PNG_1X1_B64);
+    assert!(fetched["image"]["mime"] == "image/png");
+    assert!(fetched["image"]["data"] == PNG_1X1_B64);
 }
 
 #[tokio::test]
@@ -242,11 +242,8 @@ async fn non_vision_model_omits_goal_image() {
 
     let first = &non_system(&m.bodies()[0])[0];
     let text = user_message_text(first);
-    assert!(
-        text.contains("[image omitted: model does not support image input]"),
-        "{text}"
-    );
-    assert!(!has_image_url(first, "image/png"), "{first:#?}");
+    assert!(text.contains("[image omitted: model does not support image input]"));
+    assert!(!has_image_url(first, "image/png"));
 }
 
 #[tokio::test]
@@ -271,8 +268,8 @@ async fn oversized_text_file_is_omitted_with_read_hint() {
 
     let first = &non_system(&m.bodies()[0])[0];
     let text = user_message_text(first);
-    assert!(text.contains("omitted=\"too_large\""), "{text}");
-    assert!(text.contains("read"), "{text}");
+    assert!(text.contains("omitted=\"too_large\""));
+    assert!(text.contains("read"));
 }
 
 #[tokio::test]
@@ -304,7 +301,7 @@ async fn compaction_rereads_goal_file_fresh_from_disk() {
     prompt(&hub, &s, "turn1");
     wait_idle(&s).await;
     let first_text = user_message_text(&non_system(&m.bodies()[0])[0]);
-    assert!(first_text.contains("version one"), "{first_text}");
+    assert!(first_text.contains("version one"));
 
     std::fs::write(&plan, "version two").unwrap();
     prompt(&hub, &s, "compact now");
@@ -312,8 +309,8 @@ async fn compaction_rereads_goal_file_fresh_from_disk() {
 
     let after_compact = non_system(&m.bodies()[2]);
     let summary_text = user_message_text(&after_compact[0]);
-    assert!(summary_text.contains("version two"), "{summary_text}");
-    assert!(!summary_text.contains("version one"), "{summary_text}");
+    assert!(summary_text.contains("version two"));
+    assert!(!summary_text.contains("version one"));
 }
 
 #[tokio::test]
