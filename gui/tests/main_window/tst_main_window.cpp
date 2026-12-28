@@ -1160,6 +1160,7 @@ private slots:
 	void markdownPreviewRetryScrolledAway();
 	void markdownPreviewLightboxGuards();
 	void markdownPreviewRestoresAnswerEditor();
+	void markdownPreviewBlocksBackgroundActions();
 	void markdownPreviewPreservesReadingDuringPaging();
 	void sidebarHistoryFilterMenuAndCustomHeightCollapseWork();
 	void splitViewSidebarToggleBlursFadesAndFreezesLayoutWidth();
@@ -5285,6 +5286,75 @@ void TestMainWindow::markdownPreviewRestoresAnswerEditor()
 	QTest::keyClick(window, Qt::Key_Return);
 	QTRY_COMPARE(f.stub.questionReplies().size(), 1);
 	QCOMPARE(f.stub.questionReplies().first().value(u"answers"_s).toArray(), (QJsonArray{QJsonValue(QJsonArray{u"draftmore"_s})}));
+}
+
+void TestMainWindow::markdownPreviewBlocksBackgroundActions()
+{
+	MainFixture f;
+	const auto sid = u"ses_b"_s;
+	const QJsonObject part{{u"type"_s, u"text"_s}, {u"text"_s, u"![picture](abc)"_s}, {u"time"_s, 2}};
+	const QJsonObject tool{{u"type"_s, u"tool"_s}, {u"call_id"_s, u"permission"_s}, {u"name"_s, u"edit"_s},
+	                       {u"input"_s, QJsonObject()}, {u"state"_s, u"awaiting_permission"_s}};
+	f.stub.setMessages(sid, {QJsonObject{{u"id"_s, u"reply"_s}, {u"role"_s, u"assistant"_s}, {u"time"_s, 2},
+	                                     {u"time_end"_s, 3}, {u"parts"_s, QJsonArray{part}}},
+	                         QJsonObject{{u"id"_s, u"waiting"_s}, {u"role"_s, u"assistant"_s}, {u"time"_s, 4},
+	                                     {u"parts"_s, QJsonArray{tool}}}});
+	QImage image(120, 80, QImage::Format_RGB32);
+	image.fill(Qt::blue);
+	QBuffer buffer;
+	QVERIFY(buffer.open(QIODevice::WriteOnly));
+	QVERIFY(image.save(&buffer, "PNG"));
+	f.stub.imageData = QString::fromLatin1(buffer.data().toBase64());
+	f.workspace->openSession(sid);
+	QTRY_COMPARE(f.workspace->currentId(), sid);
+	QTRY_COMPARE(f.workspace->current()->permissionCount(), 1);
+	auto* composer = f.workspace->current()->composer();
+	composer->edit(u"draft"_s, 5);
+	QQmlEngine engine;
+	engine.addImageProvider(u"icons"_s, new refgui::icons::IconProvider);
+	engine.addImageProvider(u"chatimage"_s, new ChatImageProvider([ws = QPointer<Workspace>(f.workspace.get())](const QString& id) {
+		return ws ? ws->session(id) : nullptr;
+	}));
+	QQmlComponent component(&engine, QUrl(u"qrc:/qt/qml/RefGui/Main.qml"_s));
+	QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+	std::unique_ptr<QObject> root(component.create());
+	auto* window = qobject_cast<QQuickWindow*>(root.get());
+	QVERIFY(window);
+	window->resize(1100, 800);
+	QVERIFY(QTest::qWaitForWindowExposed(window));
+	window->requestActivate();
+	QTRY_VERIFY(window->isActive());
+	auto* pane = findByTypePrefix(window->contentItem(), "SessionPane");
+	QVERIFY(pane);
+	QPointer<QQuickItem> send = findByTypePrefix(pane, "SendButton");
+	QTRY_VERIFY(send && send->property("canSend").toBool());
+	QPointer<QQuickItem> allow;
+	QQuickItem* prose = nullptr;
+	QTRY_VERIFY([&] {
+		allow = findItem(pane, [](QQuickItem* item) { return item->isVisible() && item->property("iconName").toString() == u"check-all"; });
+		prose = findItem(pane, [](QQuickItem* item) { return item->property("markdownSource").toString() == u"![picture](abc)"; });
+		auto* doc = prose ? prose->findChild<MarkdownDocument*>() : nullptr;
+		return allow && doc && !doc->previewsPending() && doc->imageActions().size() == 2;
+	}());
+	QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, prose->mapToScene(QPointF(20, 25)).toPoint());
+	QTRY_VERIFY(pane->property("lightboxShowing").toBool());
+	const auto count = [&](const QString& op) {
+		return std::ranges::count_if(f.fake.requests(), [&](const auto& req) { return req.value(u"op"_s).toString() == op; });
+	};
+	// Exercise the same signals emitted by Accessible.press, independently of pointer interception.
+	QVERIFY(allow && QMetaObject::invokeMethod(allow, "clicked"));
+	QVERIFY(send && QMetaObject::invokeMethod(send, "clicked"));
+	QTest::qWait(150);
+	QCOMPARE(count(u"permission_reply"_s), 0);
+	QCOMPARE(count(u"prompt"_s), 0);
+	QCOMPARE(composer->text(), u"draft"_s);
+	QTest::keyClick(window, Qt::Key_Escape);
+	QTRY_VERIFY(!pane->property("lightboxOpen").toBool());
+	QVERIFY(allow && QMetaObject::invokeMethod(allow, "clicked"));
+	QTRY_COMPARE(count(u"permission_reply"_s), 1);
+	QVERIFY(send && QMetaObject::invokeMethod(send, "clicked"));
+	QTRY_COMPARE(count(u"prompt"_s), 1);
+	QTRY_VERIFY(composer->text().isEmpty());
 }
 
 void TestMainWindow::markdownPreviewPreservesReadingDuringPaging()

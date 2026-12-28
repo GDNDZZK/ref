@@ -329,7 +329,10 @@ Item {
 		onCopyRequested: messageId => pane.session.copyMessage(messageId)
 		onSessionRequested: (sessionId, target) => Workspace.openSession(sessionId, target ?? ({}))
 		onSessionLookupRequested: query => Workspace.requestSessionResolution(query)
-		onPermissionAnswered: (callId, allow, always) => pane.session.permissionReply(callId, allow, always)
+		onPermissionAnswered: (callId, allow, always) => {
+			if (!pane.lightboxShowing)
+				pane.session.permissionReply(callId, allow, always)
+		}
 	}
 
 	QtObject {
@@ -610,6 +613,7 @@ Item {
 			active: !pane.readOnly
 			readonly property real sendButtonCenterX: item ? (item as Composer).sendButtonCenterX : width - pane.sendButtonFallbackInset
 			sourceComponent: Composer {
+				enabled: !pane.lightboxShowing
 				width: composerLoader.width
 				session: pane.session
 				boxShown: pane.composerShown

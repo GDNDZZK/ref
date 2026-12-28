@@ -622,7 +622,10 @@ Item {
 			busy: composer.session.busy && !composer.model.hasContent
 			canSend: composer.model.hasContent && composer.session.ready
 			activeColor: composer.model.shellMode ? Theme.shellBorder : Theme.accent
-			onClicked: busy ? composer.session.stop() : composer.submit()
+			onClicked: {
+				if (composer.enabled)
+					busy ? composer.session.stop() : composer.submit()
+			}
 		}
 
 		DropArea {
