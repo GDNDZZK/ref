@@ -22,6 +22,35 @@ use tokio_util::sync::CancellationToken;
 
 pub type ConfigLoader = Arc<dyn Fn(&Path) -> Config + Send + Sync>;
 
+fn default_loader() -> ConfigLoader {
+    static LOADER: std::sync::OnceLock<ConfigLoader> = std::sync::OnceLock::new();
+    LOADER.get_or_init(|| Arc::new(|cwd: &Path| Config::load(cwd))).clone()
+}
+
+fn explicit_paths(
+    home: Option<&Path>,
+    cwd: &Path,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Vec<PathBuf> {
+    ["OPENCODE_CONFIG", "REF_CONFIG"]
+        .into_iter()
+        .filter_map(env)
+        .filter(|value| !value.trim().is_empty())
+        .map(|value| {
+            if let Some(home) = home {
+                if value == "~" {
+                    return home.to_owned();
+                }
+                if let Some(rest) = value.strip_prefix("~/") {
+                    return home.join(rest);
+                }
+            }
+            let path = PathBuf::from(value);
+            if path.is_absolute() { path } else { cwd.join(path) }
+        })
+        .collect()
+}
+
 /// The base delay of the retry backoff in production: waits of 2, 4, 8 and 16 seconds.
 pub const DEFAULT_RETRY_BASE: Duration = Duration::from_secs(2);
 
@@ -71,7 +100,7 @@ impl HubOptions {
             data_dir,
             home: dirs::home_dir(),
             config_dir: None,
-            config_loader: Arc::new(|cwd: &Path| Config::load(cwd)),
+            config_loader: default_loader(),
             retry_base: DEFAULT_RETRY_BASE,
             retry_limit: None,
             mcp_wait: Duration::from_secs(30),
@@ -363,10 +392,46 @@ impl Hub {
         let manifest = config_files::load_manifest(dir).map_err(|_| unavailable())?;
         // Match load_global_dir, not the editor selection. An explicit
         // active file replaces BOTH fallback layers.
-        let layers: &[&str] = match manifest.active.as_deref() {
-            Some(active) => &[active],
-            None => &["ref.json", "ref.jsonc"],
+        let mut layers = match manifest.active.as_ref() {
+            Some(active) => vec![active.clone()],
+            None => vec!["ref.json".to_owned(), "ref.jsonc".to_owned()],
         };
+        // The injected loader has no discoverable environment. Do not add
+        // host layers to mock, sandbox, or custom loader configurations.
+        let production = self.opts.sandbox_cwd.is_none() && !self.opts.is_mock
+            && Arc::ptr_eq(&self.opts.config_loader, &default_loader());
+        let overrides = || -> Result<Vec<PathBuf>, ApiError> {
+            if !production || manifest.subscriptions.is_empty() {
+                return Ok(Vec::new());
+            }
+            let loader_home = dirs::home_dir();
+            explicit_paths(loader_home.as_deref(), cwd, &|key| std::env::var(key).ok())
+                .into_iter()
+                .map(|path| {
+                    let path = std::path::absolute(path).map_err(|_| unavailable())?;
+                    store::check_path(&path)?;
+                    // Resolve existing aliases and ../ through verified parents
+                    // only. Retain missing leaves for snapshot's volume checks.
+                    if let Ok(real) = dunce::canonicalize(&path) {
+                        return Ok(real);
+                    }
+                    let mut prefix = path.as_path();
+                    let mut tail = Vec::new();
+                    loop {
+                        tail.push(prefix.file_name().ok_or_else(unavailable)?);
+                        prefix = prefix.parent().ok_or_else(unavailable)?;
+                        if let Ok(mut real) = dunce::canonicalize(prefix) {
+                            real.extend(tail.into_iter().rev());
+                            return Ok(real);
+                        }
+                    }
+                })
+                .collect()
+        };
+        let explicit = overrides()?;
+        for path in &explicit {
+            layers.push(path.to_str().ok_or_else(unavailable)?.to_owned());
+        }
         let checked = |raw: &str| -> Result<store::Snapshot, ApiError> {
             let target = config_files::resolve_profile(dir, home, raw).map_err(|_| unavailable())?;
             if target.path != ref_config::resolve_profile_path(dir, home, raw) {
@@ -408,6 +473,9 @@ impl Hub {
         let before = layers.iter().map(|name| checked(name)).collect::<Result<Vec<_>, _>>()?;
         guard.finish_read()?;
         let config = self.load_config_locked(cwd);
+        if overrides()? != explicit {
+            return Err(unavailable());
+        }
         for (name, prior) in layers.iter().zip(before) {
             if !prior.same_target(&checked(name)?) {
                 return Err(unavailable());
@@ -750,6 +818,24 @@ async fn broadcaster(hub: Weak<Hub>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_loader_paths_follow_load_in() {
+        let home = Path::new("fixture-home");
+        let cwd = Path::new("fixture-work");
+        let env = |key: &str| match key {
+            "OPENCODE_CONFIG" => Some("~/team.json".into()),
+            "REF_CONFIG" => Some(" ref.json ".into()),
+            _ => None,
+        };
+        assert_eq!(explicit_paths(Some(home), cwd, &env), [home.join("team.json"), cwd.join(" ref.json ")]);
+        assert_eq!(explicit_paths(None, cwd, &env)[0], cwd.join("~/team.json"));
+        let env = |key: &str| Some(if key == "REF_CONFIG" { "~" } else { "  " }.to_owned());
+        assert_eq!(explicit_paths(Some(home), cwd, &env), [home.to_owned()]);
+        let injected: ConfigLoader = Arc::new(|cwd| Config::load(cwd));
+        assert!(!Arc::ptr_eq(&injected, &default_loader()));
+        assert!(Arc::ptr_eq(&default_loader(), &default_loader()));
+    }
 
     #[test]
     fn idle_logic() {

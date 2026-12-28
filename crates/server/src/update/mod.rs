@@ -1590,15 +1590,24 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
         use tokio::net::TcpListener;
 
-        let dir = std::env::temp_dir().join(crate::util::random_hex(16));
-        let root = dir.join("config");
+        const CHILD: &str = "REF_TEST_UPDATE_EXPLICIT_ROOT";
+        let fixture = std::env::var_os(CHILD).map(PathBuf::from);
+        let dir = fixture.clone().unwrap_or_else(|| std::env::temp_dir().join(crate::util::random_hex(16)));
+        let root = dir.join("xdg/ref");
+        let explicit = std::env::var_os("REF_TEST_UPDATE_MODE");
+        let control = explicit.as_deref() == Some(std::ffi::OsStr::new("control"));
         let file = "ref.jsonc"; // Must check the second fallback, not just ref.json.
         let url = "https://example.invalid/fixture";
-        let raw = r#"{"proxy":"direct","update":{"check":"off"}}"#;
+        let raw = r#"{"proxy":"direct","model":"fixture/override","update":{"check":"startup"}}"#;
         {
             let guard = store::lock(&root, true).unwrap();
             let snap = store::snapshot(&guard, None, file).unwrap();
             let mut manifest = snap.manifest.clone();
+            if fixture.is_some() {
+                manifest.active = Some("team.json".into());
+                std::fs::write(root.join("team.json"), r#"{"model":"fixture/team","proxy":"direct"}"#).unwrap();
+                std::fs::write(root.join("fixture-note"), "fixture-substitution").unwrap();
+            }
             manifest.subscriptions.push(ref_config::SubscriptionSpec {
                 name: None,
                 file: file.into(),
@@ -1629,44 +1638,89 @@ mod tests {
             }
         });
         let mut opts = crate::HubOptions::new(dir.join("data"));
-        opts.home = None;
         opts.server_cwd = Some(dir.clone());
         opts.config_dir = Some(root.clone());
         opts.state_dir = Some(dir.join("state"));
         opts.is_mock = false;
         let calls = Arc::new(AtomicUsize::new(0));
         let seen = calls.clone();
-        opts.config_loader = Arc::new(move |_| {
-            seen.fetch_add(1, Ordering::SeqCst);
-            Config {
-                proxy: ref_config::ProxyConfig::Direct,
-                update: ref_config::UpdateConfig {
-                    check: UpdateCheckMode::Startup,
+        if fixture.is_none() {
+            opts.home = None;
+            opts.config_loader = Arc::new(move |_| {
+                seen.fetch_add(1, Ordering::SeqCst);
+                Config {
+                    proxy: ref_config::ProxyConfig::Direct,
+                    update: ref_config::UpdateConfig {
+                        check: UpdateCheckMode::Startup,
+                        ..Default::default()
+                    },
                     ..Default::default()
-                },
-                ..Default::default()
-            }
-        });
+                }
+            });
+        }
         let hub = Hub::new(opts);
         hub.update.set_api_base(format!("http://{addr}"));
         assert!(!hub.update.is_mock);
-        assert!(hub.try_load_config(&dir).is_ok());
+        let clean = hub.try_load_config(&dir).unwrap();
+        if fixture.is_some() {
+            assert_eq!(clean.model.unwrap().model, if control { "team" } else { "override" });
+        }
         let path = root.join(file);
-        for replacement in [Some("{}"), Some("{"), None] {
+        let replacement = r#"{"proxy":"direct","model":"fixture/replaced","instructions":["{file:fixture-note}"]}"#;
+        for replacement in [Some(replacement), Some("{"), None] {
             if let Some(text) = replacement {
                 std::fs::write(&path, text).unwrap();
             } else {
                 std::fs::remove_file(&path).unwrap();
             }
+            if fixture.is_some() && control {
+                assert_eq!(hub.try_load_config(&dir).unwrap().model.unwrap().model, "team");
+                continue;
+            }
+            assert!(hub.try_load_config(&dir).is_err());
             check_startup_config(hub.clone()).await;
             let result = hub.update.check_update(&hub, &dir.to_string_lossy(), true, None, true).await;
             assert!(result.is_err());
-            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            assert_eq!(calls.load(Ordering::SeqCst), usize::from(fixture.is_none()));
             assert_eq!(connections.load(Ordering::SeqCst), 0);
         }
         server.abort();
         drop(hub);
-        let _ = std::fs::remove_dir_all(dir);
+        if fixture.is_some() {
+            std::fs::write(dir.join("done"), b"done").unwrap();
+            return;
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        for mode in ["control", "absolute", "relative", "both", "tilde"] {
+            // dirs::home_dir on Windows uses a known folder, not HOME.
+            if cfg!(windows) && mode == "tilde" {
+                continue;
+            }
+            let child = std::env::temp_dir().join(crate::util::random_hex(16));
+            std::fs::create_dir_all(child.join(".git")).unwrap();
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            command.args(["--exact", "update::tests::drift_stops_update_before_network"])
+                .current_dir(&child)
+                .env(CHILD, &child)
+                .env("REF_TEST_UPDATE_MODE", mode)
+                .env("HOME", &child)
+                .env("XDG_CONFIG_HOME", child.join("xdg"))
+                .env_remove("OPENCODE_CONFIG_DIR")
+                .env_remove("OPENCODE_CONFIG")
+                .env_remove("REF_CONFIG");
+            match mode {
+                "absolute" => { command.env("REF_CONFIG", child.join("xdg/ref/ref.jsonc")); }
+                "relative" => { command.env("OPENCODE_CONFIG", "xdg/ref/ref.jsonc"); }
+                "both" => {
+                    command.env("OPENCODE_CONFIG", "xdg/ref/team.json")
+                        .env("REF_CONFIG", "xdg/ref/ref.jsonc");
+                }
+                "tilde" => { command.env("REF_CONFIG", "~/xdg/ref/ref.jsonc"); }
+                _ => {}
+            }
+            assert!(command.status().unwrap().success() && child.join("done").is_file(), "{mode}");
+            let _ = std::fs::remove_dir_all(child);
+        }
     }
 
     #[tokio::test]
