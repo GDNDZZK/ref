@@ -1263,4 +1263,92 @@ mod tests {
             _ => panic!(),
         }
     }
+
+    #[tokio::test]
+    async fn loaded_session_cannot_replace_winner_or_cross_delete() {
+        let dir = std::env::temp_dir().join(crate::util::random_hex(16));
+        #[cfg(unix)]
+        let created = {
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new().mode(0o700).create(&dir)
+        };
+        #[cfg(not(unix))]
+        let created = std::fs::create_dir(&dir);
+        assert!(created.is_ok());
+        let mut opts = HubOptions::new(dir.clone());
+        opts.is_mock = true;
+        opts.home = None;
+        let hub = Hub::new(opts);
+        // The registry must decide solely from memory.
+        assert!(hub.store.close().is_ok());
+        assert!(std::fs::remove_dir_all(dir).is_ok());
+
+        let id = "ses_epoch";
+        let info = SessionInfo {
+            id: id.into(),
+            name: id.into(),
+            title: String::new(),
+            agent: "build".into(),
+            model: Default::default(),
+            cwd: ".".into(),
+            created_at: 1,
+            updated_at: 1,
+            status: SessionStatus::Idle,
+            attached: 0,
+            live: true,
+            parent: None,
+            must_report: false,
+            context: Default::default(),
+            todos: Vec::new(),
+            busy_since: None,
+            last_error: None,
+            pinned_at: None,
+            closed_at: None,
+            goal: None,
+        };
+        let cfg = Arc::new(Config::default());
+        let first = Session::new(info.clone(), Vec::new(), cfg.clone(), false, false);
+        let late = Session::new(info, Vec::new(), cfg, false, false);
+        let install = |candidate: &Arc<Session>, ticket: &Arc<()>| {
+            let _private = candidate.lock();
+            hub.install_loaded(candidate.clone(), ticket)
+        };
+
+        let original = hub.load_epoch();
+        assert!(matches!(hub.loadable_session(id), Ok(None)));
+        assert!(install(&first, &original).is_ok_and(|s| Arc::ptr_eq(&s, &first)));
+        hub.session_installed();
+        let installed = hub.load_epoch();
+        assert!(!Arc::ptr_eq(&original, &installed));
+        assert!(install(&late, &original).is_ok_and(|s| Arc::ptr_eq(&s, &first)));
+        assert!(Arc::ptr_eq(&installed, &hub.load_epoch()));
+        assert!(hub.remove_session(id).is_some_and(|s| Arc::ptr_eq(&s, &first)));
+        assert!(install(&late, &installed).is_err());
+        assert!(install(&late, &original).is_err());
+
+        // A history-only delete has no live removal to invalidate either ticket.
+        let before = hub.load_epoch();
+        let lease = hub.begin_delete(id).unwrap();
+        let during = hub.load_epoch();
+        assert!(!Arc::ptr_eq(&before, &during));
+        assert!(hub.begin_delete(id).is_err());
+        assert!(hub.loadable_session(id).is_err());
+        assert!(install(&late, &during).is_err());
+        drop(lease);
+        assert!(install(&late, &before).is_err());
+        assert!(install(&late, &during).is_err());
+
+        let fresh = hub.load_epoch();
+        hub.insert_session(first.clone());
+        assert!(!Arc::ptr_eq(&fresh, &hub.load_epoch()));
+        let lease = hub.begin_delete(id).unwrap();
+        assert!(hub.session(id).is_some_and(|s| Arc::ptr_eq(&s, &first)));
+        assert!(hub.loadable_session(id).is_err());
+        assert!(install(&late, &fresh).is_err());
+        assert!(hub.remove_session(id).is_some());
+        assert!(hub.loadable_session(id).is_err());
+        drop(lease);
+        assert!(install(&late, &hub.load_epoch()).is_ok_and(|s| Arc::ptr_eq(&s, &late)));
+        hub.session_installed();
+    }
 }
