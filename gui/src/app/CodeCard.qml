@@ -1,5 +1,6 @@
 // Adapted from an early version of LightBlueCube/qutie
 import QtQuick
+import QtQuick.Controls.Basic
 import RefGui
 import org.kde.syntaxhighlighting
 
@@ -39,7 +40,7 @@ Rectangle {
 		: ""
 	readonly property real bodyHeight: showMermaidDiagram
 		? diagramContainer.height
-		: (source.height + (errorBanner.visible ? errorBanner.height : 0))
+		: (viewport.height + (errorBanner.visible ? errorBanner.height : 0))
 
 	function syncSource() {
 		const next = content
@@ -233,28 +234,53 @@ Rectangle {
 		Accessible.name: card.language || "mermaid"
 	}
 
-	TextEdit {
-		id: source
+	Flickable {
+		id: viewport
+		objectName: "codeCardViewport"
 		y: header.height
-		width: parent.width
+		width: card.width
+		height: source.implicitHeight
 		visible: !card.showMermaidDiagram
-		leftPadding: 14
-		rightPadding: 14
-		bottomPadding: 12
-		readOnly: true
-		selectByMouse: true
-		wrapMode: TextEdit.Wrap
-		textFormat: TextEdit.PlainText
-		color: Theme.text
-		selectionColor: Theme.selection
-		selectedTextColor: Theme.text
-		font.family: Theme.monoFamily
-		font.pixelSize: Theme.codeFontSize
+		contentWidth: source.width
+		contentHeight: height
+		flickableDirection: Flickable.HorizontalFlick
+		boundsBehavior: Flickable.StopAtBounds
+		clip: true
+		acceptedButtons: Qt.NoButton
+		interactive: contentWidth > width
+
+		ScrollBar.horizontal: ScrollBar {
+			id: sideBar
+			policy: ScrollBar.AlwaysOn
+			visible: size < 1
+			contentItem: ScrollHandle {
+				implicitHeight: thickness
+				pressed: sideBar.pressed
+			}
+		}
+
+		TextEdit {
+			id: source
+			objectName: "codeCardSource"
+			width: Math.max(viewport.width, Math.ceil(source.contentWidth) + source.leftPadding + source.rightPadding)
+			leftPadding: 14
+			rightPadding: 14
+			bottomPadding: 12
+			readOnly: true
+			selectByMouse: true
+			wrapMode: TextEdit.NoWrap
+			textFormat: TextEdit.PlainText
+			color: Theme.text
+			selectionColor: Theme.selection
+			selectedTextColor: Theme.text
+			font.family: Theme.monoFamily
+			font.pixelSize: Theme.codeFontSize
+		}
 	}
 
 	Item {
 		id: errorBanner
-		y: header.height + source.height
+		y: header.height + viewport.height
 		width: parent.width
 		height: visible ? errorText.implicitHeight + 16 : 0
 		visible: !card.showMermaidDiagram && card.mermaidError !== ""

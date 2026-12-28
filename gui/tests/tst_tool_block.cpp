@@ -237,6 +237,7 @@ private slots:
 	void bashBodyShowsTimeoutAndCwdBeforeCompletion();
 	void genericBodyShowsLiveOutputWhileRunning();
 	void mathCardStreamsProgressively();
+	void codeCardScrollsWithoutWrapping();
 	void mermaidCardStreamsProgressively();
 	void lineViewRowsAlign();
 	void lineViewCopiesCodeOnly();
@@ -2562,6 +2563,75 @@ void TestToolBlock::mathCardStreamsProgressively()
 	QVERIFY(card->property("lastValidUrl").toString().isEmpty());
 }
 
+void TestToolBlock::codeCardScrollsWithoutWrapping()
+{
+	QQmlEngine engine;
+	engine.addImageProvider(u"icons"_s, new refgui::icons::IconProvider);
+	QQmlComponent component(&engine, QUrl(u"qrc:/qt/qml/RefGui/CodeCard.qml"_s));
+	QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+
+	const QString prefix = u"├── integration/plans/rc12-nowrap.md    中文目录说明末字\n│\t└── 子项\n\n└── "_s;
+	const QString content = prefix + u"x"_s.repeated(96) + u"末字"_s;
+	std::unique_ptr<QObject> created(component.createWithInitialProperties({
+		{u"streaming"_s, true},
+		{u"content"_s, prefix},
+	}));
+	QVERIFY2(created, qPrintable(component.errorString()));
+	auto* card = qobject_cast<QQuickItem*>(created.get());
+	QVERIFY(card);
+
+	constexpr qreal NarrowWidth = 180.0;
+	QQuickWindow window;
+	window.resize(WindowWidth, WindowHeight);
+	card->setParentItem(window.contentItem());
+	card->setWidth(NarrowWidth);
+	window.show();
+	QVERIFY(QTest::qWaitForWindowExposed(&window));
+
+	QQuickItem* viewport = findChildByName(card, u"codeCardViewport"_s);
+	QQuickItem* source = findChildByName(card, u"codeCardSource"_s);
+	QVERIFY(viewport);
+	QVERIFY(source);
+	QTextDocument* doc = textDocumentOf(source);
+	QVERIFY(doc);
+	QCOMPARE(viewport->width(), NarrowWidth);
+	QTRY_VERIFY(viewport->property("contentWidth").toReal() > viewport->width());
+	QTRY_VERIFY(doc->begin().layout() && doc->begin().layout()->lineCount() == 1);
+
+	card->setProperty("content", content);
+	card->setProperty("streaming", false);
+	QTRY_COMPARE(doc->toPlainText(), content);
+	QCOMPARE(doc->blockCount(), 4);
+	for(QTextBlock block = doc->begin(); block.isValid(); block = block.next())
+	{
+		QVERIFY(block.layout());
+		QCOMPARE(block.layout()->lineCount(), 1);
+	}
+	QGuiApplication::clipboard()->setText(u"sentinel"_s);
+	QVERIFY(QMetaObject::invokeMethod(source, "selectAll"));
+	QVERIFY(QMetaObject::invokeMethod(source, "copy"));
+	QCOMPARE(QGuiApplication::clipboard()->text(), content);
+
+	QRectF endRect;
+	QVERIFY(QMetaObject::invokeMethod(source, "positionToRectangle", Q_RETURN_ARG(QRectF, endRect), Q_ARG(int, doc->characterCount() - 1)));
+	const qreal fullWidth = viewport->property("contentWidth").toReal();
+	QVERIFY(endRect.x() > viewport->width());
+	QVERIFY(viewport->setProperty("contentX", fullWidth - NarrowWidth));
+	QVERIFY(viewport->boundingRect().contains(source->mapRectToItem(viewport, endRect)));
+
+	card->setWidth(fullWidth + 20.0);
+	QTRY_COMPARE(viewport->property("contentWidth").toReal(), viewport->width());
+	QTRY_COMPARE(viewport->property("contentX").toReal(), 0.0);
+
+	card->setWidth(NarrowWidth);
+	QTRY_COMPARE(viewport->property("contentWidth").toReal(), fullWidth);
+	QVERIFY(viewport->setProperty("contentX", fullWidth - NarrowWidth));
+	QVERIFY(viewport->property("contentX").toReal() > 0.0);
+	card->setProperty("content", u"short"_s);
+	QTRY_COMPARE(viewport->property("contentWidth").toReal(), NarrowWidth);
+	QTRY_COMPARE(viewport->property("contentX").toReal(), 0.0);
+}
+
 void TestToolBlock::mermaidCardStreamsProgressively()
 {
 	refgui::mermaid::MermaidService mermaidService;
@@ -2633,6 +2703,9 @@ void TestToolBlock::mermaidCardStreamsProgressively()
 	                         AsyncWaitTimeoutMs);
 	const QString firstValidUrl = card->property("lastValidDiagramUrl").toString();
 	QVERIFY(!errorBanner->isVisible());
+	QQuickItem* viewport = findChildByName(card, u"codeCardViewport"_s);
+	QVERIFY(viewport);
+	QVERIFY(!viewport->isVisible());
 
 	const qsizetype trialsBeforeInvalid = trialSpy.count();
 	card->setProperty("content", u"not a valid mermaid diagram %%%%\nline2\nline3"_s);
@@ -2680,6 +2753,10 @@ void TestToolBlock::mermaidCardStreamsProgressively()
 	QTRY_VERIFY_WITH_TIMEOUT(errorBanner->isVisible() && !card->property("mermaidError").toString().isEmpty(), AsyncWaitTimeoutMs);
 	QVERIFY(!card->property("showMermaidDiagram").toBool());
 	QVERIFY(card->property("lastValidDiagramUrl").toString().isEmpty());
+	QVERIFY(viewport->isVisible());
+	QVERIFY(viewport->height() > 0.0);
+	QCOMPARE(errorBanner->y(), viewport->y() + viewport->height());
+	QCOMPARE(card->height(), errorBanner->y() + errorBanner->height());
 }
 
 void TestToolBlock::lineViewRowsAlign()
