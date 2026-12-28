@@ -14,7 +14,7 @@ param(
 )
 
 $script:fixtureStage = 'bootstrap'
-$script:fixtureStages = 'bootstrap|identity|root|exact|launcher|manifest|compile|preflight|git|ownership|handoff|removal|final'
+$script:fixtureStages = 'bootstrap|prepare|parse|binding|security|identity|root|exact|launcher|manifest|compile|preflight|git|ownership|handoff|removal|final'
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $testKey = 'Software\GDNDZZK.ref.Test'
@@ -404,14 +404,39 @@ function Invoke-DisposableUser {
                 throw 'No independent LocalAppData for fixture'
             }
             New-TestInputs $inputs (Join-Path $local $FixtureRoot)
-            $start.ArgumentList.Clear()
-            foreach ($arg in '-NoProfile', '-NonInteractive', '-File', "$inputs\scripts\windows\test-setup.ps1",
-                      '-Target', $Target, '-FixtureRoot', $FixtureRoot, '-TestSid', $sid, '-Commit', $env:GITHUB_SHA) {
-                $start.ArgumentList.Add($arg)
-            }
+            $parameters = @{ Target = $Target; FixtureRoot = $FixtureRoot; TestSid = $sid; Commit = $env:GITHUB_SHA }
             if ($EvidenceOnly) {
-                $start.ArgumentList.Add('-RealArchive')
-                $start.ArgumentList.Add('-EvidenceOnly')
+                $parameters.RealArchive = $true
+                $parameters.EvidenceOnly = $true
+            }
+            # A script's own trap cannot report load or parameter-binding errors. Keep the
+            # bootstrap fixed: pass only Base64 JSON data, never interpolate arguments as code.
+            $data = @{ root = $inputs; params = $parameters } | ConvertTo-Json -Compress
+            $encoded = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($data))
+            $entry = @'
+$ErrorActionPreference = 'Stop'
+try {
+    $d = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('DATA')) | ConvertFrom-Json -AsHashtable
+    $p = $d.params
+    & ($d.root + '\scripts\windows\test-setup.ps1') @p
+    if (!$?) { exit 1 }
+} catch {
+    $stage = switch ($_.CategoryInfo.Category) {
+        ParserError { 'parse' }
+        InvalidArgument { 'binding' }
+        MetadataError { 'binding' }
+        SecurityError { 'security' }
+        default { 'prepare' }
+    }
+    [Console]::Out.WriteLine('Fixture error stage=' + $stage + ' line=0')
+    exit 1
+}
+'@
+            # CreateProcessWithLogonW limits the command line to 1024 characters.
+            $entry = $entry -replace '(?m)^ +', ''
+            $start.ArgumentList.Clear()
+            foreach ($arg in '-NoProfile', '-NonInteractive', '-Command', $entry.Replace('DATA', $encoded)) {
+                $start.ArgumentList.Add($arg)
             }
             try { $child = [Diagnostics.Process]::Start($start) }
             catch { throw "Isolated $mode failed: start-failed" }
@@ -432,19 +457,20 @@ function Invoke-DisposableUser {
                 }
                 throw "Isolated $mode failed ($result): $kind"
             } finally { $child.Dispose() }
-            # Only reconstruct a complete, allowlisted failure frame. Never relay child output.
+            # On failure, stdout carries just the trap frame, independently of native stderr.
             if ($result -ne 0) {
-                if ($err -cmatch "\AFixture error stage=($script:fixtureStages) line=([0-9]{1,6})\r?\n\z") {
-                    throw "Fixture error stage=$($Matches[1]) line=$($Matches[2])"
+                $noise = if ($err) { 'nonempty' } else { 'empty' }
+                if ($text -cmatch "\AFixture error stage=($script:fixtureStages) line=([0-9]{1,6})\r?\n\z") {
+                    throw "Fixture error stage=$($Matches[1]) line=$($Matches[2]) (stderr=$noise)"
                 }
-                if ($EvidenceOnly -and $err -cmatch '\AReview candidate: observed S=([0-9]+)\r?\n\z') {
+                if ($EvidenceOnly -and !$err -and $text.Length -le 4096 -and
+                    $text -cmatch '\AReview candidate: observed S=([0-9]+)\r?\n\z') {
                     throw "Review candidate: observed S=$($Matches[1])"
                 }
+                $kind = if ($text) { 'unrecognized' } else { 'empty' }
+                throw "Isolated $mode failed ($result): stdout=$kind stderr=$noise"
             }
-            if ($result -ne 0 -or $err) {
-                $kind = if ($err) { 'unrecognized' } else { 'empty' }
-                throw "Isolated $mode failed ($result): $kind"
-            }
+            if ($err) { throw "Isolated $mode failed ($result): unexpected stderr" }
             Show-Completion $text
         } finally {
             try { Remove-TestProfile $account.Sid.Value } finally { Remove-LocalUser -SID $account.Sid }
@@ -1952,7 +1978,7 @@ if (!$TestSid) {
 trap {
     if (!$TestSid) { break }
     if ($EvidenceOnly -and $_.Exception.Message -cmatch '\AReview candidate: observed S=([0-9]+)\z') {
-        [Console]::Error.WriteLine("Review candidate: observed S=$($Matches[1])")
+        [Console]::Out.WriteLine("Review candidate: observed S=$($Matches[1])")
     } else {
         $stage = 'bootstrap'
         if ($script:fixtureStage -is [string] -and $script:fixtureStage -cmatch "\A($script:fixtureStages)\z") {
@@ -1962,7 +1988,7 @@ trap {
         if ($null -ne $_.InvocationInfo -and $_.InvocationInfo.ScriptLineNumber -cmatch '\A[0-9]{1,6}\z') {
             $line = $_.InvocationInfo.ScriptLineNumber
         }
-        [Console]::Error.WriteLine("Fixture error stage=$stage line=$line")
+        [Console]::Out.WriteLine("Fixture error stage=$stage line=$line")
     }
     exit 1
 }
