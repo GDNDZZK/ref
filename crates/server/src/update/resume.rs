@@ -890,6 +890,34 @@ fn slot<T>(result: Result<T, attachments::Failure>) -> anyhow::Result<T> {
     result.map_err(|_| anyhow::anyhow!(SLOT_ERROR))
 }
 
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Step { Pending, Observed, BeforeRename, Renamed, BeforeFeedback, Removed, Retiring }
+
+#[cfg(test)]
+type Action = Box<dyn FnOnce() -> anyhow::Result<()> + Send>;
+
+#[cfg(test)]
+#[derive(Default)]
+pub(super) struct Breakpoint(std::sync::Mutex<Option<(Step, Action)>>);
+
+#[cfg(test)]
+impl Breakpoint {
+    fn arm(&self, step: Step, action: impl FnOnce() -> anyhow::Result<()> + Send + 'static) {
+        assert!(self.0.lock().unwrap().replace((step, Box::new(action))).is_none());
+    }
+
+    fn hit(&self, step: Step) -> anyhow::Result<()> {
+        let mut armed = self.0.lock().unwrap();
+        if armed.as_ref().is_some_and(|(target, _)| step == *target) {
+            let (_, action) = armed.take().unwrap();
+            drop(armed);
+            action()?;
+        }
+        Ok(())
+    }
+}
+
 struct Published {
     pending: StateFile,
     resume: StateFile,
@@ -900,6 +928,8 @@ struct PortableSlot {
     dir: Arc<StateDir>,
     lock: StateFile,
     published: Option<Published>,
+    #[cfg(test)]
+    step: Arc<Breakpoint>,
 }
 
 impl PortableSlot {
@@ -922,7 +952,7 @@ impl PortableSlot {
         }
         let dir = slot(attachments::state_dir(state_dir))?;
         let lock = slot(dir.slot_lock())?;
-        let this = Self { dir, lock, published: None };
+        let this = Self { dir, lock, published: None, #[cfg(test)] step: Arc::default() };
         this.clear_fences()?;
         Ok(Some(this))
     }
@@ -949,6 +979,8 @@ impl PortableSlot {
         let digest: [u8; 32] = Sha256::digest(&bytes).into();
         slot(self.dir.publish(PENDING_FILE, &digest, || self.lock.verify()))?;
         let pending = self.get(PENDING_FILE)?.context(SLOT_ERROR)?;
+        #[cfg(test)]
+        self.step.hit(Step::Pending)?;
         slot(self.dir.publish(RESUME_FILE, &bytes, || {
             pending.verify()?;
             self.lock.verify()
@@ -1003,11 +1035,17 @@ impl PortableSlot {
             return Ok(None);
         }
         self.clear_fences()?;
+        #[cfg(test)]
+        self.step.hit(Step::BeforeRename)?;
         let claimed = slot(file.claim(CLAIMED_FILE, || self.lock.verify()))?;
+        #[cfg(test)]
+        self.step.hit(Step::Renamed)?;
         ensure!(self.get(RESUME_FILE)?.is_none(), SLOT_ERROR);
         slot(claimed.remove(|| self.lock.verify()))?;
         self.clear_fences()?;
         ensure!(self.get(RESUME_FILE)?.is_none(), SLOT_ERROR);
+        #[cfg(test)]
+        self.step.hit(Step::Removed)?;
         Ok(Some(Claimed { resume, scope }))
     }
 
@@ -1030,9 +1068,13 @@ impl PortableSlot {
         if let Some(file) = expected {
             slot(file.verify())?;
         }
+        #[cfg(test)]
+        self.step.hit(Step::Observed)?;
         let resume = self.take_resume(now, store)?;
         let feedback = match feedback {
             Some((file, result)) => {
+                #[cfg(test)]
+                self.step.hit(Step::BeforeFeedback)?;
                 slot(file.remove(|| self.lock.verify()))?;
                 is_fresh(result.created_at_ms, now).then_some(result)
             }
@@ -1305,10 +1347,16 @@ pub async fn restore_after_update(hub: &Arc<Hub>) {
     let dir = state_dir.to_owned();
     let store = hub.store.clone();
     let held = edit.clone();
+    #[cfg(test)]
+    let step = hub.update.claim_step.clone();
     let result = tokio::task::spawn_blocking(move || {
         let _edit = held;
         match PortableSlot::open(&dir, false)? {
-            Some(mut slot) => slot.claim(ref_proto::now_ms(), Some(&store)),
+            Some(mut slot) => {
+                #[cfg(test)]
+                { slot.step = step; }
+                slot.claim(ref_proto::now_ms(), Some(&store))
+            }
             None => Ok((None, None)),
         }
     }).await;
@@ -1418,7 +1466,13 @@ async fn restore_sessions(
     }
     if resume.sessions.iter().any(|s| !s.queue.is_empty()) {
         let store = hub.store.clone();
-        let retired = tokio::task::spawn_blocking(move || attachments::retire_handoff(&store, claim)).await;
+        #[cfg(test)]
+        let step = hub.update.claim_step.clone();
+        let retired = tokio::task::spawn_blocking(move || {
+            #[cfg(test)]
+            step.hit(Step::Retiring).unwrap();
+            attachments::retire_handoff(&store, claim)
+        }).await;
         if !matches!(retired, Ok(Ok(()))) {
             tracing::warn!("attachment handoff retirement unconfirmed");
         }
@@ -1480,6 +1534,200 @@ mod tests {
             false,
             false,
         )
+    }
+
+    fn pair(now: i64) -> (UpdateResume, UpdateResultFile) {
+        let resume = UpdateResume {
+            created_at_ms: now, updated_from: "1".into(), updated_to: ref_proto::APP_VERSION.into(),
+            sessions: vec![], pending_update_tool: None,
+        };
+        let result = UpdateResultFile {
+            created_at_ms: now, from_version: resume.updated_from.clone(),
+            to_version: resume.updated_to.clone(), error: "failed".into(),
+        };
+        (resume, result)
+    }
+
+    fn receiver(dir: &Path) -> Arc<Hub> {
+        let mut opts = crate::HubOptions::new(dir.join("data"));
+        opts.home = None;
+        opts.is_mock = true;
+        opts.state_dir = Some(dir.into());
+        Hub::new(opts)
+    }
+
+    #[tokio::test]
+    async fn portable_pair_is_one_observation() {
+        for step in [Step::Observed, Step::BeforeRename, Step::Renamed, Step::BeforeFeedback] {
+            for name in [RESUME_FILE, RESULT_FILE] {
+                let dir = temp_dir("pair");
+                let hub = receiver(&dir);
+                let (resume, result) = pair(ref_proto::now_ms());
+                write_resume(&dir, &resume).unwrap();
+                write_result(&dir, &result).unwrap();
+                let path = dir.join(name);
+                let bytes = std::fs::read(&path).unwrap();
+                let replacement = dir.join("replacement");
+                std::fs::copy(&path, &replacement).unwrap();
+                let target = path.clone();
+                hub.update.claim_step.arm(step, move || {
+                    if target.exists() {
+                        std::fs::rename(&target, target.with_extension("previous"))?;
+                    }
+                    std::fs::rename(replacement, target)?;
+                    Ok(())
+                });
+                restore_after_update(&hub).await;
+                assert!(hub.update.claim_step.0.lock().unwrap().is_none());
+                assert!(std::fs::read(path).is_ok_and(|b| b == bytes));
+                let status = hub.update.status_for(true);
+                assert!(status.error.as_deref() == Some(SLOT_ERROR));
+                assert!(status.just_updated_from.is_none());
+                hub.store.close().unwrap();
+                std::fs::remove_dir_all(dir).unwrap();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn portable_missing_stays_missing() {
+        for (initial_resume, initial_result) in [(false, false), (false, true), (true, false)] {
+            let dir = temp_dir("late");
+            let hub = receiver(&dir);
+            let (resume, result) = pair(ref_proto::now_ms());
+            let other = dir.join("late");
+            write_resume(if initial_resume { &dir } else { &other }, &resume).unwrap();
+            if initial_result || initial_resume {
+                write_result(if initial_result { &dir } else { &other }, &result).unwrap();
+            }
+            let name = if initial_resume { RESULT_FILE } else { RESUME_FILE };
+            let late = dir.join(name);
+            hub.update.claim_step.arm(Step::Observed, move || {
+                std::fs::rename(other.join(name), late)?;
+                Ok(())
+            });
+            restore_after_update(&hub).await;
+            assert!(dir.join(name).is_file());
+            assert!(resume_path(&dir).is_file());
+            assert!(hub.update.status_for(true).just_updated_from.is_none());
+            assert!(hub.update.status_for(true).error.as_deref() == Some(SLOT_ERROR));
+            hub.store.close().unwrap();
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn expired_pair_frees_only_its_slot() {
+        let dir = temp_dir("expired");
+        let now = ref_proto::now_ms();
+        let (resume, result) = pair(now - RESUME_TTL_MS - 1);
+        write_resume(&dir, &resume).unwrap();
+        write_result(&dir, &result).unwrap();
+        let mut slot = PortableSlot::open(&dir, false).unwrap().unwrap();
+        assert!(matches!(slot.claim(now, None), Ok((None, None))));
+        drop(slot);
+        write_resume(&dir, &pair(now).0).unwrap();
+        assert!(consume_resume_at(&dir, now + RESUME_TTL_MS).is_some());
+        write_resume(&dir, &pair(now + MAX_FUTURE_SKEW_MS + 1).0).unwrap();
+        assert!(consume_resume_at(&dir, now).is_none() && resume_path(&dir).exists());
+        assert!(consume_resume_at(&dir, now + 1).is_some());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn pending_cleanup_needs_proven_nonpublication() {
+        let dir = temp_dir("pending");
+        let mut slot = PortableSlot::open(&dir, true).unwrap().unwrap();
+        slot.step.arm(Step::Pending, || anyhow::bail!("before second publication"));
+        assert!(slot.publish(&pair(ref_proto::now_ms()).0).is_err());
+        assert!(dir.join(PENDING_FILE).exists());
+        assert!(slot.discard().is_ok());
+        drop(slot);
+        assert!(!dir.join(PENDING_FILE).exists() && !resume_path(&dir).exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancelled_waiter_cannot_orphan_claim() {
+        for step in [Step::Observed, Step::BeforeRename, Step::Renamed, Step::Removed] {
+            let dir = temp_dir("cancel");
+            let hub = receiver(&dir);
+            write_resume(&dir, &pair(ref_proto::now_ms()).0).unwrap();
+            drop(restore_after_update(&hub));
+            assert!(resume_path(&dir).exists());
+            let (reached, ready) = tokio::sync::oneshot::channel();
+            let (release, wait) = std::sync::mpsc::channel();
+            hub.update.claim_step.arm(step, move || {
+                reached.send(()).unwrap();
+                wait.recv()?;
+                Ok(())
+            });
+            let h = hub.clone();
+            let mut task = tokio::spawn(async move { restore_after_update(&h).await });
+            tokio::select! {
+                r = ready => r.unwrap(),
+                _ = &mut task => panic!("no claim"),
+            }
+            task.abort();
+            assert!(task.await.unwrap_err().is_cancelled());
+            assert!(hub.update.session_edit().is_err());
+            release.send(()).unwrap();
+            drop(hub.update.settle_edits().await);
+            assert!(hub.update.status_for(true).just_updated_from.as_deref() == Some("1"));
+            assert!(!resume_path(&dir).exists() && !hub.update.is_busy());
+            hub.store.close().unwrap();
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn claim_cleanup_failure_has_no_ticket() {
+        let dir = temp_dir("cleanup");
+        let hub = receiver(&dir);
+        let (resume, result) = pair(ref_proto::now_ms());
+        write_resume(&dir, &resume).unwrap();
+        write_result(&dir, &result).unwrap();
+        hub.update.claim_step.arm(Step::BeforeFeedback, || anyhow::bail!("cleanup refused"));
+        restore_after_update(&hub).await;
+        assert!(dir.join(CLAIMED_FILE).exists() && result_path(&dir).exists());
+        assert!(hub.update.status_for(true).just_updated_from.is_none());
+        restore_after_update(&hub).await;
+        assert!(dir.join(CLAIMED_FILE).exists() && result_path(&dir).exists());
+        hub.store.close().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn retire_worker_keeps_edit_until_reply() {
+        let (dir, old, session, _) = queued_fixture();
+        suspend_for_apply(&old, &dir, "1", "2", None).unwrap().commit();
+        old.store.close().unwrap();
+        drop(old);
+        let hub = receiver(&dir);
+        hub.insert_session(test_session(&session.id, "/", SessionStatus::Idle, vec![]));
+        let (reached, ready) = tokio::sync::oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        hub.update.claim_step.arm(Step::Retiring, move || {
+            reached.send(()).unwrap();
+            wait.recv()?;
+            Ok(())
+        });
+        let h = hub.clone();
+        let mut task = tokio::spawn(async move { restore_after_update(&h).await });
+        tokio::select! {
+            r = ready => r.unwrap(),
+            _ = &mut task => panic!("no retirement"),
+        }
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        let mut settle = std::pin::pin!(hub.update.settle_edits());
+        let held = futures_util::poll!(&mut settle).is_pending();
+        release.send(()).unwrap();
+        assert!(held);
+        drop(settle.await);
+        crate::ops::shutdown_all(&hub).await;
+        hub.store.close().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

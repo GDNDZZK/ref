@@ -89,6 +89,8 @@ pub struct UpdateManager {
     pending_update_tool: Mutex<Option<resume::PendingUpdateTool>>,
     edits: Arc<RwLock<()>>,
     departing: AtomicBool,
+    #[cfg(test)]
+    claim_step: Arc<resume::Breakpoint>,
 }
 
 impl UpdateManager {
@@ -140,6 +142,8 @@ impl UpdateManager {
             pending_update_tool: Mutex::new(None),
             edits: Arc::new(RwLock::new(())),
             departing: AtomicBool::new(false),
+            #[cfg(test)]
+            claim_step: Arc::default(),
         };
         mgr.notify_status(&mgr.status_for(true));
         mgr
