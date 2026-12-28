@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::Semaphore;
 
-pub(crate) use gc::{open, pin_handoff, retire_handoff};
+pub(crate) use gc::{Opened, open, pin_handoff, retire_handoff};
 
 const PREFIX: &str = "blob:v1:";
 const MAX_BYTES: usize = 20 << 20;
@@ -171,7 +171,7 @@ fn checked(bytes: &[u8]) -> Result<ImageData, Failure> {
 
 pub(crate) struct Depot {
     root: Arc<fs::Dir>,
-    lease: fs::Entry,
+    lease: Arc<gc::Lease>,
     marker: fs::Id,
     identity: String,
 }
@@ -223,6 +223,7 @@ impl Depot {
         match dir.open(&leaf) {
             Ok(file) => {
                 key.verify(&file)?;
+                file.resync()?;
             }
             Err(Missing) => {
                 dir.publish(&leaf, &bytes, check)?;

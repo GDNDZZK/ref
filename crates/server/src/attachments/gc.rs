@@ -36,16 +36,48 @@ impl Depot {
     }
 }
 
-fn attach(
-    db: &Connection,
-    lease: fs::Entry,
-    root: Arc<fs::Dir>,
+pub(crate) struct Lease {
+    entry: fs::Entry,
+    data: Arc<fs::Dir>,
     exclusive: bool,
-) -> Result<Depot, Failure> {
+}
+
+impl Lease {
+    fn acquire(data: &Arc<fs::Dir>, exclusive: bool) -> Result<Arc<Self>, Failure> {
+        #[cfg(unix)]
+        data.lock_root(exclusive)?;
+        let entry = fs::lock(data, fs::LEASE, exclusive)?;
+        Ok(Arc::new(Self { entry, data: data.clone(), exclusive }))
+    }
+
+    pub(super) fn verify(&self) -> Result<(), Failure> {
+        self.data.verify()?;
+        self.entry.verify()
+    }
+}
+
+pub(crate) enum Opened {
+    Shared { lease: Arc<Lease>, depot: Option<Arc<Depot>> },
+    TextOnly,
+}
+
+impl Opened {
+    pub(crate) fn shared(&self) -> bool {
+        matches!(self, Self::Shared { .. })
+    }
+
+    pub(crate) fn checkout(&self, db: &Connection) -> Option<&Arc<Depot>> {
+        match self {
+            Self::Shared { lease, depot: Some(d) }
+                if Arc::ptr_eq(lease, &d.lease) && d.matches_database(db) && d.check().is_ok() => Some(d),
+            _ => None,
+        }
+    }
+}
+
+fn attach(db: &Connection, lease: Arc<Lease>, root: Arc<fs::Dir>) -> Result<Depot, Failure> {
     #[cfg(unix)]
-    root.lock_root(exclusive)?;
-    #[cfg(windows)]
-    let _ = exclusive;
+    root.lock_root(lease.exclusive)?;
     let (identity, bound) = identity(db)?;
     require(bound)?;
     let marker = root.open(".store-id")?.id;
@@ -59,13 +91,16 @@ fn attach(
     Ok(depot)
 }
 
-fn initialize(data: &Arc<fs::Dir>, lease: &fs::Entry, db: &Connection) -> Result<(), Failure> {
+fn initialize(data: &Arc<fs::Dir>, lease: &Lease, db: &Connection) -> Result<(), Failure> {
+    require(lease.exclusive)?;
+    let root = fs::open_root(data, true)?;
+    #[cfg(unix)]
+    root.lock_root(true)?;
     let tx =
         Transaction::new_unchecked(db, TransactionBehavior::Immediate).map_err(|_| Unavailable)?;
     let (id, bound) = identity(&tx)?;
     lease.verify()?;
     if !bound {
-        let root = fs::open_root(data, true)?;
         // The only resumable interruption is a durable matching marker with
         // no other state. A bound database never reaches the create path.
         let mut marked = false;
@@ -84,7 +119,12 @@ fn initialize(data: &Arc<fs::Dir>, lease: &fs::Entry, db: &Connection) -> Result
                 require(entries.next().is_none())
             })?;
         }
-        require(root.open(".store-id")?.read(32)? == id.as_bytes())?;
+        let marker = root.open(".store-id")?;
+        require(marker.read(32)? == id.as_bytes())?;
+        if marked {
+            marker.resync()?;
+        }
+        data.sync()?;
         root.sync()?;
         lease.verify()?;
         let changed = tx
@@ -102,7 +142,7 @@ pub(crate) fn open(
     data_dir: &Path,
     db: &Connection,
     allow_gc: bool,
-) -> Result<Arc<Depot>, Failure> {
+) -> Result<Opened, Failure> {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .ok()
@@ -116,42 +156,66 @@ pub(super) fn open_at(
     db: &Connection,
     allow_gc: bool,
     now: i64,
-) -> Result<Arc<Depot>, Failure> {
-    let data = fs::data_dir(data_dir)?;
+) -> Result<Opened, Failure> {
+    let Ok(data) = fs::data_dir(data_dir) else {
+        return Ok(Opened::TextOnly);
+    };
+    let data_id = data.id();
     let mut expected = None;
-    match fs::lock(&data, fs::LEASE, true) {
-        Ok(lease) => {
-            if !identity(db)?.1 {
-                db.pragma_update(None, "synchronous", "FULL").map_err(|_| Unavailable)?;
-                let initialized = initialize(&data, &lease, db);
-                db.pragma_update(None, "synchronous", "NORMAL").map_err(|_| Unavailable)?;
-                initialized?;
-            }
-            let depot = attach(db, lease, fs::open_root(&data, false)?, true)?;
-            expected = Some((depot.lease.id, depot.root.id(), depot.marker));
-            if allow_gc {
-                // Do not spend the startup budget waiting for a DB writer.
-                let previous: u64 = db
-                    .pragma_query_value(None, "busy_timeout", |row| row.get(0))
+    let mut disabled = false;
+    if let Ok(lease) = Lease::acquire(&data, true) {
+        if matches!(identity(db), Ok((_, false))) {
+            let previous: i64 = db.pragma_query_value(None, "synchronous", |r| r.get(0))
+                .map_err(|_| Unavailable)?;
+            db.pragma_update(None, "synchronous", "FULL").map_err(|_| Unavailable)?;
+            disabled = initialize(&data, &lease, db).is_err();
+            db.pragma_update(None, "synchronous", previous).map_err(|_| Unavailable)?;
+        }
+        if let Ok(depot) = fs::open_root(&data, false).and_then(|root| attach(db, lease, root)) {
+            expected = Some(depot.binding());
+            if allow_gc && !disabled {
+                let previous: u64 = db.pragma_query_value(None, "busy_timeout", |r| r.get(0))
                     .map_err(|_| Unavailable)?;
                 db.busy_timeout(Duration::ZERO).map_err(|_| Unavailable)?;
                 let result = sweep(&depot, db, now);
-                db.busy_timeout(Duration::from_millis(previous))
-                    .map_err(|_| Unavailable)?;
-                if result.is_err() {
-                    tracing::warn!("attachment cleanup incomplete; retaining unverified objects");
+                db.busy_timeout(Duration::from_millis(previous)).map_err(|_| Unavailable)?;
+                match result {
+                    Ok(SweepOutcome::Complete | SweepOutcome::Removed) => {}
+                    Ok(SweepOutcome::RemovalUnknown) => tracing::warn!("attachment removal uncertain"),
+                    _ => tracing::warn!("attachment cleanup deferred"),
                 }
             }
+        } else {
+            disabled = true;
         }
-        Err(Busy) => {} // Another live store or startup: wait shared, never sweep.
-        Err(e) => return Err(e),
     }
-    let lease = fs::lock(&data, fs::LEASE, false)?;
-    let depot = attach(db, lease, fs::open_root(&data, false)?, false)?;
-    if let Some(ids) = expected {
-        require(ids == (depot.lease.id, depot.root.id(), depot.marker))?;
+    // Never downgrade an open file description or lend references in this gap.
+    drop(data);
+    let until = Instant::now() + Duration::from_secs(3);
+    let lease = loop {
+        let Ok(data) = fs::data_dir(data_dir) else { return Ok(Opened::TextOnly) };
+        if data.id() != data_id {
+            return Ok(Opened::TextOnly);
+        }
+        match Lease::acquire(&data, false) {
+            Ok(lease) => break lease,
+            Err(Busy) if Instant::now() < until => std::thread::sleep(Duration::from_millis(10)),
+            Err(_) => return Ok(Opened::TextOnly),
+        }
+    };
+    let depot = if disabled {
+        None
+    } else {
+        fs::open_root(&lease.data, false).and_then(|root| attach(db, lease.clone(), root))
+            .ok().filter(|d| expected.is_none_or(|binding| binding == d.binding())).map(Arc::new)
+    };
+    Ok(Opened::Shared { lease, depot })
+}
+
+impl Depot {
+    fn binding(&self) -> (fs::Id, fs::Id, fs::Id, String) {
+        (self.lease.entry.id, self.root.id(), self.marker, self.identity.clone())
     }
-    Ok(Arc::new(depot))
 }
 
 #[derive(Serialize, Deserialize)]
@@ -256,8 +320,15 @@ pub(crate) fn retire_handoff(store: &Store, resume: &UpdateResume) -> Result<(),
     handoff(store, resume, true).map_err(Failure::message)
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static FAIL_AFTER_MARK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(super) static EXPIRE_AT_HASH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 struct Budget {
     deadline: Instant,
+    wall: std::time::SystemTime,
     rows: usize,
     files: usize,
 }
@@ -265,7 +336,8 @@ struct Budget {
 impl Budget {
     fn check(&self) -> Result<(), Failure> {
         require(
-            self.rows <= MAX_RECORDS && self.files <= MAX_RECORDS && Instant::now() < self.deadline,
+            self.rows <= MAX_RECORDS && self.files <= MAX_RECORDS && Instant::now() < self.deadline
+                && std::time::SystemTime::now() >= self.wall,
         )
     }
 
@@ -288,26 +360,31 @@ fn collect(m: &Message, keep: &mut HashSet<String>) -> Result<(), Failure> {
 
 fn roots(depot: &Depot, db: &Connection, budget: &mut Budget) -> Result<HashSet<String>, Failure> {
     let mut keep = HashSet::new();
+    budget.check()?;
     for (query, stash) in [
-        ("SELECT data FROM messages", false),
-        ("SELECT stashed_resume FROM sessions WHERE stashed_resume IS NOT NULL", true),
+        ("SELECT CASE WHEN length(CAST(data AS BLOB)) <= ?1 THEN data END FROM messages", false),
+        ("SELECT CASE WHEN length(CAST(stashed_resume AS BLOB)) <= ?1 THEN stashed_resume END FROM sessions WHERE stashed_resume IS NOT NULL", true),
     ] {
         let mut stmt = db.prepare(query).map_err(|_| Unavailable)?;
-        let mut rows = stmt.query([]).map_err(|_| Unavailable)?;
+        let mut rows = stmt.query([MAX_ROW as i64]).map_err(|_| Unavailable)?;
         while let Some(row) = rows.next().map_err(|_| Unavailable)? {
             budget.rows += 1;
             budget.check()?;
             let raw = row.get_ref(0).map_err(|_| Unavailable)?.as_str().map_err(|_| Unavailable)?;
             require(raw.len() <= MAX_ROW)?;
+            budget.check()?;
             if stash {
                 let resume: StashedResume = serde_json::from_str(raw).map_err(|_| Unavailable)?;
                 for m in &resume.pending_queue {
+                    budget.rows += 1;
+                    budget.check()?;
                     collect(m, &mut keep)?;
                 }
             } else {
                 let m: Message = serde_json::from_str(raw).map_err(|_| Unavailable)?;
                 collect(&m, &mut keep)?;
             }
+            budget.check()?;
         }
     }
     let dir = match depot.root.child(".handoff", false) {
@@ -320,9 +397,16 @@ fn roots(depot: &Depot, db: &Connection, budget: &mut Budget) -> Result<HashSet<
         require(hex(&name, 64))?;
         let bytes = dir.open(&name)?.read(MAX_MANIFEST)?;
         require(digest(&bytes) == name)?;
+        budget.check()?;
         let manifest: Manifest = serde_json::from_slice(&bytes).map_err(|_| Unavailable)?;
         require(manifest.store == depot.identity && !manifest.bindings.is_empty())?;
+        require(manifest.bindings.windows(2).all(|pair| {
+            let [a, b] = [&pair[0], &pair[1]];
+            (&a.sid, &a.mid, a.part) < (&b.sid, &b.mid, b.part)
+        }))?;
         for b in manifest.bindings {
+            budget.rows += 1;
+            budget.check()?;
             require(!b.sid.is_empty() && !b.mid.is_empty())?;
             keep.insert(Key::parse(&b.image)?.ok_or(Unavailable)?.hex);
             require(keep.len() <= MAX_RECORDS)?;
@@ -341,6 +425,7 @@ struct Candidate {
     marker: fs::Id,
     file: fs::Id,
     since: i64,
+    nonce: String,
 }
 
 pub(super) fn forget(
@@ -351,7 +436,11 @@ pub(super) fn forget(
     // A new send can reuse an object even if it is unreferenced again by
     // next startup. Cancel its old candidate before accepting the new ref.
     match depot.root.child(".gc", false).and_then(|d| d.open(name)) {
-        Err(Missing) => Ok(()),
+        Err(Missing) => match depot.root.child(".gc", false) {
+            Ok(gc) => gc.sync(),
+            Err(Missing) => Ok(()),
+            Err(e) => Err(e),
+        },
         Ok(entry) => {
             let mark: Candidate =
                 serde_json::from_slice(&entry.read(1024)?).map_err(|_| Unavailable)?;
@@ -418,117 +507,312 @@ fn inventory(depot: &Depot, budget: &mut Budget) -> Result<Inventory, Failure> {
     Ok(items)
 }
 
-fn sweep(depot: &Depot, db: &Connection, now: i64) -> Result<(), Failure> {
-    let mut budget = Budget {
-        deadline: Instant::now() + Duration::from_secs(2), rows: 0, files: 0,
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct Seal {
+    version: u8,
+    store: String,
+    lease: fs::Id,
+    root: fs::Id,
+    marker: fs::Id,
+    round: String,
+    at: i64,
+    marks: Vec<String>,
+    next_scratch: bool,
+    // Last object digest (64) followed by last scratch shard + nonce (36).
+    cursor: Option<String>,
+}
+
+const COMPLETE: &str = "complete";
+const CURSOR_LEN: usize = 64 + 4 + 32;
+const HEADER: usize = 8 + 32;
+
+fn checksum(body: &[u8]) -> [u8; 32] {
+    Sha256::new().chain_update(b"ref/attachments/gc/v1\0")
+        .chain_update((body.len() as u64).to_le_bytes()).chain_update(body).finalize().into()
+}
+
+impl Seal {
+    fn encode(&self) -> Result<Vec<u8>, Failure> {
+        let body = serde_json::to_vec(self).map_err(|_| Unavailable)?;
+        require(body.len() + HEADER <= MAX_MANIFEST as usize)?;
+        let mut encoded = (body.len() as u64).to_le_bytes().to_vec();
+        encoded.extend(checksum(&body));
+        encoded.extend(body);
+        Ok(encoded)
+    }
+
+    fn contains(&self, hash: &str) -> bool {
+        self.marks.binary_search_by(|v| v.as_str().cmp(hash)).is_ok()
+    }
+}
+
+fn read_seal(gc: &Arc<fs::Dir>, depot: &Depot, now: i64) -> Result<Option<Seal>, Failure> {
+    let file = match gc.open(COMPLETE) {
+        Err(Missing) => return Ok(None),
+        result => result?,
     };
+    let bytes = file.read(MAX_MANIFEST)?;
+    require(bytes.len() > HEADER)?;
+    let body = &bytes[HEADER..];
+    require(bytes[..8] == (body.len() as u64).to_le_bytes() && bytes[8..HEADER] == checksum(body))?;
+    let seal: Seal = serde_json::from_slice(body).map_err(|_| Damaged)?;
+    require(seal.version == 1 && seal.store == depot.identity && hex(&seal.round, 32))?;
+    require(seal.lease == depot.lease.entry.id && seal.root == depot.root.id() && seal.marker == depot.marker)?;
+    require((1..=now).contains(&seal.at) && seal.cursor.as_ref().is_none_or(|v| hex(v, CURSOR_LEN)))?;
+    require(seal.marks.len() <= MAX_RECORDS && seal.marks.iter().all(|s| hex(s, 64)))?;
+    require(seal.marks.windows(2).all(|w| w[0] < w[1]))?;
+    gc.sync()?;
+    Ok(Some(seal))
+}
+
+impl Candidate {
+    fn read(gc: &Arc<fs::Dir>, name: &str, depot: &Depot) -> Result<(Self, String), Failure> {
+        let bytes = gc.open(name)?.read(1024)?;
+        let mark: Self = serde_json::from_slice(&bytes).map_err(|_| Damaged)?;
+        require(mark.store == depot.identity && mark.hex == name && hex(&mark.nonce, 32))?;
+        Ok((mark, digest(&bytes)))
+    }
+
+    fn certified(&self, item: &Object, hash: &str, previous: &Seal) -> bool {
+        self.file == item.file && self.lease == previous.lease && self.root == previous.root
+            && self.marker == previous.marker && (1..=previous.at).contains(&self.since)
+            && previous.contains(hash)
+    }
+}
+
+enum SweepOutcome {
+    Complete,
+    Deferred,
+    Removed,
+    RemovalUnknown,
+}
+
+enum Target {
+    Object(Object),
+    Scratch(String, String, String, fs::Id),
+}
+
+struct Scan {
+    previous: Option<Seal>,
+    forget: Vec<String>,
+    add: Vec<Candidate>,
+    seal: Seal,
+    target: Option<Target>,
+    roots: HashSet<String>,
+    gc: Option<fs::Id>,
+    complete: Option<fs::Id>,
+    retained: Vec<(String, String)>,
+}
+
+fn select_target(seal: &mut Seal, objects: BTreeMap<String, Object>,
+    scratch: Vec<(String, String, String, fs::Id)>) -> Option<Target> {
+    let mut cursor = seal.cursor.take().unwrap_or_else(|| "0".repeat(CURSOR_LEN));
+    let chosen = if !scratch.is_empty() && (objects.is_empty() || seal.next_scratch) {
+        let (a, b, name, id) = scratch.into_iter().min_by_key(|(a, b, name, _)| {
+            let key = format!("{a}{b}{}", &name[5..]);
+            (key.as_str() <= &cursor[64..], key)
+        })?;
+        cursor.replace_range(64.., &format!("{a}{b}{}", &name[5..]));
+        seal.next_scratch = false;
+        Some(Target::Scratch(a, b, name, id))
+    } else if let Some((key, item)) = objects.into_iter().min_by_key(|(key, _)| {
+        (key.as_str() <= &cursor[..64], key.clone())
+    }) {
+        cursor.replace_range(..64, &key);
+        seal.next_scratch = true;
+        Some(Target::Object(item))
+    } else {
+        None
+    };
+    seal.cursor = Some(cursor);
+    chosen
+}
+
+fn plan(depot: &Depot, db: &Connection, now: i64, budget: &mut Budget) -> Result<Scan, Failure> {
+    budget.check()?;
+    require(now > 0 && depot.lease.exclusive && depot.matches_database(db))?;
     depot.check()?;
-    require(now > 0 && depot.matches_database(db))?;
-    let items = inventory(depot, &mut budget)?;
-    if items.objects.is_empty() && items.scratch.is_empty() {
-        return Ok(());
-    }
-    // Also fence DB writers (including a store degraded to text-only).
-    let tx =
-        Transaction::new_unchecked(db, TransactionBehavior::Immediate).map_err(|_| Unavailable)?;
-    require(depot.matches_database(&tx))?;
-    let keep = roots(depot, &tx, &mut budget)?;
-    let gc = depot.root.child(".gc", true)?;
-    let mut clocks = Vec::new();
+    let items = inventory(depot, budget)?;
+    let roots = roots(depot, db, budget)?;
     let mut marks = BTreeMap::new();
-    for entry in gc.entries()? {
-        let name = budget.name(entry)?;
-        if let Some(t) = name.strip_prefix("clock-") {
-            let last: i64 = t.parse().map_err(|_| Unavailable)?;
-            require(last > 0 && now >= last && t == last.to_string())?;
-            require(gc.open(&name)?.read(32)? == depot.identity.as_bytes())?;
-            clocks.push(name);
-        } else {
-            require(hex(&name, 64))?;
-            let bytes = gc.open(&name)?.read(1024)?;
-            let mark: Candidate = serde_json::from_slice(&bytes).map_err(|_| Unavailable)?;
-            require(
-                mark.store == depot.identity
-                    && mark.hex == name
-                    && (1..=now).contains(&mark.since),
-            )?;
-            marks.insert(name, mark);
+    let mut gc_id = None;
+    let mut complete = None;
+    let previous = match depot.root.child(".gc", false) {
+        Ok(gc) => {
+            gc_id = Some(gc.id());
+            let previous = read_seal(&gc, depot, now)?;
+            for e in gc.entries()? {
+                let name = budget.name(e)?;
+                if name == COMPLETE {
+                    complete = Some(gc.open(COMPLETE)?.id);
+                } else if name.strip_prefix(".tmp-").is_some_and(|s| hex(s, 32)) {
+                    gc.scratch(&name)?.verify()?;
+                } else {
+                    require(hex(&name, 64))?;
+                    let mark = Candidate::read(&gc, &name, depot)?;
+                    require(marks.insert(name, mark).is_none())?;
+                }
+            }
+            require(previous.is_some() == complete.is_some())?;
+            previous
         }
-    }
-    let mut delete = Vec::new();
+        Err(Missing) => None,
+        Err(e) => return Err(e),
+    };
+    let mut seal = Seal {
+        version: 1, store: depot.identity.clone(), lease: depot.lease.entry.id,
+        root: depot.root.id(), marker: depot.marker, round: crate::util::random_hex(32),
+        at: now, marks: Vec::new(), next_scratch: previous.as_ref().is_some_and(|s| s.next_scratch),
+        cursor: previous.as_ref().and_then(|s| s.cursor.clone()),
+    };
+    let mut mature = BTreeMap::new();
     let mut add = Vec::new();
-    for item in &items.objects {
+    let mut retained = Vec::new();
+    for item in items.objects {
         budget.check()?;
         let name = &item.key.hex;
-        if keep.contains(name) {
+        if roots.contains(name) {
             continue;
         }
-        // Never even nominate a damaged object. No removals before the full
-        // reference, inventory, candidate and budget checks have succeeded.
         item.checked(depot)?;
-        if let Some(mark) = marks.get(name).filter(|m| {
-            m.file == item.file
-                && m.lease == depot.lease.id
-                && m.root == depot.root.id()
-                && m.marker == depot.marker
-                && !clocks.is_empty()
-        }) {
-            if now - mark.since >= GRACE {
-                delete.push(item);
+        #[cfg(test)]
+        EXPIRE_AT_HASH.with(|n| {
+            if n.get() == 1 {
+                budget.deadline = Instant::now();
             }
+            n.set(n.get().saturating_sub(1));
+        });
+        budget.check()?;
+        if let Some((mark, hash)) = marks.get(name).filter(|(mark, hash)| {
+            previous.as_ref().is_some_and(|s| mark.certified(&item, hash, s))
+        }) {
+            let eligible = now.checked_sub(mark.since).is_some_and(|age| age >= GRACE);
+            retained.push((name.clone(), hash.clone()));
+            seal.marks.push(hash.clone());
             marks.remove(name);
+            if eligible {
+                mature.insert(name.clone(), item);
+            }
         } else {
-            add.push(Candidate {
-                store: depot.identity.clone(),
-                hex: name.clone(),
-                lease: depot.lease.id,
-                root: depot.root.id(),
-                marker: depot.marker,
-                file: item.file,
-                since: now,
-            });
+            let mark = Candidate {
+                store: depot.identity.clone(), hex: name.clone(), lease: seal.lease,
+                root: seal.root, marker: seal.marker, file: item.file, since: now,
+                nonce: crate::util::random_hex(32),
+            };
+            seal.marks.push(digest(&serde_json::to_vec(&mark).map_err(|_| Unavailable)?));
+            add.push(mark);
         }
     }
+    seal.marks.sort_unstable();
+    require(seal.marks.windows(2).all(|w| w[0] < w[1]))?;
+    let target = select_target(&mut seal, mature, items.scratch);
     budget.check()?;
+    Ok(Scan { previous, forget: marks.into_keys().collect(), add, seal, target,
+        roots, gc: gc_id, complete, retained })
+}
+
+fn guard(depot: &Depot, db: &Connection, budget: &Budget) -> Result<(), Failure> {
+    budget.check()?;
+    require(depot.lease.exclusive && depot.matches_database(db))?;
     depot.check()?;
-    let clock = format!("clock-{now}");
-    let check = || {
-        depot.check()?;
-        require(depot.matches_database(&tx))?;
-        budget.check()
-    };
-    if !clocks.contains(&clock) {
-        gc.publish(&clock, depot.identity.as_bytes(), check)?;
-    }
-    for name in clocks.into_iter().filter(|n| *n != clock) {
-        gc.open(&name)?.remove(check)?;
-    }
-    for name in marks.keys() {
-        budget.check()?;
-        depot.check()?;
+    budget.check()
+}
+
+fn seal(depot: &Depot, tx: &Transaction<'_>, scan: &Scan, budget: &mut Budget) -> Result<(), Failure> {
+    let check = || guard(depot, tx, budget);
+    let bytes = scan.seal.encode()?;
+    check()?;
+    let gc = depot.root.child(".gc", scan.gc.is_none())?;
+    require(scan.gc.is_none_or(|id| id == gc.id()))?;
+    for name in &scan.forget {
+        check()?;
         forget(depot, name, check)?;
     }
-    for mark in add {
-        budget.check()?;
-        depot.check()?;
-        gc.publish(&mark.hex, &serde_json::to_vec(&mark).map_err(|_| Unavailable)?, check)?;
+    for mark in &scan.add {
+        check()?;
+        let raw = serde_json::to_vec(mark).map_err(|_| Unavailable)?;
+        gc.publish(&mark.hex, &raw, check)?;
+        #[cfg(test)]
+        require(!FAIL_AFTER_MARK.replace(false))?;
+        check()?;
+        require(gc.open(&mark.hex)?.read(1024)? == raw)?;
     }
-    for item in delete {
-        budget.check()?;
-        let file = item.checked(depot)?;
-        depot.check()?;
-        budget.check()?;
-        file.remove(check)?;
-        forget(depot, &item.key.hex, check)?;
+    for (name, hash) in &scan.retained {
+        check()?;
+        require(Candidate::read(&gc, name, depot)?.1 == *hash)?;
     }
-    for (first, second, name, id) in items.scratch {
-        budget.check()?;
-        let dir = fs::shard(&depot.root, &first, &second, false)?;
-        let file = dir.scratch(&name)?;
-        require(file.id == id)?;
-        depot.check()?;
-        budget.check()?;
-        file.remove(check)?;
+    check()?;
+    require(read_seal(&gc, depot, scan.seal.at)? == scan.previous)?;
+    if let Some(id) = scan.complete {
+        let old = gc.open(COMPLETE)?;
+        require(old.id == id)?;
+        old.remove(check)?;
     }
-    tx.commit().map_err(|_| Unavailable)
+    check()?;
+    // No authority during this gap. A torn round can only lose observations.
+    gc.publish(COMPLETE, &bytes, check)?;
+    check()?;
+    require(read_seal(&gc, depot, scan.seal.at)?.as_ref() == Some(&scan.seal))
+}
+
+fn apply_one(depot: &Depot, db: &Connection, scan: &Scan, budget: &mut Budget) -> SweepOutcome {
+    let Some(target) = &scan.target else { return SweepOutcome::Complete };
+    let checked = (|| {
+        guard(depot, db, budget)?;
+        // Recheck against the same row/file limits, not half those limits.
+        budget.rows = 0;
+        budget.files = 0;
+        require(roots(depot, db, budget)? == scan.roots)?;
+        let gc = depot.root.child(".gc", false)?;
+        require(read_seal(&gc, depot, scan.seal.at)?.as_ref() == Some(&scan.seal))?;
+        budget.check()?;
+        match target {
+            Target::Object(item) => {
+                let (mark, hash) = Candidate::read(&gc, &item.key.hex, depot)?;
+                require(scan.previous.as_ref().is_some_and(|s| mark.certified(item, &hash, s)))?;
+                require(scan.seal.contains(&hash) && scan.seal.at - mark.since >= GRACE)?;
+                budget.check()?;
+                item.checked(depot)
+            }
+            Target::Scratch(a, b, name, id) => {
+                let file = fs::shard(&depot.root, a, b, false)?.scratch(name)?;
+                require(file.id == *id)?;
+                Ok(file)
+            }
+        }
+    })();
+    let Ok(file) = checked else { return SweepOutcome::Deferred };
+    let attempted = std::cell::Cell::new(false);
+    if file.remove(|| {
+        guard(depot, db, budget)?;
+        attempted.set(true);
+        Ok(())
+    }).is_ok() {
+        SweepOutcome::Removed
+    } else if attempted.get() {
+        SweepOutcome::RemovalUnknown
+    } else {
+        SweepOutcome::Deferred
+    }
+}
+
+fn sweep(depot: &Depot, db: &Connection, now: i64) -> Result<SweepOutcome, Failure> {
+    require(depot.root.supports_sweep())?;
+    let mut budget = Budget {
+        deadline: Instant::now() + Duration::from_secs(2), rows: 0, files: 0,
+        wall: std::time::SystemTime::now(),
+    };
+    let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate).map_err(|_| Unavailable)?;
+    let scan = plan(depot, &tx, now, &mut budget)?;
+    if scan.gc.is_none() && scan.seal.marks.is_empty() && scan.target.is_none() {
+        tx.commit().map_err(|_| Unavailable)?;
+        return Ok(SweepOutcome::Complete);
+    }
+    seal(depot, &tx, &scan, &mut budget)?;
+    let outcome = apply_one(depot, &tx, &scan, &mut budget);
+    if tx.commit().is_err() {
+        return Ok(SweepOutcome::RemovalUnknown);
+    }
+    Ok(outcome)
 }

@@ -30,7 +30,10 @@ fn publish(depot: &Depot, img: ImageData) -> Key {
 
 pub(crate) fn cold(dir: &Path, time: i64) -> Arc<Depot> {
     let db = Connection::open(dir.join("ref.db")).unwrap();
-    gc::open_at(dir, &db, true, time).unwrap()
+    match gc::open_at(dir, &db, true, time).unwrap() {
+        Opened::Shared { depot: Some(depot), .. } => depot,
+        _ => panic!("cold depot unavailable"),
+    }
 }
 
 fn writable(path: &Path) {
@@ -483,5 +486,68 @@ fn replaced_lease_cannot_split_a_live_store() {
     other.close().unwrap();
     drop(depot);
     store.close().unwrap();
+    disk::remove_dir_all(dir).unwrap();
+}
+
+
+fn two_orphans() -> (PathBuf, [PathBuf; 2]) {
+    let (dir, store) = fixture();
+    let depot = store.attachments().unwrap();
+    let paths = [picture(), input(&sample(ImageFormat::Gif))].map(|img| {
+        publish(&depot, img).path(&depot.root.path)
+    });
+    store.close().unwrap();
+    (dir, paths)
+}
+
+#[test]
+fn partial_round_has_no_authority() {
+    let (dir, paths) = two_orphans();
+    let week = 604_800_000;
+    gc::FAIL_AFTER_MARK.set(true);
+    drop(cold(&dir, 1));
+    assert!(!dir.join("attachments/.gc/complete").exists());
+    assert_eq!(dir.join("attachments/.gc").read_dir().unwrap().count(), 1);
+    drop(cold(&dir, 1 + week));
+    drop(cold(&dir, week * 2));
+    assert!(paths.iter().all(|p| p.exists()));
+    drop(cold(&dir, week * 2 + 1));
+    assert_eq!(paths.iter().filter(|p| p.exists()).count(), 1);
+    disk::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn late_second_object_never_partially_deletes() {
+    let (dir, paths) = two_orphans();
+    drop(cold(&dir, 1));
+    let complete = dir.join("attachments/.gc/complete");
+    let before = disk::read(&complete).unwrap();
+    gc::EXPIRE_AT_HASH.set(2);
+    drop(cold(&dir, 604_800_001));
+    assert_eq!(gc::EXPIRE_AT_HASH.get(), 0);
+    assert!(disk::read(complete).unwrap() == before);
+    assert!(paths.iter().all(|p| p.exists()));
+    disk::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn one_delete_rotates_fairly() {
+    let (dir, paths) = two_orphans();
+    drop(cold(&dir, 1));
+    for i in 0..4 {
+        let parent = paths[0].parent().unwrap();
+        let scratch = parent.join(format!(".tmp-{i:032x}"));
+        let root = fs::data_dir(&dir).unwrap();
+        let shard = fs::shard(&fs::open_root(&root, false).unwrap(),
+            parent.parent().unwrap().file_name().unwrap().to_str().unwrap(),
+            parent.file_name().unwrap().to_str().unwrap(), false).unwrap();
+        shard.publish(scratch.file_name().unwrap().to_str().unwrap(), b"tmp", || Ok(())).unwrap();
+        drop((root, shard));
+        let count = || parent.read_dir().unwrap().count() + paths.iter().skip(1).filter(|p| p.exists()).count();
+        let before = count();
+        drop(cold(&dir, 604_800_001 + i));
+        assert_eq!(count() + 1, before);
+    }
+    assert!(paths.iter().all(|p| !p.exists()));
     disk::remove_dir_all(dir).unwrap();
 }

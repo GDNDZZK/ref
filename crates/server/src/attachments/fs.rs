@@ -111,6 +111,31 @@ pub(super) fn shard(root: &Arc<Dir>, first: &str, second: &str, create: bool) ->
 }
 
 impl Dir {
+    // Cleanup requires local directory locking and durable namespace updates.
+    pub(super) fn supports_sweep(&self) -> bool {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            use std::os::fd::AsRawFd;
+            let mut fs = std::mem::MaybeUninit::<libc::statfs>::uninit();
+            // SAFETY: read only after fstatfs initializes the entire result.
+            if unsafe { libc::fstatfs(self.file.as_raw_fd(), fs.as_mut_ptr()) } != 0 {
+                return false;
+            }
+            let fs = unsafe { fs.assume_init() };
+            #[cfg(target_os = "linux")]
+            {
+                matches!(fs.f_type, libc::EXT4_SUPER_MAGIC | libc::XFS_SUPER_MAGIC
+                    | libc::BTRFS_SUPER_MAGIC | libc::TMPFS_MAGIC)
+            }
+            #[cfg(target_os = "macos")]
+            {
+                fs.f_flags & libc::MNT_LOCAL != 0
+            }
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        false
+    }
+
     pub(super) fn id(&self) -> Id {
         self.id
     }
@@ -125,7 +150,10 @@ impl Dir {
         } else {
             self.file.try_lock_shared()
         };
-        locked.map_err(|_| Unavailable)
+        locked.map_err(|e| match e {
+            TryLockError::WouldBlock => Busy,
+            TryLockError::Error(_) => Unavailable,
+        })
     }
 
     pub(super) fn parent(&self) -> &Arc<Self> {
@@ -163,11 +191,12 @@ impl Dir {
         let file = match platform::directory(Some(self), &path) {
             Err(e) if create && e.kind() == io::ErrorKind::NotFound => {
                 match platform::mkdir(self, name) {
-                    Ok(()) => self.sync()?,
-                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                    Ok(created) => created,
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                        platform::directory(Some(self), &path).map_err(lookup)?
+                    }
                     Err(e) => return Err(lookup(e)),
                 }
-                platform::directory(Some(self), &path).map_err(lookup)?
             }
             other => other.map_err(lookup)?,
         };
@@ -180,6 +209,9 @@ impl Dir {
             #[cfg(windows)]
             ancestors: Vec::new(),
         });
+        if create {
+            self.sync()?;
+        }
         child.verify()?;
         Ok(child)
     }
@@ -278,6 +310,13 @@ impl Dir {
 }
 
 impl Entry {
+    pub(super) fn resync(&self) -> Result<()> {
+        self.verify()?;
+        self.file.sync_all().map_err(|_| Unavailable)?;
+        self.dir.sync()?;
+        self.verify()
+    }
+
     pub(super) fn verify(&self) -> Result<()> {
         self.dir.verify()?;
         require(platform::inspect(&self.file, self.kind)? == self.id)?;
@@ -311,7 +350,7 @@ impl Entry {
 pub(super) fn lock(data: &Arc<Dir>, name: &str, exclusive: bool) -> Result<Entry> {
     require(matches!(name, LEASE | WRITER))?;
     let entry = match data.entry(name, Kind::Private, false) {
-        Err(Missing) => match data.entry(name, Kind::Private, true) {
+        Err(Missing) if exclusive || name != LEASE => match data.entry(name, Kind::Private, true) {
             Ok(created) => {
                 created.file.sync_all().map_err(|_| Unavailable)?;
                 data.sync()?;
@@ -438,13 +477,13 @@ mod platform {
         open_at(fd, name.as_bytes(), libc::O_DIRECTORY | libc::O_RDONLY)
     }
 
-    pub(super) fn mkdir(dir: &Dir, name: &str) -> io::Result<()> {
+    pub(super) fn mkdir(dir: &Dir, name: &str) -> io::Result<File> {
         let name = CString::new(name)?;
         // SAFETY: name is a single C string relative to a pinned directory.
         if unsafe { libc::mkdirat(dir.file.as_raw_fd(), name.as_ptr(), 0o700) } != 0 {
             return Err(io::Error::last_os_error());
         }
-        Ok(())
+        open_at(dir.file.as_raw_fd(), name.as_bytes(), libc::O_DIRECTORY | libc::O_RDONLY)
     }
 
     pub(super) fn file(dir: &Dir, name: &str, create: bool) -> io::Result<File> {
@@ -509,7 +548,7 @@ mod platform {
     use windows_sys::Wdk::Storage::FileSystem as nt;
     use windows_sys::Win32::Foundation::*;
     use windows_sys::Win32::Security::Authorization::{
-        ConvertStringSecurityDescriptorToSecurityDescriptorA, GetSecurityInfo, SDDL_REVISION_1,
+        ConvertStringSecurityDescriptorToSecurityDescriptorA, ConvertStringSidToSidA, GetSecurityInfo, SDDL_REVISION_1,
         SE_FILE_OBJECT,
     };
     use windows_sys::Win32::Security::*;
@@ -561,9 +600,13 @@ mod platform {
         };
         require(code == 0)?;
         let _descriptor = Descriptor(descriptor);
+        let installer = c"S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
+        let mut service = null_mut();
+        require(unsafe { ConvertStringSidToSidA(installer.as_ptr().cast(), &mut service) != 0 })?;
+        let service = Descriptor(service);
         let trusted = |sid: PSID| unsafe {
             !sid.is_null() && IsValidSid(sid) != 0 && (IsWellKnownSid(sid, WinLocalSystemSid) != 0
-                || IsWellKnownSid(sid, WinBuiltinAdministratorsSid) != 0)
+                || IsWellKnownSid(sid, WinBuiltinAdministratorsSid) != 0 || EqualSid(sid, service.0) != 0)
         };
         require(trusted(owner))?;
         // Public traverse/read/create on a system parent does not authorize
@@ -618,8 +661,28 @@ mod platform {
         require(case.Flags == 0)
     }
 
+    fn streams(file: &File, directory: bool) -> Result<()> {
+        let mut buf = [0u64; 8];
+        // SAFETY: aligned output for the stream header and unnamed data stream.
+        let ok = unsafe { GetFileInformationByHandleEx(file.as_raw_handle(), FileStreamInfo,
+            buf.as_mut_ptr().cast(), size_of_val(&buf) as u32) };
+        if ok == 0 {
+            let code = io::Error::last_os_error().raw_os_error();
+            return require(directory && code == Some(ERROR_HANDLE_EOF as i32));
+        }
+        const MAIN: &str = "::$DATA";
+        let info = unsafe { &*buf.as_ptr().cast::<FILE_STREAM_INFO>() };
+        require(!directory && info.NextEntryOffset == 0 && info.StreamNameLength as usize == MAIN.len() * 2)?;
+        let name = unsafe {
+            let ptr = buf.as_ptr().byte_add(offset_of!(FILE_STREAM_INFO, StreamName));
+            std::slice::from_raw_parts(ptr.cast::<u16>(), MAIN.len())
+        };
+        require(name.iter().copied().eq(MAIN.encode_utf16()))
+    }
+
     pub(super) fn inspect(file: &File, kind: Kind) -> Result<Id> {
         crate::update::check_private(file).map_err(|_| Damaged)?;
+        streams(file, matches!(kind, Kind::Directory | Kind::Data))?;
         if matches!(kind, Kind::Directory | Kind::Data) {
             check_dir(file)?;
         } else {
@@ -686,7 +749,11 @@ mod platform {
         kind: u32, security: *mut c_void) -> io::Result<File> {
         let text = name.to_str().ok_or(io::ErrorKind::InvalidInput)?;
         let mut wide: Vec<_> = name.encode_wide().collect();
-        if wide.is_empty() || wide.len() > 255 || text.ends_with(['.', ' '])
+        let stem = text.split('.').next().unwrap_or_default().trim_end().to_ascii_uppercase();
+        let reserved = matches!(stem.as_str(), "NUL" | "AUX" | "CON" | "PRN" | "CONIN$" | "CONOUT$")
+            || stem.strip_prefix("COM").or_else(|| stem.strip_prefix("LPT"))
+                .is_some_and(|v| v.chars().count() == 1 && "0123456789¹²³".contains(v));
+        if reserved || wide.is_empty() || wide.len() > 255 || text.ends_with(['.', ' '])
             || text.contains(['\\', '/', ':', '\0'])
         {
             return Err(io::ErrorKind::InvalidInput.into());
@@ -729,7 +796,7 @@ mod platform {
         relative(&parent.file, name, DIR_ACCESS, RW, nt::FILE_OPEN, nt::FILE_DIRECTORY_FILE, null_mut())
     }
 
-    pub(super) fn mkdir(dir: &Dir, name: &str) -> io::Result<()> {
+    pub(super) fn mkdir(dir: &Dir, name: &str) -> io::Result<File> {
         let descriptor = private()?;
         let created = relative(&dir.file, OsStr::new(name), DIR_ACCESS, RW, nt::FILE_CREATE,
             nt::FILE_DIRECTORY_FILE, descriptor.0)?;
@@ -738,7 +805,7 @@ mod platform {
         if check(&created)? != check(&reopened)? {
             return Err(io::ErrorKind::InvalidData.into());
         }
-        Ok(())
+        Ok(reopened)
     }
 
     pub(super) fn file(dir: &Dir, name: &str, create: bool) -> io::Result<File> {
@@ -811,7 +878,7 @@ mod platform {
     }
 
     pub(super) fn remove(entry: &Entry, check: impl Fn() -> Result<()>) -> Result<()> {
-        let held = relative(&entry.dir.file, OsStr::new(&entry.name), GENERIC_READ | DELETE | SYNCHRONIZE,
+        let held = relative(&entry.dir.file, OsStr::new(&entry.name), GENERIC_READ | DELETE | SYNCHRONIZE | FILE_WRITE_ATTRIBUTES,
             ALL, nt::FILE_OPEN, nt::FILE_NON_DIRECTORY_FILE, null_mut()).map_err(lookup)?;
         require(inspect(&held, entry.kind)? == entry.id)?;
         check()?;
