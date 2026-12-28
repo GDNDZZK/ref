@@ -1,7 +1,7 @@
 //! Agent loop: prompt submission, LLM streaming with retry, tool batch execution
 //! (permission, delay, abort), must_report reminders, compaction hand-off.
 
-use crate::convert::{draft, parse_tool_input, partial_purpose};
+use crate::convert::{ChatDraft, ErrorScope, draft, parse_tool_input, partial_purpose};
 use crate::hub::Hub;
 use crate::session::{
     PendingDelay, PendingPerm, PermReply, REMINDER_PREFIX, RunHandle, Session, SessionState,
@@ -408,7 +408,7 @@ async fn run_task(
         }
     }
     if let Outcome::Failed(text) = &outcome {
-        tracing::warn!(session = %s.id, "turn failed: {text}");
+        tracing::warn!(session = %s.id, "turn failed");
         // Keep a visible record of the failure (an assistant message without parts is never
         // sent to the model).
         let (model, agent) = {
@@ -529,7 +529,9 @@ async fn run_loop(
         };
         let compactable = crate::compaction::compactable_upto(&s.lock().messages).is_some();
         let should_compact = prep.cfg.compaction.auto && auto > 0 && used >= auto && compactable;
-        if should_compact && let Err(e) = crate::compaction::compact(hub, s, &prep, cancel).await {
+        if should_compact
+            && let Err(e) = crate::compaction::compact(hub, s, &prep, cancel, ErrorScope::Plain).await
+        {
             if cancel.is_cancelled() {
                 return Outcome::Aborted;
             }
@@ -963,18 +965,56 @@ fn permits_read(api: ApiKind, body: &Value, expected: &Value) -> bool {
     }
 }
 
+/// Unknown extensions (including body overlays) may replace or augment message input.
+fn plain_options(model: &Model) -> bool {
+    model.options.iter().all(|(key, value)| match key.as_str() {
+        "temperature" | "topP" | "top_p" | "topK" | "top_k" | "max_tokens" | "max_output_tokens"
+        | "max_completion_tokens" | "seed" => value.is_number(),
+        "store" | "parallelToolCalls" | "parallel_tool_calls" | "disableParallelToolUse"
+        | "setCacheKey" | "strictJsonSchema" => value.is_boolean(),
+        "reasoningEffort" | "reasoning_effort" | "reasoningSummary" | "reasoning_summary"
+        | "effort" | "textVerbosity" | "serviceTier" | "service_tier" | "promptCacheKey"
+        | "prompt_cache_key" | "safetyIdentifier" => value.is_string(),
+        "thinking" => value.as_object().is_some_and(|fields| {
+            fields.iter().all(|(key, v)| match key.as_str() {
+                "type" | "display" => v.is_string(),
+                "budget_tokens" | "budgetTokens" => v.is_number(),
+                _ => false,
+            })
+        }),
+        _ => false,
+    })
+}
+
+pub(crate) fn snapshot_scope(st: &SessionState, model: &Model) -> ErrorScope {
+    if st.window_start_seq > 0 || !plain_options(model) {
+        ErrorScope::Protected
+    } else {
+        ErrorScope::Plain
+    }
+}
+
+fn request_scope(st: &SessionState, model: &Model, draft: &ChatDraft) -> ErrorScope {
+    snapshot_scope(st, model).join(draft.scope)
+}
+
 async fn build_request(
     hub: &Arc<Hub>,
     s: &Arc<Session>,
     prep: &Prep,
-) -> Result<ref_llm::Request, String> {
+) -> Result<(ref_llm::Request, ErrorScope), String> {
     let mut req = ref_llm::Request {
         system: prep.system.clone(),
         messages: vec![],
         tools: prep.tools.iter().map(|e| e.def.clone()).collect(),
         session_id: s.id.clone(),
     };
-    let draft = draft(&s.lock().messages, prep.model.images);
+    let (draft, scope) = {
+        let st = s.lock();
+        let draft = draft(&st.messages, prep.model.images);
+        let scope = request_scope(&st, &prep.model, &draft);
+        (draft, scope)
+    };
     let show_paths = !draft.slots.is_empty()
         && !hub.opts.is_mock
         && hub.opts.sandbox_cwd.is_none()
@@ -986,7 +1026,7 @@ async fn build_request(
         show_paths.then(|| prep.agent.clone()),
     )
     .await?;
-    Ok(req)
+    Ok((req, scope))
 }
 
 // ---------------------------------------------------------------------------
@@ -1037,6 +1077,25 @@ pub fn backoff(
     d.min(max)
 }
 
+pub(crate) fn log_reason(e: &LlmError) -> String {
+    if e.context_overflow {
+        "Model context limit exceeded".into()
+    } else if let Some(status) = e.status {
+        format!("HTTP {status}: model request failed")
+    } else {
+        "Model request failed".into()
+    }
+}
+
+/// Consume only after cancellation and image-limit learning. Classification and
+/// retry hints have already been extracted and must survive redaction.
+pub(crate) fn public_error(mut e: LlmError, scope: ErrorScope) -> LlmError {
+    if matches!(scope, ErrorScope::Protected) {
+        e.message = log_reason(&e);
+    }
+    e
+}
+
 /// Streams one assistant message, retrying failures. Returns the finished message id.
 async fn stream_with_retry(
     hub: &Arc<Hub>,
@@ -1049,13 +1108,15 @@ async fn stream_with_retry(
     let mut overflow_compacted = false;
     let max = retry_max_delay(&prep.cfg);
     let mut prep_owned: Option<Prep> = None;
+    let mut scope = ErrorScope::Plain;
     loop {
         let p = prep_owned.as_ref().unwrap_or(prep);
         let req = build_request(hub, s, p).await;
         if cancel.is_cancelled() {
             return Err(Outcome::Aborted);
         }
-        let req = req.map_err(Outcome::Failed)?;
+        let (req, source) = req.map_err(Outcome::Failed)?;
+        scope = scope.join(source);
         let req = crate::images::clamp_request(req, &p.provider, &p.model).await;
         let mut m = new_message(Role::Assistant, MessageSource::Human, vec![]);
         m.model = Some(p.model_ref.clone());
@@ -1076,39 +1137,41 @@ async fn stream_with_retry(
         let res = ref_llm::stream(&p.provider, &p.model, &req, cancel, &mut on_event).await;
         match res {
             Ok(resp) => {
-                finalize_message(hub, s, &msg_id, resp);
+                finalize_message(hub, s, &msg_id, resp, scope);
                 crate::ops::persist(hub, s);
                 return Ok(msg_id);
             }
-            Err(e) if e.cancelled || cancel.is_cancelled() => {
-                keep_aborted_partial(hub, s, &msg_id);
-                return Err(Outcome::Aborted);
-            }
-            Err(e) => {
+            Err(raw) => {
+                if raw.cancelled || cancel.is_cancelled() {
+                    keep_aborted_partial(hub, s, &msg_id);
+                    return Err(Outcome::Aborted);
+                }
                 remove_message(hub, s, &msg_id);
                 // The provider stated a stricter image limit: the next request is clamped to it.
-                if crate::images::learn(&p.provider, &p.model, &e.message) {
+                if crate::images::learn(&p.provider, &p.model, &raw.message) {
                     continue;
                 }
+                let e = public_error(raw, scope);
                 if e.context_overflow {
-                    let np = recover_from_overflow(hub, s, p, cancel, &mut overflow_compacted, &e)
-                        .await?;
+                    let np =
+                        recover_from_overflow(hub, s, p, cancel, &mut overflow_compacted, &e, scope)
+                            .await?;
                     prep_owned = Some(np);
                     continue;
                 }
                 if !e.retryable {
-                    return Err(Outcome::Failed(e.message.clone()));
+                    return Err(Outcome::Failed(e.message));
                 }
                 attempt += 1;
                 if let Some(limit) = hub.opts.retry_limit
                     && attempt >= limit
                 {
-                    return Err(Outcome::Failed(e.message.clone()));
+                    return Err(Outcome::Failed(e.message));
                 }
                 let jitter = rand::random_range(-JITTER_FRACTION..=JITTER_FRACTION);
                 let retry_after = effective_retry_after(&p.cfg, &e.retry_hints);
                 let delay = backoff(hub.opts.retry_base, attempt, max, retry_after, jitter);
-                tracing::warn!(session = %s.id, attempt, "LLM request failed ({}); retrying in {:?}", e.message, delay);
+                tracing::warn!(session = %s.id, attempt, reason = %log_reason(&e), ?delay, "retrying LLM request");
                 {
                     let mut st = s.lock();
                     let status = SessionStatus::Retrying {
@@ -1136,6 +1199,7 @@ async fn recover_from_overflow(
     cancel: &CancellationToken,
     overflow_compacted: &mut bool,
     e: &LlmError,
+    scope: ErrorScope,
 ) -> Result<Prep, Outcome> {
     if *overflow_compacted {
         return Err(Outcome::Failed(format!(
@@ -1144,7 +1208,7 @@ async fn recover_from_overflow(
         )));
     }
     *overflow_compacted = true;
-    if let Err(ce) = crate::compaction::compact(hub, s, p, cancel).await {
+    if let Err(ce) = crate::compaction::compact(hub, s, p, cancel, scope).await {
         if cancel.is_cancelled() {
             return Err(Outcome::Aborted);
         }
@@ -1205,7 +1269,13 @@ fn keep_aborted_partial(hub: &Arc<Hub>, s: &Arc<Session>, id: &str) {
     hub.emit_message(&s.id, m);
 }
 
-fn finalize_message(hub: &Arc<Hub>, s: &Arc<Session>, id: &str, resp: ref_llm::Response) {
+fn finalize_message(
+    hub: &Arc<Hub>,
+    s: &Arc<Session>,
+    id: &str,
+    resp: ref_llm::Response,
+    scope: ErrorScope,
+) {
     let mut st = s.lock();
     let Some(i) = st.find_message(id) else { return };
     let now = now_ms();
@@ -1264,6 +1334,9 @@ fn finalize_message(hub: &Arc<Hub>, s: &Arc<Session>, id: &str, resp: ref_llm::R
                 if !m.parts.iter().any(|p| matches!(p, Part::Tool { .. })) {
                     m.error = Some("The response hit the output token limit.".into());
                 }
+            }
+            other if other != "content_filter" && matches!(scope, ErrorScope::Protected) => {
+                m.error = Some("Response ended unexpectedly.".into());
             }
             other => m.error = Some(format!("Response ended: {other}")),
         }
@@ -2053,6 +2126,42 @@ mod tests {
     use serde_json::json;
     use std::sync::Arc;
     use std::time::Duration;
+
+    #[test]
+    fn public_diagnostics_preserve_classification_and_hints() {
+        use crate::convert::ErrorScope::{Plain, Protected};
+
+        let mut raw = ref_llm::classify_http_error(429, &Default::default(), "private");
+        raw.retry_hints = RetryHints {
+            header: Some(Duration::from_secs(1)),
+            body_field: Some(Duration::from_secs(2)),
+            text: Some(Duration::from_secs(3)),
+        };
+        raw.retry_after = raw.retry_hints.preferred();
+        assert!(super::public_error(raw.clone(), Plain).message == raw.message);
+        for scope in [Plain.join(Protected), Protected.join(Plain)] {
+            let e = super::public_error(raw.clone(), scope);
+            assert!(e.message == "HTTP 429: model request failed");
+            assert!(e.retryable && !e.context_overflow && !e.cancelled);
+            assert!(e.status == raw.status && e.retry_after == raw.retry_after);
+            assert!(e.retry_hints == raw.retry_hints);
+        }
+        let overflow = ref_llm::classify_http_error(413, &Default::default(), "private");
+        let e = super::public_error(overflow, Protected);
+        assert!(e.context_overflow && !e.retryable && e.message == "Model context limit exceeded");
+    }
+
+    #[test]
+    fn opaque_inputs_cannot_prove_plain_text() {
+        let mut model = wire_prep(ref_llm::ApiKind::OpenAIChat).model;
+        model.options.insert("temperature".into(), json!(0.3));
+        assert!(super::plain_options(&model));
+        for key in ["input", "messages", "body", "extraBody", "previous_response_id"] {
+            model.options.insert(key.into(), json!({}));
+            assert!(!super::plain_options(&model));
+            model.options.remove(key);
+        }
+    }
 
     fn wire_prep(api: ref_llm::ApiKind) -> super::Prep {
         let cfg = Arc::new(Config::default());

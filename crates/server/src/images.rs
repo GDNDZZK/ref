@@ -121,7 +121,7 @@ pub(crate) fn learn(provider: &Provider, model: &Model, error: &str) -> bool {
         return false;
     }
     let new = known.min(stated);
-    tracing::info!(provider = %provider.id, ?new, "provider stated a stricter image limit; retrying with smaller images");
+    tracing::info!("provider stated a stricter image limit; retrying with smaller images");
     map.insert(provider.id.clone(), new);
     true
 }
@@ -167,6 +167,7 @@ pub(crate) async fn prepare_attachments(
     let ChatDraft {
         mut messages,
         slots,
+        scope: _,
     } = draft;
     if slots.is_empty() {
         return Ok(messages);

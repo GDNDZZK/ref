@@ -27,10 +27,44 @@ pub(crate) fn effective_start(messages: &[Message]) -> usize {
         .unwrap_or(0)
 }
 
+/// Whether provider diagnostics can be shown verbatim. Independent of vision support.
+#[derive(Clone, Copy)]
+pub(crate) enum ErrorScope {
+    Plain,
+    Protected,
+}
+
+impl ErrorScope {
+    pub(crate) fn join(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Plain, Self::Plain) => Self::Plain,
+            _ => Self::Protected,
+        }
+    }
+
+    pub(crate) fn message(m: &Message) -> Self {
+        // Includes a summary at index zero: effective_start cannot distinguish that
+        // from a complete, uncompacted history.
+        let summary = m.role == Role::User && m.source == MessageSource::Compaction;
+        let goal_images = m.goal_context.as_ref().is_some_and(|g| !g.images.is_empty());
+        let images = m.parts.iter().any(|part| match part {
+            Part::Image { .. } => true,
+            Part::Tool { images, .. } => !images.is_empty(),
+            _ => false,
+        });
+        if summary || goal_images || images {
+            Self::Protected
+        } else {
+            Self::Plain
+        }
+    }
+}
+
 /// A request copy, not ready to send until `images::prepare_attachments` fills its slots.
 pub(crate) struct ChatDraft {
     pub(crate) messages: Vec<ChatMessage>,
     pub(crate) slots: Vec<ImageSlot>,
+    pub(crate) scope: ErrorScope,
 }
 
 /// Indices in the *output*, including any goal prefix and earlier tool results. The
@@ -52,7 +86,11 @@ pub(crate) fn draft(messages: &[Message], images: bool) -> ChatDraft {
     let mut slots = Vec::new();
     let messages = &messages[effective_start(messages)..];
     let mut out = Vec::with_capacity(messages.len() * 2);
+    let mut scope = ErrorScope::Plain;
     for m in messages {
+        if matches!(scope, ErrorScope::Plain) {
+            scope = ErrorScope::message(m);
+        }
         match m.role {
             Role::User => {
                 let mut content = Vec::new();
@@ -83,6 +121,7 @@ pub(crate) fn draft(messages: &[Message], images: bool) -> ChatDraft {
     ChatDraft {
         messages: out,
         slots,
+        scope,
     }
 }
 
@@ -262,6 +301,56 @@ pub(crate) fn partial_purpose(raw: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn diagnostics_follow_sources_not_slots() {
+        use crate::session::{new_message, user_message};
+        use ref_proto::{GoalInjection, ImageData};
+
+        let plain = user_message(MessageSource::Human, "file:test".into(), vec![]);
+        let mut goal = plain.clone();
+        let image = ImageData::new("image/png", "YQ==");
+        goal.goal_context = Some(GoalInjection {
+            text: "goal".into(),
+            images: vec![image.clone()],
+        });
+        let tool = Part::Tool {
+            call_id: "test".into(),
+            name: "read".into(),
+            purpose: String::new(),
+            input: Value::Null,
+            raw_input: String::new(),
+            state: ToolState::Done,
+            output: None,
+            meta: None,
+            images: vec![image.clone()],
+            time: 0,
+            time_end: None,
+            run_at: None,
+            provider_data: None,
+        };
+        let summary = user_message(MessageSource::Compaction, "summary".into(), vec![]);
+        let source = draft(std::slice::from_ref(&plain), false).scope;
+        assert!(matches!(source, ErrorScope::Plain));
+        for history in [
+            vec![summary.clone()],
+            vec![plain, summary],
+            vec![goal],
+            vec![new_message(Role::Assistant, MessageSource::Human, vec![tool])],
+            vec![user_message(MessageSource::Human, String::new(), vec![image])],
+            vec![user_message(
+                MessageSource::Human,
+                String::new(),
+                vec![ImageData::default()],
+            )],
+        ] {
+            for vision in [false, true] {
+                let draft = draft(&history, vision);
+                assert!(draft.slots.is_empty());
+                assert!(matches!(draft.scope, ErrorScope::Protected));
+            }
+        }
+    }
 
     #[test]
     fn slot_indices_follow_chat_not_transcript_or_labels() {
