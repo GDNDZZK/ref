@@ -284,11 +284,20 @@ impl ImageStore {
         mid: Option<&str>,
         part: Option<usize>,
     ) {
-        let matches = |key: &Key| {
-            sid.is_none_or(|s| key.sid == s)
-                && mid.is_none_or(|m| key.mid == m)
-                && part.is_none_or(|p| key.part == Some(p))
-        };
+        self.invalidate_if(scope, |s, m, p| {
+            sid.is_none_or(|id| id == s)
+                && mid.is_none_or(|id| id == m)
+                && part.is_none_or(|i| Some(i) == p)
+        });
+    }
+
+    /// The predicate only looks up already projected ids; never parse under this lock.
+    pub(crate) fn invalidate_if(
+        &self,
+        scope: &Scope,
+        predicate: impl Fn(&str, &str, Option<usize>) -> bool,
+    ) {
+        let matches = |key: &Key| predicate(&key.sid, &key.mid, key.part);
         if let Some(tunnel) = self.tunnels.lock().unwrap().get_mut(&scope.0) {
             tunnel.entries.retain(|key, _| !matches(key));
             tunnel.objects.retain(|_, key| !matches(key));
@@ -393,18 +402,28 @@ impl ImageStore {
         true
     }
 
-    /// Called only on a permit-limited blocking worker. No decoding, hashing of
-    /// image data, or async I/O while holding the registry lock.
+    #[cfg(test)]
     pub(crate) fn prepare(
         &self,
         request: &PendingImage,
         image: ref_proto::ImageData,
     ) -> Result<Link, ImageError> {
+        self.prepare_data(request, &image.mime, &image.data)
+    }
+
+    /// Called only on a permit-limited blocking worker. No decoding, hashing of
+    /// image data, or async I/O while holding the registry lock.
+    pub(crate) fn prepare_data(
+        &self,
+        request: &PendingImage,
+        expected_mime: &str,
+        encoded: &str,
+    ) -> Result<Link, ImageError> {
         let generation = &request.generation;
         if request.scope.0 != generation.scope.0 || request.deadline <= Instant::now() {
             return Err(ImageError::Unbound);
         }
-        let size = decoded_size(&image.data, request.markdown)?;
+        let size = decoded_size(encoded, request.markdown)?;
         self.prune(Instant::now());
         let local = {
             let tunnels = self.tunnels.lock().unwrap();
@@ -420,9 +439,8 @@ impl ImageStore {
         let global = self.budget.reserve(size)?;
         let mut data = vec![0; size];
         let written = STANDARD
-            .decode_slice(&image.data, &mut data)
+            .decode_slice(encoded, &mut data)
             .map_err(|_| ImageError::Invalid)?;
-        drop(image.data);
         let mime = match image::guess_format(&data) {
             Ok(ImageFormat::Png) => "image/png",
             Ok(ImageFormat::Jpeg) => "image/jpeg",
@@ -430,7 +448,7 @@ impl ImageStore {
             Ok(ImageFormat::WebP) => "image/webp",
             _ => return Err(ImageError::Invalid),
         };
-        if mime != image.mime || written != size {
+        if mime != expected_mime || written != size {
             return Err(ImageError::Invalid);
         }
         let digest: [u8; 32] = Sha256::digest(&data).into();
@@ -741,6 +759,42 @@ mod tests {
 
     fn png() -> ImageData {
         ImageData::new("image/png", STANDARD.encode(PNG))
+    }
+
+    #[test]
+    fn decoded_reservation_rolls_back() {
+        let store = ImageStore {
+            budget: Budget::new(1, PNG.len()),
+            ..ImageStore::new()
+        };
+        let scope = store.open(ORIGIN.into(), false);
+        let req = request(&store, &scope, 0);
+        let full = slot(&store.budget.bytes, PNG.len()).unwrap();
+        assert!(matches!(store.prepare(&req, png()), Err(ImageError::Busy)));
+        drop(full);
+        for data in ["iVBORw0KGgp=", "AAAAAAAAAAA="] {
+            assert!(matches!(
+                store.prepare_data(&req, "image/png", data),
+                Err(ImageError::Invalid)
+            ));
+            assert_eq!(store.budget.objects.available_permits(), 1);
+            assert_eq!(store.budget.bytes.available_permits(), PNG.len());
+            let tunnels = store.tunnels.lock().unwrap();
+            let local = &tunnels[&scope.0].budget;
+            assert_eq!(local.objects.available_permits(), 128);
+            assert_eq!(local.bytes.available_permits(), 96 * MIB);
+        }
+        let mut encoded = "A".repeat((20 * MIB).div_ceil(3) * 4 - 1);
+        encoded.push('=');
+        assert_eq!(decoded_size(&encoded, true).unwrap(), 20 * MIB);
+        encoded.pop();
+        encoded.push('A');
+        assert!(matches!(decoded_size(&encoded, true), Err(ImageError::Limit)));
+        drop(encoded);
+        let mut encoded = "A".repeat(64 * MIB);
+        assert_eq!(decoded_size(&encoded, false).unwrap(), 48 * MIB);
+        encoded.push_str("AA==");
+        assert!(matches!(decoded_size(&encoded, false), Err(ImageError::Limit)));
     }
 
     #[test]

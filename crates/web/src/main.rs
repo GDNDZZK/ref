@@ -34,7 +34,7 @@ use crate::guard::HostPolicy;
 use crate::image_get::ImageStore;
 use crate::key::Key;
 use crate::routes::{AppState, ClientAddr};
-use crate::tunnel::{HANDSHAKE_TIMEOUT, Heartbeat, MAX_HANDSHAKES};
+use crate::tunnel::{HANDSHAKE_TIMEOUT, Heartbeat, MAX_ACTIVE, MAX_HANDSHAKES};
 use crate::upstream::Upstream;
 
 const DEFAULT_HOST: &str = "127.0.0.1";
@@ -288,6 +288,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
         key,
         observer_key,
         handshakes: Arc::new(Semaphore::new(MAX_HANDSHAKES)),
+        active: Arc::new(Semaphore::new(MAX_ACTIVE)),
         handshake_timeout: HANDSHAKE_TIMEOUT,
         hosts: hosts.clone(),
         images: Arc::new(ImageStore::new()),

@@ -22,7 +22,7 @@ use tokio_rustls::TlsConnector;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
-use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+use tokio_tungstenite::tungstenite::protocol::{CloseFrame, WebSocketConfig};
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 
 /// The page's half of the channel is the code ref-web uses, from the same file.
@@ -378,6 +378,15 @@ impl Web {
         origin: Option<String>,
         host: Option<&str>,
     ) -> Result<Ws, tokio_tungstenite::tungstenite::Error> {
+        self.try_ws_with_config(origin, host, None).await
+    }
+
+    pub async fn try_ws_with_config(
+        &self,
+        origin: Option<String>,
+        host: Option<&str>,
+        config: Option<WebSocketConfig>,
+    ) -> Result<Ws, tokio_tungstenite::tungstenite::Error> {
         let scheme = if self.tls { "wss" } else { "ws" };
         let mut request = format!("{scheme}://{LOOPBACK}:{}/ws", self.port)
             .into_client_request()
@@ -399,7 +408,7 @@ impl Web {
         } else {
             TestStream::Plain(tcp)
         };
-        tokio_tungstenite::client_async(request, stream)
+        tokio_tungstenite::client_async_with_config(request, stream, config)
             .await
             .map(|(ws, _)| ws)
     }

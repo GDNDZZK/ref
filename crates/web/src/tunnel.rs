@@ -4,8 +4,8 @@
 
 mod image_bridge;
 
-pub(crate) use image_bridge::PendingImage;
-use image_bridge::{Direction, ImageBridge};
+pub(crate) use image_bridge::{CappedStr, PendingImage};
+use image_bridge::{Direction, Dispatch, ImageBridge, InspectError, inspect};
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -18,10 +18,11 @@ use axum::response::Response;
 use futures_util::{SinkExt as _, StreamExt as _};
 use ref_client::Ws;
 use serde::{Deserialize, Serialize};
-use tokio::sync::OwnedSemaphorePermit;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::{Instant, MissedTickBehavior};
 use tokio_tungstenite::tungstenite::Error as WsError;
 use tokio_tungstenite::tungstenite::Message as UpMessage;
+use tokio_tungstenite::tungstenite::error::CapacityError;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::protocol::{CloseFrame as UpCloseFrame, WebSocketConfig};
 
@@ -29,7 +30,7 @@ use crate::channel::{self, BadFrame, Kind, NONCE_LEN, Opener, Sealer};
 use crate::guard::{origin_matches_host, text_response};
 use crate::routes::AppState;
 use crate::token;
-use crate::upstream::UpstreamRequest;
+use crate::upstream::{MAX_UPSTREAM_MESSAGE, UpstreamRequest};
 use crate::ws::{self, BrowserSocket};
 /// Same limit as ref-server applies to client messages (prompts carry pasted images).
 const MAX_BROWSER_MESSAGE: usize = 64 << 20;
@@ -44,6 +45,8 @@ const SHUTDOWN_REASON: &str = "ref-web is shutting down";
 const CLOSE_BAD_MESSAGE: u16 = 4400;
 const CLOSE_KEY_REJECTED: u16 = 4401;
 const CLOSE_HANDSHAKE_TIMEOUT: u16 = 4408;
+const CLOSE_UPSTREAM_LIMIT: u16 = 4413;
+const CLOSE_BUSY: u16 = 4429;
 /// Close reasons are fixed texts: details go to the log, not to a browser that may not know
 /// the key.
 const REASON_BACKEND_UNAVAILABLE: &str = "backend unavailable";
@@ -53,6 +56,13 @@ const REASON_BAD_FRAME: &str = "bad frame";
 const REASON_HANDSHAKE_TIMEOUT: &str = "handshake timed out";
 /// Unauthenticated tunnels at once; more are refused with 503.
 pub const MAX_HANDSHAKES: usize = 16;
+pub const MAX_ACTIVE: usize = 16;
+pub(crate) const FAST_BYTES: usize = 64 << 10;
+pub(crate) const STAGE_TIMEOUT: Duration = Duration::from_secs(10);
+static SLOW_WORK: Semaphore = Semaphore::const_new(2);
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
+const CONTROL_TIMEOUT: Duration = Duration::from_secs(60);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(90);
 /// The handshake messages are tiny.
 const MAX_HANDSHAKE_MESSAGE: usize = 1024;
 /// Pause before a rejected key is answered: limits guessing on one connection.
@@ -88,6 +98,7 @@ fn pre_auth_config() -> WebSocketConfig {
 
 fn post_auth_config() -> WebSocketConfig {
     WebSocketConfig::default()
+        .max_write_buffer_size(MAX_UPSTREAM_MESSAGE + 4096)
         .max_message_size(Some(MAX_BROWSER_MESSAGE))
         .max_frame_size(Some(MAX_BROWSER_MESSAGE))
 }
@@ -245,7 +256,7 @@ async fn await_upstream_request(
                     tracing::debug!("browser went silent before connect_upstream, dropping it");
                     return ControlOutcome::BrowserClosed;
                 }
-                if !send_to_browser(browser, UpMessage::Ping(Bytes::new()), heartbeat).await {
+                if !send_to_browser(browser, UpMessage::Ping(Bytes::new()), state).await {
                     return ControlOutcome::BrowserClosed;
                 }
             }
@@ -279,11 +290,9 @@ async fn tunnel(
     handshake_slot: OwnedSemaphorePermit,
     origin: String,
 ) {
-    let Some((mut sealer, mut opener, readonly)) = authenticate(&state, &mut browser).await else {
+    let Some((mut sealer, opener, readonly)) = authenticate(&state, &mut browser).await else {
         return;
     };
-    drop(handshake_slot);
-    browser.set_config(|config| *config = post_auth_config());
 
     let client_cwd = if readonly {
         String::new()
@@ -292,7 +301,7 @@ async fn tunnel(
     };
     let info = Info {
         version: ref_proto::APP_VERSION,
-        cwd: client_cwd.clone(),
+        cwd: client_cwd,
         mock: state.upstream.is_mock(),
         cli_server: state.upstream.is_cli_server(),
         channel_control: true,
@@ -301,11 +310,33 @@ async fn tunnel(
     };
     let info = serde_json::to_vec(&info).expect("plain data serialises");
     let frame_zero = UpMessage::Binary(sealer.seal(Kind::Text, &info).into());
-    if !send_to_browser(&mut browser, frame_zero, state.heartbeat).await {
+    if !send_to_browser(&mut browser, frame_zero, &state).await {
         return;
     }
+    let Ok(active) = state.active.clone().try_acquire_owned() else {
+        close_browser(&mut browser, CLOSE_BUSY, "bridge busy").await;
+        return;
+    };
+    drop(handshake_slot);
+    admitted(state, browser, origin, readonly, sealer, opener).await;
+    // The inner future (including both sockets) has already been dropped.
+    drop(active);
+}
 
-    let request = match await_upstream_request(&state, &mut browser, &mut opener).await {
+async fn admitted(
+    state: Arc<AppState>,
+    mut browser: BrowserSocket,
+    origin: String,
+    readonly: bool,
+    mut sealer: Sealer,
+    mut opener: Opener,
+) {
+    browser.set_config(|config| *config = post_auth_config());
+    let control = await_upstream_request(&state, &mut browser, &mut opener);
+    let Ok(control) = tokio::time::timeout(CONTROL_TIMEOUT, control).await else {
+        return;
+    };
+    let request = match control {
         ControlOutcome::Request(req) => Ok(req),
         ControlOutcome::InvalidTarget => Err("Expected a ws:// or wss:// URL and separate token."),
         ControlOutcome::BrowserClosed => return,
@@ -341,10 +372,13 @@ async fn tunnel(
         }
     };
     let upstream = tokio::select! {
-        r = connect_fut => r,
+        biased;
         _ = state.shutdown.cancelled() => {
             close_browser(&mut browser, CLOSE_GOING_AWAY, SHUTDOWN_REASON).await;
             return;
+        }
+        r = tokio::time::timeout(CONNECT_TIMEOUT, connect_fut) => {
+            r.unwrap_or(Err(REASON_BACKEND_UNAVAILABLE))
         }
     };
     let mut upstream = match upstream {
@@ -352,7 +386,9 @@ async fn tunnel(
         Err(error) => {
             tracing::warn!("backend connection failed: {error}");
             let err_frame = seal_control(&mut sealer, &ControlResponse::UpstreamError { error });
-            let _ = send_to_browser(&mut browser, err_frame, state.heartbeat).await;
+            if !send_to_browser(&mut browser, err_frame, &state).await {
+                return;
+            }
             close_browser(
                 &mut browser,
                 CLOSE_BACKEND_UNAVAILABLE,
@@ -364,9 +400,15 @@ async fn tunnel(
     };
     let ready = seal_control(
         &mut sealer,
-        &ControlResponse::UpstreamReady { cwd: client_cwd },
+        &ControlResponse::UpstreamReady {
+            cwd: if readonly {
+                String::new()
+            } else {
+                state.cwd.clone()
+            },
+        },
     );
-    if !send_to_browser(&mut browser, ready, state.heartbeat).await {
+    if !send_to_browser(&mut browser, ready, &state).await {
         close_upstream(&mut upstream).await;
         return;
     }
@@ -375,7 +417,7 @@ async fn tunnel(
         &state,
         &mut browser,
         &mut upstream,
-        &mut sealer,
+        sealer,
         &mut opener,
         &mut images,
     )
@@ -392,6 +434,9 @@ async fn finish(browser: &mut BrowserSocket, upstream: &mut Ws, ended: Ended) {
         Ended::BadFrame => {
             close_upstream(upstream).await;
             close_browser(browser, CLOSE_BAD_MESSAGE, REASON_BAD_FRAME).await;
+        }
+        Ended::UpstreamLimit => {
+            close_browser(browser, CLOSE_UPSTREAM_LIMIT, "upstream limit").await;
         }
         Ended::UpstreamClosed(close) => {
             let (code, reason) = close.unwrap_or((
@@ -488,7 +533,175 @@ enum Ended {
     BadFrame,
     /// The close code and reason the backend sent, if any.
     UpstreamClosed(Option<(u16, String)>),
+    UpstreamLimit,
     Shutdown,
+}
+
+impl From<InspectError> for Ended {
+    fn from(error: InspectError) -> Self {
+        match error {
+            InspectError::BadFrame => Self::BadFrame,
+            InspectError::Limit => Self::UpstreamLimit,
+        }
+    }
+}
+
+/// Liveness is independent of the browser and of individual RPC deadlines.
+/// A matching Pong may interleave with fragments; this is not a FIN deadline.
+pub(crate) struct Probe {
+    serial: u64,
+    last_data: Instant,
+    outstanding: Option<(u64, Instant)>,
+}
+
+impl Probe {
+    pub(crate) fn new(now: Instant) -> Self {
+        Self {
+            serial: 0,
+            last_data: now,
+            outstanding: None,
+        }
+    }
+
+    pub(crate) fn due(&self) -> Instant {
+        match self.outstanding {
+            None => self.last_data + Heartbeat::DEFAULT.ping_interval,
+            Some((_, sent)) => sent + Heartbeat::DEFAULT.pong_timeout,
+        }
+    }
+
+    pub(crate) fn tick(&mut self, now: Instant) -> Result<UpMessage, ()> {
+        if self.outstanding.is_some() {
+            return Err(());
+        }
+        self.serial = self.serial.wrapping_add(1);
+        self.outstanding = Some((self.serial, now));
+        Ok(UpMessage::Ping(self.serial.to_be_bytes().to_vec().into()))
+    }
+
+    pub(crate) fn received(&mut self, msg: &UpMessage, now: Instant) {
+        let matched = matches!(
+            (msg, self.outstanding),
+            (UpMessage::Pong(data), Some((serial, _))) if data.as_ref() == serial.to_be_bytes()
+        );
+        if matched || msg.is_text() || msg.is_binary() {
+            self.last_data = now;
+            self.outstanding = None;
+        }
+    }
+}
+
+/// Acquire before spawning, not inside the blocking pool. Cancellation cannot
+/// free a slot while the detached worker is still retaining a message.
+pub(crate) async fn slow<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, BadFrame> {
+    let permit = SLOW_WORK.acquire().await.map_err(|_| BadFrame)?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        work()
+    })
+    .await
+    .map_err(|_| BadFrame)
+}
+
+struct PumpHeart {
+    ticker: tokio::time::Interval,
+    last_heard: Instant,
+    deferred: Option<UpMessage>,
+}
+
+impl PumpHeart {
+    async fn ping(&self, browser: &mut BrowserSocket, state: &AppState) -> Result<(), Ended> {
+        if self.last_heard.elapsed() >= state.heartbeat.pong_timeout
+            || !send_to_browser(browser, UpMessage::Ping(Bytes::new()), state).await
+        {
+            return Err(Ended::BrowserClosed);
+        }
+        Ok(())
+    }
+}
+
+fn stage_deadline(images: &ImageBridge) -> Instant {
+    let end = Instant::now() + STAGE_TIMEOUT;
+    images
+        .nearest_deadline()
+        .map_or(end, |(t, _)| end.min(t.into()))
+}
+
+async fn await_stage<T>(
+    browser: &mut BrowserSocket,
+    state: &AppState,
+    wait: impl Future<Output = Result<T, BadFrame>>,
+    heart: &mut PumpHeart,
+    deadline: Instant,
+    observer_unconfirmed: bool,
+) -> Result<T, Ended> {
+    tokio::pin!(wait);
+    loop {
+        tokio::select! {
+            biased;
+            _ = state.shutdown.cancelled() => return Err(Ended::Shutdown),
+            _ = tokio::time::sleep_until(deadline) => return Err(Ended::UpstreamLimit),
+            result = &mut wait => return result.map_err(|_| Ended::BadFrame),
+            _ = heart.ticker.tick() => {
+                tokio::time::timeout_at(deadline, heart.ping(browser, state))
+                    .await.map_err(|_| Ended::BrowserClosed)??;
+            }
+            frame = browser.recv(), if heart.deferred.is_none() => {
+                heart.last_heard = Instant::now();
+                match frame {
+                    Some(Ok(UpMessage::Ping(_) | UpMessage::Pong(_))) => {}
+                    Some(Ok(UpMessage::Close(_))) | None | Some(Err(_)) => {
+                        return Err(Ended::BrowserClosed);
+                    }
+                    Some(Ok(_)) if observer_unconfirmed => return Err(Ended::BadFrame),
+                    Some(Ok(message)) => heart.deferred = Some(message),
+                }
+            }
+        }
+    }
+}
+
+async fn upstream_reply(
+    state: &AppState,
+    browser: &mut BrowserSocket,
+    images: &mut ImageBridge,
+    heart: &mut PumpHeart,
+    message: UpMessage,
+) -> Result<Option<UpMessage>, Ended> {
+    let dispatch = images.begin_response(message).map_err(|_| Ended::BadFrame)?;
+    match dispatch {
+        Dispatch::Done(reply) => Ok(reply),
+        Dispatch::Inspect {
+            message,
+            observer_hello,
+        } => {
+            let inspected = if message.len() > FAST_BYTES {
+                await_stage(
+                    browser,
+                    state,
+                    slow(move || inspect(message, observer_hello)),
+                    heart,
+                    stage_deadline(images),
+                    observer_hello,
+                )
+                .await??
+            } else {
+                inspect(message, observer_hello)?
+            };
+            Ok(images.apply(inspected)?)
+        }
+    }
+}
+
+async fn send_upstream(state: &AppState, upstream: &mut Ws, message: UpMessage) -> bool {
+    tokio::select! {
+        _ = state.shutdown.cancelled() => false,
+        res = tokio::time::timeout(state.heartbeat.pong_timeout, upstream.send(message)) => {
+            matches!(res, Ok(Ok(())))
+        }
+    }
 }
 
 /// Copies frames both ways until one side ends. Pings from either side are answered by
@@ -497,7 +710,7 @@ async fn pump(
     state: &AppState,
     browser: &mut BrowserSocket,
     upstream: &mut Ws,
-    sealer: &mut Sealer,
+    mut sealer: Sealer,
     opener: &mut Opener,
     images: &mut ImageBridge,
 ) -> Ended {
@@ -507,34 +720,76 @@ async fn pump(
         heartbeat.ping_interval,
     );
     ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    let mut last_heard = Instant::now();
+    let mut heart = PumpHeart {
+        ticker,
+        last_heard: Instant::now(),
+        deferred: None,
+    };
+    let mut probe = Probe::new(Instant::now());
     loop {
-        let reply = tokio::select! {
-            _ = state.shutdown.cancelled() => return Ended::Shutdown,
-            _ = ticker.tick() => {
-                if last_heard.elapsed() >= heartbeat.pong_timeout {
-                    tracing::debug!("browser went silent, dropping it");
-                    return Ended::BrowserClosed;
-                }
-                if !send_to_browser(browser, UpMessage::Ping(Bytes::new()), heartbeat).await {
-                    return Ended::BrowserClosed;
-                }
-                continue;
-            }
-            frame = browser.recv() => {
-                let message = match frame {
-                    Some(Ok(UpMessage::Close(_))) | None => return Ended::BrowserClosed,
-                    Some(Err(e)) => {
-                        tracing::debug!("browser read failed: {e}");
-                        return Ended::BrowserClosed;
+        // A deferred browser frame is next, before polling either peer or the jobs.
+        // The bounded ordinary-id table only survives a successful upstream
+        // write. Its final reply is complete data and resets any old probe.
+        let probing = !images.awaiting_rpc();
+        let direction = if let Some(message) = heart.deferred.take() {
+            Direction::Upstream(message)
+        } else {
+            tokio::select! {
+                _ = state.shutdown.cancelled() => return Ended::Shutdown,
+                _ = heart.ticker.tick() => {
+                    if let Err(ended) = heart.ping(browser, state).await {
+                        return ended;
                     }
-                    Some(Ok(message)) => message,
-                };
-                // Any frame shows the tab is alive; a large upload can queue its pong.
-                last_heard = Instant::now();
-                if matches!(message, UpMessage::Pong(_)) {
                     continue;
                 }
+                _ = tokio::time::sleep_until(probe.due()), if probing => {
+                    let Ok(ping) = probe.tick(Instant::now()) else {
+                        return Ended::UpstreamClosed(None);
+                    };
+                    if !send_upstream(state, upstream, ping).await {
+                        return Ended::UpstreamClosed(None);
+                    }
+                    continue;
+                }
+                frame = browser.recv() => {
+                    heart.last_heard = Instant::now();
+                    match frame {
+                        Some(Ok(UpMessage::Close(_))) | None | Some(Err(_)) => {
+                            return Ended::BrowserClosed;
+                        }
+                        Some(Ok(message)) => Direction::Upstream(message),
+                    }
+                }
+                frame = upstream.next() => {
+                    let message = match frame {
+                        Some(Ok(UpMessage::Close(close))) => {
+                            return Ended::UpstreamClosed(close.map(close_code_and_reason));
+                        }
+                        Some(Ok(message)) => message,
+                        Some(Err(WsError::Capacity(CapacityError::MessageTooLong { .. }))) => {
+                            return Ended::UpstreamLimit;
+                        }
+                        _ => return Ended::UpstreamClosed(None),
+                    };
+                    probe.received(&message, Instant::now());
+                    if !message.is_binary() && !message.is_text() {
+                        continue;
+                    }
+                    match upstream_reply(state, browser, images, &mut heart, message).await {
+                        Ok(Some(reply)) => Direction::Browser(reply),
+                        Ok(None) => continue,
+                        Err(ended) => return ended,
+                    }
+                }
+                reply = images.completed() => match reply {
+                    Ok(reply) => Direction::Browser(reply),
+                    Err(BadFrame) => return Ended::BadFrame,
+                },
+            }
+        };
+        let reply = match direction {
+            Direction::Browser(reply) => reply,
+            Direction::Upstream(message) => {
                 let forward = match to_upstream(opener, message) {
                     Ok(Some(forward)) => forward,
                     Ok(None) => continue,
@@ -544,43 +799,41 @@ async fn pump(
                     Err(BadFrame) => return Ended::BadFrame,
                     Ok(Direction::Browser(reply)) => reply,
                     Ok(Direction::Upstream(request)) => {
-                        let send = tokio::time::timeout(heartbeat.pong_timeout, upstream.send(request));
-                        if !matches!(send.await, Ok(Ok(()))) {
-                            tracing::debug!("backend write failed or timed out");
+                        if !send_upstream(state, upstream, request).await {
                             return Ended::UpstreamClosed(None);
                         }
                         continue;
                     }
                 }
             }
-            frame = upstream.next() => {
-                let message = match frame {
-                    Some(Ok(UpMessage::Close(close))) => {
-                        return Ended::UpstreamClosed(close.map(close_code_and_reason));
-                    }
-                    Some(Ok(UpMessage::Ping(_) | UpMessage::Pong(_))) => continue,
-                    Some(Ok(message)) => message,
-                    Some(Err(_)) => {
-                        tracing::debug!("backend read failed");
-                        return Ended::UpstreamClosed(None);
-                    }
-                    None => return Ended::UpstreamClosed(None),
-                };
-                match images.response(message) {
-                    Ok(Some(message)) => message,
-                    Ok(None) => continue,
-                    Err(BadFrame) => return Ended::BadFrame,
+        };
+        let wire = if reply.len() > FAST_BYTES {
+            let work = slow(move || {
+                let wire = to_browser(&mut sealer, reply);
+                (sealer, wire)
+            });
+            match await_stage(
+                browser,
+                state,
+                work,
+                &mut heart,
+                stage_deadline(images),
+                images.awaiting_observer_hello(),
+            )
+            .await
+            {
+                Ok((next, wire)) => {
+                    sealer = next;
+                    wire
                 }
+                Err(ended) => return ended,
             }
-            reply = images.completed() => match reply {
-                Ok(reply) => reply,
-                Err(BadFrame) => return Ended::BadFrame,
-            },
+        } else {
+            to_browser(&mut sealer, reply)
         };
-        let Some(wire) = to_browser(sealer, reply) else {
-            continue;
-        };
-        if !send_to_browser(browser, wire, heartbeat).await {
+        if let Some(wire) = wire
+            && !send_to_browser(browser, wire, state).await
+        {
             return Ended::BrowserClosed;
         }
     }
@@ -591,25 +844,18 @@ async fn pump(
 async fn send_to_browser(
     browser: &mut BrowserSocket,
     message: UpMessage,
-    heartbeat: Heartbeat,
+    state: &AppState,
 ) -> bool {
-    match tokio::time::timeout(heartbeat.pong_timeout, browser.send(message)).await {
-        Ok(Ok(())) => true,
-        Ok(Err(e)) => {
-            tracing::debug!("browser is gone: {e}");
-            false
-        }
-        Err(_) => {
-            tracing::debug!("browser does not take data, dropping it");
-            false
+    tokio::select! {
+        _ = state.shutdown.cancelled() => false,
+        res = tokio::time::timeout(state.heartbeat.pong_timeout, browser.send(message)) => {
+            matches!(res, Ok(Ok(())))
         }
     }
 }
 
 async fn close_upstream(upstream: &mut Ws) {
-    if upstream.close(None).await.is_err() {
-        tracing::debug!("cannot close the backend connection");
-    }
+    let _ = tokio::time::timeout(CLOSE_TIMEOUT, upstream.close(None)).await;
 }
 
 /// Opens what the browser sent. After the handshake every data message is a sealed binary one.
@@ -641,7 +887,14 @@ fn to_browser(sealer: &mut Sealer, message: UpMessage) -> Option<UpMessage> {
 }
 
 fn close_code_and_reason(close: UpCloseFrame) -> (u16, String) {
-    (u16::from(close.code), close.reason.to_string())
+    match u16::from(close.code) {
+        CLOSE_BAD_MESSAGE | CLOSE_KEY_REJECTED | CLOSE_HANDSHAKE_TIMEOUT | CLOSE_UPSTREAM_LIMIT
+        | CLOSE_BUSY => (
+            CLOSE_BACKEND_UNAVAILABLE,
+            REASON_BACKEND_UNAVAILABLE.to_owned(),
+        ),
+        code => (code, close.reason.to_string()),
+    }
 }
 
 async fn close_browser(browser: &mut BrowserSocket, code: u16, reason: &str) {
@@ -656,9 +909,7 @@ async fn close_browser(browser: &mut BrowserSocket, code: u16, reason: &str) {
         code: CloseCode::from(code),
         reason: reason.into(),
     };
-    if let Err(e) = browser.send(UpMessage::Close(Some(frame))).await {
-        tracing::debug!("cannot send the close frame to the browser: {e}");
-    }
+    let _ = tokio::time::timeout(CLOSE_TIMEOUT, browser.send(UpMessage::Close(Some(frame)))).await;
 }
 
 #[cfg(test)]
@@ -671,7 +922,7 @@ mod tests {
     use axum::Router;
     use axum::routing::get;
     use tokio::net::TcpListener;
-    use tokio::sync::{Semaphore, oneshot};
+    use tokio::sync::oneshot;
     use tokio::time::timeout;
     use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
     use tokio_util::sync::CancellationToken;
@@ -747,6 +998,7 @@ mod tests {
             images: Arc::new(crate::image_get::ImageStore::new()),
             observer_key: None,
             handshakes: Arc::new(Semaphore::new(MAX_HANDSHAKES)),
+            active: Arc::new(Semaphore::new(MAX_ACTIVE)),
             handshake_timeout: HANDSHAKE_TIMEOUT,
             hosts: HostPolicy::new(LOOPBACK, 0, false),
             cwd: "/tmp/ref-web-tunnel-test".to_string(),
@@ -820,6 +1072,55 @@ mod tests {
             }
         }
         (tab, sealer)
+    }
+
+    #[test]
+    fn probe_requires_complete_data_or_a_matching_pong() {
+        let start = Instant::now();
+        let mut probe = Probe::new(start);
+        let ping = probe.tick(probe.due()).unwrap();
+        let deadline = probe.due();
+        probe.received(&UpMessage::Pong(Bytes::new()), deadline);
+        probe.received(&ping, deadline);
+        assert_eq!(probe.due(), deadline);
+        let UpMessage::Ping(bytes) = ping else {
+            unreachable!()
+        };
+        probe.received(&UpMessage::Pong(bytes.clone()), deadline);
+        assert!(probe.due() > deadline);
+        probe.tick(probe.due()).unwrap();
+        probe.received(&UpMessage::text("done"), probe.due());
+        probe.tick(probe.due()).unwrap();
+        let resumed = probe.due();
+        probe.received(&UpMessage::Pong(bytes), resumed);
+        assert_eq!(probe.due(), resumed);
+        assert!(probe.tick(probe.due()).is_err());
+        for code in [4400_u16, 4401, 4408, 4413, 4429] {
+            let close = UpCloseFrame {
+                code: CloseCode::from(code),
+                reason: "not from bridge".into(),
+            };
+            assert_eq!(close_code_and_reason(close).0, 1011);
+        }
+    }
+
+    #[tokio::test]
+    async fn slow_stage_and_close_release_slots() {
+        let (started, waiting) = oneshot::channel();
+        let (release, resume) = oneshot::channel();
+        let task = tokio::spawn(slow(move || {
+            let _ = started.send(());
+            let _ = resume.blocking_recv();
+        }));
+        timeout(WAIT, waiting).await.unwrap().unwrap();
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        // Abort only cancels the waiter, not the holding worker.
+        assert!(SLOW_WORK.available_permits() < 2);
+        release.send(()).unwrap();
+        let permits = timeout(WAIT, SLOW_WORK.acquire_many(2)).await.unwrap().unwrap();
+        assert_eq!(SLOW_WORK.available_permits(), 0);
+        drop(permits);
     }
 
     #[tokio::test]

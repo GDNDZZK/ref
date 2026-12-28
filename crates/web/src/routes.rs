@@ -46,6 +46,8 @@ pub struct AppState {
     pub observer_key: Option<Key>,
     /// Tunnels that have not finished the key handshake yet (bounded, see `tunnel`).
     pub handshakes: Arc<Semaphore>,
+    /// Authenticated tabs, including selection, dialing and teardown. Not keepalives.
+    pub active: Arc<Semaphore>,
     pub handshake_timeout: Duration,
     pub hosts: HostPolicy,
     pub images: Arc<ImageStore>,

@@ -9,8 +9,10 @@ use futures_util::SinkExt as _;
 use reqwest::{RequestBuilder, Response};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use tokio::io::AsyncWriteExt as _;
 use tokio::net::TcpListener;
 use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
 const GIF: &[u8] = b"GIF89a\x01\0\x01\0\x80\0\0\0\0\0\xff\xff\xff,\
     \0\0\0\0\x01\0\x01\0\0\x02\x02D\x01\0;";
@@ -36,6 +38,15 @@ struct Tab {
 
 impl Tab {
     async fn open(web: &Web, listener: &TcpListener, explicit: bool) -> Self {
+        Self::open_with_config(web, listener, explicit, None).await
+    }
+
+    async fn open_with_config(
+        web: &Web,
+        listener: &TcpListener,
+        explicit: bool,
+        config: Option<WebSocketConfig>,
+    ) -> Self {
         let accept = async {
             let stream = listener.accept().await.unwrap().0;
             tokio_tungstenite::accept_async(TestStream::Plain(stream))
@@ -43,11 +54,15 @@ impl Tab {
                 .unwrap()
         };
         let sign_in = async {
+            let ws = web
+                .try_ws_with_config(Some(web.origin()), None, config)
+                .await
+                .unwrap();
             if !explicit {
-                return web.channel().await;
+                return Channel::sign_in(ws, &web.key).await.unwrap();
             }
             let url = format!("ws://{}/", listener.local_addr().unwrap());
-            let mut page = Channel::sign_in_only(web.ws().await, &web.key).await.unwrap();
+            let mut page = Channel::sign_in_only(ws, &web.key).await.unwrap();
             page.connect_upstream("explicit", Some(&url), None)
                 .await
                 .unwrap();
@@ -237,6 +252,140 @@ async fn revalidate(req: RequestBuilder, tag: &str) {
     assert_eq!(response.status(), 304);
     assert_eq!(cache_headers(&response), tag);
     assert!(response.bytes().await.unwrap().is_empty());
+}
+
+const MAX_MESSAGE: usize = 128 << 20;
+static LARGE_CASE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+fn sized(prefix: &str, suffix: &str, len: usize) -> String {
+    let mut text = String::with_capacity(len);
+    text.push_str(prefix);
+    text.extend(std::iter::repeat_n('a', len - prefix.len() - suffix.len()));
+    text.push_str(suffix);
+    text
+}
+
+async fn unchanged(tab: &mut Tab, text: String, binary: bool) {
+    let msg = if binary {
+        Message::binary(text.as_bytes().to_vec())
+    } else {
+        Message::text(text.clone())
+    };
+    tab.backend.send(msg).await.unwrap();
+    match tab.page.next_event().await {
+        Event::Text(data) if !binary => assert!(data == text),
+        Event::Binary(data) if binary => assert!(data == text.as_bytes()),
+        _ => panic!("frame was lost or changed kind"),
+    }
+}
+
+#[tokio::test]
+async fn large_history_and_images_share_a_tunnel() {
+    let _serial = LARGE_CASE.lock().await;
+    let env = Env::new("images-large-history");
+    let (web, listener) = start(&env, &[]).await;
+    let config = WebSocketConfig::default()
+        .max_frame_size(Some(MAX_MESSAGE + 16))
+        .max_message_size(Some(MAX_MESSAGE + 16));
+    let mut tab = Tab::open_with_config(&web, &listener, false, Some(config)).await;
+    // Full-size sealing is a separate release-mode acceptance run. Regular
+    // debug builds still cross the slow-path threshold and use real codec caps.
+    let [history, range, queue] = if cfg!(debug_assertions) {
+        [128 << 10, 256 << 10, 512 << 10]
+    } else {
+        [20 << 20, (64 << 20) + 1, MAX_MESSAGE]
+    };
+    tab.request(json!({"id":2,"op":"attach","session_id":"session","foreground":true}))
+        .await;
+    let info = r#"{"id":"session","live":true,"cwd":"/","agent":"a"}"#;
+    let prefix = format!(
+        r#"{{"kind":"response","id":2,"ok":true,"result":{{"snapshot":{{"info":{info},"text":""#
+    );
+    unchanged(&mut tab, sized(&prefix, "\"}}}", history), false).await;
+
+    tab.ask(3, STORED, false).await;
+    tab.request(json!({
+        "id":4,"op":"messages","session_id":"session","start_seq":0,"end_seq":1
+    }))
+    .await;
+    let prefix = r#"{"kind":"response","id":4,"ok":true,"result":{"messages":[{"text":""#;
+    unchanged(&mut tab, sized(prefix, "\"}]}}", range), false).await;
+    let prefix = r#"{"kind":"event","session_id":"t","event":{"type":"queue","messages":[{"id":"m","text":""#;
+    unchanged(&mut tab, sized(prefix, "\"}]}}", queue), false).await;
+    tab.request(json!({"id":5,"op":"undo","session_id":"t"})).await;
+    let prefix = r#"{"kind":"response","id":5,"ok":true,"result":{"images":[{"data":""#;
+    unchanged(&mut tab, sized(prefix, "\"}]}}", history), true).await;
+
+    let data = STANDARD.encode(GIF);
+    let response = format!(
+        r#"{{"result":{{"im\u0061ge":{{"mime":"image/gif","data":"{data}"}}}},"ok":true,"kind":"response","id":3}}"#
+    );
+    let padded = format!("{}{response}", " ".repeat(70 << 10));
+    tab.backend.send(Message::binary(padded.into_bytes())).await.unwrap();
+    let link = tab.receive().await;
+    assert_eq!(link["id"], 3);
+    assert_eq!(link["ok"], true);
+
+    // The envelope limit is independent of the WebSocket message limit.
+    let envelope = (64 << 20) + 4096;
+    for (id, len) in [(6, envelope), (7, envelope + 1)] {
+        tab.ask(id, STORED, false).await;
+        let prefix = format!(
+            r#"{{"kind":"response","id":{id},"ok":true,"result":{{"image":{{"mime":"image/gif","data":"{data}"}},"pad":""#
+        );
+        let wire = sized(&prefix, "\"}}", len);
+        tab.backend.send(Message::text(wire)).await.unwrap();
+        let answer = tab.receive().await;
+        assert_eq!(answer["id"], id);
+        if len > envelope {
+            assert_eq!(answer["code"], "preview_limit");
+        } else {
+            assert_eq!(answer["ok"], true);
+        }
+    }
+    tab.link(8, GOAL, GIF, false).await;
+}
+
+#[tokio::test]
+async fn frame_and_fragment_limits() {
+    let _serial = LARGE_CASE.lock().await;
+    let env = Env::new("images-frames");
+    let (web, listener) = start(&env, &[]).await;
+    let mut healthy = Tab::open(&web, &listener, false).await;
+    for opcode in [0x81, 0x82] {
+        let mut tab = Tab::open(&web, &listener, true).await;
+        let old = tab.link(2, STORED, GIF, false).await;
+        let cookie = old.bind(&web).await;
+        let tag = first(old.get(&web, &cookie), GIF).await;
+        let mut header = vec![opcode, 127];
+        header.extend_from_slice(&(MAX_MESSAGE as u64 + 1).to_be_bytes());
+        tab.backend.get_mut().write_all(&header).await.unwrap();
+        let close = tokio::time::timeout(std::time::Duration::from_secs(2), tab.page.next_close())
+            .await
+            .expect("waited for oversized frame body");
+        assert_eq!(close, (4413, "upstream limit".into()));
+        deny(old.get(&web, &cookie).header("If-None-Match", tag.as_str())).await;
+    }
+
+    let mut tab = Tab::open(&web, &listener, false).await;
+    // An unmasked text fragment splits a UTF-8 scalar around a Ping.
+    tab.backend.get_mut().write_all(&[1, 1, 0xe2, 0x89, 0, 0x80, 2, 0x82, 0xac]).await.unwrap();
+    assert!(matches!(tab.page.next_event().await, Event::Text(t) if t == "€"));
+    let block = vec![0u8; 8 << 20];
+    let raw = tab.backend.get_mut();
+    for index in 0..MAX_MESSAGE / block.len() {
+        let mut header = vec![if index == 0 { 2 } else { 0 }, 127];
+        header.extend_from_slice(&(block.len() as u64).to_be_bytes());
+        raw.write_all(&header).await.unwrap();
+        raw.write_all(&block).await.unwrap();
+    }
+    raw.write_all(&[0x80, 1, 0]).await.unwrap();
+    assert_eq!(tab.page.next_close().await, (4413, "upstream limit".into()));
+
+    let mut metadata = Tab::open(&web, &listener, false).await;
+    metadata.send(json!({"kind":"event","session_id":"s".repeat(1025)})).await;
+    assert_eq!(metadata.page.next_close().await.0, 4413);
+    healthy.link(2, STORED, GIF, false).await;
 }
 
 #[tokio::test]

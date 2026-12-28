@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use common::channel::{Kind, MAC_LEN};
 use common::*;
 use futures_util::{SinkExt as _, StreamExt as _};
+use serde_json::{Value, json};
 use tokio_tungstenite::tungstenite::Message;
 
 const BACKEND_TOKEN: &str = "backend-secret";
@@ -310,6 +311,194 @@ async fn only_sixteen_handshakes_run_at_once() {
         signed_in.push(web.channel().await);
     }
     assert_eq!(signed_in.len(), MAX_HANDSHAKES);
+}
+
+#[tokio::test]
+async fn active_slots_are_separate_from_handshakes() {
+    let env = Env::new("active-limit");
+    let listener = tokio::net::TcpListener::bind((LOOPBACK, 0)).await.unwrap();
+    let url = format!("ws://{}/", listener.local_addr().unwrap());
+    let web = env.start(&["--server", &url]).await;
+    let open = || async {
+        let accept = async {
+            let tcp = listener.accept().await.unwrap().0;
+            tokio_tungstenite::accept_async(tcp).await.unwrap()
+        };
+        tokio::join!(web.channel(), accept)
+    };
+    let mut live = Vec::new();
+    for _ in 0..16 {
+        live.push(open().await);
+    }
+    let mut extra = Channel::sign_in_only(web.ws().await, &web.key).await.unwrap();
+    assert_eq!(extra.info["channel_control"], true);
+    assert_eq!(extra.next_close().await, (4429, "bridge busy".into()));
+    assert!(tokio::time::timeout(SETTLE, listener.accept()).await.is_err());
+    // Even an incomplete upstream frame while a real RPC id is outstanding
+    // must not prevent a tab close from releasing its active slot.
+    use tokio::io::AsyncWriteExt as _;
+    let (mut tab, mut old) = live.pop().unwrap();
+    tab.send_text(r#"{"op":"get_config","id":7}"#).await;
+    assert!(old.next().await.unwrap().unwrap().is_text());
+    old.get_mut().write_all(&[0x81, 126, 1, 0, b'{']).await.unwrap();
+    tokio::time::sleep(POLL_FAST).await;
+    drop(tab);
+    let closed = tokio::time::timeout(STEP_TIMEOUT, old.next()).await.unwrap();
+    assert!(matches!(closed, Some(Ok(Message::Close(_)))));
+    let _replacement = tokio::time::timeout(STEP_TIMEOUT, open()).await.unwrap();
+}
+
+#[tokio::test]
+async fn backend_cannot_impersonate_bridge_closes() {
+    use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+
+    let env = Env::new("reserved-closes");
+    let listener = tokio::net::TcpListener::bind((LOOPBACK, 0)).await.unwrap();
+    let server = format!("ws://{}/", listener.local_addr().unwrap());
+    let web = env.start(&["--server", &server]).await;
+    for confirmed in [false, true] {
+        for code in [4400_u16, 4401, 4408, 4413, 4429, 4001] {
+            let endpoint = async {
+                let stream = listener.accept().await.unwrap().0;
+                let mut peer = tokio_tungstenite::accept_async(stream).await.unwrap();
+                assert!(peer.next().await.unwrap().unwrap().is_text());
+                if confirmed {
+                    let reply = r#"{"kind":"response","id":1,"ok":true,"result":{}}"#;
+                    peer.send(Message::text(reply)).await.unwrap();
+                }
+                peer.close(Some(CloseFrame {
+                    code: code.into(),
+                    reason: "upstream reason".into(),
+                }))
+                .await
+                .unwrap();
+            };
+            let page = async {
+                let mut page = web.channel().await;
+                page.send_text(r#"{"id":1,"op":"hello"}"#).await;
+                if confirmed {
+                    success(page.next_text().await, 1);
+                }
+                let expected = if code == 4001 {
+                    (code, "upstream reason".to_string())
+                } else {
+                    (1011, "backend unavailable".to_string())
+                };
+                assert_eq!(page.next_close().await, expected);
+            };
+            tokio::join!(endpoint, page);
+        }
+    }
+}
+
+type LoaderGate = std::sync::Arc<std::sync::Mutex<Option<(
+    tokio::sync::oneshot::Sender<()>,
+    std::sync::mpsc::Receiver<()>,
+)>>>;
+
+async fn gated_backend(env: &Env, dir: &str) -> (ref_server::Running, LoaderGate) {
+    let gate = LoaderGate::default();
+    let slot = gate.clone();
+    let mut options = ref_server::HubOptions::new(env.dir.join(dir));
+    options.home = None;
+    options.config_dir = None;
+    options.state_dir = Some(env.dir.join(format!("{dir}-state")));
+    options.config_loader = std::sync::Arc::new(move |_| {
+        let armed = slot.lock().unwrap().take();
+        if let Some((entered, release)) = armed {
+            let _ = entered.send(());
+            release.recv_timeout(Duration::from_secs(120)).expect("loader barrier");
+        }
+        ref_config::Config::default()
+    });
+    let (auth, _) = ref_server::ws::resolve_hosts(&[LOOPBACK.into()], BACKEND_TOKEN.into());
+    let server = ref_server::start(options, LOOPBACK, 0, auth).await.unwrap();
+    (server, gate)
+}
+
+async fn drive_control(ws: &mut Ws, until: tokio::time::Instant) {
+    while let Ok(frame) = tokio::time::timeout_at(until, ws.next()).await {
+        assert!(matches!(frame, Some(Ok(Message::Ping(_) | Message::Pong(_)))));
+        ws.flush().await.unwrap();
+    }
+}
+
+fn success(frame: String, id: u64) {
+    let value: Value = serde_json::from_str(&frame).unwrap();
+    assert!(value["kind"] == "response" && value["ok"] == true && value["id"] == id);
+}
+
+#[tokio::test]
+async fn long_rpc_keeps_its_original_connection() {
+    let env = Env::new("long-rpc");
+    // The real server awaits its config loader inline. A separate Hub keeps
+    // the direct control independent of the bridge's config lock.
+    let (a, gate_a) = gated_backend(&env, "a").await;
+    let (b, gate_b) = gated_backend(&env, "b").await;
+    let direct_url = format!("ws://{}/?token={BACKEND_TOKEN}", a.addr);
+    let stream = tokio::net::TcpStream::connect(a.addr).await.unwrap();
+    let (mut direct, _) = tokio_tungstenite::client_async(direct_url, TestStream::Plain(stream))
+        .await
+        .unwrap();
+    let server = format!("ws://{}/", b.addr);
+    let web = env.start(&["--server", &server, "--token", BACKEND_TOKEN]).await;
+    let mut tab = web.channel().await;
+    let mut other = web.channel().await;
+    let hello = json!({
+        "id":1,"op":"hello","client":"ref-web",
+        "version":ref_proto::PROTOCOL_VERSION,"cwd":env.dir
+    }).to_string();
+    direct.send(Message::text(hello.clone())).await.unwrap();
+    success(next_text(&mut direct).await, 1);
+    let sessions: Value = serde_json::from_str(&next_text(&mut direct).await).unwrap();
+    assert_eq!(sessions["kind"], "sessions");
+    for page in [&mut tab, &mut other] {
+        page.send_text(&hello).await;
+        success(page.next_text().await, 1);
+        let sessions: Value = serde_json::from_str(&page.next_text().await).unwrap();
+        assert_eq!(sessions["kind"], "sessions");
+    }
+    let arm = |gate: &LoaderGate| {
+        let (entered, ready) = tokio::sync::oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        *gate.lock().unwrap() = Some((entered, wait));
+        (ready, release)
+    };
+    for (id, seconds) in [(2_u64, 70), (3, 100)] {
+        let (ready_a, release_a) = arm(&gate_a);
+        let (ready_b, release_b) = arm(&gate_b);
+        let get = json!({"op":"get_config","id":id,"cwd":env.dir}).to_string();
+        tab.send_text(&get).await;
+        direct.send(Message::text(get)).await.unwrap();
+        for ready in [ready_a, ready_b] {
+            tokio::time::timeout(STEP_TIMEOUT, ready).await.unwrap().unwrap();
+        }
+        let small = json!({"op":"list_sessions","id":id}).to_string();
+        other.send_text(&small).await;
+        success(other.next_text().await, id);
+        let hold = if cfg!(debug_assertions) {
+            Duration::from_millis(seconds)
+        } else {
+            Duration::from_secs(seconds)
+        };
+        let until = tokio::time::Instant::now() + hold;
+        tokio::join!(
+            drive_control(&mut direct, until),
+            drive_control(&mut tab.ws, until),
+            drive_control(&mut other.ws, until),
+        );
+        release_a.send(()).unwrap();
+        release_b.send(()).unwrap();
+        success(next_text(&mut direct).await, id);
+        success(tab.next_text().await, id);
+        tab.send_text(r#"{"op":"list_sessions","id":9}"#).await;
+        success(tab.next_text().await, 9);
+    }
+    drop((tab, other, direct));
+    for server in [a, b] {
+        server.hub.shutdown.cancel();
+        tokio::time::timeout(STEP_TIMEOUT, server.task).await.unwrap().unwrap();
+    }
 }
 
 #[tokio::test]
