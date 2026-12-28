@@ -1101,7 +1101,8 @@ impl ImageBridge {
         }
         self.check_tracking(sid, Some(&info), queue.as_deref())?;
         if let Some(session) = self.sessions.get(sid)
-            && session.info.as_ref() != Some(&info)
+            && (session.info.as_ref() != Some(&info)
+                || (queue.is_some() && session.queued.is_none()))
         {
             self.invalidate(Some(sid), None, None);
         }
