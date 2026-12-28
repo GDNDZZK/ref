@@ -950,6 +950,220 @@ describe('Visual options JSON editors, inline renames, and ConfigDialog validati
     wrapper.unmount()
   })
 
+  type DraftDialog = Awaited<ReturnType<typeof mountConfigDialog>>
+
+  function cardOf({ wrapper }: DraftDialog, id: string) {
+    return wrapper.findAll('.card').find((card) => card.get('.card-id').text() === id)!
+  }
+
+  async function expandCard(host: DraftDialog, id: string): Promise<void> {
+    await cardOf(host, id).get('.expand-btn').trigger('click')
+  }
+
+  function inputEvent(input: HTMLInputElement, value: string): void {
+    input.value = value
+    input.dispatchEvent(new Event('input', { bubbles: true }))
+  }
+
+  async function shortcut(): Promise<void> {
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 's', ctrlKey: true }))
+    await flushPromises()
+  }
+
+  function expectNoRequest(host: DraftDialog): void {
+    expect(host.saveConfigFile).not.toHaveBeenCalled()
+    expect(host.previewConfigReset).not.toHaveBeenCalled()
+    expect(host.selectConfigFile).not.toHaveBeenCalled()
+    expect(host.getConfigFiles).toHaveBeenCalledTimes(1)
+    expect(host.dialogs.current?.kind).toBe('config')
+  }
+
+  async function checkBlocked(host: DraftDialog, pinned = false): Promise<void> {
+    const { wrapper, dialogs } = host
+    const section = wrapper.get('.nav-item.active').element
+    await shortcut()
+    await wrapper.get('.footer-actions button:last-child').trigger('click')
+    if (pinned) await wrapper.get('[role="listitem"] button').trigger('click')
+    await wrapper.findAll('.topbar-right [role="radio"]')[1]!.trigger('click')
+    await wrapper.get('.nav-item').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('.json-pane').exists()).toBe(false)
+    expect(wrapper.get('.nav-item.active').element).toBe(section)
+    dialogs.requestClose()
+    await flushPromises()
+    await wrapper.get('.prompt-actions button:last-child').trigger('click')
+    await flushPromises()
+    expectNoRequest(host)
+    await wrapper.get('.prompt-actions button').trigger('click')
+    expect(wrapper.find('.prompt-bar').exists()).toBe(false)
+  }
+
+  async function expectSaved(host: DraftDialog, expected: JsonObject, pinned = false): Promise<void> {
+    const { saveConfigFile } = host
+    if (pinned) {
+      expect(saveConfigFile).toHaveBeenCalledExactlyOnceWith('ref.json', expect.any(String), '/work', 'r1', [])
+    } else {
+      expect(saveConfigFile).toHaveBeenCalledExactlyOnceWith('ref.json', expect.any(String), '/work')
+    }
+    const saved = JSON.parse(saveConfigFile.mock.calls[0]![1])
+    expect(saved).toEqual(expected)
+    expect(JSON.stringify(saved)).toBe(JSON.stringify(expected))
+    await shortcut()
+    expect(saveConfigFile).toHaveBeenCalledTimes(1)
+    expect(host.wrapper.findAll('.footer-actions button')).toHaveLength(1)
+  }
+
+  const modelDraft = '.models-editor > .add-inline input'
+  const modelDelete = '.model-card-head .delete-btn'
+  const providerEnv = 'input[placeholder="OPENAI_API_KEY"]'
+
+  it.each(['name', 'env', 'both'])(
+    'last model keeps its provider draft #%#',
+    async (scenario: string): Promise<void> => {
+      const host = await mountConfigDialog({ provider: { p: { models: { m: {} } } } }, 'providers')
+      const { wrapper } = host
+      try {
+        const section = wrapper.getComponent(ProvidersSection)
+        const name = scenario !== 'env'
+        const env = scenario !== 'name'
+        await expandCard(host, 'p')
+        if (name) await wrapper.get(modelDraft).setValue('n')
+        if (env) await wrapper.get(providerEnv).setValue('ENV_ONE')
+        const card = cardOf(host, 'p').element
+        const model = wrapper.get('.model-key').element
+        const before = section.emitted('update:doc')?.length ?? 0
+        await wrapper.get(modelDelete).trigger('click')
+        await nextTick()
+        const retained = {
+          card: wrapper.element.querySelector('.card') === card,
+          model: wrapper.element.querySelector('.model-key') === model,
+          name: wrapper.element.querySelector<HTMLInputElement>(modelDraft)?.value,
+          env: wrapper.element.querySelector<HTMLInputElement>(providerEnv)?.value,
+          hint: wrapper.find('.model-card [role="status"]').exists(),
+          updates: (section.emitted('update:doc')?.length ?? 0) - before,
+        }
+        await shortcut()
+        expect({ ...retained, saves: host.saveConfigFile.mock.calls.length }).toEqual({
+          card: true,
+          model: true,
+          name: name ? 'n' : '',
+          env: env ? 'ENV_ONE' : '',
+          hint: true,
+          updates: 0,
+          saves: name ? 0 : 1,
+        })
+        if (name) {
+          await expandCard(host, 'p')
+          await expandCard(host, 'p')
+          await checkBlocked(host)
+          expect((wrapper.get(modelDraft).element as HTMLInputElement).value).toBe('n')
+          await wrapper.get('.models-editor > .add-inline button').trigger('click')
+          await shortcut()
+        }
+        const models = name ? { m: {}, n: {} } : { m: {} }
+        await expectSaved(host, { provider: { p: env ? { models, env: ['ENV_ONE'] } : { models } } })
+      } finally {
+        wrapper.unmount()
+      }
+    },
+  )
+
+  it.each(['same-tick', 'rename', 'header', 'extra', 'second', 'name', 'unknown', 'clean', 'discard'])(
+    'last model gate is live and local #%#',
+    async (scenario: string): Promise<void> => {
+      const key = scenario === 'discard' ? '__proto__' : 'm::1'
+      const models = { [key]: { other: 1 } }
+      const p: JsonObject = { models }
+      if (scenario === 'name') p.name = 'P'
+      if (scenario === 'unknown') p.other = {}
+      if (scenario === 'second') p.models = { ...models, second: {} }
+      const provider: JsonObject = { p }
+      if (scenario === 'rename' || scenario === 'header') provider.q = { models }
+      const pinned = scenario === 'header'
+      const host = await mountConfigDialog({ provider }, 'providers', pinned ? ['provider', 'p'] : undefined)
+      const { wrapper } = host
+      try {
+        const section = wrapper.getComponent(ProvidersSection)
+        const card = () => cardOf(host, 'p')
+        await expandCard(host, 'p')
+        const button = card().get(modelDelete).element as HTMLButtonElement
+        const draft = card().get(modelDraft).element as HTMLInputElement
+        const extra = 'textarea[aria-label="Extra SDK options (JSON object)"]'
+        if (scenario === 'rename') {
+          await card().get('.rename-row input').setValue('q')
+          await card().get('.rename-row input').trigger('blur')
+          expect(card().get('.error').text()).not.toBe('')
+        } else if (pinned) {
+          await card().get('.kv-editor .footer button').trigger('click')
+          await card().get('.kv-row .secret-field input').setValue('draft')
+        } else if (scenario === 'extra') {
+          await card().get(extra).setValue('{bad')
+        } else if (scenario === 'same-tick') {
+          inputEvent(draft, 'n')
+          expect(button.disabled).toBe(false)
+        } else if (scenario !== 'clean') {
+          await card().get(modelDraft).setValue('n')
+        }
+        button.click()
+        await nextTick()
+        if (scenario === 'clean') {
+          await shortcut()
+          await expectSaved(host, {})
+          return
+        }
+        if (['second', 'name', 'unknown'].includes(scenario)) {
+          expect(section.emitted('update:doc')).toHaveLength(1)
+          expect(card().get(modelDraft).element).toBe(draft)
+          expect(draft.value).toBe('n')
+          await card().get('.models-editor > .add-inline button').trigger('click')
+          await shortcut()
+          const remaining = scenario === 'second' ? { second: {}, n: {} } : { n: {} }
+          const expected: JsonObject = { ...p }
+          delete expected.models
+          await expectSaved(host, { provider: { p: { ...expected, models: remaining } } })
+          return
+        }
+        expect(section.emitted('update:doc')).toBeUndefined()
+        expect(card().get('.model-key').text()).toBe(key)
+        expect(card().get('.model-card [role="status"]').text()).not.toBe('')
+        if (pinned) {
+          await expandCard(host, 'q')
+          await cardOf(host, 'q').get(modelDelete).trigger('click')
+          expect(wrapper.findAll('.card')).toHaveLength(1)
+        }
+        await checkBlocked(host, pinned)
+        if (scenario === 'same-tick') {
+          expect(draft.value).toBe('n')
+          await card().get(modelDraft).setValue('')
+          expect(card().get(modelDelete).element).toBe(button)
+          button.click()
+          await nextTick()
+          await shortcut()
+          await expectSaved(host, {})
+        } else if (pinned) {
+          await card().get('.key-input').setValue('K')
+          await shortcut()
+          const options = { headers: { K: 'draft' } }
+          await expectSaved(host, { provider: { p: { models, options } } }, true)
+        } else {
+          if (scenario === 'extra') {
+            expect((card().get(extra).element as HTMLTextAreaElement).value).toBe('{bad')
+          }
+          if (scenario === 'rename') expect(card().get('.error').text()).not.toBe('')
+          await wrapper.get('.footer-actions button').trigger('click')
+          await flushPromises()
+          await expandCard(host, 'p')
+          expect(card().get('.model-key').text()).toBe(key)
+          expect((card().get(modelDraft).element as HTMLInputElement).value).toBe('')
+          expect(card().find('.model-card [role="status"]').exists()).toBe(false)
+          expectNoRequest(host)
+        }
+      } finally {
+        wrapper.unmount()
+      }
+    },
+  )
+
   it('flushes each list before renaming its provider, without losing a sibling update', async () => {
     const { wrapper, saveConfigFile } = await mountConfigDialog({ provider: { p: {}, b: {} } }, 'providers')
     await wrapper.get('.expand-btn').trigger('click')
