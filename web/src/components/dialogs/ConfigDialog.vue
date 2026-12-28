@@ -23,9 +23,9 @@ import {
   itemsTarget,
   provideEditHost,
   resetTarget,
+  reviewPreview,
   saveRow,
   validEdits,
-  reviewPreview,
 } from '../../config/subscriptionEdits.ts'
 import { highlight, type HighlightToken } from '../../highlight/highlighter.ts'
 import type { IconKey } from '../../icons/generated/icons.ts'
@@ -921,9 +921,8 @@ async function previewReset(target: ResetTarget): Promise<void> {
     const review = () => {
       check()
       if (!writable.value || !editable.value || incomplete.value || !formReady.value) throw stale()
-      if (metadata !== edits.value || prior.status !== metadata.status || prior.revision !== metadata.revision) {
-        throw stale()
-      }
+      if (metadata !== edits.value || prior.status !== metadata.status) throw stale()
+      if (prior.revision !== metadata.revision) throw stale()
       if (!validEdits(metadata) || !sameChanges(prior.changes, metadata.changes)) throw stale()
       if (content !== rawText.value || !sameList(released, releaseIds.value)) throw stale()
       if (!currentTarget(requested, before)) throw stale()
@@ -937,12 +936,10 @@ async function previewReset(target: ResetTarget): Promise<void> {
       const changes = copyChanges(result.changes)
       if (!(await confirmExtraReset(decision.hidden, decision.visible))) return
       const again = review()
-      if (again.kind !== 'confirm' || again.hidden !== decision.hidden || again.visible !== decision.visible) {
-        throw stale()
-      }
-      if (raw !== result.raw_text || !sameList(ids, result.release_ids) || !sameChanges(changes, result.changes)) {
-        throw stale()
-      }
+      if (again.kind !== 'confirm') throw stale()
+      if (again.hidden !== decision.hidden || again.visible !== decision.visible) throw stale()
+      if (raw !== result.raw_text || !sameList(ids, result.release_ids)) throw stale()
+      if (!sameChanges(changes, result.changes)) throw stale()
     }
     applyResetDraft({ ...result, release_ids: [...result.release_ids], changes: copyChanges(result.changes) })
   })
@@ -1387,11 +1384,8 @@ async function save(continueAfter = false): Promise<void> {
         if (code === 'config_stale' || code === 'config_commit_unknown' || code === 'config_unavailable') {
           throw error
         }
-        if (error instanceof RefResponseError) {
-          if (!code || code === 'config_conflict' || code === 'config_trust_required' || code === 'invalid_reset') {
-            throw error
-          }
-        }
+        const refusal = !code || ['config_conflict', 'config_trust_required', 'invalid_reset'].includes(code)
+        if (error instanceof RefResponseError && refusal) throw error
       }
       throw new RefError('Unconfirmed save', 'config_commit_unknown')
     }
@@ -1400,7 +1394,8 @@ async function save(continueAfter = false): Promise<void> {
     if (content !== rawText.value || !sameList(sent.ids, releaseIds.value)) throw stale()
     const outcome = checkSave(info, sent)
     applyFilesInfo(info)
-    const notice = outcome === 'structureOnly' ? t('config.editor.subscription.structureOnly') : saveNoticeText(file, active)
+    const notice =
+      outcome === 'structureOnly' ? t('config.editor.subscription.structureOnly') : saveNoticeText(file, active)
     notices.push('info', notice)
   })
   if (ok && action && !disposed && writable.value && !dirty.value) await proceed(action)
@@ -1894,7 +1889,9 @@ onBeforeUnmount(() => {
 
     <div v-if="extraReset" ref="extraPrompt" class="prompt-bar warn" role="alert">
       <span class="prompt-text">
-        {{ t('config.editor.subscription.confirmExtra', { hidden: extraReset.hidden, visible: extraReset.visible }) }}
+        {{
+          t('config.editor.subscription.confirmExtra', { hidden: extraReset.hidden, visible: extraReset.visible })
+        }}
       </span>
       <div class="prompt-actions">
         <DialogButton small :label="t('dialog.cancel')" @click="finishExtraReset(false)" />

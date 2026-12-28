@@ -15,7 +15,11 @@ import {
   type JsonObject,
 } from '../../../config/jsonPatch.ts'
 import { normalizeProseInput, normalizeTrimmedString } from '../../../config/sectionHelpers.ts'
-import { useConfigSubEditorScope, useJsonObjectDrafts, usePendingAddition } from '../../../config/subEditorState.ts'
+import {
+  useConfigSubEditorScope,
+  useJsonObjectDrafts,
+  usePendingAddition,
+} from '../../../config/subEditorState.ts'
 import AnimatedIcon from '../../AnimatedIcon.vue'
 import Chevron from '../../Chevron.vue'
 import DialogButton from '../../DialogButton.vue'

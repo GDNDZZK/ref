@@ -69,7 +69,8 @@ interface Pending {
 function validConfigEnvelope(frame: Extract<ServerFrame, { kind: 'response' }>): boolean {
   const { ok, result, error, code } = frame
   if (ok === true) {
-    return result !== null && typeof result === 'object' && !Array.isArray(result) && error == null && code == null
+    if (error != null || code != null) return false
+    return result !== null && typeof result === 'object' && !Array.isArray(result)
   }
   if (ok !== false || result != null) return false
   if (error != null && typeof error !== 'string') return false

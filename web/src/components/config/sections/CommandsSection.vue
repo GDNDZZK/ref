@@ -20,7 +20,11 @@ import {
   patchSkillsPaths,
   renameObjectKey,
 } from '../../../config/sectionHelpers.ts'
-import { useConfigSubEditorScope, useInlineRenameDrafts, usePendingAddition } from '../../../config/subEditorState.ts'
+import {
+  useConfigSubEditorScope,
+  useInlineRenameDrafts,
+  usePendingAddition,
+} from '../../../config/subEditorState.ts'
 import type { AgentInfo, ModelInfo } from '../../../proto/generated'
 import AnimatedIcon from '../../AnimatedIcon.vue'
 import Chevron from '../../Chevron.vue'

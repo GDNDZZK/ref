@@ -920,8 +920,9 @@ describe('ConfigDialog', () => {
     await wrapper.get('.json-pane textarea').setValue(localDraft)
     await shortcut('s')
     if (change === 'unmount') wrapper.unmount()
-    else if (change === 'edit') wrapper.getComponent({ name: 'TextAreaField' }).vm.$emit('update:modelValue', '{}')
-    else connection.hello = { ...connection.hello!, readonly: change === 'readonly' }
+    else if (change === 'edit') {
+      wrapper.getComponent({ name: 'TextAreaField' }).vm.$emit('update:modelValue', '{}')
+    } else connection.hello = { ...connection.hello!, readonly: change === 'readonly' }
     finish(makeInfo({ raw_text: localDraft, parsed: { n: 2 } }))
     await flushPromises()
     expect(notices.notices).toEqual([])
@@ -937,7 +938,10 @@ describe('ConfigDialog', () => {
     subscribed(priorText, { revision: 'r2' }),
     subscribed(sentDraft, { revision: 'r2', status: 'conflict' }),
     subscribed(sentDraft, { revision: 'r2', status: 'damaged' }),
-    subscribed(sentDraft, { revision: 'r2', changes: [{ id: 'x', path: ['n'], kind: 'set', blocked: true }] }),
+    subscribed(sentDraft, {
+      revision: 'r2',
+      changes: [{ id: 'x', path: ['n'], kind: 'set', blocked: true }],
+    }),
     subscribed('{"n":0.1,"delay":{"a":2,"b":1}}', { revision: 'r2' }),
     { ...updated, raw_text: '{' },
     { ...updated, raw_text: sentDraft.replace('{', '{"n":0.1,') },
@@ -988,7 +992,9 @@ describe('ConfigDialog', () => {
     await wrapper.findAll('.topbar-right [role="radio"]')[1]!.trigger('click')
     await wrapper.get('.json-pane textarea').setValue('{"n":1.0}')
     const revision = scenario === 'different' ? 'r2' : 'r1'
-    saveConfigFile.mockResolvedValueOnce(scenario === 'ledger' ? subscribed(info.raw_text) : subscribed(info.raw_text, { revision, changes: [] }))
+    const reply =
+      scenario === 'ledger' ? subscribed(info.raw_text) : subscribed(info.raw_text, { revision, changes: [] })
+    saveConfigFile.mockResolvedValueOnce(reply)
     await shortcut('s')
     expect(notices.notices).toHaveLength(scenario === 'ledger' ? 0 : 1)
     if (scenario === 'same') expect(notices.notices[0]!.text).toContain('Only structural changes')
@@ -1375,7 +1381,7 @@ describe('ConfigDialog', () => {
     wrapper.unmount()
   })
 
-  it.each(['unrelated', 'multiple', 'valid', 'child'])('checks reverse alias groups #%#', async (scenario) => {
+  it.each(['unrelated', 'multiple', 'valid', 'child'])('checks reverse aliases #%#', async (scenario) => {
     let path = aliasPath
     if (scenario === 'unrelated') path = ['n']
     if (scenario === 'child') path = [...aliasPath, 'x']
@@ -1403,53 +1409,66 @@ describe('ConfigDialog', () => {
     previewConfigReset.mockResolvedValueOnce(result('{}', ['opaque']))
     await wrapper.findAll('[role="listitem"] button')[1]!.trigger('click')
     await flushPromises()
-    expect(previewConfigReset.mock.calls[0]![4]).toEqual({ kind: 'items', ids: [], draft_paths: [['parent']] })
+    expect(previewConfigReset.mock.calls[0]![4]).toEqual({
+      kind: 'items',
+      ids: [],
+      draft_paths: [['parent']],
+    })
     expect(wrapper.find('.prompt-bar').exists()).toBe(value === '{}')
     expect(wrapper.text()).not.toContain('Undo reset')
     wrapper.unmount()
   })
 
-  it.each(['escape', 'scrim', 'button', 'cancel', 'hello', 'offline', 'readonly', 'unmount', 'ids', 'changes', 'ledger'])(
-    'confirms only possible opaque groups #%#',
-    async (action) => {
-      const initial = subscribed(aliasRaw, { changes: [visible, hidden, { ...hidden, id: 'other' }] })
-      const dialog = await setup(initial, undefined, 'zh-CN')
-      const { wrapper, connection, dialogs, previewConfigReset, saveConfigFile } = dialog
-      await wrapper.findAll('.topbar-right [role="radio"]')[1]!.trigger('click')
-      const reply = result('{"sensitive-data":true}', ['known', 'opaque'])
-      previewConfigReset.mockResolvedValueOnce(reply)
-      await wrapper.get('[role="listitem"] button').trigger('click')
-      await flushPromises()
-      const prompt = wrapper.get('.prompt-bar')
-      expect(prompt.text()).toContain('另有 1 个隐藏项和 0 个可见项')
-      expect(prompt.text()).toContain('一并重置到草稿')
-      expect(document.activeElement).toBe(prompt.get('button').element)
-      expect(wrapper.text()).not.toMatch(/sensitive-data|opaque/)
+  it.each([
+    'escape',
+    'scrim',
+    'button',
+    'cancel',
+    'hello',
+    'offline',
+    'readonly',
+    'unmount',
+    'ids',
+    'changes',
+    'ledger',
+  ])('confirms only possible opaque groups #%#', async (action) => {
+    const initial = subscribed(aliasRaw, { changes: [visible, hidden, { ...hidden, id: 'other' }] })
+    const dialog = await setup(initial, undefined, 'zh-CN')
+    const { wrapper, connection, dialogs, previewConfigReset, saveConfigFile } = dialog
+    await wrapper.findAll('.topbar-right [role="radio"]')[1]!.trigger('click')
+    const reply = result('{"sensitive-data":true}', ['known', 'opaque'])
+    previewConfigReset.mockResolvedValueOnce(reply)
+    await wrapper.get('[role="listitem"] button').trigger('click')
+    await flushPromises()
+    const prompt = wrapper.get('.prompt-bar')
+    expect(prompt.text()).toContain('另有 1 个隐藏项和 0 个可见项')
+    expect(prompt.text()).toContain('一并重置到草稿')
+    expect(document.activeElement).toBe(prompt.get('button').element)
+    expect(wrapper.text()).not.toMatch(/sensitive-data|opaque/)
+    expect((wrapper.get('.json-pane textarea').element as HTMLTextAreaElement).value).toBe(aliasRaw)
+    if (action === 'escape' || action === 'scrim' || action === 'button') dialogs.requestClose(action)
+    if (action === 'cancel') await prompt.get('button').trigger('click')
+    if (action === 'hello') connection.hello = { ...connection.hello! }
+    if (action === 'offline') connection.state = 'connecting'
+    if (action === 'readonly') connection.hello = { ...connection.hello!, readonly: true }
+    if (action === 'unmount') wrapper.unmount()
+    if (action === 'ids' || action === 'changes' || action === 'ledger') {
+      if (action === 'ids') reply.release_ids[1] = 'other'
+      if (action === 'changes') reply.changes.push({ path: ['x'], kind: 'added', blocked: false })
+      if (action === 'ledger') initial.subscription_edits!.changes[0] = { ...visible, kind: 'added' }
+      await prompt.get('button:last-child').trigger('click')
+    }
+    await flushPromises()
+    expect(previewConfigReset).toHaveBeenCalledTimes(1)
+    expect(saveConfigFile).not.toHaveBeenCalled()
+    if (action === 'unmount') return
+    expect(wrapper.find('.prompt-bar').exists()).toBe(false)
+    if (action !== 'readonly') {
+      expect(dialogs.current?.kind).toBe('config')
       expect((wrapper.get('.json-pane textarea').element as HTMLTextAreaElement).value).toBe(aliasRaw)
-      if (action === 'escape' || action === 'scrim' || action === 'button') dialogs.requestClose(action)
-      if (action === 'cancel') await prompt.get('button').trigger('click')
-      if (action === 'hello') connection.hello = { ...connection.hello! }
-      if (action === 'offline') connection.state = 'connecting'
-      if (action === 'readonly') connection.hello = { ...connection.hello!, readonly: true }
-      if (action === 'unmount') wrapper.unmount()
-      if (action === 'ids' || action === 'changes' || action === 'ledger') {
-        if (action === 'ids') reply.release_ids[1] = 'other'
-        if (action === 'changes') reply.changes.push({ path: ['x'], kind: 'added', blocked: false })
-        if (action === 'ledger') initial.subscription_edits!.changes[0] = { ...visible, kind: 'added' }
-        await prompt.get('button:last-child').trigger('click')
-      }
-      await flushPromises()
-      expect(previewConfigReset).toHaveBeenCalledTimes(1)
-      expect(saveConfigFile).not.toHaveBeenCalled()
-      if (action === 'unmount') return
-      expect(wrapper.find('.prompt-bar').exists()).toBe(false)
-      if (action !== 'readonly') {
-        expect(dialogs.current?.kind).toBe('config')
-        expect((wrapper.get('.json-pane textarea').element as HTMLTextAreaElement).value).toBe(aliasRaw)
-      }
-      wrapper.unmount()
-    },
-  )
+    }
+    wrapper.unmount()
+  })
 
   it('recovers atomic ancestor after zero delta and never reuses a released ID', async () => {
     const changes = [

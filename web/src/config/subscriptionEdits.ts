@@ -281,10 +281,7 @@ function validChanges(changes: ConfigChange[], saved: boolean): boolean {
       if (typeof change.id !== 'string' || !change.id || ids.has(change.id)) return false
       ids.add(change.id)
     } else if (saved) return false
-    return (
-      ['set', 'added', 'removed'].includes(change.kind) &&
-      typeof change.blocked === 'boolean'
-    )
+    return ['set', 'added', 'removed'].includes(change.kind) && typeof change.blocked === 'boolean'
   })
 }
 
@@ -313,7 +310,8 @@ function optionalText(value: unknown): boolean {
 function validEntry(row: ConfigFileEntry): boolean {
   if (!object(row) || typeof row.file !== 'string' || typeof row.summary !== 'string') return false
   if (![row.active, row.is_external, row.exists].every((flag) => typeof flag === 'boolean')) return false
-  if (!optionalText(row.label) || !Number.isFinite(row.size) || !Number.isFinite(row.modified_at)) return false
+  if (!optionalText(row.label)) return false
+  if (!Number.isFinite(row.size) || !Number.isFinite(row.modified_at)) return false
   const sub = row.subscription
   if (sub == null) return true
   return (
@@ -339,9 +337,11 @@ export function saveRow(
 ): ConfigFileEntry | undefined {
   if (!object(info) || info.selected_file !== file || typeof info.raw_text !== 'string') return
   if (!Array.isArray(info.files) || !info.files.every(validEntry)) return
-  if (typeof info.config_dir !== 'string' || !strings(info.project_overrides) || !strings(info.warnings)) return
+  if (typeof info.config_dir !== 'string' || !strings(info.project_overrides)) return
+  if (!strings(info.warnings)) return
   if (typeof info.has_jsonc_override !== 'boolean' || !optionalText(info.env_config_override)) return
-  if (!object(info.env_status) || Object.values(info.env_status).some((flag) => typeof flag !== 'boolean')) return
+  if (!object(info.env_status)) return
+  if (Object.values(info.env_status).some((flag) => typeof flag !== 'boolean')) return
   if (!object(info.parsed) || info.parse_error != null) return
   const rows = info.files.filter((row) => row.file === file)
   const row = rows[0]
@@ -356,7 +356,11 @@ export function saveRow(
   return row
 }
 
-type PreviewDecision = { kind: 'reject' } | { kind: 'apply' } | { kind: 'confirm'; hidden: number; visible: number }
+type PreviewDecision =
+  | { kind: 'reject' }
+  | { kind: 'apply' }
+  | { kind: 'confirm'; hidden: number; visible: number }
+
 const reject: PreviewDecision = { kind: 'reject' }
 const apply: PreviewDecision = { kind: 'apply' }
 
@@ -515,14 +519,16 @@ export function reviewPreview(
   const ledger = new Map(edits.changes.map((item) => [item.id!, item]))
   if (!Array.isArray(preview.release_ids) || preview.release_ids.length > ledger.size) return reject
   const next = new Set(preview.release_ids)
-  if (next.size !== preview.release_ids.length || !preview.release_ids.every((id) => ledger.has(id))) return reject
+  if (next.size !== preview.release_ids.length) return reject
+  if (!preview.release_ids.every((id) => ledger.has(id))) return reject
   const previous = new Set(released)
   if (previous.size !== released.length || !released.every((id) => next.has(id))) return reject
   for (const change of preview.changes) {
     if (!change.id) continue
     const path = ledger.get(change.id)?.path
     if (!path || next.has(change.id)) return reject
-    if (path.length && change.path.length && JSON.stringify(path) !== JSON.stringify(change.path)) return reject
+    if (!path.length || !change.path.length) continue
+    if (JSON.stringify(path) !== JSON.stringify(change.path)) return reject
   }
   if (target.kind === 'all') return next.size === ledger.size && !preview.changes.length ? apply : reject
   return reviewItems(saved, ledger, previous, next, target)
