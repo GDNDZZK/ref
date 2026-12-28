@@ -1,0 +1,19 @@
+{
+  "id": 74,
+  "op": "preview_config_reset",
+  "file": "ref.json",
+  "expected_revision": "rev-1",
+  "content": "{\"model\":\"p/a\",\"local\":true,\"extra\":false}\n",
+  "release_ids": [],
+  "target": {
+    "kind": "items",
+    "ids": [
+      "change-1"
+    ],
+    "draft_paths": [
+      [
+        "local"
+      ]
+    ]
+  }
+}

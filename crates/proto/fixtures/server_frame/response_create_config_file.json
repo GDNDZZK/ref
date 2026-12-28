@@ -54,7 +54,21 @@
     "project_overrides": [
       "/home/user/project/.ref/ref.json"
     ],
-    "warnings": []
+    "warnings": [],
+    "subscription_edits": {
+      "revision": "rev-1",
+      "status": "ready",
+      "changes": [
+        {
+          "id": "change-1",
+          "path": [
+            "model"
+          ],
+          "kind": "set",
+          "blocked": false
+        }
+      ]
+    }
   },
   "error": null
 }

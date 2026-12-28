@@ -10,9 +10,9 @@
         "active": true,
         "exists": true,
         "label": "Work",
-        "summary": "1 provider · anthropic/claude-sonnet-4",
+        "summary": "anthropic/claude-sonnet-4",
         "modified_at": 1760000060000,
-        "size": 179,
+        "size": 62,
         "is_external": false,
         "subscription": {
           "name": "Team config",
@@ -35,26 +35,31 @@
       }
     ],
     "selected_file": "ref.json",
-    "raw_text": "{\n  \"$name\": \"Work\",\n  \"model\": \"anthropic/claude-sonnet-4\",\n  \"provider\": {\n    \"anthropic\": {\n      \"options\": {\n        \"apiKey\": \"{env:ANTHROPIC_API_KEY}\"\n      }\n    }\n  }\n}\n",
+    "raw_text": "{\n  \"$name\": \"Work\",\n  \"model\": \"anthropic/claude-sonnet-4\"\n}\n",
     "parsed": {
       "$name": "Work",
-      "model": "anthropic/claude-sonnet-4",
-      "provider": {
-        "anthropic": {
-          "options": {
-            "apiKey": "{env:ANTHROPIC_API_KEY}"
-          }
-        }
-      }
+      "model": "anthropic/claude-sonnet-4"
     },
-    "env_status": {
-      "ANTHROPIC_API_KEY": true
-    },
+    "env_status": {},
     "has_jsonc_override": false,
     "project_overrides": [
       "/home/user/project/.ref/ref.json"
     ],
-    "warnings": []
+    "warnings": [],
+    "subscription_edits": {
+      "revision": "rev-2",
+      "status": "ready",
+      "changes": [
+        {
+          "id": "change-2",
+          "path": [
+            "provider"
+          ],
+          "kind": "removed",
+          "blocked": false
+        }
+      ]
+    }
   },
   "error": null
 }

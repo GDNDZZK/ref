@@ -9,5 +9,6 @@
     "interval_minutes": 60,
     "update_on_startup": true
   },
-  "cwd": "/home/user/project"
+  "cwd": "/home/user/project",
+  "expected_revision": "rev-1"
 }

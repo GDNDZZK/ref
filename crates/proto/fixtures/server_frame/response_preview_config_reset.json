@@ -1,0 +1,23 @@
+{
+  "kind": "response",
+  "id": 74,
+  "ok": true,
+  "result": {
+    "file": "ref.json",
+    "revision": "rev-1",
+    "raw_text": "{\"model\":\"p/b\",\"extra\":false}\n",
+    "release_ids": [
+      "change-1"
+    ],
+    "changes": [
+      {
+        "path": [
+          "extra"
+        ],
+        "kind": "added",
+        "blocked": false
+      }
+    ]
+  },
+  "error": null
+}
