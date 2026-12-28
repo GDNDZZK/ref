@@ -371,6 +371,54 @@ pub fn classify(app: &Path, target: &str) -> Scope {
     detect(app, target).unwrap_or_else(Scope::Blocked)
 }
 
+fn portable_snapshot(path: &Path) -> R<Vec<fs::PortableItem>> {
+    check_product_location(path)?;
+    fs::exclude_portable(path, store::registered_app()?.as_deref())?;
+    fs::walk_portable(path)
+}
+
+/// Only a verified missing final component is an empty destination.
+pub fn check_portable_slot(path: &Path) -> R<bool> {
+    Ok(!portable_snapshot(path)?.is_empty())
+}
+
+pub fn check_portable_tree(path: &Path) -> R<()> {
+    if !check_portable_slot(path)? {
+        return Err(MaintenanceError::new(ErrorKind::Conflict, "missing portable tree"));
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum PortableScratch {
+    Staging,
+    Extracted,
+    Backup,
+}
+
+pub fn clear_portable_scratch(app: &Path, area: PortableScratch) -> R<()> {
+    match classify(app, TARGET) {
+        Scope::Portable => {}
+        Scope::Managed(_) => return Err(identity_error()),
+        Scope::Blocked(error) => return Err(error),
+    }
+    let staging = app.join(".ref-update-staging");
+    let root = match area {
+        PortableScratch::Staging => staging,
+        PortableScratch::Extracted => staging.join("extracted"),
+        PortableScratch::Backup => app.join(".ref-backup"),
+    };
+    let snapshot = portable_snapshot(&root)?;
+    if snapshot.first().is_some_and(|item| !item.dir) {
+        return Err(MaintenanceError::new(ErrorKind::Conflict, "expected portable scratch directory"));
+    }
+    for item in snapshot.iter().rev() {
+        fs::exclude_portable(&root, store::registered_app()?.as_deref())?;
+        fs::remove_portable(&root, item)?;
+    }
+    ensure(fs::portable_id(&root)?.is_none())
+}
+
 pub struct RunGuard {
     _lock: Node,
     owner: Identity,
