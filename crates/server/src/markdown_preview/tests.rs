@@ -335,7 +335,7 @@ async fn mock_isolation_and_revalidation_in_flight() {
     let s = Session::new(info, vec![msg.clone()], cfg.clone(), false, false);
     hub.insert_session(s.clone());
     let request = async |src: &str| get(&hub, &conn, &s.id, &msg.id, 0, &digest(src)).await;
-    assert!(request("inside").await.is_ok());
+    assert_eq!(request("inside").await.unwrap().mime, "image/png");
     assert_eq!(request("../outside").await, Err(Permission));
     assert_eq!(request("../absent").await, Err(Permission));
     assert_eq!(request("https://img.example/test").await, Err(Permission));
