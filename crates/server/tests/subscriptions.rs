@@ -2515,11 +2515,44 @@ fn digest(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
+fn compat_for(tag: &str) -> Option<&'static str> {
+    match tag {
+        "R2" => Some(COMPAT_LAYER),
+        "a3_alias" => Some(r#"{"mode":{"plan":{"disable":false}}}"#),
+        "a4_alias" => Some(r#"{"mode":{"a":{"disable":false}}}"#),
+        "a4_lower" => Some(r#"{"mode":{"a":{"delay":{"bash":0}}}}"#),
+        "spawn_mask" => Some(r#"{"agent":{"a":{"can_spawn":null}}}"#),
+        "fallback_lower" | "fallback_hide" => Some(r#"{"default_agent":"compaction"}"#),
+        "default_mask" => Some(r#"{"agent":{"a":{"model":"q/m"}}}"#),
+        "variant_wire" => Some(r#"{"agent":{"build":{"variant":"v"}}}"#),
+        _ => None,
+    }
+}
+
+fn check_compat(cfg: &std::path::Path, compat: Option<&str>) {
+    let path = cfg.join("opencode.json");
+    match compat {
+        Some(text) => assert!(std::fs::read(path).unwrap() == text.as_bytes()),
+        None => assert!(!path.try_exists().unwrap()),
+    }
+}
+
 async fn check_candidate(
     sample: &MergeSample,
     hub: &Arc<ref_server::Hub>,
     cfg: &std::path::Path,
     expected: EditStatus,
+    observe_held: impl std::future::Future<Output = ()>,
+) {
+    check_candidate_with(sample, hub, cfg, expected, async {}, observe_held).await;
+}
+
+async fn check_candidate_with(
+    sample: &MergeSample,
+    hub: &Arc<ref_server::Hub>,
+    cfg: &std::path::Path,
+    expected: EditStatus,
+    before_refresh: impl std::future::Future<Output = ()>,
     observe_held: impl std::future::Future<Output = ()>,
 ) {
     use ref_proto::{ERR_CONFIG_CONFLICT, ERR_CONFIG_STALE, ERR_CONFIG_TRUST_REQUIRED};
@@ -2536,10 +2569,11 @@ async fn check_candidate(
     let conn = client(hub);
     let initial = info(call(hub, &conn, create_team(&srv.base)).await);
     assert!(initial.subscription_edits.as_ref().unwrap().changes.is_empty());
-    if tag == "R2" {
+    let compat = compat_for(tag);
+    if let Some(text) = compat {
         // Let the store create the private directory first. Keep the same
         // lower layer from before activation through both refreshes and Save.
-        std::fs::write(cfg.join("opencode.json"), COMPAT_LAYER).unwrap();
+        std::fs::write(cfg.join("opencode.json"), text).unwrap();
     }
     let select = Request::SelectConfigFile { file: TEAM.into(), cwd: None };
     let _ = call(hub, &conn, select).await;
@@ -2571,13 +2605,36 @@ async fn check_candidate(
         assert!(edits.changes[0].path.is_empty()); // redacted tombstone
     } else {
         assert!(op["action"]["Put"].is_string());
+        // Project the persisted value, not just the intended edit, onto N in memory.
+        let mut replay = sample.next.clone();
+        let mut target = &mut replay;
+        for &key in sample.path {
+            target = &mut target[key];
+        }
+        *target = serde_json::from_str(op["action"]["Put"].as_str().unwrap()).unwrap();
+        assert!(replay == sample.hypothetical, "{tag}: counterfactual differs from saved Put");
     }
 
+    check_compat(cfg, compat);
+    before_refresh.await;
     let observer = client(hub);
     let _ = conn.out.drain();
     *reply.lock().unwrap() = MockResp::ok_json(next.clone(), Some(NEW_TAG), Some(NEW_DATE));
+    let m4 = matches!(
+        tag,
+        "a3_alias" | "a4_alias" | "a4_lower" | "spawn_mask" | "fallback_lower"
+            | "fallback_hide" | "reload_child" | "reload_disabled" | "default_mask" | "variant_wire"
+    );
     for attempt in 1..=2 {
-        rejected(hub, &conn, refresh(), code, tag).await;
+        if m4 && attempt == 1 {
+            let Err(err) = ref_server::api::handle(hub, &conn, refresh()).await else {
+                panic!("M4_FIRST_REFRESH_ACCEPTED: {tag}");
+            };
+            assert_eq!(err.code, Some(code), "{tag}");
+            assert_private(&err.message);
+        } else {
+            rejected(hub, &conn, refresh(), code, tag).await;
+        }
         let held = info(call(hub, &conn, get_team()).await);
         let edits = held.subscription_edits.as_ref().unwrap();
         assert_ne!(revision(&held), revision(&saved));
@@ -2590,7 +2647,11 @@ async fn check_candidate(
         assert_private(sub.last_error.as_deref().unwrap());
         assert!(held.raw_text.as_bytes() == effective);
         assert!(std::fs::read(cfg.join(TEAM)).unwrap() == effective);
+        check_compat(cfg, compat);
         let state = team_state(cfg);
+        // Fail without dumping either document or the prompt-bearing patch.
+        assert!(state["record"]["base"] == initial.raw_text);
+        assert!(state["record"]["patch"] == old["record"]["patch"]);
         assert_preserved(&old, &state);
         assert_private(state["last_error"].as_str().unwrap());
         let record = &state["record"];
@@ -2658,6 +2719,7 @@ async fn check_candidate(
         Some(exact)
     };
     assert!(before == disk(cfg));
+    check_compat(cfg, compat);
     assert_eq!(srv.hits.load(Ordering::SeqCst), 3);
     no_config_change(&conn);
     no_config_change(&observer);
@@ -2685,6 +2747,7 @@ async fn check_candidate(
     assert_eq!(srv.hits.load(Ordering::SeqCst), 3);
     no_config_change(&conn);
     no_config_change(&observer);
+    check_compat(cfg, compat);
     srv.handle.abort();
 }
 
@@ -2809,6 +2872,7 @@ struct Receivers {
     p: Mock,
     q: Mock,
     spawn: Arc<std::sync::atomic::AtomicBool>,
+    child_id: Mutex<Option<String>>,
 }
 
 impl Receivers {
@@ -2831,7 +2895,7 @@ impl Receivers {
         let p = mock(reply.clone()).await;
         let q = mock(reply).await;
         assert_ne!(p.url, q.url);
-        Self { p, q, spawn }
+        Self { p, q, spawn, child_id: Mutex::new(None) }
     }
 
     async fn check_turn(
@@ -2972,6 +3036,519 @@ async fn subscription_routes_do_not_move_prompts() {
         })
         .await;
     }
+}
+
+fn m4_routes(p: &Mock, q: &Mock) -> Value {
+    json!({
+        "proxy":"direct",
+        "provider":{
+            "p":{"api":"chat","options":{"baseURL":p.url},"models":{"m":{}}},
+            "q":{"api":"chat","options":{"baseURL":q.url},"models":{"m":{}}}
+        }
+    })
+}
+
+fn m4_sample(tag: &'static str, p: &Mock, q: &Mock) -> MergeSample {
+    match tag {
+        "a3_alias" => MergeSample::new(
+            tag,
+            json!({"mode":{"plan":{"disable":true}},"agent":{"plan":{}}}),
+            json!({"mode":{"plan":{"disabled":true}},"agent":{"plan":{}}}),
+            &["permission"], |v| v["permission"] = json!({"edit":"deny"}),
+        ),
+        "a4_alias" => MergeSample::new(
+            tag,
+            json!({"mode":{"a":{"disabled":true}},"agent":{"a":{}}}),
+            json!({"mode":{"a":{"disable":true}},"agent":{"a":{}}}),
+            &["mode", "a", "delay"], |v| v["mode"]["a"]["delay"] = json!(5),
+        ),
+        "a4_lower" => MergeSample::new(
+            tag,
+            json!({"mode":{"a":{"disable":true}},"agent":{"a":{}}}),
+            json!({"mode":{"a":{}},"agent":{"a":{}}}),
+            &["delay"], |v| v["delay"] = json!({"bash":5}),
+        ),
+        "spawn_mask" => MergeSample::new(
+            tag,
+            json!({"agent":{"a":{"spawn":true}}}),
+            json!({"agent":{"a":{"spawn":true}},"mode":{"a":{"can_spawn":true}}}),
+            &["agent", "a", "spawn"], |v| v["agent"]["a"]["spawn"] = json!(false),
+        ),
+        "fallback_lower" | "fallback_hide" | "default_mask" => {
+            let mut base = m4_routes(p, q);
+            base["model"] = json!("p/m");
+            if tag == "default_mask" {
+                base["default_agent"] = json!(BUILD);
+                base["agent"] = json!({"build":{"model":null},"a":{}});
+            } else {
+                base["agent"]["a"] = json!({"model":"q/m","hidden":tag == "fallback_lower"});
+            }
+            let mut next = base.clone();
+            if tag == "default_mask" {
+                next["default_agent"] = json!("a");
+            } else {
+                next["agent"]["a"]["hidden"] = json!(tag == "fallback_hide");
+            }
+            MergeSample::new(tag, base, next, &["instructions"], |v| {
+                v["instructions"] = json!(["note"]);
+            })
+        }
+        "reload_child" | "reload_disabled" | "variant_wire" => {
+            let mut base = m4_routes(p, q);
+            base["agent"][BUILD]["model"] = json!("p/m");
+            if tag == "variant_wire" {
+                base["provider"]["p"]["models"] = json!({
+                    "m":{"variants":{"v":{}}},
+                    "z":{"variants":{"v":{"body":{"model":"u"}}}}
+                });
+            } else {
+                base["agent"]["a"] = json!({});
+                base["agent"]["x"] = json!({"model":"q/m","can_spawn":true});
+                if tag == "reload_disabled" {
+                    base["default_agent"] = json!(BUILD);
+                    base["agent"][BUILD]["disable"] = json!(false);
+                }
+            }
+            let mut next = base.clone();
+            match tag {
+                "reload_child" => {
+                    next["agent"].as_object_mut().unwrap().remove("a");
+                }
+                "reload_disabled" => next["agent"]["a"]["disable"] = json!(true),
+                _ => next["agent"][BUILD]["model"] = json!("p/z"),
+            }
+            MergeSample::new(tag, base, next, &["agent", BUILD, "prompt"], |v| {
+                v["agent"][BUILD]["prompt"] = json!(MARKER);
+            })
+        }
+        "narrow_spawn" => {
+            let base = json!({"agent":{"build":{"can_spawn":true},"a":{"description":"label"}}});
+            let mut next = base.clone();
+            next["retry"] = json!({"max_delay":2});
+            MergeSample::new(tag, base, next, &["agent", BUILD, "can_spawn"], |v| {
+                v["agent"][BUILD]["can_spawn"] = json!(false);
+            })
+        }
+        _ => unreachable!(),
+    }
+}
+
+fn m4_hub(root: &std::path::Path, work: &std::path::Path) -> Arc<ref_server::Hub> {
+    let cfg = root.join("config");
+    let project = work.to_path_buf();
+    let mut opts = hub_options(Config::default(), root);
+    opts.config_dir = Some(cfg.clone());
+    opts.server_cwd = Some(project.clone());
+    opts.config_loader = Arc::new(move |cwd| {
+        assert!(cwd == project.as_path());
+        load_sample(&cfg, &project)
+    });
+    ref_server::Hub::new(opts)
+}
+
+fn m4_rules(tag: &str, loaded: Config, applied: bool, lower: bool) {
+    use ref_config::Action::{Allow, Deny};
+
+    match tag {
+        "a3_alias" => {
+            assert!(loaded.agents.contains_key("plan"));
+            let edit = |path| loaded.permission_for("plan", "edit", path);
+            assert_eq!(edit("x.md"), if lower && applied { Allow } else { Deny });
+            assert_eq!(edit("x.rs"), Deny);
+            assert_eq!(edit("AGENTS.md"), Deny);
+        }
+        "a4_alias" | "a4_lower" => {
+            assert!(loaded.agents.contains_key("a"));
+            // Without K both spellings disable mode; the other case keeps global delay.
+            let delayed = if tag == "a4_alias" { lower && !applied } else { !lower || !applied };
+            assert_eq!(loaded.delay_for("a", "bash"), if delayed { 5.0 } else { 0.0 });
+        }
+        "spawn_mask" => assert_eq!(loaded.agents["a"].can_spawn, lower && applied),
+        _ => unreachable!(),
+    }
+}
+
+fn m4_contains(body: &Value, role: &str, text: &str) -> bool {
+    body["messages"].as_array().unwrap().iter().any(|m| {
+        m["role"] == role && m["content"].as_str().is_some_and(|s| s.contains(text))
+    })
+}
+
+impl Receivers {
+    // Check exactly this ordinary turn, not earlier traffic or automatic title calls.
+    async fn m4_request(
+        &self,
+        hub: &Arc<ref_server::Hub>,
+        s: &Arc<ref_server::session::Session>,
+        wire: &str,
+        system: &str,
+        present: bool,
+    ) {
+        let (receiver, other) = match s.info().model.provider.as_str() {
+            "p" => (&self.p, &self.q),
+            "q" => (&self.q, &self.p),
+            _ => panic!("unexpected provider"),
+        };
+        let start = receiver.count();
+        let absent = other.count();
+        let task = "continue the synthetic task";
+        prompt(hub, s, task);
+        wait_until("ordinary turn", TIMEOUT, || s.lock().run.is_none()).await;
+        assert!(s.info().last_error.is_none());
+        assert_eq!(other.count(), absent);
+        let bodies = receiver.bodies();
+        let [body] = &bodies[start..] else {
+            panic!("expected one ordinary request");
+        };
+        assert!(body["model"] == wire, "wrong wire model");
+        assert!(m4_contains(body, "user", task));
+        assert_eq!(m4_contains(body, "system", system), present);
+    }
+
+    async fn m4_turn(
+        &self,
+        hub: &Arc<ref_server::Hub>,
+        work: &std::path::Path,
+        tag: &str,
+        hypothetical: bool,
+    ) {
+        let lower = hub.opts.config_dir.as_ref().unwrap().join("opencode.json").is_file();
+        let fallback = matches!(tag, "fallback_lower" | "fallback_hide");
+        let use_a = match tag {
+            "fallback_lower" => lower && hypothetical,
+            "fallback_hide" => lower && !hypothetical,
+            "default_mask" => hypothetical,
+            "variant_wire" | "reload_child" | "reload_disabled" => false,
+            _ => unreachable!(),
+        };
+        let agent = if use_a { "a" } else { BUILD };
+        let variant = tag == "variant_wire" && lower;
+        let z = tag == "variant_wire" && hypothetical;
+        let model = if z {
+            "p/z"
+        } else if lower && use_a {
+            "q/m"
+        } else {
+            "p/m"
+        };
+        let wire = match (z, variant) {
+            (true, true) => "u",
+            (true, false) => "z",
+            _ => "m",
+        };
+        let s = ref_server::ops::create_session(
+            hub,
+            ref_server::ops::CreateOpts {
+                cwd: work.to_string_lossy().into_owned(),
+                agent: (!fallback && tag != "default_mask").then(|| BUILD.into()),
+                model: None,
+                name: Some(MAIN_SESSION.into()),
+                unique_suffix: false,
+                parent: None,
+                must_report: false,
+                goal: None,
+            },
+        )
+        .await
+        .unwrap_or_else(|_| panic!("{tag}: session creation failed"));
+        let info = s.info();
+        assert!(info.agent == agent && info.model.key() == model, "{tag}: wrong selection");
+        assert!(info.model.variant.as_deref() == variant.then_some("v"));
+        let cfg = s.lock().cfg.clone();
+        let default = if fallback && lower { "compaction" } else { agent };
+        assert!(cfg.default_agent == default);
+        assert!(cfg.default_model_for(agent).as_ref() == Some(&info.model));
+        self.m4_request(hub, &s, wire, MARKER, true).await;
+    }
+
+    async fn m4_spawn(&self, hub: &Arc<ref_server::Hub>, work: &std::path::Path) {
+        let creator = session(hub, work, "creator", "x").await;
+        assert!(creator.info().agent == "x" && creator.info().model.key() == "q/m");
+        let cfg = creator.lock().cfg.clone();
+        assert!(cfg.model.is_none() && cfg.agents["a"].model.is_none());
+        assert!(cfg.default_model_for("a").unwrap().key() == "p/m");
+        let start = self.q.count();
+        let absent = self.p.count();
+        self.spawn.store(true, Ordering::SeqCst);
+        prompt(hub, &creator, "delegate to a");
+        wait_until("creator turn", TIMEOUT, || creator.lock().run.is_none()).await;
+        assert!(creator.info().last_error.is_none());
+        let mut children = hub
+            .sessions()
+            .into_iter()
+            .filter(|s| s.info().parent.as_ref() == Some(&creator.id));
+        let child = children.next().expect("missing spawned child");
+        assert!(children.next().is_none());
+        wait_until("spawned turn", TIMEOUT, || child.lock().run.is_none()).await;
+        let info = child.info();
+        assert!(info.agent == "a" && info.model.key() == "q/m");
+        assert!(child.lock().model_explicit);
+        assert!(!info.must_report && info.last_error.is_none());
+        assert_eq!(self.p.count(), absent);
+        let bodies = self.q.bodies();
+        let sent = &bodies[start..];
+        assert!(sent.len() >= 2 && m4_contains(&sent[0], "user", "delegate to a"));
+        assert!(sent.iter().all(|b| b["model"] == "m" && !m4_contains(b, "system", MARKER)));
+        assert_eq!(sent.iter().filter(|b| m4_contains(b, "user", "child task")).count(), 1);
+        assert!(self.child_id.lock().unwrap().replace(info.id).is_none());
+    }
+
+    async fn m4_reload(&self, hub: &Arc<ref_server::Hub>, moved: bool) {
+        let id = self.child_id.lock().unwrap().take().unwrap();
+        let original = hub.session(&id).unwrap();
+        assert!(original.info().agent == "a" && original.info().model.key() == "q/m");
+        assert!(original.lock().model_explicit);
+        let before = (self.p.count(), self.q.count());
+        assert!(ref_server::ops::reload_all(hub, None).await.is_ok());
+        assert_eq!((self.p.count(), self.q.count()), before);
+        let child = hub.session(&id).unwrap();
+        assert!(Arc::ptr_eq(&original, &child));
+        let info = child.info();
+        let agent = if moved { BUILD } else { "a" };
+        assert!(info.agent == agent);
+        assert!(info.model.key() == "q/m" && child.lock().model_explicit);
+        assert_eq!(child.lock().cfg.agents.contains_key("a"), !moved);
+        self.m4_request(hub, &child, "m", MARKER, moved).await;
+    }
+}
+
+async fn m4_narrow_case(
+    sample: &MergeSample,
+    mocks: &Receivers,
+    dir: &std::path::Path,
+    work: &std::path::Path,
+) {
+    for (name, value, enabled) in [("base", &sample.base, true), ("draft", &sample.draft, false)] {
+        let cfg = dir.join(name);
+        control_profile(&cfg, value);
+        let loaded = load_sample(&cfg, work);
+        assert!(loaded.default_agent == BUILD);
+        assert_eq!(loaded.agents[BUILD].can_spawn, enabled);
+
+        // Add providers only in separate request controls, never to the subscription.
+        let root = dir.join(format!("routed-{name}"));
+        let mut routed = m4_routes(&mocks.p, &mocks.q);
+        routed["agent"] = value["agent"].clone();
+        control_profile(&root.join("config"), &routed);
+        let hub = m4_hub(&root, work);
+        let s = session(&hub, work, MAIN_SESSION, BUILD).await;
+        assert!(s.info().model.key() == "p/m");
+        let start = mocks.p.count();
+        mocks.m4_request(&hub, &s, "m", "- a: label", enabled).await;
+        let bodies = mocks.p.bodies();
+        let tools = bodies[start]["tools"].as_array().unwrap();
+        assert_eq!(tools.iter().any(|t| t["function"]["name"] == "create_session"), enabled);
+    }
+
+    let reply = Arc::new(Mutex::new(MockResp::ok_json(
+        sample.base.to_string(), Some(OLD_TAG), Some(OLD_DATE),
+    )));
+    let source = reply.clone();
+    let srv = start_http_server(Arc::new(move |_| source.lock().unwrap().clone())).await;
+    let cfg = dir.join("config");
+    let hub = m4_hub(dir, work);
+    let conn = client(&hub);
+    let initial = info(call(&hub, &conn, create_team(&srv.base)).await);
+    assert!(initial.parsed == sample.base);
+    assert!(initial.subscription_edits.as_ref().unwrap().changes.is_empty());
+    let select = Request::SelectConfigFile { file: TEAM.into(), cwd: None };
+    let _ = call(&hub, &conn, select).await;
+    let req = save(&initial, &sample.draft.to_string(), vec![]);
+    let saved = match ref_server::api::handle(&hub, &conn, req).await {
+        Ok(value) => info(value),
+        Err(err) => {
+            assert_private(&err.message);
+            assert_eq!(err.code, Some(ref_proto::ERR_CONFIG_TRUST_REQUIRED));
+            panic!("M4_INITIAL_SAVE_TRUST_REQUIRED: narrow_spawn");
+        }
+    };
+    assert!(saved.files.iter().any(|f| f.active && f.file == TEAM));
+    assert!(saved.parsed == sample.draft);
+    let edits = saved.subscription_edits.as_ref().unwrap();
+    assert_eq!(edits.status, EditStatus::Ready);
+    assert_eq!(edits.changes.len(), 1);
+    let id = edits.changes[0].id.as_ref().unwrap();
+    assert!(!id.is_empty() && !edits.changes[0].blocked);
+    let old = team_state(&cfg);
+    let patch = &old["record"]["patch"];
+    assert_eq!(patch.as_array().unwrap().len(), 1);
+    assert!(patch[0]["id"] == id.as_str() && patch[0]["path"] == json!(sample.path));
+    assert!(patch[0]["action"]["Put"] == "false");
+    assert!(!load_sample(&cfg, work).agents[BUILD].can_spawn);
+
+    let next = sample.next.to_string();
+    *reply.lock().unwrap() = MockResp::ok_json(next.clone(), Some(NEW_TAG), Some(NEW_DATE));
+    let refreshed = info(call(&hub, &conn, refresh()).await);
+    let got = info(call(&hub, &conn, get_team()).await);
+    for view in [&refreshed, &got] {
+        assert!(view.parsed == sample.hypothetical);
+        assert_ne!(revision(view), revision(&saved));
+        let edits = view.subscription_edits.as_ref().unwrap();
+        assert_eq!(edits.status, EditStatus::Ready);
+        assert_eq!(edits.changes.len(), 1);
+        assert!(edits.changes[0].id.as_ref() == Some(id) && !edits.changes[0].blocked);
+    }
+    let state = team_state(&cfg);
+    assert!(state["record"]["base"] == next && state["record"]["patch"] == *patch);
+    assert!(state["record"]["candidate"].is_null());
+    assert!(std::fs::read(cfg.join(TEAM)).unwrap() == got.raw_text.as_bytes());
+    let loaded = load_sample(&cfg, work);
+    assert!(!loaded.agents[BUILD].can_spawn && loaded.default_agent == BUILD);
+    assert_eq!(loaded.retry_max_delay, 2);
+    assert_eq!(srv.hits.load(Ordering::SeqCst), 2);
+    srv.handle.abort();
+}
+
+async fn m4_case(tag: &'static str) {
+    let dir = dunce::canonicalize(temp_dir(tag)).unwrap();
+    let work = dir.join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let mocks = Receivers::new().await;
+    let sample = m4_sample(tag, &mocks.p, &mocks.q);
+    if tag == "narrow_spawn" {
+        m4_narrow_case(&sample, &mocks, &dir, &work).await;
+        return;
+    }
+    let cfg = dir.join("config");
+    let hub = m4_hub(&dir, &work);
+    if matches!(tag, "reload_child" | "reload_disabled") {
+        for (name, moved) in [("old", false), ("if-applied", true)] {
+            let root = dir.join(name);
+            let control = root.join("config");
+            control_profile(&control, &sample.draft);
+            let live = m4_hub(&root, &work);
+            mocks.m4_turn(&live, &work, tag, false).await;
+            mocks.m4_spawn(&live, &work).await;
+            let direct = if tag == "reload_child" && moved {
+                // No inherited model: the direct session follows build's default p.
+                let s = session(&live, &work, "direct", "a").await;
+                assert!(s.info().agent == "a" && s.info().model.key() == "p/m");
+                assert!(!s.lock().model_explicit);
+                mocks.m4_request(&live, &s, "m", MARKER, false).await;
+                Some(s)
+            } else {
+                None
+            };
+            if moved {
+                std::fs::write(control.join(TEAM), sample.hypothetical.to_string()).unwrap();
+            }
+            mocks.m4_reload(&live, moved).await;
+            if let Some(s) = direct {
+                assert!(s.info().agent == BUILD && s.info().model.key() == "p/m");
+                assert!(!s.lock().model_explicit);
+                mocks.m4_request(&live, &s, "m", MARKER, true).await;
+            }
+        }
+        let mut counts = None;
+        check_candidate_with(
+            &sample, &hub, &cfg, EditStatus::TrustRequired,
+            async {
+                mocks.m4_turn(&hub, &work, tag, false).await;
+                mocks.m4_spawn(&hub, &work).await;
+                counts = Some((mocks.p.count(), mocks.q.count()));
+            },
+            async {},
+        )
+        .await;
+        assert_eq!(counts, Some((mocks.p.count(), mocks.q.count())));
+        // reload_all broadcasts, so run it outside the silent refresh/preview checks.
+        let held = disk(&cfg);
+        mocks.m4_reload(&hub, false).await;
+        assert!(held == disk(&cfg));
+        return;
+    }
+
+    let rules = matches!(tag, "a3_alias" | "a4_alias" | "a4_lower" | "spawn_mask");
+    if matches!(tag, "fallback_lower" | "fallback_hide" | "default_mask") {
+        std::fs::write(work.join("note"), MARKER).unwrap();
+    }
+    let compat = compat_for(tag).unwrap();
+    for (name, value, applied) in [
+        ("old", &sample.draft, false),
+        ("if-applied", &sample.hypothetical, true),
+    ] {
+        for layer in [Some(compat), None] {
+            let root = dir.join(name).join(if layer.is_some() { "lower" } else { "bare" });
+            let control = root.join("config");
+            control_profile(&control, value);
+            if let Some(text) = layer {
+                std::fs::write(control.join("opencode.json"), text).unwrap();
+            }
+            check_compat(&control, layer);
+            if rules {
+                m4_rules(tag, load_sample(&control, &work), applied, layer.is_some());
+            } else {
+                mocks.m4_turn(&m4_hub(&root, &work), &work, tag, applied).await;
+            }
+            check_compat(&control, layer);
+        }
+    }
+    let expected = if rules { EditStatus::Conflict } else { EditStatus::TrustRequired };
+    let before = (mocks.p.count(), mocks.q.count());
+    check_candidate(&sample, &hub, &cfg, expected, async {
+        assert_eq!((mocks.p.count(), mocks.q.count()), before);
+        if rules {
+            m4_rules(tag, load_sample(&cfg, &work), false, true);
+        } else {
+            mocks.m4_turn(&hub, &work, tag, false).await;
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn m4_a3_alias() {
+    m4_case("a3_alias").await;
+}
+
+#[tokio::test]
+async fn m4_a4_alias() {
+    m4_case("a4_alias").await;
+}
+
+#[tokio::test]
+async fn m4_a4_lower() {
+    m4_case("a4_lower").await;
+}
+
+#[tokio::test]
+async fn m4_spawn_mask() {
+    m4_case("spawn_mask").await;
+}
+
+#[tokio::test]
+async fn m4_fallback_lower() {
+    m4_case("fallback_lower").await;
+}
+
+#[tokio::test]
+async fn m4_fallback_hide() {
+    m4_case("fallback_hide").await;
+}
+
+#[tokio::test]
+async fn m4_reload_child() {
+    m4_case("reload_child").await;
+}
+
+#[tokio::test]
+async fn m4_reload_disabled() {
+    m4_case("reload_disabled").await;
+}
+
+#[tokio::test]
+async fn m4_default_mask() {
+    m4_case("default_mask").await;
+}
+
+#[tokio::test]
+async fn m4_variant_wire() {
+    m4_case("variant_wire").await;
+}
+
+#[tokio::test]
+async fn m4_narrow_spawn() {
+    m4_case("narrow_spawn").await;
 }
 
 #[tokio::test]
