@@ -83,7 +83,11 @@ pub struct UpdateManager {
 impl UpdateManager {
     pub fn new(is_mock: bool, state_dir: Option<PathBuf>) -> Self {
         #[cfg(windows)]
-        let scope = if is_mock { Ok(None) } else { install::detect_scope() };
+        let scope = if is_mock {
+            Ok(None)
+        } else {
+            install::detect_scope()
+        };
         let layout = if is_mock {
             None
         } else {
@@ -184,7 +188,9 @@ impl UpdateManager {
 
     #[cfg(windows)]
     fn checked_scope(&self) -> install::CheckedScope {
-        if self.is_mock { return Ok(None); }
+        if self.is_mock {
+            return Ok(None);
+        }
         let cached = self.scope.as_ref().map_err(Clone::clone)?;
         let fresh = install::detect_scope()?;
         if cached == &fresh {
@@ -199,7 +205,10 @@ impl UpdateManager {
         let scope = self.checked_scope()?;
         if let Some(owner) = &scope {
             ref_win_install::txn::update_allowed(owner).map_err(|e| e.to_string())?;
-            let state = self.state_dir.as_deref().ok_or("Cannot locate the update state directory")?;
+            let state = self
+                .state_dir
+                .as_deref()
+                .ok_or("Cannot locate the update state directory")?;
             resume::ensure_no_pending(state, owner).map_err(|e| format!("{e:#}"))?;
         }
         Ok(scope)
@@ -212,7 +221,10 @@ impl UpdateManager {
             Ok(Some(owner)) => return install::managed_writable(&owner.app),
             Ok(None) => {
                 if apply::portable_root(&layout.install_dir).is_err()
-                    || ref_win_install::check_portable_slot(&layout.install_dir.join(apply::STAGING_DIR_NAME)).is_err()
+                    || ref_win_install::check_portable_slot(
+                        &layout.install_dir.join(apply::STAGING_DIR_NAME),
+                    )
+                    .is_err()
                 {
                     return false;
                 }
@@ -315,7 +327,11 @@ impl UpdateManager {
         } else if self.is_mock {
             None
         } else {
-            match (self.update_scope(), &st.latest_release, ref_proto::RELEASE_TARGET) {
+            match (
+                self.update_scope(),
+                &st.latest_release,
+                ref_proto::RELEASE_TARGET,
+            ) {
                 (Err(e), _, _) => Some(e),
                 (Ok(Some(owner)), Some(release), Some(target)) if has_update => {
                     install::managed_eligible(&owner, release, target).err()
@@ -333,10 +349,7 @@ impl UpdateManager {
         } else if let Some(cached) = self.cached_writable() {
             cached
         } else {
-            let ok = self
-                .layout
-                .as_ref()
-                .is_some_and(|l| self.probe_layout(l));
+            let ok = self.layout.as_ref().is_some_and(|l| self.probe_layout(l));
             self.set_cached_writable(ok);
             ok
         };
@@ -429,7 +442,8 @@ impl UpdateManager {
                 hub.broadcast_update_status(&status);
 
                 if cfg.update.auto_download
-                    && (!cfg!(windows) || (status.phase != UpdatePhase::Error && status.error.is_none()))
+                    && (!cfg!(windows)
+                        || (status.phase != UpdatePhase::Error && status.error.is_none()))
                     && status.can_apply_update
                     && let (Some(rel), Some(layout), Some(target)) =
                         (release, self.layout.clone(), ref_proto::RELEASE_TARGET)
@@ -1000,7 +1014,9 @@ impl UpdateManager {
                 let msg = format!("{e:#}");
                 tracing::error!("update failed: {msg}");
                 #[cfg(windows)]
-                if hub_clone.shutdown.is_cancelled() && matches!(&hub_clone.update.scope, Ok(Some(_))) {
+                if hub_clone.shutdown.is_cancelled()
+                    && matches!(&hub_clone.update.scope, Ok(Some(_)))
+                {
                     return;
                 }
                 fail_pending_update_tool(&hub_clone, &msg);
@@ -1086,7 +1102,12 @@ async fn run_apply_pipeline(
     state_dir: &std::path::Path,
 ) -> anyhow::Result<()> {
     #[cfg(windows)]
-    if hub.update.checked_scope().map_err(anyhow::Error::msg)?.is_some() {
+    if hub
+        .update
+        .checked_scope()
+        .map_err(anyhow::Error::msg)?
+        .is_some()
+    {
         return managed::run_pipeline(hub, release, layout, proxy, state_dir).await;
     }
 
@@ -1236,34 +1257,56 @@ mod tests {
         let dir = std::env::temp_dir().join(crate::util::random_hex(16));
         let hub = make_test_hub(&dir, "https://example.invalid", false, "restart");
         let release = github::GithubRelease {
-            tag: "v9.0.0".into(), name: None, body: None, published_at: None,
-            html_url: String::new(), prerelease: false, assets: Vec::new(),
+            tag: "v9.0.0".into(),
+            name: None,
+            body: None,
+            published_at: None,
+            html_url: String::new(),
+            prerelease: false,
+            assets: Vec::new(),
         };
         let layout = install::InstallLayout {
-            kind: install::PackageKind::All, install_dir: dir.clone(), macos_app_only: false,
+            kind: install::PackageKind::All,
+            install_dir: dir.clone(),
+            macos_app_only: false,
         };
         hub.update.set_post_update_error("restart failed".into());
         for restoring in [false, true] {
             lock(&hub.update.state).restoring = restoring;
-            hub.update.predownload_in_background(&hub, &release, &layout, install::windows_target(),
-                &ref_config::ProxyConfig::Direct).await;
+            hub.update
+                .predownload_in_background(
+                    &hub,
+                    &release,
+                    &layout,
+                    install::windows_target(),
+                    &ref_config::ProxyConfig::Direct,
+                )
+                .await;
             let status = hub.update.status_for(true);
             assert_eq!(status.phase, UpdatePhase::Error);
             assert_eq!(status.error.as_deref(), Some("restart failed"));
-            if restoring { assert!(!status.can_apply_update); }
+            if restoring {
+                assert!(!status.can_apply_update);
+            }
         }
-        if dir.exists() { std::fs::remove_dir_all(dir).unwrap(); }
+        if dir.exists() {
+            std::fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     #[cfg(all(windows, ref_setup_fixture))]
     #[test]
     fn managed_preflight_precedes_probe() {
-        let app = std::path::Path::new(env!("REF_SETUP_FIXTURE_ROOT")).join("handoff").join("ref");
+        let app = std::path::Path::new(env!("REF_SETUP_FIXTURE_ROOT"))
+            .join("handoff")
+            .join("ref");
         let mut manager = UpdateManager::new(false, None);
         manager.scope = Ok(Some(fixture_owner(&app)));
         manager.set_cached_writable(true);
         let layout = install::InstallLayout {
-            kind: install::PackageKind::All, install_dir: app, macos_app_only: false,
+            kind: install::PackageKind::All,
+            install_dir: app,
+            macos_app_only: false,
         };
         assert!(manager.checked_scope().is_err());
         assert!(!manager.probe_layout(&layout));
@@ -1273,7 +1316,10 @@ mod tests {
         lock(&manager.state).phase = UpdatePhase::Downloading;
         let busy = manager.status_for(true);
         assert!(!busy.can_apply_update);
-        assert_eq!(busy.cannot_apply_reason.as_deref(), Some("Update already in progress"));
+        assert_eq!(
+            busy.cannot_apply_reason.as_deref(),
+            Some("Update already in progress")
+        );
     }
 
     #[test]

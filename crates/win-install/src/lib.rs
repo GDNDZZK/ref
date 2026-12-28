@@ -10,10 +10,10 @@ use std::str::FromStr;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
-pub mod fs;
-pub mod package;
 mod entries;
+pub mod fs;
 mod gui_gate;
+pub mod package;
 mod store;
 pub mod txn;
 
@@ -48,7 +48,13 @@ pub struct MaintenanceError {
 
 impl MaintenanceError {
     pub fn new(kind: ErrorKind, stage: &'static str) -> Self {
-        Self { kind, stage, code: None, path: None, binding: None }
+        Self {
+            kind,
+            stage,
+            code: None,
+            path: None,
+            binding: None,
+        }
     }
 
     fn bound(mut self, owner: &Identity) -> Self {
@@ -94,16 +100,28 @@ impl From<io::Error> for MaintenanceError {
             Some(39 | 112 | 206) => ErrorKind::Capacity,
             _ => ErrorKind::Io,
         };
-        Self { kind, stage: "file operation", code, path: None, binding: None }
+        Self {
+            kind,
+            stage: "file operation",
+            code,
+            path: None,
+            binding: None,
+        }
     }
 }
 
 fn identity_error() -> MaintenanceError {
-    MaintenanceError::new(ErrorKind::Identity, "verify .ref-setup and uninstall registration")
+    MaintenanceError::new(
+        ErrorKind::Identity,
+        "verify .ref-setup and uninstall registration",
+    )
 }
 
 fn recovery() -> MaintenanceError {
-    MaintenanceError::new(ErrorKind::NeedsRecovery, "verify installation; retry .ref-setup\\ref-maint.exe recover")
+    MaintenanceError::new(
+        ErrorKind::NeedsRecovery,
+        "verify installation; retry .ref-setup\\ref-maint.exe recover",
+    )
 }
 
 fn ensure(ok: bool) -> R<()> {
@@ -253,8 +271,14 @@ impl Identity {
     }
 
     fn verify(&self, key: &store::Key, uninstalling: bool) -> R<()> {
-        ensure(self.schema == 1 && self.app_id == APP_ID && self.sid == fs::user_sid()?
-            && self.kind == "all" && self.target == TARGET && self.install_id.0 != [0; 16])?;
+        ensure(
+            self.schema == 1
+                && self.app_id == APP_ID
+                && self.sid == fs::user_sid()?
+                && self.kind == "all"
+                && self.target == TARGET
+                && self.install_id.0 != [0; 16],
+        )?;
         ensure(!self.initial_version.is_empty() && self.initial_version.len() < 128)?;
         check_app(&self.app)?;
         let app = required(&self.app, Mode::Read)?;
@@ -270,8 +294,10 @@ impl Identity {
         let maint = self.checked(MAINT, self.maintenance_id, false, Mode::Read)?;
         let launcher = self.checked(LAUNCHER, self.launcher_id, false, Mode::Read)?;
         ensure(launcher.ancestor(&self.control_path().join("bin")) == Some(self.bin))?;
-        ensure(digest(maint.file())? == self.maint_sha256
-            && digest(launcher.file())? == self.launcher_sha256)?;
+        ensure(
+            digest(maint.file())? == self.maint_sha256
+                && digest(launcher.file())? == self.launcher_sha256,
+        )?;
         let (exe, dat) = uninstall_files(&control, &self.uninstaller, uninstalling)?;
         self.check(&exe, self.uninstall_id, false)?;
         self.check(&dat, self.uninstall_data, false)?;
@@ -283,7 +309,9 @@ fn check_product_location(app: &Path) -> R<()> {
     use std::path::Component;
 
     if app.components().any(|part| match part {
-        Component::Normal(name) => name.as_encoded_bytes().eq_ignore_ascii_case(CONTROL.as_bytes()),
+        Component::Normal(name) => name
+            .as_encoded_bytes()
+            .eq_ignore_ascii_case(CONTROL.as_bytes()),
         Component::ParentDir => true,
         _ => false,
     }) {
@@ -292,7 +320,9 @@ fn check_product_location(app: &Path) -> R<()> {
     #[cfg(ref_setup_fixture)]
     {
         let root = Path::new(env!("REF_SETUP_FIXTURE_ROOT"));
-        ensure(root.is_absolute() && root.parent().is_some() && app.starts_with(root) && app != root)?;
+        ensure(
+            root.is_absolute() && root.parent().is_some() && app.starts_with(root) && app != root,
+        )?;
         let anchor = required(root, Mode::Read)?;
         ensure(anchor.is_dir())?;
     }
@@ -357,7 +387,10 @@ fn read_identity(app: &Path, uninstalling: bool) -> R<Identity> {
     node.file().take(32769).read_to_end(&mut bytes)?;
     let owner: Identity = serde_json::from_slice(&bytes).map_err(|_| identity_error())?;
     owner.check(&node, owner.identity_file, false)?;
-    ensure(owner.app.as_os_str() == app.as_os_str() && serde_json::to_vec(&owner).ok().as_ref() == Some(&bytes))?;
+    ensure(
+        owner.app.as_os_str() == app.as_os_str()
+            && serde_json::to_vec(&owner).ok().as_ref() == Some(&bytes),
+    )?;
     key.anchors(owner.install_id, Digest(Sha256::digest(&bytes).into()))?;
     owner.verify(&key, uninstalling)?;
     Ok(owner)
@@ -391,7 +424,10 @@ pub fn check_portable_slot(path: &Path) -> R<bool> {
 
 pub fn check_portable_tree(path: &Path) -> R<()> {
     if !check_portable_slot(path)? {
-        return Err(MaintenanceError::new(ErrorKind::Conflict, "missing portable tree"));
+        return Err(MaintenanceError::new(
+            ErrorKind::Conflict,
+            "missing portable tree",
+        ));
     }
     Ok(())
 }
@@ -417,7 +453,10 @@ pub fn clear_portable_scratch(app: &Path, area: PortableScratch) -> R<()> {
     };
     let snapshot = portable_snapshot(&root)?;
     if snapshot.first().is_some_and(|item| !item.dir) {
-        return Err(MaintenanceError::new(ErrorKind::Conflict, "expected portable scratch directory"));
+        return Err(MaintenanceError::new(
+            ErrorKind::Conflict,
+            "expected portable scratch directory",
+        ));
     }
     for item in snapshot.iter().rev() {
         fs::exclude_portable(&root, store::registered_app()?.as_deref())?;
@@ -443,17 +482,25 @@ fn empty_lock(file: &File) -> R<()> {
 }
 
 pub fn enter_product(exe: &Path) -> io::Result<Option<RunGuard>> {
-    let app = exe.parent().ok_or_else(|| io::Error::other(identity_error()))?;
+    let app = exe
+        .parent()
+        .ok_or_else(|| io::Error::other(identity_error()))?;
     match classify(app, TARGET) {
         Scope::Portable => Ok(None),
         Scope::Blocked(e) => Err(io::Error::other(e)),
         Scope::Managed(owner) => {
-            let guard = owner.checked("run.lock", owner.run, false, Mode::RunRead)
+            let guard = owner
+                .checked("run.lock", owner.run, false, Mode::RunRead)
                 .map_err(io::Error::other)?;
             empty_lock(guard.file()).map_err(io::Error::other)?;
-            identity(app).and_then(|now| ensure(now == owner)).map_err(io::Error::other)?;
+            identity(app)
+                .and_then(|now| ensure(now == owner))
+                .map_err(io::Error::other)?;
             store::guard(&owner).map_err(io::Error::other)?;
-            Ok(Some(RunGuard { _lock: guard, owner }))
+            Ok(Some(RunGuard {
+                _lock: guard,
+                owner,
+            }))
         }
     }
 }
@@ -489,7 +536,11 @@ impl Locked {
 
     pub fn exclusive_run(&mut self) -> R<()> {
         if self.run.is_none() {
-            self.run = Some(self.owner.checked("run.lock", self.owner.run, false, Mode::Exclusive)?);
+            self.run =
+                Some(
+                    self.owner
+                        .checked("run.lock", self.owner.run, false, Mode::Exclusive)?,
+                );
         }
         self.recheck()
     }
@@ -521,13 +572,24 @@ fn acquire(owner: &Identity, inherited: Option<File>, uninstalling: bool) -> R<L
     let work = owner.checked("work", owner.work, true, Mode::Read)?;
     let writer = match inherited {
         Some(file) => {
-            fs::check_writer(&file, &owner.control_path().join("writer.lock"), owner.writer)?;
+            fs::check_writer(
+                &file,
+                &owner.control_path().join("writer.lock"),
+                owner.writer,
+            )?;
             Writer::Inherited(file)
         }
-        None => Writer::Original(owner.checked("writer.lock", owner.writer, false, Mode::Exclusive)?),
+        None => {
+            Writer::Original(owner.checked("writer.lock", owner.writer, false, Mode::Exclusive)?)
+        }
     };
     let root = Locked {
-        owner: owner.clone(), app, control, work, writer, run: None,
+        owner: owner.clone(),
+        app,
+        control,
+        work,
+        writer,
+        run: None,
         uninstalling,
         poisoned: std::sync::atomic::AtomicBool::new(false),
     };
@@ -546,7 +608,13 @@ pub fn lock(owner: &Identity, exclusive_run: bool) -> R<Locked> {
 pub fn adopt(tx: Id, writer: File) -> R<Locked> {
     let exe = std::env::current_exe()?;
     let app = exe.ancestors().nth(4).ok_or_else(identity_error)?;
-    ensure(exe == app.join(CONTROL).join("work").join(tx.to_string()).join("updater.exe"))?;
+    ensure(
+        exe == app
+            .join(CONTROL)
+            .join("work")
+            .join(tx.to_string())
+            .join("updater.exe"),
+    )?;
     let root = acquire(&identity(app)?, Some(writer), false)?;
     txn::verify_helper(&root, tx)?;
     Ok(root)
@@ -566,22 +634,37 @@ fn forbidden_location(path: &Path) -> R<bool> {
     };
     let upper = |p: &Path| -> R<PathBuf> {
         let text = p.to_str().ok_or_else(identity_error)?;
-        Ok(PathBuf::from(text.trim_start_matches(r"\\?\").replace('/', "\\").to_uppercase()))
+        Ok(PathBuf::from(
+            text.trim_start_matches(r"\\?\")
+                .replace('/', "\\")
+                .to_uppercase(),
+        ))
     };
     let path = upper(path)?;
-    if path.starts_with(upper(&std::env::temp_dir())?) { return Ok(true) }
+    if path.starts_with(upper(&std::env::temp_dir())?) {
+        return Ok(true);
+    }
     for folder in [FOLDERID_Downloads, FOLDERID_Windows] {
         let mut ptr = std::ptr::null_mut();
         // Only compare the configured exclusion; Downloads may be absent or redirected.
         // Actual target and ancestor permissions are checked separately through fs::open.
         let hr = unsafe {
-            SHGetKnownFolderPath(&folder, KF_FLAG_DONT_VERIFY as u32, std::ptr::null_mut(), &mut ptr)
+            SHGetKnownFolderPath(
+                &folder,
+                KF_FLAG_DONT_VERIFY as u32,
+                std::ptr::null_mut(),
+                &mut ptr,
+            )
         };
-        if hr < 0 || ptr.is_null() { return Err(identity_error()) }
+        if hr < 0 || ptr.is_null() {
+            return Err(identity_error());
+        }
         // Shell returns a NUL-terminated string in a task allocation.
         let result = unsafe {
             let mut len = 0;
-            while *ptr.add(len) != 0 { len += 1; }
+            while *ptr.add(len) != 0 {
+                len += 1;
+            }
             let value = String::from_utf16(std::slice::from_raw_parts(ptr, len));
             CoTaskMemFree(ptr.cast());
             value
@@ -607,14 +690,28 @@ fn probe_target(path: &Path) -> R<bool> {
 /// The only operation allowed to create shared ancestors. It never creates either target.
 pub fn preflight(app: &Path, portable: bool, create_root: bool) -> R<bool> {
     fs::user_sid()?;
-    if store::Key::open(false)?.is_some() { return Err(identity_error()) }
+    if store::Key::open(false)?.is_some() {
+        return Err(identity_error());
+    }
     check_app(app).map_err(field("app"))?;
     let root = app.parent().ok_or_else(identity_error)?;
-    let end = root.file_name().and_then(|s| s.to_str()).ok_or_else(identity_error)?;
-    if end.eq_ignore_ascii_case("ref") || end.eq_ignore_ascii_case("git") || forbidden_location(root)? {
+    let end = root
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(identity_error)?;
+    if end.eq_ignore_ascii_case("ref")
+        || end.eq_ignore_ascii_case("git")
+        || forbidden_location(root)?
+    {
         return Err(MaintenanceError::new(ErrorKind::UnsafePath, "root"));
     }
-    if root.to_str().ok_or_else(identity_error)?.encode_utf16().count() > 200 {
+    if root
+        .to_str()
+        .ok_or_else(identity_error)?
+        .encode_utf16()
+        .count()
+        > 200
+    {
         return Err(MaintenanceError::new(ErrorKind::Capacity, "root"));
     }
     let created = probe_target(app).map_err(field("app"))?;
@@ -624,8 +721,15 @@ pub fn preflight(app: &Path, portable: bool, create_root: bool) -> R<bool> {
     let mut pending = Vec::new();
     let mut parent_path = root;
     let mut parent = loop {
-        if let Some(p) = fs::open(parent_path, Mode::Read).map_err(field("root"))? { break p; }
-        pending.push(parent_path.file_name().and_then(|s| s.to_str()).ok_or_else(identity_error)?);
+        if let Some(p) = fs::open(parent_path, Mode::Read).map_err(field("root"))? {
+            break p;
+        }
+        pending.push(
+            parent_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .ok_or_else(identity_error)?,
+        );
         parent_path = parent_path.parent().ok_or_else(identity_error)?;
     };
     fs::writable(&parent).map_err(field("root"))?;

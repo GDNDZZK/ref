@@ -191,7 +191,12 @@ fn main() {
         let result = if cli.mock {
             serve_mock(cli.port, cli.idle_timeout).await
         } else {
-            serve(cli, #[cfg(windows)] expected).await
+            serve(
+                cli,
+                #[cfg(windows)]
+                expected,
+            )
+            .await
         };
         match result {
             Ok(()) => instance::EXIT_OK,

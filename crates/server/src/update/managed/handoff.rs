@@ -12,19 +12,21 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
 use windows_sys::Win32::Foundation::{
-    DUPLICATE_SAME_ACCESS, DuplicateHandle, ERROR_IO_PENDING, ERROR_NOT_FOUND, ERROR_PIPE_CONNECTED,
-    GENERIC_READ, GENERIC_WRITE, GetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT,
-    INVALID_HANDLE_VALUE, LocalFree, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    DUPLICATE_SAME_ACCESS, DuplicateHandle, ERROR_IO_PENDING, ERROR_NOT_FOUND,
+    ERROR_PIPE_CONNECTED, GENERIC_READ, GENERIC_WRITE, GetHandleInformation, HANDLE,
+    HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, LocalFree, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidA, ConvertStringSecurityDescriptorToSecurityDescriptorA, SDDL_REVISION_1,
 };
 use windows_sys::Win32::Security::{
-    GetTokenInformation, SECURITY_ATTRIBUTES, SECURITY_MAX_SID_SIZE, TOKEN_QUERY, TOKEN_USER, TokenUser,
+    GetTokenInformation, SECURITY_ATTRIBUTES, SECURITY_MAX_SID_SIZE, TOKEN_QUERY, TOKEN_USER,
+    TokenUser,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FILE_TYPE_DISK, GetFileType,
-    OPEN_EXISTING, PIPE_ACCESS_DUPLEX, ReadFile, SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT, WriteFile,
+    OPEN_EXISTING, PIPE_ACCESS_DUPLEX, ReadFile, SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT,
+    WriteFile,
 };
 use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows_sys::Win32::System::Pipes::{
@@ -45,13 +47,25 @@ const PIPE_BUFFER: u32 = 4096;
 const NONCE_LEN: usize = 32;
 
 fn ok(result: i32) -> io::Result<()> {
-    if result == 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+    if result == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
 }
 
 fn pipe_name(nonce: &str) -> Result<Vec<u16>> {
-    ensure!(nonce.len() == NONCE_LEN && nonce.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
-        "invalid update channel name");
-    Ok(format!(r"\\.\pipe\ref-update-{nonce}").encode_utf16().chain([0]).collect())
+    ensure!(
+        nonce.len() == NONCE_LEN
+            && nonce
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+        "invalid update channel name"
+    );
+    Ok(format!(r"\\.\pipe\ref-update-{nonce}")
+        .encode_utf16()
+        .chain([0])
+        .collect())
 }
 
 fn user_sid() -> Result<String> {
@@ -60,17 +74,29 @@ fn user_sid() -> Result<String> {
         token: TOKEN_USER,
         sid: [u8; SECURITY_MAX_SID_SIZE as usize],
     }
-    let mut user = User { token: TOKEN_USER::default(), sid: [0; SECURITY_MAX_SID_SIZE as usize] };
+    let mut user = User {
+        token: TOKEN_USER::default(),
+        sid: [0; SECURITY_MAX_SID_SIZE as usize],
+    };
     let mut token = null_mut();
     let mut len = 0;
     let mut text = null_mut();
     // SAFETY: aligned buffer includes space for the complete SID. Conversion
     // runs while that buffer is live, and the returned local string is copied.
     let sid = unsafe {
-        ok(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token))?;
+        ok(OpenProcessToken(
+            GetCurrentProcess(),
+            TOKEN_QUERY,
+            &mut token,
+        ))?;
         let token = OwnedHandle::from_raw_handle(token);
-        ok(GetTokenInformation(token.as_raw_handle(), TokenUser, (&raw mut user).cast(),
-            size_of::<User>() as u32, &mut len))?;
+        ok(GetTokenInformation(
+            token.as_raw_handle(),
+            TokenUser,
+            (&raw mut user).cast(),
+            size_of::<User>() as u32,
+            &mut len,
+        ))?;
         ok(ConvertSidToStringSidA(user.token.User.Sid, &mut text))?;
         let sid = CStr::from_ptr(text.cast()).to_owned();
         ensure!(LocalFree(text.cast()).is_null(), "cannot release SID");
@@ -89,7 +115,9 @@ pub(in crate::update) fn check_private(file: &File) -> Result<()> {
         ACCESS_ALLOWED_ACE, ACE_HEADER, DACL_SECURITY_INFORMATION, GetAce, INHERIT_ONLY_ACE,
         IsValidAcl, IsValidSid, OWNER_SECURITY_INFORMATION, PSID,
     };
-    use windows_sys::Win32::System::SystemServices::{ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE};
+    use windows_sys::Win32::System::SystemServices::{
+        ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE,
+    };
 
     let user = user_sid()?;
     let mut owner = null_mut();
@@ -97,43 +125,76 @@ pub(in crate::update) fn check_private(file: &File) -> Result<()> {
     let mut descriptor = null_mut();
     // SAFETY: the descriptor owns both pointers and all ACEs until LocalFree.
     let code = unsafe {
-        GetSecurityInfo(file.as_raw_handle(), SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
-            &mut owner, null_mut(), &mut acl, null_mut(), &mut descriptor)
+        GetSecurityInfo(
+            file.as_raw_handle(),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            &mut owner,
+            null_mut(),
+            &mut acl,
+            null_mut(),
+            &mut descriptor,
+        )
     };
-    if code != 0 { return Err(io::Error::from_raw_os_error(code as i32).into()); }
+    if code != 0 {
+        return Err(io::Error::from_raw_os_error(code as i32).into());
+    }
     let trusted = |sid: PSID, inherit_only: bool| -> Result<()> {
         let mut text = null_mut();
         let name = unsafe {
-            ensure!(!sid.is_null() && IsValidSid(sid) != 0, "invalid handoff SID");
+            ensure!(
+                !sid.is_null() && IsValidSid(sid) != 0,
+                "invalid handoff SID"
+            );
             ok(ConvertSidToStringSidA(sid, &mut text))?;
             let name = CStr::from_ptr(text.cast()).to_owned();
-            ensure!(LocalFree(text.cast()).is_null(), "cannot release handoff SID");
+            ensure!(
+                LocalFree(text.cast()).is_null(),
+                "cannot release handoff SID"
+            );
             name
         };
         let sid = name.to_str()?;
-        ensure!(sid == user || matches!(sid, "S-1-5-18" | "S-1-5-32-544")
-            || (inherit_only && sid == "S-1-3-0"), "update handoff is not private");
+        ensure!(
+            sid == user
+                || matches!(sid, "S-1-5-18" | "S-1-5-32-544")
+                || (inherit_only && sid == "S-1-3-0"),
+            "update handoff is not private"
+        );
         Ok(())
     };
     let result = (|| -> Result<()> {
         trusted(owner, false)?;
         unsafe {
-            ensure!(!acl.is_null() && IsValidAcl(acl) != 0, "invalid handoff DACL");
+            ensure!(
+                !acl.is_null() && IsValidAcl(acl) != 0,
+                "invalid handoff DACL"
+            );
             for index in 0..(*acl).AceCount {
                 let mut entry = null_mut();
                 ok(GetAce(acl, index.into(), &mut entry))?;
                 let header = &*entry.cast::<ACE_HEADER>();
-                if u32::from(header.AceType) == ACCESS_DENIED_ACE_TYPE { continue; }
-                ensure!(u32::from(header.AceType) == ACCESS_ALLOWED_ACE_TYPE
-                    && usize::from(header.AceSize) >= size_of::<ACCESS_ALLOWED_ACE>(),
-                    "unsupported handoff permission");
+                if u32::from(header.AceType) == ACCESS_DENIED_ACE_TYPE {
+                    continue;
+                }
+                ensure!(
+                    u32::from(header.AceType) == ACCESS_ALLOWED_ACE_TYPE
+                        && usize::from(header.AceSize) >= size_of::<ACCESS_ALLOWED_ACE>(),
+                    "unsupported handoff permission"
+                );
                 let ace = entry.cast::<ACCESS_ALLOWED_ACE>();
-                trusted((&raw mut (*ace).SidStart).cast(), u32::from(header.AceFlags) & INHERIT_ONLY_ACE != 0)?;
+                trusted(
+                    (&raw mut (*ace).SidStart).cast(),
+                    u32::from(header.AceFlags) & INHERIT_ONLY_ACE != 0,
+                )?;
             }
         }
         Ok(())
     })();
-    ensure!(unsafe { LocalFree(descriptor) }.is_null(), "cannot release handoff descriptor");
+    ensure!(
+        unsafe { LocalFree(descriptor) }.is_null(),
+        "cannot release handoff descriptor"
+    );
     result
 }
 
@@ -144,14 +205,30 @@ fn launch(exe: &Path, nonce: &str) -> Result<OwnedHandle> {
     let args = "--apply-owned ";
     #[cfg(test)]
     let args = "--exact update::managed::handoff::tests::directed_round_trip --skip child-channel:";
-    let mut command: Vec<u16> = format!("updater.exe {args}{nonce}").encode_utf16().chain([0]).collect();
-    let startup = STARTUPINFOW { cb: size_of::<STARTUPINFOW>() as u32, ..Default::default() };
+    let mut command: Vec<u16> = format!("updater.exe {args}{nonce}")
+        .encode_utf16()
+        .chain([0])
+        .collect();
+    let startup = STARTUPINFOW {
+        cb: size_of::<STARTUPINFOW>() as u32,
+        ..Default::default()
+    };
     let mut info = PROCESS_INFORMATION::default();
     // SAFETY: the image and writable command are terminated and remain valid
     // through creation. No handle inheritance, no PATH resolution.
     unsafe {
-        ok(CreateProcessW(image.as_ptr(), command.as_mut_ptr(), null(), null(), 0,
-            CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW, null(), null(), &startup, &mut info))?;
+        ok(CreateProcessW(
+            image.as_ptr(),
+            command.as_mut_ptr(),
+            null(),
+            null(),
+            0,
+            CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW,
+            null(),
+            null(),
+            &startup,
+            &mut info,
+        ))?;
         drop(OwnedHandle::from_raw_handle(info.hThread));
         Ok(OwnedHandle::from_raw_handle(info.hProcess))
     }
@@ -166,8 +243,10 @@ fn check_disk(raw: HANDLE) -> Result<()> {
     // SAFETY: both queries validate the handle in this process.
     unsafe {
         ok(GetHandleInformation(raw, &mut flags))?;
-        ensure!(flags & HANDLE_FLAG_INHERIT == 0 && GetFileType(raw) == FILE_TYPE_DISK,
-            "expected a private writer");
+        ensure!(
+            flags & HANDLE_FLAG_INHERIT == 0 && GetFileType(raw) == FILE_TYPE_DISK,
+            "expected a private writer"
+        );
     }
     Ok(())
 }
@@ -178,8 +257,15 @@ fn send_writer(child: &OwnedHandle, writer: &File) -> Result<u64> {
     // SAFETY: the returned value belongs only to the live child. Never close
     // that value here, even if a subsequent frame write fails.
     unsafe {
-        ok(DuplicateHandle(GetCurrentProcess(), writer.as_raw_handle(), child.as_raw_handle(),
-            &mut remote, 0, 0, DUPLICATE_SAME_ACCESS))?;
+        ok(DuplicateHandle(
+            GetCurrentProcess(),
+            writer.as_raw_handle(),
+            child.as_raw_handle(),
+            &mut remote,
+            0,
+            0,
+            DUPLICATE_SAME_ACCESS,
+        ))?;
     }
     Ok(remote as usize as u64)
 }
@@ -208,7 +294,9 @@ impl Handoff {
         drop(self.channel);
         let remaining = until.saturating_duration_since(Instant::now()).as_millis() as u32;
         if unsafe { WaitForSingleObject(self.child.as_raw_handle(), remaining) } != WAIT_OBJECT_0 {
-            tracing::warn!("updater exit not confirmed; cancellation must preserve any occupied files");
+            tracing::warn!(
+                "updater exit not confirmed; cancellation must preserve any occupied files"
+            );
         }
     }
 
@@ -218,7 +306,9 @@ impl Handoff {
 
     pub(super) fn go(self) -> Result<(), GoFailure> {
         if unsafe { WaitForSingleObject(self.child.as_raw_handle(), 0) } != WAIT_TIMEOUT {
-            return Err(GoFailure::NotSent(io::Error::other("updater unavailable before GO")));
+            return Err(GoFailure::NotSent(io::Error::other(
+                "updater unavailable before GO",
+            )));
         }
         let until = Instant::now() + READY_TIMEOUT;
         let result = match self.channel.transfer(Operation::Write(b"G"), until) {
@@ -227,14 +317,19 @@ impl Handoff {
             Ok(_) => Err(GoFailure::Uncertain(io::Error::other("invalid GO count"))),
             Err(e) => Err(e),
         };
-        if matches!(&result, Err(GoFailure::NotSent(_))) { self.disconnect(until); }
+        if matches!(&result, Err(GoFailure::NotSent(_))) {
+            self.disconnect(until);
+        }
         result
     }
 }
 
 pub(super) fn spawn_managed(exe: &Path, writer: &File, plan: &ManagedPlan) -> Result<Handoff> {
     let bytes = serde_json::to_vec(plan)?;
-    ensure!(!bytes.is_empty() && bytes.len() <= MAX_PLAN, "restart context too large");
+    ensure!(
+        !bytes.is_empty() && bytes.len() <= MAX_PLAN,
+        "restart context too large"
+    );
     let until = Instant::now() + READY_TIMEOUT;
     let nonce = crate::util::random_hex(NONCE_LEN);
     let channel = Channel::listen(&nonce)?;
@@ -247,7 +342,10 @@ pub(super) fn spawn_managed(exe: &Path, writer: &File, plan: &ManagedPlan) -> Re
         channel.write_all(&bytes, until)?;
         let mut ready = [0];
         channel.read_exact(&mut ready, until)?;
-        ensure!(ready == *b"R" && Instant::now() < until, "invalid or late updater READY");
+        ensure!(
+            ready == *b"R" && Instant::now() < until,
+            "invalid or late updater READY"
+        );
         Ok(())
     })();
     let handoff = Handoff { channel, child };
@@ -275,22 +373,36 @@ impl Channel {
         let mut descriptor = null_mut();
         // SAFETY: CreateNamedPipeW copies the descriptor before returning.
         unsafe {
-            ok(ConvertStringSecurityDescriptorToSecurityDescriptorA(dacl.as_ptr(), SDDL_REVISION_1,
-                &mut descriptor, null_mut()))?;
+            ok(ConvertStringSecurityDescriptorToSecurityDescriptorA(
+                dacl.as_ptr(),
+                SDDL_REVISION_1,
+                &mut descriptor,
+                null_mut(),
+            ))?;
             let attrs = SECURITY_ATTRIBUTES {
                 nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
                 lpSecurityDescriptor: descriptor,
                 bInheritHandle: 0,
             };
-            let raw = CreateNamedPipeW(name.as_ptr(),
+            let raw = CreateNamedPipeW(
+                name.as_ptr(),
                 PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE | FILE_FLAG_OVERLAPPED,
-                PIPE_REJECT_REMOTE_CLIENTS, 1, PIPE_BUFFER, PIPE_BUFFER, 0, &attrs);
+                PIPE_REJECT_REMOTE_CLIENTS,
+                1,
+                PIPE_BUFFER,
+                PIPE_BUFFER,
+                0,
+                &attrs,
+            );
             let pipe = if raw == INVALID_HANDLE_VALUE {
                 Err(io::Error::last_os_error())
             } else {
                 Ok(OwnedHandle::from_raw_handle(raw))
             };
-            ensure!(LocalFree(descriptor).is_null(), "cannot release pipe descriptor");
+            ensure!(
+                LocalFree(descriptor).is_null(),
+                "cannot release pipe descriptor"
+            );
             Ok(Self { pipe: pipe? })
         }
     }
@@ -300,25 +412,40 @@ impl Channel {
         // SAFETY: the local name is fixed except for lowercase hex. No retry
         // on a competing connection, no impersonation or inherited handles.
         unsafe {
-            let raw = CreateFileW(name.as_ptr(), GENERIC_READ | GENERIC_WRITE, 0, null(),
-                OPEN_EXISTING, FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
-                null_mut());
+            let raw = CreateFileW(
+                name.as_ptr(),
+                GENERIC_READ | GENERIC_WRITE,
+                0,
+                null(),
+                OPEN_EXISTING,
+                FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
+                null_mut(),
+            );
             if raw == INVALID_HANDLE_VALUE {
                 return Err(io::Error::last_os_error().into());
             }
-            Ok(Self { pipe: OwnedHandle::from_raw_handle(raw) })
+            Ok(Self {
+                pipe: OwnedHandle::from_raw_handle(raw),
+            })
         }
     }
 
     fn accept(&self, child: &OwnedHandle, until: Instant) -> Result<()> {
-        self.transfer(Operation::Accept(child), until).map_err(io::Error::from)?;
+        self.transfer(Operation::Accept(child), until)
+            .map_err(io::Error::from)?;
         let mut peer = 0;
         // SAFETY: PID and liveness come from the exact process we created.
         unsafe {
-            ok(GetNamedPipeClientProcessId(self.pipe.as_raw_handle(), &mut peer))?;
-            ensure!(peer != 0 && peer == GetProcessId(child.as_raw_handle())
-                && WaitForSingleObject(child.as_raw_handle(), 0) == WAIT_TIMEOUT,
-                "wrong update client");
+            ok(GetNamedPipeClientProcessId(
+                self.pipe.as_raw_handle(),
+                &mut peer,
+            ))?;
+            ensure!(
+                peer != 0
+                    && peer == GetProcessId(child.as_raw_handle())
+                    && WaitForSingleObject(child.as_raw_handle(), 0) == WAIT_TIMEOUT,
+                "wrong update client"
+            );
         }
         Ok(())
     }
@@ -339,7 +466,10 @@ impl Channel {
                 return Err(NotSent(io::Error::last_os_error()));
             }
             let event = OwnedHandle::from_raw_handle(event);
-            let mut ov = OVERLAPPED { hEvent: event.as_raw_handle(), ..Default::default() };
+            let mut ov = OVERLAPPED {
+                hEvent: event.as_raw_handle(),
+                ..Default::default()
+            };
             let mut handles = [ov.hEvent, null_mut()];
             let pending = &raw mut ov;
             let started = match op {
@@ -347,8 +477,16 @@ impl Channel {
                     handles[1] = child.as_raw_handle();
                     ConnectNamedPipe(pipe, pending)
                 }
-                Operation::Read(out) => ReadFile(pipe, out.as_mut_ptr(), out.len() as u32, null_mut(), pending),
-                Operation::Write(data) => WriteFile(pipe, data.as_ptr(), data.len() as u32, null_mut(), pending),
+                Operation::Read(out) => ReadFile(
+                    pipe,
+                    out.as_mut_ptr(),
+                    out.len() as u32,
+                    null_mut(),
+                    pending,
+                ),
+                Operation::Write(data) => {
+                    WriteFile(pipe, data.as_ptr(), data.len() as u32, null_mut(), pending)
+                }
             };
             let mut interrupted = None;
             if started == 0 {
@@ -361,7 +499,12 @@ impl Channel {
                     return Err(NotSent(err));
                 }
                 let remaining = until.saturating_duration_since(Instant::now()).as_millis() as u32;
-                let wait = WaitForMultipleObjects(if accept { 2 } else { 1 }, handles.as_ptr(), 0, remaining);
+                let wait = WaitForMultipleObjects(
+                    if accept { 2 } else { 1 },
+                    handles.as_ptr(),
+                    0,
+                    remaining,
+                );
                 if wait != WAIT_OBJECT_0 {
                     let reason = if wait == WAIT_TIMEOUT {
                         io::ErrorKind::TimedOut.into()
@@ -387,7 +530,9 @@ impl Channel {
     fn read_exact(&self, mut out: &mut [u8], until: Instant) -> io::Result<()> {
         while !out.is_empty() {
             let n = self.transfer(Operation::Read(out), until)?;
-            if n == 0 { return Err(io::ErrorKind::UnexpectedEof.into()); }
+            if n == 0 {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
             out = &mut out[n..];
         }
         Ok(())
@@ -396,7 +541,9 @@ impl Channel {
     fn write_all(&self, mut data: &[u8], until: Instant) -> io::Result<()> {
         while !data.is_empty() {
             let n = self.transfer(Operation::Write(data), until)?;
-            if n == 0 { return Err(io::ErrorKind::WriteZero.into()); }
+            if n == 0 {
+                return Err(io::ErrorKind::WriteZero.into());
+            }
             data = &data[n..];
         }
         Ok(())
@@ -406,7 +553,12 @@ impl Channel {
         let until = Instant::now() + READY_TIMEOUT;
         let channel = Self::connect(nonce)?;
         let mut peer = 0;
-        unsafe { ok(GetNamedPipeServerProcessId(channel.pipe.as_raw_handle(), &mut peer))?; }
+        unsafe {
+            ok(GetNamedPipeServerProcessId(
+                channel.pipe.as_raw_handle(),
+                &mut peer,
+            ))?;
+        }
         let mut header = [0; 12];
         channel.read_exact(&mut header, until)?;
         let value = u64::from_le_bytes(header[..8].try_into()?);
@@ -416,19 +568,32 @@ impl Channel {
         channel.read_exact(&mut bytes, until)?;
         let plan: ManagedPlan = serde_json::from_slice(&bytes)
             .map_err(|_| anyhow::anyhow!("invalid restart context"))?;
-        ensure!(peer != 0 && peer == plan.process.server_pid, "wrong IPC peer");
+        ensure!(
+            peer != 0 && peer == plan.process.server_pid,
+            "wrong IPC peer"
+        );
         let image = std::env::current_exe()?;
         #[cfg(not(test))]
         let image = {
             let app = image.ancestors().nth(4).context("missing updater root")?;
-            let helper = app.join(".ref-setup").join("work").join(plan.tx_id.to_string()).join("updater.exe");
+            let helper = app
+                .join(".ref-setup")
+                .join("work")
+                .join(plan.tx_id.to_string())
+                .join("updater.exe");
             ensure!(image == helper, "unexpected updater location");
             app.join("ref-server.exe")
         };
-        let created = *plan.created.first().context("missing server creation time")?;
+        let created = *plan
+            .created
+            .first()
+            .context("missing server creation time")?;
         process::verify_server(peer, &image, created)?;
         let raw = usize::try_from(value)? as HANDLE;
-        ensure!(value != 0 && value <= i32::MAX as u64, "invalid writer value");
+        ensure!(
+            value != 0 && value <= i32::MAX as u64,
+            "invalid writer value"
+        );
         check_disk(raw)?;
         // SAFETY: the verified server transfers ownership once via DuplicateHandle.
         // adopt() checks the file identity and exclusive lock before use.
@@ -439,7 +604,8 @@ impl Channel {
         let until = Instant::now() + READY_TIMEOUT;
         self.write_all(b"R", until)?;
         let mut code = [0];
-        self.read_exact(&mut code, until).context("lost updater parent before GO")?;
+        self.read_exact(&mut code, until)
+            .context("lost updater parent before GO")?;
         ensure!(code == *b"G", "no authorization to apply");
         Ok(())
     }
@@ -456,24 +622,47 @@ mod tests {
     fn fixture() -> Result<(File, ManagedPlan)> {
         let image = std::env::current_exe()?;
         let path = std::env::temp_dir().join(format!("ref-writer-{}", crate::util::random_hex(16)));
-        let writer = std::fs::OpenOptions::new().read(true).write(true).share_mode(0).create_new(true).open(&path)?;
+        let writer = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .create_new(true)
+            .open(&path)?;
         let mut process = UpdatePlan {
-            server_pid: std::process::id(), server_exe: image, server_args: vec![],
-            server_cwd: std::env::current_dir()?, clients: vec![], install_dir: Default::default(),
-            staging_root: Default::default(), backup_dir: Default::default(), macos_app_only: false,
-            state_dir: path, from_version: "1.0.0".into(), to_version: "2.0.0".into(),
+            server_pid: std::process::id(),
+            server_exe: image,
+            server_args: vec![],
+            server_cwd: std::env::current_dir()?,
+            clients: vec![],
+            install_dir: Default::default(),
+            staging_root: Default::default(),
+            backup_dir: Default::default(),
+            macos_app_only: false,
+            state_dir: path,
+            from_version: "1.0.0".into(),
+            to_version: "2.0.0".into(),
         };
         let created = process::capture(&mut process)?;
-        Ok((writer, ManagedPlan {
-            install_id: Id([1; 16]), tx_id: Id([2; 16]), generation: 1, archive_sha: Digest([3; 32]),
-            process, created,
-        }))
+        Ok((
+            writer,
+            ManagedPlan {
+                install_id: Id([1; 16]),
+                tx_id: Id([2; 16]),
+                generation: 1,
+                archive_sha: Digest([3; 32]),
+                process,
+                created,
+            },
+        ))
     }
 
     fn complete(child: &OwnedHandle) -> Result<()> {
         let mut code = 1;
         unsafe {
-            assert_eq!(WaitForSingleObject(child.as_raw_handle(), 15_000), WAIT_OBJECT_0);
+            assert_eq!(
+                WaitForSingleObject(child.as_raw_handle(), 15_000),
+                WAIT_OBJECT_0
+            );
             ok(GetExitCodeProcess(child.as_raw_handle(), &mut code))?;
         }
         assert_eq!(code, 0);
@@ -482,11 +671,18 @@ mod tests {
 
     #[test]
     fn directed_round_trip() -> Result<()> {
-        if let Some(arg) = std::env::args().find_map(|s| s.strip_prefix("child-channel:").map(str::to_owned)) {
+        if let Some(arg) =
+            std::env::args().find_map(|s| s.strip_prefix("child-channel:").map(str::to_owned))
+        {
             let (channel, writer, plan) = Channel::receive(&arg)?;
             channel.ready()?;
             assert_eq!(writer.metadata()?.len(), 0);
-            assert_eq!(File::open(&plan.process.state_dir).unwrap_err().raw_os_error(), Some(32));
+            assert_eq!(
+                File::open(&plan.process.state_dir)
+                    .unwrap_err()
+                    .raw_os_error(),
+                Some(32)
+            );
             drop(writer);
             File::open(plan.process.state_dir)?;
             return Ok(());
@@ -517,7 +713,9 @@ mod tests {
             let mut ready = [0];
             parent.read_exact(&mut ready, until)?;
             assert_eq!(ready, *b"R");
-            if let Some(byte) = command { parent.write_all(&[byte], until)?; }
+            if let Some(byte) = command {
+                parent.write_all(&[byte], until)?;
+            }
             drop(parent);
             assert_eq!(child.join().unwrap().is_ok(), command == Some(b'G'));
         }
@@ -554,7 +752,10 @@ mod tests {
         let until = Instant::now() + Duration::from_millis(100);
         assert!(parent.write_all(&vec![1; MAX_PLAN], until).is_err());
         assert!(parent.read_exact(&mut [0], until).is_err());
-        assert!(matches!(parent.transfer(Operation::Write(b"G"), Instant::now()), Err(GoFailure::NotSent(_))));
+        assert!(matches!(
+            parent.transfer(Operation::Write(b"G"), Instant::now()),
+            Err(GoFailure::NotSent(_))
+        ));
         Ok(())
     }
 
@@ -569,19 +770,37 @@ mod tests {
         let child = if inherit_all {
             let image: Vec<u16> = image.as_os_str().encode_wide().chain([0]).collect();
             let mut command: Vec<u16> = format!("probe.exe --exact {test} --skip {filter}")
-                .encode_utf16().chain([0]).collect();
-            let startup = STARTUPINFOW { cb: size_of::<STARTUPINFOW>() as u32, ..Default::default() };
+                .encode_utf16()
+                .chain([0])
+                .collect();
+            let startup = STARTUPINFOW {
+                cb: size_of::<STARTUPINFOW>() as u32,
+                ..Default::default()
+            };
             let mut info = PROCESS_INFORMATION::default();
             // Deliberately request unrestricted inheritance only in this test child.
             unsafe {
-                ok(CreateProcessW(image.as_ptr(), command.as_mut_ptr(), null(), null(), 1,
-                    CREATE_NO_WINDOW, null(), null(), &startup, &mut info))?;
+                ok(CreateProcessW(
+                    image.as_ptr(),
+                    command.as_mut_ptr(),
+                    null(),
+                    null(),
+                    1,
+                    CREATE_NO_WINDOW,
+                    null(),
+                    null(),
+                    &startup,
+                    &mut info,
+                ))?;
                 drop(OwnedHandle::from_raw_handle(info.hThread));
                 OwnedHandle::from_raw_handle(info.hProcess)
             }
         } else {
-            let child = Command::new(image).args(["--exact", test, "--skip", &filter])
-                .stdin(Stdio::piped()).stdout(Stdio::null()).spawn()?;
+            let child = Command::new(image)
+                .args(["--exact", test, "--skip", &filter])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .spawn()?;
             child.as_handle().try_clone_to_owned()?
         };
         let until = Instant::now() + READY_TIMEOUT;
@@ -591,7 +810,9 @@ mod tests {
 
     #[test]
     fn parallel_spawn_cannot_inherit() -> Result<()> {
-        if let Some(nonce) = std::env::args().find_map(|s| s.strip_prefix("side-channel:").map(str::to_owned)) {
+        if let Some(nonce) =
+            std::env::args().find_map(|s| s.strip_prefix("side-channel:").map(str::to_owned))
+        {
             let side = Channel::connect(&nonce)?;
             let mut code = [0];
             side.read_exact(&mut code, Instant::now() + READY_TIMEOUT)?;
@@ -619,15 +840,25 @@ mod tests {
         channel.read_exact(&mut ready, until)?;
         assert_eq!(ready, *b"R");
         drop(writer);
-        assert_eq!(File::open(&plan.process.state_dir).unwrap_err().raw_os_error(), Some(32));
+        assert_eq!(
+            File::open(&plan.process.state_dir)
+                .unwrap_err()
+                .raw_os_error(),
+            Some(32)
+        );
         channel.write_all(b"G", until)?;
         complete(&child)?;
         let mut eof = [0];
-        let closed = channel.read_exact(&mut eof, Instant::now() + Duration::from_secs(1)).unwrap_err();
+        let closed = channel
+            .read_exact(&mut eof, Instant::now() + Duration::from_secs(1))
+            .unwrap_err();
         assert_ne!(closed.kind(), io::ErrorKind::TimedOut);
         std::fs::remove_file(&plan.process.state_dir)?;
         for (side, probe) in [before, connected, directed] {
-            assert_eq!(unsafe { WaitForSingleObject(probe.as_raw_handle(), 0) }, WAIT_TIMEOUT);
+            assert_eq!(
+                unsafe { WaitForSingleObject(probe.as_raw_handle(), 0) },
+                WAIT_TIMEOUT
+            );
             side.write_all(b"X", until)?;
             complete(&probe)?;
         }

@@ -23,7 +23,11 @@ const GUI: &str = "ref-gui.exe";
 pub(crate) enum EntryAction {
     Plan(EntryFlags),
     Commit(bool),
-    Shortcuts { desktop: bool, menu: bool, verify_only: bool },
+    Shortcuts {
+        desktop: bool,
+        menu: bool,
+        verify_only: bool,
+    },
     Read,
 }
 
@@ -334,7 +338,8 @@ impl Envelope {
 
     fn decode(bytes: &[u8], install: Id, app: &Path) -> R<Self> {
         let mut record: Self = serde_json::from_slice(bytes).map_err(|_| invalid())?;
-        if record.schema != SCHEMA || record.install_id != install
+        if record.schema != SCHEMA
+            || record.install_id != install
             || record.encode().map_err(|_| invalid())? != bytes
         {
             return Err(invalid());
@@ -390,7 +395,11 @@ impl Envelope {
         let next = decode_frames(&image, self.install_id, &self.app)?;
         if changed {
             let offset = self.used * FRAME_BYTES;
-            let end = if self.used == 0 { image.len() } else { offset + FRAME_BYTES };
+            let end = if self.used == 0 {
+                image.len()
+            } else {
+                offset + FRAME_BYTES
+            };
             file.seek(SeekFrom::Start(offset as u64))?;
             #[cfg(all(test, ref_setup_fixture))]
             if next.fixture("receipt-full") && next.receipt.selection.is_some() {
@@ -453,7 +462,10 @@ fn check_short(frame: &[u8], prev: &Envelope, app: &Path) -> R<()> {
     if !prev.receipt.committed || prev.receipt.sealed || frame[0] != b',' {
         return Err(invalid());
     }
-    let end = frame.iter().position(|b| *b == UNUSED).ok_or_else(invalid)?;
+    let end = frame
+        .iter()
+        .position(|b| *b == UNUSED)
+        .ok_or_else(invalid)?;
     let body = &frame[1..end];
     if frame[end..].iter().any(|b| *b != UNUSED) {
         return Err(invalid());
@@ -503,7 +515,10 @@ fn decode_frames(bytes: &[u8], install: Id, app: &Path) -> R<Envelope> {
                 check_short(frame, prev, app)?;
                 prev.torn = true;
             }
-            if frames[(index + 1) * FRAME_BYTES..].iter().any(|b| *b != UNUSED) {
+            if frames[(index + 1) * FRAME_BYTES..]
+                .iter()
+                .any(|b| *b != UNUSED)
+            {
                 return Err(invalid());
             }
             break;
@@ -602,7 +617,11 @@ pub(crate) fn entries(root: &Locked, action: EntryAction) -> R<EntryReceipt> {
         EntryAction::Read => return Ok(record.receipt),
         EntryAction::Plan(flags) => record.receipt.plan(flags)?,
         EntryAction::Commit(added) => record.receipt.commit(added)?,
-        EntryAction::Shortcuts { desktop, menu, verify_only } => {
+        EntryAction::Shortcuts {
+            desktop,
+            menu,
+            verify_only,
+        } => {
             record.install_links(file, Selection { desktop, menu }, verify_only)?;
             return Ok(record.receipt);
         }
@@ -941,11 +960,7 @@ mod shell {
     }
 
     fn ok(hr: i32) -> R<()> {
-        if hr == S_OK {
-            Ok(())
-        } else {
-            Err(failure(hr))
-        }
+        if hr == S_OK { Ok(()) } else { Err(failure(hr)) }
     }
 
     struct Apartment;
@@ -954,11 +969,7 @@ mod shell {
         fn enter() -> R<Self> {
             let hr = unsafe { CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32) };
             // Both S_OK and S_FALSE require CoUninitialize on this thread.
-            if hr < 0 {
-                Err(failure(hr))
-            } else {
-                Ok(Self)
-            }
+            if hr < 0 { Err(failure(hr)) } else { Ok(Self) }
         }
     }
 
@@ -982,9 +993,8 @@ mod shell {
         };
         let mut path = null_mut();
         // No creation or Shell traversal. fs::open verifies the complete chain.
-        let hr = unsafe {
-            SHGetKnownFolderPath(&id, KF_FLAG_DONT_VERIFY as u32, null_mut(), &mut path)
-        };
+        let hr =
+            unsafe { SHGetKnownFolderPath(&id, KF_FLAG_DONT_VERIFY as u32, null_mut(), &mut path) };
         let result = ok(hr).and_then(|()| {
             unsafe { windows_core::PWSTR(path).to_string() }
                 .map(PathBuf::from)
@@ -1080,7 +1090,11 @@ mod shell {
             verify(&saved, &target, &work)?;
             let mut bytes = vec![0u8; size as usize];
             ok(IStream_Reset(stream.as_raw()))?;
-            ok(IStream_Read(stream.as_raw(), bytes.as_mut_ptr().cast(), size as u32))?;
+            ok(IStream_Read(
+                stream.as_raw(),
+                bytes.as_mut_ptr().cast(),
+                size as u32,
+            ))?;
             Ok(bytes)
         }
     }
@@ -1251,7 +1265,10 @@ mod tests {
         record.receipt.commit(added)?;
         advance(&mut image, &mut record)?;
         assert!(!record.receipt.is_initial());
-        assert_eq!(record.receipt.confirmed, if added { plan } else { EntryFlags::default() });
+        assert_eq!(
+            record.receipt.confirmed,
+            if added { plan } else { EntryFlags::default() }
+        );
         record.receipt.select(selected)?;
         advance(&mut image, &mut record)?;
         if selected.desktop {
@@ -1281,10 +1298,24 @@ mod tests {
 
     #[test]
     fn bounded_frames() -> R<()> {
-        let options = [NONE, Selection { desktop: true, ..NONE },
-            Selection { menu: true, ..NONE }, Selection { desktop: true, menu: true }];
+        let options = [
+            NONE,
+            Selection {
+                desktop: true,
+                ..NONE
+            },
+            Selection { menu: true, ..NONE },
+            Selection {
+                desktop: true,
+                menu: true,
+            },
+        ];
         for selected in options {
-            for (plan, added) in [(EntryFlags::default(), false), (ADDED, true), (ADDED, false)] {
+            for (plan, added) in [
+                (EntryFlags::default(), false),
+                (ADDED, true),
+                (ADDED, false),
+            ] {
                 let image = sequence(selected, plan, added)?;
                 let expected = 5 + usize::from(selected.desktop) + 3 * usize::from(selected.menu);
                 let frames: Vec<Envelope> = serde_json::from_slice(&image).unwrap();
@@ -1306,7 +1337,10 @@ mod tests {
 
     fn rejected(image: &[u8]) {
         let error = decode_image(image).err().expect("invalid receipt accepted");
-        assert_eq!((error.kind, error.stage), (ErrorKind::NeedsRecovery, "state"));
+        assert_eq!(
+            (error.kind, error.stage),
+            (ErrorKind::NeedsRecovery, "state")
+        );
     }
 
     fn replace_last(image: &[u8], count: usize, change: impl FnOnce(&mut Envelope)) -> R<Vec<u8>> {
@@ -1329,10 +1363,21 @@ mod tests {
         let before = decode_image(&cut)?;
         let body = unpad(&image[start..start + FRAME_BYTES - 1]);
         let digest = b",\"sha256\":";
-        let receipt_end = body.windows(digest.len()).rposition(|w| w == digest).unwrap();
+        let receipt_end = body
+            .windows(digest.len())
+            .rposition(|w| w == digest)
+            .unwrap();
         let needs_new_object = (4..=7).contains(&index);
-        for len in [1, 12, body.len() / 2, receipt_end - 1, receipt_end,
-            body.len() - 1, body.len(), FRAME_BYTES - 1] {
+        for len in [
+            1,
+            12,
+            body.len() / 2,
+            receipt_end - 1,
+            receipt_end,
+            body.len() - 1,
+            body.len(),
+            FRAME_BYTES - 1,
+        ] {
             let range = start..start + len;
             cut[range.clone()].copy_from_slice(&image[range]);
             if !before.receipt.committed || needs_new_object && len < receipt_end {
@@ -1353,7 +1398,10 @@ mod tests {
         let after = |index: usize, field: &str| {
             let start = index * FRAME_BYTES;
             let frame = &image[start..start + FRAME_BYTES];
-            let offset = frame.windows(field.len()).position(|w| w == field.as_bytes()).unwrap();
+            let offset = frame
+                .windows(field.len())
+                .position(|w| w == field.as_bytes())
+                .unwrap();
             start + offset + field.len()
         };
         let end = MAX_FRAMES * FRAME_BYTES;
@@ -1389,7 +1437,10 @@ mod tests {
 
     #[test]
     fn interrupt_receipt() -> R<()> {
-        let both = Selection { desktop: true, menu: true };
+        let both = Selection {
+            desktop: true,
+            menu: true,
+        };
         let image = sequence(both, ADDED, true)?;
         assert_eq!(decode_image(&image)?.used, MAX_FRAMES);
         rejected(&reserved_image());
@@ -1401,9 +1452,15 @@ mod tests {
         check_short_prefixes(&image)?;
         rejected(&replace_last(&image, 1, |r| r.schema = 1)?);
         rejected(&replace_last(&image, 4, |r| r.install_id = Id([9; 16]))?);
-        rejected(&replace_last(&image, 4, |r| r.receipt.confirmed.sep = false)?);
-        rejected(&replace_last(&image, 7, |r| r.receipt.menu_dir.as_mut().unwrap().parent = file_id(8))?);
-        rejected(&replace_last(&image, 8, |r| r.receipt.shortcuts[0].parent = file_id(8))?);
+        rejected(&replace_last(&image, 4, |r| {
+            r.receipt.confirmed.sep = false
+        })?);
+        rejected(&replace_last(&image, 7, |r| {
+            r.receipt.menu_dir.as_mut().unwrap().parent = file_id(8)
+        })?);
+        rejected(&replace_last(&image, 8, |r| {
+            r.receipt.shortcuts[0].parent = file_id(8)
+        })?);
         let mut bad = image.clone();
         *bad.last_mut().unwrap() = b' ';
         rejected(&bad);
@@ -1443,7 +1500,12 @@ mod tests {
     #[cfg(ref_setup_fixture)]
     fn interrupt_file() -> R<()> {
         let parent = directory(Path::new(env!("REF_SETUP_FIXTURE_ROOT")))?;
-        for case in ["plan-reread", "commit-sync-once", "commit-sync-twice", "receipt-full"] {
+        for case in [
+            "plan-reread",
+            "commit-sync-once",
+            "commit-sync-twice",
+            "receipt-full",
+        ] {
             let name = format!("receipt-{:032x}.tmp", rand::random::<u128>());
             let node = fs::create(&parent, &name, false)?;
             let id = node.id();
@@ -1463,7 +1525,14 @@ mod tests {
             let before = read_bytes(node.file())?;
             let error = at("menu")(record.persist(node.file()).unwrap_err());
             assert_eq!(error.stage, "state");
-            assert_eq!(error.kind, if full { ErrorKind::Capacity } else { ErrorKind::Io });
+            assert_eq!(
+                error.kind,
+                if full {
+                    ErrorKind::Capacity
+                } else {
+                    ErrorKind::Io
+                }
+            );
             drop(node);
 
             let path = parent.path().join(name);
@@ -1531,11 +1600,18 @@ mod tests {
         let ordinary = Path::new(APP);
         shell::check_literal(ordinary)?;
         shell::check_literal(Path::new(r"C:\100% safe\ref"))?;
-        for value in [r"C:\%LOCALAPPDATA%\ref", r"C:\%REF_UNDEFINED%\ref", r"C:\x%a%y\ref"] {
+        for value in [
+            r"C:\%LOCALAPPDATA%\ref",
+            r"C:\%REF_UNDEFINED%\ref",
+            r"C:\x%a%y\ref",
+        ] {
             let path = Path::new(value);
             NONE.check_literal(path)?;
             for desktop in [true, false] {
-                let selection = Selection { desktop, menu: true };
+                let selection = Selection {
+                    desktop,
+                    menu: true,
+                };
                 let error = selection.check_literal(path).unwrap_err();
                 assert_eq!(error.kind, ErrorKind::UnsafePath);
                 assert_eq!(error.stage, if desktop { "desktop" } else { "menu" });
@@ -1552,8 +1628,14 @@ mod tests {
                 if let Some(value) = value {
                     unsafe { std::env::set_var(&key, value) };
                 }
-                assert_eq!(shell::serialize(&path, root).unwrap_err().kind, ErrorKind::UnsafePath);
-                assert_eq!(shell::serialize(root, &path).unwrap_err().kind, ErrorKind::UnsafePath);
+                assert_eq!(
+                    shell::serialize(&path, root).unwrap_err().kind,
+                    ErrorKind::UnsafePath
+                );
+                assert_eq!(
+                    shell::serialize(root, &path).unwrap_err().kind,
+                    ErrorKind::UnsafePath
+                );
             }
             unsafe { std::env::remove_var(&key) };
         }
@@ -1636,7 +1718,10 @@ mod tests {
         record.receipt.commit(true)?;
         record.persist(file)?;
         let committed = read_bytes(file)?;
-        let both = Selection { desktop: true, menu: true };
+        let both = Selection {
+            desktop: true,
+            menu: true,
+        };
         record.receipt.select(both)?;
         record.persist(file)?;
 
@@ -1660,7 +1745,9 @@ mod tests {
         drop(record.publish(file, &app, &menu, Kind::Folder)?);
         let occupied = before.publish(file, &app, &menu, Kind::Menu).unwrap_err();
         assert_eq!(occupied.kind, ErrorKind::Conflict);
-        let occupied = partial.publish(file, &app, &menu, Kind::Folder).unwrap_err();
+        let occupied = partial
+            .publish(file, &app, &menu, Kind::Folder)
+            .unwrap_err();
         assert_eq!(occupied.kind, ErrorKind::Conflict);
         drop(menu);
 
@@ -1690,8 +1777,13 @@ mod tests {
         assert_eq!(reopened.id(), id);
         let mut old = decode_frames(&read_bytes(reopened.file())?, INSTALL, &app)?;
         for selected in [both, NONE] {
-            let error = old.install_links(reopened.file(), selected, true).unwrap_err();
-            assert_eq!((error.kind, error.stage), (ErrorKind::NeedsRecovery, "state"));
+            let error = old
+                .install_links(reopened.file(), selected, true)
+                .unwrap_err();
+            assert_eq!(
+                (error.kind, error.stage),
+                (ErrorKind::NeedsRecovery, "state")
+            );
         }
         assert_eq!(read_bytes(reopened.file())?, committed);
         assert!(fs::open(&desktop.join(Kind::Desktop.name()), Mode::Read)?.is_none());

@@ -43,8 +43,10 @@ impl FileRec {
     }
 
     fn matches(&self, node: &Node) -> R<bool> {
-        Ok(!node.is_dir() && node.id() == self.id
-            && node.file().metadata()?.len() == self.bytes && digest(node.file())? == self.sha256)
+        Ok(!node.is_dir()
+            && node.id() == self.id
+            && node.file().metadata()?.len() == self.bytes
+            && digest(node.file())? == self.sha256)
     }
 }
 
@@ -88,19 +90,32 @@ impl Manifest {
         self.spec.validate()?;
         let mut ids = HashSet::new();
         fs::validate_tree(
-            self.items.iter().filter_map(|(p, i)| matches!(i, Item::File(_)).then_some(p)),
-            self.items.iter().filter_map(|(p, i)| matches!(i, Item::Dir(_)).then_some(p)),
+            self.items
+                .iter()
+                .filter_map(|(p, i)| matches!(i, Item::File(_)).then_some(p)),
+            self.items
+                .iter()
+                .filter_map(|(p, i)| matches!(i, Item::Dir(_)).then_some(p)),
         )?;
-        ensure(self.spec.target == TARGET && self.generation > 0
-            && self.items.len() <= package::MAX_ENTRIES)?;
+        ensure(
+            self.spec.target == TARGET
+                && self.generation > 0
+                && self.items.len() <= package::MAX_ENTRIES,
+        )?;
         for (path, item) in &self.items {
             ensure(ids.insert(item.id()))?;
             for ancestor in parents(path) {
-                ensure(matches!(self.items.get(&fs::parse_rel(ancestor)?), Some(Item::Dir(_))))?;
+                ensure(matches!(
+                    self.items.get(&fs::parse_rel(ancestor)?),
+                    Some(Item::Dir(_))
+                ))?;
             }
         }
         for exe in ENTRIES {
-            ensure(matches!(self.items.get(&fs::parse_rel(exe)?), Some(Item::File(_))))?;
+            ensure(matches!(
+                self.items.get(&fs::parse_rel(exe)?),
+                Some(Item::File(_))
+            ))?;
         }
         Ok(())
     }
@@ -142,13 +157,18 @@ impl Txn {
 
     fn directory(&self, root: &Locked) -> R<Node> {
         let node = required(&self.path(root), Mode::Read)?;
-        root.owner.check(&node, self.directory.ok_or_else(recovery)?, true)?;
+        root.owner
+            .check(&node, self.directory.ok_or_else(recovery)?, true)?;
         Ok(node)
     }
 
     fn area(&self, root: &Locked, new: bool) -> R<Node> {
         let dir = self.directory(root)?;
-        let (name, id) = if new { ("new", self.new) } else { ("old", self.old) };
+        let (name, id) = if new {
+            ("new", self.new)
+        } else {
+            ("old", self.old)
+        };
         let area = required(&dir.path().join(name), Mode::Read)?;
         root.owner.check(&area, id.ok_or_else(recovery)?, true)?;
         Ok(area)
@@ -156,8 +176,11 @@ impl Txn {
 
     fn outcome(&self, decision: Decision, failure: Option<String>) -> Outcome {
         Outcome {
-            tx_id: self.tx_id, decision, from_version: self.old_display.clone(),
-            to_version: self.spec.display_version.clone(), failure,
+            tx_id: self.tx_id,
+            decision,
+            from_version: self.old_display.clone(),
+            to_version: self.spec.display_version.clone(),
+            failure,
         }
     }
 }
@@ -167,7 +190,11 @@ impl Txn {
 pub(crate) enum Garbage {
     Switch(Txn),
     Stage(Txn),
-    Helper { tx_id: Id, directory: FileId, updater: FileRec },
+    Helper {
+        tx_id: Id,
+        directory: FileId,
+        updater: FileRec,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -184,21 +211,30 @@ fn prove(ok: bool) -> R<()> {
 impl Txn {
     fn helper(&self) -> Option<Garbage> {
         Some(Garbage::Helper {
-            tx_id: self.tx_id, directory: self.directory?, updater: self.updater.clone()?,
+            tx_id: self.tx_id,
+            directory: self.directory?,
+            updater: self.updater.clone()?,
         })
     }
 
     fn cached(&self) -> bool {
-        self.archive.as_ref().is_some_and(|f| f.sha256 == self.spec.archive_sha256)
-            && self.new.is_none() && self.candidate.is_none()
+        self.archive
+            .as_ref()
+            .is_some_and(|f| f.sha256 == self.spec.archive_sha256)
+            && self.new.is_none()
+            && self.candidate.is_none()
     }
 
     fn validate(&self, current: Option<&Manifest>, committed: bool) -> R<()> {
         self.spec.validate()?;
-        prove(self.tx_id.0 != [0; 16] && self.spec.target == TARGET
-            && self.generation < u64::MAX && self.new.is_some() == self.old.is_some()
-            && (self.new.is_none() || self.archive.is_some())
-            && (self.archive.is_none() || self.directory.is_some()))?;
+        prove(
+            self.tx_id.0 != [0; 16]
+                && self.spec.target == TARGET
+                && self.generation < u64::MAX
+                && self.new.is_some() == self.old.is_some()
+                && (self.new.is_none() || self.archive.is_some())
+                && (self.archive.is_none() || self.directory.is_some()),
+        )?;
         let mut prior;
         let (old, candidate) = if committed {
             // The commit consumed candidate. Reconstruct O's items only for checking plan(O,N).
@@ -213,63 +249,113 @@ impl Txn {
                     prior.items.remove(&op.path);
                 }
             }
-            if self.generation == 0 { prove(prior.items.is_empty())? } else { prior.validate()? }
+            if self.generation == 0 {
+                prove(prior.items.is_empty())?
+            } else {
+                prior.validate()?
+            }
             ((self.generation > 0).then_some(&prior), Some(new))
         } else {
-            prove(current.map_or(0, |m| m.generation) == self.generation
-                && current.is_none_or(|m| self.old_display == m.version()))?;
+            prove(
+                current.map_or(0, |m| m.generation) == self.generation
+                    && current.is_none_or(|m| self.old_display == m.version()),
+            )?;
             (current, self.candidate.as_ref())
         };
         prove((self.generation == 0) == (self.old_display == self.spec.display_version))?;
         let mut ids = HashSet::new();
-        if let Some(m) = old { ids.extend(m.items.values().map(Item::id)) }
-        for id in [self.directory, self.new, self.old, self.archive.as_ref().map(|a| a.id),
-            self.updater.as_ref().map(|u| u.id)].into_iter().flatten() {
+        if let Some(m) = old {
+            ids.extend(m.items.values().map(Item::id))
+        }
+        for id in [
+            self.directory,
+            self.new,
+            self.old,
+            self.archive.as_ref().map(|a| a.id),
+            self.updater.as_ref().map(|u| u.id),
+        ]
+        .into_iter()
+        .flatten()
+        {
             prove(ids.insert(id))?;
         }
-        prove(self.ops.len() <= 2 * package::MAX_ENTRIES
-            && self.ops.windows(2).all(|p| p[0].path < p[1].path))?;
+        prove(
+            self.ops.len() <= 2 * package::MAX_ENTRIES
+                && self.ops.windows(2).all(|p| p[0].path < p[1].path),
+        )?;
         for op in &self.ops {
             let before = old.and_then(|m| m.items.get(&op.path));
-            prove(self.new.is_some() && before == op.before.as_ref() && op.before != op.after
-                && (!op.absent || (op.after.is_none() && candidate.is_some())))?;
-            if let Some(item) = &op.after { prove(ids.insert(item.id()))? }
+            prove(
+                self.new.is_some()
+                    && before == op.before.as_ref()
+                    && op.before != op.after
+                    && (!op.absent || (op.after.is_none() && candidate.is_some())),
+            )?;
+            if let Some(item) = &op.after {
+                prove(ids.insert(item.id()))?
+            }
         }
-        let Some(new) = candidate else { return prove(self.updater.is_none()) };
+        let Some(new) = candidate else {
+            return prove(self.updater.is_none());
+        };
         new.validate()?;
-        prove(new.generation == self.generation + 1 && new.spec == self.spec && self.new.is_some()
-            && self.archive.as_ref().is_some_and(|a| a.sha256 == self.spec.archive_sha256))?;
+        prove(
+            new.generation == self.generation + 1
+                && new.spec == self.spec
+                && self.new.is_some()
+                && self
+                    .archive
+                    .as_ref()
+                    .is_some_and(|a| a.sha256 == self.spec.archive_sha256),
+        )?;
         if let Some(old) = old {
             let updater = self.updater.as_ref().ok_or_else(recovery)?;
-            let Some(Item::File(server)) = old.items.get(&fs::parse_rel("ref-server.exe")?)
-                else { return Err(recovery()) };
+            let Some(Item::File(server)) = old.items.get(&fs::parse_rel("ref-server.exe")?) else {
+                return Err(recovery());
+            };
             prove(server.sha256 == updater.sha256 && server.bytes == updater.bytes)?;
         } else {
             prove(self.updater.is_none())?;
         }
         let expected = plan(old, new)?;
-        prove(expected.len() == self.ops.len() && expected.iter().zip(&self.ops).all(|(a, b)|
-            a.path == b.path && a.before == b.before && a.after == b.after))
+        prove(
+            expected.len() == self.ops.len()
+                && expected
+                    .iter()
+                    .zip(&self.ops)
+                    .all(|(a, b)| a.path == b.path && a.before == b.before && a.after == b.after),
+        )
     }
 
     fn extends(&self, prev: &Txn) -> bool {
-        if prev.candidate.is_some() { return false }
+        if prev.candidate.is_some() {
+            return false;
+        }
         // The final candidate may only annotate a complete, already journaled batch.
         if self.candidate.is_some() && (prev.ops.len() != self.ops.len() || prev.new.is_none()) {
             return false;
         }
         let archive_matches = match (&prev.archive, &self.archive) {
             (None, _) => true,
-            (Some(old), Some(new)) => old == new || (old.bytes == 0 && old.id == new.id && prev.new.is_none()),
+            (Some(old), Some(new)) => {
+                old == new || (old.bytes == 0 && old.id == new.id && prev.new.is_none())
+            }
             _ => false,
         };
-        self.tx_id == prev.tx_id && self.spec == prev.spec && self.generation == prev.generation
-            && self.old_display == prev.old_display && archive_matches
+        self.tx_id == prev.tx_id
+            && self.spec == prev.spec
+            && self.generation == prev.generation
+            && self.old_display == prev.old_display
+            && archive_matches
             && prev.directory.is_none_or(|id| self.directory == Some(id))
             && prev.old.is_none_or(|id| self.old == Some(id))
             && prev.new.is_none_or(|id| self.new == Some(id))
-            && self.ops.len() >= prev.ops.len() && prev.ops.iter().zip(&self.ops).all(|(a, b)|
-                a.path == b.path && a.before == b.before && a.after == b.after)
+            && self.ops.len() >= prev.ops.len()
+            && prev
+                .ops
+                .iter()
+                .zip(&self.ops)
+                .all(|(a, b)| a.path == b.path && a.before == b.before && a.after == b.after)
     }
 }
 
@@ -289,7 +375,9 @@ impl State {
         let removing = matches!(self.phase, Removing | RemovedPayload);
         let decided = matches!(self.phase, Committed | RolledBack);
         let preparing = matches!(self.phase, Installing | Preparing);
-        let active = self.pending.is_some() as u8 + self.cache.is_some() as u8 + self.garbage.is_some() as u8;
+        let active = self.pending.is_some() as u8
+            + self.cache.is_some() as u8
+            + self.garbage.is_some() as u8;
         prove(active <= 1 && self.removal.is_some() == removing && (!removing || active == 0))?;
         if let Some(r) = self.removal {
             prove(r.confirmed.added || r.confirmed == entries::EntryFlags::default())?;
@@ -297,39 +385,66 @@ impl State {
         if let Some(m) = &self.current {
             m.validate()?;
             let last = self.last.as_ref().ok_or_else(recovery)?;
-            let version = if last.decision == Decision::Committed { &last.to_version } else { &last.from_version };
-            prove(self.phase != Installing && version == m.version()
-                && (!self.entry_open || (m.generation == 1 && last.decision == Decision::Committed)))?;
+            let version = if last.decision == Decision::Committed {
+                &last.to_version
+            } else {
+                &last.from_version
+            };
+            prove(
+                self.phase != Installing
+                    && version == m.version()
+                    && (!self.entry_open
+                        || (m.generation == 1 && last.decision == Decision::Committed)),
+            )?;
         } else {
             prove(!self.entry_open && !matches!(self.phase, Ready | Preparing | Committed))?;
         }
         if let Some(last) = &self.last {
-            prove(last.tx_id.0 != [0; 16] && last.failure.is_none() == (last.decision == Decision::Committed)
-                && !last.from_version.is_empty() && !last.to_version.is_empty()
-                && last.from_version.len() < 128 && last.to_version.len() < 128)?;
+            prove(
+                last.tx_id.0 != [0; 16]
+                    && last.failure.is_none() == (last.decision == Decision::Committed)
+                    && !last.from_version.is_empty()
+                    && !last.to_version.is_empty()
+                    && last.from_version.len() < 128
+                    && last.to_version.len() < 128,
+            )?;
         }
         prove(!matches!(self.phase, Preparing | Prepared) || self.pending.is_some())?;
         if let Some(tx) = &self.pending {
-            prove(!self.entry_open && (preparing || (self.phase == Prepared && tx.candidate.is_some()))
-                && self.last.as_ref().is_none_or(|o| o.tx_id != tx.tx_id))?;
+            prove(
+                !self.entry_open
+                    && (preparing || (self.phase == Prepared && tx.candidate.is_some()))
+                    && self.last.as_ref().is_none_or(|o| o.tx_id != tx.tx_id),
+            )?;
             tx.validate(self.current.as_ref(), false)?;
         }
         if let Some(tx) = &self.cache {
-            prove(self.phase == Ready && !self.entry_open && tx.cached()
-                && self.last.as_ref().is_none_or(|o| o.tx_id != tx.tx_id))?;
+            prove(
+                self.phase == Ready
+                    && !self.entry_open
+                    && tx.cached()
+                    && self.last.as_ref().is_none_or(|o| o.tx_id != tx.tx_id),
+            )?;
             tx.validate(self.current.as_ref(), false)?;
         }
-        if decided { prove(matches!(self.garbage, Some(Garbage::Switch(_))))? }
-        let Some(debt) = &self.garbage else { return Ok(()) };
+        if decided {
+            prove(matches!(self.garbage, Some(Garbage::Switch(_))))?
+        }
+        let Some(debt) = &self.garbage else {
+            return Ok(());
+        };
         prove(decided || matches!(self.phase, Ready | Installing))?;
         match debt {
             Garbage::Switch(tx) => {
                 let last = self.last.as_ref().ok_or_else(recovery)?;
                 let committed = last.decision == Decision::Committed;
-                prove(last.decision != Decision::Cancelled && (committed || tx.candidate.is_some())
-                    && *last == tx.outcome(last.decision, last.failure.clone())
-                    && (!decided || (self.phase == Committed) == committed)
-                    && self.entry_open == (committed && tx.generation == 0))?;
+                prove(
+                    last.decision != Decision::Cancelled
+                        && (committed || tx.candidate.is_some())
+                        && *last == tx.outcome(last.decision, last.failure.clone())
+                        && (!decided || (self.phase == Committed) == committed)
+                        && self.entry_open == (committed && tx.generation == 0),
+                )?;
                 tx.validate(self.current.as_ref(), committed)
             }
             Garbage::Stage(tx) => {
@@ -337,12 +452,17 @@ impl State {
                 if let Some(last) = &self.last {
                     prove(if last.tx_id == tx.tx_id {
                         *last == tx.outcome(Decision::Cancelled, last.failure.clone())
-                    } else { tx.cached() })?;
+                    } else {
+                        tx.cached()
+                    })?;
                 }
                 tx.validate(self.current.as_ref(), false)
             }
-            Garbage::Helper { tx_id, .. } => prove(self.phase == Ready && !self.entry_open
-                && self.last.as_ref().is_some_and(|o| o.tx_id == *tx_id)),
+            Garbage::Helper { tx_id, .. } => prove(
+                self.phase == Ready
+                    && !self.entry_open
+                    && self.last.as_ref().is_some_and(|o| o.tx_id == *tx_id),
+            ),
         }
     }
 
@@ -366,18 +486,24 @@ impl State {
                 next.last.clone_from(&self.last);
             }
             (Committed | RolledBack, Ready | Installing) => {}
-            (Preparing, Ready) | (Installing, Installing) if prev.pending.is_some() && self.pending.is_none() => {
+            (Preparing, Ready) | (Installing, Installing)
+                if prev.pending.is_some() && self.pending.is_none() =>
+            {
                 let tx = next.pending.take().ok_or_else(recovery)?;
                 if self.cache.is_some() {
                     next.cache = Some(tx);
                 } else {
                     if prev.phase == Preparing {
-                        next.last = Some(tx.outcome(Decision::Cancelled, Some("preparation interrupted".into())));
+                        next.last = Some(
+                            tx.outcome(Decision::Cancelled, Some("preparation interrupted".into())),
+                        );
                     }
                     next.garbage = Some(Garbage::Stage(tx));
                 }
             }
-            (Preparing, Preparing) | (Installing, Installing) | (Ready, Preparing) if self.pending.is_some() => {
+            (Preparing, Preparing) | (Installing, Installing) | (Ready, Preparing)
+                if self.pending.is_some() =>
+            {
                 let tx = self.pending.as_ref().ok_or_else(recovery)?;
                 if let Some(prior) = &prev.pending {
                     prove(tx.extends(prior))?;
@@ -393,7 +519,9 @@ impl State {
                     next.garbage = Some(Garbage::Stage(cache));
                 } else if let Some(debt) = next.garbage.take() {
                     if self.garbage.is_some() {
-                        let (Garbage::Switch(tx) | Garbage::Stage(tx)) = debt else { return Err(recovery()) };
+                        let (Garbage::Switch(tx) | Garbage::Stage(tx)) = debt else {
+                            return Err(recovery());
+                        };
                         next.garbage = tx.helper();
                     }
                 } else {
@@ -410,7 +538,9 @@ impl State {
 }
 
 fn parents(path: &Rel) -> impl Iterator<Item = &str> {
-    path.as_str().match_indices('/').map(move |(i, _)| &path.as_str()[..i])
+    path.as_str()
+        .match_indices('/')
+        .map(move |(i, _)| &path.as_str()[..i])
 }
 
 fn conflict(path: &Rel) -> MaintenanceError {
@@ -423,9 +553,12 @@ fn parent(root: &Locked, m: &Manifest, path: &Rel) -> R<Option<Node>> {
     let mut parent = required(root.app.path(), Mode::Read)?;
     for prefix in parents(path) {
         let rel = fs::parse_rel(prefix)?;
-        let Some(Item::Dir(id)) = m.items.get(&rel) else { return Err(conflict(&rel)) };
+        let Some(Item::Dir(id)) = m.items.get(&rel) else {
+            return Err(conflict(&rel));
+        };
         let leaf = prefix.rsplit('/').next().unwrap();
-        let Some(next) = fs::open(&parent.path().join(leaf), Mode::Read).map_err(|e| e.at(&rel))? else {
+        let Some(next) = fs::open(&parent.path().join(leaf), Mode::Read).map_err(|e| e.at(&rel))?
+        else {
             return Ok(None);
         };
         if !next.is_dir() || next.id() != *id {
@@ -441,12 +574,16 @@ fn name(path: &Rel) -> &str {
 }
 
 fn product(root: &Locked, m: &Manifest, path: &Rel, mode: Mode) -> R<Option<Node>> {
-    let Some(parent) = parent(root, m, path)? else { return Ok(None) };
+    let Some(parent) = parent(root, m, path)? else {
+        return Ok(None);
+    };
     fs::open(&parent.path().join(name(path)), mode).map_err(|e| e.at(path))
 }
 
 fn verified(node: Option<Node>, item: &Item, path: &Rel) -> R<Node> {
-    if let Some(n) = node && item.matches(&n)? {
+    if let Some(n) = node
+        && item.matches(&n)?
+    {
         return Ok(n);
     }
     Err(conflict(path))
@@ -466,8 +603,10 @@ fn verify_tree(root: &Locked, m: &Manifest, ops: &[Op], forward: bool) -> R<Vec<
     }
     for op in ops {
         let expected = if forward { &op.after } else { &op.before };
-        if expected.is_none() && (matches!(op.before, Some(Item::File(_))) || !forward)
-            && fs::open(&root.app.path().join(op.path.as_str()), Mode::Read)?.is_some() {
+        if expected.is_none()
+            && (matches!(op.before, Some(Item::File(_))) || !forward)
+            && fs::open(&root.app.path().join(op.path.as_str()), Mode::Read)?.is_some()
+        {
             return Err(conflict(&op.path));
         }
     }
@@ -490,11 +629,18 @@ fn plan(old: Option<&Manifest>, new: &Manifest) -> R<Vec<Op>> {
         if prior == next {
             continue;
         }
-        if prior.is_some() && next.is_some()
-            && !matches!((prior, next), (Some(Item::File(_)), Some(Item::File(_)))) {
+        if prior.is_some()
+            && next.is_some()
+            && !matches!((prior, next), (Some(Item::File(_)), Some(Item::File(_))))
+        {
             return Err(conflict(path));
         }
-        result.push(Op { path: path.clone(), before: prior.cloned(), after: next.cloned(), absent: false });
+        result.push(Op {
+            path: path.clone(),
+            before: prior.cloned(),
+            after: next.cloned(),
+            absent: false,
+        });
     }
     Ok(result)
 }
@@ -505,7 +651,10 @@ fn diff(root: &Locked, old: Option<&Manifest>, new: &Manifest) -> R<Vec<Op>> {
         for (path, item) in &m.items {
             let node = product(root, m, path, Mode::Read)?;
             if node.is_none() && !new.items.contains_key(path) {
-                let op = ops.iter_mut().find(|op| op.path == *path).ok_or_else(recovery)?;
+                let op = ops
+                    .iter_mut()
+                    .find(|op| op.path == *path)
+                    .ok_or_else(recovery)?;
                 op.absent = true;
             } else {
                 verified(node, item, path)?;
@@ -541,14 +690,25 @@ fn next_workspace(root: &Locked, state: &mut State, spec: &PackageSpec) -> R<Wor
     spec.validate()?;
     ensure(spec.target == root.owner.target)?;
     let generation = state.current.as_ref().map_or(0, |m| m.generation);
-    let old_display = state.current.as_ref().map_or_else(|| spec.display_version.clone(), |m| m.version().into());
+    let old_display = state
+        .current
+        .as_ref()
+        .map_or_else(|| spec.display_version.clone(), |m| m.version().into());
     display(root, &old_display, None, true)?;
     ensure(generation == 0 || spec.display_version != old_display)?;
     let cached = state.cache.is_some();
     let mut tx = state.cache.take().unwrap_or_else(|| Txn {
-        tx_id: Id(rand::random()), generation, spec: spec.clone(), old_display,
-        directory: None, archive: None, updater: None, new: None, old: None,
-        candidate: None, ops: Vec::new(),
+        tx_id: Id(rand::random()),
+        generation,
+        spec: spec.clone(),
+        old_display,
+        directory: None,
+        archive: None,
+        updater: None,
+        new: None,
+        old: None,
+        candidate: None,
+        ops: Vec::new(),
     });
     ensure(tx.spec == *spec && tx.generation == generation)?;
     // Never publish Preparing just to discover an unusable cache entry.
@@ -562,7 +722,11 @@ fn next_workspace(root: &Locked, state: &mut State, spec: &PackageSpec) -> R<Wor
         None
     };
     let tx_id = tx.tx_id;
-    state.phase = if generation == 0 { Phase::Installing } else { Phase::Preparing };
+    state.phase = if generation == 0 {
+        Phase::Installing
+    } else {
+        Phase::Preparing
+    };
     state.pending = Some(tx.clone());
     persist(root, state)?;
     let result = (|| {
@@ -583,7 +747,13 @@ fn next_workspace(root: &Locked, state: &mut State, spec: &PackageSpec) -> R<Wor
         };
         let mut archive = node.file().try_clone()?;
         archive.rewind()?;
-        Ok(Workspace { tx_id, generation, archive, cached, node })
+        Ok(Workspace {
+            tx_id,
+            generation,
+            archive,
+            cached,
+            node,
+        })
     })();
     if result.is_err() && generation > 0 {
         abort(root, tx_id)?;
@@ -593,7 +763,10 @@ fn next_workspace(root: &Locked, state: &mut State, spec: &PackageSpec) -> R<Wor
 
 fn check_update(state: &State) -> R<()> {
     if state.entry_open {
-        return Err(MaintenanceError::new(ErrorKind::NeedsRecovery, "finish Setup entry registration"));
+        return Err(MaintenanceError::new(
+            ErrorKind::NeedsRecovery,
+            "finish Setup entry registration",
+        ));
     }
     prove(state.phase == Phase::Ready)
 }
@@ -606,7 +779,9 @@ pub fn update_allowed(owner: &Identity) -> R<()> {
 pub fn begin(root: &Locked, spec: &PackageSpec) -> R<Workspace> {
     let mut state = store::resync(root)?;
     check_update(&state)?;
-    if !collect_inner(root, &mut state)?.is_empty() { return Err(helper_busy()) }
+    if !collect_inner(root, &mut state)?.is_empty() {
+        return Err(helper_busy());
+    }
     if state.cache.as_ref().is_some_and(|tx| tx.spec != *spec) {
         evict_cache(root, &mut state)?;
     }
@@ -615,9 +790,12 @@ pub fn begin(root: &Locked, spec: &PackageSpec) -> R<Workspace> {
 
 fn inspect_work(root: &Locked, state: &mut State, work: &Workspace) -> R<Package> {
     let mut tx = state.pending(work.tx_id)?.clone();
-    ensure(matches!(state.phase, Phase::Preparing | Phase::Installing)
-        && tx.archive.as_ref().ok_or_else(recovery)?.id == work.node.id()
-        && work.generation == tx.generation && tx.candidate.is_none())?;
+    ensure(
+        matches!(state.phase, Phase::Preparing | Phase::Installing)
+            && tx.archive.as_ref().ok_or_else(recovery)?.id == work.node.id()
+            && work.generation == tx.generation
+            && tx.candidate.is_none(),
+    )?;
     let file = work.node.file();
     if !work.cached {
         file.sync_all()?;
@@ -657,31 +835,64 @@ fn stage_bytes(package_bytes: u64, current: Option<&Manifest>) -> R<u64> {
 fn budget(pkg: &Package, prior: Option<&Manifest>) -> R<u64> {
     // Simulate even unchanged items as replacements. Max-width numeric IDs dominate
     // any subsequently observed ID. The rollback state includes both complete trees.
-    let wide = FileId { volume: u64::MAX, id: [u8::MAX; 16] };
-    let placeholder = FileRec { id: wide, bytes: u64::MAX, sha256: Digest([0; 32]) };
+    let wide = FileId {
+        volume: u64::MAX,
+        id: [u8::MAX; 16],
+    };
+    let placeholder = FileRec {
+        id: wide,
+        bytes: u64::MAX,
+        sha256: Digest([0; 32]),
+    };
     let mut items = BTreeMap::new();
-    for dir in &pkg.dirs { items.insert(dir.clone(), Item::Dir(wide)); }
-    for f in &pkg.files { items.insert(f.path.clone(), Item::File(placeholder.clone())); }
-    let candidate = Manifest { generation: u64::MAX, spec: pkg.spec.clone(), items };
+    for dir in &pkg.dirs {
+        items.insert(dir.clone(), Item::Dir(wide));
+    }
+    for f in &pkg.files {
+        items.insert(f.path.clone(), Item::File(placeholder.clone()));
+    }
+    let candidate = Manifest {
+        generation: u64::MAX,
+        spec: pkg.spec.clone(),
+        items,
+    };
     let mut paths: BTreeSet<_> = candidate.items.keys().collect();
-    if let Some(old) = prior { paths.extend(old.items.keys()); }
-    let ops = paths.into_iter().map(|path| Op {
-        path: path.clone(), before: prior.and_then(|m| m.items.get(path)).cloned(),
-        after: candidate.items.get(path).cloned(), absent: false,
-    }).collect();
+    if let Some(old) = prior {
+        paths.extend(old.items.keys());
+    }
+    let ops = paths
+        .into_iter()
+        .map(|path| Op {
+            path: path.clone(),
+            before: prior.and_then(|m| m.items.get(path)).cloned(),
+            after: candidate.items.get(path).cloned(),
+            absent: false,
+        })
+        .collect();
     let mut upper = State::initial(Id([0; 16]));
     upper.seq = u64::MAX;
     upper.current = prior.cloned();
     let tx = Txn {
-        tx_id: Id([0; 16]), generation: u64::MAX, spec: pkg.spec.clone(),
-        old_display: prior.map_or(pkg.spec.display_version.as_str(), Manifest::version).into(),
-        directory: Some(wide), new: Some(wide), old: Some(wide),
-        archive: Some(placeholder.clone()), updater: Some(placeholder),
-        candidate: Some(candidate), ops,
+        tx_id: Id([0; 16]),
+        generation: u64::MAX,
+        spec: pkg.spec.clone(),
+        old_display: prior
+            .map_or(pkg.spec.display_version.as_str(), Manifest::version)
+            .into(),
+        directory: Some(wide),
+        new: Some(wide),
+        old: Some(wide),
+        archive: Some(placeholder.clone()),
+        updater: Some(placeholder),
+        candidate: Some(candidate),
+        ops,
     };
     upper.last = Some(tx.outcome(Decision::RolledBack, Some(String::new())));
     upper.garbage = Some(Garbage::Switch(tx));
-    upper.removal = Some(Removal { confirmed: entries::EntryFlags::default(), digest: Digest([0; 32]) });
+    upper.removal = Some(Removal {
+        confirmed: entries::EntryFlags::default(),
+        digest: Digest([0; 32]),
+    });
     store::check_budget(&upper)?;
     stage_bytes(pkg.files.iter().map(|f| f.bytes).sum(), prior)
 }
@@ -743,7 +954,12 @@ fn stage(root: &Locked, state: &mut State, work: &Workspace, pkg: &Package) -> R
         } else {
             None
         };
-        tx.ops.push(Op { path, before: prior.cloned(), after, absent: false });
+        tx.ops.push(Op {
+            path,
+            before: prior.cloned(),
+            after,
+            absent: false,
+        });
         #[cfg(ref_setup_fixture)]
         fixture_boundary("stage", index);
         if tx.ops.len() % 64 == 0 {
@@ -755,12 +971,17 @@ fn stage(root: &Locked, state: &mut State, work: &Workspace, pkg: &Package) -> R
     persist(root, state)?;
     let new = Manifest {
         generation: tx.generation.checked_add(1).ok_or_else(recovery)?,
-        spec: tx.spec.clone(), items,
+        spec: tx.spec.clone(),
+        items,
     };
     new.validate()?;
     let ops = diff(root, state.current.as_ref(), &new)?;
-    ensure(ops.iter().zip(&tx.ops).all(|(a, b)| a.path == b.path && a.after == b.after)
-        && ops.len() == tx.ops.len())?;
+    ensure(
+        ops.iter()
+            .zip(&tx.ops)
+            .all(|(a, b)| a.path == b.path && a.after == b.after)
+            && ops.len() == tx.ops.len(),
+    )?;
     tx.ops = ops;
     tx.candidate = Some(new);
     display(root, &tx.old_display, None, true)?;
@@ -775,7 +996,9 @@ pub fn prepare(root: &Locked, work: Workspace) -> R<PathBuf> {
     check_moves(root, &state, &tx, Mode::Read)?;
     let old = state.current()?;
     let path = fs::parse_rel("ref-server.exe")?;
-    let Some(Item::File(expected)) = old.items.get(&path) else { return Err(recovery()) };
+    let Some(Item::File(expected)) = old.items.get(&path) else {
+        return Err(recovery());
+    };
     let server = product(root, old, &path, Mode::Read)?.ok_or_else(recovery)?;
     ensure(expected.matches(&server)?)?;
     let dir = tx.directory(root)?;
@@ -795,39 +1018,63 @@ pub fn prepare(root: &Locked, work: Workspace) -> R<PathBuf> {
 pub(crate) fn verify_helper(root: &Locked, id: Id) -> R<()> {
     let state = load(root)?;
     let tx = state.pending(id)?;
-    ensure(state.phase == Phase::Preparing && tx.generation == state.current()?.generation
-        && tx.candidate.is_some())?;
+    ensure(
+        state.phase == Phase::Preparing
+            && tx.generation == state.current()?.generation
+            && tx.candidate.is_some(),
+    )?;
     let dir = tx.directory(root)?;
     let updater = required(&dir.path().join("updater.exe"), Mode::Read)?;
     let zip = required(&dir.path().join("package.zip"), Mode::Read)?;
     let copy = tx.updater.as_ref().ok_or_else(recovery)?;
     let archive = tx.archive.as_ref().ok_or_else(recovery)?;
     let server = fs::parse_rel("ref-server.exe")?;
-    let Some(Item::File(expected)) = state.current()?.items.get(&server) else { return Err(recovery()) };
-    ensure(copy.sha256 == expected.sha256 && copy.matches(&updater)?
-        && archive.sha256 == tx.spec.archive_sha256 && archive.matches(&zip)?)
+    let Some(Item::File(expected)) = state.current()?.items.get(&server) else {
+        return Err(recovery());
+    };
+    ensure(
+        copy.sha256 == expected.sha256
+            && copy.matches(&updater)?
+            && archive.sha256 == tx.spec.archive_sha256
+            && archive.matches(&zip)?,
+    )
 }
 
 pub fn validate(root: &Locked, id: Id, generation: u64, sha: Digest) -> R<()> {
     let state = load(root)?;
     let tx = state.pending(id)?;
-    ensure(state.phase == Phase::Preparing && state.current()?.generation == generation
-        && tx.generation == generation && tx.spec.archive_sha256 == sha && tx.candidate.is_some())
+    ensure(
+        state.phase == Phase::Preparing
+            && state.current()?.generation == generation
+            && tx.generation == generation
+            && tx.spec.archive_sha256 == sha
+            && tx.candidate.is_some(),
+    )
 }
 
 fn positions(ops: &[Op], install: bool) -> Vec<usize> {
-    let mut indices: Vec<_> = (0..ops.len()).filter(|&i| {
-        if install { ops[i].after.is_some() } else {
-            !ops[i].absent && matches!(ops[i].before, Some(Item::File(_)))
-        }
-    }).collect();
+    let mut indices: Vec<_> = (0..ops.len())
+        .filter(|&i| {
+            if install {
+                ops[i].after.is_some()
+            } else {
+                !ops[i].absent && matches!(ops[i].before, Some(Item::File(_)))
+            }
+        })
+        .collect();
     indices.sort_by_key(|&i| {
         let op = &ops[i];
         let entry = ENTRIES.contains(&op.path.as_str());
         if !install {
             return u8::from(!entry);
         }
-        if matches!(op.after, Some(Item::Dir(_))) { 0 } else if entry { 2 } else { 1 }
+        if matches!(op.after, Some(Item::Dir(_))) {
+            0
+        } else if entry {
+            2
+        } else {
+            1
+        }
     });
     indices
 }
@@ -852,9 +1099,15 @@ fn check_moves(root: &Locked, state: &State, tx: &Txn, mode: Mode) -> R<()> {
     // Retired directories stay in A until cleanup. Test delete access before
     // committing to a generation whose cleanup might otherwise be impossible.
     for op in &tx.ops {
-        if op.absent || !matches!(op.before, Some(Item::Dir(_))) { continue }
+        if op.absent || !matches!(op.before, Some(Item::Dir(_))) {
+            continue;
+        }
         let item = op.before.as_ref().ok_or_else(recovery)?;
-        let node = verified(product(root, state.current()?, &op.path, mode)?, item, &op.path)?;
+        let node = verified(
+            product(root, state.current()?, &op.path, mode)?,
+            item,
+            &op.path,
+        )?;
         fs::check_movable(&node)?;
     }
     for i in positions(&tx.ops, false) {
@@ -875,7 +1128,10 @@ fn check_moves(root: &Locked, state: &State, tx: &Txn, mode: Mode) -> R<()> {
             Some(node) => node,
             None => {
                 let path = fs::parse_rel(parents(&op.path).last().ok_or_else(recovery)?)?;
-                let j = tx.ops.binary_search_by(|op| op.path.cmp(&path)).map_err(|_| recovery())?;
+                let j = tx
+                    .ops
+                    .binary_search_by(|op| op.path.cmp(&path))
+                    .map_err(|_| recovery())?;
                 let expected = new.items.get(&path).ok_or_else(recovery)?;
                 verified(slot(&new_area, j, Mode::Read)?, expected, &path)?
             }
@@ -914,12 +1170,18 @@ fn work_proof(ok: bool) -> R<()> {
 }
 
 fn verify_area(dir: &Node, tx: &Txn, layout: Layout, new: bool) -> R<()> {
-    let (name, id) = if new { ("new", tx.new) } else { ("old", tx.old) };
+    let (name, id) = if new {
+        ("new", tx.new)
+    } else {
+        ("old", tx.old)
+    };
     let Some(area) = fs::open(&dir.path().join(name), Mode::Read)? else {
         return work_proof(id.is_none() || layout.cleaning());
     };
     work_proof(area.is_dir() && Some(area.id()) == id)?;
-    if !layout.permits(new) { return work_proof(area.empty()?) }
+    if !layout.permits(new) {
+        return work_proof(area.empty()?);
+    }
     let mut allowed = Vec::new();
     for i in positions(&tx.ops, new) {
         let op = &tx.ops[i];
@@ -929,8 +1191,10 @@ fn verify_area(dir: &Node, tx: &Txn, layout: Layout, new: bool) -> R<()> {
             work_proof(layout.cleaning() || layout == Layout::Prepared)?;
             continue;
         };
-        work_proof(item.as_ref().ok_or_else(recovery)?.matches(&node)?
-            && (!node.is_dir() || node.empty()?))?;
+        work_proof(
+            item.as_ref().ok_or_else(recovery)?.matches(&node)?
+                && (!node.is_dir() || node.empty()?),
+        )?;
     }
     let allowed: Vec<_> = allowed.iter().map(String::as_str).collect();
     work_proof(fs::only_children(&area, &allowed)?)
@@ -941,10 +1205,16 @@ fn verify_work(root: &Locked, tx: &Txn, layout: Layout) -> R<()> {
         return work_proof(tx.directory.is_none() || layout.cleaning());
     };
     work_proof(dir.is_dir() && Some(dir.id()) == tx.directory)?;
-    work_proof(fs::only_children(&dir, &["old", "new", "package.zip", "updater.exe"])?)?;
+    work_proof(fs::only_children(
+        &dir,
+        &["old", "new", "package.zip", "updater.exe"],
+    )?)?;
     for (name, expected) in [("package.zip", &tx.archive), ("updater.exe", &tx.updater)] {
         match fs::open(&dir.path().join(name), Mode::Read)? {
-            Some(node) => work_proof(match expected { Some(f) => f.matches(&node)?, None => false })?,
+            Some(node) => work_proof(match expected {
+                Some(f) => f.matches(&node)?,
+                None => false,
+            })?,
             None => work_proof(expected.is_none() || layout.cleaning())?,
         }
     }
@@ -965,7 +1235,11 @@ fn check_positions(root: &Locked, state: &State, tx: &Txn) -> R<()> {
         }
     }
     for (i, op) in tx.ops.iter().enumerate() {
-        let m = if op.before.is_some() { state.current()? } else { new };
+        let m = if op.before.is_some() {
+            state.current()?
+        } else {
+            new
+        };
         let actual = product(root, m, &op.path, Mode::Read)?;
         let backed = slot(&old_area, i, Mode::Read)?.is_some();
         let staged = slot(&new_area, i, Mode::Read)?.is_some();
@@ -979,8 +1253,12 @@ fn check_positions(root: &Locked, state: &State, tx: &Txn) -> R<()> {
         let want = if old_here { &op.before } else { &op.after };
         let node = verified(actual, want.as_ref().ok_or_else(recovery)?, &op.path)?;
         if new_here && node.is_dir() {
-            let children: Vec<_> = new.items.keys().filter(|path|
-                parents(path).last() == Some(op.path.as_str())).map(name).collect();
+            let children: Vec<_> = new
+                .items
+                .keys()
+                .filter(|path| parents(path).last() == Some(op.path.as_str()))
+                .map(name)
+                .collect();
             prove(fs::only_children(&node, &children)?)?;
         }
     }
@@ -993,7 +1271,8 @@ fn check_positions(root: &Locked, state: &State, tx: &Txn) -> R<()> {
 #[cfg(ref_setup_fixture)]
 fn fixture_boundary(event: &str, index: usize) {
     if std::env::args_os().nth(1).as_deref() != Some(std::ffi::OsStr::new("--exact"))
-        || std::env::args_os().nth(2).as_deref() != Some(std::ffi::OsStr::new("interrupt_child")) {
+        || std::env::args_os().nth(2).as_deref() != Some(std::ffi::OsStr::new("interrupt_child"))
+    {
         return;
     }
     let mut output = io::stdout().lock();
@@ -1011,7 +1290,11 @@ fn switch(root: &Locked, state: &State, tx: &Txn) -> R<()> {
     for i in positions(&tx.ops, false) {
         let op = &tx.ops[i];
         let item = op.before.as_ref().ok_or_else(recovery)?;
-        let node = verified(product(root, state.current()?, &op.path, Mode::Modify)?, item, &op.path)?;
+        let node = verified(
+            product(root, state.current()?, &op.path, Mode::Modify)?,
+            item,
+            &op.path,
+        )?;
         move_item(node, &old_area, &i.to_string(), item, &op.path)?;
         #[cfg(ref_setup_fixture)]
         fixture_boundary("backup", i);
@@ -1080,7 +1363,11 @@ fn reverse_moves(root: &Locked, state: &State, tx: &Txn) -> R<()> {
             #[cfg(ref_setup_fixture)]
             fixture_boundary("restore", i);
         } else {
-            verified(product(root, state.current()?, &op.path, Mode::Read)?, item, &op.path)?;
+            verified(
+                product(root, state.current()?, &op.path, Mode::Read)?,
+                item,
+                &op.path,
+            )?;
         }
     }
     Ok(())
@@ -1092,7 +1379,9 @@ fn verify_decision(root: &Locked, state: &State) -> R<Vec<Node>> {
 }
 
 fn check_decision(root: &Locked, state: &State) -> R<Vec<Node>> {
-    let Some(Garbage::Switch(tx)) = &state.garbage else { return Err(recovery()) };
+    let Some(Garbage::Switch(tx)) = &state.garbage else {
+        return Err(recovery());
+    };
     let committed = state.last.as_ref().ok_or_else(recovery)?.decision == Decision::Committed;
     let cleaning = matches!(state.phase, Phase::Ready | Phase::Installing);
     let layout = match (committed, cleaning) {
@@ -1102,7 +1391,9 @@ fn check_decision(root: &Locked, state: &State) -> R<Vec<Node>> {
         (false, false) => Layout::Before,
     };
     verify_work(root, tx, layout)?;
-    if committed { retired(root, state.current()?, tx, cleaning, false)?; }
+    if committed {
+        retired(root, state.current()?, tx, cleaning, false)?;
+    }
     if let Some(m) = &state.current {
         verify_tree(root, m, &tx.ops, committed)
     } else {
@@ -1124,7 +1415,11 @@ fn decision_display(root: &Locked, state: &State, repair: bool) -> R<()> {
 fn complete(root: &Locked, state: &mut State) -> R<()> {
     let pins = verify_decision(root, state)?;
     decision_display(root, state, true)?;
-    state.phase = if state.current.is_some() { Phase::Ready } else { Phase::Installing };
+    state.phase = if state.current.is_some() {
+        Phase::Ready
+    } else {
+        Phase::Installing
+    };
     persist(root, state)?;
     drop(pins);
     #[cfg(ref_setup_fixture)]
@@ -1198,7 +1493,9 @@ pub fn abort(root: &Locked, id: Id) -> R<Outcome> {
 
 fn check_unpublished(root: &Locked, state: &State, tx: &Txn) -> R<()> {
     display(root, &tx.old_display, None, false)?;
-    if state.current.is_none() { prove(fs::only_children(&root.app, &[CONTROL])?)? }
+    if state.current.is_none() {
+        prove(fs::only_children(&root.app, &[CONTROL])?)?
+    }
     if let Some(new) = &tx.candidate {
         prove(diff(root, state.current.as_ref(), new)? == tx.ops)?;
     } else if tx.new.is_none() {
@@ -1217,7 +1514,9 @@ pub struct OwnedItem {
 /// Absence is success; friction must not turn into a recursive delete.
 fn reclaim(parent: &Node, name: &str, want: &Item) -> R<bool> {
     let path = parent.path().join(name);
-    let Some(node) = fs::open(&path, Mode::Modify)? else { return Ok(true) };
+    let Some(node) = fs::open(&path, Mode::Modify)? else {
+        return Ok(true);
+    };
     if !want.matches(&node)? || (node.is_dir() && !node.empty()?) {
         return Ok(false);
     }
@@ -1226,14 +1525,24 @@ fn reclaim(parent: &Node, name: &str, want: &Item) -> R<bool> {
 }
 
 fn clean_area(dir: &Node, tx: &Txn, new: bool) -> R<bool> {
-    let (name, id) = if new { ("new", tx.new) } else { ("old", tx.old) };
+    let (name, id) = if new {
+        ("new", tx.new)
+    } else {
+        ("old", tx.old)
+    };
     let Some(id) = id else { return Ok(true) };
-    let Some(area) = fs::open(&dir.path().join(name), Mode::Read)? else { return Ok(true) };
+    let Some(area) = fs::open(&dir.path().join(name), Mode::Read)? else {
+        return Ok(true);
+    };
     ensure(area.id() == id && area.is_dir())?;
     for (i, op) in tx.ops.iter().enumerate() {
         let item = if new { &op.after } else { &op.before };
-        if let Some(item) = item && (new || (!op.absent && matches!(item, Item::File(_)))) {
-            if !reclaim(&area, &i.to_string(), item)? { return Ok(false) }
+        if let Some(item) = item
+            && (new || (!op.absent && matches!(item, Item::File(_))))
+        {
+            if !reclaim(&area, &i.to_string(), item)? {
+                return Ok(false);
+            }
         }
     }
     drop(area);
@@ -1248,14 +1557,18 @@ fn retired(root: &Locked, current: &Manifest, tx: &Txn, cleaning: bool, remove: 
         }
     }
     for op in tx.ops.iter().rev() {
-        let Some(Item::Dir(id)) = op.before else { continue };
+        let Some(Item::Dir(id)) = op.before else {
+            continue;
+        };
         let Some(node) = product(root, &dirs, &op.path, Mode::Read)? else {
             prove(cleaning || op.absent)?;
             continue;
         };
         prove(!op.absent && node.id() == id && node.is_dir())?;
         // Disown obsolete directories containing personal files.
-        if !remove || !node.empty()? { continue }
+        if !remove || !node.empty()? {
+            continue;
+        }
         drop(node);
         let parent = parent(root, &dirs, &op.path)?.ok_or_else(recovery)?;
         prove(reclaim(&parent, name(&op.path), &Item::Dir(id))?)?;
@@ -1268,10 +1581,16 @@ fn helper_busy() -> MaintenanceError {
 }
 
 fn clean_work(root: &Locked, tx: &Txn, committed: bool) -> R<Option<Garbage>> {
-    let Some(dir) = fs::open(&tx.path(root), Mode::Read)? else { return Ok(None) };
+    let Some(dir) = fs::open(&tx.path(root), Mode::Read)? else {
+        return Ok(None);
+    };
     let id = tx.directory.ok_or_else(recovery)?;
     root.owner.check(&dir, id, true)?;
-    let forbidden = if committed { ("new", tx.new) } else { ("old", tx.old) };
+    let forbidden = if committed {
+        ("new", tx.new)
+    } else {
+        ("old", tx.old)
+    };
     if let (name, Some(id)) = forbidden {
         work_proof(reclaim(&dir, name, &Item::Dir(id))?)?;
     }
@@ -1288,15 +1607,27 @@ fn clean_work(root: &Locked, tx: &Txn, committed: bool) -> R<Option<Garbage>> {
     Ok(None)
 }
 
-fn clean_helper(root: &Locked, tx_id: Id, directory: FileId, updater: &FileRec) -> R<Vec<OwnedItem>> {
+fn clean_helper(
+    root: &Locked,
+    tx_id: Id,
+    directory: FileId,
+    updater: &FileRec,
+) -> R<Vec<OwnedItem>> {
     let name = tx_id.to_string();
-    let Some(dir) = fs::open(&root.work.path().join(&name), Mode::Read)? else { return Ok(vec![]) };
-    work_proof(dir.is_dir() && dir.id() == directory && fs::only_children(&dir, &["updater.exe"])?)?;
+    let Some(dir) = fs::open(&root.work.path().join(&name), Mode::Read)? else {
+        return Ok(vec![]);
+    };
+    work_proof(
+        dir.is_dir() && dir.id() == directory && fs::only_children(&dir, &["updater.exe"])?,
+    )?;
     if let Some(file) = fs::open(&dir.path().join("updater.exe"), Mode::Read)? {
         work_proof(updater.matches(&file)?)?;
         let exe = std::env::current_exe()?;
         if exe == file.path() && required(&exe, Mode::Read)?.id() == updater.id {
-            return Ok(vec![OwnedItem { tx_id, name: "updater.exe".into() }]);
+            return Ok(vec![OwnedItem {
+                tx_id,
+                name: "updater.exe".into(),
+            }]);
         }
         drop(file);
         work_proof(reclaim(&dir, "updater.exe", &Item::File(updater.clone()))?)?;
@@ -1307,15 +1638,22 @@ fn clean_helper(root: &Locked, tx_id: Id, directory: FileId, updater: &FileRec) 
 }
 
 fn collect_inner(root: &Locked, state: &mut State) -> R<Vec<OwnedItem>> {
-    if let Some(m) = &state.current { display(root, m.version(), None, false)?; }
-    if state.garbage.is_none() { return Ok(vec![]) }
+    if let Some(m) = &state.current {
+        display(root, m.version(), None, false)?;
+    }
+    if state.garbage.is_none() {
+        return Ok(vec![]);
+    }
     prove(store::resync(root)? == *state)?;
     let remaining = match &state.garbage {
         Some(Garbage::Switch(tx)) => {
             let _pins = verify_decision(root, state)?;
             decision_display(root, state, false)?;
-            let committed = state.last.as_ref().ok_or_else(recovery)?.decision == Decision::Committed;
-            if committed { retired(root, state.current()?, tx, true, true)?; }
+            let committed =
+                state.last.as_ref().ok_or_else(recovery)?.decision == Decision::Committed;
+            if committed {
+                retired(root, state.current()?, tx, true, true)?;
+            }
             clean_work(root, tx, committed)?
         }
         Some(Garbage::Stage(tx)) => {
@@ -1330,10 +1668,17 @@ fn collect_inner(root: &Locked, state: &mut State) -> R<Vec<OwnedItem>> {
         state.garbage = remaining;
         persist(root, state)?;
     }
-    if let Some(Garbage::Helper { tx_id, directory, updater }) = &state.garbage {
+    if let Some(Garbage::Helper {
+        tx_id,
+        directory,
+        updater,
+    }) = &state.garbage
+    {
         display(root, state.current()?.version(), None, false)?;
         let left = clean_helper(root, *tx_id, *directory, updater)?;
-        if !left.is_empty() { return Ok(left) }
+        if !left.is_empty() {
+            return Ok(left);
+        }
         state.garbage = None;
         persist(root, state)?;
     }
@@ -1351,7 +1696,9 @@ fn evict_cache(root: &Locked, state: &mut State) -> R<()> {
         ensure(state.garbage.is_none())?;
         state.garbage = state.cache.take().map(Garbage::Stage);
         persist(root, state)?;
-        if !collect_inner(root, state)?.is_empty() { return Err(recovery()) }
+        if !collect_inner(root, state)?.is_empty() {
+            return Err(recovery());
+        }
     }
     Ok(())
 }
@@ -1360,8 +1707,12 @@ pub fn recover(root: &Locked) -> R<Outcome> {
     ensure(root.run.is_some())?;
     let mut state = store::resync(root)?;
     match state.phase {
-        Phase::Preparing => { abort(root, state.pending.as_ref().ok_or_else(recovery)?.tx_id)?; }
-        Phase::Prepared => { rollback(root, &mut state, "interrupted before commit".into())?; }
+        Phase::Preparing => {
+            abort(root, state.pending.as_ref().ok_or_else(recovery)?.tx_id)?;
+        }
+        Phase::Prepared => {
+            rollback(root, &mut state, "interrupted before commit".into())?;
+        }
         Phase::Committed | Phase::RolledBack => complete(root, &mut state)?,
         Phase::Ready | Phase::Installing if matches!(state.garbage, Some(Garbage::Switch(_))) => {
             let pins = verify_decision(root, &state)?;
@@ -1369,11 +1720,15 @@ pub fn recover(root: &Locked) -> R<Outcome> {
             drop(pins);
             collect_inner(root, &mut state)?;
         }
-        Phase::Ready => { collect_inner(root, &mut state)?; }
+        Phase::Ready => {
+            collect_inner(root, &mut state)?;
+        }
         Phase::Installing | Phase::Removing | Phase::RemovedPayload => return Err(recovery()),
     }
     let durable = load(root)?;
-    if durable.garbage.is_some() { return Err(helper_busy()) }
+    if durable.garbage.is_some() {
+        return Err(helper_busy());
+    }
     durable.last.ok_or_else(recovery)
 }
 
@@ -1381,7 +1736,9 @@ fn remove_product(root: &Locked, m: &Manifest) -> R<u32> {
     let mut kept = 0;
     for (path, item) in m.items.iter().rev() {
         let result = (|| {
-            let Some(parent) = parent(root, m, path)? else { return Ok(true) };
+            let Some(parent) = parent(root, m, path)? else {
+                return Ok(true);
+            };
             reclaim(&parent, name(path), item)
         })();
         match result {
@@ -1398,16 +1755,26 @@ fn setup_absent(sid: &str) -> R<()> {
     use windows_sys::Win32::Foundation::{CloseHandle, ERROR_FILE_NOT_FOUND};
     use windows_sys::Win32::System::Threading::{OpenMutexW, SYNCHRONIZATION_SYNCHRONIZE};
 
-    let name: Vec<_> = format!(r"Global\{APP_ID}.Entries.{sid}").encode_utf16().chain([0]).collect();
+    let name: Vec<_> = format!(r"Global\{APP_ID}.Entries.{sid}")
+        .encode_utf16()
+        .chain([0])
+        .collect();
     // A veto only. Never create or wait on Setup's mutex while holding the writer.
     let handle = unsafe { OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, 0, name.as_ptr()) };
     if handle.is_null() {
         let error = io::Error::last_os_error();
-        if error.raw_os_error() == Some(ERROR_FILE_NOT_FOUND as i32) { return Ok(()) }
+        if error.raw_os_error() == Some(ERROR_FILE_NOT_FOUND as i32) {
+            return Ok(());
+        }
         return Err(error.into());
     }
-    if unsafe { CloseHandle(handle) } == 0 { return Err(io::Error::last_os_error().into()) }
-    Err(MaintenanceError::new(ErrorKind::Busy, "Setup entry registration"))
+    if unsafe { CloseHandle(handle) } == 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    Err(MaintenanceError::new(
+        ErrorKind::Busy,
+        "Setup entry registration",
+    ))
 }
 
 fn check_receipt(state: &State, receipt: &entries::EntryReceipt) -> R<()> {
@@ -1422,7 +1789,10 @@ fn frozen(state: &State, snapshot: &entries::PinnedReceipt) -> R<Removal> {
     let receipt = &snapshot.receipt;
     check_receipt(state, receipt)?;
     prove(receipt.intent.is_none())?;
-    let removal = Removal { confirmed: receipt.confirmed, digest: snapshot.digest };
+    let removal = Removal {
+        confirmed: receipt.confirmed,
+        digest: snapshot.digest,
+    };
     prove(state.removal.is_none_or(|plan| plan == removal))?;
     Ok(removal)
 }
@@ -1432,7 +1802,10 @@ fn check_display(root: &Locked, state: &State) -> R<()> {
 }
 
 fn expected_display<'a>(owner: &'a Identity, state: &'a State) -> &'a str {
-    state.current.as_ref().map_or(owner.initial_version.as_str(), Manifest::version)
+    state
+        .current
+        .as_ref()
+        .map_or(owner.initial_version.as_str(), Manifest::version)
 }
 
 fn check_removal(root: &Locked, state: &State) -> R<()> {
@@ -1460,7 +1833,9 @@ fn remove_plan(root: &Locked) -> R<Removal> {
             return state.removal.ok_or_else(recovery);
         }
         Phase::Installing => prove(fs::only_children(&root.app, &[CONTROL])?)?,
-        _ => { recover(root)?; }
+        _ => {
+            recover(root)?;
+        }
     }
     let mut state = load(root)?;
     if let Some(tx) = &state.pending {
@@ -1469,7 +1844,9 @@ fn remove_plan(root: &Locked) -> R<Removal> {
         state.garbage = state.pending.take().map(Garbage::Stage);
         persist(root, &mut state)?;
     }
-    if !collect_inner(root, &mut state)?.is_empty() { return Err(helper_busy()) }
+    if !collect_inner(root, &mut state)?.is_empty() {
+        return Err(helper_busy());
+    }
     evict_cache(root, &mut state)?;
     check_display(root, &state)?;
     let receipt = entries::snapshot(root, Mode::SlotWrite)?;
@@ -1493,7 +1870,9 @@ fn remove_execute(root: Locked) -> R<u32> {
     if let Some(m) = &state.current {
         kept += remove_product(&root, m)?;
     }
-    if !fs::only_children(&root.app, &[CONTROL])? { kept += 1 }
+    if !fs::only_children(&root.app, &[CONTROL])? {
+        kept += 1
+    }
     drop(receipt);
     let tail = reserve_tail(root, &state)?;
     store::persist_removed(&tail.owner, &tail.slots, &state)?;
@@ -1525,8 +1904,12 @@ pub fn discard(root: &Locked, work: Workspace) -> R<Outcome> {
     let mut state = load(root)?;
     let id = work.tx_id;
     let mut tx = state.pending(id)?.clone();
-    ensure(!work.cached && state.phase == Phase::Preparing && tx.candidate.is_none()
-        && tx.archive.as_ref().ok_or_else(recovery)?.id == work.node.id())?;
+    ensure(
+        !work.cached
+            && state.phase == Phase::Preparing
+            && tx.candidate.is_none()
+            && tx.archive.as_ref().ok_or_else(recovery)?.id == work.node.id(),
+    )?;
     work.node.file().sync_all()?;
     tx.archive = Some(FileRec::from_node(&work.node)?);
     state.pending = Some(tx);
@@ -1536,7 +1919,9 @@ pub fn discard(root: &Locked, work: Workspace) -> R<Outcome> {
 }
 
 fn filename(path: &Path) -> R<&str> {
-    path.file_name().and_then(|s| s.to_str()).ok_or_else(identity_error)
+    path.file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(identity_error)
 }
 
 fn setup_app() -> R<PathBuf> {
@@ -1554,8 +1939,14 @@ fn create_identity(app: &Node, uninstall: &Path, spec: &PackageSpec, created: bo
     let maint = required(&control.path().join(MAINT), Mode::Read)?;
     let launcher = required(&control.path().join(LAUNCHER), Mode::Read)?;
     let (exe, dat) = uninstall_files(&control, uninstall, false).map_err(field("uninstaller"))?;
-    ensure(fs::only_children(app, &[CONTROL])? && fs::only_children(&bin, &["ref.exe"])?
-        && fs::only_children(&control, &[MAINT, "bin", filename(exe.path())?, filename(dat.path())?])?)?;
+    ensure(
+        fs::only_children(app, &[CONTROL])?
+            && fs::only_children(&bin, &["ref.exe"])?
+            && fs::only_children(
+                &control,
+                &[MAINT, "bin", filename(exe.path())?, filename(dat.path())?],
+            )?,
+    )?;
     let key = store::Key::existing(true)?;
     key.first(app.path(), uninstall, &spec.display_version)?;
     let install_id = Id(rand::random());
@@ -1564,16 +1955,34 @@ fn create_identity(app: &Node, uninstall: &Path, spec: &PackageSpec, created: bo
     let run = fs::create(&control, "run.lock", false)?;
     let work = fs::create(&control, "work", true)?;
     let owner = Identity {
-        schema: 1, install_id, app_id: APP_ID.into(), sid, app: app.path().into(),
-        target: spec.target.clone(), kind: "all".into(), initial_version: spec.display_version.clone(),
+        schema: 1,
+        install_id,
+        app_id: APP_ID.into(),
+        sid,
+        app: app.path().into(),
+        target: spec.target.clone(),
+        kind: "all".into(),
+        initial_version: spec.display_version.clone(),
         created_app_dir: created,
-        directory: app.id(), control: control.id(), bin: bin.id(), identity_file: record.id(),
-        slots: [store::create_slot(&control, install_id, 0)?, store::create_slot(&control, install_id, 1)?],
-        writer: writer.id(), run: run.id(), work: work.id(),
+        directory: app.id(),
+        control: control.id(),
+        bin: bin.id(),
+        identity_file: record.id(),
+        slots: [
+            store::create_slot(&control, install_id, 0)?,
+            store::create_slot(&control, install_id, 1)?,
+        ],
+        writer: writer.id(),
+        run: run.id(),
+        work: work.id(),
         entries: entries::initialize(&control, install_id)?,
-        uninstaller: uninstall.into(), uninstall_id: exe.id(), uninstall_data: dat.id(),
-        maint_sha256: digest(maint.file())?, launcher_sha256: digest(launcher.file())?,
-        maintenance_id: maint.id(), launcher_id: launcher.id(),
+        uninstaller: uninstall.into(),
+        uninstall_id: exe.id(),
+        uninstall_data: dat.id(),
+        maint_sha256: digest(maint.file())?,
+        launcher_sha256: digest(launcher.file())?,
+        maintenance_id: maint.id(),
+        launcher_id: launcher.id(),
     };
     let bytes = serde_json::to_vec(&owner).map_err(|_| identity_error())?;
     record.file().write_all(&bytes)?;
@@ -1592,55 +2001,96 @@ struct BuildManifest<'a> {
 }
 
 fn manifest_bytes(pkg: &Package) -> R<Vec<u8>> {
-    let profile = if cfg!(ref_setup_fixture) { "fixture" } else { "production" };
-    serde_json::to_vec(&BuildManifest { schema: 1, profile, package: pkg })
-        .map_err(|_| MaintenanceError::new(ErrorKind::InvalidPackage, "manifest"))
+    let profile = if cfg!(ref_setup_fixture) {
+        "fixture"
+    } else {
+        "production"
+    };
+    serde_json::to_vec(&BuildManifest {
+        schema: 1,
+        profile,
+        package: pkg,
+    })
+    .map_err(|_| MaintenanceError::new(ErrorKind::InvalidPackage, "manifest"))
 }
 
 fn archive_digest(mut file: &File) -> R<Digest> {
     let len = file.metadata()?.len();
     let invalid = || MaintenanceError::new(ErrorKind::InvalidPackage, "archive");
-    if !(1..=package::MAX_ARCHIVE_BYTES).contains(&len) { return Err(invalid()) }
+    if !(1..=package::MAX_ARCHIVE_BYTES).contains(&len) {
+        return Err(invalid());
+    }
     file.rewind()?;
     let mut hash = Sha256::new();
-    if io::copy(&mut file.take(len), &mut hash)? != len { return Err(invalid()) }
+    if io::copy(&mut file.take(len), &mut hash)? != len {
+        return Err(invalid());
+    }
     Ok(Digest(hash.finalize().into()))
 }
 
-pub fn write_manifest(archive: &Path, out: &Path, target: String, tag: String, version: String) -> R<()> {
+pub fn write_manifest(
+    archive: &Path,
+    out: &Path,
+    target: String,
+    tag: String,
+    version: String,
+) -> R<()> {
     let source = required(archive, Mode::Read).map_err(field("archive"))?;
     let spec = PackageSpec {
-        archive_name: filename(archive)?.into(), tag, target, display_version: version,
+        archive_name: filename(archive)?.into(),
+        tag,
+        target,
+        display_version: version,
         archive_sha256: archive_digest(source.file())?,
     };
     let pkg = package::inspect(source.file(), &spec)?;
     budget(&pkg, None)?;
     let bytes = manifest_bytes(&pkg)?;
-    let dir = required(out.parent().ok_or_else(identity_error)?, Mode::Read).map_err(field("manifest"))?;
-    if !dir.empty()? { return Err(MaintenanceError::new(ErrorKind::Conflict, "manifest")) }
+    let dir = required(out.parent().ok_or_else(identity_error)?, Mode::Read)
+        .map_err(field("manifest"))?;
+    if !dir.empty()? {
+        return Err(MaintenanceError::new(ErrorKind::Conflict, "manifest"));
+    }
     let dest = fs::create(&dir, filename(out)?, false).map_err(field("manifest"))?;
     dest.file().write_all(&bytes)?;
     dest.file().sync_all()?;
     ensure(digest(dest.file())? == Digest(Sha256::digest(&bytes).into()))
 }
 
-fn init_from_setup(archive: &Path, manifest: &Path, uninstall: &Path, created: bool) -> R<Identity> {
+fn init_from_setup(
+    archive: &Path,
+    manifest: &Path,
+    uninstall: &Path,
+    created: bool,
+) -> R<Identity> {
     let invalid = || MaintenanceError::new(ErrorKind::InvalidPackage, "manifest");
     let app = required(&setup_app()?, Mode::Read)?;
     let input = required(manifest, Mode::Read).map_err(field("manifest"))?;
     let source = required(archive, Mode::Read).map_err(field("archive"))?;
     let mut bytes = Vec::new();
-    input.file().take(store::SLOT_BYTES as u64).read_to_end(&mut bytes)?;
-    if bytes.len() >= store::SLOT_BYTES { return Err(invalid()) }
+    input
+        .file()
+        .take(store::SLOT_BYTES as u64)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() >= store::SLOT_BYTES {
+        return Err(invalid());
+    }
     // Use only the spec as a hint. Recompute the entire manifest from the pinned ZIP,
     // then require byte equality (including schema, profile, all member digests and order).
     let json: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
-    let spec: PackageSpec = serde_json::from_value(json["package"]["spec"].clone()).map_err(|_| invalid())?;
-    if spec.target != TARGET || spec.archive_name != filename(archive)? { return Err(invalid()) }
+    let spec: PackageSpec =
+        serde_json::from_value(json["package"]["spec"].clone()).map_err(|_| invalid())?;
+    if spec.target != TARGET || spec.archive_name != filename(archive)? {
+        return Err(invalid());
+    }
     let pkg = package::inspect(source.file(), &spec)?;
-    if manifest_bytes(&pkg)? != bytes { return Err(invalid()) }
+    if manifest_bytes(&pkg)? != bytes {
+        return Err(invalid());
+    }
     let unpacked = budget(&pkg, None)?;
-    let needed = unpacked + source.file().metadata()?.len() + 2 * store::SLOT_BYTES as u64
+    let needed = unpacked
+        + source.file().metadata()?.len()
+        + 2 * store::SLOT_BYTES as u64
         + entries::RECEIPT_BYTES;
     if fs::free_space(&app)? < needed {
         return Err(MaintenanceError::new(ErrorKind::Capacity, "app"));
@@ -1648,7 +2098,11 @@ fn init_from_setup(archive: &Path, manifest: &Path, uninstall: &Path, created: b
     let owner = create_identity(&app, uninstall, &spec, created)?;
     let publish = || -> R<()> {
         #[cfg(ref_setup_fixture)]
-        if owner.app == Path::new(env!("REF_SETUP_FIXTURE_ROOT")).join("init-bound").join("ref") {
+        if owner.app
+            == Path::new(env!("REF_SETUP_FIXTURE_ROOT"))
+                .join("init-bound")
+                .join("ref")
+        {
             return Err(MaintenanceError::new(ErrorKind::Io, "state"));
         }
         let root = lock(&owner, true)?;
@@ -1688,8 +2142,17 @@ fn reserve_tail(root: Locked, state: &State) -> R<Tail> {
     let fixed = root.owner.pin_fixed(root.uninstalling)?;
     let receipt = entries::snapshot(&root, Mode::Modify)?;
     frozen(state, &receipt)?;
-    let Locked { work, control, writer, run, owner, .. } = root;
-    let Writer::Original(writer) = writer else { return Err(recovery()) };
+    let Locked {
+        work,
+        control,
+        writer,
+        run,
+        owner,
+        ..
+    } = root;
+    let Writer::Original(writer) = writer else {
+        return Err(recovery());
+    };
     let run = run.ok_or_else(recovery)?;
     for (lock, id) in [(&writer, owner.writer), (&run, owner.run)] {
         owner.check(lock, id, false)?;
@@ -1702,7 +2165,11 @@ fn reserve_tail(root: Locked, state: &State) -> R<Tail> {
     let hash = Digest(Sha256::digest(&bytes).into());
     ensure(digest(record.file())? == hash)?;
     let reserve = |index: usize| -> R<Node> {
-        let mode = if index == (state.seq % 2) as usize { Mode::TailSlot } else { Mode::Modify };
+        let mode = if index == (state.seq % 2) as usize {
+            Mode::TailSlot
+        } else {
+            Mode::Modify
+        };
         let node = owner.checked(&format!("owner.{index}"), owner.slots[index], false, mode)?;
         fs::check_movable(&node)?;
         Ok(node)
@@ -1722,15 +2189,29 @@ fn reserve_tail(root: Locked, state: &State) -> R<Tail> {
     key.anchors(owner.install_id, hash)?;
     prove(key.display()? == expected_display(&owner, state))?;
     ensure(fs::open(&owner.uninstaller.with_extension("msg"), Mode::Read)?.is_none())?;
-    Ok(Tail { owner, _control: control, _fixed: fixed, record, receipt, work, slots, writer, run })
+    Ok(Tail {
+        owner,
+        _control: control,
+        _fixed: fixed,
+        record,
+        receipt,
+        work,
+        slots,
+        writer,
+        run,
+    })
 }
 
 // After this boundary, a partial teardown requires manual inspection.
 fn finish_removed(tail: Tail) -> R<u32> {
     let kept = u32::from(tail.work.is_none());
     tail.receipt.finish()?;
-    if let Some(work) = tail.work { fs::remove(work)?; }
-    for slot in tail.slots { fs::remove(slot)?; }
+    if let Some(work) = tail.work {
+        fs::remove(work)?;
+    }
+    for slot in tail.slots {
+        fs::remove(slot)?;
+    }
     fs::remove(tail.run)?;
     fs::remove(tail.writer)?;
     fs::remove(tail.record)?;
@@ -1738,10 +2219,22 @@ fn finish_removed(tail: Tail) -> R<u32> {
 }
 
 pub enum Action {
-    Init { archive: PathBuf, manifest: PathBuf, uninstaller: PathBuf, created: bool },
-    Plan { added: bool, existed: bool, sep: bool },
+    Init {
+        archive: PathBuf,
+        manifest: PathBuf,
+        uninstaller: PathBuf,
+        created: bool,
+    },
+    Plan {
+        added: bool,
+        existed: bool,
+        sep: bool,
+    },
     Commit(bool),
-    Shortcuts { desktop: bool, menu: bool },
+    Shortcuts {
+        desktop: bool,
+        menu: bool,
+    },
     Read,
     Check,
     Recover,
@@ -1763,10 +2256,19 @@ pub struct Report {
 }
 
 pub fn maintain(action: Action) -> R<Report> {
-    let uninstalling = matches!(action, Action::Check | Action::RemovePlan | Action::RemoveExecute);
+    let uninstalling = matches!(
+        action,
+        Action::Check | Action::RemovePlan | Action::RemoveExecute
+    );
     let app = setup_app()?;
     fs::user_sid()?;
-    let owner = if let Action::Init { archive, manifest, uninstaller, created } = &action {
+    let owner = if let Action::Init {
+        archive,
+        manifest,
+        uninstaller,
+        created,
+    } = &action
+    {
         init_from_setup(archive, manifest, uninstaller, *created)?
     } else {
         read_identity(&app, uninstalling)?
@@ -1784,18 +2286,36 @@ fn pin_gui(root: &Locked, state: &State) -> R<Node> {
 }
 
 fn maintain_bound(owner: &Identity, action: Action, uninstalling: bool) -> R<Report> {
-    let mut report = Report { id: Some(owner.install_id), created: owner.created_app_dir, ..Report::default() };
-    if matches!(action, Action::Init { .. }) { return Ok(report) }
+    let mut report = Report {
+        id: Some(owner.install_id),
+        created: owner.created_app_dir,
+        ..Report::default()
+    };
+    if matches!(action, Action::Init { .. }) {
+        return Ok(report);
+    }
     let mut root = acquire(owner, None, uninstalling)?;
-    if uninstalling || matches!(action, Action::Recover) { root.exclusive_run()?; }
+    if uninstalling || matches!(action, Action::Recover) {
+        root.exclusive_run()?;
+    }
     let check = matches!(action, Action::Check);
     let mut state = load(&root).map_err(field("state"))?;
     let change = match action {
         Action::Check | Action::Read => EntryAction::Read,
-        Action::Plan { added, existed, sep } => EntryAction::Plan(entries::EntryFlags { added, existed, sep }),
+        Action::Plan {
+            added,
+            existed,
+            sep,
+        } => EntryAction::Plan(entries::EntryFlags {
+            added,
+            existed,
+            sep,
+        }),
         Action::Commit(added) => EntryAction::Commit(added),
         Action::Shortcuts { desktop, menu } => EntryAction::Shortcuts {
-            desktop, menu, verify_only: !state.entry_open,
+            desktop,
+            menu,
+            verify_only: !state.entry_open,
         },
         Action::RemovePlan => {
             let flags = remove_plan(&root)?.confirmed;
@@ -1833,12 +2353,20 @@ fn maintain_bound(owner: &Identity, action: Action, uninstalling: bool) -> R<Rep
         check_receipt(&state, &receipt)?;
         receipt
     } else {
-        prove(state.phase == Phase::Ready && state.current()?.generation == 1
-            && state.cache.is_none() && state.garbage.is_none())?;
+        prove(
+            state.phase == Phase::Ready
+                && state.current()?.generation == 1
+                && state.cache.is_none()
+                && state.garbage.is_none(),
+        )?;
         check_display(&root, &state)?;
         let seal = matches!(change, EntryAction::Shortcuts { .. });
         prove(state.entry_open || seal)?;
-        let _gui = if seal { Some(pin_gui(&root, &state).map_err(field("state"))?) } else { None };
+        let _gui = if seal {
+            Some(pin_gui(&root, &state).map_err(field("state"))?)
+        } else {
+            None
+        };
         prove(store::resync(&root).map_err(field("state"))? == state)?;
         let receipt = entries(&root, change)?;
         if seal {
@@ -1856,7 +2384,8 @@ fn maintain_bound(owner: &Identity, action: Action, uninstalling: bool) -> R<Rep
     report.sep = receipt.confirmed.sep;
     report.desktop = receipt.desktop();
     report.menu = receipt.menu();
-    report.pending = state.phase != Phase::Ready || state.garbage.is_some() || receipt.intent.is_some();
+    report.pending =
+        state.phase != Phase::Ready || state.garbage.is_some() || receipt.intent.is_some();
     Ok(report)
 }
 
@@ -1865,34 +2394,57 @@ mod tests {
     use super::*;
 
     fn test_id(n: u8) -> FileId {
-        FileId { volume: 1, id: [n; 16] }
+        FileId {
+            volume: 1,
+            id: [n; 16],
+        }
     }
 
     fn test_file(n: u8) -> Item {
-        Item::File(FileRec { id: test_id(n), bytes: 1, sha256: Digest([n; 32]) })
+        Item::File(FileRec {
+            id: test_id(n),
+            bytes: 1,
+            sha256: Digest([n; 32]),
+        })
     }
 
     fn manifest(entries: &[(&str, Item)]) -> Manifest {
         Manifest {
             generation: 1,
             spec: PackageSpec {
-                target: TARGET.into(), tag: "v1.0.0".into(), display_version: "1.0.0".into(),
-                archive_name: format!("ref-all-v1.0.0-{TARGET}.zip"), archive_sha256: Digest([0; 32]),
+                target: TARGET.into(),
+                tag: "v1.0.0".into(),
+                display_version: "1.0.0".into(),
+                archive_name: format!("ref-all-v1.0.0-{TARGET}.zip"),
+                archive_sha256: Digest([0; 32]),
             },
-            items: entries.iter().map(|(path, item)| (fs::parse_rel(path).unwrap(), item.clone())).collect(),
+            items: entries
+                .iter()
+                .map(|(path, item)| (fs::parse_rel(path).unwrap(), item.clone()))
+                .collect(),
         }
     }
 
     #[test]
     fn plan_matrix() {
-        let old = manifest(&[("keep", test_file(1)), ("ref.exe", test_file(2)), ("old", test_file(3))]);
+        let old = manifest(&[
+            ("keep", test_file(1)),
+            ("ref.exe", test_file(2)),
+            ("old", test_file(3)),
+        ]);
         let new = manifest(&[
-            ("keep", test_file(1)), ("ref.exe", test_file(4)),
-            ("docs", Item::Dir(test_id(5))), ("docs/x", test_file(6)),
+            ("keep", test_file(1)),
+            ("ref.exe", test_file(4)),
+            ("docs", Item::Dir(test_id(5))),
+            ("docs/x", test_file(6)),
         ]);
         let ops = plan(Some(&old), &new).unwrap();
-        let order = |forward| positions(&ops, forward).into_iter()
-            .map(|idx| ops[idx].path.as_str()).collect::<Vec<_>>();
+        let order = |forward| {
+            positions(&ops, forward)
+                .into_iter()
+                .map(|idx| ops[idx].path.as_str())
+                .collect::<Vec<_>>()
+        };
         assert_eq!(order(false), ["ref.exe", "old"]);
         assert_eq!(order(true), ["docs", "docs/x", "ref.exe"]);
         assert_eq!(plan(None, &new).unwrap().len(), 4);
@@ -1903,7 +2455,9 @@ mod tests {
         assert!(plan(Some(&old), &manifest(&[("OLD", test_file(8))])).is_err());
 
         let (staged, prepared, committed) = transition();
-        for state in [&staged, &prepared, &committed] { state.validate().unwrap(); }
+        for state in [&staged, &prepared, &committed] {
+            state.validate().unwrap();
+        }
         prepared.follows(&staged).unwrap();
         committed.follows(&prepared).unwrap();
         let mut wrong = prepared.clone();
@@ -1930,16 +2484,29 @@ mod tests {
 
     fn transition() -> (State, State, State) {
         let new = manifest(&[
-            ("ref.exe", test_file(1)), ("ref-web.exe", test_file(2)),
-            ("ref-server.exe", test_file(3)), ("ref-gui.exe", test_file(4)),
+            ("ref.exe", test_file(1)),
+            ("ref-web.exe", test_file(2)),
+            ("ref-server.exe", test_file(3)),
+            ("ref-gui.exe", test_file(4)),
         ]);
         let mut staged = State::initial(Id([17; 16]));
         staged.seq = 10;
         let tx = Txn {
-            tx_id: Id([18; 16]), generation: 0, spec: new.spec.clone(), old_display: new.version().into(),
-            directory: Some(test_id(5)), new: Some(test_id(6)), old: Some(test_id(7)),
-            archive: Some(FileRec { id: test_id(8), bytes: 42, sha256: new.spec.archive_sha256 }),
-            updater: None, ops: plan(None, &new).unwrap(), candidate: Some(new),
+            tx_id: Id([18; 16]),
+            generation: 0,
+            spec: new.spec.clone(),
+            old_display: new.version().into(),
+            directory: Some(test_id(5)),
+            new: Some(test_id(6)),
+            old: Some(test_id(7)),
+            archive: Some(FileRec {
+                id: test_id(8),
+                bytes: 42,
+                sha256: new.spec.archive_sha256,
+            }),
+            updater: None,
+            ops: plan(None, &new).unwrap(),
+            candidate: Some(new),
         };
         staged.pending = Some(tx.clone());
         let mut prepared = staged.clone();
@@ -1963,7 +2530,9 @@ mod tests {
         heavy.phase = Phase::Ready;
         heavy.seq += 1;
         heavy.follows(&committed).unwrap();
-        for state in [&staged, &prepared, &committed, &heavy] { assert!(!state.ready()); }
+        for state in [&staged, &prepared, &committed, &heavy] {
+            assert!(!state.ready());
+        }
         let mut ready = heavy.clone();
         ready.seq += 1;
         ready.garbage = None;
@@ -1981,7 +2550,13 @@ mod tests {
         assert!(!sealed.ready() && sealed.validate().is_err());
         let mut a = test_id(1);
         a.volume = 1 << 53;
-        assert_ne!(a, FileId { volume: a.volume + 1, ..a });
+        assert_ne!(
+            a,
+            FileId {
+                volume: a.volume + 1,
+                ..a
+            }
+        );
     }
 
     #[test]
@@ -1993,7 +2568,8 @@ mod tests {
         removing.seq += 1;
         removing.phase = Phase::Removing;
         removing.removal = Some(Removal {
-            confirmed: entries::EntryFlags::default(), digest: Digest([1; 32]),
+            confirmed: entries::EntryFlags::default(),
+            digest: Digest([1; 32]),
         });
         removing.validate().unwrap();
         removing.follows(&ready).unwrap();
@@ -2067,7 +2643,13 @@ mod tests {
         let flags = state.removal.unwrap().confirmed;
         const FRAME: usize = 65536;
         // Build other valid histories using the real writer on this same fixture file.
-        for other in [entries::EntryFlags::default(), entries::EntryFlags { sep: !flags.sep, ..flags }] {
+        for other in [
+            entries::EntryFlags::default(),
+            entries::EntryFlags {
+                sep: !flags.sep,
+                ..flags
+            },
+        ] {
             let mut initial = original.clone();
             let end = initial.len() - 1;
             initial[FRAME..end].fill(b'\t');
@@ -2075,7 +2657,11 @@ mod tests {
             let root = lock(&owner, true).unwrap();
             entries(&root, EntryAction::Plan(other)).unwrap();
             entries(&root, EntryAction::Commit(other.added)).unwrap();
-            let seal = EntryAction::Shortcuts { desktop: false, menu: false, verify_only: false };
+            let seal = EntryAction::Shortcuts {
+                desktop: false,
+                menu: false,
+                verify_only: false,
+            };
             entries(&root, seal).unwrap();
             let snapshot = entries::snapshot(&root, Mode::Read).unwrap();
             assert!(snapshot.receipt.sealed);
@@ -2107,8 +2693,11 @@ mod tests {
         let archive_name = format!("ref-all-{tag}-{TARGET}.zip");
         let zip = required(&fixture_root().join(&archive_name), Mode::Read).unwrap();
         let spec = PackageSpec {
-            archive_sha256: archive_digest(zip.file()).unwrap(), tag, archive_name,
-            display_version: format!("0.0.{n}"), target: TARGET.into(),
+            archive_sha256: archive_digest(zip.file()).unwrap(),
+            tag,
+            archive_name,
+            display_version: format!("0.0.{n}"),
+            target: TARGET.into(),
         };
         (zip, spec)
     }
@@ -2119,7 +2708,9 @@ mod tests {
         let package = package::inspect(zip.file(), &spec).unwrap();
         let mut pair = Vec::new();
         for i in 0..2 {
-            let node = owner.checked(&format!("owner.{i}"), owner.slots[i], false, Mode::Read).unwrap();
+            let node = owner
+                .checked(&format!("owner.{i}"), owner.slots[i], false, Mode::Read)
+                .unwrap();
             assert_eq!(node.file().metadata().unwrap().len(), 16 * 1024 * 1024);
             let mut raw = vec![0; 48];
             node.file().read_exact(&mut raw).unwrap();
@@ -2147,10 +2738,20 @@ mod tests {
             assert_eq!(m.generation, 1);
             assert_eq!(m.spec, spec);
             for exe in ENTRIES {
-                let file = package.files.iter().find(|f| f.path.as_str() == exe).unwrap();
-                let Item::File(record) = &m.items[&file.path] else { panic!("missing executable") };
+                let file = package
+                    .files
+                    .iter()
+                    .find(|f| f.path.as_str() == exe)
+                    .unwrap();
+                let Item::File(record) = &m.items[&file.path] else {
+                    panic!("missing executable")
+                };
                 assert_eq!(record.sha256, file.sha256);
-                assert!(record.matches(&required(&owner.app.join(exe), Mode::Read).unwrap()).unwrap());
+                assert!(
+                    record
+                        .matches(&required(&owner.app.join(exe), Mode::Read).unwrap())
+                        .unwrap()
+                );
             }
             pair.push(state);
         }
@@ -2170,7 +2771,10 @@ mod tests {
         }
         let sentinel = required(&app.join("docs/mine.txt"), Mode::Read).unwrap();
         facts.push((sentinel.id(), digest(sentinel.file()).unwrap()));
-        (facts, store::Key::existing(false).unwrap().display().unwrap())
+        (
+            facts,
+            store::Key::existing(false).unwrap().display().unwrap(),
+        )
     }
 
     #[cfg(ref_setup_fixture)]
@@ -2185,7 +2789,9 @@ mod tests {
         let pkg = package::inspect(zip.file(), &spec).unwrap();
         for file in pkg.files {
             let name = file.path.as_str();
-            if name != "ref-gui.exe" && !name.to_ascii_lowercase().ends_with(".dll") { continue }
+            if name != "ref-gui.exe" && !name.to_ascii_lowercase().ends_with(".dll") {
+                continue;
+            }
             let node = required(&app.join(name), Mode::Read).unwrap();
             assert_eq!(file.sha256, digest(node.file()).unwrap());
             if app == owner.app {
@@ -2194,7 +2800,10 @@ mod tests {
             }
             pins.push(node);
         }
-        assert!(pins.iter().any(|node| node.path() == app.join("ref-gui.exe")));
+        assert!(
+            pins.iter()
+                .any(|node| node.path() == app.join("ref-gui.exe"))
+        );
         pins
     }
 
@@ -2205,16 +2814,25 @@ mod tests {
         let before = evidence(&owner.app);
         let exe = app.join("ref-gui.exe");
         let result = match enter_product(&exe) {
-            Ok(Some(guard)) => { assert_eq!(guard.owner(), owner); 42 }
+            Ok(Some(guard)) => {
+                assert_eq!(guard.owner(), owner);
+                42
+            }
             Ok(None) => 41,
             Err(_) => 40,
         };
         assert_eq!(result, expected);
         assert_eq!(evidence(&owner.app), before);
-        let status = std::process::Command::new(exe).current_dir(app).arg("--report").status().unwrap();
+        let status = std::process::Command::new(exe)
+            .current_dir(app)
+            .arg("--report")
+            .status()
+            .unwrap();
         assert_eq!(status.code(), Some(expected));
         assert_eq!(evidence(&owner.app), before);
-        if expected != 40 { assert_eq!(identity(&owner.app).unwrap(), *owner); }
+        if expected != 40 {
+            assert_eq!(identity(&owner.app).unwrap(), *owner);
+        }
     }
 
     #[cfg(ref_setup_fixture)]
@@ -2255,7 +2873,9 @@ mod tests {
             let root = lock(owner, true).unwrap();
             let before = load(&root).unwrap();
             SlotFault::arm(fault);
-            let Err(error) = begin(&root, spec) else { panic!("missed slot fault") };
+            let Err(error) = begin(&root, spec) else {
+                panic!("missed slot fault")
+            };
             assert_eq!(error.kind, ErrorKind::Io);
             let uncertain = evidence(&owner.app);
             assert_eq!(recover(&root).unwrap_err().kind, ErrorKind::NeedsRecovery);
@@ -2281,15 +2901,27 @@ mod tests {
         let app = fixture_root().join("generations").join("ref");
         let owner = identity(&app).unwrap();
         let state = store::read(&owner).unwrap();
-        TRUSTED.set((owner.clone(), state.current().unwrap().clone())).unwrap();
+        TRUSTED
+            .set((owner.clone(), state.current().unwrap().clone()))
+            .unwrap();
         assert_pair(&owner, Phase::Ready);
         assert_start(&app, 42);
         {
             let _pins = pin_probe(&app);
-            let mut child = Command::new(app.join("ref-gui.exe")).arg("--hold").current_dir(&app)
-                .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+            let mut child = Command::new(app.join("ref-gui.exe"))
+                .arg("--hold")
+                .current_dir(&app)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
             let mut signal = [0];
-            child.stdout.take().unwrap().read_exact(&mut signal).unwrap();
+            child
+                .stdout
+                .take()
+                .unwrap()
+                .read_exact(&mut signal)
+                .unwrap();
             assert_eq!(&signal, b"R");
             assert_start(&app, 42);
             assert!(lock(&owner, true).is_err());
@@ -2308,8 +2940,13 @@ mod tests {
         let before = evidence(&app);
         std::fs::rename(&gui, &saved).unwrap();
         for replacement in [false, true] {
-            if replacement { std::fs::copy(&saved, &gui).unwrap(); }
-            let action = Action::Shortcuts { desktop: false, menu: false };
+            if replacement {
+                std::fs::copy(&saved, &gui).unwrap();
+            }
+            let action = Action::Shortcuts {
+                desktop: false,
+                menu: false,
+            };
             let err = maintain_bound(&owner, action, false).unwrap_err();
             assert_eq!((err.kind, err.stage), (ErrorKind::NeedsRecovery, "state"));
             maintain_bound(&owner, Action::Check, true).unwrap();
@@ -2345,7 +2982,9 @@ mod tests {
         assert_pair(&owner, Phase::Preparing);
         drop(root);
         assert_start(&app, 40);
-        let writer = owner.checked("writer.lock", owner.writer, false, Mode::Exclusive).unwrap();
+        let writer = owner
+            .checked("writer.lock", owner.writer, false, Mode::Exclusive)
+            .unwrap();
         assert_start(&app, 40);
         drop(writer);
         root = lock(&owner, true).unwrap();
@@ -2388,8 +3027,14 @@ mod tests {
         assert_eq!(stage_bytes(10, Some(&old)).unwrap(), 11);
         assert!(stage_bytes(u64::MAX, Some(&old)).is_err());
         let prefix = format!("{}/", "文".repeat(240)).repeat(4);
-        let dirs = (0..4000).map(|n| fs::parse_rel(&format!("{prefix}{n}")).unwrap()).collect();
-        let pkg = Package { spec: old.spec.clone(), dirs, files: vec![] };
+        let dirs = (0..4000)
+            .map(|n| fs::parse_rel(&format!("{prefix}{n}")).unwrap())
+            .collect();
+        let pkg = Package {
+            spec: old.spec.clone(),
+            dirs,
+            files: vec![],
+        };
         assert_eq!(budget(&pkg, None).unwrap_err().kind, ErrorKind::Capacity);
     }
 

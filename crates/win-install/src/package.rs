@@ -120,28 +120,46 @@ fn inspect_archive(mut zip: impl Read + Seek, expected: &PackageSpec) -> R<Packa
     let index = Index::read(&mut zip, len, root)?;
     let mut files = Vec::with_capacity(index.files.len());
     for (path, (bytes, payload)) in index.files {
-        let mut image = EXES.contains(&path.as_str()).then(|| ImageProbe::new(bytes));
-        let sha256 = payload.stream(&mut zip, bytes, |chunk| {
-            if let Some(image) = &mut image {
-                image.consume(chunk, path.as_str(), expected)?;
-            }
-            Ok(())
-        }).map_err(|e| e.at(&path))?;
+        let mut image = EXES
+            .contains(&path.as_str())
+            .then(|| ImageProbe::new(bytes));
+        let sha256 = payload
+            .stream(&mut zip, bytes, |chunk| {
+                if let Some(image) = &mut image {
+                    image.consume(chunk, path.as_str(), expected)?;
+                }
+                Ok(())
+            })
+            .map_err(|e| e.at(&path))?;
         if let Some(image) = image {
-            image.finish(path.as_str(), expected).map_err(|e| e.at(&path))?;
+            image
+                .finish(path.as_str(), expected)
+                .map_err(|e| e.at(&path))?;
         }
-        files.push(PackageFile { path, bytes, sha256, payload });
+        files.push(PackageFile {
+            path,
+            bytes,
+            sha256,
+            payload,
+        });
     }
-    Ok(Package { spec: expected.clone(), files, dirs: index.dirs.into_iter().collect() })
+    Ok(Package {
+        spec: expected.clone(),
+        files,
+        dirs: index.dirs.into_iter().collect(),
+    })
 }
 
 impl PackageFile {
     /// `out` is a fresh private file; the owner verifies its ID, flushes and syncs it.
     pub(crate) fn extract(&self, mut zip: &File, out: &mut impl Write) -> R<()> {
-        let digest = self.payload.stream(&mut zip, self.bytes, |chunk| {
-            out.write_all(chunk)?;
-            Ok(())
-        }).map_err(|e| e.at(&self.path))?;
+        let digest = self
+            .payload
+            .stream(&mut zip, self.bytes, |chunk| {
+                out.write_all(chunk)?;
+                Ok(())
+            })
+            .map_err(|e| e.at(&self.path))?;
         if digest != self.sha256 {
             return Err(invalid("staged digest").at(&self.path));
         }
@@ -175,9 +193,15 @@ fn check_directory(archive: &ZipArchive<impl ReaderAt>, len: u64) -> R<usize> {
     let start = u64::from(dword(&end, 16));
     let size = u64::from(dword(&end, 12));
     let one_disk = dword(&end, 4) == 0 && word(&end, 8) == count;
-    let exact = archive.eocd_offset() == offset && archive.end_offset() == len
-        && start == archive.directory_offset() && start + size == offset;
-    if !one_disk || !exact || usize::from(count) > MAX_ENTRIES || u64::from(count) != archive.entries_hint() {
+    let exact = archive.eocd_offset() == offset
+        && archive.end_offset() == len
+        && start == archive.directory_offset()
+        && start + size == offset;
+    if !one_disk
+        || !exact
+        || usize::from(count) > MAX_ENTRIES
+        || u64::from(count) != archive.entries_hint()
+    {
         return Err(invalid("ZIP directory bounds"));
     }
     Ok(usize::from(count))
@@ -194,7 +218,11 @@ fn check_extra(raw: &[u8]) -> R<()> {
 
 fn check_header(record: &ZipFileHeaderRecord<'_>) -> R<()> {
     let allowed = match record.compression_method() {
-        CompressionMethod::STORE if record.compressed_size_hint() == record.uncompressed_size_hint() => EFS,
+        CompressionMethod::STORE
+            if record.compressed_size_hint() == record.uncompressed_size_hint() =>
+        {
+            EFS
+        }
         CompressionMethod::DEFLATE if !record.is_dir() => EFS | DEFLATE_OPTIONS,
         _ => return Err(invalid("ZIP compression")),
     };
@@ -237,11 +265,15 @@ impl Index {
         let mut explicit_root = false;
         let mut remaining = MAX_UNPACKED_BYTES;
         for _ in 0..count {
-            let record = entries.next_entry().map_err(zip_error)?
+            let record = entries
+                .next_entry()
+                .map_err(zip_error)?
                 .ok_or_else(|| invalid("ZIP count"))?;
             check_header(&record)?;
             let bytes = record.uncompressed_size_hint();
-            remaining = remaining.checked_sub(bytes).ok_or_else(|| invalid("ZIP expansion"))?;
+            remaining = remaining
+                .checked_sub(bytes)
+                .ok_or_else(|| invalid("ZIP expansion"))?;
             let payload = Payload::locate(&archive, &record, &mut local)?;
             spans.push((record.local_header_offset(), payload.start + payload.packed));
 
@@ -250,14 +282,19 @@ impl Index {
                 return Err(invalid("ZIP legacy encoding"));
             }
             let name = std::str::from_utf8(raw).map_err(|_| invalid("ZIP UTF-8"))?;
-            let tail = name.strip_prefix(root).and_then(|s| s.strip_prefix('/'))
+            let tail = name
+                .strip_prefix(root)
+                .and_then(|s| s.strip_prefix('/'))
                 .ok_or_else(|| invalid("ZIP root"))?;
             let unique = if tail.is_empty() {
                 !std::mem::replace(&mut explicit_root, true)
             } else if let Some(dir) = tail.strip_suffix('/') {
                 index.dirs.insert(member_path(dir)?)
             } else {
-                index.files.insert(member_path(tail)?, (bytes, payload)).is_none()
+                index
+                    .files
+                    .insert(member_path(tail)?, (bytes, payload))
+                    .is_none()
             };
             if !unique {
                 return Err(invalid("duplicate ZIP path"));
@@ -301,7 +338,9 @@ impl Index {
     }
 
     fn check_layout(&self) -> R<()> {
-        let names = self.files.iter()
+        let names = self
+            .files
+            .iter()
             .filter(|(_, (bytes, _))| *bytes != 0)
             .map(|(path, _)| path.as_str());
         for name in EXES.into_iter().chain(REQUIRED) {
@@ -323,7 +362,10 @@ impl Index {
             base.starts_with("vcruntime140") && base.ends_with(".dll")
         });
         let syntax = names.clone().any(|p| {
-            p.rsplit('/').next().unwrap().eq_ignore_ascii_case("KF6SyntaxHighlighting.dll")
+            p.rsplit('/')
+                .next()
+                .unwrap()
+                .eq_ignore_ascii_case("KF6SyntaxHighlighting.dll")
         });
         if !runtime || !syntax || !names.clone().any(|p| p.starts_with("docs/")) {
             return Err(invalid("missing runtime or documentation"));
@@ -340,8 +382,18 @@ impl Index {
         for path in self.files.keys() {
             let base = path.as_str().rsplit('/').next().unwrap();
             if let Some((_, style)) = base.split_once("QuickControls2")
-                && ["Fusion", "Imagine", "Material", "Universal", "FluentWinUI3", "Windows", "MacOS", "IOS"]
-                    .iter().any(|prefix| style.starts_with(*prefix))
+                && [
+                    "Fusion",
+                    "Imagine",
+                    "Material",
+                    "Universal",
+                    "FluentWinUI3",
+                    "Windows",
+                    "MacOS",
+                    "IOS",
+                ]
+                .iter()
+                .any(|prefix| style.starts_with(*prefix))
             {
                 return Err(invalid("unexpected GUI style library"));
             }
@@ -351,7 +403,8 @@ impl Index {
 }
 
 fn matches_path_suffix(path: &str, suffix: &str) -> bool {
-    path.strip_suffix(suffix).is_some_and(|s| s.is_empty() || s.ends_with('/'))
+    path.strip_suffix(suffix)
+        .is_some_and(|s| s.is_empty() || s.ends_with('/'))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -363,7 +416,11 @@ struct Payload {
 }
 
 impl Payload {
-    fn locate(archive: &ZipArchive<impl ReaderAt>, record: &ZipFileHeaderRecord<'_>, buffer: &mut [u8]) -> R<Self> {
+    fn locate(
+        archive: &ZipArchive<impl ReaderAt>,
+        record: &ZipFileHeaderRecord<'_>,
+        buffer: &mut [u8],
+    ) -> R<Self> {
         // The per-record start disk is not exposed by rawzip.
         let mut disk = [0; 2];
         let offset = record.central_directory_offset() + CENTRAL_DISK_OFFSET;
@@ -379,23 +436,36 @@ impl Payload {
         let local = entry.local_header(buffer).map_err(zip_error)?;
         check_extra(local.extra_fields().remaining_bytes())?;
         let same_name = local.file_path().as_bytes() == record.file_path().as_bytes();
-        let same_method = local.flags() == record.flags() && local.compression_method() == record.compression_method();
+        let same_method = local.flags() == record.flags()
+            && local.compression_method() == record.compression_method();
         let same_sizes = local.compressed_size_hint() == record.compressed_size_hint()
             && local.uncompressed_size_hint() == record.uncompressed_size_hint();
         if !same_name || !same_method || !same_sizes || local.crc32() != record.crc32() {
             return Err(invalid("inconsistent ZIP headers"));
         }
-        Ok(Self { start, packed: end - start, method: record.compression_method(), crc: record.crc32() })
+        Ok(Self {
+            start,
+            packed: end - start,
+            method: record.compression_method(),
+            crc: record.crc32(),
+        })
     }
 
-    fn stream(&self, zip: &mut (impl Read + Seek), bytes: u64, mut emit: impl FnMut(&[u8]) -> R<()>) -> R<Digest> {
+    fn stream(
+        &self,
+        zip: &mut (impl Read + Seek),
+        bytes: u64,
+        mut emit: impl FnMut(&[u8]) -> R<()>,
+    ) -> R<Digest> {
         zip.seek(SeekFrom::Start(self.start))?;
         let mut input = BufReader::with_capacity(CHUNK, zip.take(self.packed));
         let mut remaining = bytes;
         let mut crc = crc32fast::Hasher::new();
         let mut sha = Sha256::new();
         let mut accept = |chunk: &[u8]| -> R<()> {
-            remaining = remaining.checked_sub(chunk.len() as u64).ok_or_else(|| invalid("ZIP overrun"))?;
+            remaining = remaining
+                .checked_sub(chunk.len() as u64)
+                .ok_or_else(|| invalid("ZIP overrun"))?;
             crc.update(chunk);
             sha.update(chunk);
             emit(chunk)
@@ -427,7 +497,8 @@ fn inflate(input: &mut impl BufRead, packed: u64, mut accept: impl FnMut(&[u8]) 
     loop {
         let before_in = decoder.total_in();
         let before_out = decoder.total_out();
-        let status = decoder.decompress(input.fill_buf()?, &mut output, FlushDecompress::None)
+        let status = decoder
+            .decompress(input.fill_buf()?, &mut output, FlushDecompress::None)
             .map_err(|_| invalid("invalid Deflate stream"))?;
         let used = decoder.total_in() - before_in;
         let produced = decoder.total_out() - before_out;
@@ -436,7 +507,11 @@ fn inflate(input: &mut impl BufRead, packed: u64, mut accept: impl FnMut(&[u8]) 
             accept(&output[..produced as usize])?;
         }
         if status == Status::StreamEnd {
-            return if decoder.total_in() == packed { Ok(()) } else { Err(invalid("Deflate trailer")) };
+            return if decoder.total_in() == packed {
+                Ok(())
+            } else {
+                Err(invalid("Deflate trailer"))
+            };
         }
         if used == 0 && produced == 0 {
             return Err(invalid("truncated Deflate stream"));
@@ -483,7 +558,10 @@ pub struct BuildStamp {
 impl BuildStamp {
     fn parse(data: &[u8]) -> R<Self> {
         fn field(raw: &[u8]) -> R<String> {
-            let end = raw.iter().position(|&b| b == 0).ok_or_else(|| invalid("stamp terminator"))?;
+            let end = raw
+                .iter()
+                .position(|&b| b == 0)
+                .ok_or_else(|| invalid("stamp terminator"))?;
             if raw[end..].iter().any(|&b| b != 0) {
                 return Err(invalid("stamp encoding"));
             }
@@ -534,11 +612,16 @@ impl Image {
         if !executable || !plus || !(1..=MAX_SECTIONS).contains(&count) {
             return Err(invalid("PE32+ executable"));
         }
-        let subsystem = if name == GUI { GUI_SUBSYSTEM } else { CONSOLE_SUBSYSTEM };
+        let subsystem = if name == GUI {
+            GUI_SUBSYSTEM
+        } else {
+            CONSOLE_SUBSYSTEM
+        };
         if word(optional, 68) != subsystem {
             return Err(invalid("PE subsystem"));
         }
-        let table = optional.get(OPTIONAL_SIZE..OPTIONAL_SIZE + SECTION_SIZE * count)
+        let table = optional
+            .get(OPTIONAL_SIZE..OPTIONAL_SIZE + SECTION_SIZE * count)
             .ok_or_else(|| invalid("PE section table"))?;
         let entry = u64::from(dword(optional, 16));
         let machine = word(pe, 4);
@@ -612,7 +695,9 @@ pub fn read_stamp(mut server: &File) -> R<BuildStamp> {
     let mut header = vec![0; len.min(PE_HEADERS as u64) as usize];
     server.read_exact(&mut header)?;
     let image = Image::parse(&header, len, SERVER)?;
-    let start = image.stamp_at.ok_or_else(|| invalid("missing server stamp"))?;
+    let start = image
+        .stamp_at
+        .ok_or_else(|| invalid("missing server stamp"))?;
     let mut bytes = [0; STAMP_SIZE];
     server.seek(SeekFrom::Start(start))?;
     server.read_exact(&mut bytes)?;
@@ -635,7 +720,13 @@ struct ImageProbe {
 
 impl ImageProbe {
     fn new(len: u64) -> Self {
-        Self { len, seen: 0, header: Vec::new(), stamp_at: None, stamp: Vec::new() }
+        Self {
+            len,
+            seen: 0,
+            header: Vec::new(),
+            stamp_at: None,
+            stamp: Vec::new(),
+        }
     }
 
     fn consume(&mut self, chunk: &[u8], name: &str, expected: &PackageSpec) -> R<()> {
@@ -653,11 +744,14 @@ impl ImageProbe {
                 return Err(invalid("PE architecture"));
             }
             if name == SERVER {
-                let start = image.stamp_at.ok_or_else(|| invalid("missing server stamp"))?;
+                let start = image
+                    .stamp_at
+                    .ok_or_else(|| invalid("missing server stamp"))?;
                 self.stamp_at = Some(start);
                 if start < self.seen {
                     let end = self.seen.min(start + STAMP_SIZE as u64);
-                    self.stamp.extend_from_slice(&self.header[start as usize..end as usize]);
+                    self.stamp
+                        .extend_from_slice(&self.header[start as usize..end as usize]);
                 }
             }
         }
@@ -723,8 +817,16 @@ mod tests {
         let server = name == SERVER;
         let code_size = (stamp_offset - FILE_ALIGN) as u32;
         let stamp_rva = (TEXT_RVA + code_size).next_multiple_of(TEXT_RVA);
-        let image_size = if server { stamp_rva + TEXT_RVA } else { stamp_rva };
-        let len = if server { stamp_offset + FILE_ALIGN } else { stamp_offset };
+        let image_size = if server {
+            stamp_rva + TEXT_RVA
+        } else {
+            stamp_rva
+        };
+        let len = if server {
+            stamp_offset + FILE_ALIGN
+        } else {
+            stamp_offset
+        };
         let mut exe = vec![0; len];
         exe[..2].copy_from_slice(b"MZ");
         put32(&mut exe, 60, PE as u32);
@@ -742,7 +844,15 @@ mod tests {
         put32(&mut exe, OPTIONAL + 36, FILE_ALIGN as u32);
         put32(&mut exe, OPTIONAL + 56, image_size);
         put32(&mut exe, OPTIONAL + 60, FILE_ALIGN as u32);
-        put16(&mut exe, OPTIONAL + 68, if name == GUI { GUI_SUBSYSTEM } else { CONSOLE_SUBSYSTEM });
+        put16(
+            &mut exe,
+            OPTIONAL + 68,
+            if name == GUI {
+                GUI_SUBSYSTEM
+            } else {
+                CONSOLE_SUBSYSTEM
+            },
+        );
         put32(&mut exe, OPTIONAL + 108, 16);
 
         exe[SECTION..SECTION + 5].copy_from_slice(b".text");
@@ -763,7 +873,8 @@ mod tests {
             put32(&mut exe, STAMP_SECTION + 16, FILE_ALIGN as u32);
             put32(&mut exe, STAMP_SECTION + 20, stamp_offset as u32);
             put32(&mut exe, STAMP_SECTION + 36, READ_ONLY_DATA);
-            exe[stamp_offset..stamp_offset + STAMP_SIZE].copy_from_slice(&crate::build_stamp(VERSION, target));
+            exe[stamp_offset..stamp_offset + STAMP_SIZE]
+                .copy_from_slice(&crate::build_stamp(VERSION, target));
         }
         exe
     }
@@ -801,7 +912,11 @@ mod tests {
             let name = format!("{}/{path}", spec.archive_name.trim_end_matches(".zip"));
             let dir = name.ends_with('/');
             let compressed = path.ends_with(".exe");
-            let body = if compressed { deflate(data) } else { data.clone() };
+            let body = if compressed {
+                deflate(data)
+            } else {
+                data.clone()
+            };
             let mut local = [0; 30];
             local[..4].copy_from_slice(b"PK\x03\x04");
             put16(&mut local, 4, 20);
@@ -858,12 +973,18 @@ mod tests {
             assert!(json["files"][0].get("payload").is_none());
             for item in pkg.files {
                 let mut out = Vec::new();
-                let hash = item.payload.stream(&mut Cursor::new(&zip), item.bytes, |chunk| {
-                    out.extend_from_slice(chunk);
-                    Ok(())
-                }).unwrap();
+                let hash = item
+                    .payload
+                    .stream(&mut Cursor::new(&zip), item.bytes, |chunk| {
+                        out.extend_from_slice(chunk);
+                        Ok(())
+                    })
+                    .unwrap();
                 assert_eq!(hash, item.sha256);
-                let original = items.iter().find(|(path, _)| *path == item.path.as_str()).unwrap();
+                let original = items
+                    .iter()
+                    .find(|(path, _)| *path == item.path.as_str())
+                    .unwrap();
                 assert_eq!(out, original.1);
             }
             assert!(inspect_archive(Cursor::new(&zip), &expected).is_err());
@@ -895,10 +1016,26 @@ mod tests {
     fn rejects_duplicates_aliases_and_implicit_conflicts() {
         let expected = spec(X64);
         for path in [
-            "", "empty/", "ref.exe", "REF.EXE", "ref.exe/file", "docs", "Docs/new",
-            "docs/../bad", "docs//bad", "docs/bad.", "docs/a:b", "docs/CON.txt", "docs/FILENA~1",
-            ".REF-SETUP/bin/ref.exe", ".ref-backup/", ".ref-update-staging/new", "\\bad", "/bad",
-            "qml/QtQuick/Controls/Fusion/", "Qt6QuickControls2WindowsStyleImpl.dll",
+            "",
+            "empty/",
+            "ref.exe",
+            "REF.EXE",
+            "ref.exe/file",
+            "docs",
+            "Docs/new",
+            "docs/../bad",
+            "docs//bad",
+            "docs/bad.",
+            "docs/a:b",
+            "docs/CON.txt",
+            "docs/FILENA~1",
+            ".REF-SETUP/bin/ref.exe",
+            ".ref-backup/",
+            ".ref-update-staging/new",
+            "\\bad",
+            "/bad",
+            "qml/QtQuick/Controls/Fusion/",
+            "Qt6QuickControls2WindowsStyleImpl.dll",
         ] {
             let mut items = files(X64);
             items.push((path, vec![]));
@@ -919,10 +1056,23 @@ mod tests {
         let central = dword(&zip, end + 16) as usize;
         let extra = central + 46 + usize::from(word(&zip, central + 28));
         for (at, byte) in [
-            (30, b'X'), (6, 1), (8, 8), (14, 1), (22, 1), // local header only
-            (central + 5, 3), (central + 8, 1), (central + 8, 8), (central + 10, 9),
-            (central + 34, 1), (central + 39, 4), (central + 41, 0xa0), (central + 42, 1),
-            (extra, 1), (end + 4, 1), (end + 11, 0xff), (end + 19, 0xff),
+            (30, b'X'),
+            (6, 1),
+            (8, 8),
+            (14, 1),
+            (22, 1), // local header only
+            (central + 5, 3),
+            (central + 8, 1),
+            (central + 8, 8),
+            (central + 10, 9),
+            (central + 34, 1),
+            (central + 39, 4),
+            (central + 41, 0xa0),
+            (central + 42, 1),
+            (extra, 1),
+            (end + 4, 1),
+            (end + 11, 0xff),
+            (end + 19, 0xff),
         ] {
             let mut bad = zip.clone();
             bad[at] = byte;
@@ -961,7 +1111,9 @@ mod tests {
         let plain = vec![42; 2 * CHUNK + 1];
         let packed = deflate(&plain);
         let mut payload = Payload {
-            start: 0, packed: packed.len() as u64, method: CompressionMethod::DEFLATE,
+            start: 0,
+            packed: packed.len() as u64,
+            method: CompressionMethod::DEFLATE,
             crc: crc32fast::hash(&plain),
         };
         let size = plain.len() as u64;
@@ -989,21 +1141,37 @@ mod tests {
     #[test]
     fn requires_gui_dependencies_architecture_and_stamp() {
         let expected = spec(X64);
-        for missing in [GUI, "Qt6Core.dll", "qml/QtQuick/Dialogs/qmldir", "VCRUNTIME140_1.dll"] {
+        for missing in [
+            GUI,
+            "Qt6Core.dll",
+            "qml/QtQuick/Dialogs/qmldir",
+            "VCRUNTIME140_1.dll",
+        ] {
             let mut items = files(X64);
             items.retain(|(name, _)| *name != missing);
             assert!(inspect_bytes(&archive(&expected, &items), expected.clone()).is_err());
         }
         for (name, index) in [
-            (GUI, OPTIONAL + 68), ("ref.exe", OPTIONAL + 68), (SERVER, OPTIONAL + 68),
-            ("ref-web.exe", OPTIONAL + 68), ("ref.exe", PE + 4), (SERVER, STAMP_SECTION),
-            (SERVER, STAMP_OFFSET), (SERVER, STAMP_OFFSET + 8), (SERVER, STAMP_OFFSET + 12),
-            (SERVER, STAMP_OFFSET + 16), (SERVER, STAMP_OFFSET + 128), (SERVER, STAMP_OFFSET + 144),
+            (GUI, OPTIONAL + 68),
+            ("ref.exe", OPTIONAL + 68),
+            (SERVER, OPTIONAL + 68),
+            ("ref-web.exe", OPTIONAL + 68),
+            ("ref.exe", PE + 4),
+            (SERVER, STAMP_SECTION),
+            (SERVER, STAMP_OFFSET),
+            (SERVER, STAMP_OFFSET + 8),
+            (SERVER, STAMP_OFFSET + 12),
+            (SERVER, STAMP_OFFSET + 16),
+            (SERVER, STAMP_OFFSET + 128),
+            (SERVER, STAMP_OFFSET + 144),
         ] {
             let mut items = files(X64);
             let (_, exe) = items.iter_mut().find(|(path, _)| *path == name).unwrap();
             exe[index] ^= 1;
-            assert!(inspect_bytes(&archive(&expected, &items), expected.clone()).is_err(), "{index}");
+            assert!(
+                inspect_bytes(&archive(&expected, &items), expected.clone()).is_err(),
+                "{index}"
+            );
         }
     }
 
@@ -1014,19 +1182,38 @@ mod tests {
         assert!(Image::parse(&valid, len, SERVER).is_ok());
         for (field, bad) in [
             (OPTIONAL + 24, 1),
-            (OPTIONAL + 32, 0), (OPTIONAL + 32, 3072), (OPTIONAL + 32, 256),
-            (OPTIONAL + 36, 0), (OPTIONAL + 36, 768), (OPTIONAL + 36, 256),
-            (OPTIONAL + 56, 8192), (OPTIONAL + 56, 12289), (OPTIONAL + 56, 16384),
-            (OPTIONAL + 60, 0), (OPTIONAL + 60, 511), (OPTIONAL + 60, 1024),
-            (OPTIONAL + 16, 0), (OPTIONAL + 16, 512), (OPTIONAL + 16, TEXT_RVA + 512),
-            (OPTIONAL + 16, 8192), (OPTIONAL + 16, u32::MAX),
-            (SECTION + 8, 16), (SECTION + 12, TEXT_RVA + 1), (SECTION + 16, 0),
-            (SECTION + 16, 511), (SECTION + 20, 513), (SECTION + 36, READ_ONLY_DATA),
-            (STAMP_SECTION + 12, TEXT_RVA), (STAMP_SECTION + 20, 512),
+            (OPTIONAL + 32, 0),
+            (OPTIONAL + 32, 3072),
+            (OPTIONAL + 32, 256),
+            (OPTIONAL + 36, 0),
+            (OPTIONAL + 36, 768),
+            (OPTIONAL + 36, 256),
+            (OPTIONAL + 56, 8192),
+            (OPTIONAL + 56, 12289),
+            (OPTIONAL + 56, 16384),
+            (OPTIONAL + 60, 0),
+            (OPTIONAL + 60, 511),
+            (OPTIONAL + 60, 1024),
+            (OPTIONAL + 16, 0),
+            (OPTIONAL + 16, 512),
+            (OPTIONAL + 16, TEXT_RVA + 512),
+            (OPTIONAL + 16, 8192),
+            (OPTIONAL + 16, u32::MAX),
+            (SECTION + 8, 16),
+            (SECTION + 12, TEXT_RVA + 1),
+            (SECTION + 16, 0),
+            (SECTION + 16, 511),
+            (SECTION + 20, 513),
+            (SECTION + 36, READ_ONLY_DATA),
+            (STAMP_SECTION + 12, TEXT_RVA),
+            (STAMP_SECTION + 20, 512),
         ] {
             let mut exe = valid.clone();
             put32(&mut exe, field, bad);
-            assert!(Image::parse(&exe, len, SERVER).is_err(), "offset {field}, value {bad}");
+            assert!(
+                Image::parse(&exe, len, SERVER).is_err(),
+                "offset {field}, value {bad}"
+            );
         }
         let mut bss_tail = valid;
         put32(&mut bss_tail, SECTION + 8, 1024);
@@ -1049,7 +1236,12 @@ mod tests {
 
     #[test]
     fn stamp_window_crossing_and_duplicate_sections() {
-        for start in [STAMP_OFFSET, PE_HEADERS - FILE_ALIGN, PE_HEADERS, 2 * PE_HEADERS] {
+        for start in [
+            STAMP_OFFSET,
+            PE_HEADERS - FILE_ALIGN,
+            PE_HEADERS,
+            2 * PE_HEADERS,
+        ] {
             let exe = image(ARM, SERVER, start);
             let mut probe = ImageProbe::new(exe.len() as u64);
             for chunk in exe.chunks(137) {

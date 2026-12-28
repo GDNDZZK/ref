@@ -41,8 +41,13 @@ impl ManagedStage {
         resume::ensure_no_pending(state, root.owner())?;
         let work = txn::begin(&root, spec)?;
         Ok(Self {
-            root, tx: work.tx_id, generation: work.generation, sha: spec.archive_sha256,
-            updater: PathBuf::new(), work: Some(work), armed: true,
+            root,
+            tx: work.tx_id,
+            generation: work.generation,
+            sha: spec.archive_sha256,
+            updater: PathBuf::new(),
+            work: Some(work),
+            armed: true,
         })
     }
 
@@ -152,7 +157,9 @@ impl Drop for DownloadGuard<'_> {
 // A detached blocking job still owns its workspace. Losing its waiter
 // cannot establish clean cancellation or transfer transaction ownership.
 async fn wait_blocking<T: Send + 'static>(
-    hub: &Hub, cache_only: bool, job: impl FnOnce() -> Result<T> + Send + 'static,
+    hub: &Hub,
+    cache_only: bool,
+    job: impl FnOnce() -> Result<T> + Send + 'static,
 ) -> Result<T> {
     struct Waiter<'a> {
         hub: &'a Hub,
@@ -161,11 +168,17 @@ async fn wait_blocking<T: Send + 'static>(
     }
     impl Drop for Waiter<'_> {
         fn drop(&mut self) {
-            if !self.armed { return; }
+            if !self.armed {
+                return;
+            }
             let message = "Managed update waiter cancelled; verify preparation before retrying";
             tracing::warn!("{message}");
-            if self.hub.shutdown.is_cancelled() { return; }
-            if !self.cache_only { super::fail_pending_update_tool(self.hub, message); }
+            if self.hub.shutdown.is_cancelled() {
+                return;
+            }
+            if !self.cache_only {
+                super::fail_pending_update_tool(self.hub, message);
+            }
             {
                 let mut state = lock(&self.hub.update.state);
                 state.phase = UpdatePhase::Error;
@@ -173,10 +186,15 @@ async fn wait_blocking<T: Send + 'static>(
                 state.downloaded_bytes = 0;
                 state.total_bytes = None;
             }
-            self.hub.broadcast_update_status(&self.hub.update.status_for(true));
+            self.hub
+                .broadcast_update_status(&self.hub.update.status_for(true));
         }
     }
-    let mut waiter = Waiter { hub, cache_only, armed: true };
+    let mut waiter = Waiter {
+        hub,
+        cache_only,
+        armed: true,
+    };
     let result = tokio::task::spawn_blocking(job).await;
     waiter.armed = false;
     result?
@@ -194,18 +212,30 @@ pub(super) async fn managed_stage(
     proxy: &ProxyConfig,
     cache_only: bool,
 ) -> Result<Option<ManagedStage>> {
-    let owner = hub.update.checked_scope().map_err(anyhow::Error::msg)?
+    let owner = hub
+        .update
+        .checked_scope()
+        .map_err(anyhow::Error::msg)?
         .context("managed installation required")?;
     let target = ref_proto::RELEASE_TARGET.context("release target required")?;
     ensure!(
-        ref_proto::is_release_build() && !hub.update.is_mock && layout.kind == PackageKind::All
+        ref_proto::is_release_build()
+            && !hub.update.is_mock
+            && layout.kind == PackageKind::All
             && owner.app == layout.install_dir,
         "expected a managed all release"
     );
     install::managed_eligible(&owner, release, target).map_err(anyhow::Error::msg)?;
     let name = layout.expected_archive_name(&release.tag, target);
-    let asset = release.assets.iter().find(|a| a.name == name).context("missing all ZIP")?;
-    let sha: Digest = asset.normalized_sha256().context("missing SHA-256")?.parse()?;
+    let asset = release
+        .assets
+        .iter()
+        .find(|a| a.name == name)
+        .context("missing all ZIP")?;
+    let sha: Digest = asset
+        .normalized_sha256()
+        .context("missing SHA-256")?
+        .parse()?;
     let spec = PackageSpec {
         tag: release.tag.clone(),
         display_version: semver::normalize_version(&release.tag),
@@ -213,18 +243,38 @@ pub(super) async fn managed_stage(
         archive_name: name,
         archive_sha256: sha,
     };
-    let state = hub.update.state_dir.clone().context("missing update state directory")?;
+    let state = hub
+        .update
+        .state_dir
+        .clone()
+        .context("missing update state directory")?;
     let mut stage = wait_blocking(hub, cache_only, move || {
         let root = ref_win_install::lock(&owner, false)?;
-        ensure!(txn::current_version(root.owner())? == ref_proto::APP_VERSION, "installed version changed");
+        ensure!(
+            txn::current_version(root.owner())? == ref_proto::APP_VERSION,
+            "installed version changed"
+        );
         ManagedStage::begin(root, &spec, &state)
-    }).await?;
+    })
+    .await?;
     if stage.work.as_ref().is_some_and(|w| !w.cached) {
-        let mut guard = DownloadGuard { stage: &mut stage, hub, cache_only, armed: true };
+        let mut guard = DownloadGuard {
+            stage: &mut stage,
+            hub,
+            cache_only,
+            armed: true,
+        };
         let download = async {
-            let work = guard.stage.work.as_mut().context("missing download workspace")?;
+            let work = guard
+                .stage
+                .work
+                .as_mut()
+                .context("missing download workspace")?;
             let (response, total) = apply::asset_response(asset, proxy).await?;
-            ensure!(total.is_none_or(|n| n <= MAX_ARCHIVE_BYTES), "oversized archive");
+            ensure!(
+                total.is_none_or(|n| n <= MAX_ARCHIVE_BYTES),
+                "oversized archive"
+            );
             let progress = |done| {
                 {
                     let mut state = lock(&hub.update.state);
@@ -235,8 +285,13 @@ pub(super) async fn managed_stage(
             };
             progress(0);
             let done = apply::stream_asset(
-                asset, response, &mut work.archive, MAX_ARCHIVE_BYTES, progress,
-            ).await?;
+                asset,
+                response,
+                &mut work.archive,
+                MAX_ARCHIVE_BYTES,
+                progress,
+            )
+            .await?;
             work.archive.sync_all()?;
             progress(done);
             Ok::<_, anyhow::Error>(())
@@ -276,7 +331,8 @@ pub(super) async fn run_pipeline(
     proxy: &ProxyConfig,
     state_dir: &Path,
 ) -> Result<()> {
-    let mut stage = managed_stage(hub, release, layout, proxy, false).await?
+    let mut stage = managed_stage(hub, release, layout, proxy, false)
+        .await?
         .context("missing managed update preparation")?;
     phase(hub, UpdatePhase::Applying);
     let from_version = ref_proto::APP_VERSION.to_owned();
@@ -288,7 +344,11 @@ pub(super) async fn run_pipeline(
             server_pid: std::process::id(),
             server_exe: layout.install_dir.join("ref-server.exe"),
             server_args: hub.opts.server_args.clone(),
-            server_cwd: hub.opts.server_cwd.clone().unwrap_or(std::env::current_dir()?),
+            server_cwd: hub
+                .opts
+                .server_cwd
+                .clone()
+                .unwrap_or(std::env::current_dir()?),
             clients: apply::collect_managed_clients(hub, layout),
             install_dir: layout.install_dir.clone(),
             staging_root: PathBuf::new(),
@@ -299,11 +359,17 @@ pub(super) async fn run_pipeline(
             to_version: to_version.clone(),
         };
         let created = process::capture(&mut process)?;
-        Ok((dir, ManagedPlan {
-            install_id: stage.root.owner().install_id,
-            tx_id: stage.tx, generation: stage.generation, archive_sha: stage.sha,
-            process, created,
-        }))
+        Ok((
+            dir,
+            ManagedPlan {
+                install_id: stage.root.owner().install_id,
+                tx_id: stage.tx,
+                generation: stage.generation,
+                archive_sha: stage.sha,
+                process,
+                created,
+            },
+        ))
     };
     let (dir, plan) = match build() {
         Ok(pair) => pair,
@@ -318,13 +384,16 @@ pub(super) async fn run_pipeline(
             Ok(channel) => Ok((stage, channel)),
             Err(e) => stage.fail(e),
         }
-    }).await?;
+    })
+    .await?;
     // No queue has been drained until the child has verified the complete
     // preparation and replied READY. No await/cancellation point before GO.
     let pending = lock(&hub.update.pending_update_tool).clone();
     let publish = |resume: &resume::UpdateResume| {
         let envelope = resume::ManagedResume {
-            install_id: stage.root.owner().install_id, tx_id: stage.tx, resume: resume.clone(),
+            install_id: stage.root.owner().install_id,
+            tx_id: stage.tx,
+            resume: resume.clone(),
         };
         resume::publish_once(&resume::resume_path(&dir), &serde_json::to_vec(&envelope)?)
     };
@@ -347,7 +416,10 @@ pub(super) async fn run_pipeline(
         }
         Err(handoff::GoFailure::Uncertain(e)) => {
             stage.armed = false;
-            let message = format!("GO for {} uncertain: {e}; stop and verify .ref-setup offline", stage.tx);
+            let message = format!(
+                "GO for {} uncertain: {e}; stop and verify .ref-setup offline",
+                stage.tx
+            );
             tracing::error!("{message}");
             hub.update.set_post_update_error(message);
             hub.broadcast_update_status(&hub.update.status_for(true));
@@ -369,32 +441,58 @@ fn report(dir: &Path, result: &ManagedResult) -> Result<()> {
 
 fn check_decision(owner: &Identity, result: &ManagedResult, decision: Decision) -> Result<()> {
     let last = txn::last(owner)?.context("missing maintenance decision")?;
-    ensure!(last.tx_id == result.tx_id && last.decision == decision
-        && last.from_version == result.from_version && last.to_version == result.to_version,
-        "stale maintenance decision");
-    let expected = if decision == Decision::Committed { &result.to_version } else { &result.from_version };
-    ensure!(txn::current_version(owner)? == *expected, "unexpected installed version");
+    ensure!(
+        last.tx_id == result.tx_id
+            && last.decision == decision
+            && last.from_version == result.from_version
+            && last.to_version == result.to_version,
+        "stale maintenance decision"
+    );
+    let expected = if decision == Decision::Committed {
+        &result.to_version
+    } else {
+        &result.from_version
+    };
+    ensure!(
+        txn::current_version(owner)? == *expected,
+        "unexpected installed version"
+    );
     Ok(())
 }
 
-fn decide(root: &mut Locked, processes: &[process::ProcessRef], result: &ManagedResult) -> Result<Outcome> {
+fn decide(
+    root: &mut Locked,
+    processes: &[process::ProcessRef],
+    result: &ManagedResult,
+) -> Result<Outcome> {
     if let Err(e) = process::wait(root, processes) {
         txn::abort(root, result.tx_id).with_context(|| format!("{e:#}; cannot cancel update"))?;
         return Err(e);
     }
     let outcome = txn::apply(root, result.tx_id)?;
-    ensure!(outcome.tx_id == result.tx_id && outcome.from_version == result.from_version
-        && outcome.to_version == result.to_version, "unexpected maintenance result");
+    ensure!(
+        outcome.tx_id == result.tx_id
+            && outcome.from_version == result.from_version
+            && outcome.to_version == result.to_version,
+        "unexpected maintenance result"
+    );
     ensure!(outcome.decision != Decision::Cancelled, "update cancelled");
     Ok(outcome)
 }
 
 fn restart(
-    owner: &Identity, plan: &UpdatePlan, outcome: &Outcome, processes: &[process::ProcessRef],
+    owner: &Identity,
+    plan: &UpdatePlan,
+    outcome: &Outcome,
+    processes: &[process::ProcessRef],
     result: &mut ManagedResult,
 ) -> Result<()> {
-    let guard = ref_sys::install_gate::enter_product(&plan.server_exe)?.context("missing installation")?;
-    ensure!(guard.owner() == owner, "installation changed before restart");
+    let guard =
+        ref_sys::install_gate::enter_product(&plan.server_exe)?.context("missing installation")?;
+    ensure!(
+        guard.owner() == owner,
+        "installation changed before restart"
+    );
     check_decision(owner, result, outcome.decision)?;
     process::relaunch_managed(owner, plan, outcome, processes, &mut result.receiver)
 }
@@ -404,10 +502,16 @@ fn restart(
 pub fn run_managed(nonce: &str) -> Result<()> {
     let (channel, writer, mut plan) = handoff::Channel::receive(nonce)?;
     let mut root = ref_win_install::adopt(plan.tx_id, writer)?;
-    ensure!(root.owner().install_id == plan.install_id, "wrong installation");
+    ensure!(
+        root.owner().install_id == plan.install_id,
+        "wrong installation"
+    );
     txn::validate(&root, plan.tx_id, plan.generation, plan.archive_sha)?;
     let ctx = &mut plan.process;
-    ensure!(ctx.from_version == ref_proto::APP_VERSION && ref_proto::is_release_build(), "wrong updater version");
+    ensure!(
+        ctx.from_version == ref_proto::APP_VERSION && ref_proto::is_release_build(),
+        "wrong updater version"
+    );
     let state_dir = ref_proto::state_dir().map_err(anyhow::Error::msg)?;
     ensure!(ctx.state_dir == state_dir, "wrong session state directory");
     let dir = resume::handoff_dir(&state_dir, plan.install_id, plan.tx_id)?;
@@ -416,9 +520,15 @@ pub fn run_managed(nonce: &str) -> Result<()> {
 
     let owner = root.owner().clone();
     let mut result = ManagedResult {
-        install_id: owner.install_id, tx_id: plan.tx_id,
-        from_version: ctx.from_version.clone(), to_version: ctx.to_version.clone(),
-        created_at_ms: 0, decision: None, restart: Restart::NotAttempted, receiver: None, error: None,
+        install_id: owner.install_id,
+        tx_id: plan.tx_id,
+        from_version: ctx.from_version.clone(),
+        to_version: ctx.to_version.clone(),
+        created_at_ms: 0,
+        decision: None,
+        restart: Restart::NotAttempted,
+        receiver: None,
+        error: None,
     };
     // Keep exactly one writer reference across the exclusive -> shared run
     // transition and final publication. No fallible early return after GO.
@@ -431,7 +541,9 @@ pub fn run_managed(nonce: &str) -> Result<()> {
                     result.decision = Some(Decision::Cancelled);
                     "Update cancelled; automatic restart skipped"
                 }
-                Err(_) => "Installation uncertain; preserve .ref-setup and run verified ref-maint.exe recover",
+                Err(_) => {
+                    "Installation uncertain; preserve .ref-setup and run verified ref-maint.exe recover"
+                }
             };
             result.error = Some(message.into());
             Err(e.context(message))
@@ -439,10 +551,14 @@ pub fn run_managed(nonce: &str) -> Result<()> {
         Ok(outcome) => {
             result.decision = Some(outcome.decision);
             let rolled_back = outcome.decision == Decision::RolledBack;
-            let lease = root.writer().try_clone().map_err(anyhow::Error::from).and_then(|file| {
-                handoff::private_disk(&file)?;
-                Ok(file)
-            });
+            let lease = root
+                .writer()
+                .try_clone()
+                .map_err(anyhow::Error::from)
+                .and_then(|file| {
+                    handoff::private_disk(&file)?;
+                    Ok(file)
+                });
             let attempt = match lease {
                 Ok(file) => {
                     _writer_lease = file;
@@ -455,7 +571,8 @@ pub fn run_managed(nonce: &str) -> Result<()> {
                 Ok(()) => {
                     result.restart = Restart::Started;
                     if rolled_back {
-                        result.error = Some("Update rolled back; previous version restarted".into());
+                        result.error =
+                            Some("Update rolled back; previous version restarted".into());
                         Err(anyhow!("update rolled back"))
                     } else {
                         Ok(())
@@ -475,7 +592,12 @@ pub fn run_managed(nonce: &str) -> Result<()> {
         }
     };
     result.created_at_ms = ref_proto::now_ms();
-    report(&dir, &result).with_context(|| result.error.clone().unwrap_or_else(|| "restart completed".into()))?;
+    report(&dir, &result).with_context(|| {
+        result
+            .error
+            .clone()
+            .unwrap_or_else(|| "restart completed".into())
+    })?;
     status
 }
 
@@ -493,8 +615,11 @@ mod tests {
         let archive = base.join(&name);
         let bytes = std::fs::read(&archive)?;
         let spec = PackageSpec {
-            tag: "v0.0.2".into(), display_version: "0.0.2".into(), target: owner.target.clone(),
-            archive_name: name, archive_sha256: apply::compute_file_sha256(&archive)?.parse()?,
+            tag: "v0.0.2".into(),
+            display_version: "0.0.2".into(),
+            target: owner.target.clone(),
+            archive_name: name,
+            archive_sha256: apply::compute_file_sha256(&archive)?.parse()?,
         };
         let state = base.join("handoff").join("test-state");
         let begin = || -> Result<_> {
@@ -511,9 +636,11 @@ mod tests {
         let job = {
             let (owner, spec, state) = (owner.clone(), spec.clone(), state.clone());
             move || -> Result<()> {
-                let stage = ManagedStage::begin(ref_win_install::lock(&owner, false)?, &spec, &state)?;
+                let stage =
+                    ManagedStage::begin(ref_win_install::lock(&owner, false)?, &spec, &state)?;
                 running.send(()).unwrap();
-                wait.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+                wait.recv_timeout(std::time::Duration::from_secs(10))
+                    .unwrap();
                 drop(stage);
                 finished.send(()).unwrap();
                 Ok(())
@@ -533,8 +660,20 @@ mod tests {
                 let tx = stage.tx;
                 phase(&hub, UpdatePhase::Downloading);
                 let mut pending = Box::pin(async {
-                    let guard = DownloadGuard { stage: &mut stage, hub: &hub, cache_only, armed: true };
-                    guard.stage.work.as_mut().unwrap().archive.write_all(&bytes[..count]).unwrap();
+                    let guard = DownloadGuard {
+                        stage: &mut stage,
+                        hub: &hub,
+                        cache_only,
+                        armed: true,
+                    };
+                    guard
+                        .stage
+                        .work
+                        .as_mut()
+                        .unwrap()
+                        .archive
+                        .write_all(&bytes[..count])
+                        .unwrap();
                     std::future::pending::<()>().await;
                     drop(guard);
                 });
@@ -545,7 +684,11 @@ mod tests {
                 let last = txn::last(&owner)?.unwrap();
                 assert_eq!(last.tx_id, tx);
                 assert_eq!(last.decision, Decision::Cancelled);
-                let expected = if cache_only { UpdatePhase::Idle } else { UpdatePhase::Error };
+                let expected = if cache_only {
+                    UpdatePhase::Idle
+                } else {
+                    UpdatePhase::Error
+                };
                 assert_eq!(lock(&hub.update.state).phase, expected);
             }
         }
@@ -572,7 +715,8 @@ mod tests {
         let (finished, settled) = tokio::sync::oneshot::channel();
         let mut outer = Box::pin(wait_blocking(&hub, true, move || {
             started.send(()).unwrap();
-            wait.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+            wait.recv_timeout(std::time::Duration::from_secs(10))
+                .unwrap();
             assert!(stage.finish(true)?.is_none());
             finished.send(()).unwrap();
             Ok(())

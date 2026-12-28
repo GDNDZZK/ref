@@ -24,9 +24,10 @@ use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
 #[cfg(windows)]
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_INFO,
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
-    FILE_READ_ATTRIBUTES, FILE_RENAME_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    FileDispositionInfo, FileRenameInfo, GetFileInformationByHandle, READ_CONTROL, SetFileInformationByHandle,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ,
+    FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES, FILE_RENAME_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, FileDispositionInfo, FileRenameInfo, GetFileInformationByHandle,
+    READ_CONTROL, SetFileInformationByHandle,
 };
 
 /// TTL for `update-resume.json` and `update-result.json` (10 minutes).
@@ -142,9 +143,17 @@ pub(super) fn handoff_dir(
     install: ref_win_install::Id,
     tx: ref_win_install::Id,
 ) -> anyhow::Result<PathBuf> {
-    ensure!(state.is_absolute() && !state.components().any(|c| c == std::path::Component::ParentDir),
-        "expected an absolute state directory");
-    Ok(state.join("updates").join(install.to_string()).join(tx.to_string()))
+    ensure!(
+        state.is_absolute()
+            && !state
+                .components()
+                .any(|c| c == std::path::Component::ParentDir),
+        "expected an absolute state directory"
+    );
+    Ok(state
+        .join("updates")
+        .join(install.to_string())
+        .join(tx.to_string()))
 }
 
 // Reject reparse points component by component and deny directory renames
@@ -164,15 +173,20 @@ fn pin_dir(dir: &Path, reserve: bool) -> anyhow::Result<Option<Vec<File>>> {
         }
         let private = path.starts_with(state);
         let access = FILE_READ_ATTRIBUTES | if private { READ_CONTROL } else { 0 };
-        let file = File::options().read(true).access_mode(access)
+        let file = File::options()
+            .read(true)
+            .access_mode(access)
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE).open(path);
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .open(path);
         let file = match file {
             Err(e) if !reserve && e.kind() == io::ErrorKind::NotFound => return Ok(None),
             other => other?,
         };
         verify_object(&file, true)?;
-        if private { super::managed::check_private(&file)?; }
+        if private {
+            super::managed::check_private(&file)?;
+        }
         pins.push(file);
     }
     Ok(Some(pins))
@@ -190,8 +204,11 @@ fn verify_object(file: &File, dir: bool) -> anyhow::Result<()> {
     if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
         return Err(io::Error::last_os_error().into());
     }
-    ensure!(info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT == 0
-        && file.metadata()?.is_dir() == dir, "unsafe handoff object");
+    ensure!(
+        info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT == 0
+            && file.metadata()?.is_dir() == dir,
+        "unsafe handoff object"
+    );
     if !dir {
         ensure!(info.nNumberOfLinks == 1, "aliased handoff file");
         super::managed::check_private(file)?;
@@ -204,7 +221,10 @@ fn rename_once(file: &File, target: &Path) -> anyhow::Result<()> {
     use std::mem::{offset_of, size_of};
     use std::os::windows::ffi::OsStrExt;
 
-    let name: Vec<u16> = std::path::absolute(target)?.as_os_str().encode_wide().collect();
+    let name: Vec<u16> = std::path::absolute(target)?
+        .as_os_str()
+        .encode_wide()
+        .collect();
     let bytes = name.len() * size_of::<u16>();
     let size = size_of::<FILE_RENAME_INFO>() + bytes;
     let mut buf = vec![0usize; size.div_ceil(size_of::<usize>())];
@@ -213,11 +233,20 @@ fn rename_once(file: &File, target: &Path) -> anyhow::Result<()> {
     // the variable name tail in the same buffer and rename the open object.
     let renamed = unsafe {
         (*info).FileNameLength = bytes.try_into()?;
-        let start = info.byte_add(offset_of!(FILE_RENAME_INFO, FileName)).cast::<u16>();
+        let start = info
+            .byte_add(offset_of!(FILE_RENAME_INFO, FileName))
+            .cast::<u16>();
         std::ptr::copy_nonoverlapping(name.as_ptr(), start, name.len());
-        SetFileInformationByHandle(file.as_raw_handle(), FileRenameInfo, info.cast(), size.try_into()?)
+        SetFileInformationByHandle(
+            file.as_raw_handle(),
+            FileRenameInfo,
+            info.cast(),
+            size.try_into()?,
+        )
     };
-    if renamed == 0 { return Err(io::Error::last_os_error().into()); }
+    if renamed == 0 {
+        return Err(io::Error::last_os_error().into());
+    }
     Ok(())
 }
 
@@ -225,10 +254,16 @@ fn rename_once(file: &File, target: &Path) -> anyhow::Result<()> {
 fn delete_open(file: &File) -> anyhow::Result<()> {
     let info = FILE_DISPOSITION_INFO { DeleteFile: true };
     let removed = unsafe {
-        SetFileInformationByHandle(file.as_raw_handle(), FileDispositionInfo,
-            (&raw const info).cast(), std::mem::size_of_val(&info) as u32)
+        SetFileInformationByHandle(
+            file.as_raw_handle(),
+            FileDispositionInfo,
+            (&raw const info).cast(),
+            std::mem::size_of_val(&info) as u32,
+        )
     };
-    if removed == 0 { return Err(io::Error::last_os_error().into()); }
+    if removed == 0 {
+        return Err(io::Error::last_os_error().into());
+    }
     Ok(())
 }
 
@@ -237,9 +272,13 @@ pub(super) fn publish_once(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     let dir = path.parent().context("missing update directory")?;
     let _pins = pin_dir(dir, false)?.context("missing update directory")?;
     let temp = dir.join(format!("{}.tmp", crate::util::random_hex(32)));
-    let mut file = File::options().create_new(true).write(true)
+    let mut file = File::options()
+        .create_new(true)
+        .write(true)
         .access_mode(FILE_GENERIC_WRITE | FILE_READ_ATTRIBUTES | DELETE)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).share_mode(FILE_SHARE_READ).open(temp)?;
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .share_mode(FILE_SHARE_READ)
+        .open(temp)?;
     let publish = (|| -> anyhow::Result<()> {
         verify_object(&file, false)?;
         file.write_all(bytes)?;
@@ -255,12 +294,17 @@ pub(super) fn publish_once(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
 
 #[cfg(windows)]
 fn read_envelope<T: serde::de::DeserializeOwned + Serialize>(
-    path: &Path, exclusive: bool,
+    path: &Path,
+    exclusive: bool,
 ) -> anyhow::Result<Option<(File, T)>> {
     let mut options = File::options();
-    options.read(true).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    options
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
     if exclusive {
-        options.access_mode(FILE_GENERIC_READ | DELETE).share_mode(0);
+        options
+            .access_mode(FILE_GENERIC_READ | DELETE)
+            .share_mode(0);
     } else {
         options.share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE);
     }
@@ -271,17 +315,21 @@ fn read_envelope<T: serde::de::DeserializeOwned + Serialize>(
     verify_object(&file, false)?;
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes)?;
-    let value: T = serde_json::from_slice(&bytes).map_err(|_| anyhow::anyhow!("invalid update envelope"))?;
+    let value: T =
+        serde_json::from_slice(&bytes).map_err(|_| anyhow::anyhow!("invalid update envelope"))?;
     // Reject unknown/defaulted nested fields without changing the portable codec.
-    ensure!(serde_json::to_value(&value)? == serde_json::from_slice::<serde_json::Value>(&bytes)?,
-        "incompatible update envelope");
+    ensure!(
+        serde_json::to_value(&value)? == serde_json::from_slice::<serde_json::Value>(&bytes)?,
+        "incompatible update envelope"
+    );
     Ok(Some((file, value)))
 }
 
 #[cfg(windows)]
 pub(super) fn discard_ungranted(dir: &Path, tx: Id) -> anyhow::Result<()> {
     let _pins = pin_dir(dir, false)?.context("missing handoff directory")?;
-    let (file, data) = read_envelope::<ManagedResume>(&resume_path(dir), true)?.context("missing resume")?;
+    let (file, data) =
+        read_envelope::<ManagedResume>(&resume_path(dir), true)?.context("missing resume")?;
     ensure!(data.tx_id == tx, "wrong resume to discard");
     delete_open(&file)
 }
@@ -294,10 +342,7 @@ fn managed_success(outcome: &ref_win_install::Outcome, running: &str, target: &s
 }
 
 #[cfg(windows)]
-fn attempt(
-    hub: &Hub,
-    state: &Path,
-) -> anyhow::Result<Option<(PathBuf, Option<Outcome>)>> {
+fn attempt(hub: &Hub, state: &Path) -> anyhow::Result<Option<(PathBuf, Option<Outcome>)>> {
     let Some(owner) = hub.update.checked_scope().map_err(anyhow::Error::msg)? else {
         return Ok(Some((state.to_owned(), None)));
     };
@@ -315,35 +360,68 @@ const FEEDBACK_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
 
 #[cfg(windows)]
 fn verify_resume(data: &ManagedResume, owner: &Identity, last: &Outcome) -> anyhow::Result<()> {
-    ensure!(data.install_id == owner.install_id && data.tx_id == last.tx_id, "wrong resume transaction");
+    ensure!(
+        data.install_id == owner.install_id && data.tx_id == last.tx_id,
+        "wrong resume transaction"
+    );
     let resume = &data.resume;
-    ensure!(is_fresh(resume.created_at_ms, ref_proto::now_ms()), "expired update resume");
-    ensure!(resume.updated_from == last.from_version && resume.updated_to == last.to_version,
-        "wrong resume versions");
+    ensure!(
+        is_fresh(resume.created_at_ms, ref_proto::now_ms()),
+        "expired update resume"
+    );
+    ensure!(
+        resume.updated_from == last.from_version && resume.updated_to == last.to_version,
+        "wrong resume versions"
+    );
     let mut ids = HashSet::new();
-    ensure!(resume.sessions.iter().all(|s| ids.insert(s.id.as_str())), "duplicate suspended session");
+    ensure!(
+        resume.sessions.iter().all(|s| ids.insert(s.id.as_str())),
+        "duplicate suspended session"
+    );
     if let Some(tool) = &resume.pending_update_tool {
-        ensure!(tool.from_version == last.from_version && tool.to_version == last.to_version
-            && ids.contains(tool.session_id.as_str()), "wrong pending update tool");
+        ensure!(
+            tool.from_version == last.from_version
+                && tool.to_version == last.to_version
+                && ids.contains(tool.session_id.as_str()),
+            "wrong pending update tool"
+        );
     }
     Ok(())
 }
 
 #[cfg(windows)]
 fn verify_result(result: &ManagedResult, owner: &Identity, last: &Outcome) -> anyhow::Result<bool> {
-    ensure!(result.install_id == owner.install_id && result.tx_id == last.tx_id
-        && result.from_version == last.from_version && result.to_version == last.to_version,
-        "wrong restart transaction or versions");
-    ensure!(is_fresh(result.created_at_ms, ref_proto::now_ms()), "expired restart feedback");
-    ensure!(result.decision == Some(last.decision), "unconfirmed installation decision; inspect .ref-setup");
-    ensure!(last.decision != Decision::Cancelled, "update cancelled; inspect suspended sessions manually");
+    ensure!(
+        result.install_id == owner.install_id
+            && result.tx_id == last.tx_id
+            && result.from_version == last.from_version
+            && result.to_version == last.to_version,
+        "wrong restart transaction or versions"
+    );
+    ensure!(
+        is_fresh(result.created_at_ms, ref_proto::now_ms()),
+        "expired restart feedback"
+    );
+    ensure!(
+        result.decision == Some(last.decision),
+        "unconfirmed installation decision; inspect .ref-setup"
+    );
+    ensure!(
+        last.decision != Decision::Cancelled,
+        "update cancelled; inspect suspended sessions manually"
+    );
     match result.restart {
         Restart::Started => {
             ensure!(result.receiver.is_some(), "missing restart receiver");
-            ensure!(result.error.is_none() == (last.decision == Decision::Committed), "conflicting restart feedback");
+            ensure!(
+                result.error.is_none() == (last.decision == Decision::Committed),
+                "conflicting restart feedback"
+            );
         }
         Restart::Failed => ensure!(result.error.is_some(), "missing restart error"),
-        Restart::NotAttempted => anyhow::bail!("restart not attempted; inspect suspended sessions manually"),
+        Restart::NotAttempted => {
+            anyhow::bail!("restart not attempted; inspect suspended sessions manually")
+        }
     }
     super::managed::is_receiver(&owner.app, result.receiver)
 }
@@ -352,20 +430,30 @@ fn verify_result(result: &ManagedResult, owner: &Identity, last: &Outcome) -> an
 /// while the restart receiver is still entitled to claim its queues.
 #[cfg(windows)]
 pub(super) fn ensure_no_pending(state: &Path, owner: &Identity) -> anyhow::Result<()> {
-    let Some(last) = txn::last(owner)? else { return Ok(()) };
-    if last.decision == Decision::Cancelled { return Ok(()); }
+    let Some(last) = txn::last(owner)? else {
+        return Ok(());
+    };
+    if last.decision == Decision::Cancelled {
+        return Ok(());
+    }
     let dir = handoff_dir(state, owner.install_id, last.tx_id)?;
-    let Some(_pins) = pin_dir(&dir, false)? else { return Ok(()) };
+    let Some(_pins) = pin_dir(&dir, false)? else {
+        return Ok(());
+    };
     let Some((file, data)) = read_envelope::<ManagedResume>(&resume_path(&dir), false)? else {
         return Ok(());
     };
     drop(file);
     let now = ref_proto::now_ms();
-    if now.saturating_sub(data.resume.created_at_ms) > RESUME_TTL_MS { return Ok(()); }
+    if now.saturating_sub(data.resume.created_at_ms) > RESUME_TTL_MS {
+        return Ok(());
+    }
     verify_resume(&data, owner, &last)?;
     if let Some((_, result)) = read_envelope::<ManagedResult>(&result_path(&dir), false)?
-        && result.install_id == owner.install_id && result.tx_id == last.tx_id
-        && result.from_version == last.from_version && result.to_version == last.to_version
+        && result.install_id == owner.install_id
+        && result.tx_id == last.tx_id
+        && result.from_version == last.from_version
+        && result.to_version == last.to_version
         && result.restart == Restart::NotAttempted
     {
         return Ok(());
@@ -384,8 +472,12 @@ async fn read_exclusive<T: serde::de::DeserializeOwned + Serialize>(
     let until = tokio::time::Instant::now() + PROBE_GRACE;
     loop {
         match read_envelope(path, true) {
-            Err(e) if e.downcast_ref::<io::Error>().and_then(io::Error::raw_os_error)
-                == Some(ERROR_SHARING_VIOLATION as i32) && tokio::time::Instant::now() < until => {
+            Err(e)
+                if e.downcast_ref::<io::Error>()
+                    .and_then(io::Error::raw_os_error)
+                    == Some(ERROR_SHARING_VIOLATION as i32)
+                    && tokio::time::Instant::now() < until =>
+            {
                 tokio::time::sleep(super::apply::PROCESS_POLL_INTERVAL).await;
             }
             other => return other,
@@ -395,39 +487,67 @@ async fn read_exclusive<T: serde::de::DeserializeOwned + Serialize>(
 
 #[cfg(windows)]
 async fn claim_managed(
-    dir: &Path, owner: &Identity, last: &Outcome,
+    dir: &Path,
+    owner: &Identity,
+    last: &Outcome,
 ) -> anyhow::Result<Option<(UpdateResume, ManagedResult)>> {
-    let Some(_pins) = pin_dir(dir, false)? else { return Ok(None) };
+    let Some(_pins) = pin_dir(dir, false)? else {
+        return Ok(None);
+    };
     let resume = resume_path(dir);
-    let Some((file, data)) = read_envelope::<ManagedResume>(&resume, false)? else { return Ok(None) };
+    let Some((file, data)) = read_envelope::<ManagedResume>(&resume, false)? else {
+        return Ok(None);
+    };
     verify_resume(&data, owner, last)?;
     drop((file, data));
     let result = result_path(dir);
     let until = tokio::time::Instant::now() + FEEDBACK_WAIT;
     loop {
         if let Some((_, feedback)) = read_envelope::<ManagedResult>(&result, false)? {
-            if !verify_result(&feedback, owner, last)? { return Ok(None); }
+            if !verify_result(&feedback, owner, last)? {
+                return Ok(None);
+            }
             break;
         }
         match std::fs::symlink_metadata(&resume) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             other => ensure!(other?.is_file(), "resume replaced during handoff"),
         }
-        ensure!(tokio::time::Instant::now() < until, "restart feedback unconfirmed; inspect the update handoff");
+        ensure!(
+            tokio::time::Instant::now() < until,
+            "restart feedback unconfirmed; inspect the update handoff"
+        );
         tokio::time::sleep(super::apply::PROCESS_POLL_INTERVAL).await;
     }
     // Only this open object can be renamed. A competing reader may win or
     // force both to stop, but can never execute a second copy.
-    let Some((file, data)) = read_exclusive::<ManagedResume>(&resume).await? else { return Ok(None) };
-    let (report, feedback) = read_exclusive::<ManagedResult>(&result).await?.context("restart feedback lost")?;
+    let Some((file, data)) = read_exclusive::<ManagedResume>(&resume).await? else {
+        return Ok(None);
+    };
+    let (report, feedback) = read_exclusive::<ManagedResult>(&result)
+        .await?
+        .context("restart feedback lost")?;
     verify_resume(&data, owner, last)?;
-    if !verify_result(&feedback, owner, last)? { return Ok(None); }
+    if !verify_result(&feedback, owner, last)? {
+        return Ok(None);
+    }
     let latest = txn::last(owner)?.context("lost maintenance decision")?;
-    ensure!(latest.tx_id == last.tx_id && latest.decision == last.decision
-        && latest.from_version == last.from_version && latest.to_version == last.to_version,
-        "update decision changed");
-    let expected = if last.decision == Decision::Committed { &last.to_version } else { &last.from_version };
-    ensure!(txn::current_version(owner)? == *expected, "installed generation changed");
+    ensure!(
+        latest.tx_id == last.tx_id
+            && latest.decision == last.decision
+            && latest.from_version == last.from_version
+            && latest.to_version == last.to_version,
+        "update decision changed"
+    );
+    let expected = if last.decision == Decision::Committed {
+        &last.to_version
+    } else {
+        &last.from_version
+    };
+    ensure!(
+        txn::current_version(owner)? == *expected,
+        "installed generation changed"
+    );
     rename_once(&file, &dir.join(CLAIMED_FILE)).context("cannot claim suspended sessions")?;
     delete_open(&report).context("cannot clear claimed feedback; inspect manually")?;
     delete_open(&file).context("cannot clear claimed sessions; inspect manually")?;
@@ -436,8 +556,11 @@ async fn claim_managed(
 
 #[cfg(windows)]
 fn restart_succeeded(last: &Outcome, result: &ManagedResult, running: &str, target: &str) -> bool {
-    managed_success(last, running, target) && result.restart == Restart::Started
-        && result.receiver.is_some_and(|(pid, _)| pid == std::process::id())
+    managed_success(last, running, target)
+        && result.restart == Restart::Started
+        && result
+            .receiver
+            .is_some_and(|(pid, _)| pid == std::process::id())
         && result.error.is_none()
 }
 
@@ -489,7 +612,9 @@ pub fn suspend_live_sessions(
     to_version: &str,
     pending_tool: Option<PendingUpdateTool>,
 ) -> anyhow::Result<UpdateResume> {
-    suspend_with(hub, from_version, to_version, pending_tool, |resume| write_resume(state_dir, resume))
+    suspend_with(hub, from_version, to_version, pending_tool, |resume| {
+        write_resume(state_dir, resume)
+    })
 }
 
 pub(super) fn suspend_with(
@@ -500,7 +625,11 @@ pub(super) fn suspend_with(
     publish: impl FnOnce(&UpdateResume) -> anyhow::Result<()>,
 ) -> anyhow::Result<UpdateResume> {
     let mut sessions = Vec::new();
-    let mut captured_tool = if cfg!(windows) { None } else { pending_tool.clone() };
+    let mut captured_tool = if cfg!(windows) {
+        None
+    } else {
+        pending_tool.clone()
+    };
     for s in hub.sessions() {
         let mut st = s.lock();
         if st.closed {
@@ -510,7 +639,8 @@ pub(super) fn suspend_with(
         let kind = if let Some(tool) = pending_tool.as_ref().filter(|pt| pt.session_id == s.id) {
             #[cfg(windows)]
             if matches!(&hub.update.scope, Ok(Some(_))) {
-                let part = st.find_message(&tool.message_id)
+                let part = st
+                    .find_message(&tool.message_id)
                     .and_then(|index| st.messages[index].parts.get(tool.part_index));
                 let running = matches!(part, Some(ref_proto::Part::Tool {
                     call_id, name, state: ToolState::Running, ..
@@ -759,14 +889,20 @@ pub async fn restore_after_update(hub: &Arc<Hub>) {
     impl Drop for RestoreGuard<'_> {
         fn drop(&mut self) {
             crate::util::lock(&self.0.update.state).restoring = false;
-            self.0.broadcast_update_status(&self.0.update.status_for(true));
+            self.0
+                .broadcast_update_status(&self.0.update.status_for(true));
         }
     }
     #[cfg(windows)]
-    let _guard = crate::util::lock(&hub.update.state).restoring.then(|| RestoreGuard(hub));
+    let _guard = crate::util::lock(&hub.update.state)
+        .restoring
+        .then(|| RestoreGuard(hub));
     let Some(state_dir) = hub.opts.state_dir.as_deref() else {
         #[cfg(windows)]
-        if _guard.is_some() { hub.update.set_post_update_error("Missing update state directory".into()); }
+        if _guard.is_some() {
+            hub.update
+                .set_post_update_error("Missing update state directory".into());
+        }
         return;
     };
     #[cfg(windows)]
@@ -774,12 +910,14 @@ pub async fn restore_after_update(hub: &Arc<Hub>) {
         Ok(None) => return,
         Ok(Some((dir, Some(last)))) => {
             if let Err(e) = restore_managed(hub, &dir, &last).await {
-                hub.update.set_post_update_error(format!("Cannot resume update: {e:#}"));
+                hub.update
+                    .set_post_update_error(format!("Cannot resume update: {e:#}"));
             }
             return;
         }
         Err(e) => {
-            hub.update.set_post_update_error(format!("Cannot verify update handoff: {e:#}"));
+            hub.update
+                .set_post_update_error(format!("Cannot verify update handoff: {e:#}"));
             return;
         }
         Ok(Some((_, None))) => {}
@@ -810,13 +948,21 @@ pub async fn restore_after_update(hub: &Arc<Hub>) {
 
 #[cfg(windows)]
 async fn restore_managed(hub: &Arc<Hub>, dir: &Path, last: &Outcome) -> anyhow::Result<()> {
-    let owner = hub.update.checked_scope().map_err(anyhow::Error::msg)?.context("installation changed")?;
-    let Some((resume, result)) = claim_managed(dir, &owner, last).await? else { return Ok(()) };
+    let owner = hub
+        .update
+        .checked_scope()
+        .map_err(anyhow::Error::msg)?
+        .context("installation changed")?;
+    let Some((resume, result)) = claim_managed(dir, &owner, last).await? else {
+        return Ok(());
+    };
     let success = restart_succeeded(last, &result, ref_proto::APP_VERSION, &resume.updated_to);
     let error = if success {
         None
     } else {
-        let message = result.error.unwrap_or_else(|| "Automatic restart not confirmed for this instance".into());
+        let message = result
+            .error
+            .unwrap_or_else(|| "Automatic restart not confirmed for this instance".into());
         hub.update.set_post_update_error(message.clone());
         Some(message)
     };
@@ -825,7 +971,10 @@ async fn restore_managed(hub: &Arc<Hub>, dir: &Path, last: &Outcome) -> anyhow::
 }
 
 async fn restore_sessions(
-    hub: &Arc<Hub>, resume: UpdateResume, update_succeeded: bool, error_text: Option<String>,
+    hub: &Arc<Hub>,
+    resume: UpdateResume,
+    update_succeeded: bool,
+    error_text: Option<String>,
 ) {
     let pending_tool = resume.pending_update_tool.as_ref();
     let mut restored = 0usize;
@@ -843,7 +992,8 @@ async fn restore_sessions(
                 #[cfg(windows)]
                 if matches!(&hub.update.scope, Ok(Some(_))) {
                     let st = session.lock();
-                    let part = st.find_message(&pt.message_id)
+                    let part = st
+                        .find_message(&pt.message_id)
                         .and_then(|index| st.messages[index].parts.get(pt.part_index));
                     if !matches!(part, Some(ref_proto::Part::Tool { call_id, name, .. })
                         if call_id == &pt.call_id && name == "ref_update")
@@ -1162,8 +1312,12 @@ mod tests {
         hub.insert_session(caller.clone());
         hub.insert_session(waiting.clone());
         let pending = PendingUpdateTool {
-            session_id: caller.id.clone(), message_id: "msg_a".into(), call_id: "call_a".into(),
-            part_index: 0, from_version: "1".into(), to_version: "2".into(),
+            session_id: caller.id.clone(),
+            message_id: "msg_a".into(),
+            call_id: "call_a".into(),
+            part_index: 0,
+            from_version: "1".into(),
+            to_version: "2".into(),
         };
         caller.lock().closed = true;
         let failed = suspend_with(&hub, "1", "2", Some(pending.clone()), |snapshot| {
@@ -1178,9 +1332,12 @@ mod tests {
             assert_eq!(snapshot.sessions.len(), 1);
             assert_eq!(snapshot.sessions[0].id, waiting.id);
             Ok(())
-        }).unwrap();
+        })
+        .unwrap();
         assert!(waiting.lock().queue.is_empty());
-        for entry in snapshot.sessions { load_suspended(&hub, entry).await.unwrap(); }
+        for entry in snapshot.sessions {
+            load_suspended(&hub, entry).await.unwrap();
+        }
         assert!(hub.session(&caller.id).is_none());
         assert_eq!(waiting.lock().queue.len(), 1);
         assert_eq!(waiting.lock().queue.front().unwrap().id, message.id);
@@ -1438,10 +1595,14 @@ mod tests {
         reserve(&dir)?;
         assert!(reserve(&dir).is_err());
         let mut resume = ManagedResume {
-            install_id: owner.install_id, tx_id: last.tx_id,
+            install_id: owner.install_id,
+            tx_id: last.tx_id,
             resume: UpdateResume {
-                created_at_ms: ref_proto::now_ms(), updated_from: last.from_version.clone(),
-                updated_to: last.to_version.clone(), sessions: Vec::new(), pending_update_tool: None,
+                created_at_ms: ref_proto::now_ms(),
+                updated_from: last.from_version.clone(),
+                updated_to: last.to_version.clone(),
+                sessions: Vec::new(),
+                pending_update_tool: None,
             },
         };
         let path = resume_path(&dir);
@@ -1453,7 +1614,12 @@ mod tests {
         assert!(ensure_no_pending(&state, &owner).is_err());
         let denied = File::options().read(true).share_mode(0).open(&path)?;
         let failure = ensure_no_pending(&state, &owner).unwrap_err();
-        assert_eq!(failure.downcast_ref::<io::Error>().and_then(io::Error::raw_os_error), Some(32));
+        assert_eq!(
+            failure
+                .downcast_ref::<io::Error>()
+                .and_then(io::Error::raw_os_error),
+            Some(32)
+        );
         drop(denied);
         resume.resume.created_at_ms -= RESUME_TTL_MS + 1;
         std::fs::write(&path, serde_json::to_vec(&resume)?)?;
@@ -1464,9 +1630,14 @@ mod tests {
         tokio::pin!(pending);
         assert!(futures_util::poll!(&mut pending).is_pending());
         let mut feedback = ManagedResult {
-            install_id: owner.install_id, tx_id: last.tx_id, created_at_ms: ref_proto::now_ms(),
-            from_version: last.from_version.clone(), to_version: last.to_version.clone(),
-            decision: Some(last.decision), restart: Restart::Failed, receiver: None,
+            install_id: owner.install_id,
+            tx_id: last.tx_id,
+            created_at_ms: ref_proto::now_ms(),
+            from_version: last.from_version.clone(),
+            to_version: last.to_version.clone(),
+            decision: Some(last.decision),
+            restart: Restart::Failed,
+            receiver: None,
             error: Some("Update committed but restart failed".into()),
         };
         feedback.tx_id.0[0] ^= 1;
@@ -1483,7 +1654,10 @@ mod tests {
         std::fs::write(&result, b"{}")?;
         assert!(claim_managed(&dir, &owner, &last).await.is_err());
         std::fs::write(&result, serde_json::to_vec(&feedback)?)?;
-        let deny_delete = File::options().read(true).share_mode(FILE_SHARE_READ).open(&path)?;
+        let deny_delete = File::options()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(&path)?;
         assert!(claim_managed(&dir, &owner, &last).await.is_err());
         drop(deny_delete);
         let claimed = dir.join(CLAIMED_FILE);
@@ -1499,15 +1673,21 @@ mod tests {
             let (dir, owner, last) = (dir.clone(), owner.clone(), last.clone());
             let barrier = barrier.clone();
             let runtime = tokio::runtime::Handle::current();
-            tokio::task::spawn_blocking(move || runtime.block_on(async move {
-                let claim = claim_managed(&dir, &owner, &last);
-                tokio::pin!(claim);
-                let waiting = futures_util::poll!(&mut claim).is_pending();
-                tokio::time::timeout(FEEDBACK_WAIT, barrier.wait()).await.unwrap();
-                tokio::time::timeout(FEEDBACK_WAIT, barrier.wait()).await.unwrap();
-                assert!(waiting);
-                claim.await
-            }))
+            tokio::task::spawn_blocking(move || {
+                runtime.block_on(async move {
+                    let claim = claim_managed(&dir, &owner, &last);
+                    tokio::pin!(claim);
+                    let waiting = futures_util::poll!(&mut claim).is_pending();
+                    tokio::time::timeout(FEEDBACK_WAIT, barrier.wait())
+                        .await
+                        .unwrap();
+                    tokio::time::timeout(FEEDBACK_WAIT, barrier.wait())
+                        .await
+                        .unwrap();
+                    assert!(waiting);
+                    claim.await
+                })
+            })
         };
         let (a, b) = (contender(), contender());
         tokio::time::timeout(FEEDBACK_WAIT, barrier.wait()).await?;
@@ -1523,7 +1703,11 @@ mod tests {
             match result {
                 Ok(Some(_)) => claims += 1,
                 Ok(None) => {}
-                Err(e) => assert_eq!(e.downcast_ref::<io::Error>().and_then(io::Error::raw_os_error), Some(32)),
+                Err(e) => assert_eq!(
+                    e.downcast_ref::<io::Error>()
+                        .and_then(io::Error::raw_os_error),
+                    Some(32)
+                ),
             }
         }
         assert_eq!(claims, 1);
@@ -1537,14 +1721,22 @@ mod tests {
     #[test]
     fn restart_feedback_precedes_success() {
         let mut last = Outcome {
-            tx_id: Id([1; 16]), decision: Decision::Committed, failure: None,
-            from_version: "1.0.0".into(), to_version: "2.0.0".into(),
+            tx_id: Id([1; 16]),
+            decision: Decision::Committed,
+            failure: None,
+            from_version: "1.0.0".into(),
+            to_version: "2.0.0".into(),
         };
         let mut result = ManagedResult {
-            install_id: Id([2; 16]), tx_id: last.tx_id, created_at_ms: ref_proto::now_ms(),
-            from_version: last.from_version.clone(), to_version: last.to_version.clone(),
-            decision: Some(Decision::Committed), restart: Restart::Failed,
-            receiver: Some((std::process::id(), 1)), error: Some("frontend failed".into()),
+            install_id: Id([2; 16]),
+            tx_id: last.tx_id,
+            created_at_ms: ref_proto::now_ms(),
+            from_version: last.from_version.clone(),
+            to_version: last.to_version.clone(),
+            decision: Some(Decision::Committed),
+            restart: Restart::Failed,
+            receiver: Some((std::process::id(), 1)),
+            error: Some("frontend failed".into()),
         };
         let version = "2.0.0";
         assert!(!restart_succeeded(&last, &result, version, version));

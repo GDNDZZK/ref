@@ -20,7 +20,11 @@ fn reg_error(code: u32) -> MaintenanceError {
 }
 
 fn checked(code: u32) -> R<()> {
-    if code == 0 { Ok(()) } else { Err(reg_error(code)) }
+    if code == 0 {
+        Ok(())
+    } else {
+        Err(reg_error(code))
+    }
 }
 
 pub(crate) struct Key(HKEY);
@@ -33,11 +37,14 @@ impl Drop for Key {
 
 impl Key {
     pub fn open(write: bool) -> R<Option<Self>> {
-        let name = wide(&format!(r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{APP_ID}_is1"));
+        let name = wide(&format!(
+            r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{APP_ID}_is1"
+        ));
         let access = KEY_QUERY_VALUE | KEY_WOW64_64KEY | if write { KEY_SET_VALUE } else { 0 };
         let mut handle = null_mut();
         // SAFETY: the UTF-16 name lives through the call; only a successful open owns a key.
-        let code = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, name.as_ptr(), 0, access, &mut handle) };
+        let code =
+            unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, name.as_ptr(), 0, access, &mut handle) };
         if code == ERROR_FILE_NOT_FOUND {
             return Ok(None);
         }
@@ -59,23 +66,34 @@ impl Key {
         let mut kind = 0;
         // Query the original bytes, never expand strings or repair a missing terminator.
         let code = unsafe {
-            RegQueryValueExW(self.0, wide(name).as_ptr(), null(), &mut kind,
-                data.as_mut_ptr().cast(), &mut bytes)
+            RegQueryValueExW(
+                self.0,
+                wide(name).as_ptr(),
+                null(),
+                &mut kind,
+                data.as_mut_ptr().cast(),
+                &mut bytes,
+            )
         };
         if code == ERROR_FILE_NOT_FOUND {
             return Ok(None);
         }
         checked(code)?;
         data.truncate(bytes as usize / 2);
-        if kind != REG_SZ || bytes % 2 != 0 || data.last() != Some(&0)
-            || data[..data.len() - 1].contains(&0) {
+        if kind != REG_SZ
+            || bytes % 2 != 0
+            || data.last() != Some(&0)
+            || data[..data.len() - 1].contains(&0)
+        {
             return Err(reg_error(13));
         }
         Ok(Some(data))
     }
 
     fn string(&self, name: &str) -> R<String> {
-        let mut data = self.value(name)?.ok_or_else(|| reg_error(ERROR_FILE_NOT_FOUND))?;
+        let mut data = self
+            .value(name)?
+            .ok_or_else(|| reg_error(ERROR_FILE_NOT_FOUND))?;
         data.pop();
         String::from_utf16(&data).map_err(|_| reg_error(13))
     }
@@ -83,8 +101,14 @@ impl Key {
     fn set(&self, name: &str, value: &str) -> R<()> {
         let data = wide(value);
         checked(unsafe {
-            RegSetValueExW(self.0, wide(name).as_ptr(), 0, REG_SZ, data.as_ptr().cast(),
-                (2 * data.len()) as u32)
+            RegSetValueExW(
+                self.0,
+                wide(name).as_ptr(),
+                0,
+                REG_SZ,
+                data.as_ptr().cast(),
+                (2 * data.len()) as u32,
+            )
         })
     }
 
@@ -95,7 +119,9 @@ impl Key {
     fn location(&self) -> R<PathBuf> {
         let raw = self.string("InstallLocation")?;
         let location = PathBuf::from(raw.strip_suffix('\\').unwrap_or(&raw));
-        ensure(location.is_absolute() && !location.as_os_str().as_encoded_bytes().ends_with(b"\\"))?;
+        ensure(
+            location.is_absolute() && !location.as_os_str().as_encoded_bytes().ends_with(b"\\"),
+        )?;
         Ok(location)
     }
 
@@ -105,24 +131,34 @@ impl Key {
 
     pub fn first(&self, app: &Path, exe: &Path, display: &str) -> R<()> {
         self.check_layout(app, exe)?;
-        ensure(self.display()? == display && self.value("RefInstallId")?.is_none()
-            && self.value("RefOwnerHash")?.is_none())
+        ensure(
+            self.display()? == display
+                && self.value("RefInstallId")?.is_none()
+                && self.value("RefOwnerHash")?.is_none(),
+        )
     }
 
     fn check_layout(&self, app: &Path, exe: &Path) -> R<()> {
         let actual = uninstall_exe(&self.string("UninstallString")?)?;
-        ensure(self.location()?.as_os_str() == app.as_os_str()
-            && self.string("DisplayName")? == "ref" && actual.as_os_str() == exe.as_os_str())
+        ensure(
+            self.location()?.as_os_str() == app.as_os_str()
+                && self.string("DisplayName")? == "ref"
+                && actual.as_os_str() == exe.as_os_str(),
+        )
     }
 
     pub fn anchors(&self, id: Id, hash: Digest) -> R<()> {
-        ensure(self.string("RefInstallId")? == id.to_string()
-            && self.string("RefOwnerHash")? == hash.to_string())
+        ensure(
+            self.string("RefInstallId")? == id.to_string()
+                && self.string("RefOwnerHash")? == hash.to_string(),
+        )
     }
 
     #[cfg(all(test, ref_setup_fixture))]
     pub(super) fn fixture_anchor(&self, owner: &Identity) -> R<()> {
-        let app = Path::new(env!("REF_SETUP_FIXTURE_ROOT")).join("generations").join("ref");
+        let app = Path::new(env!("REF_SETUP_FIXTURE_ROOT"))
+            .join("generations")
+            .join("ref");
         ensure(owner.app == app && self.location()? == app)?;
         let bytes = serde_json::to_vec(owner).map_err(|_| identity_error())?;
         let sum = Digest(Sha256::digest(bytes).into());
@@ -133,8 +169,11 @@ impl Key {
 
     pub fn bind_first(&self, owner: &Identity, hash: Digest, display: &str) -> R<()> {
         self.verify(owner)?;
-        ensure(self.string("DisplayVersion")? == display
-            && self.value("RefInstallId")?.is_none() && self.value("RefOwnerHash")?.is_none())?;
+        ensure(
+            self.string("DisplayVersion")? == display
+                && self.value("RefInstallId")?.is_none()
+                && self.value("RefOwnerHash")?.is_none(),
+        )?;
         self.set("RefInstallId", &owner.install_id.to_string())?;
         self.set("RefOwnerHash", &hash.to_string())?;
         self.flush()?;
@@ -144,14 +183,19 @@ impl Key {
 
 fn uninstall_exe(command: &str) -> R<PathBuf> {
     let quoted = command.strip_suffix(" /LOG").unwrap_or(command);
-    let raw = quoted.strip_prefix('"').and_then(|s| s.strip_suffix('"')).ok_or_else(identity_error)?;
+    let raw = quoted
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .ok_or_else(identity_error)?;
     let exe = PathBuf::from(raw);
     ensure(!raw.contains('"') && exe.is_absolute() && exe.extension() == Some("exe".as_ref()))?;
     Ok(exe)
 }
 
 pub(crate) fn registered_app() -> R<Option<PathBuf>> {
-    let Some(key) = Key::open(false)? else { return Ok(None) };
+    let Some(key) = Key::open(false)? else {
+        return Ok(None);
+    };
     let app = key.location()?;
     check_app(&app)?;
     let exe = uninstall_exe(&key.string("UninstallString")?)?;
@@ -160,8 +204,12 @@ pub(crate) fn registered_app() -> R<Option<PathBuf>> {
     ensure(control.join(name).as_os_str() == exe.as_os_str())?;
     let dir = required(&app, Mode::Read)?;
     let file = required(&exe, Mode::Read)?;
-    ensure(dir.is_dir() && !file.is_dir() && file.ancestor(&app) == Some(dir.id())
-        && file.id().volume == dir.id().volume)?;
+    ensure(
+        dir.is_dir()
+            && !file.is_dir()
+            && file.ancestor(&app) == Some(dir.id())
+            && file.id().volume == dir.id().volume,
+    )?;
     Ok(Some(app))
 }
 
@@ -226,9 +274,16 @@ pub(crate) struct State {
 impl State {
     pub fn initial(install_id: Id) -> Self {
         Self {
-            seq: 0, install_id, phase: Phase::Installing, current: None,
-            pending: None, last: None, cache: None, garbage: None,
-            entry_open: false, removal: None,
+            seq: 0,
+            install_id,
+            phase: Phase::Installing,
+            current: None,
+            pending: None,
+            last: None,
+            cache: None,
+            garbage: None,
+            entry_open: false,
+            removal: None,
         }
     }
 
@@ -237,7 +292,10 @@ impl State {
     }
 
     pub fn pending(&self, id: Id) -> R<&Txn> {
-        self.pending.as_ref().filter(|tx| tx.tx_id == id).ok_or_else(recovery)
+        self.pending
+            .as_ref()
+            .filter(|tx| tx.tx_id == id)
+            .ok_or_else(recovery)
     }
 }
 
@@ -253,7 +311,9 @@ pub(crate) fn check_budget(upper: &State) -> R<()> {
             self.0 = self.0.saturating_add(bytes.len());
             Ok(bytes.len())
         }
-        fn flush(&mut self) -> io::Result<()> { Ok(()) }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
     }
     let mut count = Counter(HEADER + 32);
     serde_json::to_writer(&mut count, upper).map_err(|_| recovery())?;
@@ -293,8 +353,11 @@ pub(crate) fn decode(raw: &[u8], id: Id, slot: usize) -> R<Option<State>> {
     }
     // A checksummed foreign schema/installation is not a torn write. Do not fall back.
     let state: State = serde_json::from_slice(&raw[HEADER..end]).map_err(|_| recovery())?;
-    if state.install_id != id || state.seq == 0 || (state.seq - 1) % 2 != slot as u64
-        || frame(&state)? != raw {
+    if state.install_id != id
+        || state.seq == 0
+        || (state.seq - 1) % 2 != slot as u64
+        || frame(&state)? != raw
+    {
         return Err(recovery());
     }
     state.validate().map_err(|_| recovery())?;
@@ -319,7 +382,9 @@ fn read_slot(mut file: &File, id: Id, slot: usize) -> R<Option<State>> {
 
 // A torn next write and a lost *latest* decision cannot be distinguished.
 fn select(a: Option<State>, b: Option<State>) -> R<State> {
-    let (Some(a), Some(b)) = (a, b) else { return Err(recovery()) };
+    let (Some(a), Some(b)) = (a, b) else {
+        return Err(recovery());
+    };
     let (prev, active) = if a.seq < b.seq { (a, b) } else { (b, a) };
     active.follows(&prev)?;
     Ok(active)
@@ -330,11 +395,18 @@ fn slot(owner: &Identity, index: usize, mode: Mode) -> R<Node> {
 }
 
 fn pair(owner: &Identity, a: &Node, b: &Node) -> R<State> {
-    select(read_slot(a.file(), owner.install_id, 0)?, read_slot(b.file(), owner.install_id, 1)?)
+    select(
+        read_slot(a.file(), owner.install_id, 0)?,
+        read_slot(b.file(), owner.install_id, 1)?,
+    )
 }
 
 pub(crate) fn read(owner: &Identity) -> R<State> {
-    pair(owner, &slot(owner, 0, Mode::SlotRead)?, &slot(owner, 1, Mode::SlotRead)?)
+    pair(
+        owner,
+        &slot(owner, 0, Mode::SlotRead)?,
+        &slot(owner, 1, Mode::SlotRead)?,
+    )
 }
 
 fn check_tail(owner: &Identity, a: &Node, b: &Node) -> R<()> {
@@ -367,7 +439,11 @@ pub(crate) fn guard(owner: &Identity) -> R<()> {
 
 #[cfg(all(test, ref_setup_fixture))]
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum SlotFault { Write, Sync, Reread }
+pub(super) enum SlotFault {
+    Write,
+    Sync,
+    Reread,
+}
 
 #[cfg(all(test, ref_setup_fixture))]
 std::thread_local! {
@@ -450,7 +526,9 @@ pub(crate) fn resync(root: &Locked) -> R<State> {
     root.poisoned.store(true, Ordering::Release);
     active.file().sync_all()?;
     drop(active);
-    if read(&root.owner)? != state { return Err(recovery()) }
+    if read(&root.owner)? != state {
+        return Err(recovery());
+    }
     root.poisoned.store(false, Ordering::Release);
     Ok(state)
 }

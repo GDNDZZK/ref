@@ -93,7 +93,9 @@ pub(super) fn detect_scope() -> CheckedScope {
         Scope::Managed(owner) => {
             let version = txn::current_version(&owner).map_err(|e| e.to_string())?;
             if version != ref_proto::APP_VERSION || owner.target != windows_target() {
-                return Err("Server does not match the installed generation; check .ref-setup".into());
+                return Err(
+                    "Server does not match the installed generation; check .ref-setup".into(),
+                );
             }
             Ok(Some(owner))
         }
@@ -107,10 +109,17 @@ pub(super) fn managed_eligible(
     target: &str,
 ) -> Result<(), String> {
     ref_win_install::txn::update_allowed(owner).map_err(|e| e.to_string())?;
-    for legacy in [super::apply::STAGING_DIR_NAME, super::apply::BACKUP_DIR_NAME] {
+    for legacy in [
+        super::apply::STAGING_DIR_NAME,
+        super::apply::BACKUP_DIR_NAME,
+    ] {
         match std::fs::symlink_metadata(owner.app.join(legacy)) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            _ => return Err(format!("Inspect and move {legacy} out of the installation before updating")),
+            _ => {
+                return Err(format!(
+                    "Inspect and move {legacy} out of the installation before updating"
+                ));
+            }
         }
     }
     let tag = &release.tag;
@@ -123,7 +132,12 @@ pub(super) fn managed_eligible(
     }
     let name = expected_archive_name(PackageKind::All, tag, target);
     let mut matches = release.assets.iter().filter(|a| a.name == name);
-    if matches.next().and_then(GithubAsset::normalized_sha256).is_none() || matches.next().is_some() {
+    if matches
+        .next()
+        .and_then(GithubAsset::normalized_sha256)
+        .is_none()
+        || matches.next().is_some()
+    {
         return Err(format!("Expected one {name} with a valid SHA-256"));
     }
     Ok(())
@@ -148,7 +162,10 @@ pub(super) fn managed_writable(app: &Path) -> bool {
 #[cfg(windows)]
 pub fn ensure_server_ready(expected: Option<&ref_win_install::Identity>) -> anyhow::Result<()> {
     let current = detect_scope().map_err(anyhow::Error::msg)?;
-    anyhow::ensure!(current.as_ref() == expected, "installation identity changed; inspect .ref-setup");
+    anyhow::ensure!(
+        current.as_ref() == expected,
+        "installation identity changed; inspect .ref-setup"
+    );
     Ok(())
 }
 

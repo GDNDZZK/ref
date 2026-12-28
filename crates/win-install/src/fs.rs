@@ -17,7 +17,9 @@ use std::time::Duration;
 use serde::{Deserialize, Deserializer, Serialize};
 use windows_sys::Wdk::Foundation::{NtQueryObject, OBJECT_ATTRIBUTES, ObjectBasicInformation};
 use windows_sys::Wdk::Storage::FileSystem as nt;
-use windows_sys::Wdk::System::SystemServices::{FILE_FS_FULL_SIZE_INFORMATION, RtlUpcaseUnicodeChar};
+use windows_sys::Wdk::System::SystemServices::{
+    FILE_FS_FULL_SIZE_INFORMATION, RtlUpcaseUnicodeChar,
+};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidA, GetSecurityInfo, SE_FILE_OBJECT,
@@ -198,7 +200,9 @@ unsafe fn sid_text(sid: PSID) -> R<String> {
     win(unsafe { ConvertSidToStringSidA(sid, &mut text) })?;
     let result = unsafe { CStr::from_ptr(text.cast()) }.to_owned();
     unsafe { free_local(text.cast()) }?;
-    result.into_string().map_err(|_| unsafe_path("SID encoding"))
+    result
+        .into_string()
+        .map_err(|_| unsafe_path("SID encoding"))
 }
 
 fn process_user(require_standard: bool) -> R<String> {
@@ -333,7 +337,10 @@ fn check_acl(file: &File, user: &str, volume_root: bool) -> R<()> {
 
 fn absolute(path: &Path) -> R<String> {
     let text = path.to_str().ok_or_else(|| unsafe_path("path encoding"))?;
-    let text = text.strip_prefix(r"\\?\").unwrap_or(text).replace('/', r"\");
+    let text = text
+        .strip_prefix(r"\\?\")
+        .unwrap_or(text)
+        .replace('/', r"\");
     let bytes = text.as_bytes();
     if text.encode_utf16().count() >= i16::MAX as usize {
         return Err(unsafe_path("absolute path length"));
@@ -493,7 +500,9 @@ fn check_streams(file: &File, dir: bool) -> R<()> {
         return Err(unsafe_path("extra streams"));
     }
     let name = unsafe {
-        let ptr = buf.as_ptr().byte_add(offset_of!(FILE_STREAM_INFO, StreamName));
+        let ptr = buf
+            .as_ptr()
+            .byte_add(offset_of!(FILE_STREAM_INFO, StreamName));
         std::slice::from_raw_parts(ptr.cast::<u16>(), DEFAULT.len())
     };
     if !name.iter().copied().eq(DEFAULT.encode_utf16()) {
@@ -811,7 +820,10 @@ fn probe_root(app: &Path) -> R<(PathBuf, Components<'_>)> {
     match prefix.kind() {
         Prefix::Disk(_) | Prefix::VerbatimDisk(_) => (),
         Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share)
-            if !server.is_empty() && !share.is_empty() => (),
+            if !server.is_empty() && !share.is_empty() =>
+        {
+            ()
+        }
         _ => return Err(unsafe_path("marker prefix")),
     }
     if parts.next() != Some(Component::RootDir) {
@@ -835,15 +847,20 @@ fn check_probe_name(dir: &File, name: &str) -> R<()> {
     const DOS_STEM: usize = 8;
     const DOS_EXT: usize = 3;
     let (stem, ext) = name.split_once('.').unwrap_or((name, ""));
-    let possible_alias = stem.encode_utf16().count() <= DOS_STEM
-        && ext.encode_utf16().count() <= DOS_EXT;
+    let possible_alias =
+        stem.encode_utf16().count() <= DOS_STEM && ext.encode_utf16().count() <= DOS_EXT;
     if !possible_alias && ordinal(name) != ordinal(CONTROL) {
         return Ok(());
     }
     let path = final_name(dir, VOLUME_NAME_NONE, i16::MAX as usize + 1)?;
     let path = OsString::from_wide(&path);
-    let actual = Path::new(&path).file_name().ok_or_else(|| unsafe_path("marker name"))?;
-    if actual.as_encoded_bytes().eq_ignore_ascii_case(CONTROL.as_bytes()) {
+    let actual = Path::new(&path)
+        .file_name()
+        .ok_or_else(|| unsafe_path("marker name"))?;
+    if actual
+        .as_encoded_bytes()
+        .eq_ignore_ascii_case(CONTROL.as_bytes())
+    {
         return Err(unsafe_path("reserved product location"));
     }
     Ok(())
@@ -856,7 +873,9 @@ fn probe_directory(root: File, parts: Components<'_>) -> R<Vec<File>> {
         let Component::Normal(name) = part else {
             return Err(unsafe_path("marker ancestor"));
         };
-        let name = name.to_str().ok_or_else(|| unsafe_path("marker encoding"))?;
+        let name = name
+            .to_str()
+            .ok_or_else(|| unsafe_path("marker encoding"))?;
         if name.contains(['\0', ':', '/', '\\']) {
             return Err(unsafe_path("marker component"));
         }
@@ -933,7 +952,12 @@ pub(crate) fn create(parent: &Node, name: &str, dir: bool) -> R<Node> {
     if id.volume != parent.id().volume || dir != actual {
         return Err(unsafe_path("unexpected created item"));
     }
-    let leaf = Arc::new(Pinned { file, path, id, dir });
+    let leaf = Arc::new(Pinned {
+        file,
+        path,
+        id,
+        dir,
+    });
     Ok(Node {
         leaf,
         parents,
@@ -1165,8 +1189,17 @@ fn portable_pin(path: &str, access: PortableAccess<'_>) -> R<Option<PortablePin>
     if !matches!(access, PortableAccess::Registered) && dir && has_marker(&file)? {
         return Err(unsafe_path("installation marker"));
     }
-    let item = PortableItem { rel: PathBuf::new(), id, dir, parents: ids.into() };
-    Ok(Some(PortablePin { _parents: parents, file, item }))
+    let item = PortableItem {
+        rel: PathBuf::new(),
+        id,
+        dir,
+        parents: ids.into(),
+    };
+    Ok(Some(PortablePin {
+        _parents: parents,
+        file,
+        item,
+    }))
 }
 
 pub(crate) fn portable_id(path: &Path) -> R<Option<FileId>> {
@@ -1175,7 +1208,9 @@ pub(crate) fn portable_id(path: &Path) -> R<Option<FileId>> {
 
 /// Reject overlap in either direction before enumerating or deleting anything.
 pub(crate) fn exclude_portable(path: &Path, registered: Option<&Path>) -> R<()> {
-    let Some(registered) = registered else { return Ok(()) };
+    let Some(registered) = registered else {
+        return Ok(());
+    };
     let path = absolute(path)?;
     let registered = absolute(registered)?;
     let overlaps = path
@@ -1190,7 +1225,9 @@ pub(crate) fn exclude_portable(path: &Path, registered: Option<&Path>) -> R<()> 
     if !app.item.dir {
         return Err(conflict("registered installation type"));
     }
-    let Some(target) = portable_pin(&path, PortableAccess::Inspect)? else { return Ok(()) };
+    let Some(target) = portable_pin(&path, PortableAccess::Inspect)? else {
+        return Ok(());
+    };
     if target.item.id == app.item.id
         || target.item.parents.contains(&app.item.id)
         || app.item.parents.contains(&target.item.id)
@@ -1211,7 +1248,12 @@ impl PortableDir {
     fn new(file: File, item: &PortableItem) -> Self {
         let mut chain = item.parents.to_vec();
         chain.push(item.id);
-        Self { file, rel: item.rel.clone(), chain: chain.into(), restart: true }
+        Self {
+            file,
+            rel: item.rel.clone(),
+            chain: chain.into(),
+            restart: true,
+        }
     }
 }
 
@@ -1226,7 +1268,9 @@ fn check_portable_limit(count: usize, rel: &Path, full: &Path) -> R<()> {
 /// Root first, then descendants in parent-first order. Only a missing leaf yields [].
 pub(crate) fn walk_portable(path: &Path) -> R<Vec<PortableItem>> {
     let path = absolute(path)?;
-    let Some(root) = portable_pin(&path, PortableAccess::Inspect)? else { return Ok(Vec::new()) };
+    let Some(root) = portable_pin(&path, PortableAccess::Inspect)? else {
+        return Ok(Vec::new());
+    };
     let volume = root.item.id.volume;
     let mut seen = HashSet::from([root.item.id]);
     let mut stack = Vec::new();
@@ -1239,7 +1283,9 @@ pub(crate) fn walk_portable(path: &Path) -> R<Vec<PortableItem>> {
             stack.pop();
             continue;
         };
-        let name = name.to_str().ok_or_else(|| unsafe_path("portable name encoding"))?;
+        let name = name
+            .to_str()
+            .ok_or_else(|| unsafe_path("portable name encoding"))?;
         portable_name(name)?;
         let rel = parent.rel.join(name);
         let full = Path::new(&path).join(&rel);
@@ -1250,7 +1296,12 @@ pub(crate) fn walk_portable(path: &Path) -> R<Vec<PortableItem>> {
         if !seen.insert(id) {
             return Err(conflict("duplicate portable identity"));
         }
-        let item = PortableItem { rel, id, dir, parents: parent.chain.clone() };
+        let item = PortableItem {
+            rel,
+            id,
+            dir,
+            parents: parent.chain.clone(),
+        };
         if dir {
             stack.push(PortableDir::new(file, &item));
         }
@@ -1260,7 +1311,11 @@ pub(crate) fn walk_portable(path: &Path) -> R<Vec<PortableItem>> {
 }
 
 pub(crate) fn remove_portable(root: &Path, item: &PortableItem) -> R<()> {
-    let path = if item.rel.as_os_str().is_empty() { root.to_owned() } else { root.join(&item.rel) };
+    let path = if item.rel.as_os_str().is_empty() {
+        root.to_owned()
+    } else {
+        root.join(&item.rel)
+    };
     let pin = portable_pin(&absolute(&path)?, PortableAccess::Delete(item))?
         .ok_or_else(|| conflict("portable item disappeared"))?;
     let depth_changed = pin.item.parents.len() != item.parents.len();
@@ -1280,7 +1335,14 @@ pub(crate) fn writable(dir: &Node) -> R<()> {
 }
 
 pub(crate) fn can_add(parent: &Node, dir: bool) -> R<()> {
-    check_add_rights(parent, if dir { FILE_ADD_SUBDIRECTORY } else { FILE_ADD_FILE })
+    check_add_rights(
+        parent,
+        if dir {
+            FILE_ADD_SUBDIRECTORY
+        } else {
+            FILE_ADD_FILE
+        },
+    )
 }
 
 pub(crate) fn check_movable(node: &Node) -> R<()> {
@@ -1757,7 +1819,11 @@ mod tests {
         assert!(app.empty().unwrap());
         assert!(!marker(&root).unwrap());
         assert!(create(&app, "../outside", true).is_err());
-        assert!(open(&root.join("missing/child"), Mode::Read).unwrap().is_none());
+        assert!(
+            open(&root.join("missing/child"), Mode::Read)
+                .unwrap()
+                .is_none()
+        );
         drop(create(&app, CONTROL, true).unwrap());
         assert!(marker(&root).unwrap());
         assert!(only_children(&app, &[CONTROL]).unwrap());
@@ -1901,7 +1967,11 @@ mod tests {
         let root = sandbox();
         let control = root.join(CONTROL);
         fs::create_dir(&control).unwrap();
-        for path in [root.join("owner.0"), control.join("owner.2"), control.join(WRITER)] {
+        for path in [
+            root.join("owner.0"),
+            control.join("owner.2"),
+            control.join(WRITER),
+        ] {
             assert!(open(&path, Mode::TailSlot).is_err());
         }
         for name in ["owner.0", "owner.1"] {
@@ -1910,7 +1980,10 @@ mod tests {
             fs::write(&path, b"slot").unwrap();
             let read = get(&path, Mode::Read);
             let id = read.id();
-            assert_eq!(open(&path, Mode::TailSlot).unwrap_err().kind, ErrorKind::Busy);
+            assert_eq!(
+                open(&path, Mode::TailSlot).unwrap_err().kind,
+                ErrorKind::Busy
+            );
             drop(read);
             let reserved = get(&path, Mode::TailSlot);
             assert_eq!(reserved.id(), id);
@@ -2022,8 +2095,14 @@ mod tests {
         let err = open(&path, Mode::Read).unwrap_err();
         assert_eq!(err.kind, ErrorKind::Io);
         assert_eq!(err.code, Some(ERROR_ACCESS_DENIED as i32));
-        assert_eq!(marker(&root).unwrap_err().code, Some(ERROR_ACCESS_DENIED as i32));
-        assert_eq!(walk_portable(&root).unwrap_err().code, Some(ERROR_ACCESS_DENIED as i32));
+        assert_eq!(
+            marker(&root).unwrap_err().code,
+            Some(ERROR_ACCESS_DENIED as i32)
+        );
+        assert_eq!(
+            walk_portable(&root).unwrap_err().code,
+            Some(ERROR_ACCESS_DENIED as i32)
+        );
         fs::remove_file(path).unwrap();
         fs::remove_dir(root).unwrap();
     }
@@ -2043,7 +2122,10 @@ mod tests {
             .unwrap();
         // REPARSE_DATA_BUFFER (mount point), with both names NUL-terminated.
         let target: Vec<_> = outside.as_os_str().encode_wide().collect();
-        let nt: Vec<_> = r"\??\".encode_utf16().chain(target.iter().copied()).collect();
+        let nt: Vec<_> = r"\??\"
+            .encode_utf16()
+            .chain(target.iter().copied())
+            .collect();
         let mut data = vec![0u16; 8];
         data[0] = IO_REPARSE_TAG_MOUNT_POINT as u16;
         data[1] = (IO_REPARSE_TAG_MOUNT_POINT >> 16) as u16;

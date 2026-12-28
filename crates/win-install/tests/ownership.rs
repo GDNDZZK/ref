@@ -7,7 +7,9 @@ use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
-use ref_win_install::{Decision, Digest, ErrorKind, Identity, PackageSpec, Scope, classify, lock, package, txn};
+use ref_win_install::{
+    Decision, Digest, ErrorKind, Identity, PackageSpec, Scope, classify, lock, package, txn,
+};
 use sha2::{Digest as _, Sha256};
 use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
 use windows_sys::Win32::System::Registry::*;
@@ -24,9 +26,15 @@ fn fixture_path() -> (u32, Vec<u8>) {
     let mut len = data.len() as u32;
     let key = windows_sys::w!("Software\\GDNDZZK.ref.Test\\Environment");
     let amount = unsafe {
-        RegGetValueW(HKEY_CURRENT_USER, key, windows_sys::w!("Path"),
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            key,
+            windows_sys::w!("Path"),
             RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND,
-            &mut kind, data.as_mut_ptr().cast(), &mut len)
+            &mut kind,
+            data.as_mut_ptr().cast(),
+            &mut len,
+        )
     };
     assert_eq!(amount, 0);
     data.truncate(len as usize);
@@ -36,13 +44,19 @@ fn fixture_path() -> (u32, Vec<u8>) {
 fn archive(root: &Path, n: u64) -> (File, PackageSpec) {
     let tag = format!("v0.0.{n}");
     let archive_name = format!("ref-all-{tag}-{TARGET}.zip");
-    let file = File::options().read(true).share_mode(FILE_SHARE_READ)
-        .open(root.join(&archive_name)).unwrap();
+    let file = File::options()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .open(root.join(&archive_name))
+        .unwrap();
     let mut hash = Sha256::new();
     io::copy(&mut &file, &mut hash).unwrap();
     let spec = PackageSpec {
-        archive_sha256: Digest(hash.finalize().into()), tag, archive_name,
-        display_version: format!("0.0.{n}"), target: TARGET.into(),
+        archive_sha256: Digest(hash.finalize().into()),
+        tag,
+        archive_name,
+        display_version: format!("0.0.{n}"),
+        target: TARGET.into(),
     };
     (file, spec)
 }
@@ -66,7 +80,13 @@ fn assert_generation(owner: &Identity, root: &Path, n: u64, original_path: &(u32
         slot.read_exact(&mut body).unwrap();
         let mut checksum = [0; 32];
         slot.read_exact(&mut checksum).unwrap();
-        assert_eq!(Sha256::new().chain_update(header).chain_update(&body).finalize()[..], checksum);
+        assert_eq!(
+            Sha256::new()
+                .chain_update(header)
+                .chain_update(&body)
+                .finalize()[..],
+            checksum
+        );
         let state: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(state["seq"], seq);
         snapshots.push((seq, state));
@@ -76,7 +96,10 @@ fn assert_generation(owner: &Identity, root: &Path, n: u64, original_path: &(u32
     assert!(state["garbage"].is_null() && state["pending"].is_null());
     assert_eq!(state["entryOpen"], false);
     assert_eq!(state["current"]["generation"], n);
-    assert_eq!(state["current"]["spec"], serde_json::to_value(&spec).unwrap());
+    assert_eq!(
+        state["current"]["spec"],
+        serde_json::to_value(&spec).unwrap()
+    );
     let items = state["current"]["items"].as_object().unwrap();
     assert_eq!(items.len(), package.files.len() + package.dirs.len());
     for file in &package.files {
@@ -92,7 +115,10 @@ fn assert_generation(owner: &Identity, root: &Path, n: u64, original_path: &(u32
     }
     assert!(!items.contains_key("docs/mine.txt"));
     assert_eq!(owner.app.join("docs/new.txt").try_exists().unwrap(), n == 2);
-    assert_eq!(fs::read(owner.app.join("docs/mine.txt")).unwrap(), b"personal");
+    assert_eq!(
+        fs::read(owner.app.join("docs/mine.txt")).unwrap(),
+        b"personal"
+    );
     assert_eq!(&fixture_path(), original_path);
 }
 
@@ -101,7 +127,9 @@ fn managed_three_generations() {
     let root = Path::new(env!("REF_SETUP_FIXTURE_ROOT"));
     assert!(root.is_absolute() && root.parent().is_some());
     let app = root.join("generations").join("ref");
-    let Scope::Managed(owner) = classify(&app, TARGET) else { panic!("expected fixture V1") };
+    let Scope::Managed(owner) = classify(&app, TARGET) else {
+        panic!("expected fixture V1")
+    };
     let original_path = fixture_path();
     assert_generation(&owner, root, 1, &original_path);
     let mut installation = lock(&owner, false).unwrap();
@@ -122,8 +150,11 @@ fn managed_three_generations() {
             let work = download(&mut source);
             let id = work.tx_id;
             txn::prepare(&installation, work).unwrap();
-            let held = File::options().read(true).share_mode(FILE_SHARE_READ)
-                .open(app.join("ref.exe")).unwrap();
+            let held = File::options()
+                .read(true)
+                .share_mode(FILE_SHARE_READ)
+                .open(app.join("ref.exe"))
+                .unwrap();
             let result = txn::apply(&installation, id);
             drop(held);
             assert_eq!(result.unwrap_err().kind, ErrorKind::Busy);
@@ -153,7 +184,9 @@ fn fixture_root() -> &'static Path {
 
 fn fixture(case: &str) -> Identity {
     let app = fixture_root().join(case).join("ref");
-    let Scope::Managed(owner) = classify(&app, TARGET) else { panic!("missing fixture") };
+    let Scope::Managed(owner) = classify(&app, TARGET) else {
+        panic!("missing fixture")
+    };
     assert_generation(&owner, fixture_root(), 1, &fixture_path());
     owner
 }
@@ -181,7 +214,10 @@ fn active(owner: &Identity) -> (usize, serde_json::Value) {
 }
 
 fn tx_dir(owner: &Identity, state: &serde_json::Value) -> PathBuf {
-    let id = state["pending"]["txId"].as_str().or_else(|| state["last"]["txId"].as_str()).unwrap();
+    let id = state["pending"]["txId"]
+        .as_str()
+        .or_else(|| state["last"]["txId"].as_str())
+        .unwrap();
     let id: ref_win_install::Id = id.parse().unwrap();
     control(owner).join("work").join(id.to_string())
 }
@@ -198,7 +234,10 @@ fn overwrite(path: &Path, data: &[u8]) {
 fn maintenance(owner: &Identity, cmd: &str, code: i32) {
     // Recheck identity, tools and anchors, not just a test-controlled path.
     drop(lock(owner, true).unwrap());
-    let out = Command::new(control(owner).join("ref-maint.exe")).arg(cmd).output().unwrap();
+    let out = Command::new(control(owner).join("ref-maint.exe"))
+        .arg(cmd)
+        .output()
+        .unwrap();
     assert_eq!(out.status.code(), Some(code));
     let line = std::str::from_utf8(&out.stdout).unwrap();
     assert!(line.contains(&format!("cmd={cmd} code={code} ")));
@@ -212,7 +251,10 @@ fn interrupt_child() {
     let mut command = [0; 2];
     io::stdin().read_exact(&mut command).unwrap();
     let case = match command[0] {
-        0 => "lost_latest", 1 => "decision_reentry", 2 => "rollback_positions", 3 => "work_residue",
+        0 => "lost_latest",
+        1 => "decision_reentry",
+        2 => "rollback_positions",
+        3 => "work_residue",
         _ => panic!("unknown case"),
     };
     if command[1] == 1 {
@@ -252,8 +294,16 @@ impl Driver {
     fn spawn(case: u8, mode: u8) -> Self {
         let mut child = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "interrupt_child", "--ignored", "--nocapture"])
-            .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
-        child.stdin.as_mut().unwrap().write_all(&[case, mode]).unwrap();
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(&[case, mode])
+            .unwrap();
         let events = BufReader::new(child.stdout.take().unwrap());
         Self { child, events }
     }
@@ -261,11 +311,19 @@ impl Driver {
     fn pause(&mut self, event: &str, mut nth: usize) -> usize {
         loop {
             let mut line = String::new();
-            assert_ne!(self.events.read_line(&mut line).unwrap(), 0, "child missed {event}");
-            let Some(data) = line.trim().strip_prefix("BOUNDARY ") else { continue };
+            assert_ne!(
+                self.events.read_line(&mut line).unwrap(),
+                0,
+                "child missed {event}"
+            );
+            let Some(data) = line.trim().strip_prefix("BOUNDARY ") else {
+                continue;
+            };
             let (name, index) = data.split_once(' ').unwrap();
             if event == name {
-                if nth == 0 { return index.parse().unwrap() }
+                if nth == 0 {
+                    return index.parse().unwrap();
+                }
                 nth -= 1;
             }
             self.resume();
@@ -287,7 +345,10 @@ fn restored(owner: &Identity, decision: Decision, generation: u64, path: &(u32, 
     let first = txn::recover(&root).unwrap();
     assert_eq!(first.decision, decision);
     assert_generation(owner, fixture_root(), generation, path);
-    assert_eq!(fs::read_dir(control(owner).join("work")).unwrap().count(), 0);
+    assert_eq!(
+        fs::read_dir(control(owner).join("work")).unwrap().count(),
+        0
+    );
     let before = slots(owner);
     assert_eq!(txn::recover(&root).unwrap(), first);
     assert_eq!(before, slots(owner));
@@ -325,13 +386,33 @@ fn lost_latest() {
 }
 
 fn display(value: &str) {
-    let key = windows_sys::w!("Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\GDNDZZK.ref.Test_is1");
+    let key = windows_sys::w!(
+        "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\GDNDZZK.ref.Test_is1"
+    );
     let mut handle = std::ptr::null_mut();
     let bytes: Vec<_> = value.encode_utf16().chain([0]).collect();
     unsafe {
-        assert_eq!(RegOpenKeyExW(HKEY_CURRENT_USER, key, 0, KEY_SET_VALUE | KEY_WOW64_64KEY, &mut handle), 0);
-        assert_eq!(RegSetValueExW(handle, windows_sys::w!("DisplayVersion"), 0, REG_SZ,
-            bytes.as_ptr().cast(), (bytes.len() * 2) as u32), 0);
+        assert_eq!(
+            RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                key,
+                0,
+                KEY_SET_VALUE | KEY_WOW64_64KEY,
+                &mut handle
+            ),
+            0
+        );
+        assert_eq!(
+            RegSetValueExW(
+                handle,
+                windows_sys::w!("DisplayVersion"),
+                0,
+                REG_SZ,
+                bytes.as_ptr().cast(),
+                (bytes.len() * 2) as u32
+            ),
+            0
+        );
         assert_eq!(RegFlushKey(handle), 0);
         assert_eq!(RegCloseKey(handle), 0);
     }
@@ -348,7 +429,10 @@ fn decision_reentry() {
     assert_eq!(state["last"]["decision"], "Committed");
     assert!(state["garbage"]["Switch"].is_object());
     let dir = tx_dir(&owner, &state);
-    let mut backups: Vec<_> = fs::read_dir(dir.join("old")).unwrap().map(|f| f.unwrap().path()).collect();
+    let mut backups: Vec<_> = fs::read_dir(dir.join("old"))
+        .unwrap()
+        .map(|f| f.unwrap().path())
+        .collect();
     backups.sort();
     assert!(backups.len() >= 2);
     child.interrupt();
@@ -361,7 +445,10 @@ fn decision_reentry() {
         assert!(txn::collect(&root).is_err());
         assert!(txn::begin(&root, &spec).is_err());
         drop(root);
-        let status = Command::new(control(&owner).join("ref-maint.exe")).arg("remove-plan").output().unwrap();
+        let status = Command::new(control(&owner).join("ref-maint.exe"))
+            .arg("remove-plan")
+            .output()
+            .unwrap();
         assert!(matches!(status.status.code(), Some(14 | 17 | 19)));
         assert_eq!(before, slots(&owner));
         assert_eq!(fixture_path(), path);
@@ -373,9 +460,13 @@ fn decision_reentry() {
     for (name, replace) in [("ref-server.exe", true), ("Qt6Core.dll", false)] {
         let target = owner.app.join(name);
         fs::rename(&target, &saved).unwrap();
-        if replace { fs::copy(&saved, &target).unwrap(); }
+        if replace {
+            fs::copy(&saved, &target).unwrap();
+        }
         reject();
-        if replace { fs::remove_file(&target).unwrap(); }
+        if replace {
+            fs::remove_file(&target).unwrap();
+        }
         fs::rename(&saved, &target).unwrap();
     }
     let mut bad = originals[0].clone();
@@ -400,7 +491,13 @@ fn rollback_positions() {
     let index = child.pause("backup", 0);
     let (_, state) = active(&owner);
     let dir = tx_dir(&owner, &state);
-    let held = |p: &Path| File::options().read(true).share_mode(FILE_SHARE_READ).open(p).unwrap();
+    let held = |p: &Path| {
+        File::options()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(p)
+            .unwrap()
+    };
     let last = held(&owner.app.join("ref.exe"));
     let backup = held(&dir.join(format!("old/{index}")));
     child.resume();
@@ -412,9 +509,17 @@ fn rollback_positions() {
     drop((backup, last));
     restored(&owner, Decision::RolledBack, 1, &path);
     let ops = state["pending"]["ops"].as_array().unwrap();
-    let backups = ops.iter().filter(|op| !op["before"]["File"].is_null()).count();
+    let backups = ops
+        .iter()
+        .filter(|op| !op["before"]["File"].is_null())
+        .count();
     let publishes = ops.iter().filter(|op| !op["after"].is_null()).count();
-    for (event, count) in [("prepared", 1), ("backup", backups), ("publish", publishes), ("display", 1)] {
+    for (event, count) in [
+        ("prepared", 1),
+        ("backup", backups),
+        ("publish", publishes),
+        ("display", 1),
+    ] {
         for i in 0..count {
             let mut child = Driver::start(2, false);
             child.pause(event, i);
@@ -455,7 +560,10 @@ fn work_residue() {
     fs::set_permissions(&server, readonly).unwrap();
     let work = download();
     let id = work.tx_id;
-    assert_eq!(txn::prepare(&root, work).unwrap_err().kind, ErrorKind::Conflict);
+    assert_eq!(
+        txn::prepare(&root, work).unwrap_err().kind,
+        ErrorKind::Conflict
+    );
     assert_eq!(txn::abort(&root, id).unwrap().decision, Decision::Cancelled);
     fs::set_permissions(&server, permissions).unwrap();
     let work = download();
@@ -472,7 +580,10 @@ fn work_residue() {
     txn::discard(&root, work).unwrap();
     let mut work = txn::begin(&root, &spec).unwrap();
     work.archive.write_all(b"partial").unwrap();
-    assert_eq!(txn::discard(&root, work).unwrap().decision, Decision::Cancelled);
+    assert_eq!(
+        txn::discard(&root, work).unwrap().decision,
+        Decision::Cancelled
+    );
     let mut lost = txn::begin(&root, &spec).unwrap();
     lost.archive.write_all(b"partial").unwrap();
     lost.archive.sync_all().unwrap();
@@ -482,7 +593,10 @@ fn work_residue() {
         let before = slots(&owner);
         for _ in 0..2 {
             let error = txn::recover(&lock(&owner, true).unwrap()).unwrap_err();
-            assert_eq!((error.kind, error.stage), (ErrorKind::NeedsRecovery, "work"));
+            assert_eq!(
+                (error.kind, error.stage),
+                (ErrorKind::NeedsRecovery, "work")
+            );
             assert_eq!(before, slots(&owner));
         }
     };

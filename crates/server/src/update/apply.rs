@@ -24,11 +24,13 @@ use crate::util::write_atomic;
 #[cfg(windows)]
 mod portable;
 #[cfg(windows)]
-pub(super) use portable::{portable_root, validate_portable_plan};
-#[cfg(windows)]
 use portable::portable_archive;
 #[cfg(windows)]
-use ref_win_install::{PortableScratch, check_portable_slot, check_portable_tree, clear_portable_scratch};
+pub(super) use portable::{portable_root, validate_portable_plan};
+#[cfg(windows)]
+use ref_win_install::{
+    PortableScratch, check_portable_slot, check_portable_tree, clear_portable_scratch,
+};
 
 #[cfg(windows)]
 pub(super) fn managed_client_name(kind: &str) -> Result<&'static str> {
@@ -226,7 +228,8 @@ where
     let mut file = file.with_context(|| format!("cannot create {}", archive_path.display()))?;
     let downloaded = stream_asset(archive_asset, resp, &mut file, u64::MAX, |done| {
         on_progress(done, total);
-    }).await?;
+    })
+    .await?;
     #[cfg(windows)]
     file.sync_all()?;
     #[cfg(not(windows))]
@@ -252,7 +255,9 @@ pub(super) async fn asset_response(
     if !resp.status().is_success() {
         bail!("downloading {archive_name} returned HTTP {}", resp.status());
     }
-    let total = resp.content_length().or_else(|| (archive_asset.size > 0).then_some(archive_asset.size));
+    let total = resp
+        .content_length()
+        .or_else(|| (archive_asset.size > 0).then_some(archive_asset.size));
     Ok((resp, total))
 }
 
@@ -286,7 +291,8 @@ pub(super) async fn stream_asset(
             last_report_at = Instant::now();
         }
     }
-    file.flush().with_context(|| format!("cannot flush {archive_name}"))?;
+    file.flush()
+        .with_context(|| format!("cannot flush {archive_name}"))?;
     Ok(downloaded)
 }
 
@@ -556,10 +562,7 @@ pub(super) fn collect_managed_clients(hub: &Hub, layout: &InstallLayout) -> Vec<
     })
 }
 
-fn client_plans(
-    hub: &Hub,
-    resolve: impl Fn(&str, u32) -> Option<PathBuf>,
-) -> Vec<LocalClientPlan> {
+fn client_plans(hub: &Hub, resolve: impl Fn(&str, u32) -> Option<PathBuf>) -> Vec<LocalClientPlan> {
     let self_pid = std::process::id();
     let mut seen = HashSet::new();
     let mut plans = Vec::new();
@@ -746,7 +749,10 @@ pub fn run_apply_update(plan_path: &Path) -> Result<()> {
     #[cfg(windows)]
     {
         portable::verify_helper(&plan, plan_path)?;
-        anyhow::ensure!(std::fs::read(plan_path)? == raw, "portable update plan changed");
+        anyhow::ensure!(
+            std::fs::read(plan_path)? == raw,
+            "portable update plan changed"
+        );
         validate_portable_plan(&plan)?;
     }
     if let Err(err) = waited {
@@ -764,7 +770,8 @@ pub fn run_apply_update(plan_path: &Path) -> Result<()> {
             eprintln!("ref-server --apply-update: {err_msg}; cannot publish failure: {e:#}");
         }
         #[cfg(windows)]
-        cleanup_plan_dirs(&plan, plan_path).with_context(|| format!("{err_msg}; cleanup failed"))?;
+        cleanup_plan_dirs(&plan, plan_path)
+            .with_context(|| format!("{err_msg}; cleanup failed"))?;
         #[cfg(not(windows))]
         cleanup_plan_dirs(&plan, plan_path);
         relaunch_processes(&plan, true);
@@ -775,9 +782,10 @@ pub fn run_apply_update(plan_path: &Path) -> Result<()> {
     let swap_result = swap_staged_files(&plan);
     #[cfg(windows)]
     if let Err(err) = swap_result {
-        return report_portable_failure(&plan, format!(
-            "Swap failed; preserve staging, backup and plan for inspection: {err:#}"
-        ));
+        return report_portable_failure(
+            &plan,
+            format!("Swap failed; preserve staging, backup and plan for inspection: {err:#}"),
+        );
     }
     #[cfg(not(windows))]
     if let Err(err) = swap_result {
@@ -808,21 +816,28 @@ pub fn run_apply_update(plan_path: &Path) -> Result<()> {
 
 #[cfg(windows)]
 fn report_portable_failure(plan: &UpdatePlan, message: String) -> Result<()> {
-    write_result(&plan.state_dir, &UpdateResultFile {
-        created_at_ms: ref_proto::now_ms(),
-        from_version: plan.from_version.clone(),
-        to_version: plan.to_version.clone(),
-        error: message.clone(),
-    }).with_context(|| format!("{message}; cannot publish failure"))?;
+    write_result(
+        &plan.state_dir,
+        &UpdateResultFile {
+            created_at_ms: ref_proto::now_ms(),
+            from_version: plan.from_version.clone(),
+            to_version: plan.to_version.clone(),
+            error: message.clone(),
+        },
+    )
+    .with_context(|| format!("{message}; cannot publish failure"))?;
     bail!("{message}")
 }
 
 #[cfg(windows)]
 fn finish_portable_swap(plan: &UpdatePlan, cleanup: Result<()>) -> Result<()> {
     if let Err(err) = cleanup {
-        return report_portable_failure(plan, format!(
-            "Swap succeeded but cleanup failed; preserve remaining artifacts and inspect before restart: {err:#}"
-        ));
+        return report_portable_failure(
+            plan,
+            format!(
+                "Swap succeeded but cleanup failed; preserve remaining artifacts and inspect before restart: {err:#}"
+            ),
+        );
     }
     Ok(())
 }
@@ -965,7 +980,8 @@ fn swap_staged_files(plan: &UpdatePlan) -> Result<()> {
             let dst = plan.install_dir.join(name);
             let src = plan.staging_root.join(name);
             #[cfg(windows)]
-            rename_with_retry(&dst, &src).with_context(|| format!("{err:#}; cannot revert {}", dst.display()))?;
+            rename_with_retry(&dst, &src)
+                .with_context(|| format!("{err:#}; cannot revert {}", dst.display()))?;
             #[cfg(not(windows))]
             if rename_with_retry(&dst, &src).is_err() {
                 let _ = remove_path_any(&dst);
@@ -975,7 +991,8 @@ fn swap_staged_files(plan: &UpdatePlan) -> Result<()> {
             let bak = plan.backup_dir.join(name);
             let dst = plan.install_dir.join(name);
             #[cfg(windows)]
-            rename_with_retry(&bak, &dst).with_context(|| format!("{err:#}; cannot restore {}", bak.display()))?;
+            rename_with_retry(&bak, &dst)
+                .with_context(|| format!("{err:#}; cannot restore {}", bak.display()))?;
             #[cfg(not(windows))]
             let _ = rename_with_retry(&bak, &dst);
         }
@@ -1002,7 +1019,10 @@ fn cleanup_plan_dirs(plan: &UpdatePlan, plan_path: &Path) -> Result<()> {
     clear_portable_scratch(&plan.install_dir, PortableScratch::Backup)?;
     clear_portable_scratch(&plan.install_dir, PortableScratch::Staging)?;
     portable::validate_helper_path(plan, plan_path)?;
-    anyhow::ensure!(std::fs::read(plan_path)? == serde_json::to_vec_pretty(plan)?, "plan changed");
+    anyhow::ensure!(
+        std::fs::read(plan_path)? == serde_json::to_vec_pretty(plan)?,
+        "plan changed"
+    );
     std::fs::remove_file(plan_path)?;
     Ok(())
 }
@@ -1181,7 +1201,11 @@ mod tests {
     fn portable_fixture(root: &Path) -> UpdatePlan {
         let mut plan = sample_plan(root, std::process::id());
         plan.server_exe = plan.install_dir.join("ref-server.exe");
-        plan.staging_root = plan.install_dir.join(STAGING_DIR_NAME).join("extracted").join("ref-all-v2");
+        plan.staging_root = plan
+            .install_dir
+            .join(STAGING_DIR_NAME)
+            .join("extracted")
+            .join("ref-all-v2");
         std::fs::create_dir_all(&plan.staging_root).unwrap();
         std::fs::write(plan.staging_root.join("ref-server.exe"), b"new").unwrap();
         std::fs::write(&plan.server_exe, b"old").unwrap();
@@ -1201,14 +1225,21 @@ mod tests {
         let path = root.join("plan.json");
         std::fs::write(&path, serde_json::to_vec_pretty(&plan).unwrap()).unwrap();
         swap_staged_files(&plan).unwrap();
-        let lock = std::fs::File::options().read(true).share_mode(FILE_SHARE_READ).open(&path).unwrap();
+        let lock = std::fs::File::options()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(&path)
+            .unwrap();
         let cleanup = std::fs::remove_file(&path).map_err(anyhow::Error::from);
         assert!(finish_portable_swap(&plan, cleanup).is_err());
         let result = crate::update::resume::consume_result(&plan.state_dir).unwrap();
         assert!(result.error.contains("Swap succeeded but cleanup failed"));
         assert_eq!(result.to_version, plan.to_version);
         assert_eq!(std::fs::read(&plan.server_exe).unwrap(), b"new");
-        assert_eq!(std::fs::read(plan.backup_dir.join("ref-server.exe")).unwrap(), b"old");
+        assert_eq!(
+            std::fs::read(plan.backup_dir.join("ref-server.exe")).unwrap(),
+            b"old"
+        );
         assert!(path.exists());
         drop(lock);
         std::fs::write(plan.backup_dir.join(".ref-setup"), b"keep").unwrap();
@@ -1233,8 +1264,14 @@ mod tests {
         assert!(run_apply_update(&path).is_err());
         assert!(cleanup_plan_dirs(&plan, &path).is_err());
         assert!(path.is_file());
-        assert_eq!(std::fs::read(plan.backup_dir.join("sentinel")).unwrap(), b"keep");
-        assert_eq!(std::fs::read(plan.staging_root.join("ref-server.exe")).unwrap(), b"new");
+        assert_eq!(
+            std::fs::read(plan.backup_dir.join("sentinel")).unwrap(),
+            b"keep"
+        );
+        assert_eq!(
+            std::fs::read(plan.staging_root.join("ref-server.exe")).unwrap(),
+            b"new"
+        );
         assert_eq!(std::fs::read(&plan.server_exe).unwrap(), b"old");
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -1318,7 +1355,9 @@ mod tests {
     #[cfg(all(windows, ref_setup_fixture))]
     #[test]
     fn startup_cleanup_is_a_gate() {
-        let app = Path::new(env!("REF_SETUP_FIXTURE_ROOT")).join("handoff").join("ref");
+        let app = Path::new(env!("REF_SETUP_FIXTURE_ROOT"))
+            .join("handoff")
+            .join("ref");
         let owner = super::super::fixture_owner(&app);
         // This test binary is not the installed server. Never fall back to portable cleanup.
         assert!(cleanup_stale_artifacts(Some(&owner)).is_err());
@@ -1335,11 +1374,19 @@ mod tests {
     #[test]
     fn portable_nested_install_is_untouched() {
         #[cfg(ref_setup_fixture)]
-        let root = Path::new(env!("REF_SETUP_FIXTURE_ROOT")).join("handoff").join("portable-cases");
+        let root = Path::new(env!("REF_SETUP_FIXTURE_ROOT"))
+            .join("handoff")
+            .join("portable-cases");
         #[cfg(not(ref_setup_fixture))]
         let root = temp_dir("nested");
-        for (index, parent) in ["docs", STAGING_DIR_NAME, ".ref-update-staging/extracted", BACKUP_DIR_NAME]
-            .into_iter().enumerate()
+        for (index, parent) in [
+            "docs",
+            STAGING_DIR_NAME,
+            ".ref-update-staging/extracted",
+            BACKUP_DIR_NAME,
+        ]
+        .into_iter()
+        .enumerate()
         {
             let plan = portable_fixture(&root.join(index.to_string()));
             std::fs::create_dir(plan.staging_root.join("docs")).unwrap();
@@ -1350,11 +1397,18 @@ mod tests {
             std::fs::write(&marker, b"keep").unwrap();
             assert!(swap_staged_files(&plan).is_err());
             if parent != "docs" {
-                let area = if parent == BACKUP_DIR_NAME { PortableScratch::Backup } else { PortableScratch::Staging };
+                let area = if parent == BACKUP_DIR_NAME {
+                    PortableScratch::Backup
+                } else {
+                    PortableScratch::Staging
+                };
                 assert!(clear_portable_scratch(&plan.install_dir, area).is_err());
             }
             assert_eq!(std::fs::read(marker).unwrap(), b"keep");
-            assert_eq!(std::fs::read(plan.backup_dir.join("sentinel")).unwrap(), b"keep");
+            assert_eq!(
+                std::fs::read(plan.backup_dir.join("sentinel")).unwrap(),
+                b"keep"
+            );
             assert_eq!(std::fs::read(plan.server_exe).unwrap(), b"old");
         }
         let plan = portable_fixture(&root.join("independent"));
@@ -1381,7 +1435,10 @@ mod tests {
         plan.install_dir = app.clone();
         plan.server_exe = app.join("ref-server.exe");
         plan.backup_dir = app.join(BACKUP_DIR_NAME);
-        plan.staging_root = app.join(STAGING_DIR_NAME).join("extracted").join("ref-all-v2");
+        plan.staging_root = app
+            .join(STAGING_DIR_NAME)
+            .join("extracted")
+            .join("ref-all-v2");
         std::fs::create_dir_all(plan.staging_root.join("docs")).unwrap();
         std::fs::write(plan.staging_root.join("ref-server.exe"), b"new").unwrap();
         std::fs::write(&plan.server_exe, b"old").unwrap();
