@@ -6,40 +6,110 @@ permissions:
   contents: read
 jobs:
   fixtures:
-    if: github.repository == 'GDNDZZK/ref' && github.event.deleted == false
+    if: github.repository == 'GDNDZZK/ref' && github.event_name == 'push' && github.ref_type == 'branch' && github.ref == 'refs/heads/validation/rc12-proto' && github.event.deleted == false
     runs-on: ubuntu-24.04
+    env:
+      SOURCE_SHA: 84dc129f1e203ac4e60cd131e27847074091db45
     steps:
       - uses: actions/checkout@v7
         with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify workflow parent and scope
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "source=$SOURCE_SHA workflow=$GITHUB_SHA run=$GITHUB_RUN_ID attempt=$GITHUB_RUN_ATTEMPT"
+          test "$(git rev-list -1 --parents HEAD)" = "$GITHUB_SHA $SOURCE_SHA"
+          test "$(git diff --name-status --no-renames HEAD^ HEAD)" = $'M\t.github/workflows/ci.yml'
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.SOURCE_SHA }}
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - name: Generate and verify protocol fixtures
         shell: bash
         run: |
           set -euo pipefail
-          REF_UPDATE_FIXTURES=1 cargo test --locked -p ref-proto --lib -- fixtures_are_up_to_date typescript_bindings_are_up_to_date --test-threads=1
-          env -u REF_UPDATE_FIXTURES cargo test --locked -p ref-proto
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          git status --porcelain=v1 -uall > "$RUNNER_TEMP/source-status"
+          test ! -s "$RUNNER_TEMP/source-status"
+          rustc -Vv
+          cargo -V
+          REF_UPDATE_FIXTURES=1 cargo test --locked -p ref-proto --lib -- fixtures_are_up_to_date typescript_bindings_are_up_to_date --test-threads=1 | tee "$RUNNER_TEMP/update.log"
+          env -u REF_UPDATE_FIXTURES cargo test --locked -p ref-proto | tee "$RUNNER_TEMP/verify.log"
+          for log in "$RUNNER_TEMP/update.log" "$RUNNER_TEMP/verify.log"; do
+            grep -Fxq 'test tests::bindings::typescript_bindings_are_up_to_date ... ok' "$log"
+            grep -Fxq 'test tests::fixtures::fixtures_are_up_to_date ... ok' "$log"
+          done
+          grep -Fq 'test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 28 filtered out;' "$RUNNER_TEMP/update.log"
+          grep -Fq 'test result: ok. 30 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;' "$RUNNER_TEMP/verify.log"
           git add -A -- crates/proto/fixtures web/src/proto/generated
           git diff --exit-code
           git diff --cached --check
           python3 -I - <<'PY'
           import re, subprocess
           from pathlib import Path
-          files = subprocess.check_output(['git', 'diff', '--cached', '--name-only', '-z']).decode().split('\0')[:-1]
-          for f in files:
+
+          def git(*args):
+              return subprocess.check_output(['git', *args])
+
+          def diff(flag):
+              return git('diff', '--cached', '--no-renames', flag, '-z', '--').decode().split('\0')[:-1]
+
+          if git('ls-files', '--others', '--exclude-standard', '-z'):
+              raise SystemExit('Untracked files')
+
+          expected = {}
+          def expect(status, directory, suffix, names):
+              for name in names.split():
+                  expected[f'{directory}/{name}.{suffix}'] = status
+
+          request = 'crates/proto/fixtures/request'
+          frame = 'crates/proto/fixtures/server_frame'
+          generated = 'web/src/proto/generated'
+          expect('A', request, 'json', 'preview_config_reset')
+          expect('M', request, 'json', 'hello save_config_file set_config_subscription')
+          expect('A', frame, 'json', 'response_preview_config_reset')
+          expect('M', frame, 'json', '''
+              response_hello response_get_config_files response_save_config_file
+              response_create_config_file response_select_config_file response_delete_config_file
+              response_set_config_subscription response_refresh_config_subscription''')
+          expect('A', generated, 'ts', 'ChangeKind ConfigChange ConfigResetPreview EditStatus ResetTarget SubscriptionEdits')
+          expect('M', generated, 'ts', 'ClientFrame Request ConfigFilesInfo index')
+
+          entries = diff('--name-status')
+          if dict(zip(entries[1::2], entries[::2], strict=True)) != expected:
+              raise SystemExit('Unexpected protocol fixture paths or statuses')
+          raw = diff('--raw')
+          modes = {'A': [':000000', '100644'], 'M': [':100644', '100644']}
+          for meta, f in zip(raw[::2], raw[1::2], strict=True):
+              if meta.split()[:2] != modes[expected[f]]:
+                  raise SystemExit('Unexpected mode')
+          for row in diff('--numstat'):
+              added, removed, f = row.split('\t', 2)
+              if not added.isdecimal() or not removed.isdecimal():
+                  raise SystemExit('Binary change')
               if not re.fullmatch(r'(crates/proto/fixtures/(request|server_frame)/[a-z0-9_]+\.json|web/src/proto/generated/[A-Za-z0-9_]+\.ts)', f):
                   raise SystemExit('Unexpected path')
               if not Path(f).is_file() or Path(f).is_symlink():
                   raise SystemExit('Unexpected type')
-              Path(f).read_text(encoding='utf-8')
+              data = git('show', ':' + f)
+              if data != Path(f).read_bytes() or b'\0' in data or b'\r' in data or not data.endswith(b'\n'):
+                  raise SystemExit('Unexpected staged content or line endings')
+              data.decode('utf-8')
           PY
+          git diff --cached --name-status --no-renames
           git diff --cached --stat
-          git diff --cached --full-index --no-ext-diff --no-textconv --no-renames -- crates/proto/fixtures web/src/proto/generated > "$RUNNER_TEMP/proto-generated.patch"
-          test -s "$RUNNER_TEMP/proto-generated.patch"
-          sha256sum "$RUNNER_TEMP/proto-generated.patch"
+          git diff --cached --full-index --no-ext-diff --no-textconv --no-renames -- > "$RUNNER_TEMP/proto-generated.patch"
+          cd "$RUNNER_TEMP"
+          test -s proto-generated.patch
+          sha256sum proto-generated.patch | tee proto-generated.sha256
+          sha256sum --check proto-generated.sha256
       - uses: actions/upload-artifact@v7
         with:
-          name: proto-${{ github.sha }}-${{ github.run_attempt }}
+          name: proto-${{ env.SOURCE_SHA }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/proto-generated.patch
           if-no-files-found: error
           retention-days: 1
