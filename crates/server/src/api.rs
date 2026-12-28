@@ -94,6 +94,7 @@ const FILES_CACHE_MAX_DIRS: usize = 32;
 
 fn live(hub: &Arc<Hub>, id: &str) -> Result<Arc<Session>, String> {
     hub.session(id)
+        .filter(|s| !s.lock().closed)
         .ok_or_else(|| format!("Session {id} is not live (attach to it first)."))
 }
 
@@ -124,6 +125,31 @@ pub async fn handle(hub: &Arc<Hub>, conn: &Arc<Conn>, req: Request) -> Reply {
             "This connection is read-only (observer mode).",
         ));
     }
+    // Stash owns its edit. Shell, SetPinned, Close and Delete pass theirs on below.
+    // Export can load and install a writable window, including unfinished-tool cleanup.
+    let _edit = match &req {
+        Request::CreateSession { .. }
+        | Request::Attach { .. }
+        | Request::Prompt { .. }
+        | Request::RemoveQueued { .. }
+        | Request::SetCwd { .. }
+        | Request::Compact { .. }
+        | Request::Undo { .. }
+        | Request::AnswerRestore { .. }
+        | Request::SetModel { .. }
+        | Request::SetAgent { .. }
+        | Request::SetVariant { .. }
+        | Request::Rename { .. }
+        | Request::SetTitle { .. }
+        | Request::SetGoal { .. }
+        | Request::PeerCommand { .. }
+        | Request::PermissionReply { .. }
+        | Request::QuestionReply { .. }
+        | Request::RetryNow { .. }
+        | Request::RunToolNow { .. }
+        | Request::Export { .. } => Some(hub.update.session_edit()?),
+        _ => None,
+    };
     match req {
         Request::Hello { .. } => Err("Hello was already received.".into()),
         Request::Ping => Ok(json!({})),
@@ -375,9 +401,13 @@ pub async fn handle(hub: &Arc<Hub>, conn: &Arc<Conn>, req: Request) -> Reply {
             session_id,
             command,
         } => {
+            let edit = hub.update.session_edit()?;
             let s = live(hub, &session_id)?;
             let (hub2, s2) = (hub.clone(), s.clone());
-            tokio::spawn(async move { run_shell(hub2, s2, command).await });
+            tokio::spawn(async move {
+                let _edit = edit;
+                run_shell(hub2, s2, command).await;
+            });
             Ok(json!({}))
         }
         Request::Abort { session_id } => {
@@ -500,10 +530,14 @@ pub async fn handle(hub: &Arc<Hub>, conn: &Arc<Conn>, req: Request) -> Reply {
             Ok(json!({ "session": info }))
         }
         Request::SetPinned { session_id, pinned } => {
+            let edit = hub.update.session_edit()?;
             let pinned_at = pinned.then(ref_proto::now_ms);
             if let Some(s) = hub.session(&session_id) {
                 let info = {
                     let mut st = s.lock();
+                    if !same_live(hub, &s, &st) {
+                        return Err("Session is no longer available.".into());
+                    }
                     st.info.pinned_at = pinned_at;
                     hub.emit_info(&st);
                     st.info.clone()
@@ -514,7 +548,10 @@ pub async fn handle(hub: &Arc<Hub>, conn: &Arc<Conn>, req: Request) -> Reply {
                 let store = hub.store.clone();
                 let sid = session_id.clone();
                 let live_ids: Vec<String> = hub.infos().into_iter().map(|i| i.id).collect();
+                let edit = Arc::new(edit);
+                let worker = edit.clone();
                 let (info, total) = tokio::task::spawn_blocking(move || {
+                    let _edit = worker;
                     let info = store.set_pinned(&sid, pinned_at)?;
                     let total = store.total_history_sessions(&live_ids);
                     Ok::<_, String>((info, total))
@@ -557,25 +594,39 @@ pub async fn handle(hub: &Arc<Hub>, conn: &Arc<Conn>, req: Request) -> Reply {
             message_id,
         } => undo(hub, session_id, message_id).await,
         Request::Close { session_id } => {
+            let edit = hub.update.session_edit()?;
             let s = live(hub, &session_id)?;
-            crate::ops::close_session(hub, &s).await;
+            crate::ops::close_in_edit(hub, &s, &edit).await?;
             Ok(json!({}))
         }
         Request::Delete { session_id } => {
+            let edit = hub.update.session_edit()?;
+            let deleting = hub.begin_delete(&session_id)?;
+            let store = hub.store.clone();
+            let sid = session_id.clone();
+            const REFUSED: &str = "Session deletion could not be confirmed.";
+            tokio::task::spawn_blocking(move || store.check_delete(&sid))
+                .await
+                .map_err(|_| REFUSED)?
+                .map_err(|_| REFUSED)?;
             if let Some(s) = hub.session(&session_id) {
-                crate::ops::close_session(hub, &s).await;
+                crate::ops::close_in_edit(hub, &s, &edit).await?;
             }
             let _guard = hub.stash_lock.lock().await;
             let store = hub.store.clone();
             let sid = session_id.clone();
             let live_ids: Vec<String> = hub.infos().into_iter().map(|i| i.id).collect();
+            let leases = Arc::new((edit, deleting));
+            let worker = leases.clone();
             let (groups_changed, total) = tokio::task::spawn_blocking(move || {
+                let _leases = worker;
                 let groups_changed = store.delete_session(&sid)?;
                 let total = store.total_history_sessions(&live_ids);
                 Ok::<_, String>((groups_changed, total))
             })
             .await
-            .map_err(|e| e.to_string())??;
+            .map_err(|_| REFUSED)?
+            .map_err(|_| REFUSED)?;
             hub.broadcast_history_changed(Some(HistoryChange::Deleted { session_id }), total);
             if groups_changed {
                 let groups = crate::stash::list_groups_hydrated(hub).await?;
@@ -1851,6 +1902,9 @@ async fn set_cwd(hub: &Arc<Hub>, s: &Arc<Session>, path: &str) -> Result<(), Api
     let cfg = crate::ops::load_config(hub, &new).await?;
     let has_prior_context = {
         let mut st = s.lock();
+        if !same_live(hub, s, &st) {
+            return Err("Session is no longer available.".into());
+        }
         if st.run.is_some() {
             return Err(BUSY_CWD.into());
         }
@@ -2248,6 +2302,9 @@ async fn config_info(hub: &Arc<Hub>, cwd: &str) -> Result<ServerConfigInfo, Stri
 async fn run_shell(hub: Arc<Hub>, s: Arc<Session>, command: String) {
     let (cwd, proxy) = {
         let st = s.lock();
+        if !same_live(&hub, &s, &st) {
+            return;
+        }
         (st.info.cwd.clone(), st.cfg.proxy.clone())
     };
     let ctx = ref_tools::ToolCtx {

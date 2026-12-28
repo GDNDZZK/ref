@@ -271,12 +271,20 @@ fn ok_with_meta(text: String, meta: Value) -> ToolOutput {
 pub async fn run(hub: &Arc<Hub>, s: &Arc<Session>, name: &str, input: &Value) -> ToolOutput {
     let r = match name {
         LIST_SESSIONS => list_sessions(hub, s, input).await,
-        SEND_MESSAGE => send_message(hub, s, input),
         MESSAGE_STATUS => message_status(hub, input),
         READ_SESSION => read_session(hub, s, input).await,
-        CREATE_SESSION => create_session(hub, s, input).await,
-        RESUME_SESSION => resume_session(hub, s, input).await,
-        CLOSE_SESSION => close_session(hub, s, input).await,
+        SEND_MESSAGE | CREATE_SESSION | RESUME_SESSION | CLOSE_SESSION => {
+            let edit = match hub.update.session_edit() {
+                Ok(edit) => edit,
+                Err(e) => return ToolOutput::err(e),
+            };
+            match name {
+                SEND_MESSAGE => send_message(hub, s, input),
+                CREATE_SESSION => create_session(hub, s, input).await,
+                RESUME_SESSION => resume_session(hub, s, input).await,
+                _ => close_session(hub, s, input, &edit).await,
+            }
+        }
         _ => Err(format!("Unknown tool: {name}")),
     };
     match r {
@@ -1098,6 +1106,7 @@ async fn close_session(
     hub: &Arc<Hub>,
     s: &Arc<Session>,
     input: &Value,
+    edit: &crate::update::SessionEdit,
 ) -> Result<ToolOutput, String> {
     let q = str_arg(input, "session")?;
     let target = resolve(hub, q, Some(&s.id))?;
@@ -1110,7 +1119,7 @@ async fn close_session(
             "Cannot close \"{name}\": it is a foreground session (a user is attached)."
         ));
     }
-    crate::ops::close_session(hub, &target).await;
+    crate::ops::close_in_edit(hub, &target, edit).await?;
     Ok(ok_with_meta(
         format!(
             "Closed session \"{name}\" ({}). It remains in history.",
