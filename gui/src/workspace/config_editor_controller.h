@@ -35,6 +35,13 @@ class ConfigEditorController : public QObject
 	Q_PROPERTY(bool selectedFileExternal READ isSelectedFileExternal NOTIFY filesChanged)
 	Q_PROPERTY(bool selectedFileSubscribed READ isSelectedFileSubscribed NOTIFY filesChanged)
 	Q_PROPERTY(QVariantMap selectedSubscription READ selectedSubscription NOTIFY filesChanged)
+	Q_PROPERTY(QVariantList subscriptionChanges READ subscriptionChanges NOTIFY draftEditsChanged)
+	Q_PROPERTY(QString editStatus READ editStatus NOTIFY draftEditsChanged)
+	Q_PROPERTY(quint64 draftSerial READ draftSerial NOTIFY draftEditsChanged)
+	Q_PROPERTY(bool canUndoReset READ canUndoReset NOTIFY draftEditsChanged)
+	Q_PROPERTY(bool canRedoReset READ canRedoReset NOTIFY draftEditsChanged)
+	Q_PROPERTY(bool canEdit READ canEdit NOTIFY draftEditsChanged)
+	Q_PROPERTY(bool writable READ writable NOTIFY draftEditsChanged)
 	Q_PROPERTY(bool hasJsoncOverride READ hasJsoncOverride NOTIFY filesChanged)
 	Q_PROPERTY(QString envConfigOverride READ envConfigOverride NOTIFY filesChanged)
 	Q_PROPERTY(QStringList projectOverrides READ projectOverrides NOTIFY filesChanged)
@@ -73,6 +80,20 @@ public:
 	const QString& parseError() const { return m_parseError; }
 	bool isDirty() const { return m_dirty; }
 	int revision() const { return m_revision; }
+
+	QVariantList subscriptionChanges() const;
+	QString editStatus() const;
+	quint64 draftSerial() const { return m_draftSerial; }
+	bool canUndoReset() const { return !m_undo.isEmpty(); }
+	bool canRedoReset() const { return !m_redo.isEmpty(); }
+	bool writable() const;
+	bool canEdit() const;
+	Q_INVOKABLE QVariantMap resetGroup(const QStringList& path) const;
+	Q_INVOKABLE QVariantMap resetTarget(const QVariantList& paths) const;
+	Q_INVOKABLE void resetOverrides(const QVariantMap& target, bool all);
+	Q_INVOKABLE void setDraftSelection(int start, int end);
+	Q_INVOKABLE void undoReset(bool redo);
+	Q_INVOKABLE void clearResetHistory();
 
 	const ConfigJsonPatcher& patcher() const { return m_patcher; }
 
@@ -118,6 +139,7 @@ public:
 	Q_INVOKABLE bool setMode(const QString& targetMode);
 	// Updates the raw JSONC text in `"json"` mode and validates syntax live.
 	Q_INVOKABLE void setRawText(const QString& newText);
+	Q_INVOKABLE bool safeVisualValue(const QString& raw) const;
 
 	// Lossless ConfigJsonPatcher operations for Visual mode.
 	Q_INVOKABLE QVariant valueAt(const QStringList& path) const;
@@ -158,9 +180,35 @@ signals:
 	void parseErrorChanged();
 	void dirtyChanged();
 	void saved();
+	void saveFailed();
+	void draftEditsChanged();
+	void overrideResetRequested(const QVariantMap& target);
+	void draftReplaced(int start, int end);
 	void toastRequested(const QString& level, const QString& text);
 
 private:
+	// A preview is a new comparison point for local markers, never a new disk baseline.
+	struct DraftState
+	{
+		QString rawText;
+		QStringList releaseIds;
+		OrderedJsonObject anchor;
+		QList<proto::ConfigChange> changes;
+		QString mode;
+		int start = 0;
+		int end = 0;
+	};
+	struct ResetStep { DraftState before; DraftState after; };
+	DraftState draft() const;
+	void restoreDraft(const DraftState& state, const OrderedJsonObject& root);
+	void restoreSavedEdits();
+	void updateChanges(bool branch = true);
+	bool visualRoundTripSafe(QStringView raw) const;
+	std::optional<QString> expectedRevision() const;
+	QString editError(const QString& code) const;
+	QCoro::Task<> previewResetTask(QString file, QString expected, DraftState draft, proto::ResetTarget target);
+	bool applyResetDraft(const proto::ConfigResetPreview& preview);
+
 	std::optional<QString> optionalCwd() const;
 	void applyServerInfo(const proto::ConfigFilesInfo& info, bool resetModeOnValid);
 	void afterPatcherMutated();
@@ -190,6 +238,16 @@ private:
 	OrderedJsonObject m_baselineRoot;
 	QString m_baselineRawText;
 	bool m_hasValidBaseline = true;
+	std::optional<proto::SubscriptionEdits> m_edits;
+	QStringList m_releaseIds;
+	OrderedJsonObject m_anchor;
+	QList<proto::ConfigChange> m_anchorChanges;
+	QList<proto::ConfigChange> m_changes;
+	QList<ResetStep> m_undo;
+	QList<ResetStep> m_redo;
+	int m_selectionStart = 0;
+	int m_selectionEnd = 0;
+	quint64 m_draftSerial = 0;
 
 	bool m_loading = false;
 	bool m_saving = false;

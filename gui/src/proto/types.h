@@ -18,7 +18,7 @@ namespace refgui::proto
 {
 
 // Sent in Hello; the backend answers with its own version.
-constexpr int ProtocolVersion = 7;
+constexpr int ProtocolVersion = 8;
 
 // Written by ref-server to `<state dir>/instances/<pid>.json`.
 struct InstanceInfo
@@ -490,6 +490,37 @@ struct ConfigFileEntry
 	std::optional<ConfigSubscription> subscription{};
 };
 
+struct ConfigChange
+{
+	std::optional<QString> id{};
+	QStringList path;
+	QString kind;
+	bool blocked = false;
+};
+
+struct SubscriptionEdits
+{
+	QString revision;
+	QString status;
+	QList<ConfigChange> changes;
+};
+
+struct ResetTarget
+{
+	bool all = false;
+	QStringList ids{};
+	QList<QStringList> draftPaths{};
+};
+
+struct ConfigResetPreview
+{
+	QString file;
+	QString revision;
+	QString rawText;
+	QStringList releaseIds;
+	QList<ConfigChange> changes;
+};
+
 struct ConfigFilesInfo
 {
 	QString configDir;
@@ -503,6 +534,7 @@ struct ConfigFilesInfo
 	std::optional<QString> envConfigOverride{};
 	QStringList projectOverrides{};
 	QStringList warnings{};
+	std::optional<SubscriptionEdits> subscriptionEdits{};
 };
 
 struct ReloadConfigResult

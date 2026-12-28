@@ -459,7 +459,31 @@ QJsonObject getConfigFiles(const std::optional<QString>& file, const std::option
 	return json;
 }
 
-QJsonObject saveConfigFile(const QString& file, const QString& content, const std::optional<QString>& cwd)
+QJsonObject previewConfigReset(const QString& file, const QString& expectedRevision, const QString& content,
+                               const QStringList& releaseIds, const ResetTarget& target)
+{
+	QJsonObject json = op(u"preview_config_reset"_s);
+	json.insert(u"file"_s, file);
+	json.insert(u"expected_revision"_s, expectedRevision);
+	json.insert(u"content"_s, content);
+	json.insert(u"release_ids"_s, QJsonArray::fromStringList(releaseIds));
+	QJsonObject selection{{u"kind"_s, target.all ? u"all"_s : u"items"_s}};
+	if(!target.all)
+	{
+		QJsonArray paths;
+		for(const auto& path : target.draftPaths)
+		{
+			paths.append(QJsonArray::fromStringList(path));
+		}
+		selection.insert(u"ids"_s, QJsonArray::fromStringList(target.ids));
+		selection.insert(u"draft_paths"_s, paths);
+	}
+	json.insert(u"target"_s, selection);
+	return json;
+}
+
+QJsonObject saveConfigFile(const QString& file, const QString& content, const std::optional<QString>& cwd,
+    const std::optional<QString>& expectedRevision, const QStringList& releaseIds)
 {
 	QJsonObject json = op(u"save_config_file"_s);
 	json.insert(u"file"_s, file);
@@ -467,6 +491,14 @@ QJsonObject saveConfigFile(const QString& file, const QString& content, const st
 	if(cwd)
 	{
 		json.insert(u"cwd"_s, *cwd);
+	}
+	if(expectedRevision)
+	{
+		json.insert(u"expected_revision"_s, *expectedRevision);
+	}
+	if(!releaseIds.isEmpty())
+	{
+		json.insert(u"release_ids"_s, QJsonArray::fromStringList(releaseIds));
 	}
 	return json;
 }
@@ -514,7 +546,8 @@ QJsonObject selectConfigFile(const QString& file, const std::optional<QString>& 
 	return json;
 }
 
-QJsonObject deleteConfigFile(const QString& file, const std::optional<QString>& cwd)
+QJsonObject deleteConfigFile(const QString& file, const std::optional<QString>& cwd,
+    const std::optional<QString>& expectedRevision)
 {
 	QJsonObject json = op(u"delete_config_file"_s);
 	json.insert(u"file"_s, file);
@@ -522,12 +555,17 @@ QJsonObject deleteConfigFile(const QString& file, const std::optional<QString>& 
 	{
 		json.insert(u"cwd"_s, *cwd);
 	}
+	if(expectedRevision)
+	{
+		json.insert(u"expected_revision"_s, *expectedRevision);
+	}
 	return json;
 }
 
 QJsonObject setConfigSubscription(const QString& file,
                                   const std::optional<ConfigSubscriptionInput>& subscription,
-                                  const std::optional<QString>& cwd)
+                                  const std::optional<QString>& cwd,
+    const std::optional<QString>& expectedRevision)
 {
 	QJsonObject json = op(u"set_config_subscription"_s);
 	json.insert(u"file"_s, file);
@@ -538,6 +576,10 @@ QJsonObject setConfigSubscription(const QString& file,
 	if(cwd)
 	{
 		json.insert(u"cwd"_s, *cwd);
+	}
+	if(expectedRevision)
+	{
+		json.insert(u"expected_revision"_s, *expectedRevision);
 	}
 	return json;
 }

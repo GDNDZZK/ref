@@ -449,6 +449,8 @@ Column {
 			Rectangle { width: parent.width; height: 1; color: Theme.border }
 
 			FormRow {
+				subscriptionEditor: section.editor
+				subscriptionPaths: [["mcp", serverCard.serverName]]
 				label: qsTr("Server name")
 				description: qsTr("Prefix used for exposed MCP tools (<server>_<tool>).")
 				showDivider: true
@@ -479,6 +481,8 @@ Column {
 			}
 
 			FormRow {
+				subscriptionEditor: section.editor
+				subscriptionPaths: [["mcp", serverCard.serverName, "type"]]
 				label: qsTr("Transport")
 				badge: "type"
 				showDivider: true
@@ -495,6 +499,8 @@ Column {
 			}
 
 			FormRow {
+				subscriptionEditor: section.editor
+				subscriptionPaths: [["mcp", serverCard.serverName, "enabled"]]
 				label: qsTr("Enabled")
 				badge: "enabled"
 				controlWidth: 0
@@ -513,6 +519,8 @@ Column {
 			}
 
 			FormRow {
+				subscriptionEditor: section.editor
+				subscriptionPaths: [["mcp", serverCard.serverName, "timeout"]]
 				label: qsTr("Startup timeout")
 				badge: "timeout"
 				description: qsTr("Milliseconds allowed for starting and listing tools (default 30000).")
@@ -555,6 +563,8 @@ Column {
 					readonly property var values: section.editor.revision >= 0 ? serverCard.readCommandArray() : []
 
 					FormRow {
+						subscriptionEditor: section.editor
+						subscriptionPaths: [["mcp", serverCard.serverName, "command"]]
 						label: qsTr("Paste full command")
 						description: qsTr("Paste a complete command line and split it into executable and arguments.")
 						stacked: true
@@ -586,6 +596,8 @@ Column {
 					}
 
 					FormRow {
+						subscriptionEditor: section.editor
+						subscriptionPaths: [["mcp", serverCard.serverName, "command"]]
 						label: qsTr("Command")
 						badge: "command[0]"
 						description: qsTr("Executable or binary name without arguments.")
@@ -660,6 +672,8 @@ Column {
 					}
 
 					FormRow {
+						subscriptionEditor: section.editor
+						subscriptionPaths: [["mcp", serverCard.serverName, "command"]]
 						label: qsTr("Arguments")
 						badge: "args"
 						description: qsTr("Command-line arguments passed after the executable, one per item.")
@@ -683,6 +697,8 @@ Column {
 				}
 
 				FormRow {
+					subscriptionEditor: section.editor
+					subscriptionPaths: [["mcp", serverCard.serverName, "cwd"]]
 					label: qsTr("Working directory")
 					badge: "cwd"
 					showDivider: true
@@ -717,6 +733,8 @@ Column {
 				}
 
 				FormRow {
+					subscriptionEditor: section.editor
+					subscriptionPaths: [["mcp", serverCard.serverName, "environment"], ["mcp", serverCard.serverName, "env"]]
 					label: qsTr("Environment variables")
 					badge: "environment"
 					description: qsTr("Passed to the local MCP process. Supports {env:VAR} and {file:…}.")
@@ -752,6 +770,8 @@ Column {
 				spacing: 4
 
 				FormRow {
+					subscriptionEditor: section.editor
+					subscriptionPaths: [["mcp", serverCard.serverName, "url"]]
 					label: qsTr("Endpoint URL")
 					badge: "url"
 					showDivider: true
@@ -771,6 +791,8 @@ Column {
 				}
 
 				FormRow {
+					subscriptionEditor: section.editor
+					subscriptionPaths: [["mcp", serverCard.serverName, "headers"]]
 					label: qsTr("HTTP headers")
 					badge: "headers"
 					description: qsTr("Extra headers sent with Streamable HTTP requests. Supports {env:VAR}.")

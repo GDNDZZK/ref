@@ -8,6 +8,7 @@ qt_add_library(refgui_workspace STATIC
 	config_json_patcher.h
 	config_editor_controller.cpp
 	config_editor_controller.h
+	config_editor_resets.cpp
 	connection.cpp
 	connection.h
 	session_directory.cpp

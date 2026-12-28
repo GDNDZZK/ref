@@ -1,5 +1,6 @@
 # The ref wire protocol as C++ types, parsed from JSON.
 qt_add_library(refgui_proto STATIC
+	config_jsonc.h
 	json_reader.cpp
 	json_reader.h
 	notify_kind.cpp

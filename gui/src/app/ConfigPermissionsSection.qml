@@ -133,6 +133,8 @@ Column {
 	}
 
 	FormRow {
+		subscriptionEditor: section.editor
+		subscriptionPaths: [["permission"]]
 		label: qsTr("Global permission policy")
 		badge: "permission"
 		stacked: true
@@ -172,6 +174,8 @@ Column {
 	}
 
 	FormRow {
+		subscriptionEditor: section.editor
+		subscriptionPaths: [["tools"], ["delay"]]
 		label: qsTr("Delay mode")
 		badge: "delay"
 		stacked: true
@@ -199,6 +203,8 @@ Column {
 			}
 
 			FormRow {
+				subscriptionEditor: section.editor
+				subscriptionPaths: [["delay"]]
 				visible: section.delayMode === "number"
 				label: qsTr("Countdown for every tool")
 				description: qsTr("Seconds to wait before executing any tool call.")
@@ -259,6 +265,7 @@ Column {
 			objectName: "legacyToolsEditor"
 			width: parent.width
 			valueMode: "json"
+			subscriptionEditor: section.editor
 			keyPlaceholder: qsTr("Tool name")
 			valuePlaceholder: "false"
 			onEntriesModified: nextEntries => section.mutate(() => {

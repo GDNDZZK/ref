@@ -42,6 +42,20 @@ public:
 	bool m_backupExternal = false;
 	std::optional<QJsonObject> m_activeSubscription;
 	std::optional<QJsonObject> m_backupSubscription;
+	QJsonArray m_changes;
+	QString m_preview;
+	bool m_rejectSave = false;
+	bool m_hideEdits = false;
+	bool m_holdPreview = false;
+	std::optional<QJsonObject> m_heldPreview;
+	void releasePreview()
+	{
+		m_holdPreview = false;
+		if(const auto held = std::exchange(m_heldPreview, std::nullopt))
+		{
+			answer(*held);
+		}
+	}
 	int m_refreshCalls = 0;
 	QString m_lastRefreshedFile;
 	QStringList m_warnings;
@@ -128,6 +142,10 @@ private:
 			{u"project_overrides"_s, QJsonArray{u"/work/.ref/ref.json"_s}},
 			{u"warnings"_s, QJsonArray::fromStringList(m_warnings)},
 		};
+		if(!m_hideEdits && (selected == u"ref.json"_s ? m_activeSubscription.has_value() : m_backupSubscription.has_value()))
+		{
+			res.insert(u"subscription_edits"_s, QJsonObject{{u"revision"_s, u"rev"_s}, {u"status"_s, u"ready"_s}, {u"changes"_s, m_changes}});
+		}
 		if(!parseErr.isEmpty())
 		{
 			res.insert(u"parse_error"_s, parseErr);
@@ -175,20 +193,35 @@ private:
 			}
 			m_fake.respond(request, buildFilesResponse(file));
 		}
+		else if(op == u"preview_config_reset"_s)
+		{
+			if(m_holdPreview)
+			{
+				m_heldPreview = request;
+				return;
+			}
+			m_fake.respond(request, {{u"file"_s, request.value(u"file"_s)}, {u"revision"_s, u"rev"_s},
+			                         {u"raw_text"_s, m_preview}, {u"release_ids"_s, QJsonArray{u"saved"_s}},
+			                         {u"changes"_s, QJsonArray{}}});
+		}
 		else if(op == u"save_config_file"_s)
 		{
+			if(m_rejectSave)
+			{
+				m_fake.fail(request, u"do-not-echo"_s, u"config_stale"_s);
+				return;
+			}
+			m_changes = {};
 			const QString file = request.value(u"file"_s).toString();
 			const QString content = request.value(u"content"_s).toString();
 			if(file == u"ref.json"_s)
 			{
 				m_activeRaw = content;
 				m_activeExists = true;
-				m_activeSubscription.reset();
 			}
 			else
 			{
 				m_backupRaw = content;
-				m_backupSubscription.reset();
 			}
 			m_fake.respond(request, buildFilesResponse(file));
 		}
@@ -787,7 +820,154 @@ private slots:
 		QCoreApplication::processEvents();
 	}
 
-	void subscriptionLifecycleAutoDetachRefreshAndExternalFlag()
+	void configOverridesResetLatest()
+	{
+		EditorFixture f;
+		QTRY_VERIFY(f.connection.isConnected());
+		f.stub.m_activeSubscription = QJsonObject{{u"url"_s, u"https://example.org"_s}};
+		f.stub.m_changes = QJsonArray{QJsonObject{{u"id"_s, u"saved"_s}, {u"path"_s, QJsonArray{u"a.b"_s}},
+		                                          {u"kind"_s, u"set"_s}, {u"blocked"_s, false}}};
+		f.stub.m_activeRaw = f.stub.m_preview = u"{\"a.b\":9}"_s;
+		f.editor.open();
+		QTRY_VERIFY(f.editor.isSelectedFileSubscribed());
+		QSignalSpy saved(&f.editor, &workspace::ConfigEditorController::saved);
+		QSignalSpy failed(&f.editor, &workspace::ConfigEditorController::saveFailed);
+		const auto count = f.stub.m_requests.size();
+		f.editor.save();
+		QVERIFY(f.editor.setMode(u"json"_s));
+		f.editor.save();
+		QVERIFY(!f.editor.isBusy());
+		QCOMPARE(f.stub.m_requests.size(), count);
+		const auto target = f.editor.resetTarget({QVariant(QStringList{u"a.b"_s})});
+		f.editor.resetOverrides(target, false);
+		QTRY_VERIFY(f.editor.isDirty());
+		QCOMPARE(f.stub.m_requests.size(), count + 1);
+		QCOMPARE(f.stub.m_requests.last().value(u"op"_s).toString(), u"preview_config_reset"_s);
+		QCOMPARE(f.stub.m_requests.last().value(u"target"_s).toObject().value(u"ids"_s).toArray(), QJsonArray{u"saved"_s});
+		QVERIFY(f.editor.subscriptionChanges().isEmpty());
+		QVERIFY(saved.isEmpty());
+		f.editor.undoReset(false);
+		QVERIFY(!f.editor.isDirty());
+		QCOMPARE(f.editor.subscriptionChanges().size(), 1);
+		f.editor.undoReset(true);
+		QVERIFY(f.editor.isDirty());
+		f.editor.discard();
+		QVERIFY(!f.editor.isDirty());
+		f.stub.m_preview = u"{\"a.b\":10}"_s;
+		f.editor.resetOverrides({}, true);
+		QTRY_VERIFY(f.editor.rawText() == f.stub.m_preview);
+		QVERIFY(f.stub.m_activeRaw != f.stub.m_preview);
+		f.editor.setRawText(u"{\"a.b\":7}"_s);
+		f.stub.m_rejectSave = true;
+		f.editor.save();
+		QTRY_COMPARE(failed.count(), 1);
+		QVERIFY(!f.editor.errorText().contains(u"do-not-echo"_s));
+		QVERIFY(f.editor.isDirty());
+		QVERIFY(saved.isEmpty());
+		f.stub.m_rejectSave = false;
+		f.editor.save();
+		QTRY_COMPARE(saved.count(), 1);
+		QCOMPARE(f.stub.m_requests.last().value(u"expected_revision"_s).toString(), u"rev"_s);
+		QCOMPARE(f.stub.m_requests.last().value(u"release_ids"_s).toArray(), QJsonArray{u"saved"_s});
+		QVERIFY(f.stub.m_activeRaw.contains(u'7'));
+		QVERIFY(!f.editor.isDirty());
+		QVERIFY(f.editor.isSelectedFileSubscribed());
+	}
+
+	void configSubscriptionTargetsAndLatePreview()
+	{
+		EditorFixture f;
+		QTRY_VERIFY(f.connection.isConnected());
+		f.stub.m_activeSubscription = QJsonObject{{u"url"_s, u"https://example.org"_s}};
+		f.stub.m_changes = QJsonArray{QJsonObject{{u"id"_s, u"saved"_s}, {u"path"_s, QJsonArray{}},
+		                                          {u"kind"_s, u"removed"_s}, {u"blocked"_s, true}}};
+		f.stub.m_activeRaw = u"{}"_s;
+		f.editor.open();
+		QTRY_VERIFY(f.editor.isSelectedFileSubscribed());
+		QCOMPARE(f.editor.subscriptionChanges().size(), 1);
+		const auto removed = f.editor.subscriptionChanges().first().toMap();
+		QVERIFY(removed.value(u"path"_s).toStringList().isEmpty());
+		QVERIFY(removed.value(u"blocked"_s).toBool());
+		QVERIFY(f.editor.setMode(u"json"_s));
+		f.editor.setRawText(uR"({"agent":{"a/b":{"spawn":false,"permission":{"*":"ask"}}},"list":[0]})"_s);
+		const QStringList base{u"agent"_s, u"a/b"_s};
+		const auto target = f.editor.resetTarget({QVariant(base + QStringList{u"can_spawn"_s}), QVariant(base + QStringList{u"spawn"_s})});
+		QCOMPARE(target.value(u"draftPaths"_s).toList().size(), 1);
+		QCOMPARE(target.value(u"draftPaths"_s).toList().first().toStringList(), base + QStringList{u"spawn"_s});
+		QCOMPARE(f.editor.subscriptionChanges().size(), 4);
+		QVERIFY(!f.editor.resetTarget({QVariant(base)}).value(u"available"_s).toBool());
+		QVERIFY(f.editor.resetTarget({QVariant(base)}).value(u"modified"_s).toBool());
+		QVERIFY(f.editor.resetTarget({QVariant(base + QStringList{u"permission"_s})}).value(u"available"_s).toBool());
+		f.stub.m_preview = u"{\"next\":true}"_s;
+		f.stub.m_holdPreview = true;
+		f.editor.resetOverrides(removed.value(u"target"_s).toMap(), false);
+		QTRY_VERIFY(f.stub.m_heldPreview);
+		f.editor.setRawText(u"{\"late\":true}"_s);
+		f.stub.releasePreview();
+		QTRY_VERIFY(!f.editor.isBusy());
+		QVERIFY(f.editor.contains({u"late"_s}));
+		QVERIFY(!f.editor.canUndoReset());
+		QVERIFY(!f.editor.errorText().isEmpty());
+		f.editor.discard();
+		QVERIFY(!f.editor.isDirty());
+		QCOMPARE(f.editor.subscriptionChanges().size(), 1);
+	}
+
+	void configSubscriptionRequiresRevisionAndSafeVisual()
+	{
+		EditorFixture f;
+		QTRY_VERIFY(f.connection.isConnected());
+		f.stub.m_activeRaw = u"\uFEFF{\"n\":9007199254740993}"_s;
+		f.stub.m_activeSubscription = QJsonObject{{u"url"_s, u"https://example.org"_s}};
+		f.stub.m_hideEdits = true;
+		f.editor.open();
+		QTRY_VERIFY(f.editor.isSelectedFileSubscribed());
+		QVERIFY(!f.editor.canEdit());
+		QCOMPARE(f.editor.mode(), u"json"_s);
+		QVERIFY(!f.editor.setMode(u"visual"_s));
+		const auto count = f.stub.m_requests.size();
+		f.editor.resetOverrides({}, true);
+		f.editor.unlinkSubscription(f.editor.selectedFile());
+		f.editor.deleteProfile(f.editor.selectedFile());
+		f.editor.setRawText(u"{}"_s);
+		f.editor.save();
+		QVERIFY(!f.editor.isBusy());
+		QCOMPARE(f.stub.m_requests.size(), count);
+		f.editor.discard();
+		f.stub.m_hideEdits = false;
+		f.editor.open();
+		QTRY_VERIFY(f.editor.canEdit());
+		QVERIFY(!f.editor.safeVisualValue(uR"({"a":1,"\u0061":2})"_s));
+		QVERIFY(!f.editor.safeVisualValue(u"0.1234567890123456789"_s));
+		QVERIFY(f.editor.safeVisualValue(u"1.5"_s));
+		f.editor.setRawText(u"{\"n\":9007199254740995}"_s);
+		f.editor.save();
+		QTRY_VERIFY(!f.editor.isBusy());
+		QVERIFY(f.stub.m_activeRaw == u"{\"n\":9007199254740995}"_s);
+	}
+
+	void configSubscriptionBlocksObserverAndOldServer()
+	{
+		for(bool readonly : {false, true})
+		{
+			FakeBackend fake;
+			fake.onHello = [&](const auto& hello) {
+				fake.respondHello(hello, readonly ? proto::ProtocolVersion : proto::ProtocolVersion - 1, readonly);
+			};
+			workspace::Connection connection{Backend::Source(Backend::Mode::Remote{{fake.url(), u"token"_s}}), u"/work"_s};
+			workspace::BackendConfig config{connection};
+			workspace::ConfigEditorController editor{connection, config};
+			connection.start();
+			QTRY_VERIFY(connection.isConnected());
+			QVERIFY(!editor.writable());
+			editor.open();
+			editor.save();
+			editor.resetOverrides({}, true);
+			QVERIFY(!editor.isBusy());
+		}
+	}
+
+	void subscriptionLifecyclePreservesEditsUntilUnlink()
 	{
 		EditorFixture f;
 		QTRY_VERIFY(f.connection.isConnected());
@@ -830,20 +1010,19 @@ private slots:
 			QVERIFY(req.value(u"op"_s).toString() != u"reload_config"_s);
 		}
 
-		// Saving local edits automatically detaches the subscription.
+		// Saving local edits preserves the subscription.
 		toastSpy.clear();
 		f.editor.setStringAt({u"default_agent"_s}, u"plan"_s);
 		f.editor.save();
 		QTRY_COMPARE(savedSpy.count(), 1);
-		QVERIFY(!f.editor.isSelectedFileSubscribed());
+		QVERIFY(f.editor.isSelectedFileSubscribed());
 		QTRY_COMPARE(toastSpy.count(), 1);
-		QCOMPARE(toastSpy.last().at(1).toString(), u"Saved team.json and detached remote subscription"_s);
+		QCOMPARE(f.stub.m_requests.last().value(u"expected_revision"_s).toString(), u"rev"_s);
 
 		// Re-subscribe and unlink while keeping local file.
 		toastSpy.clear();
 		f.editor.saveSubscription(u"team.json"_s, u"https://example.com/team-v2.json"_s, u"Team v2"_s, false, 60, false);
-		QTRY_VERIFY(f.editor.isSelectedFileSubscribed());
-		QCOMPARE(f.editor.selectedSubscription().value(u"url"_s).toString(), u"https://example.com/team-v2.json"_s);
+		QTRY_COMPARE(f.editor.selectedSubscription().value(u"url"_s).toString(), u"https://example.com/team-v2.json"_s);
 		QCOMPARE(f.editor.selectedSubscription().value(u"autoUpdate"_s).toBool(), false);
 		QTRY_COMPARE(toastSpy.count(), 1);
 		QCOMPARE(toastSpy.last().at(1).toString(), u"Subscription updated"_s);

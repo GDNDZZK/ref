@@ -13,6 +13,7 @@
 #include "app/question_prompt_type.h"
 #include "app/qml_types.h"
 #include "app/system_fonts.h"
+#include "app/text_edit_support.h"
 #include "app/tile_model.h"
 #include "app/tile_stage.h"
 #include "app/tool_info.h"
@@ -413,12 +414,31 @@ private:
 		{
 			m_fake.respond(request, {{u"servers"_s, QJsonArray()}});
 		}
+		else if(op == u"preview_config_reset"_s)
+		{
+			QVERIFY(m_configSubscription);
+			QVERIFY(request.value(u"expected_revision"_s).toString() == u"v1"_s);
+			QVERIFY(request.value(u"release_ids"_s).toArray().isEmpty());
+			const auto target = request.value(u"target"_s).toObject();
+			if(target.value(u"kind"_s).toString() == u"items"_s)
+			{
+				const auto draftPaths = target.value(u"draft_paths"_s).toArray();
+				QCOMPARE(draftPaths.size(), 1);
+				QCOMPARE(draftPaths.first().toArray(), QJsonArray{u"model"_s});
+			}
+			m_fake.respond(request, {{u"file"_s, u"ref.json"_s}, {u"revision"_s, u"v1"_s},
+			                         {u"raw_text"_s, m_configRawText}, {u"release_ids"_s, QJsonArray{}},
+			                         {u"changes"_s, QJsonArray{}}});
+		}
 		else if(op == u"get_config_files"_s || op == u"save_config_file"_s || op == u"create_config_file"_s || op == u"select_config_file"_s || op == u"delete_config_file"_s || op == u"set_config_subscription"_s || op == u"refresh_config_subscription"_s)
 		{
 			if(op == u"save_config_file"_s)
 			{
 				m_configRawText = request.value(u"content"_s).toString();
-				m_configSubscription.reset();
+				if(m_configSubscription)
+				{
+					QVERIFY(request.contains(u"expected_revision"_s));
+				}
 				++m_saveConfigCalls;
 			}
 			else if(op == u"set_config_subscription"_s)
@@ -453,6 +473,10 @@ private:
 				{u"warnings"_s, QJsonArray{}},
 				{u"env_status"_s, QJsonObject{{u"ANTHROPIC_API_KEY"_s, true}}},
 			};
+			if(m_configSubscription)
+			{
+				infoObj.insert(u"subscription_edits"_s, QJsonObject{{u"revision"_s, u"v1"_s}, {u"status"_s, u"ready"_s}, {u"changes"_s, QJsonArray{}}});
+			}
 			if(!parsed)
 			{
 				infoObj.insert(u"parse_error"_s, parsed.error().message);
@@ -1208,7 +1232,10 @@ private slots:
 	void goalInjectionRendersCollapsedAndExpandsAsMarkdownWithoutWarnings();
 	void instructionsBlockRendersDedicatedPillAndExpandsAsMarkdownWithoutWarnings();
 	void sessionToolGoalSectionRendersInCreateAndResumeWithoutWarnings();
-	void configDialogSubscriptionBarDetachWarningAndZeroWarnings();
+	void configDialogSubscriptionBarDraftAndZeroWarnings();
+	void configJsonPreviewKeepsOriginalAndSubscription();
+	void configJsonPreviewPreservesTokens();
+	void configJsonHighlightsVisibleDocumentOnly();
 	void doubleEscapeInterruptsEvenWhenConversationCardHasFocus();
 	void sessionToolGoalFileChipOpensPreviewDialog();
 	void goalFileDialogShowsErrorAndRetries();
@@ -13262,7 +13289,183 @@ void TestMainWindow::sessionToolGoalSectionRendersInCreateAndResumeWithoutWarnin
 	QVERIFY2(warningSpy.isEmpty(), "SessionBody goal section emitted QML warnings");
 }
 
-void TestMainWindow::configDialogSubscriptionBarDetachWarningAndZeroWarnings()
+void TestMainWindow::configJsonPreviewPreservesTokens()
+{
+	TextEditSupport support;
+	const auto raw = uR"({"a":[-0,1.00e+03,9007199254740993,18446744073709551616,{},[]],"a":"//,\"\\\u4e2d",})"_s;
+	const auto expected = uR"({
+  "a": [
+    -0,
+    1.00e+03,
+    9007199254740993,
+    18446744073709551616,
+    {},
+    []
+  ],
+  "a": "//,\"\\\u4e2d",
+})"_s;
+	QCOMPARE(support.indentedConfigPreview(raw + u"\r\n"_s), expected);
+	for(const auto& sample : {u"{}"_s, u"{\n\"a\":1}"_s, u"{/*x*/\"a\":1}"_s, u"{\"a\":true}//x"_s,
+	                          u"{\"a\":}"_s, u"[]"_s, u"{\"a\":1,,}"_s})
+	{
+		QVERIFY(support.indentedConfigPreview(sample).isEmpty());
+	}
+	const auto limit = support.maxHighlightChars();
+	QCOMPARE(limit, 200000);
+	const auto padded = u"{\"x\":\""_s + QString(limit - 13, u'x') + u"\"}"_s;
+	QCOMPARE(support.indentedConfigPreview(padded).size(), limit);
+	QVERIFY(support.indentedConfigPreview(padded.left(padded.size() - 2) + u"x\"}"_s).isEmpty());
+	QVERIFY(support.indentedConfigPreview(u"{\"x\":["_s + u"0,"_s.repeated(40000) + u"0]}"_s).isEmpty());
+	QVERIFY(support.indentedConfigPreview(u"{\"x\":\""_s + QString(2 * 1024 * 1024, u'x') + u"\"}"_s).isEmpty());
+}
+
+void TestMainWindow::configJsonHighlightsVisibleDocumentOnly()
+{
+	MainFixture f;
+	f.stub.setConfigRawText(u"{\"n\":42,\"x\":\"sample\"}\r\n"_s);
+	QQmlEngine engine;
+	QSignalSpy warningSpy(&engine, &QQmlEngine::warnings);
+	engine.addImageProvider(u"icons"_s, new refgui::icons::IconProvider);
+	engine.addImageProvider(u"chatimage"_s, new ChatImageProvider([ws = QPointer<Workspace>(f.workspace.get())](const QString& id) {
+		return ws ? ws->session(id) : nullptr;
+	}));
+	QQmlComponent component(&engine, QUrl(u"qrc:/qt/qml/RefGui/Main.qml"_s));
+	QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+
+	std::unique_ptr<QObject> created(component.create());
+	QVERIFY2(created, qPrintable(component.errorString()));
+	auto* window = qobject_cast<QQuickWindow*>(created.get());
+	QVERIFY(window);
+	QVERIFY(QTest::qWaitForWindowExposed(window));
+
+	const auto findByName = [](QQuickItem* root, const QString& name) {
+		return findItem(root, [&name](QQuickItem* item) { return item->objectName() == name; });
+	};
+
+	f.workspace->commands()->run(u"config"_s);
+	QQuickItem* configDialog = nullptr;
+	QTRY_VERIFY([&] {
+		configDialog = findByName(window->contentItem(), u"configDialog"_s);
+		return configDialog != nullptr && !f.workspace->configEditor()->isLoading();
+	}());
+
+	auto* editor = f.workspace->configEditor();
+	QVERIFY(editor->setMode(u"json"_s));
+	auto* preview = findByName(configDialog, u"configJsonPreview"_s);
+	auto* original = findByName(configDialog, u"configRawJsonEditor"_s);
+	QVERIFY(preview && original);
+	const auto colored = [](QQuickItem* item) {
+		auto* wrapper = item->property("textDocument").value<QQuickTextDocument*>();
+		if(!wrapper || !wrapper->textDocument())
+		{
+			return false;
+		}
+		for(auto block = wrapper->textDocument()->firstBlock(); block.isValid(); block = block.next())
+		{
+			for(const auto& range : block.layout()->formats())
+			{
+				if(range.format.hasProperty(QTextFormat::ForegroundBrush) && range.format.foreground().color().isValid())
+				{
+					return true;
+				}
+			}
+		}
+		return false;
+	};
+	QTRY_VERIFY(colored(preview));
+	QVERIFY(!colored(original));
+	QVERIFY(QMetaObject::invokeMethod(configDialog, "editOriginal"));
+	QTRY_VERIFY(colored(original));
+	QTRY_VERIFY(!colored(preview));
+	QVERIFY(original->setProperty("cursorPosition", 2));
+	f.workspace->settings()->setTheme(refgui::workspace::Settings::Dark);
+	QTRY_VERIFY(colored(original));
+	QCOMPARE(original->property("cursorPosition").toInt(), 2);
+	QVERIFY(!editor->isDirty());
+	QVERIFY(editor->rawText().endsWith(u"\r\n"_s));
+	QTest::keyClick(window, Qt::Key_A);
+	QTRY_VERIFY(editor->isDirty());
+	f.workspace->settings()->setTheme(refgui::workspace::Settings::Light);
+	QTRY_VERIFY(original->property("canUndo").toBool());
+	QVERIFY(QMetaObject::invokeMethod(original, "undo"));
+	QTRY_VERIFY(!editor->isDirty());
+	editor->setRawText(u"{\"a\":\""_s + QString(200001, u'a') + u"\"}"_s);
+	QTRY_VERIFY(!colored(original));
+	editor->discard();
+	QTRY_VERIFY(colored(original));
+	QVERIFY(warningSpy.isEmpty());
+}
+
+void TestMainWindow::configJsonPreviewKeepsOriginalAndSubscription()
+{
+	MainFixture f;
+	QQmlEngine engine;
+	QSignalSpy warningSpy(&engine, &QQmlEngine::warnings);
+	engine.addImageProvider(u"icons"_s, new refgui::icons::IconProvider);
+	engine.addImageProvider(u"chatimage"_s, new ChatImageProvider([ws = QPointer<Workspace>(f.workspace.get())](const QString& id) {
+		return ws ? ws->session(id) : nullptr;
+	}));
+	QQmlComponent component(&engine, QUrl(u"qrc:/qt/qml/RefGui/Main.qml"_s));
+	QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+
+	std::unique_ptr<QObject> created(component.create());
+	QVERIFY2(created, qPrintable(component.errorString()));
+	auto* window = qobject_cast<QQuickWindow*>(created.get());
+	QVERIFY(window);
+	QVERIFY(QTest::qWaitForWindowExposed(window));
+
+	const auto findByName = [](QQuickItem* root, const QString& name) {
+		return findItem(root, [&name](QQuickItem* item) { return item->objectName() == name; });
+	};
+
+	f.workspace->commands()->run(u"config"_s);
+	QQuickItem* configDialog = nullptr;
+	QTRY_VERIFY([&] {
+		configDialog = findByName(window->contentItem(), u"configDialog"_s);
+		return configDialog != nullptr && !f.workspace->configEditor()->isLoading();
+	}());
+
+	auto* editor = f.workspace->configEditor();
+	for(bool subscribed : {false, true})
+	{
+		if(subscribed)
+		{
+			f.stub.setConfigSubscription(QJsonObject{{u"url"_s, u"https://example.org"_s}});
+		}
+		for(bool compact : {true, false})
+		{
+			const QString raw = compact ? u"{\"a\":[1,true]}"_s : u"{\r\n  \"a\": [1,true]\r\n}\r\n"_s;
+			f.stub.setConfigRawText(raw);
+			editor->loadFile(u"ref.json"_s);
+			QTRY_VERIFY(!editor->isLoading());
+			QVERIFY(editor->setMode(u"json"_s));
+			auto* preview = findByName(configDialog, u"configJsonPreview"_s);
+			QVERIFY(preview && preview->property("readOnly").toBool());
+			QTRY_COMPARE(preview->isVisible(), compact);
+			QTest::keyClick(window, Qt::Key_S, Qt::ControlModifier);
+			QVERIFY(QMetaObject::invokeMethod(configDialog, "editOriginal"));
+			QVERIFY(!preview->isVisible());
+			QVERIFY(QMetaObject::invokeMethod(configDialog, "triggerSave"));
+			QVERIFY(editor->setMode(u"visual"_s));
+			QVERIFY(QMetaObject::invokeMethod(configDialog, "triggerSave"));
+			QVERIFY(!editor->isBusy());
+			QVERIFY(!editor->isDirty());
+			QVERIFY(editor->rawText() == raw);
+			QCOMPARE(editor->isSelectedFileSubscribed(), subscribed);
+			QCOMPARE(f.stub.saveConfigCalls(), 0);
+		}
+	}
+	QVERIFY(editor->setMode(u"json"_s));
+	editor->setRawText(u"{\"a\":7}"_s);
+	QVERIFY(QMetaObject::invokeMethod(configDialog, "triggerSave"));
+	QTRY_COMPARE(f.stub.saveConfigCalls(), 1);
+	QTRY_VERIFY(!editor->isDirty());
+	QVERIFY(editor->isSelectedFileSubscribed());
+	QVERIFY(f.stub.savedConfigRawText() == u"{\"a\":7}"_s);
+	QVERIFY(warningSpy.isEmpty());
+}
+
+void TestMainWindow::configDialogSubscriptionBarDraftAndZeroWarnings()
 {
 	MainFixture f;
 	const QString secretUrl = u"https://user:secret@example.com/ref/secret-token?key=topsecret"_s;
@@ -13306,12 +13509,12 @@ void TestMainWindow::configDialogSubscriptionBarDetachWarningAndZeroWarnings()
 	QQuickItem* subBar = findByName(configDialog, u"configSubscriptionBar"_s);
 	QQuickItem* subErrorRow = findByName(configDialog, u"configSubscriptionErrorRow"_s);
 	QQuickItem* subscribeBtn = findByName(configDialog, u"configSubscribeButton"_s);
-	QQuickItem* detachBanner = findByName(configDialog, u"configDetachWarningBanner"_s);
-	QVERIFY(subBar && subErrorRow && subscribeBtn && detachBanner);
+	QQuickItem* draftBanner = findByName(configDialog, u"configSubscriptionDraftBanner"_s);
+	QVERIFY(subBar && subErrorRow && subscribeBtn && draftBanner);
 	QVERIFY(subBar->isVisible());
 	QVERIFY(subErrorRow->isVisible());
 	QVERIFY(!subscribeBtn->isVisible());
-	QVERIFY(!detachBanner->isVisible());
+	QVERIFY(!draftBanner->isVisible());
 
 	QQuickItem* subHostLabel = findByName(subBar, u"configSubscriptionHostLabel"_s);
 	QVERIFY(subHostLabel);
@@ -13335,18 +13538,39 @@ void TestMainWindow::configDialogSubscriptionBarDetachWarningAndZeroWarnings()
 		         "Subscription bar tooltip exposed URL or secret token");
 	}
 
-	// Dirty edit triggers detach warning banner immediately.
+	// An upstream field is not itself an override. A field reset must request a draft,
+	// not remove the key like the corresponding local FormRow.
+	auto* editor = f.workspace->configEditor();
+	auto* resetModel = findByName(configDialog, u"generalModelRow_reset"_s);
+	QVERIFY(resetModel && !resetModel->isVisible());
+	editor->setStringAt({u"model"_s}, u"p/local"_s);
+	QTRY_VERIFY(resetModel->isVisible());
+	QVERIFY(QMetaObject::invokeMethod(resetModel, "clicked"));
+	QTRY_VERIFY(editor->canUndoReset());
+	QVERIFY(editor->contains({u"model"_s}));
+	QVERIFY(!editor->isDirty());
+	QVERIFY(QMetaObject::invokeMethod(findByName(configDialog, u"configUndoResetButton"_s), "clicked"));
+	QVERIFY(editor->isDirty());
+	QVERIFY(QMetaObject::invokeMethod(findByName(configDialog, u"configResetAllButton"_s), "clicked"));
+	QVERIFY(!editor->isBusy());
+	QVERIFY(editor->isDirty());
+	QVERIFY(QMetaObject::invokeMethod(findByName(configDialog, u"configConfirmResetAllButton"_s), "clicked"));
+	QTRY_VERIFY(!editor->isDirty());
+	QCOMPARE(f.stub.saveConfigCalls(), 0);
+
+	// Dirty edit triggers draft banner immediately.
 	f.workspace->configEditor()->setStringAt({u"$name"_s}, u"Local Override"_s);
 	QVERIFY(f.workspace->configEditor()->isDirty());
-	QTRY_VERIFY(detachBanner->isVisible());
+	QTRY_VERIFY(draftBanner->isVisible());
 
-	// Saving detaches the subscription cleanly.
+	// Saving does not unlink.
 	QMetaObject::invokeMethod(configDialog, "triggerSave");
 	QTRY_COMPARE(f.stub.saveConfigCalls(), 1);
-	QTRY_VERIFY(!f.workspace->configEditor()->isSelectedFileSubscribed());
-	QTRY_VERIFY(!subBar->isVisible());
-	QTRY_VERIFY(!detachBanner->isVisible());
-	QTRY_VERIFY(subscribeBtn->isVisible());
+	QTRY_VERIFY(!f.workspace->configEditor()->isDirty());
+	QVERIFY(f.workspace->configEditor()->isSelectedFileSubscribed());
+	QVERIFY(subBar->isVisible());
+	QTRY_VERIFY(!draftBanner->isVisible());
+	QVERIFY(!subscribeBtn->isVisible());
 	QVERIFY2(warningSpy.isEmpty(), "ConfigDialog subscription UI emitted QML warnings");
 }
 

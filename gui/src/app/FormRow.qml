@@ -13,6 +13,12 @@ Item {
 	// Width of the right-hand control slot in horizontal mode; <= 0 sizes to the child's own width.
 	property int controlWidth: 280
 	property bool showReset: false
+	property ConfigEditorController subscriptionEditor: null
+	property var subscriptionPaths: []
+	property bool wholeModel: false
+	readonly property bool subscribed: subscriptionEditor !== null && subscriptionEditor.selectedFileSubscribed
+	readonly property var change: subscribed && subscriptionEditor.draftSerial >= 0
+		? subscriptionEditor.resetTarget(subscriptionPaths) : null
 	property string resetText: qsTr("Reset")
 	property bool showDivider: false
 
@@ -59,7 +65,7 @@ Item {
 				textFormat: Text.PlainText
 				anchors { left: parent.left; verticalCenter: parent.verticalCenter }
 				width: Math.min(implicitWidth, Math.max(0, parent.width - (badgePill.visible ? badgePill.width + 8 : 0)))
-				text: row.label
+				text: row.change && row.change.modified ? qsTr("%1 (modified)").arg(row.label) : row.label
 				color: Theme.text
 				font.pixelSize: Theme.secondaryFontSize
 				elide: Text.ElideRight
@@ -102,7 +108,7 @@ Item {
 	TextButton {
 		id: resetButton
 		objectName: row.objectName !== "" ? (row.objectName + "_reset") : ""
-		visible: row.showReset
+		visible: row.subscribed ? Boolean(row.change && row.change.available) : row.showReset
 		anchors {
 			right: row.stacked ? parent.right : controlSlot.left
 			rightMargin: row.stacked ? 0 : 8
@@ -110,8 +116,13 @@ Item {
 			topMargin: row.stacked ? 8 : 0
 			verticalCenter: row.stacked ? undefined : parent.verticalCenter
 		}
-		text: row.resetText
-		onClicked: row.resetClicked()
+		text: row.subscribed && row.wholeModel ? qsTr("Reset model") : row.resetText
+		onClicked: {
+			if (row.subscribed)
+				row.subscriptionEditor.overrideResetRequested(row.change)
+			else
+				row.resetClicked()
+		}
 	}
 
 	Item {

@@ -1,6 +1,10 @@
 #include "proto/parse.h"
 #include "proto/parse_internal.h"
 
+#include "proto/config_jsonc.h"
+
+#include <QJsonDocument>
+#include <QSet>
 #include <algorithm>
 #include <limits>
 #include <utility>
@@ -149,11 +153,101 @@ QMap<QString, bool> readEnvStatus(const Fields& fields)
 	return status;
 }
 
+QString requiredToken(const Fields& fields, QLatin1StringView key)
+{
+	const QString token = fields.string(key);
+	if(token.trimmed().isEmpty())
+	{
+		fail(fields.childPath(key), u"empty token"_s);
+	}
+	return token;
+}
+
+ConfigChange readConfigChange(const Fields& fields)
+{
+	const auto id = fields.optionalString("id"_L1);
+	const QString kind = fields.string("kind"_L1);
+	if(kind != "set"_L1 && kind != "added"_L1 && kind != "removed"_L1)
+	{
+		fail(fields.childPath("kind"_L1), u"invalid change kind"_s);
+	}
+	// A saved deletion may have a redacted dynamic path. It is addressable only by ID.
+	if(fields.array("path"_L1).isEmpty() && (!id || kind != "removed"_L1))
+	{
+		fail(fields.childPath("path"_L1), u"missing change path"_s);
+	}
+	return {id, readStrings(fields, "path"_L1), kind, fields.boolean("blocked"_L1)};
+}
+
+QList<ConfigChange> readChanges(const Fields& fields, bool saved, QSet<QString> ids = {})
+{
+	const auto changes = fields.list<ConfigChange>("changes"_L1, readConfigChange);
+	for(const auto& change : changes)
+	{
+		if((saved && !change.id) || (change.id && (change.id->trimmed().isEmpty() || ids.contains(*change.id))))
+		{
+			fail(fields.childPath("changes"_L1), u"invalid change ID"_s);
+		}
+		if(change.id)
+		{
+			ids.insert(*change.id);
+		}
+	}
+	return changes;
+}
+
+SubscriptionEdits readSubscriptionEdits(const Fields& fields)
+{
+	const QString status = fields.string("status"_L1);
+	if(status != "ready"_L1 && status != "conflict"_L1 && status != "trust_required"_L1
+	   && status != "baseline_missing"_L1 && status != "drift"_L1 && status != "damaged"_L1)
+	{
+		fail(fields.childPath("status"_L1), u"invalid edit status"_s);
+	}
+	return {requiredToken(fields, "revision"_L1), status, readChanges(fields, true)};
+}
+
+ConfigResetPreview readConfigResetPreview(const Fields& fields)
+{
+	const auto raw = fields.string("raw_text"_L1);
+	const auto clean = jsonc::stripJsoncComments(raw);
+	if(!clean || !QJsonDocument::fromJson(jsonc::stripTrailingCommas(*clean).toUtf8()).isObject())
+	{
+		fail(fields.childPath("raw_text"_L1), u"expected a JSONC object"_s);
+	}
+	fields.array("release_ids"_L1);
+	const auto released = readStrings(fields, "release_ids"_L1);
+	QSet<QString> ids;
+	for(const auto& id : released)
+	{
+		if(id.trimmed().isEmpty() || ids.contains(id))
+		{
+			fail(fields.childPath("release_ids"_L1), u"invalid release ID"_s);
+		}
+		ids.insert(id);
+	}
+	return {requiredToken(fields, "file"_L1), requiredToken(fields, "revision"_L1), raw, released,
+	        readChanges(fields, false, std::move(ids))};
+}
+
 ConfigFilesInfo readConfigFilesInfo(const Fields& fields)
 {
+	auto files = fields.list<ConfigFileEntry>("files"_L1, readConfigFileEntry);
+	const auto selected = fields.string("selected_file"_L1);
+	std::optional<SubscriptionEdits> edits;
+	if(const auto child = fields.optionalChild("subscription_edits"_L1))
+	{
+		if(std::none_of(files.cbegin(), files.cend(), [&](const auto& entry) {
+			return entry.file == selected && entry.subscription.has_value();
+		}))
+		{
+			fail(fields.childPath("subscription_edits"_L1), u"expected a selected subscription"_s);
+		}
+		edits = readSubscriptionEdits(*child);
+	}
 	return {.configDir = fields.string("config_dir"_L1),
-	        .files = fields.list<ConfigFileEntry>("files"_L1, readConfigFileEntry),
-	        .selectedFile = fields.string("selected_file"_L1),
+	        .files = std::move(files),
+	        .selectedFile = selected,
 	        .rawText = fields.string("raw_text"_L1),
 	        .parsed = fields.value("parsed"_L1),
 	        .parseError = fields.optionalString("parse_error"_L1),
@@ -161,7 +255,8 @@ ConfigFilesInfo readConfigFilesInfo(const Fields& fields)
 	        .hasJsoncOverride = fields.boolean("has_jsonc_override"_L1),
 	        .envConfigOverride = fields.optionalString("env_config_override"_L1),
 	        .projectOverrides = readStrings(fields, "project_overrides"_L1),
-	        .warnings = readStrings(fields, "warnings"_L1)};
+	        .warnings = readStrings(fields, "warnings"_L1),
+	        .subscriptionEdits = std::move(edits)};
 }
 
 ShellCompletionItem readShellCompletionItem(const Fields& fields)
@@ -188,6 +283,11 @@ Parsed<ReloadConfigResult> parseReloadConfigResult(const QJsonObject& result)
 		return ReloadConfigResult{.config = json::readServerConfig(fields.child("config"_L1)),
 		                          .warnings = json::readStrings(fields, "warnings"_L1)};
 	});
+}
+
+Parsed<ConfigResetPreview> parseConfigResetPreviewResult(const QJsonObject& result)
+{
+	return json::guarded([&] { return json::readConfigResetPreview(json::resultFields(result)); });
 }
 
 Parsed<ConfigFilesInfo> parseConfigFilesResult(const QJsonObject& result)

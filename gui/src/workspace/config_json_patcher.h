@@ -147,7 +147,7 @@ public:
 	// Parses JSONC (`//`, `/* */` comments and trailing commas) into a patcher when the root is an object.
 	static client::Result<ConfigJsonPatcher> parseJsonc(QStringView text);
 	// Parses any single JSONC value (object, array, string, number, bool, or null) preserving key order.
-	static client::Result<OrderedJsonValue> parseJsoncValue(QStringView text);
+	static client::Result<OrderedJsonValue> parseJsoncValue(QStringView text, bool requireSafe = false);
 
 	const OrderedJsonObject& orderedRoot() const { return m_root; }
 	void setOrderedRoot(OrderedJsonObject root) { m_root = std::move(root); }

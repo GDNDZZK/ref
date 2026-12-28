@@ -75,7 +75,10 @@ public:
 	QCoro::Task<Result<proto::ServerConfig>> getConfig(std::optional<QString> cwd = {});
 	QCoro::Task<Result<proto::ReloadConfigResult>> reloadConfig(std::optional<QString> cwd = {});
 	QCoro::Task<Result<proto::ConfigFilesInfo>> getConfigFiles(std::optional<QString> file = {}, std::optional<QString> cwd = {});
-	QCoro::Task<Result<proto::ConfigFilesInfo>> saveConfigFile(QString file, QString content, std::optional<QString> cwd = {});
+	QCoro::Task<Result<proto::ConfigResetPreview>> previewConfigReset(
+	    QString file, QString expectedRevision, QString content, QStringList releaseIds, proto::ResetTarget target);
+	QCoro::Task<Result<proto::ConfigFilesInfo>> saveConfigFile(QString file, QString content, std::optional<QString> cwd = {},
+	    std::optional<QString> expectedRevision = {}, QStringList releaseIds = {});
 	QCoro::Task<Result<proto::ConfigFilesInfo>> createConfigFile(std::optional<QString> label,
 	                                                             bool cloneCurrent,
 	                                                             std::optional<QString> content = {},
@@ -83,10 +86,12 @@ public:
 	                                                             std::optional<QString> file = {},
 	                                                             std::optional<proto::ConfigSubscriptionInput> subscription = {});
 	QCoro::Task<Result<proto::ConfigFilesInfo>> selectConfigFile(QString file, std::optional<QString> cwd = {});
-	QCoro::Task<Result<proto::ConfigFilesInfo>> deleteConfigFile(QString file, std::optional<QString> cwd = {});
+	QCoro::Task<Result<proto::ConfigFilesInfo>> deleteConfigFile(QString file, std::optional<QString> cwd = {},
+	    std::optional<QString> expectedRevision = {});
 	QCoro::Task<Result<proto::ConfigFilesInfo>> setConfigSubscription(QString file,
 	                                                                  std::optional<proto::ConfigSubscriptionInput> subscription,
-	                                                                  std::optional<QString> cwd = {});
+	                                                                  std::optional<QString> cwd = {},
+	    std::optional<QString> expectedRevision = {});
 	QCoro::Task<Result<proto::ConfigFilesInfo>> refreshConfigSubscription(QString file, std::optional<QString> cwd = {});
 	QCoro::Task<Result<QList<proto::SessionInfo>>> listSessions();
 	// Persisted sessions, newest first; of every directory when `cwd` is empty.

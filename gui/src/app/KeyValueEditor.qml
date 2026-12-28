@@ -11,6 +11,7 @@ Column {
 	property var entries: []
 	// `"string"`, `"number"`, or `"json"`.
 	property string valueMode: "string"
+	property ConfigEditorController subscriptionEditor: null
 	property bool allowReorder: false
 	property real minimum: -Infinity
 	property string keyPlaceholder: qsTr("Key")
@@ -65,6 +66,8 @@ Column {
 				return { ok: false, value: null, error: qsTr("Enter a JSON value (quote strings, e.g. \"text\").") }
 			try {
 				const parsed = JSON.parse(trimmed)
+				if (subscriptionEditor && !subscriptionEditor.safeVisualValue(trimmed))
+					return { ok: false, value: null, error: qsTr("Use JSON to preserve numeric precision and key order.") }
 				return { ok: true, value: parsed, json: trimmed, error: "" }
 			} catch (err) {
 				return { ok: false, value: null, error: qsTr("Invalid JSON value (quote strings, e.g. \"text\").") }

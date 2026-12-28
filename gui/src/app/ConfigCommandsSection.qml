@@ -342,6 +342,8 @@ Column {
 			Rectangle { width: parent.width; height: 1; color: Theme.border }
 
 			FormRow {
+				subscriptionEditor: section.editor
+				subscriptionPaths: [["command", cmdCard.cmdName]]
 				label: qsTr("Command name")
 				description: qsTr("Slash name typed after '/'.")
 				showDivider: true
@@ -372,6 +374,8 @@ Column {
 			}
 
 			FormRow {
+				subscriptionEditor: section.editor
+				subscriptionPaths: [["command", cmdCard.cmdName, "description"]]
 				label: qsTr("Description")
 				badge: "description"
 				showDivider: true
@@ -406,6 +410,8 @@ Column {
 			}
 
 			FormRow {
+				subscriptionEditor: section.editor
+				subscriptionPaths: [["command", cmdCard.cmdName, "template"]]
 				label: qsTr("Prompt template")
 				badge: "template"
 				description: qsTr("Expanded and sent as the user prompt when the command runs.")
@@ -495,6 +501,8 @@ Column {
 	}
 
 	FormRow {
+		subscriptionEditor: section.editor
+		subscriptionPaths: [["instructions"]]
 		label: qsTr("Extra instruction files")
 		badge: "instructions"
 		description: qsTr("Paths or globs (relative, ~/…, or absolute) appended to the system prompt.")
@@ -519,6 +527,8 @@ Column {
 	}
 
 	FormRow {
+		subscriptionEditor: section.editor
+		subscriptionPaths: [["skills"]]
 		label: qsTr("Skill directories")
 		badge: "skills"
 		description: qsTr("Directories containing SKILL.md files offered to the model.")

@@ -1,5 +1,7 @@
 #include "workspace/config_json_patcher.h"
 
+#include "proto/config_jsonc.h"
+
 #include <QJsonArray>
 #include <QLocale>
 #include <QSet>
@@ -30,10 +32,7 @@ constexpr char16_t HighSurrogateLast = 0xDBFF;
 constexpr char16_t LowSurrogateFirst = 0xDC00;
 constexpr char16_t LowSurrogateLast = 0xDFFF;
 
-bool isJsonSpace(QChar ch)
-{
-	return ch == u' ' || ch == u'\t' || ch == u'\r' || ch == u'\n';
-}
+using proto::jsonc::isJsonSpace;
 
 bool isAsciiDigit(QChar ch)
 {
@@ -57,160 +56,12 @@ int hexDigitValue(QChar ch)
 	return -1;
 }
 
-bool advanceBlockComment(QStringView text, qsizetype& index, QString& out)
-{
-	while(index < text.size())
-	{
-		if(text[index] == u'*' && index + 1 < text.size() && text[index + 1] == u'/')
-		{
-			++index;
-			return true;
-		}
-		if(text[index] == u'\n')
-		{
-			out.append(u'\n');
-		}
-		++index;
-	}
-	return false;
-}
-
-client::Result<QString> stripJsoncComments(QStringView text)
-{
-	QString out;
-	out.reserve(text.size());
-	bool inString = false;
-	bool escaped = false;
-
-	for(qsizetype i = 0; i < text.size(); ++i)
-	{
-		const QChar ch = text[i];
-		if(inString)
-		{
-			out.append(ch);
-			if(escaped)
-			{
-				escaped = false;
-			}
-			else if(ch == u'\\')
-			{
-				escaped = true;
-			}
-			else if(ch == u'"')
-			{
-				inString = false;
-			}
-			continue;
-		}
-
-		if(ch == u'"')
-		{
-			inString = true;
-			out.append(ch);
-			continue;
-		}
-
-		const bool lineComment = ch == u'/' && i + 1 < text.size() && text[i + 1] == u'/';
-		if(lineComment)
-		{
-			i += 2;
-			while(i < text.size() && text[i] != u'\n')
-			{
-				++i;
-			}
-			if(i < text.size())
-			{
-				out.append(u'\n');
-			}
-			continue;
-		}
-
-		const bool blockComment = ch == u'/' && i + 1 < text.size() && text[i + 1] == u'*';
-		if(blockComment)
-		{
-			i += 2;
-			if(!advanceBlockComment(text, i, out))
-			{
-				return std::unexpected(client::Failure{u"Unclosed block comment"_s});
-			}
-			continue;
-		}
-
-		out.append(ch);
-	}
-	return out;
-}
-
-bool canPrecedeTrailingComma(QChar prev)
-{
-	return prev != u'\0' && prev != u'{' && prev != u'[' && prev != u',' && prev != u':';
-}
-
-QString stripTrailingCommas(QStringView text)
-{
-	QString out;
-	out.reserve(text.size());
-	bool inString = false;
-	bool escaped = false;
-	QChar lastTokenChar = u'\0';
-
-	for(qsizetype i = 0; i < text.size(); ++i)
-	{
-		const QChar ch = text[i];
-		if(inString)
-		{
-			out.append(ch);
-			if(escaped)
-			{
-				escaped = false;
-			}
-			else if(ch == u'\\')
-			{
-				escaped = true;
-			}
-			else if(ch == u'"')
-			{
-				inString = false;
-				lastTokenChar = u'"';
-			}
-			continue;
-		}
-
-		if(ch == u'"')
-		{
-			inString = true;
-			out.append(ch);
-			continue;
-		}
-
-		if(ch == u',' && canPrecedeTrailingComma(lastTokenChar))
-		{
-			qsizetype lookahead = i + 1;
-			while(lookahead < text.size() && isJsonSpace(text[lookahead]))
-			{
-				++lookahead;
-			}
-			const bool beforeClose = lookahead < text.size() && (text[lookahead] == u'}' || text[lookahead] == u']');
-			if(beforeClose)
-			{
-				continue;
-			}
-		}
-
-		if(!isJsonSpace(ch))
-		{
-			lastTokenChar = ch;
-		}
-		out.append(ch);
-	}
-	return out;
-}
-
 class JsonParser
 {
 public:
-	explicit JsonParser(QStringView text)
+	explicit JsonParser(QStringView text, bool requireSafe = false)
 		: m_text(text)
+		, m_requireSafe(requireSafe)
 	{
 	}
 
@@ -491,6 +342,10 @@ private:
 			const qint64 intVal = token.toLongLong(&intOk);
 			if(intOk)
 			{
+				if(m_requireSafe && (intVal < -MaxSafeJsInteger || intVal > MaxSafeJsInteger))
+				{
+					return fail(u"Unsafe integer."_s);
+				}
 				return OrderedJsonValue(intVal);
 			}
 		}
@@ -499,6 +354,11 @@ private:
 		if(!dblOk || !std::isfinite(dblVal))
 		{
 			return fail(u"JSON number is out of range."_s);
+		}
+		if(m_requireSafe && (std::abs(dblVal) > MaxSafeJsIntegerDouble
+		                     || QString::number(dblVal, 'g', QLocale::FloatingPointShortest) != token))
+		{
+			return fail(u"Unsafe number."_s);
 		}
 		return OrderedJsonValue(dblVal);
 	}
@@ -564,6 +424,10 @@ private:
 			{
 				return val;
 			}
+			if(m_requireSafe && object.contains(*key))
+			{
+				return fail(u"Duplicate key."_s);
+			}
 			object.set(*key, *val);
 			skipWhitespace();
 			if(consume(u','))
@@ -579,6 +443,7 @@ private:
 	}
 
 	QStringView m_text;
+	bool m_requireSafe;
 	qsizetype m_pos = 0;
 };
 
@@ -1275,15 +1140,15 @@ ConfigJsonPatcher::ConfigJsonPatcher(const QJsonObject& root)
 {
 }
 
-client::Result<OrderedJsonValue> ConfigJsonPatcher::parseJsoncValue(QStringView text)
+client::Result<OrderedJsonValue> ConfigJsonPatcher::parseJsoncValue(QStringView text, bool requireSafe)
 {
-	const client::Result<QString> uncommented = stripJsoncComments(text);
+	const auto uncommented = proto::jsonc::stripJsoncComments(text);
 	if(!uncommented)
 	{
-		return std::unexpected(uncommented.error());
+		return std::unexpected(client::Failure{u"Unclosed block comment"_s});
 	}
-	const QString normalized = stripTrailingCommas(*uncommented);
-	JsonParser parser(normalized);
+	const QString normalized = proto::jsonc::stripTrailingCommas(*uncommented);
+	JsonParser parser(normalized, requireSafe);
 	return parser.parseDocument();
 }
 

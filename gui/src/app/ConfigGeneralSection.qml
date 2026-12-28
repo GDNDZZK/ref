@@ -326,6 +326,8 @@ Column {
 	}
 
 	FormRow {
+		subscriptionEditor: section.editor
+		subscriptionPaths: [["$name"]]
 		label: qsTr("Profile label")
 		badge: "$name"
 		description: qsTr("Friendly name shown in the profile switcher; ignored by the runtime.")
@@ -349,6 +351,8 @@ Column {
 	}
 
 	FormRow {
+		subscriptionEditor: section.editor
+		subscriptionPaths: [["model"]]
 		objectName: "generalModelRow"
 		label: qsTr("Default model")
 		badge: "model"
@@ -371,6 +375,9 @@ Column {
 	}
 
 	FormRow {
+		subscriptionEditor: section.editor
+		subscriptionPaths: [["model"]]
+		wholeModel: true
 		objectName: "generalModelVariantRow"
 		label: qsTr("Default model variant")
 		badge: "model#variant"
@@ -393,6 +400,8 @@ Column {
 	}
 
 	FormRow {
+		subscriptionEditor: section.editor
+		subscriptionPaths: [["small_model"]]
 		label: qsTr("Small model")
 		badge: "small_model"
 		description: qsTr("Lightweight model used to generate session titles.")
@@ -414,6 +423,9 @@ Column {
 	}
 
 	FormRow {
+		subscriptionEditor: section.editor
+		subscriptionPaths: [["small_model"]]
+		wholeModel: true
 		label: qsTr("Small model variant")
 		badge: "small_model#variant"
 		description: qsTr("Optional thinking effort / variant for title generation.")
@@ -435,6 +447,8 @@ Column {
 	}
 
 	FormRow {
+		subscriptionEditor: section.editor
+		subscriptionPaths: [["default_agent"]]
 		label: qsTr("Default agent")
 		badge: "default_agent"
 		description: qsTr("Agent selected when starting a new session.")
@@ -465,6 +479,8 @@ Column {
 	}
 
 	FormRow {
+		subscriptionEditor: section.editor
+		subscriptionPaths: [["compaction", "auto"]]
 		label: qsTr("Automatic compaction")
 		badge: "compaction.auto"
 		description: qsTr("Automatically summarize older turns when context reaches the threshold.")
@@ -482,6 +498,8 @@ Column {
 	}
 
 	FormRow {
+		subscriptionEditor: section.editor
+		subscriptionPaths: [["compaction", "recommend"]]
 		label: qsTr("Recommended point")
 		badge: "compaction.recommend"
 		description: qsTr("Fraction (≤ 1, default 0.6) or token count (> 1) advised to the model.")
@@ -504,6 +522,8 @@ Column {
 	}
 
 	FormRow {
+		subscriptionEditor: section.editor
+		subscriptionPaths: [["compaction", "threshold"]]
 		label: qsTr("Automatic threshold")
 		badge: "compaction.threshold"
 		description: qsTr("Fraction (≤ 1, default 0.9) or token count (> 1) that triggers compaction.")
@@ -536,6 +556,8 @@ Column {
 	}
 
 	FormRow {
+		subscriptionEditor: section.editor
+		subscriptionPaths: [["retry", "max_delay"]]
 		label: qsTr("Maximum retry backoff")
 		badge: "retry.max_delay"
 		description: qsTr("Cap in seconds for exponential backoff when retrying failed LLM requests.")
@@ -557,6 +579,8 @@ Column {
 	}
 
 	FormRow {
+		subscriptionEditor: section.editor
+		subscriptionPaths: [["retry", "respect_headers"]]
 		label: qsTr("Respect retry response headers")
 		badge: "retry.respect_headers"
 		description: qsTr("Honor Retry-After and rate-limit reset headers from upstream responses (highest precedence).")
@@ -574,6 +598,8 @@ Column {
 	}
 
 	FormRow {
+		subscriptionEditor: section.editor
+		subscriptionPaths: [["retry", "respect_body_fields"]]
 		label: qsTr("Respect retry body fields")
 		badge: "retry.respect_body_fields"
 		description: qsTr("Honor structured retry_after and retryDelay fields in JSON or SSE error payloads.")
@@ -591,6 +617,8 @@ Column {
 	}
 
 	FormRow {
+		subscriptionEditor: section.editor
+		subscriptionPaths: [["retry", "parse_error_text"]]
 		label: qsTr("Parse retry hints from error text")
 		badge: "retry.parse_error_text"
 		description: qsTr("Extract retry wait durations from free-form error messages when no higher-precedence hint is present.")
@@ -608,6 +636,8 @@ Column {
 	}
 
 	FormRow {
+		subscriptionEditor: section.editor
+		subscriptionPaths: [["images", "auto_resize"]]
 		label: qsTr("Auto-resize images")
 		badge: "images.auto_resize"
 		description: qsTr("Downscale and recompress read, fetched, and pasted images for models.")
@@ -624,6 +654,8 @@ Column {
 	}
 
 	FormRow {
+		subscriptionEditor: section.editor
+		subscriptionPaths: [["tui", "sidebar"]]
 		label: qsTr("Show sidebar by default")
 		badge: "tui.sidebar"
 		description: qsTr("Initial sidebar visibility in TUI sessions.")
@@ -640,6 +672,8 @@ Column {
 	}
 
 	FormRow {
+		subscriptionEditor: section.editor
+		subscriptionPaths: [["tui", "thinking"]]
 		label: qsTr("Expand thinking by default")
 		badge: "tui.thinking"
 		description: qsTr("Expand reasoning blocks initially in new sessions.")
@@ -656,6 +690,8 @@ Column {
 	}
 
 	FormRow {
+		subscriptionEditor: section.editor
+		subscriptionPaths: [["tui", "details"]]
 		label: qsTr("Expand tool details by default")
 		badge: "tui.details"
 		description: qsTr("Expand tool call inputs and outputs initially in new sessions.")
@@ -682,6 +718,8 @@ Column {
 	}
 
 	FormRow {
+		subscriptionEditor: section.editor
+		subscriptionPaths: [["proxy"]]
 		objectName: "generalProxyRow"
 		label: qsTr("Global proxy")
 		badge: "proxy"
@@ -724,6 +762,8 @@ Column {
 	}
 
 	FormRow {
+		subscriptionEditor: section.editor
+		subscriptionPaths: [["proxy"]]
 		visible: section.effectiveProxyMode === "custom"
 		label: qsTr("Proxy URL")
 		description: qsTr("Supports http://, https://, socks5://, socks5h://, socks4://, socks4a://, and {env:VAR}. Use socks5h:// or socks4a:// to proxy DNS queries.")
@@ -772,6 +812,8 @@ Column {
 	}
 
 	FormRow {
+		subscriptionEditor: section.editor
+		subscriptionPaths: [["update", "check"]]
 		objectName: "generalUpdateCheckRow"
 		label: qsTr("Update checks")
 		badge: "update.check"
@@ -802,6 +844,8 @@ Column {
 	}
 
 	FormRow {
+		subscriptionEditor: section.editor
+		subscriptionPaths: [["update", "prerelease"]]
 		objectName: "generalUpdatePrereleaseRow"
 		label: qsTr("Include prereleases")
 		badge: "update.prerelease"
@@ -820,6 +864,8 @@ Column {
 	}
 
 	FormRow {
+		subscriptionEditor: section.editor
+		subscriptionPaths: [["update", "auto_download"]]
 		objectName: "generalUpdateAutoDownloadRow"
 		label: qsTr("Auto-download updates")
 		badge: "update.auto_download"
@@ -848,6 +894,8 @@ Column {
 	}
 
 	FormRow {
+		subscriptionEditor: section.editor
+		subscriptionPaths: [["enabled_providers"]]
 		label: qsTr("Enabled providers")
 		badge: "enabled_providers"
 		description: qsTr("When non-empty, only these provider IDs are loaded.")
@@ -868,6 +916,8 @@ Column {
 	}
 
 	FormRow {
+		subscriptionEditor: section.editor
+		subscriptionPaths: [["disabled_providers"]]
 		label: qsTr("Disabled providers")
 		badge: "disabled_providers"
 		description: qsTr("Provider IDs listed here are skipped even if configured or in environment.")

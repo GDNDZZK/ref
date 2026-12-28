@@ -45,6 +45,7 @@ Parsed<ImageData> parseImageResult(const QJsonObject& result);                 /
 Parsed<GoalFileContent> parseGoalFileResult(const QJsonObject& result);        // get_goal_file
 Parsed<ServerConfig> parseConfigResult(const QJsonObject& result);             // get_config
 Parsed<ReloadConfigResult> parseReloadConfigResult(const QJsonObject& result); // reload_config
+Parsed<ConfigResetPreview> parseConfigResetPreviewResult(const QJsonObject& result);
 Parsed<ConfigFilesInfo> parseConfigFilesResult(const QJsonObject& result);     // *_config_file(s)
 Parsed<QList<McpServerStatus>> parseMcpResult(const QJsonObject& result);      // mcp_status
 Parsed<DirListing> parseDirsResult(const QJsonObject& result);                 // list_dirs

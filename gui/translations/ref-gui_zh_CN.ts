@@ -1585,8 +1585,72 @@ $ARGUMENTS</translation>
         <translation>解除订阅</translation>
     </message>
     <message>
-        <source>Unsaved local changes — saving will detach this profile from its remote subscription.</source>
-        <translation>存在未保存的本地修改 — 保存后将自动解除远程订阅关联并转为本地配置。</translation>
+        <source>Only use trusted sources. Changing the URL replaces the file, without transferring local changes.</source>
+        <translation>请仅使用可信来源。更换网址会替换文件，不会迁移本地修改。</translation>
+    </message>
+    <message>
+        <source>Indented preview (read-only)</source>
+        <translation>缩进预览（只读）</translation>
+    </message>
+    <message>
+        <source>Edit original</source>
+        <translation>编辑原文</translation>
+    </message>
+    <message>
+        <source>Modified: %1</source>
+        <translation>已修改 %1 项</translation>
+    </message>
+    <message>
+        <source>Reset all</source>
+        <translation>全部重置</translation>
+    </message>
+    <message>
+        <source>Undo reset</source>
+        <translation>撤销重置</translation>
+    </message>
+    <message>
+        <source>Redo reset</source>
+        <translation>重做重置</translation>
+    </message>
+    <message>
+        <source>Replace the whole draft with the latest upstream version?</source>
+        <translation>用最新上游版本替换整个草稿？</translation>
+    </message>
+    <message>
+        <source>Removed</source>
+        <translation>已删除</translation>
+    </message>
+    <message>
+        <source>Added</source>
+        <translation>已新增</translation>
+    </message>
+    <message>
+        <source>Modified</source>
+        <translation>已修改</translation>
+    </message>
+    <message>
+        <source>Reset conflicts</source>
+        <translation>重置冲突项</translation>
+    </message>
+    <message>
+        <source>Reset</source>
+        <translation>重置</translation>
+    </message>
+    <message>
+        <source>Upstream conflict. Reset the conflicting items together or reset all, then save.</source>
+        <translation>与上游发生冲突。请一起重置冲突项或全部重置，再保存。</translation>
+    </message>
+    <message>
+        <source>The destination changed. Review the source and create a separate subscription.</source>
+        <translation>目标已变更。请检查来源并另建订阅。</translation>
+    </message>
+    <message>
+        <source>Subscription baseline unavailable. Keep a copy and reload or explicitly unlink.</source>
+        <translation>订阅基准不可用。请保留副本并重新加载，或手动解除订阅。</translation>
+    </message>
+    <message>
+        <source>Unsaved changes. Save to apply structural edits only; formatting and comments are not saved.</source>
+        <translation>尚未保存，保存后生效。订阅仅保存结构修改，不保存排版或注释。</translation>
     </message>
 </context>
 <context>
@@ -3014,6 +3078,14 @@ $ARGUMENTS</translation>
         <source>Reset</source>
         <translation>重置</translation>
     </message>
+    <message>
+        <source>%1 (modified)</source>
+        <translation>%1（已修改）</translation>
+    </message>
+    <message>
+        <source>Reset model</source>
+        <translation>重置整个模型字段</translation>
+    </message>
 </context>
 <context>
     <name>Format</name>
@@ -3308,6 +3380,10 @@ $ARGUMENTS</translation>
         <location filename="../src/app/KeyValueEditor.qml" line="476"/>
         <source>Remove entry</source>
         <translation>移除条目</translation>
+    </message>
+    <message>
+        <source>Use JSON to preserve numeric precision and key order.</source>
+        <translation>请用 JSON 编辑，以保留数值精度和键顺序。</translation>
     </message>
 </context>
 <context>
@@ -5659,6 +5735,10 @@ $ARGUMENTS</translation>
             <numerusform>%n 个会话未能恢复：%1</numerusform>
         </translation>
     </message>
+    <message>
+        <source>Finish editing the configuration before reloading or switching backends.</source>
+        <translation>请先完成配置编辑，再重新加载或切换后端。</translation>
+    </message>
 </context>
 <context>
     <name>refgui::compose</name>
@@ -6067,14 +6147,6 @@ $ARGUMENTS</translation>
         <translation>更新间隔必须为至少 %1 分钟的整数。</translation>
     </message>
     <message>
-        <source>Saved %1 and detached remote subscription — click Reload to apply</source>
-        <translation>已保存 %1 并解除远程订阅关联 — 点击“重新加载”生效</translation>
-    </message>
-    <message>
-        <source>Saved %1 and detached remote subscription</source>
-        <translation>已保存 %1 并解除远程订阅关联</translation>
-    </message>
-    <message>
         <source>Created subscription profile %1</source>
         <translation>已创建订阅配置 %1</translation>
     </message>
@@ -6097,6 +6169,38 @@ $ARGUMENTS</translation>
     <message>
         <source>Reloaded %1</source>
         <translation>已重新读取 %1</translation>
+    </message>
+    <message>
+        <source>Subscription refresh failed.</source>
+        <translation>订阅刷新失败。</translation>
+    </message>
+    <message>
+        <source>Use JSON to preserve numeric precision and key order.</source>
+        <translation>请用 JSON 编辑，以保留数值精度和键顺序。</translation>
+    </message>
+    <message>
+        <source>Only structural changes are saved to subscriptions. Click Reload to apply.</source>
+        <translation>订阅仅保存结构修改。点击“重新加载”以应用。</translation>
+    </message>
+    <message>
+        <source>Reset the conflicting changes together or reset all. Your draft has not been replaced.</source>
+        <translation>请一起重置冲突项或全部重置。草稿未被替换。</translation>
+    </message>
+    <message>
+        <source>The destination changed. Review the source and create a separate subscription.</source>
+        <translation>目标已变更。请检查来源并另建订阅。</translation>
+    </message>
+    <message>
+        <source>This change cannot be reset separately. Check the draft or reset the entire block.</source>
+        <translation>此项不能单独重置。请检查草稿或重置整个区块。</translation>
+    </message>
+    <message>
+        <source>Save outcome unknown. Keep a copy and reload before retrying.</source>
+        <translation>保存结果未知。请保留副本并重新加载后再试。</translation>
+    </message>
+    <message>
+        <source>Configuration is stale or unavailable. Keep a copy of your draft and reload.</source>
+        <translation>配置已过期或不可用。请保留草稿副本并重新加载。</translation>
     </message>
 </context>
 <context>

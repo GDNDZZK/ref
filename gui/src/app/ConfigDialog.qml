@@ -1,6 +1,8 @@
 pragma ComponentBehavior: Bound
 import QtQuick
 import QtQuick.Controls
+import QtQml.Models
+import org.kde.syntaxhighlighting
 import RefGui
 
 // Full graphical and raw JSONC editor for `profiles.json` profiles and remote subscriptions.
@@ -23,6 +25,18 @@ FocusScope {
 	property var pendingDirtyAction: null
 	property var continueAfterSave: null
 	property bool rawMutating: false
+	property string lastEditorText: ""
+	property string syncedText: ""
+	property string syncedRaw: ""
+	property string previewText: ""
+	property bool confirmingReset: false
+	property bool showChanges: false
+	readonly property bool showingPreview: editor.mode === "json" && previewText !== ""
+	readonly property TextEdit activeTextEdit: showingPreview ? previewEditor : rawEditor
+	readonly property bool canSave: editor.canEdit && !editor.busy && !showingPreview && !hasBlockingError
+		&& (effectiveDirty || (!editor.selectedFileExists && !isSubscribedProfile))
+	readonly property bool canReset: editor.canEdit && !editor.busy && !hasBlockingError && !pendingDirtyAction
+	readonly property var changes: editor.subscriptionChanges
 	property bool sectionHasError: false
 	property bool sectionHasPending: false
 
@@ -37,7 +51,16 @@ FocusScope {
 	readonly property bool canDeleteProfile: editor.selectedFileExists || editor.selectedFileExternal || editor.files.length > 1
 	readonly property string selectedSubUrl: String(editor.selectedSubscription.url ?? "")
 	readonly property string selectedSubHost: subscriptionHost(selectedSubUrl)
-	readonly property string selectedSubError: String(editor.selectedSubscription.lastError ?? "")
+	readonly property string selectedSubError: {
+		switch (editor.editStatus) {
+		case "conflict": return qsTr("Upstream conflict. Reset the conflicting items together or reset all, then save.")
+		case "trust_required": return qsTr("The destination changed. Review the source and create a separate subscription.")
+		case "baseline_missing":
+		case "damaged":
+		case "drift": return qsTr("Subscription baseline unavailable. Keep a copy and reload or explicitly unlink.")
+		default: return String(editor.selectedSubscription.lastError ?? "")
+		}
+	}
 	readonly property bool selectedSubAuto: Boolean(editor.selectedSubscription.autoUpdate)
 	readonly property int selectedSubInterval: {
 		const raw = Number(editor.selectedSubscription.intervalMinutes ?? defaultIntervalMinutes)
@@ -108,19 +131,67 @@ FocusScope {
 		}
 	})
 
-	readonly property int lineCount: {
-		const txt = rawEditor.text
-		if (txt === "")
-			return 1
-		return txt.split("\n").length
-	}
-
+	readonly property int lineCount: activeTextEdit.lineCount
 	readonly property string lineNumbersText: {
 		const count = Math.max(1, lineCount)
+		if (count * String(count).length + count - 1 > TextEditSupport.maxHighlightChars)
+			return ""
 		const lines = []
 		for (let i = 1; i <= count; ++i)
 			lines.push(String(i))
 		return lines.join("\n")
+	}
+
+	function refreshPreview(): void {
+		previewText = ""
+		if (editor.mode === "json" && editor.selectedFileExists && !effectiveDirty && editor.parseError === "")
+			previewText = TextEditSupport.indentedConfigPreview(editor.rawText)
+		jsonScroller.contentX = 0
+		jsonScroller.contentY = 0
+	}
+
+	function editOriginal(): void {
+		previewText = ""
+		jsonScroller.contentX = 0
+		jsonScroller.contentY = 0
+		rawEditor.forceActiveFocus()
+	}
+
+	function syncRaw(): void {
+		if (rawMutating)
+			return
+		rawMutating = true
+		if (rawEditor.text !== editor.rawText)
+			rawEditor.text = editor.rawText
+		lastEditorText = rawEditor.text
+		syncedText = rawEditor.text
+		syncedRaw = editor.rawText
+		rawMutating = false
+	}
+
+	function requestReset(target: var, all: bool): void {
+		if (!canReset)
+			return
+		if (all && !confirmingReset) {
+			confirmingReset = true
+			return
+		}
+		confirmingReset = false
+		editor.setDraftSelection(rawEditor.selectionStart, rawEditor.selectionEnd)
+		focusSink.forceActiveFocus()
+		if (!commitSectionPending() || hasBlockingError)
+			return
+		editor.resetOverrides(target, all)
+	}
+
+	function undoReset(redo: bool): void {
+		if (!canReset)
+			return
+		confirmingReset = false
+		editor.setDraftSelection(rawEditor.selectionStart, rawEditor.selectionEnd)
+		focusSink.forceActiveFocus()
+		if (commitSectionPending() && !hasBlockingError)
+			editor.undoReset(redo)
 	}
 
 	function commitSectionPending() {
@@ -150,6 +221,8 @@ FocusScope {
 	}
 
 	function closeImmediate() {
+		previewText = ""
+		editor.clearResetHistory()
 		Workspace.closeDialog()
 	}
 
@@ -232,6 +305,8 @@ FocusScope {
 	}
 
 	function submitCreateProfile() {
+		if (effectiveDirty || editor.busy)
+			return
 		focusSink.forceActiveFocus()
 		if (createMode === "url") {
 			const err = validateSubForm(createSubUrlField.text, createSubAutoSwitch.checked, createSubIntervalField)
@@ -258,6 +333,8 @@ FocusScope {
 	}
 
 	function submitEditSubscription() {
+		if (effectiveDirty || editor.busy)
+			return
 		focusSink.forceActiveFocus()
 		const err = validateSubForm(editSubUrlField.text, editSubAutoSwitch.checked, editSubIntervalField)
 		if (err !== "") {
@@ -279,6 +356,7 @@ FocusScope {
 	}
 
 	function executeAction(action) {
+		confirmingReset = false
 		if (!action)
 			return
 		focusSink.forceActiveFocus()
@@ -316,6 +394,9 @@ FocusScope {
 			editingSubscription = false
 			resetSectionSubEditors()
 			editor.activateProfile(action.file)
+		} else if (action.type === "delete") {
+			resetSectionSubEditors()
+			editor.deleteProfile(action.file)
 		} else if (action.type === "reload") {
 			creatingNew = false
 			confirmingDelete = false
@@ -326,6 +407,9 @@ FocusScope {
 	}
 
 	function guardOrRun(action) {
+		if (editor.busy)
+			return
+		confirmingReset = false
 		focusSink.forceActiveFocus()
 		if (effectiveDirty) {
 			creatingNew = false
@@ -343,6 +427,8 @@ FocusScope {
 	}
 
 	function requestQuitWindow() {
+		if (editor.busy)
+			return false
 		focusSink.forceActiveFocus()
 		if (effectiveDirty) {
 			creatingNew = false
@@ -354,14 +440,15 @@ FocusScope {
 		return true
 	}
 
-	function triggerSave() {
-		if (editor.busy)
+	function triggerSave(): bool {
+		if (!canSave)
 			return false
 		focusSink.forceActiveFocus()
 		if (editor.mode === "visual" && !commitSectionPending())
 			return false
-		if (hasBlockingError)
+		if (hasBlockingError || (!editor.dirty && (editor.selectedFileExists || isSubscribedProfile)))
 			return false
+		confirmingReset = false
 		editor.save()
 		return true
 	}
@@ -412,9 +499,8 @@ FocusScope {
 		if (!editor.dirty)
 			editor.open(Workspace.effectiveCwd)
 		profileSelect.value = editor.selectedFile
-		rawMutating = true
-		rawEditor.text = editor.rawText
-		rawMutating = false
+		syncRaw()
+		refreshPreview()
 		if (Boolean(Workspace.dialogArgs.confirmQuitWindow) && editor.dirty)
 			pendingDirtyAction = { type: "quitWindow" }
 	}
@@ -426,6 +512,11 @@ FocusScope {
 			return
 		}
 		if (event.key === Qt.Key_Escape) {
+			if (dialog.confirmingReset) {
+				dialog.confirmingReset = false
+				event.accepted = true
+				return
+			}
 			if (Boolean(dialog.pendingDirtyAction)) {
 				dialog.pendingDirtyAction = null
 				event.accepted = true
@@ -462,15 +553,32 @@ FocusScope {
 			profileSelect.value = dialog.editor.selectedFile
 			dialog.editingSubscription = false
 			dialog.confirmingDelete = false
+			dialog.confirmingReset = false
+			dialog.showChanges = false
+			dialog.syncRaw()
+			TextEditSupport.clearUndoHistory(rawEditor.textDocument)
+			dialog.refreshPreview()
 		}
-		function onRawTextChanged() {
-			if (!dialog.rawMutating && rawEditor.text !== dialog.editor.rawText) {
-				dialog.rawMutating = true
-				rawEditor.text = dialog.editor.rawText
-				dialog.rawMutating = false
+		function onModeChanged(): void { dialog.refreshPreview() }
+		function onRawTextChanged(): void {
+			if (dialog.editor.dirty)
+				dialog.previewText = ""
+			dialog.syncRaw()
+		}
+		function onOverrideResetRequested(target: var): void { dialog.requestReset(target, false) }
+		function onDraftReplaced(start: int, end: int): void {
+			dialog.confirmingReset = false
+			dialog.previewText = ""
+			dialog.resetSectionSubEditors()
+			TextEditSupport.clearUndoHistory(rawEditor.textDocument)
+			if (dialog.editor.mode === "json") {
+				rawEditor.select(Math.min(start, rawEditor.length), Math.min(end, rawEditor.length))
+				rawEditor.forceActiveFocus()
 			}
 		}
-		function onSaved() {
+		function onSaveFailed(): void { dialog.continueAfterSave = null }
+		function onSaved(): void {
+			dialog.previewText = ""
 			if (dialog.continueAfterSave !== null) {
 				const next = dialog.continueAfterSave
 				dialog.continueAfterSave = null
@@ -879,6 +987,7 @@ FocusScope {
 
 					Segmented {
 						id: modeTabs
+						enabled: !dialog.editor.busy
 						objectName: "configModeTabs"
 						anchors.verticalCenter: parent.verticalCenter
 						width: 156
@@ -1179,6 +1288,16 @@ FocusScope {
 					width: parent.width - 2 * Theme.dialogPadding
 					spacing: 8
 
+					Text {
+						visible: editSubUrlField.text.trim() !== dialog.selectedSubUrl
+						textFormat: Text.PlainText
+						width: parent.width
+						text: qsTr("Only use trusted sources. Changing the URL replaces the file, without transferring local changes.")
+						color: Theme.textMuted
+						font.pixelSize: Theme.smallFontSize
+						wrapMode: Text.Wrap
+					}
+
 					Item {
 						width: parent.width
 						height: Theme.fieldHeight
@@ -1378,8 +1497,7 @@ FocusScope {
 							text: dialog.isExternalProfile ? qsTr("Remove") : qsTr("Delete")
 							onClicked: {
 								dialog.confirmingDelete = false
-								dialog.resetSectionSubEditors()
-								dialog.editor.deleteProfile(dialog.editor.selectedFile)
+								dialog.guardOrRun({ type: "delete", file: dialog.editor.selectedFile })
 							}
 						}
 
@@ -1395,7 +1513,7 @@ FocusScope {
 			// Remote subscription status bar
 			Rectangle {
 				objectName: "configSubscriptionBar"
-				visible: !dialog.editor.loading && dialog.isSubscribedProfile
+				visible: !dialog.editor.loading && dialog.isSubscribedProfile && !dialog.editingSubscription && !dialog.creatingNew
 				width: parent.width
 				height: visible ? subBarColumn.implicitHeight + 16 : 0
 				color: Theme.codeBackground
@@ -1511,6 +1629,100 @@ FocusScope {
 						}
 					}
 
+					Flow {
+						width: parent.width
+						spacing: 6
+
+						CompactActionButton {
+							objectName: "configSubscriptionChangesButton"
+							text: qsTr("Modified: %1").arg(dialog.changes.length)
+							active: dialog.showChanges
+							enabled: dialog.changes.length > 0
+							onClicked: dialog.showChanges = !dialog.showChanges
+						}
+						CompactActionButton {
+							objectName: "configResetAllButton"
+							visible: !dialog.confirmingReset
+							text: qsTr("Reset all")
+							enabled: dialog.canReset && (dialog.changes.length > 0 || dialog.effectiveDirty)
+							onClicked: dialog.requestReset({}, true)
+						}
+						CompactActionButton {
+							objectName: "configUndoResetButton"
+							text: qsTr("Undo reset")
+							visible: dialog.editor.canUndoReset && !dialog.confirmingReset
+							enabled: dialog.canReset
+							onClicked: dialog.undoReset(false)
+						}
+						CompactActionButton {
+							objectName: "configRedoResetButton"
+							text: qsTr("Redo reset")
+							visible: dialog.editor.canRedoReset && !dialog.confirmingReset
+							enabled: dialog.canReset
+							onClicked: dialog.undoReset(true)
+						}
+						Text {
+							visible: dialog.confirmingReset
+							textFormat: Text.PlainText
+							text: qsTr("Replace the whole draft with the latest upstream version?")
+							color: Theme.text
+							font.pixelSize: Theme.smallFontSize
+							width: Math.min(implicitWidth, parent.width)
+							wrapMode: Text.Wrap
+						}
+						CompactActionButton {
+							objectName: "configConfirmResetAllButton"
+							visible: dialog.confirmingReset
+							text: qsTr("Reset all")
+							enabled: dialog.canReset
+							onClicked: dialog.requestReset({}, true)
+						}
+						CompactActionButton {
+							visible: dialog.confirmingReset
+							text: qsTr("Cancel")
+							onClicked: dialog.confirmingReset = false
+						}
+					}
+
+					ListView {
+						id: changesList
+						objectName: "configSubscriptionChanges"
+						visible: dialog.showChanges && dialog.changes.length > 0
+						width: parent.width
+						height: Math.min(3, count) * 30
+						clip: true
+						model: visible ? dialog.changes : []
+						ScrollBar.vertical: ThemedScrollBar {}
+						delegate: Item {
+							id: changeRow
+							required property int index
+							required property var modelData
+							width: changesList.width
+							height: 30
+							Text {
+								anchors { left: parent.left; right: resetItem.left; rightMargin: 6; verticalCenter: parent.verticalCenter }
+								textFormat: Text.PlainText
+								text: {
+									const change = changeRow.modelData
+									const kind = change.kind === "removed" ? qsTr("Removed")
+										: change.kind === "added" ? qsTr("Added") : qsTr("Modified")
+									const label = change.path.length ? JSON.stringify(change.path) : "#" + (changeRow.index + 1)
+									return kind + " — " + label
+								}
+								color: Theme.text
+								font.pixelSize: Theme.smallFontSize
+								elide: Text.ElideMiddle
+							}
+							CompactActionButton {
+								id: resetItem
+								anchors { right: parent.right; rightMargin: 10; verticalCenter: parent.verticalCenter }
+								text: changeRow.modelData.blocked ? qsTr("Reset conflicts") : qsTr("Reset")
+								enabled: dialog.canReset
+								onClicked: dialog.requestReset(changeRow.modelData.target, false)
+							}
+						}
+					}
+
 					Row {
 						objectName: "configSubscriptionErrorRow"
 						visible: dialog.selectedSubError !== ""
@@ -1547,10 +1759,10 @@ FocusScope {
 				spacing: 6
 
 				StatusBanner {
-					objectName: "configDetachWarningBanner"
+					objectName: "configSubscriptionDraftBanner"
 					visible: !dialog.editor.loading && dialog.isSubscribedProfile && dialog.effectiveDirty
 					tone: "warn"
-					message: qsTr("Unsaved local changes — saving will detach this profile from its remote subscription.")
+					message: qsTr("Unsaved changes. Save to apply structural edits only; formatting and comments are not saved.")
 				}
 
 				StatusBanner {
@@ -1603,6 +1815,7 @@ FocusScope {
 		// ---- Main Body (Visual Two-Pane OR Raw JSONC) ----
 		Item {
 			id: mainWorkspace
+			enabled: !dialog.editingSubscription && !dialog.creatingNew && !dialog.confirmingDelete
 			anchors {
 				top: topChrome.bottom
 				left: parent.left
@@ -1725,6 +1938,7 @@ FocusScope {
 					}
 					Loader {
 						id: sectionLoader
+						enabled: dialog.editor.canEdit && !dialog.editor.busy
 						x: 22
 						y: 18
 						width: sectionScroller.width - 44
@@ -1748,11 +1962,49 @@ FocusScope {
 				anchors.fill: parent
 				color: Theme.codeBackground
 
+				Row {
+					id: previewBar
+					visible: dialog.showingPreview
+					x: Theme.dialogPadding
+					spacing: 10
+					Text {
+						anchors.verticalCenter: parent.verticalCenter
+						textFormat: Text.PlainText
+						text: qsTr("Indented preview (read-only)")
+						color: Theme.textMuted
+						font.pixelSize: Theme.smallFontSize
+					}
+					DialogButton {
+						objectName: "configEditOriginalButton"
+						text: qsTr("Edit original")
+						small: true
+						activeFocusOnTab: true
+						onClicked: dialog.editOriginal()
+						Keys.onPressed: event => {
+							if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter || event.key === Qt.Key_Space) {
+								dialog.editOriginal()
+								event.accepted = true
+							}
+						}
+					}
+				}
+
+				Instantiator {
+					active: dialog.activeTextEdit.visible && dialog.activeTextEdit.length <= TextEditSupport.maxHighlightChars
+						&& dialog.editor.rawText.length <= TextEditSupport.maxHighlightChars
+					delegate: SyntaxHighlighter {
+						textEdit: dialog.activeTextEdit
+						definition: "JSON"
+						theme: Theme.syntaxTheme
+					}
+				}
+
 				Flickable {
 					id: jsonScroller
 					anchors.fill: parent
-					contentWidth: Math.max(width, gutterBox.width + rawEditor.contentWidth + 32)
-					contentHeight: Math.max(height, rawEditor.contentHeight + 28)
+					anchors.topMargin: previewBar.visible ? previewBar.height : 0
+					contentWidth: Math.max(width, gutterBox.width + dialog.activeTextEdit.contentWidth + 32)
+					contentHeight: Math.max(height, dialog.activeTextEdit.contentHeight + 28)
 					boundsBehavior: Flickable.StopAtBounds
 					clip: true
 
@@ -1789,8 +2041,32 @@ FocusScope {
 					}
 
 					TextEdit {
+						id: previewEditor
+						objectName: "configJsonPreview"
+						visible: dialog.showingPreview
+						text: dialog.previewText
+						readOnly: true
+						textFormat: TextEdit.PlainText
+						x: gutterBox.width + 14
+						y: 14
+						width: Math.max(jsonScroller.width - gutterBox.width - 28, contentWidth + 16)
+						height: Math.max(jsonScroller.height - 28, contentHeight)
+						selectByMouse: true
+						wrapMode: TextEdit.NoWrap
+						tabStopDistance: 16
+						color: Theme.text
+						selectionColor: Theme.selection
+						selectedTextColor: Theme.text
+						font { family: Theme.monoFamily; pixelSize: Theme.codeFontSize }
+						Accessible.name: qsTr("Indented preview (read-only)")
+					}
+
+					TextEdit {
 						id: rawEditor
 						objectName: "configRawJsonEditor"
+						visible: !dialog.showingPreview
+						enabled: visible && !dialog.editor.busy
+						readOnly: !dialog.editor.canEdit
 						textFormat: TextEdit.PlainText
 						x: gutterBox.width + 14
 						y: 14
@@ -1805,13 +2081,26 @@ FocusScope {
 						font { family: Theme.monoFamily; pixelSize: Theme.codeFontSize }
 						Accessible.name: qsTr("Raw JSONC configuration")
 						onTextChanged: {
-							if (!dialog.rawMutating && dialog.editor.mode === "json") {
+							if (!dialog.rawMutating && dialog.editor.mode === "json" && !dialog.showingPreview
+									&& text !== dialog.lastEditorText) {
+								dialog.lastEditorText = text
 								dialog.rawMutating = true
-								dialog.editor.setRawText(text)
+								dialog.editor.setRawText(text === dialog.syncedText ? dialog.syncedRaw : text)
 								dialog.rawMutating = false
 							}
 						}
+						Keys.onPressed: event => {
+							if (event.matches(StandardKey.Undo) && !rawEditor.canUndo && dialog.editor.canUndoReset) {
+								dialog.undoReset(false)
+								event.accepted = true
+							} else if (event.matches(StandardKey.Redo) && !rawEditor.canRedo && dialog.editor.canRedoReset) {
+								dialog.undoReset(true)
+								event.accepted = true
+							}
+						}
 						Keys.onTabPressed: event => {
+							if (rawEditor.readOnly || dialog.showingPreview || dialog.editor.mode !== "json")
+								return
 							rawEditor.insert(rawEditor.cursorPosition, "  ")
 							event.accepted = true
 						}
@@ -1869,7 +2158,6 @@ FocusScope {
 								dialog.pendingDirtyAction = null
 								focusSink.forceActiveFocus()
 								dialog.editor.discard()
-								dialog.resetSectionSubEditors()
 								dialog.executeAction(act)
 							}
 						}
@@ -1878,7 +2166,7 @@ FocusScope {
 							objectName: "configDirtySaveButton"
 							small: true
 							kind: DialogButton.Primary
-							enabled: !dialog.editor.busy && !dialog.hasBlockingError
+							enabled: dialog.canSave
 							text: qsTr("Save & Continue")
 							onClicked: {
 								const act = dialog.pendingDirtyAction
@@ -1939,7 +2227,6 @@ FocusScope {
 							dialog.pendingDirtyAction = null
 							focusSink.forceActiveFocus()
 							dialog.editor.discard()
-							dialog.resetSectionSubEditors()
 						}
 					}
 
@@ -1947,9 +2234,7 @@ FocusScope {
 						objectName: "configSaveButton"
 						kind: DialogButton.Primary
 						text: dialog.editor.saving ? qsTr("Saving…") : qsTr("Save")
-						enabled: !dialog.editor.busy
-							&& (dialog.effectiveDirty || !dialog.editor.selectedFileExists)
-							&& !dialog.hasBlockingError
+						enabled: dialog.canSave
 						onClicked: dialog.triggerSave()
 					}
 				}

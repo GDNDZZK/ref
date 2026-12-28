@@ -258,6 +258,7 @@ Column {
 				objectName: "variantOptionsEditor_" + varBox.providerId + "_" + varBox.modelKey + "_" + varBox.variantKey
 				width: parent.width
 				valueMode: "json"
+				subscriptionEditor: section.editor
 				keyPlaceholder: "reasoningEffort"
 				valuePlaceholder: "\"high\""
 				emptyText: qsTr("No variant fields")
@@ -590,6 +591,8 @@ Column {
 			Rectangle { width: parent.width; height: 1; color: Theme.border }
 
 			FormRow {
+				subscriptionEditor: section.editor
+				subscriptionPaths: [modelCard.mPath([])]
 				label: qsTr("Model key")
 				showDivider: true
 
@@ -619,6 +622,8 @@ Column {
 			}
 
 			FormRow {
+				subscriptionEditor: section.editor
+				subscriptionPaths: [modelCard.mPath(["id"])]
 				label: qsTr("API model ID")
 				badge: "id"
 				description: qsTr("Sent in API requests (defaults to the model key).")
@@ -645,6 +650,8 @@ Column {
 			}
 
 			FormRow {
+				subscriptionEditor: section.editor
+				subscriptionPaths: [modelCard.mPath(["name"])]
 				label: qsTr("Display name")
 				badge: "name"
 				showDivider: true
@@ -676,6 +683,8 @@ Column {
 			}
 
 			FormRow {
+				subscriptionEditor: section.editor
+				subscriptionPaths: [modelCard.mPath(["attachment"]), modelCard.mPath(["modalities", "input"])]
 				objectName: "modelAttachmentRow_" + modelCard.providerId + "_" + modelCard.modelKey
 				label: qsTr("Accepts image attachments")
 				badge: "attachment"
@@ -703,6 +712,8 @@ Column {
 			}
 
 			FormRow {
+				subscriptionEditor: section.editor
+				subscriptionPaths: [modelCard.mPath(["reasoning"]), modelCard.mPath(["thinking"])]
 				objectName: "modelReasoningRow_" + modelCard.providerId + "_" + modelCard.modelKey
 				label: qsTr("Reasoning model")
 				badge: "reasoning"
@@ -729,6 +740,8 @@ Column {
 			}
 
 			FormRow {
+				subscriptionEditor: section.editor
+				subscriptionPaths: [modelCard.mPath(["disabled"])]
 				label: qsTr("Disable model")
 				badge: "disabled"
 				controlWidth: 0
@@ -744,6 +757,8 @@ Column {
 			}
 
 			FormRow {
+				subscriptionEditor: section.editor
+				subscriptionPaths: [modelCard.mPath(["limit", "context"])]
 				label: qsTr("Context window")
 				badge: "limit.context"
 				controlWidth: 200
@@ -763,6 +778,8 @@ Column {
 			}
 
 			FormRow {
+				subscriptionEditor: section.editor
+				subscriptionPaths: [modelCard.mPath(["limit", "output"])]
 				label: qsTr("Max output tokens")
 				badge: "limit.output"
 				controlWidth: 200
@@ -781,6 +798,8 @@ Column {
 			}
 
 			FormRow {
+				subscriptionEditor: section.editor
+				subscriptionPaths: [modelCard.mPath(["limit", "compact"])]
 				label: qsTr("Recommended compaction tokens")
 				badge: "limit.compact"
 				controlWidth: 200
@@ -799,6 +818,8 @@ Column {
 			}
 
 			FormRow {
+				subscriptionEditor: section.editor
+				subscriptionPaths: [modelCard.mPath(["limit", "threshold"])]
 				label: qsTr("Auto-compaction threshold")
 				badge: "limit.threshold"
 				controlWidth: 200
@@ -820,6 +841,8 @@ Column {
 			}
 
 			FormRow {
+				subscriptionEditor: section.editor
+				subscriptionPaths: [modelCard.mPath(["temperature"])]
 				label: qsTr("Temperature")
 				badge: "temperature"
 				controlWidth: 180
@@ -849,6 +872,8 @@ Column {
 			}
 
 			FormRow {
+				subscriptionEditor: section.editor
+				subscriptionPaths: [modelCard.mPath(["top_p"])]
 				label: qsTr("Top-p")
 				badge: "top_p"
 				controlWidth: 180
@@ -878,6 +903,8 @@ Column {
 			}
 
 			FormRow {
+				subscriptionEditor: section.editor
+				subscriptionPaths: [modelCard.mPath(["headers"])]
 				label: qsTr("Model HTTP headers")
 				badge: "headers"
 				stacked: true
@@ -899,6 +926,8 @@ Column {
 			}
 
 			FormRow {
+				subscriptionEditor: section.editor
+				subscriptionPaths: [modelCard.mPath(["options"])]
 				label: qsTr("Model request options")
 				badge: "options"
 				description: qsTr("JSON request options (e.g. reasoningEffort, thinking, extraBody).")
@@ -910,6 +939,7 @@ Column {
 					objectName: "modelOptionsEditor_" + modelCard.providerId + "_" + modelCard.modelKey
 					width: parent.width
 					valueMode: "json"
+					subscriptionEditor: section.editor
 					keyPlaceholder: "reasoningEffort"
 					valuePlaceholder: "\"medium\""
 					emptyText: qsTr("No model request options")
@@ -921,6 +951,8 @@ Column {
 
 			// ---- Nested Variants CRUD ----
 			FormRow {
+				subscriptionEditor: section.editor
+				subscriptionPaths: [modelCard.mPath(["variants"])]
 				label: qsTr("Variants")
 				badge: "variants"
 				description: qsTr("Named option presets selected via provider/model#variant or /variant.")
@@ -1392,6 +1424,8 @@ Column {
 			Rectangle { width: parent.width; height: 1; color: Theme.border }
 
 			FormRow {
+				subscriptionEditor: section.editor
+				subscriptionPaths: [["provider", provCard.providerId]]
 				label: qsTr("Provider ID")
 				description: qsTr("Used as the prefix in provider/model references.")
 				showDivider: true
@@ -1423,6 +1457,8 @@ Column {
 			}
 
 			FormRow {
+				subscriptionEditor: section.editor
+				subscriptionPaths: [["provider", provCard.providerId, "name"]]
 				label: qsTr("Display name")
 				badge: "name"
 				showDivider: true
@@ -1457,6 +1493,8 @@ Column {
 			}
 
 			FormRow {
+				subscriptionEditor: section.editor
+				subscriptionPaths: [["provider", provCard.providerId, "api"]]
 				label: qsTr("API protocol")
 				badge: "api"
 				description: qsTr("chat, responses, anthropic, or an http(s):// base URL.")
@@ -1489,6 +1527,8 @@ Column {
 			}
 
 			FormRow {
+				subscriptionEditor: section.editor
+				subscriptionPaths: [["provider", provCard.providerId, "npm"]]
 				label: qsTr("SDK package")
 				badge: "npm"
 				description: qsTr("opencode SDK selector when api is unset.")
@@ -1522,6 +1562,8 @@ Column {
 			}
 
 			FormRow {
+				subscriptionEditor: section.editor
+				subscriptionPaths: [["provider", provCard.providerId, "options", "baseURL"], ["provider", provCard.providerId, "options", "baseUrl"], ["provider", provCard.providerId, "options", "base_url"]]
 				label: qsTr("Base URL")
 				badge: "options.baseURL"
 				showDivider: true
@@ -1548,6 +1590,8 @@ Column {
 			}
 
 			FormRow {
+				subscriptionEditor: section.editor
+				subscriptionPaths: [["provider", provCard.providerId, "options", "apiKey"], ["provider", provCard.providerId, "options", "api_key"]]
 				label: qsTr("API key")
 				badge: "options.apiKey"
 				description: qsTr("Literal key, {env:VAR}, or {file:…} secret path.")
@@ -1571,6 +1615,8 @@ Column {
 			}
 
 			FormRow {
+				subscriptionEditor: section.editor
+				subscriptionPaths: [["provider", provCard.providerId, "env"]]
 				label: qsTr("Fallback env variables")
 				badge: "env"
 				description: qsTr("Checked in order when options.apiKey is unset.")
@@ -1599,6 +1645,8 @@ Column {
 			}
 
 			FormRow {
+				subscriptionEditor: section.editor
+				subscriptionPaths: [["provider", provCard.providerId, "options", "setCacheKey"]]
 				label: qsTr("Send prompt cache key")
 				badge: "options.setCacheKey"
 				controlWidth: 0
@@ -1620,6 +1668,8 @@ Column {
 			}
 
 			FormRow {
+				subscriptionEditor: section.editor
+				subscriptionPaths: [["provider", provCard.providerId, "options", "chunkTimeout"]]
 				label: qsTr("Stream chunk timeout")
 				badge: "options.chunkTimeout"
 				description: qsTr("Milliseconds before an idle stream is retried (default 300000).")
@@ -1656,6 +1706,8 @@ Column {
 			}
 
 			FormRow {
+				subscriptionEditor: section.editor
+				subscriptionPaths: [["provider", provCard.providerId, "options", "proxy"]]
 				label: qsTr("Proxy")
 				badge: "options.proxy"
 				description: qsTr("Overrides the global proxy for requests to this provider (applies to localhost too).")
@@ -1705,6 +1757,8 @@ Column {
 			}
 
 			FormRow {
+				subscriptionEditor: section.editor
+				subscriptionPaths: [["provider", provCard.providerId, "options", "proxy"]]
 				visible: provCard.effectiveProxyMode === "custom"
 				label: qsTr("Proxy URL")
 				description: qsTr("Supports http://, https://, socks5://, socks5h://, socks4://, socks4a://, and {env:VAR}. Use socks5h:// or socks4a:// to proxy DNS queries.")
@@ -1747,6 +1801,8 @@ Column {
 			}
 
 			FormRow {
+				subscriptionEditor: section.editor
+				subscriptionPaths: [["provider", provCard.providerId, "options", "headers"]]
 				label: qsTr("HTTP headers")
 				badge: "options.headers"
 				stacked: true
@@ -1779,6 +1835,8 @@ Column {
 			}
 
 			FormRow {
+				subscriptionEditor: section.editor
+				subscriptionPaths: [["provider", provCard.providerId, "whitelist"]]
 				label: qsTr("Model whitelist")
 				badge: "whitelist"
 				stacked: true
@@ -1806,6 +1864,8 @@ Column {
 			}
 
 			FormRow {
+				subscriptionEditor: section.editor
+				subscriptionPaths: [["provider", provCard.providerId, "blacklist"]]
 				label: qsTr("Model blacklist")
 				badge: "blacklist"
 				stacked: true
@@ -1833,6 +1893,11 @@ Column {
 			}
 
 			FormRow {
+				subscriptionEditor: section.editor
+				subscriptionPaths: section.editor.subscriptionChanges
+					.filter(item => item.path.length >= 4 && item.path[0] === "provider" && item.path[1] === provCard.providerId
+						&& item.path[2] === "options" && !section.knownProviderOptionKeys.includes(item.path[3]))
+					.map(item => item.path.slice(0, 4))
 				label: qsTr("Extra provider options")
 				badge: "options.*"
 				description: qsTr("Additional vendor-specific fields under provider.<id>.options.")
@@ -1844,6 +1909,7 @@ Column {
 					objectName: "extraProviderOptionsEditor_" + provCard.providerId
 					width: parent.width
 					valueMode: "json"
+					subscriptionEditor: section.editor
 					keyPlaceholder: qsTr("Option key")
 					valuePlaceholder: qsTr("JSON value")
 					emptyText: qsTr("No extra options")

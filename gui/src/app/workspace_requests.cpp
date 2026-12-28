@@ -315,6 +315,11 @@ void Workspace::listDirs(const QString& path, const QJSValue& cb, const QString&
 
 void Workspace::reloadConfig(const QJSValue& cb)
 {
+	if(m_configEditor.isDirty() || m_configEditor.isBusy())
+	{
+		report(wrap(cb), false, tr("Finish editing the configuration before reloading or switching backends."));
+		return;
+	}
 	if(rejectIfReadOnly(cb))
 	{
 		return;
@@ -392,6 +397,11 @@ bool Workspace::isValidBackendUrl(const QString& url) const
 
 bool Workspace::switchBackend(const QString& url, const QString& token, bool saveAsDefault, bool keepExistingToken)
 {
+	if(m_configEditor.isDirty() || m_configEditor.isBusy())
+	{
+		toast(refgui::workspace::ToastLevel::Warn, tr("Finish editing the configuration before reloading or switching backends."));
+		return false;
+	}
 	const QString trimmedUrl = url.trimmed();
 	const QUrl parsed(trimmedUrl);
 	if(!parsed.isValid() || (parsed.scheme() != u"ws"_s && parsed.scheme() != u"wss"_s) || parsed.host().isEmpty())
@@ -420,6 +430,11 @@ bool Workspace::switchBackend(const QString& url, const QString& token, bool sav
 
 void Workspace::restoreDefaultBackend()
 {
+	if(m_configEditor.isDirty() || m_configEditor.isBusy())
+	{
+		toast(refgui::workspace::ToastLevel::Warn, tr("Finish editing the configuration before reloading or switching backends."));
+		return;
+	}
 	m_temporaryBackend.reset();
 	m_cliRemoteSource = false;
 	m_cliMockSource = false;

@@ -425,7 +425,9 @@ Column {
 
 				Rectangle {
 					id: customBadge
-					visible: card.isBuiltin && card.customized
+					readonly property var resetGroup: section.editor.selectedFileSubscribed && section.editor.draftSerial >= 0
+						? section.editor.resetGroup(["agent", card.agentName]) : null
+					visible: card.isBuiltin && (resetGroup ? resetGroup.available : card.customized)
 					anchors { left: nameText.right; leftMargin: 8; verticalCenter: parent.verticalCenter }
 					width: customBadgeText.implicitWidth + 12
 					height: 20
@@ -476,10 +478,16 @@ Column {
 				spacing: 6
 
 				TextButton {
-					visible: card.isBuiltin && card.customized
+					readonly property var resetGroup: section.editor.selectedFileSubscribed && section.editor.draftSerial >= 0
+						? section.editor.resetGroup(["agent", card.agentName]) : null
+					visible: card.isBuiltin && (resetGroup ? resetGroup.available : card.customized)
 					anchors.verticalCenter: parent.verticalCenter
 					text: qsTr("Reset override")
 					onClicked: {
+						if (resetGroup) {
+							section.editor.overrideResetRequested(resetGroup)
+							return
+						}
 						section.forceActiveFocus()
 						section.editor.removeAt(["agent", card.agentName])
 						card.resetCardState()
@@ -510,6 +518,8 @@ Column {
 			Rectangle { width: parent.width; height: 1; color: Theme.border }
 
 			FormRow {
+				subscriptionEditor: section.editor
+				subscriptionPaths: [["agent", card.agentName]]
 				visible: !card.isBuiltin
 				label: qsTr("Agent name")
 				showDivider: true
@@ -540,6 +550,8 @@ Column {
 			}
 
 			FormRow {
+				subscriptionEditor: section.editor
+				subscriptionPaths: [["agent", card.agentName, "description"]]
 				label: qsTr("Description")
 				badge: "description"
 				showDivider: true
@@ -561,6 +573,8 @@ Column {
 			}
 
 			FormRow {
+				subscriptionEditor: section.editor
+				subscriptionPaths: [["agent", card.agentName, "display_description"]]
 				label: qsTr("Display description")
 				description: qsTr("Shown in agent lists instead of Description. Models always receive Description.")
 				badge: "display_description"
@@ -583,6 +597,8 @@ Column {
 			}
 
 			FormRow {
+				subscriptionEditor: section.editor
+				subscriptionPaths: [["agent", card.agentName, "model"]]
 				label: qsTr("Default model")
 				badge: "model"
 				showDivider: true
@@ -606,6 +622,8 @@ Column {
 			}
 
 			FormRow {
+				subscriptionEditor: section.editor
+				subscriptionPaths: [["agent", card.agentName, "variant"]]
 				label: qsTr("Default variant")
 				badge: "variant"
 				showDivider: true
@@ -628,6 +646,8 @@ Column {
 			}
 
 			FormRow {
+				subscriptionEditor: section.editor
+				subscriptionPaths: [["agent", card.agentName, "mode"]]
 				label: qsTr("Mode")
 				badge: "mode"
 				description: qsTr("opencode compatibility mode (primary, subagent, all).")
@@ -651,6 +671,8 @@ Column {
 			}
 
 			FormRow {
+				subscriptionEditor: section.editor
+				subscriptionPaths: [["agent", card.agentName, "color"]]
 				label: qsTr("Badge color")
 				badge: "color"
 				stacked: true
@@ -669,6 +691,8 @@ Column {
 			}
 
 			FormRow {
+				subscriptionEditor: section.editor
+				subscriptionPaths: [["agent", card.agentName, "creatable"]]
 				label: qsTr("Creatable by peers")
 				badge: "creatable"
 				description: qsTr("Allow other sessions to create sessions with this agent.")
@@ -685,6 +709,8 @@ Column {
 			}
 
 			FormRow {
+				subscriptionEditor: section.editor
+				subscriptionPaths: [["agent", card.agentName, "can_spawn"], ["agent", card.agentName, "spawn"]]
 				label: qsTr("Can spawn sessions")
 				badge: "can_spawn"
 				description: qsTr("Grants create_session, resume_session, and close_session tools.")
@@ -705,6 +731,8 @@ Column {
 			}
 
 			FormRow {
+				subscriptionEditor: section.editor
+				subscriptionPaths: [["agent", card.agentName, "hidden"]]
 				label: qsTr("Hidden")
 				badge: "hidden"
 				description: qsTr("Hide from agent picker and peer session lists.")
@@ -721,6 +749,8 @@ Column {
 			}
 
 			FormRow {
+				subscriptionEditor: section.editor
+				subscriptionPaths: [["agent", card.agentName, "disable"], ["agent", card.agentName, "disabled"]]
 				label: qsTr("Disable agent")
 				badge: "disable"
 				description: qsTr("Remove this agent from runtime availability.")
@@ -741,6 +771,8 @@ Column {
 			}
 
 			FormRow {
+				subscriptionEditor: section.editor
+				subscriptionPaths: [["agent", card.agentName, "temperature"]]
 				label: qsTr("Temperature")
 				badge: "temperature"
 				controlWidth: 180
@@ -769,6 +801,8 @@ Column {
 			}
 
 			FormRow {
+				subscriptionEditor: section.editor
+				subscriptionPaths: [["agent", card.agentName, "top_p"]]
 				label: qsTr("Top-p")
 				badge: "top_p"
 				controlWidth: 180
@@ -797,6 +831,8 @@ Column {
 			}
 
 			FormRow {
+				subscriptionEditor: section.editor
+				subscriptionPaths: [["agent", card.agentName, "prompt"]]
 				label: qsTr("System prompt")
 				badge: "prompt"
 				description: qsTr("Placed at the start of the system prompt. Use {file:./prompts/name.md} for external files.")
@@ -815,6 +851,8 @@ Column {
 			}
 
 			FormRow {
+				subscriptionEditor: section.editor
+				subscriptionPaths: [["agent", card.agentName, "options"]]
 				label: qsTr("Request options")
 				badge: "options"
 				description: qsTr("Extra JSON request body fields merged over model options.")
@@ -831,6 +869,7 @@ Column {
 					objectName: "agentOptionsEditor_" + card.agentName
 					width: parent.width
 					valueMode: "json"
+					subscriptionEditor: section.editor
 					keyPlaceholder: qsTr("Key (e.g. reasoningEffort)")
 					valuePlaceholder: qsTr("JSON value (e.g. \"high\")")
 					emptyText: qsTr("No extra request options")
@@ -841,6 +880,8 @@ Column {
 			}
 
 			FormRow {
+				subscriptionEditor: section.editor
+				subscriptionPaths: [["agent", card.agentName, "permission"]]
 				label: qsTr("Permission overrides")
 				badge: "permission"
 				description: qsTr("Evaluated after global permissions (takes priority over global rules).")
@@ -864,6 +905,8 @@ Column {
 			}
 
 			FormRow {
+				subscriptionEditor: section.editor
+				subscriptionPaths: [["agent", card.agentName, "delay"]]
 				label: qsTr("Tool delay overrides")
 				badge: "delay"
 				description: qsTr("Checked before global delays.")

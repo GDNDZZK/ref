@@ -45,6 +45,7 @@ refgui_add_test(tst_main_window
 		${PROJECT_SOURCE_DIR}/src/app/shimmer_text_item.cpp
 		${PROJECT_SOURCE_DIR}/src/app/shimmer_text_item.h
 		${PROJECT_SOURCE_DIR}/src/app/system_fonts.h
+		${PROJECT_SOURCE_DIR}/src/app/text_edit_support.cpp
 		${PROJECT_SOURCE_DIR}/src/app/text_edit_support.h
 		${PROJECT_SOURCE_DIR}/src/app/tile_model.cpp
 		${PROJECT_SOURCE_DIR}/src/app/tile_model.h

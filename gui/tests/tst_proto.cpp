@@ -98,7 +98,24 @@ void checkResponseResult(const QString& name, const QJsonObject& result)
 	{
 		QVERIFY(parseReloadConfigResult(result));
 	}
-	else if(name == u"response_get_config_files" || name == u"response_set_config_subscription" || name == u"response_refresh_config_subscription")
+	else if(name == u"response_preview_config_reset")
+	{
+		const auto preview = parsedOrFail(parseConfigResetPreviewResult(result));
+		QCOMPARE(preview.releaseIds, QStringList{u"change-1"_s});
+		QCOMPARE(preview.changes.size(), 1);
+		QVERIFY(!preview.changes.first().id);
+		QCOMPARE(preview.changes.first().path, QStringList{u"extra"_s});
+	}
+	else if(name == u"response_save_config_file")
+	{
+		const auto files = parsedOrFail(parseConfigFilesResult(result));
+		QVERIFY(files.subscriptionEdits);
+		QCOMPARE(files.subscriptionEdits->revision, u"rev-2"_s);
+		QCOMPARE(files.subscriptionEdits->changes.size(), 1);
+		QCOMPARE(files.subscriptionEdits->changes.first().kind, u"removed"_s);
+	}
+	else if(name == u"response_get_config_files" || name == u"response_set_config_subscription" || name == u"response_refresh_config_subscription"
+	        || name == u"response_create_config_file" || name == u"response_delete_config_file" || name == u"response_select_config_file")
 	{
 		QVERIFY(parseConfigFilesResult(result));
 	}
@@ -312,8 +329,14 @@ private slots:
 		QCOMPARE(request::getConfigFiles(std::nullopt, u"/home/user/project"_s), withoutId(u"get_config_files"_s));
 		QVERIFY(!request::getConfigFiles().contains(u"file"_s));
 		QVERIFY(!request::getConfigFiles().contains(u"cwd"_s));
-		QCOMPARE(request::saveConfigFile(u"ref.json"_s, u"{\n  \"$name\": \"Work\",\n  \"model\": \"anthropic/claude-sonnet-4\"\n}\n"_s, u"/home/user/project"_s),
-		         withoutId(u"save_config_file"_s));
+		QCOMPARE(request::saveConfigFile(u"ref.json"_s, u"{\n  \"$name\": \"Work\",\n  \"model\": \"anthropic/claude-sonnet-4\"\n}\n"_s, u"/home/user/project"_s,
+		                                 u"rev-1"_s, {u"change-1"_s}), withoutId(u"save_config_file"_s));
+		QVERIFY(!request::saveConfigFile(u"ref.json"_s, u"{}"_s).contains(u"release_ids"_s));
+		const ResetTarget items{.ids = {u"change-1"_s}, .draftPaths = {{u"local"_s}}};
+		QCOMPARE(request::previewConfigReset(u"ref.json"_s, u"rev-1"_s, u"{\"model\":\"p/a\",\"local\":true,\"extra\":false}\n"_s, {}, items),
+		         withoutId(u"preview_config_reset"_s));
+		const auto all = request::previewConfigReset(u"ref.json"_s, u"v"_s, u"{}"_s, {}, {.all = true});
+		QCOMPARE(all.value(u"target"_s).toObject().size(), 1);
 		QCOMPARE(request::createConfigFile(u"Experiment"_s, true, std::nullopt, u"/home/user/project"_s), withoutId(u"create_config_file"_s));
 		const ConfigSubscriptionInput subInput{
 			.name = u"Team config"_s,
@@ -327,7 +350,7 @@ private slots:
 		QCOMPARE(createSubReq.value(u"file"_s).toString(), u"team.json"_s);
 		QCOMPARE(createSubReq.value(u"subscription"_s).toObject().value(u"url"_s).toString(), u"https://example.com/ref.json"_s);
 		QCOMPARE(createSubReq.value(u"subscription"_s).toObject().value(u"interval_minutes"_s).toInt(), 60);
-		QCOMPARE(request::setConfigSubscription(u"ref.json"_s, subInput, u"/home/user/project"_s), withoutId(u"set_config_subscription"_s));
+		QCOMPARE(request::setConfigSubscription(u"ref.json"_s, subInput, u"/home/user/project"_s, u"rev-1"_s), withoutId(u"set_config_subscription"_s));
 		const QJsonObject unlinkReq = request::setConfigSubscription(u"ref.json"_s, std::nullopt);
 		QVERIFY(!unlinkReq.contains(u"subscription"_s));
 		QVERIFY(!unlinkReq.contains(u"cwd"_s));
@@ -441,6 +464,10 @@ private slots:
 
 		const QJsonObject filesFrame = fixtureObject(u"server_frame"_s, u"response_get_config_files"_s);
 		const ConfigFilesInfo files = parsedOrFail(parseConfigFilesResult(filesFrame.value(u"result"_s).toObject()));
+		QVERIFY(files.subscriptionEdits);
+		QCOMPARE(files.subscriptionEdits->revision, u"rev-1"_s);
+		QCOMPARE(files.subscriptionEdits->changes.size(), 1);
+		QCOMPARE(files.subscriptionEdits->changes.first().kind, u"set"_s);
 		QCOMPARE(files.configDir, u"/home/user/.config/ref"_s);
 		QCOMPARE(files.selectedFile, u"ref.json"_s);
 		QCOMPARE(files.files.size(), 2);
@@ -500,6 +527,35 @@ private slots:
 
 	void malformedConfigIsAnError()
 	{
+		auto files = fixtureObject(u"server_frame"_s, u"response_get_config_files"_s).value(u"result"_s).toObject();
+		auto mismatched = files;
+		mismatched.insert(u"selected_file"_s, u"unknown.json"_s);
+		QVERIFY(!parseConfigFilesResult(mismatched));
+		auto edits = files.take(u"subscription_edits"_s).toObject();
+		QVERIFY(parseConfigFilesResult(files));
+		edits.insert(u"status"_s, u"unknown"_s);
+		files.insert(u"subscription_edits"_s, edits);
+		QVERIFY(!parseConfigFilesResult(files));
+		edits.insert(u"status"_s, u"ready"_s);
+		const QJsonValue item = edits.value(u"changes"_s).toArray().first();
+		edits.insert(u"changes"_s, QJsonArray{item, item});
+		files.insert(u"subscription_edits"_s, edits);
+		QVERIFY(!parseConfigFilesResult(files));
+		auto preview = fixtureObject(u"server_frame"_s, u"response_preview_config_reset"_s).value(u"result"_s).toObject();
+		for(const auto& key : {u"revision"_s, u"release_ids"_s, u"changes"_s, u"raw_text"_s})
+		{
+			auto bad = preview;
+			bad.remove(key);
+			QVERIFY(!parseConfigResetPreviewResult(bad));
+		}
+		preview.insert(u"raw_text"_s, u"[]"_s);
+		QVERIFY(!parseConfigResetPreviewResult(preview));
+		preview.insert(u"raw_text"_s, u"{\"a\":1/**/2}"_s);
+		QVERIFY(!parseConfigResetPreviewResult(preview));
+		preview.insert(u"raw_text"_s, u"{/*comment*/\"a\":null,}"_s);
+		QVERIFY(parseConfigResetPreviewResult(preview));
+		preview.insert(u"release_ids"_s, QJsonArray{u"x"_s, u"x"_s});
+		QVERIFY(!parseConfigResetPreviewResult(preview));
 		QVERIFY(!parseConfigResult({{u"config"_s, QJsonObject{{u"agents"_s, QJsonArray{1}}}}}));
 		QVERIFY(!parseMcpResult({{u"servers"_s, QJsonArray{QJsonObject{{u"name"_s, u"x"_s}}}}})); // no status
 	}

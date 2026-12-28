@@ -11,8 +11,19 @@ class TextEditSupport : public QObject
 	Q_OBJECT
 	QML_ELEMENT
 	QML_SINGLETON
+	Q_PROPERTY(int maxHighlightChars READ maxHighlightChars CONSTANT)
 
 public:
+	int maxHighlightChars() const;
+	Q_INVOKABLE QString indentedConfigPreview(const QString& rawText) const;
+	Q_INVOKABLE void clearUndoHistory(QQuickTextDocument* document) const
+	{
+		if(document && document->textDocument())
+		{
+			document->textDocument()->clearUndoRedoStacks();
+		}
+	}
+
 	Q_INVOKABLE void disableUndoRedo(QQuickTextDocument* document) const
 	{
 		if(document && document->textDocument())

@@ -66,7 +66,10 @@ QJsonObject mcpStatus(const std::optional<QString>& cwd);
 QJsonObject listDirs(const QString& path, const std::optional<QString>& cwd = {}, bool includeFiles = false);
 QJsonObject reloadConfig(const std::optional<QString>& cwd = {});
 QJsonObject getConfigFiles(const std::optional<QString>& file = {}, const std::optional<QString>& cwd = {});
-QJsonObject saveConfigFile(const QString& file, const QString& content, const std::optional<QString>& cwd = {});
+QJsonObject previewConfigReset(const QString& file, const QString& expectedRevision, const QString& content,
+                               const QStringList& releaseIds, const ResetTarget& target);
+QJsonObject saveConfigFile(const QString& file, const QString& content, const std::optional<QString>& cwd = {},
+    const std::optional<QString>& expectedRevision = {}, const QStringList& releaseIds = {});
 QJsonObject createConfigFile(const std::optional<QString>& label,
                              bool cloneCurrent,
                              const std::optional<QString>& content = {},
@@ -74,10 +77,12 @@ QJsonObject createConfigFile(const std::optional<QString>& label,
                              const std::optional<QString>& file = {},
                              const std::optional<ConfigSubscriptionInput>& subscription = {});
 QJsonObject selectConfigFile(const QString& file, const std::optional<QString>& cwd = {});
-QJsonObject deleteConfigFile(const QString& file, const std::optional<QString>& cwd = {});
+QJsonObject deleteConfigFile(const QString& file, const std::optional<QString>& cwd = {},
+    const std::optional<QString>& expectedRevision = {});
 QJsonObject setConfigSubscription(const QString& file,
                                   const std::optional<ConfigSubscriptionInput>& subscription,
-                                  const std::optional<QString>& cwd = {});
+                                  const std::optional<QString>& cwd = {},
+    const std::optional<QString>& expectedRevision = {});
 QJsonObject refreshConfigSubscription(const QString& file, const std::optional<QString>& cwd = {});
 QJsonObject listBinaries(const QString& query, const std::optional<int>& limit = {});
 QJsonObject completeShell(const QString& cwd,

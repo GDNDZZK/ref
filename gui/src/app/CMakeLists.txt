@@ -41,6 +41,7 @@ qt_add_qml_module(ref-gui
 		shimmer_text_item.cpp
 		shimmer_text_item.h
 		system_fonts.h
+		text_edit_support.cpp
 		text_edit_support.h
 		tool_info.h
 		tile_model.cpp
