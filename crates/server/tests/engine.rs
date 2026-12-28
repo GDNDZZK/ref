@@ -4,9 +4,10 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use common::*;
 use ref_llm::ApiKind::{self, Anthropic, OpenAIChat, OpenAIResponses};
 use ref_proto::{
-    ImageData, MessageSource, Part, Request, Role, SessionEvent, SessionStatus, ToolState,
+    ImageData, MessageSource, NotifyKind, Part, Request, Role, ServerFrame, SessionEvent,
+    SessionStatus, ToolState,
 };
-use ref_server::hub::Hub;
+use ref_server::hub::{Conn, Hub};
 use ref_server::session::{PermReply, Session};
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -2906,6 +2907,626 @@ async fn missing_attachment_preserves_history_and_queue() {
     assert!(r["image"] == json!(shared));
 }
 
+const RATE_LIMIT: u16 = 429;
+const TOO_LARGE: u16 = 413;
+const JSON_OK: u16 = 200;
+const PUBLIC_RATE: &str = "HTTP 429: model request failed";
+const PUBLIC_FAILURE: &str = "Model request failed";
+const PUBLIC_LIMIT: &str = "Model context limit exceeded";
+
+#[derive(Clone, Default)]
+struct PrivateLog(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for PrivateLog {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl PrivateLog {
+    fn take(&self) -> String {
+        String::from_utf8(std::mem::take(&mut *self.0.lock().unwrap()))
+            .unwrap_or_else(|_| panic!("invalid trace encoding"))
+    }
+}
+
+// A process-wide subscriber sees the spawned engine and blocking workers too.
+// Never forward the child's stdout, stderr or trace (including on a panic).
+async fn private_process(test: &str) -> Option<PrivateLog> {
+    const CHILD: &str = "REF_PRIVATE_TEST";
+    assert!(
+        std::env::var_os("REF_DUMP_REQUESTS").is_none(),
+        "dump enabled"
+    );
+    if std::env::var(CHILD).as_deref() != Ok(test) {
+        let home = temp_dir("diagnostics");
+        let mut cmd = tokio::process::Command::new(std::env::current_exe().unwrap());
+        cmd.args(["--exact", test, "--test-threads=1"])
+            .current_dir(&home)
+            .env_clear()
+            .env_remove("REF_DUMP_REQUESTS")
+            .env(CHILD, test)
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .env("TMPDIR", &home)
+            .env("TEMP", &home)
+            .env("TMP", &home)
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true);
+        #[cfg(windows)]
+        if let Some(system) = std::env::var_os("SystemRoot") {
+            cmd.env("SystemRoot", system);
+        }
+        let result = tokio::time::timeout(Duration::from_secs(120), cmd.output()).await;
+        assert!(
+            std::fs::remove_dir_all(home).is_ok(),
+            "fixture cleanup failed"
+        );
+        let Ok(Ok(output)) = result else {
+            panic!("isolated fixture failed")
+        };
+        let report = String::from_utf8_lossy(&output.stdout);
+        if !output.status.success() {
+            for id in ["private material", "private URI", "private reference"] {
+                if report.contains(id) {
+                    panic!("{id} in diagnostics");
+                }
+            }
+            panic!("isolated check failed");
+        }
+        assert!(report.contains("1 passed;"), "isolated check missing");
+        return None;
+    }
+
+    let log = PrivateLog::default();
+    let writer = log.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::DEBUG)
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    assert!(tracing::subscriber::set_global_default(subscriber).is_ok());
+    tokio::spawn(async {
+        tracing::debug!("capture-debug");
+        tracing::info!("capture-info");
+        tracing::warn!("capture-warn");
+    })
+    .await
+    .unwrap_or_else(|_| panic!("trace probe failed"));
+    let captured = log.take();
+    for probe in ["capture-debug", "capture-info", "capture-warn"] {
+        assert!(captured.contains(probe), "trace probe missing");
+    }
+    Some(log)
+}
+
+async fn diagnostic_session(mut cfg: ref_config::Config, attempts: u32) -> (Arc<Hub>, Arc<Session>) {
+    let root = std::env::current_dir()
+        .unwrap()
+        .join(ref_server::util::random_hex(8));
+    let work = root.join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    cfg.project_root = Some(dunce::canonicalize(&work).unwrap());
+    let mut opts = hub_options(cfg, &root);
+    opts.retry_limit = Some(attempts);
+    let hub = Hub::new(opts);
+    let s = session(&hub, &work, MAIN_SESSION, BUILD).await;
+    (hub, s)
+}
+
+async fn notifications(hub: &Arc<Hub>) -> Arc<Conn> {
+    let conn = hello_conn(hub);
+    let req = Request::SetNotify {
+        kinds: vec![NotifyKind::TurnError, NotifyKind::TurnDone],
+    };
+    call(hub, &conn, req).await;
+    conn
+}
+
+fn check_notes(conn: &Conn, expected: &[(NotifyKind, Option<&str>)], needles: &[String]) {
+    let frames = conn.out.drain();
+    assert_private(&json!(frames).to_string(), needles);
+    let found = frames.iter().filter_map(|frame| match frame {
+        ServerFrame::Notify { notify_kind, detail, .. } => Some((*notify_kind, detail.as_deref())),
+        _ => None,
+    });
+    assert!(found.eq(expected.iter().copied()), "terminal notification");
+}
+
+fn check_failed(s: &Arc<Session>, expected: &str, needles: &[String]) {
+    let info = s.info();
+    assert_private(&json!(info).to_string(), needles);
+    assert!(info.last_error.as_deref() == Some(expected));
+    let history = messages(s);
+    let last = history.last().unwrap();
+    assert!(last.role == Role::Assistant && last.error.as_deref() == Some(expected));
+    assert_private(last.error.as_deref().unwrap(), needles);
+}
+
+async fn check_reopen(hub: &Arc<Hub>, s: &Session, expected: &str, needles: &[String]) {
+    let conn = hello_conn(hub);
+    call(hub, &conn, Request::Close { session_id: s.id.clone() }).await;
+    let saved = hub.store.load(&s.id).unwrap_or_else(|_| panic!("readback failed"));
+    assert!(saved.info.last_error.as_deref() == Some(expected));
+    assert!(saved.messages.last().unwrap().error.as_deref() == Some(expected));
+    let snapshot = call(hub, &conn, attach_request(s, None)).await;
+    assert_private(&snapshot.to_string(), needles);
+    assert!(snapshot["snapshot"]["info"]["last_error"] == expected);
+    let req = Request::Messages {
+        session_id: s.id.clone(),
+        before: None,
+        start_seq: Some(0),
+        end_seq: Some(saved.messages.len() as u64),
+        limit: None,
+    };
+    let page = call(hub, &conn, req).await;
+    assert_private(&page.to_string(), needles);
+    assert!(page["messages"].as_array().unwrap().last().unwrap()["error"] == expected);
+}
+
+fn rate_limited(message: &str) -> Reply {
+    Reply::StatusWithHeaders(
+        RATE_LIMIT,
+        vec![("retry-after".into(), "30".into())],
+        json!({"error":{"message":message,"retry_after":60}}).to_string(),
+    )
+}
+
+fn echoed_uri(body: &Value) -> String {
+    let serialized = body.to_string();
+    let (_, suffix) = serialized.split_once("![image1](").expect("upstream marker");
+    suffix.split_once(')').expect("closed marker").0.into()
+}
+
+#[derive(Clone, Copy)]
+enum RetryEnd {
+    Exhaust,
+    Recover,
+    Abort,
+    ChangePermission,
+}
+
+async fn private_retry(end: RetryEnd, log: &PrivateLog) {
+    let image = tiny_png(93);
+    let data = image.data.clone();
+    let m = mock(Arc::new(move |n, body| match (n, end) {
+        (0, _) => {
+            let uri = echoed_uri(body);
+            rate_limited(&format!("{uri} {ECHO_MARKER} too many tokens. Please try again in 90s"))
+        }
+        (1, RetryEnd::Exhaust) => rate_limited(&data),
+        _ => Reply::Text("ok".into()),
+    }))
+    .await;
+    let (hub, s) = diagnostic_session(vision_config(&m), 2).await;
+    let conn = attached_conn(&hub, &s).await;
+    let watch = hello_conn(&hub);
+    watch.lock().readonly = true;
+    call(&hub, &watch, attach_request(&s, None)).await;
+    assert!(watch.lock().watch.contains(&s.id));
+    let notes = notifications(&hub).await;
+    let needles = private_needles(&hub, &image);
+    let began = ref_proto::now_ms();
+    let request = image_prompt(&s, "retry", std::slice::from_ref(&image));
+    let posted = call(&hub, &conn, request).await;
+    wait_session(&s, "protected retry", |s| {
+        matches!(s.info().status, SessionStatus::Retrying { .. })
+    }).await;
+    let first = &m.bodies()[0];
+    let path = original_path(&hub, &image);
+    let uri = reqwest::Url::parse(&echoed_uri(first)).unwrap();
+    assert!(uri.to_file_path().unwrap() == dunce::canonicalize(&path).unwrap());
+    assert!(first.to_string().contains(&image.data));
+    let retry = s.info().status;
+    assert!(matches!(retry, SessionStatus::Retrying { attempt: 1, next_at, .. }
+        if next_at >= began + 30_000 && next_at <= ref_proto::now_ms() + 30_000));
+    check_notes(&notes, &[], &needles);
+    match end {
+        RetryEnd::Abort => ref_server::engine::abort(&hub, &s, true),
+        RetryEnd::ChangePermission => {
+            Arc::make_mut(&mut s.lock().cfg).permission = perms(json!({"read":"deny"}));
+            assert!(ref_server::engine::retry_now(&s));
+        }
+        RetryEnd::Exhaust | RetryEnd::Recover => {
+            make_writable(&path);
+            std::fs::remove_file(path).unwrap();
+            let req = Request::RetryNow { session_id: s.id.clone() };
+            assert!(call(&hub, &conn, req).await["retried"] == true);
+        }
+    }
+    wait_idle(&s).await;
+    let resent = matches!(end, RetryEnd::Exhaust | RetryEnd::Recover);
+    assert_eq!(m.count(), 1 + usize::from(resent));
+    if resent {
+        let second = m.bodies()[1].to_string();
+        assert!(second.contains("[image unavailable]"));
+        assert_private(&second, &needles);
+        let mid = posted["message_id"].as_str().unwrap();
+        let missing = ref_server::api::handle(&hub, &conn, get_attachment(&s, mid)).await;
+        assert!(matches!(missing, Err(e) if e.code == Some("attachment_missing")));
+    }
+    assert_private(&log.take(), &needles);
+    assert!(matches!(retry, SessionStatus::Retrying { error, .. } if error == PUBLIC_RATE));
+    let failure = match end {
+        RetryEnd::Exhaust => Some(PUBLIC_RATE),
+        RetryEnd::ChangePermission => Some("Session or model configuration changed; please retry."),
+        _ => None,
+    };
+    for observer in [&conn, &watch] {
+        let evs = events(observer);
+        assert_private(&json!(evs).to_string(), &needles);
+        assert!(evs.iter().any(|ev| matches!(
+            ev,
+            SessionEvent::Info { info } if matches!(
+                &info.status, SessionStatus::Retrying { error, .. } if error == PUBLIC_RATE
+            )
+        )));
+        let errors = evs.iter().filter_map(|ev| match ev {
+            SessionEvent::Error { text } => Some(text.as_str()),
+            _ => None,
+        });
+        assert!(errors.eq(failure));
+    }
+    if let Some(reason) = failure {
+        check_failed(&s, reason, &needles);
+        check_notes(&notes, &[(NotifyKind::TurnError, Some(reason))], &needles);
+        if matches!(end, RetryEnd::Exhaust) {
+            check_reopen(&hub, &s, reason, &needles).await;
+            let reopened = hub.session(&s.id).unwrap();
+            prompt(&hub, &reopened, "next");
+            wait_idle(&reopened).await;
+            assert!(reopened.info().last_error.is_none() && last_text(&reopened) == "ok");
+            check_notes(&notes, &[(NotifyKind::TurnDone, None)], &needles);
+        }
+    } else {
+        assert!(s.info().last_error.is_none());
+        if matches!(end, RetryEnd::Recover) {
+            assert!(last_text(&s) == "ok");
+            check_notes(&notes, &[(NotifyKind::TurnDone, None)], &needles);
+        } else {
+            check_notes(&notes, &[], &needles);
+        }
+    }
+}
+
+async fn error_transports(log: &PrivateLog) {
+    let image = tiny_png(94);
+    let error = json!({"message":ECHO_MARKER,"type":"upstream_error"});
+    let failed = json!({"type":"response.failed","response":{"error":error}});
+    let anthropic = json!({"type":"error","error":error});
+    let fragment = &image.data[image.data.len() - 16..];
+    let encoded = format!("{fragment} file%3A%2F%2F%2F{ECHO_MARKER}{}", "x".repeat(2500));
+    let partial = json!({"choices":[{"index":0,"delta":{"content":"partial"}}]});
+    for (api, reply, expected) in [
+        (OpenAIChat, Reply::Status(RATE_LIMIT, encoded), PUBLIC_RATE),
+        (
+            OpenAIChat,
+            Reply::Status(JSON_OK, json!({"error":error}).to_string()),
+            PUBLIC_FAILURE,
+        ),
+        (
+            OpenAIChat,
+            Reply::Status(JSON_OK, json!({"body":ECHO_MARKER}).to_string()),
+            PUBLIC_FAILURE,
+        ),
+        (OpenAIChat, Reply::StreamError(error), PUBLIC_FAILURE),
+        (
+            OpenAIResponses,
+            Reply::RawSse(format!("data: {failed}\n\n")),
+            PUBLIC_FAILURE,
+        ),
+        (
+            Anthropic,
+            Reply::RawSse(format!("data: {anthropic}\n\n")),
+            PUBLIC_FAILURE,
+        ),
+        (
+            OpenAIChat,
+            Reply::RawSse(format!("data: {partial}\n\n")),
+            PUBLIC_FAILURE,
+        ),
+        (OpenAIChat, Reply::Disconnect, PUBLIC_FAILURE),
+    ] {
+        let m = mock(Arc::new(move |_, _| reply.clone())).await;
+        let (hub, s) = diagnostic_session(api_config(&m, api, true), 1).await;
+        let needles = private_needles(&hub, &image);
+        let conn = attached_conn(&hub, &s).await;
+        let request = image_prompt(&s, "format", std::slice::from_ref(&image));
+        call(&hub, &conn, request).await;
+        wait_idle(&s).await;
+        assert_eq!(m.count(), 1);
+        assert!(m.bodies()[0].to_string().contains(&image.data));
+        assert_private(&log.take(), &needles);
+        assert_private(&json!(events(&conn)).to_string(), &needles);
+        check_failed(&s, expected, &needles);
+    }
+
+    // The invalid line must neither get logged nor hide the following delta.
+    let m = mock(Arc::new(move |_, _| {
+        let chunk = json!({"choices":[{"index":0,"delta":{"content":"ok"},
+                                      "finish_reason":ECHO_MARKER}]});
+        Reply::RawSse(format!("data: {ECHO_MARKER}\ndata: {chunk}\n\ndata: [DONE]\n\n"))
+    }))
+    .await;
+    let (hub, s) = diagnostic_session(vision_config(&m), 1).await;
+    let needles = private_needles(&hub, &image);
+    let conn = attached_conn(&hub, &s).await;
+    call(&hub, &conn, image_prompt(&s, "stream", &[image])).await;
+    wait_idle(&s).await;
+    let trace = log.take();
+    assert!(trace.contains("skipping unparseable SSE data line"));
+    assert_private(&trace, &needles);
+    assert_private(&json!(events(&conn)).to_string(), &needles);
+    assert!(s.info().last_error.is_none() && last_text(&s) == "ok");
+    let last = messages(&s).pop().unwrap();
+    assert!(last.error.as_deref() == Some("Response ended unexpectedly."));
+}
+
+async fn protected_sources(log: &PrivateLog) {
+    for source in ["legacy", "stub", "goal", "summary", "opaque", "plain"] {
+        let m = mock(Arc::new(|_, _| Reply::Status(RATE_LIMIT, ECHO_MARKER.into()))).await;
+        let mut cfg = config(&m.url);
+        if source == "opaque" {
+            cfg.agents.get_mut(BUILD).unwrap().options.insert(
+                "body".into(),
+                json!({"messages":[{"role":"user","content":"opaque replacement"}]}),
+            );
+        }
+        let (hub, s) = diagnostic_session(cfg, 1).await;
+        let image = tiny_png(95);
+        let needles = private_needles(&hub, &image);
+        let (kind, images) = match source {
+            "summary" => (MessageSource::Compaction, vec![]),
+            "legacy" => (MessageSource::Human, vec![image.clone()]),
+            "stub" => (MessageSource::Human, vec![ImageData::new("image/png", "")]),
+            _ => (MessageSource::Human, vec![]),
+        };
+        let mut msg = ref_server::session::user_message(kind, "probe".into(), images);
+        if source == "goal" {
+            msg.goal_context = Some(ref_proto::GoalInjection {
+                text: "goal".into(),
+                images: vec![image],
+            });
+        }
+        ref_server::engine::submit(&hub, &s, msg);
+        wait_idle(&s).await;
+        assert_eq!(m.count(), 1);
+        let body = m.bodies()[0].to_string();
+        assert!(!body.contains("file:///") && !body.contains("base64,"));
+        match source {
+            "legacy" | "goal" => assert!(body.contains("[image omitted:")),
+            "stub" => assert!(body.contains("[image unavailable]")),
+            "opaque" => assert!(body.contains("opaque replacement")),
+            "plain" | "summary" => assert!(body.contains("probe")),
+            _ => unreachable!(),
+        }
+        assert_private(&log.take(), &needles);
+        if source == "plain" {
+            assert!(s.info().last_error.unwrap().contains(ECHO_MARKER));
+        } else {
+            check_failed(&s, PUBLIC_RATE, &needles);
+        }
+    }
+}
+
+async fn unavailable_depot(log: &PrivateLog) {
+    let m = mock(Arc::new(|_, _| Reply::Text("ok".into()))).await;
+    let root = std::env::current_dir().unwrap().join("unavailable");
+    let work = root.join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let mut cfg = vision_config(&m);
+    cfg.project_root = Some(dunce::canonicalize(&work).unwrap());
+    let opts = hub_options(cfg, &root);
+    std::fs::create_dir_all(&opts.data_dir).unwrap();
+    std::fs::write(opts.data_dir.join("attachments"), ECHO_MARKER).unwrap();
+    let hub = Hub::new(opts);
+    let s = session(&hub, &work, MAIN_SESSION, BUILD).await;
+    let image = tiny_png(99);
+    let needles = private_needles(&hub, &image);
+    let req = image_prompt(&s, "unavailable", &[image]);
+    let result = ref_server::api::handle(&hub, &hello_conn(&hub), req).await;
+    assert!(matches!(result, Err(e) if e.code.is_none() && e.message ==
+        "Attachment storage unavailable. Check the mount or restore a matching backup."));
+    assert!(messages(&s).is_empty() && m.count() == 0);
+    prompt(&hub, &s, "plain");
+    wait_idle(&s).await;
+    assert!(last_text(&s) == "ok" && m.count() == 1);
+    assert_private(&log.take(), &needles);
+}
+
+#[tokio::test]
+async fn attachment_errors_stay_private() {
+    let Some(log) = private_process("attachment_errors_stay_private").await else {
+        return;
+    };
+    for end in [
+        RetryEnd::Exhaust,
+        RetryEnd::Recover,
+        RetryEnd::Abort,
+        RetryEnd::ChangePermission,
+    ] {
+        private_retry(end, &log).await;
+    }
+    error_transports(&log).await;
+    protected_sources(&log).await;
+    unavailable_depot(&log).await;
+}
+
+fn check_compaction(evs: &[SessionEvent], needles: &[String], note: &str, error: Option<&str>) {
+    assert_private(&json!(evs).to_string(), needles);
+    let mut resets = 0;
+    let mut done = 0;
+    let mut notes = vec![];
+    let mut errors = vec![];
+    for ev in evs {
+        match ev {
+            SessionEvent::CompactionStream { reset, done: finished, note, .. } => {
+                resets += usize::from(*reset);
+                done += usize::from(*finished);
+                if let Some(note) = note {
+                    notes.push(note.as_str());
+                }
+            }
+            SessionEvent::Error { text } => errors.push(text.as_str()),
+            _ => {}
+        }
+    }
+    assert_eq!((resets, done), (2, 1));
+    assert!(notes == [note]);
+    assert!(errors.into_iter().eq(error));
+}
+
+async fn summary_retry(log: &PrivateLog, automatic: bool, recover: bool) {
+    let image = tiny_png(96);
+    let data = image.data.clone();
+    let m = mock(Arc::new(move |n, _| match n {
+        1 if automatic => rate_limited(ECHO_MARKER),
+        1 => rate_limited(&data),
+        2 if !recover => rate_limited(ECHO_MARKER),
+        _ => Reply::Text("ok".into()),
+    }))
+    .await;
+    let mut cfg = vision_config(&m);
+    if automatic {
+        cfg.compaction.threshold = 500.0;
+    }
+    let (hub, s) = diagnostic_session(cfg, 2).await;
+    let needles = private_needles(&hub, &image);
+    let conn = attached_conn(&hub, &s).await;
+    let req = image_prompt(&s, "attached", std::slice::from_ref(&image));
+    if automatic {
+        prompt(&hub, &s, "prior");
+    } else {
+        call(&hub, &conn, req.clone()).await;
+    }
+    wait_idle(&s).await;
+    let notes = notifications(&hub).await;
+    if automatic {
+        // The sole image belongs to the tail, outside the summarized prefix.
+        call(&hub, &conn, req).await;
+    } else {
+        let run = ref_server::engine::start_custom_run(&hub, &s, ref_server::compaction::manual);
+        assert!(run.is_ok());
+    }
+    wait_session(&s, "summary retry", |s| {
+        matches!(s.info().status, SessionStatus::Retrying { .. })
+    })
+    .await;
+    let status = s.info().status;
+    check_notes(&notes, &[], &needles);
+    if !automatic {
+        let path = original_path(&hub, &image);
+        make_writable(&path);
+        std::fs::remove_file(path).unwrap();
+    }
+    assert!(ref_server::engine::retry_now(&s));
+    wait_idle(&s).await;
+    let bodies = m.bodies();
+    assert_eq!(bodies.len(), 3 + usize::from(automatic));
+    for body in &bodies[1..3] {
+        let wire = body.to_string();
+        assert!(wire.contains(ref_server::compaction::SUMMARY_REQUEST));
+        assert!(!wire.contains("file:///"));
+    }
+    assert_eq!(bodies[1].to_string().contains(&image.data), !automatic);
+    assert_eq!(bodies[2].to_string().contains("[image unavailable]"), !automatic);
+    assert_private(&log.take(), &needles);
+    let retry_error = format!("Compaction failed: {PUBLIC_RATE}");
+    assert!(matches!(
+        &status, SessionStatus::Retrying { attempt: 1, error, .. } if error == &retry_error
+    ));
+    let evs = events(&conn);
+    assert!(evs.iter().any(|e| matches!(e, SessionEvent::Info { info } if info.status == status)));
+    let failure = if automatic {
+        format!("Automatic compaction failed: {PUBLIC_RATE}")
+    } else {
+        retry_error
+    };
+    check_compaction(
+        &evs,
+        &needles,
+        &format!("Retrying after error (attempt 1): {PUBLIC_RATE}"),
+        (!recover).then_some(failure.as_str()),
+    );
+    assert!(s.info().last_error.is_none() && s.info().status.is_idle());
+    assert_eq!(messages(&s).iter().any(|msg| msg.source == MessageSource::Compaction), recover);
+    if automatic {
+        assert!(bodies[3].to_string().contains(&image.data));
+        check_notes(&notes, &[(NotifyKind::TurnDone, None)], &needles);
+    } else {
+        assert_eq!(messages(&s).len(), 2 + usize::from(recover));
+        check_notes(&notes, &[], &needles);
+    }
+}
+
+async fn clipped_overflow(log: &PrivateLog, summary_succeeds: bool) {
+    let image = tiny_png(97);
+    let data = image.data.clone();
+    let m = mock(Arc::new(move |n, _| match n {
+        0 => Reply::Tools(vec![tool(
+            "shot",
+            "read",
+            json!({"purpose":"check", "path":"shot.png"}),
+        )]),
+        1 => Reply::Text("prior".into()),
+        4 if summary_succeeds => Reply::Text("new context".into()),
+        _ => Reply::Status(TOO_LARGE, format!("{ECHO_MARKER} {data}")),
+    }))
+    .await;
+    let (hub, s) = diagnostic_session(vision_config(&m), 1).await;
+    let path = std::path::Path::new(&s.info().cwd).join("shot.png");
+    std::fs::write(path, STANDARD.decode(&image.data).unwrap()).unwrap();
+    prompt(&hub, &s, "read");
+    wait_idle(&s).await;
+    assert!(last_text(&s) == "prior");
+    let conn = attached_conn(&hub, &s).await;
+    let notes = notifications(&hub).await;
+    let needles = private_needles(&hub, &image);
+    prompt(&hub, &s, "next");
+    wait_idle(&s).await;
+    let bodies = m.bodies();
+    assert_eq!(bodies.len(), 5 + usize::from(summary_succeeds));
+    for body in &bodies[1..4] {
+        assert!(body.to_string().contains(&image.data));
+    }
+    assert!(bodies[3].to_string().contains(ref_server::compaction::SUMMARY_REQUEST));
+    assert!(bodies[4].to_string().contains(ref_server::compaction::SUMMARY_REQUEST));
+    assert!(!bodies[4].to_string().contains("base64,"));
+    let failure = if summary_succeeds {
+        let rebuilt = bodies[5].to_string();
+        assert!(rebuilt.contains("new context") && !rebuilt.contains("base64,"));
+        format!("The conversation exceeds the model's context window even after compaction: {PUBLIC_LIMIT}")
+    } else {
+        format!("Context window exceeded ({PUBLIC_LIMIT}) and compaction failed: history too large to summarize: {PUBLIC_LIMIT}")
+    };
+    assert_private(&log.take(), &needles);
+    check_compaction(
+        &events(&conn),
+        &needles,
+        "History exceeded context limit; clipping oversized tool outputs and retrying…",
+        Some(&failure),
+    );
+    check_failed(&s, &failure, &needles);
+    check_notes(&notes, &[(NotifyKind::TurnError, Some(&failure))], &needles);
+}
+
+#[tokio::test]
+async fn attachment_compaction_errors_stay_private() {
+    let Some(log) = private_process("attachment_compaction_errors_stay_private").await else {
+        return;
+    };
+    for recover in [false, true] {
+        summary_retry(&log, false, recover).await;
+        summary_retry(&log, true, recover).await;
+        clipped_overflow(&log, recover).await;
+    }
+}
+
 #[tokio::test]
 async fn attachment_retries_recheck_objects_for_turns_and_summaries() {
     let _fixture = ATTACHMENT_FIXTURE.lock().await;
@@ -3201,6 +3822,147 @@ async fn history_is_served_in_pages() {
     });
     let (len, more) = reset.expect("reset event");
     assert!(len < 269 && more, "{len}");
+}
+
+fn sent_image(body: &Value) -> String {
+    let wire = body.to_string();
+    let (_, rest) = wire.split_once("base64,").expect("upstream visual");
+    rest.split_once('"').expect("image boundary").0.into()
+}
+
+async fn learn_once(log: &PrivateLog, summary: bool, bytes: bool) {
+    use rand::{RngCore, SeedableRng};
+
+    let first = usize::from(summary);
+    let m = mock(Arc::new(move |n, body| {
+        if n < first {
+            return Reply::Text("earlier".into());
+        }
+        let data = sent_image(body);
+        let hint = if bytes {
+            "image exceeds maximum: 360000 bytes > 160000 bytes"
+        } else {
+            "image dimensions exceed max allowed size: 160 pixels"
+        };
+        Reply::Status(RATE_LIMIT, format!("{} {ECHO_MARKER} {hint}", &data[..32]))
+    }))
+    .await;
+    let mut cfg = vision_config(&m);
+    let mut provider = cfg.providers.remove("mock").unwrap();
+    provider.id = format!("learn-{summary}-{bytes}");
+    cfg.model.as_mut().unwrap().provider = provider.id.clone();
+    cfg.providers.insert(provider.id.clone(), provider);
+    // A learned cap retries even when the first ordinary error is terminal.
+    let (hub, s) = diagnostic_session(cfg, 1).await;
+    let mut noise = vec![0; 400 * 200 * 3];
+    rand::rngs::StdRng::seed_from_u64(18).fill_bytes(&mut noise);
+    let pixels = image::RgbImage::from_raw(400, 200, noise).unwrap();
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgb8(pixels)
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+    let image = ImageData::new("image/png", STANDARD.encode(png.into_inner()));
+    let mut needles = private_needles(&hub, &image);
+    let conn = attached_conn(&hub, &s).await;
+    let request = image_prompt(&s, "learn", std::slice::from_ref(&image));
+    call(&hub, &conn, request).await;
+    wait_idle(&s).await;
+    if summary {
+        assert!(last_text(&s) == "earlier");
+        let run = ref_server::engine::start_custom_run(&hub, &s, ref_server::compaction::manual);
+        assert!(run.is_ok());
+        wait_idle(&s).await;
+    }
+    let bodies = m.bodies();
+    assert_eq!(bodies.len(), first + 2);
+    assert!(sent_image(&bodies[first]) == image.data);
+    let reduced = sent_image(&bodies[first + 1]);
+    assert!(reduced.len() < image.data.len());
+    if bytes {
+        assert!(image.data.len() > 160_000 && reduced.len() <= 144_000);
+    } else {
+        let pixels = image::load_from_memory(&STANDARD.decode(&reduced).unwrap()).unwrap();
+        assert_eq!((pixels.width(), pixels.height()), (160, 80));
+    }
+    for body in &bodies[first..] {
+        assert_eq!(body.to_string().contains("file:///"), !summary);
+    }
+    needles.push(reduced[..32].into());
+    assert_private(&log.take(), &needles);
+    let evs = events(&conn);
+    assert_private(&json!(evs).to_string(), &needles);
+    assert!(!evs.iter().any(|ev| matches!(ev, SessionEvent::Info { info }
+        if matches!(info.status, SessionStatus::Retrying { .. }))));
+    if summary {
+        let failure = format!("Compaction failed: {PUBLIC_RATE}");
+        check_compaction(
+            &evs,
+            &needles,
+            "Provider rejected image count; adjusting image limit and retrying…",
+            Some(&failure),
+        );
+        assert!(s.info().last_error.is_none());
+    } else {
+        check_failed(&s, PUBLIC_RATE, &needles);
+    }
+    check_original(&hub, &s, &image);
+}
+
+async fn retry_hint_priority(log: &PrivateLog) {
+    for seconds in [30, 60, 90, 0] {
+        let m = mock(Arc::new(|n, _| match n {
+            0 => rate_limited(&format!("{ECHO_MARKER} Please try again in 90s")),
+            _ => Reply::Text("ok".into()),
+        }))
+        .await;
+        let mut cfg = vision_config(&m);
+        cfg.retry_respect_headers = seconds == 30;
+        cfg.retry_respect_body_fields = matches!(seconds, 30 | 60);
+        cfg.retry_parse_error_text = seconds != 0;
+        let (hub, s) = diagnostic_session(cfg, 2).await;
+        let conn = attached_conn(&hub, &s).await;
+        let image = tiny_png(98);
+        let needles = private_needles(&hub, &image);
+        let began = ref_proto::now_ms();
+        call(&hub, &conn, image_prompt(&s, "hint", &[image])).await;
+        if seconds > 0 {
+            wait_session(&s, "retry hint", |s| {
+                matches!(s.info().status, SessionStatus::Retrying { .. })
+            })
+            .await;
+            assert!(ref_server::engine::retry_now(&s));
+        }
+        wait_idle(&s).await;
+        assert_eq!(m.count(), 2);
+        assert!(last_text(&s) == "ok");
+        let evs = events(&conn);
+        let retry = evs.iter().find_map(|ev| match ev {
+            SessionEvent::Info { info } => match &info.status {
+                SessionStatus::Retrying { next_at, error, .. } => Some((*next_at, error)),
+                _ => None,
+            },
+            _ => None,
+        });
+        let (deadline, error) = retry.expect("hint applied");
+        let requested = seconds * 1000;
+        assert!(deadline >= began + requested && deadline <= ref_proto::now_ms() + requested + 100);
+        assert_private(&log.take(), &needles);
+        assert_private(error, &needles);
+        assert!(error == PUBLIC_RATE);
+    }
+}
+
+#[tokio::test]
+async fn attachment_learning_precedes_public_error() {
+    let Some(log) = private_process("attachment_learning_precedes_public_error").await else {
+        return;
+    };
+    for summary in [false, true] {
+        for bytes in [false, true] {
+            learn_once(&log, summary, bytes).await;
+        }
+    }
+    retry_hint_priority(&log).await;
 }
 
 #[tokio::test]

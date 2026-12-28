@@ -42,6 +42,8 @@ pub enum Reply {
     /// 200 OK SSE stream carrying a single `{"error": ...}` chunk.
     StreamError(Value),
     RawSse(String),
+    /// Close the connection without an HTTP response.
+    Disconnect,
     /// Pause before writing even the headers; unlike Hang, no partial answer exists.
     BeforeFirst(Arc<tokio::sync::Notify>),
     /// Send one text delta then stall (for abort tests).
@@ -108,7 +110,7 @@ fn sse(reply: &Reply) -> String {
             return s;
         }
         Reply::RawSse(data) => return data.clone(),
-        Reply::BeforeFirst(_) => return String::new(),
+        Reply::BeforeFirst(_) | Reply::Disconnect => return String::new(),
         Reply::Status(..) | Reply::StatusWithHeaders(..) | Reply::Hang(_) => {}
     }
     s.push_str(&chunk(
@@ -215,6 +217,7 @@ pub async fn mock(handler: Handler) -> Mock {
                     reply
                 };
                 match reply {
+                    Reply::Disconnect => {}
                     Reply::Status(code, text) => {
                         let resp = format!(
                             "HTTP/1.1 {code} Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
