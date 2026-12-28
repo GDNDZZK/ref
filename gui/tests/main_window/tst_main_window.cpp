@@ -5175,11 +5175,16 @@ void TestMainWindow::markdownPreviewOpensLightbox()
 	QTRY_COMPARE(box->property("currentIndex").toInt(), 0);
 	QTRY_VERIFY(box->property("captionText").toString().contains(u"attachment.png"));
 	QTest::keyClick(window, Qt::Key_Escape);
+	// The foreground session is excluded from split view. Publish B's detach and a second free tile.
+	f.stub.add(u"ses_c"_s, 3);
+	f.stub.broadcastSessions();
+	QTRY_COMPARE(f.workspace->sessions()->count(), 3);
 	f.workspace->toggleSplit();
 	QTRY_VERIFY(f.workspace->isSplitView());
-	QTRY_VERIFY(f.workspace->session(u"ses_b"_s) && f.workspace->session(u"ses_b"_s)->isReady());
-	f.workspace->zoomTile(u"ses_a"_s);
-	QTRY_COMPARE(f.workspace->zoomedId(), u"ses_a"_s);
+	QTRY_VERIFY(f.workspace->session(u"ses_b"_s) && f.workspace->session(u"ses_b"_s)->previewsReady());
+	QTRY_VERIFY(f.workspace->session(u"ses_c"_s) && f.workspace->session(u"ses_c"_s)->isReady());
+	f.workspace->zoomTile(u"ses_c"_s);
+	QTRY_COMPARE(f.workspace->zoomedId(), u"ses_c"_s);
 	const QJsonObject event{{u"type"_s, u"message"_s}, {u"message"_s, reply(u"hidden"_s)}};
 	f.fake.send({{u"kind"_s, u"event"_s}, {u"session_id"_s, u"ses_b"_s}, {u"event"_s, event}});
 	QTRY_VERIFY(f.workspace->session(u"ses_b"_s)->blocks()->rowCount() > 0);
