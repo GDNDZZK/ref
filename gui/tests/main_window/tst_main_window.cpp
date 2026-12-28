@@ -45,6 +45,7 @@
 #include <QQuickItem>
 #include <QQuickStyle>
 #include <QQuickTextDocument>
+#include <QQuickTextureFactory>
 #include <QQuickWindow>
 #include <QScopeGuard>
 #include <QSignalSpy>
@@ -1265,9 +1266,22 @@ struct ImageTicket
 	QSignalSpy done;
 };
 
-void sendImageFailure(FakeBackend& fake, const QJsonObject& request, QJsonValue ok, const QString& code)
+QString solidPng(const QSize& size, Qt::GlobalColor color)
 {
-	QJsonObject reply{{u"kind"_s, u"response"_s}, {u"id"_s, request.value(u"id"_s)}, {u"result"_s, QJsonValue::Null},
+	QImage raster(size, QImage::Format_RGB32);
+	raster.fill(color);
+	QBuffer buffer;
+	if(!buffer.open(QIODevice::WriteOnly) || !raster.save(&buffer, "PNG"))
+	{
+		return {};
+	}
+	return QString::fromLatin1(buffer.data().toBase64());
+}
+
+void sendImageFailure(FakeBackend& fake, const QJsonObject& request, QJsonValue ok, const QString& code,
+                      QJsonValue result = QJsonValue::Null)
+{
+	QJsonObject reply{{u"kind"_s, u"response"_s}, {u"id"_s, request.value(u"id"_s)}, {u"result"_s, result},
 	                  {u"code"_s, code}, {u"error"_s, u"private image error"_s}};
 	reply.insert(u"ok"_s, ok); // Undefined removes the field.
 	fake.send(reply);
@@ -5792,6 +5806,8 @@ void TestMainWindow::attachmentFailureNeedsRejection_data()
 	QTest::newRow("damaged-no-ok") << reply << QJsonValue(QJsonValue::Undefined) << damaged << generic;
 	QTest::newRow("damaged-null-ok") << reply << QJsonValue(QJsonValue::Null) << damaged << generic;
 	QTest::newRow("non-boolean") << reply << QJsonValue(u"false"_s) << damaged << generic;
+	QTest::newRow("missing-mixed") << u"mixed"_s << QJsonValue(false) << missing << generic;
+	QTest::newRow("damaged-mixed") << u"mixed"_s << QJsonValue(false) << damaged << generic;
 	QTest::newRow("unknown-code") << reply << QJsonValue(false) << u"read_only"_s << generic;
 	QTest::newRow("message-only") << u"message"_s << QJsonValue(false) << missing << generic;
 	QTest::newRow("invalid-base64") << u"base64"_s << QJsonValue(true) << QString() << generic;
@@ -5821,9 +5837,17 @@ void TestMainWindow::attachmentFailureNeedsRejection()
 	const QJsonObject request = calls.first();
 	QCOMPARE(request.value(u"session_id"_s).toString(), sid);
 	QCOMPARE(request.value(u"image_id"_s).toString(), id);
-	if(mode == u"reply")
+	if(mode == u"reply" || mode == u"mixed")
 	{
-		sendImageFailure(f.fake, request, ok, code);
+		QJsonValue result = QJsonValue::Null;
+		if(mode == u"mixed")
+		{
+			const QString png = solidPng(QSize(24, 16), Qt::green);
+			QVERIFY(!png.isEmpty());
+			const QJsonObject image{{u"mime"_s, u"image/png"_s}, {u"data"_s, png}, {u"id"_s, id}};
+			result = QJsonObject{{u"image"_s, image}};
+		}
+		sendImageFailure(f.fake, request, ok, code, result);
 		QVERIFY(imageRepliesDelivered(f));
 		QCOMPARE(results.size(), 1);
 	}
@@ -5863,6 +5887,7 @@ void TestMainWindow::attachmentEvictionInvalidatesOldFlight_data()
 {
 	QTest::addColumn<QString>("event");
 	QTest::newRow("removed-message") << u"message"_s;
+	QTest::newRow("trim") << u"trim"_s;
 	QTest::newRow("dropped-session") << u"session"_s;
 	QTest::newRow("reconnected") << u"disconnect"_s;
 }
@@ -5881,11 +5906,46 @@ void TestMainWindow::attachmentEvictionInvalidatesOldFlight()
 	};
 	const QJsonObject message{{u"id"_s, mid}, {u"role"_s, u"user"_s}, {u"time"_s, 1},
 	                          {u"parts"_s, QJsonArray{image(first), image(second)}}};
-	f.stub.setMessages(sid, {message});
+	const QString otherMid = u"user:other"_s;
+	const QString otherSid = event == u"session" ? u"ses_a"_s : sid;
+	const QString otherId = event == u"session" ? first : otherMid + u":0:0"_s;
+	QStringList expectedImages{first, second};
+	if(event == u"trim")
+	{
+		f.workspace->settings()->setMessageWindowSize(10);
+		QJsonArray all;
+		for(int seq = 0; seq < 40; ++seq)
+		{
+			if(seq == 34)
+			{
+				all.append(message);
+				continue;
+			}
+			const QString id = seq == 24 ? otherMid : u"m_%1"_s.arg(seq);
+			const QJsonObject text{{u"type"_s, u"text"_s}, {u"text"_s, id}};
+			all.append(QJsonObject{{u"id"_s, id}, {u"role"_s, u"user"_s}, {u"time"_s, seq + 1},
+			                       {u"parts"_s, QJsonArray{seq == 24 ? image(otherId) : text}}});
+		}
+		f.stub.setPagedMessages(sid, all, 20, {});
+		expectedImages.prepend(otherId);
+	}
+	else
+	{
+		f.stub.setMessages(sid, {message});
+	}
+	const auto galleryIds = [](const ChatSession* chat) {
+		QStringList ids;
+		for(const auto& item : chat->allImages())
+		{
+			ids.append(item.toMap().value(u"id"_s).toString());
+		}
+		return ids;
+	};
 	f.workspace->openSession(sid);
 	QTRY_COMPARE(f.workspace->currentId(), sid);
 	const QPointer<ChatSession> old = f.workspace->current();
-	QCOMPARE(old->allImages().size(), 2);
+	QVERIFY(old);
+	QCOMPARE(galleryIds(old), expectedImages);
 
 	ChatImageProvider provider([ws = QPointer<Workspace>(f.workspace.get())](const QString& id) {
 		return ws ? ws->session(id) : nullptr;
@@ -5893,29 +5953,28 @@ void TestMainWindow::attachmentEvictionInvalidatesOldFlight()
 	wireImageEvictions(*f.workspace, provider);
 	const auto unwire = qScopeGuard([&] { QObject::disconnect(f.workspace.get(), nullptr, provider.cacheHost(), nullptr); });
 	const auto& calls = f.stub.imageRequests;
-	QImage raster(24, 16, QImage::Format_RGB32);
-	raster.fill(Qt::green);
-	QBuffer buffer;
-	QVERIFY(buffer.open(QIODevice::WriteOnly));
-	QVERIFY(raster.save(&buffer, "PNG"));
-	const QString png = QString::fromLatin1(buffer.data().toBase64());
+	const QString png = solidPng(QSize(24, 16), Qt::green);
+	QVERIFY(!png.isEmpty());
 
 	// An unrelated message or the same image in another session must survive targeted eviction.
-	const QString otherSid = event == u"session" ? u"ses_a"_s : sid;
-	const QString otherId = event == u"session" ? first : u"user:other:0:0"_s;
 	ImageTicket other(provider, otherSid, otherId);
 	QTRY_COMPARE(calls.size(), 1);
+	QCOMPARE(calls.last().value(u"session_id"_s).toString(), otherSid);
+	QCOMPARE(calls.last().value(u"image_id"_s).toString(), otherId);
 	f.stub.answerImage(calls.last(), png);
 	QTRY_COMPARE(other.done.size(), 1);
 	QVERIFY(other.response->errorString().isEmpty());
 	ImageTicket warm(provider, sid, first);
 	QTRY_COMPARE(calls.size(), 2);
+	QCOMPARE(calls.last().value(u"session_id"_s).toString(), sid);
+	QCOMPARE(calls.last().value(u"image_id"_s).toString(), first);
 	f.stub.answerImage(calls.last(), png);
 	QTRY_COMPARE(warm.done.size(), 1);
 	QVERIFY(warm.response->errorString().isEmpty());
 	ImageTicket pending(provider, sid, second);
 	QTRY_COMPARE(calls.size(), 3);
 	const QJsonObject previous = calls.last();
+	QCOMPARE(previous.value(u"session_id"_s).toString(), sid);
 	QCOMPARE(previous.value(u"image_id"_s).toString(), second);
 	emit old->previewPartsEvicted({mid + u":m0"_s});
 	emit f.workspace->clearPreviewsRequested(sid);
@@ -5936,6 +5995,28 @@ void TestMainWindow::attachmentEvictionInvalidatesOldFlight()
 		QVERIFY(old && old->allImages().isEmpty());
 		const QJsonObject restored{{u"type"_s, u"message"_s}, {u"message"_s, message}};
 		f.fake.send({{u"kind"_s, u"event"_s}, {u"session_id"_s, sid}, {u"event"_s, restored}});
+	}
+	else if(event == u"trim")
+	{
+		QSignalSpy evicted(f.workspace.get(), &Workspace::sessionMessagesEvicted);
+		QCOMPARE(old->loadedStart(), 20);
+		QCOMPARE(old->loadedEnd(), 40);
+		old->loadOlder();
+		QTRY_VERIFY(old && old->loadedStart() == 10 && old->loadedEnd() == 30 && !old->isLoadingOlder());
+		QCOMPARE(evicted.size(), 1);
+		QCOMPARE(evicted.first().at(0).toString(), sid);
+		const QStringList ids = evicted.first().at(1).toStringList();
+		QVERIFY(ids.contains(mid) && !ids.contains(otherMid));
+		QCOMPARE(galleryIds(old), QStringList{otherId});
+		QTRY_COMPARE(pending.done.size(), 1);
+		QVERIFY(!pending.response->errorString().isEmpty());
+		QVERIFY(old && old->hasNewer());
+		old->loadNewer();
+		QTRY_VERIFY(old && old->loadedStart() == 20 && old->loadedEnd() == 40 && !old->isLoadingNewer());
+		QCOMPARE(f.workspace->current(), old.data());
+		QCOMPARE(evicted.size(), 2);
+		QCOMPARE(evicted.last().at(0).toString(), sid);
+		QVERIFY(!evicted.last().at(1).toStringList().contains(otherMid));
 	}
 	else if(event == u"session")
 	{
@@ -5960,7 +6041,7 @@ void TestMainWindow::attachmentEvictionInvalidatesOldFlight()
 	QVERIFY(!pending.response->errorString().isEmpty());
 	QTRY_COMPARE(f.workspace->currentId(), sid);
 	const QPointer<ChatSession> current = f.workspace->session(sid);
-	QTRY_VERIFY(current && current->previewsReady() && current->allImages().size() == 2);
+	QTRY_VERIFY(current && current->previewsReady() && galleryIds(current) == expectedImages);
 	if(event == u"session")
 	{
 		QVERIFY(current != old);
@@ -5985,11 +6066,15 @@ void TestMainWindow::attachmentEvictionInvalidatesOldFlight()
 	QSignalSpy freshResults(current, &ChatSession::attachmentResult);
 	ImageTicket reload(provider, sid, first);
 	QTRY_COMPARE(calls.size(), 4);
+	QCOMPARE(calls.last().value(u"session_id"_s).toString(), sid);
 	QCOMPARE(calls.last().value(u"image_id"_s).toString(), first);
 	f.stub.answerImage(calls.last(), png);
 	QTRY_COMPARE(reload.done.size(), 1);
 	QVERIFY(reload.response->errorString().isEmpty());
-	if(event == u"message")
+	QCOMPARE(freshResults.size(), 1);
+	QCOMPARE(freshResults.first().at(0).toString(), first);
+	QVERIFY(freshResults.first().at(1).toString().isEmpty());
+	if(event == u"message" || event == u"trim")
 	{
 		// A stale success must not seed the cache before the next request.
 		f.stub.answerImage(previous, png);
@@ -6047,12 +6132,10 @@ void TestMainWindow::missingAttachmentKeepsOtherImages()
 	QCOMPARE(gallery.first().toMap().value(u"id"_s).toString(), first);
 	QCOMPARE(gallery.last().toMap().value(u"id"_s).toString(), second);
 
-	QImage raster(120, 80, QImage::Format_RGB32);
-	raster.fill(Qt::blue);
-	QBuffer buffer;
-	QVERIFY(buffer.open(QIODevice::WriteOnly));
-	QVERIFY(raster.save(&buffer, "PNG"));
-	const QString png = QString::fromLatin1(buffer.data().toBase64());
+	const QString png = solidPng(QSize(120, 80), Qt::blue);
+	const QSize sizeB(24, 16);
+	const QString pngB = solidPng(sizeB, Qt::green);
+	QVERIFY(!png.isEmpty() && !pngB.isEmpty());
 	QQmlEngine engine;
 	QSignalSpy warnings(&engine, &QQmlEngine::warnings);
 	engine.addImageProvider(u"icons"_s, new refgui::icons::IconProvider);
@@ -6224,7 +6307,7 @@ void TestMainWindow::missingAttachmentKeepsOtherImages()
 	QCOMPARE(late.first().at(0).toString(), first);
 	QCOMPARE(late.first().at(1).toString(), u"attachment_missing"_s);
 	QVERIFY(stillLoading());
-	f.stub.answerImage(pendingB, png);
+	f.stub.answerImage(pendingB, pngB);
 	QTRY_VERIFY(thumb(b, first) && thumb(b, first)->property("ready").toBool());
 	QCOMPARE(resultsB.size(), 1);
 	QCOMPARE(resultsB.first().at(0).toString(), first);
@@ -6241,6 +6324,22 @@ void TestMainWindow::missingAttachmentKeepsOtherImages()
 	{
 		QCOMPARE(ticket.done.size(), 1);
 	}
+
+	// The socket marker orders replies, not decodes. Read back B's cached bytes via a fresh ticket.
+	ImageTicket probe(*provider, b, first);
+	QTRY_COMPARE(probe.done.size(), 1);
+	QVERIFY(probe.response->errorString().isEmpty());
+	std::unique_ptr<QQuickTextureFactory> texture(probe.response->textureFactory());
+	QVERIFY(texture != nullptr);
+	const QImage decoded = texture->image();
+	QVERIFY(!decoded.isNull());
+	QCOMPARE(decoded.size(), sizeB);
+	QCOMPARE(decoded.pixelColor(sizeB.width() / 2, sizeB.height() / 2), QColor(Qt::green));
+	QCOMPARE(resultsB.size(), 2);
+	QCOMPARE(resultsB.last().at(0).toString(), first);
+	QVERIFY(resultsB.last().at(1).toString().isEmpty());
+	QCOMPARE(late.size(), 1);
+	QCOMPARE(calls.size(), expected);
 	QVERIFY2(warnings.isEmpty(), "Attachment failure or retry emitted QML warnings");
 }
 
