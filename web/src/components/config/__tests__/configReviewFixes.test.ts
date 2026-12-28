@@ -655,9 +655,15 @@ describe('Visual options JSON editors, inline renames, and ConfigDialog validati
       if (!file || file === initial.selected_file) return initial
       return { ...initial, selected_file: file }
     })
-    const saveConfigFile = vi
-      .spyOn(connection, 'saveConfigFile')
-      .mockImplementation(async (_file, content) => makeConfigInfo(JSON.parse(content) as JsonObject))
+    const saveConfigFile = vi.spyOn(connection, 'saveConfigFile').mockImplementation(async (_file, content) => {
+      const info = makeConfigInfo(JSON.parse(content) as JsonObject)
+      info.raw_text = content
+      if (initial.subscription_edits) {
+        info.files = initial.files
+        info.subscription_edits = { ...initial.subscription_edits, revision: 'r2' }
+      }
+      return info
+    })
     const selectConfigFile = vi
       .spyOn(connection, 'selectConfigFile')
       .mockResolvedValue(makeConfigInfo(parsed))

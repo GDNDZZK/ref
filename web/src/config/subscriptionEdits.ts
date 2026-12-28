@@ -1,5 +1,12 @@
 import { inject, provide, type InjectionKey } from 'vue'
-import type { ConfigChange, ConfigResetPreview, ResetTarget, SubscriptionEdits } from '../proto/generated'
+import type {
+  ConfigChange,
+  ConfigFileEntry,
+  ConfigFilesInfo,
+  ConfigResetPreview,
+  ResetTarget,
+  SubscriptionEdits,
+} from '../proto/generated'
 import { readConfig, type ConfigDocument, type ConfigNode } from './configPreview.ts'
 import { MANAGED_PROVIDER_OPTION_KEYS } from './sectionHelpers.ts'
 
@@ -267,6 +274,64 @@ export function validEdits(edits?: SubscriptionEdits | null): edits is Subscript
       ['ready', 'conflict', 'trust_required', 'baseline_missing', 'drift', 'damaged'].includes(edits.status) &&
       validChanges(edits.changes, true),
   )
+}
+
+function object(value: unknown): boolean {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
+function strings(value: unknown): boolean {
+  return Array.isArray(value) && value.every((item) => typeof item === 'string')
+}
+
+function optionalText(value: unknown): boolean {
+  return value == null || typeof value === 'string'
+}
+
+function validEntry(row: ConfigFileEntry): boolean {
+  if (!object(row) || typeof row.file !== 'string' || typeof row.summary !== 'string') return false
+  if (![row.active, row.is_external, row.exists].every((flag) => typeof flag === 'boolean')) return false
+  if (!optionalText(row.label) || !Number.isFinite(row.size) || !Number.isFinite(row.modified_at)) return false
+  const sub = row.subscription
+  if (sub == null) return true
+  return (
+    object(sub) &&
+    optionalText(sub.name) &&
+    typeof sub.url === 'string' &&
+    typeof sub.auto_update === 'boolean' &&
+    Number.isFinite(sub.interval_minutes) &&
+    typeof sub.update_on_startup === 'boolean' &&
+    (sub.last_checked_at == null || Number.isFinite(sub.last_checked_at)) &&
+    (sub.last_updated_at == null || Number.isFinite(sub.last_updated_at)) &&
+    optionalText(sub.last_error)
+  )
+}
+
+// The wire result is untyped at runtime. Check every field consumed by the editor
+// before it can reach either the warning channel or the selected profile.
+export function saveRow(
+  info: ConfigFilesInfo,
+  file: string,
+  content: string,
+  revision?: string,
+): ConfigFileEntry | undefined {
+  if (!object(info) || info.selected_file !== file || typeof info.raw_text !== 'string') return
+  if (!Array.isArray(info.files) || !info.files.every(validEntry)) return
+  if (typeof info.config_dir !== 'string' || !strings(info.project_overrides) || !strings(info.warnings)) return
+  if (typeof info.has_jsonc_override !== 'boolean' || !optionalText(info.env_config_override)) return
+  if (!object(info.env_status) || Object.values(info.env_status).some((flag) => typeof flag !== 'boolean')) return
+  if (!object(info.parsed) || info.parse_error != null) return
+  const rows = info.files.filter((row) => row.file === file)
+  const row = rows[0]
+  if (rows.length !== 1 || !row?.exists) return
+  const edits = info.subscription_edits
+  if (revision === undefined) {
+    if (row.subscription != null || edits != null || info.raw_text !== content) return
+  } else {
+    if (!row.subscription || !validEdits(edits) || edits.status !== 'ready') return
+    if (edits.changes.some((item) => item.blocked)) return
+  }
+  return row
 }
 
 export function validPreview(

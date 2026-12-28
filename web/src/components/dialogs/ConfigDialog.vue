@@ -19,9 +19,11 @@ import type { JsonObject } from '../../config/jsonPatch.ts'
 import { provideConfigSubEditorHost } from '../../config/subEditorState.ts'
 import {
   draftChanges,
+  equivalentDraft,
   itemsTarget,
   provideEditHost,
   resetTarget,
+  saveRow,
   validEdits,
   validPreview,
 } from '../../config/subscriptionEdits.ts'
@@ -36,6 +38,7 @@ import type {
   ConfigSubscription,
   ConfigSubscriptionInput,
   ResetTarget,
+  SubscriptionEdits,
 } from '../../proto/generated'
 import { useConnectionStore } from '../../stores/connection.ts'
 import { useDialogsStore, type ConfigSectionId } from '../../stores/dialogs.ts'
@@ -1245,46 +1248,96 @@ async function reloadCurrent(): Promise<void> {
   })
 }
 
+type SaveSnapshot = Readonly<{
+  file: string
+  content: string
+  base: string
+  cwd: string | undefined
+  revision?: string
+  prior: SubscriptionEdits | undefined
+  ids: readonly string[]
+  draft?: ConfigDocument
+  subscription: ConfigSubscription | null
+}>
+
+function copyChanges(items: ConfigChange[]): ConfigChange[] {
+  return items.map((item) => ({ ...item, path: [...item.path] }))
+}
+
+function sameList(a: readonly string[], b: readonly string[]): boolean {
+  return a.length === b.length && a.every((item, index) => b[index] === item)
+}
+
+function sameChange(a: ConfigChange, b: ConfigChange | undefined): boolean {
+  return !!b && a.id === b.id && a.kind === b.kind && a.blocked === b.blocked && sameList(a.path, b.path)
+}
+
+function sameBinding(a: ConfigSubscription, b: ConfigSubscription): boolean {
+  return (
+    a.url === b.url &&
+    (a.name ?? null) === (b.name ?? null) &&
+    a.auto_update === b.auto_update &&
+    a.interval_minutes === b.interval_minutes &&
+    a.update_on_startup === b.update_on_startup
+  )
+}
+
+function checkSave(info: ConfigFilesInfo, sent: SaveSnapshot): 'saved' | 'structureOnly' {
+  const row = saveRow(info, sent.file, sent.content, sent.revision)
+  if (!row) throw new RefError('Unconfirmed save', 'config_commit_unknown')
+  if (!sent.subscription) return 'saved'
+  if (!row.subscription || !sameBinding(sent.subscription, row.subscription)) throw stale()
+  const next = info.subscription_edits
+  if (!next || !equivalentDraft(sent.draft, info.raw_text)) throw stale()
+  const byId = new Map(next.changes.map((item) => [item.id, item]))
+  if (sent.ids.some((id) => byId.has(id))) throw stale()
+  if (next.revision !== sent.revision) return 'saved'
+  if (sent.ids.length || sent.prior?.status !== 'ready' || info.raw_text !== sent.base) throw stale()
+  const prior = sent.prior.changes
+  if (prior.length !== byId.size || prior.some((item) => !sameChange(item, byId.get(item.id)))) throw stale()
+  return 'structureOnly'
+}
+
 async function save(continueAfter = false): Promise<void> {
   if (!canSave.value || !(await flushForm()) || !writable.value || !validDraft()) return
   if (!changed.value && !missingLocal.value) return
   const action = continueAfter ? pendingDirtyAction.value : null
   pendingDirtyAction.value = null
-  const file = selectedFile.value
-  const active = selectedEntry.value?.active ?? false
-  const revision = edits.value?.revision
   const ok = await runRequest(async (check) => {
     await nextTick()
     check()
-    if (incomplete.value || !formReady.value) {
+    if (incomplete.value || !formReady.value || !validDraft()) {
       throw new RefError('Incomplete draft', 'invalid_reset')
     }
-    const cwd = workspace.effectiveCwd
+    const active = selectedEntry.value?.active ?? false
+    const prior = edits.value
+    const sent: SaveSnapshot = {
+      file: selectedFile.value,
+      content: rawText.value,
+      base: savedRawText.value,
+      cwd: workspace.effectiveCwd,
+      revision: prior?.revision,
+      prior: prior && { ...prior, changes: copyChanges(prior.changes) },
+      ids: [...releaseIds.value],
+      draft: documentDraft.value,
+      subscription: selectedSubscription.value && { ...selectedSubscription.value },
+    }
+    const { file, content, cwd, revision } = sent
     let info: ConfigFilesInfo
     try {
       info = revision
-        ? await connection.saveConfigFile(file, rawText.value, cwd, revision, releaseIds.value)
-        : await connection.saveConfigFile(file, rawText.value, cwd)
+        ? await connection.saveConfigFile(file, content, cwd, revision, [...sent.ids])
+        : await connection.saveConfigFile(file, content, cwd)
     } catch (error) {
       if (error instanceof RefResponseError || (error instanceof RefError && error.code)) throw error
       throw new RefError('Unconfirmed save', 'config_commit_unknown')
     }
     check()
-    if (incomplete.value || !formReady.value) throw stale()
-    if (
-      info?.selected_file !== file ||
-      !Array.isArray(info.files) ||
-      info.files.some((entry) => typeof entry?.file !== 'string') ||
-      typeof info.raw_text !== 'string'
-    ) {
-      throw stale()
-    }
-    const subscribed = !!info.files.find((entry) => entry.file === file)?.subscription
-    if (subscribed !== !!revision || (subscribed && !validEdits(info.subscription_edits))) throw stale()
-    const unchanged = revision && info.subscription_edits?.revision === revision
-    if (unchanged && (releaseIds.value.length || info.raw_text !== savedRawText.value)) throw stale()
+    if (incomplete.value || !formReady.value || !writable.value) throw stale()
+    if (content !== rawText.value || !sameList(sent.ids, releaseIds.value)) throw stale()
+    const outcome = checkSave(info, sent)
     applyFilesInfo(info)
-    const notice = unchanged ? t('config.editor.subscription.structureOnly') : saveNoticeText(file, active)
+    const notice = outcome === 'structureOnly' ? t('config.editor.subscription.structureOnly') : saveNoticeText(file, active)
     notices.push('info', notice)
   })
   if (ok && action && !disposed && writable.value && !dirty.value) await proceed(action)

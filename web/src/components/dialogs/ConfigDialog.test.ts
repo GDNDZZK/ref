@@ -1,6 +1,7 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { parseJsonc } from '../../config/jsonc.ts'
 import { highlight, type Highlighted } from '../../highlight/highlighter.ts'
 import { createAppI18n } from '../../i18n/index.ts'
 import { RefError, RefResponseError } from '../../net/connection.ts'
@@ -129,7 +130,8 @@ describe('ConfigDialog', () => {
     })
     const previewConfigReset = vi.spyOn(connection, 'previewConfigReset')
     const saveConfigFile = vi.spyOn(connection, 'saveConfigFile').mockImplementation(async (file, content) => {
-      const info = makeInfo({ selected_file: file, raw_text: content, parsed: JSON.parse(content) })
+      const parsed = parseJsonc(content) as ConfigFilesInfo['parsed']
+      const info = makeInfo({ selected_file: file, raw_text: content, parsed })
       if (!info.files.some((entry) => entry.file === file)) {
         info.files.push({ ...info.files[0]!, file, active: false })
       }
@@ -1030,7 +1032,10 @@ describe('ConfigDialog', () => {
     await wrapper.get('input[placeholder="e.g. Work, Local"]').setValue('Work Local')
     expect(wrapper.text()).toContain('Unsaved — save to apply')
     expect(wrapper.text()).toContain('Modified: 1')
-    saveConfigFile.mockImplementationOnce(async (_file, content) => subscribed(content, { revision: 'r2' }))
+    saveConfigFile.mockImplementationOnce(async (_file, content) => ({
+      ...subscribed(content, { revision: 'r2' }),
+      files: subscribedInfo.files,
+    }))
     window.dispatchEvent(new KeyboardEvent('keydown', { key: 's', metaKey: true }))
     await flushPromises()
     expect(saveConfigFile).toHaveBeenCalledWith('ref.json', expect.any(String), '/work', 'r1', [])
@@ -1406,7 +1411,12 @@ describe('ConfigDialog', () => {
     await shortcut('z')
     await name().setValue('Branch')
     expect(wrapper.text()).not.toContain('Redo reset')
-    saveConfigFile.mockImplementationOnce(async (_file, text) => subscribed(text, { revision: 'r2' }))
+    saveConfigFile.mockImplementationOnce(async (_file, text) =>
+      subscribed(text, {
+        revision: 'r2',
+        changes: [{ id: 'name', path: ['$name'], kind: 'added', blocked: false }],
+      }),
+    )
     await shortcut('s')
     const branch = expect.stringContaining('Branch')
     expect(saveConfigFile).toHaveBeenCalledWith('ref.json', branch, '/work', 'r1', ['pin'])

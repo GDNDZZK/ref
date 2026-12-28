@@ -58,6 +58,23 @@ const SAMPLE_FILES: ConfigFilesInfo = {
   warnings: [],
 }
 
+const SUBSCRIBED: ConfigFilesInfo = {
+  ...SAMPLE_FILES,
+  files: [
+    {
+      ...SAMPLE_FILES.files[0]!,
+      subscription: {
+        url: 'https://example.test/config',
+        auto_update: true,
+        interval_minutes: 60,
+        update_on_startup: true,
+      },
+    },
+  ],
+  subscription_edits: { revision: 'r2', status: 'ready', changes: [] },
+  warnings: ['sensitive-data'],
+}
+
 function respond(id: unknown, result: unknown): void {
   handlers!.message(JSON.stringify({ kind: 'response', id, ok: true, result, error: null }))
 }
@@ -99,8 +116,9 @@ describe('config reload & config_changed coordination', () => {
     expect(notices.notices).toEqual([])
     const save = connection.saveConfigFile('ref.json', '{}', '/proj', 'r', ['i'])
     expect(sent[1]).toMatchObject({ op: 'save_config_file', expected_revision: 'r', release_ids: ['i'] })
-    respond(sent[1]!['id'], SAMPLE_FILES)
+    respond(sent[1]!['id'], SUBSCRIBED)
     await save
+    expect(notices.notices).toEqual([])
     const unlink = connection.setConfigSubscription('ref.json', null, '/proj', 'r2')
     expect(sent[2]).toMatchObject({ op: 'set_config_subscription', expected_revision: 'r2' })
     respond(sent[2]!['id'], SAMPLE_FILES)
@@ -201,8 +219,12 @@ describe('config reload & config_changed coordination', () => {
     const quietSave = connection.saveConfigFile('ref.json', '{}\n', '/proj', 'r', [])
     const quietSaveReq = sent.find((r) => r['op'] === 'save_config_file')!
     expect(quietSaveReq).toMatchObject({ expected_revision: 'r', release_ids: [] })
-    respond(quietSaveReq['id'], { ...SAMPLE_FILES, warnings: ['file warning'] })
-    expect(await quietSave).toEqual({ ...SAMPLE_FILES, warnings: ['file warning'] })
+    respond(quietSaveReq['id'], SUBSCRIBED)
+    expect(await quietSave).toEqual(SUBSCRIBED)
+    expect(notices.notices).toEqual([])
+    const local = connection.saveConfigFile('ref.json', '{}\n', '/proj')
+    respond(sent.at(-1)!['id'], { ...SAMPLE_FILES, warnings: ['file warning'] })
+    expect(await local).toEqual({ ...SAMPLE_FILES, warnings: ['file warning'] })
     expect(sent.filter((r) => r['op'] === 'get_config')).toHaveLength(0)
     expect(sent.filter((r) => r['op'] === 'mcp_status')).toHaveLength(0)
     expect(notices.notices.map((n) => [n.level, n.text, n.repeats])).toEqual([['warn', 'file warning', 0]])
