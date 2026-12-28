@@ -346,6 +346,64 @@ bool validSelection(const proto::ConfigFilesInfo& info, bool active = false, boo
 	return selected->subscription && !info.subscriptionEdits->revision.isEmpty();
 }
 
+bool matchesSave(const proto::ConfigFilesInfo& info, const QString& file, const QString& sent,
+                 const QString& baseline, const std::optional<proto::SubscriptionEdits>& prior,
+                 const QStringList& released)
+{
+	if(info.selectedFile != file || !validSelection(info) || info.subscriptionEdits.has_value() != prior.has_value()
+	   || info.parseError || !info.parsed.isObject() || !ConfigJsonPatcher::parseJsonc(info.rawText))
+	{
+		return false;
+	}
+	if(std::none_of(info.files.cbegin(), info.files.cend(), [&](const auto& entry) {
+		return entry.file == file && entry.exists;
+	}))
+	{
+		return false;
+	}
+	if(!prior)
+	{
+		return released.isEmpty() && info.rawText == sent;
+	}
+
+	const auto& next = *info.subscriptionEdits;
+	const bool unchanged = next.revision == prior->revision;
+	if(next.status != "ready"_L1)
+	{
+		return false;
+	}
+	// Only a structural no-op can return the old token and the old source text.
+	if(unchanged && (prior->status != "ready"_L1 || !released.isEmpty() || info.rawText != baseline
+	                 || next.changes.size() != prior->changes.size()))
+	{
+		return false;
+	}
+	QMap<QString, proto::ConfigChange> saved;
+	for(const auto& item : prior->changes)
+	{
+		saved.insert(*item.id, item);
+	}
+	for(const auto& item : next.changes)
+	{
+		if(item.blocked || released.contains(*item.id))
+		{
+			return false;
+		}
+		const auto old = saved.constFind(*item.id);
+		if(unchanged && (old == saved.cend() || old->path != item.path || old->kind != item.kind || old->blocked))
+		{
+			return false;
+		}
+		if(old != saved.cend() && !old->path.isEmpty() && !item.path.isEmpty() && old->path != item.path)
+		{
+			return false;
+		}
+	}
+	const auto draft = ConfigJsonPatcher::comparisonRoot(sent);
+	const auto returned = ConfigJsonPatcher::comparisonRoot(info.rawText);
+	return draft && returned && *draft == *returned;
+}
+
 QVariantMap fileEntryToMap(const proto::ConfigFileEntry& entry)
 {
 	const QString label = entry.label.value_or(QString());
@@ -1456,28 +1514,48 @@ QCoro::Task<> ConfigEditorController::saveTask(QString fileName, QString content
 	const int epoch = m_mutationEpoch;
 	const auto version = m_draftSerial;
 	const auto expected = expectedRevision();
+	const auto prior = m_edits;
+	const auto baseline = m_baselineRawText;
+	const auto released = m_releaseIds;
+	const auto cwd = optionalCwd();
 	const QPointer<ConfigEditorController> self(this);
+	const auto current = [&] { return self && epoch == m_mutationEpoch && serial == m_fetchSerial; };
 	setSaving(true);
-	const auto result = co_await m_connection.backend().client().saveConfigFile(
-		fileName, std::move(content), optionalCwd(), expected, m_releaseIds);
-	if(!self || epoch != m_mutationEpoch)
+	if(!current())
+	{
+		co_return;
+	}
+	const auto result = co_await m_connection.backend().client().saveConfigFile(fileName, content, cwd, expected, released);
+	if(!current())
+	{
+		co_return;
+	}
+	// Keep writes locked until the receipt has either established a baseline or disabled retries.
+	const bool stillSelected = version == m_draftSerial && canEdit() && fileName == m_selectedFile
+		&& wasSubscribed == m_selectedFileSubscribed && expected == expectedRevision() && released == m_releaseIds;
+	const bool accepted = result && stillSelected && matchesSave(*result, fileName, content, baseline, prior, released);
+	if(accepted)
+	{
+		applyServerInfo(*result, false);
+	}
+	else
+	{
+		reportWriteFailure(result);
+	}
+	if(!current())
 	{
 		co_return;
 	}
 	setSaving(false);
-	if(!result || version != m_draftSerial || serial != m_fetchSerial || !canEdit()
-	   || expected != expectedRevision() || result->selectedFile != fileName || !validSelection(*result)
-	   || wasSubscribed != result->subscriptionEdits.has_value() || result->parseError || !result->parsed.isObject()
-	   || !ConfigJsonPatcher::parseJsonc(result->rawText) || (wasSubscribed && !ConfigJsonPatcher::comparisonRoot(result->rawText))
-	   || std::none_of(result->files.cbegin(), result->files.cend(), [&](const auto& entry) {
-		   return entry.file == fileName && entry.exists;
-	   }))
+	if(!self)
 	{
-		reportWriteFailure(result);
+		co_return;
+	}
+	if(!accepted || !current() || !canEdit() || isDirty())
+	{
 		emit saveFailed();
 		co_return;
 	}
-	applyServerInfo(*result, false);
 	emit saved();
 	const auto message = wasSubscribed
 		? tr("Only structural changes are saved to subscriptions. Click Reload to apply.")
