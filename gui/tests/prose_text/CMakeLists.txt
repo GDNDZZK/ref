@@ -6,6 +6,7 @@ set(prose_text_singletons
 set(prose_text_qml_names
 	${prose_text_singletons}
 	PlainToolTip.qml
+	ScrollHandle.qml
 	ProseText.qml
 )
 set(prose_text_qml_files "")
