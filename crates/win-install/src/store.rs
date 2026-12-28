@@ -95,7 +95,7 @@ impl Key {
     fn location(&self) -> R<PathBuf> {
         let raw = self.string("InstallLocation")?;
         let location = PathBuf::from(raw.strip_suffix('\\').unwrap_or(&raw));
-        ensure(location.is_absolute())?;
+        ensure(location.is_absolute() && !location.as_os_str().as_encoded_bytes().ends_with(b"\\"))?;
         Ok(location)
     }
 
@@ -110,11 +110,9 @@ impl Key {
     }
 
     fn check_layout(&self, app: &Path, exe: &Path) -> R<()> {
-        let command = self.string("UninstallString")?;
-        let quoted = format!("\"{}\"", exe.to_str().ok_or_else(identity_error)?);
+        let actual = uninstall_exe(&self.string("UninstallString")?)?;
         ensure(self.location()?.as_os_str() == app.as_os_str()
-            && self.string("DisplayName")? == "ref"
-            && (command == quoted || command == format!("{quoted} /LOG")))
+            && self.string("DisplayName")? == "ref" && actual.as_os_str() == exe.as_os_str())
     }
 
     pub fn anchors(&self, id: Id, hash: Digest) -> R<()> {
@@ -133,13 +131,33 @@ impl Key {
     }
 }
 
+fn uninstall_exe(command: &str) -> R<PathBuf> {
+    let quoted = command.strip_suffix(" /LOG").unwrap_or(command);
+    let raw = quoted.strip_prefix('"').and_then(|s| s.strip_suffix('"')).ok_or_else(identity_error)?;
+    let exe = PathBuf::from(raw);
+    ensure(!raw.contains('"') && exe.is_absolute() && exe.extension() == Some("exe".as_ref()))?;
+    Ok(exe)
+}
+
+pub(crate) fn registered_app() -> R<Option<PathBuf>> {
+    let Some(key) = Key::open(false)? else { return Ok(None) };
+    let app = key.location()?;
+    check_app(&app)?;
+    let exe = uninstall_exe(&key.string("UninstallString")?)?;
+    let control = app.join(CONTROL);
+    let name = exe.file_name().ok_or_else(identity_error)?;
+    ensure(control.join(name).as_os_str() == exe.as_os_str())?;
+    let dir = required(&app, Mode::Read)?;
+    let file = required(&exe, Mode::Read)?;
+    ensure(dir.is_dir() && !file.is_dir() && file.ancestor(&app) == Some(dir.id())
+        && file.id().volume == dir.id().volume)?;
+    Ok(Some(app))
+}
+
 pub(crate) fn exclude_registered(app: &Path) -> R<()> {
-    if let Some(key) = Key::open(false)? {
-        let here = app.to_str().ok_or_else(identity_error)?.trim_start_matches(r"\\?\");
-        let registered = key.location()?;
-        let other = registered.to_str().ok_or_else(identity_error)?.trim_start_matches(r"\\?\");
-        ensure(here.replace('/', "\\").trim_end_matches('\\').to_uppercase()
-            != other.replace('/', "\\").to_uppercase())?;
+    if let Some(registered) = registered_app()? {
+        let other = required(&registered, Mode::Read)?;
+        ensure(other.is_dir() && fs::directory_id(app)? != other.id())?;
     }
     Ok(())
 }

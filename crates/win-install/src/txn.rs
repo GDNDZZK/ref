@@ -1018,7 +1018,7 @@ fn create_identity(app: &Node, uninstall: &Path, spec: &PackageSpec, created: bo
     let owner = Identity {
         schema: 1, install_id, app_id: APP_ID.into(), sid, app: app.path().into(),
         target: spec.target.clone(), kind: "all".into(), created_app_dir: created,
-        directory: app.id(), control: control.id(), identity_file: record.id(),
+        directory: app.id(), control: control.id(), bin: bin.id(), identity_file: record.id(),
         slots: [store::create_slot(&control, install_id, 0)?, store::create_slot(&control, install_id, 1)?],
         writer: writer.id(), run: run.id(), work: work.id(),
         entries: entries::initialize(&control, install_id)?,

@@ -13,6 +13,7 @@ use sha2::{Digest as _, Sha256};
 pub mod fs;
 pub mod package;
 mod entries;
+mod gui_gate;
 mod store;
 pub mod txn;
 
@@ -47,6 +48,10 @@ pub struct MaintenanceError {
 impl MaintenanceError {
     pub fn new(kind: ErrorKind, stage: &'static str) -> Self {
         Self { kind, stage, code: None, path: None }
+    }
+
+    pub fn writer_busy(&self) -> bool {
+        self.kind == ErrorKind::Busy && self.stage == fs::WRITER_BUSY
     }
 
     fn at(mut self, path: &fs::Rel) -> Self {
@@ -204,6 +209,7 @@ pub struct Identity {
     directory: FileId,
     identity_file: FileId,
     control: FileId,
+    bin: FileId,
     work: FileId,
     slots: [FileId; 2],
     writer: FileId,
@@ -231,6 +237,7 @@ impl Identity {
         let node = required(&self.control_path().join(name), mode)?;
         self.check(&node, id, dir)?;
         ensure(node.ancestor(&self.control_path()) == Some(self.control))?;
+        ensure(node.ancestor(&self.app) == Some(self.directory))?;
         Ok(node)
     }
 
@@ -245,6 +252,7 @@ impl Identity {
         self.checked("work", self.work, true, Mode::Read)?;
         let maint = self.checked(MAINT, self.maintenance_id, false, Mode::Read)?;
         let launcher = self.checked(LAUNCHER, self.launcher_id, false, Mode::Read)?;
+        ensure(launcher.ancestor(&self.control_path().join("bin")) == Some(self.bin))?;
         ensure(digest(maint.file())? == self.maint_sha256
             && digest(launcher.file())? == self.launcher_sha256)?;
         let (exe, dat) = uninstall_files(&control, &self.uninstaller, uninstalling)?;
@@ -254,8 +262,16 @@ impl Identity {
     }
 }
 
-fn check_app(app: &Path) -> R<()> {
-    ensure(app.file_name() == Some("ref".as_ref()) && app.is_absolute())?;
+fn check_product_location(app: &Path) -> R<()> {
+    use std::path::Component;
+
+    if app.components().any(|part| match part {
+        Component::Normal(name) => name.as_encoded_bytes().eq_ignore_ascii_case(CONTROL.as_bytes()),
+        Component::ParentDir => true,
+        _ => false,
+    }) {
+        return Err(MaintenanceError::new(ErrorKind::UnsafePath, "app"));
+    }
     #[cfg(ref_setup_fixture)]
     {
         let root = Path::new(env!("REF_SETUP_FIXTURE_ROOT"));
@@ -264,6 +280,24 @@ fn check_app(app: &Path) -> R<()> {
         ensure(anchor.is_dir())?;
     }
     Ok(())
+}
+
+fn check_app(app: &Path) -> R<()> {
+    check_product_location(app)?;
+    ensure(app.file_name() == Some("ref".as_ref()) && app.is_absolute())
+}
+
+#[test]
+fn reserved_product_location() {
+    #[cfg(ref_setup_fixture)]
+    let root = Path::new(env!("REF_SETUP_FIXTURE_ROOT"));
+    #[cfg(not(ref_setup_fixture))]
+    let root = Path::new(r"C:\tools");
+    for name in [CONTROL, r".ReF-SeTuP\work\id"] {
+        let e = check_product_location(&root.join(name)).unwrap_err();
+        assert_eq!(e.kind, ErrorKind::UnsafePath);
+    }
+    check_product_location(&root.join(".ref-setup-old")).unwrap();
 }
 
 fn required(path: &Path, mode: Mode) -> R<Node> {
@@ -314,6 +348,7 @@ fn read_identity(app: &Path, uninstalling: bool) -> R<Identity> {
 
 pub fn classify(app: &Path, target: &str) -> Scope {
     fn detect(app: &Path, target: &str) -> R<Scope> {
+        check_product_location(app)?;
         if !fs::marker(app)? {
             store::exclude_registered(app)?;
             return Ok(Scope::Portable);
@@ -328,6 +363,18 @@ pub fn classify(app: &Path, target: &str) -> Scope {
 
 pub struct RunGuard {
     _lock: Node,
+    owner: Identity,
+}
+
+impl RunGuard {
+    pub fn owner(&self) -> &Identity {
+        &self.owner
+    }
+}
+
+fn empty_lock(file: &File) -> R<()> {
+    let metadata = file.metadata()?;
+    ensure(metadata.is_file() && metadata.len() == 0)
 }
 
 pub fn enter_product(exe: &Path) -> io::Result<Option<RunGuard>> {
@@ -338,9 +385,10 @@ pub fn enter_product(exe: &Path) -> io::Result<Option<RunGuard>> {
         Scope::Managed(owner) => {
             let guard = owner.checked("run.lock", owner.run, false, Mode::RunRead)
                 .map_err(io::Error::other)?;
+            empty_lock(guard.file()).map_err(io::Error::other)?;
             identity(app).and_then(|now| ensure(now == owner)).map_err(io::Error::other)?;
             store::guard(&owner).map_err(io::Error::other)?;
-            Ok(Some(RunGuard { _lock: guard }))
+            Ok(Some(RunGuard { _lock: guard, owner }))
         }
     }
 }
@@ -384,6 +432,10 @@ impl Locked {
     fn recheck(&self) -> R<()> {
         if self.poisoned.load(std::sync::atomic::Ordering::Acquire) {
             return Err(recovery());
+        }
+        empty_lock(self.writer())?;
+        if let Some(run) = &self.run {
+            empty_lock(run.file())?;
         }
         ensure(read_identity(&self.owner.app, self.uninstalling)? == self.owner)?;
         for reserved in [".ref-backup", ".ref-update-staging"] {
