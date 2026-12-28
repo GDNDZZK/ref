@@ -444,7 +444,9 @@ fn field(stage: &'static str) -> impl FnOnce(MaintenanceError) -> MaintenanceErr
 
 fn forbidden_location(path: &Path) -> R<bool> {
     use windows_sys::Win32::System::Com::CoTaskMemFree;
-    use windows_sys::Win32::UI::Shell::{FOLDERID_Downloads, FOLDERID_Windows, SHGetKnownFolderPath};
+    use windows_sys::Win32::UI::Shell::{
+        FOLDERID_Downloads, FOLDERID_Windows, KF_FLAG_DONT_VERIFY, SHGetKnownFolderPath,
+    };
     let upper = |p: &Path| -> R<PathBuf> {
         let text = p.to_str().ok_or_else(identity_error)?;
         Ok(PathBuf::from(text.trim_start_matches(r"\\?\").replace('/', "\\").to_uppercase()))
@@ -453,7 +455,11 @@ fn forbidden_location(path: &Path) -> R<bool> {
     if path.starts_with(upper(&std::env::temp_dir())?) { return Ok(true) }
     for folder in [FOLDERID_Downloads, FOLDERID_Windows] {
         let mut ptr = std::ptr::null_mut();
-        let hr = unsafe { SHGetKnownFolderPath(&folder, 0, std::ptr::null_mut(), &mut ptr) };
+        // Only compare the configured exclusion; Downloads may be absent or redirected.
+        // Actual target and ancestor permissions are checked separately through fs::open.
+        let hr = unsafe {
+            SHGetKnownFolderPath(&folder, KF_FLAG_DONT_VERIFY as u32, std::ptr::null_mut(), &mut ptr)
+        };
         if hr < 0 || ptr.is_null() { return Err(identity_error()) }
         // Shell returns a NUL-terminated string in a task allocation.
         let result = unsafe {
