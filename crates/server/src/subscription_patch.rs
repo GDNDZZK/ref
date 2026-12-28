@@ -795,6 +795,53 @@ fn rule_layer<'a>(
 const DISABLE: &[&str] = &["disable", "disabled"];
 const SPAWN: &[&str] = &["can_spawn", "spawn"];
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Gate {
+    Absent,
+    Drop,
+    Apply,
+}
+
+// On means disabled=true; Off includes null and other non-true values.
+// AliasOff also covers a lower object with neither spelling.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LowerGate {
+    Missing,
+    PrimaryOn,
+    PrimaryOff,
+    AliasOn,
+    AliasOff,
+}
+
+const LOWER_GATES: [LowerGate; 5] = [
+    LowerGate::Missing, LowerGate::PrimaryOn, LowerGate::PrimaryOff,
+    LowerGate::AliasOn, LowerGate::AliasOff,
+];
+
+#[derive(Clone, Copy)]
+struct Gates {
+    mode: Gate,
+    agent: Gate,
+}
+
+impl Gates {
+    fn present(self, builtin: bool) -> bool {
+        match self.agent {
+            Gate::Apply => true,
+            Gate::Drop => false,
+            Gate::Absent => self.mode == Gate::Apply || (self.mode == Gate::Absent && builtin),
+        }
+    }
+
+    fn dropped(self) -> bool {
+        self.mode == Gate::Drop || self.agent == Gate::Drop
+    }
+
+    fn contributes(self) -> [bool; 2] {
+        [self.mode == Gate::Apply && self.agent != Gate::Drop, self.agent == Gate::Apply]
+    }
+}
+
 // Project just the control inputs. A structural blocker elsewhere must
 // not prevent collecting IDs here. Whole pins read from the old effective
 // tree; child writes can create an object, child removals alone cannot.
@@ -845,21 +892,64 @@ impl<'a> AgentLayer<'a> {
         self.boolean(DISABLE) == Some(true)
     }
 
-    // Losing a mask can expose disabled=true from a fixed compatibility
-    // layer. Adding an explicit false cannot skip an already active layer.
+    fn gate(&self, lower: LowerGate) -> Gate {
+        if self.masked || (!self.object && lower == LowerGate::Missing) {
+            return Gate::Absent;
+        }
+        // Merge by spelling before selecting the first key, not vice versa.
+        let disabled = if let Some(primary) = self.projected_field("disable") {
+            primary.atom("true")
+        } else {
+            match lower {
+                LowerGate::PrimaryOn => true,
+                LowerGate::PrimaryOff => false,
+                _ => self.projected_field("disabled")
+                    .map_or(lower == LowerGate::AliasOn, |n| n.atom("true")),
+            }
+        };
+        if disabled { Gate::Drop } else { Gate::Apply }
+    }
+
     fn may_skip(&self, next: &Self) -> bool {
-        !self.disabled() && (next.disabled() || (self.masked && !next.masked)
-            || (next.projected_field("disable").is_none()
-                && (self.projected_field("disable").is_some()
-                    || (self.projected_field("disabled").is_some()
-                        && next.projected_field("disabled").is_none()))))
+        LOWER_GATES.into_iter().any(|lower| {
+            self.gate(lower) != Gate::Drop && next.gate(lower) == Gate::Drop
+        })
+    }
+
+    fn definite_assignment(&self, keys: &[&str]) -> bool {
+        // A lower can_spawn (even null) can mask an explicit spawn.
+        !self.disabled() && self.boolean(&keys[..1]).is_some()
     }
 
     fn changed(&self, other: &Self, keys: &[&str]) -> bool {
-        self.masked != other.masked || keys.iter().any(|k| {
-            !same(self.projected_field(k), other.projected_field(k), Scope::Rules)
-        })
+        if self.masked != other.masked {
+            return true;
+        }
+        for key in keys {
+            let value = self.projected_field(key);
+            if !same(value, other.projected_field(key), Scope::Rules) {
+                return true;
+            }
+            if value.is_some() {
+                break;
+            }
+        }
+        false
     }
+}
+
+// Compare executions over one fixed lower document. In particular an agent
+// already applied on both sides hasn't resumed just because mode resumed.
+fn executions(
+    m: &AgentLayer<'_>, n: &AgentLayer<'_>, x: &AgentLayer<'_>, y: &AgentLayer<'_>,
+) -> impl Iterator<Item = (Gates, Gates, [LowerGate; 2])> {
+    let modes = LOWER_GATES.map(|l| (l, m.gate(l), n.gate(l)));
+    let agents = LOWER_GATES.map(|l| (l, x.gate(l), y.gate(l)));
+    modes.into_iter().flat_map(move |(lm, old, new)| {
+        agents.into_iter().map(move |(la, before, after)| {
+            (Gates { mode: old, agent: before }, Gates { mode: new, agent: after }, [lm, la])
+        })
+    })
 }
 
 fn agent_blockers(
@@ -874,20 +964,31 @@ fn agent_blockers(
     let after = |layer| AgentLayer::project(Some(index), old, next, layer, name);
     let (m, n) = (before("mode"), after("mode"));
     let (x, y) = (before("agent"), after("agent"));
-    let mode_lost = m.may_skip(&n);
-    let agent_lost = x.may_skip(&y);
-    let mode_resumed = n.may_skip(&m);
-    let agent_resumed = y.may_skip(&x);
-    let mode_gate = mode_lost || mode_resumed;
+    let mode_gate = m.may_skip(&n) || n.may_skip(&m);
+    let mut agent_gate = x.may_skip(&y) || y.may_skip(&x);
+    let mut builtin_changed = false;
+    let mut recreated = false;
+    let mut lost = [false; 2];
+    let mut resumed = [false; 2];
+    let delays = [n.projected_field("delay"), y.projected_field("delay")];
+    for (before, after, lower) in executions(&m, &n, &x, &y) {
+        let removed_changed = before.present(true) != after.present(true);
+        agent_gate |= removed_changed;
+        builtin_changed |= removed_changed || before.dropped() != after.dropped();
+        recreated |= before.mode == Gate::Drop && before.agent == Gate::Absent
+            && after.agent == Gate::Apply;
+        let (left, right) = (before.contributes(), after.contributes());
+        for i in 0..2 {
+            lost[i] |= left[i] && !right[i];
+            resumed[i] |= !left[i] && right[i]
+                && (delays[i].is_some() || lower[i] != LowerGate::Missing);
+        }
+    }
 
     // The builtin rules survive only if no layer removed the builtin.
     // A later object recreates a plain agent. Explicit permissions, unlike
     // delay, accumulate per document and are appended after this process.
-    let removed = |mode: &AgentLayer<'_>, agent: &AgentLayer<'_>| {
-        agent.disabled() || (mode.disabled() && !agent.object)
-    };
-    let agent_gate = agent_lost || agent_resumed || removed(&m, &x) != removed(&n, &y);
-    if matches!(name, "plan" | "explore") && (mode_gate || agent_gate) {
+    if matches!(name, "plan" | "explore") && builtin_changed {
         for pin in global {
             if !pin.delay && (pin.keys.contains("*")
                 || ["edit", "write", "delete"].iter().any(|k| pin.keys.contains(*k))
@@ -900,14 +1001,17 @@ fn agent_blockers(
 
     // Conversely, an unchanged but newly active delay can now shadow a
     // global delay. Its keys are raw tool names, not permission aliases.
-    if !y.disabled() && global.iter().any(|pin| pin.delay) {
-        if !n.disabled() && (mode_resumed || agent_resumed)
-            && let Some(delay) = n.projected_field("delay")
-        {
-            block_overlaps(global, delay, true, ids);
+    for (active, delay) in resumed.into_iter().zip(delays) {
+        if !active {
+            continue;
         }
-        if agent_resumed && let Some(delay) = y.projected_field("delay") {
-            block_overlaps(global, delay, true, ids);
+        match delay {
+            Some(d) if matches!(d.kind, Kind::Object(_) | Kind::Number { .. }) => {
+                block_overlaps(global, d, true, ids);
+            }
+            // An executing lower object can supply any missing delay.
+            None => ids.extend(global.iter().filter(|p| p.delay).map(|p| p.id.to_owned())),
+            Some(_) => {} // null and invalid non-objects mask the lower delay
         }
     }
 
@@ -929,7 +1033,7 @@ fn agent_blockers(
             }
         }
     };
-    if x.changed(&y, DISABLE) || (m.disabled() && !x.object && y.object) {
+    if x.changed(&y, DISABLE) || recreated {
         block("mode", DISABLE);
     }
     if mode_gate && x.boolean(DISABLE).is_none() && y.boolean(DISABLE).is_none() {
@@ -937,16 +1041,15 @@ fn agent_blockers(
     }
     // A mode delay is lost both when mode is skipped and when the later
     // layer discards the accumulated agent. Do not apply tool aliases here.
-    if mode_lost || agent_lost {
+    if lost[0] {
         block("mode", &["delay"]);
     }
-    if agent_lost {
+    if lost[1] {
         block("agent", &["delay"]);
     }
     for group in [SPAWN, &["creatable"]] {
         let changed = x.changed(&y, group);
-        let assigned = !x.disabled() && !y.disabled()
-            && x.boolean(group).is_some() && !changed;
+        let assigned = !changed && x.definite_assignment(group) && y.definite_assignment(group);
         if changed || (!assigned && (mode_gate || agent_gate)) {
             block("mode", group);
         }
@@ -1552,6 +1655,49 @@ fn recipient<'a>(root: &'a Node, agent: &str) -> Result<Option<Recipient<'a>>> {
     root.get("model").filter(|v| !v.atom("null")).map(model_ref).transpose()
 }
 
+#[derive(PartialEq, Eq)]
+enum VariantSource<'a> {
+    Exact(&'a str),
+    Clear,
+    Open,
+}
+
+fn variant_source<'a>(root: &'a Node, name: &str) -> Result<VariantSource<'a>> {
+    let Some(model) = agent_choice(root, name).0 else {
+        // A top-level model never picks up the agent's variant.
+        return Ok(VariantSource::Clear);
+    };
+    if let Some(v) = model_ref(model)?.2 {
+        return Ok(VariantSource::Exact(v)); // including an explicit trailing #
+    }
+    // Walk backwards looking for the last writer. A missing key can be
+    // filled by the lower object; null masks that key but doesn't assign
+    // anything, so the variant already accumulated in mode survives.
+    for layer in ["agent", "mode"] {
+        let entry = AgentLayer::project(None, root, root, layer, name);
+        if entry.masked || entry.projected_field("disable").is_some_and(|v| v.atom("true")) {
+            continue;
+        }
+        let Some(value) = entry.projected_field("variant") else {
+            return Ok(VariantSource::Open);
+        };
+        if let Some(text) = value.text() {
+            if dynamic(value) {
+                return Err(PatchError::TrustRequired);
+            }
+            if text.is_empty() {
+                return Ok(VariantSource::Clear);
+            }
+            if layer == "mode" && entry.projected_field("disable").is_none() {
+                // An inherited disable may remove mode before agent rebuilds it.
+                return Ok(VariantSource::Open);
+            }
+            return Ok(VariantSource::Exact(text));
+        }
+    }
+    Ok(VariantSource::Clear)
+}
+
 fn sends(key: &str) -> bool {
     matches!(key, "options" | "prompt" | "temperature" | "top_p") || !agent_field(key)
 }
@@ -1565,6 +1711,7 @@ struct Flows {
     // Keep checking the selector of any whole-agent pin, but a Put of
     // e.g. {creatable:false} is not itself an inheritable prompt.
     whole_agents: BTreeSet<String>,
+    patch_names: BTreeSet<String>,
     descriptions: BTreeSet<String>,
     model_data: bool,
 }
@@ -1610,6 +1757,7 @@ impl Flows {
         for op in &patch.0 {
             match op.path.as_slice() {
                 [layer, name, rest @ ..] if layer == "mode" || layer == "agent" => {
+                    self.patch_names.insert(name.clone());
                     match rest.first() {
                         Some(key) if key == "description" => self.description(name),
                         Some(key) if sends(key) => {
@@ -1627,7 +1775,9 @@ impl Flows {
                 }
                 [layer] if layer == "agent" || layer == "mode" => {
                     if let Action::Put(raw) = &op.action {
-                        self.layer(Some(&scan(raw)?));
+                        let layer = scan(raw)?;
+                        self.patch_names.extend(members(Some(&layer)).map(|(name, _)| name.to_owned()));
+                        self.layer(Some(&layer));
                     } else {
                         // A tombstone can outlive the names in the old tree.
                         self.shared = true;
@@ -1748,6 +1898,86 @@ fn stable_choice(a: &Node, b: &Node, name: &str) -> bool {
             || !agent_disabled(mode))
 }
 
+// Across names even two omissions can read *different* lower values.
+// A masked layer does nothing; a definite disable clears all earlier
+// assignments. The last object must bind both selector and direct routes.
+fn bound_default<'a>(root: &'a Node, name: &str) -> Result<Option<&'a Node>> {
+    let fixed = |n: &Node| n.object().is_none() && !dynamic(n);
+    let mut last = None;
+    let mut open_option = false;
+    for layer in ["mode", "agent"] {
+        let entry = AgentLayer::project(None, root, root, layer, name);
+        if entry.masked {
+            continue;
+        }
+        if entry.projected_field("disable").is_some_and(|v| v.atom("true")) {
+            last = None;
+            open_option = false;
+            continue;
+        }
+        // Direct `model` selects a model; it never masks options.model.
+        // A null options masks this layer's lower object but doesn't
+        // erase an earlier mode assignment in apply_agent.
+        match entry.projected_field("options") {
+            None => open_option = true,
+            Some(o) if o.object().is_some() => open_option = !o.get("model").is_some_and(fixed),
+            Some(_) => {}
+        }
+        last = Some(entry);
+    }
+    let Some(entry) = last else { return Ok(None) };
+    let node = entry.source.ok_or(PatchError::TrustRequired)?;
+    if open_option || node.get("model").is_none() || variant_source(root, name)? == VariantSource::Open
+        || !node.get("Model").is_some_and(fixed)
+        || ["body", "extraBody"].iter().any(|k| {
+            !node.get(k).is_some_and(|v| fixed(v) || v.get("model").is_some_and(fixed))
+        })
+    {
+        return Err(PatchError::TrustRequired);
+    }
+    Ok(Some(node))
+}
+
+fn cross_default(a: &Node, left: &str, b: &Node, right: &str) -> Result<()> {
+    if left != right && !safe_overlay(bound_default(a, left)?, bound_default(b, right)?, true) {
+        return Err(PatchError::TrustRequired);
+    }
+    for layer in ["mode", "agent"] {
+        let before = agent_node(a, layer, left);
+        let after = agent_node(b, layer, right);
+        if !safe_overlay(before, after, true)
+            || !safe_overlay(field(before, "options"), field(after, "options"), false)
+        {
+            return Err(PatchError::TrustRequired);
+        }
+    }
+    Ok(())
+}
+
+fn compare_variants(x: &Node, y: &Node, open: bool, budget: &mut usize) -> Result<()> {
+    // Charge once per different-model comparison, before either the
+    // inherited-variant scan or the explicit route checks below.
+    *budget = budget.checked_sub(x.span.len() + y.span.len()).ok_or(PatchError::Limit)?;
+    if !open {
+        return Ok(());
+    }
+    let (a, b) = (x.get("variants"), y.get("variants"));
+    if !same_container(a, b) {
+        return Err(PatchError::TrustRequired);
+    }
+    for (name, _) in members(a).chain(members(b)) {
+        let (Some(old), Some(new)) = (field(a, name), field(b, name)) else {
+            return Err(PatchError::TrustRequired);
+        };
+        if !stable(Some(old), Some(new), &["disabled"])
+            || dynamic(old) || dynamic(new) || !safe_overlay(Some(old), Some(new), false)
+        {
+            return Err(PatchError::TrustRequired);
+        }
+    }
+    Ok(())
+}
+
 // The provider's endpoint, protocol, proxy and headers have already been
 // checked by safe_service_map. A different plain model on that same service
 // is fine; a new mapping, variant or body route isn't.
@@ -1756,6 +1986,7 @@ fn compare_choice(
     new: &Catalog<'_>,
     a: Option<Recipient<'_>>,
     b: Option<Recipient<'_>>,
+    open: bool,
     budget: &mut usize,
 ) -> Result<()> {
     let (Some((p, m, v)), Some((q, n, w))) = (a, b) else {
@@ -1771,7 +2002,7 @@ fn compare_choice(
     if m == n {
         return Ok(());
     }
-    *budget = budget.checked_sub(x.span.len() + y.span.len()).ok_or(PatchError::Limit)?;
+    compare_variants(x, y, open, budget)?;
     if !stable(Some(x), Some(y), &["id", "headers", "options"])
         || v.is_some_and(|k| !same(field(x.get("variants"), k), field(y.get("variants"), k), Scope::Exact))
         || [x, y].iter().any(|node| {
@@ -1783,9 +2014,12 @@ fn compare_choice(
     Ok(())
 }
 
+const BUILTIN_AGENTS: [&str; 6] = [
+    ref_config::DEFAULT_AGENT, "plan", "general", "explore", "ref", ref_config::COMPACTION_AGENT,
+];
+
 fn agent_present(root: &Node, name: &str) -> bool {
-    let mut present = matches!(name, ref_config::DEFAULT_AGENT | "plan" | "general" | "explore"
-        | "ref" | ref_config::COMPACTION_AGENT);
+    let mut present = BUILTIN_AGENTS.contains(&name);
     for layer in ["mode", "agent"] {
         if let Some(n) = agent_node(root, layer, name).filter(|n| n.object().is_some()) {
             present = !agent_disabled(Some(n));
@@ -1813,15 +2047,79 @@ fn fallback_changed(a: &Node, b: &Node) -> bool {
     !stable(Some(a), Some(b), &["default_agent"])
         || ["mode", "agent"].iter().any(|layer| {
             let (old, new) = (a.get(layer), b.get(layer));
-            members(old).chain(members(new)).any(|(name, _)| {
+            !same_container(old, new) || members(old).chain(members(new)).any(|(name, _)| {
                 let (x, y) = (field(old, name), field(new, name));
                 x.and_then(Node::object).is_some() != y.and_then(Node::object).is_some()
+                    || !same_container(x, y)
                     || !stable(x, y, &["hidden", "mode", "disable", "disabled"])
             })
         })
 }
 
-fn check_recipients(old: &Document, next: &Document, patch: &Patch) -> Result<()> {
+// A missing default can inherit an internal or unavailable name. Restrict
+// this extra fallback check to remote moves with shared recipients.
+fn remote_fallback_risk(a: &Node, b: &Node, flows: &Flows) -> bool {
+    (flows.shared || flows.model_data)
+        && [a, b].iter().any(|root| root.get("default_agent").is_none() || default_agent(root).is_err())
+        && fallback_changed(a, b)
+}
+
+// Losing a name switches an existing session to the fallback agent, but
+// can retain its explicit (including creator-supplied) model and variant.
+// The new agent's own model does not constrain that session.
+fn reload_risk(a: &Node, b: &Node, flows: &Flows) -> Result<()> {
+    let mut names: BTreeSet<_> = agent_names(a).chain(agent_names(b)).collect();
+    names.extend(BUILTIN_AGENTS);
+    names.extend(flows.patch_names.iter().map(String::as_str));
+    if names.len() > NODES {
+        return Err(PatchError::Limit);
+    }
+    let shared = flows.shared || flows.model_data;
+    let target = b.get("default_agent").and_then(|_| default_agent(b).ok());
+    if !shared && (flows.agents.is_empty() || target.is_some_and(|t| !flows.agents.contains(t))) {
+        return Ok(());
+    }
+    for name in names {
+        if !shared && (target == Some(name) || (flows.agents.len() == 1 && flows.agents.contains(name))) {
+            continue;
+        }
+        let builtin = BUILTIN_AGENTS.contains(&name);
+        let project = |root, layer| AgentLayer::project(None, root, root, layer, name);
+        if executions(
+            &project(a, "mode"), &project(b, "mode"),
+            &project(a, "agent"), &project(b, "agent"),
+        ).any(|(old, new, _)| old.present(builtin) && !new.present(builtin)) {
+            return Err(PatchError::TrustRequired);
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Transition {
+    Remote,
+    Overlay,
+}
+
+// Only the primary boolean at this exact leaf may change. Check siblings
+// once along the path, including the alias and every other control.
+fn narrows_only(mut a: &Node, mut b: &Node, name: &str) -> bool {
+    for key in ["agent", name, "can_spawn"] {
+        let (Some(x), Some(y)) = (a.object(), b.object()) else { return false };
+        let (Some(left), Some(right)) = (a.get(key), b.get(key)) else { return false };
+        if x.len() != y.len() || !in_order(x).into_iter().zip(in_order(y)).all(|((k, m), (l, n))| {
+            k == l && (k == key || same(Some(&m.value), Some(&n.value), Scope::Exact))
+        }) {
+            return false;
+        }
+        (a, b) = (left, right);
+    }
+    a.atom("true") && b.atom("false")
+}
+
+fn check_recipients(
+    old: &Document, next: &Document, patch: &Patch, phase: Transition,
+) -> Result<()> {
     let a = &old.root;
     let b = &next.root;
     let mut flows = Flows::default();
@@ -1849,6 +2147,12 @@ fn check_recipients(old: &Document, next: &Document, patch: &Patch) -> Result<()
             }
         }
     }
+    if phase == Transition::Remote {
+        reload_risk(a, b, &flows)?;
+        if remote_fallback_risk(a, b, &flows) {
+            return Err(PatchError::TrustRequired);
+        }
+    }
     let mut budget = BYTES * 4;
     let top_changed = !stable(Some(a), Some(b), &["model"]);
     let first_changed = x.first() != y.first();
@@ -1873,7 +2177,7 @@ fn check_recipients(old: &Document, next: &Document, patch: &Patch) -> Result<()
         names.insert(ref_config::DEFAULT_AGENT);
         if top_changed {
             compare_choice(&x, &y, a.get("model").map(model_ref).transpose()?,
-                b.get("model").map(model_ref).transpose()?, &mut budget)?;
+                b.get("model").map(model_ref).transpose()?, false, &mut budget)?;
         } else if first_changed && a.get("model").is_none_or(|n| n.atom("null")) {
             return Err(PatchError::TrustRequired);
         }
@@ -1881,16 +2185,25 @@ fn check_recipients(old: &Document, next: &Document, patch: &Patch) -> Result<()
     if names.len() > NODES {
         return Err(PatchError::Limit);
     }
+    let mut narrowed = false;
     for name in names {
         // Hidden targets can still be created by name. Visibility matters
         // separately for the descriptions sent to every spawning agent.
-        if (inherited || !flows.descriptions.is_empty()) && ["mode", "agent"].iter().any(|layer| {
-            let (before, after) = (agent_node(a, layer, name), agent_node(b, layer, name));
-            !stable(before, after, SPAWN)
-                || (inherited && flows.agents.contains(name) && !stable(before, after, &["creatable"]))
-                || (flows.descriptions.contains(name) && !stable(before, after, &["creatable", "hidden"]))
-        }) {
-            return Err(PatchError::TrustRequired);
+        if inherited || !flows.descriptions.is_empty() {
+            for layer in ["mode", "agent"] {
+                let (before, after) = (agent_node(a, layer, name), agent_node(b, layer, name));
+                if !stable(before, after, SPAWN) {
+                    if phase != Transition::Overlay || narrowed || !narrows_only(a, b, name) {
+                        return Err(PatchError::TrustRequired);
+                    }
+                    narrowed = true;
+                }
+                if (inherited && flows.agents.contains(name) && !stable(before, after, &["creatable"]))
+                    || (flows.descriptions.contains(name) && !stable(before, after, &["creatable", "hidden"]))
+                {
+                    return Err(PatchError::TrustRequired);
+                }
+            }
         }
         let changed = !stable_choice(a, b, name);
         if changed && !preserves_masks(a, b, name) {
@@ -1919,7 +2232,12 @@ fn check_recipients(old: &Document, next: &Document, patch: &Patch) -> Result<()
                 continue;
             }
         }
-        compare_choice(&x, &y, left, right, &mut budget)?;
+        let before = variant_source(a, name)?;
+        let after = variant_source(b, name)?;
+        if before != after {
+            return Err(PatchError::TrustRequired);
+        }
+        compare_choice(&x, &y, left, right, before == VariantSource::Open, &mut budget)?;
     }
     let defaults = (default_agent(a), default_agent(b));
     if defaults.0.is_err() || defaults.1.is_err() {
@@ -1928,20 +2246,14 @@ fn check_recipients(old: &Document, next: &Document, patch: &Patch) -> Result<()
         }
     } else if !stable(Some(a), Some(b), &["default_agent"]) {
         let (left, right) = (defaults.0?, defaults.1?);
-        for layer in ["mode", "agent"] {
-            let before = agent_node(a, layer, left);
-            let after = agent_node(b, layer, right);
-            if !safe_overlay(before, after, true)
-                || !safe_overlay(field(before, "options"), field(after, "options"), false)
-            {
-                return Err(PatchError::TrustRequired);
-            }
-        }
-        compare_choice(&x, &y, recipient(a, left)?, recipient(b, right)?, &mut budget)?;
+        cross_default(a, left, b, right)?;
+        let open = variant_source(a, left)? == VariantSource::Open
+            || variant_source(b, right)? == VariantSource::Open;
+        compare_choice(&x, &y, recipient(a, left)?, recipient(b, right)?, open, &mut budget)?;
     }
     if !stable(Some(a), Some(b), &["small_model"]) {
         compare_choice(&x, &y, a.get("small_model").map(model_ref).transpose()?,
-            b.get("small_model").map(model_ref).transpose()?, &mut budget)?;
+            b.get("small_model").map(model_ref).transpose()?, false, &mut budget)?;
     }
     for (name, _) in members(a.get("command")).chain(members(b.get("command"))) {
         let before = field(a.get("command"), name);
@@ -1951,7 +2263,7 @@ fn check_recipients(old: &Document, next: &Document, patch: &Patch) -> Result<()
         }
         if !stable(before, after, &["model"]) {
             compare_choice(&x, &y, field(before, "model").map(model_ref).transpose()?,
-                field(after, "model").map(model_ref).transpose()?, &mut budget)?;
+                field(after, "model").map(model_ref).transpose()?, false, &mut budget)?;
         }
     }
     Ok(())
@@ -1991,6 +2303,12 @@ fn safe_service_map(a: Option<&Node>, b: Option<&Node>, mcp: bool) -> bool {
 }
 
 pub(crate) fn check_destinations(old: &Document, next: &Document, patch: &Patch) -> Result<()> {
+    check_transition(old, next, patch, Transition::Overlay)
+}
+
+fn check_transition(
+    old: &Document, next: &Document, patch: &Patch, phase: Transition,
+) -> Result<()> {
     let a = &old.root;
     let b = &next.root;
     let proxy = b.get("proxy");
@@ -2009,7 +2327,7 @@ pub(crate) fn check_destinations(old: &Document, next: &Document, patch: &Patch)
     if !safe || (proxy.is_some_and(dynamic) && changed_context) {
         return Err(PatchError::TrustRequired);
     }
-    check_recipients(old, next, patch)
+    check_recipients(old, next, patch, phase)
 }
 
 // Removing the last explicit key (including replacing it with an empty
@@ -2023,7 +2341,7 @@ fn has_key(provider: &Node) -> bool {
 }
 
 fn check_source(old: &Document, next: &Document, patch: &Patch) -> Result<()> {
-    check_destinations(old, next, patch)?;
+    check_transition(old, next, patch, Transition::Remote)?;
     check_inputs(&old.root, &next.root)?;
     if let Some(old) = old.root.get("provider").and_then(Node::object) {
         let new = next.root.get("provider");
@@ -2042,7 +2360,7 @@ pub(crate) fn rebase(old: &Document, next: &Document, patch: &Patch) -> Result<D
     let previous = apply(old, patch)?;
     let effective = apply_checked(next, patch, shadowed(&previous, next, patch)?)?;
     check_destinations(next, &effective, patch)?;
-    check_destinations(&previous, &effective, patch)?;
+    check_transition(&previous, &effective, patch, Transition::Remote)?;
     Ok(effective)
 }
 
@@ -2074,6 +2392,10 @@ impl<'a> Basis<'a> {
 
     fn latest(&self) -> &Document {
         self.candidate.as_ref().unwrap_or(&self.base)
+    }
+
+    fn transition(&self) -> Transition {
+        if self.candidate.is_some() { Transition::Remote } else { Transition::Overlay }
     }
 
     fn retained(&self, release: &[String]) -> Result<Patch> {
@@ -2120,7 +2442,7 @@ impl<'a> Basis<'a> {
             apply(latest, retained)?
         };
         check_destinations(latest, &anchor, retained)?;
-        check_destinations(&previous, &anchor, self.saved)?;
+        check_transition(&previous, &anchor, self.saved, self.transition())?;
         Ok(anchor)
     }
 
@@ -2141,7 +2463,7 @@ impl<'a> Basis<'a> {
         }
         check_destinations(latest, &effective, &patch)?;
         let previous = apply(&self.base, self.saved)?;
-        check_destinations(&previous, &effective, self.saved)?;
+        check_transition(&previous, &effective, self.saved, self.transition())?;
         Ok((patch, effective))
     }
 
