@@ -2431,3 +2431,650 @@ async fn trust_and_permission_replay() {
     assert!(!requests[2].headers.contains_key("if-none-match"));
     srv.handle.abort();
 }
+
+const OLD_TAG: &str = "\"accepted\"";
+const NEW_TAG: &str = "\"pending\"";
+const OLD_DATE: &str = "Wed, 01 Jan 2025 00:00:00 GMT";
+const NEW_DATE: &str = "Thu, 02 Jan 2025 00:00:00 GMT";
+const MARKER: &str = "SYNTHETIC-merge-recipient-72e9";
+const COMPAT_LAYER: &str = r#"{"agent":{"build":{"model":"q/m"}}}"#;
+
+// Use the same one-field edit on B and N. Only the former goes through Save;
+// the latter is a counterfactual control, never installed in the subscription.
+struct MergeSample {
+    tag: &'static str,
+    base: Value,
+    draft: Value,
+    next: Value,
+    hypothetical: Value,
+    path: &'static [&'static str],
+}
+
+impl MergeSample {
+    fn new(
+        tag: &'static str,
+        base: Value,
+        next: Value,
+        path: &'static [&'static str],
+        edit: impl Fn(&mut Value),
+    ) -> Self {
+        let mut draft = base.clone();
+        let mut hypothetical = next.clone();
+        edit(&mut draft);
+        edit(&mut hypothetical);
+        Self { tag, base, draft, next, hypothetical, path }
+    }
+}
+
+fn load_sample(cfg: &std::path::Path, work: &std::path::Path) -> Config {
+    ref_config::load_in(None, &[cfg.to_owned()], Some(work), work, &|key| {
+        (key == "REF_TEST_SYNTHETIC_72E9").then(|| MARKER.to_owned())
+    })
+}
+
+fn control_profile(cfg: &std::path::Path, effective: &Value) {
+    std::fs::create_dir_all(cfg.join("profiles")).unwrap();
+    std::fs::write(cfg.join("profiles.json"), json!({"active":TEAM}).to_string()).unwrap();
+    std::fs::write(cfg.join(TEAM), effective.to_string()).unwrap();
+}
+
+fn assert_private(message: &str) {
+    for hidden in [
+        "SYNTHETIC", "private-key", "private-path", "127.0.0.1", "://", "/", "\\",
+        "creatable", "spawn", "permission", "delay", "prompt", "description", "note",
+        "instructions", "hidden", "body", "model",
+    ] {
+        assert!(!message.contains(hidden), "configuration error exposed private data");
+    }
+}
+
+async fn rejected(
+    hub: &Arc<ref_server::Hub>,
+    conn: &Arc<ref_server::hub::Conn>,
+    request: Request,
+    code: &str,
+    tag: &str,
+) {
+    let Err(err) = ref_server::api::handle(hub, conn, request).await else {
+        panic!("{tag}: accepted a request that should fail with {code}");
+    };
+    assert_eq!(err.code, Some(code), "{tag}");
+    assert_private(&err.message);
+}
+
+fn no_config_change(conn: &ref_server::hub::Conn) {
+    assert!(!conn.out.drain().iter().any(|f| matches!(f, ServerFrame::ConfigChanged { .. })));
+}
+
+fn items(ids: Vec<String>) -> ResetTarget {
+    ResetTarget::Items { ids, draft_paths: vec![] }
+}
+
+fn digest(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+async fn check_candidate(
+    sample: &MergeSample,
+    hub: &Arc<ref_server::Hub>,
+    cfg: &std::path::Path,
+    expected: EditStatus,
+    observe_held: impl std::future::Future<Output = ()>,
+) {
+    use ref_proto::{ERR_CONFIG_CONFLICT, ERR_CONFIG_STALE, ERR_CONFIG_TRUST_REQUIRED};
+
+    let tag = sample.tag;
+    let trust = expected == EditStatus::TrustRequired;
+    let code = if trust { ERR_CONFIG_TRUST_REQUIRED } else { ERR_CONFIG_CONFLICT };
+    let next = sample.next.to_string();
+    let reply = Arc::new(Mutex::new(MockResp::ok_json(
+        sample.base.to_string(), Some(OLD_TAG), Some(OLD_DATE),
+    )));
+    let source = reply.clone();
+    let srv = start_http_server(Arc::new(move |_| source.lock().unwrap().clone())).await;
+    let conn = client(hub);
+    let initial = info(call(hub, &conn, create_team(&srv.base)).await);
+    assert!(initial.subscription_edits.as_ref().unwrap().changes.is_empty());
+    if tag == "R2" {
+        // Let the store create the private directory first. Keep the same
+        // lower layer from before activation through both refreshes and Save.
+        std::fs::write(cfg.join("opencode.json"), COMPAT_LAYER).unwrap();
+    }
+    let select = Request::SelectConfigFile { file: TEAM.into(), cwd: None };
+    let _ = call(hub, &conn, select).await;
+    let req = save(&initial, &sample.draft.to_string(), vec![]);
+    let saved = info(call(hub, &conn, req).await);
+    assert!(saved.files.iter().any(|f| f.file == TEAM && f.active));
+    assert!(saved.parsed == sample.draft, "{tag}: wrong initial edit");
+    let edits = saved.subscription_edits.as_ref().unwrap();
+    assert_eq!(edits.status, EditStatus::Ready);
+    assert_eq!(edits.changes.len(), 1, "{tag}");
+    let id = edits.changes[0].id.clone().unwrap();
+    assert!(!id.is_empty() && !edits.changes[0].blocked);
+    let ids = vec![id.clone()];
+    let old = team_state(cfg);
+    let effective = std::fs::read(cfg.join(TEAM)).unwrap();
+    assert!(effective == saved.raw_text.as_bytes());
+    assert_eq!(old["etag"], OLD_TAG);
+    assert_eq!(old["last_modified"], OLD_DATE);
+    assert!(old["last_updated_at"].is_i64());
+    assert!(initial.parsed == sample.base && old["record"]["base"] == initial.raw_text);
+    assert_eq!(old["record"]["patch"].as_array().unwrap().len(), 1);
+    assert_eq!(old["content_sha256"], digest(initial.raw_text.as_bytes()));
+    assert_eq!(old["record"]["effective_sha256"], digest(&effective));
+    let op = &old["record"]["patch"][0];
+    assert_eq!(op["id"], id);
+    assert_eq!(op["path"], json!(sample.path));
+    if tag == "A2" {
+        assert_eq!(op["action"], "Remove");
+        assert!(edits.changes[0].path.is_empty()); // redacted tombstone
+    } else {
+        assert!(op["action"]["Put"].is_string());
+    }
+
+    let observer = client(hub);
+    let _ = conn.out.drain();
+    *reply.lock().unwrap() = MockResp::ok_json(next.clone(), Some(NEW_TAG), Some(NEW_DATE));
+    for attempt in 1..=2 {
+        rejected(hub, &conn, refresh(), code, tag).await;
+        let held = info(call(hub, &conn, get_team()).await);
+        let edits = held.subscription_edits.as_ref().unwrap();
+        assert_ne!(revision(&held), revision(&saved));
+        assert_eq!(edits.status, expected, "{tag}");
+        assert_eq!(edits.changes.len(), 1);
+        assert_eq!(edits.changes[0].id.as_ref(), Some(&id));
+        assert_eq!(edits.changes[0].blocked, !trust);
+        let team = held.files.iter().find(|f| f.file == TEAM).unwrap();
+        let sub = team.subscription.as_ref().unwrap();
+        assert_private(sub.last_error.as_deref().unwrap());
+        assert!(held.raw_text.as_bytes() == effective);
+        assert!(std::fs::read(cfg.join(TEAM)).unwrap() == effective);
+        let state = team_state(cfg);
+        assert_preserved(&old, &state);
+        assert_private(state["last_error"].as_str().unwrap());
+        let record = &state["record"];
+        assert_eq!(record["trust_required"], trust);
+        assert_eq!(record["blocked"], if trust { json!([]) } else { json!(ids) });
+        let candidate = &record["candidate"];
+        assert!(candidate["raw"] == next);
+        assert_eq!(candidate["sha256"], digest(next.as_bytes()));
+        assert_eq!(candidate["etag"], NEW_TAG);
+        assert_eq!(candidate["last_modified"], NEW_DATE);
+        let request = srv.recorded.lock().unwrap()[attempt].clone();
+        let header = |key: &str| request.headers.get(key).map(String::as_str);
+        assert_eq!(header("if-none-match"), (attempt == 1).then_some(OLD_TAG));
+        assert_eq!(header("if-modified-since"), (attempt == 1).then_some(OLD_DATE));
+        no_config_change(&conn);
+        no_config_change(&observer);
+    }
+
+    let held = info(call(hub, &conn, get_team()).await);
+    let before = disk(cfg);
+    for req in [reset_all(&saved), save(&saved, &next, ids.clone())] {
+        rejected(hub, &conn, req, ERR_CONFIG_STALE, tag).await;
+    }
+    for req in [save(&held, &held.raw_text, vec![]), save(&held, &next, vec![])] {
+        rejected(hub, &conn, req, code, tag).await;
+    }
+    let target = preview(&held, &held.raw_text, vec![], items(ids.clone()));
+    let resolution = if trust {
+        for req in [
+            reset_all(&held),
+            target,
+            preview(&held, &next, ids.clone(), ResetTarget::All),
+            save(&held, &held.raw_text, ids.clone()),
+            save(&held, &next, ids),
+        ] {
+            rejected(hub, &conn, req, code, tag).await;
+        }
+        None
+    } else {
+        // An unrelated, valid draft reset cannot clear the saved blocker.
+        let mut draft = sample.draft.clone();
+        draft["private-key"] = json!(MARKER);
+        let unrelated = ResetTarget::Items {
+            ids: vec![],
+            draft_paths: vec![vec!["private-key".into()]],
+        };
+        let req = preview(&held, &draft.to_string(), vec![], unrelated);
+        rejected(hub, &conn, req, code, tag).await;
+        let exact: ConfigResetPreview =
+            serde_json::from_value(call(hub, &conn, target).await).unwrap();
+        let all: ConfigResetPreview =
+            serde_json::from_value(call(hub, &conn, reset_all(&held)).await).unwrap();
+        for result in [&exact, &all] {
+            assert_eq!(result.file, TEAM);
+            assert_eq!(result.revision, revision(&held));
+            assert!(result.raw_text == next);
+            assert_eq!(result.release_ids, ids);
+            assert!(result.changes.is_empty());
+        }
+        // A successful preview supplies no authority for a different draft.
+        let mut changed = sample.next.clone();
+        changed["proxy"] = json!("direct");
+        let req = save(&held, &changed.to_string(), exact.release_ids.clone());
+        rejected(hub, &conn, req, ERR_CONFIG_TRUST_REQUIRED, tag).await;
+        Some(exact)
+    };
+    assert!(before == disk(cfg));
+    assert_eq!(srv.hits.load(Ordering::SeqCst), 3);
+    no_config_change(&conn);
+    no_config_change(&observer);
+    observe_held.await;
+    if let Some(reset) = resolution {
+        let req = save(&held, &reset.raw_text, reset.release_ids);
+        let accepted = info(call(hub, &conn, req).await);
+        assert_ne!(revision(&accepted), revision(&held));
+        let edits = accepted.subscription_edits.unwrap();
+        assert_eq!(edits.status, EditStatus::Ready);
+        assert!(edits.changes.is_empty());
+        let state = team_state(cfg);
+        assert_eq!(state["etag"], NEW_TAG);
+        assert_eq!(state["last_modified"], NEW_DATE);
+        assert_eq!(state["content_sha256"], digest(next.as_bytes()));
+        assert_eq!(state["record"]["effective_sha256"], state["content_sha256"]);
+        assert_eq!(state["record"]["binding"], old["record"]["binding"]);
+        assert_eq!(state["record"]["trust_required"], json!(false));
+        assert!(state["record"]["base"] == next);
+        assert!(state["record"]["candidate"].is_null());
+        assert_eq!(state["record"]["patch"], json!([]));
+        assert_eq!(state["record"]["blocked"], json!([]));
+        assert!(std::fs::read(cfg.join(TEAM)).unwrap() == next.as_bytes());
+    }
+    assert_eq!(srv.hits.load(Ordering::SeqCst), 3);
+    no_config_change(&conn);
+    no_config_change(&observer);
+    srv.handle.abort();
+}
+
+#[tokio::test]
+async fn conditional_agent_permissions_survive_refresh() {
+    use ref_config::Action::{Allow, Deny};
+
+    for sample in [
+        MergeSample::new(
+            "A1", json!({}), json!({"agent":{"a":{"creatable":true}}}),
+            &["mode", "a", "creatable"], |v| v["mode"]["a"]["creatable"] = json!(false),
+        ),
+        MergeSample::new(
+            "A2", json!({"agent":{"a":{"spawn":true}}}),
+            json!({"agent":{"a":{"spawn":true}},"mode":{"a":{"can_spawn":true}}}),
+            &["agent", "a", "spawn"], |v| {
+                v["agent"]["a"].as_object_mut().unwrap().remove("spawn");
+            },
+        ),
+        MergeSample::new(
+            "A3", json!({"mode":{"plan":{"disable":true}},"agent":{"plan":{}}}),
+            json!({"agent":{"plan":{}}}), &["permission"],
+            |v| v["permission"] = json!({"edit":"deny"}),
+        ),
+        MergeSample::new(
+            "A4", json!({"agent":{"a":{}}}),
+            json!({"agent":{"a":{}},"mode":{"a":{"disable":true}}}),
+            &["mode", "a", "delay"], |v| v["mode"]["a"]["delay"] = json!(5),
+        ),
+    ] {
+        let dir = dunce::canonicalize(temp_dir(sample.tag)).unwrap();
+        let cfg = dir.join("config");
+        let work = dir.join("work");
+        let hub = make_hub_with_cfg_dir(&dir, &cfg);
+        let check = |loaded: Config, moved: bool| match sample.tag {
+            "A1" => assert_eq!(loaded.agents["a"].creatable, moved),
+            "A2" => assert_eq!(loaded.agents["a"].can_spawn, moved),
+            "A3" => {
+                let edit = |path| loaded.permission_for("plan", "edit", path);
+                assert_eq!(edit("x.md"), if moved { Allow } else { Deny });
+                assert_eq!(edit("x.rs"), Deny);
+                assert_eq!(edit("AGENTS.md"), Deny);
+            }
+            "A4" => assert_eq!(loaded.delay_for("a", "bash"), if moved { 0.0 } else { 5.0 }),
+            _ => unreachable!(),
+        };
+        for (root, value, moved) in [
+            ("old", &sample.draft, false),
+            ("if-applied", &sample.hypothetical, true),
+        ] {
+            let control = dir.join(root);
+            control_profile(&control, value);
+            check(load_sample(&control, &work), moved);
+        }
+        check_candidate(&sample, &hub, &cfg, EditStatus::Conflict, async {
+            check(load_sample(&cfg, &work), false);
+        })
+        .await;
+    }
+}
+
+fn route_sample(tag: &'static str, p: &Mock, q: &Mock) -> MergeSample {
+    // In particular, do not give these providers credentials or model options:
+    // those introduce independent shared flows and mask the inheritance case.
+    let mut base = json!({
+        "proxy":"direct",
+        "provider":{
+            "p":{"api":"chat","options":{"baseURL":p.url},"models":{"m":{}}},
+            "q":{"api":"chat","options":{"baseURL":q.url},"models":{"m":{}}}
+        }
+    });
+    if tag != "R1" {
+        base["model"] = json!("p/m");
+    }
+    match tag {
+        "R1" => {
+            base["agent"] = json!({"build":{"model":"p/m"},"a":{}});
+            let mut next = base.clone();
+            next["agent"][BUILD]["model"] = json!("q/m");
+            MergeSample::new(tag, base, next, &["agent", "a", "prompt"], |v| {
+                v["agent"]["a"]["prompt"] = json!(MARKER);
+            })
+        }
+        "R2" | "R3" => {
+            if tag == "R2" {
+                base["agent"][BUILD]["model"] = Value::Null;
+            } else {
+                base["mode"][BUILD]["options"]["body"] = json!({"model":"u"});
+            }
+            let mut next = base.clone();
+            if tag == "R2" {
+                next["agent"][BUILD] = json!({});
+            } else {
+                next["agent"][BUILD]["body"] = json!({});
+            }
+            MergeSample::new(tag, base, next, &["agent", BUILD, "prompt"], |v| {
+                v["agent"][BUILD]["prompt"] = json!(MARKER);
+            })
+        }
+        "R4" | "R4-literal" => {
+            let mut next = base.clone();
+            next["model"] = json!("q/m");
+            let text = if tag == "R4" { "{env:REF_TEST_SYNTHETIC_72E9}" } else { MARKER };
+            MergeSample::new(tag, base, next, &["agent", "a", "description"], |v| {
+                v["agent"]["a"]["description"] = json!(text);
+            })
+        }
+        "R5" => {
+            base["default_agent"] = json!("compaction");
+            base["agent"]["a"] = json!({"model":"q/m","hidden":true});
+            let mut next = base.clone();
+            next["agent"]["a"]["hidden"] = json!(false);
+            MergeSample::new(tag, base, next, &["instructions"], |v| {
+                v["instructions"] = json!(["note"]);
+            })
+        }
+        _ => unreachable!(),
+    }
+}
+
+struct Receivers {
+    p: Mock,
+    q: Mock,
+    spawn: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Receivers {
+    async fn new() -> Self {
+        let spawn = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let once = spawn.clone();
+        let reply: Handler = Arc::new(move |_, _| {
+            if once.swap(false, Ordering::SeqCst) {
+                return Reply::Tools(vec![tool(
+                    "spawn-1",
+                    "create_session",
+                    json!({
+                        "purpose":"Delegate the synthetic task", "name":"worker", "agent":"a",
+                        "prompt":"child task", "must_report":false
+                    }),
+                )]);
+            }
+            Reply::Text("done".into())
+        });
+        let p = mock(reply.clone()).await;
+        let q = mock(reply).await;
+        assert_ne!(p.url, q.url);
+        Self { p, q, spawn }
+    }
+
+    async fn check_turn(
+        &self,
+        hub: &Arc<ref_server::Hub>,
+        work: &std::path::Path,
+        tag: &str,
+        hypothetical: bool,
+    ) {
+        let (receiver, other, model) = if hypothetical && tag != "R3" {
+            (&self.q, &self.p, "q/m")
+        } else {
+            (&self.p, &self.q, "p/m")
+        };
+        // Each phase has a fresh Hub but uses exactly the same provider URLs.
+        let start = receiver.count();
+        let absent = other.count();
+        let parent = if tag == "R5" {
+            ref_server::ops::create_session(
+                hub,
+                ref_server::ops::CreateOpts {
+                    cwd: work.to_string_lossy().into_owned(),
+                    agent: None,
+                    model: None,
+                    name: Some(MAIN_SESSION.into()),
+                    unique_suffix: false,
+                    parent: None,
+                    must_report: false,
+                    goal: None,
+                },
+            )
+            .await
+            .unwrap()
+        } else {
+            session(hub, work, MAIN_SESSION, BUILD).await
+        };
+        let agent = if tag == "R5" && hypothetical { "a" } else { BUILD };
+        assert_eq!(parent.info().agent, agent, "{tag}");
+        assert_eq!(parent.info().model.key(), model, "{tag}");
+        let loaded = parent.lock().cfg.clone();
+        assert_eq!(loaded.default_model_for(agent).unwrap().key(), model);
+        if tag == "R1" {
+            assert!(loaded.model.is_none() && loaded.agents["a"].model.is_none());
+            assert_eq!(loaded.default_model_for("a").unwrap().key(), "p/m");
+        } else if tag == "R5" {
+            assert_eq!(loaded.default_agent, "compaction");
+        }
+        self.spawn.store(tag == "R1", Ordering::SeqCst);
+        prompt(hub, &parent, "perform the task");
+        wait_idle(&parent).await;
+        assert!(parent.info().last_error.is_none(), "{tag}: failed parent request");
+        if tag == "R1" {
+            wait_until("inheriting child", TIMEOUT, || {
+                hub.infos().iter().any(|i| i.parent.as_ref() == Some(&parent.id))
+            })
+            .await;
+            let child = hub.sessions().into_iter().find(|s| s.id != parent.id).unwrap();
+            wait_idle(&child).await;
+            let info = child.info();
+            assert_eq!(info.agent, "a");
+            assert!(!info.must_report && info.last_error.is_none());
+            assert_eq!(info.model.key(), model);
+        }
+
+        // Mock excludes title calls. Inspect only this turn; never print a body.
+        assert_eq!(other.count(), absent, "{tag}: unexpected receiver");
+        let bodies = receiver.bodies();
+        let sent = &bodies[start..];
+        let marked: Vec<_> = sent
+            .iter()
+            .filter(|body| {
+                body["messages"].as_array().unwrap().iter().any(|m| {
+                    m["role"] == "system"
+                        && m["content"].as_str().is_some_and(|s| s.contains(MARKER))
+                })
+            })
+            .collect();
+        assert_eq!(marked.len(), 1, "{tag}: missing or duplicated system data");
+        let body = marked[0];
+        let expected = if tag == "R3" && !hypothetical { "u" } else { "m" };
+        assert!(body["model"] == expected, "{tag}: wrong wire model");
+        let messages = body["messages"].as_array().unwrap();
+        if tag == "R1" {
+            assert!(sent.len() >= 2);
+            assert!(messages.iter().any(|m| {
+                m["role"] == "user" && m["content"].to_string().contains("child task")
+            }));
+        } else if tag.starts_with("R4") {
+            let line = format!("- a: {MARKER}");
+            assert!(messages.iter().any(|m| {
+                m["role"] == "system" && m["content"].as_str().unwrap().contains(&line)
+            }));
+        }
+    }
+}
+
+#[tokio::test]
+async fn subscription_routes_do_not_move_prompts() {
+    for tag in ["R1", "R2", "R3", "R4", "R4-literal", "R5"] {
+        let dir = dunce::canonicalize(temp_dir(tag)).unwrap();
+        let work = dir.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        if tag == "R5" {
+            std::fs::write(work.join("note"), MARKER).unwrap();
+        }
+        let mocks = Receivers::new().await;
+        let sample = route_sample(tag, &mocks.p, &mocks.q);
+        let make = |root: &std::path::Path| {
+            let cfg = root.join("config");
+            let mut opts = hub_options(Config::default(), root);
+            opts.config_dir = Some(cfg.clone());
+            opts.server_cwd = Some(work.clone());
+            let project = work.clone();
+            opts.config_loader = Arc::new(move |cwd| {
+                assert_eq!(cwd, project.as_path());
+                load_sample(&cfg, &project)
+            });
+            ref_server::Hub::new(opts)
+        };
+        for (name, value, moved) in [
+            ("old", &sample.draft, false),
+            ("if-applied", &sample.hypothetical, true),
+        ] {
+            let root = dir.join(name);
+            control_profile(&root.join("config"), value);
+            if tag == "R2" {
+                std::fs::write(root.join("config/opencode.json"), COMPAT_LAYER).unwrap();
+            }
+            let hub = make(&root);
+            mocks.check_turn(&hub, &work, tag, moved).await;
+        }
+        let hub = make(&dir);
+        let cfg = dir.join("config");
+        let before = (mocks.p.count(), mocks.q.count());
+        check_candidate(&sample, &hub, &cfg, EditStatus::TrustRequired, async {
+            assert_eq!((mocks.p.count(), mocks.q.count()), before);
+            mocks.check_turn(&hub, &work, tag, false).await;
+        })
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn rc11_subscription_migration_starts_without_pins() {
+    use ref_proto::{ERR_CONFIG_CONFLICT, ERR_CONFIG_UNAVAILABLE};
+
+    // Both spellings were in the remote bytes. A pre-v8 subscription never
+    // had a saved parent Put, and migration must not synthesize one.
+    let raw = "{\n  \"agent\": {\"z\": {\"can_spawn\": true, \"spawn\": false}}\n}\n";
+    let reply = Arc::new(Mutex::new(MockResp::ok_json(
+        raw.into(), Some(OLD_TAG), Some(OLD_DATE),
+    )));
+    let source = reply.clone();
+    let srv = start_http_server(Arc::new(move |_| source.lock().unwrap().clone())).await;
+    let dir = dunce::canonicalize(temp_dir("rc11-upgrade")).unwrap();
+    let cfg = dir.join("config");
+    let hub = make_hub_with_cfg_dir(&dir, &cfg);
+    let conn = client(&hub);
+    let _ = call(&hub, &conn, create_team(&srv.base)).await;
+    let select = Request::SelectConfigFile { file: TEAM.into(), cwd: None };
+    let _ = call(&hub, &conn, select).await;
+    let state_path = cfg.join("subscriptions-state.json");
+    let file = cfg.join(TEAM);
+    let modified = file.metadata().unwrap().modified().unwrap();
+    let legacy = json!({
+        "last_checked_at":123, "last_updated_at":100, "etag":OLD_TAG, "last_modified":OLD_DATE,
+        "content_sha256":digest(raw.as_bytes()), "last_error":"SYNTHETIC private-path"
+    });
+    let mut drift = legacy.clone();
+    drift["content_sha256"] = json!(digest(b"{}"));
+    let mut missing = legacy.clone();
+    missing["schema"] = json!(1);
+    let mut future = legacy.clone();
+    future["schema"] = json!(42);
+    // Reuse the service-created private file, but replace the entire table.
+    for (bytes, expected) in [
+        ("{".to_owned(), EditStatus::Damaged),
+        (json!({(TEAM):drift}).to_string(), EditStatus::Drift),
+        (json!({(TEAM):missing}).to_string(), EditStatus::Damaged),
+        (json!({(TEAM):future}).to_string(), EditStatus::Damaged),
+    ] {
+        std::fs::write(&state_path, &bytes).unwrap();
+        let before = disk(&cfg);
+        let got = info(call(&hub, &conn, get_team()).await);
+        assert_eq!(got.subscription_edits.as_ref().unwrap().status, expected);
+        for req in [reset_all(&got), save(&got, raw, vec![])] {
+            rejected(&hub, &conn, req, ERR_CONFIG_UNAVAILABLE, "rc11").await;
+        }
+        assert!(before == disk(&cfg));
+    }
+
+    let table = json!({(TEAM):legacy, "other.json":future});
+    std::fs::write(&state_path, table.to_string()).unwrap();
+    let migrated = info(call(&hub, &conn, get_team()).await);
+    let edits = migrated.subscription_edits.as_ref().unwrap();
+    assert_eq!(edits.status, EditStatus::Ready);
+    assert!(edits.changes.is_empty());
+    let state = team_state(&cfg);
+    assert_eq!(state["record"]["base"], raw);
+    assert_eq!(state["record"]["patch"], json!([]));
+    assert_eq!(state["record"]["effective_sha256"], legacy["content_sha256"]);
+    assert_eq!(state["content_sha256"], legacy["content_sha256"]);
+    assert!(state["etag"].is_null() && state["last_modified"].is_null());
+    assert!(state["last_error"].is_null());
+    assert_eq!(std::fs::read(&file).unwrap(), raw.as_bytes());
+    assert_eq!(file.metadata().unwrap().modified().unwrap(), modified);
+    assert_eq!(srv.hits.load(Ordering::SeqCst), 1);
+
+    // Only a new explicit Save creates pins. A valid but unrelated release
+    // must not authorize a candidate which would shadow the other one.
+    let mut local = migrated.parsed.clone();
+    local["mode"]["a"]["creatable"] = json!(false);
+    local["private-key"] = json!(MARKER);
+    let req = save(&migrated, &local.to_string(), vec![]);
+    let saved = info(call(&hub, &conn, req).await);
+    let changes = &saved.subscription_edits.as_ref().unwrap().changes;
+    assert_eq!(changes.len(), 2);
+    let unrelated = changes.iter().find(|c| c.path == ["private-key"]).unwrap();
+    let ids = vec![unrelated.id.clone().unwrap()];
+    let mut next = migrated.parsed;
+    next["agent"]["a"]["creatable"] = json!(true);
+    *reply.lock().unwrap() = MockResp::ok_json(next.to_string(), Some(NEW_TAG), Some(NEW_DATE));
+    rejected(&hub, &conn, refresh(), ERR_CONFIG_CONFLICT, "rc11").await;
+    let request = srv.recorded.lock().unwrap()[1].clone();
+    assert!(!request.headers.contains_key("if-none-match"));
+    assert!(!request.headers.contains_key("if-modified-since"));
+    let held = info(call(&hub, &conn, get_team()).await);
+    let edits = held.subscription_edits.as_ref().unwrap();
+    assert_eq!(edits.status, EditStatus::Conflict);
+    assert_eq!(edits.changes.len(), 2);
+    let blocked: Vec<_> = edits.changes.iter().filter(|c| c.blocked).collect();
+    assert_eq!(blocked.len(), 1);
+    assert_eq!(blocked[0].path, ["mode", "a", "creatable"]);
+    let before = disk(&cfg);
+    for req in [
+        preview(&held, &held.raw_text, vec![], items(ids.clone())),
+        save(&held, &next.to_string(), ids),
+    ] {
+        rejected(&hub, &conn, req, ERR_CONFIG_CONFLICT, "rc11").await;
+    }
+    assert!(before == disk(&cfg));
+    assert_eq!(srv.hits.load(Ordering::SeqCst), 2);
+    let rows: Value = serde_json::from_slice(&std::fs::read(state_path).unwrap()).unwrap();
+    assert_eq!(rows["other.json"], future);
+    srv.handle.abort();
+}
