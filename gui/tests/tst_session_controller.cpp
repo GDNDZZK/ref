@@ -82,13 +82,17 @@ QJsonObject messageFrame(const QString& sessionId, const QJsonObject& message)
 // A backend that knows one session, "ses_1", with a user message and a reply.
 struct Fixture
 {
-	Fixture()
+	explicit Fixture(bool observer = false)
 		: backend(Backend::Source(Backend::Mode::Remote{{fake.url(), u"token"_s}}), u"/work"_s)
 		, controller(backend)
 	{
 		snapshot = snapshotJson(u"ses_1"_s,
 		                        u"idle"_s,
 		                        {messageJson(u"u1"_s, u"user"_s, u"Hello"_s, true), messageJson(u"a1"_s, u"assistant"_s, u"Hi there"_s, true)});
+		if(observer)
+		{
+			fake.onHello = [this](const QJsonObject& hello) { fake.respondHello(hello, proto::ProtocolVersion, true); };
+		}
 		fake.onRequest = [this](const QJsonObject& request) { answer(request); };
 		backend.start();
 		QTRY_COMPARE(backend.state(), Backend::State::Connected);
@@ -214,6 +218,8 @@ private slots:
 	void preservesLastCompactionSeqAcrossJumpAndOffWindowCompaction();
 	void locateAndJumpResolvesInWindowAndOlderMeta();
 	void readOnlyForcesBackgroundAttachAndRejectsWrites();
+	void observerSnapshotThenBarrierAndReset_data();
+	void observerSnapshotThenBarrierAndReset();
 	void streamingPendingChangesDoNotEmitSpuriousTurnSignals();
 };
 
@@ -536,6 +542,20 @@ void TestSessionController::upgradingAWatcherKeepsTheConversation()
 	QCOMPARE(f.fake.requests().last().value(u"foreground"_s).toBool(), true);
 	QCOMPARE(resets.count(), 0);
 	QCOMPARE(render(f.controller.model()), (QStringList{u"user:Hello"_s}));
+
+	// Already subscribed: even a Reset *before* the promotion reply wins over its snapshot.
+	QVERIFY(await(f.controller.attach(u"ses_1"_s, false)));
+	f.fake.onRequest = [&](const QJsonObject& request) {
+		f.fake.send(eventFrame(u"ses_1"_s, {{u"type"_s, u"reset"_s}, {u"messages"_s, QJsonArray()}}));
+		f.answer(request);
+		f.fake.send(infoFrame(u"ses_1"_s, u"busy"_s));
+	};
+	const auto promoted = await(f.controller.attach(u"ses_1"_s, true));
+	QVERIFY(promoted && promoted->has_value());
+	QTRY_VERIFY(f.controller.isBusy());
+	QVERIFY(f.controller.isForeground());
+	QVERIFY(!f.controller.model().containsMessage(u"u1"_s));
+	QCOMPARE(f.controller.totalMessages(), 0);
 }
 
 void TestSessionController::detachedControllerIgnoresEventsAndAttachesAgain()
@@ -1453,6 +1473,112 @@ void TestSessionController::readOnlyForcesBackgroundAttachAndRejectsWrites()
 	QCOMPARE(roFake.requests().last().value(u"op"_s).toString(), u"attach"_s);
 	QCOMPARE(roFake.requests().last().value(u"foreground"_s).toBool(), false);
 	roBackend.shutdown();
+}
+
+void TestSessionController::observerSnapshotThenBarrierAndReset_data()
+{
+	QTest::addColumn<bool>("early");
+	QTest::addColumn<bool>("reconnect");
+	QTest::newRow("before-first-reply") << true << false;
+	QTest::newRow("first-attach") << false << false;
+	QTest::newRow("reattach") << false << true;
+}
+
+void TestSessionController::observerSnapshotThenBarrierAndReset()
+{
+	QFETCH(bool, early);
+	QFETCH(bool, reconnect);
+	Fixture f(true);
+	QVERIFY(f.controller.isReadOnly());
+	const QString sid = u"ses_1"_s;
+	if(reconnect)
+	{
+		f.snapshot = snapshotJson(sid, u"idle"_s, {messageJson(u"old"_s, u"user"_s, u"Previous"_s, true)});
+		const auto first = await(f.controller.attach(sid));
+		QVERIFY(first && first->has_value());
+		QVERIFY(f.controller.model().containsMessage(u"old"_s));
+	}
+
+	const auto kept = messageJson(u"keep"_s, u"user"_s, u"Keep"_s, true);
+	const auto removed = messageJson(u"drop"_s, u"assistant"_s, u"Drop"_s, true);
+	const auto queued = messageJson(u"q"_s, u"user"_s, u"Queued"_s, false);
+	f.snapshot = snapshotJson(sid, u"idle"_s, {kept, removed});
+	auto snapshot = f.snapshot.value(u"snapshot"_s).toObject();
+	snapshot[u"queued"_s] = QJsonArray{queued};
+	snapshot[u"start_seq"_s] = 1;
+	snapshot[u"total_messages"_s] = 3;
+	snapshot[u"more_before"_s] = true;
+	f.snapshot[u"snapshot"_s] = snapshot;
+	const QString warning = u"Save conflict. History barrier."_s;
+	const auto error = eventFrame(sid, {{u"type"_s, u"error"_s}, {u"text"_s, warning}});
+	const auto reset = eventFrame(sid, {{u"type"_s, u"reset"_s}, {u"messages"_s, QJsonArray{kept}},
+	                                    {u"start_seq"_s, 1}, {u"total_messages"_s, 2}, {u"more_before"_s, true}});
+	const auto drained = eventFrame(sid, {{u"type"_s, u"queue"_s}, {u"messages"_s, QJsonArray()}});
+	QSignalSpy errors(&f.controller, &SessionController::errorReported);
+	f.fake.onRequest = [&](const QJsonObject& request) {
+		if(request.value(u"op"_s).toString() == u"attach")
+		{
+			if(early) // Old order: no subscription yet and no replay after adoption.
+			{
+				f.fake.send(error);
+				f.fake.send(reset);
+				f.fake.send(drained);
+			}
+			f.answer(request);
+			if(!early)
+			{
+				f.fake.send(error);
+			}
+			f.fake.send(infoFrame(sid, u"busy"_s));
+		}
+		else if(request.value(u"op"_s).toString() == u"messages")
+		{
+			// Keep the same first id so only the page generation rejects this answer.
+			f.fake.send(reset);
+			f.fake.send(drained);
+			f.answer(request);
+			f.fake.send(infoFrame(sid, u"idle"_s));
+		}
+	};
+	if(reconnect)
+	{
+		f.fake.socket()->close();
+	}
+	else
+	{
+		const auto attached = await(f.controller.attach(sid));
+		QVERIFY(attached && attached->has_value());
+	}
+	QTRY_VERIFY_WITH_TIMEOUT(f.controller.isBusy(), ReconnectTimeoutMs);
+	QVERIFY(f.controller.isReadOnly() && !f.controller.isForeground());
+	QVERIFY(!f.fake.requests().last().value(u"foreground"_s).toBool(true));
+	QVERIFY(!f.controller.model().containsMessage(u"old"_s));
+	QVERIFY(f.controller.model().containsMessage(u"drop"_s));
+	QCOMPARE(f.controller.totalMessages(), 3);
+	QCOMPARE(f.controller.queued().size(), 1);
+	QVERIFY(f.controller.queued().first().id == queued.value(u"id"_s).toString());
+	if(early)
+	{
+		QCOMPARE(errors.count(), 0);
+		QVERIFY(f.controller.model().tailError().isEmpty());
+		return;
+	}
+	QCOMPARE(errors.count(), 1);
+	QVERIFY(errors.first().first().toString() == warning);
+	QVERIFY(f.controller.model().tailError() == warning);
+	QVERIFY(render(f.controller.model()).endsWith(u"error:"_s + warning));
+
+	f.olderPage = {messageJson(u"late"_s, u"user"_s, u"Late"_s, true)};
+	const auto page = await(f.controller.loadOlder());
+	QVERIFY(page && page->has_value());
+	QTRY_VERIFY(!f.controller.isBusy());
+	QVERIFY(!f.controller.isLoadingOlder() && f.controller.hasMoreBefore());
+	QCOMPARE(f.controller.loadedStart(), 1);
+	QCOMPARE(f.controller.totalMessages(), 2);
+	QVERIFY(f.controller.model().containsMessage(u"keep"_s));
+	QVERIFY(!f.controller.model().containsMessage(u"drop"_s));
+	QVERIFY(!f.controller.model().containsMessage(u"late"_s));
+	QVERIFY(f.controller.queued().isEmpty());
 }
 
 void TestSessionController::streamingPendingChangesDoNotEmitSpuriousTurnSignals()
