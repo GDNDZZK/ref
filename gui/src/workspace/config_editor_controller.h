@@ -242,7 +242,7 @@ private:
 	bool visualRoundTripSafe(QStringView raw) const;
 	std::optional<QString> expectedRevision() const;
 	QString editError(const QString& code) const;
-	void reportWriteFailure(const client::Result<proto::ConfigFilesInfo>& result);
+	void reportWriteFailure(const client::Result<proto::ConfigFilesInfo>& result, bool forSave = false);
 	QCoro::Task<> previewResetTask(QString file, QString expected, DraftState draft, proto::ResetTarget target);
 
 	std::optional<QString> optionalCwd() const;

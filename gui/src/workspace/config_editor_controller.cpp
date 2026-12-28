@@ -1515,22 +1515,26 @@ QCoro::Task<> ConfigEditorController::fetchTask(std::optional<QString> fileName,
 	applyServerInfo(*result, resetModeOnValid);
 }
 
-void ConfigEditorController::reportWriteFailure(const client::Result<proto::ConfigFilesInfo>& result)
+void ConfigEditorController::reportWriteFailure(const client::Result<proto::ConfigFilesInfo>& result, bool forSave)
 {
 	// A missing/invalid success payload is no more conclusive than losing the connection.
 	// Only an explicit server rejection can leave the current revision safe to retry.
 	const auto code = !result && result.error().serverRejected ? result.error().code : u"config_commit_unknown"_s;
-	if(code == "config_commit_unknown"_L1 || code == "config_stale"_L1 || code == "config_unavailable"_L1)
+	const bool requiresRead = code == "config_commit_unknown"_L1 || code == "config_stale"_L1 || code == "config_unavailable"_L1;
+	const bool correctable = code == "config_conflict"_L1 || code == "config_trust_required"_L1 || code == "invalid_reset"_L1;
+	// A future code is still a rejection, but unlike an uncoded refusal it may invalidate the Save baseline.
+	const bool unknownSaveCode = forSave && !code.isEmpty() && !requiresRead && !correctable;
+	if(requiresRead || unknownSaveCode)
 	{
 		m_loaded = false;
 		emit draftEditsChanged();
 	}
-	else if(code != "config_conflict"_L1 && code != "config_trust_required"_L1 && code != "invalid_reset"_L1)
+	else if(!correctable)
 	{
 		setErrorText(tr("The server rejected the save. Check your draft and try again."));
 		return;
 	}
-	setErrorText(editError(code));
+	setErrorText(editError(unknownSaveCode ? u"config_commit_unknown"_s : code));
 }
 
 QCoro::Task<> ConfigEditorController::saveTask(QString fileName, QString content, bool wasSubscribed)
@@ -1575,7 +1579,7 @@ QCoro::Task<> ConfigEditorController::saveTask(QString fileName, QString content
 	}
 	else
 	{
-		reportWriteFailure(result);
+		reportWriteFailure(result, true);
 	}
 	if(!current())
 	{
