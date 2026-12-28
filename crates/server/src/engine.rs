@@ -10,12 +10,13 @@ use crate::session::{
 use crate::toolset::{self, Entry, Kind};
 use crate::util::lock;
 use ref_config::{Action, Config};
-use ref_llm::{AssistantBlock, BlockKind, LlmError, Model, Provider, StreamEvent};
+use ref_llm::{ApiKind, AssistantBlock, BlockKind, LlmError, Model, Provider, StreamEvent};
 use ref_proto::{
     Delta, Message, MessageSource, ModelRef, NotifyKind, Part, PermissionRequest, Role,
     SessionEvent, SessionStatus, ToolState, now_ms,
 };
 use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{Notify, oneshot};
@@ -789,32 +790,203 @@ pub(crate) fn check_request(
     Ok(())
 }
 
+const READ: &str = "read";
+
+/// With a nonempty host tool list none of the three builders derive tools or choice
+/// from messages. Project the same request before resolving any attachment bytes.
+fn wire_read_available(p: &Prep, req: &ref_llm::Request) -> bool {
+    let mut reads = p.tools.iter().filter(|e| e.def.name == READ);
+    if !reads.next().is_some_and(|e| matches!(e.kind, Kind::Builtin)) || reads.next().is_some() {
+        return false;
+    }
+
+    let baseline = Model {
+        id: p.model.id.clone(),
+        options: Default::default(),
+        ..p.model
+    };
+    let Ok(expected) = ref_llm::build_body(&p.provider, &baseline, req) else {
+        return false;
+    };
+    let Ok(body) = ref_llm::build_body(&p.provider, &p.model, req) else {
+        return false;
+    };
+    permits_read(p.provider.api, &body, &expected)
+}
+
+fn tool_name(api: ApiKind, tool: &Value) -> Option<&str> {
+    match api {
+        ApiKind::OpenAIChat => tool.get("function")?.get("name")?.as_str(),
+        ApiKind::OpenAIResponses | ApiKind::Anthropic => tool.get("name")?.as_str(),
+    }
+}
+
+fn same_definition(api: ApiKind, tool: &Value, host: &Value) -> bool {
+    if api != ApiKind::Anthropic {
+        return tool == host;
+    }
+    if let Some(cache) = tool.get("cache_control") {
+        let valid = cache["type"] == "ephemeral"
+            && cache.get("ttl").is_none_or(|v| v == "5m" || v == "1h")
+            && cache.as_object().is_some_and(|fields| {
+                fields.keys().all(|k| matches!(k.as_str(), "type" | "ttl"))
+            });
+        if !valid {
+            return false;
+        }
+    }
+    let Some(fields) = tool.as_object() else {
+        return false;
+    };
+    ["name", "description", "input_schema"]
+        .iter()
+        .all(|key| tool.get(*key) == host.get(*key))
+        && fields.len() == 3 + usize::from(fields.contains_key("cache_control"))
+}
+
+/// Only unambiguous subsets and permutations of the host declarations are proven.
+fn declared_tools<'a>(api: ApiKind, body: &'a Value, expected: &Value) -> Option<HashSet<&'a str>> {
+    let mut host = HashMap::new();
+    for tool in expected.get("tools")?.as_array()? {
+        host.insert(tool_name(api, tool)?, tool);
+    }
+    let mut declared = HashSet::new();
+    for tool in body.get("tools")?.as_array()? {
+        let name = tool_name(api, tool)?;
+        if !declared.insert(name) || !same_definition(api, tool, host.get(name)?) {
+            return None;
+        }
+    }
+    Some(declared)
+}
+
+fn function_choice(api: ApiKind, choice: &Value) -> Option<&str> {
+    if choice["type"] != "function" || choice.as_object()?.len() != 2 {
+        return None;
+    }
+    if api == ApiKind::OpenAIChat && choice.get("function")?.as_object()?.len() != 1 {
+        return None;
+    }
+    tool_name(api, choice)
+}
+
+fn openai_choice(api: ApiKind, choice: &Value, declared: &HashSet<&str>) -> bool {
+    if matches!(choice.as_str(), Some("auto" | "required")) {
+        return true;
+    }
+    if choice["type"] != "allowed_tools" {
+        return function_choice(api, choice) == Some(READ);
+    }
+    let list = if api == ApiKind::OpenAIChat {
+        if choice.as_object().is_none_or(|c| c.len() != 2) {
+            return false;
+        }
+        &choice["allowed_tools"]
+    } else {
+        choice
+    };
+    let fields = if api == ApiKind::OpenAIChat { 2 } else { 3 };
+    if list.as_object().is_none_or(|l| l.len() != fields)
+        || !matches!(list["mode"].as_str(), Some("auto" | "required"))
+    {
+        return false;
+    }
+    let Some(tools) = list["tools"].as_array() else {
+        return false;
+    };
+    let mut allowed = HashSet::new();
+    for tool in tools {
+        let Some(name) = function_choice(api, tool) else {
+            return false;
+        };
+        if !declared.contains(name) || !allowed.insert(name) {
+            return false;
+        }
+    }
+    allowed.contains(READ)
+}
+
+fn anthropic_choice(body: &Value, choice: &Value) -> bool {
+    let Some(fields) = choice.as_object() else {
+        return false;
+    };
+    if fields
+        .get("disable_parallel_tool_use")
+        .is_some_and(|v| !v.is_boolean())
+    {
+        return false;
+    }
+    let count = fields.len() - usize::from(fields.contains_key("disable_parallel_tool_use"));
+    let thinking = match body.get("thinking") {
+        None => false,
+        Some(t) if t == &json!({"type":"disabled"}) => false,
+        Some(t) if matches!(t["type"].as_str(), Some("enabled" | "adaptive")) => true,
+        _ => return false,
+    };
+    match choice["type"].as_str() {
+        Some("auto") => count == 1,
+        Some("any") => !thinking && count == 1,
+        Some("tool") => !thinking && count == 2 && choice["name"] == READ,
+        _ => false,
+    }
+}
+
+fn permits_read(api: ApiKind, body: &Value, expected: &Value) -> bool {
+    let Some(declared) = declared_tools(api, body, expected) else {
+        return false;
+    };
+    if !declared.contains(READ) {
+        return false;
+    }
+    // Don't interpret legacy functions, aliases or unknown filters as default auto.
+    let Some(fields) = body.as_object() else {
+        return false;
+    };
+    for (key, value) in fields {
+        match key.as_str() {
+            "tools" | "tool_choice" => continue,
+            "parallel_tool_calls" if api != ApiKind::Anthropic && value.is_boolean() => continue,
+            _ => {
+                let key = key.to_ascii_lowercase();
+                if key.contains("tool") || key.contains("function") {
+                    return false;
+                }
+            }
+        }
+    }
+    let Some(choice) = body.get("tool_choice") else {
+        return api == ApiKind::OpenAIChat;
+    };
+    match api {
+        ApiKind::OpenAIChat | ApiKind::OpenAIResponses => openai_choice(api, choice, &declared),
+        ApiKind::Anthropic => anthropic_choice(body, choice),
+    }
+}
+
 async fn build_request(
     hub: &Arc<Hub>,
     s: &Arc<Session>,
     prep: &Prep,
 ) -> Result<ref_llm::Request, String> {
+    let mut req = ref_llm::Request {
+        system: prep.system.clone(),
+        messages: vec![],
+        tools: prep.tools.iter().map(|e| e.def.clone()).collect(),
+        session_id: s.id.clone(),
+    };
     let draft = draft(&s.lock().messages, prep.model.images);
     let show_paths = !draft.slots.is_empty()
         && !hub.opts.is_mock
         && hub.opts.sandbox_cwd.is_none()
-        && prep
-            .tools
-            .iter()
-            .any(|e| matches!(e.kind, Kind::Builtin) && e.def.name == "read");
-    let messages = crate::images::prepare_attachments(
+        && wire_read_available(prep, &req);
+    req.messages = crate::images::prepare_attachments(
         hub.store.clone(),
         draft,
         prep.cfg.clone(),
         show_paths.then(|| prep.agent.clone()),
     )
     .await?;
-    Ok(ref_llm::Request {
-        system: prep.system.clone(),
-        messages,
-        tools: prep.tools.iter().map(|e| e.def.clone()).collect(),
-        session_id: s.id.clone(),
-    })
+    Ok(req)
 }
 
 // ---------------------------------------------------------------------------
@@ -1881,6 +2053,156 @@ mod tests {
     use serde_json::json;
     use std::sync::Arc;
     use std::time::Duration;
+
+    fn wire_prep(api: ref_llm::ApiKind) -> super::Prep {
+        let cfg = Arc::new(Config::default());
+        let mut tools = crate::toolset::assemble(&cfg, "test", &[]);
+        tools.retain(|e| matches!(e.def.name.as_str(), "read" | "write"));
+        tools.sort_by(|a, b| a.def.name.cmp(&b.def.name));
+        super::Prep {
+            cfg,
+            provider: ref_llm::Provider {
+                api,
+                id: "test".into(),
+                base_url: String::new(),
+                api_key: None,
+                headers: Default::default(),
+                proxy: ref_llm::ProxySetting::Direct,
+                set_cache_key: true,
+                chunk_timeout: Duration::ZERO,
+            },
+            model: ref_llm::Model {
+                id: "test".into(),
+                context: 0,
+                output: 0,
+                images: false,
+                reasoning: false,
+                options: Default::default(),
+                temperature: None,
+                top_p: None,
+            },
+            model_ref: Default::default(),
+            agent: "test".into(),
+            cwd: String::new(),
+            system: vec!["test".into()],
+            tools,
+        }
+    }
+
+    #[test]
+    fn wire_read_is_the_effective_choice() {
+        use ref_llm::ApiKind::{Anthropic, OpenAIChat, OpenAIResponses};
+        use ref_llm::{ChatMessage, Request, UserContent, build_body};
+        use serde_json::Value;
+
+        for api in [OpenAIChat, OpenAIResponses, Anthropic] {
+            let mut p = wire_prep(api);
+            let shell = Request {
+                system: p.system.clone(),
+                messages: vec![],
+                tools: p.tools.iter().map(|e| e.def.clone()).collect(),
+                session_id: "test".into(),
+            };
+            let Ok(expected) = build_body(&p.provider, &p.model, &shell) else {
+                panic!("wire baseline");
+            };
+            let read = &expected["tools"][0];
+            let write = &expected["tools"][1];
+            let mut check = |options: Value, allow: bool| {
+                p.model.options = options.as_object().expect("fixture").clone();
+                for vision in [true, false] {
+                    p.model.images = vision;
+                    let mut parts = vec![UserContent::Text("test".into())];
+                    if vision {
+                        let image = ref_proto::ImageData::new("image/png", "AA==");
+                        parts.push(UserContent::Image(image));
+                    }
+                    let req = Request {
+                        messages: vec![ChatMessage::User(parts)],
+                        ..shell.clone()
+                    };
+                    let Ok(body) = build_body(&p.provider, &p.model, &req) else {
+                        panic!("wire request");
+                    };
+                    assert!(super::permits_read(api, &body, &expected) == allow, "actual");
+                    assert!(super::wire_read_available(&p, &shell) == allow, "shell");
+                }
+            };
+            check(json!({}), true);
+            check(json!({"body":{"tools":[write,read],"temperature":0.3}}), true);
+            check(json!({"extraBody":{"tools":[read]}}), true);
+            let mut fake = read.clone();
+            let schema = match api {
+                OpenAIChat => &mut fake["function"]["parameters"],
+                OpenAIResponses => &mut fake["parameters"],
+                Anthropic => &mut fake["input_schema"],
+            };
+            *schema = json!({});
+            for tools in [
+                json!([]),
+                json!(null),
+                json!([read, read]),
+                json!([fake]),
+                json!([write]),
+            ] {
+                check(json!({"body":{"tools":tools}}), false);
+            }
+            for bad in [
+                json!({"tool_choice":null}),
+                json!({"tool_choice":"none"}),
+                json!({"function_call":"none"}),
+                json!({"functions":[]}),
+                json!({"allowedTools":["write"]}),
+            ] {
+                check(json!({"extraBody":bad}), false);
+            }
+            if api == Anthropic {
+                let forced = json!({"type":"tool","name":"read"});
+                check(json!({"tools":[],"disableParallelToolUse":true}), true);
+                check(json!({"body":{"tool_choice":forced}}), true);
+                check(json!({"body":{"tool_choice":{"type":"any"}}}), true);
+                let conflict = json!({"type":"auto","name":"read"});
+                check(json!({"body":{"tool_choice":conflict}}), false);
+                check(json!({"extraBody":{"tools":[]},"body":{"tools":[read]}}), true);
+                for mode in ["enabled", "adaptive"] {
+                    check(json!({"thinking":{"type":mode}}), true);
+                    let opts = json!({"thinking":{"type":mode},"body":{"tool_choice":forced}});
+                    check(opts, false);
+                }
+                let mut cached = read.clone();
+                cached["cache_control"] = json!({"type":"ephemeral"});
+                check(json!({"body":{"tools":[cached]}}), true);
+                cached["cache_control"]["other"] = json!(true);
+                check(json!({"body":{"tools":[cached]}}), false);
+                continue;
+            }
+            let function = |name| match api {
+                OpenAIChat => json!({"type":"function","function":{"name":name}}),
+                _ => json!({"type":"function","name":name}),
+            };
+            check(json!({"toolChoice":"none"}), false);
+            check(json!({"tool_choice":"required","parallelToolCalls":false}), true);
+            check(json!({"tool_choice":"none","body":{"tool_choice":"auto"}}), true);
+            check(json!({"tool_choice":function("read")}), true);
+            check(json!({"tool_choice":function("write")}), false);
+            for (tools, allow) in [
+                (json!([function("read"),function("write")]), true),
+                (json!([function("read"),function("read")]), false),
+                (json!([function("write")]), false),
+                (json!([function("read"),function("unknown")]), false),
+            ] {
+                let chat = json!({
+                    "type":"allowed_tools", "allowed_tools":{"mode":"auto","tools":tools}
+                });
+                let responses = json!({"type":"allowed_tools","mode":"required","tools":tools});
+                check(json!({"body":{"tool_choice":chat}}), allow && api == OpenAIChat);
+                check(
+                    json!({"body":{"tool_choice":responses}}),
+                    allow && api == OpenAIResponses,
+                );
+            }
+        }
+    }
 
     #[tokio::test]
     async fn no_new_run_after_shutdown_cancelled() {
