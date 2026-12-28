@@ -1,276 +1,726 @@
-# Checks every push and pull request: formatting, clippy and Rust tests on Linux, macOS and Windows,
-# the web frontend checks and the GUI build and tests.
-name: CI
+# Temporary diagnostics only. The workflow commit D is not the source or patch base.
+name: RC12 server diagnostics 3
 
 on:
   push:
-    branches: ["**", "!release-meta"]
-  pull_request:
-
-# A newer push to the same branch cancels the older run.
-concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+    branches: [validation/rc12-server-check-3]
 
 permissions:
   contents: read
 
 env:
-  CARGO_TERM_COLOR: always
-  MACOSX_DEPLOYMENT_TARGET: "15.0"
+  BASE: '64cc85270cc8d5eb2346bd08a686bcbd12e79699'
+  SOURCE: &source '1ea763d2c1fdc4a2d9a96188d47dbdf02186fd30'
+
+defaults:
+  run:
+    shell: bash
 
 jobs:
-  lint:
-    name: fmt + clippy
+  rustfmt-patch:
+    if: &diagnostic >-
+      github.repository == 'GDNDZZK/ref' && github.event_name == 'push' &&
+      github.ref_type == 'branch' && github.ref == 'refs/heads/validation/rc12-server-check-3' &&
+      github.event.deleted == false
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/web-build
-      - uses: dtolnay/rust-toolchain@stable
+      - &checkout-history
+        uses: actions/checkout@v7
         with:
-          components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo fmt --all --check
-      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-
-  test:
-    name: test (${{ matrix.os }})
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-24.04, macos-26, windows-2025]
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/web-build
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      # --no-fail-fast: run every crate's tests and report all failures at once.
-      - name: Test
-        shell: bash
-        run: |
-          set -o pipefail
-          cargo test --workspace --locked --no-fail-fast 2>&1 | tee test.log
-
-      # Repeats the output of every failed test at the end of the log, in the run summary and
-      # as an error annotation on the run page (annotations are readable without logging in).
-      - name: Show failed tests
-        if: failure()
-        shell: bash
-        run: |
-          # cargo prints each binary's failure details between two `failures:` lines.
-          awk '/^failures:$/ { inside = !inside; next } inside' test.log > failures.txt || true
-          cat failures.txt
-          { echo '### Failed tests (${{ matrix.os }})'; echo '```'; cat failures.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
-          msg=$(head -c 60000 failures.txt)
-          msg=${msg//'%'/'%25'}; msg=${msg//$'\r'/'%0D'}; msg=${msg//$'\n'/'%0A'}
-          echo "::error title=Failed tests (${{ matrix.os }})::$msg"
-
-  windows-setup:
-    name: Windows Setup (offline fixtures)
-    runs-on: windows-2025
-    timeout-minutes: 90
-    env:
-      TARGET: x86_64-pc-windows-msvc
-    steps:
-      - uses: actions/checkout@v7
-        with:
+          ref: *source
           persist-credentials: false
+          fetch-depth: 0
+      - &verify-source
+        name: Verify pristine source and record diagnostic identity
+        run: &verify-script |
+          set -euo pipefail
+          echo "B=$BASE S=$SOURCE D=$GITHUB_SHA ref=$GITHUB_REF run=$GITHUB_RUN_ID attempt=$GITHUB_RUN_ATTEMPT job=$GITHUB_JOB"
+          head=$(git rev-parse --verify HEAD)
+          status=$(git status --porcelain=v1 --untracked-files=all)
+          [[ $EUID -ne 0 && ! -v REF_TEST_SUBSCRIPTION_WRITER_ROOT ]]
+          [[ "$head" == "$SOURCE" && -z "$status" && ! -v REF_UPDATE_FIXTURES ]]
+          git --version
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ env.TARGET }}
-      - uses: TheMrMilchmann/setup-msvc-dev@v4
-        with:
-          arch: x64
-      - name: Prepare Ninja for the standalone GUI gate
+          components: rustfmt
+      - name: Rust formatter versions
         run: |
-          if (!(Get-Command ninja -ErrorAction SilentlyContinue)) { choco install ninja -y }
-          ninja --version
-      - &windows-toolchain
-        name: Check the Windows Rust toolchain
-        if: runner.os == 'Windows'
-        shell: pwsh
-        env:
-          TRIPLE: ${{ matrix.target || env.TARGET }}
+          set -euo pipefail
+          rustc -Vv
+          cargo --version
+          rustfmt --version
+      - *verify-source
+      # Reuse the step definition, not its workspace, toolchain, outputs or artifact.
+      - &format-patch
+        name: Select B..S paths, format one set, check all and review the diff against S
+        id: patch
+        timeout-minutes: 5
         run: |
-          . ./scripts/windows/build-setup.ps1 -LoadFunctions
-          Assert-RustToolchain $env:TRIPLE
-      - name: Check locked workspace metadata
-        run: cargo metadata --locked --format-version 1 | Out-Null
-      - name: Check Windows maintenance transactions
-        run: cargo test --locked -p ref-win-install --features maint-cli --target $env:TARGET
-      - name: Check ZIP and Setup release metadata
-        run: python .github/scripts/sync-release-meta.py --self-test
-      - name: Install verified Inno Setup 7.1.1 (x86)
-        run: ./scripts/windows/build-setup.ps1 -InstallCompiler "$env:RUNNER_TEMP\inno"
-      - name: Build native launcher
-        run: |
-          New-Item -Type Directory "$env:RUNNER_TEMP\launcher"
-          rustc --edition=2024 --target $env:TARGET -O scripts/windows/ref-launcher.rs -o "$env:RUNNER_TEMP\launcher\ref.exe"
-      - name: Check isolated Setup, startup, recovery and server handoff
-        env:
-          HOSTED: ${{ runner.environment }}
-        run: |
-          ./scripts/windows/test-setup.ps1 -Target $env:TARGET -FixtureRoot "RefTest-$env:GITHUB_RUN_ID"
+          set -euo pipefail
+          python3 -I - <<'PY'
+          import hashlib
+          import os
+          import re
+          import stat
+          import subprocess
+          import tempfile
+          from collections import Counter
+          from pathlib import Path
 
-  web:
-    name: web (types, lint, tests, generated files)
+          temp = Path(os.environ['RUNNER_TEMP'])
+          pins = {
+              'rustfmt': (31, '842e92e24fdefd8a01fa0b2505c1500d22abe1869114e9e0e6af98022777f106'),
+              'prettier': (69, '603b0d2e3c1ef75a429359ff3c308c590fcf8230c19c36b3b7ab28bab7d746a7'),
+          }
+
+          def require(ok, reason):
+              if not ok:
+                  raise SystemExit(reason)
+
+          def git(*args):
+              return subprocess.check_output(['git', '-c', 'core.filemode=true', *args])
+
+          def fields(data):
+              if not data:
+                  return []
+              require(data.endswith(b'\0'), 'Truncated Git output')
+              return data[:-1].decode('utf-8').split('\0')
+
+          def pairs(data):
+              items = fields(data)
+              require(len(items) % 2 == 0, 'Incomplete Git record')
+              result = {}
+              for tag, path in zip(items[::2], items[1::2], strict=True):
+                  require(path not in result and not {'', '.', '..'}.intersection(path.split('/')),
+                          'Duplicate or unsafe path')
+                  result[path] = tag
+              return result
+
+          def regular(path):
+              current = Path('.')
+              for part in path.split('/')[:-1]:
+                  current /= part
+                  require(stat.S_ISDIR(current.lstat().st_mode), 'Unexpected directory or symlink')
+              file = Path(path)
+              mode = file.lstat().st_mode
+              require(stat.S_ISREG(mode) and not (mode & 0o111), 'Not a regular non-executable file')
+              return file
+
+          def check_set(kind, paths):
+              count, expected = pins[kind]
+              encoded = sorted(p.encode('utf-8') for p in paths)
+              digest = hashlib.sha256(b''.join(p + b'\0' for p in encoded)).hexdigest()
+              require(len(paths) == len(set(paths)) == count and digest == expected,
+                      f'Wrong {kind} path set: count={len(paths)} sha256={digest}')
+
+          def select_paths(base: str, source: str) -> tuple[list[str], list[str]]:
+              for sha in (base, source):
+                  require(re.fullmatch('[0-9a-f]{40}', sha) and
+                          git('rev-parse', '--verify', sha + '^{commit}').strip() == sha.encode(),
+                          'Invalid pinned commit')
+              git('merge-base', '--is-ancestor', base, source)
+              raw = git('diff', '--no-renames', '--name-status', '-z', f'{base}..{source}', '--')
+              digest = hashlib.sha256(raw).hexdigest()
+              require(digest == '0cbc4c177d814f3d82cf16afcf39a4ffb076c9482722e183a6439d43ed56afcc',
+                      f'Unexpected B..S name-status sha256={digest}')
+              changes = pairs(raw)
+              require(Counter(changes.values()) == {'A': 25, 'M': 146}, 'Unexpected B..S delta')
+              print(f'B..S name-status: count={len(changes)} sha256={digest}', flush=True)
+              entries = fields(git('ls-tree', '-r', '-z', source, '--', *changes))
+              tree = {}
+              for entry in entries:
+                  meta, path = entry.split('\t', 1)
+                  require(meta.startswith('100644 blob ') and path not in tree, 'Wrong tree entry')
+                  tree[path] = meta
+              require(tree.keys() == changes.keys(), 'Missing or additional S paths')
+              excluded = ('crates/proto/fixtures/', 'web/src/proto/generated/',
+                          'web/src/theme/generated/', 'web/src/icons/generated/',
+                          'web/src/motion/__fixtures__/', 'web/dist/', 'web/node_modules/',
+                          'web/.cache/', 'web/.vite/', 'web/.pnpm-store/')
+              rust, web = [], []
+              for path in sorted(changes):
+                  regular(path)
+                  if path.startswith(excluded):
+                      continue
+                  if path.startswith('crates/') and path.endswith('.rs'):
+                      rust.append(path)
+                  if (path.startswith('web/') and path.endswith(('.ts', '.vue', '.json'))
+                          or path == 'web/src/styles/base.css'):
+                      web.append(path)
+              require(Counter(Path(p).suffix for p in web) == {'.ts': 43, '.vue': 23, '.json': 2, '.css': 1},
+                      'Unexpected Web path types')
+              for kind, paths in [('rustfmt', rust), ('prettier', web)]:
+                  expected = {'A': 5, 'M': 26} if kind == 'rustfmt' else {'A': 7, 'M': 62}
+                  require(Counter(changes[p] for p in paths) == expected, 'Unexpected candidate statuses')
+                  check_set(kind, paths)
+                  print(f'{kind} candidates: count={len(paths)} sha256={pins[kind][1]}', flush=True)
+              return rust, web
+
+          def text(data, label):
+              require(data.endswith(b'\n') and not data.startswith(b'\xef\xbb\xbf') and
+                      b'\0' not in data and b'\r' not in data, f'Invalid text: {label}')
+              data.decode('utf-8')
+
+          def format_rust(paths: list[str]) -> None:
+              check_set('rustfmt', paths)
+              command = ['rustfmt', '--edition', '2024', '--style-edition', '2024', '--emit', 'stdout']
+              with tempfile.TemporaryDirectory(dir=temp) as work:
+                  for path in paths:
+                      file = regular(path)
+                      before = file.read_bytes()
+                      text(before, path)
+                      print(f'rustfmt: {path}', flush=True)
+                      # stdin in an empty directory: never hand rustfmt a module root filename.
+                      after = subprocess.check_output(command, cwd=work, input=before)
+                      text(after, path)
+                      require(not after.startswith(b'<stdin>:') and
+                              subprocess.check_output(command, cwd=work, input=after) == after,
+                              f'Unexpected or non-idempotent output: {path}')
+                      if before != after:
+                          file.write_bytes(after)
+
+          def format_web(paths: list[str]) -> None:
+              check_set('prettier', paths)
+              relative = [p.removeprefix('web/') for p in paths]
+              subprocess.run(['pnpm', 'exec', 'prettier', '--write', '--', *relative], cwd='web', check=True)
+
+          def review_patch(source: str, allowed: list[str], kind: str) -> str | None:
+              check_set(kind, allowed)
+              require(git('rev-parse', 'HEAD').strip() == source.encode(), 'Source moved')
+              git('diff', '--cached', '--exit-code', source, '--')
+              require(not git('ls-files', '--others', '--exclude-standard', '-z'), 'Untracked files')
+              def diff(*opts):
+                  return git('diff', *opts, '--no-ext-diff', '--no-textconv', '--no-renames', source, '--')
+
+              changes = pairs(diff('--name-status', '-z'))
+              require(changes.keys() <= set(allowed) and all(tag == 'M' for tag in changes.values()),
+                      'Change outside the permitted M subset')
+              raw = pairs(diff('--raw', '-z'))
+              require(raw.keys() == changes.keys() and all(
+                  re.fullmatch(r':100644 100644 [0-9a-f]+ [0-9a-f]+ M', meta) for meta in raw.values()
+              ), 'Unexpected raw diff or mode change')
+              stats = fields(diff('--numstat', '-z'))
+              seen = set()
+              for record in stats:
+                  added, removed, path = record.split('\t', 2)
+                  require(added.isascii() and added.isdigit() and removed.isascii() and removed.isdigit()
+                          and path in changes and path not in seen, 'Binary or invalid numstat entry')
+                  seen.add(path)
+                  text(git('cat-file', 'blob', f'{source}:{path}'), path)
+                  text(regular(path).read_bytes(), path)
+              require(seen == changes.keys(), 'Incomplete numstat')
+              try:
+                  diff('--check')
+              except subprocess.CalledProcessError as error:
+                  # Report locations only, not the offending source lines.
+                  for line in error.output.decode('utf-8').splitlines():
+                      path, _, detail = line.partition(':')
+                      number = detail.partition(':')[0]
+                      if path in changes and number.isascii() and number.isdigit():
+                          print(f'git diff --check: {path}:{number}', flush=True)
+                  raise
+              if not changes:
+                  print(f'{kind}: 0 changed files; no artifact')
+                  return None
+              data = diff('--full-index')
+              text(data, 'patch')
+              patch = temp / f'{kind}.patch'
+              with patch.open('xb') as output:
+                  output.write(data)
+              # Check against the still-pristine S index, not the already formatted working tree.
+              git('apply', '--cached', '--check', '--whitespace=error-all', str(patch))
+              require(git('apply', '--numstat', '-z', str(patch)) == diff('--numstat', '-z'),
+                      'Patch statistics differ from the reviewed worktree')
+              print(diff('--name-status').decode(), diff('--stat').decode(), sep='', end='')
+              print(f'{patch.name} sha256={hashlib.sha256(data).hexdigest()}')
+              return str(patch)
+
+          source = os.environ['SOURCE']
+          require(git('rev-parse', 'HEAD').strip() == source.encode() and
+                  not git('status', '--porcelain=v1', '-z', '--untracked-files=all'),
+                  'Source changed during installation')
+          rust, web = select_paths(os.environ['BASE'], source)
+          kind = {'rustfmt-patch': 'rustfmt', 'prettier-patch': 'prettier'}[os.environ['GITHUB_JOB']]
+          if kind == 'rustfmt':
+              format_rust(rust)
+              print('Check the entire Rust workspace', flush=True)
+              subprocess.run(['cargo', 'fmt', '--all', '--check'], check=True)
+              patch = review_patch(source, rust, kind)
+          else:
+              format_web(web)
+              print('Check the entire Web tree', flush=True)
+              subprocess.run(['pnpm', 'format:check'], cwd='web', check=True)
+              patch = review_patch(source, web, kind)
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
+              print('has_patch=' + ('true' if patch else 'false'), file=output)
+          PY
+      - uses: actions/upload-artifact@v7
+        if: success() && steps.patch.outputs.has_patch == 'true'
+        timeout-minutes: 2
+        with:
+          name: rc12-rustfmt-${{ env.SOURCE }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/rustfmt.patch
+          if-no-files-found: error
+          retention-days: 1
+
+  prettier-patch:
+    if: *diagnostic
     runs-on: ubuntu-24.04
+    timeout-minutes: 12
     steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/web-install
-      - name: Check
-        working-directory: web
-        shell: bash
-        run: |
-          set -o pipefail
-          pnpm check 2>&1 | tee ../check.log
-
-      # Repeats the end of the output in the run summary and as an error annotation.
-      - name: Show check output
-        if: failure()
-        shell: bash
-        run: |
-          tail -n 200 check.log > failures.txt || true
-          cat failures.txt
-          { echo '### pnpm check'; echo '```'; cat failures.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
-          msg=$(head -c 60000 failures.txt)
-          msg=${msg//'%'/'%25'}; msg=${msg//$'\r'/'%0D'}; msg=${msg//$'\n'/'%0A'}
-          echo "::error title=pnpm check::$msg"
-
-      # The page's crypto libraries (@noble/*) and the rest of what ships in the bundle.
-      - name: Audit runtime dependencies
-        working-directory: web
-        run: pnpm audit --prod
-
-  gui:
-    name: gui (${{ matrix.os }})
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-24.04, windows-2025, macos-26]
-        include:
-          - os: windows-2025
-            target: x86_64-pc-windows-msvc
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - *checkout-history
+      - *verify-source
+      - &setup-pnpm
+        uses: pnpm/action-setup@v6
         with:
-          targets: ${{ matrix.target || '' }}
-      - *windows-toolchain
-      - uses: Swatinem/rust-cache@v2
-      - uses: ./.github/actions/gui-deps
-      - uses: ./.github/actions/web-install
-
-      # Two of the GUI tests start the real backend.
-      - name: Build ref-server
-        shell: bash
-        run: |
-          # Git Bash puts its own /usr/bin/link (GNU ln) before the MSVC linker that rustc runs.
-          [[ "$RUNNER_OS" == Windows ]] && mv /usr/bin/link.exe /usr/bin/link-gnu.exe
-          cargo build -p ref-server --locked
-          path="$PWD/target/debug/ref-server"
-          # Git Bash writes /d/a/... for D:\a\...; CMake, the tests and ref-server's launcher need
-          # a path Windows understands (D:/a/...).
-          [[ "$RUNNER_OS" == Windows ]] && path="$(cygpath -m "$path.exe")"
-          echo "REF_SERVER_BIN=$path" >> "$GITHUB_ENV"
-
-      - uses: ./.github/actions/gui-build
+          package_json_file: web/package.json
+          cache: false
+      - &setup-node
+        uses: actions/setup-node@v7
         with:
-          cache-key: ci
-          cmake-args: >-
-            -DREF_SERVER=${{ env.REF_SERVER_BIN }} -DREF_GUI_REQUIRE_MERMAID=ON -DREF_GUI_REQUIRE_MATH=ON
-            ${{ matrix.target && format('-DREF_GUI_RUST_TARGET={0}', matrix.target) || '' }}
-
-      - name: Test
-        shell: bash
-        env:
-          QT_QPA_PLATFORM: offscreen
-          REF_GUI_REQUIRE_MERMAID: "1"
-          REF_GUI_REQUIRE_MATH: "1"
+          node-version: 24
+          package-manager-cache: false
+      - &web-install
+        name: Install locked Web dependencies
+        working-directory: web
         run: |
-          set -o pipefail
-          # Windows has no rpath: the DLLs are found through PATH. A path with a drive letter
-          # (D:/a/...) would be split at the colon by bash, so it goes in as /d/a/....
-          qt_bin="$REF_QT_DIR/bin"
-          deps_bin="$REF_DEPS_DIR/prefix/bin"
-          if command -v cygpath > /dev/null; then
-            qt_bin="$(cygpath -u "$qt_bin")"
-            deps_bin="$(cygpath -u "$deps_bin")"
-          fi
-          export PATH="$qt_bin:$deps_bin:$PATH"
-          export QML_IMPORT_PATH="$REF_DEPS_DIR/prefix/lib/qml"
-          # Bound hung GUI tests to 5 minutes instead of ctest's 25-minute default
-          # (tst_main_window alone runs 60+ full QML window tests and takes ~115s on macOS).
-          ctest --test-dir "$REF_GUI_BUILD_DIR" --output-on-failure --timeout 300 2>&1 | tee ctest.log && exit 0
-          # On Windows, each QtTest also writes its first-run log to $REF_GUI_BUILD_DIR/qt-<name>.txt
-          # via CMakeLists.txt; append those captured logs without rerunning the tests.
-          failed_list="$REF_GUI_BUILD_DIR/Testing/Temporary/LastTestsFailed.log"
-          if [[ "$RUNNER_OS" == Windows && -f "$failed_list" ]]; then
-            {
-              while IFS=: read -r _ name || [[ -n "$name" ]]; do
-                name="${name%$'\r'}"
-                [[ -n "$name" ]] || continue
-                echo "----- $name (first-run log) -----"
-                log="$REF_GUI_BUILD_DIR/qt-$name.txt"
-                if [[ -f "$log" ]]; then
-                  cat "$log" 2>&1 || echo "(failed to read log: $log)"
-                else
-                  echo "(no first-run log written: $log)"
-                fi
-              done < "$failed_list"
-            } 2>&1 | tee -a ctest.log
-          fi
-          exit 1
-
-      - name: Show failed GUI tests
-        if: failure()
-        shell: bash
+          set -euo pipefail
+          pnpm install --frozen-lockfile
+      - &web-versions
+        name: Verify locked Web tools
+        working-directory: web
         run: |
-          tail -n 300 ctest.log > failures.txt || true
-          cat failures.txt
-          { echo '### GUI tests (${{ matrix.os }})'; echo '```'; cat failures.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
-          msg=$(head -c 60000 failures.txt)
-          msg=${msg//'%'/'%25'}; msg=${msg//$'\r'/'%0D'}; msg=${msg//$'\n'/'%0A'}
-          echo "::error title=GUI tests (${{ matrix.os }})::$msg"
+          set -euo pipefail
+          node_version=$(node --version)
+          pnpm_version=$(pnpm --version)
+          echo "Node=$node_version pnpm=$pnpm_version"
+          [[ "$node_version" == v24.* && "$pnpm_version" == 12.26.0 ]]
+      - name: Verify Prettier version
+        working-directory: web
+        run: |
+          set -euo pipefail
+          prettier_version=$(pnpm exec prettier --version)
+          echo "Prettier=$prettier_version"
+          [[ "$prettier_version" == 3.9.10 ]]
+      - *verify-source
+      - *format-patch
+      - uses: actions/upload-artifact@v7
+        if: success() && steps.patch.outputs.has_patch == 'true'
+        timeout-minutes: 2
+        with:
+          name: rc12-prettier-${{ env.SOURCE }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/prettier.patch
+          if-no-files-found: error
+          retention-days: 1
 
-  # The tests of use-after-free and lifetime fixes only fail under AddressSanitizer. Debug,
-  # because the optimizer's -Wmaybe-uninitialized warnings are errors in the sanitizer build.
-  gui-sanitizers:
-    name: gui tests with ASan and UBSan
+  clippy:
+    if: *diagnostic
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - uses: ./.github/actions/gui-deps
-      - uses: ./.github/actions/web-install
-
-      - name: Build ref-server
-        run: |
-          cargo build -p ref-server --locked
-          echo "REF_SERVER_BIN=$PWD/target/debug/ref-server" >> "$GITHUB_ENV"
-
-      - uses: ./.github/actions/gui-build
+      - &checkout-source
+        uses: actions/checkout@v7
         with:
-          build-type: Debug
-          cache-key: ci-asan
-          cmake-args: -DREFGUI_SANITIZE=ON -DREF_SERVER=${{ env.REF_SERVER_BIN }} -DREF_GUI_REQUIRE_MERMAID=ON -DREF_GUI_REQUIRE_MATH=ON
-
-      # Any ASan, UBSan or LeakSanitizer report ends the test that hit it with an error.
-      - name: Test
-        env:
-          QT_QPA_PLATFORM: offscreen
-          REF_GUI_REQUIRE_MERMAID: "1"
-          REF_GUI_REQUIRE_MATH: "1"
-          ASAN_OPTIONS: halt_on_error=1:detect_leaks=1
-          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+          ref: *source
+          persist-credentials: false
+          fetch-depth: 1
+      - *verify-source
+      - *setup-pnpm
+      - *setup-node
+      - *web-install
+      - *web-versions
+      - &vite-assets
+        name: Build fresh Vite assets for ref-web
+        working-directory: web
         run: |
-          export REF_STATE_DIR="$RUNNER_TEMP/ref-state" REF_DATA_DIR="$RUNNER_TEMP/ref-data"
-          export QML_IMPORT_PATH="$REF_DEPS_DIR/prefix/lib/qml"
-          ctest --test-dir "$REF_GUI_BUILD_DIR" -E '^(tst_main_window|tst_app_smoke)$' --output-on-failure --timeout 300
-          # Both tst_main_window and tst_app_smoke load Main.qml with its Qt 6.12 secondary window (FloatingBallWindow),
-          # which triggers an internal Qt QQmlPropertyCapture/QQuickWindow LSan false positive on teardown; keep ASan/UBSan enabled.
-          ASAN_OPTIONS=halt_on_error=1:detect_leaks=0 \
-            ctest --test-dir "$REF_GUI_BUILD_DIR" -R '^(tst_main_window|tst_app_smoke)$' --output-on-failure --timeout 300
+          set -euo pipefail
+          [[ ! -e dist && ! -L dist ]]
+          pnpm exec vite build
+          [[ -d dist && ! -L dist && -f dist/index.html && ! -L dist/index.html && -s dist/index.html ]]
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - *verify-source
+      - name: Clippy
+        timeout-minutes: 13
+        run: |
+          set -euo pipefail
+          rustc -Vv
+          cargo --version
+          cargo clippy --version
+          timeout -k 15s 12m cargo clippy --workspace --all-targets --locked -- -D warnings
+
+  server-focus:
+    if: *diagnostic
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - *checkout-source
+      - *verify-source
+      - uses: dtolnay/rust-toolchain@stable
+      - &rust-versions
+        name: Rust versions
+        run: |
+          set -euo pipefail
+          rustc -Vv
+          cargo --version
+      - *verify-source
+      - name: Run pinned ref-server groups case by case
+        id: focus
+        timeout-minutes: 26
+        run: |
+          set -euo pipefail
+          python3 -I -u - <<'PY'
+          import hashlib
+          import os
+          import re
+          import signal
+          import subprocess
+          import tempfile
+          import time
+          from pathlib import Path
+          from time import monotonic
+
+          started = monotonic()
+          deadline = started + 24 * 60
+          dispatch_until = deadline - 15  # reserve TERM, KILL, reaping and accounting
+          cargo = ['cargo', 'test', '--locked', '-p', 'ref-server']
+          update = 'update::tests::drift_stops_update_before_network'
+          library = ['subscription_patch', 'subscription_store', 'update', 'config_files', 'ws']
+          integrations = ['observer', 'subscriptions', 'config_reload', 'ws']
+          pins = {
+              'subscription_patch': (16, 'dc35fed027b90d44e5661e0f5de66684dca8307d25b381893efd0501352fe53e'),
+              'subscription_store': (12, '774ef48c632f081cd63fd54676d38024d996ed76337c7a381e0b3aab9f0dda95'),
+              'update': (1, '74ebe16547c2fff4df3862a46c0d90b1d8396bd1da305b4921912286a7f68f34'),
+              'config_files': (4, '0c003252bbb539624f84312668aea2d8ea94fbe06599af8083310645a00fbf9c'),
+              'ws': (8, 'de5fcffe8d945c2ccd8f2331b0b8cf037632cbd0fd53c643a73081298a5b42af'),
+              'test-observer': (9, '884a7b9b58558dd53b65b36c7e32f043312815333bf7c1b1c4d5bbe37643546a'),
+              'test-subscriptions': (16, '722503747403c6fd4e3ce7600c4198fc75d6a71c830dced324876ad28e597cf3'),
+              'test-config_reload': (15, '09498e79b0888a942b0712cc9f887f8ad651d07f23510a344bfd8536b6298601'),
+              'test-ws': (11, '014d1da4a0f4ad70190cc46e7ef36b96bf3ead9f75f856333446b3a0bf69819d'),
+          }
+          attempted, passed = set(), set()
+          results = {}
+          cleanup_issues = 0
+
+          def invoke(argv: list[str], seconds: float) -> tuple[int, bytes, bytes, bool]:
+              global cleanup_issues
+              end = monotonic() + seconds
+              temp = os.environ['RUNNER_TEMP']
+              with tempfile.TemporaryFile(dir=temp) as out, tempfile.TemporaryFile(dir=temp) as err:
+                  proc = subprocess.Popen(argv, stdout=out, stderr=err, start_new_session=True)
+                  # setsid is performed before exec; a failure propagates from Popen.
+                  def send(sig):
+                      try:
+                          os.killpg(proc.pid, sig)
+                          return True
+                      except ProcessLookupError:
+                          return False
+
+                  def drained(until):
+                      while True:
+                          if proc.poll() is not None and not send(0):
+                              return True
+                          if monotonic() >= until:
+                              return False
+                          time.sleep(0.05)
+
+                  expired = False
+                  try:
+                      proc.wait(timeout=max(0, end - monotonic()))
+                  except subprocess.TimeoutExpired:
+                      expired = True
+                  finally:
+                      # Cargo may already have exited but left a child holding the target lock.
+                      if not drained(monotonic()):
+                          send(signal.SIGTERM)
+                          if not drained(monotonic() + 10):
+                              send(signal.SIGKILL)
+                              if not drained(monotonic() + 3):
+                                  raise SystemExit('STOP: process group not reaped')
+                          if not expired and proc.returncode == 0:
+                              cleanup_issues += 1
+                              print('FAIL: surviving process after success; cleaned up')
+                  out.seek(0)
+                  err.seek(0)
+                  return proc.returncode, out.read(), err.read(), expired
+
+          def diagnose(out, err, action):
+              # Do not copy compiler text, panic bodies, command lines or request data.
+              for code in set(re.findall(rb'(?m)^error\[(E[0-9]{4})\]', err)):
+                  print('error', code.decode())
+              for path, pos in re.findall(rb'(?m)(?:--> |panicked at )((?:crates/[\w-]+/)?(?:src|tests)/[\w/-]+\.rs)(:\d+:\d+)', err + b'\n' + out):
+                  if Path(os.fsdecode(path)).is_file() or (Path('crates/server') / os.fsdecode(path)).is_file():
+                      print('location', (path + pos).decode())
+              if re.search(rb'(?m)^\s*Running ', err):
+                  return action
+              if b'linking with' in err or b'linker `' in err:
+                  return 'link'
+              if b'failed to download' in err or b'failed to get' in err:
+                  return 'dependency'
+              if b'Compiling ' in err or b'could not compile' in err:
+                  return 'compile'
+              if b'Downloading ' in err or b'Updating crates.io' in err:
+                  return 'dependency'
+              return 'unknown'
+
+          def collect(target: list[str]) -> list[str]:
+              start = monotonic()
+              seconds = min(480 if target == ['--lib'] else 180, dispatch_until - start)
+              if seconds <= 0:
+                  print('NOT_RUN list', *target, 'total budget exhausted')
+                  return []
+              print('START list', *target, f'at={start-started:.2f}s limit={seconds:.2f}s')
+              rc, out, err, expired = invoke([*cargo, *target, '--', '--list', '--format', 'terse'], seconds)
+              records = re.findall(rb'(?m)^([A-Za-z_]\w*(?:::[A-Za-z_]\w*)*): test$', out)
+              names = [n.decode('ascii') for n in records]
+              valid = not expired and rc == 0 and len(names) > 0 and len(names) == len(set(names))
+              state = 'OK' if valid else 'TIMEOUT' if expired else 'FAIL'
+              print('END list', *target, state, f'rc={rc} collected={len(names)} elapsed={monotonic()-start:.2f}s')
+              if not valid:
+                  print('stage', diagnose(out, err, 'list'))
+                  return []
+              return names
+
+          def confirmed(out, name):
+              summaries = [line for line in out.splitlines() if line.startswith(b'test result:')]
+              if len(summaries) != 1 or not re.fullmatch(
+                  rb'test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; \d+ filtered out; finished in \d+(?:\.\d+)?s',
+                  summaries[0],
+              ):
+                  return False
+              # A spawned copy can interrupt the parent's pretty line before its final 'ok'.
+              prefix = b'test ' + name.encode() + b' ... '
+              lines = out.split(summaries[0], 1)[0].splitlines()
+              if prefix + b'ok' in lines:
+                  return True
+              return (name == 'subscription_store::tests::shared_target_process_barrier'
+                      and any(line.startswith(prefix) for line in lines)
+                      and any(line.strip() == b'ok' for line in lines))
+
+          def run_group(target: list[str], group: str, names: list[str]) -> bool:
+              end = monotonic() + 240
+              count, expected = pins[group]
+              names = sorted(names, key=str.encode)
+              digest = hashlib.sha256(b''.join(n.encode() + b'\0' for n in names)).hexdigest()
+              print('GROUP', *target, group, f'count={len(names)} sha256={digest}')
+              if len(set(names)) != len(names) or len(names) != count or digest != expected:
+                  print('NOT_RUN', group, f'expected={count} collection missing or mismatched')
+                  return False
+              ok = True
+              for i, name in enumerate(names):
+                  key = (tuple(target), name)
+                  if key in attempted:
+                      raise SystemExit('STOP: duplicate dispatch')
+                  start = monotonic()
+                  seconds = min(90, end - start, dispatch_until - start)
+                  if seconds <= 0:
+                      for pending in names[i:]:
+                          print('NOT_RUN', *target, group, pending, 'budget exhausted')
+                      return False
+                  attempted.add(key)
+                  print('START execute', *target, group, name, f'at={start-started:.2f}s limit={seconds:.2f}s')
+                  rc, out, err, expired = invoke([*cargo, *target, '--', '--exact', name,
+                                                  '--test-threads=1', '--format', 'pretty', '--color', 'never'], seconds)
+                  if not expired and rc == 0 and confirmed(out, name):
+                      passed.add(key)
+                      state = 'PASS'
+                  else:
+                      ok = False
+                      state = 'TIMEOUT' if expired else 'FAIL'
+                      print('stage', diagnose(out, err, 'execute'))
+                  print('END execute', *target, group, name, state, f'rc={rc} elapsed={monotonic()-start:.2f}s')
+              return ok and monotonic() <= end
+
+          names = collect(['--lib'])
+          for group in library:
+              if group == 'update':
+                  selected = [n for n in names if n == update]
+              else:
+                  selected = [n for n in names if n.startswith(group + '::tests::')]
+              results[group] = run_group(['--lib'], group, selected)
+          for test in integrations:
+              target = ['--test', test]
+              group = 'test-' + test
+              results[group] = run_group(target, group, collect(target))
+
+          lib_pass = sum(t == ('--lib',) for t, n in passed)
+          missing = [g for g in pins if not results.get(g)]
+          print('failed or incomplete groups:', *missing)
+          print(f'focus lib={lib_pass}/41 integrations={len(passed)-lib_pass}/51 passed={len(passed)}/92 '
+                f'failed={len(attempted-passed)} not_dispatched={92-len(attempted)} elapsed={monotonic()-started:.2f}s')
+          print('cleanup issues', cleanup_issues)
+          if (missing or cleanup_issues or len(results) != 9 or lib_pass != 41
+                  or len(attempted) != 92 or passed != attempted or monotonic() > deadline):
+              raise SystemExit(1)
+          PY
+      - name: Verify source after focused tests
+        if: ${{ !cancelled() && (steps.focus.outcome == 'success' || steps.focus.outcome == 'failure') }}
+        run: *verify-script
+
+  workspace-test:
+    if: *diagnostic
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - *checkout-source
+      - *verify-source
+      - *setup-pnpm
+      - *setup-node
+      - *web-install
+      - *web-versions
+      - *vite-assets
+      - uses: dtolnay/rust-toolchain@stable
+      - *rust-versions
+      - *verify-source
+      - name: Run workspace tests
+        id: tests
+        timeout-minutes: 22
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: 'timeout --verbose --signal=TERM --kill-after=10s 240s'
+        run: |
+          set -euo pipefail
+          host=$(rustc -Vv)
+          grep -Fxq 'host: x86_64-unknown-linux-gnu' <<<"$host"
+          log=$(mktemp "$RUNNER_TEMP/workspace.XXXXXXXX")
+          if timeout --verbose --signal=TERM --kill-after=15s 20m cargo test --workspace --locked --no-fail-fast >"$log" 2>&1; then
+            rc=0
+          else
+            rc=$?
+          fi
+          echo "workspace exit=$rc elapsed=${SECONDS}s"
+          python3 -I -u - "$log" "$rc" <<'PY'
+          import re
+          import sys
+          from collections import Counter
+          from pathlib import Path
+
+          rc = int(sys.argv[2])
+          name = r'[A-Za-z_]\w*(?:::[A-Za-z_]\w*)*'
+          case = re.compile(rf'test ({name}) \.\.\. (ok|FAILED|ignored)(?:, .*)?', re.ASCII)
+          slow = re.compile(rf'test ({name}) has been running for over (\d+) seconds', re.ASCII)
+          summary = re.compile(
+              r'test result: (ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored; '
+              r'(\d+) measured; (\d+) filtered out; finished in (\d+(?:\.\d+)?)s', re.ASCII)
+          required = {
+              ('ref_proto', 'tests::fixtures::fixtures_are_up_to_date'): 'ok',
+              ('ref_proto', 'tests::bindings::typescript_bindings_are_up_to_date'): 'ok',
+              ('ref_config', 'tests::real_config_sanity'): 'ignored',
+              ('ref_server', 'update::tests::drift_stops_update_before_network'): 'ok',
+              ('ref_server', 'subscription_store::tests::shared_target_process_barrier'): 'ok',
+          }
+          integrations = {'observer': 9, 'subscriptions': 16, 'config_reload': 15, 'ws': 11}
+          library = {'subscription_patch': 16, 'subscription_store': 12, 'config_files': 4, 'ws': 8}
+          lib_pass = Counter()
+          barrier = 'subscription_store::tests::shared_target_process_barrier'
+          totals = Counter()
+          suites = complete = 0
+          target = collected = None
+          invalid = False
+          with open(sys.argv[1], encoding='utf-8', errors='replace') as log:
+              for raw in log:
+                  line = raw.strip()
+                  # Never emit the original line, the timeout command or the panic body.
+                  if m := re.fullmatch(r'timeout: sending signal (TERM|KILL) to command (.+)', line):
+                      layer = 'workspace' if m[2].strip('‘’\'"') == 'cargo' else 'binary'
+                      print('timeout', layer, target, m[1])
+                      invalid = True
+                  if m := re.search(r'\(exit status: ([0-9]+)\)$', line):
+                      print('exit status', m[1])
+                  if m := re.match(r'error\[(E[0-9]{4})\]', line):
+                      print('error', m[1])
+                  if line.startswith(('error: linking with', 'error: linker `')):
+                      print('link error')
+                  if line.startswith(('error: failed to download', 'error: failed to get')):
+                      print('dependency error')
+                  if m := re.match(r'error: could not compile `([A-Za-z0-9_-]+)`', line):
+                      print('compile error', m[1])
+                  if m := re.search(r'(?:--> |panicked at )(crates/[a-z-]+/[A-Za-z0-9_/-]+\.rs)(:[0-9]+:[0-9]+)', line):
+                      if Path(m[1]).is_file():
+                          print('location', m[1] + m[2])
+                  if m := re.search(r'--(?:lib|bin|test|doc)\b(?: [A-Za-z0-9_-]+)?(?=`?$)', line):
+                      if line.startswith(('error: test failed', 'error: doctest failed', '`-p ')):
+                          print('failed target', m[0])
+
+                  binary = re.match(r'Running .*?target/debug/deps/([A-Za-z0-9_]+)-[0-9a-f]+\b', line)
+                  doc = re.fullmatch(r'Doc-tests ([A-Za-z0-9_-]+)', line)
+                  if binary or doc:
+                      if target is not None:
+                          print('INCOMPLETE', target, 'collected', collected, 'results', len(seen))
+                          invalid = True
+                      target = binary[1] if binary else 'doc-' + doc[1]
+                      print('Running', target)
+                      suites += 1
+                      collected = None
+                      seen = {}
+                      pending_barrier = in_failures = False
+                      continue
+                  if target is None:
+                      if line.startswith(('test result:', 'Running ', 'Doc-tests ')):
+                          invalid = True
+                      continue
+                  # Only the first running count belongs to the suite. The barrier launches
+                  # two copies which print their own headers and are killed before completion.
+                  if line == 'failures:':
+                      in_failures = True
+                  if in_failures and not line.startswith('test result:'):
+                      continue
+                  if target == 'ref_server' and line == f'test {barrier} ...':
+                      pending_barrier = True
+                  if pending_barrier and line in ('ok', 'FAILED'):
+                      line = f'test {barrier} ... {line}'
+                      pending_barrier = False
+                  if collected is None and (m := re.fullmatch(r'running ([0-9]+) tests?', line)):
+                      collected = int(m[1])
+                      print('collected', collected)
+                  elif m := slow.fullmatch(line):
+                      print('long test', m[1], m[2], 'seconds')
+                  elif m := case.fullmatch(line):
+                      test, result = m.groups()
+                      print('test', test, result)
+                      if test in seen:
+                          invalid = True
+                      seen[test] = result
+                      if target == 'ref_server' and result == 'ok' and '::tests::' in test:
+                          lib_pass[test.split('::tests::', 1)[0]] += 1
+                      if required.get((target, test)) == result:
+                          del required[target, test]
+                  elif m := summary.fullmatch(line):
+                      passed, failed, ignored, measured, filtered = map(int, m.groups()[1:6])
+                      print('END', target, m[1], f'passed={passed} failed={failed} ignored={ignored} '
+                            f'measured={measured} filtered={filtered} elapsed={m[7]}s')
+                      counts = Counter(ok=passed, FAILED=failed, ignored=ignored)
+                      totals.update(counts)
+                      if (collected != passed + failed + ignored or measured or filtered
+                              or Counter(seen.values()) != counts or m[1] != 'ok' or failed):
+                          invalid = True
+                      if integrations.get(target) == passed:
+                          del integrations[target]
+                      complete += 1
+                      target = None
+                  elif line.startswith('test result:'):
+                      invalid = True
+
+          if target is not None:
+              print('INCOMPLETE', target, 'collected', collected, 'results', len(seen))
+          print(f'suites={suites} completed={complete} confirmed={sum(totals.values())}', dict(totals))
+          for package, test in required:
+              print('UNVERIFIED', package, test)
+          for test in integrations:
+              print('UNVERIFIED integration', test)
+          for group, expected in library.items():
+              print('ref_server', group, f'passed={lib_pass[group]}/{expected}')
+              if lib_pass[group] != expected:
+                  invalid = True
+          if not rc and (not complete or suites != complete or invalid or required or integrations):
+              raise SystemExit('Incomplete or inconsistent workspace evidence')
+          PY
+          exit "$rc"
+      - name: Verify fixtures and generated TypeScript stayed read-only
+        if: ${{ !cancelled() && (steps.tests.outcome == 'success' || steps.tests.outcome == 'failure') }}
+        run: |
+          set -euo pipefail
+          head=$(git rev-parse --verify HEAD)
+          status=$(git status --porcelain=v1 --untracked-files=all -- crates/proto/fixtures web/src/proto/generated)
+          [[ "$head" == "$SOURCE" && -z "$status" ]]
