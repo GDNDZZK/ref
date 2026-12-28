@@ -946,7 +946,7 @@ begin
   else if Verb = 'entries-shortcuts' then
     Result := not Report.Pending
   else if Verb = 'remove-plan' then
-    Result := Report.Pending
+    Result := Report.Pending and not (Report.Desktop or Report.Menu)
   else
     Result := (Verb = 'check') or (Verb = 'entries-read');
 end;
@@ -1026,6 +1026,10 @@ begin
     else Changed := StringChangeEx(Line, 'existed=0', 'existed=1', True);
   end else if Mode = 'report-code' then
     Changed := StringChangeEx(Line, 'code=0', 'code=17', True)
+  else if (Verb = 'remove-plan') and (Mode = 'report-remove-desktop') then
+    Changed := StringChangeEx(Line, 'desktop=0', 'desktop=1', True)
+  else if (Verb = 'remove-plan') and (Mode = 'report-remove-menu') then
+    Changed := StringChangeEx(Line, 'menu=0', 'menu=1', True)
   else exit;
   if Changed <> 1 then RaiseException('Unexpected fixture report.');
 
