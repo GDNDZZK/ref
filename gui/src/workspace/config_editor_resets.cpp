@@ -126,30 +126,40 @@ bool currentTarget(const proto::ResetTarget& target, const QList<proto::ConfigCh
 	{
 		return false;
 	}
-	const auto current = [&](const auto& matches) {
-		return std::any_of(changes.cbegin(), changes.cend(), matches);
-	};
-	for(const auto& id : ids)
+	QSet<QString> currentIds;
+	QSet<QStringList> currentDraft;
+	for(const auto& item : changes)
 	{
-		if(released.contains(id) || !current([&](const auto& item) { return item.id == id; }))
+		if(item.id && !released.contains(*item.id))
 		{
-			return false;
+			currentIds.insert(*item.id);
+		}
+		else if(!item.id && !item.path.isEmpty())
+		{
+			currentDraft.insert(item.path);
 		}
 	}
+	if(!currentIds.contains(ids) || !currentDraft.contains(paths))
+	{
+		return false;
+	}
+	// Replacing a parent does not grant permission to release its visible children.
+	QSet<QStringList> groups;
 	for(const auto& path : paths)
 	{
-		if(path.isEmpty() || !current([&](const auto& item) { return !item.id && item.path == path; }))
+		groups.insert(groupPath(path));
+	}
+	for(const auto& pin : saved.changes)
+	{
+		if(released.contains(*pin.id) || ids.contains(*pin.id))
 		{
-			return false;
+			continue;
 		}
-		// Replacing a parent does not grant permission to release its visible children.
-		for(const auto& pin : saved.changes)
+		auto parent = groupPath(pin.path);
+		while(parent.size() > 1)
 		{
-			if(released.contains(*pin.id) || ids.contains(*pin.id))
-			{
-				continue;
-			}
-			if(path.size() < pin.path.size() && isPrefix(groupPath(path), groupPath(pin.path)))
+			parent.removeLast();
+			if(groups.contains(parent))
 			{
 				return false;
 			}
@@ -190,6 +200,18 @@ bool possibleDraftParent(const QStringList& path, const OrderedJsonObject& basel
 	{
 		return false;
 	}
+	if(const auto alias = aliasAt(path))
+	{
+		const auto root = path.mid(0, alias->index + 1);
+		const auto group = groupPath(root);
+		for(const auto& pin : saved)
+		{
+			if(!isPrefix(root, pin) && isPrefix(group, groupPath(pin)))
+			{
+				return false; // A Put under another spelling allows only a whole tombstone here.
+			}
+		}
+	}
 	// A tombstone may have missing ancestors, but cannot descend through a scalar in E.
 	OrderedJsonValue node(baseline);
 	for(const auto& key : path)
@@ -206,7 +228,7 @@ bool possibleDraftParent(const QStringList& path, const OrderedJsonObject& basel
 // One whole tombstone per other spelling can coexist with a Put, even a deep Put.
 // A deep target cannot hit that shorter tombstone in the forward direction.
 bool possibleExtras(const SavedPaths& saved, const QSet<QString>& released, const QSet<QStringList>& groups,
-                    const QStringList& extra, qsizetype hiddenTargets, bool draftParent)
+                    const QStringList& extra, qsizetype hiddenTargets, bool draftParent, const OrderedJsonObject& baseline)
 {
 	qsizetype hidden = 0;
 	QSet<QStringList> reverse;
@@ -218,11 +240,11 @@ bool possibleExtras(const SavedPaths& saved, const QSet<QString>& released, cons
 			++hidden;
 			continue;
 		}
-		if(!hasAlias(path))
+		const auto alias = aliasAt(path);
+		if(!alias)
 		{
 			return false;
 		}
-		const auto alias = aliasAt(path);
 		reverse.insert(groupPath(path.mid(0, alias->index + 1)));
 	}
 	if(reverse.size() > hiddenTargets)
@@ -244,10 +266,24 @@ bool possibleExtras(const SavedPaths& saved, const QSet<QString>& released, cons
 		}
 		spellings[root].insert(it->at(alias->index));
 	}
+	const ConfigJsonPatcher effective(baseline);
+	const auto capacity = [&](const QStringList& path) -> qsizetype {
+		const auto alias = *aliasAt(path);
+		if(path.size() != alias.index + 1)
+		{
+			return 0;
+		}
+		// Even an unpinned spelling present in E cannot also be a saved tombstone.
+		const auto parent = effective.orderedValueAt(path.mid(0, alias.index)).toObject();
+		const auto occupied = spellings.value(path);
+		return std::count_if(alias.names.cbegin(), alias.names.cend(), [&](const auto& name) {
+			return !occupied.contains(name) && !parent.contains(name);
+		});
+	};
 	qsizetype available = 0;
 	for(const auto& root : reverse)
 	{
-		const auto free = aliasAt(root)->names.size() - spellings.value(root).size();
+		const auto free = capacity(root);
 		if(free < 1)
 		{
 			return false;
@@ -256,10 +292,9 @@ bool possibleExtras(const SavedPaths& saved, const QSet<QString>& released, cons
 	}
 	for(const auto& path : groups)
 	{
-		const auto alias = aliasAt(path);
-		if(alias && path.size() == alias->index + 1 && !reverse.contains(path))
+		if(hasAlias(path) && !reverse.contains(path))
 		{
-			available += alias->names.size() - spellings.value(path).size();
+			available += capacity(path);
 		}
 	}
 	// A remaining redacted target can itself be a whole alias with redacted siblings.
@@ -634,9 +669,12 @@ std::optional<QStringList> ConfigEditorController::extraReleases(const ResetRevi
 	QSet<QString> covered;
 	for(auto it = saved.cbegin(); it != saved.cend(); ++it)
 	{
-		const auto path = groupPath(*it);
-		const auto hit = [&](const auto& group) { return isPrefix(group, path); };
-		if(std::any_of(groups.cbegin(), groups.cend(), hit))
+		auto path = groupPath(*it);
+		while(!path.isEmpty() && !groups.contains(path))
+		{
+			path.removeLast();
+		}
+		if(!path.isEmpty())
 		{
 			if(!released.contains(it.key()))
 			{
@@ -660,7 +698,7 @@ std::optional<QStringList> ConfigEditorController::extraReleases(const ResetRevi
 	const bool parent = std::any_of(target.draftPaths.cbegin(), target.draftPaths.cend(), [&](const auto& path) {
 		return possibleDraftParent(path, m_baselineRoot, saved);
 	});
-	if(!possibleExtras(saved, released, groups, extra, hiddenTargets, parent))
+	if(!possibleExtras(saved, released, groups, extra, hiddenTargets, parent, m_baselineRoot))
 	{
 		return std::nullopt;
 	}
@@ -703,6 +741,8 @@ QCoro::Task<> ConfigEditorController::previewResetTask(QString file, QString exp
 		review.ticket = QUuid::createUuid().toString(QUuid::WithoutBraces);
 		review.extra = std::move(*extra);
 		m_resetReview = std::move(review);
+		setLoading(false);
+		co_return;
 	}
 	if(current())
 	{
@@ -745,8 +785,9 @@ void ConfigEditorController::resolveResetReview(const QString& ticket, bool acce
 	}
 	if(!currentReview(*m_resetReview) || extraReleases(*m_resetReview) != m_resetReview->extra)
 	{
+		m_resetReview.reset();
 		setErrorText(editError({}));
-		clearReview();
+		emit busyStateChanged();
 		return;
 	}
 	// Consume before notifying; keep operations locked while installing the new anchor and history.

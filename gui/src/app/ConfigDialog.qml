@@ -438,7 +438,8 @@ FocusScope {
 	function finishResetReview(ticket: string, accept: bool): void {
 		if (!editor || !ticket)
 			return
-		const current = visible && entered && Workspace.dialog === "config" && !sectionHasPending
+		const current = entered && enabled && visible && Workspace.dialog === DialogId.config
+			&& reviewPopup.opened && reviewPopup.ticket === ticket && !sectionHasPending
 			&& !hasBlockingError && !pendingDirtyAction && !continueAfterSave && !confirmingReset
 		editor.resolveResetReview(ticket, accept && current)
 	}
