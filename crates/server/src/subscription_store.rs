@@ -447,6 +447,14 @@ fn acquire_until(path: &Path, create: bool, exclusive: bool, until: Instant) -> 
         }
     }
     require(file_id(&open(path, false)?.ok_or_else(unavailable)?, true)? == id)?;
+    #[cfg(test)]
+    if path.file_name() == Some(std::ffi::OsStr::new(PARENT_LOCK)) {
+        PARENT_TRACE.with(|trace| {
+            if let Some(entries) = trace.borrow_mut().as_mut() {
+                entries.push((directory_id(path.parent().unwrap()).unwrap(), exclusive));
+            }
+        });
+    }
     Ok(file)
 }
 
@@ -637,32 +645,63 @@ impl StoreGuard {
         }
         let id = directory_id(&dir)?;
         if let Some(parent) = self.parents.borrow().get(&id) {
-            return parent.check(id);
+            return parent.check(id).inspect_err(|_| self.lost.set(true));
         }
         let lock = dir.join(PARENT_LOCK);
-        let existing = metadata(&lock)?.is_some();
-        if existing && self.parents.borrow().range(id..).any(|(_, p)| p.file.is_some()) {
-            return self.reorder(Some((id, dir)), None, false);
-        }
-        let file = if existing {
-            Some(std::sync::Arc::new(acquire_until(&lock, false, false, self.deadline())?))
+        // A list may filter unavailable rows. Once a lock has been seen,
+        // an unverified failure must instead invalidate the whole batch.
+        let invalidate = |err| {
+            self.lost.set(true);
+            lock_error(&self.dir, self.pending.get(), err)
+        };
+        let file = if let Some(seen) = open(&lock, false).map_err(invalidate)? {
+            let first = file_id(&seen, true).map_err(invalidate)?;
+            if self.parents.borrow().range(id..).any(|(_, p)| p.file.is_some()) {
+                return self.reorder(Some((id, dir, seen)), None, false)
+                    .map_err(|err| lock_error(&self.dir, self.pending.get(), err));
+            }
+            let held = match acquire_until(&lock, false, false, self.deadline()) {
+                Ok(file) => file,
+                Err(err) => {
+                    check_held(&lock, Some(&seen)).map_err(invalidate)?;
+                    if directory_id(&dir).map_err(invalidate)? != id {
+                        return Err(invalidate(stale()));
+                    }
+                    // acquire_until deliberately hides the OS error. Only a
+                    // confirmed WouldBlock in lock order is a busy row.
+                    if !matches!(seen.try_lock_shared(), Err(TryLockError::WouldBlock)) {
+                        return Err(invalidate(err));
+                    }
+                    self.verify().map_err(invalidate)?;
+                    check_held(&lock, Some(&seen)).map_err(invalidate)?;
+                    return Err(err);
+                }
+            };
+            if file_id(&held, true).map_err(invalidate)? != first {
+                return Err(invalidate(stale()));
+            }
+            Some(std::sync::Arc::new(held))
         } else {
             require(!self.preview)?;
             None
         };
         let parent = ParentLock { dir, file, exclusive: false, stable: false };
-        parent.check(id)?;
+        parent.check(id).map_err(invalidate)?;
         self.parents.borrow_mut().insert(id, parent);
         Ok(())
     }
 
     // Release only before side effects. Preserve every lock identity across
     // the gap, and re-read all earlier observations before exposing new data.
-    fn reorder(&self, add: Option<(FileId, PathBuf)>, writer: Option<FileId>, stable: bool) -> Result<()> {
-        self.check_lock()?;
+    fn reorder(
+        &self, add: Option<(FileId, PathBuf, File)>, writer: Option<FileId>, stable: bool,
+    ) -> Result<()> {
+        self.check_lock().inspect_err(|_| self.lost.set(true))?;
         let mut ids = BTreeMap::new();
         for (id, parent) in self.parents.borrow().iter() {
-            ids.insert(*id, parent.file.as_ref().map(|f| file_id(f, true)).transpose()?);
+            let prior = parent.file.as_ref().map(|f| file_id(f, true)).transpose()
+                .inspect_err(|_| self.lost.set(true))?;
+            ids.insert(*id, prior);
         }
         let mut parents = self.parents.take();
         for parent in parents.values_mut() {
@@ -673,10 +712,10 @@ impl StoreGuard {
         self.lost.set(ids.values().any(Option::is_some));
         #[cfg(test)]
         pause_at("relock", &self.dir);
-        let added = add.as_ref().map(|p| p.0);
-        if let Some((id, dir)) = add {
+        let added = add.map(|(id, dir, seen)| {
             parents.insert(id, ParentLock { dir, file: None, exclusive: false, stable: false });
-        }
+            (id, seen)
+        });
         let mut skipped = None;
         let until = self.deadline();
         for (id, parent) in &mut parents {
@@ -684,19 +723,33 @@ impl StoreGuard {
             let prior = ids.get(id).copied().flatten();
             let exclusive = parent.exclusive || writer == Some(*id);
             let stable = stable || parent.stable;
-            if added != Some(*id) && prior.is_none() && metadata(&lock)?.is_some() {
-                return Err(stale());
-            }
-            let held = parent_file(&parent.dir, exclusive, stable, prior.is_none(), until);
-            let file = match held {
-                Err(err) if added == Some(*id) => {
-                    // A busy unselected row is skippable only if we can
-                    // restore and verify the entire prior set without it.
-                    skipped = Some(err);
-                    continue;
+            let file = if let Some((_, seen)) = added.as_ref().filter(|(added_id, _)| added_id == id) {
+                // This is not a new, possibly lock-free parent. Pin the
+                // first handle through the entire gap; never create a lock.
+                match acquire_until(&lock, false, false, until) {
+                    Ok(file) => {
+                        if file_id(&file, true)? != file_id(seen, true)? {
+                            return Err(stale());
+                        }
+                        Some(file)
+                    }
+                    Err(err) => {
+                        check_held(&lock, Some(seen))?;
+                        if directory_id(&parent.dir)? != *id {
+                            return Err(stale());
+                        }
+                        if !matches!(seen.try_lock_shared(), Err(TryLockError::WouldBlock)) {
+                            return Err(err);
+                        }
+                        skipped = Some(err);
+                        continue;
+                    }
                 }
-                Err(err) => return Err(err),
-                Ok(file) => file,
+            } else {
+                if prior.is_none() && metadata(&lock)?.is_some() {
+                    return Err(stale());
+                }
+                parent_file(&parent.dir, exclusive, stable, prior.is_none(), until)?
             };
             if prior.is_some() && file.as_ref().map(|f| file_id(f, true)).transpose()? != prior {
                 return Err(stale());
@@ -706,13 +759,17 @@ impl StoreGuard {
             parent.stable = stable;
             parent.check(*id)?;
         }
-        if let (Some(id), Some(_)) = (added, &skipped) {
-            parents.remove(&id);
+        self.reads.borrow().verify(&self.dir)?;
+        if let (Some((id, seen)), Some(_)) = (&added, &skipped) {
+            let parent = parents.remove(id).ok_or_else(stale)?;
+            if directory_id(&parent.dir)? != *id {
+                return Err(stale());
+            }
+            check_held(&parent.dir.join(PARENT_LOCK), Some(seen))?;
         }
         self.parents.replace(parents);
-        self.reads.borrow().verify(&self.dir)?;
         self.lost.set(false);
-        self.check_lock()?;
+        self.check_lock().inspect_err(|_| self.lost.set(true))?;
         if let Some(err) = skipped { return Err(err); }
         Ok(())
     }
@@ -2292,6 +2349,7 @@ pub(crate) fn recover(guard: &StoreGuard, home: Option<&Path>) -> Result<()> {
 
 #[cfg(test)]
 thread_local! {
+    static PARENT_TRACE: std::cell::RefCell<Option<Vec<(FileId, bool)>>> = const { std::cell::RefCell::new(None) };
     static FAIL_AFTER: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     static STATE_BUDGET: std::cell::Cell<usize> = const { std::cell::Cell::new(MAX_STATES) };
     static FAIL_SYNC: std::cell::RefCell<Option<(PathBuf, usize)>> = const { std::cell::RefCell::new(None) };
@@ -3110,6 +3168,185 @@ mod tests {
                 assert_eq!(snap.effective.as_deref(), Some(expected));
                 assert!(!dir.join(TXN).exists());
             }
+        }
+    }
+
+    fn ordered_parents() -> [Root; 2] {
+        let mut roots = [Root::new(), Root::new()];
+        roots.sort_by_key(|root| directory_id(&root.0).unwrap());
+        assert!(directory_id(&roots[0].0).unwrap() < directory_id(&roots[1].0).unwrap());
+        for root in &roots {
+            create_private(&root.0.join(PARENT_LOCK)).unwrap();
+        }
+        roots
+    }
+
+    #[tokio::test]
+    async fn added_parent_cannot_lose_its_first_lock() {
+        const PENDING: &[u8] = br#"{"$name":"pending-label","model":"p/pending-model"}"#;
+        const PUBLISHED: &[u8] = br#"{"$name":"committed","model":"p/done"}"#;
+        if let Some(root) = std::env::var_os("REF_TEST_STORE_GATE") {
+            let dir = PathBuf::from(root);
+            let case = fs::read_to_string(dir.join("case")).unwrap();
+            let mut opts = crate::HubOptions::new(dir.join("data"));
+            opts.config_dir = Some(dir.clone());
+            opts.home = None;
+            let hub = crate::Hub::new(opts);
+            let result = config_files::get_config_files(
+                &hub, Some("other.json".into()), dir.to_string_lossy().into_owned(),
+            ).await;
+            match case.as_str() {
+                "busy" | "publish" => {
+                    let value = result.unwrap();
+                    assert!(!value.to_string().contains("pending-"));
+                    let info: ref_proto::ConfigFilesInfo = serde_json::from_value(value).unwrap();
+                    assert_eq!(info.selected_file, "other.json");
+                    assert_eq!(info.raw_text.as_bytes(), OLD);
+                    assert!(info.files.iter().any(|row| row.file == "other.json" && row.active));
+                    if case == "busy" {
+                        assert_eq!(info.files.len(), 1);
+                        assert!(info.warnings.iter().any(|w| w == "Config profile unavailable."));
+                        assert!(!info.warnings.iter().any(|w| w.contains("candidate.json")));
+                    } else {
+                        let row = info.files.iter().find(|row| row.is_external).unwrap();
+                        assert_eq!(row.label.as_deref(), Some("committed"));
+                        assert!(row.summary.contains("p/done"));
+                        assert_eq!(row.size, PUBLISHED.len() as u64);
+                    }
+                }
+                "missing" | "replace" | "old-parent" => {
+                    // A successful list, even one without a candidate row, is
+                    // not a safe response to a lost or replaced lock.
+                    let Err(err) = result else { panic!("returned a list after lock loss") };
+                    assert!(err == stale() || err == unavailable());
+                }
+                _ => unreachable!(),
+            }
+            fs::write(dir.join("checked"), case).unwrap();
+            return;
+        }
+
+        for case in ["missing", "replace", "busy", "publish", "old-parent"] {
+            let [low, high] = ordered_parents();
+            let dir = &high.0;
+            let lock = low.0.join(PARENT_LOCK);
+            let mut writer = Some(acquire(&lock, false, true).unwrap());
+            let q = low.0.join("candidate.json");
+            fs::write(&q, PENDING).unwrap();
+            let manifest = ProfileManifest {
+                active: Some("other.json".into()),
+                files: vec![q.to_str().unwrap().into()],
+                ..Default::default()
+            };
+            fs::write(dir.join(PROFILES_FILE), encode(&manifest).unwrap()).unwrap();
+            fs::write(dir.join("other.json"), OLD).unwrap();
+            fs::write(dir.join("case"), case).unwrap();
+            let mut child = gated("added_parent_cannot_lose_its_first_lock", "relock", dir, dir);
+            let target = if case == "old-parent" { dir.join(PARENT_LOCK) } else { lock.clone() };
+            let saved = target.with_file_name("previous-lock");
+            let original = file_id(&File::open(&target).unwrap(), true).unwrap();
+            let move_lock = matches!(case, "missing" | "replace" | "old-parent");
+            if move_lock {
+                if let Err(err) = fs::rename(&target, &saved) {
+                    child.kill().unwrap();
+                    child.wait().unwrap();
+                    panic!("{case} lock displacement unverified: {err}");
+                }
+                if case != "missing" {
+                    create_private(&target).unwrap();
+                }
+            } else if case == "publish" {
+                fs::write(&q, PUBLISHED).unwrap();
+                drop(writer.take());
+            }
+            fs::write(dir.join("release"), b"go").unwrap();
+            let until = Instant::now() + Duration::from_secs(15);
+            while child.try_wait().unwrap().is_none() {
+                if Instant::now() >= until {
+                    child.kill().unwrap();
+                    child.wait().unwrap();
+                    panic!("{case} reader timed out");
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(child.wait().unwrap().success(), "{case}");
+            assert_eq!(fs::read_to_string(dir.join("checked")).unwrap(), case);
+            if move_lock {
+                assert!(file_id(&File::open(saved).unwrap(), true).unwrap() == original);
+                if case == "missing" {
+                    assert!(metadata(&target).unwrap().is_none());
+                } else {
+                    assert!(file_id(&File::open(target).unwrap(), true).unwrap() != original);
+                }
+            }
+            assert_eq!(fs::read(&q).unwrap(), if case == "publish" { PUBLISHED } else { PENDING });
+            assert_eq!(fs::read(dir.join(PROFILES_FILE)).unwrap(), encode(&manifest).unwrap());
+            drop(writer);
+        }
+    }
+
+    #[test]
+    fn reverse_parent_upgrades_follow_file_id_order() {
+        use std::sync::mpsc;
+
+        let [low, high] = ordered_parents();
+        let l = directory_id(&low.0).unwrap();
+        let h = directory_id(&high.0).unwrap();
+        let a = Root::new();
+        let b = Root::new();
+        let jobs = [
+            (&a.0, high.0.join("a.json"), low.0.join("aq.json")),
+            (&b.0, low.0.join("b.json"), high.0.join("bq.json")),
+        ];
+        for (root, e, q) in &jobs {
+            bind_file(&lock(root, true).unwrap(), e.to_str().unwrap(), OLD).unwrap();
+            fs::write(q, OLD).unwrap();
+        }
+        let timeout = Duration::from_secs(10);
+        let workers = jobs.each_ref().map(|(root, e, q)| {
+            let root = root.to_path_buf();
+            let e = e.to_str().unwrap().to_owned();
+            let q = q.to_str().unwrap().to_owned();
+            let (ready, wait_ready) = mpsc::channel();
+            let (release, wait_release) = mpsc::channel();
+            let (done, wait_done) = mpsc::channel();
+            let worker = std::thread::spawn(move || {
+                let guard = lock(&root, true).unwrap();
+                PARENT_TRACE.with(|trace| trace.replace(Some(Vec::new())));
+                for file in [&e, &q] {
+                    assert_eq!(snapshot(&guard, None, file).unwrap().effective.as_deref(), Some(OLD));
+                }
+                ready.send(()).unwrap();
+                wait_release.recv_timeout(timeout).unwrap();
+                bind_file(&guard, &e, NEW).unwrap();
+                let trace = PARENT_TRACE.with(|trace| trace.take().unwrap());
+                drop(guard);
+                done.send(()).unwrap();
+                trace
+            });
+            (wait_ready, release, wait_done, worker)
+        });
+        for (ready, ..) in &workers {
+            ready.recv_timeout(timeout).unwrap();
+        }
+        for (_, release, ..) in &workers {
+            release.send(()).unwrap();
+        }
+        let [a_trace, b_trace] = workers.map(|(_, _, done, worker)| {
+            done.recv_timeout(timeout).unwrap();
+            worker.join().unwrap()
+        });
+        assert!(a_trace == [(h, false), (l, false), (h, false), (l, false), (h, true)]);
+        assert!(b_trace == [(l, false), (h, false), (l, true), (h, false)]);
+        for (root, e, q) in jobs {
+            let guard = lock_read(root).unwrap();
+            let snap = snapshot(&guard, None, e.to_str().unwrap()).unwrap();
+            assert_eq!(snap.status, Some(EditStatus::Ready));
+            assert_eq!(snap.effective.as_deref(), Some(NEW));
+            assert_eq!(snap.record().unwrap().base.as_bytes(), NEW);
+            assert_eq!(fs::read(q).unwrap(), OLD);
+            assert!(!root.join(TXN).exists());
+            guard.finish_read().unwrap();
         }
     }
 
