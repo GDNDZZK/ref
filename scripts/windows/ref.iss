@@ -117,6 +117,10 @@ en.GitPathUncertain=Could not verify the Git PATH change. Check your user PATH b
 zhCN.GitPathUncertain=无法确认 Git PATH 是否已写入。请先核查用户 PATH，避免重复添加 Git。
 en.UninstallStopped=Uninstall stopped. Check the installation folder before trying again.
 zhCN.UninstallStopped=卸载已停止。请核查安装目录后重试。
+en.UninstallPathCheck=Cannot safely read your user PATH. Check and repair it, then retry uninstall from Installed apps as the same user.
+zhCN.UninstallPathCheck=无法安全读取用户 PATH。请核查并修复后，以同一用户从“已安装的应用”重试卸载。
+en.UninstallPathRetry=Uninstall is incomplete and ref startup is blocked. Check your user PATH, resolve the problem, then retry uninstall from Installed apps as the same user.
+zhCN.UninstallPathRetry=卸载尚未完成，ref 启动已停用。请核查用户 PATH，解决问题后以同一用户从“已安装的应用”重试卸载。
 en.Retained=Modified or unrecognized items were kept: %1. Check your installation folder and shortcuts.
 zhCN.Retained=已保留 %1 个修改过或无法确认归属的项目。请检查安装目录和快捷方式。
 en.InstallPayload=Installing and verifying ref…
@@ -887,6 +891,7 @@ const
 var
   BoundId, StageError: String;
   CreatedApp, ChangedEnvironment: Boolean;
+  UninstallCheckAdded: Boolean;
   KeptItems: Cardinal;
 #ifdef RefSetupTest
   ReportInjected: Boolean;
@@ -1807,10 +1812,12 @@ var
   Report: TMaintReport;
 begin
   Result := False;
+  UninstallCheckAdded := False;
   if IsAdmin then StageError := CustomMessage('OrdinaryUser')
   else if RunMaintenance(MaintExe, 'check', '', Report) then begin
     BoundId := Report.InstallId;
     CreatedApp := Report.Created;
+    UninstallCheckAdded := Report.Added;
     Result := True;
     exit;
   end;
@@ -1843,9 +1850,23 @@ var
   Report: TMaintReport;
 begin
   Result := False;
+  { Avoid freezing on an unreadable value. Only remove-plan authorizes removal. }
+  if UninstallCheckAdded then begin
+    try
+      ReadPath(True);
+    except
+      StageError := CustomMessage('UninstallPathCheck');
+      exit;
+    end;
+  end;
   if not RunMaintenance(MaintExe, 'remove-plan', '', Report) then exit;
-  if not RemoveRefEntry(Report) then begin
-    StageError := CustomMessage('PathUncertain');
+  try
+    if not RemoveRefEntry(Report) then begin
+      StageError := WithCause(CustomMessage('PathUncertain'), CustomMessage('UninstallPathRetry'));
+      exit;
+    end;
+  except
+    StageError := WithCause(GetExceptionMessage, CustomMessage('UninstallPathRetry'));
     exit;
   end;
   if not RunMaintenance(MaintExe, 'remove-execute', '', Report) then exit;

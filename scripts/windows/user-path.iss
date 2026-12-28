@@ -2,7 +2,7 @@
 const
   PathString = 1;                 { REG_SZ }
   PathExpandString = 2;           { REG_EXPAND_SZ }
-  PathQueryFlags = $10010006;     { NOEXPAND | WOW6464KEY | REG_SZ | REG_EXPAND_SZ }
+  PathQueryAccess = $0101;        { KEY_QUERY_VALUE | KEY_WOW64_64KEY }
   PathNotFound = 2;               { ERROR_FILE_NOT_FOUND }
   PathParentNotFound = 3;         { ERROR_PATH_NOT_FOUND }
   PathFixedDrive = 3;             { DRIVE_FIXED }
@@ -39,12 +39,17 @@ var
   PathRechecking: Boolean;
 #endif
 
-function PathQuerySize(Key: HKEY; Subkey, Name: String; Flags: Cardinal;
+function PathOpenKey(Key: HKEY; Subkey: String; Options, Access: Cardinal;
+  var Handle: HKEY): Integer;
+  external 'RegOpenKeyExW@advapi32.dll stdcall';
+function PathCloseKey(Handle: HKEY): Integer;
+  external 'RegCloseKey@advapi32.dll stdcall';
+function PathQuerySize(Key: HKEY; Name: String; Reserved: NativeInt;
   var Kind: Cardinal; Data: NativeInt; var Bytes: Cardinal): Integer;
-  external 'RegGetValueW@advapi32.dll stdcall';
-function PathQueryData(Key: HKEY; Subkey, Name: String; Flags: Cardinal;
+  external 'RegQueryValueExW@advapi32.dll stdcall';
+function PathQueryData(Key: HKEY; Name: String; Reserved: NativeInt;
   var Kind: Cardinal; Data: String; var Bytes: Cardinal): Integer;
-  external 'RegGetValueW@advapi32.dll stdcall';
+  external 'RegQueryValueExW@advapi32.dll stdcall';
 function PathAttributes(FileName: String): Cardinal;
   external 'GetFileAttributesW@kernel32.dll stdcall';
 function PathQueryDevice(Device, Buffer: String; Capacity: Cardinal): Cardinal;
@@ -87,10 +92,10 @@ end;
 
 function PathReadVariable(UserScope: Boolean; Name: String): TPathValue;
 var
-  Key: HKEY;
+  Key, Handle: HKEY;
   Subkey, Buffer: String;
-  Kind, Bytes, Capacity: Cardinal;
-  Status: Integer;
+  Kind, DataKind, Capacity, Bytes: Cardinal;
+  Status, CloseStatus: Integer;
 begin
   Key := HKCU;
   Subkey := PathUserKey;
@@ -104,21 +109,37 @@ begin
   Result.Exists := False;
   Result.Kind := 0;
   Result.Raw := '';
-  Status := PathQuerySize(Key, Subkey, Name, PathQueryFlags, Kind, 0, Bytes);
+  Status := PathOpenKey(Key, Subkey, 0, PathQueryAccess, Handle);
   if Status = PathNotFound then Exit;
   if Status <> 0 then RaiseException('PATH: ' + SysErrorMessage(Status));
-  if (Bytes < 2) or (Bytes mod 2 <> 0) then PathInvalid;
-  PathCheckSize((Bytes div 2) - 1);
+  try
+    { Query the stored bytes: RegGetValueW can reserve or supply a terminator. }
+    Kind := 0;
+    DataKind := 0;
+    Capacity := 0;
+    Bytes := 0;
+    Status := PathQuerySize(Handle, Name, 0, Kind, 0, Capacity);
+    if Status <> PathNotFound then begin
+      if Status <> 0 then RaiseException('PATH: ' + SysErrorMessage(Status));
+      if (Kind <> PathString) and (Kind <> PathExpandString) then PathInvalid;
+      if (Capacity < 2) or (Capacity mod 2 <> 0) then PathInvalid;
+      if Capacity > 2 * PathMaxUnits then PathCheckSize(PathMaxUnits);
 
-  Capacity := Bytes;
-  SetLength(Buffer, Capacity div 2);
-  Status := PathQueryData(Key, Subkey, Name, PathQueryFlags, Result.Kind, Buffer, Bytes);
-  if Status <> 0 then RaiseException('PATH: ' + SysErrorMessage(Status));
-  if (Kind <> Result.Kind) or (Bytes <> Capacity) then PathInvalid;
-  if (Kind <> PathString) and (Kind <> PathExpandString) then PathInvalid;
-  if Pos(#0, Buffer) <> Length(Buffer) then PathInvalid;
-  Result.Raw := Copy(Buffer, 1, Length(Buffer) - 1);
-  Result.Exists := True;
+      SetLength(Buffer, Capacity div 2);
+      Bytes := Capacity;
+      Status := PathQueryData(Handle, Name, 0, DataKind, Buffer, Bytes);
+      if Status <> 0 then RaiseException('PATH: ' + SysErrorMessage(Status));
+      if (Kind <> DataKind) or (Bytes <> Capacity) then PathInvalid;
+      if Length(Buffer) <> Capacity div 2 then PathInvalid;
+      if Pos(#0, Buffer) <> Length(Buffer) then PathInvalid;
+      Result.Raw := Copy(Buffer, 1, Length(Buffer) - 1);
+      Result.Kind := Kind;
+      Result.Exists := True;
+    end;
+  finally
+    CloseStatus := PathCloseKey(Handle);
+  end;
+  if CloseStatus <> 0 then RaiseException('PATH: ' + SysErrorMessage(CloseStatus));
 end;
 
 function ReadPath(UserScope: Boolean): TPathValue;
