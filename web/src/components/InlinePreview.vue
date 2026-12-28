@@ -26,10 +26,12 @@ const url = computed(() => session.previewUrl(props.image.id!))
 const failure = ref('')
 const error = computed(() => session.previewError(props.image.id!) ?? failure.value)
 const visible = ref(false)
+// IntersectionObserver still reports thumbnails behind the lightbox as visible.
+const exposed = computed(() => visible.value && !lightbox?.isOpen)
 let request: AbortController | undefined
 
 async function loadPreview(retry = false): Promise<void> {
-  if (!visible.value || !paneVisible.value || document.hidden) return
+  if (!exposed.value || !paneVisible.value || document.hidden) return
   const { messageId, partIndex, src } = props.image.preview!
   request?.abort()
   request = new AbortController()
@@ -59,9 +61,9 @@ function observe(): void {
 }
 
 watch(paneVisible, observe)
-watch([visible, () => props.image.id], () => {
+watch([exposed, () => props.image.id], () => {
   request?.abort()
-  if (visible.value) void loadPreview()
+  if (exposed.value) void loadPreview()
 })
 
 onMounted(() => {

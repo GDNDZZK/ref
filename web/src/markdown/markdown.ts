@@ -135,6 +135,20 @@ syntax.inline.ruler.enableOnly('image')
 syntax.block.ruler.enableOnly('reference')
 const parseImage = syntax.inline.ruler.getRules('')[0]!
 const parseReference = syntax.block.ruler.getRules('')[0]!
+syntax.block.ruler.enableOnly('html_block')
+const parseHtmlBlock = syntax.block.ruler.getRules('')[0]!
+for (const md of [preview, raw]) {
+  // A standalone <br> belongs to inlineTags, not an HTML block extending to the next blank line.
+  md.block.ruler.at(
+    'html_block',
+    (state, start, end, silent) => {
+      const pos = state.bMarks[start]! + state.tShift[start]!
+      if (/^<br[ \t]*\/?>/i.test(state.src.slice(pos, state.eMarks[start]))) return false
+      return parseHtmlBlock(state, start, end, silent)
+    },
+    { alt: ['paragraph', 'reference', 'blockquote'] },
+  )
+}
 preview.inline.ruler.at('image', (state, silent) => {
   if (!state.src.startsWith('![', state.pos)) return false
   const { md, env } = state
@@ -148,12 +162,18 @@ preview.inline.ruler.at('image', (state, silent) => {
   }
 })
 preview.block.ruler.at('reference', (state, start, end, silent) => {
-  // Consume definitions even for local images. The full part already supplied their values.
+  // Keep unrelated local definitions visible as ordinary Markdown, just like renderMarkdown.
   const { md, env } = state
   state.md = raw
   state.env = {}
   try {
-    return parseReference(state, start, end, silent)
+    if (!parseReference(state, start, end, silent)) return false
+    if (silent) return true
+    const label = state.tokens.at(-1)!.meta?.label as string
+    if (env.references?.[label] || (env.imageLabels as Set<string>).has(label)) return true
+    state.tokens.pop()
+    state.line = start
+    return false
   } finally {
     state.md = md
     state.env = env
@@ -161,9 +181,7 @@ preview.block.ruler.at('reference', (state, start, end, silent) => {
 })
 preview.core.ruler.after('inline', 'escape-html', ({ tokens }) => {
   for (const token of tokens) {
-    if (token.type === 'html_block') {
-      token.type = /^<br[ \t]*\/?>\s*$/i.test(token.content) ? 'hardbreak' : 'text'
-    }
+    if (token.type === 'html_block') token.type = 'text'
     for (const child of token.children ?? []) {
       if (child.type === 'html_inline') child.type = 'text'
     }
@@ -231,13 +249,24 @@ const definitions = new WeakMap<object, ReturnType<typeof partDefinitions>>()
 
 function partDefinitions(text: string) {
   const imageEnv: ImageEnvironment = {}
-  if (text.includes(']:')) raw.block.parse(text.replace(/\r\n?/g, '\n'), raw, imageEnv, [])
+  const blocks: Token[] = []
+  if (text.includes(']:')) raw.block.parse(text.replace(/\r\n?/g, '\n'), raw, imageEnv, blocks)
   const references: NonNullable<ImageEnvironment['references']> = Object.create(null)
   for (const [key, ref] of Object.entries(imageEnv.references ?? {})) {
     const href = safeLink(ref.href)
     if (href) references[key] = { ...ref, href }
   }
-  return { imageEnv, references }
+  const imageLabels = new Set<string>()
+  for (const block of blocks) {
+    if (block.type !== 'inline' || !block.content.includes('![')) continue
+    const tokens: Token[] = []
+    raw.inline.parse(block.content, raw, imageEnv, tokens)
+    for (const token of tokens) {
+      const label = token.meta?.label
+      if (token.type === 'image' && typeof label === 'string') imageLabels.add(label)
+    }
+  }
+  return { imageEnv, imageLabels, references }
 }
 
 export function renderPreviewMarkdown(source: string, dark: boolean, partText: string, part?: object) {

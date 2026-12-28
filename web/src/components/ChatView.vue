@@ -1184,8 +1184,9 @@ watch(sessionImages, (list) => {
 watch(
   () => props.session.previewGeneration,
   () => {
+    if (!selectedKey.value?.startsWith('preview:')) return
     lightboxOpen.value = false
-    resolvedUrls.value.clear()
+    everOpenedLightbox.value = false
   },
 )
 
@@ -1212,6 +1213,9 @@ async function loadSelected(index: number, retry = false): Promise<void> {
 watch([lightboxOpen, lightboxIndex, pageVisible], () => void loadSelected(lightboxIndex.value))
 
 provide(imageLightboxKey, {
+  get isOpen() {
+    return lightboxOpen.value
+  },
   open(target: ImageRef) {
     const list = sessionImages.value
     const index = list.findIndex((candidate) => imageKey(candidate) === imageKey(target))
@@ -1328,7 +1332,6 @@ onBeforeUnmount(() => {
     </div>
     <ImageLightbox
       v-if="everOpenedLightbox"
-      :key="session.previewGeneration"
       v-model:index="lightboxIndex"
       :open="lightboxOpen"
       :images="lightboxItems"

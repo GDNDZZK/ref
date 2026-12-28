@@ -6,6 +6,7 @@ import type { ImageRef } from '../model/blocks.ts'
 import { formatBytes } from '../model/format.ts'
 
 export interface LightboxController {
+  readonly isOpen: boolean
   open(image: ImageRef): void
 }
 

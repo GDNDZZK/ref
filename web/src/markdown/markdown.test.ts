@@ -19,6 +19,21 @@ describe('renderMarkdown', () => {
     expect(images).toHaveLength(1)
   })
 
+  it('preserves ordinary links and local reference text next to previews', () => {
+    const link = '<br>\n[报告](https://example.invalid/)'
+    const reference = '[报告][r]\n\n[r]: ./report.pdf'
+    const source = `![x](pic)\n\n${link}\n\n${reference}\n\n![alt][i]\n\n[i]: ./pic.gif`
+    const { html, images } = renderPreviewMarkdown(source, false, source)
+    expect(html).toContain(renderMarkdown(link))
+    expect(html).toContain(renderMarkdown(reference))
+    expect(html).not.toContain('./pic.gif')
+    expect(images.map((image) => image.src)).toEqual(['pic', './pic.gif'])
+    const unsafe = '![x](pic)\n\n<br>\n<img src="![fake](skip)" onerror="alert(1)">'
+    const result = renderPreviewMarkdown(unsafe, false, unsafe)
+    expect(result.html).not.toContain('<img')
+    expect(result.images).toHaveLength(1)
+  })
+
   it('preview destinations', () => {
     for (const { name, markdown, sources } of vectors) {
       const { html, images } = renderPreviewMarkdown(markdown, false, markdown)

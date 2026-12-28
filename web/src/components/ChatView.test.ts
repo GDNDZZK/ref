@@ -8,7 +8,7 @@ import { chatSessionKey, paneVisibleKey } from '../composables/chatSessionContex
 import { createAppI18n } from '../i18n/index.ts'
 import type { Activity, ChatSession } from '../model/chatSession.ts'
 import type { Block } from '../model/blocks.ts'
-import { assistantMessage, chatSessionWith, snapshot, textPart } from '../model/testMessages.ts'
+import { assistantMessage, chatSessionWith, snapshot, textPart, userMessage } from '../model/testMessages.ts'
 import { RefError } from '../net/connection.ts'
 import ChatView from './ChatView.vue'
 
@@ -169,6 +169,114 @@ describe('ChatView scroll geometry', () => {
     vi.restoreAllMocks()
     vi.unstubAllGlobals()
     globalThis.ResizeObserver = originalResizeObserver
+  })
+
+  it('keeps an open attachment across preview resets and navigates to prose on demand', async () => {
+    vi.useRealTimers()
+    vi.stubGlobal('IntersectionObserver', MockResizeObserver)
+    const user = userMessage('u', 'attached')
+    user.parts.push({ type: 'image', name: null, mime: 'image/png', id: 'file', data: '', size: 3 })
+    const prose = assistantMessage('m', [textPart('![one](a) ![two](b)')], { time_end: 1 })
+    const attach = vi.fn().mockResolvedValue(snapshot([user, prose]))
+    const getImage = vi.fn().mockResolvedValue({ mime: 'image/gif', data: 'R0lGODlh' })
+    getImage.mockResolvedValueOnce({ mime: 'image/png', data: 'AAAA' })
+    const session = chatSessionWith({ getImage, attach })
+    await session.attach(true)
+    const wrapper = mount(ChatView, {
+      props: { session },
+      attachTo: document.body,
+      global: {
+        plugins: [createPinia(), createAppI18n(['en'])],
+        provide: { [chatSessionKey as symbol]: session },
+        stubs: { MetaRow: true },
+      },
+    })
+    const current = () => document.querySelector('.scrim img')?.getAttribute('src')
+    const step = async (key: string) => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key }))
+      await flushPromises()
+    }
+    try {
+      await flushPromises()
+      await wrapper.get('button.thumb').trigger('click')
+      await flushPromises()
+      expect(current()).toBe('data:image/png;base64,AAAA')
+      expect(getImage).toHaveBeenCalledOnce()
+      await step('ArrowRight')
+      expect(current()).toBe('data:image/gif;base64,R0lGODlh')
+      expect(getImage).toHaveBeenCalledTimes(2)
+      await step('ArrowLeft')
+      const scrim = document.querySelector('.scrim')
+      session.invalidateImagePreviews()
+      await flushPromises()
+      expect(document.querySelector('.scrim')).toBe(scrim)
+      expect(current()).toBe('data:image/png;base64,AAAA')
+      expect(getImage).toHaveBeenCalledTimes(2)
+      await step('ArrowRight')
+      expect(getImage).toHaveBeenCalledTimes(3)
+      session.invalidateImagePreviews()
+      await flushPromises()
+      expect(document.querySelector('.scrim img')).toBeNull()
+    } finally {
+      wrapper.unmount()
+      session.dispose()
+    }
+  })
+
+  it('releases covered thumbnails for a large lightbox selection without refetch loops', async () => {
+    vi.useRealTimers()
+    const enter: Array<() => void> = []
+    class Observer {
+      constructor(callback: (entries: { isIntersecting: boolean }[]) => void) {
+        enter.push(() => callback([{ isIntersecting: true }]))
+      }
+      observe() {}
+      disconnect() {}
+    }
+    vi.stubGlobal('IntersectionObserver', Observer)
+    const prose = assistantMessage('m', [textPart('![a](a) ![b](b) ![c](c)')], { time_end: 1 })
+    const attach = vi.fn().mockResolvedValue(snapshot([prose]))
+    const data = 'A'.repeat(23 * 1024 * 1024)
+    const getImage = vi.fn().mockResolvedValue({ mime: 'image/jpeg', data })
+    const session = chatSessionWith({ getImage, attach })
+    await session.attach(true)
+    // Keep the full cache pressure but don't pass 23 MiB attributes through the DOM emulator.
+    const read = session.previewUrl.bind(session)
+    const small = 'data:image/jpeg;base64,AAAA'
+    vi.spyOn(session, 'previewUrl').mockImplementation((id) => (read(id) ? small : undefined))
+    const wrapper = mount(ChatView, {
+      props: { session },
+      attachTo: document.body,
+      global: {
+        plugins: [createPinia(), createAppI18n(['en'])],
+        provide: { [chatSessionKey as symbol]: session },
+        stubs: { MetaRow: true },
+      },
+    })
+    try {
+      await flushPromises()
+      enter[0]!()
+      enter[1]!()
+      await flushPromises()
+      const thumbs = wrapper.element.querySelectorAll('button.preview-thumb')
+      expect(thumbs).toHaveLength(2)
+      ;(thumbs[1] as HTMLButtonElement).click()
+      await flushPromises()
+      getImage.mockRejectedValueOnce(new RefError('timeout', 'preview_timeout'))
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight' }))
+      await flushPromises()
+      document.querySelector<HTMLButtonElement>('.scrim .preview-error button')!.click()
+      await flushPromises()
+      expect(document.querySelector('.scrim img')?.getAttribute('src')).toBe(small)
+      expect(getImage).toHaveBeenCalledTimes(4)
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))
+      await flushPromises()
+      expect(wrapper.element.querySelectorAll('button.preview-thumb')).toHaveLength(2)
+      expect(getImage).toHaveBeenCalledTimes(5)
+    } finally {
+      wrapper.unmount()
+      session.dispose()
+    }
   })
 
   it('preview lightbox', async () => {
