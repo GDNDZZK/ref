@@ -169,7 +169,7 @@ describe('config reload & config_changed coordination', () => {
     const saving = connection.saveConfigFile('ref.json', '{}\n', '/proj')
     const saveReq = sent.find((r) => r['op'] === 'save_config_file')!
     expect(saveReq).not.toHaveProperty('expected_revision')
-    expect(saveReq).not.toHaveProperty('release_ids')
+    expect(saveReq).toHaveProperty('release_ids', [])
     handlers!.message(JSON.stringify({ kind: 'config_changed', warnings: ['concurrent external'] }))
     await vi.waitFor(() => expect(sent.some((r) => r['op'] === 'get_config')).toBe(true))
     expect(sent.some((r) => r['op'] === 'mcp_status')).toBe(true)
@@ -186,8 +186,9 @@ describe('config reload & config_changed coordination', () => {
     // 3. saveConfigFile('ref.json') on its own pushes info.warnings without sending get_config or mcp_status.
     sent.length = 0
     notices.notices.splice(0)
-    const quietSave = connection.saveConfigFile('ref.json', '{}\n', '/proj')
+    const quietSave = connection.saveConfigFile('ref.json', '{}\n', '/proj', 'r', [])
     const quietSaveReq = sent.find((r) => r['op'] === 'save_config_file')!
+    expect(quietSaveReq).toMatchObject({ expected_revision: 'r', release_ids: [] })
     respond(quietSaveReq['id'], { ...SAMPLE_FILES, warnings: ['file warning'] })
     expect(await quietSave).toEqual({ ...SAMPLE_FILES, warnings: ['file warning'] })
     expect(sent.filter((r) => r['op'] === 'get_config')).toHaveLength(0)

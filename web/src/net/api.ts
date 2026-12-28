@@ -120,7 +120,7 @@ export class RefApi {
       content,
       ...(cwd !== undefined ? { cwd } : {}),
       ...(expectedRevision !== undefined ? { expected_revision: expectedRevision } : {}),
-      ...(releaseIds?.length ? { release_ids: releaseIds } : {}),
+      release_ids: releaseIds ?? [],
     })
   }
 
