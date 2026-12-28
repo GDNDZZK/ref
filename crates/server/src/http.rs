@@ -95,13 +95,12 @@ fn apply_system_proxy(
     builder
 }
 
-/// Builds a `reqwest::Client` using an already-resolved desktop proxy snapshot.
-pub(crate) fn build_http_client_with_desktop_proxy(
+fn http_builder(
     target_url: &Url,
     proxy: &ProxyConfig,
     request_timeout: Option<Duration>,
     desktop_proxy: Option<&ref_sys::proxy::SystemProxy>,
-) -> Result<reqwest::Client> {
+) -> Result<reqwest::ClientBuilder> {
     let mut builder = reqwest::Client::builder()
         .connect_timeout(API_CONNECT_TIMEOUT)
         .user_agent(format!("ref/{}", ref_proto::APP_VERSION));
@@ -132,9 +131,44 @@ pub(crate) fn build_http_client_with_desktop_proxy(
             }
         }
     }
-    builder
+    Ok(builder)
+}
+
+/// Builds a `reqwest::Client` using an already-resolved desktop proxy snapshot.
+pub(crate) fn build_http_client_with_desktop_proxy(
+    target_url: &Url,
+    proxy: &ProxyConfig,
+    request_timeout: Option<Duration>,
+    desktop_proxy: Option<&ref_sys::proxy::SystemProxy>,
+) -> Result<reqwest::Client> {
+    http_builder(target_url, proxy, request_timeout, desktop_proxy)?
         .build()
         .map_err(|e| anyhow!("building HTTP client: {}", e.without_url()))
+}
+
+/// Subscription URLs and validators can contain secrets. Never forward them to
+/// another origin (including a downgrade), or use the source URL as Referer.
+pub(crate) fn subscription_client(url: &Url, proxy: &ProxyConfig) -> Result<reqwest::Client> {
+    let desktop = resolve_desktop_proxy(url, proxy);
+    let origin = url.origin();
+    let has_credentials = !url.username().is_empty() || url.password().is_some();
+    let policy = reqwest::redirect::Policy::custom(move |attempt| {
+        let next = attempt.url();
+        if attempt.previous().len() >= 10
+            || has_credentials
+            || next.origin() != origin
+            || !next.username().is_empty()
+            || next.password().is_some()
+        {
+            attempt.stop()
+        } else {
+            attempt.follow()
+        }
+    });
+    Ok(http_builder(url, proxy, Some(API_REQUEST_TIMEOUT), desktop.as_ref())?
+        .referer(false)
+        .redirect(policy)
+        .build()?)
 }
 
 /// Builds a `reqwest::Client` honoring top-level `ProxyConfig` (failing closed on `Invalid`).

@@ -174,9 +174,40 @@ pub async fn handle(hub: &Arc<Hub>, conn: &Arc<Conn>, req: Request) -> Reply {
             let cwd = resolve_req_cwd(hub, conn, cwd);
             crate::config_files::get_config_files(hub, file, cwd).await
         }
-        Request::SaveConfigFile { file, content, cwd } => {
+        Request::PreviewConfigReset {
+            file,
+            expected_revision,
+            content,
+            release_ids,
+            target,
+        } => {
+            crate::config_files::preview_config_reset(
+                hub,
+                file,
+                expected_revision,
+                content,
+                release_ids,
+                target,
+            )
+            .await
+        }
+        Request::SaveConfigFile {
+            file,
+            content,
+            cwd,
+            expected_revision,
+            release_ids,
+        } => {
             let cwd = resolve_req_cwd(hub, conn, cwd);
-            crate::config_files::save_config_file(hub, file, content, cwd).await
+            crate::config_files::save_config_file(
+                hub,
+                file,
+                content,
+                cwd,
+                expected_revision,
+                release_ids,
+            )
+            .await
         }
         Request::CreateConfigFile {
             label,
@@ -202,17 +233,29 @@ pub async fn handle(hub: &Arc<Hub>, conn: &Arc<Conn>, req: Request) -> Reply {
             let cwd = resolve_req_cwd(hub, conn, cwd);
             crate::config_files::select_config_file(hub, file, cwd).await
         }
-        Request::DeleteConfigFile { file, cwd } => {
+        Request::DeleteConfigFile {
+            file,
+            cwd,
+            expected_revision,
+        } => {
             let cwd = resolve_req_cwd(hub, conn, cwd);
-            crate::config_files::delete_config_file(hub, file, cwd).await
+            crate::config_files::delete_config_file(hub, file, cwd, expected_revision).await
         }
         Request::SetConfigSubscription {
             file,
             subscription,
             cwd,
+            expected_revision,
         } => {
             let cwd = resolve_req_cwd(hub, conn, cwd);
-            crate::config_files::set_config_subscription(hub, file, subscription, cwd).await
+            crate::config_files::set_config_subscription(
+                hub,
+                file,
+                subscription,
+                cwd,
+                expected_revision,
+            )
+            .await
         }
         Request::RefreshConfigSubscription { file, cwd } => {
             let cwd = resolve_req_cwd(hub, conn, cwd);

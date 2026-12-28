@@ -100,6 +100,44 @@ async fn observer_cannot_trigger_preview() {
 }
 
 #[tokio::test]
+async fn observer_cannot_preview_config_reset() {
+    let (running, url, dir) = start_server(-1).await;
+    let (mut old, _) = tokio_tungstenite::connect_async(url.as_str()).await.unwrap();
+    let mut hello = hello_req(&dir, Some(FULL_TOKEN), vec![]);
+    if let Request::Hello { version, .. } = &mut hello {
+        *version = 7;
+    }
+    send(&mut old, 1, hello).await;
+    let (ok, _, _, code) = response_coded(&mut old, 1, &mut vec![]).await;
+    assert!(!ok);
+    assert_eq!(code.as_deref(), Some(ref_proto::ERR_PROTOCOL_MISMATCH));
+
+    let (mut ws, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+    send(&mut ws, 1, hello_req(&dir, Some(OBSERVER_TOKEN), vec![])).await;
+    assert!(response_coded(&mut ws, 1, &mut vec![]).await.0);
+    for req in [
+        Request::GetConfigFiles {
+            file: None,
+            cwd: None,
+        },
+        Request::PreviewConfigReset {
+            file: "ref.json".into(),
+            expected_revision: "test".into(),
+            content: "{}".into(),
+            release_ids: vec![],
+            target: ref_proto::ResetTarget::All,
+        },
+    ] {
+        send(&mut ws, 2, req).await;
+        let (ok, _, _, code) = response_coded(&mut ws, 2, &mut vec![]).await;
+        assert!(!ok);
+        assert_eq!(code.as_deref(), Some(ERR_READ_ONLY));
+    }
+    running.hub.shutdown.cancel();
+    running.task.await.unwrap();
+}
+
+#[tokio::test]
 async fn auth_classifies_full_observer_invalid_and_prevents_escalation() {
     let (_r, url, work) = start_server(-1).await;
 

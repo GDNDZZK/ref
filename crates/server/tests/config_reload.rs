@@ -132,6 +132,7 @@ async fn config_profiles_crud_raw_jsonc_overrides_and_broadcast() {
     assert!(!initial.files[0].exists);
     assert_eq!(initial.raw_text, "{}\n");
     assert_eq!(initial.parsed, json!({}));
+    assert!(initial.subscription_edits.is_none());
     assert!(!initial.has_jsonc_override);
     assert_eq!(
         initial.project_overrides,
@@ -153,6 +154,8 @@ async fn config_profiles_crud_raw_jsonc_overrides_and_broadcast() {
             &hub,
             &conn,
             Request::SaveConfigFile {
+                expected_revision: None,
+                release_ids: vec![],
                 file: "ref.json".into(),
                 content: raw_with_comments.clone(),
                 cwd: None,
@@ -162,6 +165,7 @@ async fn config_profiles_crud_raw_jsonc_overrides_and_broadcast() {
     )
     .unwrap();
     assert!(saved.files[0].exists);
+    assert!(saved.subscription_edits.is_none());
     assert_eq!(saved.files[0].label.as_deref(), Some("Primary"));
     assert_eq!(saved.files[0].summary, "1 provider · p/m1");
     assert_eq!(saved.raw_text, raw_with_comments);
@@ -194,6 +198,8 @@ async fn config_profiles_crud_raw_jsonc_overrides_and_broadcast() {
             &hub,
             &conn,
             Request::SaveConfigFile {
+                expected_revision: None,
+                release_ids: vec![],
                 file: "ref.json".into(),
                 content: bad.into(),
                 cwd: None,
@@ -315,6 +321,8 @@ async fn config_profiles_crud_raw_jsonc_overrides_and_broadcast() {
             &hub,
             &conn,
             Request::SaveConfigFile {
+                expected_revision: None,
+                release_ids: vec![],
                 file: "secondary.json".into(),
                 content: format!(
                     "{}\n",
@@ -375,6 +383,7 @@ async fn config_profiles_crud_raw_jsonc_overrides_and_broadcast() {
             &hub,
             &conn,
             Request::DeleteConfigFile {
+                expected_revision: None,
                 file: "blank.json".into(),
                 cwd: None,
             },
@@ -492,6 +501,7 @@ async fn config_profiles_crud_raw_jsonc_overrides_and_broadcast() {
             &hub,
             &conn,
             Request::DeleteConfigFile {
+                expected_revision: None,
                 file: "secondary.json".into(),
                 cwd: None,
             },
@@ -518,6 +528,7 @@ async fn config_profiles_crud_raw_jsonc_overrides_and_broadcast() {
             &hub,
             &conn,
             Request::DeleteConfigFile {
+                expected_revision: None,
                 file: "ref.json".into(),
                 cwd: None,
             },
@@ -615,6 +626,8 @@ async fn mock_mode_isolates_config_profiles_and_hides_host_env() {
             &hub,
             &conn,
             Request::SaveConfigFile {
+                expected_revision: None,
+                release_ids: vec![],
                 file: "ref.json".into(),
                 content: format!("{}\n", serde_json::to_string_pretty(&doc).unwrap()),
                 cwd: None,
@@ -1196,6 +1209,7 @@ async fn config_files_resilience_corrupt_backups_symlink_dir_and_noop_delete() {
             &hub,
             &conn,
             Request::DeleteConfigFile {
+                expected_revision: None,
                 file: "ref.json".into(),
                 cwd: None,
             },
@@ -1270,6 +1284,7 @@ async fn config_files_resilience_corrupt_backups_symlink_dir_and_noop_delete() {
             &hub,
             &conn,
             Request::DeleteConfigFile {
+                expected_revision: None,
                 file: "ref.json".into(),
                 cwd: None,
             },
@@ -1311,10 +1326,12 @@ async fn config_files_resilience_corrupt_backups_symlink_dir_and_noop_delete() {
                 cwd: None,
             },
             Request::DeleteConfigFile {
+                expected_revision: None,
                 file: "ref.json.1.bak".into(),
                 cwd: None,
             },
             Request::DeleteConfigFile {
+                expected_revision: None,
                 file: "ref.json".into(),
                 cwd: None,
             },

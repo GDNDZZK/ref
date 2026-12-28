@@ -2,13 +2,18 @@
 
 use crate::api::ApiError;
 use crate::hub::Hub;
+use crate::subscription_patch::{self as patch, PatchError};
+use crate::subscription_store::{self as store, CommitPlan, Snapshot, StoreGuard};
 use crate::subscriptions::{
-    self, FetchOutcome, SUBSCRIPTIONS_STATE_FILE, SubscriptionState, load_states, save_states,
+    self, FetchOutcome, SUBSCRIPTIONS_STATE_FILE, SubscriptionState, load_states,
     spec_matches_key, validate_interval_minutes, validate_subscription_url,
 };
 use ref_config::{PROFILES_FILE, ProfileManifest, SubscriptionSpec, resolve_profile_path};
 use ref_proto::{
-    ConfigFileEntry, ConfigFilesInfo, ConfigSubscription, ConfigSubscriptionInput, ERR_NOT_FOUND,
+    ConfigFileEntry, ConfigFilesInfo, ConfigSubscription, ConfigSubscriptionInput,
+    ERR_CONFIG_COMMIT_UNKNOWN, ERR_CONFIG_CONFLICT, ERR_CONFIG_STALE, ERR_CONFIG_TRUST_REQUIRED,
+    ERR_CONFIG_UNAVAILABLE, ERR_INVALID_RESET, ERR_NOT_FOUND, EditStatus, ResetTarget,
+    SubscriptionEdits,
 };
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -34,6 +39,8 @@ const MAX_GENERATED_PROFILE_ATTEMPTS: u32 = 10_000;
 const RESERVED_FILES: &[&str] = &[
     PROFILES_FILE,
     SUBSCRIPTIONS_STATE_FILE,
+    "subscriptions.lock",
+    "subscriptions.txn",
     UPDATE_CHECK_FILE,
     "opencode.json",
     "opencode.jsonc",
@@ -232,7 +239,9 @@ fn normalize_slashes(raw: &str) -> String {
 }
 
 fn is_reserved_name(file_name: &str) -> bool {
-    file_name.to_ascii_lowercase().ends_with(TMP_SUFFIX)
+    let lower = file_name.to_ascii_lowercase();
+    lower.ends_with(TMP_SUFFIX)
+        || lower.starts_with(".ref-subscriptions.")
         || RESERVED_FILES
             .iter()
             .any(|reserved| file_name.eq_ignore_ascii_case(reserved))
@@ -283,6 +292,9 @@ pub(crate) fn resolve_profile(
     raw: &str,
 ) -> Result<ResolvedProfile, ApiError> {
     let trimmed = raw.trim();
+    if trimmed.contains("://") {
+        return Err("Expected a profile path, not a URL.".into());
+    }
     let invalid = || ApiError::from(format!("Invalid config profile path: {raw:?}"));
     if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
         return Err(invalid());
@@ -303,13 +315,13 @@ pub(crate) fn resolve_profile(
     let parts: Vec<&str> = rest.split('/').collect();
     if parts
         .iter()
-        .any(|p| p.is_empty() || *p == "." || *p == "..")
+        .any(|p| p.is_empty() || *p == "." || *p == ".." || p.contains(':'))
     {
         return Err(invalid());
     }
     let file_name = *parts.last().ok_or_else(invalid)?;
-    if is_reserved_name(file_name) {
-        return Err(format!("Reserved config file cannot be used as a profile: {raw:?}").into());
+    if parts.iter().any(|name| is_reserved_name(name)) {
+        return Err("Reserved config file cannot be used as a profile.".into());
     }
     if !is_json_or_jsonc(file_name) && !is_legacy_bak(file_name) {
         return Err(invalid());
@@ -345,7 +357,9 @@ fn resolve_external_profile(
         )
         .into());
     }
-    if slashed.split('/').any(|p| p == "..") {
+    if slashed.split('/').enumerate().any(|(i, p)| {
+        p == ".." || (p.contains(':') && !(i == 0 && p.len() == 2 && has_windows_drive_prefix(p)))
+    }) {
         return Err(invalid());
     }
     let path = resolve_profile_path(config_dir, home, &slashed);
@@ -356,21 +370,19 @@ fn resolve_external_profile(
         .file_name()
         .and_then(|n| n.to_str())
         .ok_or_else(invalid)?;
-    if file_name.ends_with(TMP_SUFFIX) {
-        return Err(format!("Reserved temp file cannot be used as a profile: {trimmed:?}").into());
+    if (is_reserved_name(file_name) && path.starts_with(config_dir))
+        || file_name.eq_ignore_ascii_case(SUBSCRIPTIONS_STATE_FILE)
+        || file_name.eq_ignore_ascii_case(PROFILES_FILE)
+        || file_name.eq_ignore_ascii_case(UPDATE_CHECK_FILE)
+        || file_name.to_ascii_lowercase().starts_with(".ref-subscriptions.")
+    {
+        return Err("Reserved file cannot be used as a profile.".into());
     }
     if !has_external_extension(file_name) {
         return Err(format!(
             "External config profile must end with .json, .jsonc, or .bak: {trimmed:?}"
         )
         .into());
-    }
-    for reserved in RESERVED_FILES {
-        if path == config_dir.join(reserved) {
-            return Err(
-                format!("Reserved config file cannot be used as a profile: {trimmed:?}").into(),
-            );
-        }
     }
     let display_file = if is_tilde {
         collapse_slashes(&slashed)
@@ -478,17 +490,27 @@ pub(crate) fn load_manifest(config_dir: &Path) -> Result<ProfileManifest, ApiErr
         return Ok(ProfileManifest::default());
     }
     let manifest_path = config_dir.join(PROFILES_FILE);
-    if regular_metadata_opt(&manifest_path, PROFILES_FILE)?.is_none() {
+    let Some(meta) = regular_metadata_opt(&manifest_path, PROFILES_FILE)? else {
         return Ok(ProfileManifest::default());
+    };
+    if meta.len() > 1024 * 1024 {
+        return Err(PatchError::Unavailable.into());
     }
     ref_config::load_profiles_manifest(config_dir)
         .map(|opt| opt.unwrap_or_default())
-        .map_err(|e| ApiError::from(format!("Invalid {PROFILES_FILE}: {e}")))
+        .map_err(|_| ApiError::from("Invalid profiles manifest."))
 }
 
-fn save_manifest(config_dir: &Path, manifest: &ProfileManifest) -> Result<(), ApiError> {
+fn save_manifest(
+    guard: &StoreGuard,
+    config_dir: &Path,
+    manifest: &ProfileManifest,
+) -> Result<(), ApiError> {
+    if !manifest.subscriptions.is_empty() {
+        return store::write_manifest(guard, manifest);
+    }
     let manifest_path = config_dir.join(PROFILES_FILE);
-    if manifest.active.is_none() && manifest.files.is_empty() && manifest.subscriptions.is_empty() {
+    if manifest.active.is_none() && manifest.files.is_empty() {
         match std::fs::symlink_metadata(&manifest_path) {
             Ok(meta) if !meta.file_type().is_symlink() && meta.file_type().is_file() => {
                 std::fs::remove_file(&manifest_path)
@@ -782,7 +804,7 @@ fn build_subscription_view(
         update_on_startup: spec.update_on_startup.unwrap_or(spec.auto_update),
         last_checked_at: state.and_then(|s| s.last_checked_at),
         last_updated_at: state.and_then(|s| s.last_updated_at),
-        last_error: state.and_then(|s| s.last_error.clone()),
+        last_error: state.and_then(SubscriptionState::safe_error),
     }
 }
 
@@ -865,6 +887,14 @@ fn collect_manifest_profiles(
         map.insert(prof.state_key.clone(), prof);
     };
 
+    // Prefer the bound spelling over an auto-discovered alias. The snapshot
+    // still verifies the actual target independently on every operation.
+    for spec in &manifest.subscriptions {
+        match resolve_profile(config_dir, home, &spec.file) {
+            Ok(res) => insert_profile(res),
+            Err(_) => warnings.push("Invalid subscription entry in profiles.json.".into()),
+        }
+    }
     insert_profile(active.clone());
     for item in discover_root_profiles(config_dir)? {
         insert_profile(item);
@@ -873,22 +903,11 @@ fn collect_manifest_profiles(
         match resolve_profile(config_dir, home, raw) {
             Ok(res) => insert_profile(res),
             Err(err) => {
-                let msg = format!("Invalid profile entry {raw:?} in {PROFILES_FILE}: {err}");
-                tracing::warn!("{msg}");
-                warnings.push(msg);
-            }
-        }
-    }
-    for spec in &manifest.subscriptions {
-        match resolve_profile(config_dir, home, &spec.file) {
-            Ok(res) => insert_profile(res),
-            Err(err) => {
-                let msg = format!(
-                    "Invalid subscription entry {:?} in {PROFILES_FILE}: {err}",
-                    spec.file
-                );
-                tracing::warn!("{msg}");
-                warnings.push(msg);
+                if raw.contains("://") {
+                    warnings.push("Invalid profile path in profiles.json.".into());
+                } else {
+                    warnings.push(format!("Invalid profile entry {raw:?} in {PROFILES_FILE}: {err}"));
+                }
             }
         }
     }
@@ -996,24 +1015,6 @@ fn slugify_profile_name(raw: &str) -> Option<String> {
     (!slug.is_empty()).then_some(slug)
 }
 
-fn url_stem_hint(url: &str) -> Option<String> {
-    let parsed = reqwest::Url::parse(url).ok()?;
-    let seg = parsed.path_segments()?.next_back()?;
-    let trimmed = seg.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    let stem = if lower.ends_with(".jsonc") {
-        &trimmed[..trimmed.len() - 6]
-    } else if lower.ends_with(".json") {
-        &trimmed[..trimmed.len() - 5]
-    } else {
-        trimmed
-    };
-    slugify_profile_name(stem)
-}
-
 fn generate_unique_profile(
     config_dir: &Path,
     home: Option<&Path>,
@@ -1069,179 +1070,277 @@ async fn load_proxy_for_cwd(
 ) -> Result<ref_config::ProxyConfig, ApiError> {
     let hub_clone = hub.clone();
     let cwd_owned = cwd.to_string();
-    tokio::task::spawn_blocking(move || hub_clone.load_config(Path::new(&cwd_owned)).proxy)
-        .await
-        .map_err(|e| ApiError::from(format!("loading proxy config failed: {e}")))
-}
-
-async fn build_info(
-    hub: &Arc<Hub>,
-    config_dir: PathBuf,
-    selected_raw: Option<String>,
-    cwd: String,
-) -> Result<Value, ApiError> {
-    let hub_clone = hub.clone();
-    let info = tokio::task::spawn_blocking(move || -> Result<ConfigFilesInfo, ApiError> {
-        let is_mock = hub_clone.opts.sandbox_cwd.is_some();
-        let home = if is_mock {
-            None
-        } else {
-            hub_clone.opts.home.as_deref()
-        };
-        let manifest = load_manifest(&config_dir)?;
-        let states = load_states(&config_dir).map_err(ApiError::from)?;
-        let CollectedProfiles {
-            active,
-            discovered,
-            warnings: mut extra_warnings,
-        } = collect_manifest_profiles(&config_dir, home, &manifest)?;
-
-        let selected = match selected_raw
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            Some(raw) => resolve_profile(&config_dir, home, raw)?,
-            None => active.clone(),
-        };
-
-        let selected_dedup_key = normalized_dedup_key(&config_dir, &selected.path);
-        let is_selected_registered = discovered.contains_key(&selected.state_key)
-            || discovered
-                .values()
-                .any(|p| normalized_dedup_key(&config_dir, &p.path) == selected_dedup_key);
-        if !is_selected_registered {
-            if !selected.is_external {
-                verify_regular_parents(&config_dir, &selected.path)?;
-            }
-            regular_metadata_req(&selected.path, &selected.display_file)?;
-        }
-
-        let mut subs_by_key: BTreeMap<String, ConfigSubscription> = BTreeMap::new();
-        for spec in &manifest.subscriptions {
-            if let Ok(r) = resolve_profile(&config_dir, home, &spec.file) {
-                subs_by_key.insert(
-                    r.state_key.clone(),
-                    build_subscription_view(spec, states.get(&r.state_key)),
-                );
-            }
-        }
-
-        let mut files = Vec::with_capacity(discovered.len());
-        let mut selected_decoded: Option<DecodedProfile> = None;
-
-        for (key, prof) in &discovered {
-            let is_selected = key == &selected.state_key
-                || normalized_dedup_key(&config_dir, &prof.path) == selected_dedup_key;
-            if !prof.is_external
-                && let Err(err) = verify_regular_parents(&config_dir, &prof.path)
-            {
-                if is_selected {
-                    return Err(err);
-                }
-                extra_warnings.push(err.message);
-                continue;
-            }
-            let meta = match regular_metadata_opt(&prof.path, &prof.display_file) {
-                Ok(meta) => meta,
-                Err(err) => {
-                    if is_selected {
-                        return Err(err);
-                    }
-                    extra_warnings.push(err.message);
-                    continue;
-                }
-            };
-            let decoded = match &meta {
-                Some(_) => match std::fs::read(&prof.path) {
-                    Ok(bytes) => decode_profile_bytes(&bytes),
-                    Err(e) => {
-                        let err = ApiError::from(format!("Cannot read {}: {e}", prof.display_file));
-                        if is_selected {
-                            return Err(err);
-                        }
-                        extra_warnings.push(err.message);
-                        continue;
-                    }
-                },
-                None => DecodedProfile::empty(),
-            };
-            let sub_view = subs_by_key.get(key).cloned();
-            let is_active = key == &active.state_key;
-            files.push(build_entry(
-                prof,
-                is_active,
-                meta.as_ref(),
-                &decoded,
-                sub_view,
-            ));
-            if is_selected {
-                selected_decoded = Some(decoded);
-            }
-        }
-
-        if selected_decoded.is_none() {
-            let meta = regular_metadata_req(&selected.path, &selected.display_file)?;
-            let bytes = std::fs::read(&selected.path).map_err(|e| {
-                ApiError::from(format!("Cannot read {}: {e}", selected.display_file))
-            })?;
-            let decoded = decode_profile_bytes(&bytes);
-            files.push(build_entry(
-                &selected,
-                false,
-                Some(&meta),
-                &decoded,
-                subs_by_key.get(&selected.state_key).cloned(),
-            ));
-            selected_decoded = Some(decoded);
-        }
-
-        files.sort_by(|a, b| {
-            (!a.active, a.file != ACTIVE_FILE, a.file.as_str()).cmp(&(
-                !b.active,
-                b.file != ACTIVE_FILE,
-                b.file.as_str(),
-            ))
-        });
-
-        let selected_content = selected_decoded.expect("selected_decoded populated");
-        let env_status = build_env_status(&selected_content.parsed, is_mock);
-        let has_jsonc_override = manifest.active.is_none()
-            && regular_metadata_opt(&config_dir.join(JSONC_OVERRIDE_FILE), JSONC_OVERRIDE_FILE)?
-                .is_some();
-        let env_override = env_config_override(is_mock);
-        let globals = global_dirs_for_overrides(&config_dir, home, is_mock);
-        let project_overrides = ref_config::project_config_files(
-            home,
-            &globals,
-            hub_clone.opts.sandbox_cwd.as_deref(),
-            Path::new(&cwd),
-        )
-        .into_iter()
-        .map(|p| p.to_string_lossy().into_owned())
-        .collect();
-
-        let merged = hub_clone.load_config(Path::new(&cwd));
-        let mut warnings = merged.warnings;
-        warnings.extend(extra_warnings);
-        Ok(ConfigFilesInfo {
-            config_dir: config_dir.to_string_lossy().into_owned(),
-            files,
-            selected_file: selected.display_file,
-            raw_text: selected_content.raw_text,
-            parsed: selected_content.parsed,
-            parse_error: selected_content.parse_error,
-            env_status,
-            has_jsonc_override,
-            env_config_override: env_override,
-            project_overrides,
-            warnings,
-        })
+    tokio::task::spawn_blocking(move || {
+        hub_clone.try_load_config(Path::new(&cwd_owned)).map(|cfg| cfg.proxy)
     })
     .await
-    .map_err(|e| ApiError::from(format!("reading config files failed: {e}")))??;
+    .map_err(|_| ApiError::from("Loading proxy configuration failed."))?
+}
 
-    Ok(serde_json::to_value(info).expect("ConfigFilesInfo serializes"))
+impl From<PatchError> for ApiError {
+    fn from(error: PatchError) -> Self {
+        match error {
+            PatchError::Invalid => "Invalid subscription JSONC object.".into(),
+            PatchError::Limit => "Subscription edit limit exceeded.".into(),
+            PatchError::Stale => {
+                Self::coded(ERR_CONFIG_STALE, "Configuration changed. Read it again.")
+            }
+            PatchError::Unavailable => Self::coded(
+                ERR_CONFIG_UNAVAILABLE,
+                "Subscription state unavailable. Review the file before continuing.",
+            ),
+            PatchError::InvalidReset => Self::coded(ERR_INVALID_RESET, "Invalid reset target."),
+            PatchError::Conflict(_) => Self::coded(
+                ERR_CONFIG_CONFLICT,
+                "Subscription changes conflict with local edits.",
+            ),
+            PatchError::TrustRequired => Self::coded(
+                ERR_CONFIG_TRUST_REQUIRED,
+                "Subscription destination requires review.",
+            ),
+        }
+    }
+}
+
+fn unknown() -> ApiError {
+    ApiError::coded(
+        ERR_CONFIG_COMMIT_UNKNOWN,
+        "Configuration write outcome unknown. Read it again before retrying.",
+    )
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Access {
+    Read,
+    Write,
+    Preview,
+}
+
+/// The inter-process guard lives in the blocking job, not the waiting future.
+/// Even cancellation cannot let another cooperating writer see half a commit.
+pub(crate) async fn with_store<T: Send + 'static>(
+    hub: &Arc<Hub>,
+    access: Access,
+    op: impl FnOnce(&Arc<Hub>, &Path, &StoreGuard) -> Result<T, ApiError> + Send + 'static,
+) -> Result<T, ApiError> {
+    let dir = require_config_dir(hub)?;
+    let _lock = hub.config_files_lock.lock().await;
+    let hub = hub.clone();
+    tokio::task::spawn_blocking(move || {
+        verify_regular_config_dir(&dir)?;
+        let guard = match access {
+            Access::Read => store::lock_read(&dir)?,
+            Access::Write => store::lock(&dir, true)?,
+            Access::Preview => store::lock(&dir, false)?,
+        };
+        if !matches!(access, Access::Preview) {
+            store::recover(&guard, effective_home(&hub))?;
+        }
+        let result = op(&hub, &dir, &guard)?;
+        if matches!(access, Access::Read) {
+            guard.finish_read()?;
+        }
+        Ok(result)
+    })
+    .await
+    .map_err(|_| match access {
+        Access::Write => unknown(),
+        _ => ApiError::from(PatchError::Unavailable),
+    })?
+}
+
+fn verify_revision(snap: &Snapshot, expected: Option<&str>) -> Result<(), ApiError> {
+    let actual = snap.spec.as_ref().map(|_| snap.revision.as_str());
+    if actual != expected || actual == Some("") {
+        return Err(PatchError::Stale.into());
+    }
+    Ok(())
+}
+
+pub(crate) fn require_editable(snap: &Snapshot) -> Result<(), ApiError> {
+    match snap.status {
+        Some(EditStatus::Ready | EditStatus::Conflict | EditStatus::TrustRequired)
+            if snap.spec.is_some() && snap.record().is_some() => Ok(()),
+        _ => Err(PatchError::Unavailable.into()),
+    }
+}
+
+fn subscription_edits(snap: &Snapshot) -> Result<Option<SubscriptionEdits>, ApiError> {
+    if snap.spec.is_none() {
+        return Ok(None);
+    }
+    let status = snap.status.ok_or(PatchError::Unavailable)?;
+    let changes = if require_editable(snap).is_ok() {
+        let record = snap.record().ok_or(PatchError::Unavailable)?;
+        let latest = record.candidate.as_ref().map_or(&record.base, |c| &c.raw);
+        patch::changes(&patch::parse(latest)?, &record.patch, &record.blocked)
+    } else {
+        Vec::new()
+    };
+    Ok(Some(SubscriptionEdits {
+        revision: snap.revision.clone(),
+        status,
+        changes,
+    }))
+}
+
+/// Use the same ceiling as a local store snapshot while listing unselected files.
+fn read_listed_profile(path: &Path) -> Result<Vec<u8>, ApiError> {
+    use std::io::Read;
+    const LIMIT: usize = 8 * 1024 * 1024;
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|file| file.take(LIMIT as u64 + 1).read_to_end(&mut bytes))
+        .map_err(|_| PatchError::Unavailable)?;
+    if bytes.len() > LIMIT {
+        return Err(PatchError::Limit.into());
+    }
+    Ok(bytes)
+}
+
+/// The caller holds the same guard for both mutation and response construction.
+fn build_info(
+    hub: &Arc<Hub>,
+    config_dir: &Path,
+    guard: &StoreGuard,
+    selected_raw: Option<&str>,
+    cwd: &str,
+) -> Result<Value, ApiError> {
+    let is_mock = hub.opts.sandbox_cwd.is_some();
+    let home = effective_home(hub);
+    let manifest = load_manifest(config_dir)?;
+    let CollectedProfiles {
+        active,
+        discovered,
+        warnings: mut extra_warnings,
+    } = collect_manifest_profiles(config_dir, home, &manifest)?;
+
+    let raw = selected_raw.map(str::trim).filter(|s| !s.is_empty());
+    let snap = store::snapshot(guard, home, raw.unwrap_or(&active.display_file))?;
+    if snap.manifest != manifest {
+        return Err(PatchError::Stale.into());
+    }
+    let selected = &snap.target;
+    let subscription_edits = subscription_edits(&snap)?;
+    let states = match load_states(config_dir) {
+        Ok(states) => states,
+        Err(_) => {
+            extra_warnings.push("Subscription state unavailable.".into());
+            BTreeMap::new()
+        }
+    };
+    let selected_dedup_key = normalized_dedup_key(config_dir, &selected.path);
+    if !discovered.contains_key(&selected.state_key) && snap.effective.is_none() {
+        return Err(ApiError::coded(ERR_NOT_FOUND, "Config profile not found."));
+    }
+    let selected_decoded = snap.effective.as_deref().map_or_else(
+        DecodedProfile::empty,
+        decode_profile_bytes,
+    );
+    let mut subs_by_key: BTreeMap<String, ConfigSubscription> = BTreeMap::new();
+    for spec in &manifest.subscriptions {
+        if let Ok(r) = resolve_profile(config_dir, home, &spec.file) {
+            subs_by_key.insert(
+                r.state_key.clone(),
+                build_subscription_view(spec, states.get(&r.state_key)),
+            );
+        }
+    }
+
+    let mut files = Vec::with_capacity(discovered.len());
+    for (key, prof) in &discovered {
+        let is_selected = key == &selected.state_key
+            || normalized_dedup_key(config_dir, &prof.path) == selected_dedup_key;
+        if is_selected {
+            continue;
+        }
+        let read = || -> Result<ConfigFileEntry, ApiError> {
+            store::check_path(&prof.path).map_err(|_| {
+                ApiError::from(format!("Unsafe config profile: {}", prof.display_file))
+            })?;
+            let meta = regular_metadata_opt(&prof.path, &prof.display_file)?;
+            let decoded = if meta.is_some() {
+                let bytes = read_listed_profile(&prof.path)?;
+                decode_profile_bytes(&bytes)
+            } else {
+                DecodedProfile::empty()
+            };
+            Ok(build_entry(
+                prof,
+                key == &active.state_key,
+                meta.as_ref(),
+                &decoded,
+                subs_by_key.get(key).cloned(),
+            ))
+        };
+        match read() {
+            Ok(entry) => files.push(entry),
+            Err(err) => extra_warnings.push(err.message),
+        }
+    }
+    let meta = regular_metadata_opt(&selected.path, &selected.display_file)?;
+    let selected_active = active.state_key == selected.state_key
+        || normalized_dedup_key(config_dir, &active.path) == selected_dedup_key;
+    files.push(build_entry(
+        selected,
+        selected_active,
+        meta.as_ref(),
+        &selected_decoded,
+        snap.spec.as_ref().map(|spec| build_subscription_view(spec, snap.state.as_ref())),
+    ));
+    files.sort_by(|a, b| {
+        (!a.active, a.file != ACTIVE_FILE, a.file.as_str()).cmp(&(
+            !b.active,
+            b.file != ACTIVE_FILE,
+            b.file.as_str(),
+        ))
+    });
+
+    let selected_content = selected_decoded;
+    let env_status = build_env_status(&selected_content.parsed, is_mock);
+    let has_jsonc_override = manifest.active.is_none()
+        && regular_metadata_opt(&config_dir.join(JSONC_OVERRIDE_FILE), JSONC_OVERRIDE_FILE)?
+            .is_some();
+    let env_override = env_config_override(is_mock);
+    let globals = global_dirs_for_overrides(config_dir, home, is_mock);
+    let project_overrides = ref_config::project_config_files(
+        home,
+        &globals,
+        hub.opts.sandbox_cwd.as_deref(),
+        Path::new(cwd),
+    )
+    .into_iter()
+    .map(|p| p.to_string_lossy().into_owned())
+    .collect();
+
+    let merged = hub.load_config_locked(Path::new(cwd));
+    let mut warnings = merged.warnings;
+    warnings.extend(extra_warnings);
+    let info = ConfigFilesInfo {
+        config_dir: config_dir.to_string_lossy().into_owned(),
+        files,
+        selected_file: selected.display_file.clone(),
+        raw_text: selected_content.raw_text,
+        parsed: selected_content.parsed,
+        parse_error: selected_content.parse_error,
+        env_status,
+        has_jsonc_override,
+        env_config_override: env_override,
+        project_overrides,
+        warnings,
+        subscription_edits,
+    };
+    serde_json::to_value(info).map_err(|_| PatchError::Unavailable.into())
+}
+
+fn after_write(
+    hub: &Arc<Hub>,
+    dir: &Path,
+    guard: &StoreGuard,
+    selected: Option<&str>,
+    cwd: &str,
+) -> Result<Value, ApiError> {
+    build_info(hub, dir, guard, selected, cwd).map_err(|_| unknown())
 }
 
 pub(crate) async fn get_config_files(
@@ -1249,9 +1348,52 @@ pub(crate) async fn get_config_files(
     file: Option<String>,
     cwd: String,
 ) -> Result<Value, ApiError> {
-    let config_dir = require_config_dir(hub)?;
-    let _guard = hub.config_files_lock.lock().await;
-    build_info(hub, config_dir, file, cwd).await
+    with_store(hub, Access::Read, move |hub, dir, guard| {
+        build_info(hub, dir, guard, file.as_deref(), &cwd)
+    })
+    .await
+}
+
+pub(crate) async fn preview_config_reset(
+    hub: &Arc<Hub>,
+    file: String,
+    expected_revision: String,
+    content: String,
+    release_ids: Vec<String>,
+    target: ResetTarget,
+) -> Result<Value, ApiError> {
+    with_store(hub, Access::Preview, move |hub, _, guard| {
+        let snap = store::snapshot(guard, effective_home(hub), &file)?;
+        verify_revision(&snap, Some(&expected_revision))?;
+        require_editable(&snap)?;
+        let draft = patch::parse(&content)?;
+        let preview = patch::preview(&snap, &draft, &release_ids, &target)?;
+        serde_json::to_value(preview).map_err(|_| PatchError::Unavailable.into())
+    })
+    .await
+}
+
+fn write_local(
+    guard: &StoreGuard,
+    dir: &Path,
+    home: Option<&Path>,
+    snap: &Snapshot,
+    content: String,
+) -> Result<(), ApiError> {
+    if snap.spec.is_some() {
+        return Err(PatchError::Stale.into());
+    }
+    let mut manifest = snap.manifest.clone();
+    ensure_registered_if_needed(dir, home, &mut manifest, &snap.target);
+    store::commit(
+        guard,
+        snap,
+        CommitPlan {
+            manifest,
+            state: snap.state.clone(),
+            effective: Some(content.into_bytes()),
+        },
+    )
 }
 
 pub(crate) async fn save_config_file(
@@ -1259,74 +1401,52 @@ pub(crate) async fn save_config_file(
     file: String,
     content: String,
     cwd: String,
+    expected_revision: Option<String>,
+    release_ids: Vec<String>,
 ) -> Result<Value, ApiError> {
-    let config_dir = require_config_dir(hub)?;
-    let home = effective_home(hub).map(Path::to_path_buf);
-    let resolved = resolve_profile(&config_dir, home.as_deref(), &file)?;
-    require_object(&content)?;
-
-    let _guard = hub.config_files_lock.lock().await;
-    let dir_for_write = config_dir.clone();
-    let res_clone = resolved.clone();
-    let bytes = content.into_bytes();
-    tokio::task::spawn_blocking(move || -> Result<(), ApiError> {
-        let mut manifest = load_manifest(&dir_for_write)?;
-        if !res_clone.is_external {
-            verify_regular_parents(&dir_for_write, &res_clone.path)?;
-        }
-        reject_non_regular_target(&res_clone.path).map_err(ApiError::from)?;
-
-        let unsubscribed = remove_from_subscriptions(
-            &dir_for_write,
-            home.as_deref(),
-            &mut manifest,
-            &res_clone.state_key,
-        );
-        if unsubscribed {
-            ensure_registered_if_needed(
-                &dir_for_write,
-                home.as_deref(),
-                &mut manifest,
-                &res_clone,
-            );
-            save_manifest(&dir_for_write, &manifest)?;
-        }
-
-        write_cow_json(&res_clone.path, &bytes).map_err(ApiError::from)?;
-
-        if unsubscribed {
-            match load_states(&dir_for_write) {
-                Ok(mut states) => {
-                    if states.remove(&res_clone.state_key).is_some()
-                        && let Err(err) = save_states(&dir_for_write, &states)
-                    {
-                        tracing::warn!(
-                            "failed to save {SUBSCRIPTIONS_STATE_FILE} after unsubscribing {}: {err}",
-                            res_clone.display_file
-                        );
-                    }
-                }
-                Err(err) => {
-                    tracing::warn!(
-                        "failed to load {SUBSCRIPTIONS_STATE_FILE} after unsubscribing {}: {err}",
-                        res_clone.display_file
-                    );
-                }
+    with_store(hub, Access::Write, move |hub, dir, guard| {
+        let home = effective_home(hub);
+        let snap = store::snapshot(guard, home, &file)?;
+        verify_revision(&snap, expected_revision.as_deref())?;
+        if snap.spec.is_none() {
+            if !release_ids.is_empty() {
+                return Err(PatchError::Stale.into());
             }
-        } else if ensure_registered_if_needed(
-            &dir_for_write,
-            home.as_deref(),
-            &mut manifest,
-            &res_clone,
-        ) {
-            save_manifest(&dir_for_write, &manifest)?;
+            require_object(&content)?;
+            write_local(guard, dir, home, &snap, content)?;
+        } else {
+            require_editable(&snap)?;
+            let draft = patch::parse(&content)?;
+            let (ops, effective) = patch::propose(&snap, &draft, &release_ids)?;
+            let prior = snap.record().ok_or(PatchError::Unavailable)?;
+            if prior.patch == ops && prior.candidate.is_none() && release_ids.is_empty() {
+                let mut info = build_info(hub, dir, guard, Some(&snap.file), &cwd)?;
+                if let Some(warnings) = info["warnings"].as_array_mut() {
+                    warnings.push(json!("Only structural subscription edits are saved."));
+                }
+                return Ok(info);
+            }
+            let mut state = snap.state.clone().ok_or(PatchError::Unavailable)?;
+            if let Some(candidate) = prior.candidate.clone() {
+                state.accept(candidate)?;
+            }
+            let record = state.record.as_mut().ok_or(PatchError::Unavailable)?;
+            record.patch = ops;
+            record.effective_sha256 = store::sha256(effective.raw.as_bytes());
+            record.renew();
+            store::commit(
+                guard,
+                &snap,
+                CommitPlan {
+                    manifest: snap.manifest.clone(),
+                    state: Some(state),
+                    effective: Some(effective.raw.into_bytes()),
+                },
+            )?;
         }
-        Ok(())
+        after_write(hub, dir, guard, Some(&snap.file), &cwd)
     })
     .await
-    .map_err(|e| ApiError::from(format!("saving config failed: {e}")))??;
-
-    build_info(hub, config_dir, Some(resolved.display_file), cwd).await
 }
 
 pub(crate) async fn create_config_file(
@@ -1343,53 +1463,33 @@ pub(crate) async fn create_config_file(
         return create_subscribed_config_file(hub, config_dir, label, file, sub_in, cwd).await;
     }
 
-    let home = effective_home(hub).map(Path::to_path_buf);
-    let _guard = hub.config_files_lock.lock().await;
-    let dir_for_write = config_dir.clone();
-
-    let selected = tokio::task::spawn_blocking(move || -> Result<String, ApiError> {
-        let mut manifest = load_manifest(&dir_for_write)?;
-        let active = active_profile(&dir_for_write, home.as_deref(), &manifest)?;
-        let explicit_file = file
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
+    with_store(hub, Access::Write, move |hub, dir, guard| {
+        let home = effective_home(hub);
+        let manifest = load_manifest(dir)?;
         let label_trimmed = normalize_opt_name(label.as_deref());
-
-        let target = if let Some(raw_file) = explicit_file {
-            let res = resolve_profile(&dir_for_write, home.as_deref(), &raw_file)?;
-            if !res.is_external {
-                verify_regular_parents(&dir_for_write, &res.path)?;
-            }
-            if regular_metadata_opt(&res.path, &res.display_file)?.is_some() {
-                return Err(format!("Config profile already exists: {}", res.display_file).into());
-            }
-            res
+        let target = if let Some(raw) = file.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            resolve_profile(dir, home, raw)?
         } else if manifest.active.is_none()
             && label_trimmed.is_none()
-            && regular_metadata_opt(&dir_for_write.join(ACTIVE_FILE), ACTIVE_FILE)?.is_none()
+            && regular_metadata_opt(&dir.join(ACTIVE_FILE), ACTIVE_FILE)?.is_none()
         {
-            resolve_profile(&dir_for_write, home.as_deref(), ACTIVE_FILE)?
+            resolve_profile(dir, home, ACTIVE_FILE)?
         } else {
             let stem = label_trimmed.as_deref().and_then(slugify_profile_name);
-            generate_unique_profile(&dir_for_write, home.as_deref(), &manifest, stem)?
+            generate_unique_profile(dir, home, &manifest, stem)?
         };
-
+        let snap = store::snapshot(guard, home, &target.display_file)?;
+        if snap.spec.is_some() || snap.effective.is_some() {
+            return Err("Config profile already exists.".into());
+        }
         let mut map = if let Some(raw) = content {
             require_object(&raw)?
         } else if clone_current {
-            if !active.is_external {
-                verify_regular_parents(&dir_for_write, &active.path)?;
-            }
-            match regular_metadata_opt(&active.path, &active.display_file)? {
-                Some(_) => {
-                    let bytes = std::fs::read(&active.path).map_err(|e| {
-                        ApiError::from(format!("Cannot read {}: {e}", active.display_file))
-                    })?;
-                    let raw = std::str::from_utf8(&bytes).map_err(|e| {
-                        ApiError::from(format!("Invalid UTF-8 in {}: {e}", active.display_file))
-                    })?;
+            let active = manifest.active.as_deref().unwrap_or(ACTIVE_FILE);
+            let source = store::snapshot(guard, home, active)?;
+            match source.effective {
+                Some(bytes) => {
+                    let raw = std::str::from_utf8(&bytes).map_err(|_| INVALID_UTF8_ERROR)?;
                     require_object(raw)?
                 }
                 None => Map::new(),
@@ -1411,19 +1511,25 @@ pub(crate) async fn create_config_file(
             serde_json::to_string_pretty(&Value::Object(map)).expect("object serializes");
         new_text.push('\n');
 
-        if !target.is_external {
-            verify_regular_parents(&dir_for_write, &target.path)?;
-        }
-        write_cow_json(&target.path, new_text.as_bytes()).map_err(ApiError::from)?;
-        if ensure_registered_if_needed(&dir_for_write, home.as_deref(), &mut manifest, &target) {
-            save_manifest(&dir_for_write, &manifest)?;
-        }
-        Ok(target.display_file)
+        write_local(guard, dir, home, &snap, new_text)?;
+        after_write(hub, dir, guard, Some(&snap.file), &cwd)
     })
     .await
-    .map_err(|e| ApiError::from(format!("creating config failed: {e}")))??;
+}
 
-    build_info(hub, config_dir, Some(selected), cwd).await
+fn subscription_spec(
+    file: String,
+    input: ConfigSubscriptionInput,
+) -> Result<SubscriptionSpec, ApiError> {
+    validate_interval_minutes(input.interval_minutes)?;
+    Ok(SubscriptionSpec {
+        name: normalize_opt_name(input.name.as_deref()),
+        file,
+        url: validate_subscription_url(&input.url)?,
+        auto_update: input.auto_update,
+        interval_minutes: input.interval_minutes,
+        update_on_startup: input.update_on_startup,
+    })
 }
 
 async fn create_subscribed_config_file(
@@ -1434,130 +1540,70 @@ async fn create_subscribed_config_file(
     sub_in: ConfigSubscriptionInput,
     cwd: String,
 ) -> Result<Value, ApiError> {
-    let url = validate_subscription_url(&sub_in.url).map_err(ApiError::from)?;
-    validate_interval_minutes(sub_in.interval_minutes).map_err(ApiError::from)?;
-    let sub_name = normalize_opt_name(sub_in.name.as_deref());
-    let home = effective_home(hub).map(Path::to_path_buf);
+    let (snap, spec) = with_store(hub, Access::Write, move |hub, _, guard| {
+        let home = effective_home(hub);
+        let name = match file.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => raw.to_owned(),
+            None => {
+                // A path component of the URL can be a bearer secret.
+                let stem = sub_in
+                    .name
+                    .as_deref()
+                    .and_then(slugify_profile_name)
+                    .or_else(|| label.as_deref().and_then(slugify_profile_name))
+                    .unwrap_or_else(|| "subscription".into());
+                let manifest = load_manifest(&config_dir)?;
+                generate_unique_profile(&config_dir, home, &manifest, Some(stem))?.display_file
+            }
+        };
+        let snap = store::snapshot(guard, home, &name)?;
+        if snap.effective.is_some() || snap.spec.is_some() {
+            return Err("Config profile already exists.".into());
+        }
+        let spec = subscription_spec(snap.file.clone(), sub_in)?;
+        Ok((snap, spec))
+    })
+    .await?;
+    fetch_binding(hub, snap, spec, cwd).await
+}
 
-    let target = {
-        let _guard = hub.config_files_lock.lock().await;
-        let dir = config_dir.clone();
-        let home_opt = home.clone();
-        let label_c = label.clone();
-        let sub_name_c = sub_name.clone();
-        let url_c = url.clone();
-        tokio::task::spawn_blocking(move || -> Result<ResolvedProfile, ApiError> {
-            let manifest = load_manifest(&dir)?;
-            let res =
-                if let Some(raw_file) = file.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                    resolve_profile(&dir, home_opt.as_deref(), raw_file)?
-                } else {
-                    let stem = sub_name_c
-                        .as_deref()
-                        .and_then(slugify_profile_name)
-                        .or_else(|| label_c.as_deref().and_then(slugify_profile_name))
-                        .or_else(|| url_stem_hint(&url_c))
-                        .or_else(|| Some("subscription".to_string()));
-                    generate_unique_profile(&dir, home_opt.as_deref(), &manifest, stem)?
-                };
-            if !res.is_external {
-                verify_regular_parents(&dir, &res.path)?;
-            }
-            if regular_metadata_opt(&res.path, &res.display_file)?.is_some() {
-                return Err(format!("Config profile already exists: {}", res.display_file).into());
-            }
-            if manifest
-                .subscriptions
-                .iter()
-                .any(|s| spec_matches_key(&dir, home_opt.as_deref(), s, &res.state_key))
-            {
-                return Err(
-                    format!("Config profile is already subscribed: {}", res.display_file).into(),
-                );
-            }
-            Ok(res)
-        })
-        .await
-        .map_err(|e| ApiError::from(format!("preparing subscription failed: {e}")))??
-    };
-
+/// Both first bind and an explicit source change start a completely new binding.
+/// Do not alter the old file or validators until the new document is accepted.
+async fn fetch_binding(
+    hub: &Arc<Hub>,
+    expected: Snapshot,
+    spec: SubscriptionSpec,
+    cwd: String,
+) -> Result<Value, ApiError> {
     let proxy = load_proxy_for_cwd(hub, &cwd).await?;
-    let fetched = subscriptions::fetch_subscription(&url, &proxy, None, None)
-        .await
-        .map_err(|err| {
-            ApiError::from(format!("Failed to fetch remote config subscription: {err}"))
-        })?;
-    let FetchOutcome::Updated {
-        bytes,
-        etag,
-        last_modified,
-        sha256,
-    } = fetched
-    else {
-        return Err("Unexpected 304 Not Modified while creating subscription.".into());
-    };
-
-    let _guard = hub.config_files_lock.lock().await;
-    let dir_for_write = config_dir.clone();
-    let target_c = target.clone();
-    let spec = SubscriptionSpec {
-        name: sub_name,
-        file: target.display_file.clone(),
-        url,
-        auto_update: sub_in.auto_update,
-        interval_minutes: sub_in.interval_minutes,
-        update_on_startup: sub_in.update_on_startup,
-    };
-    tokio::task::spawn_blocking(move || -> Result<(), ApiError> {
-        let mut manifest = load_manifest(&dir_for_write)?;
-        if !target_c.is_external {
-            verify_regular_parents(&dir_for_write, &target_c.path)?;
+    let fetched = subscriptions::fetch_subscription(&spec.url, &proxy, None, None).await;
+    with_store(hub, Access::Write, move |hub, dir, guard| {
+        let home = effective_home(hub);
+        let snap = store::snapshot(guard, home, &expected.file)?;
+        if !expected.same_target(&snap) {
+            return Err(PatchError::Stale.into());
         }
-        if regular_metadata_opt(&target_c.path, &target_c.display_file)?.is_some() {
-            return Err(format!("Config profile already exists: {}", target_c.display_file).into());
-        }
-        if manifest
-            .subscriptions
-            .iter()
-            .any(|s| spec_matches_key(&dir_for_write, home.as_deref(), s, &target_c.state_key))
-        {
-            return Err(format!(
-                "Config profile is already subscribed: {}",
-                target_c.display_file
-            )
-            .into());
-        }
-
-        write_cow_json(&target_c.path, &bytes).map_err(ApiError::from)?;
-        remove_from_files(
-            &dir_for_write,
-            home.as_deref(),
-            &mut manifest,
-            &target_c.state_key,
-        );
+        let FetchOutcome::Updated(download) = fetched? else {
+            return Err("Unexpected HTTP 304.".into());
+        };
+        let mut manifest = snap.manifest.clone();
+        remove_from_files(dir, home, &mut manifest, &snap.target.state_key);
+        remove_from_subscriptions(dir, home, &mut manifest, &snap.target.state_key);
+        let effective = Some(download.raw.as_bytes().to_vec());
+        let state = Some(SubscriptionState::initial(&spec.url, download));
         manifest.subscriptions.push(spec);
-        save_manifest(&dir_for_write, &manifest)?;
-
-        let now = ref_proto::now_ms();
-        let mut states = load_states(&dir_for_write).map_err(ApiError::from)?;
-        states.insert(
-            target_c.state_key,
-            SubscriptionState {
-                last_checked_at: Some(now),
-                last_updated_at: Some(now),
-                etag,
-                last_modified,
-                content_sha256: Some(sha256),
-                last_error: None,
+        store::commit(
+            guard,
+            &snap,
+            CommitPlan {
+                manifest,
+                state,
+                effective,
             },
-        );
-        save_states(&dir_for_write, &states).map_err(ApiError::from)?;
-        Ok(())
+        )?;
+        after_write(hub, dir, guard, Some(&snap.file), &cwd)
     })
     .await
-    .map_err(|e| ApiError::from(format!("saving subscription failed: {e}")))??;
-
-    build_info(hub, config_dir, Some(target.display_file), cwd).await
 }
 
 pub(crate) async fn select_config_file(
@@ -1565,38 +1611,25 @@ pub(crate) async fn select_config_file(
     file: String,
     cwd: String,
 ) -> Result<Value, ApiError> {
-    let config_dir = require_config_dir(hub)?;
-    let home = effective_home(hub).map(Path::to_path_buf);
-    let resolved = resolve_profile(&config_dir, home.as_deref(), &file)?;
-    let _guard = hub.config_files_lock.lock().await;
-
-    let dir_for_sel = config_dir.clone();
-    let target = resolved.clone();
-    tokio::task::spawn_blocking(move || -> Result<(), ApiError> {
-        let mut manifest = load_manifest(&dir_for_sel)?;
-        if !target.is_external {
-            verify_regular_parents(&dir_for_sel, &target.path)?;
-        }
+    with_store(hub, Access::Write, move |hub, dir, guard| {
+        let home = effective_home(hub);
+        let snap = store::snapshot(guard, home, &file)?;
+        let target = &snap.target;
         regular_metadata_req(&target.path, &target.display_file)?;
-        let selected_bytes = std::fs::read(&target.path)
-            .map_err(|e| ApiError::from(format!("Cannot read {}: {e}", target.display_file)))?;
-        let selected_text = std::str::from_utf8(&selected_bytes).map_err(|e| {
-            ApiError::from(format!("Invalid UTF-8 in {}: {e}", target.display_file))
-        })?;
-        require_object(selected_text)?;
-
-        manifest.active = if target.state_key == ACTIVE_FILE {
-            None
-        } else {
-            Some(target.display_file.clone())
-        };
-        ensure_registered_if_needed(&dir_for_sel, home.as_deref(), &mut manifest, &target);
-        save_manifest(&dir_for_sel, &manifest)
+        let bytes = snap.effective.as_deref().ok_or(PatchError::Stale)?;
+        require_object(std::str::from_utf8(bytes).map_err(|_| INVALID_UTF8_ERROR)?)?;
+        let mut manifest = snap.manifest;
+        manifest.active = (target.state_key != ACTIVE_FILE).then(|| target.display_file.clone());
+        ensure_registered_if_needed(dir, home, &mut manifest, target);
+        save_manifest(guard, dir, &manifest)?;
+        after_write(hub, dir, guard, Some(&snap.file), &cwd)
     })
     .await
-    .map_err(|e| ApiError::from(format!("selecting config failed: {e}")))??;
+}
 
-    build_info(hub, config_dir, Some(resolved.display_file), cwd).await
+enum Binding {
+    Done(Value),
+    Fetch(Box<Snapshot>, SubscriptionSpec),
 }
 
 pub(crate) async fn set_config_subscription(
@@ -1604,140 +1637,68 @@ pub(crate) async fn set_config_subscription(
     file: String,
     subscription: Option<ConfigSubscriptionInput>,
     cwd: String,
+    expected_revision: Option<String>,
 ) -> Result<Value, ApiError> {
-    let config_dir = require_config_dir(hub)?;
-    let home = effective_home(hub).map(Path::to_path_buf);
-    let resolved = resolve_profile(&config_dir, home.as_deref(), &file)?;
-
-    let Some(sub_in) = subscription else {
-        let _guard = hub.config_files_lock.lock().await;
-        let dir = config_dir.clone();
-        let target = resolved.clone();
-        tokio::task::spawn_blocking(move || -> Result<(), ApiError> {
-            let mut manifest = load_manifest(&dir)?;
-            let mut manifest_changed =
-                remove_from_subscriptions(&dir, home.as_deref(), &mut manifest, &target.state_key);
-            if !target.is_external {
-                verify_regular_parents(&dir, &target.path)?;
-            }
-            if regular_metadata_opt(&target.path, &target.display_file)?.is_some()
-                && ensure_registered_if_needed(&dir, home.as_deref(), &mut manifest, &target)
-            {
-                manifest_changed = true;
-            }
-            if manifest_changed {
-                save_manifest(&dir, &manifest)?;
-            }
-            let mut states = load_states(&dir).map_err(ApiError::from)?;
-            if states.remove(&target.state_key).is_some() {
-                save_states(&dir, &states).map_err(ApiError::from)?;
-            }
-            Ok(())
-        })
-        .await
-        .map_err(|e| ApiError::from(format!("clearing subscription failed: {e}")))??;
-        return build_info(hub, config_dir, Some(resolved.display_file), cwd).await;
-    };
-
-    let url = validate_subscription_url(&sub_in.url).map_err(ApiError::from)?;
-    validate_interval_minutes(sub_in.interval_minutes).map_err(ApiError::from)?;
-    let sub_name = normalize_opt_name(sub_in.name.as_deref());
-
-    let same_url = {
-        let _guard = hub.config_files_lock.lock().await;
-        let dir = config_dir.clone();
-        let home_opt = home.clone();
-        let key = resolved.state_key.clone();
-        let url_c = url.clone();
-        let sub_name_c = sub_name.clone();
-        let auto_update = sub_in.auto_update;
-        let interval_minutes = sub_in.interval_minutes;
-        let update_on_startup = sub_in.update_on_startup;
-        tokio::task::spawn_blocking(move || -> Result<bool, ApiError> {
-            let mut manifest = load_manifest(&dir)?;
-            let idx = manifest
-                .subscriptions
-                .iter()
-                .position(|s| spec_matches_key(&dir, home_opt.as_deref(), s, &key));
-            let Some(i) = idx else {
-                return Ok(false);
+    let work = cwd.clone();
+    let action = with_store(hub, Access::Write, move |hub, dir, guard| {
+        let home = effective_home(hub);
+        let snap = store::snapshot(guard, home, &file)?;
+        verify_revision(&snap, expected_revision.as_deref())?;
+        let mut manifest = snap.manifest.clone();
+        let key = &snap.target.state_key;
+        let state = if let Some(input) = subscription {
+            let spec = subscription_spec(snap.file.clone(), input)?;
+            let Some(old) = &snap.spec else {
+                return Ok(Binding::Fetch(Box::new(snap), spec));
             };
-            if manifest.subscriptions[i].url.trim() != url_c {
-                return Ok(false);
+            require_editable(&snap)?;
+            if old.url.trim() != spec.url {
+                let record = snap.record().ok_or(PatchError::Unavailable)?;
+                if !record.patch.0.is_empty() || record.candidate.is_some() {
+                    return Err(ApiError::coded(
+                        ERR_CONFIG_CONFLICT,
+                        "Create a separate subscription or explicitly unlink this one first.",
+                    ));
+                }
+                return Ok(Binding::Fetch(Box::new(snap), spec));
             }
-            manifest.subscriptions[i].name = sub_name_c;
-            manifest.subscriptions[i].auto_update = auto_update;
-            manifest.subscriptions[i].interval_minutes = interval_minutes;
-            manifest.subscriptions[i].update_on_startup = update_on_startup;
-            save_manifest(&dir, &manifest)?;
-            Ok(true)
-        })
-        .await
-        .map_err(|e| ApiError::from(format!("updating subscription failed: {e}")))??
-    };
-
-    if same_url {
-        return build_info(hub, config_dir, Some(resolved.display_file), cwd).await;
-    }
-
-    let proxy = load_proxy_for_cwd(hub, &cwd).await?;
-    let fetched = subscriptions::fetch_subscription(&url, &proxy, None, None)
-        .await
-        .map_err(|err| {
-            ApiError::from(format!("Failed to fetch remote config subscription: {err}"))
-        })?;
-    let FetchOutcome::Updated {
-        bytes,
-        etag,
-        last_modified,
-        sha256,
-    } = fetched
-    else {
-        return Err("Unexpected 304 Not Modified while setting subscription.".into());
-    };
-
-    let _guard = hub.config_files_lock.lock().await;
-    let dir = config_dir.clone();
-    let target = resolved.clone();
-    let spec = SubscriptionSpec {
-        name: sub_name,
-        file: resolved.display_file.clone(),
-        url,
-        auto_update: sub_in.auto_update,
-        interval_minutes: sub_in.interval_minutes,
-        update_on_startup: sub_in.update_on_startup,
-    };
-    tokio::task::spawn_blocking(move || -> Result<(), ApiError> {
-        let mut manifest = load_manifest(&dir)?;
-        if !target.is_external {
-            verify_regular_parents(&dir, &target.path)?;
-        }
-        write_cow_json(&target.path, &bytes).map_err(ApiError::from)?;
-        remove_from_files(&dir, home.as_deref(), &mut manifest, &target.state_key);
-        remove_from_subscriptions(&dir, home.as_deref(), &mut manifest, &target.state_key);
-        manifest.subscriptions.push(spec);
-        save_manifest(&dir, &manifest)?;
-
-        let now = ref_proto::now_ms();
-        let mut states = load_states(&dir).map_err(ApiError::from)?;
-        states.insert(
-            target.state_key,
-            SubscriptionState {
-                last_checked_at: Some(now),
-                last_updated_at: Some(now),
-                etag,
-                last_modified,
-                content_sha256: Some(sha256),
-                last_error: None,
+            if *old == spec {
+                return build_info(hub, dir, guard, Some(&snap.file), &work).map(Binding::Done);
+            }
+            let entry = manifest
+                .subscriptions
+                .iter_mut()
+                .find(|entry| *entry == old)
+                .ok_or(PatchError::Stale)?;
+            *entry = spec;
+            let mut state = snap.state.clone().ok_or(PatchError::Unavailable)?;
+            state.record.as_mut().ok_or(PatchError::Unavailable)?.renew();
+            Some(state)
+        } else {
+            if !remove_from_subscriptions(dir, home, &mut manifest, key) {
+                return Err(ApiError::coded(ERR_NOT_FOUND, "Profile is not subscribed."));
+            }
+            ensure_registered_if_needed(dir, home, &mut manifest, &snap.target);
+            None
+        };
+        store::commit(
+            guard,
+            &snap,
+            CommitPlan {
+                manifest,
+                state,
+                effective: snap.effective.clone(),
             },
-        );
-        save_states(&dir, &states).map_err(ApiError::from)?;
-        Ok(())
+        )?;
+        let selected = (snap.effective.is_some() || !snap.target.auto_discovered)
+            .then_some(snap.file.as_str());
+        after_write(hub, dir, guard, selected, &work).map(Binding::Done)
     })
-    .await
-    .map_err(|e| ApiError::from(format!("saving subscription failed: {e}")))??;
-
-    build_info(hub, config_dir, Some(resolved.display_file), cwd).await
+    .await?;
+    match action {
+        Binding::Done(info) => Ok(info),
+        Binding::Fetch(expected, spec) => fetch_binding(hub, *expected, spec, cwd).await,
+    }
 }
 
 pub(crate) async fn refresh_config_subscription(
@@ -1745,44 +1706,18 @@ pub(crate) async fn refresh_config_subscription(
     file: String,
     cwd: String,
 ) -> Result<Value, ApiError> {
-    let config_dir = require_config_dir(hub)?;
-    let home = effective_home(hub).map(Path::to_path_buf);
-    let resolved = resolve_profile(&config_dir, home.as_deref(), &file)?;
-
-    let spec = {
-        let _guard = hub.config_files_lock.lock().await;
-        let dir = config_dir.clone();
-        let key = resolved.state_key.clone();
-        let display = resolved.display_file.clone();
-        tokio::task::spawn_blocking(move || -> Result<SubscriptionSpec, ApiError> {
-            let manifest = load_manifest(&dir)?;
-            manifest
-                .subscriptions
-                .into_iter()
-                .find(|s| spec_matches_key(&dir, home.as_deref(), s, &key))
-                .ok_or_else(|| {
-                    ApiError::coded(
-                        ERR_NOT_FOUND,
-                        format!("Config profile is not subscribed: {display}"),
-                    )
-                })
-        })
-        .await
-        .map_err(|e| ApiError::from(format!("reading subscription failed: {e}")))??
-    };
-
+    let spec = with_store(hub, Access::Read, move |hub, _, guard| {
+        store::snapshot(guard, effective_home(hub), &file)?
+            .spec
+            .ok_or_else(|| ApiError::coded(ERR_NOT_FOUND, "Profile is not subscribed."))
+    })
+    .await?;
     let proxy = load_proxy_for_cwd(hub, &cwd).await?;
-    subscriptions::refresh_one_subscription(hub, &config_dir, &spec, &proxy)
-        .await
-        .map_err(|err| {
-            ApiError::from(format!(
-                "Failed to refresh remote config subscription ({}): {err}",
-                resolved.display_file
-            ))
-        })?;
-
-    let _guard = hub.config_files_lock.lock().await;
-    build_info(hub, config_dir, Some(resolved.display_file), cwd).await
+    let selected = spec.file.clone();
+    subscriptions::refresh_with(hub, &spec, &proxy, move |hub, dir, guard, _| {
+        after_write(hub, dir, guard, Some(&selected), &cwd)
+    })
+    .await
 }
 
 fn pick_next_active(
@@ -1799,20 +1734,20 @@ fn pick_next_active(
         if key == deleted_key {
             continue;
         }
-        if !prof.is_external && verify_regular_parents(config_dir, &prof.path).is_err() {
+        if store::check_path(&prof.path).is_err() {
             continue;
         }
         let Ok(Some(meta)) = regular_metadata_opt(&prof.path, &prof.display_file) else {
             continue;
         };
-        let Ok(bytes) = std::fs::read(&prof.path) else {
+        let Ok(bytes) = read_listed_profile(&prof.path) else {
             continue;
         };
         let is_valid = std::str::from_utf8(&bytes)
             .ok()
             .is_some_and(|raw| require_object(raw).is_ok());
         if !is_valid {
-            tracing::warn!("skipping corrupt config profile {}", prof.display_file);
+            tracing::warn!("skipping corrupt config profile");
             continue;
         }
         if key == ACTIVE_FILE {
@@ -1839,106 +1774,66 @@ pub(crate) async fn delete_config_file(
     hub: &Arc<Hub>,
     file: String,
     cwd: String,
+    expected_revision: Option<String>,
 ) -> Result<Value, ApiError> {
-    let config_dir = require_config_dir(hub)?;
-    let home = effective_home(hub).map(Path::to_path_buf);
-    let resolved = resolve_profile(&config_dir, home.as_deref(), &file)?;
-    let _guard = hub.config_files_lock.lock().await;
-
-    let dir_for_del = config_dir.clone();
-    let target = resolved.clone();
-    let next_selected = tokio::task::spawn_blocking(move || -> Result<Option<String>, ApiError> {
-        let mut manifest = load_manifest(&dir_for_del)?;
-        let mut states = load_states(&dir_for_del).map_err(ApiError::from)?;
-        let cur_active = active_profile(&dir_for_del, home.as_deref(), &manifest)?;
-        let is_current_active = cur_active.state_key == target.state_key;
-        let is_tracked =
-            manifest_tracks_key(&dir_for_del, home.as_deref(), &manifest, &target.state_key);
-        let has_state = states.contains_key(&target.state_key);
-
-        if target.is_external {
-            if !is_tracked && !has_state {
-                return Err(ApiError::coded(
-                    ERR_NOT_FOUND,
-                    format!("Config profile not found: {}", target.display_file),
-                ));
-            }
-        } else if is_tracked || has_state || is_current_active {
-            let can_remove_from_disk = match verify_regular_parents(&dir_for_del, &target.path) {
-                Ok(()) => match regular_metadata_opt(&target.path, &target.display_file) {
-                    Ok(meta) => meta.is_some(),
-                    Err(err) => {
-                        tracing::warn!(
-                            "unregistering {} without deleting non-regular path on disk: {err}",
-                            target.display_file
-                        );
-                        false
-                    }
-                },
-                Err(err) => {
-                    tracing::warn!(
-                        "unregistering {} without deleting under non-regular parent: {err}",
-                        target.display_file
-                    );
-                    false
+    with_store(hub, Access::Write, move |hub, dir, guard| {
+        let home = effective_home(hub);
+        let target = resolve_profile(dir, home, &file)?;
+        let key = &target.state_key;
+        // A broken local symlink in files[] may still be unregistered. Never
+        // traverse it, remove the target, or fall back here for a subscription.
+        if expected_revision.is_none()
+            && !target.is_external
+            && verify_regular_parents(dir, &target.path).is_ok()
+            && std::fs::symlink_metadata(&target.path).is_ok_and(|m| m.is_symlink())
+        {
+            let mut manifest = load_manifest(dir)?;
+            if !manifest.subscriptions.iter().any(|s| spec_matches_key(dir, home, s, key))
+                && remove_from_files(dir, home, &mut manifest, key)
+            {
+                if active_profile(dir, home, &manifest)?.state_key == *key {
+                    manifest.active = pick_next_active(dir, home, &manifest, key)?;
                 }
-            };
-            if can_remove_from_disk {
-                std::fs::remove_file(&target.path).map_err(|e| {
-                    ApiError::from(format!("Cannot remove {}: {e}", target.display_file))
-                })?;
+                save_manifest(guard, dir, &manifest)?;
+                return after_write(hub, dir, guard, None, &cwd);
             }
-        } else {
-            verify_regular_parents(&dir_for_del, &target.path)?;
-            if regular_metadata_opt(&target.path, &target.display_file)?.is_none() {
-                return Err(ApiError::coded(
-                    ERR_NOT_FOUND,
-                    format!("Config profile not found: {}", target.display_file),
-                ));
-            }
-            std::fs::remove_file(&target.path).map_err(|e| {
-                ApiError::from(format!("Cannot remove {}: {e}", target.display_file))
-            })?;
         }
-
-        let mut manifest_changed = false;
-        manifest_changed |= remove_from_files(
-            &dir_for_del,
-            home.as_deref(),
-            &mut manifest,
-            &target.state_key,
-        );
-        manifest_changed |= remove_from_subscriptions(
-            &dir_for_del,
-            home.as_deref(),
-            &mut manifest,
-            &target.state_key,
-        );
-        if states.remove(&target.state_key).is_some() {
-            save_states(&dir_for_del, &states).map_err(ApiError::from)?;
+        let snap = store::snapshot(guard, home, &file)?;
+        verify_revision(&snap, expected_revision.as_deref())?;
+        let mut manifest = snap.manifest.clone();
+        let active = active_profile(dir, home, &manifest)?.state_key == *key;
+        let tracked = manifest_tracks_key(dir, home, &manifest, key);
+        if !tracked && (target.is_external || (!active && snap.effective.is_none())) {
+            return Err(ApiError::coded(ERR_NOT_FOUND, "Config profile not found."));
         }
-
-        let next_active = if is_current_active {
-            let picked =
-                pick_next_active(&dir_for_del, home.as_deref(), &manifest, &target.state_key)?;
-            if manifest.active != picked {
-                manifest.active = picked.clone();
-                manifest_changed = true;
-            }
-            picked
+        remove_from_files(dir, home, &mut manifest, key);
+        remove_from_subscriptions(dir, home, &mut manifest, key);
+        if active {
+            manifest.active = pick_next_active(dir, home, &manifest, key)?;
+        }
+        let effective = if target.is_external {
+            snap.effective.clone()
         } else {
-            manifest.active.clone()
+            None
         };
-
-        if manifest_changed {
-            save_manifest(&dir_for_del, &manifest)?;
+        if manifest != snap.manifest || effective != snap.effective {
+            store::commit(
+                guard,
+                &snap,
+                CommitPlan {
+                    manifest,
+                    state: if snap.spec.is_some() {
+                        None
+                    } else {
+                        snap.state.clone()
+                    },
+                    effective,
+                },
+            )?;
         }
-        Ok(next_active)
+        after_write(hub, dir, guard, None, &cwd)
     })
     .await
-    .map_err(|e| ApiError::from(format!("deleting config failed: {e}")))??;
-
-    build_info(hub, config_dir, next_selected, cwd).await
 }
 
 #[cfg(test)]
@@ -2008,6 +1903,9 @@ mod tests {
             "ref.json.tmp.json",
             "profiles/opencode.json",
             "profiles/foo.tmp.json",
+            "subscriptions-state.json/private.json",
+            "profiles/.ref-subscriptions.private.json",
+            "profiles/secret:alias.json",
             "ref.json.0.bak",
             "ref.json.01.bak",
             "ref.json.1000000.bak",
