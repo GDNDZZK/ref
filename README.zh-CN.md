@@ -103,9 +103,50 @@ GUI 压缩包解压后是一个必须保持完整的目录：`ref-gui` 会在自
   ln -s "$PWD/ref-gui" ~/.local/bin/ref-gui
   ```
 - **macOS**：程序未使用开发者证书签名（`ref.app` 带有 ad-hoc 签名）。如果被 macOS 拦截，请运行 `xattr -dr com.apple.quarantine ref ref-web ref-server ref.app`（按压缩包中实际包含的文件名调整）。`ref.app` 可移至 `/Applications`。
-- **Windows**：需安装 [Git for Windows](https://git-scm.com/download/win)，`bash` 工具依赖其中的 Git Bash。程序未签名，首次运行时 Windows 可能提示未知发布者。GUI 无需安装，直接运行 `ref-gui.exe` 即可，Visual C++ 运行库已随附在目录中。
 
 每个发布版均附带 `SHA256SUMS` 文件，用于校验下载内容。
+
+#### Windows
+
+运行 EXE 或解压 ZIP 前，请核对其 SHA-256 是否与同一发布版 `SHA256SUMS` 中**同名文件**的记录一致。校验和不等于签名：安装器和 ref 均未签名，Windows 可能提示未知发布者。
+
+**便携 ZIP**：解压到独立目录，直接运行前端（如 `ref-gui.exe`；已附带 Visual C++ 运行库）。`bash` 工具依赖 [Git for Windows](https://git-scm.com/download/win) 提供的 Git Bash。便携版按原包型（TUI、GUI、Web 或 all）用 ZIP 更新，可能替换整个子目录，请把个人文件放在目录外。
+
+**Setup（仅限首装）**：仅当对应[发布版](https://github.com/GDNDZZK/ref/releases)附有匹配架构的安装器时，才可选用它安装完整 `ref-all` 包：
+
+- x64：`ref-setup-<version>-x86_64-pc-windows-msvc.exe`
+- ARM64：`ref-setup-<version>-aarch64-pc-windows-msvc.exe`
+
+以当前用户运行，不要提权。只选一个本地 NTFS 分区上的父目录作为安装根目录（默认 `%LOCALAPPDATA%\Programs`）。父目录可非空，待安装的子目录必须为空或不存在。
+
+- **ref** 固定装入 `<根>\ref`。展开「自定义安装」可更改默认选项：将 `<根>\ref\.ref-setup\bin` 加入用户 `PATH`、创建桌面和开始菜单快捷方式。
+- **Git**：已有可用的 Git 和 Git Bash 时静默复用。否则另显示两项，均默认勾选：将 PortableGit 装入 `<根>\git`，将 `<根>\git\cmd` 加入用户 `PATH`。离线安装请取消勾选 PortableGit。安装器按内置 SHA-256 校验官方下载包，失败可重试、仅安装 ref 或取消。没有 Git Bash 时，`bash` 工具可能不可用。
+
+`PATH` 变化后请完全退出并重开终端或 IDE。待工作结束后正常退出旧 `ref-server`，避免再次连接到旧后端。
+
+<details>
+<summary>静默安装</summary>
+
+请替换为实际下载的文件名：
+
+```text
+ref-setup-<version>-<target>.exe /VERYSILENT /SP- /SUPPRESSMSGBOXES /NORESTART /ROOT="D:\Programs" /REFPATH=yes
+```
+
+位置仅用 `/ROOT` 指定，不用 `/DIR` 或 `/LOADINF`。`/REFPATH`、`/PORTABLEGIT`、`/GITPATH` 取 `yes` 或 `no`，均默认 `no`。`/GITPATH=yes` 必须配合 `/PORTABLEGIT=yes`。仅退出码 `0` 表示成功。`20` 表示 ref 已安装，但 `PATH` 或快捷方式注册失败；`21` 表示安装不完整，请勿启动，先核查再卸载。
+
+</details>
+
+**安装版更新与卸载**
+
+- **在应用内更新**，不要重跑安装器。ref 校验同架构的兼容包 `ref-all-<tag>-<target>.zip`，将包版本同步到 Windows「已安装的应用」，不改安装位置、`PATH` 或快捷方式。
+- **文件冲突**：更新保留无关文件。受管文件被修改或替换、仍需的文件缺失、新增路径已被占用（即使内容相同）都会阻止更新。请备份改动，将冲突的个人文件移出后重试；若安装已损坏，请先安全卸载再重装。
+- **更新中断**：退出 ref 及其后端，以同一用户在 `<根>\ref` 中运行 `.\.ref-setup\ref-maint.exe recover`。此离线命令回滚未提交的更新，完成已提交更新的收尾。成功后重新打开 ref。若核验失败，请保留现场和备份供核查。
+- **卸载**：从「已安装的应用」卸载。仅移除经核实未变的当前包文件及 ref 自有的安装管理组件、快捷方式和 `PATH` 项。修改过或重建的文件、无关文件、父目录、配置、会话和密钥均保留。卸载中断请通过 Windows 重试，若有安装管理残件请人工核查。
+
+**更新、恢复和卸载均不改动 Git 及其 `PATH` 项**，即使它们由首装添加。
+
+Windows 安装器使用 [Inno Setup](https://jrsoftware.org/)（© 1997–2026 Jordan Russell；部分版权 © 2000–2026 Martijn Laan）和 [RemObjects Pascal Script](https://www.remobjects.com/ps) 制作。
 
 ### 从源码构建
 

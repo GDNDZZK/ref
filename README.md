@@ -103,9 +103,50 @@ All frontends share one backend. If you install several, any of them connects to
   ln -s "$PWD/ref-gui" ~/.local/bin/ref-gui
   ```
 - **macOS**: the binaries are not signed with a developer certificate (`ref.app` has an ad-hoc signature). If macOS blocks them, run `xattr -dr com.apple.quarantine ref ref-web ref-server ref.app` (adjust the names to match your archive). `ref.app` can be moved to `/Applications`.
-- **Windows**: install [Git for Windows](https://git-scm.com/download/win); the `bash` tool uses its Git Bash. The binaries are not signed, so Windows may warn about an unknown publisher on first launch. The GUI needs no installation: run `ref-gui.exe`; the Visual C++ runtime is included in the folder.
 
 Each release includes a `SHA256SUMS` file for verifying downloads.
+
+#### Windows
+
+Before opening the EXE or ZIP, verify its SHA-256 against the entry for that exact filename in the same release’s `SHA256SUMS`. Checksums aren’t signatures: Setup and ref are unsigned, so Windows may warn about an unknown publisher.
+
+**Portable ZIP.** Extract to a dedicated folder and run the frontend directly (e.g. `ref-gui.exe`; the Visual C++ runtime is included). The `bash` tool uses Git Bash from [Git for Windows](https://git-scm.com/download/win). Updates use the same ZIP type (TUI, GUI, Web or all) and may replace entire subfolders. Keep personal files elsewhere.
+
+**Setup (first install only).** If the [release](https://github.com/GDNDZZK/ref/releases) includes an installer for your architecture, you can use it for the full `ref-all` package:
+
+- x64: `ref-setup-<version>-x86_64-pc-windows-msvc.exe`
+- ARM64: `ref-setup-<version>-aarch64-pc-windows-msvc.exe`
+
+Run as the current user without elevation. Choose one local NTFS parent folder (default `%LOCALAPPDATA%\Programs`). The parent needn’t be empty, but the target subfolders must be empty or absent.
+
+- **ref** installs in `<root>\ref`. Expand **Custom installation** to change the defaults: add `<root>\ref\.ref-setup\bin` to your user `PATH` and create desktop and Start menu shortcuts.
+- **Git:** Setup silently reuses working Git and Git Bash. Only when unavailable does it offer to install PortableGit in `<root>\git` and add `<root>\git\cmd` to your user `PATH` (separate options, both checked). Uncheck PortableGit to install offline. Setup verifies the official download against a pinned SHA-256; on failure, retry, install ref alone or cancel. Without Git Bash the `bash` tool may not work.
+
+After `PATH` changes, fully restart your terminal or IDE. Once work finishes, exit any old `ref-server` normally to avoid reconnecting to it.
+
+<details>
+<summary>Silent installation</summary>
+
+Substitute the downloaded filename:
+
+```text
+ref-setup-<version>-<target>.exe /VERYSILENT /SP- /SUPPRESSMSGBOXES /NORESTART /ROOT="D:\Programs" /REFPATH=yes
+```
+
+Set the location with `/ROOT` only, not `/DIR` or `/LOADINF`. `/REFPATH`, `/PORTABLEGIT` and `/GITPATH` each take `yes` or `no` (default `no`). `/GITPATH=yes` requires `/PORTABLEGIT=yes`. Only exit code `0` means success. `20` means ref is installed but `PATH` or shortcut registration failed. `21` means installation is incomplete: don’t launch ref; inspect before uninstalling.
+
+</details>
+
+**Setup installations: updates and removal**
+
+- **Update in the app**, not via Setup. ref verifies a compatible `ref-all-<tag>-<target>.zip` for your architecture and syncs the package version to Windows **Installed apps** without changing the location, `PATH` or shortcuts.
+- **Conflicts:** Updates preserve unrelated files but stop on changed or replaced managed files, missing required files or occupied new paths (even identical files). Back up changes and move conflicting personal files aside before retrying. For damaged installations, uninstall safely before reinstalling.
+- **Interrupted update:** Close ref and its server. As the same user, run `.\.ref-setup\ref-maint.exe recover` from `<root>\ref`. This offline command rolls back uncommitted updates and finishes committed ones. Reopen ref on success. If verification fails, preserve the files and backups for inspection.
+- **Uninstall** via **Installed apps**. Only verified, unchanged files in the current package and ref’s own installer components, shortcuts and `PATH` entry are removed. Modified, recreated and unrelated files, the parent folder, settings, sessions and keys stay. Retry interrupted removal through Windows; inspect any installer remnants manually.
+
+**Updates, recovery and uninstall leave Git and its `PATH` entry untouched**, even if Setup added them.
+
+The Windows installer is made with [Inno Setup](https://jrsoftware.org/) (© 1997–2026 Jordan Russell; portions © 2000–2026 Martijn Laan) and [RemObjects Pascal Script](https://www.remobjects.com/ps).
 
 ### Build from source
 
