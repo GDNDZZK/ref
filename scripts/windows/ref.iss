@@ -761,6 +761,7 @@ const
   MaintUnsafe = 13;
   MaintConflict = 14;
   MaintSpace = 15;
+  MaintRegistry = 17;
   MaintIO = 18;
   MaintRecovery = 19;
   MaxReport = 512;
@@ -799,6 +800,37 @@ begin
   Result := True;
 end;
 
+function ValidMaintFields(Verb: String; const Report: TMaintReport): Boolean;
+var
+  NoEntries: Boolean;
+begin
+  Result := False;
+  if (BoundId <> '') and (Report.InstallId <> '-') and (Report.InstallId <> BoundId) then exit;
+  if Report.Code <> 0 then begin
+    Result := True;  { Only the code and error location are authoritative. }
+    exit;
+  end;
+  if (Report.Field <> 'none') or (Report.OSError <> 0) then exit;
+  if (Verb = 'preflight') <> (Report.InstallId = '-') then exit;
+  if ((BoundId <> '') or (Verb = 'init')) and (Report.Created <> CreatedApp) then exit;
+  if not Report.Added and (Report.Existed or Report.Separator) then exit;
+  if (Verb <> 'remove-execute') and (Report.Kept <> 0) then exit;
+
+  NoEntries := not (Report.Added or Report.Desktop or Report.Menu);
+  if (Verb = 'preflight') or (Verb = 'init') or (Verb = 'remove-execute') then
+    Result := NoEntries and not Report.Pending
+  else if Verb = 'entries-plan' then
+    Result := NoEntries and Report.Pending  { Only a fresh plan may precede a PATH write. }
+  else if Verb = 'entries-commit' then
+    Result := not (Report.Pending or Report.Desktop or Report.Menu)
+  else if Verb = 'entries-shortcuts' then
+    Result := not Report.Pending
+  else if Verb = 'remove-plan' then
+    Result := Report.Pending
+  else
+    Result := (Verb = 'check') or (Verb = 'entries-read');
+end;
+
 function ParseMaintReport(Line, Verb: String; Code: Integer; var Report: TMaintReport): Boolean;
 var
   Parts, Names: TArrayOfString;
@@ -825,11 +857,6 @@ begin
      'identity|registry|path|desktop|menu|state|work|') = 0 then exit;
   if (Parts[4] <> '-') and not ValidInstallId(Parts[4]) then exit;
   if not ReadNumber(Parts[11], Report.Kept) or not ReadNumber(Parts[13], Report.OSError) then exit;
-  if Code = 0 then begin
-    if (Parts[3] <> 'none') or (Report.OSError <> 0) then exit;
-    if (Verb = 'preflight') <> (Parts[4] = '-') then exit;
-    if (BoundId <> '') and (Parts[4] <> BoundId) then exit;
-  end;
   Report.Code := Code;
   Report.Field := Parts[3];
   Report.InstallId := Parts[4];
@@ -840,7 +867,7 @@ begin
   Report.Desktop := Parts[9] = '1';
   Report.Menu := Parts[10] = '1';
   Report.Pending := Parts[12] = '1';
-  Result := True;
+  Result := ValidMaintFields(Verb, Report);
 end;
 
 function ReportError(const Report: TMaintReport): String;
@@ -862,10 +889,11 @@ var
   Output: TExecOutput;
   Code: Integer;
   LockedExe: TFileStream;
-  Empty: TMaintReport;
+  Parsed, Empty: TMaintReport;
 begin
   Result := False;
   Report := Empty;
+  Report.Code := MaintProtocolError;
   StageError := CustomMessage('MaintError') + ' (' + Verb + ')';
   if Verb = 'preflight' then begin
     if Exe <> PreflightExe then exit;
@@ -883,9 +911,11 @@ begin
     finally
       LockedExe.Free;
     end;
+    { The capture API strips line endings. CI checks the helper's raw LF/CRLF. }
     if Output.Error or (Length(Output.StdErr) <> 0) or (Length(Output.StdOut) <> 1) then exit;
-    if not ParseMaintReport(Output.StdOut[0], Verb, Code, Report) then exit;
+    if not ParseMaintReport(Output.StdOut[0], Verb, Code, Parsed) then exit;
     Log(Output.StdOut[0]);
+    Report := Parsed;
     Result := Code = 0;
     if Result then StageError := ''
     else StageError := ReportError(Report) + ' (' + Verb + ': ' + Report.Field + ')';
@@ -1070,10 +1100,6 @@ begin
     ' --uninstaller ' + AddQuotes(ExpandConstant('{uninstallexe}')) +
     ' --created-app ' + Bit(CreatedApp);
   if not RunMaintenance(MaintExe, 'init', Params, Report) then exit;
-  if Report.Pending or (Report.Created <> CreatedApp) then begin
-    StageError := CustomMessage('MaintError');
-    exit;
-  end;
   BoundId := Report.InstallId;
   Result := True;
 end;
@@ -1095,22 +1121,61 @@ begin
     (Report.Separator = (Added and InstallPlan.Paths.AddedSeparator));
 end;
 
+function EntryError(Code: Integer): Boolean;
+begin
+  Result := (Code = MaintBusy) or (Code = MaintUnsafe) or (Code = MaintConflict) or
+    (Code = MaintSpace) or (Code = MaintRegistry) or (Code = MaintIO);
+end;
+
+procedure RegistrationFailure(Reason: String; Added, UncertainWrite: Boolean);
+var
+  Report: TMaintReport;
+  Matches: Boolean;
+begin
+  if UncertainWrite then begin
+    { The PATH writer could not prove compensation. Leave our original intent pending. }
+    if not RunMaintenance(MaintExe, 'entries-read', '', Report) then exit;
+    Matches := Report.Pending and not (Report.Added or Report.Desktop or Report.Menu);
+  end else begin
+    if not RunMaintenance(MaintExe, 'check', '', Report) then exit;
+    Matches := ConfirmedPath(Report, Added);
+  end;
+  StageError := CustomMessage('MaintError');
+  if not Matches then exit;
+  StageError := Reason;
+  SetupResult := ExitRegistration;
+end;
+
 function ConfirmPath(Added: Boolean): Boolean;
 var
-  Params: String;
+  Params, Reason: String;
   Report: TMaintReport;
+  Attempt, Code: Integer;
 begin
-  Params := '--added ' + Bit(Added);
-  if RunMaintenance(MaintExe, 'entries-commit', Params, Report) then begin
-    Result := ConfirmedPath(Report, Added);
-    exit;
-  end;
-  { A lost reply is not proof of failure. Never roll back a confirmed entry. }
   Result := False;
-  if not RunMaintenance(MaintExe, 'entries-read', '', Report) then exit;
-  if Report.Pending then
-    if not RunMaintenance(MaintExe, 'entries-commit', Params, Report) then exit;
-  Result := ConfirmedPath(Report, Added);
+  Params := '--added ' + Bit(Added);
+  for Attempt := 1 to 2 do begin
+    if RunMaintenance(MaintExe, 'entries-commit', Params, Report) then begin
+      if ConfirmedPath(Report, Added) then begin
+        Result := True;
+        exit;
+      end;
+      StageError := CustomMessage('MaintError');
+    end;
+
+    { Read even after a contradictory success. A read cannot prove a failed flush. }
+    Reason := StageError;
+    Code := Report.Code;
+    if not RunMaintenance(MaintExe, 'entries-read', '', Report) then exit;
+    StageError := Reason;
+    if (Code <> 0) and not EntryError(Code) then exit;
+    if Report.Desktop or Report.Menu then exit;
+    if Report.Pending then begin
+      if Report.Added then exit;
+    end else if not ConfirmedPath(Report, Added) then exit;
+  end;
+  if EntryError(Code) and not Report.Pending then
+    RegistrationFailure(Reason, Added, False);
 end;
 
 function GitProgramId(Tree, Relative: String): String;
@@ -1173,6 +1238,21 @@ begin
   end;
 end;
 
+function RegisterShortcuts(Desktop, Menu, Added: Boolean): Boolean;
+var
+  Report: TMaintReport;
+  Params: String;
+begin
+  Params := '--desktop ' + Bit(Desktop) + ' --menu ' + Bit(Menu);
+  Result := RunMaintenance(MaintExe, 'entries-shortcuts', Params, Report);
+  if not Result then begin
+    if EntryError(Report.Code) then RegistrationFailure(StageError, Added, False);
+    exit;
+  end;
+  Result := ConfirmedPath(Report, Added) and (Report.Desktop = Desktop) and (Report.Menu = Menu);
+  if not Result then StageError := CustomMessage('MaintError');
+end;
+
 function RegisterPath(const Paths: TPathPlan): Boolean;
 var
   Params: String;
@@ -1184,40 +1264,30 @@ begin
   Params := '--added ' + Bit(Added) +
     ' --path-existed ' + Bit(Added and Paths.Before.Exists) +
     ' --added-separator ' + Bit(Added and Paths.AddedSeparator);
-  if not RunMaintenance(MaintExe, 'entries-plan', Params, Report) then exit;
-  if not Report.Pending then begin
-    StageError := CustomMessage('MaintError');
+  if not RunMaintenance(MaintExe, 'entries-plan', Params, Report) then begin
+    if EntryError(Report.Code) then RegistrationFailure(StageError, False, False);
     exit;
   end;
   if Length(Paths.Requested) <> 0 then begin
     if CheckGitSelection(InstallPlan) <> '' then begin
       { No write attempted: release only this transaction's intent. }
-      if not ConfirmPath(False) then Log(CustomMessage('MaintError'));
-      StageError := CustomMessage('GitChanged');
+      if ConfirmPath(False) then RegistrationFailure(CustomMessage('GitChanged'), False, False);
       exit;
     end;
     if not CommitPath(Paths) then begin
-      if not PathWriteUncertain then
-        if not ConfirmPath(False) then Log(CustomMessage('MaintError'));
-      StageError := CustomMessage('PathUncertain');
+      if PathWriteUncertain then begin
+        RegistrationFailure(CustomMessage('PathUncertain'), False, True);
+        exit;
+      end;
+      if not ConfirmPath(False) then exit;
+      if RegisterShortcuts(InstallPlan.WantDesktop, InstallPlan.WantStartMenu, False) then
+        RegistrationFailure(CustomMessage('PathUncertain'), False, False)
+      else StageError := CustomMessage('PathUncertain') + #13#10 + StageError;
       exit;
     end;
     ChangedEnvironment := Length(Paths.Added) <> 0;
   end;
   Result := ConfirmPath(Added);
-  if not Result then StageError := CustomMessage('PathUncertain');
-end;
-
-function RegisterShortcuts(Desktop, Menu: Boolean): Boolean;
-var
-  Report: TMaintReport;
-  Params: String;
-begin
-  Params := '--desktop ' + Bit(Desktop) + ' --menu ' + Bit(Menu);
-  Result := RunMaintenance(MaintExe, 'entries-shortcuts', Params, Report);
-  if not Result then exit;
-  Result := not Report.Pending and (Report.Desktop = Desktop) and (Report.Menu = Menu);
-  if not Result then StageError := CustomMessage('MaintError');
 end;
 
 procedure FinishInstall;
@@ -1225,24 +1295,27 @@ var
   EmptyPaths: TPathPlan;
 begin
   if not InitializeProduct then exit;
-  SetupResult := ExitRegistration;
   if InstallPlan.WantPortable then begin
     StagedGitId := GitProgramId(PendingGit.Root, GitWrapper);
     StagedBashId := GitProgramId(PendingGit.Root, GitShell);
     StageError := CheckGitSelection(InstallPlan);
-    if StageError <> '' then exit;
+    if StageError <> '' then begin
+      RegistrationFailure(StageError, False, False);
+      exit;
+    end;
     if not PublishPortable(PendingGit) then begin
       RollbackPortable(PendingGit);
-      if RegisterPath(EmptyPaths) then
-        if not RegisterShortcuts(False, False) then Log(StageError);
-      StageError := CustomMessage('GitFailed') + ': ' + InstallPlan.RootDir + '\git';
+      if not RegisterPath(EmptyPaths) then exit;
+      if not RegisterShortcuts(False, False, False) then exit;
+      RegistrationFailure(CustomMessage('GitFailed') + ': ' + InstallPlan.RootDir + '\git', False, False);
       exit;
     end;
   end;
   WizardForm.StatusLabel.Caption := CustomMessage('InstallEntries');
   WizardForm.FilenameLabel.Caption := InstallPlan.AppDir;
   if not RegisterPath(InstallPlan.Paths) then exit;
-  if not RegisterShortcuts(InstallPlan.WantDesktop, InstallPlan.WantStartMenu) then exit;
+  if not RegisterShortcuts(InstallPlan.WantDesktop, InstallPlan.WantStartMenu,
+    RefIncrement(InstallPlan.Paths)) then exit;
   SetupResult := 0;
 end;
 
@@ -1381,6 +1454,7 @@ begin
   if IsAdmin then StageError := CustomMessage('OrdinaryUser')
   else if RunMaintenance(MaintExe, 'check', '', Report) then begin
     BoundId := Report.InstallId;
+    CreatedApp := Report.Created;
     Result := True;
     exit;
   end;
@@ -1414,19 +1488,11 @@ var
 begin
   Result := False;
   if not RunMaintenance(MaintExe, 'remove-plan', '', Report) then exit;
-  if not Report.Pending then begin
-    StageError := CustomMessage('MaintError');
-    exit;
-  end;
   if not RemoveRefEntry(Report) then begin
     StageError := CustomMessage('PathUncertain');
     exit;
   end;
   if not RunMaintenance(MaintExe, 'remove-execute', '', Report) then exit;
-  if Report.Pending then begin
-    StageError := CustomMessage('MaintError');
-    exit;
-  end;
   KeptItems := Report.Kept;
   Result := True;
 end;
