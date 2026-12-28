@@ -27,23 +27,38 @@ impl Mock {
     }
 
     async fn run(&self, config: &Config) -> Result<Vec<u8>> {
-        follow(parse(ORIGIN)?, ORIGIN.into(), config, "build", self, async || Ok(())).await
+        follow(
+            parse(ORIGIN)?,
+            ORIGIN.into(),
+            config,
+            "build",
+            self,
+            async || Ok(()),
+        )
+        .await
     }
 }
 
 impl Transport for Mock {
     async fn resolve(&self, host: &str, port: u16) -> Result<Vec<SocketAddr>> {
         self.dns.borrow_mut().push(host.into());
-        Ok(self.answers.borrow_mut().pop_front().unwrap_or_else(|| {
-            vec![SocketAddr::new("1.1.1.1".parse().unwrap(), port)]
-        }))
+        Ok(self
+            .answers
+            .borrow_mut()
+            .pop_front()
+            .unwrap_or_else(|| vec![SocketAddr::new("1.1.1.1".parse().unwrap(), port)]))
     }
 
     async fn send(&self, request: Request, pinned: &[SocketAddr]) -> Result<Response> {
         assert_eq!(request.method(), reqwest::Method::GET);
         assert!(request.headers().is_empty());
-        self.requests.borrow_mut().push((request.url().to_string(), pinned.to_vec()));
-        self.replies.borrow_mut().pop_front().expect("unexpected GET")
+        self.requests
+            .borrow_mut()
+            .push((request.url().to_string(), pinned.to_vec()));
+        self.replies
+            .borrow_mut()
+            .pop_front()
+            .expect("unexpected GET")
     }
 }
 
@@ -57,15 +72,35 @@ async fn https_policy() {
         assert_eq!(validate_host(host), Err(Permission));
     }
     for addr in [
-        "0.0.0.0", "127.0.0.1", "10.0.0.1", "172.20.0.1", "192.168.0.1", "169.254.169.254",
-        "168.63.129.16", "100.100.100.200", "198.18.0.1", "198.51.100.1", "203.0.113.1",
-        "224.0.0.1", "240.0.0.1", "::1", "::ffff:127.0.0.1", "fc00::1", "fe80::1", "ff00::1",
-        "2001:db8::1", "2002::1", "64:ff9b::1",
+        "0.0.0.0",
+        "127.0.0.1",
+        "10.0.0.1",
+        "172.20.0.1",
+        "192.168.0.1",
+        "169.254.169.254",
+        "168.63.129.16",
+        "100.100.100.200",
+        "198.18.0.1",
+        "198.51.100.1",
+        "203.0.113.1",
+        "224.0.0.1",
+        "240.0.0.1",
+        "::1",
+        "::ffff:127.0.0.1",
+        "fc00::1",
+        "fe80::1",
+        "ff00::1",
+        "2001:db8::1",
+        "2002::1",
+        "64:ff9b::1",
     ] {
         assert!(!public(addr.parse().unwrap()), "{addr}");
     }
     let mock = Mock::default();
-    for raw in ["https://1.1.1.1:8443/a#test", "https://[2606:4700:4700::1111]:8443/a"] {
+    for raw in [
+        "https://1.1.1.1:8443/a#test",
+        "https://[2606:4700:4700::1111]:8443/a",
+    ] {
         let url = parse(raw).unwrap();
         assert!(url.fragment().is_none());
         assert_eq!(addresses(&url, &mock).await.unwrap()[0].port(), 8443);
@@ -77,7 +112,10 @@ async fn https_policy() {
 
 #[tokio::test]
 async fn cdn_redirects_revalidate_each_hop() {
-    let mut config = Config { proxy: ProxyConfig::Direct, ..Default::default() };
+    let mut config = Config {
+        proxy: ProxyConfig::Direct,
+        ..Default::default()
+    };
     let mock = Mock::default();
     mock.redirect(302, "/next");
     mock.redirect(307, "//cdn.example.org/img?sig=a%2Fb&k=2");
@@ -85,7 +123,10 @@ async fn cdn_redirects_revalidate_each_hop() {
     let jpeg = sample(image::ImageFormat::Jpeg);
     let response = HttpResponse::builder()
         .header("content-type", "application/octet-stream")
-        .header("content-disposition", "attachment; filename*=UTF-8''image.jpg")
+        .header(
+            "content-disposition",
+            "attachment; filename*=UTF-8''image.jpg",
+        )
         .body(jpeg.clone())
         .unwrap();
     mock.replies.borrow_mut().push_back(Ok(response.into()));
@@ -117,7 +158,9 @@ async fn cdn_redirects_revalidate_each_hop() {
     let mock = Mock::default();
     mock.redirect(303, "./second");
     let first = "1.1.1.1:443".parse().unwrap();
-    mock.answers.borrow_mut().extend([vec![first], vec![first, "[::1]:443".parse().unwrap()]]);
+    mock.answers
+        .borrow_mut()
+        .extend([vec![first], vec![first, "[::1]:443".parse().unwrap()]]);
     assert_eq!(mock.run(&config).await, Err(Permission));
     assert_eq!(mock.dns.borrow().len(), 2);
     assert_eq!(mock.requests.borrow().len(), 1);

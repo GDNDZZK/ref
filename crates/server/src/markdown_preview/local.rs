@@ -95,14 +95,20 @@ pub(super) fn read_local(
 ) -> Result<Vec<u8>> {
     check(cfg, agent, path)?;
     let input = cwd.join(path);
+    #[cfg(unix)]
     let target = resolve(&input)?;
+    #[cfg(windows)]
+    let (target, handle) = pin_target(&input)?;
     check(cfg, agent, &target)?;
     if let Some(root) = sandbox
         && !target.starts_with(resolve(root)?)
     {
         return Err(Permission);
     }
+    #[cfg(unix)]
     let file = open_checked(&target)?;
+    #[cfg(windows)]
+    let file = reopen(&handle)?;
     if resolve(&input)? != target {
         return Err(Permission);
     }
@@ -159,13 +165,23 @@ fn open_checked(target: &Path) -> Result<File> {
 
 #[cfg(windows)]
 fn resolve(path: &Path) -> Result<PathBuf> {
-    use std::os::windows::ffi::OsStrExt;
-    use std::os::windows::fs::MetadataExt;
-    use std::path::{Component, Prefix};
-    use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_REPARSE_POINT, GetDriveTypeW};
+    pin_target(path).map(|(path, _)| path)
+}
 
-    // Check link destinations before following them, including mapped network drives.
+#[cfg(windows)]
+fn pin_target(path: &Path) -> Result<(PathBuf, File)> {
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use std::path::{Component, Prefix};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_READ_ATTRIBUTES, FILE_SHARE_READ, GetDriveTypeW,
+    };
+
+    // Keep ancestors pinned against replacement until we hold the target handle.
+    // Inspect each reparse point itself before allowing any traversal through it.
     let mut pending = path.to_owned();
+    let mut guards = Vec::new();
     for _ in 0..64 {
         let mut parts = pending.components();
         let Some(Component::Prefix(prefix)) = parts.next() else {
@@ -186,38 +202,60 @@ fn resolve(path: &Path) -> Result<PathBuf> {
                 current.pop();
                 continue;
             }
+            let name = part.as_os_str().to_str().ok_or(Permission)?;
+            if name.contains(':') || device_name(name) || name.ends_with([' ', '.']) {
+                return Err(Permission);
+            }
             current.push(part);
-            let meta = fs::symlink_metadata(&current).map_err(|_| Unavailable)?;
+            let file = File::options()
+                .access_mode(FILE_READ_ATTRIBUTES)
+                .share_mode(FILE_SHARE_READ)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+                .open(&current)
+                .map_err(|_| Unavailable)?;
+            let meta = file.metadata().map_err(|_| Unavailable)?;
             if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
                 let link = fs::read_link(&current).map_err(|_| Permission)?;
                 current.pop();
                 next = Some(current.join(dunce::simplified(&link)).join(parts.as_path()));
+                guards.push(file);
                 break;
             }
+            if parts.as_path().as_os_str().is_empty() {
+                return Ok((handle_path(&file)?, file));
+            }
+            guards.push(file);
         }
-        let Some(link) = next else {
-            return dunce::canonicalize(current).map_err(|_| Unavailable);
-        };
-        pending = link;
+        pending = next.ok_or(Permission)?;
     }
     Err(Permission)
 }
 
 #[cfg(windows)]
-fn open_checked(target: &Path) -> Result<File> {
+fn reopen(handle: &File) -> Result<File> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle};
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_GENERIC_READ, FILE_SHARE_READ, ReOpenFile};
+
+    if !handle.metadata().map_err(|_| Unavailable)?.is_file() {
+        return Err(Permission);
+    }
+    // SAFETY: the metadata handle stays live. ReOpenFile refers to the same file object.
+    let raw = unsafe { ReOpenFile(handle.as_raw_handle(), FILE_GENERIC_READ, FILE_SHARE_READ, 0) };
+    if raw == INVALID_HANDLE_VALUE {
+        return Err(Unavailable);
+    }
+    // SAFETY: the returned handle is valid and newly owned.
+    Ok(unsafe { File::from_raw_handle(raw) })
+}
+
+#[cfg(windows)]
+fn handle_path(file: &File) -> Result<PathBuf> {
     use std::ffi::OsString;
     use std::os::windows::ffi::OsStringExt;
-    use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Storage::FileSystem::{
-        FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, GetFinalPathNameByHandleW,
-    };
-    let file = File::options()
-        .read(true)
-        .share_mode(FILE_SHARE_READ)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(target)
-        .map_err(|_| Unavailable)?;
+    use windows_sys::Win32::Storage::FileSystem::GetFinalPathNameByHandleW;
+
     let mut name = vec![0u16; 32768];
     // SAFETY: the handle is live and name has the declared writable capacity.
     let len = unsafe {
@@ -232,8 +270,5 @@ fn open_checked(target: &Path) -> Result<File> {
         return Err(Permission);
     }
     let actual = PathBuf::from(OsString::from_wide(&name[..len]));
-    if dunce::simplified(&actual) != target {
-        return Err(Permission);
-    }
-    Ok(file)
+    Ok(dunce::simplified(&actual).to_owned())
 }

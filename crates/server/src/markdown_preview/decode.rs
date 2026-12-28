@@ -1,6 +1,8 @@
+mod webp;
+
 use super::{ImageData, InvalidImage, Limit, MAX_BYTES, PreviewError, Result};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use image::codecs::jpeg::{JpegDecoder, JpegEncoder};
+use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::{PngDecoder, PngEncoder};
 use image::codecs::webp::WebPDecoder;
 use image::{AnimationDecoder, DynamicImage, ImageDecoder, ImageError, Limits};
@@ -66,16 +68,47 @@ impl Write for Output {
     }
 }
 
-fn still(mut decoder: impl ImageDecoder, jpeg: bool, output: &mut Output) -> Result<()> {
+fn jpeg(bytes: &[u8], output: &mut Output) -> Result<()> {
+    use image::metadata::Orientation;
+    use zune_jpeg::zune_core::bytestream::ZCursor;
+    use zune_jpeg::zune_core::colorspace::ColorSpace;
+    use zune_jpeg::zune_core::options::DecoderOptions;
+
+    // The image wrapper sets strict_mode(false) and may accept a truncated scan.
+    if !bytes.ends_with(&[0xff, 0xd9]) {
+        return Err(InvalidImage);
+    }
+    let options = DecoderOptions::default()
+        .set_strict_mode(true)
+        .set_max_width(u16::MAX as usize)
+        .set_max_height(u16::MAX as usize)
+        .jpeg_set_out_colorspace(ColorSpace::RGB);
+    let mut decoder = zune_jpeg::JpegDecoder::new_with_options(ZCursor::new(bytes), options);
+    decoder.decode_headers().map_err(|_| InvalidImage)?;
+    let (w, h) = decoder.dimensions().ok_or(InvalidImage)?;
+    let (w, h) = (w as u32, h as u32);
+    raster(w, h)?;
+    let data = decoder.decode().map_err(|_| InvalidImage)?;
+    let mut image = match decoder.output_colorspace() {
+        Some(ColorSpace::Luma) => {
+            DynamicImage::ImageLuma8(image::GrayImage::from_raw(w, h, data).ok_or(InvalidImage)?)
+        }
+        Some(ColorSpace::RGB) => {
+            DynamicImage::ImageRgb8(image::RgbImage::from_raw(w, h, data).ok_or(InvalidImage)?)
+        }
+        _ => return Err(InvalidImage),
+    };
+    if let Some(orientation) = decoder.exif().and_then(|data| Orientation::from_exif_chunk(data)) {
+        image.apply_orientation(orientation);
+    }
+    image.write_with_encoder(JpegEncoder::new_with_quality(output, 92)).map_err(image_error)
+}
+
+fn still(mut decoder: impl ImageDecoder, output: &mut Output) -> Result<()> {
     let orientation = decoder.orientation().map_err(image_error)?;
     let mut image = DynamicImage::from_decoder(decoder).map_err(image_error)?;
     image.apply_orientation(orientation);
-    if jpeg {
-        image.write_with_encoder(JpegEncoder::new_with_quality(output, 92))
-    } else {
-        image.write_with_encoder(PngEncoder::new(output))
-    }
-    .map_err(image_error)
+    image.write_with_encoder(PngEncoder::new(output)).map_err(image_error)
 }
 
 /// Preserve palette indices, transparency, disposal and timing, but not arbitrary extensions.
@@ -169,14 +202,7 @@ fn transcode(bytes: &[u8], output: &mut Output, gui: bool) -> Result<()> {
     let input = Cursor::new(bytes);
     match ref_tools::image_mime(bytes) {
         Some("image/gif") => gif(bytes, output),
-        Some("image/jpeg") => {
-            if !bytes.windows(2).any(|b| b == [0xff, 0xd9]) {
-                return Err(InvalidImage);
-            }
-            let mut decoder = JpegDecoder::new(input).map_err(image_error)?;
-            check(&mut decoder)?;
-            still(decoder, true, output)
-        }
+        Some("image/jpeg") => jpeg(bytes, output),
         Some("image/png") => {
             if !bytes.ends_with(b"\0\0\0\0IEND\xaeB`\x82") {
                 return Err(InvalidImage);
@@ -184,28 +210,25 @@ fn transcode(bytes: &[u8], output: &mut Output, gui: bool) -> Result<()> {
             let mut decoder = PngDecoder::with_limits(input, limits()).map_err(image_error)?;
             check(&mut decoder)?;
             if !decoder.is_apng().map_err(image_error)? {
-                return still(decoder, false, output);
+                return still(decoder, output);
             }
             let cost = decoder.total_bytes();
             let frames = animation(decoder.apng().map_err(image_error)?, cost)?;
             clean_animation(bytes, false, frames, output)
         }
         Some("image/webp") => {
-            let len = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
-            if len + 8 != bytes.len() {
-                return Err(InvalidImage);
-            }
+            webp::preflight(bytes)?;
             let mut decoder = WebPDecoder::new(input).map_err(image_error)?;
             check(&mut decoder)?;
             if !decoder.has_animation() {
-                return still(decoder, false, output);
+                return still(decoder, output);
             }
             let (width, height) = decoder.dimensions();
             let frames = animation(decoder, raster(width, height)?)?;
             if gui {
                 // Qt packages without qwebp still get the composed first frame.
                 let first = WebPDecoder::new(Cursor::new(bytes)).map_err(image_error)?;
-                return still(first, false, output);
+                return still(first, output);
             }
             clean_animation(bytes, true, frames, output)
         }

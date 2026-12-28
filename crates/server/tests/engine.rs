@@ -12,14 +12,21 @@ async fn markdown_preview_is_bound_to_finished_text() {
     use ref_server::api::handle;
     use sha2::{Digest, Sha256};
 
-    let handler: Handler = Arc::new(|_, _| Reply::Text("![image](a.png) `[![](b)]` [link](c)".into()));
+    let handler: Handler =
+        Arc::new(|_, _| Reply::Text("![image](a.png) `[![](b)]` [link](c)".into()));
     let (_mock, hub, work, s) = run_turn(handler, "markdown-preview").await;
-    image::DynamicImage::new_rgba8(2, 2).save(work.join("a.png")).unwrap();
+    image::DynamicImage::new_rgba8(2, 2)
+        .save(work.join("a.png"))
+        .unwrap();
     prompt(&hub, &s, "show image");
     wait_idle(&s).await;
     let msgs = messages(&s);
     let assistant = &msgs[1];
-    let part = assistant.parts.iter().position(|p| matches!(p, Part::Text { .. })).unwrap();
+    let part = assistant
+        .parts
+        .iter()
+        .position(|p| matches!(p, Part::Text { .. }))
+        .unwrap();
     let conn = hello_conn(&hub);
     conn.lock().frontend = true;
     let request = |sid: &str, mid: &str, index: usize, src: &str| Request::GetImage {

@@ -41,6 +41,7 @@ rusqlite.workspace = true
 base64.workspace = true
 image.workspace = true
 gif = "0.14"
+zune-jpeg = "0.5"
 pulldown-cmark = { version = "0.13", default-features = false }
 percent-encoding = "2"
 hyper-util = { workspace = true, features = ["client-proxy", "client-proxy-system"] }

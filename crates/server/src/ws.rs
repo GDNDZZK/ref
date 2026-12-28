@@ -2,7 +2,7 @@
 
 use crate::hub::{Conn, Hub, PreviewPermits};
 use crate::util::lock;
-use futures_util::stream::{SplitSink, SplitStream};
+use futures_util::stream::SplitStream;
 use futures_util::{SinkExt, StreamExt};
 use ref_proto::{ClientFrame, InstanceInfo, Request, RestoreOffer, ServerFrame};
 use serde::Serialize;
@@ -11,7 +11,6 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::task::JoinHandle;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message as WsMsg;
 use tokio_tungstenite::tungstenite::handshake::server::{
@@ -42,6 +41,7 @@ const CLOSE_GRACE: Duration = Duration::from_millis(50);
 
 /// Time the writer task gets to finish after the connection ended.
 const WRITER_JOIN_TIMEOUT: Duration = Duration::from_secs(2);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// `--allow-host` entry that admits every host.
 const WILDCARD_HOST: &str = "*";
@@ -207,12 +207,20 @@ async fn handle_conn(hub: Arc<Hub>, stream: TcpStream, peer: SocketAddr, auth: A
     }
     tracing::info!(%peer, conn = conn.id, "connection opened");
     let (sink, source) = ws.split();
-    let writer = spawn_writer(conn.clone(), sink);
+    let mut writer = tokio::spawn(write_loop(conn.clone(), sink, WRITE_TIMEOUT));
     read_loop(&hub, &conn, source, &auth, query_role).await;
     tracing::info!(conn = conn.id, "connection closed");
     finish(&hub, &conn);
-    // Best effort: a writer that does not finish in time is abandoned with the connection.
-    let _ = tokio::time::timeout(WRITER_JOIN_TIMEOUT, writer).await;
+    let joined = match tokio::time::timeout(WRITER_JOIN_TIMEOUT, &mut writer).await {
+        Ok(result) => result,
+        Err(_) => {
+            writer.abort();
+            writer.await
+        }
+    };
+    if joined.is_err() {
+        tracing::warn!(conn = conn.id, "websocket writer terminated");
+    }
 }
 
 /// WebSocket handshake with the token check of the URL. Returns the stream and the role
@@ -261,45 +269,48 @@ async fn accept_ws(
 }
 
 /// Sends the queued frames of the connection until it is killed or the client is too slow.
-fn spawn_writer(
-    conn: Arc<Conn>,
-    mut sink: SplitSink<WebSocketStream<TcpStream>, WsMsg>,
-) -> JoinHandle<()> {
-    tokio::spawn(async move {
-        loop {
-            tokio::select! {
-                _ = conn.out.notify.notified() => {}
-                _ = conn.kill.cancelled() => {}
-            }
-            if conn.out.only_deltas() && !conn.kill.is_cancelled() {
-                tokio::time::sleep(DELTA_COALESCE_WAIT).await;
-            }
-            if conn.out.overflow.load(std::sync::atomic::Ordering::SeqCst) {
-                tracing::warn!(conn = conn.id, "client too slow; dropping connection");
-                // The connection is dropped anyway; a failed close handshake changes nothing.
-                let _ = sink.close().await;
-                conn.kill.cancel();
-                return;
-            }
-            let batch = conn.out.take();
-            for (f, _) in &batch {
-                let txt = serde_json::to_string(f).expect("ServerFrame serializes");
-                if sink.feed(WsMsg::text(txt)).await.is_err() {
-                    conn.kill.cancel();
-                    return;
+async fn write_loop<S>(conn: Arc<Conn>, mut sink: S, deadline: Duration)
+where
+    S: futures_util::Sink<WsMsg> + Unpin,
+{
+    loop {
+        tokio::select! {
+            _ = conn.out.notify.notified() => {}
+            _ = conn.kill.cancelled() => break,
+        }
+        if conn.out.only_deltas() && !conn.kill.is_cancelled() {
+            tokio::time::sleep(DELTA_COALESCE_WAIT).await;
+        }
+        if conn.out.overflow.load(std::sync::atomic::Ordering::SeqCst) {
+            tracing::warn!(conn = conn.id, "client too slow; dropping connection");
+            break;
+        }
+        let flush = async {
+            for (frame, permits) in conn.out.take() {
+                let txt = serde_json::to_string(&frame).expect("ServerFrame serializes");
+                sink.feed(WsMsg::text(txt)).await?;
+                if permits.is_some() {
+                    sink.flush().await?;
+                    drop(permits);
                 }
             }
-            if sink.flush().await.is_err() {
-                conn.kill.cancel();
-                return;
+            sink.flush().await
+        };
+        tokio::select! {
+            biased;
+            result = tokio::time::timeout(deadline, flush) => {
+                if !matches!(result, Ok(Ok(()))) {
+                    break;
+                }
             }
-            if conn.kill.is_cancelled() {
-                // The connection is going away; a failed close handshake changes nothing.
-                let _ = sink.close().await;
-                return;
-            }
+            _ = conn.kill.cancelled() => break,
         }
-    })
+        if conn.kill.is_cancelled() {
+            break;
+        }
+    }
+    conn.kill.cancel();
+    drop(conn.out.take());
 }
 
 /// Reads client frames until the connection ends: the hello first, then requests.
@@ -620,6 +631,39 @@ mod tests {
     >;
 
     #[tokio::test]
+    async fn stalled_writer_releases_preview_slots() {
+        use tokio::io::AsyncReadExt;
+        use tokio_tungstenite::tungstenite::protocol::Role;
+
+        let name = format!("ref-stall-{}", crate::util::random_hex(6));
+        let hub = Hub::new(crate::HubOptions::new(std::env::temp_dir().join(name)));
+        let slots = hub.preview_slots.available_permits();
+        for cancel in [true, false] {
+            let conn = hub.add_conn();
+            let (writer, mut peer) = tokio::io::duplex(16);
+            let ws = WebSocketStream::from_raw_socket(writer, Role::Server, None).await;
+            let permits = (
+                conn.preview_slots.clone().try_acquire_owned().unwrap(),
+                hub.preview_slots.clone().try_acquire_owned().unwrap(),
+            );
+            let result = Ok(json!({"data": "a".repeat(1024)}));
+            send_rpc_result(&conn, Some(1), result, Some(permits));
+            let deadline = if cancel { WRITE_TIMEOUT } else { Duration::from_millis(100) };
+            let writer = tokio::spawn(write_loop(conn.clone(), ws, deadline));
+            peer.read_u8().await.unwrap();
+            if cancel {
+                conn.kill.cancel();
+            }
+            tokio::time::timeout(WRITER_JOIN_TIMEOUT, writer).await.unwrap().unwrap();
+            assert!(conn.kill.is_cancelled());
+            assert_eq!(hub.preview_slots.available_permits(), slots);
+            let other = hub.add_conn();
+            assert!(other.preview_slots.try_acquire().is_ok());
+            assert!(hub.preview_slots.try_acquire().is_ok());
+        }
+    }
+
+    #[tokio::test]
     async fn slow_preview_does_not_block_ping() {
         let name = format!("ref-preview-{}", crate::util::random_hex(6));
         let hub = Hub::new(crate::HubOptions::new(std::env::temp_dir().join(name)));
@@ -638,11 +682,15 @@ mod tests {
             };
             dispatch_preview(&hub, &conn, frame);
         }
-        let pong = crate::api::handle(&hub, &conn, Request::Ping).await.unwrap();
+        let pong = crate::api::handle(&hub, &conn, Request::Ping)
+            .await
+            .unwrap();
         assert_eq!(pong, json!({}));
         assert_eq!(conn.preview_slots.available_permits(), 0);
         let frames = conn.out.drain();
-        assert!(matches!(&frames[..], [ServerFrame::Response { id: 3, code: Some(code), .. }] if code == "preview_busy"));
+        assert!(
+            matches!(&frames[..], [ServerFrame::Response { id: 3, code: Some(code), .. }] if code == "preview_busy")
+        );
         conn.kill.cancel();
         tokio::task::yield_now().await;
         assert_eq!(hub.preview_slots.available_permits(), slots);

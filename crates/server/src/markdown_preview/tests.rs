@@ -92,7 +92,10 @@ fn local_permissions_cover_input_and_target() {
     );
     let denied = json!({"read":{(full):"deny"}});
     assert_eq!(read(&cwd, "./%61", denied), Err(Permission));
-    assert_eq!(read(&cwd, "missing", json!({"read":"ask"})), Err(Permission));
+    assert_eq!(
+        read(&cwd, "missing", json!({"read":"ask"})),
+        Err(Permission)
+    );
     #[cfg(unix)]
     {
         use std::os::unix::fs::symlink;
@@ -112,7 +115,9 @@ fn local_permissions_cover_input_and_target() {
 
 pub(super) fn sample(format: ImageFormat) -> Vec<u8> {
     let mut bytes = Cursor::new(Vec::new());
-    DynamicImage::new_rgba8(2, 2).write_to(&mut bytes, format).unwrap();
+    DynamicImage::new_rgba8(2, 2)
+        .write_to(&mut bytes, format)
+        .unwrap();
     bytes.into_inner()
 }
 
@@ -137,7 +142,12 @@ fn decode_limits() {
     use decode::decode_preview;
     use image::codecs::gif::{GifDecoder, GifEncoder};
     use image::codecs::webp::WebPDecoder;
-    for format in [ImageFormat::Png, ImageFormat::Jpeg, ImageFormat::Gif, ImageFormat::WebP] {
+    for format in [
+        ImageFormat::Png,
+        ImageFormat::Jpeg,
+        ImageFormat::Gif,
+        ImageFormat::WebP,
+    ] {
         let input = sample(format);
         let image = decode_preview(&input, false).unwrap();
         let bytes = STANDARD.decode(image.data).unwrap();
@@ -155,7 +165,9 @@ fn decode_limits() {
     {
         let mut encoder = GifEncoder::new(&mut gif);
         for _ in 0..2 {
-            encoder.encode_frame(image::Frame::new(image::RgbaImage::new(2, 2))).unwrap();
+            encoder
+                .encode_frame(image::Frame::new(image::RgbaImage::new(2, 2)))
+                .unwrap();
         }
     }
     let image = decode_preview(&gif, false).unwrap();
@@ -169,4 +181,68 @@ fn decode_limits() {
     assert_eq!(decoded.into_frames().collect_frames().unwrap().len(), 2);
     assert_eq!(decode_preview(&webp, true).unwrap().mime, "image/png");
     assert_eq!(decode_preview(&vec![0; MAX_BYTES + 1], false), Err(Limit));
+}
+
+#[test]
+fn truncated_jpeg_with_embedded_eoi_is_not_a_preview() {
+    let mut image = sample(ImageFormat::Jpeg);
+    let thumbnail = sample(ImageFormat::Jpeg);
+    let len = (thumbnail.len() + 2) as u16;
+    let mut app = vec![0xff, 0xe2];
+    app.extend_from_slice(&len.to_be_bytes());
+    app.extend(thumbnail);
+    image.splice(2..2, app);
+    image.truncate(image.len() - 2);
+    assert_eq!(decode::decode_preview(&image, false), Err(InvalidImage));
+}
+
+#[test]
+fn reject_mismatched_webp_before_decoding() {
+    let mut oversized = animated_webp();
+    let index = oversized.windows(4).rposition(|v| v == b"VP8L").unwrap();
+    oversized[index + 9..index + 13].copy_from_slice(&0x0fff_ffffu32.to_le_bytes());
+    for gui in [false, true] {
+        assert_eq!(decode::decode_preview(&oversized, gui), Err(Limit));
+    }
+    let mut bad_length = animated_webp();
+    bad_length[index + 4..index + 8].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert_eq!(decode::decode_preview(&bad_length, false), Err(InvalidImage));
+    for tail in [b"EXIF\xff\xff\xff\xff".as_slice(), b"XMP \x01\0\0\0ab"] {
+        let mut metadata = animated_webp();
+        metadata.extend_from_slice(tail);
+        let len = (metadata.len() - 8) as u32;
+        metadata[4..8].copy_from_slice(&len.to_le_bytes());
+        assert_eq!(decode::decode_preview(&metadata, false), Err(InvalidImage));
+    }
+    let mut nested = animated_webp();
+    nested.extend_from_slice(&[0; 2]);
+    let len = (nested.len() - 8) as u32;
+    nested[4..8].copy_from_slice(&len.to_le_bytes());
+    let frame_len = (nested.len() - index + 16) as u32;
+    nested[index - 20..index - 16].copy_from_slice(&frame_len.to_le_bytes());
+    assert_eq!(decode::decode_preview(&nested, false), Err(InvalidImage));
+    let mut static_vp8 = animated_webp()[..30].to_vec();
+    static_vp8[20] = 0;
+    static_vp8.extend_from_slice(b"VP8 \x0a\0\0\0\0\0\0\x9d\x01\x2a\xff\x3f\xff\x3f");
+    let len = (static_vp8.len() - 8) as u32;
+    static_vp8[4..8].copy_from_slice(&len.to_le_bytes());
+    assert_eq!(decode::decode_preview(&static_vp8, true), Err(Limit));
+}
+
+#[test]
+fn tall_png_and_animation_work_limits() {
+    let mut png = Cursor::new(Vec::new());
+    DynamicImage::new_rgba8(1, 32768)
+        .write_to(&mut png, ImageFormat::Png)
+        .unwrap();
+    assert!(decode::decode_preview(png.get_ref(), false).is_ok());
+    let mut bytes = Vec::new();
+    {
+        let mut encoder = gif::Encoder::new(&mut bytes, 4096, 4096, &[0; 6]).unwrap();
+        let frame = gif::Frame::from_indexed_pixels(1, 1, vec![0], None);
+        for _ in 0..9 {
+            encoder.write_frame(&frame).unwrap();
+        }
+    }
+    assert_eq!(decode::decode_preview(&bytes, false), Err(Limit));
 }
