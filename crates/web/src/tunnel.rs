@@ -1036,11 +1036,12 @@ mod tests {
     use crate::upstream::Upstream;
     use axum::Router;
     use axum::routing::get;
-    use tokio::io::AsyncReadExt as _;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, DuplexStream};
     use tokio::net::TcpListener;
     use tokio::sync::oneshot;
     use tokio::time::timeout;
     use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
+    use tokio_tungstenite::tungstenite::handshake::client::Request as ClientRequest;
 
     const TEST_HEARTBEAT: Heartbeat = Heartbeat {
         ping_interval: Duration::from_millis(50),
@@ -1271,6 +1272,42 @@ mod tests {
     type TestPipe = tokio::io::Join<tokio::io::DuplexStream, tokio::io::DuplexStream>;
     type TestPage = tokio_tungstenite::WebSocketStream<TestPipe>;
 
+    fn upgrade_request() -> ClientRequest {
+        let mut request = format!("ws://{LOOPBACK}/ws").into_client_request().unwrap();
+        request
+            .headers_mut()
+            .insert(ORIGIN, format!("http://{LOOPBACK}").parse().unwrap());
+        request
+    }
+
+    async fn narrow_client(
+        request: ClientRequest,
+        mut down_read: DuplexStream,
+        up_write: DuplexStream,
+    ) -> Result<TestPage, WsError> {
+        // Tungstenite rejects a handshake split into too many tiny reads.
+        // Coalesce only the HTTP head; leave even the first WS byte in the
+        // real one-byte pipe so it still blocks the server's frame write.
+        let (head_read, mut head_write) = tokio::io::duplex(PRE_AUTH_BUFFER);
+        let client = tokio_tungstenite::client_async(request, tokio::io::join(head_read, up_write));
+        let relay = async move {
+            let mut head = Vec::with_capacity(PRE_AUTH_BUFFER);
+            loop {
+                head.push(down_read.read_u8().await?);
+                if head.ends_with(b"\r\n\r\n") {
+                    head_write.write_all(&head).await?;
+                    return Ok(down_read);
+                }
+                if head.len() == PRE_AUTH_BUFFER {
+                    return Err(WsError::Io(std::io::ErrorKind::InvalidData.into()));
+                }
+            }
+        };
+        let ((mut page, _response), down_read) = tokio::try_join!(client, relay)?;
+        *page.get_mut().reader_mut() = down_read;
+        Ok(page)
+    }
+
     async fn test_upgrade<F>(
         window: usize,
         handler: impl Fn(Request) -> F + Send + 'static,
@@ -1292,10 +1329,10 @@ mod tests {
                 .await
                 .unwrap();
         });
-        let mut request = format!("ws://{LOOPBACK}/ws").into_client_request().unwrap();
-        request
-            .headers_mut()
-            .insert(ORIGIN, format!("http://{LOOPBACK}").parse().unwrap());
+        let request = upgrade_request();
+        if window == 1 {
+            return narrow_client(request, down_read, up_write).await;
+        }
         let client = tokio::io::join(down_read, up_write);
         tokio_tungstenite::client_async(request, client)
             .await
@@ -1543,6 +1580,24 @@ mod tests {
         }
     }
 
+    async fn rejected_narrow(head: &[u8], eof: bool) -> WsError {
+        let (_up_read, up_write) = tokio::io::duplex(FAST_BYTES);
+        let (down_read, mut down_write) = tokio::io::duplex(1);
+        let client = narrow_client(upgrade_request(), down_read, up_write);
+        // Borrow the writer so non-EOF cases have to finish with it still open.
+        let reply = async {
+            down_write.write_all(head).await.unwrap();
+            if eof {
+                down_write.shutdown().await.unwrap();
+            }
+        };
+        let (result, ()) = tokio::join!(client, reply);
+        let Err(error) = result else {
+            panic!("unexpected upgrade success");
+        };
+        error
+    }
+
     #[tokio::test]
     async fn upgrade_registration_is_fenced() {
         let stop = CancellationToken::new();
@@ -1593,6 +1648,31 @@ mod tests {
                 .await
                 .is_err()
         );
+
+        timeout(WAIT, async {
+            use std::io::ErrorKind;
+            use tokio_tungstenite::tungstenite::error::ProtocolError;
+
+            let short = rejected_narrow(b"HTTP/1.1 101\r\n", true).await;
+            assert!(matches!(short, WsError::Io(e) if e.kind() == ErrorKind::UnexpectedEof));
+            let full = rejected_narrow(&[b'x'; PRE_AUTH_BUFFER], false).await;
+            assert!(matches!(full, WsError::Io(e) if e.kind() == ErrorKind::InvalidData));
+
+            let mut head = b"HTTP/1.1 503 Service Unavailable\r\nX-Pad: ".to_vec();
+            head.resize(PRE_AUTH_BUFFER - 4, b'x');
+            head.extend_from_slice(b"\r\n\r\n");
+            let limit = rejected_narrow(&head, false).await;
+            assert!(
+                matches!(limit, WsError::Http(r) if r.status() == StatusCode::SERVICE_UNAVAILABLE)
+            );
+            let bad = rejected_narrow(b"HTTP/1.1 101 Switching Protocols\r\n\r\n", false).await;
+            assert!(matches!(
+                bad,
+                WsError::Protocol(ProtocolError::MissingUpgradeWebSocketHeader)
+            ));
+        })
+        .await
+        .unwrap();
     }
 
     async fn stage_sockets() -> (TestPage, BrowserSocket) {
