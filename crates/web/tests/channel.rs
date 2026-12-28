@@ -478,18 +478,29 @@ impl Pair {
     }
 
     async fn small(&mut self, id: u64) {
-        let value = json!({"op":"get_config","id":id});
-        send_checked(&mut self.page, Kind::Text, value.to_string().as_bytes()).await;
-        let text = loop {
-            match next_message(&mut self.peer).await {
-                Message::Ping(_) => self.peer.flush().await.unwrap(),
-                Message::Text(text) => break text,
-                _ => panic!("missing small RPC"),
+        // A pending probe precedes this request in FIFO order. While the id is
+        // outstanding there is no new probe, and the full reply resets its clock.
+        let deadline = Instant::now() + STEP_TIMEOUT;
+        tokio::time::timeout_at(deadline.into(), async {
+            let value = json!({"op":"get_config","id":id});
+            send_checked(&mut self.page, Kind::Text, value.to_string().as_bytes()).await;
+            let mut frame = next_message(&mut self.peer).await;
+            if let Message::Ping(data) = frame {
+                let serial = u64::from_be_bytes(data.as_ref().try_into().unwrap());
+                assert_ne!(serial, 0);
+                self.peer.flush().await.unwrap();
+                frame = next_message(&mut self.peer).await;
             }
-        };
-        assert_eq!(serde_json::from_str::<Value>(&text).unwrap(), value);
-        self.reply(json!({"kind":"response","id":id,"ok":true,"result":{}}))
-            .await;
+            let Message::Text(text) = frame else {
+                panic!("missing small RPC");
+            };
+            assert_eq!(serde_json::from_str::<Value>(&text).unwrap(), value);
+            self.reply(json!({"kind":"response","id":id,"ok":true,"result":{}}))
+                .await;
+        })
+        .await
+        .unwrap();
+        assert!(Instant::now() <= deadline);
     }
 
     async fn close(mut self) {
@@ -533,17 +544,41 @@ async fn stop_cleanly(env: &Env, mut web: Web) {
     let record = env.state_dir().join(format!("web/instances/{pid}.json"));
     assert!(record.exists());
     assert!(child_pids(pid).is_empty());
-    let start = Instant::now();
+    let deadline = Instant::now() + STEP_TIMEOUT;
     assert!(ref_sys::terminate(pid));
-    assert!(web.wait_exit().await.success());
-    assert!(start.elapsed() <= STEP_TIMEOUT);
+    let status = tokio::time::timeout_at(deadline.into(), web.wait_exit())
+        .await
+        .unwrap();
+    assert!(Instant::now() <= deadline);
+    assert_eq!(status.code(), Some(0));
     assert!(process_gone(pid));
-    assert!(!record.exists());
-    let err = TcpStream::connect((LOOPBACK, web.port)).await.unwrap_err();
+    assert!(!record.try_exists().unwrap());
+    let listener = TcpStream::connect((LOOPBACK, web.port));
+    let err = tokio::time::timeout_at(deadline.into(), listener)
+        .await
+        .unwrap()
+        .unwrap_err();
     assert_eq!(err.kind(), std::io::ErrorKind::ConnectionRefused);
-    let warnings = web.stderr();
-    assert!(!warnings.contains("HTTP drain timed out"));
-    assert!(!warnings.contains("some tabs did not close"));
+
+    // One Web per Env here. Web::stderr defaults to empty on a failed read,
+    // which cannot establish the absence of either drain warning.
+    let mut logs = std::fs::read_dir(&env.dir)
+        .unwrap()
+        .map(Result::unwrap)
+        .filter(|entry| {
+            let name = entry.file_name();
+            let name = name.to_str().unwrap();
+            name.starts_with("stderr-") && name.ends_with(".log")
+        });
+    let warnings = std::fs::read_to_string(logs.next().unwrap().path()).unwrap();
+    assert!(logs.next().is_none());
+    for warning in [
+        "ref-web: HTTP drain timed out; closing remaining connections on exit",
+        "ref-web: some tabs did not close in time",
+    ] {
+        assert_eq!(warnings.lines().filter(|line| *line == warning).count(), 0);
+    }
+    assert!(Instant::now() <= deadline);
 }
 
 async fn refuse_extra(web: &Web, listener: &TcpListener, immediate: bool) {
@@ -775,15 +810,27 @@ async fn admission_survives_reconnect_and_backpressure() {
     }
     #[cfg(target_os = "linux")]
     {
+        use futures_util::future::join_all;
+
         let mut blocked = Blocked::start(live.pop().unwrap(), false).await;
-        for pair in &mut live {
-            pair.small(6).await;
-        }
-        stop_cleanly(&env, web).await;
-        for pair in live {
-            pair.expect_shutdown().await;
-        }
-        assert!(next_message(&mut blocked.healthy).await.is_close());
+        let batch = Instant::now();
+        join_all(live.iter_mut().map(|pair| pair.small(6))).await;
+        let deadline = Instant::now() + STEP_TIMEOUT;
+        tokio::time::timeout_at(deadline.into(), async {
+            tokio::join!(
+                biased;
+                stop_cleanly(&env, web),
+                join_all(live.into_iter().map(Pair::expect_shutdown)),
+                async {
+                    let close = blocked.healthy.next().await;
+                    assert!(matches!(close, Some(Ok(Message::Close(None)))));
+                },
+            );
+        })
+        .await
+        .unwrap();
+        assert!(Instant::now() <= deadline);
+        assert!(batch.elapsed() < PING - SLACK);
         blocked.verify_truncated().await;
     }
     assert!(timeout(SETTLE, listener.accept()).await.is_err());
@@ -792,27 +839,43 @@ async fn admission_survives_reconnect_and_backpressure() {
 impl Pair {
     #[cfg(target_os = "linux")]
     async fn expect_shutdown(mut self) {
-        let close = self.page.next_close().await;
-        assert_eq!(close, (1001, "ref-web is shutting down".into()));
-        let frame = next_message(&mut self.peer).await;
-        assert!(frame.is_close());
+        // The RPC fences only the upstream probe. A racing page tick would
+        // invalidate this observation; don't skip frames or Pong after stop.
+        let page = async {
+            let Some(Ok(Message::Close(Some(frame)))) = self.page.ws.next().await else {
+                panic!("missing page shutdown close");
+            };
+            assert_eq!(u16::from(frame.code), 1001);
+            assert_eq!(frame.reason.as_str(), "ref-web is shutting down");
+        };
+        let peer = async {
+            let close = self.peer.next().await;
+            assert!(matches!(close, Some(Ok(Message::Close(None)))));
+        };
+        tokio::join!(page, peer);
     }
 
     // Read Ping below tungstenite: even a later unrelated send must not auto-Pong.
     async fn probe(&mut self, since: Instant, serial: u64) -> Instant {
         let mut frame = [0; 14];
         let deadline = since + PING + SLACK;
+        assert!(Instant::now() < since + PING - SLACK);
         let read = self.peer.get_mut().read_exact(&mut frame);
-        tokio::select! {
+        let received = tokio::select! {
+            biased;
             _ = controls(&mut self.page.ws) => unreachable!(),
-            result = tokio::time::timeout_at(deadline.into(), read) => result.unwrap().unwrap(),
+            result = tokio::time::timeout_at(deadline.into(), read) => {
+                let at = Instant::now();
+                result.unwrap().unwrap();
+                at
+            }
         };
-        elapsed_near(since, PING);
+        assert!(received.duration_since(since).abs_diff(PING) <= SLACK);
         assert_eq!(&frame[..2], &[0x89, 0x88]);
         for i in 0..8 {
             assert_eq!(frame[6 + i] ^ frame[2 + i % 4], serial.to_be_bytes()[i]);
         }
-        Instant::now()
+        received
     }
 
     async fn pong(&mut self, serial: u64) {
@@ -821,27 +884,45 @@ impl Pair {
     }
 
     async fn quiet(&mut self, duration: Duration) {
+        let until = Instant::now() + duration;
         tokio::select! {
+            biased;
             _ = self.peer.get_mut().read_u8() => panic!("unexpected upstream traffic or EOF"),
             _ = controls(&mut self.page.ws) => unreachable!(),
-            _ = tokio::time::sleep(duration) => {}
+            _ = tokio::time::sleep_until(until.into()) => {}
         }
     }
 
     async fn expires(mut self, ping: Instant) {
-        let wait = async {
-            tokio::join!(
-                expect_close(&mut self.page.ws, BACKEND_LOST),
-                async {
-                    let mut byte = [0];
-                    assert_eq!(self.peer.get_mut().read(&mut byte).await.unwrap(), 0);
-                },
-            );
+        let deadline = ping + SILENCE + SLACK;
+        assert!(Instant::now() < ping + SILENCE - SLACK);
+        let page = async {
+            loop {
+                let event = self.page.ws.next().await;
+                let at = Instant::now();
+                match event {
+                    Some(Ok(Message::Ping(data))) if data.is_empty() => {
+                        self.page.ws.flush().await.unwrap();
+                    }
+                    Some(Ok(Message::Close(Some(frame)))) => {
+                        assert!(at.duration_since(ping).abs_diff(SILENCE) <= SLACK);
+                        assert_eq!(u16::from(frame.code), BACKEND_LOST);
+                        assert_eq!(frame.reason.as_str(), "backend connection closed");
+                        break;
+                    }
+                    _ => panic!("missing probe timeout close"),
+                }
+            }
         };
-        tokio::time::timeout_at((ping + SILENCE + SLACK).into(), wait)
+        let peer = async {
+            let mut byte = [0];
+            let read = self.peer.get_mut().read(&mut byte).await;
+            elapsed_near(ping, SILENCE);
+            assert_eq!(read.unwrap(), 0);
+        };
+        tokio::time::timeout_at(deadline.into(), async { tokio::join!(page, peer) })
             .await
             .unwrap();
-        elapsed_near(ping, SILENCE);
     }
 
     async fn pending_image(&mut self) -> Instant {
@@ -1047,14 +1128,64 @@ async fn active_partial(mut pair: Pair, frame: &[u8], image: bool) -> Pair {
 }
 
 async fn silent_page(mut pair: Pair) {
-    pair.quiet(SLACK + SLACK).await;
-    pair.request(json!({"op":"get_config","id":7})).await;
-    let start = Instant::now();
-    let close = timeout(PING + SILENCE + SLACK, pair.peer.next())
+    let ready = pair.ready;
+    let send_at = ready + SLACK + SLACK;
+    let latest = ready + STEP_TIMEOUT;
+    // Don't drive either WebSocket reader while waiting for the send phase.
+    tokio::select! {
+        biased;
+        _ = pair.page.ws.get_mut().read_u8() => panic!("early page traffic or EOF"),
+        _ = pair.peer.get_mut().read_u8() => panic!("early upstream traffic or EOF"),
+        _ = tokio::time::sleep_until(send_at.into()) => {}
+    }
+    let request = json!({"op":"get_config","id":7});
+    let sent = Instant::now();
+    assert!((send_at..=latest).contains(&sent));
+    let event = tokio::time::timeout_at(latest.into(), async {
+        send_checked(&mut pair.page, Kind::Text, request.to_string().as_bytes()).await;
+        pair.peer.next().await
+    })
+    .await;
+    let received = Instant::now();
+    assert!((sent..=latest).contains(&received));
+    let mut raw = pair.page.ws.into_inner();
+    let Ok(Some(Ok(Message::Text(text)))) = event else {
+        panic!("missing silent page request");
+    };
+    assert_eq!(serde_json::from_str::<Value>(&text).unwrap(), request);
+
+    // The page ticker is anchored to pump startup, not to the last RPC.
+    // Reading below tungstenite keeps the page silent even on the second Ping.
+    let end = PING + SILENCE;
+    let check_end = |at: Instant| {
+        assert!(at.duration_since(ready).abs_diff(end) <= SLACK);
+        assert!(at.duration_since(received) >= SILENCE);
+    };
+    let page = async {
+        for tick in [PING, PING + PING] {
+            let deadline = ready + tick + SLACK;
+            for byte in [0x89, 0] {
+                let read = tokio::time::timeout_at(deadline.into(), raw.read_u8()).await;
+                let at = Instant::now();
+                assert!(at.duration_since(ready).abs_diff(tick) <= SLACK);
+                assert!(at.duration_since(sent) < SILENCE);
+                assert_eq!(read.unwrap().unwrap(), byte);
+            }
+        }
+        let mut byte = [0];
+        let read = raw.read(&mut byte).await;
+        check_end(Instant::now());
+        assert_eq!(read.unwrap(), 0);
+    };
+    let peer = async {
+        let close = pair.peer.next().await;
+        check_end(Instant::now());
+        assert!(matches!(close, Some(Ok(Message::Close(None)))));
+    };
+    let deadline = ready + end + SLACK;
+    tokio::time::timeout_at(deadline.into(), async { tokio::join!(page, peer) })
         .await
         .unwrap();
-    assert!(close.unwrap().unwrap().is_close());
-    assert!(start.elapsed() >= SILENCE);
 }
 
 #[tokio::test]
@@ -1074,12 +1205,13 @@ async fn partial_frames_stop_only_on_applicable_deadlines() {
         #[cfg(target_os = "linux")]
         stopping.push(active_partial(open().await, frame, false));
     }
-    let silent = Pair::open(&web, &listener, &web.key).await;
     for frame in PARTIALS {
         let pair = Pair::open(&web, &listener, &web.key).await;
         idle.push(idle_partial(pair, frame));
     }
     let fragmented = Pair::open(&web, &listener, &web.key).await;
+    let silent = Pair::open(&web, &listener, &web.key).await;
+    assert!(side.ready.elapsed() < PING - SLACK, "late fixture setup");
     let cases = async {
         use futures_util::future::join_all;
 
@@ -1109,10 +1241,25 @@ async fn partial_frames_stop_only_on_applicable_deadlines() {
     replacement.close().await;
     #[cfg(target_os = "linux")]
     {
-        stop_cleanly(&env, web).await;
-        for pair in open.into_iter().chain([side]) {
-            pair.expect_shutdown().await;
-        }
+        use futures_util::future::join_all;
+
+        // Only the healthy page can round-trip. The partials have already
+        // forwarded ids 7 and 8; leave both outstanding across shutdown.
+        let batch = Instant::now();
+        side.small(11).await;
+        let deadline = Instant::now() + STEP_TIMEOUT;
+        let pages = open.into_iter().chain([side]);
+        tokio::time::timeout_at(deadline.into(), async {
+            tokio::join!(
+                biased;
+                stop_cleanly(&env, web),
+                join_all(pages.map(Pair::expect_shutdown)),
+            );
+        })
+        .await
+        .unwrap();
+        assert!(Instant::now() <= deadline);
+        assert!(batch.elapsed() < PING - SLACK);
     }
     #[cfg(not(target_os = "linux"))]
     assert!(open.is_empty());
