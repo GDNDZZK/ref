@@ -108,19 +108,19 @@ Each release includes a `SHA256SUMS` file for verifying downloads.
 
 #### Windows
 
-Before opening the EXE or ZIP, verify its SHA-256 against the entry for that exact filename in the same release’s `SHA256SUMS`. Checksums aren’t signatures: Setup and ref are unsigned, so Windows may warn about an unknown publisher.
+**Windows releases currently offer portable ZIPs only.** Before extracting a ZIP, verify its SHA-256 against the entry for that exact filename in the same release’s `SHA256SUMS`. Checksums aren’t signatures: ref is unsigned, so Windows may warn about an unknown publisher.
 
 **Portable ZIP.** Extract to a dedicated folder and run the frontend directly (e.g. `ref-gui.exe`; the Visual C++ runtime is included). The `bash` tool uses Git Bash from [Git for Windows](https://git-scm.com/download/win). Updates use the same ZIP type (TUI, GUI, Web or all) and may replace entire subfolders. Keep personal files elsewhere.
 
-**Setup (first install only).** If the [release](https://github.com/GDNDZZK/ref/releases) includes an installer for your architecture, you can use it for the full `ref-all` package:
+**Setup (unreleased, first install only).** The planned `ref-all` installer still needs validation on both architectures. If a future [release](https://github.com/GDNDZZK/ref/releases) includes Setup, choose the matching EXE and verify its SHA-256 against the entry for that exact filename in the same release’s `SHA256SUMS` before running it:
 
 - x64: `ref-setup-<version>-x86_64-pc-windows-msvc.exe`
 - ARM64: `ref-setup-<version>-aarch64-pc-windows-msvc.exe`
 
 Run as the current user without elevation. Choose one local NTFS parent folder (default `%LOCALAPPDATA%\Programs`). The parent needn’t be empty, but the target subfolders must be empty or absent.
 
-- **ref** installs in `<root>\ref`. Expand **Custom installation** to change the defaults: add `<root>\ref\.ref-setup\bin` to your user `PATH` and create desktop and Start menu shortcuts.
-- **Git:** Setup silently reuses working Git and Git Bash. Only when unavailable does it offer to install PortableGit in `<root>\git` and add `<root>\git\cmd` to your user `PATH` (separate options, both checked). Uncheck PortableGit to install offline. Setup verifies the official download against a pinned SHA-256; on failure, retry, install ref alone or cancel. Without Git Bash the `bash` tool may not work.
+- **ref** installs in `<root>\ref`. Expand **Customize installation** to change the defaults: add `<root>\ref\.ref-setup\bin` to your user `PATH` and create desktop and Start menu shortcuts.
+- **Git:** Setup silently reuses working Git and Git Bash. Only when unavailable does it offer to install PortableGit in `<root>\git` and add `<root>\git\cmd` to your user `PATH` (separate options, both checked). Uncheck PortableGit to install offline. Setup verifies the official download against a pinned SHA-256. If preparation fails, retry, install ref alone or cancel. Without Git Bash the `bash` tool may not work.
 
 After `PATH` changes, fully restart your terminal or IDE. Once work finishes, exit any old `ref-server` normally to avoid reconnecting to it.
 
@@ -133,20 +133,26 @@ Substitute the downloaded filename:
 ref-setup-<version>-<target>.exe /VERYSILENT /SP- /SUPPRESSMSGBOXES /NORESTART /ROOT="D:\Programs" /REFPATH=yes
 ```
 
-Set the location with `/ROOT` only, not `/DIR` or `/LOADINF`. `/REFPATH`, `/PORTABLEGIT` and `/GITPATH` each take `yes` or `no` (default `no`). `/GITPATH=yes` requires `/PORTABLEGIT=yes`. Only exit code `0` means success. `20` means ref is installed but `PATH` or shortcut registration failed. `21` means installation is incomplete: don’t launch ref; inspect before uninstalling.
+Set the location with `/ROOT` only, not `/DIR` or `/LOADINF`. `/REFPATH`, `/PORTABLEGIT` and `/GITPATH` each take `yes` or `no` (default `no`). `/GITPATH=yes` requires `/PORTABLEGIT=yes`.
 
 </details>
+
+**Setup exit codes:** Only `0` means success. `20` means ref is installed but PortableGit, `PATH` or shortcut setup was not completed or verified. Check your user `PATH` before adding entries manually. `21` means installation is incomplete: don’t launch ref; inspect before uninstalling.
 
 **Setup installations: updates and removal**
 
 - **Update in the app**, not via Setup. ref verifies a compatible `ref-all-<tag>-<target>.zip` for your architecture and syncs the package version to Windows **Installed apps** without changing the location, `PATH` or shortcuts.
+- **Incomplete registration:** Updates are blocked until Setup finalizes the `PATH` and shortcut records. A pending ref `PATH` change also blocks uninstall. Check the installation records and your user `PATH` manually; `recover` does not resolve this change.
 - **Conflicts:** Updates preserve unrelated files but stop on changed or replaced managed files, missing required files or occupied new paths (even identical files). Back up changes and move conflicting personal files aside before retrying. For damaged installations, uninstall safely before reinstalling.
 - **Interrupted update:** Close ref and its server. As the same user, run `.\.ref-setup\ref-maint.exe recover` from `<root>\ref`. This offline command rolls back uncommitted updates and finishes committed ones. Reopen ref on success. If verification fails, preserve the files and backups for inspection.
-- **Uninstall** via **Installed apps**. Only verified, unchanged files in the current package and ref’s own installer components, shortcuts and `PATH` entry are removed. Modified, recreated and unrelated files, the parent folder, settings, sessions and keys stay. Retry interrupted removal through Windows; inspect any installer remnants manually.
+- **Uninstall** via **Installed apps**. Setup removes its own components, verified unchanged files from the current package, verified original shortcuts and only the ref `PATH` entry it added. Modified, recreated and unrelated files, the parent folder, settings, sessions and keys stay. If files are in use, close ref and retry through Windows. If verification fails or final cleanup is interrupted, preserve the remaining files for inspection.
+- **Leftover shortcuts:** If Setup stops after creating a shortcut but before recording it, uninstall won’t remove it. Check the desktop and Start menu even if no warning appears. The maintenance report doesn’t count unrecorded shortcuts, so `kept=0` doesn’t rule them out.
 
 **Updates, recovery and uninstall leave Git and its `PATH` entry untouched**, even if Setup added them.
 
-The Windows installer is made with [Inno Setup](https://jrsoftware.org/) (© 1997–2026 Jordan Russell; portions © 2000–2026 Martijn Laan) and [RemObjects Pascal Script](https://www.remobjects.com/ps).
+**Setup notices.** The installer uses [Inno Setup 7.1.1](https://jrsoftware.org/) (© 1997–2026 Jordan Russell; portions © 2000–2026 Martijn Laan) and [RemObjects Pascal Script](https://www.remobjects.com/ps) (© 2000–2014 Carlo Kok and RemObjects Software, LLC). Inno’s `basic` extraction uses Igor Pavlov’s public-domain 7z ANSI-C decoder from the [LZMA SDK](https://www.7-zip.org/sdk.html).
+
+Setup does not bundle PortableGit. If you select it, Setup downloads it directly from [Git for Windows (release and source)](https://github.com/git-for-windows/git/releases/tag/v2.56.1.windows.2). Git and the accompanying components retain their [respective licenses](https://gitforwindows.org/FAQ#licenses).
 
 ### Build from source
 
