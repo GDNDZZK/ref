@@ -531,6 +531,8 @@ struct ResetFixture : EditorFixture
 		QTRY_VERIFY(!editor.isLoading());
 		const auto request = stub.m_requests.last();
 		QCOMPARE(request.value(u"op"_s).toString(), u"preview_config_reset"_s);
+		QCOMPARE(request.value(u"file"_s).toString(), file);
+		QCOMPARE(request.value(u"expected_revision"_s).toString(), stub.revision(file));
 		QCOMPARE(request.value(u"content"_s).toString(), draft);
 		QCOMPARE(request.value(u"release_ids"_s).toArray(), prior);
 		const auto sent = request.value(u"target"_s).toObject();
@@ -555,9 +557,13 @@ struct ResetFixture : EditorFixture
 		}
 		const auto count = stub.m_requests.size();
 		QSignalSpy saved(&editor, &workspace::ConfigEditorController::saved);
+		QSignalSpy failed(&editor, &workspace::ConfigEditorController::saveFailed);
+		// Probe the outgoing ledger without assuming an unresolved candidate can be saved.
+		stub.m_rejectSave = script.status == "conflict"_L1;
 		editor.save();
 		QTRY_COMPARE(stub.m_requests.size(), count + 1);
-		QTRY_COMPARE(saved.size(), 1);
+		QTRY_COMPARE(saved.size() + failed.size(), 1);
+		QCOMPARE(saved.size(), stub.m_rejectSave ? 0 : 1);
 		const auto request = stub.m_requests.last();
 		QCOMPARE(request.value(u"op"_s).toString(), u"save_config_file"_s);
 		QCOMPARE(request.contains(u"release_ids"_s), !prior.isEmpty());
@@ -603,6 +609,8 @@ struct ResetFixture : EditorFixture
 			QCOMPARE(review.value(u"hiddenCount"_s).toInt(), hidden);
 			const auto stale = review.value(u"ticket"_s).toString();
 			QVERIFY(!stale.isEmpty() && editor.isBusy());
+			QCOMPARE(editor.rawText(), draft);
+			QCOMPARE(editor.subscriptionChanges(), marks);
 			QCOMPARE(editor.draftSerial(), version);
 			editor.resolveResetReview(stale, false);
 			QVERIFY(!editor.isBusy() && replaced.isEmpty());
@@ -716,7 +724,8 @@ private slots:
 	void reverseAliasSiblings_data()
 	{
 		QTest::addColumn<QString>("scenario");
-		for(const char* name : {"one", "many", "other", "two-roots", "miss", "deep", "whole", "closed-roots"})
+		for(const char* name : {"one", "many", "other", "two-roots", "miss", "deep", "whole", "closed-roots",
+		                        "no-put", "no-put-over", "known-sibling", "known-hidden"})
 		{
 			QTest::newRow(name) << QString::fromLatin1(name);
 		}
@@ -736,6 +745,34 @@ private slots:
 			       {marks.at(0), marks.at(1), change(u"provider"_s, u"P"_s)});
 			f.script.preview = f.stub.m_activeRaw;
 			f.reject(f.pick(u"H"_s), {u"H"_s, u"K"_s});
+			return;
+		}
+		if(scenario.startsWith(u"no-put"_s))
+		{
+			// With no Put, a retained sibling rules out the root but not a matching suffix.
+			// Conversely, a whole reverse slot cannot double as an open subtree.
+			const bool over = scenario == "no-put-over"_L1;
+			marks.append(hiddenChange(u"J"_s));
+			marks.append(change(u"y"_s, u"Y"_s));
+			f.load(uR"({"y":2})"_s, marks);
+			const auto raw = uR"({"y":%1,"provider":{"p":{"models":{"m":{"reasoning":%2}}}}})"_s;
+			const auto value = over ? u"3"_s : uR"({"a":3,"b":3})"_s;
+			f.editor.setRawText(raw.arg(u"2"_s, value));
+			f.script.preview = raw.arg(u"1"_s, value);
+			const auto b = pinAt(root + QStringList{u"b"_s}, u"J"_s);
+			f.script.previewChanges = {marks.at(0), pinAt(over ? root : leaf, u"K"_s), over ? hiddenChange(u"J"_s) : b};
+			f.adopt(f.pick(u"Y"_s), {u"Y"_s});
+			if(over)
+			{
+				f.script.previewChanges = {};
+				f.reject(f.pick(u"H"_s), {u"Y"_s, u"H"_s, u"K"_s, u"J"_s});
+			}
+			else
+			{
+				f.script.previewChanges = {b};
+				f.adopt(f.pick(u"H"_s), {u"Y"_s, u"H"_s, u"K"_s}, 1, 0);
+				f.saveDraft();
+			}
 			return;
 		}
 		marks.append(pinAt(scenario == "whole"_L1 ? root : leaf, u"A"_s));
@@ -762,6 +799,34 @@ private slots:
 		{
 			marks.append(hiddenChange(u"J"_s));
 			release.append(u"J"_s);
+		}
+		if(scenario.startsWith(u"known-"_s))
+		{
+			marks.append(change(u"y"_s, u"Y"_s));
+			saved.insert(1, uR"("y":2,)"_s);
+			f.load(saved, marks);
+			auto draft = shell.arg(uR"("a":2,"k":3)"_s);
+			draft.insert(1, uR"("y":2,)"_s);
+			f.editor.setRawText(draft);
+			f.script.preview = draft.replace(uR"("y":2)"_s, uR"("y":1)"_s);
+			f.script.previewChanges = {marks.at(0), pinAt(root + QStringList{u"k"_s}, u"K"_s), marks.at(2)};
+			f.adopt(f.pick(u"Y"_s), {u"Y"_s});
+			const bool hide = scenario == "known-hidden"_L1;
+			if(hide)
+			{
+				f.editor.discard();
+				f.prior = {};
+			}
+			else
+			{
+				release.prepend(u"Y"_s);
+			}
+			f.script.previewChanges = hide ? QJsonArray{marks.at(3)} : QJsonArray{};
+			f.script.preview = shell.arg(uR"("a":1,"k":1)"_s);
+			f.script.preview.insert(1, hide ? uR"("y":2,)"_s : uR"("y":1,)"_s);
+			f.adopt(f.pick(u"H"_s), release, 2, hide ? 1 : 0);
+			f.saveDraft();
+			return;
 		}
 		f.load(saved, marks);
 		f.script.preview = shell.arg(many ? uR"("a":1,"k":1,"k2":1)"_s : uR"("a":1,"k":1)"_s);
@@ -873,7 +938,7 @@ private slots:
 	{
 		QTest::addColumn<QString>("scenario");
 		for(const char* name : {"forward", "reverse", "visible", "visible-reverse", "only-H", "only-K", "move",
-		                        "undo", "redo", "fork", "discard", "trim", "hide", "omit", "reload", "cancel", "late",
+		                        "undo", "redo", "fork", "discard", "trim", "hide", "omit", "reload", "cancel", "late", "reject",
 		                        "alias", "miss-alias", "move-alias", "ancestor", "descendant", "present", "scalar", "rules"})
 		{
 			QTest::newRow(name) << QString::fromLatin1(name);
@@ -916,7 +981,7 @@ private slots:
 			f.saveDraft();
 			return;
 		}
-		if(scenario == "cancel"_L1 || scenario == "late"_L1)
+		if(scenario == "cancel"_L1 || scenario == "late"_L1 || scenario == "reject"_L1)
 		{
 			f.load(uR"({"agent":{"a":{"can_spawn":false}}})"_s, {a, h, k});
 			f.editor.setRawText(uR"({"agent":{"a":{"can_spawn":false}},"x":3})"_s);
@@ -932,6 +997,12 @@ private slots:
 				f.stub.releasePreview();
 				QTRY_VERIFY(!f.editor.isLoading());
 				QVERIFY(f.editor.resetReview().isEmpty());
+			}
+			else if(scenario == "reject"_L1)
+			{
+				f.script.preview = uR"({"agent":{"a":{"spawn":true}},"x":9})"_s;
+				f.reject(f.pick(u"A"_s), {u"A"_s, u"K"_s}, false, false);
+				f.editor.discard();
 			}
 			else
 			{
@@ -1182,9 +1253,18 @@ private slots:
 		else if(!known)
 		{
 			QJsonValue value = true;
-			if(scenario == "name"_L1) value = u""_s;
-			if(scenario == "url"_L1) value = u"https://example.org"_s;
-			if(scenario == "interval_minutes"_L1) value = 180;
+			if(scenario == "name"_L1)
+			{
+				value = u""_s;
+			}
+			if(scenario == "url"_L1)
+			{
+				value = u"https://example.org"_s;
+			}
+			if(scenario == "interval_minutes"_L1)
+			{
+				value = 180;
+			}
 			f.stub.m_activeSubscription->insert(scenario, value);
 		}
 		f.script.saveReply = f.stub.snapshot(f.file);
@@ -1259,8 +1339,14 @@ private slots:
 		int calls = 0;
 		const auto interrupt = [&] {
 			++calls;
-			if(reset) f.editor.reset();
-			else f.editor.discard();
+			if(reset)
+			{
+				f.editor.reset();
+			}
+			else
+			{
+				f.editor.discard();
+			}
 		};
 		QSignalSpy replaced(&f.editor, &workspace::ConfigEditorController::draftReplaced);
 		if(phase == "early"_L1)
