@@ -546,6 +546,109 @@ async fn invalidations_and_late_frames() {
     assert_eq!(tab.receive().await["code"], "preview_invalid_image");
 }
 
+async fn revoked(web: &Web, link: &Link, cookie: &str, tag: &str) {
+    deny(link.get(web, cookie)).await;
+    for condition in [tag, "*"] {
+        deny(link.get(web, cookie).header("If-None-Match", condition)).await;
+    }
+    deny(link.post(web)).await;
+}
+
+async fn other_session(tab: &mut Tab) -> Link {
+    tab.request(json!({
+        "op":"get_image", "id":2, "session_id":"other", "image_id":STORED
+    }))
+    .await;
+    tab.answer(2, GIF).await;
+    let frame = tab.receive().await;
+    assert_eq!(frame["id"], 2);
+    serde_json::from_value(frame["result"]["image"].clone()).unwrap()
+}
+
+#[tokio::test]
+async fn alias_denial_revokes_only_one_image() {
+    let env = Env::new("images-alias");
+    let (web, listener) = start(&env, &[]).await;
+    let mut tab = Tab::open(&web, &listener, false).await;
+    let mut peer = Tab::open(&web, &listener, false).await;
+    let remote = peer.link(2, STORED, GIF, false).await;
+    let remote_cookie = remote.bind(&web).await;
+    let other = other_session(&mut tab).await;
+    let cookie = other.bind(&web).await;
+    let neighbors = [
+        other,
+        tab.link(3, "message:0:1", GIF, false).await,
+        tab.link(4, "message:1:0", GIF, false).await,
+        tab.link(5, &markdown(), GIF, false).await,
+        tab.link(6, "message:1:2:3", GIF, false).await,
+        tab.link(7, "message:g:1", GIF, false).await,
+    ];
+
+    for (first_id, second_id, code) in [
+        (STORED, "message:00:0", "preview_permission"),
+        ("message:00:0", STORED, "preview_unbound"),
+        ("message:+0:00", "message:0:+0", ref_proto::ERR_READ_ONLY),
+        ("message:01:02:+3", "message:01:2:3", "attachment_missing"),
+        (GOAL, "message:g:+0", "attachment_damaged"),
+        ("message:g:+0", "message:g:00", "preview_permission"),
+        ("message:g:00", GOAL, "preview_unbound"),
+    ] {
+        let adjacent = if first_id.contains(":g:") { STORED } else { GOAL };
+        let guard = tab.link(8, adjacent, GIF, false).await;
+        let start = std::time::Instant::now();
+        let old = tab.link(10, first_id, GIF, false).await;
+        let tag = first(old.get(&web, &cookie), GIF).await;
+        revalidate(old.get(&web, &cookie), &tag).await;
+        tab.ask(12, first_id, false).await;
+        tab.ask(11, second_id, false).await;
+        tab.reject(11, code, code).await;
+        revoked(&web, &old, &cookie, &tag).await;
+        tab.answer(12, GIF).await;
+        let late = tab.receive().await;
+        assert_eq!(late["id"], 12);
+        assert_eq!(late["code"], "preview_unbound");
+        assert!(late["result"].is_null());
+
+        let fresh = tab.link(13, second_id, GIF, false).await;
+        let new_tag = first(fresh.get(&web, &cookie), GIF).await;
+        assert!(old.object != fresh.object && tag != new_tag);
+        tab.ask(15, second_id, false).await;
+        let same = tab.link(14, first_id, GIF, false).await;
+        assert!(same.object == fresh.object);
+        tab.reject(15, code, "preview_unbound").await;
+        deny(fresh.post(&web)).await;
+        assert!(same.bind(&web).await == cookie);
+        revalidate(same.get(&web, &cookie), &new_tag).await;
+        first(guard.get(&web, &cookie), GIF).await;
+        assert!(start.elapsed() < STEP_TIMEOUT); // bind must not have expired
+    }
+
+    let start = std::time::Instant::now();
+    let alias = "message:+0:000";
+    let old = tab.link(16, STORED, GIF, false).await;
+    let tag = first(old.get(&web, &cookie), GIF).await;
+    for code in ["preview_busy", "preview_timeout"] {
+        tab.ask(17, alias, false).await;
+        tab.reject(17, code, code).await;
+        revalidate(old.get(&web, &cookie), &tag).await;
+    }
+    let mut changed = GIF.to_vec();
+    changed[13] = 127;
+    let new = tab.link(18, alias, &changed, false).await;
+    revoked(&web, &old, &cookie, &tag).await;
+    let changed_tag = first(new.get(&web, &cookie), &changed).await;
+    assert!(old.object != new.object && changed_tag != tag);
+    let retry = tab.link(19, STORED, &changed, true).await;
+    revoked(&web, &new, &cookie, &changed_tag).await;
+    assert!(new.object != retry.object);
+    assert!(first(retry.get(&web, &cookie), &changed).await != changed_tag);
+    assert!(start.elapsed() < STEP_TIMEOUT);
+    for neighbor in neighbors {
+        first(neighbor.get(&web, &cookie), GIF).await;
+    }
+    first(remote.get(&web, &remote_cookie), GIF).await;
+}
+
 #[tokio::test]
 async fn missing_attachment_invalidates_only_its_grant() {
     let env = Env::new("images-missing");

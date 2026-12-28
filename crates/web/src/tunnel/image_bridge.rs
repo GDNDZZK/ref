@@ -601,20 +601,21 @@ impl ImageBridge {
         if sid.len() > 1024 || image_id.len() > 2048 {
             return reject("preview_limit");
         }
-        let (mid, part, markdown) = if let Some((mid, i, _)) =
-            ref_proto::parse_markdown_image_id(image_id)
-        {
-            if self.readonly {
-                return reject(ERR_READ_ONLY);
-            }
-            (mid, Some(i), true)
-        } else if let Some((mid, i, _)) = ref_proto::parse_image_id(image_id) {
-            (mid, Some(i), false)
-        } else if let Some((mid, _)) = ref_proto::parse_goal_image_id(image_id) {
-            (mid, None, false)
-        } else {
-            return reject(UNBOUND);
-        };
+        // Numeric fields may have a leading '+' or zeroes. Only the store needs
+        // canonical spelling; the RPC below still carries the caller's image_id.
+        let (mid, part, markdown, key_id) =
+            if let Some((mid, i, _)) = ref_proto::parse_markdown_image_id(image_id) {
+                if self.readonly {
+                    return reject(ERR_READ_ONLY);
+                }
+                (mid, Some(i), true, Cow::Borrowed(image_id))
+            } else if let Some((mid, i, n)) = ref_proto::parse_image_id(image_id) {
+                (mid, Some(i), false, Cow::Owned(ref_proto::image_id(mid, i, n)))
+            } else if let Some((mid, n)) = ref_proto::parse_goal_image_id(image_id) {
+                (mid, None, false, Cow::Owned(ref_proto::goal_image_id(mid, n)))
+            } else {
+                return reject(UNBOUND);
+            };
         if mid.is_empty() {
             return reject(UNBOUND);
         }
@@ -625,7 +626,7 @@ impl ImageBridge {
         if self.pending.len() + self.jobs.len() >= MAX_PENDING {
             return reject(BUSY);
         }
-        let generation = match self.store.generation(scope, sid, image_id, mid, part) {
+        let generation = match self.store.generation(scope, sid, key_id.as_ref(), mid, part) {
             Ok(token) => token,
             Err(e) => return reject(e.code()),
         };
@@ -1308,6 +1309,70 @@ mod tests {
         b.closed("b0001");
         b.apply(events("b0000", 1).unwrap()).unwrap();
         assert_eq!(b.tracking.bytes, TRACKING_BYTES - 2048 + 1);
+    }
+
+    // Hold a successful conversion between store commit and delivery to the pump.
+    fn hold_completion(b: &mut ImageBridge, id: u64) {
+        let pending = b.pending.remove(&id).unwrap();
+        let msg = UpMessage::text(answer(id).to_string());
+        let image = parse_image(id, &msg).unwrap();
+        let link = b.store.prepare_data(&pending, &image.mime, &image.data).unwrap();
+        b.converting.insert(id, pending.deadline);
+        b.jobs.spawn(async move { (pending, Ok(link)) });
+    }
+
+    #[tokio::test]
+    async fn equivalent_image_ids_share_decisions() {
+        const KEYS_PER_SCOPE: usize = 512;
+        let mut b = bridge(false, false);
+        let scope = b.scope.as_ref().unwrap();
+        let reserved: Vec<_> = (1..KEYS_PER_SCOPE)
+            .map(|n| {
+                let id = ref_proto::image_id("m", 0, n);
+                b.store.generation(scope, "s", &id, "m", Some(0)).unwrap()
+            })
+            .collect();
+        let original = grant(&mut b, "m:0:0");
+        reject(&mut b, request(2, "m:1:0"), BUSY);
+        let alias = request(9, "m:+00:00");
+        let mut wire = alias.clone();
+        wire["web_retry"] = true.into();
+        let msg = UpMessage::binary(serde_json::to_vec(&wire).unwrap());
+        let Direction::Upstream(sent) = b.request(msg).unwrap() else {
+            panic!("alias consumed another key");
+        };
+        assert!(sent.is_binary());
+        assert_eq!(read(sent), alias);
+        assert!(b.pending[&9].retry);
+        forward(&mut b, request(8, "m:00:+0"));
+        let converting = b.pending.remove(&9).unwrap();
+        assert_eq!(receive(&mut b, denied(8, MISSING))["code"], MISSING);
+        assert!(!b.store.current(&original));
+        assert!(!b.store.current(&converting.generation));
+        drop(reserved);
+
+        // Even a fresh entry with the same fields must reject the old worker.
+        b.invalidate(Some("s"), Some("m"), Some(0));
+        forward(&mut b, request(7, "m:0:0"));
+        let msg = UpMessage::text(answer(9).to_string());
+        let image = parse_image(9, &msg).unwrap();
+        let result = b.store.prepare_data(&converting, &image.mime, &image.data);
+        assert_eq!(result.err().unwrap().code(), UNBOUND);
+        assert!(!b.store.deny(&converting.generation));
+        assert!(b.store.current(&b.pending[&7].generation));
+        reject(&mut b, request(6, &format!("m:0:{}", "0".repeat(2045))), "preview_limit");
+
+        for (canonical, alias) in [("a:01:2:3", "a:01:+02:003"), ("m:g:0", "m:g:+00")] {
+            forward(&mut b, request(5, canonical));
+            forward(&mut b, request(4, alias));
+            b.pending.get_mut(&4).unwrap().deadline = Instant::now();
+            assert_eq!(read(b.completed().await.unwrap())["code"], TIMEOUT);
+            hold_completion(&mut b, 5);
+            let late = UpMessage::text(denied(4, DAMAGED).to_string());
+            assert!(b.response(late).unwrap().is_none());
+            assert_eq!(read(b.completed().await.unwrap())["code"], UNBOUND);
+            assert!(b.discarded.is_empty());
+        }
     }
 
     #[tokio::test]
