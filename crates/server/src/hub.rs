@@ -51,6 +51,210 @@ fn explicit_paths(
         .collect()
 }
 
+fn unsafe_layer() -> crate::api::ApiError {
+    crate::api::ApiError::coded(ref_proto::ERR_CONFIG_UNAVAILABLE, "Unsafe configuration layer.")
+}
+
+// Only explicit files with this narrow spelling may be considered outside
+// the profile reader. A profile error is never a signal to try this route.
+fn plain_leaf(path: &Path) -> bool {
+    path.file_name().and_then(|n| n.to_str()).is_some_and(|name| {
+        !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    })
+}
+
+fn plain_path(path: &Path) -> Result<(), crate::api::ApiError> {
+    use std::path::Component;
+
+    if !plain_leaf(path) {
+        return Err(unsafe_layer());
+    }
+    for part in path.components() {
+        let name = match part {
+            Component::RootDir | Component::CurDir => continue,
+            #[cfg(windows)]
+            Component::Prefix(prefix) if matches!(prefix.kind(), std::path::Prefix::Disk(_)) => continue,
+            Component::Normal(name) => name.to_str().ok_or_else(unsafe_layer)?.to_ascii_lowercase(),
+            _ => return Err(unsafe_layer()),
+        };
+        // Reject reserved ancestors even through alternate spellings of the
+        // root. The private store check also verifies the actual leaf.
+        if name.chars().any(char::is_control) || name.ends_with([' ', '.']) || name.contains(':')
+            || name.starts_with(".ref-subscriptions.") || name.ends_with(".tmp.json")
+            || [ref_config::PROFILES_FILE, crate::subscriptions::SUBSCRIPTIONS_STATE_FILE,
+                "subscriptions.lock", "subscriptions.txn", "update-check.json",
+                "opencode.json", "opencode.jsonc", "config.json"].contains(&name.as_str())
+        {
+            return Err(unsafe_layer());
+        }
+        #[cfg(windows)]
+        if name.split('~').skip(1).any(|s| s.starts_with(|c: char| c.is_ascii_digit()))
+            || matches!(name.as_str(), "con" | "prn" | "aux" | "nul")
+            || (name.len() == 4 && (name.starts_with("com") || name.starts_with("lpt"))
+                && name.as_bytes()[3].is_ascii_digit())
+        {
+            return Err(unsafe_layer());
+        }
+    }
+    Ok(())
+}
+
+fn override_id(file: &std::fs::File) -> Result<(u64, u64), crate::api::ApiError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = file.metadata().map_err(|_| unsafe_layer())?;
+        if !meta.is_file() || meta.nlink() != 1 || meta.ino() == 0 {
+            return Err(unsafe_layer());
+        }
+        Ok((meta.dev(), meta.ino()))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+            GetFileInformationByHandle,
+        };
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        // SAFETY: the live file and writable buffer outlive the call.
+        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0
+            || info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT) != 0
+            || info.nNumberOfLinks != 1 || info.dwVolumeSerialNumber == 0
+            || (info.nFileIndexHigh == 0 && info.nFileIndexLow == 0)
+        {
+            return Err(unsafe_layer());
+        }
+        Ok((info.dwVolumeSerialNumber.into(),
+            (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow)))
+    }
+}
+
+fn override_handle(path: &Path) -> Result<(std::fs::File, (u64, u64)), crate::api::ApiError> {
+    crate::subscription_store::check_path(path)?;
+    let mut options = std::fs::File::options();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let handle = options.open(path).map_err(|_| unsafe_layer())?;
+    let id = override_id(&handle)?;
+    Ok((handle, id))
+}
+
+struct LocalOverride {
+    handle: std::fs::File,
+    id: (u64, u64),
+    modified: std::time::SystemTime,
+    len: u64,
+    digest: [u8; 32],
+}
+
+impl LocalOverride {
+    fn verify(&self, after: &Self) -> Result<(), crate::api::ApiError> {
+        if self.id != after.id || self.modified != after.modified || self.len != after.len
+            || self.digest != after.digest || override_id(&self.handle)? != self.id
+        {
+            return Err(unsafe_layer());
+        }
+        Ok(())
+    }
+}
+
+fn independent_override(
+    dir: &Path, home: Option<&Path>, manifest: &ref_config::ProfileManifest,
+    requested: &Path, real: &Path,
+) -> Result<LocalOverride, crate::api::ApiError> {
+    use sha2::{Digest, Sha256};
+    use std::io::{ErrorKind, Read};
+
+    let unguarded = || {
+        for path in [requested, real] {
+            plain_path(path)?;
+            if !path.is_absolute() {
+                return Err(unsafe_layer());
+            }
+            for parent in path.ancestors().skip(1).filter(|p| p.is_absolute()) {
+                if !parent.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+                    return Err(unsafe_layer());
+                }
+            }
+            let lock = path.parent().ok_or_else(unsafe_layer)?.join(".ref-subscriptions.lock");
+            if !matches!(lock.symlink_metadata(), Err(e) if e.kind() == ErrorKind::NotFound) {
+                return Err(unsafe_layer());
+            }
+        }
+        Ok(())
+    };
+    unguarded()?;
+    let (mut handle, id) = override_handle(requested)?;
+    if override_handle(real)?.1 != id || dunce::canonicalize(requested).map_err(|_| unsafe_layer())? != real {
+        return Err(unsafe_layer());
+    }
+    // Compare every binding by object, not by extension, canonical spelling,
+    // activity or content. No body is read while establishing independence.
+    let mut seen = HashSet::new();
+    let mut bindings = HashSet::new();
+    for spec in &manifest.subscriptions {
+        let target = crate::config_files::resolve_profile(dir, home, &spec.file)
+            .map_err(|_| unsafe_layer())?;
+        if target.path != ref_config::resolve_profile_path(dir, home, &spec.file)
+            || !bindings.insert(target.state_key)
+        {
+            return Err(unsafe_layer());
+        }
+        crate::subscription_store::check_path(&target.path)?;
+        match target.path.symlink_metadata() {
+            Ok(_) => {
+                let other = override_handle(&target.path)?.1;
+                if other == id || !seen.insert(other) {
+                    return Err(unsafe_layer());
+                }
+            }
+            // A known absent, differently named leaf under a real directory
+            // cannot be this open regular file. Never infer absence from a
+            // failed canonicalization or a missing ancestor.
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                let leaf = target.path.file_name().and_then(|s| s.to_str()).ok_or_else(unsafe_layer)?;
+                if !leaf.is_ascii() || !leaf.contains('.') || leaf.contains('~')
+                    || !target.path.parent().is_some_and(|p| p.symlink_metadata().is_ok_and(|m| m.is_dir()))
+                {
+                    return Err(unsafe_layer());
+                }
+            }
+            Err(_) => return Err(unsafe_layer()),
+        }
+    }
+    let meta = handle.metadata().map_err(|_| unsafe_layer())?;
+    let modified = meta.modified().map_err(|_| unsafe_layer())?;
+    let len = meta.len();
+    let mut hash = Sha256::new();
+    let mut buf = [0u8; 16 * 1024];
+    let mut remaining = len;
+    loop {
+        let n = handle.read(&mut buf).map_err(|_| unsafe_layer())?;
+        if n == 0 { break; }
+        remaining = remaining.checked_sub(n as u64).ok_or_else(unsafe_layer)?;
+        hash.update(&buf[..n]);
+    }
+    let meta = handle.metadata().map_err(|_| unsafe_layer())?;
+    if remaining != 0 || len != meta.len() || modified != meta.modified().map_err(|_| unsafe_layer())?
+        || override_id(&handle)? != id || override_handle(requested)?.1 != id || override_handle(real)?.1 != id
+    {
+        return Err(unsafe_layer());
+    }
+    unguarded()?;
+    Ok(LocalOverride { handle, id, modified, len, digest: hash.finalize().into() })
+}
+
 /// The base delay of the retry backoff in production: waits of 2, 4, 8 and 16 seconds.
 pub const DEFAULT_RETRY_BASE: Duration = Duration::from_secs(2);
 
@@ -383,16 +587,16 @@ impl Hub {
         };
         use crate::api::ApiError;
         use crate::{config_files, subscription_store as store};
-        use ref_proto::{ERR_CONFIG_UNAVAILABLE, EditStatus};
+        use ref_proto::EditStatus;
 
-        let unavailable = || ApiError::coded(ERR_CONFIG_UNAVAILABLE, "Unsafe configuration layer.");
+        let unavailable = unsafe_layer;
         let home = config_files::effective_home(self);
         let guard = store::lock_read(dir)?;
         store::recover(&guard, home)?;
         let manifest = config_files::load_manifest(dir).map_err(|_| unavailable())?;
         // Match load_global_dir, not the editor selection. An explicit
         // active file replaces BOTH fallback layers.
-        let mut layers = match manifest.active.as_ref() {
+        let layers = match manifest.active.as_ref() {
             Some(active) => vec![active.clone()],
             None => vec!["ref.json".to_owned(), "ref.jsonc".to_owned()],
         };
@@ -400,7 +604,7 @@ impl Hub {
         // host layers to mock, sandbox, or custom loader configurations.
         let production = self.opts.sandbox_cwd.is_none() && !self.opts.is_mock
             && Arc::ptr_eq(&self.opts.config_loader, &default_loader());
-        let overrides = || -> Result<Vec<PathBuf>, ApiError> {
+        let overrides = || -> Result<Vec<(PathBuf, PathBuf)>, ApiError> {
             if !production || manifest.subscriptions.is_empty() {
                 return Ok(Vec::new());
             }
@@ -408,12 +612,24 @@ impl Hub {
             explicit_paths(loader_home.as_deref(), cwd, &|key| std::env::var(key).ok())
                 .into_iter()
                 .map(|path| {
+                    let plain = plain_leaf(&path);
+                    if plain {
+                        plain_path(&path)?;
+                    }
                     let path = std::path::absolute(path).map_err(|_| unavailable())?;
+                    if plain != plain_leaf(&path) {
+                        return Err(unavailable());
+                    }
                     store::check_path(&path)?;
                     // Resolve existing aliases and ../ through verified parents
                     // only. Retain missing leaves for snapshot's volume checks.
-                    if let Ok(real) = dunce::canonicalize(&path) {
-                        return Ok(real);
+                    match dunce::canonicalize(&path) {
+                        Ok(real) => {
+                            store::check_path(&real)?;
+                            return Ok((path, real));
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !plain_leaf(&path) => {}
+                        Err(_) => return Err(unavailable()),
                     }
                     let mut prefix = path.as_path();
                     let mut tail = Vec::new();
@@ -422,16 +638,13 @@ impl Hub {
                         prefix = prefix.parent().ok_or_else(unavailable)?;
                         if let Ok(mut real) = dunce::canonicalize(prefix) {
                             real.extend(tail.into_iter().rev());
-                            return Ok(real);
+                            store::check_path(&real)?;
+                            return Ok((path, real));
                         }
                     }
                 })
                 .collect()
         };
-        let explicit = overrides()?;
-        for path in &explicit {
-            layers.push(path.to_str().ok_or_else(unavailable)?.to_owned());
-        }
         let checked = |raw: &str| -> Result<store::Snapshot, ApiError> {
             let target = config_files::resolve_profile(dir, home, raw).map_err(|_| unavailable())?;
             if target.path != ref_config::resolve_profile_path(dir, home, raw) {
@@ -470,16 +683,39 @@ impl Hub {
             }
             Ok(snap)
         };
-        let before = layers.iter().map(|name| checked(name)).collect::<Result<Vec<_>, _>>()?;
+        let verify = |sources: &[(PathBuf, PathBuf)]| -> Result<_, ApiError> {
+            let mut profiles = layers.iter().map(|name| checked(name)).collect::<Result<Vec<_>, _>>()?;
+            let mut local = Vec::new();
+            for (index, (requested, real)) in sources.iter().enumerate() {
+                if plain_leaf(requested) && plain_leaf(real) {
+                    local.push((index, independent_override(dir, home, &manifest, requested, real)?));
+                } else {
+                    profiles.push(checked(real.to_str().ok_or_else(unavailable)?)?);
+                }
+            }
+            Ok((profiles, local))
+        };
+        let explicit = overrides()?;
+        let (before, local) = verify(&explicit)?;
         guard.finish_read()?;
         let config = self.load_config_locked(cwd);
-        if overrides()? != explicit {
+        let current = overrides()?;
+        if current.len() != explicit.len() || current.iter().zip(&explicit).any(|((a, b), (c, d))| {
+            a.as_os_str() != c.as_os_str() || b.as_os_str() != d.as_os_str()
+        }) {
             return Err(unavailable());
         }
-        for (name, prior) in layers.iter().zip(before) {
-            if !prior.same_target(&checked(name)?) {
+        let (after, fresh) = verify(&current)?;
+        if before.len() != after.len() || local.len() != fresh.len()
+            || !before.iter().zip(&after).all(|(a, b)| a.same_target(b))
+        {
+            return Err(unavailable());
+        }
+        for ((index, prior), (now, next)) in local.iter().zip(&fresh) {
+            if index != now {
                 return Err(unavailable());
             }
+            prior.verify(next)?;
         }
         guard.finish_read()?;
         Ok(config)
@@ -835,6 +1071,63 @@ mod tests {
         let injected: ConfigLoader = Arc::new(|cwd| Config::load(cwd));
         assert!(!Arc::ptr_eq(&injected, &default_loader()));
         assert!(Arc::ptr_eq(&default_loader(), &default_loader()));
+
+        let root = dunce::canonicalize(std::env::temp_dir()).unwrap()
+            .join(format!("ref-explicit-{}", crate::util::random_hex(12)));
+        let dir = root.join("cfg");
+        let work = root.join("work");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&work).unwrap();
+        let path = work.join("override");
+        let bytes = br#"{"model":"p/b"}"#;
+        let mut manifest = ref_config::parse_profiles_manifest(
+            r#"{"subscriptions":[{"file":"ref.jsonc","url":"https://example.invalid"}]}"#,
+        ).unwrap();
+        let binding = dir.join("ref.jsonc");
+        std::fs::write(&binding, bytes).unwrap();
+        let inspect = |manifest: &ref_config::ProfileManifest| {
+            independent_override(&dir, None, manifest, &path, &path)
+        };
+        assert!(inspect(&manifest).is_err());
+        std::fs::write(&path, bytes).unwrap();
+        let before = inspect(&manifest).unwrap();
+        let config = ref_config::load_in(None, &[], Some(&work), &work, &|name| {
+            (name == "REF_CONFIG").then(|| "override".to_owned())
+        });
+        assert_eq!(config.model.unwrap().model, "b");
+        before.verify(&inspect(&manifest).unwrap()).unwrap();
+        std::fs::rename(&path, work.join("old")).unwrap();
+        std::fs::write(&path, bytes).unwrap();
+        let replaced = inspect(&manifest).unwrap();
+        assert_eq!(before.digest, replaced.digest);
+        assert_ne!(before.id, replaced.id);
+        assert_eq!(before.verify(&replaced).unwrap_err(), unsafe_layer());
+        drop(before);
+        std::fs::write(&path, br#"{"model":"p/c"}"#).unwrap();
+        let changed = inspect(&manifest).unwrap();
+        assert_eq!(changed.id, replaced.id);
+        assert_ne!(changed.digest, replaced.digest);
+        assert!(replaced.verify(&changed).is_err());
+        drop((replaced, changed));
+        let lock = work.join(".ref-subscriptions.lock");
+        std::fs::write(&lock, b"").unwrap();
+        assert!(inspect(&manifest).is_err());
+        std::fs::remove_file(lock).unwrap();
+        for name in ["override.", "override ", "x:stream", "bad\nname", "x~1", "../override",
+            "profiles.json/override", ".ref-subscriptions.tmp/override"]
+        {
+            assert!(plain_path(&work.join(name)).is_err());
+        }
+        manifest.subscriptions.push(manifest.subscriptions[0].clone());
+        assert!(inspect(&manifest).is_err());
+        manifest.subscriptions.pop();
+        std::fs::remove_file(binding).unwrap();
+        assert!(inspect(&manifest).is_ok());
+        manifest.subscriptions[0].file = "missing-parent/profile.json".into();
+        assert!(inspect(&manifest).is_err());
+        manifest.subscriptions[0].file = "override".into();
+        assert!(inspect(&manifest).is_err());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
