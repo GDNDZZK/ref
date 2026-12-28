@@ -328,7 +328,7 @@ describe('UserBlock', () => {
     ['image_bridge_required', 'ref-web'],
     ['attachment_missing', 'Image missing'],
     ['attachment_damaged', 'Image damaged'],
-  ] as const)('retries %s explicitly without affecting a sibling or reusing old nodes', async (code, text) => {
+  ] as const)('retries %s without affecting siblings or accepting old node errors', async (code, text) => {
     const observe = observeImages()
     const first = `${location.origin}/api/image/v1/${'a'.repeat(64)}/${'b'.repeat(64)}`
     const second = `${location.origin}/api/image/v1/${'a'.repeat(64)}/${'c'.repeat(64)}`
@@ -364,6 +364,8 @@ describe('UserBlock', () => {
       expect(thumbs[1]!.get('img').attributes('src')).toBe(sibling)
       expect(wrapper.get('.text').text()).toBe('Check [Image 1] and [Image 2] please')
       expect(getImage).toHaveBeenCalledTimes(2)
+      expect(getImage).toHaveBeenNthCalledWith(1, 'ses_1', image.id, false)
+      expect(getImage).toHaveBeenNthCalledWith(2, 'ses_1', other.id, false)
       expect(thumb.text()).not.toContain('hidden')
       expect(thumb.attributes('aria-disabled')).toBe('false')
       expect(thumb.attributes('tabindex')).toBe('0')
