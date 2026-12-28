@@ -131,7 +131,7 @@ The manifest below shows a subscription alongside an unrelated active profile. T
 
 An eligible rc.11 entry migrates with no local overrides when the valid file matches its recorded SHA-256. The first refresh after migration fetches without the old cache validators. Previously unlinked files stay local. Do not downgrade with migrated subscriptions still bound; preserve a pre-upgrade backup.
 
-Missing evidence, external edits (even formatting), unsafe permissions or damaged state can prevent migration or further edits. Check access and restore a consistent backup, or preserve your file and create a separate trusted subscription. Do not invent a baseline or delete the state to force a refresh.
+Missing digests, external edits (even formatting), unsafe permissions or damaged state can block migration or editing. Preserve the current files, check permissions and restore the configuration and state together from a trusted, consistent backup. A separate trusted subscription is an option only if the backend can still load the active configuration for proxy settings and validate and update the subscription state table. A modified active file or a corrupt table can block creation too. Do not invent a baseline or delete state to force a refresh.
 
 ## Syntax
 

@@ -47,7 +47,7 @@ Project & binaries:
 - `ref-server`: backend daemon running LLM turns, tools, permissions, sessions, SQLite history, MCP clients, and the WebSocket API.
 - `ref`: terminal UI (TUI) client connecting to `ref-server`.
 - `ref-gui`: native Qt Quick desktop GUI client connecting to `ref-server`.
-- `ref-web`: web server serving the browser UI and proxying encrypted WebSocket traffic to `ref-server`.
+- `ref-web`: serves the browser UI. WebSocket message encryption ends at `ref-web`; protect the separate connection to `ref-server` and use HTTPS for browser image GETs.
 - Run `<binary> --version` (e.g. `ref-server --version`, `ref --version`, `ref-gui --version`, `ref-web --version`) to check the installed version.
 
 Configuration:
