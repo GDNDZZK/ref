@@ -2256,6 +2256,39 @@ fn pick_next_active(
     Ok(None)
 }
 
+// A missing case alias is deliberately rejected by snapshot (it must not
+// claim a default slot on create). Prove the alias while both names exist;
+// this changes only the verification spelling, never the removal target.
+fn removal_probe(snap: &Snapshot, id: (u64, u64)) -> Result<&str, ApiError> {
+    let original = snap.file.as_str();
+    if snap.manifest.active.is_some() || !snap.target.auto_discovered {
+        return Ok(original);
+    }
+    let Some(name) = [ACTIVE_FILE, JSONC_OVERRIDE_FILE]
+        .into_iter()
+        .find(|&name| original != name && original.eq_ignore_ascii_case(name))
+    else {
+        return Ok(original);
+    };
+    let slot = snap.target.path.with_file_name(name);
+    store::check_path(&slot)?;
+    if regular_metadata_opt(&slot, name)?.is_none() {
+        return Ok(original);
+    }
+    let file = local_file(&slot, false)?;
+    let slot_id = local_id(&file, false)?;
+    if local_id(&local_file(&snap.target.path, false)?, false)? != id {
+        return Err(PatchError::Stale.into());
+    }
+    if slot_id != id {
+        return Ok(original);
+    }
+    if id.1 == 0 || (cfg!(windows) && id.0 == 0) {
+        return Err(PatchError::Unavailable.into());
+    }
+    Ok(name)
+}
+
 fn remove_local(
     guard: &StoreGuard,
     home: Option<&Path>,
@@ -2264,16 +2297,36 @@ fn remove_local(
     let current = store::snapshot(guard, home, &snap.file)?;
     if snap.target.is_external || snap.spec.is_some() || snap.effective.is_none()
         || !snap.same_target(&current) || current.manifest != snap.manifest
-        || writable_local(&snap.target.path)?.is_none()
     {
         return Err(PatchError::Stale.into());
+    }
+    let id = writable_local(&snap.target.path)?.ok_or(PatchError::Stale)?;
+    let probe = removal_probe(snap, id)?;
+    if probe != snap.file {
+        let slot = store::snapshot(guard, home, probe)?;
+        if slot.manifest != snap.manifest
+            || slot.spec.is_some()
+            || slot.target.path != snap.target.path.with_file_name(probe)
+            || slot.effective != snap.effective
+        {
+            return Err(PatchError::Stale.into());
+        }
     }
     guard.finish_read()?;
     std::fs::remove_file(&snap.target.path)
         .map_err(|_| ApiError::from("Cannot remove config profile."))?;
-    let after = store::snapshot(guard, home, &snap.file).map_err(|_| unknown())?;
+    let after = store::snapshot(guard, home, probe).map_err(|_| unknown())?;
     if after.manifest != snap.manifest || after.effective.is_some() || after.spec.is_some() {
         return Err(unknown());
+    }
+    if probe != snap.file {
+        store::check_path(&snap.target.path).map_err(|_| unknown())?;
+        if regular_metadata_opt(&snap.target.path, "profile")
+            .map_err(|_| unknown())?
+            .is_some()
+        {
+            return Err(unknown());
+        }
     }
     Ok(())
 }

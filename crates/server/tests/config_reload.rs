@@ -1190,6 +1190,143 @@ async fn list_sessions_pagination_creator_filter_past_200_and_title_sanitization
 }
 
 #[tokio::test]
+async fn local_delete_checks_the_actual_default_slot() {
+    use std::fs::{self, File};
+    use std::io::ErrorKind;
+
+    #[cfg(unix)]
+    fn identity(file: &File) -> (u64, u64) {
+        use std::os::unix::fs::MetadataExt;
+        let meta = file.metadata().unwrap();
+        assert!(meta.is_file());
+        assert_eq!(meta.nlink(), 1);
+        (meta.dev(), meta.ino())
+    }
+
+    #[cfg(windows)]
+    fn identity(file: &File) -> (u64, u64) {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+        };
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        // SAFETY: the file owns a live handle and info is writable.
+        assert_ne!(unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) }, 0);
+        assert_eq!(info.nNumberOfLinks, 1);
+        (
+            info.dwVolumeSerialNumber.into(),
+            (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+        )
+    }
+
+    let raw = "{\"model\":\"p/a\"}\n";
+    let get = |file: Option<&str>| Request::GetConfigFiles { file: file.map(str::to_owned), cwd: None };
+    let delete = |file: &str| Request::DeleteConfigFile {
+        file: file.into(), expected_revision: None, cwd: None,
+    };
+    for (name, registered) in [
+        ("REF.jsonc", false), ("REF.json", false), ("REF.jsonc", true), ("nested/REF.jsonc", true),
+    ] {
+        let dir = temp_dir("local-default");
+        let cfg = dir.join("config");
+        let target = cfg.join(name);
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        fs::write(&target, raw).unwrap();
+        if registered {
+            fs::write(cfg.join("profiles.json"), json!({"files":[name]}).to_string()).unwrap();
+        }
+        let slot = cfg.join(if name == "REF.json" { "ref.json" } else { "ref.jsonc" });
+        let original = identity(&File::open(&target).unwrap());
+        let alias = match File::open(&slot) {
+            Ok(file) => {
+                assert_eq!(identity(&file), original);
+                true
+            }
+            Err(err) => {
+                assert_eq!(err.kind(), ErrorKind::NotFound);
+                false
+            }
+        };
+        // On a sensitive volume (or for the nested target), the root
+        // override is a different object even with byte-identical contents.
+        let keep = !alias && name != "REF.json";
+        let survivor = keep.then(|| {
+            fs::write(&slot, raw).unwrap();
+            let id = identity(&File::open(&slot).unwrap());
+            assert_ne!(id, original);
+            id
+        });
+        eprintln!("local delete {name}, registered={registered}, aliases root slot={alias}");
+        let mut opts = hub_options(Config::default(), &dir);
+        opts.config_dir = Some(cfg.clone());
+        let hub = ref_server::Hub::new(opts);
+        let conn = hello_conn(&hub);
+        conn.lock().cwd = dir.to_string_lossy().into_owned();
+        let before: ConfigFilesInfo = serde_json::from_value(call(&hub, &conn, get(None)).await).unwrap();
+        let request = if name == "REF.json" {
+            // The implicit active entry can mask the discovered spelling.
+            assert_eq!(call(&hub, &conn, get(Some(name))).await["raw_text"], raw);
+            name
+        } else {
+            assert!(before.has_jsonc_override);
+            before.files.iter().find(|f| f.file == name && f.exists).unwrap().file.as_str()
+        };
+        let deleted = call(&hub, &conn, delete(request)).await;
+        assert_eq!(call(&hub, &conn, get(None)).await, deleted);
+        let after: ConfigFilesInfo = serde_json::from_value(deleted).unwrap();
+        assert_eq!(after.selected_file, "ref.json");
+        assert_eq!(after.files[0].file, "ref.json");
+        assert!(after.files[0].active && !after.files[0].exists);
+        assert_eq!(after.has_jsonc_override, keep);
+        assert!(!after.files.iter().any(|f| f.file == name));
+        assert_eq!(target.symlink_metadata().unwrap_err().kind(), ErrorKind::NotFound);
+        for file in ["profiles.json", "subscriptions-state.json", "subscriptions.txn"] {
+            assert_eq!(cfg.join(file).symlink_metadata().unwrap_err().kind(), ErrorKind::NotFound);
+        }
+        if let Some(id) = survivor {
+            assert_eq!(identity(&File::open(&slot).unwrap()), id);
+            assert_eq!(fs::read_to_string(&slot).unwrap(), raw);
+        } else {
+            assert_eq!(slot.symlink_metadata().unwrap_err().kind(), ErrorKind::NotFound);
+        }
+
+        if alias && name == "REF.jsonc" && !registered {
+            let create = |file: &str| Request::CreateConfigFile {
+                label: None, clone_current: false, content: Some(raw.into()),
+                file: Some(file.into()), subscription: None, cwd: None,
+            };
+            let save = Request::SaveConfigFile {
+                file: name.into(), content: raw.into(), expected_revision: None,
+                release_ids: vec![], cwd: None,
+            };
+            for req in [save, create(name)] {
+                let err = ref_server::api::handle(&hub, &conn, req).await.unwrap_err();
+                assert_eq!(err.code, Some(ref_proto::ERR_CONFIG_UNAVAILABLE));
+                assert_eq!(slot.symlink_metadata().unwrap_err().kind(), ErrorKind::NotFound);
+            }
+            let view = call(&hub, &conn, create("ref.jsonc")).await;
+            assert_eq!(view["has_jsonc_override"], true);
+        }
+
+        if name == "REF.json" {
+            let other = dir.join("original");
+            fs::write(&other, raw).unwrap();
+            fs::hard_link(&other, &target).unwrap();
+            assert!(ref_server::api::handle(&hub, &conn, delete(name)).await.is_err());
+            assert_eq!(fs::read_to_string(&target).unwrap(), raw);
+            #[cfg(unix)]
+            {
+                fs::remove_file(&target).unwrap();
+                std::os::unix::fs::symlink(&other, &target).unwrap();
+                assert!(ref_server::api::handle(&hub, &conn, delete(name)).await.is_err());
+                assert!(target.symlink_metadata().unwrap().is_symlink());
+            }
+            assert_eq!(fs::read_to_string(&other).unwrap(), raw);
+        }
+    }
+}
+
+#[tokio::test]
 async fn local_profiles_do_not_require_subscription_storage() {
     let dir = temp_dir("local-profiles");
     let cfg = dir.join("config");
@@ -1331,6 +1468,95 @@ async fn local_profiles_do_not_require_subscription_storage() {
     assert_eq!(std::fs::read_to_string(&manifest).unwrap(), mixed.to_string());
     assert_eq!(std::fs::read(&state).unwrap(), b"{");
     assert!(!cfg.join("subscriptions.txn").exists());
+
+    // Separate roots: Save alone needs no shared parent lock; activation
+    // adds a stable read dependency on q.json. subscriptions.lock is not it.
+    use std::fs;
+    #[cfg(unix)]
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let select = |file: &str| Request::SelectConfigFile { file: file.into(), cwd: None };
+    for mode in [0o700, 0o775] {
+        #[cfg(unix)]
+        {
+            // SAFETY: geteuid has no preconditions.
+            let uid = unsafe { libc::geteuid() };
+            if mode == 0o775 && uid == 0 {
+                eprintln!("L2 0775 unverified: requires non-root");
+                continue;
+            }
+            eprintln!("local Select: uid={uid}, mode={mode:o}");
+        }
+        #[cfg(windows)]
+        if mode == 0o775 {
+            continue;
+        }
+        let dir = temp_dir("local-select");
+        let cfg = dir.join("config");
+        #[cfg(unix)]
+        {
+            fs::create_dir(&cfg).unwrap();
+            fs::set_permissions(&cfg, fs::Permissions::from_mode(mode)).unwrap();
+        }
+        let mut opts = hub_options(Config::default(), &dir);
+        opts.config_dir = Some(cfg.clone());
+        let hub = ref_server::Hub::new(opts);
+        let conn = hello_conn(&hub);
+        conn.lock().cwd = dir.to_string_lossy().into_owned();
+        let lock = cfg.join(".ref-subscriptions.lock");
+        let manifest = cfg.join("profiles.json");
+        let q = cfg.join("q.json");
+        let absent = |path: &std::path::Path| {
+            assert_eq!(path.symlink_metadata().unwrap_err().kind(), std::io::ErrorKind::NotFound);
+        };
+        let saved = call(&hub, &conn, save("q.json", raw)).await;
+        assert_eq!(saved["raw_text"], raw);
+        assert_eq!(fs::read_to_string(&q).unwrap(), raw);
+        #[cfg(unix)]
+        assert_eq!(cfg.metadata().unwrap().mode() & 0o777, mode);
+        absent(&lock);
+        absent(&manifest);
+        let initial = call(&hub, &conn, get()).await;
+        assert_eq!(initial["selected_file"], "ref.json");
+        let result = ref_server::api::handle(&hub, &conn, select("q.json")).await;
+        if mode == 0o775 {
+            // L2 diagnostic, NOT the intended compatibility contract. Until
+            // stable activation is solved, the refusal must precede publication.
+            assert_eq!(result.unwrap_err().code, Some(ref_proto::ERR_CONFIG_UNAVAILABLE));
+            assert_eq!(call(&hub, &conn, get()).await, initial);
+            absent(&lock);
+        } else {
+            assert_eq!(result.unwrap()["selected_file"], "q.json");
+            let active = call(&hub, &conn, get()).await;
+            assert_eq!(active["selected_file"], "q.json");
+            assert_eq!(active["raw_text"], raw);
+            assert!(lock.is_file());
+            let _ = call(&hub, &conn, save("ref.json", "{}")).await;
+            let _ = call(&hub, &conn, save("ref.jsonc", "{}")).await;
+            let before = fs::read(&manifest).unwrap();
+            let held = fs::File::options().read(true).write(true).open(&lock).unwrap();
+            held.try_lock().unwrap();
+            let revert = || ref_server::api::handle(&hub, &conn, select("ref.json"));
+            assert_eq!(revert().await.unwrap_err().code, Some(ref_proto::ERR_CONFIG_UNAVAILABLE));
+            assert_eq!(fs::read(&manifest).unwrap(), before);
+            drop(held);
+            let parked = cfg.join("parked-lock");
+            fs::rename(&lock, &parked).unwrap();
+            fs::create_dir(&lock).unwrap();
+            assert!(revert().await.is_err());
+            assert_eq!(fs::read(&manifest).unwrap(), before);
+            fs::remove_dir(&lock).unwrap();
+            fs::rename(&parked, &lock).unwrap();
+            let restored: ConfigFilesInfo = serde_json::from_value(revert().await.unwrap()).unwrap();
+            assert_eq!(restored.selected_file, "ref.json");
+            assert!(restored.has_jsonc_override);
+        }
+        assert_eq!(fs::read_to_string(&q).unwrap(), raw);
+        #[cfg(unix)]
+        assert_eq!(cfg.metadata().unwrap().mode() & 0o777, mode);
+        absent(&manifest);
+        absent(&cfg.join("subscriptions-state.json"));
+        absent(&cfg.join("subscriptions.txn"));
+    }
 }
 
 #[tokio::test]
