@@ -58,6 +58,33 @@ bool isPrefix(const QStringList& path, const QStringList& other)
 	return !path.isEmpty() && path.size() <= other.size() && std::equal(path.cbegin(), path.cend(), other.cbegin());
 }
 
+void recoverPin(proto::ConfigChange& item, const QMap<QStringList, proto::ConfigChange>& retained)
+{
+	QStringList path;
+	for(const auto& key : std::as_const(item.path))
+	{
+		path.append(key);
+		const auto saved = retained.constFind(path);
+		if(saved == retained.cend())
+		{
+			continue;
+		}
+		if(path != item.path)
+		{
+			// Only a Put keeps an entire subtree atomic after a neutral preview.
+			if(saved->kind == "removed"_L1)
+			{
+				return;
+			}
+			item.path = path;
+			item.kind = u"set"_s;
+		}
+		item.id = saved->id;
+		item.blocked = saved->blocked;
+		return;
+	}
+}
+
 QVariantMap targetFor(const QList<proto::ConfigChange>& changes, bool modified)
 {
 	QStringList ids;
@@ -173,12 +200,12 @@ void ConfigEditorController::updateChanges(bool branch)
 			return;
 		}
 		const ConfigJsonPatcher current(*root);
-		QMap<QStringList, QString> retained;
+		QMap<QStringList, proto::ConfigChange> retained;
 		for(const auto& saved : std::as_const(m_edits->changes))
 		{
 			if(saved.id && !saved.path.isEmpty() && !m_releaseIds.contains(*saved.id))
 			{
-				retained.insert(saved.path, *saved.id);
+				retained.insert(saved.path, saved);
 			}
 		}
 		QList<proto::ConfigChange> delta;
@@ -207,14 +234,21 @@ void ConfigEditorController::updateChanges(bool branch)
 		}
 		for(auto& item : m_changes)
 		{
-			if(!item.id && retained.contains(item.path))
+			if(!item.id)
 			{
-				item.id = retained.value(item.path);
+				recoverPin(item, retained);
 			}
 		}
+		QSet<QString> seen;
 		m_changes.removeIf([&](const auto& item) {
+			if(item.id)
+			{
+				const bool duplicate = seen.contains(*item.id);
+				seen.insert(*item.id);
+				return duplicate;
+			}
 			const auto origin = m_origins.constFind(item.path);
-			return !item.id && origin != m_origins.cend() && origin.value() == current.orderedValueAt(item.path);
+			return origin != m_origins.cend() && origin.value() == current.orderedValueAt(item.path);
 		});
 	}
 	emit draftEditsChanged();
