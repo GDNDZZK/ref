@@ -1,7 +1,9 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { readConfig } from '../../config/configPreview.ts'
 import { parseJsonc } from '../../config/jsonc.ts'
+import { coversUnpickedChild, nextKnownPaths, reviewPreview } from '../../config/subscriptionEdits.ts'
 import { highlight, type Highlighted } from '../../highlight/highlighter.ts'
 import { createAppI18n } from '../../i18n/index.ts'
 import { RefError, RefResponseError } from '../../net/connection.ts'
@@ -1391,7 +1393,9 @@ describe('ConfigDialog', () => {
     const raw = JSON.stringify({ [root]: { [name]: { [key]: JSON.parse(value) } } })
     const d = await resetDialog(subscribed(raw, { changes: [hidden] }), raw.replace(value, 'false'))
     const reply = result(raw, ['opaque'])
-    if (scenario === 'permission') reply.raw_text = '{"agent":{"a":{"can_spawn":true,"permission":{"*":"ask"}}}}'
+    if (scenario === 'permission') {
+      reply.raw_text = '{"agent":{"a":{"can_spawn":true,"permission":{"*":"ask"}}}}'
+    }
     if (scenario === 'valid') {
       reply.release_ids = []
       reply.changes = [hidden]
@@ -1501,7 +1505,8 @@ describe('ConfigDialog', () => {
       const empty = kind === 'empty' || kind === 'all'
       const raw = '{"a":{"n":2},"b":{"n":2},"old":1,"mine":1}'
       const changes = empty ? [] : ['a', 'b'].map((id) => ({ ...pin(id, id, 'n'), blocked: true }))
-      const d = await resetDialog(subscribed(raw, { changes, status: 'conflict' }), raw.replace('mine":1', 'mine":9'))
+      const initial = subscribed(raw, { changes, status: 'conflict' })
+      const d = await resetDialog(initial, raw.replace('mine":1', 'mine":9'))
       const candidate = '{"a":null,"b":"upstream","new":1,"mine":9}'
       if (kind === 'single') await d.rejected(await d.pick(0, result(candidate, ['a']), 'a'))
       else if (kind === 'empty') await d.rejected(await d.pick(0, result(candidate, []), ['mine']))
@@ -1574,9 +1579,9 @@ describe('ConfigDialog', () => {
     if (scenario === 'branch') await d.area().setValue('{"x":4,"y":2}')
     if (scenario === 'discard') await d.wrapper.get('.footer-actions button:first-child').trigger('click')
     if (scenario === 'hide' || scenario === 'omit') {
-      await d.area().setValue('{"y":1,"v":2}')
+      await d.area().setValue('{"y":3}')
       const changes = scenario === 'hide' ? [tomb('H'), tomb('K')] : [tomb('K')]
-      await d.pick(2, { ...result('{"y":1}', ['Y']), changes }, ['v'], ['Y'])
+      await d.pick(2, { ...result('{"y":1}', ['Y']), changes }, ['y'], ['Y'])
       expect(d.state().raw).toBe('{"y":1}')
     }
     const prior = ['undo', 'branch', 'discard'].includes(scenario) ? [] : ['Y']
@@ -1597,6 +1602,260 @@ describe('ConfigDialog', () => {
       expect(d.state().marks).toHaveLength(1)
       expect(d.wrapper.find('.prompt-bar').exists()).toBe(false)
     } else await d.rejected(before)
+    d.wrapper.unmount()
+  })
+
+  // The list intentionally won't send ambiguous added paths. Exercise the
+  // response gate separately, without relying on the action being reachable.
+  function judge(
+    raw: string,
+    changes: ConfigChange[],
+    ids: string[],
+    reply: ConfigResetPreview,
+    options: {
+      draft?: string
+      paths?: string[][]
+      known?: Map<string, string[]>
+      marks?: ConfigChange[]
+      released?: string[]
+    } = {},
+  ) {
+    return reviewPreview(
+      reply,
+      'ref.json',
+      { revision: 'r1', status: 'ready', changes },
+      options.released ?? [],
+      { kind: 'items', ids, draft_paths: options.paths ?? [] },
+      readConfig(raw),
+      {
+        known: options.known ?? new Map(),
+        marks: options.marks ?? changes,
+        draft: readConfig(options.draft ?? raw),
+      },
+    )
+  }
+
+  it.each([
+    { raw: '{"agent":{"a":{}}}', path: aliasPath, possible: true },
+    { raw: '{"agent":{"a":{"spawn":null}}}', path: aliasPath, possible: false },
+    { raw: '{"agent":{"a":{"spawn":[]}}}', path: aliasPath, possible: false },
+    { raw: '{"agent":{"a":{"spawn":true}}}', path: ['agent', 'b', 'can_spawn'], possible: true },
+    { raw: '{"agent":{"a":{"spawn":true}}}', path: ['mode', 'a', 'can_spawn'], possible: true },
+    { raw: '{"obj":{}}', path: ['obj'], possible: true },
+    { raw: '{}', path: ['missing', 'obj'], possible: true },
+    { raw: '{"permission":{}}', path: ['permission'], possible: false },
+    { raw: '{"obj":null}', path: ['obj', 'sub'], possible: false },
+    { raw: '{}', path: Array<string>(64).fill('a'), possible: false },
+  ])('checks draft alias occupancy independently of UI #%#', ({ raw, path, possible }) => {
+    let draft = path.reduceRight((value, key) => `{${JSON.stringify(key)}:${value}}`, 'false')
+    if (path[0] === 'mode') draft = draft.replace('{', `${raw.slice(0, -1)},`)
+    const restored = path[0] === 'agent' && path[1] === 'a' ? '{"agent":{"a":{"spawn":true}}}' : raw
+    const decision = judge(raw, [hidden], [], result(restored, ['opaque']), { draft, paths: [path] })
+    expect(decision).toEqual(possible ? { kind: 'confirm', hidden: 1, visible: 0 } : { kind: 'reject' })
+  })
+
+  it('does not borrow a released writer or another parent for a draft alias', () => {
+    const raw = '{"agent":{"a":{"can_spawn":true},"b":{"can_spawn":true}}}'
+    const changes = [pin('B', 'agent', 'b', 'can_spawn'), hidden]
+    const decision = judge(raw, changes, [], result(raw, ['B', 'opaque']), {
+      paths: [aliasPath],
+      released: ['B'],
+      draft: raw.replace('true', 'false'),
+    })
+    expect(decision.kind).toBe('reject')
+  })
+
+  it('rejects a forged canonical parent and excludes already released pins', () => {
+    const raw = modelRaw({ reasoning: { a: 2 } })
+    const paths = [[...modelPath, 'thinking']]
+    const draft = modelRaw({ thinking: {} })
+    const reply = result(modelRaw({}), ['A'])
+    expect(judge(raw, [deep], [], reply, { paths, draft }).kind).toBe('reject')
+    expect(judge(raw, [deep], [], reply, { paths, draft, released: ['A'], marks: [] }).kind).toBe('apply')
+    const target = { kind: 'items' as const, ids: [], draft_paths: paths }
+    const other = pin('M', 'provider', 'p', 'models', 'm2', 'reasoning', 'a')
+    expect(coversUnpickedChild(target, [other])).toBe(false)
+    expect(coversUnpickedChild(target, [pin('M', ...modelPath, 'reasoning2', 'a')])).toBe(false)
+    expect(coversUnpickedChild({ ...target, ids: ['A'] }, [deep])).toBe(false)
+  })
+
+  it.each(['visible', 'hidden', 'omitted', 'selected'])('counts known extra paths by current mark: %s', (kind) => {
+    const spawn = ['agent', 'a', 'spawn']
+    const known = new Map([['opaque', spawn]])
+    let marks: ConfigChange[] = [visible, hidden]
+    if (kind === 'visible') marks = [visible, pin('opaque', ...spawn)]
+    if (kind === 'omitted') marks = [visible]
+    const ids = kind === 'selected' ? ['known', 'opaque'] : ['known']
+    const reply = result(aliasRaw, ['opaque', 'known'])
+    const decision = judge(aliasRaw, [visible, hidden], ids, reply, { known, marks })
+    if (kind === 'selected') expect(decision.kind).toBe('apply')
+    else if (kind === 'visible') expect(decision).toEqual({ kind: 'confirm', hidden: 0, visible: 1 })
+    else expect(decision).toEqual({ kind: 'confirm', hidden: 1, visible: 0 })
+  })
+
+  it.each(['prior', 'next', 'both'])('requires retained canonical closure: %s', (kind) => {
+    const known = new Map([['opaque', [...modelPath, 'thinking']]])
+    const raw = modelRaw({ reasoning: { a: 2 } })
+    const released = kind === 'prior' ? ['opaque'] : []
+    const ids = kind === 'next' ? ['opaque'] : ['opaque', 'A']
+    const target = kind === 'prior' ? ['A'] : ['opaque']
+    const decision = judge(raw, [deep, hidden], target, result(raw, ids), { known, released })
+    expect(decision.kind).toBe(kind === 'both' ? 'confirm' : 'reject')
+  })
+
+  it('does not use a possible reverse sibling to explain a proven unrelated deletion', () => {
+    const raw = modelRaw({ reasoning: { a: 2 } })
+    const changes = [deep, tomb('H'), tomb('K'), tomb('Z')]
+    const reply = result(raw, ['H', 'A', 'K', 'Z'])
+    const known = new Map([['Z', ['other']]])
+    expect(judge(raw, changes, ['H'], reply, { known }).kind).toBe('reject')
+    expect(judge(raw, changes, ['H'], reply)).toEqual({ kind: 'confirm', hidden: 2, visible: 1 })
+  })
+
+  it('checks known redacted roots even after the row disappears', () => {
+    const raw = '{"other":1}'
+    const known = new Map([['opaque', ['']]])
+    const proof = { known, marks: [], draft: '{"":2,"other":7}' }
+    expect(judge(raw, [hidden], ['opaque'], result(raw, ['opaque']), proof).kind).toBe('reject')
+    expect(judge(raw, [hidden], ['opaque'], result('{"other":7}', ['opaque']), proof).kind).toBe('apply')
+  })
+
+  it.each(['prefix', 'suffix', 'different suffix', 'sealed'])(
+    'bounds reverse targets without a writer: %s',
+    (kind) => {
+      const known = new Map([
+        ['A', [...modelPath, 'reasoning', 'a']],
+        ['B', [...modelPath, 'reasoning', 'b']],
+        ['C', [...modelPath, 'reasoning', 'c']],
+      ])
+      const changes = ['A', 'B', 'C', 'H'].map(tomb)
+      const raw = modelRaw(kind === 'sealed' ? { reasoning: {} } : {})
+      const ids = kind === 'prefix' ? ['H', 'A', 'B', 'C'] : ['H', 'A']
+      if (kind === 'different suffix') ids.push('C')
+      const decision = judge(raw, changes, ['H'], result(raw, ids), { known })
+      expect(decision.kind).toBe(kind === 'suffix' || kind === 'prefix' ? 'confirm' : 'reject')
+    },
+  )
+
+  it.each(['open', 'sealed', 'atomic'])('checks all-hidden alias capacity: %s', (kind) => {
+    const raw = '{"agent":null,"mode":[],"mcp":false,"provider":' + (kind === 'sealed' ? '0}' : '{}}')
+    const changes = [tomb('H'), tomb('K')]
+    if (kind === 'atomic') changes.push(pin('P', 'provider'))
+    const decision = judge(raw, changes, ['H'], result(raw, ['H', 'K']))
+    expect(decision.kind).toBe(kind === 'open' ? 'confirm' : 'reject')
+  })
+
+  it.each([
+    ['y'],
+    ['y', 'nested'],
+    ['obj'],
+    ['obj', 'a'],
+    ['obj', 'a', 'child'],
+    ['present'],
+    ['permission', 'nested'],
+    ['agent', 'a', 'spawn', 'child'],
+  ].map((path) => ({ path })))('rejects contradictory newly shown literal paths #%#', ({ path }) => {
+    const raw = aliasRaw.replace('{', '{"y":2,"obj":{"a":{}},"present":null,"permission":{},')
+    const changes = [visible, yPin, tomb('H'), pin('A', 'obj', 'a')]
+    const reply = { ...result(raw, ['Y']), changes: [pin('H', ...path)] }
+    expect(judge(raw, changes, ['Y'], reply).kind).toBe('reject')
+  })
+
+  it('copies only confirmed literal evidence, never interpreting empty segments as redaction', () => {
+    const edits = subscribed('{}', { changes: [tomb('H'), tomb('K')] }).subscription_edits!
+    const old = new Map([['K', ['a.b/c', '0']]])
+    const row = pin('H', '')
+    const next = nextKnownPaths(edits, old, [row, leaf('z')])!
+    row.path.push('changed')
+    expect(next.get('H')).toEqual([''])
+    expect(old.has('H')).toBe(false)
+    expect(next.get('K')).not.toBe(old.get('K'))
+    expect(nextKnownPaths(edits, next, [tomb('H')])).toEqual(next)
+    expect(nextKnownPaths(edits, next, [row])).toBeUndefined()
+    expect(nextKnownPaths(edits, next, [pin('new', 'z')])).toBeUndefined()
+  })
+
+  it('protects only proved roots and requires a readable, unique sent draft', () => {
+    const raw = '{"x":2,"y":2,"z":9}'
+    const ids = ['X', 'Y']
+    const changes = [pin('X', 'x'), yPin]
+    const reply = result('{"x":1,"y":1,"z":9}', ids)
+    expect(judge(raw, changes, ids, reply).kind).toBe('apply')
+    expect(judge(raw, changes, ids, reply, { draft: '{' }).kind).toBe('reject')
+    expect(judge(raw, changes, ids, reply, { draft: '{"z":9,"z":9}' }).kind).toBe('reject')
+    expect(judge(raw, changes, ids, result('{}', ids)).kind).toBe('reject')
+    expect(judge(raw, [hidden], ['opaque'], result('{}', ['opaque'])).kind).toBe('apply')
+  })
+
+  it('keeps adopted ID path constraints beyond the history limit', async () => {
+    const d = await reveal()
+    for (let i = 0; i < 11; i++) {
+      await d.area().setValue('{"y":3}')
+      const reply = { ...result('{"y":1}', ['Y']), changes: [tomb('H'), tomb('K')] }
+      await d.pick(2, reply, ['y'], ['Y'])
+      expect(d.state().raw).toBe(reply.raw_text)
+    }
+    await d.rejected(await d.pick(1, result('{"y":1}', ['Y', 'H', 'K']), 'K', ['Y']))
+    d.wrapper.unmount()
+  })
+
+  it('does not learn paths from a cancelled proposal', async () => {
+    const initial = subscribed(aliasRaw.replace('{', '{"y":2,'), {
+      changes: [visible, hidden, tomb('H'), yPin],
+    })
+    const raw = initial.raw_text.replace('{', '{"x":3,')
+    const d = await resetDialog(initial, raw)
+    const reply = { ...result(raw, ['known', 'opaque']), changes: [shown, yPin] }
+    const before = await d.pick(0, reply, 'known')
+    expect(d.wrapper.get('.prompt-bar').text()).toContain('1 hidden and 0 visible')
+    await d.answer(false)
+    expect(d.state()).toEqual(before)
+    const other = raw.replace('"x"', '"z"')
+    await d.area().setValue(other)
+    const reset = result(other.replace('y":2', 'y":1'), ['Y'])
+    reset.changes = [visible, hidden, pin('H', 'z')]
+    await d.pick(3, reset, 'Y')
+    expect(d.state().raw).toBe(reset.raw_text)
+    d.wrapper.unmount()
+  })
+
+  it.each(['late', 'saved', 'rejected'])('starts with fresh evidence after a new baseline: %s', async (kind) => {
+    const initial = subscribed('{"y":2}', { changes: [tomb('H'), tomb('K'), yPin] })
+    const d = kind === 'late' ? await resetDialog(initial, firstDraft) : await reveal()
+    if (kind === 'late') {
+      let finish!: (value: ConfigResetPreview) => void
+      d.previewConfigReset.mockImplementationOnce(() => new Promise((resolve) => (finish = resolve)))
+      await d.wrapper.findAll('[role="listitem"] button')[2]!.trigger('click')
+      await flushPromises()
+      expect(d.previewConfigReset.mock.calls[0]?.[4]).toEqual({ kind: 'items', ids: ['Y'], draft_paths: [] })
+      d.connection.hello = { ...d.connection.hello! }
+      finish({ ...result(firstResult, ['Y']), changes: [shown, tomb('K')] })
+      await flushPromises()
+      expect(d.state().raw).toBe(firstDraft)
+      expect(d.wrapper.text()).not.toContain('Undo reset')
+    } else if (kind === 'rejected') {
+      const reply = { ...result(firstResult, ['Y', 'K']), changes: [pin('H', 'z')] }
+      await d.rejected(await d.pick(1, reply, 'K', ['Y']))
+    } else {
+      await d.wrapper.get('.footer-actions button:first-child').trigger('click')
+      await d.area().setValue('{"y":2.0}')
+      d.saveConfigFile.mockResolvedValueOnce(initial)
+      await shortcut('s')
+      expect(d.notices.notices[0]?.text).toContain('Only structural changes')
+      d.saveConfigFile.mockClear()
+    }
+    if (kind !== 'saved') {
+      d.getConfigFiles.mockResolvedValueOnce(initial)
+      await d.wrapper.get('.footer-actions button:first-child').trigger('click')
+      await d.wrapper.get('button[aria-label="Reload profile from disk"]').trigger('click')
+      await flushPromises()
+      expect(d.getConfigFiles).toHaveBeenCalledTimes(2)
+      expect(d.reloadConfig).not.toHaveBeenCalled()
+    }
+    await d.area().setValue('{"z":3,"y":2}')
+    const next = { ...result('{"z":3,"y":1}', ['Y']), changes: [pin('H', 'z'), tomb('K')] }
+    await d.pick(2, next, 'Y')
+    expect(d.state().raw).toBe(next.raw_text)
     d.wrapper.unmount()
   })
 
@@ -1680,6 +1939,14 @@ describe('ConfigDialog', () => {
       expect(d.saveConfigFile.mock.calls).toEqual([['ref.json', raw, '/work', 'r1', ['Y']]])
       expect(d.getConfigFiles).toHaveBeenCalledTimes(valid ? 2 : 1)
       expect(d.notices.notices).toHaveLength(valid ? 1 : 0)
+      if (!valid) {
+        await d.wrapper.get('.footer-actions button:first-child').trigger('click')
+        await d.wrapper.get('button[aria-label="Reload profile from disk"]').trigger('click')
+        await flushPromises()
+        expect(d.getConfigFiles.mock.calls.slice(1)).toEqual([[undefined, '/work']])
+        expect(d.saveConfigFile).toHaveBeenCalledTimes(1)
+        expect(d.notices.notices).toEqual([])
+      }
       d.wrapper.unmount()
     },
   )
@@ -1985,7 +2252,7 @@ describe('ConfigDialog', () => {
       ],
     })
     const { wrapper, previewConfigReset, saveConfigFile } = await setup(initial)
-    previewConfigReset.mockResolvedValueOnce(result('{}', ['pin', 'wait']))
+    previewConfigReset.mockResolvedValueOnce(result('{"delay":9}', ['pin', 'wait']))
     await wrapper.get('[role="listitem"] button').trigger('click')
     await flushPromises()
     expect(previewConfigReset.mock.calls[0]?.[4]).toEqual({ kind: 'items', ids: ['pin'], draft_paths: [] })
