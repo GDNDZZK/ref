@@ -1860,9 +1860,47 @@ mod tests {
         assert_eq!(SLOW_WORK.available_permits(), 2);
     }
 
-    async fn child_report(args: &[&str], budget: Duration) -> String {
+    const LIST_LIMIT: usize = 64 << 10;
+    const REPORT_LIMIT: usize = 4 << 10;
+    const EXACT_BUDGET: Duration = Duration::from_secs(85);
+
+    async fn capped(
+        r: impl tokio::io::AsyncRead + Unpin,
+        limit: usize,
+    ) -> std::io::Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        r.take(limit as u64 + 1).read_to_end(&mut bytes).await?;
+        if bytes.len() > limit {
+            return Err(std::io::ErrorKind::InvalidData.into());
+        }
+        Ok(bytes)
+    }
+
+    async fn reap_failed(child: &mut tokio::process::Child) -> bool {
+        let until = Instant::now() + Duration::from_secs(2);
+        let (kill_failed, status) = match child.try_wait() {
+            Ok(Some(status)) => (false, Some(status)),
+            _ => {
+                // A failed kill may race a normal exit. Still require a real wait.
+                let failed = child.start_kill().is_err();
+                let waited = tokio::time::timeout_at(until, child.wait()).await;
+                (failed, waited.ok().and_then(Result::ok))
+            }
+        };
+        let reaped = status.is_some() && Instant::now() <= until;
+        eprintln!("isolated cleanup: kill_failed={kill_failed}, status={status:?}");
+        reaped
+    }
+
+    async fn child_report(args: &[&str], budget: Duration) -> Vec<u8> {
         use std::process::Stdio;
 
+        let limit = if args == ["--list", "--format=terse"] {
+            LIST_LIMIT
+        } else {
+            REPORT_LIMIT
+        };
+        let until = Instant::now() + budget;
         let mut child = tokio::process::Command::new(std::env::current_exe().unwrap())
             .args(args)
             .stdin(Stdio::null())
@@ -1871,29 +1909,116 @@ mod tests {
             .kill_on_drop(true)
             .spawn()
             .unwrap();
-        let mut stdout = child.stdout.take().unwrap();
-        let mut stderr = child.stderr.take().unwrap();
-        let mut report = String::new();
-        let mut errors = Vec::new();
-        let result = timeout(budget, async {
-            tokio::join!(
-                child.wait(),
-                stdout.read_to_string(&mut report),
-                stderr.read_to_end(&mut errors),
+        let stdout = child.stdout.take().unwrap();
+        let stderr = child.stderr.take().unwrap();
+        // Own both pipes in the timed future: on the first error close both
+        // before attempting to kill or reap, even if the child exited first.
+        let collect = async {
+            tokio::try_join!(
+                async { capped(stdout, limit).await.map_err(|e| ("stdout", e.kind())) },
+                async {
+                    capped(stderr, REPORT_LIMIT)
+                        .await
+                        .map_err(|e| ("stderr", e.kind()))
+                },
+                async { child.wait().await.map_err(|e| ("wait", e.kind())) },
             )
-        })
-        .await;
-        let Ok((status, out, err)) = result else {
-            let kill = child.start_kill();
-            child.wait().await.unwrap();
-            kill.unwrap();
-            panic!("isolated slow-pool subprocess timed out");
         };
-        out.unwrap();
-        err.unwrap();
-        assert_eq!(status.unwrap().code(), Some(0));
-        assert!(errors.is_empty());
-        report
+        let failure = match tokio::time::timeout_at(until, collect).await {
+            Ok(Err(first)) => first,
+            Ok(Ok((out, err, status))) if Instant::now() <= until => {
+                assert_eq!(status.code(), Some(0), "isolated exit: {status:?}");
+                assert!(err.is_empty(), "isolated child wrote stderr");
+                return out;
+            }
+            _ => ("deadline", std::io::ErrorKind::TimedOut),
+        };
+        let reaped = reap_failed(&mut child).await;
+        panic!("isolated child: {failure:?}, reaped={reaped}");
+    }
+
+    fn child_names(out: &[u8], name: &str, marker: &str) -> usize {
+        // The pinned terse formatter writes one LF per name, no summary.
+        // The independent receipt must also compare the entire frozen roster.
+        let parse = |bytes: &[u8]| -> Option<usize> {
+            let mut names = std::collections::HashSet::new();
+            let text = std::str::from_utf8(bytes).ok()?.strip_suffix('\n')?;
+            for row in text.split('\n') {
+                let test = row.strip_suffix(": test")?;
+                let valid = test.split("::").all(|part| {
+                    !part.is_empty()
+                        && part != "_"
+                        && !part.as_bytes()[0].is_ascii_digit()
+                        && part.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+                });
+                if !valid || !test.contains("::") || test.contains(marker) || !names.insert(test) {
+                    return None;
+                }
+            }
+            names.contains(name).then_some(names.len())
+        };
+        let good = format!("{name}: test\nm::other: test\n");
+        assert_eq!(parse(good.as_bytes()), Some(2));
+        for bad in [
+            format!("{good}unknown\n"),
+            format!("{good}{name}: test\n"),
+            good.replace(name, "m::swapped"),
+            good.replace("other", ""),
+            good.replace("other", marker),
+            good.replace(": test", ": bench"),
+            good.replace('\n', "\r"),
+            good.replace("other", "\u{1b}other"),
+            good.replace("other", "\u{fffd}"),
+            format!("{good}\n"),
+        ] {
+            assert!(parse(bad.as_bytes()).is_none());
+        }
+        assert!(parse(&good.as_bytes()[..good.len() - 1]).is_none());
+        assert!(parse(b"m::\xff: test\n").is_none());
+        parse(out).expect("invalid isolated test list")
+    }
+
+    fn check_child(out: &[u8], name: &str, n: usize) -> Duration {
+        let filtered = n - 1;
+        let parse = |bytes: &[u8]| -> Option<Duration> {
+            let text = std::str::from_utf8(bytes).ok()?;
+            let (_, seconds) = text.strip_suffix("s\n\n")?.rsplit_once(' ')?;
+            let seconds = seconds.parse::<f64>().ok()?;
+            // The two sequential stages assert >= 10 s and >= 60 s.
+            if !(70.0..=EXACT_BUDGET.as_secs_f64()).contains(&seconds) {
+                return None;
+            }
+            let pretty = format!(
+                "\nrunning 1 test\ntest {name} ... ok\n\n\
+                 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; \
+                 {filtered} filtered out; finished in {seconds:.2}s\n\n"
+            );
+            (text == pretty).then(|| Duration::from_secs_f64(seconds))
+        };
+        let good = format!(
+            "\nrunning 1 test\ntest {name} ... ok\n\n\
+             test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; \
+             {filtered} filtered out; finished in 70.01s\n\n"
+        );
+        assert_eq!(parse(good.as_bytes()), Some(Duration::from_millis(70_010)));
+        for bad in [
+            format!("{good}tail\n"),
+            good.replace("70.01s", "70.01s tail"),
+            good.replace("running", "running\r"),
+            good.replace(name, "m::swapped"),
+            good.replace("0 failed", "1 failed"),
+            good.replace(&format!("{filtered} filtered"), &format!("{n} filtered")),
+            good.replace("70.01", "NaN"),
+            good.replace("70.01", "inf"),
+            good.replace("70.01", "70.010"),
+            good.replace("70.01", "69.99"),
+            good.replace("70.01", "85.01"),
+            good.replace("ok\n\n", "ok\n"),
+        ] {
+            assert!(parse(bad.as_bytes()).is_none());
+        }
+        assert!(parse(&good.as_bytes()[..good.len() - 1]).is_none());
+        parse(out).expect("invalid isolated test result")
     }
 
     #[tokio::test]
@@ -1910,33 +2035,39 @@ mod tests {
             "--test-threads=1",
             "--color=never",
         ];
-        if std::env::args_os().any(|arg| arg == MARKER) {
-            let expected = child_args.map(std::ffi::OsString::from);
-            assert!(std::env::args_os().skip(1).eq(expected));
+        let expected = child_args.map(std::ffi::OsString::from);
+        let matches_child = |args: &[std::ffi::OsString]| args == expected.as_slice();
+        let argv: Vec<_> = std::env::args_os().skip(1).collect();
+        if argv.iter().any(|arg| arg == std::ffi::OsStr::new(MARKER)) {
+            assert!(matches_child(&argv), "invalid isolated child arguments");
             timeout(Duration::from_secs(80), saturated_pump())
                 .await
                 .unwrap();
             return;
         }
 
+        let mut wrong = expected.clone();
+        wrong[3] = "wrong-marker".into();
+        assert!(matches_child(&expected) && !matches_child(&wrong));
+        for limit in [LIST_LIMIT, REPORT_LIMIT] {
+            let bytes = vec![0; limit + 1];
+            assert_eq!(capped(&bytes[..limit], limit).await.unwrap().len(), limit);
+            let error = capped(bytes.as_slice(), limit).await.unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        }
+
+        let start = Instant::now();
         let list = child_report(&["--list", "--format=terse"], WAIT).await;
-        let names: Vec<_> = list
-            .lines()
-            .filter_map(|s| s.strip_suffix(": test"))
-            .collect();
-        assert_eq!(names.iter().filter(|&&name| name == NAME).count(), 1);
-        assert!(!names.iter().any(|name| name.contains(MARKER)));
-        let report = child_report(&child_args, Duration::from_secs(85)).await;
-        let mut lines = report.lines().filter(|line| !line.is_empty());
-        assert_eq!(lines.next(), Some("running 1 test"));
-        let expected = format!("test {NAME} ... ok");
-        assert_eq!(lines.next(), Some(expected.as_str()));
-        let summary = format!(
-            "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; {} filtered out;",
-            names.len() - 1
-        );
-        assert!(lines.next().unwrap().starts_with(&summary));
-        assert!(lines.next().is_none());
+        let n = child_names(&list, NAME, MARKER);
+        assert!(start.elapsed() <= WAIT, "isolated list audit timed out");
+
+        let start = Instant::now();
+        let report = child_report(&child_args, EXACT_BUDGET).await;
+        let elapsed = start.elapsed();
+        let printed = check_child(&report, NAME, n);
+        // Pretty rounds to the nearest hundredth, excluding spawn and reap.
+        assert!(printed <= elapsed + Duration::from_millis(5));
+        assert!(start.elapsed() <= EXACT_BUDGET, "isolated audit timed out");
     }
 
     #[tokio::test]
