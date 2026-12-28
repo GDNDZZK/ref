@@ -84,6 +84,7 @@ public:
 
 	void setReadOnly(bool readonly) { m_readonly = readonly; }
 	QString imageData = Png1x1Base64;
+	QString imageFailure;
 	bool deferImages = false;
 	QList<QJsonObject> imageRequests;
 	void answerImage(const QJsonObject& request, const QString& data)
@@ -461,7 +462,11 @@ private:
 		else if(op == u"get_image"_s)
 		{
 			imageRequests.append(request);
-			if(!deferImages)
+			if(!imageFailure.isEmpty())
+			{
+				m_fake.fail(request, u"failed"_s, imageFailure);
+			}
+			else if(!deferImages)
 			{
 				answerImage(request, imageData);
 			}
@@ -1149,6 +1154,7 @@ private slots:
 	void lightboxNavigatesZoomsAndResets();
 	void markdownPreviewOpensLightbox();
 	void markdownPreviewQueue();
+	void markdownPreviewFailureLifetime();
 	void markdownPreviewSharedRetry();
 	void markdownPreviewRetryScrolledAway_data();
 	void markdownPreviewRetryScrolledAway();
@@ -4839,6 +4845,108 @@ void TestMainWindow::markdownPreviewQueue()
 	QTRY_COMPARE(calls.size(), 7);
 	f.stub.answerImage(calls.last(), png);
 	QTRY_COMPARE(changedDone.size(), 1);
+}
+
+void TestMainWindow::markdownPreviewFailureLifetime()
+{
+	MainFixture f;
+	const auto a = u"ses_a"_s;
+	const auto b = u"ses_b"_s;
+	f.workspace->toggleSplit();
+	QTRY_VERIFY(f.workspace->session(a) && f.workspace->session(a)->previewsReady());
+	QTRY_VERIFY(f.workspace->session(b) && f.workspace->session(b)->previewsReady());
+	ChatImageProvider provider([ws = QPointer<Workspace>(f.workspace.get())](const QString& sid) {
+		return ws ? ws->session(sid) : nullptr;
+	});
+	const auto key = [&](int part, int source) { return a + u'/' + session::previewId(u"a:b"_s, part, QString::number(source)); };
+	const auto request = [&](const QString& url, int size = 64) {
+		return std::unique_ptr<QQuickImageResponse>(provider.requestImageResponse(url, QSize(size, size)));
+	};
+	const QString first = key(1, 0);
+	const QString other = b + u'/' + session::previewId(u"a:b"_s, 1, u"0"_s);
+	const auto denied = u"preview_permission"_s;
+	const auto timeout = u"preview_timeout"_s;
+	auto& calls = f.stub.imageRequests;
+	f.stub.imageFailure = denied;
+	constexpr int Batch = 1025;
+	int completed = 0;
+	QObject batch;
+	for(int i = 0; i < Batch; ++i)
+	{
+		auto* reply = request(key(1, i)).release();
+		reply->setParent(&batch);
+		connect(reply, &QQuickImageResponse::finished, &batch, [&, reply] {
+			QCOMPARE(reply->errorString(), denied);
+			++completed;
+		});
+	}
+	QTRY_COMPARE_WITH_TIMEOUT(completed, Batch, 30000);
+	QCOMPARE(calls.size(), Batch);
+	const auto check = [&](const QString& url, const QString& expected, int count) {
+		const auto result = request(url, 128);
+		QSignalSpy done(result.get(), &QQuickImageResponse::finished);
+		QTRY_COMPARE(done.size(), 1);
+		QCOMPARE(result->errorString(), expected);
+		QCOMPARE(calls.size(), count);
+	};
+	check(first + u"?view=test&refresh=2"_s, denied, Batch);
+	check(first, denied, Batch);
+	check(key(10, 0), denied, Batch + 1);
+	check(other, denied, Batch + 2);
+	f.stub.imageFailure.clear();
+	f.stub.deferImages = true;
+	const auto busy1 = request(key(1, Batch));
+	const auto busy2 = request(key(1, Batch + 1));
+	QTRY_COMPARE(calls.size(), Batch + 4);
+	const QString retry = first + u"?retry=1"_s;
+	const auto cancelled = request(retry);
+	const auto observer = request(first);
+	QCoreApplication::processEvents();
+	cancelled->cancel();
+	f.fake.fail(calls.at(Batch + 2), u"failed"_s, timeout);
+	f.fake.fail(calls.at(Batch + 3), u"failed"_s, timeout);
+	QTRY_COMPARE(busy1->errorString(), timeout);
+	QTRY_COMPARE(busy2->errorString(), timeout);
+	QTRY_COMPARE(observer->errorString(), denied);
+	check(first, denied, Batch + 4);
+	const auto retry1 = request(retry);
+	const auto retry2 = request(first);
+	QTRY_COMPARE(calls.size(), Batch + 5);
+	f.fake.fail(calls.last(), u"failed"_s, timeout);
+	QTRY_COMPARE(retry1->errorString(), timeout);
+	QTRY_COMPARE(retry2->errorString(), timeout);
+	check(first, timeout, Batch + 5);
+
+	QImage image(120, 80, QImage::Format_RGB32);
+	image.fill(Qt::blue);
+	QBuffer buffer;
+	QVERIFY(buffer.open(QIODevice::WriteOnly));
+	QVERIFY(image.save(&buffer, "PNG"));
+	f.stub.imageData = QString::fromLatin1(buffer.data().toBase64());
+	f.stub.deferImages = false;
+	check(retry, {}, Batch + 6);
+	check(first, {}, Batch + 6);
+	check(key(1, 1), denied, Batch + 6);
+	provider.evictPreviews(a, {u"a:b:m1"_s});
+	check(key(10, 0), denied, Batch + 6);
+	check(other, denied, Batch + 6);
+	check(key(1, 1), {}, Batch + 7);
+	provider.evictMessages(a, {u"a:b"_s});
+	check(key(10, 0), {}, Batch + 8);
+	check(other, denied, Batch + 8);
+	f.stub.deferImages = true;
+	const auto old = request(other + u"?retry=1"_s);
+	QTRY_COMPARE(calls.size(), Batch + 9);
+	provider.clearAll();
+	const auto fresh = request(other);
+	QSignalSpy freshDone(fresh.get(), &QQuickImageResponse::finished);
+	QTRY_COMPARE(calls.size(), Batch + 10);
+	f.fake.fail(calls.at(Batch + 8), u"stale"_s, timeout);
+	f.stub.answerImage(calls.last(), f.stub.imageData);
+	QTRY_COMPARE(freshDone.size(), 1);
+	QVERIFY(!old->errorString().isEmpty());
+	QVERIFY(fresh->errorString().isEmpty());
+	check(other, {}, Batch + 10);
 }
 
 void TestMainWindow::markdownPreviewSharedRetry()

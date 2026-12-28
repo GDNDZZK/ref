@@ -12,6 +12,7 @@
 #include <QSet>
 #include <QUrlQuery>
 
+#include <algorithm>
 #include <atomic>
 #include <memory>
 #include <utility>
@@ -22,10 +23,45 @@ namespace
 {
 
 constexpr qsizetype CacheLimitBytes = 64 * 1024 * 1024;
-constexpr qsizetype FailureLimit = 1024;
 constexpr int MaxPreviews = 2;
 const QString Unavailable = u"preview_unavailable"_s;
 const QString InvalidImage = u"preview_invalid_image"_s;
+
+enum class PreviewFailure : quint8 { Generic, ReadOnly, Unbound, Permission, Redirect, Timeout, Busy, Limit, Invalid };
+
+const QStringList FailureCodes = {Unavailable, u"read_only"_s, u"preview_unbound"_s, u"preview_permission"_s, u"preview_redirect"_s,
+                                  u"preview_timeout"_s, u"preview_busy"_s, u"preview_limit"_s, InvalidImage};
+
+PreviewFailure failureFor(const QString& code)
+{
+	const qsizetype index = FailureCodes.indexOf(code);
+	return index < 0 ? PreviewFailure::Generic : static_cast<PreviewFailure>(index);
+}
+
+QString codeFor(PreviewFailure failure)
+{
+	return FailureCodes.at(static_cast<qsizetype>(failure));
+}
+
+bool splitPreviewKey(const QString& imageId, QString& part, QByteArray& digest)
+{
+	const qsizetype separator = imageId.lastIndexOf(u':');
+	constexpr qsizetype HexDigestSize = 64;
+	if(separator < 0 || imageId.size() - separator - 1 != HexDigestSize)
+		return false;
+	part = imageId.left(separator);
+	const qsizetype marker = part.lastIndexOf(u':');
+	if(marker <= 0 || !QStringView(part).sliced(marker + 1).startsWith(u'm'))
+		return false;
+	const QString index = part.mid(marker + 2);
+	bool ok = false;
+	const int number = index.toInt(&ok);
+	if(!ok || number < 0 || QString::number(number) != index)
+		return false;
+	const QByteArray hex = imageId.right(HexDigestSize).toLatin1();
+	digest = QByteArray::fromHex(hex);
+	return digest.toHex() == hex;
+}
 
 bool matches(const QString& key, const QString& prefix, const QSet<QString>& ids, bool previewsOnly)
 {
@@ -48,6 +84,7 @@ class Ticket : public QObject
 public:
 	explicit Ticket(QSize target) : size(target) {}
 	QSize size;
+	bool retry = false;
 	std::function<bool()> visible; // GUI thread only
 	std::atomic_bool cancelled = false;
 	std::atomic_bool invalidated = false;
@@ -93,6 +130,7 @@ struct Flight
 	bool preview;
 	bool retry;
 	QList<TicketPtr> waiting;
+	QPointer<ChatSession> session{};
 };
 using FlightPtr = std::shared_ptr<Flight>;
 
@@ -161,18 +199,25 @@ public:
 				return session && session->previewsReady() && session->previewSelected(view, id);
 			};
 		}
+		ticket->retry = retry;
 		if(const FlightPtr active = m_flights.value(key))
 		{
 			active->waiting.append(ticket);
 			return;
 		}
-		if(const QString* error = m_errors.object(key); error && !retry)
-		{
-			emit ticket->fetched({}, *error);
-			return;
-		}
+		const QString sid = key.left(slash);
 		const QString id = key.mid(slash + 1);
-		auto flight = std::make_shared<Flight>(Flight{key, key.left(slash), id, refgui::session::isPreviewId(id), retry, {ticket}});
+		const bool preview = refgui::session::isPreviewId(id);
+		if(preview && !retry)
+		{
+			const QString error = failureCode(sid, id);
+			if(!error.isEmpty())
+			{
+				emit ticket->fetched({}, error);
+				return;
+			}
+		}
+		auto flight = std::make_shared<Flight>(Flight{key, sid, id, preview, retry, {ticket}});
 		m_flights.insert(key, flight);
 		if(!flight->preview)
 		{
@@ -207,10 +252,69 @@ signals:
 	void invalidating(const QString& prefix, const QSet<QString>& ids, bool previewsOnly);
 
 private:
+	QString failureCode(const QString& sid, const QString& imageId) const
+	{
+		const auto session = m_errors.constFind(sid);
+		QString part;
+		QByteArray digest;
+		if(session == m_errors.cend() || !splitPreviewKey(imageId, part, digest))
+			return {};
+		const auto failures = session->constFind(part);
+		if(failures == session->cend())
+			return {};
+		const auto error = failures->constFind(digest);
+		return error == failures->cend() ? QString() : codeFor(*error);
+	}
+
+	void setFailure(const QString& sid, const QString& imageId, const QString& code)
+	{
+		QString part;
+		QByteArray digest;
+		if(!splitPreviewKey(imageId, part, digest))
+			return;
+		if(!code.isEmpty())
+		{
+			m_errors[sid][part].insert(digest, failureFor(code));
+			return;
+		}
+		auto session = m_errors.find(sid);
+		if(session == m_errors.end())
+			return;
+		auto failures = session->find(part);
+		if(failures == session->end())
+			return;
+		failures->remove(digest);
+		if(failures->isEmpty())
+			session->erase(failures);
+		if(session->isEmpty())
+			m_errors.erase(session);
+	}
+
+	void evictFailures(const QString& prefix, const QSet<QString>& ids, bool previewsOnly)
+	{
+		if(prefix.isEmpty())
+		{
+			m_errors.clear();
+			return;
+		}
+		auto session = m_errors.find(prefix.chopped(1));
+		if(session == m_errors.end())
+			return;
+		if(!ids.isEmpty())
+		{
+			session->removeIf([&](auto it) {
+				return ids.contains(previewsOnly ? it.key() : it.key().section(u':', 0, -2));
+			});
+		}
+		if(ids.isEmpty() || session->isEmpty())
+			m_errors.erase(session);
+	}
+
 	void evict(const QString& prefix, const QSet<QString>& ids, bool previewsOnly)
 	{
 		emit invalidating(prefix, ids, previewsOnly);
-		const QStringList keys = m_cache.keys() + m_errors.keys() + m_flights.keys();
+		evictFailures(prefix, ids, previewsOnly);
+		const QStringList keys = m_cache.keys() + m_flights.keys();
 		for(const QString& key : keys)
 		{
 			if(!matches(key, prefix, ids, previewsOnly))
@@ -218,7 +322,6 @@ private:
 				continue;
 			}
 			m_cache.remove(key);
-			m_errors.remove(key);
 			if(const FlightPtr flight = m_flights.take(key))
 			{
 				m_queue.removeOne(flight);
@@ -250,6 +353,7 @@ private:
 				continue;
 			}
 			++m_active;
+			flight->retry = std::ranges::any_of(flight->waiting, [](const TicketPtr& ticket) { return ticket->retry; });
 			fetchTo(flight);
 		}
 	}
@@ -267,11 +371,25 @@ private:
 			finish(flight, Unavailable);
 			co_return;
 		}
+		flight->session = session;
+		if(flight->preview && !flight->retry)
+		{
+			const QString error = failureCode(flight->sessionId, flight->imageId);
+			if(!error.isEmpty())
+			{
+				finish(flight, error);
+				co_return;
+			}
+		}
 		if(flight->preview && flight->retry)
 		{
-			m_errors.remove(flight->key);
 			m_cache.remove(flight->key);
 			emit session->previewRetrying(flight->imageId);
+			if(!current(flight))
+			{
+				finish(flight, Unavailable);
+				co_return;
+			}
 		}
 		if(const QByteArray* bytes = m_cache.object(flight->key))
 		{
@@ -284,7 +402,7 @@ private:
 		{
 			co_return;
 		}
-		if(m_flights.value(flight->key) != flight || m_lookup(flight->sessionId) != session)
+		if(!current(flight))
 		{
 			finish(flight, Unavailable);
 			co_return;
@@ -292,22 +410,29 @@ private:
 		if(!result)
 		{
 			const auto& error = result.error();
-			finish(flight, !flight->preview ? error.message : (error.code.isEmpty() ? Unavailable : error.code));
+			finish(flight, flight->preview ? codeFor(failureFor(error.code)) : error.message, true);
 			co_return;
 		}
 		m_cache.insert(flight->key, new QByteArray(*result), result->size());
-		decodeNext(flight, *result);
+		decodeNext(flight, *result, flight->preview && flight->retry);
 	}
 
-	void decodeNext(const FlightPtr& flight, const QByteArray& bytes)
+	bool current(const FlightPtr& flight) const
+	{
+		return m_flights.value(flight->key) == flight && flight->session && m_lookup(flight->sessionId) == flight->session
+		       && (!flight->preview || flight->session->previewsReady());
+	}
+
+	void decodeNext(const FlightPtr& flight, const QByteArray& bytes, bool verifyRetry = false)
 	{
 		prune(flight);
-		if(flight->waiting.isEmpty())
+		// A dispatched retry clears the previous failure only after a real decode, even after scrolling away.
+		if(flight->waiting.isEmpty() && !verifyRetry)
 		{
 			finish(flight, {});
 			return;
 		}
-		const QSize size = flight->waiting.first()->size;
+		const QSize size = flight->waiting.isEmpty() ? QSize(1, 1) : flight->waiting.first()->size;
 		m_decoders.start([this, flight, bytes, size] {
 			const QImage image = decode(bytes, size, flight->preview);
 			QMetaObject::invokeMethod(this, [this, flight, bytes, size, image] {
@@ -318,11 +443,18 @@ private:
 
 	void decoded(const FlightPtr& flight, const QByteArray& bytes, const QSize& size, const QImage& image)
 	{
-		if(image.isNull() || m_flights.value(flight->key) != flight)
+		if(!current(flight))
 		{
-			finish(flight, InvalidImage);
+			finish(flight, Unavailable);
 			return;
 		}
+		if(image.isNull())
+		{
+			finish(flight, InvalidImage, true);
+			return;
+		}
+		if(flight->preview && flight->retry)
+			setFailure(flight->sessionId, flight->imageId, {});
 		flight->waiting.removeIf([&](const TicketPtr& ticket) {
 			if(ticket->size != size)
 			{
@@ -334,16 +466,16 @@ private:
 		decodeNext(flight, bytes);
 	}
 
-	void finish(const FlightPtr& flight, const QString& error)
+	void finish(const FlightPtr& flight, const QString& error, bool recordResult = false)
 	{
 		if(m_flights.value(flight->key) == flight)
 		{
-			m_flights.remove(flight->key);
-			if(flight->preview && !error.isEmpty())
+			if(recordResult && flight->preview && current(flight))
 			{
 				m_cache.remove(flight->key);
-				m_errors.insert(flight->key, new QString(error));
+				setFailure(flight->sessionId, flight->imageId, error);
 			}
+			m_flights.remove(flight->key);
 			for(const TicketPtr& ticket : std::as_const(flight->waiting))
 			{
 				emit ticket->fetched({}, error);
@@ -358,7 +490,8 @@ private:
 
 	SessionLookup m_lookup;
 	QCache<QString, QByteArray> m_cache{CacheLimitBytes};
-	QCache<QString, QString> m_errors{FailureLimit};
+	// Only failed transport IDs in the loaded window. No URLs, error text, or gallery occurrences.
+	QHash<QString, QHash<QString, QHash<QByteArray, PreviewFailure>>> m_errors;
 	QHash<QString, FlightPtr> m_flights;
 	QList<FlightPtr> m_queue;
 	int m_active = 0;
