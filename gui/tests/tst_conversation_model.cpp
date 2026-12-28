@@ -118,17 +118,33 @@ void TestConversationModel::markdownTimeEndTracksWholeMessage()
 	QCOMPARE(model.allImages().size(), 2);
 	const QVariantList stale{model.allImages().first()};
 	QSignalSpy evicted(&model, &ConversationModel::messagesEvicted);
-	connect(&model, &ConversationModel::messagesEvicted, this, [&] { QVERIFY(model.allImages().isEmpty()); });
+	// Eviction is per message, after installation of the new rows. Resetting from
+	// 'other' back to the reply evicts 'other' and must already expose the reply.
+	connect(&model, &ConversationModel::messagesEvicted, this, [&](const QStringList& ids) {
+		if(ids == QStringList{message.id})
+		{
+			QVERIFY(model.allImages().isEmpty());
+		}
+		else
+		{
+			QCOMPARE(ids, QStringList{u"other"_s});
+			QCOMPARE(model.allImages(), initial);
+		}
+	});
 	model.replaceHistory({message});
 	QCOMPARE(model.allImages().size(), 2);
 	QVERIFY(evicted.isEmpty());
 	model.replaceHistory({});
 	QCOMPARE(evicted.size(), 1);
+	QCOMPARE(evicted.last().first().toStringList(), QStringList{message.id});
 	QVERIFY(model.allImages().isEmpty());
 	model.reset({message});
 	model.reset({user(u"other"_s, u"jump"_s)});
 	QCOMPARE(evicted.size(), 2);
+	QCOMPARE(evicted.last().first().toStringList(), QStringList{message.id});
 	model.reset({message});
+	QCOMPARE(evicted.size(), 3);
+	QCOMPARE(evicted.last().first().toStringList(), QStringList{u"other"_s});
 	QSignalSpy parts(&model, &ConversationModel::previewPartsEvicted);
 	model.setPreviewPacing(message.id, 0, true);
 	model.setPreviewImages(0, message.id, 0, stale);
@@ -144,7 +160,7 @@ void TestConversationModel::markdownTimeEndTracksWholeMessage()
 	model.setMessage(message);
 	QCOMPARE(parts.size(), beforeAbort + 1);
 	QCOMPARE(parts.last().first().toStringList(), QStringList{u"a:b:m0"_s});
-	QCOMPARE(evicted.size(), 2);
+	QCOMPARE(evicted.size(), 3); // abort evicts a part, not the message
 	QVERIFY(model.allImages().isEmpty());
 	QCOMPARE(roleOf(model, 0, ConversationModel::TimeEndRole).toLongLong(), 0);
 }
