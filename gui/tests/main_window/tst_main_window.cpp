@@ -439,10 +439,10 @@ private:
 			}
 			for(const auto& change : std::as_const(configChanges))
 			{
-				const auto id = change.toObject().value(u"id"_s);
-				if(!released.contains(id) && (target.value(u"kind"_s).toString() == "all"_L1 || target.value(u"ids"_s).toArray().contains(id)))
+				const auto changeId = change.toObject().value(u"id"_s);
+				if(!released.contains(changeId) && (target.value(u"kind"_s).toString() == "all"_L1 || target.value(u"ids"_s).toArray().contains(changeId)))
 				{
-					released.append(id);
+					released.append(changeId);
 				}
 			}
 			m_fake.respond(request, {{u"file"_s, u"ref.json"_s}, {u"revision"_s, configRevision()},
