@@ -1,6 +1,7 @@
 #include "app/chat_image_provider.h"
 
 #include "app/chat_session.h"
+#include "client/result.h"
 #include "session/preview_image.h"
 
 #include <QBuffer>
@@ -28,9 +29,10 @@ const QString Unavailable = u"preview_unavailable"_s;
 const QString InvalidImage = u"preview_invalid_image"_s;
 const QString AttachmentUnavailable = u"attachment_unavailable"_s;
 
-QString attachmentCode(const QString& code)
+QString attachmentCode(const refgui::client::Failure& failure)
 {
-	return code == u"attachment_missing" || code == u"attachment_damaged" ? code : AttachmentUnavailable;
+	const bool known = failure.code == u"attachment_missing" || failure.code == u"attachment_damaged";
+	return failure.serverRejected && known ? failure.code : AttachmentUnavailable;
 }
 
 enum class PreviewFailure : quint8 { Generic, ReadOnly, Unbound, Permission, Redirect, Timeout, Busy, Limit, Invalid };
@@ -416,8 +418,8 @@ private:
 		}
 		if(!result)
 		{
-			const QString& code = result.error().code;
-			finish(flight, flight->preview ? codeFor(failureFor(code)) : attachmentCode(code), true);
+			const auto& failure = result.error();
+			finish(flight, flight->preview ? codeFor(failureFor(failure.code)) : attachmentCode(failure), true);
 			co_return;
 		}
 		m_cache.insert(flight->key, new QByteArray(*result), result->size());
