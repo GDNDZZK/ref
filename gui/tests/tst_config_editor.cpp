@@ -632,6 +632,60 @@ struct ResetFixture : EditorFixture
 	}
 };
 
+struct SaveRefusalFixture : ResetFixture
+{
+	QSignalSpy saved{&editor, &workspace::ConfigEditorController::saved};
+	QSignalSpy failed{&editor, &workspace::ConfigEditorController::saveFailed};
+	QSignalSpy toast{&editor, &workspace::ConfigEditorController::toastRequested};
+	QString draft;
+	QVariantList marks;
+
+	void prepare(bool local)
+	{
+		load(uR"({"x":1})"_s, {change(u"x"_s, u"X"_s)}, local);
+		if(!local)
+		{
+			// Equal-text reset: the release and its undo step must survive a refusal.
+			script.preview = stub.m_activeRaw;
+			adopt(pick(u"X"_s), {u"X"_s});
+		}
+		draft = uR"({"x":0.10000000000000001})"_s;
+		if(local)
+		{
+			draft += u'\n';
+		}
+		editor.setRawText(draft);
+		marks = editor.subscriptionChanges();
+		QVERIFY(editor.isDirty() && editor.canEdit() && !editor.isBusy());
+		QCOMPARE(editor.canUndoReset(), !local);
+	}
+
+	void checkWrite(const QJsonObject& request, const QString& content) const
+	{
+		QVERIFY(request.value(u"op"_s).toString() == "save_config_file"_L1);
+		QVERIFY(request.value(u"file"_s).toString() == file);
+		QVERIFY(request.value(u"content"_s).toString() == content);
+		QCOMPARE(request.contains(u"release_ids"_s), !prior.isEmpty());
+		QVERIFY(request.value(u"release_ids"_s).toArray() == prior);
+		QCOMPARE(request.contains(u"expected_revision"_s), !prior.isEmpty());
+		if(!prior.isEmpty())
+		{
+			QVERIFY(request.value(u"expected_revision"_s).toString() == "ref.json:1"_L1);
+		}
+	}
+
+	void checkRefusal() const
+	{
+		QCOMPARE(failed.size(), 1);
+		QVERIFY(saved.isEmpty() && toast.isEmpty());
+		QVERIFY(editor.isDirty() && !editor.isBusy());
+		QVERIFY(editor.rawText() == draft && editor.subscriptionChanges() == marks);
+		QCOMPARE(editor.canUndoReset(), !prior.isEmpty());
+		QVERIFY(!editor.canRedoReset());
+		QVERIFY(!editor.errorText().contains(u"do-not-echo"_s));
+	}
+};
+
 } // namespace
 
 class TestConfigEditor : public QObject
@@ -2238,42 +2292,45 @@ private slots:
 	{
 		QTest::addColumn<QString>("reply");
 		QTest::addColumn<bool>("unknown");
-		QTest::newRow("stale") << u"config_stale"_s << false;
-		QTest::newRow("unavailable") << u"config_unavailable"_s << false;
-		QTest::newRow("commit-unknown") << u"config_commit_unknown"_s << true;
-		QTest::newRow("missing-ok") << u"missing"_s << true;
-		QTest::newRow("array-result") << u"array"_s << true;
-		QTest::newRow("string-ok") << u"string"_s << true;
-		QTest::newRow("invalid-success") << u"malformed"_s << true;
-		QTest::newRow("mismatched-selection") << u"mismatch"_s << true;
-		QTest::newRow("disconnect") << u"disconnect"_s << true;
+		QTest::addColumn<bool>("local");
+		QTest::newRow("stale") << u"config_stale"_s << false << false;
+		QTest::newRow("unavailable") << u"config_unavailable"_s << false << false;
+		QTest::newRow("commit-unknown") << u"config_commit_unknown"_s << true << false;
+		QTest::newRow("future-code") << u"config_future"_s << true << false;
+		QTest::newRow("whitespace") << u" \t "_s << true << false;
+		QTest::newRow("other-domain") << u"attachment_missing"_s << true << false;
+		QTest::newRow("local-future-code") << u"config_future"_s << true << true;
+		QTest::newRow("local-whitespace") << u" \t "_s << true << true;
+		QTest::newRow("missing-ok") << u"missing"_s << true << false;
+		QTest::newRow("array-result") << u"array"_s << true << false;
+		QTest::newRow("string-ok") << u"string"_s << true << false;
+		QTest::newRow("invalid-success") << u"malformed"_s << true << false;
+		QTest::newRow("mismatched-selection") << u"mismatch"_s << true << false;
+		QTest::newRow("disconnect") << u"disconnect"_s << true << false;
 	}
 
 	void saveRequiresFreshRead()
 	{
 		QFETCH(QString, reply);
 		QFETCH(bool, unknown);
-		EditorFixture f;
-		QTRY_VERIFY(f.connection.isConnected());
-		f.stub.m_activeSubscription = QJsonObject{{u"url"_s, u"https://example.org"_s}};
-		f.stub.m_activeRaw = uR"({"x":1})"_s;
-		f.editor.open();
-		QTRY_VERIFY(f.editor.canEdit());
-		QVERIFY(f.editor.setMode(u"json"_s));
-		const auto draft = uR"({"x":0.10000000000000001})"_s;
-		f.editor.setRawText(draft);
-		QSignalSpy saved(&f.editor, &workspace::ConfigEditorController::saved);
-		QSignalSpy failed(&f.editor, &workspace::ConfigEditorController::saveFailed);
+		QFETCH(bool, local);
+		SaveRefusalFixture f;
+		f.prepare(local);
 		QSignalSpy reconnect(&f.connection, &workspace::Connection::connected);
-		int saves = 0;
+		QList<QJsonObject> saves;
+		int reads = 0;
 		const auto answer = f.fake.onRequest;
 		f.fake.onRequest = [&, answer](const QJsonObject& request) {
+			if(request.value(u"op"_s).toString() == "get_config_files"_L1)
+			{
+				++reads;
+			}
 			if(request.value(u"op"_s).toString() != "save_config_file"_L1)
 			{
 				answer(request);
 				return;
 			}
-			++saves;
+			saves.append(request);
 			if(reply == "disconnect"_L1)
 			{
 				f.fake.socket()->close();
@@ -2311,16 +2368,17 @@ private slots:
 			}
 		};
 		f.editor.save();
-		QTRY_COMPARE(saves, 1);
-		QTRY_COMPARE(failed.count(), 1);
-		QVERIFY(saved.isEmpty());
-		QVERIFY(f.editor.isDirty() && !f.editor.canEdit());
-		QCOMPARE(f.editor.rawText(), draft);
-		QVERIFY(!f.editor.errorText().contains(u"do-not-echo"_s));
-		QVERIFY(f.editor.errorText().contains(unknown ? u"outcome unknown"_s : u"stale or unavailable"_s));
+		QTRY_COMPARE(saves.size(), 1);
+		QTRY_COMPARE(f.failed.count(), 1);
+		f.checkWrite(saves.first(), f.draft);
+		f.checkRefusal();
+		QVERIFY(!f.editor.canEdit());
+		QVERIFY(f.editor.errorText() == (unknown ? u"Save outcome unknown. Keep a copy and reload before retrying."_s
+		                                        : u"Configuration is stale or unavailable. Keep a copy of your draft and reload."_s));
 		f.editor.save();
 		QVERIFY(!f.editor.isBusy());
-		QCOMPARE(saves, 1);
+		QCOMPARE(f.failed.size(), 2); // The second attempt fails locally.
+		QCOMPARE(saves.size(), 1);
 		if(reply == "disconnect"_L1)
 		{
 			QTRY_VERIFY(!reconnect.isEmpty());
@@ -2328,10 +2386,81 @@ private slots:
 		QVERIFY(f.connection.isConnected());
 		QVERIFY(!f.editor.canEdit());
 		f.editor.discard();
-		QVERIFY(!f.editor.canEdit());
+		QVERIFY(!f.editor.canEdit() && !f.editor.isDirty());
+		QCOMPARE(reads, 0);
+		f.stub.m_rejectLoad = true;
 		f.editor.reloadFromDisk();
-		QTRY_VERIFY(f.editor.canEdit());
-		QCOMPARE(saves, 1);
+		QTRY_VERIFY(!f.editor.isBusy());
+		QCOMPARE(reads, 1);
+		QVERIFY(!f.editor.canEdit() && !f.editor.errorText().isEmpty());
+		f.stub.m_rejectLoad = false;
+		f.editor.reloadFromDisk();
+		QTRY_VERIFY(f.editor.canEdit() && !f.editor.isBusy());
+		QVERIFY(f.editor.rawText() == f.stub.m_activeRaw && f.editor.errorText().isEmpty() && !f.editor.isDirty());
+		QCOMPARE(reads, 2);
+		QCOMPARE(saves.size(), 1);
+		QCOMPARE(f.failed.size(), 2);
+		QVERIFY(f.saved.isEmpty() && f.toast.isEmpty());
+	}
+
+	void saveRefusalKeepsCorrection_data()
+	{
+		QTest::addColumn<QJsonObject>("fields");
+		QTest::addColumn<QString>("message");
+		QTest::addColumn<bool>("local");
+		const auto rejected = u"The server rejected the save. Check your draft and try again."_s;
+		const QJsonObject nullCode{{u"code"_s, QJsonValue::Null}};
+		QTest::newRow("missing") << QJsonObject{} << rejected << false;
+		QTest::newRow("null") << nullCode << rejected << false;
+		QTest::newRow("local-missing") << QJsonObject{} << rejected << true;
+		QTest::newRow("local-null") << nullCode << rejected << true;
+		QTest::newRow("conflict") << QJsonObject{{u"code"_s, u"config_conflict"_s}}
+		                          << u"Reset the conflicting changes together or reset all. Your draft has not been replaced."_s << false;
+		QTest::newRow("trust") << QJsonObject{{u"code"_s, u"config_trust_required"_s}}
+		                       << u"The destination changed. Review the source and create a separate subscription."_s << false;
+		QTest::newRow("invalid-reset") << QJsonObject{{u"code"_s, u"invalid_reset"_s}}
+		                               << u"This change cannot be reset separately. Check the draft or reset the entire block."_s << false;
+	}
+
+	void saveRefusalKeepsCorrection()
+	{
+		QFETCH(QJsonObject, fields);
+		QFETCH(QString, message);
+		QFETCH(bool, local);
+		SaveRefusalFixture f;
+		f.prepare(local);
+		const auto count = f.fake.requests().size();
+		const auto answer = f.fake.onRequest;
+		f.fake.onRequest = [&](const QJsonObject& request) {
+			fields.insert(u"kind"_s, u"response"_s);
+			fields.insert(u"id"_s, request.value(u"id"_s));
+			fields.insert(u"ok"_s, false);
+			fields.insert(u"error"_s, u"do-not-echo"_s);
+			f.fake.send(fields);
+		};
+		f.editor.save();
+		QTRY_COMPARE(f.failed.size(), 1);
+		QCOMPARE(f.fake.requests().size(), count + 1);
+		f.checkWrite(f.fake.requests().last(), f.draft);
+		f.checkRefusal();
+		QVERIFY(f.editor.canEdit() && f.editor.errorText() == message);
+
+		f.fake.onRequest = answer;
+		f.script.savedChanges = QJsonArray{change(u"x"_s, u"new"_s)};
+		const auto corrected = u"{\"x\":2}\n"_s;
+		f.editor.setRawText(corrected);
+		QCOMPARE(f.fake.requests().size(), count + 1);
+		QVERIFY(f.editor.canEdit() && f.editor.isDirty() && !f.editor.isBusy());
+		f.editor.save();
+		QTRY_COMPARE(f.saved.size() + f.failed.size(), 2);
+		QCOMPARE(f.saved.size(), 1);
+		QCOMPARE(f.fake.requests().size(), count + 2);
+		f.checkWrite(f.fake.requests().last(), corrected);
+		QCOMPARE(f.failed.size(), 1);
+		QCOMPARE(f.toast.size(), 1);
+		QVERIFY(f.editor.canEdit() && !f.editor.isDirty() && !f.editor.isBusy());
+		QVERIFY(f.editor.rawText() == corrected && f.editor.errorText().isEmpty());
+		QVERIFY(!f.editor.canUndoReset() && !f.editor.canRedoReset());
 	}
 
 	void exactNumbersAcrossResetAndUndo()

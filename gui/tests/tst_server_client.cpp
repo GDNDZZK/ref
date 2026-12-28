@@ -146,6 +146,8 @@ private slots:
 		}
 		QTest::newRow("mixed-success") << QJsonObject{{u"ok"_s, true}, {u"result"_s, promptResult(u"bad"_s)},
 		                                           {u"error"_s, u"bad"_s}} << false;
+		QTest::newRow("future-code") << QJsonObject{{u"ok"_s, false}, {u"error"_s, u"rejected"_s},
+		                                         {u"code"_s, u"config_future"_s}} << true;
 		QTest::newRow("no-code") << QJsonObject{{u"ok"_s, false}, {u"error"_s, u"bad"_s}} << true;
 		QTest::newRow("no-reason") << QJsonObject{{u"ok"_s, false}} << true;
 	}
