@@ -15,6 +15,10 @@ param(
 
 $script:fixtureStage = 'bootstrap'
 $script:fixtureStages = 'bootstrap|prepare|parse|binding|security|identity|root|exact|launcher|manifest|compile|preflight|git|ownership|handoff|removal|final'
+$script:isccFormat = 'Fixture error stage=compile tool=ISCC class={0} exit={1} file={2} line={3}'
+$script:isccFrame = 'Fixture error stage=compile tool=ISCC ' +
+    'class=(start-failed|read-failed|timeout|stop-failed|empty|unrecognized|warning|option|identifier|type|syntax|directive|compiler) ' +
+    'exit=(none|-?[0-9]{1,10}) file=(unknown|ref\.iss|user-path\.iss|portable-git\.iss) line=([0-9]{1,6})'
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $testKey = 'Software\GDNDZZK.ref.Test'
@@ -460,6 +464,9 @@ try {
             # On failure, stdout carries just the trap frame, independently of native stderr.
             if ($result -ne 0) {
                 $noise = if ($err) { 'nonempty' } else { 'empty' }
+                if (!$EvidenceOnly -and $text -cmatch "\A$script:isccFrame\r?\n\z") {
+                    throw ($script:isccFormat -f $Matches[1], $Matches[2], $Matches[3], $Matches[4])
+                }
                 if ($text -cmatch "\AFixture error stage=($script:fixtureStages) line=([0-9]{1,6})\r?\n\z") {
                     throw "Fixture error stage=$($Matches[1]) line=$($Matches[2]) (stderr=$noise)"
                 }
@@ -698,6 +705,47 @@ function Get-GitDefines([string] $Case) {
     foreach ($key in $values.Keys) { "/DFixtureGit$key=$($values[$key])" }
 }
 
+function Get-IsccDiagnostic([string] $Text) {
+    # ISCC 7.1.1 can append an unlocated error after the original compiler error.
+    # Validate the entire JSONL stream before using any location. Never forward messages.
+    $unknown = @{ Kind = 'unrecognized'; File = 'unknown'; Line = 0 }
+    if ($Text -cnotmatch '\A(?:\{[^\r\n]+\}\r?\n)+\z') { return $unknown }
+    $first = $null
+    try {
+        foreach ($row in $Text -split '\r?\n') {
+            if (!$row) { continue }
+            [Fixture.FileIdentity]::CheckJson($row)
+            $item = ConvertFrom-Json -InputObject $row -AsHashtable -Depth 2
+            foreach ($key in $item.psbase.Keys) {
+                if ($key -cnotin 'severity','filename','line','message') { return $unknown }
+            }
+            if ($item['severity'] -isnot [string] -or $item.severity -cnotin 'warning','error' -or
+                $item['message'] -isnot [string] -or
+                ($item.ContainsKey('filename') -and $item.filename -isnot [string]) -or
+                ($item.ContainsKey('line') -and (($item.line -isnot [long] -and $item.line -isnot [int]) -or
+                    $item.line -lt 1 -or $item.line -gt 999999))) { return $unknown }
+            if (!$first -or ($first.severity -ceq 'warning' -and $item.severity -ceq 'error')) { $first = $item }
+        }
+        $file = 'unknown'
+        foreach ($name in 'ref.iss', 'user-path.iss', 'portable-git.iss') {
+            if ([string]::Equals($first['filename'], $name, [StringComparison]::OrdinalIgnoreCase) -or
+                [string]::Equals($first['filename'], "$PSScriptRoot\$name", [StringComparison]::OrdinalIgnoreCase)) {
+                $file = $name
+                break
+            }
+        }
+        $line = if ($file -ne 'unknown' -and $first.ContainsKey('line')) { $first.line } else { 0 }
+        $kind = if ($first.severity -ceq 'warning') { 'warning' }
+            elseif ($first.message -match '\A(?:Invalid|Unknown) option:') { 'option' }
+            elseif ($first.message -match '\b(?:Unknown|Undeclared) identifier\b') { 'identifier' }
+            elseif ($first.message -match '\b(?:Type mismatch|Incompatible types|Unknown type)\b') { 'type' }
+            elseif ($first.message -match '\b(?:Syntax error|expected)\b') { 'syntax' }
+            elseif ($first.message -match '\bdirective\b') { 'directive' }
+            else { 'compiler' }
+        return @{ Kind = $kind; File = $file; Line = $line }
+    } catch { return $unknown }
+}
+
 function New-Fixture([string] $Case) {
     $out = (New-Item -Type Directory "$root\build-$Case").FullName
     $defines = $common + @('/DRefSetupTest=1', "/DFixtureRoot=$root")
@@ -710,8 +758,45 @@ function New-Fixture([string] $Case) {
         if ($RealArchive) { throw 'Real PortableGit execution is not authorized' }
         $defines += @(Get-GitDefines $Case)
     }
-    & "$inputs\inno\ISCC.exe" @defines "/O$out" "$PSScriptRoot\ref.iss" | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw "ISCC failed ($Case)" }
+    $start = [Diagnostics.ProcessStartInfo]::new("$inputs\inno\ISCC.exe")
+    $start.UseShellExecute = $false
+    $start.WorkingDirectory = $PWD.ProviderPath
+    $start.RedirectStandardOutput = $true
+    $start.RedirectStandardError = $true
+    $start.ArgumentList.Add('--messages-jsonl')
+    foreach ($arg in $defines) { $start.ArgumentList.Add($arg) }
+    $start.ArgumentList.Add("/O$out")
+    $start.ArgumentList.Add("$PSScriptRoot\ref.iss")
+    $run = $null
+    $code = 'none'
+    $failure = 'start-failed'
+    try {
+        $run = [Diagnostics.Process]::Start($start)
+        $failure = 'read-failed'
+        $stdout = [Fixture.FileIdentity]::ReadBounded($run, $run.StandardOutput.BaseStream, 256KB)
+        $stderr = [Fixture.FileIdentity]::ReadBounded($run, $run.StandardError.BaseStream, 64KB)
+        if (!$run.WaitForExit(240000)) { throw [TimeoutException]::new() }
+        $code = $run.ExitCode
+        $drain = [TimeSpan]::FromSeconds(10)
+        $null = $stdout.WaitAsync($drain).GetAwaiter().GetResult()
+        $err = $stderr.WaitAsync($drain).GetAwaiter().GetResult()
+        $failure = $null
+    } catch {
+        if ($_.Exception.GetBaseException() -is [TimeoutException]) { $failure = 'timeout' }
+    } finally {
+        if ($null -ne $run) {
+            try { if (!$run.HasExited) { $run.Kill($true) } }
+            catch { $failure = 'stop-failed' }
+            finally { $run.Dispose() }
+        }
+    }
+    if ($failure) { throw ($script:isccFormat -f $failure, $code, 'unknown', 0) }
+    # Redirecting ISCC must not hide warnings: even exit 0 still requires empty stderr.
+    if ($code -ne 0 -or $err) {
+        if (!$err) { throw ($script:isccFormat -f 'empty', $code, 'unknown', 0) }
+        $diagnostic = Get-IsccDiagnostic $err
+        throw ($script:isccFormat -f $diagnostic.Kind, $code, $diagnostic.File, $diagnostic.Line)
+    }
     return (Get-Item -LiteralPath "$out\ref-setup-v0.0.1-$Target.exe").FullName
 }
 
@@ -1977,7 +2062,9 @@ if (!$TestSid) {
 
 trap {
     if (!$TestSid) { break }
-    if ($EvidenceOnly -and $_.Exception.Message -cmatch '\AReview candidate: observed S=([0-9]+)\z') {
+    if (!$EvidenceOnly -and $_.Exception.Message -cmatch "\A$script:isccFrame\z") {
+        [Console]::Out.WriteLine(($script:isccFormat -f $Matches[1], $Matches[2], $Matches[3], $Matches[4]))
+    } elseif ($EvidenceOnly -and $_.Exception.Message -cmatch '\AReview candidate: observed S=([0-9]+)\z') {
         [Console]::Out.WriteLine("Review candidate: observed S=$($Matches[1])")
     } else {
         $stage = 'bootstrap'
