@@ -1,276 +1,238 @@
-# Checks every push and pull request: formatting, clippy and Rust tests on Linux, macOS and Windows,
-# the web frontend checks and the GUI build and tests.
-name: CI
+# Temporary diagnostics only. Both jobs build the workflow commit's parent P.
+name: RC12 Qt test diagnostics
 
 on:
   push:
-    branches: ["**", "!release-meta"]
-  pull_request:
-
-# A newer push to the same branch cancels the older run.
-concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+    branches: [validation/rc12-qt-tests]
 
 permissions:
   contents: read
 
 env:
-  CARGO_TERM_COLOR: always
-  MACOSX_DEPLOYMENT_TARGET: "15.0"
+  BASE: '2182bd1ea4b0a7ec7239404a8667b2a3eb1ba662'
+  SOURCE: &source '0384292b7bfa96b6d26e4ccd2acd9dde77884be5'
+
+defaults:
+  run:
+    shell: bash
 
 jobs:
-  lint:
-    name: fmt + clippy
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/web-build
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo fmt --all --check
-      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-
-  test:
-    name: test (${{ matrix.os }})
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-24.04, macos-26, windows-2025]
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/web-build
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      # --no-fail-fast: run every crate's tests and report all failures at once.
-      - name: Test
-        shell: bash
-        run: |
-          set -o pipefail
-          cargo test --workspace --locked --no-fail-fast 2>&1 | tee test.log
-
-      # Repeats the output of every failed test at the end of the log, in the run summary and
-      # as an error annotation on the run page (annotations are readable without logging in).
-      - name: Show failed tests
-        if: failure()
-        shell: bash
-        run: |
-          # cargo prints each binary's failure details between two `failures:` lines.
-          awk '/^failures:$/ { inside = !inside; next } inside' test.log > failures.txt || true
-          cat failures.txt
-          { echo '### Failed tests (${{ matrix.os }})'; echo '```'; cat failures.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
-          msg=$(head -c 60000 failures.txt)
-          msg=${msg//'%'/'%25'}; msg=${msg//$'\r'/'%0D'}; msg=${msg//$'\n'/'%0A'}
-          echo "::error title=Failed tests (${{ matrix.os }})::$msg"
-
-  windows-setup:
-    name: Windows Setup (offline fixtures)
-    runs-on: windows-2025
-    timeout-minutes: 90
-    env:
-      TARGET: x86_64-pc-windows-msvc
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ env.TARGET }}
-      - uses: TheMrMilchmann/setup-msvc-dev@v4
-        with:
-          arch: x64
-      - name: Prepare Ninja for the standalone GUI gate
-        run: |
-          if (!(Get-Command ninja -ErrorAction SilentlyContinue)) { choco install ninja -y }
-          ninja --version
-      - &windows-toolchain
-        name: Check the Windows Rust toolchain
-        if: runner.os == 'Windows'
-        shell: pwsh
-        env:
-          TRIPLE: ${{ matrix.target || env.TARGET }}
-        run: |
-          . ./scripts/windows/build-setup.ps1 -LoadFunctions
-          Assert-RustToolchain $env:TRIPLE
-      - name: Check locked workspace metadata
-        run: cargo metadata --locked --format-version 1 | Out-Null
-      - name: Check Windows maintenance transactions
-        run: cargo test --locked -p ref-win-install --features maint-cli --target $env:TARGET
-      - name: Check ZIP and Setup release metadata
-        run: python .github/scripts/sync-release-meta.py --self-test
-      - name: Install verified Inno Setup 7.1.1 (x86)
-        run: ./scripts/windows/build-setup.ps1 -InstallCompiler "$env:RUNNER_TEMP\inno"
-      - name: Build native launcher
-        run: |
-          New-Item -Type Directory "$env:RUNNER_TEMP\launcher"
-          rustc --edition=2024 --target $env:TARGET -O scripts/windows/ref-launcher.rs -o "$env:RUNNER_TEMP\launcher\ref.exe"
-      - name: Check isolated Setup, startup, recovery and server handoff
-        env:
-          HOSTED: ${{ runner.environment }}
-        run: |
-          ./scripts/windows/test-setup.ps1 -Target $env:TARGET -FixtureRoot "RefTest-$env:GITHUB_RUN_ID"
-
-  web:
-    name: web (types, lint, tests, generated files)
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/web-install
-      - name: Check
-        working-directory: web
-        shell: bash
-        run: |
-          set -o pipefail
-          pnpm check 2>&1 | tee ../check.log
-
-      # Repeats the end of the output in the run summary and as an error annotation.
-      - name: Show check output
-        if: failure()
-        shell: bash
-        run: |
-          tail -n 200 check.log > failures.txt || true
-          cat failures.txt
-          { echo '### pnpm check'; echo '```'; cat failures.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
-          msg=$(head -c 60000 failures.txt)
-          msg=${msg//'%'/'%25'}; msg=${msg//$'\r'/'%0D'}; msg=${msg//$'\n'/'%0A'}
-          echo "::error title=pnpm check::$msg"
-
-      # The page's crypto libraries (@noble/*) and the rest of what ships in the bundle.
-      - name: Audit runtime dependencies
-        working-directory: web
-        run: pnpm audit --prod
-
   gui:
-    name: gui (${{ matrix.os }})
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-24.04, windows-2025, macos-26]
-        include:
-          - os: windows-2025
-            target: x86_64-pc-windows-msvc
-    runs-on: ${{ matrix.os }}
+    if: &diagnostic >-
+      github.repository == 'GDNDZZK/ref' && github.event_name == 'push' &&
+      github.ref_type == 'branch' && github.ref == 'refs/heads/validation/rc12-qt-tests' &&
+      github.event.deleted == false
+    runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - &checkout-source
+        uses: actions/checkout@v7
         with:
-          targets: ${{ matrix.target || '' }}
-      - *windows-toolchain
+          ref: *source
+          persist-credentials: false
+          fetch-depth: 1
+      - &verify-source
+        name: Verify pristine source and record diagnostic identity
+        run: |
+          set -euo pipefail
+          echo "Q=$BASE P=$SOURCE workflow=$GITHUB_SHA run=$GITHUB_RUN_ID attempt=$GITHUB_RUN_ATTEMPT job=$GITHUB_JOB"
+          head=$(git rev-parse --verify HEAD)
+          status=$(git status --porcelain=v1 --untracked-files=all)
+          [[ "$head" == "$SOURCE" && -z "$status" && ! -v REF_UPDATE_FIXTURES ]]
+          echo "Verified pristine HEAD=$head"
+          git --version
+      - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - uses: ./.github/actions/gui-deps
       - uses: ./.github/actions/web-install
-
-      # Two of the GUI tests start the real backend.
-      - name: Build ref-server
-        shell: bash
+      - &web-versions
+        name: Verify locked Web tools
+        working-directory: web
         run: |
-          # Git Bash puts its own /usr/bin/link (GNU ln) before the MSVC linker that rustc runs.
-          [[ "$RUNNER_OS" == Windows ]] && mv /usr/bin/link.exe /usr/bin/link-gnu.exe
+          set -euo pipefail
+          node_version=$(node --version)
+          pnpm_version=$(pnpm --version)
+          echo "Node=$node_version pnpm=$pnpm_version"
+          [[ "$node_version" == v24.* && "$pnpm_version" == 12.26.0 ]]
+      - &build-server
+        name: Build ref-server for this runner's GUI tests
+        run: |
+          set -euo pipefail
+          rustc -Vv
+          cargo --version
           cargo build -p ref-server --locked
-          path="$PWD/target/debug/ref-server"
-          # Git Bash writes /d/a/... for D:\a\...; CMake, the tests and ref-server's launcher need
-          # a path Windows understands (D:/a/...).
-          [[ "$RUNNER_OS" == Windows ]] && path="$(cygpath -m "$path.exe")"
-          echo "REF_SERVER_BIN=$path" >> "$GITHUB_ENV"
-
+          echo "REF_SERVER_BIN=$PWD/target/debug/ref-server" >> "$GITHUB_ENV"
       - uses: ./.github/actions/gui-build
         with:
           cache-key: ci
-          cmake-args: >-
-            -DREF_SERVER=${{ env.REF_SERVER_BIN }} -DREF_GUI_REQUIRE_MERMAID=ON -DREF_GUI_REQUIRE_MATH=ON
-            ${{ matrix.target && format('-DREF_GUI_RUST_TARGET={0}', matrix.target) || '' }}
+          cmake-args: -DREF_SERVER=${{ env.REF_SERVER_BIN }} -DREF_GUI_REQUIRE_MERMAID=ON -DREF_GUI_REQUIRE_MATH=ON
+      - &gui-collection
+        name: Verify GUI test registration including backend cases
+        run: |
+          set -euo pipefail
+          python3 -I - <<'PY'
+          import json
+          import os
+          import subprocess
 
-      - name: Test
-        shell: bash
+          listing = subprocess.check_output(['ctest', '--test-dir', os.environ['REF_GUI_BUILD_DIR'],
+                                             '--show-only=json-v1'])
+          tests = json.loads(listing)['tests']
+          required = {'tst_proto', 'tst_config_editor', 'tst_conversation_model', 'tst_tool_block',
+                      'tst_main_window', 'tst_mock_session', 'tst_mock_composer', 'tst_app_smoke',
+                      'tst_plain_text', 'tst_workspace'}
+          names = {test['name'] for test in tests}
+          missing = required - names
+          print(f'Collected {len(tests)} GUI tests')
+          print(sorted(names))
+          if missing:
+              raise SystemExit(f'Missing GUI tests: {sorted(missing)}')
+          if len(tests) != 47 or len(names) != 47:
+              raise SystemExit('Expected 47 distinct GUI tests at P')
+          with open(os.path.join(os.environ['RUNNER_TEMP'], 'gui-tests.json'), 'w') as f:
+              json.dump(sorted(names), f)
+          PY
+      - name: Test Release
         env:
           QT_QPA_PLATFORM: offscreen
           REF_GUI_REQUIRE_MERMAID: "1"
           REF_GUI_REQUIRE_MATH: "1"
+          CTEST_NO_TESTS_ACTION: error
+          # Keep --output-on-failure local to the runner. Report only test identifiers,
+          # statuses and counts, never raw QtTest output or configuration values.
+          CHECK_RESULTS: &check-results |
+            import json
+            import os
+            import re
+            import sys
+            from pathlib import Path
+
+            group, code, *slots = sys.argv[1:]
+            temp = Path(os.environ['RUNNER_TEMP'])
+            registered = set(json.loads((temp / 'gui-tests.json').read_text()))
+            windows = {'tst_main_window', 'tst_app_smoke'}
+            expected = {'release': registered, 'debug-first': registered - windows,
+                        'debug-second': windows}[group]
+            output = (temp / f'{group}.log').read_text(errors='replace')
+            output = re.sub(r'\x1b\[[0-9;]*m', '', output)
+            results = re.findall(r'^\s*\d+/\d+\s+Test\s+#\d+:\s+(tst_\w+)\s+\.+\s*'
+                                 r'(Passed|\*+(?:Failed|Timeout|Exception|Skipped|Not Run))',
+                                 output, re.MULTILINE)
+            passed = {name for name, status in results if status == 'Passed'}
+            print(f'{group}: CTest exit={code}, passed={len(passed)}/{len(expected)}')
+            for name, status in results:
+                if name in registered:
+                    print(f'{group}: {name} {status}')
+            if expected - passed:
+                print(f'{group}: not confirmed passed: {sorted(expected - passed)}')
+            complete = passed == expected and len(results) == len(expected)
+            log = Path(os.environ['REF_GUI_BUILD_DIR']) / 'Testing/Temporary/LastTest.log'
+            try:
+                lines = log.read_text(encoding='utf-8', errors='replace').splitlines()
+            except OSError:
+                raise SystemExit('Cannot read LastTest.log')
+            reports = sum(bool(re.search(r'(?:Address|Leak|UndefinedBehavior)Sanitizer:|runtime error:', line))
+                          for line in lines)
+            print(f'{group}: sanitizer report markers={reports}')
+            if code != '0':
+                for line in lines:
+                    failure = re.match(r'FAIL!\s*:\s+(\w+::\w+\(\))', line)
+                    if failure:
+                        print(f'{group}: FAIL {failure[1]}')
+                sys.exit(1)
+            for slot in slots:
+                passed_slot = re.compile(r'PASS\s*:\s+' + re.escape(slot) + r'\s*')
+                skipped_slot = re.compile(r'SKIP\s*:\s+' + re.escape(slot) + r'(?:\s|$)')
+                count = sum(1 for line in lines if passed_slot.fullmatch(line))
+                skipped = sum(1 for line in lines if skipped_slot.match(line))
+                print(f'{slot}: PASS={count} SKIP={skipped}')
+                if count != 1 or skipped:
+                    complete = False
+            sys.exit(0 if complete and not reports else 1)
         run: |
-          set -o pipefail
-          # Windows has no rpath: the DLLs are found through PATH. A path with a drive letter
-          # (D:/a/...) would be split at the colon by bash, so it goes in as /d/a/....
-          qt_bin="$REF_QT_DIR/bin"
-          deps_bin="$REF_DEPS_DIR/prefix/bin"
-          if command -v cygpath > /dev/null; then
-            qt_bin="$(cygpath -u "$qt_bin")"
-            deps_bin="$(cygpath -u "$deps_bin")"
-          fi
-          export PATH="$qt_bin:$deps_bin:$PATH"
+          set -euo pipefail
+          export REF_STATE_DIR="$RUNNER_TEMP/ref-state" REF_DATA_DIR="$RUNNER_TEMP/ref-data"
+          export PATH="$REF_QT_DIR/bin:$REF_DEPS_DIR/prefix/bin:$PATH"
           export QML_IMPORT_PATH="$REF_DEPS_DIR/prefix/lib/qml"
-          # Bound hung GUI tests to 5 minutes instead of ctest's 25-minute default
-          # (tst_main_window alone runs 60+ full QML window tests and takes ~115s on macOS).
-          ctest --test-dir "$REF_GUI_BUILD_DIR" --output-on-failure --timeout 300 2>&1 | tee ctest.log && exit 0
-          # On Windows, each QtTest also writes its first-run log to $REF_GUI_BUILD_DIR/qt-<name>.txt
-          # via CMakeLists.txt; append those captured logs without rerunning the tests.
-          failed_list="$REF_GUI_BUILD_DIR/Testing/Temporary/LastTestsFailed.log"
-          if [[ "$RUNNER_OS" == Windows && -f "$failed_list" ]]; then
-            {
-              while IFS=: read -r _ name || [[ -n "$name" ]]; do
-                name="${name%$'\r'}"
-                [[ -n "$name" ]] || continue
-                echo "----- $name (first-run log) -----"
-                log="$REF_GUI_BUILD_DIR/qt-$name.txt"
-                if [[ -f "$log" ]]; then
-                  cat "$log" 2>&1 || echo "(failed to read log: $log)"
-                else
-                  echo "(no first-run log written: $log)"
-                fi
-              done < "$failed_list"
-            } 2>&1 | tee -a ctest.log
+          code=0
+          ctest --test-dir "$REF_GUI_BUILD_DIR" --output-on-failure --timeout 300 \
+            >"$RUNNER_TEMP/release.log" 2>&1 || code=$?
+          evidence=0
+          python3 -I -c "$CHECK_RESULTS" release "$code" \
+            'TestPlainText::everyQmlFileShowsOutsideTextAsItIs()' \
+            'TestWorkspace::reloadAndConfigCommandsUpdateStateAndDeduplicateBroadcast()' \
+            'TestConfigEditor::resetKeepsUnreleasedIds()' \
+            'TestMainWindow::configDelayNeverResetsTools()' \
+            'TestMainWindow::configResetBranchUndoRedo()' || evidence=1
+          if (( code )); then
+            echo "Release CTest failed (exit $code)." >&2
+            exit "$code"
           fi
-          exit 1
+          if (( evidence )); then
+            echo 'Release CTest succeeded; evidence requires manual review.' >&2
+            exit 1
+          fi
 
-      - name: Show failed GUI tests
-        if: failure()
-        shell: bash
-        run: |
-          tail -n 300 ctest.log > failures.txt || true
-          cat failures.txt
-          { echo '### GUI tests (${{ matrix.os }})'; echo '```'; cat failures.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
-          msg=$(head -c 60000 failures.txt)
-          msg=${msg//'%'/'%25'}; msg=${msg//$'\r'/'%0D'}; msg=${msg//$'\n'/'%0A'}
-          echo "::error title=GUI tests (${{ matrix.os }})::$msg"
-
-  # The tests of use-after-free and lifetime fixes only fail under AddressSanitizer. Debug,
-  # because the optimizer's -Wmaybe-uninitialized warnings are errors in the sanitizer build.
   gui-sanitizers:
-    name: gui tests with ASan and UBSan
+    if: *diagnostic
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v7
+      - *checkout-source
+      - *verify-source
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - uses: ./.github/actions/gui-deps
       - uses: ./.github/actions/web-install
-
-      - name: Build ref-server
-        run: |
-          cargo build -p ref-server --locked
-          echo "REF_SERVER_BIN=$PWD/target/debug/ref-server" >> "$GITHUB_ENV"
-
+      - *web-versions
+      - *build-server
       - uses: ./.github/actions/gui-build
         with:
           build-type: Debug
           cache-key: ci-asan
           cmake-args: -DREFGUI_SANITIZE=ON -DREF_SERVER=${{ env.REF_SERVER_BIN }} -DREF_GUI_REQUIRE_MERMAID=ON -DREF_GUI_REQUIRE_MATH=ON
-
-      # Any ASan, UBSan or LeakSanitizer report ends the test that hit it with an error.
-      - name: Test
+      - *gui-collection
+      - name: Test Debug with ASan and UBSan
         env:
           QT_QPA_PLATFORM: offscreen
           REF_GUI_REQUIRE_MERMAID: "1"
           REF_GUI_REQUIRE_MATH: "1"
+          CTEST_NO_TESTS_ACTION: error
           ASAN_OPTIONS: halt_on_error=1:detect_leaks=1
           UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+          CHECK_RESULTS: *check-results
         run: |
+          set -euo pipefail
           export REF_STATE_DIR="$RUNNER_TEMP/ref-state" REF_DATA_DIR="$RUNNER_TEMP/ref-data"
           export QML_IMPORT_PATH="$REF_DEPS_DIR/prefix/lib/qml"
-          ctest --test-dir "$REF_GUI_BUILD_DIR" -E '^(tst_main_window|tst_app_smoke)$' --output-on-failure --timeout 300
-          # Both tst_main_window and tst_app_smoke load Main.qml with its Qt 6.12 secondary window (FloatingBallWindow),
-          # which triggers an internal Qt QQmlPropertyCapture/QQuickWindow LSan false positive on teardown; keep ASan/UBSan enabled.
+          first_code=0 first_evidence=0
+          ctest --test-dir "$REF_GUI_BUILD_DIR" -E '^(tst_main_window|tst_app_smoke)$' --output-on-failure --timeout 300 \
+            >"$RUNNER_TEMP/debug-first.log" 2>&1 || first_code=$?
+          # Consume LastTest.log before group two replaces it. Only CTest gates group two.
+          python3 -I -c "$CHECK_RESULTS" debug-first "$first_code" \
+            'TestPlainText::everyQmlFileShowsOutsideTextAsItIs()' \
+            'TestWorkspace::reloadAndConfigCommandsUpdateStateAndDeduplicateBroadcast()' \
+            'TestConfigEditor::resetKeepsUnreleasedIds()' || first_evidence=1
+          if (( first_code )); then
+            echo "First sanitizer group failed (exit $first_code); tst_main_window and tst_app_smoke were not run." >&2
+            exit "$first_code"
+          fi
+          if (( first_evidence )); then
+            echo 'First group CTest succeeded; evidence requires manual review.' >&2
+          fi
+          # Only these two Main.qml tests trigger the known Qt 6.12 teardown LSan false positive.
+          second_code=0 second_evidence=0
           ASAN_OPTIONS=halt_on_error=1:detect_leaks=0 \
-            ctest --test-dir "$REF_GUI_BUILD_DIR" -R '^(tst_main_window|tst_app_smoke)$' --output-on-failure --timeout 300
+            ctest --test-dir "$REF_GUI_BUILD_DIR" -R '^(tst_main_window|tst_app_smoke)$' --output-on-failure --timeout 300 \
+            >"$RUNNER_TEMP/debug-second.log" 2>&1 || second_code=$?
+          python3 -I -c "$CHECK_RESULTS" debug-second "$second_code" \
+            'TestMainWindow::configDelayNeverResetsTools()' \
+            'TestMainWindow::configResetBranchUndoRedo()' || second_evidence=1
+          if (( second_code )); then
+            echo "Second sanitizer group failed (exit $second_code)." >&2
+            exit "$second_code"
+          fi
+          if (( second_evidence )); then
+            echo 'Second group CTest succeeded; evidence requires manual review.' >&2
+          fi
+          if (( first_evidence || second_evidence )); then
+            exit 1
+          fi
