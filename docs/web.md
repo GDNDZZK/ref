@@ -15,7 +15,9 @@
 - [Known limits](#known-limits)
 - [Developing the page](#developing-the-page)
 
-`ref-web` shows ref in a browser. It is a small web server: it serves the page, signs the browser in with a key, decrypts the browser's WebSocket frames and forwards them unchanged to `ref-server` (and the other way round). Sessions, tools and permissions all stay in the backend, so a session can be open in the terminal and in a browser tab at the same time. When `--server` is absent, `ref-web` resolves the backend lazily after a browser connects: if the browser requests a saved backend override (`ref.backend.v1`) over the sealed control channel, it connects directly there without starting a local `ref-server`; otherwise it finds a running backend through the instance files or starts the `ref-server` next to it, which exits when the last client disconnects (while `ref-web` stays running in local auto mode, it holds a lightweight keepalive connection to the local `ref-server` it uses).
+`ref-web` serves the page, authenticates the browser and bridges its WebSocket to `ref-server`. Chat images use a separate same-origin HTTP route. Sessions, tools and permissions stay in the backend, so the same session can be open in the terminal and in a browser tab.
+
+With no `--server`, `ref-web` resolves the backend on demand. A full-access browser can select a saved or temporary endpoint over the sealed control channel without starting a local `ref-server`. Otherwise, `ref-web` finds a running backend through the instance files or starts the `ref-server` next to it. That server exits when the last client disconnects; local auto mode keeps a lightweight connection to the server it uses.
 
 ## Starting
 
@@ -40,13 +42,15 @@ ref-web: read-only: http://127.0.0.1:<port>/#key=…
 
 When `--server` is used without `--observer-token`, observer mode is disabled and only the single full-access address is printed.
 
-The key is in the part after `#` (the fragment). A browser never sends the fragment to a server, so the key is not in any request, `Referer` header or log. The page reads it, removes it from the address bar and signs in. There is no cookie and no login route.
+The key is in the part after `#` (the fragment), which browsers omit from HTTP requests. The page reads it, removes it from the address bar and signs in. There is no login cookie or HTTP login route.
+
+**Image cookie.** After the backend approves a chat image, the sealed WebSocket returns link metadata, not image bytes. When needed, the page posts a one-time code to `/api/image/v1/<scope>/bind` to set a short-lived, path-limited cookie (`HttpOnly`, `SameSite=Strict`, 120 seconds, also `Secure` with native HTTPS). It contains neither the Web key nor a backend token. It can only collect approved images on that active connection, not sign in or request new approvals. Blocking cookies can prevent images from loading even though sign-in works.
 
 **The key.** Without `--key`, the key is the login token: 64 hexadecimal characters, created on first start and kept in `<state dir>/web/login-token` (mode 600; on Unix a wider mode is corrected with a notice). If the file holds anything else, `ref-web` stops with *does not hold a valid login token*. `--key KEY`, or the environment variable `REF_WEB_KEY`, sets the key for one run instead. It needs at least 16 characters and is not written to disk; the token file is then neither read nor created. A key on the command line shows up in the process list and the shell history, whereas `REF_WEB_KEY` keeps it out of the process list. The default key is random and long, so prefer it.
 
 **Observer key.** Without `--observer-key`, `ref-web` automatically creates and persists a random 64-hex read-only observer token in `<state dir>/web/observer-token` (mode 600; on Unix a wider mode is corrected with a notice), except when `--server` is used without `--observer-token` (in which case observer mode is disabled). Passing `--observer-key KEY` (or `REF_WEB_OBSERVER_KEY`, at least 16 characters, distinct from `--key`, not written to disk) overrides it for one run; the token file is then neither read nor created. On startup `ref-web` prints both `full:` and `read-only:` lines carrying `#key=<full-key>` and `#key=<observer-key>` respectively. When `--server` is given alongside `--observer-key`, also pass `--observer-token T` (`REF_WEB_OBSERVER_TOKEN`). Without `--server`, observer logins discover an already-running local `ref-server`'s `observer_token` without starting a new `ref-server` or keeping it alive, and ignore any saved explicit backend (`ref.backend.v1`).
 
-**How the page signs in.** The key itself never travels. When the page opens the WebSocket, `ref-web` sends a fresh random number and a salt. The page answers with its own random number and a proof made from the key, and both sides derive the keys of this one connection from the key and the two numbers. From then on every message in both directions is encrypted and authenticated (XChaCha20-Poly1305). A recorded connection cannot be replayed to sign in again, because the next connection uses new numbers. The salt is 16 random bytes in `<state dir>/web/salt` (mode 600); it is not secret.
+**How the page signs in.** The WebSocket handshake never sends the key itself. On connection, `ref-web` sends a fresh random number and a salt. The page answers with its own random number and a proof made from the key. Both sides derive connection keys from the key and the two numbers. Subsequent WebSocket messages are encrypted and authenticated (XChaCha20-Poly1305); HTTP image requests and responses rely on transport security instead. A recorded handshake cannot be replayed to sign in again. The salt is 16 random bytes in `<state dir>/web/salt` (mode 600); it is not secret.
 
 **Address forms.** The page takes the key from three forms of address:
 
@@ -54,7 +58,7 @@ The key is in the part after `#` (the fragment). A browser never sends the fragm
 |---|---|---|
 | `#key=K` | No | what `ref-web` prints and opens |
 | `?key=K` | Yes, in the request line | links that need the key in the query |
-| `?token=K` | Yes | the old name; old `/login?token=…&dir=…` bookmarks also still work, they load the page |
+| `?token=K` | Yes | old Web key name **only without `?server=`**; old `/login?token=…&dir=…` bookmarks still work |
 
 A key in the query string can be read in clear by anyone on the path when the page is served over plain `http://` on a network, by a reverse proxy and its access log (nginx logs the query string by default), and from the browser history until the page removes it. When the key came in the query of a plain `http://` page on another machine, the page shows a notice saying so. Every response has `Referrer-Policy: no-referrer`.
 
@@ -78,7 +82,7 @@ By default, `ref-web` listens on `127.0.0.1` only (plain `http://`, no certifica
 
 - **First visit.** A browser does not know the self-signed certificate, so the first time you open the address (`https://…`) it warns you that the connection is not private (e.g. Chrome/Edge: *Your connection is not private* → *Advanced* → *Proceed*; Firefox: *Warning: Potential Security Risk Ahead* → *Advanced…* → *Accept the Risk and Continue*; Safari: *This Connection Is Not Private* → *Show Details* → *visit this website*). Before you continue, compare the fingerprint `ref-web` printed (`ref-web: certificate SHA-256 …`) with the one the browser shows for the certificate; if they are equal, continue. If the fingerprint differs, do not continue: someone else is answering on that address. Opening the page with `http://` on the TLS port redirects (`308`) to `https://` without path or query.
 - **Addresses and certificate names.** The certificate covers `localhost`, `127.0.0.1`, `::1` and `--host` (for `0.0.0.0` or `::`, the machine's primary outbound IPv4 address if available). Open the address `ref-web` prints (`https://<address>:<port>/`); other addresses show a name mismatch next to the authority warning. Other hostnames are rejected: `ref-web` checks the `Host` header against the addresses it knows to prevent DNS rebinding. The certificate renews on start within 30 days of expiry or when `--host` adds a new name.
-- **`--no-tls` and reverse proxies.** `--no-tls` serves plain `http://` on a non-loopback `--host` (on loopback it is a silent no-op). The messages are still encrypted with the key, but the page and its scripts travel in plain text, so someone on the path can change the page and steal the key (see [Known limits](#known-limits)). Use `--no-tls` behind a reverse proxy that terminates TLS, or keep `ref-web` on loopback behind an SSH tunnel or nginx:
+- **`--no-tls`.** On a non-loopback `--host` this explicitly serves plain HTTP. Only the WebSocket messages remain sealed. **Anyone on the path can see chat images, paths, binding codes and cookies, and may briefly replay requests.** An active attacker can replace images or scripts and steal credentials. Loopback HTTP also sends these in the clear locally; loopback is not authentication. Prefer verified HTTPS, or keep `ref-web` on loopback behind an SSH tunnel:
 
   ```bash
   # SSH tunnel: on the server run `ref-web --no-open --port 7480`
@@ -86,19 +90,37 @@ By default, `ref-web` listens on `127.0.0.1` only (plain `http://`, no certifica
   # then open http://127.0.0.1:7480/ on your machine
   ```
 
+- **TLS termination.** The proxy sees images and its HTTP hop to `ref-web` is plaintext. Keep that hop private and block direct access. `ref-web` uses its own listener, not `Forwarded` or `X-Forwarded-Proto`, to determine TLS. Validate the external Host and Origin **before** rewriting them; never manufacture a valid Origin for arbitrary callers. Preserve cookies and cache validators, add `Secure` to image cookies on external HTTPS, disable proxy caching and keep query strings, image paths, cookies, headers and binding bodies out of logs (including error logs and tracing).
+
+  Example for `https://ref.example.org` with `ref-web --no-open --port 7480` on loopback (nginx 1.19.3+):
+
   ```nginx
-  # nginx in front of `ref-web --no-open --port 7480` (rewrites Host and Origin to match loopback)
+  # In http {}. Missing Origin stays absent; ref-web requires it for /ws and bind.
+  map $http_origin $ref_origin {
+      default                   "null";
+      ""                        "";
+      "https://ref.example.org" "http://127.0.0.1:7480";
+  }
+
+  # In the HTTPS server {} for ref.example.org
   location / {
+      if ($http_host != "ref.example.org") { return 403; }
+      if ($ref_origin = "null") { return 403; }
+      access_log off;
+      proxy_cache off;
+      proxy_buffering off;
+      proxy_cookie_flags ~^ref_img_ secure;
       proxy_pass http://127.0.0.1:7480;
       proxy_http_version 1.1;
       proxy_set_header Upgrade $http_upgrade;
       proxy_set_header Connection "upgrade";
       proxy_set_header Host 127.0.0.1:7480;
-      proxy_set_header Origin http://127.0.0.1:7480;
+      proxy_set_header Origin $ref_origin;
   }
   ```
 
-To use a backend that runs somewhere else, pass `--server ws://host:port --token T` (see [Running the backend on another machine](cli.md#running-the-backend-on-another-machine)). `--token` needs `--server`, and `--server` cannot be combined with `--mock`.
+To use a backend elsewhere, pass `--server ws://host:port --token T` **only over a protected link**: page HTTPS does not encrypt this `ws://` hop (see [Running the backend on another machine](cli.md#running-the-backend-on-another-machine)). `--token` needs `--server`, and `--server` cannot be combined with `--mock`.
+
 ## Using the page
 
 The page is the same interface as the [desktop GUI](gui.md). This section lists what it has and where it differs; the GUI page describes the conversation in more detail, and tool cards, permissions, images, undo and compaction look and work the same.
@@ -134,7 +156,9 @@ The page is the same interface as the [desktop GUI](gui.md). This section lists 
 - **Images in replies.** Once an assistant message finishes successfully, visible Markdown images (`![alt](src)` or references) load automatically, including in tables, split panes and reopened history. Ordinary links, bare URLs, code, reasoning, tool output text and raw HTML images do not trigger previews. Click a thumbnail to zoom, drag or page through the loaded conversation's images and attachments. *Open link* follows a wrapping link separately; *Open original* opens the image URL in your browser. *Copy address* also works for local paths.
 - **Where images come from.** Only `ref-server` fetches previews. Relative paths (including `../`) start at the session's working directory on the server. Absolute paths and `file:///` also refer to the server, not your browser's computer. The current agent's `read` permission applies **inside and outside** that directory. Unmatched rules default to Allow: anyone with full access to that session may see readable images outside the project. Use `read` rules to restrict sensitive files.
 - **External requests.** Public HTTPS images and each redirect (including cross-domain CDNs) require `webfetch` Allow. Sites can track views using the server's outgoing IP, request time, path and query parameters. Restrict `webfetch` to limit this, including when reading history. Both permission settings also affect the matching tools; Ask and Deny block previews without prompting.
-- Previews support JPEG, PNG, GIF and WebP up to 20 MiB each, subject to decoding limits. A download response containing an image can work; a sharing or login page cannot. Errors show a reason and *Retry*. Previews are cached in memory, not saved as historical snapshots. Files may change and signed links may expire.
+- Previews support JPEG, PNG, GIF and WebP up to 20 MiB each, subject to decoding limits. A download response containing an image can work; a sharing or login page cannot. Files may change and signed links may expire. Previews are not historical snapshots.
+- **Chat image delivery.** Attachments, tool images, injected goal snapshots and Markdown previews use the same browser image GET (`/api/image/v1/<scope>/<object>`) for thumbnails and the lightbox. The random path contains no source address, login key or backend token. Each approval covers a snapshot for at most 30 seconds. GET does not reread the source or extend the grant. A displayed picture can stay on screen; reopening it or returning to a preview after expiry requires fresh approval, which may read a file or contact a website again. On failure use *Retry* to request a fresh link. There is no WebSocket image-data fallback. Drafts, uploads and opening a goal file separately are different operations.
+- `ref-web` still uses the original backend connection and `get_image` to receive the bytes internally. This change only affects browser delivery; it does not grant any new file or network permissions.
 - Messages arriving from another session (`peer` or `spawn`) are collapsed to their header line by default; expanding strips the protocol envelope lines and renders the full rich-text body (Markdown, LaTeX math, syntax-highlighted code, Mermaid diagrams, tables, and safe links). When the source session exists (resolved against live sessions, recent history, or on-demand backend lookup via `resolve_sessions`), only the quoted session name in the header acts as a clickable jump link, while clicking the icon, prefix, suffix, or header space toggles folding. Cross-session tool cards (`send_message`, `create_session`, `resume_session`, `read_session`, `close_session`, `message_status`) likewise render their quoted message or prompt with rich text and turn the target session label into a clickable link whenever that session exists in live or history (targets outside the recent 200-entry history cache are batch-resolved on demand via the backend) and the name is unambiguous. Clicking the link on either a `peer`/`spawn` message header or a cross-session tool card opens the target session and scrolls directly to the corresponding message or tool call.
 - Messages carrying a goal injection snapshot (`goal_context`) show a compact, default-collapsed *Goal injected* pill (with image count when attached) below the user message or compaction divider without altering message or copied text. Expanding lazily parses `<session_goal>` into inline text, monospaced file headers (with omission badges and human-readable byte sizes when omitted), Markdown bodies, and image thumbnails (or an attached-image count hint when no image loader is available). Dynamically loaded subdirectory instruction messages (`instructions`) render as a dedicated default-collapsed *Loaded instructions* pill showing a shortened path summary; expanding parses `<instructions path="...">` sections into monospaced path headers, omission badges with byte sizes, and Markdown bodies.
 - Cross-session headers, queued peer messages, and cross-session tool cards dynamically stay in sync with the target or source session's latest `title` as `SessionEvent::Info` updates arrive (applying the same `title` → `name` → directory → `id` label rule).
@@ -218,7 +242,10 @@ Alt+S or the settings button in the sidebar opens them: the theme (System, Light
 
 ## Connection
 
-- After signing in over the sealed XChaCha20-Poly1305 channel, the page sends a `connect_upstream` control frame telling `ref-web` whether to use its CLI default or a browser-selected endpoint (`ref.backend.v1`), receiving `upstream_ready` or `upstream_error` (unless running in direct `?server=` WebSocket mode without `ref-web` proxy sealing).
+- After Web sign-in on same-origin `/ws`, a sealed `connect_upstream` frame selects the CLI default, a saved backend (`ref.backend.v1`) or a temporary target. `ref-web` replies with `upstream_ready` or `upstream_error`. Only give full-access keys to people you trust to choose backends reachable from `ref-web`.
+- **Temporary backend:** `?server=wss%3A%2F%2Fbackend.example.org&token=T#key=K` tells **`ref-web`**, not the browser, to connect there after sign-in. `K` is the Web key (`?key=` also works); `T` belongs only to that backend. Omitting `token` sends none, even if a saved or CLI target has the same address. A Web observer ignores the temporary target and token and uses only the default observer connection. An upstream read-only role also restricts the page. Images still come from the page origin.
+- Supply a single absolute `ws://` or `wss://` address, URL-encoded as a query value. No userinfo, fragment, embedded `token`, backslashes, whitespace or control characters; keep the token separate and free of `&`, `#`, whitespace and controls. Invalid or ambiguous selections stop startup rather than falling back. `dir` takes priority over `cwd`, otherwise the bridge supplies the directory.
+- The temporary selection overrides saved settings for this page, including reconnects. It is not saved or synced across tabs. Switching backends or signing out clears it; refreshing the cleaned URL restores normal selection. The page removes the temporary and sign-in parameters while keeping navigation such as `session` and `view`. **This cannot undo the first HTTP request.** Do not share credential-bearing URLs, log query strings or open untrusted backend links.
 - `ref-web` pings the WebSocket of every tab every 30 seconds. When a tab sends nothing at all (no answer to the ping and no other frame) for 60 seconds, or `ref-web` cannot send it a frame for 60 seconds because the browser does not read, the connection of that tab and its connection to the backend are closed. A laptop that sleeps or loses its network therefore leaves no stale session subscriptions in the backend.
 - In `Auto` mode (without `--server`), `ref-web` maintains a lightweight keepalive connection to the local `ref-server` it uses for non-observer logins (attaching at startup if one is already running, or as soon as a full-access browser first connects to the local backend). This prevents an on-demand local `ref-server` from exiting prematurely when `ref-gui` closes or mobile/browser connections drop transiently; the keepalive connection closes automatically when `ref-web` exits and never respawns a backend stopped with `ref-server --stop`. Observer logins neither start a local `ref-server` nor hold a keepalive connection.
 - When the connection is lost the page reconnects by itself and signs in again with the stored key (and the disconnected banner offers *Switch Backend…*). When `ref-web` refuses the key (close code 4401, for example after the key was changed), the page stops retrying and shows the key-entry page (see [Signing in](#signing-in)). While `ref-web` is not running, the page keeps trying.
@@ -231,13 +258,15 @@ Alt+S or the settings button in the sidebar opens them: the theme (System, Light
 - Alt+letter keys can produce special characters on some keyboard layouts; the page matches the physical key and ignores the character.
 - The prompt history and the settings are per browser and are not shared with the terminal UI or the GUI.
 - Tool arguments and output are shown as UTF-8 text.
+- **Private browser cache.** Images use `private, no-cache, must-revalidate`, `Vary: Cookie` and an ETag. `no-cache` allows storage but requires revalidation before HTTP cache reuse. A valid grant can yield a bodyless `304`; browsers may also reuse an already rendered picture. Disconnection, switching or signing out revokes grants when the bridge detects the disconnect. This is not a browser-wide logout and cannot erase plaintext cache files, screenshots or bytes already delivered.
+- **Cookies do not isolate ports or tabs.** Random paths and per-connection cookies are not a tenant boundary. A malicious same-origin script with another active tab's image path could use its automatic cookie. Do not share those paths. Use separate browser profiles or dedicated hostnames for strong isolation.
 
 What the key and its encryption do not protect against:
 
 - **Someone who can change the page.** Over plain `http://` on a network (`--no-tls`, or an upstream leg without TLS), someone on the path can serve a modified page whose script reads the key as you type it, or the stored value. The encryption cannot prevent this, because the code that encrypts comes over the same connection. With `ref-web`'s own self-signed TLS, this holds unless you compared the SHA-256 fingerprint on the first visit (trust on first use). On a network you do not trust, use an SSH tunnel or a reverse proxy with a real certificate.
 - **Traffic analysis.** The sizes and timing of messages are visible, and without TLS also the path, the `Host` header and the fact that `ref-web` is in use.
 - **The endpoints.** Anyone who can read `ref-web`'s state directory or the browser's profile has the key. A key given with `--key` is visible in the process list and the shell history on that machine.
-- **The backend leg.** `ref-web` talks to `ref-server` over plain `ws://`. On one machine that stays on loopback; with `--server ws://remote` it crosses the network.
+- **The backend leg.** Page HTTPS does not secure `ref-web` → `ref-server`. A remote `ws://` connection exposes traffic, including tokens and images, regardless of how you selected it. Protect that hop separately.
 - **A key typed into someone else's page.**
 
 ## Developing the page
@@ -250,4 +279,8 @@ pnpm install
 pnpm dev                  # Vite dev server on 127.0.0.1:5173
 ```
 
-`pnpm dev` forwards `/ws` and `/api` to `ref-web` on `127.0.0.1:7480` (`REF_WEB_URL` sets another address, including `https://…` against a TLS `ref-web` — the proxy accepts its self-signed certificate). Start `ref-web --no-open --port 7480` (or `ref-web --mock --no-open --port 7480`) first, then open `http://127.0.0.1:5173/#key=…` with the key from the address `ref-web` prints. The page keeps the key for the dev server's address. Use `127.0.0.1` throughout, not `localhost`: the stored key belongs to one address. A dev build that talks to a `ref-server` directly (`VITE_REF_URL`) uses no key and no encryption.
+Start `ref-web --no-open --port 7480` (or add `--mock`) first. `pnpm dev` proxies `/ws` and `/api`, including image binding and GET, to `http://127.0.0.1:7480` by default. Open `http://127.0.0.1:5173/#key=…` using the printed Web key. Use `127.0.0.1` consistently rather than switching to `localhost`; the stored sign-in belongs to the dev origin.
+
+Set `REF_WEB_URL` for another `ref-web` address. Match the dev page and bridge schemes: an HTTP page may not accept a TLS bridge's `Secure` cookie. Do not strip `Secure`. The dev proxy accepts self-signed certificates; use it only on a trusted local setup.
+
+Only in development, `VITE_REF_URL` connects the browser directly to `ref-server` without Web key authentication or WebSocket sealing. Bare `ref-server` has no same-origin chat image service. As with a bridge lacking `image_get_v1`, the page does not send `get_image` and prompts for an updated `ref-web`. Unset `VITE_REF_URL` and use `REF_WEB_URL` to see images. An explicit `?server=` always takes the authenticated bridge route instead; it never forwards the development credentials.

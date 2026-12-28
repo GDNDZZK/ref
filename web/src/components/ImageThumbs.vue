@@ -1,9 +1,9 @@
 <script setup lang="ts">
-// A row of picture thumbnails. The bytes come with GetImage; until then a placeholder shows.
-// A click opens the picture in the session lightbox (or a local fallback when used standalone).
-import { computed, ref } from 'vue'
+// A new thumbnail or lightbox must check the lease, even if another viewer has a URL.
+import { computed, ref, watch } from 'vue'
+import { useI18n } from 'vue-i18n'
 import { useChatSession } from '../composables/chatSessionContext.ts'
-import { imageCaption, useImageLightbox } from '../composables/imageLightboxContext.ts'
+import { imageCaption, previewErrorKey, useImageLightbox } from '../composables/imageLightboxContext.ts'
 import type { ImageRef } from '../model/blocks.ts'
 import ImageLightbox from './ImageLightbox.vue'
 import Icon from './Icon.vue'
@@ -13,51 +13,83 @@ const props = defineProps<{ images: ImageRef[]; height?: number }>()
 
 const session = useChatSession()
 const sessionLightbox = useImageLightbox()
-const urls = ref<Record<number, string>>({})
-const failed = ref<Record<number, boolean>>({})
+const { t } = useI18n()
+const requests = new Map<number, AbortController>()
+const settled = ref<Array<'ready' | 'failed' | undefined>>([])
 const open = ref<number>()
 const everOpened = ref(false)
 
-const standaloneImages = computed(() =>
-  props.images.flatMap((image, index) => {
-    const url = urls.value[index]
-    return url ? [{ index, url, caption: imageCaption(image) }] : []
+const items = computed(() =>
+  props.images.map((image, index) => {
+    const { id } = image
+    const generation = session.imageGeneration
+    const url = id && settled.value[index] ? session.storedUrl(id) : undefined
+    const code = id ? session.storedError(id) : 'preview_unavailable'
+    const unavailable = !url && settled.value[index] === 'failed'
+    const error = code || unavailable ? t(previewErrorKey(code ?? 'preview_unavailable')) : undefined
+    const decodeFailed = id && url ? () => session.storedFailed(id, url, generation) : undefined
+    return { url: url ?? '', caption: imageCaption(image), error, decodeFailed }
   }),
 )
-const lightboxItems = computed(() => standaloneImages.value.map(({ url, caption }) => ({ url, caption })))
-const activeStandaloneIndex = computed({
-  get: () => {
-    if (open.value === undefined) return 0
-    const found = standaloneImages.value.findIndex((item) => item.index === open.value)
-    return found >= 0 ? found : 0
+
+async function load(index: number, retry = false): Promise<void> {
+  requests.get(index)?.abort()
+  settled.value[index] = undefined
+  const id = props.images[index]?.id
+  if (!id || !session.storedImagesEnabled) return
+  const generation = session.imageGeneration
+  const controller = new AbortController()
+  requests.set(index, controller)
+  let failed = false
+  try {
+    await session.imageUrl(id, retry, controller.signal)
+  } catch {
+    // The session shares failures and successful retries with the lightbox.
+    failed = true
+  }
+  if (controller.signal.aborted || generation !== session.imageGeneration) return
+  if (props.images[index]?.id === id) settled.value[index] = failed ? 'failed' : 'ready'
+}
+
+watch(
+  [() => props.images, () => session.imageGeneration, () => session.storedImagesEnabled],
+  (_, __, onCleanup) => {
+    open.value = undefined
+    everOpened.value = false
+    settled.value = []
+    props.images.forEach((_, index) => void load(index))
+    onCleanup(() => {
+      for (const request of requests.values()) request.abort()
+      requests.clear()
+    })
   },
-  set: (pos: number) => {
-    const target = standaloneImages.value[pos]
-    if (target) open.value = target.index
-  },
-})
+  { immediate: true },
+)
+
+function decodeFailed(event: Event, index: number): void {
+  const image = event.target as HTMLImageElement
+  const item = items.value[index]
+  if (image.isConnected && image.src === item?.url) item.decodeFailed?.()
+}
 
 function openThumb(index: number): void {
   const image = props.images[index]
-  if (!image) return
+  if (!image?.id) return
+  if (items.value[index]?.error) return void load(index, true)
+  if (!items.value[index]?.url) return
   if (sessionLightbox) {
+    // ChatView reauthorizes the selection before assigning its src.
     sessionLightbox.open(image)
     return
   }
   everOpened.value = true
-  open.value = index
+  selectStandalone(index)
 }
 
-props.images.forEach((image, index) => {
-  if (image.id === null) {
-    failed.value[index] = true
-    return
-  }
-  session.imageUrl(image.id).then(
-    (url) => (urls.value[index] = url),
-    () => (failed.value[index] = true),
-  )
-})
+function selectStandalone(index: number): void {
+  open.value = index
+  void load(index)
+}
 </script>
 
 <template>
@@ -69,24 +101,35 @@ props.images.forEach((image, index) => {
     }"
   >
     <button
-      v-for="(image, index) in images"
+      v-for="(item, index) in items"
       :key="index"
       type="button"
       class="thumb"
-      :disabled="urls[index] === undefined"
+      :disabled="!images[index]?.id || (!item.url && !item.error)"
       @click="openThumb(index)"
     >
-      <img v-if="urls[index]" class="picture" :src="urls[index]" :alt="imageCaption(image)" />
-      <span v-else class="placeholder">
-        <Icon :icon="failed[index] ? 'error-16' : 'image-20'" :class="{ failed: failed[index] }" />
+      <img
+        v-if="item.url"
+        :key="item.url"
+        class="picture"
+        :src="item.url"
+        :alt="item.caption"
+        @error="decodeFailed($event, index)"
+      />
+      <span v-else-if="item.error" class="placeholder failed" role="status">
+        {{ item.error }}
+        <span v-if="images[index]?.id">{{ t('chat.preview.retry') }}</span>
       </span>
-      <span v-if="urls[index]" class="hover"><Icon icon="maximize-20" /></span>
+      <span v-else class="placeholder"><Icon icon="image-20" /></span>
+      <span v-if="item.url" class="hover"><Icon icon="maximize-20" /></span>
     </button>
     <ImageLightbox
       v-if="everOpened && !sessionLightbox"
-      v-model:index="activeStandaloneIndex"
-      :open="open !== undefined && lightboxItems.length > 0"
-      :images="lightboxItems"
+      :index="open ?? 0"
+      :open="open !== undefined"
+      :images="items"
+      @update:index="selectStandalone"
+      @retry="load($event, true)"
       @close="open = undefined"
     />
   </div>
@@ -123,6 +166,10 @@ props.images.forEach((image, index) => {
 }
 
 .failed {
+  line-height: 1.2;
+  font-size: var(--small-font-size);
+  overflow-wrap: anywhere;
+  overflow-y: auto;
   color: var(--danger-text);
 }
 

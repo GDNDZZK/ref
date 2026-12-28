@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
-import { mount } from '@vue/test-utils'
+import { flushPromises, mount } from '@vue/test-utils'
 import { createPinia } from 'pinia'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { nextTick, shallowReactive } from 'vue'
@@ -218,6 +218,8 @@ describe('ImageLightbox', () => {
           images: [{ id: 'img_2', name: 'b.png', mime: 'image/png', size: 240 }],
         },
       ]
+      const storedUrl = (id: string) =>
+        `${location.origin}/api/image/v1/${'a'.repeat(64)}/${(id === 'img_1' ? 'b' : 'c').repeat(64)}`
       const session = shallowReactive({
         blocks,
         activity: 'idle',
@@ -228,7 +230,10 @@ describe('ImageLightbox', () => {
         olderError: '',
         loadOlder: vi.fn(),
         consumePendingScrollSeq: (): number | undefined => undefined,
-        imageUrl: vi.fn((id: string) => Promise.resolve(`data:image/png;base64,${id}`)),
+        storedImagesEnabled: true,
+        storedUrl,
+        storedError: vi.fn(),
+        imageUrl: vi.fn((id: string) => Promise.resolve(storedUrl(id))),
       })
       const wrapper = mount(ChatView, {
         props: { session: session as unknown as ChatSession, following: true },
@@ -243,13 +248,15 @@ describe('ImageLightbox', () => {
       const thumbs = wrapper.findAll('button.thumb')
       expect(thumbs).toHaveLength(2)
       await thumbs[0]!.trigger('click')
-      await nextTick()
+      await flushPromises()
+      expect(document.querySelector('.scrim img')?.getAttribute('src')).toBe(storedUrl('img_1'))
 
       expect(document.body.querySelector('.scrim .counter')?.textContent?.trim()).toBe('1 / 2')
       expect(document.body.querySelector('.scrim .caption')?.textContent?.trim()).toContain('a.png')
 
       ;(document.body.querySelector('.scrim button.nav.next') as HTMLButtonElement).click()
-      await nextTick()
+      await flushPromises()
+      expect(document.querySelector('.scrim img')?.getAttribute('src')).toBe(storedUrl('img_2'))
       expect(document.body.querySelector('.scrim .counter')?.textContent?.trim()).toBe('2 / 2')
       expect(document.body.querySelector('.scrim .caption')?.textContent?.trim()).toContain('b.png')
       wrapper.unmount()

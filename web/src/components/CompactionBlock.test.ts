@@ -1,4 +1,4 @@
-import { mount } from '@vue/test-utils'
+import { flushPromises, mount } from '@vue/test-utils'
 import { createPinia } from 'pinia'
 import { beforeAll, describe, expect, it, vi } from 'vitest'
 import { chatSessionKey } from '../composables/chatSessionContext.ts'
@@ -27,7 +27,9 @@ describe('CompactionBlock', () => {
   })
 
   it('embeds goal card above summary and shows pill icon without external toggle pill', async () => {
-    const imageUrl = vi.fn((id: string) => Promise.resolve(`data:image/png;base64,${id}`))
+    const url = `${location.origin}/api/image/v1/${'a'.repeat(64)}/${'b'.repeat(64)}`
+    const imageUrl = vi.fn().mockResolvedValue(url)
+    const session = { imageUrl, storedImagesEnabled: true, storedUrl: () => url, storedError: vi.fn() }
     const wrapper = mount(CompactionBlock, {
       props: {
         block: makeBlock({
@@ -48,7 +50,7 @@ describe('CompactionBlock', () => {
       },
       global: {
         plugins: [createPinia(), createAppI18n(['en'])],
-        provide: { [chatSessionKey as symbol]: { imageUrl } },
+        provide: { [chatSessionKey as symbol]: session },
       },
     })
 
@@ -74,7 +76,12 @@ describe('CompactionBlock', () => {
     expect(fileToggle.attributes('aria-expanded')).toBe('true')
     expect(embeddedCard.find('.goal-file-body.open').exists()).toBe(true)
     expect(embeddedCard.get('.goal-file .rich-content li').text()).toBe('Step')
-    expect(imageUrl).toHaveBeenCalledWith('c1:g:0')
+    expect(imageUrl).toHaveBeenCalledWith('c1:g:0', false, expect.any(AbortSignal))
+    expect(embeddedCard.get('button.thumb img').attributes('src')).toBe(url)
+    await embeddedCard.get('button.thumb').trigger('click')
+    await flushPromises()
+    expect(imageUrl).toHaveBeenCalledTimes(2)
+    expect(document.querySelector('.scrim img')?.getAttribute('src')).toBe(url)
 
     const summaryEl = wrapper.get('.summary .text').element
     expect(

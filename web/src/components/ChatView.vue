@@ -1117,6 +1117,11 @@ const sessionImages = computed<ImageRef[]>(() => {
     if (block.kind === 'markdown' && block.previewReady) {
       list.push(...props.session.previewImages(block.key))
     }
+    if (block.kind === 'user' || block.kind === 'compaction') {
+      for (const image of block.goalContext?.images ?? []) {
+        if (image.id !== null) list.push(image)
+      }
+    }
     if (block.kind !== 'user' && block.kind !== 'tool') continue
     for (const image of block.images) {
       if (image.id !== null) list.push(image)
@@ -1124,7 +1129,7 @@ const sessionImages = computed<ImageRef[]>(() => {
   }
   return list
 })
-const resolvedUrls = ref(new Map<string, string>())
+const selectedUrl = ref<string>()
 const lightboxOpen = ref(false)
 const selectedKey = ref<string>()
 const everOpenedLightbox = ref(false)
@@ -1149,68 +1154,86 @@ const lightboxIndex = computed({
   },
 })
 
+const selectedImage = computed(() => sessionImages.value[lightboxIndex.value])
 const lightboxItems = computed<LightboxItem[]>(() =>
   sessionImages.value.map((image) => {
-    const id = image.id!
-    const preview = image.preview !== undefined
-    const url = preview ? props.session.previewUrl(id) : resolvedUrls.value.get(id)
-    const code = preview ? props.session.previewError(id) : undefined
     const caption = imageCaption(image) || t('chat.preview.image')
+    if (image !== selectedImage.value) return { caption, url: '' }
+    const id = image.id!
+    const session = props.session
+    const preview = image.preview !== undefined
+    const cached = preview ? session.previewUrl(id) : session.storedUrl(id)
+    const url = cached && cached === selectedUrl.value ? cached : ''
+    const code = preview ? session.previewError(id) : session.storedError(id)
     const error = code ? t(previewErrorKey(code)) : undefined
-    const generation = props.session.previewGeneration
-    const decodeFailed =
-      preview && url ? () => props.session.previewDecodeFailed(id, url, generation) : undefined
-    return { url: url ?? '', caption, error, decodeFailed }
+    const generation = preview ? session.previewGeneration : session.imageGeneration
+    const decodeFailed = () => {
+      if (preview) session.previewDecodeFailed(id, url, generation)
+      else session.storedFailed(id, url, generation)
+    }
+    return { url, caption, error, decodeFailed }
   }),
 )
 
-function ensureImageUrl(image: ImageRef | undefined): void {
-  if (!image?.id || image.preview || resolvedUrls.value.has(image.id)) return
-  const id = image.id
-  props.session.imageUrl(id).then(
-    (url) => {
-      if (sessionImages.value.some((item) => item.id === id)) resolvedUrls.value.set(id, url)
-    },
-    () => resolvedUrls.value.delete(id),
-  )
+function clearLightbox(): void {
+  selectedRequest?.abort()
+  selectedUrl.value = undefined
+  lightboxOpen.value = false
+  everOpenedLightbox.value = false
+  selectedKey.value = undefined
 }
 
-watch(sessionImages, (list) => {
-  if (lightboxIndex.value < 0) lightboxOpen.value = false
-  const ids = new Set(list.map((image) => image.id))
-  for (const id of resolvedUrls.value.keys()) if (!ids.has(id)) resolvedUrls.value.delete(id)
+watch(sessionImages, () => {
+  if (!selectedImage.value) clearLightbox()
 })
-
 watch(
   () => props.session.previewGeneration,
   () => {
-    if (!selectedKey.value?.startsWith('preview:')) return
-    lightboxOpen.value = false
-    everOpenedLightbox.value = false
+    if (selectedKey.value?.startsWith('preview:')) clearLightbox()
   },
 )
+watch([() => props.session, () => props.session.imageGeneration], clearLightbox)
 
 let selectedRequest: AbortController | undefined
-async function loadSelected(index: number, retry = false): Promise<void> {
-  selectedRequest?.abort()
-  if (!lightboxOpen.value || !pageVisible.value) return
-  const image = sessionImages.value[index]
-  if (!image) return
-  ensureImageUrl(sessionImages.value[index - 1])
-  ensureImageUrl(sessionImages.value[index + 1])
-  if (!image.preview) return ensureImageUrl(image)
-  const { messageId, partIndex, src } = image.preview
-  selectedRequest = new AbortController()
-  const { signal } = selectedRequest
+
+// Only prefetch adjacent stored pictures. Never read a Markdown source speculatively.
+async function ensureImageUrl(image: ImageRef | undefined, signal: AbortSignal): Promise<void> {
+  if (!image?.id || image.preview) return
   try {
-    await props.session.markdownImageUrl(messageId, partIndex, src, retry, signal)
+    await props.session.imageUrl(image.id, false, signal)
   } catch {
-    // The item's error is reactive. Close if its binding was removed instead.
-    if (!signal.aborted && !props.session.previewError(image.id!)) lightboxOpen.value = false
+    // The cache records errors for when the picture is selected.
   }
 }
 
-watch([lightboxOpen, lightboxIndex, pageVisible], () => void loadSelected(lightboxIndex.value))
+async function loadSelected(index: number, retry = false): Promise<void> {
+  selectedRequest?.abort()
+  selectedUrl.value = undefined
+  if (!lightboxOpen.value || !pageVisible.value) return
+  const image = sessionImages.value[index]
+  if (!image?.id || selectedImage.value !== image) return
+  const session = props.session
+  const preview = image.preview
+  selectedRequest = new AbortController()
+  const { signal } = selectedRequest
+  try {
+    const pending = preview
+      ? session.markdownImageUrl(preview.messageId, preview.partIndex, preview.src, retry, signal)
+      : session.imageUrl(image.id, retry, signal)
+    void ensureImageUrl(sessionImages.value[index - 1], signal)
+    void ensureImageUrl(sessionImages.value[index + 1], signal)
+    const url = await pending
+    if (!signal.aborted && selectedImage.value === image) selectedUrl.value = url
+  } catch {
+    if (signal.aborted || selectedImage.value !== image) return
+    const code = preview ? session.previewError(image.id) : session.storedError(image.id)
+    if (!code) clearLightbox() // Its binding disappeared.
+  }
+}
+
+watch([lightboxOpen, lightboxIndex, selectedImage, pageVisible], () => {
+  void loadSelected(lightboxIndex.value)
+})
 
 provide(imageLightboxKey, {
   get isOpen() {

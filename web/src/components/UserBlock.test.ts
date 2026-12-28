@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
-import { mount } from '@vue/test-utils'
+import { flushPromises, mount } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import { beforeAll, describe, expect, it, vi } from 'vitest'
 import { chatSessionKey } from '../composables/chatSessionContext.ts'
@@ -8,7 +8,8 @@ import { nextTick } from 'vue'
 import { createAppI18n } from '../i18n/index.ts'
 import { preloadMathEngine } from '../markdown/math.ts'
 import type { UserBlock as UserBlockModel } from '../model/blocks.ts'
-import { info } from '../model/testMessages.ts'
+import { chatSessionWith, info, snapshot, userMessage } from '../model/testMessages.ts'
+import { RefError } from '../net/connection.ts'
 import type { RefApi } from '../net/api.ts'
 import { useConnectionStore } from '../stores/connection.ts'
 import { useNoticesStore } from '../stores/notices.ts'
@@ -32,6 +33,16 @@ function makeBlock(overrides: Partial<UserBlockModel> = {}): UserBlockModel {
     copyable: true,
     images: [],
     ...overrides,
+  }
+}
+
+function imageStub() {
+  const url = `${location.origin}/api/image/v1/${'a'.repeat(64)}/${'b'.repeat(64)}`
+  return {
+    imageUrl: vi.fn().mockResolvedValue(url),
+    storedImagesEnabled: true,
+    storedUrl: () => url,
+    storedError: () => undefined,
   }
 }
 
@@ -264,8 +275,58 @@ describe('UserBlock', () => {
     wrapper.unmount()
   })
 
+  it('retries stored image failures explicitly and ignores errors from the old node', async () => {
+    const first = `${location.origin}/api/image/v1/${'a'.repeat(64)}/${'b'.repeat(64)}`
+    const second = `${location.origin}/api/image/v1/${'a'.repeat(64)}/${'c'.repeat(64)}`
+    const link = { mime: 'image/png', size: 120, expiresAt: performance.now() + 30_000 }
+    const getImage = vi
+      .fn()
+      .mockRejectedValueOnce(new RefError('hidden', 'image_bridge_required'))
+      .mockResolvedValueOnce({ ...link, url: first })
+      .mockResolvedValueOnce({ ...link, url: second })
+    const image = { id: 'm1:1:0', name: 'a.png', mime: link.mime, size: link.size }
+    const user = userMessage('m1', 'attached')
+    user.parts.push({ type: 'image', ...image, data: '' })
+    const session = chatSessionWith({ getImage, attach: vi.fn().mockResolvedValue(snapshot([user])) })
+    await session.attach(true)
+    const wrapper = mount(UserBlock, {
+      props: { block: makeBlock({ images: [image] }), fresh: false },
+      attachTo: document.body,
+      global: {
+        plugins: [createPinia(), createAppI18n(['en'])],
+        provide: { [chatSessionKey as symbol]: session },
+      },
+    })
+    try {
+      await flushPromises()
+      const thumb = wrapper.get('button.thumb')
+      expect(thumb.text()).toContain('ref-web')
+      expect(thumb.text()).not.toContain('hidden')
+      expect(thumb.attributes('disabled')).toBeUndefined()
+      await thumb.trigger('click')
+      await flushPromises()
+      const old = thumb.get('img')
+      expect(old.attributes('src')).toBe(first)
+      await old.trigger('error')
+      await flushPromises()
+      expect(thumb.text()).toContain('Retry')
+      expect(thumb.find('img').exists()).toBe(false)
+      expect(getImage).toHaveBeenCalledTimes(2)
+      await thumb.trigger('click')
+      await flushPromises()
+      expect(getImage).toHaveBeenLastCalledWith('ses_1', image.id, true)
+      old.element.dispatchEvent(new Event('error'))
+      await nextTick()
+      expect(thumb.get('img').attributes('src')).toBe(second)
+    } finally {
+      wrapper.unmount()
+      session.dispose()
+    }
+  })
+
   it('keeps ImageThumbs inside folded content for session messages and outside for human messages', async () => {
-    const imageUrl = vi.fn((id: string) => Promise.resolve(`data:image/png;base64,${id}`))
+    const session = imageStub()
+    const { imageUrl } = session
     const sessionMount = (block: UserBlockModel) => {
       const pinia = createPinia()
       setActivePinia(pinia)
@@ -273,7 +334,7 @@ describe('UserBlock', () => {
         props: { block, fresh: false },
         global: {
           plugins: [pinia, createAppI18n(['en'])],
-          provide: { [chatSessionKey as symbol]: { imageUrl } },
+          provide: { [chatSessionKey as symbol]: session },
         },
       })
     }
@@ -291,7 +352,7 @@ describe('UserBlock', () => {
     expect(imageUrl).not.toHaveBeenCalled()
     await peerWrapper.get('button.fold-toggle').trigger('click')
     expect(peerWrapper.find('.session-content .thumbs').exists()).toBe(true)
-    expect(imageUrl).toHaveBeenCalledWith('img_peer')
+    expect(imageUrl).toHaveBeenCalledWith('img_peer', false, expect.any(AbortSignal))
     peerWrapper.unmount()
 
     const humanWrapper = sessionMount(
@@ -303,7 +364,7 @@ describe('UserBlock', () => {
     )
     expect(humanWrapper.find('.thumbs').exists()).toBe(true)
     expect(humanWrapper.find('.bubble .thumbs').exists()).toBe(false)
-    expect(imageUrl).toHaveBeenCalledWith('img_human')
+    expect(imageUrl).toHaveBeenCalledWith('img_human', false, expect.any(AbortSignal))
     humanWrapper.unmount()
   })
 
@@ -507,7 +568,8 @@ describe('UserBlock', () => {
   })
 
   it('renders goal injection hint collapsed by default without polluting user message text', async () => {
-    const imageUrl = vi.fn((id: string) => Promise.resolve(`data:image/png;base64,${id}`))
+    const session = imageStub()
+    const { imageUrl } = session
     const pinia = createPinia()
     setActivePinia(pinia)
     const goalText = [
@@ -539,7 +601,7 @@ describe('UserBlock', () => {
       },
       global: {
         plugins: [pinia, createAppI18n(['en'])],
-        provide: { [chatSessionKey as symbol]: { imageUrl } },
+        provide: { [chatSessionKey as symbol]: session },
       },
     })
 
@@ -588,7 +650,7 @@ describe('UserBlock', () => {
     expect(emptyFile?.find('.rich-content').exists()).toBe(false)
 
     expect(wrapper.find('.goal-content .thumbs').exists()).toBe(true)
-    expect(imageUrl).toHaveBeenCalledWith('m1:g:0')
+    expect(imageUrl).toHaveBeenCalledWith('m1:g:0', false, expect.any(AbortSignal))
 
     // Clicking a foldable file header lazily mounts its body; re-collapsing keeps it mounted for animation.
     await specToggle?.trigger('click')
@@ -656,7 +718,8 @@ describe('UserBlock', () => {
   })
 
   it('shows goal chip outside spawn message without header icon or embedded card', async () => {
-    const imageUrl = vi.fn((id: string) => Promise.resolve(`data:image/png;base64,${id}`))
+    const session = imageStub()
+    const { imageUrl } = session
     const pinia = createPinia()
     setActivePinia(pinia)
     const wrapper = mount(UserBlock, {
@@ -685,7 +748,7 @@ describe('UserBlock', () => {
       },
       global: {
         plugins: [pinia, createAppI18n(['en'])],
-        provide: { [chatSessionKey as symbol]: { imageUrl } },
+        provide: { [chatSessionKey as symbol]: session },
       },
     })
 
@@ -715,7 +778,7 @@ describe('UserBlock', () => {
     expect(fileToggle.attributes('aria-expanded')).toBe('true')
     expect(card.get('.goal-file .rich-content li').text()).toBe('Single card')
     expect(card.find('.thumbs').exists()).toBe(true)
-    expect(imageUrl).toHaveBeenCalledWith('s1:g:0')
+    expect(imageUrl).toHaveBeenCalledWith('s1:g:0', false, expect.any(AbortSignal))
 
     // The chip stays below the bubble when the message unfolds, as for a human message.
     const bubbleEl = wrapper.get('.bubble').element

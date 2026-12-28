@@ -10,6 +10,7 @@
       "copied": "Copied",
       "preview_permission": "Permission required or unsafe destination",
       "preview_redirect": "Redirect blocked",
+      "image_bridge_required": "Connect through an updated ref-web to view chat images",
       "preview_unavailable": "Image unavailable",
       "preview_timeout": "Image timed out",
       "preview_busy": "Image service busy",

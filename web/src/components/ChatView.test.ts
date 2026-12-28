@@ -42,6 +42,15 @@ class MockResizeObserver {
 
 const PAGE_PADDING = 24
 
+function imageLink(object: string, size = 3) {
+  return {
+    url: `${location.origin}/api/image/v1/${'a'.repeat(64)}/${object.repeat(64)}`,
+    mime: 'image/png',
+    size,
+    expiresAt: performance.now() + 30_000,
+  }
+}
+
 function makeBlock(key: string, messageId = `m-${key}`): Block {
   return {
     kind: 'markdown',
@@ -171,6 +180,128 @@ describe('ChatView scroll geometry', () => {
     globalThis.ResizeObserver = originalResizeObserver
   })
 
+  it('checks the goal lease on open and shares retry and revocation with its thumbnail', async () => {
+    vi.useRealTimers()
+    const user = userMessage('u', 'attached')
+    const id = 'u:g:0'
+    user.goal_context = {
+      text: '<session_goal>shared</session_goal>',
+      images: [{ id, mime: 'image/png', data: '', size: 3 }],
+    }
+    const first = imageLink('1')
+    let resolve!: (link: typeof first) => void
+    const pending = new Promise<typeof first>((done) => {
+      resolve = done
+    })
+    const getImage = vi.fn().mockResolvedValueOnce(first).mockReturnValueOnce(pending)
+    const session = chatSessionWith({ getImage, attach: vi.fn().mockResolvedValue(snapshot([user])) })
+    await session.attach(true)
+    const wrapper = mount(ChatView, {
+      props: { session },
+      attachTo: document.body,
+      global: {
+        plugins: [createPinia(), createAppI18n(['en'])],
+        provide: { [chatSessionKey as symbol]: session },
+        stubs: { MetaRow: true },
+      },
+    })
+    const current = () => document.querySelector('.scrim img')?.getAttribute('src')
+    try {
+      await wrapper.get('button.goal-toggle').trigger('click')
+      await flushPromises()
+      const thumb = wrapper.get('.goal-content button.thumb')
+      expect(thumb.get('img').attributes('src')).toBe(first.url)
+      vi.spyOn(performance, 'now').mockReturnValue(first.expiresAt + 1)
+      await thumb.trigger('click')
+      await flushPromises()
+      expect(document.querySelector('.scrim')).not.toBeNull()
+      expect(current()).toBeUndefined()
+      expect(getImage).toHaveBeenCalledTimes(2)
+      const next = imageLink('2')
+      resolve(next)
+      await flushPromises()
+      expect(current()).toBe(next.url)
+      const old = document.querySelector('.scrim img')!
+      old.dispatchEvent(new Event('error'))
+      await flushPromises()
+      expect(thumb.text()).toContain('Image unavailable')
+      expect(getImage).toHaveBeenCalledTimes(2)
+      const retry = imageLink('3')
+      getImage.mockResolvedValueOnce(retry)
+      document.querySelector<HTMLButtonElement>('.scrim .preview-error button')!.click()
+      await flushPromises()
+      expect(getImage).toHaveBeenLastCalledWith('ses_1', id, true)
+      old.dispatchEvent(new Event('error'))
+      await nextTick()
+      expect(current()).toBe(retry.url)
+      expect(thumb.get('img').attributes('src')).toBe(retry.url)
+      session.suspendImagePreviews()
+      session.invalidateStoredImages()
+      await flushPromises()
+      expect(document.querySelector('.scrim')).toBeNull()
+      expect(thumb.find('img').exists()).toBe(false)
+      expect(getImage).toHaveBeenCalledTimes(3)
+    } finally {
+      wrapper.unmount()
+      session.dispose()
+    }
+  })
+
+  it('discards a pending attachment across disconnect, reattach and configuration changes', async () => {
+    vi.useRealTimers()
+    const user = userMessage('u', 'attached')
+    user.parts.push({ type: 'image', name: null, mime: 'image/png', id: 'u:1:0', data: '', size: 3 })
+    const first = imageLink('1')
+    const second = imageLink('2')
+    const last = imageLink('3')
+    let resolve!: (link: typeof first) => void
+    const pending = new Promise<typeof first>((done) => {
+      resolve = done
+    })
+    const getImage = vi
+      .fn()
+      .mockReturnValueOnce(pending)
+      .mockResolvedValueOnce(second)
+      .mockResolvedValue(last)
+    const session = chatSessionWith({ getImage, attach: vi.fn().mockResolvedValue(snapshot([user])) })
+    await session.attach(true)
+    const wrapper = mount(ChatView, {
+      props: { session },
+      attachTo: document.body,
+      global: {
+        plugins: [createPinia(), createAppI18n(['en'])],
+        provide: { [chatSessionKey as symbol]: session },
+        stubs: { MetaRow: true },
+      },
+    })
+    const current = () => wrapper.get('button.thumb img').attributes('src')
+    try {
+      await flushPromises()
+      expect(getImage).toHaveBeenCalledOnce()
+      session.suspendImagePreviews()
+      session.invalidateStoredImages()
+      await flushPromises()
+      expect(getImage).toHaveBeenCalledOnce()
+      await session.attach(true)
+      await flushPromises()
+      expect(current()).toBe(second.url)
+      resolve(first)
+      await flushPromises()
+      expect(current()).toBe(second.url)
+      await wrapper.get('button.thumb').trigger('click')
+      await flushPromises()
+      expect(document.querySelector('.scrim img')?.getAttribute('src')).toBe(second.url)
+      session.invalidateImagePreviews()
+      session.invalidateStoredImages()
+      await flushPromises()
+      expect(document.querySelector('.scrim')).toBeNull()
+      expect(current()).toBe(last.url)
+    } finally {
+      wrapper.unmount()
+      session.dispose()
+    }
+  })
+
   it('keeps an open attachment across preview resets and navigates to prose on demand', async () => {
     vi.useRealTimers()
     vi.stubGlobal('IntersectionObserver', MockResizeObserver)
@@ -178,8 +309,7 @@ describe('ChatView scroll geometry', () => {
     user.parts.push({ type: 'image', name: null, mime: 'image/png', id: 'file', data: '', size: 3 })
     const prose = assistantMessage('m', [textPart('![one](a) ![two](b)')], { time_end: 1 })
     const attach = vi.fn().mockResolvedValue(snapshot([user, prose]))
-    const getImage = vi.fn().mockResolvedValue({ mime: 'image/gif', data: 'R0lGODlh' })
-    getImage.mockResolvedValueOnce({ mime: 'image/png', data: 'AAAA' })
+    const getImage = vi.fn().mockResolvedValue(imageLink('b')).mockResolvedValueOnce(imageLink('a'))
     const session = chatSessionWith({ getImage, attach })
     await session.attach(true)
     const wrapper = mount(ChatView, {
@@ -200,17 +330,17 @@ describe('ChatView scroll geometry', () => {
       await flushPromises()
       await wrapper.get('button.thumb').trigger('click')
       await flushPromises()
-      expect(current()).toBe('data:image/png;base64,AAAA')
+      expect(current()).toBe(imageLink('a').url)
       expect(getImage).toHaveBeenCalledOnce()
       await step('ArrowRight')
-      expect(current()).toBe('data:image/gif;base64,R0lGODlh')
+      expect(current()).toBe(imageLink('b').url)
       expect(getImage).toHaveBeenCalledTimes(2)
       await step('ArrowLeft')
       const scrim = document.querySelector('.scrim')
       session.invalidateImagePreviews()
       await flushPromises()
       expect(document.querySelector('.scrim')).toBe(scrim)
-      expect(current()).toBe('data:image/png;base64,AAAA')
+      expect(current()).toBe(imageLink('a').url)
       expect(getImage).toHaveBeenCalledTimes(2)
       await step('ArrowRight')
       expect(getImage).toHaveBeenCalledTimes(3)
@@ -236,14 +366,10 @@ describe('ChatView scroll geometry', () => {
     vi.stubGlobal('IntersectionObserver', Observer)
     const prose = assistantMessage('m', [textPart('![a](a) ![b](b) ![c](c)')], { time_end: 1 })
     const attach = vi.fn().mockResolvedValue(snapshot([prose]))
-    const data = 'A'.repeat(23 * 1024 * 1024)
-    const getImage = vi.fn().mockResolvedValue({ mime: 'image/jpeg', data })
+    const large = imageLink('b', 18 * 1024 * 1024)
+    const getImage = vi.fn().mockResolvedValue(large)
     const session = chatSessionWith({ getImage, attach })
     await session.attach(true)
-    // Keep the full cache pressure but don't pass 23 MiB attributes through the DOM emulator.
-    const read = session.previewUrl.bind(session)
-    const small = 'data:image/jpeg;base64,AAAA'
-    vi.spyOn(session, 'previewUrl').mockImplementation((id) => (read(id) ? small : undefined))
     const wrapper = mount(ChatView, {
       props: { session },
       attachTo: document.body,
@@ -271,7 +397,7 @@ describe('ChatView scroll geometry', () => {
       await flushPromises()
       document.querySelector<HTMLButtonElement>('.scrim .preview-error button')!.click()
       await flushPromises()
-      expect(document.querySelector('.scrim img')?.getAttribute('src')).toBe(small)
+      expect(document.querySelector('.scrim img')?.getAttribute('src')).toBe(large.url)
       expect(getImage).toHaveBeenCalledTimes(4)
       expect(opener.querySelector('img')).toBeNull()
       expect(opener.isConnected).toBe(true)
@@ -311,7 +437,7 @@ describe('ChatView scroll geometry', () => {
     vi.stubGlobal('IntersectionObserver', Observer)
     const text = '[![one](a)](https://page.example/) ![two](a) ![three](b)'
     const message = assistantMessage('m', [textPart(text)], { time_end: 1 })
-    const getImage = vi.fn().mockResolvedValue({ mime: 'image/gif', data: 'R0lGODlh' })
+    const getImage = vi.fn().mockResolvedValue(imageLink('b'))
     const session = chatSessionWith({ getImage, attach: vi.fn().mockResolvedValue(snapshot([message])) })
     await session.attach(true)
     const wrapper = mount(ChatView, {
@@ -358,25 +484,36 @@ describe('ChatView scroll geometry', () => {
     retry.click()
     await flushPromises()
     expect(getImage).toHaveBeenCalledTimes(3)
-    expect(document.querySelector('.scrim img')?.getAttribute('src')).toBe('data:image/gif;base64,R0lGODlh')
+    expect(document.querySelector('.scrim img')?.getAttribute('src')).toBe(imageLink('b').url)
     document.querySelector('.scrim img')!.dispatchEvent(new Event('error'))
     await nextTick()
     expect(document.querySelector('.scrim .preview-error')).not.toBeNull()
     window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))
-    await nextTick()
+    await flushPromises()
     expect(document.activeElement).toBe(thumb)
     thumb.querySelector('img')!.dispatchEvent(new Event('error'))
     await nextTick()
     placeholders[1]!.querySelector<HTMLButtonElement>('.retry')!.click()
     await flushPromises()
     expect(getImage).toHaveBeenCalledTimes(4)
+    observers.get(placeholders[1]!)!(false)
+    await nextTick()
+    vi.spyOn(performance, 'now').mockReturnValue(performance.now() + 31_000)
+    const fresh = imageLink('c')
+    getImage.mockResolvedValue(fresh)
+    observers.get(placeholders[1]!)!(true)
+    await nextTick()
+    expect(thumb.querySelector('img')).toBeNull()
+    await flushPromises()
+    expect(thumb.querySelector('img')?.src).toBe(fresh.url)
+    expect(getImage).toHaveBeenCalledTimes(5)
     paneVisible.value = false
     await flushPromises()
     expect(observers.size).toBe(0)
     session.invalidateImagePreviews()
     await flushPromises()
     expect(wrapper.element.querySelector('.inline-preview img')).toBeNull()
-    expect(getImage).toHaveBeenCalledTimes(4)
+    expect(getImage).toHaveBeenCalledTimes(5)
     paneVisible.value = true
     await flushPromises()
     expect(observers.size).toBe(3)
@@ -384,7 +521,7 @@ describe('ChatView scroll geometry', () => {
     await vi.waitFor(() => expect(observers.size).toBe(1))
     for (const enter of observers.values()) enter(true)
     await flushPromises()
-    expect(getImage).toHaveBeenCalledTimes(5)
+    expect(getImage).toHaveBeenCalledTimes(6)
     wrapper.unmount()
     session.dispose()
   })

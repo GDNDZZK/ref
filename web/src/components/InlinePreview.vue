@@ -22,7 +22,8 @@ const source = computed(() => {
   if (/^https?:\/\//i.test(props.anchor.src)) return safeLink(props.anchor.src)
   return undefined
 })
-const url = computed(() => session.previewUrl(props.image.id!))
+const ready = ref(false)
+const url = computed(() => (ready.value ? session.previewUrl(props.image.id!) : undefined))
 const failure = ref('')
 const error = computed(() => session.previewError(props.image.id!) ?? failure.value)
 const visible = ref(false)
@@ -36,22 +37,31 @@ async function loadPreview(retry = false): Promise<void> {
   request?.abort()
   request = new AbortController()
   const { signal } = request
+  ready.value = false
   failure.value = ''
   try {
     await session.markdownImageUrl(messageId, partIndex, src, retry, signal)
   } catch {
-    if (!signal.aborted && !session.previewError(props.image.id!)) failure.value = 'preview_unavailable'
+    if (!signal.aborted && !session.previewError(props.image.id!)) {
+      failure.value = 'preview_unavailable'
+      return
+    }
   }
+  if (!signal.aborted && session.previewGeneration === generation) ready.value = true
 }
 
 function activate(): void {
+  // The lightbox opens on a placeholder and checks the lease again before rendering.
+  if (!exposed.value || !paneVisible.value || document.hidden) return
   if (url.value) lightbox?.open(props.image)
   else if (error.value) void loadPreview(true)
 }
 
 function decodeFailed(event: Event): void {
   const image = event.target as HTMLImageElement
-  if (image.isConnected) session.previewDecodeFailed(props.image.id!, image.src, generation)
+  if (image.isConnected && image.src === url.value) {
+    session.previewDecodeFailed(props.image.id!, image.src, generation)
+  }
 }
 
 const observer = new IntersectionObserver((entries) => {
@@ -66,10 +76,17 @@ function observe(): void {
 }
 
 watch(paneVisible, observe)
-watch([exposed, () => props.image.id], () => {
-  request?.abort()
-  if (exposed.value) void loadPreview()
-})
+watch(
+  [exposed, () => props.image],
+  ([shown, image], [wasShown, previous]) => {
+    // A replacement may keep the ID but invalidate its binding. Ignore cosmetic rerenders.
+    if (shown && wasShown && image.id === previous.id && (url.value || error.value)) return
+    request?.abort()
+    ready.value = false
+    failure.value = ''
+    if (shown) void loadPreview()
+  },
+)
 
 onMounted(() => {
   observe()
@@ -94,7 +111,7 @@ onBeforeUnmount(() => {
       @click="activate"
     >
       <template v-if="url">
-        <img :src="url" :alt="alt" @error="decodeFailed" />
+        <img :key="url" :src="url" :alt="alt" @error="decodeFailed" />
         <span class="selection" aria-hidden="true">{{ alt }}</span>
       </template>
       <span v-else role="status">

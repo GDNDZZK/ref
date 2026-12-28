@@ -10,6 +10,7 @@
       "copied": "已复制",
       "preview_permission": "需要授权或目标不安全",
       "preview_redirect": "重定向受限",
+      "image_bridge_required": "需要通过新版 ref-web 连接才能查看聊天图片",
       "preview_unavailable": "图片不可用",
       "preview_timeout": "图片加载超时",
       "preview_busy": "图片服务繁忙",
