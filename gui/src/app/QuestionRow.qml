@@ -146,6 +146,11 @@ Item {
 		}
 	}
 
+	function focusEditingAnswer(): void {
+		if (typing && enabled && visible && !readOnly && !busy)
+			input.forceActiveFocus()
+	}
+
 	// The field starts with what was typed before, selected.
 	onTypingChanged: {
 		if (!typing)

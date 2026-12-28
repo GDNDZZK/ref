@@ -1159,6 +1159,7 @@ private slots:
 	void markdownPreviewRetryScrolledAway_data();
 	void markdownPreviewRetryScrolledAway();
 	void markdownPreviewLightboxGuards();
+	void markdownPreviewRestoresAnswerEditor();
 	void sidebarHistoryFilterMenuAndCustomHeightCollapseWork();
 	void splitViewSidebarToggleBlursFadesAndFreezesLayoutWidth();
 	void backendDialogSwitchAndStatusPillActionWorkWithoutWarnings();
@@ -5207,6 +5208,82 @@ void TestMainWindow::markdownPreviewLightboxGuards()
 	f.fake.send({{u"kind"_s, u"event"_s}, {u"session_id"_s, sid}, {u"event"_s, event}});
 	QTRY_VERIFY(!pane->property("lightboxShowing").toBool());
 	QVERIFY(f.stub.questionReplies().isEmpty());
+}
+
+void TestMainWindow::markdownPreviewRestoresAnswerEditor()
+{
+	MainFixture f;
+	const auto sid = u"ses_b"_s;
+	const QJsonObject part{{u"type"_s, u"text"_s}, {u"text"_s, u"![picture](abc)"_s}, {u"time"_s, 2}};
+	f.stub.setMessages(sid, {QJsonObject{{u"id"_s, u"reply"_s}, {u"role"_s, u"assistant"_s}, {u"time"_s, 2},
+	                                     {u"time_end"_s, 3}, {u"parts"_s, QJsonArray{part}}}});
+	QImage image(120, 80, QImage::Format_RGB32);
+	image.fill(Qt::blue);
+	QBuffer buffer;
+	QVERIFY(buffer.open(QIODevice::WriteOnly));
+	QVERIFY(image.save(&buffer, "PNG"));
+	f.stub.imageData = QString::fromLatin1(buffer.data().toBase64());
+	f.workspace->openSession(sid);
+	QTRY_COMPARE(f.workspace->currentId(), sid);
+	QQmlEngine engine;
+	engine.addImageProvider(u"icons"_s, new refgui::icons::IconProvider);
+	engine.addImageProvider(u"chatimage"_s, new ChatImageProvider([ws = QPointer<Workspace>(f.workspace.get())](const QString& id) {
+		return ws ? ws->session(id) : nullptr;
+	}));
+	QQmlComponent component(&engine, QUrl(u"qrc:/qt/qml/RefGui/Main.qml"_s));
+	QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+	std::unique_ptr<QObject> root(component.create());
+	auto* window = qobject_cast<QQuickWindow*>(root.get());
+	QVERIFY(window);
+	window->resize(1100, 800);
+	QVERIFY(QTest::qWaitForWindowExposed(window));
+	window->requestActivate();
+	QTRY_VERIFY(window->isActive());
+	auto* pane = findByTypePrefix(window->contentItem(), "SessionPane");
+	QVERIFY(pane);
+	const QJsonObject option{{u"label"_s, u"Alpha"_s}, {u"description"_s, u"First"_s}, {u"default"_s, true}};
+	const QJsonObject question{{u"header"_s, u"Test"_s}, {u"question"_s, u"Choose?"_s}, {u"options"_s, QJsonArray{option}},
+	                           {u"multiple"_s, false}, {u"custom"_s, true}};
+	f.stub.pushQuestion(sid, {{u"session_id"_s, sid}, {u"message_id"_s, u"msg_q"_s}, {u"call_id"_s, u"custom"_s},
+	                          {u"questions"_s, QJsonArray{question}}, {u"time"_s, 1}});
+	auto* prompt = f.workspace->current()->question();
+	QTRY_VERIFY(prompt->isActive());
+	const auto customRow = [pane] {
+		return findItem(pane, [](QQuickItem* item) {
+			return QByteArray(item->metaObject()->className()).startsWith("QuestionRow") && item->property("custom").toBool();
+		});
+	};
+	QTRY_VERIFY(customRow() && customRow()->isVisible() && customRow()->height() > 0);
+	const QPoint point = customRow()->mapToScene(customRow()->boundingRect().center()).toPoint();
+	QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, point);
+	QTRY_VERIFY(prompt->isEditing());
+	QPointer<QQuickItem> editor = findByTypePrefix(customRow(), "QQuickTextInput");
+	QTRY_VERIFY(editor && editor->hasActiveFocus());
+	typeAsciiText(window, u"draft"_s);
+	QCOMPARE(editor->property("text").toString(), u"draft"_s);
+	QQuickItem* prose = nullptr;
+	QTRY_VERIFY([&] {
+		prose = findItem(pane, [](QQuickItem* item) { return item->property("markdownSource").toString() == u"![picture](abc)"; });
+		auto* doc = prose ? prose->findChild<MarkdownDocument*>() : nullptr;
+		return doc && !doc->previewsPending() && doc->imageActions().size() == 2;
+	}());
+	QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, prose->mapToScene(QPointF(20, 25)).toPoint());
+	QTRY_VERIFY(pane->property("lightboxShowing").toBool());
+	auto* box = findByTypePrefix(pane, "Lightbox");
+	QTRY_VERIFY(box && box->hasActiveFocus());
+	QVERIFY(customRow() && !customRow()->isEnabled());
+	// Accessible.onPressAction emits activated() without going through the tap handler.
+	QVERIFY(QMetaObject::invokeMethod(customRow(), "activated"));
+	QVERIFY(prompt->isEditing() && box->hasActiveFocus());
+	QTest::keyClick(window, Qt::Key_Return);
+	QTest::keyClick(window, Qt::Key_Escape);
+	QTRY_VERIFY(editor && editor->hasActiveFocus());
+	QVERIFY(f.stub.questionReplies().isEmpty());
+	typeAsciiText(window, u"more"_s);
+	QCOMPARE(editor->property("text").toString(), u"draftmore"_s);
+	QTest::keyClick(window, Qt::Key_Return);
+	QTRY_COMPARE(f.stub.questionReplies().size(), 1);
+	QCOMPARE(f.stub.questionReplies().first().value(u"answers"_s).toArray(), (QJsonArray{QJsonValue(QJsonArray{u"draftmore"_s})}));
 }
 
 void TestMainWindow::markdownPreviewOpensLightbox()

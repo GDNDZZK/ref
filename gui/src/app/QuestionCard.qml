@@ -44,6 +44,14 @@ Rectangle {
 	readonly property real minimumHeight: prompt.active ? Math.min(naturalHeight, fixedHeight + Theme.fieldHeight) : 0
 	readonly property bool editing: prompt.editing
 
+	function focusEditingAnswer(): void {
+		if (!editing || !prompt.active)
+			return
+		const customRow = options.itemAt(options.count - 1) as QuestionRow
+		if (customRow)
+			customRow.focusEditingAnswer()
+	}
+
 	readonly property string promptKey: prompt.callId + ":" + prompt.page
 	visible: prompt.active
 	height: prompt.active ? Math.min(naturalHeight, maxHeight) : 0
@@ -221,7 +229,7 @@ Rectangle {
 						busy: card.prompt.busy
 						readOnly: card.readOnly
 
-						onActivated: card.prompt.activateRow(index)
+						onActivated: if (card.enabled) card.prompt.activateRow(index)
 						onHovered: scenePos => {
 							if (hoverGuard.movedTo(scenePos))
 								card.prompt.setHighlight(index)

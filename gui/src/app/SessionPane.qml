@@ -193,7 +193,7 @@ Item {
 			return
 		const items = (list && list.length > 0) ? list : [image]
 		const focused = pane.Window.window ? pane.Window.window.activeFocusItem : null
-		lightboxLoader.trigger = focused && (session.question.editing || focused.objectName === "previewAction") ? focused : null
+		lightboxLoader.trigger = focused && focused.objectName === "previewAction" ? focused : null
 		lightboxLoader.pendingSessionId = pane.session.sessionId
 		lightboxLoader.pendingImage = image
 		lightboxLoader.pendingImages = items
@@ -560,6 +560,7 @@ Item {
 
 		QuestionCard {
 			id: questionCard
+			enabled: !pane.lightboxShowing
 			anchors { horizontalCenter: parent.horizontalCenter; bottom: statusLine.top }
 			width: chat.columnWidth
 			prompt: pane.session.question
@@ -665,7 +666,9 @@ Item {
 			function onClosed() {
 				const trigger = lightboxLoader.trigger
 				const answering = pane.keysEnabled && pane.session && pane.session.answerKeysActive
-				if (answering && !pane.session.question.editing)
+				if (pane.keysEnabled && pane.session && pane.session.question.editing)
+					questionCard.focusEditingAnswer()
+				else if (answering)
 					permissionKeys.forceActiveFocus()
 				else if (trigger && trigger.visible && trigger.enabled && trigger.Window.window)
 					trigger.forceActiveFocus(Qt.TabFocusReason)
