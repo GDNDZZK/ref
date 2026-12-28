@@ -44,18 +44,17 @@ describe('image GET', () => {
     expect(a).toEqual({ url: base + image.object, mime: image.mime, size: 1024, expiresAt: 29_000 })
     expect(b.url).toBe(base + other.object)
     expect(fetch).toHaveBeenCalledOnce()
-    expect(fetch).toHaveBeenCalledWith(
-      `${base}bind`,
-      expect.objectContaining({
-        method: 'POST',
-        mode: 'same-origin',
-        credentials: 'same-origin',
-        redirect: 'error',
-        cache: 'no-store',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ bind: image.bind }),
-      }),
-    )
+    const binding = expect.objectContaining({
+      method: 'POST',
+      mode: 'same-origin',
+      referrerPolicy: 'origin',
+      credentials: 'same-origin',
+      redirect: 'error',
+      cache: 'no-store',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ bind: image.bind }),
+    })
+    expect(fetch).toHaveBeenLastCalledWith(`${base}bind`, binding)
     expect(connection.request).toHaveBeenNthCalledWith(1, { op: 'get_image', session_id: 's', image_id: 'a' })
     now.mockReturnValue(79_999)
     await api.getImage('s', 'a')
@@ -63,6 +62,7 @@ describe('image GET', () => {
     now.mockReturnValue(80_001)
     await api.getImage('s', 'a')
     expect(fetch).toHaveBeenCalledTimes(2)
+    expect(fetch).toHaveBeenLastCalledWith(`${base}bind`, binding)
     await api.getImage('s', 'a', true)
     expect(connection.request).toHaveBeenLastCalledWith({
       op: 'get_image',
@@ -71,9 +71,11 @@ describe('image GET', () => {
       web_retry: true,
     })
     expect(fetch).toHaveBeenCalledTimes(3)
+    expect(fetch).toHaveBeenLastCalledWith(`${base}bind`, binding)
     connection.transportInfo = info()
     await api.getImage('s', 'a')
     expect(fetch).toHaveBeenCalledTimes(4)
+    expect(fetch).toHaveBeenLastCalledWith(`${base}bind`, binding)
   })
 
   it('does not send a get_image through a direct, legacy or closed transport', async () => {

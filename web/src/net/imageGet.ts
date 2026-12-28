@@ -41,6 +41,8 @@ async function postBinding(scope: string, code: string): Promise<void> {
     const response = await fetch(`${base(scope)}bind`, {
       method: 'POST',
       mode: 'same-origin',
+      // The page's no-referrer policy would send Origin: null for this same-origin POST.
+      referrerPolicy: 'origin',
       credentials: 'same-origin',
       redirect: 'error',
       cache: 'no-store',

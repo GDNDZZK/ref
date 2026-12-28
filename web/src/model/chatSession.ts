@@ -19,6 +19,7 @@ import type {
   Message,
   MessageLayoutMeta,
   NamedImage,
+  Part,
   PermissionRequest,
   QuestionRequest,
   SessionEvent,
@@ -72,6 +73,7 @@ export interface SessionJumpTarget {
 const MAX_RESOLVE_REQUESTS = 8
 const PEER_MSG_TOOLS = ['send_message', 'resume_session']
 const SPAWN_CHILD_TOOLS = ['create_session']
+const MARKDOWN_IMAGE_ID = /^(.*):m(\d+):[0-9a-f]{64}$/s
 
 function matchesToolTarget(
   message: Message,
@@ -141,6 +143,9 @@ export class ChatSession {
   private readonly flushing = ref(false) // something waits for the next frame
   private readonly images = new ImagePreviews('stored')
   private readonly messageImages = new Map<string, Set<string>>() // message id -> image ids
+  private readonly imageRevisions = shallowReactive(new Map<string, number>())
+  private readonly removedBeforeFlush = new Set<string>()
+  private imageSerial = 0
   private readonly gallery = shallowReactive(new Map<string, readonly ImageRef[]>())
   private readonly previews = new ImagePreviews()
   private readonly forms = new Map<string, QuestionForm>() // call id -> what the user chose so far
@@ -159,6 +164,7 @@ export class ChatSession {
         if (this.transcript.flush(now)) {
           this.state.blocks = this.transcript.blocks
         }
+        this.removedBeforeFlush.clear()
         this.flushing.value = this.transcript.needsFlush
       })
     })
@@ -206,6 +212,10 @@ export class ChatSession {
 
   get imageGeneration(): number {
     return this.state.imageGeneration
+  }
+
+  imageRevision(imageId: string): number {
+    return this.imageRevisions.get(imageId) ?? 0
   }
 
   get storedImagesEnabled(): boolean {
@@ -454,10 +464,7 @@ export class ChatSession {
     ) {
       this.clearCompactionStream()
     }
-    if (event.type === 'message') {
-      this.dropEvictedImages([event.message.id])
-      this.recordMessageImages([event.message])
-    } else if (event.type === 'reset') {
+    if (event.type === 'reset') {
       this.invalidateImagePreviews()
       this.invalidateStoredImages()
       this.cancelWindowLoads()
@@ -466,25 +473,26 @@ export class ChatSession {
       this.recordMessageImages(event.messages)
       this.recordMessageImages(this.transcript.queued)
       this.clearCompactionStream()
-    } else if (event.type === 'part') {
-      this.dropPreviewMessage(event.message_id, event.index)
-      this.dropStoredPart(event.message_id, event.index)
-      this.recordPartImages(event.message_id, event.part)
     } else if (event.type === 'queue') {
-      // The server promotes queued prompts with `message` before publishing the empty queue.
-      // Revoke the old grants in either case but keep the index for promoted messages.
+      // Promotion sends `message` first. The next queue still revokes that message's
+      // grants, but the transcript now owns its index, even at sequence zero.
+      const next = new Map(event.messages.map((message) => [message.id, message]))
       for (const { id } of this.transcript.queued) {
-        const ids = this.messageImages.get(id)
-        if (!ids) continue
-        for (const imageId of ids) this.images.drop(imageId)
-        if (this.seqOf(id) === undefined) this.messageImages.delete(id)
+        if (this.seqOf(id) !== undefined) {
+          for (const imageId of this.messageImages.get(id) ?? []) this.invalidateImageId(imageId)
+        } else {
+          this.replaceStoredImages(id, next.get(id))
+        }
+        next.delete(id)
       }
-      this.recordMessageImages(event.messages)
+      this.recordMessageImages([...next.values()])
     } else if (event.type === 'removed') {
       this.cancelWindowLoads()
       this.dropEvictedImages([event.message_id])
     }
-    this.transcript.apply(event, performance.now())
+    const now = performance.now()
+    if (event.type === 'message' || event.type === 'part') this.applyReplacement(event, now)
+    else this.transcript.apply(event, now)
     if (event.type === 'delta' && event.delta.type === 'text') {
       this.dropChangedPreviews(event.message_id, event.index)
     }
@@ -712,8 +720,15 @@ export class ChatSession {
   }
 
   setPreviewImages(blockKey: string, entries: readonly ImageRef[]): void {
-    if (entries.length) this.gallery.set(blockKey, entries)
-    else this.gallery.delete(blockKey)
+    if (!entries.length) {
+      this.gallery.delete(blockKey)
+      return
+    }
+    // Offscreen positions also need a revision if their binding is replaced before first load.
+    for (const { id, preview } of entries) {
+      if (id && preview) this.recordImage(preview.messageId, id)
+    }
+    this.gallery.set(blockKey, entries)
   }
 
   previewImages(blockKey: string): readonly ImageRef[] {
@@ -757,7 +772,11 @@ export class ChatSession {
     this.gallery.clear()
     this.previews.clear()
     for (const [mid, ids] of this.messageImages) {
-      for (const id of ids) if (id.startsWith(`${mid}:m`)) ids.delete(id)
+      for (const id of ids) {
+        if (!id.startsWith(`${mid}:m`)) continue
+        this.imageRevisions.delete(id)
+        ids.delete(id)
+      }
       if (!ids.size) this.messageImages.delete(mid)
     }
   }
@@ -765,6 +784,10 @@ export class ChatSession {
   invalidateStoredImages(): void {
     this.state.imageGeneration++
     this.images.clear()
+    this.removedBeforeFlush.clear()
+    for (const id of this.imageRevisions.keys()) {
+      if (!MARKDOWN_IMAGE_ID.test(id)) this.imageRevisions.delete(id)
+    }
   }
 
   storedUrl(id: string): string | undefined {
@@ -781,7 +804,7 @@ export class ChatSession {
 
   // New viewers always go through load, even if a mounted node still has a URL.
   imageUrl(imageId: string, retry = false, signal?: AbortSignal): Promise<string> {
-    const match = /^(.*):m(\d+):[0-9a-f]{64}$/s.exec(imageId)
+    const match = MARKDOWN_IMAGE_ID.exec(imageId)
     if (match) {
       const mid = match[1]!
       const known = this.messageImages.get(mid)?.has(imageId)
@@ -880,7 +903,7 @@ export class ChatSession {
     }
   }
 
-  private recordPartImages(messageId: string, part: Message['parts'][number]): void {
+  private recordPartImages(messageId: string, part: Part): void {
     if (part.type === 'image' && part.id) this.recordImage(messageId, part.id)
     if (part.type === 'tool') {
       for (const image of part.images ?? []) {
@@ -896,17 +919,66 @@ export class ChatSession {
       this.messageImages.set(messageId, set)
     }
     set.add(id)
+    if (this.removedBeforeFlush.delete(id)) this.invalidateImageId(id)
   }
 
-  private dropStoredPart(messageId: string, index: number): void {
-    const ids = this.messageImages.get(messageId)
-    if (!ids) return
-    const prefix = `${messageId}:${index}:`
-    for (const id of ids) {
-      if (!id.startsWith(prefix)) continue
-      this.images.drop(id)
-      ids.delete(id)
+  // Only a binding replacement (not cache eviction, expiry or retry) wakes existing viewers.
+  private invalidateImageId(imageId: string): void {
+    const cache = MARKDOWN_IMAGE_ID.test(imageId) ? this.previews : this.images
+    cache.drop(imageId)
+    this.imageRevisions.set(imageId, ++this.imageSerial)
+  }
+
+  private applyReplacement(event: Extract<SessionEvent, { type: 'message' | 'part' }>, now: number): void {
+    const mid = event.type === 'message' ? event.message.id : event.message_id
+    const index = event.type === 'part' ? event.index : undefined
+    // Transcript mutates parts in place. Only text that survives at the same index
+    // and is previewable on both sides can keep its gallery positions.
+    const previous = new Map<number, string>()
+    if (this.messageImages.has(mid)) {
+      const remember = (part: Part, i: number) => {
+        if (part.type !== 'text') return
+        const text = this.transcript.previewText(mid, i)
+        if (text !== undefined) previous.set(i, text)
+      }
+      if (event.type === 'part') remember(event.part, event.index)
+      else event.message.parts.forEach(remember)
     }
+    this.transcript.apply(event, now)
+    this.dropPreviewMessage(mid, index, previous)
+    const replacement = event.type === 'message' ? event.message : event.part
+    this.replaceStoredImages(mid, this.seqOf(mid) !== undefined ? replacement : undefined, index)
+  }
+
+  private replaceStoredImages(messageId: string, replacement?: Message | Part, index?: number): void {
+    const ids = this.messageImages.get(messageId)
+    const previous: string[] = []
+    if (ids) {
+      const prefix = index === undefined ? undefined : `${messageId}:${index}:`
+      for (const id of ids) {
+        if (id.startsWith(`${messageId}:m`) || (prefix && !id.startsWith(prefix))) continue
+        previous.push(id)
+        ids.delete(id)
+      }
+    }
+    // Re-index the new stubs first: only surviving IDs need a revision to wake a reused block.
+    if (replacement) {
+      if ('parts' in replacement) this.recordMessageImages([replacement])
+      else this.recordPartImages(messageId, replacement)
+    }
+    let published: boolean | undefined
+    for (const id of previous) {
+      if (ids?.has(id)) this.invalidateImageId(id)
+      else {
+        this.images.drop(id)
+        this.imageRevisions.delete(id)
+        // A remove and reinsert before the next frame can reuse the very same block.
+        published ??=
+          this.seqOf(messageId) !== undefined && this.blocks.some((block) => block.messageId === messageId)
+        if (published) this.removedBeforeFlush.add(id)
+      }
+    }
+    if (ids?.size === 0) this.messageImages.delete(messageId)
   }
 
   private dropChangedPreviews(messageId: string, index: number): void {
@@ -920,31 +992,37 @@ export class ChatSession {
     }
   }
 
-  private dropPreviewMessage(messageId: string, part?: number): void {
+  private dropPreviewMessage(messageId: string, part?: number, previous?: Map<number, string>): void {
+    const keep = (index: number) =>
+      previous?.has(index) && previous.get(index) === this.transcript.previewText(messageId, index)
     const prefix = part === undefined ? `${messageId}:m` : `${messageId}:m${part}:`
     const ids = this.messageImages.get(messageId)
     if (ids) {
       for (const id of ids) {
         if (!id.startsWith(prefix)) continue
+        const match = MARKDOWN_IMAGE_ID.exec(id)
+        if (match && keep(Number(match[2]))) {
+          this.invalidateImageId(id)
+          continue
+        }
         this.previews.drop(id)
+        this.imageRevisions.delete(id)
         ids.delete(id)
       }
+      if (!ids.size) this.messageImages.delete(messageId)
     }
     for (const [key, entries] of this.gallery) {
       const preview = entries[0]?.preview
       if (!preview || preview.messageId !== messageId) continue
-      if (part === undefined || preview.partIndex === part) this.gallery.delete(key)
+      if (part !== undefined && preview.partIndex !== part) continue
+      if (!keep(preview.partIndex)) this.gallery.delete(key)
     }
   }
 
   private dropEvictedImages(evictedMessageIds: readonly string[]): void {
     for (const messageId of evictedMessageIds) {
       this.dropPreviewMessage(messageId)
-      const ids = this.messageImages.get(messageId)
-      if (ids) {
-        for (const imageId of ids) this.images.drop(imageId)
-        this.messageImages.delete(messageId)
-      }
+      this.replaceStoredImages(messageId)
     }
   }
 
