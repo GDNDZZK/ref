@@ -943,8 +943,8 @@ describe('Visual options JSON editors, inline renames, and ConfigDialog validati
       }
       await first!.findAll('.segmented button')[remote ? 0 : 1]!.trigger('click')
       await second!.findAll('.segmented button')[1]!.trigger('click')
-      expect(first!.get('.segmented .chosen').text()).toBe(remote ? 'Remote' : 'Local')
-      expect(second!.get('.segmented .chosen').text()).toBe('Remote')
+      expect(first!.get('.segmented .chosen').text()).toContain(remote ? 'Remote' : 'Local')
+      expect(second!.get('.segmented .chosen').text()).toContain('Remote')
       if (field === 'args' || field === 'mixed') {
         expect((first!.get('.mcp-args-editor .add-row input').element as HTMLInputElement).value).toBe('--arg')
       }

@@ -102,8 +102,16 @@ const renames = useInlineRenameDrafts({
   },
 })
 
+function hasPaste(name: string): boolean {
+  return !!pasteLines[name]
+}
+
+function canStartPaste(name: string, canRename: () => boolean): boolean {
+  return hasPaste(name) || (canRename() && !commandDrafts.has(name) && !executableError(name))
+}
+
 const hasPendingPaste = computed(() =>
-  serverNames.value.some((name) => kindOf(name) === 'local' && (pasteLines[name] ?? '').trim() !== ''),
+  serverNames.value.some((name) => kindOf(name) === 'local' && hasPaste(name)),
 )
 
 function flushPendingDrafts(): void {
@@ -111,7 +119,7 @@ function flushPendingDrafts(): void {
   try {
     renames.flushAll()
     for (const name of Object.keys(currentMcpMap())) {
-      if (kindOf(name) === 'local' && (pasteLines[name] ?? '').trim() !== '') {
+      if (kindOf(name) === 'local' && hasPaste(name)) {
         applyPastedCommand(name)
       }
     }
@@ -141,7 +149,7 @@ const subEditorScope = useConfigSubEditorScope(
   () => ({
     dirty: renames.hasDirty.value || hasPendingPaste.value || hasCommandDraft.value,
     committable: renames.hasCommittable.value || hasPendingPaste.value,
-    invalid: hasMissingExecutable.value,
+    invalid: hasMissingExecutable.value || serverNames.value.some(invalidPaste),
   }),
   flushPendingDrafts,
 )
@@ -250,8 +258,15 @@ function patchServerProse(name: string, subPath: readonly string[], value: strin
 function patchServerString(name: string, subPath: readonly string[], value: string): void {
   patchServer(name, subPath, normalizeTrimmedString(value))
 }
-function switchKind(name: string, nextKind: McpKind): void {
-  if (nextKind !== 'local') commandDrafts.delete(name)
+
+function canSwitchKind(name: string, canRename: () => boolean): boolean {
+  if (!canRename() || renames.read(name) !== name || hasPaste(name)) return false
+  return !commandDrafts.has(name) && !executableError(name)
+}
+
+function switchKind(name: string, nextKind: McpKind, canRename: () => boolean): void {
+  if (!Object.hasOwn(currentMcpMap(), name) || kindOf(name) === nextKind) return
+  if (!canSwitchKind(name, canRename)) return
   patchServer(name, ['type'], nextKind)
 }
 
@@ -326,12 +341,15 @@ function splitExecutableIntoArgs(name: string): void {
   writeCommandParts(name, nextExec, nextArgs)
 }
 
+function invalidPaste(name: string): boolean {
+  return hasPaste(name) && !splitShellWords(pasteLines[name]!.trim())[0]?.trim()
+}
+
 function applyPastedCommand(name: string): void {
-  const raw = (pasteLines[name] ?? '').trim()
-  if (raw === '') return
-  const argv = splitShellWords(raw)
+  if (!hasPaste(name) || commandDrafts.has(name) || executableError(name)) return
+  const argv = splitShellWords(pasteLines[name]!.trim())
+  if (!argv[0]?.trim()) return
   pasteLines[name] = ''
-  if (argv.length === 0) return
   writeCommandList(name, argv)
 }
 
@@ -447,12 +465,15 @@ function writeHeaders(name: string, map: Record<string, string>): void {
           :subscription-paths="[['mcp', name, 'type']]"
           :label="t('config.editor.mcp.type')"
         >
-          <Segmented
-            :model-value="kindOf(name)"
-            :options="kindOptions"
-            :label="t('config.editor.mcp.type')"
-            @update:model-value="switchKind(name, $event)"
-          />
+          <div :inert="!canSwitchKind(name, canRename)" :aria-disabled="!canSwitchKind(name, canRename)">
+            <Segmented
+              :model-value="kindOf(name)"
+              :options="kindOptions"
+              :label="t('config.editor.mcp.type')"
+              @update:model-value="switchKind(name, $event, canRename)"
+            />
+          </div>
+          <p v-if="!canSwitchKind(name, canRename)" role="status">{{ t('config.editor.invalidForm') }}</p>
         </FormRow>
 
         <FormRow
@@ -472,6 +493,7 @@ function writeHeaders(name: string, map: Record<string, string>): void {
           <FormRow vertical :label="t('config.editor.mcp.pasteCommand')">
             <div class="paste-row">
               <input
+                :disabled="!canStartPaste(name, canRename)"
                 :value="pasteLines[name] ?? ''"
                 type="text"
                 class="text-input mono"
@@ -498,6 +520,7 @@ function writeHeaders(name: string, map: Record<string, string>): void {
             :error="executableError(name)"
           >
             <input
+              :disabled="hasPaste(name)"
               :value="readCommandParts(name).executable"
               type="text"
               class="text-input mono mcp-exec-input"
@@ -515,6 +538,7 @@ function writeHeaders(name: string, map: Record<string, string>): void {
               <DialogButton
                 small
                 :label="t('config.editor.mcp.splitIntoCommandAndArgs')"
+                :disabled="hasPaste(name)"
                 @click="splitExecutableIntoArgs(name)"
               />
             </div>
@@ -529,6 +553,8 @@ function writeHeaders(name: string, map: Record<string, string>): void {
           >
             <StringListEditor
               class="mcp-args-editor"
+              :inert="hasPaste(name)"
+              :aria-disabled="hasPaste(name)"
               monospace
               :model-value="readCommandParts(name).args"
               :placeholder="t('config.editor.mcp.argsPlaceholder')"
