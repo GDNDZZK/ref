@@ -453,6 +453,7 @@ ConfigEditorController::ConfigEditorController(Connection& connection, BackendCo
 			setErrorText(editError(wasSaving ? u"config_commit_unknown"_s : QString()));
 		}
 		m_loaded = false;
+		m_knownPaths.clear();
 		++m_fetchSerial;
 		++m_mutationEpoch;
 		clearReview();
@@ -1311,6 +1312,7 @@ QVariantList ConfigEditorController::variantOptions(const QString& modelRef) con
 void ConfigEditorController::applyServerInfo(const proto::ConfigFilesInfo& info, bool resetModeOnValid)
 {
 	m_loaded = false;
+	m_knownPaths.clear();
 	m_configDir = info.configDir;
 	m_selectedFile = info.selectedFile;
 	m_selectedFileActive = (info.selectedFile == "ref.json"_L1);
@@ -1867,6 +1869,7 @@ QCoro::Task<> ConfigEditorController::reloadTask()
 void ConfigEditorController::reset()
 {
 	m_loaded = false;
+	m_knownPaths.clear();
 	++m_fetchSerial;
 	++m_mutationEpoch;
 	clearReview();

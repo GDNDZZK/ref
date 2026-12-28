@@ -206,6 +206,14 @@ private:
 		int end = 0;
 	};
 	struct ResetStep { DraftState before; DraftState after; };
+	using KnownPaths = QMap<QString, QStringList>;
+	struct ResetCheck
+	{
+		QStringList extra;
+		int hidden = 0;
+		KnownPaths next;
+		bool operator==(const ResetCheck&) const = default;
+	};
 	struct ResetReview
 	{
 		QString ticket;
@@ -217,23 +225,24 @@ private:
 		DraftState before;
 		proto::ResetTarget target;
 		proto::SubscriptionEdits saved;
+		KnownPaths known;
 		proto::ConfigResetPreview preview;
-		QStringList extra;
+		ResetCheck check;
 	};
-	std::optional<QStringList> extraReleases(const ResetReview& review) const;
+	std::optional<ResetCheck> extraReleases(const ResetReview& review) const;
 	bool currentReview(const ResetReview& review) const;
-	void adoptReset(DraftState before, const proto::ConfigResetPreview& preview);
+	void adoptReset(ResetReview review);
 	void clearReview();
 	DraftState draft() const;
 	void restoreDraft(const DraftState& state, const OrderedJsonObject& root);
 	void restoreSavedEdits();
+	void clearDraftSteps();
 	void updateChanges(bool branch = true);
 	bool visualRoundTripSafe(QStringView raw) const;
 	std::optional<QString> expectedRevision() const;
 	QString editError(const QString& code) const;
 	void reportWriteFailure(const client::Result<proto::ConfigFilesInfo>& result);
 	QCoro::Task<> previewResetTask(QString file, QString expected, DraftState draft, proto::ResetTarget target);
-	bool applyResetDraft(const proto::ConfigResetPreview& preview);
 
 	std::optional<QString> optionalCwd() const;
 	void applyServerInfo(const proto::ConfigFilesInfo& info, bool resetModeOnValid);
@@ -265,6 +274,8 @@ private:
 	QString m_baselineRawText;
 	bool m_hasValidBaseline = true;
 	std::optional<proto::SubscriptionEdits> m_edits;
+	// Adopted evidence about saved removals constrains this baseline, not an undo step.
+	KnownPaths m_knownPaths;
 	QStringList m_releaseIds;
 	std::optional<OrderedJsonObject> m_anchor;
 	QList<proto::ConfigChange> m_anchorChanges;
