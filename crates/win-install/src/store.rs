@@ -45,6 +45,10 @@ impl Key {
         Ok(Some(Self(handle)))
     }
 
+    pub fn display(&self) -> R<String> {
+        self.string("DisplayVersion")
+    }
+
     pub fn existing(write: bool) -> R<Self> {
         Self::open(write)?.ok_or_else(|| reg_error(ERROR_FILE_NOT_FOUND))
     }
@@ -96,9 +100,19 @@ impl Key {
     }
 
     pub fn verify(&self, owner: &Identity) -> R<()> {
+        self.check_layout(&owner.app, &owner.uninstaller)
+    }
+
+    pub fn first(&self, app: &Path, exe: &Path, display: &str) -> R<()> {
+        self.check_layout(app, exe)?;
+        ensure(self.display()? == display && self.value("RefInstallId")?.is_none()
+            && self.value("RefOwnerHash")?.is_none())
+    }
+
+    fn check_layout(&self, app: &Path, exe: &Path) -> R<()> {
         let command = self.string("UninstallString")?;
-        let quoted = format!("\"{}\"", owner.uninstaller.to_str().ok_or_else(identity_error)?);
-        ensure(self.location()?.as_os_str() == owner.app.as_os_str()
+        let quoted = format!("\"{}\"", exe.to_str().ok_or_else(identity_error)?);
+        ensure(self.location()?.as_os_str() == app.as_os_str()
             && self.string("DisplayName")? == "ref"
             && (command == quoted || command == format!("{quoted} /LOG")))
     }
@@ -267,6 +281,12 @@ fn slot(owner: &Identity, index: usize, mode: Mode) -> R<Node> {
 pub(crate) fn read(owner: &Identity, torn_ok: bool) -> R<State> {
     let get = |i| read_slot(slot(owner, i, Mode::SlotRead)?.file(), owner.install_id, i);
     select(get(0)?, get(1)?, torn_ok)
+}
+
+pub(crate) fn check_tail(owner: &Identity, a: &Node, b: &Node) -> R<()> {
+    let state = select(read_slot(a.file(), owner.install_id, 0)?,
+        read_slot(b.file(), owner.install_id, 1)?, false)?;
+    ensure(state.phase == Phase::RemovedPayload)
 }
 
 pub(crate) fn guard(owner: &Identity) -> R<()> {

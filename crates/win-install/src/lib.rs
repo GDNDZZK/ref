@@ -202,6 +202,7 @@ pub struct Identity {
     kind: String,
     created_app_dir: bool,
     directory: FileId,
+    identity_file: FileId,
     control: FileId,
     work: FileId,
     slots: [FileId; 2],
@@ -256,7 +257,12 @@ impl Identity {
 fn check_app(app: &Path) -> R<()> {
     ensure(app.file_name() == Some("ref".as_ref()) && app.is_absolute())?;
     #[cfg(ref_setup_fixture)]
-    ensure(app.starts_with(env!("REF_SETUP_FIXTURE_ROOT")))?;
+    {
+        let root = Path::new(env!("REF_SETUP_FIXTURE_ROOT"));
+        ensure(root.is_absolute() && root.parent().is_some() && app.starts_with(root) && app != root)?;
+        let anchor = required(root, Mode::Read)?;
+        ensure(anchor.is_dir())?;
+    }
     Ok(())
 }
 
@@ -267,7 +273,8 @@ fn required(path: &Path, mode: Mode) -> R<Node> {
 fn uninstall_files(control: &Node, exe: &Path) -> R<(Node, Node)> {
     ensure(exe.parent() == Some(control.path()) && exe.extension() == Some("exe".as_ref()))?;
     let exe_node = required(exe, Mode::Read)?;
-    let data = required(&exe.with_extension("dat"), Mode::Read)?;
+    // Inno can still hold the log for append. Check its identity, never its mutable contents.
+    let data = required(&exe.with_extension("dat"), Mode::SlotRead)?;
     ensure(!exe_node.is_dir() && !data.is_dir())?;
     Ok((exe_node, data))
 }
@@ -287,6 +294,7 @@ fn identity(app: &Path) -> R<Identity> {
     let mut bytes = Vec::new();
     node.file().take(32769).read_to_end(&mut bytes)?;
     let owner: Identity = serde_json::from_slice(&bytes).map_err(|_| identity_error())?;
+    owner.check(&node, owner.identity_file, false)?;
     ensure(owner.app.as_os_str() == app.as_os_str() && serde_json::to_vec(&owner).ok().as_ref() == Some(&bytes))?;
     key.anchors(owner.install_id, Digest(Sha256::digest(&bytes).into()))?;
     owner.verify(&key)?;
@@ -412,4 +420,91 @@ pub fn adopt(tx: Id, writer: File) -> R<Locked> {
     let root = acquire(&identity(app)?, Some(writer))?;
     txn::verify_helper(&root, tx)?;
     Ok(root)
+}
+
+fn field(stage: &'static str) -> impl FnOnce(MaintenanceError) -> MaintenanceError {
+    move |mut e| {
+        e.stage = stage;
+        e
+    }
+}
+
+fn forbidden_location(path: &Path) -> R<bool> {
+    use windows_sys::Win32::System::Com::CoTaskMemFree;
+    use windows_sys::Win32::UI::Shell::{FOLDERID_Downloads, FOLDERID_Windows, SHGetKnownFolderPath};
+    let upper = |p: &Path| -> R<PathBuf> {
+        let text = p.to_str().ok_or_else(identity_error)?;
+        Ok(PathBuf::from(text.trim_start_matches(r"\\?\").replace('/', "\\").to_uppercase()))
+    };
+    let path = upper(path)?;
+    if path.starts_with(upper(&std::env::temp_dir())?) { return Ok(true) }
+    for folder in [FOLDERID_Downloads, FOLDERID_Windows] {
+        let mut ptr = std::ptr::null_mut();
+        let hr = unsafe { SHGetKnownFolderPath(&folder, 0, std::ptr::null_mut(), &mut ptr) };
+        if hr < 0 || ptr.is_null() { return Err(identity_error()) }
+        // Shell returns a NUL-terminated string in a task allocation.
+        let result = unsafe {
+            let mut len = 0;
+            while *ptr.add(len) != 0 { len += 1; }
+            let value = String::from_utf16(std::slice::from_raw_parts(ptr, len));
+            CoTaskMemFree(ptr.cast());
+            value
+        };
+        if path.starts_with(upper(Path::new(&result.map_err(|_| identity_error())?))?) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn probe_target(path: &Path) -> R<bool> {
+    match fs::open(path, Mode::Read)? {
+        None => Ok(true),
+        Some(dir) if dir.is_dir() && dir.empty()? => {
+            fs::writable(&dir)?;
+            Ok(false)
+        }
+        _ => Err(MaintenanceError::new(ErrorKind::Conflict, "app")),
+    }
+}
+
+/// The only operation allowed to create shared ancestors. It never creates either target.
+pub fn preflight(app: &Path, portable: bool, create_root: bool) -> R<bool> {
+    fs::user_sid()?;
+    if store::Key::open(false)?.is_some() { return Err(identity_error()) }
+    check_app(app).map_err(field("app"))?;
+    let root = app.parent().ok_or_else(identity_error)?;
+    let end = root.file_name().and_then(|s| s.to_str()).ok_or_else(identity_error)?;
+    if end.eq_ignore_ascii_case("ref") || end.eq_ignore_ascii_case("git") || forbidden_location(root)? {
+        return Err(MaintenanceError::new(ErrorKind::UnsafePath, "root"));
+    }
+    if root.to_str().ok_or_else(identity_error)?.encode_utf16().count() > 200 {
+        return Err(MaintenanceError::new(ErrorKind::Capacity, "root"));
+    }
+    let created = probe_target(app).map_err(field("app"))?;
+    if portable {
+        probe_target(&root.join("git")).map_err(field("portable"))?;
+    }
+    let mut pending = Vec::new();
+    let mut parent_path = root;
+    let mut parent = loop {
+        if let Some(p) = fs::open(parent_path, Mode::Read).map_err(field("root"))? { break p; }
+        pending.push(parent_path.file_name().and_then(|s| s.to_str()).ok_or_else(identity_error)?);
+        parent_path = parent_path.parent().ok_or_else(identity_error)?;
+    };
+    fs::writable(&parent).map_err(field("root"))?;
+    if fs::free_space(&parent)? < 2 * store::SLOT_BYTES as u64 {
+        return Err(MaintenanceError::new(ErrorKind::Capacity, "root"));
+    }
+    if create_root {
+        for name in pending.into_iter().rev() {
+            let id = fs::create(&parent, name, true).map_err(field("root"))?.id();
+            let next = required(&parent.path().join(name), Mode::Read)?;
+            ensure(next.id() == id && next.is_dir())?;
+            fs::writable(&next)?;
+            parent = next;
+        }
+        ensure(probe_target(app).map_err(field("app"))? == created)?;
+    }
+    Ok(created)
 }
