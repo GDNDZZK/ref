@@ -30,6 +30,7 @@ const MODEL_OPTIONS_PLACEHOLDER = '{ "reasoningEffort": "high" }'
 const props = defineProps<{
   doc: JsonObject
   providerId: string
+  canPruneProvider: () => boolean
   envStatus?: Readonly<Record<string, boolean>>
 }>()
 
@@ -150,7 +151,16 @@ function addModelByName(rawKey: string, fromSuggestion = false): void {
   if (!fromSuggestion || newModelKey.value.trim() === trimmed) newModelKey.value = ''
 }
 
+function canRemoveModel(modelKey: string): boolean {
+  if (!Object.hasOwn(modelsObj.value, modelKey)) return false
+  if (modelKeys.value.length > 1) return true
+  const provider = getObjectAt(props.doc, ['provider', props.providerId])
+  if (!provider || !Object.hasOwn(provider, 'models')) return false
+  return Object.keys(provider).length > 1 || props.canPruneProvider()
+}
+
 function removeModel(modelKey: string): void {
+  if (!canRemoveModel(modelKey)) return
   openModels.delete(modelKey)
   optionsDrafts.remove(modelKey)
   variantDrafts.removeByPrefix(variantDraftKey(modelKey, ''))
@@ -292,6 +302,7 @@ function resetModelReasoning(modelKey: string): void {
         <button
           type="button"
           class="delete-btn"
+          :disabled="!canRemoveModel(modelKey)"
           :aria-label="t('config.editor.delete')"
           :title="t('config.editor.delete')"
           @click="removeModel(modelKey)"
@@ -299,6 +310,7 @@ function resetModelReasoning(modelKey: string): void {
           <AnimatedIcon name="trash" :size="16" />
         </button>
       </div>
+      <p v-if="!canRemoveModel(modelKey)" role="status">{{ t('config.editor.invalidForm') }}</p>
 
       <div v-if="openModels.has(modelKey)" v-show="openModels.get(modelKey)" class="model-card-body">
         <FormRow

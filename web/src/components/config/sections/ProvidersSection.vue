@@ -134,6 +134,15 @@ const subEditorScope = useConfigSubEditorScope(
   () => renames.flushAll(),
 )
 
+function canPruneProvider(id: string, canRename: () => boolean): boolean {
+  return (
+    Object.hasOwn(providersObj.value, id) &&
+    canRename() &&
+    renames.read(id) === id &&
+    !optionsDrafts.errorOf(id)
+  )
+}
+
 watch(
   () => props.doc,
   (nextDoc) => {
@@ -764,6 +773,7 @@ function baseUrlPlaceholderFor(id: string): string {
         <ProviderModelsEditor
           :doc="doc"
           :provider-id="id"
+          :can-prune-provider="() => canPruneProvider(id, canRename)"
           :env-status="envStatus"
           @update:doc="emitDoc($event)"
         />
