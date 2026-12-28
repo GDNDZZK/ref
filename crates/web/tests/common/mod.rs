@@ -201,8 +201,8 @@ impl Env {
         }
     }
 
-    /// `Err` holds the exit status and captured logs of a ref-web that stopped before it listened.
-    async fn try_start(&self, port: Option<u16>, args: &[&str]) -> Result<Web, EarlyExit> {
+    /// Starts a managed child without waiting for discovery, a record or a login key.
+    pub(crate) fn spawn_unready(&self, port: Option<u16>, args: &[&str]) -> Web {
         let mut all = vec!["--no-open".to_string()];
         if let Some(port) = port {
             all.extend(["--port".to_string(), port.to_string()]);
@@ -218,7 +218,7 @@ impl Env {
             .stderr(Stdio::from(std::fs::File::create(&stderr_path).unwrap()))
             .spawn()
             .unwrap();
-        let mut web = Web {
+        Web {
             child,
             host: LOOPBACK.to_string(),
             port: 0,
@@ -233,7 +233,12 @@ impl Env {
                 .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .unwrap(),
-        };
+        }
+    }
+
+    /// `Err` holds the exit status and captured logs of a ref-web that stopped before it listened.
+    async fn try_start(&self, port: Option<u16>, args: &[&str]) -> Result<Web, EarlyExit> {
+        let mut web = self.spawn_unready(port, args);
         let (port, host, tls) = web
             .wait_for_record(&self.state_dir())
             .await

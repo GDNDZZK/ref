@@ -87,11 +87,17 @@ impl Upstream {
         let Upstream::Auto(keepalive) = self else {
             return;
         };
-        match web_connector().discover_existing().await {
-            Ok(Some((ws, endpoint))) => {
+        let connector = web_connector();
+        let discovered = tokio::select! {
+            biased;
+            _ = keepalive.shutdown.cancelled() => return,
+            result = connector.discover_existing() => result,
+        };
+        match discovered {
+            Ok(Some((ws, endpoint))) if !keepalive.shutdown.is_cancelled() => {
                 keepalive.attach_existing(ws, endpoint).await;
             }
-            Ok(None) => {}
+            Ok(_) => {}
             Err(e) => {
                 tracing::debug!("skipping initial backend discovery: {e}");
             }
@@ -693,7 +699,14 @@ mod tests {
 
     #[tokio::test]
     async fn bounded_keepalive_replacement() {
+        use futures_util::FutureExt as _;
         use tokio::io::AsyncWriteExt as _;
+
+        let stopped = CancellationToken::new();
+        stopped.cancel();
+        let upstream = Upstream::auto(String::new(), stopped);
+        assert!(upstream.attach_existing().now_or_never().is_some());
+        upstream.shutdown().await;
 
         let local = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let other = TcpListener::bind("127.0.0.1:0").await.unwrap();
