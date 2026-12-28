@@ -3074,6 +3074,343 @@ fn undo_rechecks_the_entire_disk_prefix() {
     });
 }
 
+fn open_without_lease(cfg: ref_config::Config, root: &std::path::Path) -> Arc<Hub> {
+    let Ok(lease) = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(root.join("data/.attachments.lock"))
+    else {
+        panic!("fixture lease");
+    };
+    assert!(lease.try_lock().is_ok());
+    let hub = Hub::new(hub_options(cfg, root));
+    // Wait for DB startup. Releasing the competing lease must NOT turn this
+    // instance into a reference reader or writer partway through its lifetime.
+    assert!(hub.store.flush().is_ok());
+    drop(lease);
+    hub
+}
+
+async fn close_live(hub: &Arc<Hub>, conn: &Arc<Conn>, s: &Session) {
+    let close = Request::Close {
+        session_id: s.id.clone(),
+    };
+    call(hub, conn, close).await;
+    assert!(hub.session(&s.id).is_none());
+}
+
+async fn check_frozen_prompts(hub: &Arc<Hub>, s: &Arc<Session>, conn: &Arc<Conn>, old: &ImageData) {
+    let live = messages(s);
+    assert_eq!(s.lock().window_start_seq, 1);
+    let inline = &live[1];
+    let frozen = &live[3];
+    assert!(inline.prompt_images()[0].image == *old);
+    let slots = frozen.prompt_images();
+    assert_eq!(slots.len(), 1);
+    let slot = &slots[0];
+    assert!(slot.image.mime == "image/png" && slot.image.data.is_empty());
+    assert!(slot.image.id.is_none() && slot.image.size.is_none());
+    assert!(slot.name.as_deref() == Some("fixture.png") && frozen.raw_text() == "frozen");
+    let get = get_attachment(s, &inline.id);
+    assert!(call(hub, conn, get).await["image"] == json!(old));
+    let result = ref_server::api::handle(hub, conn, get_attachment(s, &frozen.id)).await;
+    assert!(matches!(result, Err(e) if e.code.is_none()
+        && e.message == "Attachment storage unavailable. Check the mount or restore a matching backup."));
+    let rows = history_rows(hub, s);
+    conn.out.drain();
+    for req in [
+        image_prompt(s, "new image", std::slice::from_ref(old)),
+        undo_request(s, Some(inline.id.clone())),
+        undo_request(s, Some(frozen.id.clone())),
+        Request::Delete {
+            session_id: s.id.clone(),
+        },
+    ] {
+        let result = ref_server::api::handle(hub, conn, req).await;
+        assert!(matches!(result, Err(e) if e.code.is_none()));
+        assert!(hub.session(&s.id).is_some_and(|now| Arc::ptr_eq(s, &now)));
+        assert!(history_rows(hub, s) == rows);
+        assert_no_withdrawal(conn);
+    }
+}
+
+async fn compact_history(hub: &Arc<Hub>, s: &Arc<Session>) {
+    let run = ref_server::engine::start_custom_run(hub, s, ref_server::compaction::manual);
+    assert!(run.is_ok());
+    wait_idle(s).await;
+}
+
+#[tokio::test]
+async fn text_only_preserves_frozen_rows_across_turns() {
+    let _fixture = ATTACHMENT_FIXTURE.lock().await;
+    let m = mock(Arc::new(|n, _| match n {
+        1 => Reply::Status(429, "retry".into()),
+        2 => Reply::Tools(vec![tool("t", "context_window", json!({"purpose":"test"}))]),
+        4 => Reply::Hang("partial".into()),
+        _ => Reply::Text("ok".into()),
+    }))
+    .await;
+    let mut cfg = vision_config(&m);
+    cfg.images_auto_resize = false;
+    let (shared, work) = hub(cfg.clone(), "unleased-history");
+    let root = work.parent().expect("work root");
+    let seed = session(&shared, &work, MAIN_SESSION, BUILD).await;
+    seed.lock().title_started = true;
+    let owner = hello_conn(&shared);
+    let img = tiny_png(38);
+    let old = tiny_png(39);
+    let req = image_prompt(&seed, "frozen", std::slice::from_ref(&img));
+    call(&shared, &owner, req).await;
+    wait_idle(&seed).await;
+    let mut reference = messages(&seed)[0].clone();
+    let Part::Image { name, image } = &mut reference.parts[1] else {
+        panic!("seed image");
+    };
+    assert!(image.id.is_some() && image.data.is_empty());
+    *name = Some("fixture.png".into());
+    let get = get_attachment(&seed, &reference.id);
+    let inline = ref_server::session::user_message(
+        MessageSource::Human,
+        "inline".into(),
+        vec![old.clone()],
+    );
+    // W=1, F=5. The last assistant is before F, but the trailing plain text
+    // is writable. Neither a bad disk row nor the summary hides the reference.
+    let assistant = messages(&seed)[1].clone();
+    seed.lock().messages = vec![
+        history_text("bad"),
+        summary_row(),
+        inline,
+        assistant,
+        reference,
+        history_text("tail"),
+    ];
+    close_live(&shared, &owner, &seed).await;
+    damage_rows(&shared, &seed, &[0]);
+    let rows = history_rows(&shared, &seed);
+    let frozen = &rows[..5];
+    assert!(shared.store.close().is_ok());
+    drop(shared);
+
+    let hub = open_without_lease(cfg.clone(), root);
+    let conn = attached_conn(&hub, &seed).await;
+    let s = hub.session(&seed.id).expect("degraded session");
+    s.lock().title_started = true;
+    check_frozen_prompts(&hub, &s, &conn, &old).await;
+    for force in [false, true] {
+        s.lock().force_persist = force;
+        ref_server::ops::persist(&hub, &s);
+        assert!(history_rows(&hub, &s) == rows);
+    }
+    compact_history(&hub, &s).await;
+    assert_eq!(m.count(), 1);
+    assert!(history_rows(&hub, &s) == rows);
+    assert!(events(&conn).iter().any(|e| matches!(e, SessionEvent::Error { .. })));
+    let tail = call(&hub, &conn, undo_request(&s, None)).await;
+    assert!(tail["text"] == "tail" && history_rows(&hub, &s) == frozen);
+    let release = hold_queue(&hub, &s);
+    let queued = call(&hub, &conn, image_prompt(&s, "withdraw", &[])).await;
+    let remove = withdraw_request(&s, queued["message_id"].as_str().expect("queued id"));
+    assert!(call(&hub, &conn, remove).await["text"] == "withdraw");
+    assert!(release.send(()).is_ok());
+    wait_idle(&s).await;
+    assert!(history_rows(&hub, &s) == frozen);
+    let switch = Request::SetAgent {
+        session_id: s.id.clone(),
+        agent: WORKER.into(),
+    };
+    call(&hub, &conn, switch).await;
+    call(&hub, &conn, image_prompt(&s, "durable", &[])).await;
+    wait_idle(&s).await;
+    assert!(m.count() == 4 && last_text(&s) == "ok");
+    let durable = history_rows(&hub, &s);
+    assert!(durable.starts_with(frozen) && durable.len() > frozen.len());
+    call(&hub, &conn, image_prompt(&s, "cancel", &[])).await;
+    wait_session(&s, "partial", |s| last_text(s) == "partial").await;
+    let cancel = call(&hub, &conn, undo_request(&s, None)).await;
+    assert!(cancel["text"] == "cancel" && history_rows(&hub, &s) == durable);
+    close_live(&hub, &conn, &s).await;
+    call(&hub, &conn, attach_request(&s, None)).await;
+    let s = hub.session(&seed.id).expect("reopened text tail");
+    assert!(messages(&s).iter().any(|v| v.raw_text() == "durable"));
+    assert!(history_rows(&hub, &s) == durable);
+    compact_history(&hub, &s).await;
+    assert_eq!(m.count(), 6);
+    assert!(history_rows(&hub, &s).starts_with(&durable));
+    assert!(messages(&s).last().is_some_and(|v| v.source == MessageSource::Compaction));
+    for body in &m.bodies()[1..] {
+        let wire = body.to_string();
+        // Both PNGs have the same header and trailer. Exclude only the known
+        // legacy payload before testing the private reference's fragments.
+        assert_private(&wire.replace(&old.data, ""), &private_needles(&hub, &img));
+        assert!(wire.contains("[image unavailable]") && wire.contains(&old.data));
+        assert_eq!(wire.matches("data:image/").count(), 1);
+        assert!(!wire.contains("withdraw") && !wire.contains(GAP_TEXT));
+    }
+    close_live(&hub, &conn, &s).await;
+    assert!(hub.store.close().is_ok());
+    drop(hub);
+
+    // Shared but with the depot inaccessible: preserve the real key, not an
+    // empty projection. Restore the depot and verify the original bytes again.
+    let depot = root.join("data/attachments");
+    let saved = root.join("saved-depot");
+    assert!(std::fs::rename(&depot, &saved).is_ok());
+    assert!(std::fs::write(&depot, b"fixture").is_ok());
+    let no_depot = Hub::new(hub_options(cfg.clone(), root));
+    let Ok(history) = no_depot.store.load(&seed.id) else {
+        panic!("shared load");
+    };
+    let original = history.messages.iter().find(|v| v.id == rows[4].1).expect("reference");
+    assert!(original.prompt_images()[0].image.id.is_some());
+    assert!(no_depot.store.close().is_ok());
+    drop(no_depot);
+    assert!(std::fs::remove_file(&depot).is_ok());
+    assert!(std::fs::rename(saved, depot).is_ok());
+    let restored = Hub::new(hub_options(cfg, root));
+    let owner = attached_conn(&restored, &seed).await;
+    assert!(call(&restored, &owner, get).await["image"] == json!(img));
+    assert!(history_rows(&restored, &seed).starts_with(&durable));
+    assert!(restored.store.close().is_ok());
+    assert!(std::fs::remove_dir_all(root).is_ok());
+}
+
+const SAVE_CONFLICT: &str = "保存冲突，本次更改仅在内存。请先复制未保存内容，勿关闭或更新。";
+
+async fn check_copyable_draft(hub: &Arc<Hub>, s: &Arc<Session>, owner: &Arc<Conn>) {
+    wait_until("conflict notification", TIMEOUT, || {
+        events(owner)
+            .iter()
+            .any(|e| matches!(e, SessionEvent::Error { text } if text == SAVE_CONFLICT))
+    })
+    .await;
+    assert!(hub.session(&s.id).is_some_and(|live| Arc::ptr_eq(&live, s)));
+    assert!(!s.lock().closed);
+    assert!(s.lock().info.closed_at.is_none());
+    let fresh = hello_conn(hub);
+    let response = call(hub, &fresh, attach_request(s, Some(1))).await;
+    assert!(response["snapshot"]["messages"][0]["parts"][0]["text"] == "copy me");
+    assert!(fresh.out.drain().iter().any(|frame| match frame {
+        ServerFrame::Toast { text, .. } => text == SAVE_CONFLICT,
+        ServerFrame::Event {
+            event: SessionEvent::Error { text },
+            ..
+        } => text == SAVE_CONFLICT,
+        _ => false,
+    }));
+    for req in [
+        undo_request(s, None),
+        Request::Close {
+            session_id: s.id.clone(),
+        },
+        Request::Delete {
+            session_id: s.id.clone(),
+        },
+    ] {
+        assert!(ref_server::api::handle(hub, &fresh, req).await.is_err());
+        assert!(hub.session(&s.id).is_some_and(|live| Arc::ptr_eq(&live, s)));
+        assert!(messages(s).last().is_some_and(|v| v.raw_text() == "copy me"));
+    }
+}
+
+#[tokio::test]
+async fn text_only_conflicts_keep_the_live_draft_without_resurrecting_rows() {
+    let _fixture = ATTACHMENT_FIXTURE.lock().await;
+    let m = mock(Arc::new(|_, _| Reply::Text("ok".into()))).await;
+    let cfg = vision_config(&m);
+    let (shared, work) = hub(cfg.clone(), "text-conflicts");
+    let root = work.parent().expect("work root");
+    let owner = hello_conn(&shared);
+    let bound = session(&shared, &work, "bound", BUILD).await;
+    bound.lock().title_started = true;
+    for n in [40, 41] {
+        call(&shared, &owner, image_prompt(&bound, "same", &[tiny_png(n)])).await;
+        wait_idle(&bound).await;
+    }
+    let mut swapped = messages(&bound)[0].clone();
+    swapped.parts[1] = messages(&bound)[2].parts[1].clone();
+    let swapped = serde_json::to_string(&swapped).unwrap_or_else(|_| panic!("fixture encoding"));
+    close_live(&shared, &owner, &bound).await;
+    let deleted = session(&shared, &work, "deleted", BUILD).await;
+    let appended = session(&shared, &work, "appended", BUILD).await;
+    for s in [&deleted, &appended] {
+        s.lock().messages.push(history_text("baseline"));
+        close_live(&shared, &owner, s).await;
+    }
+    assert!(shared.store.close().is_ok());
+    drop(shared);
+
+    let hub = open_without_lease(cfg, root);
+    // With no frozen prefix a fresh text session must still save, close, and
+    // release its original live instance (including any conflict watcher).
+    let plain = session(&hub, &work, "plain", BUILD).await;
+    plain.lock().title_started = true;
+    let owner = attached_conn(&hub, &plain).await;
+    call(&hub, &owner, image_prompt(&plain, "plain turn", &[])).await;
+    wait_idle(&plain).await;
+    let rows = history_rows(&hub, &plain);
+    assert_eq!(rows.len(), 2);
+    let reopen = attach_request(&plain, None);
+    let weak = Arc::downgrade(&plain);
+    close_live(&hub, &owner, &plain).await;
+    drop(plain);
+    wait_until("live instance released", TIMEOUT, || weak.upgrade().is_none()).await;
+    let reply = call(&hub, &owner, reopen).await;
+    assert!(reply["snapshot"]["messages"][0]["id"] == rows[0].1);
+    assert!(reply["snapshot"]["messages"][1]["id"] == rows[1].1);
+
+    for seed in [&bound, &deleted, &appended] {
+        let conn = attached_conn(&hub, seed).await;
+        let s = hub.session(&seed.id).expect("live draft");
+        let db = history_db(&hub);
+        if s.id == bound.id {
+            let updated = db.execute(
+                "UPDATE messages SET data=?1 WHERE session_id=?2 AND seq=0",
+                (&swapped, &s.id),
+            );
+            assert!(matches!(updated, Ok(1)));
+        } else if s.id == deleted.id {
+            for sql in [
+                "DELETE FROM messages WHERE session_id=?1",
+                "DELETE FROM sessions WHERE id=?1",
+            ] {
+                assert!(matches!(db.execute(sql, [&s.id]), Ok(1)));
+            }
+        } else {
+            // A second writer appended an ordinary row at the expected end.
+            let added = db.execute(
+                "INSERT INTO messages (session_id,seq,id,time,data,layout_meta)
+                 SELECT session_id,1,'external',time,json_set(data,'$.id','external'),
+                        json_set(layout_meta,'$.seq',1,'$.id','external')
+                 FROM messages WHERE session_id=?1 AND seq=0",
+                [&s.id],
+            );
+            assert!(matches!(added, Ok(1)));
+        }
+        drop(db);
+        let external = history_rows(&hub, &s);
+        s.lock().messages.push(history_text("copy me"));
+        if s.id == appended.id {
+            // F=0 still requires checking the last save before closing.
+            let close = Request::Close {
+                session_id: s.id.clone(),
+            };
+            assert!(ref_server::api::handle(&hub, &conn, close).await.is_err());
+        } else {
+            ref_server::ops::persist(&hub, &s);
+        }
+        check_copyable_draft(&hub, &s, &conn).await;
+        ref_server::ops::persist(&hub, &s);
+        assert!(history_rows(&hub, &s) == external);
+        if s.id == deleted.id {
+            assert!(!hub.store.exists(&s.id));
+        }
+    }
+    hub.shutdown.cancel();
+    assert!(hub.store.close().is_ok());
+    assert!(std::fs::remove_dir_all(root).is_ok());
+}
+
 fn assert_no_withdrawal(conn: &Conn) {
     assert!(!events(conn).iter().any(|e| {
         matches!(e, SessionEvent::Reset { .. } | SessionEvent::Queue { .. })
