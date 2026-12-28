@@ -762,6 +762,7 @@
       "editOriginal": "Edit original",
       "unsafeVisual": "Use JSON to preserve numbers, duplicate keys and key order.",
       "invalidJson": "Check the JSON object and document limits.",
+      "pendingAddition": "Add this item first, or clear the name or cancel the addition.",
       "invalidForm": "Finish or correct pending fields first.",
       "unrepresentable": "This edit cannot be represented safely in the form. Use JSON instead.",
       "defaultChanged": "The default backend changed in another tab. The switch will wait until you close the configuration editor.",

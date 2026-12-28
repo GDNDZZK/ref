@@ -15,7 +15,7 @@ import {
   type JsonObject,
 } from '../../../config/jsonPatch.ts'
 import { normalizeProseInput, normalizeTrimmedString } from '../../../config/sectionHelpers.ts'
-import { useConfigSubEditorScope, useJsonObjectDrafts } from '../../../config/subEditorState.ts'
+import { useConfigSubEditorScope, useJsonObjectDrafts, usePendingAddition } from '../../../config/subEditorState.ts'
 import AnimatedIcon from '../../AnimatedIcon.vue'
 import Chevron from '../../Chevron.vue'
 import DialogButton from '../../DialogButton.vue'
@@ -90,6 +90,17 @@ const variantDrafts = useJsonObjectDrafts({
   invalidMessage: () => t('config.editor.providers.variantInvalidJson'),
 })
 
+function pendingAddition(): boolean {
+  return newModelKey.value !== '' || Object.values(newVariantNames).some((name) => name !== '')
+}
+
+function clearAddition(): void {
+  newModelKey.value = ''
+  for (const key of Object.keys(newVariantNames)) delete newVariantNames[key]
+}
+
+usePendingAddition(pendingAddition, clearAddition)
+
 const hasSubEditorError = computed(() => optionsDrafts.hasInvalid.value || variantDrafts.hasInvalid.value)
 const subEditorScope = useConfigSubEditorScope(() => ({
   dirty: hasSubEditorError.value,
@@ -114,6 +125,7 @@ watch(
   (nextDoc) => {
     if (nextDoc === lastEmittedDoc) return
     const forceClear = !subEditorScope.hasHost
+    if (forceClear) clearAddition()
     optionsDrafts.reconcile((modelKey) => getObjectAt(modelObject(modelKey), ['options']), forceClear)
     variantDrafts.reconcile(variantObjByDraftKey, forceClear)
   },
@@ -126,12 +138,12 @@ if (subEditorScope.resetVersion) {
   })
 }
 
-function addModelByName(rawKey: string): void {
+function addModelByName(rawKey: string, fromSuggestion = false): void {
   const trimmed = rawKey.trim()
   if (trimmed === '' || Object.hasOwn(modelsObj.value, trimmed)) return
   openModels.set(trimmed, true)
   commitModel(trimmed, {})
-  newModelKey.value = ''
+  if (!fromSuggestion || newModelKey.value.trim() === trimmed) newModelKey.value = ''
 }
 
 function removeModel(modelKey: string): void {
@@ -255,7 +267,7 @@ function resetModelReasoning(modelKey: string): void {
           :key="suggestion"
           type="button"
           class="chip-btn"
-          @click="addModelByName(suggestion)"
+          @click="addModelByName(suggestion, true)"
         >
           + {{ suggestion }}
         </button>
@@ -510,6 +522,7 @@ function resetModelReasoning(modelKey: string): void {
               @click="addVariant(modelKey)"
             />
           </div>
+          <p v-if="newVariantNames[modelKey]" role="status">{{ t('config.editor.pendingAddition') }}</p>
         </div>
       </div>
     </div>
@@ -531,6 +544,7 @@ function resetModelReasoning(modelKey: string): void {
         @click="addModelByName(newModelKey)"
       />
     </div>
+    <p v-if="newModelKey" role="status">{{ t('config.editor.pendingAddition') }}</p>
   </div>
 </template>
 

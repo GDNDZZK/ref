@@ -26,6 +26,7 @@ import {
 import {
   DraftCardBody,
   useConfigSubEditorScope,
+  usePendingAddition,
   useInlineRenameDrafts,
   useJsonObjectDrafts,
 } from '../../../config/subEditorState.ts'
@@ -118,6 +119,12 @@ const renames = useInlineRenameDrafts({
   },
 })
 
+function clearAddition(): void {
+  newAgentName.value = ''
+}
+
+usePendingAddition(() => newAgentName.value !== '', clearAddition)
+
 const subEditorScope = useConfigSubEditorScope(
   () => ({
     dirty: optionsDrafts.hasInvalid.value || renames.hasDirty.value,
@@ -131,6 +138,7 @@ watch(
   () => props.doc,
   (nextDoc) => {
     if (nextDoc === lastEmittedDoc) return
+    if (!subEditorScope.hasHost) clearAddition()
     const forceClear = !subEditorScope.hasHost
     optionsDrafts.reconcile((name) => getObjectAt(agentObj(name), ['options']), forceClear)
     renames.reconcileKeys(customAgentNames.value, forceClear)
@@ -821,6 +829,7 @@ function inputValue(event: Event): string {
         @click="addCustomAgent"
       />
     </div>
+    <p v-if="newAgentName !== ''" role="status">{{ t('config.editor.pendingAddition') }}</p>
   </div>
 </template>
 

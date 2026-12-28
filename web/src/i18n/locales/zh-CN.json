@@ -762,6 +762,7 @@
       "editOriginal": "编辑原文",
       "unsafeVisual": "请在 JSON 原文中编辑，以保留数字精度、重复键和键顺序。",
       "invalidJson": "请检查 JSON 对象及文档大小或深度。",
+      "pendingAddition": "请先添加此项，或清空名称/取消新增。",
       "invalidForm": "请先完成或修正待提交的字段。",
       "unrepresentable": "表单无法安全表示这项修改，请改用 JSON 原文编辑。",
       "defaultChanged": "其他标签页修改了默认后端。关闭配置编辑器后再切换。",

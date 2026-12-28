@@ -25,6 +25,7 @@ import {
 import {
   DraftCardBody,
   useConfigSubEditorScope,
+  usePendingAddition,
   useInlineRenameDrafts,
 } from '../../../config/subEditorState.ts'
 import AnimatedIcon from '../../AnimatedIcon.vue'
@@ -51,6 +52,7 @@ const pasteLines = reactive<Record<string, string>>(Object.create(null))
 const commandDrafts = reactive(new Map<string, { executable: string; args: string[] }>())
 const addingKind = ref<McpKind | null>(null)
 const newServerName = ref('')
+const initialSuggestion = ref('')
 let lastEmittedDoc: JsonObject | undefined
 
 let pendingDoc: JsonObject | null = null
@@ -150,6 +152,7 @@ watch(
     if (nextDoc === lastEmittedDoc) return
     renames.reconcileKeys(serverNames.value, !subEditorScope.hasHost)
     if (!subEditorScope.hasHost) {
+      cancelAdd()
       clearPasteLines()
       commandDrafts.clear()
     } else {
@@ -193,17 +196,30 @@ function kindOf(name: string): McpKind {
   return 'local'
 }
 
+function pendingAddition(): boolean {
+  return addingKind.value !== null && newServerName.value !== initialSuggestion.value
+}
+
+function cancelAdd(): void {
+  addingKind.value = null
+  initialSuggestion.value = ''
+  newServerName.value = ''
+}
+
+usePendingAddition(pendingAddition, cancelAdd)
+
 function startAdd(kind: McpKind): void {
+  if (pendingAddition()) return
   addingKind.value = kind
   newServerName.value = uniqueObjectKey(mcpMap.value, kind === 'local' ? 'local-mcp' : 'remote-mcp')
+  initialSuggestion.value = newServerName.value
 }
 
 function confirmAdd(): void {
   const kind = addingKind.value
   const name = newServerName.value.trim()
   if (!kind || name === '' || Object.hasOwn(mcpMap.value, name)) return
-  addingKind.value = null
-  newServerName.value = ''
+  cancelAdd()
   openServers.set(name, true)
   const initial: JsonObject =
     kind === 'local' ? { type: 'local', command: ['npx'] } : { type: 'remote', url: 'https://' }
@@ -343,9 +359,15 @@ function writeHeaders(name: string, map: Record<string, string>): void {
         small
         kind="primary"
         :label="`+ ${t('config.editor.mcp.addLocal')}`"
+        :disabled="pendingAddition()"
         @click="startAdd('local')"
       />
-      <DialogButton small :label="`+ ${t('config.editor.mcp.addRemote')}`" @click="startAdd('remote')" />
+      <DialogButton
+        small
+        :label="`+ ${t('config.editor.mcp.addRemote')}`"
+        :disabled="pendingAddition()"
+        @click="startAdd('remote')"
+      />
     </div>
 
     <div v-if="addingKind" class="add-panel">
@@ -359,8 +381,9 @@ function writeHeaders(name: string, map: Record<string, string>): void {
           @keydown.enter.prevent="!$event.isComposing && confirmAdd()"
         />
       </FormRow>
+      <p v-if="pendingAddition()" role="status">{{ t('config.editor.pendingAddition') }}</p>
       <div class="add-panel-footer">
-        <DialogButton small :label="t('dialog.cancel')" @click="addingKind = null" />
+        <DialogButton small :label="t('dialog.cancel')" @click="cancelAdd" />
         <DialogButton
           small
           kind="primary"

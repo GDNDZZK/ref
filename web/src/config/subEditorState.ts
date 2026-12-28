@@ -138,6 +138,11 @@ export function useConfigSubEditorScope(
   return { hasHost: true, resetVersion: registry.resetVersion }
 }
 
+export function usePendingAddition(pending: () => boolean, clear: () => void): void {
+  const scope = useConfigSubEditorScope(() => ({ dirty: pending(), committable: false, invalid: false }))
+  if (scope.resetVersion) watch(scope.resetVersion, clear)
+}
+
 // A direct rename replaces just this keyed body. Save/reset still see every
 // card, and flush the nested scopes before a section can commit its renames.
 export const DraftCardBody = defineComponent({

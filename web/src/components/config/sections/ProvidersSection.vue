@@ -32,6 +32,7 @@ import {
 import {
   DraftCardBody,
   useConfigSubEditorScope,
+  usePendingAddition,
   useInlineRenameDrafts,
   useJsonObjectDrafts,
 } from '../../../config/subEditorState.ts'
@@ -78,7 +79,9 @@ const clearedSpellings = new Map<string, Map<string, string>>()
 
 const adding = ref(false)
 const chosenPresetId = ref<ProviderPresetId>('anthropic')
-const newProviderId = ref('anthropic')
+const newProviderId = ref('')
+const initialSuggestion = ref('')
+const currentSuggestion = ref('')
 const openProviders = reactive(new Map<string, boolean>())
 const customProxyMode = reactive(new Set<string>())
 const customProxyDrafts = reactive(new Map<string, string>())
@@ -136,6 +139,7 @@ watch(
   (nextDoc) => {
     if (toRaw(nextDoc) === toRaw(lastEmittedDoc)) return
     const forceClear = !subEditorScope.hasHost
+    if (forceClear) cancelAddProvider()
     optionsDrafts.reconcile((id) => extractExtraProviderOptions(providerObj(id)), forceClear)
     renames.reconcileKeys(providerIds.value, forceClear)
     reconcileCustomProxyState(providerIds.value, forceClear)
@@ -162,16 +166,33 @@ const proxyModeOptions = computed(() => [
   { value: 'custom', label: t('config.editor.providers.proxyCustom') },
 ])
 
+function pendingAddition(): boolean {
+  const edited = chosenPresetId.value !== 'anthropic' || newProviderId.value !== initialSuggestion.value
+  return adding.value && edited
+}
+
+function cancelAddProvider(): void {
+  adding.value = false
+  newProviderId.value = ''
+  initialSuggestion.value = ''
+  currentSuggestion.value = ''
+}
+
+usePendingAddition(pendingAddition, cancelAddProvider)
+
 function startAddProvider(): void {
   adding.value = true
   selectPreset('anthropic')
+  initialSuggestion.value = currentSuggestion.value
 }
 
 function selectPreset(id: string): void {
   const found = PROVIDER_PRESETS.find((preset) => preset.id === id) ?? PROVIDER_PRESETS[0]!
   chosenPresetId.value = found.id
   const baseId = found.providerId || 'custom-provider'
-  newProviderId.value = uniqueObjectKey(providersObj.value, baseId)
+  const suggestion = uniqueObjectKey(providersObj.value, baseId)
+  if (newProviderId.value === currentSuggestion.value) newProviderId.value = suggestion
+  currentSuggestion.value = suggestion
 }
 
 function buildPresetEntry(preset: ProviderPreset): JsonObject {
@@ -199,7 +220,7 @@ function confirmAddProvider(): void {
   const preset = PROVIDER_PRESETS.find((entry) => entry.id === chosenPresetId.value) ?? PROVIDER_PRESETS[0]!
   const created = buildPresetEntry(preset)
   openProviders.set(id, true)
-  adding.value = false
+  cancelAddProvider()
   emitDoc(setAt(props.doc, ['provider', id], created))
 }
 
@@ -467,8 +488,9 @@ function baseUrlPlaceholderFor(id: string): string {
           @keydown.enter.prevent="!$event.isComposing && confirmAddProvider()"
         />
       </FormRow>
+      <p v-if="pendingAddition()" role="status">{{ t('config.editor.pendingAddition') }}</p>
       <div class="add-panel-footer">
-        <DialogButton small :label="t('dialog.cancel')" @click="adding = false" />
+        <DialogButton small :label="t('dialog.cancel')" @click="cancelAddProvider" />
         <DialogButton
           small
           kind="primary"
