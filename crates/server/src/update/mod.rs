@@ -26,6 +26,8 @@ use crate::util::lock;
 pub use apply::{cleanup_stale_artifacts, run_apply_update};
 #[cfg(windows)]
 pub use managed::run_managed;
+#[cfg(windows)]
+pub(crate) use managed::{check_private, user_dacl};
 pub use resume::restore_after_update;
 
 #[cfg(all(test, windows, ref_setup_fixture))]
@@ -1081,13 +1083,14 @@ pub fn spawn_startup_check(hub: Arc<Hub>) {
             .clone()
             .or_else(|| std::env::current_dir().ok())
             .unwrap_or_else(|| PathBuf::from("."));
-        let cfg = tokio::task::spawn_blocking({
+        let guard = hub.config_files_lock.lock().await;
+        let result = tokio::task::spawn_blocking({
             let hub_cfg = hub.clone();
-            move || hub_cfg.load_config(&cwd)
+            move || hub_cfg.try_load_config(&cwd)
         })
-        .await
-        .ok();
-        if let Some(cfg) = cfg {
+        .await;
+        drop(guard);
+        if let Ok(Ok(cfg)) = result {
             hub.update.startup_check(&hub, &cfg).await;
         }
     });

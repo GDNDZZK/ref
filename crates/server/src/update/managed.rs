@@ -3,7 +3,7 @@
 mod handoff;
 mod process;
 
-pub(super) use handoff::check_private;
+pub(crate) use handoff::{check_private, user_dacl};
 pub(super) use process::is_receiver;
 
 use std::path::{Path, PathBuf};

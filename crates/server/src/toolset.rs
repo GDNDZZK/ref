@@ -1475,7 +1475,7 @@ mod tests {
         opts.config_loader =
             Arc::new(move |cwd| ref_config::load_in(None, &[], Some(&root), cwd, &|_| None));
         let hub = Hub::new(opts);
-        let init_cfg = hub.load_config(&work);
+        let init_cfg = hub.try_load_config(&work).expect("initial config");
         assert_eq!(init_cfg.default_agent, "build");
         let s = test_session("ses_reload", "ref", &work.to_string_lossy(), init_cfg);
         hub.insert_session(s.clone());

@@ -77,11 +77,13 @@ const SHUTDOWN_WAIT: Duration = Duration::from_secs(5);
 
 /// Loads the merged config for `cwd` off the async runtime.
 pub(crate) async fn load_config(hub: &Arc<Hub>, cwd: &str) -> Result<Config, String> {
+    let _guard = hub.config_files_lock.lock().await;
     let hub = hub.clone();
     let cwd = cwd.to_string();
-    tokio::task::spawn_blocking(move || hub.load_config(std::path::Path::new(&cwd)))
+    tokio::task::spawn_blocking(move || hub.try_load_config(std::path::Path::new(&cwd)))
         .await
-        .map_err(|e| format!("loading config failed: {e}"))
+        .map_err(|_| "Config loading was interrupted.".to_string())?
+        .map_err(|e| e.message)
 }
 
 /// The requested agent if usable, else the config default, else the first visible agent.

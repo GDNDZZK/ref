@@ -105,11 +105,11 @@ fn user_sid() -> Result<String> {
     Ok(sid.into_string()?)
 }
 
-fn user_dacl() -> Result<Vec<u8>> {
+pub(crate) fn user_dacl() -> Result<Vec<u8>> {
     Ok(format!("D:P(A;;GA;;;{})\0", user_sid()?).into_bytes())
 }
 
-pub(in crate::update) fn check_private(file: &File) -> Result<()> {
+pub(crate) fn check_private(file: &File) -> Result<()> {
     use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT};
     use windows_sys::Win32::Security::{
         ACCESS_ALLOWED_ACE, ACE_HEADER, DACL_SECURITY_INFORMATION, GetAce, INHERIT_ONLY_ACE,

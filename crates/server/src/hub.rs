@@ -303,7 +303,7 @@ pub struct Hub {
 impl Hub {
     pub fn new(opts: HubOptions) -> Arc<Hub> {
         if let Some(dir) = opts.config_dir.as_deref() {
-            crate::config_files::cleanup_incomplete(dir);
+            crate::subscription_store::cleanup(dir);
         }
         let update = Arc::new(crate::update::UpdateManager::new(
             opts.is_mock,
@@ -348,8 +348,26 @@ impl Hub {
         }
     }
 
-    pub(crate) fn load_config(&self, cwd: &Path) -> Config {
-        (self.opts.config_loader)(cwd)
+    pub(crate) fn try_load_config(&self, cwd: &Path) -> Result<Config, crate::api::ApiError> {
+        let Some(dir) = self.opts.config_dir.as_deref() else {
+            return Ok(self.load_config_locked(cwd));
+        };
+        let guard = crate::subscription_store::lock_read(dir)?;
+        crate::subscription_store::recover(&guard, crate::config_files::effective_home(self))?;
+        let config = self.load_config_locked(cwd);
+        guard.finish_read()?;
+        Ok(config)
+    }
+
+    /// For build_info, which already holds the subscription store lock.
+    pub(crate) fn load_config_locked(&self, cwd: &Path) -> Config {
+        let mut config = (self.opts.config_loader)(cwd);
+        if !config.warnings.is_empty()
+            && self.opts.config_dir.as_deref().is_some_and(crate::subscription_store::sensitive_warnings)
+        {
+            config.warnings = vec!["Configuration warnings were redacted for privacy.".into()];
+        }
+        config
     }
 
     pub(crate) fn next_run_id(&self) -> u64 {
