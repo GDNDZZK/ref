@@ -9,7 +9,7 @@ use std::mem::{offset_of, size_of, size_of_val};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Components, Path, PathBuf, Prefix};
 use std::ptr::{null, null_mut};
 use std::sync::Arc;
 use std::time::Duration;
@@ -34,6 +34,8 @@ use crate::{ErrorKind, MaintenanceError, R};
 const MAX_COMPONENT: usize = 255;
 const MAX_REL: usize = 1024;
 const CONTROL: &str = ".ref-setup";
+const WRITER: &str = "writer.lock";
+pub(crate) const WRITER_BUSY: &str = "acquire writer.lock";
 
 fn unsafe_path(stage: &'static str) -> MaintenanceError {
     MaintenanceError::new(ErrorKind::UnsafePath, stage)
@@ -83,7 +85,7 @@ fn device_name(name: &str) -> bool {
 }
 
 fn component(name: &str) -> R<()> {
-    let bad_char = |c: char| c.is_control() || "<>:\"/\\|?*~".contains(c);
+    let bad_char = |c: char| c.is_control() || "<>:\"/\\|?*".contains(c);
     if name.is_empty()
         || name.ends_with(['.', ' '])
         || name.encode_utf16().count() > MAX_COMPONENT
@@ -98,6 +100,9 @@ fn component(name: &str) -> R<()> {
 pub fn parse_rel(raw: &str) -> R<Rel> {
     if raw.encode_utf16().count() > MAX_REL {
         return Err(unsafe_path("relative path length"));
+    }
+    if raw.contains('~') {
+        return Err(unsafe_path("possible package short name"));
     }
     for part in raw.split('/') {
         component(part)?;
@@ -509,6 +514,10 @@ fn inspect(file: &File, path: &Path, user: &str, root: bool) -> R<(FileId, bool)
     check_streams(file, meta.Directory)?;
     check_acl(file, user, root)?;
     exact_path(file, path)?;
+    Ok((file_id(file)?, meta.Directory))
+}
+
+fn file_id(file: &File) -> R<FileId> {
     let info = info!(file, FileIdInfo, FILE_ID_INFO);
     let id = FileId {
         volume: info.VolumeSerialNumber,
@@ -517,7 +526,7 @@ fn inspect(file: &File, path: &Path, user: &str, root: bool) -> R<(FileId, bool)
     if id.id == [0; 16] || id.volume == 0 {
         return Err(unsafe_path("missing file identity"));
     }
-    Ok((id, meta.Directory))
+    Ok(id)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -526,6 +535,7 @@ pub(crate) enum Mode {
     Modify,
     SlotRead,
     SlotWrite,
+    TailSlot,
     // Uninstall only, after SlotRead reports Busy. Inno, not this metadata
     // handle, owns the deny-delete lock on its log.
     InnoData,
@@ -606,10 +616,13 @@ impl Node {
     }
 
     fn check_mutation(&self) -> R<()> {
-        if !matches!(self.mode, Mode::Modify | Mode::Exclusive) {
-            return Err(unsafe_path("mutation requires a delete handle"));
+        match self.mode {
+            Mode::Modify | Mode::Exclusive => (),
+            Mode::TailSlot if tail_slot(self.path()) => (),
+            _ => return Err(unsafe_path("mutation requires a delete handle")),
         }
         self.check()?;
+        check_movable(self)?;
         if self.is_dir() && !self.empty()? {
             return Err(conflict("nonempty directory"));
         }
@@ -628,7 +641,7 @@ fn relative(
     kind: u32,
 ) -> Result<File, NTSTATUS> {
     let mut name: Vec<_> = name.encode_utf16().collect();
-    let bytes = (name.len() * size_of::<u16>()) as u16;
+    let bytes = u16::try_from(name.len() * size_of::<u16>()).map_err(|_| STATUS_NAME_TOO_LONG)?;
     let string = UNICODE_STRING {
         Length: bytes,
         MaximumLength: bytes,
@@ -684,6 +697,12 @@ fn retry<T>(mut operation: impl FnMut() -> Result<T, NTSTATUS>) -> Result<T, NTS
     operation()
 }
 
+fn tail_slot(path: &Path) -> bool {
+    let name = path.file_name().and_then(|s| s.to_str());
+    let parent = path.parent().and_then(Path::file_name);
+    matches!(name, Some("owner.0" | "owner.1")) && parent == Some(CONTROL.as_ref())
+}
+
 fn existing(parent: &File, name: &str, mode: Mode) -> Result<File, NTSTATUS> {
     const ACCESS: u32 = READ | READ_CONTROL;
     let (access, share) = match mode {
@@ -692,6 +711,7 @@ fn existing(parent: &File, name: &str, mode: Mode) -> Result<File, NTSTATUS> {
         Mode::Read | Mode::SlotRead => (ACCESS, SHARE_RW),
         Mode::RunRead => (ACCESS, FILE_SHARE_READ),
         Mode::SlotWrite => (ACCESS | FILE_GENERIC_WRITE, FILE_SHARE_READ),
+        Mode::TailSlot => (ACCESS | FILE_GENERIC_WRITE | DELETE, FILE_SHARE_NONE),
         Mode::InnoData => (FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE, SHARE_ALL),
         Mode::Exclusive | Mode::Modify => (ACCESS | DELETE, FILE_SHARE_NONE),
         Mode::Probe => (ACCESS, SHARE_ALL),
@@ -710,6 +730,9 @@ fn existing(parent: &File, name: &str, mode: Mode) -> Result<File, NTSTATUS> {
 
 pub(crate) fn open(path: &Path, mode: Mode) -> R<Option<Node>> {
     let path = absolute(path)?;
+    if mode == Mode::TailSlot && !tail_slot(Path::new(&path)) {
+        return Err(unsafe_path("not an owner slot"));
+    }
     if mode == Mode::InnoData {
         let mut parts = path.rsplit('\\');
         let file = parts.next().unwrap();
@@ -740,7 +763,13 @@ pub(crate) fn open(path: &Path, mode: Mode) -> R<Option<Node>> {
         let mut file = match existing(&leaf.file, name, access) {
             Ok(file) => file,
             Err(STATUS_OBJECT_NAME_NOT_FOUND) => return Ok(None),
-            Err(status) => return Err(nt_error(status)),
+            Err(status) => {
+                let mut err = nt_error(status);
+                if access == Mode::Exclusive && name == WRITER && err.kind == ErrorKind::Busy {
+                    err.stage = WRITER_BUSY;
+                }
+                return Err(err);
+            }
         };
         if !ancestor && mode == Mode::Read {
             let meta = info!(file, FileStandardInfo, FILE_STANDARD_INFO);
@@ -769,34 +798,83 @@ pub(crate) fn open(path: &Path, mode: Mode) -> R<Option<Node>> {
     }))
 }
 
-/// Absence of the marker is a portable hint, not installation authorization.
-/// Do not require NTFS, trusted ownership, or any write access for this probe.
+fn probe_root(app: &Path) -> R<(PathBuf, Components<'_>)> {
+    let mut parts = app.components();
+    let Some(Component::Prefix(prefix)) = parts.next() else {
+        return Err(unsafe_path("marker root"));
+    };
+    match prefix.kind() {
+        Prefix::Disk(_) | Prefix::VerbatimDisk(_) => (),
+        Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share)
+            if !server.is_empty() && !share.is_empty() => (),
+        _ => return Err(unsafe_path("marker prefix")),
+    }
+    if parts.next() != Some(Component::RootDir) {
+        return Err(unsafe_path("marker root"));
+    }
+    let mut root = prefix.as_os_str().to_owned();
+    root.push(r"\");
+    Ok((root.into(), parts))
+}
+
+fn probe_ancestor(dir: &File) -> R<()> {
+    attributes(dir)?;
+    if !info!(dir, FileStandardInfo, FILE_STANDARD_INFO).Directory {
+        return Err(conflict("marker ancestor"));
+    }
+    Ok(())
+}
+
+fn probe_directory(root: File, parts: Components<'_>) -> R<Vec<File>> {
+    probe_ancestor(&root)?;
+    let mut chain = vec![root];
+    for part in parts {
+        let Component::Normal(name) = part else {
+            return Err(unsafe_path("marker ancestor"));
+        };
+        let name = name.to_str().ok_or_else(|| unsafe_path("marker encoding"))?;
+        if name.contains(['\0', ':', '/', '\\']) {
+            return Err(unsafe_path("marker component"));
+        }
+        let parent = chain.last().unwrap();
+        let access = FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+        let next = relative(parent, name, access, SHARE_RW, nt::FILE_OPEN, 0).map_err(nt_error)?;
+        probe_ancestor(&next)?;
+        chain.push(next);
+    }
+    Ok(chain)
+}
+
+/// Registration comparisons require a local, unaliased directory, not its DACL.
+pub(crate) fn directory_id(app: &Path) -> R<FileId> {
+    let path = absolute(app)?;
+    let app = Path::new(&path);
+    let (_, parts) = probe_root(app)?;
+    let chain = probe_directory(drive_root(&path[..3], false)?, parts)?;
+    let dir = chain.last().unwrap();
+    exact_path(dir, app)?;
+    file_id(dir)
+}
+
+/// Absence is a launch hint only. Do not require local media, NTFS or a trusted DACL.
 pub(crate) fn marker(app: &Path) -> R<bool> {
-    let app = absolute(app)?;
-    let mut path = PathBuf::from(&app[..3]);
-    let mut dir = drive_root(&app[..3], false)?;
-    let check_ntfs = ntfs(&dir)?;
-    let mut pins = Vec::new();
-    for name in app[3..].split('\\').filter(|s| !s.is_empty()) {
-        attributes(&dir)?;
-        if check_ntfs {
-            check_case(&dir)?;
+    let (root, parts) = probe_root(app)?;
+    let root = OpenOptions::new()
+        .read(true)
+        .access_mode(FILE_READ_ATTRIBUTES | SYNCHRONIZE)
+        .share_mode(SHARE_RW)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(root)?;
+    let chain = probe_directory(root, parts)?;
+    let dir = chain.last().unwrap();
+    // Filesystems without per-directory case sensitivity may not expose this class.
+    if let Err(err) = check_case(dir) {
+        match err.code.map(|n| n as u32) {
+            Some(ERROR_INVALID_PARAMETER | ERROR_INVALID_FUNCTION | ERROR_NOT_SUPPORTED) => (),
+            _ => return Err(err),
         }
-        let next = relative(&dir, name, READ, SHARE_RW, nt::FILE_OPEN, 0).map_err(nt_error)?;
-        attributes(&next)?;
-        if !info!(next, FileStandardInfo, FILE_STANDARD_INFO).Directory {
-            return Err(conflict("marker ancestor"));
-        }
-        path.push(name);
-        exact_path(&next, &path)?;
-        pins.push(dir);
-        dir = next;
     }
-    attributes(&dir)?;
-    if check_ntfs {
-        check_case(&dir)?;
-    }
-    match relative(&dir, CONTROL, READ, SHARE_ALL, nt::FILE_OPEN, 0) {
+    match relative(dir, CONTROL, READ, SHARE_ALL, nt::FILE_OPEN, 0) {
         Ok(_) => Ok(true),
         Err(STATUS_OBJECT_NAME_NOT_FOUND) => Ok(false),
         Err(status) => Err(nt_error(status)),
@@ -835,6 +913,9 @@ pub(crate) fn create(parent: &Node, name: &str, dir: bool) -> R<Node> {
 }
 
 pub(crate) fn move_new(mut node: Node, parent: &Node, name: &str) -> R<Node> {
+    if node.mode == Mode::TailSlot {
+        return Err(unsafe_path("cannot move owner slot"));
+    }
     let parents = parent.child_chain(name)?;
     if node.id().volume != parent.id().volume {
         return Err(unsafe_path("cross-volume move"));
@@ -960,11 +1041,27 @@ pub(crate) fn only_children(node: &Node, allowed: &[&str]) -> R<bool> {
 
 /// Ask for the directory rights without creating probes or changing its DACL.
 pub(crate) fn writable(dir: &Node) -> R<()> {
+    check_add_rights(dir, FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY)
+}
+
+pub(crate) fn can_add(parent: &Node, dir: bool) -> R<()> {
+    check_add_rights(parent, if dir { FILE_ADD_SUBDIRECTORY } else { FILE_ADD_FILE })
+}
+
+pub(crate) fn check_movable(node: &Node) -> R<()> {
+    let basic = info!(node.file(), FileBasicInfo, FILE_BASIC_INFO);
+    if basic.FileAttributes & FILE_ATTRIBUTE_READONLY != 0 {
+        return Err(conflict("read-only item"));
+    }
+    Ok(())
+}
+
+fn check_add_rights(dir: &Node, add: u32) -> R<()> {
     if !dir.is_dir() || dir.mode != Mode::Read {
         return Err(unsafe_path("expected a pinned directory"));
     }
     dir.check()?;
-    let rights = FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+    let rights = add | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
     let file = if let Some(parent) = dir.parents.last() {
         let name = dir
             .path()
@@ -987,8 +1084,7 @@ pub(crate) fn writable(dir: &Node) -> R<()> {
         unsafe { File::from_raw_handle(handle) }
     };
     attributes(&file)?;
-    let info = info!(file, FileIdInfo, FILE_ID_INFO);
-    if info.VolumeSerialNumber != dir.id().volume || info.FileId.Identifier != dir.id().id {
+    if file_id(&file)? != dir.id() {
         return Err(conflict("directory changed"));
     }
     Ok(())
@@ -1047,7 +1143,7 @@ pub(crate) fn check_writer(file: &File, path: &Path, id: FileId) -> R<()> {
         return Err(unsafe_path("writer access"));
     }
     let path = PathBuf::from(absolute(path)?);
-    if path.file_name() != Some("writer.lock".as_ref()) {
+    if path.file_name() != Some(WRITER.as_ref()) {
         return Err(unsafe_path("unexpected writer path"));
     }
     let actual = inspect(file, &path, &process_user(false)?, false)?;
@@ -1060,7 +1156,7 @@ pub(crate) fn check_writer(file: &File, path: &Path, id: FileId) -> R<()> {
         let kind = nt::FILE_NON_DIRECTORY_FILE;
         match relative(
             parent.file(),
-            "writer.lock",
+            WRITER,
             access | SYNCHRONIZE,
             SHARE_ALL,
             nt::FILE_OPEN,
@@ -1152,6 +1248,79 @@ mod tests {
 
     fn get(path: &Path, mode: Mode) -> Node {
         open(path, mode).unwrap().unwrap()
+    }
+
+    #[test]
+    fn marker_scope() {
+        for prefix in [r"Z:\", r"\\?\Z:\", r"\\host\share\", r"\\?\UNC\host\share\"] {
+            let path = Path::new(prefix).join("Tools~Preview");
+            let (drive, parts) = probe_root(&path).unwrap();
+            assert_eq!(drive, Path::new(prefix));
+            assert_eq!(parts.as_path(), Path::new("Tools~Preview"));
+        }
+        assert!(probe_root(Path::new(r"Z:relative")).is_err());
+        assert!(probe_root(Path::new(r"\\.\pipe\x")).is_err());
+        let root = sandbox();
+        let app = root.join("Tools~Preview");
+        assert!(marker(&app).is_err());
+        assert!(parse_rel("Tools~Preview/readme").is_err());
+        fs::create_dir(&app).unwrap();
+        assert!(!marker(&app).unwrap());
+        assert_eq!(directory_id(&app).unwrap(), get(&app, Mode::Read).id());
+        assert!(directory_id(&root.join("tools~preview")).is_err());
+        let file = app.join(".ReF-SeTuP");
+        fs::write(&file, b"residue").unwrap();
+        assert!(marker(&app).unwrap());
+        assert!(marker(&file).is_err());
+        fs::remove_file(file).unwrap();
+        fs::remove_dir(app).unwrap();
+        fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn check_only_the_required_add_right() {
+        let root = sandbox();
+        let user = process_user(false).unwrap();
+        for (mask, denied_dir) in [(FILE_ADD_FILE, false), (FILE_ADD_SUBDIRECTORY, true)] {
+            let path = root.join("limited");
+            let name: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
+            let descriptor = descriptor(&format!("D:P(D;;0x{mask:x};;;WD)(A;;FA;;;{user})"));
+            let attrs = SECURITY_ATTRIBUTES {
+                nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+                lpSecurityDescriptor: descriptor,
+                bInheritHandle: 0,
+            };
+            win(unsafe { CreateDirectoryW(name.as_ptr(), &attrs) }).unwrap();
+            unsafe { free_local(descriptor) }.unwrap();
+            let dir = get(&path, Mode::Read);
+            can_add(&dir, !denied_dir).unwrap();
+            let err = can_add(&dir, denied_dir).unwrap_err();
+            assert_eq!(err.code, Some(ERROR_ACCESS_DENIED as i32));
+            assert!(writable(&dir).is_err());
+            assert!(dir.empty().unwrap());
+            drop(dir);
+            fs::remove_dir(path).unwrap();
+        }
+        fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn read_only_preflight_preserves_attributes() {
+        let root = sandbox();
+        let path = root.join("old");
+        fs::write(&path, b"old").unwrap();
+        let original = fs::metadata(&path).unwrap().permissions();
+        let mut locked = original.clone();
+        locked.set_readonly(true);
+        fs::set_permissions(&path, locked).unwrap();
+        let item = get(&path, Mode::Read);
+        assert_eq!(check_movable(&item).unwrap_err().kind, ErrorKind::Conflict);
+        assert!(item.file().metadata().unwrap().permissions().readonly());
+        drop(item);
+        fs::set_permissions(&path, original).unwrap();
+        check_movable(&get(&path, Mode::Modify)).unwrap();
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(root).unwrap();
     }
 
     #[test]
@@ -1268,6 +1437,7 @@ mod tests {
         assert!(check_writer(read.file(), &path, id).is_err());
         let err = open(&path, Mode::Exclusive).unwrap_err();
         assert_eq!(err.kind, ErrorKind::Busy);
+        assert_eq!(err.stage, WRITER_BUSY);
         assert!(remove(read).is_err());
         let lock = get(&path, Mode::Exclusive);
         let inherited = lock.file().try_clone().unwrap();
@@ -1277,6 +1447,52 @@ mod tests {
         drop(inherited);
         remove(get(&path, Mode::Exclusive)).unwrap();
         assert!(open(&path, Mode::Read).unwrap().is_none());
+        fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn unrelated_sharing_errors_are_not_writer_contention() {
+        let root = sandbox();
+        let path = root.join("run.lock");
+        fs::write(&path, []).unwrap();
+        let run = get(&path, Mode::Exclusive);
+        let err = open(&path, Mode::Exclusive).unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Busy);
+        assert_ne!(err.stage, WRITER_BUSY);
+        drop(run);
+        let dir = get(&root, Mode::Modify);
+        let err = open(&root.join(WRITER), Mode::Exclusive).unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Busy);
+        assert_ne!(err.stage, WRITER_BUSY);
+        drop(dir);
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn tail_slot_reserves_only_existing_control_slots() {
+        let root = sandbox();
+        let control = root.join(CONTROL);
+        fs::create_dir(&control).unwrap();
+        for path in [root.join("owner.0"), control.join("owner.2"), control.join(WRITER)] {
+            assert!(open(&path, Mode::TailSlot).is_err());
+        }
+        for name in ["owner.0", "owner.1"] {
+            let path = control.join(name);
+            assert!(open(&path, Mode::TailSlot).unwrap().is_none());
+            fs::write(&path, b"slot").unwrap();
+            let read = get(&path, Mode::Read);
+            let id = read.id();
+            assert_eq!(open(&path, Mode::TailSlot).unwrap_err().kind, ErrorKind::Busy);
+            drop(read);
+            let reserved = get(&path, Mode::TailSlot);
+            assert_eq!(reserved.id(), id);
+            assert!(open(&path, Mode::SlotRead).is_err());
+            reserved.file().write_all(b"tail").unwrap();
+            reserved.file().sync_all().unwrap();
+            remove(reserved).unwrap();
+        }
+        fs::remove_dir(control).unwrap();
         fs::remove_dir(root).unwrap();
     }
 
@@ -1352,7 +1568,7 @@ mod tests {
     #[test]
     fn denied_access_is_not_absence() {
         let root = sandbox();
-        let path = root.join("denied");
+        let path = root.join(CONTROL);
         let name: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
         // Deny file data read while allowing deletion of this new test object.
         let user = process_user(false).unwrap();
@@ -1379,6 +1595,7 @@ mod tests {
         let err = open(&path, Mode::Read).unwrap_err();
         assert_eq!(err.kind, ErrorKind::Io);
         assert_eq!(err.code, Some(ERROR_ACCESS_DENIED as i32));
+        assert_eq!(marker(&root).unwrap_err().code, Some(ERROR_ACCESS_DENIED as i32));
         fs::remove_file(path).unwrap();
         fs::remove_dir(root).unwrap();
     }
