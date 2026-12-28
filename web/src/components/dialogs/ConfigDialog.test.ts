@@ -1405,6 +1405,13 @@ describe('ConfigDialog', () => {
       expect(d.state().raw).toBe(raw)
       expect(d.wrapper.text()).toContain('Undo reset')
       expect(d.state().marks).toHaveLength(1)
+      const edited = raw.replace('true', 'false')
+      await d.area().setValue(edited)
+      const changes = [hidden, pin('new', root, name, key)]
+      d.saveConfigFile.mockResolvedValueOnce(subscribed(edited, { revision: 'r2', changes }))
+      await shortcut('s')
+      expect(d.saveConfigFile.mock.calls).toEqual([['ref.json', edited, '/work', 'r1', []]])
+      expect(d.notices.notices).toHaveLength(1)
     } else await d.rejected(before)
     d.wrapper.unmount()
   })
@@ -1493,9 +1500,20 @@ describe('ConfigDialog', () => {
     const d = await resetDialog(subscribed('{"y":2}', { changes }), '{"retry":{"max_delay":1},"y":2}')
     await d.pick(1, result(restored, ['Y']), 'Y')
     expect(d.state().marks).toEqual([])
-    await d.area().setValue('{"retry":{"max_delay":2}}')
-    await d.pick(0, result(restored, ['Y']), ['retry', 'max_delay'], ['Y'])
-    expect(d.state().raw).toBe(restored)
+    const edited = '{"retry":{"max_delay":2}}'
+    await d.area().setValue(edited)
+    expect(d.state().marks[0]).toContain('retry.max_delay')
+    d.previewConfigReset.mockRejectedValueOnce(new RefResponseError('rejected', 'invalid_reset'))
+    await d.wrapper.get('[role="listitem"] button').trigger('click')
+    await flushPromises()
+    expect(d.previewConfigReset.mock.calls[1]?.slice(2)).toEqual([
+      edited,
+      ['Y'],
+      { kind: 'items', ids: [], draft_paths: [['retry', 'max_delay']] },
+    ])
+    expect(d.wrapper.text()).toContain('Cannot reset this selection')
+    expect(d.state().raw).toBe(edited)
+    expect(d.saveConfigFile).not.toHaveBeenCalled()
     d.wrapper.unmount()
   })
 
@@ -1773,6 +1791,9 @@ describe('ConfigDialog', () => {
     expect(nextKnownPaths(edits, next, [tomb('H')])).toEqual(next)
     expect(nextKnownPaths(edits, next, [row])).toBeUndefined()
     expect(nextKnownPaths(edits, next, [pin('new', 'z')])).toBeUndefined()
+    expect(nextKnownPaths(edits, old, [pin('H', 'a.b/c')])).toBeUndefined()
+    expect(nextKnownPaths(edits, old, [pin('H', 'a.b/c', '0')])).toBeUndefined()
+    expect(nextKnownPaths(edits, old, [pin('H', 'a.b/c', '0', 'x')])).toBeUndefined()
   })
 
   it('protects only proved roots and requires a readable, unique sent draft', () => {
@@ -1900,7 +1921,9 @@ describe('ConfigDialog', () => {
     const draft = left ? `{"n":2,${left}}` : '{"n":2}'
     const raw = right ? `{"n":1,${right}}` : '{"n":1}'
     const d = await resetDialog(subscribed('{"n":2,"x":1}', { changes: [pin('N', 'n')] }), draft)
-    const before = await d.pick(0, { ...result(raw, ['N']), changes: [leaf('x')] }, 'N')
+    const reply = result(raw, ['N'])
+    if (valid) reply.changes = [leaf('x')]
+    const before = await d.pick(0, reply, 'N')
     if (valid) {
       expect(d.state().raw).toBe(raw)
       expect(d.wrapper.text()).toContain('Undo reset')
