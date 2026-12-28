@@ -1648,7 +1648,7 @@ fn init_from_setup(archive: &Path, manifest: &Path, uninstall: &Path, created: b
     let owner = create_identity(&app, uninstall, &spec, created)?;
     let publish = || -> R<()> {
         #[cfg(ref_setup_fixture)]
-        if owner.app == Path::new(env!("REF_SETUP_FIXTURE_ROOT")).join("init-bound/ref") {
+        if owner.app == Path::new(env!("REF_SETUP_FIXTURE_ROOT")).join("init-bound").join("ref") {
             return Err(MaintenanceError::new(ErrorKind::Io, "state"));
         }
         let root = lock(&owner, true)?;
@@ -2055,7 +2055,7 @@ mod tests {
     #[cfg(ref_setup_fixture)]
     #[test]
     fn frozen_removal() {
-        let app = fixture_root().join("frozen_removal/ref");
+        let app = fixture_root().join("frozen_removal").join("ref");
         let owner = identity(&app).unwrap();
         let path = owner.control_path().join("entries.json");
         let original = std::fs::read(&path).unwrap();
@@ -2214,7 +2214,63 @@ mod tests {
         let status = std::process::Command::new(exe).current_dir(app).arg("--report").status().unwrap();
         assert_eq!(status.code(), Some(expected));
         assert_eq!(evidence(&owner.app), before);
-        assert_eq!(identity(&owner.app).unwrap(), *owner);
+        if expected != 40 { assert_eq!(identity(&owner.app).unwrap(), *owner); }
+    }
+
+    #[cfg(ref_setup_fixture)]
+    fn identity_faults(owner: &Identity) {
+        let before = evidence(&owner.app);
+        let control = owner.control_path();
+        let saved = fixture_root().join("generations").join("saved-original");
+        for name in ["identity.json", "owner.0", "owner.1", "run.lock", LAUNCHER] {
+            let path = control.join(name);
+            let original = required(&path, Mode::Read).unwrap().id();
+            std::fs::rename(&path, &saved).unwrap();
+            std::fs::copy(&saved, &path).unwrap();
+            assert_ne!(required(&path, Mode::Read).unwrap().id(), original);
+            assert_start(&owner.app, 40);
+            std::fs::remove_file(&path).unwrap();
+            std::fs::rename(&saved, &path).unwrap();
+            assert_eq!(required(&path, Mode::Read).unwrap().id(), original);
+        }
+        let mut foreign = owner.clone();
+        let digit = foreign.sid.pop().unwrap();
+        foreign.sid.push(if digit == '1' { '2' } else { '1' });
+        let path = control.join("identity.json");
+        let key = store::Key::existing(true).unwrap();
+        overwrite(&path, &serde_json::to_vec(&foreign).unwrap());
+        key.fixture_anchor(&foreign).unwrap();
+        assert_start(&owner.app, 40);
+        overwrite(&path, &serde_json::to_vec(owner).unwrap());
+        key.fixture_anchor(owner).unwrap();
+        assert_eq!(evidence(&owner.app), before);
+        assert_start(&owner.app, 42);
+    }
+
+    #[cfg(ref_setup_fixture)]
+    fn uncertain_writes(owner: &Identity, spec: &PackageSpec) {
+        use store::SlotFault;
+
+        for fault in [SlotFault::Write, SlotFault::Sync, SlotFault::Reread] {
+            let root = lock(owner, true).unwrap();
+            let before = load(&root).unwrap();
+            SlotFault::arm(fault);
+            let Err(error) = begin(&root, spec) else { panic!("missed slot fault") };
+            assert_eq!(error.kind, ErrorKind::Io);
+            let uncertain = evidence(&owner.app);
+            assert_eq!(recover(&root).unwrap_err().kind, ErrorKind::NeedsRecovery);
+            assert_eq!(evidence(&owner.app), uncertain);
+            drop(root);
+            let root = lock(owner, true).unwrap();
+            let active = load(&root).unwrap();
+            if fault == SlotFault::Write {
+                assert_eq!(active, before);
+            } else {
+                assert_eq!(active.phase, Phase::Preparing);
+                assert_eq!(recover(&root).unwrap().decision, Decision::Cancelled);
+            }
+            assert_eq!(load(&root).unwrap().current, before.current);
+        }
     }
 
     #[cfg(ref_setup_fixture)]
@@ -2222,7 +2278,7 @@ mod tests {
     fn start_vectors() {
         use std::process::{Command, Stdio};
 
-        let app = fixture_root().join("generations/ref");
+        let app = fixture_root().join("generations").join("ref");
         let owner = identity(&app).unwrap();
         let state = store::read(&owner).unwrap();
         TRUSTED.set((owner.clone(), state.current().unwrap().clone())).unwrap();
@@ -2246,6 +2302,7 @@ mod tests {
         let portable = fixture_root().join("ref-all-v0.0.1-".to_owned() + TARGET);
         assert_start(&portable, 41);
         assert!(!portable.join(CONTROL).try_exists().unwrap());
+        identity_faults(&owner);
         let gui = app.join("ref-gui.exe");
         let saved = fixture_root().join("generations/saved-gui");
         let before = evidence(&app);
@@ -2271,6 +2328,7 @@ mod tests {
         file.sync_all().unwrap();
         drop(file);
         let (zip, spec) = fixture_zip(2);
+        uncertain_writes(&owner, &spec);
         let mut root = lock(&owner, false).unwrap();
         let mut work = begin(&root, &spec).unwrap();
         assert_start(&app, 40);

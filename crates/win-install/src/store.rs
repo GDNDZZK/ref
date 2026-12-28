@@ -120,6 +120,17 @@ impl Key {
             && self.string("RefOwnerHash")? == hash.to_string())
     }
 
+    #[cfg(all(test, ref_setup_fixture))]
+    pub(super) fn fixture_anchor(&self, owner: &Identity) -> R<()> {
+        let app = Path::new(env!("REF_SETUP_FIXTURE_ROOT")).join("generations").join("ref");
+        ensure(owner.app == app && self.location()? == app)?;
+        let bytes = serde_json::to_vec(owner).map_err(|_| identity_error())?;
+        let sum = Digest(Sha256::digest(bytes).into());
+        self.set("RefOwnerHash", &sum.to_string())?;
+        self.flush()?;
+        self.anchors(owner.install_id, sum)
+    }
+
     pub fn bind_first(&self, owner: &Identity, hash: Digest, display: &str) -> R<()> {
         self.verify(owner)?;
         ensure(self.string("DisplayVersion")? == display
@@ -354,10 +365,40 @@ pub(crate) fn guard(owner: &Identity) -> R<()> {
     runnable(owner).map(drop)
 }
 
+#[cfg(all(test, ref_setup_fixture))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum SlotFault { Write, Sync, Reread }
+
+#[cfg(all(test, ref_setup_fixture))]
+std::thread_local! {
+    static NEXT_FAULT: std::cell::Cell<Option<SlotFault>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(all(test, ref_setup_fixture))]
+impl SlotFault {
+    pub(super) fn arm(self) {
+        assert!(NEXT_FAULT.replace(Some(self)).is_none());
+    }
+
+    fn fail(self) -> R<()> {
+        if NEXT_FAULT.get() == Some(self) {
+            NEXT_FAULT.set(None);
+            return Err(MaintenanceError::new(ErrorKind::Io, "state"));
+        }
+        Ok(())
+    }
+}
+
 fn write_slot(mut file: &File, bytes: &[u8], id: Id, index: usize) -> R<()> {
     file.seek(SeekFrom::Start(0))?;
+    #[cfg(all(test, ref_setup_fixture))]
+    SlotFault::Write.fail()?;
     file.write_all(bytes)?;
+    #[cfg(all(test, ref_setup_fixture))]
+    SlotFault::Sync.fail()?;
     file.sync_all()?;
+    #[cfg(all(test, ref_setup_fixture))]
+    SlotFault::Reread.fail()?;
     let got = read_slot(file, id, index)?.ok_or_else(recovery)?;
     if frame(&got)? != bytes {
         return Err(recovery());
