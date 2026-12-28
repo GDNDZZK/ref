@@ -2,12 +2,13 @@ mod common;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use common::*;
+use ref_llm::ApiKind::{self, Anthropic, OpenAIChat, OpenAIResponses};
 use ref_proto::{
     ImageData, MessageSource, Part, Request, Role, SessionEvent, SessionStatus, ToolState,
 };
 use ref_server::hub::Hub;
 use ref_server::session::{PermReply, Session};
-use serde_json::json;
+use serde_json::{Value, json};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -2248,6 +2249,356 @@ fn check_original(hub: &Hub, s: &Arc<Session>, original: &ImageData) {
         let json = serde_json::to_string(history).unwrap();
         assert!(!json.contains(&original.data) && !json.contains("file:///"));
     }
+}
+
+fn api_config(m: &Mock, api: ApiKind, vision: bool) -> ref_config::Config {
+    let mut cfg = config(&m.url);
+    let provider = cfg.providers.get_mut("mock").unwrap();
+    let name = match api {
+        OpenAIChat => "chat",
+        OpenAIResponses => "responses",
+        Anthropic => "anthropic",
+    };
+    provider.api = Some(name.into());
+    provider.models.get_mut("m").unwrap().images = vision;
+    cfg
+}
+
+fn api_success(api: ApiKind) -> Reply {
+    let events = match api {
+        OpenAIChat => return Reply::Text("ok".into()),
+        OpenAIResponses => vec![
+            json!({"type":"response.output_item.added","output_index":0,
+                   "item":{"type":"message","id":"a","role":"assistant","content":[]}}),
+            json!({"type":"response.output_text.delta","output_index":0,"delta":"ok"}),
+            json!({"type":"response.output_item.done","output_index":0,
+                   "item":{"type":"message","id":"a","role":"assistant",
+                           "content":[{"type":"output_text","text":"ok"}]}}),
+            json!({"type":"response.completed","response":{"status":"completed"}}),
+        ],
+        Anthropic => vec![
+            json!({"type":"message_start","message":{"role":"assistant","content":[]}}),
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok"}}),
+            json!({"type":"content_block_stop","index":0}),
+            json!({"type":"message_delta","delta":{"stop_reason":"end_turn"}}),
+            json!({"type":"message_stop"}),
+        ],
+    };
+    Reply::RawSse(events.iter().map(|ev| format!("data: {ev}\n\n")).collect())
+}
+
+fn wire_cases(api: ApiKind, mut read: Value) -> Vec<(Value, bool)> {
+    let force = |name: &str| match api {
+        OpenAIChat => json!({"type":"function","function":{"name":name}}),
+        OpenAIResponses => json!({"type":"function","name":name}),
+        Anthropic => json!({"type":"tool","name":name}),
+    };
+    let mut fake = read.clone();
+    match api {
+        OpenAIChat => fake["function"]["parameters"] = json!({}),
+        OpenAIResponses => fake["parameters"] = json!({}),
+        Anthropic => {
+            fake["input_schema"] = json!({});
+            read["cache_control"] = json!({"type":"ephemeral"});
+        }
+    }
+    let none = if api == Anthropic {
+        json!({"type":"none"})
+    } else {
+        json!("none")
+    };
+    let mut cases = vec![
+        (json!({}), true),
+        (json!({"body":{"tools":[read]}}), true),
+        (json!({"extraBody":{"tool_choice":force("read")}}), true),
+        (json!({"body":{"temperature":0.3}}), true),
+        (json!({"extraBody":{"tools":[]},"body":{"tools":[read]}}), true),
+        (json!({"extraBody":{"tools":[]}}), false),
+        (json!({"body":{"tools":null}}), false),
+        (json!({"body":{"tools":[fake]}}), false),
+        (json!({"body":{"tools":[read,read]}}), false),
+        (json!({"extraBody":{"tool_choice":none}}), false),
+        (json!({"body":{"tool_choice":null}}), false),
+        (json!({"body":{"tool_choice":force("context_window")}}), false),
+        (json!({"body":{"tool_choice":{"type":"function"}}}), false),
+        (json!({"extraBody":{"tools":[read]},"body":{"tools":[]}}), false),
+        (json!({"body":{"tools":[]},"extraBody":{"tools":[read]}}), api != Anthropic),
+        (json!({"tools":[]}), api == Anthropic),
+    ];
+    if api == Anthropic {
+        cases.extend([
+            (json!({"disableParallelToolUse":true}), true),
+            (json!({"body":{"tool_choice":{"type":"any"}}}), true),
+            (json!({"body":{"thinking":{"type":"adaptive"}}}), true),
+            (json!({"body":{"tool_choice":"auto"}}), false),
+            (json!({"extraBody":{"tool_choice":force("read")},
+                    "body":{"tool_choice":{"type":"auto"}}}), false),
+            (json!({"body":{"thinking":{"type":"adaptive"},"tool_choice":force("read")}}), false),
+            (json!({"body":{"thinking":{"type":"enabled","budget_tokens":1024},
+                            "tool_choice":{"type":"any"}}}), false),
+        ]);
+    } else {
+        cases.extend([
+            (json!({"parallelToolCalls":false}), true),
+            (json!({"tool_choice":"required"}), true),
+            (json!({"toolChoice":"none"}), false),
+            (json!({"function_call":"none"}), false),
+        ]);
+        for (name, allow) in [("read", true), ("context_window", false)] {
+            let list = json!({"mode":"auto","tools":[force(name)]});
+            let choice = if api == OpenAIChat {
+                json!({"type":"allowed_tools","allowed_tools":list})
+            } else {
+                json!({"type":"allowed_tools","mode":"auto","tools":list["tools"]})
+            };
+            cases.push((json!({"body":{"tool_choice":choice}}), allow));
+        }
+    }
+    cases
+}
+
+// Recover the ordered host definitions from an unmodified, real request. No
+// private engine or resolver entry point is needed for the empty-message control.
+fn wire_shell(api: ApiKind, s: &Session, baseline: &Value) -> ref_llm::Request {
+    let tools = baseline["tools"].as_array().unwrap();
+    if api == Anthropic {
+        assert!(tools.last().unwrap()["cache_control"] == json!({"type":"ephemeral"}));
+    }
+    let tools = tools
+        .iter()
+        .map(|tool| {
+            let def = if api == OpenAIChat {
+                &tool["function"]
+            } else {
+                tool
+            };
+            let schema = if api == Anthropic {
+                "input_schema"
+            } else {
+                "parameters"
+            };
+            ref_llm::ToolDef {
+                name: def["name"].as_str().unwrap().into(),
+                description: def["description"].as_str().unwrap().into(),
+                parameters: def[schema].clone(),
+            }
+        })
+        .collect();
+    ref_llm::Request {
+        system: s.lock().system.clone().unwrap(),
+        messages: vec![],
+        tools,
+        session_id: s.id.clone(),
+    }
+}
+
+fn wire_control(api: ApiKind, vision: bool, shell: &ref_llm::Request, options: &Value) -> Value {
+    let provider = ref_llm::Provider {
+        id: "mock".into(),
+        api,
+        base_url: "http://127.0.0.1".into(),
+        api_key: None,
+        headers: Default::default(),
+        proxy: ref_llm::ProxySetting::Direct,
+        set_cache_key: api == OpenAIResponses,
+        chunk_timeout: TIMEOUT,
+    };
+    let model = ref_llm::Model {
+        id: "m".into(),
+        context: MOCK_CONTEXT,
+        output: 0,
+        images: vision,
+        reasoning: false,
+        options: options.as_object().unwrap().clone(),
+        temperature: None,
+        top_p: None,
+    };
+    ref_llm::build_body(&provider, &model, shell)
+        .unwrap_or_else(|_| panic!("wire control failed"))
+}
+
+const WIRE_TEXT: &str = "file:user-authored [Image 7] then [Image 2]";
+
+fn wire_slots(body: &Value, hub: &Hub, images: &[ImageData], vision: bool, allow: bool) -> bool {
+    let text = body.to_string();
+    assert!(text.contains(WIRE_TEXT) && !text.contains("blob:v1:"));
+    let mut rest = text.as_str();
+    let mut matches = text.matches("file:///").count() == if allow { 2 } else { 0 };
+    for (i, image) in images.iter().enumerate() {
+        assert_eq!(text.matches(&image.data).count(), usize::from(vision));
+        if i > 0 && allow {
+            let prefix = format!("![image{}](", [2, 7][i - 1]);
+            let Some((_, marker)) = rest.split_once(&prefix) else {
+                return false;
+            };
+            let (uri, after) = marker.split_once(')').expect("closed marker");
+            let path = reqwest::Url::parse(uri).unwrap().to_file_path().unwrap();
+            matches &= path == dunce::canonicalize(original_path(hub, image)).unwrap();
+            rest = after;
+        }
+        if vision {
+            rest = rest.split_once(&image.data).expect("ordered visual slot").1;
+        }
+    }
+    let omitted = if vision {
+        0
+    } else if allow {
+        1
+    } else {
+        images.len()
+    };
+    matches && text.matches("[image omitted:").count() == omitted
+}
+
+const WIRE_VARIANT: &str = "wire";
+
+fn wire_options(mut cfg: ref_config::Config, layer: u8, options: &Value) -> ref_config::Config {
+    let provider = cfg.providers.get_mut("mock").unwrap();
+    let model = provider.models.get_mut("m").unwrap();
+    let values = options.as_object().unwrap().clone();
+    match layer {
+        0 => model.options = values,
+        1 => cfg.agents.get_mut(BUILD).unwrap().options = values,
+        _ => {
+            // Override lower-priority values without reordering body vs extraBody.
+            if options.pointer("/body/tools").is_some() && !values.contains_key("extraBody") {
+                model.options = json!({"body":{"tools":null}}).as_object().unwrap().clone();
+                cfg.agents.get_mut(BUILD).unwrap().options =
+                    json!({"body":{"tools":[]}}).as_object().unwrap().clone();
+            }
+            *model.variants.get_mut(WIRE_VARIANT).unwrap() = values;
+        }
+    }
+    cfg
+}
+
+async fn wire_matrix(api: ApiKind, vision: bool) -> usize {
+    let m = mock(Arc::new(move |_, _| api_success(api))).await;
+    let mut base = api_config(&m, api, vision);
+    base.model.as_mut().unwrap().variant = Some(WIRE_VARIANT.into());
+    let provider = base.providers.get_mut("mock").unwrap();
+    let model = provider.models.get_mut("m").unwrap();
+    model
+        .variants
+        .insert(WIRE_VARIANT.into(), Default::default());
+    let live = Arc::new(std::sync::Mutex::new(base.clone()));
+    let (hub, work) = hub_with(base.clone(), "wire", |opts| {
+        let live = live.clone();
+        opts.retry_limit = Some(1);
+        opts.config_loader = Arc::new(move |_| live.lock().unwrap().clone());
+    });
+    let s = session(&hub, &work, MAIN_SESSION, BUILD).await;
+    let conn = hello_conn(&hub);
+    let images = [tiny_png(80), tiny_png(81), tiny_png(82)];
+    s.lock().messages.push(ref_server::session::user_message(
+        MessageSource::Human,
+        "legacy".into(),
+        vec![images[0].clone()],
+    ));
+    call(&hub, &conn, image_prompt(&s, WIRE_TEXT, &images[1..])).await;
+    wait_idle(&s).await;
+    assert!(last_text(&s) == "ok" && s.info().last_error.is_none());
+    assert_eq!(m.count(), 1);
+    let baseline = m.bodies.lock().unwrap().pop().unwrap();
+    assert!(wire_slots(&baseline, &hub, &images, vision, true));
+    let shell = wire_shell(api, &s, &baseline);
+    let index = shell.tools.iter().position(|t| t.name == "read").unwrap();
+    let read = baseline["tools"][index].clone();
+    let mut mismatches = 0;
+    for (options, allow) in wire_cases(api, read) {
+        let projected = wire_control(api, vision, &shell, &options);
+        for layer in 0..3 {
+            *live.lock().unwrap() = wire_options(base.clone(), layer, &options);
+            call(&hub, &conn, image_prompt(&s, "again", &[])).await;
+            wait_idle(&s).await;
+            assert!(last_text(&s) == "ok" && s.info().last_error.is_none());
+            assert_eq!(m.count(), 1);
+            let body = m.bodies.lock().unwrap().pop().unwrap();
+            for key in [
+                "tools",
+                "tool_choice",
+                "thinking",
+                "system",
+                "instructions",
+                "temperature",
+                "parallel_tool_calls",
+                "toolChoice",
+                "function_call",
+            ] {
+                assert!(
+                    body.get(key) == projected.get(key),
+                    "shell projection mismatch"
+                );
+            }
+            if api == OpenAIChat {
+                assert!(body["messages"][0] == projected["messages"][0]);
+            }
+            mismatches += usize::from(!wire_slots(&body, &hub, &images, vision, allow));
+        }
+    }
+    assert_eq!(m.titles().len(), 1);
+    assert_private(&m.titles()[0].to_string(), &private_needles(&hub, &images[1]));
+    mismatches
+}
+
+async fn large_original_read_boundary() {
+    use rand::{RngCore, SeedableRng};
+
+    const WIDTH: u32 = 2048;
+    const HEIGHT: u32 = 1800;
+    const READ_LIMIT: usize = 10 << 20;
+    let mut pixels = vec![0; (WIDTH * HEIGHT * 3) as usize];
+    rand::rngs::StdRng::seed_from_u64(17).fill_bytes(&mut pixels);
+    let pixels = image::RgbImage::from_raw(WIDTH, HEIGHT, pixels).unwrap();
+    let mut bytes = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgb8(pixels)
+        .write_to(&mut bytes, image::ImageFormat::Png)
+        .unwrap();
+    assert!(bytes.get_ref().len() > READ_LIMIT);
+    let image = ImageData::new("image/png", STANDARD.encode(bytes.into_inner()));
+    let native = Arc::new(std::sync::OnceLock::<String>::new());
+    let arg = native.clone();
+    let m = mock(Arc::new(move |n, _| match n {
+        0 => Reply::Tools(vec![tool(
+            "large",
+            "read",
+            json!({"path":arg.get().unwrap(), "purpose":"size boundary"}),
+        )]),
+        _ => Reply::Text("ok".into()),
+    }))
+    .await;
+    let (hub, work) = hub(config(&m.url), "large-original");
+    let s = session(&hub, &work, MAIN_SESSION, BUILD).await;
+    let path = original_path(&hub, &image);
+    assert!(native.set(path.to_string_lossy().into_owned()).is_ok());
+    call(&hub, &hello_conn(&hub), image_prompt(&s, "large", &[image])).await;
+    wait_idle(&s).await;
+    let bodies = m.bodies();
+    assert_eq!(bodies.len(), 2);
+    assert!(bodies[0].to_string().contains("![image1](file:///"));
+    let args = json!({"path":native.get().unwrap(), "purpose":"size boundary"});
+    let replay = &non_system(&bodies[1])[1]["tool_calls"][0]["function"]["arguments"];
+    assert!(*replay == args.to_string());
+    assert!(
+        tool_results(&bodies[1])[0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("Image file too large:")
+    );
+}
+
+#[tokio::test]
+async fn attachment_paths_follow_wire_tools() {
+    let _fixture = ATTACHMENT_FIXTURE.lock().await;
+    let mut mismatches = 0;
+    for api in [OpenAIChat, OpenAIResponses, Anthropic] {
+        for vision in [true, false] {
+            mismatches += wire_matrix(api, vision).await;
+        }
+    }
+    large_original_read_boundary().await;
+    assert_eq!(mismatches, 0, "wire path decisions");
 }
 
 #[tokio::test]
