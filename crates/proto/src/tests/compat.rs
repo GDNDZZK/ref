@@ -3,6 +3,39 @@
 use crate::*;
 use serde_json::json;
 
+#[test]
+fn markdown_image_ids_are_disjoint() {
+    let digest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    let id = format!("a:b:m2:{digest}");
+    assert_eq!(parse_markdown_image_id(&id), Some(("a:b", 2, digest)));
+    assert_eq!(image_message_id(&id), Some("a:b"));
+    assert!(parse_image_id(&id).is_none());
+    assert!(parse_goal_image_id(&id).is_none());
+    assert!(parse_markdown_image_id(&image_id("a:b", 0, 1)).is_none());
+    assert!(parse_markdown_image_id(&goal_image_id("a:b", 1)).is_none());
+    assert!(parse_markdown_image_id(&format!("a:m0:{digest}")).is_some());
+    for prefix in [
+        ":m0",
+        "a:m",
+        "a:m00",
+        "a:m02",
+        "a:m+2",
+        "a:m-1",
+        "a:M2",
+        "a:m18446744073709551616",
+    ] {
+        assert!(parse_markdown_image_id(&format!("{prefix}:{digest}")).is_none());
+    }
+    for bad in [
+        digest.to_uppercase(),
+        digest[..63].to_string(),
+        format!("{digest}0"),
+        "g".repeat(64),
+    ] {
+        assert!(parse_markdown_image_id(&format!("a:m2:{bad}")).is_none());
+    }
+}
+
 /// Protocol 1 clients know no notifications: their `hello` has no `notify` field.
 #[test]
 fn hello_without_notify_still_parses() {

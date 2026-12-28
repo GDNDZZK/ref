@@ -1,6 +1,6 @@
 //! WebSocket accept (IP allow-list + token check before upgrade), per-connection reader/writer.
 
-use crate::hub::{Conn, Hub};
+use crate::hub::{Conn, Hub, PreviewPermits};
 use crate::util::lock;
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
@@ -281,8 +281,9 @@ fn spawn_writer(
                 conn.kill.cancel();
                 return;
             }
-            for f in conn.out.drain() {
-                let txt = serde_json::to_string(&f).expect("ServerFrame serializes");
+            let batch = conn.out.take();
+            for (f, _) in &batch {
+                let txt = serde_json::to_string(f).expect("ServerFrame serializes");
                 if sink.feed(WsMsg::text(txt)).await.is_err() {
                     conn.kill.cancel();
                     return;
@@ -351,6 +352,13 @@ async fn read_loop(
             }
             continue;
         }
+        if let Request::GetImage { image_id, .. } = &frame.req
+            && ref_proto::parse_markdown_image_id(image_id).is_some()
+            && !conn.lock().readonly
+        {
+            dispatch_preview(hub, conn, frame);
+            continue;
+        }
         if !conn.lock().readonly && is_async_update_request(&frame.req) {
             let hub = hub.clone();
             let conn = conn.clone();
@@ -361,12 +369,12 @@ async fn read_loop(
                     r = crate::api::handle(&hub, &conn, req) => r,
                     _ = hub.shutdown.cancelled() => return,
                 };
-                send_rpc_result(&conn, id, res);
+                send_rpc_result(&conn, id, res, None);
             });
             continue;
         }
         let res = crate::api::handle(hub, conn, frame.req).await;
-        send_rpc_result(conn, frame.id, res);
+        send_rpc_result(conn, frame.id, res, None);
     }
 }
 
@@ -529,6 +537,30 @@ fn finish(hub: &Arc<Hub>, conn: &Arc<Conn>) {
     hub.remove_conn(conn.id);
 }
 
+fn dispatch_preview(hub: &Arc<Hub>, conn: &Arc<Conn>, frame: ClientFrame) {
+    let permits = conn.preview_slots.clone().try_acquire_owned().and_then(|c| {
+        hub.preview_slots
+            .clone()
+            .try_acquire_owned()
+            .map(|h| (c, h))
+    });
+    let Ok(permits) = permits else {
+        let busy = crate::markdown_preview::PreviewError::Busy;
+        send_rpc_result(conn, frame.id, Err(busy.into()), None);
+        return;
+    };
+    let (hub, conn) = (hub.clone(), conn.clone());
+    tokio::spawn(async move {
+        let res = tokio::select! {
+            biased;
+            _ = conn.kill.cancelled() => return,
+            _ = hub.shutdown.cancelled() => return,
+            r = crate::api::handle(&hub, &conn, frame.req) => r,
+        };
+        send_rpc_result(&conn, frame.id, res, Some(permits));
+    });
+}
+
 fn is_async_update_request(req: &Request) -> bool {
     matches!(
         req,
@@ -539,9 +571,14 @@ fn is_async_update_request(req: &Request) -> bool {
     )
 }
 
-fn send_rpc_result(conn: &Conn, id: Option<u64>, res: Result<Value, crate::api::ApiError>) {
+fn send_rpc_result(
+    conn: &Conn,
+    id: Option<u64>,
+    res: Result<Value, crate::api::ApiError>,
+    permits: Option<PreviewPermits>,
+) {
     if let Some(id) = id {
-        conn.send(match res {
+        let reply = match res {
             Ok(result) => ServerFrame::Response {
                 id,
                 ok: true,
@@ -550,7 +587,8 @@ fn send_rpc_result(conn: &Conn, id: Option<u64>, res: Result<Value, crate::api::
                 code: None,
             },
             Err(e) => err_frame(id, e),
-        });
+        };
+        conn.out.enqueue(reply, permits);
     } else if let Err(e) = res {
         conn.send(ServerFrame::Toast {
             level: ref_proto::ToastLevel::Error,

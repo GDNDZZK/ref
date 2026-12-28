@@ -1275,8 +1275,23 @@ async fn messages(
     }))
 }
 
-/// The full data of an image that history pages carry as a stub.
-async fn get_image(hub: &Arc<Hub>, conn: &Conn, session_id: String, image_id: String) -> Reply {
+/// Stored images and on-demand previews have separate authorization and lookup rules.
+async fn get_image(hub: &Arc<Hub>, conn: &Arc<Conn>, session_id: String, image_id: String) -> Reply {
+    if let Some((mid, part, digest)) = ref_proto::parse_markdown_image_id(&image_id) {
+        if conn.lock().readonly {
+            return Err(ApiError::coded(
+                ref_proto::ERR_READ_ONLY,
+                "This connection is read-only (observer mode).",
+            ));
+        }
+        let image = crate::markdown_preview::get(hub, conn, &session_id, mid, part, digest).await?;
+        return Ok(json!({ "image": image }));
+    }
+    if ref_proto::parse_image_id(&image_id).is_none()
+        && ref_proto::parse_goal_image_id(&image_id).is_none()
+    {
+        return Err(crate::markdown_preview::PreviewError::Unbound.into());
+    }
     if conn.lock().readonly {
         let _ = live(hub, &session_id)?;
     }

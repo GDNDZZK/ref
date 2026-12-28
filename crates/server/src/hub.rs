@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 use tokio_util::sync::CancellationToken;
 
 pub type ConfigLoader = Arc<dyn Fn(&Path) -> Config + Send + Sync>;
@@ -30,6 +30,11 @@ const SESSIONS_DEBOUNCE: Duration = Duration::from_millis(100);
 
 /// Max queued frames per connection before it is dropped as too slow.
 const MAX_QUEUE: usize = 10_000;
+
+const GLOBAL_PREVIEWS: usize = 4;
+const CONNECTION_PREVIEWS: usize = 2;
+pub(crate) type PreviewPermits = (OwnedSemaphorePermit, OwnedSemaphorePermit);
+type QueuedFrame = (ServerFrame, Option<PreviewPermits>);
 
 #[derive(Clone)]
 pub struct HubOptions {
@@ -91,13 +96,17 @@ pub fn default_config_dir() -> Option<PathBuf> {
 /// Outgoing frame queue of one connection (coalesces consecutive deltas).
 #[derive(Default)]
 pub struct OutQueue {
-    inner: Mutex<VecDeque<ServerFrame>>,
+    inner: Mutex<VecDeque<QueuedFrame>>,
     pub notify: Notify,
     pub overflow: AtomicBool,
 }
 
 impl OutQueue {
     pub fn push(&self, f: ServerFrame) {
+        self.enqueue(f, None);
+    }
+
+    pub(crate) fn enqueue(&self, f: ServerFrame, permits: Option<PreviewPermits>) {
         let mut q = lock(&self.inner);
         if let ServerFrame::Event {
             session_id,
@@ -108,7 +117,7 @@ impl OutQueue {
                     delta,
                 },
         } = &f
-            && let Some(ServerFrame::Event {
+            && let Some((ServerFrame::Event {
                 session_id: s2,
                 event:
                     SessionEvent::Delta {
@@ -116,7 +125,7 @@ impl OutQueue {
                         index: i2,
                         delta: d2,
                     },
-            }) = q.back_mut()
+            }, _)) = q.back_mut()
             && s2 == session_id
             && m2 == message_id
             && i2 == index
@@ -132,7 +141,7 @@ impl OutQueue {
                 _ => {}
             }
         }
-        q.push_back(f);
+        q.push_back((f, permits));
         if q.len() > MAX_QUEUE {
             self.overflow.store(true, Ordering::SeqCst);
         }
@@ -141,14 +150,19 @@ impl OutQueue {
     }
 
     pub fn drain(&self) -> Vec<ServerFrame> {
-        lock(&self.inner).drain(..).collect()
+        self.take().into_iter().map(|(frame, _)| frame).collect()
+    }
+
+    /// Keep permits attached until the writer has actually sent the large replies.
+    pub(crate) fn take(&self) -> VecDeque<QueuedFrame> {
+        std::mem::take(&mut *lock(&self.inner))
     }
 
     /// True if every queued frame is a delta (worth waiting a bit to coalesce more).
     pub(crate) fn only_deltas(&self) -> bool {
         let q = lock(&self.inner);
         !q.is_empty()
-            && q.iter().all(|f| {
+            && q.iter().all(|(f, _)| {
                 matches!(
                     f,
                     ServerFrame::Event {
@@ -203,6 +217,7 @@ pub struct Conn {
     pub out: OutQueue,
     pub st: Mutex<ConnState>,
     pub kill: CancellationToken,
+    pub(crate) preview_slots: Arc<Semaphore>,
 }
 
 impl Conn {
@@ -265,6 +280,7 @@ pub struct Hub {
     next_run: AtomicU64,
     next_stamp: AtomicU64,
     pub shutdown: CancellationToken,
+    pub(crate) preview_slots: Arc<Semaphore>,
     dirty: Arc<Notify>,
     idle: Mutex<IdleState>,
     pub(crate) peer_msgs: Mutex<HashMap<String, PeerRecord>>,
@@ -298,6 +314,7 @@ impl Hub {
             next_run: AtomicU64::new(1),
             next_stamp: AtomicU64::new(1),
             shutdown: CancellationToken::new(),
+            preview_slots: Arc::new(Semaphore::new(GLOBAL_PREVIEWS)),
             dirty: Arc::new(Notify::new()),
             idle: Mutex::new(IdleState::default()),
             peer_msgs: Mutex::new(HashMap::new()),
@@ -550,6 +567,7 @@ impl Hub {
                 ..ConnState::default()
             }),
             kill: CancellationToken::new(),
+            preview_slots: Arc::new(Semaphore::new(CONNECTION_PREVIEWS)),
         });
         lock(&self.conns).insert(id, c.clone());
         c

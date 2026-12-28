@@ -13,6 +13,7 @@ mod images;
 pub mod instance;
 pub(crate) mod instructions;
 pub mod last_open;
+mod markdown_preview;
 mod mcp;
 pub mod mock;
 mod models;

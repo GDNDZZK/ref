@@ -3230,15 +3230,21 @@ version = "0.3.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
+ "brotli",
  "chrono",
  "clap",
  "dirs",
  "dunce",
+ "flate2",
  "futures-util",
+ "gif",
  "globset",
+ "hyper-util",
  "ignore",
  "image",
  "libc",
+ "percent-encoding",
+ "pulldown-cmark",
  "rand 0.9.5",
  "ref-client",
  "ref-config",
@@ -3258,6 +3264,7 @@ dependencies = [
  "tokio-util",
  "tracing",
  "tracing-subscriber",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

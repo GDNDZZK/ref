@@ -549,6 +549,22 @@ pub fn parse_goal_image_id(id: &str) -> Option<(&str, usize)> {
     Some((it.next()?, n))
 }
 
+/// `<message id>:m<part index>:<lowercase SHA-256 of the parsed Markdown destination>`.
+/// This locates a candidate; the server must still bind and authorize it.
+pub fn parse_markdown_image_id(id: &str) -> Option<(&str, usize, &str)> {
+    let mut fields = id.rsplitn(3, IMAGE_ID_SEPARATOR);
+    let digest = fields.next()?;
+    let index = fields.next()?.strip_prefix('m')?;
+    let message = fields.next()?;
+    if message.is_empty() || index.starts_with('+') || (index.len() > 1 && index.starts_with('0')) {
+        return None;
+    }
+    if digest.len() != 64 || !digest.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return None;
+    }
+    Some((message, index.parse().ok()?, digest))
+}
+
 /// Message id part of an image stub id (see [`ImageData::id`]).
 pub fn image_message_id(image_id: &str) -> Option<&str> {
     image_id.rsplitn(3, IMAGE_ID_SEPARATOR).nth(2)
@@ -1380,7 +1396,7 @@ pub enum Request {
         #[serde(default)]
         limit: Option<u32>,
     },
-    /// Bytes of an image stub (see `ImageData`). -> `{image: ImageData}`
+    /// Stored image stub or bound Markdown preview (see `parse_markdown_image_id`). -> `{image: ImageData}`
     GetImage {
         session_id: String,
         image_id: String,

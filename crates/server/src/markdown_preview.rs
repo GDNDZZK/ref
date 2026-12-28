@@ -1,0 +1,273 @@
+//! On-demand previews are capabilities of live, subscribed frontends, not arbitrary paths.
+
+mod decode;
+mod https;
+mod local;
+
+use crate::api::ApiError;
+use crate::hub::{Conn, Hub};
+use crate::session::Session;
+use pulldown_cmark::{CowStr, Event, Options, Parser, Tag, TagEnd};
+use ref_config::{Action, Config};
+use ref_proto::{ImageData, Message, Part, Role};
+use reqwest::Url;
+use sha2::{Digest, Sha256};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use tokio::sync::Semaphore;
+
+const MAX_BYTES: usize = 20 << 20;
+const MAX_MARKDOWN: usize = 4 << 20;
+// Blocking tasks can outlive a cancelled RPC. Bound them independently of socket slots.
+static WORKERS: Semaphore = Semaphore::const_new(4);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PreviewError {
+    Unbound,
+    Permission,
+    Unavailable,
+    Redirect,
+    Timeout,
+    Limit,
+    InvalidImage,
+    Busy,
+}
+
+use PreviewError::*;
+type Result<T> = std::result::Result<T, PreviewError>;
+
+impl From<PreviewError> for ApiError {
+    fn from(error: PreviewError) -> Self {
+        let (code, message) = match error {
+            Unbound => ("preview_unbound", "Image is not bound to this message."),
+            Permission => ("preview_permission", "Image preview is not allowed."),
+            Unavailable => ("preview_unavailable", "Image is unavailable."),
+            Redirect => ("preview_redirect", "Invalid image redirect."),
+            Timeout => ("preview_timeout", "Image request timed out."),
+            Limit => ("preview_limit", "Image exceeds preview limits."),
+            InvalidImage => ("preview_invalid_image", "Invalid or unsupported image."),
+            Busy => ("preview_busy", "Image preview is busy."),
+        };
+        Self::coded(code, message)
+    }
+}
+
+async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
+    let permit = WORKERS.try_acquire().map_err(|_| Busy)?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        f()
+    })
+    .await
+    .map_err(|_| Unavailable)?
+}
+
+fn limited_read(reader: impl Read) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    reader
+        .take(MAX_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| Unavailable)?;
+    if bytes.len() > MAX_BYTES {
+        return Err(Limit);
+    }
+    Ok(bytes)
+}
+
+struct Binding {
+    hub: Arc<Hub>,
+    conn: Arc<Conn>,
+    session: Arc<Session>,
+    mid: String,
+    part: usize,
+    cfg: Arc<Config>,
+    cwd: String,
+    agent: String,
+}
+
+impl Binding {
+    fn text<'a>(&self, message: &'a Message) -> Result<&'a str> {
+        if message.id != self.mid || message.role != Role::Assistant {
+            return Err(Unbound);
+        }
+        if message.time_end.is_none() || message.error.is_some() {
+            return Err(Unbound);
+        }
+        let Some(Part::Text { text, .. }) = message.parts.get(self.part) else {
+            return Err(Unbound);
+        };
+        if text.len() > MAX_MARKDOWN {
+            return Err(Limit);
+        }
+        Ok(text)
+    }
+
+    fn check_subscription(&self) -> Result<()> {
+        if self.conn.kill.is_cancelled() || self.hub.shutdown.is_cancelled() {
+            return Err(Unbound);
+        }
+        let sid = &self.session.id;
+        let current = self.hub.session(sid).ok_or(Unbound)?;
+        if !Arc::ptr_eq(&current, &self.session) {
+            return Err(Unbound);
+        }
+        let c = self.conn.lock();
+        let subscribed = c.fg.contains(sid) || c.watch.contains(sid) || c.watch_all;
+        if !c.hello || !c.frontend || c.readonly || !subscribed {
+            return Err(Unbound);
+        }
+        Ok(())
+    }
+
+    /// Only query SQLite for messages strictly preceding the live window. Recheck after
+    /// storage I/O: undo can move the window, or bring the message back into memory.
+    fn current_text(&self) -> Result<String> {
+        let mut history = None;
+        loop {
+            self.check_subscription()?;
+            let st = self.session.lock();
+            if st.closed || !Arc::ptr_eq(&self.cfg, &st.cfg) {
+                return Err(Unbound);
+            }
+            if self.cwd != st.info.cwd || self.agent != st.info.agent {
+                return Err(Unbound);
+            }
+            if let Some(msg) = st.messages.iter().rev().find(|m| m.id == self.mid) {
+                return self.text(msg).map(str::to_owned);
+            }
+            let start = st.window_start_seq;
+            drop(st);
+            if let Some((seq, msg)) = history {
+                if seq >= start {
+                    return Err(Unbound);
+                }
+                return self.text(&msg).map(str::to_owned);
+            }
+            if start == 0 {
+                return Err(Unbound);
+            }
+            let sid = &self.session.id;
+            let store = &self.hub.store;
+            let seq = store
+                .message_seq(sid, &self.mid)
+                .map_err(|_| Unavailable)?
+                .filter(|seq| *seq < start)
+                .ok_or(Unbound)?;
+            let msg = store
+                .load_message(sid, &self.mid)
+                .map_err(|_| Unavailable)?
+                .ok_or(Unbound)?;
+            history = Some((seq, msg));
+        }
+    }
+}
+
+struct Preview {
+    binding: Binding,
+    text: String,
+}
+
+impl Preview {
+    fn recheck(&self) -> Result<()> {
+        if self.binding.current_text()? != self.text {
+            return Err(Unbound);
+        }
+        Ok(())
+    }
+}
+
+pub(crate) async fn get(
+    hub: &Arc<Hub>,
+    conn: &Arc<Conn>,
+    sid: &str,
+    mid: &str,
+    part: usize,
+    digest: &str,
+) -> Result<ImageData> {
+    let session = hub.session(sid).ok_or(Unbound)?;
+    let binding = {
+        let st = session.lock();
+        Binding {
+            hub: hub.clone(),
+            conn: conn.clone(),
+            session: session.clone(),
+            mid: mid.into(),
+            part,
+            cfg: st.cfg.clone(),
+            cwd: st.info.cwd.clone(),
+            agent: st.info.agent.clone(),
+        }
+    };
+    let digest = digest.to_owned();
+    let (preview, src) = blocking(move || {
+        let text = binding.current_text()?;
+        let src = bound_source(&text, &digest)?;
+        Ok((Arc::new(Preview { binding, text }), src))
+    })
+    .await?;
+    let bytes = match classify(&src)? {
+        Source::Https(url) => https::fetch_https(url, src, &preview).await?,
+        Source::File(path) => {
+            let p = preview.clone();
+            blocking(move || {
+                p.recheck()?;
+                let b = &p.binding;
+                local::read_local(Path::new(&b.cwd), &path, &src, &b.cfg, &b.agent)
+            })
+            .await?
+        }
+    };
+    blocking(move || {
+        let gui = preview.binding.conn.lock().client == "ref-gui";
+        let image = decode::decode_preview(&bytes, gui)?;
+        preview.recheck()?;
+        Ok(image)
+    })
+    .await
+}
+
+fn sources(text: &str) -> impl Iterator<Item = CowStr<'_>> {
+    let options = Options::ENABLE_TABLES | Options::ENABLE_MATH | Options::ENABLE_STRIKETHROUGH;
+    let mut depth = 0;
+    Parser::new_ext(text, options).filter_map(move |event| match event {
+        Event::Start(Tag::Image { dest_url, .. }) => {
+            depth += 1;
+            (depth == 1 && !dest_url.is_empty()).then_some(dest_url)
+        }
+        Event::End(TagEnd::Image) => {
+            depth -= 1;
+            None
+        }
+        _ => None,
+    })
+}
+
+fn bound_source(text: &str, digest: &str) -> Result<String> {
+    sources(text)
+        .find(|src| format!("{:x}", Sha256::digest(src.as_bytes())) == digest)
+        .map(|src| src.into_string())
+        .ok_or(Unbound)
+}
+
+enum Source {
+    Https(Url),
+    File(PathBuf),
+}
+
+fn classify(src: &str) -> Result<Source> {
+    if src.is_empty() || src.chars().any(char::is_control) || src.trim() != src {
+        return Err(Permission);
+    }
+    if src.get(..8).is_some_and(|s| s.eq_ignore_ascii_case("https://")) {
+        return https::parse(src).map(Source::Https);
+    }
+    local::path(src).map(Source::File)
+}
+
+fn authorize(cfg: &Config, agent: &str, tool: &str, subject: &str) -> Result<()> {
+    if cfg.permission_for(agent, tool, subject) != Action::Allow {
+        return Err(Permission);
+    }
+    Ok(())
+}
