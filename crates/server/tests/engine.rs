@@ -2289,6 +2289,59 @@ fn api_success(api: ApiKind) -> Reply {
     Reply::RawSse(events.iter().map(|ev| format!("data: {ev}\n\n")).collect())
 }
 
+// (options, path eligibility, final thinking, final max_tokens, final tool_choice).
+// Keep these expectations independent of the empty-message builder control.
+fn thinking_cases() -> [(Value, bool, Value, u64, Value); 10] {
+    let enabled = |n: Value| json!({"type":"enabled","budget_tokens":n});
+    let adaptive = json!({"type":"adaptive"});
+    let auto = json!({"type":"auto"});
+    [
+        (
+            json!({"body":{"thinking":enabled(json!(false))}}),
+            false, enabled(json!(false)), 32000, auto.clone(),
+        ),
+        (
+            json!({"body":{"thinking":{"type":"enabled"}}}),
+            false, json!({"type":"enabled"}), 32000, auto.clone(),
+        ),
+        (
+            json!({"thinking":{"type":"enabled","budgetTokens":2048},
+                   "body":{"thinking":adaptive}}),
+            false, json!({"type":"adaptive","budget_tokens":2048}), 32000, auto.clone(),
+        ),
+        (
+            json!({"extraBody":{"thinking":enabled(json!(1024))},"body":{"thinking":adaptive}}),
+            false, json!({"type":"adaptive","budget_tokens":1024}), 32000, auto.clone(),
+        ),
+        (
+            json!({"body":{"thinking":enabled(json!(1024)),"max_tokens":1024}}),
+            false, enabled(json!(1024)), 1024, auto.clone(),
+        ),
+        (
+            json!({"body":{"thinking":{"type":"adaptive","display":false}}}),
+            false, json!({"type":"adaptive","display":false}), 32000, auto.clone(),
+        ),
+        (
+            json!({"body":{"thinking":enabled(json!(1024)),"max_tokens":1025,"tool_choice":auto}}),
+            true, enabled(json!(1024)), 1025, auto.clone(),
+        ),
+        (
+            json!({"thinking":{"type":"enabled"}}),
+            true, enabled(json!(16384)), 32000, auto.clone(),
+        ),
+        (
+            json!({"effort":"high","disableParallelToolUse":true}),
+            true, json!({"type":"adaptive","display":"summarized"}), 32000,
+            json!({"type":"auto","disable_parallel_tool_use":true}),
+        ),
+        (
+            json!({"extraBody":{"thinking":enabled(json!(false))},
+                   "body":{"thinking":enabled(json!(2048))}}),
+            true, enabled(json!(2048)), 32000, auto,
+        ),
+    ]
+}
+
 fn wire_cases(api: ApiKind, mut read: Value) -> Vec<(Value, bool)> {
     let force = |name: &str| match api {
         OpenAIChat => json!({"type":"function","function":{"name":name}}),
@@ -2339,6 +2392,7 @@ fn wire_cases(api: ApiKind, mut read: Value) -> Vec<(Value, bool)> {
             (json!({"body":{"thinking":{"type":"enabled","budget_tokens":1024},
                             "tool_choice":{"type":"any"}}}), false),
         ]);
+        cases.extend(thinking_cases().map(|(options, allow, ..)| (options, allow)));
     } else {
         cases.extend([
             (json!({"parallelToolCalls":false}), true),
@@ -2507,6 +2561,7 @@ async fn wire_matrix(api: ApiKind, vision: bool) -> usize {
     let index = shell.tools.iter().position(|t| t.name == "read").unwrap();
     let read = baseline["tools"][index].clone();
     let mut mismatches = 0;
+    let thinking = thinking_cases();
     for (options, allow) in wire_cases(api, read) {
         let projected = wire_control(api, vision, &shell, &options);
         for layer in 0..3 {
@@ -2520,6 +2575,7 @@ async fn wire_matrix(api: ApiKind, vision: bool) -> usize {
                 "tools",
                 "tool_choice",
                 "thinking",
+                "max_tokens",
                 "system",
                 "instructions",
                 "temperature",
@@ -2531,6 +2587,14 @@ async fn wire_matrix(api: ApiKind, vision: bool) -> usize {
                     body.get(key) == projected.get(key),
                     "shell projection mismatch"
                 );
+            }
+            if api == Anthropic
+                && let Some((_, _, expected, limit, choice)) =
+                    thinking.iter().find(|(case, ..)| case == &options)
+            {
+                assert!(body.get("thinking") == Some(expected));
+                assert!(body["max_tokens"].as_u64() == Some(*limit));
+                assert!(body.get("tool_choice") == Some(choice));
             }
             if api == OpenAIChat {
                 assert!(body["messages"][0] == projected["messages"][0]);
