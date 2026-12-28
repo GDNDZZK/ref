@@ -1718,8 +1718,8 @@ begin
   end;
   Result := '';
   if SetupResult = ExitRegistration then begin
-    Result := CustomMessage('RegistrationFailed') + #13#10 + InstallPlan.AppDir +
-      #13#10 + StageError + #13#10;
+    Result := CustomMessage('RegistrationFailed') + #13#10 + InstallPlan.AppDir + #13#10 +
+      StageError + #13#10;
     if not PathWriteUncertain and not ChangedEnvironment and (Length(InstallPlan.Paths.Requested) > 0) and
        (not InstallPlan.WantPortable or PendingGit.Committed) then
       Result := Result + CustomMessage('PathManual') + #13#10 +
@@ -1874,8 +1874,8 @@ begin
     usPostUninstall: begin
       if ChangedEnvironment then NotifyEnvironment;
       if KeptItems > 0 then
-        UninstallMessage(FmtMessage(CustomMessage('Retained'), [IntToStr(KeptItems)]) +
-          #13#10 + ExpandConstant('{app}'), mbInformation);
+        UninstallMessage(FmtMessage(CustomMessage('Retained'), [IntToStr(KeptItems)]) + #13#10 +
+          ExpandConstant('{app}'), mbInformation);
     end;
   end;
 end;
