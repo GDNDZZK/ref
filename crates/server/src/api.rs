@@ -1719,6 +1719,8 @@ fn set_variant(hub: &Arc<Hub>, session_id: String, variant: Option<String>) -> R
     Ok(json!({ "session": info }))
 }
 
+const RESTORE_ENVELOPE: usize = 128;
+
 /// Count the escaped JSON, including the original images, without allocating a second
 /// serialized copy. Reserve room for the response envelope in a 64 MiB message.
 fn check_restore_size(value: &Value) -> Result<(), Failure> {
@@ -1736,7 +1738,7 @@ fn check_restore_size(value: &Value) -> Result<(), Failure> {
             Ok(())
         }
     }
-    serde_json::to_writer(Budget((64 << 20) - 128), value).map_err(|_| Failure::Limit)
+    serde_json::to_writer(Budget((64 << 20) - RESTORE_ENVELOPE), value).map_err(|_| Failure::Limit)
 }
 
 async fn restore_prompt(hub: &Hub, m: &Message, queued: bool) -> Result<Value, Failure> {
@@ -2901,6 +2903,26 @@ fn export_markdown(info: &SessionInfo, messages: &[Message]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restore_reserve_covers_the_response_envelope() {
+        for queued in [false, true] {
+            let mut result = json!({"text": "\0\"\n", "images": []});
+            if queued {
+                result["removed"] = Value::Bool(true);
+            }
+            let body = serde_json::to_vec(&result).unwrap().len();
+            let frame = ref_proto::ServerFrame::Response {
+                id: u64::MAX,
+                ok: true,
+                result,
+                error: None,
+                code: None,
+            };
+            let total = serde_json::to_vec(&frame).unwrap().len();
+            assert!(total > body && total - body <= RESTORE_ENVELOPE);
+        }
+    }
 
     #[test]
     fn listed_files_use_slashes_for_nested_files_and_directories() {
