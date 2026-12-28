@@ -2630,6 +2630,7 @@ pub(crate) fn propose(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::{Value, json};
 
     fn doc(raw: &str) -> Document {
         parse(raw).unwrap()
@@ -2656,6 +2657,13 @@ mod tests {
             ids: ids.iter().map(|id| (*id).into()).collect(),
             draft_paths: paths.iter().map(|p| p.iter().map(|s| (*s).into()).collect()).collect(),
         }
+    }
+
+    // ConfigResetPreview's Debug includes raw_text. Never format an unexpected Ok.
+    #[track_caller]
+    fn expect_preview_error(result: Result<ConfigResetPreview>, expected: &PatchError) {
+        let Err(actual) = result else { panic!("unexpected preview success") };
+        assert!(&actual == expected, "unexpected preview error");
     }
 
     #[test]
@@ -2759,7 +2767,7 @@ mod tests {
             "unsaved":"text"
         }"#);
         let first = basis.preview(&draft, &[], &items(&["op1"], &[])).unwrap();
-        assert!(first.raw_text.contains("// draft"));
+        assert!(first.raw_text.contains("// draft"), "missing draft comment");
         let second = basis.preview(&doc(&first.raw_text), &first.release_ids, &items(&["op0"], &[])).unwrap();
         let after = doc(&second.raw_text);
         equivalent(&after, r#"{"retry":{"max_delay":9,"respect_headers":true},"model":"p/b","more":3,"unsaved":"text"}"#);
@@ -2917,7 +2925,7 @@ mod tests {
         for draft in [&old, basis.latest()] {
             let error = basis.propose(draft, &release).unwrap_err();
             assert_eq!(error, PatchError::TrustRequired);
-            assert!(!format!("{error:?}").contains("SYNTHETIC"));
+            assert!(!format!("{error:?}").contains("SYNTHETIC"), "unredacted rejection");
         }
     }
 
@@ -2928,7 +2936,7 @@ mod tests {
         equivalent(&effective, &draft.raw);
         assert_eq!(patch.0.len(), 1);
         let op = &patch.0[0];
-        assert_eq!(op.path.as_slice(), path);
+        assert!(op.path.as_slice() == path, "unexpected pin path");
         assert_eq!(matches!(op.action, Action::Remove), draft.root.at(&op.path).is_none());
         let saved = pins(base, draft);
         assert_eq!(op.action, saved.0[0].action);
@@ -2950,7 +2958,7 @@ mod tests {
         let c = basis(doc(&b.raw), &p, Some(doc(&n.raw)));
         untrusted(b, n, &p);
         let target = items(&["op0"], &[]);
-        assert_eq!(c.preview(&d, &[], &target).unwrap_err(), PatchError::TrustRequired);
+        expect_preview_error(c.preview(&d, &[], &target), &PatchError::TrustRequired);
         assert_eq!(c.propose(&doc("{}"), &["op0".into()]).unwrap_err(), PatchError::TrustRequired);
     }
 
@@ -3236,8 +3244,10 @@ mod tests {
         let error = rebase(&b, &c, &p).unwrap_err();
         assert_eq!(error, PatchError::Conflict(vec!["op0".into(), "op1".into(), "op2".into()]));
         let b = basis(b, &p, Some(c));
-        let left = b.preview(&d, &[], &items(&["op2"], &[])).unwrap_err();
-        assert_eq!(left, PatchError::Conflict(vec!["op0".into(), "op1".into()]));
+        expect_preview_error(
+            b.preview(&d, &[], &items(&["op2"], &[])),
+            &PatchError::Conflict(vec!["op0".into(), "op1".into()]),
+        );
         let fixed = r#"{"agent":{"a":{"permission":{"bash":"allow"}}}}"#;
         let local = doc(&fixed.replace(r#""permission""#, r#""tools":{"bash":false},"permission""#));
         let p = pins(&doc(fixed), &local);
@@ -3282,11 +3292,11 @@ mod tests {
             assert_eq!(c.propose(&d, &[]).unwrap_err(), blocked);
             for target in [items(&["op0"], &[]), ResetTarget::All] {
                 let reset = c.preview(&d, &[], &target).unwrap();
-                assert_eq!(reset.raw_text, next);
-                assert_eq!(reset.release_ids, ["op0"]);
+                assert!(reset.raw_text == next, "unexpected reset content");
+                assert!(reset.release_ids == ["op0"], "unexpected reset IDs");
                 let (patch, result) = c.propose(&doc(&reset.raw_text), &reset.release_ids).unwrap();
                 assert!(patch.0.is_empty());
-                assert_eq!(result.raw, next);
+                assert!(result.raw == next, "unexpected proposed content");
             }
         }
 
@@ -3309,11 +3319,13 @@ mod tests {
         let c = basis(b, &p, Some(n));
         assert_eq!(c.propose(c.latest(), &["op2".into()]).unwrap_err(), all);
         assert_eq!(c.propose(&d, &["bad".into()]).unwrap_err(), PatchError::InvalidReset);
-        assert_eq!(c.preview(&d, &[], &items(&["op0", "op3"], &[])).unwrap_err(),
-            PatchError::Conflict(vec!["op1".into()]));
+        expect_preview_error(
+            c.preview(&d, &[], &items(&["op0", "op3"], &[])),
+            &PatchError::Conflict(vec!["op1".into()]),
+        );
         let reset = c.preview(&d, &[], &items(&["op0", "op1", "op3"], &[])).unwrap();
         assert_eq!(reset.changes.len(), 1);
-        assert_eq!(reset.changes[0].id.as_deref(), Some("op2"));
+        assert!(reset.changes[0].id.as_deref() == Some("op2"), "unexpected retained ID");
 
         // Releasing the pin which kept the mode active must not make us
         // forget that the delay itself was blocked in the original replay.
@@ -3358,11 +3370,11 @@ mod tests {
             .propose(&with_retry(d), &[]).unwrap();
         assert_eq!(both.0.len(), 2);
         assert_eq!(both.0[0], c.saved.0[0]);
-        assert_eq!(both.0[1].path, ["retry", "max_delay"]);
+        assert!(both.0[1].path == ["retry", "max_delay"], "unexpected second pin path");
         both.0[1].id = Some("op1".into());
         let two = basis(doc(&c.base.raw), &both, Some(doc(&c.latest().raw)));
         for &id in ids {
-            assert_eq!(two.preview(&old, &[], &items(&[id], &[])).unwrap_err(), expected);
+            expect_preview_error(two.preview(&old, &[], &items(&[id], &[])), &expected);
             assert_eq!(two.propose(two.latest(), &[id.into()]).unwrap_err(), expected);
         }
     }
@@ -3371,6 +3383,7 @@ mod tests {
         let p = saved_pin(&b, &d, path);
         assert!(matches!(p.0[0].action, Action::Put(_)));
         apply(&n, &p).unwrap();
+        assert_eq!(check_source(&b, &n, &p), Ok(()));
         let blocked = PatchError::Conflict(vec!["op0".into()]);
         assert_eq!(rebase(&b, &n, &p).unwrap_err(), blocked);
         let c = basis(b, &p, Some(n));
@@ -3379,7 +3392,7 @@ mod tests {
         for target in [items(&["op0"], &[]), ResetTarget::All] {
             let reset = c.preview(&d, &[], &target).unwrap();
             assert!(reset.raw_text == c.latest().raw);
-            assert_eq!(reset.release_ids, ["op0"]);
+            assert!(reset.release_ids == ["op0"], "unexpected reset IDs");
             assert!(reset.changes.is_empty());
             let draft = doc(&reset.raw_text);
             assert_eq!(c.propose(&draft, &[]).unwrap_err(), blocked);
@@ -3451,15 +3464,335 @@ mod tests {
         assert!(matches!(p.0[0].action, Action::Put(_)));
         let replay = apply(&n, &p).unwrap();
         assert!(!same(Some(&b.root), Some(&n.root), Scope::Root));
+        let e = apply(&b, &p).unwrap();
+        assert_eq!(check_source(&b, &n, &p), Err(PatchError::TrustRequired));
+        assert_eq!(check_destinations(&n, &replay, &p), Ok(()));
+        assert_eq!(check_transition(&e, &replay, &p, Transition::Remote), Err(PatchError::TrustRequired));
         let c = basis(doc(&b.raw), &p, Some(doc(&n.raw)));
         untrusted(b, n, &p); // rebase, All, and full release with both old and new drafts
         // Even without a stored trust flag, releasing the input cannot authorize the source.
-        assert_eq!(c.preview(&d, &[], &items(&["op0"], &[])).unwrap_err(), PatchError::TrustRequired);
+        expect_preview_error(c.preview(&d, &[], &items(&["op0"], &[])), &PatchError::TrustRequired);
         assert_eq!(c.propose(&d, &[]).unwrap_err(), PatchError::TrustRequired);
         for draft in [replay, with_retry(c.latest())] {
             assert_eq!(c.propose(&draft, &["op0".into()]).unwrap_err(), PatchError::TrustRequired);
         }
         assert_m4_partial(&c, &d, &["op0", "op1"], PatchError::TrustRequired);
+    }
+
+    const GR_BUILD: &[&str] = &["agent", "build", "prompt"];
+    const GR_CHILD: &[&str] = &["agent", "t", "prompt"];
+    const GR_MODE: &[&str] = &["mode", "build", "model"];
+    const GR_MODEL: &[&str] = &["agent", "build", "model"];
+    const GR_ALIAS: &str = r#""model":"p/m","mode":{"build":{"disabled":true,"model":"p/m"}},"agent":{"build":{}}"#;
+    const GR_FALLBACK: &str = r#""agent":{"build":{"model":"p/m"},
+        "a":{"model":"q/m","can_spawn":true,"hidden":true},"t":{}}"#;
+    const GR_AFTER_LOSS: &str = r#""default_agent":"build","agent":{
+        "build":{"disable":false,"model":"p/m"},"t":{}}"#;
+    const GR_RELOAD: &str = r#""agent":{"build":{"model":"p/m"}}"#;
+
+    // Plain JSON fixtures only. Change one field without touching other references
+    // or using the patch implementation to compute the expected replay.
+    fn gr_set(base: &Document, path: &[&str], value: Value) -> Document {
+        let mut root: Value = serde_json::from_str(&base.raw).unwrap();
+        let (key, parents) = path.split_last().unwrap();
+        let mut parent = &mut root;
+        for &part in parents {
+            parent = parent.as_object_mut().expect("invalid fixture parent")
+                .entry(part).or_insert_with(|| json!({}));
+        }
+        assert!(parent.is_object(), "invalid fixture parent");
+        parent[*key] = value;
+        doc(&root.to_string())
+    }
+
+    fn gr_checks(b: &Document, d: &Document, n: &Document, path: &[&str]) -> [Result<()>; 3] {
+        let p = saved_pin(b, d, path);
+        assert_eq!(p.0.len(), 1, "GR_PIN_COUNT");
+        let op = &p.0[0];
+        assert!(op.id.as_deref() == Some("op0") && op.path.as_slice() == path, "GR_PIN");
+        assert!(matches!(op.action, Action::Put(_)), "GR_PUT");
+        assert!(!same(Some(&b.root), Some(&n.root), Scope::Root), "GR_UNCHANGED");
+        let e = apply(b, &p).unwrap();
+        equivalent(&e, &d.raw);
+        let replay = apply(n, &p).unwrap();
+        equivalent(&replay, &gr_set(n, path, json!("MARKER")).raw);
+        assert!(shadowed(&e, n, &p).unwrap().is_empty(), "GR_SHADOWED");
+        assert_eq!(check_destinations(n, &replay, &p), Ok(()), "GR_OVERLAY");
+        let source = check_source(b, n, &p);
+        let remote = check_transition(&e, &replay, &p, Transition::Remote);
+        let rebased = rebase(b, n, &p).map(|_| ());
+        [source, remote, rebased]
+    }
+
+    fn gr_trust(b: Document, d: Document, n: Document, path: &[&str]) {
+        let [source, remote, rebased] = gr_checks(&b, &d, &n, path);
+        if source.is_ok() && remote.is_ok() && rebased.is_ok() {
+            panic!("GR_ROUTE_ACCEPTED");
+        }
+        assert_eq!(source, Err(PatchError::TrustRequired), "GR_SOURCE");
+        assert_eq!(remote, Err(PatchError::TrustRequired), "GR_REMOTE");
+        assert_eq!(rebased, Err(PatchError::TrustRequired), "GR_REBASE");
+        assert_m4_trust(b, d, n, path);
+    }
+
+    #[test]
+    fn gr_alias_provider() {
+        let b = direct_routed(GR_ALIAS);
+        let d = gr_set(&b, GR_BUILD, json!("MARKER"));
+        let n = gr_set(&b, GR_MODE, json!("q/m"));
+        gr_trust(b, d, n, GR_BUILD);
+    }
+
+    #[test]
+    fn gr_alias_variant() {
+        let models = json!({
+            "m": {"variants": {"v": {}}},
+            "z": {"variants": {"v": {"body": {"model": "u"}}}}
+        });
+        let b = gr_set(&direct_routed(GR_ALIAS), &["provider", "p", "models"], models);
+        let d = gr_set(&b, GR_BUILD, json!("MARKER"));
+        let n = gr_set(&b, GR_MODE, json!("p/z"));
+        gr_trust(b, d, n, GR_BUILD);
+    }
+
+    #[test]
+    fn gr_lower_top() {
+        let b = direct_routed(r#""model":"p/m","mode":{"build":{"model":"p/m"}},"agent":{"build":{}}"#);
+        let d = gr_set(&b, GR_BUILD, json!("MARKER"));
+        let n = gr_set(&b, &["model"], json!("q/m"));
+        gr_trust(b, d, n, GR_BUILD);
+    }
+
+    #[test]
+    fn gr_fallback_child() {
+        let b = direct_routed(GR_FALLBACK);
+        let d = gr_set(&b, GR_CHILD, json!("MARKER"));
+        let n = gr_set(&b, &["agent", "a", "hidden"], json!(false));
+        gr_trust(b, d, n, GR_CHILD);
+    }
+
+    fn gr_twins(fields: &str, model: Value) -> Document {
+        let models = json!({"m": model, "z": model});
+        gr_set(&direct_routed(fields), &["provider", "p", "models"], models)
+    }
+
+    fn gr_wire() -> Value {
+        json!({"options": {"body": {"model": "u"}}, "variants": {"v": {"body": {"model": "m"}}}})
+    }
+
+    #[test]
+    fn gr_reload_variant() {
+        let b = gr_twins(GR_RELOAD, gr_wire());
+        let d = gr_set(&b, GR_BUILD, json!("MARKER"));
+        let n = gr_set(&b, GR_MODEL, json!("p/z"));
+        gr_trust(b, d, n, GR_BUILD);
+    }
+
+    #[test]
+    fn gr_reload_parent() {
+        let n = direct_routed(GR_AFTER_LOSS);
+        let b = gr_set(&n, &["agent", "x"], json!({}));
+        let d = gr_set(&b, GR_CHILD, json!("MARKER"));
+        gr_trust(b, d, n, GR_CHILD);
+    }
+
+    fn gr_control(b: &Document, n: &Document, path: &[&str]) -> [Result<()>; 3] {
+        gr_checks(b, &gr_set(b, path, json!("MARKER")), n, path)
+    }
+
+    #[track_caller]
+    fn gr_safe(b: &Document, n: &Document, path: &[&str]) {
+        assert_eq!(gr_control(b, n, path), [Ok(()), Ok(()), Ok(())], "GR_SAFE");
+    }
+
+    // Report each failing control even when several routes are accepted on the baseline.
+    #[track_caller]
+    fn gr_rejections(cases: &[(&str, [Result<()>; 3])]) {
+        let mut failures = Vec::new();
+        for (case, checks) in cases {
+            for (stage, result) in ["source", "remote", "rebase"].into_iter().zip(checks) {
+                let mismatch = match result {
+                    Err(PatchError::TrustRequired) => continue,
+                    Err(PatchError::Conflict(_)) => "Conflict".to_owned(),
+                    other => format!("{other:?}"),
+                };
+                failures.push((case, stage, mismatch));
+            }
+        }
+        assert!(failures.is_empty(), "GR_CONTROL: {failures:?}");
+    }
+
+    #[test]
+    fn gr_gate_controls() {
+        let b = direct_routed(GR_ALIAS);
+        for model in [json!("p/m"), Value::Null] {
+            let fixed = gr_set(&b, GR_MODEL, model);
+            gr_safe(&fixed, &gr_set(&fixed, GR_MODE, json!("q/m")), GR_BUILD);
+        }
+        let skipped = direct_routed(&GR_ALIAS.replace("disabled", "disable"));
+        gr_safe(&skipped, &gr_set(&skipped, GR_MODE, json!("q/m")), GR_BUILD);
+        gr_safe(&b, &with_retry(&b), GR_BUILD);
+        gr_safe(&b, &gr_set(&b, GR_MODE, json!("p/z")), GR_BUILD);
+
+        // Lower disable:false and disable:null give the same pure inputs. Only
+        // the integration controls load those two different compatibility files.
+        let q = gr_set(&b, GR_MODE, json!("q/m"));
+        let other = direct_routed(&GR_ALIAS.replace("build", "worker"));
+        let moved = gr_set(&other, &["mode", "worker", "model"], json!("q/m"));
+        // Availability only: q/m could not send before the new catalog entry.
+        let missing = gr_set(&q, &["provider", "q", "models"], json!({}));
+        gr_rejections(&[
+            ("lower_primary", gr_control(&b, &q, GR_BUILD)),
+            ("custom", gr_control(&other, &moved, &["agent", "worker", "prompt"])),
+            ("option", gr_control(&b, &q, &["agent", "build", "options", "note"])),
+            ("reverse", gr_control(&q, &b, GR_BUILD)),
+            ("activation", gr_control(&missing, &q, GR_BUILD)),
+        ]);
+    }
+
+    #[test]
+    fn gr_parent_controls() {
+        let b = direct_routed(GR_FALLBACK);
+        let fixed = gr_set(&b, &["default_agent"], json!("build"));
+        let show = |base: &Document| gr_set(base, &["agent", "a", "hidden"], json!(false));
+        for base in [
+            gr_set(&b, &["agent", "t", "model"], json!("p/m")),
+            gr_set(&b, &["model"], json!("p/m")),
+            gr_set(&fixed, &["agent", "build", "disable"], json!(false)),
+        ] {
+            gr_safe(&base, &show(&base), GR_CHILD);
+        }
+        let n = gr_set(&direct_routed(GR_AFTER_LOSS), &["agent", "t", "model"], json!("p/m"));
+        let old = gr_set(&n, &["agent", "x"], json!({}));
+        gr_safe(&old, &n, GR_CHILD);
+        gr_rejections(&[("hide_parent", gr_control(&show(&b), &b, GR_CHILD))]);
+    }
+
+    #[test]
+    fn gr_variant_controls() {
+        let switch = |b: &Document| gr_set(b, GR_MODEL, json!("p/z"));
+        for model in [
+            json!({}),
+            json!({"variants": {"v": {}}}),
+            json!({"variants": {"v": {"temperature": 0.2}}}),
+        ] {
+            let b = gr_twins(GR_RELOAD, model);
+            gr_safe(&b, &switch(&b), GR_BUILD);
+        }
+        let b = gr_twins(GR_RELOAD, gr_wire());
+        gr_safe(&b, &with_retry(&b), GR_BUILD);
+
+        let clear = gr_set(&b, &["agent", "build", "variant"], json!(""));
+        let top = gr_twins(r#""model":"p/m","agent":{"build":{}}"#, gr_wire());
+        let extra = gr_twins(GR_RELOAD, json!({"variants": {"v": {"extraBody": {"model": "m"}}}}));
+
+        // A fixed v still requires exact content, including when agent.variant
+        // masks its own lower key but leaves the mode assignment intact.
+        let plain = gr_twins(GR_RELOAD, json!({"variants": {"v": {}}}));
+        let changed = gr_set(&plain, &["provider", "p", "models", "z", "variants", "v"],
+            json!({"temperature": 0.2}));
+        let explicit = gr_set(&changed, GR_MODEL, json!("p/m#v"));
+        let tagged = gr_set(&explicit, GR_MODEL, json!("p/z#v"));
+        let mode = gr_set(&changed, &["mode"], json!({"build": {"disable": false, "variant": "v"}}));
+        let through = gr_set(&mode, &["agent", "build", "variant"], Value::Null);
+        let variants = &["provider", "p", "models", "m", "variants"];
+        let disabled = gr_set(&plain, variants, json!({"v": {"disabled": true}}));
+        let removed = gr_set(&plain, variants, json!({}));
+        let route = |value| gr_set(&direct_routed(GR_RELOAD), &["provider", "p", "models", "z"], value);
+        let mapped = route(json!({"id": "u"}));
+        let header = route(json!({"headers": {"X-Test": "value"}}));
+        let body = route(json!({"options": {"body": {"model": "u"}}}));
+        gr_rejections(&[
+            ("clear", gr_control(&clear, &switch(&clear), GR_BUILD)),
+            ("top", gr_control(&top, &gr_set(&top, &["model"], json!("p/z")), GR_BUILD)),
+            ("extra_body", gr_control(&extra, &switch(&extra), GR_BUILD)),
+            ("explicit", gr_control(&explicit, &tagged, GR_BUILD)),
+            ("through_mode", gr_control(&through, &switch(&through), GR_BUILD)),
+            ("disabled", gr_control(&plain, &disabled, GR_BUILD)),
+            ("removed", gr_control(&plain, &removed, GR_BUILD)),
+            ("mapping", gr_control(&mapped, &switch(&mapped), GR_BUILD)),
+            ("headers", gr_control(&header, &switch(&header), GR_BUILD)),
+            ("route", gr_control(&body, &switch(&body), GR_BUILD)),
+        ]);
+    }
+
+    #[test]
+    fn gr_budget() {
+        let make = |count: usize, model: &str| {
+            let mut agents = json!({});
+            for i in 0..count {
+                agents[format!("worker{i}")] = json!({"model": model});
+            }
+            let fields = format!(r#""agent":{agents}"#);
+            gr_twins(&fields, json!({"name": "a".repeat(262_144), "variants": {"v": {}}}))
+        };
+        let p = Patch::default();
+        for count in [31, 32] {
+            let b = make(count, "p/m");
+            let n = make(count, "p/z");
+            let x = Catalog::new(&b.root);
+            let y = Catalog::new(&n.root);
+            let sum = x.get("p", "m").unwrap().span.len() + y.get("p", "z").unwrap().span.len();
+            assert!(31 * sum <= BYTES * 4, "GR_BUDGET_LOWER");
+            assert!(BYTES * 4 < 32 * sum, "GR_BUDGET_UPPER");
+            let source = check_source(&b, &n, &p);
+            let rebased = rebase(&b, &n, &p).map(|_| ());
+            if count == 31 {
+                assert_eq!(source, Ok(()));
+                assert_eq!(rebased, Ok(()));
+            } else {
+                assert_eq!(source, Err(PatchError::Limit));
+                assert_eq!(rebased, Err(PatchError::Limit));
+                let retry = with_retry(&b);
+                assert_eq!(check_source(&b, &retry, &p), Ok(()));
+                equivalent(&rebase(&b, &retry, &p).unwrap(), &retry.raw);
+            }
+        }
+    }
+
+    #[test]
+    fn gr_narrow_scope() {
+        let b = doc(r#"{"agent":{"build":{"can_spawn":true},"a":{"description":"label"}}}"#);
+        let d = doc(r#"{"agent":{"build":{"can_spawn":false},"a":{"description":"label"}}}"#);
+        let p = saved_pin(&b, &d, &["agent", "build", "can_spawn"]);
+        assert_eq!(p.0[0].action, Action::Put("false".into()));
+        assert!(p.0[0].id.as_deref() == Some("op0"), "GR_NARROW_PIN");
+        let n = with_retry(&b);
+        let replay = apply(&n, &p).unwrap();
+        equivalent(&replay, &with_retry(&d).raw);
+        assert_eq!(pins(&n, &replay), p);
+        assert_eq!(check_source(&b, &n, &p), Ok(()));
+        assert_eq!(check_destinations(&n, &replay, &p), Ok(()));
+        assert_eq!(check_transition(&d, &replay, &p, Transition::Remote), Ok(()));
+        let next = rebase(&b, &n, &p).unwrap();
+        equivalent(&next, &replay.raw);
+        let (kept, _) = basis(n, &p, None).propose(&next, &[]).unwrap();
+        assert_eq!(kept, p);
+
+        // A local retry changes latest -> draft as well, even if the restriction
+        // was saved separately first. Neither case is an ordered one-leaf edit.
+        let empty = Patch::default();
+        for saved in [&empty, &p] {
+            let local = basis(doc(&b.raw), saved, None);
+            assert_eq!(local.propose(&with_retry(&d), &[]).unwrap_err(), PatchError::TrustRequired);
+        }
+        let deny = |base, draft: &Document| {
+            let result = basis(base, &empty, None).propose(draft, &[]);
+            assert_eq!(result.unwrap_err(), PatchError::TrustRequired);
+        };
+        deny(d, &b);
+        let alias = doc(&b.raw.replace("can_spawn", "spawn"));
+        let restricted = gr_set(&alias, &["agent", "build", "spawn"], json!(false));
+        deny(alias, &restricted);
+        let creatable = gr_set(&b, &["agent", "a", "creatable"], json!(true));
+        let restricted = gr_set(&creatable, &["agent", "a", "creatable"], json!(false));
+        deny(creatable, &restricted);
+
+        // The deferred narrow_hidden case is still rejected on the first local save.
+        let visible = doc(r#"{"default_agent":"build","agent":{
+            "build":{"disable":false,"can_spawn":true},"a":{"description":"label","hidden":false}}}"#);
+        let hidden = gr_set(&visible, &["agent", "a", "hidden"], json!(true));
+        deny(visible, &hidden);
     }
 
     #[test]
@@ -3539,7 +3872,7 @@ mod tests {
         let grant = basis(d, &Patch::default(), None).propose(&b, &[]);
         assert_eq!(grant.unwrap_err(), PatchError::TrustRequired);
         let reset = refreshed.preview(&next, &[], &ResetTarget::All);
-        assert_eq!(reset.unwrap_err(), PatchError::TrustRequired);
+        expect_preview_error(reset, &PatchError::TrustRequired);
         let release = refreshed.propose(&refreshed.base, &["op0".into()]);
         assert_eq!(release.unwrap_err(), PatchError::TrustRequired);
     }
@@ -3580,21 +3913,24 @@ mod tests {
         let b = doc(r#"{"s":{"SYNTHETIC":0},"x":1}"#);
         let local = doc(r#"{"x":2}"#);
         let p = pins(&b, &local);
-        assert!(!serde_json::to_string(&changes(&b, &p, &[])).unwrap().contains("SYNTHETIC"));
+        assert!(!serde_json::to_string(&changes(&b, &p, &[])).unwrap().contains("SYNTHETIC"),
+            "unredacted changes");
         let b = basis(b, &p, None);
         let draft = doc(r#"{"s":{},"x":2}"#);
         for target in [items(&["op1"], &[]), items(&[], &[&["s", "SYNTHETIC"]])] {
-            let error = b.preview(&draft, &[], &target).unwrap_err();
+            let Err(error) = b.preview(&draft, &[], &target) else {
+                panic!("unexpected preview success");
+            };
             assert_eq!(error, PatchError::InvalidReset);
-            assert!(!format!("{error:?}").contains("SYNTHETIC"));
+            assert!(!format!("{error:?}").contains("SYNTHETIC"), "unredacted preview error");
         }
         let restore = b.preview(&draft, &[], &items(&["op0"], &[])).unwrap();
-        assert!(restore.raw_text.contains("SYNTHETIC"));
+        assert!(restore.raw_text.contains("SYNTHETIC"), "missing restored content");
         let hidden = b.preview(&local, &[], &items(&["op1"], &[])).unwrap();
-        assert!(!serde_json::to_string(&hidden).unwrap().contains("SYNTHETIC"));
+        assert!(!serde_json::to_string(&hidden).unwrap().contains("SYNTHETIC"), "unredacted preview");
         let visible = basis(doc(r#"{"s":{"a":1},"x":1}"#), &Patch::default(), None)
             .preview(&draft, &[], &items(&[], &[&["x"]])).unwrap();
-        assert_eq!(visible.changes[0].path, ["s", "a"]);
+        assert!(visible.changes[0].path == ["s", "a"], "unexpected visible path");
     }
 
     #[test]
