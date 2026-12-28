@@ -383,14 +383,131 @@ function hits(groups: Set<string>, path: string[]): boolean {
   return path.some((_, i) => groups.has(groupKey(path.slice(0, i + 1))))
 }
 
-// A tombstone cannot sit below a scalar, array, rule block or saved operation.
-// A missing ancestor is possible: deleting its child need not insert it into E.
-function mayContainRemoval(saved: ConfigDocument, path: string[], occupied: Set<string>): boolean {
+type KnownPaths = ReadonlyMap<string, readonly string[]>
+type ReviewEvidence = { known: KnownPaths; marks: readonly ConfigChange[]; draft: ConfigDocument | undefined }
+type AliasFacts = { present: Set<string>; written: Set<string>; whole: Set<string> }
+type ScopeIndex = {
+  paths: Map<string, string[]>
+  literal: Set<string>
+  parents: Set<string>
+  aliases: Map<string, AliasFacts>
+}
+
+// A new revision may allocate fresh IDs. Only reuse of a previously known
+// ID is constrained; omission or redaction is not evidence of a move.
+export function matchesKnownPaths(
+  prior: SubscriptionEdits,
+  known: KnownPaths,
+  changes: readonly ConfigChange[],
+): boolean {
+  const paths = new Map(prior.changes.map(({ id, path }) => [id!, path.length ? path : known.get(id!)]))
+  return changes.every(({ id, path }) => {
+    const old = id && paths.get(id)
+    return !old || !path.length || JSON.stringify(old) === JSON.stringify(path)
+  })
+}
+
+// Only accepted preview rows can refine a redacted ID. This is a tentative
+// union, not an edit to the old evidence or a source of new reset authority.
+export function nextKnownPaths(
+  edits: SubscriptionEdits,
+  known: KnownPaths,
+  changes: readonly ConfigChange[],
+): Map<string, string[]> | undefined {
+  if (!matchesKnownPaths(edits, known, changes)) return
+  const saved = new Map(edits.changes.map(({ id, path }) => [id!, path]))
+  const result = new Map<string, string[]>()
+  for (const [id, path] of known) {
+    if (saved.get(id)?.length !== 0 || !path.length) return
+    result.set(id, [...path])
+  }
+  for (const { id, path } of changes) {
+    if (!id) continue
+    const original = saved.get(id)
+    if (!original) return
+    if (!original.length && path.length) result.set(id, [...path])
+  }
+  return result
+}
+
+function aliasFacts(saved: ConfigDocument, path: string[], alias: Alias, index: ScopeIndex): AliasFacts {
+  const key = groupKey(path.slice(0, alias.index + 1))
+  let facts = index.aliases.get(key)
+  if (!facts) {
+    // A draft-only group has no saved writers but can still be occupied in E.
+    let node: ConfigNode | undefined = saved.root
+    for (const segment of path.slice(0, alias.index)) node = node?.fields?.get(segment)
+    const present = new Set(alias.names.filter((name) => node?.fields?.has(name)))
+    facts = { present, written: new Set(), whole: new Set() }
+    index.aliases.set(key, facts)
+  }
+  return facts
+}
+
+// check_aliases: an untouched existing spelling precludes even a descendant
+// tombstone at another spelling. Only a whole removal may oppose a writer.
+function compatible(facts: AliasFacts, name: string, whole: boolean): boolean {
+  for (const other of facts.present) {
+    if (other !== name && !facts.written.has(other)) return false
+  }
+  for (const other of facts.written) {
+    if (other !== name && !whole) return false
+  }
+  return true
+}
+
+function indexScope(
+  saved: ConfigDocument,
+  ledger: Map<string, ConfigChange>,
+  known: KnownPaths,
+): ScopeIndex | undefined {
+  const index: ScopeIndex = { paths: new Map(), literal: new Set(), parents: new Set(), aliases: new Map() }
+  for (const [id, item] of ledger) {
+    const path = item.path.length ? item.path : [...(known.get(id) ?? [])]
+    if (!path.length) continue
+    const literal = JSON.stringify(path)
+    if (index.literal.has(literal) || index.parents.has(literal)) return
+    let node: ConfigNode | undefined = saved.root
+    let scope: Scope = 'root'
+    for (const [i, key] of path.entries()) {
+      if (scope === 'rules' || (node && !node.fields)) return
+      if (i) {
+        const parent = JSON.stringify(path.slice(0, i))
+        if (index.literal.has(parent)) return
+        index.parents.add(parent)
+      }
+      node = node?.fields?.get(key)
+      scope = childScope(scope, key)
+    }
+    const removed = item.kind === 'removed'
+    if (removed !== (node === undefined)) return
+    index.paths.set(id, path)
+    index.literal.add(literal)
+    const alias = aliasAt(path)
+    if (!alias) continue
+    const facts = aliasFacts(saved, path, alias, index)
+    const name = path[alias.index]!
+    if (!removed) facts.written.add(name)
+    else if (path.length === alias.index + 1) facts.whole.add(name)
+  }
+  for (const path of index.paths.values()) {
+    const alias = aliasAt(path)
+    if (!alias) continue
+    const facts = aliasFacts(saved, path, alias, index)
+    const name = path[alias.index]!
+    if (!compatible(facts, name, facts.whole.has(name))) return
+  }
+  return index
+}
+
+// A missing ancestor is possible: deleting a child need not insert it in E.
+// Check literal prefixes, not sibling branches of a deep Put.
+function openBranch(saved: ConfigDocument, path: string[], index: ScopeIndex): boolean {
   if (path.length >= MAX_PATH) return false
   let node: ConfigNode | undefined = saved.root
   let scope: Scope = 'root'
-  for (const [index, key] of path.entries()) {
-    if (occupied.has(JSON.stringify(path.slice(0, index + 1)))) return false
+  for (const [i, key] of path.entries()) {
+    if (index.literal.has(JSON.stringify(path.slice(0, i + 1)))) return false
     node = node?.fields?.get(key)
     scope = childScope(scope, key)
     if (scope === 'rules' || (node && !node.fields)) return false
@@ -398,126 +515,164 @@ function mayContainRemoval(saved: ConfigDocument, path: string[], occupied: Set<
   return true
 }
 
-// For a saved Put, a second spelling may coexist only as a whole Remove.
-// Count each possible spelling once, independent of how many children were hit.
-function aliasSlots(saved: ConfigDocument, path: string[], occupied: Set<string>): Set<string> {
+function mayContainRemoval(saved: ConfigDocument, path: string[], index: ScopeIndex): boolean {
+  const alias = aliasAt(path)
+  if (alias && !compatible(aliasFacts(saved, path, alias, index), path[alias.index]!, false)) return false
+  return openBranch(saved, path, index)
+}
+
+function spellings(path: string[], alias: Alias): string[][] {
+  return alias.names.map((name) => {
+    const candidate = [...path]
+    candidate[alias.index] = name
+    return candidate
+  })
+}
+
+// Possible exact removals at a canonical prefix, preserving the suffix.
+function aliasSlots(saved: ConfigDocument, path: string[], index: ScopeIndex): Set<string> {
   const slots = new Set<string>()
   const alias = aliasAt(path)
   if (!alias) return slots
-  const parent = path.slice(0, alias.index)
-  if (!mayContainRemoval(saved, parent, occupied)) return slots
-  let node: ConfigNode | undefined = saved.root
-  for (const key of parent) node = node?.fields?.get(key)
-  for (const name of alias.names) {
-    const key = JSON.stringify([...parent, name])
-    if (!occupied.has(key) && !node?.fields?.has(name)) slots.add(key)
+  const facts = aliasFacts(saved, path, alias, index)
+  for (const candidate of spellings(path, alias)) {
+    const key = JSON.stringify(candidate)
+    if (index.literal.has(key) || index.parents.has(key)) continue
+    if (!compatible(facts, candidate[alias.index]!, path.length === alias.index + 1)) continue
+    if (!openBranch(saved, candidate.slice(0, -1), index)) continue
+    let node: ConfigNode | undefined = saved.root
+    for (const segment of candidate) node = node?.fields?.get(segment)
+    if (!node) slots.add(key)
   }
   return slots
 }
 
+function releasedGroups(index: ScopeIndex, released: Set<string>): Set<string> | undefined {
+  const groups = new Set<string>()
+  for (const [id, path] of index.paths) if (released.has(id)) groups.add(groupKey(path))
+  for (const [id, path] of index.paths) if (!released.has(id) && hits(groups, path)) return
+  return groups
+}
+
 function reviewItems(
-  saved: ConfigDocument | undefined,
+  saved: ConfigDocument,
   ledger: Map<string, ConfigChange>,
   previous: Set<string>,
   next: Set<string>,
   target: Extract<ResetTarget, { kind: 'items' }>,
+  evidence: ReviewEvidence,
+  index: ScopeIndex,
+  priorGroups: Set<string>,
 ): PreviewDecision {
   const picked = new Set(target.ids)
   if (!picked.size && !target.draft_paths.length) return reject
   if (picked.size !== target.ids.length || target.draft_paths.length > MAX_CHANGES) return reject
   const retained = [...ledger.values()].filter((item) => !previous.has(item.id!))
-  if (coversUnpickedChild(target, retained)) return reject
-  const groups = new Set<string>()
-  const literal = new Set<string>()
-  for (const { path } of ledger.values()) {
-    if (path.length) literal.add(JSON.stringify(path))
+  if (coversUnpickedChild(target, retained) || coversUnpickedChild(target, evidence.marks)) return reject
+
+  const draft = new Set<string>()
+  for (const path of target.draft_paths) {
+    if (!path.length || path.length > MAX_PATH || !strings(path)) return reject
+    draft.add(JSON.stringify(path))
   }
-  const occupied = new Set(literal)
-  const spellings = new Map<string, string>()
-  for (const { path } of ledger.values()) {
-    if (!path.length) continue
-    for (let i = 1; i < path.length; i++) {
-      if (literal.has(JSON.stringify(path.slice(0, i)))) return reject
-    }
-    const alias = aliasAt(path)
-    if (!alias) continue
-    const root = path.slice(0, alias.index + 1)
-    const key = groupKey(root)
-    const name = root[alias.index]!
-    if (spellings.has(key) && spellings.get(key) !== name) return reject
-    spellings.set(key, name)
-    occupied.add(JSON.stringify(root))
-  }
-  const slots = new Set<string>()
-  let hiddenTargets = 0
+  if (draft.size !== target.draft_paths.length) return reject
+  const direct = new Set(target.draft_paths.map(groupKey))
+  const groups = new Set(direct)
+  const sources = [...target.draft_paths]
+  let unknownTargets = 0
   for (const id of picked) {
     const item = ledger.get(id)
     if (!item || previous.has(id) || !next.has(id)) return reject
-    const path = item.path
-    if (!path.length) {
-      hiddenTargets++
+    const path = index.paths.get(id)
+    if (!path) {
+      unknownTargets++
       continue
     }
+    sources.push(path)
     groups.add(groupKey(path))
-    const alias = aliasAt(path)
-    if (saved && alias && path.length === alias.index + 1 && item.kind !== 'removed') {
-      for (const key of aliasSlots(saved, path, occupied)) slots.add(key)
-    }
-  }
-  let possibleParent = false
-  for (const path of target.draft_paths) {
-    if (!path.length || path.length > MAX_PATH) return reject
-    groups.add(groupKey(path))
-    if (!saved) continue
-    if (mayContainRemoval(saved, path, literal)) possibleParent = true
-    const alias = aliasAt(path)
-    if (alias && path.length === alias.index + 1) {
-      for (const key of aliasSlots(saved, path, occupied)) slots.add(key)
-    }
+    if (item.path.length) direct.add(groupKey(path))
   }
 
+  const kept = new Set<string>()
+  for (const [id, path] of index.paths) {
+    if (!previous.has(id) && draft.has(JSON.stringify(path))) return reject
+    if (next.has(id)) continue
+    if (hits(groups, path)) return reject
+    for (let i = 1; i <= path.length; i++) kept.add(groupKey(path.slice(0, i)))
+  }
+  const marks = new Map(evidence.marks.map((item) => [item.id, item.path]))
+  const reverse: string[][] = []
   let hidden = 0
   let visible = 0
-  const reverse = new Set<string>()
-  const remaining = new Set<string>()
-  for (const [id, { path }] of ledger) {
+  let unknownExtras = 0
+  for (const id of next) {
     if (previous.has(id) || picked.has(id)) continue
-    if (!path.length) {
-      if (next.has(id)) hidden++
-      continue
-    }
-    if (hits(groups, path)) {
-      if (!next.has(id)) return reject
-      continue
-    }
-    const alias = aliasAt(path)
-    if (!alias) {
-      if (next.has(id)) return reject
-      continue
-    }
-    const key = groupKey(path.slice(0, alias.index + 1))
-    if (!next.has(id)) {
-      remaining.add(key)
-      continue
-    }
-    // An opaque target could be the Remove opposite these visible Put(s).
-    if (!saved || !hiddenTargets) return reject
-    visible++
-    if (reverse.has(key)) continue
-    reverse.add(key)
-    const candidates = aliasSlots(saved, path, occupied)
-    if (!candidates.size) return reject
-    for (const slot of candidates) slots.add(slot)
+    const original = ledger.get(id)!.path
+    if (original.length && hits(direct, original)) continue
+    if ((marks.get(id) ?? original).length) visible++
+    else hidden++
+    const path = index.paths.get(id)
+    if (!path) unknownExtras++
+    else if (!hits(groups, path)) reverse.push(path)
   }
   if (!hidden && !visible) return apply
-  if (!saved || saved.duplicate || reverse.size > hiddenTargets) return reject
-  for (const key of reverse) if (remaining.has(key)) return reject
-  // An unassigned hidden target may be a whole alias removal opposite
-  // other opaque removals. v8 cannot expose which dynamic parent they share.
+
+  // A reverse target needs a free slot and must hit every retained member
+  // under that prefix. Prefer the shortest feasible prefix: all members it
+  // can explain then share one target. With a writer only the root can work.
+  const slots = new Set<string>()
+  const reserved = new Set<string>()
+  let subtree = false
+  function available(path: string[]): Set<string> {
+    if (kept.has(groupKey(path)) || hits(priorGroups, path)) return new Set()
+    const free = aliasSlots(saved, path, index)
+    for (const key of free) if (draft.has(key)) free.delete(key)
+    return free
+  }
+  for (const path of reverse) {
+    const alias = aliasAt(path)
+    if (!alias || !unknownTargets) return reject
+    const root = alias.index + 1
+    const limit = aliasFacts(saved, path, alias, index).written.size ? root : path.length
+    let covered = false
+    for (let i = root; i <= limit; i++) {
+      const prefix = path.slice(0, i)
+      const group = groupKey(prefix)
+      if (reserved.has(group)) {
+        covered = true
+        break
+      }
+      const free = available(prefix)
+      if (!free.size) continue
+      reserved.add(group)
+      if (reserved.size > unknownTargets) return reject
+      for (const key of free) slots.add(key)
+      // Reserving one spelling does not seal the writing spelling's
+      // descendants. The reserved tombstone itself cannot have children.
+      for (const alternate of spellings(prefix, alias)) {
+        if (free.size === 1 && free.has(JSON.stringify(alternate))) continue
+        if (mayContainRemoval(saved, alternate, index)) subtree = true
+      }
+      covered = true
+      break
+    }
+    if (!covered) return reject
+  }
+  for (const path of sources) {
+    if (!unknownExtras || subtree) break
+    if (hits(priorGroups, path)) continue
+    const alias = aliasAt(path)
+    if (alias) {
+      for (const key of available(path)) slots.add(key)
+      subtree = spellings(path, alias).some((p) => mayContainRemoval(saved, p, index))
+    } else if (draft.has(JSON.stringify(path))) subtree = mayContainRemoval(saved, path, index)
+  }
+  // A remaining anonymous target and anonymous extras could form an entirely
+  // redacted alias group, but only if some dynamic parent can still exist.
   const opaquePair =
-    hiddenTargets > reverse.size &&
-    ['provider', 'agent', 'mode', 'mcp'].some((root) => mayContainRemoval(saved, [root], literal))
-  if (!possibleParent && !opaquePair && hidden + reverse.size > slots.size) return reject
+    unknownTargets > reserved.size &&
+    ['provider', 'agent', 'mode', 'mcp'].some((root) => mayContainRemoval(saved, [root], index))
+  if (!subtree && !opaquePair && unknownExtras + reserved.size > slots.size) return reject
   return { kind: 'confirm', hidden, visible }
 }
 
@@ -528,6 +683,7 @@ export function reviewPreview(
   released: readonly string[],
   target: ResetTarget,
   saved: ConfigDocument | undefined,
+  evidence: ReviewEvidence,
 ): PreviewDecision {
   if (!validEdits(edits) || preview?.file !== file || preview.revision !== edits.revision) return reject
   if (typeof preview.raw_text !== 'string' || !validChanges(preview.changes, false)) return reject
@@ -542,13 +698,12 @@ export function reviewPreview(
   if (previous.size !== released.length || !released.every((id) => next.has(id))) return reject
   if (edits.status === 'conflict' && !next.size) return reject
   if (edits.changes.some((item) => item.blocked && !next.has(item.id!))) return reject
-  for (const change of preview.changes) {
-    if (!change.id) continue
-    const path = ledger.get(change.id)?.path
-    if (!path || next.has(change.id)) return reject
-    if (!path.length || !change.path.length) continue
-    if (JSON.stringify(path) !== JSON.stringify(change.path)) return reject
-  }
+  if (!saved || saved.duplicate || preview.changes.some((item) => item.id && next.has(item.id))) return reject
+  const known = nextKnownPaths(edits, evidence.known, preview.changes)
+  const index = known && indexScope(saved, ledger, known)
+  if (!index) return reject
+  const priorGroups = releasedGroups(index, previous)
+  if (!priorGroups || !releasedGroups(index, next)) return reject
   if (target.kind === 'all') return next.size === ledger.size && !preview.changes.length ? apply : reject
-  return reviewItems(saved, ledger, previous, next, target)
+  return reviewItems(saved, ledger, previous, next, target, evidence, index, priorGroups)
 }

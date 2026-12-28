@@ -22,6 +22,8 @@ import {
   draftChanges,
   equivalentDraft,
   itemsTarget,
+  matchesKnownPaths,
+  nextKnownPaths,
   provideEditHost,
   resetTarget,
   reviewPreview,
@@ -126,6 +128,8 @@ const doc = shallowRef<JsonObject>({})
 const jsonParseError = ref<string | null>(null)
 const documentDraft = computed(() => readConfig(rawText.value))
 const preview = shallowRef<ConfigResetPreview>()
+// Baseline evidence, not draft state. Never mutate a published map or its paths.
+let knownPaths = new Map<string, string[]>()
 // Only known values for *draft-only* operations, never a reconstructed remote file.
 const origins = shallowRef<Map<string, string>>()
 const releaseIds = computed(() => preview.value?.release_ids ?? [])
@@ -604,6 +608,7 @@ function discardEdits(): void {
 
 function applyFilesInfo(info: ConfigFilesInfo): void {
   if (info.files.filter((entry) => entry.file === info.selected_file).length !== 1) throw stale()
+  knownPaths = new Map()
   loadedHello.value = connection.hello
   filesInfo.value = info
   savedRawText.value = info.raw_text
@@ -899,20 +904,38 @@ async function previewReset(target: ResetTarget): Promise<void> {
   confirmingReset.value = false
   const metadata = edits.value
   const before = documentDraft.value
+  const owner = knownPaths
+  const requested = copyTarget(target)
   if (!canReset.value || !metadata || !(await flushForm())) return
   if (!canReset.value || metadata !== edits.value || !validDraft()) return
   const file = selectedFile.value
   await runRequest(async (check) => {
     await nextTick()
     check()
-    if (incomplete.value || !formReady.value || !currentTarget(target, before)) {
+    if (owner !== knownPaths) throw stale()
+    if (incomplete.value || !formReady.value || !currentTarget(requested, before)) {
       throw new RefError('Incomplete draft', 'invalid_reset')
     }
     const prior = { ...metadata, changes: copyChanges(metadata.changes) }
     const saved = readConfig(savedRawText.value)
-    const requested = copyTarget(target)
     const content = rawText.value
     const released = [...releaseIds.value]
+    const evidence = {
+      known: new Map([...owner].map(([id, path]) => [id, [...path]] as const)),
+      marks: copyChanges(changes.value ?? []),
+      draft: readConfig(content),
+    }
+    const checkEvidence = () => {
+      check()
+      if (!writable.value || !editable.value || incomplete.value || !formReady.value) throw stale()
+      if (metadata !== edits.value || prior.status !== metadata.status) throw stale()
+      if (prior.revision !== metadata.revision) throw stale()
+      if (!validEdits(metadata) || !sameChanges(prior.changes, metadata.changes)) throw stale()
+      if (content !== rawText.value || !sameList(released, releaseIds.value)) throw stale()
+      if (owner !== knownPaths || !sameChanges(evidence.marks, changes.value ?? [])) throw stale()
+      if (!currentTarget(requested, before)) throw stale()
+    }
+    checkEvidence()
     const result = await connection
       .previewConfigReset(file, prior.revision, content, [...released], copyTarget(requested))
       .catch((error: unknown) => {
@@ -922,14 +945,8 @@ async function previewReset(target: ResetTarget): Promise<void> {
         throw error
       })
     const review = () => {
-      check()
-      if (!writable.value || !editable.value || incomplete.value || !formReady.value) throw stale()
-      if (metadata !== edits.value || prior.status !== metadata.status) throw stale()
-      if (prior.revision !== metadata.revision) throw stale()
-      if (!validEdits(metadata) || !sameChanges(prior.changes, metadata.changes)) throw stale()
-      if (content !== rawText.value || !sameList(released, releaseIds.value)) throw stale()
-      if (!currentTarget(requested, before)) throw stale()
-      return reviewPreview(result, file, prior, released, requested, saved)
+      checkEvidence()
+      return reviewPreview(result, file, prior, released, requested, saved, evidence)
     }
     const decision = review()
     if (decision.kind === 'reject') throw stale()
@@ -944,11 +961,14 @@ async function previewReset(target: ResetTarget): Promise<void> {
       if (raw !== result.raw_text || !sameList(ids, result.release_ids)) throw stale()
       if (!sameChanges(changes, result.changes)) throw stale()
     }
-    applyResetDraft({ ...result, release_ids: [...result.release_ids], changes: copyChanges(result.changes) })
+    const copy = { ...result, release_ids: [...result.release_ids], changes: copyChanges(result.changes) }
+    const next = nextKnownPaths(prior, evidence.known, copy.changes)
+    if (!next) throw stale()
+    applyResetDraft(copy, next)
   })
 }
 
-function applyResetDraft(result: ConfigResetPreview): void {
+function applyResetDraft(result: ConfigResetPreview, next: Map<string, string[]>): void {
   const parsed = readConfig(result.raw_text)
   if (!parsed || parsed.duplicate) throw stale()
   const before = snapshot()
@@ -963,6 +983,7 @@ function applyResetDraft(result: ConfigResetPreview): void {
   const last = history.at(-1)?.after
   if (last && last.text !== before.text) history.push({ before: last, after: before })
   history.push({ before, after })
+  knownPaths = next
   undo.value = trimHistory(history)
   redo.value = []
   restoreDraft(after)
@@ -1310,6 +1331,7 @@ type SaveSnapshot = Readonly<{
   prior: SubscriptionEdits | undefined
   ids: readonly string[]
   draft?: ConfigDocument
+  known: ReadonlyMap<string, readonly string[]>
   subscription: ConfigSubscription | null
 }>
 
@@ -1344,6 +1366,7 @@ function checkSave(info: ConfigFilesInfo, sent: SaveSnapshot): 'saved' | 'struct
   if (!next || !equivalentDraft(sent.draft, info.raw_text)) throw stale()
   const byId = new Map(next.changes.map((item) => [item.id, item]))
   if (sent.ids.some((id) => byId.has(id))) throw stale()
+  if (!sent.prior || !matchesKnownPaths(sent.prior, sent.known, next.changes)) throw stale()
   if (next.revision !== sent.revision) return 'saved'
   if (sent.ids.length || sent.prior?.status !== 'ready' || info.raw_text !== sent.base) throw stale()
   const prior = sent.prior.changes
@@ -1364,12 +1387,14 @@ async function save(continueAfter = false): Promise<void> {
     }
     const active = selectedEntry.value?.active ?? false
     const prior = edits.value
+    const known = knownPaths
     const sent: SaveSnapshot = {
       file: selectedFile.value,
       content: rawText.value,
       base: savedRawText.value,
       cwd: workspace.effectiveCwd,
       revision: prior?.revision,
+      known,
       prior: prior && { ...prior, changes: copyChanges(prior.changes) },
       ids: [...releaseIds.value],
       draft: documentDraft.value,
@@ -1394,6 +1419,7 @@ async function save(continueAfter = false): Promise<void> {
     }
     check()
     if (incomplete.value || !formReady.value || !writable.value) throw stale()
+    if (sent.known !== knownPaths) throw stale()
     if (content !== rawText.value || !sameList(sent.ids, releaseIds.value)) throw stale()
     const outcome = checkSave(info, sent)
     applyFilesInfo(info)
@@ -1421,6 +1447,7 @@ function onWindowKeydown(event: KeyboardEvent): void {
 }
 
 function invalidate(): void {
+  knownPaths = new Map()
   finishExtraReset(false)
   disposed = true
   requestSerial++
@@ -1465,7 +1492,14 @@ watch(
   { flush: 'sync' },
 )
 
-watch([connected, () => connection.hello], () => finishExtraReset(false), { flush: 'sync' })
+watch(
+  [connected, () => connection.hello],
+  () => {
+    knownPaths = new Map()
+    finishExtraReset(false)
+  },
+  { flush: 'sync' },
+)
 
 onMounted(() => {
   dialogs.setCloseGuard(() => {
