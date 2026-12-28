@@ -134,6 +134,7 @@ function toggleFile(index: number): void {
           <ImageThumbs
             v-if="goalContext.images.length > 0 && hasImageLoader"
             :images="goalContext.images"
+            :active="embedded || expanded"
             :height="USER_THUMBNAIL_HEIGHT"
           />
           <div v-else-if="goalContext.images.length > 0" class="goal-images-fallback">

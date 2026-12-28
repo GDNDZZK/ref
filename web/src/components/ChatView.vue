@@ -1155,6 +1155,10 @@ const lightboxIndex = computed({
 })
 
 const selectedImage = computed(() => sessionImages.value[lightboxIndex.value])
+const selectedRevision = computed(() => {
+  const id = selectedImage.value?.id
+  return id ? props.session.imageRevision(id) : 0
+})
 const lightboxItems = computed<LightboxItem[]>(() =>
   sessionImages.value.map((image) => {
     const caption = imageCaption(image) || t('chat.preview.image')
@@ -1175,9 +1179,14 @@ const lightboxItems = computed<LightboxItem[]>(() =>
   }),
 )
 
-function clearLightbox(): void {
+function releaseSelection(): void {
   selectedRequest?.abort()
+  selectedRequest = undefined
   selectedUrl.value = undefined
+}
+
+function clearLightbox(): void {
+  releaseSelection()
   lightboxOpen.value = false
   everOpenedLightbox.value = false
   selectedKey.value = undefined
@@ -1198,42 +1207,61 @@ let selectedRequest: AbortController | undefined
 
 // Only prefetch adjacent stored pictures. Never read a Markdown source speculatively.
 async function ensureImageUrl(image: ImageRef | undefined, signal: AbortSignal): Promise<void> {
-  if (!image?.id || image.preview) return
+  if (!image?.id || image.preview || signal.aborted) return
+  const viewer = new AbortController()
+  const release = () => viewer.abort()
+  signal.addEventListener('abort', release, { once: true })
   try {
-    await props.session.imageUrl(image.id, false, signal)
+    await props.session.imageUrl(image.id, false, viewer.signal)
   } catch {
     // The cache records errors for when the picture is selected.
+  } finally {
+    signal.removeEventListener('abort', release)
+    release()
   }
 }
 
 async function loadSelected(index: number, retry = false): Promise<void> {
-  selectedRequest?.abort()
-  selectedUrl.value = undefined
-  if (!lightboxOpen.value || !pageVisible.value) return
+  releaseSelection()
+  if (!lightboxOpen.value || !pageVisible.value || !paneVisible.value) return
   const image = sessionImages.value[index]
   if (!image?.id || selectedImage.value !== image) return
   const session = props.session
   const preview = image.preview
+  const revision = selectedRevision.value
+  const generation = preview ? session.previewGeneration : session.imageGeneration
   selectedRequest = new AbortController()
   const { signal } = selectedRequest
   try {
-    const pending = preview
+    const url = await (preview
       ? session.markdownImageUrl(preview.messageId, preview.partIndex, preview.src, retry, signal)
-      : session.imageUrl(image.id, retry, signal)
-    void ensureImageUrl(sessionImages.value[index - 1], signal)
-    void ensureImageUrl(sessionImages.value[index + 1], signal)
-    const url = await pending
-    if (!signal.aborted && selectedImage.value === image) selectedUrl.value = url
+      : session.imageUrl(image.id, retry, signal))
+    if (signal.aborted || !lightboxOpen.value || !pageVisible.value || !paneVisible.value) return
+    if (selectedKey.value !== imageKey(image) || selectedImage.value?.id !== image.id) return
+    if (selectedRevision.value !== revision) return
+    if (generation !== (preview ? session.previewGeneration : session.imageGeneration)) return
+    selectedUrl.value = url
+    // Only compete for the cache once the selected image has secured its place.
+    const current = lightboxIndex.value
+    void ensureImageUrl(sessionImages.value[current - 1], signal)
+    void ensureImageUrl(sessionImages.value[current + 1], signal)
   } catch {
-    if (signal.aborted || selectedImage.value !== image) return
-    const code = preview ? session.previewError(image.id) : session.storedError(image.id)
-    if (!code) clearLightbox() // Its binding disappeared.
+    // The shared cache exposes errors. Removal and global revocation close the viewer;
+    // a local replacement keeps the same selection and starts a new request.
   }
 }
 
-watch([lightboxOpen, lightboxIndex, selectedImage, pageVisible], () => {
-  void loadSelected(lightboxIndex.value)
-})
+watch(
+  [lightboxOpen, selectedKey, () => selectedImage.value?.id, selectedRevision, pageVisible],
+  ([, key, id, revision], [, previousKey, previousId, previousRevision]) => {
+    // The binding can disappear a frame before the actual list item does.
+    if (key === previousKey && id === previousId && previousRevision > 0 && revision === 0) {
+      releaseSelection()
+      return
+    }
+    void loadSelected(lightboxIndex.value)
+  },
+)
 
 provide(imageLightboxKey, {
   get isOpen() {

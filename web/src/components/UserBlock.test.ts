@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { flushPromises, mount } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
-import { beforeAll, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 import { chatSessionKey } from '../composables/chatSessionContext.ts'
 import { nextTick } from 'vue'
 import { createAppI18n } from '../i18n/index.ts'
@@ -36,11 +36,37 @@ function makeBlock(overrides: Partial<UserBlockModel> = {}): UserBlockModel {
   }
 }
 
+function observeImages() {
+  const observers = new Map<Element, (visible: boolean) => void>()
+  class Observer {
+    private readonly targets = new Set<Element>()
+    private readonly callback: (entries: { target: Element; isIntersecting: boolean }[]) => void
+    constructor(callback: Observer['callback']) {
+      this.callback = callback
+    }
+    observe(target: Element): void {
+      this.targets.add(target)
+      observers.set(target, (isIntersecting) => this.callback([{ target, isIntersecting }]))
+    }
+    unobserve(target: Element): void {
+      this.targets.delete(target)
+      observers.delete(target)
+    }
+    disconnect(): void {
+      for (const target of this.targets) this.unobserve(target)
+    }
+  }
+  vi.stubGlobal('IntersectionObserver', Observer)
+  return (target: Element) => observers.get(target)!
+}
+
 function imageStub() {
   const url = `${location.origin}/api/image/v1/${'a'.repeat(64)}/${'b'.repeat(64)}`
   return {
-    imageUrl: vi.fn().mockResolvedValue(url),
+    imageUrl: vi.fn<(id: string, retry: boolean, signal: AbortSignal) => Promise<string>>().mockResolvedValue(url),
     storedImagesEnabled: true,
+    imageGeneration: 0,
+    imageRevision: () => 0,
     storedUrl: () => url,
     storedError: () => undefined,
   }
@@ -60,6 +86,10 @@ function mountUserBlock(block: UserBlockModel, locale: 'en' | 'zh-CN' = 'en') {
 describe('UserBlock', () => {
   beforeAll(async () => {
     await preloadMathEngine()
+  })
+
+  afterEach(() => {
+    vi.unstubAllGlobals()
   })
 
   it('highlights [Image N] tokens with .image-token span and preserves plain text without v-html', () => {
@@ -276,6 +306,7 @@ describe('UserBlock', () => {
   })
 
   it('retries stored image failures explicitly and ignores errors from the old node', async () => {
+    const observe = observeImages()
     const first = `${location.origin}/api/image/v1/${'a'.repeat(64)}/${'b'.repeat(64)}`
     const second = `${location.origin}/api/image/v1/${'a'.repeat(64)}/${'c'.repeat(64)}`
     const link = { mime: 'image/png', size: 120, expiresAt: performance.now() + 30_000 }
@@ -298,11 +329,13 @@ describe('UserBlock', () => {
       },
     })
     try {
+      observe(wrapper.get('button.thumb').element)(true)
       await flushPromises()
       const thumb = wrapper.get('button.thumb')
       expect(thumb.text()).toContain('ref-web')
       expect(thumb.text()).not.toContain('hidden')
-      expect(thumb.attributes('disabled')).toBeUndefined()
+      expect(thumb.attributes('aria-disabled')).toBe('false')
+      expect(thumb.attributes('tabindex')).toBe('0')
       await thumb.trigger('click')
       await flushPromises()
       const old = thumb.get('img')
@@ -324,7 +357,47 @@ describe('UserBlock', () => {
     }
   })
 
+  it('pages a standalone lightbox independently of the thumbnail viewers', async () => {
+    const observe = observeImages()
+    const session = imageStub()
+    const images = ['first', 'second'].map((id) => ({ id, name: id, mime: 'image/png', size: 3 }))
+    const wrapper = mount(UserBlock, {
+      props: { block: makeBlock({ images }), fresh: false },
+      attachTo: document.body,
+      global: {
+        plugins: [createPinia(), createAppI18n(['en'])],
+        provide: { [chatSessionKey as symbol]: session },
+      },
+    })
+    try {
+      const thumbs = wrapper.findAll('button.thumb')
+      const opener = thumbs[0]!.element as HTMLButtonElement
+      observe(opener)(true)
+      await flushPromises()
+      opener.focus()
+      opener.click()
+      await flushPromises()
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight' }))
+      await flushPromises()
+      const calls = session.imageUrl.mock.calls
+      expect(calls.map(([id]) => id)).toEqual(['first', 'first', 'second'])
+      expect(calls[0]![2].aborted).toBe(false)
+      expect(calls[1]![2].aborted).toBe(true)
+      expect(calls[2]![2].aborted).toBe(false)
+      expect(thumbs[1]!.find('img').exists()).toBe(false)
+      expect(document.querySelector('.scrim img')?.getAttribute('alt')).toContain('second')
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))
+      await flushPromises()
+      expect(calls[2]![2].aborted).toBe(true)
+      expect(calls[0]![2].aborted).toBe(false)
+      expect(document.activeElement).toBe(opener)
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
   it('keeps ImageThumbs inside folded content for session messages and outside for human messages', async () => {
+    const observe = observeImages()
     const session = imageStub()
     const { imageUrl } = session
     const sessionMount = (block: UserBlockModel) => {
@@ -352,7 +425,23 @@ describe('UserBlock', () => {
     expect(imageUrl).not.toHaveBeenCalled()
     await peerWrapper.get('button.fold-toggle').trigger('click')
     expect(peerWrapper.find('.session-content .thumbs').exists()).toBe(true)
+    const peer = peerWrapper.get('button.thumb').element
+    const oldObserver = observe(peer)
+    expect(imageUrl).not.toHaveBeenCalled()
+    oldObserver(true)
+    await flushPromises()
     expect(imageUrl).toHaveBeenCalledWith('img_peer', false, expect.any(AbortSignal))
+    const signal = imageUrl.mock.calls[0]![2]
+    await peerWrapper.get('button.fold-toggle').trigger('click')
+    expect(signal.aborted).toBe(true)
+    expect(peer.querySelector('img')).toBeNull()
+    await peerWrapper.get('button.fold-toggle').trigger('click')
+    oldObserver(true)
+    expect(imageUrl).toHaveBeenCalledOnce()
+    observe(peer)(true)
+    await flushPromises()
+    expect(imageUrl).toHaveBeenCalledTimes(2)
+    expect(peer.querySelector('img')).not.toBeNull()
     peerWrapper.unmount()
 
     const humanWrapper = sessionMount(
@@ -364,6 +453,7 @@ describe('UserBlock', () => {
     )
     expect(humanWrapper.find('.thumbs').exists()).toBe(true)
     expect(humanWrapper.find('.bubble .thumbs').exists()).toBe(false)
+    observe(humanWrapper.get('button.thumb').element)(true)
     expect(imageUrl).toHaveBeenCalledWith('img_human', false, expect.any(AbortSignal))
     humanWrapper.unmount()
   })
@@ -568,6 +658,7 @@ describe('UserBlock', () => {
   })
 
   it('renders goal injection hint collapsed by default without polluting user message text', async () => {
+    const observe = observeImages()
     const session = imageStub()
     const { imageUrl } = session
     const pinia = createPinia()
@@ -650,6 +741,8 @@ describe('UserBlock', () => {
     expect(emptyFile?.find('.rich-content').exists()).toBe(false)
 
     expect(wrapper.find('.goal-content .thumbs').exists()).toBe(true)
+    expect(imageUrl).not.toHaveBeenCalled()
+    observe(wrapper.get('.goal-content button.thumb').element)(true)
     expect(imageUrl).toHaveBeenCalledWith('m1:g:0', false, expect.any(AbortSignal))
 
     // Clicking a foldable file header lazily mounts its body; re-collapsing keeps it mounted for animation.
@@ -666,6 +759,15 @@ describe('UserBlock', () => {
     await bigToggle?.trigger('click')
     expect(bigToggle?.attributes('aria-expanded')).toBe('true')
     expect(bigFile?.get('.rich-content').text()).toContain('File is too large to inline.')
+
+    const signal = imageUrl.mock.calls[0]![2]
+    await toggle.trigger('click')
+    expect(signal.aborted).toBe(true)
+    expect(wrapper.find('.goal-content button.thumb img').exists()).toBe(false)
+    await toggle.trigger('click')
+    expect(imageUrl).toHaveBeenCalledOnce()
+    observe(wrapper.get('.goal-content button.thumb').element)(true)
+    expect(imageUrl).toHaveBeenCalledTimes(2)
 
     // Re-expand file 0, then verify switching block key resets per-file expanded and mounted state.
     await specToggle?.trigger('click')
@@ -718,6 +820,7 @@ describe('UserBlock', () => {
   })
 
   it('shows goal chip outside spawn message without header icon or embedded card', async () => {
+    const observe = observeImages()
     const session = imageStub()
     const { imageUrl } = session
     const pinia = createPinia()
@@ -778,6 +881,7 @@ describe('UserBlock', () => {
     expect(fileToggle.attributes('aria-expanded')).toBe('true')
     expect(card.get('.goal-file .rich-content li').text()).toBe('Single card')
     expect(card.find('.thumbs').exists()).toBe(true)
+    observe(card.get('button.thumb').element)(true)
     expect(imageUrl).toHaveBeenCalledWith('s1:g:0', false, expect.any(AbortSignal))
 
     // The chip stays below the bubble when the message unfolds, as for a human message.

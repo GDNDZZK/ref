@@ -14,6 +14,7 @@ import ImageLightbox from './ImageLightbox.vue'
 describe('ImageLightbox', () => {
   afterEach(() => {
     document.body.innerHTML = ''
+    vi.unstubAllGlobals()
   })
 
   it('retry selected image', async () => {
@@ -183,6 +184,21 @@ describe('ImageLightbox', () => {
       observe() {}
       disconnect() {}
     } as unknown as typeof ResizeObserver
+    const enter = new Map<Element, () => void>()
+    class Observer {
+      private readonly callback: (entries: { target: Element; isIntersecting: boolean }[]) => void
+      constructor(callback: Observer['callback']) {
+        this.callback = callback
+      }
+      observe(target: Element): void {
+        enter.set(target, () => this.callback([{ target, isIntersecting: true }]))
+      }
+      unobserve(target: Element): void {
+        enter.delete(target)
+      }
+      disconnect() {}
+    }
+    vi.stubGlobal('IntersectionObserver', Observer)
     try {
       const blocks: Block[] = [
         {
@@ -231,9 +247,13 @@ describe('ImageLightbox', () => {
         loadOlder: vi.fn(),
         consumePendingScrollSeq: (): number | undefined => undefined,
         storedImagesEnabled: true,
+        imageGeneration: 0,
+        imageRevision: () => 0,
         storedUrl,
         storedError: vi.fn(),
-        imageUrl: vi.fn((id: string) => Promise.resolve(storedUrl(id))),
+        imageUrl: vi.fn<(id: string, retry: boolean, signal: AbortSignal) => Promise<string>>((id) =>
+          Promise.resolve(storedUrl(id)),
+        ),
       })
       const wrapper = mount(ChatView, {
         props: { session: session as unknown as ChatSession, following: true },
@@ -243,13 +263,22 @@ describe('ImageLightbox', () => {
           provide: { [chatSessionKey as symbol]: session as unknown as ChatSession },
         },
       })
-      await nextTick()
-      await nextTick()
+      await flushPromises()
+      expect(session.imageUrl).not.toHaveBeenCalled()
       const thumbs = wrapper.findAll('button.thumb')
       expect(thumbs).toHaveLength(2)
+      const opener = thumbs[0]!.element as HTMLButtonElement
+      enter.get(opener)!()
+      await flushPromises()
+      opener.focus()
       await thumbs[0]!.trigger('click')
       await flushPromises()
       expect(document.querySelector('.scrim img')?.getAttribute('src')).toBe(storedUrl('img_1'))
+      const calls = session.imageUrl.mock.calls
+      expect(calls.map(([id]) => id)).toEqual(['img_1', 'img_1', 'img_2'])
+      expect(calls[0]![2].aborted).toBe(false)
+      expect(calls[1]![2].aborted).toBe(false)
+      expect(calls[2]![2].aborted).toBe(true)
 
       expect(document.body.querySelector('.scrim .counter')?.textContent?.trim()).toBe('1 / 2')
       expect(document.body.querySelector('.scrim .caption')?.textContent?.trim()).toContain('a.png')
@@ -259,6 +288,13 @@ describe('ImageLightbox', () => {
       expect(document.querySelector('.scrim img')?.getAttribute('src')).toBe(storedUrl('img_2'))
       expect(document.body.querySelector('.scrim .counter')?.textContent?.trim()).toBe('2 / 2')
       expect(document.body.querySelector('.scrim .caption')?.textContent?.trim()).toContain('b.png')
+      expect(calls[1]![2].aborted).toBe(true)
+      expect(calls[3]![2].aborted).toBe(false)
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))
+      await flushPromises()
+      expect(calls[3]![2].aborted).toBe(true)
+      expect(calls[0]![2].aborted).toBe(false)
+      expect(document.activeElement).toBe(opener)
       wrapper.unmount()
     } finally {
       globalThis.ResizeObserver = originalResizeObserver

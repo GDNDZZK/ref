@@ -1,45 +1,80 @@
 <script setup lang="ts">
 // A new thumbnail or lightbox must check the lease, even if another viewer has a URL.
-import { computed, ref, watch } from 'vue'
+import { computed, inject, onBeforeUnmount, onMounted, ref, shallowReactive, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { useChatSession } from '../composables/chatSessionContext.ts'
+import { paneVisibleKey, useChatSession } from '../composables/chatSessionContext.ts'
 import { imageCaption, previewErrorKey, useImageLightbox } from '../composables/imageLightboxContext.ts'
 import type { ImageRef } from '../model/blocks.ts'
 import ImageLightbox from './ImageLightbox.vue'
 import Icon from './Icon.vue'
 import { THUMBNAIL_MAX_HEIGHT, THUMBNAIL_MAX_WIDTH } from './toolLimits.ts'
 
-const props = defineProps<{ images: ImageRef[]; height?: number }>()
-
+const props = withDefaults(defineProps<{ images: ImageRef[]; height?: number; active?: boolean }>(), {
+  active: true,
+})
 const session = useChatSession()
 const sessionLightbox = useImageLightbox()
+const paneVisible = inject(paneVisibleKey, ref(true))
+const pageVisible = ref(!document.hidden)
+const enabled = computed(() => props.active && paneVisible.value && session.storedImagesEnabled)
+const exposed = computed(() => enabled.value && pageVisible.value)
 const { t } = useI18n()
-const requests = new Map<number, AbortController>()
-const settled = ref<Array<'ready' | 'failed' | undefined>>([])
 const open = ref<number>()
 const everOpened = ref(false)
 
-const items = computed(() =>
-  props.images.map((image, index) => {
-    const { id } = image
-    const generation = session.imageGeneration
-    const url = id && settled.value[index] ? session.storedUrl(id) : undefined
-    const code = id ? session.storedError(id) : 'preview_unavailable'
-    const unavailable = !url && settled.value[index] === 'failed'
-    const error = code || unavailable ? t(previewErrorKey(code ?? 'preview_unavailable')) : undefined
-    const decodeFailed = id && url ? () => session.storedFailed(id, url, generation) : undefined
-    return { url: url ?? '', caption: imageCaption(image), error, decodeFailed }
-  }),
+// A standalone selection and its opener can retain the same image independently.
+type Viewer = number | 'selection'
+interface ViewerRequest {
+  index: number
+  id: string
+  generation: number
+  revision: number
+  controller: AbortController
+}
+const requests = new Map<Viewer, ViewerRequest>()
+const settled = shallowReactive(new Map<Viewer, 'ready' | 'failed'>())
+const elements = new Map<number, Element>()
+const indices = new WeakMap<Element, number>()
+const visible = new Set<number>()
+let observer: IntersectionObserver | undefined
+
+function viewerItem(image: ImageRef, viewer: Viewer) {
+  const { id } = image
+  const generation = session.imageGeneration
+  const status = settled.get(viewer)
+  const url = id && status ? session.storedUrl(id) : undefined
+  const code = id ? status && session.storedError(id) : 'preview_unavailable'
+  const unavailable = !url && status === 'failed'
+  const error = code || unavailable ? t(previewErrorKey(code ?? 'preview_unavailable')) : undefined
+  const decodeFailed = id && url ? () => session.storedFailed(id, url, generation) : undefined
+  return { url: url ?? '', caption: imageCaption(image), error, decodeFailed }
+}
+
+const items = computed(() => props.images.map((image, index) => viewerItem(image, index)))
+const standaloneItems = computed(() =>
+  props.images.map((image, index) =>
+    index === open.value ? viewerItem(image, 'selection') : { caption: imageCaption(image), url: '' },
+  ),
 )
 
-async function load(index: number, retry = false): Promise<void> {
-  requests.get(index)?.abort()
-  settled.value[index] = undefined
+function release(viewer: Viewer): void {
+  requests.get(viewer)?.controller.abort()
+  requests.delete(viewer)
+  settled.delete(viewer)
+}
+
+function viewing(viewer: Viewer, index: number): boolean {
+  return exposed.value && (viewer === 'selection' ? open.value === index : visible.has(index))
+}
+
+async function load(index: number, retry = false, viewer: Viewer = index): Promise<void> {
+  release(viewer)
   const id = props.images[index]?.id
-  if (!id || !session.storedImagesEnabled) return
+  if (!id || !viewing(viewer, index)) return
   const generation = session.imageGeneration
+  const revision = session.imageRevision(id)
   const controller = new AbortController()
-  requests.set(index, controller)
+  requests.set(viewer, { index, id, generation, revision, controller })
   let failed = false
   try {
     await session.imageUrl(id, retry, controller.signal)
@@ -47,24 +82,105 @@ async function load(index: number, retry = false): Promise<void> {
     // The session shares failures and successful retries with the lightbox.
     failed = true
   }
-  if (controller.signal.aborted || generation !== session.imageGeneration) return
-  if (props.images[index]?.id === id) settled.value[index] = failed ? 'failed' : 'ready'
+  if (controller.signal.aborted || !viewing(viewer, index) || props.images[index]?.id !== id) return
+  if (generation !== session.imageGeneration || revision !== session.imageRevision(id)) return
+  settled.set(viewer, failed ? 'failed' : 'ready')
+}
+
+function syncViewer(index: number, viewer: Viewer = index): void {
+  const id = props.images[index]?.id
+  if (!id || !viewing(viewer, index)) return release(viewer)
+  const current = requests.get(viewer)
+  if (current?.index === index && current.id === id && current.generation === session.imageGeneration) {
+    const revision = session.imageRevision(id)
+    if (current.revision === revision) return
+    // Removal forgets a positive revision before the transcript drops the old block.
+    if (revision === 0) return release(viewer)
+  }
+  void load(index, false, viewer)
+}
+
+function observeThumb(index: number, el: Element | null): void {
+  const previous = elements.get(index)
+  if (previous === el) return
+  if (previous) {
+    observer?.unobserve(previous)
+    indices.delete(previous)
+    elements.delete(index)
+    visible.delete(index)
+    release(index)
+  }
+  if (el) {
+    elements.set(index, el)
+    indices.set(el, index)
+    observer?.observe(el)
+  }
 }
 
 watch(
-  [() => props.images, () => session.imageGeneration, () => session.storedImagesEnabled],
-  (_, __, onCleanup) => {
-    open.value = undefined
-    everOpened.value = false
-    settled.value = []
-    props.images.forEach((_, index) => void load(index))
+  exposed,
+  (shown, _, onCleanup) => {
+    if (!shown) return
+    const batch = new IntersectionObserver((entries) => {
+      if (observer !== batch || !exposed.value) return
+      // Drop leavers before entrants compete for the same memory budget.
+      const entering = new Set<number>()
+      for (const entry of entries) {
+        const index = indices.get(entry.target)
+        if (index === undefined) continue
+        if (entry.isIntersecting) entering.add(index)
+        else {
+          entering.delete(index)
+          visible.delete(index)
+          release(index)
+        }
+      }
+      for (const index of entering) {
+        visible.add(index)
+        syncViewer(index)
+      }
+    })
+    observer = batch
+    for (const el of elements.values()) batch.observe(el)
     onCleanup(() => {
-      for (const request of requests.values()) request.abort()
-      requests.clear()
+      batch.disconnect()
+      observer = undefined
+      for (const index of visible) release(index)
+      visible.clear()
+      release('selection')
     })
   },
-  { immediate: true },
+  { immediate: true, flush: 'sync' },
 )
+
+watch([enabled, () => session.imageGeneration], () => {
+  open.value = undefined
+  everOpened.value = false
+})
+watch(
+  [
+    () => props.images.map(({ id }) => [id, id && session.imageRevision(id)]),
+    () => session.imageGeneration,
+    open,
+    exposed,
+  ],
+  () => {
+    for (const index of visible) syncViewer(index)
+    const index = open.value
+    if (index !== undefined && props.images[index]?.id) syncViewer(index, 'selection')
+    else {
+      open.value = undefined
+      release('selection')
+    }
+  },
+)
+
+function visibilityChanged(): void {
+  pageVisible.value = !document.hidden
+}
+
+onMounted(() => document.addEventListener('visibilitychange', visibilityChanged))
+onBeforeUnmount(() => document.removeEventListener('visibilitychange', visibilityChanged))
 
 function decodeFailed(event: Event, index: number): void {
   const image = event.target as HTMLImageElement
@@ -74,7 +190,7 @@ function decodeFailed(event: Event, index: number): void {
 
 function openThumb(index: number): void {
   const image = props.images[index]
-  if (!image?.id) return
+  if (!image?.id || !viewing(index, index)) return
   if (items.value[index]?.error) return void load(index, true)
   if (!items.value[index]?.url) return
   if (sessionLightbox) {
@@ -88,7 +204,6 @@ function openThumb(index: number): void {
 
 function selectStandalone(index: number): void {
   open.value = index
-  void load(index)
 }
 </script>
 
@@ -100,12 +215,15 @@ function selectStandalone(index: number): void {
       '--max-height': `${height ?? THUMBNAIL_MAX_HEIGHT}px`,
     }"
   >
+    <!-- Keep the opener focusable when its picture leaves the viewport under the lightbox. -->
     <button
       v-for="(item, index) in items"
       :key="index"
+      :ref="(el) => observeThumb(index, el as Element | null)"
       type="button"
       class="thumb"
-      :disabled="!images[index]?.id || (!item.url && !item.error)"
+      :aria-disabled="!images[index]?.id || (!item.url && !item.error)"
+      :tabindex="images[index]?.id && (item.url || item.error) ? 0 : -1"
       @click="openThumb(index)"
     >
       <img
@@ -127,9 +245,9 @@ function selectStandalone(index: number): void {
       v-if="everOpened && !sessionLightbox"
       :index="open ?? 0"
       :open="open !== undefined"
-      :images="items"
+      :images="standaloneItems"
       @update:index="selectStandalone"
-      @retry="load($event, true)"
+      @retry="load($event, true, 'selection')"
       @close="open = undefined"
     />
   </div>

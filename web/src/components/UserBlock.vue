@@ -185,6 +185,7 @@ onMounted(() => {
             <ImageThumbs
               v-if="block.images.length > 0"
               :images="block.images"
+              :active="expanded"
               :height="USER_THUMBNAIL_HEIGHT"
             />
           </div>

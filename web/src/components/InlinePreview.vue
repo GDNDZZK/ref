@@ -33,21 +33,25 @@ let request: AbortController | undefined
 
 async function loadPreview(retry = false): Promise<void> {
   if (!exposed.value || !paneVisible.value || document.hidden) return
+  const id = props.image.id!
+  const revision = session.imageRevision(id)
   const { messageId, partIndex, src } = props.image.preview!
   request?.abort()
   request = new AbortController()
   const { signal } = request
   ready.value = false
   failure.value = ''
+  let failed = false
   try {
     await session.markdownImageUrl(messageId, partIndex, src, retry, signal)
   } catch {
-    if (!signal.aborted && !session.previewError(props.image.id!)) {
-      failure.value = 'preview_unavailable'
-      return
-    }
+    failed = true
   }
-  if (!signal.aborted && session.previewGeneration === generation) ready.value = true
+  if (signal.aborted || !exposed.value || !paneVisible.value || document.hidden) return
+  if (session.previewGeneration !== generation || props.image.id !== id) return
+  if (session.imageRevision(id) !== revision) return
+  if (failed && !session.previewError(id)) failure.value = 'preview_unavailable'
+  else ready.value = true
 }
 
 function activate(): void {
@@ -64,26 +68,31 @@ function decodeFailed(event: Event): void {
   }
 }
 
-const observer = new IntersectionObserver((entries) => {
-  if (!paneVisible.value || document.hidden) return
-  for (const entry of entries) visible.value = entry.isIntersecting
-})
+let observer: IntersectionObserver | undefined
 
 function observe(): void {
   visible.value = false
-  observer.disconnect()
-  if (paneVisible.value && !document.hidden) observer.observe(root.value!)
+  observer?.disconnect()
+  observer = undefined
+  if (!paneVisible.value || document.hidden || !root.value) return
+  const batch = new IntersectionObserver((entries) => {
+    if (batch !== observer || !paneVisible.value || document.hidden) return
+    for (const entry of entries) visible.value = entry.isIntersecting
+  })
+  observer = batch
+  batch.observe(root.value)
 }
 
 watch(paneVisible, observe)
 watch(
-  [exposed, () => props.image],
-  ([shown, image], [wasShown, previous]) => {
-    // A replacement may keep the ID but invalidate its binding. Ignore cosmetic rerenders.
-    if (shown && wasShown && image.id === previous.id && (url.value || error.value)) return
+  [exposed, () => props.image, () => session.imageRevision(props.image.id!)],
+  ([shown, image, revision], [wasShown, previous, oldRevision]) => {
+    // Ignore cosmetic rerenders, including while a request is still pending.
+    if (shown && wasShown && image.id === previous.id && revision === oldRevision) return
     request?.abort()
     ready.value = false
     failure.value = ''
+    if (image.id === previous.id && oldRevision > 0 && revision === 0) return
     if (shown) void loadPreview()
   },
 )
@@ -96,7 +105,8 @@ onMounted(() => {
 onBeforeUnmount(() => {
   document.removeEventListener('visibilitychange', observe)
   request?.abort()
-  observer.disconnect()
+  observer?.disconnect()
+  observer = undefined
 })
 </script>
 
