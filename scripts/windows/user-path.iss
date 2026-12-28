@@ -4,6 +4,15 @@ const
   PathExpandString = 2;           { REG_EXPAND_SZ }
   PathQueryFlags = $10010006;     { NOEXPAND | WOW6464KEY | REG_SZ | REG_EXPAND_SZ }
   PathNotFound = 2;               { ERROR_FILE_NOT_FOUND }
+  PathParentNotFound = 3;         { ERROR_PATH_NOT_FOUND }
+  PathFixedDrive = 3;             { DRIVE_FIXED }
+  PathDevicePrefix = '\Device\HarddiskVolume';
+  PathDeviceCapacity = 512;
+  PathInvalidAttributes = $FFFFFFFF;
+  PathOffline = $1000;
+  LocalFileUnknown = -1;
+  LocalFileMissing = 0;
+  LocalFilePresent = 1;
   PathMaxUnits = 32767;           { UTF-16, including NUL }
   PathDirectory = $10;
   PathReparse = $400;
@@ -25,6 +34,9 @@ const
 var
   { When CommitPath fails, a pending ownership intent must survive an uncertain write. }
   PathWriteUncertain: Boolean;
+#ifdef RefSetupTest
+  PathRechecking: Boolean;
+#endif
 
 function PathQuerySize(Key: HKEY; Subkey, Name: String; Flags: Cardinal;
   var Kind: Cardinal; Data: NativeInt; var Bytes: Cardinal): Integer;
@@ -34,6 +46,10 @@ function PathQueryData(Key: HKEY; Subkey, Name: String; Flags: Cardinal;
   external 'RegGetValueW@advapi32.dll stdcall';
 function PathAttributes(FileName: String): Cardinal;
   external 'GetFileAttributesW@kernel32.dll stdcall';
+function PathQueryDevice(Device, Buffer: String; Capacity: Cardinal): Cardinal;
+  external 'QueryDosDeviceW@kernel32.dll stdcall setuponly';
+function PathDriveType(Root: String): Cardinal;
+  external 'GetDriveTypeW@kernel32.dll stdcall setuponly';
 #ifndef RefSetupTest
 function PathBroadcastMessage(Window: HWND; Msg: Cardinal; Param: NativeInt;
   Topic: String; Flags, Timeout: Cardinal; var Reply: NativeInt): NativeInt;
@@ -154,7 +170,7 @@ begin
   if (not Expand) and (Copy(Entry, 1, 1) = '%') then Exit;
   Entry := PathNormalizeSlashes(Entry);
   if (Copy(Entry, 2, 2) <> ':\') or PathHasInvalidCharacters(Entry, True) then PathInvalid;
-  Result := RemoveBackslashUnlessRoot(ExpandFileName(Entry));
+  Result := RemoveBackslashUnlessRoot(Entry);
 end;
 
 procedure PathPush(var Items: TArrayOfString; Value: String);
@@ -180,20 +196,102 @@ begin
   else PathInvalid;
 end;
 
+#ifdef RefSetupTest
+function PathFailure(Mode: String): Boolean;
+var
+  Fault: String;
+begin
+  Result := RegQueryStringValue(HKCU, PathTestKey, 'PathFailure', Fault) and (Fault = Mode);
+end;
+#endif
+
+{ Inspect the DOS device namespace before asking the drive or its filesystem.
+  Only the first mapping is current. Reject redirectors, SUBST and aliases. }
+function PathLocalVolume(Root: String): Boolean;
+var
+  Device: String;
+  I, Terminator: Integer;
+begin
+  Result := False;
+#ifdef RefSetupTest
+  if PathFailure('remote') or (PathRechecking and PathFailure('late-remote')) then Exit;
+#endif
+  SetLength(Device, PathDeviceCapacity);
+  if PathQueryDevice(Copy(Root, 1, 2), Device, PathDeviceCapacity) = 0 then Exit;
+  Terminator := Pos(#0, Device);
+  if Terminator <= Length(PathDevicePrefix) + 1 then Exit;
+  if not PathStartsWith(Device, PathDevicePrefix, True) then Exit;
+  for I := Length(PathDevicePrefix) + 1 to Terminator - 1 do
+    if (Device[I] < '0') or (Device[I] > '9') then Exit;
+  Result := PathDriveType(Root) = PathFixedDrive;
+end;
+
+{ GetFileAttributesW reports the link itself only for the final component. }
+function PathNodeState(Name: String; Directory: Boolean): Integer;
+var
+  Attributes, ErrorCode: Cardinal;
+  NativeName: String;
+begin
+  Result := LocalFileUnknown;
+  try
+    NativeName := ApplyPathRedirRulesForCurrentProcess(True, Name);
+  except
+    Exit;  { An unrepresentable name is not evidence of absence. }
+  end;
+  Attributes := PathAttributes(NativeName);
+  if Attributes = PathInvalidAttributes then begin
+    ErrorCode := DLLGetLastError;
+    if (ErrorCode = PathNotFound) or (ErrorCode = PathParentNotFound) then
+      Result := LocalFileMissing;
+    Exit;
+  end;
+  if (Attributes and (PathReparse or PathOffline)) <> 0 then Exit;
+  if ((Attributes and PathDirectory) <> 0) = Directory then Result := LocalFilePresent;
+end;
+
+function ProbeLocalDirectory(Dir: String): Integer;
+var
+  Root: String;
+  I: Integer;
+begin
+  Result := LocalFileUnknown;
+  if (Copy(Dir, 2, 2) <> ':\') or PathHasInvalidCharacters(Dir, True) or
+     (Pos('\\', Dir) <> 0) then Exit;
+  Root := Copy(Dir, 1, 3);
+  if not PathLocalVolume(Root) then Exit;
+  if PathNodeState(Root, True) <> LocalFilePresent then Exit;
+  Result := LocalFilePresent;
+  Dir := AddBackslash(Dir);
+  for I := Length(Root) + 1 to Length(Dir) do begin
+    if Dir[I] <> '\' then Continue;
+    Result := PathNodeState(Copy(Dir, 1, I - 1), True);
+    if Result <> LocalFilePresent then Exit;
+  end;
+end;
+
+function ProbeLocalFile(FileName: String): Integer;
+begin
+  Result := LocalFileUnknown;
+  if PathHasInvalidCharacters(FileName, True) or (ExtractFileName(FileName) = '') then Exit;
+  Result := ProbeLocalDirectory(ExtractFileDir(FileName));
+  if Result = LocalFilePresent then Result := PathNodeState(FileName, False);
+end;
+
 function PathShadow(Dir, CommandName: String): String;
 var
   Extensions: TArrayOfString;
-  I: Integer;
+  I, State: Integer;
   Candidate: String;
 begin
   Extensions := ['.com', '.exe', '.bat', '.cmd', '.ps1'];
   Result := '';
   for I := 0 to Length(Extensions) - 1 do begin
     Candidate := AddBackslash(Dir) + CommandName + Extensions[I];
-    if FileExists(ApplyPathRedirRulesForCurrentProcess(True, Candidate)) then begin
-      Result := Candidate;
-      Exit;
-    end;
+    State := ProbeLocalFile(Candidate);
+    if State = LocalFileMissing then Continue;
+    if State = LocalFilePresent then Result := Candidate
+    else Result := 'unknown\' + CommandName + '.exe';
+    Exit;
   end;
 end;
 
@@ -207,10 +305,14 @@ begin
   CommandName := PathCommand(Entry);
   Entries := StringSplit(PersistentPath(Plan.After, Plan.Machine), [';'], stExcludeEmpty);
   for I := 0 to Length(Entries) - 1 do begin
-    Dir := NormalizeEntry(Entries[I], False);
+    try
+      Dir := NormalizeEntry(Entries[I], False);
+    except
+      Dir := '';  { An ambiguous segment must block this command, not be skipped. }
+    end;
     if PathSame(Dir, Entry) then Exit;
-    if Dir = '' then Continue;
-    Shadow := PathShadow(Dir, CommandName);
+    if Dir = '' then Shadow := 'unknown\' + CommandName + '.exe'
+    else Shadow := PathShadow(Dir, CommandName);
     if Shadow <> '' then begin
       PathPush(Plan.Conflicts, Shadow);
       Exit;
@@ -304,13 +406,6 @@ begin
 end;
 
 #ifdef RefSetupTest
-function PathFailure(Mode: String): Boolean;
-var
-  Fault: String;
-begin
-  Result := RegQueryStringValue(HKCU, PathTestKey, 'PathFailure', Fault) and (Fault = Mode);
-end;
-
 procedure PathInjectRace(Mode: String);
 begin
   if not PathFailure(Mode) then Exit;
@@ -372,31 +467,17 @@ begin
   end;
 end;
 
-procedure PathRequireObject(Name: String; Directory: Boolean);
-var
-  Attributes: Cardinal;
-begin
-  Attributes := PathAttributes(ApplyPathRedirRulesForCurrentProcess(True, Name));
-  if (Attributes = $FFFFFFFF) or ((Attributes and PathReparse) <> 0) or
-     (((Attributes and PathDirectory) <> 0) <> Directory) then PathInvalid;
-end;
-
 { CheckTargets owns ACLs and root safety. Only register verified, deployed commands. }
 procedure PathRequireCommand(Entry: String);
 var
-  Root, CommandName, Dir, Expected: String;
+  Root, CommandName, Expected: String;
 begin
   Root := ExtractFileDir(ExpandConstant('{app}'));
   CommandName := PathCommand(Entry);
   if CommandName = 'ref' then Expected := Root + PathRefSuffix
   else Expected := Root + PathGitSuffix;
   if not PathSame(Entry, Expected) then PathInvalid;
-  Dir := Entry;
-  while ExtractFileName(Dir) <> '' do begin
-    PathRequireObject(Dir, True);
-    Dir := ExtractFileDir(Dir);
-  end;
-  PathRequireObject(Entry + '\' + CommandName + '.exe', False);
+  if ProbeLocalFile(Entry + '\' + CommandName + '.exe') <> LocalFilePresent then PathInvalid;
 end;
 
 function PathReady(const Plan: TPathPlan): Boolean;
@@ -408,7 +489,16 @@ begin
   if Length(Plan.Conflicts) <> 0 then Exit;
   if not Plan.Removal then begin
     for I := 0 to Length(Plan.Requested) - 1 do PathRequireCommand(Plan.Requested[I]);
-    Check := PlanPath(Plan.Before, Plan.Machine, Plan.Requested);
+#ifdef RefSetupTest
+    PathRechecking := True;
+    try
+#endif
+      Check := PlanPath(Plan.Before, Plan.Machine, Plan.Requested);
+#ifdef RefSetupTest
+    finally
+      PathRechecking := False;
+    end;
+#endif
     if (Length(Check.Conflicts) > 0) or not PathEqual(Check.After, Plan.After) then Exit;
     if not PathEqual(ReadPath(False), Plan.Machine) then Exit;
   end;
