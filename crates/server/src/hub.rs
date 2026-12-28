@@ -1068,7 +1068,7 @@ mod tests {
         assert_eq!(explicit_paths(None, cwd, &env)[0], cwd.join("~/team.json"));
         let env = |key: &str| Some(if key == "REF_CONFIG" { "~" } else { "  " }.to_owned());
         assert_eq!(explicit_paths(Some(home), cwd, &env), [home.to_owned()]);
-        let injected: ConfigLoader = Arc::new(|cwd| Config::load(cwd));
+        let injected: ConfigLoader = Arc::new(Config::load);
         assert!(!Arc::ptr_eq(&injected, &default_loader()));
         assert!(Arc::ptr_eq(&default_loader(), &default_loader()));
 

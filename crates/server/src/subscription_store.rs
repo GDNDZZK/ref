@@ -3441,7 +3441,7 @@ mod tests {
             check();
             // SAFETY: geteuid has no preconditions.
             if unsafe { libc::geteuid() } != 0 {
-                fs::set_permissions(&path, fs::Permissions::from_mode(0)).unwrap();
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
                 check();
             }
             fs::remove_file(&path).unwrap();
