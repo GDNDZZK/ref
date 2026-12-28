@@ -775,14 +775,9 @@ pub fn run_apply_update(plan_path: &Path) -> Result<()> {
     let swap_result = swap_staged_files(&plan);
     #[cfg(windows)]
     if let Err(err) = swap_result {
-        let message = format!("Swap failed; preserve staging, backup and plan for inspection: {err:#}");
-        write_result(&plan.state_dir, &UpdateResultFile {
-            created_at_ms: ref_proto::now_ms(),
-            from_version: plan.from_version.clone(),
-            to_version: plan.to_version.clone(),
-            error: message.clone(),
-        }).with_context(|| format!("{message}; cannot publish failure"))?;
-        bail!("{message}");
+        return report_portable_failure(&plan, format!(
+            "Swap failed; preserve staging, backup and plan for inspection: {err:#}"
+        ));
     }
     #[cfg(not(windows))]
     if let Err(err) = swap_result {
@@ -803,11 +798,32 @@ pub fn run_apply_update(plan_path: &Path) -> Result<()> {
     }
 
     #[cfg(windows)]
-    cleanup_plan_dirs(&plan, plan_path).context("swap succeeded but cleanup failed; inspect before restart")?;
+    finish_portable_swap(&plan, cleanup_plan_dirs(&plan, plan_path))?;
     #[cfg(not(windows))]
     cleanup_plan_dirs(&plan, plan_path);
     relaunch_after_swap(&plan);
     cleanup_self_binary();
+    Ok(())
+}
+
+#[cfg(windows)]
+fn report_portable_failure(plan: &UpdatePlan, message: String) -> Result<()> {
+    write_result(&plan.state_dir, &UpdateResultFile {
+        created_at_ms: ref_proto::now_ms(),
+        from_version: plan.from_version.clone(),
+        to_version: plan.to_version.clone(),
+        error: message.clone(),
+    }).with_context(|| format!("{message}; cannot publish failure"))?;
+    bail!("{message}")
+}
+
+#[cfg(windows)]
+fn finish_portable_swap(plan: &UpdatePlan, cleanup: Result<()>) -> Result<()> {
+    if let Err(err) = cleanup {
+        return report_portable_failure(plan, format!(
+            "Swap succeeded but cleanup failed; preserve remaining artifacts and inspect before restart: {err:#}"
+        ));
+    }
     Ok(())
 }
 
@@ -1170,6 +1186,35 @@ mod tests {
         std::fs::create_dir(&plan.backup_dir).unwrap();
         std::fs::write(plan.backup_dir.join("sentinel"), b"keep").unwrap();
         plan
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn swapped_with_failed_cleanup_reports_before_manual_restart() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+
+        let root = temp_dir("cleanup-failure");
+        let plan = portable_fixture(&root);
+        let path = root.join("plan.json");
+        std::fs::write(&path, serde_json::to_vec_pretty(&plan).unwrap()).unwrap();
+        swap_staged_files(&plan).unwrap();
+        let lock = std::fs::File::options().read(true).share_mode(FILE_SHARE_READ).open(&path).unwrap();
+        let cleanup = std::fs::remove_file(&path).map_err(anyhow::Error::from);
+        assert!(finish_portable_swap(&plan, cleanup).is_err());
+        let result = crate::update::resume::consume_result(&plan.state_dir).unwrap();
+        assert!(result.error.contains("Swap succeeded but cleanup failed"));
+        assert_eq!(result.to_version, plan.to_version);
+        assert_eq!(std::fs::read(&plan.server_exe).unwrap(), b"new");
+        assert_eq!(std::fs::read(plan.backup_dir.join("ref-server.exe")).unwrap(), b"old");
+        assert!(path.exists());
+        drop(lock);
+        std::fs::write(plan.backup_dir.join(".ref-setup"), b"keep").unwrap();
+        let cleanup = cleanup_plan_dirs(&plan, &path);
+        assert!(finish_portable_swap(&plan, cleanup).is_err());
+        assert!(crate::update::resume::consume_result(&plan.state_dir).is_some());
+        assert!(path.exists());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[cfg(windows)]
