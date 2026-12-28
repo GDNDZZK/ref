@@ -125,41 +125,6 @@ jobs:
             REF_VERSION="$app_version" cargo build --release --locked --workspace --target ${{ matrix.target }}
           fi
 
-      - name: Build native Setup tools
-        if: runner.os == 'Windows' && (needs.frontend.outputs.setup == 'test' || needs.frontend.outputs.setup == 'publish')
-        shell: pwsh
-        run: |
-          $target = '${{ matrix.target }}'
-          $flag = 'CARGO_TARGET_' + $target.Replace('-', '_').ToUpperInvariant() + '_RUSTFLAGS'
-          if ($env:REF_SETUP_FIXTURE_ROOT -or $env:RUSTFLAGS -or $env:CARGO_ENCODED_RUSTFLAGS -or (Test-Path "Env:$flag")) {
-            throw 'Unexpected compiler overrides in production setup build'
-          }
-          $dirs = @($env:CARGO_HOME ?? "$HOME\.cargo")
-          for ($dir = Get-Item .; $dir; $dir = $dir.Parent) { $dirs += Join-Path $dir.FullName '.cargo' }
-          foreach ($dir in $dirs) {
-            foreach ($config in 'config', 'config.toml') {
-              $path = Join-Path $dir $config
-              if ((Test-Path -LiteralPath $path) -and (Select-String -LiteralPath $path -Pattern 'rustflags|ref_setup_fixture|REF_SETUP_FIXTURE_ROOT|include|rustc-wrapper')) {
-                throw "Unexpected Cargo compiler configuration: $path"
-              }
-            }
-          }
-          $build = (New-Item -Type Directory "$env:RUNNER_TEMP\production-target").FullName
-          cargo build --locked --release --target $target --target-dir $build -p ref-win-install --features maint-cli --bin ref-maint
-          if ($LASTEXITCODE -ne 0) { throw 'Could not build ref-maint' }
-          New-Item -Type Directory setup-tools
-          Copy-Item "$build\$target\release\ref-maint.exe" setup-tools/
-          rustc --edition=2024 --target ${{ matrix.target }} -O scripts/windows/ref-launcher.rs -o setup-tools/ref.exe
-      - uses: actions/upload-artifact@v7
-        if: runner.os == 'Windows' && (needs.frontend.outputs.setup == 'test' || needs.frontend.outputs.setup == 'publish')
-        with:
-          name: setup-tools-${{ matrix.target }}
-          path: |
-            setup-tools/ref.exe
-            setup-tools/ref-maint.exe
-          retention-days: 1
-          if-no-files-found: error
-
       # A tar file, because artifacts lose the executable bit of their files.
       - name: Collect the programs
         shell: bash
@@ -296,7 +261,7 @@ jobs:
           if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then version="$GITHUB_REF_NAME"; else version="${GITHUB_SHA::7}"; fi
           scripts/package.sh --version "$version" --target "${{ matrix.target }}" \
             --bin-dir programs --gui-dir gui-stage --out dist > sizes.md
-          if [[ "$RUNNER_OS" == Windows && ( "$SETUP_MODE" == test || "$SETUP_MODE" == publish ) ]]; then
+          if [[ "$RUNNER_OS" == Windows ]]; then
             if [[ "$GITHUB_REF_TYPE" == tag ]]; then
               display_version="${version#v}"
             else
@@ -318,6 +283,39 @@ jobs:
           if [[ "$archive" == *.zip ]]; then 7z x -y -overify "$archive" > /dev/null; else tar -xzf "$archive" -C verify; fi
           scripts/verify-gui-package.sh verify/ref-gui-*
 
+      - uses: dtolnay/rust-toolchain@stable
+        if: runner.os == 'Windows'
+        with:
+          targets: ${{ matrix.target }}
+      - name: Inspect the final Windows ref-all ZIP with production ref-maint
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          $target = $env:TARGET
+          $flag = 'CARGO_TARGET_' + $target.Replace('-', '_').ToUpperInvariant() + '_RUSTFLAGS'
+          foreach ($name in $flag, 'CARGO_BUILD_RUSTFLAGS', 'RUSTFLAGS', 'CARGO_ENCODED_RUSTFLAGS',
+                   'REF_SETUP_FIXTURE_ROOT', 'RUSTC_WRAPPER', 'RUSTC_WORKSPACE_WRAPPER') {
+            if (Test-Path "Env:$name") { throw "Unexpected compiler override: $name" }
+          }
+          $dirs = @($env:CARGO_HOME ?? "$HOME\.cargo")
+          for ($dir = Get-Item .; $dir; $dir = $dir.Parent) { $dirs += Join-Path $dir.FullName '.cargo' }
+          foreach ($dir in $dirs) {
+            foreach ($config in 'config', 'config.toml') {
+              $path = Join-Path $dir $config
+              if ((Test-Path -LiteralPath $path) -and (Select-String -LiteralPath $path -Pattern 'rustflags|ref_setup_fixture|REF_SETUP_FIXTURE_ROOT|include|rustc.*wrapper')) {
+                throw "Unexpected Cargo compiler configuration: $path"
+              }
+            }
+          }
+          $build = (New-Item -Type Directory "$env:RUNNER_TEMP\production-target").FullName
+          cargo build --locked --release --target $target --target-dir $build -p ref-win-install --features maint-cli --bin ref-maint
+          if ($LASTEXITCODE -ne 0) { throw 'Could not build ref-maint' }
+          ./scripts/windows/build-setup.ps1 -InspectOnly -Dist dist -Target $target `
+            -PackageVersion $env:PACKAGE_VERSION -DisplayVersion $env:DISPLAY_VERSION `
+            -Maint "$build\$target\release\ref-maint.exe"
+
       - name: Inspect PortableGit without executing the archive or its contents
         if: runner.os == 'Windows' && env.SETUP_MODE == 'evidence' && github.event_name == 'workflow_dispatch'
         shell: pwsh
@@ -328,15 +326,6 @@ jobs:
           ./scripts/windows/test-setup.ps1 -Target $env:TARGET -RealArchive -EvidenceOnly `
             -FixtureRoot "RefTest-$env:GITHUB_RUN_ID"
 
-      - uses: actions/download-artifact@v8
-        if: runner.os == 'Windows' && (env.SETUP_MODE == 'test' || env.SETUP_MODE == 'publish')
-        with:
-          name: setup-tools-${{ matrix.target }}
-          path: ${{ runner.temp }}/launcher
-      - uses: dtolnay/rust-toolchain@stable
-        if: runner.os == 'Windows' && (env.SETUP_MODE == 'test' || env.SETUP_MODE == 'publish')
-        with:
-          targets: ${{ matrix.target }}
       - name: Build and exercise Setup and the pinned PortableGit archive
         if: runner.os == 'Windows' && (env.SETUP_MODE == 'test' || env.SETUP_MODE == 'publish')
         shell: pwsh
@@ -347,12 +336,15 @@ jobs:
           $version = $env:PACKAGE_VERSION
           $work = New-Item -Type Directory "$env:LOCALAPPDATA\setup-check"
           try {
+            New-Item -Type Directory "$env:RUNNER_TEMP\launcher"
+            rustc --edition=2024 --target $env:TARGET -O scripts/windows/ref-launcher.rs -o "$env:RUNNER_TEMP\launcher\ref.exe"
+            if ($LASTEXITCODE -ne 0) { throw 'Could not build the launcher' }
             Copy-Item -LiteralPath "dist\ref-all-$version-$env:TARGET.zip" -Destination $work.FullName
             ./scripts/windows/build-setup.ps1 -InstallCompiler "$env:RUNNER_TEMP\inno"
             ./scripts/windows/build-setup.ps1 -Dist $work.FullName -Target $env:TARGET `
               -PackageVersion $version -DisplayVersion $env:DISPLAY_VERSION `
               -ISCC "$env:RUNNER_TEMP\inno\ISCC.exe" -Launcher "$env:RUNNER_TEMP\launcher\ref.exe" `
-              -Maint "$env:RUNNER_TEMP\launcher\ref-maint.exe"
+              -Maint "$env:RUNNER_TEMP\production-target\$env:TARGET\release\ref-maint.exe"
             $exe = Join-Path $work.FullName "ref-setup-$version-$env:TARGET.exe"
             ./scripts/windows/test-setup.ps1 -Setup $exe -Target $env:TARGET -RealArchive `
               -FixtureRoot "RefTest-$env:GITHUB_RUN_ID"

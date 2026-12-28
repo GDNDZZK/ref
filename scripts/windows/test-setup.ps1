@@ -140,13 +140,16 @@ function New-TestInputs([string] $Directory, [string] $Root) {
         if ($LASTEXITCODE -ne 0) { throw 'Fixture maintenance build failed' }
         Copy-Item -LiteralPath "$build\$Target\release\ref-maint.exe" -Destination $Directory
         $messages = cargo test --locked --release --target $Target --target-dir $build -p ref-win-install `
-            --features maint-cli --test ownership --no-run --message-format=json
-        if ($LASTEXITCODE -ne 0) { throw 'Ownership test compilation failed' }
-        $harness = @($messages | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object {
-            $_.reason -eq 'compiler-artifact' -and $_.target.name -eq 'ownership' -and $_.executable
-        })
-        if ($harness.Count -ne 1) { throw 'Expected one ownership test binary' }
-        Copy-Item -LiteralPath $harness[0].executable -Destination "$Directory\ownership.exe"
+            --features maint-cli --lib --test ownership --no-run --message-format=json
+        if ($LASTEXITCODE -ne 0) { throw 'Fixture test compilation failed' }
+        $tests = $messages | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object {
+            $_.reason -eq 'compiler-artifact' -and $_.profile.test -and $_.executable
+        }
+        foreach ($name in 'ownership', 'ref_win_install') {
+            $harness = @($tests | Where-Object { $_.target.name -ceq $name })
+            if ($harness.Count -ne 1) { throw "Expected one $name test binary" }
+            Copy-Item -LiteralPath $harness[0].executable -Destination "$Directory\$name.exe"
+        }
     } finally {
         Remove-Item Env:REF_SETUP_FIXTURE_ROOT
         Remove-Item "Env:$flag"
@@ -688,6 +691,15 @@ function Invoke-OwnershipCase([string] $Setup, [string] $Target, [string] $Fixtu
     Set-ItemProperty "HKCU:\$testKey" PathFailure ''
 }
 
+function Invoke-ExactTest([string] $Binary, [string] $Name) {
+    $result = Invoke-Probe "$inputs\$Binary.exe" @('--exact', $Name, '--nocapture', '--color', 'never') 0
+    if ($result -cnotmatch "(?m)^test $([regex]::Escape($Name)) \.\.\. ok\r?$" -or
+        $result -cnotmatch '(?m)^test result: ok\. 1 passed; 0 failed; 0 ignored;') {
+        throw "$Name did not execute exactly once: $result"
+    }
+    Write-Host "Passed $Name"
+}
+
 function Test-Generations([string] $App) {
     New-FixtureArchive 2 | Out-Null
     $final = New-FixtureArchive 3
@@ -695,11 +707,7 @@ function Test-Generations([string] $App) {
     [IO.File]::WriteAllText($mine, 'personal')
     $before = Read-UserPath
     $id = (Get-ItemProperty -LiteralPath $fixtureKey).RefInstallId
-    $result = Invoke-Probe "$inputs\ownership.exe" @('--exact','managed_three_generations','--nocapture','--color','never') 0
-    if ($result -cnotmatch '(?m)^test managed_three_generations \.\.\. ok\r?$' -or
-        $result -cnotmatch '(?m)^test result: ok\. 1 passed; 0 failed; 0 ignored;') {
-        throw "Ownership test did not execute exactly once: $result"
-    }
+    Invoke-ExactTest ownership managed_three_generations
     Assert-Generation $App '0.0.3' $fixtureKey
     Assert-UserPath $before (Read-UserPath) @()
     if ($id -cne (Get-ItemProperty -LiteralPath $fixtureKey).RefInstallId -or
@@ -894,6 +902,8 @@ New-Item -Type Directory "$root\desktop", "$root\menu" | Out-Null
 $machinePath = [Environment]::GetEnvironmentVariable('Path', 'Machine')
 $userPath = Read-UserPath Environment
 if ($RealArchive) { Test-Production }
+Invoke-ExactTest ref_win_install 'entries::tests::fixture_uses_only_compiled_folders_and_serializes_in_memory'
+Invoke-ExactTest ref_win_install 'entries::tests::same_bytes_or_same_id_alone_do_not_authorize_deletion'
 Test-Launcher
 $fixtureArchive = New-FixtureArchive 1
 $common = Get-FixtureDefines $Target

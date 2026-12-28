@@ -4,14 +4,20 @@
 param(
     [Parameter(Mandatory, ParameterSetName='Library')][switch] $LoadFunctions,
     [Parameter(Mandatory, ParameterSetName='Bootstrap')][string] $InstallCompiler,
+    [Parameter(Mandatory, ParameterSetName='Inspect')][switch] $InspectOnly,
+    [Parameter(Mandatory, ParameterSetName='Inspect')]
     [Parameter(Mandatory, ParameterSetName='Build')][string] $Dist,
+    [Parameter(Mandatory, ParameterSetName='Inspect')]
     [Parameter(Mandatory, ParameterSetName='Build')]
     [ValidateSet('x86_64-pc-windows-msvc', 'aarch64-pc-windows-msvc', IgnoreCase=$false)]
     [string] $Target,
+    [Parameter(Mandatory, ParameterSetName='Inspect')]
     [Parameter(Mandatory, ParameterSetName='Build')][string] $PackageVersion,
+    [Parameter(Mandatory, ParameterSetName='Inspect')]
     [Parameter(Mandatory, ParameterSetName='Build')][string] $DisplayVersion,
     [Parameter(Mandatory, ParameterSetName='Build')][string] $ISCC,
     [Parameter(Mandatory, ParameterSetName='Build')][string] $Launcher,
+    [Parameter(Mandatory, ParameterSetName='Inspect')]
     [Parameter(Mandatory, ParameterSetName='Build')][string] $Maint
 )
 
@@ -138,7 +144,9 @@ if ($PSCmdlet.ParameterSetName -eq 'Bootstrap') {
 
 # Neither a release tag nor an environment variable authorizes archive execution.
 $portableReviewComplete = $false
-if (!$portableReviewComplete) { throw 'Production Setup requires approved PortableGit evidence for both targets' }
+if (!$InspectOnly -and !$portableReviewComplete) {
+    throw 'Production Setup requires approved PortableGit evidence for both targets'
+}
 
 if ($DisplayVersion -cnotmatch '\A[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?\z') {
     throw "Invalid display version: $DisplayVersion"
@@ -147,22 +155,32 @@ $dev = $PackageVersion -cmatch '\A[0-9a-f]{7}\z' -and $DisplayVersion.EndsWith("
 if (-not $dev -and $PackageVersion -cne "v$DisplayVersion") { throw 'Mismatched package version' }
 
 $Dist = (Get-Item -LiteralPath $Dist).FullName
-$ISCC = (Get-Item -LiteralPath $ISCC).FullName
-$Launcher = (Get-Item -LiteralPath $Launcher).FullName
+if (!$InspectOnly) {
+    $ISCC = (Get-Item -LiteralPath $ISCC).FullName
+    $Launcher = (Get-Item -LiteralPath $Launcher).FullName
+    Assert-Compiler $ISCC
+    Assert-Machine $Launcher $Target
+}
 $Maint = (Get-Item -LiteralPath $Maint).FullName
-Assert-Compiler $ISCC
-Assert-Machine $Launcher $Target
 Assert-Machine $Maint $Target
 
-$archive = Join-Path $Dist "ref-all-$PackageVersion-$Target.zip"
+$source = Join-Path $Dist "ref-all-$PackageVersion-$Target.zip"
 $filename = "ref-setup-$PackageVersion-$Target.exe"
 $stage = New-Item -Type Directory (Join-Path $env:LOCALAPPDATA ([guid]::NewGuid().ToString('N')))
+$sourceGuard = $null
 $guard = $null
 try {
+    # Workspace ACLs are not a staging boundary. Pin the upload and inspect a private byte-for-byte copy.
+    $sourceGuard = [IO.File]::Open($source, 'Open', 'Read', 'Read')
+    $archive = Join-Path $stage.FullName ([IO.Path]::GetFileName($source))
+    [IO.File]::Copy($source, $archive)
     $guard = [IO.File]::Open($archive, 'Open', 'Read', 'Read')
-    $digest = (Get-FileHash -LiteralPath $archive).Hash
-    $manifest = Join-Path $stage.FullName 'package.json'
+    $digest = (Get-FileHash -LiteralPath $source).Hash
+    if ((Get-FileHash -LiteralPath $archive).Hash -ne $digest) { throw 'Staged ZIP mismatch' }
+    $directory = New-Item -Type Directory (Join-Path $stage.FullName 'manifest')
+    $manifest = Join-Path $directory.FullName 'package.json'
     $defines = Get-PayloadDefines $Maint $archive $manifest $Target $PackageVersion $DisplayVersion $Launcher production
+    if ($InspectOnly) { return }
     $out = (New-Item -Type Directory (Join-Path $stage.FullName 'out')).FullName
     & $ISCC @defines "/O$out" "$PSScriptRoot\ref.iss"
     if ($LASTEXITCODE -ne 0) { throw "ISCC failed ($LASTEXITCODE)" }
@@ -174,5 +192,6 @@ try {
     [IO.File]::Move($files[0].FullName, (Join-Path $Dist $filename))
 } finally {
     if ($guard) { $guard.Dispose() }
+    if ($sourceGuard) { $sourceGuard.Dispose() }
     $stage.Delete($true)
 }
