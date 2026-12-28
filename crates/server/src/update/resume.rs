@@ -1342,6 +1342,7 @@ mod tests {
         assert_eq!(waiting.lock().queue.len(), 1);
         assert_eq!(waiting.lock().queue.front().unwrap().id, message.id);
         crate::ops::shutdown_all(&hub).await;
+        hub.store.close().expect("close test session store");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
