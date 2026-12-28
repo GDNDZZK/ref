@@ -27,6 +27,19 @@ $script:preflightExpected = [hashtable]::new(@{
     'shared-install' = 0; 'shared-remove' = 0
     'late-install' = 20;  'late-remove' = 0
 }, [StringComparer]::Ordinal)
+# Closed DWORD tables shared with the dual-guarded offline fixture. Zero is unknown.
+$script:lateGates = [Collections.ObjectModel.ReadOnlyCollection[string]]::new([string[]]@(
+    'unknown', 'init', 'args', 'init-refuse', 'init-ok', 'wizard', 'wizard-ok',
+    'select', 'layout', 'git', 'targets', 'reject-other', 'next-ok',
+    'plan-error', 'ambiguous', 'shadow', 'query', 'bounds', 'data', 'type', 'nul',
+    'kind-change', 'pad-u', 'pad-m', 'length', 'variable', 'prepare', 'install', 'post', 'injected'
+))
+$script:lateQueries = [Collections.ObjectModel.ReadOnlyCollection[string]]::new([string[]]@(
+    'unknown', 'same', 'pad', 'other', 'kind', 'shape', 'changed', 'error'
+))
+$script:lateFormat = 'Fixture error stage=preflight case=late-install expected=20 exit={0} mark={1} pf=na maint=none uq={2} mq={3}'
+$script:lateFrame = '\AFixture error stage=preflight case=(late-install) expected=(20) ' +
+    'exit=(-?[0-9]{1,10}) mark=([a-z-]+) pf=na maint=none uq=([a-z]+) mq=([a-z]+)\z'
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $testKey = 'Software\GDNDZZK.ref.Test'
@@ -368,8 +381,36 @@ function Show-Completion([string] $Text) {
     Write-Host ($clean | ConvertTo-Json -Compress -Depth 12)
 }
 
+function Get-LateTrace {
+    $trace = @{ Gate = 'unknown'; U = 'unknown'; M = 'unknown' }
+    if (!$TestSid -or $EvidenceOnly -or $script:fixtureStage -cne 'preflight') { return $trace }
+    $key = $null
+    try {
+        $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($testKey)
+        if (!$key -or $key.GetValueKind('LateTraceArm') -ne [Microsoft.Win32.RegistryValueKind]::DWord) { return $trace }
+        $arm = $key.GetValue('LateTraceArm', $null, 'DoNotExpandEnvironmentNames')
+        if ($arm -isnot [int] -or $arm -ne 1) { return $trace }
+        foreach ($field in 'Gate', 'U', 'M') {
+            $name = "LateTrace$field"
+            try {
+                if ($key.GetValueKind($name) -ne [Microsoft.Win32.RegistryValueKind]::DWord) { continue }
+                $index = $key.GetValue($name, $null, 'DoNotExpandEnvironmentNames')
+                $table = $script:lateQueries
+                if ($field -ceq 'Gate') { $table = $script:lateGates }
+                if ($index -is [int] -and $index -ge 0 -and $index -lt $table.Count) {
+                    $trace[$field] = $table[$index]
+                }
+            } catch { continue }
+        }
+    } catch { return $trace }
+    finally { if ($key) { $key.Dispose() } }
+    return $trace
+}
+
 function ConvertTo-PreflightFrame([string] $Text) {
-    if ($Text.Length -gt 256 -or $Text -cnotmatch $script:preflightFrame) { return $null }
+    if ($Text.Length -gt 256) { return $null }
+    $late = $Text -cmatch $script:lateFrame
+    if (!$late -and $Text -cnotmatch $script:preflightFrame) { return $null }
     $label = $Matches[1]
     if (!$script:preflightExpected.ContainsKey($label)) { return $null }
     $expected = $script:preflightExpected[$label]
@@ -378,6 +419,14 @@ function ConvertTo-PreflightFrame([string] $Text) {
     if ($Matches[2] -cne $expected.ToString($culture) -or
         ![int]::TryParse($Matches[3], [Globalization.NumberStyles]::AllowLeadingSign, $culture, [ref]$code) -or
         $Matches[3] -cne $code.ToString($culture) -or $code -eq $expected) { return $null }
+    if ($late) {
+        $gate = $script:lateGates.IndexOf($Matches[4])
+        $uq = $script:lateQueries.IndexOf($Matches[5])
+        $mq = $script:lateQueries.IndexOf($Matches[6])
+        if ($gate -lt 0 -or $uq -lt 0 -or $mq -lt 0) { return $null }
+        return ($script:lateFormat -f $code.ToString($culture), $script:lateGates[$gate],
+            $script:lateQueries[$uq], $script:lateQueries[$mq])
+    }
     return ($script:preflightFormat -f $label, $expected.ToString($culture), $code.ToString($culture))
 }
 
@@ -390,8 +439,30 @@ function Assert-PreflightFrames {
         $frame = $prefix + $sample + $tail
         if ($frame -cne (ConvertTo-PreflightFrame $frame)) { throw 'Preflight frame self-check failed' }
     }
+    $late = $prefix + 'late-install expected=20 exit='
+    $pad = ' mark=pad-u pf=na maint=none uq=pad mq=same'
+    foreach ($sample in @(
+        ('1' + $pad),
+        '1 mark=pad-m pf=na maint=none uq=same mq=pad',
+        '1 mark=pad-u pf=na maint=none uq=same mq=same',
+        '1 mark=unknown pf=na maint=none uq=unknown mq=unknown',
+        '-2147483648 mark=injected pf=na maint=none uq=same mq=changed'
+    )) {
+        $frame = $late + $sample
+        if ($frame -cne (ConvertTo-PreflightFrame $frame)) { throw 'Preflight frame self-check failed' }
+    }
     $base = $prefix + 'near-install expected=0 exit=1'
     foreach ($bad in @(
+        ($base + $pad), ($prefix + 'late-remove expected=20 exit=1' + $pad),
+        ($prefix + 'late-install expected=0 exit=1' + $pad),
+        ($late + '20' + $pad), ($late + '01' + $pad), ($late + '-0' + $pad),
+        ($late + '2147483648' + $pad), ($late + '1' + $pad + "`n"),
+        ($late + '1' + $pad + "`r`n" + $late + '1' + $pad),
+        ($late + '1 mark=Pad-u pf=na maint=none uq=pad mq=same'),
+        ($late + '1 mark=pad pf=na maint=none uq=pad mq=same'),
+        ($late + '1 mark=pad-u pf=na maint=none uq=shadow mq=same'),
+        ($late + '1 mark=pad-m pf=na maint=none uq=pad mq=invalid'),
+        ($late + '1 mark=unknown pf=na maint=none uq=unknown'),
         ($prefix + 'other-install expected=0 exit=1' + $tail),
         ($prefix + 'Near-install expected=0 exit=1' + $tail),
         ($prefix + 'late-install expected=0 exit=1' + $tail),
@@ -565,6 +636,10 @@ function Invoke-SetupCase([string] $Exe, [string[]] $Arguments, [int] $Expected,
     if ($code -ne $Expected) {
         if ($PreflightCase) {
             $culture = [cultureinfo]::InvariantCulture
+            if ($PreflightCase -ceq 'late-install') {
+                $trace = Get-LateTrace
+                throw ($script:lateFormat -f $code.ToString($culture), $trace.Gate, $trace.U, $trace.M)
+            }
             throw ($script:preflightFormat -f $PreflightCase, $Expected.ToString($culture), $code.ToString($culture))
         }
         throw "$Exe exited $code; expected $Expected"
@@ -812,6 +887,7 @@ function Get-IsccDiagnostic([string] $Text) {
 function New-Fixture([string] $Case) {
     $out = (New-Item -Type Directory "$root\build-$Case").FullName
     $defines = $common + @('/DRefSetupTest=1', "/DFixtureRoot=$root")
+    if ($Case -ceq 'offline') { $defines += '/DRefLateTrace=1' }
     if ($Case -eq 'bad-report') {
         $defines = @($defines | Where-Object { !$_.StartsWith('/DMaint=') }) + "/DMaint=$inputs\probe1.exe"
     }
@@ -1185,7 +1261,53 @@ function Test-PathDependencies {
         Remove-ItemProperty $user TOOLSDIR
         New-Item -Type File -Force "$root\late-tools\ref.cmd" | Out-Null
         Set-ItemProperty "HKCU:\$testKey" PathFailure late-tools
-        Invoke-SetupCase $offline $install 20 -PreflightCase 'late-install'
+        if (!$TestSid -or $EvidenceOnly -or $script:fixtureStage -cne 'preflight') { throw 'Invalid late fixture' }
+        $traceNames = 'LateTraceArm', 'LateTraceGate', 'LateTraceU', 'LateTraceM'
+        $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($testKey, $true)
+        if (!$key) { throw 'Missing late fixture' }
+        try {
+            $existing = $key.GetValueNames()
+            foreach ($name in $traceNames) {
+                if ($name -in $existing) { throw 'Stale late fixture' }
+            }
+            $userKey = $key.OpenSubKey('Environment')
+            try {
+                $machineKey = $key.OpenSubKey('Machine')
+                try {
+                    if (!$userKey -or !$machineKey -or (Test-Path -LiteralPath $fixtureKey) -or
+                        'TOOLSDIR' -in $userKey.GetValueNames() -or 'Path' -in $machineKey.GetValueNames() -or
+                        $userKey.GetValueKind('Path') -ne [Microsoft.Win32.RegistryValueKind]::ExpandString -or
+                        ![string]::Equals('%TOOLSDIR%', $userKey.GetValue('Path', $null, 'DoNotExpandEnvironmentNames'),
+                            [StringComparison]::Ordinal) -or
+                        $machineKey.GetValueKind('TOOLSDIR') -ne [Microsoft.Win32.RegistryValueKind]::String -or
+                        ![string]::Equals("$root\desktop", $machineKey.GetValue('TOOLSDIR', $null, 'DoNotExpandEnvironmentNames'),
+                            [StringComparison]::Ordinal)) {
+                        throw 'Unexpected late fixture state'
+                    }
+                } finally { if ($machineKey) { $machineKey.Dispose() } }
+            } finally { if ($userKey) { $userKey.Dispose() } }
+            try {
+                $key.SetValue('LateTraceArm', 1, 'DWord')
+                Invoke-SetupCase $offline $install 20 -PreflightCase 'late-install'
+                # No sample is required on success; reject a foreign type without reading its value.
+                $present = $key.GetValueNames()
+                foreach ($name in $traceNames) {
+                    if ($name -in $present -and $key.GetValueKind($name) -ne [Microsoft.Win32.RegistryValueKind]::DWord) {
+                        throw 'Unexpected late fixture type'
+                    }
+                }
+            } finally {
+                $clean = $true
+                foreach ($name in $traceNames) {
+                    try { $key.DeleteValue($name, $false) } catch { $clean = $false }
+                }
+                $remaining = $key.GetValueNames()
+                foreach ($name in $traceNames) {
+                    if ($name -in $remaining) { $clean = $false }
+                }
+                if (!$clean) { throw 'Late fixture cleanup failed' }
+            }
+        } finally { $key.Dispose() }
         Assert-UserPath $before (Read-UserPath) @()
         Uninstall-Test $app -PreflightCase 'late-remove'
         Assert-UserPath $before (Read-UserPath) @()
