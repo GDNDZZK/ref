@@ -1,0 +1,239 @@
+name: Windows Git Bash restart diagnostic (rc.11)
+
+on:
+  push:
+    branches: [investigation/windows-bash-restart]
+
+permissions:
+  contents: read
+
+jobs:
+  restart:
+    runs-on: windows-2025
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+          set-safe-directory: false
+
+      - name: Require the rc.11 tree outside the diagnostic
+        run: |
+          $base = '2b13f950cd1c12b23fe65179a784ff88be504b9c'
+          git diff --quiet $base HEAD -- . `
+            ':(exclude).github/workflows/windows-bash-restart.yml' `
+            ':(exclude)crates/server/examples/bash_restart.rs' 2>$null
+          if ($LASTEXITCODE -ne 0) { throw 'Not the rc.11 tree' }
+
+      - name: Build the server and probe
+        env:
+          RUSTUP_TOOLCHAIN: stable
+          REF_VERSION: 0.3.0-rc.11
+        run: |
+          cargo build --locked -p ref-server --bin ref-server --example bash_restart *> $null
+          if ($LASTEXITCODE -ne 0) { throw 'Diagnostic build failed' }
+
+      - name: Offline restart controls
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $limitMs = 120000
+          $fallbacks = 'ProgramFiles', 'ProgramW6432', 'ProgramFiles(x86)', 'LOCALAPPDATA'
+          $systemPath = "$env:SystemRoot\System32;$env:SystemRoot"
+          $offline = '{"update":{"check":"off","auto_download":false},"proxy":"direct"}'
+
+          function Find-GitRoot {
+            $exe = (Get-Command git.exe -CommandType Application -ErrorAction Stop).Source
+            $dir = [IO.FileInfo]::new($exe).Directory
+            for ($i = 0; $i -lt 3 -and $dir; $i++) {
+              if ([IO.File]::Exists("$dir\cmd\git.exe") -and [IO.File]::Exists("$dir\bin\bash.exe")) {
+                return $dir.FullName
+              }
+              $dir = $dir.Parent
+            }
+            throw 'Git for Windows unavailable'
+          }
+
+          function New-ChildEnvironment($root) {
+            # Allowlist only. Do not inherit credentials, profiles or alternate shell selectors.
+            $vars = @{
+              RUNNER_TEMP = $env:RUNNER_TEMP
+              SystemRoot = $env:SystemRoot
+              SystemDrive = $env:SystemDrive
+              WINDIR = $env:WINDIR
+              ComSpec = $env:ComSpec
+              PATHEXT = $env:PATHEXT
+              PATH = $systemPath
+              HOME = "$root\user home"
+              USERPROFILE = "$root\user home"
+              APPDATA = "$root\app data"
+              TEMP = "$root\temp files"
+              TMP = "$root\temp files"
+              REF_STATE_DIR = "$root\server state"
+              REF_DATA_DIR = "$root\session data"
+              XDG_CONFIG_HOME = "$root\config home"
+              GIT_CONFIG_NOSYSTEM = '1'
+              GIT_CONFIG_GLOBAL = "$root\user home\.gitconfig"
+            }
+            foreach ($key in $fallbacks) { $vars[$key] = "$root\empty root" }
+            return $vars
+          }
+
+          function Set-Control($case, $vars, $root, $gitRoot) {
+            $cmd = "$gitRoot\cmd"
+            switch ($case) {
+              'runner' {
+                $vars.PATH = $env:PATH
+                foreach ($key in $fallbacks) {
+                  $base = [Environment]::GetEnvironmentVariable($key)
+                  if ($base) { $vars[$key] = $base }
+                }
+              }
+              'cmd-only' { $vars.PATH = "$cmd;$systemPath" }
+              'old-env' { $vars.PROBE_REOPEN_PATH = "$cmd;$systemPath" }
+              'default-root' {
+                foreach ($key in $fallbacks) {
+                  $base = [Environment]::GetEnvironmentVariable($key)
+                  if ($base -and ($gitRoot -in "$base\Git", "$base\Programs\Git")) {
+                    $vars[$key] = $base
+                    return
+                  }
+                }
+                throw 'No matching default root'
+              }
+              { $_ -in 'shadow-first', 'real-first' } {
+                $shadow = [IO.Directory]::CreateDirectory("$root\shadow\only\cmd")
+                [IO.File]::Copy("$cmd\git.exe", "$shadow\git.exe")
+                foreach ($dir in $shadow, $shadow.Parent, $shadow.Parent.Parent) {
+                  if ([IO.File]::Exists("$dir\bin\bash.exe")) { throw 'Contaminated shadow' }
+                }
+                $vars.PATH = if ($case -eq 'shadow-first') { "$shadow;$cmd;$systemPath" }
+                             else { "$cmd;$shadow;$systemPath" }
+              }
+              'negative-cache' {
+                $copy = "$root\Git copy"
+                $options = @($gitRoot, $copy, '/E', '/XJ', '/R:0', '/W:0', '/NFL', '/NDL', '/NP')
+                Invoke-Child "$env:SystemRoot\System32\robocopy.exe" $options $vars -CopyGit
+                if (![IO.File]::Exists("$copy\bin\bash.exe") -or ![IO.File]::Exists("$copy\cmd\git.exe")) {
+                  throw 'Incomplete Git copy'
+                }
+                $vars.PATH = "$copy\cmd;$systemPath"
+              }
+            }
+          }
+
+          function Assert-ControlledPath($path) {
+            foreach ($dir in $path.Split(';')) {
+              if ($dir -in $systemPath.Split(';') -and [IO.File]::Exists("$dir\git.exe")) {
+                throw 'System Git on controlled PATH'
+              }
+              # rc.11 deliberately filters the WSL launcher under System32.
+              if ($dir -eq "$env:SystemRoot\System32") { continue }
+              if ([IO.File]::Exists("$dir\bash.exe") -or [IO.File]::Exists("$dir\sh.exe")) {
+                throw 'Direct shell on controlled PATH'
+              }
+            }
+          }
+
+          function Invoke-Child($exe, $arguments, $vars, [switch]$Probe, [switch]$CopyGit) {
+            $start = [Diagnostics.ProcessStartInfo]::new($exe)
+            $start.WorkingDirectory = "$root\work space"
+            $start.UseShellExecute = $false
+            $start.RedirectStandardOutput = $true
+            $start.RedirectStandardError = $true
+            $start.Environment.Clear()
+            foreach ($key in $vars.Keys) { $start.Environment[$key] = $vars[$key] }
+            foreach ($value in $arguments) { $start.ArgumentList.Add($value) }
+            $ms = $limitMs - $clock.ElapsedMilliseconds
+            if ($ms -le 0) { throw 'Case timeout' }
+            $child = [Diagnostics.Process]::Start($start)
+            try {
+              $stdout = $child.StandardOutput.ReadToEndAsync()
+              $stderr = $child.StandardError.ReadToEndAsync()
+              if (!$child.WaitForExit([int]$ms)) { throw 'Case timeout' }
+              if ($Probe) {
+                $ms = [Math]::Max(0L, $limitMs - $clock.ElapsedMilliseconds)
+                $streams = [Threading.Tasks.Task[]]@($stdout, $stderr)
+                if (![Threading.Tasks.Task]::WaitAll($streams, [int]$ms)) { throw 'Output timeout' }
+                $rounds = 0
+                foreach ($line in ($stdout.Result + "`n" + $stderr.Result) -split '\r?\n') {
+                  if ($line -match '^case=[a-z-]+ phase=(A|B|reuse|C) version=[\d.rc-]+ \{[a-z0-9_":,-]+\} expected=(true|false)$') {
+                    Write-Host $line
+                    $rounds++
+                  } elseif ($line -match '^Error: stage=[a-zA-Z0-9 -]+ os_error=(None|Some\(-?\d+\))$') {
+                    Write-Host $line
+                  }
+                }
+                if ($rounds -ne 4) { throw 'Incomplete probe' }
+              }
+              # A new robocopy destination must report files copied, with no extras or mismatches.
+              $success = if ($CopyGit) { 1 } else { 0 }
+              if ($child.ExitCode -ne $success) { throw 'Unexpected child exit' }
+            } finally {
+              if (!$child.HasExited) { $child.Kill($true) }
+              $child.Dispose()
+            }
+          }
+
+          function Remove-Case($root) {
+            # Detached helper/server can outlive the probe on errors. Never kill by name alone.
+            foreach ($process in (Get-Process | Where-Object ProcessName -Match '^(ref-server|ref-updater-.*|bash_restart)$')) {
+              $image = $process.Path
+              if ($image -and $image.StartsWith("$root\", [StringComparison]::OrdinalIgnoreCase)) {
+                if (!$process.HasExited) {
+                  $process.Kill($true)
+                  if (!$process.WaitForExit(3000)) { throw 'Cleanup timeout' }
+                }
+              }
+            }
+            Remove-Item -LiteralPath $root -Recurse -Force
+          }
+
+          try { $gitRoot = Find-GitRoot } catch { throw 'Git discovery failed' }
+          $cases = 'runner', 'cmd-only', 'old-env', 'default-root', 'shadow-first', 'real-first', 'negative-cache'
+          $failed = @()
+          $verified = $false
+          foreach ($case in $cases) {
+            $clock = [Diagnostics.Stopwatch]::StartNew()
+            $root = Join-Path $env:RUNNER_TEMP "ref probe $([guid]::NewGuid().ToString('N'))"
+            $stage = 'setup'
+            $owned = $false
+            try {
+              New-Item -ItemType Directory -Path $root | Out-Null
+              $owned = $true
+              $dirs = 'app install', 'work space', 'temp files', 'user home', 'app data', 'empty root',
+                      'server state', 'session data', 'config home\ref'
+              foreach ($dir in $dirs) { [IO.Directory]::CreateDirectory("$root\$dir") | Out-Null }
+              [IO.File]::WriteAllText("$root\config home\ref\ref.json", $offline)
+              $install = "$root\app install"
+              Copy-Item -LiteralPath 'target\debug\ref-server.exe' -Destination $install
+              Copy-Item -LiteralPath 'target\debug\examples\bash_restart.exe' -Destination $install
+              $vars = New-ChildEnvironment $root
+              if (!$verified) {
+                $stage = 'preflight'
+                Invoke-Child "$gitRoot\bin\bash.exe" @('-c', '[[ -n $BASH_VERSION && $OSTYPE == msys ]]') $vars
+                $verified = $true
+              }
+              $stage = 'environment'
+              Set-Control $case $vars $root $gitRoot
+              if ($case -ne 'runner') { Assert-ControlledPath $vars.PATH }
+              $stage = 'probe'
+              Invoke-Child "$install\bash_restart.exe" @('run', $case) $vars -Probe
+            } catch {
+              $failed += $case
+              $code = $_.Exception.GetBaseException().HResult
+              Write-Host "case=$case failed=$stage hresult=$code elapsed_ms=$($clock.ElapsedMilliseconds)"
+            } finally {
+              if ($owned) {
+                try { Remove-Case $root } catch {
+                  $failed += $case
+                  Write-Host "case=$case failed=cleanup"
+                }
+              }
+            }
+          }
+          if ($failed.Count) { throw "Unexpected cases: $($failed -join ', ')" }
+          Write-Host 'All seven controls matched their predictions.'
