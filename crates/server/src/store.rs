@@ -141,7 +141,7 @@ enum Cmd {
     ReferenceLease(Reply<bool>),
     LoadForLive(String, Reply<(Persisted, Arc<TextBase>)>),
     LoadMessagesRangeStrict(String, u64, u64, Reply<StrictRange>),
-    LoadDisplayRange(String, u64, u64, Reply<Vec<Message>>),
+    LoadDisplayRange(String, u64, u64, u64, Reply<Vec<Message>>),
     LoadMessage(String, String, Option<u64>, Reply<Option<(u64, Message)>>),
     LoadMessagesRange(String, u64, u64, Reply<Vec<Message>>),
     LoadMessagesBefore {
@@ -150,6 +150,7 @@ enum Cmd {
         limit: usize,
         max_bytes: usize,
         reply: Reply<(Vec<Message>, u64, u64)>,
+        window: u64,
     },
     MessageSeq(String, String, Option<u64>, Reply<Option<u64>>),
     CheckPrefix(String, u64, Vec<String>, Reply<()>),
@@ -433,9 +434,9 @@ impl Store {
         self.call(|r| Cmd::LoadMessagesRangeStrict(sid.into(), start, end, r))
     }
 
-    pub(crate) fn load_display_range(&self, sid: &str, start: u64, end: u64)
+    pub(crate) fn load_display_range(&self, sid: &str, start: u64, end: u64, window: u64)
         -> Result<Vec<Message>, String> {
-        self.call(|r| Cmd::LoadDisplayRange(sid.into(), start, end, r))
+        self.call(|r| Cmd::LoadDisplayRange(sid.into(), start, end, window, r))
     }
 
     pub(crate) fn load_message(
@@ -476,14 +477,13 @@ impl Store {
         before_seq: u64,
         limit: usize,
         max_bytes: usize,
+        window: u64,
     ) -> Result<(Vec<Message>, u64, u64), String> {
-        if !valid_id(session_id) || before_seq == 0 {
-            return Ok((Vec::new(), 0, 0));
-        }
         self.call(|reply| Cmd::LoadMessagesBefore {
             session_id: session_id.to_string(),
             before_seq,
             limit,
+            window,
             max_bytes,
             reply,
         })
@@ -1347,20 +1347,20 @@ fn db_thread(data_dir: &Path, path: &Path, rx: mpsc::Receiver<Cmd>, needs_check:
                     });
                     answer(r, result.map_err(|_| conflict()));
                 }
-                Cmd::LoadDisplayRange(sid, start, end, r) => {
-                    answer(r, load_display_range(db, &sid, start, end).map_err(|_| conflict()));
+                Cmd::LoadDisplayRange(sid, start, end, w, r) => {
+                    answer(r, read_snapshot(db, |db| load_display_range(db, &sid, start, end, w)));
                 }
                 Cmd::LoadMessagesBefore {
                     session_id,
                     before_seq,
                     limit,
                     max_bytes,
+                    window,
                     reply,
                 } => {
-                    answer(
-                        reply,
-                        load_messages_before(db, &session_id, before_seq, limit, max_bytes),
-                    );
+                    answer(reply, read_snapshot(db, |db| {
+                        load_messages_before(db, &session_id, before_seq, limit, max_bytes, window)
+                    }));
                 }
                 Cmd::MessageSeq(sid, mid, upper, r) => {
                     answer(r, read_snapshot(db, |db| message_seq(db, &sid, &mid, upper)));
@@ -1637,7 +1637,7 @@ fn fail(c: Cmd, msg: &str) {
         Cmd::CheckStash(_, r) | Cmd::CheckDelete(_, r) => answer(r, Err(m)),
         Cmd::LoadForLive(_, r) => answer(r, Err(m)),
         Cmd::LoadMessagesRangeStrict(_, _, _, r) => answer(r, Err(m)),
-        Cmd::LoadDisplayRange(_, _, _, r) => answer(r, Err(m)),
+        Cmd::LoadDisplayRange(_, _, _, _, r) => answer(r, Err(m)),
         Cmd::Load(_, r) => answer(r, Err(m)),
         Cmd::LoadMessage(_, _, _, r) => answer(r, Err(m)),
         Cmd::CheckPrefix(_, _, _, r) => answer(r, Err(m)),
@@ -2068,30 +2068,126 @@ fn load_messages_range_strict(db: &Connection, sid: &str, start: u64, end: u64) 
     Ok(StrictRange { writable_start, messages, seal })
 }
 
-fn display_message(seq: u64, id: &str, data: &str) -> DbResult<Message> {
-    ensure(valid_id(id))?;
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum AnchorKind { Gap, Duplicate }
+
+type DisplayNames = HashMap<(AnchorKind, u64), String>;
+
+fn display_alias(root: String, mut occupied: impl FnMut(&str) -> DbResult<bool>) -> DbResult<String> {
+    if !occupied(&root)? { return Ok(root); }
+    let mut suffix = 1u64;
+    loop {
+        let candidate = format!("{root}@{suffix}");
+        if !occupied(&candidate)? { return Ok(candidate); }
+        suffix = suffix.checked_add(1).ok_or_else(conflict)?;
+    }
+}
+
+fn duplicate_display(alias: String, m: &Message) -> Message {
+    use ref_proto::{MessageSource, Part, Role};
+    let role = match m.role { Role::User => "用户", Role::Assistant => "助手" };
+    let source = match &m.source {
+        MessageSource::Human => "人工输入",
+        MessageSource::Peer { .. } => "会话消息",
+        MessageSource::Spawn { .. } => "创建提示",
+        MessageSource::Reminder => "提醒",
+        MessageSource::Compaction => "摘要",
+        MessageSource::Shell => "命令",
+        MessageSource::Instructions { .. } => "指令",
+    };
+    let mut parts = vec![Part::Text {
+        text: format!("消息标识冲突，仅显示文字（原角色：{role}，来源：{source}）。"),
+        time: m.time,
+    }];
+    let placeholder = || Part::Text { text: "[图片已隔离]".into(), time: m.time };
+    if let Some(goal) = &m.goal_context {
+        parts.push(Part::Text { text: goal.text.clone(), time: m.time });
+        parts.extend(goal.images.iter().map(|_| placeholder()));
+    }
+    for part in &m.parts {
+        match part {
+            Part::Text { .. } => parts.push(part.clone()),
+            Part::Image { .. } => parts.push(placeholder()),
+            Part::Tool { output, images, time, .. } => {
+                if let Some(text) = output { parts.push(Part::Text { text: text.clone(), time: *time }); }
+                parts.extend(images.iter().map(|_| placeholder()));
+            }
+            Part::Reasoning { .. } => {}
+        }
+    }
+    Message {
+        id: alias, role: Role::User, source: MessageSource::Reminder, time: m.time, time_end: None,
+        parts, model: None, agent: None, usage: None, error: None, goal_context: None,
+    }
+}
+
+fn display_message(seq: u64, id: &str, data: &str, hits: Hits, aliases: &DisplayNames) -> DbResult<Message> {
+    ensure(hits == Hits::Many || hits == Hits::One(seq))?;
+    let alias = |kind| aliases.get(&(kind, seq)).cloned().ok_or_else(conflict);
     let Ok(mut m) = serde_json::from_str::<Message>(data) else {
-        return Ok(crate::session::history_gap(seq));
+        let mut gap = crate::session::history_gap(seq);
+        gap.id = alias(AnchorKind::Gap)?;
+        return Ok(gap);
     };
     ensure(id == m.id)?;
+    if hits == Hits::Many || !valid_id(id) {
+        return Ok(duplicate_display(alias(AnchorKind::Duplicate)?, &m));
+    }
     m.strip_image_data();
     Ok(m)
 }
 
-fn load_display_range(db: &Connection, sid: &str, start: u64, end: u64) -> DbResult<Vec<Message>> {
-    ensure(valid_id(sid) && start <= end)?;
-    let mut stmt = db.prepare_cached(
-        "SELECT seq,id,data FROM messages WHERE session_id=?1 AND seq>=?2 AND seq<?3 ORDER BY seq",
-    )?;
-    let mut rows = stmt.query(params![sid, start, end])?;
-    let mut messages = Vec::new();
-    let mut next = start;
+const PAGE_RANGE: &str = "SELECT seq,id FROM messages
+    WHERE session_id=?1 AND seq>=?2 AND seq<?3 ORDER BY seq";
+const PAGE_BEFORE: &str = "SELECT seq,id FROM messages
+    WHERE session_id=?1 AND seq<?2 ORDER BY seq DESC LIMIT ?3";
+
+fn load_display_range(db: &Connection, sid: &str, start: u64, end: u64, window: u64) -> DbResult<Vec<Message>> {
+    display_page(db, sid, start, end, window, None)
+}
+
+// None means a forward range (byte budget applied by the merged memory/disk
+// pager). Backward pages spend their budget on projected rows, newest first.
+fn display_page(db: &Connection, sid: &str, start: u64, end: u64, window: u64,
+    backwards: Option<usize>) -> DbResult<Vec<Message>> {
+    ensure(valid_id(sid) && start <= end && end <= window && i64::try_from(window).is_ok())?;
+    ensure(end - start <= ref_proto::PAGE_MAX as u64)?;
+    let mut keys = Vec::new();
+    let mut stmt = db.prepare_cached(if backwards.is_some() { PAGE_BEFORE } else { PAGE_RANGE })?;
+    let mut rows = if backwards.is_some() {
+        stmt.query(params![sid, end, end - start])?
+    } else {
+        stmt.query(params![sid, start, end])?
+    };
     while let Some(row) = rows.next()? {
-        ensure(row.get::<_, u64>(0)? == next)?;
-        messages.push(display_message(next, &row.get::<_, String>(1)?, &row.get::<_, String>(2)?)?);
-        next += 1;
+        let seq: u64 = row.get(0)?;
+        let offset = keys.len() as u64;
+        ensure(offset < end - start)?;
+        ensure(seq == if backwards.is_some() { end - 1 - offset } else { start + offset })?;
+        keys.push((seq, row.get::<_, String>(1)?));
     }
-    ensure(next == end)?;
+    ensure(keys.len() as u64 == end - start)?;
+    let ids = keys.iter().map(|(_, id)| id.as_str()).collect();
+    let seqs: Vec<_> = keys.iter().map(|(seq, _)| *seq).collect();
+    let (hits, aliases) = display_names(db, sid, window, &ids, &seqs)?;
+    let mut data = db.prepare_cached(BOUND_ROW)?;
+    let mut messages = Vec::new();
+    let mut bytes = 0usize;
+    for (seq, id) in keys {
+        let hit = *hits.get(&id).ok_or_else(conflict)?;
+        let mut rows = data.query(params![sid, seq])?;
+        let row = rows.next()?.ok_or_else(conflict)?;
+        ensure(row.get_ref(0)?.as_str().map_err(|_| conflict())? == id)?;
+        let raw = row.get_ref(1)?.as_str().map_err(|_| conflict())?;
+        let m = display_message(seq, &id, raw, hit, &aliases)?;
+        if let Some(max) = backwards {
+            bytes = bytes.checked_add(serde_json::to_string(&m)?.len()).ok_or_else(conflict)?;
+            if !messages.is_empty() && bytes > max { break; }
+        }
+        messages.push(m);
+        if backwards.is_some_and(|max| bytes >= max) { break; }
+    }
+    if backwards.is_some() { messages.reverse(); }
     Ok(messages)
 }
 
@@ -2374,23 +2470,49 @@ fn scan_keys(db: &Connection, sid: &str, upper: u64,
 
 fn batch_hits(db: &Connection, sid: &str, upper: u64, ids: &HashSet<&str>)
     -> DbResult<HashMap<String, Hits>> {
+    Ok(display_names(db, sid, upper, ids, &[])?.0)
+}
+
+// One batch proves both physical counts and the reservation of display-only
+// names. Without a suitable index, share a single key scan across both tasks.
+fn display_names(db: &Connection, sid: &str, upper: u64, ids: &HashSet<&str>, seqs: &[u64])
+    -> DbResult<(HashMap<String, Hits>, DisplayNames)> {
     let mut hits: HashMap<_, _> = ids.iter().map(|&id| (id.to_owned(), Hits::Zero)).collect();
-    if upper > 0 && !ids.is_empty() {
-        if has_id_index(db)? {
-            let mut stmt = db.prepare_cached(HIT_PREFIX)?;
-            for (id, value) in &mut hits {
-                *value = probe(&mut stmt, sid, id, Some(upper))?;
-                #[cfg(test)]
-                tests::pause_after_probe(sid);
+    let mut aliases = DisplayNames::new();
+    if upper == 0 || ids.is_empty() { return Ok((hits, aliases)); }
+    let mut roots = HashMap::new();
+    for &seq in seqs {
+        roots.insert(format!("history-dup@{seq}"), (AnchorKind::Duplicate, seq));
+        roots.insert(format!("history-gap@{seq}"), (AnchorKind::Gap, seq));
+    }
+    if has_id_index(db)? {
+        let mut stmt = db.prepare_cached(HIT_PREFIX)?;
+        for (id, value) in &mut hits {
+            *value = probe(&mut stmt, sid, id, Some(upper))?;
+            #[cfg(test)]
+            tests::pause_after_probe(sid);
+        }
+        for (root, key) in roots {
+            aliases.insert(key, display_alias(root, |id| {
+                Ok(probe(&mut stmt, sid, id, Some(upper))? != Hits::Zero)
+            })?);
+        }
+    } else {
+        let mut occupied = HashSet::new();
+        scan_keys(db, sid, upper, |id, seq| {
+            if let Some(value) = hits.get_mut(id) { value.record(seq); }
+            if roots.contains_key(id) || id.rsplit_once('@').is_some_and(|(root, n)| {
+                roots.contains_key(root) && n.parse::<u64>().is_ok_and(|i| i > 0 && n == i.to_string())
+            }) {
+                occupied.insert(id.to_owned());
             }
-        } else {
-            scan_keys(db, sid, upper, |id, seq| {
-                if let Some(value) = hits.get_mut(id) { value.record(seq); }
-                Ok(())
-            })?;
+            Ok(())
+        })?;
+        for (root, key) in roots {
+            aliases.insert(key, display_alias(root, |id| Ok(occupied.contains(id)))?);
         }
     }
-    Ok(hits)
+    Ok((hits, aliases))
 }
 
 fn prefix_ids<'a>(sid: &str, window: u64, ids: &'a [String]) -> DbResult<HashSet<&'a str>> {
@@ -2438,37 +2560,12 @@ fn load_messages_before(
     before_seq: u64,
     limit: usize,
     max_bytes: usize,
+    window: u64,
 ) -> DbResult<(Vec<Message>, u64, u64)> {
-    let mut stmt = db.prepare_cached(
-        "SELECT seq,id,data FROM messages WHERE session_id=?1 AND seq<?2 ORDER BY seq DESC LIMIT ?3",
-    )?;
-    let mut rows = stmt.query(params![session_id, before_seq, limit])?;
-    let mut picked: Vec<(u64, Message)> = Vec::new();
-    let mut bytes = 0usize;
-    while let Some(row) = rows.next()? {
-        let seq = row.get::<_, u64>(0)?;
-        ensure(seq + 1 == before_seq - picked.len() as u64)?;
-        let m = display_message(seq, &row.get::<_, String>(1)?, &row.get::<_, String>(2)?)?;
-        let len = serde_json::to_string(&m)?.len();
-        if !picked.is_empty() && bytes + len > max_bytes {
-            break;
-        }
-        bytes += len;
-        picked.push((seq, m));
-        if bytes >= max_bytes {
-            break;
-        }
-    }
-    if picked.len() < limit && bytes < max_bytes && picked.len() as u64 != before_seq {
-        // A short page is valid only if its next physical row exists but exceeds the byte limit.
-        ensure(db.query_row("SELECT EXISTS(SELECT 1 FROM messages WHERE session_id=?1 AND seq=?2)",
-            params![session_id, before_seq - picked.len() as u64 - 1], |r| r.get(0))?)?;
-    }
-    picked.reverse();
-    let start_seq = picked.first().map_or(before_seq, |(s, _)| *s);
-    let end_seq = before_seq;
-    let msgs = picked.into_iter().map(|(_, m)| m).collect();
-    Ok((msgs, start_seq, end_seq))
+    let start = before_seq.saturating_sub(limit as u64);
+    let msgs = display_page(db, session_id, start, before_seq, window, Some(max_bytes))?;
+    let first = before_seq - msgs.len() as u64;
+    Ok((msgs, first, before_seq))
 }
 
 fn last_human_seq_before(
@@ -3561,7 +3658,7 @@ mod tests {
         assert_eq!(rows.len(), 2);
         assert!(matches!(&rows[1].parts[1], Part::Image {image, ..} if image == &old));
         assert!(matches!(&rows[1].parts[2], Part::Image {image, ..} if image == &new));
-        let (page, _, _) = store.load_messages_before("s", 2, 10, 1 << 20).unwrap();
+        let (page, _, _) = store.load_messages_before("s", 2, 10, 1 << 20, 2).unwrap();
         assert!(matches!(&page[1].parts[2], Part::Image {image, ..}
             if image.id.as_deref() == Some("mixed:2:0")));
         assert!(store.attachments().unwrap().read(&key).is_ok());
@@ -3654,7 +3751,7 @@ mod tests {
                 crate::session::same_handoff_message(m, orig)));
             assert!(matches!(a.load_message("other", "x"), Ok(Some(m)) if m.raw_text() == "body-0"));
             assert!(a.load_message("s", "x").is_err());
-            let page = a.load_display_range("s", 0, 3).ok().expect("projected history");
+            let page = a.load_display_range("s", 0, 3, 3).ok().expect("projected history");
             for i in [0, 2] {
                 assert!(page[i].id == format!("history-dup@{i}") && page[i].source == MessageSource::Reminder);
                 assert!(page[i].raw_text().contains(&messages[i].raw_text()));
@@ -3664,6 +3761,51 @@ mod tests {
             assert!(a.close().is_ok());
         }
         assert!(std::fs::remove_dir_all(dir).is_ok());
+    }
+
+    #[test]
+    fn projected_names_are_stable_across_pages_and_indexes() {
+        let dir = tmp();
+        let mut messages = history(&["x", "x", "history-dup@2", "history-dup@2@1",
+            "history-gap@0", "history-dup@1", "history-dup@1@01", "history-gap@0@1"], None);
+        messages[1].role = Role::Assistant;
+        messages[1].source = MessageSource::Instructions { paths: vec!["private".into()] };
+        messages[1].goal_context = Some(GoalInjection { text: "goal".into(), images: vec![attachments::tests::picture()] });
+        messages[1].parts.push(Part::Tool {
+            call_id: "private".into(), name: "private".into(), purpose: String::new(),
+            input: serde_json::Value::Null, raw_input: "private".into(), state: ToolState::Done,
+            output: Some("answer\nline".into()), meta: None, images: vec![attachments::tests::picture()],
+            time: 1, time_end: None, run_at: None, provider_data: Some(serde_json::json!("private")),
+        });
+        legacy(&dir, "s", messages);
+        let a = Store::new(dir.clone());
+        assert!(a.exists("s"));
+        let db = Connection::open(&a.path).ok().expect("open");
+        assert!(db.execute_batch("UPDATE messages SET data='{' WHERE seq=0").is_ok());
+        for sql in ["", "DROP INDEX messages_id"] {
+            assert!(db.execute_batch(sql).is_ok());
+            let page = a.load_display_range("s", 0, 3, 8).ok().expect("page");
+            assert!(page[0].id == "history-gap@0@2" && page[1].id == "history-dup@1@1"
+                && page[2].id == "history-dup@2@2");
+            assert!(page[1].goal_context.is_none() && page[1].parts.iter().all(|p| matches!(p, Part::Text { .. })));
+            let text = page[1].raw_text();
+            assert!(text.contains("goal") && text.contains("body-1") && text.contains("answer\nline")
+                && !text.contains("private"));
+            for (i, expected) in page.iter().enumerate() {
+                let end = i as u64 + 1;
+                let (one, s, e) = a.load_messages_before("s", end, 10, 1, 8).ok().expect("byte limit");
+                assert!(s + 1 == end && e == end && one.len() == 1 && one[0].id == expected.id);
+                assert!(a.load_message("s", &one[0].id).is_err());
+            }
+            assert!(a.load_messages_before("s", 3, 1, 4096, 2).is_err());
+            assert!(a.load_display_range("s", 0, 3, 2).is_err());
+        }
+        assert!(db.execute_batch("UPDATE messages SET id='wrong' WHERE seq=1").is_ok());
+        assert!(a.load_display_range("s", 1, 2, 8).is_err());
+        assert!(db.execute_batch("DELETE FROM messages WHERE seq=2").is_ok());
+        assert!(a.load_messages_before("s", 3, 2, 4096, 8).is_err());
+        drop(db);
+        assert!(a.close().is_ok() && std::fs::remove_dir_all(dir).is_ok());
     }
 
     #[test]
@@ -3790,7 +3932,7 @@ mod tests {
                     let a = history_mode(&dir, mode);
                     let (mut p, base) = a.load_for_live("s").ok().expect("load frozen");
                     assert!(p.window_start_seq == 4 && p.messages.len() == usize::from(round != 0));
-                    let page = a.load_display_range("s", 2, 3).ok().expect("alias page");
+                    let page = a.load_display_range("s", 2, 3, 4).ok().expect("alias page");
                     assert!(page[0].id == "history-dup@2@1" && page[0].raw_text().contains("body-2"));
                     if round == 0 {
                         for append in [Some("next"), None, Some("new")] {
@@ -4165,7 +4307,7 @@ mod tests {
         db.execute("UPDATE messages SET data='{' WHERE seq=0", []).unwrap();
         let before = strict().unwrap();
         assert_eq!((before.writable_start, before.messages.len()), (1, 2));
-        let page = store.load_display_range("s", 0, 2).unwrap();
+        let page = store.load_display_range("s", 0, 2, 3).unwrap();
         assert_eq!(page[0].id, "history-gap@0");
         db.execute("UPDATE messages SET data='[' WHERE seq=0", []).unwrap();
         assert!(before.seal != strict().unwrap().seal);
@@ -4814,6 +4956,10 @@ mod tests {
             }
             let row = eqp(BOUND_ROW, &[&"ses_09999", &4200]);
             assert!(row.iter().any(|d| d.contains("SEARCH") && d.contains("seq=?")));
+            for sql in [PAGE_RANGE, PAGE_BEFORE] {
+                let plan = eqp(sql, &[&"ses_09999", &1000, &1500]);
+                assert!(plan.iter().any(|d| d.contains("SEARCH") && d.contains("seq<")));
+            }
 
             let p_name = eqp(
                 "SELECT id, name FROM sessions WHERE name = ?1 COLLATE NOCASE",
@@ -4849,7 +4995,7 @@ mod tests {
         assert_eq!(single.id, "msg_0123");
 
         let (before_msgs, s_seq, e_seq) = store
-            .load_messages_before("ses_09999", 100, 50, 1 << 20)
+            .load_messages_before("ses_09999", 100, 50, 1 << 20, 3500)
             .unwrap();
         assert_eq!((before_msgs.len(), s_seq, e_seq), (50, 50, 100));
 
