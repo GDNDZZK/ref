@@ -818,6 +818,12 @@ private static extern bool GetFileInformationByHandleEx(Microsoft.Win32.SafeHand
 [System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet=System.Runtime.InteropServices.CharSet.Unicode, SetLastError=true)]
 private static extern Microsoft.Win32.SafeHandles.SafeFileHandle CreateFile(string path, uint access, uint share,
     IntPtr security, uint creation, uint flags, IntPtr template);
+public static Microsoft.Win32.SafeHandles.SafeFileHandle DenyDelete(string path) {
+    const uint ReadData = 1, ShareReadWrite = 3, OpenExisting = 3, ReparseAndBackup = 0x02200000;
+    var handle = CreateFile(path, ReadData, ShareReadWrite, IntPtr.Zero, OpenExisting, ReparseAndBackup, IntPtr.Zero);
+    if (handle.IsInvalid) throw new System.ComponentModel.Win32Exception();
+    return handle;
+}
 public static string Read(string path) {
     const uint Attributes = 0x80, ShareAll = 7, OpenExisting = 3, ReparseAndBackup = 0x02200000;
     using var handle = CreateFile(path, Attributes, ShareAll, IntPtr.Zero, OpenExisting, ReparseAndBackup, IntPtr.Zero);
@@ -987,7 +993,7 @@ function Invoke-OwnershipCase([string] $Setup, [string] $Target, [string] $Fixtu
             Set-TestPath Environment ('"' + $bin.ToUpperInvariant() + '\";')
             $expected = @()
         }
-        'generations' {
+        { $_ -in $transactionCases } {
             New-Item -Type File -Force "$parent\git\cmd\keep" -Value 'keep' | Out-Null
             Set-TestPath Environment "$parent\git\cmd"
         }
@@ -1011,6 +1017,7 @@ function Invoke-OwnershipCase([string] $Setup, [string] $Target, [string] $Fixtu
     if ($Case -in 'race', 'uncertain') { $before = @{ Kind = 'String'; Raw = 'C:\Concurrent' } }
     Assert-UserPath $before (Read-UserPath) $expected
     Assert-Tree $app $fixtureArchive
+    if ($exitCode -eq 20) { Invoke-Probe "$app\ref-gui.exe" '--report' 42 | Out-Null }
     if ($Case -eq 'uncertain') {
         $report = Invoke-Probe "$control\ref-maint.exe" entries-read 0
         if ($report -cnotmatch '^REFMAINT1 cmd=entries-read code=0 .* pending=1 os=0\r?\n\z') { throw 'Lost intent' }
@@ -1039,7 +1046,16 @@ function Invoke-OwnershipCase([string] $Setup, [string] $Target, [string] $Fixtu
         [IO.File]::WriteAllText("$app\docs\mine.txt", 'personal')
         [IO.File]::WriteAllText("$app\README.md", 'modified')
     }
-    if ($Case -eq 'generations') { Test-Generations $app }
+    if ($Case -eq 'frozen_removal') {
+        Invoke-ExactTest ref_win_install 'txn::tests::frozen_removal'
+        $report = Invoke-Probe "$control\ref-maint.exe" check 0
+        if ($report -cnotmatch ' added=1 existed=0 sep=0 desktop=0 menu=0 kept=0 pending=1 os=0\r?\n\z') {
+            throw 'Expected a frozen removal with the original PATH receipt'
+        }
+        Assert-UserPath $before (Read-UserPath) $expected
+        Assert-Tree $app $fixtureArchive
+    }
+    if ($Case -in $transactionCases) { Test-Generations $app $Case }
     Uninstall-Test $app -Notify:($Case -eq 'notify')
     Assert-UserPath $before (Read-UserPath) @()
     if ($Case -eq 'shortcuts') {
@@ -1047,7 +1063,7 @@ function Invoke-OwnershipCase([string] $Setup, [string] $Target, [string] $Fixtu
             [IO.File]::ReadAllText("$app\docs\mine.txt") -cne 'personal' -or
             [IO.File]::ReadAllText("$app\README.md") -cne 'modified' -or
             [IO.File]::ReadAllText("$parent\another\keep") -cne 'shared') { throw 'Ownership violation' }
-    } elseif ($Case -eq 'generations') {
+    } elseif ($Case -in $transactionCases) {
         $left = @(Get-ChildItem -LiteralPath $app -Force -Recurse -File)
         if ($left.Count -ne 1 -or [IO.File]::ReadAllText("$app\docs\mine.txt") -cne 'personal' -or
             [IO.File]::ReadAllText("$parent\git\cmd\keep") -cne 'keep') { throw 'Wrong generation cleanup' }
@@ -1067,22 +1083,120 @@ function Invoke-ExactTest([string] $Binary, [string] $Name) {
     }
 }
 
-function Test-Generations([string] $App) {
-    New-FixtureArchive 2 | Out-Null
-    $final = New-FixtureArchive 3
+function Test-Generations([string] $App, [string] $Case) {
+    if ($Case -eq 'generations') {
+        New-FixtureArchive 2 | Out-Null
+        New-FixtureArchive 3 | Out-Null
+    }
     $mine = "$App\docs\mine.txt"
     [IO.File]::WriteAllText($mine, 'personal')
     $before = Read-UserPath
     $id = (Get-ItemProperty -LiteralPath $fixtureKey).RefInstallId
-    Invoke-ExactTest ref_win_install 'txn::tests::start_vectors'
-    Assert-Generation $App '0.0.1' $fixtureKey
-    Assert-Tree $App $fixtureArchive -Personal
-    Invoke-ExactTest ownership managed_three_generations
-    Assert-Generation $App '0.0.3' $fixtureKey
+    $receipt = Get-ItemSnapshot "$App\.ref-setup\identity.json"
+    $version = 1
+    if ($Case -eq 'generations') {
+        Invoke-ExactTest ref_win_install 'txn::tests::start_vectors'
+        Assert-Generation $App '0.0.1' $fixtureKey
+        Assert-Tree $App $fixtureArchive -Personal
+        Invoke-ExactTest ownership managed_three_generations
+        $version = 3
+    } else {
+        Invoke-ExactTest ownership $Case
+        if ($Case -eq 'decision_reentry') { $version = 2 }
+    }
+    Assert-Generation $App "0.0.$version" $fixtureKey
+    Invoke-Probe "$App\ref-gui.exe" '--report' 42 | Out-Null
+    if ($receipt -cne (Get-ItemSnapshot "$App\.ref-setup\identity.json")) { throw 'Owner changed during recovery' }
     Assert-UserPath $before (Read-UserPath) @()
     if ($id -cne (Get-ItemProperty -LiteralPath $fixtureKey).RefInstallId -or
         [IO.File]::ReadAllText($mine) -cne 'personal') { throw 'Upgrade lost installation identity or user data' }
-    Assert-Tree $App $final -Personal
+    Assert-Tree $App "$root\ref-all-v0.0.$version-$Target.zip" -Personal
+}
+
+function Test-RemovalGuards([string] $App) {
+    $control = "$App\.ref-setup"
+    $unins = Get-Uninstaller $App $fixtureKey
+    $original = Get-TreeSnapshot $App
+    $savedControl = "$root\original-control"
+    [IO.Directory]::Move($control, $savedControl)
+    Invoke-Probe "$App\ref-gui.exe" '--report' 40 | Out-Null
+    [IO.Directory]::Move($savedControl, $control)
+    $fresh = $false
+    $mutex = [Threading.Mutex]::new($false, "Global\GDNDZZK.ref.Test.Entries.$TestSid", [ref]$fresh)
+    try {
+        if (!$fresh) { throw 'Unexpected concurrent fixture' }
+        $log = "$root\mutex.log"
+        Invoke-SetupCase $unins ($silent + "/LOG=$log") $anyFailure
+        if (!(Select-String -LiteralPath $log -SimpleMatch 'REFMAINT1 cmd=remove-plan code=12 ')) {
+            throw 'Setup entry mutex did not veto removal'
+        }
+    } finally { $mutex.Dispose() }
+    foreach ($name in 'writer.lock', 'run.lock') {
+        $lock = "$control\$name"
+        [IO.File]::WriteAllBytes($lock, [byte[]]@(1))
+        Invoke-SetupCase $unins $silent $anyFailure
+        if ([IO.File]::ReadAllBytes($lock).Length -ne 1) { throw 'Repaired nonempty lock' }
+        [IO.File]::WriteAllBytes($lock, [byte[]]::new(0))
+    }
+    $bin = "$control\bin"
+    $saved = "$root\original-bin"
+    [IO.Directory]::Move($bin, $saved)
+    New-Item -Type Directory $bin | Out-Null
+    [IO.File]::Move("$saved\ref.exe", "$bin\ref.exe")
+    Invoke-SetupCase $unins $silent $anyFailure
+    [IO.File]::Move("$bin\ref.exe", "$saved\ref.exe")
+    [IO.Directory]::Delete($bin)
+    [IO.Directory]::Move($saved, $bin)
+    if ($original -cne (Get-TreeSnapshot $App)) { throw 'Rejected removal changed installation' }
+    Assert-Generation $App '0.0.1' $fixtureKey
+}
+
+function Test-RemovalTail([string] $Name) {
+    if ($Name -eq 'identity.json') {
+        $portable = (New-Item -Type Directory "$root\便携 ~real\.ref-setup-old").FullName
+        Copy-Item -LiteralPath "$inputs\gui.exe" -Destination "$portable\ref-gui.exe"
+        Copy-Item -Path "$inputs\crt\*.dll" -Destination $portable
+        $original = Get-TreeSnapshot $portable
+        Invoke-Probe "$portable\ref-gui.exe" '--report' 41 | Out-Null
+        if ((Test-Path $fixtureKey) -or $original -cne (Get-TreeSnapshot $portable)) { throw 'Portable startup wrote state' }
+    }
+    $parent = "$root\deny-$Name"
+    $app = "$parent\ref"
+    $control = "$app\.ref-setup"
+    $before = Read-UserPath
+    Invoke-SetupCase $offline ($silent + @("/ROOT=$parent", '/REFPATH=no')) 0
+    Assert-Generation $app '0.0.1' $fixtureKey
+    if ($Name -eq 'identity.json') {
+        Invoke-Probe "$portable\ref-gui.exe" '--report' 41 | Out-Null
+        if ($original -cne (Get-TreeSnapshot $portable)) { throw 'Portable startup changed independent files' }
+        Test-RemovalGuards $app
+    }
+    $id = (Get-ItemProperty -LiteralPath $fixtureKey).RefInstallId
+    $unins = Get-Uninstaller $app $fixtureKey
+    $ledger = @{}
+    foreach ($item in 'identity.json', 'entries.json', 'work', 'writer.lock', 'run.lock', 'owner.0', 'owner.1',
+             'bin', 'bin\ref.exe', 'ref-maint.exe') {
+        $ledger[$item] = Get-TestFileId "$control\$item"
+    }
+    $log = "$root\deny-$Name.log"
+    $deny = [Fixture.FileIdentity]::DenyDelete("$control\$Name")
+    try { Invoke-SetupCase $unins ($silent + "/LOG=$log") $anyFailure } finally { $deny.Dispose() }
+    $text = [IO.File]::ReadAllText($log)
+    $field = if ($Name -eq 'entries.json') { 'state' } else { 'work' }
+    if ($text -cnotmatch "REFMAINT1 cmd=remove-plan code=0 field=none id=$id " -or
+        $text -cnotmatch "REFMAINT1 cmd=remove-execute code=12 field=$field id=$id created=1 added=0 existed=0 sep=0 desktop=0 menu=0 kept=0 pending=0 os=32\b") {
+        throw 'Removal failed outside the reserved tail'
+    }
+    foreach ($item in $ledger.Keys) {
+        if ($ledger[$item] -cne (Get-TestFileId "$control\$item")) { throw 'Lost removal ledger' }
+    }
+    $pending = Invoke-Probe "$control\ref-maint.exe" check 0
+    if ($pending -cnotmatch "^REFMAINT1 cmd=check code=0 field=none id=$id created=1 .* pending=1 os=0\r?\n\z" -or
+        (Test-Path "$app\ref.exe") -or (Get-Uninstaller $app $fixtureKey) -cne $unins) {
+        throw 'Expected retryable Removing after payload deletion'
+    }
+    Uninstall-Test $app
+    Assert-UserPath $before (Read-UserPath) @()
 }
 
 function Get-SetupLogs {
@@ -1642,9 +1756,12 @@ foreach ($case in 'control:none','init:none','post:none','publish:none',
     Test-PortableOwnership $case $false
 }
 Test-GitRace $gitSetups.control git-before
-foreach ($case in 'existing', 'machine', 'empty', 'process', 'race', 'write', 'verify', 'notify', 'late-remote', 'generations') {
+$transactionCases = 'generations', 'lost_latest', 'decision_reentry', 'rollback_positions', 'work_residue'
+foreach ($case in @('existing', 'machine', 'empty', 'process', 'race', 'write', 'verify', 'notify', 'late-remote') + $transactionCases) {
     Invoke-OwnershipCase $offline $Target $root $case
 }
+Invoke-OwnershipCase $offline $Target $root frozen_removal
+foreach ($item in 'identity.json', 'entries.json', 'work', 'owner.0', 'owner.1') { Test-RemovalTail $item }
 Invoke-OwnershipCase (New-Fixture shortcuts) $Target $root shortcuts
 if ($RealArchive) { throw 'Release verification requires reviewed PortableGit evidence' }
 # Pending registration must remain blocked. Only the parent disposes this profile.
