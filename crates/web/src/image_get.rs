@@ -797,6 +797,385 @@ mod tests {
         assert!(matches!(decoded_size(&encoded, false), Err(ImageError::Limit)));
     }
 
+    fn available(budget: &Budget) -> (usize, usize) {
+        (budget.objects.available_permits(), budget.bytes.available_permits())
+    }
+
+    fn rolled_back(store: &ImageStore, req: &PendingImage, image: ImageData, error: ImageError) {
+        let balance = || {
+            let tunnels = store.tunnels.lock().unwrap();
+            let t = &tunnels[&req.scope.0];
+            (
+                available(&t.budget),
+                available(&store.budget),
+                (t.entries.len(), t.codes.len(), t.objects.len()),
+                (store.keys.available_permits(), store.codes.available_permits()),
+            )
+        };
+        let before = balance();
+        assert_eq!(store.prepare(req, image).err().unwrap().code(), error.code());
+        assert_eq!(balance(), before);
+    }
+
+    fn key_capacity() {
+        let store = ImageStore::new();
+        let spare = store.open(ORIGIN.into(), false);
+        let mut held = Vec::new();
+        let extra = |scope: &Scope| store.generation(scope, "sid", "mid:512:0", "mid", Some(512));
+        for i in 1..=8 {
+            let scope = store.open(ORIGIN.into(), false);
+            held.extend((0..512).map(|part| request(&store, &scope, part)));
+            assert_eq!(store.keys.available_permits(), 4096 - i * 512);
+            assert!(matches!(extra(&scope), Err(ImageError::Busy)));
+            let same = request(&store, &scope, 0);
+            assert!(store.current(&same.generation));
+        }
+        assert!(matches!(extra(&spare), Err(ImageError::Busy)));
+        store.invalidate(&held[0].scope, None, None, Some(0));
+        assert!(!store.current(&held[0].generation));
+        assert_eq!(store.keys.available_permits(), 1);
+        let last = extra(&spare).unwrap();
+        assert_eq!(store.keys.available_permits(), 0);
+        drop((held, last));
+        store.prune(Instant::now());
+        assert_eq!(store.keys.available_permits(), 4096);
+    }
+
+    fn code_capacity() {
+        let store = ImageStore::new();
+        // A spare store scope isolates the global check from the per-scope cap.
+        let spare = store.open(ORIGIN.into(), false);
+        let next = request(&store, &spare, 0);
+        let mut scopes = Vec::new();
+        for i in 1..=16 {
+            let scope = store.open(ORIGIN.into(), false);
+            let issue = || store.prepare(&request(&store, &scope, 0), png()).unwrap();
+            let first = issue();
+            for _ in 1..256 {
+                assert!(issue().object == first.object);
+            }
+            assert_eq!(store.codes.available_permits(), 4096 - i * 256);
+            let mut retry = request(&store, &scope, 0);
+            retry.retry = true;
+            rolled_back(&store, &retry, png(), ImageError::Busy);
+            let tunnels = store.tunnels.lock().unwrap();
+            let t = &tunnels[&scope.0];
+            assert!(t.objects.contains_key(&first.object));
+            assert!(t.entries[&retry.generation.key].committed < retry.generation.order);
+            assert_eq!(available(&t.budget), (127, 96 * MIB - PNG.len()));
+            scopes.push((scope, first));
+        }
+        rolled_back(&store, &next, png(), ImageError::Busy);
+        let (scope, first) = &scopes[0];
+        {
+            let mut tunnels = store.tunnels.lock().unwrap();
+            let t = tunnels.get_mut(&scope.0).unwrap();
+            assert!(t.bind(&first.bind, ORIGIN, Instant::now()).is_some());
+        }
+        assert_eq!(store.codes.available_permits(), 1);
+        store.prepare(&next, png()).unwrap();
+        assert_eq!(store.codes.available_permits(), 0);
+        for (scope, _) in scopes {
+            store.close(&scope);
+        }
+        store.close(&spare);
+        assert_eq!(store.codes.available_permits(), 4096);
+        assert_eq!(store.keys.available_permits(), 4096);
+        assert_eq!(available(&store.budget), (512, 256 * MIB));
+    }
+
+    fn object_capacity() {
+        let store = ImageStore::new();
+        let spare = store.open(ORIGIN.into(), false);
+        let mut scopes = Vec::new();
+        for i in 1..=4 {
+            let scope = store.open(ORIGIN.into(), false);
+            for part in 0..128 {
+                store.prepare(&request(&store, &scope, part), png()).unwrap();
+            }
+            rolled_back(&store, &request(&store, &scope, 128), png(), ImageError::Busy);
+            store.prune(Instant::now());
+            let local = available(&store.tunnels.lock().unwrap()[&scope.0].budget);
+            assert_eq!(local, (0, 96 * MIB - 128 * PNG.len()));
+            assert_eq!(available(&store.budget), (512 - i * 128, 256 * MIB - i * 128 * PNG.len()));
+            scopes.push(scope);
+        }
+        let first = &scopes[0];
+        let target = request(&store, first, 0);
+        let bytes = {
+            let tunnels = store.tunnels.lock().unwrap();
+            let t = &tunnels[&first.0];
+            let grant = t.entries[&target.generation.key].version.as_ref().unwrap();
+            grant.lease.as_ref().unwrap().0.clone()
+        };
+        let fragment = bytes.slice(1..);
+        let next = request(&store, &spare, 0);
+        rolled_back(&store, &next, png(), ImageError::Busy);
+        store.invalidate(first, None, None, Some(0));
+        drop(bytes);
+        let local = || available(&store.tunnels.lock().unwrap()[&first.0].budget);
+        assert_eq!(local(), (0, 96 * MIB - 128 * PNG.len()));
+        rolled_back(&store, &next, png(), ImageError::Busy);
+        drop(fragment);
+        assert_eq!(local(), (1, 96 * MIB - 127 * PNG.len()));
+        assert_eq!(available(&store.budget), (1, 256 * MIB - 511 * PNG.len()));
+        store.prepare(&next, png()).unwrap();
+        assert_eq!(available(&store.budget), (0, 256 * MIB - 512 * PNG.len()));
+        for scope in scopes {
+            store.close(&scope);
+        }
+        store.close(&spare);
+        assert_eq!(available(&store.budget), (512, 256 * MIB));
+    }
+
+    fn byte_capacity() {
+        let store = ImageStore::new();
+        let spare = store.open(ORIGIN.into(), false);
+        let mut charges = Vec::new();
+        let mut scopes = Vec::new();
+        // Exercise real permit counts, not 256 MiB of concurrent decoded buffers.
+        for mib in [96, 96, 64] {
+            let scope = store.open(ORIGIN.into(), false);
+            let req = request(&store, &scope, 0);
+            for size in [48 * MIB, (mib - 48) * MIB - PNG.len()] {
+                let local = store.tunnels.lock().unwrap()[&scope.0].budget.reserve(size).unwrap();
+                charges.push((local, store.budget.reserve(size).unwrap()));
+            }
+            let pool = if mib == 96 {
+                store.tunnels.lock().unwrap()[&scope.0].budget.bytes.clone()
+            } else {
+                store.budget.bytes.clone()
+            };
+            assert_eq!(pool.available_permits(), PNG.len());
+            let one = slot(&pool, 1).unwrap();
+            rolled_back(&store, &req, png(), ImageError::Busy);
+            drop(one);
+            let bad = ImageData::new("image/jpeg", STANDARD.encode(PNG));
+            rolled_back(&store, &req, bad, ImageError::Invalid);
+            store.prepare(&req, png()).unwrap();
+            assert_eq!(pool.available_permits(), 0);
+            assert!(matches!(slot(&pool, 1), Err(ImageError::Busy)));
+            scopes.push(scope);
+        }
+        let mut next = request(&store, &spare, 0);
+        rolled_back(&store, &next, png(), ImageError::Busy);
+        drop(charges);
+        let remaining = (512 - scopes.len(), 256 * MIB - scopes.len() * PNG.len());
+        assert_eq!(available(&store.budget), remaining);
+        next.deadline = Instant::now();
+        rolled_back(&store, &next, png(), ImageError::Unbound);
+        let next = request(&store, &spare, 0);
+        store.invalidate(&spare, None, None, None);
+        rolled_back(&store, &next, png(), ImageError::Unbound);
+        let next = request(&store, &spare, 0);
+        store.prepare(&next, png()).unwrap();
+        let late = request(&store, &spare, 1);
+        store.close(&spare);
+        assert!(matches!(store.prepare(&late, png()), Err(ImageError::Unbound)));
+        assert_eq!(available(&store.budget), remaining);
+        for scope in scopes {
+            store.close(&scope);
+        }
+        assert_eq!(available(&store.budget), (512, 256 * MIB));
+    }
+
+    fn grant<'a>(t: &'a Tunnel, link: &Link) -> &'a Grant {
+        t.entries[&t.objects[&link.object]].version.as_ref().unwrap()
+    }
+
+    fn synthetic_expiry_edges() {
+        let tick = Duration::from_nanos(1);
+        for delta in [Duration::ZERO, tick, tick * 2] {
+            let edge = |until: Instant| until - tick + delta;
+            let before = delta.is_zero();
+            let store = ImageStore::new();
+            let scope = store.open(ORIGIN.into(), false);
+            let issue = || store.prepare(&request(&store, &scope, 0), png()).unwrap();
+            let first = issue();
+            let start = Instant::now();
+            let second = issue();
+            let end = Instant::now();
+            let tag = {
+                let mut tunnels = store.tunnels.lock().unwrap();
+                let t = tunnels.get_mut(&scope.0).unwrap();
+                let digest: [u8; 32] = Sha256::digest(&second.bind).into();
+                let issued = t.codes[&digest].expires - BIND_TTL;
+                assert!((start..=end).contains(&issued));
+                let lease = issued + LEASE;
+                let forget = issued + VERSION_TTL;
+                let version = grant(t, &second);
+                let tag = version.etag.clone();
+                assert_eq!(version.lease.as_ref().unwrap().1, lease);
+                assert_eq!(version.forget_at, forget);
+
+                let value = t.bind(&first.bind, ORIGIN, end).unwrap();
+                let cookie = Sha256::digest(&value).into();
+                let at = edge(issued + BIND_TTL);
+                let bound = t.bind(&second.bind, ORIGIN, at);
+                assert_eq!(bound.is_some(), before);
+                if before {
+                    assert!(bound.unwrap() == value);
+                    assert_eq!(t.cookie.as_ref().unwrap().expires, at + COOKIE_TTL);
+                }
+                assert!(t.bind(&second.bind, ORIGIN, at).is_none());
+                let read = t.redeem(&second.object, ORIGIN, &cookie, edge(lease));
+                assert_eq!(read.is_some(), before);
+                assert!(grant(t, &second).lease.is_some());
+                t.prune(edge(lease));
+                assert_eq!(grant(t, &second).lease.is_some(), before);
+                t.prune(edge(forget));
+                assert_eq!(t.objects.contains_key(&second.object), before);
+                assert_eq!(available(&t.budget), (128, 96 * MIB));
+                assert_eq!(store.keys.available_permits(), if before { 4095 } else { 4096 });
+                tag
+            };
+            let fresh = issue();
+            assert_eq!(fresh.object == second.object, before);
+            {
+                let mut tunnels = store.tunnels.lock().unwrap();
+                let t = tunnels.get_mut(&scope.0).unwrap();
+                assert_eq!(grant(t, &fresh).etag == tag, before);
+                // The next prepare must also notice expiration without a cleanup pass.
+                let entry = t.entries.get_mut(&t.objects[&fresh.object]).unwrap();
+                let expired = entry.version.as_mut().unwrap();
+                expired.lease = None;
+                expired.forget_at = Instant::now();
+            }
+            assert!(issue().object != fresh.object);
+            synthetic_cookie_edge(delta);
+        }
+    }
+
+    fn synthetic_cookie_edge(delta: Duration) {
+        let store = ImageStore::new();
+        let scope = store.open(ORIGIN.into(), false);
+        let issue = || store.prepare(&request(&store, &scope, 0), png()).unwrap();
+        let first = issue();
+        let bound = Instant::now();
+        let expires = bound + COOKIE_TTL;
+        let cookie = {
+            let mut tunnels = store.tunnels.lock().unwrap();
+            let t = tunnels.get_mut(&scope.0).unwrap();
+            let cookie = t.bind(&first.bind, ORIGIN, bound).unwrap();
+            assert_eq!(t.cookie.as_ref().unwrap().expires, expires);
+            cookie
+        };
+        // Place a new successful RPC one second before cookie expiry on this timeline.
+        let issued = expires - Duration::from_secs(1);
+        store.prune(issued);
+        let fresh = issue();
+        let mut tunnels = store.tunnels.lock().unwrap();
+        let t = tunnels.get_mut(&scope.0).unwrap();
+        let code: [u8; 32] = Sha256::digest(&fresh.bind).into();
+        t.codes.get_mut(&code).unwrap().expires = issued + BIND_TTL;
+        let entry = t.entries.get_mut(&t.objects[&fresh.object]).unwrap();
+        let version = entry.version.as_mut().unwrap();
+        version.lease.as_mut().unwrap().1 = issued + LEASE;
+        version.forget_at = issued + VERSION_TTL;
+
+        let old: [u8; 32] = Sha256::digest(cookie).into();
+        let now = expires - Duration::from_nanos(1) + delta;
+        let valid = |t: &Tunnel, digest: &[u8; 32]| {
+            t.redeem(&fresh.object, ORIGIN, digest, now).is_some()
+        };
+        assert_eq!(valid(t, &old), now < expires);
+        assert!(t.cookie.is_some());
+        let rebound = t.bind(&fresh.bind, ORIGIN, now).unwrap();
+        let new: [u8; 32] = Sha256::digest(rebound).into();
+        assert_eq!(old == new, now < expires);
+        assert_eq!(valid(t, &old), now < expires);
+        assert!(valid(t, &new));
+    }
+
+    async fn http_expiry_edges() {
+        use crate::tunnel::{HANDSHAKE_TIMEOUT, Heartbeat, MAX_ACTIVE, MAX_HANDSHAKES};
+        use axum::body::Body;
+
+        let store = Arc::new(ImageStore::new());
+        let state = Arc::new(AppState {
+            key: crate::key::Key::new("http expiry fixture".into(), [0; crate::channel::SALT_LEN]),
+            observer_key: None,
+            handshakes: Arc::new(Semaphore::new(MAX_HANDSHAKES)),
+            active: Arc::new(Semaphore::new(MAX_ACTIVE)),
+            handshake_timeout: HANDSHAKE_TIMEOUT,
+            hosts: crate::guard::HostPolicy::new("127.0.0.1", 8800, false),
+            images: store.clone(),
+            cwd: String::new(),
+            upstream: crate::upstream::Upstream::explicit(String::new(), None, None),
+            heartbeat: Heartbeat::DEFAULT,
+            shutdown: CancellationToken::new(),
+            tunnels: crate::routes::TunnelGroup::new(),
+        });
+        let scope = store.open(ORIGIN.into(), false);
+        let issue = || store.prepare(&request(&store, &scope, 0), png()).unwrap();
+        let first = issue();
+        let link = issue();
+        let (cookie, tag, code_end) = {
+            let mut tunnels = store.tunnels.lock().unwrap();
+            let t = tunnels.get_mut(&scope.0).unwrap();
+            let cookie = t.bind(&first.bind, ORIGIN, Instant::now()).unwrap();
+            let code: [u8; 32] = Sha256::digest(&link.bind).into();
+            (cookie, grant(t, &link).etag.clone(), t.codes[&code].expires)
+        };
+        let deadlines = || {
+            let tunnels = store.tunnels.lock().unwrap();
+            let t = &tunnels[&scope.0];
+            let g = grant(t, &link);
+            (g.lease.as_ref().unwrap().1, g.forget_at, t.cookie.as_ref().unwrap().expires)
+        };
+        let original = deadlines();
+        let get = |conditional: bool| {
+            let mut req = axum::http::Request::builder()
+                .uri(format!("{PREFIX}{}/{}", link.scope, link.object))
+                .header(header::HOST, "127.0.0.1:8800")
+                .header(header::COOKIE, format!("ref_img_{}={cookie}", link.scope));
+            if conditional {
+                req = req.header(header::IF_NONE_MATCH, tag.as_str());
+            }
+            serve(State(state.clone()), req.body(Body::empty()).unwrap())
+        };
+        assert_eq!(get(false).await.status(), StatusCode::OK);
+        assert_eq!(get(true).await.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(deadlines(), original);
+        if cfg!(debug_assertions) {
+            return;
+        }
+
+        // Release only: real elapsed time, no cleanup task or clock adjustment.
+        tokio::time::sleep_until(code_end.into()).await;
+        {
+            let mut tunnels = store.tunnels.lock().unwrap();
+            let t = tunnels.get_mut(&scope.0).unwrap();
+            assert!(Instant::now() >= code_end);
+            assert_eq!(t.codes.len(), 1);
+            assert!(t.bind(&link.bind, ORIGIN, Instant::now()).is_none());
+        }
+        assert_eq!(get(true).await.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(deadlines(), original);
+        tokio::time::sleep_until(original.0.into()).await;
+        assert!(Instant::now() >= original.0);
+        for conditional in [false, true] {
+            let response = get(conditional).await;
+            assert_eq!(response.status(), StatusCode::NOT_FOUND);
+            assert!(!response.headers().contains_key(header::ETAG));
+        }
+        assert_eq!(deadlines(), original);
+    }
+
+    #[tokio::test]
+    async fn all_reservations_and_expiry_edges() {
+        key_capacity();
+        code_capacity();
+        object_capacity();
+        byte_capacity();
+        assert_eq!(BIND_TTL, Duration::from_secs(10));
+        assert_eq!(LEASE, Duration::from_secs(30));
+        assert_eq!(COOKIE_TTL, Duration::from_secs(120));
+        assert_eq!(VERSION_TTL, Duration::from_secs(300));
+        synthetic_expiry_edges();
+        http_expiry_edges().await;
+    }
+
     #[test]
     fn expiry_is_checked_without_waiting_for_cleanup_or_renewing_on_get() {
         let store = ImageStore::new();

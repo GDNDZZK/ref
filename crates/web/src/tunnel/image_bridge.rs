@@ -1479,6 +1479,249 @@ mod tests {
         assert_eq!(b.tracking.ids, total.ids);
     }
 
+    fn apply_metadata(b: &mut ImageBridge, frame: Value) -> Result<(), InspectError> {
+        let wire = UpMessage::text(frame.to_string());
+        let result = inspect(wire.clone(), false).and_then(|frame| b.apply(frame));
+        check_cost(b);
+        let forwarded = result?.unwrap();
+        assert!(payload(&forwarded) == payload(&wire));
+        Ok(())
+    }
+
+    fn metadata_limit(b: &mut ImageBridge, frame: Value) {
+        let before = (b.sessions.len(), b.tracking.ids, b.tracking.bytes);
+        assert!(matches!(apply_metadata(b, frame), Err(InspectError::Limit)));
+        assert_eq!((b.sessions.len(), b.tracking.ids, b.tracking.bytes), before);
+    }
+
+    fn projection_fields() {
+        // UTF-8 and a JSON escape: neither character count nor wire length is the cap.
+        let field = |bytes: usize| format!("x\n{}", "é".repeat(bytes / 2 - 1));
+        let short = field(256);
+        let id = field(1024);
+        let path = field(8192);
+        let info = json!({"id":id, "agent":path, "cwd":path, "live":true});
+        let frame = json!({
+            "kind":short, "code":short, "session_id":id, "sessions":[info],
+            "change":{"kind":short, "session_id":id, "session":info},
+            "event":{"type":short, "info":info, "message":{"id":id}, "message_id":id},
+            "result":{"session":info, "sessions":[info],
+                      "snapshot":{"info":info, "queued":[{"id":id}]}}
+        });
+        let project = |v: &Value| inspect(UpMessage::text(v.to_string()), false);
+        project(&frame).unwrap();
+        let overflow = |pointer: &str| {
+            let mut next = frame.clone();
+            let value = next.pointer_mut(pointer).unwrap();
+            *value = format!("{}x", value.as_str().unwrap()).into();
+            assert!(matches!(project(&next), Err(InspectError::Limit)), "{pointer}");
+        };
+        for pointer in [
+            "/kind", "/code", "/session_id", "/change/kind", "/change/session_id",
+            "/event/type", "/event/message/id", "/event/message_id", "/result/snapshot/queued/0/id",
+        ] {
+            overflow(pointer);
+        }
+        for info in [
+            "/sessions/0", "/change/session", "/event/info", "/result/session",
+            "/result/sessions/0", "/result/snapshot/info",
+        ] {
+            for name in ["id", "agent", "cwd"] {
+                overflow(&format!("{info}/{name}"));
+            }
+        }
+
+        let mut b = bridge(false, false);
+        confirm_watch(&mut b);
+        apply_metadata(&mut b, queue_event("s", json!([{"id":id}]))).unwrap();
+        metadata_limit(&mut b, queue_event("s", json!([{"id":format!("{id}x")}])));
+        assert!(b.sessions["s"].queued.as_ref().unwrap()[0].id == id);
+        let remove = |sid: &str, mid: &str| {
+            json!({"op":"remove_queued", "id":2, "session_id":sid, "message_id":mid})
+        };
+        let extra = format!("{id}x");
+        for invalid in [remove(&extra, &id), remove(&id, &extra)] {
+            assert!(b.request(UpMessage::text(invalid.to_string())).is_err());
+        }
+        forward(&mut b, remove(&id, &id));
+        let image = |sid: &str, mid: &str, digits: usize| {
+            let mut image = request(3, &format!("{mid}:0:{}", "0".repeat(digits)));
+            image["session_id"] = sid.into();
+            image
+        };
+        let digits = 2048 - id.len() - ":0:".len();
+        for invalid in [image(&extra, &id, 1), image(&id, &extra, 1), image(&id, &id, digits + 1)] {
+            reject(&mut b, invalid, "preview_limit");
+        }
+        forward(&mut b, image(&id, &id, digits));
+        assert!(b.sessions.contains_key(&id));
+        check_cost(&b);
+    }
+
+    fn session_capacity() {
+        let mut b = bridge(false, false);
+        let list = |prefix: char, count: usize| {
+            (0..count).map(|i| live_info(&format!("{prefix}{i}"))).collect::<Vec<_>>()
+        };
+        let top = |items: Vec<Value>| json!({"kind":"sessions", "sessions":items});
+        let result = |items: Vec<Value>| success(2, json!({"sessions":items}));
+        apply_metadata(&mut b, top(list('a', MAX_SESSIONS))).unwrap();
+        metadata_limit(&mut b, top(list('a', MAX_SESSIONS + 1)));
+        forward(&mut b, json!({"op":"list_sessions", "id":2}));
+        metadata_limit(&mut b, result(list('b', MAX_SESSIONS + 1)));
+        let duplicates = result(vec![live_info("s"), live_info("s")]);
+        assert!(matches!(apply_metadata(&mut b, duplicates), Err(InspectError::BadFrame)));
+        assert!(b.sessions.contains_key("a0"));
+        apply_metadata(&mut b, result(list('b', MAX_SESSIONS))).unwrap();
+        assert!(!b.sessions.contains_key("a0"));
+        assert_eq!(b.sessions.len(), MAX_SESSIONS);
+
+        let add = json!({
+            "kind":"history_changed", "change":{"kind":"updated", "session":live_info("t")}
+        });
+        metadata_limit(&mut b, add.clone());
+        reject(&mut b, request(3, "m:0:0"), BUSY);
+        apply_metadata(&mut b, json!({
+            "kind":"history_changed", "change":{"kind":"deleted", "session_id":"b0"}
+        })).unwrap();
+        forward(&mut b, request(3, "m:0:0"));
+        assert_eq!(b.sessions.len(), MAX_SESSIONS);
+        check_cost(&b);
+        for op in ["close", "delete"] {
+            forward(&mut b, json!({"id":4, "op":op, "session_id":"s"}));
+            apply_metadata(&mut b, success(4, json!({}))).unwrap();
+            assert!(!b.sessions.contains_key("s"));
+            if op == "close" {
+                apply_metadata(&mut b, success(5, json!({"session":live_info("s")}))).unwrap();
+            }
+        }
+        assert!(!b.store.current(&b.pending[&3].generation));
+        apply_metadata(&mut b, add).unwrap();
+        assert_eq!(b.sessions.len(), MAX_SESSIONS);
+    }
+
+    fn queue_and_byte_capacity() {
+        let mut b = bridge(false, false);
+        confirm_watch(&mut b);
+        let attach = |b: &mut ImageBridge, sid: &str| {
+            forward(b, json!({"op":"attach", "session_id":sid, "id":2}));
+        };
+        let snapshot = |info: Value, queued: Vec<Value>| {
+            success(2, json!({"snapshot":{"info":info, "queued":queued}}))
+        };
+        let messages = |count| vec![json!({"id":"m"}); count];
+        attach(&mut b, "s");
+        metadata_limit(&mut b, snapshot(live_info("s"), messages(MAX_QUEUE + 1)));
+        apply_metadata(&mut b, snapshot(live_info("s"), messages(MAX_QUEUE))).unwrap();
+        assert_eq!(b.tracking.ids, MAX_QUEUE);
+        let event = |n| queue_event("s", Value::Array(messages(n)));
+        apply_metadata(&mut b, event(MAX_QUEUE)).unwrap();
+        metadata_limit(&mut b, event(MAX_QUEUE + 1));
+        metadata_limit(&mut b, queue_event("t", json!([{"id":"n"}])));
+        attach(&mut b, "t");
+        metadata_limit(&mut b, snapshot(live_info("t"), messages(1)));
+        assert!(!b.sessions["t"].attached);
+        forward(&mut b, json!({
+            "op":"remove_queued", "id":3, "session_id":"s", "message_id":"m"
+        }));
+        apply_metadata(&mut b, success(3, json!({"removed":true}))).unwrap();
+        assert_eq!((b.tracking.ids, b.tracking.bytes), (0, 8));
+
+        // Leave one id and 1024 bytes minus both sid keys and their info records.
+        let full = vec![json!({"id":"x".repeat(1024)}); MAX_QUEUE - 1];
+        apply_metadata(&mut b, queue_event("s", Value::Array(full))).unwrap();
+        let last = |size| json!({"id":"y".repeat(size)});
+        let left = 1024 - 8;
+        metadata_limit(&mut b, queue_event("t", json!([last(left + 1)])));
+        apply_metadata(&mut b, queue_event("t", json!([last(left)]))).unwrap();
+        assert_eq!((b.tracking.ids, b.tracking.bytes), (MAX_QUEUE, TRACKING_BYTES));
+        let mut unknown = request(4, "m:0:0");
+        unknown["session_id"] = "u".into();
+        reject(&mut b, unknown.clone(), BUSY);
+        assert!(!b.sessions.contains_key("u"));
+        let mut existing = request(7, "m:0:0");
+        existing["session_id"] = "t".into();
+        forward(&mut b, existing);
+        let unchanged = live_info("t");
+        apply_metadata(&mut b, json!({
+            "kind":"event", "session_id":"t", "event":{"type":"info", "info":unchanged}
+        })).unwrap();
+        apply_metadata(&mut b, json!({
+            "kind":"history_changed", "change":{"kind":"updated", "session":unchanged}
+        })).unwrap();
+        apply_metadata(&mut b, success(5, json!({"session":unchanged}))).unwrap();
+        let mut info = live_info("t");
+        info["cwd"] = "//".into();
+        metadata_limit(&mut b, json!({
+            "kind":"event", "session_id":"t", "event":{"type":"info", "info":info}
+        }));
+        metadata_limit(&mut b, json!({
+            "kind":"history_changed", "change":{"kind":"updated", "session":info}
+        }));
+        metadata_limit(&mut b, success(5, json!({"session":info})));
+        metadata_limit(&mut b, json!({"kind":"sessions", "sessions":[info, live_info("s")]}));
+        forward(&mut b, json!({"op":"list_sessions", "id":6}));
+        metadata_limit(&mut b, success(6, json!({"sessions":[info, live_info("s")]})));
+        assert_eq!(b.sessions["t"].info.as_ref().unwrap().cwd, "/");
+        attach(&mut b, "t");
+        metadata_limit(&mut b, snapshot(info.clone(), vec![last(left)]));
+        assert!(b.store.current(&b.pending[&7].generation));
+        attach(&mut b, "t");
+        apply_metadata(&mut b, snapshot(info, vec![last(left - 1)])).unwrap();
+        assert!(b.sessions["t"].attached);
+        assert!(!b.store.current(&b.pending[&7].generation));
+        assert_eq!((b.tracking.ids, b.tracking.bytes), (MAX_QUEUE, TRACKING_BYTES));
+        apply_metadata(&mut b, json!({
+            "kind":"event", "session_id":"s", "event":{"type":"closed"}
+        })).unwrap();
+        assert_eq!((b.tracking.ids, b.tracking.bytes), (1, 1024 - 4));
+        forward(&mut b, unknown);
+        check_cost(&b);
+        assert_eq!(b.tracking.bytes, 1024 - 3);
+    }
+
+    #[tokio::test]
+    async fn tracking_and_projection_at_real_caps() {
+        assert_eq!((MAX_SESSIONS, MAX_QUEUE, TRACKING_BYTES), (4096, 8192, 8 << 20));
+        assert_eq!(MAX_PENDING, 32);
+        projection_fields();
+        session_capacity();
+        queue_and_byte_capacity();
+
+        let mut b = bridge(false, false);
+        let ordinary = |id: u64| json!({"op":"get_config", "id":id});
+        for id in 1..=4096 {
+            forward(&mut b, ordinary(id));
+        }
+        assert!(b.request(UpMessage::text(ordinary(4097).to_string())).is_err());
+        assert_eq!(b.ordinary.len(), 4096);
+        receive(&mut b, denied(1, BUSY));
+        forward(&mut b, ordinary(4097));
+
+        // Hold one committed job without touching the process-wide conversion pool.
+        let first = 4098;
+        for id in first..first + 32 {
+            forward(&mut b, request(id, "m:0:0"));
+        }
+        hold_completion(&mut b, first);
+        assert_eq!((b.pending.len(), b.jobs.len()), (31, 1));
+        let next = first + 32;
+        reject(&mut b, request(next, "m:0:0"), BUSY);
+        assert_eq!(read(b.completed().await.unwrap())["ok"], true);
+        forward(&mut b, request(next, "m:0:0"));
+        for id in first + 1..=next {
+            b.pending.get_mut(&id).unwrap().deadline = Instant::now();
+            let timeout = read(b.completed().await.unwrap());
+            assert_eq!(timeout["id"], id);
+            assert_eq!(timeout["code"], TIMEOUT);
+        }
+        assert_eq!((b.ordinary.len(), b.discarded.len()), (4096, 32));
+        forward(&mut b, request(next + 1, "m:0:0"));
+        b.pending.get_mut(&(next + 1)).unwrap().deadline = Instant::now();
+        assert!(b.completed().await.is_err());
+        assert_eq!(b.discarded.len(), 32);
+    }
+
     #[tokio::test]
     async fn queue_baseline_requires_continuous_coverage() {
         let on = |id: u64| json!({"op":"watch_all", "enabled":true, "id":id});
