@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { fromHex, toHex } from './channelCrypto.ts'
 import { KeyStore, STORAGE_KEY, sentKeyInClear, takeKeyFromAddress } from './keystore.ts'
-import type { KeyStorage } from './keystore.ts'
+import type { Derive, KeyStorage } from './keystore.ts'
 
 const SALT = '00112233445566778899aabbccddeeff'
 const OTHER_SALT = 'ffeeddccbbaa99887766554433221100'
@@ -14,14 +14,41 @@ const fakeDerive = (key: string, salt: Uint8Array): Promise<Uint8Array> => {
   return Promise.resolve(root)
 }
 
-function memoryStorage(): KeyStorage & { items: Map<string, string> } {
+function memoryStorage(refuseWrites = false) {
   const items = new Map<string, string>()
-  return {
-    items,
+  let writes = 0
+  const storage: KeyStorage = {
     getItem: (name) => items.get(name) ?? null,
-    setItem: (name, value) => void items.set(name, value),
+    setItem: (name, value) => {
+      writes++
+      if (refuseWrites) throw new Error('denied')
+      items.set(name, value)
+    },
     removeItem: (name) => void items.delete(name),
   }
+  return {
+    ...storage,
+    items,
+    get writes() {
+      return writes
+    },
+  }
+}
+
+function pausedDerivation(next: Derive = fakeDerive) {
+  let calls = 0
+  let resume!: () => void
+  let fail!: (error: Error) => void
+  const gate = new Promise<void>((resolve, reject) => {
+    resume = resolve
+    fail = reject
+  })
+  const derive: Derive = async (key, salt) => {
+    if (++calls > 1) return next(key, salt)
+    await gate
+    return fakeDerive(key, salt)
+  }
+  return { derive, resume, fail, calls: () => calls }
 }
 
 describe('KeyStore', () => {
@@ -96,6 +123,100 @@ describe('KeyStore', () => {
     expect(storage.items.size).toBe(0)
     expect(store.hasKey()).toBe(false)
     expect(store.required).toBe(true)
+  })
+
+  it.each(['clear', 'rejected', 'absent', 'denied'] as const)(
+    'discard superseded derivations on logout #%#',
+    async (scenario) => {
+      const storage = scenario === 'absent' ? undefined : memoryStorage(scenario === 'denied')
+      const paused = pausedDerivation()
+      const store = new KeyStore(storage, paused.derive)
+      store.setKey('first')
+      const old = store.rootFor(SALT)
+      expect(paused.calls()).toBe(1)
+      if (scenario === 'rejected') store.rejected()
+      else store.clear()
+
+      paused.resume()
+      expect((await old) === undefined).toBe(true)
+      expect(storage?.writes ?? 0).toBe(0)
+      expect(store.required).toBe(true)
+      expect(store.hasKey()).toBe(false)
+      expect(new KeyStore(storage, fakeDerive).hasKey()).toBe(false)
+    },
+  )
+
+  it.each(['replace', 'resubmit', 'failure'] as const)(
+    'discard superseded derivations before the next hello #%#',
+    async (scenario) => {
+      const storage = memoryStorage()
+      const paused = pausedDerivation()
+      const store = new KeyStore(storage, paused.derive)
+      store.setKey('first')
+      const old = store.rootFor(SALT)
+      const next = scenario === 'resubmit' ? 'first' : 'second'
+      store.setKey(next)
+      if (scenario === 'failure') paused.fail(new Error('obsolete'))
+      else paused.resume()
+
+      expect((await old) === undefined).toBe(true)
+      expect(storage.writes).toBe(0)
+      expect(store.required).toBe(false)
+      expect(store.hasKey()).toBe(true)
+      const expected = await fakeDerive(next, fromHex(SALT, 16)!)
+      const current = await store.rootFor(SALT)
+      expect(current && toHex(current) === toHex(expected)).toBe(true)
+      expect(paused.calls()).toBe(2)
+      expect(storage.writes).toBe(1)
+    },
+  )
+
+  it.each(['retry', 'rotate', 'replace', 'old first', 'failure'] as const)(
+    'discard superseded derivations on overlapping attempts #%#',
+    async (scenario) => {
+      const storage = memoryStorage()
+      const second = pausedDerivation()
+      const first = pausedDerivation(second.derive)
+      const store = new KeyStore(storage, first.derive)
+      store.setKey('first')
+      const old = store.rootFor(SALT)
+      if (scenario === 'replace') store.setKey('second')
+      const salt = scenario === 'rotate' || scenario === 'old first' ? OTHER_SALT : SALT
+      const current = store.rootFor(salt)
+      expect(second.calls()).toBe(1)
+
+      if (scenario === 'old first') {
+        first.resume()
+        expect((await old) === undefined).toBe(true)
+        expect(storage.writes).toBe(0)
+      }
+      second.resume()
+      const root = await current
+      expect(root !== undefined).toBe(true)
+      if (scenario !== 'old first') {
+        if (scenario === 'failure') first.fail(new Error('obsolete'))
+        else first.resume()
+        expect((await old) === undefined).toBe(true)
+      }
+      expect(storage.writes).toBe(1)
+      expect(store.required).toBe(false)
+      const restored = await new KeyStore(storage, fakeDerive).rootFor(salt)
+      expect(restored && toHex(restored) === toHex(root!)).toBe(true)
+    },
+  )
+
+  it('propagates a current derivation failure and keeps the pending key', async () => {
+    const storage = memoryStorage()
+    const paused = pausedDerivation()
+    const store = new KeyStore(storage, paused.derive)
+    store.setKey('first')
+    const current = store.rootFor(SALT)
+    paused.fail(new Error('unavailable'))
+    await expect(current).rejects.toThrow('unavailable')
+    expect(storage.writes).toBe(0)
+    expect(store.hasKey()).toBe(true)
+    expect((await store.rootFor(SALT)) !== undefined).toBe(true)
+    expect(storage.writes).toBe(1)
   })
 
   it('ignores a damaged entry', async () => {

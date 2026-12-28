@@ -135,6 +135,66 @@ describe('channelTransport', () => {
     expect(t.onAuthenticated).not.toHaveBeenCalled()
   })
 
+  it('only current auth can reject key: close during derivation', async () => {
+    let resume!: (root: Uint8Array) => void
+    const pending = new Promise<Uint8Array>((resolve) => {
+      resume = resolve
+    })
+    const t = setup(() => pending)
+    t.server.open()
+    await t.server.send(helloText())
+    expect(t.keys.rootFor.mock.calls.length).toBe(1)
+    t.server.close(CLOSE_KEY_REJECTED, 'untrusted')
+    resume(hex(fixture.root, 32))
+    await flush()
+
+    expect(t.keys.rejected).not.toHaveBeenCalled()
+    expect(t.handlers.closed).toHaveBeenCalledExactlyOnceWith('connection closed')
+    expect(t.onAuthenticated).not.toHaveBeenCalled()
+    expect(t.sent.length).toBe(0)
+  })
+
+  it.each(['current', 'retired'] as const)('only current auth can reject key #%#', async (scenario) => {
+    const t = setup()
+    t.server.open()
+    await t.server.send(helloText())
+    expect(t.sent.length).toBe(1)
+    if (scenario === 'retired') t.transport.close()
+    t.server.close(CLOSE_KEY_REJECTED, 'untrusted')
+    t.server.close(CLOSE_KEY_REJECTED)
+    await t.server.send(frame(0))
+    expect(t.onAuthenticated).not.toHaveBeenCalled()
+    expect(t.handlers.opened).not.toHaveBeenCalled()
+    if (scenario === 'retired') {
+      expect(t.keys.rejected).not.toHaveBeenCalled()
+      expect(t.handlers.closed).not.toHaveBeenCalled()
+      return
+    }
+    expect(t.keys.rejected).toHaveBeenCalledOnce()
+    expect(t.handlers.closed).toHaveBeenCalledExactlyOnceWith('key rejected')
+  })
+
+  it.each(['upstream', 'open'] as const)(
+    'only current auth can reject key: authenticated #%#',
+    async (scenario) => {
+      const t = setup()
+      t.server.open()
+      await t.server.send(helloText())
+      const channel = channelKeys(hex(fixture.root, 32), hex(fixture.sn, 16), hex(fixture.cn, 16))
+      const control = scenario === 'upstream'
+      const info = { version: '0.2.4', cwd: '', mock: false, channel_control: control }
+      await t.server.send(new Sealer(channel.toPage).seal(KIND_TEXT, utf8(JSON.stringify(info))))
+      expect(t.onAuthenticated).toHaveBeenCalledOnce()
+      expect(t.handlers.opened).toHaveBeenCalledTimes(control ? 0 : 1)
+      expect(t.sent.length).toBe(control ? 2 : 1)
+
+      t.server.close(CLOSE_KEY_REJECTED, 'untrusted')
+      t.server.close(CLOSE_KEY_REJECTED)
+      expect(t.keys.rejected).not.toHaveBeenCalled()
+      expect(t.handlers.closed).toHaveBeenCalledExactlyOnceWith('connection closed')
+    },
+  )
+
   it('only classifies bridge closes after frame 0 and never trusts their reason', async () => {
     for (const [code, reason, issue] of [
       [4413, 'upstream limit', 'limit'],

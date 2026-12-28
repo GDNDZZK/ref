@@ -17,7 +17,8 @@ import {
   utf8,
 } from '../net/channelCrypto.ts'
 import { BACKEND_STORAGE_KEY } from '../net/backend.ts'
-import { STORAGE_KEY, keys } from '../net/keystore.ts'
+import { CLOSE_KEY_REJECTED } from '../net/channel.ts'
+import { KeyStore, STORAGE_KEY, keys } from '../net/keystore.ts'
 import { PROTOCOL_VERSION } from '../proto/generated'
 import fixture from '../../../crates/web/fixtures/channel.json'
 import { useConnectionStore } from './connection.ts'
@@ -41,6 +42,7 @@ class FakeRefWeb {
   static deferInfo = false
   static bridgeClose?: number
   readonly url: string
+  authAttempts = 0
   control?: Record<string, unknown>
   hello?: Record<string, unknown>
   resumeInfo?: () => void
@@ -68,6 +70,7 @@ class FakeRefWeb {
         this.hello = frame // unsealed development connection
         return
       }
+      this.authAttempts++
       return this.auth(data)
     }
     const opened = this.opener!.open(data)
@@ -333,6 +336,102 @@ describe('connection store through ref-web', () => {
     },
     DERIVE_TIMEOUT_MS * 2,
   )
+
+  it.each(['startup', 'submit'] as const)('signOut wins during derive #%#', async (scenario) => {
+    vi.useFakeTimers()
+    let resume!: () => void
+    const gate = new Promise<void>((resolve) => {
+      resume = resolve
+    })
+    let attempts = 0
+    const store = new KeyStore(localStorage, async (key) => {
+      attempts++
+      if (attempts === 1) await gate
+      return key === fixture.key ? ROOT : new Uint8Array(ROOT.length)
+    })
+    const connection = useConnectionStore()
+    const required = Object.getOwnPropertyDescriptor(keys, 'required')!
+    try {
+      Object.defineProperty(keys, 'required', {
+        get: () => store.required,
+        set: (value: boolean) => {
+          store.required = value
+        },
+      })
+      vi.spyOn(keys, 'setKey').mockImplementation(store.setKey.bind(store))
+      vi.spyOn(keys, 'hasKey').mockImplementation(store.hasKey.bind(store))
+      vi.spyOn(keys, 'rootFor').mockImplementation(store.rootFor.bind(store))
+      vi.spyOn(keys, 'clear').mockImplementation(store.clear.bind(store))
+      vi.spyOn(keys, 'rejected').mockImplementation(store.rejected.bind(store))
+
+      const opened = vi.fn()
+      connection.onOpen(opened)
+      const first = vi.fn()
+      if (scenario === 'startup') keys.setKey(fixture.key)
+      connection.start('ws://ref-web/ws')
+      if (scenario === 'submit') void connection.submitKey('previous').then(first)
+      await vi.advanceTimersByTimeAsync(1)
+      expect(attempts).toBe(1)
+      expect(first).not.toHaveBeenCalled()
+      const old = FakeRefWeb.opened[0]!
+      connection.signOut()
+      await vi.advanceTimersByTimeAsync(1)
+      if (scenario === 'submit') expect(first).toHaveBeenCalledExactlyOnceWith(false)
+
+      resume()
+      await vi.advanceTimersByTimeAsync(60_000)
+      expect(FakeRefWeb.opened.length).toBe(1)
+      expect(old.authAttempts).toBe(0)
+      expect(old.control === undefined).toBe(true)
+      expect(old.hello === undefined).toBe(true)
+      expect(opened).not.toHaveBeenCalled()
+      expect(connection.keyRequired).toBe(true)
+      expect(connection.serverInfo === undefined).toBe(true)
+      expect(connection.hello === undefined).toBe(true)
+      expect(keys.required).toBe(true)
+      expect(keys.hasKey()).toBe(false)
+      expect(new KeyStore(localStorage).hasKey()).toBe(false)
+
+      const next = vi.fn()
+      void connection.submitKey(fixture.key).then(next)
+      await vi.advanceTimersByTimeAsync(100)
+      expect(attempts).toBe(2)
+      expect(FakeRefWeb.opened.length).toBe(2)
+      expect(FakeRefWeb.opened[1]!.authAttempts).toBe(1)
+      expect(next).toHaveBeenCalledExactlyOnceWith(true)
+      expect(connection.keyRequired).toBe(false)
+      expect(connection.state).toBe('open')
+      expect(opened).toHaveBeenCalledExactlyOnceWith(false)
+      expect(first).toHaveBeenCalledTimes(scenario === 'submit' ? 1 : 0)
+    } finally {
+      connection.stop()
+      resume()
+      vi.restoreAllMocks()
+      Object.defineProperty(keys, 'required', required)
+      store.clear()
+    }
+  })
+
+  it('retries a 4401 after frame 0 without forgetting the Web key', async () => {
+    vi.useFakeTimers()
+    FakeRefWeb.bridgeClose = CLOSE_KEY_REJECTED
+    const connection = withStoredKey()
+    connection.start('ws://ref-web/ws')
+    await vi.advanceTimersByTimeAsync(100)
+    expect(FakeRefWeb.opened.length).toBe(1)
+    expect(FakeRefWeb.opened[0]!.control !== undefined).toBe(true)
+    expect(FakeRefWeb.opened[0]!.hello === undefined).toBe(true)
+    expect(connection.detail.includes('hidden')).toBe(false)
+    expect(connection.bridgeIssue).toBeUndefined()
+    expect(connection.keyRequired).toBe(false)
+    expect(keys.hasKey()).toBe(true)
+
+    FakeRefWeb.bridgeClose = undefined
+    await vi.advanceTimersByTimeAsync(500)
+    expect(FakeRefWeb.opened.length).toBe(2)
+    expect(FakeRefWeb.opened[1]!.authAttempts).toBe(1)
+    expect(connection.state).toBe('open')
+  })
 
   it(
     'accepts the key once on a full bridge, then retries the original target',
