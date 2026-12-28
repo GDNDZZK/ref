@@ -139,6 +139,7 @@ async fn observer_never_receives_attachment_diagnostics() {
     let (hub, work) = hub_with(cfg, "observer-errors", |o| o.retry_limit = Some(2));
     let s = session(&hub, &work, MAIN_SESSION, BUILD).await;
     let owner = hello_conn(&hub);
+    owner.lock().notify.insert(NotifyKind::TurnError);
     let watch = hello_conn(&hub);
     watch.lock().readonly = true;
     call(&hub, &watch, Request::WatchAll { enabled: true }).await;
@@ -152,6 +153,17 @@ async fn observer_never_receives_attachment_diagnostics() {
     assert_eq!(m.count(), 2);
     assert!(m.bodies().iter().all(|body| body.to_string().contains("data:image/")));
     let frames = watch.out.drain();
+    assert!(!frames.iter().any(|f| matches!(f, ServerFrame::Notify { .. })));
+    let delivered = owner.out.drain();
+    let errors = delivered.iter().filter_map(|frame| match frame {
+        ServerFrame::Notify {
+            notify_kind: NotifyKind::TurnError,
+            detail,
+            ..
+        } => Some(detail.as_deref()),
+        _ => None,
+    });
+    assert!(errors.eq([Some(PUBLIC)]));
     let visible = serde_json::to_string(&frames).unwrap_or_else(|_| panic!("observer events"));
     for needle in [ECHO, "data:image/", PNG_BASE64, "file:///", "blob:v1:"] {
         assert!(!visible.contains(needle), "observer echo");
@@ -499,6 +511,33 @@ async fn attachment_races() {
         s.lock().messages[0].role = ref_proto::Role::Assistant;
         assert!(matches!(changed.await, Err(e) if e.code.is_none()));
         s.lock().messages[0].role = ref_proto::Role::User;
+
+        // Stale failures are private too. Prove this binding really is damaged
+        // before changing either the binding or the reader's authority mid-read.
+        let swap_size = |size: u64| {
+            let mut st = s.lock();
+            let ref_proto::Part::Image { image, .. } = &mut st.messages[0].parts[1] else {
+                panic!("attachment fixture");
+            };
+            image.size.replace(size).unwrap()
+        };
+        let size = swap_size(1);
+        let failed = handle(&hub, &observer, get.clone()).await;
+        assert!(matches!(failed, Err(e) if e.code == Some("attachment_damaged")));
+        let reader = hello_conn(&hub);
+        let mut late = std::pin::pin!(handle(&hub, &reader, get.clone()));
+        assert!(futures_util::poll!(&mut late).is_pending());
+        tokio::task::spawn_blocking(|| ()).await.unwrap();
+        if close {
+            reader.lock().readonly = true;
+        } else {
+            swap_size(size);
+        }
+        assert!(matches!(late.await, Err(e) if e.code.is_none()));
+        if close {
+            swap_size(size);
+        }
+
         let (release, held) = std::sync::mpsc::channel();
         let worker = tokio::task::spawn_blocking(move || held.recv_timeout(TIMEOUT).unwrap());
         let mut read = std::pin::pin!(handle(&hub, &observer, get.clone()));
