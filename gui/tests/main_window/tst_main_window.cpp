@@ -113,6 +113,8 @@ public:
 	int configGeneration = 1;
 	bool rejectConfigRead = false;
 	bool rejectConfigSave = false;
+	bool staleConfigSave = false;
+	std::optional<QJsonArray> previewRelease;
 	QJsonArray configChanges;
 	QString previewText;
 	QJsonArray previewChanges;
@@ -447,6 +449,11 @@ private:
 					released.append(changeId);
 				}
 			}
+			if(previewRelease)
+			{
+				released = *previewRelease;
+				previewRelease.reset();
+			}
 			m_fake.respond(request, {{u"file"_s, u"ref.json"_s}, {u"revision"_s, configRevision()},
 			                         {u"raw_text"_s, previewText.isEmpty() ? m_configRawText : previewText},
 			                         {u"release_ids"_s, released}, {u"changes"_s, previewChanges}});
@@ -467,10 +474,18 @@ private:
 					m_fake.fail(request, u"rejected"_s);
 					return;
 				}
-				m_configRawText = request.value(u"content"_s).toString();
 				if(m_configSubscription)
 				{
 					QCOMPARE(request.value(u"expected_revision"_s).toString(), configRevision());
+				}
+				const bool stale = staleConfigSave;
+				staleConfigSave = false;
+				if(!stale)
+				{
+					m_configRawText = request.value(u"content"_s).toString();
+				}
+				if(!stale && m_configSubscription)
+				{
 					++configGeneration;
 					QJsonArray retained;
 					for(const auto& mark : std::as_const(configChanges))
@@ -1381,6 +1396,8 @@ private slots:
 	void configRuleOrderAndPrecision();
 	void configFlushBeforeRepeaterRebuild();
 	void configResetBranchUndoRedo();
+	void configWrongReceiptCancelsContinuation();
+	void configExtraResetNeedsConsent();
 	void configRejectedSaveCancelsContinuation();
 	void configReadOnlyReconnectCanQuit();
 	void configJsonPreviewKeepsOriginalAndSubscription();
@@ -14253,6 +14270,131 @@ void TestMainWindow::configResetBranchUndoRedo()
 	QVERIFY(QMetaObject::invokeMethod(undo, "clicked"));
 	editor->setValueAt({u"delay"_s}, 6);
 	QVERIFY(!editor->canRedoReset());
+	QVERIFY(f.warnings.isEmpty());
+}
+
+void TestMainWindow::configWrongReceiptCancelsContinuation()
+{
+	ConfigWindow f;
+	f.stub.configChanges = {configPin(u"model"_s)};
+	const auto original = uR"({"model":"p/a","delay":2})"_s;
+	f.open(original);
+	QVERIFY(f.dialog);
+	auto* editor = f.workspace->configEditor();
+	QSignalSpy failed(editor, &workspace::ConfigEditorController::saveFailed);
+	QSignalSpy saved(editor, &workspace::ConfigEditorController::saved);
+	auto* reset = f.item(u"generalModelRow_reset"_s);
+	QVERIFY(reset && QMetaObject::invokeMethod(reset, "clicked"));
+	QTRY_VERIFY(editor->canUndoReset() && editor->isDirty());
+	QVERIFY(editor->rawText() == original);
+	f.stub.staleConfigSave = true;
+	QVERIFY(QMetaObject::invokeMethod(f.dialog, "requestClose"));
+	auto* save = f.item(u"configDirtySaveButton"_s);
+	QVERIFY(save && save->isVisible() && save->isEnabled());
+	QTRY_VERIFY(save->width() > 0 && save->height() > 0);
+	QTest::mouseClick(f.window, Qt::LeftButton, Qt::NoModifier, save->mapToScene(save->boundingRect().center()).toPoint());
+	QTRY_COMPARE(f.stub.saveConfigCalls(), 1);
+	QTRY_COMPARE(failed.size() + saved.size(), 1);
+	QCOMPARE(failed.size(), 1);
+	QVERIFY(f.stub.lastSave.value(u"release_ids"_s).toArray() == QJsonArray{u"pin-model"_s});
+	QCOMPARE(f.workspace->dialog(), u"config"_s);
+	QVERIFY(editor->isDirty() && !editor->canEdit() && editor->canUndoReset());
+	QVERIFY(QMetaObject::invokeMethod(f.dialog, "triggerSave"));
+	QVERIFY(!editor->isBusy());
+	editor->discard();
+	editor->reloadFromDisk();
+	QTRY_VERIFY(editor->canEdit());
+	QCOMPARE(f.stub.saveConfigCalls(), 1);
+	editor->setValueAt({u"delay"_s}, 8);
+	QVERIFY(QMetaObject::invokeMethod(f.dialog, "triggerSave"));
+	QTRY_COMPARE(saved.size(), 1);
+	QCOMPARE(f.stub.saveConfigCalls(), 2);
+	QCOMPARE(failed.size(), 1);
+	QCOMPARE(f.workspace->dialog(), u"config"_s);
+	QVERIFY(f.warnings.isEmpty());
+}
+
+void TestMainWindow::configExtraResetNeedsConsent()
+{
+	ConfigWindow f;
+	auto pin = configPin(u"visible"_s);
+	pin.insert(u"path"_s, QJsonArray{u"agent"_s, u"a"_s, u"can_spawn"_s});
+	auto hidden = configPin(u"redacted"_s);
+	hidden.insert(u"path"_s, QJsonArray{});
+	hidden.insert(u"kind"_s, u"removed"_s);
+	f.stub.configChanges = {pin, hidden};
+	const auto original = uR"({"agent":{"a":{"can_spawn":true}}})"_s;
+	f.stub.previewText = uR"({"agent":{"a":{"spawn":false}}})"_s;
+	f.open(original);
+	QVERIFY(f.dialog);
+	auto* editor = f.workspace->configEditor();
+	const auto overlayItem = [&](const QString& name) {
+		return findItem(f.window->contentItem(), [&](auto* node) { return node->objectName() == name && node->isVisible(); });
+	};
+	const auto click = [&](const QString& name) {
+		auto* button = f.item(name);
+		return button && button->isEnabled() && button->isVisible() && QMetaObject::invokeMethod(button, "clicked");
+	};
+	const auto review = [&] {
+		f.stub.previewRelease = QJsonArray{pin.value(u"id"_s), hidden.value(u"id"_s)};
+		QTRY_VERIFY(f.item(u"configResetChange0"_s));
+		QVERIFY(click(u"configResetChange0"_s));
+		QTRY_VERIFY(!f.stub.previewRelease);
+		QTRY_VERIFY(!editor->resetReview().isEmpty());
+		QTRY_VERIFY(overlayItem(u"configExtraResetCancel"_s) && overlayItem(u"configExtraResetCancel"_s)->hasActiveFocus());
+		QVERIFY(editor->isBusy() && !editor->isLoading() && !editor->isSaving());
+		QVERIFY(f.stub.lastPreview.value(u"target"_s).toObject().value(u"ids"_s).toArray() == QJsonArray{pin.value(u"id"_s)});
+	};
+	QVERIFY(click(u"configSubscriptionChangesButton"_s));
+	review();
+	auto* text = overlayItem(u"configExtraResetMessage"_s);
+	QVERIFY(text);
+	const auto message = text->property("text").toString();
+	QVERIFY(message.contains(u"1 other changes (1 hidden)"_s));
+	QVERIFY(!message.contains(u"pin-"_s) && !message.contains(u"spawn"_s) && !message.contains(u"example.org"_s));
+	QTest::keyClick(f.window, Qt::Key_S, Qt::ControlModifier);
+	QTest::keyClick(f.window, Qt::Key_S, Qt::MetaModifier);
+	QTest::keyClick(f.window, Qt::Key_Return);
+	QTRY_VERIFY(!editor->isBusy());
+	QTRY_VERIFY(!overlayItem(u"configExtraResetCancel"_s));
+	review();
+	QTest::keyClick(f.window, Qt::Key_Escape);
+	QTRY_VERIFY(!editor->isBusy());
+	review();
+	QVERIFY(QMetaObject::invokeMethod(f.dialog, "requestClose"));
+	QTRY_VERIFY(!editor->isBusy());
+	QCOMPARE(f.workspace->dialog(), u"config"_s);
+	QVERIFY(editor->rawText() == original && !editor->isDirty() && !editor->canUndoReset());
+	review();
+	auto* accept = overlayItem(u"configExtraResetAccept"_s);
+	QVERIFY(accept);
+	QTest::mouseClick(f.window, Qt::LeftButton, Qt::NoModifier, accept->mapToScene(accept->boundingRect().center()).toPoint());
+	QTRY_VERIFY(editor->canUndoReset() && editor->isDirty());
+	QVERIFY(editor->rawText() == f.stub.previewText);
+	QVERIFY(click(u"configUndoResetButton"_s));
+	QVERIFY(!editor->isDirty());
+	QVERIFY(click(u"configRedoResetButton"_s));
+	QVERIFY(editor->isDirty());
+	QCOMPARE(f.stub.saveConfigCalls(), 0);
+	const auto released = QJsonArray{pin.value(u"id"_s), hidden.value(u"id"_s)};
+	QVERIFY(click(u"configSaveButton"_s));
+	QTRY_COMPARE(f.stub.saveConfigCalls(), 1);
+	QTRY_VERIFY(!editor->isDirty() && !editor->isBusy());
+	QVERIFY(f.stub.lastSave.value(u"release_ids"_s).toArray() == released);
+
+	// A fresh subscription state on the same connection needs a new decision.
+	f.stub.configChanges = {pin, hidden};
+	f.stub.setConfigRawText(original);
+	++f.stub.configGeneration;
+	editor->loadFile(u"ref.json"_s);
+	QTRY_VERIFY(!editor->isBusy());
+	QVERIFY(click(u"configSubscriptionChangesButton"_s));
+	review();
+	f.stub.setReadOnly(true);
+	f.fake.socket()->close();
+	QTRY_VERIFY(f.workspace->isReadOnly() && f.workspace->dialog().isEmpty());
+	QVERIFY(editor->resetReview().isEmpty() && !editor->isBusy() && !editor->canEdit());
+	QCOMPARE(f.stub.saveConfigCalls(), 1);
 	QVERIFY(f.warnings.isEmpty());
 }
 
