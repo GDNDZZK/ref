@@ -427,8 +427,9 @@ begin
   Result := ['{#FixtureRoot}\Base1', '{#FixtureRoot}\Base2',
              '{#FixtureRoot}\Base3', '{#FixtureRoot}\Base4'];
 #else
-  Result := [ExpandConstant('{commonpf64}'), GetEnv('ProgramW6432'),
-             ExpandConstant('{commonpf32}'), ExpandConstant('{localappdata}')];
+  { Native ProgramFiles and ProgramW6432 refer to the same standard directory. }
+  Result := [ExpandConstant('{commonpf64}'), ExpandConstant('{commonpf32}'),
+             ExpandConstant('{localappdata}')];
 #endif
 end;
 
