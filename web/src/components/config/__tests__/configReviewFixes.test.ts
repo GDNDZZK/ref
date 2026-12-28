@@ -1471,6 +1471,259 @@ describe('Visual options JSON editors, inline renames, and ConfigDialog validati
   const argItem = '.mcp-args-editor .item-row input'
   const pasteInput = '.paste-row input'
 
+  const cardDelete = '.card-head .icon-btn.danger'
+  const splitButton = '.warn-banner button'
+  const footerSave = '.footer-actions button:last-child'
+  const promptSave = '.prompt-actions button:last-child'
+  const splitBase = { mcp: { a: { command: ['tool sub', 'old'] } } }
+  const splitFirst = { mcp: { a: { command: ['tool', 'sub', 'old'] } } }
+  const splitFinal = { mcp: { a: { command: ['tool', 'sub', 'old', '--arg'] } } }
+
+  async function metaShortcut(): Promise<void> {
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 's', metaKey: true }))
+    await flushPromises()
+  }
+
+  // Synthetic ordering: the immediate case dispatches Save before Vue returns D1 to the children.
+  for (const timing of ['immediate', 'tick'] as const) {
+    it.each(['paste', 'provider', 'split', 'commands'])(
+      `distributes an emitted document before the first draft flush (${timing}) #%#`,
+      async (scenario: string): Promise<void> => {
+        const provider = scenario === 'provider'
+        const commands = scenario === 'commands'
+        const split = scenario === 'split'
+        let doc: JsonObject = { mcp: { a: { command: ['tool'], env: { K: 'v' } } } }
+        let first: JsonObject = { mcp: { a: { command: ['tool'] } } }
+        let final: JsonObject = { mcp: { a: { command: ['new', 'command'] } } }
+        if (provider) {
+          doc = { provider: { p: { name: 'P', models: { m: {} } } } }
+          first = { provider: { p: { name: 'P' } } }
+          final = { provider: { p: { name: 'P', env: ['ENV_ONE'] } } }
+        } else if (commands) {
+          doc = { command: { a: { template: 'x' } } }
+          first = {}
+          final = { instructions: ['docs/A.md'] }
+        } else if (split) {
+          doc = splitBase
+          first = splitFirst
+          final = splitFinal
+        }
+        const host = await mountConfigDialog(doc, provider ? 'providers' : commands ? 'commands' : 'mcp')
+        const { wrapper } = host
+        try {
+          if (!commands) await expandCard(host, provider ? 'p' : 'a')
+          const section = provider
+            ? wrapper.getComponent(ProvidersSection)
+            : commands
+              ? wrapper.getComponent(CommandsSection)
+              : wrapper.getComponent(McpSection)
+          if (commands) await wrapper.get('.string-list .add-row input').setValue('docs/A.md')
+          else if (provider) await wrapper.get(providerEnv).setValue('ENV_ONE')
+          else if (split) await wrapper.get(argDraft).setValue('--arg')
+          else await wrapper.get(pasteInput).setValue('new command')
+          const list = split ? wrapper.getComponent(StringListEditor) : undefined
+          const selector = commands ? cardDelete : provider ? modelDelete : split ? splitButton : removePair
+          const button = wrapper.get(selector).element as HTMLButtonElement
+          expect(button.disabled).toBe(false)
+          button.click()
+          expect(section.emitted('update:doc')).toEqual([[first]])
+          if (timing === 'tick') await nextTick()
+          const saving = provider ? metaShortcut() : shortcut()
+          const count = section.emitted('update:doc')?.length
+          await saving
+          expect(count).toBe(timing === 'tick' ? 2 : 1)
+          expect(section.emitted('update:doc')).toEqual([[first], [final]])
+          if (list) expect(list.emitted('update:modelValue')).toEqual([[['sub', 'old', '--arg']]])
+          await expectSaved(host, final)
+        } finally {
+          wrapper.unmount()
+        }
+      },
+    )
+  }
+
+  it.each(['delete', 'args', 'paste'])(
+    'standalone edits need no distribution before the first flush #%#',
+    async (scenario: string): Promise<void> => {
+      const host = await mountConfigDialog(splitBase, 'mcp')
+      const { wrapper } = host
+      try {
+        await expandCard(host, 'a')
+        const section = wrapper.getComponent(McpSection)
+        const command = ['tool sub']
+        if (scenario === 'delete') {
+          const remove = wrapper.get('.item-row .danger').element as HTMLButtonElement
+          remove.click()
+        } else if (scenario === 'args') {
+          inputEvent(wrapper.get(argDraft).element as HTMLInputElement, '--arg')
+          command.push('old', '--arg')
+        } else {
+          inputEvent(wrapper.get(pasteInput).element as HTMLInputElement, 'new command')
+          command.splice(0, 1, 'new', 'command')
+        }
+        const saving = shortcut()
+        const count = section.emitted('update:doc')?.length
+        await saving
+        expect(count).toBe(1)
+        await expectSaved(host, { mcp: { a: { command } } })
+      } finally {
+        wrapper.unmount()
+      }
+    },
+  )
+
+  it.each(['repeat', 'hello', 'unmount', 'readonly', 'discard', 'cancel'])(
+    'first flush keeps its owner (synthetic race) #%#',
+    async (scenario: string): Promise<void> => {
+      const host = await mountConfigDialog(splitBase, 'mcp')
+      const { wrapper, dialogs } = host
+      let mounted = true
+      try {
+        await expandCard(host, 'a')
+        await wrapper.get(argDraft).setValue('--arg')
+        const cancel = scenario === 'cancel'
+        if (cancel) {
+          dialogs.requestClose()
+          await nextTick()
+        }
+        const section = wrapper.getComponent(McpSection)
+        const split = wrapper.get(splitButton).element as HTMLButtonElement
+        const save = wrapper.get(cancel ? promptSave : footerSave).element as HTMLButtonElement
+        const other = wrapper.get(cancel ? '.prompt-actions button' : '.footer-actions button')
+          .element as HTMLButtonElement
+        expect(save.disabled || other.disabled).toBe(false)
+        split.click()
+        if (cancel) save.click()
+        const saving = cancel ? flushPromises() : shortcut()
+        const count = section.emitted('update:doc')?.length
+        if (scenario === 'repeat') {
+          void metaShortcut()
+          save.click()
+          dialogs.requestClose()
+        } else if (scenario === 'unmount') {
+          wrapper.unmount()
+          mounted = false
+        } else if (scenario === 'hello' || scenario === 'readonly') {
+          const connection = useConnectionStore()
+          connection.hello = { ...connection.hello!, readonly: scenario === 'readonly' }
+        } else {
+          other.click()
+        }
+        await saving
+        expect(count).toBe(1)
+        if (scenario === 'repeat') {
+          expect(section.emitted('update:doc')).toEqual([[splitFirst], [splitFinal]])
+          expect(dialogs.current?.kind).toBe('config')
+          expect(wrapper.find('.prompt-bar').exists()).toBe(false)
+          await expectSaved(host, splitFinal)
+          return
+        }
+        expect(host.saveConfigFile).not.toHaveBeenCalled()
+        expect(host.previewConfigReset).not.toHaveBeenCalled()
+        expect(host.selectConfigFile).not.toHaveBeenCalled()
+        expect(host.getConfigFiles).toHaveBeenCalledTimes(1)
+        if (scenario === 'readonly') expect(dialogs.current).toBeUndefined()
+        if (!mounted || scenario === 'readonly') return
+        expect(dialogs.current?.kind).toBe('config')
+        expect(wrapper.find('.prompt-bar').exists()).toBe(false)
+        if (scenario === 'discard') {
+          await expandCard(host, 'a')
+          expect(wrapper.getComponent(McpSection).props('doc')).toEqual(splitBase)
+          expect((wrapper.get(argDraft).element as HTMLInputElement).value).toBe('')
+        } else {
+          expect(section.emitted('update:doc')).toEqual([[splitFirst]])
+          expect((wrapper.get(argDraft).element as HTMLInputElement).value).toBe('--arg')
+          if (cancel) {
+            await shortcut()
+            await expectSaved(host, splitFinal)
+          }
+        }
+      } finally {
+        if (mounted) wrapper.unmount()
+      }
+    },
+  )
+
+  it.each(['footer', 'json', 'section', 'continue', 'preview', 'changed-pin'])(
+    'other actions flush the same distributed draft #%#',
+    async (scenario: string): Promise<void> => {
+      const preview = scenario === 'preview'
+      const pin = preview ? ['model'] : scenario === 'changed-pin' ? ['mcp', 'a', 'command'] : undefined
+      const extra: JsonObject = preview ? { model: 'm' } : {}
+      const host = await mountConfigDialog({ ...extra, ...splitBase }, 'mcp', pin)
+      const { wrapper, dialogs, saveConfigFile, previewConfigReset } = host
+      try {
+        await expandCard(host, 'a')
+        await wrapper.get(argDraft).setValue('--arg')
+        const close = vi.spyOn(dialogs, 'close')
+        if (scenario === 'continue') {
+          dialogs.requestClose()
+          await nextTick()
+        }
+        const section = wrapper.getComponent(McpSection)
+        const split = wrapper.get(splitButton).element as HTMLButtonElement
+        const nav = wrapper.get('.nav-item.active').element as HTMLButtonElement
+        const mode = '.topbar-right [role="radio"]'
+        let selector = footerSave
+        if (pin) selector = '[role="listitem"] button'
+        else if (scenario === 'continue') selector = promptSave
+        else if (scenario === 'section') selector = '.nav-item'
+        const action = scenario === 'json' ? wrapper.findAll(mode)[1]! : wrapper.get(selector)
+        const button = action.element as HTMLButtonElement
+        expect(button.disabled).toBe(false)
+        split.click()
+        const updates = section.emitted('update:doc')!
+        button.click()
+        const count = updates.length
+        await flushPromises()
+        const final = { ...extra, ...splitFinal }
+        expect(count).toBe(1)
+        expect(updates).toEqual([[{ ...extra, ...splitFirst }], [final]])
+        if (pin) {
+          if (preview) {
+            const target = { kind: 'items', ids: ['pin'], draft_paths: [] }
+            expect(previewConfigReset).toHaveBeenCalledExactlyOnceWith(
+              'ref.json',
+              'r1',
+              expect.any(String),
+              [],
+              target,
+            )
+            expect(JSON.parse(previewConfigReset.mock.calls[0]![2])).toEqual(final)
+          } else expectNoRequest(host)
+          expect(saveConfigFile).not.toHaveBeenCalled()
+          expect(wrapper.getComponent(McpSection).props('doc')).toEqual(final)
+          expect(wrapper.findAll('.footer-actions button')).toHaveLength(2)
+          return
+        }
+        if (scenario === 'continue') {
+          expect(saveConfigFile).toHaveBeenCalledExactlyOnceWith('ref.json', expect.any(String), '/work')
+          expect(JSON.parse(saveConfigFile.mock.calls[0]![1])).toEqual(final)
+          expect(close).toHaveBeenCalledTimes(1)
+          expect(saveConfigFile.mock.invocationCallOrder[0]!).toBeLessThan(close.mock.invocationCallOrder[0]!)
+          expect(dialogs.current).toBeUndefined()
+          return
+        }
+        if (scenario === 'json' || scenario === 'section') {
+          expectNoRequest(host)
+          if (scenario === 'json') {
+            expect(wrapper.find('.json-pane').exists()).toBe(true)
+            await wrapper.get(mode).trigger('click')
+          } else {
+            expect(wrapper.get('.nav-item.active').element).toBe(button)
+            nav.click()
+          }
+          await flushPromises()
+          expect(wrapper.getComponent(McpSection).props('doc')).toEqual(final)
+          await shortcut()
+        }
+        await expectSaved(host, final)
+      } finally {
+        wrapper.unmount()
+      }
+    },
+  )
+
   it.each(['paste', 'clear', 'args-immediate', 'args-tick'])(
     'first command source wins before render #%#',
     async (scenario: string): Promise<void> => {
