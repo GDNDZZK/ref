@@ -507,39 +507,77 @@ struct IdleState {
 }
 
 const SESSION_DELETING: &str = "Session deletion is in progress. Please retry.";
+const SESSION_BUSY: &str = "Session changed or busy. Please retry.";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SidIntent { Close, Delete, Pin, Stash, Restore }
+
+/// A try-reservation, not a lock guard. Share the lease itself if work can
+/// outlive its requester; never drop the last owner under `sessions`.
+pub(crate) struct SidLease {
+    hub: Arc<Hub>,
+    pub(crate) sid: String,
+    pub(crate) kind: SidIntent,
+    owner: Arc<()>,
+    pub(crate) vacant: bool,
+    installed: AtomicBool,
+}
+
+pub(crate) type DeleteLease = SidLease;
+
+pub(crate) struct LoadTicket {
+    sid: String,
+    epoch: Arc<()>,
+}
 
 #[derive(Default)]
 struct SessionIndex {
     live: BTreeMap<String, Arc<Session>>,
-    deleting: HashSet<String>,
+    intents: HashMap<String, (SidIntent, Arc<()>)>,
+    loads: HashMap<String, Weak<()>>,
     epoch: Arc<()>,
 }
 
 impl SessionIndex {
-    fn loadable(&self, id: &str) -> Result<Option<Arc<Session>>, String> {
-        if self.deleting.contains(id) {
-            return Err(SESSION_DELETING.into());
+    fn invalidate(&mut self, sid: &str) {
+        self.loads.remove(sid);
+        self.epoch = Arc::new(());
+    }
+
+    fn owns(&self, lease: &SidLease) -> bool {
+        self.intents.get(&lease.sid).is_some_and(|(kind, owner)| {
+            *kind == lease.kind && Arc::ptr_eq(owner, &lease.owner)
+        })
+    }
+
+    fn loadable(&self, id: &str, owner: Option<&SidLease>) -> Result<Option<Arc<Session>>, String> {
+        if let Some(lease) = owner {
+            if lease.sid != id || !self.owns(lease) {
+                return Err(SESSION_BUSY.into());
+            }
+        } else if let Some((kind, _)) = self.intents.get(id) {
+            return Err(if *kind == SidIntent::Delete { SESSION_DELETING } else { SESSION_BUSY }.into());
         }
         Ok(self.live.get(id).cloned())
     }
 
-    fn insert(&mut self, s: Arc<Session>) {
+    fn insert(&mut self, s: Arc<Session>) -> Result<(), String> {
+        if self.live.contains_key(&s.id) {
+            return Err(SESSION_BUSY.into());
+        }
+        self.invalidate(&s.id);
         self.live.insert(s.id.clone(), s);
-        self.epoch = Arc::new(());
+        Ok(())
     }
 }
 
-/// Blocks reload from before close until the database delete finishes.
-pub(crate) struct DeleteLease {
-    hub: Arc<Hub>,
-    sid: String,
-}
-
-impl Drop for DeleteLease {
+impl Drop for SidLease {
     fn drop(&mut self) {
         let mut index = lock(&self.hub.sessions);
-        index.deleting.remove(&self.sid);
-        index.epoch = Arc::new(());
+        if index.owns(self) {
+            index.intents.remove(&self.sid);
+            index.invalidate(&self.sid);
+        }
     }
 }
 
@@ -797,43 +835,103 @@ impl Hub {
         lock(&self.sessions).epoch.clone()
     }
 
-    pub(crate) fn loadable_session(&self, id: &str) -> Result<Option<Arc<Session>>, String> {
-        lock(&self.sessions).loadable(id)
+    pub(crate) fn load_ticket(&self, sid: &str) -> LoadTicket {
+        let mut index = lock(&self.sessions);
+        index.loads.retain(|_, weak| weak.strong_count() != 0);
+        let epoch = index.loads.get(sid).and_then(Weak::upgrade).unwrap_or_else(|| {
+            let epoch = Arc::new(());
+            index.loads.insert(sid.to_owned(), Arc::downgrade(&epoch));
+            epoch
+        });
+        LoadTicket { sid: sid.to_owned(), epoch }
     }
 
-    /// The caller holds its private candidate's lock. Only the winner notifies after unlock.
-    pub(crate) fn install_loaded(
-        &self,
-        s: Arc<Session>,
-        ticket: &Arc<()>,
+    pub(crate) fn loadable_for(
+        &self, id: &str, owner: Option<&SidLease>,
+    ) -> Result<Option<Arc<Session>>, String> {
+        lock(&self.sessions).loadable(id, owner)
+    }
+
+    pub(crate) fn loadable_session(&self, id: &str) -> Result<Option<Arc<Session>>, String> {
+        self.loadable_for(id, None)
+    }
+
+    /// Caller holds the private candidate lock through initialization. Only
+    /// ordinary contenders may take somebody else's installed winner.
+    pub(crate) fn install_for(
+        &self, s: Arc<Session>, ticket: &LoadTicket, owner: Option<&SidLease>,
     ) -> Result<Arc<Session>, String> {
         let mut index = lock(&self.sessions);
-        if let Some(live) = index.loadable(&s.id)? {
-            return Ok(live);
+        if ticket.sid != s.id {
+            return Err(SESSION_BUSY.into());
         }
-        if !Arc::ptr_eq(ticket, &index.epoch) {
-            return Err("Session list changed during load. Please retry.".into());
+        let live = index.loadable(&s.id, owner)?;
+        if let Some(lease) = owner {
+            if lease.kind != SidIntent::Restore || !lease.vacant || live.is_some()
+                || lease.installed.load(Ordering::Relaxed)
+            {
+                return Err(SESSION_BUSY.into());
+            }
+        } else if let Some(winner) = live {
+            return Ok(winner);
         }
-        index.insert(s.clone());
+        if !index.loads.get(&s.id).and_then(Weak::upgrade)
+            .is_some_and(|epoch| Arc::ptr_eq(&epoch, &ticket.epoch))
+        {
+            return Err(SESSION_BUSY.into());
+        }
+        index.insert(s.clone())?;
+        if let Some(lease) = owner {
+            lease.installed.store(true, Ordering::Relaxed);
+        }
         Ok(s)
     }
 
-    pub(crate) fn begin_delete(self: &Arc<Self>, sid: &str) -> Result<DeleteLease, String> {
+    pub(crate) fn install_loaded(
+        &self, s: Arc<Session>, ticket: &LoadTicket,
+    ) -> Result<Arc<Session>, String> {
+        self.install_for(s, ticket, None)
+    }
+
+    pub(crate) fn begin_sid(self: &Arc<Self>, sid: &str, kind: SidIntent) -> Result<SidLease, String> {
         let mut index = lock(&self.sessions);
-        if !index.deleting.insert(sid.to_owned()) {
-            return Err(SESSION_DELETING.into());
+        let vacant = index.loadable(sid, None)?.is_none();
+        if (kind == SidIntent::Pin && !vacant) || (kind == SidIntent::Close && vacant) {
+            return Err(SESSION_BUSY.into());
         }
-        index.epoch = Arc::new(());
-        Ok(DeleteLease {
-            hub: self.clone(),
-            sid: sid.to_owned(),
+        let owner = Arc::new(());
+        index.intents.insert(sid.into(), (kind, owner.clone()));
+        index.invalidate(sid);
+        Ok(SidLease {
+            hub: self.clone(), sid: sid.into(), kind, owner, vacant, installed: AtomicBool::new(false),
         })
     }
 
-    /// Fresh IDs only. Database loads must use `install_loaded`.
-    pub(crate) fn insert_session(&self, s: Arc<Session>) {
-        lock(&self.sessions).insert(s);
+    pub(crate) fn owns_sid(&self, owner: &SidLease) -> bool {
+        std::ptr::eq(self, &*owner.hub) && lock(&self.sessions).owns(owner)
+    }
+
+    pub(crate) fn stash_busy(&self, sid: &str) -> bool {
+        matches!(lock(&self.sessions).intents.get(sid), Some((SidIntent::Stash | SidIntent::Restore, _)))
+    }
+
+    pub(crate) fn begin_delete(self: &Arc<Self>, sid: &str) -> Result<DeleteLease, String> {
+        self.begin_sid(sid, SidIntent::Delete)
+    }
+
+    pub(crate) fn insert_fresh(&self, s: Arc<Session>) -> Result<(), String> {
+        {
+            let mut index = lock(&self.sessions);
+            index.loadable(&s.id, None)?;
+            index.insert(s)?;
+        }
         self.session_installed();
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_session(&self, s: Arc<Session>) {
+        assert!(self.insert_fresh(s).is_ok());
     }
 
     pub(crate) fn session_installed(&self) {
@@ -846,7 +944,7 @@ impl Hub {
             let mut index = lock(&self.sessions);
             let removed = index.live.remove(id);
             if removed.is_some() {
-                index.epoch = Arc::new(());
+                index.invalidate(id);
             }
             removed
         };
@@ -1209,10 +1307,37 @@ pub(crate) mod tests {
             Session::new(info, vec![], Default::default(), false, false)
         };
         let (x, y) = (candidate("x"), candidate("y"));
-        let tx = hub.load_epoch();
-        let ty = hub.load_epoch();
+        let tx = hub.load_ticket(&x.id);
+        let ty = hub.load_ticket(&y.id);
         assert!(hub.install_loaded(x, &tx).is_ok());
         assert!(hub.install_loaded(y, &ty).is_ok());
+        let (other, _) = crate::ops::tests::fixture(false).await;
+        for kind in [SidIntent::Pin, SidIntent::Delete, SidIntent::Stash, SidIntent::Restore] {
+            let z = candidate("z");
+            let before = hub.load_ticket("z");
+            let lease = hub.begin_sid("z", kind).unwrap_or_else(|_| panic!("reserve"));
+            let during = hub.load_ticket("z");
+            assert!(hub.owns_sid(&lease) && !other.owns_sid(&lease));
+            assert!(hub.loadable_for("x", Some(&lease)).is_err());
+            assert!(other.loadable_for("z", Some(&lease)).is_err());
+            assert!(hub.install_loaded(z.clone(), &during).is_err());
+            assert!(hub.install_for(z.clone(), &before, Some(&lease)).is_err());
+            assert!(hub.install_for(z.clone(), &tx, Some(&lease)).is_err());
+            if kind == SidIntent::Restore {
+                assert!(hub.install_for(z.clone(), &during, Some(&lease)).is_ok());
+                assert!(hub.remove_session("z").is_some());
+                let again = hub.load_ticket("z");
+                assert!(hub.install_for(z.clone(), &again, Some(&lease)).is_err());
+            } else {
+                assert!(hub.install_for(z.clone(), &during, Some(&lease)).is_err());
+            }
+            drop(lease);
+            assert!(hub.install_loaded(z.clone(), &before).is_err());
+            assert!(hub.install_loaded(z, &during).is_err());
+        }
+        drop(hub.load_ticket("expired"));
+        let _next = hub.load_ticket("next");
+        assert!(!lock(&hub.sessions).loads.contains_key("expired"));
     }
 
     #[test]
@@ -1382,28 +1507,31 @@ pub(crate) mod tests {
         let cfg = Arc::new(Config::default());
         let first = Session::new(info.clone(), Vec::new(), cfg.clone(), false, false);
         let late = Session::new(info, Vec::new(), cfg, false, false);
-        let install = |candidate: &Arc<Session>, ticket: &Arc<()>| {
+        let install = |candidate: &Arc<Session>, ticket: &LoadTicket| {
             let _private = candidate.lock();
             hub.install_loaded(candidate.clone(), ticket)
         };
 
-        let original = hub.load_epoch();
+        let initial = hub.load_epoch();
+        let original = hub.load_ticket(id);
         assert!(matches!(hub.loadable_session(id), Ok(None)));
         assert!(install(&first, &original).is_ok_and(|s| Arc::ptr_eq(&s, &first)));
         hub.session_installed();
-        let installed = hub.load_epoch();
-        assert!(!Arc::ptr_eq(&original, &installed));
+        let epoch = hub.load_epoch();
+        let installed = hub.load_ticket(id);
+        assert!(!Arc::ptr_eq(&initial, &epoch));
         assert!(install(&late, &original).is_ok_and(|s| Arc::ptr_eq(&s, &first)));
-        assert!(Arc::ptr_eq(&installed, &hub.load_epoch()));
+        assert!(Arc::ptr_eq(&epoch, &hub.load_epoch()));
         assert!(hub.remove_session(id).is_some_and(|s| Arc::ptr_eq(&s, &first)));
         assert!(install(&late, &installed).is_err());
         assert!(install(&late, &original).is_err());
 
         // A history-only delete has no live removal to invalidate either ticket.
-        let before = hub.load_epoch();
+        let epoch = hub.load_epoch();
+        let before = hub.load_ticket(id);
         let lease = hub.begin_delete(id).unwrap();
-        let during = hub.load_epoch();
-        assert!(!Arc::ptr_eq(&before, &during));
+        let during = hub.load_ticket(id);
+        assert!(!Arc::ptr_eq(&epoch, &hub.load_epoch()));
         assert!(hub.begin_delete(id).is_err());
         assert!(hub.loadable_session(id).is_err());
         assert!(install(&late, &during).is_err());
@@ -1411,9 +1539,10 @@ pub(crate) mod tests {
         assert!(install(&late, &before).is_err());
         assert!(install(&late, &during).is_err());
 
-        let fresh = hub.load_epoch();
+        let epoch = hub.load_epoch();
+        let fresh = hub.load_ticket(id);
         hub.insert_session(first.clone());
-        assert!(!Arc::ptr_eq(&fresh, &hub.load_epoch()));
+        assert!(!Arc::ptr_eq(&epoch, &hub.load_epoch()));
         let lease = hub.begin_delete(id).unwrap();
         assert!(hub.session(id).is_some_and(|s| Arc::ptr_eq(&s, &first)));
         assert!(hub.loadable_session(id).is_err());
@@ -1421,7 +1550,7 @@ pub(crate) mod tests {
         assert!(hub.remove_session(id).is_some());
         assert!(hub.loadable_session(id).is_err());
         drop(lease);
-        assert!(install(&late, &hub.load_epoch()).is_ok_and(|s| Arc::ptr_eq(&s, &late)));
+        assert!(install(&late, &hub.load_ticket(id)).is_ok_and(|s| Arc::ptr_eq(&s, &late)));
         hub.session_installed();
     }
 }

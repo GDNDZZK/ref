@@ -1110,16 +1110,8 @@ async fn close_session(
 ) -> Result<ToolOutput, String> {
     let q = str_arg(input, "session")?;
     let target = resolve(hub, q, Some(&s.id))?;
-    let (name, attached) = {
-        let st = target.lock();
-        (st.info.name.clone(), st.info.attached)
-    };
-    if attached > 0 {
-        return Err(format!(
-            "Cannot close \"{name}\": it is a foreground session (a user is attached)."
-        ));
-    }
-    crate::ops::close_in_edit(hub, &target, edit).await?;
+    let name = target.lock().info.name.clone();
+    crate::ops::close_peer_in_edit(hub, &target, edit).await?;
     Ok(ok_with_meta(
         format!(
             "Closed session \"{name}\" ({}). It remains in history.",

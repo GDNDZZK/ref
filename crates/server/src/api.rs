@@ -541,9 +541,7 @@ pub async fn handle(hub: &Arc<Hub>, conn: &Arc<Conn>, req: Request) -> Reply {
             if let Some(s) = hub.session(&session_id) {
                 let info = {
                     let mut st = s.lock();
-                    if !same_live(hub, &s, &st) {
-                        return Err("Session is no longer available.".into());
-                    }
+                    editable(hub, &s, &st)?;
                     st.info.pinned_at = pinned_at;
                     hub.emit_info(&st);
                     st.info.clone()
@@ -553,10 +551,11 @@ pub async fn handle(hub: &Arc<Hub>, conn: &Arc<Conn>, req: Request) -> Reply {
             } else {
                 #[cfg(test)]
                 crate::hub::tests::pause_at("pin-miss");
+                let pin = hub.begin_sid(&session_id, crate::hub::SidIntent::Pin)?;
                 let store = hub.store.clone();
                 let sid = session_id.clone();
                 let live_ids: Vec<String> = hub.infos().into_iter().map(|i| i.id).collect();
-                let edit = Arc::new(edit);
+                let edit = Arc::new((edit, pin));
                 let worker = edit.clone();
                 let (info, total) = tokio::task::spawn_blocking(move || {
                     let _edit = worker;
@@ -565,7 +564,7 @@ pub async fn handle(hub: &Arc<Hub>, conn: &Arc<Conn>, req: Request) -> Reply {
                     Ok::<_, String>((info, total))
                 })
                 .await
-                .map_err(|e| e.to_string())??;
+                .map_err(|_| "Session pin could not be confirmed.")??;
                 let Some(info) = info else {
                     return Err(format!("Session {session_id} not found").into());
                 };
@@ -620,7 +619,7 @@ pub async fn handle(hub: &Arc<Hub>, conn: &Arc<Conn>, req: Request) -> Reply {
                 .map_err(|_| REFUSED)?
                 .map_err(|_| REFUSED)?;
             if let Some(s) = hub.session(&session_id) {
-                crate::ops::close_in_edit(hub, &s, &edit).await?;
+                crate::ops::close_owned(hub, &s, &edit, &deleting).await?;
             }
             let _guard = hub.stash_lock.lock().await;
             let store = hub.store.clone();
@@ -1174,7 +1173,9 @@ async fn attach(
     let foreground = if readonly { false } else { foreground };
     let (snapshot, goal_changed) = {
         let mut st = s.lock();
-        if !same_live(hub, &s, &st) || conn.kill.is_cancelled() || conn.lock().readonly != readonly {
+        if !same_live(hub, &s, &st) || conn.kill.is_cancelled() || conn.lock().readonly != readonly
+            || !hub.loadable_session(&s.id)?.is_some_and(|now| Arc::ptr_eq(&now, &s))
+        {
             return Err("Session is no longer available.".into());
         }
         let mut goal_changed = false;
@@ -1464,6 +1465,16 @@ async fn projected_unavailable(store: &crate::store::Store, image: &ImageData) -
     let store = store.clone();
     let check = tokio::task::spawn_blocking(move || store.reference_lease());
     !matches!(check.await, Ok(Ok(true)))
+}
+
+pub(crate) fn editable(hub: &Hub, s: &Arc<Session>, st: &SessionState) -> Result<(), ApiError> {
+    if !same_live(hub, s, st) || !hub.loadable_session(&s.id)?.is_some_and(|now| Arc::ptr_eq(&now, s)) {
+        return Err("Session is no longer available.".into());
+    }
+    if st.text_base.conflicted() {
+        return Err(crate::ops::SAVE_CONFLICT.into());
+    }
+    Ok(())
 }
 
 fn same_live(hub: &Hub, s: &Arc<Session>, st: &SessionState) -> bool {
@@ -2951,6 +2962,22 @@ mod tests {
             let pending = paused("pin-miss", async move { handle(&h, &other, req).await });
             assert!(crate::ops::get_or_load(&hub, &s.id).await.is_ok());
             assert!(pending.finish().is_err());
+            let current = hub.session(&s.id).expect("installed");
+            crate::ops::close_session(&hub, &current).await;
+            let db = rusqlite::Connection::open(&hub.store.path).unwrap_or_else(|_| panic!("open"));
+            assert!(db.execute_batch("BEGIN IMMEDIATE").is_ok());
+            {
+                // The first yield is the join of a blocking writer. Drop only its requester.
+                let mut write = std::pin::pin!(handle(&hub, &c, pin(true)));
+                assert!(futures_util::poll!(&mut write).is_pending());
+            }
+            let blocked = hub.loadable_session(&s.id).is_err() && hub.begin_delete(&s.id).is_err();
+            assert!(db.execute_batch("ROLLBACK").is_ok());
+            assert!(blocked);
+            assert!(tokio::time::timeout(crate::ops::SESSION_STOP_WAIT, async {
+                while hub.loadable_session(&s.id).is_err() { tokio::task::yield_now().await; }
+            }).await.is_ok());
+            assert!(hub.store.load(&s.id).is_ok_and(|p| p.info.pinned_at.is_some()));
         }
     }
 

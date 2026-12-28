@@ -1,7 +1,7 @@
 //! Session-level operations shared by the request API and the peer tools:
 //! create / load / close / persist.
 
-use crate::hub::Hub;
+use crate::hub::{Hub, SidIntent, SidLease};
 use crate::session::{Session, SessionState, cancel_unfinished};
 use crate::store::{SaveWait, TextBase};
 use crate::update::SessionEdit;
@@ -201,14 +201,16 @@ pub async fn create_session(
         goal,
     };
     let cfg = Arc::new(cfg);
-    // Start connecting MCP servers in the background.
+    let s = Session::new(info, Vec::new(), cfg.clone(), false, false);
+    {
+        let mut st = s.lock();
+        st.model_explicit = model_explicit;
+        st.force_persist = has_goal;
+    }
+    hub.insert_fresh(s.clone())?;
     hub.mcp.start_servers(&cfg);
-    let s = Session::new(info, Vec::new(), cfg, false, false);
-    s.lock().model_explicit = model_explicit;
-    hub.insert_session(s.clone());
     watch_text_conflict(hub, &s);
     if has_goal {
-        s.lock().force_persist = true;
         persist(hub, &s);
     }
     tracing::info!(session = %s.id, "session created");
@@ -244,18 +246,26 @@ fn watch_text_conflict(hub: &Arc<Hub>, s: &Arc<Session>) {
     });
 }
 
-fn loaded(hub: &Hub, s: Arc<Session>) -> Result<Arc<Session>, String> {
-    if s.lock().closed || !registered(hub, &s) {
+fn loaded(hub: &Hub, s: Arc<Session>, owner: Option<&SidLease>) -> Result<Arc<Session>, String> {
+    let st = s.lock();
+    if st.closed || !hub.loadable_for(&s.id, owner)?.is_some_and(|now| Arc::ptr_eq(&now, &s)) {
         return Err(SESSION_GONE.into());
     }
+    drop(st);
     Ok(s)
 }
 
 /// Live session by id, loading it from disk if necessary.
 pub async fn get_or_load(hub: &Arc<Hub>, id: &str) -> Result<Arc<Session>, String> {
-    let ticket = hub.load_epoch();
-    if let Some(s) = hub.loadable_session(id)? {
-        return loaded(hub, s);
+    get_or_load_in(hub, id, None).await
+}
+
+async fn get_or_load_in(
+    hub: &Arc<Hub>, id: &str, owner: Option<&SidLease>,
+) -> Result<Arc<Session>, String> {
+    let ticket = hub.load_ticket(id);
+    if let Some(s) = hub.loadable_for(id, owner)? {
+        return loaded(hub, s, owner);
     }
     let store = hub.store.clone();
     let id2 = id.to_string();
@@ -265,12 +275,12 @@ pub async fn get_or_load(hub: &Arc<Hub>, id: &str) -> Result<Arc<Session>, Strin
         .map_err(|_| "Session not found or history unavailable.")?;
     #[cfg(test)]
     crate::hub::tests::pause_at("read-history");
-    if let Some(s) = hub.loadable_session(id)? {
-        return loaded(hub, s);
+    if let Some(s) = hub.loadable_for(id, owner)? {
+        return loaded(hub, s, owner);
     }
     let cfg = load_config(hub, &p.info.cwd).await?;
-    if let Some(s) = hub.loadable_session(id)? {
-        return loaded(hub, s);
+    if let Some(s) = hub.loadable_for(id, owner)? {
+        return loaded(hub, s, owner);
     }
     let had_closed_at = p.info.closed_at.is_some();
     p.info.live = true;
@@ -296,10 +306,14 @@ pub async fn get_or_load(hub: &Arc<Hub>, id: &str) -> Result<Arc<Session>, Strin
             });
         let first = st.writable_from().ok_or(SESSION_GONE)?;
         cancel_unfinished(&mut st.messages[first..], crate::engine::CANCELLED_OUTPUT, None);
+        // Restore must instead commit its private candidate before installation.
+        if owner.is_some() {
+            return Err(SESSION_GONE.into());
+        }
         let winner = hub.install_loaded(s.clone(), &ticket)?;
         if !Arc::ptr_eq(&winner, &s) {
             drop(st);
-            return loaded(hub, winner);
+            return loaded(hub, winner, owner);
         }
         let (info, explicit) = apply_reloaded_config(hub, &mut st, cfg);
         (info, explicit, st.cfg.clone())
@@ -310,7 +324,7 @@ pub async fn get_or_load(hub: &Arc<Hub>, id: &str) -> Result<Arc<Session>, Strin
     if info_changed || explicit_changed || had_closed_at {
         persist(hub, &s);
     }
-    loaded(hub, s)
+    loaded(hub, s, owner)
 }
 
 /// Queue an (incremental) save of the session; sessions that never had a message are skipped.
@@ -379,12 +393,24 @@ impl Drop for CloseDraft {
     }
 }
 
-fn can_close(hub: &Hub, s: &Session, st: &SessionState) -> Result<(), String> {
-    if st.closed || !registered(hub, s) || hub.shutdown.is_cancelled() {
+fn can_close(
+    hub: &Hub, s: &Session, st: &SessionState, owner: &SidLease, peer: bool,
+) -> Result<(), String> {
+    if owner.sid != s.id || !matches!(owner.kind, SidIntent::Close | SidIntent::Delete)
+        || !hub.owns_sid(owner) || st.closed || !registered(hub, s) || hub.shutdown.is_cancelled()
+    {
         return Err(SESSION_GONE.into());
     }
     if st.text_base.conflicted() {
         return Err(SAVE_CONFLICT.into());
+    }
+    if st.handoff_queue.is_some() || hub.update.deferred_update_tool_for(&s.id).is_some() {
+        return Err("Session update is in progress. Please retry.".into());
+    }
+    if peer && st.info.attached > 0 {
+        return Err(format!(
+            "Cannot close \"{}\": it is a foreground session (a user is attached).", st.info.name
+        ));
     }
     Ok(())
 }
@@ -392,11 +418,34 @@ fn can_close(hub: &Hub, s: &Session, st: &SessionState) -> Result<(), String> {
 pub(crate) async fn close_in_edit(
     hub: &Arc<Hub>,
     s: &Arc<Session>,
-    _edit: &SessionEdit,
+    edit: &SessionEdit,
+) -> Result<(), String> {
+    let owner = hub.begin_sid(&s.id, SidIntent::Close)?;
+    close_inner(hub, s, edit, &owner, false).await
+}
+
+pub(crate) async fn close_peer_in_edit(
+    hub: &Arc<Hub>, s: &Arc<Session>, edit: &SessionEdit,
+) -> Result<(), String> {
+    let owner = hub.begin_sid(&s.id, SidIntent::Close)?;
+    close_inner(hub, s, edit, &owner, true).await
+}
+
+pub(crate) async fn close_owned(
+    hub: &Arc<Hub>, s: &Arc<Session>, edit: &SessionEdit, owner: &SidLease,
+) -> Result<(), String> {
+    if owner.kind != SidIntent::Delete {
+        return Err(SESSION_GONE.into());
+    }
+    close_inner(hub, s, edit, owner, false).await
+}
+
+async fn close_inner(
+    hub: &Arc<Hub>, s: &Arc<Session>, _edit: &SessionEdit, owner: &SidLease, peer: bool,
 ) -> Result<(), String> {
     {
         let mut st = s.lock();
-        can_close(hub, s, &st)?;
+        can_close(hub, s, &st, owner, peer)?;
         crate::engine::abort_locked(hub, s, &mut st, true);
     }
     if !crate::engine::wait_idle(s, SESSION_STOP_WAIT).await {
@@ -405,7 +454,7 @@ pub(crate) async fn close_in_edit(
     let deadline = tokio::time::Instant::now() + SESSION_STOP_WAIT;
     let (closed_info, mut draft, queued) = {
         let mut st = s.lock();
-        can_close(hub, s, &st)?;
+        can_close(hub, s, &st, owner, peer)?;
         if st.run.is_some() {
             return Err("Session restarted. Please retry close.".into());
         }
@@ -437,20 +486,45 @@ pub(crate) async fn close_in_edit(
         return Err(SAVE_CONFLICT.into());
     }
     {
-        let st = s.lock();
+        let mut st = s.lock();
         if !st.closed || st.run.is_some() || !registered(hub, s) || !Arc::ptr_eq(&draft.base, &st.text_base) {
             return Err(SESSION_GONE.into());
         }
         if draft.base.conflicted() || tokio::time::Instant::now() >= deadline {
             return Err(SAVE_CONFLICT.into());
         }
+        finish_close_owned(hub, s, &mut st, owner, closed_info.closed_at.ok_or(SESSION_GONE)?)?;
         draft.armed = false;
-        hub.emit(&s.id, SessionEvent::Closed);
-        hub.remove_session(&s.id);
     }
+    announce_closed(hub, closed_info).await;
+    tracing::info!(session = %s.id, "session closed");
+    Ok(())
+}
+
+/// Only after the final save (or sealed stash transfer) has been confirmed.
+pub(crate) fn finish_close_owned(
+    hub: &Arc<Hub>, s: &Arc<Session>, st: &mut SessionState, owner: &SidLease, at: i64,
+) -> Result<(), String> {
+    let prepared = match owner.kind {
+        SidIntent::Close | SidIntent::Delete => st.closed && st.info.closed_at == Some(at),
+        SidIntent::Stash => !st.closed,
+        _ => false,
+    };
+    if !prepared || st.run.is_some() || owner.sid != s.id || !hub.owns_sid(owner) || !registered(hub, s) {
+        return Err(SESSION_GONE.into());
+    }
+    st.closed = true;
+    st.info.closed_at = Some(at);
+    hub.emit(&s.id, SessionEvent::Closed);
+    hub.remove_session(&s.id);
+    Ok(())
+}
+
+/// The caller retains the same sid reservation through the last enqueue.
+pub(crate) async fn announce_closed(hub: &Arc<Hub>, closed_info: SessionInfo) {
     let live_ids: Vec<String> = hub.infos().into_iter().map(|i| i.id).collect();
     let store = hub.store.clone();
-    let sid = s.id.clone();
+    let sid = closed_info.id.clone();
     if let Ok((saved, total)) = tokio::task::spawn_blocking(move || {
         let saved = store.exists(&sid);
         let total = store.total_history_sessions(&live_ids);
@@ -468,8 +542,6 @@ pub(crate) async fn close_in_edit(
             total,
         );
     }
-    tracing::info!(session = %s.id, "session closed");
-    Ok(())
 }
 
 /// Graceful shutdown: abort every run, persist all sessions, close MCP clients.
@@ -851,11 +923,11 @@ pub(crate) mod tests {
         check();
         assert!(locked);
         close_session(&hub, &s).await;
-        let stale = hub.load_epoch();
+        let stale = hub.load_ticket(&s.id);
         let deleting = hub.begin_delete(&s.id).unwrap_or_else(|_| panic!("delete"));
         assert!(get_or_load(&hub, &s.id).await.is_err());
         assert!(hub.install_loaded(s.clone(), &stale).is_err());
-        let during = hub.load_epoch();
+        let during = hub.load_ticket(&s.id);
         drop(deleting);
         assert!(hub.install_loaded(s.clone(), &during).is_err());
         let reopened = get_or_load(&hub, &s.id).await.unwrap_or_else(|_| panic!("load"));
