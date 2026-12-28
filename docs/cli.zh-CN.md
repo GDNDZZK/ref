@@ -84,7 +84,9 @@ ref-web [DIR] [options]
 | `--mock` | 使用私有的假后端（用于开发），不能与 `--server` 同时使用。 |
 | `-V`, `--version`, `-h`, `--help` | 版本和帮助。 |
 
-不带 `--server` 时，`ref-web` 会在浏览器连接时按需解析后端：如果浏览器通过加密控制通道指定了已保存的显式后端（`ref.backend.v1`），`ref-web` 会直接连接该地址，不会启动本地 `ref-server`；否则以与 `ref` 相同的方式查找或启动本地后端。未传 `--server` 的观察者登录仅自动发现已在运行的本地 `ref-server` 的 `observer_token`，不会拉起新的 `ref-server` 或为其保活，也无法通过 `ref.backend.v1` 覆盖后端。不带 `--key` 时，浏览器的全权限密钥是保存在 `<state 目录>/web/login-token` 中的登录 token；不带 `--observer-key` 时，只读密钥是保存在 `<state 目录>/web/observer-token` 中的观察者 token（使用 `--server` 且未传 `--observer-token` 时除外）。
+对于全权限用户，`--server` 设置的是默认后端，并非访问限制。Web 登录成功后，浏览器可通过加密通道让 `ref-web` 连接已保存的后端（`ref.backend.v1`）或[临时指定的 `?server=` 目标](web.zh-CN.md#连接)。未覆盖默认值且未传 `--server` 时，普通自动模式会查找或启动本地后端。Web 观察者不能覆盖默认值，自动模式下只使用正在运行的后端，不启动也不保活。
+
+未传 `--key` 时，浏览器登录密钥保存在 `<state 目录>/web/login-token`；未传 `--observer-key` 时，只读密钥保存在 `<state 目录>/web/observer-token`（传入 `--server` 但未传 `--observer-token` 时除外）。不要把它们当作后端令牌。**即使 WebSocket 已加密，普通 HTTP 上的聊天图片 GET 和取图凭据仍是明文。** 在不可信网络上请使用经过验证的 HTTPS，并单独保护到后端的链路。
 
 ## `ref-server`
 
@@ -138,7 +140,7 @@ ref --server ws://127.0.0.1:7777 --token <token>
 
 | 路径 | 内容 |
 |---|---|
-| `~/.config/ref/`, `~/.config/opencode/` | 配置目录，含 `ref.json`、`profiles.json`、`subscriptions-state.json` 及兼容保留的旧版 `ref.json.<n>.bak` 方案（Unix 下目录权限 700、文件权限 600；`ref-server` 启动时会自动清理残留的 `*.tmp.json` 文件）。参见[配置](configuration.zh-CN.md#配置文件的读取位置)。 |
+| `~/.config/ref/`, `~/.config/opencode/` | 全局配置和旧版 `ref.json.<n>.bak` 方案。`profiles.json`、`subscriptions-state.json`、受管方案和恢复文件可能包含凭据和完整配置，请妥善保密。参见[订阅与迁移](configuration.zh-CN.md#远程订阅)。 |
 | `~/.local/share/ref/sessions/` | 保存的会话。 |
 | `~/.local/share/ref/ref.db` | SQLite 会话数据库；图片附件随消息持久化在 `ref.db` 中（无单独图片目录）。 |
 | `~/.local/state/ref/instances/<pid>.json` | 每个运行中的后端一个文件：端口、令牌、`observer_token` 和设置。只有你自己可读（权限 600）。 |

@@ -84,7 +84,9 @@ ref-web [DIR] [options]
 | `--mock` | Use a private fake backend (for development). Cannot be combined with `--server`. |
 | `-V`, `--version`, `-h`, `--help` | Version and help. |
 
-Without `--server`, `ref-web` resolves the backend lazily when a browser connects: if the browser sends an explicit saved backend (`ref.backend.v1`) over the sealed control channel, `ref-web` connects directly to it without starting a local `ref-server`; otherwise it finds or starts one the same way `ref` does. Observer logins without `--server` discover an already-running local `ref-server`'s `observer_token` without starting a new `ref-server` or keeping it alive, and cannot override the backend via `ref.backend.v1`. Without `--key`, the full-access key for browsers is the login token kept in `<state dir>/web/login-token`; without `--observer-key`, the read-only key is the observer token kept in `<state dir>/web/observer-token` (except with `--server` and no `--observer-token`).
+For full access, `--server` sets the default, not a restriction. After Web sign-in, the browser can ask `ref-web` over the sealed channel to connect to a saved backend (`ref.backend.v1`) or a [temporary `?server=` target](web.md#connection). Without an override or `--server`, normal auto mode finds or starts a local backend. Web observers cannot override the default; in auto mode they use an already-running backend without starting it or keeping it alive.
+
+Without `--key`, the browser login key is in `<state dir>/web/login-token`; without `--observer-key`, the read-only key is in `<state dir>/web/observer-token` (except with `--server` and no `--observer-token`). Do not use these as backend tokens. **Plain HTTP exposes chat image GETs and image credentials despite WebSocket encryption.** Use verified HTTPS on untrusted networks and protect the separate backend hop too.
 
 ## `ref-server`
 
@@ -138,7 +140,7 @@ ref --server ws://127.0.0.1:7777 --token <token>
 
 | Path | Contents |
 |---|---|
-| `~/.config/ref/`, `~/.config/opencode/` | Configuration, including `ref.json`, `profiles.json`, `subscriptions-state.json`, and legacy `ref.json.<n>.bak` profiles (mode 700 / 600 on Unix; leftover `*.tmp.json` files are cleaned up on `ref-server` start). See [Configuration](configuration.md#where-configuration-is-read-from). |
+| `~/.config/ref/`, `~/.config/opencode/` | Global configuration and legacy `ref.json.<n>.bak` profiles. Keep `profiles.json`, `subscriptions-state.json`, managed profiles and recovery files private: they may contain credentials and full configurations. See [subscriptions and migration](configuration.md#remote-subscriptions). |
 | `~/.local/share/ref/sessions/` | Saved sessions. |
 | `~/.local/share/ref/ref.db` | SQLite session database; image attachments are persisted alongside messages in `ref.db` (no separate image directory). |
 | `~/.local/state/ref/instances/<pid>.json` | One file per running backend: port, token, `observer_token`, and settings. Readable only by you (mode 600). |

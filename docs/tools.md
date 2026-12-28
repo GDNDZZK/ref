@@ -93,7 +93,7 @@ See [Context compaction](configuration.md#context-compaction).
 
 Enabled only for the built-in `ref` agent by default (see [Permissions](configuration.md#permissions)):
 
-- `reload_config`: reloads `ref.json` and project configuration across all live sessions, reconciles MCP servers, and returns a summary of the effective config and any warnings.
+- `reload_config`: reads saved configuration from disk across live sessions, reconciles MCP servers and returns a summary and warnings. It does not apply editor drafts or fetch [subscriptions](configuration.md#remote-subscriptions). The user command `/reload` first tries to refresh the active subscription.
 - `mcp_status`: returns each configured MCP server's status (`connected`, `connecting`, `failed`, or `disabled`), any connection error, and its exposed tool names.
 
 ## question

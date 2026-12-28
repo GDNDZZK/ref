@@ -93,7 +93,7 @@
 
 默认仅对内置的 `ref` 智能体启用（参见[权限](configuration.zh-CN.md#权限)）：
 
-- `reload_config`：为所有运行中的会话重新加载 `ref.json` 与项目配置，同步对账 MCP 服务器，并返回当前生效配置摘要与警告列表。
+- `reload_config`：从磁盘为运行中的会话重新加载已保存的配置，同步 MCP 服务器并返回摘要和警告。不会应用编辑器草稿或拉取[订阅](configuration.zh-CN.md#远程订阅)。用户执行的 `/reload` 则会先尝试刷新活跃订阅。
 - `mcp_status`：返回所有已配置 MCP 服务器的状态（`connected`、`connecting`、`failed` 或 `disabled`）、错误信息以及暴露给模型的工具名称列表。
 
 ## question

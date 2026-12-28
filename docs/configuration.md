@@ -57,7 +57,7 @@ All files that exist are loaded and merged. Later files win.
    - `~/.config/opencode/` (or `$OPENCODE_CONFIG_DIR` when set)
    - `~/.config/ref/`
 
-   In each one: `opencode.json`, `opencode.jsonc`, `config.json`, `ref.json`, `ref.jsonc`. `$XDG_CONFIG_HOME` replaces `~/.config` when set.
+   In each directory, load `opencode.json`, `opencode.jsonc`, `config.json`, then the `active` file from `profiles.json` or, if unset, both `ref.json` and `ref.jsonc` in that order. `$XDG_CONFIG_HOME` replaces `~/.config` when set.
 2. **Explicit files**: `$OPENCODE_CONFIG`, then `$REF_CONFIG`. A path that does not exist produces a warning.
 3. **Project directories**, from the git root (the nearest ancestor containing `.git`) down to the working directory. Outside a git repository, only the working directory is used. In each directory:
    `opencode.json`, `opencode.jsonc`, `.opencode/opencode.json`, `.opencode/opencode.jsonc`, `ref.json`, `ref.jsonc`, `.ref/ref.json`, `.ref/ref.jsonc`.
@@ -66,17 +66,24 @@ Markdown agents and commands are loaded from the same global directories and fro
 
 **How files are merged:** objects are merged key by key, recursively. Any other value (string, number, array) replaces the earlier one. Three things are collected from every file instead of replaced: permission rules (appended in order), `instructions`, and skill paths.
 
-Configuration is read again for every new session, on `/cd`, and on `/reload` (`/reload-config`, or the *Reload* button in the graphical editor / *Settings*). A reload updates live sessions in place (falling back if an agent, model, or variant was removed, refreshing context limits, and rebuilding system prompts on the next step without interrupting a running turn), reconciles MCP servers (retrying failed servers and closing removed, disabled, or changed ones), and broadcasts the update to all connected clients.
+Configuration is read again for every new session, on `/cd`, and on `/reload` (`/reload-config`, or *Reload* for the active profile). A successful reload updates live sessions in place (falling back if an agent, model, or variant was removed, refreshing context limits, and rebuilding system prompts on the next step without interrupting a running turn), reconciles MCP servers (retrying failed servers and closing removed, disabled, or changed ones), and broadcasts the update to connected clients.
 
-Problems such as invalid JSON, unknown permission actions, or a missing `template` do not stop ref. The file or entry is skipped, a warning is written to the backend log (`~/.local/state/ref/logs/`, see [CLI](cli.md#files-and-directories)), and configuration warnings are surfaced to the clients.
+Ordinary configuration errors such as invalid JSON, unknown permission actions or a missing `template` can cause a file or entry to be skipped with a warning in the client and [backend log](cli.md#files-and-directories). A missing or inconsistent [subscription](#remote-subscriptions) baseline can block editing or loading instead.
 
 ## Graphical editor and profiles
 
-`ref-gui` and `ref-web` include a graphical editor for the global `~/.config/ref/ref.json` file. Open it with `/config` (`/configuration`), Command Palette → *Configuration*, the configuration button in the sidebar footer, or *Settings* → *Edit ref.json…*. Press `ctrl+s` (`cmd+s` on macOS) to save; unsaved changes prompt for confirmation before closing or switching profiles. Saving, creating, switching/activating, or deleting profiles only persists files on disk without interrupting running sessions—click *Reload* (or run `/reload` / `/reload-config`) when ready to apply changes to live sessions and MCP servers.
+Open the global profile editor in `ref-gui` or `ref-web` with `/config` (`/configuration`), Command Palette → *Configuration*, the sidebar footer button, or *Settings* → *Edit ref.json…*. Selecting a profile to view or edit does not activate it. Use *Set active* to change the selection in `profiles.json`. Press `ctrl+s` (`cmd+s` on macOS) to save. Closing or switching profiles with unsaved changes prompts for confirmation.
 
 - **Visual and JSON modes.** *Visual* mode groups every configuration key into six sections (*General*, *Providers & Models*, *Agents*, *Permissions & Delays*, *MCP Servers*, *Commands & Skills*), with provider presets, model and variant editors, built-in agent overrides, ordered permission rule tables, and tool-delay tables; *JSON* mode edits the raw JSONC text directly. Edits patch the unexpanded JSON object in place: untouched keys, `extraBody`, and `{env:VAR}` / `{file:...}` placeholders remain intact. Secret fields mask literal API keys (`•••`) with a show/hide toggle while keeping `{env:VAR}` and `{file:...}` placeholders visible alongside live `{VAR} set` / `{VAR} unset` badges (expanded secret values are never sent to the UI).
-- **Profiles (`profiles.json`) and crash-safe writes.** The switcher manages profiles declared in `~/.config/ref/profiles.json` alongside legacy `ref.json` / `ref.json.<n>.bak` files (created with mode `0700` for the directory and `0600` for files on Unix). Relative paths resolve against `~/.config/ref/` (or `$XDG_CONFIG_HOME/ref/`); `~` and `~/` resolve against your home directory. External paths outside the config directory are never copied or deleted—removing an external profile only removes its entry from `profiles.json`. Set top-level `"$name"` inside a profile to give it a readable label. Each write uses a sibling `.tmp.json` + `fsync` + atomic rename so no crash point corrupts a profile; leftover `*.tmp.json` regular files are cleaned up when `ref-server` starts.
-- **Remote config subscriptions.** Any profile can subscribe to an `http://` or `https://` JSON/JSONC URL (2 MiB limit) directly in the editor (*+ New* → *From URL* or *Subscribe*) or by editing `profiles.json`. Dynamic sync metadata (`last_checked_at`, `last_updated_at`, `last_error`) is stored separately in `~/.config/ref/subscriptions-state.json` (`0600`, atomic writes) so `profiles.json` stays clean for manual editing and version control. Hand-edited `profiles.json` supports JSONC comments and trailing commas, while modifying profiles or subscriptions through the UI rewrites it as standard JSON (comments are not preserved). If a subscription URL embeds a query token or secret, do not commit `profiles.json` to a public repository:
+- **JSON preview.** A single-line file may be indented for display only. Copying the preview or choosing *Edit original* does not reformat the file.
+- **Profiles.** The switcher uses `~/.config/ref/profiles.json` and recognizes legacy `ref.json.<n>.bak` files. Relative paths start at `~/.config/ref/` (or `$XDG_CONFIG_HOME/ref/`); `~/` starts at your home directory. Removing an external profile removes the reference, not the file. Editing it writes to the actual file. Set `"$name"` at the top level of a profile to give it a readable label.
+- **Overrides.** The editor can warn about later files overriding the active profile. You are editing one unexpanded file, not the merged configuration of a session. Resetting a key does not remove values from other layers.
+
+### Remote subscriptions
+
+Use *+ New* → *From URL* to keep your existing file, or *Subscribe* to bind an existing profile. **Binding a new URL replaces the target file on success.** Back it up first. Only subscribe to sources you trust with settings such as provider endpoints, permissions and MCP commands. Use HTTPS: HTTP also works, but exposes the URL and configuration to interception and tampering. The backend accepts a UTF-8 JSON/JSONC object up to 2 MiB and does not follow cross-origin redirects.
+
+The manifest below shows a subscription alongside an unrelated active profile. The editor rewrites the manifest as standard JSON without comments. Adding a row by hand does not establish the required subscription baseline.
 
 ```jsonc
 // ~/.config/ref/profiles.json (hand-edited JSONC; UI writes standard JSON)
@@ -100,10 +107,31 @@ Problems such as invalid JSON, unknown permission actions, or a missing `templat
 }
 ```
 
-  - **Silent background auto-update.** Subscriptions with `"auto_update": true` check for updates silently in the background every `interval_minutes` (default `60`, minimum `5`) and optionally on server startup (`update_on_startup`), writing valid payloads atomically without interrupting running sessions. Any fetch error is recorded in `subscriptions-state.json` and shown in the editor's subscription status bar.
-  - **Manual refresh via *Reload*.** On an inactive subscribed profile, clicking *Reload* triggers an immediate HTTP `GET` to refresh that file for preview without touching the active runtime config. On the active profile, *Reload* reloads the runtime configuration across live sessions and MCP servers. On an inactive local profile, *Reload* re-reads it from disk.
-  - **Automatic detach on local edit/save.** Editing a subscribed profile displays a warning banner; saving local changes automatically removes its entry from `subscriptions` in `profiles.json` and converts it into a local profile so later refreshes never overwrite your edits. You can also click *Unlink* to detach while keeping the local file.
-- **Override notices.** Because later files win when configuration is merged, the editor shows a banner whenever `ref.jsonc` in the same directory, `$REF_CONFIG` / `$OPENCODE_CONFIG`, or project-level config files in the current workspace override keys in the active profile.
+**Save keeps the subscription.** The file on disk combines the last accepted download with your saved structural changes. Unmodified fields follow the source. Additions and replacements stay local; deleting a source field keeps it absent from this file even if the source brings it back. A deletion is not a JSON `null`. Arrays and ordered rule blocks such as `permission` and `delay` are edited as units. Local comments and formatting are not saved as subscription changes.
+
+**Reset changes the draft only.** It uses the latest candidate already held by the backend, or the accepted download if there is no candidate. Preview does not fetch, write files or reload sessions.
+
+1. Reset a modified item to follow the source again, keeping unrelated edits. If the source omits a key, reset removes it so inheritance or defaults can apply; it does not write the displayed default. Reset the whole field when requested. *Reset all* asks before replacing the entire draft, including unsaved edits.
+2. Review the draft. You can undo or redo a reset, make another edit, or discard the draft. **Save even if the text looks unchanged.** For example, if you changed `retry.max_delay` from `60` to `90` and the source later also says `90`, your override still pins `90` until you reset and save.
+3. Save checks the file revision and recomputes the changes from the final draft. Editing a reset field again before saving can create a new override. To stop following the source altogether, use *Unlink*: this keeps the current file, not a pending download.
+
+**Refresh and reload are different.** Saving, activating a profile and background updates do not reload all live sessions. New sessions or later prompts may already use saved changes.
+
+- `auto_update` schedules background checks, even for inactive profiles. `update_on_startup` controls startup checks independently; a check within the last minute suppresses another startup check.
+- *Reload* on an inactive subscription fetches that file without reloading live sessions; on an inactive local profile it rereads disk. `/reload` or *Reload* on the active profile tries to refresh the active subscription first, then reloads sessions and MCP servers. A fetch failure leaves the previous file in place and produces a warning. The `reload_config` tool reads disk without fetching.
+
+**If an update or save fails:**
+
+- A conflicting download can be held as a candidate without replacing the working file. Use *Reset conflicting items* together or *Reset all*, review and save. A change requiring trust review cannot be approved by resetting. Verify the destination and execution settings independently. To change URLs with saved edits or a pending candidate, create a separate subscription or back up and explicitly unlink first.
+- If the revision is stale or a save was not confirmed, copy your draft somewhere private and reopen the profile to check what was committed before retrying. Reapply edits and resets as needed; copying text alone does not preserve pending resets.
+
+**Upgrade and recovery.** Stop old backends and back up the config directory and external profiles together. Upgrade `ref-server`, `ref`, `ref-gui` and `ref-web` together to protocol 8 and refresh open Web pages. Protocol 7 clients cannot edit through the new server; cross-version control is limited to `--status` and `--stop`. Do not share the same files with an old backend: it can detach a subscription on save.
+
+`subscriptions-state.json` contains more than check times and errors: it can hold the downloaded configuration, local changes and pending candidates. Keep the manifest, files, state, transaction journal and backups private; they can contain tokens or secrets. Do not publish them, edit managed files outside the editor, or remove lock or recovery files.
+
+An eligible rc.11 entry migrates with no local overrides when the valid file matches its recorded SHA-256. The first refresh after migration fetches without the old cache validators. Previously unlinked files stay local. Do not downgrade with migrated subscriptions still bound; preserve a pre-upgrade backup.
+
+Missing evidence, external edits (even formatting), unsafe permissions or damaged state can prevent migration or further edits. Check access and restore a consistent backup, or preserve your file and create a separate trusted subscription. Do not invent a baseline or delete the state to force a refresh.
 
 ## Syntax
 
