@@ -110,6 +110,12 @@ function canStartPaste(name: string, canRename: () => boolean): boolean {
   return hasPaste(name) || (canRename() && !commandDrafts.has(name) && !executableError(name))
 }
 
+function updatePaste(name: string, canRename: () => boolean, event: Event): void {
+  const input = event.target as HTMLInputElement
+  if (canStartPaste(name, canRename)) pasteLines[name] = input.value
+  else input.value = ''
+}
+
 const hasPendingPaste = computed(() =>
   serverNames.value.some((name) => kindOf(name) === 'local' && hasPaste(name)),
 )
@@ -499,7 +505,7 @@ function writeHeaders(name: string, map: Record<string, string>): void {
                 class="text-input mono"
                 spellcheck="false"
                 :placeholder="t('config.editor.mcp.pasteCommandPlaceholder')"
-                @input="pasteLines[name] = ($event.target as HTMLInputElement).value"
+                @input="updatePaste(name, canRename, $event)"
                 @keydown.enter.prevent="!$event.isComposing && applyPastedCommand(name)"
               />
               <DialogButton
@@ -553,8 +559,7 @@ function writeHeaders(name: string, map: Record<string, string>): void {
           >
             <StringListEditor
               class="mcp-args-editor"
-              :inert="hasPaste(name)"
-              :aria-disabled="hasPaste(name)"
+              :disabled="hasPaste(name)"
               monospace
               :model-value="readCommandParts(name).args"
               :placeholder="t('config.editor.mcp.argsPlaceholder')"
