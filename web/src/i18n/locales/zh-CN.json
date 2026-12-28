@@ -143,6 +143,7 @@
   "connection": {
     "connecting": "正在连接…",
     "reconnecting": "连接已断开，正在重连…",
+    "unrecognizedFrame": "已忽略无法识别的服务端消息。",
     "bridgeBusy": "此 ref-web 实例的连接已满。请关闭不用的标签页，稍后将自动重试。",
     "bridgeLimit": "上游消息或元数据超限，已停止自动重连。请联系管理员或切换后端。",
     "closed": "已断开：{reason}",

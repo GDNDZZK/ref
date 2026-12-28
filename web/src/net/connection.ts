@@ -43,6 +43,19 @@ export class RefError extends Error {
 // A matched negative response, unlike a lost connection or a malformed reply.
 export class RefResponseError extends RefError {}
 
+const FRAME_ERRORS = {
+  json: 'invalid JSON from the server',
+  shape: 'server frame is not an object',
+  kind: 'unknown frame kind',
+  unmatched: 'response for unknown request',
+}
+
+export class RefFrameError extends RefError {
+  constructor(reason: keyof typeof FRAME_ERRORS) {
+    super(FRAME_ERRORS[reason])
+  }
+}
+
 export interface ConnectionOptions {
   connect: TransportFactory
   client: string // shown to other clients, e.g. "ref-web"
@@ -54,8 +67,6 @@ export interface ConnectionOptions {
   // A rejection is reported as a connection error and the retrying goes on.
   giveUp?: () => Promise<boolean>
 }
-
-const MAX_QUOTED_FRAME = 80 // characters of a bad frame that go into the error
 
 const DEFAULT_RETRY_DELAYS_MS = [500, 1000, 2000, 4000, 8000]
 const BRIDGE_BUSY_MIN_DELAY_MS = 5000
@@ -232,14 +243,12 @@ export class RefConnection {
     let parsed: unknown
     try {
       parsed = JSON.parse(text)
-    } catch (error) {
-      this.reportError(new RefError(`invalid JSON from the server: ${String(error)}`))
+    } catch {
+      this.reportError(new RefFrameError('json'))
       return
     }
-    if (typeof parsed !== 'object' || parsed === null) {
-      this.reportError(
-        new RefError(`a frame from the server is not an object: ${text.slice(0, MAX_QUOTED_FRAME)}`),
-      )
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+      this.reportError(new RefFrameError('shape'))
       return
     }
     const frame = parsed as ServerFrame
@@ -262,14 +271,14 @@ export class RefConnection {
         for (const listener of [...this.frameListeners]) this.callListener(() => listener(frame))
         return
       default:
-        this.reportError(new RefError(`unknown frame kind "${String((frame as { kind: unknown }).kind)}"`))
+        this.reportError(new RefFrameError('kind'))
     }
   }
 
   private settle(frame: Extract<ServerFrame, { kind: 'response' }>): void {
     const pending = this.pending.get(frame.id)
     if (!pending) {
-      this.reportError(new RefError(`response for unknown request ${frame.id}`))
+      this.reportError(new RefFrameError('unmatched'))
       return
     }
     this.pending.delete(frame.id)

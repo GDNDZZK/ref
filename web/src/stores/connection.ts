@@ -17,7 +17,7 @@ import {
 import type { BackendConfig, BackendSource } from '../net/backend.ts'
 import { channelTransport } from '../net/channel.ts'
 import type { UpstreamTarget } from '../net/channel.ts'
-import { RefConnection, RefError, protocolOf } from '../net/connection.ts'
+import { RefConnection, RefError, RefFrameError, protocolOf } from '../net/connection.ts'
 import type { ConnectionState, EventFrame, HelloResult } from '../net/connection.ts'
 import { keys } from '../net/keystore.ts'
 import { webSocket, webSocketTransport } from '../net/transport.ts'
@@ -174,7 +174,8 @@ export const useConnectionStore = defineStore('connection', () => {
     })
     created.onError((error) => {
       if (created !== connection) return
-      notices.pushError(error)
+      if (error instanceof RefFrameError) notices.push('error', translate('connection.unrecognizedFrame'))
+      else notices.pushError(error)
     })
     created.open()
   }

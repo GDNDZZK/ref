@@ -143,6 +143,7 @@
   "connection": {
     "connecting": "Connecting…",
     "reconnecting": "Connection lost. Reconnecting…",
+    "unrecognizedFrame": "Ignored an unrecognized server message.",
     "bridgeBusy": "This ref-web instance has no free connections. Close unused tabs. We’ll retry shortly.",
     "bridgeLimit": "An upstream message or its metadata exceeded the limit. Automatic reconnection stopped. Contact the administrator or switch backends.",
     "closed": "Disconnected: {reason}",
