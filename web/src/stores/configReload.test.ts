@@ -115,6 +115,18 @@ describe('config reload & config_changed coordination', () => {
     await expect(stale).rejects.toMatchObject({ code: 'config_stale' })
   })
 
+  it.each([undefined, 'r'])('never toasts a mismatched save result #%#', async (revision) => {
+    const connection = useConnectionStore()
+    connection.start('ws://direct/ws', '/proj', { direct: true })
+    handlers!.opened()
+    respond(sent[0]!['id'], { server_version: 'test', protocol: PROTOCOL_VERSION, cwd: '/proj' })
+    await vi.waitFor(() => expect(connection.state).toBe('open'))
+    const saving = connection.saveConfigFile('ref.json', '{}', '/proj', revision)
+    respond(sent.at(-1)!['id'], { ...SAMPLE_FILES, warnings: ['sensitive-data'] })
+    await expect(saving).rejects.toMatchObject({ code: 'config_commit_unknown' })
+    expect(useNoticesStore().notices).toEqual([])
+  })
+
   it.each([
     { protocol: PROTOCOL_VERSION, readonly: true },
     { protocol: PROTOCOL_VERSION - 1, readonly: false },

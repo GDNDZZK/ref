@@ -848,6 +848,151 @@ describe('ConfigDialog', () => {
     wrapper.unmount()
   })
 
+  const localDraft = '{"n":2}\n'
+  const localRow = makeInfo().files[0]!
+  it.each([
+    { raw_text: '{"n":1}' },
+    { raw_text: '{"n":2}\r\n' },
+    { raw_text: `\uFEFF${localDraft}` },
+    { raw_text: `/*note*/${localDraft}` },
+    { raw_text: localDraft.trimEnd() },
+    { files: [] },
+    { files: [localRow, localRow] },
+    { files: [{ ...localRow, exists: false }] },
+    { files: [{ ...localRow, summary: null }] },
+    { files: [{ ...localRow, subscription: subscribed().files[0]!.subscription }] },
+    { selected_file: 'other' },
+    { subscription_edits: subscribed().subscription_edits },
+    { parse_error: 'sensitive-data' },
+    { parsed: [] },
+    { env_status: { x: 1 } },
+    { warnings: [false] },
+    { project_overrides: null },
+    { config_dir: undefined },
+    { has_jsonc_override: null },
+  ])('local reply must echo submitted text #%#', async (patch) => {
+    const dialog = await setup(makeInfo({ raw_text: '{"n":1}', parsed: { n: 1 } }))
+    const { wrapper, dialogs, notices, saveConfigFile, getConfigFiles } = dialog
+    await wrapper.findAll('.topbar-right [role="radio"]')[1]!.trigger('click')
+    await wrapper.get('.json-pane textarea').setValue(localDraft)
+    await wrapper.get('select.profile-select').setValue('ref.json.1.bak')
+    const reply = { ...makeInfo({ raw_text: localDraft }), ...patch }
+    saveConfigFile.mockResolvedValueOnce(reply as ConfigFilesInfo)
+    await wrapper.get('.prompt-bar button:last-child').trigger('click')
+    await flushPromises()
+    expect((wrapper.get('.json-pane textarea').element as HTMLTextAreaElement).value).toBe(localDraft)
+    expect(wrapper.text()).toContain('Copy your draft')
+    expect(wrapper.text()).not.toContain('sensitive-data')
+    await shortcut('s')
+    expect(saveConfigFile.mock.calls).toEqual([['ref.json', localDraft, '/work']])
+    expect(getConfigFiles).toHaveBeenCalledTimes(1)
+    expect(dialog.selectConfigFile).not.toHaveBeenCalled()
+    expect(dialog.reloadConfig).not.toHaveBeenCalled()
+    expect(dialogs.current?.kind).toBe('config')
+    expect(notices.notices).toEqual([])
+    wrapper.unmount()
+  })
+
+  it('accepts exact JSONC on an external profile and continues once', async () => {
+    const draft = '\uFEFF{ /*note*/ "n":2, }\n'
+    const info = makeInfo({ files: [{ ...localRow, is_external: true }, makeInfo().files[1]!] })
+    const { wrapper, saveConfigFile, getConfigFiles, notices } = await setup(info)
+    await wrapper.findAll('.topbar-right [role="radio"]')[1]!.trigger('click')
+    await wrapper.get('.json-pane textarea').setValue(draft)
+    await wrapper.get('select.profile-select').setValue('ref.json.1.bak')
+    saveConfigFile.mockResolvedValueOnce({ ...info, raw_text: draft, parsed: { n: 2 } })
+    await wrapper.get('.prompt-bar button:last-child').trigger('click')
+    await flushPromises()
+    expect(saveConfigFile.mock.calls).toEqual([['ref.json', draft, '/work']])
+    expect(getConfigFiles).toHaveBeenCalledTimes(2)
+    expect(getConfigFiles).toHaveBeenLastCalledWith('ref.json.1.bak', '/work')
+    expect(notices.notices).toHaveLength(1)
+    wrapper.unmount()
+  })
+
+  it.each(['hello', 'readonly', 'unmount', 'edit'])('ignores late save after change #%#', async (change) => {
+    const { wrapper, connection, saveConfigFile, notices } = await setup()
+    let finish!: (reply: ConfigFilesInfo) => void
+    saveConfigFile.mockImplementationOnce(() => new Promise((resolve) => (finish = resolve)))
+    await wrapper.findAll('.topbar-right [role="radio"]')[1]!.trigger('click')
+    await wrapper.get('.json-pane textarea').setValue(localDraft)
+    await shortcut('s')
+    if (change === 'unmount') wrapper.unmount()
+    else if (change === 'edit') wrapper.getComponent({ name: 'TextAreaField' }).vm.$emit('update:modelValue', '{}')
+    else connection.hello = { ...connection.hello!, readonly: change === 'readonly' }
+    finish(makeInfo({ raw_text: localDraft, parsed: { n: 2 } }))
+    await flushPromises()
+    expect(notices.notices).toEqual([])
+    if (change !== 'unmount') wrapper.unmount()
+  })
+
+  const sentDraft = '{"n":0.1,"delay":{"b":1,"a":2}}'
+  const priorText = sentDraft.replace('0.1', '0.10000000000000001')
+  const updated = subscribed(sentDraft, { revision: 'r2', changes: [] })
+  const binding = updated.files[0]!.subscription!
+  it.each([
+    subscribed(priorText),
+    subscribed(priorText, { revision: 'r2' }),
+    subscribed(sentDraft, { revision: 'r2', status: 'conflict' }),
+    subscribed(sentDraft, { revision: 'r2', status: 'damaged' }),
+    subscribed(sentDraft, { revision: 'r2', changes: [{ id: 'x', path: ['n'], kind: 'set', blocked: true }] }),
+    subscribed('{"n":0.1,"delay":{"a":2,"b":1}}', { revision: 'r2' }),
+    { ...updated, raw_text: '{' },
+    { ...updated, raw_text: sentDraft.replace('{', '{"n":0.1,') },
+    { ...updated, files: [{ ...localRow, subscription: { ...binding, auto_update: false } }] },
+    { ...updated, files: [{ ...localRow, subscription: { ...binding, url: 'https://other.test' } }] },
+    { ...updated, files: [{ ...localRow, subscription: { ...binding, name: 'other' } }] },
+  ])('subscription reply proves D #%#', async (reply) => {
+    const { wrapper, notices, saveConfigFile } = await setup(subscribed(priorText))
+    await wrapper.get('.json-pane textarea').setValue(sentDraft)
+    saveConfigFile.mockResolvedValueOnce(reply)
+    await shortcut('s')
+    expect(wrapper.text()).toContain('Copy your draft')
+    expect((wrapper.get('.json-pane textarea').element as HTMLTextAreaElement).value).toBe(sentDraft)
+    await shortcut('s')
+    expect(saveConfigFile.mock.calls).toEqual([['ref.json', sentDraft, '/work', 'r1', []]])
+    expect(notices.notices).toEqual([])
+    wrapper.unmount()
+  })
+
+  it.each(['pin', 'same', 'new'])('subscription reply proves releases #%#', async (scenario) => {
+    const info = subscribed()
+    const { wrapper, notices, previewConfigReset, saveConfigFile } = await setup(info)
+    previewConfigReset.mockResolvedValueOnce(result(info.raw_text))
+    await wrapper.get('[role="listitem"] button').trigger('click')
+    await flushPromises()
+    await wrapper.findAll('.topbar-right [role="radio"]')[1]!.trigger('click')
+    const draft = scenario === 'same' ? info.raw_text : '{"model":"p/b"}'
+    await wrapper.get('.json-pane textarea').setValue(draft)
+    const id = scenario === 'new' ? 'replacement' : 'pin'
+    const changes = scenario === 'same' ? [] : [{ ...info.subscription_edits!.changes[0]!, id }]
+    const reply = subscribed(draft, { revision: scenario === 'same' ? 'r1' : 'r2', changes })
+    saveConfigFile.mockResolvedValueOnce(reply)
+    await shortcut('s')
+    expect(notices.notices).toHaveLength(scenario === 'new' ? 1 : 0)
+    if (scenario !== 'new') {
+      expect(wrapper.text()).toContain('Undo reset')
+      expect(wrapper.text()).toContain('Copy your draft')
+      expect((wrapper.get('.json-pane textarea').element as HTMLTextAreaElement).value).toBe(draft)
+    }
+    await shortcut('s')
+    expect(saveConfigFile.mock.calls).toEqual([['ref.json', draft, '/work', 'r1', ['pin']]])
+    wrapper.unmount()
+  })
+
+  it.each(['same', 'different', 'ledger'])('checks structural no-op ledger #%#', async (scenario) => {
+    const info = subscribed('{"n":1}', { changes: [] })
+    const { wrapper, notices, saveConfigFile } = await setup(info)
+    await wrapper.findAll('.topbar-right [role="radio"]')[1]!.trigger('click')
+    await wrapper.get('.json-pane textarea').setValue('{"n":1.0}')
+    const revision = scenario === 'different' ? 'r2' : 'r1'
+    saveConfigFile.mockResolvedValueOnce(scenario === 'ledger' ? subscribed(info.raw_text) : subscribed(info.raw_text, { revision, changes: [] }))
+    await shortcut('s')
+    expect(notices.notices).toHaveLength(scenario === 'ledger' ? 0 : 1)
+    if (scenario === 'same') expect(notices.notices[0]!.text).toContain('Only structural changes')
+    wrapper.unmount()
+  })
+
   it('redacts subscription errors, marks edits and stays subscribed on save', async () => {
     const subUrl = 'https://user:secret@example.com/very-long-team-config.json?key=tok123'
     const subscribedInfo = makeInfo({
