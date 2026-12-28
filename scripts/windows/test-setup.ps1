@@ -161,10 +161,13 @@ function New-TestInputs([string] $Directory, [string] $Root) {
         $messages = cargo test --locked --release --target $Target --target-dir $build -p ref-win-install `
             --features maint-cli --lib --test ownership --no-run --message-format=json
         if ($LASTEXITCODE -ne 0) { throw 'Fixture test compilation failed' }
+        $messages += cargo test --locked --release --target $Target --target-dir $build -p ref-server `
+            --lib --no-run --message-format=json
+        if ($LASTEXITCODE -ne 0) { throw 'Fixture server test compilation failed' }
         $tests = $messages | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object {
             $_.reason -eq 'compiler-artifact' -and $_.profile.test -and $_.executable
         }
-        foreach ($name in 'ownership', 'ref_win_install') {
+        foreach ($name in 'ownership', 'ref_win_install', 'ref_server') {
             $harness = @($tests | Where-Object { $_.target.name -ceq $name })
             if ($harness.Count -ne 1) { throw "Expected one $name test binary" }
             Copy-Item -LiteralPath $harness[0].executable -Destination "$Directory\$name.exe"
@@ -408,7 +411,7 @@ function Invoke-DisposableUser {
             $child = [Diagnostics.Process]::Start($start)
             $stdout = [Fixture.FileIdentity]::ReadBounded($child, $child.StandardOutput.BaseStream, 256KB)
             $stderr = [Fixture.FileIdentity]::ReadBounded($child, $child.StandardError.BaseStream, 4096)
-            $result = Wait-Result $child 2100
+            $result = Wait-Result $child 3600
             $text = $stdout.WaitAsync([TimeSpan]::FromSeconds(10)).GetAwaiter().GetResult()
             $err = $stderr.WaitAsync([TimeSpan]::FromSeconds(10)).GetAwaiter().GetResult()
             if ($result -ne 0 -or $err) {
@@ -1013,6 +1016,10 @@ function Invoke-OwnershipCase([string] $Setup, [string] $Target, [string] $Fixtu
         }
     }
     $before = Read-UserPath
+    if ($Case -in $handoffCases) {
+        $base += '/LOG'
+        $oldLogs = @(Get-SetupLogs)
+    }
     Invoke-SetupCase $Setup $base $exitCode
     if ($Case -in 'race', 'uncertain') { $before = @{ Kind = 'String'; Raw = 'C:\Concurrent' } }
     Assert-UserPath $before (Read-UserPath) $expected
@@ -1027,6 +1034,13 @@ function Invoke-OwnershipCase([string] $Setup, [string] $Target, [string] $Fixtu
         return
     }
     Assert-Generation $app '0.0.1' $fixtureKey
+    if ($Case -in $handoffCases) {
+        $installId = (Get-ItemProperty -LiteralPath $fixtureKey).RefInstallId
+        $text = Read-NewSetupLog $oldLogs
+        if (!$text.Contains("REFMAINT1 cmd=init code=0 field=none id=$installId created=1 ")) {
+            throw 'Missing bound handoff installation'
+        }
+    }
     if ($Case -eq 'shortcuts') {
         Assert-Shortcuts $app
         Invoke-SetupCase $Setup $base $anyFailure
@@ -1057,6 +1071,12 @@ function Invoke-OwnershipCase([string] $Setup, [string] $Target, [string] $Fixtu
     }
     if ($Case -in $transactionCases) { Test-Generations $app $Case }
     Uninstall-Test $app -Notify:($Case -eq 'notify')
+    if ($Case -in $handoffCases) {
+        $text = [IO.File]::ReadAllText("$root\uninstall.log")
+        if (!$text.Contains("REFMAINT1 cmd=remove-execute code=0 field=none id=$installId created=1 ")) {
+            throw 'Missing bound handoff removal'
+        }
+    }
     Assert-UserPath $before (Read-UserPath) @()
     if ($Case -eq 'shortcuts') {
         if ([IO.File]::ReadAllText($links[0]) -cne 'replacement' -or (Test-Path $links[1]) -or (Test-Path $links[2]) -or
@@ -1083,6 +1103,42 @@ function Invoke-ExactTest([string] $Binary, [string] $Name) {
     }
 }
 
+function Get-HandoffSnapshot([string] $App) {
+    $items = @(Get-ItemSnapshot $App)
+    foreach ($item in Get-ChildItem -LiteralPath $App -Force) {
+        if ($item.Name -ceq '.ref-setup') { continue }
+        if ($item.PSIsContainer) { $items += Get-TreeSnapshot $item.FullName }
+        else { $items += Get-ItemSnapshot $item.FullName }
+    }
+    foreach ($name in 'identity.json', 'entries.json', 'bin\ref.exe', 'ref-maint.exe') {
+        $items += Get-ItemSnapshot "$App\.ref-setup\$name"
+    }
+    $items += Get-TreeSnapshot "$(Split-Path -Parent $App)\git"
+    $items += Get-ItemSnapshot $fixtureArchive
+    [Array]::Sort($items, [StringComparer]::Ordinal)
+    return ($items -join "`n")
+}
+
+function Test-Handoff([string] $App, [string] $Case) {
+    $tests = @('update::apply::tests::portable_registered_install_is_untouched')
+    if ($Case -eq 'handoff') {
+        # Claim uses the initial Committed decision; cancellation replaces it.
+        $tests = 'update::apply::tests::portable_nested_install_is_untouched',
+                 'update::apply::tests::startup_cleanup_is_a_gate',
+                 'update::tests::managed_preflight_precedes_probe',
+                 'update::resume::tests::claim_managed_once',
+                 'update::managed::tests::cancel_partial_download'
+    }
+    $snapshot = Get-HandoffSnapshot $App
+    $path = Read-UserPath
+    foreach ($test in $tests) {
+        Invoke-ExactTest ref_server $test
+        Assert-Generation $App '0.0.1' $fixtureKey
+        Assert-UserPath $path (Read-UserPath) @()
+        if ($snapshot -cne (Get-HandoffSnapshot $App)) { throw "Unexpected handoff change: $test" }
+    }
+}
+
 function Test-Generations([string] $App, [string] $Case) {
     if ($Case -eq 'generations') {
         New-FixtureArchive 2 | Out-Null
@@ -1100,6 +1156,8 @@ function Test-Generations([string] $App, [string] $Case) {
         Assert-Tree $App $fixtureArchive -Personal
         Invoke-ExactTest ownership managed_three_generations
         $version = 3
+    } elseif ($Case -in $handoffCases) {
+        Test-Handoff $App $Case
     } else {
         Invoke-ExactTest ownership $Case
         if ($Case -eq 'decision_reentry') { $version = 2 }
@@ -1756,7 +1814,8 @@ foreach ($case in 'control:none','init:none','post:none','publish:none',
     Test-PortableOwnership $case $false
 }
 Test-GitRace $gitSetups.control git-before
-$transactionCases = 'generations', 'lost_latest', 'decision_reentry', 'rollback_positions', 'work_residue'
+$handoffCases = 'handoff', 'handoff\portable\docs'
+$transactionCases = @('generations', 'lost_latest', 'decision_reentry', 'rollback_positions', 'work_residue') + $handoffCases
 foreach ($case in @('existing', 'machine', 'empty', 'process', 'race', 'write', 'verify', 'notify', 'late-remote') + $transactionCases) {
     Invoke-OwnershipCase $offline $Target $root $case
 }
