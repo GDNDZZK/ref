@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { MAX_CHARS } from '../highlight/highlighter.ts'
 import { indentedConfigPreview, readConfig, updateVisual, visualRoundTripSafe } from './configPreview.ts'
 import { setAt } from './jsonPatch.ts'
-import { draftChanges, resetTarget } from './subscriptionEdits.ts'
+import { draftChanges, equivalentDraft, resetTarget } from './subscriptionEdits.ts'
 
 describe('config source and preview', () => {
   it('indents tokens, not JS values, including duplicate keys, escapes and trailing commas', () => {
@@ -91,6 +91,44 @@ describe('config source and preview', () => {
     expect(updateVisual(doc, { delay: { '*': 0, bash: 1000 }, x: -0 })).toBe(
       '{"delay":{"\\u002a":0.0,"bash":1.00e3},"x":-0}',
     )
+  })
+
+  it.each([
+    ['{"n":1.00e3}', '{"n":1000}', true],
+    ['{"n":1e-400}', '{"n":0}', false],
+    ['{"n":0.10000000000000001}', '{"n":0.1}', false],
+    ['{"n":9007199254740993}', '{"n":9007199254740992}', false],
+    ['{"n":10e-9007199254740993}', '{"n":1e-9007199254740991}', false],
+    ['{"n":10e-9007199254740993}', '{"n":1e-9007199254740992}', true],
+    ['{"n":10e9223372036854775807}', '{"n":1e9223372036854775808}', false],
+    ['{"mcp":{"s":{"timeout":1000.0}}}', '{"mcp":{"s":{"timeout":1e3}}}', true],
+    ['{"mcp":{"s":{"timeout":1000.0}}}', '{"mcp":{"s":{"timeout":1000}}}', false],
+    ['{"mcp":{"s":{"timeout":-0}}}', '{"mcp":{"s":{"timeout":0}}}', false],
+    ['{"mcp":{"s":{"timeout":18446744073709551615}}}', '{"mcp":{"s":{"timeout":18446744073709551615.0}}}', false],
+    ['{"mcp":{"s":{"timeout":18446744073709551616}}}', '{"mcp":{"s":{"timeout":18446744073709551616.0}}}', true],
+    ['{"mcp":{"s":{"env":[[1.0]]}}}', '{"mcp":{"s":{"env":[[1]]}}}', false],
+    ['{"provider":{"p":{"options":{"n":1.0}}}}', '{"provider":{"p":{"options":{"n":1}}}}', true],
+    ['{"provider":{"p":{"options":{"headers":[1.0]}}}}', '{"provider":{"p":{"options":{"headers":[1]}}}}', false],
+    ['{"agent":{"a":{"steps":1.0}}}', '{"agent":{"a":{"steps":1}}}', true],
+    ['{"agent":{"a":{"extra":1.0}}}', '{"agent":{"a":{"extra":1}}}', false],
+    ['{"mode":{"a":{"options":{"x":-0}}}}', '{"mode":{"a":{"options":{"x":0}}}}', false],
+    ['{"agent":{"a":{"tools":[{"b":2,"a":1}]}}}', '{"agent":{"a":{"tools":[{"a":1,"b":2}]}}}', false],
+    ['{"permission":{"x":{"b":2,"a":1}}}', '{"permission":{"x":{"a":1,"b":2}}}', false],
+    ['{"x":{"b":2,"\\u0061":1}}', '{"x":{"a":1,"b":2}}', true],
+  ] as const)('subscription comparator matches server scopes #%#', (left, right, expected) => {
+    const draft = readConfig(left)
+    expect(equivalentDraft(draft, right)).toBe(expected)
+    expect(draftChanges(draft, readConfig(right), [])?.length === 0).toBe(expected)
+  })
+
+  it('never uses duplicate keys or an exhausted display budget to prove equality', () => {
+    const draft = readConfig('{}')
+    const many = JSON.stringify(Object.fromEntries(Array.from({ length: 4097 }, (_, i) => [i, true])))
+    expect(draftChanges(draft, readConfig(many), [])).toBeUndefined()
+    expect(equivalentDraft(draft, many)).toBe(false)
+    expect(equivalentDraft(readConfig(many), many)).toBe(true)
+    expect(equivalentDraft(readConfig('{"a":1}'), '{"a":1,"a":1}')).toBe(false)
+    expect(equivalentDraft(readConfig('{"a":1,"a":1}'), '{"a":1}')).toBe(false)
   })
 
   it('distinguishes integer runtime fields but compares unknown metadata by decimal magnitude', () => {
