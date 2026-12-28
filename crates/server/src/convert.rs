@@ -1,12 +1,16 @@
 //! Conversion of the stored transcript into provider-neutral chat messages.
 //! Tool call arguments are replayed byte-identically (raw JSON incl. `purpose`) for cache hits.
 
+use crate::attachments::Key;
 use crate::toolset::PURPOSE_KEY;
 use ref_llm::{AssistantBlock, ChatMessage, UserContent};
 use ref_proto::{Message, MessageSource, Part, Role, ToolState};
 use serde_json::{Map, Value};
+use std::collections::BTreeSet;
+use std::sync::LazyLock;
 
 const IMAGE_OMITTED: &str = "[image omitted: model does not support image input]";
+pub(crate) const IMAGE_UNAVAILABLE: &str = "[image unavailable]";
 
 /// Arguments sent for a tool call that streamed none.
 const EMPTY_ARGUMENTS: &str = "{}";
@@ -23,10 +27,29 @@ pub(crate) fn effective_start(messages: &[Message]) -> usize {
         .unwrap_or(0)
 }
 
-/// Chat messages for a request: the effective context, i.e. the transcript from the last
-/// compaction summary (inclusive) onward. The slice only grows between compactions, so the
-/// request prefix stays byte-stable for prompt caching.
+/// A request copy, not ready to send until `images::prepare_attachments` fills its slots.
+pub(crate) struct ChatDraft {
+    pub(crate) messages: Vec<ChatMessage>,
+    pub(crate) slots: Vec<ImageSlot>,
+}
+
+/// Indices in the *output*, including any goal prefix and earlier tool results. The
+/// indexed block is an image placeholder for vision, the omission text otherwise.
+pub(crate) struct ImageSlot {
+    pub(crate) chat: usize,
+    pub(crate) part: usize,
+    pub(crate) ordinal: usize,
+    pub(crate) key: Key,
+}
+
+/// Token estimation only: count images without doing any IO under the session lock.
 pub(crate) fn to_chat(messages: &[Message], images: bool) -> Vec<ChatMessage> {
+    draft(messages, images).messages
+}
+
+/// Only the effective context can contribute attachment slots.
+pub(crate) fn draft(messages: &[Message], images: bool) -> ChatDraft {
+    let mut slots = Vec::new();
     let messages = &messages[effective_start(messages)..];
     let mut out = Vec::with_capacity(messages.len() * 2);
     for m in messages {
@@ -43,7 +66,7 @@ pub(crate) fn to_chat(messages: &[Message], images: bool) -> Vec<ChatMessage> {
                         }
                     }
                 }
-                content.extend(user_content(&m.parts, images));
+                user_content(m, images, out.len(), &mut content, &mut slots);
                 if !content.is_empty() {
                     out.push(ChatMessage::User(content));
                 }
@@ -57,21 +80,79 @@ pub(crate) fn to_chat(messages: &[Message], images: bool) -> Vec<ChatMessage> {
             }
         }
     }
-    out
+    ChatDraft {
+        messages: out,
+        slots,
+    }
 }
 
-/// Text and image parts of a user message; images become a note when the model has no vision.
-fn user_content(parts: &[Part], images: bool) -> Vec<UserContent> {
-    let mut content = Vec::new();
-    for p in parts {
+/// Text can supply display numbers (including gaps), never select a file. Bound
+/// the set by the number of images even if a prompt has many literal labels.
+fn ordinals(m: &Message) -> Vec<usize> {
+    static LABEL: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"\[Image ([0-9]+)\]").expect("regex"));
+    let count = m
+        .parts
+        .iter()
+        .filter(|p| matches!(p, Part::Image { .. }))
+        .count();
+    let mut numbers = BTreeSet::new();
+    for part in &m.parts {
+        let Part::Text { text, .. } = part else {
+            continue;
+        };
+        for label in LABEL.captures_iter(text) {
+            let Ok(n) = label[1].parse::<usize>() else {
+                return (1..=count).collect();
+            };
+            if n != 0 && numbers.insert(n) && numbers.len() > count {
+                return (1..=count).collect();
+            }
+        }
+    }
+    if numbers.len() == count {
+        numbers.into_iter().collect()
+    } else {
+        (1..=count).collect()
+    }
+}
+
+fn user_content(
+    m: &Message,
+    images: bool,
+    chat: usize,
+    content: &mut Vec<UserContent>,
+    slots: &mut Vec<ImageSlot>,
+) {
+    let mut numbers = None;
+    let mut index = 0;
+    for p in &m.parts {
         match p {
             Part::Text { text, .. } => content.push(UserContent::Text(text.clone())),
-            Part::Image { image, .. } if images => content.push(UserContent::Image(image.clone())),
-            Part::Image { .. } => content.push(UserContent::Text(IMAGE_OMITTED.into())),
+            Part::Image { image, .. } => {
+                let position = index;
+                index += 1; // Legacy and damaged images still occupy their positions.
+                if m.source == MessageSource::Human && image.is_stub() {
+                    let Ok(Some(key)) = Key::parse(image) else {
+                        content.push(UserContent::Text(IMAGE_UNAVAILABLE.into()));
+                        continue;
+                    };
+                    slots.push(ImageSlot {
+                        chat,
+                        part: content.len(),
+                        ordinal: numbers.get_or_insert_with(|| ordinals(m))[position],
+                        key,
+                    });
+                }
+                if images {
+                    content.push(UserContent::Image(image.clone()));
+                } else {
+                    content.push(UserContent::Text(IMAGE_OMITTED.into()));
+                }
+            }
             _ => {}
         }
     }
-    content
 }
 
 /// The assistant message and the tool results that follow it; `None` when nothing is left
@@ -181,6 +262,50 @@ pub(crate) fn partial_purpose(raw: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slot_indices_follow_chat_not_transcript_or_labels() {
+        use crate::session::{new_message, user_message};
+        use ref_proto::{GoalInjection, ImageData};
+
+        let old = ImageData::new("image/png", "YQ==");
+        let reference = ImageData {
+            mime: "image/png".into(),
+            data: String::new(),
+            id: Some(format!("blob:v1:{}", "ab".repeat(32))),
+            size: Some(80),
+        };
+        let mut prompt = user_message(
+            MessageSource::Human,
+            "[Image 9] [Image 5] [Image 1]".into(),
+            vec![old.clone(), ImageData::default(), reference],
+        );
+        prompt.goal_context = Some(GoalInjection {
+            text: "goal [Image 6]".into(),
+            images: vec![old],
+        });
+        let mut history = vec![
+            prompt.clone(),
+            user_message(MessageSource::Compaction, "summary".into(), vec![]),
+            new_message(Role::Assistant, MessageSource::Human, vec![]),
+            prompt,
+        ];
+        for vision in [true, false] {
+            let draft = draft(&history, vision);
+            assert_eq!(draft.slots.len(), 1);
+            let slot = &draft.slots[0];
+            assert_eq!((slot.chat, slot.part, slot.ordinal), (1, 5, 9));
+            let ChatMessage::User(parts) = &draft.messages[1] else {
+                panic!("expected user content");
+            };
+            assert!(matches!(&parts[4], UserContent::Text(t) if t == IMAGE_UNAVAILABLE));
+            assert_eq!(matches!(parts[5], UserContent::Image(_)), vision);
+        }
+        history[3].parts.remove(0);
+        assert_eq!(draft(&history, true).slots[0].ordinal, 3);
+        history[3].source = MessageSource::Shell;
+        assert!(draft(&history, true).slots.is_empty());
+    }
 
     #[test]
     fn purpose_parse() {

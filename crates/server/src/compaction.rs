@@ -251,16 +251,6 @@ async fn summarize(
         let st = s.lock();
         st.messages[..upto.min(st.messages.len())].to_vec()
     };
-    let mut req = ref_llm::Request {
-        system: cs.system.clone(),
-        messages: crate::convert::to_chat(&history, cs.model.images),
-        tools: vec![],
-        session_id: s.id.clone(),
-    };
-    req.messages.push(ChatMessage::User(vec![UserContent::Text(
-        SUMMARY_REQUEST.into(),
-    )]));
-    let mut req = crate::images::clamp_request(req, &cs.provider, &cs.model).await;
     let max = retry_max_delay(&prep.cfg);
     let mut attempt = 0u32;
     let mut clipped = false;
@@ -268,6 +258,28 @@ async fn summarize(
     let retry_now = s.lock().run.as_ref().map(|r| r.retry_now.clone());
     let mut current_note: Option<String> = None;
     loop {
+        // Re-read the original bindings on every attempt, never a previous clamp's
+        // output. The compaction agent receives no host-injected paths.
+        let draft = crate::convert::draft(&history, cs.model.images);
+        let mut messages =
+            crate::images::prepare_attachments(hub.store.clone(), draft, prep.cfg.clone(), None)
+                .await?;
+        if cancel.is_cancelled() {
+            return Err(ABORTED.into());
+        }
+        messages.push(ChatMessage::User(vec![UserContent::Text(
+            SUMMARY_REQUEST.into(),
+        )]));
+        let req = ref_llm::Request {
+            system: cs.system.clone(),
+            messages,
+            tools: vec![],
+            session_id: s.id.clone(),
+        };
+        let mut req = crate::images::clamp_request(req, &cs.provider, &cs.model).await;
+        if clipped {
+            clip_outputs(&mut req.messages, OVERFLOW_CLIP_BYTES);
+        }
         {
             let mut st = s.lock();
             hub.set_status(&mut st, SessionStatus::Compacting);
@@ -327,6 +339,10 @@ async fn summarize(
             }
             StreamEvent::BlockEnd { .. } | StreamEvent::Usage(_) => {}
         };
+        if cancel.is_cancelled() {
+            return Err(ABORTED.into());
+        }
+        crate::engine::check_request(hub, s, &s.lock(), prep)?;
         match ref_llm::stream(&cs.provider, &cs.model, &req, cancel, &mut sink).await {
             Ok(resp) => {
                 let text: String = resp
@@ -346,7 +362,6 @@ async fn summarize(
             Err(e) if e.cancelled || cancel.is_cancelled() => return Err(ABORTED.into()),
             // The provider stated a stricter image limit (recorded by `learn`): clamp again and resend.
             Err(e) if crate::images::learn(&cs.provider, &cs.model, &e.message) => {
-                req = crate::images::clamp_request(req, &cs.provider, &cs.model).await;
                 current_note = Some(
                     "Provider rejected image count; adjusting image limit and retrying…".into(),
                 );
@@ -356,7 +371,6 @@ async fn summarize(
                     return Err(format!("history too large to summarize: {}", e.message));
                 }
                 clipped = true;
-                clip_outputs(&mut req.messages, OVERFLOW_CLIP_BYTES);
                 current_note = Some(
                     "History exceeded context limit; clipping oversized tool outputs and retrying…"
                         .into(),

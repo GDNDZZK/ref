@@ -1,8 +1,12 @@
 mod common;
 
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use common::*;
-use ref_proto::{MessageSource, Part, Request, Role, SessionEvent, SessionStatus, ToolState};
-use ref_server::session::PermReply;
+use ref_proto::{
+    ImageData, MessageSource, Part, Request, Role, SessionEvent, SessionStatus, ToolState,
+};
+use ref_server::hub::Hub;
+use ref_server::session::{PermReply, Session};
 use serde_json::json;
 use std::sync::Arc;
 use std::time::Duration;
@@ -2128,8 +2132,453 @@ async fn user_abort_restarts_when_spawn_task_is_queued() {
     assert_eq!(last_text(&s), "spawn handled");
 }
 
+// The attachment worker pool is process-wide and intentionally returns Busy
+// rather than queuing. Keep independent fixtures out of one another's slots.
+static ATTACHMENT_FIXTURE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+fn vision_config(m: &Mock) -> ref_config::Config {
+    let mut cfg = config(&m.url);
+    cfg.providers
+        .get_mut("mock")
+        .unwrap()
+        .models
+        .get_mut("m")
+        .unwrap()
+        .images = true;
+    cfg
+}
+
+fn tiny_png(color: u8) -> ImageData {
+    let pixels = image::RgbImage::from_pixel(8, 4, image::Rgb([color, 40, 70]));
+    let mut bytes = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgb8(pixels)
+        .write_to(&mut bytes, image::ImageFormat::Png)
+        .unwrap();
+    ImageData::new("image/png", STANDARD.encode(bytes.into_inner()))
+}
+
+fn image_prompt(s: &Session, text: &str, images: &[ImageData]) -> Request {
+    Request::Prompt {
+        session_id: s.id.clone(),
+        text: text.into(),
+        images: images.to_vec(),
+    }
+}
+
+fn get_attachment(s: &Session, mid: &str) -> Request {
+    Request::GetImage {
+        session_id: s.id.clone(),
+        image_id: ref_proto::image_id(mid, 1, 0),
+    }
+}
+
+fn original_path(hub: &Hub, image: &ImageData) -> std::path::PathBuf {
+    use sha2::{Digest, Sha256};
+    let hash = format!("{:x}", Sha256::digest(STANDARD.decode(&image.data).unwrap()));
+    hub.opts
+        .data_dir
+        .join("attachments")
+        .join(&hash[..2])
+        .join(&hash[2..4])
+        .join(format!("{}.png", &hash[4..]))
+}
+
+fn check_original(hub: &Hub, s: &Arc<Session>, original: &ImageData) {
+    let bytes = STANDARD.decode(&original.data).unwrap();
+    let path = original_path(hub, original);
+    assert!(std::fs::read(path).unwrap() == bytes);
+    let live = messages(s);
+    let saved = hub.store.load(&s.id).unwrap();
+    for history in [&live, &saved.messages] {
+        let images = history[0].prompt_images();
+        let image = &images[0].image;
+        assert!(image.is_stub());
+        assert!(image.id.as_deref().unwrap().starts_with("blob:v1:"));
+        assert_eq!(image.size, Some(bytes.len() as u64));
+        let json = serde_json::to_string(history).unwrap();
+        assert!(!json.contains(&original.data) && !json.contains("file:///"));
+    }
+}
+
+#[tokio::test]
+async fn attachment_request_only() {
+    let _fixture = ATTACHMENT_FIXTURE.lock().await;
+    for vision in [true, false] {
+        let m = mock(Arc::new(|n, _| match n {
+            1 => Reply::Tools(vec![tool("c", "context_window", json!({"purpose": "check"}))]),
+            _ => Reply::Text("ok".into()),
+        }))
+        .await;
+        let mut cfg = if vision {
+            vision_config(&m)
+        } else {
+            config(&m.url)
+        };
+        cfg.agents.get_mut(WORKER).unwrap().permission = perms(json!({"read": "ask"}));
+        let (hub, work) = hub(cfg, "model-path");
+        let s = session(&hub, &work, MAIN_SESSION, BUILD).await;
+        let conn = hello_conn(&hub);
+        prompt(&hub, &s, "plain");
+        wait_idle(&s).await;
+        let text = "[Image 8] uses [Image 3] then [Image 1] and [Image 3]";
+        let a = tiny_png(12);
+        let b = tiny_png(13);
+        let images = [a.clone(), b, a];
+        call(&hub, &conn, image_prompt(&s, text, &images)).await;
+        wait_idle(&s).await;
+        let bodies = m.bodies();
+        assert_eq!(bodies.len(), 3);
+        assert!(non_system(&bodies[0])[0]["content"] == "plain");
+        assert!(bodies[0]["tools"] == bodies[1]["tools"]);
+        assert!(bodies[0]["messages"][0] == bodies[1]["messages"][0]);
+        let visuals = if vision { 3 } else { 0 };
+        for body in &bodies[1..] {
+            let json = body.to_string();
+            assert_eq!(json.matches("file:///").count(), 3);
+            assert_eq!(json.matches("base64,").count(), visuals);
+            assert!(!json.contains("blob:v1:") && !json.contains("image omitted"));
+            let history = non_system(body);
+            let content = &history[2]["content"];
+            let mut lines = content.as_str().unwrap_or_default().split("\n\n");
+            if !vision {
+                assert!(lines.next() == Some(text));
+            }
+            for (i, (ordinal, img)) in [1, 3, 8].into_iter().zip(&images).enumerate() {
+                let path = dunce::canonicalize(original_path(&hub, img)).unwrap();
+                let marker = if vision {
+                    assert!(content[0]["text"] == text);
+                    let url = format!("data:image/png;base64,{}", img.data);
+                    assert!(content[i * 2 + 2]["image_url"]["url"] == url);
+                    content[i * 2 + 1]["text"].as_str().unwrap()
+                } else {
+                    lines.next().unwrap()
+                };
+                let uri = marker
+                    .strip_prefix(&format!("![image{ordinal}]("))
+                    .unwrap()
+                    .strip_suffix(')')
+                    .unwrap();
+                let parsed = reqwest::Url::parse(uri).unwrap();
+                assert!(parsed.to_file_path().unwrap() == path);
+            }
+            assert!(vision || lines.next().is_none());
+        }
+        assert_eq!(messages(&s)[2].raw_text(), text);
+        let stored = serde_json::to_string(&s.persisted().messages).unwrap();
+        assert!(!stored.contains("file:///"));
+
+        // Replaying the same history after switching to Ask (even with a previous
+        // Always grant), then disabling read, must never reuse a previous URI.
+        call(
+            &hub,
+            &conn,
+            Request::SetAgent {
+                session_id: s.id.clone(),
+                agent: WORKER.into(),
+            },
+        )
+        .await;
+        s.lock().always.insert("read".into());
+        for policy in ["ask", "deny"] {
+            if policy == "deny" {
+                let mut st = s.lock();
+                let cfg = Arc::make_mut(&mut st.cfg);
+                cfg.agents.get_mut(WORKER).unwrap().permission = perms(json!({"read": "deny"}));
+            }
+            prompt(&hub, &s, policy);
+            wait_idle(&s).await;
+            let json = m.bodies().last().unwrap().to_string();
+            assert!(!json.contains("file:///"));
+            assert_eq!(json.matches("base64,").count(), visuals);
+            assert_eq!(json.matches("image omitted").count(), 3 - visuals);
+        }
+        assert_eq!(m.count(), 5);
+    }
+}
+
+#[tokio::test]
+async fn mock_does_not_disclose_attachment_paths() {
+    let _fixture = ATTACHMENT_FIXTURE.lock().await;
+    let m = mock(Arc::new(|_, _| Reply::Text("ok".into()))).await;
+    let (hub, work) = hub_with(vision_config(&m), "no-path", |opts| opts.is_mock = true);
+    let s = session(&hub, &work, MAIN_SESSION, BUILD).await;
+    let img = tiny_png(20);
+    let req = image_prompt(&s, "look", std::slice::from_ref(&img));
+    call(&hub, &hello_conn(&hub), req).await;
+    wait_idle(&s).await;
+    let json = m.bodies()[0].to_string();
+    assert!(json.contains(&img.data) && !json.contains("file:///"));
+}
+
+#[tokio::test]
+async fn attachment_cross_epoch() {
+    let _fixture = ATTACHMENT_FIXTURE.lock().await;
+    let m = mock(Arc::new(|_, _| Reply::Text("summary".into()))).await;
+    let mut cfg = vision_config(&m);
+    cfg.images_auto_resize = true;
+    let (hub, work) = hub(cfg, "attachment-epoch");
+    let s = session(&hub, &work, MAIN_SESSION, BUILD).await;
+    let conn = hello_conn(&hub);
+    let img = tiny_png(21);
+    let req = image_prompt(&s, "first", std::slice::from_ref(&img));
+    let r = call(&hub, &conn, req).await;
+    let mid = r["message_id"].as_str().unwrap();
+    wait_idle(&s).await;
+    check_original(&hub, &s, &img);
+    ref_server::engine::start_custom_run(&hub, &s, ref_server::compaction::manual).unwrap();
+    wait_idle(&s).await;
+    prompt(&hub, &s, "after");
+    wait_idle(&s).await;
+    let bodies = m.bodies();
+    assert_eq!(bodies.len(), 3);
+    let fitted = ref_tools::imgfit::fit_image_data(&img).unwrap();
+    for (i, body) in bodies.iter().enumerate() {
+        let json = body.to_string();
+        assert_eq!(json.contains("file:///"), i == 0);
+        assert_eq!(json.contains(&fitted.data), i < 2);
+        assert!(!json.contains(&img.data));
+    }
+    assert!(bodies[1].get("tools").is_none());
+    ref_server::ops::close_session(&hub, &s).await;
+    call(&hub, &conn, attach_request(&s, None)).await;
+    let s = hub.session(&s.id).unwrap();
+    assert!(s.lock().window_start_seq > 0);
+    let get = get_attachment(&s, mid);
+    assert!(call(&hub, &conn, get.clone()).await["image"] == json!(img));
+    let undone = call(&hub, &conn, undo_request(&s, Some(mid.into()))).await;
+    assert!(undone["images"] == json!([img]));
+    assert!(messages(&s).is_empty());
+    assert!(ref_server::api::handle(&hub, &conn, get).await.is_err());
+}
+
+/// Hold the queue at a real run boundary without relying on a sleep.
+fn hold_queue(hub: &Arc<Hub>, s: &Arc<Session>) -> tokio::sync::oneshot::Sender<()> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    ref_server::engine::start_custom_run(hub, s, |_, _, _| async move {
+        let _ = rx.await;
+    })
+    .unwrap();
+    tx
+}
+
+#[tokio::test]
+async fn queued_attachment_restore_race() {
+    let _fixture = ATTACHMENT_FIXTURE.lock().await;
+    let m = mock(Arc::new(|_, _| Reply::Text("ok".into()))).await;
+    let (hub, work) = hub(vision_config(&m), "attachment-race");
+    let s = session(&hub, &work, MAIN_SESSION, BUILD).await;
+    let conn = hello_conn(&hub);
+    let img = tiny_png(22);
+    let release = hold_queue(&hub, &s);
+    let req = image_prompt(&s, "queued", std::slice::from_ref(&img));
+    let r = call(&hub, &conn, req).await;
+    assert_eq!(r["queued"], true);
+    let mid = r["message_id"].as_str().unwrap();
+    let remove = Request::RemoveQueued {
+        session_id: s.id.clone(),
+        message_id: mid.into(),
+    };
+    let (withdrawn, _) = tokio::join!(call(&hub, &conn, remove.clone()), async {
+        release.send(()).unwrap();
+    });
+    wait_idle(&s).await;
+    let delivered = messages(&s).iter().filter(|msg| msg.id == mid).count();
+    if withdrawn["removed"] == true {
+        assert!(withdrawn["images"] == json!([img]));
+        assert_eq!(delivered, 0);
+    } else {
+        assert_eq!(delivered, 1);
+        assert!(m.bodies()[0].to_string().contains(&img.data));
+    }
+    let sent = m
+        .bodies()
+        .iter()
+        .filter(|body| body.to_string().contains(&img.data))
+        .count();
+    assert_eq!(sent, delivered);
+    assert_eq!(call(&hub, &conn, remove).await["removed"], false);
+}
+
+// Only ever used on generated fixtures inside this test's private data dir.
+fn make_writable(path: &std::path::Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    #[cfg(windows)]
+    {
+        let mut permissions = std::fs::metadata(path).unwrap().permissions();
+        permissions.set_readonly(false);
+        std::fs::set_permissions(path, permissions).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn missing_attachment_preserves_history_and_queue() {
+    let _fixture = ATTACHMENT_FIXTURE.lock().await;
+    let m = mock(Arc::new(|_, _| Reply::Text("ok".into()))).await;
+    let (hub, work) = hub(vision_config(&m), "attachment-missing");
+    let conn = hello_conn(&hub);
+    let a = session(&hub, &work, MAIN_SESSION, BUILD).await;
+    let b = session(&hub, &work, "other", BUILD).await;
+    let shared = tiny_png(24);
+    let other = tiny_png(25);
+    let legacy = tiny_png(26);
+    let text = "preserve [Image 4] and [Image 2]";
+    let send = image_prompt(&a, text, &[shared.clone(), other.clone()]);
+    let r = call(&hub, &conn, send).await;
+    let mid = r["message_id"].as_str().unwrap();
+    wait_idle(&a).await;
+    let release = hold_queue(&hub, &b);
+    let send = image_prompt(&b, "queued", std::slice::from_ref(&shared));
+    let queued = call(&hub, &conn, send).await;
+    let qid = queued["message_id"].as_str().unwrap();
+    let withdraw = Request::RemoveQueued {
+        session_id: b.id.clone(),
+        message_id: qid.into(),
+    };
+    let path = original_path(&hub, &shared);
+    make_writable(&path);
+    std::fs::remove_file(&path).unwrap();
+    ref_server::ops::close_session(&hub, &a).await;
+    call(&hub, &conn, attach_request(&a, None)).await;
+    let a = hub.session(&a.id).unwrap();
+    let retry = image_prompt(&a, "restore", std::slice::from_ref(&shared));
+    let mut changed = STANDARD.decode(&shared.data).unwrap();
+    *changed.last_mut().unwrap() ^= 1;
+    for code in ["attachment_missing", "attachment_damaged"] {
+        if code == "attachment_damaged" {
+            let permissions = std::fs::metadata(&path).unwrap().permissions();
+            make_writable(&path);
+            std::fs::write(&path, &changed).unwrap();
+            std::fs::set_permissions(&path, permissions).unwrap();
+        }
+        let before = messages(&a).len();
+        for req in [
+            get_attachment(&a, mid),
+            get_attachment(&b, qid),
+            undo_request(&a, Some(mid.into())),
+            withdraw.clone(),
+        ] {
+            let err = ref_server::api::handle(&hub, &conn, req).await.unwrap_err();
+            assert_eq!(err.code, Some(code));
+        }
+        assert_eq!(messages(&a).len(), before);
+        assert_eq!(messages(&a)[0].raw_text(), text);
+        assert_eq!(b.lock().queue[0].id, qid);
+        // A pre-upgrade inline image must survive independently of the depot.
+        let old = ref_server::session::user_message(
+            MessageSource::Human,
+            "old".into(),
+            vec![legacy.clone()],
+        );
+        ref_server::engine::submit(&hub, &a, old);
+        wait_idle(&a).await;
+        let json = m.bodies().last().unwrap().to_string();
+        assert!(json.contains(text) && json.contains("[image unavailable]"));
+        assert!(json.contains(&legacy.data) && json.contains(&other.data));
+        assert!(!json.contains(&shared.data) && !json.contains(&STANDARD.encode(&changed)));
+        assert_eq!(json.matches("file:///").count(), 1);
+        assert!(json.contains("![image4](file:///"));
+        if code == "attachment_missing" {
+            call(&hub, &conn, retry.clone()).await;
+            wait_idle(&a).await;
+            for get in [get_attachment(&a, mid), get_attachment(&b, qid)] {
+                assert!(call(&hub, &conn, get).await["image"] == json!(shared));
+            }
+        } else {
+            let failed = ref_server::api::handle(&hub, &conn, retry.clone()).await;
+            assert!(failed.is_err());
+            assert!(std::fs::read(&path).unwrap() == changed);
+        }
+    }
+    let permissions = std::fs::metadata(&path).unwrap().permissions();
+    make_writable(&path);
+    std::fs::write(&path, STANDARD.decode(&shared.data).unwrap()).unwrap();
+    std::fs::set_permissions(&path, permissions).unwrap();
+    let restored = call(&hub, &conn, withdraw).await;
+    assert!(restored["images"] == json!([shared]));
+    release.send(()).unwrap();
+    wait_idle(&b).await;
+    let r = call(&hub, &conn, get_attachment(&a, mid)).await;
+    assert!(r["image"] == json!(shared));
+}
+
+#[tokio::test]
+async fn attachment_retries_recheck_objects_for_turns_and_summaries() {
+    let _fixture = ATTACHMENT_FIXTURE.lock().await;
+    for compact in [false, true] {
+        let m = mock(Arc::new(move |n, _| {
+            if n == usize::from(compact) {
+                Reply::StatusWithHeaders(
+                    429,
+                    vec![("retry-after".into(), "30".into())],
+                    r#"{"error":{"message":"slow down"}}"#.into(),
+                )
+            } else {
+                Reply::Text("ok".into())
+            }
+        }))
+        .await;
+        let (hub, work) = hub(vision_config(&m), "attachment-retry");
+        let s = session(&hub, &work, MAIN_SESSION, BUILD).await;
+        let img = tiny_png(31);
+        let req = image_prompt(&s, "retry", std::slice::from_ref(&img));
+        call(&hub, &hello_conn(&hub), req).await;
+        if compact {
+            wait_idle(&s).await;
+            ref_server::engine::start_custom_run(&hub, &s, ref_server::compaction::manual).unwrap();
+        }
+        wait_session(&s, "retrying", |s| {
+            matches!(s.lock().info.status, SessionStatus::Retrying { .. })
+        })
+        .await;
+        let path = original_path(&hub, &img);
+        make_writable(&path);
+        std::fs::remove_file(path).unwrap();
+        assert!(ref_server::engine::retry_now(&s));
+        wait_idle(&s).await;
+        let bodies = m.bodies();
+        assert_eq!(bodies.len(), 2 + usize::from(compact));
+        let first = bodies[usize::from(compact)].to_string();
+        assert!(first.contains(&img.data));
+        assert_eq!(first.contains("file:///"), !compact);
+        let second = bodies.last().unwrap().to_string();
+        assert!(!second.contains("file:///") && !second.contains("base64,"));
+        assert!(second.contains("[image unavailable]"));
+    }
+}
+
+#[tokio::test]
+async fn changed_attachment_permissions_abort_retry_before_sending() {
+    let _fixture = ATTACHMENT_FIXTURE.lock().await;
+    let m = mock(Arc::new(|_, _| {
+        Reply::StatusWithHeaders(
+            429,
+            vec![("retry-after".into(), "30".into())],
+            r#"{"error":{"message":"slow down"}}"#.into(),
+        )
+    }))
+    .await;
+    let (hub, work) = hub(vision_config(&m), "attachment-config");
+    let s = session(&hub, &work, MAIN_SESSION, BUILD).await;
+    let req = image_prompt(&s, "retry", &[tiny_png(30)]);
+    call(&hub, &hello_conn(&hub), req).await;
+    wait_session(&s, "retrying", |s| {
+        matches!(s.lock().info.status, SessionStatus::Retrying { .. })
+    })
+    .await;
+    Arc::make_mut(&mut s.lock().cfg).permission = perms(json!({"read": "deny"}));
+    assert!(ref_server::engine::retry_now(&s));
+    wait_idle(&s).await;
+    assert_eq!(m.count(), 1);
+    assert!(s.info().last_error.unwrap().contains("please retry"));
+}
+
 #[tokio::test]
 async fn frontends_get_image_stubs_and_undo_returns_the_bytes() {
+    let _fixture = ATTACHMENT_FIXTURE.lock().await;
     let m = mock(Arc::new(|n, _| match n {
         0 => Reply::Tools(vec![tool(
             "c1",
@@ -2139,26 +2588,14 @@ async fn frontends_get_image_stubs_and_undo_returns_the_bytes() {
         _ => Reply::Text("seen".into()),
     }))
     .await;
-    let mut cfg = config(&m.url);
-    cfg.providers
-        .get_mut("mock")
-        .unwrap()
-        .models
-        .get_mut("m")
-        .unwrap()
-        .images = true;
-    let (hub, work) = hub(cfg, "image-stubs");
+    let (hub, work) = hub(vision_config(&m), "image-stubs");
     let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
     png.extend_from_slice(b"tool screenshot bytes");
     std::fs::write(work.join("shot.png"), &png).unwrap();
     let s = session(&hub, &work, MAIN_SESSION, BUILD).await;
     let conn = hello_conn(&hub);
     conn.lock().fg.insert(s.id.clone());
-    let pasted = ref_proto::ImageData {
-        mime: "image/png".into(),
-        data: "UGFzdGVkSW1hZ2VCeXRlcw==".into(),
-        ..Default::default()
-    };
+    let pasted = tiny_png(10);
     let req = ref_proto::Request::Prompt {
         session_id: s.id.clone(),
         text: "look [Image 1]".into(),
@@ -2166,7 +2603,7 @@ async fn frontends_get_image_stubs_and_undo_returns_the_bytes() {
     };
     call(&hub, &conn, req).await;
     wait_idle(&s).await;
-    // The session keeps the bytes (the model gets them) ...
+    // Tool images stay inline; both kinds still reach the vision model.
     let tool_img = tool_parts(&s)
         .into_iter()
         .find_map(|p| match p {
@@ -2186,6 +2623,7 @@ async fn frontends_get_image_stubs_and_undo_returns_the_bytes() {
     let events = serde_json::to_string(&conn.out.drain()).unwrap();
     assert!(events.contains("image/png"), "image stubs are still sent");
     assert!(!events.contains(&pasted.data) && !events.contains(&tool_img.data));
+    assert!(!events.contains("blob:v1:") && !events.contains("file:///"));
     let snap = call(&hub, &conn, attach_request(&s, None)).await;
     // Stubs carry an id (and the decoded size); GetImage returns the bytes.
     let msgs: Vec<ref_proto::Message> =
@@ -2201,7 +2639,10 @@ async fn frontends_get_image_stubs_and_undo_returns_the_bytes() {
         .collect();
     assert_eq!(stubs.len(), 2);
     assert!(stubs.iter().all(|i| i.is_stub() && i.id.is_some()));
-    assert_eq!(stubs[0].size, Some(16), "\"PastedImageBytes\"");
+    assert_eq!(
+        stubs[0].size,
+        Some(STANDARD.decode(&pasted.data).unwrap().len() as u64)
+    );
     assert_eq!(stubs[1].size, Some(png.len() as u64));
     let get = |id: &str| ref_proto::Request::GetImage {
         session_id: s.id.clone(),
@@ -2228,18 +2669,13 @@ async fn frontends_get_image_stubs_and_undo_returns_the_bytes() {
             && !snap.contains(&pasted.data)
             && !snap.contains(&tool_img.data)
     );
-    assert!(
-        hub.store
-            .load(&s.id)
-            .unwrap()
-            .messages
-            .iter()
-            .any(|m| serde_json::to_string(m).unwrap().contains(&pasted.data)),
-        "saved with bytes"
-    );
+    assert!(!snap.contains("blob:v1:") && !snap.contains("file:///"));
+    check_original(&hub, &s, &pasted);
     // Session closed: the image is read from the store.
     ref_server::ops::close_session(&hub, &s).await;
     assert!(hub.session(&s.id).is_none());
+    let r = call(&hub, &conn, get(stubs[0].id.as_deref().unwrap())).await;
+    assert!(r["image"] == json!(pasted));
     let r = call(&hub, &conn, get(stubs[1].id.as_deref().unwrap())).await;
     assert_eq!(r["image"]["data"], tool_img.data.as_str());
     let r = call(&hub, &conn, attach_request(&s, None)).await;
@@ -2365,21 +2801,13 @@ async fn history_is_served_in_pages() {
 
 #[tokio::test]
 async fn stated_image_limit_is_learned_and_the_request_resent() {
-    use base64::Engine as _;
+    let _fixture = ATTACHMENT_FIXTURE.lock().await;
     let m = mock(Arc::new(|n, _| match n {
         0 => Reply::Status(400, r#"{"error":{"message":"messages.0.content.1.image.source.base64.data: At least one of the image dimensions exceed max allowed size: 1000 pixels"}}"#.into()),
         _ => Reply::Text("seen".into()),
     }))
     .await;
-    let mut cfg = config(&m.url);
-    cfg.providers
-        .get_mut("mock")
-        .unwrap()
-        .models
-        .get_mut("m")
-        .unwrap()
-        .images = true;
-    let (hub, work) = hub(cfg, "image-limit");
+    let (hub, work) = hub(vision_config(&m), "image-limit");
     let s = session(&hub, &work, MAIN_SESSION, BUILD).await;
     let conn = hello_conn(&hub);
     let mut png = Vec::new();
@@ -2418,12 +2846,10 @@ async fn stated_image_limit_is_learned_and_the_request_resent() {
     };
     assert_eq!(sent(&bodies[0]), (1200, 300));
     assert_eq!(sent(&bodies[1]), (1000, 250));
-    // The session keeps the original.
-    assert!(
-        serde_json::to_string(&messages(&s))
-            .unwrap()
-            .contains(&pasted.data)
-    );
+    for b in &bodies {
+        assert_eq!(b.to_string().matches("![image1](file:///").count(), 1);
+    }
+    check_original(&hub, &s, &pasted);
 }
 
 #[tokio::test]

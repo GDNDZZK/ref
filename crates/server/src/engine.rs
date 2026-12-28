@@ -1,7 +1,7 @@
 //! Agent loop: prompt submission, LLM streaming with retry, tool batch execution
 //! (permission, delay, abort), must_report reminders, compaction hand-off.
 
-use crate::convert::{parse_tool_input, partial_purpose, to_chat};
+use crate::convert::{draft, parse_tool_input, partial_purpose};
 use crate::hub::Hub;
 use crate::session::{
     PendingDelay, PendingPerm, PermReply, REMINDER_PREFIX, RunHandle, Session, SessionState,
@@ -74,6 +74,7 @@ pub(crate) struct Prep {
     pub(crate) model: Model,
     pub(crate) model_ref: ModelRef,
     pub(crate) agent: String,
+    cwd: String,
     pub(crate) system: Vec<String>,
     pub(crate) tools: Vec<Entry>,
 }
@@ -98,34 +99,76 @@ pub(crate) struct ToolCallRef {
 /// Deliver a user-role message. Idle sessions start a run; busy ones queue it until the next
 /// safe point. Returns true when queued.
 pub fn submit(hub: &Arc<Hub>, s: &Arc<Session>, msg: Message) -> bool {
-    let queued = {
-        let mut st = s.lock();
-        maybe_title(hub, s, &mut st, &msg);
-        if st.run.is_some() {
-            st.queue.push_back(msg);
-            emit_queue(hub, s, &st);
-            true
-        } else {
-            hub.emit_message(&s.id, &msg);
-            st.push_message(msg);
-            start_run_locked(hub, s, &mut st);
-            false
-        }
-    };
+    let queued = submit_locked(hub, s, &mut s.lock(), msg);
     crate::ops::persist(hub, s);
     queued
+}
+
+fn live(hub: &Hub, s: &Arc<Session>, st: &SessionState) -> bool {
+    !st.closed
+        && !hub.shutdown.is_cancelled()
+        && hub.session(&s.id).is_some_and(|now| Arc::ptr_eq(&now, s))
+}
+
+/// Ingestion can race close/reopen. Do not deliver to a detached session.
+pub(crate) fn submit_prompt(
+    hub: &Arc<Hub>,
+    s: &Arc<Session>,
+    msg: Message,
+) -> Result<bool, String> {
+    let queued = {
+        let mut st = s.lock();
+        if !live(hub, s, &st) {
+            return Err("Session is no longer available.".into());
+        }
+        submit_locked(hub, s, &mut st, msg)
+    };
+    crate::ops::persist(hub, s);
+    Ok(queued)
+}
+
+fn submit_locked(hub: &Arc<Hub>, s: &Arc<Session>, st: &mut SessionState, msg: Message) -> bool {
+    maybe_title(hub, s, st, &msg);
+    if st.run.is_some() {
+        st.queue.push_back(msg);
+        emit_queue(hub, s, st);
+        true
+    } else {
+        hub.emit_message(&s.id, &msg);
+        st.push_message(msg);
+        start_run_locked(hub, s, st);
+        false
+    }
+}
+
+/// Compare exactly the attachment bindings restored outside the session lock.
+pub(crate) fn same_prompt(a: &Message, b: &Message) -> bool {
+    fn bindings(m: &Message) -> impl Iterator<Item = (usize, &ref_proto::ImageData, Option<&str>)> {
+        m.parts.iter().enumerate().filter_map(|(i, p)| match p {
+            Part::Image { image, name } => Some((i, image, name.as_deref())),
+            _ => None,
+        })
+    }
+    a.id == b.id && a.role == b.role && a.source == b.source && bindings(a).eq(bindings(b))
 }
 
 /// Withdraw a queued message before it is delivered. Returns `None` when it is no longer queued
 /// (already delivered, or unknown). The queue is drained under the same lock, so a message is
 /// either removed here or delivered, never both.
-pub(crate) fn remove_queued(hub: &Arc<Hub>, s: &Arc<Session>, message_id: &str) -> Option<Message> {
+pub(crate) fn remove_queued(
+    hub: &Arc<Hub>,
+    s: &Arc<Session>,
+    expected: &Message,
+) -> Option<Message> {
     let removed = {
         let mut st = s.lock();
+        if !live(hub, s, &st) {
+            return None;
+        }
         let removed = st
             .queue
             .iter()
-            .position(|m| m.id == message_id)
+            .position(|m| same_prompt(m, expected))
             .and_then(|i| st.queue.remove(i));
         if removed.is_some() {
             emit_queue(hub, s, &st);
@@ -248,7 +291,21 @@ pub fn run_tool_now(s: &Session, call_id: Option<&str>) -> bool {
 
 /// Abort the current run (Esc). Pending permissions resolve as denied.
 pub fn abort(hub: &Arc<Hub>, s: &Arc<Session>, by_user: bool) {
+    abort_locked(hub, s, &mut s.lock(), by_user);
+}
+
+/// Restoring attachments may outlive the run Undo meant to stop. Also avoid
+/// aborting into a nonempty queue: `finish_run` could deliver it and restart.
+pub(crate) fn abort_for_undo(hub: &Arc<Hub>, s: &Arc<Session>, run_id: u64) -> bool {
     let mut st = s.lock();
+    if !live(hub, s, &st) || !st.queue.is_empty() || st.run.as_ref().map(|r| r.id) != Some(run_id) {
+        return false;
+    }
+    abort_locked(hub, s, &mut st, true);
+    true
+}
+
+fn abort_locked(hub: &Arc<Hub>, s: &Arc<Session>, st: &mut SessionState, by_user: bool) {
     if let Some(r) = &st.run {
         r.cancel.cancel();
     }
@@ -272,7 +329,7 @@ pub fn abort(hub: &Arc<Hub>, s: &Arc<Session>, by_user: bool) {
             },
         );
     }
-    crate::question::clear(hub, s, &mut st);
+    crate::question::clear(hub, s, st);
 }
 
 /// Wait (bounded) until the session has no run.
@@ -680,11 +737,12 @@ pub(crate) async fn prepare(
         let home = hub.opts.home.clone();
         let cfg2 = cfg.clone();
         let agent2 = agent.clone();
+        let prompt_cwd = cwd.clone();
         let parts = tokio::task::spawn_blocking(move || {
             crate::prompt::build(&crate::prompt::PromptInput {
                 cfg: &cfg2,
                 agent: &agent2,
-                cwd: std::path::Path::new(&cwd),
+                cwd: std::path::Path::new(&prompt_cwd),
                 home: home.as_deref(),
                 mcp_instructions,
             })
@@ -693,7 +751,7 @@ pub(crate) async fn prepare(
         .map_err(|e| format!("building the system prompt failed: {e}"))?;
         {
             let mut st = s.lock();
-            if Arc::ptr_eq(&st.cfg, &cfg) && st.info.agent == agent {
+            if Arc::ptr_eq(&st.cfg, &cfg) && st.info.agent == agent && st.info.cwd == cwd {
                 st.system = Some(parts.clone());
             }
         }
@@ -706,19 +764,57 @@ pub(crate) async fn prepare(
         model,
         model_ref,
         agent,
+        cwd,
         system,
         tools,
     })
 }
 
-fn build_request(s: &Arc<Session>, prep: &Prep) -> ref_llm::Request {
-    let st = s.lock();
-    ref_llm::Request {
+/// Recheck the session and the exact configuration used to resolve the recipient
+/// after asynchronous preparation, including on retries and after compaction.
+pub(crate) fn check_request(
+    hub: &Hub,
+    s: &Arc<Session>,
+    st: &SessionState,
+    prep: &Prep,
+) -> Result<(), String> {
+    if !live(hub, s, st)
+        || !Arc::ptr_eq(&st.cfg, &prep.cfg)
+        || st.info.agent != prep.agent
+        || st.info.model != prep.model_ref
+        || st.info.cwd != prep.cwd
+    {
+        return Err("Session or model configuration changed; please retry.".into());
+    }
+    Ok(())
+}
+
+async fn build_request(
+    hub: &Arc<Hub>,
+    s: &Arc<Session>,
+    prep: &Prep,
+) -> Result<ref_llm::Request, String> {
+    let draft = draft(&s.lock().messages, prep.model.images);
+    let show_paths = !draft.slots.is_empty()
+        && !hub.opts.is_mock
+        && hub.opts.sandbox_cwd.is_none()
+        && prep
+            .tools
+            .iter()
+            .any(|e| matches!(e.kind, Kind::Builtin) && e.def.name == "read");
+    let messages = crate::images::prepare_attachments(
+        hub.store.clone(),
+        draft,
+        prep.cfg.clone(),
+        show_paths.then(|| prep.agent.clone()),
+    )
+    .await?;
+    Ok(ref_llm::Request {
         system: prep.system.clone(),
-        messages: to_chat(&st.messages, prep.model.images),
+        messages,
         tools: prep.tools.iter().map(|e| e.def.clone()).collect(),
         session_id: s.id.clone(),
-    }
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -783,13 +879,22 @@ async fn stream_with_retry(
     let mut prep_owned: Option<Prep> = None;
     loop {
         let p = prep_owned.as_ref().unwrap_or(prep);
-        let req = crate::images::clamp_request(build_request(s, p), &p.provider, &p.model).await;
+        let req = build_request(hub, s, p).await;
+        if cancel.is_cancelled() {
+            return Err(Outcome::Aborted);
+        }
+        let req = req.map_err(Outcome::Failed)?;
+        let req = crate::images::clamp_request(req, &p.provider, &p.model).await;
         let mut m = new_message(Role::Assistant, MessageSource::Human, vec![]);
         m.model = Some(p.model_ref.clone());
         m.agent = Some(p.agent.clone());
         let msg_id = m.id.clone();
         {
             let mut st = s.lock();
+            if cancel.is_cancelled() {
+                return Err(Outcome::Aborted);
+            }
+            check_request(hub, s, &st, p).map_err(Outcome::Failed)?;
             hub.emit_message(&s.id, &m);
             st.messages.push(m);
             hub.set_status(&mut st, SessionStatus::Busy);
