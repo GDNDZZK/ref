@@ -8,7 +8,7 @@ use ref_proto::{
     SessionInfo, SessionStatus, ToolState,
 };
 use ref_tools::HashStore;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
 use tokio::sync::{Notify, oneshot};
 use tokio_util::sync::CancellationToken;
@@ -51,6 +51,8 @@ pub struct SessionState {
     pub messages: Vec<Message>,
     /// User / peer messages that arrived while a run was active.
     pub queue: VecDeque<Message>,
+    /// Accepted messages held outside the queue until the handoff settles.
+    pub(crate) handoff_queue: Option<Arc<[Message]>>,
     pub run: Option<RunHandle>,
     /// Retained across idle so a second start and finish cannot look like the first.
     pub(crate) last_run_id: Option<u64>,
@@ -110,6 +112,7 @@ impl Session {
                 info,
                 messages,
                 queue: VecDeque::new(),
+                handoff_queue: None,
                 run: None,
                 last_run_id: None,
                 perms: Vec::new(),
@@ -141,29 +144,78 @@ impl Session {
         self.lock().info.clone()
     }
 
+    /// Inspection only. Writers must use `persisted_locked` and enqueue before unlocking.
     pub fn persisted(&self) -> Persisted {
         let st = self.lock();
-        let mut info = st.info.clone();
+        if let Some(snapshot) = st.persisted_locked() {
+            return snapshot;
+        }
+        // Keep both versions visible for inspection, never resolve a conflict by ID.
+        tracing::warn!("conflicting messages in handoff snapshot");
+        let mut all = st.messages.clone();
+        all.extend(st.handoff_queue.iter().flat_map(|q| q.iter()).cloned());
+        all.extend(st.queue.iter().cloned());
+        st.snapshot(all)
+    }
+}
+
+pub(crate) fn same_handoff_message(a: &Message, b: &Message) -> bool {
+    matches!((serde_json::to_vec(a), serde_json::to_vec(b)), (Ok(x), Ok(y)) if x == y)
+}
+
+fn with_handoff(
+    history: &[Message],
+    held: &[Message],
+    queue: &VecDeque<Message>,
+) -> Option<Vec<Message>> {
+    let mut seen = HashMap::new();
+    for m in history {
+        if seen.insert(&m.id, m).is_some() {
+            return None; // Never change the physical sequence of existing history.
+        }
+    }
+    let mut messages = history.to_vec();
+    for m in held.iter().chain(queue) {
+        if let Some(previous) = seen.insert(&m.id, m) {
+            if !same_handoff_message(previous, m) {
+                return None;
+            }
+            continue;
+        }
+        messages.push(m.clone());
+    }
+    Some(messages)
+}
+
+impl SessionState {
+    pub(crate) fn persisted_locked(&self) -> Option<Persisted> {
+        let messages = if let Some(held) = &self.handoff_queue {
+            with_handoff(&self.messages, held, &self.queue)?
+        } else {
+            let mut messages = self.messages.clone();
+            messages.extend(self.queue.iter().cloned());
+            messages
+        };
+        Some(self.snapshot(messages))
+    }
+
+    fn snapshot(&self, messages: Vec<Message>) -> Persisted {
+        let mut info = self.info.clone();
         info.live = false;
         info.attached = 0;
         info.status = SessionStatus::Idle;
         info.busy_since = None;
-        let mut messages = st.messages.clone();
-        // Queued messages were accepted from the user; keep them.
-        messages.extend(st.queue.iter().cloned());
         Persisted {
             info,
             messages,
-            reported: st.reported,
-            context_notice: st.context_notice,
-            model_explicit: st.model_explicit,
-            window_start_seq: st.window_start_seq,
-            force_persist: st.force_persist,
+            reported: self.reported,
+            context_notice: self.context_notice,
+            model_explicit: self.model_explicit,
+            window_start_seq: self.window_start_seq,
+            force_persist: self.force_persist,
         }
     }
-}
 
-impl SessionState {
     /// Append a message to the history, updating must_report bookkeeping.
     pub(crate) fn push_message(&mut self, msg: Message) {
         if msg.role == Role::User {
@@ -349,4 +401,24 @@ pub fn user_message(
     let mut message = new_message(Role::User, source, parts);
     message.time = now;
     message
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn handoff_snapshot_preserves_order_and_rejects_rebinding() {
+        let prompt = |text: &str| user_message(MessageSource::Human, text.into(), vec![]);
+        let history = [prompt("first")];
+        let held = [history[0].clone(), prompt("held")];
+        let mut queue = VecDeque::from([held[1].clone(), prompt("later")]);
+        let snapshot = with_handoff(&history, &held, &queue).expect("snapshot");
+        assert!(snapshot.iter().map(Message::raw_text).eq(["first", "held", "later"]));
+        queue[0].time += 1;
+        assert!(with_handoff(&history, &held, &queue).is_none());
+        queue[0] = prompt("other");
+        queue[0].id.clone_from(&history[0].id);
+        assert!(with_handoff(&history, &held, &queue).is_none());
+    }
 }

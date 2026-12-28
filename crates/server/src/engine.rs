@@ -240,6 +240,26 @@ pub(crate) fn resume_run(hub: &Arc<Hub>, s: &Arc<Session>) {
     start_run_locked(hub, s, &mut st);
 }
 
+fn queue_should_restart(st: &SessionState) -> bool {
+    let has_redirect = st
+        .queue
+        .iter()
+        .any(|m| matches!(m.source, MessageSource::Human | MessageSource::Spawn { .. }));
+    !st.closed && (!st.user_aborted || has_redirect)
+}
+
+/// Handoff rollback can race both the original run's exit and a replacement run.
+pub(crate) fn resume_restored_run(hub: &Arc<Hub>, s: &Arc<Session>, run_id: u64) {
+    let mut st = s.lock();
+    if !live(hub, s, &st) || st.last_run_id != Some(run_id) || st.run.is_some() {
+        return;
+    }
+    if st.handoff_queue.is_some() || st.queue.is_empty() || !queue_should_restart(&st) {
+        return;
+    }
+    start_run_locked(hub, s, &mut st);
+}
+
 /// Start an arbitrary task as the session's run (used for manual compaction).
 pub fn start_custom_run<F, Fut>(hub: &Arc<Hub>, s: &Arc<Session>, f: F) -> Result<(), String>
 where
@@ -496,11 +516,7 @@ fn finish_run(hub: &Arc<Hub>, s: &Arc<Session>, id: u64, completed: bool) {
         if !st.queue.is_empty() {
             // After a user abort, a prompt the user typed while busy is the redirect they want
             // answered ("type a correction, then interrupt"); peer messages alone do not restart.
-            let has_human = st
-                .queue
-                .iter()
-                .any(|m| matches!(m.source, MessageSource::Human | MessageSource::Spawn { .. }));
-            if st.closed || (st.user_aborted && !has_human) {
+            if !queue_should_restart(&st) {
                 while let Some(m) = st.queue.pop_front() {
                     hub.emit_message(&s.id, &m);
                     st.push_message(m);
