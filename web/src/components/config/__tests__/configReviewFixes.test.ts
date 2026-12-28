@@ -1362,6 +1362,154 @@ describe('Visual options JSON editors, inline renames, and ConfigDialog validati
     wrapper.unmount()
   })
 
+  const argDraft = '.mcp-args-editor .add-row input'
+  const argItem = '.mcp-args-editor .item-row input'
+  const pasteInput = '.paste-row input'
+
+  it.each(['paste', 'clear', 'args-immediate', 'args-tick'])(
+    'first command source wins before render #%#',
+    async (scenario: string): Promise<void> => {
+      const a = { type: 'local', command: ['tool', 'old'] }
+      const host = await mountConfigDialog({ mcp: { a } }, 'mcp')
+      const { wrapper } = host
+      try {
+        await expandCard(host, 'a')
+        const section = wrapper.getComponent(McpSection)
+        const list = wrapper.getComponent(StringListEditor)
+        const paste = wrapper.get(pasteInput).element as HTMLInputElement
+        const args = wrapper.get(argDraft).element as HTMLInputElement
+        const item = wrapper.get(argItem).element as HTMLInputElement
+        const argsFirst = scenario.startsWith('args-')
+        const first = argsFirst ? args : paste
+        const second = argsFirst ? paste : args
+        inputEvent(first, argsFirst ? '--arg' : 'other command')
+        expect(second.disabled).toBe(false)
+        inputEvent(second, argsFirst ? 'other command' : '--arg')
+        const immediate = second.value
+        if (scenario !== 'args-immediate') {
+          await nextTick()
+          expect(wrapper.get(pasteInput).element).toBe(paste)
+          expect(wrapper.get(argDraft).element).toBe(args)
+          expect(wrapper.get(argItem).element).toBe(item)
+          expect(second.disabled).toBe(true)
+          expect(wrapper.get('.card [role="status"]').text()).not.toBe('')
+        }
+        const retained = { immediate, second: second.value, first: first.value, old: item.value }
+        expect(list.emitted('update:modelValue')).toBeUndefined()
+        expect(section.emitted('update:doc')).toBeUndefined()
+        let command = argsFirst ? [...a.command, '--arg'] : ['other', 'command']
+        if (scenario === 'clear') {
+          await wrapper.get(pasteInput).setValue('')
+          await shortcut()
+          expectNoRequest(host)
+          expect(wrapper.findAll(argItem)).toHaveLength(1)
+          expect(wrapper.get(argDraft).element).toBe(args)
+          expect(args.value).toBe('')
+          await wrapper.get(argDraft).setValue('--ok')
+          command = [...a.command, '--ok']
+        }
+        expect(retained).toEqual({
+          immediate: '',
+          second: '',
+          first: argsFirst ? '--arg' : 'other command',
+          old: 'old',
+        })
+        const saving = shortcut()
+        const updates = section.emitted('update:doc')?.length ?? 0
+        await saving
+        expect(updates).toBe(1)
+        await expectSaved(host, { mcp: { a: { ...a, command } } })
+      } finally {
+        wrapper.unmount()
+      }
+    },
+  )
+
+  it.each(['item', 'move', 'remove', 'exec-input-blur', 'split', 'invalid', 'direct', 'empty', 'spaces'])(
+    'paste locks competing mutations only #%#',
+    async (scenario: string): Promise<void> => {
+      const exec = scenario === 'split' ? 'tool sub' : 'tool'
+      const a = { type: 'local', command: [exec, 'old', 'tail'] }
+      const b = { command: ['next'] }
+      const host = await mountConfigDialog({ mcp: { a, b } }, 'mcp')
+      const { wrapper } = host
+      try {
+        await expandCard(host, 'a')
+        await expandCard(host, 'b')
+        const card = () => cardOf(host, 'a')
+        const section = wrapper.getComponent(McpSection)
+        const list = wrapper.findAllComponents(StringListEditor)[0]!
+        const items = () => card().findAll(argItem).map((row) => row.element as HTMLInputElement)
+        const rows = items()
+        const executable = card().get('.mcp-exec-input').element as HTMLInputElement
+        const paste = card().get(pasteInput).element as HTMLInputElement
+        const invalid = scenario === 'invalid' || scenario === 'spaces'
+        const raw = scenario === 'invalid' ? '""' : scenario === 'spaces' ? '   ' : 'other command'
+        if (scenario === 'empty') await card().get(argItem).setValue('')
+        const before = section.emitted('update:doc')?.length ?? 0
+        const changes = list.emitted('update:modelValue')?.length ?? 0
+        const expected = scenario === 'empty' ? ['', 'tail'] : ['old', 'tail']
+        const move = card().findAll('.item-row')[1]!.get('button').element as HTMLButtonElement
+        const remove = card().get('.item-row .danger').element as HTMLButtonElement
+        const split = card().element.querySelector<HTMLButtonElement>('.warn-banner button')
+        inputEvent(paste, raw)
+        if (scenario === 'move') move.click()
+        else if (scenario === 'remove') remove.click()
+        else if (scenario === 'split') split!.click()
+        else if (scenario === 'direct') list.vm.$emit('update:modelValue', ['late'])
+        else if (scenario === 'exec-input-blur') {
+          inputEvent(executable, 'late ')
+          expect(executable.value).toBe(exec)
+          executable.value = 'late '
+          executable.dispatchEvent(new Event('blur'))
+        } else {
+          inputEvent(rows[0]!, 'late')
+        }
+        expect(executable.value).toBe(exec)
+        expect(rows.map((row) => row.value)).toEqual(expected)
+        await nextTick()
+        expect(section.emitted('update:doc')?.length ?? 0).toBe(before)
+        expect(list.emitted('update:modelValue')?.length ?? 0).toBe(changes + Number(scenario === 'direct'))
+        expect(items().map((row) => row.value)).toEqual(expected)
+        items().forEach((row, i) => expect(row).toBe(rows[i]))
+        expect(card().get('.mcp-exec-input').element).toBe(executable)
+        expect(executable.value).toBe(exec)
+        expect(card().get(pasteInput).element).toBe(paste)
+        expect(paste.value).toBe(raw)
+        if (invalid) {
+          await checkBlocked(host)
+          await card().get(pasteInput).setValue('other command')
+        }
+        await cardOf(host, 'b').get('.mcp-exec-input').setValue('changed')
+        await card().get(addPair).trigger('click')
+        await card().get('.key-input').setValue('K')
+        await card().get('.paste-row button').trigger('click')
+        await shortcut()
+        const updated = { ...a, command: ['other', 'command'], environment: { K: '' } }
+        await expectSaved(host, { mcp: { a: updated, b: { command: ['changed'] } } })
+      } finally {
+        wrapper.unmount()
+      }
+    },
+  )
+
+  it('keeps provider list entry independent of MCP command arbitration', async (): Promise<void> => {
+    const host = await mountConfigDialog({ provider: { p: {} } }, 'providers')
+    const { wrapper } = host
+    try {
+      await expandCard(host, 'p')
+      await wrapper.get(providerEnv).setValue('ENV_ONE')
+      await wrapper.get(providerEnv).trigger('keydown', { key: 'Enter', isComposing: true })
+      expect(wrapper.find('.item-row').exists()).toBe(false)
+      await wrapper.get(providerEnv).trigger('keydown.enter')
+      expect((wrapper.get('.item-row input').element as HTMLInputElement).value).toBe('ENV_ONE')
+      await shortcut()
+      await expectSaved(host, { provider: { p: { env: ['ENV_ONE'] } } })
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
   it('switches a repaired card both ways without rewriting other fields', async () => {
     const a = { type: 'local', command: ['tool', 'old'], env: { K: 'v' }, other: 1 }
     const { wrapper, saveConfigFile } = await mountConfigDialog({ mcp: { a } }, 'mcp')
