@@ -1182,6 +1182,9 @@ fn check_unpublished(root: &Locked, state: &State, tx: &Txn) -> R<()> {
     if state.current.is_none() { prove(fs::only_children(&root.app, &[CONTROL])?)? }
     if let Some(new) = &tx.candidate {
         prove(diff(root, state.current.as_ref(), new)? == tx.ops)?;
+    } else if tx.new.is_none() {
+        // A partial ZIP moved aside for inspection is no longer a deletion target.
+        return verify_work(root, tx, Layout::ClearNew);
     }
     verify_work(root, tx, Layout::Before)
 }
@@ -1841,10 +1844,117 @@ mod tests {
         assert!(plan(Some(&old), &dir).is_err());
         assert!(plan(Some(&dir), &old).is_err());
         assert!(plan(Some(&old), &manifest(&[("OLD", test_file(8))])).is_err());
+
+        let (staged, prepared, committed) = transition();
+        for state in [&staged, &prepared, &committed] { state.validate().unwrap(); }
+        prepared.follows(&staged).unwrap();
+        committed.follows(&prepared).unwrap();
+        let mut wrong = prepared.clone();
+        wrong.pending.as_mut().unwrap().tx_id = Id([42; 16]);
+        wrong.validate().unwrap();
+        assert!(wrong.follows(&staged).is_err());
+        let mut wrong = committed.clone();
+        wrong.current.as_mut().unwrap().generation += 1;
+        assert!(wrong.validate().is_err());
+        assert!(wrong.follows(&prepared).is_err());
+        let mut wrong = committed.clone();
+        wrong.last.as_mut().unwrap().decision = Decision::RolledBack;
+        assert!(wrong.validate().is_err());
+        let mut wrong = staged.clone();
+        wrong.pending.as_mut().unwrap().ops[0].absent = true;
+        assert!(wrong.validate().is_err());
+        let mut wrong = staged.clone();
+        wrong.pending.as_mut().unwrap().ops.swap(0, 1);
+        assert!(wrong.validate().is_err());
+        let mut wrong = prepared.clone();
+        wrong.seq += 2;
+        assert!(wrong.follows(&staged).is_err());
+    }
+
+    fn transition() -> (State, State, State) {
+        let new = manifest(&[
+            ("ref.exe", test_file(1)), ("ref-web.exe", test_file(2)),
+            ("ref-server.exe", test_file(3)), ("ref-gui.exe", test_file(4)),
+        ]);
+        let mut staged = State::initial(Id([17; 16]));
+        staged.seq = 10;
+        let tx = Txn {
+            tx_id: Id([18; 16]), generation: 0, spec: new.spec.clone(), old_display: new.version().into(),
+            directory: Some(test_id(5)), new: Some(test_id(6)), old: Some(test_id(7)),
+            archive: Some(FileRec { id: test_id(8), bytes: 42, sha256: new.spec.archive_sha256 }),
+            updater: None, ops: plan(None, &new).unwrap(), candidate: Some(new),
+        };
+        staged.pending = Some(tx.clone());
+        let mut prepared = staged.clone();
+        prepared.seq += 1;
+        prepared.phase = Phase::Prepared;
+        let mut committed = prepared.clone();
+        committed.seq += 1;
+        committed.phase = Phase::Committed;
+        committed.entry_open = true;
+        let mut tx = committed.pending.take().unwrap();
+        committed.current = tx.candidate.take();
+        committed.last = Some(tx.outcome(Decision::Committed, None));
+        committed.garbage = Some(Garbage::Switch(tx));
+        (staged, prepared, committed)
+    }
+
+    #[test]
+    fn ready_gate() {
+        let (staged, prepared, committed) = transition();
+        let mut heavy = committed.clone();
+        heavy.phase = Phase::Ready;
+        heavy.seq += 1;
+        heavy.follows(&committed).unwrap();
+        for state in [&staged, &prepared, &committed, &heavy] { assert!(!state.ready()); }
+        let mut ready = heavy.clone();
+        ready.seq += 1;
+        ready.garbage = None;
+        ready.follows(&heavy).unwrap();
+        assert!(ready.ready() && check_update(&ready).is_err());
+        let mut sealed = ready.clone();
+        sealed.seq += 1;
+        sealed.entry_open = false;
+        sealed.follows(&ready).unwrap();
+        assert!(sealed.ready() && check_update(&sealed).is_ok());
+        let mut reopened = ready;
+        reopened.seq = sealed.seq + 1;
+        assert!(reopened.follows(&sealed).is_err());
+        sealed.phase = Phase::Preparing;
+        assert!(!sealed.ready() && sealed.validate().is_err());
+        let mut a = test_id(1);
+        a.volume = 1 << 53;
+        assert_ne!(a, FileId { volume: a.volume + 1, ..a });
     }
 
     #[test]
     fn remove_twice() {
+        let (_, _, mut ready) = transition();
+        ready.phase = Phase::Ready;
+        ready.garbage = None;
+        let mut removing = ready.clone();
+        removing.seq += 1;
+        removing.phase = Phase::Removing;
+        removing.removal = Some(Removal {
+            confirmed: entries::EntryFlags::default(), digest: Digest([1; 32]),
+        });
+        removing.validate().unwrap();
+        removing.follows(&ready).unwrap();
+        let mut removed = removing.clone();
+        removed.phase = Phase::RemovedPayload;
+        removed.seq += 1;
+        removed.follows(&removing).unwrap();
+        removed.removal.as_mut().unwrap().digest = Digest([2; 32]);
+        assert!(removed.follows(&removing).is_err());
+        removed.removal = removing.removal;
+        removed.removal.as_mut().unwrap().confirmed.added = true;
+        assert!(removed.follows(&removing).is_err());
+        removed.removal = removing.removal;
+        removed.current.as_mut().unwrap().items.clear();
+        assert!(removed.follows(&removing).is_err());
+        #[cfg(ref_setup_fixture)]
+        let local = PathBuf::from(env!("REF_SETUP_FIXTURE_ROOT"));
+        #[cfg(not(ref_setup_fixture))]
         let local = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap());
         let parent = required(&local, Mode::Read).unwrap();
         let name = format!("ref-{:032x}", rand::random::<u128>());
@@ -1867,6 +1977,278 @@ mod tests {
         drop(directory);
         assert!(reclaim(&parent, &name, &expected_dir).unwrap());
         assert!(reclaim(&parent, &name, &expected_dir).unwrap());
+    }
+
+    #[cfg(ref_setup_fixture)]
+    fn fixture_root() -> &'static Path {
+        let root = Path::new(env!("REF_SETUP_FIXTURE_ROOT"));
+        assert!(root.is_absolute() && root.parent().is_some());
+        root
+    }
+
+    #[cfg(ref_setup_fixture)]
+    fn overwrite(path: &Path, bytes: &[u8]) {
+        let node = required(path, Mode::SlotWrite).unwrap();
+        assert_eq!(node.file().metadata().unwrap().len(), bytes.len() as u64);
+        node.file().write_all(bytes).unwrap();
+        node.file().sync_all().unwrap();
+        assert_eq!(digest(node.file()).unwrap().0, Sha256::digest(bytes)[..]);
+    }
+
+    #[cfg(ref_setup_fixture)]
+    #[test]
+    fn frozen_removal() {
+        let app = fixture_root().join("frozen_removal/ref");
+        let owner = identity(&app).unwrap();
+        let path = owner.control_path().join("entries.json");
+        let original = std::fs::read(&path).unwrap();
+        let run = |action| maintain_bound(&owner, action, true);
+        let report = run(Action::RemovePlan).unwrap();
+        assert!(report.added && report.pending);
+        let state = store::read(&owner).unwrap();
+        assert_eq!(state.phase, Phase::Removing);
+        let flags = state.removal.unwrap().confirmed;
+        const FRAME: usize = 65536;
+        // Build other valid histories using the real writer on this same fixture file.
+        for other in [entries::EntryFlags::default(), entries::EntryFlags { sep: !flags.sep, ..flags }] {
+            let mut initial = original.clone();
+            let end = initial.len() - 1;
+            initial[FRAME..end].fill(b'\t');
+            overwrite(&path, &initial);
+            let root = lock(&owner, true).unwrap();
+            entries(&root, EntryAction::Plan(other)).unwrap();
+            entries(&root, EntryAction::Commit(other.added)).unwrap();
+            entries(&root, EntryAction::Shortcuts { desktop: false, menu: false }).unwrap();
+            let snapshot = entries::snapshot(&root, Mode::Read).unwrap();
+            assert!(snapshot.receipt.sealed);
+            assert_eq!(snapshot.receipt.confirmed, other);
+            assert!(frozen(&state, &snapshot).is_err());
+            drop(snapshot);
+            drop(root);
+            for action in [Action::Check, Action::RemovePlan, Action::RemoveExecute] {
+                assert!(run(action).is_err());
+                assert_eq!(store::read(&owner).unwrap(), state);
+            }
+        }
+        let mut torn = original.clone();
+        let end = torn.len() - 1;
+        torn[3 * FRAME + 32..end].fill(b'\t');
+        overwrite(&path, &torn);
+        for action in [Action::Check, Action::RemovePlan, Action::RemoveExecute] {
+            assert!(run(action).is_err());
+        }
+        overwrite(&path, &original);
+        assert!(run(Action::Check).unwrap().added);
+        assert!(run(Action::RemovePlan).unwrap().added);
+        assert_eq!(store::read(&owner).unwrap(), state);
+    }
+
+    #[cfg(ref_setup_fixture)]
+    fn fixture_zip(n: u8) -> (Node, PackageSpec) {
+        let tag = format!("v0.0.{n}");
+        let archive_name = format!("ref-all-{tag}-{TARGET}.zip");
+        let zip = required(&fixture_root().join(&archive_name), Mode::Read).unwrap();
+        let spec = PackageSpec {
+            archive_sha256: archive_digest(zip.file()).unwrap(), tag, archive_name,
+            display_version: format!("0.0.{n}"), target: TARGET.into(),
+        };
+        (zip, spec)
+    }
+
+    #[cfg(ref_setup_fixture)]
+    fn assert_pair(owner: &Identity, expected: Phase) {
+        let (zip, spec) = fixture_zip(1);
+        let package = package::inspect(zip.file(), &spec).unwrap();
+        let mut pair = Vec::new();
+        for i in 0..2 {
+            let node = owner.checked(&format!("owner.{i}"), owner.slots[i], false, Mode::Read).unwrap();
+            assert_eq!(node.file().metadata().unwrap().len(), 16 * 1024 * 1024);
+            let mut raw = vec![0; 48];
+            node.file().read_exact(&mut raw).unwrap();
+            let word = |at| u32::from_le_bytes(raw[at..at + 4].try_into().unwrap());
+            assert_eq!(&raw[..8], b"REFOWN01");
+            assert_eq!(word(8), 1);
+            let phase = word(12);
+            let seq = u64::from_le_bytes(raw[16..24].try_into().unwrap());
+            assert!(seq > 0 && (seq - 1) % 2 == i as u64);
+            assert_eq!(raw[24..40], owner.install_id.0);
+            assert_eq!(word(44), 0);
+            let len = word(40) as usize;
+            assert!((1..=16 * 1024 * 1024 - 80).contains(&len));
+            raw.resize(len + 80, 0);
+            node.file().read_exact(&mut raw[48..]).unwrap();
+            assert_eq!(raw[len + 48..], Sha256::digest(&raw[..len + 48])[..]);
+            let data: serde_json::Value = serde_json::from_slice(&raw[48..len + 48]).unwrap();
+            let state = store::decode(&raw, owner.install_id, i).unwrap().unwrap();
+            assert_eq!(store::frame(&state).unwrap(), raw);
+            assert_eq!(data["installId"], owner.install_id.to_string());
+            assert_eq!(data["seq"], seq);
+            assert_eq!(data["phase"], format!("{:?}", state.phase));
+            assert_eq!(phase, state.phase as u32);
+            let m = state.current().unwrap();
+            assert_eq!(m.generation, 1);
+            assert_eq!(m.spec, spec);
+            for exe in ENTRIES {
+                let file = package.files.iter().find(|f| f.path.as_str() == exe).unwrap();
+                let Item::File(record) = &m.items[&file.path] else { panic!("missing executable") };
+                assert_eq!(record.sha256, file.sha256);
+                assert!(record.matches(&required(&owner.app.join(exe), Mode::Read).unwrap()).unwrap());
+            }
+            pair.push(state);
+        }
+        pair.sort_by_key(|s| s.seq);
+        assert_eq!(pair[1].seq, pair[0].seq + 1);
+        assert_eq!(pair[1].phase, expected);
+        assert_eq!(store::read(owner).unwrap(), pair[1]);
+    }
+
+    #[cfg(ref_setup_fixture)]
+    fn evidence(app: &Path) -> (Vec<(FileId, Digest)>, String) {
+        let mut facts = Vec::new();
+        for name in ["identity.json", "owner.0", "owner.1", "entries.json"] {
+            let path = app.join(CONTROL).join(name);
+            let node = required(&path, Mode::Read).unwrap();
+            facts.push((node.id(), digest(node.file()).unwrap()));
+        }
+        let sentinel = required(&app.join("docs/mine.txt"), Mode::Read).unwrap();
+        facts.push((sentinel.id(), digest(sentinel.file()).unwrap()));
+        (facts, store::Key::existing(false).unwrap().display().unwrap())
+    }
+
+    #[cfg(ref_setup_fixture)]
+    static TRUSTED: std::sync::OnceLock<(Identity, Manifest)> = std::sync::OnceLock::new();
+
+    #[cfg(ref_setup_fixture)]
+    fn pin_probe(app: &Path) -> Vec<Node> {
+        let (owner, m) = TRUSTED.get().unwrap();
+        let mut pins = Vec::new();
+        let (zip, spec) = fixture_zip(1);
+        assert_eq!(spec, m.spec);
+        let pkg = package::inspect(zip.file(), &spec).unwrap();
+        for file in pkg.files {
+            let name = file.path.as_str();
+            if name != "ref-gui.exe" && !name.to_ascii_lowercase().ends_with(".dll") { continue }
+            let node = required(&app.join(name), Mode::Read).unwrap();
+            assert_eq!(file.sha256, digest(node.file()).unwrap());
+            if app == owner.app {
+                assert_eq!(node.ancestor(app), Some(owner.directory));
+                assert_eq!(node.id(), m.items[&file.path].id());
+            }
+            pins.push(node);
+        }
+        assert!(pins.iter().any(|node| node.path() == app.join("ref-gui.exe")));
+        pins
+    }
+
+    #[cfg(ref_setup_fixture)]
+    fn assert_start(app: &Path, expected: i32) {
+        let (owner, _) = TRUSTED.get().unwrap();
+        let _pins = pin_probe(app);
+        let before = evidence(&owner.app);
+        let exe = app.join("ref-gui.exe");
+        let result = match enter_product(&exe) {
+            Ok(Some(guard)) => { assert_eq!(guard.owner(), owner); 42 }
+            Ok(None) => 41,
+            Err(_) => 40,
+        };
+        assert_eq!(result, expected);
+        assert_eq!(evidence(&owner.app), before);
+        let status = std::process::Command::new(exe).current_dir(app).arg("--report").status().unwrap();
+        assert_eq!(status.code(), Some(expected));
+        assert_eq!(evidence(&owner.app), before);
+        assert_eq!(identity(&owner.app).unwrap(), *owner);
+    }
+
+    #[cfg(ref_setup_fixture)]
+    #[test]
+    fn start_vectors() {
+        use std::process::{Command, Stdio};
+
+        let app = fixture_root().join("generations/ref");
+        let owner = identity(&app).unwrap();
+        let state = store::read(&owner).unwrap();
+        TRUSTED.set((owner.clone(), state.current().unwrap().clone())).unwrap();
+        assert_pair(&owner, Phase::Ready);
+        assert_start(&app, 42);
+        {
+            let _pins = pin_probe(&app);
+            let mut child = Command::new(app.join("ref-gui.exe")).arg("--hold").current_dir(&app)
+                .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+            let mut signal = [0];
+            child.stdout.take().unwrap().read_exact(&mut signal).unwrap();
+            assert_eq!(&signal, b"R");
+            assert_start(&app, 42);
+            assert!(lock(&owner, true).is_err());
+            child.stdin.take().unwrap().write_all(b"Q").unwrap();
+            assert_eq!(child.wait().unwrap().code(), Some(42));
+        }
+        let exclusive = lock(&owner, true).unwrap();
+        assert_start(&app, 40);
+        drop(exclusive);
+        let portable = fixture_root().join("ref-all-v0.0.1-".to_owned() + TARGET);
+        assert_start(&portable, 41);
+        assert!(!portable.join(CONTROL).try_exists().unwrap());
+        let run = owner.control_path().join("run.lock");
+        let mut file = File::options().write(true).open(&run).unwrap();
+        file.write_all(b"unexpected").unwrap();
+        file.sync_all().unwrap();
+        drop(file);
+        assert_start(&app, 40);
+        let file = File::options().write(true).open(&run).unwrap();
+        file.set_len(0).unwrap();
+        file.sync_all().unwrap();
+        drop(file);
+        let (zip, spec) = fixture_zip(2);
+        let mut root = lock(&owner, false).unwrap();
+        let mut work = begin(&root, &spec).unwrap();
+        assert_start(&app, 40);
+        let mut input = zip.file();
+        input.rewind().unwrap();
+        io::copy(&mut input, &mut work.archive).unwrap();
+        cache(&root, work).unwrap();
+        assert_pair(&owner, Phase::Ready);
+        assert_start(&app, 42);
+        let cached = begin(&root, &spec).unwrap();
+        assert!(cached.cached);
+        let id = cached.tx_id;
+        prepare(&root, cached).unwrap();
+        assert_pair(&owner, Phase::Preparing);
+        drop(root);
+        assert_start(&app, 40);
+        let writer = owner.checked("writer.lock", owner.writer, false, Mode::Exclusive).unwrap();
+        assert_start(&app, 40);
+        drop(writer);
+        root = lock(&owner, true).unwrap();
+        let mut prepared = store::resync(&root).unwrap();
+        check_intent(&root, &prepared, id).unwrap();
+        prepared.phase = Phase::Prepared;
+        persist(&root, &mut prepared).unwrap();
+        drop(root);
+        assert_pair(&owner, Phase::Prepared);
+        assert_start(&app, 40);
+        let index = (prepared.seq - 1) % 2;
+        let slot = owner.control_path().join(format!("owner.{index}"));
+        let original = std::fs::read(&slot).unwrap();
+        let mut lie = original.clone();
+        assert_eq!(&lie[12..16], &4u32.to_le_bytes());
+        lie[12..16].copy_from_slice(&2u32.to_le_bytes());
+        let end = 48 + u32::from_le_bytes(lie[40..44].try_into().unwrap()) as usize;
+        let sum = Sha256::digest(&lie[..end]);
+        lie[end..end + 32].copy_from_slice(&sum);
+        overwrite(&slot, &lie);
+        assert_eq!(Sha256::digest(&lie[..end])[..], lie[end..end + 32]);
+        assert_start(&app, 40);
+        overwrite(&slot, &original);
+        assert_pair(&owner, Phase::Prepared);
+        let root = lock(&owner, true).unwrap();
+        for _ in 0..2 {
+            let result = recover(&root).unwrap();
+            assert_eq!((result.tx_id, result.decision), (id, Decision::RolledBack));
+            assert!(load(&root).unwrap().garbage.is_none());
+        }
+        drop(root);
+        assert_pair(&owner, Phase::Ready);
+        assert_start(&app, 42);
     }
 
     #[test]
