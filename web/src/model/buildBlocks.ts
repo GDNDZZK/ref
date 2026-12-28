@@ -21,6 +21,7 @@ import type {
   UserBlock,
   UserSource,
 } from './blocks.ts'
+import { FenceSplitter } from './fenceSplitter.ts'
 import type { PartView } from './partView.ts'
 import { partialPurpose } from './toolArgs.ts'
 
@@ -94,14 +95,89 @@ function userBlock(message: Message, source: NonInstructionSource, context: Buil
   }
 }
 
+// Match one outer summary_text envelope. Keep only offsets into the original copy text.
+function compactionDisplayBounds(raw: string): {
+  start: number
+  end: number
+  skipStart: number
+  skipEnd: number
+} {
+  const header = '[Context compacted. Summary of the conversation so far:]'
+  const footer = '[Continue from here.]'
+  const todo = '[Todo list at compaction time (may be stale or inaccurate; prefer the summary above):]'
+  const full = { start: 0, end: raw.length, skipStart: raw.length, skipEnd: raw.length }
+  if (!raw.startsWith(header) || !raw.endsWith(footer)) return full
+
+  function gapAfter(text: string, pos: number): number {
+    if (text.startsWith('\r\n\r\n', pos)) return 4
+    return text.startsWith('\n\n', pos) ? 2 : 0
+  }
+
+  function gapBefore(text: string, pos: number): number {
+    if (text.endsWith('\r\n\r\n', pos)) return 4
+    return text.endsWith('\n\n', pos) && !text.endsWith('\r\n\n', pos) ? 2 : 0
+  }
+
+  const leading = gapAfter(raw, header.length)
+  const trailing = gapBefore(raw, raw.length - footer.length)
+  const start = header.length + leading
+  const end = raw.length - footer.length - trailing
+  if (!leading || !trailing || start >= end) return full
+
+  const body = raw.slice(start, end)
+  const hasContent = /\P{White_Space}/u
+  if (!hasContent.test(body)) return full
+  const unwrapped = { start, end, skipStart: end, skipEnd: end }
+
+  // Only the last standalone heading counts. Ignore mentions within task descriptions.
+  let heading = -1
+  let itemsStart = -1
+  for (let pos = body.indexOf(todo); pos >= 0; pos = body.indexOf(todo, pos + todo.length)) {
+    const after = pos + todo.length
+    const gap = gapAfter(body, after)
+    if (gap && (pos === 0 || gapBefore(body, pos))) {
+      heading = pos
+      itemsStart = after + gap
+    }
+  }
+  if (heading < 0) return unwrapped
+  const summary = body.slice(0, heading)
+  if (!hasContent.test(summary)) return full
+
+  // Unknown markers, blank lines and unmarked continuations keep the entire snapshot.
+  for (const line of body.slice(itemsStart).split(/\r?\n/)) {
+    if (!/^- \[[ ~x-]\] /.test(line) || line.includes('\r') || !hasContent.test(line.slice(6))) {
+      return unwrapped
+    }
+  }
+
+  if (summary.includes('```') || summary.includes('~~~')) {
+    // Include the gap before the heading so feed sees the last complete line.
+    let inCode = false
+    for (const event of new FenceSplitter().feed(summary)) {
+      if (event.type === 'codeOpened') inCode = true
+      if (event.type === 'codeClosed') inCode = false
+    }
+    if (inCode) return unwrapped
+  }
+  return { start, end, skipStart: start + heading, skipEnd: start + itemsStart }
+}
+
 function compactionBlock(message: Message, context: BuildContext): CompactionBlock {
+  const text = messageText(message)
+  const { start, end, skipStart, skipEnd } = compactionDisplayBounds(text)
   return {
     kind: 'compaction',
     key: `${message.id}:compaction`,
     messageId: message.id,
     streaming: false,
     stale: context.stale,
-    text: messageText(message),
+    text,
+    get displayText(): string {
+      if (start === 0) return text
+      if (skipStart === end) return text.slice(start, end)
+      return text.slice(start, skipStart) + text.slice(skipEnd, end)
+    },
     time: message.time,
     last: context.lastCompaction,
     goalContext: goalContextView(message),

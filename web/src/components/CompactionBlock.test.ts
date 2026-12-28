@@ -18,6 +18,9 @@ function makeBlock(overrides: Partial<CompactionBlockModel> = {}): CompactionBlo
     time: 1000,
     last: true,
     ...overrides,
+    get displayText(): string {
+      return overrides.displayText ?? this.text
+    },
   }
 }
 
@@ -28,6 +31,36 @@ describe('CompactionBlock', () => {
 
   afterEach(() => {
     vi.unstubAllGlobals()
+  })
+
+  it('renders prepared text and copies raw text', async (): Promise<void> => {
+    const header = '[Context compacted. Summary of the conversation so far:]'
+    const footer = '[Continue from here.]'
+    const raw = `${header}\n\nEarlier **summary**.\n\n${footer}`
+    const wrapper = mount(CompactionBlock, {
+      props: { block: makeBlock({ text: raw, displayText: 'Prepared **summary**.' }) },
+      global: { plugins: [createPinia(), createAppI18n(['en'])] },
+    })
+    const writeText = vi.fn<(text: string) => Promise<void>>().mockResolvedValue(undefined)
+    vi.stubGlobal('navigator', { clipboard: { writeText } })
+    const pill = wrapper.get('.pill')
+    expect(wrapper.find('.rich-content').exists()).toBe(false)
+    await pill.trigger('click')
+    expect(wrapper.get('.rich-content').text()).toBe('Prepared summary.')
+    expect(wrapper.get('.rich-content strong').text()).toBe('summary')
+    await wrapper.get('.area > button.copy').trigger('click')
+    expect(writeText).toHaveBeenCalledTimes(1)
+    expect(writeText).toHaveBeenCalledWith(raw)
+
+    // A nested envelope in the prepared value must not be peeled again by the view.
+    await pill.trigger('click')
+    expect(pill.attributes('aria-expanded')).toBe('false')
+    await wrapper.setProps({ block: makeBlock({ text: 'other raw text', displayText: raw }) })
+    await pill.trigger('click')
+    expect(wrapper.findAll('.rich-content')).toHaveLength(1)
+    expect(wrapper.get('.rich-content').text()).toContain(header)
+    expect(wrapper.get('.rich-content').text()).toContain(footer)
+    wrapper.unmount()
   })
 
   it('embeds goal card above summary and shows pill icon without external toggle pill', async () => {

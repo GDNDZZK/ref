@@ -63,7 +63,7 @@ function toggle(): void {
           <div class="text">
             <RichContent
               v-if="opened"
-              :text="block.text"
+              :text="block.displayText"
               :key-prefix="block.key"
               :message-id="block.messageId"
               :stale="block.stale"

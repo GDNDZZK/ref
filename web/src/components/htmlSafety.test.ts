@@ -16,6 +16,7 @@ import type { CompactionBlock, MarkdownBlock, ReasoningBlock, ToolBlock, UserBlo
 import CompactionBlockView from './CompactionBlock.vue'
 import MarkdownBlockView from './MarkdownBlock.vue'
 import ReasoningBlockView from './ReasoningBlock.vue'
+import RichContent from './RichContent.vue'
 import ToolBody from './ToolBody.vue'
 import UserBlockView from './UserBlock.vue'
 
@@ -185,12 +186,16 @@ describe('rendered text', () => {
         ...base,
         key: 'k',
         kind: 'compaction',
-        text: payload,
+        text: `Raw: ${payload}`,
+        get displayText(): string {
+          return payload
+        },
         time: 0,
         last: false,
       }
       const wrapper = mountWith(CompactionBlockView, { block })
       await wrapper.find('button.pill').trigger('click')
+      expect(wrapper.getComponent(RichContent).props('text')).toBe(payload)
       expectInert(wrapper.element, payload)
       wrapper.unmount()
     }

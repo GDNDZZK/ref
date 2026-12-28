@@ -538,6 +538,144 @@ describe('Transcript: compaction', () => {
     userMessage('u3', 'new'),
   ]
 
+  const header = '[Context compacted. Summary of the conversation so far:]'
+  const footer = '[Continue from here.]'
+  const todo = '[Todo list at compaction time (may be stale or inaccurate; prefer the summary above):]'
+  const gap = '\n\n'
+  const wrap = (body: string): string => header + gap + body + gap + footer
+  const summary = '## 进度\n正文中提到 [Continue from here.]，这句要保留。'
+  const items = '- [ ] 等待\n- [~] 处理 **中文**\n- [x] 已完成\n- [-] 取消，说明含 [Continue from here.]'
+  const todos = gap + todo + gap + items
+  const raw = wrap(summary + todos)
+  const display = summary + gap + items
+
+  it('prepares only wrapped compaction display text', (): void => {
+    const { transcript } = setup()
+    transcript.load(snapshot([]))
+    const check = (input: string, expected: string): void => {
+      const message = userMessage('c1', input, { kind: 'compaction' })
+      transcript.apply({ type: 'message', message }, 0)
+      transcript.flush(0)
+      expect(transcript.blocks).toHaveLength(1)
+      const block = transcript.blocks[0]
+      if (block?.kind !== 'compaction') throw new Error('Expected a compaction block')
+      expect([block.displayText, block.displayText], input).toEqual([expected, expected])
+      const descriptor = Object.getOwnPropertyDescriptor(block, 'displayText')
+      expect(descriptor?.get).toBeTypeOf('function')
+      expect(descriptor?.set).toBeUndefined()
+      expect(descriptor).not.toHaveProperty('value')
+      expect(block.text).toBe(input)
+      expect(transcript.textOf(message.id)).toBe(input)
+      expect(message.parts).toEqual([textPart(input)])
+    }
+
+    const crlf = (text: string): string => text.replaceAll('\n', '\r\n')
+    check(raw, display)
+    check(wrap(summary), summary)
+    check(wrap('  ' + summary + '\t '), '  ' + summary + '\t ')
+    check(crlf(raw), crlf(display))
+    check(crlf(wrap(summary)), crlf(summary))
+    check(wrap(summary + crlf(gap) + todo + gap + items), summary + crlf(gap) + items)
+    check(wrap(raw), raw)
+    check(wrap(summary + todos + todos), summary + todos + gap + items)
+    const item = `- [~]   [link](https://example.com) ${todo}`
+    const repeated = `${item}\n${item}`
+    check(wrap(items + gap + todo + gap + repeated), items + gap + repeated)
+    const fenced = '```text\n' + raw + '\n```'
+    check(wrap(fenced + todos), fenced + gap + items)
+
+    // Without a complete envelope and a summary before the snapshot, keep even the outer lines.
+    for (const input of [
+      summary,
+      raw.slice(1),
+      raw.slice(0, -1),
+      'prefix ' + raw,
+      raw + '\n',
+      raw + ' extra',
+      header.toLowerCase() + gap + summary + gap + footer,
+      header + gap + summary + gap + footer.toUpperCase(),
+      header + '\n' + summary + gap + footer,
+      header + gap + summary + '\n' + footer,
+      header + gap + summary + '\r\n\n' + footer,
+      header + gap + footer,
+      wrap(''),
+      wrap(' \t '),
+      wrap(todos),
+      wrap(todo + gap + items),
+      wrap(' \t' + todos),
+    ]) {
+      check(input, input)
+    }
+
+    // A questionable snapshot keeps the entire heading and list inside the known envelope.
+    for (const list of [
+      '',
+      '- [ ]',
+      '- [~] \t ',
+      '- [X] done',
+      '- [?] unknown',
+      ' - [x] indented',
+      '- [x]\tmissing space',
+      items + '\n- continuation',
+      items + '\n\n- [ ] gap',
+      items + '\nextra',
+      items + '\n',
+      items + '\r- continuation',
+    ]) {
+      const body = summary + gap + todo + gap + list
+      check(wrap(body), body)
+    }
+    for (const body of [
+      summary + '\n> ' + todo + gap + items,
+      summary + '\n' + todo + gap + items,
+      summary + gap + todo + '\n' + items,
+      summary + gap + todo.toUpperCase() + gap + items,
+      summary + todos + gap + todo + gap + '- note',
+      summary + gap + '~~~md' + todos,
+      summary + gap + '````md\n```' + todos,
+    ]) {
+      check(wrap(body), body)
+    }
+
+    transcript.load(snapshot([userMessage('u1', raw), assistantMessage('a1', [textPart(raw)])]))
+    transcript.flush(0)
+    expect(kinds(transcript.blocks)).toEqual(['user', 'markdown'])
+    expect(texts(transcript.blocks)).toEqual([raw, raw])
+    for (const block of transcript.blocks) expect(block).not.toHaveProperty('displayText')
+  })
+
+  it('derives each compaction display from its own message across resets and paging', (): void => {
+    const { transcript } = setup()
+    const first = userMessage('c1', wrap(summary), { kind: 'compaction' })
+    const second = userMessage('c2', raw, { kind: 'compaction' })
+    const latest = { messageId: 'c2', text: raw, displayText: display, stale: false, last: true }
+    const older = { messageId: 'c1', text: wrap(summary), displayText: summary, stale: true, last: false }
+    transcript.load(snapshot([first]))
+    transcript.flush(0)
+    expect(transcript.blocks).toMatchObject([{ ...older, stale: false, last: true }])
+    transcript.apply({ type: 'message', message: second }, 0)
+    transcript.flush(0)
+    expect(transcript.blocks).toMatchObject([older, latest])
+
+    transcript.apply(
+      {
+        type: 'reset',
+        messages: [second, userMessage('u3', 'next')],
+        more_before: true,
+        start_seq: 1,
+        total_messages: 3,
+      },
+      0,
+    )
+    transcript.flush(0)
+    expect(transcript.blocks[0]).toMatchObject(latest)
+    transcript.prependPage([first], 0)
+    transcript.flush(0)
+    expect(transcript.blocks.slice(0, 2)).toMatchObject([older, latest])
+    expect(transcript.textOf('c1')).toBe(wrap(summary))
+    expect(transcript.textOf('c2')).toBe(raw)
+  })
+
   it('draws compaction messages as one block and marks what came before the last as stale', () => {
     const { transcript } = setup()
     transcript.load(snapshot(compacted))

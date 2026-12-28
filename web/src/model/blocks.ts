@@ -113,7 +113,8 @@ export interface MetaBlock extends BlockBase {
 // The message that summarizes the history before it.
 export interface CompactionBlock extends BlockBase {
   kind: 'compaction'
-  text: string
+  text: string // original message for copying
+  readonly displayText: string // derived on demand
   time: number
   last: boolean // the last compaction of the session
   goalContext?: GoalContextView

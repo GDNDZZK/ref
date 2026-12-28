@@ -295,13 +295,17 @@ describe('BlockView session-message spacing', () => {
   }
 
   function makeCompactionBlock(): Block {
+    const text = 'summary'
     return {
       kind: 'compaction',
       key: 'c:1',
       messageId: 'm2',
       stale: false,
       streaming: false,
-      text: 'summary',
+      text,
+      get displayText(): string {
+        return text
+      },
       time: 1000,
       last: true,
     }
