@@ -251,6 +251,8 @@ signals:
 	void messagesEvicted(const QStringList& messageIds);
 	void previewPartsEvicted(const QStringList& parts);
 	void previewRetrying(const QString& imageId);
+	// Non-Markdown images only. Empty after successful decoding; never contains RPC text.
+	void attachmentResult(const QString& imageId, const QString& code);
 	void jumpScrollRequested(int seq);
 	void pendingJumpSeqChanged();
 

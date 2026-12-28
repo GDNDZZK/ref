@@ -111,6 +111,7 @@ public:
 	QString configRevision() const { return u"v%1"_s.arg(configGeneration); }
 	int configGeneration = 1;
 	bool rejectConfigRead = false;
+	bool rejectConfigSave = false;
 	QJsonArray configChanges;
 	QString previewText;
 	QJsonArray previewChanges;
@@ -459,6 +460,12 @@ private:
 			if(op == u"save_config_file"_s)
 			{
 				lastSave = request;
+				++m_saveConfigCalls;
+				if(rejectConfigSave)
+				{
+					m_fake.fail(request, u"rejected"_s);
+					return;
+				}
 				m_configRawText = request.value(u"content"_s).toString();
 				if(m_configSubscription)
 				{
@@ -475,7 +482,6 @@ private:
 					configChanges = savedChanges.value_or(retained);
 					savedChanges.reset();
 				}
-				++m_saveConfigCalls;
 			}
 			else if(op == u"set_config_subscription"_s)
 			{
@@ -1251,6 +1257,7 @@ private slots:
 	void composerAndUserBlockHighlightImageTokensAndAgentVariantSelects();
 	void splitUnfocusClampsScrollAndTileHeaderHasNoBindingLoop();
 	void queueStripShowsQueuedPromptsAndCoexistsWithTileComposer();
+	void missingAttachmentKeepsOtherImages();
 	void lightboxNavigatesZoomsAndResets();
 	void markdownPreviewOpensLightbox();
 	void markdownPreviewQueue();
@@ -1313,6 +1320,7 @@ private slots:
 	void configRuleOrderAndPrecision();
 	void configFlushBeforeRepeaterRebuild();
 	void configResetBranchUndoRedo();
+	void configRejectedSaveCancelsContinuation();
 	void configReadOnlyReconnectCanQuit();
 	void configJsonPreviewKeepsOriginalAndSubscription();
 	void configJsonPreviewPreservesTokens();
@@ -5686,6 +5694,150 @@ void TestMainWindow::markdownPreviewOpensLightbox()
 	emit f.workspace->clearImageCacheRequested();
 	QTest::qWait(600);
 	QCOMPARE(requestsFor(u"hidden"_s), 0);
+}
+
+void TestMainWindow::missingAttachmentKeepsOtherImages()
+{
+	MainFixture f;
+	f.stub.deferImages = true;
+	const QString mid = u"user:photos"_s;
+	const QString first = mid + u":1:0"_s;
+	const QString second = mid + u":2:0"_s;
+	const QString text = u"Compare [Image 1] and [Image 2]"_s;
+	const auto image = [](const QString& id, const QString& name) {
+		return QJsonObject{{u"type"_s, u"image"_s}, {u"id"_s, id}, {u"mime"_s, u"image/png"_s},
+		                   {u"data"_s, QString()}, {u"size"_s, 1024}, {u"name"_s, name}};
+	};
+	const QJsonObject one = image(first, u"first.png"_s);
+	const QJsonObject two = image(second, u"second.png"_s);
+	const QJsonObject prompt{{u"type"_s, u"text"_s}, {u"text"_s, text}};
+	f.stub.setMessages(u"ses_a"_s, {QJsonObject{{u"id"_s, mid}, {u"role"_s, u"user"_s}, {u"time"_s, 1},
+	                                            {u"parts"_s, QJsonArray{prompt, one, two}}}});
+	f.stub.setMessages(u"ses_b"_s, {});
+	f.workspace->openSession(u"ses_b"_s);
+	QTRY_COMPARE(f.workspace->currentId(), u"ses_b"_s);
+	f.workspace->openSession(u"ses_a"_s);
+	QTRY_COMPARE(f.workspace->currentId(), u"ses_a"_s);
+	const auto gallery = f.workspace->current()->allImages();
+	QCOMPARE(gallery.size(), 2);
+
+	QImage raster(120, 80, QImage::Format_RGB32);
+	raster.fill(Qt::blue);
+	QBuffer buffer;
+	QVERIFY(buffer.open(QIODevice::WriteOnly));
+	QVERIFY(raster.save(&buffer, "PNG"));
+	const QString png = QString::fromLatin1(buffer.data().toBase64());
+	QQmlEngine engine;
+	QSignalSpy warnings(&engine, &QQmlEngine::warnings);
+	engine.addImageProvider(u"icons"_s, new refgui::icons::IconProvider);
+	auto* provider = new ChatImageProvider([ws = QPointer<Workspace>(f.workspace.get())](const QString& id) {
+		return ws ? ws->session(id) : nullptr;
+	});
+	engine.addImageProvider(u"chatimage"_s, provider);
+	QQmlComponent component(&engine, QUrl(u"qrc:/qt/qml/RefGui/Main.qml"_s));
+	QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+	std::unique_ptr<QObject> created(component.create());
+	auto* window = qobject_cast<QQuickWindow*>(created.get());
+	QVERIFY(window && QTest::qWaitForWindowExposed(window));
+	window->requestActivate();
+	QTRY_VERIFY(window->isActive());
+
+	const auto& calls = f.stub.imageRequests;
+	QTRY_COMPARE(calls.size(), 2);
+	const int broken = calls.first().value(u"image_id"_s).toString() == first ? 0 : 1;
+	QCOMPARE(calls.at(broken).value(u"image_id"_s).toString(), first);
+	QCOMPARE(calls.at(1 - broken).value(u"image_id"_s).toString(), second);
+	f.fake.fail(calls.at(broken), u"failed"_s, u"attachment_missing"_s);
+	f.stub.answerImage(calls.at(1 - broken), png);
+	const auto thumb = [&](const QString& sid, bool ready) {
+		return findItem(window->contentItem(), [&](QQuickItem* item) {
+			return item->isVisible() && item->property("failureText").isValid() && item->property("sessionId").toString() == sid
+			       && item->property(ready ? "ready" : "failed").toBool();
+		});
+	};
+	QTRY_VERIFY(thumb(u"ses_a"_s, true) && thumb(u"ses_a"_s, false));
+	QPointer<QQuickItem> failed = thumb(u"ses_a"_s, false);
+	QPointer<QQuickItem> other = thumb(u"ses_a"_s, true);
+	const auto shows = [&](const QString& label) {
+		return findItem(failed, [&](auto* item) { return item->isVisible() && item->property("text").toString() == label; });
+	};
+	QVERIFY(shows(u"Image missing"_s));
+	const auto click = [&](QQuickItem* item) {
+		QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, item->mapToScene(item->boundingRect().center()).toPoint());
+	};
+	click(failed);
+	QTRY_COMPARE(calls.size(), 3);
+	QCOMPARE(calls.last().value(u"image_id"_s).toString(), first);
+	f.fake.fail(calls.last(), u"failed"_s, u"attachment_missing"_s);
+	auto* box = findByTypePrefix(window->contentItem(), "Lightbox");
+	QVERIFY(box);
+	auto* retry = findItem(box, [](auto* item) { return item->objectName() == u"lightboxRetryButton"_s; });
+	QVERIFY(retry);
+	QTRY_VERIFY(retry->isVisible() && retry->property("text").toString() == u"Attachment not found · Retry");
+	QTRY_VERIFY(qFuzzyCompare(box->opacity(), 1.0));
+	QVERIFY(box->property("captionText").toString().startsWith(u"1 / 2"));
+	click(retry);
+	QTRY_COMPARE(calls.size(), 4);
+	f.fake.fail(calls.last(), u"failed"_s, u"attachment_damaged"_s);
+	QTRY_VERIFY(shows(u"Image damaged"_s));
+	QTRY_VERIFY(retry->isVisible() && retry->property("text").toString() == u"Image damaged · Retry");
+
+	// Switching pictures clears the reason, and the other picture is already cached.
+	const auto readyInBox = [&](const QString& id) {
+		return findItem(box, [&](auto* item) {
+			return item->property("source").toUrl().toString().endsWith(id) && item->property("status").toInt() == 1;
+		});
+	};
+	QTest::keyClick(window, Qt::Key_Right);
+	QTRY_VERIFY(readyInBox(second));
+	QVERIFY(!retry->isVisible());
+	QCOMPARE(calls.size(), 4);
+	QTest::keyClick(window, Qt::Key_Left);
+	QTRY_COMPARE(calls.size(), 5);
+	// Neither an untrusted error message nor a local decode failure is evidence of damage.
+	f.fake.fail(calls.last(), u"attachment_missing"_s, u"read_only"_s);
+	QTRY_VERIFY(shows(u"Image unavailable"_s));
+	QTRY_COMPARE(retry->property("text").toString(), u"Image unavailable · Retry"_s);
+	click(retry);
+	QTRY_COMPARE(calls.size(), 6);
+	f.stub.answerImage(calls.last(), u"bm90LWFuLWltYWdl"_s);
+	QTRY_VERIFY(retry->isVisible());
+	QVERIFY(shows(u"Image unavailable"_s));
+
+	// Leave an RPC from an evicted generation pending while the user restores the image.
+	const auto obsolete = std::unique_ptr<QQuickImageResponse>(provider->requestImageResponse(u"ses_a/"_s + first, {}));
+	QTRY_COMPARE(calls.size(), 7);
+	provider->evictMessages(u"ses_a"_s, {mid});
+	QTRY_VERIFY(!obsolete->errorString().isEmpty());
+	click(retry);
+	QTRY_COMPARE(calls.size(), 8);
+	QCOMPARE(calls.last().value(u"image_id"_s).toString(), first);
+	f.stub.answerImage(calls.last(), png);
+	QTRY_VERIFY(readyInBox(first) && failed && failed->property("ready").toBool());
+	QVERIFY(!retry->isVisible() && !failed->property("failed").toBool());
+	QVERIFY(other && other->property("ready").toBool());
+	QCOMPARE(calls.size(), 8); // thumbnail recovery did not request a second copy
+	QCOMPARE(f.workspace->current()->allImages(), gallery);
+	QVERIFY(findItem(window->contentItem(), [&](auto* item) { return item->property("content").toString() == text; }));
+
+	QSignalSpy late(f.workspace->current(), &ChatSession::attachmentResult);
+	f.fake.fail(calls.at(6), u"stale"_s, u"attachment_damaged"_s);
+	const QPointer<QQuickItem> closing(box);
+	QTest::keyClick(window, Qt::Key_Escape);
+	QTRY_VERIFY(!closing || !closing->isVisible());
+	f.stub.setMessages(u"ses_b"_s, {QJsonObject{{u"id"_s, mid}, {u"role"_s, u"user"_s}, {u"time"_s, 2},
+	                                            {u"parts"_s, QJsonArray{one}}}});
+	f.workspace->openSession(u"ses_b"_s);
+	QTRY_COMPARE(f.workspace->currentId(), u"ses_b"_s);
+	QTRY_COMPARE(calls.size(), 9);
+	QVERIFY(late.isEmpty());
+	QCOMPARE(calls.last().value(u"session_id"_s).toString(), u"ses_b"_s);
+	QCOMPARE(calls.last().value(u"image_id"_s).toString(), first);
+	f.stub.answerImage(calls.last(), png);
+	QTRY_VERIFY(thumb(u"ses_b"_s, true));
+	QVERIFY(!thumb(u"ses_b"_s, false));
+	QCOMPARE(calls.size(), 9);
+	QVERIFY2(warnings.isEmpty(), "Attachment failure or retry emitted QML warnings");
 }
 
 void TestMainWindow::lightboxNavigatesZoomsAndResets()
@@ -13068,6 +13220,11 @@ void TestMainWindow::goalInjectionRendersCollapsedAndExpandsAsMarkdownWithoutWar
 	// A compaction summary keeps the goal embedded in its own section above the summary text.
 	// Sent only after the clicks above: with the summary already in the transcript, the
 	// file-header click missed on the Windows runner.
+	const QString summary = u"## Summary\nOlder context was replaced."_s;
+	const QString tasks = u"- [ ] Waiting\n- [~] Working\n- [x] Done\n- [-] Cancelled"_s;
+	const QString raw = u"[Context compacted. Summary of the conversation so far:]\n\n"_s + summary
+	    + u"\n\n[Todo list at compaction time (may be stale or inaccurate; prefer the summary above):]\n\n"_s
+	    + tasks + u"\n\n[Continue from here.]"_s;
 	f.fake.send({{u"kind"_s, u"event"_s},
 	             {u"session_id"_s, u"ses_a"_s},
 	             {u"event"_s, QJsonObject{{u"type"_s, u"message"_s},
@@ -13076,7 +13233,7 @@ void TestMainWindow::goalInjectionRendersCollapsedAndExpandsAsMarkdownWithoutWar
 	                                                               {u"time"_s, 220},
 	                                                               {u"source"_s, QJsonObject{{u"kind"_s, u"compaction"_s}}},
 	                                                               {u"goal_context"_s, goalCtx},
-	                                                               {u"parts"_s, QJsonArray{QJsonObject{{u"type"_s, u"text"_s}, {u"text"_s, u"## Summary\nOlder context was replaced."_s}}}}}}}}});
+	                                                               {u"parts"_s, QJsonArray{QJsonObject{{u"type"_s, u"text"_s}, {u"text"_s, raw}}}}}}}}});
 
 	QQuickItem* compactionBlock = nullptr;
 	QTRY_VERIFY([&] {
@@ -13100,6 +13257,13 @@ void TestMainWindow::goalInjectionRendersCollapsedAndExpandsAsMarkdownWithoutWar
 		       && compactionGoalEntries.size() == 3
 		       && findAllVisibleByName(compactionBlock, u"goalEntryPath"_s).size() == 2;
 	}());
+	QCOMPARE(compactionBlock->property("content").toString(), raw);
+	const QVariantList segments = compactionBlock->property("richBlocks").toList();
+	QCOMPARE(segments.size(), 1);
+	QCOMPARE(segments.first().toMap().value(u"content"_s).toString(), summary + u"\n\n"_s + tasks);
+	QTRY_COMPARE(findAllVisibleByName(compactionBlock, u"taskDecoration"_s).size(), 2);
+	const auto decorations = findAllVisibleByName(compactionBlock, u"taskDecoration"_s);
+	QCOMPARE(std::ranges::count_if(decorations, [](const auto* item) { return item->property("progress").toBool(); }), 1);
 	QCOMPARE(compactionGoalEntries.at(1)->property("foldable").toBool(), true);
 	const qreal compactionSectionHeight = compactionSection->height();
 	QVERIFY(compactionGoalEntries.at(1)->setProperty("expanded", true));
@@ -13702,6 +13866,44 @@ void TestMainWindow::configResetBranchUndoRedo()
 	QVERIFY(QMetaObject::invokeMethod(undo, "clicked"));
 	editor->setValueAt({u"delay"_s}, 6);
 	QVERIFY(!editor->canRedoReset());
+	QVERIFY(f.warnings.isEmpty());
+}
+
+void TestMainWindow::configRejectedSaveCancelsContinuation()
+{
+	ConfigWindow f;
+	f.stub.configChanges = {configPin(u"model"_s)};
+	const QString original = uR"({"model":"p/a","delay":2})"_s;
+	f.open(original);
+	QVERIFY(f.dialog);
+	auto* editor = f.workspace->configEditor();
+	QSignalSpy failures(editor, &workspace::ConfigEditorController::saveFailed);
+	auto* reset = f.item(u"generalModelRow_reset"_s);
+	QVERIFY(reset && QMetaObject::invokeMethod(reset, "clicked"));
+	QTRY_VERIFY(editor->canUndoReset() && editor->isDirty());
+	QCOMPARE(f.stub.saveConfigCalls(), 0);
+	f.stub.rejectConfigSave = true;
+	QVERIFY(QMetaObject::invokeMethod(f.dialog, "requestClose"));
+	auto* save = f.item(u"configDirtySaveButton"_s);
+	QVERIFY(save && save->isVisible() && save->isEnabled());
+	QVERIFY(QMetaObject::invokeMethod(save, "clicked"));
+	QTRY_COMPARE(failures.size(), 1);
+	QCOMPARE(f.workspace->dialog(), u"config"_s);
+	QVERIFY(editor->isDirty() && editor->canEdit() && editor->canUndoReset());
+	QCOMPARE(f.stub.savedConfigRawText(), original);
+	QCOMPARE(f.stub.saveConfigCalls(), 1);
+	const QJsonArray released{u"pin-model"_s};
+	QCOMPARE(f.stub.lastSave.value(u"release_ids"_s).toArray(), released);
+
+	// A later ordinary save must not resume the rejected close operation.
+	f.stub.rejectConfigSave = false;
+	editor->setValueAt({u"delay"_s}, 6);
+	QVERIFY(QMetaObject::invokeMethod(f.dialog, "triggerSave"));
+	QTRY_VERIFY(!editor->isDirty() && !editor->isBusy());
+	QCOMPARE(f.stub.saveConfigCalls(), 2);
+	QCOMPARE(f.stub.lastSave.value(u"release_ids"_s).toArray(), released);
+	QCOMPARE(editor->valueAt({u"delay"_s}).toInt(), 6);
+	QCOMPARE(f.workspace->dialog(), u"config"_s);
 	QVERIFY(f.warnings.isEmpty());
 }
 

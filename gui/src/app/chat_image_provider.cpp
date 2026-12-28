@@ -26,6 +26,12 @@ constexpr qsizetype CacheLimitBytes = 64 * 1024 * 1024;
 constexpr int MaxPreviews = 2;
 const QString Unavailable = u"preview_unavailable"_s;
 const QString InvalidImage = u"preview_invalid_image"_s;
+const QString AttachmentUnavailable = u"attachment_unavailable"_s;
+
+QString attachmentCode(const QString& code)
+{
+	return code == u"attachment_missing" || code == u"attachment_damaged" ? code : AttachmentUnavailable;
+}
 
 enum class PreviewFailure : quint8 { Generic, ReadOnly, Unbound, Permission, Redirect, Timeout, Busy, Limit, Invalid };
 
@@ -131,6 +137,7 @@ struct Flight
 	bool retry;
 	QList<TicketPtr> waiting;
 	QPointer<ChatSession> session{};
+	bool decoded = false;
 };
 using FlightPtr = std::shared_ptr<Flight>;
 
@@ -409,8 +416,8 @@ private:
 		}
 		if(!result)
 		{
-			const auto& error = result.error();
-			finish(flight, flight->preview ? codeFor(failureFor(error.code)) : error.message, true);
+			const QString& code = result.error().code;
+			finish(flight, flight->preview ? codeFor(failureFor(code)) : attachmentCode(code), true);
 			co_return;
 		}
 		m_cache.insert(flight->key, new QByteArray(*result), result->size());
@@ -429,7 +436,8 @@ private:
 		// A dispatched retry clears the previous failure only after a real decode, even after scrolling away.
 		if(flight->waiting.isEmpty() && !verifyRetry)
 		{
-			finish(flight, {});
+			// A cancelled fetch with no consumers is not proof of a decodable image.
+			finish(flight, {}, flight->decoded);
 			return;
 		}
 		const QSize size = flight->waiting.isEmpty() ? QSize(1, 1) : flight->waiting.first()->size;
@@ -450,9 +458,10 @@ private:
 		}
 		if(image.isNull())
 		{
-			finish(flight, InvalidImage, true);
+			finish(flight, flight->preview ? InvalidImage : AttachmentUnavailable, true);
 			return;
 		}
+		flight->decoded = true;
 		if(flight->preview && flight->retry)
 			setFailure(flight->sessionId, flight->imageId, {});
 		flight->waiting.removeIf([&](const TicketPtr& ticket) {
@@ -470,12 +479,19 @@ private:
 	{
 		if(m_flights.value(flight->key) == flight)
 		{
-			if(recordResult && flight->preview && current(flight))
-			{
-				m_cache.remove(flight->key);
-				setFailure(flight->sessionId, flight->imageId, error);
-			}
+			const bool notify = recordResult && current(flight);
 			m_flights.remove(flight->key);
+			if(notify)
+			{
+				if(!error.isEmpty())
+				{
+					m_cache.remove(flight->key);
+					if(flight->preview)
+						setFailure(flight->sessionId, flight->imageId, error);
+				}
+				if(!flight->preview)
+					emit flight->session->attachmentResult(flight->imageId, error);
+			}
 			for(const TicketPtr& ticket : std::as_const(flight->waiting))
 			{
 				emit ticket->fetched({}, error);

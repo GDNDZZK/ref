@@ -61,6 +61,14 @@ Item {
 	readonly property string counterText: hasMultiple && currentIndex >= 0 ? (currentIndex + 1) + " / " + images.length : ""
 	readonly property bool isExternalSource: Boolean(image && image.sourceUrl)
 	readonly property bool isMermaidSource: Boolean(image && image.sourceUrl && image.sourceUrl.toString().startsWith("image://mermaid/"))
+
+	Thumbnail.AttachmentState {
+		id: attachment
+		sessionId: lightbox.sessionId
+		imageId: lightbox.image && !lightbox.image.preview && !lightbox.isExternalSource ? lightbox.image.id || "" : ""
+		loading: picture.status === Image.Loading
+	}
+
 	readonly property string captionText: {
 		if (!image)
 			return ""
@@ -95,6 +103,8 @@ Item {
 	}
 
 	function open(session, picture, list) {
+		if (session !== sessionId)
+			image = null // never request the old image ID from the new session
 		sessionId = session
 		const items = (list && list.length > 0) ? list : (picture ? [picture] : [])
 		let idx = -1
@@ -162,6 +172,8 @@ Item {
 
 	function pointOverControls(p) {
 		if (closeButton.contains(lightbox.mapToItem(closeButton, p)))
+			return true
+		if (retryButton.visible && retryButton.contains(lightbox.mapToItem(retryButton, p)))
 			return true
 		if (zoomToolbar.contains(lightbox.mapToItem(zoomToolbar, p)))
 			return true
@@ -346,9 +358,9 @@ Item {
 					if (!current.id || (current.preview && !lightbox.viewTicket))
 						return ""
 					const url = "image://chatimage/" + lightbox.sessionId + "/" + current.id
-					if (!current.preview)
-						return url
 					const serial = lightbox.retrySerial
+					if (!current.preview)
+						return attachment.errorCode ? "" : url + (serial > 0 ? "?refresh=" + serial : "")
 					return url + "?view=" + lightbox.viewTicket + (serial > 0 ? "&retry=" + serial : (serial < 0 ? "&refresh=" + -serial : ""))
 				}
 				cache: false
@@ -410,12 +422,25 @@ Item {
 
 	TextButton {
 		id: retryButton
+		objectName: "lightboxRetryButton"
 		z: 10
 		anchors.centerIn: parent
-		visible: !!lightbox.image && lightbox.image.preview === true && picture.status === Image.Error
+		visible: !!lightbox.image && !lightbox.isExternalSource && (attachment.errorCode !== "" || picture.status === Image.Error)
 		activeFocusOnTab: visible
-		text: qsTr("Preview unavailable · Retry")
-		onClicked: lightbox.retrySerial = Math.abs(lightbox.retrySerial) + 1
+		text: lightbox.image && lightbox.image.preview ? qsTr("Preview unavailable · Retry")
+			: attachment.errorCode === "attachment_missing" ? qsTr("Attachment not found · Retry")
+			: attachment.errorCode === "attachment_damaged" ? qsTr("Image damaged · Retry") : qsTr("Image unavailable · Retry")
+		Rectangle { anchors.fill: parent; z: -1; radius: Theme.radiusSmall; color: Theme.surface }
+		Keys.onReturnPressed: clicked()
+		Keys.onSpacePressed: clicked()
+		onClicked: {
+			if (!visible)
+				return
+			if (attachment.errorCode)
+				attachment.errorCode = ""
+			else
+				lightbox.retrySerial = Math.abs(lightbox.retrySerial) + 1
+		}
 	}
 
 	CircleButton {
