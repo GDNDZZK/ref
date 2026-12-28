@@ -338,8 +338,11 @@ pub(super) async fn run_pipeline(
     let from_version = ref_proto::APP_VERSION.to_owned();
     let to_version = semver::normalize_version(&release.tag);
     let build = || -> Result<_> {
-        let dir = resume::handoff_dir(state_dir, stage.root.owner().install_id, stage.tx)?;
+        let install_id = stage.root.owner().install_id;
+        let tx_id = stage.tx;
+        let dir = resume::handoff_dir(state_dir, install_id, tx_id)?;
         resume::reserve(&dir)?;
+        let scope = resume::Scope::open(&dir, Some(format!("{install_id}/{tx_id}")))?;
         let mut process = UpdatePlan {
             server_pid: std::process::id(),
             server_exe: layout.install_dir.join("ref-server.exe"),
@@ -361,9 +364,10 @@ pub(super) async fn run_pipeline(
         let created = process::capture(&mut process)?;
         Ok((
             dir,
+            scope,
             ManagedPlan {
-                install_id: stage.root.owner().install_id,
-                tx_id: stage.tx,
+                install_id,
+                tx_id,
                 generation: stage.generation,
                 archive_sha: stage.sha,
                 process,
@@ -371,8 +375,8 @@ pub(super) async fn run_pipeline(
             },
         ))
     };
-    let (dir, plan) = match build() {
-        Ok(pair) => pair,
+    let (dir, scope, plan) = match build() {
+        Ok(prepared) => prepared,
         Err(e) => return stage.fail(e),
     };
     let (mut stage, handoff) = wait_blocking(hub, false, move || {
@@ -397,41 +401,65 @@ pub(super) async fn run_pipeline(
         };
         resume::publish_once(&resume::resume_path(&dir), &serde_json::to_vec(&envelope)?)
     };
-    let suspended = match resume::suspend_with(hub, &from_version, &to_version, pending, publish) {
-        Ok(suspended) => suspended,
-        Err(e) => {
-            handoff.reject();
-            return stage.fail(e);
+    let suspended =
+        match resume::suspend_with(hub, &scope, &from_version, &to_version, pending, publish) {
+            Ok(suspended) => suspended,
+            Err(e) => {
+                handoff.reject();
+                return stage.fail(e);
+            }
+        };
+    let go = handoff.go();
+    match settle_go(hub, &dir, stage.tx, &mut stage.armed, suspended, go) {
+        Ok(Some(granted)) => {
+            drop(stage);
+            hub.broadcast_update_applying(granted.updated_from, granted.updated_to, true);
         }
-    };
-    match handoff.go() {
-        Ok(()) => stage.armed = false,
+        Ok(None) => return Ok(()),
+        Err(e) => return stage.fail(e),
+    }
+    tokio::time::sleep(super::APPLY_FLUSH_GRACE).await;
+    hub.shutdown.cancel();
+    Ok(())
+}
+
+// Only a confirmed grant may be announced. An uncertain write stops the
+// server without cancelling preparation or returning the queue.
+fn settle_go(
+    hub: &Hub,
+    dir: &Path,
+    tx: Id,
+    armed: &mut bool,
+    suspended: resume::Suspension,
+    go: Result<(), handoff::GoFailure>,
+) -> Result<Option<resume::UpdateResume>> {
+    match go {
+        Ok(()) => {
+            *armed = false;
+            Ok(Some(suspended.commit()))
+        }
         Err(handoff::GoFailure::NotSent(e)) => {
-            resume::restore_suspended_queues(hub, suspended.sessions);
-            let error = match resume::discard_ungranted(&dir, stage.tx) {
-                Ok(()) => anyhow!("GO not sent: {e}"),
-                Err(cleanup) => anyhow!("GO not sent: {e}; cannot remove stale resume: {cleanup}"),
-            };
-            return stage.fail(error);
+            let mut error = anyhow!("GO not sent: {e}");
+            if let Err(cleanup) = resume::discard_ungranted(dir, tx) {
+                error = cleanup.context(format!("{error:#}; cannot remove stale resume"));
+            }
+            super::fail_pending_update_tool(hub, "Update handoff not sent");
+            if let Err(rollback) = suspended.rollback() {
+                error = rollback.context(format!("{error:#}; cannot restore suspended sessions"));
+            }
+            Err(error)
         }
         Err(handoff::GoFailure::Uncertain(e)) => {
-            stage.armed = false;
-            let message = format!(
-                "GO for {} uncertain: {e}; stop and verify .ref-setup offline",
-                stage.tx
-            );
+            *armed = false;
+            suspended.uncertain();
+            let message = format!("GO for {tx} uncertain: {e}; stop and verify .ref-setup offline");
             tracing::error!("{message}");
             hub.update.set_post_update_error(message);
             hub.broadcast_update_status(&hub.update.status_for(true));
             hub.shutdown.cancel();
-            return Ok(());
+            Ok(None)
         }
     }
-    drop(stage);
-    hub.broadcast_update_applying(from_version, to_version, true);
-    tokio::time::sleep(super::APPLY_FLUSH_GRACE).await;
-    hub.shutdown.cancel();
-    Ok(())
 }
 
 fn report(dir: &Path, result: &ManagedResult) -> Result<()> {
@@ -601,14 +629,136 @@ pub fn run_managed(nonce: &str) -> Result<()> {
     status
 }
 
-#[cfg(all(test, ref_setup_fixture))]
+#[cfg(test)]
 mod tests {
-    use std::io::Write;
-
     use super::*;
 
     #[tokio::test]
+    async fn managed_go_settles_queue_once() {
+        use crate::attachments::tests::picture;
+        use crate::ops::{CreateOpts, create_session};
+        use handoff::GoFailure;
+        use std::fs::{self, File};
+        use std::io::ErrorKind;
+        use std::os::windows::fs::OpenOptionsExt;
+
+        #[track_caller]
+        fn checked<T, E>(result: Result<T, E>) -> T {
+            match result {
+                Ok(value) => value,
+                Err(_) => panic!("managed handoff fixture failed"),
+            }
+        }
+
+        let not_sent = || Err(GoFailure::NotSent(ErrorKind::WriteZero.into()));
+        for (go, deny_discard) in [
+            (Ok(()), false),
+            (not_sent(), false),
+            (not_sent(), true),
+            (Err(GoFailure::Uncertain(ErrorKind::TimedOut.into())), false),
+        ] {
+            let rejected = matches!(&go, Err(GoFailure::NotSent(_)));
+            let uncertain = matches!(&go, Err(GoFailure::Uncertain(_)));
+            let root = std::env::temp_dir().join(format!("ref-go-{}", crate::util::random_hex(16)));
+            let state = root.join("state");
+            checked(fs::create_dir(&root));
+            checked(fs::create_dir(&state));
+            let mut opts = crate::HubOptions::new(root.join("data"));
+            opts.home = None;
+            opts.is_mock = true;
+            opts.config_loader = Arc::new(|_| ref_config::Config::default());
+            opts.state_dir = Some(state.clone());
+            let hub = Hub::new(opts);
+            let edit = checked(hub.update.session_edit());
+            let create = CreateOpts {
+                cwd: root.to_string_lossy().into_owned(),
+                agent: None,
+                model: None,
+                name: None,
+                unique_suffix: false,
+                parent: None,
+                must_report: false,
+                goal: None,
+            };
+            let session = checked(create_session(&hub, create).await);
+            let image = checked(checked(hub.store.attachments()).publish(picture()));
+            let msg = crate::session::user_message(
+                ref_proto::MessageSource::Human,
+                "queued".into(),
+                vec![image],
+            );
+            session.lock().queue.push_back(msg.clone());
+            drop(edit);
+
+            let install_id = Id([1; 16]);
+            let tx_id = Id([2; 16]);
+            let dir = checked(resume::handoff_dir(&state, install_id, tx_id));
+            checked(resume::reserve(&dir));
+            let attempt = format!("{install_id}/{tx_id}");
+            let scope = checked(resume::Scope::open(&dir, Some(attempt)));
+            let path = resume::resume_path(&dir);
+            let suspended = checked(resume::suspend_with(&hub, &scope, "1", "2", None, |data| {
+                let envelope = resume::ManagedResume {
+                    install_id,
+                    tx_id,
+                    resume: data.clone(),
+                };
+                resume::publish_once(&path, &serde_json::to_vec(&envelope)?)
+            }));
+            assert!(hub.update.session_edit().is_err());
+            assert!(session.lock().queue.is_empty());
+            crate::ops::persist(&hub, &session);
+            let saved = || checked(hub.store.load_message(&session.id, &msg.id)).is_some();
+            assert!(saved());
+
+            let pin = || {
+                let mut files = checked(fs::read_dir(root.join("data/attachments/.handoff")));
+                let file = checked(files.next().expect("missing handoff pin"));
+                assert!(files.next().is_none());
+                (file.file_name(), checked(fs::read(file.path())))
+            };
+            let before = pin();
+            let envelope = checked(fs::read(&path));
+            let deny = || checked(File::options().read(true).share_mode(0).open(&path));
+            let denied = deny_discard.then(deny);
+            let mut armed = true;
+            let result = settle_go(&hub, &dir, tx_id, &mut armed, suspended, go);
+            drop(denied);
+            assert!(armed == rejected);
+            assert!(hub.update.session_edit().is_ok() == rejected);
+            assert!(hub.shutdown.is_cancelled() == uncertain);
+            if rejected && !deny_discard {
+                assert!(!checked(path.try_exists()));
+            } else {
+                assert!(checked(fs::read(&path)) == envelope);
+            }
+            assert!(session.lock().handoff_queue.is_some() == uncertain);
+            if rejected {
+                let Err(error) = result else {
+                    panic!("unexpected GO grant");
+                };
+                let message = format!("{error:#}");
+                assert!(message.contains("GO not sent"));
+                assert!(message.contains("cannot remove stale resume") == deny_discard);
+                let st = session.lock();
+                assert!(st.queue.len() == 1 && st.queue[0].id == msg.id);
+            } else {
+                assert!(checked(result).is_none() == uncertain);
+                assert!(session.lock().queue.is_empty());
+            }
+            crate::ops::shutdown_all(&hub).await;
+            assert!(saved() == (rejected || uncertain));
+            assert!(pin() == before);
+            checked(hub.store.close());
+            checked(fs::remove_dir_all(root));
+        }
+    }
+
+    #[cfg(ref_setup_fixture)]
+    #[tokio::test]
     async fn cancel_partial_download() -> Result<()> {
+        use std::io::Write;
+
         let base = Path::new(env!("REF_SETUP_FIXTURE_ROOT"));
         let owner = super::super::fixture_owner(&base.join("handoff").join("ref"));
         let name = format!("ref-all-v0.0.2-{}.zip", owner.target);
