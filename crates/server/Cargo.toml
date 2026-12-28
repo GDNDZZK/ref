@@ -11,6 +11,9 @@ path = "src/lib.rs"
 name = "ref-server"
 path = "src/main.rs"
 
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(ref_setup_fixture)"] }
+
 [dependencies]
 ref-proto.workspace = true
 ref-config.workspace = true

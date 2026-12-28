@@ -24,9 +24,11 @@ use crate::util::write_atomic;
 #[cfg(windows)]
 mod portable;
 #[cfg(windows)]
-pub(super) use portable::portable_root;
+pub(super) use portable::{portable_root, validate_portable_plan};
 #[cfg(windows)]
-use portable::{portable_archive, validate_helper_path, validate_portable_plan};
+use portable::portable_archive;
+#[cfg(windows)]
+use ref_win_install::{PortableScratch, check_portable_slot, check_portable_tree, clear_portable_scratch};
 
 #[cfg(windows)]
 pub(super) fn managed_client_name(kind: &str) -> Result<&'static str> {
@@ -172,6 +174,8 @@ where
     let staging_dir = layout.install_dir.join(STAGING_DIR_NAME);
     let archive_path = staging_dir.join(&archive_name);
     let marker_path = staging_dir.join(VERIFIED_MARKER_NAME);
+    #[cfg(windows)]
+    check_portable_slot(&staging_dir)?;
 
     // Reuse pre-downloaded verified archive if present and matching.
     if archive_path.is_file()
@@ -196,11 +200,16 @@ where
 
     // Fresh staging directory for download.
     #[cfg(windows)]
-    portable_root(&layout.install_dir)?;
+    {
+        clear_portable_scratch(&layout.install_dir, PortableScratch::Staging)?;
+        std::fs::create_dir(&staging_dir)?;
+    }
+    #[cfg(not(windows))]
     if staging_dir.exists() {
         std::fs::remove_dir_all(&staging_dir)
             .with_context(|| format!("cannot clean {}", staging_dir.display()))?;
     }
+    #[cfg(not(windows))]
     std::fs::create_dir_all(&staging_dir)
         .with_context(|| format!("cannot create {}", staging_dir.display()))?;
 
@@ -209,6 +218,8 @@ where
     #[cfg(windows)]
     portable_root(&layout.install_dir)?;
     #[cfg(windows)]
+    check_portable_tree(&staging_dir)?;
+    #[cfg(windows)]
     let file = std::fs::File::create_new(&archive_path);
     #[cfg(not(windows))]
     let file = std::fs::File::create(&archive_path);
@@ -216,6 +227,9 @@ where
     let downloaded = stream_asset(archive_asset, resp, &mut file, u64::MAX, |done| {
         on_progress(done, total);
     }).await?;
+    #[cfg(windows)]
+    file.sync_all()?;
+    #[cfg(not(windows))]
     let _ = file.sync_all();
     drop(file);
     on_progress(downloaded, total);
@@ -283,6 +297,8 @@ pub async fn verify_staged_archive(
     archive_name: &str,
     expected_sha: &str,
 ) -> Result<()> {
+    #[cfg(windows)]
+    portable_archive(archive_path)?;
     let ap = archive_path.to_path_buf();
     let actual = tokio::task::spawn_blocking(move || compute_file_sha256(&ap))
         .await
@@ -290,6 +306,9 @@ pub async fn verify_staged_archive(
     #[cfg(windows)]
     portable_archive(archive_path)?;
     if actual != expected_sha {
+        #[cfg(windows)]
+        std::fs::remove_file(archive_path).context("cannot remove invalid archive")?;
+        #[cfg(not(windows))]
         let _ = std::fs::remove_file(archive_path);
         bail!("SHA-256 mismatch for {archive_name}: expected {expected_sha}, got {actual}");
     }
@@ -299,6 +318,22 @@ pub async fn verify_staged_archive(
             archive_name: archive_name.to_string(),
             sha256: expected_sha.to_string(),
         };
+        #[cfg(windows)]
+        {
+            let path = staging_dir.join(VERIFIED_MARKER_NAME);
+            let bytes = serde_json::to_vec_pretty(&marker)?;
+            match std::fs::File::create_new(&path) {
+                Ok(mut file) => {
+                    file.write_all(&bytes)?;
+                    file.sync_all()?;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    anyhow::ensure!(std::fs::read(path)? == bytes, "verified marker changed");
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        #[cfg(not(windows))]
         if let Ok(bytes) = serde_json::to_vec_pretty(&marker) {
             let _ = write_atomic(&staging_dir.join(VERIFIED_MARKER_NAME), &bytes, false);
         }
@@ -323,10 +358,18 @@ pub fn extract_archive(
         .parent()
         .ok_or_else(|| anyhow!("archive path has no parent directory"))?;
     let extract_dir = staging_dir.join("extracted");
+    #[cfg(windows)]
+    {
+        let app = staging_dir.parent().context("missing installation root")?;
+        clear_portable_scratch(app, PortableScratch::Extracted)?;
+        std::fs::create_dir(&extract_dir)?;
+    }
+    #[cfg(not(windows))]
     if extract_dir.exists() {
         std::fs::remove_dir_all(&extract_dir)
             .with_context(|| format!("cannot clean {}", extract_dir.display()))?;
     }
+    #[cfg(not(windows))]
     std::fs::create_dir_all(&extract_dir)
         .with_context(|| format!("cannot create {}", extract_dir.display()))?;
 
@@ -341,6 +384,8 @@ pub fn extract_archive(
         extract_tar_gz(archive_path, &extract_dir)?;
     }
 
+    #[cfg(windows)]
+    portable_archive(archive_path)?;
     let candidate = extract_dir.join(expected_folder_name);
     let root = if candidate.is_dir() {
         candidate
@@ -695,7 +740,7 @@ pub fn run_apply_update(plan_path: &Path) -> Result<()> {
     #[cfg(windows)]
     {
         validate_portable_plan(&plan)?;
-        validate_helper_path(&plan, plan_path)?;
+        portable::verify_helper(&plan, plan_path)?;
     }
     if let Err(err) = wait_for_processes_to_exit(&plan) {
         #[cfg(windows)]
@@ -710,6 +755,9 @@ pub fn run_apply_update(plan_path: &Path) -> Result<()> {
                 error: err_msg.clone(),
             },
         );
+        #[cfg(windows)]
+        cleanup_plan_dirs(&plan, plan_path).with_context(|| format!("{err_msg}; cleanup failed"))?;
+        #[cfg(not(windows))]
         cleanup_plan_dirs(&plan, plan_path);
         relaunch_processes(&plan, true);
         cleanup_self_binary();
@@ -719,9 +767,19 @@ pub fn run_apply_update(plan_path: &Path) -> Result<()> {
     #[cfg(windows)]
     validate_portable_plan(&plan)?;
     let swap_result = swap_staged_files(&plan);
+    #[cfg(windows)]
     if let Err(err) = swap_result {
-        #[cfg(windows)]
-        portable_root(&plan.install_dir)?;
+        let message = format!("Swap failed; preserve staging, backup and plan for inspection: {err:#}");
+        write_result(&plan.state_dir, &UpdateResultFile {
+            created_at_ms: ref_proto::now_ms(),
+            from_version: plan.from_version.clone(),
+            to_version: plan.to_version.clone(),
+            error: message.clone(),
+        }).with_context(|| format!("{message}; cannot publish failure"))?;
+        bail!("{message}");
+    }
+    #[cfg(not(windows))]
+    if let Err(err) = swap_result {
         let err_msg = format!("{err:#}");
         let _ = write_result(
             &plan.state_dir,
@@ -738,6 +796,9 @@ pub fn run_apply_update(plan_path: &Path) -> Result<()> {
         bail!("update failed and was rolled back: {err_msg}");
     }
 
+    #[cfg(windows)]
+    cleanup_plan_dirs(&plan, plan_path).context("swap succeeded but cleanup failed; inspect before restart")?;
+    #[cfg(not(windows))]
     cleanup_plan_dirs(&plan, plan_path);
     relaunch_after_swap(&plan);
     cleanup_self_binary();
@@ -788,7 +849,11 @@ fn is_retryable_rename_err(e: &std::io::Error) -> bool {
 fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
     let mut last_err = None;
     for attempt in 0..RENAME_RETRIES {
-        match std::fs::rename(from, to) {
+        #[cfg(windows)]
+        let result = portable::rename(from, to);
+        #[cfg(not(windows))]
+        let result = std::fs::rename(from, to);
+        match result {
             Ok(()) => return Ok(()),
             Err(e) => {
                 let retryable = is_retryable_rename_err(&e);
@@ -804,13 +869,23 @@ fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
 }
 
 fn swap_staged_files(plan: &UpdatePlan) -> Result<()> {
+    #[cfg(windows)]
+    let entry_names = {
+        let names = portable::entries(plan)?;
+        clear_portable_scratch(&plan.install_dir, PortableScratch::Backup)?;
+        std::fs::create_dir(&plan.backup_dir)?;
+        names
+    };
+    #[cfg(not(windows))]
     if plan.backup_dir.exists() {
         std::fs::remove_dir_all(&plan.backup_dir)
             .with_context(|| format!("cannot clean backup dir {}", plan.backup_dir.display()))?;
     }
+    #[cfg(not(windows))]
     std::fs::create_dir_all(&plan.backup_dir)
         .with_context(|| format!("cannot create backup dir {}", plan.backup_dir.display()))?;
 
+    #[cfg(not(windows))]
     let entry_names: Vec<OsString> = if plan.macos_app_only {
         vec![OsString::from("ref.app")]
     } else {
@@ -838,7 +913,11 @@ fn swap_staged_files(plan: &UpdatePlan) -> Result<()> {
         // Move overlapping existing entries into backup_dir.
         for name in &entry_names {
             let dst = plan.install_dir.join(name);
-            if std::fs::symlink_metadata(&dst).is_ok() {
+            #[cfg(windows)]
+            let exists = check_portable_slot(&dst)?;
+            #[cfg(not(windows))]
+            let exists = std::fs::symlink_metadata(&dst).is_ok();
+            if exists {
                 let bak = plan.backup_dir.join(name);
                 rename_with_retry(&dst, &bak).with_context(|| {
                     format!("cannot back up {} to {}", dst.display(), bak.display())
@@ -863,6 +942,9 @@ fn swap_staged_files(plan: &UpdatePlan) -> Result<()> {
         for name in installed.iter().rev() {
             let dst = plan.install_dir.join(name);
             let src = plan.staging_root.join(name);
+            #[cfg(windows)]
+            rename_with_retry(&dst, &src).with_context(|| format!("{err:#}; cannot revert {}", dst.display()))?;
+            #[cfg(not(windows))]
             if rename_with_retry(&dst, &src).is_err() {
                 let _ = remove_path_any(&dst);
             }
@@ -870,6 +952,9 @@ fn swap_staged_files(plan: &UpdatePlan) -> Result<()> {
         for name in backed_up.iter().rev() {
             let bak = plan.backup_dir.join(name);
             let dst = plan.install_dir.join(name);
+            #[cfg(windows)]
+            rename_with_retry(&bak, &dst).with_context(|| format!("{err:#}; cannot restore {}", bak.display()))?;
+            #[cfg(not(windows))]
             let _ = rename_with_retry(&bak, &dst);
         }
         return Err(err);
@@ -878,6 +963,7 @@ fn swap_staged_files(plan: &UpdatePlan) -> Result<()> {
     Ok(())
 }
 
+#[cfg(not(windows))]
 fn remove_path_any(path: &Path) -> std::io::Result<()> {
     let meta = std::fs::symlink_metadata(path)?;
     if meta.file_type().is_dir() {
@@ -887,11 +973,20 @@ fn remove_path_any(path: &Path) -> std::io::Result<()> {
     }
 }
 
+#[cfg(windows)]
+fn cleanup_plan_dirs(plan: &UpdatePlan, plan_path: &Path) -> Result<()> {
+    portable::scratch(plan)?;
+    portable::validate_helper_path(plan, plan_path)?;
+    clear_portable_scratch(&plan.install_dir, PortableScratch::Backup)?;
+    clear_portable_scratch(&plan.install_dir, PortableScratch::Staging)?;
+    portable::validate_helper_path(plan, plan_path)?;
+    anyhow::ensure!(std::fs::read(plan_path)? == serde_json::to_vec_pretty(plan)?, "plan changed");
+    std::fs::remove_file(plan_path)?;
+    Ok(())
+}
+
+#[cfg(not(windows))]
 fn cleanup_plan_dirs(plan: &UpdatePlan, plan_path: &Path) {
-    #[cfg(windows)]
-    if portable_root(&plan.install_dir).is_err() || portable::portable_temp().is_err() {
-        return;
-    }
     let _ = std::fs::remove_dir_all(&plan.backup_dir);
     let staging_dir = plan.install_dir.join(STAGING_DIR_NAME);
     let _ = std::fs::remove_dir_all(staging_dir);
@@ -986,10 +1081,12 @@ pub fn cleanup_stale_artifacts() {
     cleanup_stale_temp_files(&std::env::temp_dir());
     if let Some(layout) = detect_install_layout() {
         #[cfg(windows)]
-        if portable_root(&layout.install_dir).is_err() {
-            return;
+        if let Err(e) = clear_portable_scratch(&layout.install_dir, PortableScratch::Staging) {
+            tracing::warn!("preserving portable staging: {e}");
         }
+        #[cfg(not(windows))]
         let staging = layout.install_dir.join(STAGING_DIR_NAME);
+        #[cfg(not(windows))]
         if staging.exists() {
             let _ = std::fs::remove_dir_all(staging);
         }
@@ -1062,7 +1159,7 @@ mod tests {
         std::fs::write(marker.join("identity.json"), b"damaged").unwrap();
         assert!(validate_portable_plan(&plan).is_err());
         assert!(run_apply_update(&path).is_err());
-        cleanup_plan_dirs(&plan, &path);
+        assert!(cleanup_plan_dirs(&plan, &path).is_err());
         assert!(path.is_file());
         assert_eq!(std::fs::read(plan.backup_dir.join("sentinel")).unwrap(), b"keep");
         assert_eq!(std::fs::read(plan.staging_root.join("ref-server.exe")).unwrap(), b"new");
@@ -1146,6 +1243,67 @@ mod tests {
         assert!(validate_archive_entry("ref-all/../../escape").is_err());
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn portable_nested_install_is_untouched() {
+        #[cfg(ref_setup_fixture)]
+        let root = Path::new(env!("REF_SETUP_FIXTURE_ROOT")).join("handoff/portable-cases");
+        #[cfg(not(ref_setup_fixture))]
+        let root = temp_dir("nested");
+        for (index, parent) in ["docs", STAGING_DIR_NAME, ".ref-update-staging/extracted", BACKUP_DIR_NAME]
+            .into_iter().enumerate()
+        {
+            let plan = portable_fixture(&root.join(index.to_string()));
+            std::fs::create_dir(plan.staging_root.join("docs")).unwrap();
+            validate_portable_plan(&plan).unwrap();
+            let nested = plan.install_dir.join(parent).join("ref");
+            std::fs::create_dir_all(&nested).unwrap();
+            let marker = nested.join(".ReF-SeTuP");
+            std::fs::write(&marker, b"keep").unwrap();
+            assert!(swap_staged_files(&plan).is_err());
+            if parent != "docs" {
+                let area = if parent == BACKUP_DIR_NAME { PortableScratch::Backup } else { PortableScratch::Staging };
+                assert!(clear_portable_scratch(&plan.install_dir, area).is_err());
+            }
+            assert_eq!(std::fs::read(marker).unwrap(), b"keep");
+            assert_eq!(std::fs::read(plan.backup_dir.join("sentinel")).unwrap(), b"keep");
+            assert_eq!(std::fs::read(plan.server_exe).unwrap(), b"old");
+        }
+        let plan = portable_fixture(&root.join("independent"));
+        std::fs::create_dir(plan.staging_root.join("docs")).unwrap();
+        for other in ["docs2", "git"] {
+            std::fs::create_dir_all(plan.install_dir.join(other).join("ref/.ref-setup")).unwrap();
+        }
+        swap_staged_files(&plan).unwrap();
+        let backup = plan.backup_dir.join("ref-server.exe");
+        assert!(rename_with_retry(&backup, &plan.server_exe).is_err());
+        assert_eq!(std::fs::read(backup).unwrap(), b"old");
+        assert_eq!(std::fs::read(plan.server_exe).unwrap(), b"new");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(all(windows, ref_setup_fixture))]
+    #[test]
+    fn portable_registered_install_is_untouched() {
+        let root = Path::new(env!("REF_SETUP_FIXTURE_ROOT")).join("handoff");
+        let app = root.join("portable");
+        let installed = app.join("docs/ref");
+        let owner = super::super::fixture_owner(&installed);
+        let mut plan = sample_plan(&root, std::process::id());
+        plan.install_dir = app.clone();
+        plan.server_exe = app.join("ref-server.exe");
+        plan.backup_dir = app.join(BACKUP_DIR_NAME);
+        plan.staging_root = app.join(STAGING_DIR_NAME).join("extracted/ref-all-v2");
+        std::fs::create_dir_all(plan.staging_root.join("docs")).unwrap();
+        std::fs::write(plan.staging_root.join("ref-server.exe"), b"new").unwrap();
+        std::fs::write(&plan.server_exe, b"old").unwrap();
+        assert!(swap_staged_files(&plan).is_err());
+        assert!(!plan.backup_dir.exists());
+        assert_eq!(std::fs::read(plan.server_exe).unwrap(), b"old");
+        assert_eq!(super::super::fixture_owner(&installed), owner);
+    }
+
+    #[cfg(not(windows))]
     #[test]
     fn swap_and_rollback_preserve_install_dir() {
         let root = temp_dir("swap");

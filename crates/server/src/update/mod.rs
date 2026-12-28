@@ -28,6 +28,17 @@ pub use apply::{cleanup_stale_artifacts, run_apply_update};
 pub use managed::run_managed;
 pub use resume::restore_after_update;
 
+#[cfg(all(test, windows, ref_setup_fixture))]
+fn fixture_owner(app: &std::path::Path) -> ref_win_install::Identity {
+    use ref_win_install::{Scope, classify, txn};
+
+    let Scope::Managed(owner) = classify(app, install::windows_target()) else {
+        panic!("expected installed fixture");
+    };
+    assert_eq!(txn::current_version(&owner).unwrap(), "0.0.1");
+    owner
+}
+
 /// Pause after broadcasting `ServerFrame::UpdateApplying` so WebSocket frames flush before exit.
 const APPLY_FLUSH_GRACE: Duration = Duration::from_millis(200);
 
@@ -1097,6 +1108,8 @@ async fn run_apply_pipeline(
         from_version: from_version.clone(),
         to_version: to_version.clone(),
     };
+    #[cfg(windows)]
+    apply::validate_portable_plan(&plan)?;
 
     let pending_tool = {
         let mut guard = lock(&hub.update.pending_update_tool);
