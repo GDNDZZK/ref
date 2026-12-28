@@ -5,7 +5,12 @@ import { highlight, type Highlighted } from '../../highlight/highlighter.ts'
 import { createAppI18n } from '../../i18n/index.ts'
 import { RefError } from '../../net/connection.ts'
 import { PROTOCOL_VERSION } from '../../proto/generated'
-import type { ConfigFilesInfo, ConfigResetPreview, SubscriptionEdits } from '../../proto/generated'
+import type {
+  ConfigFilesInfo,
+  ConfigResetPreview,
+  ServerConfigInfo,
+  SubscriptionEdits,
+} from '../../proto/generated'
 import { useConnectionStore } from '../../stores/connection.ts'
 import { useDialogsStore } from '../../stores/dialogs.ts'
 import { useWorkspaceStore } from '../../stores/workspace.ts'
@@ -92,6 +97,16 @@ describe('ConfigDialog', () => {
 
   async function setup(initial = makeInfo(), section?: 'providers' | 'agents' | 'mcp') {
     const connection = useConnectionStore()
+    const config: ServerConfigInfo = {
+      agents: [],
+      default_agent: 'build',
+      models: [],
+      commands: [],
+      mcp: [],
+      tui: null,
+      warnings: [],
+    }
+    const loadConfig = vi.spyOn(connection, 'loadConfig').mockResolvedValue(config)
     connection.state = 'open'
     connection.hello = { server_version: '0.2.8', cwd: '/work', protocol: PROTOCOL_VERSION }
     const dialogs = useDialogsStore()
@@ -134,18 +149,7 @@ describe('ConfigDialog', () => {
     const refreshConfigSubscription = vi
       .spyOn(connection, 'refreshConfigSubscription')
       .mockResolvedValue(initial)
-    const reloadConfig = vi.spyOn(connection, 'reloadConfig').mockResolvedValue({
-      config: {
-        agents: [],
-        default_agent: 'build',
-        models: [],
-        commands: [],
-        mcp: [],
-        tui: null,
-        warnings: [],
-      },
-      warnings: [],
-    })
+    const reloadConfig = vi.spyOn(connection, 'reloadConfig').mockResolvedValue({ config, warnings: [] })
 
     dialogs.open({ kind: 'config', section })
     const wrapper = mount(ConfigDialog, {
@@ -159,6 +163,7 @@ describe('ConfigDialog', () => {
       wrapper,
       dialogs,
       notices,
+      loadConfig,
       getConfigFiles,
       previewConfigReset,
       saveConfigFile,
@@ -175,6 +180,32 @@ describe('ConfigDialog', () => {
     window.dispatchEvent(new KeyboardEvent('keydown', { key, ctrlKey: true }))
     await flushPromises()
   }
+
+  it('loads workspace config on mount and surfaces a later load failure', async () => {
+    const dialog = await setup()
+    expect(dialog.loadConfig.mock.calls).toEqual([['/work', { silentWarnings: true }]])
+    expect(dialog.getConfigFiles.mock.calls).toEqual([[undefined, '/work']])
+    expect(dialog.reloadConfig).not.toHaveBeenCalled()
+    expect(dialog.notices.notices).toEqual([])
+
+    dialog.loadConfig.mockRejectedValueOnce(new Error('workspace load failed'))
+    useWorkspaceStore().cwd = '/other'
+    await flushPromises()
+
+    expect(dialog.loadConfig).toHaveBeenCalledTimes(2)
+    expect(dialog.loadConfig).toHaveBeenLastCalledWith('/other', { silentWarnings: true })
+    expect(dialog.notices.notices).toEqual([
+      { id: expect.any(Number), level: 'error', text: 'workspace load failed', repeats: 0 },
+    ])
+    expect(dialog.reloadConfig).not.toHaveBeenCalled()
+    expect(dialog.saveConfigFile).not.toHaveBeenCalled()
+    expect(dialog.createConfigFile).not.toHaveBeenCalled()
+    expect(dialog.selectConfigFile).not.toHaveBeenCalled()
+    expect(dialog.deleteConfigFile).not.toHaveBeenCalled()
+    expect(dialog.setConfigSubscription).not.toHaveBeenCalled()
+    expect(dialog.refreshConfigSubscription).not.toHaveBeenCalled()
+    dialog.wrapper.unmount()
+  })
 
   it('never reports success for a response with no matching selected entry', async () => {
     const initial = makeInfo({ selected_file: 'ref.json.1.bak' })
