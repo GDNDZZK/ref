@@ -281,6 +281,103 @@ async fn unchanged(tab: &mut Tab, text: String, binary: bool) {
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
+async fn shutdown_during_blocked_upstream_write() {
+    use tokio::io::AsyncReadExt as _;
+    use tokio::net::TcpSocket;
+    use tokio::time::timeout;
+    use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+
+    const WINDOW: u32 = 64 << 10;
+    const BODY_LEN: usize = if cfg!(debug_assertions) {
+        8 << 20
+    } else {
+        16 << 20
+    };
+    const HEADER_LEN: usize = 2 + 8 + 4; // FIN/opcode, length, extended length, mask
+    const PREFIX_LEN: usize = 256;
+
+    let _serial = LARGE_CASE.lock().await;
+    let env = Env::new("images-blocked-upstream");
+    let socket = TcpSocket::new_v4().unwrap();
+    socket.set_recv_buffer_size(WINDOW).unwrap();
+    socket
+        .bind((std::net::Ipv4Addr::LOCALHOST, 0).into())
+        .unwrap();
+    let listener = socket.listen(2).unwrap();
+    let url = format!("ws://{}/", listener.local_addr().unwrap());
+    let mut web = env.start(&["--server", &url]).await;
+    let mut peer = Tab::open(&web, &listener, false).await;
+    let mut tab = Tab::open(&web, &listener, false).await;
+    let link = tab.link(2, STORED, GIF, false).await;
+    let cookie = link.bind(&web).await;
+    let tag = first(link.get(&web, &cookie), GIF).await;
+    let body = sized(
+        r#"{"op":"prompt","id":3,"session_id":"session","text":""#,
+        "\"}",
+        BODY_LEN,
+    );
+    let wire = tab.page.seal(channel::Kind::Text, body.as_bytes());
+    assert!(wire.len() <= 64 << 20);
+    timeout(STEP_TIMEOUT, tab.page.ws.send(Message::binary(wire)))
+        .await
+        .unwrap()
+        .unwrap();
+
+    // After hello and get_image, read only the next masked frame's header and prefix.
+    let raw = tab.backend.get_mut();
+    let interrupt = async {
+        let mut header = [0; HEADER_LEN];
+        let mut received = vec![0; PREFIX_LEN];
+        timeout(STEP_TIMEOUT, async {
+            raw.read_exact(&mut header).await.unwrap();
+            raw.read_exact(&mut received).await.unwrap();
+        })
+        .await
+        .expect("no upstream frame prefix observed");
+        assert_eq!(header[..2], [0x81, 0xff]);
+        let len = u64::from_be_bytes(header[2..10].try_into().unwrap());
+        assert_eq!(len, BODY_LEN as u64);
+        let mask = &header[10..];
+        let matches_body = |data: &[u8]| {
+            data.iter()
+                .enumerate()
+                .all(|(i, &b)| b ^ mask[i % mask.len()] == body.as_bytes()[i])
+        };
+        assert!(matches_body(&received));
+        peer.link(2, GOAL, GIF, false).await;
+        revalidate(link.get(&web, &cookie), &tag).await;
+        let pid = web.pid();
+        assert!(child_pids(pid).is_empty());
+        assert!(ref_sys::terminate(pid));
+        assert!(web.wait_exit().await.success());
+        assert!(process_gone(pid));
+        let record = env.state_dir().join(format!("web/instances/{pid}.json"));
+        assert!(!record.try_exists().unwrap());
+        let probe = tokio::net::TcpStream::connect((LOOPBACK, web.port)).await;
+        assert_eq!(probe.unwrap_err().kind(), std::io::ErrorKind::ConnectionRefused);
+        let warnings = web.stderr();
+        assert!(!warnings.contains("HTTP drain timed out"));
+        assert!(!warnings.contains("some tabs did not close"));
+
+        // A complete frame in kernel buffers is not evidence of a pending write.
+        // Require EOF at a strict prefix, without a replay or interleaved close.
+        let mut rest = raw.take(len);
+        timeout(STEP_TIMEOUT, rest.read_to_end(&mut received))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(received.len() < BODY_LEN, "no pending write observed");
+        assert!(matches_body(&received));
+        peer.page.next_close().await
+    };
+    let (closed, other) = tokio::join!(tab.page.next_close(), interrupt);
+    let going_away = u16::from(CloseCode::Away);
+    assert_eq!(closed.0, going_away);
+    assert_eq!(other.0, going_away);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
 async fn stalled_image_reader_does_not_block_shutdown() {
     use tokio::io::AsyncReadExt as _;
 
