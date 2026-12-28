@@ -91,6 +91,13 @@ pub(crate) fn estimate_tokens(
     (bytes / BYTES_PER_TOKEN) as u64
 }
 
+fn check_insertion(st: &crate::session::SessionState, at: usize) -> Result<(), String> {
+    if st.text_base.conflicted() || st.writable_from().is_none_or(|first| at < first) {
+        return Err("Cannot insert a summary into read-only history.".into());
+    }
+    Ok(())
+}
+
 /// Insert a compaction summary message at `at` (clamped; `None` = append). The transcript
 /// is never shortened: everything before the summary stays visible but is no longer sent
 /// to the model. Messages after `at` (e.g. the prompt being answered) remain in context.
@@ -100,15 +107,16 @@ pub(crate) fn insert_summary(
     prep: &Prep,
     summary: &str,
     at: Option<usize>,
-) {
+) -> Result<(), String> {
     let mut st = s.lock();
+    let len = st.messages.len();
+    let at = at.unwrap_or(len).min(len);
+    check_insertion(&st, at)?;
     let msg = user_message(
         MessageSource::Compaction,
         summary_text(summary, &st.info.todos),
         vec![],
     );
-    let len = st.messages.len();
-    let at = at.unwrap_or(len).min(len);
     st.messages.insert(at, msg.clone());
     if at == len {
         hub.emit_message(&s.id, &msg);
@@ -126,6 +134,7 @@ pub(crate) fn insert_summary(
     // Rebuild the system prompt on the next request (fresh instructions); still stable afterwards.
     st.system = None;
     hub.emit_info(&st);
+    Ok(())
 }
 
 /// Index after the last assistant message, if there is one in the effective context
@@ -167,6 +176,7 @@ pub(crate) async fn compact(
         let Some(upto) = compactable_upto(&st.messages) else {
             return Err("Nothing to compact.".into());
         };
+        check_insertion(&st, upto)?;
         let prev = st.info.status.clone();
         hub.set_status(&mut st, SessionStatus::Compacting);
         (prev, upto)
@@ -183,10 +193,11 @@ pub(crate) async fn compact(
             done: true,
         },
     );
-    if let Ok(summary) = &res {
-        insert_summary(hub, s, prep, summary, Some(upto));
+    let res = res.and_then(|summary| {
+        insert_summary(hub, s, prep, &summary, Some(upto))?;
         crate::ops::persist(hub, s);
-    }
+        Ok(())
+    });
     {
         let mut st = s.lock();
         let back = if matches!(prev_status, SessionStatus::Idle) {
@@ -196,7 +207,7 @@ pub(crate) async fn compact(
         };
         hub.set_status(&mut st, back);
     }
-    res.map(|_| ())
+    res
 }
 
 /// Model, provider and system prompt for a compaction request: the hidden `compaction`

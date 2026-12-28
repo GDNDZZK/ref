@@ -85,6 +85,7 @@ pub struct SessionState {
     /// Whether the session's model was explicitly chosen rather than inherited from agent/config default.
     pub model_explicit: bool,
     pub(crate) history_barrier: bool,
+    pub(crate) text_base: Arc<crate::store::TextBase>,
     /// 0-based sequence index of `messages[0]` in the persisted transcript.
     pub window_start_seq: u64,
     /// Persist the session row even when `messages` is empty (used when stashing empty sessions).
@@ -133,6 +134,7 @@ impl Session {
                 model_explicit: false,
                 window_start_seq: 0,
                 history_barrier: false,
+                text_base: crate::store::TextBase::fresh(),
                 force_persist: false,
             }),
         })
@@ -190,6 +192,13 @@ fn with_handoff(
 }
 
 impl SessionState {
+    /// Local index of the first message outside the frozen physical prefix.
+    pub(crate) fn writable_from(&self) -> Option<usize> {
+        let offset = self.text_base.floor().saturating_sub(self.window_start_seq);
+        let first = usize::try_from(offset).ok()?;
+        (first <= self.messages.len()).then_some(first)
+    }
+
     pub(crate) fn persisted_locked(&self) -> Option<Persisted> {
         let messages = if let Some(held) = &self.handoff_queue {
             with_handoff(&self.messages, held, &self.queue)?

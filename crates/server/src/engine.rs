@@ -174,7 +174,7 @@ pub(crate) fn remove_queued(
 ) -> Option<Message> {
     let removed = {
         let mut st = s.lock();
-        if !live(hub, s, &st) || !crate::api::can_restore(conn) {
+        if !live(hub, s, &st) || st.text_base.conflicted() || !crate::api::can_restore(conn) {
             return None;
         }
         let mut hits = st
@@ -252,6 +252,9 @@ fn queue_should_restart(st: &SessionState) -> bool {
 pub(crate) fn resume_restored_run(hub: &Arc<Hub>, s: &Arc<Session>, run_id: u64) {
     let mut st = s.lock();
     if !live(hub, s, &st) || st.last_run_id != Some(run_id) || st.run.is_some() {
+        return;
+    }
+    if st.text_base.conflicted() || !matches!(st.info.status, SessionStatus::Idle) {
         return;
     }
     if st.handoff_queue.is_some() || st.queue.is_empty() || !queue_should_restart(&st) {
@@ -337,7 +340,7 @@ pub(crate) fn abort_for_undo_locked(
     st: &mut SessionState,
     run_id: u64,
 ) -> Option<Arc<OnceLock<String>>> {
-    if !live(hub, s, st) || !st.queue.is_empty() {
+    if !live(hub, s, st) || st.text_base.conflicted() || !st.queue.is_empty() {
         return None;
     }
     let run = st.run.as_mut()?;
@@ -440,8 +443,10 @@ async fn run_task(
         let deferred = hub.update.deferred_update_tool_for(&s.id);
         let skip = deferred.as_ref().map(|(mid, idx)| (mid.as_str(), *idx));
         let mut st = s.lock();
-        cancel_unfinished(&mut st.messages, CANCELLED_OUTPUT, skip);
-        if let Some(m) = st.messages.last_mut()
+        let first = st.writable_from().unwrap_or(st.messages.len());
+        let tail = &mut st.messages[first..];
+        cancel_unfinished(tail, CANCELLED_OUTPUT, skip);
+        if let Some(m) = tail.last_mut()
             && m.role == Role::Assistant
             && m.error.is_none()
             && skip.is_none_or(|(mid, _)| m.id != mid)
@@ -487,11 +492,11 @@ fn finish_run(hub: &Arc<Hub>, s: &Arc<Session>, id: u64, completed: bool) {
             return;
         }
         st.run = None;
-        if cancel_unfinished(&mut st.messages, CANCELLED_OUTPUT, skip) {
-            let msgs = st.messages.clone();
-            if let Some(last) = msgs.last().filter(|m| m.role == Role::Assistant) {
-                hub.emit_message(&s.id, last);
-            }
+        if let Some(first) = st.writable_from()
+            && cancel_unfinished(&mut st.messages[first..], CANCELLED_OUTPUT, skip)
+            && let Some(last) = st.messages.last().filter(|m| m.role == Role::Assistant)
+        {
+            hub.emit_message(&s.id, last);
         }
         crate::agent_switch::deliver(hub, &mut st);
         let perms: Vec<PendingPerm> = std::mem::take(&mut st.perms);
@@ -664,8 +669,10 @@ pub(crate) fn emit_queue(hub: &Arc<Hub>, s: &Arc<Session>, st: &SessionState) {
 fn apply_pending_compact(hub: &Arc<Hub>, s: &Arc<Session>, prep: &Prep) {
     let summary = s.lock().pending_compact.take();
     if let Some(summary) = summary {
-        crate::compaction::insert_summary(hub, s, prep, &summary, None);
-        crate::ops::persist(hub, s);
+        match crate::compaction::insert_summary(hub, s, prep, &summary, None) {
+            Ok(()) => crate::ops::persist(hub, s),
+            Err(text) => hub.emit(&s.id, SessionEvent::Error { text }),
+        }
     }
 }
 
@@ -1264,9 +1271,14 @@ fn short_error(e: &LlmError) -> String {
     crate::util::truncate_chars(e.message.trim(), SHORT_ERROR_CHARS)
 }
 
+fn writable_assistant(st: &SessionState, id: &str) -> Option<usize> {
+    let i = st.find_message(id)?;
+    (i >= st.writable_from()? && st.messages[i].role == Role::Assistant).then_some(i)
+}
+
 fn remove_message(hub: &Arc<Hub>, s: &Arc<Session>, id: &str) {
     let mut st = s.lock();
-    if let Some(i) = st.find_message(id) {
+    if let Some(i) = writable_assistant(&st, id) {
         st.messages.remove(i);
         hub.emit(
             &s.id,
@@ -1280,7 +1292,9 @@ fn remove_message(hub: &Arc<Hub>, s: &Arc<Session>, id: &str) {
 /// On abort mid-stream: keep partial text/reasoning (marked "Aborted"), drop unfinished tool calls.
 fn keep_aborted_partial(hub: &Arc<Hub>, s: &Arc<Session>, id: &str) {
     let mut st = s.lock();
-    let Some(i) = st.find_message(id) else { return };
+    let Some(i) = writable_assistant(&st, id) else {
+        return;
+    };
     let m = &mut st.messages[i];
     m.parts.retain(|p| match p {
         Part::Tool { .. } => false,
@@ -1289,8 +1303,7 @@ fn keep_aborted_partial(hub: &Arc<Hub>, s: &Arc<Session>, id: &str) {
     });
     if m.parts.is_empty() {
         let removed = st.messages.remove(i);
-        if removed.role == Role::Assistant
-            && i == st.messages.len()
+        if i == st.messages.len()
             && let Some(run) = &st.run
             && run.cancel.is_cancelled()
             && let Some(receipt) = &run.undo_removed
@@ -1325,7 +1338,9 @@ fn finalize_message(
     scope: ErrorScope,
 ) {
     let mut st = s.lock();
-    let Some(i) = st.find_message(id) else { return };
+    let Some(i) = writable_assistant(&st, id) else {
+        return;
+    };
     let now = now_ms();
     {
         let m = &mut st.messages[i];
@@ -1725,7 +1740,7 @@ async fn execute_batch(
 ) {
     let calls: Vec<Call> = {
         let st = s.lock();
-        let Some(mi) = st.find_message(msg_id) else {
+        let Some(mi) = writable_assistant(&st, msg_id) else {
             return;
         };
         st.messages[mi]
