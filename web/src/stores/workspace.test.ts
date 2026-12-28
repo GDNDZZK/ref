@@ -4,7 +4,8 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { nextTick, ref } from 'vue'
 import { createAppI18n } from '../i18n/index.ts'
 import { assistantMessage, info, snapshot, toolPart, userMessage } from '../model/testMessages.ts'
-import type { RestoreOffer, SessionInfo } from '../proto/generated'
+import type { RestoreOffer, SessionInfo, SessionSnapshot } from '../proto/generated'
+import type { ImageLink } from '../net/imageGet.ts'
 import type { RestoreAnswer } from '../net/api.ts'
 import { RefError } from '../net/connection.ts'
 import type { ConnectionState } from '../net/connection.ts'
@@ -67,6 +68,13 @@ function setup(sessions: SessionInfo[]) {
   return workspace
 }
 
+// ChatSession publishes blocks on the frame after Vue subscribes the dirty transcript.
+async function painted(): Promise<void> {
+  await nextTick()
+  await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()))
+  await nextTick()
+}
+
 beforeEach(() => {
   createAppI18n(['en'])
   localStorage.clear()
@@ -86,6 +94,39 @@ beforeEach(() => {
 })
 
 describe('workspace image leases', () => {
+  it('drops a late image reply after Closed even when the same session and image ids reopen', async () => {
+    const live = session('ses_1')
+    const workspace = setup([live])
+    const prompt = userMessage('u', 'image')
+    const id = 'u:1:0'
+    prompt.parts.push({ type: 'image', name: null, id, mime: 'image/png', data: '', size: 12 })
+    api.attach.mockResolvedValue(snapshot([prompt], { info: live }))
+    let finish!: (value: ImageLink) => void
+    api.getImage.mockReturnValueOnce(new Promise<ImageLink>((resolve) => (finish = resolve)))
+    await workspace.openSession(live.id)
+    const previous = workspace.chat(live.id)
+    const pending = Promise.allSettled([previous.imageUrl(id)])
+    expect(api.getImage.mock.calls.length).toBe(1)
+    workspace.onFrame({ kind: 'event', session_id: live.id, event: { type: 'closed' } })
+    await flushPromises()
+    expect(previous.storedImagesEnabled).toBe(false)
+    workspace.onFrame({ kind: 'sessions', sessions: [live] })
+    await flushPromises()
+    await workspace.openSession(live.id)
+    const reopened = workspace.chat(live.id)
+    expect(reopened !== previous && reopened.seqOf(prompt.id) === 0).toBe(true)
+    finish({
+      url: `${location.origin}/api/image/v1/${'a'.repeat(64)}/${'b'.repeat(64)}`,
+      size: 12,
+      mime: 'image/png',
+      expiresAt: performance.now() + 29_000,
+    })
+    expect((await pending)[0].status).toBe('rejected')
+    expect(previous.storedUrl(id) === undefined && reopened.storedUrl(id) === undefined).toBe(true)
+    expect(api.getImage.mock.calls.length).toBe(1)
+    workspace.resetForBackendSwitch()
+  })
+
   it('clears both caches on config changes and requires a new snapshot after connection loss', async () => {
     const workspace = setup([session('ses_1')])
     const chat = workspace.chat('ses_1')
@@ -2018,6 +2059,22 @@ describe('session pinning', () => {
 })
 
 describe('renameSession, setPeerName, and background error toast', () => {
+  it('shows a current single-window error only at the tail, without a background notice', async () => {
+    const live = session('ses_1')
+    const workspace = setup([live])
+    await workspace.openSession(live.id)
+    await flushPromises()
+    expect(workspace.mode).toBe('single')
+    expect(workspace.currentId === live.id).toBe(true)
+    const text = 'Session error' // Full Attach warnings are Toast frames, not session errors.
+    workspace.onFrame({ kind: 'event', session_id: live.id, event: { type: 'error', text } })
+    await painted()
+    const last = workspace.chat(live.id).blocks.at(-1)
+    expect(last?.kind === 'error' && last.text === text).toBe(true)
+    expect(useNoticesStore().notices.length).toBe(0)
+    workspace.resetForBackendSwitch()
+  })
+
   it('renameSession calls api.setTitle, updates local state, and shows a toast', async () => {
     const initial = session('ses_1', { title: 'Old title', name: 'worker' })
     const updated = session('ses_1', { title: 'New title', name: 'worker' })
@@ -2348,6 +2405,73 @@ describe('session resolution and target jumps', () => {
 })
 
 describe('observer mode (readonly)', () => {
+  it('keeps observer attach warnings after snapshot and resync', async (): Promise<void> => {
+    connection.readonly = true
+    const live = session('ses_1', { title: 'Observer' })
+    const workspace = setup([live])
+    const chat = workspace.chat(live.id)
+    const notices = useNoticesStore()
+    const start = { url: 'ws://ref-web/ws', cwd: '', sessionId: undefined, split: false }
+    const warn = async (text: string) => {
+      workspace.onFrame({ kind: 'event', session_id: live.id, event: { type: 'error', text } })
+      await painted()
+      expect(notices.notices.length).toBe(1)
+      const notice = notices.notices[0]!
+      expect(notice.level === 'error' && notice.text === errorToast(live.title, text)).toBe(true)
+      expect(notice.repeats).toBe(0)
+    }
+    const hasTail = (text: string) => {
+      const last = chat.blocks.at(-1)
+      return last?.kind === 'error' && last.text === text
+    }
+    try {
+      for (const reconnect of [false, true]) {
+        if (reconnect) {
+          connectionState.value = 'connecting'
+          connectionState.value = 'open'
+        }
+        const generation = chat.generation
+        let reply!: (value: SessionSnapshot) => void
+        api.attach.mockReturnValueOnce(new Promise<SessionSnapshot>((resolve) => (reply = resolve)))
+        const connecting = workspace.onConnected(reconnect, start)
+        await flushPromises()
+        expect(workspace.mode).toBe('split')
+        expect(api.attach.mock.calls.length).toBe(reconnect ? 2 : 1)
+        expect(api.attach.mock.calls.at(-1)?.[1] === false).toBe(true)
+        // A pre-snapshot event can produce a notice even if no tail survives adoption.
+        const early = 'Early warning'
+        await warn(early)
+        expect(hasTail(early)).toBe(reconnect)
+        const removed = userMessage(reconnect ? 'second' : 'first', 'suffix')
+        reply(snapshot([removed], { info: live }))
+        await flushPromises() // next socket message task, not two synchronous listener calls
+        expect(chat.generation).toBeGreaterThan(generation)
+        expect(chat.seqOf(removed.id)).toBe(0)
+        expect(chat.blocks.some((block) => block.kind === 'error')).toBe(false)
+        expect(notices.notices.length).toBe(1)
+        notices.clear()
+
+        const warning = 'Save conflict. History barrier.'
+        await warn(warning)
+        await connecting
+        expect(chat.attachment).toBe('watching')
+        expect(hasTail(warning)).toBe(true)
+        notices.clear()
+        workspace.onFrame({
+          kind: 'event',
+          session_id: live.id,
+          event: { type: 'reset', messages: [], more_before: false, start_seq: 0, total_messages: 0 },
+        })
+        await painted()
+        expect(chat.totalMessages).toBe(0)
+        expect(chat.blocks.some((block) => block.messageId === removed.id)).toBe(false)
+      }
+    } finally {
+      notices.clear()
+      workspace.resetForBackendSwitch()
+    }
+  })
+
   it('enters split mode on connect, watches all live sessions including owner-attached ones, and skips config/history/groups', async () => {
     connection.readonly = true
     const s1 = session('ses_1', { attached: 2, status: { state: 'busy' } })

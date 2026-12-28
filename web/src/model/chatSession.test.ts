@@ -1,9 +1,11 @@
+import { flushPromises } from '@vue/test-utils'
 import { describe, expect, it, vi } from 'vitest'
 import { computed } from 'vue'
-import type { RefApi } from '../net/api.ts'
-import { RefError } from '../net/connection.ts'
+import { RefApi } from '../net/api.ts'
+import { RefConnection, RefError } from '../net/connection.ts'
+import type { TransportHandlers } from '../net/transport.ts'
 import type { ImageLink } from '../net/imageGet.ts'
-import type { MessageLayoutMeta, Part } from '../proto/generated'
+import type { MessageLayoutMeta, Part, SessionEvent } from '../proto/generated'
 import { ChatSession } from './chatSession.ts'
 import { markdownImageId } from './imagePreviews.ts'
 import {
@@ -109,6 +111,47 @@ async function imageQueue() {
     two.resolve(link())
   }
   return { api, session, id, message, viewer, request, getImage, calls, occupy, dispose }
+}
+
+// Drive the real id matcher and RefApi promise chain. Yield a task between socket
+// messages, not just a single microtask (and don't await attach to force ordering).
+async function orderedSession() {
+  let socket!: TransportHandlers
+  const requests: { op: string; id: number }[] = []
+  const connection = new RefConnection({
+    client: 'test',
+    cwd: '/work',
+    connect(handlers) {
+      socket = handlers
+      return {
+        send(text) {
+          const { op, id } = JSON.parse(text) as { op: string; id: number }
+          requests.push({ op, id })
+        },
+        close() {},
+      }
+    },
+  })
+  const deliver = (frame: unknown) => {
+    socket.message(JSON.stringify(frame))
+    return flushPromises()
+  }
+  function respond(op: string, result: unknown) {
+    const request = requests.shift()
+    expect(request?.op === op).toBe(true)
+    return deliver({ kind: 'response', id: request?.id, ok: true, result, error: null })
+  }
+  const api = new RefApi(connection)
+  const session = chatSessionWith(api)
+  const event = (event: SessionEvent) => deliver({ kind: 'event', session_id: session.id, event })
+  connection.onFrame((frame) => {
+    if (frame.kind === 'event' && frame.session_id === session.id) session.applyEvent(frame.event)
+  })
+  connection.open()
+  socket.opened()
+  await respond('hello', { server_version: 'test', cwd: '/work' })
+  expect(connection.state).toBe('open')
+  return { connection, api, session, respond, event }
 }
 
 describe('ChatSession', () => {
@@ -983,6 +1026,91 @@ describe('ChatSession', () => {
     expect(session.imageGeneration).toBe(imageGeneration)
     expect(session.previewGeneration).toBe(previewGeneration)
     session.dispose()
+  })
+
+  it('applies reset after attach without restoring revoked images', async (): Promise<void> => {
+    const { connection, api, session, respond, event } = await orderedSession()
+    const kept = userMessage('first', 'keep')
+    const prompt = userMessage('u', 'pictures')
+    const stored = 'u:1:0'
+    const pending = 'u:2:0'
+    for (const id of [stored, pending]) {
+      prompt.parts.push({ type: 'image', name: null, id, mime: 'image/png', data: '', size: 12 })
+    }
+    const prose = assistantMessage('m', [textPart('![](a) ![](b)')], { time_end: 1 })
+    const preview = markdownImageId('m', 0, 'a')
+    const pendingPreview = markdownImageId('m', 0, 'b')
+    const page = { more_before: true, start_seq: 1 }
+    const result = { snapshot: snapshot([kept, prompt, prose], page) }
+    const reset: SessionEvent = { type: 'reset', messages: [kept], total_messages: 2, ...page }
+    const lateStored = pendingLink()
+    const latePreview = pendingLink()
+    const getImage = vi.spyOn(api, 'getImage').mockImplementation((_, id) => {
+      if (id === pending) return lateStored.promise
+      if (id === pendingPreview) return latePreview.promise
+      return Promise.resolve(link(id === stored ? '1' : '2', 12))
+    })
+    try {
+      const attaching = session.attach(true)
+      await event(reset) // Old order: ignored until the snapshot, never replayed.
+      await respond('attach', result)
+      expect(session.seqOf(prompt.id)).toBe(2)
+      expect(session.seqOf(prose.id)).toBe(3)
+      await attaching
+      const old = await session.imageUrl(stored)
+      const oldPreview = await session.markdownImageUrl('m', 0, 'a')
+      expect(session.storedUrl(stored) === old && session.previewUrl(preview) === oldPreview).toBe(true)
+      const { imageGeneration, previewGeneration } = session
+      const inflight = Promise.allSettled([session.imageUrl(pending), session.markdownImageUrl('m', 0, 'b')])
+      expect(getImage.mock.calls.length).toBe(4)
+      const loading = session.loadOlder()
+      expect(session.loadingOlder).toBe(true)
+      await event(reset)
+      expect(session.loadingOlder).toBe(false)
+      expect(session.imageGeneration).toBeGreaterThan(imageGeneration)
+      expect(session.previewGeneration).toBeGreaterThan(previewGeneration)
+      expect(session.storedUrl(stored) === undefined && session.previewUrl(preview) === undefined).toBe(true)
+      // The first id still matches. Neither this page nor a successful late link can rebind the old view.
+      await respond('messages', {
+        messages: [userMessage('late', 'old')],
+        start_seq: 0,
+        end_seq: 1,
+        more_before: false,
+      })
+      await loading
+      lateStored.resolve(link('3'))
+      latePreview.resolve(link('4'))
+      expect((await inflight).every(({ status }) => status === 'rejected')).toBe(true)
+      session.storedFailed(stored, old, imageGeneration)
+      session.previewDecodeFailed(preview, oldPreview, previewGeneration)
+      expect(session.storedUrl(pending) === undefined).toBe(true)
+      expect(session.previewUrl(pendingPreview) === undefined).toBe(true)
+      expect(session.storedError(stored) === undefined && session.previewError(preview) === undefined).toBe(true)
+      expect(session.seqOf(kept.id)).toBe(1)
+      expect(session.seqOf('late') === undefined && session.seqOf(prompt.id) === undefined).toBe(true)
+      expect(session.seqOf(prose.id) === undefined).toBe(true)
+      expect(session.totalMessages).toBe(2)
+      // No fresh request is needed to demonstrate revocation. An unbound Markdown load never leaves the client.
+      const [refused] = await Promise.allSettled([session.markdownImageUrl('m', 0, 'a')])
+      expect(
+        refused.status === 'rejected' && refused.reason instanceof RefError && refused.reason.code === 'preview_unbound',
+      ).toBe(true)
+      expect(getImage.mock.calls.length).toBe(4)
+
+      const syncing = session.resync()
+      await respond('attach', result)
+      expect(session.seqOf(prompt.id)).toBe(2)
+      await event(reset)
+      await syncing
+      expect(session.seqOf(prompt.id) === undefined && session.seqOf(prose.id) === undefined).toBe(true)
+      expect(session.storedUrl(stored) === undefined && session.previewUrl(preview) === undefined).toBe(true)
+      expect(getImage.mock.calls.length).toBe(4)
+    } finally {
+      lateStored.resolve(link())
+      latePreview.resolve(link())
+      session.dispose()
+      connection.close()
+    }
   })
 
   it('rejects a late response on reset and ignores stale errors on the same URL after resync', async () => {
