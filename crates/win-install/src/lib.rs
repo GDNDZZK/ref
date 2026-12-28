@@ -234,7 +234,7 @@ impl Identity {
         Ok(node)
     }
 
-    fn verify(&self, key: &store::Key) -> R<()> {
+    fn verify(&self, key: &store::Key, uninstalling: bool) -> R<()> {
         ensure(self.schema == 1 && self.app_id == APP_ID && self.sid == fs::user_sid()?
             && self.kind == "all" && self.target == TARGET && self.install_id.0 != [0; 16])?;
         check_app(&self.app)?;
@@ -247,7 +247,7 @@ impl Identity {
         let launcher = self.checked(LAUNCHER, self.launcher_id, false, Mode::Read)?;
         ensure(digest(maint.file())? == self.maint_sha256
             && digest(launcher.file())? == self.launcher_sha256)?;
-        let (exe, dat) = uninstall_files(&control, &self.uninstaller)?;
+        let (exe, dat) = uninstall_files(&control, &self.uninstaller, uninstalling)?;
         self.check(&exe, self.uninstall_id, false)?;
         self.check(&dat, self.uninstall_data, false)?;
         key.verify(self)
@@ -270,11 +270,18 @@ fn required(path: &Path, mode: Mode) -> R<Node> {
     fs::open(path, mode)?.ok_or_else(identity_error)
 }
 
-fn uninstall_files(control: &Node, exe: &Path) -> R<(Node, Node)> {
+fn uninstall_files(control: &Node, exe: &Path, uninstalling: bool) -> R<(Node, Node)> {
     ensure(exe.parent() == Some(control.path()) && exe.extension() == Some("exe".as_ref()))?;
     let exe_node = required(exe, Mode::Read)?;
-    // Inno can still hold the log for append. Check its identity, never its mutable contents.
-    let data = required(&exe.with_extension("dat"), Mode::SlotRead)?;
+    // The uninstaller already owns an exclusive data handle when it invokes check.
+    let log = exe.with_extension("dat");
+    let data = match required(&log, Mode::SlotRead) {
+        Err(e) if uninstalling && e.kind == ErrorKind::Busy => required(&log, Mode::InnoData)?,
+        other => other?,
+    };
+    // Inno's tail deletes the derived message file even in an unsigned build that
+    // never created it. Do not authorize that tail with an unknown file present.
+    ensure(fs::open(&exe.with_extension("msg"), Mode::Read)?.is_none())?;
     ensure(!exe_node.is_dir() && !data.is_dir())?;
     Ok((exe_node, data))
 }
@@ -287,6 +294,10 @@ pub enum Scope {
 }
 
 fn identity(app: &Path) -> R<Identity> {
+    read_identity(app, false)
+}
+
+fn read_identity(app: &Path, uninstalling: bool) -> R<Identity> {
     check_app(app)?;
     let key = store::Key::existing(false)?;
     let node = required(&app.join(CONTROL).join("identity.json"), Mode::Read)?;
@@ -297,7 +308,7 @@ fn identity(app: &Path) -> R<Identity> {
     owner.check(&node, owner.identity_file, false)?;
     ensure(owner.app.as_os_str() == app.as_os_str() && serde_json::to_vec(&owner).ok().as_ref() == Some(&bytes))?;
     key.anchors(owner.install_id, Digest(Sha256::digest(&bytes).into()))?;
-    owner.verify(&key)?;
+    owner.verify(&key, uninstalling)?;
     Ok(owner)
 }
 
@@ -347,6 +358,7 @@ pub struct Locked {
     work: Node,
     writer: Writer,
     run: Option<Node>,
+    uninstalling: bool,
     poisoned: std::sync::atomic::AtomicBool,
 }
 
@@ -373,7 +385,7 @@ impl Locked {
         if self.poisoned.load(std::sync::atomic::Ordering::Acquire) {
             return Err(recovery());
         }
-        ensure(identity(&self.owner.app)? == self.owner)?;
+        ensure(read_identity(&self.owner.app, self.uninstalling)? == self.owner)?;
         for reserved in [".ref-backup", ".ref-update-staging"] {
             if fs::open(&self.owner.app.join(reserved), Mode::Read)?.is_some() {
                 return Err(MaintenanceError::new(ErrorKind::Conflict, reserved));
@@ -383,8 +395,8 @@ impl Locked {
     }
 }
 
-fn acquire(owner: &Identity, inherited: Option<File>) -> R<Locked> {
-    ensure(identity(&owner.app)? == *owner)?;
+fn acquire(owner: &Identity, inherited: Option<File>, uninstalling: bool) -> R<Locked> {
+    ensure(read_identity(&owner.app, uninstalling)? == *owner)?;
     let app = required(&owner.app, Mode::Read)?;
     let control = required(&owner.control_path(), Mode::Read)?;
     owner.check(&app, owner.directory, true)?;
@@ -399,6 +411,7 @@ fn acquire(owner: &Identity, inherited: Option<File>) -> R<Locked> {
     };
     let root = Locked {
         owner: owner.clone(), app, control, work, writer, run: None,
+        uninstalling,
         poisoned: std::sync::atomic::AtomicBool::new(false),
     };
     root.recheck()?;
@@ -406,7 +419,7 @@ fn acquire(owner: &Identity, inherited: Option<File>) -> R<Locked> {
 }
 
 pub fn lock(owner: &Identity, exclusive_run: bool) -> R<Locked> {
-    let mut root = acquire(owner, None)?;
+    let mut root = acquire(owner, None, false)?;
     if exclusive_run {
         root.exclusive_run()?;
     }
@@ -417,7 +430,7 @@ pub fn adopt(tx: Id, writer: File) -> R<Locked> {
     let exe = std::env::current_exe()?;
     let app = exe.ancestors().nth(4).ok_or_else(identity_error)?;
     ensure(exe == app.join(CONTROL).join("work").join(tx.to_string()).join("updater.exe"))?;
-    let root = acquire(&identity(app)?, Some(writer))?;
+    let root = acquire(&identity(app)?, Some(writer), false)?;
     txn::verify_helper(&root, tx)?;
     Ok(root)
 }

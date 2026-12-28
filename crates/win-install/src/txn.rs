@@ -966,7 +966,7 @@ fn create_identity(app: &Node, uninstall: &Path, spec: &PackageSpec, created: bo
     let bin = required(&control.path().join("bin"), Mode::Read)?;
     let maint = required(&control.path().join(MAINT), Mode::Read)?;
     let launcher = required(&control.path().join(LAUNCHER), Mode::Read)?;
-    let (exe, dat) = uninstall_files(&control, uninstall).map_err(field("uninstaller"))?;
+    let (exe, dat) = uninstall_files(&control, uninstall, false).map_err(field("uninstaller"))?;
     ensure(fs::only_children(app, &[CONTROL])? && fs::only_children(&bin, &["ref.exe"])?
         && fs::only_children(&control, &[MAINT, "bin", filename(exe.path())?, filename(dat.path())?])?)?;
     let key = store::Key::existing(true)?;
@@ -1111,16 +1111,18 @@ pub struct Report {
 }
 
 pub fn maintain(action: Action) -> R<Report> {
+    let uninstalling = matches!(action, Action::Check | Action::RemovePlan | Action::RemoveExecute);
     let app = setup_app()?;
     fs::user_sid()?;
     let owner = if let Action::Init { archive, manifest, uninstaller, created } = &action {
         init_from_setup(archive, manifest, uninstaller, *created)?
     } else {
-        identity(&app)?
+        read_identity(&app, uninstalling)?
     };
     let mut report = Report { id: Some(owner.install_id), created: owner.created_app_dir, ..Report::default() };
     if matches!(action, Action::Init { .. }) { return Ok(report) }
-    let root = lock(&owner, true)?;
+    let mut root = acquire(&owner, None, uninstalling)?;
+    root.exclusive_run()?;
     let change = match action {
         Action::Check | Action::Read => EntryAction::Read,
         Action::Plan { added, existed, sep } => EntryAction::Plan(entries::EntryFlags { added, existed, sep }),
