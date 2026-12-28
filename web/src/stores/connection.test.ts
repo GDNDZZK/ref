@@ -3,6 +3,7 @@
 
 import { createPinia, setActivePinia } from 'pinia'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { nextTick } from 'vue'
 import { createAppI18n } from '../i18n/index.ts'
 import {
   KIND_BINARY,
@@ -420,6 +421,7 @@ describe('connection store through ref-web', () => {
     connection.start('ws://ref-web/ws')
     await until(() => connection.state === 'open')
     const hello = connection.hello
+    expect(hello).toBeDefined()
     dialogs.open({ kind: 'config' })
     dialogs.setCloseGuard(guard)
     connection.switchBackend({ mode: 'restoreDefault' })
@@ -441,10 +443,115 @@ describe('connection store through ref-web', () => {
     const latest = { url: 'wss://latest/ws', token: 'latest' }
     localStorage.setItem(BACKEND_STORAGE_KEY, JSON.stringify(latest))
     dialogs.close()
+    await nextTick()
+    expect(beforeSwitch).toHaveBeenCalledTimes(1)
+    expect(FakeRefWeb.opened).toHaveLength(2)
     await until(() => connection.state === 'open' && connection.hello !== hello)
+    expect(connection.hello).toBeDefined()
     expect(beforeSwitch).toHaveBeenCalledTimes(1)
     expect(FakeRefWeb.opened).toHaveLength(2)
     expect(FakeRefWeb.opened[1]!.control).toEqual({ op: 'connect_upstream', mode: 'explicit', ...latest })
+  })
+
+  it('coalesces cross-tab changes across ticks until the last config closes', async () => {
+    createAppI18n(['en'])
+    const saved = { url: 'wss://old/ws', token: 'old' }
+    localStorage.setItem(BACKEND_STORAGE_KEY, JSON.stringify(saved))
+    const connection = withStoredKey()
+    const dialogs = useDialogsStore()
+    const guard = vi.fn(() => false)
+    const beforeSwitch = vi.fn()
+    connection.onBeforeSwitch(beforeSwitch)
+    connection.start('ws://ref-web/ws')
+    await until(() => connection.state === 'open')
+    const hello = connection.hello
+    expect(hello).toBeDefined()
+    dialogs.open({ kind: 'config' })
+    dialogs.setCloseGuard(guard)
+    await nextTick()
+
+    for (const change of [
+      { url: 'wss://first/ws', token: 'first' },
+      { url: 'wss://second/ws', token: 'second' },
+    ]) {
+      const newValue = JSON.stringify(change)
+      localStorage.setItem(BACKEND_STORAGE_KEY, newValue)
+      window.dispatchEvent(new StorageEvent('storage', { key: BACKEND_STORAGE_KEY, newValue }))
+      await nextTick()
+    }
+    expect(useNoticesStore().notices).toMatchObject([{ level: 'warn', repeats: 0 }])
+    expect(guard).not.toHaveBeenCalled()
+    expect(connection.savedBackend).toEqual(saved)
+    expect(connection.hello).toBe(hello)
+    expect(beforeSwitch).not.toHaveBeenCalled()
+    expect(FakeRefWeb.opened).toHaveLength(1)
+
+    dialogs.close()
+    dialogs.open({ kind: 'config' })
+    dialogs.setCloseGuard(guard)
+    await nextTick()
+    expect(guard).not.toHaveBeenCalled()
+    expect(connection.hello).toBe(hello)
+    expect(beforeSwitch).not.toHaveBeenCalled()
+    expect(FakeRefWeb.opened).toHaveLength(1)
+
+    const latest = { url: 'wss://latest/ws' }
+    localStorage.setItem(BACKEND_STORAGE_KEY, JSON.stringify(latest))
+    dialogs.close()
+    await nextTick()
+    expect(beforeSwitch).toHaveBeenCalledTimes(1)
+    expect(FakeRefWeb.opened).toHaveLength(2)
+    await until(() => connection.state === 'open' && connection.hello !== hello)
+    expect(connection.hello).toBeDefined()
+    expect(beforeSwitch).toHaveBeenCalledTimes(1)
+    expect(FakeRefWeb.opened).toHaveLength(2)
+    expect(connection.savedBackend).toEqual(latest)
+    expect(connection.activeBackendToken).toBeUndefined()
+    expect(FakeRefWeb.opened[1]!.control).toEqual({ op: 'connect_upstream', mode: 'explicit', ...latest })
+  })
+
+  it('does not replay a deferred default during an accepted explicit switch', async () => {
+    createAppI18n(['en'])
+    const saved = { url: 'wss://old/ws', token: 'old' }
+    localStorage.setItem(BACKEND_STORAGE_KEY, JSON.stringify(saved))
+    const connection = withStoredKey()
+    const dialogs = useDialogsStore()
+    const guard = vi.fn(() => true)
+    const beforeSwitch = vi.fn()
+    connection.onBeforeSwitch(beforeSwitch)
+    connection.start('ws://ref-web/ws')
+    await until(() => connection.state === 'open')
+    const hello = connection.hello
+    expect(hello).toBeDefined()
+    dialogs.open({ kind: 'config' })
+    dialogs.setCloseGuard(guard)
+    const newValue = JSON.stringify({ url: 'wss://other/ws', token: 'other' })
+    localStorage.setItem(BACKEND_STORAGE_KEY, newValue)
+    window.dispatchEvent(new StorageEvent('storage', { key: BACKEND_STORAGE_KEY, newValue }))
+    await nextTick()
+    expect(guard).not.toHaveBeenCalled()
+    expect(connection.savedBackend).toEqual(saved)
+    expect(connection.hello).toBe(hello)
+    expect(beforeSwitch).not.toHaveBeenCalled()
+    expect(FakeRefWeb.opened).toHaveLength(1)
+
+    const latest = { url: 'wss://latest/ws', token: 'latest' }
+    localStorage.setItem(BACKEND_STORAGE_KEY, JSON.stringify(latest))
+    const temporary = { url: 'wss://temp/ws', token: 'temporary' }
+    connection.switchBackend({ mode: 'temporary', ...temporary })
+    await nextTick()
+    expect(guard).toHaveBeenCalledOnce()
+    expect(dialogs.current).toBeUndefined()
+    expect(beforeSwitch).toHaveBeenCalledTimes(1)
+    expect(FakeRefWeb.opened).toHaveLength(2)
+    await until(() => connection.state === 'open' && connection.hello !== hello)
+    expect(connection.hello).toBeDefined()
+    expect(beforeSwitch).toHaveBeenCalledTimes(1)
+    expect(FakeRefWeb.opened).toHaveLength(2)
+    expect(connection.backendSource).toBe('temporary')
+    expect(connection.savedBackend).toEqual(latest)
+    expect(localStorage.getItem(BACKEND_STORAGE_KEY)).toBe(JSON.stringify(latest))
+    expect(FakeRefWeb.opened[1]!.control).toEqual({ op: 'connect_upstream', mode: 'explicit', ...temporary })
   })
 
   it('never replays a postponed switch after signing out of an open editor', async () => {

@@ -54,7 +54,7 @@ export const useConnectionStore = defineStore('connection', () => {
   const notices = useNoticesStore()
   const settings = useSettingsStore()
   const dialogs = useDialogsStore()
-  let deferredDefault = false
+  const deferredDefault = ref(false)
   const state = ref<ConnectionState>('connecting')
   const detail = ref('')
   const hello = shallowRef<HelloResult>()
@@ -177,7 +177,7 @@ export const useConnectionStore = defineStore('connection', () => {
   }
 
   function resetConnectionState(): void {
-    deferredDefault = false
+    deferredDefault.value = false
     const leavingReadonly = readonly.value
     settleKey(false)
     connection?.close()
@@ -199,7 +199,7 @@ export const useConnectionStore = defineStore('connection', () => {
   function signOut(): void {
     if (backendSource.value === 'direct') return
     keys.clear()
-    if (readonly.value || deferredDefault) savedBackend.value = readSavedBackend()
+    if (readonly.value || deferredDefault.value) savedBackend.value = readSavedBackend()
     temporaryBackend.value = undefined
     resetConnectionState()
     keyRequired.value = true
@@ -209,7 +209,7 @@ export const useConnectionStore = defineStore('connection', () => {
     if (readonly.value || address.value?.direct) return
     let target: BackendConfig | undefined
     if (action.mode === 'restoreDefault') {
-      if (!temporaryBackend.value && !savedBackend.value && !deferredDefault) return
+      if (!temporaryBackend.value && !savedBackend.value && !deferredDefault.value) return
     } else {
       const checked = validateBackendUrl(action.url)
       if (!checked.ok) throw new Error(checked.errorKey)
@@ -222,7 +222,7 @@ export const useConnectionStore = defineStore('connection', () => {
       if (dialogs.current) return
     }
     if (action.mode === 'temporary') {
-      if (deferredDefault) savedBackend.value = readSavedBackend()
+      if (deferredDefault.value) savedBackend.value = readSavedBackend()
       temporaryBackend.value = target
     } else {
       if (target) savedBackend.value = writeSavedBackend(target)
@@ -248,8 +248,8 @@ export const useConnectionStore = defineStore('connection', () => {
       return
     }
     if (dialogs.current?.kind === 'config') {
-      if (!deferredDefault) notices.push('warn', translate('config.editor.defaultChanged'))
-      deferredDefault = true
+      if (!deferredDefault.value) notices.push('warn', translate('config.editor.defaultChanged'))
+      deferredDefault.value = true
       return
     }
     savedBackend.value = next
@@ -258,14 +258,12 @@ export const useConnectionStore = defineStore('connection', () => {
   }
 
   onScopeDispose(subscribeBackendStorage(syncDefault))
-  watch(
-    () => dialogs.current?.kind,
-    (kind) => {
-      if (!deferredDefault || kind === 'config') return
-      deferredDefault = false
-      syncDefault(readSavedBackend())
-    },
-  )
+  // Watch the flag too: config can open and close in one tick. Let explicit switches reset it first.
+  watch([deferredDefault, () => dialogs.current?.kind], ([pending, kind]) => {
+    if (!pending || kind === 'config') return
+    deferredDefault.value = false
+    syncDefault(readSavedBackend())
+  })
 
   // The key-entry page: signs in with the typed key. True when ref-web accepted it.
   function submitKey(key: string): Promise<boolean> {
