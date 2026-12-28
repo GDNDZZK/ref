@@ -61,8 +61,19 @@ const DEFAULT_RETRY_DELAYS_MS = [500, 1000, 2000, 4000, 8000]
 const BRIDGE_BUSY_MIN_DELAY_MS = 5000
 
 interface Pending {
+  configReply: boolean
   resolve(result: JsonValue): void
   reject(error: Error): void
+}
+
+function validConfigEnvelope(frame: Extract<ServerFrame, { kind: 'response' }>): boolean {
+  const { ok, result, error, code } = frame
+  if (ok === true) {
+    return result !== null && typeof result === 'object' && !Array.isArray(result) && error == null && code == null
+  }
+  if (ok !== false || result != null) return false
+  if (error != null && typeof error !== 'string') return false
+  return code == null || (typeof code === 'string' && code.length > 0)
 }
 
 export class RefConnection {
@@ -141,7 +152,8 @@ export class RefConnection {
   private send(transport: Transport, request: Request): Promise<JsonValue> {
     const id = this.nextId++
     return new Promise((resolve, reject) => {
-      this.pending.set(id, { resolve, reject })
+      const configReply = request.op === 'save_config_file' || request.op === 'preview_config_reset'
+      this.pending.set(id, { resolve, reject, configReply })
       transport.send(JSON.stringify({ id, ...request }))
     })
   }
@@ -260,6 +272,10 @@ export class RefConnection {
       return
     }
     this.pending.delete(frame.id)
+    if (pending.configReply && !validConfigEnvelope(frame)) {
+      pending.reject(new RefError('invalid response'))
+      return
+    }
     if (frame.ok === true) {
       pending.resolve(frame.result)
     } else if (frame.ok === false) {

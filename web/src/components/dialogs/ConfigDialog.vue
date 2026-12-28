@@ -910,13 +910,14 @@ async function previewReset(target: ResetTarget): Promise<void> {
     const requested = copyTarget(target)
     const content = rawText.value
     const released = [...releaseIds.value]
-    const result = await connection.previewConfigReset(
-      file,
-      prior.revision,
-      content,
-      [...released],
-      copyTarget(requested),
-    )
+    const result = await connection
+      .previewConfigReset(file, prior.revision, content, [...released], copyTarget(requested))
+      .catch((error: unknown) => {
+        if (error instanceof RefError && error.code === 'config_commit_unknown') {
+          throw new RefError('Unconfirmed preview')
+        }
+        throw error
+      })
     const review = () => {
       check()
       if (!writable.value || !editable.value || incomplete.value || !formReady.value) throw stale()
@@ -1381,7 +1382,17 @@ async function save(continueAfter = false): Promise<void> {
         ? await connection.saveConfigFile(file, content, cwd, revision, [...sent.ids])
         : await connection.saveConfigFile(file, content, cwd)
     } catch (error) {
-      if (error instanceof RefResponseError || (error instanceof RefError && error.code)) throw error
+      if (error instanceof RefError) {
+        const code = error.code
+        if (code === 'config_stale' || code === 'config_commit_unknown' || code === 'config_unavailable') {
+          throw error
+        }
+        if (error instanceof RefResponseError) {
+          if (!code || code === 'config_conflict' || code === 'config_trust_required' || code === 'invalid_reset') {
+            throw error
+          }
+        }
+      }
       throw new RefError('Unconfirmed save', 'config_commit_unknown')
     }
     check()
