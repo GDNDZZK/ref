@@ -152,6 +152,7 @@
     "checking": "Checking the key…",
     "rejected": "The key was not accepted.",
     "hint": "ref-web prints the key in its address when it starts. With the default key, it is in {file}.",
+    "upstreamInQuery": "The upstream token was in the URL query and may appear in access logs or browser history. Use HTTPS and avoid putting credentials in links.",
     "sentInClear": "This address sent the key in clear text. Use the address ref-web prints (it ends with #key=…) or type the key on the key page."
   },
   "message": {

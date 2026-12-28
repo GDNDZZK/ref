@@ -38,20 +38,52 @@ describe('resolveStartup', () => {
     expect(attempt).toThrow(expect.objectContaining({ messageKey: 'connection.noDirectory' }))
   })
 
-  it('supports ?server= and ?token= as Direct WS overrides and rejects invalid ?server=', () => {
-    expect(
-      resolveStartup(
-        environment({ search: '?server=wss%3A%2F%2Fhost%3A8080%2Fws&token=abc&dir=%2Fproj' }),
-        URL,
-      ),
-    ).toEqual({
-      url: 'wss://host:8080/ws',
+  it('keeps ?server= on the Web bridge even with a direct development endpoint', () => {
+    const startup = resolveStartup(
+      environment({
+        search: '?server=wss%3A%2F%2Fhost%3A8080%2Fws&token=abc&dir=/proj&cwd=/other&view=split&session=s1',
+        directUrl: 'ws://dev/ws',
+        directCwd: '/dev',
+      }),
+      URL,
+    )
+    expect(startup).toStrictEqual({
+      url: URL,
       cwd: '/proj',
+      sessionId: 's1',
+      split: true,
+      temporary: { url: 'wss://host:8080/ws', token: 'abc' },
+    })
+  })
+
+  it('takes ?cwd= or the bridge directory, never the development directory, for ?server=', () => {
+    const env = environment({ search: '?server=ws://other', directUrl: 'ws://dev/ws', directCwd: '/dev' })
+    expect(resolveStartup(env, URL)).toStrictEqual({
+      url: URL,
+      cwd: undefined,
       sessionId: undefined,
       split: false,
-      direct: true,
-      token: 'abc',
+      temporary: { url: 'ws://other/' },
     })
-    expect(() => resolveStartup(environment({ search: '?server=http://bad' }), URL)).toThrow(StartupError)
+    expect(resolveStartup({ ...env, search: `${env.search}&cwd=/other` }, URL).cwd).toBe('/other')
+  })
+
+  it('reserves the top-level token for a development direct connection', () => {
+    const search = '?token=dev-token&dir=/work'
+    expect(resolveStartup(environment({ search }), URL).token).toBeUndefined()
+    expect(resolveStartup(environment({ search, directUrl: 'ws://dev/ws' }), URL)).toMatchObject({
+      url: 'ws://dev/ws',
+      direct: true,
+      token: 'dev-token',
+    })
+  })
+
+  it('stops on invalid or ambiguous overrides without disclosing them or going direct', () => {
+    for (const search of ['?server=', '?server=http://secret', '?server=wss://host&key=one']) {
+      const env = environment({ search, directUrl: 'ws://dev/ws', hash: '#key=two' })
+      expect(() => resolveStartup(env, URL)).toThrow(
+        expect.objectContaining({ messageKey: 'connection.invalidServer', message: 'invalid ?server= parameters' }),
+      )
+    }
   })
 })

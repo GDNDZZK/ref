@@ -2,10 +2,12 @@ import { describe, expect, it, vi } from 'vitest'
 import {
   BACKEND_STORAGE_KEY,
   clearSavedBackend,
+  directBackendFromEnvironment,
   maskToken,
   readSavedBackend,
   resolveBackend,
   subscribeBackendStorage,
+  temporaryFromSearch,
   validateBackendUrl,
   writeSavedBackend,
 } from './backend.ts'
@@ -64,12 +66,8 @@ describe('backend', () => {
       saved: { url: 'ws://saved/ws', token: 'tok-saved' },
       temporary: { url: 'ws://temp/ws', token: 'tok-temp' },
     }
-    expect(resolveBackend({ ...base, search: '?server=wss://cli/ws&token=tok-cli' })).toEqual({
-      source: 'direct',
-      url: 'wss://cli/ws',
-      token: 'tok-cli',
-      direct: true,
-    })
+    const search = '?server=wss://cli/ws&token=tok-cli'
+    expect(resolveBackend({ ...base, search })).toEqual(resolveBackend(base))
     expect(resolveBackend({ ...base, directUrl: 'ws://env/ws' })).toEqual({
       source: 'direct',
       url: 'ws://env/ws',
@@ -95,6 +93,38 @@ describe('backend', () => {
       url: 'ws://localhost/ws',
       direct: false,
     })
+  })
+
+  it('pairs the temporary token only with its target, with no fallback even for the same URL', () => {
+    const saved = { url: 'wss://host/ws', token: 'saved' }
+    const defaultUrl = 'ws://localhost/ws'
+    const search = '?server=wss://host/ws'
+    expect(temporaryFromSearch('?token=web')).toBeUndefined()
+    expect(directBackendFromEnvironment({ search, directUrl: 'ws://dev' })).toBeUndefined()
+    expect(temporaryFromSearch(`${search}&token=`)).toStrictEqual({ url: saved.url })
+    expect(temporaryFromSearch(`${search}&token=up`)).toEqual({ url: saved.url, token: 'up' })
+    expect(resolveBackend({ defaultUrl, saved, temporary: temporaryFromSearch(search) })).toEqual({
+      source: 'temporary',
+      direct: false,
+      url: defaultUrl,
+      upstreamUrl: saved.url,
+      token: undefined,
+    })
+  })
+
+  it('rejects ambiguous and malformed overrides before URL normalization', () => {
+    for (const url of [
+      '', 'http://host', 'ws:host', 'ws:///host', 'ws://@host', 'wss://u:p@host/ws',
+      'ws://host/#', 'ws://host/#secret', 'ws://host/?token=secret', 'ws://host/?a=1&%74oKen=secret',
+      'ws://host/\\path', 'ws://host/\npath', 'ws://host/\u0000path', ' ws://host',
+    ]) {
+      expect(() => temporaryFromSearch(`?server=${encodeURIComponent(url)}`)).toThrow('invalid ?server= parameters')
+    }
+    for (const suffix of ['server=ws://b', 'token=x&token=y', 'token=%09', 'token=a%26b', 'token=a%23b']) {
+      const search = `?server=ws://host&${suffix}`
+      expect(() => temporaryFromSearch(search)).toThrow('invalid ?server= parameters')
+      expect(directBackendFromEnvironment({ search, directUrl: 'ws://dev' })).toBeUndefined()
+    }
   })
 
   it('syncs saved backend changes across tabs via storage events', () => {

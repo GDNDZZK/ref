@@ -57,6 +57,7 @@ export function channelTransport(
   keys: KeySource,
   random: RandomBytes = cryptoRandom,
   upstream?: UpstreamTarget,
+  onObserver?: (info: ServerInfo) => void,
 ): TransportFactory {
   return (handlers) => {
     let phase: Phase = 'hello'
@@ -83,6 +84,7 @@ export function channelTransport(
         return
       }
       const root = await keys.rootFor(hello.salt)
+      if (phase === 'over') return
       if (!root) {
         end('a key is needed')
         return
@@ -113,6 +115,11 @@ export function channelTransport(
           return
         }
         info = parsed
+        if (parsed.readonly === true) {
+          // Discard the override even if the observer upstream never becomes ready.
+          upstream = undefined
+          onObserver?.(parsed)
+        }
         if (parsed.channel_control !== true) {
           if (upstream && upstream.mode !== 'auto' && parsed.readonly !== true) {
             end('this ref-web cannot switch the upstream')
@@ -171,8 +178,8 @@ export function channelTransport(
         queue = queue.then(() => receive(data)).catch((error) => end(String(error)))
       },
       closed: (code, reason) => {
-        if (code === CLOSE_KEY_REJECTED) keys.rejected()
         if (phase === 'over') return
+        if (code === CLOSE_KEY_REJECTED) keys.rejected()
         phase = 'over'
         handlers.closed(reason || `closed (${code})`)
       },

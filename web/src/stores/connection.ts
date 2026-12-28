@@ -18,7 +18,7 @@ import type { UpstreamTarget } from '../net/channel.ts'
 import { RefConnection, protocolOf } from '../net/connection.ts'
 import type { ConnectionState, EventFrame, HelloResult } from '../net/connection.ts'
 import { keys } from '../net/keystore.ts'
-import { directServerUrl, webSocket, webSocketTransport } from '../net/transport.ts'
+import { webSocket, webSocketTransport } from '../net/transport.ts'
 import type { ServerInfo } from '../net/transport.ts'
 import { PROTOCOL_VERSION } from '../proto/generated'
 import type { ConfigFilesInfo, ConfigSubscriptionInput, ServerConfigInfo } from '../proto/generated'
@@ -39,6 +39,7 @@ export interface BeforeSwitchContext {
 export interface StartOptions {
   direct?: boolean
   token?: string
+  temporary?: BackendConfig
 }
 
 export const useConnectionStore = defineStore('connection', () => {
@@ -58,6 +59,7 @@ export const useConnectionStore = defineStore('connection', () => {
 
   const temporaryBackend = shallowRef<BackendConfig>()
   const savedBackend = shallowRef<BackendConfig | undefined>(readSavedBackend())
+  const observerDefault = ref(false)
   const frameListeners = new Set<(frame: EventFrame) => void>()
   const openListeners = new Set<(isReconnect: boolean) => void>()
   const beforeSwitchListeners = new Set<(context: BeforeSwitchContext) => void>()
@@ -73,9 +75,9 @@ export const useConnectionStore = defineStore('connection', () => {
   const resolved = computed(() => {
     const addr = address.value
     return resolveBackend({
-      directUrl: addr?.direct ? addr.url : directServerUrl(),
-      temporary: temporaryBackend.value,
-      saved: savedBackend.value,
+      directUrl: addr?.direct ? addr.url : undefined,
+      temporary: observerDefault.value ? undefined : temporaryBackend.value,
+      saved: observerDefault.value ? undefined : savedBackend.value,
       defaultUrl: addr?.url ?? '',
     })
   })
@@ -83,7 +85,7 @@ export const useConnectionStore = defineStore('connection', () => {
   const activeBackendUrl = computed(() =>
     resolved.value.direct ? resolved.value.url : (resolved.value.upstreamUrl ?? ''),
   )
-  const activeBackendToken = computed(() => resolved.value.token ?? address.value?.token)
+  const activeBackendToken = computed(() => (resolved.value.direct ? address.value?.token : resolved.value.token))
   const maskedBackendToken = computed(() => maskToken(activeBackendToken.value))
   function settleKey(accepted: boolean): void {
     keyOutcome?.(accepted)
@@ -100,7 +102,9 @@ export const useConnectionStore = defineStore('connection', () => {
 
   // `cwd`: the directory new sessions start in; ref-web's own is used when there is none.
   function start(url: string, cwd?: string, options: StartOptions = {}): void {
-    address.value = { url, cwd, direct: options.direct, token: options.token }
+    observerDefault.value = false
+    temporaryBackend.value = options.direct ? undefined : options.temporary
+    address.value = options.direct ? { url, cwd, direct: true, token: options.token } : { url, cwd }
     const target = resolved.value
 
     if (!target.direct && !keys.hasKey()) {
@@ -113,15 +117,21 @@ export const useConnectionStore = defineStore('connection', () => {
       !target.direct && target.upstreamUrl
         ? { mode: 'explicit', url: target.upstreamUrl, token: target.token }
         : undefined
-    const token = target.token ?? options.token
+    const onObserver = (info: ServerInfo): void => {
+      if (created !== connection) return
+      observerDefault.value = true
+      temporaryBackend.value = undefined
+      serverInfo.value = info
+    }
 
     const created = new RefConnection({
       connect: target.direct
         ? webSocketTransport(target.url)
-        : channelTransport(webSocket(target.url), keys, undefined, upstreamTarget),
+        : channelTransport(webSocket(target.url), keys, undefined, upstreamTarget, onObserver),
       client: CLIENT_NAME,
       cwd,
-      token,
+      // The bridge authenticates the explicit upstream during the WS upgrade, not in hello.
+      token: target.direct ? options.token : undefined,
       notifyKinds: () => settings.notifyKinds,
       giveUp: giveUpWithoutKey,
     })
@@ -165,6 +175,7 @@ export const useConnectionStore = defineStore('connection', () => {
     config.value = undefined
     hello.value = undefined
     serverInfo.value = undefined
+    observerDefault.value = false
     fatal.value = undefined
     state.value = 'connecting'
     detail.value = ''
@@ -174,12 +185,14 @@ export const useConnectionStore = defineStore('connection', () => {
   function signOut(): void {
     if (backendSource.value === 'direct') return
     keys.clear()
+    if (readonly.value) savedBackend.value = readSavedBackend()
+    temporaryBackend.value = undefined
     resetConnectionState()
     keyRequired.value = true
   }
 
   function switchBackend(action: SwitchBackendAction): void {
-    if (readonly.value) return
+    if (readonly.value || address.value?.direct) return
     if (action.mode === 'temporary') {
       const checked = validateBackendUrl(action.url)
       if (!checked.ok) throw new Error(checked.errorKey)
@@ -198,18 +211,19 @@ export const useConnectionStore = defineStore('connection', () => {
     resetConnectionState()
     const addr = address.value
     if (!addr) return
-    start(addr.url, addr.cwd, { direct: addr.direct, token: addr.token })
+    start(addr.url, addr.cwd, { temporary: temporaryBackend.value })
   }
 
   const stopStorageSync = subscribeBackendStorage((next) => {
+    // A read-only connection cannot switch. Keep showing its own target until sign-out.
+    if (readonly.value) return
     const previous = savedBackend.value
     savedBackend.value = next
-    if (readonly.value) return
     const same = previous?.url === next?.url && previous?.token === next?.token
     const addr = address.value
     if (same || !addr || temporaryBackend.value || backendSource.value === 'direct') return
     resetConnectionState()
-    start(addr.url, addr.cwd, { direct: addr.direct, token: addr.token })
+    start(addr.url, addr.cwd)
   })
   onScopeDispose(stopStorageSync)
 
@@ -217,12 +231,12 @@ export const useConnectionStore = defineStore('connection', () => {
   function submitKey(key: string): Promise<boolean> {
     return new Promise((resolve) => {
       const addr = address.value
-      if (!addr) return resolve(false)
+      if (!addr || addr.direct) return resolve(false)
       keys.setKey(key)
       settleKey(false)
       keyOutcome = resolve
       connection?.close()
-      start(addr.url, addr.cwd, { direct: addr.direct, token: addr.token })
+      start(addr.url, addr.cwd, { temporary: temporaryBackend.value })
     })
   }
 

@@ -75,13 +75,11 @@ export function webSocketTransport(url: string): TransportFactory {
 
 // The ref-server a dev build talks to directly (`VITE_REF_URL`), if there is one.
 export function directServerUrl(): string | undefined {
-  return import.meta.env.VITE_REF_URL as string | undefined
+  return import.meta.env.DEV ? (import.meta.env.VITE_REF_URL as string | undefined) : undefined
 }
 
-// ws(s)://<this host>/ws, which ref-web serves, unless a dev build points at a ref-server.
+// ws(s)://<this host>/ws, which ref-web serves.
 export function defaultServerUrl(): string {
-  const configured = directServerUrl()
-  if (configured) return configured
   const scheme = location.protocol === 'https:' ? 'wss' : 'ws'
   return `${scheme}://${location.host}/ws`
 }

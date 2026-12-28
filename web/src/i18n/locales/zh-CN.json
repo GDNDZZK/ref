@@ -152,6 +152,7 @@
     "checking": "正在检查密钥…",
     "rejected": "密钥未被接受。",
     "hint": "ref-web 启动时会在打印的地址里给出密钥。使用默认密钥时，它保存在 {file}。",
+    "upstreamInQuery": "地址查询参数中的上游 token 可能留在访问日志或浏览器历史中。请使用 HTTPS，并避免把凭据放在链接中。",
     "sentInClear": "此地址以明文发送了密钥。请使用 ref-web 打印的地址（以 #key=… 结尾），或在密钥页面输入密钥。"
   },
   "message": {

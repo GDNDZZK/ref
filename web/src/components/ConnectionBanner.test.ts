@@ -45,13 +45,11 @@ describe('ConnectionBanner', () => {
     setActivePinia(createPinia())
     FakeSocket.opened = []
     FakeSocket.reason = ''
-    vi.stubEnv('VITE_REF_URL', 'ws://localhost:1234/ws')
     vi.stubGlobal('WebSocket', FakeSocket)
   })
 
   afterEach(() => {
     vi.unstubAllGlobals()
-    vi.unstubAllEnvs()
   })
 
   it('displays the refusal reason without reconnecting when the handshake fails with protocol_mismatch', async () => {
@@ -63,7 +61,7 @@ describe('ConnectionBanner', () => {
       global: { plugins: [createAppI18n(['en'])] },
     })
 
-    connection.start('ws://localhost:1234/ws', '/work')
+    connection.start('ws://localhost:1234/ws', '/work', { direct: true })
     await vi.waitFor(() => expect(connection.state).toBe('closed'))
     await new Promise((resolve) => setTimeout(resolve, 600))
 

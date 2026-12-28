@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, useTemplateRef } from 'vue'
+import { computed, onMounted, ref, useTemplateRef, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { maskToken, validateBackendUrl } from '../../net/backend.ts'
 import { useConnectionStore } from '../../stores/connection.ts'
@@ -16,7 +16,12 @@ const dialogs = useDialogsStore()
 const notices = useNoticesStore()
 
 const urlField = useTemplateRef<InstanceType<typeof TextField>>('urlField')
-const existingOverride = computed(() => connection.temporaryBackend ?? connection.savedBackend)
+const existingOverride = computed(() => {
+  if (connection.readonly) return undefined
+  if (connection.backendSource === 'temporary') return connection.temporaryBackend
+  if (connection.backendSource === 'saved') return connection.savedBackend
+  return undefined
+})
 const url = ref(
   existingOverride.value?.url ?? (connection.backendSource === 'direct' ? connection.activeBackendUrl : ''),
 )
@@ -25,7 +30,16 @@ const tokenCleared = ref(false)
 const showToken = ref(false)
 const urlError = ref('')
 
-const savedToken = computed(() => (tokenCleared.value ? undefined : existingOverride.value?.token))
+const normalizedUrl = computed(() => {
+  const checked = validateBackendUrl(url.value)
+  return checked.ok ? checked.url : undefined
+})
+const savedToken = computed(() => {
+  const existing = existingOverride.value
+  if (tokenCleared.value || existing?.url !== normalizedUrl.value) return undefined
+  return existing?.token
+})
+watch(normalizedUrl, () => (tokenInput.value = ''), { flush: 'sync' })
 const maskedExistingToken = computed(() => maskToken(savedToken.value))
 
 const sourceLabel = computed(() => {

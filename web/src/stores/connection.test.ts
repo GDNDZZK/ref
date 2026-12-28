@@ -29,6 +29,13 @@ const DERIVE_TIMEOUT_MS = 15_000
 class FakeRefWeb {
   static opened: FakeRefWeb[] = []
   static readonlyInfo = false
+  static readonlyHello = false
+  static failUpstream = false
+  static deferInfo = false
+  readonly url: string
+  control?: Record<string, unknown>
+  hello?: Record<string, unknown>
+  resumeInfo?: () => void
   binaryType = 'blob'
   onopen: (() => void) | null = null
   onmessage: ((event: { data: unknown }) => void) | null = null
@@ -36,7 +43,8 @@ class FakeRefWeb {
   private sealer: Sealer | undefined
   private opener: Opener | undefined
 
-  constructor() {
+  constructor(url: string) {
+    this.url = url
     FakeRefWeb.opened.push(this)
     setTimeout(() => {
       this.onopen?.()
@@ -46,14 +54,31 @@ class FakeRefWeb {
   }
 
   send(data: string | Uint8Array): void {
-    if (typeof data === 'string') return this.auth(data)
+    if (typeof data === 'string') {
+      const frame = JSON.parse(data) as Record<string, unknown>
+      if (frame.op === 'hello') {
+        this.hello = frame // unsealed development connection
+        return
+      }
+      return this.auth(data)
+    }
     const opened = this.opener!.open(data)
+    const request = JSON.parse(new TextDecoder().decode(opened.plaintext)) as Record<string, unknown>
     if (opened.kind === KIND_BINARY) {
-      this.sendSealed({ op: 'upstream_ready', cwd: CWD }, KIND_BINARY)
+      this.control = request
+      const reply = FakeRefWeb.failUpstream
+        ? { op: 'upstream_error', error: 'observer unavailable' }
+        : { op: 'upstream_ready', cwd: CWD }
+      this.sendSealed(reply, KIND_BINARY)
       return
     }
-    const request = JSON.parse(new TextDecoder().decode(opened.plaintext)) as { id: number }
-    const result = { server_version: '0.2.1', protocol: PROTOCOL_VERSION, cwd: CWD }
+    if (request.op === 'hello') this.hello = request
+    const result = {
+      server_version: '0.2.1',
+      protocol: PROTOCOL_VERSION,
+      cwd: CWD,
+      readonly: FakeRefWeb.readonlyHello,
+    }
     this.sendSealed({ kind: 'response', id: request.id, ok: true, result })
   }
 
@@ -77,7 +102,8 @@ class FakeRefWeb {
       channel_control: true,
     }
     if (FakeRefWeb.readonlyInfo) infoPayload.readonly = true
-    this.sendSealed(infoPayload)
+    if (FakeRefWeb.deferInfo) this.resumeInfo = () => this.sendSealed(infoPayload)
+    else this.sendSealed(infoPayload)
   }
 
   private sendSealed(value: unknown, kind: typeof KIND_TEXT | typeof KIND_BINARY = KIND_TEXT): void {
@@ -96,13 +122,27 @@ beforeEach(() => {
   setActivePinia(createPinia())
   FakeRefWeb.opened = []
   FakeRefWeb.readonlyInfo = false
+  FakeRefWeb.readonlyHello = false
+  FakeRefWeb.failUpstream = false
+  FakeRefWeb.deferInfo = false
   vi.stubGlobal('WebSocket', FakeRefWeb)
   localStorage.clear()
   keys.rejected()
   keys.required = false
 })
 
-afterEach(() => vi.unstubAllGlobals())
+afterEach(() => {
+  const connection = useConnectionStore()
+  connection.stop()
+  connection.$dispose()
+  vi.unstubAllGlobals()
+  vi.unstubAllEnvs()
+})
+
+function withStoredKey() {
+  localStorage.setItem(STORAGE_KEY, JSON.stringify({ salt: fixture.salt, root: fixture.root }))
+  return useConnectionStore()
+}
 
 describe('connection store through ref-web', () => {
   it('without a key it asks for one and does not connect', () => {
@@ -116,10 +156,14 @@ describe('connection store through ref-web', () => {
     'a wrong key is refused once, without retrying; the right one opens and is stored',
     async () => {
       const connection = useConnectionStore()
-      connection.start('ws://ref-web/ws')
+      const temporary = { url: 'wss://upstream/ws', token: 'only-upstream' }
+      connection.start('ws://ref-web/ws', undefined, { temporary })
+      expect(FakeRefWeb.opened).toHaveLength(0)
 
       expect(await connection.submitKey('a wrong key of some length')).toBe(false)
       expect(connection.keyRequired).toBe(true)
+      expect(FakeRefWeb.opened[0]!.control).toBeUndefined()
+      expect(FakeRefWeb.opened[0]!.hello).toBeUndefined()
       expect(localStorage.getItem(STORAGE_KEY)).toBeNull()
       const attempts = FakeRefWeb.opened.length
       await new Promise((resolve) => setTimeout(resolve, 1500)) // past the first retry delay
@@ -129,6 +173,11 @@ describe('connection store through ref-web', () => {
       expect(connection.keyRequired).toBe(false)
       await until(() => connection.state === 'open')
       expect(connection.hello?.cwd).toBe(CWD)
+      const socket = FakeRefWeb.opened.at(-1)!
+      expect(socket.url).toBe('ws://ref-web/ws')
+      expect(socket.control).toEqual({ op: 'connect_upstream', mode: 'explicit', ...temporary })
+      expect(socket.hello).toMatchObject({ token: null })
+      expect(localStorage.getItem(BACKEND_STORAGE_KEY)).toBeNull()
       expect(JSON.parse(localStorage.getItem(STORAGE_KEY)!)).toEqual({
         salt: fixture.salt,
         root: fixture.root,
@@ -194,6 +243,7 @@ describe('connection store through ref-web', () => {
     connection.start('ws://direct-cli/ws', '/work', { direct: true, token: 'direct-tok' })
     expect(connection.backendSource).toBe('direct')
     expect(connection.activeBackendUrl).toBe('ws://direct-cli/ws')
+    await until(() => FakeRefWeb.opened.at(-1)?.hello?.token === 'direct-tok')
   })
 
   it('syncs cross-tab storage updates when next is defined', async () => {
@@ -212,17 +262,130 @@ describe('connection store through ref-web', () => {
     expect(connection.backendSource).toBe('saved')
     expect(connection.activeBackendUrl).toBe('ws://other-tab:9000/ws')
     await until(() => connection.state === 'open')
+    expect(FakeRefWeb.opened.at(-1)?.control).toEqual({
+      op: 'connect_upstream',
+      mode: 'explicit',
+      url: 'ws://other-tab:9000/ws',
+      token: 'tab-tok',
+    })
+    expect(FakeRefWeb.opened.at(-1)?.hello).toMatchObject({ token: null })
+  })
+
+  it('never borrows a token, including when the same endpoint is saved or DEV is configured', async () => {
+    vi.stubEnv('VITE_REF_URL', 'ws://dev/ws')
+    const url = 'wss://same/ws'
+    const saved = JSON.stringify({ url, token: 'saved' })
+    localStorage.setItem(BACKEND_STORAGE_KEY, saved)
+    const connection = withStoredKey()
+    connection.start('ws://ref-web/ws', undefined, { token: 'stale', temporary: { url } })
+    await until(() => connection.state === 'open')
+    const first = FakeRefWeb.opened[0]!
+    expect(first.url).toBe('ws://ref-web/ws')
+    expect(first.control).toEqual({ op: 'connect_upstream', mode: 'explicit', url })
+    expect(first.hello).toMatchObject({ token: null })
+    expect(connection.activeBackendToken).toBeUndefined()
+    expect(localStorage.getItem(BACKEND_STORAGE_KEY)).toBe(saved)
+    connection.signOut()
+    expect(connection.temporaryBackend).toBeUndefined()
+    expect(connection.backendSource).toBe('saved')
+    expect(localStorage.getItem(BACKEND_STORAGE_KEY)).toBe(saved)
+  })
+
+  it('keeps a temporary pair on reconnect, ignores tab changes, then drops it on switch and logout', async () => {
+    const connection = withStoredKey()
+    const temporary = { url: 'ws://first/ws', token: 'first' }
+    connection.start('ws://ref-web/ws', undefined, { temporary })
+    await until(() => connection.state === 'open')
+    const newValue = JSON.stringify({ url: 'ws://tab/ws', token: 'other-tab' })
+    window.dispatchEvent(new StorageEvent('storage', { key: BACKEND_STORAGE_KEY, newValue }))
+    expect(FakeRefWeb.opened).toHaveLength(1)
+    FakeRefWeb.opened[0]!.onclose?.({ code: 1006, reason: 'lost' })
+    await until(() => connection.reconnected === 1)
+    expect(FakeRefWeb.opened[1]!.control).toEqual({ op: 'connect_upstream', mode: 'explicit', ...temporary })
+    expect(FakeRefWeb.opened[1]!.hello).toMatchObject({ token: null })
+    const url = 'ws://second/ws'
+    connection.switchBackend({ mode: 'temporary', url })
+    await until(() => connection.state === 'open')
+    expect(FakeRefWeb.opened[2]!.control).toEqual({ op: 'connect_upstream', mode: 'explicit', url })
+    expect(FakeRefWeb.opened[2]!.hello).toMatchObject({ token: null })
+    expect(connection.activeBackendToken).toBeUndefined()
+    connection.switchBackend({ mode: 'temporary', ...temporary })
+    await until(() => connection.state === 'open')
+    connection.signOut()
+    expect(connection.temporaryBackend).toBeUndefined()
+    expect(connection.activeBackendToken).not.toBe('first')
+  })
+
+  it('discards temporary credentials as soon as observer Info arrives, even if setup fails', async () => {
+    FakeRefWeb.readonlyInfo = true
+    FakeRefWeb.failUpstream = true
+    const connection = withStoredKey()
+    connection.start('ws://ref-web/ws', undefined, { temporary: { url: 'ws://other/ws', token: 'private' } })
+    await until(() => connection.detail.includes('observer unavailable'))
+    expect(connection.temporaryBackend).toBeUndefined()
+    expect(connection.readonly).toBe(true)
+    expect(FakeRefWeb.opened[0]!.control).toEqual({ op: 'connect_upstream', mode: 'cli_default' })
+    expect(FakeRefWeb.opened[0]!.hello).toBeUndefined()
+    FakeRefWeb.readonlyInfo = false
+    FakeRefWeb.failUpstream = false
+    await until(() => connection.state === 'open')
+    expect(FakeRefWeb.opened.at(-1)?.control).toEqual({ op: 'connect_upstream', mode: 'auto' })
+  })
+
+  it('ignores late observer Info from a replaced connection', async () => {
+    FakeRefWeb.deferInfo = true
+    FakeRefWeb.readonlyInfo = true
+    const connection = withStoredKey()
+    connection.start('ws://ref-web/ws')
+    const old = FakeRefWeb.opened[0]!
+    await until(() => !!old.resumeInfo)
+    FakeRefWeb.deferInfo = false
+    FakeRefWeb.readonlyInfo = false
+    const temporary = { url: 'ws://new/ws', token: 'new-upstream' }
+    connection.switchBackend({ mode: 'temporary', ...temporary })
+    old.resumeInfo!()
+    await until(() => connection.state === 'open')
+    expect(connection.readonly).toBe(false)
+    expect(connection.temporaryBackend).toEqual(temporary)
+    expect(old.control).toBeUndefined()
+  })
+
+  it('respects a readonly upstream hello even with a full Web key', async () => {
+    FakeRefWeb.readonlyHello = true
+    const saved = { url: 'wss://view/ws', token: 'view' }
+    localStorage.setItem(BACKEND_STORAGE_KEY, JSON.stringify(saved))
+    const connection = withStoredKey()
+    connection.start('ws://ref-web/ws')
+    await until(() => connection.state === 'open')
+    expect(connection.readonly).toBe(true)
+    connection.switchBackend({ mode: 'restoreDefault' })
+    const newValue = JSON.stringify({ url: 'ws://different/ws', token: 'different' })
+    localStorage.setItem(BACKEND_STORAGE_KEY, newValue)
+    window.dispatchEvent(new StorageEvent('storage', { key: BACKEND_STORAGE_KEY, newValue }))
+    expect(connection.activeBackendUrl).toBe(saved.url)
+    expect(connection.activeBackendToken).toBe(saved.token)
+    expect(FakeRefWeb.opened).toHaveLength(1)
+    connection.signOut()
+    expect(connection.savedBackend?.url).toBe('ws://different/ws')
   })
 
   it('signs out by clearing the key and returning to key entry, except in direct mode', async () => {
+    const saved = JSON.stringify({ url: 'ws://saved/ws', token: 'saved-private' })
+    localStorage.setItem(BACKEND_STORAGE_KEY, saved)
     localStorage.setItem(STORAGE_KEY, JSON.stringify({ salt: fixture.salt, root: fixture.root }))
     FakeRefWeb.readonlyInfo = true
     const connection = useConnectionStore()
     const beforeSwitch = vi.fn()
     connection.onBeforeSwitch(beforeSwitch)
-    connection.start('ws://ref-web/ws')
+    connection.start('ws://ref-web/ws', undefined, { temporary: { url: 'ws://temp/ws', token: 'private' } })
     await until(() => connection.state === 'open')
     expect(connection.readonly).toBe(true)
+    expect(FakeRefWeb.opened[0]!.control).toEqual({ op: 'connect_upstream', mode: 'cli_default' })
+    expect(FakeRefWeb.opened[0]!.hello).toMatchObject({ token: null, notify: [] })
+    expect(connection.temporaryBackend).toBeUndefined()
+    expect(connection.activeBackendUrl).toBe('')
+    expect(connection.activeBackendToken).toBeUndefined()
+    expect(localStorage.getItem(BACKEND_STORAGE_KEY)).toBe(saved)
 
     // switchBackend is a no-op in readonly mode, so backendSource stays 'auto'.
     connection.switchBackend({ mode: 'temporary', url: 'ws://other:9000/ws' })

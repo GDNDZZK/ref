@@ -1,6 +1,6 @@
 import { describeError } from '../errorMessage.ts'
 import { browserStorage, type KeyStorage } from './keystore.ts'
-import { defaultServerUrl, directServerUrl } from './transport.ts'
+import { defaultServerUrl } from './transport.ts'
 
 export const BACKEND_STORAGE_KEY = 'ref.backend.v1'
 export const SERVER_PARAM = 'server'
@@ -27,10 +27,16 @@ export type UrlValidation =
 export function validateBackendUrl(raw: string): UrlValidation {
   const trimmed = raw.trim()
   if (trimmed === '') return { ok: false, errorKey: 'dialog.backend.emptyUrl' }
+  // URL() silently repairs missing slashes, empty userinfo, tabs and newlines.
+  const authority = /^wss?:\/\/([^/?#]+)/i.exec(trimmed)?.[1]
+  if (!authority || authority.includes('@') || /[\\#\p{Cc}]/u.test(raw) || /\s/.test(trimmed)) {
+    return { ok: false, errorKey: 'dialog.backend.invalidUrl' }
+  }
   try {
     const parsed = new URL(trimmed)
-    const validScheme = parsed.protocol === 'ws:' || parsed.protocol === 'wss:'
-    if (!validScheme || !parsed.host) return { ok: false, errorKey: 'dialog.backend.invalidUrl' }
+    for (const name of parsed.searchParams.keys()) {
+      if (name.toLowerCase() === TOKEN_PARAM) return { ok: false, errorKey: 'dialog.backend.invalidUrl' }
+    }
     return { ok: true, url: parsed.toString() }
   } catch {
     return { ok: false, errorKey: 'dialog.backend.invalidUrl' }
@@ -87,23 +93,33 @@ export function clearSavedBackend(storage: KeyStorage | undefined = browserStora
   storage?.removeItem(BACKEND_STORAGE_KEY)
 }
 
+// A token on a ?server= link belongs only to this upstream, never to Web login.
+export function temporaryFromSearch(search: string): BackendConfig | undefined {
+  const params = new URLSearchParams(search)
+  const server = params.get(SERVER_PARAM)
+  if (server === null) return undefined
+  const checked = validateBackendUrl(server)
+  const token = params.get(TOKEN_PARAM)
+  if (
+    !checked.ok ||
+    /\s/.test(server) ||
+    params.getAll(SERVER_PARAM).length !== 1 ||
+    params.getAll(TOKEN_PARAM).length > 1 ||
+    (token && /[&#\s\p{Cc}]/u.test(token))
+  ) {
+    throw new Error('invalid ?server= parameters')
+  }
+  return token ? { url: checked.url, token } : { url: checked.url }
+}
+
 export function directBackendFromEnvironment(environment: {
   search: string
   directUrl?: string
 }): BackendConfig | undefined {
   const params = new URLSearchParams(environment.search)
-  const serverParam = params.get(SERVER_PARAM)
-  const tokenParam = params.get(TOKEN_PARAM)?.trim() || undefined
-  if (serverParam !== null) {
-    const checked = validateBackendUrl(serverParam)
-    if (checked.ok) {
-      return tokenParam ? { url: checked.url, token: tokenParam } : { url: checked.url }
-    }
-  }
-  if (environment.directUrl) {
-    return tokenParam ? { url: environment.directUrl, token: tokenParam } : { url: environment.directUrl }
-  }
-  return undefined
+  if (params.has(SERVER_PARAM) || !environment.directUrl) return undefined
+  const token = params.get(TOKEN_PARAM)?.trim() || undefined
+  return token ? { url: environment.directUrl, token } : { url: environment.directUrl }
 }
 
 export function resolveBackend(
@@ -115,9 +131,8 @@ export function resolveBackend(
     defaultUrl?: string
   } = {},
 ): ResolvedBackend {
-  const search = options.search ?? (typeof location !== 'undefined' ? location.search : '')
-  const directUrl = options.directUrl !== undefined ? options.directUrl : directServerUrl()
-  const direct = directBackendFromEnvironment({ search, directUrl })
+  // Startup has already consumed the address. Never re-read credentials on reconnect.
+  const direct = directBackendFromEnvironment({ search: options.search ?? '', directUrl: options.directUrl })
   if (direct) {
     return {
       source: 'direct',
