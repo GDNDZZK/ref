@@ -66,6 +66,35 @@ jobs:
           msg=${msg//'%'/'%25'}; msg=${msg//$'\r'/'%0D'}; msg=${msg//$'\n'/'%0A'}
           echo "::error title=Failed tests (${{ matrix.os }})::$msg"
 
+  windows-setup:
+    name: Windows Setup (offline fixtures)
+    runs-on: windows-2025
+    timeout-minutes: 25
+    env:
+      TARGET: x86_64-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Check locked workspace metadata
+        run: cargo metadata --locked --format-version 1 | Out-Null
+      - name: Check Windows maintenance transactions
+        run: cargo test --locked -p ref-win-install --features maint-cli --target $env:TARGET
+      - name: Check ZIP and Setup release metadata
+        run: python .github/scripts/sync-release-meta.py --self-test
+      - name: Install verified Inno Setup 7.1.1 (x86)
+        run: ./scripts/windows/build-setup.ps1 -InstallCompiler "$env:RUNNER_TEMP\inno"
+      - name: Build native launcher
+        run: |
+          New-Item -Type Directory "$env:RUNNER_TEMP\launcher"
+          rustc --edition=2024 --target $env:TARGET -O scripts/windows/ref-launcher.rs -o "$env:RUNNER_TEMP\launcher\ref.exe"
+      - name: Check isolated Setup, PATH and command forwarding
+        env:
+          HOSTED: ${{ runner.environment }}
+        run: |
+          ./scripts/windows/test-setup.ps1 -Target $env:TARGET -FixtureRoot "RefTest-$env:GITHUB_RUN_ID"
+
   web:
     name: web (types, lint, tests, generated files)
     runs-on: ubuntu-24.04

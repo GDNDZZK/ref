@@ -674,18 +674,25 @@ def run_self_test() -> None:
     # 4. SHA256SUMS parsing
     h1 = "E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855"
     h2 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    win_zip = "ref-all-v0.2.6-x86_64-pc-windows-msvc.zip"
+    win_setup = "ref-setup-v0.2.6-x86_64-pc-windows-msvc.exe"
+    zip_hash, setup_hash = "a1" * 32, "b2" * 32
     sums_text = (
         "malformed-line-without-whitespace\n"
         "\n"
         "# comment\n"
         f"{h1}  ref-all-v0.2.7-x86_64-unknown-linux-gnu.tar.gz\n"
         f"{h2} *./dist/ref-gui-v0.2.7-x86_64-pc-windows-msvc.zip\n"
+        f"{setup_hash}  {win_setup}\n"
+        f"{zip_hash}  {win_zip}\n"
         "badhash  broken.tar.gz\n"
     )
     parsed_sums = parse_sha256sums(sums_text)
     assert parsed_sums == {
         "ref-all-v0.2.7-x86_64-unknown-linux-gnu.tar.gz": h1.lower(),
         "ref-gui-v0.2.7-x86_64-pc-windows-msvc.zip": h2,
+        win_zip: zip_hash,
+        win_setup: setup_hash,
     }
 
     # 5. Link header parsing
@@ -724,6 +731,8 @@ def run_self_test() -> None:
                     "size": 1024,
                     "browser_download_url": "https://example.invalid/linux.tar.gz",
                 },
+                {"name": win_setup, "size": 2048, "browser_download_url": "https://example.invalid/setup.exe"},
+                {"name": win_zip, "size": 1800, "browser_download_url": "https://example.invalid/all.zip"},
                 {
                     "name": "unhashed.bin",
                     "size": 42,
@@ -819,11 +828,12 @@ def run_self_test() -> None:
     assert v026["name"] == "v0.2.6"
     assert v026["body"] == "正式版发布说明"
     assert [a["name"] for a in v026["assets"]] == [
+        win_zip,
         "ref-all-v0.2.7-x86_64-unknown-linux-gnu.tar.gz",
+        win_setup,
         "unhashed.bin",
     ]
-    assert v026["assets"][0]["sha256"] == h1.lower()
-    assert v026["assets"][1]["sha256"] is None
+    assert [a["sha256"] for a in v026["assets"]] == [zip_hash, h1.lower(), setup_hash, None]
 
     v027_rc2 = files1["releases/0/2/7/rc.2.json"]
     assert v027_rc2["name"] == "v0.2.7-rc.2"

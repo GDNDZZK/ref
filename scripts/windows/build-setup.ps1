@@ -1,0 +1,178 @@
+#Requires -Version 7.4
+# Build host only. Never resolve ISCC from PATH or accept arbitrary compiler switches.
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory, ParameterSetName='Library')][switch] $LoadFunctions,
+    [Parameter(Mandatory, ParameterSetName='Bootstrap')][string] $InstallCompiler,
+    [Parameter(Mandatory, ParameterSetName='Build')][string] $Dist,
+    [Parameter(Mandatory, ParameterSetName='Build')]
+    [ValidateSet('x86_64-pc-windows-msvc', 'aarch64-pc-windows-msvc', IgnoreCase=$false)]
+    [string] $Target,
+    [Parameter(Mandatory, ParameterSetName='Build')][string] $PackageVersion,
+    [Parameter(Mandatory, ParameterSetName='Build')][string] $DisplayVersion,
+    [Parameter(Mandatory, ParameterSetName='Build')][string] $ISCC,
+    [Parameter(Mandatory, ParameterSetName='Build')][string] $Launcher,
+    [Parameter(Mandatory, ParameterSetName='Build')][string] $Maint
+)
+
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version Latest
+
+function Assert-Publisher([string] $Path) {
+    # https://jrsoftware.org/inno-setup/downloads/verify
+    $signature = Get-AuthenticodeSignature -LiteralPath $Path
+    if ($signature.Status -ne 'Valid' -or
+        $signature.SignerCertificate.GetNameInfo('SimpleName', $false) -cne 'Pyrsys B.V.') {
+        throw "Invalid Inno Setup signature or publisher: $Path"
+    }
+}
+
+function Assert-Compiler([string] $Path) {
+    Assert-Publisher $Path
+    $version = [Diagnostics.FileVersionInfo]::GetVersionInfo($Path)
+    if ($version.FileVersionRaw.ToString(3) -cne '7.1.1') { throw 'ISCC 7.1.1 required' }
+    if (Get-ChildItem -LiteralPath (Split-Path -Parent $Path) -Force -Recurse -Filter 'is7z*.dll') {
+        throw 'Enhanced archive libraries are forbidden in the basic compiler copy'
+    }
+}
+
+function Install-Compiler([string] $Destination) {
+    # Immutable release: https://api.github.com/repos/jrsoftware/issrc/releases/tags/is-7_1_1
+    $url = 'https://github.com/jrsoftware/issrc/releases/download/is-7_1_1/innosetup-7.1.1-x86.exe'
+    $sha256 = '03446e46f5da932e408881168c01afc59cc667cb5bc927d839c5526ace5cc0d3'
+    $destination = [IO.Path]::GetFullPath($Destination)
+    if (Test-Path -LiteralPath $destination) { throw "Compiler directory exists: $destination" }
+
+    $temp = [IO.Directory]::CreateTempSubdirectory('ref-inno-')
+    try {
+        $exe = Join-Path $temp.FullName 'inno.exe'
+        Invoke-WebRequest -Uri $url -OutFile $exe
+        if ((Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash -ne $sha256) {
+            throw 'Unexpected Inno Setup 7.1.1 x86 SHA-256'
+        }
+        Assert-Publisher $exe
+        $source = Join-Path $temp.FullName 'compiler'
+        $options = '/CURRENTUSER /PORTABLE=1 /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- /DIR="{0}"' -f $source
+        $run = Start-Process -FilePath $exe -ArgumentList $options -Wait -PassThru
+        if ($run.ExitCode -ne 0) { throw "Compiler installation failed ($($run.ExitCode))" }
+        New-Item -Type Directory $destination | Out-Null
+        Get-ChildItem -LiteralPath $source -Force | Where-Object { $_.Name -notlike 'is7z*.dll*' } |
+            Copy-Item -Destination $destination -Recurse
+        Assert-Compiler (Join-Path $destination 'ISCC.exe')
+    } finally {
+        $temp.Delete($true)
+    }
+}
+
+function Assert-Machine([string] $Path, [string] $Target) {
+    $machine = if ($Target -eq 'x86_64-pc-windows-msvc') { 'Amd64' } else { 'Arm64' }
+    $stream = [IO.File]::OpenRead($Path)
+    try {
+        $reader = [Reflection.PortableExecutable.PEReader]::new($stream)
+        try {
+            if ($reader.PEHeaders.CoffHeader.Machine -ne $machine) { throw "Expected $machine PE: $Path" }
+        } finally {
+            $reader.Dispose()
+        }
+    } finally {
+        $stream.Dispose()
+    }
+}
+
+function New-PayloadManifest([string] $Maint, [string] $Archive, [string] $Manifest,
+                             [string] $Target, [string] $PackageVersion, [string] $DisplayVersion) {
+    # ref-maint owns ZIP validation, PE compatibility and the manifest format.
+    $start = [Diagnostics.ProcessStartInfo]::new($Maint)
+    $start.RedirectStandardOutput = $true
+    $start.RedirectStandardError = $true
+    foreach ($arg in 'inspect', '--archive', $Archive, '--manifest', $Manifest, '--target', $Target,
+                     '--package-version', $PackageVersion, '--display-version', $DisplayVersion) {
+        $start.ArgumentList.Add($arg)
+    }
+    $run = [Diagnostics.Process]::Start($start)
+    $stdout = $run.StandardOutput.ReadToEndAsync()
+    $stderr = $run.StandardError.ReadToEndAsync()
+    $run.WaitForExit()
+    $line = $stdout.GetAwaiter().GetResult()
+    $expected = 'REFMAINT1 cmd=inspect code=0 field=none id=- created=0 added=0 existed=0 sep=0 desktop=0 menu=0 kept=0 pending=0 os=0'
+    if ($run.ExitCode -ne 0 -or $stderr.GetAwaiter().GetResult() -or $line -cnotmatch "\A$expected\r?\n\z") {
+        throw "Invalid inspect result ($($run.ExitCode)): $line"
+    }
+}
+
+function Get-PayloadDefines([string] $Maint, [string] $Archive, [string] $Manifest, [string] $Target,
+                            [string] $PackageVersion, [string] $DisplayVersion, [string] $Launcher,
+                            [ValidateSet('production', 'fixture')][string] $BuildProfile) {
+    New-PayloadManifest $Maint $Archive $Manifest $Target $PackageVersion $DisplayVersion
+    $package = Get-Content -LiteralPath $Manifest -Raw -Encoding utf8 | ConvertFrom-Json -AsHashtable
+    if ($package['profile'] -cne $BuildProfile) { throw 'Wrong maintenance profile' }
+
+    $zip = [IO.Compression.ZipFile]::OpenRead($Archive)
+    try {
+        $prefix = [IO.Path]::GetFileNameWithoutExtension($Archive) + '/'
+        [long] $bytes = 0
+        $longest = 0
+        foreach ($entry in $zip.Entries) {
+            if (-not $entry.FullName.StartsWith($prefix, [StringComparison]::Ordinal)) {
+                throw "Wrong ZIP root: $($entry.FullName)"
+            }
+            $length = $entry.FullName.TrimEnd('/').Length - $prefix.Length
+            $longest = [Math]::Max($longest, $length)
+            $bytes += $entry.Length
+        }
+    } finally {
+        $zip.Dispose()
+    }
+    return @(
+        "/DTarget=$Target", "/DPackageVersion=$PackageVersion", "/DDisplayVersion=$DisplayVersion",
+        "/DPayload=$Archive", "/DManifest=$Manifest", "/DLauncher=$Launcher", "/DMaint=$Maint",
+        "/DPayloadBytes=$bytes", "/DLongestEntry=$longest"
+    )
+}
+
+if ($LoadFunctions) { return }
+if ($PSCmdlet.ParameterSetName -eq 'Bootstrap') {
+    Install-Compiler $InstallCompiler
+    return
+}
+
+# Neither a release tag nor an environment variable authorizes archive execution.
+$portableReviewComplete = $false
+if (!$portableReviewComplete) { throw 'Production Setup requires approved PortableGit evidence for both targets' }
+
+if ($DisplayVersion -cnotmatch '\A[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?\z') {
+    throw "Invalid display version: $DisplayVersion"
+}
+$dev = $PackageVersion -cmatch '\A[0-9a-f]{7}\z' -and $DisplayVersion.EndsWith("-dev.$PackageVersion")
+if (-not $dev -and $PackageVersion -cne "v$DisplayVersion") { throw 'Mismatched package version' }
+
+$Dist = (Get-Item -LiteralPath $Dist).FullName
+$ISCC = (Get-Item -LiteralPath $ISCC).FullName
+$Launcher = (Get-Item -LiteralPath $Launcher).FullName
+$Maint = (Get-Item -LiteralPath $Maint).FullName
+Assert-Compiler $ISCC
+Assert-Machine $Launcher $Target
+Assert-Machine $Maint $Target
+
+$archive = Join-Path $Dist "ref-all-$PackageVersion-$Target.zip"
+$filename = "ref-setup-$PackageVersion-$Target.exe"
+$stage = New-Item -Type Directory (Join-Path $env:LOCALAPPDATA ([guid]::NewGuid().ToString('N')))
+$guard = $null
+try {
+    $guard = [IO.File]::Open($archive, 'Open', 'Read', 'Read')
+    $digest = (Get-FileHash -LiteralPath $archive).Hash
+    $manifest = Join-Path $stage.FullName 'package.json'
+    $defines = Get-PayloadDefines $Maint $archive $manifest $Target $PackageVersion $DisplayVersion $Launcher production
+    $out = (New-Item -Type Directory (Join-Path $stage.FullName 'out')).FullName
+    & $ISCC @defines "/O$out" "$PSScriptRoot\ref.iss"
+    if ($LASTEXITCODE -ne 0) { throw "ISCC failed ($LASTEXITCODE)" }
+    if ((Get-FileHash -LiteralPath $archive).Hash -ne $digest) { throw 'ZIP changed during compilation' }
+    $files = @(Get-ChildItem -LiteralPath $out -Force)
+    if ($files.Count -ne 1 -or $files[0].Name -cne $filename -or $files[0].Length -eq 0) {
+        throw "Expected only $filename in ISCC output"
+    }
+    [IO.File]::Move($files[0].FullName, (Join-Path $Dist $filename))
+} finally {
+    if ($guard) { $guard.Dispose() }
+    $stage.Delete($true)
+}

@@ -21,6 +21,8 @@ jobs:
   frontend:
     name: build web frontend
     runs-on: ubuntu-24.04
+    outputs:
+      setup: ${{ steps.windows.outputs.mode }}
     steps:
       - uses: actions/checkout@v7
 
@@ -34,6 +36,23 @@ jobs:
             echo "::error::Tag $GITHUB_REF_NAME does not match version $cargo_version in Cargo.toml"
             exit 1
           fi
+
+      - name: Select Windows installer mode
+        id: windows
+        shell: bash
+        env:
+          APPROVED_TAG: ${{ vars.WINDOWS_SETUP_TAG }}
+        run: |
+          # Archive review, basic extraction and installer distribution are separate approvals.
+          readonly distribution_approved=false
+          mode=zip
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            mode=evidence
+          elif [[ "$distribution_approved" == true && "$GITHUB_EVENT_NAME" == push &&
+                  "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" == "$APPROVED_TAG" ]]; then
+            mode=publish
+          fi
+          echo "mode=$mode" >> "$GITHUB_OUTPUT"
 
       - uses: ./.github/actions/web-build
       - uses: actions/upload-artifact@v7
@@ -105,6 +124,41 @@ jobs:
             app_version="${cargo_version}-dev.${GITHUB_SHA::7}"
             REF_VERSION="$app_version" cargo build --release --locked --workspace --target ${{ matrix.target }}
           fi
+
+      - name: Build native Setup tools
+        if: runner.os == 'Windows' && (needs.frontend.outputs.setup == 'test' || needs.frontend.outputs.setup == 'publish')
+        shell: pwsh
+        run: |
+          $target = '${{ matrix.target }}'
+          $flag = 'CARGO_TARGET_' + $target.Replace('-', '_').ToUpperInvariant() + '_RUSTFLAGS'
+          if ($env:REF_SETUP_FIXTURE_ROOT -or $env:RUSTFLAGS -or $env:CARGO_ENCODED_RUSTFLAGS -or (Test-Path "Env:$flag")) {
+            throw 'Unexpected compiler overrides in production setup build'
+          }
+          $dirs = @($env:CARGO_HOME ?? "$HOME\.cargo")
+          for ($dir = Get-Item .; $dir; $dir = $dir.Parent) { $dirs += Join-Path $dir.FullName '.cargo' }
+          foreach ($dir in $dirs) {
+            foreach ($config in 'config', 'config.toml') {
+              $path = Join-Path $dir $config
+              if ((Test-Path -LiteralPath $path) -and (Select-String -LiteralPath $path -Pattern 'rustflags|ref_setup_fixture|REF_SETUP_FIXTURE_ROOT|include|rustc-wrapper')) {
+                throw "Unexpected Cargo compiler configuration: $path"
+              }
+            }
+          }
+          $build = (New-Item -Type Directory "$env:RUNNER_TEMP\production-target").FullName
+          cargo build --locked --release --target $target --target-dir $build -p ref-win-install --features maint-cli --bin ref-maint
+          if ($LASTEXITCODE -ne 0) { throw 'Could not build ref-maint' }
+          New-Item -Type Directory setup-tools
+          Copy-Item "$build\$target\release\ref-maint.exe" setup-tools/
+          rustc --edition=2024 --target ${{ matrix.target }} -O scripts/windows/ref-launcher.rs -o setup-tools/ref.exe
+      - uses: actions/upload-artifact@v7
+        if: runner.os == 'Windows' && (needs.frontend.outputs.setup == 'test' || needs.frontend.outputs.setup == 'publish')
+        with:
+          name: setup-tools-${{ matrix.target }}
+          path: |
+            setup-tools/ref.exe
+            setup-tools/ref-maint.exe
+          retention-days: 1
+          if-no-files-found: error
 
       # A tar file, because artifacts lose the executable bit of their files.
       - name: Collect the programs
@@ -192,7 +246,9 @@ jobs:
   # On Linux, only the runtime libraries and xvfb needed by the verification smoke test are installed.
   package:
     name: package (${{ matrix.target }})
-    needs: [build, gui]
+    needs: [frontend, build, gui]
+    env:
+      SETUP_MODE: ${{ needs.frontend.outputs.setup }}
     strategy:
       fail-fast: false
       matrix:
@@ -240,6 +296,16 @@ jobs:
           if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then version="$GITHUB_REF_NAME"; else version="${GITHUB_SHA::7}"; fi
           scripts/package.sh --version "$version" --target "${{ matrix.target }}" \
             --bin-dir programs --gui-dir gui-stage --out dist > sizes.md
+          if [[ "$RUNNER_OS" == Windows && ( "$SETUP_MODE" == test || "$SETUP_MODE" == publish ) ]]; then
+            if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+              display_version="${version#v}"
+            else
+              cargo_version=$(tr -d '\r' < Cargo.toml | sed -n 's/^version = "\([0-9.]*\)"$/\1/p' | head -n 1)
+              display_version="${cargo_version}-dev.$version"
+            fi
+            echo "PACKAGE_VERSION=$version" >> "$GITHUB_ENV"
+            echo "DISPLAY_VERSION=$display_version" >> "$GITHUB_ENV"
+          fi
           { echo '### Packages (${{ matrix.target }})'; echo; cat sizes.md; } >> "$GITHUB_STEP_SUMMARY"
           ls -l dist
 
@@ -252,6 +318,51 @@ jobs:
           if [[ "$archive" == *.zip ]]; then 7z x -y -overify "$archive" > /dev/null; else tar -xzf "$archive" -C verify; fi
           scripts/verify-gui-package.sh verify/ref-gui-*
 
+      - name: Inspect PortableGit without executing the archive or its contents
+        if: runner.os == 'Windows' && env.SETUP_MODE == 'evidence' && github.event_name == 'workflow_dispatch'
+        shell: pwsh
+        env:
+          TARGET: ${{ matrix.target }}
+          HOSTED: ${{ runner.environment }}
+        run: |
+          ./scripts/windows/test-setup.ps1 -Target $env:TARGET -RealArchive -EvidenceOnly `
+            -FixtureRoot "RefTest-$env:GITHUB_RUN_ID"
+
+      - uses: actions/download-artifact@v8
+        if: runner.os == 'Windows' && (env.SETUP_MODE == 'test' || env.SETUP_MODE == 'publish')
+        with:
+          name: setup-tools-${{ matrix.target }}
+          path: ${{ runner.temp }}/launcher
+      - uses: dtolnay/rust-toolchain@stable
+        if: runner.os == 'Windows' && (env.SETUP_MODE == 'test' || env.SETUP_MODE == 'publish')
+        with:
+          targets: ${{ matrix.target }}
+      - name: Build and exercise Setup and the pinned PortableGit archive
+        if: runner.os == 'Windows' && (env.SETUP_MODE == 'test' || env.SETUP_MODE == 'publish')
+        shell: pwsh
+        env:
+          TARGET: ${{ matrix.target }}
+          HOSTED: ${{ runner.environment }}
+        run: |
+          $version = $env:PACKAGE_VERSION
+          $work = New-Item -Type Directory "$env:LOCALAPPDATA\setup-check"
+          try {
+            Copy-Item -LiteralPath "dist\ref-all-$version-$env:TARGET.zip" -Destination $work.FullName
+            ./scripts/windows/build-setup.ps1 -InstallCompiler "$env:RUNNER_TEMP\inno"
+            ./scripts/windows/build-setup.ps1 -Dist $work.FullName -Target $env:TARGET `
+              -PackageVersion $version -DisplayVersion $env:DISPLAY_VERSION `
+              -ISCC "$env:RUNNER_TEMP\inno\ISCC.exe" -Launcher "$env:RUNNER_TEMP\launcher\ref.exe" `
+              -Maint "$env:RUNNER_TEMP\launcher\ref-maint.exe"
+            $exe = Join-Path $work.FullName "ref-setup-$version-$env:TARGET.exe"
+            ./scripts/windows/test-setup.ps1 -Setup $exe -Target $env:TARGET -RealArchive `
+              -FixtureRoot "RefTest-$env:GITHUB_RUN_ID"
+            if ($env:SETUP_MODE -ceq 'publish') {
+              Move-Item -LiteralPath $exe -Destination dist
+            }
+          } finally {
+            Remove-Item -LiteralPath $work.FullName -Recurse -Force
+          }
+
       - uses: actions/upload-artifact@v7
         with:
           name: packages-${{ matrix.target }}
@@ -261,7 +372,7 @@ jobs:
   # Collects all archives and their checksums. Releases are published from here on tags.
   publish:
     name: checksums and release
-    needs: package
+    needs: [frontend, package]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -278,7 +389,27 @@ jobs:
 
       - name: Checksums
         working-directory: dist
-        run: sha256sum * | tee SHA256SUMS
+        shell: bash
+        env:
+          SETUP_MODE: ${{ needs.frontend.outputs.setup }}
+        run: |
+          set -euo pipefail
+          assets=(*)
+          sha256sum -- "${assets[@]}" | tee SHA256SUMS
+          sha256sum --strict --quiet -c SHA256SUMS
+          version=${GITHUB_SHA::7}
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then version=$GITHUB_REF_NAME; fi
+          expected=()
+          for arch in x86_64 aarch64; do
+            target=$arch-pc-windows-msvc
+            for kind in tui web gui all; do expected+=("ref-$kind-$version-$target.zip"); done
+            if [[ "$SETUP_MODE" == publish ]]; then
+              expected+=("ref-setup-$version-$target.exe")
+            fi
+          done
+          # Exact names, one row per asset, no unapproved installers.
+          diff -u <(printf '%s\n' "${expected[@]}" | sort) \
+            <(awk '$2 ~ /\.exe$|-pc-windows-msvc\.zip$/ {print $2}' SHA256SUMS | sort)
 
       - uses: actions/upload-artifact@v7
         with:
@@ -288,7 +419,7 @@ jobs:
       # The text of the release is .github/release-notes/<tag>.md when that file exists
       # (for example v0.2.0.md), otherwise GitHub generates it from the commits.
       - name: Create or update the release
-        if: github.ref_type == 'tag'
+        if: github.event_name == 'push' && github.ref_type == 'tag'
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -313,7 +444,7 @@ jobs:
   sync-meta:
     name: sync release metadata
     needs: publish
-    if: github.ref_type == 'tag'
+    if: github.event_name == 'push' && github.ref_type == 'tag'
     runs-on: ubuntu-24.04
     permissions:
       contents: write
