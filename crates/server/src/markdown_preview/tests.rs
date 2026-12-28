@@ -80,6 +80,14 @@ fn local_permissions_cover_input_and_target() {
             assert_eq!(read(&cwd, src, rules), Err(Permission));
         }
     }
+    let normalized = dunce::canonicalize(&target).unwrap();
+    let raw = normalized.to_str().unwrap().replace('\\', "/");
+    let encoded = raw.replace(' ', "%20");
+    let uri = format!("file:///{}", encoded.trim_start_matches('/'));
+    for src in [&raw, &encoded, &uri] {
+        let allow_one = json!({"read":{"*":"deny", (raw.clone()):"allow"}});
+        assert_eq!(read(&cwd, src, allow_one).unwrap(), b"image");
+    }
     let allowed = json!({"read":"allow"});
     assert_eq!(read(&cwd, "./a", allowed).unwrap(), b"local");
     let canonical = dunce::canonicalize(cwd.join("a")).unwrap();
@@ -102,6 +110,17 @@ fn local_permissions_cover_input_and_target() {
         let link = cwd.join("alias");
         symlink(&target, &link).unwrap();
         assert_eq!(read(&cwd, "alias", json!({})).unwrap(), b"image");
+        let entrance = link.to_str().unwrap();
+        for action in ["ask", "deny"] {
+            let rule = json!({"read":{(entrance):action}});
+            assert_eq!(read(&cwd, "./alias", rule), Err(Permission));
+            let rule = json!({"read":{"alias":action}});
+            assert_eq!(read(&cwd, "alias", rule), Err(Permission));
+        }
+        assert_eq!(
+            local::read_local(&cwd, &link, &Config::default(), "build", Some(&cwd)),
+            Err(Permission)
+        );
         fs::remove_file(&link).unwrap();
         symlink("a", &link).unwrap();
         let rules = json!({"read":{(full):"ask"}});
@@ -206,7 +225,10 @@ fn reject_mismatched_webp_before_decoding() {
     }
     let mut bad_length = animated_webp();
     bad_length[index + 4..index + 8].copy_from_slice(&u32::MAX.to_le_bytes());
-    assert_eq!(decode::decode_preview(&bad_length, false), Err(InvalidImage));
+    assert_eq!(
+        decode::decode_preview(&bad_length, false),
+        Err(InvalidImage)
+    );
     for tail in [b"EXIF\xff\xff\xff\xff".as_slice(), b"XMP \x01\0\0\0ab"] {
         let mut metadata = animated_webp();
         metadata.extend_from_slice(tail);
@@ -245,4 +267,97 @@ fn tall_png_and_animation_work_limits() {
         }
     }
     assert_eq!(decode::decode_preview(&bytes, false), Err(Limit));
+}
+
+#[tokio::test]
+async fn mock_isolation_and_revalidation_in_flight() {
+    let base = std::env::temp_dir().join(format!("preview-{}", crate::util::random_hex(8)));
+    let cwd = base.join("sandbox");
+    fs::create_dir_all(&cwd).unwrap();
+    fs::write(base.join("outside"), sample(ImageFormat::Png)).unwrap();
+    fs::write(cwd.join("inside"), sample(ImageFormat::Png)).unwrap();
+    let mut opts = crate::HubOptions::new(base.join("data"));
+    opts.sandbox_cwd = Some(cwd.clone());
+    opts.is_mock = true;
+    let hub = Hub::new(opts);
+    let conn = hub.add_conn();
+    {
+        let mut state = conn.lock();
+        state.hello = true;
+        state.frontend = true;
+        state.watch_all = true;
+    }
+    let raw = include_str!("../../../proto/fixtures/session_event/info.json");
+    let fixture: Value = serde_json::from_str(raw).unwrap();
+    let mut info: ref_proto::SessionInfo = serde_json::from_value(fixture["info"].clone()).unwrap();
+    info.cwd = cwd.to_str().unwrap().into();
+    let text = "![](inside) ![](../outside) ![](../absent) ![](https://img.example/test)";
+    let mut msg = crate::session::user_message(ref_proto::MessageSource::Human, text.into(), vec![]);
+    msg.role = Role::Assistant;
+    msg.time_end = Some(1);
+    let cfg = Arc::new(Config::default());
+    let s = Session::new(info, vec![msg.clone()], cfg.clone(), false, false);
+    hub.insert_session(s.clone());
+    let request = async |src: &str| get(&hub, &conn, &s.id, &msg.id, 0, &digest(src)).await;
+    assert!(request("inside").await.is_ok());
+    assert_eq!(request("../outside").await, Err(Permission));
+    assert_eq!(request("../absent").await, Err(Permission));
+    assert_eq!(request("https://img.example/test").await, Err(Permission));
+    let preview = Preview {
+        binding: Binding {
+            hub: hub.clone(),
+            conn: conn.clone(),
+            session: s.clone(),
+            mid: msg.id.clone(),
+            part: 0,
+            cfg: cfg.clone(),
+            cwd: s.info().cwd,
+            agent: s.info().agent,
+        },
+        text: text.into(),
+    };
+    crate::ops::persist(&hub, &s);
+    {
+        let mut st = s.lock();
+        st.window_start_seq = 1;
+        st.messages.clear();
+    }
+    assert_eq!(preview.recheck(), Ok(()));
+    // A page can be restored and then undone while its request is decoding.
+    {
+        let mut st = s.lock();
+        st.window_start_seq = 0;
+        st.messages.push(msg.clone());
+    }
+    assert_eq!(preview.recheck(), Ok(()));
+    s.lock().messages.clear();
+    assert_eq!(preview.recheck(), Err(Unbound));
+    s.lock().messages.push(msg);
+    s.lock().cfg = Arc::new(Config::default());
+    assert_eq!(preview.recheck(), Err(Unbound));
+    s.lock().cfg = cfg;
+    conn.lock().watch_all = false;
+    assert_eq!(preview.recheck(), Err(Unbound));
+    conn.lock().watch.insert(s.id.clone());
+    assert_eq!(preview.recheck(), Ok(()));
+    conn.kill.cancel();
+    assert_eq!(preview.recheck(), Err(Unbound));
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_normalizes_read_rules_without_changing_tools() {
+    let rules = json!({"read":{"*":"deny", "C:/dir/*":"allow", "C:/dir/secret":"ask"}});
+    let mut cfg = Config {
+        permission: ref_config::PermissionRules::from_value(&rules).0,
+        ..Default::default()
+    };
+    assert_eq!(cfg.preview_read_for("build", r"C:\dir\file"), Action::Allow);
+    assert_eq!(cfg.preview_read_for("build", r"C:\dir\secret"), Action::Ask);
+    assert_eq!(cfg.permission_for("build", "read", r"C:\dir\file"), Action::Deny);
+    let rules = json!({"read":{r"C:\dir\*":"ask", r"C:\dir\secret":"allow"}});
+    let agent = cfg.agents.entry("build".into()).or_default();
+    agent.permission = ref_config::PermissionRules::from_value(&rules).0;
+    assert_eq!(cfg.preview_read_for("build", "C:/dir/file"), Action::Ask);
+    assert_eq!(cfg.preview_read_for("build", "C:/dir/secret"), Action::Allow);
 }

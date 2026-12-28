@@ -233,6 +233,13 @@ pub(crate) async fn get(
             .await?
         }
     };
+    #[cfg(test)]
+    if let Some((entered, release)) = hub.preview_gate.get() {
+        entered.notify_one();
+        tokio::time::timeout(std::time::Duration::from_secs(10), release.notified())
+            .await
+            .map_err(|_| Timeout)?;
+    }
     blocking(move || {
         let gui = preview.binding.conn.lock().client == "ref-gui";
         let image = decode::decode_preview(&bytes, gui)?;

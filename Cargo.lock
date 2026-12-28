@@ -3244,6 +3244,7 @@ dependencies = [
  "image",
  "libc",
  "percent-encoding",
+ "png",
  "pulldown-cmark",
  "rand 0.9.5",
  "ref-client",

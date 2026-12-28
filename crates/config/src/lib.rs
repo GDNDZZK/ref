@@ -366,13 +366,26 @@ impl Config {
     /// (agent wins), last match wins; default `Allow`.
     /// `subject` is the matchable string for the call (bash command, file path, or "").
     pub fn permission_for(&self, agent: &str, tool: &str, subject: &str) -> Action {
-        let mut act = self.permission.evaluate(tool, subject);
-        if let Some(a) = self.agents.get(agent)
-            && let Some(x) = a.permission.evaluate(tool, subject)
-        {
-            act = Some(x);
-        }
-        act.unwrap_or(Action::Allow)
+        self.resolve_permission(agent, |rules| rules.evaluate(tool, subject))
+    }
+
+    /// Only previews compare both Markdown and native Windows path spellings.
+    #[cfg(windows)]
+    pub fn preview_read_for(&self, agent: &str, subject: &str) -> Action {
+        let path = subject.replace('\\', "/");
+        self.resolve_permission(agent, |rules| rules.evaluate_path(&path))
+    }
+
+    fn resolve_permission(
+        &self,
+        agent: &str,
+        evaluate: impl Fn(&PermissionRules) -> Option<Action>,
+    ) -> Action {
+        self.agents
+            .get(agent)
+            .and_then(|a| evaluate(&a.permission))
+            .or_else(|| evaluate(&self.permission))
+            .unwrap_or(Action::Allow)
     }
 
     /// Whether a tool is fully disabled (its matching rule with subject "*" is Deny

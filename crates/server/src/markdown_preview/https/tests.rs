@@ -65,10 +65,21 @@ impl Transport for Mock {
 #[tokio::test]
 async fn https_policy() {
     assert_eq!(parse("https://files.example.org./item"), Err(Permission));
-    for bad in ["https://@site.org", "https://user:pass@x.org", "https://a.org\\x", "http://site.org"] {
+    for bad in [
+        "https://@site.org",
+        "https://user:pass@x.org",
+        "https://a.org\\x",
+        "http://site.org",
+    ] {
         assert_eq!(parse(bad), Err(Permission));
     }
-    for host in ["localhost", "db.local.", "dev.internal", "test.invalid", "a.home.arpa"] {
+    for host in [
+        "localhost",
+        "db.local.",
+        "dev.internal",
+        "test.invalid",
+        "a.home.arpa",
+    ] {
         assert_eq!(validate_host(host), Err(Permission));
     }
     for addr in [
@@ -186,4 +197,57 @@ async fn oversized_transfer_without_length() {
     let body = reqwest::Body::wrap_stream(chunks);
     let response = HttpResponse::new(body).into();
     assert_eq!(read_response(response).await, Err(Limit));
+}
+
+#[tokio::test]
+async fn revoked_context_and_denied_origins_issue_no_get() {
+    use crate::markdown_preview::PreviewError::Unbound;
+    use std::cell::Cell;
+
+    let mut cfg = Config {
+        proxy: ProxyConfig::Direct,
+        ..Default::default()
+    };
+    for stop in 1..=3 {
+        let mock = Mock::default();
+        let checks = Cell::new(0);
+        let recheck = || {
+            checks.set(checks.get() + 1);
+            std::future::ready(if checks.get() == stop { Err(Unbound) } else { Ok(()) })
+        };
+        let url = parse(ORIGIN).unwrap();
+        let result = follow(url, ORIGIN.into(), &cfg, "build", &mock, recheck).await;
+        assert_eq!(result, Err(Unbound));
+        assert_eq!(mock.dns.borrow().len(), usize::from(stop == 3));
+        assert!(mock.requests.borrow().is_empty());
+    }
+    for action in ["deny", "ask"] {
+        let mock = Mock::default();
+        let rules = json!({"webfetch":action});
+        cfg.permission = ref_config::PermissionRules::from_value(&rules).0;
+        assert_eq!(mock.run(&cfg).await, Err(Permission));
+        assert!(mock.dns.borrow().is_empty());
+        assert!(mock.requests.borrow().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn redirect_limit_and_slow_stream() {
+    let cfg = Config {
+        proxy: ProxyConfig::Direct,
+        ..Default::default()
+    };
+    let mock = Mock::default();
+    for i in 0..=MAX_REDIRECTS {
+        mock.redirect(302, &format!("/hop{i}"));
+    }
+    assert_eq!(mock.run(&cfg).await, Err(Redirect));
+    assert_eq!(mock.requests.borrow().len(), MAX_REDIRECTS + 1);
+    let stream = futures_util::stream::pending::<std::io::Result<Vec<u8>>>();
+    let body = reqwest::Body::wrap_stream(stream);
+    let response = HttpResponse::new(body).into();
+    mock.replies.borrow_mut().push_back(Ok(response));
+    let result = with_deadline(Duration::from_millis(250), mock.run(&cfg)).await;
+    assert_eq!(result, Err(Timeout));
+    assert!(mock.replies.borrow().is_empty());
 }

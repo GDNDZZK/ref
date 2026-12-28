@@ -648,13 +648,20 @@ mod tests {
             );
             let result = Ok(json!({"data": "a".repeat(1024)}));
             send_rpc_result(&conn, Some(1), result, Some(permits));
-            let deadline = if cancel { WRITE_TIMEOUT } else { Duration::from_millis(100) };
+            let deadline = if cancel {
+                WRITE_TIMEOUT
+            } else {
+                Duration::from_millis(100)
+            };
             let writer = tokio::spawn(write_loop(conn.clone(), ws, deadline));
             peer.read_u8().await.unwrap();
             if cancel {
                 conn.kill.cancel();
             }
-            tokio::time::timeout(WRITER_JOIN_TIMEOUT, writer).await.unwrap().unwrap();
+            tokio::time::timeout(WRITER_JOIN_TIMEOUT, writer)
+                .await
+                .unwrap()
+                .unwrap();
             assert!(conn.kill.is_cancelled());
             assert_eq!(hub.preview_slots.available_permits(), slots);
             let other = hub.add_conn();
@@ -665,6 +672,97 @@ mod tests {
 
     #[tokio::test]
     async fn slow_preview_does_not_block_ping() {
+        use crate::session::{Session, user_message};
+        use ref_proto::{MessageSource, Role, SessionInfo, SessionStatus};
+        use sha2::{Digest, Sha256};
+
+        let name = format!("preview-race-{}", crate::util::random_hex(6));
+        let dir = std::env::temp_dir().join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        image::DynamicImage::new_rgba8(2, 2)
+            .save(dir.join("preview.png"))
+            .unwrap();
+        let mut opts = crate::HubOptions::new(dir.join("data"));
+        opts.home = None;
+        opts.config_loader = Arc::new(|_| ref_config::Config::default());
+        let (auth, _) = resolve_hosts(&["127.0.0.1".into()], String::new());
+        let running = crate::start(opts, "127.0.0.1", 0, auth).await.unwrap();
+        let hub = &running.hub;
+        let (entered, release) = hub.preview_gate.get_or_init(Default::default);
+        let raw = include_str!("../../proto/fixtures/session_event/info.json");
+        let fixture: Value = serde_json::from_str(raw).unwrap();
+        let mut info: SessionInfo = serde_json::from_value(fixture["info"].clone()).unwrap();
+        info.cwd = dir.to_str().unwrap().into();
+        info.status = SessionStatus::Idle;
+        let human = user_message(MessageSource::Human, "show".into(), vec![]);
+        let mut answer = user_message(MessageSource::Human, "![](preview.png)".into(), vec![]);
+        answer.role = Role::Assistant;
+        answer.time_end = Some(1);
+        let digest = Sha256::digest(b"preview.png");
+        let image_id = format!("{}:m0:{digest:x}", answer.id);
+        let messages = vec![human.clone(), answer];
+        let s = Session::new(info, messages, Default::default(), false, false);
+        hub.insert_session(s.clone());
+        crate::ops::persist(hub, &s);
+        {
+            let mut st = s.lock();
+            st.messages.clear();
+            st.window_start_seq = 2;
+        }
+        let url = format!("ws://{}/", running.addr);
+        let (mut ws, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+        let hello = Request::Hello {
+            client: "test".into(),
+            version: ref_proto::PROTOCOL_VERSION,
+            cwd: dir.to_string_lossy().into(),
+            token: None,
+            notify: vec![],
+            client_pid: None,
+            relaunch_args: None,
+            client_cwd: None,
+        };
+        let wait = Duration::from_secs(5);
+        send_frame(&mut ws, 1, hello).await;
+        assert!(next_response(&mut ws, wait).await.1);
+        send_frame(&mut ws, 2, Request::WatchAll { enabled: true }).await;
+        assert!(next_response(&mut ws, wait).await.1);
+        let preview = Request::GetImage {
+            session_id: s.id.clone(),
+            image_id,
+        };
+        send_frame(&mut ws, 3, preview).await;
+        tokio::time::timeout(wait, entered.notified()).await.unwrap();
+        send_frame(&mut ws, 4, Request::Ping).await;
+        let (id, ok, _, _) = next_response(&mut ws, wait).await;
+        assert_eq!((id, ok), (4, true));
+        let undo = Request::Undo {
+            session_id: s.id.clone(),
+            message_id: Some(human.id),
+        };
+        send_frame(&mut ws, 5, undo).await;
+        let (id, ok, _, err) = next_response(&mut ws, wait).await;
+        assert_eq!((id, ok), (5, true), "{err:?}");
+        assert!(s.lock().messages.is_empty());
+        release.notify_one();
+        let response = async {
+            while let Some(Ok(WsMsg::Text(text))) = ws.next().await {
+                let frame: Value = serde_json::from_str(&text).unwrap();
+                if frame["id"] == 3 {
+                    return frame;
+                }
+            }
+            panic!("connection closed during preview");
+        };
+        let frame = tokio::time::timeout(wait, response).await.unwrap();
+        assert_eq!(frame["code"], "preview_unbound");
+        assert_eq!(frame["ok"], false);
+        assert!(frame["result"].is_null());
+        running.hub.shutdown.cancel();
+        running.task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn saturated_preview_slots_reject_before_spawn() {
         let name = format!("ref-preview-{}", crate::util::random_hex(6));
         let hub = Hub::new(crate::HubOptions::new(std::env::temp_dir().join(name)));
         let conn = hub.add_conn();

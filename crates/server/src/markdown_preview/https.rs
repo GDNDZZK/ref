@@ -306,7 +306,14 @@ pub(super) async fn fetch_https(url: Url, raw: String, preview: &Arc<Preview>) -
         let p = preview.clone();
         blocking(move || p.recheck())
     });
-    tokio::time::timeout(TOTAL_TIMEOUT, work)
+    with_deadline(TOTAL_TIMEOUT, work).await
+}
+
+async fn with_deadline(
+    deadline: Duration,
+    work: impl Future<Output = Result<Vec<u8>>>,
+) -> Result<Vec<u8>> {
+    tokio::time::timeout(deadline, work)
         .await
         .map_err(|_| Timeout)?
 }

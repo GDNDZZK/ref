@@ -98,17 +98,24 @@ fn jpeg(bytes: &[u8], output: &mut Output) -> Result<()> {
         }
         _ => return Err(InvalidImage),
     };
-    if let Some(orientation) = decoder.exif().and_then(|data| Orientation::from_exif_chunk(data)) {
+    if let Some(orientation) = decoder
+        .exif()
+        .and_then(|data| Orientation::from_exif_chunk(data))
+    {
         image.apply_orientation(orientation);
     }
-    image.write_with_encoder(JpegEncoder::new_with_quality(output, 92)).map_err(image_error)
+    image
+        .write_with_encoder(JpegEncoder::new_with_quality(output, 92))
+        .map_err(image_error)
 }
 
 fn still(mut decoder: impl ImageDecoder, output: &mut Output) -> Result<()> {
     let orientation = decoder.orientation().map_err(image_error)?;
     let mut image = DynamicImage::from_decoder(decoder).map_err(image_error)?;
     image.apply_orientation(orientation);
-    image.write_with_encoder(PngEncoder::new(output)).map_err(image_error)
+    image
+        .write_with_encoder(PngEncoder::new(output))
+        .map_err(image_error)
 }
 
 /// Preserve palette indices, transparency, disposal and timing, but not arbitrary extensions.
@@ -137,6 +144,11 @@ fn gif(bytes: &[u8], output: &mut Output) -> Result<()> {
     }
     encoder.into_inner().map_err(|_| InvalidImage)?;
     Ok(())
+}
+
+fn animation_raster(decoder: &impl ImageDecoder) -> Result<u64> {
+    let (width, height) = decoder.dimensions();
+    raster(width, height)
 }
 
 fn animation<'a>(decoder: impl AnimationDecoder<'a>, cost: u64) -> Result<usize> {
@@ -212,7 +224,7 @@ fn transcode(bytes: &[u8], output: &mut Output, gui: bool) -> Result<()> {
             if !decoder.is_apng().map_err(image_error)? {
                 return still(decoder, output);
             }
-            let cost = decoder.total_bytes();
+            let cost = animation_raster(&decoder)?;
             let frames = animation(decoder.apng().map_err(image_error)?, cost)?;
             clean_animation(bytes, false, frames, output)
         }
@@ -223,8 +235,8 @@ fn transcode(bytes: &[u8], output: &mut Output, gui: bool) -> Result<()> {
             if !decoder.has_animation() {
                 return still(decoder, output);
             }
-            let (width, height) = decoder.dimensions();
-            let frames = animation(decoder, raster(width, height)?)?;
+            let cost = animation_raster(&decoder)?;
+            let frames = animation(decoder, cost)?;
             if gui {
                 // Qt packages without qwebp still get the composed first frame.
                 let first = WebPDecoder::new(Cursor::new(bytes)).map_err(image_error)?;
@@ -248,4 +260,24 @@ pub(super) fn decode_preview(bytes: &[u8], gui: bool) -> Result<ImageData> {
     result?;
     let mime = ref_tools::image_mime(&output.bytes).ok_or(InvalidImage)?;
     Ok(ImageData::new(mime, STANDARD.encode(output.bytes)))
+}
+
+#[cfg(test)]
+#[test]
+fn grayscale_apng_is_charged_for_composited_rgba() {
+    let mut bytes = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut bytes, 8, 8);
+        encoder.set_color(png::ColorType::Grayscale);
+        encoder.set_animated(2, 0).unwrap();
+        let mut writer = encoder.write_header().unwrap();
+        writer.write_image_data(&[0; 64]).unwrap();
+        writer.write_image_data(&[1; 64]).unwrap();
+        writer.finish().unwrap();
+    }
+    let decoder = PngDecoder::new(Cursor::new(&bytes)).unwrap();
+    assert_eq!(decoder.total_bytes(), 64);
+    assert_eq!(animation_raster(&decoder), Ok(256));
+    let image = decode_preview(&bytes, false).unwrap();
+    assert_eq!(image.mime, "image/png");
 }

@@ -1,4 +1,4 @@
-use super::{Config, MAX_BYTES, Permission, Result, Unavailable, authorize, limited_read};
+use super::{Config, MAX_BYTES, Permission, Result, Unavailable, limited_read};
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 
@@ -83,7 +83,16 @@ fn device_name(part: &str) -> bool {
 }
 
 fn check(cfg: &Config, agent: &str, path: &Path) -> Result<()> {
-    authorize(cfg, agent, "read", path.to_str().ok_or(Permission)?)
+    let subject = path.to_str().ok_or(Permission)?;
+    #[cfg(windows)]
+    let action = cfg.preview_read_for(agent, subject);
+    #[cfg(not(windows))]
+    let action = cfg.permission_for(agent, "read", subject);
+    if action == ref_config::Action::Allow {
+        Ok(())
+    } else {
+        Err(Permission)
+    }
 }
 
 pub(super) fn read_local(
@@ -94,24 +103,39 @@ pub(super) fn read_local(
     sandbox: Option<&Path>,
 ) -> Result<Vec<u8>> {
     check(cfg, agent, path)?;
-    let input = cwd.join(path);
-    #[cfg(unix)]
-    let target = resolve(&input)?;
-    #[cfg(windows)]
-    let (target, handle) = pin_target(&input)?;
-    check(cfg, agent, &target)?;
-    if let Some(root) = sandbox
-        && !target.starts_with(resolve(root)?)
-    {
-        return Err(Permission);
+    // Components removes redundant dots, but keeps `..` after potential symlinks.
+    let input: PathBuf = cwd.join(path).components().collect();
+    check(cfg, agent, &input)?;
+    if let Some(root) = sandbox {
+        let relative = input.strip_prefix(root).map_err(|_| Permission)?;
+        if relative.components().any(|c| c == std::path::Component::ParentDir) {
+            return Err(Permission);
+        }
     }
     #[cfg(unix)]
-    let file = open_checked(&target)?;
+    let file = if sandbox.is_some() {
+        // Never canonicalize through a mock link, even for a metadata lookup.
+        walk_no_follow(&input).map_err(|_| Permission)?
+    } else {
+        let target = resolve(&input)?;
+        check(cfg, agent, &target)?;
+        let file = open_checked(&target)?;
+        if resolve(&input)? != target {
+            return Err(Permission);
+        }
+        file
+    };
     #[cfg(windows)]
-    let file = reopen(&handle)?;
-    if resolve(&input)? != target {
-        return Err(Permission);
-    }
+    let file = {
+        let (target, handle) = pin_target(&input, sandbox.is_none())?;
+        check(cfg, agent, &target)?;
+        if let Some(root) = sandbox
+            && !target.starts_with(root)
+        {
+            return Err(Permission);
+        }
+        reopen(&handle)?
+    };
     let metadata = file.metadata().map_err(|_| Unavailable)?;
     if !metadata.is_file() {
         return Err(Permission);
@@ -131,15 +155,26 @@ fn resolve(path: &Path) -> Result<PathBuf> {
 /// descriptor to the object we authorized, including its device, before reading.
 #[cfg(unix)]
 fn open_checked(target: &Path) -> Result<File> {
-    use std::ffi::CString;
-    use std::os::fd::{AsRawFd, FromRawFd};
-    use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::MetadataExt;
 
     let before = fs::symlink_metadata(target).map_err(|_| Unavailable)?;
     if !before.is_file() {
         return Err(Permission);
     }
+    let file = walk_no_follow(target)?;
+    let opened = file.metadata().map_err(|_| Unavailable)?;
+    if (opened.dev(), opened.ino()) != (before.dev(), before.ino()) {
+        return Err(Permission);
+    }
+    Ok(file)
+}
+
+#[cfg(unix)]
+fn walk_no_follow(target: &Path) -> Result<File> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::ffi::OsStrExt;
+
     let mut file = File::open("/").map_err(|_| Unavailable)?;
     let mut parts = target.iter().skip(1).peekable();
     while let Some(part) = parts.next() {
@@ -156,20 +191,11 @@ fn open_checked(target: &Path) -> Result<File> {
         // SAFETY: openat returned a new owned descriptor.
         file = unsafe { File::from_raw_fd(fd) };
     }
-    let opened = file.metadata().map_err(|_| Unavailable)?;
-    if (opened.dev(), opened.ino()) != (before.dev(), before.ino()) {
-        return Err(Permission);
-    }
     Ok(file)
 }
 
 #[cfg(windows)]
-fn resolve(path: &Path) -> Result<PathBuf> {
-    pin_target(path).map(|(path, _)| path)
-}
-
-#[cfg(windows)]
-fn pin_target(path: &Path) -> Result<(PathBuf, File)> {
+fn pin_target(path: &Path, follow: bool) -> Result<(PathBuf, File)> {
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
     use std::path::{Component, Prefix};
@@ -215,6 +241,9 @@ fn pin_target(path: &Path) -> Result<(PathBuf, File)> {
                 .map_err(|_| Unavailable)?;
             let meta = file.metadata().map_err(|_| Unavailable)?;
             if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                if !follow {
+                    return Err(Permission);
+                }
                 let link = fs::read_link(&current).map_err(|_| Permission)?;
                 current.pop();
                 next = Some(current.join(dunce::simplified(&link)).join(parts.as_path()));
@@ -241,7 +270,14 @@ fn reopen(handle: &File) -> Result<File> {
         return Err(Permission);
     }
     // SAFETY: the metadata handle stays live. ReOpenFile refers to the same file object.
-    let raw = unsafe { ReOpenFile(handle.as_raw_handle(), FILE_GENERIC_READ, FILE_SHARE_READ, 0) };
+    let raw = unsafe {
+        ReOpenFile(
+            handle.as_raw_handle(),
+            FILE_GENERIC_READ,
+            FILE_SHARE_READ,
+            0,
+        )
+    };
     if raw == INVALID_HANDLE_VALUE {
         return Err(Unavailable);
     }
@@ -271,4 +307,24 @@ fn handle_path(file: &File) -> Result<PathBuf> {
     }
     let actual = PathBuf::from(OsString::from_wide(&name[..len]));
     Ok(dunce::simplified(&actual).to_owned())
+}
+
+#[cfg(all(windows, test))]
+#[test]
+fn windows_reopens_only_the_pinned_object() {
+    let base = std::env::temp_dir().join(format!("preview-{}", crate::util::random_hex(8)));
+    let parent = base.join("directory");
+    fs::create_dir_all(&parent).unwrap();
+    let file = parent.join("image");
+    fs::write(&file, b"approved").unwrap();
+    let (_, pinned) = pin_target(&file, true).unwrap();
+    // Windows may reject the rename entirely. If allowed, put a different image in its place.
+    if fs::rename(&parent, base.join("renamed")).is_ok() {
+        fs::create_dir(&parent).unwrap();
+        fs::write(&file, b"replacement").unwrap();
+    }
+    let read = limited_read(reopen(&pinned).unwrap()).unwrap();
+    assert_eq!(read, b"approved");
+    drop(pinned);
+    fs::remove_dir_all(base).unwrap();
 }

@@ -284,6 +284,8 @@ pub struct Hub {
     next_stamp: AtomicU64,
     pub shutdown: CancellationToken,
     pub(crate) preview_slots: Arc<Semaphore>,
+    #[cfg(test)]
+    pub(crate) preview_gate: std::sync::OnceLock<(Notify, Notify)>,
     dirty: Arc<Notify>,
     idle: Mutex<IdleState>,
     pub(crate) peer_msgs: Mutex<HashMap<String, PeerRecord>>,
@@ -318,6 +320,8 @@ impl Hub {
             next_stamp: AtomicU64::new(1),
             shutdown: CancellationToken::new(),
             preview_slots: Arc::new(Semaphore::new(GLOBAL_PREVIEWS)),
+            #[cfg(test)]
+            preview_gate: std::sync::OnceLock::new(),
             dirty: Arc::new(Notify::new()),
             idle: Mutex::new(IdleState::default()),
             peer_msgs: Mutex::new(HashMap::new()),

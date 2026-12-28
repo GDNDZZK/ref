@@ -70,7 +70,11 @@ pub(super) fn preflight(bytes: &[u8]) -> Result<()> {
     let (tag, data) = chunk(&mut input)?;
     if tag != b"VP8X" {
         stream_size(tag, data)?;
-        return if input.is_empty() { Ok(()) } else { Err(InvalidImage) };
+        return if input.is_empty() {
+            Ok(())
+        } else {
+            Err(InvalidImage)
+        };
     }
     if data.len() != 10 {
         return Err(InvalidImage);

@@ -181,13 +181,20 @@ impl PermissionRules {
 
     /// Last matching rule's action, if any.
     pub(crate) fn evaluate(&self, tool: &str, subject: &str) -> Option<Action> {
-        let mut out = None;
-        for r in &self.rules {
-            if glob_match(&r.tool, tool) && (r.pattern == ANY || glob_match(&r.pattern, subject)) {
-                out = Some(r.action);
-            }
-        }
-        out
+        self.matching_action(tool, |pattern| glob_match(pattern, subject))
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn evaluate_path(&self, path: &str) -> Option<Action> {
+        self.matching_action("read", |pattern| glob_match(&pattern.replace('\\', "/"), path))
+    }
+
+    fn matching_action(&self, tool: &str, matches: impl Fn(&str) -> bool) -> Option<Action> {
+        self.rules
+            .iter()
+            .rev()
+            .find(|r| glob_match(&r.tool, tool) && (r.pattern == ANY || matches(&r.pattern)))
+            .map(|r| r.action)
     }
 
     /// `Some(true)` if the last rule for this tool with pattern "*" is Deny and no later
