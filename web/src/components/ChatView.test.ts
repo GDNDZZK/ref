@@ -9,6 +9,8 @@ import { createAppI18n } from '../i18n/index.ts'
 import type { Activity, ChatSession } from '../model/chatSession.ts'
 import type { Block } from '../model/blocks.ts'
 import { assistantMessage, chatSessionWith, snapshot, textPart, userMessage } from '../model/testMessages.ts'
+import { DEFAULT_MESSAGE_WINDOW_SIZE } from '../model/transcript.ts'
+import type { MessagesPage, RefApi } from '../net/api.ts'
 import { RefError } from '../net/connection.ts'
 import ChatView from './ChatView.vue'
 
@@ -92,11 +94,14 @@ function attachments(id: string, count = 1) {
   return user
 }
 
-async function mountImageChat(initial: ReturnType<typeof snapshot>) {
+async function mountImageChat(
+  initial: ReturnType<typeof snapshot>,
+  messagesBefore = vi.fn<RefApi['messagesBefore']>(),
+) {
   vi.useRealTimers()
   const paneVisible = ref(true)
   const getImage = vi.fn()
-  const session = chatSessionWith({ getImage, attach: vi.fn().mockResolvedValue(initial) })
+  const session = chatSessionWith({ getImage, messagesBefore, attach: vi.fn().mockResolvedValue(initial) })
   await session.attach(true)
   const wrapper = mount(ChatView, {
     props: { session },
@@ -406,6 +411,87 @@ describe('ChatView scroll geometry', () => {
     observers.clear()
     instances.clear()
     globalThis.ResizeObserver = originalResizeObserver
+  })
+
+  const changes = ['older images', 'older messages', 'newer images']
+  it.each(changes)('keeps the selected node when %s arrive', async (change): Promise<void> => {
+    const append = change === 'newer images'
+    const history = append ? {} : { start_seq: 1, total_messages: 2, more_before: true }
+    const initial = snapshot([attachments('u')], history)
+    let deliver!: (page: MessagesPage) => void
+    const page = new Promise<MessagesPage>((resolve) => (deliver = resolve))
+    const messagesBefore = vi.fn<RefApi['messagesBefore']>().mockReturnValue(page)
+    const { wrapper, session, getImage, current, dispose } = await mountImageChat(initial, messagesBefore)
+    const load = vi.spyOn(session, 'imageUrl')
+    const renewal = deferredImage()
+    const loading = append ? undefined : session.loadOlder()
+    try {
+      if (!append) {
+        expect(messagesBefore.mock.calls).toEqual([['ses_1', 'u', DEFAULT_MESSAGE_WINDOW_SIZE]])
+        expect(session.loadingOlder).toBe(true)
+      }
+      const thumb = wrapper.get('button.thumb')
+      const first = imageLink('a')
+      getImage.mockResolvedValueOnce(first)
+      observers.get(thumb.element)!(true)
+      await flushPromises()
+      await thumb.trigger('click')
+      await flushPromises()
+      const selection = load.mock.calls[1]![2]!
+      const node = document.querySelector('.scrim img')!
+      expect(current()).toBe(first.url)
+      document.querySelector<HTMLButtonElement>('.scrim .zoom-in')!.click()
+      await nextTick()
+      const zoom = () => document.querySelector('.scrim .zoom-reset')?.textContent?.trim()
+      expect(zoom()).toBe('125%')
+      vi.spyOn(performance, 'now').mockReturnValue(first.expiresAt + 1000)
+      const counter = () => document.querySelector('.scrim .counter')?.textContent?.trim()
+      if (append) {
+        session.applyEvent({ type: 'message', message: attachments('newer') })
+        await vi.waitFor(() => expect(counter()).toBe('1 / 2'))
+      } else {
+        const older = change === 'older images' ? attachments('older') : userMessage('older', 'text')
+        deliver({ messages: [older], start_seq: 0, end_seq: 1, more_before: false })
+        await loading
+        await flushPromises()
+        expect(session.hasOlder).toBe(false)
+        expect(session.blocks.some((block) => block.messageId === 'older')).toBe(true)
+        expect(counter()).toBe(change === 'older images' ? '2 / 2' : undefined)
+      }
+      expect(load).toHaveBeenCalledTimes(2)
+      expect(getImage.mock.calls).toEqual([['ses_1', 'u:1:0', false]])
+      expect(selection.aborted).toBe(false)
+      expect(current()).toBe(first.url)
+      expect(document.querySelector('.scrim img')).toBe(node)
+      expect(node.isConnected).toBe(true)
+      expect(zoom()).toBe('125%')
+
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))
+      await flushPromises()
+      expect(selection.aborted).toBe(true)
+      getImage.mockImplementation((_sid: string, id: string) => {
+        if (id === 'u:1:0') return renewal.promise
+        return Promise.resolve(imageLink('c'))
+      })
+      await thumb.trigger('click')
+      await flushPromises()
+      expect(current()).toBeUndefined()
+      expect(document.querySelector('.scrim .loading-placeholder')).not.toBeNull()
+      expect(getImage).toHaveBeenCalledTimes(2)
+      expect(getImage).toHaveBeenLastCalledWith('ses_1', 'u:1:0', false)
+      renewal.resolve(imageLink('b'))
+      await flushPromises()
+      expect(current()).toBe(imageLink('b').url)
+      expect(zoom()).toBe('100%')
+      const expected = ['u:1:0', 'u:1:0']
+      if (change !== 'older messages') expected.push(append ? 'newer:1:0' : 'older:1:0')
+      expect(getImage.mock.calls).toEqual(expected.map((id) => ['ses_1', id, false]))
+    } finally {
+      deliver({ messages: [], start_seq: 0, end_seq: 0, more_before: false })
+      renewal.resolve(imageLink('0'))
+      await loading
+      dispose()
+    }
   })
 
   it.each([

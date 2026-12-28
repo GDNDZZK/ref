@@ -9,7 +9,7 @@ import { createAppI18n } from '../i18n/index.ts'
 import type { Block } from '../model/blocks.ts'
 import type { ChatSession } from '../model/chatSession.ts'
 import ChatView from './ChatView.vue'
-import ImageLightbox from './ImageLightbox.vue'
+import ImageLightbox, { type LightboxItem } from './ImageLightbox.vue'
 
 describe('ImageLightbox', () => {
   afterEach(() => {
@@ -34,6 +34,52 @@ describe('ImageLightbox', () => {
     await nextTick()
     expect(document.body.querySelector('.loading-placeholder')).not.toBeNull()
     wrapper.unmount()
+  })
+
+  it('distinguishes selection identity from standalone position', async (): Promise<void> => {
+    const item = { url: `${location.origin}/a`, caption: 'a' }
+    const selected: LightboxItem = { ...item, selectionId: 0 }
+    const wrapper = mount(ImageLightbox, {
+      props: { images: [selected], index: 0 },
+      attachTo: document.body,
+      global: { plugins: [createAppI18n(['en'])] },
+    })
+    const picture = () => document.querySelector('.scrim img')!
+    async function zoom() {
+      document.querySelector<HTMLButtonElement>('.zoom-in')!.click()
+      await nextTick()
+      expect(picture().classList.contains('zoomed')).toBe(true)
+      return picture()
+    }
+    function replaced(old: Element) {
+      expect(old.isConnected).toBe(false)
+      expect(picture()).not.toBe(old)
+      expect(picture().classList.contains('zoomed')).toBe(false)
+    }
+    try {
+      const original = await zoom()
+      await wrapper.setProps({ images: [item, selected], index: 1 })
+      expect(picture()).toBe(original)
+      expect(original.isConnected).toBe(true)
+      expect(original.classList.contains('zoomed')).toBe(true)
+      expect(document.querySelector('.counter')?.textContent?.trim()).toBe('2 / 2')
+
+      // Selection 0 and standalone index 0 are distinct even at the same URL.
+      await wrapper.setProps({ images: [item, item], index: 0 })
+      replaced(original)
+      const standalone = await zoom()
+      await wrapper.setProps({ index: 1 })
+      replaced(standalone)
+      const second = await zoom()
+      await wrapper.setProps({ images: [item, { ...item, selectionId: 1 }] })
+      replaced(second)
+      const failed = { ...selected, url: '', error: 'Image unavailable' }
+      await wrapper.setProps({ images: [failed, item], index: 0 })
+      document.querySelector<HTMLButtonElement>('.preview-error button')!.click()
+      expect(wrapper.emitted('retry')).toEqual([[0]])
+    } finally {
+      wrapper.unmount()
+    }
   })
 
   it.each([
