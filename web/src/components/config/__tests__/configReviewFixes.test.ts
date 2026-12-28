@@ -627,6 +627,7 @@ describe('Visual options JSON editors, inline renames, and ConfigDialog validati
     parsed: JsonObject,
     section?: 'providers' | 'agents' | 'mcp' | 'commands' | 'permissions',
     pin?: string[],
+    locale = 'en',
   ) {
     const connection = useConnectionStore()
     connection.state = 'open'
@@ -665,7 +666,7 @@ describe('Visual options JSON editors, inline renames, and ConfigDialog validati
     const wrapper = mount(ConfigDialog, {
       props: { section },
       attachTo: document.body,
-      global: { plugins: [pinia, createAppI18n(['en'])] },
+      global: { plugins: [pinia, createAppI18n([locale])] },
     })
     await flushPromises()
     return { wrapper, dialogs, getConfigFiles, saveConfigFile, selectConfigFile, previewConfigReset }
@@ -747,6 +748,101 @@ describe('Visual options JSON editors, inline renames, and ConfigDialog validati
     window.dispatchEvent(new KeyboardEvent('keydown', { key: 's', ctrlKey: true }))
     await flushPromises()
     expect(JSON.parse(saveConfigFile.mock.calls[0]![1]).provider.c.models).toEqual(models)
+    wrapper.unmount()
+  })
+
+  it.each([
+    ['agents', '.add-inline input', 'build', 'agent'],
+    ['commands', '.add-inline input', '/', 'command'],
+    ['providers', '.add-panel input.text-input', 'anthropic', 'provider'],
+    ['mcp', '.add-panel input', '', 'mcp'],
+    ['providers', '.models-editor > .add-inline input', 'm', 'models'],
+    ['providers', '.variants-block input', '  ', 'variants'],
+  ] as const)('explicit add drafts survive remount guards #%#', async (section, selector, invalid, field) => {
+    const doc = { provider: { anthropic: { models: { m: {} } } } }
+    const zh = section === 'commands'
+    const { wrapper, dialogs, saveConfigFile, getConfigFiles } = await mountConfigDialog(
+      doc,
+      section,
+      undefined,
+      zh ? 'zh-CN' : 'en',
+    )
+    const nested = field === 'models' || field === 'variants'
+    if (nested) {
+      await wrapper.get('.card .expand-btn').trigger('click')
+      await wrapper.get('.model-card .expand-btn').trigger('click')
+    } else if (selector.includes('panel')) {
+      await wrapper.get('.top-actions button').trigger('click')
+    }
+    const input = wrapper.get(selector)
+    await input.setValue(invalid)
+    await input.trigger('keydown.enter')
+    expect((input.element as HTMLInputElement).value).toBe(invalid)
+    expect(wrapper.text()).toContain(zh ? '请先添加此项' : 'Add this item first')
+    const name = zh ? '/next' : '__proto__'
+    await input.setValue(name)
+    await input.trigger('keydown.enter', { isComposing: true })
+    if (nested) {
+      const rename = wrapper.get('.rename-row input')
+      await rename.setValue('q')
+      await rename.trigger('blur')
+      await rename.trigger('keydown.enter')
+      await wrapper.get('.rename-row button').trigger('click')
+      expect(wrapper.get('.card-id').text()).toBe('anthropic')
+      await rename.setValue('anthropic')
+      await wrapper.get('.models-editor .chip-btn').trigger('click')
+    }
+    if (field === 'mcp') await wrapper.findAll('.top-actions button')[1]!.trigger('click')
+    if (field === 'provider') {
+      wrapper.getComponent({ name: 'SelectField' }).vm.$emit('update:modelValue', 'openai')
+      await flushPromises()
+    }
+    for (const key of ['s', 'z', 'y']) {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key, metaKey: true }))
+    }
+    dialogs.requestClose()
+    await flushPromises()
+    expect(dialogs.current?.kind).toBe('config')
+    expect(wrapper.find('.prompt-bar').exists()).toBe(true)
+    expect(saveConfigFile).not.toHaveBeenCalled()
+    expect(getConfigFiles).toHaveBeenCalledTimes(1)
+    expect((wrapper.get(selector).element as HTMLInputElement).value).toBe(name)
+    await wrapper
+      .findAll('.prompt-bar button')
+      .find((b) => b.text() === (zh ? '取消' : 'Cancel'))!
+      .trigger('click')
+    await input.trigger('keydown.enter')
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 's', ctrlKey: true }))
+    await flushPromises()
+    expect(saveConfigFile).toHaveBeenCalledExactlyOnceWith('ref.json', expect.any(String), '/work')
+    const saved = JSON.parse(saveConfigFile.mock.calls[0]![1])
+    const models = saved.provider.anthropic.models
+    const map = field === 'variants' ? models.m.variants : field === 'models' ? models : saved[field]
+    expect(Object.hasOwn(map, zh ? 'next' : name)).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('keeps two variant additions independent across edits and discard', async () => {
+    const { wrapper, getConfigFiles, saveConfigFile } = await mountConfigDialog(
+      { provider: { p: { models: { a: {}, b: {} } } } },
+      'providers',
+    )
+    await wrapper.get('.card .expand-btn').trigger('click')
+    for (const button of wrapper.findAll('.model-card .expand-btn')) await button.trigger('click')
+    const [a, b] = wrapper.findAll('.variants-block input')
+    await a!.setValue('one')
+    await b!.setValue('two')
+    await a!.trigger('keydown.enter')
+    await wrapper.get('select.profile-select').setValue('ref.json.1.bak')
+    expect((b!.element as HTMLInputElement).value).toBe('two')
+    expect(getConfigFiles).toHaveBeenCalledTimes(1)
+    await wrapper
+      .findAll('.prompt-bar button')
+      .find((btn) => btn.text() === 'Discard')!
+      .trigger('click')
+    await flushPromises()
+    expect(saveConfigFile).not.toHaveBeenCalled()
+    expect(getConfigFiles).toHaveBeenCalledTimes(2)
     wrapper.unmount()
   })
 
