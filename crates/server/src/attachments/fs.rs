@@ -51,6 +51,8 @@ pub(super) struct Dir {
     file: File,
     id: Id,
     parent: Option<Arc<Dir>>,
+    #[cfg(windows)]
+    ancestors: Vec<File>,
 }
 
 pub(super) struct Entry {
@@ -62,7 +64,13 @@ pub(super) struct Entry {
 }
 
 pub(super) fn data_dir(path: &Path) -> Result<Arc<Dir>> {
+    #[cfg(windows)]
+    let (ancestors, file) = platform::anchor(path)?;
+    #[cfg(windows)]
+    let path = path.to_owned();
+    #[cfg(unix)]
     let path = std::path::absolute(path).map_err(|_| Unavailable)?;
+    #[cfg(unix)]
     for part in path.ancestors().filter(|p| p.is_absolute()) {
         #[cfg(target_os = "macos")]
         if part == Path::new("/tmp") || part == Path::new("/var") {
@@ -78,13 +86,8 @@ pub(super) fn data_dir(path: &Path) -> Result<Arc<Dir>> {
             require(meta.uid() == 0 || meta.uid() == unsafe { libc::geteuid() })?;
             require(meta.mode() & 0o022 == 0 || meta.mode() & 0o1000 != 0)?;
         }
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::MetadataExt;
-            use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
-            require(meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0)?;
-        }
     }
+    #[cfg(unix)]
     let file = platform::directory(None, &path).map_err(lookup)?;
     let id = platform::inspect(&file, Kind::Data)?;
     Ok(Arc::new(Dir {
@@ -92,6 +95,8 @@ pub(super) fn data_dir(path: &Path) -> Result<Arc<Dir>> {
         file,
         id,
         parent: None,
+        #[cfg(windows)]
+        ancestors,
     }))
 }
 
@@ -127,13 +132,25 @@ impl Dir {
         self.parent.as_ref().expect("not the data directory")
     }
 
-    fn verify(&self) -> Result<()> {
+    pub(super) fn verify(&self) -> Result<()> {
         let kind = if let Some(parent) = &self.parent {
             parent.verify()?;
             Kind::Directory
         } else {
             Kind::Data
         };
+        #[cfg(windows)]
+        let fresh = if self.parent.is_none() {
+            let (chain, file) = platform::anchor(&self.path)?;
+            require(chain.len() == self.ancestors.len())?;
+            for (old, new) in self.ancestors.iter().zip(chain) {
+                require(platform::id(old)? == platform::id(&new)?)?;
+            }
+            file
+        } else {
+            platform::directory(self.parent.as_deref(), &self.path).map_err(lookup)?
+        };
+        #[cfg(unix)]
         let fresh = platform::directory(self.parent.as_deref(), &self.path).map_err(lookup)?;
         require(platform::inspect(&self.file, kind)? == self.id)?;
         require(platform::inspect(&fresh, kind)? == self.id)
@@ -160,12 +177,14 @@ impl Dir {
             file,
             id,
             parent: Some(self.clone()),
+            #[cfg(windows)]
+            ancestors: Vec::new(),
         });
         child.verify()?;
         Ok(child)
     }
 
-    fn sync(&self) -> Result<()> {
+    pub(super) fn sync(&self) -> Result<()> {
         #[cfg(unix)]
         self.file.sync_all().map_err(|_| Unavailable)?;
         // Windows has no unprivileged directory fsync. Pin directories against
@@ -173,11 +192,9 @@ impl Dir {
         self.verify()
     }
 
-    pub(super) fn entries(&self) -> Result<std::fs::ReadDir> {
+    pub(super) fn entries(&self) -> Result<impl Iterator<Item = Result<String>> + '_> {
         self.verify()?;
-        let entries = self.path.read_dir().map_err(lookup)?;
-        self.verify()?;
-        Ok(entries)
+        platform::entries(self)
     }
 
     fn entry(self: &Arc<Self>, name: &str, kind: Kind, create: bool) -> Result<Entry> {
@@ -203,19 +220,40 @@ impl Dir {
             .or_else(|_| self.open(name))
     }
 
-    pub(super) fn publish(self: &Arc<Self>, name: &str, bytes: &[u8]) -> Result<()> {
-        self.stage(name, |file| file.write_all(bytes))
+    pub(super) fn publish(
+        self: &Arc<Self>,
+        name: &str,
+        bytes: &[u8],
+        check: impl Fn() -> Result<()>,
+    ) -> Result<()> {
+        self.stage(name, |file| file.write_all(bytes), check)
     }
 
     pub(super) fn stage(
         self: &Arc<Self>,
         name: &str,
         write: impl FnOnce(&mut File) -> io::Result<()>,
+        check: impl Fn() -> Result<()>,
+    ) -> Result<()> {
+        self.guarded_stage(name, write, |_| check())
+    }
+
+    // Bootstrap must distinguish our own temporary component from other debris.
+    pub(super) fn guarded_stage(
+        self: &Arc<Self>,
+        name: &str,
+        write: impl FnOnce(&mut File) -> io::Result<()>,
+        check: impl Fn(Option<&str>) -> Result<()>,
     ) -> Result<()> {
         component(name)?;
         let temp = format!(".tmp-{}", crate::util::random_hex(32));
+        self.verify()?;
+        check(None)?;
         let mut stage = self.entry(&temp, Kind::Private, true)?;
+        let mut published = false;
         let result = (|| {
+            stage.verify()?;
+            check(Some(&temp))?;
             write(&mut stage.file).map_err(|_| Unavailable)?;
             let mut permissions = stage.file.metadata().map_err(|_| Unavailable)?.permissions();
             permissions.set_readonly(true);
@@ -223,16 +261,17 @@ impl Dir {
             stage.kind = Kind::Sealed;
             stage.file.sync_all().map_err(|_| Unavailable)?;
             stage.verify()?;
+            check(Some(&temp))?;
             platform::publish(&stage, name)?;
+            published = true;
             #[cfg(windows)]
             stage.file.sync_all().map_err(|_| Unavailable)?;
             self.sync()?;
-            require(self.open(name)?.id == stage.id)
+            require(self.open(name)?.id == stage.id)?;
+            check(Some(name))
         })();
-        if result.is_err() {
-            // Only the unpublished name, and only if still ours. A durability
-            // failure after rename leaves a complete orphan, never a rollback.
-            let _ = stage.remove();
+        if result.is_err() && !published && stage.remove(|| check(Some(&temp))).is_err() {
+            tracing::warn!("unpublished attachment stage retained");
         }
         result
     }
@@ -260,10 +299,12 @@ impl Entry {
         Ok(bytes)
     }
 
-    pub(super) fn remove(&self) -> Result<()> {
+    pub(super) fn remove(self, check: impl Fn() -> Result<()>) -> Result<()> {
         self.verify()?;
-        platform::remove(self)?;
-        self.dir.sync()
+        platform::remove(&self, check)?;
+        drop(self.file);
+        self.dir.sync()?;
+        require(matches!(self.dir.open(&self.name), Err(Missing)))
     }
 }
 
@@ -307,6 +348,57 @@ mod platform {
     use std::os::fd::{AsRawFd, FromRawFd};
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::MetadataExt;
+
+    struct Stream(*mut libc::DIR);
+
+    impl Stream {
+        fn ptr(&self) -> *mut libc::DIR {
+            self.0
+        }
+    }
+
+    impl Drop for Stream {
+        fn drop(&mut self) {
+            // SAFETY: fdopendir transferred the descriptor to this stream.
+            if unsafe { libc::closedir(self.0) } != 0 {
+                tracing::warn!("directory stream close failed");
+            }
+        }
+    }
+
+    pub(super) fn entries(dir: &Dir) -> Result<impl Iterator<Item = Result<String>>> {
+        use std::os::fd::IntoRawFd;
+        let file = open_at(dir.file.as_raw_fd(), b".", libc::O_DIRECTORY | libc::O_RDONLY)
+            .map_err(lookup)?;
+        // SAFETY: transfer ownership only on success; no shared enumeration offset.
+        let ptr = unsafe { libc::fdopendir(file.as_raw_fd()) };
+        require(!ptr.is_null())?;
+        let _owned = file.into_raw_fd();
+        let stream = Stream(ptr);
+        Ok(std::iter::from_fn(move || loop {
+            // SAFETY: single cursor, copy d_name before advancing; errno is thread-local.
+            let item = unsafe {
+                #[cfg(target_os = "linux")]
+                let errno = libc::__errno_location();
+                #[cfg(target_os = "macos")]
+                let errno = libc::__error();
+                #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+                let errno = std::ptr::null_mut::<i32>();
+                if errno.is_null() {
+                    return Some(Err(Unavailable));
+                }
+                *errno = 0;
+                let entry = libc::readdir(stream.ptr());
+                if entry.is_null() {
+                    return (*errno != 0).then_some(Err(Unavailable));
+                }
+                std::ffi::CStr::from_ptr((*entry).d_name.as_ptr())
+            };
+            if !matches!(item.to_bytes(), b"." | b"..") {
+                return Some(item.to_str().map(str::to_owned).map_err(|_| Damaged));
+            }
+        }))
+    }
 
     pub(super) fn inspect(file: &File, kind: Kind) -> Result<Id> {
         let m = file.metadata().map_err(|_| Unavailable)?;
@@ -395,8 +487,9 @@ mod platform {
         ok.then_some(()).ok_or(Unavailable)
     }
 
-    pub(super) fn remove(entry: &Entry) -> Result<()> {
+    pub(super) fn remove(entry: &Entry, check: impl Fn() -> Result<()>) -> Result<()> {
         let name = CString::new(entry.name.as_str()).map_err(|_| Unavailable)?;
+        check()?;
         // SAFETY: verified private parent and leaf, exclusive writer/GC.
         let ok = unsafe { libc::unlinkat(entry.dir.file.as_raw_fd(), name.as_ptr(), 0) == 0 };
         ok.then_some(()).ok_or(Unavailable)
@@ -409,145 +502,319 @@ mod platform {
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::{AsRawHandle, FromRawHandle};
-    use windows_sys::Win32::Foundation::{
-        GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE, LocalFree,
-    };
+    use std::ffi::{OsStr, c_void};
+    use std::mem::{offset_of, size_of_val};
+    use std::ptr::{null, null_mut};
+    use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
+    use windows_sys::Wdk::Storage::FileSystem as nt;
+    use windows_sys::Win32::Foundation::*;
     use windows_sys::Win32::Security::Authorization::{
-        ConvertStringSecurityDescriptorToSecurityDescriptorA, SDDL_REVISION_1,
+        ConvertStringSecurityDescriptorToSecurityDescriptorA, GetSecurityInfo, SDDL_REVISION_1,
+        SE_FILE_OBJECT,
     };
-    use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+    use windows_sys::Win32::Security::*;
     use windows_sys::Win32::Storage::FileSystem::*;
+    use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
+    use windows_sys::Win32::System::SystemServices::{ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE};
+    use windows_sys::Win32::System::WindowsProgramming::{DRIVE_FIXED, DRIVE_REMOVABLE};
 
-    pub(super) fn inspect(file: &File, kind: Kind) -> Result<Id> {
+    const DIR_ACCESS: u32 = FILE_READ_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE | READ_CONTROL;
+    const RW: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE;
+    const ALL: u32 = RW | FILE_SHARE_DELETE;
+
+    struct Descriptor(*mut c_void);
+
+    impl Drop for Descriptor {
+        fn drop(&mut self) {
+            // SAFETY: only successful LocalAlloc-backed descriptors enter this type.
+            if !unsafe { LocalFree(self.0) }.is_null() {
+                tracing::warn!("security descriptor release failed");
+            }
+        }
+    }
+
+    fn private() -> io::Result<Descriptor> {
+        let dacl = crate::update::user_dacl().map_err(|_| io::ErrorKind::PermissionDenied)?;
+        let mut descriptor = null_mut();
+        // SAFETY: NUL-terminated SDDL, owned output on success.
+        if unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorA(
+                dacl.as_ptr(), SDDL_REVISION_1, &mut descriptor, null_mut(),
+            )
+        } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Descriptor(descriptor))
+    }
+
+    fn system_parent(file: &File) -> Result<()> {
+        let mut owner = null_mut();
+        let mut acl = null_mut();
+        let mut descriptor = null_mut();
+        // SAFETY: the descriptor owns all referenced SIDs and ACEs.
+        let code = unsafe {
+            GetSecurityInfo(
+                file.as_raw_handle(), SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                &mut owner, null_mut(), &mut acl, null_mut(), &mut descriptor,
+            )
+        };
+        require(code == 0)?;
+        let _descriptor = Descriptor(descriptor);
+        let trusted = |sid: PSID| unsafe {
+            !sid.is_null() && IsValidSid(sid) != 0 && (IsWellKnownSid(sid, WinLocalSystemSid) != 0
+                || IsWellKnownSid(sid, WinBuiltinAdministratorsSid) != 0)
+        };
+        require(trusted(owner))?;
+        // Public traverse/read/create on a system parent does not authorize
+        // replacing an existing pinned child. Reject delete and ACL mutation.
+        const MUTATE: u32 = DELETE | FILE_DELETE_CHILD | WRITE_DAC | WRITE_OWNER
+            | FILE_WRITE_ATTRIBUTES | GENERIC_ALL | GENERIC_WRITE;
+        unsafe {
+            require(!acl.is_null() && IsValidAcl(acl) != 0)?;
+            for i in 0..(*acl).AceCount {
+                let mut ptr = null_mut();
+                require(GetAce(acl, i.into(), &mut ptr) != 0)?;
+                let header = &*ptr.cast::<ACE_HEADER>();
+                if u32::from(header.AceType) == ACCESS_DENIED_ACE_TYPE
+                    || u32::from(header.AceFlags) & INHERIT_ONLY_ACE != 0
+                {
+                    continue;
+                }
+                require(u32::from(header.AceType) == ACCESS_ALLOWED_ACE_TYPE
+                    && usize::from(header.AceSize) >= size_of::<ACCESS_ALLOWED_ACE>())?;
+                let ace = ptr.cast::<ACCESS_ALLOWED_ACE>();
+                require((*ace).Mask & MUTATE == 0 || trusted((&raw mut (*ace).SidStart).cast()))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn info(file: &File) -> Result<BY_HANDLE_FILE_INFORMATION> {
         let mut info = BY_HANDLE_FILE_INFORMATION::default();
         // SAFETY: the handle and output live through the call.
         require(unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } != 0)?;
-        let attr = info.dwFileAttributes;
-        require(attr & FILE_ATTRIBUTE_REPARSE_POINT == 0)?;
+        require(info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DEVICE
+            | FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_RECALL_ON_OPEN
+            | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS) == 0)?;
+        Ok(info)
+    }
+
+    pub(super) fn id(file: &File) -> Result<Id> {
+        let info = info(file)?;
+        let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+        require(index != 0 && info.dwVolumeSerialNumber != 0)?;
+        Ok((info.dwVolumeSerialNumber.into(), index))
+    }
+
+    fn check_dir(file: &File) -> Result<()> {
+        require(info(file)?.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0)?;
+        let mut case = FILE_CASE_SENSITIVE_INFO::default();
+        // SAFETY: fixed-size buffer for this information class.
+        require(unsafe {
+            GetFileInformationByHandleEx(file.as_raw_handle(), FileCaseSensitiveInfo,
+                (&raw mut case).cast(), size_of_val(&case) as u32) != 0
+        })?;
+        require(case.Flags == 0)
+    }
+
+    pub(super) fn inspect(file: &File, kind: Kind) -> Result<Id> {
         crate::update::check_private(file).map_err(|_| Damaged)?;
         if matches!(kind, Kind::Directory | Kind::Data) {
-            require(attr & FILE_ATTRIBUTE_DIRECTORY != 0)?;
+            check_dir(file)?;
         } else {
+            let info = info(file)?;
             require(file.metadata().map_err(|_| Unavailable)?.is_file())?;
             require(info.nNumberOfLinks == 1)?;
-            require((attr & FILE_ATTRIBUTE_READONLY != 0) == (kind == Kind::Sealed))?;
+            require((info.dwFileAttributes & FILE_ATTRIBUTE_READONLY != 0) == (kind == Kind::Sealed))?;
         }
-        Ok((
-            info.dwVolumeSerialNumber.into(),
-            (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
-        ))
+        id(file)
     }
 
-    pub(super) fn directory(_: Option<&Dir>, path: &Path) -> io::Result<File> {
-        File::options()
-            .access_mode(FILE_READ_ATTRIBUTES | READ_CONTROL)
-            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+    fn final_name(file: &File, flags: u32) -> io::Result<String> {
+        let mut buf = vec![0; 32768];
+        // SAFETY: length is in UTF-16 code units.
+        let n = unsafe { GetFinalPathNameByHandleW(file.as_raw_handle(), buf.as_mut_ptr(),
+            buf.len() as u32, flags | FILE_NAME_NORMALIZED) } as usize;
+        if n == 0 || n >= buf.len() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        String::from_utf16(&buf[..n]).map_err(|_| io::ErrorKind::InvalidData.into())
+    }
+
+    pub(super) fn anchor(path: &Path) -> Result<(Vec<File>, File)> {
+        let text = path.to_str().ok_or(Damaged)?;
+        let bytes = text.as_bytes();
+        require(bytes.len() > 3 && bytes[0].is_ascii_uppercase() && &bytes[1..3] == b":\\")?;
+        let drive = &text[..3];
+        let wide: Vec<_> = drive.encode_utf16().chain([0]).collect();
+        require(matches!(unsafe { GetDriveTypeW(wide.as_ptr()) }, DRIVE_FIXED | DRIVE_REMOVABLE))?;
+        let mut parent = File::options().access_mode(DIR_ACCESS).share_mode(RW)
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(path)
+            .open(drive).map_err(lookup)?;
+        check_dir(&parent)?;
+        let volume = id(&parent)?.0;
+        let mut filesystem = [0; 32];
+        require(unsafe { GetVolumeInformationByHandleW(parent.as_raw_handle(), null_mut(), 0,
+            null_mut(), null_mut(), null_mut(), filesystem.as_mut_ptr(), filesystem.len() as u32) != 0 })?;
+        require(filesystem[..5].iter().copied().eq("NTFS\0".encode_utf16()))?;
+        let guid = final_name(&parent, VOLUME_NAME_GUID).map_err(lookup)?;
+        require(guid.strip_prefix(r"\\?\Volume{").and_then(|v| v.strip_suffix(r"}\"))
+            .is_some_and(|v| v.len() == 36 && !v.contains('\\')))?;
+        require(final_name(&parent, VOLUME_NAME_DOS).map_err(lookup)? == format!(r"\\?\{drive}"))?;
+        let mut chain = Vec::new();
+        let mut private = false;
+        for part in text[3..].split('\\') {
+            if crate::update::check_private(&parent).is_ok() {
+                private = true;
+            } else {
+                require(!private)?;
+                system_parent(&parent)?;
+            }
+            let next = relative(&parent, OsStr::new(part), DIR_ACCESS, RW, nt::FILE_OPEN,
+                nt::FILE_DIRECTORY_FILE, null_mut()).map_err(lookup)?;
+            check_dir(&next)?;
+            require(id(&next)?.0 == volume)?;
+            chain.push(parent);
+            parent = next;
+        }
+        inspect(&parent, Kind::Data)?;
+        Ok((chain, parent))
     }
 
-    fn create(path: &Path, directory: bool, lock: bool) -> io::Result<Option<File>> {
-        let mut name: Vec<_> = path.as_os_str().encode_wide().collect();
-        if name.contains(&0) {
+    fn relative(parent: &File, name: &OsStr, access: u32, share: u32, disposition: u32,
+        kind: u32, security: *mut c_void) -> io::Result<File> {
+        let text = name.to_str().ok_or(io::ErrorKind::InvalidInput)?;
+        let mut wide: Vec<_> = name.encode_wide().collect();
+        if wide.is_empty() || wide.len() > 255 || text.ends_with(['.', ' '])
+            || text.contains(['\\', '/', ':', '\0'])
+        {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        name.push(0);
-        let dacl = crate::update::user_dacl().map_err(|_| io::ErrorKind::PermissionDenied)?;
-        let mut descriptor = std::ptr::null_mut();
-        // SAFETY: NUL-terminated inputs, descriptor copied on creation and
-        // released once. Successful handle ownership transfers to File.
-        unsafe {
-            if ConvertStringSecurityDescriptorToSecurityDescriptorA(
-                dacl.as_ptr(),
-                SDDL_REVISION_1,
-                &mut descriptor,
-                std::ptr::null_mut(),
-            ) == 0 {
-                return Err(io::Error::last_os_error());
-            }
-            let attrs = SECURITY_ATTRIBUTES {
-                nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
-                lpSecurityDescriptor: descriptor,
-                bInheritHandle: 0,
-            };
-            let result = if directory {
-                if CreateDirectoryW(name.as_ptr(), &attrs) == 0 {
-                    Err(io::Error::last_os_error())
-                } else {
-                    Ok(None)
-                }
-            } else {
-                let handle = CreateFileW(
-                    name.as_ptr(),
-                    GENERIC_READ | GENERIC_WRITE | if lock { 0 } else { DELETE },
-                    FILE_SHARE_READ | FILE_SHARE_WRITE | if lock { 0 } else { FILE_SHARE_DELETE },
-                    &attrs,
-                    CREATE_NEW,
-                    0,
-                    std::ptr::null_mut(),
-                );
-                if handle == INVALID_HANDLE_VALUE {
-                    Err(io::Error::last_os_error())
-                } else {
-                    Ok(Some(File::from_raw_handle(handle)))
-                }
-            };
-            LocalFree(descriptor);
-            result
+        let bytes = (wide.len() * size_of::<u16>()) as u16;
+        let string = UNICODE_STRING { Length: bytes, MaximumLength: bytes, Buffer: wide.as_mut_ptr() };
+        let attrs = OBJECT_ATTRIBUTES {
+            Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+            RootDirectory: parent.as_raw_handle(), ObjectName: &string,
+            Attributes: OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE,
+            SecurityDescriptor: security, SecurityQualityOfService: null(),
+        };
+        let mut handle = null_mut();
+        let mut io = IO_STATUS_BLOCK::default();
+        let mut options = kind | nt::FILE_SYNCHRONOUS_IO_NONALERT;
+        if kind != nt::FILE_DIRECTORY_FILE {
+            options |= nt::FILE_OPEN_REPARSE_POINT | nt::FILE_OPEN_NO_RECALL;
         }
+        // SAFETY: parent, descriptor and counted name live through synchronous open.
+        let status = unsafe { nt::NtCreateFile(&mut handle, access, &attrs, &mut io, null(),
+            FILE_ATTRIBUTE_NORMAL, share, disposition, options, null(), 0) };
+        match status {
+            STATUS_SUCCESS => {}
+            STATUS_OBJECT_NAME_NOT_FOUND => return Err(io::ErrorKind::NotFound.into()),
+            STATUS_OBJECT_NAME_COLLISION => return Err(io::ErrorKind::AlreadyExists.into()),
+            _ => return Err(io::ErrorKind::PermissionDenied.into()),
+        }
+        let file = unsafe { File::from_raw_handle(handle) };
+        let root = final_name(parent, VOLUME_NAME_GUID)?;
+        let expected = format!("{}\\{text}", root.trim_end_matches('\\'));
+        if final_name(&file, VOLUME_NAME_GUID)? != expected {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(file)
+    }
+
+    pub(super) fn directory(parent: Option<&Dir>, path: &Path) -> io::Result<File> {
+        let parent = parent.ok_or(io::ErrorKind::InvalidInput)?;
+        let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+        relative(&parent.file, name, DIR_ACCESS, RW, nt::FILE_OPEN, nt::FILE_DIRECTORY_FILE, null_mut())
     }
 
     pub(super) fn mkdir(dir: &Dir, name: &str) -> io::Result<()> {
-        create(&dir.path.join(name), true, false).map(|_| ())
+        let descriptor = private()?;
+        let created = relative(&dir.file, OsStr::new(name), DIR_ACCESS, RW, nt::FILE_CREATE,
+            nt::FILE_DIRECTORY_FILE, descriptor.0)?;
+        let reopened = directory(Some(dir), &dir.path.join(name))?;
+        let check = |file| inspect(file, Kind::Directory).map_err(|_| io::ErrorKind::PermissionDenied);
+        if check(&created)? != check(&reopened)? {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(())
     }
 
-    pub(super) fn file(dir: &Dir, name: &str, create_new: bool) -> io::Result<File> {
+    pub(super) fn file(dir: &Dir, name: &str, create: bool) -> io::Result<File> {
         let lock = matches!(name, LEASE | WRITER);
-        let path = dir.path.join(name);
-        if create_new {
-            return create(&path, false, lock)?.ok_or_else(|| io::ErrorKind::InvalidInput.into());
+        let mut access = GENERIC_READ | SYNCHRONIZE;
+        if create || lock {
+            access |= GENERIC_WRITE;
         }
-        let share = FILE_SHARE_READ | FILE_SHARE_WRITE | if lock { 0 } else { FILE_SHARE_DELETE };
-        File::options()
-            .read(true)
-            .write(lock)
-            .share_mode(share)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(path)
+        if create && !lock {
+            access |= DELETE;
+        }
+        let descriptor = create.then(private).transpose()?;
+        relative(&dir.file, OsStr::new(name), access, if lock { RW } else { ALL },
+            if create { nt::FILE_CREATE } else { nt::FILE_OPEN }, nt::FILE_NON_DIRECTORY_FILE,
+            descriptor.as_ref().map_or(null_mut(), |d| d.0))
+    }
+
+    pub(super) fn entries(dir: &Dir) -> Result<impl Iterator<Item = Result<String>> + '_> {
+        let mut restart = true;
+        Ok(std::iter::from_fn(move || loop {
+            let mut io = IO_STATUS_BLOCK::default();
+            let mut buf = [0u64; 68];
+            // SAFETY: single entry, aligned output, synchronous query on a pinned handle.
+            let status = unsafe { nt::NtQueryDirectoryFile(dir.file.as_raw_handle(), null_mut(),
+                None, null(), &mut io, buf.as_mut_ptr().cast(), size_of_val(&buf) as u32,
+                nt::FileNamesInformation, true, null(), restart) };
+            restart = false;
+            if status == STATUS_NO_MORE_FILES {
+                return None;
+            }
+            let offset = offset_of!(nt::FILE_NAMES_INFORMATION, FileName);
+            if status != STATUS_SUCCESS || !(offset..=size_of_val(&buf)).contains(&io.Information) {
+                return Some(Err(Unavailable));
+            }
+            let info = unsafe { &*buf.as_ptr().cast::<nt::FILE_NAMES_INFORMATION>() };
+            let bytes = info.FileNameLength as usize;
+            if info.NextEntryOffset != 0 || bytes == 0 || !bytes.is_multiple_of(2)
+                || bytes > io.Information - offset
+            {
+                return Some(Err(Damaged));
+            }
+            let name = unsafe { std::slice::from_raw_parts(buf.as_ptr().byte_add(offset).cast(), bytes / 2) };
+            match String::from_utf16(name) {
+                Ok(s) if s == "." || s == ".." => continue,
+                Ok(s) => return Some(Ok(s)),
+                Err(_) => return Some(Err(Damaged)),
+            }
+        }))
     }
 
     pub(super) fn publish(entry: &Entry, name: &str) -> Result<()> {
-        let target = entry.dir.path.join(name);
-        let wide: Vec<_> = target.as_os_str().encode_wide().collect();
+        let wide: Vec<_> = name.encode_utf16().collect();
+        require(wide.len() <= 255)?;
         let bytes = wide.len() * size_of::<u16>();
-        let size = size_of::<FILE_RENAME_INFO>() + bytes;
-        let mut buffer = vec![0usize; size.div_ceil(size_of::<usize>())];
-        let info = buffer.as_mut_ptr().cast::<FILE_RENAME_INFO>();
-        // SAFETY: aligned zeroed buffer (ReplaceIfExists = FALSE), trailing
-        // space for the entire UTF-16 name. Rename the actual open file.
-        let ok = unsafe {
-            (*info).FileNameLength = bytes.try_into().map_err(|_| Unavailable)?;
-            let dest = info
-                .byte_add(std::mem::offset_of!(FILE_RENAME_INFO, FileName))
-                .cast::<u16>();
-            std::ptr::copy_nonoverlapping(wide.as_ptr(), dest, wide.len());
-            SetFileInformationByHandle(
-                entry.file.as_raw_handle(),
-                FileRenameInfo,
-                info.cast(),
-                size.try_into().map_err(|_| Unavailable)?,
-            )
+        let offset = offset_of!(nt::FILE_RENAME_INFORMATION, FileName);
+        let size = (offset + bytes).max(size_of::<nt::FILE_RENAME_INFORMATION>());
+        let mut buffer = vec![0u64; size.div_ceil(size_of::<u64>())];
+        let info = buffer.as_mut_ptr().cast::<nt::FILE_RENAME_INFORMATION>();
+        let mut io = IO_STATUS_BLOCK::default();
+        // SAFETY: aligned zeroed header (no replace) and checked UTF-16 tail.
+        let status = unsafe {
+            (*info).RootDirectory = entry.dir.file.as_raw_handle();
+            (*info).FileNameLength = bytes as u32;
+            let dest = buffer.as_mut_ptr().byte_add(offset).cast::<u16>();
+            dest.copy_from_nonoverlapping(wide.as_ptr(), wide.len());
+            nt::NtSetInformationFile(entry.file.as_raw_handle(), &mut io, info.cast(), size as u32,
+                nt::FileRenameInformation)
         };
-        require(ok != 0)
+        require(status == STATUS_SUCCESS)
     }
 
-    pub(super) fn remove(entry: &Entry) -> Result<()> {
-        let held = File::options()
-            .access_mode(GENERIC_READ | DELETE)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(entry.dir.path.join(&entry.name))
-            .map_err(lookup)?;
+    pub(super) fn remove(entry: &Entry, check: impl Fn() -> Result<()>) -> Result<()> {
+        let held = relative(&entry.dir.file, OsStr::new(&entry.name), GENERIC_READ | DELETE | SYNCHRONIZE,
+            ALL, nt::FILE_OPEN, nt::FILE_NON_DIRECTORY_FILE, null_mut()).map_err(lookup)?;
         require(inspect(&held, entry.kind)? == entry.id)?;
+        check()?;
         // Ignore read-only only on this verified handle, never make a path
         // writable. Older volumes without disposition-ex keep the orphan.
         let disposition = FILE_DISPOSITION_INFO_EX {

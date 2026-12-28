@@ -212,24 +212,27 @@ impl Depot {
             size: bytes.len() as u64,
         };
         let writer = self.writer()?;
+        let check = || {
+            writer.verify()?;
+            self.check()
+        };
+        check()?;
         let dir = fs::shard(&self.root, &key.hex[..2], &key.hex[2..4], true)?;
         let leaf = key.leaf();
-        writer.verify()?;
-        self.check()?;
+        check()?;
         match dir.open(&leaf) {
             Ok(file) => {
                 key.verify(&file)?;
             }
             Err(Missing) => {
-                dir.publish(&leaf, &bytes)?;
+                dir.publish(&leaf, &bytes, check)?;
                 key.verify(&dir.open(&leaf)?)?;
             }
             Err(e) => return Err(e),
         }
-        writer.verify()?;
-        self.check()?;
-        gc::forget(self, &key.hex)?;
-        self.check()?;
+        check()?;
+        gc::forget(self, &key.hex, check)?;
+        check()?;
         Ok(key.stub())
     }
 

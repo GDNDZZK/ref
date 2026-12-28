@@ -70,13 +70,22 @@ fn initialize(data: &Arc<fs::Dir>, lease: &fs::Entry, db: &Connection) -> Result
         // no other state. A bound database never reaches the create path.
         let mut marked = false;
         for e in root.entries()? {
-            require(e.map_err(|_| Unavailable)?.file_name() == ".store-id")?;
+            require(e? == ".store-id")?;
             marked = true;
         }
         if !marked {
-            root.publish(".store-id", id.as_bytes())?;
+            use std::io::Write;
+            root.guarded_stage(".store-id", |f| f.write_all(id.as_bytes()), |allowed| {
+                lease.verify()?;
+                let (current, bound) = identity(&tx)?;
+                require(!bound && current == id)?;
+                let mut entries = root.entries()?;
+                require(entries.next().transpose()?.as_deref() == allowed)?;
+                require(entries.next().is_none())
+            })?;
         }
         require(root.open(".store-id")?.read(32)? == id.as_bytes())?;
+        root.sync()?;
         lease.verify()?;
         let changed = tx
             .execute(
@@ -219,7 +228,10 @@ fn handoff(store: &Store, resume: &UpdateResume, retire: bool) -> Result<(), Fai
         Err(Missing) if !retire => {
             writer.verify()?;
             depot.check()?;
-            dir.publish(&name, &bytes)?;
+            dir.publish(&name, &bytes, || {
+                writer.verify()?;
+                depot.check()
+            })?;
             dir.open(&name)?
         }
         Err(e) => return Err(e),
@@ -228,7 +240,10 @@ fn handoff(store: &Store, resume: &UpdateResume, retire: bool) -> Result<(), Fai
     writer.verify()?;
     depot.check()?;
     if retire {
-        entry.remove()?;
+        entry.remove(|| {
+            writer.verify()?;
+            depot.check()
+        })?;
     }
     Ok(())
 }
@@ -254,14 +269,10 @@ impl Budget {
         )
     }
 
-    fn name(&mut self, entry: std::io::Result<std::fs::DirEntry>) -> Result<String, Failure> {
+    fn name(&mut self, entry: Result<String, Failure>) -> Result<String, Failure> {
         self.files += 1;
         self.check()?;
         entry
-            .map_err(|_| Unavailable)?
-            .file_name()
-            .into_string()
-            .map_err(|_| Unavailable)
     }
 }
 
@@ -332,7 +343,11 @@ struct Candidate {
     since: i64,
 }
 
-pub(super) fn forget(depot: &Depot, name: &str) -> Result<(), Failure> {
+pub(super) fn forget(
+    depot: &Depot,
+    name: &str,
+    check: impl Fn() -> Result<(), Failure>,
+) -> Result<(), Failure> {
     // A new send can reuse an object even if it is unreferenced again by
     // next startup. Cancel its old candidate before accepting the new ref.
     match depot.root.child(".gc", false).and_then(|d| d.open(name)) {
@@ -341,7 +356,7 @@ pub(super) fn forget(depot: &Depot, name: &str) -> Result<(), Failure> {
             let mark: Candidate =
                 serde_json::from_slice(&entry.read(1024)?).map_err(|_| Unavailable)?;
             require(mark.hex == name && mark.store == depot.identity)?;
-            entry.remove()
+            entry.remove(check)
         }
         Err(e) => Err(e),
     }
@@ -477,29 +492,34 @@ fn sweep(depot: &Depot, db: &Connection, now: i64) -> Result<(), Failure> {
     budget.check()?;
     depot.check()?;
     let clock = format!("clock-{now}");
+    let check = || {
+        depot.check()?;
+        require(depot.matches_database(&tx))?;
+        budget.check()
+    };
     if !clocks.contains(&clock) {
-        gc.publish(&clock, depot.identity.as_bytes())?;
+        gc.publish(&clock, depot.identity.as_bytes(), check)?;
     }
     for name in clocks.into_iter().filter(|n| *n != clock) {
-        gc.open(&name)?.remove()?;
+        gc.open(&name)?.remove(check)?;
     }
     for name in marks.keys() {
         budget.check()?;
         depot.check()?;
-        forget(depot, name)?;
+        forget(depot, name, check)?;
     }
     for mark in add {
         budget.check()?;
         depot.check()?;
-        gc.publish(&mark.hex, &serde_json::to_vec(&mark).map_err(|_| Unavailable)?)?;
+        gc.publish(&mark.hex, &serde_json::to_vec(&mark).map_err(|_| Unavailable)?, check)?;
     }
     for item in delete {
         budget.check()?;
         let file = item.checked(depot)?;
         depot.check()?;
         budget.check()?;
-        file.remove()?;
-        forget(depot, &item.key.hex)?;
+        file.remove(check)?;
+        forget(depot, &item.key.hex, check)?;
     }
     for (first, second, name, id) in items.scratch {
         budget.check()?;
@@ -508,7 +528,7 @@ fn sweep(depot: &Depot, db: &Connection, now: i64) -> Result<(), Failure> {
         require(file.id == id)?;
         depot.check()?;
         budget.check()?;
-        file.remove()?;
+        file.remove(check)?;
     }
     tx.commit().map_err(|_| Unavailable)
 }

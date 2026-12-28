@@ -222,11 +222,11 @@ fn private_atomic_publish() {
     #[cfg(windows)]
     crate::update::check_private(&disk::File::open(&path).unwrap()).unwrap();
     let shard = fs::shard(&depot.root, &key.hex[..2], &key.hex[2..4], false).unwrap();
-    assert!(shard.publish(&key.leaf(), b"replacement").is_err());
+    assert!(shard.publish(&key.leaf(), b"replacement", || Ok(())).is_err());
     assert!(shard.stage("new", |file| {
         file.write_all(b"partial")?;
         Err(std::io::ErrorKind::StorageFull.into())
-    }).is_err());
+    }, || Ok(())).is_err());
     assert_eq!(path.parent().unwrap().read_dir().unwrap().count(), 1);
     assert_eq!(depot.read(&key).unwrap(), sample(ImageFormat::Png));
     disk::hard_link(&path, dir.join("alias")).unwrap();
@@ -234,6 +234,49 @@ fn private_atomic_publish() {
     assert!(depot.publish(picture()).is_err());
     drop((shard, depot, second));
     other.close().unwrap();
+    store.close().unwrap();
+    disk::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn publication_rechecks_after_sync() {
+    let (dir, store) = fixture();
+    let depot = store.attachments().unwrap();
+    let shard = fs::shard(&depot.root, "aa", "bb", true).unwrap();
+    let marker = depot.root.path.join(".store-id");
+    let saved = depot.root.path.join("saved");
+    for step in 1..=4 {
+        let calls = std::cell::Cell::new(0);
+        let result = shard.publish("final", b"complete", || {
+            calls.set(calls.get() + 1);
+            if calls.get() == step {
+                disk::rename(&marker, &saved).unwrap();
+            }
+            depot.check()
+        });
+        assert!(result.is_err());
+        assert_eq!(shard.path.join("final").exists(), step == 4);
+        disk::rename(&saved, &marker).unwrap();
+    }
+    assert!(shard.open("final").unwrap().read(8).unwrap() == b"complete");
+    drop((depot, shard));
+    store.close().unwrap();
+    disk::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(windows)]
+#[test]
+fn relative_parent_cannot_redirect_stage() {
+    let (dir, store) = fixture();
+    let depot = store.attachments().unwrap();
+    let shard = fs::shard(&depot.root, "aa", "bb", true).unwrap();
+    shard.publish("final", b"complete", || {
+        for path in shard.path.ancestors().take(4) {
+            assert!(disk::rename(path, path.with_extension("moved")).is_err());
+        }
+        depot.check()
+    }).unwrap();
+    drop((shard, depot));
     store.close().unwrap();
     disk::remove_dir_all(dir).unwrap();
 }
@@ -374,11 +417,11 @@ fn cold_sweep_preserves_roots() {
     let depot = cold(&dir, 1); // clock rollback cannot expire the candidate
     let handoff = depot.root.child(".handoff", true).unwrap();
     let bad = "0".repeat(64);
-    handoff.publish(&bad, b"{").unwrap();
+    handoff.publish(&bad, b"{", || Ok(())).unwrap();
     drop((depot, handoff));
     let depot = cold(&dir, 2 + week);
     assert!(spare.path(&root).exists());
-    depot.root.child(".handoff", false).unwrap().open(&bad).unwrap().remove().unwrap();
+    depot.root.child(".handoff", false).unwrap().open(&bad).unwrap().remove(|| Ok(())).unwrap();
     assert_eq!(publish(&depot, input(&sample(ImageFormat::Gif))), spare);
     drop(depot);
     drop(cold(&dir, 3 + week));
@@ -412,8 +455,8 @@ fn sweep_joins_full_digest() {
     let path = key.path(&depot.root.path);
     let shard = fs::shard(&depot.root, &key.hex[..2], &key.hex[2..4], false).unwrap();
     let temp = format!(".tmp-{}", "0".repeat(32));
-    shard.publish(&temp, b"partial").unwrap();
-    shard.publish(".tmp-not-ours", b"keep").unwrap();
+    shard.publish(&temp, b"partial", || Ok(())).unwrap();
+    shard.publish(".tmp-not-ours", b"keep", || Ok(())).unwrap();
     drop((shard, depot, db));
     store.close().unwrap();
     drop(cold(&dir, 1));
