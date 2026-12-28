@@ -2,6 +2,7 @@
 
 #include <QPointer>
 #include <QSet>
+#include <QUuid>
 #include <algorithm>
 #include <utility>
 
@@ -56,6 +57,213 @@ void collectChanges(const OrderedJsonValue& before, const OrderedJsonValue& afte
 bool isPrefix(const QStringList& path, const QStringList& other)
 {
 	return !path.isEmpty() && path.size() <= other.size() && std::equal(path.cbegin(), path.cend(), other.cbegin());
+}
+
+struct Alias
+{
+	qsizetype index;
+	QStringList names;
+};
+
+std::optional<Alias> aliasAt(const QStringList& path)
+{
+	if(path.size() < 3)
+	{
+		return std::nullopt;
+	}
+	static const Alias base{3, {u"baseURL"_s, u"baseUrl"_s, u"base_url"_s}};
+	static const Alias api{3, {u"apiKey"_s, u"api_key"_s}};
+	static const Alias reasoning{4, {u"reasoning"_s, u"thinking"_s}};
+	static const Alias disable{2, {u"disable"_s, u"disabled"_s}};
+	static const Alias spawn{2, {u"can_spawn"_s, u"spawn"_s}};
+	static const Alias env{2, {u"environment"_s, u"env"_s}};
+	const auto match = [&](const Alias& alias) -> std::optional<Alias> {
+		if(path.size() > alias.index && alias.names.contains(path.at(alias.index)))
+		{
+			return alias;
+		}
+		return std::nullopt;
+	};
+	if(path.first() == "provider"_L1 && path.at(2) == "options"_L1)
+	{
+		return match(base).or_else([&] { return match(api); });
+	}
+	if(path.first() == "provider"_L1 && path.at(2) == "models"_L1)
+	{
+		return match(reasoning);
+	}
+	if(path.first() == "agent"_L1 || path.first() == "mode"_L1)
+	{
+		return match(disable).or_else([&] { return match(spawn); });
+	}
+	return path.first() == "mcp"_L1 ? match(env) : std::nullopt;
+}
+
+QStringList groupPath(QStringList path)
+{
+	if(const auto alias = aliasAt(path))
+	{
+		path[alias->index] = alias->names.first();
+	}
+	return path;
+}
+
+bool hasAlias(const QStringList& path)
+{
+	return aliasAt(path).has_value();
+}
+
+bool currentTarget(const proto::ResetTarget& target, const QList<proto::ConfigChange>& changes,
+                   const proto::SubscriptionEdits& saved, const QStringList& released)
+{
+	if(target.all)
+	{
+		return true;
+	}
+	const QSet<QString> ids(target.ids.cbegin(), target.ids.cend());
+	const QSet<QStringList> paths(target.draftPaths.cbegin(), target.draftPaths.cend());
+	if((ids.isEmpty() && paths.isEmpty()) || ids.size() != target.ids.size() || paths.size() != target.draftPaths.size())
+	{
+		return false;
+	}
+	const auto current = [&](const auto& matches) {
+		return std::any_of(changes.cbegin(), changes.cend(), matches);
+	};
+	for(const auto& id : ids)
+	{
+		if(released.contains(id) || !current([&](const auto& item) { return item.id == id; }))
+		{
+			return false;
+		}
+	}
+	for(const auto& path : paths)
+	{
+		if(path.isEmpty() || !current([&](const auto& item) { return !item.id && item.path == path; }))
+		{
+			return false;
+		}
+		// Replacing a parent does not grant permission to release its visible children.
+		for(const auto& pin : saved.changes)
+		{
+			if(released.contains(*pin.id) || ids.contains(*pin.id))
+			{
+				continue;
+			}
+			if(path.size() < pin.path.size() && isPrefix(groupPath(path), groupPath(pin.path)))
+			{
+				return false;
+			}
+		}
+	}
+	return true;
+}
+
+using SavedPaths = QMap<QString, QStringList>;
+
+bool validPreviewChanges(const QList<proto::ConfigChange>& changes, const SavedPaths& saved)
+{
+	// The protocol reader already rejects duplicate or released IDs and unnamed non-deletions.
+	QSet<QStringList> visible;
+	for(const auto& item : changes)
+	{
+		if(item.blocked || (!item.path.isEmpty() && visible.contains(item.path)))
+		{
+			return false;
+		}
+		visible.insert(item.path);
+		if(!item.id)
+		{
+			continue;
+		}
+		const auto old = saved.constFind(*item.id);
+		if(old == saved.cend() || (!old->isEmpty() && !item.path.isEmpty() && *old != item.path))
+		{
+			return false;
+		}
+	}
+	return true;
+}
+
+bool possibleDraftParent(const QStringList& path, const OrderedJsonObject& baseline, const SavedPaths& saved)
+{
+	if(isRuleBlock(path) || std::any_of(saved.cbegin(), saved.cend(), [&](const auto& pin) { return isPrefix(pin, path); }))
+	{
+		return false;
+	}
+	// A tombstone may have missing ancestors, but cannot descend through a scalar in E.
+	OrderedJsonValue node(baseline);
+	for(const auto& key : path)
+	{
+		node = node.toObject().value(key);
+		if(!node.isObject())
+		{
+			return node.isUndefined();
+		}
+	}
+	return true;
+}
+
+// One whole tombstone per other spelling can coexist with a Put, even a deep Put.
+// A deep target cannot hit that shorter tombstone in the forward direction.
+bool possibleExtras(const SavedPaths& saved, const QSet<QString>& released, const QSet<QStringList>& groups,
+                    const QStringList& extra, qsizetype hiddenTargets, bool draftParent)
+{
+	qsizetype hidden = 0;
+	QSet<QStringList> reverse;
+	for(const auto& id : extra)
+	{
+		const auto path = saved.value(id);
+		if(path.isEmpty())
+		{
+			++hidden;
+			continue;
+		}
+		if(!hasAlias(path))
+		{
+			return false;
+		}
+		const auto alias = aliasAt(path);
+		reverse.insert(groupPath(path.mid(0, alias->index + 1)));
+	}
+	if(reverse.size() > hiddenTargets)
+	{
+		return false;
+	}
+	QMap<QStringList, QSet<QString>> spellings;
+	for(auto it = saved.cbegin(); it != saved.cend(); ++it)
+	{
+		const auto alias = aliasAt(*it);
+		if(!alias)
+		{
+			continue;
+		}
+		const auto root = groupPath(it->mid(0, alias->index + 1));
+		if(reverse.contains(root) && !released.contains(it.key()))
+		{
+			return false;
+		}
+		spellings[root].insert(it->at(alias->index));
+	}
+	qsizetype available = 0;
+	for(const auto& root : reverse)
+	{
+		const auto free = aliasAt(root)->names.size() - spellings.value(root).size();
+		if(free < 1)
+		{
+			return false;
+		}
+		available += free - 1;
+	}
+	for(const auto& path : groups)
+	{
+		const auto alias = aliasAt(path);
+		if(alias && path.size() == alias->index + 1 && !reverse.contains(path))
+		{
+			available += alias->names.size() - spellings.value(path).size();
+		}
+	}
+	// A remaining redacted target can itself be a whole alias with redacted siblings.
+	return hidden <= available || hiddenTargets > reverse.size() || draftParent;
 }
 
 void recoverPin(proto::ConfigChange& item, const QMap<QStringList, proto::ConfigChange>& retained)
@@ -177,6 +385,7 @@ void ConfigEditorController::restoreSavedEdits()
 void ConfigEditorController::clearResetHistory()
 {
 	++m_draftSerial;
+	clearReview();
 	m_undo.clear();
 	m_redo.clear();
 	emit draftEditsChanged();
@@ -185,6 +394,7 @@ void ConfigEditorController::clearResetHistory()
 void ConfigEditorController::updateChanges(bool branch)
 {
 	++m_draftSerial;
+	clearReview();
 	if(branch)
 	{
 		m_redo.clear();
@@ -337,28 +547,9 @@ void ConfigEditorController::resetOverrides(const QVariantMap& target, bool all)
 		{
 			selection.draftPaths.append(path.toStringList());
 		}
-		// Flushing a child editor may have renamed or removed the selected row.
-		const auto current = [&](const auto& matches) {
-			return std::any_of(m_changes.cbegin(), m_changes.cend(), matches);
-		};
-		for(const auto& id : std::as_const(selection.ids))
+		if(!currentTarget(selection, m_changes, *m_edits, m_releaseIds))
 		{
-			if(!current([&](const auto& item) { return item.id == id; }))
-			{
-				setErrorText(editError(u"invalid_reset"_s));
-				return;
-			}
-		}
-		for(const auto& path : std::as_const(selection.draftPaths))
-		{
-			if(path.isEmpty() || !current([&](const auto& item) { return !item.id && item.path == path; }))
-			{
-				setErrorText(editError(u"invalid_reset"_s));
-				return;
-			}
-		}
-		if(selection.ids.isEmpty() && selection.draftPaths.isEmpty())
-		{
+			setErrorText(editError(u"invalid_reset"_s));
 			return;
 		}
 	}
@@ -366,92 +557,215 @@ void ConfigEditorController::resetOverrides(const QVariantMap& target, bool all)
 	previewResetTask(m_selectedFile, m_edits->revision, draft(), std::move(selection));
 }
 
+bool ConfigEditorController::currentReview(const ResetReview& review) const
+{
+	if(review.epoch != m_mutationEpoch || review.serial != m_fetchSerial || review.version != m_draftSerial
+	   || !canEdit() || !m_edits || review.file != m_selectedFile || review.expected != m_edits->revision
+	   || review.before.rawText != m_rawText || review.before.releaseIds != m_releaseIds || review.before.mode != m_mode
+	   || review.saved.status != m_edits->status || !m_parseError.isEmpty())
+	{
+		return false;
+	}
+	const auto same = [](const auto& a, const auto& b) {
+		return a.id == b.id && a.path == b.path && a.kind == b.kind && a.blocked == b.blocked;
+	};
+	return std::equal(review.saved.changes.cbegin(), review.saved.changes.cend(),
+	                  m_edits->changes.cbegin(), m_edits->changes.cend(), same)
+		&& currentTarget(review.target, m_changes, *m_edits, m_releaseIds);
+}
+
+std::optional<QStringList> ConfigEditorController::extraReleases(const ResetReview& review) const
+{
+	const auto& preview = review.preview;
+	if(preview.file != review.file || preview.revision != review.expected
+	   || !ConfigJsonPatcher::parseJsonc(preview.rawText) || !ConfigJsonPatcher::comparisonRoot(preview.rawText))
+	{
+		return std::nullopt;
+	}
+	SavedPaths saved;
+	const QSet<QString> released(preview.releaseIds.cbegin(), preview.releaseIds.cend());
+	for(const auto& pin : review.saved.changes)
+	{
+		saved.insert(*pin.id, pin.path);
+		if(pin.blocked && !released.contains(*pin.id))
+		{
+			return std::nullopt;
+		}
+	}
+	const auto& previous = review.before.releaseIds;
+	if(!released.contains(QSet<QString>(previous.cbegin(), previous.cend()))
+	   || !validPreviewChanges(preview.changes, saved)
+	   || std::any_of(released.cbegin(), released.cend(), [&](const auto& id) { return !saved.contains(id); }))
+	{
+		return std::nullopt;
+	}
+	const auto& target = review.target;
+	if(target.all)
+	{
+		if(released.size() != saved.size() || !preview.changes.isEmpty())
+		{
+			return std::nullopt;
+		}
+		return QStringList{};
+	}
+
+	qsizetype hiddenTargets = 0;
+	QSet<QStringList> groups;
+	for(const auto& id : target.ids)
+	{
+		if(!released.contains(id))
+		{
+			return std::nullopt;
+		}
+		const auto path = saved.value(id);
+		if(path.isEmpty())
+		{
+			++hiddenTargets;
+		}
+		else
+		{
+			groups.insert(groupPath(path));
+		}
+	}
+	for(const auto& path : target.draftPaths)
+	{
+		groups.insert(groupPath(path));
+	}
+	QSet<QString> covered;
+	for(auto it = saved.cbegin(); it != saved.cend(); ++it)
+	{
+		const auto path = groupPath(*it);
+		const auto hit = [&](const auto& group) { return isPrefix(group, path); };
+		if(std::any_of(groups.cbegin(), groups.cend(), hit))
+		{
+			if(!released.contains(it.key()))
+			{
+				return std::nullopt;
+			}
+			covered.insert(it.key());
+		}
+	}
+	QStringList extra;
+	for(const auto& id : preview.releaseIds)
+	{
+		if(!previous.contains(id) && !target.ids.contains(id) && !covered.contains(id))
+		{
+			extra.append(id);
+		}
+	}
+	if(extra.isEmpty())
+	{
+		return extra;
+	}
+	const bool parent = std::any_of(target.draftPaths.cbegin(), target.draftPaths.cend(), [&](const auto& path) {
+		return possibleDraftParent(path, m_baselineRoot, saved);
+	});
+	if(!possibleExtras(saved, released, groups, extra, hiddenTargets, parent))
+	{
+		return std::nullopt;
+	}
+	return extra;
+}
+
 QCoro::Task<> ConfigEditorController::previewResetTask(QString file, QString expected, DraftState before, proto::ResetTarget target)
 {
-	const int serial = ++m_fetchSerial;
-	const int epoch = m_mutationEpoch;
-	const auto version = m_draftSerial;
+	ResetReview review{{}, file, expected, ++m_fetchSerial, m_mutationEpoch, m_draftSerial,
+	                   std::move(before), std::move(target), *m_edits, {}, {}};
 	const QPointer<ConfigEditorController> self(this);
+	const auto current = [&] { return self && review.epoch == m_mutationEpoch && review.serial == m_fetchSerial; };
 	setLoading(true);
-	const auto result = co_await m_connection.backend().client().previewConfigReset(
-		file, expected, before.rawText, before.releaseIds, target);
-	if(!self || epoch != m_mutationEpoch || serial != m_fetchSerial)
+	if(!current())
 	{
 		co_return;
 	}
-	setLoading(false);
-	if(!result || !canEdit() || version != m_draftSerial || m_selectedFile != file || expectedRevision() != expected
-	   || result->file != file || result->revision != expected)
+	auto result = co_await m_connection.backend().client().previewConfigReset(
+		file, expected, review.before.rawText, review.before.releaseIds, review.target);
+	if(!current())
+	{
+		co_return;
+	}
+	std::optional<QStringList> extra;
+	if(result && currentReview(review))
+	{
+		review.preview = std::move(*result);
+		extra = extraReleases(review);
+	}
+	if(!extra)
 	{
 		setErrorText(editError(result ? QString() : result.error().code));
-		co_return;
 	}
-	QSet<QString> saved;
-	QMap<QString, QStringList> savedPaths;
-	for(const auto& item : std::as_const(m_edits->changes))
+	else if(extra->isEmpty())
 	{
-		if(item.id)
-		{
-			saved.insert(*item.id);
-			savedPaths.insert(*item.id, item.path);
-		}
+		adoptReset(std::move(review.before), review.preview);
 	}
-	const QSet<QString> released(result->releaseIds.cbegin(), result->releaseIds.cend());
-	const auto required = before.releaseIds + target.ids;
-	QSet<QString> seen;
-	const auto invalidChange = [&](const auto& item) {
-		if(!item.id)
-		{
-			return item.path.isEmpty();
-		}
-		if(!saved.contains(*item.id) || released.contains(*item.id) || seen.contains(*item.id))
-		{
-			return true;
-		}
-		const auto path = savedPaths.value(*item.id);
-		if(!path.isEmpty() && !item.path.isEmpty() && path != item.path)
-		{
-			return true;
-		}
-		seen.insert(*item.id);
-		return false;
-	};
-	// Alias groups can release hidden siblings. Visible unrelated saved paths cannot
-	// disappear from the release ledger or be silently added by another preview.
-	const bool onlyRules = std::all_of(target.ids.cbegin(), target.ids.cend(), [&](const auto& id) {
-		return isRuleBlock(savedPaths.value(id));
-	}) && std::all_of(target.draftPaths.cbegin(), target.draftPaths.cend(), isRuleBlock);
-	const auto unexpected = [&](const auto& item) {
-		if(target.all || !item.id || !released.contains(*item.id) || required.contains(*item.id))
-		{
-			return false;
-		}
-		if(item.path.isEmpty())
-		{
-			return onlyRules;
-		}
-		for(const auto& path : std::as_const(target.draftPaths))
-		{
-			if(isPrefix(path, item.path))
-			{
-				return false;
-			}
-		}
-		return true;
-	};
-	if(released.size() != result->releaseIds.size() || !saved.contains(released)
-	   || (target.all && (saved != released || !result->changes.isEmpty()))
-	   || !released.contains(QSet<QString>(required.cbegin(), required.cend()))
-	   || std::any_of(m_edits->changes.cbegin(), m_edits->changes.cend(), unexpected)
-	   || std::any_of(result->changes.cbegin(), result->changes.cend(), invalidChange))
+	else
+	{
+		review.ticket = QUuid::createUuid().toString(QUuid::WithoutBraces);
+		review.extra = std::move(*extra);
+		m_resetReview = std::move(review);
+	}
+	if(current())
+	{
+		setLoading(false);
+	}
+}
+
+QVariantMap ConfigEditorController::resetReview() const
+{
+	if(!m_resetReview)
+	{
+		return {};
+	}
+	const auto& review = *m_resetReview;
+	const auto hidden = std::count_if(review.saved.changes.cbegin(), review.saved.changes.cend(), [&](const auto& item) {
+		return item.path.isEmpty() && review.extra.contains(*item.id);
+	});
+	return {{u"ticket"_s, review.ticket}, {u"count"_s, int(review.extra.size())}, {u"hiddenCount"_s, int(hidden)}};
+}
+
+void ConfigEditorController::clearReview()
+{
+	if(m_resetReview)
+	{
+		m_resetReview.reset();
+		emit busyStateChanged();
+	}
+}
+
+void ConfigEditorController::resolveResetReview(const QString& ticket, bool accept)
+{
+	if(!m_resetReview || ticket != m_resetReview->ticket)
+	{
+		return;
+	}
+	if(!accept)
+	{
+		clearReview();
+		return;
+	}
+	if(!currentReview(*m_resetReview) || extraReleases(*m_resetReview) != m_resetReview->extra)
 	{
 		setErrorText(editError({}));
-		co_return;
+		clearReview();
+		return;
 	}
-	if(!applyResetDraft(*result))
+	// Consume before notifying; keep operations locked while installing the new anchor and history.
+	auto review = std::move(*m_resetReview);
+	m_resetReview.reset();
+	m_loading = true;
+	adoptReset(std::move(review.before), review.preview);
+	if(review.epoch == m_mutationEpoch && review.serial == m_fetchSerial)
+	{
+		setLoading(false);
+	}
+}
+
+void ConfigEditorController::adoptReset(DraftState before, const proto::ConfigResetPreview& preview)
+{
+	if(!applyResetDraft(preview))
 	{
 		setErrorText(editError({}));
-		co_return;
+		return;
 	}
 	m_undo.append(ResetStep{std::move(before), draft()});
 	if(m_undo.size() > MaxResetSteps)

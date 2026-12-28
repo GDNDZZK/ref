@@ -455,6 +455,7 @@ ConfigEditorController::ConfigEditorController(Connection& connection, BackendCo
 		m_loaded = false;
 		++m_fetchSerial;
 		++m_mutationEpoch;
+		clearReview();
 		setLoading(false);
 		setSaving(false);
 		if(wasSaving)
@@ -474,7 +475,7 @@ std::optional<QString> ConfigEditorController::optionalCwd() const
 
 void ConfigEditorController::open(const QString& targetCwd)
 {
-	if(!writable() || m_dirty || m_saving)
+	if(!writable() || m_dirty || m_saving || m_resetReview)
 	{
 		return;
 	}
@@ -488,7 +489,7 @@ void ConfigEditorController::open(const QString& targetCwd)
 
 void ConfigEditorController::loadFile(const QString& fileName)
 {
-	if(!writable() || m_dirty || m_saving)
+	if(!writable() || m_dirty || m_saving || m_resetReview)
 	{
 		return;
 	}
@@ -719,6 +720,7 @@ bool ConfigEditorController::setMode(const QString& targetMode)
 		return true;
 	}
 	++m_draftSerial;
+	clearReview();
 	if(targetMode == "visual"_L1)
 	{
 		const auto checked = ConfigJsonPatcher::parseJsonc(m_rawText);
@@ -1867,6 +1869,7 @@ void ConfigEditorController::reset()
 	m_loaded = false;
 	++m_fetchSerial;
 	++m_mutationEpoch;
+	clearReview();
 	setLoading(false);
 	setSaving(false);
 	setErrorText({});
