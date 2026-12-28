@@ -275,13 +275,30 @@ pub(super) async fn run_pipeline(
     // No queue has been drained until the child has verified the complete
     // preparation and replied READY. No await/cancellation point before GO.
     let pending = lock(&hub.update.pending_update_tool).clone();
-    let suspended = resume::suspend_live_sessions(hub, &dir, &from_version, &to_version, pending)?;
-    if let Err(e) = handoff.go() {
-        let _ = std::fs::remove_file(resume::resume_path(&dir));
-        resume::restore_suspended_queues(hub, suspended.sessions);
-        return Err(e);
+    let suspended = match resume::suspend_live_sessions(hub, &dir, &from_version, &to_version, pending) {
+        Ok(suspended) => suspended,
+        Err(e) => return stage.fail(e),
+    };
+    match handoff.go() {
+        Ok(()) => stage.armed = false,
+        Err(handoff::GoFailure::NotSent(e)) => {
+            resume::restore_suspended_queues(hub, suspended.sessions);
+            let error = match std::fs::remove_file(resume::resume_path(&dir)) {
+                Ok(()) => anyhow!("GO not sent: {e}"),
+                Err(cleanup) => anyhow!("GO not sent: {e}; cannot remove stale resume: {cleanup}"),
+            };
+            return stage.fail(error);
+        }
+        Err(handoff::GoFailure::Uncertain(e)) => {
+            stage.armed = false;
+            let message = format!("GO for {} uncertain: {e}; stop and verify .ref-setup offline", stage.tx);
+            tracing::error!("{message}");
+            hub.update.set_post_update_error(message);
+            hub.broadcast_update_status(&hub.update.status_for(true));
+            hub.shutdown.cancel();
+            return Ok(());
+        }
     }
-    stage.armed = false;
     drop(stage);
     hub.broadcast_update_applying(from_version, to_version, true);
     tokio::time::sleep(super::APPLY_FLUSH_GRACE).await;
@@ -300,8 +317,8 @@ fn report(dir: &Path, plan: &UpdatePlan, error: String) -> Result<()> {
 
 /// Hidden helper mode. No path, archive, version or PID from IPC supplies the
 /// installation identity. `adopt` derives it from the verified updater image.
-pub fn run_managed(handles: &str) -> Result<()> {
-    let (channel, writer, mut plan) = handoff::Channel::receive(handles)?;
+pub fn run_managed(nonce: &str) -> Result<()> {
+    let (channel, writer, mut plan) = handoff::Channel::receive(nonce)?;
     let mut root = ref_win_install::adopt(plan.tx_id, writer)?;
     ensure!(root.owner().install_id == plan.install_id, "wrong installation");
     txn::validate(&root, plan.tx_id, plan.generation, plan.archive_sha)?;

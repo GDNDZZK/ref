@@ -66,6 +66,12 @@ fn owned_process(pid: u32, expected: &Path) -> Result<Option<ProcessRef>> {
     }))
 }
 
+pub(super) fn verify_server(pid: u32, image: &Path, created: u64) -> Result<()> {
+    let server = owned_process(pid, image)?.context("wrong update server image")?;
+    ensure!(server.created == created && !server.exited()?, "update server changed");
+    Ok(())
+}
+
 pub(super) fn capture(plan: &mut UpdatePlan) -> Result<Vec<u64>> {
     let server = owned_process(plan.server_pid, &plan.server_exe)?.context("foreign server")?;
     let mut times = vec![server.created];

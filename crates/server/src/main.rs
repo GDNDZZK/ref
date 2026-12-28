@@ -76,7 +76,7 @@ struct Cli {
     /// Internal: apply a staged update plan and relaunch.
     #[arg(long, hide = true)]
     apply_update: Option<PathBuf>,
-    /// Internal: inherited IPC capabilities only, never a plan path.
+    /// Internal: one local update pipe suffix, never a handle or plan path.
     #[cfg(windows)]
     #[arg(long, hide = true)]
     apply_owned: Option<String>,
