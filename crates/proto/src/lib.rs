@@ -953,7 +953,7 @@ pub struct ConfigSubscription {
 /// Saved edits for the selected subscription. No baseline or patch values are exposed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct SubscriptionEdits {
-    /// Opaque server token scoped to this file, binding and generation.
+    // Opaque server token scoped to this file, binding and generation.
     pub revision: String,
     pub status: EditStatus,
     pub changes: Vec<ConfigChange>,
@@ -972,11 +972,11 @@ pub enum EditStatus {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct ConfigChange {
-    /// Opaque saved operation ID. Draft-only changes have no ID.
+    // Opaque saved operation ID. Draft-only changes have no ID.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional = nullable)]
     pub id: Option<String>,
-    /// Literal object keys, not a dotted path or JSON Pointer.
+    // Literal object keys, not a dotted path or JSON Pointer.
     pub path: Vec<String>,
     pub kind: ChangeKind,
     pub blocked: bool,
@@ -1028,7 +1028,7 @@ pub struct ConfigResetPreview {
     pub file: String,
     pub revision: String,
     pub raw_text: String,
-    /// Cumulative IDs to carry into the next preview or explicit save.
+    // Cumulative IDs to carry into the next preview or explicit save.
     pub release_ids: Vec<String>,
     pub changes: Vec<ConfigChange>,
 }
@@ -1086,7 +1086,7 @@ pub struct ConfigFilesInfo {
     pub project_overrides: Vec<String>,
     /// Non-fatal warnings from loading the effective merged config.
     pub warnings: Vec<String>,
-    /// Present only for a selected subscription.
+    // Present only for a selected subscription.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional = nullable)]
     pub subscription_edits: Option<SubscriptionEdits>,
@@ -1695,11 +1695,11 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional = nullable)]
         cwd: Option<String>,
-        /// Required for existing subscriptions; omit for local files.
+        // Required for existing subscriptions; omit for local files.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional = nullable)]
         expected_revision: Option<String>,
-        /// Release saved operations before applying the final content, not after.
+        // Release saved operations before applying the final content, not after.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         release_ids: Vec<String>,
     },
