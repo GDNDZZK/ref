@@ -363,7 +363,10 @@ describe('connection store through ref-web', () => {
       await vi.advanceTimersByTimeAsync(100)
       expect(connection.state).toBe('open')
       expect(FakeRefWeb.opened).toHaveLength(2)
-      expect(FakeRefWeb.opened[1]!.control).toEqual({ op: 'connect_upstream', mode: 'explicit', ...temporary })
+      const target = { op: 'connect_upstream', mode: 'explicit', ...temporary }
+      expect(first.control).toEqual(target)
+      expect(first.hello).toBeUndefined()
+      expect(FakeRefWeb.opened[1]!.control).toEqual(target)
       expect(connection.bridgeIssue).toBeUndefined()
       expect(accepted).toHaveBeenCalledOnce()
     },
