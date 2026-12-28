@@ -396,6 +396,7 @@ pub async fn handle(hub: &Arc<Hub>, conn: &Arc<Conn>, req: Request) -> Reply {
         } => {
             let edit = hub.update.session_edit()?;
             let s = live(hub, &session_id)?;
+            editable(hub, &s, &s.lock())?;
             let (hub2, s2) = (hub.clone(), s.clone());
             tokio::spawn(async move {
                 let _edit = edit;
@@ -417,6 +418,7 @@ pub async fn handle(hub: &Arc<Hub>, conn: &Arc<Conn>, req: Request) -> Reply {
             let s = live(hub, &session_id)?;
             let tx = {
                 let mut st = s.lock();
+                editable(hub, &s, &st)?;
                 st.perms
                     .iter_mut()
                     .find(|p| p.request.call_id == call_id)
@@ -447,6 +449,7 @@ pub async fn handle(hub: &Arc<Hub>, conn: &Arc<Conn>, req: Request) -> Reply {
             let s = live(hub, &session_id)?;
             let info = {
                 let mut st = s.lock();
+                editable(hub, &s, &st)?;
                 if st.cfg.model(&model).is_none() {
                     return Err(format!("Model {} is not configured.", model.key()).into());
                 }
@@ -475,6 +478,7 @@ pub async fn handle(hub: &Arc<Hub>, conn: &Arc<Conn>, req: Request) -> Reply {
                 #[cfg(test)]
                 crate::hub::tests::pause_at("rename");
                 let mut st = s.lock();
+                editable(hub, &s, &st)?;
                 st.info.name = name;
                 hub.emit_info(&st);
             }
@@ -486,6 +490,7 @@ pub async fn handle(hub: &Arc<Hub>, conn: &Arc<Conn>, req: Request) -> Reply {
             let title = crate::title::normalize_manual_title(&title)?;
             {
                 let mut st = s.lock();
+                editable(hub, &s, &st)?;
                 st.info.title = title;
                 st.title_started = true;
                 st.title_manual = true;
@@ -516,6 +521,10 @@ pub async fn handle(hub: &Arc<Hub>, conn: &Arc<Conn>, req: Request) -> Reply {
             crate::hub::tests::pause_at("goal");
             let info = {
                 let mut st = s.lock();
+                editable(hub, &s, &st)?;
+                if st.info.cwd != cwd || st.info.goal != current {
+                    return Err("Session changed. Please retry.".into());
+                }
                 st.info.goal = next;
                 if st.info.goal.is_some() {
                     st.force_persist = true;
@@ -1684,7 +1693,10 @@ async fn get_goal_file(
 /// Switches the agent of a live session.
 fn set_agent(hub: &Arc<Hub>, session_id: String, agent: String) -> Reply {
     let s = live(hub, &session_id)?;
+    #[cfg(test)]
+    crate::hub::tests::pause_at("agent");
     let mut st = s.lock();
+    editable(hub, &s, &st)?;
     if agent == ref_config::COMPACTION_AGENT {
         return Err(format!("Agent {agent} is internal and cannot run a session.").into());
     }
@@ -1722,6 +1734,7 @@ fn set_variant(hub: &Arc<Hub>, session_id: String, variant: Option<String>) -> R
     let s = live(hub, &session_id)?;
     let (info, changed) = {
         let mut st = s.lock();
+        editable(hub, &s, &st)?;
         let list = crate::models::variants(&st.cfg, &st.info.model);
         let next = match variant {
             Some(v) if v.is_empty() => None,
@@ -1826,6 +1839,7 @@ async fn remove_queued(
         if !same_live(hub, &s, &st) {
             return Err(attachment_error(Failure::Unavailable));
         }
+        editable(hub, &s, &st)?;
         unique_queued(&st, message_id)?.cloned()
     };
     let Some(expected) = expected else {
@@ -1839,10 +1853,13 @@ async fn remove_queued(
     }
     let st = s.lock();
     check_restore_authority(conn, &st)?;
-    if same_live(hub, &s, &st)
+    if !same_live(hub, &s, &st) {
+        return Ok(json!({ "removed": false }));
+    }
+    editable(hub, &s, &st)?;
+    if let Err(error) = restored
         && let Some(current) = unique_queued(&st, message_id)?
         && crate::engine::same_prompt(current, &expected)
-        && let Err(error) = restored
     {
         return Err(attachment_error(error));
     }
@@ -2013,12 +2030,18 @@ async fn undo(
 ) -> Reply {
     let s = live(hub, &session_id)?;
     let mid = message_id.as_deref();
-    let snapshot = {
-        let st = s.lock();
-        check_restore_authority(conn, &st)?;
-        if !same_live(hub, &s, &st) {
+    let check = |st: &SessionState| -> Result<(), ApiError> {
+        check_restore_authority(conn, st)?;
+        if !same_live(hub, &s, st) || hub.loadable_session(&s.id).is_err()
+            || crate::ops::update_held(hub, &s, st)
+        {
             return Err(UNDO_CHANGED.into());
         }
+        Ok(())
+    };
+    let snapshot = {
+        let st = s.lock();
+        check(&st)?;
         UndoSnapshot::capture(&st, mid)?
     };
     let window = snapshot.window;
@@ -2033,18 +2056,17 @@ async fn undo(
         })
     };
     let prefix = if reload {
-        let result = read().await.map_err(|_| UNDO_CHANGED)?;
+        let result = read().await;
         {
             let st = s.lock();
-            check_restore_authority(conn, &st)?;
-            if !same_live(hub, &s, &st)
-                || !snapshot.unchanged(&st, mid, None)
+            check(&st)?;
+            if !snapshot.unchanged(&st, mid, None)
                 || st.run.as_ref().map(|r| r.id) != snapshot.run
             {
                 return Err(UNDO_CHANGED.into());
             }
         }
-        Some(result?)
+        Some(result.map_err(|_| UNDO_CHANGED)??)
     } else {
         None
     };
@@ -2071,11 +2093,13 @@ async fn undo(
     };
     drop(ids);
     let restored = restore_prompt(hub, target, false).await;
+    check(&s.lock())?;
     let prefix = if let Some((epoch, _, range)) = prefix {
         let (start, seal) = (range.writable_start, range.seal);
         drop(range);
-        let (next_epoch, next_seq, next) = read()
-            .await
+        let result = read().await;
+        check(&s.lock())?;
+        let (next_epoch, next_seq, next) = result
             .map_err(|_| UNDO_CHANGED)?
             .map_err(|_| UNDO_CHANGED)?;
         if next_epoch != epoch
@@ -2091,9 +2115,8 @@ async fn undo(
     };
 
     let validate = |st: &SessionState, removed| -> Result<(), ApiError> {
-        check_restore_authority(conn, st)?;
-        if !same_live(hub, &s, st)
-            || !snapshot.unchanged(st, mid, removed)
+        check(st)?;
+        if !snapshot.unchanged(st, mid, removed)
             || seq < st.text_base.floor()
         {
             return Err(UNDO_CHANGED.into());
@@ -2113,6 +2136,7 @@ async fn undo(
             crate::engine::abort_for_undo_locked(hub, &s, &mut st, run).ok_or(UNDO_CHANGED)?
         };
         if !crate::engine::wait_idle(&s, crate::ops::SESSION_STOP_WAIT).await {
+            check(&s.lock())?;
             return Err("The session did not stop in time.".into());
         }
         Some(receipt)
@@ -2194,6 +2218,7 @@ async fn set_cwd(hub: &Arc<Hub>, s: &Arc<Session>, path: &str) -> Result<(), Api
     }
     let (old, busy) = {
         let st = s.lock();
+        editable(hub, s, &st)?;
         (st.info.cwd.clone(), st.run.is_some())
     };
     if busy {
@@ -2208,10 +2233,11 @@ async fn set_cwd(hub: &Arc<Hub>, s: &Arc<Session>, path: &str) -> Result<(), Api
     }
     // Instructions (AGENTS.md), skills and project config depend on the directory.
     let cfg = crate::ops::load_config(hub, &new).await?;
-    let has_prior_context = {
+    {
         let mut st = s.lock();
-        if !same_live(hub, s, &st) {
-            return Err("Session is no longer available.".into());
+        editable(hub, s, &st)?;
+        if st.info.cwd != old {
+            return Err("Session changed. Please retry.".into());
         }
         if st.run.is_some() {
             return Err(BUSY_CWD.into());
@@ -2231,16 +2257,14 @@ async fn set_cwd(hub: &Arc<Hub>, s: &Arc<Session>, path: &str) -> Result<(), Api
                     MessageSource::Reminder | MessageSource::Instructions { .. }
                 )
         });
-        has_older_history || has_non_harness
-    };
-    if has_prior_context {
-        let text = format!(
-            "{REMINDER_PREFIX} The user changed the working directory from {old} to {new}. Relative paths and commands now resolve against {new}."
-        );
-        crate::engine::append_only(hub, s, user_message(MessageSource::Reminder, text, vec![]));
-    } else {
-        // Persist cwd for already-stored or stashed sessions; fresh empty ones are skipped.
-        crate::ops::persist(hub, s);
+        if has_older_history || has_non_harness {
+            let text = format!(
+                "{REMINDER_PREFIX} The user changed the working directory from {old} to {new}. Relative paths and commands now resolve against {new}."
+            );
+            let msg = user_message(MessageSource::Reminder, text, vec![]);
+            crate::engine::append_only_locked(hub, s, &mut st, msg);
+        }
+        crate::ops::persist_locked(hub, s, &st, false);
     }
     Ok(())
 }
@@ -2540,6 +2564,9 @@ async fn reload_config(hub: &Arc<Hub>, s: &Arc<Session>) {
         }
     };
     let mut st = s.lock();
+    if st.info.cwd != cwd || editable(hub, s, &st).is_err() {
+        return;
+    }
     if *st.cfg != cfg {
         st.cfg = Arc::new(cfg);
         st.system = None;
@@ -2610,7 +2637,7 @@ async fn config_info(hub: &Arc<Hub>, cwd: &str) -> Result<ServerConfigInfo, Stri
 async fn run_shell(hub: Arc<Hub>, s: Arc<Session>, command: String) {
     let (cwd, proxy) = {
         let st = s.lock();
-        if !same_live(&hub, &s, &st) {
+        if st.closed || !crate::ops::registered(&hub, &s) {
             return;
         }
         (st.info.cwd.clone(), st.cfg.proxy.clone())
@@ -3013,7 +3040,7 @@ mod tests {
 
     #[tokio::test]
     async fn late_session_edits_are_silent() {
-        for point in ["rename", "goal", "compact", "shell"] {
+        for point in ["rename", "goal", "agent", "compact", "shell"] {
             let (hub, s) = fixture(false).await;
             let c = hub.add_conn();
             c.lock().hello = true;
@@ -3023,6 +3050,7 @@ mod tests {
                 let session_id = a.id.clone();
                 let req = match point {
                     "rename" => Request::Rename { session_id, name: "late".into() },
+                    "agent" => Request::SetAgent { session_id, agent: a.info().agent },
                     "goal" => Request::SetGoal { session_id, goal: None },
                     "compact" => Request::Compact { session_id },
                     _ => {

@@ -221,8 +221,13 @@ pub(crate) const SAVE_CONFLICT: &str =
     "保存冲突，本次更改仅在内存。请先复制未保存内容，勿关闭或更新。";
 const SESSION_GONE: &str = "Session is no longer available.";
 
-fn registered(hub: &Hub, s: &Session) -> bool {
+pub(crate) fn registered(hub: &Hub, s: &Session) -> bool {
     hub.session(&s.id).is_some_and(|now| std::ptr::eq(&*now, s))
+}
+
+/// Check only under the source session lock.
+pub(crate) fn update_held(hub: &Hub, s: &Session, st: &SessionState) -> bool {
+    st.handoff_queue.is_some() || hub.update.deferred_update_tool_for(&s.id).is_some()
 }
 
 fn watch_text_conflict(hub: &Arc<Hub>, s: &Arc<Session>) {
@@ -412,7 +417,7 @@ fn can_close(
     if st.text_base.conflicted() {
         return Err(SAVE_CONFLICT.into());
     }
-    if st.handoff_queue.is_some() || hub.update.deferred_update_tool_for(&s.id).is_some() {
+    if update_held(hub, s, st) {
         return Err("Session update is in progress. Please retry.".into());
     }
     if peer && st.info.attached > 0 {
@@ -726,12 +731,12 @@ pub(crate) async fn reload_all_with_warnings(
                 c
             }
         };
-        pending.push((s, cfg));
+        pending.push((s, cwd, cfg));
     }
-    for (s, cfg) in pending {
+    for (s, cwd, cfg) in pending {
         let (info_changed, explicit_changed) = {
             let mut st = s.lock();
-            if st.closed {
+            if st.info.cwd != cwd || crate::api::editable(hub, &s, &st).is_err() {
                 continue;
             }
             apply_reloaded_config(hub, &mut st, cfg)

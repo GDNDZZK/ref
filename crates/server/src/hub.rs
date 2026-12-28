@@ -1011,6 +1011,15 @@ impl Hub {
         self.emit(session_id, SessionEvent::Message { message });
     }
 
+    /// For producers not already holding the source lock. Keep that lock
+    /// through routing and the last enqueue, including cancellation events.
+    pub(crate) fn emit_from(&self, s: &Arc<Session>, event: SessionEvent) {
+        let st = s.lock();
+        if !st.closed && crate::ops::registered(self, s) {
+            self.emit(&s.id, event);
+        }
+    }
+
     pub fn emit(&self, sid: &str, mut event: SessionEvent) {
         // Frontends get image stubs (see `ImageData`).
         match &mut event {

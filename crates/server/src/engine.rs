@@ -119,9 +119,7 @@ pub(crate) fn submit_prompt(
 ) -> Result<bool, String> {
     let queued = {
         let mut st = s.lock();
-        if !live(hub, s, &st) {
-            return Err("Session is no longer available.".into());
-        }
+        crate::api::editable(hub, s, &st).map_err(|e| e.message)?;
         crate::goal::remember_fresh_text(&mut st, &msg);
         submit_locked(hub, s, &mut st, msg)
     };
@@ -129,9 +127,69 @@ pub(crate) fn submit_prompt(
     Ok(queued)
 }
 
+fn queue_submission(hub: &Hub, s: &Arc<Session>, st: &SessionState) -> bool {
+    st.run.is_some() || crate::ops::update_held(hub, s, st)
+}
+
+#[must_use]
+pub(crate) struct PeerAccepted {
+    pub(crate) queued: bool,
+}
+
+/// Under both session locks. The ledger is a leaf: no lookup, emission,
+/// persistence or spawning under it. Admission failures leave no entry.
+pub(crate) fn submit_peer_locked(
+    hub: &Arc<Hub>, s: &Arc<Session>, st: &mut SessionState, msg: Message,
+    record: Option<crate::hub::PeerRecord>,
+) -> Result<PeerAccepted, String> {
+    const REJECTED: &str = "Message was not accepted.";
+    crate::api::editable(hub, s, st).map_err(|_| REJECTED)?;
+    if st.handoff_queue.is_some() || st.writable_from().is_none() || msg.role != Role::User
+        || st.messages.iter().chain(&st.queue).any(|m| m.id == msg.id)
+    {
+        return Err(REJECTED.into());
+    }
+    let queued = queue_submission(hub, s, st);
+    let accept = |st: &mut SessionState, msg| {
+        if queued { st.queue.push_back(msg); } else { st.push_message(msg); }
+    };
+    match (&msg.source, record) {
+        (MessageSource::Peer { from_id, msg_id, .. }, Some(mut rec))
+            if *msg_id == msg.id && *from_id == rec.from_id && rec.to_id == s.id
+                && rec.to_name == st.info.name =>
+        {
+            let mut ledger = lock(&hub.peer_msgs);
+            let std::collections::hash_map::Entry::Vacant(entry) = ledger.entry(msg.id.clone()) else {
+                return Err(REJECTED.into());
+            };
+            rec.time = now_ms();
+            accept(st, msg);
+            entry.insert(rec);
+        }
+        (MessageSource::Spawn { .. }, None) => accept(st, msg),
+        _ => return Err(REJECTED.into()),
+    }
+    Ok(PeerAccepted { queued })
+}
+
+/// The sender lock is gone but the target lock has never been released.
+pub(crate) fn announce_peer_locked(
+    hub: &Arc<Hub>, s: &Arc<Session>, st: &mut SessionState, accepted: PeerAccepted,
+) {
+    let tail = if accepted.queued { st.queue.back() } else { st.messages.last() };
+    let msg = tail.expect("accepted message").clone();
+    maybe_title(hub, s, st, &msg);
+    if accepted.queued {
+        emit_queue(hub, s, st);
+    } else {
+        hub.emit_message(&s.id, &msg);
+        start_run_locked(hub, s, st);
+    }
+}
+
 fn submit_locked(hub: &Arc<Hub>, s: &Arc<Session>, st: &mut SessionState, msg: Message) -> bool {
     maybe_title(hub, s, st, &msg);
-    if st.run.is_some() {
+    if queue_submission(hub, s, st) {
         st.queue.push_back(msg);
         emit_queue(hub, s, st);
         true
@@ -175,7 +233,7 @@ pub(crate) fn remove_queued(
 ) -> Option<Message> {
     let removed = {
         let mut st = s.lock();
-        if !live(hub, s, &st) || st.text_base.conflicted() || !crate::api::can_restore(conn) {
+        if crate::api::editable(hub, s, &st).is_err() || !crate::api::can_restore(conn) {
             return None;
         }
         let mut hits = st
@@ -202,24 +260,31 @@ pub(crate) fn remove_queued(
 
 /// Append a message without starting a run (shell output on an idle session).
 pub(crate) fn append_only(hub: &Arc<Hub>, s: &Arc<Session>, msg: Message) {
-    {
-        let mut st = s.lock();
-        if st.run.is_some() {
-            st.queue.push_back(msg);
-            emit_queue(hub, s, &st);
-        } else {
-            hub.emit_message(&s.id, &msg);
-            st.push_message(msg);
-            hub.emit_info(&st);
-        }
+    let mut st = s.lock();
+    if st.closed || !crate::ops::registered(hub, s) {
+        return;
     }
-    crate::ops::persist(hub, s);
+    append_only_locked(hub, s, &mut st, msg);
+    crate::ops::persist_locked(hub, s, &st, false);
+}
+
+pub(crate) fn append_only_locked(
+    hub: &Arc<Hub>, s: &Arc<Session>, st: &mut SessionState, msg: Message,
+) {
+    if queue_submission(hub, s, st) {
+        st.queue.push_back(msg);
+        emit_queue(hub, s, st);
+    } else {
+        hub.emit_message(&s.id, &msg);
+        st.push_message(msg);
+        hub.emit_info(st);
+    }
 }
 
 fn start_run_locked(hub: &Arc<Hub>, s: &Arc<Session>, st: &mut SessionState) {
     // No run starts during shutdown: queued messages stay queued, and the shutdown persist writes
     // them to the transcript.
-    if st.run.is_some() || st.closed || hub.shutdown.is_cancelled() {
+    if !live(hub, s, st) || queue_submission(hub, s, st) {
         return;
     }
     let cancel = CancellationToken::new();
@@ -276,7 +341,8 @@ where
     Fut: std::future::Future<Output = ()> + Send + 'static,
 {
     let mut st = s.lock();
-    if st.run.is_some() {
+    crate::api::editable(hub, s, &st).map_err(|e| e.message)?;
+    if queue_submission(hub, s, &st) {
         return Err("Session is busy.".into());
     }
     let cancel = CancellationToken::new();
@@ -346,7 +412,9 @@ pub(crate) fn abort_for_undo_locked(
     st: &mut SessionState,
     run_id: u64,
 ) -> Option<Arc<OnceLock<String>>> {
-    if !live(hub, s, st) || st.text_base.conflicted() || !st.queue.is_empty() {
+    if crate::api::editable(hub, s, st).is_err() || crate::ops::update_held(hub, s, st)
+        || !st.queue.is_empty()
+    {
         return None;
     }
     let run = st.run.as_mut()?;
@@ -586,8 +654,8 @@ async fn run_loop(
             if cancel.is_cancelled() {
                 return Outcome::Aborted;
             }
-            hub.emit(
-                &s.id,
+            hub.emit_from(
+                s,
                 SessionEvent::Error {
                     text: format!("Automatic compaction failed: {e}"),
                 },
@@ -677,7 +745,7 @@ fn apply_pending_compact(hub: &Arc<Hub>, s: &Arc<Session>, prep: &Prep) {
     if let Some(summary) = summary {
         match crate::compaction::insert_summary(hub, s, prep, &summary, None) {
             Ok(()) => crate::ops::persist(hub, s),
-            Err(text) => hub.emit(&s.id, SessionEvent::Error { text }),
+            Err(text) => hub.emit_from(s, SessionEvent::Error { text }),
         }
     }
 }
@@ -1653,10 +1721,13 @@ struct Call {
 /// Update a tool part in place and broadcast it.
 fn update_tool(hub: &Hub, s: &Session, msg_id: &str, index: usize, f: impl FnOnce(&mut Part)) {
     let mut st = s.lock();
-    let Some(mi) = st.find_message(msg_id) else {
+    if st.closed || !crate::ops::registered(hub, s) {
+        return;
+    }
+    let Some(mi) = writable_assistant(&st, msg_id) else {
         return;
     };
-    let Some(part) = st.messages[mi].parts.get_mut(index) else {
+    let Some(part @ Part::Tool { .. }) = st.messages[mi].parts.get_mut(index) else {
         return;
     };
     f(part);
@@ -1970,19 +2041,15 @@ impl CallCtx<'_> {
             hub.set_status(&mut st, SessionStatus::Running);
         }
         self.set_state(ToolState::Running, None);
-        let on_output = live_output_sink(
-            hub,
-            s,
-            self.msg_id,
-            call.index,
-            matches!(entry.kind, Kind::Builtin | Kind::Harness),
-        );
         let tool_cancel = self.cancel.child_token();
         let call_ref = ToolCallRef {
             message_id: self.msg_id.to_string(),
             call_id: call.call_id.clone(),
             part_index: call.index,
         };
+        let on_output = live_output_sink(
+            hub, s, &call_ref, matches!(entry.kind, Kind::Builtin | Kind::Harness),
+        );
         let mut handle = tokio::spawn(toolset::dispatch(
             hub.clone(),
             s.clone(),
@@ -2082,8 +2149,7 @@ async fn run_one(
 fn live_output_sink(
     hub: &Arc<Hub>,
     s: &Arc<Session>,
-    msg_id: &str,
-    index: usize,
+    call_ref: &ToolCallRef,
     enabled: bool,
 ) -> toolset::OutputSink {
     if !enabled {
@@ -2094,7 +2160,9 @@ fn live_output_sink(
         // As if the last update was a full interval ago: the first chunk goes out at once.
         Instant::now() - LIVE_OUTPUT_INTERVAL,
     )));
-    let (hub, s, msg_id) = (Arc::downgrade(hub), Arc::downgrade(s), msg_id.to_string());
+    let run_id = s.lock().run.as_ref()?.id;
+    let call_ref = call_ref.clone();
+    let (hub, s) = (Arc::downgrade(hub), Arc::downgrade(s));
     Some(Arc::new(move |chunk: &str| {
         let tail = {
             let mut b = lock(&buf);
@@ -2112,15 +2180,28 @@ fn live_output_sink(
         let (Some(hub), Some(s)) = (hub.upgrade(), s.upgrade()) else {
             return;
         };
-        update_tool(&hub, &s, &msg_id, index, |p| {
-            if let Part::Tool { meta, .. } = p {
-                let mut m = match meta.take() {
-                    Some(Value::Object(m)) => m,
-                    _ => serde_json::Map::new(),
-                };
-                m.insert(LIVE_OUTPUT_KEY.into(), json!(tail));
-                *meta = Some(Value::Object(m));
-            }
+        let mut st = s.lock();
+        if st.closed || !crate::ops::registered(&hub, &s)
+            || st.run.as_ref().map(|run| run.id) != Some(run_id)
+        {
+            return;
+        }
+        let Some(mi) = writable_assistant(&st, &call_ref.message_id) else { return };
+        let Some(part) = st.messages[mi].parts.get_mut(call_ref.part_index) else { return };
+        let Part::Tool { call_id, state: ToolState::Running, meta, .. } = part else { return };
+        if *call_id != call_ref.call_id {
+            return;
+        }
+        let mut m = match meta.take() {
+            Some(Value::Object(m)) => m,
+            _ => serde_json::Map::new(),
+        };
+        m.insert(LIVE_OUTPUT_KEY.into(), json!(tail));
+        *meta = Some(Value::Object(m));
+        hub.emit(&s.id, SessionEvent::Part {
+            message_id: call_ref.message_id.clone(),
+            index: call_ref.part_index,
+            part: part.clone(),
         });
     }))
 }
@@ -2222,6 +2303,10 @@ mod tests {
         assert_eq!(b.lock().queue.len(), 1);
         b.lock().queue.clear();
         assert!(wait_idle(&b, crate::ops::SESSION_STOP_WAIT).await);
+        b.lock().handoff_queue = Some(Arc::from([]));
+        append(&b);
+        assert_eq!(b.lock().queue.len(), 1);
+        assert!(super::start_custom_run(&hub, &b, |_, _, _| async {}).is_err());
     }
 
     #[tokio::test]
@@ -2247,6 +2332,29 @@ mod tests {
             assert!(result.is_err() && s.lock().last_run_id.is_none());
             assert!(!c.out.drain().iter().any(|f| matches!(f, ref_proto::ServerFrame::Event { .. })));
         }
+    }
+
+    #[tokio::test]
+    async fn late_output_cannot_reopen_a_finished_call() {
+        let (hub, s) = crate::ops::tests::fixture(false).await;
+        let c = hub.add_conn();
+        c.lock().hello = true;
+        c.lock().watch_all = true;
+        let part = super::tool_part("call".into(), "tool".into(), String::new(), json!({}), String::new(), None, 1);
+        let msg = new_message(Role::Assistant, MessageSource::Human, vec![part]);
+        let call = super::ToolCallRef { message_id: msg.id.clone(), call_id: "call".into(), part_index: 0 };
+        s.lock().messages.push(msg);
+        assert!(super::start_custom_run(&hub, &s, |_, _, _| async {}).is_ok());
+        super::set_state(&hub, &s, &call.message_id, 0, ToolState::Running, None);
+        let sink = || super::live_output_sink(&hub, &s, &call, true).expect("output");
+        sink()("before");
+        let late = sink();
+        super::finish_tool(&hub, &s, &call.message_id, 0, ToolState::Done, ref_tools::ToolOutput::ok("done"));
+        c.out.drain();
+        late("after");
+        assert!(c.out.drain().is_empty());
+        assert!(matches!(&s.lock().messages[1].parts[0], Part::Tool { state: ToolState::Done, meta: None, .. }));
+        assert!(wait_idle(&s, crate::ops::SESSION_STOP_WAIT).await);
     }
 
     #[test]

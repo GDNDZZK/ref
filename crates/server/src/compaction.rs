@@ -183,8 +183,8 @@ pub(crate) async fn compact(
         (prev, upto)
     };
     let res = summarize(hub, s, prep, upto, cancel, inherited).await;
-    hub.emit(
-        &s.id,
+    hub.emit_from(
+        s,
         SessionEvent::CompactionStream {
             reset: false,
             text_delta: String::new(),
@@ -306,8 +306,8 @@ async fn summarize(
             let mut st = s.lock();
             hub.set_status(&mut st, SessionStatus::Compacting);
         }
-        hub.emit(
-            &s.id,
+        hub.emit_from(
+            s,
             SessionEvent::CompactionStream {
                 reset: true,
                 text_delta: String::new(),
@@ -331,8 +331,8 @@ async fn summarize(
                 }
                 match block_kinds.get(index).and_then(|k| k.as_ref()) {
                     Some(BlockKind::Reasoning) => {
-                        hub.emit(
-                            &s.id,
+                        hub.emit_from(
+                            s,
                             SessionEvent::CompactionStream {
                                 reset: false,
                                 text_delta: String::new(),
@@ -344,8 +344,8 @@ async fn summarize(
                         );
                     }
                     Some(BlockKind::Text) | None => {
-                        hub.emit(
-                            &s.id,
+                        hub.emit_from(
+                            s,
                             SessionEvent::CompactionStream {
                                 reset: false,
                                 text_delta: text,
@@ -459,8 +459,8 @@ pub async fn manual(hub: Arc<Hub>, s: Arc<Session>, cancel: CancellationToken) {
     let prep = match crate::engine::prepare(&hub, &s, &cancel).await {
         Ok(p) => p,
         Err(e) => {
-            hub.emit(
-                &s.id,
+            hub.emit_from(
+                &s,
                 SessionEvent::Error {
                     text: format!("Compaction failed: {e}"),
                 },
@@ -469,8 +469,8 @@ pub async fn manual(hub: Arc<Hub>, s: Arc<Session>, cancel: CancellationToken) {
         }
     };
     if let Err(e) = compact(&hub, &s, &prep, &cancel, ErrorScope::Plain).await {
-        hub.emit(
-            &s.id,
+        hub.emit_from(
+            &s,
             SessionEvent::Error {
                 text: format!("Compaction failed: {e}"),
             },

@@ -495,6 +495,9 @@ fn todo_tool(hub: &Arc<Hub>, s: &Arc<Session>, input: &Value) -> ToolOutput {
     let text = format_todos(&todos);
     {
         let mut st = s.lock();
+        if st.closed || !crate::ops::registered(hub, s) {
+            return ToolOutput::err("Session is no longer available.");
+        }
         st.info.todos = todos;
         hub.emit_info(&st);
     }
@@ -601,6 +604,11 @@ fn run_goal_tool(hub: &Arc<Hub>, s: &Arc<Session>, input: &Value) -> Result<Stri
     }
     let (saved, note) = {
         let mut st = s.lock();
+        if st.closed || !crate::ops::registered(hub, s) || st.info.cwd != cwd
+            || st.info.goal != current || st.info.agent != agent || !Arc::ptr_eq(&st.cfg, &cfg)
+        {
+            return Err("Session changed. Please retry.".into());
+        }
         st.info.goal = next;
         if st.info.goal.is_some() {
             st.force_persist = true;
