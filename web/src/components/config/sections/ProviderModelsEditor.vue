@@ -97,12 +97,16 @@ const subEditorScope = useConfigSubEditorScope(() => ({
   invalid: hasSubEditorError.value,
 }))
 
+function variantObject(modelKey: string, variantName: string): JsonObject | undefined {
+  return getObjectAt(modelObject(modelKey), ['variants', variantName])
+}
+
 function variantObjByDraftKey(draftKey: string): JsonObject | undefined {
   const start = draftKey.indexOf(':') + 1
   const end = start + Number(draftKey.slice(0, start - 1))
   const modelKey = draftKey.slice(start, end)
   const variantName = draftKey.slice(end)
-  return getObjectAt(modelObject(modelKey), ['variants', variantName])
+  return variantObject(modelKey, variantName)
 }
 
 watch(
@@ -174,15 +178,13 @@ function variantDraftKey(modelKey: string, variantName: string): string {
 
 function readVariantText(modelKey: string, variantName: string): string {
   const key = variantDraftKey(modelKey, variantName)
-  const obj = getObjectAt(modelObject(modelKey), ['variants', variantName]) ?? {}
-  return variantDrafts.read(key, obj, '{}')
+  return variantDrafts.read(key, variantObject(modelKey, variantName), '{}')
 }
 
 function updateVariantText(modelKey: string, variantName: string, text: string): void {
   const key = variantDraftKey(modelKey, variantName)
-  const currentVariant = getObjectAt(modelObject(modelKey), ['variants', variantName]) ?? {}
-  variantDrafts.update(key, text, currentVariant, (parsed) => {
-    patchModel(modelKey, ['variants', variantName], parsed ?? {})
+  variantDrafts.update(key, text, variantObject(modelKey, variantName), (parsed) => {
+    if (parsed) patchModel(modelKey, ['variants', variantName], parsed)
   })
 }
 
