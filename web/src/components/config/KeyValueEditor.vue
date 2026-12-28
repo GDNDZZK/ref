@@ -2,9 +2,10 @@
 // Editable key-value map (`headers`, `environment`, etc.). Keeps stable per-row ids so typing into
 // key inputs never remounts or drops focus, and delegates values to SecretField for `{env:VAR}`
 // badges and automatic masking on secret maps / Authorization headers.
-import { ref, watch } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { setOwn } from '../../config/jsonPatch.ts'
+import { useConfigSubEditorScope } from '../../config/subEditorState.ts'
 import AnimatedIcon from '../AnimatedIcon.vue'
 import DialogButton from '../DialogButton.vue'
 import SecretField from './SecretField.vue'
@@ -13,6 +14,7 @@ interface KvRow {
   id: number
   key: string
   value: string
+  originalKey?: string
 }
 
 const SENSITIVE_HEADER_KEY = /^(authorization|proxy-authorization|x-api-key|api-key)$/i
@@ -44,14 +46,18 @@ function buildRows(source: Record<string, string>): KvRow[] {
     id: nextRowId++,
     key,
     value,
+    originalKey: key,
   }))
 }
 
-function serializeRows(list: readonly KvRow[]): Record<string, string> {
+function serializeRows(list: readonly KvRow[]): Record<string, string> | undefined {
   const out: Record<string, string> = {}
   for (const row of list) {
-    const trimmedKey = row.key.trim()
-    if (trimmedKey !== '') setOwn(out, trimmedKey, row.value)
+    // Preserve literal keys loaded from disk. Only a new, untouched placeholder can be skipped.
+    if (row.key === '' && row.value === '' && row.originalKey === undefined) continue
+    const key = row.key === row.originalKey ? row.key : row.key.trim()
+    if ((key === '' && row.originalKey !== '') || Object.hasOwn(out, key)) return undefined
+    setOwn(out, key, row.value)
   }
   return out
 }
@@ -64,11 +70,24 @@ function sameStringMap(a: Record<string, string>, b: Record<string, string>): bo
 }
 
 const rows = ref<KvRow[]>(buildRows(entries.value))
+const serialized = computed(() => serializeRows(rows.value))
+const invalid = computed(() => serialized.value === undefined)
+const { resetVersion } = useConfigSubEditorScope(() => ({
+  dirty: invalid.value,
+  committable: false,
+  invalid: invalid.value,
+}))
+
+if (resetVersion) {
+  watch(resetVersion, () => {
+    rows.value = buildRows(entries.value)
+  })
+}
 
 watch(
   entries,
   (next) => {
-    if (!sameStringMap(serializeRows(rows.value), next)) {
+    if (serialized.value && !sameStringMap(serialized.value, next)) {
       rows.value = buildRows(next)
     }
   },
@@ -76,15 +95,16 @@ watch(
 )
 
 function emitCurrent(): void {
-  const serialized = serializeRows(rows.value)
-  if (!sameStringMap(serialized, entries.value)) {
-    entries.value = serialized
+  const next = serialized.value
+  if (next && !sameStringMap(next, entries.value)) {
+    entries.value = next
   }
 }
 
 function updateKey(index: number, key: string): void {
   const row = rows.value[index]
   if (!row) return
+  if (row.originalKey === undefined && row.key.trim()) row.originalKey = row.key.trim()
   row.key = key
   emitCurrent()
 }
@@ -147,6 +167,7 @@ function shouldMaskRow(key: string, secretValues: boolean): boolean {
       </button>
     </div>
 
+    <p v-if="invalid" role="alert">{{ t('config.editor.invalidForm') }}</p>
     <div class="footer">
       <DialogButton small :label="t('config.kv.add')" :disabled="disabled" @click="addRow" />
     </div>

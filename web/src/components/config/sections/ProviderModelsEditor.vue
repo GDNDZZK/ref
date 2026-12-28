@@ -33,7 +33,7 @@ const emit = defineEmits<{ 'update:doc': [next: JsonObject] }>()
 const { t } = useI18n()
 
 const newModelKey = ref('')
-const openModels = reactive(new Set<string>())
+const openModels = reactive(new Map<string, boolean>())
 const newVariantNames = reactive<Record<string, string>>(Object.create(null))
 let lastEmittedDoc: JsonObject | undefined
 
@@ -98,10 +98,10 @@ const subEditorScope = useConfigSubEditorScope(() => ({
 }))
 
 function variantObjByDraftKey(draftKey: string): JsonObject | undefined {
-  const sep = draftKey.indexOf('::')
-  if (sep < 0) return undefined
-  const modelKey = draftKey.slice(0, sep)
-  const variantName = draftKey.slice(sep + 2)
+  const start = draftKey.indexOf(':') + 1
+  const end = start + Number(draftKey.slice(0, start - 1))
+  const modelKey = draftKey.slice(start, end)
+  const variantName = draftKey.slice(end)
   return getObjectAt(modelObject(modelKey), ['variants', variantName])
 }
 
@@ -125,7 +125,7 @@ if (subEditorScope.resetVersion) {
 function addModelByName(rawKey: string): void {
   const trimmed = rawKey.trim()
   if (trimmed === '' || Object.hasOwn(modelsObj.value, trimmed)) return
-  openModels.add(trimmed)
+  openModels.set(trimmed, true)
   commitModel(trimmed, {})
   newModelKey.value = ''
 }
@@ -133,14 +133,13 @@ function addModelByName(rawKey: string): void {
 function removeModel(modelKey: string): void {
   openModels.delete(modelKey)
   optionsDrafts.remove(modelKey)
-  variantDrafts.removeByPrefix(`${modelKey}::`)
+  variantDrafts.removeByPrefix(variantDraftKey(modelKey, ''))
   delete newVariantNames[modelKey]
   emitDoc(setAt(props.doc, ['provider', props.providerId, 'models', modelKey], undefined))
 }
 
 function toggleModel(modelKey: string): void {
-  if (openModels.has(modelKey)) openModels.delete(modelKey)
-  else openModels.add(modelKey)
+  openModels.set(modelKey, !openModels.get(modelKey))
 }
 
 function readModelOptionsText(modelKey: string): string {
@@ -169,7 +168,8 @@ function variantsOf(modelKey: string): string[] {
 }
 
 function variantDraftKey(modelKey: string, variantName: string): string {
-  return `${modelKey}::${variantName}`
+  // Both ids may themselves contain the separator.
+  return `${modelKey.length}:${modelKey}${variantName}`
 }
 
 function readVariantText(modelKey: string, variantName: string): string {
@@ -265,7 +265,7 @@ function resetModelReasoning(modelKey: string): void {
     <div v-for="modelKey in modelKeys" :key="modelKey" class="model-card">
       <div class="model-card-head">
         <button type="button" class="expand-btn" @click="toggleModel(modelKey)">
-          <Chevron :open="openModels.has(modelKey)" :size="12" />
+          <Chevron :open="!!openModels.get(modelKey)" :size="12" />
           <span class="model-key">{{ modelKey }}</span>
           <span v-if="getStringAt(modelObject(modelKey), ['name'])" class="model-sub">
             {{ getStringAt(modelObject(modelKey), ['name']) }}
@@ -282,7 +282,7 @@ function resetModelReasoning(modelKey: string): void {
         </button>
       </div>
 
-      <div v-if="openModels.has(modelKey)" class="model-card-body">
+      <div v-if="openModels.has(modelKey)" v-show="openModels.get(modelKey)" class="model-card-body">
         <FormRow
           :subscription-paths="modelPaths(modelKey, ['name'])"
           :label="t('config.editor.providers.displayName')"

@@ -3,7 +3,8 @@ import { resolve } from 'node:path'
 import { flushPromises, mount } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { defineComponent, h } from 'vue'
+import { defineComponent, h, nextTick, shallowRef, type VNode } from 'vue'
+import { provideConfigSubEditorHost, type ConfigSubEditorHost } from '../../../config/subEditorState.ts'
 import { provideEditHost, resetTarget } from '../../../config/subscriptionEdits.ts'
 import { LOCALES, createAppI18n } from '../../../i18n/index.ts'
 import { BUILTIN_AGENTS, type JsonObject } from '../../../config/jsonPatch.ts'
@@ -12,12 +13,23 @@ import {
   extractExtraProviderOptions,
   mergeExtraProviderOptions,
 } from '../../../config/sectionHelpers.ts'
-import type { ConfigChange, ConfigFilesInfo, ModelInfo } from '../../../proto/generated'
+import {
+  PROTOCOL_VERSION,
+  type ConfigChange,
+  type ConfigFilesInfo,
+  type ModelInfo,
+} from '../../../proto/generated'
 import { useConnectionStore } from '../../../stores/connection.ts'
 import { useDialogsStore } from '../../../stores/dialogs.ts'
 import { useWorkspaceStore } from '../../../stores/workspace.ts'
 import ConfigDialog from '../../dialogs/ConfigDialog.vue'
-import { PermissionRulesEditor, StringListEditor } from '../index.ts'
+import {
+  KeyValueEditor,
+  NumberField,
+  PermissionRulesEditor,
+  StringListEditor,
+  ToolDelaysEditor,
+} from '../index.ts'
 import AgentsSection from '../sections/AgentsSection.vue'
 import CommandsSection from '../sections/CommandsSection.vue'
 import GeneralSection from '../sections/GeneralSection.vue'
@@ -360,6 +372,67 @@ describe('StringListEditor stable row identity when clearing items', () => {
 })
 
 describe('subscription form reset host', () => {
+  it.each([true, false])('clears retry.max_delay (subscribed=%s)', async (subscribed) => {
+    const update = vi.fn()
+    const wrapper = mount(
+      defineComponent({
+        setup() {
+          provideEditHost({ subscribed: () => subscribed, target: () => undefined, request: vi.fn() })
+          return () => h(GeneralSection, { doc: { retry: { max_delay: 2 } }, 'onUpdate:doc': update })
+        },
+      }),
+      { global: i18nGlobal() },
+    )
+    await wrapper.get('input[placeholder="600"]').setValue('')
+    expect(update).toHaveBeenCalledTimes(1)
+    expect(update).toHaveBeenCalledWith(subscribed ? { retry: {} } : {})
+    wrapper.unmount()
+  })
+
+  it('retains subscribed alias spellings across clear and retype and blocks ambiguous controls', async () => {
+    const doc = shallowRef<JsonObject>({
+      provider: {
+        p: { options: { api_key: 'old', base_url: 'https://example.test' } },
+        q: { options: { apiKey: 'first', api_key: 'last', baseURL: 'a', baseUrl: 'b' } },
+        r: {},
+      },
+    })
+    const update = vi.fn((next: JsonObject) => {
+      doc.value = next
+    })
+    const wrapper = mount(
+      defineComponent({
+        setup() {
+          provideEditHost({ subscribed: () => true, target: () => undefined, request: vi.fn() })
+          return () => h(ProvidersSection, { doc: doc.value, 'onUpdate:doc': update })
+        },
+      }),
+      { global: i18nGlobal() },
+    )
+    const cards = wrapper.findAll('.card')
+    for (const card of cards) await card.get('.expand-btn').trigger('click')
+    const key = 'input[aria-label="API key"]'
+    const url = 'input[aria-label="Base URL"]'
+    await cards[0]!.get(key).setValue('')
+    await cards[0]!.get(key).setValue('next')
+    await cards[0]!.get(url).setValue('https://new.test')
+    expect((doc.value.provider as JsonObject).p).toEqual({
+      options: { api_key: 'next', base_url: 'https://new.test' },
+    })
+    for (const selector of [key, url]) {
+      const input = cards[1]!.get(selector)
+      expect(input.attributes('disabled')).toBeDefined()
+      expect((input.element as HTMLInputElement).value).toBe('')
+    }
+    expect(update).toHaveBeenCalledTimes(3)
+    await cards[2]!.get(key).setValue('next')
+    await cards[2]!.get(url).setValue('https://new.test')
+    expect((doc.value.provider as JsonObject).r).toEqual({
+      options: { apiKey: 'next', baseURL: 'https://new.test' },
+    })
+    wrapper.unmount()
+  })
+
   it('uses literal segments and routes provider aliases separately from extra options', async () => {
     const id = 'a.b/c'
     const changes: ConfigChange[] = ['api_key', 'apiKey', 'baseUrl', 'extra'].map((key) => ({
@@ -418,6 +491,123 @@ describe('subscription form reset host', () => {
   })
 })
 
+describe('Visual sub-editor validation', () => {
+  function mountFields(render: () => VNode) {
+    let host!: ConfigSubEditorHost
+    const wrapper = mount(
+      defineComponent({
+        setup() {
+          host = provideConfigSubEditorHost()
+          return render
+        },
+      }),
+      { global: i18nGlobal() },
+    )
+    return { host, wrapper }
+  }
+
+  it('blocks sibling flushes until duplicate or incomplete rows are fixed', async () => {
+    const entries = shallowRef({ A: '1', B: '2' })
+    const update = vi.fn()
+    const add = vi.fn()
+    const { wrapper, host } = mountFields(() =>
+      h('div', [
+        h(KeyValueEditor, { modelValue: entries.value, 'onUpdate:modelValue': update }),
+        h(StringListEditor, { modelValue: ['first'], 'onUpdate:modelValue': add }),
+      ]),
+    )
+    await wrapper.get('.add-row input').setValue('second')
+    expect(host.hasCommittableDraft.value).toBe(true)
+    await wrapper.findAll('.key-input')[1]!.setValue('A')
+    expect(update).not.toHaveBeenCalled()
+    expect(host.hasUncommittedDraft.value).toBe(true)
+    expect(host.hasValidationError.value).toBe(true)
+    expect(host.hasCommittableDraft.value).toBe(false)
+    host.flushPendingDrafts()
+    expect(add).not.toHaveBeenCalled()
+    entries.value = { ...entries.value }
+    await nextTick()
+    const input = wrapper.findAll('.key-input')[1]!
+    expect((input.element as HTMLInputElement).value).toBe('A')
+    await input.setValue('')
+    expect(update).not.toHaveBeenCalled()
+    await input.setValue('C')
+    expect(update).toHaveBeenCalledExactlyOnceWith({ A: '1', C: '2' })
+    host.flushPendingDrafts()
+    expect(add).toHaveBeenCalledExactlyOnceWith(['first', 'second'])
+    await wrapper.get('.kv-editor .footer button').trigger('click')
+    await wrapper.findAll('.kv-row .secret-field input')[2]!.setValue('pending')
+    expect(host.hasValidationError.value).toBe(true)
+    expect(update).toHaveBeenCalledTimes(1)
+    host.notifyExternalReset()
+    await nextTick()
+    expect(wrapper.findAll('.kv-row')).toHaveLength(2)
+    expect(host.hasUncommittedDraft.value).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('keeps lossy numeric text on blur and distinguishes badInput from a clear', async () => {
+    const update = vi.fn()
+    const { wrapper, host } = mountFields(() =>
+      h(NumberField, { modelValue: 9, 'onUpdate:modelValue': update }),
+    )
+    const input = wrapper.get('input')
+    const element = input.element as HTMLInputElement
+    for (const raw of ['0.10000000000000001', '9007199254740993']) {
+      await input.setValue(raw)
+      await input.trigger('blur')
+      expect(element.value).toBe(raw)
+      expect(host.hasValidationError.value).toBe(true)
+    }
+    element.value = ''
+    const bad = vi.spyOn(element, 'validity', 'get').mockReturnValue({ badInput: true } as ValidityState)
+    await input.trigger('input')
+    await input.trigger('blur')
+    expect(update).not.toHaveBeenCalled()
+    expect(host.hasUncommittedDraft.value).toBe(true)
+    bad.mockRestore()
+    await input.setValue('0.1234567')
+    expect(update).toHaveBeenCalledExactlyOnceWith(0.1234567)
+    expect(host.hasValidationError.value).toBe(false)
+    await input.setValue('')
+    expect(update).toHaveBeenLastCalledWith(undefined)
+    wrapper.unmount()
+  })
+
+  it('rejects duplicate and numeric keys that would reorder rules, including delay moves', async () => {
+    const permission = vi.fn()
+    const delay = vi.fn()
+    const { wrapper, host } = mountFields(() =>
+      h('div', [
+        h(PermissionRulesEditor, {
+          modelValue: { bash: { foo: 'DENY', bar: 'ask' } },
+          'onUpdate:modelValue': permission,
+        }),
+        h(ToolDelaysEditor, { modelValue: { '1': 1, '*': 3 }, 'onUpdate:modelValue': delay }),
+      ]),
+    )
+    const pattern = wrapper.findAll('.rule-row .pattern-input')[1]!
+    for (const key of ['foo', '1', '']) {
+      await pattern.setValue(key)
+      expect(host.hasValidationError.value).toBe(true)
+      expect(permission).not.toHaveBeenCalled()
+    }
+    await pattern.setValue('next')
+    expect(permission).toHaveBeenCalledExactlyOnceWith({ bash: { foo: 'deny', next: 'ask' } })
+    const first = wrapper.findAll('.delay-row')[0]!
+    await first.findAll('button')[1]!.trigger('click')
+    expect(host.hasValidationError.value).toBe(true)
+    await first.get('.number-field').setValue('2')
+    await first.get('.pattern-input').setValue('*')
+    expect(delay).not.toHaveBeenCalled()
+    await first.get('.pattern-input').setValue('bash')
+    expect(host.hasValidationError.value).toBe(false)
+    expect(delay).toHaveBeenCalledExactlyOnceWith({ '*': 3, bash: 2 })
+    expect(Object.keys(delay.mock.calls[0]![0])).toEqual(['*', 'bash'])
+    wrapper.unmount()
+  })
+})
+
 describe('Visual options JSON editors, inline renames, and ConfigDialog validation / Discard', () => {
   let pinia = createPinia()
 
@@ -434,14 +624,31 @@ describe('Visual options JSON editors, inline renames, and ConfigDialog validati
 
   async function mountConfigDialog(
     parsed: JsonObject,
-    section?: 'providers' | 'agents' | 'mcp' | 'commands',
+    section?: 'providers' | 'agents' | 'mcp' | 'commands' | 'permissions',
+    pin?: string[],
   ) {
     const connection = useConnectionStore()
+    connection.state = 'open'
+    connection.hello = { cwd: '/work', protocol: PROTOCOL_VERSION, server_version: '0.2.8' }
     const dialogs = useDialogsStore()
     const workspace = useWorkspaceStore()
     workspace.cwd = '/work'
 
     const initial = makeConfigInfo(parsed)
+    if (pin) {
+      initial.files[0]!.subscription = {
+        url: 'https://example.test/config',
+        auto_update: true,
+        interval_minutes: 60,
+        update_on_startup: true,
+      }
+      initial.subscription_edits = {
+        revision: 'r1',
+        status: 'ready',
+        changes: [{ id: 'pin', path: pin, kind: 'set', blocked: false }],
+      }
+    }
+    const previewConfigReset = vi.spyOn(connection, 'previewConfigReset').mockRejectedValue(new Error())
     const getConfigFiles = vi.spyOn(connection, 'getConfigFiles').mockImplementation(async (file) => {
       if (!file || file === initial.selected_file) return initial
       return { ...initial, selected_file: file }
@@ -460,8 +667,146 @@ describe('Visual options JSON editors, inline renames, and ConfigDialog validati
       global: { plugins: [pinia, createAppI18n(['en'])] },
     })
     await flushPromises()
-    return { wrapper, dialogs, getConfigFiles, saveConfigFile, selectConfigFile }
+    return { wrapper, dialogs, getConfigFiles, saveConfigFile, selectConfigFile, previewConfigReset }
   }
+
+  it('does not carry a revealed secret or unfinished header to another file', async () => {
+    const profile = (apiKey: string) => ({ provider: { p: { options: { apiKey } } } })
+    const { wrapper, getConfigFiles, saveConfigFile } = await mountConfigDialog(profile('first'), 'providers')
+    const other = 'ref.json.1.bak'
+    getConfigFiles.mockResolvedValueOnce({ ...makeConfigInfo(profile('second')), selected_file: other })
+    await wrapper.get('.card .expand-btn').trigger('click')
+    await wrapper.get('.secret-field .toggle').trigger('click')
+    const key = 'input[aria-label="API key"]'
+    expect(wrapper.get(key).attributes('type')).toBe('text')
+    await wrapper.get('.kv-editor .footer button').trigger('click')
+    await wrapper.get('.kv-row .secret-field input').setValue('pending')
+    await wrapper.get('select.profile-select').setValue(other)
+    await flushPromises()
+    expect(getConfigFiles).toHaveBeenCalledTimes(1)
+    await wrapper
+      .findAll('.prompt-bar button')
+      .find((b) => b.text() === 'Discard')!
+      .trigger('click')
+    await flushPromises()
+    expect(getConfigFiles).toHaveBeenLastCalledWith(other, '/work')
+    expect(saveConfigFile).not.toHaveBeenCalled()
+    await wrapper.get('.card .expand-btn').trigger('click')
+    expect(wrapper.get(key).attributes('type')).toBe('password')
+    expect((wrapper.get(key).element as HTMLInputElement).value).toBe('second')
+    expect(wrapper.find('.kv-row').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('keeps invalid model and variant drafts mounted and blocks rename, save and preview', async () => {
+    const { wrapper, previewConfigReset, saveConfigFile } = await mountConfigDialog(
+      { provider: { p: { name: 'P', models: { 'm::1': { variants: { v: {} } } } } } },
+      'providers',
+      ['provider', 'p', 'name'],
+    )
+    const toggle = wrapper.get('.card .expand-btn')
+    await toggle.trigger('click')
+    await wrapper.get('.model-card .expand-btn').trigger('click')
+    const model = 'textarea[aria-label="Model options (JSON object)"]'
+    const variant = '.variant-card textarea'
+    await wrapper.get(model).setValue('{ bad model')
+    await wrapper.get(variant).setValue('{ bad variant')
+    await wrapper.get('.rename-row input').setValue('q')
+    await wrapper.get('.rename-row input').trigger('blur')
+    expect(wrapper.get('.card-id').text()).toBe('p')
+    expect(wrapper.get('.rename-row button').attributes('disabled')).toBeDefined()
+    await toggle.trigger('click')
+    await wrapper.get('[role="listitem"] button').trigger('click')
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 's', ctrlKey: true }))
+    await wrapper.findAll('.nav-item')[2]!.trigger('click')
+    await flushPromises()
+    expect(saveConfigFile).not.toHaveBeenCalled()
+    expect(previewConfigReset).not.toHaveBeenCalled()
+    await toggle.trigger('click')
+    expect((wrapper.get(model).element as HTMLTextAreaElement).value).toBe('{ bad model')
+    expect((wrapper.get(variant).element as HTMLTextAreaElement).value).toBe('{ bad variant')
+    wrapper.unmount()
+  })
+
+  it('flushes each list before renaming its provider, without losing a sibling update', async () => {
+    const { wrapper, saveConfigFile } = await mountConfigDialog({ provider: { p: {}, b: {} } }, 'providers')
+    await wrapper.get('.expand-btn').trigger('click')
+    const pending = wrapper.findAll('.string-list .add-row input')
+    await pending[0]!.setValue('ENV_ONE')
+    await pending[1]!.setValue('model')
+    await wrapper.get('.rename-row input').setValue('q')
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 's', ctrlKey: true }))
+    await flushPromises()
+    expect(saveConfigFile).toHaveBeenCalledExactlyOnceWith('ref.json', expect.any(String), '/work')
+    const saved = JSON.parse(saveConfigFile.mock.calls[0]![1])
+    expect(Object.keys(saved.provider)).toEqual(['q', 'b'])
+    expect(saved.provider.q).toEqual({ env: ['ENV_ONE'], whitelist: ['model'] })
+    wrapper.unmount()
+  })
+
+  it('keeps a folded MCP draft invalid until the key is supplied', async () => {
+    const { wrapper, saveConfigFile } = await mountConfigDialog(
+      { mcp: { test: { type: 'local', command: ['tool'] } } },
+      'mcp',
+    )
+    const toggle = wrapper.get('.card .expand-btn')
+    await toggle.trigger('click')
+    await wrapper.get('.kv-editor .footer button').trigger('click')
+    await wrapper.get('.kv-row .secret-field input').setValue('draft')
+    await wrapper.get('.mcp-args-editor .add-row input').setValue('--arg')
+    await toggle.trigger('click')
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 's', ctrlKey: true }))
+    await flushPromises()
+    expect(saveConfigFile).not.toHaveBeenCalled()
+    await toggle.trigger('click')
+    expect((wrapper.get('.kv-row .secret-field input').element as HTMLInputElement).value).toBe('draft')
+    await wrapper.get('.key-input').setValue('SYNTHETIC')
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 's', ctrlKey: true }))
+    await flushPromises()
+    expect(saveConfigFile).toHaveBeenCalledTimes(1)
+    expect(JSON.parse(saveConfigFile.mock.calls[0]![1]).mcp.test).toEqual({
+      type: 'local',
+      command: ['tool', '--arg'],
+      environment: { SYNTHETIC: 'draft' },
+    })
+    wrapper.unmount()
+  })
+
+  it.each(['permissions', 'agents'] as const)('does not regroup interleaved %s rules', async (section) => {
+    const permission = { bash: { foo: 'deny', bar: 'ask' }, '*': 'allow' }
+    const agent = section === 'agents'
+    const { wrapper, saveConfigFile, previewConfigReset } = await mountConfigDialog(
+      agent ? { agent: { build: { permission } } } : { permission },
+      section,
+      agent ? ['agent', 'build', 'permission'] : ['permission'],
+    )
+    if (agent) await wrapper.get('.card .expand-btn').trigger('click')
+    const rows = () => wrapper.findAll('.rule-row')
+    await rows()[1]!.findAll('button.icon-btn')[1]!.trigger('click')
+    await rows()[2]!.get('select').setValue('deny')
+    if (agent) await wrapper.get('.card .expand-btn').trigger('click')
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 's', ctrlKey: true }))
+    await wrapper.get('[role="listitem"] button').trigger('click')
+    await flushPromises()
+    expect(saveConfigFile).not.toHaveBeenCalled()
+    expect(previewConfigReset).not.toHaveBeenCalled()
+    if (agent) await wrapper.get('.card .expand-btn').trigger('click')
+    expect((rows()[2]!.get('.pattern-input').element as HTMLInputElement).value).toBe('bar')
+    expect((rows()[2]!.get('select').element as HTMLSelectElement).value).toBe('deny')
+    await rows()[2]!.findAll('button.icon-btn')[0]!.trigger('click')
+    await wrapper.get('[role="listitem"] button').trigger('click')
+    await flushPromises()
+    expect(previewConfigReset).toHaveBeenCalledExactlyOnceWith('ref.json', 'r1', expect.any(String), [], {
+      kind: 'items',
+      ids: ['pin'],
+      draft_paths: [],
+    })
+    const sent = JSON.parse(previewConfigReset.mock.calls[0]![2])
+    expect(JSON.stringify(agent ? sent.agent.build.permission : sent.permission)).toBe(
+      '{"bash":{"foo":"deny","bar":"deny"},"*":"allow"}',
+    )
+    wrapper.unmount()
+  })
 
   it('edits provider, model, and agent options JSON losslessly while preserving apiKey/baseURL/headers, blocks Save on invalid JSON, and resets on Discard', async () => {
     const { wrapper, dialogs, saveConfigFile } = await mountConfigDialog(
@@ -523,6 +868,8 @@ describe('Visual options JSON editors, inline renames, and ConfigDialog validati
     const discardBtn = wrapper.findAll('.footer-actions button').find((btn) => btn.text() === 'Discard')!
     await discardBtn.trigger('click')
     await flushPromises()
+    await wrapper.get('.card .expand-btn').trigger('click')
+    await wrapper.get('.model-card .expand-btn').trigger('click')
     expect(wrapper.text()).not.toContain('Must be a valid JSON object')
     expect(
       (wrapper.get('textarea[aria-label="Extra SDK options (JSON object)"]').element as HTMLTextAreaElement)
@@ -543,6 +890,7 @@ describe('Visual options JSON editors, inline renames, and ConfigDialog validati
 
     // Switch to Agents section and edit both built-in `build` and custom `reviewer` options.
     await wrapper.findAll('.nav-item')[2]!.trigger('click')
+    await flushPromises()
     const agentCards = wrapper.findAll('.card')
     await agentCards[0]!.get('.expand-btn').trigger('click') // build
     await agentCards[agentCards.length - 1]!.get('.expand-btn').trigger('click') // reviewer
@@ -617,7 +965,9 @@ describe('Visual options JSON editors, inline renames, and ConfigDialog validati
     const discardBtn = wrapper.findAll('.footer-actions button').find((btn) => btn.text() === 'Discard')!
     await discardBtn.trigger('click')
     await flushPromises()
-    expect((customCards[0]!.get('.rename-row input').element as HTMLInputElement).value).toBe('alpha')
+    const restored = wrapper.findAll('.card')[BUILTIN_AGENTS.length]!
+    await restored.get('.expand-btn').trigger('click')
+    expect((restored.get('.rename-row input').element as HTMLInputElement).value).toBe('alpha')
     expect(wrapper.text()).not.toContain('An entry with this name already exists')
 
     // Valid non-colliding rename commits automatically on @blur!

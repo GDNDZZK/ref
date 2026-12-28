@@ -67,7 +67,8 @@ const props = withDefaults(
 const emit = defineEmits<{ 'update:doc': [next: JsonObject] }>()
 const { t } = useI18n()
 
-const openAgents = reactive(new Set<string>())
+// Missing = never mounted; collapsing must not dispose invalid child inputs.
+const openAgents = reactive(new Map<string, boolean>())
 const newAgentName = ref('')
 let lastEmittedDoc: JsonObject | undefined
 
@@ -108,8 +109,8 @@ const renames = useInlineRenameDrafts({
   onCommit(oldName, target) {
     const renamed = renameObjectKey(agentsMap.value, oldName, target)
     if (openAgents.has(oldName)) {
+      openAgents.set(target, openAgents.get(oldName)!)
       openAgents.delete(oldName)
-      openAgents.add(target)
     }
     optionsDrafts.renameKey(oldName, target)
     emitDoc(setAt(props.doc, ['agent'], renamed))
@@ -143,8 +144,7 @@ if (subEditorScope.resetVersion) {
 }
 
 function toggleAgent(name: string): void {
-  if (openAgents.has(name)) openAgents.delete(name)
-  else openAgents.add(name)
+  openAgents.set(name, !openAgents.get(name))
 }
 
 function commitAgent(name: string, nextAgent: JsonObject): void {
@@ -183,7 +183,7 @@ function addCustomAgent(): void {
   const trimmed = newAgentName.value.trim()
   if (trimmed === '' || builtinSet.has(trimmed) || Object.hasOwn(agentsMap.value, trimmed)) return
   newAgentName.value = ''
-  openAgents.add(trimmed)
+  openAgents.set(trimmed, true)
   emitDoc(setAt(props.doc, ['agent', trimmed], { description: '' }))
 }
 
@@ -275,7 +275,7 @@ function inputValue(event: Event): string {
     <div v-for="meta in BUILTIN_AGENT_META" :key="meta.name" class="card">
       <div class="card-head">
         <button type="button" class="expand-btn" @click="toggleAgent(meta.name)">
-          <Chevron :open="openAgents.has(meta.name)" :size="12" />
+          <Chevron :open="!!openAgents.get(meta.name)" :size="12" />
           <span class="card-id">{{ meta.name }}</span>
           <span class="meta-pill">{{ meta.mode }}</span>
           <span v-if="isCustomized(meta.name)" class="custom-badge">
@@ -289,7 +289,7 @@ function inputValue(event: Event): string {
         />
       </div>
 
-      <div v-if="openAgents.has(meta.name)" class="card-body">
+      <div v-if="openAgents.has(meta.name)" v-show="openAgents.get(meta.name)" class="card-body">
         <FormRow
           :subscription-paths="[['agent', meta.name, 'description']]"
           :label="t('config.editor.agents.description')"
@@ -526,7 +526,7 @@ function inputValue(event: Event): string {
     <div v-for="name in customAgentNames" :key="name" class="card">
       <div class="card-head">
         <button type="button" class="expand-btn" @click="toggleAgent(name)">
-          <Chevron :open="openAgents.has(name)" :size="12" />
+          <Chevron :open="!!openAgents.get(name)" :size="12" />
           <span class="card-id">{{ name }}</span>
           <span v-if="agentShownDescription(name)" class="card-sub">{{ agentShownDescription(name) }}</span>
         </button>
@@ -541,7 +541,7 @@ function inputValue(event: Event): string {
         </button>
       </div>
 
-      <div v-if="openAgents.has(name)" class="card-body">
+      <div v-if="openAgents.has(name)" v-show="openAgents.get(name)" class="card-body">
         <FormRow :label="t('config.editor.rename')" :error="renames.errorOf(name)">
           <div class="rename-row">
             <input

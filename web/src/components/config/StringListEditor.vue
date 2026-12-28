@@ -3,7 +3,7 @@
 // stable row ids so clearing an item never deletes or shifts focus to the next row mid-edit.
 import { ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { useConfigSubEditorReset } from '../../config/subEditorState.ts'
+import { useConfigSubEditorScope } from '../../config/subEditorState.ts'
 import AnimatedIcon from '../AnimatedIcon.vue'
 import DialogButton from '../DialogButton.vue'
 
@@ -29,8 +29,11 @@ withDefaults(
 
 const items = defineModel<string[]>({ required: true })
 const { t } = useI18n()
-const { resetVersion } = useConfigSubEditorReset()
 const draft = ref('')
+const { resetVersion } = useConfigSubEditorScope(
+  () => ({ dirty: draft.value.trim() !== '', committable: draft.value.trim() !== '', invalid: false }),
+  addDraft,
+)
 
 let nextRowId = 1
 

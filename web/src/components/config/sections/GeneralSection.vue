@@ -7,6 +7,7 @@ import {
   getAt,
   getBooleanAt,
   getNumberAt,
+  getObjectAt,
   getStringArrayAt,
   getStringAt,
   setAt,
@@ -23,6 +24,7 @@ import {
   type GlobalProxyMode,
 } from '../../../config/sectionHelpers.ts'
 import { useConfigSubEditorReset } from '../../../config/subEditorState.ts'
+import { useEditHost } from '../../../config/subscriptionEdits.ts'
 import type { AgentInfo, ModelInfo } from '../../../proto/generated'
 import Segmented from '../../Segmented.vue'
 import ToggleSwitch from '../../ToggleSwitch.vue'
@@ -114,6 +116,7 @@ const customProxyMode = ref(false)
 const customProxyDraft = ref<string | undefined>(undefined)
 let lastEmittedDoc: JsonObject | undefined
 const { hasHost, resetVersion } = useConfigSubEditorReset()
+const editHost = useEditHost()
 
 function clearCustomProxyState(): void {
   customProxyMode.value = false
@@ -178,6 +181,13 @@ function emitDoc(next: JsonObject): void {
 }
 
 function patch(path: readonly string[], value: unknown): void {
+  if (value === undefined && path.length > 1 && editHost?.subscribed()) {
+    // An empty parent must not turn a leaf removal into a sticky subtree removal.
+    const parentPath = path.slice(0, -1)
+    const parent = getObjectAt(props.doc, parentPath)
+    if (parent) emitDoc(setAt(props.doc, parentPath, setAt(parent, path.slice(-1), undefined)))
+    return
+  }
   emitDoc(setAt(props.doc, path, value))
 }
 

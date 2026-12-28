@@ -1,9 +1,10 @@
 <script setup lang="ts">
 // Ordered `delay` map editor (`{ "bash": 3, "delete": 5, "*": 0 }`, or scalar number normalized to `*`).
 // Last matching tool-glob key wins on the backend, so row order is preserved and reorderable.
-import { ref, watch } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { isPlainObject, setOwn, type JsonObject } from '../../config/jsonPatch.ts'
+import { useConfigSubEditorScope } from '../../config/subEditorState.ts'
 import AnimatedIcon from '../AnimatedIcon.vue'
 import DialogButton from '../DialogButton.vue'
 import NumberField from './NumberField.vue'
@@ -23,18 +24,22 @@ const { t } = useI18n()
 
 let nextRowId = 1
 
-function parseDelayRows(raw: unknown): DelayRow[] {
-  if (typeof raw === 'number' && Number.isFinite(raw) && raw >= 0) {
-    return [{ id: nextRowId++, pattern: '*', seconds: raw }]
-  }
+function validSeconds(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0
+}
+
+function parseDelayRows(raw: unknown): Omit<DelayRow, 'id'>[] {
+  if (validSeconds(raw)) return [{ pattern: '*', seconds: raw }]
   if (!isPlainObject(raw)) return []
-  const parsed: DelayRow[] = []
+  const parsed: Omit<DelayRow, 'id'>[] = []
   for (const [pattern, seconds] of Object.entries(raw)) {
-    if (typeof seconds === 'number' && Number.isFinite(seconds) && seconds >= 0) {
-      parsed.push({ id: nextRowId++, pattern, seconds })
-    }
+    if (validSeconds(seconds)) parsed.push({ pattern, seconds })
   }
   return parsed
+}
+
+function buildRows(raw: unknown): DelayRow[] {
+  return parseDelayRows(raw).map((row) => ({ ...row, id: nextRowId++ }))
 }
 
 function serializeDelayRows(list: readonly DelayRow[]): JsonObject | undefined {
@@ -55,21 +60,52 @@ function sameJsonValue(a: unknown, b: unknown): boolean {
   return JSON.stringify(a) === JSON.stringify(b)
 }
 
-const rows = ref<DelayRow[]>(parseDelayRows(delayValue.value))
+const rows = ref<DelayRow[]>(buildRows(delayValue.value))
 const lastEmitted = ref<unknown>(delayValue.value)
+const unsupported = computed(() => {
+  const raw = delayValue.value
+  if (raw == null || validSeconds(raw)) return false
+  return (
+    !isPlainObject(raw) ||
+    Object.entries(raw).some(
+      ([pattern, seconds]) => !pattern || pattern.trim() !== pattern || !validSeconds(seconds),
+    )
+  )
+})
+const invalid = ref(false)
+const { resetVersion } = useConfigSubEditorScope(() => ({
+  dirty: invalid.value,
+  committable: false,
+  invalid: invalid.value,
+}))
+
+function restore(next: unknown): void {
+  rows.value = buildRows(next)
+  lastEmitted.value = next
+  invalid.value = false
+}
+
+if (resetVersion) watch(resetVersion, () => restore(delayValue.value))
 
 watch(
   delayValue,
   (next) => {
     if (sameJsonValue(next, lastEmitted.value)) return
-    rows.value = parseDelayRows(next)
-    lastEmitted.value = next
+    restore(next)
   },
   { deep: true },
 )
 
 function emitCurrent(): void {
   const serialized = serializeDelayRows(rows.value)
+  const decoded = parseDelayRows(serialized)
+  invalid.value =
+    decoded.length !== rows.value.length ||
+    decoded.some(({ pattern, seconds }, index) => {
+      const row = rows.value[index]!
+      return pattern !== row.pattern || seconds !== row.seconds
+    })
+  if (invalid.value) return
   if (!sameJsonValue(serialized, delayValue.value)) {
     lastEmitted.value = serialized
     delayValue.value = serialized
@@ -106,11 +142,14 @@ function removeRow(index: number): void {
 
 function addRow(): void {
   rows.value.push({ id: nextRowId++, pattern: '', seconds: 3 })
+  emitCurrent()
 }
 </script>
 
 <template>
-  <div class="delays-editor" :class="{ disabled }">
+  <p v-if="unsupported" role="alert">{{ t('config.editor.unrepresentable') }}</p>
+  <div v-else class="delays-editor" :class="{ disabled }">
+    <p v-if="invalid" role="alert">{{ t('config.editor.unrepresentable') }}</p>
     <p v-if="rows.length === 0" class="empty">{{ t('config.editor.permissions.emptyDelays') }}</p>
 
     <div v-for="(row, index) in rows" :key="row.id" class="delay-row">

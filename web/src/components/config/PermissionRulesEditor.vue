@@ -4,11 +4,14 @@
 import { computed, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import {
+  isPlainObject,
+  normalizePermissionAction,
   parsePermissions,
   serializePermissions,
   type PermissionAction,
   type PermissionRule,
 } from '../../config/jsonPatch.ts'
+import { useConfigSubEditorScope } from '../../config/subEditorState.ts'
 import AnimatedIcon from '../AnimatedIcon.vue'
 import DialogButton from '../DialogButton.vue'
 import Segmented from '../Segmented.vue'
@@ -55,21 +58,54 @@ function sameJsonValue(a: unknown, b: unknown): boolean {
   return JSON.stringify(a) === JSON.stringify(b)
 }
 
+// The runtime permits boolean actions only directly on tools, not in pattern maps.
+// Never turn an ignored value into a real grant when editing a different rule.
+function supported(raw: unknown): boolean {
+  if (raw == null) return true
+  if (typeof raw === 'string') return !!normalizePermissionAction(raw)
+  if (!isPlainObject(raw)) return false
+  return Object.entries(raw).every(([tool, entry]) => {
+    if (!tool || tool.trim() !== tool) return false
+    if (!isPlainObject(entry)) return !!normalizePermissionAction(entry)
+    return Object.entries(entry).every(
+      ([pattern, action]) =>
+        !!pattern &&
+        pattern.trim() === pattern &&
+        typeof action === 'string' &&
+        !!normalizePermissionAction(action),
+    )
+  })
+}
+
 const initial = deriveInitialState(permission.value)
 const uiMode = ref<UiMode>(initial.mode)
 const globalAction = ref<PermissionAction>(initial.globalAction)
 const rows = ref<RuleRow[]>(initial.rows)
 const lastEmitted = ref<unknown>(permission.value)
+const unsupported = computed(() => !supported(permission.value))
+const invalid = ref(false)
+const { resetVersion } = useConfigSubEditorScope(() => ({
+  dirty: invalid.value,
+  committable: false,
+  invalid: invalid.value,
+}))
+
+function restore(next: unknown): void {
+  const state = deriveInitialState(next)
+  uiMode.value = state.mode
+  globalAction.value = state.globalAction
+  rows.value = state.rows
+  lastEmitted.value = next
+  invalid.value = false
+}
+
+if (resetVersion) watch(resetVersion, () => restore(permission.value))
 
 watch(
   permission,
   (next) => {
     if (sameJsonValue(next, lastEmitted.value)) return
-    const state = deriveInitialState(next)
-    uiMode.value = state.mode
-    globalAction.value = state.globalAction
-    rows.value = state.rows
-    lastEmitted.value = next
+    restore(next)
   },
   { deep: true },
 )
@@ -87,6 +123,7 @@ const actionOptions = computed(() => [
 ])
 
 function emitValue(next: unknown): void {
+  invalid.value = false
   lastEmitted.value = next
   permission.value = next
 }
@@ -97,6 +134,14 @@ function emitRules(): void {
     globalAction: globalAction.value,
     rules: rows.value,
   })
+  const decoded = parsePermissions(serialized).rules
+  invalid.value =
+    decoded.length !== rows.value.length ||
+    decoded.some(({ tool, pattern, action }, index) => {
+      const row = rows.value[index]!
+      return tool !== row.tool || pattern !== row.pattern || action !== row.action
+    })
+  if (invalid.value) return
   emitValue(serialized)
 }
 
@@ -170,7 +215,9 @@ function removeRule(index: number): void {
 </script>
 
 <template>
-  <div class="permission-editor" :class="{ disabled }" :inert="disabled || undefined">
+  <p v-if="unsupported" role="alert">{{ t('config.editor.unrepresentable') }}</p>
+  <div v-else class="permission-editor" :class="{ disabled }" :inert="disabled || undefined">
+    <p v-if="invalid" role="alert">{{ t('config.editor.unrepresentable') }}</p>
     <div class="toolbar">
       <Segmented
         :model-value="uiMode"

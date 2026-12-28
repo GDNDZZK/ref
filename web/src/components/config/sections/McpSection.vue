@@ -41,7 +41,8 @@ const props = defineProps<{
 const emit = defineEmits<{ 'update:doc': [next: JsonObject] }>()
 const { t } = useI18n()
 
-const openServers = reactive(new Set<string>())
+// Missing = never mounted; collapsing must not dispose pending key/value or args rows.
+const openServers = reactive(new Map<string, boolean>())
 const pasteLines = reactive<Record<string, string>>(Object.create(null))
 const commandDrafts = reactive(new Map<string, { executable: string; args: string[] }>())
 const addingKind = ref<McpKind | null>(null)
@@ -79,8 +80,8 @@ const renames = useInlineRenameDrafts({
   onCommit(oldName, target) {
     const renamed = renameObjectKey(currentMcpMap(), oldName, target)
     if (openServers.has(oldName)) {
+      openServers.set(target, openServers.get(oldName)!)
       openServers.delete(oldName)
-      openServers.add(target)
     }
     if (Object.hasOwn(pasteLines, oldName)) {
       pasteLines[target] = pasteLines[oldName]!
@@ -199,15 +200,14 @@ function confirmAdd(): void {
   if (!kind || name === '' || Object.hasOwn(mcpMap.value, name)) return
   addingKind.value = null
   newServerName.value = ''
-  openServers.add(name)
+  openServers.set(name, true)
   const initial: JsonObject =
     kind === 'local' ? { type: 'local', command: ['npx'] } : { type: 'remote', url: 'https://' }
   emitDoc(setAt(props.doc, ['mcp', name], initial))
 }
 
 function toggleServer(name: string): void {
-  if (openServers.has(name)) openServers.delete(name)
-  else openServers.add(name)
+  openServers.set(name, !openServers.get(name))
 }
 
 function removeServer(name: string): void {
@@ -372,7 +372,7 @@ function writeHeaders(name: string, map: Record<string, string>): void {
     <div v-for="name in serverNames" :key="name" class="card">
       <div class="card-head">
         <button type="button" class="expand-btn" @click="toggleServer(name)">
-          <Chevron :open="openServers.has(name)" :size="12" />
+          <Chevron :open="!!openServers.get(name)" :size="12" />
           <span class="card-id">{{ name }}</span>
           <span class="meta-pill">{{ kindOf(name) }}</span>
         </button>
@@ -394,7 +394,7 @@ function writeHeaders(name: string, map: Record<string, string>): void {
         </div>
       </div>
 
-      <div v-if="openServers.has(name)" class="card-body">
+      <div v-if="openServers.has(name)" v-show="openServers.get(name)" class="card-body">
         <FormRow :label="t('config.editor.rename')" :error="renames.errorOf(name)">
           <div class="rename-row">
             <input

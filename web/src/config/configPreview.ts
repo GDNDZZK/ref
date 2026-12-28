@@ -35,9 +35,12 @@ function decimalKey(text: string): string {
   return `${text.startsWith('-') ? '-' : ''}${coefficient}e${power}`
 }
 
+function configToken(): RegExp {
+  return /"(?:[^"\\\r\n]|\\.)*"|-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?|true|false|null|[{}[\],:]/y
+}
+
 export function readConfig(raw: string, onToken?: (token: string) => void): ConfigDocument | undefined {
-  const token =
-    /"(?:[^"\\\r\n]|\\.)*"|-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?|true|false|null|[{}[\],:]/y
+  const token = configToken()
   const trivia = /[ \t\r\n]+|\/\/[^\n]*|\/\*[\s\S]*?\*\//y
   let cursor = raw.startsWith('\uFEFF') ? 1 : 0
   let visualSafe = true
@@ -159,17 +162,60 @@ export function updateVisual(document: ConfigDocument, next: JsonObject): string
   if (!document.visualSafe) return undefined
   const { raw } = document
   const edits: { start: number; end: number; text: string }[] = []
+  const token = configToken()
+  let unsafe = false
 
   function visit(node: ConfigNode, value: unknown): void {
     if (JSON.stringify(node.value) === JSON.stringify(value)) return
     if (node.fields && isPlainObject(value)) {
       const fields = node.fields
       const keys = Object.keys(value)
-      const kept = [...fields.keys()].filter((key) => Object.hasOwn(value, key))
+      const before = [...fields.keys()]
+      const kept = before.filter((key) => Object.hasOwn(value, key))
+      if (keys.length === before.length && kept.length === keys.length - 1) {
+        const index = before.findIndex((key, i) => key !== keys[i])
+        const old = fields.get(before[index]!)!
+        const replacement = keys[index]!
+        if (
+          before.every((key, i) => i === index || key === keys[i]) &&
+          JSON.stringify(old.value) === JSON.stringify(value[replacement])
+        ) {
+          // The colon may be separated by whitespace or comments; replace just the
+          // original string token, whose escape spelling can differ from its value.
+          const start = old.memberStart!
+          token.lastIndex = start
+          if (!token.test(raw)) {
+            unsafe = true
+            return
+          }
+          edits.push({ start, end: token.lastIndex, text: JSON.stringify(replacement) })
+          for (const key of kept) visit(fields.get(key)!, value[key])
+          return
+        }
+      }
       if (kept.every((key, index) => keys[index] === key)) {
         patchFields(node, fields, value, keys.slice(kept.length), kept.length)
         return
       }
+      // An explicit rule move may reorder existing members. Reuse their original
+      // tokens, rather than re-encoding the entire object (including unrelated keys).
+      if (kept.length === keys.length && keys.length === before.length) {
+        for (const [index, key] of keys.entries()) {
+          const from = fields.get(key)!
+          const to = fields.get(before[index]!)!
+          if (JSON.stringify(from.value) !== JSON.stringify(value[key])) {
+            unsafe = true
+            return
+          }
+          if (from !== to) {
+            const text = raw.slice(from.memberStart!, from.end)
+            edits.push({ start: to.memberStart!, end: to.end, text })
+          }
+        }
+        return
+      }
+      unsafe = true
+      return
     }
     edits.push({ start: node.start, end: node.end, text: JSON.stringify(value) })
   }
@@ -203,6 +249,7 @@ export function updateVisual(document: ConfigDocument, next: JsonObject): string
   }
 
   visit(document.root, next)
+  if (unsafe) return undefined
   let output = ''
   let cursor = 0
   for (const edit of edits.sort((a, b) => a.start - b.start)) {

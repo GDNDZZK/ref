@@ -30,10 +30,12 @@ import {
   type ProviderProxyMode,
 } from '../../../config/sectionHelpers.ts'
 import {
+  provideConfigSubEditorHost,
   useConfigSubEditorScope,
   useInlineRenameDrafts,
   useJsonObjectDrafts,
 } from '../../../config/subEditorState.ts'
+import { useEditHost } from '../../../config/subscriptionEdits.ts'
 import AnimatedIcon from '../../AnimatedIcon.vue'
 import Chevron from '../../Chevron.vue'
 import DialogButton from '../../DialogButton.vue'
@@ -62,6 +64,8 @@ const API_OPTIONS = [
 ] as const
 
 const EXTRA_OPTIONS_PLACEHOLDER = '{ "timeout": 30000 }'
+const BASE_URL_KEYS = ['baseURL', 'baseUrl', 'base_url']
+const API_KEY_KEYS = ['apiKey', 'api_key']
 const props = defineProps<{
   doc: JsonObject
   envStatus?: Readonly<Record<string, boolean>>
@@ -69,11 +73,15 @@ const props = defineProps<{
 
 const emit = defineEmits<{ 'update:doc': [next: JsonObject] }>()
 const { t } = useI18n()
+const editHost = useEditHost()
+// Nested controls must commit before a provider rename can replace their keyed subtree.
+const children = provideConfigSubEditorHost()
+const clearedSpellings = new Map<string, Map<string, string>>()
 
 const adding = ref(false)
 const chosenPresetId = ref<ProviderPresetId>('anthropic')
 const newProviderId = ref('anthropic')
-const openProviders = reactive(new Set<string>())
+const openProviders = reactive(new Map<string, boolean>())
 const customProxyMode = reactive(new Set<string>())
 const customProxyDrafts = reactive(new Map<string, string>())
 let lastEmittedDoc: JsonObject | undefined
@@ -96,14 +104,26 @@ const optionsDrafts = useJsonObjectDrafts({
   invalidMessage: () => t('config.editor.providers.variantInvalidJson'),
 })
 
+const canRename = computed(
+  () =>
+    !optionsDrafts.hasInvalid.value &&
+    !children.hasUncommittedDraft.value &&
+    !children.hasValidationError.value,
+)
+
 const renames = useInlineRenameDrafts({
   exists: (key) => Object.hasOwn(providersObj.value, key),
   collisionMessage: () => t('config.editor.renameExists'),
   onCommit(oldId, target) {
     const renamed = renameObjectKey(providersObj.value, oldId, target)
     if (openProviders.has(oldId)) {
+      openProviders.set(target, openProviders.get(oldId)!)
       openProviders.delete(oldId)
-      openProviders.add(target)
+    }
+    const spellings = clearedSpellings.get(oldId)
+    if (spellings) {
+      clearedSpellings.set(target, spellings)
+      clearedSpellings.delete(oldId)
     }
     optionsDrafts.renameKey(oldId, target)
     renameCustomProxyState(oldId, target)
@@ -113,11 +133,16 @@ const renames = useInlineRenameDrafts({
 
 const subEditorScope = useConfigSubEditorScope(
   () => ({
-    dirty: optionsDrafts.hasInvalid.value || renames.hasDirty.value,
-    committable: renames.hasCommittable.value,
-    invalid: optionsDrafts.hasInvalid.value,
+    dirty: optionsDrafts.hasInvalid.value || renames.hasDirty.value || children.hasUncommittedDraft.value,
+    committable:
+      (!renames.hasDirty.value || renames.hasCommittable.value) &&
+      (!children.hasUncommittedDraft.value || children.hasCommittableDraft.value),
+    invalid: optionsDrafts.hasInvalid.value || children.hasValidationError.value,
   }),
-  () => renames.flushAll(),
+  () => {
+    if (children.hasUncommittedDraft.value) children.flushPendingDrafts()
+    else if (canRename.value) renames.flushAll()
+  },
 )
 
 watch(
@@ -133,6 +158,8 @@ watch(
 
 if (subEditorScope.resetVersion) {
   watch(subEditorScope.resetVersion, () => {
+    children.notifyExternalReset()
+    clearedSpellings.clear()
     optionsDrafts.clearAll()
     renames.clearAll()
     clearCustomProxyState()
@@ -186,18 +213,18 @@ function confirmAddProvider(): void {
   if (id === '' || Object.hasOwn(providersObj.value, id)) return
   const preset = PROVIDER_PRESETS.find((entry) => entry.id === chosenPresetId.value) ?? PROVIDER_PRESETS[0]!
   const created = buildPresetEntry(preset)
-  openProviders.add(id)
+  openProviders.set(id, true)
   adding.value = false
   emitDoc(setAt(props.doc, ['provider', id], created))
 }
 
 function toggleProvider(id: string): void {
-  if (openProviders.has(id)) openProviders.delete(id)
-  else openProviders.add(id)
+  openProviders.set(id, !openProviders.get(id))
 }
 
 function removeProvider(id: string): void {
   openProviders.delete(id)
+  clearedSpellings.delete(id)
   renames.remove(id)
   optionsDrafts.remove(id)
   clearCustomProxyState(id)
@@ -218,14 +245,38 @@ function patchProviderString(id: string, subPath: readonly string[], value: stri
 }
 
 function baseUrlPaths(id: string): string[][] {
-  return ['baseURL', 'baseUrl', 'base_url'].map((key) => ['provider', id, 'options', key])
+  return BASE_URL_KEYS.map((key) => ['provider', id, 'options', key])
 }
 
 function apiKeyPaths(id: string): string[][] {
-  return ['apiKey', 'api_key'].map((key) => ['provider', id, 'options', key])
+  return API_KEY_KEYS.map((key) => ['provider', id, 'options', key])
+}
+
+function spelling(id: string, keys: string[]): string | undefined {
+  const fallback = keys[0]!
+  if (!editHost?.subscribed()) return fallback
+  const options = getObjectAt(providerObj(id), ['options']) ?? {}
+  const present = keys.filter((key) => Object.hasOwn(options, key))
+  if (present.length > 1) return undefined
+  return present[0] ?? clearedSpellings.get(id)?.get(fallback) ?? fallback
+}
+
+function writeSubscribedOption(id: string, keys: string[], value: string): void {
+  const key = spelling(id, keys)
+  if (!key) return
+  // A select-all, delete, then type sequence must not silently switch spelling.
+  const normalized = normalizeTrimmedString(value)
+  if (normalized === undefined) {
+    const spellings = clearedSpellings.get(id) ?? new Map<string, string>()
+    spellings.set(keys[0]!, key)
+    clearedSpellings.set(id, spellings)
+  }
+  const options = getObjectAt(providerObj(id), ['options']) ?? {}
+  patchProvider(id, ['options'], setAt(options, [key], normalized))
 }
 
 function readBaseUrl(id: string): string {
+  if (!spelling(id, BASE_URL_KEYS)) return ''
   const p = providerObj(id)
   return (
     getStringAt(p, ['options', 'baseURL']) ??
@@ -236,6 +287,7 @@ function readBaseUrl(id: string): string {
 }
 
 function writeBaseUrl(id: string, value: string): void {
+  if (editHost?.subscribed()) return writeSubscribedOption(id, BASE_URL_KEYS, value)
   const trimmed = value.trim()
   let next = setAt(providerObj(id), ['options', 'baseUrl'], undefined)
   next = setAt(next, ['options', 'base_url'], undefined)
@@ -244,11 +296,13 @@ function writeBaseUrl(id: string, value: string): void {
 }
 
 function readApiKey(id: string): string {
+  if (!spelling(id, API_KEY_KEYS)) return ''
   const p = providerObj(id)
   return getStringAt(p, ['options', 'apiKey']) ?? getStringAt(p, ['options', 'api_key']) ?? ''
 }
 
 function writeApiKey(id: string, value: string): void {
+  if (editHost?.subscribed()) return writeSubscribedOption(id, API_KEY_KEYS, value)
   const trimmed = value.trim()
   let next = setAt(providerObj(id), ['options', 'api_key'], undefined)
   next = setAt(next, ['options', 'apiKey'], trimmed === '' ? undefined : trimmed)
@@ -445,7 +499,7 @@ function baseUrlPlaceholderFor(id: string): string {
     <div v-for="id in providerIds" :key="id" class="card">
       <div class="card-head">
         <button type="button" class="expand-btn" @click="toggleProvider(id)">
-          <Chevron :open="openProviders.has(id)" :size="12" />
+          <Chevron :open="!!openProviders.get(id)" :size="12" />
           <span class="card-id">{{ id }}</span>
           <span v-if="getStringAt(providerObj(id), ['name'])" class="card-sub">
             {{ getStringAt(providerObj(id), ['name']) }}
@@ -462,7 +516,7 @@ function baseUrlPlaceholderFor(id: string): string {
         </button>
       </div>
 
-      <div v-if="openProviders.has(id)" class="card-body">
+      <div v-if="openProviders.has(id)" v-show="openProviders.get(id)" class="card-body">
         <FormRow :label="t('config.editor.providers.providerIdLabel')" :error="renames.errorOf(id)">
           <div class="rename-row">
             <input
@@ -471,15 +525,15 @@ function baseUrlPlaceholderFor(id: string): string {
               class="text-input mono"
               spellcheck="false"
               @input="renames.set(id, ($event.target as HTMLInputElement).value)"
-              @blur="renames.blur(id)"
-              @keydown.enter.prevent="!$event.isComposing && renames.commit(id)"
+              @blur="canRename && renames.blur(id)"
+              @keydown.enter.prevent="!$event.isComposing && canRename && renames.commit(id)"
             />
             <DialogButton
               small
               :label="t('config.editor.rename')"
-              :disabled="!renames.canCommit(id)"
+              :disabled="!canRename || !renames.canCommit(id)"
               @mousedown.prevent
-              @click="renames.commit(id)"
+              @click="canRename && renames.commit(id)"
             />
           </div>
         </FormRow>
@@ -534,9 +588,11 @@ function baseUrlPlaceholderFor(id: string): string {
         <FormRow
           :subscription-paths="baseUrlPaths(id)"
           :label="t('config.editor.providers.baseUrl')"
+          :error="!spelling(id, BASE_URL_KEYS) ? t('config.editor.unrepresentable') : undefined"
         >
           <input
             :value="readBaseUrl(id)"
+            :disabled="!spelling(id, BASE_URL_KEYS)"
             type="text"
             class="text-input mono"
             spellcheck="false"
@@ -549,10 +605,12 @@ function baseUrlPlaceholderFor(id: string): string {
         <FormRow
           :subscription-paths="apiKeyPaths(id)"
           :label="t('config.editor.providers.apiKey')"
+          :error="!spelling(id, API_KEY_KEYS) ? t('config.editor.unrepresentable') : undefined"
           :description="t('config.editor.providers.apiKeyDesc')"
         >
           <SecretField
             :model-value="readApiKey(id)"
+            :disabled="!spelling(id, API_KEY_KEYS)"
             :env-status="envStatus"
             :placeholder="apiKeyPlaceholderFor(id)"
             :label="t('config.editor.providers.apiKey')"

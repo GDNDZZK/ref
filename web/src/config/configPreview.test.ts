@@ -68,6 +68,47 @@ describe('config source and preview', () => {
     expect(changed).toContain('// keep\r\n')
   })
 
+  it('patches only the renamed key token, including escaped non-final names and JSONC trivia', () => {
+    const raw = [
+      '{"provider":{',
+      '  "\\u0041" /* label */ : {"x":1.00e3},',
+      '  "B": { // sibling',
+      '    "name":"\\u0062", "n":1.00e3,',
+      '  },',
+      '}}',
+    ].join('\r\n')
+    const doc = readConfig(raw)!
+    const { A, B } = doc.value.provider as Record<string, unknown>
+    const next = { provider: { 'C"': A, B } }
+    expect(updateVisual(doc, next)).toBe(raw.replace('"\\u0041"', '"C\\""'))
+    expect(updateVisual(doc, { provider: { A, C: B } })).toBe(raw.replace('"B"', '"C"'))
+    expect(updateVisual(doc, { provider: { C: { x: 2 }, B } })).toBeUndefined()
+    expect(updateVisual(doc, { provider: { A, C: {}, B } })).toBeUndefined()
+  })
+
+  it('moves whole ordered members without normalizing their numbers or names', () => {
+    const doc = readConfig('{"delay":{"bash":1.00e3,"\\u002a":0.0},"x":-0}')!
+    expect(updateVisual(doc, { delay: { '*': 0, bash: 1000 }, x: -0 })).toBe(
+      '{"delay":{"\\u002a":0.0,"bash":1.00e3},"x":-0}',
+    )
+  })
+
+  it('distinguishes integer runtime fields but compares unknown metadata by decimal magnitude', () => {
+    const raw =
+      '{"x":1.00e3,"mcp":{"s":{"timeout":1000.0}},"provider":{"p":{' +
+      '"options":{"chunkTimeout":1000.0},"models":{"m":{"limit":{"context":1000.0}}}}}}'
+    const next = raw.replaceAll('1000.0', '1000').replace('1.00e3', '1000')
+    const changes = draftChanges(readConfig(raw), readConfig(next), [])
+    expect(changes?.map((change) => change.path)).toEqual([
+      ['mcp', 's', 'timeout'],
+      ['provider', 'p', 'options', 'chunkTimeout'],
+      ['provider', 'p', 'models', 'm', 'limit', 'context'],
+    ])
+    for (const number of ['0.10000000000000001', '9007199254740993', '1e-400']) {
+      expect(visualRoundTripSafe(`{"n":${number}}`)).toBe(false)
+    }
+  })
+
   it('marks only actual leaf differences and sends whole arrays / ordered blocks', () => {
     const before = readConfig('{"a.b":1,"remove":null,"list":[1,1],"agent":{"x":{"permission":{}}}}')
     const draft = readConfig('{"a.b":1.0,"a":{"b":false},"list":[1],"agent":{"x":{"permission":{"y":1}}}}')

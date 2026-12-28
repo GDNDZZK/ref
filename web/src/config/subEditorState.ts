@@ -77,7 +77,11 @@ export function provideConfigSubEditorHost(): ConfigSubEditorHost {
   provide(CONFIG_SUB_EDITOR_KEY, registry)
 
   const hasUncommittedDraft = computed(() => Object.values(statuses).some((status) => status.dirty))
-  const hasCommittableDraft = computed(() => Object.values(statuses).some((status) => status.committable))
+  const hasCommittableDraft = computed(
+    () =>
+      hasUncommittedDraft.value &&
+      Object.values(statuses).every((status) => !status.invalid && (!status.dirty || status.committable)),
+  )
   const hasValidationError = computed(() => Object.values(statuses).some((status) => status.invalid))
 
   function notifyExternalReset(): void {
@@ -85,8 +89,13 @@ export function provideConfigSubEditorHost(): ConfigSubEditorHost {
   }
 
   function flushPendingDrafts(): void {
-    for (const flush of flushCallbacks.values()) {
+    if (!hasCommittableDraft.value) return
+    // Each emit rebuilds the whole doc from props. Let the host await Vue's next tick
+    // before flushing another scope, and commit children before a parent can rename them.
+    for (const [id, flush] of [...flushCallbacks].reverse()) {
+      if (!statuses[id]?.dirty) continue
       flush()
+      break
     }
   }
 
@@ -116,7 +125,7 @@ export function useConfigSubEditorScope(
   if (!registry) return { hasHost: false, resetVersion: undefined }
 
   const scopeId = `sub-editor-${nextScopeSeq++}`
-  watch(statusGetter, (next) => registry.setStatus(scopeId, next), { immediate: true })
+  watch(statusGetter, (next) => registry.setStatus(scopeId, next), { immediate: true, flush: 'sync' })
   if (flush) registry.registerFlush(scopeId, flush)
 
   onBeforeUnmount(() => {
@@ -312,7 +321,7 @@ export function useInlineRenameDrafts(options: InlineRenameOptions) {
 
   function flushAll(): void {
     for (const oldKey of Object.keys(drafts)) {
-      commit(oldKey)
+      if (commit(oldKey)) break
     }
   }
 
@@ -328,7 +337,9 @@ export function useInlineRenameDrafts(options: InlineRenameOptions) {
   }
 
   const hasDirty = computed(() => Object.keys(drafts).some((oldKey) => targetOf(oldKey) !== oldKey))
-  const hasCommittable = computed(() => Object.keys(drafts).some((oldKey) => canCommit(oldKey)))
+  const hasCommittable = computed(
+    () => hasDirty.value && Object.keys(drafts).every((key) => targetOf(key) === key || canCommit(key)),
+  )
 
   return {
     read,
