@@ -38,7 +38,7 @@ use crate::tunnel::{HANDSHAKE_TIMEOUT, Heartbeat, MAX_ACTIVE, MAX_HANDSHAKES};
 use crate::upstream::Upstream;
 
 const DEFAULT_HOST: &str = "127.0.0.1";
-/// How long shutdown waits for tabs to receive their close frame.
+/// Shared shutdown grace for HTTP drains and WebSocket close frames.
 const TUNNEL_CLOSE_GRACE: Duration = Duration::from_secs(3);
 
 #[derive(Parser, Debug)]
@@ -300,27 +300,55 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
     });
     let cleanup = tokio::spawn(state.images.clone().cleanup(shutdown.clone()));
     let app = routes::router(state.clone()).into_make_service_with_connect_info::<ClientAddr>();
-    let served = if let Some(loaded) = loaded_tls {
-        let tls_listener = tls::TlsListener::new(listener, loaded.acceptor, hosts);
-        axum::serve(tls_listener, app)
-            .with_graceful_shutdown(async move { shutdown.cancelled().await })
-            .await
-    } else {
-        axum::serve(listener, app)
-            .with_graceful_shutdown(async move { shutdown.cancelled().await })
-            .await
+    let serve = async move {
+        if let Some(loaded) = loaded_tls {
+            let tls_listener = tls::TlsListener::new(listener, loaded.acceptor, hosts);
+            axum::serve(tls_listener, app)
+                .with_graceful_shutdown(async move { shutdown.cancelled().await })
+                .await
+        } else {
+            axum::serve(listener, app)
+                .with_graceful_shutdown(async move { shutdown.cancelled().await })
+                .await
+        }
     };
-    state.shutdown.cancel();
+    let served = drain_server(serve, &state.shutdown, &state.tunnels).await;
     let _ = cleanup.await;
-    if tokio::time::timeout(TUNNEL_CLOSE_GRACE, state.tunnels.wait())
-        .await
-        .is_err()
-    {
-        say_err!("some tabs did not close in time");
-    }
     state.upstream.shutdown().await;
     instance::remove(&record_path);
     served.context("server failed")
+}
+
+async fn drain_server(
+    serve: impl Future<Output = std::io::Result<()>>,
+    shutdown: &CancellationToken,
+    tunnels: &TaskTracker,
+) -> std::io::Result<()> {
+    tokio::pin!(serve);
+    let finished = tokio::select! {
+        result = &mut serve => Some(result),
+        _ = shutdown.cancelled() => None,
+    };
+    let deadline = tokio::time::Instant::now() + TUNNEL_CLOSE_GRACE;
+    shutdown.cancel();
+    tunnels.close();
+    // Axum waits for every HTTP writer, including a slow image GET. Do not
+    // let one prevent either tunnel cleanup or instance-record retirement.
+    // Dropping the waiter does not uncharge a response held by a connection.
+    let http = async {
+        match finished {
+            Some(result) => Some(result),
+            None => tokio::time::timeout_at(deadline, serve).await.ok(),
+        }
+    };
+    let (result, closed) = tokio::join!(http, tokio::time::timeout_at(deadline, tunnels.wait()));
+    if closed.is_err() {
+        say_err!("some tabs did not close in time");
+    }
+    result.unwrap_or_else(|| {
+        say_err!("HTTP drain timed out; closing remaining connections on exit");
+        Ok(())
+    })
 }
 
 /// If a ref-web with our key is running (on `--port` when given), points the browser at it
@@ -412,6 +440,25 @@ fn stop_signal_future() -> std::io::Result<impl std::future::Future<Output = std
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn server_failure_survives_shutdown() {
+        for already_cancelled in [false, true] {
+            let shutdown = CancellationToken::new();
+            if already_cancelled {
+                shutdown.cancel();
+            }
+            let tunnels = TaskTracker::new();
+            let server = async {
+                tokio::task::yield_now().await;
+                Err(std::io::Error::other("synthetic serve failure"))
+            };
+            let error = drain_server(server, &shutdown, &tunnels).await.unwrap_err();
+            assert!(shutdown.is_cancelled());
+            assert!(tunnels.is_closed());
+            assert_eq!(error.to_string(), "synthetic serve failure");
+        }
+    }
 
     #[test]
     fn start_dir_is_absolute_and_must_be_a_directory() {

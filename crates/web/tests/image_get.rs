@@ -279,6 +279,38 @@ async fn unchanged(tab: &mut Tab, text: String, binary: bool) {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn stalled_image_reader_does_not_block_shutdown() {
+    use tokio::io::AsyncReadExt as _;
+
+    let _serial = LARGE_CASE.lock().await;
+    let env = Env::new("images-shutdown");
+    let (mut web, listener) = start(&env, &[]).await;
+    let mut tab = Tab::open(&web, &listener, false).await;
+    let mut image = GIF.to_vec();
+    image.resize(16 << 20, 0);
+    let link = tab.link(2, STORED, &image, false).await;
+    let cookie = link.bind(&web).await;
+    let mut socket = tokio::net::TcpStream::connect((LOOPBACK, web.port)).await.unwrap();
+    let request = format!(
+        "GET {} HTTP/1.1\r\nHost: {LOOPBACK}:{}\r\nCookie: {cookie}\r\n\r\n",
+        link.path(), web.port
+    );
+    socket.write_all(request.as_bytes()).await.unwrap();
+    let mut status = [0; 12];
+    tokio::time::timeout(STEP_TIMEOUT, socket.read_exact(&mut status)).await.unwrap().unwrap();
+    assert!(&status == b"HTTP/1.1 200");
+    // Hold this socket unread past SIGTERM. Web::drop is not the exit oracle.
+    assert!(ref_sys::terminate(web.pid()));
+    assert!(web.wait_exit().await.success());
+    assert_eq!(tab.page.next_close().await.0, 1001);
+    let warnings = web.stderr();
+    assert!(warnings.contains("HTTP drain timed out"));
+    assert!(!warnings.contains("some tabs did not close"));
+    drop(socket);
+}
+
 #[tokio::test]
 async fn large_history_and_images_share_a_tunnel() {
     let _serial = LARGE_CASE.lock().await;

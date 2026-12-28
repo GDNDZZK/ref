@@ -348,6 +348,21 @@ async fn active_slots_are_separate_from_handshakes() {
     let _replacement = tokio::time::timeout(STEP_TIMEOUT, open()).await.unwrap();
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn idle_sigterm_needs_no_drain_timeout() {
+    let env = Env::new("idle-stop");
+    let (mut web, _upstream) = web_with_fake_upstream(&env).await;
+    assert!(ref_sys::terminate(web.pid()));
+    let status = tokio::time::timeout(Duration::from_secs(2), web.wait_exit())
+        .await
+        .expect("idle server waited out shutdown grace");
+    assert!(status.success());
+    let warnings = web.stderr();
+    assert!(!warnings.contains("HTTP drain timed out"));
+    assert!(!warnings.contains("some tabs did not close"));
+}
+
 #[tokio::test]
 async fn backend_cannot_impersonate_bridge_closes() {
     use tokio_tungstenite::tungstenite::protocol::CloseFrame;
