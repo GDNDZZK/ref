@@ -4118,30 +4118,84 @@ async fn notifications(hub: &Arc<Hub>) -> Arc<Conn> {
     conn
 }
 
+const DIAG_PREFIX: &str = "diag-c62b-";
 const DIAG_MAIN: &str = "diag-c62b-main";
 const DIAG_RETRY: &str = "diag-c62b-retry";
 const DIAG_END: &str = "diag-c62b-end";
 
-// Only whole, expected diagnostic fields may carry the synthetic plain markers.
-// This is additional to the unmodified private-material checks, never used on logs.
-fn check_plain_fields(value: &Value, fields: &[(&str, &str)]) {
-    let mut text = value.to_string();
-    for (key, expected) in fields {
-        let field = format!("\"{key}\":{}", json!(expected));
-        text = text.replace(&field, "");
+// Only mask a verified leaf in a disposable copy. The original private-material
+// checks still run on the unmodified output; logs never get an exception.
+fn mask_diagnostic(value: &mut Value, path: &str, expected: &str) {
+    let field = value.pointer_mut(path).expect("missing diagnostic field");
+    assert!(field.as_str() == Some(expected), "unexpected diagnostic field");
+    if expected.contains(DIAG_PREFIX) {
+        *field = Value::Null;
     }
-    assert_private(&text, &["diag-c62b-".into()]);
+}
+
+fn diagnostic_free(value: &Value) -> bool {
+    let text = value.to_string();
+    !text.contains(DIAG_PREFIX)
+        && !percent_encoding::percent_decode_str(&text).decode_utf8_lossy().contains(DIAG_PREFIX)
+}
+
+fn mask_last_assistant(messages: &mut Value, id: &str, expected: &str) {
+    let last = messages.as_array_mut().and_then(|rows| rows.last_mut()).expect("missing tail");
+    assert!(last["role"] == "assistant" && last["id"] == id, "unexpected tail");
+    mask_diagnostic(last, "/error", expected);
+}
+
+fn mask_info(
+    value: &mut Value,
+    info: &ref_proto::SessionInfo,
+    terminal: Option<&str>,
+    retry: Option<&SessionStatus>,
+) {
+    if let Some(expected) = terminal && info.last_error.is_some() {
+        mask_diagnostic(value, "/last_error", expected);
+    }
+    if let Some(SessionStatus::Retrying { error, .. }) = retry && Some(&info.status) == retry {
+        mask_diagnostic(value, "/status/error", error);
+    }
 }
 
 fn check_notes(conn: &Conn, expected: &[(NotifyKind, Option<&str>)], needles: &[String]) {
+    check_session_notes(conn, expected, needles, None, None);
+}
+
+fn check_session_notes(
+    conn: &Conn,
+    expected: &[(NotifyKind, Option<&str>)],
+    needles: &[String],
+    session: Option<&str>,
+    retry: Option<&SessionStatus>,
+) {
     let frames = conn.out.drain();
     assert_private(&json!(frames).to_string(), needles);
-    if let [(_, Some(detail))] = expected {
-        for frame in &frames {
-            if matches!(frame, ServerFrame::Notify { .. }) {
-                check_plain_fields(&json!(frame), &[("detail", detail)]);
+    let terminal = match expected {
+        [(NotifyKind::TurnError, Some(detail))] => Some(*detail),
+        _ => None,
+    };
+    for frame in &frames {
+        let mut value = json!(frame);
+        match frame {
+            ServerFrame::Notify { notify_kind: NotifyKind::TurnError, session_id, .. } => {
+                if let Some(detail) = terminal {
+                    assert!(session.is_none_or(|id| session_id == id));
+                    mask_diagnostic(&mut value, "/detail", detail);
+                }
             }
+            // The notification connection also receives debounced session lists.
+            ServerFrame::Sessions { sessions } => {
+                for (i, info) in sessions.iter().enumerate() {
+                    if session == Some(info.id.as_str()) {
+                        mask_info(&mut value["sessions"][i], info, terminal, retry);
+                    }
+                }
+            }
+            _ => {}
         }
+        assert!(diagnostic_free(&value), "private material in notification frames");
     }
     let found = frames.iter().filter_map(|frame| match frame {
         ServerFrame::Notify { notify_kind, detail, .. } => Some((*notify_kind, detail.as_deref())),
@@ -4154,23 +4208,34 @@ fn check_failed(s: &Arc<Session>, expected: &str, needles: &[String]) {
     let info = s.info();
     assert_private(&json!(info).to_string(), needles);
     assert!(info.last_error.as_deref() == Some(expected));
-    check_plain_fields(&json!(info), &[("last_error", expected)]);
+    let mut value = json!(info);
+    mask_diagnostic(&mut value, "/last_error", expected);
+    assert!(diagnostic_free(&value), "private material in info");
     let history = messages(s);
     let last = history.last().unwrap();
     assert!(last.role == Role::Assistant && last.error.as_deref() == Some(expected));
     assert_private(last.error.as_deref().unwrap(), needles);
+    let mut rows = json!(history);
+    mask_last_assistant(&mut rows, &last.id, expected);
+    assert!(diagnostic_free(&rows), "private material in history");
 }
 
 async fn check_reopen(hub: &Arc<Hub>, s: &Session, expected: &str, needles: &[String]) {
+    let id = s.lock().messages.last().expect("missing assistant").id.clone();
     let conn = hello_conn(hub);
     call(hub, &conn, Request::Close { session_id: s.id.clone() }).await;
     let saved = hub.store.load(&s.id).unwrap_or_else(|_| panic!("readback failed"));
     assert!(saved.info.last_error.as_deref() == Some(expected));
     assert!(saved.messages.last().unwrap().error.as_deref() == Some(expected));
-    let snapshot = call(hub, &conn, attach_request(s, None)).await;
+    let mut stored = json!(saved);
+    mask_diagnostic(&mut stored, "/info/last_error", expected);
+    mask_last_assistant(&mut stored["messages"], &id, expected);
+    assert!(diagnostic_free(&stored), "private material in readback");
+    let mut snapshot = call(hub, &conn, attach_request(s, None)).await;
     assert_private(&snapshot.to_string(), needles);
-    check_plain_fields(&snapshot, &[("last_error", expected), ("error", expected)]);
-    assert!(snapshot["snapshot"]["info"]["last_error"] == expected);
+    mask_diagnostic(&mut snapshot, "/snapshot/info/last_error", expected);
+    mask_last_assistant(&mut snapshot["snapshot"]["messages"], &id, expected);
+    assert!(diagnostic_free(&snapshot), "private material in snapshot");
     let req = Request::Messages {
         session_id: s.id.clone(),
         before: None,
@@ -4178,10 +4243,10 @@ async fn check_reopen(hub: &Arc<Hub>, s: &Session, expected: &str, needles: &[St
         end_seq: Some(saved.messages.len() as u64),
         limit: None,
     };
-    let page = call(hub, &conn, req).await;
+    let mut page = call(hub, &conn, req).await;
     assert_private(&page.to_string(), needles);
-    check_plain_fields(&page, &[("error", expected)]);
-    assert!(page["messages"].as_array().unwrap().last().unwrap()["error"] == expected);
+    mask_last_assistant(&mut page["messages"], &id, expected);
+    assert!(diagnostic_free(&page), "private material in page");
 }
 
 fn rate_limited(message: &str) -> Reply {
@@ -4462,12 +4527,82 @@ async fn retry_diagnostic(hub: &Arc<Hub>, s: &Arc<Session>, conn: &Arc<Conn>) {
     wait_idle(s).await;
 }
 
+fn diagnostic_events_clean(
+    evs: &[SessionEvent],
+    session: &str,
+    last_id: &str,
+    expected: &str,
+    retry: Option<&SessionStatus>,
+    note: Option<&str>,
+) -> bool {
+    let tail = evs.iter().rposition(|ev| matches!(ev, SessionEvent::Message { .. }))
+        .expect("missing terminal message");
+    let mut terminal = None;
+    for (i, event) in evs.iter().enumerate() {
+        let mut value = json!(event);
+        match event {
+            SessionEvent::Message { message } if i == tail => {
+                assert!(message.role == Role::Assistant && message.id == last_id, "unexpected assistant");
+                mask_diagnostic(&mut value, "/message/error", expected);
+            }
+            SessionEvent::Error { .. } => {
+                mask_diagnostic(&mut value, "/text", expected);
+                terminal = Some(expected);
+            }
+            SessionEvent::Info { info } if info.id == session => {
+                mask_info(&mut value["info"], info, terminal, retry);
+            }
+            SessionEvent::CompactionStream { reset: true, done: false, note: Some(_), .. } => {
+                if let Some(note) = note {
+                    mask_diagnostic(&mut value, "/note", note);
+                }
+            }
+            _ => {}
+        }
+        if !diagnostic_free(&value) {
+            return false;
+        }
+    }
+    true
+}
+
+fn check_diagnostic_field_controls() {
+    let expected = format!("HTTP 429: {DIAG_END}");
+    let mut last = history_text("tail");
+    last.role = Role::Assistant;
+    last.error = Some(expected.clone());
+    let mut evs = vec![
+        SessionEvent::Message { message: last.clone() },
+        SessionEvent::Error { text: expected.clone() },
+    ];
+    let clean = |events: &[SessionEvent]| {
+        diagnostic_events_clean(events, "session", &last.id, &expected, None, None)
+    };
+    assert!(clean(&evs), "diagnostic event control");
+    evs.push(SessionEvent::Delta {
+        message_id: last.id.clone(),
+        index: 0,
+        delta: ref_proto::Delta::Text { text: expected.clone() },
+    });
+    assert!(!clean(&evs), "same-text delta accepted");
+    evs.pop();
+    let mut earlier = last.clone();
+    earlier.id = "earlier".into();
+    evs.insert(0, SessionEvent::Message { message: earlier.clone() });
+    assert!(!clean(&evs), "earlier message event accepted");
+    let mut rows = json!([earlier, last]);
+    mask_last_assistant(&mut rows, &last.id, &expected);
+    assert!(!diagnostic_free(&rows), "earlier message error accepted");
+}
+
 fn check_terminal(
     s: &Arc<Session>,
     notes: &Conn,
     evs: &[SessionEvent],
     expected: &str,
     needles: &[String],
+    retry: Option<&SessionStatus>,
+    note: Option<&str>,
 ) {
     assert_private(&json!(evs).to_string(), needles);
     let errors = evs.iter().filter_map(|event| match event {
@@ -4477,11 +4612,14 @@ fn check_terminal(
     assert!(errors.eq([expected]));
     assert!(evs.iter().any(|event| matches!(event, SessionEvent::Info { info }
         if info.status.is_idle() && info.last_error.as_deref() == Some(expected))));
-    assert!(evs.iter().any(|event| matches!(event, SessionEvent::Message { message }
-        if message.role == Role::Assistant && message.error.as_deref() == Some(expected))));
+    let last_id = s.lock().messages.last().expect("missing assistant").id.clone();
+    assert!(
+        diagnostic_events_clean(evs, &s.id, &last_id, expected, retry, note),
+        "private material in events"
+    );
     assert!(s.info().status.is_idle());
     check_failed(s, expected, needles);
-    check_notes(notes, &[(NotifyKind::TurnError, Some(expected))], needles);
+    check_session_notes(notes, &[(NotifyKind::TurnError, Some(expected))], needles, Some(&s.id), retry);
 }
 
 async fn option_diagnostic(
@@ -4546,8 +4684,7 @@ async fn option_diagnostic(
         needles.retain(|n| n != DIAG_END);
     }
     let evs = events(&conn);
-    check_terminal(&s, &notes, &evs, expected, &needles);
-    check_plain_fields(&json!(evs), &[("error", expected), ("last_error", expected), ("text", expected)]);
+    check_terminal(&s, &notes, &evs, expected, &needles, None, None);
     check_reopen(&hub, &s, expected, &needles).await;
     assert_private(&log.take(), &diagnostic_needles());
     !overprotected
@@ -4629,7 +4766,7 @@ async fn option_sources(log: &PrivateLog, options: Value) {
             assert!(evs.iter().any(|e| matches!(e, SessionEvent::Info { info }
                 if matches!(&info.status, SessionStatus::Retrying { error, .. } if error == PUBLIC_RATE))));
         }
-        check_terminal(&s, &notes, &evs, PUBLIC_RATE, &needles);
+        check_terminal(&s, &notes, &evs, PUBLIC_RATE, &needles, None, None);
         assert_private(&log.take(), &needles);
     }
 }
@@ -4639,6 +4776,7 @@ async fn attachment_plain_option_diagnostics() {
     let Some(log) = private_process("attachment_plain_option_diagnostics").await else {
         return;
     };
+    check_diagnostic_field_controls();
     let include = encrypted_include();
     let mut mismatches = 0;
     for api in [OpenAIChat, OpenAIResponses, Anthropic] {
@@ -4997,7 +5135,14 @@ async fn text_overflow(
     if !summary_protected && !overprotected {
         needles.retain(|n| n != DIAG_RETRY && n != DIAG_END);
     }
-    check_notes(&notes, &[], &needles);
+    let (retry, end) = if summary_protected || overprotected {
+        (PUBLIC_RATE.into(), PUBLIC_RATE.into())
+    } else {
+        (format!("HTTP 429: {DIAG_RETRY}"), format!("HTTP 429: {DIAG_END}"))
+    };
+    let retry_error = format!("Compaction failed: {retry}");
+    assert!(matches!(&status, SessionStatus::Retrying { error, .. } if error == &retry_error));
+    check_session_notes(&notes, &[], &needles, Some(&s.id), Some(&status));
     retry_diagnostic(&hub, &s, &conn).await;
     let bodies = m.bodies();
     assert!(bodies.len() == 4 && bodies[0]["model"] == "m" && bodies[1]["model"] == "m");
@@ -5012,15 +5157,8 @@ async fn text_overflow(
     }
     assert!(messages(&s).len() == 4 && messages(&s).iter().all(|m| m.source != MessageSource::Compaction));
     let main = if main_protected { PUBLIC_LIMIT.into() } else { format!("HTTP 413: {DIAG_MAIN}") };
-    let (retry, end) = if summary_protected || overprotected {
-        (PUBLIC_RATE.into(), PUBLIC_RATE.into())
-    } else {
-        (format!("HTTP 429: {DIAG_RETRY}"), format!("HTTP 429: {DIAG_END}"))
-    };
-    let retry_error = format!("Compaction failed: {retry}");
     let note = format!("Retrying after error (attempt 1): {retry}");
     let failure = format!("Context window exceeded ({main}) and compaction failed: {end}");
-    assert!(matches!(&status, SessionStatus::Retrying { error, .. } if error == &retry_error));
     let evs = events(&conn);
     check_compaction(&evs, &needles, &note, Some(&failure));
     let steps = evs.iter().filter_map(|event| match event {
@@ -5034,11 +5172,7 @@ async fn text_overflow(
     let mut steps: Vec<_> = steps.collect();
     steps.dedup(); // Info can repeat while a title completes.
     assert!(steps == [0, 1, 2, 3, 4]);
-    check_terminal(&s, &notes, &evs, &failure, &needles);
-    check_plain_fields(&json!(evs), &[
-        ("note", &note), ("error", &retry_error), ("error", &failure),
-        ("text", &failure), ("last_error", &failure),
-    ]);
+    check_terminal(&s, &notes, &evs, &failure, &needles, Some(&status), Some(&note));
     check_reopen(&hub, &s, &failure, &needles).await;
     assert_private(&log.take(), &diagnostic_needles());
     assert!(!overprotected, "F2_SUMMARY_OVERPROTECTED");
@@ -5074,7 +5208,7 @@ async fn retry_scope_is_sticky(log: &PrivateLog) {
         if !protected {
             needles.retain(|n| n == DIAG_MAIN);
         }
-        check_notes(&notes, &[], &needles);
+        check_session_notes(&notes, &[], &needles, Some(&s.id), Some(&status));
         {
             // Test-only source weakening at the retry barrier. No production edit API.
             let mut st = s.lock();
@@ -5095,10 +5229,7 @@ async fn retry_scope_is_sticky(log: &PrivateLog) {
         assert!(user.len() == 1 && user[0]["content"] == "sticky-probe");
         let evs = events(&conn);
         assert!(evs.iter().any(|e| matches!(e, SessionEvent::Info { info } if info.status == status)));
-        check_terminal(&s, &notes, &evs, &end, &needles);
-        check_plain_fields(&json!(evs), &[
-            ("error", &retry), ("error", &end), ("text", &end), ("last_error", &end),
-        ]);
+        check_terminal(&s, &notes, &evs, &end, &needles, Some(&status), None);
         assert_private(&log.take(), &diagnostic_needles());
     }
 }
