@@ -128,8 +128,9 @@ pub(crate) fn data_values(data: &str) -> Vec<Value> {
         .filter(|l| !l.is_empty() && *l != "[DONE]")
         .filter_map(|l| match serde_json::from_str(l) {
             Ok(v) => Some(v),
-            Err(e) => {
-                tracing::debug!(line = l, error = %e, "skipping unparseable SSE data line");
+            Err(_) => {
+                // A malformed line can echo private request data.
+                tracing::debug!("skipping unparseable SSE data line");
                 None
             }
         })
