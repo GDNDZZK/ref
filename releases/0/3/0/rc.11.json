@@ -1,0 +1,154 @@
+{
+  "tag": "v0.3.0-rc.11",
+  "name": "v0.3.0-rc.11",
+  "published_at": "2026-12-28T12:30:00Z",
+  "prerelease": true,
+  "html_url": "https://github.com/GDNDZZK/ref/releases/tag/v0.3.0-rc.11",
+  "body": "# ref 0.3.0-rc.11\n\nChanges since `v0.3.0-rc.10`:\n\n- **Preview Markdown images in assistant replies (`ref-server`, `ref-gui`, `ref-web`).**\n  - Once a reply finishes normally, images load as they come into view, including in history and split view. Click a thumbnail to enlarge it and browse other images and attachments. Failed previews can be retried. Ordinary links, code and HTML image tags do not trigger previews.\n  - JPEG, PNG, GIF and WebP are supported up to 20 MiB per image, subject to decoding limits. The GUI shows still frames. Download links must return an image, not a sharing or sign-in page.\n- **Privacy: opening a reply can now trigger file reads and network requests on the server.** Read-only observers cannot request new previews.\n  - Absolute paths and `file:///` refer to the server. Relative paths start in the session's working directory. The same `read` rules apply **inside and outside that directory**. With the default allow policy, people with full session access may see readable images outside the project. Previews are not historical snapshots.\n  - Public HTTPS images and each redirect require `webfetch` permission. Each site can see the server's outbound IP, the request time and its own URL parameters. Tracking links can reveal when you read a reply. Setting `read` or `webfetch` to `ask` or `deny` blocks the corresponding preview without prompting and also affects the tool itself.\n- **Scroll long questions and drafts in short GUI panes (`ref-gui`).**\n  - Question text and choices scroll together instead of covering the hints, *Ignore* button, status line or input box. The multiline editor fits the remaining height and scrolls vertically. If even the minimum controls cannot fit together, scroll the lower part of the pane to reach them.\n\n---\n\n# ref 0.3.0-rc.11（简体中文）\n\n相比 `v0.3.0-rc.10` 的本次改动：\n\n- **自动预览助手回答中的 Markdown 图片（`ref-server`、`ref-gui`、`ref-web`）。**\n  - 回答正常结束后，图片进入可见区域时自动加载，历史会话和分屏也适用。点击缩略图可放大，在正文图片和附件间翻页。加载失败可重试。普通链接、代码和 HTML 图片标签不会触发预览。\n  - 支持 JPEG、PNG、GIF 和 WebP，单图上限 20 MiB，另有解码资源限制。桌面端显示静帧。下载链接需要直接返回图片，不能是分享页或登录页。\n- **隐私变化：查看回答可能触发服务器读文件或访问外部网站。** 只读观察者不能请求新预览。\n  - 绝对路径和 `file:///` 指向服务器上的文件，相对路径以服务端会话工作目录为准。**工作目录内外**沿用同一套 `read` 权限。默认允许时，拥有会话完整访问权限的人也可能看到项目外可读的图片。预览不是历史快照。\n  - 公网 HTTPS 图片和每次跳转都需要 `webfetch` 允许。各站点能看到服务器出口 IP、请求时间和发给它的网址参数。跟踪链接可能暴露你阅读回答的时间。将 `read` 或 `webfetch` 设为 `ask` 或 `deny` 可阻止相应预览，不弹授权框，也会影响同名工具。\n- **分屏高度较小时，长提问和多行输入可上下滚动（`ref-gui`）。**\n  - 题干和选项一起滚动，不再遮住提示、“忽略”按钮、状态栏或输入框。多行输入框按剩余高度调整，内容超出时可在框内上下滚动。高度极小时，可滚动当前分块的底部区域来操作各个控件。\n",
+  "assets": [
+    {
+      "name": "ref-all-v0.3.0-rc.11-aarch64-apple-darwin.tar.gz",
+      "size": 75181040,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.11/ref-all-v0.3.0-rc.11-aarch64-apple-darwin.tar.gz",
+      "sha256": "1549693f3459e0b9b8cf1fb0ceed688d83efadd5f84f742b40db3265936c422a"
+    },
+    {
+      "name": "ref-all-v0.3.0-rc.11-aarch64-pc-windows-msvc.zip",
+      "size": 66417697,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.11/ref-all-v0.3.0-rc.11-aarch64-pc-windows-msvc.zip",
+      "sha256": "bf75b99c3a6cc097f452ea0ac6a5b4522e4c8aa6cb526d25938140084700e7f6"
+    },
+    {
+      "name": "ref-all-v0.3.0-rc.11-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 81115356,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.11/ref-all-v0.3.0-rc.11-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "c74fd3b4fd1fb7f485c62b4f3926955b45c616c4b878e4d4159a9537729b8791"
+    },
+    {
+      "name": "ref-all-v0.3.0-rc.11-x86_64-apple-darwin.tar.gz",
+      "size": 77145737,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.11/ref-all-v0.3.0-rc.11-x86_64-apple-darwin.tar.gz",
+      "sha256": "2b118d3fa957fa0ff9aced2de5b9602f2ed376b7deac3d20f05205796562d405"
+    },
+    {
+      "name": "ref-all-v0.3.0-rc.11-x86_64-pc-windows-msvc.zip",
+      "size": 64478457,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.11/ref-all-v0.3.0-rc.11-x86_64-pc-windows-msvc.zip",
+      "sha256": "a18bb4472cc611734ea3406cc429c3182a6fe87018f83ff0a67e1825735a173b"
+    },
+    {
+      "name": "ref-all-v0.3.0-rc.11-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 82309530,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.11/ref-all-v0.3.0-rc.11-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "615154b7be0e53bd565ba4d846a9e4eff64efb2da17d5864bb06b58060949afd"
+    },
+    {
+      "name": "ref-gui-v0.3.0-rc.11-aarch64-apple-darwin.tar.gz",
+      "size": 63316701,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.11/ref-gui-v0.3.0-rc.11-aarch64-apple-darwin.tar.gz",
+      "sha256": "3300fd99980f0c2116e7e40bf659504e97e63c2b52a95624570e19ad46b02513"
+    },
+    {
+      "name": "ref-gui-v0.3.0-rc.11-aarch64-pc-windows-msvc.zip",
+      "size": 55119341,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.11/ref-gui-v0.3.0-rc.11-aarch64-pc-windows-msvc.zip",
+      "sha256": "5faac5038ae48c308b7b2d2ca12dd537ec11db7880fa1522a19b143271a27502"
+    },
+    {
+      "name": "ref-gui-v0.3.0-rc.11-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 68926461,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.11/ref-gui-v0.3.0-rc.11-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "997c2ddcd85335215967a8c33d200b39f0aceb882c175d944fe00dace8f9037b"
+    },
+    {
+      "name": "ref-gui-v0.3.0-rc.11-x86_64-apple-darwin.tar.gz",
+      "size": 65133391,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.11/ref-gui-v0.3.0-rc.11-x86_64-apple-darwin.tar.gz",
+      "sha256": "1ff975c5d8642ea2b719e6558c62147926529aa045a83da08435ccc50e4e7883"
+    },
+    {
+      "name": "ref-gui-v0.3.0-rc.11-x86_64-pc-windows-msvc.zip",
+      "size": 52909495,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.11/ref-gui-v0.3.0-rc.11-x86_64-pc-windows-msvc.zip",
+      "sha256": "ccf326735151b20829570f6c6b6dd92007dfef991aba5c8140e08a49e9a5a8e0"
+    },
+    {
+      "name": "ref-gui-v0.3.0-rc.11-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 69636519,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.11/ref-gui-v0.3.0-rc.11-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "2b899e481940c7104dc37c92b3e504f6d4a461a48785bebffd84fba86aff0d14"
+    },
+    {
+      "name": "ref-tui-v0.3.0-rc.11-aarch64-apple-darwin.tar.gz",
+      "size": 16426947,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.11/ref-tui-v0.3.0-rc.11-aarch64-apple-darwin.tar.gz",
+      "sha256": "b8f78f226845e6d33ededfdc695a9ea0eda87b30c20c67a4af9c6fed8a74714c"
+    },
+    {
+      "name": "ref-tui-v0.3.0-rc.11-aarch64-pc-windows-msvc.zip",
+      "size": 16114263,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.11/ref-tui-v0.3.0-rc.11-aarch64-pc-windows-msvc.zip",
+      "sha256": "ff607e43c686a162f7bacceb59f258bf75b90b6e7c769ae6bf3165024f2875f0"
+    },
+    {
+      "name": "ref-tui-v0.3.0-rc.11-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 17031592,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.11/ref-tui-v0.3.0-rc.11-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "6ad9e35d61dc7e27e8c7e7efefdb980fffc029e67a222e1b8e78a07a0c85dfde"
+    },
+    {
+      "name": "ref-tui-v0.3.0-rc.11-x86_64-apple-darwin.tar.gz",
+      "size": 17211769,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.11/ref-tui-v0.3.0-rc.11-x86_64-apple-darwin.tar.gz",
+      "sha256": "7caec00e54aca06cb16b4bbb577865a343ea89398bb62d95997c54be9b6fe465"
+    },
+    {
+      "name": "ref-tui-v0.3.0-rc.11-x86_64-pc-windows-msvc.zip",
+      "size": 17002675,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.11/ref-tui-v0.3.0-rc.11-x86_64-pc-windows-msvc.zip",
+      "sha256": "2e3a2fd31365fa46547631398318cf43feddf539d0a2bea0ff59a68ad4d01e85"
+    },
+    {
+      "name": "ref-tui-v0.3.0-rc.11-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 18022316,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.11/ref-tui-v0.3.0-rc.11-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "d259944c265f576613677ff2ee78ddd457e2cc81ebec89853b8b04d5e187bbc9"
+    },
+    {
+      "name": "ref-web-v0.3.0-rc.11-aarch64-apple-darwin.tar.gz",
+      "size": 20659134,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.11/ref-web-v0.3.0-rc.11-aarch64-apple-darwin.tar.gz",
+      "sha256": "1ec0d141ef481a086945246c6927ac7e8374a1a64b1284f016bf412539ac3c87"
+    },
+    {
+      "name": "ref-web-v0.3.0-rc.11-aarch64-pc-windows-msvc.zip",
+      "size": 20458397,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.11/ref-web-v0.3.0-rc.11-aarch64-pc-windows-msvc.zip",
+      "sha256": "6cd48cd45d9daef6165112f5e39400604ec966196b907eb2c40599aa00e3c844"
+    },
+    {
+      "name": "ref-web-v0.3.0-rc.11-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 20983358,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.11/ref-web-v0.3.0-rc.11-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "fae452f9e8aacb922d1e243b77bed462ac80bb830496a6e72ca61b06f3042fe5"
+    },
+    {
+      "name": "ref-web-v0.3.0-rc.11-x86_64-apple-darwin.tar.gz",
+      "size": 21596570,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.11/ref-web-v0.3.0-rc.11-x86_64-apple-darwin.tar.gz",
+      "sha256": "438ee0be271a3cdcd9583d85632187cdf70152ba5ab7fe3e45e2b22882adb05d"
+    },
+    {
+      "name": "ref-web-v0.3.0-rc.11-x86_64-pc-windows-msvc.zip",
+      "size": 21180771,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.11/ref-web-v0.3.0-rc.11-x86_64-pc-windows-msvc.zip",
+      "sha256": "5bb2d7766c72bd3e280fd9bfd7b4d3155c15f7471b291ee4be3188965083d619"
+    },
+    {
+      "name": "ref-web-v0.3.0-rc.11-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 21992477,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.11/ref-web-v0.3.0-rc.11-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "572d5a884cc6e84d0f8c4af4e407d8341bc7855a1c4b7918d81faa41a6a4dc27"
+    }
+  ]
+}
