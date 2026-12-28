@@ -64,9 +64,7 @@ function Assert-Fixture {
     if ($local -cnotmatch '\A[A-Za-z]:\\' -or $PSScriptRoot -ine "$inputs\$name\scripts\windows" -or
         $Work -cnotmatch ('\A' + [regex]::Escape($local) + '\\RefTest-[0-9]+\\evidence\z')) { throw 'Wrong fixture root' }
     Assert-LocalDirectory $PSScriptRoot
-    $root = [IO.Path]::GetDirectoryName($Work)
-    Assert-LocalDirectory $root
-    Assert-Private $root $user.User
+    Assert-LocalDirectory ([IO.Path]::GetDirectoryName($Work))
 }
 
 function Assert-Private([string] $Root, [Security.Principal.SecurityIdentifier] $Owner) {
@@ -85,28 +83,86 @@ function Initialize-Reader {
     # In-memory only. CreateDirectoryW must fail on an existing directory, including a short-name alias.
     Add-Type -TypeDefinition @'
 using System;
+using System.Collections.Generic;
 using System.ComponentModel;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using Microsoft.Win32.SafeHandles;
 
-public static class PortableEvidence {
+public sealed class PortableEvidence : IDisposable {
+    readonly Dictionary<string, SafeFileHandle> directories = new(StringComparer.Ordinal);
+    readonly string fixture;
+
+    public PortableEvidence(string fixture) {
+        this.fixture = fixture;
+        Pin(fixture);
+    }
+
+    public void Dispose() {
+        foreach (var handle in directories.Values) handle.Dispose();
+        directories.Clear();
+    }
+
+    [DllImport("kernel32.dll", CharSet=CharSet.Unicode, ExactSpelling=true, SetLastError=true)]
+    static extern SafeFileHandle CreateFileW(string path, uint access, FileShare share, IntPtr security,
+        FileMode mode, uint flags, IntPtr template);
+
     [DllImport("kernel32.dll", CharSet=CharSet.Unicode, ExactSpelling=true, SetLastError=true)]
     static extern bool CreateDirectoryW(string path, IntPtr security);
-
-    public static void NewDirectory(string path) {
-        if (!CreateDirectoryW(path, IntPtr.Zero)) throw new Win32Exception();
-    }
 
     [StructLayout(LayoutKind.Explicit, Size=52)] // BY_HANDLE_FILE_INFORMATION
     struct FileInfoNative {
         [FieldOffset(0)] public FileAttributes Attributes;
+        [FieldOffset(28)] public uint Volume;
         [FieldOffset(40)] public uint Links;
+        [FieldOffset(44)] public uint IndexHigh;
+        [FieldOffset(48)] public uint IndexLow;
     }
 
     [DllImport("kernel32.dll", SetLastError=true)]
     static extern bool GetFileInformationByHandle(SafeFileHandle handle, out FileInfoNative info);
+
+    const uint ListDirectory = 0x1, ReadAttributes = 0x80;
+    const uint BackupSemantics = 0x02000000, OpenReparsePoint = 0x00200000;
+
+    static SafeFileHandle OpenDirectory(string path, uint access, FileShare share) =>
+        CreateFileW(path, access, share, IntPtr.Zero, FileMode.Open, BackupSemantics | OpenReparsePoint, IntPtr.Zero);
+
+    static (uint, uint, uint) DirectoryId(SafeFileHandle handle) {
+        if (handle.IsInvalid || !GetFileInformationByHandle(handle, out var info)) throw new Win32Exception();
+        const FileAttributes mask = FileAttributes.Directory | FileAttributes.ReparsePoint;
+        if ((info.Attributes & mask) != FileAttributes.Directory || (info.IndexHigh | info.IndexLow) == 0)
+            throw new IOException();
+        return (info.Volume, info.IndexHigh, info.IndexLow);
+    }
+
+    void Pin(string path) {
+        // ListDirectory participates in share checks; a metadata-only guard would not deny rename.
+        var handle = OpenDirectory(path, ListDirectory | ReadAttributes, FileShare.Read);
+        try {
+            DirectoryId(handle);
+            directories.Add(path, handle);
+        } catch { handle.Dispose(); throw; }
+    }
+
+    public void CheckDirectory(string path) {
+        var guard = directories[path];
+        if (path != fixture) CheckDirectory(Path.GetDirectoryName(path));
+        using var current = OpenDirectory(path, ReadAttributes, FileShare.ReadWrite | FileShare.Delete);
+        if (DirectoryId(current) != DirectoryId(guard)) throw new IOException();
+    }
+
+    public void NewDirectory(string path) {
+        CheckDirectory(Path.GetDirectoryName(path));
+        if (!CreateDirectoryW(path, IntPtr.Zero)) throw new Win32Exception();
+        Pin(path);
+    }
+
+    public FileStream CreateNew(string path) {
+        CheckDirectory(Path.GetDirectoryName(path));
+        return new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+    }
 
     public static FileStream Lock(string path) {
         if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0) throw new IOException();
@@ -188,11 +244,11 @@ public static class PortableEvidence {
     }
 
     // Never let the archiver choose filesystem destinations. Check stream boundaries against every CRC.
-    public static string WriteEntry(Stream input, string path, int size, uint expectedCrc) {
+    public string WriteEntry(Stream input, string path, int size, uint expectedCrc) {
         var data = new byte[size];
         input.ReadExactly(data);
         if (Crc(data, 0, size) != expectedCrc) throw new InvalidDataException();
-        using (var file = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+        using (var file = CreateNew(path))
             file.Write(data, 0, size);
         return Convert.ToHexString(SHA256.HashData(data)).ToLowerInvariant();
     }
@@ -225,7 +281,7 @@ function Receive-Asset {
         if ($response.StatusCode -ne [Net.HttpStatusCode]::OK -or $response.Content.Headers.ContentLength -ne $asset.bytes) {
             throw 'Incomplete release asset'
         }
-        $file = [IO.File]::Open($sourcePath, 'CreateNew', 'Write', 'None')
+        $file = $storage.CreateNew($sourcePath)
         try { $response.Content.ReadAsStream().CopyTo($file) } finally { $file.Dispose() }
     } finally {
         if ($response) { $response.Dispose() }
@@ -338,7 +394,7 @@ function New-Slice([byte[]] $Bytes, [hashtable] $Signature) {
     }
     $region = [IO.MemoryStream]::new($Bytes, $start, $length, $false)
     try { $digest = Get-Hash $region } finally { $region.Dispose() }
-    $out = [IO.File]::Open($slicePath, 'CreateNew', 'Write', 'None')
+    $out = $storage.CreateNew($slicePath)
     try { $out.Write($Bytes, $start, $length) } finally { $out.Dispose() }
     return @{
         start = $start; nextOffset = $offset; nextSize = $size; nextStart = $next; end = $end; bytes = $length
@@ -501,13 +557,13 @@ function Read-Index([string] $Listing, [int] $Length) {
 }
 
 function Write-ReferenceTree([IO.Stream] $Stream, [hashtable] $Index) {
-    [PortableEvidence]::NewDirectory($tree)
+    $storage.NewDirectory($tree)
     foreach ($path in $Index.paths) {
-        if ($Index.items[$path].directory) { [PortableEvidence]::NewDirectory("$tree\$($path.Replace('/', '\'))") }
+        if ($Index.items[$path].directory) { $storage.NewDirectory("$tree\$($path.Replace('/', '\'))") }
     }
     foreach ($file in $Index.files) {
-        $path = [IO.Path]::Combine($tree, $file.path)
-        $file.sha256 = [PortableEvidence]::WriteEntry($Stream, $path, $file.size, $file.crc)
+        $path = [IO.Path]::Combine($tree, $file.path.Replace('/', '\'))
+        $file.sha256 = $storage.WriteEntry($Stream, $path, $file.size, $file.crc)
     }
     if ($Stream.ReadByte() -ne -1) { throw 'Extra unpacked data' }
 }
@@ -518,6 +574,7 @@ function Assert-ReferenceTree([hashtable] $Index) {
     $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     while ($pending.Count) {
         $directory = $pending.Pop()
+        $storage.CheckDirectory($directory)
         [PortableEvidence]::CheckStreams($directory, $true)
         foreach ($path in [IO.Directory]::EnumerateFileSystemEntries($directory)) {
             $relative = $path.Substring($tree.Length + 1).Replace('\', '/')
@@ -616,12 +673,16 @@ function Get-RuntimeEvidence([hashtable] $Index) {
 }
 
 $phase = 'fixture'
-$tool = $source = $slice = $null
+$storage = $tool = $source = $slice = $null
 try {
     Assert-Fixture
     Initialize-Reader
-    [PortableEvidence]::NewDirectory($Work)
-    Assert-Private $Work ([Security.Principal.WindowsIdentity]::GetCurrent().User)
+    $fixture = [IO.Path]::GetDirectoryName($Work)
+    $storage = [PortableEvidence]::new($fixture)
+    $owner = [Security.Principal.WindowsIdentity]::GetCurrent().User
+    Assert-Private $fixture $owner
+    $storage.NewDirectory($Work)
+    Assert-Private $Work $owner
     $phase = 'archive tool identity'
     $tool = [PortableEvidence]::Lock($reader)
     if ($tool.Length -ne 602112 -or (Get-Hash $tool) -cne $readerSHA256) { throw 'Untrusted tool' }
@@ -680,5 +741,5 @@ try {
     if ($_.Exception.Message -cmatch '\AReview candidate: observed S=[0-9]+\z') { throw }
     throw "PortableGit evidence blocked: $phase"
 } finally {
-    foreach ($lock in $slice, $source, $tool) { if ($lock) { $lock.Dispose() } }
+    foreach ($lock in $slice, $source, $tool, $storage) { if ($lock) { $lock.Dispose() } }
 }
