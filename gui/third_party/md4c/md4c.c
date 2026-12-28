@@ -2261,6 +2261,13 @@ md_is_link_reference_definition(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lin
 
     /* Success. */
     ctx->n_ref_defs++;
+    if(ctx->parser.ref_definition_line != NULL) {
+        MD_SIZE i;
+        for(i = 0; i <= line_index; i++) {
+            ctx->parser.ref_definition_line(STR(lines[i].beg),
+                    lines[i].end - lines[i].beg, ctx->userdata);
+        }
+    }
     return line_index + 1;
 
 abort:

@@ -380,6 +380,10 @@ typedef struct MD_PARSER {
     /* Reserved. Set to NULL.
      */
     void (*syntax)(void);
+
+    /* Local extension: report lines of valid reference definitions without
+     * list or quote prefixes, in document order. Optional (may be NULL). */
+    void (*ref_definition_line)(const MD_CHAR*, MD_SIZE, void* userdata);
 } MD_PARSER;
 
 

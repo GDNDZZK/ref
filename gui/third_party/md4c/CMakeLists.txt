@@ -1,4 +1,7 @@
-# Vendored md4c 0.5.2 with one local patch in md_collect_marks: only "~~" marks strikethrough (a single "~" stays text). Re-apply it when upgrading.
+# Vendored md4c 0.5.2 with two local patches. Re-apply both when upgrading:
+# - md_collect_marks: only "~~" marks strikethrough (a single "~" stays text).
+# - MD_PARSER::ref_definition_line: share resolved reference definitions between split blocks.
+#   Local ABI only: always zero-initialize MD_PARSER and rebuild all callers.
 # Source: https://github.com/mity/md4c/archive/refs/tags/release-0.5.2.tar.gz
 # Tarball SHA256: 55d0111d48fb11883aaee91465e642b8b640775a4d6993c2d0e7a8092758ef21
 
