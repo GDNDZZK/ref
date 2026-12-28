@@ -1997,8 +1997,10 @@ FocusScope {
 				}
 
 				Instantiator {
-					active: dialog.activeTextEdit.visible && dialog.activeTextEdit.length <= TextEditSupport.maxHighlightChars
+					active: panel.shown && jsonScroller.visible
 						&& dialog.editor.rawText.length <= TextEditSupport.maxHighlightChars
+						&& (dialog.showingPreview ? dialog.previewText.length : dialog.lastEditorText.length)
+							<= TextEditSupport.maxHighlightChars
 					delegate: SyntaxHighlighter {
 						textEdit: dialog.activeTextEdit
 						definition: "JSON"
