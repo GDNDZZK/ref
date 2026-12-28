@@ -327,7 +327,8 @@ async fn mock_isolation_and_revalidation_in_flight() {
     let mut info: ref_proto::SessionInfo = serde_json::from_value(fixture["info"].clone()).unwrap();
     info.cwd = cwd.to_str().unwrap().into();
     let text = "![](inside) ![](../outside) ![](../absent) ![](https://img.example/test)";
-    let mut msg = crate::session::user_message(ref_proto::MessageSource::Human, text.into(), vec![]);
+    let mut msg =
+        crate::session::user_message(ref_proto::MessageSource::Human, text.into(), vec![]);
     msg.role = Role::Assistant;
     msg.time_end = Some(1);
     let cfg = Arc::new(Config::default());
@@ -389,10 +390,16 @@ fn windows_normalizes_read_rules_without_changing_tools() {
     };
     assert_eq!(cfg.preview_read_for("build", r"C:\dir\file"), Action::Allow);
     assert_eq!(cfg.preview_read_for("build", r"C:\dir\secret"), Action::Ask);
-    assert_eq!(cfg.permission_for("build", "read", r"C:\dir\file"), Action::Deny);
+    assert_eq!(
+        cfg.permission_for("build", "read", r"C:\dir\file"),
+        Action::Deny
+    );
     let rules = json!({"read":{r"C:\dir\*":"ask", r"C:\dir\secret":"allow"}});
     let agent = cfg.agents.entry("build".into()).or_default();
     agent.permission = ref_config::PermissionRules::from_value(&rules).0;
     assert_eq!(cfg.preview_read_for("build", "C:/dir/file"), Action::Ask);
-    assert_eq!(cfg.preview_read_for("build", "C:/dir/secret"), Action::Allow);
+    assert_eq!(
+        cfg.preview_read_for("build", "C:/dir/secret"),
+        Action::Allow
+    );
 }

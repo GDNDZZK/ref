@@ -108,7 +108,10 @@ pub(super) fn read_local(
     check(cfg, agent, &input)?;
     if let Some(root) = sandbox {
         let relative = input.strip_prefix(root).map_err(|_| Permission)?;
-        if relative.components().any(|c| c == std::path::Component::ParentDir) {
+        if relative
+            .components()
+            .any(|c| c == std::path::Component::ParentDir)
+        {
             return Err(Permission);
         }
     }

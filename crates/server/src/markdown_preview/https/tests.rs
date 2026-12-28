@@ -213,7 +213,11 @@ async fn revoked_context_and_denied_origins_issue_no_get() {
         let checks = Cell::new(0);
         let recheck = || {
             checks.set(checks.get() + 1);
-            std::future::ready(if checks.get() == stop { Err(Unbound) } else { Ok(()) })
+            std::future::ready(if checks.get() == stop {
+                Err(Unbound)
+            } else {
+                Ok(())
+            })
         };
         let url = parse(ORIGIN).unwrap();
         let result = follow(url, ORIGIN.into(), &cfg, "build", &mock, recheck).await;

@@ -731,7 +731,9 @@ mod tests {
             image_id,
         };
         send_frame(&mut ws, 3, preview).await;
-        tokio::time::timeout(wait, entered.notified()).await.unwrap();
+        tokio::time::timeout(wait, entered.notified())
+            .await
+            .unwrap();
         send_frame(&mut ws, 4, Request::Ping).await;
         let (id, ok, _, _) = next_response(&mut ws, wait).await;
         assert_eq!((id, ok), (4, true));

@@ -186,7 +186,9 @@ impl PermissionRules {
 
     #[cfg(windows)]
     pub(crate) fn evaluate_path(&self, path: &str) -> Option<Action> {
-        self.matching_action("read", |pattern| glob_match(&pattern.replace('\\', "/"), path))
+        self.matching_action("read", |pattern| {
+            glob_match(&pattern.replace('\\', "/"), path)
+        })
     }
 
     fn matching_action(&self, tool: &str, matches: impl Fn(&str) -> bool) -> Option<Action> {
