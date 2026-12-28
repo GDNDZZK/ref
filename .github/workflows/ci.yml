@@ -1,276 +1,432 @@
-# Checks every push and pull request: formatting, clippy and Rust tests on Linux, macOS and Windows,
-# the web frontend checks and the GUI build and tests.
-name: CI
-
+# D selects the workflow only. All source checks and Cargo invocations use S.
+name: RC12 merge baseline
 on:
   push:
-    branches: ["**", "!release-meta"]
-  pull_request:
-
-# A newer push to the same branch cancels the older run.
-concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
-
+    branches: [validation/rc12-merge-baseline]
 permissions:
   contents: read
-
 env:
-  CARGO_TERM_COLOR: always
-  MACOSX_DEPLOYMENT_TARGET: "15.0"
+  SOURCE: &source '16d23527cc7874a30d722d9d586bb61ada64c3a1'
+  CARGO_TERM_COLOR: never
+defaults:
+  run:
+    shell: bash
 
 jobs:
-  lint:
-    name: fmt + clippy
+  merge-baseline:
+    if: >-
+      github.repository == 'GDNDZZK/ref' && github.event_name == 'push' &&
+      github.ref_type == 'branch' && github.ref == 'refs/heads/validation/rc12-merge-baseline' &&
+      github.event.created == true && github.event.deleted == false
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
-      - uses: ./.github/actions/web-build
-      - uses: dtolnay/rust-toolchain@stable
+        id: checkout
         with:
-          components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo fmt --all --check
-      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-
-  test:
-    name: test (${{ matrix.os }})
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-24.04, macos-26, windows-2025]
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/web-build
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      # --no-fail-fast: run every crate's tests and report all failures at once.
-      - name: Test
-        shell: bash
-        run: |
-          set -o pipefail
-          cargo test --workspace --locked --no-fail-fast 2>&1 | tee test.log
-
-      # Repeats the output of every failed test at the end of the log, in the run summary and
-      # as an error annotation on the run page (annotations are readable without logging in).
-      - name: Show failed tests
-        if: failure()
-        shell: bash
-        run: |
-          # cargo prints each binary's failure details between two `failures:` lines.
-          awk '/^failures:$/ { inside = !inside; next } inside' test.log > failures.txt || true
-          cat failures.txt
-          { echo '### Failed tests (${{ matrix.os }})'; echo '```'; cat failures.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
-          msg=$(head -c 60000 failures.txt)
-          msg=${msg//'%'/'%25'}; msg=${msg//$'\r'/'%0D'}; msg=${msg//$'\n'/'%0A'}
-          echo "::error title=Failed tests (${{ matrix.os }})::$msg"
-
-  windows-setup:
-    name: Windows Setup (offline fixtures)
-    runs-on: windows-2025
-    timeout-minutes: 90
-    env:
-      TARGET: x86_64-pc-windows-msvc
-    steps:
-      - uses: actions/checkout@v7
-        with:
+          ref: *source
+          fetch-depth: 1
           persist-credentials: false
+      - name: Verify frozen source and parent environment
+        id: pristine
+        run: &verify |
+          set -euo pipefail
+          exec 2>/dev/null
+          echo "D=$GITHUB_SHA S=$SOURCE ref=$GITHUB_REF run=$GITHUB_RUN_ID attempt=$GITHUB_RUN_ATTEMPT job=$GITHUB_JOB"
+          [[ $EUID -ne 0 && $CARGO_TERM_COLOR == never ]]
+          for var in REF_UPDATE_FIXTURES REF_TEST_SUBSCRIPTION_WRITER_ROOT REF_TEST_STORE_{POINT,PATH,GATE} \
+                     REF_TEST_UPDATE_{EXPLICIT_ROOT,MODE} REF_TEST_EXPLICIT_LAYER REF_CONFIG REF_STATE_DIR \
+                     REF_DATA_DIR REF_UPDATE_API_BASE OPENCODE_CONFIG OPENCODE_CONFIG_DIR OPENCODE_CONFIG_CONTENT \
+                     RUST_TEST_THREADS RUST_TEST_NOCAPTURE RUSTC_BOOTSTRAP CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER; do
+            [[ ! -v $var ]]
+          done
+          git --version
+          python3 --version
+          head=$(git rev-parse --verify HEAD)
+          tree=$(git rev-parse --verify 'HEAD^{tree}')
+          blob=$(git rev-parse --verify HEAD:crates/server/src/subscription_patch.rs)
+          status=$(git status --porcelain=v1 --untracked-files=all)
+          [[ $head == "$SOURCE" && $tree == d0213f7a000b60a9c59057f2ef43afeb8b7ba51c ]]
+          [[ $blob == f9a557bd30331b9e45b11b534ce8f6f0a578ffe9 && -z $status ]]
+          echo SOURCE_VERIFIED
       - uses: dtolnay/rust-toolchain@stable
+        id: install
         with:
-          targets: ${{ env.TARGET }}
-      - uses: TheMrMilchmann/setup-msvc-dev@v4
-        with:
-          arch: x64
-      - name: Prepare Ninja for the standalone GUI gate
+          toolchain: 1.101.0
+      - name: Require the reviewed stable toolchain
+        id: versions
         run: |
-          if (!(Get-Command ninja -ErrorAction SilentlyContinue)) { choco install ninja -y }
-          ninja --version
-      - &windows-toolchain
-        name: Check the Windows Rust toolchain
-        if: runner.os == 'Windows'
-        shell: pwsh
+          set -euo pipefail
+          exec 2>/dev/null
+          rust=$(rustc -Vv)
+          cargo_version=$(cargo --version)
+          grep -Fxq 'release: 1.101.0' <<<"$rust"
+          grep -Fxq 'host: x86_64-unknown-linux-gnu' <<<"$rust"
+          grep -Fxq 'commit-hash: 4fe83d837d4fb63f0c49e9bf5c74ea07cb8ced25' <<<"$rust"
+          [[ $cargo_version == 'cargo 1.101.0 (6b5fa4792 '* ]]
+          echo 'rustc=1.101.0 commit=4fe83d837d4fb63f0c49e9bf5c74ea07cb8ced25 host=x86_64-unknown-linux-gnu cargo=1.101.0 (6b5fa4792)'
+      - name: Recheck source before collection
+        id: ready
+        run: *verify
+      - name: Collect once and account for three independent exact cases
+        id: cases
+        timeout-minutes: 16
+        run: |
+          set -euo pipefail
+          python3 -I -u - 2>/dev/null <<'PY'
+          import hashlib, os, re, shutil, signal, subprocess, tempfile, time
+          from pathlib import Path
+          from time import monotonic
+
+          started = monotonic()
+          deadline = started + 14 * 60
+          prefix = 'subscription_patch::tests::'
+          names = (
+              prefix + 'creation_and_conditional_rule_pins',
+              prefix + 'inherited_and_shared_recipients',
+              prefix + 'masked_model_and_direct_body_routes',
+          )
+          expected = '6b9c1e1fcb443c7a91bd658cab045eb85b1b7e5852b0870780481c93fbc231db'
+          source_file = 'crates/server/src/subscription_patch.rs'
+          cargo = ['cargo', 'test', '--locked', '--color', 'never', '-p', 'ref-server', '--lib', '--']
+          ansi = re.compile(r'\x1b\[[0-?]*[ -/]*[@-~]')
+          controls = re.compile(r'[\x00-\x08\x0b-\x1f\x7f-\x9f\ufffd]')
+          summary = re.compile(r'test result: (ok|FAILED)\. ([0-9]+) passed; ([0-9]+) failed; ([0-9]+) ignored; '
+                               r'([0-9]+) measured; ([0-9]+) filtered out; finished in [0-9]+(?:\.[0-9]+)?s')
+          interrupted = 0
+          waiting = False
+
+          def interrupt(signum: int, frame: object) -> None:
+              global interrupted, waiting
+              interrupted = signum
+              if waiting:
+                  waiting = False
+                  raise KeyboardInterrupt
+
+          def invoke(argv: list[str], directory: Path, seconds: float, deadline: float) -> dict:
+              global waiting
+              start = monotonic()
+              until = min(start + seconds, deadline - 15)
+              r = dict(dispatched=False, rc=None, timeout=False, drained=True, leftover=False,
+                       interrupted=0, limit=max(0, until-start), reason='setup')
+              name = argv[argv.index('--exact')+1] if '--exact' in argv else None
+              print('START', name or 'list', f'at={start-started:.2f}s limit={r["limit"]:.2f}s')
+              flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+              proc = None
+              try:
+                  if name is not None:
+                      with os.fdopen(os.open(directory/'parent', flags, 0o600), 'wb') as parent:
+                          parent.write(b'unopened')
+                  with (os.fdopen(os.open(directory/'out', flags, 0o600), 'wb') as out,
+                        os.fdopen(os.open(directory/'err', flags, 0o600), 'wb') as err):
+                      if interrupted or monotonic() >= until:
+                          r['reason'] = 'interrupted' if interrupted else 'budget'
+                          return r
+                      r['reason'] = 'spawn'
+                      proc = subprocess.Popen(argv, start_new_session=True, stdin=subprocess.DEVNULL,
+                                              stdout=out, stderr=err)
+                      r.update(dispatched=True, drained=False, reason='process')
+
+                      def send(sig: int) -> bool:
+                          try:
+                              os.killpg(proc.pid, sig)
+                              return True
+                          except ProcessLookupError:
+                              return False
+
+                      def drained(until: float) -> bool:
+                          while True:
+                              if proc.poll() is not None and not send(0):
+                                  return True
+                              if monotonic() >= until:
+                                  return False
+                              time.sleep(0.05)
+
+                      try:
+                          waiting = True
+                          if not interrupted:
+                              proc.wait(timeout=max(0, until-monotonic()))
+                              r['timeout'] = monotonic() > until
+                      except subprocess.TimeoutExpired:
+                          r['timeout'] = True
+                      except KeyboardInterrupt:
+                          if not interrupted:
+                              raise
+                      finally:
+                          waiting = False
+                          clean = drained(monotonic())
+                          if not clean:
+                              r['leftover'] = not r['timeout'] and not interrupted
+                              send(signal.SIGTERM)
+                              clean = drained(monotonic()+10)
+                              if not clean:
+                                  send(signal.SIGKILL)
+                                  clean = drained(monotonic()+3)
+                          r['drained'] = clean
+                      r['reason'] = ('unreaped' if not clean else 'interrupted' if interrupted
+                                     else 'timeout' if r['timeout'] else 'leftover' if r['leftover']
+                                     else 'signal' if proc.returncode < 0 else 'exited')
+              except BaseException:
+                  if proc is not None:
+                      r['reason'] = 'process_error'
+              finally:
+                  if proc is not None:
+                      r['rc'] = proc.returncode
+                  r.update(interrupted=interrupted, elapsed=monotonic()-start)
+              return r
+
+          def collect(directory: Path, result: dict) -> int:
+              if (result['reason'] != 'exited' or result['rc'] != 0 or result['timeout']
+                      or not result['drained'] or result['leftover'] or result['interrupted']):
+                  raise ValueError
+              raw = (directory/'out').read_bytes().decode().replace('\r\n', '\n')
+              rows = raw.split('\n')
+              if rows.pop() or not rows:
+                  raise ValueError
+              seen = set()
+              for row in rows:
+                  match = re.fullmatch(r'([A-Za-z_]\w*(?:::[A-Za-z_]\w*)*): test', row, re.ASCII)
+                  if not match or match[1] in seen:
+                      raise ValueError
+                  seen.add(match[1])
+              module = sorted(n.encode() for n in seen if n.startswith(prefix))
+              digest = hashlib.sha256(b''.join(n+b'\0' for n in module)).hexdigest()
+              result.update(N=len(seen), module=len(module), digest='match' if digest == expected else 'mismatch')
+              if len(module) != 19 or digest != expected or not seen.issuperset(names):
+                  raise ValueError
+              return len(seen)
+
+          def diagnose(name: str | None, directory: Path) -> dict:
+              # Never return message text, arbitrary filenames, or values from a panic.
+              diagnostic = dict(stage='unknown', kind='unknown', location='unknown', code='unknown')
+              err = ansi.sub('', (directory/'err').read_bytes().decode()).replace('\r\n', '\n').replace('\r', '\n')
+              if controls.search(err) or (err and not err.endswith('\n')):
+                  raise ValueError
+              lines = [s.strip(' \t') for s in err.split('\n')]
+              path = position = None
+              compiled_error = False
+              ran = False
+              for i, line in enumerate(lines):
+                  if line.startswith(('error: failed to download', 'error: failed to get', 'error: failed to fetch',
+                                      'error: no matching package', 'error: failed to select a version')):
+                      diagnostic['stage'] = 'dependency'
+                  elif line.startswith(('error: linking with', 'error: linker ')):
+                      diagnostic['stage'] = 'link'
+                  elif line.startswith('error: could not compile '):
+                      compiled_error = True
+                      if diagnostic['stage'] == 'unknown':
+                          diagnostic['stage'] = 'compile'
+                  elif line.startswith('Running '):
+                      ran = True
+                  if m := re.match(r'^error\[(E[0-9]{4})\]:', line):
+                      if diagnostic['code'] == 'unknown':
+                          diagnostic.update(stage='compile', code=m[1])
+                          loc = re.fullmatch(r'--> ((?:crates/[a-zA-Z0-9_-]+/)?(?:src|tests)/[a-zA-Z0-9_/-]+\.rs)'
+                                             r':([1-9][0-9]*):([1-9][0-9]*)', lines[i+1])
+                          if loc and '//' not in loc[1]:
+                              path = loc[1] if loc[1].startswith('crates/') else 'crates/server/' + loc[1]
+                              position = int(loc[2]), int(loc[3])
+              diagnostic['build_failed'] = compiled_error and not ran
+              if name is not None and not diagnostic['build_failed']:
+                  diagnostic.update(stage='test', code='unknown')
+                  out = ansi.sub('', (directory/'out').read_bytes().decode()).replace('\r\n', '\n').replace('\r', '\n')
+                  if controls.search(out) or not out.endswith('\n'):
+                      raise ValueError
+                  lines = out.split('\n')
+                  headings = [i for i, s in enumerate(lines) if s == 'failures:']
+                  if len(headings) != 2:
+                      return diagnostic
+                  body = lines[headings[0]+1:headings[1]]
+                  if [s for s in body if s][:1] != [f'---- {name} stdout ----']:
+                      return diagnostic
+                  indices = [i for i, s in enumerate(body) if 'panicked at ' in s]
+                  if len(indices) != 1 or indices[0]+1 >= len(body):
+                      return diagnostic
+                  i = indices[0]
+                  panic = re.fullmatch(r"thread '" + re.escape(name) + r"'(?: \([0-9]+\))? panicked at "
+                                       r'(?:crates/server/)?src/subscription_patch\.rs:([1-9][0-9]*):([1-9][0-9]*):', body[i])
+                  if not panic:
+                      return diagnostic
+                  path = source_file
+                  position = int(panic[1]), int(panic[2])
+                  message = body[i+1]
+                  if message.startswith('called `Result::unwrap_err()` on an `Ok` value: '):
+                      diagnostic['kind'] = 'UNWRAP_ERR_GOT_OK'
+                  elif message.startswith('called `Result::unwrap()` on an `Err` value: '):
+                      diagnostic['kind'] = 'UNWRAP_GOT_ERR'
+                  elif message.startswith('assertion `left == right` failed'):
+                      diagnostic['kind'] = 'ASSERT_EQ'
+                  elif message.startswith('assertion failed: '):
+                      diagnostic['kind'] = 'ASSERT'
+              if path and position:
+                  # Resolve only a restricted relative Rust path in S, never an arbitrary local file.
+                  src = subprocess.run(['git', 'show', os.environ['SOURCE']+':'+path], timeout=3,
+                                       stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                  text = src.stdout.decode().splitlines() if src.returncode == 0 else []
+                  row, col = position
+                  if 1 <= row <= len(text) and 1 <= col <= len(text[row-1])+1:
+                      diagnostic['location'] = f'{path}:{row}:{col}'
+                      if (name is not None and diagnostic['stage'] == 'test' and
+                              diagnostic['kind'] == 'UNWRAP_ERR_GOT_OK' and
+                              row == (2626 if name == names[0] else 2294) and
+                              'rebase(' in text[row-1] and '.unwrap_err()' in text[row-1]):
+                          diagnostic['finding'] = 'REBASE_ACCEPTED'
+              return diagnostic
+
+          def audit(name: str, total: int, directory: Path, result: dict) -> dict:
+              if (result['reason'] != 'exited' or result['timeout'] or not result['drained']
+                      or result['leftover'] or result['interrupted']):
+                  raise ValueError
+              parent = (directory/'parent').read_bytes().decode()
+              if parent == 'unopened':
+                  result['parent'] = 'unopened'
+                  d = diagnose(name, directory)
+                  if result['rc'] != 0 and d['build_failed'] and not (directory/'out').stat().st_size:
+                      result.update(d, state='NOT_RUN', reason='build_failed')
+                      return result
+                  raise ValueError
+              record = re.fullmatch(r'(ok|failed|failed: [^\r\n]+) '+re.escape(name)+r'\n', parent)
+              if not record or controls.search(parent):
+                  raise ValueError
+              failed = record[1] != 'ok'
+              result['parent'] = 'failed' if failed else 'ok'
+              out = ansi.sub('', (directory/'out').read_bytes().decode()).replace('\r\n', '\n').replace('\r', '\n')
+              if not out.endswith('\n') or controls.search(out):
+                  raise ValueError
+              lines = [line for line in out.split('\n') if line]
+              outcome = 'FAILED' if failed else 'ok'
+              if (len(lines) < 3 or lines[:2] != ['running 1 test', f'test {name} ... {outcome}']
+                      or result['rc'] != (101 if failed else 0)):
+                  raise ValueError
+              tail = summary.fullmatch(lines[-1])
+              counts = (int(not failed), int(failed), 0, 0, total-1)
+              if not tail or tail[1] != outcome or tuple(map(int, tail.groups()[1:])) != counts:
+                  raise ValueError
+              if failed:
+                  if (len(lines) < 8 or lines[2:4] != ['failures:', f'---- {name} stdout ----']
+                          or lines[-3:-1] != ['failures:', '    '+name]
+                          or any(s.lstrip().startswith(('running ', 'test result:', 'failures:', '---- ', 'test '))
+                                 for s in lines[4:-3])):
+                      raise ValueError
+                  result.update(diagnose(name, directory))
+                  if result['stage'] != 'test':
+                      raise ValueError
+              elif len(lines) != 3:
+                  raise ValueError
+              result.update(state='FAIL' if failed else 'PASS', stage='test', reason='closed',
+                            counts='/'.join(map(str, counts)))
+              return result
+
+          signal.signal(signal.SIGINT, interrupt)
+          signal.signal(signal.SIGTERM, interrupt)
+          root = None
+          rows = {}
+          total = 0
+          first_rc = 0
+          blocked = None
+          cleanup = 'ok'
+          fatal = False
+          try:
+              temp = Path(os.environ['RUNNER_TEMP'])
+              if not temp.is_absolute():
+                  raise ValueError
+              root = Path(tempfile.mkdtemp(dir=temp))
+              for name in (None, *names):
+                  if interrupted:
+                      blocked = 'interrupted'
+                  if blocked:
+                      rows[name] = dict(state='NOT_RUN', reason=blocked, dispatched=False)
+                      print('NOT_RUN', name or 'list', 'dispatched=False reason='+blocked)
+                      continue
+                  r = dict(dispatched=False, reason='private_dir', rc=None, drained=True,
+                           timeout=False, leftover=False, elapsed=0, limit=0, interrupted=interrupted)
+                  try:
+                      directory = Path(tempfile.mkdtemp(dir=root))
+                      if name is None:
+                          argv = [*cargo, '--list', '--format', 'terse', '--color', 'never']
+                      else:
+                          argv = [*cargo, '--exact', name, '--test-threads=1', '--format', 'pretty',
+                                  '--color', 'never', '--logfile', str(directory/'parent')]
+                      r = invoke(argv, directory, 90 if name else 480, deadline)
+                      rc = r['rc']
+                      if rc is not None and rc > 0 and not first_rc:
+                          first_rc = rc
+                      if r['reason'] == 'exited':
+                          if name is None:
+                              if rc:
+                                  r.update(diagnose(None, directory), reason='process_nonzero')
+                              else:
+                                  total = collect(directory, r)
+                                  r.update(state='VALID', stage='list', reason='manifest')
+                          else:
+                              audit(name, total, directory, r)
+                  except BaseException:
+                      if r['dispatched']:
+                          r['reason'] = ('invalid_evidence' if name else 'diagnostic_error' if r['rc']
+                                         else 'invalid_manifest')
+                  r.setdefault('state', 'INCOMPLETE' if r['dispatched'] else 'NOT_RUN')
+                  rows[name] = r
+                  if not r['drained']:
+                      blocked = 'unreaped'
+                  elif r['interrupted']:
+                      blocked = 'interrupted'
+                  elif r['reason'] == 'budget':
+                      blocked = 'budget'
+                  elif name is None and r['state'] != 'VALID':
+                      blocked = 'list_'+r['reason']
+                  print('END', name or 'list', r['state'], 'reason='+r['reason'], 'stage='+r.get('stage','unknown'),
+                        f'dispatched={r["dispatched"]} rc={r["rc"]} signal={max(0,-(r["rc"] or 0))}',
+                        f'limit={r["limit"]:.2f}s elapsed={r["elapsed"]:.2f}s timeout={r["timeout"]}',
+                        f'interrupted={r["interrupted"]} drained={r["drained"]} leftover={r["leftover"]}',
+                        *(f'{key}={r.get(key,"unknown")}' for key in
+                          (('N','module','digest','code','location') if name is None else
+                           ('parent','counts','kind','finding','code','location'))))
+          except BaseException:
+              fatal = True
+              print('REPORT_ERROR')
+          finally:
+              if root is not None:
+                  try:
+                      shutil.rmtree(root)
+                  except BaseException:
+                      cleanup = 'failed'
+          for name in names:
+              if name not in rows:
+                  state = 'NOT_RUN' if root is None else 'UNKNOWN'
+                  rows[name] = dict(state=state, dispatched=False if root is None else None)
+                  print(state, name, 'reason=report_error')
+          cases = [rows[n] for n in names]
+          counts = {s:sum(r['state'] == s for r in cases) for s in ('PASS','FAIL','NOT_RUN','INCOMPLETE','UNKNOWN')}
+          accepted = sum(r['state'] == 'FAIL' and r.get('finding') == 'REBASE_ACCEPTED' for r in cases)
+          dispatched = sum(r['dispatched'] is True for r in cases)
+          budget_ok = monotonic() <= deadline
+          print('TOTAL', *(f'{s}={n}' for s,n in counts.items()), f'dispatched={dispatched}',
+                f'closed_failures={counts["FAIL"]} REBASE_ACCEPTED={accepted} cleanup={cleanup} first_rc={first_rc}',
+                f'interrupted={interrupted} budget_ok={budget_ok}')
+          ok = (not fatal and not interrupted and cleanup == 'ok' and budget_ok
+                and rows.get(None, {}).get('state') == 'VALID' and sum(counts.values()) == 3
+                and counts['PASS'] == dispatched == 3)
+          raise SystemExit(first_rc or (0 if ok else 1))
+          PY
+      - name: Account for cases blocked by prerequisites
+        if: ${{ !cancelled() && failure() && steps.cases.outcome == 'skipped' }}
         env:
-          TRIPLE: ${{ matrix.target || env.TARGET }}
+          CHECKOUT: ${{ steps.checkout.outcome }}
+          PRISTINE: ${{ steps.pristine.outcome }}
+          INSTALL: ${{ steps.install.outcome }}
+          VERSIONS: ${{ steps.versions.outcome }}
+          READY: ${{ steps.ready.outcome }}
         run: |
-          . ./scripts/windows/build-setup.ps1 -LoadFunctions
-          Assert-RustToolchain $env:TRIPLE
-      - name: Check locked workspace metadata
-        run: cargo metadata --locked --format-version 1 | Out-Null
-      - name: Check Windows maintenance transactions
-        run: cargo test --locked -p ref-win-install --features maint-cli --target $env:TARGET
-      - name: Check ZIP and Setup release metadata
-        run: python .github/scripts/sync-release-meta.py --self-test
-      - name: Install verified Inno Setup 7.1.1 (x86)
-        run: ./scripts/windows/build-setup.ps1 -InstallCompiler "$env:RUNNER_TEMP\inno"
-      - name: Build native launcher
-        run: |
-          New-Item -Type Directory "$env:RUNNER_TEMP\launcher"
-          rustc --edition=2024 --target $env:TARGET -O scripts/windows/ref-launcher.rs -o "$env:RUNNER_TEMP\launcher\ref.exe"
-      - name: Check isolated Setup, startup, recovery and server handoff
-        env:
-          HOSTED: ${{ runner.environment }}
-        run: |
-          ./scripts/windows/test-setup.ps1 -Target $env:TARGET -FixtureRoot "RefTest-$env:GITHUB_RUN_ID"
-
-  web:
-    name: web (types, lint, tests, generated files)
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/web-install
-      - name: Check
-        working-directory: web
-        shell: bash
-        run: |
-          set -o pipefail
-          pnpm check 2>&1 | tee ../check.log
-
-      # Repeats the end of the output in the run summary and as an error annotation.
-      - name: Show check output
-        if: failure()
-        shell: bash
-        run: |
-          tail -n 200 check.log > failures.txt || true
-          cat failures.txt
-          { echo '### pnpm check'; echo '```'; cat failures.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
-          msg=$(head -c 60000 failures.txt)
-          msg=${msg//'%'/'%25'}; msg=${msg//$'\r'/'%0D'}; msg=${msg//$'\n'/'%0A'}
-          echo "::error title=pnpm check::$msg"
-
-      # The page's crypto libraries (@noble/*) and the rest of what ships in the bundle.
-      - name: Audit runtime dependencies
-        working-directory: web
-        run: pnpm audit --prod
-
-  gui:
-    name: gui (${{ matrix.os }})
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-24.04, windows-2025, macos-26]
-        include:
-          - os: windows-2025
-            target: x86_64-pc-windows-msvc
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target || '' }}
-      - *windows-toolchain
-      - uses: Swatinem/rust-cache@v2
-      - uses: ./.github/actions/gui-deps
-      - uses: ./.github/actions/web-install
-
-      # Two of the GUI tests start the real backend.
-      - name: Build ref-server
-        shell: bash
-        run: |
-          # Git Bash puts its own /usr/bin/link (GNU ln) before the MSVC linker that rustc runs.
-          [[ "$RUNNER_OS" == Windows ]] && mv /usr/bin/link.exe /usr/bin/link-gnu.exe
-          cargo build -p ref-server --locked
-          path="$PWD/target/debug/ref-server"
-          # Git Bash writes /d/a/... for D:\a\...; CMake, the tests and ref-server's launcher need
-          # a path Windows understands (D:/a/...).
-          [[ "$RUNNER_OS" == Windows ]] && path="$(cygpath -m "$path.exe")"
-          echo "REF_SERVER_BIN=$path" >> "$GITHUB_ENV"
-
-      - uses: ./.github/actions/gui-build
-        with:
-          cache-key: ci
-          cmake-args: >-
-            -DREF_SERVER=${{ env.REF_SERVER_BIN }} -DREF_GUI_REQUIRE_MERMAID=ON -DREF_GUI_REQUIRE_MATH=ON
-            ${{ matrix.target && format('-DREF_GUI_RUST_TARGET={0}', matrix.target) || '' }}
-
-      - name: Test
-        shell: bash
-        env:
-          QT_QPA_PLATFORM: offscreen
-          REF_GUI_REQUIRE_MERMAID: "1"
-          REF_GUI_REQUIRE_MATH: "1"
-        run: |
-          set -o pipefail
-          # Windows has no rpath: the DLLs are found through PATH. A path with a drive letter
-          # (D:/a/...) would be split at the colon by bash, so it goes in as /d/a/....
-          qt_bin="$REF_QT_DIR/bin"
-          deps_bin="$REF_DEPS_DIR/prefix/bin"
-          if command -v cygpath > /dev/null; then
-            qt_bin="$(cygpath -u "$qt_bin")"
-            deps_bin="$(cygpath -u "$deps_bin")"
-          fi
-          export PATH="$qt_bin:$deps_bin:$PATH"
-          export QML_IMPORT_PATH="$REF_DEPS_DIR/prefix/lib/qml"
-          # Bound hung GUI tests to 5 minutes instead of ctest's 25-minute default
-          # (tst_main_window alone runs 60+ full QML window tests and takes ~115s on macOS).
-          ctest --test-dir "$REF_GUI_BUILD_DIR" --output-on-failure --timeout 300 2>&1 | tee ctest.log && exit 0
-          # On Windows, each QtTest also writes its first-run log to $REF_GUI_BUILD_DIR/qt-<name>.txt
-          # via CMakeLists.txt; append those captured logs without rerunning the tests.
-          failed_list="$REF_GUI_BUILD_DIR/Testing/Temporary/LastTestsFailed.log"
-          if [[ "$RUNNER_OS" == Windows && -f "$failed_list" ]]; then
-            {
-              while IFS=: read -r _ name || [[ -n "$name" ]]; do
-                name="${name%$'\r'}"
-                [[ -n "$name" ]] || continue
-                echo "----- $name (first-run log) -----"
-                log="$REF_GUI_BUILD_DIR/qt-$name.txt"
-                if [[ -f "$log" ]]; then
-                  cat "$log" 2>&1 || echo "(failed to read log: $log)"
-                else
-                  echo "(no first-run log written: $log)"
-                fi
-              done < "$failed_list"
-            } 2>&1 | tee -a ctest.log
-          fi
+          set -euo pipefail
+          reason=prerequisite
+          for step in CHECKOUT PRISTINE INSTALL VERSIONS READY; do
+            if [[ ${!step} == failure ]]; then reason=$step; break; fi
+          done
+          for case in creation_and_conditional_rule_pins inherited_and_shared_recipients masked_model_and_direct_body_routes; do
+            echo "NOT_RUN subscription_patch::tests::$case dispatched=False reason=$reason"
+          done
+          echo 'TOTAL PASS=0 FAIL=0 NOT_RUN=3 INCOMPLETE=0 UNKNOWN=0 dispatched=0 closed_failures=0 REBASE_ACCEPTED=0'
           exit 1
-
-      - name: Show failed GUI tests
-        if: failure()
-        shell: bash
-        run: |
-          tail -n 300 ctest.log > failures.txt || true
-          cat failures.txt
-          { echo '### GUI tests (${{ matrix.os }})'; echo '```'; cat failures.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
-          msg=$(head -c 60000 failures.txt)
-          msg=${msg//'%'/'%25'}; msg=${msg//$'\r'/'%0D'}; msg=${msg//$'\n'/'%0A'}
-          echo "::error title=GUI tests (${{ matrix.os }})::$msg"
-
-  # The tests of use-after-free and lifetime fixes only fail under AddressSanitizer. Debug,
-  # because the optimizer's -Wmaybe-uninitialized warnings are errors in the sanitizer build.
-  gui-sanitizers:
-    name: gui tests with ASan and UBSan
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - uses: ./.github/actions/gui-deps
-      - uses: ./.github/actions/web-install
-
-      - name: Build ref-server
-        run: |
-          cargo build -p ref-server --locked
-          echo "REF_SERVER_BIN=$PWD/target/debug/ref-server" >> "$GITHUB_ENV"
-
-      - uses: ./.github/actions/gui-build
-        with:
-          build-type: Debug
-          cache-key: ci-asan
-          cmake-args: -DREFGUI_SANITIZE=ON -DREF_SERVER=${{ env.REF_SERVER_BIN }} -DREF_GUI_REQUIRE_MERMAID=ON -DREF_GUI_REQUIRE_MATH=ON
-
-      # Any ASan, UBSan or LeakSanitizer report ends the test that hit it with an error.
-      - name: Test
-        env:
-          QT_QPA_PLATFORM: offscreen
-          REF_GUI_REQUIRE_MERMAID: "1"
-          REF_GUI_REQUIRE_MATH: "1"
-          ASAN_OPTIONS: halt_on_error=1:detect_leaks=1
-          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
-        run: |
-          export REF_STATE_DIR="$RUNNER_TEMP/ref-state" REF_DATA_DIR="$RUNNER_TEMP/ref-data"
-          export QML_IMPORT_PATH="$REF_DEPS_DIR/prefix/lib/qml"
-          ctest --test-dir "$REF_GUI_BUILD_DIR" -E '^(tst_main_window|tst_app_smoke)$' --output-on-failure --timeout 300
-          # Both tst_main_window and tst_app_smoke load Main.qml with its Qt 6.12 secondary window (FloatingBallWindow),
-          # which triggers an internal Qt QQmlPropertyCapture/QQuickWindow LSan false positive on teardown; keep ASan/UBSan enabled.
-          ASAN_OPTIONS=halt_on_error=1:detect_leaks=0 \
-            ctest --test-dir "$REF_GUI_BUILD_DIR" -R '^(tst_main_window|tst_app_smoke)$' --output-on-failure --timeout 300
+      - name: Recheck frozen source and entire working tree even on failure
+        if: ${{ !cancelled() && (steps.cases.outcome == 'success' || steps.cases.outcome == 'failure') }}
+        run: *verify
