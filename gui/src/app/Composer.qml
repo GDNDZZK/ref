@@ -657,7 +657,9 @@ Item {
 		id: popup
 		z: 2
 		anchors { left: parent.left; right: parent.right; bottom: parent.top; bottomMargin: popupGap }
-		kind: composer.model.completionKind
+		readonly property bool suppressed: !composer.boxShown || composer.session.question.active
+		visible: !suppressed && opacity > 0
+		kind: suppressed ? CompletionKind.none : composer.model.completionKind
 		fileModel: composer.model.files
 		itemModel: composer.model.completions
 		entries: composer.model.completionKind === CompletionKind.command ? Commands.matching(composer.model.completionQuery, true) : []

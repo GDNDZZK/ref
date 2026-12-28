@@ -65,12 +65,13 @@ Rectangle {
 
 	// Only explicit navigation and editing follow the highlight, never hover or a default answer.
 	function revealCurrent(): void {
-		Qt.callLater(revealRow, promptKey)
+		Qt.callLater(revealRow, promptKey, editing)
 	}
-	function revealRow(key: string): void {
-		if (key !== promptKey || !prompt.active || prompt.confirming)
+	function revealRow(key: string, wasEditing: bool): void {
+		if (key !== promptKey || wasEditing !== editing || !prompt.active || prompt.confirming)
 			return
-		const row = options.itemAt(prompt.highlightedRow)
+		// The custom field is the last option. Hover can move the highlight while it has focus.
+		const row = options.itemAt(editing ? options.count - 1 : prompt.highlightedRow)
 		if (!row)
 			return
 		list.forceLayout()
@@ -107,6 +108,7 @@ Rectangle {
 		boundsBehavior: Flickable.StopAtBounds
 		clip: true
 		onHeightChanged: if (card.editing) card.revealCurrent()
+		onContentHeightChanged: if (card.editing) card.revealCurrent()
 		ScrollBar.vertical: ThemedScrollBar { scrollActive: scroller.active }
 		SmoothScroller {
 			id: scroller
