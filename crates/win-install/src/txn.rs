@@ -1158,3 +1158,83 @@ pub fn maintain(action: Action) -> R<Report> {
     report.pending = state.phase != Phase::Ready || state.garbage.is_some() || receipt.intent.is_some();
     Ok(report)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_id(n: u8) -> FileId {
+        FileId { volume: 1, id: [n; 16] }
+    }
+
+    fn test_file(n: u8) -> Item {
+        Item::File(FileRec { id: test_id(n), bytes: 1, sha256: Digest([n; 32]) })
+    }
+
+    fn manifest(entries: &[(&str, Item)]) -> Manifest {
+        Manifest {
+            generation: 1,
+            spec: PackageSpec {
+                target: TARGET.into(), tag: "v1.0.0".into(), display_version: "1.0.0".into(),
+                archive_name: format!("ref-all-v1.0.0-{TARGET}.zip"), archive_sha256: Digest([0; 32]),
+            },
+            items: entries.iter().map(|(path, item)| (fs::parse_rel(path).unwrap(), item.clone())).collect(),
+        }
+    }
+
+    #[test]
+    fn plan_matrix() {
+        let old = manifest(&[("keep", test_file(1)), ("ref.exe", test_file(2)), ("old", test_file(3))]);
+        let new = manifest(&[
+            ("keep", test_file(1)), ("ref.exe", test_file(4)),
+            ("docs", Item::Dir(test_id(5))), ("docs/x", test_file(6)),
+        ]);
+        let ops = plan(Some(&old), &new).unwrap();
+        let order = |forward| positions(&ops, forward).into_iter()
+            .map(|idx| ops[idx].path.as_str()).collect::<Vec<_>>();
+        assert_eq!(order(false), ["ref.exe", "old"]);
+        assert_eq!(order(true), ["docs", "docs/x", "ref.exe"]);
+        assert_eq!(plan(None, &new).unwrap().len(), 4);
+        assert!(plan(Some(&old), &old).unwrap().is_empty());
+        let dir = manifest(&[("old", Item::Dir(test_id(7)))]);
+        assert!(plan(Some(&old), &dir).is_err());
+        assert!(plan(Some(&dir), &old).is_err());
+        assert!(plan(Some(&old), &manifest(&[("OLD", test_file(8))])).is_err());
+    }
+
+    #[test]
+    fn remove_twice() {
+        let local = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap());
+        let parent = required(&local, Mode::Read).unwrap();
+        let name = format!("ref-{:032x}", rand::random::<u128>());
+        let dir = fs::create(&parent, &name, true).unwrap();
+        let expected_dir = Item::Dir(dir.id());
+        drop(dir);
+        let directory = required(&local.join(&name), Mode::Read).unwrap();
+        let file = fs::create(&directory, "test", false).unwrap();
+        file.file().write_all(b"same").unwrap();
+        let original = Item::File(FileRec::from_node(&file).unwrap());
+        drop(file);
+        assert!(reclaim(&directory, "test", &original).unwrap());
+        assert!(reclaim(&directory, "test", &original).unwrap());
+        let replacement = fs::create(&directory, "test", false).unwrap();
+        replacement.file().write_all(b"same").unwrap();
+        let other = Item::File(FileRec::from_node(&replacement).unwrap());
+        drop(replacement);
+        assert!(!reclaim(&directory, "test", &original).unwrap());
+        assert!(reclaim(&directory, "test", &other).unwrap());
+        drop(directory);
+        assert!(reclaim(&parent, &name, &expected_dir).unwrap());
+        assert!(reclaim(&parent, &name, &expected_dir).unwrap());
+    }
+
+    #[test]
+    fn stamp_vector() {
+        let stamp = build_stamp("0.0.1", TARGET);
+        assert_eq!(&stamp[..8], b"REFVER01");
+        assert_eq!(stamp[8..16], [1, 0, 1, 0, 1, 0, 1, 0]);
+        assert_eq!(&stamp[16..22], b"0.0.1\0");
+        assert_eq!(&stamp[144..144 + TARGET.len()], TARGET.as_bytes());
+        assert_eq!(stamp.len(), 176);
+    }
+}

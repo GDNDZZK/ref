@@ -362,3 +362,62 @@ pub(crate) fn resync(root: &Locked) -> R<State> {
     }
     load(root)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ID: Id = Id([0x11; 16]);
+
+    fn state(seq: u64) -> State {
+        let mut state = State::initial(ID);
+        state.seq = seq;
+        state
+    }
+
+    #[test]
+    fn guard_vectors() {
+        let body = br#"{"seq":1,"installId":"11111111111111111111111111111111","phase":"Installing","current":null,"pending":null,"last":null,"cache":null,"garbage":null}"#;
+        let encoded = frame(&state(1)).unwrap();
+        assert_eq!(&encoded[..8], b"REFOWN01");
+        assert_eq!(&encoded[8..12], &1u32.to_le_bytes());
+        assert_eq!(&encoded[12..16], &1u32.to_le_bytes());
+        assert_eq!(&encoded[16..24], &1u64.to_le_bytes());
+        assert_eq!(encoded[24..40], ID.0);
+        assert_eq!(encoded[40..44], (body.len() as u32).to_le_bytes());
+        assert_eq!(encoded[44..48], [0; 4]);
+        assert_eq!(&encoded[48..48 + body.len()], body);
+        let end = encoded.len() - 32;
+        assert_eq!(encoded[end..], Sha256::digest(&encoded[..end])[..]);
+        assert_eq!(decode(&encoded, ID, 0).unwrap().unwrap().seq, 1);
+        assert!(decode(&encoded, ID, 1).is_err());
+        assert!(decode(&encoded, Id([2; 16]), 0).is_err());
+        assert_eq!(select(Some(state(3)), Some(state(2)), false).unwrap().seq, 3);
+        assert!(select(Some(state(1)), Some(state(4)), false).is_err());
+        assert!(select(None, None, true).is_err());
+        assert!(select(Some(state(1)), None, false).is_err());
+    }
+
+    #[test]
+    fn interrupt_each_boundary() {
+        let bytes = frame(&state(2)).unwrap();
+        for at in 0..bytes.len() {
+            assert!(decode(&bytes[..at], ID, 1).unwrap().is_none());
+            let mut torn = bytes.clone();
+            torn[at] ^= 1;
+            assert!(decode(&torn, ID, 1).unwrap().is_none());
+        }
+        let mut lie = bytes[..bytes.len() - 32].to_vec();
+        lie[12] = Phase::Ready as u8;
+        let sum = Sha256::digest(&lie);
+        lie.extend(sum);
+        assert!(decode(&lie, ID, 1).is_err());
+    }
+
+    #[test]
+    fn reject_duplicate_keys() {
+        let body = serde_json::to_string(&state(1)).unwrap();
+        let broken = body.replacen("{", "{\"seq\":2,", 1);
+        assert!(serde_json::from_str::<State>(&broken).is_err());
+    }
+}
