@@ -60,6 +60,10 @@ pub(crate) fn checked_attachment(bytes: &[u8]) -> Result<ImageData> {
     decode::decode_preview(bytes, false)
 }
 
+pub(crate) fn observer_attachment(bytes: &[u8]) -> Result<ImageData> {
+    decode::decode_observer(bytes)
+}
+
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
     let permit = WORKERS.try_acquire().map_err(|_| Busy)?;
     tokio::task::spawn_blocking(move || {

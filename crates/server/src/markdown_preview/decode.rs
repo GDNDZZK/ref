@@ -166,6 +166,187 @@ fn animation<'a>(decoder: impl AnimationDecoder<'a>, cost: u64) -> Result<usize>
     Ok(count)
 }
 
+struct AnimationSpec {
+    canvas: (u32, u32),
+    plays: u32,
+    delays: Vec<(u16, u16)>,
+}
+
+// png can ignore a malformed acTL. Don't silently serve only the default image.
+fn check_static_png(bytes: &[u8]) -> Result<()> {
+    let mut chunks = bytes.get(8..).ok_or(InvalidImage)?;
+    while !chunks.is_empty() {
+        let (head, rest) = chunks.split_at_checked(8).ok_or(InvalidImage)?;
+        if matches!(&head[4..], b"acTL" | b"fcTL" | b"fdAT") {
+            return Err(InvalidImage);
+        }
+        let len = u32::from_be_bytes(head[..4].try_into().unwrap()) as usize;
+        let rest = rest.get(len..).ok_or(InvalidImage)?;
+        chunks = rest.get(4..).ok_or(InvalidImage)?;
+    }
+    Ok(())
+}
+
+fn apng_spec(bytes: &[u8], limit: usize) -> Result<AnimationSpec> {
+    let mut chunks = bytes.get(8..).ok_or(InvalidImage)?;
+    let mut canvas = None;
+    let mut control = None;
+    let mut delays = Vec::new();
+    while !chunks.is_empty() {
+        let (head, rest) = chunks.split_at_checked(8).ok_or(InvalidImage)?;
+        let len = u32::from_be_bytes(head[..4].try_into().unwrap()) as usize;
+        let (body, rest) = rest.split_at_checked(len).ok_or(InvalidImage)?;
+        let (checksum, rest) = rest.split_at_checked(4).ok_or(InvalidImage)?;
+        chunks = rest;
+        let tag = &head[4..];
+        let mut crc = flate2::Crc::new();
+        crc.update(tag);
+        crc.update(body);
+        if crc.sum().to_be_bytes() != checksum {
+            return Err(InvalidImage);
+        }
+        match tag {
+            b"IHDR" if canvas.is_none() && len == 13 => {
+                let width = u32::from_be_bytes(body[..4].try_into().unwrap());
+                let height = u32::from_be_bytes(body[4..8].try_into().unwrap());
+                canvas = Some((width, height));
+            }
+            b"acTL" if control.is_none() && len == 8 => {
+                let count = u32::from_be_bytes(body[..4].try_into().unwrap()) as usize;
+                let plays = u32::from_be_bytes(body[4..].try_into().unwrap());
+                if count > limit {
+                    return Err(Limit);
+                }
+                control = Some((count, plays));
+            }
+            b"fcTL" if control.is_some() && len == 26 => {
+                if delays.len() >= limit {
+                    return Err(Limit);
+                }
+                let num = u16::from_be_bytes([body[20], body[21]]);
+                let den = u16::from_be_bytes([body[22], body[23]]);
+                delays.push((num, if den == 0 { 100 } else { den }));
+            }
+            b"IEND" if chunks.is_empty() && len == 0 => {
+                let (count, plays) = control.ok_or(InvalidImage)?;
+                if delays.is_empty() || count != delays.len() {
+                    return Err(InvalidImage);
+                }
+                return Ok(AnimationSpec {
+                    canvas: canvas.ok_or(InvalidImage)?,
+                    plays,
+                    delays,
+                });
+            }
+            b"IHDR" | b"acTL" | b"fcTL" | b"IEND" => return Err(InvalidImage),
+            _ => {}
+        }
+    }
+    Err(InvalidImage)
+}
+
+fn webp_delay(ms: u32) -> Result<(u16, u16)> {
+    let (mut a, mut b) = (ms, 1000);
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    let num = u16::try_from(ms / a).map_err(|_| Limit)?;
+    Ok((num, (1000 / a) as u16))
+}
+
+// preflight already checked the VP8X, unique ANIM and all nested frame bounds.
+fn webp_spec(bytes: &[u8], limit: usize) -> Result<AnimationSpec> {
+    fn u24(b: &[u8]) -> u32 {
+        u32::from_le_bytes([b[0], b[1], b[2], 0])
+    }
+
+    let mut chunks = &bytes[12..];
+    let mut canvas = None;
+    let mut plays = None;
+    let mut delays = Vec::new();
+    while !chunks.is_empty() {
+        let (head, rest) = chunks.split_at_checked(8).ok_or(InvalidImage)?;
+        let len = u32::from_le_bytes(head[4..].try_into().unwrap()) as usize;
+        let (body, rest) = rest.split_at_checked(len).ok_or(InvalidImage)?;
+        chunks = rest.get(len % 2..).ok_or(InvalidImage)?;
+        match &head[..4] {
+            b"VP8X" => canvas = Some((1 + u24(&body[4..]), 1 + u24(&body[7..]))),
+            b"ANIM" => plays = Some(u32::from(u16::from_le_bytes([body[4], body[5]]))),
+            b"ANMF" => {
+                if delays.len() >= limit {
+                    return Err(Limit);
+                }
+                delays.push(webp_delay(u24(&body[12..]))?);
+            }
+            _ => {}
+        }
+    }
+    Ok(AnimationSpec {
+        canvas: canvas.ok_or(InvalidImage)?,
+        plays: plays.ok_or(InvalidImage)?,
+        delays,
+    })
+}
+
+fn animation_copy<'a>(
+    bytes: &[u8],
+    decoder: impl AnimationDecoder<'a>,
+    webp: bool,
+    cost: u64,
+    output: &mut Output,
+) -> Result<()> {
+    use image::metadata::LoopCount;
+
+    let limit = (ANIMATION_WORK / (cost + FRAME_OVERHEAD)) as usize;
+    let spec = if webp {
+        webp_spec(bytes, limit)?
+    } else {
+        apng_spec(bytes, limit)?
+    };
+    let plays = match decoder.loop_count() {
+        LoopCount::Infinite => 0,
+        LoopCount::Finite(n) => n.get(),
+    };
+    let (width, height) = spec.canvas;
+    if plays != spec.plays || raster(width, height)? != cost {
+        return Err(InvalidImage);
+    }
+
+    let mut encoder = png::Encoder::new(output, width, height);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.validate_sequence(true);
+    encoder
+        .set_animated(spec.delays.len() as u32, plays)
+        .map_err(|_| InvalidImage)?;
+    encoder
+        .set_blend_op(png::BlendOp::Source)
+        .map_err(|_| InvalidImage)?;
+    encoder
+        .set_dispose_op(png::DisposeOp::None)
+        .map_err(|_| InvalidImage)?;
+    let mut writer = encoder.write_header().map_err(|_| InvalidImage)?;
+    let mut frames = decoder.into_frames();
+    for (num, den) in spec.delays {
+        let frame = frames.next().ok_or(InvalidImage)?.map_err(image_error)?;
+        let delay = image::Delay::from_numer_denom_ms(u32::from(num) * 1000, u32::from(den));
+        if frame.delay() != delay || frame.buffer().dimensions() != spec.canvas {
+            return Err(InvalidImage);
+        }
+        let mut pixels = frame.into_buffer().into_raw();
+        for pixel in pixels.chunks_exact_mut(4) {
+            if pixel[3] == 0 {
+                pixel[..3].fill(0);
+            }
+        }
+        writer.set_frame_delay(num, den).map_err(|_| InvalidImage)?;
+        writer.write_image_data(&pixels).map_err(|_| InvalidImage)?;
+    }
+    if frames.next().is_some() {
+        return Err(InvalidImage);
+    }
+    writer.finish().map_err(|_| InvalidImage)
+}
+
 /// Only retain structural and pixel chunks of a validated animation. WebP uses
 /// little-endian RIFF chunks padded to even lengths, PNG big-endian chunks with CRC.
 fn clean_animation(bytes: &[u8], webp: bool, frames: usize, output: &mut Output) -> Result<()> {
@@ -210,7 +391,13 @@ fn clean_animation(bytes: &[u8], webp: bool, frames: usize, output: &mut Output)
     Ok(())
 }
 
-fn transcode(bytes: &[u8], output: &mut Output, gui: bool) -> Result<()> {
+enum OutputMode {
+    Markdown,
+    Gui,
+    Observer,
+}
+
+fn transcode(bytes: &[u8], output: &mut Output, mode: OutputMode) -> Result<()> {
     let input = Cursor::new(bytes);
     match ref_tools::image_mime(bytes) {
         Some("image/gif") => gif(bytes, output),
@@ -222,10 +409,17 @@ fn transcode(bytes: &[u8], output: &mut Output, gui: bool) -> Result<()> {
             let mut decoder = PngDecoder::with_limits(input, limits()).map_err(image_error)?;
             check(&mut decoder)?;
             if !decoder.is_apng().map_err(image_error)? {
+                if matches!(mode, OutputMode::Observer) {
+                    check_static_png(bytes)?;
+                }
                 return still(decoder, output);
             }
             let cost = animation_raster(&decoder)?;
-            let frames = animation(decoder.apng().map_err(image_error)?, cost)?;
+            let decoder = decoder.apng().map_err(image_error)?;
+            if matches!(mode, OutputMode::Observer) {
+                return animation_copy(bytes, decoder, false, cost, output);
+            }
+            let frames = animation(decoder, cost)?;
             clean_animation(bytes, false, frames, output)
         }
         Some("image/webp") => {
@@ -236,8 +430,15 @@ fn transcode(bytes: &[u8], output: &mut Output, gui: bool) -> Result<()> {
                 return still(decoder, output);
             }
             let cost = animation_raster(&decoder)?;
+            if matches!(mode, OutputMode::Observer) {
+                // With no background the decoder skips disposal between frames.
+                decoder
+                    .set_background_color(image::Rgba([0; 4]))
+                    .map_err(image_error)?;
+                return animation_copy(bytes, decoder, true, cost, output);
+            }
             let frames = animation(decoder, cost)?;
-            if gui {
+            if matches!(mode, OutputMode::Gui) {
                 // Qt packages without qwebp still get the composed first frame.
                 let first = WebPDecoder::new(Cursor::new(bytes)).map_err(image_error)?;
                 return still(first, output);
@@ -249,11 +450,24 @@ fn transcode(bytes: &[u8], output: &mut Output, gui: bool) -> Result<()> {
 }
 
 pub(super) fn decode_preview(bytes: &[u8], gui: bool) -> Result<ImageData> {
+    let mode = if gui {
+        OutputMode::Gui
+    } else {
+        OutputMode::Markdown
+    };
+    decode(bytes, mode)
+}
+
+pub(super) fn decode_observer(bytes: &[u8]) -> Result<ImageData> {
+    decode(bytes, OutputMode::Observer)
+}
+
+fn decode(bytes: &[u8], mode: OutputMode) -> Result<ImageData> {
     if bytes.len() > MAX_BYTES {
         return Err(Limit);
     }
     let mut output = Output::default();
-    let result = transcode(bytes, &mut output, gui);
+    let result = transcode(bytes, &mut output, mode);
     if output.full {
         return Err(Limit);
     }

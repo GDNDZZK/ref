@@ -6,7 +6,7 @@ mod gc;
 #[cfg(test)]
 pub(crate) mod tests;
 
-use crate::markdown_preview::{PreviewError, checked_attachment};
+use crate::markdown_preview::{PreviewError, checked_attachment, observer_attachment};
 use crate::store::Store;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use ref_config::{Action, Config};
@@ -162,7 +162,17 @@ pub(crate) fn valid_import(m: &Message) -> bool {
 }
 
 fn checked(bytes: &[u8]) -> Result<ImageData, Failure> {
-    std::panic::catch_unwind(|| checked_attachment(bytes))
+    transcode(|| checked_attachment(bytes))
+}
+
+fn observer_copy(bytes: &[u8]) -> Result<ImageData, Failure> {
+    transcode(|| observer_attachment(bytes))
+}
+
+fn transcode(
+    f: impl FnOnce() -> Result<ImageData, PreviewError> + std::panic::UnwindSafe,
+) -> Result<ImageData, Failure> {
+    std::panic::catch_unwind(f)
         .map_err(|_| Invalid)?
         .map_err(|e| match e {
             PreviewError::Limit => Limit,
@@ -369,7 +379,7 @@ pub(crate) async fn resolve(
     work(store, move |depot| {
         let bytes = depot.read(&key)?;
         if observer {
-            checked(&bytes)
+            observer_copy(&bytes)
         } else {
             Ok(ImageData::new(key.mime, STANDARD.encode(bytes)))
         }
