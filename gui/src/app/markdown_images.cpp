@@ -331,14 +331,17 @@ void MarkdownDocument::trackPosition(int position)
 
 void MarkdownDocument::previewRetrying(const QString& id)
 {
-	if(m_responses.contains(id))
-	{
-		return;
-	}
+	const bool pending = m_responses.contains(id);
 	bool changed = false;
 	for(auto& span : m_images)
 	{
-		if(span.id != id || (span.error.isEmpty() && span.thumbnail.isNull()))
+		if(span.id != id)
+		{
+			continue;
+		}
+		// Dispatch consumes the retry, even if scrolling cancels delivery before the reply.
+		span.retry = false;
+		if(pending || (span.error.isEmpty() && span.thumbnail.isNull()))
 		{
 			continue;
 		}
@@ -349,7 +352,6 @@ void MarkdownDocument::previewRetrying(const QString& id)
 		}
 		span.thumbnail = {};
 		span.error.clear();
-		span.retry = false;
 		writeImage(span);
 	}
 	if(changed)

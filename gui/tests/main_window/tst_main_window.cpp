@@ -1150,6 +1150,8 @@ private slots:
 	void markdownPreviewOpensLightbox();
 	void markdownPreviewQueue();
 	void markdownPreviewSharedRetry();
+	void markdownPreviewRetryScrolledAway_data();
+	void markdownPreviewRetryScrolledAway();
 	void markdownPreviewLightboxGuards();
 	void sidebarHistoryFilterMenuAndCustomHeightCollapseWork();
 	void splitViewSidebarToggleBlursFadesAndFreezesLayoutWidth();
@@ -4916,6 +4918,83 @@ void TestMainWindow::markdownPreviewSharedRetry()
 	f.fake.socket()->close();
 	QTRY_VERIFY(!chat->previewsReady());
 	QVERIFY(chat->allImages().isEmpty());
+}
+
+void TestMainWindow::markdownPreviewRetryScrolledAway_data()
+{
+	QTest::addColumn<bool>("succeeds");
+	QTest::newRow("delayed success") << true;
+	QTest::newRow("delayed failure") << false;
+}
+
+void TestMainWindow::markdownPreviewRetryScrolledAway()
+{
+	QFETCH(bool, succeeds);
+	MainFixture f;
+	const auto sid = u"ses_b"_s;
+	const QString markdown = u"Long paragraph "_s.repeated(1200) + u"![retry](abc)"_s;
+	const QJsonObject part{{u"type"_s, u"text"_s}, {u"text"_s, markdown}, {u"time"_s, 2}};
+	f.stub.setMessages(sid, {QJsonObject{{u"id"_s, u"long"_s}, {u"role"_s, u"assistant"_s}, {u"time"_s, 2},
+	                                     {u"time_end"_s, 3}, {u"parts"_s, QJsonArray{part}}}});
+	f.stub.deferImages = true;
+	f.workspace->openSession(sid);
+	QTRY_COMPARE(f.workspace->currentId(), sid);
+	QQmlEngine engine;
+	engine.addImageProvider(u"icons"_s, new refgui::icons::IconProvider);
+	engine.addImageProvider(u"chatimage"_s, new ChatImageProvider([ws = QPointer<Workspace>(f.workspace.get())](const QString& id) {
+		return ws ? ws->session(id) : nullptr;
+	}));
+	QQmlComponent component(&engine, QUrl(u"qrc:/qt/qml/RefGui/Main.qml"_s));
+	QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+	std::unique_ptr<QObject> root(component.create());
+	auto* window = qobject_cast<QQuickWindow*>(root.get());
+	QVERIFY(window);
+	QVERIFY(QTest::qWaitForWindowExposed(window));
+	auto& calls = f.stub.imageRequests;
+	QTRY_COMPARE(calls.size(), 1);
+	auto* view = findByTypePrefix(window->contentItem(), "ChatView");
+	QVERIFY(view);
+	QPointer<QQuickItem> prose = findItem(view, [&](QQuickItem* item) { return item->property("markdownSource").toString() == markdown; });
+	QVERIFY(prose && prose->height() > 2 * view->height());
+	QPointer<MarkdownDocument> doc = prose->findChild<MarkdownDocument*>();
+	QVERIFY(doc);
+	const auto retryLink = [&] {
+		const QVariantList actions = doc->imageActions();
+		for(const auto& action : actions)
+		{
+			const QString link = action.toMap().value(u"link"_s).toString();
+			if(link.endsWith(u"/retry"))
+				return link;
+		}
+		return QString();
+	};
+	f.fake.fail(calls.first(), u"timeout"_s, u"preview_timeout"_s);
+	QTRY_VERIFY(doc && !retryLink().isEmpty());
+	QVERIFY(doc->activateInlineImage(retryLink()));
+	QTRY_COMPARE(calls.size(), 2);
+	view->setProperty("following", false);
+	QVERIFY(QMetaObject::invokeMethod(view, "positionViewAtBeginning"));
+	QTest::qWait(240);
+	QVERIFY(prose && prose->mapToItem(view, QPointF(0, prose->height())).y() > view->height());
+	if(succeeds)
+	{
+		QImage image(120, 80, QImage::Format_RGB32);
+		image.fill(Qt::blue);
+		QBuffer buffer;
+		QVERIFY(buffer.open(QIODevice::WriteOnly));
+		QVERIFY(image.save(&buffer, "PNG"));
+		f.stub.answerImage(calls.last(), QString::fromLatin1(buffer.data().toBase64()));
+	}
+	else
+	{
+		f.fake.fail(calls.last(), u"timeout"_s, u"preview_timeout"_s);
+	}
+	QTest::qWait(200);
+	QVERIFY(doc && doc->previewsPending());
+	QVERIFY(QMetaObject::invokeMethod(view, "jumpToEnd"));
+	QTRY_VERIFY(calls.size() > 2 || (doc && !doc->previewsPending()));
+	QCOMPARE(calls.size(), 2);
+	QCOMPARE(retryLink().isEmpty(), succeeds);
 }
 
 void TestMainWindow::markdownPreviewLightboxGuards()
