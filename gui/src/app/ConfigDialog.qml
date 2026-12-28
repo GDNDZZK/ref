@@ -435,12 +435,29 @@ FocusScope {
 		executeAction(action)
 	}
 
+	function finishResetReview(ticket: string, accept: bool): void {
+		if (!editor || !ticket)
+			return
+		const current = visible && entered && Workspace.dialog === "config" && !sectionHasPending
+			&& !hasBlockingError && !pendingDirtyAction && !continueAfterSave && !confirmingReset
+		editor.resolveResetReview(ticket, accept && current)
+	}
+
+	function cancelReview(): bool {
+		if (!reviewPopup.ticket)
+			return false
+		finishResetReview(reviewPopup.ticket, false)
+		return true
+	}
+
 	function requestClose() {
+		if (cancelReview())
+			return
 		guardOrRun({ type: "close" })
 	}
 
 	function requestQuitWindow() {
-		if (editor.busy)
+		if (cancelReview() || editor.busy)
 			return false
 		focusSink.forceActiveFocus()
 		if (effectiveDirty) {
@@ -509,6 +526,7 @@ FocusScope {
 	Component.onCompleted: {
 		entered = true
 		focusSink.forceActiveFocus()
+		reviewPopup.syncReview()
 		if (!editor.dirty)
 			editor.open(Workspace.effectiveCwd)
 		profileSelect.value = editor.selectedFile
@@ -518,6 +536,12 @@ FocusScope {
 			pendingDirtyAction = { type: "quitWindow" }
 	}
 
+	Component.onDestruction: {
+		entered = false
+		if (reviewPopup)
+			cancelReview()
+	}
+
 	Keys.onPressed: event => {
 		if ((event.modifiers & (Qt.ControlModifier | Qt.MetaModifier)) && event.key === Qt.Key_S) {
 			dialog.triggerSave()
@@ -525,6 +549,10 @@ FocusScope {
 			return
 		}
 		if (event.key === Qt.Key_Escape) {
+			if (dialog.cancelReview()) {
+				event.accepted = true
+				return
+			}
 			if (dialog.confirmingReset) {
 				dialog.confirmingReset = false
 				event.accepted = true
@@ -562,6 +590,7 @@ FocusScope {
 
 	Connections {
 		target: dialog.editor
+		function onBusyStateChanged(): void { reviewPopup.syncReview() }
 		function onFilesChanged() {
 			profileSelect.value = dialog.editor.selectedFile
 			dialog.editingSubscription = false
@@ -741,6 +770,104 @@ FocusScope {
 		Accessible.role: Accessible.Button
 		Accessible.name: compactBtn.text
 		Accessible.onPressAction: if (compactBtn.enabled) compactBtn.clicked()
+	}
+
+	Popup {
+		id: reviewPopup
+		objectName: "configExtraResetReview"
+		property string ticket: ""
+		property int count: 0
+		property int hiddenCount: 0
+
+		// Keep the old ticket through the entire close transition, even if a new preview arrives.
+		function syncReview(): void {
+			if (!dialog.entered || !dialog.editor)
+				return
+			const review = dialog.editor.resetReview
+			if (ticket) {
+				if (ticket !== review.ticket && visible)
+					close()
+				return
+			}
+			if (!review.ticket)
+				return
+			ticket = review.ticket
+			count = review.count
+			hiddenCount = review.hiddenCount
+			open()
+		}
+
+		modal: true
+		focus: true
+		closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
+		anchors.centerIn: parent
+		padding: 16
+		width: Math.min(420, Math.max(0, dialog.width - 2 * dialog.edgeMargin))
+		height: Math.min(reviewText.implicitHeight + actions.height + 16 + 2 * padding,
+			Math.max(0, dialog.height - 2 * dialog.edgeMargin))
+		background: Rectangle { radius: Theme.radius; color: Theme.surface; border.color: Theme.border }
+		onOpened: {
+			reviewScroll.contentY = 0
+			cancelButton.forceActiveFocus()
+		}
+		onClosed: {
+			const closing = ticket
+			ticket = ""
+			dialog.finishResetReview(closing, false)
+			syncReview()
+		}
+
+		contentItem: Item {
+			Flickable {
+				id: reviewScroll
+				contentWidth: width
+				anchors { top: parent.top; left: parent.left; right: parent.right; bottom: actions.top; bottomMargin: 16 }
+				clip: true
+				contentHeight: reviewText.implicitHeight
+				boundsBehavior: Flickable.StopAtBounds
+				ScrollBar.vertical: ThemedScrollBar {}
+				Text {
+					id: reviewText
+					objectName: "configExtraResetMessage"
+					width: parent.width
+					textFormat: Text.PlainText
+					wrapMode: Text.Wrap
+					color: Theme.text
+					font.pixelSize: Theme.secondaryFontSize
+					text: qsTr("This will also reset %1 other changes (%2 hidden). Their grouping cannot be verified. Apply to draft only?")
+						.arg(reviewPopup.count).arg(reviewPopup.hiddenCount)
+				}
+			}
+			Row {
+				id: actions
+				anchors { bottom: parent.bottom; right: parent.right }
+				spacing: 8
+				CompactActionButton {
+					id: cancelButton
+					objectName: "configExtraResetCancel"
+					text: qsTr("Cancel")
+					active: activeFocus
+					activeFocusOnTab: true
+					KeyNavigation.tab: acceptButton
+					KeyNavigation.backtab: acceptButton
+					Keys.onReturnPressed: clicked()
+					Keys.onEnterPressed: clicked()
+					Keys.onSpacePressed: clicked()
+					onClicked: dialog.finishResetReview(reviewPopup.ticket, false)
+				}
+				CompactActionButton {
+					id: acceptButton
+					objectName: "configExtraResetAccept"
+					text: qsTr("Apply to draft")
+					active: activeFocus
+					activeFocusOnTab: true
+					Keys.onReturnPressed: clicked()
+					Keys.onEnterPressed: clicked()
+					Keys.onSpacePressed: clicked()
+					onClicked: dialog.finishResetReview(reviewPopup.ticket, true)
+				}
+			}
+		}
 	}
 
 	Rectangle {
@@ -1722,6 +1849,7 @@ FocusScope {
 							}
 							CompactActionButton {
 								id: resetItem
+								objectName: "configResetChange" + changeRow.index
 								anchors { right: parent.right; rightMargin: 10; verticalCenter: parent.verticalCenter }
 								text: changeRow.modelData.blocked ? qsTr("Reset conflicts") : qsTr("Reset")
 								enabled: dialog.canReset
