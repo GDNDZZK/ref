@@ -10,7 +10,7 @@ pub mod resume;
 pub mod semver;
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -18,6 +18,7 @@ use ref_config::{Config, UpdateCheckMode};
 use ref_proto::{
     Part, ReleaseListPage, ReleaseSummary, ToastLevel, ToolState, UpdatePhase, UpdateStatusInfo,
 };
+use tokio::sync::{OwnedRwLockWriteGuard, RwLock};
 
 use crate::api::ApiError;
 use crate::hub::Hub;
@@ -67,6 +68,12 @@ pub struct CheckUpdateOutcome {
     pub status: UpdateStatusInfo,
     pub catalog: Option<ReleaseListPage>,
 }
+
+const HANDOFF_BUSY: &str = "Session handoff is busy. Please retry.";
+
+/// Shared by session edits; handoff must own all queues before draining any.
+pub(crate) type SessionEdit = tokio::sync::OwnedRwLockReadGuard<()>;
+
 /// Coordinates update checks, release catalog queries, and single-flight binary updates.
 pub struct UpdateManager {
     state: Mutex<UpdateState>,
@@ -80,6 +87,8 @@ pub struct UpdateManager {
     meta_cache: github::MetaCache,
     status_tx: tokio::sync::watch::Sender<UpdateStatusInfo>,
     pending_update_tool: Mutex<Option<resume::PendingUpdateTool>>,
+    edits: Arc<RwLock<()>>,
+    departing: AtomicBool,
 }
 
 impl UpdateManager {
@@ -129,9 +138,33 @@ impl UpdateManager {
             meta_cache: github::MetaCache::new(),
             status_tx,
             pending_update_tool: Mutex::new(None),
+            edits: Arc::new(RwLock::new(())),
+            departing: AtomicBool::new(false),
         };
         mgr.notify_status(&mgr.status_for(true));
         mgr
+    }
+
+    pub(crate) fn session_edit(&self) -> Result<SessionEdit, String> {
+        let edit = self.edits.clone().try_read_owned().map_err(|_| HANDOFF_BUSY)?;
+        // The updater may own the queues even after releasing the write guard.
+        if self.departing.load(Ordering::Acquire) {
+            return Err(HANDOFF_BUSY.into());
+        }
+        Ok(edit)
+    }
+
+    fn begin_handoff(&self) -> Result<OwnedRwLockWriteGuard<()>, String> {
+        let edit = self.edits.clone().try_write_owned().map_err(|_| HANDOFF_BUSY)?;
+        if self.departing.load(Ordering::Acquire) {
+            return Err(HANDOFF_BUSY.into());
+        }
+        Ok(edit)
+    }
+
+    /// Shutdown alone waits for in-flight edits or handoff, even after grant.
+    pub(crate) async fn settle_edits(&self) -> OwnedRwLockWriteGuard<()> {
+        self.edits.clone().write_owned().await
     }
 
     pub(crate) fn notify_status(&self, status: &UpdateStatusInfo) {
