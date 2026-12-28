@@ -1,276 +1,824 @@
-# Checks every push and pull request: formatting, clippy and Rust tests on Linux, macOS and Windows,
-# the web frontend checks and the GUI build and tests.
-name: CI
-
+# Temporary only. D supplies this workflow; only the frozen S supplies code.
+name: RC12 GR baseline
 on:
   push:
-    branches: ["**", "!release-meta"]
-  pull_request:
-
-# A newer push to the same branch cancels the older run.
-concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
-
+    branches: [validation/rc12-gr-baseline]
 permissions:
   contents: read
-
 env:
-  CARGO_TERM_COLOR: always
-  MACOSX_DEPLOYMENT_TARGET: "15.0"
+  SOURCE: &source '529cf1c4d5aaba98a589ec0707f5926f8d464600'
+  CARGO_TERM_COLOR: never
+defaults:
+  run:
+    shell: bash
 
 jobs:
-  lint:
-    name: fmt + clippy
+  gr-baseline:
+    if: >-
+      github.repository == 'GDNDZZK/ref' && github.event_name == 'push' &&
+      github.ref_type == 'branch' && github.ref == 'refs/heads/validation/rc12-gr-baseline' &&
+      github.event.created == true && github.event.deleted == false && github.run_attempt == '1'
     runs-on: ubuntu-24.04
+    timeout-minutes: 65
     steps:
+      # Only hosted preparation metadata. Neither action is given diagnostic files.
       - uses: actions/checkout@v7
-      - uses: ./.github/actions/web-build
-      - uses: dtolnay/rust-toolchain@stable
+        id: checkout
+        if: runner.environment == 'github-hosted' && runner.debug != '1'
         with:
-          components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo fmt --all --check
-      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-
-  test:
-    name: test (${{ matrix.os }})
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-24.04, macos-26, windows-2025]
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/web-build
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      # --no-fail-fast: run every crate's tests and report all failures at once.
-      - name: Test
-        shell: bash
-        run: |
-          set -o pipefail
-          cargo test --workspace --locked --no-fail-fast 2>&1 | tee test.log
-
-      # Repeats the output of every failed test at the end of the log, in the run summary and
-      # as an error annotation on the run page (annotations are readable without logging in).
-      - name: Show failed tests
-        if: failure()
-        shell: bash
-        run: |
-          # cargo prints each binary's failure details between two `failures:` lines.
-          awk '/^failures:$/ { inside = !inside; next } inside' test.log > failures.txt || true
-          cat failures.txt
-          { echo '### Failed tests (${{ matrix.os }})'; echo '```'; cat failures.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
-          msg=$(head -c 60000 failures.txt)
-          msg=${msg//'%'/'%25'}; msg=${msg//$'\r'/'%0D'}; msg=${msg//$'\n'/'%0A'}
-          echo "::error title=Failed tests (${{ matrix.os }})::$msg"
-
-  windows-setup:
-    name: Windows Setup (offline fixtures)
-    runs-on: windows-2025
-    timeout-minutes: 90
-    env:
-      TARGET: x86_64-pc-windows-msvc
-    steps:
-      - uses: actions/checkout@v7
-        with:
+          ref: *source
+          fetch-depth: 1
           persist-credentials: false
+      - name: Verify frozen source and isolation prerequisites
+        id: pristine
+        run: &verify |
+          exec 3>&1 >/dev/null 2>&1
+          set -euo pipefail
+          [[ $EUID -ne 0 && $CARGO_TERM_COLOR == never && '${{ runner.environment }}' == github-hosted ]]
+          [[ '${{ runner.debug }}' != 1 && $RUNNER_OS == Linux && $RUNNER_ARCH == X64 ]]
+          [[ $GITHUB_REPOSITORY == GDNDZZK/ref && $GITHUB_REF == refs/heads/validation/rc12-gr-baseline ]]
+          [[ $GITHUB_EVENT_NAME == push && $GITHUB_RUN_ATTEMPT == 1 && $GITHUB_JOB == gr-baseline ]]
+          for var in REF_UPDATE_FIXTURES REF_TEST_SUBSCRIPTION_WRITER_ROOT REF_TEST_STORE_{POINT,PATH,GATE} \
+                     REF_TEST_UPDATE_{EXPLICIT_ROOT,MODE} REF_TEST_EXPLICIT_LAYER REF_TEST_SYNTHETIC_72E9 \
+                     REF_CONFIG REF_STATE_DIR REF_DATA_DIR REF_UPDATE_API_BASE OPENCODE_CONFIG{,_DIR,_CONTENT} \
+                     RUST_TEST_THREADS RUST_TEST_NOCAPTURE RUSTC_BOOTSTRAP CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER \
+                     RUSTC RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER RUSTFLAGS CARGO_ENCODED_RUSTFLAGS \
+                     CARGO_BUILD_{RUSTC,RUSTC_WRAPPER,RUSTC_WORKSPACE_WRAPPER,TARGET,TARGET_DIR,BUILD_DIR,RUSTFLAGS} \
+                     CARGO_TARGET_DIR RUST_BACKTRACE RUST_LIB_BACKTRACE RUST_LOG RUSTC_LOG RUSTDOCFLAGS \
+                     CARGO_LOG CARGO_HTTP_DEBUG RUNNER_DEBUG BASH_ENV LD_PRELOAD LD_DEBUG GIT_CURL_VERBOSE \
+                     ACTIONS_STEP_DEBUG ACTIONS_RUNNER_DEBUG RUST_LIBTEST_UNSTABLE; do
+            [[ ! -v $var ]]
+          done
+          for var in "${!CARGO_TARGET_@}" "${!GIT_TRACE@}" "${!RUST_TEST_@}" "${!REF_TEST_@}"; do [[ -z $var ]]; done
+          [[ $- != *x* && $- != *v* ]]
+          git_version=$(git --version)
+          python_version=$(python3 -I --version)
+          [[ $git_version =~ ^git\ version\ 2\.[0-9]+\.[0-9]+$ && $python_version =~ ^Python\ 3\.12\.[0-9]+$ ]]
+          head=$(git rev-parse --verify HEAD)
+          tree=$(git rev-parse --verify 'HEAD^{tree}')
+          patch=$(git rev-parse --verify HEAD:crates/server/src/subscription_patch.rs)
+          integration=$(git rev-parse --verify HEAD:crates/server/tests/subscriptions.rs)
+          lock=$(git rev-parse --verify HEAD:Cargo.lock)
+          workflow=$(git rev-parse --verify HEAD:.github/workflows/ci.yml)
+          status=$(git status --porcelain=v1 --untracked-files=all)
+          [[ $head == "$SOURCE" && $tree == b80bf74111fac3ce9783388d53539eacc6497bc4 && -z $status ]]
+          [[ $patch == ebc03e1b9d55bd568f68d5f503389bf600e0aa0f && $integration == 0f2af80dd6abfc7ec3952bc5b726c07f622f2679 ]]
+          [[ $lock == af709fed0d672f7a76ace6ff687f76ac09f4dcc6 && $workflow == 5f5bba52c310b7f03dbf52aaa5fedcda687175e7 ]]
+          printf '%s\n' 'SOURCE_VERIFIED git=true python=true tree=true patch=true integration=true lock=true workflow=true clean=true' >&3
       - uses: dtolnay/rust-toolchain@stable
+        id: install
         with:
-          targets: ${{ env.TARGET }}
-      - uses: TheMrMilchmann/setup-msvc-dev@v4
-        with:
-          arch: x64
-      - name: Prepare Ninja for the standalone GUI gate
+          toolchain: 1.101.0
+      - name: Require the reviewed stable toolchain
+        id: versions
         run: |
-          if (!(Get-Command ninja -ErrorAction SilentlyContinue)) { choco install ninja -y }
-          ninja --version
-      - &windows-toolchain
-        name: Check the Windows Rust toolchain
-        if: runner.os == 'Windows'
-        shell: pwsh
+          exec 3>&1 >/dev/null 2>&1
+          set -euo pipefail
+          rust=$(rustc -Vv)
+          cargo_version=$(cargo --version)
+          grep -Fxq 'release: 1.101.0' <<<"$rust"
+          grep -Fxq 'host: x86_64-unknown-linux-gnu' <<<"$rust"
+          grep -Fxq 'commit-hash: 4fe83d837d4fb63f0c49e9bf5c74ea07cb8ced25' <<<"$rust"
+          [[ $cargo_version =~ ^cargo\ 1\.101\.0\ \(6b5fa4792\ [0-9]{4}-[0-9]{2}-[0-9]{2}\)$ ]]
+          printf '%s\n' 'TOOLCHAIN_VERIFIED rustc=true host=true cargo=true' >&3
+      - name: Verify source again before dispatch
+        id: ready
+        run: *verify
+
+      - name: List two targets and audit eighteen independent exact cases
+        id: cases
+        timeout-minutes: 58
+        # Static literals only. Bash expands these once into stdin (no re-evaluation,
+        # no command substitution or external input); none is exported to Python.
         env:
-          TRIPLE: ${{ matrix.target || env.TARGET }}
+          GR_PLAN: |
+            import hashlib, os, re, select, shutil, signal, stat, subprocess, tempfile, time
+            from pathlib import Path
+            from time import monotonic
+            from typing import BinaryIO, Optional
+
+            start = monotonic()
+            deadline = start + 56*60
+            os.set_inheritable(3, False)
+            console = os.fdopen(3, 'w', buffering=1)
+            def emit(*values):
+                print(*values, file=console)
+
+            def require(ok: bool) -> None:
+                if not ok:
+                    raise ValueError
+
+            lib, it = 'lib', 'subscriptions'
+            targets = {lib:['--lib'], it:['--test','subscriptions']}
+            prefix = 'subscription_patch::tests::'
+            paths = {lib:'src/subscription_patch.rs', it:'tests/subscriptions.rs'}
+            tags = 'alias_provider alias_variant lower_top fallback_child reload_variant reload_parent'.split()
+            names = {lib:tags + 'gate_controls parent_controls variant_controls budget narrow_scope'.split(),
+                     it:tags + ['route_controls']}
+            entries = {lib:[3539,3547,3559,3567,3584,3592,3626,3654,3672,3720,3754],
+                       it:[3902,3907,3912,3917,3922,3927,3932]}
+            spec = {(t,(prefix if t==lib else '')+'gr_'+tag):tag for t in targets for tag in names[t]}
+            number = {key:i for i,key in enumerate(spec,1)}
+            sent = set()
+            lists = {t:dict(dispatched=False) for t in targets}
+            rows = {key:dict(dispatched=False) for key in spec}
+            ordered = {(t,n):(rows[t,n] if n else lists[t]) for t in targets
+                       for n in [None]+[k for u,k in spec if u==t]}
+            # Whole target, group, added, target minus added, group minus added.
+            full_it = (40,'4017b722b90eead69c162c8488222fafb9aeb108e5ed29087c353696a4c2e08f')
+            old_it = (33,'c4237a43f1acd621464b75339b966cc60fc8ec720c65ad67b3e860e2cfb47047')
+            manifests = {
+                lib:[(295,'5ef98bc7cfd7073ac903a600510f7a389ef002d40a66143166331831989a7097'),
+                     (42,'b15e1f74befd602bb83e697af27f1edda0ce0bc3b7c319a98adc6785528393b8'),
+                     (11,'12a6959ea988f83afe45039bf5521ec5b642b70fc3320eae82eb9f24592afe8c'),
+                     (284,'e85588f06dbb86438f89cdadcfc3c7259270ed6013138d4948a7a6b38fc3bc4a'),
+                     (31,'6d1405d3f2e22b12bad678039777ba7c546e827f256cbb61a7c69e0ee7be52a8')],
+                it:[full_it,full_it,(7,'e9a3a96eb42d4471904e5ba5289cebf888a6001d0f5fae6eb890378a21a299dc'),old_it,old_it]}
+            matrix = {
+                7:('fixed null skipped retry same_service','lower_primary custom option reverse activation',3644),
+                8:('own top default lost_other','hide_parent',3668),
+                9:('plain empty ordinary retry','clear top extra_body explicit through_mode disabled removed mapping headers route',3705)}
+            routes = ['source','remote','rebase']
+            slots = {i:[(c+'_'+s,v) for group,v in zip(matrix[i][:2],['OK','TRUST_REQUIRED'])
+                        for c in group.split() for s in routes] for i in matrix}
+            slots[10] = [(c,v) for count,expected in [('31','OK'),('32','LIMIT')]
+                         for c,v in [('lower'+count,'TRUE'),('upper'+count,'TRUE'),
+                                     ('source'+count,expected),('rebase'+count,expected)]]
+            slots[10] += [('retry_source','OK'),('retry_rebase','OK'),('retry_equal','TRUE')]
+            slots[11] = [(c,v) for v,cases in [
+                ('TRUE','save put id apply equal pins'),('OK','source overlay remote rebase'),
+                ('TRUE','replay_equal propose retained'),
+                ('TRUST_REQUIRED','simultaneous additional reverse alias creatable hidden')]
+                for c in cases.split()]
+            slots[18] = [(side+'_'+c,'TRUE') for side in ['old','applied']
+                         for c in 'primary variant null null_v null_provider own top fresh'.split()]
+            slots[18] += [('retain','TRUE'),('plain','TRUE')]
+            calls = {3630:(7,0,2),3633:(7,2,3),3634:(7,3,4),3635:(7,4,5),
+                     3663:(8,0,3),3667:(8,3,4),3680:(9,0,3),3683:(9,3,4)}
+            expressions = {lib:(3530,13,'panic!("GR_ROUTE_ACCEPTED");'),
+                           it:(2708,21,'panic!("GR_FIRST_REFRESH_ACCEPTED: {tag}");')}
+
+            def verify_spec():
+                keys = b''.join((t+'\0'+n+'\0').encode() for t,n in sorted(spec))
+                require(len(spec)==18 and len(ordered)==20 and hashlib.sha256(keys).hexdigest()==
+                        '2d8884472e0d8eae8be89ed42a0007d461bfb8e94c206fac4ef347fc17c3bed3')
+                for t in targets:
+                    src = sources[t]
+                    ln,col,text = expressions[t]
+                    require(src[ln-1]==' '*(col-1)+text)
+                    for tag,line in zip(names[t],entries[t],strict=True):
+                        fn = 'fn gr_'+tag+'() {'
+                        if t==lib:
+                            require(src[line-2:line]==['    #[test]','    '+fn])
+                        else:
+                            require(src[line-2:line]==['#[tokio::test]','async '+fn])
+                            if tag in tags:
+                                require(src[line:line+2]==['    gr_case("'+tag+'").await;','}'])
+                p,s = sources[lib],sources[it]
+                for line in (3543,3555,3563,3571,3588,3596):
+                    path = 'GR_CHILD' if line in (3571,3596) else 'GR_BUILD'
+                    require(p[line-1].strip()=='gr_trust(b, d, n, '+path+');')
+                require(p[3523].strip()=='[source, remote, rebased]')
+                require(p[3528].strip()=='if source.is_ok() && remote.is_ok() && rebased.is_ok() {')
+                require(re.findall(r'"([a-z_]+)"',''.join(s[2698:2700]))==tags)
+                require(s[2703].strip()=='if (m4 || gr) && attempt == 1 {' and
+                        s[2705].strip()=='assert_published(sample, cfg, &old, &srv);' and s[2706].strip()=='if gr {')
+                require(s[2704].strip()=='let Err(err) = ref_server::api::handle(hub, &conn, refresh()).await else {')
+                require(p[3612].strip()=='for (stage, result) in ["source", "remote", "rebase"].into_iter().zip(checks) {')
+                require(p[3614].strip()=='Err(PatchError::TrustRequired) => continue,')
+                require(p[3621].strip()=='assert!(failures.is_empty(), "GR_CONTROL: {failures:?}");')
+                for i,(_,cases,line) in matrix.items():
+                    require(p[line-1].startswith('        gr_rejections(&['))
+                    block = ''.join(p[line-1:line+len(cases.split())]).split(']);')[0]
+                    require(re.findall(r'\("(\w+)", gr_control\(',block)==cases.split())
+                for line in calls:
+                    require(p[line-1].lstrip().startswith('gr_safe('))
+                require([len(x) for x in slots.values()]==[30,15,42,11,19,18])
+
+          GR_IO: |
+            interrupted = first_rc = 0
+            def interrupt(signum: int, frame: object) -> None:
+                global interrupted
+                interrupted = signum
+
+            def identity(path: Path, folder: bool=True) -> tuple[int,int]:
+                s = path.lstat()
+                require(s.st_uid==os.geteuid() and stat.S_IMODE(s.st_mode)==(0o700 if folder else 0o600))
+                require(stat.S_ISDIR(s.st_mode) if folder else stat.S_ISREG(s.st_mode) and s.st_nlink==1)
+                return s.st_dev,s.st_ino
+
+            def private(path: Path) -> BinaryIO:
+                f = os.fdopen(os.open(path,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600),'wb')
+                require(os.path.samestat(path.lstat(),os.fstat(f.fileno())))
+                files[path] = identity(path,False)
+                return f
+
+            def secure() -> None:
+                require(temp.resolve(strict=True)==temp and root.parent==temp and root.name.startswith('gr-'))
+                require(os.path.samestat(temp.lstat(),os.fstat(fd)) and identity(root)==original)
+                require(all(identity(p)==v for p,v in folders.items()))
+                require(all(identity(p,False)==v for p,v in files.items()))
+
+            def invoke(argv: list[str], directory: Path, seconds: float, deadline: float) -> dict:
+                global first_rc
+                begin = monotonic()
+                end = min(begin+seconds,deadline-15)
+                t = lib if '--lib' in argv else it
+                n = argv[argv.index('--exact')+1] if '--exact' in argv else None
+                r = ordered[t,n]
+                r.update(timeout=False,limit=round(max(0,end-begin),3),reason='ISOLATION')
+                emit('START',t,n or 'list','limit=',r['limit'],'at=',round(begin-start,3))
+                proc = None
+                def send(sig: int) -> bool:
+                    try:
+                        os.killpg(proc.pid,sig)
+                        return True
+                    except ProcessLookupError:
+                        return False
+
+                def drained(until: float) -> bool:
+                    while True:
+                        done = proc.poll() is not None
+                        if not send(0) and done:
+                            return True
+                        if monotonic()>=until:
+                            return False
+                        time.sleep(min(.05,max(0,until-monotonic())))
+
+                try:
+                    require((t,n) not in sent)
+                    if n:
+                        require(argv[-2:]==['--logfile',str(directory/'parent')])
+                        with private(directory/'parent') as f:
+                            f.write(b'unopened')
+                    with private(directory/'out') as out, private(directory/'err') as err:
+                        secure()
+                        if interrupted or monotonic()>=end:
+                            r['reason'] = 'INTERRUPTED' if interrupted else 'BUDGET'
+                            return r
+                        r['reason'] = 'SPAWN'
+                        proc = subprocess.Popen(argv,stdin=subprocess.DEVNULL,stdout=out,stderr=err,
+                                                start_new_session=True,env=child)
+                        try:
+                            r.update(dispatched=True,drained=False,reason='PROCESS_ERROR')
+                            sent.add((t,n))
+                            if n:
+                                exact_errors.add(directory/'err')
+                            while not interrupted and proc.poll() is None:
+                                remaining = end-monotonic()
+                                if remaining<=0:
+                                    break
+                                select.select([wake],[],[],min(.05,remaining))
+                            r['timeout'] = monotonic()>=end
+                        finally:
+                            r['first_clean'] = drained(monotonic())
+                            if not r['first_clean']:
+                                send(signal.SIGTERM)
+                                if not drained(monotonic()+10):
+                                    send(signal.SIGKILL)
+                                    drained(monotonic()+3)
+                            r['drained'] = drained(monotonic())
+                        r['reason'] = ('UNREAPED' if not r['drained'] else 'INTERRUPTED' if interrupted else
+                                       'TIMEOUT' if r['timeout'] else 'LEFTOVER' if not r['first_clean'] else
+                                       'SIGNAL' if proc.returncode<0 else 'EXITED')
+                except BaseException as exc:
+                    if proc is not None:
+                        r.update(dispatched=True,reason='PROCESS_ERROR')
+                    elif r['reason']=='SPAWN' and not isinstance(exc,OSError):
+                        r.update(dispatched=None,state='UNKNOWN',drained=False,reason='SPAWN_UNKNOWN')
+                finally:
+                    if proc is not None:
+                        rc = r['rc'] = proc.returncode
+                        if rc is not None:
+                            r['signal'] = max(0,-rc)
+                            if rc>0 and not first_rc and r['reason']=='EXITED':
+                                first_rc = rc
+                    r.update(interrupted=interrupted,elapsed=round(monotonic()-begin,3))
+                return r
+
+            def contents(path):
+                global isolated
+                try:
+                    require(identity(path,False)==files[path])
+                    with os.fdopen(os.open(path,os.O_RDONLY|os.O_NOFOLLOW),'rb') as f:
+                        require(os.path.samestat(path.lstat(),os.fstat(f.fileno())))
+                        return f.read()
+                except BaseException:
+                    isolated = False
+                    raise
+
+            def read(path: Path, ansi: bool=True) -> str:
+                raw = contents(path)
+                # 4fe83d83 cli.rs:288-289 uses write!, not writeln!. Cargo may
+                # append its own LF-terminated diagnostics on nonzero exit.
+                if raw and not raw.endswith(b'\n'):
+                    notice = b'warning: `--logfile` is deprecated'
+                    require(path in exact_errors and raw.count(notice)==1 and raw.endswith(notice))
+                    before = raw[:-len(notice)]
+                    require((not before or before.endswith(b'\n')) and b'--logfile' not in before)
+                text = raw.decode().replace('\r\n','\n')
+                if ansi:
+                    text = re.sub(r'\x1b\[[0-9;]*m','',text)
+                require(not re.search(r'[\x00-\x08\x0b-\x1f\x7f-\x9f\ufffd\u2028\u2029]',text))
+                return text
+
+            def normal(r: dict) -> None:
+                require(r['dispatched'] and r['reason']=='EXITED' and r['first_clean'] and r['drained']
+                        and not (r['timeout'] or r['interrupted'] or r['signal']))
+
+            def collect(target: str, directory: Path, result: dict) -> int:
+                normal(result)
+                require(result['rc']==0)
+                seen = set()
+                for line in read(directory/'out',False).split('\n')[:-1]:
+                    m = re.fullmatch(r'([A-Za-z_]\w*(?:::[A-Za-z_]\w*)*): test',line,re.ASCII)
+                    require(m and m[1] not in seen)
+                    seen.add(m[1])
+                group = {n for n in seen if target==it or n.startswith(prefix)}
+                new = {n for n in group if n.split('::')[-1].startswith('gr_')}
+                def digest(names: set[str]) -> str:
+                    return hashlib.sha256(b''.join(n.encode()+b'\0' for n in sorted(names))).hexdigest()
+                actual = [(len(x),digest(x)) for x in [seen,group,new,seen-new,group-new]]
+                match = actual==manifests[target] and new=={n for t,n in spec if t==target}
+                result.update(N=len(seen),group=len(group),added=len(new),old=len(seen-new),
+                              old_group=len(group-new),digests=match)
+                require(match)
+                return len(seen)
+
+          GR_CONTROLS: |
+            gap = 'EVIDENCE_GAP'
+            match,miss,unknown,skipped = 'MATCH','MISMATCH','UNKNOWN','NOT_REACHED'
+            values = {'Ok(())':'OK','Conflict':'CONFLICT','Err(TrustRequired)':'TRUST_REQUIRED',
+                      'Err(Invalid)':'INVALID','Err(InvalidReset)':'INVALID_RESET','Err(Limit)':'LIMIT',
+                      'Err(Stale)':'STALE','Err(Unavailable)':'UNAVAILABLE'}
+            good = 'assertion `left == right` failed'
+            def matched(i):
+                return [(match,v) for _,v in slots[i]]
+
+            def mapped(text):
+                if re.fullmatch(r'Err\(Conflict\(\[(?:"op[0-9]+"(?:, "op[0-9]+")*)?\]\)\)',text):
+                    return 'CONFLICT'
+                require(text!='Conflict')
+                return values[text]
+
+            def control(key: tuple[str,str], site: tuple[int,int], body: list[str]) -> dict:
+                i = number[key]
+                line,col = site
+                src = sources[key[0]][line-1][col-1:]
+                def partial(a,b,reason=gap,actual=None):
+                    # [a,b) bounds the earliest and latest possible failing slots.
+                    cells = matched(i)[:a]+[(unknown,unknown)]*(b-a)+[(skipped,unknown)]*(len(slots[i])-b)
+                    if actual is not None:
+                        require(b==a+1 and actual!=slots[i][a][1])
+                        cells[a] = (miss,actual)
+                    return dict(reason=reason,site=line,cells=cells)
+
+                if i in matrix:
+                    safe,reject,caller = matrix[i]
+                    if site==(caller,9):
+                        require(len(body)==1 and body[0].startswith('GR_CONTROL: ['))
+                        triples = re.findall(r'\("(\w+)", "(\w+)", "([^"\n]+)"\)',body[0],re.ASCII)
+                        rebuilt = ', '.join('("%s", "%s", "%s")'%x for x in triples)
+                        require(triples and body[0]=='GR_CONTROL: ['+rebuilt+']')
+                        cells = matched(i)
+                        last = -1
+                        for case,stage,outcome in triples:
+                            pos = (len(safe.split())+reject.split().index(case))*3+routes.index(stage)
+                            require(pos>last and values[outcome]!='TRUST_REQUIRED')
+                            cells[pos] = (miss,values[outcome])
+                            last = pos
+                        return dict(cells=cells,site=caller,reason='REJECTION_MISMATCH',pre=match)
+                    if line in calls:
+                        owner,a,b = calls[line]
+                        require(owner==i and col==(13 if a==0 else 9) and src.startswith('gr_safe('))
+                        require(len(body)==3 and body[0]==good+': GR_SAFE' and
+                                body[2]==' right: [Ok(()), Ok(()), Ok(())]')
+                        pieces = re.findall(r'Ok\(\(\)\)|Err\(Conflict\(\[[^\]]*\]\)\)|Err\(\w+\)',body[1])
+                        require(len(pieces)==3 and body[1]=='  left: ['+', '.join(pieces)+']')
+                        actual = list(map(mapped,pieces))
+                        require(actual!=['OK']*3)
+                        d = partial(a*3,b*3,'SAFE_REJECTED')
+                        if b==a+1:
+                            d['cells'][a*3:b*3] = [(match if x=='OK' else miss,x) for x in actual]
+                        return d
+                    if line in (2935,2937,2939,2940,2942,3510,3512,3513,3514,3515,3517,3519,3520):
+                        return partial(0,len(slots[i]),'FIXTURE')
+
+                if i==10:
+                    if site==(2640,9) and body[0].startswith('assertion failed: same('):
+                        return partial(10,11,'BUDGET_MISMATCH',unknown)
+                    if line in (3736,3737) and col==13:
+                        index = line-3736
+                        require(body==['GR_BUDGET_'+['LOWER','UPPER'][index]])
+                        return partial(index,5+index,'FIXTURE')
+                    if line==3735 and col in (39,77):
+                        return partial(0,4,'FIXTURE')
+                    if site==(3748,52) and body[0].startswith('called `Result::unwrap()` on an `Err` value: '):
+                        return partial(9,10,'BUDGET_MISMATCH',mapped('Err('+body[0].split(': ',1)[1]+')'))
+                    loc = {3741:2,3742:3,3744:6,3745:7,3747:8}
+                    if line in loc and col==17:
+                        a = loc[line]
+                        require(len(body)==3 and body[0]==good and body[1].startswith('  left: '))
+                        require(body[2]==' right: '+('Err(Limit)' if a in (6,7) else 'Ok(())'))
+                        return partial(a,a+1,'BUDGET_MISMATCH',mapped(body[1][8:]))
+
+                if i==11:
+                    loc = {(3758,9):1,(3759,9):2,(3761,36):3,(3763,9):5,(3764,9):6,
+                           (3765,9):7,(3766,9):8,(3767,39):9,(3769,64):11,(3770,9):12}
+                    if site in loc:
+                        a = loc[site]
+                        require((src.startswith('assert_eq!') and body[0]==good) or
+                                (line==3759 and body==['GR_NARROW_PIN']) or
+                                (src.startswith('unwrap(') and body[0].startswith('called `Result::unwrap()` on an `Err` value: ')))
+                        actual = unknown
+                        if a in (6,7,8):
+                            require(len(body)==3 and body[1].startswith('  left: ') and body[2]==' right: Ok(())')
+                            actual = mapped(body[1][8:])
+                        return partial(a,a+1,'NARROW_MISMATCH',actual)
+                    if site in [(3777,13),(3777,60),(3781,13),(3781,31)]:
+                        require(body[0]==good or body[0].startswith('called `Result::unwrap_err()` on an `Ok` value: '))
+                        return partial(13,15,'NARROW_MISMATCH') if line==3777 else partial(15,19,'NARROW_MISMATCH')
+                    if line in (2935,2937,2939,2940,2942):
+                        return partial(0,1,'NARROW_MISMATCH',unknown)
+
+                if i==18:
+                    if site in ((3933,60),(3935,36)):
+                        return partial(0,0,'FIXTURE')
+                    if site in ((3949,54),(3950,52)):
+                        return partial(0,8,'FIXTURE')
+                    if site in ((3958,17),(3959,17)):
+                        return partial(1,10,'FIXTURE')
+                    if site in ((3987,13),(3988,13)) or 3760<=line<=3791 or 3539<=line<=3591:
+                        return partial(5,15,'FIXTURE')
+                    if line==3638:
+                        return partial(17,18,'FIXTURE',unknown)
+                    if 3628<=line<=3649 or 3661<=line<=3670 or 3829<=line<=3844:
+                        return partial(16,18,'FIXTURE')
+                    if 3495<=line<=3518 or 3347<=line<=3386 or 3819<=line<=3827:
+                        return partial(0,18,'FIXTURE')
+                return dict(reason=gap)
+
+          GR_AUDIT: |
+            # Only frozen expressions in the two S files can supply evidence.
+            # Fetch and lower-layer helpers also run on rejection paths; a panic
+            # there alone cannot locate a failed publication check.
+            published = {2575:'BASE',2579:'RECORD',2580:'RECORD',2581:'RECORD',2582:'RECORD',
+                         2583:'RECORD',2584:'DIGEST',2585:'RECORD',2589:'EFFECTIVE',
+                         2591:'EFFECTIVE',2593:'EFFECTIVE',2597:'DIGEST'}
+            fixture_lib = {3510,3512,3513,3514,3515,3517,3519,3520}
+            fixture_it = {2635,2637,2642,2645,2647,2648,2649,2650,2651,2652,2653,2654,2657,2658,
+                          2659,2660,2661,2662,2663,2664,2665,2666,2668,2669,2674,2681,2682,2683,2688,2691,3880}
+            later_lib = {2916,2917,2918,2921,2926,2927,2928,3370,3371,3372,3373,3378,
+                         3464,3465,3466,3467,3468,3469,3470,3475,3477}
+            later_it = {2505,2507,2718,2719,2720,2724,2729,2730,2731,2732,2733,2734,2735,2736,
+                        2737,2738,2739,2743,2744,2746,2748,2750,2752,2753,2754,2755,2760,2763,
+                        2823,2824,2826,2855,3890,3897}
+            route_hit,refresh_hit = 'ROUTE_ACCEPTED','FIRST_REFRESH_PUBLISHED'
+            def diagnose(target: str, name: Optional[str], directory: Path) -> dict:
+                err = read(directory/'err')
+                out = read(directory/'out')
+                require('panicked at' not in err)
+                if not name:
+                    require(not out and not re.search(r'^ *Running ',err,re.M))
+                    d = dict(reason='BUILD')
+                    if re.search(r'^error: (failed to (download|get|fetch|select a version)|no matching package)',err,re.M):
+                        d['stage'] = 'DEPENDENCY'
+                    elif re.search(r'^error: (linking with|linker )',err,re.M):
+                        d['stage'] = 'LINK'
+                    elif re.search(r'^error: could not compile ',err,re.M):
+                        d['stage'] = 'COMPILE'
+                        if m := re.search(r'^error\[(E[0-9]{4})\]:',err,re.M):
+                            d['code'] = m[1]
+                    else:
+                        return dict(reason=gap)
+                    return d
+
+                key = target,name
+                require(rows[key]['state']=='FAIL' and out.count('panicked at')==1 and out.count("thread '")==1)
+                section = out.split('\nfailures:\n')[1].strip('\n').split('\n')
+                require(section.pop(0)==f'---- {name} stdout ----')
+                while section and not section[0]:
+                    section.pop(0)
+                m = re.fullmatch(r"thread '"+re.escape(name)+r"'(?: \([0-9]+\))? panicked at "
+                                 r'(?:crates/server/)?'+re.escape(paths[target])+r':([1-9][0-9]*):([1-9][0-9]*):',
+                                 section.pop(0))
+                require(m and section and section[0])
+                if section[-1]=='note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace':
+                    section.pop()
+                require(section and all(section))
+                site = line,col = tuple(map(int,m.groups()))
+                expr = sources[target][line-1][col-1:]
+                require(expr.startswith(('assert!','assert_eq!','panic!','unwrap(','unwrap_err(','expect(',
+                                         'gr_safe(','gr_rejections(')))
+                if number[key] in slots:
+                    return control(key,site,section)
+
+                tag = spec[key]
+                ln,c,text = expressions[target]
+                if site==(ln,c):
+                    wanted = 'GR_ROUTE_ACCEPTED' if target==lib else 'GR_FIRST_REFRESH_ACCEPTED: '+tag
+                    require(expr==text and section==[wanted])
+                    # Lib: saved Put, replay, unshadowed, Overlay and all three Ok.
+                    # IT: independent controls, saved Put, first API Ok, fetch and
+                    # publication checks finished. No later subject turn inferred.
+                    if target==lib:
+                        return dict(site=ln,reason='FINDING',stage='THREE_ROUTES',pre=match,later=skipped,
+                                    finding=route_hit,source='OK',remote='OK',rebase='OK')
+                    return dict(site=ln,reason='FINDING',stage='PUBLISHED',pre=match,later=skipped,finding=refresh_hit)
+
+                msg = section[0]
+                if target==lib and 3532<=line<=3534 and col==9:
+                    j = line-3532
+                    stage = routes[j].upper()
+                    require(len(section)==3 and msg==good+': GR_'+stage and section[1].startswith('  left: ')
+                            and section[2]==' right: Err(TrustRequired)' and expr.endswith('"GR_'+stage+'");'))
+                    actual = mapped(section[1][8:])
+                    require(actual!='TRUST_REQUIRED')
+                    checks = dict(zip(routes,['TRUST_REQUIRED']*j+[actual]+[unknown]*(2-j)))
+                    return dict(site=line,reason='WRONG_RESULT',stage=stage,pre=match,later=skipped,**checks)
+                if target==it and site==(2712,13):
+                    require(expr=='assert_eq!(err.code, Some(code), "{tag}");' and msg==good+': '+tag)
+                    return dict(site=line,reason='WRONG_RESULT',stage='FIRST_ERROR',pre=match,later=skipped)
+                if target==it and line in published:
+                    if line==2589:
+                        require(col==47 and msg.startswith('called `Result::unwrap()` on an `Err` value: '))
+                    else:
+                        require(col==(9 if line==2591 else 5) and len(section)==1 and msg.startswith(tag+': '))
+                        block = ''.join(sources[it][line-1:line+2]).split(');',1)[0]
+                        require('"{tag}'+msg[len(tag):]+'"' in block)
+                    return dict(site=line,reason='PUBLISH_CHECK_FAILED',stage=published[line],pre=match,later=skipped)
+                if target==it and site==(2493,9) and section==['configuration error exposed private data']:
+                    return dict(site=line,reason='PRIVACY',stage='REDACTION')
+                if line in (fixture_lib if target==lib else fixture_it):
+                    return dict(site=line,reason='FIXTURE',pre=miss,later=skipped)
+                if line in (later_lib if target==lib else later_it):
+                    return dict(site=line,reason='LATER_ASSERTION',pre=match,later=miss)
+                return dict(reason=gap)
+
+            def audit(target: str, name: str, total: int, directory: Path, result: dict) -> dict:
+                normal(result)
+                parent = contents(directory/'parent').decode()
+                rc = result['rc']
+                if parent=='unopened':
+                    result['parent'] = 'UNOPENED'
+                    d = diagnose(target,None,directory)
+                    require(rc and d['reason']=='BUILD')
+                    result.update(d,state='NOT_RUN')
+                    return result
+                record = re.fullmatch(r'(ok|failed|failed: [ -~]+) '+re.escape(name)+r'\n',parent)
+                require(record)
+                failed = record[1]!='ok'
+                result['parent'] = 'FAILED' if failed else 'OK'
+                out = read(directory/'out')
+                require(out.startswith('\nrunning 1 test\n') and out.endswith('\n\n'))
+                lines = [s for s in out.split('\n') if s]
+                outcome = 'FAILED' if failed else 'ok'
+                require(lines[:2]==['running 1 test',f'test {name} ... {outcome}'] and rc==(101 if failed else 0))
+                counts = (int(not failed),int(failed),0,0,total-1)
+                tail = 'test result: '+outcome+'. %d passed; %d failed; %d ignored; %d measured; %d filtered out; ' % counts
+                require(re.fullmatch(re.escape(tail)+r'finished in [0-9]+(?:\.[0-9]+)?s',lines[-1]))
+                if failed:
+                    require(len(lines)>=8 and lines[2:4]==['failures:',f'---- {name} stdout ----']
+                            and lines[-3:-1]==['failures:','    '+name] and out.count('\nfailures:\n')==2
+                            and not any(s.lstrip().startswith(('running ','test ','failures:','---- ')) for s in lines[4:-3]))
+                else:
+                    require(len(lines)==3 and 'panicked at' not in read(directory/'err'))
+                result.update(state='FAIL' if failed else 'PASS',stage='TEST',reason=gap,counts=counts,
+                              nested_passed=0,nested_failed=0)
+                i = number[target,name]
+                if failed:
+                    result.update(diagnose(target,name,directory))
+                elif i in slots:
+                    result.update(reason='CONTROL_PASS',cells=matched(i),pre=match)
+                else:
+                    result.update(reason='NOT_REPRODUCED',pre=match,later=match)
+                return result
+
+          GR_REPORT: |
+            states = ('PASS','FAIL','NOT_RUN','INCOMPLETE',unknown)
+            marks = (match,miss,unknown,skipped)
+            enums = {
+                'state':(*states,'VALID'),
+                'reason':('ISOLATION SPAWN SPAWN_UNKNOWN PROCESS_ERROR INTERRUPTED BUDGET UNREAPED TIMEOUT '
+                          'LEFTOVER SIGNAL INVALID_LIST MANIFEST BUILD EVIDENCE_GAP PREREQUISITE FINDING '
+                          'FIXTURE WRONG_RESULT PUBLISH_CHECK_FAILED PRIVACY LATER_ASSERTION NOT_REPRODUCED '
+                          'CONTROL_PASS REJECTION_MISMATCH SAFE_REJECTED BUDGET_MISMATCH NARROW_MISMATCH').split(),
+                'stage':('LIST DEPENDENCY LINK COMPILE TEST THREE_ROUTES PUBLISHED SOURCE REMOTE REBASE '
+                         'FIRST_ERROR REDACTION BASE RECORD DIGEST EFFECTIVE').split(),
+                'parent':['OK','FAILED','UNOPENED'], 'pre':marks, 'later':marks,
+                'finding':[route_hit,refresh_hit], **{s:values.values() for s in routes}}
+            flags = 'dispatched first_clean drained timeout digests'.split()
+            numeric = 'rc signal interrupted nested_passed nested_failed N group added old old_group'.split()
+            points = {lib:fixture_lib|later_lib|set(calls)|{2640,3530,3532,3533,3534,3644,3668,3705,2935,2937,2939,2940,2942,
+                        3735,3736,3737,3741,3742,3744,3745,3747,3748,3758,3759,3761,3763,3764,3765,3766,3767,3769,3770,3777,3781},
+                      it:fixture_it|later_it|set(published)|{2493,2708,2712,3933,3935,3949,3950,3958,3959,3987,3988}|
+                         set(range(3347,3387))|set(range(3495,3671))|set(range(3760,3845))}
+
+            def field(t,k,v):
+                if k in enums and type(v) is str and v in enums[k]:
+                    return v
+                if k in flags and type(v) is bool:
+                    return str(v)
+                if k in numeric and type(v) is int:
+                    return str(v)
+                if k in ('limit','elapsed') and type(v) in (int,float) and 0<=v<=3600:
+                    return str(v)
+                if k=='code' and type(v) is str and re.fullmatch(r'E[0-9]{4}',v):
+                    return v
+                if k=='site' and type(v) is int and v in points[t]:
+                    return str(v)
+                if k=='counts' and v in [(1,0,0,0,manifests[t][0][0]-1),(0,1,0,0,manifests[t][0][0]-1)]:
+                    return '/'.join(map(str,v))
+                return unknown
+
+            def report(target: str, name: Optional[str], r: dict) -> None:
+                key = target,name
+                require(key in ordered and r is ordered[key])
+                keys = ('state reason stage dispatched rc signal limit elapsed timeout interrupted first_clean drained code '
+                        + ('parent counts nested_passed nested_failed pre site source remote rebase later finding' if name else
+                           'N group added old old_group digests')).split()
+                emit('END' if 'limit' in r else 'NOT_RUN',target,name or 'list',
+                     *(k+'='+field(target,k,r.get(k)) for k in keys))
+                r['reported'] = True
+
+            def controls():
+                for key,i in number.items():
+                    if i not in slots:
+                        continue
+                    r = rows[key]
+                    cells = r.get('cells',[(unknown,unknown)]*len(slots[i]))
+                    emit('CONTROL',i,field(key[0],'state',r['state']),field(key[0],'reason',r['reason']))
+                    for (label,expected),(state,actual) in zip(slots[i],cells,strict=True):
+                        emit('SLOT',i,label,expected,state if state in marks else unknown,
+                             actual if actual in (*values.values(),'TRUE') else unknown)
+                    emit('SLOTS',i,*(s+'='+str(sum(x==s for x,_ in cells)) for s in marks))
+
+            def pairs():
+                hits = {}
+                for t,finding in [(lib,route_hit),(it,refresh_hit)]:
+                    hits[t] = set()
+                    absent = 0
+                    for key,tag in spec.items():
+                        if key[0]!=t or tag not in tags:
+                            continue
+                        r = rows[key]
+                        verdict = unknown
+                        if r['state']=='FAIL' and r.get('finding')==finding:
+                            hits[t].add(tag)
+                            verdict = 'HIT'
+                        elif r['state']=='PASS' or r.get('reason') in (
+                                'WRONG_RESULT','PUBLISH_CHECK_FAILED','LATER_ASSERTION','PRIVACY'):
+                            verdict = 'MISS'
+                            absent += 1
+                        emit('SCENARIO',number[key],verdict)
+                    emit(finding,'hits=',len(hits[t]),'misses=',absent,'unknown=',6-len(hits[t])-absent)
+                a,b = hits[lib],hits[it]
+                for tag in tags:
+                    emit('PAIR',tag,('BOTH' if tag in b else 'LIB_ONLY') if tag in a else
+                         ('IT_ONLY' if tag in b else 'NEITHER'))
+                emit('PAIRS','both=',len(a&b),'lib_only=',len(a-b),'it_only=',len(b-a),'neither=',6-len(a|b))
+
+            signal.signal(signal.SIGINT,interrupt)
+            signal.signal(signal.SIGTERM,interrupt)
+            stop = root = None
+            cleanup = 'UNVERIFIED'
+            drained_all = isolated = True
+            files,folders,exact_errors = {},{},set()
+            try:
+                wake,write_fd = os.pipe2(os.O_NONBLOCK|os.O_CLOEXEC)
+                signal.set_wakeup_fd(write_fd)
+                sources = {t:(Path('crates/server')/p).read_text().splitlines() for t,p in paths.items()}
+                verify_spec()
+                emit('SPEC_VERIFIED keys=true sites=true')
+                temp = Path(os.environ['RUNNER_TEMP'])
+                require(temp.is_absolute() and temp.resolve(strict=True)==temp)
+                fd = os.open(temp,os.O_DIRECTORY|os.O_NOFOLLOW)
+                require(os.fstat(fd).st_uid==os.geteuid() and os.path.samestat(temp.lstat(),os.fstat(fd)))
+                root = Path(tempfile.mkdtemp(prefix='gr-',dir=temp))
+                original = identity(root)
+                build = root/'build'
+                build.mkdir(mode=0o700)
+                folders[build] = identity(build)
+                child = {k:v for k,v in os.environ.items() if not k.startswith(('GITHUB_','ACTIONS_','GR_'))}
+                child.update(CARGO_NET_RETRY='0',CARGO_TARGET_DIR=str(build))
+                for (t,n),r in ordered.items():
+                    if interrupted or monotonic()>=deadline-15:
+                        stop = stop or ('INTERRUPTED' if interrupted else 'BUDGET')
+                    if stop or (n and lists[t].get('state')!='VALID'):
+                        r.update(state='NOT_RUN',reason=stop or 'INVALID_LIST')
+                        report(t,n,r)
+                        continue
+                    secure()
+                    directory = Path(tempfile.mkdtemp(dir=root))
+                    folders[directory] = identity(directory)
+                    args = ['--exact',n,'--test-threads=1','--format','pretty','--color','never',
+                            '--logfile',str(directory/'parent')] if n else ['--list','--format','terse','--color','never']
+                    argv = ['cargo','test','--locked','--color','never','-p','ref-server',*targets[t],'--',*args]
+                    drained_all = False
+                    invoke(argv,directory,90 if n else 480,deadline)
+                    drained_all = r.get('drained',r['dispatched'] is False)
+                    if not drained_all:
+                        stop = 'UNREAPED'
+                    elif r['reason']=='ISOLATION':
+                        isolated = False
+                    else:
+                        secure()
+                        if r['reason']=='EXITED':
+                            try:
+                                err = read(directory/'err')
+                                if n:
+                                    audit(t,n,lists[t]['N'],directory,r)
+                                elif r['rc']:
+                                    r.update(diagnose(t,None,directory))
+                                else:
+                                    require('panicked at' not in err)
+                                    collect(t,directory,r)
+                                    r.update(state='VALID',reason='MANIFEST',stage='LIST')
+                            except Exception:
+                                r['reason'] = gap if n else 'INVALID_LIST'
+                    if not isolated:
+                        stop = r['reason'] = 'ISOLATION'
+                    r.setdefault('state','INCOMPLETE' if r['dispatched'] else 'NOT_RUN')
+                    report(t,n,r)
+            except BaseException:
+                isolated = False
+                stop = 'ISOLATION' if root else 'PREREQUISITE'
+            finally:
+                if root and drained_all and isolated and not interrupted and monotonic()<deadline:
+                    try:
+                        secure()
+                        require(shutil.rmtree.avoids_symlink_attacks)
+                        shutil.rmtree(root.name,dir_fd=fd)
+                        try:
+                            os.stat(root.name,dir_fd=fd,follow_symlinks=False)
+                        except FileNotFoundError:
+                            cleanup = 'OK'
+                    except BaseException:
+                        cleanup = 'FAILED'
+            for (t,n),r in ordered.items():
+                if not r.get('reported'):
+                    r.setdefault('state','INCOMPLETE' if r['dispatched'] else 'NOT_RUN')
+                    r['reason'] = stop or gap
+                    report(t,n,r)
+            for group in (*targets,'TOTAL'):
+                cases = [r for (t,n),r in rows.items() if group in (t,'TOTAL')]
+                counts = {s:sum(r['state']==s for r in cases) for s in states}
+                dispatched = sum(r['dispatched'] is True for r in cases)
+                emit(group,*(f'{k}={v}' for k,v in counts.items()),f'dispatched={dispatched}',
+                     f'closed_failures={counts["FAIL"]}')
+            pairs()
+            controls()
+            budget = monotonic()<=deadline
+            emit('cleanup=',cleanup,'isolated=',isolated,'drained_all=',drained_all,'first_rc=',first_rc,
+                 'interrupted=',interrupted,'budget_ok=',budget,'calls=',len(sent))
+            ok = (not stop and not interrupted and budget and cleanup=='OK' and isolated and drained_all
+                  and sent==set(ordered) and all(r['state']=='VALID' for r in lists.values())
+                  and counts['PASS']==dispatched==18)
+            raise SystemExit(first_rc or (0 if ok else 1))
         run: |
-          . ./scripts/windows/build-setup.ps1 -LoadFunctions
-          Assert-RustToolchain $env:TRIPLE
-      - name: Check locked workspace metadata
-        run: cargo metadata --locked --format-version 1 | Out-Null
-      - name: Check Windows maintenance transactions
-        run: cargo test --locked -p ref-win-install --features maint-cli --target $env:TARGET
-      - name: Check ZIP and Setup release metadata
-        run: python .github/scripts/sync-release-meta.py --self-test
-      - name: Install verified Inno Setup 7.1.1 (x86)
-        run: ./scripts/windows/build-setup.ps1 -InstallCompiler "$env:RUNNER_TEMP\inno"
-      - name: Build native launcher
-        run: |
-          New-Item -Type Directory "$env:RUNNER_TEMP\launcher"
-          rustc --edition=2024 --target $env:TARGET -O scripts/windows/ref-launcher.rs -o "$env:RUNNER_TEMP\launcher\ref.exe"
-      - name: Check isolated Setup, startup, recovery and server handoff
+          exec 3>&1 >/dev/null 2>&1
+          set -euo pipefail
+          export -n GR_PLAN GR_IO GR_CONTROLS GR_AUDIT GR_REPORT
+          exec python3 -I -u - <<PY
+          $GR_PLAN
+          $GR_IO
+          $GR_CONTROLS
+          $GR_AUDIT
+          $GR_REPORT
+          PY
+
+      - name: Account for both lists and every blocked exact
+        if: ${{ !cancelled() && failure() && steps.cases.outcome == 'skipped' }}
         env:
-          HOSTED: ${{ runner.environment }}
+          CHECKOUT: ${{ steps.checkout.outcome }}
+          PRISTINE: ${{ steps.pristine.outcome }}
+          INSTALL: ${{ steps.install.outcome }}
+          VERSIONS: ${{ steps.versions.outcome }}
+          READY: ${{ steps.ready.outcome }}
         run: |
-          ./scripts/windows/test-setup.ps1 -Target $env:TARGET -FixtureRoot "RefTest-$env:GITHUB_RUN_ID"
-
-  web:
-    name: web (types, lint, tests, generated files)
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/web-install
-      - name: Check
-        working-directory: web
-        shell: bash
-        run: |
-          set -o pipefail
-          pnpm check 2>&1 | tee ../check.log
-
-      # Repeats the end of the output in the run summary and as an error annotation.
-      - name: Show check output
-        if: failure()
-        shell: bash
-        run: |
-          tail -n 200 check.log > failures.txt || true
-          cat failures.txt
-          { echo '### pnpm check'; echo '```'; cat failures.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
-          msg=$(head -c 60000 failures.txt)
-          msg=${msg//'%'/'%25'}; msg=${msg//$'\r'/'%0D'}; msg=${msg//$'\n'/'%0A'}
-          echo "::error title=pnpm check::$msg"
-
-      # The page's crypto libraries (@noble/*) and the rest of what ships in the bundle.
-      - name: Audit runtime dependencies
-        working-directory: web
-        run: pnpm audit --prod
-
-  gui:
-    name: gui (${{ matrix.os }})
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-24.04, windows-2025, macos-26]
-        include:
-          - os: windows-2025
-            target: x86_64-pc-windows-msvc
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target || '' }}
-      - *windows-toolchain
-      - uses: Swatinem/rust-cache@v2
-      - uses: ./.github/actions/gui-deps
-      - uses: ./.github/actions/web-install
-
-      # Two of the GUI tests start the real backend.
-      - name: Build ref-server
-        shell: bash
-        run: |
-          # Git Bash puts its own /usr/bin/link (GNU ln) before the MSVC linker that rustc runs.
-          [[ "$RUNNER_OS" == Windows ]] && mv /usr/bin/link.exe /usr/bin/link-gnu.exe
-          cargo build -p ref-server --locked
-          path="$PWD/target/debug/ref-server"
-          # Git Bash writes /d/a/... for D:\a\...; CMake, the tests and ref-server's launcher need
-          # a path Windows understands (D:/a/...).
-          [[ "$RUNNER_OS" == Windows ]] && path="$(cygpath -m "$path.exe")"
-          echo "REF_SERVER_BIN=$path" >> "$GITHUB_ENV"
-
-      - uses: ./.github/actions/gui-build
-        with:
-          cache-key: ci
-          cmake-args: >-
-            -DREF_SERVER=${{ env.REF_SERVER_BIN }} -DREF_GUI_REQUIRE_MERMAID=ON -DREF_GUI_REQUIRE_MATH=ON
-            ${{ matrix.target && format('-DREF_GUI_RUST_TARGET={0}', matrix.target) || '' }}
-
-      - name: Test
-        shell: bash
-        env:
-          QT_QPA_PLATFORM: offscreen
-          REF_GUI_REQUIRE_MERMAID: "1"
-          REF_GUI_REQUIRE_MATH: "1"
-        run: |
-          set -o pipefail
-          # Windows has no rpath: the DLLs are found through PATH. A path with a drive letter
-          # (D:/a/...) would be split at the colon by bash, so it goes in as /d/a/....
-          qt_bin="$REF_QT_DIR/bin"
-          deps_bin="$REF_DEPS_DIR/prefix/bin"
-          if command -v cygpath > /dev/null; then
-            qt_bin="$(cygpath -u "$qt_bin")"
-            deps_bin="$(cygpath -u "$deps_bin")"
-          fi
-          export PATH="$qt_bin:$deps_bin:$PATH"
-          export QML_IMPORT_PATH="$REF_DEPS_DIR/prefix/lib/qml"
-          # Bound hung GUI tests to 5 minutes instead of ctest's 25-minute default
-          # (tst_main_window alone runs 60+ full QML window tests and takes ~115s on macOS).
-          ctest --test-dir "$REF_GUI_BUILD_DIR" --output-on-failure --timeout 300 2>&1 | tee ctest.log && exit 0
-          # On Windows, each QtTest also writes its first-run log to $REF_GUI_BUILD_DIR/qt-<name>.txt
-          # via CMakeLists.txt; append those captured logs without rerunning the tests.
-          failed_list="$REF_GUI_BUILD_DIR/Testing/Temporary/LastTestsFailed.log"
-          if [[ "$RUNNER_OS" == Windows && -f "$failed_list" ]]; then
-            {
-              while IFS=: read -r _ name || [[ -n "$name" ]]; do
-                name="${name%$'\r'}"
-                [[ -n "$name" ]] || continue
-                echo "----- $name (first-run log) -----"
-                log="$REF_GUI_BUILD_DIR/qt-$name.txt"
-                if [[ -f "$log" ]]; then
-                  cat "$log" 2>&1 || echo "(failed to read log: $log)"
-                else
-                  echo "(no first-run log written: $log)"
-                fi
-              done < "$failed_list"
-            } 2>&1 | tee -a ctest.log
-          fi
+          exec 3>&1 >/dev/null 2>&1
+          set -euo pipefail
+          reason=PREREQUISITE
+          for step in CHECKOUT PRISTINE INSTALL VERSIONS READY; do
+            if [[ ${!step} == failure ]]; then reason=$step; break; fi
+          done
+          for target in lib subscriptions; do
+            prefix=''
+            tags=(alias_provider alias_variant lower_top fallback_child reload_variant reload_parent)
+            if [[ $target == lib ]]; then
+              prefix=subscription_patch::tests::
+              tags+=(gate_controls parent_controls variant_controls budget narrow_scope)
+            else
+              tags+=(route_controls)
+            fi
+            printf 'NOT_RUN %s list dispatched=False reason=%s\n' "$target" "$reason" >&3
+            for tag in "${tags[@]}"; do
+              printf 'NOT_RUN %s %sgr_%s dispatched=False reason=%s\n' "$target" "$prefix" "$tag" "$reason" >&3
+            done
+            printf '%s NOT_RUN=%d dispatched=0\n' "$target" "${#tags[@]}" >&3
+          done
+          printf '%s\n' 'TOTAL PASS=0 FAIL=0 NOT_RUN=18 INCOMPLETE=0 UNKNOWN=0 dispatched=0 closed_failures=0' >&3
           exit 1
-
-      - name: Show failed GUI tests
-        if: failure()
-        shell: bash
-        run: |
-          tail -n 300 ctest.log > failures.txt || true
-          cat failures.txt
-          { echo '### GUI tests (${{ matrix.os }})'; echo '```'; cat failures.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
-          msg=$(head -c 60000 failures.txt)
-          msg=${msg//'%'/'%25'}; msg=${msg//$'\r'/'%0D'}; msg=${msg//$'\n'/'%0A'}
-          echo "::error title=GUI tests (${{ matrix.os }})::$msg"
-
-  # The tests of use-after-free and lifetime fixes only fail under AddressSanitizer. Debug,
-  # because the optimizer's -Wmaybe-uninitialized warnings are errors in the sanitizer build.
-  gui-sanitizers:
-    name: gui tests with ASan and UBSan
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - uses: ./.github/actions/gui-deps
-      - uses: ./.github/actions/web-install
-
-      - name: Build ref-server
-        run: |
-          cargo build -p ref-server --locked
-          echo "REF_SERVER_BIN=$PWD/target/debug/ref-server" >> "$GITHUB_ENV"
-
-      - uses: ./.github/actions/gui-build
-        with:
-          build-type: Debug
-          cache-key: ci-asan
-          cmake-args: -DREFGUI_SANITIZE=ON -DREF_SERVER=${{ env.REF_SERVER_BIN }} -DREF_GUI_REQUIRE_MERMAID=ON -DREF_GUI_REQUIRE_MATH=ON
-
-      # Any ASan, UBSan or LeakSanitizer report ends the test that hit it with an error.
-      - name: Test
-        env:
-          QT_QPA_PLATFORM: offscreen
-          REF_GUI_REQUIRE_MERMAID: "1"
-          REF_GUI_REQUIRE_MATH: "1"
-          ASAN_OPTIONS: halt_on_error=1:detect_leaks=1
-          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
-        run: |
-          export REF_STATE_DIR="$RUNNER_TEMP/ref-state" REF_DATA_DIR="$RUNNER_TEMP/ref-data"
-          export QML_IMPORT_PATH="$REF_DEPS_DIR/prefix/lib/qml"
-          ctest --test-dir "$REF_GUI_BUILD_DIR" -E '^(tst_main_window|tst_app_smoke)$' --output-on-failure --timeout 300
-          # Both tst_main_window and tst_app_smoke load Main.qml with its Qt 6.12 secondary window (FloatingBallWindow),
-          # which triggers an internal Qt QQmlPropertyCapture/QQuickWindow LSan false positive on teardown; keep ASan/UBSan enabled.
-          ASAN_OPTIONS=halt_on_error=1:detect_leaks=0 \
-            ctest --test-dir "$REF_GUI_BUILD_DIR" -R '^(tst_main_window|tst_app_smoke)$' --output-on-failure --timeout 300
+      - name: Recheck frozen source and entire working tree even on failure
+        if: ${{ !cancelled() && (steps.cases.outcome == 'success' || steps.cases.outcome == 'failure') }}
+        run: *verify
