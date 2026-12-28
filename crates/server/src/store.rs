@@ -142,7 +142,7 @@ enum Cmd {
     LoadForLive(String, Reply<(Persisted, Arc<TextBase>)>),
     LoadMessagesRangeStrict(String, u64, u64, Reply<StrictRange>),
     LoadDisplayRange(String, u64, u64, Reply<Vec<Message>>),
-    LoadMessage(String, String, Reply<Option<Message>>),
+    LoadMessage(String, String, Option<u64>, Reply<Option<(u64, Message)>>),
     LoadMessagesRange(String, u64, u64, Reply<Vec<Message>>),
     LoadMessagesBefore {
         session_id: String,
@@ -151,7 +151,8 @@ enum Cmd {
         max_bytes: usize,
         reply: Reply<(Vec<Message>, u64, u64)>,
     },
-    MessageSeq(String, String, Reply<Option<u64>>),
+    MessageSeq(String, String, Option<u64>, Reply<Option<u64>>),
+    CheckPrefix(String, u64, Vec<String>, Reply<()>),
     LastHumanSeqBefore(String, u64, Reply<Option<u64>>),
     CompactionSeqBefore(String, u64, Reply<u64>),
     Exists(String, Reply<bool>),
@@ -442,10 +443,19 @@ impl Store {
         session_id: &str,
         message_id: &str,
     ) -> Result<Option<Message>, String> {
-        if !valid_id(session_id) || !valid_id(message_id) {
-            return Ok(None);
-        }
-        self.call(|r| Cmd::LoadMessage(session_id.to_string(), message_id.to_string(), r))
+        self.load_bound(session_id, message_id, None).map(|row| row.map(|(_, m)| m))
+    }
+
+    pub(crate) fn load_bound(&self, sid: &str, mid: &str, upper: Option<u64>)
+        -> Result<Option<(u64, Message)>, String> {
+        if !valid_id(sid) || !valid_id(mid) { return Err(conflict().0); }
+        self.call(|r| Cmd::LoadMessage(sid.into(), mid.into(), upper, r))
+    }
+
+    pub(crate) fn check_prefix(&self, sid: &str, window: u64, ids: Vec<String>) -> Result<(), String> {
+        prefix_ids(sid, window, &ids).map_err(|_| conflict().0)?;
+        if window == 0 || ids.is_empty() { return Ok(()); }
+        self.call(|r| Cmd::CheckPrefix(sid.into(), window, ids, r))
     }
 
     pub(crate) fn load_messages_range(
@@ -483,11 +493,12 @@ impl Store {
         &self,
         session_id: &str,
         message_id: &str,
+        upper: Option<u64>,
     ) -> Result<Option<u64>, String> {
         if !valid_id(session_id) || !valid_id(message_id) {
-            return Ok(None);
+            return Err(conflict().0);
         }
-        self.call(|r| Cmd::MessageSeq(session_id.to_string(), message_id.to_string(), r))
+        self.call(|r| Cmd::MessageSeq(session_id.into(), message_id.into(), upper, r))
     }
 
     pub(crate) fn last_human_seq_before(
@@ -1314,10 +1325,13 @@ fn db_thread(data_dir: &Path, path: &Path, rx: mpsc::Receiver<Cmd>, needs_check:
                     let result = load_for_live(db, &mut cache, &id, text_only);
                     answer(r, result.map_err(|_| conflict()));
                 }
-                Cmd::LoadMessage(sid, mid, r) => {
-                    answer(r, load_message(db, &sid, &mid).and_then(|mut m| {
-                        project(m.as_mut_slice(), text_only)?;
-                        Ok(m)
+                Cmd::LoadMessage(sid, mid, upper, r) => {
+                    answer(r, read_snapshot(db, |db| {
+                        let mut row = load_message(db, &sid, &mid, upper)?;
+                        if let Some((_, m)) = &mut row {
+                            project(std::slice::from_mut(m), text_only)?;
+                        }
+                        Ok(row)
                     }));
                 }
                 Cmd::LoadMessagesRange(sid, start, end, r) => {
@@ -1348,8 +1362,11 @@ fn db_thread(data_dir: &Path, path: &Path, rx: mpsc::Receiver<Cmd>, needs_check:
                         load_messages_before(db, &session_id, before_seq, limit, max_bytes),
                     );
                 }
-                Cmd::MessageSeq(sid, mid, r) => {
-                    answer(r, message_seq(db, &sid, &mid));
+                Cmd::MessageSeq(sid, mid, upper, r) => {
+                    answer(r, read_snapshot(db, |db| message_seq(db, &sid, &mid, upper)));
+                }
+                Cmd::CheckPrefix(sid, w, ids, r) => {
+                    answer(r, read_snapshot(db, |db| check_prefix(db, &sid, w, &ids)));
                 }
                 Cmd::LastHumanSeqBefore(sid, before_seq, r) => {
                     answer(r, last_human_seq_before(db, &sid, before_seq));
@@ -1622,10 +1639,11 @@ fn fail(c: Cmd, msg: &str) {
         Cmd::LoadMessagesRangeStrict(_, _, _, r) => answer(r, Err(m)),
         Cmd::LoadDisplayRange(_, _, _, r) => answer(r, Err(m)),
         Cmd::Load(_, r) => answer(r, Err(m)),
-        Cmd::LoadMessage(_, _, r) => answer(r, Err(m)),
+        Cmd::LoadMessage(_, _, _, r) => answer(r, Err(m)),
+        Cmd::CheckPrefix(_, _, _, r) => answer(r, Err(m)),
         Cmd::LoadMessagesRange(_, _, _, r) => answer(r, Err(m)),
         Cmd::LoadMessagesBefore { reply, .. } => answer(reply, Err(m)),
-        Cmd::MessageSeq(_, _, r) | Cmd::LastHumanSeqBefore(_, _, r) => answer(r, Err(m)),
+        Cmd::MessageSeq(_, _, _, r) | Cmd::LastHumanSeqBefore(_, _, r) => answer(r, Err(m)),
         Cmd::CompactionSeqBefore(_, _, r) => answer(r, Err(m)),
         Cmd::Exists(_, r) => answer(r, Err(m)),
         Cmd::ResolveId(_, r) => answer(r, Err(m)),
@@ -1865,7 +1883,7 @@ fn stage_save(tx: &rusqlite::Transaction<'_>, p: &Persisted, base: Option<&TextB
     ensure(i64::try_from(n).is_ok() && p.messages.iter().all(|m| valid_id(&m.id) && ids.insert(&m.id)))?;
     let fresh = !exists(tx, sid)?;
     #[cfg(test)]
-    tests::after_exists(sid);
+    tests::pause_after_probe(sid);
     let floor = base.map_or(0, TextBase::floor);
     let first = w.max(floor);
     let mut same = Vec::new();
@@ -2255,24 +2273,138 @@ fn latest_compaction_seq(db: &Connection, id: &str) -> DbResult<u64> {
     Ok(seq.unwrap_or(0).max(0) as u64)
 }
 
-fn load_message(db: &Connection, session_id: &str, message_id: &str) -> DbResult<Option<Message>> {
-    let raw: Option<String> = db
-        .query_row(
-            "SELECT data FROM messages WHERE session_id = ?1 AND id = ?2 LIMIT 1",
-            params![session_id, message_id],
-            |r| r.get(0),
-        )
-        .optional()?;
-    match raw {
-        None => Ok(None),
-        Some(data) => match serde_json::from_str::<Message>(&data) {
-            Ok(m) => Ok(Some(m)),
-            Err(e) => {
-                tracing::warn!(session = %session_id, message = %message_id, "skipping corrupt message: {e}");
-                Ok(None)
-            }
-        },
+// Only the command boundary starts a transaction. The same probes also run inside
+// live installation and IMMEDIATE saves; they must use their caller's snapshot.
+fn read_snapshot<T>(db: &Connection, read: impl FnOnce(&Connection) -> DbResult<T>) -> DbResult<T> {
+    let tx = db.unchecked_transaction().map_err(|_| conflict())?;
+    let value = read(&tx).map_err(|_| conflict())?;
+    tx.commit().map_err(|_| conflict())?;
+    Ok(value)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Hits { Zero, One(u64), Many }
+
+impl Hits {
+    fn record(&mut self, seq: u64) {
+        *self = match *self {
+            Self::Zero => Self::One(seq),
+            _ => Self::Many,
+        };
     }
+}
+
+const HIT_ALL: &str = "SELECT seq FROM messages INDEXED BY messages_id
+    WHERE session_id=?1 AND id=?2 LIMIT 2";
+const HIT_PREFIX: &str = "SELECT seq FROM messages INDEXED BY messages_id
+    WHERE session_id=?1 AND id=?2 AND seq<?3 LIMIT 2";
+const BOUND_ROW: &str = "SELECT id,data FROM messages WHERE session_id=?1 AND seq=?2";
+
+// Some upgrades predate this index. Merely finding its name doesn't establish
+// that the exact equality probes below can seek on both columns.
+fn has_id_index(db: &Connection) -> DbResult<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_index_list('messages')
+            WHERE name='messages_id' AND partial=0)
+         AND (SELECT count(*) FROM pragma_index_info('messages_id'))=2
+         AND (SELECT count(*) FROM pragma_index_xinfo('messages_id') WHERE key=1 AND coll='BINARY'
+            AND ((seqno=0 AND name='session_id') OR (seqno=1 AND name='id')))=2",
+        [], |r| r.get(0),
+    )?)
+}
+
+fn probe(stmt: &mut rusqlite::Statement<'_>, sid: &str, mid: &str, upper: Option<u64>) -> DbResult<Hits> {
+    let mut rows = match upper {
+        Some(w) => stmt.query(params![sid, mid, w])?,
+        None => stmt.query(params![sid, mid])?,
+    };
+    let mut hits = Hits::Zero;
+    while let Some(row) = rows.next()? {
+        let seq: u64 = row.get(0)?;
+        ensure(upper.is_none_or(|w| seq < w))?;
+        hits.record(seq);
+    }
+    Ok(hits)
+}
+
+fn id_hits(db: &Connection, sid: &str, mid: &str, upper: Option<u64>) -> DbResult<Hits> {
+    if upper == Some(0) { return Ok(Hits::Zero); }
+    let sql = match (has_id_index(db)?, upper) {
+        (true, None) => HIT_ALL,
+        (true, Some(_)) => HIT_PREFIX,
+        (false, None) => "SELECT seq FROM messages WHERE session_id=?1 AND id=?2 LIMIT 2",
+        (false, Some(_)) => "SELECT seq FROM messages WHERE session_id=?1 AND id=?2 AND seq<?3 LIMIT 2",
+    };
+    let mut stmt = db.prepare_cached(sql)?;
+    probe(&mut stmt, sid, mid, upper)
+}
+
+fn message_seq(db: &Connection, sid: &str, mid: &str, upper: Option<u64>) -> DbResult<Option<u64>> {
+    ensure(valid_id(sid) && valid_id(mid))?;
+    match id_hits(db, sid, mid, upper)? {
+        Hits::Zero => Ok(None),
+        Hits::One(seq) => Ok(Some(seq)),
+        Hits::Many => Err(conflict()),
+    }
+}
+
+fn load_message(db: &Connection, sid: &str, mid: &str, upper: Option<u64>)
+    -> DbResult<Option<(u64, Message)>> {
+    let Some(seq) = message_seq(db, sid, mid, upper)? else { return Ok(None) };
+    let (id, data): (String, String) = db.prepare_cached(BOUND_ROW)?
+        .query_row(params![sid, seq], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    let m: Message = serde_json::from_str(&data).map_err(|_| conflict())?;
+    ensure(id == mid && m.id == id)?;
+    Ok(Some((seq, m)))
+}
+
+fn scan_keys(db: &Connection, sid: &str, upper: u64,
+    mut visit: impl FnMut(&str, u64) -> DbResult<()>) -> DbResult<()> {
+    let mut stmt = db.prepare_cached(
+        "SELECT id,seq FROM messages WHERE session_id=?1 AND seq<?2 ORDER BY seq",
+    )?;
+    let mut rows = stmt.query(params![sid, upper])?;
+    while let Some(row) = rows.next()? {
+        let seq: u64 = row.get(1)?;
+        ensure(seq < upper)?;
+        visit(row.get_ref(0)?.as_str().map_err(|_| conflict())?, seq)?;
+    }
+    Ok(())
+}
+
+fn batch_hits(db: &Connection, sid: &str, upper: u64, ids: &HashSet<&str>)
+    -> DbResult<HashMap<String, Hits>> {
+    let mut hits: HashMap<_, _> = ids.iter().map(|&id| (id.to_owned(), Hits::Zero)).collect();
+    if upper > 0 && !ids.is_empty() {
+        if has_id_index(db)? {
+            let mut stmt = db.prepare_cached(HIT_PREFIX)?;
+            for (id, value) in &mut hits {
+                *value = probe(&mut stmt, sid, id, Some(upper))?;
+                #[cfg(test)]
+                tests::pause_after_probe(sid);
+            }
+        } else {
+            scan_keys(db, sid, upper, |id, seq| {
+                if let Some(value) = hits.get_mut(id) { value.record(seq); }
+                Ok(())
+            })?;
+        }
+    }
+    Ok(hits)
+}
+
+fn prefix_ids<'a>(sid: &str, window: u64, ids: &'a [String]) -> DbResult<HashSet<&'a str>> {
+    let mut keys = HashSet::new();
+    ensure(valid_id(sid) && i64::try_from(window).is_ok()
+        && ids.iter().all(|id| valid_id(id) && keys.insert(id.as_str())))?;
+    Ok(keys)
+}
+
+fn check_prefix(db: &Connection, sid: &str, window: u64, ids: &[String]) -> DbResult<()> {
+    let keys = prefix_ids(sid, window, ids)?;
+    if window == 0 || keys.is_empty() { return Ok(()); }
+    let hits = batch_hits(db, sid, window, &keys)?;
+    ensure(hits.values().all(|&hit| hit == Hits::Zero))
 }
 
 fn load_messages_range(
@@ -2337,17 +2469,6 @@ fn load_messages_before(
     let end_seq = before_seq;
     let msgs = picked.into_iter().map(|(_, m)| m).collect();
     Ok((msgs, start_seq, end_seq))
-}
-
-fn message_seq(db: &Connection, session_id: &str, message_id: &str) -> DbResult<Option<u64>> {
-    let seq: Option<i64> = db
-        .query_row(
-            "SELECT seq FROM messages WHERE session_id = ?1 AND id = ?2 LIMIT 1",
-            params![session_id, message_id],
-            |r| r.get(0),
-        )
-        .optional()?;
-    Ok(seq.map(|s| s.max(0) as u64))
 }
 
 fn last_human_seq_before(
@@ -3466,7 +3587,7 @@ mod tests {
     static PAUSES: std::sync::LazyLock<Mutex<HashMap<String, Stop>>> =
         std::sync::LazyLock::new(Default::default);
 
-    pub(super) fn after_exists(sid: &str) {
+    pub(super) fn pause_after_probe(sid: &str) {
         let pause = PAUSES.lock().unwrap().remove(sid);
         if let Some((ready, resume)) = pause {
             ready.send(()).unwrap();
@@ -3554,8 +3675,13 @@ mod tests {
         let a = Store::new(dir.clone());
         assert!(matches!(a.load_message("s", "absent"), Ok(None)));
         let db = Connection::open(&a.path).ok().expect("open");
+        assert!(matches!(a.load_bound("s", "x", Some(0)), Ok(None)));
+        assert!(matches!(a.load_bound("s", "x", Some(1)), Ok(Some((0, _)))));
+        assert!(a.load_bound("s", "x", Some(2)).is_err());
+        assert!(a.message_seq("s", "x", Some(u64::MAX)).is_err());
+        assert!(a.load_bound("s", "history-dup@1", None).is_err());
         for n in [3, 2] {
-            assert!(a.load_message("s", "x").is_err() && a.message_seq("s", "x").is_err());
+            assert!(a.load_message("s", "x").is_err() && a.message_seq("s", "x", None).is_err());
             assert!(db.execute("UPDATE messages SET data='{' WHERE seq=?1", [n - 1]).is_ok());
             assert!(a.load_message("s", "x").is_err());
             assert!(db.execute("DELETE FROM messages WHERE seq=?1", [n - 1]).is_ok());
@@ -3564,7 +3690,47 @@ mod tests {
         assert!(db.execute_batch("UPDATE messages SET id='wrong'").is_ok());
         assert!(a.load_message("s", "wrong").is_err());
         assert!(db.execute_batch("UPDATE messages SET id='x',seq=-1").is_ok());
-        assert!(a.message_seq("s", "x").is_err() && a.load_message("s", "x").is_err());
+        assert!(a.message_seq("s", "x", None).is_err() && a.load_message("s", "x").is_err());
+        drop(db);
+        assert!(a.close().is_ok() && std::fs::remove_dir_all(dir).is_ok());
+    }
+
+    #[test]
+    fn prefix_check_covers_the_whole_batch() {
+        let sid = crate::util::random_hex(24);
+        let dir = tmp();
+        let mut messages = history(&["q", "c", "q"], Some(1));
+        messages[2].parts.push(Part::Image { image: attachments::tests::picture(), name: None });
+        legacy(&dir, &sid, messages);
+        let a = Store::new(dir.clone());
+        assert!(a.exists(&sid));
+        let db = Connection::open(&a.path).ok().expect("open");
+        assert!(db.execute_batch("CREATE TEMP TABLE old AS SELECT * FROM messages; DELETE FROM messages;
+            INSERT INTO messages SELECT * FROM old ORDER BY seq DESC;").is_ok());
+        let check = |w, id: &str| a.check_prefix(&sid, w, vec!["free".into(), id.into()]);
+        assert!(check(0, "q").is_ok() && check(0, "free").is_err() && check(0, "gap@1").is_err());
+        assert!(check(1, "q").is_err() && check(1, "c").is_ok() && check(2, "c").is_err());
+        assert!(check(u64::MAX, "q").is_err() && a.check_prefix("@", 0, vec![]).is_err());
+        assert!(matches!(has_id_index(&db), Ok(true)));
+        let (ready, paused) = mpsc::sync_channel(1);
+        let (go, resume) = mpsc::sync_channel(1);
+        PAUSES.lock().unwrap().insert(sid.clone(), (ready, resume));
+        std::thread::scope(|scope| {
+            let pending = scope.spawn(|| check(2, "second"));
+            assert!(paused.recv_timeout(DB_BUSY_TIMEOUT).is_ok());
+            // Whichever key was probed first, a new snapshot would see the other one.
+            assert!(db.execute_batch("UPDATE messages SET id=CASE seq WHEN 0 THEN 'free' ELSE 'second' END
+                WHERE seq<2").is_ok());
+            assert!(go.send(()).is_ok() && matches!(pending.join(), Ok(Ok(()))));
+        });
+        assert!(check(2, "second").is_err());
+        assert!(db.execute_batch("UPDATE messages SET id='q', data='{' WHERE seq=0; DROP INDEX messages_id").is_ok());
+        for index in ["", "CREATE INDEX messages_id ON messages(id,session_id)",
+            "DROP INDEX messages_id; CREATE INDEX messages_id ON messages(session_id,id) WHERE seq>0"] {
+            assert!(db.execute_batch(index).is_ok() && matches!(has_id_index(&db), Ok(false)));
+            assert!(check(1, "q").is_err() && check(1, "Q").is_ok());
+            assert!(a.load_message(&sid, "q").is_err());
+        }
         drop(db);
         assert!(a.close().is_ok() && std::fs::remove_dir_all(dir).is_ok());
     }
@@ -4640,11 +4806,14 @@ mod tests {
                 "unexpected full table scan: {p_fts:?}"
             );
 
-            let p_msg = eqp(
-                "SELECT data FROM messages WHERE session_id = ?1 AND id = ?2 LIMIT 1",
-                &[&"ses_09999", &"msg_4200"],
-            );
-            assert!(p_msg.iter().any(|d| d.contains("messages_id")), "{p_msg:?}");
+            for plan in [
+                eqp(HIT_ALL, &[&"ses_09999", &"msg_4200"]),
+                eqp(HIT_PREFIX, &[&"ses_09999", &"msg_0123", &3500]),
+            ] {
+                assert!(plan.iter().any(|d| d.contains("SEARCH") && d.contains("messages_id") && d.contains("id=?")));
+            }
+            let row = eqp(BOUND_ROW, &[&"ses_09999", &4200]);
+            assert!(row.iter().any(|d| d.contains("SEARCH") && d.contains("seq=?")));
 
             let p_name = eqp(
                 "SELECT id, name FROM sessions WHERE name = ?1 COLLATE NOCASE",
