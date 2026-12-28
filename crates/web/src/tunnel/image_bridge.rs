@@ -71,6 +71,7 @@ struct Server<'a> {
 struct Reply {
     image: Option<IgnoredAny>,
     readonly: Option<bool>,
+    removed: Option<bool>,
     session: Option<Info>,
     snapshot: Option<Snapshot>,
     sessions: Option<Vec<Info>>,
@@ -125,6 +126,10 @@ struct Session {
 enum Rpc {
     Hello,
     Attach(String),
+    Undo(String),
+    RemoveQueued { sid: String, mid: String },
+    Close(String),
+    Handled,
     LiveList,
     Other,
 }
@@ -142,7 +147,7 @@ pub(super) struct ImageBridge {
     // mistaken for a hello or image response.
     ordinary: HashMap<u64, Rpc>,
     pending: HashMap<u64, PendingImage>,
-    discarded: HashSet<u64>,
+    discarded: HashMap<u64, Generation>,
     converting: HashMap<u64, Instant>,
     jobs: JoinSet<Conversion>,
 }
@@ -169,14 +174,23 @@ impl ImageBridge {
             watch_all: false,
             ordinary: HashMap::new(),
             pending: HashMap::new(),
-            discarded: HashSet::new(),
+            discarded: HashMap::new(),
             converting: HashMap::new(),
             jobs: JoinSet::new(),
         }
     }
 
+    // Before hello, readonly is the Web role alone. An observer must not use or
+    // see any backend data until that backend has confirmed the same restriction.
+    fn awaiting_observer_hello(&self) -> bool {
+        self.readonly && self.scope.is_none()
+    }
+
     pub(super) fn request(&mut self, message: UpMessage) -> Result<Direction, BadFrame> {
         if !object(&message) {
+            if self.awaiting_observer_hello() {
+                return Err(BadFrame);
+            }
             return Ok(Direction::Upstream(message));
         }
         // ref-server parses binary messages with from_utf8_lossy too.
@@ -185,13 +199,19 @@ impl ImageBridge {
         if let Some(id) = client.id
             && (self.ordinary.contains_key(&id)
                 || self.pending.contains_key(&id)
-                || self.discarded.contains(&id)
+                || self.discarded.contains_key(&id)
                 || self.converting.contains_key(&id))
         {
             return Err(BadFrame);
         }
         let sid = client.session_id.as_deref();
+        let tracked_id = |id: Option<&str>| {
+            id.filter(|s| s.len() <= 1024).map(str::to_owned).ok_or(BadFrame)
+        };
         let op = client.op.as_deref().unwrap_or_default();
+        if self.awaiting_observer_hello() && op != "hello" {
+            return Err(BadFrame);
+        }
         let rpc = match op {
             "hello" => {
                 if client.id.is_none()
@@ -205,7 +225,7 @@ impl ImageBridge {
             }
             "get_image" => return self.image_request(client, message),
             "list_sessions" => Rpc::LiveList,
-            "attach" => Rpc::Attach(sid.filter(|s| s.len() <= 1024).ok_or(BadFrame)?.to_owned()),
+            "attach" => Rpc::Attach(tracked_id(sid)?),
             "watch_all" => {
                 let enabled = client.enabled.ok_or(BadFrame)?;
                 if self.watch_all && !enabled {
@@ -218,24 +238,19 @@ impl ImageBridge {
                 self.watch_all = enabled;
                 Rpc::LiveList
             }
-            "detach" | "close" | "delete" | "undo" | "set_agent" | "set_cwd" => {
+            "undo" => Rpc::Undo(tracked_id(sid)?),
+            "close" | "delete" => Rpc::Close(tracked_id(sid)?),
+            "remove_queued" => Rpc::RemoveQueued {
+                sid: tracked_id(sid)?,
+                mid: tracked_id(client.message_id.as_deref())?,
+            },
+            "detach" => {
                 let sid = sid.ok_or(BadFrame)?;
                 self.invalidate(Some(sid), None, None);
-                if matches!(op, "detach" | "close" | "delete") {
-                    if let Some(session) = self.sessions.get_mut(sid) {
-                        session.attached = false;
-                    }
-                    // A pipelined attach may reply after detach. Do not resurrect it.
-                    for action in self.ordinary.values_mut() {
-                        if matches!(action, Rpc::Attach(id) if id.as_str() == sid) {
-                            *action = Rpc::Other;
-                        }
-                    }
+                if let Some(session) = self.sessions.get_mut(sid) {
+                    session.attached = false;
                 }
-                Rpc::Other
-            }
-            "remove_queued" => {
-                self.invalidate(sid, client.message_id.as_deref(), None);
+                self.disarm(|rpc| matches!(rpc, Rpc::Attach(id) if id == sid));
                 Rpc::Other
             }
             _ => Rpc::Other,
@@ -280,8 +295,7 @@ impl ImageBridge {
         if mid.is_empty() {
             return reject(UNBOUND);
         }
-        // A Web observer must not inherit history access even if its upstream is
-        // accidentally configured with an owner token. Only live metadata counts.
+        // Only live metadata counts for observers, including an upstream-only observer.
         if self.readonly && self.sessions.get(sid).and_then(|s| s.info.as_ref()).is_none() {
             return reject(UNBOUND);
         }
@@ -321,6 +335,10 @@ impl ImageBridge {
     }
 
     pub(super) fn response(&mut self, message: UpMessage) -> Result<Option<UpMessage>, BadFrame> {
+        if self.awaiting_observer_hello() {
+            self.confirm_observer(&message)?;
+            return Ok(Some(message));
+        }
         if !object(&message) {
             return Ok(Some(message));
         }
@@ -345,14 +363,31 @@ impl ImageBridge {
             return Ok(Some(message));
         }
         let id = frame.id.ok_or(BadFrame)?;
-        if self.discarded.remove(&id) {
+        // Only an explicit upstream denial is a new authorization decision. In
+        // particular a timeout (or an unbound result synthesized here) is not.
+        let denied = frame.ok == Some(false)
+            && matches!(
+                frame.code.as_deref(),
+                Some("preview_permission" | UNBOUND | ERR_READ_ONLY)
+            );
+        if let Some(generation) = self.discarded.remove(&id) {
+            if denied {
+                self.store.deny(&generation);
+            }
             return Ok(None);
         }
         if let Some(request) = self.pending.remove(&id) {
             if frame.ok == Some(true) {
                 return Ok(self.convert(request, message));
             }
-            let code = self.stale(&request).unwrap_or_else(|| image_code(frame.code.as_deref()));
+            let code = image_code(frame.code.as_deref());
+            let code = if !denied {
+                self.stale(&request).unwrap_or(code)
+            } else if self.store.deny(&request.generation) {
+                code
+            } else {
+                UNBOUND
+            };
             return Ok(Some(error(id, code)));
         }
         if has_image || self.converting.contains_key(&id) {
@@ -363,6 +398,36 @@ impl ImageBridge {
             self.observe_reply(rpc, frame.result.ok_or(BadFrame)?)?;
         }
         Ok(Some(message))
+    }
+
+    fn confirm_observer(&mut self, message: &UpMessage) -> Result<(), BadFrame> {
+        #[derive(Deserialize)]
+        struct Hello<'a> {
+            kind: String,
+            id: u64,
+            ok: bool,
+            #[serde(borrow)]
+            result: &'a RawValue,
+        }
+        // Serde also accepts positional arrays for structs. Require named fields
+        // on both objects before relying on a readonly bit from this response.
+        if !object(message) {
+            return Err(BadFrame);
+        }
+        let frame: Hello<'_> = serde_json::from_slice(payload(message)).map_err(|_| BadFrame)?;
+        if frame.kind != "response"
+            || !frame.ok
+            || self.ordinary.get(&frame.id) != Some(&Rpc::Hello)
+            || !frame.result.get().starts_with('{')
+        {
+            return Err(BadFrame);
+        }
+        let reply: Reply = serde_json::from_str(frame.result.get()).map_err(|_| BadFrame)?;
+        if reply.image.is_some() {
+            return Err(BadFrame);
+        }
+        let rpc = self.ordinary.remove(&frame.id);
+        self.observe_reply(rpc, reply)
     }
 
     fn stale(&self, request: &PendingImage) -> Option<&'static str> {
@@ -431,8 +496,9 @@ impl ImageBridge {
                 if self.discarded.len() >= MAX_PENDING {
                     return Err(BadFrame);
                 }
-                self.discarded.insert(id);
-                Ok(error(id, self.stale(&request).unwrap_or(TIMEOUT)))
+                let code = self.stale(&request).unwrap_or(TIMEOUT);
+                self.discarded.insert(id, request.generation);
+                Ok(error(id, code))
             }
             done = self.jobs.join_next(), if !self.jobs.is_empty() => {
                 let (request, result) = done.ok_or(BadFrame)?.map_err(|_| BadFrame)?;
@@ -457,9 +523,22 @@ impl ImageBridge {
         }
     }
 
+    // Keep the RPC id reserved, but don't let a late reply repeat an event's
+    // invalidation (or resurrect an attach after detach/close).
+    fn disarm(&mut self, matches: impl Fn(&Rpc) -> bool) {
+        for rpc in self.ordinary.values_mut() {
+            if matches(rpc) {
+                *rpc = Rpc::Handled;
+            }
+        }
+    }
+
     fn observe_reply(&mut self, rpc: Option<Rpc>, reply: Reply) -> Result<(), BadFrame> {
         match rpc {
             Some(Rpc::Hello) => {
+                if self.readonly && reply.readonly != Some(true) {
+                    return Err(BadFrame);
+                }
                 self.readonly |= reply.readonly.unwrap_or(false);
                 self.scope = Some(self.store.open(self.origin.clone(), self.readonly));
             }
@@ -475,6 +554,18 @@ impl ImageBridge {
                     session.queued = Some(snapshot.queued);
                 }
             }
+            Some(Rpc::Handled) => {}
+            Some(Rpc::Undo(sid)) => self.invalidate(Some(&sid), None, None),
+            Some(Rpc::Close(sid)) => self.closed(&sid),
+            Some(Rpc::RemoveQueued { sid, mid }) => {
+                if reply.removed == Some(true) {
+                    self.invalidate(Some(&sid), Some(&mid), None);
+                    if let Some(queue) = self.sessions.get_mut(&sid).and_then(|s| s.queued.as_mut()) {
+                        queue.retain(|m| m.id != mid);
+                    }
+                }
+            }
+            // set_agent and set_cwd may succeed without changing anything.
             _ => {
                 if let Some(info) = reply.session {
                     self.info(info);
@@ -518,8 +609,17 @@ impl ImageBridge {
                 self.info(info);
             }
             "closed" => self.closed(sid),
-            "reset" => self.invalidate(Some(sid), None, None),
-            "removed" => self.invalidate(Some(sid), event.message_id.as_deref(), None),
+            "reset" => {
+                self.invalidate(Some(sid), None, None);
+                self.disarm(|rpc| matches!(rpc, Rpc::Undo(id) if id == sid));
+            }
+            "removed" => {
+                let removed = event.message_id.as_deref().ok_or(BadFrame)?;
+                self.invalidate(Some(sid), Some(removed), None);
+                self.disarm(|rpc| {
+                    matches!(rpc, Rpc::RemoveQueued { sid: id, mid } if id == sid && mid == removed)
+                });
+            }
             "message" => {
                 let message = event.message.ok_or(BadFrame)?;
                 self.invalidate(Some(sid), Some(&message.id), None);
@@ -527,8 +627,20 @@ impl ImageBridge {
             "part" => self.invalidate(Some(sid), event.message_id.as_deref(), event.index),
             "queue" => {
                 let messages = event.messages.ok_or(BadFrame)?;
-                let queue = serde_json::from_str(messages.get()).map_err(|_| BadFrame)?;
+                let queue: Vec<MessageId> =
+                    serde_json::from_str(messages.get()).map_err(|_| BadFrame)?;
                 let session = self.sessions.entry(sid.to_owned()).or_default();
+                // An unrelated queue update can leave the requested item in place.
+                // Disarm only when the event actually covers its removal.
+                for rpc in self.ordinary.values_mut() {
+                    if let Rpc::RemoveQueued { sid: id, mid } = rpc
+                        && id.as_str() == sid
+                        && session.queued.as_ref().is_none_or(|q| q.iter().any(|m| m.id == *mid))
+                        && !queue.iter().any(|m| m.id == *mid)
+                    {
+                        *rpc = Rpc::Handled;
+                    }
+                }
                 if let Some(old) = session.queued.replace(queue) {
                     for message in old {
                         self.invalidate(Some(sid), Some(&message.id), None);
@@ -547,6 +659,7 @@ impl ImageBridge {
     fn closed(&mut self, sid: &str) {
         self.invalidate(Some(sid), None, None);
         self.sessions.remove(sid);
+        self.disarm(|rpc| matches!(rpc, Rpc::Attach(id) | Rpc::Close(id) if id == sid));
     }
 
     fn info(&mut self, info: Info) {
@@ -661,6 +774,19 @@ mod tests {
         })
     }
 
+    fn denied(id: u64, code: &str) -> Value {
+        json!({"kind":"response", "id":id, "ok":false, "code":code, "error":"private"})
+    }
+
+    // Prepare synchronously for tests that need a committed lease, not a worker race.
+    fn grant(bridge: &mut ImageBridge, image_id: &str) -> Generation {
+        forward(bridge, request(100, image_id));
+        let pending = bridge.pending.remove(&100).unwrap();
+        let image = parse_image(100, UpMessage::text(answer(100).to_string())).unwrap();
+        bridge.store.prepare(&pending, image).unwrap();
+        pending.generation
+    }
+
     fn read(message: UpMessage) -> Value {
         serde_json::from_slice(payload(&message)).unwrap()
     }
@@ -699,7 +825,33 @@ mod tests {
         let token = UpMessage::text(r#"{"op":"hello","id":6,"token":"wrong-hop"}"#);
         assert!(fresh.request(token).is_err());
 
-        for (web, upstream) in [(true, false), (false, true)] {
+        forward(&mut fresh, json!({"op":"hello", "id":7}));
+        receive(&mut fresh, json!({"kind":"response", "id":7, "ok":true, "result":{}}));
+        assert!(fresh.scope.is_some() && !fresh.readonly);
+
+        let observer = || ImageBridge::new(Arc::new(ImageStore::new()), String::new(), true);
+        let mut waiting = observer();
+        for bad in [
+            "raw", "[]", r#"{"op":"hello"}"#, r#"{"op":"hello","id":1,"token":"x"}"#,
+            r#"{"op":"attach","session_id":"s","id":2}"#,
+        ] {
+            assert!(waiting.request(UpMessage::binary(bad.as_bytes().to_vec())).is_err());
+        }
+        forward(&mut waiting, json!({"op":"hello", "id":1}));
+        assert!(waiting.request(UpMessage::text(r#"{"op":"hello","id":2}"#)).is_err());
+        assert!(waiting.response(UpMessage::binary(vec![1, 2])).is_err());
+        for result in [
+            json!({}), json!({"readonly":false}), json!({"readonly":"true"}),
+            json!([null, true, null, null, null, null]),
+        ] {
+            let mut waiting = observer();
+            forward(&mut waiting, json!({"op":"hello", "id":1}));
+            let reply = json!({"kind":"response", "id":1, "ok":true, "result":result});
+            assert!(waiting.response(UpMessage::text(reply.to_string())).is_err());
+            assert!(waiting.scope.is_none());
+        }
+
+        for (web, upstream) in [(true, true), (false, true)] {
             let mut bridge = bridge(web, upstream);
             let markdown = format!("m:m1:{}", "a".repeat(64));
             reject(&mut bridge, request(2, &markdown), ERR_READ_ONLY);
@@ -743,6 +895,7 @@ mod tests {
     #[tokio::test]
     async fn timeout_tombstones_and_capacity() {
         let mut bridge = bridge(false, false);
+        let original = grant(&mut bridge, "m:0:0");
         for id in 2..2 + MAX_PENDING as u64 {
             forward(&mut bridge, request(id, "m:0:0"));
         }
@@ -756,6 +909,30 @@ mod tests {
         let late = UpMessage::text(answer(2).to_string());
         assert!(bridge.response(late.clone()).unwrap().is_none());
         assert!(bridge.response(late).is_err());
+        assert!(bridge.store.current(&original));
+
+        bridge.pending.get_mut(&3).unwrap().deadline = Instant::now();
+        assert_eq!(read(bridge.completed().await.unwrap())["code"], TIMEOUT);
+        assert!(bridge.store.current(&original));
+        let late = UpMessage::text(denied(3, "preview_permission").to_string());
+        assert!(bridge.response(late).unwrap().is_none());
+        assert!(!bridge.store.current(&original));
+        assert!(!bridge.discarded.contains_key(&3));
+
+        bridge.pending.get_mut(&4).unwrap().deadline = Instant::now();
+        assert_eq!(read(bridge.completed().await.unwrap())["code"], TIMEOUT);
+        let newer = grant(&mut bridge, "m:0:0");
+        let late = UpMessage::text(denied(4, ERR_READ_ONLY).to_string());
+        assert!(bridge.response(late).unwrap().is_none());
+        assert!(bridge.store.current(&newer));
+
+        for id in 200..200 + MAX_PENDING as u64 {
+            forward(&mut bridge, request(id, "m:1:0"));
+            bridge.pending.get_mut(&id).unwrap().deadline = Instant::now();
+            assert_eq!(read(bridge.completed().await.unwrap())["id"], id);
+        }
+        bridge.pending.get_mut(&5).unwrap().deadline = Instant::now();
+        assert!(bridge.completed().await.is_err());
     }
 
     #[tokio::test]
@@ -793,6 +970,123 @@ mod tests {
             }
         }
         assert!(bridge.response(UpMessage::text(answer(3).to_string())).is_err());
+
+        for ready in [false, true] {
+            forward(&mut bridge, request(9, "m:0:0"));
+            forward(&mut bridge, request(8, "m:0:0"));
+            let data = UpMessage::binary(serde_json::to_vec(&answer(9)).unwrap());
+            assert!(bridge.response(data).unwrap().is_none());
+            if ready {
+                // Force a committed result to be waiting for completed() before denial.
+                let done = bridge.jobs.join_next().await.unwrap().unwrap();
+                assert!(done.1.is_ok());
+                bridge.jobs.spawn(async move { done });
+            }
+            let rejection = receive(&mut bridge, denied(8, "preview_permission"));
+            assert_eq!(rejection["code"], "preview_permission");
+            assert!(!rejection.to_string().contains("private"));
+            let stale = read(bridge.completed().await.unwrap());
+            assert_eq!(stale["id"], 9);
+            assert_eq!(stale["code"], UNBOUND);
+            assert!(stale["result"].is_null());
+            assert!(!stale.to_string().contains("data"));
+        }
+
+        forward(&mut bridge, request(7, "m:0:0"));
+        let newer = grant(&mut bridge, "m:0:0");
+        assert_eq!(receive(&mut bridge, denied(7, ERR_READ_ONLY))["code"], UNBOUND);
+        assert!(bridge.store.current(&newer));
+    }
+
+    #[test]
+    fn mutations_only_revoke_on_change() {
+        let info = json!({"id":"s", "agent":"a", "cwd":"/", "live":true});
+        let response = |result: Value| json!({"kind":"response", "id":2, "ok":true, "result":result});
+        let failure = json!({"kind":"response", "id":2, "ok":false});
+        for (op, field) in [("set_cwd", "cwd"), ("set_agent", "agent")] {
+            let mut b = bridge(false, false);
+            receive(&mut b, json!({"kind":"sessions", "sessions":[info]}));
+            let old = grant(&mut b, "m:0:0");
+            let command = json!({"id":2, "op":op, "session_id":"s"});
+            for reply in [failure.clone(), response(json!({"session":info}))] {
+                forward(&mut b, command.clone());
+                assert!(b.store.current(&old));
+                receive(&mut b, reply);
+                assert!(b.store.current(&old));
+            }
+            let mut changed = info.clone();
+            changed[field] = json!("different");
+            forward(&mut b, command);
+            receive(&mut b, response(json!({"session":changed})));
+            assert!(!b.store.current(&old));
+        }
+
+        let event = |body: Value| json!({"kind":"event", "session_id":"s", "event":body});
+        for (op, change) in [
+            ("undo", event(json!({"type":"reset"}))),
+            ("remove_queued", event(json!({"type":"queue", "messages":[]}))),
+            ("remove_queued", event(json!({"type":"removed", "message_id":"m"}))),
+            ("close", event(json!({"type":"closed"}))),
+            ("delete", json!({"kind":"history_changed", "change":{"kind":"deleted", "session_id":"s"}})),
+        ] {
+            let mut b = bridge(false, false);
+            receive(&mut b, event(json!({"type":"queue", "messages":[{"id":"m"}]})));
+            let old = grant(&mut b, "m:0:0");
+            let other = grant(&mut b, "n:0:0");
+            let command = json!({"id":2, "op":op, "session_id":"s", "message_id":"m"});
+            forward(&mut b, command.clone());
+            assert!(b.store.current(&old));
+            receive(&mut b, failure.clone());
+            assert!(b.store.current(&old));
+            let success = if op == "remove_queued" {
+                forward(&mut b, command.clone());
+                receive(&mut b, response(json!({"removed":false})));
+                assert!(b.store.current(&old));
+                response(json!({"removed":true}))
+            } else {
+                response(json!({}))
+            };
+
+            // An event is authoritative even before a failure, and its replacement
+            // lease must survive the matching success reply.
+            forward(&mut b, command.clone());
+            receive(&mut b, change.clone());
+            assert!(!b.store.current(&old));
+            assert_eq!(b.store.current(&other), op == "remove_queued");
+            let fresh = grant(&mut b, "m:0:0");
+            receive(&mut b, success.clone());
+            assert!(b.store.current(&fresh));
+
+            // Without an event the successful reply must do the work itself.
+            forward(&mut b, command.clone());
+            receive(&mut b, success);
+            assert!(!b.store.current(&fresh));
+            receive(&mut b, event(json!({"type":"queue", "messages":[{"id":"m"}]})));
+            let last = grant(&mut b, "m:0:0");
+            forward(&mut b, command);
+            receive(&mut b, change);
+            receive(&mut b, failure.clone());
+            assert!(!b.store.current(&last));
+        }
+    }
+
+    #[test]
+    fn late_attach_does_not_resurrect_a_subscription() {
+        for op in ["detach", "close"] {
+            let mut b = bridge(false, false);
+            let info = json!({"id":"s", "agent":"a", "cwd":"/", "live":true});
+            receive(&mut b, json!({"kind":"sessions", "sessions":[info]}));
+            forward(&mut b, json!({"id":2, "op":"attach", "session_id":"s"}));
+            let old = grant(&mut b, "m:0:0");
+            forward(&mut b, json!({"id":3, "op":op, "session_id":"s"}));
+            assert_eq!(b.store.current(&old), op == "close");
+            receive(&mut b, json!({"kind":"response", "id":3, "ok":true, "result":{}}));
+            assert!(!b.store.current(&old));
+            receive(&mut b, json!({
+                "kind":"response", "id":2, "ok":true, "result":{"snapshot":{"info":info}},
+            }));
+            assert!(!b.sessions.get("s").is_some_and(|s| s.attached));
+        }
     }
 
     #[test]

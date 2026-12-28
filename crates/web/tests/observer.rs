@@ -77,16 +77,19 @@ fn live_backend_instance(env: &Env) -> Option<ref_proto::InstanceInfo> {
     None
 }
 
-async fn send_hello(tab: &mut Channel, id: u64, cwd: &str) -> serde_json::Value {
-    let frame = serde_json::json!({
+fn hello(id: u64, cwd: &str) -> String {
+    serde_json::json!({
         "id": id,
         "op": "hello",
         "client": "ref-web-test",
         "version": ref_proto::PROTOCOL_VERSION,
         "cwd": cwd,
     })
-    .to_string();
-    tab.send_text(&frame).await;
+    .to_string()
+}
+
+async fn send_hello(tab: &mut Channel, id: u64, cwd: &str) -> serde_json::Value {
+    tab.send_text(&hello(id, cwd)).await;
     loop {
         let msg: serde_json::Value = serde_json::from_str(&tab.next_text().await).unwrap();
         if msg["kind"] == "response" && msg["id"] == id {
@@ -98,6 +101,33 @@ async fn send_hello(tab: &mut Channel, id: u64, cwd: &str) -> serde_json::Value 
 #[tokio::test]
 async fn cli_rejects_missing_observer_token_equal_keys_and_short_observer_key() {
     let env = Env::new("obs-cli");
+
+    for (url, full, observer) in [
+        ("ws://private@server", FULL_TOKEN, OBSERVER_TOKEN),
+        ("ws://user:private@server", FULL_TOKEN, OBSERVER_TOKEN),
+        ("ws://server/?token=private", FULL_TOKEN, OBSERVER_TOKEN),
+        ("wss://server/p?a=1&TOKeN=private", FULL_TOKEN, OBSERVER_TOKEN),
+        ("ws://server?to%6ben=private", FULL_TOKEN, OBSERVER_TOKEN),
+        ("ws://server/#private", FULL_TOKEN, OBSERVER_TOKEN),
+        ("ws:///private", FULL_TOKEN, OBSERVER_TOKEN),
+        ("https://private/", FULL_TOKEN, OBSERVER_TOKEN),
+        (NO_BACKEND, "private&token=x", OBSERVER_TOKEN),
+        (NO_BACKEND, FULL_TOKEN, "private#x"),
+        (NO_BACKEND, FULL_TOKEN, "private\tx"),
+        (NO_BACKEND, FULL_TOKEN, FULL_TOKEN),
+    ] {
+        let output = env.run(&[
+            "--no-open", "--server", url, "--token", full, "--observer-token", observer,
+        ]);
+        assert!(!output.status.success());
+        let err = String::from_utf8_lossy(&output.stderr);
+        assert!(err.contains("invalid --server") || err.contains("--observer-token must differ"));
+        for secret in [url, "private", FULL_TOKEN, OBSERVER_TOKEN] {
+            assert!(!err.contains(secret));
+            assert!(!String::from_utf8_lossy(&output.stdout).contains(secret));
+        }
+        assert!(!env.state_dir().join("web/login-token").exists());
+    }
 
     let missing_tok = env.run(&[
         "--no-open",
@@ -205,6 +235,67 @@ async fn observer_handshake_reports_readonly_empty_cwd_and_blocks_explicit_switc
         upstream.handshake_query.borrow().as_deref(),
         Some(format!("token={OBSERVER_TOKEN}").as_str())
     );
+}
+
+#[tokio::test]
+async fn observer_requires_confirmed_readonly_hello() {
+    use futures_util::SinkExt as _;
+    use serde_json::json;
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::tungstenite::Message;
+
+    let env = Env::new("obs-hello");
+    let listener = TcpListener::bind((LOOPBACK, 0)).await.unwrap();
+    let url = format!("ws://{}/path?tenant=test", listener.local_addr().unwrap());
+    let web = env
+        .start(&[
+            "--server", &url, "--observer-token", OBSERVER_TOKEN,
+            "--key", OWNER_KEY, "--observer-key", OBSERVER_KEY,
+        ])
+        .await;
+    let pending_hello = || async {
+        let accept = async {
+            let stream = listener.accept().await.unwrap().0;
+            tokio_tungstenite::accept_async(TestStream::Plain(stream)).await.unwrap()
+        };
+        let sign_in = async { Channel::sign_in(web.ws().await, OBSERVER_KEY).await.unwrap() };
+        let (mut tab, backend) = tokio::join!(sign_in, tokio::time::timeout(STEP_TIMEOUT, accept));
+        let mut backend = backend.unwrap();
+        let frame = hello(7, "");
+        tab.send_text(&frame).await;
+        assert_eq!(next_text(&mut backend).await, frame);
+        (tab, backend)
+    };
+
+    // Withhold the hello reply. The very next frame at the backend must be a
+    // close, not the pipelined request, even for a binary JSON payload.
+    for binary in [false, true] {
+        let (mut tab, mut backend) = pending_hello().await;
+        let attach = r#"{"id":8,"op":"attach","session_id":"s"}"#;
+        if binary {
+            tab.send_binary(attach.as_bytes()).await;
+        } else {
+            tab.send_text(attach).await;
+        }
+        assert!(next_message(&mut backend).await.is_close());
+        assert_eq!(tab.next_close().await.0, 4400);
+    }
+
+    for frame in [
+        json!({"kind":"response", "ok":true, "id":7, "result":{"cwd":"owner"}}),
+        json!({"kind":"response", "ok":true, "id":7, "result":{"readonly":false}}),
+        json!({"kind":"response", "ok":true, "id":8, "result":{"readonly":true}}),
+        json!({"kind":"response", "ok":false, "id":7, "error":"owner"}),
+        json!({"kind":"sessions", "sessions":[]}),
+        json!({"kind":"event", "session_id":"s", "event":{"type":"reset"}}),
+        json!({"kind":"response", "ok":true, "id":7,
+               "result":{"readonly":true, "image":{"data":"private"}}}),
+    ] {
+        let (mut tab, mut backend) = pending_hello().await;
+        backend.send(Message::text(frame.to_string())).await.unwrap();
+        // next_close fails if *any* business frame was delivered before close.
+        assert_eq!(tab.next_close().await, (4400, "bad frame".to_owned()));
+    }
 }
 
 #[tokio::test]

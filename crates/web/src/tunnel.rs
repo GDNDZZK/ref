@@ -181,7 +181,7 @@ fn seal_control(sealer: &mut Sealer, response: &ControlResponse) -> UpMessage {
 
 // Endpoint::url_with_token appends a separate, literal query parameter. Do not let an
 // embedded credential win over it, or a delimiter turn that parameter into something else.
-fn valid_target(url: &str, token: Option<&str>) -> bool {
+pub(crate) fn valid_target(url: &str, token: Option<&str>) -> bool {
     let unsafe_char = |c: char| c.is_control() || c.is_whitespace();
     if url.contains(['#', '\\'])
         || url.contains(unsafe_char)
@@ -558,6 +558,7 @@ async fn pump(
                     Some(Ok(UpMessage::Close(close))) => {
                         return Ended::UpstreamClosed(close.map(close_code_and_reason));
                     }
+                    Some(Ok(UpMessage::Ping(_) | UpMessage::Pong(_))) => continue,
                     Some(Ok(message)) => message,
                     Some(Err(_)) => {
                         tracing::debug!("backend read failed");

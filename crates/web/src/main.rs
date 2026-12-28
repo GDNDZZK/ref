@@ -93,7 +93,7 @@ struct Cli {
     /// Do not open the browser.
     #[arg(long)]
     no_open: bool,
-    /// Explicit backend URL (ws://host:port); disables auto-spawn.
+    /// Explicit backend URL (ws:// or wss://, without credentials); disables auto-spawn.
     #[arg(long, conflicts_with = "mock")]
     server: Option<String>,
     /// Token of the backend given with --server (not the key of the browser, see --key).
@@ -180,7 +180,15 @@ fn upstream_for(cli: &Cli, cwd: String, shutdown: CancellationToken) -> Upstream
 
 async fn run(cli: Cli) -> anyhow::Result<()> {
     if let Some(url) = &cli.server {
-        ref_client::validate_explicit_url(url)?;
+        anyhow::ensure!(
+            tunnel::valid_target(url, cli.token.as_deref())
+                && tunnel::valid_target(url, cli.observer_token.as_deref()),
+            "invalid --server or token: expected a ws:// or wss:// URL and separate tokens"
+        );
+        anyhow::ensure!(
+            cli.token != cli.observer_token || cli.token.as_deref().is_none_or(str::is_empty),
+            "--observer-token must differ from --token"
+        );
     }
     let cwd = start_dir(cli.dir.as_deref())?;
     let key = key::load(cli.key.as_deref()).await?;
