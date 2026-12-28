@@ -1305,8 +1305,8 @@ private slots:
 		QTest::addColumn<bool>("reset");
 		for(const char* name : {"direct", "review", "undo", "redo", "early"})
 		{
-			QTest::newRow("%s-discard", name) << QString::fromLatin1(name) << false;
-			QTest::newRow("%s-reset", name) << QString::fromLatin1(name) << true;
+			QTest::addRow("%s-discard", name) << QString::fromLatin1(name) << false;
+			QTest::addRow("%s-reset", name) << QString::fromLatin1(name) << true;
 		}
 	}
 
