@@ -6,13 +6,17 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use common::*;
 use futures_util::SinkExt as _;
+use ref_server::session::{RunHandle, Session, user_message};
 use reqwest::{RequestBuilder, Response};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt as _;
 use tokio::net::TcpListener;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
+#[cfg(target_os = "linux")]
+use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 
 const GIF: &[u8] = b"GIF89a\x01\0\x01\0\x80\0\0\0\0\0\xff\xff\xff,\
     \0\0\0\0\x01\0\x01\0\0\x02\x02D\x01\0;";
@@ -143,6 +147,10 @@ impl Tab {
     async fn link(&mut self, id: u64, image: &str, bytes: &[u8], retry: bool) -> Link {
         self.ask(id, image, retry).await;
         self.answer(id, bytes).await;
+        self.receive_link(id, bytes.len()).await
+    }
+
+    async fn receive_link(&mut self, id: u64, size: usize) -> Link {
         let frame = self.receive().await;
         assert_eq!(frame["id"], id);
         assert_eq!(frame["ok"], true);
@@ -152,7 +160,7 @@ impl Tab {
             assert!(hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
         }
         assert_eq!(link.mime, "image/gif");
-        assert_eq!(link.size, bytes.len());
+        assert_eq!(link.size, size);
         assert!((1..=30_000).contains(&link.ttl_ms));
         link
     }
@@ -257,6 +265,12 @@ async fn revalidate(req: RequestBuilder, tag: &str) {
 const MAX_MESSAGE: usize = 128 << 20;
 static LARGE_CASE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+fn wide_window() -> WebSocketConfig {
+    WebSocketConfig::default()
+        .max_frame_size(Some(MAX_MESSAGE + channel::TAG_LEN))
+        .max_message_size(Some(MAX_MESSAGE + channel::TAG_LEN))
+}
+
 fn sized(prefix: &str, suffix: &str, len: usize) -> String {
     let mut text = String::with_capacity(len);
     text.push_str(prefix);
@@ -279,13 +293,275 @@ async fn unchanged(tab: &mut Tab, text: String, binary: bool) {
     }
 }
 
+type Reader = tokio::io::BufReader<tokio::net::TcpStream>;
+
+// Bound what TCP can receive while paused. This says nothing about how
+// many copies HTTP made or when the last ChargedBytes owner was released.
+async fn stalled_get(web: &Web, link: &Link, cookie: &str, tag: &str) -> Reader {
+    use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _};
+
+    const WINDOW: u32 = 64 << 10;
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.set_recv_buffer_size(WINDOW).unwrap();
+    assert!((socket.recv_buffer_size().unwrap() as usize) < link.size / 2);
+    let addr = (std::net::Ipv4Addr::LOCALHOST, web.port).into();
+    let mut stream = socket.connect(addr).await.unwrap();
+    let request = format!(
+        "GET {} HTTP/1.1\r\nHost: {LOOPBACK}:{}\r\nCookie: {cookie}\r\nConnection: close\r\n\r\n",
+        link.path(),
+        web.port
+    );
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut reader = Reader::new(stream);
+    let mut head = String::new();
+    while !head.ends_with("\r\n\r\n") {
+        assert!(reader.read_line(&mut head).await.unwrap() > 0);
+        assert!(head.len() < WINDOW as usize);
+    }
+    let mut lines = head.lines();
+    let status = lines.next().unwrap().split_whitespace().nth(1).unwrap();
+    assert_eq!(status, reqwest::StatusCode::OK.as_str());
+    let headers: Vec<_> = lines.filter_map(|s| s.split_once(": ")).collect();
+    let value = |name: &str| {
+        headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .unwrap()
+            .1
+    };
+    assert!(value("etag") == tag);
+    assert_eq!(value("content-length").parse::<usize>().unwrap(), link.size);
+    let mut prefix = [0; GIF.len()];
+    reader.read_exact(&mut prefix).await.unwrap();
+    assert!(&prefix == GIF);
+    reader
+}
+
+async fn disconnect(mut tab: Tab) {
+    tab.page.ws.close(None).await.unwrap();
+    // Upstream close follows scope destruction, not necessarily active permit return.
+    assert!(matches!(
+        next_message(&mut tab.backend).await,
+        Message::Close(_)
+    ));
+}
+
+async fn idle_until(tab: &mut Tab, deadline: tokio::time::Instant) {
+    while tokio::time::Instant::now() < deadline {
+        let tick = tokio::time::Instant::now() + STEP_TIMEOUT;
+        tokio::time::sleep_until(tick.min(deadline)).await;
+        small_rpc(tab).await;
+    }
+}
+
+async fn replace_while_stalled(web: &Web, listener: &TcpListener, image: &[u8], resume: bool) {
+    use tokio::io::AsyncReadExt as _;
+
+    let mut tab = Tab::open(web, listener, false).await;
+    let cookie = tab.link(2, GOAL, GIF, false).await.bind(web).await;
+    let started = Instant::now();
+    let old = tab.link(3, STORED, image, false).await;
+    let tag = first(old.get(web, &cookie), image).await;
+    let mut reader = tokio::time::timeout(STEP_TIMEOUT, stalled_get(web, &old, &cookie, &tag))
+        .await
+        .unwrap();
+    revalidate(old.get(web, &cookie), &tag).await;
+    if resume {
+        tab.ask(4, STORED, false).await;
+        tab.reject(4, "attachment_missing", "attachment_missing").await;
+    } else {
+        let expires = tokio::time::Instant::now() + Duration::from_millis(old.ttl_ms);
+        idle_until(&mut tab, expires).await;
+    }
+    revoked(web, &old, &cookie, &tag).await;
+    if resume {
+        assert!(started.elapsed() < STEP_TIMEOUT);
+    }
+    let fresh = tab.link(5, STORED, GIF, true).await;
+    assert!(fresh.object != old.object);
+    let fresh_tag = first(fresh.get(web, &cookie), GIF).await;
+    assert!(fresh_tag != tag);
+    disconnect(tab).await;
+    revoked(web, &fresh, &cookie, &fresh_tag).await;
+
+    let mut next = Tab::open(web, listener, false).await;
+    let same = next.link(2, STORED, GIF, false).await;
+    let other = next.link(3, "new:0:0", GIF, false).await;
+    assert!(same.scope != old.scope);
+    let new_cookie = same.bind(web).await;
+    first(same.get(web, &new_cookie), GIF).await;
+    let other_tag = first(other.get(web, &new_cookie), GIF).await;
+    revoked(web, &old, &cookie, &tag).await;
+    deny(
+        old.get(web, &new_cookie)
+            .header("If-None-Match", tag.as_str()),
+    )
+    .await;
+    if resume {
+        let mut rest = Vec::new();
+        tokio::time::timeout(STEP_TIMEOUT, reader.read_to_end(&mut rest))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(rest == image[GIF.len()..]);
+    }
+    drop(reader);
+    revalidate(other.get(web, &new_cookie), &other_tag).await;
+    disconnect(next).await;
+}
+
+#[cfg(target_os = "linux")]
+async fn stop_bridge(env: &Env, web: &mut Web, stalled: bool) {
+    let pid = web.pid();
+    assert!(child_pids(pid).is_empty());
+    let record = env.state_dir().join(format!("web/instances/{pid}.json"));
+    assert!(record.try_exists().unwrap());
+    let started = Instant::now();
+    assert!(ref_sys::terminate(pid));
+    assert!(web.wait_exit().await.success());
+    let elapsed = started.elapsed();
+    assert!(elapsed < STEP_TIMEOUT);
+    assert!(process_gone(pid));
+    assert!(!record.try_exists().unwrap());
+    let probe = tokio::net::TcpStream::connect((LOOPBACK, web.port)).await;
+    assert_eq!(
+        probe.unwrap_err().kind(),
+        std::io::ErrorKind::ConnectionRefused
+    );
+    let stderr = web.stderr();
+    let warnings = stderr.matches("HTTP drain timed out").count();
+    assert_eq!(warnings, usize::from(stalled));
+    assert!(!stderr.contains("some tabs did not close"));
+    eprintln!("exit ms={} http_timeouts={warnings}", elapsed.as_millis());
+}
+
+#[cfg(target_os = "linux")]
+async fn stop_while_stalled(env: &Env, mut web: Web, listener: &TcpListener, image: &[u8]) {
+    use tokio::io::AsyncReadExt as _;
+
+    let mut tab = Tab::open(&web, listener, false).await;
+    let mut worker = Tab::open(&web, listener, false).await;
+    let old = tab.link(2, STORED, image, false).await;
+    let cookie = old.bind(&web).await;
+    let tag = first(old.get(&web, &cookie), image).await;
+    let mut reader = tokio::time::timeout(STEP_TIMEOUT, stalled_get(&web, &old, &cookie, &tag))
+        .await
+        .unwrap();
+    worker.ask(2, STORED, false).await;
+    worker.answer(2, image).await;
+    // Pong fences receipt of the preceding answer, not worker completion.
+    worker
+        .backend
+        .send(Message::Ping(vec![42].into()))
+        .await
+        .unwrap();
+    assert!(matches!(next_message(&mut worker.backend).await, Message::Pong(p) if p[..] == [42]));
+    stop_bridge(env, &mut web, true).await;
+    let away = u16::from(CloseCode::Away);
+    assert_eq!(tab.page.next_close().await.0, away);
+    let mut event = worker.page.next_event().await;
+    if let Event::Text(ref text) = event {
+        let frame: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(frame["id"], 2);
+        assert_eq!(frame["ok"], true);
+        let link: Link = serde_json::from_value(frame["result"]["image"].clone()).unwrap();
+        assert_eq!(link.size, image.len());
+        event = worker.page.next_event().await;
+    }
+    assert!(matches!(event, Event::Close(code, _) if code == away));
+
+    // Leave the reader paused until after wait_exit. Require actual truncation.
+    let mut rest = Vec::new();
+    let result = tokio::time::timeout(STEP_TIMEOUT, reader.read_to_end(&mut rest))
+        .await
+        .unwrap();
+    if let Err(e) = result {
+        assert_eq!(e.kind(), std::io::ErrorKind::ConnectionReset);
+    }
+    let delivered = GIF.len() + rest.len();
+    assert!(delivered < image.len());
+    assert!(rest == image[GIF.len()..delivered]);
+    eprintln!("HTTP_DRAIN_TIMEOUT delivered={delivered}");
+}
+
+#[tokio::test]
+async fn slow_get_revocation_replacement_and_shutdown() {
+    let _serial = LARGE_CASE.lock().await;
+    let env = Env::new("images-slow-get");
+    let (web, listener) = start(&env, &[]).await;
+    let mut image = GIF.to_vec();
+    image.resize(16 << 20, 0);
+    replace_while_stalled(&web, &listener, &image, true).await;
+    replace_while_stalled(&web, &listener, &image, false).await;
+    #[cfg(target_os = "linux")]
+    stop_while_stalled(&env, web, &listener, &image).await;
+}
+
+// One bounded lane only. A supervisor must sample the actual child, its
+// birth identity, the process tree and cgroup. These are phase markers,
+// not peak measurements, permit counts or authority to scale concurrency.
+async fn resource_series(cold: bool) {
+    let env = Env::new("images-resources");
+    let (web, listener) = start(&env, &[]).await;
+    let mut peer = Tab::open(&web, &listener, false).await;
+    let anchor = peer.link(2, STORED, GIF, false).await;
+    let (size, delays) = if cfg!(debug_assertions) {
+        (128 << 10, [50, 300])
+    } else {
+        (1 << 20, [5_000, 30_000])
+    };
+    let mut image = GIF.to_vec();
+    image.resize(size, 0);
+    let rounds = if cold { 1 } else { 4 }; // Warm-up then three equal rounds.
+    for round in 0..rounds {
+        eprintln!("before cold={cold} round={round} bytes={size}");
+        let mut tab = Tab::open(&web, &listener, false).await;
+        let cookie = tab.link(2, GOAL, GIF, false).await.bind(&web).await;
+        tab.ask(3, STORED, false).await;
+        let payload = sized(r#"{"kind":"sample","text":""#, "\"}", size);
+        unchanged(&mut tab, payload, false).await;
+        tab.answer(3, &image).await;
+        let latency = Instant::now();
+        small_rpc(&mut peer).await;
+        eprintln!("peer round={round} us={}", latency.elapsed().as_micros());
+        let link = tab.receive_link(3, size).await;
+        let tag = first(link.get(&web, &cookie), &image).await;
+        revalidate(link.get(&web, &cookie), &tag).await;
+        disconnect(tab).await;
+        revoked(&web, &link, &cookie, &tag).await;
+        let drained = tokio::time::Instant::now();
+        eprintln!("revoked round={round}");
+        if cold {
+            break;
+        }
+        for ms in delays {
+            idle_until(&mut peer, drained + Duration::from_millis(ms)).await;
+            eprintln!("idle round={round} ms={}", drained.elapsed().as_millis());
+        }
+        let refreshed = peer.link(2, STORED, GIF, false).await;
+        assert!(refreshed.scope == anchor.scope && refreshed.object == anchor.object);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let mut web = web;
+        stop_bridge(&env, &mut web, false).await;
+        assert_eq!(peer.page.next_close().await.0, u16::from(CloseCode::Away));
+    }
+}
+
+#[tokio::test]
+async fn same_process_resource_rounds() {
+    let _serial = LARGE_CASE.lock().await;
+    resource_series(true).await;
+    resource_series(false).await;
+}
+
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn shutdown_during_blocked_upstream_write() {
     use tokio::io::AsyncReadExt as _;
     use tokio::net::TcpSocket;
     use tokio::time::timeout;
-    use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 
     const WINDOW: u32 = 64 << 10;
     const BODY_LEN: usize = if cfg!(debug_assertions) {
@@ -517,6 +793,252 @@ async fn frame_and_fragment_limits() {
     healthy.link(2, STORED, GIF, false).await;
 }
 
+const CLOSE_LIMIT: u16 = 4413;
+const CLOSE_BAD_FRAME: u16 = 4400;
+const CHUNK: usize = 8 << 20;
+
+async fn small_rpc(tab: &mut Tab) {
+    tab.request(json!({"id":90,"op":"ping"})).await;
+    let reply = json!({"kind":"response","id":90,"ok":true,"result":{}});
+    tab.send(reply.clone()).await;
+    assert!(tab.receive().await == reply);
+}
+
+// Unmasked server frames, all large enough for the 64-bit length form.
+async fn large_header(raw: &mut TestStream, opcode: u8, len: usize) {
+    assert!(len > u16::MAX as usize);
+    let mut header = [opcode, 127, 0, 0, 0, 0, 0, 0, 0, 0];
+    header[2..].copy_from_slice(&(len as u64).to_be_bytes());
+    raw.write_all(&header).await.unwrap();
+}
+
+async fn exact_snapshot(tab: &mut Tab, binary: bool, len: usize, fragmented: bool) {
+    tab.request(json!({"id":2,"op":"attach","session_id":"session","foreground":true}))
+        .await;
+    let prefix = concat!(
+        r#"{"kind":"response","id":2,"ok":true,"result":{"snapshot":{"#,
+        r#""info":{"id":"session","live":true,"cwd":"/","agent":"a"},"text":""#,
+    );
+    let mut text = sized(prefix, "\"}}}", len);
+    if !fragmented {
+        unchanged(tab, text, binary).await;
+        return;
+    }
+    let opcode = if binary { 2 } else { 1 };
+    let chunk = CHUNK.min(len.div_ceil(2));
+    text.replace_range(chunk - 1..chunk + 2, "€");
+    let raw = tab.backend.get_mut();
+    for (i, part) in text.as_bytes().chunks(chunk).enumerate() {
+        let last = (i + 1) * chunk >= len;
+        let code = if i == 0 { opcode } else { 0 };
+        large_header(raw, code | if last { 0x80 } else { 0 }, part.len()).await;
+        raw.write_all(part).await.unwrap();
+        if i == 0 {
+            // Split the scalar around both control frames.
+            raw.write_all(&[0x89, 1, 42, 0x8a, 0]).await.unwrap();
+        }
+    }
+    assert!(matches!(next_message(&mut tab.backend).await, Message::Pong(p) if p[..] == [42]));
+    match tab.page.next_event().await {
+        Event::Text(t) if !binary => assert!(t == text),
+        Event::Binary(b) if binary => assert!(b == text.as_bytes()),
+        _ => panic!("fragmented snapshot changed kind or did not arrive"),
+    }
+}
+
+async fn oversized_stream(web: &Web, listener: &TcpListener, opcode: u8, fragmented: bool) {
+    let mut tab = Tab::open(web, listener, !fragmented).await;
+    let cookie = tab.link(2, GOAL, GIF, false).await.bind(web).await;
+    let started = Instant::now();
+    let old = tab.link(3, STORED, GIF, false).await;
+    let tag = first(old.get(web, &cookie), GIF).await;
+    revalidate(old.get(web, &cookie), &tag).await;
+    tab.ask(4, STORED, false).await;
+    let raw = tab.backend.get_mut();
+    if fragmented {
+        let block = vec![b'a'; CHUNK];
+        for i in 0..MAX_MESSAGE / CHUNK {
+            large_header(raw, if i == 0 { opcode } else { 0 }, CHUNK).await;
+            raw.write_all(&block).await.unwrap();
+        }
+        raw.write_all(&[0x80, 1, b'a']).await.unwrap();
+    } else {
+        large_header(raw, opcode | 0x80, MAX_MESSAGE + 1).await;
+    }
+    raw.flush().await.unwrap();
+    let close = tokio::time::timeout(Duration::from_secs(2), tab.page.next_event())
+        .await
+        .expect("no immediate rejection");
+    assert!(matches!(close, Event::Close(CLOSE_LIMIT, reason) if reason == "upstream limit"));
+    revoked(web, &old, &cookie, &tag).await;
+    assert!(started.elapsed() < STEP_TIMEOUT);
+}
+
+async fn image_error(tab: &mut Tab, code: &str) {
+    let reply = tab.receive().await;
+    assert_eq!(reply["id"], 3);
+    assert_eq!(reply["ok"], false);
+    assert_eq!(reply["code"], code);
+    assert!(reply["result"].is_null());
+    small_rpc(tab).await;
+    tab.link(4, GOAL, GIF, false).await;
+}
+
+// Grow the file inside a GIF comment extension, not after the trailer.
+fn exact_gif(len: usize) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(len);
+    bytes.extend_from_slice(&GIF[..GIF.len() - 1]);
+    bytes.extend_from_slice(&[0x21, 0xfe]);
+    let end = len - 2; // Block terminator and GIF trailer.
+    while bytes.len() < end {
+        let left = end - bytes.len();
+        // Each sub-block needs a length byte and 1..=255 data bytes.
+        let count = if left == 257 {
+            254
+        } else {
+            (left - 1).min(255)
+        };
+        assert!(count > 0);
+        bytes.push(count as u8);
+        bytes.resize(bytes.len() + count, b'x');
+    }
+    bytes.extend_from_slice(&[0, b';']);
+    assert_eq!(bytes.len(), len);
+    bytes
+}
+
+async fn image_limits(tab: &mut Tab, web: &Web, image: &str, decoded: usize, envelope: usize) {
+    let data = STANDARD.encode(GIF);
+    let prefix = format!(
+        r#"{{"kind":"response","id":3,"ok":true,"result":{{"image":{{"mime":"image/gif","data":"{data}"}},"pad":""#
+    );
+    for extra in [0, 1] {
+        tab.ask(3, image, false).await;
+        let wire = sized(&prefix, "\"}}", envelope + extra);
+        tab.backend.send(Message::text(wire)).await.unwrap();
+        if extra == 1 {
+            image_error(tab, "preview_limit").await;
+            continue;
+        }
+        let link = tab.receive_link(3, GIF.len()).await;
+        let cookie = link.bind(web).await;
+        first(link.get(web, &cookie), GIF).await;
+    }
+
+    if cfg!(debug_assertions) {
+        return;
+    }
+    // No JSON padding: both sizes fit in the envelope, including base64 padding.
+    let bytes = exact_gif(decoded);
+    let link = tab.link(3, image, &bytes, false).await;
+    let cookie = link.bind(web).await;
+    first(link.get(web, &cookie), &bytes).await;
+    drop(bytes);
+    let bytes = exact_gif(decoded + 1);
+    tab.ask(3, image, false).await;
+    let mut wire = String::with_capacity(envelope);
+    wire.push_str(concat!(
+        r#"{"kind":"response","id":3,"ok":true,"result":{"#,
+        r#""image":{"mime":"image/gif","data":""#,
+    ));
+    STANDARD.encode_string(&bytes, &mut wire);
+    wire.push_str("\"}}}");
+    assert!(wire.len() <= envelope);
+    tab.backend.send(Message::text(wire)).await.unwrap();
+    image_error(tab, "preview_limit").await;
+}
+
+#[tokio::test]
+async fn exact_envelopes_and_fragment_success() {
+    let _serial = LARGE_CASE.lock().await;
+    let env = Env::new("images-exact");
+    let (web, listener) = start(&env, &[]).await;
+    let mut tab = Tab::open_with_config(&web, &listener, false, Some(wide_window())).await;
+    const SLOW: usize = 64 << 10;
+    let max = if cfg!(debug_assertions) {
+        4 * SLOW
+    } else {
+        MAX_MESSAGE
+    };
+    for binary in [false, true] {
+        for len in [SLOW - 1, SLOW, SLOW + 1, max - 1, max] {
+            exact_snapshot(&mut tab, binary, len, false).await;
+            small_rpc(&mut tab).await;
+        }
+        for len in [max - 1, max] {
+            exact_snapshot(&mut tab, binary, len, true).await;
+            small_rpc(&mut tab).await;
+        }
+    }
+    image_limits(&mut tab, &web, STORED, 48 << 20, 67_112_960).await;
+    const MD_ENVELOPE: usize = 27_966_124;
+    image_limits(&mut tab, &web, &markdown(), 20 << 20, MD_ENVELOPE).await;
+
+    // Even an oversized late answer must respect the prior revocation.
+    tab.ask(3, &markdown(), false).await;
+    tab.send(json!({"kind":"config_changed","warnings":[]})).await;
+    assert_eq!(tab.receive().await["kind"], "config_changed");
+    let data = STANDARD.encode(GIF);
+    let prefix = format!(
+        r#"{{"kind":"response","ok":true,"result":{{"image":{{"mime":"image/gif","data":"{data}"}},"pad":""#
+    );
+    let late = sized(&prefix, r#""},"id":3}"#, MD_ENVELOPE + 1);
+    tab.backend.send(Message::text(late)).await.unwrap();
+    image_error(&mut tab, "preview_unbound").await;
+
+    let escaped = data.replacen('R', r"\u0052", 1);
+    let wire = format!(
+        r#"{{"result":{{"im\u0061ge":{{"mime":"image/gif","data":"{escaped}"}}}},"ok":true,"kind":"response","id":3}}"#
+    );
+    tab.ask(3, STORED, false).await;
+    tab.backend
+        .send(Message::binary(wire.into_bytes()))
+        .await
+        .unwrap();
+    let escaped_link = tab.receive_link(3, GIF.len()).await;
+    let bound = escaped_link.bind(&web).await;
+    first(escaped_link.get(&web, &bound), GIF).await;
+    // A canonical prefix must not bypass full validation in the worker.
+    tab.ask(3, STORED, false).await;
+    let duplicate = format!(
+        r#"{{"kind":"response","id":3,"ok":true,"result":{{"image":{{"mime":"image/gif","data":"{data}"}}}},"id":3}}"#
+    );
+    tab.backend.send(Message::text(duplicate)).await.unwrap();
+    image_error(&mut tab, "preview_invalid_image").await;
+    for (mime, encoded) in [("image/png", data.as_str()), ("image/gif", "!!!!")] {
+        tab.ask(3, STORED, false).await;
+        tab.send(json!({
+            "kind":"response","id":3,"ok":true,"result":{"image":{"mime":mime,"data":encoded}}
+        }))
+        .await;
+        image_error(&mut tab, "preview_invalid_image").await;
+    }
+    unchanged(&mut tab, "[1,2]".into(), false).await;
+    for bad in [
+        r#"{"id":3,"\u0069d":4,"kind":"response","result":{"image":{}}}"#,
+        "\u{feff}{\"kind\":\"response\",\"id\":3,\"result\":{\"image\":{}}}",
+        r#"{"kind":"response","result":[{}],"ok":true,"id":3}"#,
+        r#"{"kind":"response","id":99,"ok":true,"result":{"image":{"data":"private"}}}"#,
+    ] {
+        let mut broken = Tab::open(&web, &listener, false).await;
+        broken.ask(3, STORED, false).await;
+        broken.backend.send(Message::text(bad)).await.unwrap();
+        assert!(matches!(
+            broken.page.next_event().await,
+            Event::Close(CLOSE_BAD_FRAME, _)
+        ));
+        small_rpc(&mut tab).await;
+    }
+    for opcode in [1, 2] {
+        for fragmented in [false, true] {
+            oversized_stream(&web, &listener, opcode, fragmented).await;
+            tab.link(3, STORED, GIF, false).await;
+            let mut replacement = Tab::open(&web, &listener, false).await;
+            small_rpc(&mut replacement).await;
+        }
+    }
+}
+
 #[tokio::test]
 async fn roundtrip_and_revalidate() {
     let env = Env::new("images-roundtrip");
@@ -731,20 +1253,248 @@ async fn real_rpc(page: &mut Channel, request: Value) -> Value {
     }
 }
 
-#[tokio::test]
-async fn real_cross_tab_queue_withdrawal() {
-    use ref_server::session::{RunHandle, Session};
+// Block model and title generation for real prompt requests.
+struct Busy(std::sync::Arc<Session>, bool);
 
-    // Do not leave a synthetic run behind, even on an assertion failure.
-    struct Busy(std::sync::Arc<Session>, bool);
-    impl Drop for Busy {
-        fn drop(&mut self) {
-            let mut state = self.0.lock();
-            state.run = None;
-            state.title_started = self.1;
-        }
+impl Busy {
+    fn start(session: &std::sync::Arc<Session>) -> Self {
+        let mut state = session.lock();
+        assert!(state.run.is_none());
+        let guard = Self(session.clone(), state.title_started);
+        state.title_started = true;
+        state.run = Some(RunHandle {
+            cancel: tokio_util::sync::CancellationToken::new(),
+            retry_now: std::sync::Arc::new(tokio::sync::Notify::new()),
+            id: 1,
+        });
+        guard
+    }
+}
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        let mut state = self.0.lock();
+        state.run = None;
+        state.title_started = self.1;
+    }
+}
+
+enum V8 {
+    Direct(Box<Ws>),
+    Bridge(Box<Channel>),
+}
+
+impl V8 {
+    async fn rpc(&mut self, request: Value) -> Value {
+        let ([reply], events) = self.exchange([request]).await;
+        assert!(events.is_empty());
+        reply
     }
 
+    // Queue events precede their submit/remove replies. Image conversion can
+    // reorder responses, so correlate the whole batch, not just the last id.
+    async fn exchange<const N: usize>(&mut self, requests: [Value; N]) -> ([Value; N], Vec<Value>) {
+        let ids = requests.each_ref().map(|r| r["id"].as_u64().unwrap());
+        for request in requests {
+            let text = request.to_string();
+            match self {
+                Self::Direct(ws) => ws.send(Message::text(text)).await.unwrap(),
+                Self::Bridge(page) => {
+                    let wire = page.seal(channel::Kind::Text, text.as_bytes());
+                    page.ws.send(Message::binary(wire)).await.unwrap();
+                }
+            }
+        }
+        let mut replies: [Option<Value>; N] = [const { None }; N];
+        let mut events = Vec::new();
+        while replies.iter().any(Option::is_none) {
+            let text = match self {
+                Self::Direct(ws) => next_text(ws).await,
+                Self::Bridge(page) => page.next_text().await,
+            };
+            let mut frame: Value = serde_json::from_str(&text).unwrap();
+            if frame["kind"] == "event" && frame["event"]["type"] == "queue" {
+                eprintln!("v8 queue bytes={}", text.len());
+                events.push(frame);
+                continue;
+            }
+            if frame["kind"] != "response" {
+                continue;
+            }
+            let id = frame["id"].as_u64().unwrap();
+            let index = ids.iter().position(|&expected| expected == id).unwrap();
+            assert_eq!(frame["ok"], true);
+            eprintln!("v8 response index={index} bytes={}", text.len());
+            assert!(replies[index].replace(frame["result"].take()).is_none());
+        }
+        (replies.map(Option::unwrap), events)
+    }
+}
+
+fn check_queue(events: Vec<Value>, sid: &str, expected: &Value) {
+    assert_eq!(events.len(), 1);
+    assert!(events[0]["session_id"] == sid);
+    assert!(events[0]["event"]["messages"] == *expected);
+}
+
+async fn history_round(bridged: bool) {
+    const TOKEN: &str = "history-test-only";
+    let env = Env::new("v8-history");
+    let (running, _) = real_backend(&env, TOKEN).await;
+    let url = format!("ws://{}/", running.addr);
+    let web = if bridged {
+        Some(env.start(&["--server", &url, "--token", TOKEN]).await)
+    } else {
+        None
+    };
+    let mut client = match &web {
+        Some(web) => {
+            let ws = web
+                .try_ws_with_config(Some(web.origin()), None, Some(wide_window()))
+                .await
+                .unwrap();
+            V8::Bridge(Box::new(Channel::sign_in(ws, &web.key).await.unwrap()))
+        }
+        None => {
+            let stream = tokio::net::TcpStream::connect(running.addr).await.unwrap();
+            let (ws, _) = tokio_tungstenite::client_async_with_config(
+                format!("{url}?token={TOKEN}"),
+                TestStream::Plain(stream),
+                Some(wide_window()),
+            )
+            .await
+            .unwrap();
+            V8::Direct(Box::new(ws))
+        }
+    };
+    let cwd = env.dir.to_string_lossy();
+    let hello = json!({
+        "op":"hello", "id":1, "client":"ref-web-test", "cwd":cwd, "version":8
+    });
+    eprintln!("v8 bridge={bridged}");
+    assert_eq!(client.rpc(hello).await["protocol"], 8);
+    let created = client
+        .rpc(json!({"id":2,"op":"create_session","cwd":cwd}))
+        .await;
+    let sid = created["session"]["id"].as_str().unwrap();
+    let sessions = client.rpc(json!({"id":3,"op":"list_sessions"})).await;
+    assert!(sessions["sessions"][0]["id"] == sid);
+
+    // One real message can exceed the nominal page budget. No wire padding.
+    let size = if cfg!(debug_assertions) {
+        128 << 10
+    } else {
+        20 << 20
+    };
+    const LINE: &str = "记录 abc ";
+    let text = LINE.repeat(size / LINE.len() + 1);
+    let image = ref_proto::ImageData::new("image/gif", STANDARD.encode(GIF));
+    let mut message = user_message(
+        ref_proto::MessageSource::Human,
+        text.clone(),
+        vec![image.clone()],
+    );
+    let live = running.hub.session(sid).unwrap();
+    live.lock().messages.push(message.clone());
+    ref_server::ops::persist(&running.hub, &live);
+    message.strip_image_data();
+    let expected = json!([message]);
+    let message_id = message.id;
+    let attach = json!({"id":4,"op":"attach","session_id":sid,"foreground":true});
+    let range = json!({"id":5,"op":"messages","session_id":sid,"start_seq":0,"end_seq":1});
+    for reopened in [false, true] {
+        if reopened {
+            client
+                .rpc(json!({"id":6,"op":"close","session_id":sid}))
+                .await;
+            assert!(running.hub.session(sid).is_none());
+            running.hub.store.flush().unwrap();
+            let history = client.rpc(json!({"id":7,"op":"list_history"})).await;
+            assert!(history["sessions"][0]["id"] == sid);
+        }
+        let attached = client.rpc(attach.clone()).await;
+        let snapshot = &attached["snapshot"];
+        assert!(snapshot["info"]["id"] == sid);
+        assert_eq!(snapshot["total_messages"], 1);
+        assert_eq!(snapshot["start_seq"], 0);
+        assert!(snapshot["messages"] == expected);
+        assert!(snapshot["queued"] == json!([]));
+        let page = client.rpc(range.clone()).await;
+        assert_eq!(page["start_seq"], 0);
+        assert_eq!(page["end_seq"], 1);
+        assert!(page["messages"] == expected);
+    }
+    let reopened = running.hub.session(sid).unwrap();
+    assert!(!std::sync::Arc::ptr_eq(&live, &reopened));
+    drop(live);
+    let busy = Busy::start(&reopened);
+    let first_prompt = json!({"id":12,"op":"prompt","session_id":sid,"text":"first"});
+    let ([head], events) = client.exchange([first_prompt]).await;
+    let first_item = reopened.lock().queue.front().unwrap().clone();
+    assert!(head["message_id"] == first_item.id);
+    check_queue(events, sid, &json!([first_item]));
+    let get = json!({
+        "id":8,"op":"get_image","session_id":sid,"image_id":ref_proto::image_id(&message_id, 1, 0)
+    });
+    let prompt = json!({"id":9,"op":"prompt","session_id":sid,"text":text,"images":[image]});
+    // Send the large prompt before asking for a large range in the other direction.
+    let ([got, queued, page], events) = client.exchange([get, prompt, range]).await;
+    assert!(page["messages"] == expected);
+    drop(page);
+    drop(expected);
+    if let Some(web) = &web {
+        let link: Link = serde_json::from_value(got["image"].clone()).unwrap();
+        let cookie = link.bind(web).await;
+        first(link.get(web, &cookie), GIF).await;
+    } else {
+        assert!(got["image"] == json!(image));
+    }
+    assert_eq!(queued["queued"], true);
+    let mid = queued["message_id"].as_str().unwrap();
+    let mut waiting = reopened.lock().queue.back().unwrap().clone();
+    assert!(waiting.id == mid);
+    let images = waiting.prompt_images();
+    assert_eq!(images.len(), 1);
+    assert!(!images[0].image.is_stub());
+    waiting.strip_image_data();
+    let full = json!([first_item, waiting]);
+    check_queue(events, sid, &full);
+    assert!(client.rpc(attach).await["snapshot"]["queued"] == full);
+    drop(full);
+    drop(waiting);
+
+    let remove = json!({"id":10,"op":"remove_queued","session_id":sid,"message_id":mid});
+    let ([removed], events) = client.exchange([remove]).await;
+    check_queue(events, sid, &json!([first_item]));
+    assert_eq!(removed["removed"], true);
+    assert!(removed["text"] == text && removed["images"] == json!(images));
+    let remove = json!({"id":13,"op":"remove_queued","session_id":sid,"message_id":first_item.id});
+    let ([removed], events) = client.exchange([remove]).await;
+    check_queue(events, sid, &json!([]));
+    assert_eq!(removed["removed"], true);
+    assert!(removed["text"] == "first" && removed["images"] == json!([]));
+    drop(busy);
+    let undo = json!({"id":11,"op":"undo","session_id":sid,"message_id":message_id});
+    let input = client.rpc(undo).await;
+    assert!(input["text"] == text && input["images"] == json!([image]));
+    assert!(reopened.lock().messages.is_empty());
+    drop(client);
+    running.hub.shutdown.cancel();
+    tokio::time::timeout(STEP_TIMEOUT, running.task)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn v8_history_queue_and_restored_input() {
+    let _serial = LARGE_CASE.lock().await;
+    history_round(false).await;
+    history_round(true).await;
+}
+
+#[tokio::test]
+async fn real_cross_tab_queue_withdrawal() {
     const TOKEN: &str = "queue-test-only";
     let env = Env::new("images-real-withdrawal");
     let (running, _) = real_backend(&env, TOKEN).await;
@@ -763,18 +1513,7 @@ async fn real_cross_tab_queue_withdrawal() {
     let created = real_rpc(&mut a, json!({"id":2,"op":"create_session","cwd":cwd})).await;
     let sid = created["session"]["id"].as_str().unwrap();
     let session = running.hub.session(sid).unwrap();
-    let busy = {
-        let mut state = session.lock();
-        assert!(state.run.is_none());
-        let guard = Busy(session.clone(), state.title_started);
-        state.title_started = true;
-        state.run = Some(RunHandle {
-            cancel: tokio_util::sync::CancellationToken::new(),
-            retry_now: std::sync::Arc::new(tokio::sync::Notify::new()),
-            id: 1,
-        });
-        guard
-    };
+    let busy = Busy::start(&session);
     let attach = json!({"id":3,"op":"attach","session_id":sid,"foreground":true});
     let attached = real_rpc(&mut a, attach).await;
     assert_eq!(attached["snapshot"]["queued"], json!([]));
