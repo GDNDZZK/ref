@@ -1172,6 +1172,9 @@ private slots:
 	void floatingWindowCloseBypassesBusyGuardWhenUpdateApplying();
 	void splitUnfocusedPaneAllowsInteractiveControlsWithoutFocusing();
 	void splitQuestionCardKeyboardSubmissionAndFocusWork();
+	void splitLongQuestionScrollsInsideCard();
+	void splitComposerFitsRemainingHeight();
+	void splitLocalScrollDoesNotMoveGrid();
 	void floatingInactiveOrDismissedAllowsPaneInteractionWithoutSummoningComposer();
 	void floatingPanelSessionsAndDialogsWorkWithoutWarnings();
 	void observerModeHidesWriteControlsAndRendersWithoutWarnings();
@@ -1188,6 +1191,9 @@ private slots:
 	void goalFileDialogWorksInReadOnlyMode();
 	void restoreCardListsTheOfferUnderRunningAndEndsWhenIgnored();
 	void cleanupTestCase();
+
+private:
+	struct SplitScroll;
 };
 
 void TestMainWindow::initTestCase()
@@ -4622,7 +4628,7 @@ void TestMainWindow::splitUnfocusClampsScrollAndTileHeaderHasNoBindingLoop()
 	QObject* composerAnchors = composerLoaderB->property("anchors").value<QObject*>();
 	QVERIFY(composerAnchors);
 	QCOMPARE(composerAnchors->property("bottomMargin").toReal(), 0.0);
-	QTRY_VERIFY(std::abs((statusLineB->y() + statusLineB->height()) - paneB->height()) <= 0.5);
+	QTRY_VERIFY(std::abs(statusLineB->mapToItem(paneB, QPointF(0, statusLineB->height())).y() - paneB->height()) <= 0.5);
 	QTRY_VERIFY(chatB->property("contentY").toReal() <= chatB->property("maxContentY").toReal() + 1.0);
 	QTRY_VERIFY(chatB->property("contentY").toReal() >= chatB->property("minContentY").toReal() - 0.5);
 
@@ -10387,6 +10393,427 @@ void TestMainWindow::splitQuestionCardKeyboardSubmissionAndFocusWork()
 	f.stub.pushQuestionResolved(u"ses_b"_s, u"call_split_simple"_s);
 	QTRY_VERIFY(!sessionB->question()->isActive());
 	QVERIFY2(warningSpy.isEmpty(), "Split question card keyboard interaction test emitted QML warnings");
+}
+
+struct TestMainWindow::SplitScroll
+{
+	MainFixture f;
+	QQmlEngine engine;
+	QSignalSpy warnings{&engine, &QQmlEngine::warnings};
+	std::unique_ptr<QObject> created;
+	QQuickWindow* window = nullptr;
+	QQuickItem* grid = nullptr;
+	QQuickItem* outer = nullptr;
+	QQuickItem* tile = nullptr;
+	QQuickItem* pane = nullptr;
+	QQuickItem* dock = nullptr;
+	QQuickItem* card = nullptr;
+	QQuickItem* choices = nullptr;
+	QQuickItem* status = nullptr;
+	QQuickItem* composer = nullptr;
+	QQuickItem* input = nullptr;
+	QQuickItem* editor = nullptr;
+	ChatSession* session = nullptr;
+	QString id;
+
+	void open(bool severalRows)
+	{
+		if(severalRows)
+		{
+			f.stub.add(u"ses_c"_s, 3);
+			f.stub.add(u"ses_d"_s, 4);
+			f.stub.setMessages(u"ses_c"_s, manyMessagesJson());
+			f.stub.setMessages(u"ses_d"_s, manyMessagesJson());
+			f.stub.broadcastSessions();
+			QTRY_COMPARE(f.workspace->sessions()->count(), 4);
+		}
+		engine.addImageProvider(u"icons"_s, new refgui::icons::IconProvider);
+		engine.addImageProvider(u"chatimage"_s, new ChatImageProvider([ws = QPointer<Workspace>(f.workspace.get())](const QString& key) {
+			return ws ? ws->session(key) : nullptr;
+		}));
+		QQmlComponent component(&engine, QUrl(u"qrc:/qt/qml/RefGui/Main.qml"_s));
+		QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+		created.reset(component.create());
+		window = qobject_cast<QQuickWindow*>(created.get());
+		QVERIFY2(window, qPrintable(component.errorString()));
+		window->resize(severalRows ? QSize(900, 460) : QSize(1800, 540));
+		QVERIFY(QTest::qWaitForWindowExposed(window));
+		window->requestActivate();
+		QTRY_VERIFY(window->isActive());
+		f.workspace->toggleSplit();
+		grid = findByTypePrefix(window->contentItem(), "TileGrid");
+		outer = findByTypePrefix(grid, "QQuickFlickable");
+		QVERIFY(grid && outer);
+		QTRY_COMPARE(grid->property("count").toInt(), severalRows ? 3 : 1);
+		QTRY_VERIFY(tilesOnTheGrid(grid, grid));
+		QList<QQuickItem*> tiles;
+		collectTiles(grid, tiles);
+		for(auto* candidate : tiles)
+		{
+			if(candidate->property("place").toInt() == (severalRows ? 1 : 0))
+				tile = candidate;
+		}
+		QVERIFY(tile);
+		QTRY_VERIFY(tile->property("arrived").toBool());
+		id = tile->property("sessionId").toString();
+		session = f.workspace->session(id);
+		QVERIFY(session);
+		f.workspace->focusTile(id);
+		QTRY_COMPARE(f.workspace->focusedTileId(), id);
+		pane = findByTypePrefix(tile, "SessionPane");
+		dock = findItem(pane, [](QQuickItem* item) { return item->objectName() == u"sessionDock"_s; });
+		card = findByTypePrefix(dock, "QuestionCard");
+		choices = findItem(card, [](QQuickItem* item) { return item->objectName() == u"questionViewport"_s; });
+		status = findByTypePrefix(dock, "StatusLine");
+		composer = findByTypePrefix(dock, "Composer");
+		input = findItem(composer, [](QQuickItem* item) { return item->objectName() == u"composerViewport"_s; });
+		auto* overlay = findItem(input, [](QQuickItem* item) { return item->objectName() == u"composerTokenOverlay"_s; });
+		QVERIFY(pane && dock && choices && status && input && overlay);
+		editor = overlay->parentItem();
+		QTRY_VERIFY(editor->hasActiveFocus());
+		QTRY_COMPARE(composer->height(), composer->property("fixedBox").toReal() + input->height());
+		if(severalRows)
+		{
+			QTRY_COMPARE(tile->height(), 300.0);
+			outer->setProperty("contentY", tile->y() - (outer->height() - tile->height()) / 2);
+			QTRY_VERIFY(inside(tile, outer));
+		}
+	}
+
+	static QRectF rect(QQuickItem* item, QQuickItem* parent) { return item->mapRectToItem(parent, item->boundingRect()); }
+	static bool inside(QQuickItem* item, QQuickItem* parent)
+	{
+		return item->isVisible() && item->height() > 0 && parent->boundingRect().adjusted(-0.5, -0.5, 0.5, 0.5).contains(rect(item, parent));
+	}
+	static QPoint center(QQuickItem* item) { return item->mapToScene(item->boundingRect().center()).toPoint(); }
+	static qreal offset(QQuickItem* item) { return item->property("contentY").toReal(); }
+	void click(QQuickItem* item) { QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, center(item)); }
+	void wheel(QPoint point, int delta, Qt::ScrollPhase phase = Qt::NoScrollPhase)
+	{
+		const bool mouse = phase == Qt::NoScrollPhase;
+		QWheelEvent event(point, window->mapToGlobal(point), mouse ? QPoint() : QPoint(0, delta), mouse ? QPoint(0, delta) : QPoint(),
+		                  Qt::NoButton, Qt::NoModifier, phase, false);
+		QCoreApplication::sendEvent(window, &event);
+	}
+	void pixels(QQuickItem* item, int delta)
+	{
+		const QPoint point = center(item);
+		wheel(point, 0, Qt::ScrollBegin);
+		wheel(point, delta, Qt::ScrollUpdate);
+		wheel(point, delta / 2, Qt::ScrollMomentum);
+		wheel(point, 0, Qt::ScrollEnd);
+	}
+
+	static QString body() { return u"First line\n"_s + u"中英文\n\nLong line "_s.repeated(16) + QString(300, u'x') + u"\nEnd marker"_s; }
+	void ask(const QString& call, QJsonArray options = {}, bool multiple = false)
+	{
+		const QJsonObject question{{u"header"_s, u"图片编辑工具"_s}, {u"question"_s, body()}, {u"options"_s, options},
+		                           {u"multiple"_s, multiple}, {u"custom"_s, true}};
+		f.stub.pushQuestion(id, {{u"session_id"_s, id}, {u"message_id"_s, u"msg_q"_s}, {u"call_id"_s, call},
+		                         {u"questions"_s, QJsonArray{question}}, {u"time"_s, 1}});
+		QTRY_COMPARE(session->question()->callId(), call);
+		QTRY_VERIFY(session->answerKeysActive());
+		QTRY_VERIFY(choices->property("interactive").toBool());
+	}
+	void queue(int count)
+	{
+		QJsonArray messages;
+		for(int i = 0; i < count; ++i)
+		{
+			const QJsonObject text{{u"type"_s, u"text"_s}, {u"text"_s, u"Queued %1"_s.arg(i)}, {u"time"_s, 100}};
+			messages.append(QJsonObject{{u"id"_s, u"q_%1"_s.arg(i)}, {u"role"_s, u"user"_s}, {u"time"_s, 100},
+			                            {u"source"_s, QJsonObject{{u"kind"_s, u"human"_s}}}, {u"parts"_s, QJsonArray{text}}});
+		}
+		f.fake.send({{u"kind"_s, u"event"_s}, {u"session_id"_s, id},
+		             {u"event"_s, QJsonObject{{u"type"_s, u"queue"_s}, {u"messages"_s, messages}}}});
+		QTRY_COMPARE(session->composer()->queueCount(), count);
+		auto* strip = findByTypePrefix(composer, "QueueStrip");
+		QVERIFY(strip);
+		QTRY_COMPARE(strip->height(), strip->property("targetHeight").toReal());
+	}
+};
+
+void TestMainWindow::splitLongQuestionScrollsInsideCard()
+{
+	SplitScroll s;
+	s.open(false);
+	QVERIFY(!QTest::currentTestFailed());
+	s.window->resize(s.window->width() + 1548 - qRound(s.tile->width()), s.window->height() + 465 - qRound(s.tile->height()));
+	QTRY_COMPARE(qRound(s.tile->width()), 1548);
+	QTRY_COMPARE(qRound(s.tile->height()), 465);
+	const QJsonArray options{QJsonObject{{u"label"_s, u"One"_s}, {u"description"_s, u"Help\n"_s.repeated(40)}, {u"default"_s, false}},
+	                         QJsonObject{{u"label"_s, u"Two"_s}, {u"description"_s, u"Short"_s}, {u"default"_s, true}}};
+	s.ask(u"multi"_s, options, true);
+	auto* prompt = s.session->question();
+	QCOMPARE(prompt->highlightedRow(), 1);
+	QCOMPARE(s.offset(s.choices), 0.0);
+	QVERIFY(s.choices->clip());
+	auto* text = findItem(s.choices, [](QQuickItem* item) { return item->property("text").toString() == SplitScroll::body(); });
+	auto* dismiss = findByTypePrefix(s.card, "DialogButton");
+	QVERIFY(text && dismiss);
+	QVERIFY(s.rect(text, s.choices).top() >= 0 && s.rect(text, s.choices).top() < s.choices->height());
+	QVERIFY(s.rect(s.choices, s.pane).bottom() < s.rect(dismiss, s.pane).top());
+	QVERIFY(s.rect(dismiss, s.pane).bottom() < s.rect(s.status, s.pane).top());
+	QVERIFY(s.rect(s.status, s.pane).bottom() <= s.rect(s.input, s.pane).top());
+	s.pixels(s.choices, -10000);
+	QTRY_VERIFY(s.choices->property("atYEnd").toBool());
+	auto* last = findItem(s.choices, [](QQuickItem* item) { return item->property("custom").toBool(); });
+	QVERIFY(last && s.inside(last, s.choices));
+	QTest::keyClick(s.window, Qt::Key_K);
+	QTRY_COMPARE(prompt->highlightedRow(), 0);
+	QTRY_VERIFY(std::abs(s.rect(text, s.choices).bottom()) < s.choices->height());
+	QTest::keyClick(s.window, Qt::Key_Return);
+	QTRY_COMPARE(prompt->answers().first().size(), 2);
+	QTest::keyClick(s.window, Qt::Key_Right);
+	QTRY_VERIFY(prompt->isConfirming());
+	QTRY_COMPARE(s.offset(s.choices), 0.0);
+	QTRY_VERIFY(findItem(s.choices, [](QQuickItem* item) { return item->property("text").toString() == u"One, Two"_s; }));
+	auto* submit = findItem(s.card, [](QQuickItem* item) { return item->property("filled").toBool(); });
+	QVERIFY(submit && s.inside(submit, s.card));
+	s.click(submit);
+	QTRY_COMPARE(s.f.stub.questionReplies().size(), 1);
+	s.click(submit);
+	QCOMPARE(s.f.stub.questionReplies().size(), 1);
+	s.f.stub.pushQuestionResolved(s.id, u"multi"_s);
+	QTRY_VERIFY(!prompt->isActive());
+
+	s.window->resize(800, 540);
+	QTRY_VERIFY(s.card->width() < 600);
+	s.ask(u"custom"_s);
+	QCOMPARE(s.offset(s.choices), 0.0);
+	QTest::keyClick(s.window, Qt::Key_Down); // the only row was already highlighted
+	QTRY_VERIFY(s.choices->property("atYEnd").toBool());
+	text = findItem(s.choices, [](QQuickItem* item) { return item->property("text").toString() == SplitScroll::body(); });
+	QVERIFY(text && s.rect(text, s.choices).bottom() > 0 && s.rect(text, s.choices).bottom() <= s.choices->height());
+	s.pixels(s.choices, 10000);
+	QTRY_COMPARE(s.offset(s.choices), 0.0);
+	QTest::keyClick(s.window, Qt::Key_Return);
+	QTRY_VERIFY(prompt->isEditing());
+	QTRY_VERIFY(s.window->activeFocusItem() && s.inside(s.window->activeFocusItem(), s.choices));
+	typeAsciiText(s.window, u"answer"_s);
+	QTest::keyClick(s.window, Qt::Key_Escape);
+	QTRY_VERIFY(!prompt->isEditing());
+	QTRY_VERIFY(s.window->activeFocusItem() && s.window->activeFocusItem()->objectName() == u"permissionKeys"_s);
+	s.window->resize(1200, 850);
+	QTRY_VERIFY(s.tile->height() > 700);
+	s.card->setProperty("readOnly", true);
+	QVERIFY(!dismiss->isVisible());
+	s.pixels(s.choices, -10000);
+	QTRY_VERIFY(s.choices->property("atYEnd").toBool());
+	last = findByTypePrefix(s.choices, "QuestionRow");
+	QVERIFY(last && s.inside(last, s.choices));
+	s.click(last);
+	QVERIFY(!prompt->isEditing());
+	s.card->setProperty("readOnly", false);
+	s.click(dismiss);
+	QTRY_COMPARE(s.f.stub.questionReplies().size(), 2);
+	QVERIFY(s.warnings.isEmpty());
+}
+
+void TestMainWindow::splitComposerFitsRemainingHeight()
+{
+	SplitScroll s;
+	s.open(true);
+	QVERIFY(!QTest::currentTestFailed());
+	auto* model = s.session->composer();
+	auto* view = s.input->property("contentItem").value<QQuickItem*>();
+	auto* box = s.input->parentItem();
+	auto* send = findByTypePrefix(s.composer, "SendButton");
+	auto* tags = findByTypePrefix(s.composer, "ComposerTags");
+	QVERIFY(view && box && send && tags);
+	const qreal shortHeight = view->height();
+	const auto cursorVisible = [&] {
+		const auto cursor = s.editor->mapRectToItem(view, s.editor->property("cursorRectangle").toRectF());
+		return cursor.top() >= -1 && cursor.bottom() <= view->height() + 1;
+	};
+	const QString draft = s.body().repeated(3);
+	model->restoreDraft(draft, {});
+	QTRY_COMPARE(s.editor->property("text").toString(), draft);
+	QTRY_VERIFY(view->height() > shortHeight && view->height() < 220);
+	QTRY_VERIFY(view->property("contentHeight").toReal() > 220);
+	QTRY_COMPARE(box->height(), box->property("fullHeight").toReal());
+	QVERIFY(s.inside(s.status, s.pane) && s.inside(send, s.pane));
+	s.editor->setProperty("cursorPosition", 0);
+	QTRY_VERIFY(cursorVisible());
+	s.editor->setProperty("cursorPosition", draft.size());
+	QTRY_VERIFY(cursorVisible() && s.offset(view) > 0);
+
+	s.window->resize(900, 2240);
+	QTRY_COMPARE(view->height(), 220.0);
+	s.f.workspace->settings()->setUiScale(1.25);
+	s.window->resize(900, 580);
+	QTRY_COMPARE(s.tile->height(), 300.0);
+	QTRY_VERIFY(view->height() < 220 && cursorVisible());
+	s.f.workspace->settings()->setUiScale(1.0);
+	s.window->resize(900, 460);
+	QTRY_VERIFY(tilesOnTheGrid(s.grid, s.grid));
+	s.outer->setProperty("contentY", s.tile->y() - (s.outer->height() - s.tile->height()) / 2);
+	s.f.workspace->focusTile({});
+	QTRY_COMPARE(box->height(), 0.0);
+	s.f.workspace->focusTile(s.id);
+	QTRY_COMPARE(box->height(), box->property("fullHeight").toReal());
+	QCOMPARE(model->text(), draft);
+	QTRY_VERIFY(s.editor->hasActiveFocus());
+	s.ask(u"fit"_s);
+	QTRY_COMPARE(box->height(), box->property("fullHeight").toReal());
+	QVERIFY(view->height() >= s.composer->property("lineHeight").toReal());
+	QVERIFY(s.choices->height() > 0 && s.inside(s.card, s.pane));
+
+	const QString path = s.f.dir.filePath(u"sample.png"_s);
+	QImage image(16, 16, QImage::Format_RGBA8888);
+	image.fill(Qt::red);
+	QVERIFY(image.save(path, "PNG"));
+	QCOMPARE(model->attachUrls({QUrl::fromLocalFile(path)}), 1);
+	s.queue(6);
+	QTRY_COMPARE(box->height(), box->property("fullHeight").toReal());
+	QTRY_VERIFY(s.dock->property("scrollable").toBool());
+	QCOMPARE(view->height(), s.composer->property("lineHeight").toReal());
+	auto* strip = findByTypePrefix(s.composer, "AttachmentStrip");
+	auto* queue = findByTypePrefix(s.composer, "QueueStrip");
+	QVERIFY(strip && queue);
+	QVERIFY(s.inside(s.card, s.pane) && s.inside(s.status, s.pane));
+	QVERIFY(s.rect(queue, s.dock).bottom() <= s.rect(strip, s.dock).top());
+	QVERIFY(s.rect(strip, s.dock).bottom() <= s.rect(s.input, s.dock).top());
+	QVERIFY(s.rect(s.input, s.dock).bottom() <= s.rect(tags, s.dock).top());
+	auto* remove = findItem(queue, [&](QQuickItem* item) {
+		return item->property("text").toString() == u"Remove"_s && s.inside(item, queue) && s.inside(item, s.pane);
+	});
+	QVERIFY(remove);
+	s.click(remove);
+	const auto requested = [&](const QString& op) {
+		return std::ranges::any_of(s.f.fake.requests(), [&](const QJsonObject& req) {
+			return req.value(u"op"_s).toString() == op && req.value(u"session_id"_s).toString() == s.id;
+		});
+	};
+	QTRY_VERIFY(requested(u"remove_queued"_s));
+	s.pixels(s.status, -500);
+	QTRY_VERIFY(s.dock->property("atYEnd").toBool());
+	QVERIFY(s.inside(strip, s.pane) && s.inside(s.input, s.pane));
+	QVERIFY(s.inside(tags, s.pane) && s.inside(send, s.pane));
+	QVERIFY(model->text().contains(draft));
+	s.click(send);
+	QTRY_VERIFY(requested(u"prompt"_s));
+	QTRY_VERIFY(model->text().isEmpty());
+	s.f.stub.pushQuestionResolved(s.id, u"fit"_s);
+	s.queue(0);
+	QTRY_VERIFY(!s.dock->property("scrollable").toBool() && s.offset(s.dock) == 0);
+	QTRY_VERIFY(s.editor->hasActiveFocus());
+	typeAsciiText(s.window, u"hello"_s);
+	QCOMPARE(model->text(), u"hello"_s);
+	QTest::keyClick(s.window, Qt::Key_Backspace);
+	QCOMPARE(model->text(), u"hell"_s);
+	QTRY_COMPARE(view->height(), shortHeight);
+	QVERIFY(s.warnings.isEmpty());
+}
+
+void TestMainWindow::splitLocalScrollDoesNotMoveGrid()
+{
+	SplitScroll s;
+	s.open(true);
+	QVERIFY(!QTest::currentTestFailed());
+	const qreal gridY = s.offset(s.outer);
+	QVERIFY(gridY > 0 && gridY + s.outer->height() < s.outer->property("contentHeight").toReal());
+	auto* chat = findByTypePrefix(s.pane, "ChatView");
+	auto* other = findItem(s.grid, [&](QQuickItem* item) {
+		return QByteArray(item->metaObject()->className()).startsWith("Tile_QMLTYPE") && item != s.tile;
+	});
+	auto* otherChat = findByTypePrefix(other, "ChatView");
+	QVERIFY(chat && otherChat);
+	QTRY_VERIFY(otherChat->property("following").toBool() && chat->property("following").toBool());
+	const qreal otherY = s.offset(otherChat);
+	const auto checkGrid = [&] {
+		QCOMPARE(s.offset(s.outer), gridY);
+		QCOMPARE(s.offset(otherChat), otherY);
+		QVERIFY(chat->property("following").toBool());
+		QCOMPARE(s.f.workspace->focusedTileId(), s.id);
+	};
+	const auto checkWheel = [&](QQuickItem* view) {
+		auto* scroller = findByTypePrefix(view, "SmoothScroller");
+		QVERIFY(scroller);
+		s.pixels(view, 10000);
+		QTRY_VERIFY(view->property("atYBeginning").toBool());
+		const qreal top = s.offset(view);
+		s.wheel(s.center(view), 120);
+		s.wheel(s.center(view), -120);
+		QTRY_VERIFY(s.offset(view) > top && !scroller->property("wheeling").toBool());
+		s.pixels(view, -10000);
+		QTRY_VERIFY(view->property("atYEnd").toBool());
+		const qreal end = s.offset(view);
+		s.wheel(s.center(view), -120);
+		s.wheel(s.center(view), 120);
+		QTRY_VERIFY(s.offset(view) < end && !scroller->property("wheeling").toBool());
+		s.pixels(view, 10000);
+		QTRY_VERIFY(view->property("atYBeginning").toBool());
+		checkGrid();
+	};
+
+	s.session->composer()->restoreDraft(s.body(), {});
+	auto* view = s.input->property("contentItem").value<QQuickItem*>();
+	QVERIFY(view);
+	QTRY_VERIFY(s.inside(view, s.pane) && view->property("contentHeight").toReal() > view->height());
+	checkWheel(view);
+	const QPoint start = view->mapToScene(QPointF(8, 12)).toPoint();
+	QTest::mousePress(s.window, Qt::LeftButton, Qt::NoModifier, start);
+	QTest::mouseMove(s.window, start + QPoint(60, 0));
+	QTest::mouseRelease(s.window, Qt::LeftButton, Qt::NoModifier, start + QPoint(60, 0));
+	QVERIFY(!s.editor->property("selectedText").toString().isEmpty());
+	checkGrid();
+
+	s.queue(9);
+	auto* queue = findByTypePrefix(findByTypePrefix(s.composer, "QueueStrip"), "QQuickListView");
+	QVERIFY(queue);
+	QTRY_VERIFY(s.inside(queue, s.pane) && !s.dock->property("scrollable").toBool());
+	checkWheel(queue);
+	s.queue(0);
+	s.session->composer()->clearDraft();
+	s.ask(u"routing"_s);
+	QTRY_VERIFY(!s.dock->property("scrollable").toBool() && s.choices->height() > 50);
+	checkWheel(s.choices);
+	const std::unique_ptr<QPointingDevice> screen(QTest::createTouchDevice());
+	const QPoint point = s.center(s.choices);
+	QTest::touchEvent(s.window, screen.get()).press(0, point, s.window);
+	int distance = 0;
+	QTRY_VERIFY([&] {
+		distance += 25;
+		QTest::touchEvent(s.window, screen.get()).move(0, point - QPoint(0, distance), s.window);
+		return s.offset(s.choices) > 0;
+	}());
+	QTest::touchEvent(s.window, screen.get()).release(0, point - QPoint(0, distance), s.window);
+	QTRY_VERIFY(!s.choices->property("moving").toBool());
+	checkGrid();
+	s.pixels(s.choices, 10000);
+	auto* bar = findByTypePrefix(s.choices, "ThemedScrollBar");
+	QVERIFY(bar);
+	auto* handle = bar->property("contentItem").value<QQuickItem*>();
+	QVERIFY(handle);
+	const QPoint grab = s.center(handle);
+	QTest::mousePress(s.window, Qt::LeftButton, Qt::NoModifier, grab);
+	QTest::mouseMove(s.window, grab + QPoint(0, 24));
+	QTest::mouseRelease(s.window, Qt::LeftButton, Qt::NoModifier, grab + QPoint(0, 24));
+	QTRY_VERIFY(s.offset(s.choices) > 0);
+	QVERIFY(!s.session->question()->isEditing());
+	QVERIFY(s.window->activeFocusItem());
+	QCOMPARE(s.window->activeFocusItem()->objectName(), u"permissionKeys"_s);
+	checkGrid();
+
+	s.pixels(s.choices, -10000);
+	s.queue(8);
+	QTRY_VERIFY(s.dock->property("scrollable").toBool());
+	QTRY_COMPARE(s.card->height(), s.card->property("minimumHeight").toReal());
+	s.pixels(s.choices, -10000);
+	QTRY_VERIFY(s.choices->property("atYEnd").toBool());
+	QTRY_VERIFY(s.offset(s.dock) > 0);
+	s.pixels(s.input, -1000);
+	checkGrid();
+	s.f.stub.pushQuestionResolved(s.id, u"routing"_s);
+	s.queue(0);
+	QTRY_VERIFY(!s.dock->property("scrollable").toBool() && s.inside(s.input, s.pane));
+	s.pixels(s.input, -40);
+	QTRY_VERIFY(s.offset(s.outer) > gridY);
+	const QPoint padding = s.outer->mapToScene(QPointF(6, s.outer->height() / 2)).toPoint();
+	s.wheel(padding, 120);
+	QTRY_VERIFY(s.offset(s.outer) < gridY);
+	QVERIFY(s.warnings.isEmpty());
 }
 
 void TestMainWindow::floatingInactiveOrDismissedAllowsPaneInteractionWithoutSummoningComposer()

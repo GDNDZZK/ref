@@ -12,6 +12,8 @@ Item {
 	id: composer
 
 	required property ChatSession session
+	required property real heightBudget
+	property bool dockScrollable: false
 	readonly property ComposerModel model: session.composer
 	// Whether the input box is there (a split-view tile shows it only while focused). Hidden, it
 	// keeps everything it holds; the queue strip above it stays.
@@ -34,6 +36,7 @@ Item {
 	signal keyOffered(var event)
 	// An attached image thumbnail was clicked for full-size preview.
 	signal attachmentClicked(var image, var list)
+	signal inputActivity(Item viewport)
 
 	function focusInput() {
 		input.forceActiveFocus()
@@ -135,9 +138,23 @@ Item {
 		input.preSnapCursor = -1
 		input.syncing = false
 	}
-	readonly property real queueBlock: queueStrip.height > 0
-		? queueStrip.height + queueGap * Math.min(1, queueStrip.height / queueStrip.queueRowHeight) * Math.min(1, box.height / Math.max(1, queueGap))
-		: 0
+	FontMetrics { id: inputMetrics; font: input.font }
+	readonly property real lineHeight: Math.ceil(inputMetrics.height + input.topPadding + input.bottomPadding)
+	readonly property real fixedBox: 2 * padding + box.attachmentBlock + textGap + tagRowHeight
+	// Budget for the expanded gap, independent of the box's animated height.
+	readonly property real expandedGap: queueGap * Math.min(1, queueStrip.height / queueStrip.queueRowHeight)
+	readonly property real queueCost: queueStrip.height + expandedGap
+	readonly property real queueBlock: queueStrip.height + expandedGap * Math.min(1, box.height / Math.max(1, queueGap))
+	readonly property real inputHeight: {
+		const room = Math.floor(heightBudget - queueCost - fixedBox)
+		return Math.min(Math.ceil(input.implicitHeight), Math.max(lineHeight, Math.min(maxInputHeight, room)))
+	}
+
+	function revealInput(): void {
+		if (!boxShown || !input.activeFocus)
+			return
+		inputActivity(inputScroll)
+	}
 
 	implicitHeight: queueBlock + box.height
 	height: implicitHeight
@@ -159,6 +176,7 @@ Item {
 		z: 1
 		anchors { left: parent.left; right: parent.right; top: parent.top }
 		model: composer.model.queue
+		dockScrollable: composer.dockScrollable
 		knownSessions: Workspace.knownSessions
 		onWithdrawRequested: row => composer.model.withdraw(row)
 	}
@@ -167,8 +185,7 @@ Item {
 
 		readonly property real attachmentBlock: strip.count > 0 ? strip.implicitHeight + composer.thumbRowGap : 0
 		readonly property bool dropping: drop.containsDrag
-		readonly property real fullHeight: Math.ceil(composer.padding + attachmentBlock + Math.min(input.implicitHeight, composer.maxInputHeight)
-			+ composer.textGap + composer.tagRowHeight + composer.padding)
+		readonly property real fullHeight: Math.ceil(composer.fixedBox + composer.inputHeight)
 
 		anchors { left: parent.left; right: parent.right }
 		y: composer.queueBlock
@@ -207,6 +224,7 @@ Item {
 
 		Basic.ScrollView {
 			id: inputScroll
+			objectName: "composerViewport"
 			anchors {
 				left: parent.left
 				right: parent.right
@@ -215,7 +233,23 @@ Item {
 				leftMargin: composer.padding + composer.inputLeftInset
 				rightMargin: composer.padding
 			}
-			height: Math.ceil(Math.min(input.implicitHeight, composer.maxInputHeight))
+			height: composer.inputHeight
+			property real previousHeight: 0
+			onHeightChanged: {
+				if (height < previousHeight && input.activeFocus)
+					Qt.callLater(ensureCursorVisible)
+				previousHeight = height
+			}
+			function ensureCursorVisible(): void {
+				if (!composer.boxShown || !input.activeFocus)
+					return
+				const view = inputScroller.target
+				const cursor = input.cursorRectangle
+				const top = input.mapToItem(view.contentItem, cursor.x, cursor.y).y
+				const y = Math.min(top, Math.max(view.contentY, top + cursor.height - view.height))
+				view.contentY = Math.max(inputScroller.minContentY, Math.min(y, inputScroller.maxContentY))
+				composer.revealInput()
+			}
 
 			Basic.TextArea {
 				id: input
@@ -372,7 +406,10 @@ Item {
 					}
 					lastCursor = cursorPosition
 				}
+				onActiveFocusChanged: if (activeFocus) Qt.callLater(composer.revealInput)
 				onCursorPositionChanged: {
+					if (activeFocus)
+						Qt.callLater(composer.revealInput)
 					if (syncing || inputMethodComposing)
 						return
 					if (selectionStart === selectionEnd) {
@@ -555,8 +592,9 @@ Item {
 		}
 
 		SmoothScroller {
+			id: inputScroller
 			target: inputScroll.contentItem as Flickable
-			propagateAtBounds: true
+			propagateAtBounds: composer.dockScrollable || maxContentY <= minContentY + boundEpsilon
 		}
 		ComposerTags {
 			id: tags
@@ -566,8 +604,8 @@ Item {
 				leftMargin: composer.padding
 				right: sendButton.left
 				rightMargin: composer.padding
-				bottom: parent.bottom
-				bottomMargin: composer.padding
+				top: parent.top
+				topMargin: box.fullHeight - composer.padding - composer.tagRowHeight
 			}
 			height: composer.tagRowHeight
 			onAgentClicked: Commands.run(CommandId.agents, "", composer.session.sessionId)
@@ -578,7 +616,7 @@ Item {
 
 		SendButton {
 			id: sendButton
-			anchors { right: parent.right; bottom: parent.bottom; margins: composer.padding }
+			anchors { right: parent.right; rightMargin: composer.padding; verticalCenter: tags.verticalCenter }
 			busy: composer.session.busy && !composer.model.hasContent
 			canSend: composer.model.hasContent && composer.session.ready
 			activeColor: composer.model.shellMode ? Theme.shellBorder : Theme.accent

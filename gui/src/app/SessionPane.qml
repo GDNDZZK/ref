@@ -1,5 +1,6 @@
 // Adapted from an early version of LightBlueCube/qutie
 import QtQuick
+import QtQuick.Controls
 import RefGui
 
 // One session: its conversation, status, jump-to-latest button and input box. Takes the
@@ -148,6 +149,18 @@ Item {
 		return hasInteractiveItemHit(pane, scenePos, allowStatusLineBlank)
 	}
 
+	function offerAnswerKey(event: var): bool {
+		const handled = session.answerKey(event.key, event.text, event.modifiers, event.isAutoRepeat)
+		if (!handled || !session.question.active || session.question.busy)
+			return handled
+		const arrow = event.key === Qt.Key_Up || event.key === Qt.Key_Down
+		const letter = (event.key === Qt.Key_J || event.key === Qt.Key_K)
+			&& !event.isAutoRepeat && !(event.modifiers & Qt.ShiftModifier)
+		if (arrow || letter)
+			questionCard.revealCurrent()
+		return handled
+	}
+
 	// The keyboard goes to the answer keys while they may answer, and back to the input box after.
 	function updateKeyFocus() {
 		if (!session || session.question.editing) // the card's text field has it
@@ -220,7 +233,7 @@ Item {
 	Keys.onPressed: event => {
 		if (pane.readOnly || !pane.keysEnabled || !pane.session)
 			return
-		if (pane.session.answerKey(event.key, event.text, event.modifiers, event.isAutoRepeat)) {
+		if (pane.offerAnswerKey(event)) {
 			event.accepted = true
 			return
 		}
@@ -247,7 +260,7 @@ Item {
 
 	ChatView {
 		id: chat
-		anchors { left: parent.left; right: parent.right; top: parent.top; bottom: questionCard.top }
+		anchors { left: parent.left; right: parent.right; top: parent.top; bottom: dock.top }
 		// Detach across prependPage reset so Qt 6 ListView with a header does not keep a phantom row-0 delegate.
 		model: chat.prependingAnchor ? null : pane.session.blocks
 		compact: pane.compact
@@ -297,7 +310,7 @@ Item {
 		objectName: "permissionKeys"
 
 		Keys.onPressed: event => {
-			pane.session.answerKey(event.key, event.text, event.modifiers, event.isAutoRepeat)
+			pane.offerAnswerKey(event)
 			event.accepted = true
 		}
 
@@ -337,7 +350,7 @@ Item {
 
 		// Stacked above the send button, on its center line.
 		x: (pane.readOnly ? readOnlyQueueLoader.x + readOnlyQueueLoader.width - pane.sendButtonFallbackInset : composerLoader.x + composerLoader.sendButtonCenterX) - width / 2
-		anchors { bottom: questionCard.top; bottomMargin: 4 }
+		anchors { bottom: dock.top; bottomMargin: 4 }
 		opacity: shown ? 1 : 0
 		visible: opacity > 0
 		rimColor: alerting ? Theme.danger : Theme.accent
@@ -463,79 +476,134 @@ Item {
 		}
 	}
 
-	QuestionCard {
-		id: questionCard
-		anchors { horizontalCenter: parent.horizontalCenter; bottom: statusLine.top }
-		width: chat.columnWidth
-		prompt: pane.session.question
-		readOnly: pane.readOnly
-		maxHeight: Math.max(0, Math.min(pane.height * pane.questionMaxHeightRatio, pane.height - statusLine.height - (pane.readOnly ? readOnlyQueueLoader.height : composerLoader.height) - pane.margin))
-		onInteracted: {
-			if (!pane.keysEnabled) {
-				keyGuardState.skipNextArmKeys = true
-				try {
-					pane.questionInteracted()
-				} finally {
-					keyGuardState.skipNextArmKeys = false
-				}
-			}
-			pane.updateKeyFocus()
+	// Called after layout by the active editor or the current question page.
+	function revealInDock(item: Item): void {
+		if (!dock.scrollable || !item || !item.visible)
+			return
+		const top = item.mapToItem(dock.contentItem, 0, 0).y
+		const y = Math.min(top, Math.max(dock.contentY, top + item.height - dock.height))
+		if (y !== dock.contentY) {
+			dockScroller.stop()
+			dock.cancelFlick()
+			dock.contentY = Math.max(0, Math.min(y, dockScroller.maxContentY))
 		}
 	}
 
-	StatusLine {
-		id: statusLine
-		session: pane.session
-		readOnly: pane.readOnly
-		currentSeq: chat.bottomVisibleSeq
-		anchors { horizontalCenter: parent.horizontalCenter; bottom: pane.readOnly ? readOnlyQueueLoader.top : composerLoader.top }
-		width: chat.columnWidth
-		onTodoDismissed: pane.focusInput()
-		onPositionDismissed: pane.focusInput()
-		onJumpRequested: seq => {
-			if (seq >= pane.session.totalMessages) {
-				if (pane.session.hasNewer)
-					pane.session.jumpToLatest()
-				else
-					chat.glideToEnd()
-			} else {
-				pane.session.jumpToMessage(seq)
+	// Scroll the stack only when even one line and the question controls do not fit.
+	Flickable {
+		id: dock
+		objectName: "sessionDock"
+		readonly property real composerBudget: Math.max(0, pane.height - statusLine.height - pane.margin - questionCard.minimumHeight)
+		readonly property real loaderHeight: pane.readOnly ? readOnlyQueueLoader.height : composerLoader.height
+		readonly property real bottomGap: Math.min(pane.margin, loaderHeight)
+		readonly property bool scrollable: contentHeight > height
+
+		anchors { left: parent.left; right: parent.right; bottom: parent.bottom }
+		contentWidth: width
+		contentHeight: questionCard.height + statusLine.height + loaderHeight + bottomGap
+		height: Math.min(pane.height, contentHeight)
+		interactive: scrollable
+		acceptedButtons: Qt.NoButton
+		boundsBehavior: Flickable.StopAtBounds
+		// The pane clips overflow. Leave the completion popup free to extend above the dock.
+		ScrollBar.vertical: ThemedScrollBar { scrollActive: dockScroller.active }
+		SmoothScroller {
+			id: dockScroller
+			parent: dock
+			target: dock
+			enabled: dock.scrollable
+		}
+		function clampOffset(): void {
+			const bound = Math.max(0, contentHeight - height)
+			if (!scrollable || contentY < 0 || contentY > bound) {
+				cancelFlick()
+				contentY = Math.max(0, Math.min(contentY, bound))
 			}
 		}
-	}
-	Loader {
-		id: composerLoader
-		objectName: "composerLoader"
-		anchors { horizontalCenter: parent.horizontalCenter; bottom: parent.bottom; bottomMargin: Math.min(pane.margin, composerLoader.height) }
-		width: chat.columnWidth
-		active: !pane.readOnly
-		readonly property real sendButtonCenterX: item ? (item as Composer).sendButtonCenterX : width - pane.sendButtonFallbackInset
-		sourceComponent: Composer {
-			width: composerLoader.width
+		onHeightChanged: clampOffset()
+		onContentHeightChanged: clampOffset()
+
+		QuestionCard {
+			id: questionCard
+			anchors { horizontalCenter: parent.horizontalCenter; bottom: statusLine.top }
+			width: chat.columnWidth
+			prompt: pane.session.question
+			readOnly: pane.readOnly
+			dockScrollable: dock.scrollable
+			maxHeight: Math.max(minimumHeight, Math.min(pane.height * pane.questionMaxHeightRatio,
+				pane.height - statusLine.height - dock.loaderHeight - dock.bottomGap))
+			onRevealRequested: viewport => pane.revealInDock(viewport)
+			onInteracted: {
+				if (!pane.keysEnabled) {
+					keyGuardState.skipNextArmKeys = true
+					try {
+						pane.questionInteracted()
+					} finally {
+						keyGuardState.skipNextArmKeys = false
+					}
+				}
+				pane.updateKeyFocus()
+			}
+		}
+
+		StatusLine {
+			id: statusLine
 			session: pane.session
-			boxShown: pane.composerShown
-			onSubmitted: {
-				if (pane.session.hasNewer)
-					pane.session.jumpToLatest()
-				else
-					chat.following = true
+			readOnly: pane.readOnly
+			currentSeq: chat.bottomVisibleSeq
+			anchors { horizontalCenter: parent.horizontalCenter; bottom: pane.readOnly ? readOnlyQueueLoader.top : composerLoader.top }
+			width: chat.columnWidth
+			onTodoDismissed: pane.focusInput()
+			onPositionDismissed: pane.focusInput()
+			onJumpRequested: seq => {
+				if (seq >= pane.session.totalMessages) {
+					if (pane.session.hasNewer)
+						pane.session.jumpToLatest()
+					else
+						chat.glideToEnd()
+				} else {
+					pane.session.jumpToMessage(seq)
+				}
 			}
-			// With a request pending, its keys come before the input box, wherever the caret is.
-			onKeyOffered: event => event.accepted = pane.keysEnabled && pane.session.answerKey(event.key, event.text, event.modifiers, event.isAutoRepeat)
-			onAttachmentClicked: (image, list) => pane.openLightbox(image, list)
 		}
-	}
-	Loader {
-		id: readOnlyQueueLoader
-		objectName: "readOnlyQueueLoader"
-		anchors { horizontalCenter: parent.horizontalCenter; bottom: parent.bottom; bottomMargin: Math.min(pane.margin, readOnlyQueueLoader.height) }
-		width: chat.columnWidth
-		active: pane.readOnly
-		sourceComponent: QueueStrip {
-			width: readOnlyQueueLoader.width
-			model: pane.session.composer.queue
-			readOnly: true
-			knownSessions: Workspace.knownSessions
+		Loader {
+			id: composerLoader
+			objectName: "composerLoader"
+			anchors { horizontalCenter: parent.horizontalCenter; bottom: parent.bottom; bottomMargin: dock.bottomGap }
+			width: chat.columnWidth
+			active: !pane.readOnly
+			readonly property real sendButtonCenterX: item ? (item as Composer).sendButtonCenterX : width - pane.sendButtonFallbackInset
+			sourceComponent: Composer {
+				width: composerLoader.width
+				session: pane.session
+				boxShown: pane.composerShown
+				heightBudget: dock.composerBudget
+				dockScrollable: dock.scrollable
+				onInputActivity: viewport => pane.revealInDock(viewport)
+				onSubmitted: {
+					if (pane.session.hasNewer)
+						pane.session.jumpToLatest()
+					else
+						chat.following = true
+				}
+				// With a request pending, its keys come before the input box, wherever the caret is.
+				onKeyOffered: event => event.accepted = pane.keysEnabled && pane.offerAnswerKey(event)
+				onAttachmentClicked: (image, list) => pane.openLightbox(image, list)
+			}
+		}
+		Loader {
+			id: readOnlyQueueLoader
+			objectName: "readOnlyQueueLoader"
+			anchors { horizontalCenter: parent.horizontalCenter; bottom: parent.bottom; bottomMargin: dock.bottomGap }
+			width: chat.columnWidth
+			active: pane.readOnly
+			sourceComponent: QueueStrip {
+				width: readOnlyQueueLoader.width
+				model: pane.session.composer.queue
+				dockScrollable: dock.scrollable
+				readOnly: true
+				knownSessions: Workspace.knownSessions
+			}
 		}
 	}
 

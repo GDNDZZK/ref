@@ -15,6 +15,7 @@ Rectangle {
 
 	required property var model
 	property bool readOnly: false
+	property bool dockScrollable: false
 	property var knownSessions: ({})
 	readonly property real targetHeight: Math.min(list.count, queueMaxRows) * queueRowHeight
 	property bool ready: false
@@ -46,7 +47,7 @@ Rectangle {
 		SmoothScroller {
 			parent: list
 			target: list
-			propagateAtBounds: true
+			propagateAtBounds: strip.dockScrollable || maxContentY <= minContentY + boundEpsilon
 		}
 		delegate: QueueRow {
 			rowHeight: strip.queueRowHeight
