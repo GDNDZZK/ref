@@ -3005,6 +3005,203 @@ mod tests {
         }
     }
 
+    fn with_retry(d: &Document) -> Document {
+        let rest = d.raw.strip_prefix('{').unwrap();
+        doc(&format!(r#"{{"retry":{{"max_delay":2}},{rest}"#))
+    }
+
+    // Add a real second pin so a partial release is valid, not InvalidReset.
+    fn assert_m4_partial(c: &Basis<'_>, d: &Document, ids: &[&str], expected: PatchError) {
+        let (mut both, old) = basis(doc(&c.base.raw), c.saved, None)
+            .propose(&with_retry(d), &[]).unwrap();
+        assert_eq!(both.0.len(), 2);
+        assert_eq!(both.0[0], c.saved.0[0]);
+        assert_eq!(both.0[1].path, ["retry", "max_delay"]);
+        both.0[1].id = Some("op1".into());
+        let two = basis(doc(&c.base.raw), &both, Some(doc(&c.latest().raw)));
+        for &id in ids {
+            assert_eq!(two.preview(&old, &[], &items(&[id], &[])).unwrap_err(), expected);
+            assert_eq!(two.propose(two.latest(), &[id.into()]).unwrap_err(), expected);
+        }
+    }
+
+    fn assert_m4_conflict(b: Document, d: Document, n: Document, path: &[&str]) {
+        let p = saved_pin(&b, &d, path);
+        assert!(matches!(p.0[0].action, Action::Put(_)));
+        apply(&n, &p).unwrap();
+        let blocked = PatchError::Conflict(vec!["op0".into()]);
+        assert_eq!(rebase(&b, &n, &p).unwrap_err(), blocked);
+        let c = basis(b, &p, Some(n));
+        assert_eq!(c.propose(&d, &[]).unwrap_err(), blocked);
+        assert_eq!(c.propose(&d, &["unknown".into()]).unwrap_err(), PatchError::InvalidReset);
+        for target in [items(&["op0"], &[]), ResetTarget::All] {
+            let reset = c.preview(&d, &[], &target).unwrap();
+            assert!(reset.raw_text == c.latest().raw);
+            assert_eq!(reset.release_ids, ["op0"]);
+            assert!(reset.changes.is_empty());
+            let draft = doc(&reset.raw_text);
+            assert_eq!(c.propose(&draft, &[]).unwrap_err(), blocked);
+            let (after, effective) = c.propose(&draft, &reset.release_ids).unwrap();
+            assert!(after.0.is_empty());
+            assert!(effective.raw == c.latest().raw);
+        }
+        assert_m4_partial(&c, &d, &["op1"], blocked);
+    }
+
+    #[test]
+    fn m4_a3_alias() {
+        // A lower disable:false can defeat only the new spelling.
+        let b = r#"{"mode":{"plan":{"disable":true}},"agent":{"plan":{}}}"#;
+        let d = r#"{"mode":{"plan":{"disable":true}},"agent":{"plan":{}},"permission":{"edit":"deny"}}"#;
+        let n = b.replace("disable", "disabled");
+        assert_m4_conflict(doc(b), doc(d), doc(&n), &["permission"]);
+        let p = pins(&doc(b), &doc(d));
+        rebase(&doc(&n), &with_retry(&doc(&n)), &p).unwrap();
+    }
+
+    #[test]
+    fn m4_a4_alias() {
+        let b = r#"{"mode":{"a":{"disabled":true}},"agent":{"a":{}}}"#;
+        let d = r#"{"mode":{"a":{"disabled":true,"delay":5}},"agent":{"a":{}}}"#;
+        let n = b.replace("disabled", "disable");
+        assert_m4_conflict(doc(b), doc(d), doc(&n), &["mode", "a", "delay"]);
+
+        // Changing only the alias cannot bypass a fixed primary key.
+        let p = pins(&doc(b), &doc(d));
+        for primary in ["false", "null"] {
+            let before = b.replace(r#""disabled""#, &format!(r#""disable":{primary},"disabled""#));
+            let after = before.replace("true", "false");
+            rebase(&doc(&before), &doc(&after), &p).unwrap();
+        }
+    }
+
+    #[test]
+    fn m4_a4_lower() {
+        let b = r#"{"mode":{"a":{"disable":true}},"agent":{"a":{}}}"#;
+        let d = r#"{"mode":{"a":{"disable":true}},"agent":{"a":{}},"delay":{"bash":5}}"#;
+        let n = r#"{"mode":{"a":{}},"agent":{"a":{}}}"#;
+        assert_m4_conflict(doc(b), doc(d), doc(n), &["delay"]);
+
+        // Unlike a missing delay, null masks the lower mode's delay.
+        let p = pins(&doc(b), &doc(d));
+        let masked = doc(r#"{"mode":{"a":{"disable":true,"delay":null}},"agent":{"a":{}}}"#);
+        let resumed = doc(r#"{"mode":{"a":{"delay":null}},"agent":{"a":{}}}"#);
+        rebase(&masked, &resumed, &p).unwrap();
+    }
+
+    #[test]
+    fn m4_spawn_mask() {
+        // A lower can_spawn:null masks spawn but does not assign a boolean.
+        let b = r#"{"agent":{"a":{"spawn":true}}}"#;
+        let d = r#"{"agent":{"a":{"spawn":false}}}"#;
+        let n = r#"{"agent":{"a":{"spawn":true}},"mode":{"a":{"can_spawn":true}}}"#;
+        assert_m4_conflict(doc(b), doc(d), doc(n), &["agent", "a", "spawn"]);
+        let other = n.replace(r#""mode":{"a""#, r#""mode":{"b""#);
+        rebase(&doc(b), &doc(&other), &pins(&doc(b), &doc(d))).unwrap();
+    }
+
+    fn direct_routed(fields: &str) -> Document {
+        routed(&format!(r#""proxy":"direct",{fields}"#))
+    }
+
+    fn assert_m4_trust(b: Document, d: Document, n: Document, path: &[&str]) {
+        let p = saved_pin(&b, &d, path);
+        assert!(matches!(p.0[0].action, Action::Put(_)));
+        let replay = apply(&n, &p).unwrap();
+        assert!(!same(Some(&b.root), Some(&n.root), Scope::Root));
+        let c = basis(doc(&b.raw), &p, Some(doc(&n.raw)));
+        untrusted(b, n, &p); // rebase, All, and full release with both old and new drafts
+        // Even without a stored trust flag, releasing the input cannot authorize the source.
+        assert_eq!(c.preview(&d, &[], &items(&["op0"], &[])).unwrap_err(), PatchError::TrustRequired);
+        assert_eq!(c.propose(&d, &[]).unwrap_err(), PatchError::TrustRequired);
+        for draft in [replay, with_retry(c.latest())] {
+            assert_eq!(c.propose(&draft, &["op0".into()]).unwrap_err(), PatchError::TrustRequired);
+        }
+        assert_m4_partial(&c, &d, &["op0", "op1"], PatchError::TrustRequired);
+    }
+
+    #[test]
+    fn m4_fallback_lower() {
+        let b = r#""model":"p/m","agent":{"a":{"model":"q/m","hidden":true}}"#;
+        let d = format!(r#"{b},"instructions":["note"]"#);
+        let n = b.replace("true", "false");
+        assert_m4_trust(direct_routed(b), direct_routed(&d), direct_routed(&n), &["instructions"]);
+    }
+
+    #[test]
+    fn m4_fallback_hide() {
+        let b = r#""model":"p/m","agent":{"a":{"model":"q/m","hidden":false}}"#;
+        let d = format!(r#"{b},"instructions":["note"]"#);
+        let n = b.replace("false", "true");
+        assert_m4_trust(direct_routed(b), direct_routed(&d), direct_routed(&n), &["instructions"]);
+    }
+
+    #[test]
+    fn m4_reload_child() {
+        // No top-level model: an existing child a can retain x's explicit q/m on reload.
+        let b = r#""agent":{"build":{"model":"p/m"},"x":{"model":"q/m","can_spawn":true},"a":{}}"#;
+        let d = b.replace(r#""build":{"#, r#""build":{"prompt":"MARKER","#);
+        let n = r#""agent":{"build":{"model":"p/m"},"x":{"model":"q/m","can_spawn":true}}"#;
+        assert_m4_trust(direct_routed(b), direct_routed(&d), direct_routed(n),
+            &["agent", "build", "prompt"]);
+    }
+
+    #[test]
+    fn m4_reload_disabled() {
+        let b = r#""default_agent":"build","agent":{"build":{"model":"p/m","disable":false},
+            "x":{"model":"q/m","can_spawn":true},"a":{}}"#;
+        let d = b.replace(r#""build":{"#, r#""build":{"prompt":"MARKER","#);
+        let n = b.replace(r#""a":{}"#, r#""a":{"disable":true}"#);
+        assert_m4_trust(direct_routed(b), direct_routed(&d), direct_routed(&n),
+            &["agent", "build", "prompt"]);
+    }
+
+    #[test]
+    fn m4_default_mask() {
+        let b = r#""model":"p/m","default_agent":"build","agent":{"build":{"model":null},"a":{}}"#;
+        let d = format!(r#"{b},"instructions":["note"]"#);
+        let n = b.replace(r#""default_agent":"build""#, r#""default_agent":"a""#);
+        assert_m4_trust(direct_routed(b), direct_routed(&d), direct_routed(&n), &["instructions"]);
+    }
+
+    #[test]
+    fn m4_variant_wire() {
+        let b = r#"{"proxy":"direct","provider":{
+            "p":{"api":"chat","options":{"baseURL":"https://p.invalid"},"models":{
+                "m":{"variants":{"v":{}}},"z":{"variants":{"v":{"body":{"model":"u"}}}}}},
+            "q":{"api":"chat","options":{"baseURL":"https://q.invalid"},"models":{"m":{}}}
+        },"agent":{"build":{"model":"p/m"}}}"#;
+        let d = b.replace(r#""build":{"#, r#""build":{"prompt":"MARKER","#);
+        let n = b.replace("p/m", "p/z");
+        assert_m4_trust(doc(b), doc(&d), doc(&n), &["agent", "build", "prompt"]);
+
+        // The same model change with identical ordinary variants is safe.
+        let plain = b.replace(r#""body":{"model":"u"}"#, "");
+        rebase(&doc(&plain), &doc(&plain.replace("p/m", "p/z")), &pins(&doc(b), &doc(&d))).unwrap();
+    }
+
+    #[test]
+    fn m4_narrow_spawn() {
+        let b = doc(r#"{"agent":{"build":{"can_spawn":true},"a":{"description":"label"}}}"#);
+        let d = doc(r#"{"agent":{"build":{"can_spawn":false},"a":{"description":"label"}}}"#);
+        let p = saved_pin(&b, &d, &["agent", "build", "can_spawn"]);
+        assert_eq!(p.0[0].action, Action::Put("false".into()));
+        let n = with_retry(&b);
+        let next = rebase(&b, &n, &p).unwrap();
+        equivalent(&next, &with_retry(&d).raw);
+        let refreshed = basis(n, &p, None);
+        let (kept, _) = refreshed.propose(&next, &[]).unwrap();
+        assert_eq!(kept, p);
+
+        // Neither a fresh grant nor releasing the narrowing pin is a restriction.
+        let grant = basis(d, &Patch::default(), None).propose(&b, &[]);
+        assert_eq!(grant.unwrap_err(), PatchError::TrustRequired);
+        let reset = refreshed.preview(&next, &[], &ResetTarget::All);
+        assert_eq!(reset.unwrap_err(), PatchError::TrustRequired);
+        let release = refreshed.propose(&refreshed.base, &["op0".into()]);
+        assert_eq!(release.unwrap_err(), PatchError::TrustRequired);
+    }
+
     #[test]
     fn numeric_runtime_domains() {
         let raw = r#"{"mcp":{"x":{"timeout":1000.0}},"provider":{"p":{"options":{"chunkTimeout":1000.0},"models":{"m":{"limit":{"context":1000.0}}}}},"unknown":1.00e3}"#;
