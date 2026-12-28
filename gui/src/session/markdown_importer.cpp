@@ -1568,17 +1568,27 @@ struct Index
 	QString textBuffer{};
 	bool textBufferIsCode = false;
 
-	void writeText(const QString& text)
+	void writeText(QStringView text)
 	{
-		// QTextCursor::selectedText uses paragraph separators for embedded newlines.
-		if(text == u"\n" || text == u"\r")
+		// Match one QTextCursor::insertText call: newlines and Qt frame markers start
+		// blocks, which selectedText() joins with paragraph separators.
+		qsizetype start = 0;
+		for(qsizetype i = 0; i < text.size(); ++i)
 		{
+			const QChar ch = text.at(i);
+			if(ch != u'\r' && ch != u'\n' && ch != u'\uFDD0' && ch != u'\uFDD1')
+			{
+				continue;
+			}
+			current.alt += text.sliced(start, i - start);
 			current.alt += u'\u2029';
+			if(ch == u'\r' && i + 1 < text.size() && text.at(i + 1) == u'\n')
+			{
+				++i;
+			}
+			start = i + 1;
 		}
-		else
-		{
-			current.alt += text;
-		}
+		current.alt += text.sliced(start);
 	}
 
 	void formatHtml(RawHtmlPlan) {}
@@ -1586,8 +1596,8 @@ struct Index
 	void flushTextBuffer()
 	{
 		emitInlineText(textBuffer, textBufferIsCode, context, mathTokens,
-			[this](QStringView text) { current.alt += text; },
-			[this](const InlineMathToken& token) { current.alt += token.fallback; });
+			[this](QStringView text) { writeText(text); },
+			[this](const InlineMathToken& token) { writeText(token.fallback); });
 	}
 
 	int enter(MD_SPANTYPE type, void* detail)

@@ -1116,6 +1116,15 @@ void TestMarkdownText::matchesIndexedImageAlt()
 	check(u"![$x$]\n\n[$x$]: a"_s, {u"$x$"_s}, 0);
 	check(u"<i>out</i> ![**中文** `x` &amp; <b>bold</b><br>ok <z>](a)"_s, {u"中文 x & bold\u2028ok <z>"_s}, 0);
 	check(u"![soft\nbreak  \nhard](a) ![a\0b](b)"_s, {u"soft break\u2028hard"_s, u"a\uFFFDb"_s}, 0);
+	check(u"![a&#xFDD0;b](pic) ![a&#xFDD1;b](pic)"_s, {u"a\u2029b"_s, u"a\u2029b"_s}, 0);
+	check(u"![a\uFDD0b](pic) ![a\uFDD1b](pic)"_s, {u"a\u2029b"_s, u"a\u2029b"_s}, 0);
+	const ImageReferences frames{u"[r]: a&#xFDD0;b \"c&#xFDD1;d\""_s, u"frames"_s};
+	const auto bound = imageIndex(u"![a\uFDD1b][r]"_s, frames);
+	QCOMPARE(bound.size(), 1);
+	QCOMPARE(bound.first().alt, u"a\u2029b"_s);
+	QCOMPARE(bound.first().src, u"a\uFDD0b"_s);
+	QCOMPARE(bound.first().title, u"c\uFDD1d"_s);
+	QCOMPARE(previewId(u"m"_s, 0, bound.first()), previewId(u"m"_s, 0, u"a\uFDD0b"_s));
 	check(u"![\uE000\uE010\uE001 $x$ \u2CF9](a)"_s, {u"\uE000\uE010\uE001 $x$ \u2CF9"_s}, 0);
 	check(u"$x$ ![&#xE000;&#xE010;&#xE001;&#x2CF9;](a)"_s, {u"\uE000\uE010\uE001\u2CF9"_s}, 1);
 	const QString cell = u"![$x^2$](a)"_s;
