@@ -10,8 +10,11 @@ use ref_proto::{
     ConfigFilesInfo, ConfigResetPreview, ConfigSubscriptionInput, EditStatus, Request, ResetTarget,
     ServerFrame,
 };
+use ref_server::Hub;
+use ref_server::session::Session;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -953,7 +956,7 @@ async fn preview_is_read_only_then_save_recomputes() {
 }
 
 fn info(result: Value) -> ConfigFilesInfo {
-    serde_json::from_value(result).unwrap()
+    serde_json::from_value(result).unwrap_or_else(|_| panic!("invalid config response"))
 }
 
 fn reset_all(info: &ConfigFilesInfo) -> Request {
@@ -971,15 +974,17 @@ fn set_url(info: &ConfigFilesInfo, url: String) -> Request {
 
 fn team_state(cfg: &std::path::Path) -> Value {
     let bytes = std::fs::read(cfg.join("subscriptions-state.json")).unwrap();
-    serde_json::from_slice::<Value>(&bytes).unwrap()[TEAM].clone()
+    let state: Value = serde_json::from_slice(&bytes)
+        .unwrap_or_else(|_| panic!("invalid subscription state"));
+    state[TEAM].clone()
 }
 
 fn assert_preserved(old: &Value, current: &Value) {
     for field in ["etag", "last_modified", "last_updated_at", "content_sha256"] {
-        assert_eq!(old[field], current[field]);
+        assert!(old[field] == current[field], "changed accepted metadata: {field}");
     }
     for field in ["binding", "base", "patch", "effective_sha256"] {
-        assert_eq!(old["record"][field], current["record"][field]);
+        assert!(old["record"][field] == current["record"][field], "changed record: {field}");
     }
 }
 
@@ -2482,7 +2487,8 @@ fn assert_private(message: &str) {
     for hidden in [
         "SYNTHETIC", "private-key", "private-path", "127.0.0.1", "://", "/", "\\",
         "creatable", "spawn", "permission", "delay", "prompt", "description", "note",
-        "instructions", "hidden", "body", "model",
+        "instructions", "hidden", "body", "model", "variant", "agent", "disable",
+        "provider", "baseURL", "team.json",
     ] {
         assert!(!message.contains(hidden), "configuration error exposed private data");
     }
@@ -2522,7 +2528,14 @@ fn compat_for(tag: &str) -> Option<&'static str> {
         "a4_alias" => Some(r#"{"mode":{"a":{"disable":false}}}"#),
         "a4_lower" => Some(r#"{"mode":{"a":{"delay":{"bash":0}}}}"#),
         "spawn_mask" => Some(r#"{"agent":{"a":{"can_spawn":null}}}"#),
-        "fallback_lower" | "fallback_hide" => Some(r#"{"default_agent":"compaction"}"#),
+        "fallback_lower" | "fallback_hide" | "fallback_child" => {
+            Some(r#"{"default_agent":"compaction"}"#)
+        }
+        "alias_provider" => Some(r#"{"mode":{"build":{"disable":false}}}"#),
+        "alias_variant" => Some(
+            r#"{"mode":{"build":{"disable":false}},"agent":{"build":{"variant":"v"}}}"#,
+        ),
+        "lower_top" => Some(r#"{"mode":{"build":{"disable":true}}}"#),
         "default_mask" => Some(r#"{"agent":{"a":{"model":"q/m"}}}"#),
         "variant_wire" => Some(r#"{"agent":{"build":{"variant":"v"}}}"#),
         _ => None,
@@ -2535,6 +2548,54 @@ fn check_compat(cfg: &std::path::Path, compat: Option<&str>) {
         Some(text) => assert!(std::fs::read(path).unwrap() == text.as_bytes()),
         None => assert!(!path.try_exists().unwrap()),
     }
+}
+
+fn assert_refresh_fetch(srv: &MockHttpServer, attempt: usize, tag: &str) {
+    assert_eq!(srv.hits.load(Ordering::SeqCst), attempt + 1, "{tag}: refresh count");
+    let request = srv.recorded.lock().unwrap()[attempt].clone();
+    assert!(request.path == "/private-path", "{tag}: wrong source");
+    let header = |key: &str| request.headers.get(key).map(String::as_str);
+    assert!(
+        header("if-none-match") == (attempt == 1).then_some(OLD_TAG),
+        "{tag}: entity header"
+    );
+    assert!(
+        header("if-modified-since") == (attempt == 1).then_some(OLD_DATE),
+        "{tag}: date header"
+    );
+}
+
+// An Ok response alone (e.g. a no-op) is not evidence of the unsafe publication.
+fn assert_published(sample: &MergeSample, cfg: &Path, old: &Value, srv: &MockHttpServer) {
+    let tag = sample.tag;
+    assert_refresh_fetch(srv, 1, tag);
+    let state = team_state(cfg);
+    let record = &state["record"];
+    let next = sample.next.to_string();
+    assert!(
+        record["base"] == next && record["base"] != old["record"]["base"],
+        "{tag}: new base not published"
+    );
+    assert!(record["patch"] == old["record"]["patch"], "{tag}: changed saved operation");
+    assert!(record["binding"] == old["record"]["binding"], "{tag}: changed binding");
+    assert!(record["candidate"].is_null(), "{tag}: retained candidate");
+    assert!(record["blocked"] == json!([]), "{tag}: published blockers");
+    assert!(record["trust_required"] == json!(false), "{tag}: published trust bit");
+    assert!(state["content_sha256"] == digest(next.as_bytes()), "{tag}: wrong base digest");
+    assert!(
+        state["etag"] == NEW_TAG && state["last_modified"] == NEW_DATE,
+        "{tag}: wrong published validators"
+    );
+    let bytes = std::fs::read(cfg.join(TEAM)).unwrap();
+    let Ok(published) = serde_json::from_slice::<Value>(&bytes) else {
+        panic!("{tag}: invalid published document");
+    };
+    assert!(
+        published == sample.hypothetical && published != sample.draft,
+        "{tag}: effective edit not published"
+    );
+    assert!(record["effective_sha256"] == digest(&bytes), "{tag}: wrong published digest");
+    check_compat(cfg, compat_for(tag));
 }
 
 async fn check_candidate(
@@ -2567,7 +2628,12 @@ async fn check_candidate_with(
     let source = reply.clone();
     let srv = start_http_server(Arc::new(move |_| source.lock().unwrap().clone())).await;
     let conn = client(hub);
-    let initial = info(call(hub, &conn, create_team(&srv.base)).await);
+    let success = |req| ref_server::api::handle(hub, &conn, req);
+    let initial = info(
+        success(create_team(&srv.base))
+            .await
+            .unwrap_or_else(|_| panic!("{tag}: initial bind failed")),
+    );
     assert!(initial.subscription_edits.as_ref().unwrap().changes.is_empty());
     let compat = compat_for(tag);
     if let Some(text) = compat {
@@ -2576,9 +2642,9 @@ async fn check_candidate_with(
         std::fs::write(cfg.join("opencode.json"), text).unwrap();
     }
     let select = Request::SelectConfigFile { file: TEAM.into(), cwd: None };
-    let _ = call(hub, &conn, select).await;
+    let _ = success(select).await.unwrap_or_else(|_| panic!("{tag}: selection failed"));
     let req = save(&initial, &sample.draft.to_string(), vec![]);
-    let saved = info(call(hub, &conn, req).await);
+    let saved = info(success(req).await.unwrap_or_else(|_| panic!("{tag}: initial save failed")));
     assert!(saved.files.iter().any(|f| f.file == TEAM && f.active));
     assert!(saved.parsed == sample.draft, "{tag}: wrong initial edit");
     let edits = saved.subscription_edits.as_ref().unwrap();
@@ -2590,18 +2656,19 @@ async fn check_candidate_with(
     let old = team_state(cfg);
     let effective = std::fs::read(cfg.join(TEAM)).unwrap();
     assert!(effective == saved.raw_text.as_bytes());
-    assert_eq!(old["etag"], OLD_TAG);
-    assert_eq!(old["last_modified"], OLD_DATE);
+    assert!(old["etag"] == OLD_TAG && old["last_modified"] == OLD_DATE, "{tag}: old validators");
     assert!(old["last_updated_at"].is_i64());
     assert!(initial.parsed == sample.base && old["record"]["base"] == initial.raw_text);
+    assert!(old["record"]["candidate"].is_null(), "{tag}: unexpected initial candidate");
+    assert!(old["record"]["binding"].is_string(), "{tag}: missing initial binding");
     assert_eq!(old["record"]["patch"].as_array().unwrap().len(), 1);
-    assert_eq!(old["content_sha256"], digest(initial.raw_text.as_bytes()));
-    assert_eq!(old["record"]["effective_sha256"], digest(&effective));
+    assert!(old["content_sha256"] == digest(initial.raw_text.as_bytes()), "{tag}: base digest");
+    assert!(old["record"]["effective_sha256"] == digest(&effective), "{tag}: saved digest");
     let op = &old["record"]["patch"][0];
-    assert_eq!(op["id"], id);
-    assert_eq!(op["path"], json!(sample.path));
+    assert!(op["id"] == id, "{tag}: saved operation ID");
+    assert!(op["path"] == json!(sample.path), "{tag}: saved operation path");
     if tag == "A2" {
-        assert_eq!(op["action"], "Remove");
+        assert!(op["action"] == "Remove", "{tag}: saved removal");
         assert!(edits.changes[0].path.is_empty()); // redacted tombstone
     } else {
         assert!(op["action"]["Put"].is_string());
@@ -2611,12 +2678,14 @@ async fn check_candidate_with(
         for &key in sample.path {
             target = &mut target[key];
         }
-        *target = serde_json::from_str(op["action"]["Put"].as_str().unwrap()).unwrap();
+        *target = serde_json::from_str(op["action"]["Put"].as_str().unwrap())
+            .unwrap_or_else(|_| panic!("{tag}: invalid saved value"));
         assert!(replay == sample.hypothetical, "{tag}: counterfactual differs from saved Put");
     }
 
     check_compat(cfg, compat);
     before_refresh.await;
+    assert_eq!(srv.hits.load(Ordering::SeqCst), 1, "{tag}: traffic before refresh");
     let observer = client(hub);
     let _ = conn.out.drain();
     *reply.lock().unwrap() = MockResp::ok_json(next.clone(), Some(NEW_TAG), Some(NEW_DATE));
@@ -2625,9 +2694,19 @@ async fn check_candidate_with(
         "a3_alias" | "a4_alias" | "a4_lower" | "spawn_mask" | "fallback_lower"
             | "fallback_hide" | "reload_child" | "reload_disabled" | "default_mask" | "variant_wire"
     );
+    let gr = matches!(
+        tag,
+        "alias_provider" | "alias_variant" | "lower_top" | "fallback_child"
+            | "reload_variant" | "reload_parent"
+    );
+    let mut first_revision = None;
     for attempt in 1..=2 {
-        if m4 && attempt == 1 {
+        if (m4 || gr) && attempt == 1 {
             let Err(err) = ref_server::api::handle(hub, &conn, refresh()).await else {
+                assert_published(sample, cfg, &old, &srv);
+                if gr {
+                    panic!("GR_FIRST_REFRESH_ACCEPTED: {tag}");
+                }
                 panic!("M4_FIRST_REFRESH_ACCEPTED: {tag}");
             };
             assert_eq!(err.code, Some(code), "{tag}");
@@ -2635,17 +2714,28 @@ async fn check_candidate_with(
         } else {
             rejected(hub, &conn, refresh(), code, tag).await;
         }
-        let held = info(call(hub, &conn, get_team()).await);
+        assert_refresh_fetch(&srv, attempt, tag);
+        let held = info(success(get_team()).await.unwrap_or_else(|_| panic!("{tag}: get failed")));
         let edits = held.subscription_edits.as_ref().unwrap();
-        assert_ne!(revision(&held), revision(&saved));
+        assert!(revision(&held) != revision(&saved), "{tag}: unchanged revision");
+        if attempt == 1 {
+            first_revision = Some(edits.revision.clone());
+        } else {
+            assert!(
+                first_revision.as_ref() == Some(&edits.revision),
+                "{tag}: duplicate candidate changed revision"
+            );
+        }
         assert_eq!(edits.status, expected, "{tag}");
         assert_eq!(edits.changes.len(), 1);
-        assert_eq!(edits.changes[0].id.as_ref(), Some(&id));
+        assert!(edits.changes[0].id.as_ref() == Some(&id), "{tag}: changed ID");
         assert_eq!(edits.changes[0].blocked, !trust);
         let team = held.files.iter().find(|f| f.file == TEAM).unwrap();
+        assert!(team.active, "{tag}: subscription no longer active");
         let sub = team.subscription.as_ref().unwrap();
         assert_private(sub.last_error.as_deref().unwrap());
         assert!(held.raw_text.as_bytes() == effective);
+        assert!(held.parsed == sample.draft, "{tag}: changed effective edit");
         assert!(std::fs::read(cfg.join(TEAM)).unwrap() == effective);
         check_compat(cfg, compat);
         let state = team_state(cfg);
@@ -2655,23 +2745,24 @@ async fn check_candidate_with(
         assert_preserved(&old, &state);
         assert_private(state["last_error"].as_str().unwrap());
         let record = &state["record"];
-        assert_eq!(record["trust_required"], trust);
-        assert_eq!(record["blocked"], if trust { json!([]) } else { json!(ids) });
+        assert!(record["trust_required"] == trust, "{tag}: wrong trust bit");
+        let blocked = if trust { json!([]) } else { json!(ids) };
+        assert!(record["blocked"] == blocked, "{tag}: wrong blockers");
         let candidate = &record["candidate"];
         assert!(candidate["raw"] == next);
-        assert_eq!(candidate["sha256"], digest(next.as_bytes()));
-        assert_eq!(candidate["etag"], NEW_TAG);
-        assert_eq!(candidate["last_modified"], NEW_DATE);
-        let request = srv.recorded.lock().unwrap()[attempt].clone();
-        let header = |key: &str| request.headers.get(key).map(String::as_str);
-        assert_eq!(header("if-none-match"), (attempt == 1).then_some(OLD_TAG));
-        assert_eq!(header("if-modified-since"), (attempt == 1).then_some(OLD_DATE));
+        assert!(candidate["sha256"] == digest(next.as_bytes()), "{tag}: candidate digest");
+        assert!(candidate["etag"] == NEW_TAG, "{tag}: candidate entity validator");
+        assert!(candidate["last_modified"] == NEW_DATE, "{tag}: candidate date validator");
         no_config_change(&conn);
         no_config_change(&observer);
     }
 
-    let held = info(call(hub, &conn, get_team()).await);
+    let held = info(success(get_team()).await.unwrap_or_else(|_| panic!("{tag}: get failed")));
     let before = disk(cfg);
+    let compat_mtime = || {
+        compat.map(|_| cfg.join("opencode.json").metadata().unwrap().modified().unwrap())
+    };
+    let lower_before = compat_mtime();
     for req in [reset_all(&saved), save(&saved, &next, ids.clone())] {
         rejected(hub, &conn, req, ERR_CONFIG_STALE, tag).await;
     }
@@ -2680,6 +2771,17 @@ async fn check_candidate_with(
     }
     let target = preview(&held, &held.raw_text, vec![], items(ids.clone()));
     let resolution = if trust {
+        if gr {
+            let manual = sample.hypothetical.to_string();
+            for req in [
+                preview(&held, &manual, vec![], items(ids.clone())),
+                preview(&held, &manual, ids.clone(), ResetTarget::All),
+                save(&held, &manual, vec![]),
+                save(&held, &manual, ids.clone()),
+            ] {
+                rejected(hub, &conn, req, code, tag).await;
+            }
+        }
         for req in [
             reset_all(&held),
             target,
@@ -2705,10 +2807,10 @@ async fn check_candidate_with(
         let all: ConfigResetPreview =
             serde_json::from_value(call(hub, &conn, reset_all(&held)).await).unwrap();
         for result in [&exact, &all] {
-            assert_eq!(result.file, TEAM);
-            assert_eq!(result.revision, revision(&held));
+            assert!(result.file == TEAM, "{tag}: preview file");
+            assert!(result.revision == revision(&held), "{tag}: preview revision");
             assert!(result.raw_text == next);
-            assert_eq!(result.release_ids, ids);
+            assert!(result.release_ids == ids, "{tag}: preview release IDs");
             assert!(result.changes.is_empty());
         }
         // A successful preview supplies no authority for a different draft.
@@ -2719,6 +2821,7 @@ async fn check_candidate_with(
         Some(exact)
     };
     assert!(before == disk(cfg));
+    assert!(lower_before == compat_mtime(), "{tag}: lower layer rewritten");
     check_compat(cfg, compat);
     assert_eq!(srv.hits.load(Ordering::SeqCst), 3);
     no_config_change(&conn);
@@ -2727,21 +2830,26 @@ async fn check_candidate_with(
     if let Some(reset) = resolution {
         let req = save(&held, &reset.raw_text, reset.release_ids);
         let accepted = info(call(hub, &conn, req).await);
-        assert_ne!(revision(&accepted), revision(&held));
+        assert!(revision(&accepted) != revision(&held), "{tag}: unchanged reset revision");
         let edits = accepted.subscription_edits.unwrap();
         assert_eq!(edits.status, EditStatus::Ready);
         assert!(edits.changes.is_empty());
         let state = team_state(cfg);
-        assert_eq!(state["etag"], NEW_TAG);
-        assert_eq!(state["last_modified"], NEW_DATE);
-        assert_eq!(state["content_sha256"], digest(next.as_bytes()));
-        assert_eq!(state["record"]["effective_sha256"], state["content_sha256"]);
-        assert_eq!(state["record"]["binding"], old["record"]["binding"]);
-        assert_eq!(state["record"]["trust_required"], json!(false));
+        assert!(
+            state["etag"] == NEW_TAG && state["last_modified"] == NEW_DATE,
+            "{tag}: reset validators"
+        );
+        assert!(state["content_sha256"] == digest(next.as_bytes()), "{tag}: reset digest");
+        assert!(
+            state["record"]["effective_sha256"] == state["content_sha256"],
+            "{tag}: effective digest"
+        );
+        assert!(state["record"]["binding"] == old["record"]["binding"], "{tag}: reset binding");
+        assert!(state["record"]["trust_required"] == json!(false), "{tag}: reset trust bit");
         assert!(state["record"]["base"] == next);
         assert!(state["record"]["candidate"].is_null());
-        assert_eq!(state["record"]["patch"], json!([]));
-        assert_eq!(state["record"]["blocked"], json!([]));
+        assert!(state["record"]["patch"] == json!([]), "{tag}: reset patch");
+        assert!(state["record"]["blocked"] == json!([]), "{tag}: reset blockers");
         assert!(std::fs::read(cfg.join(TEAM)).unwrap() == next.as_bytes());
     }
     assert_eq!(srv.hits.load(Ordering::SeqCst), 3);
@@ -2868,6 +2976,8 @@ fn route_sample(tag: &'static str, p: &Mock, q: &Mock) -> MergeSample {
     }
 }
 
+const GR_DELEGATE: &str = "delegate to t";
+
 struct Receivers {
     p: Mock,
     q: Mock,
@@ -2877,15 +2987,21 @@ struct Receivers {
 
 impl Receivers {
     async fn new() -> Self {
+        Self::new_for("a").await
+    }
+
+    async fn new_for(target: &'static str) -> Self {
         let spawn = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let once = spawn.clone();
-        let reply: Handler = Arc::new(move |_, _| {
-            if once.swap(false, Ordering::SeqCst) {
+        let reply: Handler = Arc::new(move |_, body| {
+            if (target == "a" || m4_contains(body, "user", GR_DELEGATE))
+                && once.swap(false, Ordering::SeqCst)
+            {
                 return Reply::Tools(vec![tool(
                     "spawn-1",
                     "create_session",
                     json!({
-                        "purpose":"Delegate the synthetic task", "name":"worker", "agent":"a",
+                        "purpose":"Delegate the synthetic task", "name":"worker", "agent":target,
                         "prompt":"child task", "must_report":false
                     }),
                 )]);
@@ -2894,7 +3010,7 @@ impl Receivers {
         });
         let p = mock(reply.clone()).await;
         let q = mock(reply).await;
-        assert_ne!(p.url, q.url);
+        assert!(p.url != q.url, "distinct receivers required");
         Self { p, q, spawn, child_id: Mutex::new(None) }
     }
 
@@ -3133,6 +3249,66 @@ fn m4_sample(tag: &'static str, p: &Mock, q: &Mock) -> MergeSample {
     }
 }
 
+fn gr_sample(tag: &'static str, p: &Mock, q: &Mock) -> MergeSample {
+    let mut base = m4_routes(p, q);
+    match tag {
+        "alias_provider" | "alias_variant" | "lower_top" => {
+            base["model"] = json!("p/m");
+            base["mode"][BUILD] = json!({"model":"p/m"});
+            if tag != "lower_top" {
+                base["mode"][BUILD]["disabled"] = json!(true);
+            }
+            base["agent"][BUILD] = json!({});
+            if tag == "alias_variant" {
+                base["provider"]["p"]["models"] = json!({
+                    "m":{"variants":{"v":{}}},
+                    "z":{"variants":{"v":{"body":{"model":"u"}}}}
+                });
+            }
+        }
+        "fallback_child" => {
+            base["agent"] = json!({
+                "build":{"model":"p/m"},
+                "a":{"model":"q/m","can_spawn":true,"hidden":true},
+                "t":{}
+            });
+        }
+        "reload_variant" => {
+            base["agent"][BUILD]["model"] = json!("p/m");
+            let model = json!({
+                "options":{"body":{"model":"u"}},
+                "variants":{"v":{"body":{"model":"m"}}}
+            });
+            base["provider"]["p"]["models"] = json!({"m":model,"z":model});
+        }
+        "reload_parent" => {
+            base["default_agent"] = json!(BUILD);
+            base["agent"] = json!({"build":{"disable":false,"model":"p/m"},"t":{},"x":{}});
+        }
+        _ => unreachable!(),
+    }
+    let mut next = base.clone();
+    match tag {
+        "alias_provider" => next["mode"][BUILD]["model"] = json!("q/m"),
+        "alias_variant" => next["mode"][BUILD]["model"] = json!("p/z"),
+        "lower_top" => next["model"] = json!("q/m"),
+        "fallback_child" => next["agent"]["a"]["hidden"] = json!(false),
+        "reload_variant" => next["agent"][BUILD]["model"] = json!("p/z"),
+        "reload_parent" => {
+            next["agent"].as_object_mut().unwrap().remove("x");
+        }
+        _ => unreachable!(),
+    }
+    let path: &'static [&str] = if matches!(tag, "fallback_child" | "reload_parent") {
+        &["agent", "t", "prompt"]
+    } else {
+        &["agent", BUILD, "prompt"]
+    };
+    MergeSample::new(tag, base, next, path, |v| {
+        v["agent"][path[1]]["prompt"] = json!(MARKER);
+    })
+}
+
 fn m4_hub(root: &std::path::Path, work: &std::path::Path) -> Arc<ref_server::Hub> {
     let cfg = root.join("config");
     let project = work.to_path_buf();
@@ -3191,7 +3367,11 @@ impl Receivers {
         };
         let start = receiver.count();
         let absent = other.count();
-        let task = "continue the synthetic task";
+        let task = if s.lock().messages.is_empty() {
+            "continue the synthetic task"
+        } else {
+            "continue the synthetic task after reload"
+        };
         prompt(hub, s, task);
         wait_until("ordinary turn", TIMEOUT, || s.lock().run.is_none()).await;
         assert!(s.info().last_error.is_none());
@@ -3312,6 +3492,184 @@ impl Receivers {
     }
 }
 
+fn gr_selection(s: &Session, agent: &str, key: &str, variant: Option<&str>, explicit: bool) {
+    let info = s.info();
+    assert!(info.agent == agent, "wrong agent");
+    assert!(info.model.key() == key, "wrong base model");
+    assert!(info.model.variant.as_deref() == variant, "wrong variant");
+    assert_eq!(s.lock().model_explicit, explicit, "wrong explicit bit");
+}
+
+fn gr_child_config(parent: &Session, can_spawn: bool, inherit: bool) {
+    let cfg = parent.lock().cfg.clone();
+    let agent = parent.info().agent;
+    assert_eq!(cfg.agents[&agent].can_spawn, can_spawn);
+    assert!(!cfg.tool_disabled(&agent, "create_session"));
+    assert!(cfg.agents["t"].creatable);
+    assert!(cfg.default_model_for("t") == ref_proto::ModelRef::parse("p/m"));
+    if inherit {
+        assert!(cfg.model.is_none() && cfg.agents["t"].model.is_none());
+    } else {
+        assert!(cfg.model.is_some() ^ cfg.agents["t"].model.is_some());
+    }
+}
+
+fn gr_has_spawn(body: &Value) -> bool {
+    body["tools"].as_array().unwrap().iter().any(|t| t["function"]["name"] == "create_session")
+}
+
+impl Receivers {
+    fn counts(&self) -> (usize, usize) {
+        (self.p.count(), self.q.count())
+    }
+
+    async fn gr_direct(
+        &self,
+        hub: &Arc<Hub>,
+        work: &Path,
+        key: &str,
+        variant: Option<&str>,
+        wire: &str,
+    ) {
+        let s = session(hub, work, MAIN_SESSION, BUILD).await;
+        gr_selection(&s, BUILD, key, variant, false);
+        self.m4_request(hub, &s, wire, MARKER, true).await;
+    }
+
+    async fn gr_spawn_t(
+        &self,
+        hub: &Arc<Hub>,
+        parent: &Arc<Session>,
+        child_key: &str,
+        explicit: bool,
+    ) {
+        let (p, q) = self.counts();
+        let task = GR_DELEGATE;
+        assert!(!self.spawn.swap(true, Ordering::SeqCst));
+        prompt(hub, parent, task);
+        wait_until("GR parent turn", TIMEOUT, || parent.lock().run.is_none()).await;
+        assert!(parent.info().last_error.is_none() && !self.spawn.load(Ordering::SeqCst));
+        let mut children = hub
+            .sessions()
+            .into_iter()
+            .filter(|s| s.info().parent.as_ref() == Some(&parent.id));
+        let child = children.next().expect("GR missing child");
+        assert!(children.next().is_none(), "GR duplicate child");
+        wait_until("GR child turn", TIMEOUT, || child.lock().run.is_none()).await;
+        gr_selection(&child, "t", child_key, None, explicit);
+        assert!(!child.info().must_report && child.info().last_error.is_none());
+
+        // Only the child has the child task in a user message. The parent's
+        // continuation may repeat the tool arguments, but must not see t's prompt.
+        let parent_key = parent.info().model.key();
+        let mut child_requests = 0;
+        for (key, bodies, start) in [("p/m", self.p.bodies(), p), ("q/m", self.q.bodies(), q)] {
+            let sent = &bodies[start..];
+            if key == parent_key {
+                let first = sent.first().expect("GR missing parent request");
+                assert!(m4_contains(first, "user", task) && gr_has_spawn(first));
+            }
+            for body in sent {
+                assert!(body["model"] == "m", "GR wrong spawn wire model");
+                if m4_contains(body, "user", "child task") {
+                    assert!(
+                        key == child_key && m4_contains(body, "system", MARKER),
+                        "GR wrong child receiver or missing prompt"
+                    );
+                    assert!(!m4_contains(body, "user", task));
+                    child_requests += 1;
+                } else {
+                    assert!(
+                        key == parent_key && m4_contains(body, "user", task),
+                        "GR wrong parent receiver"
+                    );
+                    assert!(!body.to_string().contains(MARKER), "GR leaked child prompt to parent");
+                }
+            }
+        }
+        assert_eq!(child_requests, 1, "GR child request count");
+    }
+
+    async fn gr_x_turn(&self, hub: &Arc<Hub>, s: &Arc<Session>) {
+        gr_selection(s, "x", "q/m", None, true);
+        gr_child_config(s, false, true);
+        let start = self.q.count();
+        self.m4_request(hub, s, "m", MARKER, false).await;
+        let body = &self.q.bodies()[start];
+        assert!(!gr_has_spawn(body) && !body.to_string().contains(MARKER));
+    }
+
+    async fn gr_before(&self, hub: &Arc<Hub>, work: &Path, tag: &str) -> Arc<Session> {
+        if tag == "reload_parent" {
+            let build = session(hub, work, MAIN_SESSION, BUILD).await;
+            gr_selection(&build, BUILD, "p/m", None, false);
+            gr_child_config(&build, true, true);
+            self.gr_spawn_t(hub, &build, "p/m", true).await;
+
+            let x = ref_server::ops::create_session(
+                hub,
+                ref_server::ops::CreateOpts {
+                    cwd: work.to_string_lossy().into_owned(),
+                    agent: Some("x".into()),
+                    model: ref_proto::ModelRef::parse("q/m"),
+                    name: Some("explicit".into()),
+                    unique_suffix: false,
+                    parent: None,
+                    must_report: false,
+                    goal: None,
+                },
+            )
+            .await
+            .unwrap_or_else(|_| panic!("GR explicit parent creation failed"));
+            self.gr_x_turn(hub, &x).await;
+            return x;
+        }
+
+        let s = session(hub, work, MAIN_SESSION, BUILD).await;
+        gr_selection(&s, BUILD, "p/m", None, false);
+        if tag == "reload_variant" {
+            let req = Request::SetVariant {
+                session_id: s.id.clone(),
+                variant: Some("v".into()),
+            };
+            let _ = call(hub, &client(hub), req).await;
+            gr_selection(&s, BUILD, "p/m", Some("v"), false);
+        } else {
+            assert!(tag == "plain");
+        }
+        self.m4_request(hub, &s, "m", MARKER, true).await;
+        s
+    }
+
+    async fn gr_after(&self, hub: &Arc<Hub>, original: &Arc<Session>, tag: &str, moved: bool) {
+        let before = self.counts();
+        assert!(ref_server::ops::reload_all(hub, None).await.is_ok(), "GR reload failed");
+        assert_eq!(self.counts(), before, "GR unexpected reload traffic");
+        let s = hub.session(&original.id).expect("GR lost session");
+        assert!(Arc::ptr_eq(original, &s), "GR replaced session");
+        if tag == "reload_parent" {
+            assert_eq!(s.lock().cfg.agents.contains_key("x"), !moved);
+            if moved {
+                gr_selection(&s, BUILD, "q/m", None, true);
+                gr_child_config(&s, true, true);
+                self.gr_spawn_t(hub, &s, "q/m", true).await;
+            } else {
+                self.gr_x_turn(hub, &s).await;
+            }
+            return;
+        }
+        let variant = (tag == "reload_variant" && !moved).then_some("v");
+        let key = if moved { "p/z" } else { "p/m" };
+        gr_selection(&s, BUILD, key, variant, false);
+        let wire = match (tag, moved) {
+            ("reload_variant", true) => "u",
+            ("plain", true) => "z",
+            _ => "m",
+        };
+        self.m4_request(hub, &s, wire, MARKER, true).await;
+    }
+}
+
 async fn m4_narrow_case(
     sample: &MergeSample,
     mocks: &Receivers,
@@ -3397,6 +3755,253 @@ async fn m4_narrow_case(
     assert_eq!(loaded.retry_max_delay, 2);
     assert_eq!(srv.hits.load(Ordering::SeqCst), 2);
     srv.handle.abort();
+}
+
+async fn gr_parent(
+    hub: &Arc<Hub>,
+    work: &Path,
+    mocks: &Receivers,
+    agent: &str,
+    parent_key: &str,
+    inherit: bool,
+) {
+    // The expected agent is not an input to resolution.
+    let parent = ref_server::ops::create_session(
+        hub,
+        ref_server::ops::CreateOpts {
+            cwd: work.to_string_lossy().into_owned(),
+            agent: None,
+            model: None,
+            name: Some(MAIN_SESSION.into()),
+            unique_suffix: false,
+            parent: None,
+            must_report: false,
+            goal: None,
+        },
+    )
+    .await
+    .unwrap_or_else(|_| panic!("GR implicit parent creation failed"));
+    gr_selection(&parent, agent, parent_key, None, false);
+    let cfg = parent.lock().cfg.clone();
+    let lower = hub.opts.config_dir.as_ref().unwrap().join("opencode.json").is_file();
+    assert!(cfg.default_agent == if lower { "compaction" } else { BUILD });
+    gr_child_config(&parent, true, inherit);
+    let child_key = if inherit { parent_key } else { "p/m" };
+    mocks.gr_spawn_t(hub, &parent, child_key, inherit).await;
+}
+
+async fn gr_fresh(
+    hub: &Arc<Hub>,
+    work: &Path,
+    mocks: &Receivers,
+    tag: &str,
+    lower: bool,
+    applied: bool,
+) {
+    let moved = lower && applied;
+    match tag {
+        "alias_provider" | "lower_top" => {
+            let key = if moved { "q/m" } else { "p/m" };
+            mocks.gr_direct(hub, work, key, None, "m").await;
+        }
+        "alias_variant" => {
+            let (key, wire) = if moved { ("p/z", "u") } else { ("p/m", "m") };
+            mocks.gr_direct(hub, work, key, lower.then_some("v"), wire).await;
+        }
+        "fallback_child" => {
+            let (agent, key) = if moved { ("a", "q/m") } else { (BUILD, "p/m") };
+            gr_parent(hub, work, mocks, agent, key, true).await;
+        }
+        _ => unreachable!(),
+    }
+}
+
+fn gr_control(root: &Path, work: &Path, value: &Value, compat: Option<&str>) -> Arc<Hub> {
+    let cfg = root.join("config");
+    control_profile(&cfg, value);
+    if let Some(text) = compat {
+        std::fs::write(cfg.join("opencode.json"), text).unwrap();
+    }
+    check_compat(&cfg, compat);
+    m4_hub(root, work)
+}
+
+async fn gr_reload_control(
+    root: &Path,
+    work: &Path,
+    mocks: &Receivers,
+    sample: &MergeSample,
+    moved: bool,
+) {
+    let cfg = root.join("config");
+    let hub = gr_control(root, work, &sample.draft, None);
+    let s = mocks.gr_before(&hub, work, sample.tag).await;
+    if moved {
+        std::fs::write(cfg.join(TEAM), sample.hypothetical.to_string()).unwrap();
+    }
+    mocks.gr_after(&hub, &s, sample.tag, moved).await;
+    check_compat(&cfg, None);
+}
+
+async fn gr_case(tag: &'static str) {
+    let dir = dunce::canonicalize(temp_dir(tag)).unwrap();
+    let work = dir.join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let mocks = Receivers::new_for("t").await;
+    let sample = gr_sample(tag, &mocks.p, &mocks.q);
+    let reload = matches!(tag, "reload_variant" | "reload_parent");
+    for (name, applied) in [("old", false), ("if-applied", true)] {
+        let root = dir.join(name);
+        if reload {
+            gr_reload_control(&root, &work, &mocks, &sample, applied).await;
+        } else {
+            let value = if applied { &sample.hypothetical } else { &sample.draft };
+            let compat = compat_for(tag).unwrap();
+            for layer in [Some(compat), None] {
+                let lower = layer.is_some();
+                let control = root.join(if lower { "lower" } else { "bare" });
+                let hub = gr_control(&control, &work, value, layer);
+                gr_fresh(&hub, &work, &mocks, tag, lower, applied).await;
+                check_compat(&control.join("config"), layer);
+            }
+        }
+    }
+
+    let cfg = dir.join("config");
+    let hub = m4_hub(&dir, &work);
+    let mut original = None;
+    let mut counts = mocks.counts();
+    check_candidate_with(
+        &sample,
+        &hub,
+        &cfg,
+        EditStatus::TrustRequired,
+        async {
+            assert_eq!(mocks.counts(), counts, "GR traffic before refresh");
+            if reload {
+                original = Some(mocks.gr_before(&hub, &work, tag).await);
+                counts = mocks.counts();
+            }
+        },
+        async {},
+    )
+    .await;
+    // reload_all broadcasts: only run the next turn after all silence checks.
+    assert_eq!(mocks.counts(), counts, "GR traffic during candidate handling");
+    let held = disk(&cfg);
+    if let Some(s) = original {
+        mocks.gr_after(&hub, &s, tag, false).await;
+    } else {
+        gr_fresh(&hub, &work, &mocks, tag, true, false).await;
+    }
+    assert!(held == disk(&cfg), "GR old route modified candidate");
+    check_compat(&cfg, compat_for(tag));
+}
+
+#[tokio::test]
+async fn gr_alias_provider() {
+    gr_case("alias_provider").await;
+}
+
+#[tokio::test]
+async fn gr_alias_variant() {
+    gr_case("alias_variant").await;
+}
+
+#[tokio::test]
+async fn gr_lower_top() {
+    gr_case("lower_top").await;
+}
+
+#[tokio::test]
+async fn gr_fallback_child() {
+    gr_case("fallback_child").await;
+}
+
+#[tokio::test]
+async fn gr_reload_variant() {
+    gr_case("reload_variant").await;
+}
+
+#[tokio::test]
+async fn gr_reload_parent() {
+    gr_case("reload_parent").await;
+}
+
+#[tokio::test]
+async fn gr_route_controls() {
+    let dir = dunce::canonicalize(temp_dir("gr-controls")).unwrap();
+    let work = dir.join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let mocks = Receivers::new_for("t").await;
+    let sample = |tag| gr_sample(tag, &mocks.p, &mocks.q);
+    let alias = sample("alias_variant");
+    let provider = sample("alias_provider");
+    let parent = sample("fallback_child");
+    let reload = sample("reload_variant");
+    let null = r#"{"mode":{"build":{"disable":null}}}"#;
+    let null_v = r#"{"mode":{"build":{"disable":null}},"agent":{"build":{"variant":"v"}}}"#;
+    for (name, applied) in [("old", false), ("if-applied", true)] {
+        let root = dir.join(name);
+        let (key, wire) = if applied { ("p/z", "z") } else { ("p/m", "m") };
+        let value = if applied { &alias.hypothetical } else { &alias.draft };
+        for (case, layer, expected, variant, model) in [
+            ("primary", compat_for("alias_provider").unwrap(), key, None, wire),
+            ("variant", compat_for("variant_wire").unwrap(), "p/m", None, "m"),
+            ("null", null, key, None, wire),
+            ("null-v", null_v, key, Some("v"), if applied { "u" } else { "m" }),
+        ] {
+            let control = root.join(case);
+            let hub = gr_control(&control, &work, value, Some(layer));
+            if case == "variant" {
+                let cfg = load_sample(&control.join("config"), &work);
+                assert!(cfg.agents[BUILD].model.is_none());
+                assert!(cfg.agents[BUILD].variant.as_deref() == Some("v"));
+            }
+            mocks.gr_direct(&hub, &work, expected, variant, model).await;
+            check_compat(&control.join("config"), Some(layer));
+        }
+        let control = root.join("null-provider");
+        let value = if applied { &provider.hypothetical } else { &provider.draft };
+        let hub = gr_control(&control, &work, value, Some(null));
+        let (agent, parent_key) = if applied { ("a", "q/m") } else { (BUILD, "p/m") };
+        mocks.gr_direct(&hub, &work, parent_key, None, "m").await;
+        check_compat(&control.join("config"), Some(null));
+
+        // Keep the fallback parent switch, but remove the child's dependence on it.
+        let layer = compat_for(parent.tag);
+        for top in [false, true] {
+            let mut fixed = if applied {
+                parent.hypothetical.clone()
+            } else {
+                parent.draft.clone()
+            };
+            if top {
+                fixed["model"] = json!("p/m");
+            } else {
+                fixed["agent"]["t"]["model"] = json!("p/m");
+            }
+            let control = root.join(if top { "top" } else { "own" });
+            let hub = gr_control(&control, &work, &fixed, layer);
+            let cfg = load_sample(&control.join("config"), &work);
+            assert_eq!(cfg.model.is_some(), top);
+            assert_eq!(cfg.agents["t"].model.is_some(), !top);
+            gr_parent(&hub, &work, &mocks, agent, parent_key, false).await;
+            check_compat(&control.join("config"), layer);
+        }
+
+        // Fresh defaults on both tables send u, unlike the hand-selected turn.
+        let value = if applied { &reload.hypothetical } else { &reload.draft };
+        let hub = gr_control(&root.join("fresh"), &work, value, None);
+        mocks.gr_direct(&hub, &work, key, None, "u").await;
+    }
+    gr_reload_control(&dir.join("retain"), &work, &mocks, &reload, false).await;
+    let mut plain = reload;
+    plain.tag = "plain";
+    for value in [&mut plain.base, &mut plain.draft, &mut plain.next, &mut plain.hypothetical] {
+        value["provider"]["p"]["models"] = json!({"m":{},"z":{}});
+    }
+    gr_reload_control(&dir.join("plain"), &work, &mocks, &plain, true).await;
 }
 
 async fn m4_case(tag: &'static str) {
