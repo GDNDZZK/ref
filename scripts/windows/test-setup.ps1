@@ -161,7 +161,7 @@ function New-TestInputs([string] $Directory, [string] $Root) {
         if ($LASTEXITCODE -ne 0) { throw 'Fixture maintenance build failed' }
         Copy-Item -LiteralPath "$build\$Target\release\ref-maint.exe" -Destination $Directory
         $messages = cargo test --locked --release --target $Target --target-dir $build -p ref-win-install `
-            --features maint-cli --lib --test ownership --no-run --message-format=json
+            --features maint-cli --lib --test ownership --bin ref-maint --no-run --message-format=json
         if ($LASTEXITCODE -ne 0) { throw 'Fixture test compilation failed' }
         $messages += cargo test --locked --release --target $Target --target-dir $build -p ref-server `
             --lib --no-run --message-format=json
@@ -169,10 +169,11 @@ function New-TestInputs([string] $Directory, [string] $Root) {
         $tests = $messages | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object {
             $_.reason -eq 'compiler-artifact' -and $_.profile.test -and $_.executable
         }
-        foreach ($name in 'ownership', 'ref_win_install', 'ref_server') {
+        foreach ($name in 'ownership', 'ref_win_install', 'ref_server', 'ref-maint') {
             $harness = @($tests | Where-Object { $_.target.name -ceq $name })
             if ($harness.Count -ne 1) { throw "Expected one $name test binary" }
-            Copy-Item -LiteralPath $harness[0].executable -Destination "$Directory\$name.exe"
+            $output = if ($name -ceq 'ref-maint') { 'maint-tests' } else { $name }
+            [IO.File]::Copy($harness[0].executable, "$Directory\$output.exe")
         }
         New-GateProbe $Directory "$build\gate" $Target
     } finally {
@@ -469,9 +470,21 @@ function Invoke-Probe([string] $Exe, [string[]] $Arguments, [int] $Expected, [st
     if ((Wait-Result $child $Seconds) -ne $Expected) { throw "Unexpected exit from $Exe ($($child.ExitCode))" }
     $output = $stdout.GetAwaiter().GetResult()
     $err = $stderr.GetAwaiter().GetResult()
-    if ([IO.Path]::GetFileName($Exe) -eq 'ref-maint.exe' -and
-        ($err -or $output -cnotmatch '\AREFMAINT1 [\x20-\x7E]{1,502}\r?\n\z')) {
-        throw 'Invalid maintenance output framing'
+    if ([IO.Path]::GetFileName($Exe) -eq 'ref-maint.exe') {
+        $verb = [regex]::Escape($Arguments[0])
+        $frame = "\AREFMAINT1 cmd=$verb code=$Expected field=[a-z]+ id=(-|[0-9a-f]{32}) created=([01]) " +
+                 'added=[01] existed=[01] sep=[01] desktop=[01] menu=[01] kept=[0-9]+ pending=[01] os=[0-9]+\r?\n\z'
+        if ($err -or $output.Length -gt 512 -or $output -cnotmatch $frame) { throw 'Invalid maintenance framing' }
+        if ($Arguments[0] -ceq 'preflight') {
+            if ($Matches[1] -cne '-' -or $Matches[2] -cne '0') { throw 'Unexpected preflight binding' }
+        } else {
+            $key = if ($RealArchive) { $productionKey } else { $fixtureKey }
+            $id = (Get-ItemProperty -LiteralPath $key).RefInstallId
+            if ($Matches[1] -cne $id -or $id -ceq ('0' * 32)) { throw 'Missing or changed helper binding' }
+        }
+        if ($Expected -ne 0 -and $output -cnotmatch ' added=0 existed=0 sep=0 desktop=0 menu=0 kept=0 pending=0 os=') {
+            throw 'Unexpected authorization in failure report'
+        }
     }
     if ($Expected -eq 127 -and ($output -or !$err -or $err.Contains('private-argument'))) {
         throw 'Incorrect launcher diagnostics'
@@ -983,6 +996,156 @@ function Test-PathDependencies {
     } finally { $env:TOOLSDIR = $original }
 }
 
+function Test-DisplayDrift([string] $App) {
+    $version = (Get-ItemProperty -LiteralPath $fixtureKey).DisplayVersion
+    if ($version -cne '0.0.1') { throw 'Missing original version' }
+    $before = Get-TreeSnapshot $App
+    $path = Read-UserPath
+    Set-ItemProperty -LiteralPath $fixtureKey -Name DisplayVersion -Value '0.0.99'
+    $report = Invoke-Probe "$App\.ref-setup\ref-maint.exe" remove-execute 17
+    if ($report -cnotmatch ' field=registry id=[0-9a-f]{32} created=1 ' -or
+        $before -cne (Get-TreeSnapshot $App) -or (Get-ItemProperty -LiteralPath $fixtureKey).DisplayVersion -cne '0.0.99') {
+        throw 'Changed installation despite removal version drift'
+    }
+    Assert-UserPath $path (Read-UserPath) @()
+    Set-ItemProperty -LiteralPath $fixtureKey -Name DisplayVersion -Value $version
+}
+
+function Assert-ReceiptRetry([string] $Case, [string] $Text, [string] $Id) {
+    $verb = if ($Case -eq 'plan-reread') { 'entries-plan' } else { 'entries-commit' }
+    $retry = if ($Case -eq 'commit-sync-twice') { '18' } else { '0' }
+    $attempts = [regex]::Matches($Text, "REFMAINT1 cmd=$verb code=([0-9]+) [^\r\n]+")
+    if ($attempts.Count -ne 2 -or $attempts[0].Groups[1].Value -cne '18' -or $attempts[1].Groups[1].Value -cne $retry) {
+        throw 'Expected one identical receipt retry'
+    }
+    foreach ($attempt in $attempts) {
+        $errorFrame = "field=state id=$Id created=1 added=0 existed=0 sep=0 desktop=0 menu=0 kept=0 pending=0 os=0"
+        if ($attempt.Groups[1].Value -ceq '18' -and !$attempt.Value.EndsWith($errorFrame)) {
+            throw 'Lost receipt failure binding'
+        }
+    }
+    if ($retry -eq '18' -and $Text.Contains('REFMAINT1 cmd=entries-shortcuts ')) { throw 'Sealed unflushed receipt' }
+}
+
+function Test-ReportRemoval([string] $App, [string] $Case) {
+    $unins = Get-Uninstaller $App $fixtureKey
+    $path = Read-UserPath
+    $id = (Get-ItemProperty -LiteralPath $fixtureKey).RefInstallId
+    $maint = Get-ItemSnapshot "$App\.ref-setup\ref-maint.exe"
+    $launcher = Get-ItemSnapshot "$App\.ref-setup\bin\ref.exe"
+    Set-ItemProperty "HKCU:\$testKey" PathFailure $Case
+    $log = "$root\$Case.log"
+    Invoke-SetupCase $unins ($silent + "/LOG=$log") $anyFailure
+    $text = [IO.File]::ReadAllText($log)
+    if (!$text.Contains("Fixture: $Case remove-plan") -or $text.Contains('REFMAINT1 cmd=remove-execute ') -or
+        $id -cne (Get-ItemProperty -LiteralPath $fixtureKey).RefInstallId -or
+        $unins -cne (Get-Uninstaller $App $fixtureKey) -or
+        $maint -cne (Get-ItemSnapshot "$App\.ref-setup\ref-maint.exe") -or
+        $launcher -cne (Get-ItemSnapshot "$App\.ref-setup\bin\ref.exe")) {
+        throw 'Invalid removal receipt did not stop uninstall'
+    }
+    Assert-Tree $App $fixtureArchive
+    Assert-UserPath $path (Read-UserPath) @()
+    Set-ItemProperty "HKCU:\$testKey" PathFailure ''
+}
+
+function Test-ReceiptCase([string] $Setup, [string] $Case, [string] $Parent) {
+    $app = "$Parent\ref"
+    $bin = "$app\.ref-setup\bin"
+    $maint = "$app\.ref-setup\ref-maint.exe"
+    $git = $Case -in 'git-only', 'ref-existing-git'
+    $badCommit = $Case.StartsWith('report-') -and !$Case.StartsWith('report-remove-')
+    $refPath = 'yes'
+    $expected = @($bin)
+    $exitCode = 0
+    if ($git) {
+        New-Item -Type File -Force "$Parent\git\cmd\git.exe" -Value 'inert' | Out-Null
+        $sentinel = Get-TreeSnapshot "$Parent\git"
+        if ($Case -eq 'git-only') { $refPath = 'no'; Set-TestPath Environment 'C:\Original' }
+        else { Set-TestPath Environment $bin }
+        Set-ItemProperty "HKCU:\$testKey" PathFailure uncertain
+        $exitCode = 20
+        $expected = @()
+    } elseif ($badCommit -or $Case -eq 'init-bound') {
+        if ($badCommit) { Set-ItemProperty "HKCU:\$testKey" PathFailure $Case }
+        $refPath = 'no'
+        $exitCode = 21
+        $expected = @()
+    } elseif ($Case -eq 'commit-sync-twice') {
+        $exitCode = 21
+    } elseif ($Case -eq 'plan-reread') {
+        $exitCode = 20
+        $expected = @()
+    } elseif ($Case -eq 'desktop-occupied') {
+        New-Item -Type File -Path $links[0] -Value 'personal' | Out-Null
+        $desktop = Get-ItemSnapshot $links[0]
+        $exitCode = 20
+    }
+
+    $before = Read-UserPath
+    $old = @(Get-SetupLogs)
+    $request = $silent + @('/LOG', "/ROOT=$Parent", "/REFPATH=$refPath", '/PORTABLEGIT=no', '/GITPATH=no')
+    Invoke-SetupCase $Setup $request $exitCode
+    $text = Read-NewSetupLog $old
+    $id = (Get-ItemProperty -LiteralPath $fixtureKey).RefInstallId
+    if ($id -cnotmatch '\A[0-9a-f]{32}\z') { throw 'Missing receipt identity' }
+    if ($git) {
+        if (!$text.Contains("Fixture: $Case PlanPath")) { throw 'Missing isolated Git PATH plan' }
+        $before = @{ Kind = 'String'; Raw = 'C:\Concurrent' }
+    }
+    Assert-UserPath $before (Read-UserPath) $expected
+    if ($Case -eq 'init-bound') {
+        $failed = "REFMAINT1 cmd=init code=18 field=state id=$id created=1 added=0 existed=0 sep=0 desktop=0 menu=0 kept=0 pending=0 os=0"
+        if (!$text.Contains($failed) -or (Test-Path "$app\ref.exe")) { throw 'Expected bound but unpublished init' }
+        $plan = Invoke-Probe $maint remove-plan 0
+        if ($plan -cnotmatch ' created=1 added=0 existed=0 sep=0 desktop=0 menu=0 kept=0 pending=1 os=0\r?\n\z') {
+            throw 'Unexpected empty-generation removal plan'
+        }
+        Test-DisplayDrift $app
+        Uninstall-Test $app
+        Assert-UserPath $before (Read-UserPath) @()
+        return
+    }
+
+    Assert-Generation $app '0.0.1' $fixtureKey
+    Assert-Tree $app $fixtureArchive
+    if ($exitCode -eq 20) { Invoke-Probe "$app\ref-gui.exe" '--report' 42 | Out-Null }
+    if ($Case -in 'commit-sync-once', 'commit-sync-twice', 'plan-reread') { Assert-ReceiptRetry $Case $text $id }
+    if ($badCommit -and !$text.Contains("Fixture: $Case entries-commit")) { throw 'Missed invalid commit report' }
+    $added = [int]($expected.Count -eq 1)
+    $selected = [int]($Case -eq 'menu-junction')
+    $read = Invoke-Probe $maint entries-read 0
+    $flags = "created=1 added=$added existed=0 sep=0 desktop=$selected menu=$selected kept=0 pending=0 os=0"
+    if ($read.TrimEnd() -cne "REFMAINT1 cmd=entries-read code=0 field=none id=$id $flags") { throw 'Wrong entry flags' }
+    if ($Case.StartsWith('report-')) { Test-ReportRemoval $app $Case }
+    if ($Case -eq 'desktop-occupied' -and
+        $text -cnotmatch "REFMAINT1 cmd=entries-shortcuts code=14 field=desktop id=$id created=1 added=0 existed=0 sep=0 desktop=0 menu=0 kept=0 pending=0 os=(80|183)\b") {
+        throw 'Expected a bound desktop name conflict'
+    }
+    if ($Case -eq 'menu-junction') {
+        Assert-Shortcuts $app
+        $menu = "$root\menu\ref"
+        $backup = "$root\saved-menu"
+        [IO.Directory]::Move($menu, $backup)
+        $original = Get-TreeSnapshot $backup
+        New-Item -Type Junction -Path $menu -Target $backup | Out-Null
+        $junction = Get-ItemSnapshot $menu
+    }
+    Uninstall-Test $app
+    Assert-UserPath $before (Read-UserPath) @()
+    if ($git -and $sentinel -cne (Get-TreeSnapshot "$Parent\git")) { throw 'Changed adjacent Git' }
+    if ($Case -eq 'desktop-occupied') {
+        if ($desktop -cne (Get-ItemSnapshot $links[0])) { throw 'Lost occupied desktop name' }
+        Remove-Item -LiteralPath $links[0]
+    }
+    if ($Case -eq 'menu-junction') {
+        if ((Test-Path $links[0]) -or $original -cne (Get-TreeSnapshot $backup) -or
+            $junction -cne (Get-ItemSnapshot $menu)) { throw 'Followed or removed menu junction' }
+        [IO.Directory]::Delete($menu)
+    }
+    Set-ItemProperty "HKCU:\$testKey" PathFailure ''
+}
+
 function Invoke-OwnershipCase([string] $Setup, [string] $Target, [string] $FixtureRoot, [string] $Case) {
     $parent = "$FixtureRoot\$Case"
     $app = "$parent\ref"
@@ -992,6 +1155,10 @@ function Invoke-OwnershipCase([string] $Setup, [string] $Target, [string] $Fixtu
     $expected = @($bin)
     $exitCode = 0
     Set-TestPath Environment $null
+    if ($Case -in $receiptCases) {
+        Test-ReceiptCase $Setup $Case $parent
+        return
+    }
     switch ($Case) {
         'existing' {
             New-Item -Type Directory $app | Out-Null
@@ -1036,6 +1203,12 @@ function Invoke-OwnershipCase([string] $Setup, [string] $Target, [string] $Fixtu
         return
     }
     Assert-Generation $app '0.0.1' $fixtureKey
+    if ($Case -in 'existing', 'shortcuts') {
+        $created = [int]($Case -ne 'existing')
+        $locked = [IO.File]::Open("$control\run.lock", 'Open', 'Read', 'Read')
+        try { $busy = Invoke-Probe "$control\ref-maint.exe" check 12 } finally { $locked.Dispose() }
+        if ($busy -cnotmatch " created=$created .* os=32\r?\n\z") { throw 'Lost lock failure binding' }
+    }
     if ($Case -in $handoffCases) {
         $installId = (Get-ItemProperty -LiteralPath $fixtureKey).RefInstallId
         $text = Read-NewSetupLog $oldLogs
@@ -1070,6 +1243,7 @@ function Invoke-OwnershipCase([string] $Setup, [string] $Target, [string] $Fixtu
         }
         Assert-UserPath $before (Read-UserPath) $expected
         Assert-Tree $app $fixtureArchive
+        Test-DisplayDrift $app
     }
     if ($Case -in $transactionCases) { Test-Generations $app $Case }
     Uninstall-Test $app -Notify:($Case -eq 'notify')
@@ -1794,6 +1968,14 @@ New-Item -Type Directory "$root\desktop", "$root\menu" | Out-Null
 $machinePath = [Environment]::GetEnvironmentVariable('Path', 'Machine')
 $userPath = Read-UserPath Environment
 if ($RealArchive) { Test-Production }
+Invoke-ExactTest maint-tests 'cli::tests::fixed_report'
+foreach ($name in 'txn::tests::remove_twice', 'txn::tests::ready_gate', 'txn::tests::plan_matrix',
+         'store::tests::guard_vectors', 'store::tests::interrupt_each_boundary', 'entries::tests::bounded_frames',
+         'entries::tests::interrupt_receipt', 'entries::tests::literal_link_target',
+         'entries::tests::menu_requires_both_verified_targets_and_the_original_directory',
+         'entries::tests::shortcut_parent_changed') {
+    Invoke-ExactTest ref_win_install $name
+}
 Invoke-ExactTest ref_win_install 'entries::tests::fixture_uses_only_compiled_folders_and_serializes_in_memory'
 Invoke-ExactTest ref_win_install 'entries::tests::same_bytes_or_same_id_alone_do_not_authorize_deletion'
 Test-Launcher
@@ -1818,12 +2000,20 @@ foreach ($case in 'control:none','init:none','post:none','publish:none',
 Test-GitRace $gitSetups.control git-before
 $handoffCases = 'handoff', 'handoff\portable\docs'
 $transactionCases = @('generations', 'lost_latest', 'decision_reentry', 'rollback_positions', 'work_residue') + $handoffCases
+$receiptCases = 'init-bound', 'commit-sync-once', 'commit-sync-twice', 'plan-reread', 'git-only', 'ref-existing-git',
+                'report-no-id', 'report-wrong-id', 'report-created', 'report-flags', 'report-code',
+                'report-remove-desktop', 'report-remove-menu', 'desktop-occupied', 'menu-junction'
 foreach ($case in @('existing', 'machine', 'empty', 'process', 'race', 'write', 'verify', 'notify', 'late-remote') + $transactionCases) {
     Invoke-OwnershipCase $offline $Target $root $case
 }
 Invoke-OwnershipCase $offline $Target $root frozen_removal
 foreach ($item in 'identity.json', 'entries.json', 'work', 'owner.0', 'owner.1') { Test-RemovalTail $item }
-Invoke-OwnershipCase (New-Fixture shortcuts) $Target $root shortcuts
+$shortcuts = New-Fixture shortcuts
+foreach ($case in $receiptCases) {
+    $installer = if ($case -in 'desktop-occupied', 'menu-junction') { $shortcuts } else { $offline }
+    Invoke-OwnershipCase $installer $Target $root $case
+}
+Invoke-OwnershipCase $shortcuts $Target $root shortcuts
 if ($RealArchive) { throw 'Release verification requires reviewed PortableGit evidence' }
 # Pending registration must remain blocked. Only the parent disposes this profile.
 Invoke-OwnershipCase $offline $Target $root uncertain
