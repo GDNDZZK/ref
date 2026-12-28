@@ -8,11 +8,13 @@
 
 import MarkdownIt from 'markdown-it'
 import type { Token } from 'markdown-it'
+import { LOCALES, translate } from '../i18n/index.ts'
 import { colors } from '../theme/generated/theme.ts'
 import { cjkFriendlyPlugin } from './cjkFriendly.ts'
 import { inlineTagsPlugin, startsWithInlineTag } from './inlineTags.ts'
 import { mathEngineVersion, mathPlugin } from './math.ts'
 const TASK_MARKER = /^\[([ xX])\] +/
+const EXTENDED_TASK_MARKER = /^\[([~-])\][ \t]+(?=[^ \t\r\n])/
 const ALIGN_STYLE = /^text-align:\s*(left|center|right)$/
 
 function parser(html: boolean) {
@@ -69,31 +71,68 @@ markdown.renderer.rules.image = (tokens, index) => {
   return `<a href="${href}" target="_blank" rel="noopener noreferrer" title="${href}">${label}</a>`
 }
 
-// `- [x] done` -> a disabled checkbox in front of the item's text.
+function opensItemParagraph(tokens: Token[], index: number): boolean {
+  return (
+    tokens[index]!.type === 'inline' &&
+    tokens[index - 1]!.type === 'paragraph_open' &&
+    tokens[index - 2]!.type === 'list_item_open'
+  )
+}
+
+// Match before inline parsing resolves shortcut references, escapes and entities.
+function markExtendedTasks({ tokens }: { tokens: Token[] }): void {
+  for (let i = 2; i < tokens.length; i++) {
+    if (!opensItemParagraph(tokens, i)) continue
+    const inline = tokens[i]!
+    const marker = EXTENDED_TASK_MARKER.exec(inline.content)
+    if (!marker) continue
+    inline.meta = { ...inline.meta, extendedTaskMark: marker[1] }
+    inline.content = inline.content.slice(marker[0].length)
+  }
+}
+
+function extendedCheckbox(mark: '~' | '-'): string {
+  const taskClass = mark === '~' ? 'task-progress' : 'task-cancelled'
+  const key = mark === '~' ? 'inProgress' : 'cancelled'
+  let label: string
+  try {
+    label = translate(`todo.${key}`)
+  } catch {
+    // Standalone Markdown rendering can run before the app sets up i18n.
+    label = LOCALES.en.todo[key]
+  }
+  return (
+    `<span class="task-checkbox ${taskClass}" role="img" aria-label="${markdown.utils.escapeHtml(label)}">` +
+    '<input type="checkbox" disabled aria-hidden="true"></span> '
+  )
+}
+
 function taskLists(state: {
   tokens: Token[]
   Token: new (type: string, tag: string, nesting: 0 | 1 | -1) => Token
 }): void {
   const { tokens } = state
   for (let i = 2; i < tokens.length; i++) {
+    if (!opensItemParagraph(tokens, i)) continue
     const inline = tokens[i]!
-    const opensItemParagraph =
-      inline.type === 'inline' &&
-      tokens[i - 1]!.type === 'paragraph_open' &&
-      tokens[i - 2]!.type === 'list_item_open'
-    if (!opensItemParagraph) continue
-
-    const first = inline.children?.[0]
-    const marker = first?.type === 'text' ? TASK_MARKER.exec(first.content) : null
-    if (!first || !marker) continue
-
-    first.content = first.content.slice(marker[0].length)
+    const mark = inline.meta?.extendedTaskMark
+    let content: string
+    if (mark === '~' || mark === '-') {
+      content = extendedCheckbox(mark)
+    } else {
+      const first = inline.children?.[0]
+      const marker = first?.type === 'text' ? TASK_MARKER.exec(first.content) : null
+      if (!first || !marker) continue
+      first.content = first.content.slice(marker[0].length)
+      content = `<input class="task-checkbox" type="checkbox" disabled${marker[1] === ' ' ? '' : ' checked'}> `
+    }
     const checkbox = new state.Token('html_inline', '', 0)
-    checkbox.content = `<input class="task-checkbox" type="checkbox" disabled${marker[1] === ' ' ? '' : ' checked'}> `
+    checkbox.content = content
     inline.children!.unshift(checkbox)
     tokens[i - 2]!.attrJoin('class', 'task-list-item')
   }
 }
+markdown.core.ruler.before('inline', 'extended-tasks', markExtendedTasks)
 markdown.core.ruler.after('inline', 'task-lists', taskLists)
 
 // Table cell alignment: `style="text-align:center"` -> `class="align-center"`.
@@ -186,6 +225,7 @@ preview.block.ruler.at('reference', (state, start, end, silent) => {
     state.env = env
   }
 })
+preview.core.ruler.before('inline', 'extended-tasks', markExtendedTasks)
 preview.core.ruler.after('inline', 'escape-html', ({ tokens }) => {
   for (const token of tokens) {
     if (token.type === 'html_block') token.type = 'text'

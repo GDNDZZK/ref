@@ -662,6 +662,8 @@
   },
   "todo": {
     "title": "待办 {done}/{total}",
+    "inProgress": "进行中",
+    "cancelled": "已取消",
     "show": "显示待办清单"
   },
   "config": {

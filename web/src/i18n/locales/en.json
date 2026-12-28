@@ -662,6 +662,8 @@
   },
   "todo": {
     "title": "Todo {done}/{total}",
+    "inProgress": "In progress",
+    "cancelled": "Cancelled",
     "show": "Show the to-do list"
   },
   "config": {

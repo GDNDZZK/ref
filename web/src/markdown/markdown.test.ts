@@ -2,11 +2,14 @@ import { hash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { beforeAll, describe, expect, it } from 'vitest'
+import { effectScope, nextTick, reactive } from 'vue'
 import vectors from '../../../crates/proto/fixtures/markdown-images.json'
+import { createAppI18n } from '../i18n/index.ts'
 import { markdownImageId } from '../model/imagePreviews.ts'
 import { colors } from '../theme/generated/theme.ts'
 import { renderMarkdown, renderPreviewMarkdown } from './markdown.ts'
 import { preloadMathEngine } from './math.ts'
+import { useIncrementalMarkdown } from './useIncrementalMarkdown.ts'
 
 describe('renderMarkdown', () => {
   it('keeps links, code and line breaks unchanged outside preview nodes', () => {
@@ -298,6 +301,135 @@ describe('renderMarkdown', () => {
     )
     expect(html).toContain('<input class="task-checkbox" type="checkbox" disabled> todo')
     expect(html).toContain('<li>plain</li>')
+  })
+
+  it('renders extended tasks in prose and previews', (): void => {
+    const source = [
+      '- [ ] todo',
+      '- [~]\t![one](https://example.org/1.png) **处理** [link](https://example.org/)',
+      '- [X] done',
+      '- [-]  [x] 取消 ![two][pic] <img src=x onerror="alert(1)">',
+      '- plain',
+      '',
+      '[~]: https://example.org/shortcut',
+      '[pic]: ./2.png',
+    ].join('\n')
+    const host = document.createElement('div')
+    const preview = renderPreviewMarkdown(source, false, source)
+    expect(preview.images.map((image) => image.src)).toEqual(['https://example.org/1.png', './2.png'])
+    host.innerHTML = preview.html
+    expect(host.querySelectorAll('[data-preview]')).toHaveLength(2)
+    expect(host.querySelector('[data-preview="0"]')?.textContent).toBe('one')
+    expect(host.querySelector('[data-preview="1"]')?.textContent).toBe('two')
+
+    for (const html of [renderMarkdown(source), preview.html]) {
+      host.innerHTML = html
+      expect(host.querySelectorAll('li.task-list-item')).toHaveLength(4)
+      expect(host.querySelectorAll('input')).toHaveLength(4)
+      expect(host.querySelectorAll('input[type="checkbox"][disabled]')).toHaveLength(4)
+      expect(host.querySelectorAll('input[checked]')).toHaveLength(1)
+      expect(host.querySelector('input[checked]')?.parentElement?.textContent).toContain('done')
+      for (const [status, label] of [
+        ['progress', 'In progress'],
+        ['cancelled', 'Cancelled'],
+      ]) {
+        const box = host.querySelector(`li.task-list-item > span.task-checkbox.task-${status}`)
+        expect(box?.getAttribute('role')).toBe('img')
+        expect(box?.getAttribute('aria-label')).toBe(label)
+        expect(box?.querySelectorAll('input[aria-hidden="true"]')).toHaveLength(1)
+      }
+      expect(host.querySelector('strong')?.textContent).toBe('处理')
+      expect(host.querySelector('a[href="https://example.org/"]')?.textContent).toBe('link')
+      expect(host.querySelector('img, [onerror], [style], s, del')).toBeNull()
+      expect(host.textContent).toContain('<img src=x onerror="alert(1)">')
+      expect(host.textContent).toContain('[x] 取消')
+      expect(host.textContent).not.toMatch(/\[[~-]\]/)
+      expect(html).not.toContain('/shortcut')
+    }
+
+    createAppI18n(['zh-CN'])
+    try {
+      host.innerHTML = renderMarkdown('> 1. [~] 正在处理\n>    - [-] 不再执行')
+      expect(host.querySelector('blockquote ol .task-progress')?.getAttribute('aria-label')).toBe('进行中')
+      expect(host.querySelector('ol ul .task-cancelled')?.getAttribute('aria-label')).toBe('已取消')
+    } finally {
+      createAppI18n(['en'])
+    }
+
+    const css = readFileSync(resolve(process.cwd(), 'src/styles/base.css'), 'utf8')
+    expect(css).toMatch(/\.prose \.task-checkbox\s*\{[^}]*vertical-align: middle;/)
+    expect(css).toMatch(/span\.task-checkbox\s*\{[^}]*display: inline-flex;[^}]*pointer-events: none;/)
+    expect(css).toMatch(/span\.task-checkbox > input\s*\{[^}]*margin: 0;/)
+    expect(css).toMatch(/\.task-progress::after\s*\{[^}]*inset: 1px 50% 1px 1px;[^}]*var\(--agent-blue\)/)
+    expect(css).toMatch(/\.task-cancelled::after\s*\{[^}]*height: 2px;[^}]*var\(--text-muted\)/)
+    expect(css).not.toMatch(/\.task-[^{]+\{[^}]*(?:animation|transition):/)
+  })
+
+  it('keeps non-task markers literal', (): void => {
+    const source = [
+      '[~] paragraph',
+      '',
+      '- middle [-] text',
+      '- \\[~] escaped',
+      '- [&#45;] entity',
+      '- [~]foo',
+      '- [?] unknown',
+      '- [-]\t  \n  next line',
+      '- [~](https://example.org/)',
+      '- [-][ref]',
+      '- ~~删除~~ and `[~] inline`',
+      '- first paragraph\n\n  [-] second paragraph',
+      '- ```\n  - [~] fenced\n  ```',
+      '',
+      '[ref]: https://example.org/ref',
+    ].join('\n')
+    const mixed = `![image](pic)\n\n${source}`
+    for (const html of [renderMarkdown(source), renderPreviewMarkdown(mixed, false, mixed).html]) {
+      expect(html).not.toMatch(/task-list-item|task-checkbox|<input/)
+      expect(html).toContain('[~] paragraph')
+      expect(html).toContain('middle [-] text')
+      expect(html).toContain('[~]foo')
+      expect(html).toContain('[~] escaped')
+      expect(html).toContain('[-] entity')
+      expect(html).toContain('[-] second paragraph')
+      expect(html).toContain('>~</a>')
+      expect(html).toContain('>-</a>')
+      expect(html).toContain('<s>删除</s>')
+      expect(html).toContain('<code>[~] inline</code>')
+      expect(html).toContain('<pre><code>- [~] fenced')
+    }
+  })
+
+  it('streams task markers like full rendering', async (): Promise<void> => {
+    await preloadMathEngine()
+    const state = reactive({ text: '', streaming: true, isDark: false })
+    const scope = effectScope()
+    const segments = scope.run(() => useIncrementalMarkdown(() => state))!
+    async function compare(): Promise<string> {
+      await nextTick()
+      const html = segments.value.map((segment) => segment.html).join('')
+      expect(html).toBe(renderMarkdown(state.text, state.isDark))
+      return html
+    }
+
+    try {
+      for (const char of '- [~] 内容') {
+        state.text += char
+        const html = await compare()
+        expect(html.includes('task-progress')).toBe(state.text.includes('内'))
+      }
+      state.text = '- [-] 内容 $x$\n\n尾段'
+      const light = await compare()
+      expect(light).toContain('task-cancelled')
+      expect(light).not.toContain('task-progress')
+      expect(light).toContain('math-inline')
+      state.isDark = true
+      expect(await compare()).not.toBe(light)
+      state.streaming = false
+      await compare()
+    } finally {
+      scope.stop()
+    }
   })
 
   it('turns images into links with destination URL preview title', () => {

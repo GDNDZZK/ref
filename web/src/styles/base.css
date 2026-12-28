@@ -188,6 +188,32 @@ textarea:focus-visible {
   vertical-align: middle;
 }
 
+.prose span.task-checkbox {
+  display: inline-flex;
+  position: relative;
+  pointer-events: none;
+}
+
+.prose span.task-checkbox > input {
+  margin: 0;
+}
+
+.prose span.task-checkbox::after {
+  content: '';
+  position: absolute;
+}
+
+.prose .task-progress::after {
+  inset: 1px 50% 1px 1px;
+  background: var(--agent-blue);
+}
+
+.prose .task-cancelled::after {
+  inset: calc(50% - 1px) 20% auto;
+  height: 2px;
+  background: var(--text-muted);
+}
+
 .prose a {
   color: var(--accent-text);
   text-decoration: underline;
