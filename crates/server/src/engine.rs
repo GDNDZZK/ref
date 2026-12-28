@@ -1121,9 +1121,101 @@ fn permits_read(api: ApiKind, body: &Value, expected: &Value) -> bool {
     }
 }
 
-/// Unknown extensions (including body overlays) may replace or augment message input.
-fn plain_options(model: &Model) -> bool {
-    model.options.iter().all(|(key, value)| match key.as_str() {
+/// The single encrypted-reasoning selector must be ignored or already implicit.
+fn plain_include(api: ApiKind, model: &Model, value: &Value) -> bool {
+    let Some([item]) = value.as_array().map(Vec::as_slice) else {
+        return false;
+    };
+    if item != "reasoning.encrypted_content" {
+        return false;
+    }
+    match api {
+        ApiKind::OpenAIChat | ApiKind::Anthropic => return true,
+        ApiKind::OpenAIResponses => {}
+    }
+    let opts = &model.options;
+    if opts.get("store").is_some_and(|v| v.as_bool() != Some(false)) {
+        return false;
+    }
+    // Match Responses' first-present, trimmed option lookup. Never use one
+    // spelling to justify the exemption when the other contradicts it.
+    let alias = |camel: &str, snake: &str| {
+        let first = opts.get(camel);
+        let second = opts.get(snake);
+        if first.zip(second).is_some_and(|(a, b)| a != b) {
+            return None;
+        }
+        let name = first
+            .or(second)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        Some(name)
+    };
+    let Some(effort) = alias("reasoningEffort", "reasoning_effort") else {
+        return false;
+    };
+    let Some(summary) = alias("reasoningSummary", "reasoning_summary") else {
+        return false;
+    };
+    (model.reasoning || effort.is_some() || summary.is_some()) && effort != Some("none")
+}
+
+fn plain_temperature(provider: &Provider, model: &Model, value: &Value) -> bool {
+    let opts = &model.options;
+    if opts.get("temperature").is_some_and(|v| v != value)
+        || model.temperature.is_some_and(|t| Value::from(t) != *value)
+    {
+        return false;
+    }
+    match provider.api {
+        // Both forward the same top-level options.temperature scalar verbatim.
+        ApiKind::OpenAIChat | ApiKind::OpenAIResponses => return true,
+        ApiKind::Anthropic => {}
+    }
+    if ["thinking", "effort", "reasoningEffort", "reasoning_effort"]
+        .iter()
+        .any(|key| opts.contains_key(*key))
+    {
+        return false;
+    }
+    // Anthropic only forwards Model.temperature, and may suppress it based on
+    // model id. Probe that scalar alone, never real input or arbitrary options.
+    let canonical = Model {
+        id: model.id.clone(),
+        options: Default::default(),
+        temperature: value.as_f64(),
+        ..*model
+    };
+    let shell = ref_llm::Request {
+        system: vec![],
+        messages: vec![],
+        tools: vec![],
+        session_id: String::new(),
+    };
+    ref_llm::build_body(provider, &canonical, &shell)
+        .is_ok_and(|body| body.get("temperature") == Some(value))
+}
+
+/// Unknown extensions may replace or augment message input. Check both overlays
+/// independently: a later override cannot make an opaque source trustworthy.
+fn plain_options(provider: &Provider, model: &Model) -> bool {
+    let mut temperature: Option<&Value> = None;
+    let known = model.options.iter().all(|(key, value)| match key.as_str() {
+        "include" => plain_include(provider.api, model, value),
+        "body" | "extraBody" => {
+            let Some(fields) = value.as_object().filter(|fields| fields.len() == 1) else {
+                return false;
+            };
+            let Some(t) = fields.get("temperature") else {
+                return false;
+            };
+            if !t.as_f64().is_some_and(f64::is_finite) || temperature.is_some_and(|v| v != t) {
+                return false;
+            }
+            temperature = Some(t);
+            true
+        }
         "temperature" | "topP" | "top_p" | "topK" | "top_k" | "max_tokens" | "max_output_tokens"
         | "max_completion_tokens" | "seed" => value.is_number(),
         "store" | "parallelToolCalls" | "parallel_tool_calls" | "disableParallelToolUse"
@@ -1139,19 +1231,28 @@ fn plain_options(model: &Model) -> bool {
             })
         }),
         _ => false,
-    })
+    });
+    known && temperature.is_none_or(|t| plain_temperature(provider, model, t))
 }
 
-pub(crate) fn snapshot_scope(st: &SessionState, model: &Model) -> ErrorScope {
-    if st.window_start_seq > 0 || !plain_options(model) {
-        ErrorScope::Protected
-    } else {
+pub(crate) fn option_scope(provider: &Provider, model: &Model) -> ErrorScope {
+    if plain_options(provider, model) {
         ErrorScope::Plain
+    } else {
+        ErrorScope::Protected
     }
 }
 
-fn request_scope(st: &SessionState, model: &Model, draft: &ChatDraft) -> ErrorScope {
-    snapshot_scope(st, model).join(draft.scope)
+pub(crate) fn snapshot_scope(st: &SessionState, options: ErrorScope) -> ErrorScope {
+    if st.window_start_seq > 0 {
+        ErrorScope::Protected
+    } else {
+        options
+    }
+}
+
+fn request_scope(st: &SessionState, options: ErrorScope, draft: &ChatDraft) -> ErrorScope {
+    snapshot_scope(st, options).join(draft.scope)
 }
 
 async fn build_request(
@@ -1165,10 +1266,11 @@ async fn build_request(
         tools: prep.tools.iter().map(|e| e.def.clone()).collect(),
         session_id: s.id.clone(),
     };
+    let options = option_scope(&prep.provider, &prep.model);
     let (draft, scope) = {
         let st = s.lock();
         let draft = draft(&st.messages, prep.model.images);
-        let scope = request_scope(&st, &prep.model, &draft);
+        let scope = request_scope(&st, options, &draft);
         (draft, scope)
     };
     let show_paths = !draft.slots.is_empty()
@@ -2432,13 +2534,159 @@ mod tests {
 
     #[test]
     fn opaque_inputs_cannot_prove_plain_text() {
-        let mut model = wire_prep(ref_llm::ApiKind::OpenAIChat).model;
+        use ref_llm::ApiKind::{Anthropic, OpenAIChat, OpenAIResponses};
+        use ref_llm::{ChatMessage, Model, Request, UserContent, build_body};
+        use serde_json::Value;
+
+        let super::Prep { provider, mut model, .. } = wire_prep(OpenAIChat);
         model.options.insert("temperature".into(), json!(0.3));
-        assert!(super::plain_options(&model));
+        assert!(super::plain_options(&provider, &model));
         for key in ["input", "messages", "body", "extraBody", "previous_response_id"] {
             model.options.insert(key.into(), json!({}));
-            assert!(!super::plain_options(&model));
+            assert!(!super::plain_options(&provider, &model));
             model.options.remove(key);
+        }
+
+        let req = Request {
+            system: vec!["test".into()],
+            messages: vec![ChatMessage::User(vec![UserContent::Text("question".into())])],
+            tools: vec![],
+            session_id: "fixed-session".into(),
+        };
+        let include = json!(["reasoning.encrypted_content"]);
+        for api in [OpenAIChat, OpenAIResponses, Anthropic] {
+            let super::Prep { provider, mut model, .. } = wire_prep(api);
+            model.id = "m".into();
+            let wire = |m: &Model| {
+                build_body(&provider, m, &req).unwrap_or_else(|_| panic!("diagnostic wire"))
+            };
+            // Compare the entire body against the ordinary spelling. The same
+            // session is important: Responses generates a prompt cache key.
+            let equivalent = |reasoning, options: Value, sampling: bool| {
+                let mut candidate = model.clone();
+                candidate.reasoning = reasoning;
+                candidate.options = options.as_object().unwrap().clone();
+                let mut ordinary = candidate.clone();
+                ordinary.options.remove("include");
+                ordinary.options.remove("body");
+                ordinary.options.remove("extraBody");
+                if sampling {
+                    if api == Anthropic {
+                        ordinary.temperature = Some(0.3);
+                    } else {
+                        ordinary.options.insert("temperature".into(), json!(0.3));
+                    }
+                }
+                assert!(super::plain_options(&provider, &ordinary));
+                let body = wire(&candidate);
+                assert!(body == wire(&ordinary));
+                if sampling {
+                    assert!(body["temperature"] == json!(0.3));
+                } else {
+                    assert!(body.get("temperature").is_none());
+                }
+                if api == OpenAIResponses && options.get("include").is_some() {
+                    assert!(body["include"] == include);
+                } else {
+                    assert!(body.get("include").is_none());
+                }
+                assert!(super::plain_options(&provider, &candidate));
+            };
+            equivalent(true, json!({"store":false,"include":include}), false);
+            equivalent(false, json!({"body":{"temperature":0.3}}), true);
+            equivalent(false, json!({"extraBody":{"temperature":0.3}}), true);
+            equivalent(true, json!({"include":include,"body":{"temperature":0.3},
+                                    "extraBody":{"temperature":0.3}}), true);
+            let rejected = |reasoning, options: Value| {
+                let mut m = model.clone();
+                m.reasoning = reasoning;
+                m.options = options.as_object().unwrap().clone();
+                assert!(!super::plain_options(&provider, &m));
+            };
+            for bad in [
+                json!(null), json!([]), json!("reasoning.encrypted_content"), json!([false]),
+                json!(["other"]), json!(["reasoning.encrypted_content","other"]),
+                json!(["reasoning.encrypted_content","reasoning.encrypted_content"]),
+            ] {
+                rejected(true, json!({"include":bad}));
+            }
+            for key in ["body", "extraBody"] {
+                for bad in [
+                    json!(null), json!(false), json!([]), json!({}), json!({"include":include}),
+                    json!({"temperature":null}), json!({"temperature":true}),
+                    json!({"temperature":"0.3"}), json!({"temperature":{"input":[]}}),
+                    json!({"temperature":0.3,"top_p":0.5}), json!({"temperature":0.3,"messages":[]}),
+                ] {
+                    rejected(true, json!({(key):bad,"include":include}));
+                }
+            }
+            for key in [
+                "messages", "input", "instructions", "system", "previousResponseId",
+                "previous_response_id", "tools", "unknown",
+            ] {
+                rejected(true, json!({(key):"external","include":include,"body":{"temperature":0.3}}));
+            }
+            for bad in [
+                json!({"extraBody":{"temperature":0.5},"body":{"temperature":0.3}}),
+                json!({"extraBody":{"temperature":null},"body":{"temperature":0.3}}),
+                json!({"extraBody":{"input":[]},"body":{"temperature":0.3}}),
+                json!({"temperature":0.5,"body":{"temperature":0.3}}),
+                json!({"store":"false","include":include}),
+            ] {
+                rejected(true, bad);
+            }
+            let mut sampled = model.clone();
+            sampled.options.insert("body".into(), json!({"temperature":0.3}));
+            sampled.temperature = Some(0.5);
+            assert!(!super::plain_options(&provider, &sampled));
+            sampled.temperature = Some(0.3);
+            sampled.options.insert("temperature".into(), json!(0.3));
+            assert!(super::plain_options(&provider, &sampled));
+            if api == OpenAIResponses {
+                for base in [
+                    json!({"reasoningEffort":"high","reasoningSummary":"auto"}),
+                    json!({"reasoning_effort":" high "}),
+                    json!({"reasoning_summary":" auto "}),
+                    json!({"reasoningEffort":" ","reasoningSummary":"auto"}),
+                    json!({"reasoningEffort":"high","reasoning_effort":"high"}),
+                ] {
+                    let mut options = base;
+                    options["include"] = include.clone();
+                    equivalent(false, options, false);
+                }
+                rejected(false, json!({"include":include}));
+                rejected(false, json!({"reasoningEffort":" ","include":include}));
+                rejected(false, json!({"effort":"high","include":include}));
+                rejected(true, json!({"store":true,"include":include}));
+                rejected(true, json!({"reasoning_effort":" none ","include":include}));
+                rejected(true, json!({"reasoningEffort":"high","reasoning_effort":"none","include":include}));
+                rejected(true, json!({"reasoningSummary":"auto","reasoning_summary":" ","include":include}));
+                equivalent(false, json!({"reasoningEffort":"high","reasoningSummary":"auto",
+                                         "include":include,"body":{"temperature":0.3}}), true);
+            } else {
+                equivalent(false, json!({"include":include}), false);
+            }
+            if api == Anthropic {
+                rejected(false, json!({"body":{"temperature":9007199254740993_u64}}));
+                for key in ["effort", "reasoningEffort", "reasoning_effort"] {
+                    rejected(false, json!({(key):"high","body":{"temperature":0.3}}));
+                }
+                rejected(false, json!({"thinking":{"type":"disabled"},"body":{"temperature":0.3}}));
+                for (id, options) in [
+                    ("claude-opus-4-7", json!({})),
+                    ("m", json!({"thinking":{"type":"enabled"}})),
+                ] {
+                    let mut m = model.clone();
+                    m.id = id.into();
+                    m.options = options.as_object().unwrap().clone();
+                    m.temperature = Some(0.3);
+                    assert!(wire(&m).get("temperature").is_none());
+                    m.temperature = None;
+                    m.options.insert("body".into(), json!({"temperature":0.3}));
+                    assert!(wire(&m)["temperature"] == json!(0.3));
+                    assert!(!super::plain_options(&provider, &m));
+                }
+            }
         }
     }
 

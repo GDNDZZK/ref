@@ -263,10 +263,11 @@ async fn summarize(
     inherited: ErrorScope,
 ) -> Result<String, String> {
     let cs = setup(prep)?;
+    let options = crate::engine::option_scope(&cs.provider, &cs.model);
     let (history, mut scope) = {
         let st = s.lock();
         let (history, tail) = st.messages.split_at(upto.min(st.messages.len()));
-        let mut scope = inherited.join(snapshot_scope(&st, &cs.model));
+        let mut scope = inherited.join(snapshot_scope(&st, options));
         for msg in tail {
             scope = scope.join(ErrorScope::message(msg));
         }
