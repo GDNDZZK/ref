@@ -15,6 +15,7 @@ Rectangle {
 	property real maxHeight: 400
 	property bool readOnly: false
 	property bool dockScrollable: false
+	readonly property Flickable viewport: choices
 	signal revealRequested(Item viewport)
 	signal interacted()
 

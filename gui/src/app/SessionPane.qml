@@ -63,7 +63,7 @@ Item {
 		return p.x >= 0 && p.y >= 0 && p.x <= item.width && p.y <= item.height
 	}
 	function isInteractiveItem(item, scenePos, allowStatusLineBlank = false) {
-		if (!item || !item.visible || item.opacity <= 0 || item === pane)
+		if (!item || !item.visible || item.opacity <= 0 || item === pane || item === touchEdges)
 			return false
 		const name = item.objectName ?? ""
 		if (name === "composerLoader" || name === "readOnlyQueueLoader")
@@ -643,6 +643,46 @@ Item {
 				dockScrollable: dock.scrollable
 				readOnly: true
 				knownSessions: Workspace.knownSessions
+			}
+		}
+	}
+
+	// StopAtBounds gives an outward touch drag to the next Flickable. Only stop it at
+	// the last local edge, before it starts moving the tile grid.
+	Item {
+		id: touchEdges
+		anchors.fill: dock
+		DragHandler {
+			id: edgeDrag
+			target: null
+			enabled: !pane.lightboxShowing
+			acceptedDevices: PointerDevice.TouchScreen
+			grabPermissions: PointerHandler.CanTakeOverFromItems
+			xAxis.enabled: false
+			yAxis.enabled: edgeDrag.active || (edgeDrag.atTop && edgeDrag.deltaY > 0) || (edgeDrag.atBottom && edgeDrag.deltaY < 0)
+			readonly property real deltaY: centroid.scenePosition.y - centroid.scenePressPosition.y
+			property bool atTop: false
+			property bool atBottom: false
+
+			function innerView(pos: point): Flickable {
+				if (pane.itemContainsScenePos(questionCard.viewport, pos))
+					return questionCard.viewport
+				const composer = composerLoader.item as Composer
+				if (composer && pane.itemContainsScenePos(composer.inputViewport, pos))
+					return composer.inputViewport
+				const strip = readOnlyQueueLoader.item as QueueStrip
+				const queue = composer ? composer.queueViewport : strip?.viewport
+				return pane.itemContainsScenePos(queue, pos) ? queue : null
+			}
+
+			onGrabChanged: (transition, eventPoint) => {
+				if (transition !== PointerDevice.GrabPassive)
+					return
+				const view = innerView(eventPoint.scenePosition)
+				const innerScrolls = !!view && view.interactive && !(view.atYBeginning && view.atYEnd)
+				const local = dock.scrollable || innerScrolls
+				atTop = local && (!innerScrolls || view.atYBeginning) && (!dock.scrollable || dock.atYBeginning)
+				atBottom = local && (!innerScrolls || view.atYEnd) && (!dock.scrollable || dock.atYEnd)
 			}
 		}
 	}

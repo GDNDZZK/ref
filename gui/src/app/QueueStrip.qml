@@ -16,6 +16,7 @@ Rectangle {
 	required property var model
 	property bool readOnly: false
 	property bool dockScrollable: false
+	readonly property Flickable viewport: list
 	property var knownSessions: ({})
 	readonly property real targetHeight: Math.min(list.count, queueMaxRows) * queueRowHeight
 	property bool ready: false

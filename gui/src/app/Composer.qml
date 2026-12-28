@@ -14,6 +14,8 @@ Item {
 	required property ChatSession session
 	required property real heightBudget
 	property bool dockScrollable: false
+	readonly property Flickable inputViewport: inputScroller.target
+	readonly property Flickable queueViewport: queueStrip.viewport
 	readonly property ComposerModel model: session.composer
 	// Whether the input box is there (a split-view tile shows it only while focused). Hidden, it
 	// keeps everything it holds; the queue strip above it stays.

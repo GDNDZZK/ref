@@ -11291,11 +11291,20 @@ void TestMainWindow::splitLongQuestionScrollsInsideCard()
 	QTRY_COMPARE(s.offset(s.choices), 0.0);
 	QTRY_VERIFY(findItem(s.choices, [](QQuickItem* item) { return item->property("text").toString() == u"One, Two"_s; }));
 	auto* submit = findItem(s.card, [](QQuickItem* item) { return item->property("filled").toBool(); });
-	QVERIFY(submit && s.inside(submit, s.card));
+	QVERIFY(submit && submit != dismiss);
+	// The submit button becomes visible before Row has laid out the two buttons.
+	QTRY_VERIFY(s.inside(submit, s.card) && s.inside(submit, s.pane) && s.inside(dismiss, s.card)
+	            && s.rect(dismiss, s.card).right() < s.rect(submit, s.card).left());
+	QSignalSpy submitted(prompt, &refgui::session::QuestionPrompt::submitRequested);
+	QSignalSpy dismissed(prompt, &refgui::session::QuestionPrompt::dismissRequested);
 	s.click(submit);
+	QCOMPARE(dismissed.size(), 0);
+	QCOMPARE(submitted.size(), 1);
 	QTRY_COMPARE(s.f.stub.questionReplies().size(), 1);
 	QVERIFY(!submit->isEnabled());
 	s.click(submit);
+	QCOMPARE(submitted.size(), 1);
+	QCOMPARE(dismissed.size(), 0);
 	s.f.stub.pushQuestionResolved(s.id, u"multi"_s);
 	QTRY_VERIFY(!prompt->isActive());
 	QCOMPARE(s.f.stub.questionReplies().size(), 1);
@@ -11315,8 +11324,10 @@ void TestMainWindow::splitLongQuestionScrollsInsideCard()
 	QVERIFY(!popup->isVisible() && !popup->property("open").toBool());
 	QVERIFY(s.inside(dismiss, s.pane));
 	s.click(dismiss);
+	QCOMPARE(dismissed.size(), 1);
 	QTRY_COMPARE(s.f.stub.questionReplies().size(), 2);
 	QCOMPARE(s.f.stub.questionReplies().last().value(u"call_id"_s).toString(), u"interrupt"_s);
+	QVERIFY(s.f.stub.questionReplies().last().value(u"answers"_s).isNull());
 	QCOMPARE(s.session->composer()->text(), u"/"_s);
 	s.f.stub.pushQuestionResolved(s.id, u"interrupt"_s);
 	QTRY_VERIFY(s.editor->hasActiveFocus() && popup->property("open").toBool());
@@ -11582,18 +11593,25 @@ void TestMainWindow::splitLocalScrollDoesNotMoveGrid()
 			QTest::qWait(30); // deliver separate touch frames
 		}
 		QTest::touchEvent(s.window, screen.get()).release(0, point, s.window);
-		QTRY_VERIFY(!s.choices->property("moving").toBool() && !s.dock->property("moving").toBool() && !s.outer->property("moving").toBool());
+		QTRY_VERIFY2(!s.choices->property("moving").toBool() && !s.dock->property("moving").toBool() && !s.outer->property("moving").toBool(),
+		             qPrintable(u"moving: choices=%1 dock=%2 grid=%3"_s.arg(s.choices->property("moving").toString(),
+		                                                                      s.dock->property("moving").toString(),
+		                                                                      s.outer->property("moving").toString())));
 		checkGrid();
 	};
 	swipe(s.center(s.choices), 1); // past the beginning
+	QVERIFY(!QTest::currentTestFailed());
 	QCOMPARE(s.offset(s.choices), 0.0);
 	swipe(s.center(s.choices), -1);
+	QVERIFY(!QTest::currentTestFailed());
 	QVERIFY(s.offset(s.choices) > 0);
 	s.pixels(s.choices, -10000);
 	QTRY_VERIFY(s.choices->property("atYEnd").toBool());
 	swipe(s.center(s.choices), -1); // past the end
+	QVERIFY(!QTest::currentTestFailed());
 	QVERIFY(s.choices->property("atYEnd").toBool());
 	swipe(s.center(s.choices), 1);
+	QVERIFY(!QTest::currentTestFailed());
 	QVERIFY(!s.choices->property("atYEnd").toBool());
 	s.pixels(s.choices, 10000);
 	auto* bar = findByTypePrefix(s.choices, "ThemedScrollBar");
@@ -11619,6 +11637,7 @@ void TestMainWindow::splitLocalScrollDoesNotMoveGrid()
 	QTRY_VERIFY(s.offset(s.dock) > 0);
 	QTRY_VERIFY(s.dock->property("atYEnd").toBool());
 	swipe(s.dock->mapToScene(QPointF(8, s.dock->height() / 2)).toPoint(), -1);
+	QVERIFY(!QTest::currentTestFailed());
 	QVERIFY(s.dock->property("atYEnd").toBool());
 	s.session->composer()->restoreDraft(s.body(), {});
 	QTRY_VERIFY(view->property("contentHeight").toReal() > view->height());
