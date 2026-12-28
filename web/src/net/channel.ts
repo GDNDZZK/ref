@@ -182,8 +182,13 @@ export function channelTransport(
       },
       closed: (code, reason) => {
         if (phase === 'over') return
-        if (code === CLOSE_KEY_REJECTED) keys.rejected()
+        const awaitingConfirmation = phase === 'frame0' && !info
         phase = 'over'
+        if (code === CLOSE_KEY_REJECTED) {
+          if (!awaitingConfirmation) return handlers.closed('connection closed')
+          keys.rejected()
+          return handlers.closed('key rejected')
+        }
         if (info && code === CLOSE_UPSTREAM_LIMIT) return handlers.closed('upstream limit', 'limit')
         if (info && code === CLOSE_BRIDGE_BUSY) return handlers.closed('bridge busy', 'busy')
         handlers.closed(reason || `closed (${code})`)
