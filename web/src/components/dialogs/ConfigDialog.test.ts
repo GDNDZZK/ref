@@ -1152,6 +1152,42 @@ describe('ConfigDialog', () => {
     wrapper.unmount()
   })
 
+  it.each([
+    new RefError('sensitive-data'),
+    new RefError('sensitive-data', 'config_conflict'),
+    new RefError('sensitive-data', 'future'),
+    new RefResponseError('sensitive-data', 'future'),
+    new TypeError('sensitive-data'),
+  ])('unconfirmed save never continues #%#', async (error) => {
+    const { wrapper, saveConfigFile, getConfigFiles, notices, reloadConfig } = await setup(subscribed())
+    const name = wrapper.get('input[placeholder="e.g. Work, Local"]')
+    await name.setValue('Unsaved')
+    await wrapper.get('select.profile-select').setValue('ref.json.1.bak')
+    saveConfigFile.mockRejectedValueOnce(error)
+    await wrapper.get('.prompt-bar button:last-child').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('sensitive-data')
+    expect(wrapper.text()).toContain('Save not confirmed')
+    expect((name.element as HTMLInputElement).value).toBe('Unsaved')
+    await shortcut('s')
+    expect(saveConfigFile).toHaveBeenCalledExactlyOnceWith('ref.json', expect.any(String), '/work', 'r1', [])
+    expect(getConfigFiles).toHaveBeenCalledTimes(1)
+    expect(reloadConfig).not.toHaveBeenCalled()
+    expect(notices.notices).toEqual([])
+    wrapper.unmount()
+  })
+
+  it('does not infer a write from an uncertain preview', async () => {
+    const { wrapper, previewConfigReset, saveConfigFile } = await setup(subscribed())
+    previewConfigReset.mockRejectedValueOnce(new RefResponseError('sensitive-data', 'config_commit_unknown'))
+    await wrapper.get('[role="listitem"] button').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).not.toMatch(/sensitive-data|Save not confirmed|Undo reset/)
+    expect(wrapper.text()).toContain('Modified: 1')
+    expect(saveConfigFile).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
   it('locks writes on a lost or explicitly uncertain save and retains the draft', async () => {
     for (const error of [new RefError('lost'), new RefResponseError('unknown', 'config_commit_unknown')]) {
       const { wrapper, saveConfigFile } = await setup(subscribed())

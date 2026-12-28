@@ -162,6 +162,76 @@ describe('RefConnection', () => {
     await expect(request).rejects.toMatchObject({ message: 'gone', code: 'no_pending_question' })
   })
 
+  const configRequests = [
+    { op: 'save_config_file' as const, file: 'ref.json', content: '{}', release_ids: [] },
+    {
+      op: 'preview_config_reset' as const,
+      file: 'ref.json',
+      content: '{}',
+      release_ids: [],
+      target: { kind: 'all' as const },
+      expected_revision: 'r',
+    },
+  ]
+  const malformed = [
+    {},
+    { ok: 'false' },
+    { ok: true },
+    { ok: true, result: [] },
+    { ok: true, result: null },
+    { ok: true, result: 1 },
+    { ok: true, result: {}, error: 'sensitive-data' },
+    { ok: true, result: {}, code: 'config_stale' },
+    { ok: false, result: {} },
+    { ok: false, result: false },
+    { ok: false, error: { toString: null } },
+    { ok: false, error: [] },
+    { ok: false, code: {} },
+    { ok: false, code: '' },
+  ]
+  it.each(configRequests.flatMap((request) => malformed.map((frame) => ({ request, frame }))))(
+    'settles malformed config replies once #%#',
+    async ({ request, frame }) => {
+      const env = setup()
+      const socket = await openFully(env)
+      const failed = env.connection.request(request)
+      const ping = env.connection.request({ op: 'ping' })
+      const id = socket.sent[1]!['id']
+      socket.serverSends({ kind: 'response', id, ...frame })
+      socket.respond(id)
+      socket.respond(socket.sent[2]!['id'], [])
+      await expect(failed).rejects.toMatchObject({ message: 'invalid response', code: undefined })
+      await expect(failed).rejects.not.toBeInstanceOf(RefResponseError)
+      await expect(ping).resolves.toEqual([])
+      expect(env.errors).toHaveLength(1)
+      expect(env.connection.state).toBe('open')
+    },
+  )
+
+  it.each(configRequests)('matches only the live config request #%#', async (request) => {
+    const env = setup()
+    const socket = await openFully(env)
+    const first = env.connection.request(request)
+    const second = env.connection.request(request)
+    const id = socket.sent[1]!['id']
+    socket.respond(String(id))
+    socket.serverSends({ kind: 'response', ok: false })
+    socket.serverSends({ kind: 'unknown', id })
+    socket.serverSends('not json')
+    socket.serverSends({ kind: 'response', id, ok: false, result: null, error: null })
+    await expect(first).rejects.toBeInstanceOf(RefResponseError)
+    await expect(first).rejects.toMatchObject({ code: undefined })
+    socket.serverSends({ kind: 'response', id: socket.sent[2]!['id'], ok: false, code: 'future' })
+    await expect(second).rejects.toBeInstanceOf(RefResponseError)
+    await expect(second).rejects.toMatchObject({ code: 'future' })
+    const lost = env.connection.request(request)
+    socket.handlers.closed('gone')
+    socket.respond(socket.sent[3]!['id'])
+    await expect(lost).rejects.not.toBeInstanceOf(RefResponseError)
+    expect(env.errors).toHaveLength(4)
+    env.connection.close()
+  })
+
   it('rejects requests while not connected', async () => {
     const env = setup()
     await expect(env.connection.request({ op: 'ping' })).rejects.toThrow('not connected')
