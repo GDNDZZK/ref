@@ -338,6 +338,7 @@ impl Channel {
             if event.is_null() {
                 return Err(NotSent(io::Error::last_os_error()));
             }
+            let event = OwnedHandle::from_raw_handle(event);
             let mut ov = OVERLAPPED { hEvent: event.as_raw_handle(), ..Default::default() };
             let mut handles = [ov.hEvent, null_mut()];
             let pending = &raw mut ov;

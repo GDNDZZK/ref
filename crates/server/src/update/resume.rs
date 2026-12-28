@@ -364,7 +364,10 @@ async fn claim_managed(
             if !verify_result(&feedback, owner, last)? { return Ok(None); }
             break;
         }
-        if !resume.try_exists()? { return Ok(None); }
+        match std::fs::symlink_metadata(&resume) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            other => ensure!(other?.is_file(), "resume replaced during handoff"),
+        }
         ensure!(tokio::time::Instant::now() < until, "restart feedback unconfirmed; inspect the update handoff");
         tokio::time::sleep(super::apply::PROCESS_POLL_INTERVAL).await;
     }
