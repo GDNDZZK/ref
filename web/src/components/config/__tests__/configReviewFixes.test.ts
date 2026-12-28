@@ -1100,7 +1100,13 @@ describe('Visual options JSON editors, inline renames, and ConfigDialog validati
   async function expectSaved(host: DraftDialog, expected: JsonObject, pinned = false): Promise<void> {
     const { saveConfigFile } = host
     if (pinned) {
-      expect(saveConfigFile).toHaveBeenCalledExactlyOnceWith('ref.json', expect.any(String), '/work', 'r1', [])
+      expect(saveConfigFile).toHaveBeenCalledExactlyOnceWith(
+        'ref.json',
+        expect.any(String),
+        '/work',
+        'r1',
+        [],
+      )
     } else {
       expect(saveConfigFile).toHaveBeenCalledExactlyOnceWith('ref.json', expect.any(String), '/work')
     }
@@ -1661,6 +1667,242 @@ describe('Visual options JSON editors, inline renames, and ConfigDialog validati
     })
     wrapper.unmount()
   })
+
+  const removePair = '.kv-row .remove-btn'
+  const blockedPair = '.kv-editor [role="status"]'
+
+  it.each(['env+args', 'environment+paste', 'aliases+rename', 'same-tick', 'pinned'])(
+    'last environment removal keeps an incomplete local card #%#',
+    async (scenario: string): Promise<void> => {
+      const rename = scenario === 'aliases+rename'
+      const paste = scenario === 'environment+paste'
+      const pinned = scenario === 'pinned'
+      const map = { K: 'v' }
+      const a: JsonObject = paste || rename ? { environment: map } : { env: map }
+      if (rename) a.env = { other: 'old' }
+      const mcp = rename ? { a, b: {} } : { a }
+      const host = await mountConfigDialog({ mcp }, 'mcp', pinned ? ['mcp', 'a', 'env'] : undefined)
+      const { wrapper } = host
+      try {
+        await expandCard(host, 'a')
+        const card = () => cardOf(host, 'a')
+        const section = wrapper.getComponent(McpSection)
+        const editor = wrapper.getComponent(KeyValueEditor)
+        const button = card().get(removePair).element as HTMLButtonElement
+        const key = card().get('.key-input').element as HTMLInputElement
+        const value = card().get(valueInput).element as HTMLInputElement
+        const source = rename ? '.rename-row input' : paste ? pasteInput : argDraft
+        const input = card().get(source).element as HTMLInputElement
+        const text = rename ? 'b' : paste ? 'other command' : '--arg'
+        inputEvent(input, text)
+        if (scenario !== 'same-tick') await nextTick()
+        if (rename) {
+          await card().get(source).trigger('blur')
+          expect(card().get('.error').text()).not.toBe('')
+        }
+        button.click()
+        await nextTick()
+        const retained = {
+          updates: section.emitted('update:doc')?.length ?? 0,
+          edits: editor.emitted('update:modelValue')?.length ?? 0,
+          key: wrapper.element.querySelector('.key-input') === key && key.value === 'K',
+          value: wrapper.element.querySelector(valueInput) === value && value.value === 'v',
+          draft: wrapper.element.querySelector(source) === input && input.value === text,
+          hint: wrapper.find(blockedPair).exists(),
+        }
+        if (scenario === 'env+args' || pinned || paste) await shortcut()
+        expect({ ...retained, saves: host.saveConfigFile.mock.calls.length }).toEqual({
+          updates: 0,
+          edits: 0,
+          key: true,
+          value: true,
+          draft: true,
+          hint: true,
+          saves: paste ? 1 : 0,
+        })
+        if (paste) {
+          await expectSaved(host, { mcp: { a: { ...a, command: ['other', 'command'] } } })
+          return
+        }
+        await expandCard(host, 'a')
+        await expandCard(host, 'a')
+        expect(card().get(valueInput).element).toBe(value)
+        expect(card().get('.segmented .chosen').text()).toContain('Local')
+        if (scenario === 'same-tick') {
+          await wrapper.get('.footer-actions button').trigger('click')
+          await flushPromises()
+          await expandCard(host, 'a')
+          expect((card().get(argDraft).element as HTMLInputElement).value).toBe('')
+          expect((card().get('.key-input').element as HTMLInputElement).value).toBe('K')
+          expect(card().find(blockedPair).exists()).toBe(false)
+          expectNoRequest(host)
+          return
+        }
+        await checkBlocked(host, pinned)
+        if (rename) {
+          expect((card().get(source).element as HTMLInputElement).value).toBe('b')
+          await card().get(source).setValue('a')
+          await card().get('input[placeholder="/path/to/dir"]').setValue('/dir')
+          await shortcut()
+          await expectSaved(host, { mcp: { a: { ...a, cwd: '/dir' }, b: {} } })
+        } else {
+          expect(card().get('.error').text()).toContain('Command is required')
+          expect((card().get(argItem).element as HTMLInputElement).value).toBe('--arg')
+          await card().get('.mcp-exec-input').setValue('tool')
+          await shortcut()
+          await expectSaved(host, { mcp: { a: { ...a, command: ['tool', '--arg'] } } }, pinned)
+        }
+      } finally {
+        wrapper.unmount()
+      }
+    },
+  )
+
+  it.each(['value', 'remove', 'key', 'repaired'])(
+    'repair to an empty map uses candidate validity #%#',
+    async (scenario: string): Promise<void> => {
+      const host = await mountConfigDialog({ mcp: { a: { env: { K: 'v' } } } }, 'mcp')
+      const { wrapper } = host
+      try {
+        await expandCard(host, 'a')
+        const section = wrapper.getComponent(McpSection)
+        const editor = wrapper.getComponent(KeyValueEditor)
+        const key = scenario === 'key'
+        const field = key ? '.key-input' : valueInput
+        const draft = key ? ' ' : 'draft'
+        await wrapper.get(argDraft).setValue('--arg')
+        await wrapper.get(addPair).trigger('click')
+        const input = wrapper.findAll(field)[1]!.element as HTMLInputElement
+        inputEvent(input, draft)
+        await nextTick()
+        await wrapper.get(removePair).trigger('click')
+        expect(wrapper.findAll('.kv-row')).toHaveLength(1)
+        expect(wrapper.get(field).element).toBe(input)
+        expect(wrapper.get('.kv-editor [role="alert"]').text()).not.toBe('')
+        expect(section.emitted('update:doc')).toBeUndefined()
+        if (scenario === 'repaired') await wrapper.get(argDraft).setValue('')
+        input.focus()
+        if (scenario === 'remove') (wrapper.get(removePair).element as HTMLButtonElement).click()
+        else inputEvent(input, '')
+        const immediate = input.value
+        await nextTick()
+        if (scenario === 'repaired') {
+          expect(section.emitted('update:doc')).toEqual([[{}]])
+          expect(wrapper.find('.card').exists()).toBe(false)
+          await shortcut()
+          await expectSaved(host, {})
+          return
+        }
+        expect(immediate).toBe(draft)
+        expect(editor.emitted('update:modelValue')).toBeUndefined()
+        expect(section.emitted('update:doc')).toBeUndefined()
+        expect(cardOf(host, 'a').get(field).element).toBe(input)
+        expect(input.value).toBe(draft)
+        expect(document.activeElement).toBe(input)
+        if (!key) expect(input.type).toBe('password')
+        expect(wrapper.get('.kv-editor [role="alert"]').text()).not.toBe('')
+        expect(wrapper.get(blockedPair).text()).not.toBe('')
+        await checkBlocked(host)
+        expect((wrapper.get(argDraft).element as HTMLInputElement).value).toBe('--arg')
+        await wrapper.get('.key-input').setValue('X')
+        expect(wrapper.find(blockedPair).exists()).toBe(false)
+        expect(wrapper.find('.kv-editor [role="alert"]').exists()).toBe(false)
+        await wrapper.get('.mcp-exec-input').setValue('tool')
+        await shortcut()
+        const a = { environment: { X: key ? '' : draft }, command: ['tool', '--arg'] }
+        await expectSaved(host, { mcp: { a } })
+      } finally {
+        wrapper.unmount()
+      }
+    },
+  )
+
+  it.each(['clean', 'blank', 'command', 'array', 'type', 'unknown', 'multi', 'duplicate', 'literal', 'b'])(
+    'environment clear only guards disappearance #%#',
+    async (scenario: string): Promise<void> => {
+      const env: Record<string, string> = scenario === 'literal' ? { '': 'v' } : { K: 'v' }
+      if (scenario === 'multi') env.L = 'second'
+      const other: JsonObject = {}
+      if (scenario === 'command') other.command = ['tool']
+      if (scenario === 'array') other.command = []
+      if (scenario === 'type') other.type = 'local'
+      if (scenario === 'unknown') other.future = {}
+      const a = { env, ...other }
+      const mcp: JsonObject = { a }
+      if (scenario === 'b') mcp.b = { command: ['next'] }
+      const host = await mountConfigDialog({ mcp }, 'mcp')
+      const { wrapper } = host
+      try {
+        await expandCard(host, 'a')
+        const section = wrapper.getComponent(McpSection)
+        const disappears = ['clean', 'blank', 'b'].includes(scenario)
+        if (scenario === 'b') {
+          await expandCard(host, 'b')
+          await cardOf(host, 'b').get(argDraft).setValue('--arg')
+        } else if (!disappears) {
+          await cardOf(host, 'a').get(pasteInput).setValue('new command')
+        }
+        if (scenario === 'blank' || scenario === 'duplicate') await wrapper.get(addPair).trigger('click')
+        if (scenario === 'duplicate') {
+          await wrapper.findAll('.key-input')[1]!.setValue('K')
+          await wrapper.findAll(valueInput)[1]!.setValue('second')
+          expect(wrapper.find('.kv-editor [role="alert"]').exists()).toBe(true)
+        }
+        if (scenario === 'literal') await wrapper.get(valueInput).setValue('')
+        else await wrapper.get(removePair).trigger('click')
+        expect(section.emitted('update:doc')).toHaveLength(1)
+        expect(wrapper.find(blockedPair).exists()).toBe(false)
+        if (disappears) {
+          const ids = wrapper.findAll('.card-id').map((node) => node.text())
+          expect(ids).toEqual(scenario === 'b' ? ['b'] : [])
+          await shortcut()
+          const expected = scenario === 'b' ? { mcp: { b: { command: ['next', '--arg'] } } } : {}
+          await expectSaved(host, expected)
+          return
+        }
+        expect((cardOf(host, 'a').get(pasteInput).element as HTMLInputElement).value).toBe('new command')
+        expect(wrapper.find('.kv-editor [role="alert"]').exists()).toBe(false)
+        if (scenario === 'multi') other.environment = { L: 'second' }
+        if (scenario === 'duplicate') other.environment = { K: 'second' }
+        if (scenario === 'literal') other.environment = { '': '' }
+        await shortcut()
+        await expectSaved(host, { mcp: { a: { ...other, command: ['new', 'command'] } } })
+      } finally {
+        wrapper.unmount()
+      }
+    },
+  )
+
+  it.each(['remote', 'provider'])(
+    'header removal and repair stay independent of local environment guards #%#',
+    async (scenario: string): Promise<void> => {
+      const headers = { K: 'v' }
+      const provider = scenario === 'provider'
+      const url = 'https://m.example.test/r'
+      const doc = provider
+        ? { provider: { a: { name: 'A', options: { headers } } } }
+        : { mcp: { a: { url, headers } } }
+      const host = await mountConfigDialog(doc, provider ? 'providers' : 'mcp')
+      const { wrapper } = host
+      try {
+        await expandCard(host, 'a')
+        const editor = wrapper.getComponent(KeyValueEditor)
+        await wrapper.get(removePair).trigger('click')
+        expect(editor.emitted('update:modelValue')).toEqual([[{}]])
+        await wrapper.get(addPair).trigger('click')
+        await wrapper.get(valueInput).setValue('pending')
+        expect(wrapper.find('.kv-editor [role="alert"]').exists()).toBe(true)
+        await wrapper.get('.key-input').setValue('X')
+        expect(wrapper.find('.kv-editor [role="alert"]').exists()).toBe(false)
+        await wrapper.get(removePair).trigger('click')
+        expect(wrapper.find('.kv-row').exists()).toBe(false)
+        await shortcut()
+        await expectSaved(host, provider ? { provider: { a: { name: 'A' } } } : { mcp: { a: { url } } })
+      } finally {
+        wrapper.unmount()
+      }
+    },
+  )
 
   it('does not unmount an invalid permission row on a custom agent rename', async () => {
     const permission = { bash: { foo: 'deny', bar: 'ask' }, '*': 'allow' }
