@@ -28,6 +28,10 @@
 #include <QTextStream>
 #include <QTimer>
 
+#ifdef Q_OS_WIN
+#include "install_gate.h"
+#endif
+
 #include <chrono>
 #include <cstdlib>
 
@@ -36,6 +40,20 @@ using namespace std::chrono_literals;
 
 namespace
 {
+
+#ifdef Q_OS_WIN
+bool enterProduct()
+{
+	if(refgui::install::enter())
+	{
+		return true;
+	}
+	MessageBoxW(nullptr, L"ref is busy or its installation could not be verified. Close ref and retry. "
+	                     L"If this persists, check .ref-setup and use the verified ref-maint.exe recover tool.",
+	            L"ref-gui", MB_OK | MB_ICONERROR);
+	return false;
+}
+#endif
 
 // How long --smoke waits for the session to open; the backend may have to start first.
 constexpr std::chrono::milliseconds SmokeTimeout = 30s;
@@ -115,6 +133,12 @@ void connectNotifications(Workspace& workspace, refgui::notify::NotificationCent
 
 int main(int argc, char* argv[])
 {
+#ifdef Q_OS_WIN
+	if(!enterProduct())
+	{
+		return EXIT_FAILURE;
+	}
+#endif
 	const QString settingsPath = refgui::workspace::stateFilePath(u"gui.json"_s);
 	applyStartupUiScale(settingsPath);
 

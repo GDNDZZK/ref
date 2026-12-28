@@ -86,6 +86,68 @@ pub fn result_path(state_dir: &Path) -> PathBuf {
     state_dir.join(RESULT_FILE)
 }
 
+#[cfg(windows)]
+pub(super) fn handoff_dir(
+    state: &Path,
+    install: ref_win_install::Id,
+    tx: ref_win_install::Id,
+) -> anyhow::Result<PathBuf> {
+    use std::os::windows::fs::MetadataExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+
+    let mut dir = state.to_owned();
+    for component in ["updates".to_owned(), install.to_string(), tx.to_string()] {
+        dir.push(component);
+        match std::fs::symlink_metadata(&dir) {
+            Ok(m) => anyhow::ensure!(
+                m.is_dir() && m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0,
+                "unsafe update handoff directory {}", dir.display()
+            ),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(dir)
+}
+
+#[cfg(windows)]
+fn managed_success(outcome: &ref_win_install::Outcome, running: &str, target: &str) -> bool {
+    outcome.decision == ref_win_install::Decision::Committed
+        && outcome.to_version == target
+        && should_mark_just_updated(false, running, target)
+}
+
+#[cfg(windows)]
+fn attempt(
+    hub: &Hub,
+    state: &Path,
+) -> anyhow::Result<Option<(PathBuf, Option<(ref_win_install::Outcome, std::fs::File)>)>> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    };
+
+    let Some(owner) = hub.update.checked_scope().map_err(anyhow::Error::msg)? else {
+        return Ok(Some((state.to_owned(), None)));
+    };
+    let Some(last) = ref_win_install::txn::last(&owner)? else {
+        return Ok(None);
+    };
+    let dir = handoff_dir(state, owner.install_id, last.tx_id)?;
+    // Serialize consumption of both files if two servers start concurrently.
+    // No persistent mutex, and no fall-through to another attempt on failure.
+    let claim = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(&dir);
+    match claim {
+        Ok(file) => Ok(Some((dir, Some((last, file))))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
 pub(crate) fn infer_resume_kind(st: &SessionState) -> ResumeKind {
     match &st.info.status {
         SessionStatus::Idle => ResumeKind::None,
@@ -378,13 +440,24 @@ pub async fn restore_after_update(hub: &Arc<Hub>) {
     let Some(state_dir) = hub.opts.state_dir.as_deref() else {
         return;
     };
+    #[cfg(windows)]
+    let (dir, managed) = match attempt(hub, state_dir) {
+        Ok(Some(attempt)) => attempt,
+        Ok(None) => return,
+        Err(e) => {
+            hub.update.set_post_update_error(format!("Cannot verify update handoff: {e:#}"));
+            return;
+        }
+    };
+    #[cfg(windows)]
+    let state_dir = dir.as_path();
     let update_err = consume_result(state_dir);
     let error_text = update_err.as_ref().map(|r| r.error.clone());
     let had_error = if let Some(res) = update_err {
         tracing::warn!(
             from = %res.from_version,
             to = %res.to_version,
-            "previous update attempt failed and rolled back: {}",
+            "previous update reported an error: {}",
             res.error
         );
         hub.update.set_post_update_error(res.error);
@@ -400,6 +473,24 @@ pub async fn restore_after_update(hub: &Arc<Hub>) {
     let update_succeeded =
         should_mark_just_updated(had_error, ref_proto::APP_VERSION, &resume.updated_to);
     let pending_tool = resume.pending_update_tool.as_ref();
+    #[cfg(windows)]
+    let update_succeeded = match managed {
+        Some((outcome, _claim)) => {
+            let success = update_succeeded
+                && outcome.from_version == resume.updated_from
+                && managed_success(&outcome, ref_proto::APP_VERSION, &resume.updated_to)
+                && pending_tool.is_none_or(|pt| {
+                    pt.from_version == resume.updated_from && pt.to_version == resume.updated_to
+                });
+            if !success && !had_error {
+                hub.update.set_post_update_error(format!(
+                    "Update {} did not complete as requested ({:?})", outcome.tx_id, outcome.decision
+                ));
+            }
+            success
+        }
+        None => update_succeeded,
+    };
 
     let mut restored = 0usize;
     for entry in resume.sessions {
@@ -413,6 +504,20 @@ pub async fn restore_after_update(hub: &Arc<Hub>) {
         };
         match pending_tool.filter(|pt| pt.session_id == id) {
             Some(pt) => {
+                #[cfg(windows)]
+                if matches!(&hub.update.scope, Ok(Some(_))) {
+                    let st = session.lock();
+                    let part = st.find_message(&pt.message_id)
+                        .and_then(|index| st.messages[index].parts.get(pt.part_index));
+                    if !matches!(part, Some(ref_proto::Part::Tool { call_id, name, .. })
+                        if call_id == &pt.call_id && name == "ref_update")
+                    {
+                        tracing::warn!(session = %id, "ignoring mismatched deferred update tool");
+                        drop(st);
+                        resume_by_kind(hub, &session, kind, RestartCause::Update);
+                        continue;
+                    }
+                }
                 let (state, out) =
                     settle_pending_update_tool(pt, update_succeeded, error_text.as_deref());
                 // `ops::get_or_load` marks unfinished tools as `Cancelled` on load; `finish_tool` overwrites it to final `Done`/`Error`.
@@ -938,6 +1043,53 @@ mod tests {
         assert!(!result_path(&dir).exists());
 
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn managed_success_requires_commit() {
+        use ref_win_install::{Decision, Id, Outcome};
+
+        let mut result = Outcome {
+            tx_id: Id([3; 16]),
+            decision: Decision::Committed,
+            from_version: "2.0.0".into(),
+            to_version: "1.0.0-rc.1".into(),
+            failure: None,
+        };
+        let target = "1.0.0-rc.1";
+        assert!(managed_success(&result, target, target));
+        assert!(!managed_success(&result, "2.0.0", target));
+        assert!(!managed_success(&result, "2.0.0", "2.0.0"));
+        for decision in [Decision::Cancelled, Decision::RolledBack] {
+            result.decision = decision;
+            assert!(!managed_success(&result, target, target));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn managed_handoff_is_scoped_by_install_and_attempt() {
+        use ref_win_install::Id;
+
+        let dir = temp_dir("handoff");
+        let a = Id([1; 16]);
+        let b = Id([2; 16]);
+        let here = handoff_dir(&dir, a, b).unwrap();
+        let res = UpdateResume {
+            created_at_ms: ref_proto::now_ms(),
+            updated_from: "0.2.6".into(),
+            updated_to: "0.2.7".into(),
+            sessions: Vec::new(),
+            pending_update_tool: None,
+        };
+        write_resume(&here, &res).unwrap();
+        assert!(consume_resume(&dir).is_none());
+        assert!(consume_resume(&handoff_dir(&dir, b, b).unwrap()).is_none());
+        assert!(consume_resume(&handoff_dir(&dir, a, a).unwrap()).is_none());
+        assert!(consume_resume(&here).is_some());
+        assert!(consume_resume(&here).is_none());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

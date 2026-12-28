@@ -21,6 +21,23 @@ use crate::update::install::{InstallLayout, detect_install_layout};
 use crate::update::resume::{UpdateResultFile, write_result};
 use crate::util::write_atomic;
 
+#[cfg(windows)]
+mod portable;
+#[cfg(windows)]
+pub(super) use portable::portable_root;
+#[cfg(windows)]
+use portable::{portable_archive, validate_helper_path, validate_portable_plan};
+
+#[cfg(windows)]
+pub(super) fn managed_client_name(kind: &str) -> Result<&'static str> {
+    match kind {
+        "ref-gui" => Ok("ref-gui.exe"),
+        "ref-web" => Ok("ref-web.exe"),
+        "ref" | "ref-tui" => Ok("ref.exe"),
+        _ => bail!("unknown ref client kind"),
+    }
+}
+
 /// Staging directory name inside `install_dir`.
 pub const STAGING_DIR_NAME: &str = ".ref-update-staging";
 /// Backup directory name inside `install_dir` during atomic swap.
@@ -31,10 +48,10 @@ const VERIFIED_MARKER_NAME: &str = ".verified.json";
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(150);
 const PROGRESS_BYTES: u64 = 256 * 1024;
 /// How long `--apply-update` waits for server + clients to exit before swapping.
-const PROCESS_EXIT_WAIT: Duration = Duration::from_secs(15);
-const PROCESS_POLL_INTERVAL: Duration = Duration::from_millis(100);
+pub(super) const PROCESS_EXIT_WAIT: Duration = Duration::from_secs(15);
+pub(super) const PROCESS_POLL_INTERVAL: Duration = Duration::from_millis(100);
 /// How long `--apply-update` passively waits for the relaunched server's instance file.
-const SERVER_READY_WAIT: Duration = Duration::from_secs(10);
+pub(super) const SERVER_READY_WAIT: Duration = Duration::from_secs(10);
 /// Retry attempts for rename operations (transient Windows file lock release).
 const RENAME_RETRIES: u32 = 10;
 const RENAME_RETRY_DELAY: Duration = Duration::from_millis(100);
@@ -147,6 +164,11 @@ where
         )
     })?;
 
+    #[cfg(windows)]
+    {
+        portable_root(&layout.install_dir)?;
+        anyhow::ensure!(!archive_name.contains(['/', '\\', ':']), "invalid ZIP name");
+    }
     let staging_dir = layout.install_dir.join(STAGING_DIR_NAME);
     let archive_path = staging_dir.join(&archive_name);
     let marker_path = staging_dir.join(VERIFIED_MARKER_NAME);
@@ -159,6 +181,8 @@ where
         && marker.archive_name == archive_name
         && marker.sha256 == expected_sha
     {
+        #[cfg(windows)]
+        portable_archive(&archive_path)?;
         let ap = archive_path.clone();
         let actual = tokio::task::spawn_blocking(move || compute_file_sha256(&ap))
             .await
@@ -171,6 +195,8 @@ where
     }
 
     // Fresh staging directory for download.
+    #[cfg(windows)]
+    portable_root(&layout.install_dir)?;
     if staging_dir.exists() {
         std::fs::remove_dir_all(&staging_dir)
             .with_context(|| format!("cannot clean {}", staging_dir.display()))?;
@@ -178,10 +204,33 @@ where
     std::fs::create_dir_all(&staging_dir)
         .with_context(|| format!("cannot create {}", staging_dir.display()))?;
 
+    let (resp, total) = asset_response(archive_asset, proxy).await?;
+    on_progress(0, total);
+    #[cfg(windows)]
+    portable_root(&layout.install_dir)?;
+    #[cfg(windows)]
+    let file = std::fs::File::create_new(&archive_path);
+    #[cfg(not(windows))]
+    let file = std::fs::File::create(&archive_path);
+    let mut file = file.with_context(|| format!("cannot create {}", archive_path.display()))?;
+    let downloaded = stream_asset(archive_asset, resp, &mut file, u64::MAX, |done| {
+        on_progress(done, total);
+    }).await?;
+    let _ = file.sync_all();
+    drop(file);
+    on_progress(downloaded, total);
+    Ok((archive_path, expected_sha))
+}
+
+pub(super) async fn asset_response(
+    archive_asset: &GithubAsset,
+    proxy: &ProxyConfig,
+) -> Result<(reqwest::Response, Option<u64>)> {
+    let archive_name = &archive_asset.name;
     let url = Url::parse(&archive_asset.url)
         .with_context(|| format!("invalid asset URL {:?}", archive_asset.url))?;
     let client = build_http_client(&url, proxy, None)?;
-    let mut resp = client
+    let resp = client
         .get(url)
         .send()
         .await
@@ -189,13 +238,19 @@ where
     if !resp.status().is_success() {
         bail!("downloading {archive_name} returned HTTP {}", resp.status());
     }
-    let total_bytes = resp
-        .content_length()
-        .or_else(|| (archive_asset.size > 0).then_some(archive_asset.size));
-    on_progress(0, total_bytes);
+    let total = resp.content_length().or_else(|| (archive_asset.size > 0).then_some(archive_asset.size));
+    Ok((resp, total))
+}
 
-    let mut file = std::fs::File::create(&archive_path)
-        .with_context(|| format!("cannot create {}", archive_path.display()))?;
+pub(super) async fn stream_asset(
+    archive_asset: &GithubAsset,
+    mut resp: reqwest::Response,
+    file: &mut std::fs::File,
+    limit: u64,
+    mut on_progress: impl FnMut(u64),
+) -> Result<u64> {
+    let archive_name = &archive_asset.name;
+
     let mut downloaded: u64 = 0;
     let mut last_report_bytes: u64 = 0;
     let mut last_report_at = Instant::now();
@@ -205,24 +260,20 @@ where
         .await
         .map_err(|e| anyhow!("error reading {archive_name}: {}", e.without_url()))?
     {
-        file.write_all(&chunk)
-            .with_context(|| format!("cannot write {}", archive_path.display()))?;
         downloaded = downloaded.saturating_add(chunk.len() as u64);
+        anyhow::ensure!(downloaded <= limit, "oversized archive");
+        file.write_all(&chunk)
+            .with_context(|| format!("cannot write {archive_name}"))?;
         if downloaded.saturating_sub(last_report_bytes) >= PROGRESS_BYTES
             || last_report_at.elapsed() >= PROGRESS_INTERVAL
         {
-            on_progress(downloaded, total_bytes);
+            on_progress(downloaded);
             last_report_bytes = downloaded;
             last_report_at = Instant::now();
         }
     }
-    file.flush()
-        .with_context(|| format!("cannot flush {}", archive_path.display()))?;
-    let _ = file.sync_all();
-    drop(file);
-    on_progress(downloaded, total_bytes);
-
-    Ok((archive_path, expected_sha))
+    file.flush().with_context(|| format!("cannot flush {archive_name}"))?;
+    Ok(downloaded)
 }
 
 /// Verifies the SHA-256 digest of `archive_path` against `expected_sha` and writes the verified marker.
@@ -236,6 +287,8 @@ pub async fn verify_staged_archive(
     let actual = tokio::task::spawn_blocking(move || compute_file_sha256(&ap))
         .await
         .map_err(|e| anyhow!("verification task failed: {e}"))??;
+    #[cfg(windows)]
+    portable_archive(archive_path)?;
     if actual != expected_sha {
         let _ = std::fs::remove_file(archive_path);
         bail!("SHA-256 mismatch for {archive_name}: expected {expected_sha}, got {actual}");
@@ -264,6 +317,8 @@ pub fn extract_archive(
     expected_folder_name: &str,
     macos_app_only: bool,
 ) -> Result<PathBuf> {
+    #[cfg(windows)]
+    portable_archive(archive_path)?;
     let staging_dir = archive_path
         .parent()
         .ok_or_else(|| anyhow!("archive path has no parent directory"))?;
@@ -440,9 +495,27 @@ fn extract_zip_powershell(archive_path: &Path, extract_dir: &Path) -> Result<()>
 /// Collects connected local loopback clients belonging to the same `install_dir`,
 /// deduplicated by `client_pid`.
 pub fn collect_local_clients(hub: &Hub, layout: &InstallLayout) -> Vec<LocalClientPlan> {
-    let self_pid = std::process::id();
     let canonical_install =
         dunce::canonicalize(&layout.install_dir).unwrap_or_else(|_| layout.install_dir.clone());
+    client_plans(hub, |kind, pid| {
+        resolve_client_exe(kind, pid, layout, &canonical_install)
+    })
+}
+
+#[cfg(windows)]
+pub(super) fn collect_managed_clients(hub: &Hub, layout: &InstallLayout) -> Vec<LocalClientPlan> {
+    // No layout guessing or traversal of unrelated user directories. The
+    // actual image and process creation time are verified before READY.
+    client_plans(hub, |kind, _| {
+        Some(layout.install_dir.join(managed_client_name(kind).ok()?))
+    })
+}
+
+fn client_plans(
+    hub: &Hub,
+    resolve: impl Fn(&str, u32) -> Option<PathBuf>,
+) -> Vec<LocalClientPlan> {
+    let self_pid = std::process::id();
     let mut seen = HashSet::new();
     let mut plans = Vec::new();
 
@@ -468,7 +541,7 @@ pub fn collect_local_clients(hub: &Hub, layout: &InstallLayout) -> Vec<LocalClie
         if pid == 0 || pid == self_pid || !seen.insert(pid) {
             continue;
         }
-        let Some(exe) = resolve_client_exe(&client, pid, layout, &canonical_install) else {
+        let Some(exe) = resolve(&client, pid) else {
             continue;
         };
         plans.push(LocalClientPlan {
@@ -534,6 +607,11 @@ fn resolve_client_exe(
 /// Writes the update plan JSON, copies the current `ref-server` binary to a temporary updater
 /// path, and spawns it detached with `--apply-update <plan_path>`.
 pub fn spawn_updater_process(plan: &UpdatePlan) -> Result<PathBuf> {
+    #[cfg(windows)]
+    {
+        validate_portable_plan(plan)?;
+        portable::portable_temp()?;
+    }
     let temp_dir = std::env::temp_dir();
     let pid = std::process::id();
     let nonce = crate::util::random_hex(4);
@@ -580,7 +658,7 @@ pub fn spawn_updater_process(plan: &UpdatePlan) -> Result<PathBuf> {
     Ok(plan_path)
 }
 
-fn build_detached_command(exe: &Path, args: &[String], cwd: Option<&Path>) -> Command {
+pub(super) fn build_detached_command(exe: &Path, args: &[String], cwd: Option<&Path>) -> Command {
     let mut cmd = Command::new(exe);
     cmd.args(args)
         .env_remove("QT_SCALE_FACTOR")
@@ -614,7 +692,14 @@ pub fn run_apply_update(plan_path: &Path) -> Result<()> {
     let plan: UpdatePlan = serde_json::from_slice(&raw)
         .with_context(|| format!("invalid update plan {}", plan_path.display()))?;
 
+    #[cfg(windows)]
+    {
+        validate_portable_plan(&plan)?;
+        validate_helper_path(&plan, plan_path)?;
+    }
     if let Err(err) = wait_for_processes_to_exit(&plan) {
+        #[cfg(windows)]
+        validate_portable_plan(&plan)?;
         let err_msg = format!("{err:#}");
         let _ = write_result(
             &plan.state_dir,
@@ -631,8 +716,12 @@ pub fn run_apply_update(plan_path: &Path) -> Result<()> {
         bail!("update aborted before swap: {err_msg}");
     }
 
+    #[cfg(windows)]
+    validate_portable_plan(&plan)?;
     let swap_result = swap_staged_files(&plan);
     if let Err(err) = swap_result {
+        #[cfg(windows)]
+        portable_root(&plan.install_dir)?;
         let err_msg = format!("{err:#}");
         let _ = write_result(
             &plan.state_dir,
@@ -799,6 +888,10 @@ fn remove_path_any(path: &Path) -> std::io::Result<()> {
 }
 
 fn cleanup_plan_dirs(plan: &UpdatePlan, plan_path: &Path) {
+    #[cfg(windows)]
+    if portable_root(&plan.install_dir).is_err() || portable::portable_temp().is_err() {
+        return;
+    }
     let _ = std::fs::remove_dir_all(&plan.backup_dir);
     let staging_dir = plan.install_dir.join(STAGING_DIR_NAME);
     let _ = std::fs::remove_dir_all(staging_dir);
@@ -875,8 +968,27 @@ fn cleanup_self_binary() {
 /// Cleans stale `ref-updater-*` binaries, `ref-update-plan-*.json` files in temp_dir,
 /// and leftover `.ref-update-staging` in `install_dir` on normal `ref-server` startup.
 pub fn cleanup_stale_artifacts() {
+    #[cfg(windows)]
+    match super::install::detect_scope() {
+        Err(_) => return,
+        Ok(Some(owner)) => {
+            if let Ok(root) = ref_win_install::lock(&owner, false) {
+                let _ = ref_win_install::txn::collect(&root);
+            }
+            return;
+        }
+        Ok(None) => {}
+    }
+    #[cfg(windows)]
+    if portable::portable_temp().is_err() {
+        return;
+    }
     cleanup_stale_temp_files(&std::env::temp_dir());
     if let Some(layout) = detect_install_layout() {
+        #[cfg(windows)]
+        if portable_root(&layout.install_dir).is_err() {
+            return;
+        }
         let staging = layout.install_dir.join(STAGING_DIR_NAME);
         if staging.exists() {
             let _ = std::fs::remove_dir_all(staging);
@@ -923,6 +1035,56 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[cfg(windows)]
+    fn portable_fixture(root: &Path) -> UpdatePlan {
+        let mut plan = sample_plan(root, std::process::id());
+        plan.server_exe = plan.install_dir.join("ref-server.exe");
+        plan.staging_root = plan.install_dir.join(STAGING_DIR_NAME).join("extracted").join("ref-all-v2");
+        std::fs::create_dir_all(&plan.staging_root).unwrap();
+        std::fs::write(plan.staging_root.join("ref-server.exe"), b"new").unwrap();
+        std::fs::write(&plan.server_exe, b"old").unwrap();
+        std::fs::create_dir(&plan.backup_dir).unwrap();
+        std::fs::write(plan.backup_dir.join("sentinel"), b"keep").unwrap();
+        plan
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn managed_never_calls_legacy_cleanup() {
+        let root = temp_dir("managed-blocked");
+        let plan = portable_fixture(&root);
+        let path = root.join("plan.json");
+        std::fs::write(&path, serde_json::to_vec(&plan).unwrap()).unwrap();
+        let marker = plan.install_dir.join(".ref-setup");
+        std::fs::create_dir(&marker).unwrap();
+        std::fs::write(marker.join("identity.json"), b"damaged").unwrap();
+        assert!(validate_portable_plan(&plan).is_err());
+        assert!(run_apply_update(&path).is_err());
+        cleanup_plan_dirs(&plan, &path);
+        assert!(path.is_file());
+        assert_eq!(std::fs::read(plan.backup_dir.join("sentinel")).unwrap(), b"keep");
+        assert_eq!(std::fs::read(plan.staging_root.join("ref-server.exe")).unwrap(), b"new");
+        assert_eq!(std::fs::read(&plan.server_exe).unwrap(), b"old");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn portable_plan_requires_fixed_paths_and_rejects_control_names() {
+        let root = temp_dir("portable");
+        let plan = portable_fixture(&root);
+        validate_portable_plan(&plan).unwrap();
+        let mut changed = plan.clone();
+        changed.backup_dir = root.to_owned();
+        assert!(validate_portable_plan(&changed).is_err());
+        changed = plan.clone();
+        changed.staging_root = root.join("other");
+        assert!(validate_portable_plan(&changed).is_err());
+        std::fs::create_dir(plan.staging_root.join(".REF-SETUP")).unwrap();
+        assert!(validate_portable_plan(&plan).is_err());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test]

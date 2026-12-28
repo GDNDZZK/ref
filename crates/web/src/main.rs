@@ -107,6 +107,8 @@ struct Cli {
     mock: bool,
 }
 fn main() -> anyhow::Result<()> {
+    #[cfg(windows)]
+    let _run_guard = ref_sys::install_gate::enter_product(&std::env::current_exe()?)?;
     init_logging();
     let cli = Cli::parse();
     let runtime = tokio::runtime::Builder::new_multi_thread()

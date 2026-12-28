@@ -5,6 +5,14 @@ use ref_server::{HubOptions, instance, ops, ws};
 use std::path::PathBuf;
 use std::time::Duration;
 
+#[cfg(windows)]
+#[used]
+#[unsafe(link_section = ".refver")]
+static BUILD_STAMP: [u8; 176] = ref_win_install::build_stamp(
+    ref_proto::APP_VERSION,
+    ref_server::update::install::windows_target(),
+);
+
 /// How long to wait for sessions to be saved on shutdown.
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -68,6 +76,10 @@ struct Cli {
     /// Internal: apply a staged update plan and relaunch.
     #[arg(long, hide = true)]
     apply_update: Option<PathBuf>,
+    /// Internal: inherited IPC capabilities only, never a plan path.
+    #[cfg(windows)]
+    #[arg(long, hide = true)]
+    apply_owned: Option<String>,
 }
 
 fn is_loopback(h: &str) -> bool {
@@ -96,6 +108,31 @@ fn init_logging(path: &PathBuf) -> anyhow::Result<()> {
 }
 
 fn main() {
+    // Only the transaction-bound updater copy may bypass the shared run lock.
+    // Dispatch it before ordinary parsing so even --version is guarded. Check
+    // the exact argv, not clap conflicts (some options have environment defaults).
+    #[cfg(windows)]
+    let _run_guard = {
+        std::hint::black_box(&BUILD_STAMP);
+        let args = std::env::args_os().skip(1).collect::<Vec<_>>();
+        if args.len() == 2 && args[0] == "--apply-owned" {
+            let cli = Cli::parse();
+            match ref_server::update::run_managed(cli.apply_owned.as_deref().unwrap_or_default()) {
+                Ok(()) => std::process::exit(instance::EXIT_OK),
+                Err(e) => {
+                    eprintln!("ref-server --apply-owned: {e:#}");
+                    std::process::exit(instance::EXIT_FAILURE);
+                }
+            }
+        }
+        match std::env::current_exe().and_then(|exe| ref_sys::install_gate::enter_product(&exe)) {
+            Ok(guard) => guard,
+            Err(e) => {
+                eprintln!("ref-server: {e}");
+                std::process::exit(instance::EXIT_FAILURE);
+            }
+        }
+    };
     // ref-server is headless and never uses Qt; strip inherited GUI scale vars so
     // neither tool subprocesses nor update-relaunched frontends inherit stale scaling.
     // SAFETY: main() is still single-threaded before any runtime or worker thread starts.
@@ -104,7 +141,17 @@ fn main() {
         std::env::remove_var("REF_GUI_QT_SCALE_BASE");
     }
     let cli = Cli::parse();
+    #[cfg(windows)]
+    if cli.apply_owned.is_some() {
+        eprintln!("ref-server: invalid --apply-owned invocation");
+        std::process::exit(instance::EXIT_FAILURE);
+    }
     if let Some(plan_path) = cli.apply_update {
+        #[cfg(windows)]
+        if _run_guard.is_some() {
+            eprintln!("ref-server: cannot apply a portable update from an installed server");
+            std::process::exit(instance::EXIT_FAILURE);
+        }
         let code = match ref_server::update::run_apply_update(&plan_path) {
             Ok(()) => instance::EXIT_OK,
             Err(e) => {
@@ -201,6 +248,8 @@ fn random_distinct_token(other: &str) -> String {
 }
 
 async fn serve(cli: Cli) -> anyhow::Result<()> {
+    #[cfg(windows)]
+    ref_server::update::install::ensure_server_ready()?;
     let pid = std::process::id();
     let log = match cli.log.clone() {
         Some(p) => p,

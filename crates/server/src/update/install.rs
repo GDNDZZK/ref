@@ -66,9 +66,100 @@ pub fn release_has_matching_assets(
         .any(|a| a.name == expected && a.normalized_sha256().is_some())
 }
 
+#[cfg(windows)]
+pub const fn windows_target() -> &'static str {
+    match ref_proto::RELEASE_TARGET {
+        Some(target) => target,
+        None if cfg!(target_arch = "aarch64") => "aarch64-pc-windows-msvc",
+        None if cfg!(target_arch = "x86_64") => "x86_64-pc-windows-msvc",
+        None => "unsupported",
+    }
+}
+
+/// Only Ok(None) can enter the legacy updater. An error is sticky for the
+/// lifetime of the manager, even if a receipt is subsequently removed.
+#[cfg(windows)]
+pub(super) type CheckedScope = Result<Option<ref_win_install::Identity>, String>;
+
+#[cfg(windows)]
+pub(super) fn detect_scope() -> CheckedScope {
+    use ref_win_install::{Scope, classify, txn};
+
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let dir = exe.parent().ok_or("Cannot locate ref installation")?;
+    match classify(dir, windows_target()) {
+        Scope::Portable => Ok(None),
+        Scope::Blocked(e) => Err(format!("Check {} and .ref-setup: {e}", dir.display())),
+        Scope::Managed(owner) => {
+            let version = txn::current_version(&owner).map_err(|e| e.to_string())?;
+            if version != ref_proto::APP_VERSION || owner.target != windows_target() {
+                return Err("Server does not match the installed generation; check .ref-setup".into());
+            }
+            Ok(Some(owner))
+        }
+    }
+}
+
+#[cfg(windows)]
+pub(super) fn managed_eligible(
+    owner: &ref_win_install::Identity,
+    release: &super::github::GithubRelease,
+    target: &str,
+) -> Result<(), String> {
+    for legacy in [super::apply::STAGING_DIR_NAME, super::apply::BACKUP_DIR_NAME] {
+        match std::fs::symlink_metadata(owner.app.join(legacy)) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            _ => return Err(format!("Inspect and move {legacy} out of the installation before updating")),
+        }
+    }
+    let tag = &release.tag;
+    if owner.target != target
+        || tag.trim() != tag
+        || semver::SemVer::parse(tag).is_none()
+        || tag.contains("-dev")
+    {
+        return Err("Managed updates require a compatible Windows release".into());
+    }
+    let name = expected_archive_name(PackageKind::All, tag, target);
+    let mut matches = release.assets.iter().filter(|a| a.name == name);
+    if matches.next().and_then(GithubAsset::normalized_sha256).is_none() || matches.next().is_some() {
+        return Err(format!("Expected one {name} with a valid SHA-256"));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+pub(super) fn managed_writable(app: &Path) -> bool {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_REPARSE_POINT,
+    };
+
+    // Actual locked work creation and conflict checks still happen in txn.
+    std::fs::OpenOptions::new()
+        .access_mode(FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(app)
+        .is_ok()
+}
+
+#[cfg(windows)]
+pub fn ensure_server_ready() -> anyhow::Result<()> {
+    detect_scope().map(|_| ()).map_err(anyhow::Error::msg)
+}
+
 /// Detects the installation layout of the currently running `ref-server` executable.
 pub fn detect_install_layout() -> Option<InstallLayout> {
     let exe = std::env::current_exe().ok()?;
+    #[cfg(windows)]
+    if let Some(owner) = detect_scope().ok()? {
+        return Some(InstallLayout {
+            kind: PackageKind::All,
+            install_dir: owner.app,
+            macos_app_only: false,
+        });
+    }
     detect_install_layout_from(&exe, std::env::consts::EXE_SUFFIX)
 }
 

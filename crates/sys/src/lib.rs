@@ -3,6 +3,8 @@
 
 use std::process::Command;
 
+#[cfg(windows)]
+pub mod install_gate;
 pub mod proxy;
 
 /// Whether a process with this pid exists.

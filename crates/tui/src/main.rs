@@ -235,6 +235,8 @@ fn resolve_goal_files(cwd: &str, files: &[String]) -> anyhow::Result<Vec<String>
 }
 
 fn main() -> anyhow::Result<()> {
+    #[cfg(windows)]
+    let _run_guard = ref_sys::install_gate::enter_product(&std::env::current_exe()?)?;
     let cli = Cli::parse();
     let cwd = start_dir(cli.path.as_deref())?;
     let model = match &cli.model {

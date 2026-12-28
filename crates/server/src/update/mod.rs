@@ -4,6 +4,8 @@
 pub mod apply;
 pub mod github;
 pub mod install;
+#[cfg(windows)]
+mod managed;
 pub mod resume;
 pub mod semver;
 
@@ -22,6 +24,8 @@ use crate::hub::Hub;
 use crate::util::lock;
 
 pub use apply::{cleanup_stale_artifacts, run_apply_update};
+#[cfg(windows)]
+pub use managed::run_managed;
 pub use resume::restore_after_update;
 
 /// Pause after broadcasting `ServerFrame::UpdateApplying` so WebSocket frames flush before exit.
@@ -55,6 +59,8 @@ pub struct UpdateManager {
     is_mock: bool,
     state_dir: Option<PathBuf>,
     layout: Option<install::InstallLayout>,
+    #[cfg(windows)]
+    scope: install::CheckedScope,
     api_base: Mutex<Option<String>>,
     writable_cache: AtomicU8,
     meta_cache: github::MetaCache,
@@ -64,6 +70,8 @@ pub struct UpdateManager {
 
 impl UpdateManager {
     pub fn new(is_mock: bool, state_dir: Option<PathBuf>) -> Self {
+        #[cfg(windows)]
+        let scope = if is_mock { Ok(None) } else { install::detect_scope() };
         let layout = if is_mock {
             None
         } else {
@@ -92,6 +100,8 @@ impl UpdateManager {
             is_mock,
             state_dir,
             layout,
+            #[cfg(windows)]
+            scope,
             api_base: Mutex::new(None),
             writable_cache: AtomicU8::new(WRITABLE_UNKNOWN),
             meta_cache: github::MetaCache::new(),
@@ -153,6 +163,31 @@ impl UpdateManager {
     pub(crate) fn set_api_base(&self, base: impl Into<String>) {
         *lock(&self.api_base) = Some(base.into());
         self.meta_cache.invalidate();
+    }
+
+    #[cfg(windows)]
+    fn checked_scope(&self) -> install::CheckedScope {
+        let cached = self.scope.as_ref().map_err(Clone::clone)?;
+        let fresh = install::detect_scope()?;
+        if cached == &fresh {
+            Ok(fresh)
+        } else {
+            Err("Installation identity changed; restart and check .ref-setup".into())
+        }
+    }
+
+    fn probe_layout(&self, layout: &install::InstallLayout) -> bool {
+        #[cfg(windows)]
+        match self.checked_scope() {
+            Err(_) => return false,
+            Ok(Some(owner)) => return install::managed_writable(&owner.app),
+            Ok(None) => {
+                if apply::portable_root(&layout.install_dir).is_err() {
+                    return false;
+                }
+            }
+        }
+        install::probe_writable(&layout.install_dir).is_ok()
     }
 
     fn cached_writable(&self) -> Option<bool> {
@@ -252,7 +287,7 @@ impl UpdateManager {
             let ok = self
                 .layout
                 .as_ref()
-                .is_some_and(|l| install::probe_writable(&l.install_dir).is_ok());
+                .is_some_and(|l| self.probe_layout(l));
             self.set_cached_writable(ok);
             ok
         };
@@ -268,6 +303,20 @@ impl UpdateManager {
                 writable,
                 has_matching_assets: has_assets,
             });
+        #[cfg(windows)]
+        let (can_apply_update, cannot_apply_reason) = {
+            let blocked = match (&self.scope, &st.latest_release, ref_proto::RELEASE_TARGET) {
+                (Err(e), _, _) => Some(e.clone()),
+                (Ok(Some(owner)), Some(release), Some(target)) if has_update => {
+                    install::managed_eligible(owner, release, target).err()
+                }
+                _ => None,
+            };
+            match blocked {
+                Some(reason) => (false, Some(reason)),
+                None => (can_apply_update, cannot_apply_reason),
+            }
+        };
 
         UpdateStatusInfo {
             current_version,
@@ -372,6 +421,17 @@ impl UpdateManager {
         }
         let status = self.status_for(true);
         hub.broadcast_update_status(&status);
+
+        #[cfg(windows)]
+        if !matches!(&self.scope, Ok(None)) {
+            let result = managed::managed_stage(hub, release, layout, proxy, true).await;
+            if let Err(e) = result {
+                tracing::warn!("managed update pre-download failed: {e:#}");
+            }
+            lock(&self.state).phase = UpdatePhase::Idle;
+            hub.broadcast_update_status(&self.status_for(true));
+            return;
+        }
 
         let archive_name = layout.expected_archive_name(&release.tag, target);
         let dl = apply::download_and_verify(release, layout, target, proxy, |done, total| {
@@ -757,10 +817,12 @@ impl UpdateManager {
         if !ref_proto::is_release_build() {
             return Err("Auto-update is only supported in official release builds.".into());
         }
+        #[cfg(windows)]
+        let owner = self.checked_scope()?;
         let Some(layout) = self.layout.clone() else {
             return Err("Cannot detect installation layout for auto-update.".into());
         };
-        let writable = install::probe_writable(&layout.install_dir).is_ok();
+        let writable = self.probe_layout(&layout);
         self.set_cached_writable(writable);
         if !writable {
             return Err(format!(
@@ -809,6 +871,10 @@ impl UpdateManager {
             }
         };
 
+        #[cfg(windows)]
+        if let Some(owner) = owner {
+            install::managed_eligible(&owner, &release, target)?;
+        }
         let has_assets = install::release_has_matching_assets(
             &release.assets,
             layout.kind,
@@ -957,6 +1023,11 @@ async fn run_apply_pipeline(
     proxy: &ref_config::ProxyConfig,
     state_dir: &std::path::Path,
 ) -> anyhow::Result<()> {
+    #[cfg(windows)]
+    if hub.update.checked_scope().map_err(anyhow::Error::msg)?.is_some() {
+        return managed::run_pipeline(hub, release, layout, proxy, state_dir).await;
+    }
+
     let archive_name = layout.expected_archive_name(&release.tag, target);
     let expected_folder = format!("{}-{}-{target}", layout.kind.asset_prefix(), release.tag);
 
