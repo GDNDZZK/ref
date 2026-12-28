@@ -17,7 +17,7 @@ use ref_proto::{
 };
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{Notify, oneshot};
 use tokio_util::sync::CancellationToken;
@@ -142,7 +142,7 @@ fn submit_locked(hub: &Arc<Hub>, s: &Arc<Session>, st: &mut SessionState, msg: M
     }
 }
 
-/// Compare exactly the attachment bindings restored outside the session lock.
+/// Compare the prompt bindings restored outside the session lock.
 pub(crate) fn same_prompt(a: &Message, b: &Message) -> bool {
     fn bindings(m: &Message) -> impl Iterator<Item = (usize, &ref_proto::ImageData, Option<&str>)> {
         m.parts.iter().enumerate().filter_map(|(i, p)| match p {
@@ -150,7 +150,17 @@ pub(crate) fn same_prompt(a: &Message, b: &Message) -> bool {
             _ => None,
         })
     }
-    a.id == b.id && a.role == b.role && a.source == b.source && bindings(a).eq(bindings(b))
+    fn text(m: &Message) -> impl Iterator<Item = (usize, &str)> {
+        m.parts.iter().enumerate().filter_map(|(i, p)| match p {
+            Part::Text { text, .. } => Some((i, text.as_str())),
+            _ => None,
+        })
+    }
+    a.id == b.id
+        && a.role == b.role
+        && a.source == b.source
+        && bindings(a).eq(bindings(b))
+        && (a.role != Role::User || text(a).eq(text(b)))
 }
 
 /// Withdraw a queued message before it is delivered. Returns `None` when it is no longer queued
@@ -158,29 +168,30 @@ pub(crate) fn same_prompt(a: &Message, b: &Message) -> bool {
 /// either removed here or delivered, never both.
 pub(crate) fn remove_queued(
     hub: &Arc<Hub>,
+    conn: &Arc<crate::hub::Conn>,
     s: &Arc<Session>,
     expected: &Message,
 ) -> Option<Message> {
     let removed = {
         let mut st = s.lock();
-        if !live(hub, s, &st) {
+        if !live(hub, s, &st) || !crate::api::can_restore(conn) {
             return None;
         }
-        let removed = st
+        let mut hits = st
             .queue
             .iter()
-            .position(|m| same_prompt(m, expected))
-            .and_then(|i| st.queue.remove(i));
-        if removed.is_some() {
-            emit_queue(hub, s, &st);
+            .enumerate()
+            .filter(|(_, m)| m.id == expected.id);
+        let (index, current) = hits.next()?;
+        if hits.next().is_some() || !same_prompt(current, expected) {
+            return None;
         }
+        let removed = st.queue.remove(index)?;
+        emit_queue(hub, s, &st);
         removed
     };
-    if removed.is_some() {
-        // Saves include the queue: drop the withdrawn message from disk too.
-        crate::ops::persist(hub, s);
-    }
-    removed
+    crate::ops::persist(hub, s);
+    Some(removed)
 }
 
 /// Append a message without starting a run (shell output on an idle session).
@@ -208,10 +219,12 @@ fn start_run_locked(hub: &Arc<Hub>, s: &Arc<Session>, st: &mut SessionState) {
     let cancel = CancellationToken::new();
     let retry_now = Arc::new(Notify::new());
     let id = hub.next_run_id();
+    st.last_run_id = Some(id);
     st.run = Some(RunHandle {
         cancel: cancel.clone(),
         retry_now: retry_now.clone(),
         id,
+        undo_removed: None,
     });
     st.user_aborted = false;
     st.info.last_error = None;
@@ -240,10 +253,12 @@ where
     let cancel = CancellationToken::new();
     let retry_now = Arc::new(Notify::new());
     let id = hub.next_run_id();
+    st.last_run_id = Some(id);
     st.run = Some(RunHandle {
         cancel: cancel.clone(),
         retry_now,
         id,
+        undo_removed: None,
     });
     st.user_aborted = false;
     st.info.last_error = None;
@@ -295,18 +310,27 @@ pub fn abort(hub: &Arc<Hub>, s: &Arc<Session>, by_user: bool) {
     abort_locked(hub, s, &mut s.lock(), by_user);
 }
 
-/// Restoring attachments may outlive the run Undo meant to stop. Also avoid
-/// aborting into a nonempty queue: `finish_run` could deliver it and restart.
-pub(crate) fn abort_for_undo(hub: &Arc<Hub>, s: &Arc<Session>, run_id: u64) -> bool {
-    let mut st = s.lock();
-    if !live(hub, s, &st) || !st.queue.is_empty() || st.run.as_ref().map(|r| r.id) != Some(run_id) {
-        return false;
+/// Claim the run without unlocking between the caller's final checks and cancellation.
+pub(crate) fn abort_for_undo_locked(
+    hub: &Arc<Hub>,
+    s: &Arc<Session>,
+    st: &mut SessionState,
+    run_id: u64,
+) -> Option<Arc<OnceLock<String>>> {
+    if !live(hub, s, st) || !st.queue.is_empty() {
+        return None;
     }
-    abort_locked(hub, s, &mut st, true);
-    true
+    let run = st.run.as_mut()?;
+    if run.id != run_id || run.cancel.is_cancelled() || run.undo_removed.is_some() {
+        return None;
+    }
+    let receipt = Arc::new(OnceLock::new());
+    run.undo_removed = Some(receipt.clone());
+    abort_locked(hub, s, st, true);
+    Some(receipt)
 }
 
-fn abort_locked(hub: &Arc<Hub>, s: &Arc<Session>, st: &mut SessionState, by_user: bool) {
+pub(crate) fn abort_locked(hub: &Arc<Hub>, s: &Arc<Session>, st: &mut SessionState, by_user: bool) {
     if let Some(r) = &st.run {
         r.cancel.cancel();
     }
@@ -1248,7 +1272,15 @@ fn keep_aborted_partial(hub: &Arc<Hub>, s: &Arc<Session>, id: &str) {
         _ => true,
     });
     if m.parts.is_empty() {
-        st.messages.remove(i);
+        let removed = st.messages.remove(i);
+        if removed.role == Role::Assistant
+            && i == st.messages.len()
+            && let Some(run) = &st.run
+            && run.cancel.is_cancelled()
+            && let Some(receipt) = &run.undo_removed
+        {
+            receipt.get_or_init(|| removed.id);
+        }
         hub.emit(
             &s.id,
             SessionEvent::Removed {
@@ -2126,6 +2158,20 @@ mod tests {
     use serde_json::json;
     use std::sync::Arc;
     use std::time::Duration;
+
+    #[test]
+    fn withdrawal_checks_user_text_but_not_streamed_assistant_text() {
+        let mut before = user_message(MessageSource::Human, "a".into(), vec![]);
+        let mut after = before.clone();
+        after.parts = vec![Part::Text {
+            text: "b".into(),
+            time: before.time,
+        }];
+        assert!(!super::same_prompt(&before, &after));
+        before.role = Role::Assistant;
+        after.role = Role::Assistant;
+        assert!(super::same_prompt(&before, &after));
+    }
 
     #[test]
     fn public_diagnostics_preserve_classification_and_hints() {

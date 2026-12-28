@@ -17,6 +17,7 @@ pub struct RunHandle {
     pub cancel: CancellationToken,
     pub retry_now: Arc<Notify>,
     pub id: u64,
+    pub(crate) undo_removed: Option<Arc<std::sync::OnceLock<String>>>,
 }
 
 /// A client's answer to a permission request.
@@ -51,6 +52,8 @@ pub struct SessionState {
     /// User / peer messages that arrived while a run was active.
     pub queue: VecDeque<Message>,
     pub run: Option<RunHandle>,
+    /// Retained across idle so a second start and finish cannot look like the first.
+    pub(crate) last_run_id: Option<u64>,
     pub perms: Vec<PendingPerm>,
     pub questions: Vec<PendingQuestion>,
     pub pending_delay: Option<PendingDelay>,
@@ -108,6 +111,7 @@ impl Session {
                 messages,
                 queue: VecDeque::new(),
                 run: None,
+                last_run_id: None,
                 perms: Vec::new(),
                 questions: Vec::new(),
                 pending_delay: None,
