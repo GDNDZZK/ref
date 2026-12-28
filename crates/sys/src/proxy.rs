@@ -990,8 +990,8 @@ org.gnome.system.proxy.http port 7890
     #[cfg(target_os = "linux")]
     #[test]
     fn gsettings_timeout_helper_kills_slow_child() {
-        let mut cmd = std::process::Command::new("sh");
-        cmd.args(["-c", "sleep 2"]);
+        let mut cmd = std::process::Command::new("sleep");
+        cmd.arg("2");
         let start = std::time::Instant::now();
         let out = linux::run_command_with_timeout(cmd, std::time::Duration::from_millis(50));
         assert_eq!(out, None);
