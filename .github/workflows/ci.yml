@@ -33,6 +33,101 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
+  # Validation only: generate a reviewable patch against S, not the workflow commit D.
+  rustfmt-patch:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/validation/windows-setup-diagnostic'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    env:
+      SNAPSHOT: 3544db2db9dc8ff2d9aadca88ecb3099c655d69c
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.SNAPSHOT }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - name: Format the clean snapshot and validate the full change set
+        id: fmt
+        shell: bash
+        run: |
+          set -euo pipefail
+          head=$(git rev-parse HEAD)
+          status=$(git status --porcelain --untracked-files=all --ignored)
+          [[ "$head" == "$SNAPSHOT" && -z "$status" ]] || { echo 'Wrong or dirty snapshot'; exit 1; }
+          printf 'S=%s D=%s run=%s attempt=%s\n' "$head" "$GITHUB_SHA" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"
+          rustc -Vv
+          rustfmt --version
+          cargo fmt --all
+          cargo fmt --all --check
+          git diff --check HEAD
+          python3 -I - <<'PY'
+          import os, stat, subprocess, sys
+          from pathlib import Path
+
+          allowed = set('''
+          crates/server/src/main.rs
+          crates/server/src/update/apply.rs
+          crates/server/src/update/apply/portable.rs
+          crates/server/src/update/install.rs
+          crates/server/src/update/managed.rs
+          crates/server/src/update/managed/handoff.rs
+          crates/server/src/update/managed/process.rs
+          crates/server/src/update/mod.rs
+          crates/server/src/update/resume.rs
+          crates/win-install/src/bin/ref-maint.rs
+          crates/win-install/src/entries.rs
+          crates/win-install/src/fs.rs
+          crates/win-install/src/lib.rs
+          crates/win-install/src/package.rs
+          crates/win-install/src/store.rs
+          crates/win-install/src/txn.rs
+          crates/win-install/tests/ownership.rs
+          '''.split())
+
+          def git(*args):
+              return subprocess.check_output(['git', *args])
+
+          if git('ls-files', '--others', '-z'):
+              sys.exit('Unexpected untracked files')
+          fields = git('diff', '--name-status', '--no-renames', '-z', 'HEAD').split(b'\0')[:-1]
+          for change, raw in zip(fields[::2], fields[1::2], strict=True):
+              name = os.fsdecode(raw)
+              if change != b'M' or name not in allowed or not stat.S_ISREG(Path(name).lstat().st_mode):
+                  sys.exit(f'Unexpected rustfmt change: {change!r} {name!r}')
+              print('M', name)
+          if git('-c', 'core.filemode=true', 'diff', '--summary', '--no-renames', 'HEAD'):
+              sys.exit('Unexpected file or mode change')
+          stats = git('diff', '--numstat', '--no-ext-diff', '--no-textconv', '--no-renames', '-z', 'HEAD')
+          if any(row.startswith(b'-\t-\t') for row in stats.split(b'\0')):
+              sys.exit('Unexpected binary diff')
+          if bool(fields) != bool(stats):
+              sys.exit('Diff metadata mismatch')
+          if not fields:
+              print('Empty rustfmt change set; no patch')
+          else:
+              with open(os.environ['GITHUB_OUTPUT'], 'a') as out:
+                  print('changed=true', file=out)
+          PY
+      - name: Record patch SHA-256 and diffstat
+        if: steps.fmt.outputs.changed == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          git diff --no-ext-diff --no-textconv --no-renames --full-index HEAD -- > "$RUNNER_TEMP/rustfmt.patch"
+          test -s "$RUNNER_TEMP/rustfmt.patch"
+          sha256sum "$RUNNER_TEMP/rustfmt.patch"
+          git diff --stat HEAD
+      - uses: actions/upload-artifact@v7
+        if: steps.fmt.outputs.changed == 'true'
+        with:
+          name: rustfmt-${{ env.SNAPSHOT }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/rustfmt.patch
+          if-no-files-found: error
+          retention-days: 1
+
   test:
     name: test (${{ matrix.os }})
     strategy:
@@ -103,6 +198,101 @@ jobs:
         run: python .github/scripts/sync-release-meta.py --self-test
       - name: Install verified Inno Setup 7.1.1 (x86)
         run: ./scripts/windows/build-setup.ps1 -InstallCompiler "$env:RUNNER_TEMP\inno"
+      - name: Diagnose verified compiler and rejection cases (validation only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/validation/windows-setup-diagnostic'
+        shell: pwsh
+        run: |
+          . ./scripts/windows/build-setup.ps1 -LoadFunctions
+          $inno = Join-Path $env:RUNNER_TEMP 'inno'
+          $exe = Join-Path $inno 'ISCC.exe'
+          if (@(Assert-Compiler $exe *>&1).Count -ne 0) { throw 'Unexpected output from Assert-Compiler' }
+
+          # Observe the same verified copy, never log the contents of either pipe.
+          $pe = [Diagnostics.FileVersionInfo]::GetVersionInfo($exe).FileVersionRaw.ToString(3)
+          $start = [Diagnostics.ProcessStartInfo]::new($exe)
+          $start.WorkingDirectory = $inno
+          $start.UseShellExecute = $false
+          $start.ArgumentList.Add('--version')
+          $start.RedirectStandardOutput = $true
+          $start.RedirectStandardError = $true
+          $probe = [Diagnostics.Process]::Start($start)
+          try {
+              $outTask = $probe.StandardOutput.ReadToEndAsync()
+              $errTask = $probe.StandardError.ReadToEndAsync()
+              $tasks = [Threading.Tasks.Task[]]@($outTask, $errTask, $probe.WaitForExitAsync())
+              if (![Threading.Tasks.Task]::WaitAll($tasks, 30000)) { throw 'Diagnostic probe timed out' }
+              $exact = $outTask.Result -cmatch '\A7\.1\.1(?:\r?\n)?\z'
+              Write-Host "ISCC PE=$pe engine exit=$($probe.ExitCode) exact=$exact"
+              if ($pe -ceq '7.1.1' -or $probe.ExitCode -ne 0 -or $errTask.Result.Length -ne 0 -or !$exact) {
+                  throw 'Unexpected compiler evidence; review the verified package'
+              }
+          } finally {
+              try { if (!$probe.HasExited) { $probe.Kill($true) } } finally { $probe.Dispose() }
+          }
+
+          # Exercise S's actual guards and result checks in isolation. Exclude the entire
+          # process-launch block so even a failed guard cannot start a modified copy.
+          $body = (Get-Command Assert-Compiler).Definition
+          $files = $body.IndexOf('if (![IO.Path]::IsPathFullyQualified($Path)', [StringComparison]::Ordinal)
+          $launch = $body.IndexOf('$start = [Diagnostics.ProcessStartInfo]::new($Path)', [StringComparison]::Ordinal)
+          $checks = $body.IndexOf('if (!$done)', [StringComparison]::Ordinal)
+          $cleanup = $body.IndexOf('} finally {', [StringComparison]::Ordinal)
+          if ($files -lt 0 -or $launch -le $files -or $checks -le $launch -or $cleanup -le $checks) {
+              throw 'Unexpected Assert-Compiler layout'
+          }
+          $preflight = [scriptblock]::Create("param(`$Path)`n" + $body.Substring($files, $launch - $files))
+          $results = [scriptblock]::Create($body.Substring($checks, $cleanup - $checks))
+          & $preflight $exe
+          foreach ($case in 'missing', 'tampered-engine', 'tampered-front-end', 'nested') {
+              $temp = [IO.Directory]::CreateTempSubdirectory('ref-inno-check-')
+              try {
+                  $copy = Join-Path $temp.FullName 'compiler'
+                  Copy-Item -LiteralPath $inno -Destination $copy -Recurse -Force
+                  $dll = Join-Path $copy 'ISCmplr.dll'
+                  if ($case -eq 'missing') {
+                      Remove-Item -LiteralPath $dll
+                      $expected = 'Expected a regular Inno Setup file: ISCmplr.dll'
+                  } elseif ($case -eq 'nested') {
+                      $nested = [IO.Directory]::CreateDirectory((Join-Path $copy 'nested'))
+                      [IO.File]::WriteAllText((Join-Path $nested.FullName 'is7z-test.dll'), '')
+                      $expected = 'Enhanced archive libraries are forbidden in the basic compiler copy'
+                  } else {
+                      $file = if ($case -eq 'tampered-engine') { 'ISCmplr.dll' } else { 'ISCC.exe' }
+                      $targetFile = Join-Path $copy $file
+                      $bytes = [IO.File]::ReadAllBytes($targetFile)
+                      $bytes[64] = $bytes[64] -bxor 1  # hashed DOS stub, not the PE headers
+                      [IO.File]::WriteAllBytes($targetFile, $bytes)
+                      $expected = "Invalid Inno Setup signature or publisher: $file"
+                  }
+                  $failure = ''
+                  try { & $preflight (Join-Path $copy 'ISCC.exe') } catch { $failure = $_.Exception.Message }
+                  if ($failure -cne $expected) { throw "Wrong rejection stage: $case" }
+                  Write-Host "Pre-launch rejection: $case"
+              } finally { $temp.Delete($true) }
+          }
+
+          function Check-Result([string] $Case, [string] $Text, [string] $Expected = '',
+                                [int] $Code = 0, [string] $ErrText = '', [bool] $Done = $true) {
+              $run = @{ ExitCode = $Code }
+              $stdout = @{ Result = $Text }
+              $stderr = @{ Result = $ErrText }
+              $failure = ''
+              try { & $results } catch { $failure = $_.Exception.Message }
+              if ($failure -cne $Expected) { throw "Wrong engine result: $Case" }
+              Write-Host "Engine check passed: $Case"
+          }
+          Check-Result plain '7.1.1'
+          Check-Result crlf "7.1.1`r`n"
+          Check-Result lf "7.1.1`n"
+          $invalid = 'ISCC engine 7.1.1 required'
+          Check-Result prefix '7.1.10' $invalid
+          Check-Result suffix '7.1.1-beta' $invalid
+          Check-Result empty '' $invalid
+          Check-Result multiline "7.1.1`n7.1.1" $invalid
+          Check-Result whitespace '7.1.1 ' $invalid
+          Check-Result nonzero '7.1.1' 'ISCC version probe failed' -Code 1
+          Check-Result stderr '7.1.1' 'Unexpected stderr from ISCC version probe' -ErrText ' '
+          Check-Result timeout '7.1.1' 'ISCC version probe timed out' -Done $false
       - name: Build native launcher
         run: |
           New-Item -Type Directory "$env:RUNNER_TEMP\launcher"
