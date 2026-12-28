@@ -1,6 +1,11 @@
 //! One browser WebSocket ⇄ one upstream connection. The browser proves it knows the key first
-//! (`channel`); then every frame is sealed on the browser side and copied, never parsed, on
-//! the upstream side.
+//! (`channel`); the image bridge exchanges authorized get_image results for short-lived
+//! same-origin links before the pump seals frames for the browser.
+
+mod image_bridge;
+
+pub(crate) use image_bridge::PendingImage;
+use image_bridge::{Direction, ImageBridge};
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -89,14 +94,19 @@ fn post_auth_config() -> WebSocketConfig {
 
 pub async fn ws_handler(State(state): State<Arc<AppState>>, req: Request) -> Response {
     let headers = req.headers();
-    let same_origin = headers
+    let origin = headers
         .get(ORIGIN)
         .zip(headers.get(HOST))
         .and_then(|(origin, host)| Some((origin.to_str().ok()?, host.to_str().ok()?)))
-        .is_some_and(|(origin, host)| origin_matches_host(origin, host, state.hosts.tls()));
-    if !same_origin {
+        .filter(|(origin, host)| origin_matches_host(origin, host, state.hosts.tls()))
+        .filter(|_| {
+            headers.get_all(ORIGIN).iter().count() == 1
+                && headers.get_all(HOST).iter().count() == 1
+        })
+        .map(|(origin, _)| origin.to_owned());
+    let Some(origin) = origin else {
         return text_response(StatusCode::FORBIDDEN, "Forbidden: origin not allowed\n");
-    }
+    };
     let Ok(permit) = state.handshakes.clone().try_acquire_owned() else {
         return text_response(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -110,7 +120,7 @@ pub async fn ws_handler(State(state): State<Arc<AppState>>, req: Request) -> Res
     let tunnels = state.tunnels.clone();
     tunnels.spawn(async move {
         if let Some(browser) = pending.finish().await {
-            tunnel(state, browser, permit).await;
+            tunnel(state, browser, permit, origin).await;
         }
     });
     response
@@ -124,6 +134,7 @@ struct Info {
     mock: bool,
     cli_server: bool,
     channel_control: bool,
+    image_get_v1: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     readonly: bool,
 }
@@ -152,11 +163,12 @@ enum ConnectMode {
 #[serde(tag = "op", rename_all = "snake_case")]
 enum ControlResponse {
     UpstreamReady { cwd: String },
-    UpstreamError { error: String },
+    UpstreamError { error: &'static str },
 }
 
 enum ControlOutcome {
     Request(UpstreamRequest),
+    InvalidTarget,
     BrowserClosed,
     BadFrame,
     Shutdown,
@@ -167,21 +179,50 @@ fn seal_control(sealer: &mut Sealer, response: &ControlResponse) -> UpMessage {
     UpMessage::Binary(sealer.seal(Kind::Binary, &bytes).into())
 }
 
-fn parse_control_frame(opener: &mut Opener, wire: &[u8]) -> Result<UpstreamRequest, BadFrame> {
+// Endpoint::url_with_token appends a separate, literal query parameter. Do not let an
+// embedded credential win over it, or a delimiter turn that parameter into something else.
+fn valid_target(url: &str, token: Option<&str>) -> bool {
+    let unsafe_char = |c: char| c.is_control() || c.is_whitespace();
+    if url.contains(['#', '\\'])
+        || url.contains(unsafe_char)
+        || token.is_some_and(|s| s.contains(['&', '#']) || s.contains(unsafe_char))
+    {
+        return false;
+    }
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?']).next().unwrap_or_default();
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    let Ok(parsed) = url::Url::parse(url) else {
+        return false;
+    };
+    scheme.eq_ignore_ascii_case(parsed.scheme())
+        && matches!(parsed.scheme(), "ws" | "wss")
+        && parsed.has_host()
+        && !parsed
+            .query_pairs()
+            .any(|(key, _)| key.eq_ignore_ascii_case("token"))
+}
+
+fn parse_control_frame(opener: &mut Opener, wire: &[u8]) -> Result<ControlOutcome, BadFrame> {
     let (kind, plain) = opener.open(wire)?;
     if kind != Kind::Binary {
         return Err(BadFrame);
     }
     let ControlRequest::ConnectUpstream { mode, url, token } =
         serde_json::from_slice(&plain).map_err(|_| BadFrame)?;
-    Ok(match mode {
-        ConnectMode::CliDefault => UpstreamRequest::CliDefault,
-        ConnectMode::Auto => UpstreamRequest::Auto,
-        ConnectMode::Explicit => UpstreamRequest::Explicit {
-            url: url.unwrap_or_default(),
-            token,
-        },
-    })
+    let request = match (mode, url, token) {
+        (ConnectMode::CliDefault, None, None) => UpstreamRequest::CliDefault,
+        (ConnectMode::Auto, None, None) => UpstreamRequest::Auto,
+        (ConnectMode::Explicit, Some(url), token) if valid_target(&url, token.as_deref()) => {
+            UpstreamRequest::Explicit { url, token }
+        }
+        _ => return Ok(ControlOutcome::InvalidTarget),
+    };
+    Ok(ControlOutcome::Request(request))
 }
 
 async fn await_upstream_request(
@@ -223,7 +264,7 @@ async fn await_upstream_request(
                     UpMessage::Text(_) => return ControlOutcome::BadFrame,
                     UpMessage::Close(_) => return ControlOutcome::BrowserClosed,
                     UpMessage::Binary(wire) => match parse_control_frame(opener, &wire) {
-                        Ok(req) => return ControlOutcome::Request(req),
+                        Ok(outcome) => return outcome,
                         Err(BadFrame) => return ControlOutcome::BadFrame,
                     },
                 }
@@ -236,6 +277,7 @@ async fn tunnel(
     state: Arc<AppState>,
     mut browser: BrowserSocket,
     handshake_slot: OwnedSemaphorePermit,
+    origin: String,
 ) {
     let Some((mut sealer, mut opener, readonly)) = authenticate(&state, &mut browser).await else {
         return;
@@ -254,6 +296,7 @@ async fn tunnel(
         mock: state.upstream.is_mock(),
         cli_server: state.upstream.is_cli_server(),
         channel_control: true,
+        image_get_v1: true,
         readonly,
     };
     let info = serde_json::to_vec(&info).expect("plain data serialises");
@@ -263,7 +306,8 @@ async fn tunnel(
     }
 
     let request = match await_upstream_request(&state, &mut browser, &mut opener).await {
-        ControlOutcome::Request(req) => req,
+        ControlOutcome::Request(req) => Ok(req),
+        ControlOutcome::InvalidTarget => Err("Expected a ws:// or wss:// URL and separate token."),
         ControlOutcome::BrowserClosed => return,
         ControlOutcome::BadFrame => {
             close_browser(&mut browser, CLOSE_BAD_MESSAGE, REASON_BAD_FRAME).await;
@@ -276,23 +320,24 @@ async fn tunnel(
     };
 
     let connect_fut = async {
+        let request = request?;
         if readonly {
             match request {
                 UpstreamRequest::Explicit { .. } => {
-                    Err("Read-only observer cannot switch backend.".to_string())
+                    Err("Read-only observer cannot switch backend.")
                 }
                 UpstreamRequest::CliDefault | UpstreamRequest::Auto => state
                     .upstream
                     .connect_observer()
                     .await
-                    .map_err(|e| e.to_string()),
+                    .map_err(|_| "Observer unavailable: no running backend or invalid token."),
             }
         } else {
             state
                 .upstream
                 .connect_for(request)
                 .await
-                .map_err(|e| e.to_string())
+                .map_err(|_| REASON_BACKEND_UNAVAILABLE)
         }
     };
     let upstream = tokio::select! {
@@ -325,14 +370,18 @@ async fn tunnel(
         close_upstream(&mut upstream).await;
         return;
     }
+    let mut images = ImageBridge::new(state.images.clone(), origin, readonly);
     let ended = pump(
         &state,
         &mut browser,
         &mut upstream,
         &mut sealer,
         &mut opener,
+        &mut images,
     )
     .await;
+    // Invalidate first: even the closing handshake can stall on a broken peer.
+    drop(images);
     finish(&mut browser, &mut upstream, ended).await;
 }
 async fn finish(browser: &mut BrowserSocket, upstream: &mut Ws, ended: Ended) {
@@ -450,6 +499,7 @@ async fn pump(
     upstream: &mut Ws,
     sealer: &mut Sealer,
     opener: &mut Opener,
+    images: &mut ImageBridge,
 ) -> Ended {
     let heartbeat = state.heartbeat;
     let mut ticker = tokio::time::interval_at(
@@ -459,7 +509,7 @@ async fn pump(
     ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut last_heard = Instant::now();
     loop {
-        tokio::select! {
+        let reply = tokio::select! {
             _ = state.shutdown.cancelled() => return Ended::Shutdown,
             _ = ticker.tick() => {
                 if last_heard.elapsed() >= heartbeat.pong_timeout {
@@ -469,6 +519,7 @@ async fn pump(
                 if !send_to_browser(browser, UpMessage::Ping(Bytes::new()), heartbeat).await {
                     return Ended::BrowserClosed;
                 }
+                continue;
             }
             frame = browser.recv() => {
                 let message = match frame {
@@ -489,9 +540,17 @@ async fn pump(
                     Ok(None) => continue,
                     Err(BadFrame) => return Ended::BadFrame,
                 };
-                if let Err(e) = upstream.send(forward).await {
-                    tracing::debug!("backend write failed: {e}");
-                    return Ended::UpstreamClosed(None);
+                match images.request(forward) {
+                    Err(BadFrame) => return Ended::BadFrame,
+                    Ok(Direction::Browser(reply)) => reply,
+                    Ok(Direction::Upstream(request)) => {
+                        let send = tokio::time::timeout(heartbeat.pong_timeout, upstream.send(request));
+                        if !matches!(send.await, Ok(Ok(()))) {
+                            tracing::debug!("backend write failed or timed out");
+                            return Ended::UpstreamClosed(None);
+                        }
+                        continue;
+                    }
                 }
             }
             frame = upstream.next() => {
@@ -500,17 +559,28 @@ async fn pump(
                         return Ended::UpstreamClosed(close.map(close_code_and_reason));
                     }
                     Some(Ok(message)) => message,
-                    Some(Err(e)) => {
-                        tracing::debug!("backend read failed: {e}");
+                    Some(Err(_)) => {
+                        tracing::debug!("backend read failed");
                         return Ended::UpstreamClosed(None);
                     }
                     None => return Ended::UpstreamClosed(None),
                 };
-                let Some(forward) = to_browser(sealer, message) else { continue };
-                if !send_to_browser(browser, forward, heartbeat).await {
-                    return Ended::BrowserClosed;
+                match images.response(message) {
+                    Ok(Some(message)) => message,
+                    Ok(None) => continue,
+                    Err(BadFrame) => return Ended::BadFrame,
                 }
             }
+            reply = images.completed() => match reply {
+                Ok(reply) => reply,
+                Err(BadFrame) => return Ended::BadFrame,
+            },
+        };
+        let Some(wire) = to_browser(sealer, reply) else {
+            continue;
+        };
+        if !send_to_browser(browser, wire, heartbeat).await {
+            return Ended::BrowserClosed;
         }
     }
 }
@@ -536,8 +606,8 @@ async fn send_to_browser(
 }
 
 async fn close_upstream(upstream: &mut Ws) {
-    if let Err(e) = upstream.close(None).await {
-        tracing::debug!("cannot close the backend connection: {e}");
+    if upstream.close(None).await.is_err() {
+        tracing::debug!("cannot close the backend connection");
     }
 }
 
@@ -673,6 +743,7 @@ mod tests {
     async fn serve_tunnel(upstream_url: String) -> String {
         let state = Arc::new(AppState {
             key: Key::new(TEST_KEY.to_string(), [3; SALT_LEN]),
+            images: Arc::new(crate::image_get::ImageStore::new()),
             observer_key: None,
             handshakes: Arc::new(Semaphore::new(MAX_HANDSHAKES)),
             handshake_timeout: HANDSHAKE_TIMEOUT,
@@ -816,6 +887,7 @@ mod tests {
         let (mut tab, mut sealer, mut opener, frame_zero) = sign_in_control(&address).await;
         assert_eq!(frame_zero["cli_server"], true);
         assert_eq!(frame_zero["channel_control"], true);
+        assert_eq!(frame_zero["image_get_v1"], true);
         tokio::time::sleep(Duration::from_millis(150)).await;
         assert!(
             accepted_rx.try_recv().is_err(),
@@ -847,13 +919,35 @@ mod tests {
         }
     }
 
+    #[test]
+    fn explicit_target_separates_url_and_credentials() {
+        assert!(valid_target("wss://[::1]:8443/path?x=y", Some("token")));
+        assert!(valid_target("ws://localhost", None));
+        for url in [
+            "http://server",
+            "ws:///path",
+            "ws://owner:pass@server",
+            "ws://@server",
+            "ws://server/#",
+            "ws://server?x=y&to%6Ben=secret",
+            "ws://server?TOKEN",
+            "ws://server\\path",
+            "ws://server/\n",
+        ] {
+            assert!(!valid_target(url, None));
+        }
+        for token in ["x&token=y", "x#y", "x\ty"] {
+            assert!(!valid_target("ws://server", Some(token)));
+        }
+    }
+
     #[tokio::test]
     async fn control_handshake_invalid_explicit_url_sends_error_and_closes() {
         let address = serve_tunnel(format!("ws://{LOOPBACK}:1/")).await;
         let (mut tab, mut sealer, mut opener, _) = sign_in_control(&address).await;
         let wire = sealer.seal(
             Kind::Binary,
-            br#"{"op":"connect_upstream","mode":"explicit","url":"http://127.0.0.1:1234"}"#,
+            br#"{"op":"connect_upstream","mode":"explicit","url":"http://127.0.0.1:1234/?x=private","token":"secret"}"#,
         );
         tab.send(UpMessage::Binary(wire.into())).await.unwrap();
         let err_msg = loop {
@@ -870,6 +964,7 @@ mod tests {
             }
         };
         assert!(err_msg.contains("ws:// or wss://"), "{err_msg}");
+        assert!(!err_msg.contains("private") && !err_msg.contains("secret"));
         let close = loop {
             match tab.next().await.unwrap().unwrap() {
                 UpMessage::Close(Some(frame)) => break frame,

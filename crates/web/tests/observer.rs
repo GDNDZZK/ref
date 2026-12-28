@@ -322,6 +322,101 @@ async fn observer_connects_to_running_local_backend_and_server_enforces_read_onl
             break;
         }
     }
+
+    let denied = rpc(&mut obs, serde_json::json!({
+        "id": 5, "op": "get_image", "session_id": sid,
+        "image_id": format!("message:m0:{}", "a".repeat(64)),
+    })).await;
+    assert_eq!(denied["code"], ref_proto::ERR_READ_ONLY);
+    assert!(denied["result"].is_null());
+}
+
+async fn rpc(tab: &mut Channel, request: serde_json::Value) -> serde_json::Value {
+    tab.send_text(&request.to_string()).await;
+    loop {
+        let msg: serde_json::Value = serde_json::from_str(&tab.next_text().await).unwrap();
+        if msg["kind"] == "response" && msg["id"] == request["id"] {
+            return msg;
+        }
+    }
+}
+
+// Use an in-process backend to seed one stored image without sending a prompt to a model.
+#[tokio::test]
+async fn observer_images_are_live_only_and_never_reuse_owner_links() {
+    use serde_json::json;
+
+    let env = Env::new("obs-images");
+    let mut options = ref_server::HubOptions::new(env.dir.join("server-data"));
+    options.home = None;
+    options.config_loader = std::sync::Arc::new(|_| ref_config::Config::default());
+    let (auth, _) = ref_server::ws::resolve_hosts(&[LOOPBACK.into()], FULL_TOKEN.into());
+    let auth = auth.with_observer_token(Some(OBSERVER_TOKEN.into()));
+    let running = ref_server::start(options, LOOPBACK, 0, auth).await.unwrap();
+    let url = format!("ws://{}/", running.addr);
+    let web = env
+        .start(&[
+            "--server", &url, "--token", FULL_TOKEN, "--observer-token", OBSERVER_TOKEN,
+            "--key", OWNER_KEY, "--observer-key", OBSERVER_KEY,
+        ])
+        .await;
+    let mut owner = Channel::sign_in(web.ws().await, OWNER_KEY).await.unwrap();
+    let cwd = env.dir.to_string_lossy().into_owned();
+    assert_eq!(send_hello(&mut owner, 1, &cwd).await["ok"], true);
+    let created = rpc(&mut owner, json!({"id": 2, "op": "create_session", "cwd": cwd})).await;
+    let sid = created["result"]["session"]["id"].as_str().unwrap();
+    let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+    let message = ref_server::session::user_message(
+        ref_proto::MessageSource::Human,
+        "attachment".into(),
+        vec![ref_proto::ImageData::new("image/png", png)],
+    );
+    let image_id = ref_proto::image_id(&message.id, 1, 0);
+    let session = running.hub.session(sid).unwrap();
+    session.lock().messages.push(message);
+    ref_server::ops::persist(&running.hub, &session);
+
+    let mut observer = Channel::sign_in(web.ws().await, OBSERVER_KEY).await.unwrap();
+    assert_eq!(send_hello(&mut observer, 1, &cwd).await["result"]["readonly"], true);
+    let list = rpc(&mut observer, json!({"id": 2, "op": "list_sessions"})).await;
+    assert_eq!(list["result"]["sessions"][0]["id"], sid);
+    let request = json!({"id": 3, "op": "get_image", "session_id": sid, "image_id": image_id});
+    let full = rpc(&mut owner, request.clone()).await;
+    let view = rpc(&mut observer, request).await;
+    for response in [&full, &view] {
+        assert_eq!(response["ok"], true);
+        let link = &response["result"]["image"];
+        assert_eq!(link["mime"], "image/png");
+        assert!(link.get("data").is_none());
+    }
+    let link = &view["result"]["image"];
+    for field in ["scope", "object", "bind"] {
+        assert_ne!(link[field], full["result"]["image"][field]);
+    }
+    let base = format!("/api/image/v1/{}", link["scope"].as_str().unwrap());
+    let bind = web.http.post(web.url(&format!("{base}/bind")))
+        .header("origin", web.origin())
+        .header("content-type", "application/json")
+        .body(json!({"bind": link["bind"]}).to_string())
+        .send().await.unwrap();
+    assert_eq!(bind.status(), 204);
+    let cookie = bind.headers()["set-cookie"].to_str().unwrap().split(';').next().unwrap();
+    let path = format!("{base}/{}", link["object"].as_str().unwrap());
+    let get = || web.http.get(web.url(&path)).header("cookie", cookie);
+    let image = get().send().await.unwrap();
+    assert_eq!(image.status(), 200);
+
+    let close = rpc(&mut owner, json!({"id": 4, "op": "close", "session_id": sid})).await;
+    assert_eq!(close["ok"], true);
+    let empty = rpc(&mut observer, json!({"id": 4, "op": "list_sessions"})).await;
+    assert_eq!(empty["result"]["sessions"], json!([]));
+    let denied = rpc(&mut observer, json!({
+        "id": 5, "op": "get_image", "session_id": sid, "image_id": image_id,
+    })).await;
+    assert_eq!(denied["ok"], false);
+    assert!(denied["result"].is_null());
+    let old = get().header("if-none-match", image.headers()["etag"].clone()).send().await.unwrap();
+    assert_eq!(old.status(), 404);
 }
 
 #[tokio::test]
