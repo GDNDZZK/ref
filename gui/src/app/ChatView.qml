@@ -210,7 +210,8 @@ ListView {
 	}
 
 	function capturePreviewAnchor() {
-		if (following || trimmingWindow || prepending || settlingPrepend || batchRemoving || pendingJumpToEnd || pendingJumpSeq !== -2 || anchorSeq >= 0)
+		// loadingOlder includes the network wait. Only the actual prepend owns the reading anchor.
+		if (following || trimmingWindow || prependingAnchor || batchRemoving || pendingJumpToEnd || pendingJumpSeq !== -2 || anchorSeq >= 0)
 			return false
 		captureAnchor()
 		return anchorSeq >= 0

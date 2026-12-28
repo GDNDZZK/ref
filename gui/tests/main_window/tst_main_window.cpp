@@ -1160,6 +1160,7 @@ private slots:
 	void markdownPreviewRetryScrolledAway();
 	void markdownPreviewLightboxGuards();
 	void markdownPreviewRestoresAnswerEditor();
+	void markdownPreviewPreservesReadingDuringPaging();
 	void sidebarHistoryFilterMenuAndCustomHeightCollapseWork();
 	void splitViewSidebarToggleBlursFadesAndFreezesLayoutWidth();
 	void backendDialogSwitchAndStatusPillActionWorkWithoutWarnings();
@@ -5284,6 +5285,84 @@ void TestMainWindow::markdownPreviewRestoresAnswerEditor()
 	QTest::keyClick(window, Qt::Key_Return);
 	QTRY_COMPARE(f.stub.questionReplies().size(), 1);
 	QCOMPARE(f.stub.questionReplies().first().value(u"answers"_s).toArray(), (QJsonArray{QJsonValue(QJsonArray{u"draftmore"_s})}));
+}
+
+void TestMainWindow::markdownPreviewPreservesReadingDuringPaging()
+{
+	MainFixture f;
+	const auto sid = u"ses_b"_s;
+	const auto message = [](const QString& id, const QString& text) {
+		const QJsonObject part{{u"type"_s, u"text"_s}, {u"text"_s, text}, {u"time"_s, 2}};
+		return QJsonObject{{u"id"_s, id}, {u"role"_s, u"assistant"_s}, {u"time"_s, 2},
+		                   {u"time_end"_s, 3}, {u"parts"_s, QJsonArray{part}}};
+	};
+	const QString markdown = u"![above](abc)\n\n"_s + u"Intro\n\n"_s.repeated(20) + u"Reading here\n\n![below](abc)\n\n"_s
+	                         + u"Later\n\n"_s.repeated(60);
+	f.stub.setPagedMessages(sid, {message(u"old"_s, u"Previous"_s), message(u"current"_s, markdown)}, 1, {});
+	f.stub.deferImages = true;
+	f.workspace->openSession(sid);
+	QTRY_COMPARE(f.workspace->currentId(), sid);
+	ChatSession* chat = f.workspace->current();
+	QCOMPARE(chat->loadedStart(), 1);
+	QJsonObject older;
+	const auto answer = f.fake.onRequest;
+	f.fake.onRequest = [&](const QJsonObject& request) {
+		if(request.value(u"op"_s) == u"messages"_s && request.contains(u"before"_s))
+			older = request;
+		else
+			answer(request);
+	};
+	const auto restore = qScopeGuard([&] { f.fake.onRequest = answer; });
+	QQmlEngine engine;
+	engine.addImageProvider(u"icons"_s, new refgui::icons::IconProvider);
+	engine.addImageProvider(u"chatimage"_s, new ChatImageProvider([ws = QPointer<Workspace>(f.workspace.get())](const QString& id) {
+		return ws ? ws->session(id) : nullptr;
+	}));
+	QQmlComponent component(&engine, QUrl(u"qrc:/qt/qml/RefGui/Main.qml"_s));
+	QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+	std::unique_ptr<QObject> root(component.create());
+	auto* window = qobject_cast<QQuickWindow*>(root.get());
+	QVERIFY(window);
+	window->resize(1000, 640);
+	QVERIFY(QTest::qWaitForWindowExposed(window));
+	auto* view = findByTypePrefix(window->contentItem(), "ChatView");
+	QVERIFY(view);
+	QTRY_VERIFY(view->property("atYEnd").toBool() && !view->property("pendingJumpToEnd").toBool());
+	QPointer<QQuickItem> prose = findItem(view, [](QQuickItem* item) {
+		return item->property("markdownSource").toString().contains(u"Reading here");
+	});
+	QVERIFY(prose);
+	QPointer<MarkdownDocument> doc = prose->findChild<MarkdownDocument*>();
+	QVERIFY(doc && doc->previewsPending());
+	const auto marker = [&]() -> qreal {
+		const auto text = doc->document()->textDocument()->toPlainText();
+		const int pos = static_cast<int>(text.indexOf(u"Reading here"));
+		QRectF rect;
+		QMetaObject::invokeMethod(prose, "positionToRectangle", Q_RETURN_ARG(QRectF, rect), Q_ARG(int, pos));
+		return prose->mapToItem(view, rect.topLeft()).y();
+	};
+	view->setProperty("following", false);
+	view->setProperty("contentY", view->property("contentY").toReal() + marker() + 2);
+	chat->loadOlder();
+	QTRY_VERIFY(!older.isEmpty() && chat->isLoadingOlder());
+	QTRY_COMPARE(f.stub.imageRequests.size(), 1);
+	const qreal before = marker();
+	QVERIFY(std::abs(before + 2) < 1);
+	const qreal height = prose->height();
+	QImage image(120, 80, QImage::Format_RGB32);
+	image.fill(Qt::blue);
+	QBuffer buffer;
+	QVERIFY(buffer.open(QIODevice::WriteOnly));
+	QVERIFY(image.save(&buffer, "PNG"));
+	f.stub.answerImage(f.stub.imageRequests.first(), QString::fromLatin1(buffer.data().toBase64()));
+	QTRY_VERIFY(doc && !doc->previewsPending());
+	QTRY_VERIFY(prose && prose->height() > height + 40);
+	QVERIFY(chat->isLoadingOlder());
+	QTRY_VERIFY(std::abs(marker() - before) < 1);
+	answer(older);
+	QTRY_COMPARE(chat->loadedStart(), 0);
+	QTRY_VERIFY(!chat->isLoadingOlder());
+	QCOMPARE(f.stub.imageRequests.size(), 1);
 }
 
 void TestMainWindow::markdownPreviewOpensLightbox()
