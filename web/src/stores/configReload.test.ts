@@ -1,5 +1,6 @@
 import { createPinia, setActivePinia } from 'pinia'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { createAppI18n } from '../i18n/index.ts'
 import type { TransportHandlers } from '../net/transport.ts'
 import { PROTOCOL_VERSION, type ConfigFilesInfo, type ServerConfigInfo } from '../proto/generated'
 import { boot } from './boot.ts'
@@ -87,6 +88,56 @@ describe('config reload & config_changed coordination', () => {
     vi.stubGlobal('matchMedia', () => ({ matches: false, addEventListener: () => {} }))
     vi.stubGlobal('location', new URL('http://localhost:3000/?cwd=/proj'))
     vi.stubGlobal('Notification', undefined)
+  })
+
+  it.each(['en', 'zh-CN'] as const)('unmatched values never reach notices %s', async (locale) => {
+    createAppI18n([locale])
+    const expected =
+      locale === 'en' ? 'Ignored an unrecognized server message.' : '已忽略无法识别的服务端消息。'
+    const connection = useConnectionStore()
+    const notices = useNoticesStore()
+    let repeats = 0
+    function ignore(raw: string): void {
+      handlers!.message(raw)
+      expect(connection.state).toBe('open')
+      expect(notices.notices.length).toBe(1)
+      const notice = notices.notices[0]!
+      expect(notice.text === expected).toBe(true)
+      expect(notice.level).toBe('error')
+      expect(notice.repeats).toBe(repeats++)
+    }
+    try {
+      connection.start('ws://direct/ws', '/proj', { direct: true })
+      handlers!.opened()
+      respond(sent[0]!['id'], { server_version: 'test', protocol: PROTOCOL_VERSION, cwd: '/proj' })
+      await vi.waitFor(() => expect(connection.state).toBe('open'))
+      ignore('sensitive-data{')
+      ignore('["sensitive-data"]')
+      ignore('"sensitive-data"')
+      ignore('{"kind":"sensitive-data"}')
+      ignore('{"kind":"response","id":999,"error":"sensitive-data"}')
+      const first = connection.getConfigFiles()
+      const second = connection.getConfigFiles()
+      const both = Promise.allSettled([first, second])
+      const id = sent[1]!['id']
+      ignore(JSON.stringify({ kind: 'response', id: String(id), error: 'sensitive-data' }))
+      ignore(JSON.stringify({ kind: { toString: null }, id }))
+      ignore('{"kind":"response","id":{"toString":null}}')
+      ignore('{"kind":"response","error":"sensitive-data"}')
+      respond(sent[2]!['id'], SUBSCRIBED)
+      respond(id, SAMPLE_FILES)
+      expect((await both).map((result) => result.status)).toEqual(['fulfilled', 'fulfilled'])
+      ignore(JSON.stringify({ kind: 'response', id, ok: false, error: 'sensitive-data' }))
+      expect(sent.length).toBe(3)
+      connection.onFrame(() => {
+        throw new Error('listener failed')
+      })
+      handlers!.message('{"kind":"sessions","sessions":[]}')
+      expect(notices.notices[1]?.text === 'listener failed').toBe(true)
+    } finally {
+      connection.stop()
+      notices.clear()
+    }
   })
 
   it('previews without saving, notifying or reloading, and releases IDs only on explicit save', async () => {

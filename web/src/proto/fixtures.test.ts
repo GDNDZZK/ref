@@ -207,9 +207,10 @@ describe('server frame samples', () => {
     handlers!.message(JSON.stringify(frame))
 
     // A response nobody asked for is the one thing reported; every other frame is delivered.
-    if (frame.kind === 'response')
-      expect(errors.map((e) => e.message)).toEqual([`response for unknown request ${frame.id}`])
-    else expect({ errors: errors.length, frames }).toEqual({ errors: 0, frames: [frame.kind] })
+    if (frame.kind === 'response') {
+      expect(errors.map((e) => e.message)).toEqual(['response for unknown request'])
+      expect(frames).toEqual([])
+    } else expect({ errors: errors.length, frames }).toEqual({ errors: 0, frames: [frame.kind] })
   })
 })
 

@@ -228,7 +228,12 @@ describe('RefConnection', () => {
     socket.handlers.closed('gone')
     socket.respond(socket.sent[3]!['id'])
     await expect(lost).rejects.not.toBeInstanceOf(RefResponseError)
-    expect(env.errors).toHaveLength(4)
+    expect(env.errors.map((e) => e.message)).toEqual([
+      'response for unknown request',
+      'response for unknown request',
+      'unknown frame kind',
+      'invalid JSON from the server',
+    ])
     env.connection.close()
   })
 
@@ -260,9 +265,9 @@ describe('RefConnection', () => {
     socket.respond(999)
 
     expect(env.errors.map((e) => e.message)).toEqual([
-      expect.stringContaining('invalid JSON'),
-      'unknown frame kind "mystery"',
-      'response for unknown request 999',
+      'invalid JSON from the server',
+      'unknown frame kind',
+      'response for unknown request',
     ])
   })
 
@@ -274,9 +279,58 @@ describe('RefConnection', () => {
     socket.serverSends('42')
 
     expect(env.errors.map((e) => e.message)).toEqual([
-      expect.stringContaining('not an object'),
-      expect.stringContaining('not an object'),
+      'server frame is not an object',
+      'server frame is not an object',
     ])
+  })
+
+  it.each([
+    ['sensitive-data{', 'invalid JSON from the server'],
+    ['"sensitive-data"', 'server frame is not an object'],
+    ['["sensitive-data"]', 'server frame is not an object'],
+    ['{"error":"sensitive-data"}', 'unknown frame kind'],
+    ['{"kind":"sensitive-data"}', 'unknown frame kind'],
+    ['{"kind":{"toString":null}}', 'unknown frame kind'],
+    ['{"kind":"sensitive-data","id":ID,"ok":false}', 'unknown frame kind'],
+    ['{"kind":"response","id":999,"error":"sensitive-data"}', 'response for unknown request'],
+    ['{"kind":"response","id":"ID","ok":true}', 'response for unknown request'],
+    ['{"kind":"response","id":{"toString":null}}', 'response for unknown request'],
+    ['{"kind":"response","error":"sensitive-data"}', 'response for unknown request'],
+  ])('unmatched frames never echo values %#', async (raw: string, category: string) => {
+    const env = setup()
+    const socket = await openFully(env)
+    const seen: string[] = []
+    env.connection.onFrame((frame) => seen.push(frame.kind))
+    const request = (key: string) =>
+      env.connection.request(configRequests[0]!).then(
+        (value) => seen.push(JSON.stringify(value) === JSON.stringify({ [key]: true }) ? key : 'wrong'),
+        () => seen.push('failed'),
+      )
+    const first = request('a')
+    const second = request('b')
+    const id = socket.sent[1]!['id']
+    try {
+      socket.serverSends(raw.replace('ID', String(id)))
+      socket.serverSends({ kind: 'sessions', sessions: [] })
+      await Promise.resolve()
+      expect(seen).toEqual(['sessions'])
+      socket.respond(socket.sent[2]!['id'], { b: true })
+      await second
+      expect(seen).toEqual(['sessions', 'b'])
+      socket.respond(id, { a: true })
+      await first
+      expect(seen).toEqual(['sessions', 'b', 'a'])
+      expect(env.errors.length).toBe(1)
+      const error = env.errors[0]!
+      expect(error instanceof RefError && error.code === undefined).toBe(true)
+      expect(error instanceof RefResponseError).toBe(false)
+      expect(error.message === category && !('cause' in error)).toBe(true)
+      expect(env.connection.state).toBe('open')
+      expect(socket.closedByClient).toBe(false)
+    } finally {
+      env.connection.close()
+      await Promise.all([first, second])
+    }
   })
 
   it('reports a listener that throws and still calls the others', async () => {
