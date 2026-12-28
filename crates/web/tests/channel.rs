@@ -8,6 +8,9 @@ use common::channel::{Kind, MAC_LEN};
 use common::*;
 use futures_util::{SinkExt as _, StreamExt as _};
 use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::net::{TcpListener, TcpSocket, TcpStream};
+use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::Message;
 
 const BACKEND_TOKEN: &str = "backend-secret";
@@ -336,7 +339,6 @@ async fn active_slots_are_separate_from_handshakes() {
     assert!(tokio::time::timeout(SETTLE, listener.accept()).await.is_err());
     // Even an incomplete upstream frame while a real RPC id is outstanding
     // must not prevent a tab close from releasing its active slot.
-    use tokio::io::AsyncWriteExt as _;
     let (mut tab, mut old) = live.pop().unwrap();
     tab.send_text(r#"{"op":"get_config","id":7}"#).await;
     assert!(old.next().await.unwrap().unwrap().is_text());
@@ -348,9 +350,777 @@ async fn active_slots_are_separate_from_handshakes() {
     let _replacement = tokio::time::timeout(STEP_TIMEOUT, open()).await.unwrap();
 }
 
+const ACTIVE: usize = 16;
+const OBSERVER: &str = "private-observer-test-key";
+const CONNECT: &[u8] = br#"{"op":"connect_upstream","mode":"cli_default"}"#;
+const PING: Duration = Duration::from_secs(30);
+const SILENCE: Duration = Duration::from_secs(60);
+const SLACK: Duration = Duration::from_secs(3);
+const WINDOW: u32 = 16 << 10;
+const PAYLOAD: usize = 8 << 20;
+const BUSY: u16 = 4429;
+const BACKEND_LOST: u16 = 1011;
+const LIMIT: u16 = 4413;
+
+fn elapsed_near(start: Instant, expected: Duration) {
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed.abs_diff(expected) <= SLACK,
+        "{elapsed:?} vs {expected:?}"
+    );
+}
+
+async fn send_checked(page: &mut Channel, kind: Kind, data: &[u8]) {
+    let wire = page.seal(kind, data);
+    timeout(STEP_TIMEOUT, page.ws.send(Message::binary(wire)))
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+async fn listener() -> TcpListener {
+    let socket = TcpSocket::new_v4().unwrap();
+    socket.set_recv_buffer_size(WINDOW).unwrap();
+    socket
+        .bind((std::net::Ipv4Addr::LOCALHOST, 0).into())
+        .unwrap();
+    socket.listen(64).unwrap()
+}
+
+async fn controlled_web(env: &Env, listener: &TcpListener) -> Web {
+    let url = format!("ws://{}/", listener.local_addr().unwrap());
+    env.start(&[
+        "--server",
+        &url,
+        "--token",
+        BACKEND_TOKEN,
+        "--observer-token",
+        "private-observer-token",
+        "--observer-key",
+        OBSERVER,
+    ])
+    .await
+}
+
+async fn narrow_ws(web: &Web) -> Ws {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
+
+    let socket = TcpSocket::new_v4().unwrap();
+    socket.set_recv_buffer_size(WINDOW).unwrap();
+    let tcp = socket
+        .connect((std::net::Ipv4Addr::LOCALHOST, web.port).into())
+        .await
+        .unwrap();
+    let url = format!("ws://{LOOPBACK}:{}/ws", web.port);
+    let mut request = url.into_client_request().unwrap();
+    request
+        .headers_mut()
+        .insert("origin", web.origin().parse().unwrap());
+    tokio_tungstenite::client_async(request, TestStream::Plain(tcp))
+        .await
+        .unwrap()
+        .0
+}
+
+struct Pair {
+    page: Channel,
+    peer: Ws,
+    ready: Instant,
+}
+
+impl Pair {
+    async fn open(web: &Web, listener: &TcpListener, key: &str) -> Self {
+        let mut page = Channel::sign_in_only(narrow_ws(web).await, key)
+            .await
+            .unwrap();
+        assert_eq!(page.info["readonly"] == true, key == OBSERVER);
+        send_checked(&mut page, Kind::Binary, CONNECT).await;
+        let peer = timeout(STEP_TIMEOUT, async {
+            let tcp = listener.accept().await.unwrap().0;
+            tokio_tungstenite::accept_async(TestStream::Plain(tcp))
+                .await
+                .unwrap()
+        })
+        .await
+        .unwrap();
+        let Event::Binary(bytes) = page.next_event().await else {
+            panic!("missing ready");
+        };
+        let ready: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(ready["op"], "upstream_ready");
+        Self {
+            page,
+            peer,
+            ready: Instant::now(),
+        }
+    }
+
+    async fn request(&mut self, value: Value) {
+        send_checked(&mut self.page, Kind::Text, value.to_string().as_bytes()).await;
+        let actual: Value = serde_json::from_str(&next_text(&mut self.peer).await).unwrap();
+        assert_eq!(actual, value);
+    }
+
+    async fn reply(&mut self, value: Value) {
+        self.peer
+            .send(Message::text(value.to_string()))
+            .await
+            .unwrap();
+        let actual: Value = serde_json::from_str(&self.page.next_text().await).unwrap();
+        assert_eq!(actual, value);
+    }
+
+    async fn hello(&mut self) {
+        self.request(json!({"op":"hello","id":1})).await;
+        let result = json!({"readonly": self.page.info["readonly"] == true});
+        self.reply(json!({"kind":"response","id":1,"ok":true,"result":result}))
+            .await;
+    }
+
+    async fn small(&mut self, id: u64) {
+        let value = json!({"op":"get_config","id":id});
+        send_checked(&mut self.page, Kind::Text, value.to_string().as_bytes()).await;
+        let text = loop {
+            match next_message(&mut self.peer).await {
+                Message::Ping(_) => self.peer.flush().await.unwrap(),
+                Message::Text(text) => break text,
+                _ => panic!("missing small RPC"),
+            }
+        };
+        assert_eq!(serde_json::from_str::<Value>(&text).unwrap(), value);
+        self.reply(json!({"kind":"response","id":id,"ok":true,"result":{}}))
+            .await;
+    }
+
+    async fn close(mut self) {
+        self.page.ws.close(None).await.unwrap();
+        assert!(next_message(&mut self.peer).await.is_close());
+    }
+}
+
+// No application frames are expected during this interval. Flush both sides' Pongs.
+async fn controls(ws: &mut Ws) {
+    loop {
+        let msg = ws.next().await.unwrap().unwrap();
+        assert!(matches!(msg, Message::Ping(_) | Message::Pong(_)));
+        ws.flush().await.unwrap();
+    }
+}
+
+async fn keep_live(pairs: &mut [Pair]) {
+    futures_util::future::join_all(pairs.iter_mut().map(|pair| async move {
+        tokio::join!(controls(&mut pair.page.ws), controls(&mut pair.peer));
+    }))
+    .await;
+}
+
+async fn expect_close(ws: &mut Ws, code: u16) {
+    loop {
+        match ws.next().await.unwrap().unwrap() {
+            Message::Close(Some(frame)) => {
+                assert_eq!(u16::from(frame.code), code);
+                return;
+            }
+            Message::Ping(_) => ws.flush().await.unwrap(),
+            _ => panic!("unexpected data while waiting for close"),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn stop_cleanly(env: &Env, mut web: Web) {
+    let pid = web.pid();
+    let record = env.state_dir().join(format!("web/instances/{pid}.json"));
+    assert!(record.exists());
+    assert!(child_pids(pid).is_empty());
+    let start = Instant::now();
+    assert!(ref_sys::terminate(pid));
+    assert!(web.wait_exit().await.success());
+    assert!(start.elapsed() <= STEP_TIMEOUT);
+    assert!(process_gone(pid));
+    assert!(!record.exists());
+    let err = TcpStream::connect((LOOPBACK, web.port)).await.unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::ConnectionRefused);
+    let warnings = web.stderr();
+    assert!(!warnings.contains("HTTP drain timed out"));
+    assert!(!warnings.contains("some tabs did not close"));
+}
+
+async fn refuse_extra(web: &Web, listener: &TcpListener, immediate: bool) {
+    let mut extra = Channel::sign_in_only(web.ws().await, &web.key).await.unwrap();
+    assert_eq!(extra.info["channel_control"], true);
+    if immediate {
+        send_checked(&mut extra, Kind::Binary, CONNECT).await;
+    }
+    assert_eq!(extra.next_close().await, (BUSY, "bridge busy".into()));
+    assert!(timeout(SETTLE, listener.accept()).await.is_err());
+}
+
+async fn check_both_pools(web: &Web, listener: &TcpListener, live: &mut Vec<Pair>) {
+    for _ in 0..ACTIVE {
+        live.push(Pair::open(web, listener, &web.key).await);
+    }
+    let mut waiting = Vec::new();
+    for _ in 0..MAX_HANDSHAKES {
+        let mut ws = web.ws().await;
+        assert!(channel::parse_hello(&next_text(&mut ws).await).is_some());
+        waiting.push(ws);
+    }
+    match web.try_ws(Some(web.origin()), None).await {
+        Err(tokio_tungstenite::tungstenite::Error::Http(response)) => {
+            assert_eq!(response.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+        }
+        _ => panic!("expected HTTP rejection"),
+    }
+    for mut ws in waiting {
+        ws.send(Message::text("bad handshake")).await.unwrap();
+        assert!(next_message(&mut ws).await.is_close());
+    }
+    for immediate in [false, true] {
+        refuse_extra(web, listener, immediate).await;
+    }
+    for (index, pair) in live.iter_mut().enumerate() {
+        pair.small(100 + index as u64).await;
+    }
+    live.pop().unwrap().close().await;
+    let mut observer = Pair::open(web, listener, OBSERVER).await;
+    observer.hello().await;
+    live.push(observer);
+    refuse_extra(web, listener, true).await;
+    live.last_mut().unwrap().small(2).await;
+}
+
+struct Blocked {
+    reader: TestStream,
+    healthy: Ws,
+    started: Instant,
+    length: usize,
+    upstream: bool,
+}
+
+impl Blocked {
+    async fn start(mut pair: Pair, upstream: bool) -> Self {
+        pair.request(json!({"op":"get_config","id":7})).await;
+        let (mut reader, healthy, length) = if upstream {
+            let mut rpc = String::from(r#"{"op":"get_config","id":8,"pad":""#);
+            rpc.push_str(&"x".repeat(PAYLOAD - rpc.len() - 2));
+            rpc.push_str("\"}");
+            send_checked(&mut pair.page, Kind::Text, rpc.as_bytes()).await;
+            (pair.peer.into_inner(), pair.page.ws, PAYLOAD)
+        } else {
+            pair.peer
+                .send(Message::binary(vec![0; PAYLOAD]))
+                .await
+                .unwrap();
+            (
+                pair.page.ws.into_inner(),
+                pair.peer,
+                PAYLOAD + channel::TAG_LEN,
+            )
+        };
+        // Header, mask (client only) and some body. Keep the window shut until exit/close.
+        let mut prefix = [0; 32];
+        timeout(STEP_TIMEOUT, reader.read_exact(&mut prefix))
+            .await
+            .unwrap()
+            .unwrap();
+        let header = if upstream { [0x81, 0xff] } else { [0x82, 127] };
+        assert_eq!(prefix[..2], header);
+        let size = u64::from_be_bytes(prefix[2..10].try_into().unwrap());
+        assert_eq!(size, length as u64);
+        Self {
+            reader,
+            healthy,
+            started: Instant::now(),
+            length,
+            upstream,
+        }
+    }
+
+    async fn write_timeout(&mut self) {
+        let until = self.started + SILENCE + SLACK;
+        let wait = async {
+            if self.upstream {
+                expect_close(&mut self.healthy, BACKEND_LOST).await;
+            } else {
+                // The outstanding RPC suppresses upstream Ping, not the downlink write limit.
+                assert!(self.healthy.next().await.unwrap().unwrap().is_close());
+            }
+        };
+        tokio::time::timeout_at(until.into(), wait).await.unwrap();
+        elapsed_near(self.started, SILENCE);
+    }
+
+    async fn verify_truncated(mut self) {
+        let mut tail = Vec::new();
+        timeout(STEP_TIMEOUT, self.reader.read_to_end(&mut tail))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(32 + tail.len() < self.length, "write was not blocked");
+    }
+}
+
+async fn replace(web: &Web, listener: &TcpListener, live: &[Pair]) -> Pair {
+    let mut replacement = Pair::open(web, listener, &web.key).await;
+    replacement.small(3).await;
+    assert_eq!(live.len(), ACTIVE - 1);
+    refuse_extra(web, listener, false).await;
+    replacement
+}
+
+async fn write_round(web: &Web, listener: &TcpListener, live: &mut Vec<Pair>, up: bool) {
+    let last = live.pop().unwrap();
+    last.close().await;
+    let pair = replace(web, listener, live).await;
+    let (side, rest) = live.split_first_mut().unwrap();
+    let round = async {
+        let mut blocked = Blocked::start(pair, up).await;
+        refuse_extra(web, listener, true).await;
+        side.small(4).await;
+        tokio::select! {
+            _ = keep_live(std::slice::from_mut(side)) => unreachable!(),
+            _ = blocked.write_timeout() => {}
+        }
+        side.small(5).await;
+        blocked.verify_truncated().await;
+    };
+    tokio::select! {
+        _ = keep_live(rest) => unreachable!(),
+        _ = round => {}
+    }
+    let replacement = replace(web, listener, live).await;
+    live.push(replacement);
+}
+
+async fn control_and_dial_deadlines() {
+    let env = Env::new("dial-clock");
+    let web = env.start(&["--observer-key", OBSERVER]).await;
+    // Install only after startup. Observer discovery never spawns, and a
+    // single explicit dial would hit the client's three-second limit first.
+    let listener = listener().await;
+    let dir = env.state_dir().join("instances");
+    std::fs::create_dir_all(&dir).unwrap();
+    for index in 0..64 {
+        let info = ref_proto::InstanceInfo {
+            pid: std::process::id(),
+            port: listener.local_addr().unwrap().port(),
+            bind: LOOPBACK.into(),
+            allow_hosts: vec![],
+            idle_timeout: ref_proto::IDLE_NEVER,
+            started_at: index,
+            version: ref_proto::APP_VERSION.into(),
+            token: String::new(),
+            observer_token: Some(BACKEND_TOKEN.into()),
+        };
+        let bytes = serde_json::to_vec(&info).unwrap();
+        std::fs::write(dir.join(format!("{index}.json")), bytes).unwrap();
+    }
+    let mut dialing = Channel::sign_in_only(web.ws().await, OBSERVER).await.unwrap();
+    let mut idle = Channel::sign_in_only(web.ws().await, &web.key).await.unwrap();
+    let start = Instant::now();
+    send_checked(&mut dialing, Kind::Binary, CONNECT).await;
+    let no_control = async {
+        let first = idle.ws.next().await.unwrap().unwrap();
+        assert!(first.is_ping());
+        elapsed_near(start, PING);
+        idle.ws.flush().await.unwrap();
+        // The control timeout drops the socket. A final empty Ping may race it.
+        let mut tail = Vec::new();
+        idle.ws.into_inner().read_to_end(&mut tail).await.unwrap();
+        assert!(tail.is_empty() || tail == [0x89, 0]);
+        elapsed_near(start, SILENCE);
+    };
+    let dial = async {
+        let mut hung = Vec::new();
+        let deadline = PING + SILENCE;
+        let stop = tokio::time::sleep(deadline - SLACK);
+        tokio::pin!(stop);
+        loop {
+            tokio::select! {
+                _ = &mut stop => break,
+                _ = dialing.ws.next() => panic!("dial ended before its total deadline"),
+                tcp = listener.accept() => hung.push(tcp.unwrap().0),
+            }
+        }
+        assert!(hung.len() > 50, "discovery did not stay in progress");
+        let Event::Binary(data) = dialing.next_event().await else {
+            panic!("missing dial error");
+        };
+        elapsed_near(start, deadline);
+        let err: Value = serde_json::from_slice(&data).unwrap();
+        assert_eq!(err["op"], "upstream_error");
+        assert_eq!(err["error"], "backend unavailable");
+        assert_eq!(dialing.next_close().await.0, BACKEND_LOST);
+    };
+    timeout(PING + SILENCE + STEP_TIMEOUT, async {
+        tokio::join!(no_control, dial)
+    })
+    .await
+    .unwrap();
+    #[cfg(target_os = "linux")]
+    stop_cleanly(&env, web).await;
+}
+
+#[tokio::test]
+async fn admission_survives_reconnect_and_backpressure() {
+    control_and_dial_deadlines().await;
+    let env = Env::new("backpressure");
+    let listener = listener().await;
+    let web = controlled_web(&env, &listener).await;
+    let mut live = Vec::new();
+    check_both_pools(&web, &listener, &mut live).await;
+    for upstream in [true, false] {
+        write_round(&web, &listener, &mut live, upstream).await;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let mut blocked = Blocked::start(live.pop().unwrap(), false).await;
+        for pair in &mut live {
+            pair.small(6).await;
+        }
+        stop_cleanly(&env, web).await;
+        for pair in live {
+            pair.expect_shutdown().await;
+        }
+        assert!(next_message(&mut blocked.healthy).await.is_close());
+        blocked.verify_truncated().await;
+    }
+    assert!(timeout(SETTLE, listener.accept()).await.is_err());
+}
+
+impl Pair {
+    #[cfg(target_os = "linux")]
+    async fn expect_shutdown(mut self) {
+        let close = self.page.next_close().await;
+        assert_eq!(close, (1001, "ref-web is shutting down".into()));
+        let frame = next_message(&mut self.peer).await;
+        assert!(frame.is_close());
+    }
+
+    // Read Ping below tungstenite: even a later unrelated send must not auto-Pong.
+    async fn probe(&mut self, since: Instant, serial: u64) -> Instant {
+        let mut frame = [0; 14];
+        let deadline = since + PING + SLACK;
+        let read = self.peer.get_mut().read_exact(&mut frame);
+        tokio::select! {
+            _ = controls(&mut self.page.ws) => unreachable!(),
+            result = tokio::time::timeout_at(deadline.into(), read) => result.unwrap().unwrap(),
+        };
+        elapsed_near(since, PING);
+        assert_eq!(&frame[..2], &[0x89, 0x88]);
+        for i in 0..8 {
+            assert_eq!(frame[6 + i] ^ frame[2 + i % 4], serial.to_be_bytes()[i]);
+        }
+        Instant::now()
+    }
+
+    async fn pong(&mut self, serial: u64) {
+        let data = serial.to_be_bytes().to_vec();
+        self.peer.send(Message::Pong(data.into())).await.unwrap();
+    }
+
+    async fn quiet(&mut self, duration: Duration) {
+        tokio::select! {
+            _ = self.peer.get_mut().read_u8() => panic!("unexpected upstream traffic or EOF"),
+            _ = controls(&mut self.page.ws) => unreachable!(),
+            _ = tokio::time::sleep(duration) => {}
+        }
+    }
+
+    async fn expires(mut self, ping: Instant) {
+        let wait = async {
+            tokio::join!(
+                expect_close(&mut self.page.ws, BACKEND_LOST),
+                async {
+                    let mut byte = [0];
+                    assert_eq!(self.peer.get_mut().read(&mut byte).await.unwrap(), 0);
+                },
+            );
+        };
+        tokio::time::timeout_at((ping + SILENCE + SLACK).into(), wait)
+            .await
+            .unwrap();
+        elapsed_near(ping, SILENCE);
+    }
+
+    async fn pending_image(&mut self) -> Instant {
+        let start = Instant::now();
+        self.request(json!({
+            "id":4, "op":"get_image", "session_id":"s", "image_id":"m:0:0"
+        }))
+        .await;
+        start
+    }
+
+    async fn image_timeout(&mut self, start: Instant) {
+        let before = start + SILENCE - SLACK;
+        drive_control(&mut self.page.ws, before.into()).await;
+        let reply: Value = serde_json::from_str(&self.page.next_text().await).unwrap();
+        elapsed_near(start, SILENCE);
+        assert_eq!(reply["id"], 4);
+        assert_eq!(reply["ok"], false);
+        assert_eq!(reply["code"], "preview_timeout");
+    }
+}
+
+async fn reverse_replies(mut pair: Pair, ok: bool) {
+    let first = pair.probe(pair.ready, 1).await;
+    for id in [7, 8] {
+        pair.request(json!({"id":id,"op":"get_config"})).await;
+    }
+    pair.quiet(SILENCE + SLACK).await;
+    assert!(first.elapsed() > SILENCE);
+    pair.pong(1).await;
+    pair.reply(json!({"kind":"sessions","sessions":[]})).await;
+    pair.reply(json!({"kind":"response","id":99,"ok":false})).await;
+    pair.reply(json!({"kind":"response","id":8,"ok":true,"result":{}}))
+        .await;
+    pair.quiet(PING + SLACK).await;
+    let last = Instant::now();
+    pair.reply(json!({"kind":"response","id":7,"ok":ok,"result":{}}))
+        .await;
+    pair.quiet(STEP_TIMEOUT).await;
+    pair.pong(1).await;
+    pair.probe(last, 2).await;
+    pair.quiet(STEP_TIMEOUT).await;
+    let reset = Instant::now();
+    if ok {
+        pair.pong(2).await;
+    } else {
+        pair.peer
+            .send(Message::binary(b"done".to_vec()))
+            .await
+            .unwrap();
+        assert_eq!(pair.page.next_event().await, Event::Binary(b"done".to_vec()));
+    }
+    let ping = pair.probe(reset, 3).await;
+    pair.quiet(STEP_TIMEOUT).await;
+    pair.pong(2).await;
+    pair.pong(99).await;
+    pair.expires(ping).await;
+}
+
+async fn non_rpc_controls(mut pair: Pair) {
+    pair.hello().await;
+    pair.request(json!({"op":"get_config"})).await;
+    let invalid = br#"{"id":3,"op":"get_image","session_id":"s","image_id":"bad"}"#;
+    send_checked(&mut pair.page, Kind::Text, invalid).await;
+    let error: Value = serde_json::from_str(&pair.page.next_text().await).unwrap();
+    assert_eq!(error["id"], 3);
+    assert_eq!(error["code"], "preview_unbound");
+    let start = pair.pending_image().await;
+    pair.probe(start, 1).await;
+    pair.quiet(STEP_TIMEOUT).await;
+    let reset = Instant::now();
+    pair.pong(1).await;
+    pair.image_timeout(start).await;
+    // The timed-out image id is still a tombstone.
+    pair.probe(reset, 2).await;
+    pair.pong(2).await;
+    pair.small(5).await;
+    pair.close().await;
+}
+
+#[tokio::test]
+async fn wire_probe_resumes_after_last_response() {
+    let env = Env::new("wire-probe");
+    let listener = listener().await;
+    let web = controlled_web(&env, &listener).await;
+    let mut side = Pair::open(&web, &listener, &web.key).await;
+    let success = Pair::open(&web, &listener, &web.key).await;
+    let failure = Pair::open(&web, &listener, &web.key).await;
+    let image = Pair::open(&web, &listener, &web.key).await;
+    let cases = async {
+        tokio::join!(
+            reverse_replies(success, true),
+            reverse_replies(failure, false),
+            non_rpc_controls(image),
+        );
+    };
+    tokio::select! {
+        _ = keep_live(std::slice::from_mut(&mut side)) => unreachable!(),
+        _ = cases => {}
+    }
+    side.small(9).await;
+    side.close().await;
+    assert!(timeout(SETTLE, listener.accept()).await.is_err());
+    #[cfg(target_os = "linux")]
+    stop_cleanly(&env, web).await;
+}
+
+const HEADER: &[u8] = &[0x81, 126, 1, 0];
+const BODY: &[u8] = &[0x81, 126, 1, 0, b'{'];
+const FRAGMENT: &[u8] = &[0x01, 1, b'a'];
+const PARTIALS: [&[u8]; 4] = [&[], HEADER, BODY, FRAGMENT];
+const UPSTREAM_CAP: usize = 128 << 20;
+
+async fn rpc_limit(mut pair: Pair, frame: &[u8]) {
+    pair.request(json!({"op":"get_config","id":7})).await;
+    pair.peer.get_mut().write_all(frame).await.unwrap();
+    assert_eq!(pair.page.next_close().await, (LIMIT, "upstream limit".into()));
+}
+
+async fn rpc_limits(web: &Web, listener: &TcpListener) {
+    let open = || Pair::open(web, listener, &web.key);
+    let mut oversized = vec![0x82, 127];
+    oversized.extend_from_slice(&(UPSTREAM_CAP as u64 + 1).to_be_bytes());
+    rpc_limit(open().await, &oversized).await;
+    let meta = json!({"kind":"x".repeat(257)}).to_string();
+    let mut frame = vec![0x81, 126];
+    frame.extend_from_slice(&(meta.len() as u16).to_be_bytes());
+    frame.extend_from_slice(meta.as_bytes());
+    rpc_limit(open().await, &frame).await;
+
+    if !cfg!(debug_assertions) {
+        // One non-final binary frame of exactly M bytes, then a one-byte continuation.
+        let mut pair = open().await;
+        pair.request(json!({"op":"get_config","id":7})).await;
+        let raw = pair.peer.get_mut();
+        raw.write_all(&[0x02, 127]).await.unwrap();
+        raw.write_all(&(UPSTREAM_CAP as u64).to_be_bytes())
+            .await
+            .unwrap();
+        let block = vec![0; 1 << 20];
+        for _ in 0..UPSTREAM_CAP / block.len() {
+            timeout(STEP_TIMEOUT, raw.write_all(&block))
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        raw.write_all(&[0x80, 1, 0]).await.unwrap();
+        assert_eq!(pair.page.next_close().await, (LIMIT, "upstream limit".into()));
+    }
+}
+
+async fn idle_partial(mut pair: Pair, frame: &[u8]) {
+    let start = pair.ready;
+    pair.peer.get_mut().write_all(frame).await.unwrap();
+    let ping = pair.probe(start, 1).await;
+    if frame == FRAGMENT {
+        pair.quiet(STEP_TIMEOUT).await;
+        pair.pong(9).await;
+        pair.peer.send(Message::Ping(vec![1].into())).await.unwrap();
+        let reply = next_message(&mut pair.peer).await;
+        assert_eq!(reply, Message::Pong(vec![1].into()));
+    }
+    pair.expires(ping).await;
+}
+
+async fn unfinished_but_alive(mut pair: Pair) {
+    let start = pair.ready;
+    pair.peer.get_mut().write_all(FRAGMENT).await.unwrap();
+    let mut since = start;
+    for serial in 1..=3 {
+        pair.probe(since, serial).await;
+        pair.quiet(SLACK).await;
+        since = Instant::now();
+        pair.pong(serial).await;
+    }
+    assert!(start.elapsed() > PING + SILENCE);
+    pair.peer
+        .get_mut()
+        .write_all(&[0x80, 1, b'b'])
+        .await
+        .unwrap();
+    assert_eq!(pair.page.next_text().await, "ab");
+    pair.small(2).await;
+    pair.close().await;
+}
+
+async fn active_partial(mut pair: Pair, frame: &[u8], image: bool) -> Pair {
+    pair.hello().await;
+    pair.request(json!({"op":"get_config","id":7})).await;
+    let start = Instant::now();
+    if image {
+        let requested = pair.pending_image().await;
+        pair.peer.get_mut().write_all(frame).await.unwrap();
+        pair.image_timeout(requested).await;
+    } else {
+        pair.peer.get_mut().write_all(frame).await.unwrap();
+    }
+    let hold = PING + SILENCE + STEP_TIMEOUT;
+    pair.quiet(hold - start.elapsed()).await;
+    // Force another successful forward on this very connection, without finishing the frame.
+    pair.request(json!({"op":"get_config","id":8})).await;
+    pair
+}
+
+async fn silent_page(mut pair: Pair) {
+    pair.quiet(SLACK + SLACK).await;
+    pair.request(json!({"op":"get_config","id":7})).await;
+    let start = Instant::now();
+    let close = timeout(PING + SILENCE + SLACK, pair.peer.next())
+        .await
+        .unwrap();
+    assert!(close.unwrap().unwrap().is_close());
+    assert!(start.elapsed() >= SILENCE);
+}
+
+#[tokio::test]
+async fn partial_frames_stop_only_on_applicable_deadlines() {
+    let env = Env::new("partial-clock");
+    let listener = listener().await;
+    let web = controlled_web(&env, &listener).await;
+    rpc_limits(&web, &listener).await;
+    let mut side = Pair::open(&web, &listener, &web.key).await;
+    let mut active = Vec::new();
+    let mut idle = Vec::new();
+    #[cfg(target_os = "linux")]
+    let mut stopping = Vec::new();
+    for frame in PARTIALS {
+        let open = || Pair::open(&web, &listener, &web.key);
+        active.push(active_partial(open().await, frame, frame == BODY));
+        #[cfg(target_os = "linux")]
+        stopping.push(active_partial(open().await, frame, false));
+    }
+    let silent = Pair::open(&web, &listener, &web.key).await;
+    for frame in PARTIALS {
+        let pair = Pair::open(&web, &listener, &web.key).await;
+        idle.push(idle_partial(pair, frame));
+    }
+    let fragmented = Pair::open(&web, &listener, &web.key).await;
+    let cases = async {
+        use futures_util::future::join_all;
+
+        let active = async {
+            for pair in join_all(active).await {
+                pair.close().await;
+            }
+        };
+        #[cfg(not(target_os = "linux"))]
+        let stopping = Vec::<std::future::Ready<Pair>>::new();
+        let (_, _, _, _, open) = tokio::join!(
+            active,
+            join_all(idle),
+            silent_page(silent),
+            unfinished_but_alive(fragmented),
+            join_all(stopping),
+        );
+        open
+    };
+    let open = tokio::select! {
+        _ = keep_live(std::slice::from_mut(&mut side)) => unreachable!(),
+        open = cases => open,
+    };
+    side.small(9).await;
+    let mut replacement = Pair::open(&web, &listener, &web.key).await;
+    replacement.small(10).await;
+    replacement.close().await;
+    #[cfg(target_os = "linux")]
+    {
+        stop_cleanly(&env, web).await;
+        for pair in open.into_iter().chain([side]) {
+            pair.expect_shutdown().await;
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    assert!(open.is_empty());
+    assert!(timeout(SETTLE, listener.accept()).await.is_err());
+}
+
 #[cfg(target_os = "linux")]
 async fn racing_upgrade(stream: &mut tokio::net::TcpStream) {
-    use tokio::io::AsyncReadExt as _;
     use tokio_tungstenite::tungstenite::protocol::Role;
     use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 
@@ -392,9 +1162,6 @@ async fn racing_upgrade(stream: &mut tokio::net::TcpStream) {
 #[tokio::test]
 async fn shutdown_racing_http_upgrade() {
     use std::io::ErrorKind;
-    use tokio::io::AsyncWriteExt as _;
-    use tokio::net::{TcpListener, TcpStream};
-    use tokio::time::timeout;
     use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 
     let env = Env::new("upgrade-stop");
@@ -633,8 +1400,6 @@ async fn long_rpc_keeps_its_original_connection() {
 
 #[tokio::test]
 async fn an_oversized_pre_auth_frame_is_rejected_at_the_transport_before_buffering() {
-    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-
     let env = Env::new("pre-auth-cap");
     let (web, upstream) = web_with_fake_upstream(&env).await;
     let mut stream = tokio::net::TcpStream::connect((LOOPBACK, web.port))

@@ -1595,6 +1595,270 @@ mod tests {
         );
     }
 
+    async fn stage_sockets() -> (TestPage, BrowserSocket) {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let page = test_upgrade(FAST_BYTES, move |req| {
+            let (response, pending) = ws::prepare_upgrade(req, pre_auth_config()).unwrap();
+            assert!(tx.try_send(pending).is_ok());
+            std::future::ready(response)
+        })
+        .await
+        .unwrap();
+        (page, rx.recv().await.unwrap().finish().await.unwrap())
+    }
+
+    // Block inside the worker, then cancel its waiter, not the worker itself.
+    async fn detach_seal(state: &AppState) -> oneshot::Sender<()> {
+        let (mut page, mut browser) = stage_sockets().await;
+        let (mut sealer, _) = state.key.root().server_channel(&[1; NONCE_LEN], &[2; NONCE_LEN]);
+        let (started, waiting) = oneshot::channel();
+        let (release, resume) = oneshot::channel();
+        let work = slow(move || {
+            let reply = UpMessage::binary(vec![0; FAST_BYTES + 1]);
+            started.send(()).unwrap();
+            resume.blocking_recv().unwrap();
+            to_browser(&mut sealer, reply).unwrap()
+        });
+        let mut heart = PumpHeart {
+            ticker: tokio::time::interval_at(Instant::now() + WAIT, WAIT),
+            last_heard: Instant::now(),
+            deferred: None,
+        };
+        let deadline = Instant::now() + STAGE_TIMEOUT;
+        let first = UpMessage::binary(vec![1]);
+        let second = UpMessage::binary(vec![2]);
+        {
+            let stage = await_stage(&mut browser, state, work, &mut heart, deadline, false);
+            tokio::pin!(stage);
+            tokio::select! {
+                _ = &mut stage => panic!("worker did not block"),
+                result = waiting => result.unwrap(),
+            }
+            page.send(first.clone()).await.unwrap();
+            page.send(second.clone()).await.unwrap();
+            assert!(futures_util::poll!(&mut stage).is_pending());
+            state.shutdown.cancel();
+            assert!(matches!(stage.await, Err(Ended::Shutdown)));
+        }
+        assert_eq!(heart.deferred, Some(first));
+        assert_eq!(browser.recv().await.unwrap().unwrap(), second);
+        release
+    }
+
+    async fn stage_near_image_expiry() {
+        let listener = TcpListener::bind((LOOPBACK, 0)).await.unwrap();
+        let mut state = test_state(format!("ws://{}", listener.local_addr().unwrap()));
+        state.heartbeat.ping_interval = Duration::from_secs(2);
+        state.heartbeat.pong_timeout = WAIT;
+        let state = Arc::new(state);
+        let ((mut page, mut sealer, mut opener), mut peer) =
+            tokio::join!(narrow_pump(&state), accept_backend(&listener));
+        let hello = br#"{"id":1,"op":"hello"}"#;
+        let image = br#"{"id":2,"op":"get_image","session_id":"s","image_id":"m:0:0"}"#;
+        let ordinary = br#"{"id":3,"op":"get_config"}"#;
+        let mut start = Instant::now();
+        for request in [hello.as_slice(), ordinary, image] {
+            start = Instant::now();
+            let wire = sealer.seal(Kind::Text, request);
+            page.send(UpMessage::binary(wire)).await.unwrap();
+            let forwarded = peer.next().await.unwrap().unwrap().into_data();
+            let actual: serde_json::Value = serde_json::from_slice(&forwarded).unwrap();
+            let expected: serde_json::Value = serde_json::from_slice(request).unwrap();
+            assert_eq!(actual, expected);
+            if request == hello {
+                let reply = r#"{"kind":"response","id":1,"ok":true,"result":{}}"#;
+                peer.send(UpMessage::text(reply)).await.unwrap();
+                assert_eq!(sealed_reply(&mut page, &mut opener).await["ok"], true);
+            }
+        }
+
+        // The image has five seconds left, less than a fresh ten-second stage.
+        let expiry = start + Duration::from_secs(60);
+        let enter = expiry - STAGE_TIMEOUT / 2;
+        while let Ok(msg) = tokio::time::timeout_at(enter, page.next()).await {
+            assert!(msg.unwrap().unwrap().is_ping());
+            page.flush().await.unwrap();
+        }
+        peer.send(UpMessage::binary(vec![0; FAST_BYTES + 1]))
+            .await
+            .unwrap();
+        loop {
+            match page.next().await.unwrap().unwrap() {
+                UpMessage::Ping(_) => page.flush().await.unwrap(),
+                UpMessage::Close(Some(frame)) => {
+                    assert_eq!(u16::from(frame.code), CLOSE_UPSTREAM_LIMIT);
+                    break;
+                }
+                _ => panic!("image deadline lost during slow admission"),
+            }
+        }
+        assert!(Instant::now() >= expiry);
+        assert!(Instant::now() < expiry + Duration::from_secs(3));
+        state.tunnels.close();
+        state.tunnels.wait().await;
+        assert_eq!(state.active.available_permits(), MAX_ACTIVE);
+    }
+
+    async fn saturated_pump() {
+        let listener = TcpListener::bind((LOOPBACK, 0)).await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let mut state = test_state(url.clone());
+        state.heartbeat = Heartbeat {
+            ping_interval: Duration::from_millis(250),
+            pong_timeout: WAIT,
+        };
+        let state = Arc::new(state);
+        let mut releases = Vec::new();
+        for remaining in [1, 0] {
+            let waiter = test_state(url.clone());
+            releases.push(timeout(WAIT, detach_seal(&waiter)).await.unwrap());
+            assert_eq!(SLOW_WORK.available_permits(), remaining);
+        }
+
+        let ((mut page, mut sealer, _), mut peer) =
+            tokio::join!(narrow_pump(&state), accept_backend(&listener));
+        let wire = sealer.seal(Kind::Text, br#"{"id":7,"op":"get_config"}"#);
+        page.send(UpMessage::binary(wire)).await.unwrap();
+        assert!(peer.next().await.unwrap().unwrap().is_text());
+        let start = Instant::now();
+        peer.send(UpMessage::binary(vec![0; FAST_BYTES + 1]))
+            .await
+            .unwrap();
+        let stalled = async {
+            let mut pings = 0;
+            loop {
+                match page.next().await.unwrap().unwrap() {
+                    UpMessage::Ping(_) => {
+                        pings += 1;
+                        page.flush().await.unwrap();
+                    }
+                    UpMessage::Close(Some(frame)) => {
+                        assert_eq!(u16::from(frame.code), CLOSE_UPSTREAM_LIMIT);
+                        break;
+                    }
+                    _ => panic!("slow work bypassed admission"),
+                }
+            }
+            assert!(pings > 1);
+            assert!(start.elapsed() >= STAGE_TIMEOUT);
+            assert!(start.elapsed() < STAGE_TIMEOUT + Duration::from_secs(3));
+            assert_eq!(SLOW_WORK.available_permits(), 0);
+        };
+        let fast = async {
+            let ((mut page, _, mut opener), mut peer) =
+                tokio::join!(narrow_pump(&state), accept_backend(&listener));
+            peer.send(UpMessage::text("true")).await.unwrap();
+            assert_eq!(sealed_reply(&mut page, &mut opener).await, true);
+            page.close(None).await.unwrap();
+            assert!(peer.next().await.unwrap().unwrap().is_close());
+        };
+        tokio::join!(stalled, async {
+            timeout(STAGE_TIMEOUT / 2, fast).await.unwrap()
+        });
+        state.tunnels.close();
+        state.tunnels.wait().await;
+        assert_eq!(state.active.available_permits(), MAX_ACTIVE);
+
+        stage_near_image_expiry().await;
+        assert_eq!(SLOW_WORK.available_permits(), 0);
+        releases.pop().unwrap().send(()).unwrap();
+        let (done, finished) = oneshot::channel();
+        let completed = tokio::spawn(slow(move || {
+            let frame = UpMessage::binary(vec![0; FAST_BYTES + 1]);
+            let inspected = inspect(frame, false).unwrap();
+            done.send(()).unwrap();
+            inspected
+        }));
+        finished.await.unwrap();
+        // The result is still unclaimed. Only the other detached worker holds a slot.
+        let one = SLOW_WORK.acquire().await.unwrap();
+        assert!(SLOW_WORK.try_acquire().is_err());
+        let _inspected = completed.await.unwrap().unwrap();
+        releases.pop().unwrap().send(()).unwrap();
+        let two = SLOW_WORK.acquire().await.unwrap();
+        drop((one, two));
+        assert_eq!(SLOW_WORK.available_permits(), 2);
+    }
+
+    async fn child_report(args: &[&str], budget: Duration) -> String {
+        use std::process::Stdio;
+
+        let mut child = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut stdout = child.stdout.take().unwrap();
+        let mut stderr = child.stderr.take().unwrap();
+        let mut report = String::new();
+        let mut errors = Vec::new();
+        let result = timeout(budget, async {
+            tokio::join!(
+                child.wait(),
+                stdout.read_to_string(&mut report),
+                stderr.read_to_end(&mut errors),
+            )
+        })
+        .await;
+        let Ok((status, out, err)) = result else {
+            let kill = child.start_kill();
+            child.wait().await.unwrap();
+            kill.unwrap();
+            panic!("isolated slow-pool subprocess timed out");
+        };
+        out.unwrap();
+        err.unwrap();
+        assert_eq!(status.unwrap().code(), Some(0));
+        assert!(errors.is_empty());
+        report
+    }
+
+    #[tokio::test]
+    async fn pump_holds_slots_until_workers_return() {
+        // Isolate SLOW_WORK even in the default parallel libtest run.
+        const NAME: &str = "tunnel::tests::pump_holds_slots_until_workers_return";
+        const MARKER: &str = "isolated-slow-pool";
+        let child_args = [
+            "--exact",
+            NAME,
+            "--skip",
+            MARKER,
+            "--format=pretty",
+            "--test-threads=1",
+            "--color=never",
+        ];
+        if std::env::args_os().any(|arg| arg == MARKER) {
+            let expected = child_args.map(std::ffi::OsString::from);
+            assert!(std::env::args_os().skip(1).eq(expected));
+            timeout(Duration::from_secs(80), saturated_pump())
+                .await
+                .unwrap();
+            return;
+        }
+
+        let list = child_report(&["--list", "--format=terse"], WAIT).await;
+        let names: Vec<_> = list
+            .lines()
+            .filter_map(|s| s.strip_suffix(": test"))
+            .collect();
+        assert_eq!(names.iter().filter(|&&name| name == NAME).count(), 1);
+        assert!(!names.iter().any(|name| name.contains(MARKER)));
+        let report = child_report(&child_args, Duration::from_secs(85)).await;
+        let mut lines = report.lines().filter(|line| !line.is_empty());
+        assert_eq!(lines.next(), Some("running 1 test"));
+        let expected = format!("test {NAME} ... ok");
+        assert_eq!(lines.next(), Some(expected.as_str()));
+        let summary = format!(
+            "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; {} filtered out;",
+            names.len() - 1
+        );
+        assert!(lines.next().unwrap().starts_with(&summary));
+        assert!(lines.next().is_none());
+    }
+
     #[tokio::test]
     async fn slow_stage_and_close_release_slots() {
         let (started, waiting) = oneshot::channel();
