@@ -122,14 +122,48 @@ export interface PreviewAnchor {
   outerHref?: string
 }
 
-// Parse only. Recognize HTML boundaries so attributes cannot become images, then escape
-// all raw HTML. Only the regular, scheme-restricted renderer produces the final markup.
+// Recognize and escape raw HTML. Only images get unnormalized destinations and local references.
 const preview = parser(true)
-preview.normalizeLink = (src) => src
-preview.validateLink = (src) => Boolean(src)
+preview.validateLink = markdown.validateLink
+const raw = parser(true)
+raw.normalizeLink = (src) => src
+raw.validateLink = (src) => Boolean(src)
+
+// Reuse the built-in rules, without changing how ordinary links are parsed.
+const syntax = new MarkdownIt()
+syntax.inline.ruler.enableOnly('image')
+syntax.block.ruler.enableOnly('reference')
+const parseImage = syntax.inline.ruler.getRules('')[0]!
+const parseReference = syntax.block.ruler.getRules('')[0]!
+preview.inline.ruler.at('image', (state, silent) => {
+  if (!state.src.startsWith('![', state.pos)) return false
+  const { md, env } = state
+  state.md = raw
+  state.env = env.imageEnv as ImageEnvironment
+  try {
+    return parseImage(state, silent)
+  } finally {
+    state.md = md
+    state.env = env
+  }
+})
+preview.block.ruler.at('reference', (state, start, end, silent) => {
+  // Consume definitions even for local images. The full part already supplied their values.
+  const { md, env } = state
+  state.md = raw
+  state.env = {}
+  try {
+    return parseReference(state, start, end, silent)
+  } finally {
+    state.md = md
+    state.env = env
+  }
+})
 preview.core.ruler.after('inline', 'escape-html', ({ tokens }) => {
   for (const token of tokens) {
-    if (token.type === 'html_block') token.type = 'text'
+    if (token.type === 'html_block') {
+      token.type = /^<br[ \t]*\/?>\s*$/i.test(token.content) ? 'hardbreak' : 'text'
+    }
     for (const child of token.children ?? []) {
       if (child.type === 'html_inline') child.type = 'text'
     }
@@ -192,16 +226,31 @@ function prepareInline(tokens: Token[], images: PreviewAnchor[]): Token[] {
   return result
 }
 
-export function renderPreviewMarkdown(source: string, dark: boolean, partText: string) {
+type ImageEnvironment = { references?: Record<string, { href: string; title: string }> }
+const definitions = new WeakMap<object, ReturnType<typeof partDefinitions>>()
+
+function partDefinitions(text: string) {
+  const imageEnv: ImageEnvironment = {}
+  if (text.includes(']:')) raw.block.parse(text.replace(/\r\n?/g, '\n'), raw, imageEnv, [])
+  const references: NonNullable<ImageEnvironment['references']> = Object.create(null)
+  for (const [key, ref] of Object.entries(imageEnv.references ?? {})) {
+    const href = safeLink(ref.href)
+    if (href) references[key] = { ...ref, href }
+  }
+  return { imageEnv, references }
+}
+
+export function renderPreviewMarkdown(source: string, dark: boolean, partText: string, part?: object) {
   void mathEngineVersion.value
-  const env = { mathColor: dark ? colors.dark.text : colors.light.text }
-  // Collect definitions across code and math splits, never from inside the fences.
-  if (source !== partText) preview.block.parse(partText.replace(/\r\n?/g, '\n'), preview, env, [])
+  const refs = (part && definitions.get(part)) ?? partDefinitions(partText)
+  if (part) definitions.set(part, refs)
+  const env = { ...refs, mathColor: dark ? colors.dark.text : colors.light.text }
   const tokens = preview.parse(source, env)
   const images: PreviewAnchor[] = []
   for (const token of tokens) {
     if (token.type === 'inline') token.children = prepareInline(token.children ?? [], images)
   }
+  if (!images.length) return { html: renderMarkdown(source, dark), images }
   const html = markdown.renderer.render(tokens, markdown.options, env)
   return { html, images }
 }

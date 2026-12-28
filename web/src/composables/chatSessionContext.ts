@@ -2,10 +2,11 @@
 // (tool blocks, permission buttons) need not be handed the session through every level.
 
 import { inject } from 'vue'
-import type { InjectionKey } from 'vue'
+import type { InjectionKey, Ref } from 'vue'
 import type { ChatSession } from '../model/chatSession.ts'
 
 export const chatSessionKey: InjectionKey<ChatSession> = Symbol('chatSession')
+export const paneVisibleKey: InjectionKey<Readonly<Ref<boolean>>> = Symbol('paneVisible')
 
 export function useChatSession(): ChatSession {
   const session = inject(chatSessionKey)

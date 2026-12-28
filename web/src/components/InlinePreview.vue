@@ -1,7 +1,7 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, useTemplateRef, watch } from 'vue'
+import { computed, inject, onBeforeUnmount, onMounted, ref, useTemplateRef, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { useChatSession } from '../composables/chatSessionContext.ts'
+import { paneVisibleKey, useChatSession } from '../composables/chatSessionContext.ts'
 import { previewErrorKey, useImageLightbox } from '../composables/imageLightboxContext.ts'
 import { useCopyFeedback } from '../composables/useCopyFeedback.ts'
 import { safeLink, type PreviewAnchor } from '../markdown/markdown.ts'
@@ -11,6 +11,8 @@ import { THUMBNAIL_MAX_HEIGHT, THUMBNAIL_MAX_WIDTH } from './toolLimits.ts'
 
 const props = defineProps<{ image: ImageRef; anchor: PreviewAnchor }>()
 const session = useChatSession()
+const paneVisible = inject(paneVisibleKey, ref(true))
+const generation = session.previewGeneration
 const lightbox = useImageLightbox()
 const { t } = useI18n()
 const { copied, copy } = useCopyFeedback(() => navigator.clipboard.writeText(props.anchor.src), motion.slow)
@@ -27,7 +29,7 @@ const visible = ref(false)
 let request: AbortController | undefined
 
 async function loadPreview(retry = false): Promise<void> {
-  if (!visible.value || document.hidden || url.value) return
+  if (!visible.value || !paneVisible.value || document.hidden) return
   const { messageId, partIndex, src } = props.image.preview!
   request?.abort()
   request = new AbortController()
@@ -40,16 +42,23 @@ async function loadPreview(retry = false): Promise<void> {
   }
 }
 
+function decodeFailed(event: Event): void {
+  const image = event.target as HTMLImageElement
+  if (image.isConnected) session.previewDecodeFailed(props.image.id!, image.src, generation)
+}
+
 const observer = new IntersectionObserver((entries) => {
+  if (!paneVisible.value || document.hidden) return
   for (const entry of entries) visible.value = entry.isIntersecting
 })
 
 function observe(): void {
   visible.value = false
   observer.disconnect()
-  if (!document.hidden) observer.observe(root.value!)
+  if (paneVisible.value && !document.hidden) observer.observe(root.value!)
 }
 
+watch(paneVisible, observe)
 watch([visible, () => props.image.id], () => {
   request?.abort()
   if (visible.value) void loadPreview()
@@ -70,7 +79,7 @@ onBeforeUnmount(() => {
 <template>
   <span ref="root" class="inline-preview" :title="anchor.title || undefined">
     <button v-if="url" type="button" class="preview-thumb" @click="lightbox?.open(image)">
-      <img :src="url" :alt="alt" />
+      <img :src="url" :alt="alt" @error="decodeFailed" />
       <span class="selection" aria-hidden="true">{{ alt }}</span>
     </button>
     <span v-else role="status">
@@ -102,11 +111,20 @@ onBeforeUnmount(() => {
 <style scoped>
 .inline-preview {
   display: inline-grid;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: v-bind('`${THUMBNAIL_MAX_HEIGHT}px`') auto;
+  align-items: center;
+  width: v-bind('`${THUMBNAIL_MAX_WIDTH}px`');
   max-width: 100%;
   vertical-align: middle;
   gap: 4px;
   overflow-wrap: anywhere;
   color: var(--text-muted);
+}
+
+.inline-preview [role='status'] {
+  max-height: 100%;
+  overflow-y: auto;
 }
 
 .preview-thumb {
@@ -118,7 +136,7 @@ onBeforeUnmount(() => {
 
 .preview-thumb img {
   display: block;
-  max-width: min(100%, v-bind('`${THUMBNAIL_MAX_WIDTH}px`'));
+  max-width: 100%;
   max-height: v-bind('`${THUMBNAIL_MAX_HEIGHT}px`');
   border-radius: 6px;
 }

@@ -69,6 +69,7 @@ export class ImagePreviews {
   private readonly pending = new Map<string, Pending>()
   private readonly urls = shallowReactive(new Map<string, string>())
   private readonly failures = shallowReactive(new Map<string, string>())
+  private readonly active = new Map<string, Set<AbortSignal>>()
   private chars = 0
 
   url(id: string): string | undefined {
@@ -79,9 +80,45 @@ export class ImagePreviews {
     return this.failures.get(id)
   }
 
+  decodeFailed(id: string, url: string): void {
+    if (this.urls.get(id) !== url) return
+    this.chars -= url.length
+    this.urls.delete(id)
+    this.failures.set(id, 'preview_invalid_image')
+  }
+
+  private retain(id: string, signal: AbortSignal): void {
+    const viewers = this.active.get(id) ?? new Set<AbortSignal>()
+    this.active.set(id, viewers)
+    viewers.add(signal)
+    signal.addEventListener(
+      'abort',
+      () => {
+        viewers.delete(signal)
+        if (!viewers.size && this.active.get(id) === viewers) this.active.delete(id)
+      },
+      { once: true },
+    )
+  }
+
+  private store(id: string, url: string): void {
+    // Never evict a visible thumbnail or the current lightbox item.
+    for (const candidate of this.urls.keys()) {
+      if (this.chars + url.length <= CACHE_CHARS) break
+      if (!this.active.has(candidate)) this.drop(candidate)
+    }
+    if (this.chars + url.length > CACHE_CHARS) {
+      this.failures.set(id, 'preview_limit')
+      throw new RefError('Preview cache full', 'preview_limit')
+    }
+    this.urls.set(id, url)
+    this.chars += url.length
+  }
+
   drop(id: string): void {
     this.pending.get(id)?.controller.abort()
     this.pending.delete(id)
+    this.active.delete(id)
     this.failures.delete(id)
     this.chars -= this.urls.get(id)?.length ?? 0
     this.urls.delete(id)
@@ -90,6 +127,7 @@ export class ImagePreviews {
   clear(): void {
     for (const job of this.pending.values()) job.controller.abort()
     this.pending.clear()
+    this.active.clear()
     this.urls.clear()
     this.failures.clear()
     this.chars = 0
@@ -97,6 +135,7 @@ export class ImagePreviews {
 
   load(api: RefApi, sid: string, id: string, retry: boolean, signal?: AbortSignal): Promise<string> {
     if (signal?.aborted) return Promise.reject(signal.reason)
+    if (signal) this.retain(id, signal)
     if (retry) this.failures.delete(id)
     const failure = this.failures.get(id)
     if (failure) return Promise.reject(new RefError('Preview failed', failure))
@@ -130,9 +169,7 @@ export class ImagePreviews {
       (url) => {
         signal.throwIfAborted()
         this.pending.delete(id)
-        this.urls.set(id, url)
-        this.chars += url.length
-        while (this.chars > CACHE_CHARS) this.drop(this.urls.keys().next().value!)
+        this.store(id, url)
         return url
       },
       (error: unknown) => {

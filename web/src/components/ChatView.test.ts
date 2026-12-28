@@ -1,10 +1,10 @@
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { createPinia } from 'pinia'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { nextTick, onMounted, shallowReactive } from 'vue'
+import { nextTick, onMounted, ref, shallowReactive } from 'vue'
 import { useChatScroll } from '../composables/chatScroll.ts'
 import type { ChatScroll } from '../composables/chatScroll.ts'
-import { chatSessionKey } from '../composables/chatSessionContext.ts'
+import { chatSessionKey, paneVisibleKey } from '../composables/chatSessionContext.ts'
 import { createAppI18n } from '../i18n/index.ts'
 import type { Activity, ChatSession } from '../model/chatSession.ts'
 import type { Block } from '../model/blocks.ts'
@@ -174,16 +174,22 @@ describe('ChatView scroll geometry', () => {
   it('preview lightbox', async () => {
     vi.useRealTimers()
     const observers = new Map<Element, (visible: boolean) => void>()
+    const paneVisible = ref(false)
+    const instances = new Map<Element, Observer>()
     class Observer {
+      readonly targets = new Set<Element>()
       readonly callback: (entries: { isIntersecting: boolean }[]) => void
       constructor(callback: Observer['callback']) {
         this.callback = callback
       }
       observe(target: Element): void {
+        this.targets.add(target)
+        instances.set(target, this)
         observers.set(target, (visible) => this.callback([{ isIntersecting: visible }]))
       }
       disconnect(): void {
-        observers.clear()
+        for (const target of this.targets) observers.delete(target)
+        this.targets.clear()
       }
     }
     vi.stubGlobal('IntersectionObserver', Observer)
@@ -197,13 +203,24 @@ describe('ChatView scroll geometry', () => {
       attachTo: document.body,
       global: {
         plugins: [createPinia(), createAppI18n(['en'])],
-        provide: { [chatSessionKey as symbol]: session },
+        provide: { [chatSessionKey as symbol]: session, [paneVisibleKey as symbol]: paneVisible },
         stubs: { MetaRow: true },
       },
     })
     await flushPromises()
+    expect(observers.size).toBe(0)
+    session.invalidateImagePreviews()
+    await flushPromises()
+    expect(observers.size).toBe(0)
+    paneVisible.value = true
+    await flushPromises()
     const placeholders = (wrapper.element as Element).querySelectorAll('.inline-preview')
     expect(placeholders).toHaveLength(3)
+    expect(observers.size).toBe(3)
+    for (const target of placeholders) observers.get(target)!(false)
+    instances.get(placeholders[0]!)!.disconnect()
+    expect(observers.size).toBe(2)
+    expect(observers.has(placeholders[2]!)).toBe(true)
     expect(getImage).not.toHaveBeenCalled()
     observers.get(placeholders[1]!)!(true)
     await flushPromises()
@@ -226,12 +243,32 @@ describe('ChatView scroll geometry', () => {
     await flushPromises()
     expect(getImage).toHaveBeenCalledTimes(3)
     expect(document.querySelector('.scrim img')?.getAttribute('src')).toBe('data:image/gif;base64,R0lGODlh')
+    document.querySelector('.scrim img')!.dispatchEvent(new Event('error'))
+    await nextTick()
+    expect(document.querySelector('.scrim .preview-error')).not.toBeNull()
     window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))
     await nextTick()
     expect(document.activeElement).toBe(thumb)
+    thumb.querySelector('img')!.dispatchEvent(new Event('error'))
+    await nextTick()
+    placeholders[1]!.querySelector<HTMLButtonElement>('.retry')!.click()
+    await flushPromises()
+    expect(getImage).toHaveBeenCalledTimes(4)
+    paneVisible.value = false
+    await flushPromises()
+    expect(observers.size).toBe(0)
     session.invalidateImagePreviews()
     await flushPromises()
     expect(wrapper.element.querySelector('.inline-preview img')).toBeNull()
+    expect(getImage).toHaveBeenCalledTimes(4)
+    paneVisible.value = true
+    await flushPromises()
+    expect(observers.size).toBe(3)
+    session.applyEvent({ type: 'part', message_id: 'm', index: 0, part: textPart('![new](a)') })
+    await vi.waitFor(() => expect(observers.size).toBe(1))
+    for (const enter of observers.values()) enter(true)
+    await flushPromises()
+    expect(getImage).toHaveBeenCalledTimes(5)
     wrapper.unmount()
     session.dispose()
   })

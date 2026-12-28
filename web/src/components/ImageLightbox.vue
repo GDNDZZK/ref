@@ -13,6 +13,7 @@ export interface LightboxItem {
   url: string
   caption: string
   error?: string
+  decodeFailed?: () => void
 }
 
 const MIN_SCALE = 0.25
@@ -516,6 +517,11 @@ watch([() => props.open, currentIndex, () => currentItem.value?.url], () => {
   resetView()
 })
 
+function decodeFailed(event: Event): void {
+  const image = event.target as HTMLImageElement
+  if (image.isConnected && image.src === currentItem.value?.url) currentItem.value.decodeFailed?.()
+}
+
 const closeButton = useTemplateRef<HTMLButtonElement>('closeButton')
 let returnFocus: HTMLElement | undefined
 
@@ -641,12 +647,14 @@ onBeforeUnmount(() => {
           >
             <img
               v-if="currentItem.url"
+              :key="currentIndex"
               class="picture"
               :class="{ zoomed: scale > 1, dragging, pinching, 'wheel-panning': wheelPanning }"
               :src="currentItem.url"
               :alt="currentItem.caption"
               draggable="false"
               :style="pictureStyle"
+              @error="decodeFailed"
               @dblclick.stop="toggleDoubleClickZoom"
               @pointerdown="handlePointerDown"
               @pointermove="handlePointerMove"

@@ -3,6 +3,7 @@ import type { RefApi } from '../net/api.ts'
 import { RefError } from '../net/connection.ts'
 import type { MessageLayoutMeta, Part } from '../proto/generated'
 import { ChatSession } from './chatSession.ts'
+import { markdownImageId } from './imagePreviews.ts'
 import {
   assistantMessage,
   chatSessionWith,
@@ -33,6 +34,67 @@ function setup(sessionInfo = info({ id: 'ses_1' })) {
 }
 
 describe('ChatSession', () => {
+  it('retains active images across cache hits and rejects overflow until a viewer leaves', async () => {
+    const message = assistantMessage('m', [textPart('![](a) ![](b) ![](c)')], { time_end: 1 })
+    const attach = vi.fn().mockResolvedValue(snapshot([message]))
+    const data = 'A'.repeat(23 * 1024 * 1024)
+    const getImage = vi.fn().mockResolvedValue({ mime: 'image/jpeg', data })
+    const session = chatSessionWith({ getImage, attach })
+    await session.attach(true)
+    const load = (src: string, signal?: AbortSignal, retry = false) =>
+      session.markdownImageUrl('m', 0, src, retry, signal)
+    const first = new AbortController()
+    const duplicate = new AbortController()
+    const second = new AbortController()
+    await load('a', first.signal)
+    await load('a', duplicate.signal)
+    first.abort()
+    await load('b', second.signal)
+    await expect(load('c')).rejects.toMatchObject({ code: 'preview_limit' })
+    await expect(load('c')).rejects.toMatchObject({ code: 'preview_limit' })
+    expect(getImage).toHaveBeenCalledTimes(3)
+    second.abort()
+    await load('c', undefined, true)
+    expect(session.previewUrl(markdownImageId('m', 0, 'a'))).toBeDefined()
+    expect(session.previewUrl(markdownImageId('m', 0, 'b'))).toBeUndefined()
+    expect(getImage).toHaveBeenCalledTimes(4)
+    duplicate.abort()
+    session.dispose()
+  })
+
+  it('invalidates only replaced text and waits for a fresh subscription after disconnect', async () => {
+    const parts = [textPart('![a](a)'), toolPart('tool'), textPart('![b](b)')]
+    const message = assistantMessage('m', parts, { time_end: 1 })
+    const attach = vi.fn().mockResolvedValue(snapshot([message]))
+    const getImage = vi.fn().mockResolvedValue({ mime: 'image/png', data: 'AAAA' })
+    const session = chatSessionWith({ getImage, attach })
+    await session.attach(true)
+    const load = () => session.markdownImageUrl('m', 0, 'a')
+    const id = markdownImageId('m', 0, 'a')
+    const url = await load()
+    const preview = { messageId: 'm', partIndex: 0, src: 'a' }
+    session.setPreviewImages('m:0:0', [{ preview, id, mime: '', size: null, name: 'a' }])
+    await session.markdownImageUrl('m', 2, 'b')
+    session.applyEvent({ type: 'part', message_id: 'm', index: 1, part: toolPart('tool', 'done') })
+    expect(session.previewImages('m:0:0')).toHaveLength(1)
+    expect(session.previewUrl(id)).toBe(url)
+    session.applyEvent({ type: 'part', message_id: 'm', index: 0, part: textPart('![new](a)') })
+    expect(session.previewImages('m:0:0')).toHaveLength(0)
+    expect(session.previewUrl(id)).toBeUndefined()
+    expect(session.previewUrl(markdownImageId('m', 2, 'b'))).toBeDefined()
+    const generation = session.previewGeneration
+    session.suspendImagePreviews()
+    attach.mockRejectedValueOnce(new Error('disconnected'))
+    await expect(session.resync()).rejects.toThrow('disconnected')
+    await expect(load()).rejects.toThrow()
+    expect(getImage).toHaveBeenCalledTimes(2)
+    await session.resync()
+    await load()
+    session.previewDecodeFailed(id, url, generation)
+    expect(session.previewUrl(id)).toBe(url)
+    session.dispose()
+  })
+
   it('preview eviction', async () => {
     const part = textPart('![a](abc)\n\n```ts\ncode\n```\n\n![b](abc)')
     const message = assistantMessage('a:b', [toolPart('a'), toolPart('b'), part], { time_end: 1 })

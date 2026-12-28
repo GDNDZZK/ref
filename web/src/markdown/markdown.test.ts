@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto'
+import { hash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { beforeAll, describe, expect, it } from 'vitest'
@@ -9,18 +9,29 @@ import { renderMarkdown, renderPreviewMarkdown } from './markdown.ts'
 import { preloadMathEngine } from './math.ts'
 
 describe('renderMarkdown', () => {
+  it('keeps links, code and line breaks unchanged outside preview nodes', () => {
+    const source = '`![code](skip)` <br> [报告](./report.pdf)'
+    const baseline = renderMarkdown(source)
+    expect(renderPreviewMarkdown(source, false, source).html).toBe(baseline)
+    const mixed = `${source}\n\n![image](picture)`
+    const { html, images } = renderPreviewMarkdown(mixed, false, mixed)
+    expect(html).toContain(baseline)
+    expect(images).toHaveLength(1)
+  })
+
   it('preview destinations', () => {
     for (const { name, markdown, sources } of vectors) {
       const { html, images } = renderPreviewMarkdown(markdown, false, markdown)
-      expect(images.map((entry) => entry.src), name).toEqual(sources)
+      const actual = images.map((entry) => entry.src)
+      expect(actual, name).toEqual(sources)
       expect(html).not.toContain('<img')
       for (const { src } of images) {
-        const digest = createHash('sha256').update(src).digest('hex')
+        const digest = hash('sha256', src)
         expect(markdownImageId('a:b', 2, src)).toBe(`a:b:m2:${digest}`)
       }
     }
     const source = '[before ![**bold** ![inner](skip)][r] after](https://page.example/)'
-    const part = `${source}\n\n\`\`\`\n[r]: wrong\n\`\`\`\n\n[r]: ./图.gif "标题"`
+    const part = source + '\n\n```\n[r]: wrong\n```\n\n[r]: ./图.gif "标题"'
     const { html, images } = renderPreviewMarkdown(source, true, part)
     expect(images).toHaveLength(1)
     expect(images[0]).toEqual({

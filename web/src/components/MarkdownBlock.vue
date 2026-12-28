@@ -21,7 +21,7 @@ const preview = computed(() => {
   if (!block.previewReady || block.streaming || leaving || !session?.previewsEnabled) return
   if (block.partIndex === undefined || !block.partText || !block.text.includes('![')) return
   const { key, messageId, partIndex, partText, text } = block
-  const { html, images } = renderPreviewMarkdown(text, isDark.value, partText)
+  const { html, images } = renderPreviewMarkdown(text, isDark.value, partText, block.previewContext)
   const entries = images.map<ImageRef>(({ src, alt }, index) => ({
     id: markdownImageId(messageId, partIndex, src),
     token: `${key}:${index}`,
@@ -71,7 +71,7 @@ function textEnd(): CaretAnchor | undefined {
 
 <template>
   <div ref="root" class="markdown">
-    <div v-if="preview" class="prose">
+    <div v-if="preview" :key="block.partText" class="prose">
       <!-- eslint-disable-next-line vue/no-v-html -->
       <div class="prose-segment" v-html="preview.html" />
       <Teleport v-for="(target, i) in targets" :key="`${preview.generation}:${i}`" :to="target">

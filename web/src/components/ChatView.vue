@@ -5,6 +5,7 @@
 // and a right-side message scrubber.
 import {
   computed,
+  inject,
   nextTick,
   onBeforeUnmount,
   onMounted,
@@ -17,6 +18,7 @@ import {
 import { useI18n } from 'vue-i18n'
 import { clamp } from '../clamp.ts'
 import { chatScrollKey } from '../composables/chatScroll.ts'
+import { paneVisibleKey } from '../composables/chatSessionContext.ts'
 import { imageCaption, imageLightboxKey, previewErrorKey } from '../composables/imageLightboxContext.ts'
 import { Key } from '../keys.ts'
 import type { Block, ImageRef } from '../model/blocks.ts'
@@ -1127,13 +1129,17 @@ const lightboxOpen = ref(false)
 const selectedKey = ref<string>()
 const everOpenedLightbox = ref(false)
 const pageVisible = ref(!document.hidden)
+const paneVisible = inject(paneVisibleKey, ref(true))
+watch(paneVisible, (shown) => {
+  if (!shown) lightboxOpen.value = false
+})
 
 function visibilityChanged(): void {
   pageVisible.value = !document.hidden
 }
 
 function imageKey(image: ImageRef): string {
-  return image.token ?? image.id!
+  return image.token ? `preview:${image.token}` : `attachment:${image.id}`
 }
 
 const lightboxIndex = computed({
@@ -1150,7 +1156,11 @@ const lightboxItems = computed<LightboxItem[]>(() =>
     const url = preview ? props.session.previewUrl(id) : resolvedUrls.value.get(id)
     const code = preview ? props.session.previewError(id) : undefined
     const caption = imageCaption(image) || t('chat.preview.image')
-    return { url: url ?? '', caption, error: code ? t(previewErrorKey(code)) : undefined }
+    const error = code ? t(previewErrorKey(code)) : undefined
+    const generation = props.session.previewGeneration
+    const decodeFailed =
+      preview && url ? () => props.session.previewDecodeFailed(id, url, generation) : undefined
+    return { url: url ?? '', caption, error, decodeFailed }
   }),
 )
 
@@ -1318,6 +1328,7 @@ onBeforeUnmount(() => {
     </div>
     <ImageLightbox
       v-if="everOpenedLightbox"
+      :key="session.previewGeneration"
       v-model:index="lightboxIndex"
       :open="lightboxOpen"
       :images="lightboxItems"

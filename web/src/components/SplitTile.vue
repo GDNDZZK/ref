@@ -1,8 +1,9 @@
 <script setup lang="ts">
 // One session in the split view (SplitView.qml's tile): a header with its state and a zoom button,
 // and the session itself below. Zoomed, the header folds away and the frame fills the area.
-import { computed, nextTick, ref, useTemplateRef } from 'vue'
+import { computed, nextTick, provide, ref, useTemplateRef } from 'vue'
 import { useI18n } from 'vue-i18n'
+import { paneVisibleKey } from '../composables/chatSessionContext.ts'
 import { useNow } from '../composables/useNow.ts'
 import type { ChatSession } from '../model/chatSession.ts'
 import type { SessionInfo } from '../proto/generated'
@@ -65,6 +66,10 @@ const emit = defineEmits<{ focus: []; unfocus: []; zoom: [] }>()
 const { t } = useI18n()
 const connection = useConnectionStore()
 const workspace = useWorkspaceStore()
+provide(
+  paneVisibleKey,
+  computed(() => !props.hidden && workspace.mode === 'split'),
+)
 const now = useNow()
 const tile = useTemplateRef<HTMLElement>('tile')
 const pane = useTemplateRef<InstanceType<typeof SessionPane>>('pane')

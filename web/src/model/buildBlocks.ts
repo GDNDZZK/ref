@@ -193,6 +193,8 @@ function segmentBlocks(
   partIndex: number,
   previewReady: boolean,
 ): Block[] {
+  const partText = previewReady ? view.shown : undefined
+  const previewContext = partText?.includes('![') ? {} : undefined
   return view.segments.map((segment, segmentIndex) => {
     const isLast = segmentIndex === view.segments.length - 1
     const segmentBase = {
@@ -203,8 +205,7 @@ function segmentBlocks(
     }
     if (segment.kind === 'code') return { ...segmentBase, kind: 'code', language: segment.language }
     if (segment.kind === 'math') return { ...segmentBase, kind: 'math' }
-    const partText = previewReady ? view.shown : undefined
-    return { ...segmentBase, kind: 'markdown', partIndex, previewReady, partText }
+    return { ...segmentBase, kind: 'markdown', partIndex, previewReady, partText, previewContext }
   })
 }
 

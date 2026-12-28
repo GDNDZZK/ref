@@ -295,7 +295,9 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   watch(
     () => connection.state,
     (next, prev) => {
-      if (prev === 'open' && next !== 'open') invalidateResolvedSessions()
+      if (prev !== 'open' || next === 'open') return
+      invalidateResolvedSessions()
+      for (const session of chats.values()) session.suspendImagePreviews()
     },
     { flush: 'sync' },
   )

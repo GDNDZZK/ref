@@ -115,6 +115,7 @@ export class ChatSession {
     loaded: false,
     generation: 0, // counts the times the history was loaded or replaced
     previewGeneration: 0,
+    previewSubscribed: false,
     attachment: 'detached' as Attachment,
     loadedStart: 0,
     loadedEnd: 0,
@@ -207,7 +208,7 @@ export class ChatSession {
   }
 
   get previewsEnabled(): boolean {
-    return !this.isReadonly && this.attachment !== 'detached' && this.info?.live === true
+    return this.state.previewSubscribed && !this.isReadonly && this.info?.live === true
   }
 
   get attachment(): Attachment {
@@ -398,7 +399,7 @@ export class ChatSession {
     this.cancelWindowLoads()
     await this.deps.api().detach(this.id)
     this.state.attachment = 'detached'
-    this.invalidateImagePreviews()
+    this.suspendImagePreviews()
     this.clearCompactionStream()
     this.images.clear() // pictures are fetched again when the session is shown again
     this.messageImages.clear()
@@ -428,8 +429,7 @@ export class ChatSession {
       return
     }
     if (event.type === 'closed') {
-      this.state.attachment = 'detached'
-      this.invalidateImagePreviews()
+      this.suspendImagePreviews()
       this.clearCompactionStream()
     } else if (event.type === 'info' && event.info.status.state === 'idle') {
       this.clearCompactionStream()
@@ -441,7 +441,6 @@ export class ChatSession {
       this.clearCompactionStream()
     }
     if (event.type === 'message') {
-      this.dropPreviewMessage(event.message.id)
       this.recordMessageImages([event.message])
     } else if (event.type === 'reset') {
       this.invalidateImagePreviews()
@@ -451,15 +450,16 @@ export class ChatSession {
       this.recordMessageImages(event.messages)
       this.clearCompactionStream()
     } else if (event.type === 'part') {
-      this.dropPreviewMessage(event.message_id)
       this.recordPartImages(event.message_id, event.part)
-    } else if (event.type === 'delta' && this.transcript.canPreview(event.message_id, event.index)) {
-      this.dropPreviewMessage(event.message_id)
     } else if (event.type === 'removed') {
       this.cancelWindowLoads()
       this.dropEvictedImages([event.message_id])
     }
     this.transcript.apply(event, performance.now())
+    if (event.type === 'message') this.dropChangedPreviews(event.message.id)
+    if (event.type === 'part' || (event.type === 'delta' && event.delta.type === 'text')) {
+      this.dropChangedPreviews(event.message_id, event.index)
+    }
     this.publish()
   }
 
@@ -698,6 +698,10 @@ export class ChatSession {
     return this.previews.error(id)
   }
 
+  previewDecodeFailed(id: string, url: string, generation: number): void {
+    if (generation === this.previewGeneration) this.previews.decodeFailed(id, url)
+  }
+
   markdownImageUrl(
     messageId: string,
     partIndex: number,
@@ -705,7 +709,7 @@ export class ChatSession {
     retry = false,
     signal?: AbortSignal,
   ): Promise<string> {
-    if (!this.previewsEnabled || !src || !this.transcript.canPreview(messageId, partIndex)) {
+    if (!this.previewsEnabled || !src || !this.transcript.previewText(messageId, partIndex)) {
       return Promise.reject(new RefError('Unavailable', 'preview_unbound'))
     }
     const id = markdownImageId(messageId, partIndex, src)
@@ -716,6 +720,11 @@ export class ChatSession {
     }
     ids.add(id)
     return this.imageUrl(id, retry, signal)
+  }
+
+  suspendImagePreviews(): void {
+    this.state.previewSubscribed = false
+    this.invalidateImagePreviews()
   }
 
   invalidateImagePreviews(): void {
@@ -734,7 +743,7 @@ export class ChatSession {
     if (match) {
       const mid = match[1]!
       const known = this.messageImages.get(mid)?.has(imageId)
-      if (!known || !this.previewsEnabled || !this.transcript.canPreview(mid, Number(match[2]))) {
+      if (!known || !this.previewsEnabled || !this.transcript.previewText(mid, Number(match[2]))) {
         return Promise.reject(new RefError('Unavailable', 'preview_unbound'))
       }
       return this.previews.load(this.deps.api(), this.id, imageId, retry, signal)
@@ -814,7 +823,7 @@ export class ChatSession {
   dispose(): void {
     this.cancelWindowLoads()
     this.state.attachment = 'detached'
-    this.invalidateImagePreviews()
+    this.suspendImagePreviews()
     this.state.pendingScrollSeq = undefined
     this.olderMeta = []
     this.images.clear()
@@ -852,17 +861,32 @@ export class ChatSession {
     for (const id of ids) set.add(id)
   }
 
-  private dropPreviewMessage(messageId: string): void {
+  private dropChangedPreviews(messageId: string, index?: number): void {
+    if (!this.gallery.size && !this.messageImages.has(messageId)) return
+    for (const block of this.blocks) {
+      if (block.messageId !== messageId || block.kind !== 'markdown' || !block.previewReady) continue
+      const part = block.partIndex!
+      if (index !== undefined && index !== part) continue
+      if (block.partText !== this.transcript.previewText(messageId, part)) {
+        this.dropPreviewMessage(messageId, part)
+      }
+    }
+  }
+
+  private dropPreviewMessage(messageId: string, part?: number): void {
+    const prefix = part === undefined ? `${messageId}:m` : `${messageId}:m${part}:`
     const ids = this.messageImages.get(messageId)
     if (ids) {
       for (const id of ids) {
-        if (!id.startsWith(`${messageId}:m`)) continue
+        if (!id.startsWith(prefix)) continue
         this.previews.drop(id)
         ids.delete(id)
       }
     }
     for (const [key, entries] of this.gallery) {
-      if (entries[0]?.preview?.messageId === messageId) this.gallery.delete(key)
+      const preview = entries[0]?.preview
+      if (!preview || preview.messageId !== messageId) continue
+      if (part === undefined || preview.partIndex === part) this.gallery.delete(key)
     }
   }
 
@@ -890,6 +914,7 @@ export class ChatSession {
     this.clearCompactionStream()
     this.recordMessageImages(snapshot.messages)
     this.transcript.load(snapshot)
+    this.state.previewSubscribed = this.attachment !== 'detached'
     this.showHistory()
   }
 

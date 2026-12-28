@@ -56,6 +56,7 @@ export interface MarkdownBlock extends BlockBase {
   partIndex?: number
   previewReady?: boolean
   partText?: string
+  previewContext?: object
 }
 
 export interface CodeBlock extends BlockBase {

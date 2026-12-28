@@ -191,11 +191,12 @@ export class Transcript {
     return this.byId.get(messageId)?.seq
   }
 
-  canPreview(messageId: string, partIndex: number): boolean {
+  previewText(messageId: string, partIndex: number): string | undefined {
     const message = this.byId.get(messageId)?.entry.message
-    if (!message || message.role !== 'assistant' || this.closed) return false
-    if (message.time_end === null || message.error !== null) return false
-    return message.parts[partIndex]?.type === 'text'
+    if (!message || message.role !== 'assistant' || this.closed) return undefined
+    if (message.time_end === null || message.error !== null) return undefined
+    const part = message.parts[partIndex]
+    return part?.type === 'text' ? part.text : undefined
   }
 
   findMessageSeq(predicate: (message: Message) => boolean): number | undefined {
