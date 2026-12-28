@@ -1,5 +1,6 @@
 #include "app/markdown_document.h"
 #include "app/chat_image_provider.h"
+#include "app/preview_visibility.h"
 #include "session/preview_image.h"
 
 #include <QAbstractTextDocumentLayout>
@@ -22,29 +23,6 @@ namespace
 
 constexpr qreal ThumbnailWidth = 240;
 constexpr qreal ThumbnailHeight = 72;
-
-// Map through every clip, including the chat, horizontal table and split-view scroll areas.
-QRectF visibleRect(const QQuickItem* item)
-{
-	const QQuickWindow* window = item->window();
-	if(!item->isVisible() || !window || !window->isExposed() || window->visibility() == QWindow::Minimized)
-	{
-		return {};
-	}
-	QRectF rect(QPointF(), QSizeF(window->size()));
-	for(const QQuickItem* parent = item; parent; parent = parent->parentItem())
-	{
-		if(parent->opacity() <= 0)
-		{
-			return {};
-		}
-		if(parent == item || parent->clip())
-		{
-			rect = rect.intersected(parent->mapRectToScene(parent->boundingRect()));
-		}
-	}
-	return item->mapRectFromScene(rect);
-}
 
 bool intersectsImage(const QTextCursor& cursor, const QRectF& visible)
 {
@@ -265,7 +243,7 @@ void MarkdownDocument::updateImageVisibility(QQuickItem* item)
 	{
 		return;
 	}
-	const QRectF visible = item ? visibleRect(item) : QRectF();
+	const QRectF visible = item ? previewVisibleRect(item) : QRectF();
 	if(item)
 	{
 		resizeImages(item->width());
@@ -321,7 +299,7 @@ void MarkdownDocument::requestInlineImages(QQuickItem* item)
 				{
 					return false;
 				}
-				const QRectF visible = visibleRect(view);
+				const QRectF visible = previewVisibleRect(view);
 				return std::ranges::any_of(doc->m_images, [&](const auto& image) {
 					return image.id == id && intersectsImage(image.cursor, visible);
 				});

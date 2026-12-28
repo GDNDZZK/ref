@@ -127,7 +127,7 @@ refgui_add_test(tst_workspace SOURCES fake_backend.h
 	${PROJECT_SOURCE_DIR}/src/app/tile_stage.h
 	${PROJECT_SOURCE_DIR}/src/app/floating_ball_helper.cpp
 	${PROJECT_SOURCE_DIR}/src/app/floating_ball_helper.h
-	LIBS refgui_workspace refgui_session refgui_composer refgui_cli Qt6::Gui Qt6::Qml
+	LIBS refgui_workspace refgui_session refgui_composer refgui_cli Qt6::Gui Qt6::Qml Qt6::Quick
 )
 if(WIN32)
 	target_link_libraries(tst_workspace PRIVATE user32)

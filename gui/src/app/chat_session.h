@@ -13,6 +13,7 @@
 #include <QCoroTask>
 #include <QList>
 #include <QObject>
+#include <QQuickItem>
 #include <QSet>
 #include <QStringList>
 #include <QTimer>
@@ -218,6 +219,8 @@ public:
 	Q_INVOKABLE int rowCountForSeq(int seq) const;
 	Q_INVOKABLE int seqForRow(int row) const;
 	Q_INVOKABLE QVariantList allImages() const;
+	Q_INVOKABLE QString selectPreview(QQuickItem* view, const QString& token);
+	bool previewSelected(const QString& ticket, const QString& imageId) const;
 signals:
 	void busyChanged();
 	void activelyWorkingChanged();
@@ -288,6 +291,12 @@ private:
 	const refgui::proto::SessionInfo& effectiveInfo() const;
 	QString m_sessionId;
 	refgui::session::SessionController m_controller;
+	struct SelectedPreview
+	{
+		QString ticket;
+		QString token;
+	};
+	QHash<QQuickItem*, SelectedPreview> m_previewViews;
 	refgui::composer::ComposerModel m_composer;
 	const refgui::workspace::SessionDirectory* m_directory = nullptr;
 	std::optional<refgui::proto::SessionInfo> m_infoOverride;

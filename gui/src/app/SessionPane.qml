@@ -27,10 +27,15 @@ Item {
 	property bool previewsAllowed: true
 	readonly property bool pickerOpen: composerLoader.item ? Boolean(composerLoader.item.pickerOpen) : false
 	readonly property bool lightboxOpen: lightboxLoader.active
+	readonly property bool lightboxShowing: !!lightboxLoader.item && lightboxLoader.item.shown
 
 	signal questionInteracted()
 
 	function focusInput() {
+		if (lightboxShowing) {
+			lightboxLoader.item.forceActiveFocus()
+			return
+		}
 		if (readOnly)
 			return
 		if (session && session.question.editing)
@@ -150,6 +155,8 @@ Item {
 	}
 
 	function offerAnswerKey(event: var): bool {
+		if (lightboxShowing)
+			return true
 		const handled = session.answerKey(event.key, event.text, event.modifiers, event.isAutoRepeat)
 		if (!handled || !session.question.active || session.question.busy)
 			return handled
@@ -163,7 +170,7 @@ Item {
 
 	// The keyboard goes to the answer keys while they may answer, and back to the input box after.
 	function updateKeyFocus() {
-		if (!session || session.question.editing) // the card's text field has it
+		if (lightboxShowing || !session || session.question.editing)
 			return
 		if (keysEnabled && session.answerKeysActive)
 			permissionKeys.forceActiveFocus()
@@ -186,7 +193,7 @@ Item {
 			return
 		const items = (list && list.length > 0) ? list : [image]
 		const focused = pane.Window.window ? pane.Window.window.activeFocusItem : null
-		lightboxLoader.trigger = image.preview && focused && focused.objectName === "previewAction" ? focused : null
+		lightboxLoader.trigger = focused && (session.question.editing || focused.objectName === "previewAction") ? focused : null
 		lightboxLoader.pendingSessionId = pane.session.sessionId
 		lightboxLoader.pendingImage = image
 		lightboxLoader.pendingImages = items
@@ -255,6 +262,10 @@ Item {
 		updateKeyFocus()
 	}
 	Keys.onPressed: event => {
+		if (pane.lightboxShowing) {
+			event.accepted = true
+			return
+		}
 		if (pane.readOnly || !pane.keysEnabled || !pane.session)
 			return
 		if (pane.offerAnswerKey(event)) {
@@ -641,7 +652,10 @@ Item {
 		property var pendingImages: []
 		property Item trigger: null
 
-		sourceComponent: Lightbox {}
+		sourceComponent: Lightbox {
+			previewSession: pane.session
+			previewsAllowed: pane.previewsAllowed && !pane.readOnly
+		}
 		onLoaded: {
 			if (pendingImage)
 				(item as Lightbox).open(pendingSessionId, pendingImage, pendingImages)
@@ -650,7 +664,10 @@ Item {
 			target: lightboxLoader.item
 			function onClosed() {
 				const trigger = lightboxLoader.trigger
-				if (trigger && trigger.visible && trigger.enabled && trigger.Window.window)
+				const answering = pane.keysEnabled && pane.session && pane.session.answerKeysActive
+				if (answering && !pane.session.question.editing)
+					permissionKeys.forceActiveFocus()
+				else if (trigger && trigger.visible && trigger.enabled && trigger.Window.window)
 					trigger.forceActiveFocus(Qt.TabFocusReason)
 				else
 					pane.focusInput()

@@ -10,6 +10,7 @@
 #include <QQuickTextureFactory>
 #include <QThreadPool>
 #include <QSet>
+#include <QUrlQuery>
 
 #include <atomic>
 #include <memory>
@@ -146,10 +147,19 @@ public:
 			return;
 		}
 		const qsizetype query = key.lastIndexOf(u'?');
-		const bool retry = query > slash && key.mid(query).startsWith(u"?retry=");
-		if(retry || (query > slash && key.mid(query).startsWith(u"?refresh=")))
+		const QUrlQuery params(query > slash ? key.mid(query + 1) : QString());
+		const bool retry = params.hasQueryItem(u"retry"_s);
+		const QString view = params.queryItemValue(u"view"_s);
+		if(retry || !view.isEmpty() || params.hasQueryItem(u"refresh"_s))
 		{
 			key.truncate(query);
+		}
+		if(!view.isEmpty())
+		{
+			ticket->visible = [this, view, sid = key.left(slash), id = key.mid(slash + 1)] {
+				const auto* session = m_lookup(sid);
+				return session && session->previewsReady() && session->previewSelected(view, id);
+			};
 		}
 		if(const FlightPtr active = m_flights.value(key))
 		{

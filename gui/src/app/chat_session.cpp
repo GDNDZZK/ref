@@ -1,5 +1,6 @@
 // Adapted from an early version of LightBlueCube/qutie
 #include "app/chat_session.h"
+#include "app/preview_visibility.h"
 
 #include "composer/shared_history.h"
 #include "workspace/session_directory.h"
@@ -8,6 +9,7 @@
 #include <QGuiApplication>
 #include <QPointer>
 #include <QScopeGuard>
+#include <QUuid>
 #include <QVariantMap>
 
 #include <optional>
@@ -907,6 +909,38 @@ int ChatSession::rowCountForSeq(int seq) const
 int ChatSession::seqForRow(int row) const
 {
 	return m_controller.model().seqForRow(row);
+}
+
+// This ticket is local to one lightbox. Neither the cache key nor GetImage carries it.
+QString ChatSession::selectPreview(QQuickItem* view, const QString& token)
+{
+	if(!m_previewViews.contains(view))
+	{
+		connect(view, &QObject::destroyed, this, [this, view] { m_previewViews.remove(view); });
+	}
+	auto& selection = m_previewViews[view];
+	if(token.isEmpty() || !previewsReady() || previewVisibleRect(view).isEmpty())
+	{
+		selection = {};
+		return {};
+	}
+	if(selection.token != token)
+	{
+		selection = {QUuid::createUuid().toString(QUuid::WithoutBraces), token};
+	}
+	return selection.ticket;
+}
+
+bool ChatSession::previewSelected(const QString& ticket, const QString& imageId) const
+{
+	for(auto it = m_previewViews.cbegin(); it != m_previewViews.cend(); ++it)
+	{
+		if(it->ticket == ticket && it->token.startsWith(imageId + u':'))
+		{
+			return it.key()->property("previewToken").toString() == it->token && !previewVisibleRect(it.key()).isEmpty();
+		}
+	}
+	return false;
 }
 
 QVariantList ChatSession::allImages() const

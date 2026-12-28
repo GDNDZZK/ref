@@ -1150,6 +1150,7 @@ private slots:
 	void markdownPreviewOpensLightbox();
 	void markdownPreviewQueue();
 	void markdownPreviewSharedRetry();
+	void markdownPreviewLightboxGuards();
 	void sidebarHistoryFilterMenuAndCustomHeightCollapseWork();
 	void splitViewSidebarToggleBlursFadesAndFreezesLayoutWidth();
 	void backendDialogSwitchAndStatusPillActionWorkWithoutWarnings();
@@ -4915,6 +4916,110 @@ void TestMainWindow::markdownPreviewSharedRetry()
 	f.fake.socket()->close();
 	QTRY_VERIFY(!chat->previewsReady());
 	QVERIFY(chat->allImages().isEmpty());
+}
+
+void TestMainWindow::markdownPreviewLightboxGuards()
+{
+	MainFixture f;
+	const auto sid = u"ses_b"_s;
+	const auto message = [](const QString& label) {
+		const QString source = u"!["_s + label + u"](abc)\n\n"_s + u"More text\n\n"_s.repeated(300);
+		const QJsonObject part{{u"type"_s, u"text"_s}, {u"text"_s, source}, {u"time"_s, 2}};
+		return QJsonObject{{u"id"_s, u"first"_s}, {u"role"_s, u"assistant"_s}, {u"time"_s, 2},
+		                   {u"time_end"_s, 3}, {u"parts"_s, QJsonArray{part}}};
+	};
+	f.stub.setMessages(sid, {message(u"original"_s)});
+	f.workspace->openSession(sid);
+	QTRY_COMPARE(f.workspace->currentId(), sid);
+	ChatSession* chat = f.workspace->current();
+	QTRY_VERIFY(chat->previewsReady());
+	const auto images = chat->allImages();
+	QCOMPARE(images.size(), 1);
+	f.stub.deferImages = true;
+	QQmlEngine engine;
+	engine.addImageProvider(u"icons"_s, new refgui::icons::IconProvider);
+	auto* provider = new ChatImageProvider([ws = QPointer<Workspace>(f.workspace.get())](const QString& id) {
+		return ws ? ws->session(id) : nullptr;
+	});
+	engine.addImageProvider(u"chatimage"_s, provider);
+	const auto occupy = [&](const QString& mid) {
+		return std::unique_ptr<QQuickImageResponse>(provider->requestImageResponse(sid + u'/' + session::previewId(mid, 0, u"x"_s), {}));
+	};
+	const auto first = occupy(u"busy1"_s);
+	const auto second = occupy(u"busy2"_s);
+	QSignalSpy firstDone(first.get(), &QQuickImageResponse::finished);
+	QSignalSpy secondDone(second.get(), &QQuickImageResponse::finished);
+	QTRY_COMPARE(f.stub.imageRequests.size(), 2);
+	QQmlComponent component(&engine, QUrl(u"qrc:/qt/qml/RefGui/Main.qml"_s));
+	QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+	std::unique_ptr<QObject> root(component.create());
+	auto* window = qobject_cast<QQuickWindow*>(root.get());
+	QVERIFY(window);
+	QVERIFY(QTest::qWaitForWindowExposed(window));
+	window->requestActivate();
+	QTRY_VERIFY(window->isActive());
+	auto* pane = findByTypePrefix(window->contentItem(), "SessionPane");
+	QVERIFY(pane);
+	auto* chatView = findByTypePrefix(pane, "ChatView");
+	QVERIFY(chatView);
+	const auto open = [&] {
+		QVERIFY(QMetaObject::invokeMethod(chatView, "imageClicked", Q_ARG(QVariant, images.first())));
+		QTRY_VERIFY(pane->property("lightboxShowing").toBool());
+	};
+	open();
+	auto* box = findByTypePrefix(pane, "Lightbox");
+	QVERIFY(box);
+	QTRY_VERIFY(!box->property("viewTicket").toString().isEmpty());
+	QTest::qWait(150);
+	pane->setOpacity(0);
+	f.fake.fail(f.stub.imageRequests.at(0), u"busy"_s, u"preview_busy"_s);
+	f.fake.fail(f.stub.imageRequests.at(1), u"busy"_s, u"preview_busy"_s);
+	QTRY_COMPARE(firstDone.size(), 1);
+	QTRY_COMPARE(secondDone.size(), 1);
+	QTRY_VERIFY(box->property("viewTicket").toString().isEmpty());
+	QTest::qWait(150);
+	QCOMPARE(f.stub.imageRequests.size(), 2);
+	pane->setOpacity(1);
+	QTRY_COMPARE(f.stub.imageRequests.size(), 3);
+	const auto id = session::previewId(u"first"_s, 0, u"abc"_s);
+	QCOMPARE(f.stub.imageRequests.last().value(u"image_id"_s).toString(), id);
+	QImage image(120, 80, QImage::Format_RGB32);
+	image.fill(Qt::blue);
+	QBuffer buffer;
+	QVERIFY(buffer.open(QIODevice::WriteOnly));
+	QVERIFY(image.save(&buffer, "PNG"));
+	f.stub.answerImage(f.stub.imageRequests.last(), QString::fromLatin1(buffer.data().toBase64()));
+
+	const auto ask = [&](const QString& call) {
+		const QJsonObject option{{u"label"_s, u"Alpha"_s}, {u"description"_s, u"First"_s}, {u"default"_s, true}};
+		const QJsonObject question{{u"header"_s, u"Test"_s}, {u"question"_s, u"Choose?"_s}, {u"options"_s, QJsonArray{option}},
+		                           {u"multiple"_s, false}, {u"custom"_s, false}};
+		f.stub.pushQuestion(sid, {{u"session_id"_s, sid}, {u"message_id"_s, u"msg_q"_s}, {u"call_id"_s, call},
+		                          {u"questions"_s, QJsonArray{question}}, {u"time"_s, 1}});
+		QTRY_VERIFY(chat->answerKeysActive());
+	};
+	const auto exerciseKeys = [&] {
+		QTest::keyClick(window, Qt::Key_Return);
+		QTest::keyClick(window, Qt::Key_Space);
+		QVERIFY(pane->property("lightboxShowing").toBool());
+		QTest::keyClick(window, Qt::Key_Escape);
+		QTRY_VERIFY(!pane->property("lightboxShowing").toBool());
+		QTRY_VERIFY(window->activeFocusItem() && window->activeFocusItem()->objectName() == u"permissionKeys");
+		QVERIFY(chat->question()->isActive());
+		QVERIFY(f.stub.questionReplies().isEmpty());
+	};
+	ask(u"during"_s);
+	exerciseKeys();
+	f.stub.pushQuestionResolved(sid, u"during"_s);
+	QTRY_VERIFY(!chat->question()->isActive());
+	ask(u"before"_s);
+	open();
+	exerciseKeys();
+	open();
+	const QJsonObject event{{u"type"_s, u"message"_s}, {u"message"_s, message(u"changed"_s)}};
+	f.fake.send({{u"kind"_s, u"event"_s}, {u"session_id"_s, sid}, {u"event"_s, event}});
+	QTRY_VERIFY(!pane->property("lightboxShowing").toBool());
+	QVERIFY(f.stub.questionReplies().isEmpty());
 }
 
 void TestMainWindow::markdownPreviewOpensLightbox()

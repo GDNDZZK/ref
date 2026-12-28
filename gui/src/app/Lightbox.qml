@@ -13,6 +13,23 @@ Item {
 	property int currentIndex: -1
 	property int retrySerial: 0
 	onImageChanged: retrySerial = 0
+	property var previewSession: null
+	property bool previewsAllowed: false
+	property string viewTicket: ""
+	onViewTicketChanged: retrySerial = 0
+	readonly property string previewToken: previewsAllowed && previewSession && previewSession.previewsReady
+		&& image && image.preview && visible && Window.window && Window.window.visible && Window.window.visibility !== Window.Minimized
+		? image.token : ""
+	function updateTicket() {
+		viewTicket = previewSession ? previewSession.selectPreview(lightbox, previewToken) : ""
+	}
+	onPreviewTokenChanged: updateTicket()
+	Timer {
+		interval: 80
+		repeat: true
+		running: lightbox.previewToken !== ""
+		onTriggered: lightbox.updateTicket()
+	}
 	function refreshPreview(id) {
 		if (image && image.preview && image.id === id && picture.status !== Image.Loading)
 			retrySerial = -Math.abs(retrySerial) - 1
@@ -107,7 +124,7 @@ Item {
 		const idx = image.token
 			? list.findIndex(item => item.token === image.token)
 			: list.findIndex(item => item.id === image.id)
-		if (idx < 0) {
+		if (idx < 0 || (image.preview && image.revision !== list[idx].revision)) {
 			close()
 			return
 		}
@@ -320,13 +337,20 @@ Item {
 				asynchronous: true
 				fillMode: Image.PreserveAspectFit
 				smooth: lightbox.zoom !== 1.0
-				source: lightbox.isMermaidSource
-					? ""
-					: (lightbox.image && lightbox.image.sourceUrl
-						? lightbox.image.sourceUrl
-						: (lightbox.image && lightbox.image.id ? "image://chatimage/" + lightbox.sessionId + "/" + lightbox.image.id
-							+ (lightbox.retrySerial > 0 ? "?retry=" + lightbox.retrySerial
-								: (lightbox.retrySerial < 0 ? "?refresh=" + -lightbox.retrySerial : "")) : ""))
+				source: {
+					const current = lightbox.image
+					if (!current || lightbox.isMermaidSource)
+						return ""
+					if (current.sourceUrl)
+						return current.sourceUrl
+					if (!current.id || (current.preview && !lightbox.viewTicket))
+						return ""
+					const url = "image://chatimage/" + lightbox.sessionId + "/" + current.id
+					if (!current.preview)
+						return url
+					const serial = lightbox.retrySerial
+					return url + "?view=" + lightbox.viewTicket + (serial > 0 ? "&retry=" + serial : (serial < 0 ? "&refresh=" + -serial : ""))
+				}
 				cache: false
 			}
 
