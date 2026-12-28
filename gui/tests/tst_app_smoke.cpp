@@ -728,13 +728,63 @@ bool StartupCase::checkLog() const
 	{
 		return false;
 	}
+
+	// The hub logs the idle cause before main logs the shutdown itself. Compare
+	// line positions, not timestamps; unrelated events may appear in between.
+	const QRegularExpression info(u"^\\S+ +INFO +(ref_server|ref_server::hub): (.*)\\z"_s);
+	const auto lines = QString::fromUtf8(log).chopped(1).split(u'\n');
+	QList<qsizetype> idle, term, shutdown, bye;
+	for(qsizetype i = 0; i < lines.size(); ++i)
+	{
+		const auto match = info.match(lines.at(i));
+		if(!match.hasMatch())
+		{
+			continue;
+		}
+		const auto message = match.capturedView(2);
+		if(match.capturedView(1) == u"ref_server::hub")
+		{
+			if(message == u"last frontend left; idle timeout 0 => shutting down")
+			{
+				idle.append(i);
+			}
+		}
+		else if(message == u"SIGTERM")
+		{
+			term.append(i);
+		}
+		else if(message == u"SIGINT" || message == u"SIGHUP" || message == u"CTRL_BREAK" || message == u"CTRL_CLOSE" || message == u"CTRL_SHUTDOWN")
+		{
+			return false;
+		}
+		else if(message == u"shutting down")
+		{
+			shutdown.append(i);
+		}
+		else if(message == u"bye")
+		{
+			bye.append(i);
+		}
+	}
+	if(log.count("shutting down") != idle.size() + shutdown.size())
+	{
+		return false;
+	}
 #ifdef Q_OS_WIN
 	if(route != Route::Auto)
 	{
-		return !log.contains("shutting down"); // killed via the held QProcess
+		return idle.isEmpty() && term.isEmpty() && shutdown.isEmpty() && bye.isEmpty(); // killed via the held QProcess
 	}
 #endif
-	return log.count("shutting down") == 1 && log.endsWith("bye\n");
+	if(shutdown.size() != 1 || bye.size() != 1 || shutdown.first() >= bye.first() || bye.first() != lines.size() - 1 || !log.endsWith("bye\n"))
+	{
+		return false;
+	}
+	if(route == Route::Auto)
+	{
+		return idle.size() == 1 && term.isEmpty() && idle.first() < shutdown.first();
+	}
+	return idle.isEmpty() && term.size() == 1 && term.first() < shutdown.first();
 }
 
 bool StartupCase::awaitAutoExit(QDeadlineTimer until)
