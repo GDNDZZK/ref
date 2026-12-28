@@ -13,6 +13,8 @@ param(
     [ValidatePattern('\A[0-9a-f]{40}\z')][string] $Commit
 )
 
+$script:fixtureStage = 'bootstrap'
+$script:fixtureStages = 'bootstrap|identity|root|exact|launcher|manifest|compile|preflight|git|ownership|handoff|removal|final'
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $testKey = 'Software\GDNDZZK.ref.Test'
@@ -411,17 +413,37 @@ function Invoke-DisposableUser {
                 $start.ArgumentList.Add('-RealArchive')
                 $start.ArgumentList.Add('-EvidenceOnly')
             }
-            $child = [Diagnostics.Process]::Start($start)
-            $stdout = [Fixture.FileIdentity]::ReadBounded($child, $child.StandardOutput.BaseStream, 256KB)
-            $stderr = [Fixture.FileIdentity]::ReadBounded($child, $child.StandardError.BaseStream, 4096)
-            $result = Wait-Result $child 3600
-            $text = $stdout.WaitAsync([TimeSpan]::FromSeconds(10)).GetAwaiter().GetResult()
-            $err = $stderr.WaitAsync([TimeSpan]::FromSeconds(10)).GetAwaiter().GetResult()
-            if ($result -ne 0 -or $err) {
-                if ($err -cmatch '\A(?:Fixture error at line [0-9]+|Review candidate: observed S=[0-9]+)\r?\n\z') {
-                    throw $err.Trim()
+            try { $child = [Diagnostics.Process]::Start($start) }
+            catch { throw "Isolated $mode failed: start-failed" }
+            $result = $null
+            try {
+                $stdout = [Fixture.FileIdentity]::ReadBounded($child, $child.StandardOutput.BaseStream, 256KB)
+                $stderr = [Fixture.FileIdentity]::ReadBounded($child, $child.StandardError.BaseStream, 4096)
+                if (!$child.WaitForExit(3600 * 1000)) { throw [TimeoutException]::new() }
+                $result = $child.ExitCode
+                $text = $stdout.WaitAsync($drain).GetAwaiter().GetResult()
+                $err = $stderr.WaitAsync($drain).GetAwaiter().GetResult()
+            } catch {
+                $kind = if ($_.Exception.GetBaseException() -is [TimeoutException]) { 'timeout' } else { 'read-failed' }
+                if ($null -eq $result) {
+                    try { if (!$child.HasExited) { $child.Kill($true) } }
+                    catch { throw "Isolated $mode failed: stop-failed" }
+                    throw "Isolated $mode failed: $kind"
                 }
-                throw "Isolated $mode failed ($result)"
+                throw "Isolated $mode failed ($result): $kind"
+            } finally { $child.Dispose() }
+            # Only reconstruct a complete, allowlisted failure frame. Never relay child output.
+            if ($result -ne 0) {
+                if ($err -cmatch "\AFixture error stage=($script:fixtureStages) line=([0-9]{1,6})\r?\n\z") {
+                    throw "Fixture error stage=$($Matches[1]) line=$($Matches[2])"
+                }
+                if ($EvidenceOnly -and $err -cmatch '\AReview candidate: observed S=([0-9]+)\r?\n\z') {
+                    throw "Review candidate: observed S=$($Matches[1])"
+                }
+            }
+            if ($result -ne 0 -or $err) {
+                $kind = if ($err) { 'unrecognized' } else { 'empty' }
+                throw "Isolated $mode failed ($result): $kind"
             }
             Show-Completion $text
         } finally {
@@ -1275,7 +1297,7 @@ function Invoke-ExactTest([string] $Binary, [string] $Name) {
     $result = Invoke-Probe "$inputs\$Binary.exe" @('--exact', $Name, '--nocapture', '--color', 'never') 0 -Seconds 300
     if ($result -cnotmatch "(?m)^test $([regex]::Escape($Name)) \.\.\. ok\r?$" -or
         $result -cnotmatch '(?m)^test result: ok\. 1 passed; 0 failed; 0 ignored;') {
-        throw "$Name did not execute exactly once: $result"
+        throw 'Expected exactly one passing test'
     }
 }
 
@@ -1929,13 +1951,22 @@ if (!$TestSid) {
 
 trap {
     if (!$TestSid) { break }
-    if ($_.Exception.Message -cmatch '\AReview candidate: observed S=[0-9]+\z') {
-        [Console]::Error.WriteLine($_.Exception.Message)
+    if ($EvidenceOnly -and $_.Exception.Message -cmatch '\AReview candidate: observed S=([0-9]+)\z') {
+        [Console]::Error.WriteLine("Review candidate: observed S=$($Matches[1])")
     } else {
-        [Console]::Error.WriteLine("Fixture error at line $($_.InvocationInfo.ScriptLineNumber)")
+        $stage = 'bootstrap'
+        if ($script:fixtureStage -is [string] -and $script:fixtureStage -cmatch "\A($script:fixtureStages)\z") {
+            $stage = $Matches[1]
+        }
+        $line = 0
+        if ($null -ne $_.InvocationInfo -and $_.InvocationInfo.ScriptLineNumber -cmatch '\A[0-9]{1,6}\z') {
+            $line = $_.InvocationInfo.ScriptLineNumber
+        }
+        [Console]::Error.WriteLine("Fixture error stage=$stage line=$line")
     }
     exit 1
 }
+$script:fixtureStage = 'identity'
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 $principal = [Security.Principal.WindowsPrincipal]::new($identity)
 $inputs = (Get-Item -LiteralPath "$PSScriptRoot\..\..").FullName
@@ -1944,6 +1975,7 @@ if ($identity.User.Value -cne $TestSid -or $principal.IsInRole([Security.Princip
     $env:LOCALAPPDATA -ne [Environment]::GetFolderPath('LocalApplicationData') -or
     !(Test-Path "Registry::HKEY_USERS\$TestSid")) { throw 'Expected disposable standard user with loaded profile' }
 if (!$Commit) { throw 'Missing commit' }
+$script:fixtureStage = 'root'
 Initialize-FixtureNative
 $root = New-PrivateDirectory (Join-Path $env:LOCALAPPDATA $FixtureRoot) $TestSid
 $temp = New-PrivateDirectory "$root\temporary" $TestSid
@@ -1954,7 +1986,9 @@ if (![string]::Equals([IO.Path]::GetTempPath().TrimEnd('\'), $temp, [StringCompa
 }
 Assert-ArchiveTool "$PSScriptRoot\7zr.exe"
 if ($EvidenceOnly) {
+    $script:fixtureStage = 'git'
     $report = Read-PortableEvidence $Target "$root\evidence"
+    $script:fixtureStage = 'final'
     Complete-Suite $report
     return
 }
@@ -1968,6 +2002,7 @@ New-Item -Type Directory "$root\desktop", "$root\menu" | Out-Null
 $machinePath = [Environment]::GetEnvironmentVariable('Path', 'Machine')
 $userPath = Read-UserPath Environment
 if ($RealArchive) { Test-Production }
+$script:fixtureStage = 'exact'
 Invoke-ExactTest maint-tests 'cli::tests::fixed_report'
 foreach ($name in 'txn::tests::remove_twice', 'txn::tests::ready_gate', 'txn::tests::plan_matrix',
          'store::tests::guard_vectors', 'store::tests::interrupt_each_boundary', 'entries::tests::bounded_frames',
@@ -1978,12 +2013,17 @@ foreach ($name in 'txn::tests::remove_twice', 'txn::tests::ready_gate', 'txn::te
 }
 Invoke-ExactTest ref_win_install 'entries::tests::fixture_uses_only_compiled_folders_and_serializes_in_memory'
 Invoke-ExactTest ref_win_install 'entries::tests::same_bytes_or_same_id_alone_do_not_authorize_deletion'
+$script:fixtureStage = 'launcher'
 Test-Launcher
+$script:fixtureStage = 'manifest'
 $fixtureArchive = New-FixtureArchive 1
 $common = Get-FixtureDefines $Target
+$script:fixtureStage = 'compile'
 $offline = New-Fixture offline
+$script:fixtureStage = 'preflight'
 Test-Preflight
 Test-PathDependencies
+$script:fixtureStage = 'git'
 Test-GitSelection
 $synthetic = New-GitArchive
 $gitSetups = @{ control = New-Fixture control }
@@ -1998,17 +2038,22 @@ foreach ($case in 'control:none','init:none','post:none','publish:none',
     Test-PortableOwnership $case $false
 }
 Test-GitRace $gitSetups.control git-before
+$script:fixtureStage = 'ownership'
 $handoffCases = 'handoff', 'handoff\portable\docs'
 $transactionCases = @('generations', 'lost_latest', 'decision_reentry', 'rollback_positions', 'work_residue') + $handoffCases
 $receiptCases = 'init-bound', 'commit-sync-once', 'commit-sync-twice', 'plan-reread', 'git-only', 'ref-existing-git',
                 'report-no-id', 'report-wrong-id', 'report-created', 'report-flags', 'report-code',
                 'report-remove-desktop', 'report-remove-menu', 'desktop-occupied', 'menu-junction'
 foreach ($case in @('existing', 'machine', 'empty', 'process', 'race', 'write', 'verify', 'notify', 'late-remote') + $transactionCases) {
+    $script:fixtureStage = if ($case -in $handoffCases) { 'handoff' } else { 'ownership' }
     Invoke-OwnershipCase $offline $Target $root $case
 }
+$script:fixtureStage = 'removal'
 Invoke-OwnershipCase $offline $Target $root frozen_removal
 foreach ($item in 'identity.json', 'entries.json', 'work', 'owner.0', 'owner.1') { Test-RemovalTail $item }
+$script:fixtureStage = 'compile'
 $shortcuts = New-Fixture shortcuts
+$script:fixtureStage = 'ownership'
 foreach ($case in $receiptCases) {
     $installer = if ($case -in 'desktop-occupied', 'menu-junction') { $shortcuts } else { $offline }
     Invoke-OwnershipCase $installer $Target $root $case
@@ -2017,6 +2062,7 @@ Invoke-OwnershipCase $shortcuts $Target $root shortcuts
 if ($RealArchive) { throw 'Release verification requires reviewed PortableGit evidence' }
 # Pending registration must remain blocked. Only the parent disposes this profile.
 Invoke-OwnershipCase $offline $Target $root uncertain
+$script:fixtureStage = 'final'
 Assert-UserPath $userPath (Read-UserPath Environment) @()
 if ($machinePath -cne [Environment]::GetEnvironmentVariable('Path', 'Machine')) { throw 'Changed machine PATH' }
 Complete-Suite
