@@ -538,12 +538,16 @@ fn finish(hub: &Arc<Hub>, conn: &Arc<Conn>) {
 }
 
 fn dispatch_preview(hub: &Arc<Hub>, conn: &Arc<Conn>, frame: ClientFrame) {
-    let permits = conn.preview_slots.clone().try_acquire_owned().and_then(|c| {
-        hub.preview_slots
-            .clone()
-            .try_acquire_owned()
-            .map(|h| (c, h))
-    });
+    let permits = conn
+        .preview_slots
+        .clone()
+        .try_acquire_owned()
+        .and_then(|c| {
+            hub.preview_slots
+                .clone()
+                .try_acquire_owned()
+                .map(|h| (c, h))
+        });
     let Ok(permits) = permits else {
         let busy = crate::markdown_preview::PreviewError::Busy;
         send_rpc_result(conn, frame.id, Err(busy.into()), None);
@@ -614,6 +618,36 @@ mod tests {
     type ClientWs = tokio_tungstenite::WebSocketStream<
         tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
     >;
+
+    #[tokio::test]
+    async fn slow_preview_does_not_block_ping() {
+        let name = format!("ref-preview-{}", crate::util::random_hex(6));
+        let hub = Hub::new(crate::HubOptions::new(std::env::temp_dir().join(name)));
+        let conn = hub.add_conn();
+        conn.lock().hello = true;
+        conn.lock().frontend = true;
+        let slots = hub.preview_slots.available_permits();
+        // The current-thread executor cannot poll these tasks before we yield.
+        for id in 1..=3 {
+            let frame = ClientFrame {
+                id: Some(id),
+                req: Request::GetImage {
+                    session_id: "live".into(),
+                    image_id: format!("msg:m0:{}", "a".repeat(64)),
+                },
+            };
+            dispatch_preview(&hub, &conn, frame);
+        }
+        let pong = crate::api::handle(&hub, &conn, Request::Ping).await.unwrap();
+        assert_eq!(pong, json!({}));
+        assert_eq!(conn.preview_slots.available_permits(), 0);
+        let frames = conn.out.drain();
+        assert!(matches!(&frames[..], [ServerFrame::Response { id: 3, code: Some(code), .. }] if code == "preview_busy"));
+        conn.kill.cancel();
+        tokio::task::yield_now().await;
+        assert_eq!(hub.preview_slots.available_permits(), slots);
+        assert!(conn.out.drain().is_empty());
+    }
 
     #[tokio::test]
     async fn hello_result_carries_the_offer_for_frontends_only() {

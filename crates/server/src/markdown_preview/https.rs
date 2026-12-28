@@ -1,3 +1,6 @@
+#[cfg(test)]
+mod tests;
+
 use super::{Config, MAX_BYTES, Preview, Result, authorize, blocking, limited_read};
 use super::{Limit, Permission, Redirect, Timeout, Unavailable};
 use ref_config::ProxyConfig;
@@ -25,6 +28,9 @@ pub(super) fn parse(raw: &str) -> Result<Url> {
     if !url.username().is_empty() || url.password().is_some() || url.port() == Some(0) {
         return Err(Permission);
     }
+    if url.host_str().is_none_or(|host| host.ends_with('.')) {
+        return Err(Permission);
+    }
     url.set_fragment(None);
     Ok(url)
 }
@@ -32,14 +38,26 @@ pub(super) fn parse(raw: &str) -> Result<Url> {
 fn validate_host(host: &str) -> Result<()> {
     let name = host.trim_end_matches('.');
     let special = [
-        "localhost", "local", "localdomain", "internal", "home", "lan", "arpa", "onion", "test",
-        "invalid", "example", "alt",
+        "localhost",
+        "local",
+        "localdomain",
+        "internal",
+        "home",
+        "lan",
+        "arpa",
+        "onion",
+        "test",
+        "invalid",
+        "example",
+        "alt",
     ];
     if !name.contains('.') || special.contains(&name.rsplit('.').next().unwrap()) {
         return Err(Permission);
     }
     for label in name.split('.') {
-        let valid = label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+        let valid = label
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-');
         if !valid || label.is_empty() || label.starts_with('-') || label.ends_with('-') {
             return Err(Permission);
         }
@@ -87,7 +105,9 @@ fn direct(url: &Url, proxy: &ProxyConfig) -> Result<()> {
         ProxyConfig::System => {
             let uri = url.as_str().parse().map_err(|_| Permission)?;
             let matcher = hyper_util::client::proxy::matcher::Matcher::from_system();
-            if matcher.intercept(&uri).is_some() || crate::http::resolve_desktop_proxy(url, proxy).is_some() {
+            if matcher.intercept(&uri).is_some()
+                || crate::http::resolve_desktop_proxy(url, proxy).is_some()
+            {
                 return Err(Permission);
             }
             Ok(())
@@ -109,7 +129,11 @@ impl reqwest::dns::Resolve for Direct {
 }
 
 fn network_error(err: reqwest::Error) -> super::PreviewError {
-    if err.is_timeout() { Timeout } else { Unavailable }
+    if err.is_timeout() {
+        Timeout
+    } else {
+        Unavailable
+    }
 }
 
 impl Transport for Direct {
@@ -130,6 +154,7 @@ impl Transport for Direct {
             .https_only(true)
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
             .referer(false)
             .connect_timeout(CONNECT_TIMEOUT)
             .no_gzip()
@@ -141,7 +166,10 @@ impl Transport for Direct {
             .build()
             .map_err(network_error)?;
         let response = client.execute(request).await.map_err(network_error)?;
-        if !response.remote_addr().is_some_and(|addr| pinned.contains(&addr)) {
+        if !response
+            .remote_addr()
+            .is_some_and(|addr| pinned.contains(&addr))
+        {
             return Err(Permission);
         }
         Ok(response)
@@ -170,13 +198,22 @@ async fn addresses(url: &Url, transport: &impl Transport) -> Result<Vec<SocketAd
 fn redirected(base: &Url, response: &Response) -> Result<(Url, String)> {
     let locations = response.headers().get_all(LOCATION);
     let mut values = locations.iter();
-    let location = values.next().ok_or(Redirect)?.to_str().map_err(|_| Redirect)?;
+    let location = values
+        .next()
+        .ok_or(Redirect)?
+        .to_str()
+        .map_err(|_| Redirect)?;
     if values.next().is_some() || location.is_empty() || location.contains('\\') {
         return Err(Redirect);
     }
     let absolute = if location.starts_with("//") {
         format!("https:{location}")
-    } else if location.split(['/', '?', '#']).next().unwrap().contains(':') {
+    } else if location
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap()
+        .contains(':')
+    {
         location.to_owned()
     } else {
         base.join(location).map_err(|_| Redirect)?.to_string()
@@ -189,7 +226,10 @@ async fn read_response(mut response: Response) -> Result<Vec<u8>> {
     if response.status() != StatusCode::OK || response.headers().contains_key(CONTENT_RANGE) {
         return Err(Unavailable);
     }
-    if response.content_length().is_some_and(|n| n > MAX_BYTES as u64) {
+    if response
+        .content_length()
+        .is_some_and(|n| n > MAX_BYTES as u64)
+    {
         return Err(Limit);
     }
     let mut bytes = Vec::new();
@@ -206,7 +246,10 @@ async fn read_response(mut response: Response) -> Result<Vec<u8>> {
     if encodings.next().is_some() {
         return Err(Unavailable);
     }
-    let encoding = encoding.to_str().map_err(|_| Unavailable)?.to_ascii_lowercase();
+    let encoding = encoding
+        .to_str()
+        .map_err(|_| Unavailable)?
+        .to_ascii_lowercase();
     blocking(move || match encoding.as_str() {
         "identity" => Ok(bytes),
         "gzip" => limited_read(flate2::read::MultiGzDecoder::new(bytes.as_slice())),
@@ -217,13 +260,13 @@ async fn read_response(mut response: Response) -> Result<Vec<u8>> {
     .await
 }
 
-async fn follow(
+async fn follow<F: Future<Output = Result<()>>>(
     mut url: Url,
     mut raw: String,
     cfg: &Config,
     agent: &str,
     transport: &impl Transport,
-    recheck: impl AsyncFn() -> Result<()>,
+    recheck: impl Fn() -> F,
 ) -> Result<Vec<u8>> {
     let mut seen = HashSet::new();
     for hop in 0..=MAX_REDIRECTS {
@@ -235,6 +278,7 @@ async fn follow(
         authorize(cfg, agent, "webfetch", url.as_str())?;
         let (target, proxy) = (url.clone(), cfg.proxy.clone());
         blocking(move || direct(&target, &proxy)).await?;
+        recheck().await?;
         let pinned = addresses(&url, transport).await?;
         recheck().await?;
         let request = Request::new(reqwest::Method::GET, url.clone());
@@ -244,7 +288,9 @@ async fn follow(
             | StatusCode::FOUND
             | StatusCode::SEE_OTHER
             | StatusCode::TEMPORARY_REDIRECT
-            | StatusCode::PERMANENT_REDIRECT if hop < MAX_REDIRECTS => {
+            | StatusCode::PERMANENT_REDIRECT
+                if hop < MAX_REDIRECTS =>
+            {
                 (url, raw) = redirected(&url, &response)?;
             }
             status if status.is_redirection() => return Err(Redirect),
@@ -256,9 +302,11 @@ async fn follow(
 
 pub(super) async fn fetch_https(url: Url, raw: String, preview: &Arc<Preview>) -> Result<Vec<u8>> {
     let b = &preview.binding;
-    let work = follow(url, raw, &b.cfg, &b.agent, &Direct, async || {
+    let work = follow(url, raw, &b.cfg, &b.agent, &Direct, || {
         let p = preview.clone();
-        blocking(move || p.recheck()).await
+        blocking(move || p.recheck())
     });
-    tokio::time::timeout(TOTAL_TIMEOUT, work).await.map_err(|_| Timeout)?
+    tokio::time::timeout(TOTAL_TIMEOUT, work)
+        .await
+        .map_err(|_| Timeout)?
 }

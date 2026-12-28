@@ -3,6 +3,8 @@
 mod decode;
 mod https;
 mod local;
+#[cfg(test)]
+mod tests;
 
 use crate::api::ApiError;
 use crate::hub::{Conn, Hub};
@@ -207,13 +209,26 @@ pub(crate) async fn get(
     })
     .await?;
     let bytes = match classify(&src)? {
+        Source::Https(_) if hub.opts.is_mock || hub.opts.sandbox_cwd.is_some() => {
+            return Err(Permission);
+        }
         Source::Https(url) => https::fetch_https(url, src, &preview).await?,
         Source::File(path) => {
             let p = preview.clone();
             blocking(move || {
                 p.recheck()?;
                 let b = &p.binding;
-                local::read_local(Path::new(&b.cwd), &path, &src, &b.cfg, &b.agent)
+                let opts = &b.hub.opts;
+                if opts.is_mock && opts.sandbox_cwd.is_none() {
+                    return Err(Permission);
+                }
+                local::read_local(
+                    Path::new(&b.cwd),
+                    &path,
+                    &b.cfg,
+                    &b.agent,
+                    opts.sandbox_cwd.as_deref(),
+                )
             })
             .await?
         }
@@ -259,7 +274,10 @@ fn classify(src: &str) -> Result<Source> {
     if src.is_empty() || src.chars().any(char::is_control) || src.trim() != src {
         return Err(Permission);
     }
-    if src.get(..8).is_some_and(|s| s.eq_ignore_ascii_case("https://")) {
+    if src
+        .get(..8)
+        .is_some_and(|s| s.eq_ignore_ascii_case("https://"))
+    {
         return https::parse(src).map(Source::Https);
     }
     local::path(src).map(Source::File)

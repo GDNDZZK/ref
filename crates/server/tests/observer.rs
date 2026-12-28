@@ -82,6 +82,24 @@ fn hello_req(cwd: &std::path::Path, token: Option<&str>, notify: Vec<NotifyKind>
 }
 
 #[tokio::test]
+async fn observer_cannot_trigger_preview() {
+    let (running, url, dir) = start_server(-1).await;
+    let (mut ws, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+    send(&mut ws, 1, hello_req(&dir, Some(OBSERVER_TOKEN), vec![])).await;
+    assert!(response_coded(&mut ws, 1, &mut vec![]).await.0);
+    let req = Request::GetImage {
+        session_id: "not-live".into(),
+        image_id: format!("message:m0:{}", "a".repeat(64)),
+    };
+    send(&mut ws, 2, req).await;
+    let (ok, _, _, code) = response_coded(&mut ws, 2, &mut vec![]).await;
+    assert!(!ok);
+    assert_eq!(code.as_deref(), Some(ERR_READ_ONLY));
+    running.hub.shutdown.cancel();
+    running.task.await.unwrap();
+}
+
+#[tokio::test]
 async fn auth_classifies_full_observer_invalid_and_prevents_escalation() {
     let (_r, url, work) = start_server(-1).await;
 

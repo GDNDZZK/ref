@@ -88,7 +88,9 @@ fn gif(bytes: &[u8], output: &mut Output) -> Result<()> {
     let cost = raster(w.into(), h.into())? + FRAME_OVERHEAD;
     let palette = decoder.global_palette().unwrap_or_default();
     let mut encoder = gif::Encoder::new(output, w, h, palette).map_err(|_| InvalidImage)?;
-    encoder.set_repeat(decoder.repeat()).map_err(|_| InvalidImage)?;
+    encoder
+        .set_repeat(decoder.repeat())
+        .map_err(|_| InvalidImage)?;
     let mut work = 0;
     while let Some(frame) = decoder.read_next_frame().map_err(|_| InvalidImage)? {
         work += cost;
@@ -142,7 +144,10 @@ fn clean_animation(bytes: &[u8], webp: bool, frames: usize, output: &mut Output)
             matches!(tag, b"VP8X" | b"ANIM" | b"ANMF")
         } else {
             count += usize::from(tag == b"fcTL");
-            matches!(tag, b"IHDR" | b"PLTE" | b"tRNS" | b"IDAT" | b"IEND" | b"acTL" | b"fcTL" | b"fdAT")
+            matches!(
+                tag,
+                b"IHDR" | b"PLTE" | b"tRNS" | b"IDAT" | b"IEND" | b"acTL" | b"fcTL" | b"fdAT"
+            )
         };
         if keep {
             output.bytes.extend_from_slice(chunk);

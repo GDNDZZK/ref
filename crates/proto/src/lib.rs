@@ -559,7 +559,11 @@ pub fn parse_markdown_image_id(id: &str) -> Option<(&str, usize, &str)> {
     if message.is_empty() || index.starts_with('+') || (index.len() > 1 && index.starts_with('0')) {
         return None;
     }
-    if digest.len() != 64 || !digest.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+    if digest.len() != 64
+        || !digest
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
         return None;
     }
     Some((message, index.parse().ok()?, digest))

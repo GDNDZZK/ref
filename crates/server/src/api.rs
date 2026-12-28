@@ -1276,7 +1276,12 @@ async fn messages(
 }
 
 /// Stored images and on-demand previews have separate authorization and lookup rules.
-async fn get_image(hub: &Arc<Hub>, conn: &Arc<Conn>, session_id: String, image_id: String) -> Reply {
+async fn get_image(
+    hub: &Arc<Hub>,
+    conn: &Arc<Conn>,
+    session_id: String,
+    image_id: String,
+) -> Reply {
     if let Some((mid, part, digest)) = ref_proto::parse_markdown_image_id(&image_id) {
         if conn.lock().readonly {
             return Err(ApiError::coded(

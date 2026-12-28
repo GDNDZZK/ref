@@ -361,6 +361,12 @@ A pattern ending in ` *` also matches the bare command: `"git *"` matches `git` 
 
 **Order.** Rules are checked in the order they are written, across all files, and the last matching rule wins. Agent rules are checked after global rules, so an agent's rule beats a global one. When no rule matches, the call is allowed.
 
+**Markdown image previews.** When a successfully completed assistant reply becomes visible in the GUI or WebUI, even in history, `ref-server` can load its Markdown images automatically. Local files are on the **server**, relative to the current session directory unless absolute. `read` applies to the input path and the resolved target, **including files outside the working directory**. The default allow can therefore expose those images to ordinary frontends viewing the session. Read-only observers cannot request new previews.
+
+For public HTTPS images, `webfetch` is checked at every hop, including redirects to other domains. Each contacted site can see the server's outbound IP, the time of access and its URL, including query parameters. Ordinary links do not trigger previews.
+
+Only configured `allow` or the default allow permits a preview. `ask` and `deny` block it without prompting; a previous session-wide tool approval does not override them. For example, `"permission": { "read": "ask", "webfetch": "deny" }` blocks both kinds unless overridden by later or agent rules. These rules also affect the tools themselves.
+
 **Tool aliases.** opencode's tool names are mapped to ref's: `edit` covers `edit`, `write` and `delete`; `write`, `patch`, `multiedit` and `apply_patch` cover `write` and `edit`; `glob`, `list` and `ls` mean `find`; `shell` means `bash`; `fetch` and `web_fetch` mean `webfetch`.
 
 **The `question` tool.** Like in opencode, `question` is allowed for the built-in `build`, `plan`, and `ref` agents and denied for every other agent, custom agents included, so those do not get the tool. Any rule for `question` in the global `permission` (with or without a pattern) or a `"*"` rule overrides this per-agent default and applies to every agent, while a rule in an agent's own `permission` takes precedence over both. `"ask"` asks for permission first and then shows the question. For example, `"agent": {"general": {"permission": {"question": "allow"}}}` lets `general` ask. See [question](tools.md#question).

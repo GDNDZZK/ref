@@ -8,6 +8,74 @@ use std::sync::Arc;
 use std::time::Duration;
 
 #[tokio::test]
+async fn markdown_preview_is_bound_to_finished_text() {
+    use ref_server::api::handle;
+    use sha2::{Digest, Sha256};
+
+    let handler: Handler = Arc::new(|_, _| Reply::Text("![image](a.png) `[![](b)]` [link](c)".into()));
+    let (_mock, hub, work, s) = run_turn(handler, "markdown-preview").await;
+    image::DynamicImage::new_rgba8(2, 2).save(work.join("a.png")).unwrap();
+    prompt(&hub, &s, "show image");
+    wait_idle(&s).await;
+    let msgs = messages(&s);
+    let assistant = &msgs[1];
+    let part = assistant.parts.iter().position(|p| matches!(p, Part::Text { .. })).unwrap();
+    let conn = hello_conn(&hub);
+    conn.lock().frontend = true;
+    let request = |sid: &str, mid: &str, index: usize, src: &str| Request::GetImage {
+        session_id: sid.into(),
+        image_id: format!("{mid}:m{index}:{:x}", Sha256::digest(src.as_bytes())),
+    };
+    let preview = || request(&s.id, &assistant.id, part, "a.png");
+    let unbound = async |req| {
+        let err = handle(&hub, &conn, req).await.unwrap_err();
+        assert_eq!(err.code, Some("preview_unbound"));
+    };
+    unbound(preview()).await;
+    call(&hub, &conn, attach_request(&s, None)).await;
+    let image = call(&hub, &conn, preview()).await;
+    assert_eq!(image["image"]["mime"], "image/png");
+    assert!(image["image"].get("id").is_none());
+    assert_eq!(messages(&s).len(), msgs.len());
+    for bad in ["b", "c", "not-in-message"] {
+        unbound(request(&s.id, &assistant.id, part, bad)).await;
+    }
+    unbound(request(&s.id, &assistant.id, usize::MAX, "a.png")).await;
+    unbound(request(&s.id, &msgs[0].id, part, "a.png")).await;
+    let other = session(&hub, &work, "other", BUILD).await;
+    call(&hub, &conn, attach_request(&other, None)).await;
+    unbound(request(&other.id, &assistant.id, part, "a.png")).await;
+    s.lock().messages[1].time_end = None;
+    unbound(preview()).await;
+    s.lock().messages[1] = assistant.clone();
+    s.lock().messages[1].error = Some("aborted".into());
+    unbound(preview()).await;
+    {
+        let mut st = s.lock();
+        st.messages[1] = assistant.clone();
+        st.always.insert("read".into());
+        let ask = ref_config::PermissionRules::from_value(&json!({"read":"ask"})).0;
+        Arc::make_mut(&mut st.cfg).permission = ask;
+    }
+    let denied = handle(&hub, &conn, preview()).await.unwrap_err();
+    assert_eq!(denied.code, Some("preview_permission"));
+    assert!(s.lock().perms.is_empty());
+    Arc::make_mut(&mut s.lock().cfg).permission = Default::default();
+    ref_server::ops::persist(&hub, &s);
+    {
+        let mut st = s.lock();
+        st.messages.clear();
+        st.window_start_seq = msgs.len() as u64;
+    }
+    assert_eq!(call(&hub, &conn, preview()).await, image);
+    s.lock().window_start_seq = 0;
+    unbound(preview()).await;
+    s.lock().messages = msgs.clone();
+    call(&hub, &conn, undo_request(&s, None)).await;
+    unbound(preview()).await;
+}
+
+#[tokio::test]
 async fn basic_turn_and_persistence() {
     let (m, hub, _, s) =
         run_turn(Arc::new(|_, _| Reply::Text("Hello there".into())), "basic").await;

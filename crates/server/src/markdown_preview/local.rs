@@ -3,7 +3,9 @@ use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 
 pub(super) fn path(src: &str) -> Result<PathBuf> {
-    let uri = src.get(..8).is_some_and(|s| s.eq_ignore_ascii_case("file:///"));
+    let uri = src
+        .get(..8)
+        .is_some_and(|s| s.eq_ignore_ascii_case("file:///"));
     let raw = if uri {
         if src.contains(['?', '#', '\\']) {
             return Err(Permission);
@@ -45,7 +47,11 @@ pub(super) fn path(src: &str) -> Result<PathBuf> {
         if path.has_root() && !path.is_absolute() {
             return Err(Permission);
         }
-        let rest = if path.is_absolute() { &decoded[2..] } else { &decoded };
+        let rest = if path.is_absolute() {
+            &decoded[2..]
+        } else {
+            &decoded
+        };
         if rest.contains(':') || rest.split(['/', '\\']).any(device_name) {
             return Err(Permission);
         }
@@ -56,49 +62,45 @@ pub(super) fn path(src: &str) -> Result<PathBuf> {
 }
 
 fn device_name(part: &str) -> bool {
-    let name = part.split('.').next().unwrap().trim_end().to_ascii_uppercase();
-    matches!(name.as_str(), "CON" | "AUX" | "PRN" | "NUL" | "CONIN$" | "CONOUT$")
-        || name.strip_prefix("COM").or_else(|| name.strip_prefix("LPT")).is_some_and(|n| {
-            matches!(n, "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³")
+    let name = part
+        .split('.')
+        .next()
+        .unwrap()
+        .trim_end()
+        .to_ascii_uppercase();
+    matches!(
+        name.as_str(),
+        "CON" | "AUX" | "PRN" | "NUL" | "CONIN$" | "CONOUT$"
+    ) || name
+        .strip_prefix("COM")
+        .or_else(|| name.strip_prefix("LPT"))
+        .is_some_and(|n| {
+            matches!(
+                n,
+                "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+            )
         })
 }
 
-fn check(cfg: &Config, agent: &str, cwd: &Path, path: &Path) -> Result<()> {
-    let allow = |name: &Path| {
-        let s = name.to_str().ok_or(Permission)?;
-        authorize(cfg, agent, "read", s)?;
-        #[cfg(windows)]
-        {
-            authorize(cfg, agent, "read", &s.replace('\\', "/"))?;
-            authorize(cfg, agent, "read", &s.replace('/', "\\"))?;
-        }
-        Ok(())
-    };
-    allow(path)?;
-    if let Ok(relative) = path.strip_prefix(cwd) {
-        allow(relative)?;
-        allow(&Path::new(".").join(relative))?;
-    }
-    Ok(())
+fn check(cfg: &Config, agent: &str, path: &Path) -> Result<()> {
+    authorize(cfg, agent, "read", path.to_str().ok_or(Permission)?)
 }
 
 pub(super) fn read_local(
     cwd: &Path,
     path: &Path,
-    src: &str,
     cfg: &Config,
     agent: &str,
+    sandbox: Option<&Path>,
 ) -> Result<Vec<u8>> {
-    authorize(cfg, agent, "read", src)?;
-    check(cfg, agent, cwd, path)?;
+    check(cfg, agent, path)?;
     let input = cwd.join(path);
-    check(cfg, agent, cwd, &input)?;
     let target = resolve(&input)?;
-    check(cfg, agent, cwd, &target)?;
-    if let Ok(base) = resolve(cwd)
-        && base != cwd
+    check(cfg, agent, &target)?;
+    if let Some(root) = sandbox
+        && !target.starts_with(resolve(root)?)
     {
-        check(cfg, agent, &base, &target)?;
+        return Err(Permission);
     }
     let file = open_checked(&target)?;
     if resolve(&input)? != target {
@@ -219,7 +221,12 @@ fn open_checked(target: &Path) -> Result<File> {
     let mut name = vec![0u16; 32768];
     // SAFETY: the handle is live and name has the declared writable capacity.
     let len = unsafe {
-        GetFinalPathNameByHandleW(file.as_raw_handle(), name.as_mut_ptr(), name.len() as u32, 0)
+        GetFinalPathNameByHandleW(
+            file.as_raw_handle(),
+            name.as_mut_ptr(),
+            name.len() as u32,
+            0,
+        )
     } as usize;
     if len == 0 || len >= name.len() {
         return Err(Permission);

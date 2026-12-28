@@ -361,6 +361,12 @@ ref 在 `~/.config/opencode/`、`~/.config/ref/` 以及每个项目的 `.opencod
 
 **顺序。** 规则按书写顺序跨所有文件检查，最后一条匹配的规则生效。智能体规则在全局规则之后检查，因此智能体的规则优先于全局规则。没有规则匹配时允许调用。
 
+**Markdown 图片预览。** GUI 或 WebUI 显示正常结束的助手回答时，`ref-server` 可自动加载其中的 Markdown 图片，历史回答也一样。本地文件在**服务器**上，相对路径以当前会话工作目录为准。输入路径和解析出的实际目标都要通过 `read` 检查，**工作目录外的文件也适用相同规则**。默认允许意味着查看会话的普通前端也可能看到这些图片。只读观察者不能请求新预览。
+
+公网 HTTPS 图片每一跳都要通过 `webfetch` 检查，包括跳转到其他域名。每个被请求的站点都能看到服务器出口 IP、访问时间和发给它的 URL（含查询参数）。普通链接不会触发预览。
+
+只有配置为 `allow` 或默认允许时才会预览。`ask` 和 `deny` 均阻止加载，不弹确认框，也不沿用会话中对工具的“总是允许”。例如 `"permission": { "read": "ask", "webfetch": "deny" }` 可阻止两类预览，除非被后续规则或智能体规则覆盖。这些设置也会影响工具本身。
+
 **工具别名。** opencode 的工具名会映射到 ref 的对应工具：`edit` 涵盖 `edit`、`write` 和 `delete`；`write`、`patch`、`multiedit` 和 `apply_patch` 涵盖 `write` 和 `edit`；`glob`、`list` 和 `ls` 对应 `find`；`shell` 对应 `bash`；`fetch` 和 `web_fetch` 对应 `webfetch`。
 
 **`question` 工具。** `question` 默认仅对内置的 `build`、`plan` 和 `ref` 智能体允许，对其他所有智能体（包括自定义智能体）均拒绝，因此这些智能体不会获得该工具。全局 `permission` 里的任何 `question` 规则（无论是否带模式）或 `"*"` 规则都会关闭这一按智能体区分的默认策略并对所有智能体生效；智能体自己 `permission` 里的规则优先于两者。`"ask"` 表示先请求权限，再显示问题。例如 `"agent": {"general": {"permission": {"question": "allow"}}}` 让 `general` 可以提问。参见 [question](tools.zh-CN.md#question)。

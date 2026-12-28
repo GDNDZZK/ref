@@ -117,15 +117,18 @@ impl OutQueue {
                     delta,
                 },
         } = &f
-            && let Some((ServerFrame::Event {
-                session_id: s2,
-                event:
-                    SessionEvent::Delta {
-                        message_id: m2,
-                        index: i2,
-                        delta: d2,
-                    },
-            }, _)) = q.back_mut()
+            && let Some((
+                ServerFrame::Event {
+                    session_id: s2,
+                    event:
+                        SessionEvent::Delta {
+                            message_id: m2,
+                            index: i2,
+                            delta: d2,
+                        },
+                },
+                _,
+            )) = q.back_mut()
             && s2 == session_id
             && m2 == message_id
             && i2 == index
