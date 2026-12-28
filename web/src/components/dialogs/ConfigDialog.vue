@@ -752,12 +752,69 @@ function onUpdateRawText(nextRaw: string): void {
   recordEdit(raw.slice(0, offset(first)) + middle + raw.slice(offset(normalized.length - tail)))
 }
 
+// A control may already have emitted a document in the stack that starts a flush.
+// Draft registration alone must not defer the first callback.
+let docAwaitingRender = false
+watch(
+  doc,
+  () => {
+    docAwaitingRender = true
+  },
+  { flush: 'sync' },
+)
+watch(
+  doc,
+  () => {
+    docAwaitingRender = false
+  },
+  { flush: 'post' },
+)
+
 // Each flush can emit a replacement document. Let Vue distribute that document
 // before the next scope commits, or two children could write over each other.
 async function flushForm(): Promise<boolean> {
   if (disposed || busy.value) return false
   busy.value = true
   try {
+    if (docAwaitingRender && incomplete.value && formReady.value) {
+      const owner = {
+        dialog: dialogs.current,
+        request: requestSerial,
+        editor: editorKey.value,
+        reset: subEditors.resetVersion.value,
+        section: activeSection.value,
+        mode: editorMode.value,
+        action: pendingDirtyAction.value,
+        files: filesInfo.value,
+        file: selectedFile.value,
+        revision: edits.value?.revision,
+        paths: knownPaths,
+        hello: connection.hello,
+        cwd: workspace.effectiveCwd,
+      }
+      await nextTick()
+      if (
+        disposed ||
+        !busy.value ||
+        docAwaitingRender ||
+        dialogs.current?.kind !== 'config' ||
+        dialogs.current !== owner.dialog ||
+        requestSerial !== owner.request ||
+        editorKey.value !== owner.editor ||
+        subEditors.resetVersion.value !== owner.reset ||
+        activeSection.value !== owner.section ||
+        editorMode.value !== owner.mode ||
+        pendingDirtyAction.value !== owner.action ||
+        filesInfo.value !== owner.files ||
+        selectedFile.value !== owner.file ||
+        edits.value?.revision !== owner.revision ||
+        knownPaths !== owner.paths ||
+        connection.hello !== owner.hello ||
+        workspace.effectiveCwd !== owner.cwd
+      ) {
+        return false
+      }
+    }
     for (let i = 0; i < 64 && incomplete.value && formReady.value; i++) {
       subEditors.flushPendingDrafts()
       await nextTick()
