@@ -1468,6 +1468,47 @@ fn add<T: Serialize>(tree: &mut Tree, dir: &str, samples: Samples<T>) {
     }
 }
 
+/// Shared Markdown destinations before URL normalization or policy checks.
+fn markdown_images() -> Value {
+    json!([
+        {
+            "name": "digest",
+            "markdown": "![x](abc)",
+            "sources": ["abc"]
+        },
+        {
+            "name": "cn",
+            "markdown": "![图](./图片/学校.jpg) ![](/home/zzk/图片/学校.jpg) ![](file:///home/zzk/图片/学校.jpg)",
+            "sources": ["./图片/学校.jpg", "/home/zzk/图片/学校.jpg", "file:///home/zzk/图片/学校.jpg"]
+        },
+        {
+            "name": "escape",
+            "markdown": "![x](<./图 片/a%20b.png> \"标题\") ![](./a\\(1\\).webp)",
+            "sources": ["./图 片/a%20b.png", "./a(1).webp"]
+        },
+        {
+            "name": "wrapped",
+            "markdown": "[![图](https://img.example/a?x=1&amp;y=2)](https://page.example/)",
+            "sources": ["https://img.example/a?x=1&y=2"]
+        },
+        {
+            "name": "refs",
+            "markdown": "![说明][r] ![r][] ![r]\n\n[r]: ./图.gif",
+            "sources": ["./图.gif", "./图.gif", "./图.gif"]
+        },
+        {
+            "name": "table",
+            "markdown": "|图|\n|---|\n|![图](pic.png)|",
+            "sources": ["pic.png"]
+        },
+        {
+            "name": "none",
+            "markdown": "[图片预览](https://img.example/a) `![x](code.jpg)` <img src=x> ![未定义][no]",
+            "sources": []
+        }
+    ])
+}
+
 fn expected() -> Tree {
     let mut tree = Tree::new();
     add(&mut tree, REQUEST_DIR, requests());
@@ -1476,6 +1517,8 @@ fn expected() -> Tree {
     add(&mut tree, PART_DIR, parts());
     add(&mut tree, TOOL_STATE_DIR, tool_states());
     add(&mut tree, DELTA_DIR, deltas());
+    let images = serde_json::to_string_pretty(&markdown_images()).expect("serialize destinations");
+    tree.insert("markdown-images.json".into(), format!("{images}\n"));
     tree
 }
 
