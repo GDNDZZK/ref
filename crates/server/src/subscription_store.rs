@@ -48,6 +48,8 @@ fn require(ok: bool) -> Result<()> {
 }
 
 pub(crate) fn sha256(bytes: &[u8]) -> String {
+    #[cfg(all(test, target_os = "linux"))]
+    let _timing = (bytes.len() >= 16 * 1024).then(|| migration_probe::span(Mp::Digest, bytes.len()));
     format!("{:x}", Sha256::digest(bytes))
 }
 
@@ -423,7 +425,11 @@ fn acquire_until(path: &Path, create: bool, exclusive: bool, until: Instant) -> 
     let file = if create {
         match create_private(path) {
             Ok(file) => {
+                #[cfg(all(test, target_os = "linux"))]
+                let timing = migration_probe::span(Mp::FileSync, 0);
                 file.sync_all().map_err(|_| unavailable())?;
+                #[cfg(all(test, target_os = "linux"))]
+                drop(timing);
                 sync_parent(path)?;
                 file
             }
@@ -436,16 +442,24 @@ fn acquire_until(path: &Path, create: bool, exclusive: bool, until: Instant) -> 
         open(path, exclusive)?.ok_or_else(unavailable)?
     };
     let id = file_id(&file, true)?;
+    #[cfg(all(test, target_os = "linux"))]
+    let attempt = migration_probe::lock_span(path, exclusive);
     loop {
         let result = if exclusive { file.try_lock() } else { file.try_lock_shared() };
         match result {
             Ok(()) => break,
             Err(TryLockError::WouldBlock) if Instant::now() < until => {
+                #[cfg(all(test, target_os = "linux"))]
+                let _timing = migration_probe::span(Mp::Wait, 0);
                 std::thread::sleep(Duration::from_millis(10));
             }
             Err(_) => return Err(unavailable()),
         }
     }
+    #[cfg(all(test, target_os = "linux"))]
+    migration_probe::mark(Mp::Acquired, 0);
+    #[cfg(all(test, target_os = "linux"))]
+    drop(attempt);
     require(file_id(&open(path, false)?.ok_or_else(unavailable)?, true)? == id)?;
     #[cfg(test)]
     if path.file_name() == Some(std::ffi::OsStr::new(PARENT_LOCK)) {
@@ -785,6 +799,8 @@ impl StoreGuard {
     }
 
     fn relock(&self, writer: Option<&Path>) -> Result<()> {
+        #[cfg(all(test, target_os = "linux"))]
+        let _timing = migration_probe::span(Mp::Relock, 0);
         let writer = writer.map(|path| {
             directory_id(path.parent().ok_or_else(unavailable)?)
         }).transpose()?;
@@ -1243,6 +1259,8 @@ fn read(path: &Path, max: usize, private: bool) -> Result<Option<Image>> {
     let len = file.metadata().map_err(|_| unavailable())?.len();
     require(len <= max as u64)?;
     let mut bytes = Vec::new();
+    #[cfg(all(test, target_os = "linux"))]
+    let _timing = migration_probe::span(Mp::Read, len as usize);
     file.take((max as u64).saturating_add(1)).read_to_end(&mut bytes).map_err(|_| unavailable())?;
     require(bytes.len() as u64 == len)?;
     Ok(Some(Image { id, bytes }))
@@ -1283,6 +1301,8 @@ fn table(image: &Option<Image>) -> Result<Table> {
         }
     }
     let Some(img) = image else { return Ok(Table::new()) };
+    #[cfg(all(test, target_os = "linux"))]
+    let _timing = migration_probe::span(Mp::TableParse, img.bytes.len());
     let mut reader = serde_json::Deserializer::from_slice(&img.bytes);
     let rows = reader.deserialize_map(Rows).map_err(|_| unavailable())?;
     reader.end().map_err(|_| unavailable())?;
@@ -1346,15 +1366,27 @@ fn validate_record(record: &Record, state: &SubscriptionState, spec: &Subscripti
     }
     if let Some(c) = &record.candidate {
         require(c.raw.len() <= 2 * MIB && c.sha256 == sha256(c.raw.as_bytes()))?;
+        #[cfg(all(test, target_os = "linux"))]
+        let timing = migration_probe::span(Mp::ParseBase, c.raw.len());
         patch::parse(&c.raw).map_err(|_| unavailable())?;
+        #[cfg(all(test, target_os = "linux"))]
+        drop(timing);
         for id in &record.blocked {
             require(ids.remove(id.as_str()))?;
         }
     } else {
         require(record.blocked.is_empty() && !record.trust_required)?;
     }
+    #[cfg(all(test, target_os = "linux"))]
+    let timing = migration_probe::span(Mp::ParseBase, record.base.len());
     let base = patch::parse(&record.base).map_err(|_| unavailable())?;
+    #[cfg(all(test, target_os = "linux"))]
+    drop(timing);
+    #[cfg(all(test, target_os = "linux"))]
+    let timing = migration_probe::span(Mp::Apply, record.base.len());
     let result = patch::apply(&base, &record.patch).map_err(|_| unavailable())?;
+    #[cfg(all(test, target_os = "linux"))]
+    drop(timing);
     require(result.raw.len() <= 4 * MIB && sha256(result.raw.as_bytes()) == record.effective_sha256)
 }
 
@@ -1493,7 +1525,11 @@ pub(crate) fn migrate(snap: &Snapshot) -> Result<Record> {
     let bytes = snap.effective.as_deref().ok_or_else(unavailable)?;
     require(bytes.len() <= 2 * MIB && state.content_sha256.as_ref() == Some(&sha256(bytes)))?;
     let raw = std::str::from_utf8(bytes).map_err(|_| unavailable())?;
+    #[cfg(all(test, target_os = "linux"))]
+    let timing = migration_probe::span(Mp::ParseBase, raw.len());
     patch::parse(raw).map_err(|_| unavailable())?;
+    #[cfg(all(test, target_os = "linux"))]
+    drop(timing);
     Ok(Record::new(&spec.url, raw.to_owned()))
 }
 
@@ -1641,10 +1677,14 @@ fn check_acl(file: &File) -> Result<()> {
 fn sync_parent(path: &Path) -> Result<()> {
     #[cfg(test)]
     before_sync(path)?;
+    #[cfg(all(test, target_os = "linux"))]
+    let timing = migration_probe::span(Mp::DirSync, 0);
     #[cfg(unix)]
     File::open(path.parent().ok_or_else(unavailable)?)
         .and_then(|d| d.sync_all())
         .map_err(|_| unavailable())?;
+    #[cfg(all(test, target_os = "linux"))]
+    drop(timing);
     // Windows renames use MOVEFILE_WRITE_THROUGH. This is NOT a durability
     // guarantee for remove_file; v1 cannot prove power-loss safe deletion.
     #[cfg(windows)]
@@ -1721,9 +1761,17 @@ impl Stage {
         let stage = Self { path, id: file_id(&file, true)? };
         check_acl(&file)?;
         boundary();
+        #[cfg(all(test, target_os = "linux"))]
+        let timing = migration_probe::span(Mp::Write, bytes.len());
         file.write_all(bytes).map_err(|_| unavailable())?;
+        #[cfg(all(test, target_os = "linux"))]
+        drop(timing);
         boundary();
+        #[cfg(all(test, target_os = "linux"))]
+        let timing = migration_probe::span(Mp::FileSync, bytes.len());
         file.sync_all().map_err(|_| unavailable())?;
+        #[cfg(all(test, target_os = "linux"))]
+        drop(timing);
         boundary();
         drop(file);
         require(check_writable(&stage.path)? == Some(stage.id))?;
@@ -1731,6 +1779,8 @@ impl Stage {
     }
 
     fn verify(&self, target: &Path, bytes: &[u8]) -> Result<()> {
+        #[cfg(all(test, target_os = "linux"))]
+        let _timing = migration_probe::span(Mp::StageCheck, bytes.len());
         let parent = target.parent().ok_or_else(unavailable)?;
         directory(parent, false)?;
         check_parent(parent)?;
@@ -1913,9 +1963,19 @@ impl Journal {
     fn publish(&self, dir: &Path, previous: &Stamp) -> Result<Stamp> {
         let path = dir.join(TXN);
         let mut bytes = vec![0; 32];
+        #[cfg(all(test, target_os = "linux"))]
+        let timing = migration_probe::span(Mp::LogEncode, 0);
         serde_json::to_writer(&mut bytes, self).map_err(|_| unavailable())?;
+        #[cfg(all(test, target_os = "linux"))]
+        drop(timing);
+        #[cfg(all(test, target_os = "linux"))]
+        migration_probe::mark(Mp::LogBytes, bytes.len());
         require(bytes.len() <= MAX_LOG)?;
+        #[cfg(all(test, target_os = "linux"))]
+        let timing = migration_probe::span(Mp::DigestBody, bytes.len() - 32);
         let digest = Sha256::digest(&bytes[32..]);
+        #[cfg(all(test, target_os = "linux"))]
+        drop(timing);
         bytes[..32].copy_from_slice(&digest);
         let stage = Stage::write(&path, &bytes)?;
         stage.verify(&path, &bytes)?;
@@ -1927,6 +1987,8 @@ impl Journal {
     }
 
     fn check_decision(dir: &Path, expected: &Stamp) -> Result<()> {
+        #[cfg(all(test, target_os = "linux"))]
+        let _timing = migration_probe::span(Mp::DecisionCheck, 0);
         directory(dir, false)?;
         check_parent(dir)?;
         let path = dir.join(TXN);
@@ -2089,9 +2151,19 @@ fn next_states(
         let mut state = state.ok_or_else(unavailable)?;
         state.schema = VERSION;
         let record = state.record.as_mut().ok_or_else(unavailable)?;
+        #[cfg(all(test, target_os = "linux"))]
+        let timing = migration_probe::span(Mp::SealRow, record.base.len());
         record.reseal(key, spec)?;
+        #[cfg(all(test, target_os = "linux"))]
+        drop(timing);
+        #[cfg(all(test, target_os = "linux"))]
+        let timing = migration_probe::span(Mp::EncodeRow, 0);
         let bytes = encode(&state)?;
+        #[cfg(all(test, target_os = "linux"))]
+        drop(timing);
         require(bytes.len() <= MAX_ITEM)?;
+        #[cfg(all(test, target_os = "linux"))]
+        migration_probe::mark(Mp::EncodeRow, bytes.len());
         rows.insert(key.clone(), serde_json::from_slice(&bytes).map_err(|_| unavailable())?);
     } else if expected.spec.is_some() {
         require(state.is_none())?;
@@ -2100,11 +2172,27 @@ fn next_states(
         require(state == expected.state)?;
         return Ok(original.as_ref().map(|i| i.bytes.clone()));
     }
+    #[cfg(all(test, target_os = "linux"))]
+    let timing = migration_probe::span(Mp::EncodeTable, 0);
     let mut bytes = encode(&rows)?;
     bytes.push(b'\n');
+    #[cfg(all(test, target_os = "linux"))]
+    drop(timing);
+    #[cfg(all(test, target_os = "linux"))]
+    migration_probe::mark(Mp::EncodeTable, rows.len());
+    #[cfg(all(test, target_os = "linux"))]
+    migration_probe::mark(Mp::Proposed, bytes.len());
+    #[cfg(all(test, target_os = "linux"))]
+    if rows.len() <= 4096 && bytes.len() > MAX_STATES {
+        migration_probe::mark(Mp::TableLimit, MAX_STATES);
+    }
     require(bytes.len() <= MAX_STATES && rows.len() <= 4096)?;
+    #[cfg(all(test, target_os = "linux"))]
+    migration_probe::scaled_limit(bytes.len());
     #[cfg(test)]
     require(bytes.len() <= STATE_BUDGET.with(|budget| budget.get()))?;
+    #[cfg(all(test, target_os = "linux"))]
+    migration_probe::mark(Mp::Admitted, bytes.len());
     Ok(Some(bytes))
 }
 
@@ -2170,6 +2258,8 @@ pub(crate) fn sensitive_warnings(dir: &Path) -> bool {
 }
 
 pub(crate) fn commit(guard: &StoreGuard, expected: &Snapshot, plan: CommitPlan) -> Result<()> {
+    #[cfg(all(test, target_os = "linux"))]
+    let _timing = migration_probe::span(Mp::Commit, 0);
     let dir = &guard.dir;
     let home = expected.home.as_deref();
     require(guard.exclusive)?;
@@ -2226,9 +2316,13 @@ pub(crate) fn commit(guard: &StoreGuard, expected: &Snapshot, plan: CommitPlan) 
     {
         return Err(stale());
     }
+    #[cfg(all(test, target_os = "linux"))]
+    let timing = migration_probe::span(Mp::StageSlots, 0);
     let (e, stage_e) = Slot::stage(&paths[0], effective, plan.effective)?;
     let (s, stage_s) = Slot::stage(&paths[1], states, next_states)?;
     let (m, stage_m) = Slot::stage(&paths[2], profiles, next_profiles)?;
+    #[cfg(all(test, target_os = "linux"))]
+    drop(timing);
     let stages = [stage_e, stage_s, stage_m];
     let mut log = Journal {
         version: VERSION,
@@ -2237,18 +2331,30 @@ pub(crate) fn commit(guard: &StoreGuard, expected: &Snapshot, plan: CommitPlan) 
         location: location(dir, &target)?,
         slots: [e, s, m],
     };
+    #[cfg(all(test, target_os = "linux"))]
+    let timing = migration_probe::span(Mp::Validate, 0);
     log.validate(dir, home, &target)?;
+    #[cfg(all(test, target_os = "linux"))]
+    drop(timing);
     if log.slots.iter().all(|s| s.old == s.new) {
         guard.reset();
         return Ok(());
     }
+    #[cfg(all(test, target_os = "linux"))]
+    let timing = migration_probe::span(Mp::VerifyOld, 0);
     log.verify(&paths, false)?;
+    #[cfg(all(test, target_os = "linux"))]
+    drop(timing);
     guard.verify()?;
     check_publisher(&target, publisher.as_deref())?;
     let dependencies = || guard.reads.borrow().verify_files(changing.then_some(&target.path));
     let mut published = None;
     let result = (|| -> Result<()> {
+        #[cfg(all(test, target_os = "linux"))]
+        let timing = migration_probe::span(Mp::Prepared, 0);
         let prepared = log.publish(dir, &None)?;
+        #[cfg(all(test, target_os = "linux"))]
+        drop(timing);
         published = Some(prepared.clone());
         #[cfg(test)]
         pause_at("prepared", dir);
@@ -2258,23 +2364,43 @@ pub(crate) fn commit(guard: &StoreGuard, expected: &Snapshot, plan: CommitPlan) 
             if i == 2 {
                 dependencies()?;
             }
+            #[cfg(all(test, target_os = "linux"))]
+            let timing = migration_probe::span(Mp::Install, 0);
             log.slots[i].install(&paths[i], i, true, stages[i].as_ref())?;
+            #[cfg(all(test, target_os = "linux"))]
+            drop(timing);
         }
+        #[cfg(all(test, target_os = "linux"))]
+        let timing = migration_probe::span(Mp::VerifyNew, 0);
         log.verify(&paths, true)?;
+        #[cfg(all(test, target_os = "linux"))]
+        drop(timing);
         guard.check_lock()?;
         check_publisher(&target, publisher.as_deref())?;
         dependencies()?;
         log.committed = true;
+        #[cfg(all(test, target_os = "linux"))]
+        let timing = migration_probe::span(Mp::Committed, 0);
         let committed = log.publish(dir, &prepared)?;
+        #[cfg(all(test, target_os = "linux"))]
+        drop(timing);
         #[cfg(test)]
         pause_at("committed", dir);
+        #[cfg(all(test, target_os = "linux"))]
+        let timing = migration_probe::span(Mp::VerifyNew, 0);
         log.verify(&paths, true)?;
+        #[cfg(all(test, target_os = "linux"))]
+        drop(timing);
         guard.check_lock()?;
         check_publisher(&target, publisher.as_deref())?;
         dependencies()?;
+        #[cfg(all(test, target_os = "linux"))]
+        let _timing = migration_probe::span(Mp::Clean, 0);
         Journal::clean(dir, &committed)
     })();
     if result.is_err() {
+        #[cfg(all(test, target_os = "linux"))]
+        let _timing = migration_probe::span(Mp::Repair, 0);
         // A failure after rename but before directory sync is ambiguous.
         // Only report ordinary failure after a proven rollback.
         guard.check_lock().map_err(|_| unknown())?;
@@ -2290,6 +2416,10 @@ pub(crate) fn commit(guard: &StoreGuard, expected: &Snapshot, plan: CommitPlan) 
         }
     }
     guard.reset();
+    #[cfg(all(test, target_os = "linux"))]
+    if result.is_ok() {
+        migration_probe::mark(Mp::CommittedRow, 0);
+    }
     result
 }
 
@@ -2301,6 +2431,8 @@ pub(crate) fn recover(guard: &StoreGuard, home: Option<&Path>) -> Result<()> {
     let dir = &guard.dir;
     guard.reset();
     if let Some((txn, saved)) = Journal::load(dir).map_err(|_| unknown())? {
+        #[cfg(all(test, target_os = "linux"))]
+        let _timing = migration_probe::span(Mp::Replay, 0);
         check_parent(dir).map_err(|_| unknown())?;
         txn.replay(guard, home, saved).map_err(|_| unknown())?;
     }
@@ -2308,6 +2440,8 @@ pub(crate) fn recover(guard: &StoreGuard, home: Option<&Path>) -> Result<()> {
     guard.finish_read()?;
     // Migration is best effort for untrusted inputs, never for an uncertain
     // commit. A damaged table must not prevent reading an unrelated local E.
+    #[cfg(all(test, target_os = "linux"))]
+    let timing = migration_probe::span(Mp::Scan, 0);
     let Ok(Some(profiles)) = read(&dir.join(PROFILES_FILE), MAX_MANIFEST, false) else {
         return Ok(());
     };
@@ -2319,19 +2453,31 @@ pub(crate) fn recover(guard: &StoreGuard, home: Option<&Path>) -> Result<()> {
         return Ok(());
     };
     let Ok(rows) = table(&image) else { return Ok(()) };
+    #[cfg(all(test, target_os = "linux"))]
+    drop(timing);
     for spec in m.subscriptions {
         let Ok(target) = resolve_profile(dir, home, &spec.file) else { continue };
         let Some(row) = rows.get(&target.state_key) else { continue };
         if !legacy(row) {
             continue;
         }
+        #[cfg(all(test, target_os = "linux"))]
+        let _row = migration_probe::row(&spec.file);
         guard.check_read()?;
         guard.reset();
+        #[cfg(all(test, target_os = "linux"))]
+        let timing = migration_probe::span(Mp::Snapshot, 0);
         let Ok(snap) = snapshot(guard, home, &spec.file) else {
             guard.finish_read()?;
             continue;
         };
+        #[cfg(all(test, target_os = "linux"))]
+        drop(timing);
+        #[cfg(all(test, target_os = "linux"))]
+        let timing = migration_probe::span(Mp::Migrate, 0);
         let Ok(record) = migrate(&snap) else { continue };
+        #[cfg(all(test, target_os = "linux"))]
+        drop(timing);
         let Some(mut state) = snap.state.clone() else { continue };
         state.schema = VERSION;
         state.record = Some(record);
@@ -2344,7 +2490,11 @@ pub(crate) fn recover(guard: &StoreGuard, home: Option<&Path>) -> Result<()> {
             state: Some(state),
         };
         if let Err(err) = commit(guard, &snap, plan) {
+            #[cfg(all(test, target_os = "linux"))]
+            migration_probe::mark(Mp::RejectedRow, 0);
             if err.code == Some(ERR_CONFIG_COMMIT_UNKNOWN) {
+                #[cfg(all(test, target_os = "linux"))]
+                migration_probe::mark(Mp::Unknown, 0);
                 return Err(err);
             }
             // Preflight rejection or a proven rollback is local to this
@@ -2355,6 +2505,175 @@ pub(crate) fn recover(guard: &StoreGuard, home: Option<&Path>) -> Result<()> {
     guard.check_read()?;
     guard.reset();
     guard.finish_read()
+}
+
+#[cfg(all(test, target_os = "linux"))]
+use migration_probe::Point as Mp;
+
+#[cfg(all(test, target_os = "linux"))]
+mod migration_probe {
+    use std::cell::RefCell;
+    use std::fs::{File, OpenOptions};
+    use std::io::Write;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    use std::path::{Path, PathBuf};
+    use std::time::Instant;
+
+    // Wire IDs, in order within each group. Only lengths and numeric labels cross this boundary.
+    #[derive(Clone, Copy)]
+    #[repr(u8)]
+    pub(super) enum Point {
+        Start = 1, Fixture, LockRead, Recover, Inspect, ReadBack, Release, Unlink, Done,
+        RootShared = 10, RootExclusive, ParentShared, ParentExclusive, Wait, Acquired, Relock,
+        Scan = 17, Row, Snapshot, Migrate, Commit, CommittedRow, RejectedRow, Unknown,
+        TableParse = 25, SealRow, EncodeRow, EncodeTable, Proposed, TableLimit, ScaledLimit, Admitted,
+        StageSlots = 33, Validate, VerifyOld, Prepared, Install, VerifyNew, Committed, Clean,
+        Repair = 41, LogEncode, LogBytes, DigestBody, Replay, DecisionCheck, StageCheck,
+        Digest = 48, Read, Write, FileSync, DirSync, ParseBase, Apply,
+    }
+
+    enum Edge { Begin = 1, End, Mark }
+
+    struct Trace {
+        out: File,
+        start: Instant,
+        cpu0: u64,
+        seq: u32,
+        pass: u8,
+        row: u8,
+        scale: usize,
+    }
+
+    thread_local! {
+        static ACTIVE: RefCell<Option<Trace>> = const { RefCell::new(None) };
+    }
+
+    fn fail() -> ! {
+        panic!("migration timing failed")
+    }
+
+    fn cpu_ns() -> u64 {
+        let mut ts = std::mem::MaybeUninit::<libc::timespec>::uninit();
+        // SAFETY: ts is writable and only read on successful initialization by clock_gettime.
+        let ts = unsafe {
+            if libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, ts.as_mut_ptr()) != 0 {
+                fail();
+            }
+            ts.assume_init()
+        };
+        if !(0..1_000_000_000).contains(&ts.tv_nsec) {
+            fail();
+        }
+        u64::try_from(ts.tv_sec).ok()
+            .and_then(|s| s.checked_mul(1_000_000_000))
+            .and_then(|s| s.checked_add(ts.tv_nsec as u64))
+            .unwrap_or_else(|| fail())
+    }
+
+    fn active() -> bool {
+        ACTIVE.with(|cell| cell.borrow().is_some())
+    }
+
+    fn emit(edge: Edge, point: Point, bytes: u64) {
+        ACTIVE.with(|cell| {
+            let mut state = cell.borrow_mut();
+            let Some(t) = state.as_mut() else { return };
+            let wall = u64::try_from(t.start.elapsed().as_nanos()).unwrap_or_else(|_| fail());
+            let cpu = cpu_ns().checked_sub(t.cpu0).unwrap_or_else(|| fail());
+            t.seq += 1;
+            let frame = format!("{} {} {} {} {} {} {bytes} {wall} {cpu}\n",
+                t.seq, t.scale, t.pass, t.row, edge as u8, point as u8);
+            if t.seq > 26_000 || frame.len() > 160 || t.out.write_all(frame.as_bytes()).is_err() {
+                fail();
+            }
+        });
+    }
+
+    pub(super) fn start(scale: usize) {
+        if std::env::var_os("REF_TEST_MIGRATION_TIMING").as_deref() != Some(std::ffi::OsStr::new("1")) {
+            return;
+        }
+        let dir = PathBuf::from(std::env::var_os("TMPDIR").unwrap_or_else(|| fail()));
+        let meta = dir.symlink_metadata().unwrap_or_else(|_| fail());
+        if active() || !matches!(scale, 1 | 64) || !dir.is_absolute() || !meta.is_dir()
+            || meta.mode() & 0o7777 != 0o700 || dir.canonicalize().ok().as_ref() != Some(&dir)
+        {
+            fail();
+        }
+        let out = OpenOptions::new().write(true).create_new(true).mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW).open(dir.join("migration.frames")).unwrap_or_else(|_| fail());
+        ACTIVE.with(|cell| {
+            *cell.borrow_mut() = Some(Trace {
+                out, start: Instant::now(), cpu0: cpu_ns(), seq: 0, pass: 0, row: 0, scale,
+            });
+        });
+        mark(Point::Start, 0);
+    }
+
+    pub(super) fn finish() {
+        mark(Point::Done, 0);
+        ACTIVE.with(|cell| drop(cell.take()));
+    }
+
+    pub(super) fn context(pass: u8, row: u8) {
+        ACTIVE.with(|cell| {
+            if let Some(t) = cell.borrow_mut().as_mut() {
+                t.pass = pass;
+                t.row = row;
+            }
+        });
+    }
+
+    pub(super) fn mark(point: Point, bytes: usize) {
+        emit(Edge::Mark, point, bytes as u64);
+    }
+
+    pub(super) struct Span(Option<Point>);
+
+    pub(super) fn span(point: Point, bytes: usize) -> Span {
+        if !active() { return Span(None); }
+        emit(Edge::Begin, point, bytes as u64);
+        Span(Some(point))
+    }
+
+    impl Drop for Span {
+        fn drop(&mut self) {
+            if let Some(point) = self.0 && !std::thread::panicking() {
+                emit(Edge::End, point, 0);
+                if matches!(point, Point::Row) {
+                    ACTIVE.with(|cell| {
+                        if let Some(t) = cell.borrow_mut().as_mut() { t.row = 0; }
+                    });
+                }
+            }
+        }
+    }
+
+    pub(super) fn row(file: &str) -> Span {
+        if !active() { return Span(None); }
+        let index = (0u8..16).find(|i| file == format!("p{i}.json")).unwrap_or_else(|| fail());
+        ACTIVE.with(|cell| {
+            if let Some(t) = cell.borrow_mut().as_mut() { t.row = index + 1; }
+        });
+        span(Point::Row, 0)
+    }
+
+    pub(super) fn lock_span(path: &Path, exclusive: bool) -> Span {
+        if !active() { return Span(None); }
+        let parent = path.file_name() == Some(std::ffi::OsStr::new(super::PARENT_LOCK));
+        span(match (parent, exclusive) {
+            (false, false) => Point::RootShared,
+            (false, true) => Point::RootExclusive,
+            (true, false) => Point::ParentShared,
+            (true, true) => Point::ParentExclusive,
+        }, 0)
+    }
+
+    pub(super) fn scaled_limit(len: usize) {
+        if !active() { return; }
+        let limit = super::STATE_BUDGET.with(|budget| budget.get());
+        if len > limit { mark(Point::ScaledLimit, limit); }
+    }
 }
 
 #[cfg(test)]
@@ -2779,15 +3098,25 @@ mod tests {
     fn migration_is_per_row() {
         // Scale the 16 x 2 MiB / 32 MiB case by 64. The 16th legacy
         // entry fits, but upgrading its row would overflow the table.
+        #[cfg(all(test, target_os = "linux"))]
+        migration_probe::start(64);
         migration_budget(64);
+        #[cfg(all(test, target_os = "linux"))]
+        migration_probe::finish();
     }
 
     #[test]
     fn migration_at_table_limit() {
+        #[cfg(all(test, target_os = "linux"))]
+        migration_probe::start(1);
         migration_budget(1);
+        #[cfg(all(test, target_os = "linux"))]
+        migration_probe::finish();
     }
 
     fn migration_budget(scale: usize) {
+        #[cfg(all(test, target_os = "linux"))]
+        let timing = migration_probe::span(Mp::Fixture, 0);
         STATE_BUDGET.with(|limit| limit.set(MAX_STATES / scale));
         let root = Root::new();
         let mut manifest = ProfileManifest::default();
@@ -2804,32 +3133,85 @@ mod tests {
         create_private(&root.0.join(PROFILES_FILE)).unwrap().write_all(&encode(&manifest).unwrap()).unwrap();
         let state = root.0.join(SUBSCRIPTIONS_STATE_FILE);
         create_private(&state).unwrap().write_all(&encode(&rows).unwrap()).unwrap();
+        #[cfg(all(test, target_os = "linux"))]
+        drop(timing);
         let mut previous = None;
         for _ in 0..2 {
+            #[cfg(all(test, target_os = "linux"))]
+            {
+                if previous.is_some() {
+                    migration_probe::mark(Mp::Release, 0);
+                }
+                migration_probe::context(if previous.is_none() { 1 } else { 2 }, 0);
+            }
+            #[cfg(all(test, target_os = "linux"))]
+            let timing = migration_probe::span(Mp::LockRead, 0);
             let guard = lock_read(&root.0).unwrap();
+            #[cfg(all(test, target_os = "linux"))]
+            drop(timing);
+            #[cfg(all(test, target_os = "linux"))]
+            let timing = migration_probe::span(Mp::Recover, 0);
             recover(&guard, None).unwrap();
+            #[cfg(all(test, target_os = "linux"))]
+            drop(timing);
+            #[cfg(all(test, target_os = "linux"))]
+            let _inspect = migration_probe::span(Mp::Inspect, 0);
+            #[cfg(all(test, target_os = "linux"))]
+            let timing = migration_probe::span(Mp::ReadBack, 0);
             let table = read_states(&root.0).unwrap();
+            #[cfg(all(test, target_os = "linux"))]
+            drop(timing);
             assert_eq!(table.len(), 16);
             assert!(table["p14.json"].record.is_some());
             assert!(table["p14.json"].etag.is_none());
             assert_eq!(table["p15.json"].etag.as_deref(), Some("legacy"));
+            #[cfg(all(test, target_os = "linux"))]
+            let timing = migration_probe::span(Mp::Snapshot, 0);
             let snap = snapshot(&guard, None, "p15.json").unwrap();
+            #[cfg(all(test, target_os = "linux"))]
+            drop(timing);
             assert_eq!(snap.status, Some(EditStatus::BaselineMissing));
             assert!(!snap.revision.is_empty());
+            #[cfg(all(test, target_os = "linux"))]
+            let timing = migration_probe::span(Mp::Migrate, 0);
             assert!(migrate(&snap).is_ok());
+            #[cfg(all(test, target_os = "linux"))]
+            drop(timing);
+            #[cfg(all(test, target_os = "linux"))]
+            let timing = migration_probe::span(Mp::Snapshot, 0);
             assert!(snapshot(&guard, None, "local.json").unwrap().state_stamp.is_none());
+            #[cfg(all(test, target_os = "linux"))]
+            drop(timing);
+            #[cfg(all(test, target_os = "linux"))]
+            let timing = migration_probe::span(Mp::ReadBack, 0);
             let image = fs::read(&state).unwrap();
+            #[cfg(all(test, target_os = "linux"))]
+            drop(timing);
             assert_eq!(&*previous.get_or_insert_with(|| image.clone()), &image);
             assert!(!root.0.join(TXN).exists());
         }
+        #[cfg(all(test, target_os = "linux"))]
+        migration_probe::mark(Mp::Release, 0);
+        #[cfg(all(test, target_os = "linux"))]
+        migration_probe::context(3, 0);
+        #[cfg(all(test, target_os = "linux"))]
+        let _unlink = migration_probe::span(Mp::Unlink, 0);
         let guard = lock(&root.0, true).unwrap();
+        #[cfg(all(test, target_os = "linux"))]
+        let timing = migration_probe::span(Mp::Snapshot, 0);
         let snap = snapshot(&guard, None, "p15.json").unwrap();
+        #[cfg(all(test, target_os = "linux"))]
+        drop(timing);
         manifest.subscriptions.pop();
         commit(&guard, &snap, CommitPlan {
             manifest, state: None, effective: snap.effective.clone(),
         }).unwrap();
+        #[cfg(all(test, target_os = "linux"))]
+        let timing = migration_probe::span(Mp::ReadBack, 0);
         assert_eq!(read_states(&root.0).unwrap().len(), 15);
         assert_eq!(fs::read(root.0.join("p15.json")).unwrap(), bytes);
+        #[cfg(all(test, target_os = "linux"))]
+        drop(timing);
         STATE_BUDGET.with(|limit| limit.set(MAX_STATES));
     }
 
