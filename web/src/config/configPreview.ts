@@ -1,0 +1,215 @@
+import { MAX_CHARS } from '../highlight/highlighter.ts'
+import { isPlainObject, setOwn, type JsonObject } from './jsonPatch.ts'
+
+// Source offsets are UTF-16 offsets into the *original* draft, never into the preview.
+export interface ConfigNode {
+  value: unknown
+  start: number
+  end: number
+  fields?: Map<string, ConfigNode>
+  items?: ConfigNode[]
+  numberKey?: string
+  memberStart?: number
+  comma?: number
+}
+
+export interface ConfigDocument {
+  raw: string
+  root: ConfigNode
+  value: JsonObject
+  visualSafe: boolean
+  duplicate: boolean
+}
+
+// Compare decimal magnitudes without rounding either side through Number.
+function decimalKey(text: string): string {
+  const [mantissa, exponent] = text.toLowerCase().split('e')
+  const [integer = '', fraction = ''] = mantissa!.replace(/^-/, '').split('.')
+  const digits = (integer + fraction).replace(/^0+/, '')
+  if (!digits) return '0'
+  let end = digits.length
+  while (digits[end - 1] === '0') end--
+  const coefficient = digits.slice(0, end)
+  const power = Number(exponent ?? 0) - fraction.length + digits.length - coefficient.length
+  if (!Number.isSafeInteger(power)) return text
+  return `${text.startsWith('-') ? '-' : ''}${coefficient}e${power}`
+}
+
+export function readConfig(raw: string, onToken?: (token: string) => void): ConfigDocument | undefined {
+  const token =
+    /"(?:[^"\\\r\n]|\\.)*"|-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?|true|false|null|[{}[\],:]/y
+  const trivia = /[ \t\r\n]+|\/\/[^\n]*|\/\*[\s\S]*?\*\//y
+  let cursor = raw.startsWith('\uFEFF') ? 1 : 0
+  let visualSafe = true
+  let duplicate = false
+  let nodes = 0
+
+  function skip(): void {
+    trivia.lastIndex = cursor
+    while (trivia.test(raw)) {
+      if (onToken && raw[cursor] === '/') throw new Error('Comment')
+      cursor = trivia.lastIndex
+    }
+  }
+
+  function take(): string {
+    token.lastIndex = cursor
+    const match = token.exec(raw)
+    if (!match) throw new Error('Invalid token')
+    cursor = token.lastIndex
+    onToken?.(match[0])
+    return match[0]
+  }
+
+  function parse(depth: number): ConfigNode {
+    if (depth > 128 || ++nodes > 250_000) throw new Error('Document too complex')
+    skip()
+    const start = cursor
+    const text = take()
+    if (text !== '{' && text !== '[') {
+      const value: unknown = JSON.parse(text)
+      const node: ConfigNode = { start, end: cursor, value }
+      if (typeof value === 'number') {
+        node.numberKey = decimalKey(text)
+        if (node.numberKey !== decimalKey(String(value)) || Math.abs(value) > Number.MAX_SAFE_INTEGER) {
+          visualSafe = false
+        }
+      }
+      return node
+    }
+    const object: JsonObject = {}
+    const fields = new Map<string, ConfigNode>()
+    const items: ConfigNode[] = []
+    const close = text === '{' ? '}' : ']'
+    skip()
+    while (raw[cursor] !== close) {
+      let child: ConfigNode
+      if (text === '{') {
+        const memberStart = cursor
+        const key: unknown = JSON.parse(take())
+        skip()
+        if (typeof key !== 'string' || take() !== ':') throw new Error('Invalid member')
+        if (fields.has(key)) duplicate = true
+        child = parse(depth + 1)
+        child.memberStart = memberStart
+        setOwn(object, key, child.value)
+        fields.set(key, child)
+      } else {
+        child = parse(depth + 1)
+        items.push(child)
+      }
+      skip()
+      if (raw[cursor] === close) break
+      child.comma = cursor
+      if (take() !== ',') throw new Error('Missing comma')
+      skip()
+    }
+    take()
+    if (text === '[') return { start, end: cursor, items, value: items.map((item) => item.value) }
+    // JS enumerates array-index keys first, which can change ordered rules.
+    const keys = Object.keys(object)
+    let index = 0
+    for (const key of fields.keys()) {
+      if (keys[index++] !== key) visualSafe = false
+    }
+    return { start, end: cursor, fields, value: object }
+  }
+
+  try {
+    const root = parse(0)
+    skip()
+    if (cursor !== raw.length || !isPlainObject(root.value)) return undefined
+    return { raw, root, value: root.value, visualSafe: visualSafe && !duplicate, duplicate }
+  } catch {
+    return undefined
+  }
+}
+
+export function visualRoundTripSafe(raw: string): boolean {
+  return readConfig(raw)?.visualSafe === true
+}
+
+export function indentedConfigPreview(raw: string): string | undefined {
+  if (raw.length > MAX_CHARS || /[\r\n]/.test(raw.trim())) return undefined
+  let depth = 0
+  let previous = ''
+  let output = ''
+  const document = readConfig(raw, (text) => {
+    const closing = text === '}' || text === ']'
+    const opened = previous === '{' || previous === '['
+    if (closing) depth--
+    let space = ''
+    if ((opened && !closing) || (closing && !opened) || previous === ',') {
+      if (output.length + 1 + depth * 2 > MAX_CHARS) throw new Error('Preview too large')
+      space = '\n' + '  '.repeat(depth)
+    } else if (previous === ':') {
+      space = ' '
+    }
+    if (output.length + space.length + text.length > MAX_CHARS) throw new Error('Preview too large')
+    output += space + text
+    if (text === '{' || text === '[') depth++
+    previous = text
+  })
+  return document?.root.fields?.size ? output : undefined
+}
+
+// Only serialize changed leaves. Keep comments, line endings and number/string spellings
+// elsewhere, including while a reset is pending. A reorder is an explicit block edit.
+export function updateVisual(document: ConfigDocument, next: JsonObject): string | undefined {
+  if (!document.visualSafe) return undefined
+  const { raw } = document
+  const edits: { start: number; end: number; text: string }[] = []
+
+  function visit(node: ConfigNode, value: unknown): void {
+    if (JSON.stringify(node.value) === JSON.stringify(value)) return
+    if (node.fields && isPlainObject(value)) {
+      const fields = node.fields
+      const keys = Object.keys(value)
+      const kept = [...fields.keys()].filter((key) => Object.hasOwn(value, key))
+      if (kept.every((key, index) => keys[index] === key)) {
+        patchFields(node, fields, value, keys.slice(kept.length), kept.length)
+        return
+      }
+    }
+    edits.push({ start: node.start, end: node.end, text: JSON.stringify(value) })
+  }
+
+  function patchFields(
+    node: ConfigNode,
+    fields: Map<string, ConfigNode>,
+    value: JsonObject,
+    added: string[],
+    count: number,
+  ): void {
+    let last: ConfigNode | undefined
+    for (const [key, child] of fields) {
+      if (Object.hasOwn(value, key)) {
+        last = child
+        visit(child, value[key])
+      } else {
+        edits.push({ start: child.memberStart!, end: child.end, text: '' })
+        if (child.comma !== undefined) edits.push({ start: child.comma, end: child.comma + 1, text: '' })
+      }
+    }
+    if (!added.length) {
+      if (last?.comma !== undefined && count < fields.size && [...fields.values()].at(-1)?.comma == null) {
+        edits.push({ start: last.comma, end: last.comma + 1, text: '' })
+      }
+      return
+    }
+    const prefix = last && last.comma === undefined ? ', ' : ''
+    const text = added.map((key) => `${JSON.stringify(key)}: ${JSON.stringify(value[key])}`).join(', ')
+    edits.push({ start: node.end - 1, end: node.end - 1, text: prefix + text })
+  }
+
+  visit(document.root, next)
+  let output = ''
+  let cursor = 0
+  for (const edit of edits.sort((a, b) => a.start - b.start)) {
+    output += raw.slice(cursor, edit.start) + edit.text
+    cursor = edit.end
+  }
+  output += raw.slice(cursor)
+  const check = readConfig(output)
+  return check?.visualSafe && JSON.stringify(check.value) === JSON.stringify(next) ? output : undefined
+}

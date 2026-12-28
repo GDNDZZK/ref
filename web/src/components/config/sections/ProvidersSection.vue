@@ -217,6 +217,14 @@ function patchProviderString(id: string, subPath: readonly string[], value: stri
   patchProvider(id, subPath, normalizeTrimmedString(value))
 }
 
+function baseUrlPaths(id: string): string[][] {
+  return ['baseURL', 'baseUrl', 'base_url'].map((key) => ['provider', id, 'options', key])
+}
+
+function apiKeyPaths(id: string): string[][] {
+  return ['apiKey', 'api_key'].map((key) => ['provider', id, 'options', key])
+}
+
 function readBaseUrl(id: string): string {
   const p = providerObj(id)
   return (
@@ -476,7 +484,10 @@ function baseUrlPlaceholderFor(id: string): string {
           </div>
         </FormRow>
 
-        <FormRow :label="t('config.editor.providers.displayName')">
+        <FormRow
+          :subscription-paths="[['provider', id, 'name']]"
+          :label="t('config.editor.providers.displayName')"
+        >
           <input
             :value="getStringAt(providerObj(id), ['name']) ?? ''"
             type="text"
@@ -489,6 +500,7 @@ function baseUrlPlaceholderFor(id: string): string {
         </FormRow>
 
         <FormRow
+          :subscription-paths="[['provider', id, 'npm']]"
           :label="t('config.editor.providers.npmPackage')"
           :can-reset="getAt(providerObj(id), ['npm']) !== undefined"
           @reset="patchProvider(id, ['npm'], undefined)"
@@ -504,6 +516,7 @@ function baseUrlPlaceholderFor(id: string): string {
         </FormRow>
 
         <FormRow
+          :subscription-paths="[['provider', id, 'api']]"
           :label="t('config.editor.providers.apiKind')"
           :can-reset="getAt(providerObj(id), ['api']) !== undefined"
           @reset="patchProvider(id, ['api'], undefined)"
@@ -518,7 +531,10 @@ function baseUrlPlaceholderFor(id: string): string {
           />
         </FormRow>
 
-        <FormRow :label="t('config.editor.providers.baseUrl')">
+        <FormRow
+          :subscription-paths="baseUrlPaths(id)"
+          :label="t('config.editor.providers.baseUrl')"
+        >
           <input
             :value="readBaseUrl(id)"
             type="text"
@@ -531,6 +547,7 @@ function baseUrlPlaceholderFor(id: string): string {
         </FormRow>
 
         <FormRow
+          :subscription-paths="apiKeyPaths(id)"
           :label="t('config.editor.providers.apiKey')"
           :description="t('config.editor.providers.apiKeyDesc')"
         >
@@ -545,6 +562,7 @@ function baseUrlPlaceholderFor(id: string): string {
 
         <FormRow
           vertical
+          :subscription-paths="[['provider', id, 'env']]"
           :label="t('config.editor.providers.envVars')"
           :description="t('config.editor.providers.envVarsDesc')"
         >
@@ -557,6 +575,7 @@ function baseUrlPlaceholderFor(id: string): string {
         </FormRow>
 
         <FormRow
+          :subscription-paths="[['provider', id, 'options', 'setCacheKey']]"
           :label="t('config.editor.providers.setCacheKey')"
           :can-reset="getAt(providerObj(id), ['options', 'setCacheKey']) !== undefined"
           @reset="patchProvider(id, ['options', 'setCacheKey'], undefined)"
@@ -570,7 +589,10 @@ function baseUrlPlaceholderFor(id: string): string {
           </div>
         </FormRow>
 
-        <FormRow :label="t('config.editor.providers.chunkTimeout')">
+        <FormRow
+          :subscription-paths="[['provider', id, 'options', 'chunkTimeout']]"
+          :label="t('config.editor.providers.chunkTimeout')"
+        >
           <NumberField
             :model-value="getNumberAt(providerObj(id), ['options', 'chunkTimeout'])"
             :min="0"
@@ -581,6 +603,7 @@ function baseUrlPlaceholderFor(id: string): string {
         </FormRow>
 
         <FormRow
+          :subscription-paths="[['provider', id, 'options', 'proxy']]"
           :label="t('config.editor.providers.proxy')"
           :description="t('config.editor.providers.proxyDesc')"
           :can-reset="getAt(providerObj(id), ['options', 'proxy']) !== undefined"
@@ -596,6 +619,7 @@ function baseUrlPlaceholderFor(id: string): string {
 
         <FormRow
           v-if="readProxyMode(id) === 'custom'"
+          :subscription-paths="[['provider', id, 'options', 'proxy']]"
           :label="t('config.editor.providers.proxyUrl')"
           :description="t('config.editor.providers.proxyUrlDesc')"
           :error="proxyUrlError(id)"
@@ -612,7 +636,11 @@ function baseUrlPlaceholderFor(id: string): string {
           />
         </FormRow>
 
-        <FormRow vertical :label="t('config.editor.providers.headers')">
+        <FormRow
+          vertical
+          :subscription-paths="[['provider', id, 'options', 'headers']]"
+          :label="t('config.editor.providers.headers')"
+        >
           <KeyValueEditor
             :model-value="getStringMapAt(providerObj(id), ['options', 'headers'])"
             :env-status="envStatus"
@@ -622,6 +650,7 @@ function baseUrlPlaceholderFor(id: string): string {
 
         <FormRow
           vertical
+          :subscription-paths="[['provider', id, 'options']]"
           :label="t('config.editor.providers.extraOptions')"
           :description="t('config.editor.providers.extraOptionsDesc')"
           :can-reset="canResetExtraOptions(id)"
@@ -638,7 +667,11 @@ function baseUrlPlaceholderFor(id: string): string {
             @blur="optionsDrafts.blur(id)"
           />
         </FormRow>
-        <FormRow vertical :label="t('config.editor.providers.whitelist')">
+        <FormRow
+          vertical
+          :subscription-paths="[['provider', id, 'whitelist']]"
+          :label="t('config.editor.providers.whitelist')"
+        >
           <StringListEditor
             monospace
             :model-value="getStringArrayAt(providerObj(id), ['whitelist'])"
@@ -646,7 +679,11 @@ function baseUrlPlaceholderFor(id: string): string {
           />
         </FormRow>
 
-        <FormRow vertical :label="t('config.editor.providers.blacklist')">
+        <FormRow
+          vertical
+          :subscription-paths="[['provider', id, 'blacklist']]"
+          :label="t('config.editor.providers.blacklist')"
+        >
           <StringListEditor
             monospace
             :model-value="getStringArrayAt(providerObj(id), ['blacklist'])"

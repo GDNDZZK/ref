@@ -3,6 +3,7 @@
 
 import type {
   ConfigFilesInfo,
+  ConfigResetPreview,
   ConfigSubscriptionInput,
   GoalFileContent,
   GoalUpdate,
@@ -15,6 +16,7 @@ import type {
   ReleaseListPage,
   ReleaseSummary,
   Request,
+  ResetTarget,
   ServerConfigInfo,
   SessionGoal,
   SessionInfo,
@@ -22,10 +24,9 @@ import type {
   StashGroup,
   UpdateStatusInfo,
 } from '../proto/generated'
-import type { RefConnection } from './connection.ts'
-import { RefError } from './connection.ts'
-import { acceptLink } from './imageGet.ts'
-import type { ImageLink } from './imageGet.ts'
+import { PROTOCOL_VERSION } from '../proto/generated'
+import { RefError, type RefConnection } from './connection.ts'
+import { acceptLink, type ImageLink } from './imageGet.ts'
 
 export type ShellCompletionItem = { value: string; description?: string }
 export interface MessagesPage {
@@ -67,7 +68,14 @@ export class RefApi {
     return this.callWhole({ op: 'reload_config', ...(cwd !== undefined ? { cwd } : {}) })
   }
 
+  private requireConfigEditor(): void {
+    if (this.connection.readonly || this.connection.hello?.protocol !== PROTOCOL_VERSION) {
+      throw new RefError('Configuration editing unavailable', 'config_unavailable')
+    }
+  }
+
   async getConfigFiles(file?: string, cwd?: string): Promise<ConfigFilesInfo> {
+    this.requireConfigEditor()
     return this.callWhole({
       op: 'get_config_files',
       ...(file !== undefined ? { file } : {}),
@@ -75,12 +83,44 @@ export class RefApi {
     })
   }
 
-  async saveConfigFile(file: string, content: string, cwd?: string): Promise<ConfigFilesInfo> {
+  async previewConfigReset(
+    file: string,
+    expectedRevision: string,
+    content: string,
+    releaseIds: string[],
+    target: ResetTarget,
+  ): Promise<ConfigResetPreview> {
+    this.requireConfigEditor()
+    if (!file || !expectedRevision) throw new RefError('Missing reset target', 'config_stale')
+    const result = await this.callWhole<ConfigResetPreview>({
+      op: 'preview_config_reset',
+      file,
+      expected_revision: expectedRevision,
+      content,
+      release_ids: releaseIds,
+      target,
+    })
+    if (result.file !== file || result.revision !== expectedRevision) {
+      throw new RefError('Stale reset preview', 'config_stale')
+    }
+    return result
+  }
+
+  async saveConfigFile(
+    file: string,
+    content: string,
+    cwd?: string,
+    expectedRevision?: string,
+    releaseIds?: string[],
+  ): Promise<ConfigFilesInfo> {
+    this.requireConfigEditor()
     return this.callWhole({
       op: 'save_config_file',
       file,
       content,
       ...(cwd !== undefined ? { cwd } : {}),
+      ...(expectedRevision !== undefined ? { expected_revision: expectedRevision } : {}),
+      ...(releaseIds?.length ? { release_ids: releaseIds } : {}),
     })
   }
 
@@ -94,6 +134,7 @@ export class RefApi {
       cwd?: string
     } = {},
   ): Promise<ConfigFilesInfo> {
+    this.requireConfigEditor()
     return this.callWhole({
       op: 'create_config_file',
       ...(options.label !== undefined ? { label: options.label } : {}),
@@ -106,6 +147,7 @@ export class RefApi {
   }
 
   async selectConfigFile(file: string, cwd?: string): Promise<ConfigFilesInfo> {
+    this.requireConfigEditor()
     return this.callWhole({
       op: 'select_config_file',
       file,
@@ -113,11 +155,13 @@ export class RefApi {
     })
   }
 
-  async deleteConfigFile(file: string, cwd?: string): Promise<ConfigFilesInfo> {
+  async deleteConfigFile(file: string, cwd?: string, expectedRevision?: string): Promise<ConfigFilesInfo> {
+    this.requireConfigEditor()
     return this.callWhole({
       op: 'delete_config_file',
       file,
       ...(cwd !== undefined ? { cwd } : {}),
+      ...(expectedRevision !== undefined ? { expected_revision: expectedRevision } : {}),
     })
   }
 
@@ -125,16 +169,20 @@ export class RefApi {
     file: string,
     subscription: ConfigSubscriptionInput | null,
     cwd?: string,
+    expectedRevision?: string,
   ): Promise<ConfigFilesInfo> {
+    this.requireConfigEditor()
     return this.callWhole({
       op: 'set_config_subscription',
       file,
       subscription,
       ...(cwd !== undefined ? { cwd } : {}),
+      ...(expectedRevision !== undefined ? { expected_revision: expectedRevision } : {}),
     })
   }
 
   async refreshConfigSubscription(file: string, cwd?: string): Promise<ConfigFilesInfo> {
+    this.requireConfigEditor()
     return this.callWhole({
       op: 'refresh_config_subscription',
       file,

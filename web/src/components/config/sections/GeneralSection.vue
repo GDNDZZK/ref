@@ -266,6 +266,7 @@ function writeTri(path: readonly string[], state: TriState): void {
 <template>
   <div class="section-body">
     <FormRow
+      :subscription-paths="[['$name']]"
       :label="t('config.editor.general.profileName')"
       :description="t('config.editor.general.profileNameDesc')"
     >
@@ -283,6 +284,8 @@ function writeTri(path: readonly string[], state: TriState): void {
     </FormRow>
 
     <FormRow
+      whole-field
+      :subscription-paths="[['model']]"
       :label="t('config.editor.general.model')"
       :description="t('config.editor.general.modelDesc')"
       :can-reset="getAt(doc, ['model']) !== undefined"
@@ -297,6 +300,8 @@ function writeTri(path: readonly string[], state: TriState): void {
     </FormRow>
 
     <FormRow
+      whole-field
+      :subscription-paths="[['model']]"
       :label="t('config.editor.general.modelVariant')"
       :description="t('config.editor.general.modelVariantDesc')"
       :can-reset="modelParts.variant !== ''"
@@ -315,6 +320,8 @@ function writeTri(path: readonly string[], state: TriState): void {
     </FormRow>
 
     <FormRow
+      whole-field
+      :subscription-paths="[['small_model']]"
       :label="t('config.editor.general.smallModel')"
       :description="t('config.editor.general.smallModelDesc')"
       :can-reset="getAt(doc, ['small_model']) !== undefined"
@@ -329,6 +336,8 @@ function writeTri(path: readonly string[], state: TriState): void {
     </FormRow>
 
     <FormRow
+      whole-field
+      :subscription-paths="[['small_model']]"
       :label="t('config.editor.general.smallModelVariant')"
       :description="t('config.editor.general.smallModelVariantDesc')"
       :can-reset="smallModelParts.variant !== ''"
@@ -347,6 +356,7 @@ function writeTri(path: readonly string[], state: TriState): void {
     </FormRow>
 
     <FormRow
+      :subscription-paths="[['default_agent']]"
       :label="t('config.editor.general.defaultAgent')"
       :description="t('config.editor.general.defaultAgentDesc')"
       :can-reset="getAt(doc, ['default_agent']) !== undefined"
@@ -364,6 +374,7 @@ function writeTri(path: readonly string[], state: TriState): void {
     <h3 class="sub-heading">{{ t('config.editor.general.compactionHeading') }}</h3>
 
     <FormRow
+      :subscription-paths="[['compaction', 'auto']]"
       :label="t('config.editor.general.compactionAuto')"
       :description="t('config.editor.general.compactionAutoDesc')"
       :can-reset="getAt(doc, ['compaction', 'auto']) !== undefined"
@@ -379,6 +390,7 @@ function writeTri(path: readonly string[], state: TriState): void {
     </FormRow>
 
     <FormRow
+      :subscription-paths="[['compaction', 'recommend']]"
       :label="t('config.editor.general.compactionRecommend')"
       :description="t('config.editor.general.compactionRecommendDesc')"
       :can-reset="getAt(doc, ['compaction', 'recommend']) !== undefined"
@@ -395,6 +407,7 @@ function writeTri(path: readonly string[], state: TriState): void {
     </FormRow>
 
     <FormRow
+      :subscription-paths="[['compaction', 'threshold']]"
       :label="t('config.editor.general.compactionThreshold')"
       :description="t('config.editor.general.compactionThresholdDesc')"
       :can-reset="getAt(doc, ['compaction', 'threshold']) !== undefined"
@@ -413,6 +426,7 @@ function writeTri(path: readonly string[], state: TriState): void {
     <h3 class="sub-heading">{{ t('config.editor.general.runtimeHeading') }}</h3>
 
     <FormRow
+      :subscription-paths="[['retry', 'max_delay']]"
       :label="t('config.editor.general.retryMaxDelay')"
       :description="t('config.editor.general.retryMaxDelayDesc')"
       :can-reset="getAt(doc, ['retry', 'max_delay']) !== undefined"
@@ -429,6 +443,7 @@ function writeTri(path: readonly string[], state: TriState): void {
     </FormRow>
 
     <FormRow
+      :subscription-paths="[['retry', 'respect_headers']]"
       :label="t('config.editor.general.retryRespectHeaders')"
       :description="t('config.editor.general.retryRespectHeadersDesc')"
       :can-reset="getAt(doc, ['retry', 'respect_headers']) !== undefined"
@@ -444,6 +459,7 @@ function writeTri(path: readonly string[], state: TriState): void {
     </FormRow>
 
     <FormRow
+      :subscription-paths="[['retry', 'respect_body_fields']]"
       :label="t('config.editor.general.retryRespectBodyFields')"
       :description="t('config.editor.general.retryRespectBodyFieldsDesc')"
       :can-reset="getAt(doc, ['retry', 'respect_body_fields']) !== undefined"
@@ -459,6 +475,7 @@ function writeTri(path: readonly string[], state: TriState): void {
     </FormRow>
 
     <FormRow
+      :subscription-paths="[['retry', 'parse_error_text']]"
       :label="t('config.editor.general.retryParseErrorText')"
       :description="t('config.editor.general.retryParseErrorTextDesc')"
       :can-reset="getAt(doc, ['retry', 'parse_error_text']) !== undefined"
@@ -474,6 +491,7 @@ function writeTri(path: readonly string[], state: TriState): void {
     </FormRow>
 
     <FormRow
+      :subscription-paths="[['images', 'auto_resize']]"
       :label="t('config.editor.general.imagesAutoResize')"
       :description="t('config.editor.general.imagesAutoResizeDesc')"
       :can-reset="getAt(doc, ['images', 'auto_resize']) !== undefined"
@@ -489,6 +507,7 @@ function writeTri(path: readonly string[], state: TriState): void {
     </FormRow>
 
     <FormRow
+      :subscription-paths="[['proxy']]"
       :label="t('config.editor.general.proxy')"
       :description="t('config.editor.general.proxyDesc')"
       :can-reset="getAt(doc, ['proxy']) !== undefined"
@@ -504,6 +523,7 @@ function writeTri(path: readonly string[], state: TriState): void {
 
     <FormRow
       v-if="proxyMode === 'custom'"
+      :subscription-paths="[['proxy']]"
       :label="t('config.editor.general.proxyUrl')"
       :description="t('config.editor.general.proxyUrlDesc')"
       :error="proxyUrlError"
@@ -524,6 +544,7 @@ function writeTri(path: readonly string[], state: TriState): void {
     <h3 class="sub-heading">{{ t('config.editor.general.updateHeading') }}</h3>
 
     <FormRow
+      :subscription-paths="[['update', 'check']]"
       :label="t('config.editor.general.updateCheck')"
       :description="t('config.editor.general.updateCheckDesc')"
       :can-reset="getAt(doc, ['update', 'check']) !== undefined"
@@ -538,6 +559,7 @@ function writeTri(path: readonly string[], state: TriState): void {
     </FormRow>
 
     <FormRow
+      :subscription-paths="[['update', 'prerelease']]"
       :label="t('config.editor.general.updatePrerelease')"
       :description="t('config.editor.general.updatePrereleaseDesc')"
       :can-reset="getAt(doc, ['update', 'prerelease']) !== undefined"
@@ -553,6 +575,7 @@ function writeTri(path: readonly string[], state: TriState): void {
     </FormRow>
 
     <FormRow
+      :subscription-paths="[['update', 'auto_download']]"
       :label="t('config.editor.general.updateAutoDownload')"
       :description="t('config.editor.general.updateAutoDownloadDesc')"
       :can-reset="getAt(doc, ['update', 'auto_download']) !== undefined"
@@ -569,7 +592,10 @@ function writeTri(path: readonly string[], state: TriState): void {
 
     <h3 class="sub-heading">{{ t('config.editor.general.tuiHeading') }}</h3>
 
-    <FormRow :label="t('config.editor.general.tuiSidebar')">
+    <FormRow
+      :subscription-paths="[['tui', 'sidebar']]"
+      :label="t('config.editor.general.tuiSidebar')"
+    >
       <Segmented
         :model-value="readTri(['tui', 'sidebar'])"
         :options="triOptions"
@@ -578,7 +604,10 @@ function writeTri(path: readonly string[], state: TriState): void {
       />
     </FormRow>
 
-    <FormRow :label="t('config.editor.general.tuiThinking')">
+    <FormRow
+      :subscription-paths="[['tui', 'thinking']]"
+      :label="t('config.editor.general.tuiThinking')"
+    >
       <Segmented
         :model-value="readTri(['tui', 'thinking'])"
         :options="triOptions"
@@ -587,7 +616,10 @@ function writeTri(path: readonly string[], state: TriState): void {
       />
     </FormRow>
 
-    <FormRow :label="t('config.editor.general.tuiDetails')">
+    <FormRow
+      :subscription-paths="[['tui', 'details']]"
+      :label="t('config.editor.general.tuiDetails')"
+    >
       <Segmented
         :model-value="readTri(['tui', 'details'])"
         :options="triOptions"
@@ -600,6 +632,7 @@ function writeTri(path: readonly string[], state: TriState): void {
 
     <FormRow
       vertical
+      :subscription-paths="[['enabled_providers']]"
       :label="t('config.editor.general.enabledProviders')"
       :description="t('config.editor.general.enabledProvidersDesc')"
     >
@@ -613,6 +646,7 @@ function writeTri(path: readonly string[], state: TriState): void {
 
     <FormRow
       vertical
+      :subscription-paths="[['disabled_providers']]"
       :label="t('config.editor.general.disabledProviders')"
       :description="t('config.editor.general.disabledProvidersDesc')"
     >

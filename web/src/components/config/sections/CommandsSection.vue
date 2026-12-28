@@ -186,7 +186,10 @@ function writeSkills(items: readonly string[]): void {
           </div>
         </FormRow>
 
-        <FormRow :label="t('config.editor.commands.description')">
+        <FormRow
+          :subscription-paths="[['command', name, 'description']]"
+          :label="t('config.editor.commands.description')"
+        >
           <input
             :value="getStringAt(commandObj(name), ['description']) ?? ''"
             type="text"
@@ -197,6 +200,7 @@ function writeSkills(items: readonly string[]): void {
         </FormRow>
 
         <FormRow
+          :subscription-paths="[['command', name, 'agent']]"
           :label="t('config.editor.commands.agent')"
           :can-reset="getAt(commandObj(name), ['agent']) !== undefined"
           @reset="patchCommand(name, 'agent', undefined)"
@@ -211,6 +215,7 @@ function writeSkills(items: readonly string[]): void {
         </FormRow>
 
         <FormRow
+          :subscription-paths="[['command', name, 'model']]"
           :label="t('config.editor.commands.model')"
           :can-reset="getAt(commandObj(name), ['model']) !== undefined"
           @reset="patchCommand(name, 'model', undefined)"
@@ -225,6 +230,7 @@ function writeSkills(items: readonly string[]): void {
 
         <FormRow
           vertical
+          :subscription-paths="[['command', name, 'template']]"
           :label="t('config.editor.commands.template')"
           :description="t('config.editor.commands.templateDesc')"
         >
@@ -264,6 +270,7 @@ function writeSkills(items: readonly string[]): void {
 
     <FormRow
       vertical
+      :subscription-paths="[['instructions']]"
       class="divider"
       :label="t('config.editor.commands.instructionsHeading')"
       :description="t('config.editor.commands.instructionsDesc')"
@@ -278,6 +285,7 @@ function writeSkills(items: readonly string[]): void {
 
     <FormRow
       vertical
+      :subscription-paths="[['skills']]"
       class="divider"
       :label="t('config.editor.commands.skillsHeading')"
       :description="t('config.editor.commands.skillsDesc')"

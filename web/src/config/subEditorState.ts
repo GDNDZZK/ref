@@ -13,7 +13,7 @@ import {
   type InjectionKey,
   type Ref,
 } from 'vue'
-import { parseJsoncObject } from './jsonc.ts'
+import { readConfig } from './configPreview.ts'
 import { formatJson, type JsonObject } from './jsonPatch.ts'
 
 export interface SubEditorStatus {
@@ -133,8 +133,8 @@ export interface JsonObjectDraftOptions {
 }
 
 export function useJsonObjectDrafts(options: JsonObjectDraftOptions) {
-  const drafts = reactive<Record<string, string>>({})
-  const errors = reactive<Record<string, string>>({})
+  const drafts = reactive<Record<string, string>>(Object.create(null))
+  const errors = reactive<Record<string, string>>(Object.create(null))
   const snapshots = new Map<string, string>()
 
   function read(key: string, currentObj: JsonObject | undefined, emptyFallback = ''): string {
@@ -167,8 +167,8 @@ export function useJsonObjectDrafts(options: JsonObjectDraftOptions) {
       return
     }
 
-    const parsed = parseJsoncObject(text)
-    if (!parsed.ok) {
+    const parsed = readConfig(text)
+    if (!parsed?.visualSafe) {
       errors[key] = options.invalidMessage()
       return
     }
@@ -259,7 +259,7 @@ export interface InlineRenameOptions {
 }
 
 export function useInlineRenameDrafts(options: InlineRenameOptions) {
-  const drafts = reactive<Record<string, string>>({})
+  const drafts = reactive<Record<string, string>>(Object.create(null))
   const normalize = options.normalize ?? ((raw: string) => raw.trim())
 
   function read(oldKey: string): string {

@@ -21,7 +21,13 @@ import { keys } from '../net/keystore.ts'
 import { webSocket, webSocketTransport } from '../net/transport.ts'
 import type { ServerInfo } from '../net/transport.ts'
 import { PROTOCOL_VERSION } from '../proto/generated'
-import type { ConfigFilesInfo, ConfigSubscriptionInput, ServerConfigInfo } from '../proto/generated'
+import type {
+  ConfigFilesInfo,
+  ConfigResetPreview,
+  ConfigSubscriptionInput,
+  ResetTarget,
+  ServerConfigInfo,
+} from '../proto/generated'
 import { useNoticesStore } from './notices.ts'
 import { useSettingsStore } from './settings.ts'
 
@@ -278,10 +284,32 @@ export const useConnectionStore = defineStore('connection', () => {
     return getApi().getConfigFiles(file, cwd)
   }
 
-  async function saveConfigFile(file: string, content: string, cwd?: string): Promise<ConfigFilesInfo> {
-    const info = await getApi().saveConfigFile(file, content, cwd)
-    pushWarnings(info.warnings)
+  function previewConfigReset(
+    file: string,
+    expectedRevision: string,
+    content: string,
+    releaseIds: string[],
+    target: ResetTarget,
+  ): Promise<ConfigResetPreview> {
+    return getApi().previewConfigReset(file, expectedRevision, content, releaseIds, target)
+  }
+
+  async function configFileResult(result: Promise<ConfigFilesInfo>): Promise<ConfigFilesInfo> {
+    const source = api
+    const info = await result
+    // The editor presents a safe subscription warning; don't toast arbitrary server text.
+    if (api === source && !info.files.some((entry) => entry.subscription)) pushWarnings(info.warnings)
     return info
+  }
+
+  async function saveConfigFile(
+    file: string,
+    content: string,
+    cwd?: string,
+    expectedRevision?: string,
+    releaseIds?: string[],
+  ): Promise<ConfigFilesInfo> {
+    return configFileResult(getApi().saveConfigFile(file, content, cwd, expectedRevision, releaseIds))
   }
 
   async function createConfigFile(
@@ -294,37 +322,32 @@ export const useConnectionStore = defineStore('connection', () => {
       cwd?: string
     } = {},
   ): Promise<ConfigFilesInfo> {
-    const info = await getApi().createConfigFile(options)
-    pushWarnings(info.warnings)
-    return info
+    return configFileResult(getApi().createConfigFile(options))
   }
 
   async function selectConfigFile(file: string, cwd?: string): Promise<ConfigFilesInfo> {
-    const info = await getApi().selectConfigFile(file, cwd)
-    pushWarnings(info.warnings)
-    return info
+    return configFileResult(getApi().selectConfigFile(file, cwd))
   }
 
-  async function deleteConfigFile(file: string, cwd?: string): Promise<ConfigFilesInfo> {
-    const info = await getApi().deleteConfigFile(file, cwd)
-    pushWarnings(info.warnings)
-    return info
+  async function deleteConfigFile(
+    file: string,
+    cwd?: string,
+    expectedRevision?: string,
+  ): Promise<ConfigFilesInfo> {
+    return configFileResult(getApi().deleteConfigFile(file, cwd, expectedRevision))
   }
 
   async function setConfigSubscription(
     file: string,
     subscription: ConfigSubscriptionInput | null,
     cwd?: string,
+    expectedRevision?: string,
   ): Promise<ConfigFilesInfo> {
-    const info = await getApi().setConfigSubscription(file, subscription, cwd)
-    pushWarnings(info.warnings)
-    return info
+    return configFileResult(getApi().setConfigSubscription(file, subscription, cwd, expectedRevision))
   }
 
   async function refreshConfigSubscription(file: string, cwd?: string): Promise<ConfigFilesInfo> {
-    const info = await getApi().refreshConfigSubscription(file, cwd)
-    pushWarnings(info.warnings)
-    return info
+    return configFileResult(getApi().refreshConfigSubscription(file, cwd))
   }
 
   function listBinaries(query: string, limit?: number): Promise<string[]> {
@@ -394,6 +417,7 @@ export const useConnectionStore = defineStore('connection', () => {
     reloadConfig,
     noteConfigChanged,
     getConfigFiles,
+    previewConfigReset,
     saveConfigFile,
     createConfigFile,
     selectConfigFile,

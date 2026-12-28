@@ -72,6 +72,64 @@ describe('config reload & config_changed coordination', () => {
     vi.stubGlobal('Notification', undefined)
   })
 
+  it('previews without saving, notifying or reloading, and releases IDs only on explicit save', async () => {
+    const connection = useConnectionStore()
+    const notices = useNoticesStore()
+    connection.start('ws://direct/ws', '/proj', { direct: true })
+    handlers!.opened()
+    respond(sent[0]!['id'], { server_version: 'test', protocol: PROTOCOL_VERSION, cwd: '/proj' })
+    await vi.waitFor(() => expect(connection.state).toBe('open'))
+    sent.length = 0
+    const target = { kind: 'items' as const, ids: ['i'], draft_paths: [['x.y', '0']] }
+    const preview = connection.previewConfigReset('ref.json', 'r', '{}', [], target)
+    expect(sent).toEqual([
+      {
+        id: expect.any(Number),
+        op: 'preview_config_reset',
+        file: 'ref.json',
+        content: '{}',
+        expected_revision: 'r',
+        release_ids: [],
+        target,
+      },
+    ])
+    const draft = { file: 'ref.json', revision: 'r', release_ids: ['i'], raw_text: '{}', changes: [] }
+    respond(sent[0]!['id'], draft)
+    expect(await preview).toEqual(draft)
+    expect(notices.notices).toEqual([])
+    const save = connection.saveConfigFile('ref.json', '{}', '/proj', 'r', ['i'])
+    expect(sent[1]).toMatchObject({ op: 'save_config_file', expected_revision: 'r', release_ids: ['i'] })
+    respond(sent[1]!['id'], SAMPLE_FILES)
+    await save
+    const unlink = connection.setConfigSubscription('ref.json', null, '/proj', 'r2')
+    expect(sent[2]).toMatchObject({ op: 'set_config_subscription', expected_revision: 'r2' })
+    respond(sent[2]!['id'], SAMPLE_FILES)
+    await unlink
+    const remove = connection.deleteConfigFile('ref.json', '/proj', 'r3')
+    expect(sent[3]).toMatchObject({ op: 'delete_config_file', expected_revision: 'r3' })
+    respond(sent[3]!['id'], SAMPLE_FILES)
+    await remove
+    expect(sent).toHaveLength(4)
+    const stale = connection.previewConfigReset('ref.json', 'r', '{}', [], { kind: 'all' })
+    respond(sent[4]!['id'], { ...draft, file: 'other.json' })
+    await expect(stale).rejects.toMatchObject({ code: 'config_stale' })
+  })
+
+  it.each([
+    { protocol: PROTOCOL_VERSION, readonly: true },
+    { protocol: PROTOCOL_VERSION - 1, readonly: false },
+  ])('rejects unsupported editor access before sending content %#', async (hello) => {
+    const connection = useConnectionStore()
+    connection.start('ws://direct/ws', '/proj', { direct: true })
+    handlers!.opened()
+    respond(sent[0]!['id'], { server_version: 'test', cwd: '/proj', ...hello })
+    await vi.waitFor(() => expect(connection.state).toBe('open'))
+    const request = connection.previewConfigReset('ref.json', 'r', '{}', [], { kind: 'all' })
+    await expect(request).rejects.toMatchObject({ code: 'config_unavailable' })
+    await expect(connection.getConfigFiles()).rejects.toMatchObject({ code: 'config_unavailable' })
+    expect(sent).toHaveLength(1)
+  })
+
   it('deduplicates warnings during local reloadConfig, keeps saveConfigFile non-reloading, and reacts to external config_changed broadcasts', async () => {
     await boot()
     const connection = useConnectionStore()
@@ -110,6 +168,8 @@ describe('config reload & config_changed coordination', () => {
     notices.notices.splice(0)
     const saving = connection.saveConfigFile('ref.json', '{}\n', '/proj')
     const saveReq = sent.find((r) => r['op'] === 'save_config_file')!
+    expect(saveReq).not.toHaveProperty('expected_revision')
+    expect(saveReq).not.toHaveProperty('release_ids')
     handlers!.message(JSON.stringify({ kind: 'config_changed', warnings: ['concurrent external'] }))
     await vi.waitFor(() => expect(sent.some((r) => r['op'] === 'get_config')).toBe(true))
     expect(sent.some((r) => r['op'] === 'mcp_status')).toBe(true)

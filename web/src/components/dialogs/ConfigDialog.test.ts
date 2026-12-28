@@ -1,15 +1,18 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { highlight, type Highlighted } from '../../highlight/highlighter.ts'
 import { createAppI18n } from '../../i18n/index.ts'
 import { RefError } from '../../net/connection.ts'
-import type { ConfigFilesInfo } from '../../proto/generated'
+import type { ConfigFilesInfo, ConfigResetPreview, SubscriptionEdits } from '../../proto/generated'
 import { useConnectionStore } from '../../stores/connection.ts'
 import { useDialogsStore } from '../../stores/dialogs.ts'
 import { useWorkspaceStore } from '../../stores/workspace.ts'
 import { useNoticesStore } from '../../stores/notices.ts'
 import { useUpdateStore } from '../../stores/update.ts'
 import ConfigDialog from './ConfigDialog.vue'
+
+vi.mock('../../highlight/highlighter.ts', () => ({ MAX_CHARS: 200_000, highlight: vi.fn() }))
 
 function makeInfo(overrides: Partial<ConfigFilesInfo> = {}): ConfigFilesInfo {
   const raw =
@@ -50,10 +53,32 @@ function makeInfo(overrides: Partial<ConfigFilesInfo> = {}): ConfigFilesInfo {
   }
 }
 
+function subscribed(raw = '{"model":"p/a"}', overrides: Partial<SubscriptionEdits> = {}): ConfigFilesInfo {
+  const info = makeInfo({ raw_text: raw, parsed: JSON.parse(raw) })
+  info.files[0]!.subscription = {
+    url: 'https://example.com/profile',
+    auto_update: true,
+    interval_minutes: 60,
+    update_on_startup: true,
+  }
+  info.subscription_edits = {
+    revision: 'r1',
+    status: 'ready',
+    changes: [{ id: 'pin', path: ['model'], kind: 'set', blocked: false }],
+    ...overrides,
+  }
+  return info
+}
+
+function result(raw: string, ids = ['pin']): ConfigResetPreview {
+  return { file: 'ref.json', revision: 'r1', raw_text: raw, release_ids: ids, changes: [] }
+}
+
 describe('ConfigDialog', () => {
   let pinia = createPinia()
 
   beforeEach(() => {
+    vi.mocked(highlight).mockReset()
     pinia = createPinia()
     setActivePinia(pinia)
     vi.stubGlobal('matchMedia', () => ({ matches: false, addEventListener: () => {} }))
@@ -79,15 +104,22 @@ describe('ConfigDialog', () => {
         parsed: { $name: 'Personal' },
       })
     })
-    const saveConfigFile = vi
-      .spyOn(connection, 'saveConfigFile')
-      .mockImplementation(async (file, content) =>
-        makeInfo({ selected_file: file, raw_text: content, parsed: JSON.parse(content) }),
-      )
+    const previewConfigReset = vi.spyOn(connection, 'previewConfigReset')
+    const saveConfigFile = vi.spyOn(connection, 'saveConfigFile').mockImplementation(async (file, content) => {
+      const info = makeInfo({ selected_file: file, raw_text: content, parsed: JSON.parse(content) })
+      if (!info.files.some((entry) => entry.file === file)) {
+        info.files.push({ ...info.files[0]!, file, active: false })
+      }
+      return info
+    })
     const createConfigFile = vi
       .spyOn(connection, 'createConfigFile')
       .mockResolvedValue(makeInfo({ raw_text: '{\n  "$name": "Lab"\n}\n', parsed: { $name: 'Lab' } }))
-    const selectConfigFile = vi.spyOn(connection, 'selectConfigFile').mockResolvedValue(initial)
+    const selectConfigFile = vi.spyOn(connection, 'selectConfigFile').mockImplementation(async (file) => ({
+      ...initial,
+      selected_file: file,
+      files: initial.files.map((entry) => ({ ...entry, active: entry.file === file })),
+    }))
     const deleteConfigFile = vi.spyOn(connection, 'deleteConfigFile').mockResolvedValue(initial)
     const setConfigSubscription = vi.spyOn(connection, 'setConfigSubscription').mockResolvedValue(initial)
     const refreshConfigSubscription = vi
@@ -118,6 +150,7 @@ describe('ConfigDialog', () => {
       dialogs,
       notices,
       getConfigFiles,
+      previewConfigReset,
       saveConfigFile,
       createConfigFile,
       selectConfigFile,
@@ -545,6 +578,7 @@ describe('ConfigDialog', () => {
 
   it('formats profile option badges and creates a remote subscription profile with validation', async () => {
     const subscribedInfo = makeInfo({
+      subscription_edits: { revision: 'r1', status: 'ready', changes: [] },
       files: [
         {
           file: 'ref.json',
@@ -642,9 +676,10 @@ describe('ConfigDialog', () => {
     wrapper.unmount()
   })
 
-  it('shows subscription bar with last_error, warns on dirty edit, and detaches on save', async () => {
+  it('redacts subscription errors, marks edits and stays subscribed on save', async () => {
     const subUrl = 'https://user:secret@example.com/very-long-team-config.json?key=tok123'
     const subscribedInfo = makeInfo({
+      subscription_edits: { revision: 'r1', status: 'ready', changes: [] },
       files: [
         {
           file: 'ref.json',
@@ -662,7 +697,7 @@ describe('ConfigDialog', () => {
             interval_minutes: 60,
             update_on_startup: true,
             last_updated_at: 1760000060000,
-            last_error: 'HTTP 502 Bad Gateway',
+            last_error: subUrl,
           },
         },
       ],
@@ -673,47 +708,214 @@ describe('ConfigDialog', () => {
     expect(wrapper.get('.sub-url').attributes('title')).toBeUndefined()
     expect(wrapper.get('.sub-pill').text()).toBe('Auto · every 60m')
     expect(wrapper.get('.sub-time').text()).toContain('Updated ')
-    expect(wrapper.get('.sub-error').text()).toContain('HTTP 502 Bad Gateway')
-    expect(wrapper.find('.detach-warning').exists()).toBe(false)
-
-    // Any local edit triggers the detach warning immediately
+    expect(wrapper.get('.sub-error').text()).toContain('Configuration request failed')
+    expect(wrapper.text()).not.toContain('tok123')
     await wrapper.get('input[placeholder="e.g. Work, Local"]').setValue('Work Local')
-    expect(wrapper.get('.detach-warning').text()).toBe(
-      'Unsaved local changes — saving will detach this profile from its remote subscription.',
-    )
-
-    // Server returns updated entry without subscription after save
-    saveConfigFile.mockImplementationOnce(async (file, content) =>
-      makeInfo({
-        selected_file: file,
-        raw_text: content,
-        parsed: JSON.parse(content),
-        files: [
-          {
-            file: 'ref.json',
-            active: true,
-            exists: true,
-            label: 'Work Local',
-            summary: '1 provider',
-            modified_at: 2000,
-            size: content.length,
-            is_external: false,
-            subscription: null,
-          },
-        ],
-      }),
-    )
-    await wrapper
-      .findAll('.footer-actions button')
-      .find((b) => b.text() === 'Save')!
-      .trigger('click')
+    expect(wrapper.text()).toContain('Unsaved — save to apply')
+    expect(wrapper.text()).toContain('Modified: 1')
+    saveConfigFile.mockImplementationOnce(async (_file, content) => subscribed(content, { revision: 'r2' }))
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 's', metaKey: true }))
     await flushPromises()
+    expect(saveConfigFile).toHaveBeenCalledWith('ref.json', expect.any(String), '/work', 'r1', [])
+    expect(wrapper.find('.subscription-bar').exists()).toBe(true)
+    expect(notices.notices.map((n) => n.text)).toEqual(['Saved ref.json — click Reload to apply'])
+    wrapper.unmount()
+  })
 
+  it('previews an equal-value unpin as one undoable unit; only explicit save releases it', async () => {
+    const initial = subscribed()
+    const { wrapper, saveConfigFile, previewConfigReset, notices } = await setup(initial)
+    const save = () => wrapper.get('.footer-actions button:last-child')
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 's', ctrlKey: true }))
+    expect(saveConfigFile).not.toHaveBeenCalled()
+    previewConfigReset.mockResolvedValueOnce(result(initial.raw_text))
+    await wrapper.get('[role="listitem"] button').trigger('click')
+    await flushPromises()
+    expect(previewConfigReset).toHaveBeenCalledWith('ref.json', 'r1', initial.raw_text, [], {
+      kind: 'items',
+      ids: ['pin'],
+      draft_paths: [],
+    })
+    expect(notices.notices).toEqual([])
+    expect(saveConfigFile).not.toHaveBeenCalled()
+    expect(save().attributes('disabled')).toBeUndefined()
+    expect(wrapper.text()).toContain('Modified: 0')
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'z', ctrlKey: true }))
+    await flushPromises()
+    expect(save().attributes('disabled')).toBeDefined()
+    expect(wrapper.text()).toContain('Modified: 1')
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'z', metaKey: true, shiftKey: true }))
+    await flushPromises()
+    saveConfigFile.mockResolvedValueOnce(subscribed(initial.raw_text, { revision: 'r2', changes: [] }))
+    await save().trigger('click')
+    await flushPromises()
+    expect(saveConfigFile).toHaveBeenCalledWith('ref.json', initial.raw_text, '/work', 'r1', ['pin'])
+    expect(save().attributes('disabled')).toBeDefined()
+    expect(wrapper.text()).not.toContain('Undo reset')
+    wrapper.unmount()
+  })
+
+  it('carries accumulated release IDs across reset, editing, mode changes and save failure', async () => {
+    const initial = subscribed('{"local":false}', {
+      changes: [
+        { id: 'pin', path: ['model'], kind: 'removed', blocked: false },
+        { id: 'local', path: ['local'], kind: 'added', blocked: false },
+      ],
+    })
+    const { wrapper, saveConfigFile, previewConfigReset, getConfigFiles } = await setup(initial)
+    const radios = wrapper.findAll('.topbar-right [role="radio"]')
+    await radios[1]!.trigger('click')
+    const draft = '{"local":false,"retry":{"max_delay":9}}'
+    await wrapper.get('.json-pane textarea').setValue(draft)
+    const restored = '{"model":"p/b","local":false,"retry":{"max_delay":9}}'
+    previewConfigReset.mockResolvedValueOnce({
+      ...result(restored),
+      changes: [
+        { id: 'local', path: ['local'], kind: 'added', blocked: false },
+        { path: ['retry', 'max_delay'], kind: 'set', blocked: false },
+      ],
+    })
+    await wrapper.get('[role="listitem"] button').trigger('click')
+    await flushPromises()
+    expect(previewConfigReset.mock.calls[0]?.[2]).toBe(draft)
+    expect((wrapper.get('.json-pane textarea').element as HTMLTextAreaElement).value).toBe(restored)
+    await wrapper.get('.subscription-bar button:last-child.text-button').trigger('click')
+    expect(previewConfigReset).toHaveBeenCalledTimes(1)
+    const latest = '{"model":"p/b","retry":{"max_delay":2}}'
+    previewConfigReset.mockResolvedValueOnce(result(latest, ['pin', 'local']))
+    await wrapper.get('.prompt-bar button:last-child').trigger('click')
+    await flushPromises()
+    expect(previewConfigReset).toHaveBeenLastCalledWith('ref.json', 'r1', restored, ['pin'], { kind: 'all' })
+    expect(saveConfigFile).not.toHaveBeenCalled()
+    const edited = latest.replace(':2', ':7')
+    await wrapper.get('.json-pane textarea').setValue(edited)
+    await radios[0]!.trigger('click')
+    await wrapper.get('select.profile-select').setValue('ref.json.1.bak')
+    saveConfigFile.mockRejectedValueOnce(new RefError('sensitive-data', 'config_stale'))
+    await wrapper.get('.prompt-bar button:last-child').trigger('click')
+    await flushPromises()
+    expect(saveConfigFile).toHaveBeenCalledWith('ref.json', edited, '/work', 'r1', ['pin', 'local'])
+    expect(getConfigFiles).toHaveBeenCalledTimes(1)
+    expect(wrapper.text()).not.toContain('sensitive-data')
+    expect(wrapper.text()).toContain('Copy your draft')
+    expect(wrapper.text()).toContain('Undo reset')
+    await wrapper.get('.footer-actions button:first-child').trigger('click')
+    expect(wrapper.text()).toContain('Modified: 2')
+    expect(wrapper.text()).not.toContain('Undo reset')
+    wrapper.unmount()
+  })
+
+  it('keeps draft intact after a stale preview and does not send an unversioned subscription write', async () => {
+    const { wrapper, previewConfigReset, saveConfigFile } = await setup(subscribed())
+    previewConfigReset.mockResolvedValueOnce({ ...result('{}'), revision: 'wrong' })
+    await wrapper.get('[role="listitem"] button').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('Modified: 1')
+    expect(wrapper.text()).not.toContain('Undo reset')
+    expect(saveConfigFile).not.toHaveBeenCalled()
+    wrapper.unmount()
+    const initial = subscribed()
+    delete initial.subscription_edits
+    const missing = await setup(initial)
+    await missing.wrapper.get('input[placeholder="e.g. Work, Local"]').setValue('Local')
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 's', ctrlKey: true }))
+    await flushPromises()
+    expect(missing.saveConfigFile).not.toHaveBeenCalled()
+    missing.wrapper.unmount()
+  })
+
+  it('previews blocked items together without writing, then saves the final edited draft', async () => {
+    const initial = subscribed('{"a":1,"b":2}', {
+      status: 'conflict',
+      changes: [
+        { id: 'a', path: ['a'], kind: 'set', blocked: true },
+        { id: 'b', path: [], kind: 'removed', blocked: true },
+      ],
+    })
+    const { wrapper, saveConfigFile, previewConfigReset, reloadConfig } = await setup(initial)
+    previewConfigReset.mockResolvedValueOnce(result('{"model":"p/b"}', ['a', 'b']))
+    const resolve = wrapper
+      .findAll('.subscription-bar button')
+      .find((b) => b.text() === 'Reset conflicting items')
+    await resolve!.trigger('click')
+    await flushPromises()
+    expect(previewConfigReset.mock.calls[0]?.[4]).toEqual({ kind: 'items', ids: ['a', 'b'], draft_paths: [] })
+    expect(saveConfigFile).not.toHaveBeenCalled()
+    await wrapper.get('input[placeholder="e.g. Work, Local"]').setValue('After')
+    saveConfigFile.mockImplementationOnce(async (_file, content) => subscribed(content, { revision: 'r2' }))
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 's', ctrlKey: true }))
+    await flushPromises()
+    const args = saveConfigFile.mock.calls[0]!
+    expect(JSON.parse(args[1])).toEqual({ model: 'p/b', $name: 'After' })
+    expect(args.slice(2)).toEqual(['/work', 'r1', ['a', 'b']])
+    expect(reloadConfig).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('allows explicit creation of a missing local file without subscription fields', async () => {
+    const initial = makeInfo({ raw_text: '{}', parsed: {} })
+    initial.files[0]!.exists = false
+    const { wrapper, saveConfigFile } = await setup(initial)
+    await wrapper.get('.footer-actions button:last-child').trigger('click')
+    await flushPromises()
+    expect(saveConfigFile).toHaveBeenCalledWith('ref.json', '{}', '/work')
+    wrapper.unmount()
+  })
+
+  it('drops a late reset response on backend change', async () => {
+    const { wrapper, dialogs, previewConfigReset, saveConfigFile } = await setup(subscribed())
+    let resolve!: (value: ConfigResetPreview) => void
+    previewConfigReset.mockImplementationOnce(() => new Promise((done) => (resolve = done)))
+    await wrapper.get('[role="listitem"] button').trigger('click')
+    await flushPromises()
+    useConnectionStore().switchBackend({ mode: 'temporary', url: 'ws://example.test/ws' })
+    resolve(result('{"model":"late"}'))
+    await flushPromises()
+    expect(dialogs.current).toBeUndefined()
     expect(wrapper.find('.subscription-bar').exists()).toBe(false)
-    expect(wrapper.find('.detach-warning').exists()).toBe(false)
-    expect(notices.notices.map((n) => n.text)).toEqual([
-      'Saved ref.json and detached remote subscription — click Reload to apply',
-    ])
+    expect(saveConfigFile).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('renders preview tokens only as text, preserves unsafe original and never saves a clean shortcut', async () => {
+    const raw = '{"n":9007199254740993,"html":"<b>test</b>"}'
+    vi.mocked(highlight).mockImplementationOnce(async (text) => ({
+      text,
+      tokens: [{ content: text, style: {} }],
+    }))
+    const { wrapper, saveConfigFile } = await setup(subscribed(raw, { changes: [] }))
+    expect(highlight).toHaveBeenCalledWith(expect.stringContaining('\n  "n"'), 'jsonc')
+    expect(wrapper.get('.json-pane pre').text()).toContain('9007199254740993')
+    expect(wrapper.find('.json-pane pre b').exists()).toBe(false)
+    await wrapper.get('.json-pane button').trigger('click')
+    await flushPromises()
+    expect((wrapper.get('.json-pane textarea').element as HTMLTextAreaElement).value).toBe(raw)
+    await wrapper.findAll('.topbar-right [role="radio"]')[0]!.trigger('click')
+    expect(wrapper.text()).toContain('Use JSON')
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 's', metaKey: true }))
+    expect(saveConfigFile).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('rejects mismatched highlighting and ignores a highlight finishing on another file', async () => {
+    const raw = '{"a":1}'
+    const { wrapper } = await setup(makeInfo({ raw_text: raw }))
+    const radios = wrapper.findAll('.topbar-right [role="radio"]')
+    vi.mocked(highlight).mockImplementationOnce(async (text) => ({ text, tokens: [] }))
+    await radios[1]!.trigger('click')
+    await flushPromises()
+    expect((wrapper.get('.json-pane textarea').element as HTMLTextAreaElement).value).toBe(raw)
+    await radios[0]!.trigger('click')
+    let finish!: (value: Highlighted) => void
+    vi.mocked(highlight).mockImplementationOnce(() => new Promise((done) => (finish = done)))
+    await radios[1]!.trigger('click')
+    await wrapper.get('select.profile-select').setValue('ref.json.1.bak')
+    await flushPromises()
+    const text = '{\n  "a": 1\n}'
+    finish({ text, tokens: [{ content: text, style: {} }] })
+    await flushPromises()
+    expect(wrapper.find('.json-pane pre').exists()).toBe(false)
+    expect((wrapper.get('.json-pane textarea').element as HTMLTextAreaElement).value).toContain('Personal')
     wrapper.unmount()
   })
 
@@ -726,6 +928,7 @@ describe('ConfigDialog', () => {
     await wrapper.get('.sub-editor .sub-name-input').setValue('Remote')
 
     const afterSubscribe = makeInfo({
+      subscription_edits: { revision: 'r1', status: 'ready', changes: [] },
       files: [
         {
           file: 'ref.json',
@@ -777,6 +980,7 @@ describe('ConfigDialog', () => {
     expect(wrapper.find('.sub-editor .interval-presets').exists()).toBe(false)
 
     const afterManual = makeInfo({
+      subscription_edits: { revision: 'r2', status: 'ready', changes: [] },
       files: [
         {
           ...afterSubscribe.files[0]!,
@@ -794,6 +998,7 @@ describe('ConfigDialog', () => {
       .trigger('click')
     await flushPromises()
 
+    expect(setConfigSubscription.mock.calls[1]?.[3]).toBe('r1')
     expect(wrapper.get('.sub-pill').text()).toBe('Manual')
 
     // Unlink calls setConfigSubscription(file, null) and respects dirty guard
@@ -813,7 +1018,7 @@ describe('ConfigDialog', () => {
       .trigger('click')
     await flushPromises()
 
-    expect(setConfigSubscription).toHaveBeenLastCalledWith('ref.json', null, '/work')
+    expect(setConfigSubscription).toHaveBeenLastCalledWith('ref.json', null, '/work', 'r2')
     expect(wrapper.find('.subscription-bar').exists()).toBe(false)
     expect(notices.notices.map((n) => n.text)).toEqual([
       'Detached from remote subscription — local file kept',
@@ -840,6 +1045,7 @@ describe('ConfigDialog', () => {
       },
     }
     const activeSubInfo = makeInfo({
+      subscription_edits: { revision: 'r1', status: 'ready', changes: [] },
       selected_file: 'ref.json',
       files: [
         {

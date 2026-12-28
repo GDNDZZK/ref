@@ -17,6 +17,8 @@ function patch(key: string, value: unknown): void {
   <div class="section-body">
     <FormRow
       vertical
+      whole-field
+      :subscription-paths="[['permission']]"
       :label="t('config.editor.permissions.globalPermission')"
       :description="t('config.editor.permissions.globalPermissionDesc')"
     >
@@ -29,6 +31,8 @@ function patch(key: string, value: unknown): void {
 
     <FormRow
       vertical
+      whole-field
+      :subscription-paths="[['delay']]"
       :label="t('config.editor.permissions.globalDelay')"
       :description="t('config.editor.permissions.globalDelayDesc')"
       class="divider"

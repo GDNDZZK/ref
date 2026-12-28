@@ -3,6 +3,8 @@ import { resolve } from 'node:path'
 import { flushPromises, mount } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { defineComponent, h } from 'vue'
+import { provideEditHost, resetTarget } from '../../../config/subscriptionEdits.ts'
 import { LOCALES, createAppI18n } from '../../../i18n/index.ts'
 import { BUILTIN_AGENTS, type JsonObject } from '../../../config/jsonPatch.ts'
 import {
@@ -10,7 +12,7 @@ import {
   extractExtraProviderOptions,
   mergeExtraProviderOptions,
 } from '../../../config/sectionHelpers.ts'
-import type { ConfigFilesInfo, ModelInfo } from '../../../proto/generated'
+import type { ConfigChange, ConfigFilesInfo, ModelInfo } from '../../../proto/generated'
 import { useConnectionStore } from '../../../stores/connection.ts'
 import { useDialogsStore } from '../../../stores/dialogs.ts'
 import { useWorkspaceStore } from '../../../stores/workspace.ts'
@@ -354,6 +356,65 @@ describe('StringListEditor stable row identity when clearing items', () => {
     await afterClearInputs[0]!.setValue('docs/C.md')
     await wrapper.vm.$nextTick()
     expect(filteredItems).toEqual(['docs/C.md', 'docs/B.md'])
+  })
+})
+
+describe('subscription form reset host', () => {
+  it('uses literal segments and routes provider aliases separately from extra options', async () => {
+    const id = 'a.b/c'
+    const changes: ConfigChange[] = ['api_key', 'apiKey', 'baseUrl', 'extra'].map((key) => ({
+      id: key,
+      path: ['provider', id, 'options', key],
+      kind: 'set',
+      blocked: false,
+    }))
+    changes.push({ path: ['provider', id, 'options', '__proto__'], kind: 'added', blocked: false })
+    const request = vi.fn()
+    const update = vi.fn()
+    const wrapper = mount(
+      defineComponent({
+        setup() {
+          provideEditHost({
+            subscribed: () => true,
+            target: (paths) => resetTarget(changes, paths),
+            request,
+          })
+          return () => h(ProvidersSection, { doc: { provider: { [id]: {} } }, 'onUpdate:doc': update })
+        },
+      }),
+      { global: i18nGlobal() },
+    )
+    await wrapper.get('.expand-btn').trigger('click')
+    const buttons = wrapper.findAll('.form-row .actions .text-button')
+    expect(buttons).toHaveLength(3)
+    await buttons[0]!.trigger('click')
+    expect(request).toHaveBeenLastCalledWith({ kind: 'items', ids: ['baseUrl'], draft_paths: [] })
+    await buttons[1]!.trigger('click')
+    expect(request).toHaveBeenLastCalledWith({ kind: 'items', ids: ['api_key', 'apiKey'], draft_paths: [] })
+    await buttons[2]!.trigger('click')
+    expect(request).toHaveBeenLastCalledWith({
+      kind: 'items',
+      ids: ['extra'],
+      draft_paths: [['provider', id, 'options', '__proto__']],
+    })
+    expect(update).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('does not offer child resets for an atomic ancestor or unrelated fields', () => {
+    const changes: ConfigChange[] = [
+      { id: 'block', path: ['agent', 'build', 'permission'], kind: 'set', blocked: false },
+      { id: 'old', path: ['agent', 'build', 'spawn'], kind: 'removed', blocked: false },
+      { path: ['agent', 'build', 'can_spawn'], kind: 'added', blocked: false },
+    ]
+    expect(resetTarget(changes, [['agent', 'build', 'permission', 'bash']])).toBeUndefined()
+    expect(resetTarget(changes, [['agent', 'build', 'mode']])).toBeUndefined()
+    expect(
+      resetTarget(changes, [
+        ['agent', 'build', 'can_spawn'],
+        ['agent', 'build', 'spawn'],
+      ]),
+    ).toEqual({ kind: 'items', ids: ['old'], draft_paths: [['agent', 'build', 'can_spawn']] })
   })
 })
 

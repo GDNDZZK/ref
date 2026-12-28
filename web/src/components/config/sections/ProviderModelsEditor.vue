@@ -34,7 +34,7 @@ const { t } = useI18n()
 
 const newModelKey = ref('')
 const openModels = reactive(new Set<string>())
-const newVariantNames = reactive<Record<string, string>>({})
+const newVariantNames = reactive<Record<string, string>>(Object.create(null))
 let lastEmittedDoc: JsonObject | undefined
 
 const modelsObj = computed(() => getObjectAt(props.doc, ['provider', props.providerId, 'models']) ?? {})
@@ -58,6 +58,10 @@ function modelObject(modelKey: string): JsonObject {
 
 function commitModel(modelKey: string, nextModel: JsonObject): void {
   emitDoc(setAt(props.doc, ['provider', props.providerId, 'models', modelKey], nextModel))
+}
+
+function modelPaths(modelKey: string, ...paths: string[][]): string[][] {
+  return paths.map((path) => ['provider', props.providerId, 'models', modelKey, ...path])
 }
 
 function patchModel(modelKey: string, subPath: readonly string[], value: unknown): void {
@@ -279,7 +283,10 @@ function resetModelReasoning(modelKey: string): void {
       </div>
 
       <div v-if="openModels.has(modelKey)" class="model-card-body">
-        <FormRow :label="t('config.editor.providers.displayName')">
+        <FormRow
+          :subscription-paths="modelPaths(modelKey, ['name'])"
+          :label="t('config.editor.providers.displayName')"
+        >
           <input
             :value="getStringAt(modelObject(modelKey), ['name']) ?? ''"
             type="text"
@@ -291,7 +298,10 @@ function resetModelReasoning(modelKey: string): void {
           />
         </FormRow>
 
-        <FormRow :label="t('config.editor.providers.wireId')">
+        <FormRow
+          :subscription-paths="modelPaths(modelKey, ['id'])"
+          :label="t('config.editor.providers.wireId')"
+        >
           <input
             :value="getStringAt(modelObject(modelKey), ['id']) ?? ''"
             type="text"
@@ -303,6 +313,7 @@ function resetModelReasoning(modelKey: string): void {
         </FormRow>
 
         <FormRow
+          :subscription-paths="modelPaths(modelKey, ['disabled'])"
           :label="t('config.editor.providers.modelDisabled')"
           :can-reset="getAt(modelObject(modelKey), ['disabled']) !== undefined"
           @reset="patchModel(modelKey, ['disabled'], undefined)"
@@ -317,6 +328,8 @@ function resetModelReasoning(modelKey: string): void {
         </FormRow>
 
         <FormRow
+          whole-field
+          :subscription-paths="modelPaths(modelKey, ['attachment'], ['modalities', 'input'])"
           :label="t('config.editor.providers.attachment')"
           :can-reset="getAt(modelObject(modelKey), ['attachment']) !== undefined"
           @reset="patchModel(modelKey, ['attachment'], undefined)"
@@ -331,6 +344,7 @@ function resetModelReasoning(modelKey: string): void {
         </FormRow>
 
         <FormRow
+          :subscription-paths="modelPaths(modelKey, ['reasoning'], ['thinking'])"
           :label="t('config.editor.providers.reasoning')"
           :can-reset="canResetReasoning(modelKey)"
           @reset="resetModelReasoning(modelKey)"
@@ -344,7 +358,10 @@ function resetModelReasoning(modelKey: string): void {
           </div>
         </FormRow>
 
-        <FormRow :label="t('config.editor.providers.contextLimit')">
+        <FormRow
+          :subscription-paths="modelPaths(modelKey, ['limit', 'context'])"
+          :label="t('config.editor.providers.contextLimit')"
+        >
           <NumberField
             :model-value="getNumberAt(modelObject(modelKey), ['limit', 'context'])"
             :min="0"
@@ -354,7 +371,10 @@ function resetModelReasoning(modelKey: string): void {
           />
         </FormRow>
 
-        <FormRow :label="t('config.editor.providers.outputLimit')">
+        <FormRow
+          :subscription-paths="modelPaths(modelKey, ['limit', 'output'])"
+          :label="t('config.editor.providers.outputLimit')"
+        >
           <NumberField
             :model-value="getNumberAt(modelObject(modelKey), ['limit', 'output'])"
             :min="0"
@@ -364,7 +384,10 @@ function resetModelReasoning(modelKey: string): void {
           />
         </FormRow>
 
-        <FormRow :label="t('config.editor.providers.compactLimit')">
+        <FormRow
+          :subscription-paths="modelPaths(modelKey, ['limit', 'compact'])"
+          :label="t('config.editor.providers.compactLimit')"
+        >
           <NumberField
             :model-value="getNumberAt(modelObject(modelKey), ['limit', 'compact'])"
             :min="0"
@@ -373,7 +396,10 @@ function resetModelReasoning(modelKey: string): void {
           />
         </FormRow>
 
-        <FormRow :label="t('config.editor.providers.thresholdLimit')">
+        <FormRow
+          :subscription-paths="modelPaths(modelKey, ['limit', 'threshold'])"
+          :label="t('config.editor.providers.thresholdLimit')"
+        >
           <NumberField
             :model-value="getNumberAt(modelObject(modelKey), ['limit', 'threshold'])"
             :min="0.01"
@@ -383,7 +409,10 @@ function resetModelReasoning(modelKey: string): void {
           />
         </FormRow>
 
-        <FormRow :label="t('config.editor.providers.temperature')">
+        <FormRow
+          :subscription-paths="modelPaths(modelKey, ['temperature'])"
+          :label="t('config.editor.providers.temperature')"
+        >
           <NumberField
             :model-value="getNumberAt(modelObject(modelKey), ['temperature'])"
             :min="0"
@@ -393,7 +422,10 @@ function resetModelReasoning(modelKey: string): void {
           />
         </FormRow>
 
-        <FormRow :label="t('config.editor.providers.topP')">
+        <FormRow
+          :subscription-paths="modelPaths(modelKey, ['top_p'])"
+          :label="t('config.editor.providers.topP')"
+        >
           <NumberField
             :model-value="getNumberAt(modelObject(modelKey), ['top_p'])"
             :min="0"
@@ -403,7 +435,11 @@ function resetModelReasoning(modelKey: string): void {
           />
         </FormRow>
 
-        <FormRow vertical :label="t('config.editor.providers.headers')">
+        <FormRow
+          vertical
+          :subscription-paths="modelPaths(modelKey, ['headers'])"
+          :label="t('config.editor.providers.headers')"
+        >
           <KeyValueEditor
             :model-value="getStringMapAt(modelObject(modelKey), ['headers'])"
             :env-status="envStatus"
@@ -413,6 +449,7 @@ function resetModelReasoning(modelKey: string): void {
 
         <FormRow
           vertical
+          :subscription-paths="modelPaths(modelKey, ['options'])"
           :label="t('config.editor.providers.modelOptions')"
           :description="t('config.editor.providers.modelOptionsDesc')"
           :can-reset="canResetModelOptions(modelKey)"

@@ -28,6 +28,7 @@ import {
   useInlineRenameDrafts,
   useJsonObjectDrafts,
 } from '../../../config/subEditorState.ts'
+import { useEditHost } from '../../../config/subscriptionEdits.ts'
 import type { ModelInfo } from '../../../proto/generated'
 import AnimatedIcon from '../../AnimatedIcon.vue'
 import Chevron from '../../Chevron.vue'
@@ -80,7 +81,14 @@ function emitDoc(next: JsonObject): void {
   emit('update:doc', next)
 }
 
+const editHost = useEditHost()
+
+function builtinTarget(name: string) {
+  return editHost?.target([['agent', name]])
+}
+
 function isCustomized(name: string): boolean {
+  if (editHost?.subscribed()) return !!builtinTarget(name)
   return getObjectAt(props.doc, ['agent', name]) !== undefined
 }
 
@@ -161,6 +169,11 @@ function patchPrompt(name: string, value: string): void {
 }
 
 function resetBuiltin(name: string): void {
+  if (editHost?.subscribed()) {
+    const target = builtinTarget(name)
+    if (target) editHost.request(target)
+    return
+  }
   openAgents.delete(name)
   optionsDrafts.remove(name)
   emitDoc(setAt(props.doc, ['agent', name], undefined))
@@ -277,7 +290,10 @@ function inputValue(event: Event): string {
       </div>
 
       <div v-if="openAgents.has(meta.name)" class="card-body">
-        <FormRow :label="t('config.editor.agents.description')">
+        <FormRow
+          :subscription-paths="[['agent', meta.name, 'description']]"
+          :label="t('config.editor.agents.description')"
+        >
           <input
             :value="getStringAt(agentObj(meta.name), ['description']) ?? ''"
             type="text"
@@ -288,6 +304,7 @@ function inputValue(event: Event): string {
         </FormRow>
 
         <FormRow
+          :subscription-paths="[['agent', meta.name, 'display_description']]"
           :label="t('config.editor.agents.displayDescription')"
           :description="t('config.editor.agents.displayDescriptionDesc')"
         >
@@ -302,6 +319,7 @@ function inputValue(event: Event): string {
         </FormRow>
 
         <FormRow
+          :subscription-paths="[['agent', meta.name, 'mode']]"
           :label="t('config.editor.agents.mode')"
           :can-reset="getAt(agentObj(meta.name), ['mode']) !== undefined"
           @reset="patchAgent(meta.name, ['mode'], undefined)"
@@ -316,6 +334,7 @@ function inputValue(event: Event): string {
         </FormRow>
 
         <FormRow
+          :subscription-paths="[['agent', meta.name, 'model']]"
           :label="t('config.editor.agents.model')"
           :can-reset="getAt(agentObj(meta.name), ['model']) !== undefined"
           @reset="patchAgent(meta.name, ['model'], undefined)"
@@ -329,6 +348,7 @@ function inputValue(event: Event): string {
         </FormRow>
 
         <FormRow
+          :subscription-paths="[['agent', meta.name, 'variant']]"
           :label="t('config.editor.agents.variant')"
           :can-reset="getAt(agentObj(meta.name), ['variant']) !== undefined"
           @reset="patchAgent(meta.name, ['variant'], undefined)"
@@ -344,7 +364,10 @@ function inputValue(event: Event): string {
           />
         </FormRow>
 
-        <FormRow :label="t('config.editor.agents.color')">
+        <FormRow
+          :subscription-paths="[['agent', meta.name, 'color']]"
+          :label="t('config.editor.agents.color')"
+        >
           <ColorSwatchPicker
             :model-value="getStringAt(agentObj(meta.name), ['color']) ?? ''"
             :label="t('config.editor.agents.color')"
@@ -353,6 +376,7 @@ function inputValue(event: Event): string {
         </FormRow>
 
         <FormRow
+          :subscription-paths="[['agent', meta.name, 'creatable']]"
           :label="t('config.editor.agents.creatable')"
           :can-reset="getAt(agentObj(meta.name), ['creatable']) !== undefined"
           @reset="patchAgent(meta.name, ['creatable'], undefined)"
@@ -367,6 +391,7 @@ function inputValue(event: Event): string {
         </FormRow>
 
         <FormRow
+          :subscription-paths="[['agent', meta.name, 'can_spawn'], ['agent', meta.name, 'spawn']]"
           :label="t('config.editor.agents.canSpawn')"
           :can-reset="canResetAgentCanSpawn(meta.name)"
           @reset="resetAgentCanSpawn(meta.name)"
@@ -381,6 +406,7 @@ function inputValue(event: Event): string {
         </FormRow>
 
         <FormRow
+          :subscription-paths="[['agent', meta.name, 'hidden']]"
           :label="t('config.editor.agents.hidden')"
           :can-reset="getAt(agentObj(meta.name), ['hidden']) !== undefined"
           @reset="patchAgent(meta.name, ['hidden'], undefined)"
@@ -394,7 +420,10 @@ function inputValue(event: Event): string {
           </div>
         </FormRow>
 
-        <FormRow :label="t('config.editor.agents.disable')">
+        <FormRow
+          :subscription-paths="[['agent', meta.name, 'disable'], ['agent', meta.name, 'disabled']]"
+          :label="t('config.editor.agents.disable')"
+        >
           <div class="switch-wrap">
             <ToggleSwitch
               :model-value="readAgentDisabled(meta.name)"
@@ -404,7 +433,10 @@ function inputValue(event: Event): string {
           </div>
         </FormRow>
 
-        <FormRow :label="t('config.editor.providers.temperature')">
+        <FormRow
+          :subscription-paths="[['agent', meta.name, 'temperature']]"
+          :label="t('config.editor.providers.temperature')"
+        >
           <NumberField
             :model-value="getNumberAt(agentObj(meta.name), ['temperature'])"
             :min="0"
@@ -414,7 +446,10 @@ function inputValue(event: Event): string {
           />
         </FormRow>
 
-        <FormRow :label="t('config.editor.providers.topP')">
+        <FormRow
+          :subscription-paths="[['agent', meta.name, 'top_p']]"
+          :label="t('config.editor.providers.topP')"
+        >
           <NumberField
             :model-value="getNumberAt(agentObj(meta.name), ['top_p'])"
             :min="0"
@@ -426,6 +461,7 @@ function inputValue(event: Event): string {
 
         <FormRow
           vertical
+          :subscription-paths="[['agent', meta.name, 'options']]"
           :label="t('config.editor.agents.options')"
           :description="t('config.editor.agents.optionsDesc')"
           :can-reset="canResetAgentOptions(meta.name)"
@@ -442,7 +478,11 @@ function inputValue(event: Event): string {
             @blur="optionsDrafts.blur(meta.name)"
           />
         </FormRow>
-        <FormRow vertical :label="t('config.editor.agents.prompt')">
+        <FormRow
+          vertical
+          :subscription-paths="[['agent', meta.name, 'prompt']]"
+          :label="t('config.editor.agents.prompt')"
+        >
           <TextAreaField
             :rows="5"
             :model-value="getStringAt(agentObj(meta.name), ['prompt']) ?? ''"
@@ -452,7 +492,12 @@ function inputValue(event: Event): string {
           />
         </FormRow>
 
-        <FormRow vertical :label="t('config.editor.agents.permission')">
+        <FormRow
+          vertical
+          whole-field
+          :subscription-paths="[['agent', meta.name, 'permission']]"
+          :label="t('config.editor.agents.permission')"
+        >
           <PermissionRulesEditor
             :model-value="getAt(agentObj(meta.name), ['permission'])"
             :label="t('config.editor.agents.permission')"
@@ -460,7 +505,12 @@ function inputValue(event: Event): string {
           />
         </FormRow>
 
-        <FormRow vertical :label="t('config.editor.agents.delay')">
+        <FormRow
+          vertical
+          whole-field
+          :subscription-paths="[['agent', meta.name, 'delay']]"
+          :label="t('config.editor.agents.delay')"
+        >
           <ToolDelaysEditor
             :model-value="getAt(agentObj(meta.name), ['delay'])"
             @update:model-value="patchAgent(meta.name, ['delay'], $event)"
@@ -513,7 +563,10 @@ function inputValue(event: Event): string {
           </div>
         </FormRow>
 
-        <FormRow :label="t('config.editor.agents.description')">
+        <FormRow
+          :subscription-paths="[['agent', name, 'description']]"
+          :label="t('config.editor.agents.description')"
+        >
           <input
             :value="getStringAt(agentObj(name), ['description']) ?? ''"
             type="text"
@@ -524,6 +577,7 @@ function inputValue(event: Event): string {
         </FormRow>
 
         <FormRow
+          :subscription-paths="[['agent', name, 'display_description']]"
           :label="t('config.editor.agents.displayDescription')"
           :description="t('config.editor.agents.displayDescriptionDesc')"
         >
@@ -538,6 +592,7 @@ function inputValue(event: Event): string {
         </FormRow>
 
         <FormRow
+          :subscription-paths="[['agent', name, 'mode']]"
           :label="t('config.editor.agents.mode')"
           :can-reset="getAt(agentObj(name), ['mode']) !== undefined"
           @reset="patchAgent(name, ['mode'], undefined)"
@@ -552,6 +607,7 @@ function inputValue(event: Event): string {
         </FormRow>
 
         <FormRow
+          :subscription-paths="[['agent', name, 'model']]"
           :label="t('config.editor.agents.model')"
           :can-reset="getAt(agentObj(name), ['model']) !== undefined"
           @reset="patchAgent(name, ['model'], undefined)"
@@ -565,6 +621,7 @@ function inputValue(event: Event): string {
         </FormRow>
 
         <FormRow
+          :subscription-paths="[['agent', name, 'variant']]"
           :label="t('config.editor.agents.variant')"
           :can-reset="getAt(agentObj(name), ['variant']) !== undefined"
           @reset="patchAgent(name, ['variant'], undefined)"
@@ -580,7 +637,10 @@ function inputValue(event: Event): string {
           />
         </FormRow>
 
-        <FormRow :label="t('config.editor.agents.color')">
+        <FormRow
+          :subscription-paths="[['agent', name, 'color']]"
+          :label="t('config.editor.agents.color')"
+        >
           <ColorSwatchPicker
             :model-value="getStringAt(agentObj(name), ['color']) ?? ''"
             :label="t('config.editor.agents.color')"
@@ -589,6 +649,7 @@ function inputValue(event: Event): string {
         </FormRow>
 
         <FormRow
+          :subscription-paths="[['agent', name, 'creatable']]"
           :label="t('config.editor.agents.creatable')"
           :can-reset="getAt(agentObj(name), ['creatable']) !== undefined"
           @reset="patchAgent(name, ['creatable'], undefined)"
@@ -603,6 +664,7 @@ function inputValue(event: Event): string {
         </FormRow>
 
         <FormRow
+          :subscription-paths="[['agent', name, 'can_spawn'], ['agent', name, 'spawn']]"
           :label="t('config.editor.agents.canSpawn')"
           :can-reset="canResetAgentCanSpawn(name)"
           @reset="resetAgentCanSpawn(name)"
@@ -617,6 +679,7 @@ function inputValue(event: Event): string {
         </FormRow>
 
         <FormRow
+          :subscription-paths="[['agent', name, 'hidden']]"
           :label="t('config.editor.agents.hidden')"
           :can-reset="getAt(agentObj(name), ['hidden']) !== undefined"
           @reset="patchAgent(name, ['hidden'], undefined)"
@@ -630,7 +693,10 @@ function inputValue(event: Event): string {
           </div>
         </FormRow>
 
-        <FormRow :label="t('config.editor.agents.disable')">
+        <FormRow
+          :subscription-paths="[['agent', name, 'disable'], ['agent', name, 'disabled']]"
+          :label="t('config.editor.agents.disable')"
+        >
           <div class="switch-wrap">
             <ToggleSwitch
               :model-value="readAgentDisabled(name)"
@@ -640,7 +706,10 @@ function inputValue(event: Event): string {
           </div>
         </FormRow>
 
-        <FormRow :label="t('config.editor.providers.temperature')">
+        <FormRow
+          :subscription-paths="[['agent', name, 'temperature']]"
+          :label="t('config.editor.providers.temperature')"
+        >
           <NumberField
             :model-value="getNumberAt(agentObj(name), ['temperature'])"
             :min="0"
@@ -650,7 +719,10 @@ function inputValue(event: Event): string {
           />
         </FormRow>
 
-        <FormRow :label="t('config.editor.providers.topP')">
+        <FormRow
+          :subscription-paths="[['agent', name, 'top_p']]"
+          :label="t('config.editor.providers.topP')"
+        >
           <NumberField
             :model-value="getNumberAt(agentObj(name), ['top_p'])"
             :min="0"
@@ -662,6 +734,7 @@ function inputValue(event: Event): string {
 
         <FormRow
           vertical
+          :subscription-paths="[['agent', name, 'options']]"
           :label="t('config.editor.agents.options')"
           :description="t('config.editor.agents.optionsDesc')"
           :can-reset="canResetAgentOptions(name)"
@@ -679,7 +752,11 @@ function inputValue(event: Event): string {
           />
         </FormRow>
 
-        <FormRow vertical :label="t('config.editor.agents.prompt')">
+        <FormRow
+          vertical
+          :subscription-paths="[['agent', name, 'prompt']]"
+          :label="t('config.editor.agents.prompt')"
+        >
           <TextAreaField
             :rows="5"
             :model-value="getStringAt(agentObj(name), ['prompt']) ?? ''"
@@ -689,7 +766,12 @@ function inputValue(event: Event): string {
           />
         </FormRow>
 
-        <FormRow vertical :label="t('config.editor.agents.permission')">
+        <FormRow
+          vertical
+          whole-field
+          :subscription-paths="[['agent', name, 'permission']]"
+          :label="t('config.editor.agents.permission')"
+        >
           <PermissionRulesEditor
             :model-value="getAt(agentObj(name), ['permission'])"
             :label="t('config.editor.agents.permission')"
@@ -697,7 +779,12 @@ function inputValue(event: Event): string {
           />
         </FormRow>
 
-        <FormRow vertical :label="t('config.editor.agents.delay')">
+        <FormRow
+          vertical
+          whole-field
+          :subscription-paths="[['agent', name, 'delay']]"
+          :label="t('config.editor.agents.delay')"
+        >
           <ToolDelaysEditor
             :model-value="getAt(agentObj(name), ['delay'])"
             @update:model-value="patchAgent(name, ['delay'], $event)"

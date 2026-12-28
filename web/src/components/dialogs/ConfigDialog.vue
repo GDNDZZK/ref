@@ -1,18 +1,39 @@
 <script setup lang="ts">
 // Graphical and raw JSONC editor for profiles managed by `profiles.json`.
-import { computed, onBeforeUnmount, onMounted, reactive, ref, shallowRef, useTemplateRef, watch } from 'vue'
+import {
+  computed,
+  nextTick,
+  onBeforeUnmount,
+  onMounted,
+  reactive,
+  ref,
+  shallowRef,
+  useTemplateRef,
+  watch,
+} from 'vue'
 import { useI18n } from 'vue-i18n'
-import { parseJsoncObject } from '../../config/jsonc.ts'
-import { cloneJson, formatJson, isPlainObject, type JsonObject } from '../../config/jsonPatch.ts'
+import { indentedConfigPreview, readConfig, updateVisual } from '../../config/configPreview.ts'
+import type { JsonObject } from '../../config/jsonPatch.ts'
 import { provideConfigSubEditorHost } from '../../config/subEditorState.ts'
-import { describeError } from '../../errorMessage.ts'
+import {
+  draftChanges,
+  itemsTarget,
+  provideEditHost,
+  resetTarget,
+  validEdits,
+  validPreview,
+} from '../../config/subscriptionEdits.ts'
+import { highlight, type HighlightToken } from '../../highlight/highlighter.ts'
 import type { IconKey } from '../../icons/generated/icons.ts'
 import { RefError } from '../../net/connection.ts'
 import type {
+  ConfigChange,
   ConfigFileEntry,
   ConfigFilesInfo,
+  ConfigResetPreview,
   ConfigSubscription,
   ConfigSubscriptionInput,
+  ResetTarget,
 } from '../../proto/generated'
 import { useConnectionStore } from '../../stores/connection.ts'
 import { useDialogsStore, type ConfigSectionId } from '../../stores/dialogs.ts'
@@ -26,6 +47,7 @@ import Icon from '../Icon.vue'
 import Segmented from '../Segmented.vue'
 import ScrollTrack from '../ScrollTrack.vue'
 import ToggleSwitch from '../ToggleSwitch.vue'
+import TextButton from '../TextButton.vue'
 import { TextAreaField } from '../config/index.ts'
 import AgentsSection from '../config/sections/AgentsSection.vue'
 import CommandsSection from '../config/sections/CommandsSection.vue'
@@ -50,6 +72,7 @@ type PendingDirtyAction =
   | { kind: 'select'; file: string }
   | { kind: 'activate'; file: string }
   | { kind: 'reload' }
+  | { kind: 'delete' }
   | { kind: 'openCreate' }
   | { kind: 'openSubscribe' }
   | { kind: 'editSubscription' }
@@ -93,6 +116,18 @@ const savedRawText = ref('')
 const rawText = ref('')
 const doc = shallowRef<JsonObject>({})
 const jsonParseError = ref<string | null>(null)
+const documentDraft = computed(() => readConfig(rawText.value))
+const preview = shallowRef<ConfigResetPreview>()
+const releaseIds = computed(() => preview.value?.release_ids ?? [])
+const confirmingReset = ref(false)
+const original = ref(false)
+const tokens = shallowRef<HighlightToken[]>()
+const editorKey = ref(0)
+let requestSerial = 0
+let draftSerial = 0
+let highlightSerial = 0
+let disposed = false
+const verifyBeforeWriting = ref(false)
 
 const creatingProfile = ref(false)
 const createMode = ref<CreateMode>('local')
@@ -125,19 +160,26 @@ const subEditors = provideConfigSubEditorHost()
 watch(
   () => props.section,
   (next) => {
-    if (next) activeSection.value = next
+    if (next) switchSection(next)
   },
 )
 
-const dirty = computed(
-  () => !loading.value && (rawText.value !== savedRawText.value || subEditors.hasUncommittedDraft.value),
-)
+const changed = computed(() => rawText.value !== savedRawText.value || releaseIds.value.length > 0)
+const dirty = computed(() => !loading.value && (changed.value || subEditors.hasUncommittedDraft.value))
+const unavailable = computed(() => connection.readonly || connection.backendTooOld)
+const writable = computed(() => !unavailable.value && !verifyBeforeWriting.value)
 const canSave = computed(
   () =>
     !loading.value &&
     !busy.value &&
+    !creatingProfile.value &&
+    !editingSubscription.value &&
+    !confirmingDelete.value &&
+    !confirmingReset.value &&
+    writable.value &&
+    editable.value &&
     !subEditors.hasValidationError.value &&
-    (rawText.value !== savedRawText.value || subEditors.hasCommittableDraft.value),
+    (changed.value || subEditors.hasCommittableDraft.value || missingLocal.value),
 )
 
 const modeOptions = computed(() => [
@@ -157,6 +199,53 @@ const selectedEntry = computed(() => files.value.find((entry) => entry.file === 
 const selectedSubscription = computed<ConfigSubscription | null>(
   () => selectedEntry.value?.subscription ?? null,
 )
+const edits = computed(() => {
+  const data = filesInfo.value?.subscription_edits
+  return selectedSubscription.value && validEdits(data) ? data : undefined
+})
+const missingLocal = computed(() => !selectedSubscription.value && selectedEntry.value?.exists === false)
+const editable = computed(() => {
+  if (!selectedEntry.value) return false
+  if (!selectedSubscription.value) return !filesInfo.value?.subscription_edits
+  return edits.value?.status === 'ready' || edits.value?.status === 'conflict'
+})
+const anchor = computed(() => readConfig(preview.value?.raw_text ?? savedRawText.value))
+const changes = computed(() => {
+  if (!edits.value) return []
+  const marks = preview.value?.changes ?? edits.value.changes
+  return draftChanges(anchor.value, documentDraft.value, marks)
+})
+const warnings = computed(() => {
+  const messages = filesInfo.value?.warnings ?? []
+  if (messages.length && files.value.some((entry) => entry.subscription)) {
+    return [t('config.editor.subscription.warning')]
+  }
+  return messages
+})
+const blocked = computed(() => itemsTarget(changes.value?.filter((item) => item.blocked) ?? []))
+const canReset = computed(
+  () =>
+    editable.value &&
+    writable.value &&
+    !busy.value &&
+    !creatingProfile.value &&
+    !editingSubscription.value &&
+    !confirmingDelete.value &&
+    !!changes.value,
+)
+const statusText = computed(() => {
+  if (edits.value?.status === 'ready') return ''
+  if (edits.value?.status === 'conflict') {
+    return preview.value ? '' : t('config.editor.subscription.config_conflict')
+  }
+  if (edits.value?.status === 'trust_required') return t('config.editor.subscription.config_trust_required')
+  return t('config.editor.subscription.config_unavailable')
+})
+provideEditHost({
+  subscribed: () => !!selectedSubscription.value,
+  target: (paths) => resetTarget(changes.value ?? [], paths),
+  request: requestReset,
+})
 const subscriptionHostText = computed(() => subscriptionHost(selectedSubscription.value?.url ?? ''))
 const isExternal = computed(() => selectedEntry.value?.is_external === true)
 const otherProfileCount = computed(() => files.value.filter((entry) => !entry.active).length)
@@ -235,14 +324,12 @@ function formatTimestamp(ms: number): string {
 }
 
 function subscriptionHost(rawUrl: string): string {
-  const trimmed = rawUrl.trim()
-  if (trimmed === '') return ''
-  let authority = trimmed.replace(/^[a-z][a-z\d+.-]*:\/\//i, '')
-  const pathEnd = authority.search(/[/?#]/)
-  if (pathEnd >= 0) authority = authority.slice(0, pathEnd)
-  const atIndex = authority.lastIndexOf('@')
-  if (atIndex >= 0) authority = authority.slice(atIndex + 1)
-  return authority
+  try {
+    const url = new URL(rawUrl)
+    return url.protocol === 'https:' || url.protocol === 'http:' ? url.host : ''
+  } catch {
+    return ''
+  }
 }
 
 function isValidSubscriptionUrl(raw: string): boolean {
@@ -331,74 +418,228 @@ function formatProfileOption(entry: ConfigFileEntry): string {
   return `${title}${activeBadge}${remoteBadge}${externalBadge}${summary}`
 }
 
-function saveNoticeText(targetFile: string, wasActive: boolean, detached: boolean): string {
-  if (detached) {
-    return wasActive
-      ? t('config.editor.savedActiveDetached', { file: targetFile })
-      : t('config.editor.savedDetached', { file: targetFile })
-  }
+function saveNoticeText(targetFile: string, wasActive: boolean): string {
   return wasActive
     ? t('config.editor.saved', { file: targetFile })
     : t('config.editor.savedBackup', { file: targetFile })
 }
 
+interface DraftState {
+  text: string
+  preview?: ConfigResetPreview
+  mode: EditorMode
+  section: ConfigSectionId
+  start: number
+  end: number
+}
+
+type ResetStep = { before: DraftState; after: DraftState }
+const undo = shallowRef<ResetStep[]>([])
+const redo = shallowRef<ResetStep[]>([])
+
+function snapshot(): DraftState {
+  const area = jsonPaneEl.value?.querySelector('textarea')
+  return {
+    text: rawText.value,
+    preview: preview.value,
+    mode: editorMode.value,
+    section: activeSection.value,
+    start: area?.selectionStart ?? 0,
+    end: area?.selectionEnd ?? 0,
+  }
+}
+
+function restoreDraft(state: DraftState): void {
+  const serial = ++draftSerial
+  rawText.value = state.text
+  preview.value = state.preview
+  original.value = true
+  activeSection.value = state.section
+  const parsed = documentDraft.value
+  doc.value = parsed?.value ?? {}
+  editorMode.value = parsed?.visualSafe ? state.mode : 'json'
+  actionError.value = null
+  jsonParseError.value = parsed ? null : t('config.editor.invalidJson')
+  confirmingReset.value = false
+  pendingDirtyAction.value = null
+  subEditors.notifyExternalReset()
+  // A fresh input starts a native undo stack on this side of the reset boundary.
+  editorKey.value++
+  void nextTick(() => {
+    if (serial !== draftSerial || disposed) return
+    jsonPaneEl.value?.querySelector('textarea')?.setSelectionRange(state.start, state.end)
+  })
+}
+
+function discardEdits(): void {
+  undo.value = []
+  redo.value = []
+  restoreDraft({ ...snapshot(), text: savedRawText.value, preview: undefined, start: 0, end: 0 })
+  original.value = false
+  if (filesInfo.value?.parse_error) {
+    jsonParseError.value = t('config.editor.invalidJson')
+    editorMode.value = 'json'
+  }
+}
+
 function applyFilesInfo(info: ConfigFilesInfo): void {
+  if (!info.files.some((entry) => entry.file === info.selected_file)) throw stale()
   filesInfo.value = info
   savedRawText.value = info.raw_text
-  rawText.value = info.raw_text
-  actionError.value = null
+  verifyBeforeWriting.value = false
   confirmingDelete.value = false
   creatingProfile.value = false
   editingSubscription.value = false
+  resetSubscriptionForm(editSub)
+  resetSubscriptionForm(createSub)
   createSubError.value = null
   editSubError.value = null
-  pendingDirtyAction.value = null
-  subEditors.notifyExternalReset()
-  if (info.parse_error) {
-    jsonParseError.value = info.parse_error
-    doc.value = {}
-    editorMode.value = 'json'
-    return
-  }
-  jsonParseError.value = null
-  doc.value = isPlainObject(info.parsed) ? cloneJson(info.parsed) : {}
+  discardEdits()
 }
-async function fetchInitial(): Promise<void> {
-  loading.value = true
+
+function stale(): RefError {
+  return new RefError('Configuration changed', 'config_stale')
+}
+
+function configError(error: unknown): string {
+  const code = error instanceof RefError ? error.code : undefined
+  switch (code) {
+    case 'config_stale':
+    case 'config_commit_unknown':
+      verifyBeforeWriting.value = true
+      return t(`config.editor.subscription.${code}`)
+    case 'config_unavailable':
+    case 'config_conflict':
+    case 'config_trust_required':
+    case 'invalid_reset':
+      return t(`config.editor.subscription.${code}`)
+    default:
+      return t('config.editor.subscription.failed')
+  }
+}
+
+// All async editor actions share a single flight. Check again *between* requests
+// so a reload on one backend cannot trigger a read or a save on the next one.
+async function runRequest(action: (check: () => void) => Promise<void>): Promise<boolean> {
+  if (disposed || busy.value || unavailable.value) return false
+  const request = ++requestSerial
+  const draft = draftSerial
+  const source = filesInfo.value
+  const hello = connection.hello
+  const revision = edits.value?.revision
+  const file = selectedFile.value
+  const check = () => {
+    if (
+      disposed ||
+      request !== requestSerial ||
+      draft !== draftSerial ||
+      unavailable.value ||
+      source !== filesInfo.value ||
+      hello !== connection.hello ||
+      revision !== edits.value?.revision ||
+      file !== selectedFile.value
+    ) {
+      throw stale()
+    }
+  }
+  busy.value = true
   actionError.value = null
   try {
-    const info = await connection.getConfigFiles(undefined, workspace.effectiveCwd)
-    applyFilesInfo(info)
+    await action(check)
+    return !disposed && request === requestSerial
   } catch (error) {
-    actionError.value = describeError(error)
+    if (!disposed && request === requestSerial) {
+      actionError.value = configError(error)
+      if (profileSelectEl.value) profileSelectEl.value.value = selectedFile.value
+    }
+    return false
   } finally {
-    loading.value = false
+    if (request === requestSerial) busy.value = false
   }
+}
+
+async function fetchInitial(): Promise<void> {
+  loading.value = true
+  if (unavailable.value) actionError.value = t('config.editor.subscription.config_unavailable')
+  await runRequest(async (check) => {
+    const info = await connection.getConfigFiles(undefined, workspace.effectiveCwd)
+    check()
+    applyFilesInfo(info)
+  })
+  loading.value = false
+}
+
+function recordEdit(text: string): void {
+  if (text === rawText.value) return
+  draftSerial++
+  redo.value = []
+  rawText.value = text
+  original.value = true
+  confirmingReset.value = false
+  confirmingDelete.value = false
+  if (jsonParseError.value && documentDraft.value) jsonParseError.value = null
 }
 
 function onUpdateDoc(nextDoc: JsonObject): void {
+  const parsed = documentDraft.value
+  const next = parsed && updateVisual(parsed, nextDoc)
+  if (next === undefined) {
+    actionError.value = t('config.editor.unsafeVisual')
+    return
+  }
   doc.value = nextDoc
-  rawText.value = formatJson(nextDoc)
-  jsonParseError.value = null
+  recordEdit(next)
 }
 
 function onUpdateRawText(nextRaw: string): void {
-  rawText.value = nextRaw
-  if (jsonParseError.value !== null) {
-    const check = parseJsoncObject(nextRaw)
-    if (check.ok) jsonParseError.value = null
+  // Textareas expose LF even for an untouched CRLF file. Preserve the original
+  // prefix/suffix around the edit instead of rewriting unrelated line endings.
+  const raw = rawText.value
+  if (!raw.includes('\r')) return recordEdit(nextRaw)
+  const normalized = raw.replace(/\r\n?/g, '\n')
+  if (normalized === nextRaw) return
+  let first = 0
+  let tail = 0
+  while (first < normalized.length && normalized[first] === nextRaw[first]) first++
+  const limit = Math.min(normalized.length, nextRaw.length) - first
+  while (tail < limit && normalized.at(-1 - tail) === nextRaw.at(-1 - tail)) tail++
+  const normalizedOffsets = Array.from(raw.matchAll(/\r\n/g), (match, i) => match.index - i)
+  const offset = (index: number) => index + normalizedOffsets.filter((pos) => pos < index).length
+  const middle = nextRaw.slice(first, nextRaw.length - tail)
+  recordEdit(raw.slice(0, offset(first)) + middle + raw.slice(offset(normalized.length - tail)))
+}
+
+function flushForm(): boolean {
+  if (
+    subEditors.hasValidationError.value ||
+    (subEditors.hasUncommittedDraft.value && !subEditors.hasCommittableDraft.value)
+  ) {
+    actionError.value = t('config.editor.invalidForm')
+    return false
   }
+  subEditors.flushPendingDrafts()
+  return true
+}
+
+function switchSection(section: ConfigSectionId): void {
+  if (busy.value || activeSection.value === section || !flushForm()) return
+  activeSection.value = section
 }
 
 function switchEditorMode(target: EditorMode): void {
-  if (target === editorMode.value) return
+  if (busy.value || target === editorMode.value || !flushForm()) return
   if (target === 'json') {
+    original.value = false
     editorMode.value = 'json'
     return
   }
-  const parsed = parseJsoncObject(rawText.value)
-  if (!parsed.ok) {
-    jsonParseError.value = parsed.rootNotObject ? t('config.editor.rootMustBeObject') : parsed.error
+  const parsed = documentDraft.value
+  if (!parsed) {
+    jsonParseError.value = t('config.editor.invalidJson')
+    return
+  }
+  if (!parsed.visualSafe) {
+    actionError.value = t('config.editor.unsafeVisual')
     return
   }
   doc.value = parsed.value
@@ -407,23 +648,130 @@ function switchEditorMode(target: EditorMode): void {
   editorMode.value = 'visual'
 }
 
-function discardEdits(): void {
-  const info = filesInfo.value
-  if (!info) return
-  rawText.value = savedRawText.value
-  actionError.value = null
-  subEditors.notifyExternalReset()
-  if (info.parse_error) {
-    jsonParseError.value = info.parse_error
-    doc.value = {}
-    editorMode.value = 'json'
+async function refreshPreview(): Promise<void> {
+  const serial = ++highlightSerial
+  tokens.value = undefined
+  if (disposed || original.value || dirty.value || jsonParseError.value || editorMode.value !== 'json') {
     return
   }
+  const text = indentedConfigPreview(rawText.value)
+  if (!text) return
+  try {
+    const result = await highlight(text, 'jsonc')
+    if (!result || disposed || serial !== highlightSerial || result.text !== text) return
+    if (result.tokens.map((token) => token.content).join('') === text) tokens.value = result.tokens
+  } catch {
+    // Highlighter is optional. Never report source text in diagnostics.
+  }
+}
+
+watch(
+  [editorMode, filesInfo, rawText, dirty, original, jsonParseError, () => connection.hello],
+  refreshPreview,
+)
+
+function editOriginal(): void {
+  original.value = true
+  void nextTick(() => jsonPaneEl.value?.querySelector('textarea')?.focus())
+}
+
+function requestReset(target: ResetTarget): void {
+  if (!canReset.value || pendingDirtyAction.value) return
+  if (target.kind === 'all') {
+    confirmingReset.value = true
+    return
+  }
+  void previewReset(target)
+}
+
+function validDraft(): boolean {
+  if (!documentDraft.value || (selectedSubscription.value && documentDraft.value.duplicate)) {
+    jsonParseError.value = t('config.editor.invalidJson')
+    return false
+  }
   jsonParseError.value = null
-  doc.value = isPlainObject(info.parsed) ? cloneJson(info.parsed) : {}
+  return true
+}
+
+async function previewReset(target: ResetTarget): Promise<void> {
+  confirmingReset.value = false
+  const metadata = edits.value
+  if (!canReset.value || !metadata || !flushForm() || !validDraft()) return
+  const file = selectedFile.value
+  await runRequest(async (check) => {
+    await nextTick()
+    check()
+    if (subEditors.hasValidationError.value || subEditors.hasUncommittedDraft.value) {
+      throw new RefError('Incomplete draft', 'invalid_reset')
+    }
+    const result = await connection.previewConfigReset(
+      file,
+      metadata.revision,
+      rawText.value,
+      releaseIds.value,
+      target,
+    )
+    check()
+    if (!validPreview(result, file, metadata, releaseIds.value, target)) throw stale()
+    applyResetDraft(result)
+  })
+}
+
+function applyResetDraft(result: ConfigResetPreview): void {
+  const parsed = readConfig(result.raw_text)
+  if (!parsed || parsed.duplicate) throw stale()
+  const before = snapshot()
+  const after: DraftState = {
+    ...before,
+    text: result.raw_text,
+    preview: result,
+    mode: parsed.visualSafe ? before.mode : 'json',
+  }
+  const history = [...undo.value.slice(-19), { before, after }]
+  let size = 0
+  for (let i = history.length - 1; i >= 0; i--) {
+    const step = history[i]!
+    size += step.before.text.length + step.after.text.length
+    if (size > 8 * 1024 * 1024 && i < history.length - 1) {
+      history.splice(0, i + 1)
+      break
+    }
+  }
+  undo.value = history
+  redo.value = []
+  restoreDraft(after)
+}
+
+function undoReset(forward: boolean): void {
+  if (busy.value || subEditors.hasUncommittedDraft.value) return
+  const from = forward ? redo : undo
+  const to = forward ? undo : redo
+  const step = from.value.at(-1)
+  if (!step) return
+  from.value = from.value.slice(0, -1)
+  // A deliberate button undo after subsequent typing must also be reversible.
+  if (!forward && rawText.value !== step.after.text) step.after = snapshot()
+  to.value = [...to.value, step]
+  restoreDraft(forward ? step.after : step.before)
+}
+
+function changeLabel(change: ConfigChange, index: number): string {
+  // Never echo arbitrary dynamic keys (especially removed headers or option keys).
+  const [root, field] = change.path
+  const simple = /^(?:\$name|model|small_model|default_agent|permission|delay|instructions|skills|tools|proxy)$/
+  if (change.path.length === 1 && root && simple.test(root)) return root
+  if (change.path.length === 2 && root && field) {
+    const safe = /^(?:auto|recommend|threshold|max_delay|respect_headers|respect_body_fields|parse_error_text)$/
+    if ((root === 'retry' || root === 'compaction') && safe.test(field)) return `${root}.${field}`
+    if (root === 'update' && ['prerelease', 'check', 'auto_download'].includes(field)) return `${root}.${field}`
+    if (root === 'tui' && ['sidebar', 'details', 'thinking'].includes(field)) return `${root}.${field}`
+  }
+  return t('config.editor.subscription.item', { number: index + 1 })
 }
 
 function guardDirty(action: PendingDirtyAction): boolean {
+  if (busy.value) return false
+  confirmingReset.value = false
   if (!dirty.value) return true
   pendingDirtyAction.value = action
   confirmingDelete.value = false
@@ -432,37 +780,30 @@ function guardDirty(action: PendingDirtyAction): boolean {
   return false
 }
 
+function resetItem(change: ConfigChange): void {
+  const target = itemsTarget([change])
+  if (target) requestReset(target)
+}
+
 async function confirmDiscardAndProceed(): Promise<void> {
   const action = pendingDirtyAction.value
-  pendingDirtyAction.value = null
-  if (!action) return
-  if (action.kind === 'close') {
-    dialogs.close()
-    return
-  }
+  if (!action || busy.value) return
   discardEdits()
-  if (action.kind === 'select') {
-    await loadProfile(action.file)
-    return
-  }
-  if (action.kind === 'activate') {
-    await activateProfile(action.file)
-    return
-  }
-  if (action.kind === 'reload') {
-    await reloadCurrent()
-    return
-  }
-  if (action.kind === 'openCreate') {
-    showCreateBar()
-    return
-  }
-  if (action.kind === 'openSubscribe' || action.kind === 'editSubscription') {
-    showSubscriptionEditor()
-    return
-  }
+  await nextTick()
+  if (!disposed && !dirty.value) await proceed(action)
+}
+
+async function proceed(action: PendingDirtyAction): Promise<void> {
+  if (action.kind === 'close') return dialogs.close()
+  if (action.kind === 'select') return loadProfile(action.file)
+  if (action.kind === 'activate') return activateProfile(action.file)
+  if (action.kind === 'reload') return reloadCurrent()
+  if (action.kind === 'delete') return requestDeleteProfile()
+  if (action.kind === 'openCreate') return showCreateBar()
+  if (action.kind === 'openSubscribe' || action.kind === 'editSubscription') return showSubscriptionEditor()
   await unlinkSubscription(action.file)
 }
+
 function onProfileSelectChange(event: Event): void {
   const select = event.target as HTMLSelectElement
   const targetFile = select.value
@@ -475,17 +816,12 @@ function onProfileSelectChange(event: Event): void {
 }
 
 async function loadProfile(file: string): Promise<void> {
-  busy.value = true
-  actionError.value = null
-  try {
+  await runRequest(async (check) => {
     const info = await connection.getConfigFiles(file, workspace.effectiveCwd)
+    check()
+    if (info.selected_file !== file) throw stale()
     applyFilesInfo(info)
-  } catch (error) {
-    actionError.value = describeError(error)
-    if (profileSelectEl.value) profileSelectEl.value.value = selectedFile.value
-  } finally {
-    busy.value = false
-  }
+  })
 }
 
 function requestActivateProfile(): void {
@@ -496,17 +832,13 @@ function requestActivateProfile(): void {
 }
 
 async function activateProfile(file: string): Promise<void> {
-  busy.value = true
-  actionError.value = null
-  try {
+  await runRequest(async (check) => {
     const info = await connection.selectConfigFile(file, workspace.effectiveCwd)
+    check()
+    if (info.selected_file !== file) throw stale()
     applyFilesInfo(info)
     notices.push('info', t('config.editor.activated'))
-  } catch (error) {
-    actionError.value = describeError(error)
-  } finally {
-    busy.value = false
-  }
+  })
 }
 
 function showCreateBar(): void {
@@ -543,9 +875,8 @@ async function submitCreateProfile(): Promise<void> {
     createSubError.value = null
   }
 
-  busy.value = true
-  actionError.value = null
-  try {
+  if (dirty.value || !writable.value) return
+  await runRequest(async (check) => {
     const trimmedLabel = (isUrlMode ? createSub.name : newProfileLabel.value).trim()
     const info = await connection.createConfigFile({
       ...(trimmedLabel !== '' ? { label: trimmedLabel } : {}),
@@ -554,6 +885,7 @@ async function submitCreateProfile(): Promise<void> {
       ...(isUrlMode ? { subscription: buildSubscriptionInput(createSub) } : {}),
       cwd: workspace.effectiveCwd,
     })
+    check()
     applyFilesInfo(info)
     if (isUrlMode) {
       notices.push('info', t('config.editor.createdSubscription', { file: info.selected_file }))
@@ -566,11 +898,7 @@ async function submitCreateProfile(): Promise<void> {
         ? t('config.editor.createdActive', { file: info.selected_file })
         : t('config.editor.createdBackup', { file: info.selected_file }),
     )
-  } catch (error) {
-    actionError.value = describeError(error)
-  } finally {
-    busy.value = false
-  }
+  })
 }
 
 function showSubscriptionEditor(): void {
@@ -593,22 +921,21 @@ async function submitSubscriptionEdit(): Promise<void> {
     editSubError.value = validationError
     return
   }
+  if (!writable.value || dirty.value || (selectedSubscription.value && !edits.value)) return
   editSubError.value = null
-  busy.value = true
-  actionError.value = null
-  try {
-    const info = await connection.setConfigSubscription(
-      selectedFile.value,
-      buildSubscriptionInput(editSub),
-      workspace.effectiveCwd,
-    )
+  await runRequest(async (check) => {
+    const file = selectedFile.value
+    const input = buildSubscriptionInput(editSub)
+    const cwd = workspace.effectiveCwd
+    const info = edits.value
+      ? await connection.setConfigSubscription(file, input, cwd, edits.value.revision)
+      : await connection.setConfigSubscription(file, input, cwd)
+    check()
+    const bound = info.files.find((entry) => entry.file === file)?.subscription
+    if (info.selected_file !== file || !bound || !validEdits(info.subscription_edits)) throw stale()
     applyFilesInfo(info)
     notices.push('info', t('config.editor.subscription.saved'))
-  } catch (error) {
-    actionError.value = describeError(error)
-  } finally {
-    busy.value = false
-  }
+  })
 }
 
 function requestUnlinkSubscription(): void {
@@ -618,21 +945,21 @@ function requestUnlinkSubscription(): void {
 }
 
 async function unlinkSubscription(file: string): Promise<void> {
-  busy.value = true
-  actionError.value = null
-  try {
-    const info = await connection.setConfigSubscription(file, null, workspace.effectiveCwd)
+  const revision = edits.value?.revision
+  if (!writable.value || !revision || file !== selectedFile.value) return
+  await runRequest(async (check) => {
+    const info = await connection.setConfigSubscription(file, null, workspace.effectiveCwd, revision)
+    check()
+    if (info.selected_file !== file || info.files.find((item) => item.file === file)?.subscription) {
+      throw stale()
+    }
     applyFilesInfo(info)
     notices.push('info', t('config.editor.subscription.unlinked'))
-  } catch (error) {
-    actionError.value = describeError(error)
-  } finally {
-    busy.value = false
-  }
+  })
 }
 
 function requestDeleteProfile(): void {
-  if (!canDelete.value) return
+  if (!canDelete.value || !guardDirty({ kind: 'delete' })) return
   creatingProfile.value = false
   editingSubscription.value = false
   pendingDirtyAction.value = null
@@ -640,13 +967,16 @@ function requestDeleteProfile(): void {
 }
 
 async function confirmDeleteProfile(): Promise<void> {
-  busy.value = true
-  actionError.value = null
+  if (!writable.value || dirty.value || (selectedSubscription.value && !edits.value)) return
   const targetFile = selectedFile.value
   const wasActive = selectedEntry.value?.active ?? false
   const wasExternal = isExternal.value
-  try {
-    const info = await connection.deleteConfigFile(targetFile, workspace.effectiveCwd)
+  await runRequest(async (check) => {
+    const cwd = workspace.effectiveCwd
+    const info = edits.value
+      ? await connection.deleteConfigFile(targetFile, cwd, edits.value.revision)
+      : await connection.deleteConfigFile(targetFile, cwd)
+    check()
     applyFilesInfo(info)
     if (wasExternal) {
       notices.push('info', t('config.editor.removedExternal', { file: targetFile }))
@@ -658,11 +988,7 @@ async function confirmDeleteProfile(): Promise<void> {
         ? t('config.editor.deletedActive', { file: targetFile })
         : t('config.editor.deletedBackup', { file: targetFile }),
     )
-  } catch (error) {
-    actionError.value = describeError(error)
-  } finally {
-    busy.value = false
-  }
+  })
 }
 
 function requestReload(): void {
@@ -670,81 +996,136 @@ function requestReload(): void {
   void reloadCurrent()
 }
 
-async function refreshFilesAfterReload(currentFile: string): Promise<ConfigFilesInfo> {
-  try {
-    return await connection.getConfigFiles(currentFile, workspace.effectiveCwd)
-  } catch (error) {
-    if (error instanceof RefError && error.code === 'not_found') {
-      return connection.getConfigFiles(undefined, workspace.effectiveCwd)
-    }
-    throw error
-  }
-}
-
 async function reloadCurrent(): Promise<void> {
-  busy.value = true
-  actionError.value = null
-  const currentFile = selectedFile.value
-  const isActive = selectedEntry.value?.active ?? false
-  const hasSubscription = Boolean(selectedSubscription.value)
-  try {
-    if (isActive) {
-      await connection.reloadConfig(workspace.effectiveCwd)
-      update.clearReleasesCatalog()
-      const info = await refreshFilesAfterReload(currentFile)
-      applyFilesInfo(info)
-      notices.push('info', t('command.reload.done'))
-      return
+  const file = selectedFile.value
+  const active = selectedEntry.value?.active ?? false
+  const subscribed = !!selectedSubscription.value
+  await runRequest(async (check) => {
+    let info: ConfigFilesInfo
+    try {
+      if (active) {
+        await connection.reloadConfig(workspace.effectiveCwd)
+        check()
+        update.clearReleasesCatalog()
+      }
+      info =
+        subscribed && !active
+          ? await connection.refreshConfigSubscription(file, workspace.effectiveCwd)
+          : await connection.getConfigFiles(file, workspace.effectiveCwd)
+      check()
+      if (info.selected_file !== file) throw stale()
+    } catch (error) {
+      check()
+      if (dirty.value) throw error
+      if (subscribed) {
+        const latest = await connection.getConfigFiles(file, workspace.effectiveCwd)
+        check()
+        if (!dirty.value && latest.selected_file === file) applyFilesInfo(latest)
+        throw error
+      }
+      if (!(error instanceof RefError && error.code === 'not_found')) throw error
+      info = await connection.getConfigFiles(undefined, workspace.effectiveCwd)
+      check()
     }
-    if (hasSubscription) {
-      const info = await connection.refreshConfigSubscription(currentFile, workspace.effectiveCwd)
-      applyFilesInfo(info)
-      notices.push('info', t('config.editor.subscription.refreshed', { file: currentFile }))
-      return
-    }
-    const info = await refreshFilesAfterReload(currentFile)
     applyFilesInfo(info)
-    notices.push('info', t('config.editor.reloadedFile', { file: currentFile }))
-  } catch (error) {
-    actionError.value = describeError(error)
-  } finally {
-    busy.value = false
-  }
+    if (subscribed && (statusText.value || selectedSubscription.value?.last_error)) return
+    if (active) notices.push('info', t('command.reload.done'))
+    else if (subscribed) notices.push('info', t('config.editor.subscription.refreshed', { file }))
+    else notices.push('info', t('config.editor.reloadedFile', { file }))
+  })
 }
 
-async function save(): Promise<void> {
-  if (loading.value || busy.value || !filesInfo.value) return
-  subEditors.flushPendingDrafts()
-  if (!canSave.value || rawText.value === savedRawText.value) return
-  const parsed = parseJsoncObject(rawText.value)
-  if (!parsed.ok) {
-    jsonParseError.value = parsed.rootNotObject ? t('config.editor.rootMustBeObject') : parsed.error
+async function save(continueAfter = false): Promise<void> {
+  if (!canSave.value || !flushForm() || !validDraft()) return
+  if (!changed.value && !missingLocal.value) return
+  const action = continueAfter ? pendingDirtyAction.value : null
+  pendingDirtyAction.value = null
+  const file = selectedFile.value
+  const active = selectedEntry.value?.active ?? false
+  const revision = edits.value?.revision
+  const ok = await runRequest(async (check) => {
+    await nextTick()
+    check()
+    if (subEditors.hasValidationError.value || subEditors.hasUncommittedDraft.value) {
+      throw new RefError('Incomplete draft', 'invalid_reset')
+    }
+    const cwd = workspace.effectiveCwd
+    let info: ConfigFilesInfo
+    try {
+      info = revision
+        ? await connection.saveConfigFile(file, rawText.value, cwd, revision, releaseIds.value)
+        : await connection.saveConfigFile(file, rawText.value, cwd)
+    } catch (error) {
+      if (error instanceof RefError && error.code) throw error
+      throw new RefError('Unconfirmed save', 'config_commit_unknown')
+    }
+    check()
+    if (subEditors.hasUncommittedDraft.value) throw stale()
+    if (info.selected_file !== file) throw stale()
+    const subscribed = !!info.files.find((entry) => entry.file === file)?.subscription
+    if (subscribed !== !!revision || (subscribed && !validEdits(info.subscription_edits))) throw stale()
+    const unchanged = revision && info.subscription_edits?.revision === revision
+    if (unchanged && (releaseIds.value.length || info.raw_text !== savedRawText.value)) throw stale()
+    applyFilesInfo(info)
+    const notice = unchanged ? t('config.editor.subscription.structureOnly') : saveNoticeText(file, active)
+    notices.push('info', notice)
+  })
+  if (ok && action && !disposed && !dirty.value) await proceed(action)
+}
+
+function onWindowKeydown(event: KeyboardEvent): void {
+  if (disposed || event.isComposing || !(event.ctrlKey || event.metaKey) || event.altKey) return
+  const key = event.key.toLowerCase()
+  if (key === 's') {
+    event.preventDefault()
+    void save()
     return
   }
-  jsonParseError.value = null
-  busy.value = true
-  actionError.value = null
-  const targetFile = filesInfo.value.selected_file
-  const wasActive = selectedEntry.value?.active ?? false
-  const wasSubscribed = Boolean(selectedSubscription.value)
-  try {
-    const info = await connection.saveConfigFile(targetFile, rawText.value, workspace.effectiveCwd)
-    const updatedEntry = info.files.find((entry) => entry.file === targetFile)
-    const detached = wasSubscribed && !updatedEntry?.subscription
-    applyFilesInfo(info)
-    notices.push('info', saveNoticeText(targetFile, wasActive, detached))
-  } catch (error) {
-    actionError.value = describeError(error)
-  } finally {
-    busy.value = false
-  }
-}
-function onWindowKeydown(event: KeyboardEvent): void {
-  const isSave = (event.ctrlKey || event.metaKey) && !event.altKey && event.key.toLowerCase() === 's'
-  if (!isSave) return
+  if (creatingProfile.value || editingSubscription.value || (key !== 'z' && key !== 'y')) return
+  const forward = key === 'y' || event.shiftKey
+  const step = (forward ? redo : undo).value.at(-1)
+  if (!step || subEditors.hasUncommittedDraft.value) return
+  const boundary = forward ? step.before : step.after
+  // Let the control undo ordinary input until it reaches this exact reset unit.
+  if (preview.value !== boundary.preview || rawText.value !== boundary.text) return
   event.preventDefault()
-  void save()
+  undoReset(forward)
 }
+
+function invalidate(): void {
+  disposed = true
+  requestSerial++
+  draftSerial++
+  highlightSerial++
+  filesInfo.value = undefined
+  savedRawText.value = ''
+  rawText.value = ''
+  doc.value = {}
+  preview.value = undefined
+  tokens.value = undefined
+  undo.value = []
+  redo.value = []
+  creatingProfile.value = false
+  editingSubscription.value = false
+  confirmingDelete.value = false
+  confirmingReset.value = false
+  resetSubscriptionForm(editSub)
+  resetSubscriptionForm(createSub)
+  pendingDirtyAction.value = null
+  subEditors.notifyExternalReset()
+}
+
+const stopSwitch = connection.onBeforeSwitch(() => {
+  invalidate()
+  if (dialogs.current?.kind === 'config') dialogs.close()
+})
+
+watch(unavailable, (blocked) => {
+  if (blocked) {
+    invalidate()
+    dialogs.close()
+  }
+})
 
 onMounted(() => {
   dialogs.setCloseGuard(() => guardDirty({ kind: 'close' }))
@@ -753,6 +1134,8 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  stopSwitch()
+  invalidate()
   dialogs.setCloseGuard(undefined)
   window.removeEventListener('keydown', onWindowKeydown)
 })
@@ -814,7 +1197,7 @@ onBeforeUnmount(() => {
         <button
           type="button"
           class="tool-btn icon-only danger"
-          :disabled="loading || busy || !canDelete"
+          :disabled="loading || busy || !canDelete || !writable || (!!selectedSubscription && !edits)"
           :aria-label="deleteConfirmLabel"
           :title="deleteConfirmLabel"
           @click="requestDeleteProfile"
@@ -865,6 +1248,13 @@ onBeforeUnmount(() => {
           :label="t('config.editor.discard')"
           @click="confirmDiscardAndProceed"
         />
+        <DialogButton
+          small
+          kind="primary"
+          :label="t('config.editor.saveContinue')"
+          :disabled="!canSave"
+          @click="save(true)"
+        />
       </div>
     </div>
 
@@ -882,7 +1272,7 @@ onBeforeUnmount(() => {
             small
             kind="primary"
             :label="t('config.editor.create')"
-            :disabled="busy"
+            :disabled="busy || !writable || dirty"
             @click="submitCreateProfile"
           />
         </div>
@@ -994,6 +1384,9 @@ onBeforeUnmount(() => {
 
     <div v-if="editingSubscription" class="prompt-bar neutral sub-editor">
       <div class="sub-form">
+        <div v-if="editSub.url.trim() !== selectedSubscription?.url" class="prompt-text">
+          {{ t('config.editor.subscription.replace') }}
+        </div>
         <div class="sub-form-row">
           <input
             v-model="editSub.url"
@@ -1020,7 +1413,7 @@ onBeforeUnmount(() => {
               small
               kind="primary"
               :label="t('config.editor.subscription.save')"
-              :disabled="busy"
+              :disabled="busy || !writable || dirty"
               @click="submitSubscriptionEdit"
             />
           </div>
@@ -1081,7 +1474,7 @@ onBeforeUnmount(() => {
           small
           kind="danger"
           :label="deleteConfirmLabel"
-          :disabled="busy"
+          :disabled="busy || !writable || dirty"
           @click="confirmDeleteProfile"
         />
       </div>
@@ -1101,7 +1494,7 @@ onBeforeUnmount(() => {
           <button
             type="button"
             class="sub-action-btn"
-            :disabled="busy"
+            :disabled="busy || !writable || !edits"
             @click="requestOpenSubscriptionEditor"
           >
             <Icon icon="pencil-16" />
@@ -1110,23 +1503,69 @@ onBeforeUnmount(() => {
           <button
             type="button"
             class="sub-action-btn danger"
-            :disabled="busy"
+            :disabled="busy || !writable || !edits"
             @click="requestUnlinkSubscription"
           >
             <span>{{ t('config.editor.subscription.unlink') }}</span>
           </button>
         </div>
       </div>
-      <div v-if="selectedSubscription.last_error" class="sub-error" role="alert">
+      <div v-if="edits" class="sub-main">
+        <span v-if="changes" class="sub-pill">
+          {{ t('config.editor.subscription.count', { count: changes.length }) }}
+        </span>
+        <span v-else class="sub-error">{{ t('config.editor.subscription.limit') }}</span>
+        <TextButton
+          v-if="undo.length"
+          :disabled="busy || subEditors.hasUncommittedDraft.value"
+          :label="t('config.editor.subscription.undo')"
+          @click="undoReset(false)"
+        />
+        <TextButton
+          v-if="redo.length"
+          :disabled="busy || subEditors.hasUncommittedDraft.value"
+          :label="t('config.editor.subscription.redo')"
+          @click="undoReset(true)"
+        />
+        <TextButton
+          v-if="blocked"
+          :disabled="!canReset"
+          :label="t('config.editor.subscription.resetBlocked')"
+          @click="blocked && requestReset(blocked)"
+        />
+        <TextButton
+          :disabled="!canReset || (!changes?.length && !dirty)"
+          :label="t('config.editor.subscription.resetAll')"
+          @click="requestReset({ kind: 'all' })"
+        />
+      </div>
+      <span v-if="dirty">{{ t('config.editor.subscription.draft') }}</span>
+      <div v-if="statusText || (selectedSubscription.last_error && !preview)" class="sub-error" role="alert">
         <Icon icon="error-16" class="sub-icon" />
-        <span>{{ selectedSubscription.last_error }}</span>
+        <span>{{ statusText || t('config.editor.subscription.failed') }}</span>
       </div>
     </div>
 
-    <div v-if="!loading && selectedSubscription && dirty" class="banners">
-      <div class="banner warn detach-warning" role="alert">
-        <Icon icon="warning-16" class="banner-icon" />
-        <span>{{ t('config.editor.subscription.detachWarning') }}</span>
+    <div v-if="confirmingReset" class="prompt-bar warn" role="alert">
+      <span class="prompt-text">{{ t('config.editor.subscription.confirmReset') }}</span>
+      <div class="prompt-actions">
+        <DialogButton small :label="t('dialog.cancel')" @click="confirmingReset = false" />
+        <DialogButton
+          small
+          kind="danger"
+          :label="t('config.editor.subscription.resetAll')"
+          :disabled="!canReset"
+          @click="previewReset({ kind: 'all' })"
+        />
+      </div>
+    </div>
+
+    <div v-if="changes?.length" class="pane content" role="list">
+      <div v-for="(change, index) in changes" :key="index" class="sub-main" role="listitem">
+        <span>{{ changeLabel(change, index) }}</span>
+        <span class="sub-pill">{{ t(`config.editor.subscription.${change.kind}`) }}</span>
+        <span v-if="change.blocked" class="sub-error">{{ t('config.editor.subscription.blocked') }}</span>
+        <TextButton :disabled="!canReset" :label="t('config.reset')" @click="resetItem(change)" />
       </div>
     </div>
 
@@ -1149,7 +1588,7 @@ onBeforeUnmount(() => {
           {{ t('config.editor.bannerProjectOverrides', { files: filesInfo.project_overrides.join(', ') }) }}
         </span>
       </div>
-      <div v-for="(warning, index) in filesInfo.warnings" :key="index" class="banner warn">
+      <div v-for="(warning, index) in warnings" :key="index" class="banner warn">
         <Icon icon="warning-16" class="banner-icon" />
         <span>{{ warning }}</span>
       </div>
@@ -1168,7 +1607,11 @@ onBeforeUnmount(() => {
 
     <div v-if="loading" class="loading-pane">{{ t('config.editor.loading') }}</div>
 
-    <div v-else-if="editorMode === 'visual'" class="visual-layout">
+    <div
+      v-else-if="editorMode === 'visual'"
+      class="visual-layout"
+      :inert="busy || !editable || creatingProfile || editingSubscription"
+    >
       <nav class="nav" :aria-label="t('config.editor.title')">
         <button
           v-for="item in NAV_ITEMS"
@@ -1176,7 +1619,7 @@ onBeforeUnmount(() => {
           type="button"
           class="nav-item"
           :class="{ active: activeSection === item.id }"
-          @click="activeSection = item.id"
+          @click="switchSection(item.id)"
         >
           <Icon :icon="item.icon" class="nav-icon" />
           <span>{{ t(`config.editor.nav.${item.id}`) }}</span>
@@ -1229,12 +1672,24 @@ onBeforeUnmount(() => {
 
     <div v-else class="json-pane-wrap">
       <div ref="jsonPaneEl" class="json-pane content">
+        <template v-if="tokens">
+          <div class="sub-main">
+            <span>{{ t('config.editor.preview') }}</span>
+            <TextButton :label="t('config.editor.editOriginal')" @click="editOriginal" />
+          </div>
+          <pre
+            class="source"
+          ><span v-for="(token, index) in tokens" :key="index" class="token" :style="token.style">{{ token.content }}</span></pre>
+        </template>
         <TextAreaField
+          v-else
+          :key="editorKey"
           monospace
           :rows="18"
           :model-value="rawText"
           :label="t('config.editor.modeJson')"
-          :disabled="busy"
+          :disabled="busy || !editable || creatingProfile || editingSubscription"
+          @focusin="original = true"
           @update:model-value="onUpdateRawText"
         />
       </div>
@@ -1254,7 +1709,7 @@ onBeforeUnmount(() => {
           kind="primary"
           :label="busy ? t('config.editor.saving') : t('config.editor.save')"
           :disabled="!canSave"
-          @click="save"
+          @click="save()"
         />
       </div>
     </footer>

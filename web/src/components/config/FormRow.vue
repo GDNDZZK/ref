@@ -1,10 +1,12 @@
 <script setup lang="ts">
 // A labeled configuration form row supporting horizontal (compact control) and vertical (wide/tall
 // editor) layouts, optional description hint, validation error, and a Reset action.
+import { computed } from 'vue'
 import { useI18n } from 'vue-i18n'
+import { useEditHost } from '../../config/subscriptionEdits.ts'
 import TextButton from '../TextButton.vue'
 
-withDefaults(
+const props = withDefaults(
   defineProps<{
     label: string
     description?: string
@@ -12,6 +14,8 @@ withDefaults(
     forId?: string
     canReset?: boolean
     resetLabel?: string
+    subscriptionPaths?: string[][]
+    wholeField?: boolean
     error?: string
   }>(),
   {
@@ -20,23 +24,41 @@ withDefaults(
     forId: undefined,
     canReset: false,
     resetLabel: undefined,
+    subscriptionPaths: () => [],
+    wholeField: false,
     error: undefined,
   },
 )
 
 const emit = defineEmits<{ reset: [] }>()
 const { t } = useI18n()
+const host = useEditHost()
+const subscribed = computed(() => host?.subscribed() === true)
+const target = computed(() => (subscribed.value ? host?.target(props.subscriptionPaths) : undefined))
+const showReset = computed(() => (subscribed.value ? !!target.value : props.canReset))
+const heading = computed(() =>
+  target.value ? `${props.label} · ${t('config.editor.subscription.modified')}` : props.label,
+)
+const action = computed(() => {
+  if (!subscribed.value) return props.resetLabel ?? t('config.reset')
+  return props.wholeField ? t('config.editor.subscription.resetField') : t('config.reset')
+})
+
+function reset(): void {
+  if (!subscribed.value) emit('reset')
+  else if (target.value) host?.request(target.value)
+}
 </script>
 
 <template>
   <div class="form-row" :class="{ vertical }">
     <div class="meta">
       <div class="heading">
-        <label v-if="forId" class="label" :for="forId">{{ label }}</label>
-        <span v-else class="label">{{ label }}</span>
-        <div v-if="canReset || $slots.actions" class="actions">
+        <label v-if="forId" class="label" :for="forId">{{ heading }}</label>
+        <span v-else class="label">{{ heading }}</span>
+        <div v-if="showReset || $slots.actions" class="actions">
           <slot name="actions" />
-          <TextButton v-if="canReset" :label="resetLabel ?? t('config.reset')" @click="emit('reset')" />
+          <TextButton v-if="showReset" :label="action" @click="reset" />
         </div>
       </div>
       <p v-if="description" class="description">{{ description }}</p>
