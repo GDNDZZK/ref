@@ -254,6 +254,28 @@ describe('renderMarkdown', () => {
     expect(html).not.toMatch(/\sstyle=/i)
   })
 
+  it('keeps block code preformatted and horizontally scrollable', () => {
+    for (const [file, selector] of [
+      ['src/components/CodeBlock.vue', /\.source\s*\{([^}]*)\}/],
+      ['src/components/MermaidBlock.vue', /\.source\s*\{([^}]*)\}/],
+      ['src/styles/base.css', /\.prose\s+pre\s*\{([^}]*)\}/],
+    ] as const) {
+      const css = readFileSync(resolve(process.cwd(), file), 'utf8')
+      const rule = css.match(selector)?.[1]
+      expect(rule, file).toMatch(/white-space:\s*pre;/)
+      expect(rule, file).toMatch(/overflow-wrap:\s*normal;/)
+      expect(rule, file).toMatch(/overflow-x:\s*auto;/)
+      expect(rule, file).toMatch(/max-width:\s*100%;/)
+    }
+
+    const host = document.createElement('div')
+    host.innerHTML = renderMarkdown('      indented\n\n> ~~~\n>   nested\n> ~~~\n\n`inline`')
+    expect(host.querySelector('pre > code')?.textContent).toBe('  indented\n')
+    expect(host.querySelector('blockquote pre > code')?.textContent).toBe('  nested\n')
+    expect(host.querySelector('p > code')?.textContent).toBe('inline')
+    expect(host.querySelectorAll('pre')).toHaveLength(2)
+  })
+
   it('keeps table columns readable with min-width and horizontal scroll in base.css', () => {
     const baseCss = readFileSync(resolve(process.cwd(), 'src/styles/base.css'), 'utf8')
     expect(baseCss).toMatch(/\.prose\s+\.table-wrap\s*\{[^}]*overflow-x:\s*auto;/s)

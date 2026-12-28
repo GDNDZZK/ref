@@ -125,7 +125,14 @@ describe('UserBlock', () => {
     expect(wrapper.find('.text.shell.prose').exists()).toBe(true)
     expect(wrapper.find('.image-token').exists()).toBe(false)
   })
-  it('folds peer messages by default, strips envelope and renders rich content on expand', async () => {
+  it('strips the peer envelope and preserves rich content on expand', async (): Promise<void> => {
+    const ts = '  const answer = 42\n\n\tconsole.log(answer)'
+    const tree = [
+      `├── integration/plans/rc12-nowrap.md    ${'中文目录说明'.repeat(12)}末字`,
+      '│   └──\t子项',
+      '',
+      '└── 结束',
+    ].join('\n')
     const rawText = [
       '[Message from session "worker-1" (id ses_peer)]',
       'Summary **ready** with [docs](https://example.invalid/doc) and $x^2$:',
@@ -137,8 +144,12 @@ describe('UserBlock', () => {
       '| k | 1 |',
       '',
       '```ts',
-      'const answer = 42',
+      ts,
       '```',
+      '',
+      '~~~text',
+      tree,
+      '~~~',
       '',
       '```mermaid',
       'flowchart TD',
@@ -177,8 +188,16 @@ describe('UserBlock', () => {
     expect(wrapper.find('table').exists()).toBe(true)
     expect(wrapper.find('img.math-inline-svg').exists()).toBe(true)
     expect(wrapper.find('img.math-block-svg').exists()).toBe(true)
-    expect(wrapper.find('.code .language').text()).toBe('ts')
-    expect(wrapper.find('.code .source').text()).toContain('const answer = 42')
+    const cards = wrapper.findAll('.code')
+    expect(cards.map((card) => card.get('.language').text())).toEqual(['ts', 'text'])
+    const writeText = vi.fn<(text: string) => Promise<void>>().mockResolvedValue(undefined)
+    vi.stubGlobal('navigator', { clipboard: { writeText } })
+    for (const [index, source] of [ts, tree].entries()) {
+      const card = cards[index]!
+      expect(card.get('pre.source').element.textContent).toBe(source)
+      await card.get('.header button').trigger('click')
+      expect(writeText).toHaveBeenNthCalledWith(index + 1, source)
+    }
     expect(wrapper.find('.mermaid-block img.diagram').exists()).toBe(true)
 
     await wrapper.get('.session-header').trigger('click')

@@ -54,7 +54,9 @@ const { copied, copy } = useCopyFeedback(
   margin: 0;
   padding: 0 14px 12px;
   font: var(--code-font-size) / 1.45 var(--font-mono);
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
+  white-space: pre;
+  overflow-wrap: normal;
+  overflow-x: auto;
+  max-width: 100%;
 }
 </style>

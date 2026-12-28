@@ -56,6 +56,14 @@ function mountMermaidBlock(block: CodeBlock) {
   return wrapper
 }
 
+async function expectSourceAndCopy(wrapper: VueWrapper, text: string): Promise<void> {
+  expect(wrapper.get('pre.source').element.textContent).toBe(text)
+  const writeText = vi.fn<(text: string) => Promise<void>>().mockResolvedValue(undefined)
+  vi.stubGlobal('navigator', { clipboard: { writeText } })
+  await wrapper.get('.actions button:not(.view-toggle)').trigger('click')
+  expect(writeText).toHaveBeenCalledWith(text)
+}
+
 beforeEach(() => {
   localStorage.clear()
   mermaidCache.clear()
@@ -99,13 +107,14 @@ describe('MermaidBlock', () => {
     expect(wrapper.find('pre.source').exists()).toBe(false)
   })
 
-  it('toggles between rendered diagram and source code on click', async () => {
-    const wrapper = mountMermaidBlock(makeBlock())
+  it('toggles between rendered diagram and source code on click', async (): Promise<void> => {
+    const text = `flowchart TD\n  A[Start] --> B[${'x'.repeat(96)}]\n\n\tB --> C[End]`
+    const wrapper = mountMermaidBlock(makeBlock({ text }))
 
     expect(wrapper.find('img.diagram').exists()).toBe(true)
 
     await wrapper.get('button.view-toggle').trigger('click')
-    expect(wrapper.find('pre.source').exists()).toBe(true)
+    await expectSourceAndCopy(wrapper, text)
     expect(wrapper.find('img.diagram').exists()).toBe(false)
     expect(wrapper.get('button.view-toggle').text()).toBe('Diagram')
 
@@ -164,12 +173,12 @@ describe('MermaidBlock', () => {
     expect(document.body.querySelector('.scrim')).toBeNull()
   })
 
-  it('falls back to source with an error notice on invalid Mermaid syntax', () => {
-    const wrapper = mountMermaidBlock(makeBlock({ text: 'invalid mermaid syntax %%%%' }))
+  it('falls back to source with an error notice on invalid Mermaid syntax', async (): Promise<void> => {
+    const text = `invalid mermaid syntax %%%%\n\n  \t${'x'.repeat(96)}`
+    const wrapper = mountMermaidBlock(makeBlock({ text }))
 
     expect(wrapper.find('img.diagram').exists()).toBe(false)
-    expect(wrapper.find('pre.source').exists()).toBe(true)
-    expect(wrapper.find('pre.source').text()).toBe('invalid mermaid syntax %%%%')
+    await expectSourceAndCopy(wrapper, text)
     expect(wrapper.find('.error-banner').exists()).toBe(true)
     expect(wrapper.find('.error-banner').text()).toContain('Failed to render diagram')
   })

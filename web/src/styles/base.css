@@ -193,6 +193,13 @@ textarea:focus-visible {
   text-decoration: underline;
 }
 
+.prose pre {
+  white-space: pre;
+  overflow-wrap: normal;
+  overflow-x: auto;
+  max-width: 100%;
+}
+
 .prose code {
   font: 0.9em var(--font-mono);
   background: var(--code-background);
