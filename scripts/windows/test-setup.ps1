@@ -146,11 +146,13 @@ function New-TestInputs([string] $Directory, [string] $Root) {
         Copy-Item -LiteralPath "$PSScriptRoot\read-portable-evidence.ps1" -Destination $scripts.FullName
         return
     }
+    & {
+        param($Triple)
+        . "$PSScriptRoot\build-setup.ps1" -LoadFunctions
+        Assert-RustToolchain $Triple
+    } $Target
     $build = (New-Item -Type Directory "$env:RUNNER_TEMP\fixture-target").FullName
     $flag = 'CARGO_TARGET_' + $Target.Replace('-', '_').ToUpperInvariant() + '_RUSTFLAGS'
-    if ($env:RUSTFLAGS -or $env:CARGO_ENCODED_RUSTFLAGS -or $env:REF_SETUP_FIXTURE_ROOT -or (Test-Path "Env:$flag")) {
-        throw 'Unexpected compiler overrides'
-    }
     $env:REF_SETUP_FIXTURE_ROOT = $Root
     Set-Item "Env:$flag" '--cfg ref_setup_fixture'
     try {

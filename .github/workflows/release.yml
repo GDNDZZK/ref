@@ -127,22 +127,8 @@ jobs:
         env:
           TARGET: ${{ matrix.target }}
         run: |
-          $flag = 'CARGO_TARGET_' + $env:TARGET.Replace('-', '_').ToUpperInvariant() + '_RUSTFLAGS'
-          foreach ($name in $flag, 'CARGO_BUILD_RUSTFLAGS', 'RUSTFLAGS', 'CARGO_ENCODED_RUSTFLAGS',
-                   'REF_SETUP_FIXTURE_ROOT', 'RUSTC_WRAPPER', 'RUSTC_WORKSPACE_WRAPPER',
-                   'CARGO_BUILD_RUSTC_WRAPPER', 'CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER', 'REF_RELEASE_TARGET') {
-            if (Test-Path "Env:$name") { throw "Unexpected compiler override: $name" }
-          }
-          $dirs = @($env:CARGO_HOME ?? "$HOME\.cargo")
-          for ($dir = Get-Item .; $dir; $dir = $dir.Parent) { $dirs += Join-Path $dir.FullName '.cargo' }
-          foreach ($dir in $dirs) {
-            foreach ($config in 'config', 'config.toml') {
-              $path = Join-Path $dir $config
-              if ((Test-Path -LiteralPath $path) -and (Select-String -LiteralPath $path -Pattern 'rustflags|ref_setup_fixture|REF_RELEASE_TARGET|include|rustc.*wrapper')) {
-                throw "Unexpected Cargo compiler configuration: $path"
-              }
-            }
-          }
+          . ./scripts/windows/build-setup.ps1 -LoadFunctions
+          Assert-RustToolchain $env:TARGET
       - uses: Swatinem/rust-cache@v2
         if: runner.os != 'Windows'
         with:

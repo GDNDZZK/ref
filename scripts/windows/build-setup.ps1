@@ -24,6 +24,54 @@ param(
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
+# Hosted Windows jobs use rustup's stable native toolchain. Run before injecting fixture cfg.
+function Assert-RustToolchain([string] $Triple) {
+    $flags = 'CARGO_TARGET_' + $Triple.Replace('-', '_').ToUpperInvariant() + '_RUSTFLAGS'
+    $blocked = $flags, 'CARGO_BUILD_RUSTFLAGS', 'RUSTFLAGS', 'CARGO_ENCODED_RUSTFLAGS',
+               'RUSTC', 'CARGO_BUILD_RUSTC', 'RUSTC_WRAPPER', 'RUSTC_WORKSPACE_WRAPPER',
+               'CARGO_BUILD_RUSTC_WRAPPER', 'CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER',
+               'REF_SETUP_FIXTURE_ROOT', 'REF_RELEASE_TARGET'
+    foreach ($name in $blocked) {
+        if (Test-Path "Env:$name") { throw "Unexpected compiler override: $name" }
+    }
+
+    $homeDir = $env:CARGO_HOME ?? "$HOME\.cargo"
+    $bin = Join-Path $homeDir 'bin'
+    foreach ($tool in 'rustup', 'cargo', 'rustc') {
+        if ((Get-Command $tool).Source -ne (Join-Path $bin "$tool.exe")) {
+            throw "Expected rustup installation in Cargo home: $tool"
+        }
+    }
+    $active = rustup which rustc
+    if ($LASTEXITCODE -ne 0) { throw 'Cannot resolve active rustc' }
+    $stable = rustup which --toolchain "stable-$Triple" rustc
+    if ($LASTEXITCODE -ne 0 -or !$stable -or $active -ne $stable) { throw "Expected stable-$Triple" }
+
+    # Parse TOML keys, including quoted, escaped and dotted ones; never parse comments as policy.
+    $check = @'
+from pathlib import Path
+import sys, tomllib
+
+blocked = set(sys.argv[2:])
+cwd = Path.cwd()
+for folder in [Path(sys.argv[1]), *(p / '.cargo' for p in (cwd, *cwd.parents))]:
+    for name in ('config', 'config.toml'):
+        path = folder / name
+        try:
+            with path.open('rb') as file:
+                config = tomllib.load(file)
+        except FileNotFoundError:
+            continue
+        compiler = {'rustc', 'rustc-wrapper', 'rustc-workspace-wrapper', 'rustflags'}
+        if ('include' in config or compiler.intersection(config.get('build', {}))
+                or blocked.intersection(key.upper() for key in config.get('env', {}))
+                or any('rustflags' in options for options in config.get('target', {}).values())):
+            sys.exit(f'Unexpected Cargo compiler configuration: {path}')
+'@
+    python -I -c $check $homeDir @blocked
+    if ($LASTEXITCODE -ne 0) { throw 'Cannot approve Cargo compiler configuration' }
+}
+
 function Assert-Publisher([string] $Path) {
     # https://jrsoftware.org/inno-setup/downloads/verify
     $signature = Get-AuthenticodeSignature -LiteralPath $Path
