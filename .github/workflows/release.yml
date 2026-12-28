@@ -228,15 +228,37 @@ jobs:
           echo "REF_GUI_MERMAID_BUNDLE=$mermaid_bundle" >> "$GITHUB_ENV"
           echo "REF_GUI_MATH_BUNDLE=$math_bundle" >> "$GITHUB_ENV"
 
+      - uses: dtolnay/rust-toolchain@stable
+        if: runner.os == 'Windows'
+        with:
+          targets: ${{ matrix.target }}
+      - *production-config
       - uses: ./.github/actions/gui-deps
+      - name: Keep Git Bash link.exe out of the MSVC toolchain
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          mv /usr/bin/link.exe /usr/bin/link-gnu.exe
+          [[ "$(command -v link.exe)" == */VC/Tools/MSVC/* ]]
       # CMAKE_INSTALL_BINDIR=. puts ref-gui at the top of the install folder, see gui/cmake/Deploy.cmake.
       - uses: ./.github/actions/gui-build
         with:
-          cache-key: ci
-          cmake-args: -DCMAKE_INSTALL_BINDIR=. -DREF_GUI_BUILD_TESTS=OFF -DREF_GUI_DISPLAY_VERSION=${{ env.REF_GUI_DISPLAY_VERSION }} -DREF_GUI_REQUIRE_MERMAID=ON -DREF_GUI_MERMAID_BUNDLE=${{ env.REF_GUI_MERMAID_BUNDLE }} -DREF_GUI_REQUIRE_MATH=ON -DREF_GUI_MATH_BUNDLE=${{ env.REF_GUI_MATH_BUNDLE }}
+          cache-key: ${{ runner.os == 'Windows' && 'release' || 'ci' }}
+          cmake-args: >-
+            -DCMAKE_INSTALL_BINDIR=. -DREF_GUI_BUILD_TESTS=OFF -DREF_GUI_DISPLAY_VERSION=${{ env.REF_GUI_DISPLAY_VERSION }}
+            -DREF_GUI_REQUIRE_MERMAID=ON -DREF_GUI_MERMAID_BUNDLE=${{ env.REF_GUI_MERMAID_BUNDLE }}
+            -DREF_GUI_REQUIRE_MATH=ON -DREF_GUI_MATH_BUNDLE=${{ env.REF_GUI_MATH_BUNDLE }}
+            ${{ runner.os == 'Windows' && format('-DREF_GUI_RUST_TARGET={0}', matrix.target) || '' }}
       - name: Deploy the GUI
         shell: bash
         run: cmake --install "$REF_GUI_BUILD_DIR" --prefix "${RUNNER_TEMP//\\//}/gui-stage"
+      - name: Reject Windows development files in the staged GUI
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $unexpected = Get-ChildItem -LiteralPath "$env:RUNNER_TEMP\gui-stage" -Force -Recurse -File |
+            Where-Object Name -Match '\.lib$|^tst_install_gate|^ref[-_]win[-_]install|^ref-maint\.exe$'
+          if ($unexpected) { throw 'Unexpected development file in GUI deployment' }
       - name: Archive the staged GUI
         shell: bash
         run: COPYFILE_DISABLE=1 tar -C "${RUNNER_TEMP//\\//}/gui-stage" -cf gui-stage.tar .
@@ -358,6 +380,16 @@ jobs:
           ./scripts/windows/test-setup.ps1 -Target $env:TARGET -RealArchive -EvidenceOnly `
             -FixtureRoot "RefTest-$env:GITHUB_RUN_ID"
 
+      - uses: TheMrMilchmann/setup-msvc-dev@v4
+        if: runner.os == 'Windows' && (env.SETUP_MODE == 'test' || env.SETUP_MODE == 'publish')
+        with:
+          arch: ${{ runner.arch == 'ARM64' && 'arm64' || 'x64' }}
+      - name: Prepare Ninja for the standalone GUI gate
+        if: runner.os == 'Windows' && (env.SETUP_MODE == 'test' || env.SETUP_MODE == 'publish')
+        shell: pwsh
+        run: |
+          if (!(Get-Command ninja -ErrorAction SilentlyContinue)) { choco install ninja -y }
+          ninja --version
       - name: Build and exercise Setup and the pinned PortableGit archive
         if: runner.os == 'Windows' && (env.SETUP_MODE == 'test' || env.SETUP_MODE == 'publish')
         shell: pwsh

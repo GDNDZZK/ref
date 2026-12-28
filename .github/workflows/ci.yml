@@ -77,6 +77,15 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ env.TARGET }}
+      - uses: TheMrMilchmann/setup-msvc-dev@v4
+        with:
+          arch: x64
+      - name: Prepare Ninja for the standalone GUI gate
+        run: |
+          if (!(Get-Command ninja -ErrorAction SilentlyContinue)) { choco install ninja -y }
+          ninja --version
       - name: Check locked workspace metadata
         run: cargo metadata --locked --format-version 1 | Out-Null
       - name: Check Windows maintenance transactions
@@ -131,10 +140,15 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04, windows-2025, macos-26]
+        include:
+          - os: windows-2025
+            target: x86_64-pc-windows-msvc
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target || '' }}
       - uses: Swatinem/rust-cache@v2
       - uses: ./.github/actions/gui-deps
       - uses: ./.github/actions/web-install
@@ -155,7 +169,9 @@ jobs:
       - uses: ./.github/actions/gui-build
         with:
           cache-key: ci
-          cmake-args: -DREF_SERVER=${{ env.REF_SERVER_BIN }} -DREF_GUI_REQUIRE_MERMAID=ON -DREF_GUI_REQUIRE_MATH=ON
+          cmake-args: >-
+            -DREF_SERVER=${{ env.REF_SERVER_BIN }} -DREF_GUI_REQUIRE_MERMAID=ON -DREF_GUI_REQUIRE_MATH=ON
+            ${{ matrix.target && format('-DREF_GUI_RUST_TARGET={0}', matrix.target) || '' }}
 
       - name: Test
         shell: bash

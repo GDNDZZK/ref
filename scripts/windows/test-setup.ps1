@@ -35,7 +35,6 @@ function Wait-Result($Process, [int] $Seconds) {
 function New-Probe([string] $Directory) {
     # The Ctrl+C test allocates its own console; never signal the runner's console.
     @'
-#![cfg_attr(probe_gui, windows_subsystem="windows")]
 #[used]
 #[unsafe(link_section=".refver")]
 static STAMP: [u8; include_bytes!("stamp").len()] = *include_bytes!("stamp");
@@ -110,8 +109,23 @@ fn main() {
         rustc --edition=2024 --target $Target "$Directory\probe.rs" -o "$Directory\probe$version.exe"
         if ($LASTEXITCODE -ne 0) { throw 'Probe compilation failed' }
     }
-    rustc --edition=2024 --cfg probe_gui --target $Target "$Directory\probe.rs" -o "$Directory\gui.exe"
-    if ($LASTEXITCODE -ne 0) { throw 'GUI probe compilation failed' }
+}
+
+function New-GateProbe([string] $Directory, [string] $Build, [string] $Triple) {
+    cmake -S gui/tests/install_gate -B $Build -G Ninja -DCMAKE_BUILD_TYPE=Release "-DREF_GUI_RUST_TARGET=$Triple"
+    if ($LASTEXITCODE -ne 0) { throw 'GUI gate configuration failed' }
+    cmake --build $Build --target tst_install_gate
+    if ($LASTEXITCODE -ne 0) { throw 'GUI gate compilation failed' }
+
+    . "$PSScriptRoot\build-setup.ps1" -LoadFunctions
+    Assert-Machine "$Build\tst_install_gate.exe" $Triple
+    Copy-Item -LiteralPath "$Build\tst_install_gate.exe" -Destination "$Directory\gui.exe"
+    $crt = New-Item -Type Directory "$Directory\crt"
+    foreach ($dll in Get-ChildItem -LiteralPath "$Build\crt" -Filter '*.dll' -File) {
+        Assert-Machine $dll.FullName $Triple
+        Copy-Item -LiteralPath $dll.FullName -Destination $crt.FullName
+    }
+    if (!(Test-Path -LiteralPath "$Directory\crt\vcruntime140.dll" -PathType Leaf)) { throw 'Missing VC runtime' }
 }
 
 function Assert-ArchiveTool([string] $Path) {
@@ -155,6 +169,7 @@ function New-TestInputs([string] $Directory, [string] $Root) {
             if ($harness.Count -ne 1) { throw "Expected one $name test binary" }
             Copy-Item -LiteralPath $harness[0].executable -Destination "$Directory\$name.exe"
         }
+        New-GateProbe $Directory "$build\gate" $Target
     } finally {
         Remove-Item Env:REF_SETUP_FIXTURE_ROOT
         Remove-Item "Env:$flag"
@@ -432,7 +447,7 @@ function Invoke-SetupCase([string] $Exe, [string[]] $Arguments, [int] $Expected)
     if ($code -ne $Expected) { throw "$Exe exited $code; expected $Expected" }
 }
 
-function Invoke-Probe([string] $Exe, [string[]] $Arguments, [int] $Expected, [string] $Diagnostic) {
+function Invoke-Probe([string] $Exe, [string[]] $Arguments, [int] $Expected, [string] $Diagnostic, [int] $Seconds = 30) {
     $start = [Diagnostics.ProcessStartInfo]::new($Exe)
     $start.WorkingDirectory = $root
     $start.RedirectStandardInput = $true
@@ -446,7 +461,7 @@ function Invoke-Probe([string] $Exe, [string[]] $Arguments, [int] $Expected, [st
     $stderr = $child.StandardError.ReadToEndAsync()
     if ($Expected -eq 0x81234567) { $child.StandardInput.Write('pipe') }
     $child.StandardInput.Close()
-    if ((Wait-Result $child 30) -ne $Expected) { throw "Unexpected exit from $Exe ($($child.ExitCode))" }
+    if ((Wait-Result $child $Seconds) -ne $Expected) { throw "Unexpected exit from $Exe ($($child.ExitCode))" }
     $output = $stdout.GetAwaiter().GetResult()
     $err = $stderr.GetAwaiter().GetResult()
     if ([IO.Path]::GetFileName($Exe) -eq 'ref-maint.exe' -and
@@ -506,8 +521,9 @@ function New-FixtureArchive([int] $Version) {
     New-Item -Type Directory $base | Out-Null
     foreach ($name in 'ref.exe', 'ref-server.exe', 'ref-web.exe') { Copy-Item "$inputs\probe$Version.exe" "$base\$name" }
     Copy-Item "$inputs\gui.exe" "$base\ref-gui.exe"
+    Copy-Item -Path "$inputs\crt\*.dll" -Destination $base
     foreach ($name in 'README.md', 'README.zh-CN.md', 'LICENSE', 'docs\中文 file.md', 'Qt6Core.dll',
-             'Qt6Quick.dll', 'plugins\platforms\qwindows.dll', 'vcruntime140.dll', 'KF6SyntaxHighlighting.dll',
+             'Qt6Quick.dll', 'plugins\platforms\qwindows.dll', 'KF6SyntaxHighlighting.dll',
              'qml\org\kde\syntaxhighlighting\qmldir', 'qml\QtQuick\Controls\Basic\qmldir', 'qml\QtQuick\Dialogs\qmldir') {
         New-Item -Type File -Force -Path "$base\$name" -Value $name | Out-Null
     }
@@ -858,6 +874,27 @@ function Test-UnownedMessage([string] $App, [string] $Uninstaller) {
 }
 
 function Test-Preflight {
+    foreach ($component in '.ref-setup', 'deep\.ReF-SeTuP\nested') {
+        $reserved = "$root\reserved\$component"
+        $check = @('preflight', '--app', "$reserved\ref")
+        foreach ($create in $false, $true) {
+            $options = if ($create) { $check + '--create-root' } else { $check }
+            $report = Invoke-Probe "$inputs\ref-maint.exe" $options 13
+            if ($report -cnotmatch '^REFMAINT1 cmd=preflight code=13 field=app ' -or (Test-Path "$root\reserved")) {
+                throw 'Reserved component was not rejected before creating the parent'
+            }
+        }
+        Invoke-SetupCase $offline ($silent + "/ROOT=$reserved") $anyFailure
+        if ((Test-Path "$root\reserved") -or (Test-Path $fixtureKey)) { throw 'Reserved ancestor accepted' }
+    }
+    $near = "$root\.ref-setup-old"
+    Invoke-SetupCase $offline ($silent + "/ROOT=$near") 0
+    Assert-Generation "$near\ref" '0.0.1' $fixtureKey
+    Assert-Tree "$near\ref" $fixtureArchive
+    Invoke-Probe "$near\ref\ref-gui.exe" '--self-test' 0 | Out-Null
+    Invoke-Probe "$near\ref\ref-gui.exe" '--report' 42 | Out-Null
+    Uninstall-Test "$near\ref"
+
     $parent = "$root\shared"
     $argsBase = $silent + "/ROOT=$parent"
     Invoke-SetupCase (New-Fixture bad-report) $argsBase $anyFailure
@@ -1023,7 +1060,7 @@ function Invoke-OwnershipCase([string] $Setup, [string] $Target, [string] $Fixtu
 }
 
 function Invoke-ExactTest([string] $Binary, [string] $Name) {
-    $result = Invoke-Probe "$inputs\$Binary.exe" @('--exact', $Name, '--nocapture', '--color', 'never') 0
+    $result = Invoke-Probe "$inputs\$Binary.exe" @('--exact', $Name, '--nocapture', '--color', 'never') 0 -Seconds 300
     if ($result -cnotmatch "(?m)^test $([regex]::Escape($Name)) \.\.\. ok\r?$" -or
         $result -cnotmatch '(?m)^test result: ok\. 1 passed; 0 failed; 0 ignored;') {
         throw "$Name did not execute exactly once: $result"
@@ -1037,6 +1074,9 @@ function Test-Generations([string] $App) {
     [IO.File]::WriteAllText($mine, 'personal')
     $before = Read-UserPath
     $id = (Get-ItemProperty -LiteralPath $fixtureKey).RefInstallId
+    Invoke-ExactTest ref_win_install 'txn::tests::start_vectors'
+    Assert-Generation $App '0.0.1' $fixtureKey
+    Assert-Tree $App $fixtureArchive -Personal
     Invoke-ExactTest ownership managed_three_generations
     Assert-Generation $App '0.0.3' $fixtureKey
     Assert-UserPath $before (Read-UserPath) @()
@@ -1523,8 +1563,10 @@ function Test-Production {
     Assert-Generation $app $version $productionKey
     Assert-Tree $app $archive
     Assert-UserPath $before (Read-UserPath Environment) @("$app\.ref-setup\bin")
-    $display = Invoke-Probe "$app\.ref-setup\bin\ref.exe" '--version' 0
-    if (!$display.Contains($version)) { throw 'Wrong TUI version' }
+    foreach ($entry in 'ref.exe', 'ref-gui.exe', 'ref-server.exe', 'ref-web.exe', '.ref-setup\bin\ref.exe') {
+        $display = Invoke-Probe "$app\$entry" '--version' 0
+        if (!$display.Contains($version)) { throw "Wrong version from $entry" }
+    }
     Invoke-SetupCase $Setup $argsBase $anyFailure
     Assert-Tree $app $archive
     Uninstall-Test $app $productionKey
