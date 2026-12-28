@@ -1808,9 +1808,9 @@ mod tests {
         check_cost(&b);
 
         // No continuous observer: neither the event nor the raced snapshot is a baseline.
-        forward(&mut b, attach);
-        receive(&mut b, next);
-        receive(&mut b, snapshot);
+        forward(&mut b, attach.clone());
+        receive(&mut b, next.clone());
+        receive(&mut b, snapshot.clone());
         assert!(b.sessions["s"].attached && b.sessions["s"].queued.is_none());
         let stale = grant(&mut b, "m:0:0");
         let full = queue_event("s", json!(vec![json!({"id":"dup"}); MAX_QUEUE]));
@@ -1821,7 +1821,7 @@ mod tests {
         let frame = inspect(UpMessage::text(tail.to_string()), false).unwrap();
         assert!(matches!(b.apply(frame), Err(InspectError::Limit)));
         check_cost(&b);
-        forward(&mut b, detach);
+        forward(&mut b, detach.clone());
         assert_eq!(receive(&mut b, tail.clone()), tail);
         assert!(!b.sessions.contains_key("unknown"));
         check_cost(&b);
@@ -1829,6 +1829,80 @@ mod tests {
         receive(&mut b, full);
         assert_eq!(b.tracking.ids, MAX_QUEUE);
         check_cost(&b);
+
+        // A matching attach, not its request or a same-info event, ends the gap.
+        let mut b = bridge(false, false);
+        let info = json!({
+            "kind":"event", "session_id":"s", "event":{"type":"info", "info":live_info("s")}
+        });
+        forward(&mut b, attach.clone());
+        receive(&mut b, snapshot.clone());
+        forward(&mut b, detach);
+        receive(&mut b, info.clone());
+        assert!(!b.sessions["s"].attached && b.sessions["s"].queued.is_none());
+        check_cost(&b);
+        // Distinct keys: committing one must not retire another by order alone.
+        let signed = grant(&mut b, "m:0:0");
+        forward(&mut b, request(3, "pending:0:0"));
+        forward(&mut b, request(4, "held:0:0"));
+        let pending = b.pending[&3].generation.clone();
+        let held = b.pending[&4].generation.clone();
+        hold_completion(&mut b, 4);
+        forward(&mut b, attach.clone());
+        receive(&mut b, denied(2, BUSY));
+        assert!(b.store.current(&signed) && b.sessions["s"].queued.is_none());
+        forward(&mut b, attach.clone());
+        assert!(b.store.current(&signed));
+        receive(&mut b, info.clone());
+        receive(&mut b, success(5, snapshot["result"].clone())); // wrong id
+        assert!(b.sessions["s"].queued.is_none());
+        for old in [&signed, &pending, &held] {
+            assert!(b.store.current(old));
+        }
+        assert_eq!(receive(&mut b, snapshot.clone()), snapshot);
+        for old in [&signed, &pending, &held] {
+            assert!(!b.store.current(old));
+        }
+        assert!(b.sessions["s"].attached && b.sessions["s"].queued.as_ref().unwrap().is_empty());
+        check_cost(&b);
+        let replacement = grant(&mut b, "pending:0:0");
+        let late = receive(&mut b, answer(3));
+        assert_eq!(late["id"], 3);
+        assert_eq!(late["code"], UNBOUND);
+        let done = read(b.completed().await.unwrap());
+        assert_eq!(done["id"], 4);
+        assert_eq!(done["code"], UNBOUND);
+        assert!(b.store.current(&replacement));
+        forward(&mut b, attach.clone());
+        receive(&mut b, snapshot.clone());
+        assert!(b.store.current(&replacement));
+        check_cost(&b);
+
+        // A first baseline need not follow detach or be empty. A watch ACK
+        // supplies info, not the queue that was missed before observation.
+        for watched in [false, true] {
+            let mut b = bridge(false, false);
+            receive(&mut b, info.clone());
+            let old = grant(&mut b, "m:0:0");
+            if watched {
+                confirm_watch(&mut b);
+            }
+            assert!(b.store.current(&old) && b.sessions["s"].queued.is_none());
+            forward(&mut b, attach.clone());
+            let full = json!({"info":live_info("s"), "queued":[{"id":"n"}]});
+            receive(&mut b, success(2, json!({"snapshot":full})));
+            assert!(!b.store.current(&old));
+            assert_eq!(b.sessions["s"].queued.as_ref().unwrap()[0].id, "n");
+            check_cost(&b);
+
+            forward(&mut b, attach.clone());
+            receive(&mut b, next.clone());
+            let after_event = grant(&mut b, "m:0:0");
+            receive(&mut b, snapshot.clone());
+            assert!(b.store.current(&after_event));
+            assert_eq!(b.tracking.ids, 2);
+            check_cost(&b);
+        }
     }
 
     #[tokio::test]

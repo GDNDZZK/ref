@@ -1238,9 +1238,98 @@ async fn resubscribe_retires_stale_queue_grants() {
     first(fresh.get(&web, &cookie), GIF).await;
     first(other.get(&web, &cookie), GIF).await;
     first(remote.get(&web, &peer_cookie), GIF).await;
+
+    // Lose the only subscription. Regrant the neighbor *after* watch-off,
+    // which independently retires every unattached session's grants.
+    tab.request(watch(11, false)).await;
+    tab.send(ack(11)).await;
+    assert_eq!(tab.receive().await, ack(11));
+    let other = other_session(&mut tab).await;
+    let start = Instant::now();
+    let old = tab.link(12, STORED, GIF, false).await;
+    let tag = first(old.get(&web, &cookie), GIF).await;
+    revalidate(old.get(&web, &cookie), &tag).await;
+    let history = "history:0:0";
+    let past = tab.link(13, history, GIF, false).await;
+    let past_tag = first(past.get(&web, &cookie), GIF).await;
+    tab.ask(14, STORED, false).await;
+    let attach = json!({"id":15,"op":"attach","session_id":"session","foreground":true});
+    let reply = json!({
+        "kind":"response", "id":15, "ok":true,
+        "result":{"snapshot":{"info":info("session"), "queued":[]}}
+    });
+    tab.request(attach.clone()).await;
+    tab.send(reply.clone()).await;
+    assert_eq!(tab.receive().await, reply);
+    revoked(&web, &old, &cookie, &tag).await;
+    revoked(&web, &past, &cookie, &past_tag).await;
+    assert!(start.elapsed() < STEP_TIMEOUT);
+    tab.answer(14, GIF).await;
+    let late = tab.receive().await;
+    assert_eq!(late["id"], 14);
+    assert_eq!(late["ok"], false);
+    assert_eq!(late["code"], "preview_unbound");
+    assert!(late["result"].is_null());
+    first(other.get(&web, &cookie), GIF).await;
+    first(remote.get(&web, &peer_cookie), GIF).await;
+
+    // History is still eligible. Its fresh grant must survive both a known
+    // snapshot and a subsequent queue that doesn't mention the history mid.
+    let fresh = tab.link(16, history, GIF, false).await;
+    assert!(fresh.object != past.object);
+    let fresh_tag = first(fresh.get(&web, &cookie), GIF).await;
+    assert!(fresh_tag != past_tag);
+    tab.request(attach).await;
+    tab.send(reply.clone()).await;
+    assert_eq!(tab.receive().await, reply);
+    tab.send(empty.clone()).await;
+    assert_eq!(tab.receive().await, empty);
+    assert!(fresh.bind(&web).await == cookie);
+    revalidate(fresh.get(&web, &cookie), &fresh_tag).await;
+    let again = tab.link(17, history, GIF, false).await;
+    assert!(again.object == fresh.object && again.bind != fresh.bind);
+    revalidate(again.get(&web, &cookie), &fresh_tag).await;
 }
 
 async fn real_rpc(page: &mut Channel, request: Value) -> Value {
+    observed_rpc(page, request, None).await
+}
+
+fn same_projection(info: &Value, expected: &Value) {
+    for field in ["id", "agent", "cwd", "live"] {
+        assert!(
+            info[field] == expected[field],
+            "changed session projection: {field}"
+        );
+    }
+}
+
+// No competing invalidation may explain the old links disappearing at attach.
+fn check_gap_frame(frame: &Value, expected: &Value) {
+    let sid = &expected["id"];
+    match frame["kind"].as_str() {
+        Some("event") if frame["session_id"] == *sid => {
+            assert_eq!(frame["event"]["type"], "info");
+            same_projection(&frame["event"]["info"], expected);
+        }
+        Some("sessions") => {
+            let list = frame["sessions"].as_array().unwrap();
+            let info = list.iter().find(|s| s["id"] == *sid).unwrap();
+            same_projection(info, expected);
+        }
+        Some("history_changed") => {
+            let change = &frame["change"];
+            assert!(!(change["kind"] == "deleted" && change["session_id"] == *sid));
+            if change["session"]["id"] == *sid {
+                same_projection(&change["session"], expected);
+            }
+        }
+        Some("config_changed" | "response") => panic!("unexpected frame during observation gap"),
+        _ => {}
+    }
+}
+
+async fn observed_rpc(page: &mut Channel, request: Value, gap_info: Option<&Value>) -> Value {
     let data = serde_json::to_vec(&request).unwrap();
     let wire = page.seal(channel::Kind::Text, &data);
     page.ws.send(Message::binary(wire)).await.unwrap();
@@ -1248,7 +1337,18 @@ async fn real_rpc(page: &mut Channel, request: Value) -> Value {
         let frame: Value = serde_json::from_str(&page.next_text().await).unwrap();
         if frame["kind"] == "response" && frame["id"] == request["id"] {
             assert_eq!(frame["ok"], true);
+            if request["op"] == "get_image" {
+                assert_eq!(frame["result"].as_object().unwrap().len(), 1);
+            }
+            if let Some(info) = gap_info
+                && frame["result"]["session"]["id"] == info["id"]
+            {
+                same_projection(&frame["result"]["session"], info);
+            }
             return frame["result"].clone();
+        }
+        if let Some(info) = gap_info {
+            check_gap_frame(&frame, info);
         }
     }
 }
@@ -1493,6 +1593,134 @@ async fn v8_history_queue_and_restored_input() {
     history_round(true).await;
 }
 
+async fn gap_links(web: &Web, a: &mut Channel, get: &Value, info: &Value) -> (Link, String) {
+    let result = observed_rpc(a, get.clone(), Some(info)).await;
+    let bound: Link = serde_json::from_value(result["image"].clone()).unwrap();
+    let cookie = bound.bind(web).await;
+    let result = observed_rpc(a, get.clone(), Some(info)).await;
+    let unused: Link = serde_json::from_value(result["image"].clone()).unwrap();
+    assert!(unused.object == bound.object && unused.bind != bound.bind);
+    (unused, cookie)
+}
+
+async fn gap_withdrawal(
+    web: &Web,
+    a: &mut Channel,
+    b: &mut Channel,
+    session: &std::sync::Arc<Session>,
+) {
+    let sid = session.id.as_str();
+    let watch = real_rpc(a, json!({"id":8,"op":"watch_all","enabled":false})).await;
+    assert!(watch["sessions"][0]["id"] == sid);
+
+    // Synthetic live history, not a test of persistence or legacy records.
+    let image = ref_proto::ImageData::new("image/gif", STANDARD.encode(GIF));
+    let history = user_message(
+        ref_proto::MessageSource::Human,
+        "history".into(),
+        vec![image.clone()],
+    );
+    let hid = history.id.clone();
+    session.lock().messages.push(history);
+    let attach = json!({"id":9,"op":"attach","session_id":sid,"foreground":true});
+    let initial = real_rpc(a, attach.clone()).await;
+    let info = &initial["snapshot"]["info"];
+    assert!(info["id"] == sid && info["live"] == true);
+    assert!(initial["snapshot"]["queued"] == json!([]));
+    assert!(initial["snapshot"]["messages"][0]["id"] == hid);
+    real_rpc(a, json!({"id":10,"op":"detach","session_id":sid})).await;
+
+    let prompt = json!({
+        "id":11,"op":"prompt","session_id":sid,"text":"in gap","images":[image]
+    });
+    let queued = observed_rpc(a, prompt, Some(info)).await;
+    assert_eq!(queued["queued"], true);
+    let mid = queued["message_id"].as_str().unwrap();
+    assert!(mid != hid.as_str());
+    let (image_id, image) = {
+        let state = session.lock();
+        let message = state.queue.front().unwrap();
+        assert!(message.id == mid);
+        let part = message
+            .parts
+            .iter()
+            .position(|p| matches!(p, ref_proto::Part::Image { .. }));
+        let id = ref_proto::image_id(mid, part.unwrap(), 0);
+        let image = message.image(&id).unwrap().clone();
+        (id, image)
+    };
+    let get = json!({"id":12,"op":"get_image","session_id":sid,"image_id":image_id});
+    let history = json!({
+        "id":13,"op":"get_image","session_id":sid,"image_id":ref_proto::image_id(&hid, 1, 0)
+    });
+    let start = Instant::now();
+    let (unused, cookie) = gap_links(web, a, &get, info).await;
+    let response = unused.get(web, &cookie).send().await.unwrap();
+    assert_eq!(response.status(), 200);
+    let tag = cache_headers(&response);
+    assert!(STANDARD.encode(response.bytes().await.unwrap()) == image.data);
+    revalidate(unused.get(web, &cookie), &tag).await;
+    let (past, same_cookie) = gap_links(web, a, &history, info).await;
+    assert!(same_cookie == cookie);
+    let past_tag = first(past.get(web, &cookie), GIF).await;
+
+    let remove = json!({"id":3,"op":"remove_queued","session_id":sid,"message_id":mid});
+    let restored = real_rpc(b, remove).await;
+    assert_eq!(restored["removed"], true);
+    assert!(restored["images"][0]["data"] == image.data);
+    // B's success alone cannot invalidate the grant on unobserving A.
+    let response = unused.get(web, &cookie).send().await.unwrap();
+    assert_eq!(response.status(), 200);
+    assert!(cache_headers(&response) == tag);
+    assert!(STANDARD.encode(response.bytes().await.unwrap()) == image.data);
+    let attached = observed_rpc(a, attach.clone(), Some(info)).await;
+    same_projection(&attached["snapshot"]["info"], info);
+    assert!(attached["snapshot"]["queued"] == json!([]));
+    assert!(attached["snapshot"]["messages"][0]["id"] == hid);
+    revoked(web, &unused, &cookie, &tag).await;
+    revoked(web, &past, &cookie, &past_tag).await;
+    assert!(start.elapsed() < STEP_TIMEOUT);
+
+    let result = real_rpc(a, history.clone()).await;
+    let fresh: Link = serde_json::from_value(result["image"].clone()).unwrap();
+    assert!(fresh.object != past.object);
+    let fresh_tag = first(fresh.get(web, &cookie), GIF).await;
+    assert!(fresh_tag != past_tag);
+    let known = real_rpc(a, attach).await;
+    same_projection(&known["snapshot"]["info"], info);
+    assert!(known["snapshot"]["queued"] == json!([]));
+
+    // Drive a real queue back to empty under continuous coverage.
+    let prompt = json!({"id":4,"op":"prompt","session_id":sid,"text":"next"});
+    let next = real_rpc(b, prompt).await;
+    assert_eq!(next["queued"], true);
+    let remove = json!({
+        "id":5,"op":"remove_queued","session_id":sid,"message_id":next["message_id"]
+    });
+    assert_eq!(real_rpc(b, remove).await["removed"], true);
+    for count in [1, 0] {
+        loop {
+            let frame: Value = serde_json::from_str(&a.next_text().await).unwrap();
+            let session_event = frame["kind"] == "event" && frame["session_id"] == sid;
+            if session_event && frame["event"]["type"] == "queue" {
+                let messages = frame["event"]["messages"].as_array().unwrap();
+                assert_eq!(messages.len(), count);
+                if count == 1 {
+                    assert!(messages[0]["id"] == next["message_id"]);
+                }
+                break;
+            }
+            check_gap_frame(&frame, info);
+        }
+    }
+    assert!(fresh.bind(web).await == cookie);
+    revalidate(fresh.get(web, &cookie), &fresh_tag).await;
+    let result = real_rpc(a, history).await;
+    let again: Link = serde_json::from_value(result["image"].clone()).unwrap();
+    assert!(again.object == fresh.object && again.bind != fresh.bind);
+    revalidate(again.get(web, &cookie), &fresh_tag).await;
+}
+
 #[tokio::test]
 async fn real_cross_tab_queue_withdrawal() {
     const TOKEN: &str = "queue-test-only";
@@ -1568,6 +1796,7 @@ async fn real_cross_tab_queue_withdrawal() {
     }
     revoked(&web, &unused, &cookie, &tag).await;
     assert!(start.elapsed() < STEP_TIMEOUT);
+    gap_withdrawal(&web, &mut a, &mut b, &session).await;
     drop(busy);
     drop((a, b));
     running.hub.shutdown.cancel();
