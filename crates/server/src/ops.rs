@@ -259,7 +259,10 @@ pub async fn get_or_load(hub: &Arc<Hub>, id: &str) -> Result<Arc<Session>, Strin
 
 /// Queue an (incremental) save of the session; sessions that never had a message are skipped.
 pub fn persist(hub: &Hub, s: &Session) {
-    hub.store.save(s.persisted());
+    let snapshot = s.persisted();
+    #[cfg(test)]
+    tests::after_snapshot();
+    hub.store.save(snapshot);
 }
 
 /// Abort, persist and unload a live session; clients learn of the new history entry.
@@ -474,6 +477,101 @@ pub(crate) async fn reload_all_with_warnings(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::session::user_message;
+    use ref_proto::{MessageSource, Request};
+    use std::sync::mpsc;
+
+    thread_local! {
+        static PAUSE: std::cell::RefCell<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    pub(super) fn after_snapshot() {
+        if let Some((paused, resume)) = PAUSE.take() {
+            paused.send(()).unwrap();
+            resume.recv_timeout(SESSION_STOP_WAIT).unwrap();
+        }
+    }
+
+    async fn fixture() -> (Arc<Hub>, Arc<Session>) {
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/tmp")
+            .join(format!("ref-ops-{}", crate::util::random_hex(8)));
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let mut opts = crate::HubOptions::new(dir.clone());
+        opts.home = None;
+        opts.config_loader = Arc::new(|_| Config::default());
+        let hub = Hub::new(opts);
+        let options = CreateOpts {
+            cwd: dir.to_string_lossy().into_owned(),
+            agent: None,
+            model: None,
+            name: None,
+            unique_suffix: false,
+            parent: None,
+            must_report: false,
+            goal: None,
+        };
+        let s = create_session(&hub, options).await.unwrap_or_else(|_| panic!("create"));
+        s.lock().messages.push(user_message(
+            MessageSource::Human,
+            "keep".into(),
+            vec![],
+        ));
+        (hub, s)
+    }
+
+    #[tokio::test]
+    async fn late_save_cannot_restore_withdrawn_queue() {
+        let (hub, s) = fixture().await;
+        let conn = hub.add_conn();
+        conn.lock().hello = true;
+        let queued = user_message(MessageSource::Human, "withdraw".into(), vec![]);
+        s.lock().queue.push_back(queued.clone());
+        persist(&hub, &s);
+        assert!(hub.store.flush().is_ok());
+
+        let (paused, ready) = mpsc::channel();
+        let (resume, held) = mpsc::channel();
+        let old = {
+            let (hub, s) = (hub.clone(), s.clone());
+            std::thread::spawn(move || {
+                PAUSE.set(Some((paused, held)));
+                persist(&hub, &s);
+            })
+        };
+        ready.recv_timeout(SESSION_STOP_WAIT).unwrap();
+        // If the snapshot is protected, the withdrawal cannot pass this point
+        // until the old save is queued. Otherwise let it commit first.
+        let locked = s.state.try_lock().is_err();
+        if locked {
+            resume.send(()).unwrap();
+        }
+        let req = Request::RemoveQueued {
+            session_id: s.id.clone(),
+            message_id: queued.id.clone(),
+        };
+        let response = crate::api::handle(&hub, &conn, req).await;
+        if !locked {
+            resume.send(()).unwrap();
+        }
+        assert!(old.join().is_ok());
+        assert!(matches!(response, Ok(value) if value["removed"] == true));
+        let check = || {
+            let saved = hub.store.load(&s.id).unwrap_or_else(|_| panic!("history"));
+            assert!(saved.messages.len() == 1 && saved.messages[0].raw_text() == "keep");
+        };
+        check();
+        assert!(locked);
+        close_session(&hub, &s).await;
+        let reopened = get_or_load(&hub, &s.id).await.unwrap_or_else(|_| panic!("load"));
+        assert!(!Arc::ptr_eq(&s, &reopened));
+        s.lock().queue.push_back(queued);
+        persist(&hub, &s);
+        check();
+        shutdown_all(&hub).await;
+        check();
+    }
 
     #[test]
     fn resolve_model_without_configured_default_allows_empty_session() {

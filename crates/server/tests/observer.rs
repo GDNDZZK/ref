@@ -19,6 +19,9 @@ const FULL_TOKEN: &str = "full-secret";
 const OBSERVER_TOKEN: &str = "observer-secret";
 const PNG_BASE64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/q842iQAAAABJRU5ErkJggg==";
 
+// The depot's worker slots are process-wide. Keep independent cases out of each other's slots.
+static ATTACHMENT_FIXTURE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 async fn start_server(idle_timeout: i64) -> (ref_server::Running, String, std::path::PathBuf) {
     let m = mock(Arc::new(|_, _| Reply::Text("pong".into()))).await;
     let cfg = config(&m.url);
@@ -115,8 +118,189 @@ fn private_jpeg() -> ImageData {
 }
 
 #[tokio::test]
+async fn observer_never_receives_attachment_diagnostics() {
+    const ECHO: &str = "observer-private-echo";
+    const PUBLIC: &str = "HTTP 429: model request failed";
+    let _fixture = ATTACHMENT_FIXTURE.lock().await;
+    let m = mock(Arc::new(|_, body| {
+        let message = body["messages"].as_array().unwrap().last().unwrap();
+        let echo = format!("{ECHO} {}", message["content"]);
+        Reply::Status(429, json!({"error": {"message": echo}}).to_string())
+    }))
+    .await;
+    let mut cfg = config(&m.url);
+    cfg.providers
+        .get_mut("mock")
+        .unwrap()
+        .models
+        .get_mut("m")
+        .unwrap()
+        .images = true;
+    let (hub, work) = hub_with(cfg, "observer-errors", |o| o.retry_limit = Some(2));
+    let s = session(&hub, &work, MAIN_SESSION, BUILD).await;
+    let owner = hello_conn(&hub);
+    let watch = hello_conn(&hub);
+    watch.lock().readonly = true;
+    call(&hub, &watch, Request::WatchAll { enabled: true }).await;
+    let req = Request::Prompt {
+        session_id: s.id.clone(),
+        text: "inspect [Image 1]".into(),
+        images: vec![ImageData::new("image/png", PNG_BASE64)],
+    };
+    call(&hub, &owner, req).await;
+    wait_idle(&s).await;
+    assert_eq!(m.count(), 2);
+    assert!(m.bodies().iter().all(|body| body.to_string().contains("data:image/")));
+    let frames = watch.out.drain();
+    let visible = serde_json::to_string(&frames).unwrap_or_else(|_| panic!("observer events"));
+    for needle in [ECHO, "data:image/", PNG_BASE64, "file:///", "blob:v1:"] {
+        assert!(!visible.contains(needle), "observer echo");
+    }
+    assert!(frames.iter().any(|frame| matches!(
+        frame, ServerFrame::Event { event: SessionEvent::Error { text }, .. } if text == PUBLIC
+    )));
+    assert!(frames.iter().any(|frame| matches!(
+        frame, ServerFrame::Event { event: SessionEvent::Info { info }, .. }
+        if matches!(&info.status, ref_proto::SessionStatus::Retrying { error, .. } if error == PUBLIC)
+    )));
+    let reconnected = hello_conn(&hub);
+    reconnected.lock().readonly = true;
+    let attached = call(&hub, &reconnected, attach_request(&s, None)).await;
+    assert!(attached["snapshot"]["info"]["last_error"] == PUBLIC);
+    let req = Request::Messages {
+        session_id: s.id.clone(),
+        before: None,
+        start_seq: Some(0),
+        end_seq: None,
+        limit: None,
+    };
+    let page = call(&hub, &reconnected, req).await;
+    assert!(page["messages"].as_array().unwrap().last().unwrap()["error"] == PUBLIC);
+    ref_server::ops::close_session(&hub, &s).await;
+    let saved = hub.store.load(&s.id).unwrap_or_else(|_| panic!("history"));
+    assert!(saved.info.last_error.as_deref() == Some(PUBLIC));
+    assert!(saved.messages.last().unwrap().error.as_deref() == Some(PUBLIC));
+}
+
+// Non-RGBA input makes it possible to distinguish rebuilding from ancillary chunk removal.
+fn animation(webp: bool, metadata: bool) -> Vec<u8> {
+    let pixels = [[10, 255, 0, 0, 20, 255, 30, 255], [80, 255, 90, 255, 0, 0, 100, 255]];
+    let mut bytes = Vec::new();
+    if !webp {
+        let mut encoder = png::Encoder::new(&mut bytes, 2, 2);
+        encoder.set_color(png::ColorType::GrayscaleAlpha);
+        encoder.set_animated(2, 3).unwrap();
+        encoder.set_dispose_op(png::DisposeOp::Background).unwrap();
+        if metadata {
+            encoder.add_text_chunk("Comment".into(), "private!".into()).unwrap();
+        }
+        let mut writer = encoder.write_header().unwrap();
+        for (i, frame) in pixels.iter().enumerate() {
+            writer.set_frame_delay(1 + i as u16, 10).unwrap();
+            writer.write_image_data(frame).unwrap();
+        }
+        writer.finish().unwrap();
+        return bytes;
+    }
+    bytes.extend_from_slice(b"RIFF\0\0\0\0WEBPVP8X\x0a\0\0\0\x12\0\0\0\x01\0\0\x01\0\0");
+    bytes.extend_from_slice(b"ANIM\x06\0\0\0\0\0\0\0\x03\0");
+    for (i, frame) in pixels.iter().enumerate() {
+        let rgba = image::RgbaImage::from_fn(2, 2, |x, y| {
+            let j = 2 * (x + 2 * y) as usize;
+            image::Rgba([frame[j], frame[j], frame[j], frame[j + 1]])
+        });
+        let mut still = std::io::Cursor::new(Vec::new());
+        rgba.write_to(&mut still, image::ImageFormat::WebP).unwrap();
+        let chunk = &still.get_ref()[12..];
+        bytes.extend_from_slice(b"ANMF");
+        bytes.extend_from_slice(&(16 + chunk.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(b"\0\0\0\0\0\0\x01\0\0\x01\0\0");
+        bytes.extend_from_slice(&[100 + 100 * i as u8, 0, 0, 3]);
+        bytes.extend_from_slice(chunk);
+    }
+    if metadata {
+        bytes[20] |= 0x0c;
+        bytes.extend_from_slice(b"EXIF\x08\0\0\0private!XMP \x08\0\0\0private!");
+    }
+    let len = (bytes.len() - 8) as u32;
+    bytes[4..8].copy_from_slice(&len.to_le_bytes());
+    bytes
+}
+
+fn animation_frames(bytes: &[u8], webp: bool) -> Vec<image::Frame> {
+    use image::AnimationDecoder;
+    let input = std::io::Cursor::new(bytes);
+    let frames = if webp {
+        image::codecs::webp::WebPDecoder::new(input).unwrap().into_frames()
+    } else {
+        image::codecs::png::PngDecoder::new(input).unwrap().apng().unwrap().into_frames()
+    };
+    frames.collect_frames().unwrap_or_else(|_| panic!("frame decode"))
+}
+
+#[tokio::test]
+async fn observer_animations_are_reencoded() {
+    let _fixture = ATTACHMENT_FIXTURE.lock().await;
+    let (running, url, work) = start_server(-1).await;
+    let s = session(&running.hub, &work, MAIN_SESSION, BUILD).await;
+    let connect = || async {
+        let (ws, _) = tokio_tungstenite::connect_async(url.as_str())
+            .await
+            .unwrap_or_else(|_| panic!("connect"));
+        ws
+    };
+    let mut owner = connect().await;
+    let mut observer = connect().await;
+    for (ws, token) in [(&mut owner, FULL_TOKEN), (&mut observer, OBSERVER_TOKEN)] {
+        send(ws, 1, hello_req(&work, Some(token), vec![])).await;
+        assert!(response_coded(ws, 1, &mut vec![]).await.0);
+    }
+    for (webp, metadata) in [(false, false), (true, false), (false, true), (true, true)] {
+        let source = animation(webp, metadata);
+        let mime = if webp { "image/webp" } else { "image/png" };
+        let original = ImageData::new(mime, STANDARD.encode(&source));
+        let req = Request::Prompt {
+            session_id: s.id.clone(),
+            text: "look [Image 1]".into(),
+            images: vec![original.clone()],
+        };
+        send(&mut owner, 2, req).await;
+        let (ok, sent, _, _) = response_coded(&mut owner, 2, &mut vec![]).await;
+        assert!(ok);
+        wait_idle(&s).await;
+        let get = Request::GetImage {
+            session_id: s.id.clone(),
+            image_id: ref_proto::image_id(sent["message_id"].as_str().unwrap(), 1, 0),
+        };
+        send(&mut owner, 3, get.clone()).await;
+        let (ok, full, _, _) = response_coded(&mut owner, 3, &mut vec![]).await;
+        assert!(ok && full["image"] == json!(original));
+        send(&mut observer, 3, get).await;
+        let (ok, result, _, _) = response_coded(&mut observer, 3, &mut vec![]).await;
+        assert!(ok);
+        let image = &result["image"];
+        assert!(image["mime"] == "image/png" && image["id"].is_null() && image["size"].is_null());
+        let bytes = STANDARD
+            .decode(image["data"].as_str().unwrap())
+            .unwrap_or_else(|_| panic!("invalid display data"));
+        assert!(bytes.len() <= 20 << 20 && bytes[25] == png::ColorType::Rgba as u8);
+        assert!(!bytes.windows(8).any(|w| w == b"private!"));
+        assert!(bytes.windows(12).any(|w| w == b"acTL\0\0\0\x02\0\0\0\x03"));
+        let input = animation_frames(&source, webp);
+        let display = animation_frames(&bytes, false);
+        assert!(input.len() == 2 && display.len() == 2);
+        for (a, b) in input.iter().zip(&display) {
+            assert!(a.buffer() == b.buffer() && a.delay() == b.delay());
+        }
+    }
+    running.hub.shutdown.cancel();
+    assert!(running.task.await.is_ok());
+}
+
+#[tokio::test]
 async fn observer_bound_attachment() {
     let (running, url, work) = start_server(-1).await;
+    let _fixture = ATTACHMENT_FIXTURE.lock().await;
     let hub = &running.hub;
     let s = session(hub, &work, MAIN_SESSION, BUILD).await;
     let owner = hello_conn(hub);
@@ -256,6 +440,7 @@ fn observer_attachment_rechecks_after_io() {
 
 async fn attachment_races() {
     use ref_server::api::handle;
+    let _fixture = ATTACHMENT_FIXTURE.lock().await;
 
     let (_mock, hub, _, s) = run_turn(
         Arc::new(|_, _| Reply::Text("ok".into())),
@@ -265,6 +450,36 @@ async fn attachment_races() {
     let owner = hello_conn(&hub);
     let observer = hello_conn(&hub);
     observer.lock().readonly = true;
+    // The only await in an old inline history read is the disk lookup. Change
+    // the same physical row after the worker finishes but before polling again.
+    let mut inline = ref_server::session::user_message(
+        MessageSource::Human,
+        "inline".into(),
+        vec![ImageData::new("image/png", PNG_BASE64)],
+    );
+    let get = Request::GetImage {
+        session_id: s.id.clone(),
+        image_id: ref_proto::image_id(&inline.id, 1, 0),
+    };
+    let mut p = s.persisted();
+    p.messages.push(inline.clone());
+    hub.store.save(p);
+    assert!(hub.store.flush().is_ok());
+    s.lock().window_start_seq = 1;
+    let mut read = std::pin::pin!(handle(&hub, &observer, get.clone()));
+    assert!(futures_util::poll!(&mut read).is_pending());
+    tokio::task::spawn_blocking(|| ()).await.unwrap();
+    let ref_proto::Part::Image { image, .. } = &mut inline.parts[1] else {
+        panic!("inline fixture");
+    };
+    image.size = Some(1);
+    let mut p = s.persisted();
+    p.window_start_seq = 0;
+    p.messages.push(inline);
+    hub.store.save(p);
+    assert!(hub.store.flush().is_ok());
+    assert!(matches!(read.await, Err(e) if e.code.is_none()));
+    s.lock().window_start_seq = 0;
     for close in [false, true] {
         let req = Request::Prompt {
             session_id: s.id.clone(),
@@ -278,6 +493,12 @@ async fn attachment_races() {
             session_id: s.id.clone(),
             image_id: ref_proto::image_id(mid, 1, 0),
         };
+        let mut changed = std::pin::pin!(handle(&hub, &observer, get.clone()));
+        assert!(futures_util::poll!(&mut changed).is_pending());
+        tokio::task::spawn_blocking(|| ()).await.unwrap();
+        s.lock().messages[0].role = ref_proto::Role::Assistant;
+        assert!(matches!(changed.await, Err(e) if e.code.is_none()));
+        s.lock().messages[0].role = ref_proto::Role::User;
         let (release, held) = std::sync::mpsc::channel();
         let worker = tokio::task::spawn_blocking(move || held.recv_timeout(TIMEOUT).unwrap());
         let mut read = std::pin::pin!(handle(&hub, &observer, get.clone()));
@@ -294,6 +515,67 @@ async fn attachment_races() {
         assert!(matches!(read.await, Err(e) if e.code.is_none()));
         assert!(matches!(handle(&hub, &observer, get).await, Err(e) if e.code.is_none()));
     }
+}
+
+#[tokio::test]
+async fn before_rejects_withdrawn_tail() {
+    use ref_server::api::handle;
+    use ref_server::ops::{close_session, get_or_load, persist};
+    use ref_server::session::user_message;
+
+    let (_mock, hub, _, s) = run_turn(
+        Arc::new(|_, _| Reply::Text("ok".into())),
+        "observer-tail",
+    )
+    .await;
+    let owner = hello_conn(&hub);
+    let observer = hello_conn(&hub);
+    observer.lock().readonly = true;
+    let human = |text: &str| user_message(MessageSource::Human, text.into(), vec![]);
+    let prefix = human("prefix");
+    let summary = user_message(MessageSource::Compaction, "summary".into(), vec![]);
+    let hidden = user_message(
+        MessageSource::Human,
+        "withdrawn".into(),
+        vec![ImageData::new("image/png", PNG_BASE64)],
+    );
+    let tail = human("tail");
+    s.lock().messages = vec![human("first"), prefix.clone(), summary, hidden.clone(), tail.clone()];
+    persist(&hub, &s);
+    assert!(hub.store.flush().is_ok());
+    {
+        let mut st = s.lock();
+        st.window_start_seq = 2;
+        st.messages.drain(..2);
+    }
+    let page = |before: Option<String>| Request::Messages {
+        session_id: s.id.clone(),
+        start_seq: before.is_none().then_some(0),
+        end_seq: None,
+        before,
+        limit: None,
+    };
+    let mut range = std::pin::pin!(handle(&hub, &observer, page(None)));
+    assert!(futures_util::poll!(&mut range).is_pending());
+    // Stage the interval between truncation and asynchronous disk catch-up.
+    s.lock().messages.truncate(1);
+    for conn in [&owner, &observer] {
+        let first = call(&hub, conn, page(Some(prefix.id.clone()))).await;
+        assert!(first["start_seq"] == 0 && first["end_seq"] == 1);
+        let stale = page(Some(tail.id.clone()));
+        assert!(handle(&hub, conn, stale).await.is_err());
+        let image = Request::GetImage {
+            session_id: s.id.clone(),
+            image_id: ref_proto::image_id(&hidden.id, 1, 0),
+        };
+        assert!(matches!(handle(&hub, conn, image).await, Err(e) if e.code.is_none()));
+    }
+    assert!(range.await.is_err());
+    close_session(&hub, &s).await;
+    let reopened = get_or_load(&hub, &s.id).await.unwrap_or_else(|_| panic!("reopen"));
+    assert!(!Arc::ptr_eq(&s, &reopened));
+    let all = call(&hub, &owner, page(None)).await;
+    assert!(all["end_seq"] == 3 && !all.to_string().contains("withdrawn"));
 }
 
 #[tokio::test]
