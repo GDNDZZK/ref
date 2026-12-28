@@ -24,6 +24,8 @@ const BUSY: &str = "preview_busy";
 const TIMEOUT: &str = "preview_timeout";
 const INVALID: &str = "preview_invalid_image";
 const UNAVAILABLE: &str = "preview_unavailable";
+const MISSING: &str = "attachment_missing";
+const DAMAGED: &str = "attachment_damaged";
 
 pub(crate) struct PendingImage {
     pub(crate) id: u64,
@@ -368,7 +370,7 @@ impl ImageBridge {
         let denied = frame.ok == Some(false)
             && matches!(
                 frame.code.as_deref(),
-                Some("preview_permission" | UNBOUND | ERR_READ_ONLY)
+                Some("preview_permission" | UNBOUND | ERR_READ_ONLY | MISSING | DAMAGED)
             );
         if let Some(generation) = self.discarded.remove(&id) {
             if denied {
@@ -380,7 +382,11 @@ impl ImageBridge {
             if frame.ok == Some(true) {
                 return Ok(self.convert(request, message));
             }
-            let code = image_code(frame.code.as_deref());
+            let code = if frame.ok == Some(false) {
+                image_code(frame.code.as_deref())
+            } else {
+                UNAVAILABLE
+            };
             let code = if !denied {
                 self.stale(&request).unwrap_or(code)
             } else if self.store.deny(&request.generation) {
@@ -730,7 +736,15 @@ fn parse_image(id: u64, message: UpMessage) -> Result<ImageData, &'static str> {
 
 fn image_code(code: Option<&str>) -> &'static str {
     [
-        ERR_READ_ONLY, UNBOUND, BUSY, TIMEOUT, INVALID, "preview_limit", "preview_permission",
+        ERR_READ_ONLY,
+        UNBOUND,
+        BUSY,
+        TIMEOUT,
+        INVALID,
+        MISSING,
+        DAMAGED,
+        "preview_limit",
+        "preview_permission",
         "preview_redirect",
     ]
     .into_iter()

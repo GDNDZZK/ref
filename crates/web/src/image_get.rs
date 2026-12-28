@@ -462,6 +462,7 @@ impl ImageStore {
             && (request.retry || old.digest != digest || old.mime != mime)
         {
             tunnel.objects.remove(&old.object);
+            tunnel.codes.retain(|_, code| !Arc::ptr_eq(&code.key, &generation.key));
             entry.version = None;
         }
         let version = entry.version.get_or_insert_with(|| {

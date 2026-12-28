@@ -276,6 +276,7 @@ async fn roundtrip_and_revalidate() {
     assert_ne!(retry.path(), new.path());
     deny(new.get(&web, &cookie)).await;
     assert_eq!(retry.bind(&web).await, cookie);
+    deny(new.post(&web)).await;
 }
 
 #[tokio::test]
@@ -362,6 +363,36 @@ async fn invalidations_and_late_frames() {
     tab.ask(6, STORED, false).await;
     tab.answer(6, b"<svg/>").await;
     assert_eq!(tab.receive().await["code"], "preview_invalid_image");
+}
+
+#[tokio::test]
+async fn missing_attachment_invalidates_only_its_grant() {
+    let env = Env::new("images-missing");
+    let (web, listener) = start(&env, &[]).await;
+    let mut tab = Tab::open(&web, &listener, false).await;
+    let other = tab.link(2, "message:1:0", GIF, false).await;
+    let cookie = other.bind(&web).await;
+    let other_tag = first(other.get(&web, &cookie), GIF).await;
+    for (id, code) in [(10, "attachment_missing"), (20, "attachment_damaged")] {
+        let old = tab.link(id, STORED, GIF, false).await;
+        let tag = first(old.get(&web, &cookie), GIF).await;
+        tab.ask(id + 2, STORED, false).await;
+        tab.ask(id + 1, STORED, false).await;
+        tab.reject(id + 1, code, code).await;
+        deny(old.post(&web)).await;
+        deny(old.get(&web, &cookie)).await;
+        deny(old.get(&web, &cookie).header("If-None-Match", tag.as_str())).await;
+        tab.answer(id + 2, GIF).await;
+        assert_eq!(tab.receive().await["code"], "preview_unbound");
+        revalidate(other.get(&web, &cookie), &other_tag).await;
+
+        tab.ask(id + 3, STORED, false).await;
+        let fresh = tab.link(id + 4, STORED, GIF, false).await;
+        tab.reject(id + 3, code, "preview_unbound").await;
+        assert!(fresh.object != old.object);
+        assert!(fresh.bind(&web).await == cookie);
+        assert!(first(fresh.get(&web, &cookie), GIF).await != tag);
+    }
 }
 
 #[tokio::test]
