@@ -1238,6 +1238,15 @@ begin
   end;
 end;
 
+#ifdef RefSetupTest
+procedure InjectGitRace(Mode: String);
+begin
+  if not InstallPlan.WantPortable or not PathFailure(Mode) then exit;
+  if not RegWriteStringValue(HKCU, PathMachineKey, 'TOOLSDIR', '{#FixtureRoot}\late-git') then
+    RaiseException('Could not simulate a change in persistent Git selection.');
+end;
+#endif
+
 function RegisterShortcuts(Desktop, Menu, Added: Boolean): Boolean;
 var
   Report: TMaintReport;
@@ -1269,6 +1278,9 @@ begin
     exit;
   end;
   if Length(Paths.Requested) <> 0 then begin
+#ifdef RefSetupTest
+    InjectGitRace('git-after');
+#endif
     if CheckGitSelection(InstallPlan) <> '' then begin
       { No write attempted: release only this transaction's intent. }
       if ConfirmPath(False) then RegistrationFailure(CustomMessage('GitChanged'), False, False);
@@ -1296,6 +1308,9 @@ var
 begin
   if not InitializeProduct then exit;
   if InstallPlan.WantPortable then begin
+#ifdef RefSetupTest
+    InjectGitRace('git-before');
+#endif
     StagedGitId := GitProgramId(PendingGit.Root, GitWrapper);
     StagedBashId := GitProgramId(PendingGit.Root, GitShell);
     StageError := CheckGitSelection(InstallPlan);
