@@ -34,7 +34,7 @@ jobs:
           RUSTUP_TOOLCHAIN: stable
           REF_VERSION: 0.3.0-rc.11
         run: |
-          cargo build --locked -p ref-server --bin ref-server --example bash_restart *> $null
+          cargo build --quiet --locked -p ref-server --bin ref-server --example bash_restart
           if ($LASTEXITCODE -ne 0) { throw 'Diagnostic build failed' }
 
       - name: Offline restart controls
