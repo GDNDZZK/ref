@@ -1,276 +1,669 @@
-# Checks every push and pull request: formatting, clippy and Rust tests on Linux, macOS and Windows,
-# the web frontend checks and the GUI build and tests.
-name: CI
-
+# Temporary diagnostic only. D selects the workflow; both arms execute its pinned parent P.
+name: RC12 migration timing
 on:
   push:
-    branches: ["**", "!release-meta"]
-  pull_request:
-
-# A newer push to the same branch cancels the older run.
-concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
-
+    branches: [validation/rc12-migration-timeout]
 permissions:
   contents: read
-
 env:
-  CARGO_TERM_COLOR: always
-  MACOSX_DEPLOYMENT_TARGET: "15.0"
-
+  F: 'b8471341ac78fd60e3c1eceb3ee7bc6995420b79'
+  P: &probe 'c892e21cdb7a64160bb506e66b85b8a701510318'
+  CARGO_TERM_COLOR: never
+defaults:
+  run:
+    shell: bash
 jobs:
-  lint:
-    name: fmt + clippy
+  migration:
+    if: >-
+      github.repository == 'GDNDZZK/ref' && github.event_name == 'push' &&
+      github.ref_type == 'branch' && github.ref == 'refs/heads/validation/rc12-migration-timeout' &&
+      github.event.deleted == false
     runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/web-build
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo fmt --all --check
-      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-
-  test:
-    name: test (${{ matrix.os }})
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-24.04, macos-26, windows-2025]
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/web-build
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      # --no-fail-fast: run every crate's tests and report all failures at once.
-      - name: Test
-        shell: bash
-        run: |
-          set -o pipefail
-          cargo test --workspace --locked --no-fail-fast 2>&1 | tee test.log
-
-      # Repeats the output of every failed test at the end of the log, in the run summary and
-      # as an error annotation on the run page (annotations are readable without logging in).
-      - name: Show failed tests
-        if: failure()
-        shell: bash
-        run: |
-          # cargo prints each binary's failure details between two `failures:` lines.
-          awk '/^failures:$/ { inside = !inside; next } inside' test.log > failures.txt || true
-          cat failures.txt
-          { echo '### Failed tests (${{ matrix.os }})'; echo '```'; cat failures.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
-          msg=$(head -c 60000 failures.txt)
-          msg=${msg//'%'/'%25'}; msg=${msg//$'\r'/'%0D'}; msg=${msg//$'\n'/'%0A'}
-          echo "::error title=Failed tests (${{ matrix.os }})::$msg"
-
-  windows-setup:
-    name: Windows Setup (offline fixtures)
-    runs-on: windows-2025
-    timeout-minutes: 90
-    env:
-      TARGET: x86_64-pc-windows-msvc
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
         with:
+          ref: *probe
+          fetch-depth: 2
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ env.TARGET }}
-      - uses: TheMrMilchmann/setup-msvc-dev@v4
-        with:
-          arch: x64
-      - name: Prepare Ninja for the standalone GUI gate
+      - name: Verify source and parent environment
+        id: source
+        run: &verify |
+          set -euo pipefail
+          exec 2>/dev/null
+          [[ $EUID -ne 0 && $GITHUB_SHA =~ ^[0-9a-f]{40}$ && $GITHUB_JOB == migration ]]
+          [[ $GITHUB_RUN_ID =~ ^[0-9]+$ && $GITHUB_RUN_ATTEMPT == 1 ]]
+          [[ $(git rev-parse HEAD) == "$P" && $(git show -s --format=%P HEAD) == "$F" ]]
+          file=crates/server/src/subscription_store.rs
+          delta=$(git diff --name-status "$F" "$P")
+          [[ $delta == $'M\t'"$file" && $(git rev-parse "$P:$file") == c104ec2683414553eb4b2656c749ad808ff4de3b ]]
+          status=$(git status --porcelain=v1 --ignored --untracked-files=all)
+          [[ -z $status && $CARGO_TERM_COLOR == never ]]
+          for name in ${!REF_@} ${!OPENCODE_@} ${!RUST_TEST_@} ${!CARGO_PROFILE_@} ${!CARGO_BUILD_@} \
+                      ${!CARGO_TARGET_@} ${!CARGO_REGISTRIES_@} ${!CARGO_REGISTRY_@} ${!CARGO_SOURCE_@} \
+                      RUSTC RUSTFLAGS CARGO_ENCODED_RUSTFLAGS RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER \
+                      RUSTC_BOOTSTRAP CARGO_INCREMENTAL RUSTDOCFLAGS CARGO_ENCODED_RUSTDOCFLAGS \
+                      RUST_LIB_BACKTRACE RUST_TEST_THREADS RUST_TEST_NOCAPTURE REF_TEST_MIGRATION_TIMING \
+                      GH_TOKEN GITHUB_TOKEN LD_PRELOAD; do
+            [[ ! -v $name ]]
+          done
+          [[ ${CARGO_HOME:-$HOME/.cargo} == "$HOME/.cargo" ]]
+          d=$PWD
+          while :; do
+            for config in "$d"/.cargo/config{,.toml} "$HOME"/.cargo/{config,credentials}{,.toml}; do
+              [[ ! -e $config && ! -L $config ]]
+            done
+            [[ $d != / ]] || break
+            d=$(dirname "$d")
+          done
+          echo "D=$GITHUB_SHA P=$P F=$F run=$GITHUB_RUN_ID attempt=1 job=migration"
+      - name: Select reviewed Rust toolchain
         run: |
-          if (!(Get-Command ninja -ErrorAction SilentlyContinue)) { choco install ninja -y }
-          ninja --version
-      - &windows-toolchain
-        name: Check the Windows Rust toolchain
-        if: runner.os == 'Windows'
-        shell: pwsh
-        env:
-          TRIPLE: ${{ matrix.target || env.TARGET }}
+          set -euo pipefail
+          rustup toolchain install 1.101.0 --profile minimal --no-self-update >/dev/null 2>&1
+      - name: Prepare private diagnostic reader
+        id: private
         run: |
-          . ./scripts/windows/build-setup.ps1 -LoadFunctions
-          Assert-RustToolchain $env:TRIPLE
-      - name: Check locked workspace metadata
-        run: cargo metadata --locked --format-version 1 | Out-Null
-      - name: Check Windows maintenance transactions
-        run: cargo test --locked -p ref-win-install --features maint-cli --target $env:TARGET
-      - name: Check ZIP and Setup release metadata
-        run: python .github/scripts/sync-release-meta.py --self-test
-      - name: Install verified Inno Setup 7.1.1 (x86)
-        run: ./scripts/windows/build-setup.ps1 -InstallCompiler "$env:RUNNER_TEMP\inno"
-      - name: Build native launcher
+          set -euo pipefail
+          exec 2>/dev/null
+          umask 077
+          R=$(mktemp -d "$RUNNER_TEMP/migration.XXXXXXXX")
+          trap 'rm -rf -- "$R" || echo CLEANUP_FAILED' EXIT
+          [[ $R == /* && ! $R =~ [[:space:]] ]]
+          cat >"$R/probe.py" <<'PY'
+          import hashlib, json, os, re, signal, stat, subprocess, sys, time
+          from collections import Counter, defaultdict
+          from pathlib import Path
+          from time import monotonic
+
+          deadline = monotonic() + 24*60
+          root = Path(__file__).resolve().parent
+          source = Path.cwd()
+          env = dict(PATH=os.environ['PATH'], HOME=os.environ['HOME'], RUSTUP_TOOLCHAIN='1.101.0',
+                     RUSTUP_HOME=os.environ.get('RUSTUP_HOME', str(Path.home()/'.rustup')),
+                     CARGO_TERM_COLOR='never', LANG='C.UTF-8')
+          prefix = 'subscription_store::tests::'
+          cases = {prefix+'migration_is_per_row': 64, prefix+'migration_at_table_limit': 1}
+          arms = ('A', 'B')
+          views, lists, results = {}, {}, {}
+          interrupted = 0
+          group_end = deadline
+          mib = 1 << 20
+
+          def require(ok):
+              if not ok:
+                  raise ValueError()
+
+          def interrupt(number, frame):
+              global interrupted
+              interrupted = number
+
+          def pristine():
+              for cmd, expected in ((['rev-parse','HEAD'], (os.environ['P']+'\n').encode()),
+                                    (['status','--porcelain=v1','--ignored','--untracked-files=all'], b'')):
+                  require(subprocess.check_output(['git', *cmd], stderr=subprocess.DEVNULL, timeout=10) == expected)
+
+          def private(path, data=b''):
+              fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+              with os.fdopen(fd, 'wb') as f:
+                  f.write(data)
+
+          def receipt(path, maximum=32*mib):
+              fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+              with os.fdopen(fd, 'rb') as f:
+                  st = os.fstat(fd)
+                  require(stat.S_ISREG(st.st_mode) and stat.S_IMODE(st.st_mode) == 0o600
+                          and st.st_uid == os.geteuid() and st.st_nlink == 1 and st.st_size <= maximum)
+                  data = f.read(maximum+1)
+                  require(len(data) == st.st_size)
+                  return data
+
+          def command(arm):
+              override = [] if arm == 'A' else ['--config', 'profile.test.package.sha2.opt-level=3']
+              return ['cargo', *override, 'test', '--locked', '--color', 'never', '-p', 'ref-server',
+                      '--lib', '--target-dir', str(root/arm/'target'), '--message-format=json', '--']
+
+          def invoke(argv: list[str], call: Path, seconds: float, timed: bool) -> dict:
+              call.mkdir(mode=0o700)
+              tmp = call/'tmp'
+              tmp.mkdir(mode=0o700)
+              child = env.copy()
+              # No credentials, runner cache, or shared registry state, including on cold lists.
+              child['HOME'] = str(call.parent/'target'/'home')
+              if timed:
+                  child.update(TMPDIR=str(tmp), REF_TEST_MIGRATION_TIMING='1')
+                  private(call/'parent', b'unopened')
+                  argv = [*argv, '--logfile', str(call/'parent')]
+              rc = None
+              expired = stray = False
+              clean = True
+              with (os.fdopen(os.open(call/'out', os.O_WRONLY|os.O_CREAT|os.O_EXCL, 0o600), 'wb') as out,
+                    os.fdopen(os.open(call/'err', os.O_WRONLY|os.O_CREAT|os.O_EXCL, 0o600), 'wb') as err):
+                  start = monotonic()
+                  limit = min(seconds, deadline-15-start, group_end-start)
+                  until = start + limit
+                  private(call/'start.json', json.dumps(dict(start=start, limit=limit)).encode())
+                  if not interrupted and monotonic() < until:
+                      proc = subprocess.Popen(argv, env=child, stdin=subprocess.DEVNULL,
+                                              stdout=out, stderr=err, start_new_session=True)
+
+                      def send(sig: int) -> bool:
+                          try:
+                              os.killpg(proc.pid, sig)
+                              return True
+                          except ProcessLookupError:
+                              return False
+
+                      def drained(until: float) -> bool:
+                          while True:
+                              if proc.poll() is not None and not send(0):
+                                  return True
+                              if monotonic() >= until:
+                                  return False
+                              time.sleep(0.05)
+
+                      try:
+                          while not interrupted and monotonic() < until:
+                              try:
+                                  proc.wait(timeout=max(0, min(0.25, until-monotonic())))
+                                  break
+                              except subprocess.TimeoutExpired:
+                                  pass
+                          expired = monotonic() >= until
+                      finally:
+                          if not drained(monotonic()):
+                              stray = not expired and not interrupted
+                              send(signal.SIGTERM)
+                              if not drained(monotonic()+10):
+                                  send(signal.SIGKILL)
+                                  clean = drained(monotonic()+3)
+                      rc = proc.returncode
+              elapsed = monotonic()-start
+              result = dict(rc=rc, signal=max(0, -(rc or 0)), expired=expired, clean=clean and not stray,
+                            elapsed=elapsed, limit=limit, interrupted=interrupted, dispatched=rc is not None or not clean)
+              private(call/'end.json', json.dumps(result).encode())
+              require(json.loads(receipt(call/'start.json')) == dict(start=start, limit=limit)
+                      and json.loads(receipt(call/'end.json')) == result)
+              print('END', call.parent.name, int(call.name), 'rc', rc, 'signal', result['signal'],
+                    'limit', round(limit,6), 'elapsed', round(elapsed,6), 'timeout', int(expired),
+                    'dispatched', int(result['dispatched']), 'clean', int(result['clean']), 'interrupt', interrupted)
+              require(result['clean'] and not interrupted and rc is not None)
+              pristine()
+              return result
+
+          sha = 'registry+https://github.com/rust-lang/crates.io-index#sha2@0.10.9'
+          server = (source/'crates/server').as_uri()
+          server = 'path+' + server + '#ref-server@0.3.0'
+
+          def build_view(call: Path) -> tuple[dict,bytes]:
+              arm = call.parent.name
+              exact = call.name != '0'
+              stream = receipt(call/'out')
+              artifacts, files, tests = Counter(), Counter(), []
+              found = 0
+              pos = 0
+              while True:
+                  end = stream.index(b'\n', pos)
+                  msg = json.loads(stream[pos:end])
+                  pos = end+1
+                  reason = msg['reason']
+                  if reason == 'build-finished':
+                      require(msg['success'] is True)
+                      break
+                  if reason in ('compiler-message', 'build-script-executed'):
+                      continue
+                  require(reason == 'compiler-artifact' and (not exact or msg['fresh'] is True))
+                  pkg, target, profile = msg['package_id'], msg['target'], msg['profile'].copy()
+                  kind, name = tuple(target['kind']), target['name']
+                  require(type(profile['opt_level']) is str and all(type(profile[k]) is bool
+                          for k in ('debug_assertions','overflow_checks','test')))
+                  if pkg == sha:
+                      require((kind,name) == (('lib',),'sha2') and profile['opt_level'] == ('0' if arm == 'A' else '3'))
+                      found += 1
+                      profile['opt_level'] = '0'  # the sole normalized field
+                  key = (pkg, kind, name, tuple(sorted(msg['features'])), json.dumps(profile, sort_keys=True))
+                  artifacts[key] += 1
+                  paths = tuple(sorted(msg['filenames']))
+                  require(paths and all(Path(f).is_file() and Path(f).resolve().is_relative_to(root/arm/'target') for f in paths))
+                  stamps = tuple((st.st_dev,st.st_ino,st.st_size,st.st_mtime_ns) for st in map(os.stat, paths))
+                  files[key, paths, stamps, msg['executable']] += 1
+                  if msg['executable'] is not None:
+                      exe = Path(msg['executable'])
+                      require((pkg, kind, name) == (server, ('lib',), 'ref_server') and profile['test']
+                              and Path(msg['manifest_path']).resolve() == source/'crates/server/Cargo.toml'
+                              and str(exe) in paths and not exe.is_symlink() and os.access(exe, os.X_OK))
+                      st = exe.stat()
+                      tests.append((str(exe), st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns))
+              require(found == len(tests) == 1)
+              body = stream[pos:]
+              require(not any(line.lstrip().startswith(b'{') for line in body.splitlines()))
+              if exact:
+                  stderr = receipt(call/'err')
+                  require(not re.search(rb'(?m)^\s*(?:Compiling|Downloading|Downloaded|Updating|Linking)\b', stderr))
+                  require(len(re.findall(rb'(?m)^\s*Running\s+', stderr)) == 1)
+              return dict(artifacts=artifacts, files=files, tests=tests), body
+
+          def collect(arm: str) -> tuple[dict,list[str]]:
+              (root/arm).mkdir(mode=0o700)
+              (root/arm/'target').mkdir(mode=0o700)
+              (root/arm/'target'/'home').mkdir(mode=0o700)
+              call = root/arm/'0'
+              r = invoke([*command(arm), '--list', '--format','terse'], call, 480, False)
+              require(not r['expired'] and r['rc'] == 0)
+              view, body = build_view(call)
+              lines = body.decode().split('\n')
+              require(lines.pop() == '' and lines)
+              names = []
+              for line in lines:
+                  match = re.fullmatch(r'([A-Za-z_]\w*(?:::[A-Za-z_]\w*)*): test', line, re.ASCII)
+                  require(match)
+                  names.append(match[1])
+              names.sort(key=str.encode)
+              require(len(names) == len(set(names)) and all(n in names for n in cases))
+              store = [n for n in names if n.startswith(prefix)]
+              require(len(store) == 21 and hashlib.sha256(b''.join(n.encode()+b'\0' for n in store)).hexdigest()
+                      == 'c856808f08774043f1cd4df231eb1ade0234da9e110a3463dc8b80ecc640cb78')
+              print('LIST', arm, len(names), 'store', len(store), 'sha2-opt', 0 if arm == 'A' else 3)
+              return view, names
+
+          def confirmed(call: Path, body: bytes, name: str, total: int) -> bool:
+              end = json.loads(receipt(call/'end.json'))
+              lines = [s for s in body.decode().split('\n') if s]
+              return (end['rc'] == 0 and end['clean'] and not end['expired'] and not end['interrupted']
+                      and receipt(call/'parent', 4096) == f'ok {name}\n'.encode() and body.endswith(b'\n')
+                      and len(lines) == 3 and lines[:2] == ['running 1 test', f'test {name} ... ok']
+                      and re.fullmatch(r'test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; '
+                                       + str(total-1) + r' filtered out; finished in [0-9]+(?:\.[0-9]+)?s', lines[2]) is not None)
+          PY
+          echo "root=$R" >>"$GITHUB_OUTPUT"
+          trap - EXIT
+      - name: Define bounded frame protocol and ordered workload
+        env: &temporary
+          R: ${{ steps.private.outputs.root }}
         run: |
-          New-Item -Type Directory "$env:RUNNER_TEMP\launcher"
-          rustc --edition=2024 --target $env:TARGET -O scripts/windows/ref-launcher.rs -o "$env:RUNNER_TEMP\launcher\ref.exe"
-      - name: Check isolated Setup, startup, recovery and server handoff
-        env:
-          HOSTED: ${{ runner.environment }}
+          set -euo pipefail
+          exec 2>/dev/null
+          cat >>"$R/probe.py" <<'PY'
+
+          points = ('_ Start Fixture LockRead Recover Inspect ReadBack Release Unlink Done '
+                    'RootShared RootExclusive ParentShared ParentExclusive Wait Acquired Relock '
+                    'Scan Row Snapshot Migrate Commit CommittedRow RejectedRow Unknown '
+                    'TableParse SealRow EncodeRow EncodeTable Proposed TableLimit ScaledLimit Admitted '
+                    'StageSlots Validate VerifyOld Prepared Install VerifyNew Committed Clean '
+                    'Repair LogEncode LogBytes DigestBody Replay DecisionCheck StageCheck '
+                    'Digest Read Write FileSync DirSync ParseBase Apply').split()
+          locks = {'RootShared','RootExclusive','ParentShared','ParentExclusive'}
+          categories = {'Wait':'Wait', 'Digest':'SHA', 'DigestBody':'SHA', 'LogEncode':'LogEncode',
+                        'ParseBase':'Patch', 'Apply':'Patch', 'Read':'IO', 'Write':'IO',
+                        'FileSync':'Sync', 'DirSync':'Sync', 'TableParse':'Table',
+                        'EncodeTable':'Table', 'SealRow':'Table', 'EncodeRow':'Table'}
+
+          # + and - delimit nested spans, ! is a mark, bare names are closed spans.
+          # Only raw reads, large hash calls and actual lock backoffs have variable multiplicity.
+          def schedule(scale):
+              def events(p, row, text):
+                  for word in text.split():
+                      if word[0] in '+-!':
+                          yield p, row, '+-!'.index(word[0])+1, word[1:]
+                      else:
+                          yield p, row, 1, word
+                          yield p, row, 2, word
+
+              root_lock = '+RootExclusive !Acquired -RootExclusive '
+              shared = '+ParentShared !Acquired -ParentShared '
+              publish = ('LogEncode !LogBytes DigestBody Write FileSync StageCheck '
+                         'DecisionCheck DirSync DecisionCheck ')
+              def transaction(p, row):
+                  yield from events(p,row,'+Commit TableParse')
+                  if row:
+                      yield from events(p,row,'SealRow EncodeRow !EncodeRow')
+                  yield from events(p,row,'EncodeTable !EncodeTable !Proposed')
+                  if row == 16:
+                      limit = '!TableLimit' if scale == 1 else '!ScaledLimit'
+                      yield from events(p,row,limit+' -Commit !RejectedRow')
+                      return
+                  yield from events(p,row,'!Admitted +Relock')
+                  if row == 1:
+                      yield from events(p,row,'FileSync DirSync '+shared)
+                  yield from events(p,row,'-Relock +StageSlots Write FileSync')
+                  if not row:
+                      yield from events(p,row,'Write FileSync')
+                  yield from events(p,row,'-StageSlots +Validate TableParse TableParse')
+                  if row:
+                      yield from events(p,row,'ParseBase Apply')
+                  yield from events(p,row,'-Validate VerifyOld +Prepared '+publish+'-Prepared')
+                  yield from events(p,row,'Install +Install StageCheck DirSync -Install')
+                  yield from events(p,row,'Install' if row else '+Install StageCheck DirSync -Install')
+                  yield from events(p,row,'VerifyNew +Committed '+publish+'-Committed VerifyNew '
+                                    '+Clean DecisionCheck DirSync -Clean !CommittedRow -Commit')
+
+              yield from events(0,0,'!Start Fixture')
+              for p in (1,2):
+                  yield from events(p,0,'+LockRead')
+                  if p == 2:
+                      yield from events(p,0,'+RootShared !Acquired -RootShared')
+                  yield from events(p,0,'TableParse')
+                  if p == 1:
+                      yield from events(p,0,'FileSync DirSync')
+                  yield from events(p,0,root_lock+'-LockRead +Recover +Scan TableParse -Scan')
+                  for row in range(1 if p == 1 else 16,17):
+                      yield from events(p,row,'+Row +Snapshot')
+                      if row != 1:
+                          yield from events(p,row,shared)
+                      yield from events(p,row,'TableParse -Snapshot +Migrate ParseBase -Migrate')
+                      yield from transaction(p,row)
+                      yield from events(p,row,'-Row')
+                  yield from events(p,0,'-Recover +Inspect +ReadBack TableParse -ReadBack +Snapshot '+shared+
+                                    'TableParse -Snapshot +Migrate ParseBase -Migrate Snapshot ReadBack -Inspect !Release')
+              yield from events(3,0,'+Unlink '+root_lock+'+Snapshot '+shared+'TableParse -Snapshot')
+              yield from transaction(3,0)
+              yield from events(3,0,'+ReadBack TableParse -ReadBack -Unlink !Done')
+
+          # Attributes each gap to the innermost open span (exclusive wall and CPU).
+          def frames(call: Path, scale: int, expired: bool) -> dict:
+              arm = call.parent.name
+              raw = receipt(call/'tmp'/'migration.frames', 26000*160)
+              complete, sep, partial = raw.rpartition(b'\n')
+              require(sep and complete.count(b'\n') < 26000)
+              if partial:
+                  require(expired and len(partial)<160 and re.fullmatch(rb'[0-9]+(?: [0-9]+){0,8} ?',partial))
+                  next_seq = str(complete.count(b'\n')+2).encode()+b' '
+                  require(next_seq.startswith(partial) or partial.startswith(next_seq))
+              expected = iter(schedule(scale))
+              stack, rows = [], []
+              totals, stage = defaultdict(Counter), defaultdict(Counter)
+              last = (0,0)
+              previous = (0,0)
+              proposed = log = prior = 0
+              bound = 32*mib//scale
+              acquired = False
+              scratch = None
+              for seq, line in enumerate(complete.split(b'\n'),1):
+                  require(seq <= 26000 and len(line)<160 and re.fullmatch(rb'(?:0|[1-9][0-9]*)(?: (?:0|[1-9][0-9]*)){8}',line))
+                  i,s,p,row,edge,num,n,w,c = map(int,line.split())
+                  require(i == seq and s == scale and p <= 3 and row <= 16 and 1 <= edge <= 3
+                          and 0 < num < len(points) and n <= 112*mib and last[0] <= w <= 2**64-1
+                          and last[1] <= c <= 2**64-1)
+                  pt = points[num]
+                  if pt in ('Unknown','Replay','Repair','ParentExclusive'):
+                      print('ABNORMAL',arm,scale,p,row,pt)
+                      raise ValueError()
+                  if stack and stack[-1] in ('Wait','Read','Digest'):
+                      require(edge == 2 and stack[-1] == pt)
+                  if edge == 1 and pt in locks:
+                      acquired = False
+                  if pt == 'Acquired':
+                      acquired = True
+                  if edge == 2 and pt in locks and not acquired:
+                      print('NO_ACQUISITION',arm,scale,p,row,pt)
+                      raise ValueError()
+                  parent = stack[-1] if stack else 'Other'
+                  phase = stack[0] if stack else 'Other'
+                  dw, dc = w-last[0], c-last[1]
+                  last = w,c
+                  old_p, old_row = previous
+                  if parent == 'Read' and len(stack)>1 and stack[-2] in ('StageCheck','DecisionCheck'):
+                      parent = stack[-2]+'Read'
+                  category = 'IO' if parent.endswith('Read') and parent != 'LockRead' else categories.get(parent,'Residual')
+                  bucket = totals[old_p,old_row,phase,parent]
+                  bucket['wall'] += dw
+                  bucket['cpu'] += dc
+                  section = stage[old_p,phase,category]
+                  section['wall'] += dw
+                  section['cpu'] += dc
+                  if pt in ('Read','Digest','Wait'):
+                      require(stack and edge != 3 and (p,row) == previous)
+                      if edge == 1:
+                          require(stack[-1] not in ('Wait','Digest','Read'))
+                          if pt == 'Wait':
+                              require(stack[-1] in locks and not acquired and not n)
+                          elif pt == 'Digest':
+                              require(stack[-1] not in locks and n >= 16384)
+                          else:
+                              require(stack[-1] not in locks and n > 0)
+                              if stack[-1] == 'StageCheck':
+                                  require(n == scratch)
+                                  scratch = None
+                  else:
+                      require(next(expected,None) == (p,row,edge,pt))
+                  if edge == 2:
+                      require(not n and stack and stack.pop() == pt)
+                      if pt == 'Row':
+                          rows.append((p,row))
+                      if pt == 'StageCheck':
+                          require(scratch is None)
+                      previous = (p,0 if pt == 'Row' else row)
+                      continue
+                  previous = p,row
+                  if edge == 1:
+                      stack.append(pt)
+                  if edge == 3 and pt == 'EncodeTable':
+                      require(n == (16 if row else 15))
+                  elif edge == 3 and pt == 'EncodeRow':
+                      require(2*mib//scale < n <= 16*mib)
+                  elif pt == 'Proposed':
+                      proposed = n
+                      require(n > 0 and (n > bound) == (row == 16))
+                      if row and p == 1:
+                          require(n > prior)
+                          prior = n
+                      if p == 2:
+                          require(n == prior)
+                  elif pt in ('TableLimit','ScaledLimit'):
+                      require(n == bound < proposed and (scale == 1 or proposed <= 32*mib))
+                  elif pt == 'Admitted':
+                      require(n == proposed <= bound)
+                  elif pt == 'LogBytes':
+                      require(n > proposed)
+                      log = n
+                  elif pt == 'DigestBody':
+                      require(n+32 == log)
+                  elif pt in ('ParseBase','Apply','SealRow'):
+                      require(n == 2*mib//scale)
+                  elif pt in ('StageCheck','Write','FileSync'):
+                      if pt == 'StageCheck':
+                          scratch = n
+                      if stack[-2] in ('Prepared','Committed'):
+                          require(n == log)
+                      elif stack[-2] in ('StageSlots','Install'):
+                          require(n > 0)
+                      else:
+                          require(n == 0)
+                  elif pt == 'TableParse':
+                      require(0 < n <= bound)
+                  elif pt not in ('Read','Digest'):
+                      require(n == 0)
+                  label = pt
+                  if pt == 'Read' and stack[-2] in ('StageCheck','DecisionCheck'):
+                      label = stack[-2]+'Read'
+                  entry = totals[p,row,stack[0] if stack else 'Other',label]
+                  if edge == 1 or pt not in ('EncodeTable','EncodeRow'):
+                      entry['count'] += 1
+                  if pt != 'EncodeTable':
+                      entry['bytes'] += n
+                  if pt == 'LogBytes':
+                      totals[p,row,stack[0],stack[-1]]['bytes'] += n
+                      totals[p,row,stack[0],'LogEncode']['bytes'] += n
+                  if pt == 'Proposed':
+                      totals[p,row,stack[0],'EncodeTable']['bytes'] += n
+              done = not stack and next(expected,None) is None
+              require((done and not partial) or expired)
+              require(not partial or not done)
+              if done:
+                  require(len(rows) == 17)
+                  for p,row in [*rows,(3,0)]:
+                      phase = 'Unlink' if p == 3 else 'Recover'
+                      counts = lambda key: totals[p,row,phase,key]['count']
+                      require(counts('Read') > 0 and counts('Digest') > 0)
+                      if row != 16:
+                          require(counts('StageCheckRead') == (4 if p == 3 else 3)
+                                  and counts('DecisionCheckRead') == 4)
+              require(w <= int(json.loads(receipt(call/'end.json'))['elapsed']*1e9))
+              print('TRACE', arm, scale, 'complete', int(done), 'truncated', int(not done),
+                    'partial-frame', int(bool(partial)), 'last-closed', *(rows[-1] if rows else (0,0)),
+                    'context', *previous, 'open', *stack)
+              for key, value in sorted(stage.items()):
+                  print('SECTION',arm,scale,*key,'ns',value['wall'],value['cpu'])
+              cumulative = defaultdict(Counter)
+              for (p,row,phase,label), value in sorted(totals.items()):
+                  summed = cumulative[p,phase,label]
+                  summed.update(value)
+                  print('POINT',arm,scale,p,row,phase,label,'count-bytes-wall-cpu',
+                        *(value[k] for k in ('count','bytes','wall','cpu')),
+                        'sum-ns',summed['wall'],summed['cpu'])
+              return dict(rows=rows, totals=totals, done=done)
+          PY
+      - name: Define exact-case reconciliation and equal-prefix comparison
+        env: *temporary
         run: |
-          ./scripts/windows/test-setup.ps1 -Target $env:TARGET -FixtureRoot "RefTest-$env:GITHUB_RUN_ID"
+          set -euo pipefail
+          exec 2>/dev/null
+          cat >>"$R/probe.py" <<'PY'
 
-  web:
-    name: web (types, lint, tests, generated files)
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/web-install
-      - name: Check
-        working-directory: web
-        shell: bash
+          def run_case(arm: str, name: str, until: float) -> dict:
+              scale = cases[name]
+              call = root/arm/str(scale)
+              require(until == group_end and not interrupted)
+              argv = [*command(arm), '--exact', name, '--test-threads=1', '--format', 'pretty', '--color', 'never']
+              process = invoke(argv, call, 90, True)
+              # Never continue on a different build, even if a test passed.
+              view, body = build_view(call)
+              require(view == views[arm])
+              parent = confirmed(call, body, name, len(lists[arm]))
+              trace = None
+              try:
+                  trace = frames(call, scale, process['expired'])
+                  if parent:
+                      require(list((call/'tmp').iterdir()) == [call/'tmp'/'migration.frames'])
+                  elif process['expired']:
+                      # A timed-out prefix is not a pass. It still needs the unique
+                      # outer test start and proof that libtest opened its own log.
+                      require(body.lstrip(b'\n').startswith(b'running 1 test\n')
+                              and body.count(b'running 1 test\n') == 1
+                              and receipt(call/'parent',4096) in (b'',f'ok {name}\n'.encode()))
+              except (OSError, ValueError, IndexError, KeyError, TypeError):
+                  print('TRACE_INVALID', arm, scale)
+                  trace = None
+              ok = parent and trace is not None and trace['done']
+              print('CASE',arm,scale,'TIMEOUT' if process['expired'] else 'PASS' if ok else 'FAIL',
+                    'parent',int(parent),'gap',int(not ok))
+              return dict(arm=arm,scale=scale,process=process,trace=trace,ok=ok)
+
+          def compare(a: dict,b: dict) -> dict:
+              scale = a['scale']
+              require(scale == b['scale'] and (a['arm'],b['arm']) == arms)
+              require(all(x['process']['limit'] == 90 and x['trace'] is not None
+                          and (x['ok'] or x['process']['expired']) for x in (a,b)))
+              k = min(15, *(len(x['trace']['rows']) for x in (a,b)))
+              require(k > 0)
+              print('PREFIX',scale,k)
+              stats = {}
+              # Never mix an open row, the second pass or an arm's total runtime into a ratio.
+              for x in (a,b):
+                  arm = x['arm']
+                  summary = defaultdict(Counter)
+                  by_row = defaultdict(Counter)
+                  for (p,row,phase,pt),value in x['trace']['totals'].items():
+                      if p != 1 or not 1 <= row <= k:
+                          continue
+                      require(phase == 'Recover')
+                      by_row[row,pt].update(value)
+                      group = 'IO' if pt in ('StageCheckRead','DecisionCheckRead') else categories.get(pt,'Residual')
+                      summary[group].update(value)
+                  stats[arm] = by_row, summary
+              left,right = stats['A'][0],stats['B'][0]
+              for key in left.keys() | right.keys():
+                  if key[1] == 'Wait':
+                      continue
+                  l,r = left[key],right[key]
+                  require(l['count'] == r['count'] and 100*abs(l['bytes']-r['bytes']) <= min(l['bytes'],r['bytes']))
+              for arm in arms:
+                  summary = stats[arm][1]
+                  for group,value in sorted(summary.items()):
+                      n = value['bytes'] if group != 'Residual' else 0
+                      print('COST',arm,scale,k,group,'bytes',n,'ns',value['wall'],value['cpu'],
+                            'ns-per-MiB',value['wall']*mib//n if n else 0,value['cpu']*mib//n if n else 0)
+                  wall = sum(v['wall'] for v in summary.values())
+                  digest = summary['SHA']
+                  require(wall > 0 and digest['bytes'] > 0 and digest['wall'] > 0)
+                  print('PREFIX_NS',arm,scale,k,wall,'digest-wall-pct',round(100*digest['wall']/wall,2),
+                        'digest-cpu-wall-pct',round(100*digest['cpu']/digest['wall'],2))
+              return dict(scale=scale,rows=k)
+
+          def main():
+              global group_end
+              signal.signal(signal.SIGTERM, interrupt)
+              signal.signal(signal.SIGINT, interrupt)
+              require(os.geteuid() and stat.S_IMODE(root.stat().st_mode) == 0o700)
+              rust = subprocess.check_output(['rustc','-Vv'], env=env, timeout=10).splitlines()
+              cargo = subprocess.check_output(['cargo','--version'], env=env, timeout=10)
+              require(b'host: x86_64-unknown-linux-gnu' in rust and b'release: 1.101.0' in rust and
+                      b'commit-hash: 4fe83d837d4fb63f0c49e9bf5c74ea07cb8ced25' in rust and
+                      cargo.startswith(b'cargo 1.101.0 (6b5fa4792 '))
+              print('x86_64-unknown-linux-gnu rustc 1.101.0 4fe83d837 cargo 1.101.0 6b5fa4792 python',*sys.version_info[:3])
+              pristine()
+              for arm in arms:
+                  views[arm], lists[arm] = collect(arm)
+              require(lists['A'] == lists['B'] and views['A']['artifacts'] == views['B']['artifacts'])
+              print('ALIGNED', views['A']['artifacts'].total())
+              pristine()
+              group_end = monotonic()+240
+              red = False
+              for arm in arms:
+                  for name,scale in cases.items():
+                      result = run_case(arm,name,group_end)
+                      results[arm,scale] = result
+                      red |= not result['ok']
+              red |= monotonic() > group_end
+              for scale in cases.values():
+                  try:
+                      compare(results['A',scale],results['B',scale])
+                  except ValueError:
+                      print('NOT_COMPARABLE',scale)
+                      red = True
+              pristine()
+              return int(red or bool(interrupted) or monotonic() >= deadline)
+
+          rc = 1
+          try:
+              rc = main()
+          except ValueError:
+              print('INVALID_EVIDENCE')
+          except (OSError, subprocess.SubprocessError):
+              print('IO_FAILURE')
+          except BaseException:
+              print('INCOMPLETE')
+          finally:
+              for arm in arms:
+                  for scale in cases.values():
+                      if (arm,scale) not in results:
+                          record = root/arm/str(scale)/'end.json'
+                          state = 'NO_RESULT' if (record.parent/'start.json').exists() else 'NOT_RUN'
+                          if record.is_file() and not json.loads(receipt(record))['dispatched']:
+                              state = 'NOT_RUN'
+                          print('GAP',arm,scale,state)
+                          rc = 1
+          sys.exit(rc or int(bool(interrupted)))
+          PY
+      - name: Recheck clean source before measurement
+        run: *verify
+      - name: Serial cold lists then A small and full followed by B small and full
+        timeout-minutes: 26
+        env: *temporary
         run: |
-          set -o pipefail
-          pnpm check 2>&1 | tee ../check.log
-
-      # Repeats the end of the output in the run summary and as an error annotation.
-      - name: Show check output
-        if: failure()
-        shell: bash
+          set -euo pipefail
+          if python3 -I -u "$R/probe.py" 2>/dev/null; then rc=0; else rc=$?; fi
+          echo "DIAGNOSTIC rc=$rc"
+          exit "$rc"
+      - name: Verify source even after failure
+        if: ${{ always() && steps.source.outcome != 'skipped' }}
+        run: *verify
+      - name: Remove only this run's private diagnostics
+        if: ${{ always() && steps.private.outputs.root != '' }}
+        env: *temporary
         run: |
-          tail -n 200 check.log > failures.txt || true
-          cat failures.txt
-          { echo '### pnpm check'; echo '```'; cat failures.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
-          msg=$(head -c 60000 failures.txt)
-          msg=${msg//'%'/'%25'}; msg=${msg//$'\r'/'%0D'}; msg=${msg//$'\n'/'%0A'}
-          echo "::error title=pnpm check::$msg"
-
-      # The page's crypto libraries (@noble/*) and the rest of what ships in the bundle.
-      - name: Audit runtime dependencies
-        working-directory: web
-        run: pnpm audit --prod
-
-  gui:
-    name: gui (${{ matrix.os }})
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-24.04, windows-2025, macos-26]
-        include:
-          - os: windows-2025
-            target: x86_64-pc-windows-msvc
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target || '' }}
-      - *windows-toolchain
-      - uses: Swatinem/rust-cache@v2
-      - uses: ./.github/actions/gui-deps
-      - uses: ./.github/actions/web-install
-
-      # Two of the GUI tests start the real backend.
-      - name: Build ref-server
-        shell: bash
-        run: |
-          # Git Bash puts its own /usr/bin/link (GNU ln) before the MSVC linker that rustc runs.
-          [[ "$RUNNER_OS" == Windows ]] && mv /usr/bin/link.exe /usr/bin/link-gnu.exe
-          cargo build -p ref-server --locked
-          path="$PWD/target/debug/ref-server"
-          # Git Bash writes /d/a/... for D:\a\...; CMake, the tests and ref-server's launcher need
-          # a path Windows understands (D:/a/...).
-          [[ "$RUNNER_OS" == Windows ]] && path="$(cygpath -m "$path.exe")"
-          echo "REF_SERVER_BIN=$path" >> "$GITHUB_ENV"
-
-      - uses: ./.github/actions/gui-build
-        with:
-          cache-key: ci
-          cmake-args: >-
-            -DREF_SERVER=${{ env.REF_SERVER_BIN }} -DREF_GUI_REQUIRE_MERMAID=ON -DREF_GUI_REQUIRE_MATH=ON
-            ${{ matrix.target && format('-DREF_GUI_RUST_TARGET={0}', matrix.target) || '' }}
-
-      - name: Test
-        shell: bash
-        env:
-          QT_QPA_PLATFORM: offscreen
-          REF_GUI_REQUIRE_MERMAID: "1"
-          REF_GUI_REQUIRE_MATH: "1"
-        run: |
-          set -o pipefail
-          # Windows has no rpath: the DLLs are found through PATH. A path with a drive letter
-          # (D:/a/...) would be split at the colon by bash, so it goes in as /d/a/....
-          qt_bin="$REF_QT_DIR/bin"
-          deps_bin="$REF_DEPS_DIR/prefix/bin"
-          if command -v cygpath > /dev/null; then
-            qt_bin="$(cygpath -u "$qt_bin")"
-            deps_bin="$(cygpath -u "$deps_bin")"
-          fi
-          export PATH="$qt_bin:$deps_bin:$PATH"
-          export QML_IMPORT_PATH="$REF_DEPS_DIR/prefix/lib/qml"
-          # Bound hung GUI tests to 5 minutes instead of ctest's 25-minute default
-          # (tst_main_window alone runs 60+ full QML window tests and takes ~115s on macOS).
-          ctest --test-dir "$REF_GUI_BUILD_DIR" --output-on-failure --timeout 300 2>&1 | tee ctest.log && exit 0
-          # On Windows, each QtTest also writes its first-run log to $REF_GUI_BUILD_DIR/qt-<name>.txt
-          # via CMakeLists.txt; append those captured logs without rerunning the tests.
-          failed_list="$REF_GUI_BUILD_DIR/Testing/Temporary/LastTestsFailed.log"
-          if [[ "$RUNNER_OS" == Windows && -f "$failed_list" ]]; then
-            {
-              while IFS=: read -r _ name || [[ -n "$name" ]]; do
-                name="${name%$'\r'}"
-                [[ -n "$name" ]] || continue
-                echo "----- $name (first-run log) -----"
-                log="$REF_GUI_BUILD_DIR/qt-$name.txt"
-                if [[ -f "$log" ]]; then
-                  cat "$log" 2>&1 || echo "(failed to read log: $log)"
-                else
-                  echo "(no first-run log written: $log)"
-                fi
-              done < "$failed_list"
-            } 2>&1 | tee -a ctest.log
-          fi
-          exit 1
-
-      - name: Show failed GUI tests
-        if: failure()
-        shell: bash
-        run: |
-          tail -n 300 ctest.log > failures.txt || true
-          cat failures.txt
-          { echo '### GUI tests (${{ matrix.os }})'; echo '```'; cat failures.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
-          msg=$(head -c 60000 failures.txt)
-          msg=${msg//'%'/'%25'}; msg=${msg//$'\r'/'%0D'}; msg=${msg//$'\n'/'%0A'}
-          echo "::error title=GUI tests (${{ matrix.os }})::$msg"
-
-  # The tests of use-after-free and lifetime fixes only fail under AddressSanitizer. Debug,
-  # because the optimizer's -Wmaybe-uninitialized warnings are errors in the sanitizer build.
-  gui-sanitizers:
-    name: gui tests with ASan and UBSan
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - uses: ./.github/actions/gui-deps
-      - uses: ./.github/actions/web-install
-
-      - name: Build ref-server
-        run: |
-          cargo build -p ref-server --locked
-          echo "REF_SERVER_BIN=$PWD/target/debug/ref-server" >> "$GITHUB_ENV"
-
-      - uses: ./.github/actions/gui-build
-        with:
-          build-type: Debug
-          cache-key: ci-asan
-          cmake-args: -DREFGUI_SANITIZE=ON -DREF_SERVER=${{ env.REF_SERVER_BIN }} -DREF_GUI_REQUIRE_MERMAID=ON -DREF_GUI_REQUIRE_MATH=ON
-
-      # Any ASan, UBSan or LeakSanitizer report ends the test that hit it with an error.
-      - name: Test
-        env:
-          QT_QPA_PLATFORM: offscreen
-          REF_GUI_REQUIRE_MERMAID: "1"
-          REF_GUI_REQUIRE_MATH: "1"
-          ASAN_OPTIONS: halt_on_error=1:detect_leaks=1
-          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
-        run: |
-          export REF_STATE_DIR="$RUNNER_TEMP/ref-state" REF_DATA_DIR="$RUNNER_TEMP/ref-data"
-          export QML_IMPORT_PATH="$REF_DEPS_DIR/prefix/lib/qml"
-          ctest --test-dir "$REF_GUI_BUILD_DIR" -E '^(tst_main_window|tst_app_smoke)$' --output-on-failure --timeout 300
-          # Both tst_main_window and tst_app_smoke load Main.qml with its Qt 6.12 secondary window (FloatingBallWindow),
-          # which triggers an internal Qt QQmlPropertyCapture/QQuickWindow LSan false positive on teardown; keep ASan/UBSan enabled.
-          ASAN_OPTIONS=halt_on_error=1:detect_leaks=0 \
-            ctest --test-dir "$REF_GUI_BUILD_DIR" -R '^(tst_main_window|tst_app_smoke)$' --output-on-failure --timeout 300
+          set -euo pipefail
+          exec 2>/dev/null
+          [[ ${R%/*} == "$RUNNER_TEMP" && ${R##*/} =~ ^migration\.[a-zA-Z0-9]{8}$ ]]
+          rm -rf -- "$R" || { echo CLEANUP_FAILED; exit 1; }
+          [[ ! -e $R && ! -L $R ]]
