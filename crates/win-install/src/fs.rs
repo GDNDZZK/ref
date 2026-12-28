@@ -1,12 +1,12 @@
 //! The transaction layer matches recorded parent IDs, file IDs and hashes. Keep
 //! that exact Node alive through the operation; never reopen a mutation by name.
 
-use std::collections::HashMap;
-use std::ffi::CStr;
+use std::collections::{HashMap, HashSet};
+use std::ffi::{CStr, OsString};
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::mem::{offset_of, size_of, size_of_val};
-use std::os::windows::ffi::OsStrExt;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Component, Components, Path, PathBuf, Prefix};
@@ -503,6 +503,12 @@ fn check_streams(file: &File, dir: bool) -> R<()> {
 }
 
 fn inspect(file: &File, path: &Path, user: &str, root: bool) -> R<(FileId, bool)> {
+    let identity = inspect_object(file, path)?;
+    check_acl(file, user, root)?;
+    Ok(identity)
+}
+
+fn inspect_object(file: &File, path: &Path) -> R<(FileId, bool)> {
     attributes(file)?;
     let meta = info!(file, FileStandardInfo, FILE_STANDARD_INFO);
     if meta.DeletePending || !meta.Directory && meta.NumberOfLinks != 1 {
@@ -512,7 +518,6 @@ fn inspect(file: &File, path: &Path, user: &str, root: bool) -> R<(FileId, bool)
         check_case(file)?;
     }
     check_streams(file, meta.Directory)?;
-    check_acl(file, user, root)?;
     exact_path(file, path)?;
     Ok((file_id(file)?, meta.Directory))
 }
@@ -874,6 +879,10 @@ pub(crate) fn marker(app: &Path) -> R<bool> {
             _ => return Err(err),
         }
     }
+    has_marker(dir)
+}
+
+fn has_marker(dir: &File) -> R<bool> {
     match relative(dir, CONTROL, READ, SHARE_ALL, nt::FILE_OPEN, 0) {
         Ok(_) => Ok(true),
         Err(STATUS_OBJECT_NAME_NOT_FOUND) => Ok(false),
@@ -978,11 +987,15 @@ pub(crate) fn move_new(mut node: Node, parent: &Node, name: &str) -> R<Node> {
 
 pub(crate) fn remove(node: Node) -> R<()> {
     node.check_mutation()?;
+    delete_file(node.file())
+}
+
+fn delete_file(file: &File) -> R<()> {
     let info = FILE_DISPOSITION_INFO { DeleteFile: true };
     // The filesystem checks directory emptiness again when setting disposition.
     win(unsafe {
         SetFileInformationByHandle(
-            node.file().as_raw_handle(),
+            file.as_raw_handle(),
             FileDispositionInfo,
             (&raw const info).cast(),
             size_of_val(&info) as u32,
@@ -996,13 +1009,22 @@ pub(crate) fn only_children(node: &Node, allowed: &[&str]) -> R<bool> {
         return Err(conflict("expected directory"));
     }
     let mut restart = true;
+    while let Some(name) = next_child(node.file(), &mut restart)? {
+        if !allowed.iter().any(|s| name == *s) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn next_child(file: &File, restart: &mut bool) -> R<Option<OsString>> {
     loop {
         let mut io = IO_STATUS_BLOCK::default();
         const ENTRY_BYTES: usize = size_of::<nt::FILE_NAMES_INFORMATION>() + MAX_COMPONENT * 2;
         let mut buf = [0u64; ENTRY_BYTES.div_ceil(size_of::<u64>())];
         let status = unsafe {
             nt::NtQueryDirectoryFile(
-                node.file().as_raw_handle(),
+                file.as_raw_handle(),
                 null_mut(),
                 None,
                 null(),
@@ -1012,31 +1034,224 @@ pub(crate) fn only_children(node: &Node, allowed: &[&str]) -> R<bool> {
                 nt::FileNamesInformation,
                 true,
                 null(),
-                restart,
+                *restart,
             )
         };
         if status == STATUS_NO_MORE_FILES {
-            return Ok(true);
+            return Ok(None);
         }
         if status != STATUS_SUCCESS {
             return Err(nt_error(status));
         }
-        restart = false;
+        *restart = false;
         let item = unsafe { &*buf.as_ptr().cast::<nt::FILE_NAMES_INFORMATION>() };
         let bytes = item.FileNameLength as usize;
         let offset = offset_of!(nt::FILE_NAMES_INFORMATION, FileName);
-        if bytes % 2 != 0 || offset + bytes > io.Information || io.Information > size_of_val(&buf) {
+        let invalid = bytes == 0 || bytes % 2 != 0 || offset + bytes > io.Information;
+        if invalid || io.Information > size_of_val(&buf) {
             return Err(unsafe_path("invalid directory entry"));
         }
         let name = unsafe {
             let start = buf.as_ptr().byte_add(offset).cast::<u16>();
             std::slice::from_raw_parts(start, bytes / 2)
         };
-        let matches = |s: &str| name.iter().copied().eq(s.encode_utf16());
-        if !matches(".") && !matches("..") && !allowed.iter().any(|s| matches(s)) {
-            return Ok(false);
+        let name = OsString::from_wide(name);
+        if name != "." && name != ".." {
+            return Ok(Some(name));
         }
     }
+}
+
+const PORTABLE_DEPTH: usize = 128;
+const PORTABLE_ITEMS: usize = 2 * crate::package::MAX_ENTRIES;
+
+#[derive(Debug)]
+pub(crate) struct PortableItem {
+    rel: PathBuf,
+    id: FileId,
+    pub(crate) dir: bool,
+    parents: Arc<[FileId]>,
+}
+
+// Keep portable handles separate from Nodes: they do not carry managed ACL proofs.
+struct PortablePin {
+    _parents: Vec<File>,
+    file: File,
+    item: PortableItem,
+}
+
+#[derive(Clone, Copy)]
+enum PortableAccess<'a> {
+    Inspect,
+    Registered,
+    Delete(&'a PortableItem),
+}
+
+fn portable_name(name: &str) -> R<()> {
+    component(name)?;
+    let key = ordinal(name);
+    if [CONTROL, "git", ".git"].iter().any(|s| ordinal(s) == key) {
+        return Err(unsafe_path("protected portable path"));
+    }
+    Ok(())
+}
+
+fn portable_object(file: &File, path: &Path, volume: u64) -> R<(FileId, bool)> {
+    let (id, dir) = inspect_object(file, path)?;
+    if id.volume != volume || dir && has_marker(file)? {
+        return Err(unsafe_path("portable volume or installation marker"));
+    }
+    Ok((id, dir))
+}
+
+fn portable_pin(path: &str, access: PortableAccess<'_>) -> R<Option<PortablePin>> {
+    let mut current = PathBuf::from(&path[..3]);
+    let mut file = drive_root(&path[..3], false)?;
+    let (mut id, mut dir) = inspect_object(&file, &current)?;
+    let mut parents = Vec::new();
+    let mut ids = Vec::new();
+    let mut parts = path[3..].split('\\').peekable();
+    while let Some(name) = parts.next() {
+        portable_name(name)?;
+        if let PortableAccess::Delete(expected) = access
+            && expected.parents.get(ids.len()) != Some(&id)
+        {
+            return Err(conflict("portable ancestor changed"));
+        }
+        if !dir || has_marker(&file)? {
+            return Err(unsafe_path("portable ancestor"));
+        }
+        let leaf = parts.peek().is_none();
+        let (rights, share) = if leaf && matches!(access, PortableAccess::Delete(_)) {
+            (READ | DELETE, FILE_SHARE_NONE)
+        } else {
+            (READ, SHARE_RW)
+        };
+        let next = match relative(&file, name, rights, share, nt::FILE_OPEN, 0) {
+            Ok(next) => next,
+            Err(STATUS_OBJECT_NAME_NOT_FOUND) if leaf => return Ok(None),
+            Err(status) => return Err(nt_error(status)),
+        };
+        parents.push(file);
+        ids.push(id);
+        current.push(name);
+        file = next;
+        let volume = id.volume;
+        (id, dir) = inspect_object(&file, &current)?;
+        if id.volume != volume {
+            return Err(unsafe_path("portable volume changed"));
+        }
+    }
+    if !matches!(access, PortableAccess::Registered) && dir && has_marker(&file)? {
+        return Err(unsafe_path("installation marker"));
+    }
+    let item = PortableItem { rel: PathBuf::new(), id, dir, parents: ids.into() };
+    Ok(Some(PortablePin { _parents: parents, file, item }))
+}
+
+pub(crate) fn portable_id(path: &Path) -> R<Option<FileId>> {
+    Ok(portable_pin(&absolute(path)?, PortableAccess::Inspect)?.map(|pin| pin.item.id))
+}
+
+/// Reject overlap in either direction before enumerating or deleting anything.
+pub(crate) fn exclude_portable(path: &Path, registered: Option<&Path>) -> R<()> {
+    let Some(registered) = registered else { return Ok(()) };
+    let path = absolute(path)?;
+    let registered = absolute(registered)?;
+    let overlaps = path
+        .split('\\')
+        .zip(registered.split('\\'))
+        .all(|(a, b)| ordinal(a) == ordinal(b));
+    if overlaps {
+        return Err(conflict("registered installation path"));
+    }
+    let app = portable_pin(&registered, PortableAccess::Registered)?
+        .ok_or_else(|| conflict("missing registered installation"))?;
+    if !app.item.dir {
+        return Err(conflict("registered installation type"));
+    }
+    let Some(target) = portable_pin(&path, PortableAccess::Inspect)? else { return Ok(()) };
+    if target.item.id == app.item.id
+        || target.item.parents.contains(&app.item.id)
+        || app.item.parents.contains(&target.item.id)
+    {
+        return Err(conflict("registered installation identity"));
+    }
+    Ok(())
+}
+
+struct PortableDir {
+    file: File,
+    rel: PathBuf,
+    chain: Arc<[FileId]>,
+    restart: bool,
+}
+
+impl PortableDir {
+    fn new(file: File, item: &PortableItem) -> Self {
+        let mut chain = item.parents.to_vec();
+        chain.push(item.id);
+        Self { file, rel: item.rel.clone(), chain: chain.into(), restart: true }
+    }
+}
+
+fn check_portable_limit(count: usize, rel: &Path, full: &Path) -> R<()> {
+    let too_long = full.as_os_str().encode_wide().count() >= i16::MAX as usize;
+    if count >= PORTABLE_ITEMS || rel.components().count() > PORTABLE_DEPTH || too_long {
+        return Err(unsafe_path("portable tree limit"));
+    }
+    Ok(())
+}
+
+/// Root first, then descendants in parent-first order. Only a missing leaf yields [].
+pub(crate) fn walk_portable(path: &Path) -> R<Vec<PortableItem>> {
+    let path = absolute(path)?;
+    let Some(root) = portable_pin(&path, PortableAccess::Inspect)? else { return Ok(Vec::new()) };
+    let volume = root.item.id.volume;
+    let mut seen = HashSet::from([root.item.id]);
+    let mut stack = Vec::new();
+    if root.item.dir {
+        stack.push(PortableDir::new(root.file, &root.item));
+    }
+    let mut items = vec![root.item];
+    while let Some(parent) = stack.last_mut() {
+        let Some(name) = next_child(&parent.file, &mut parent.restart)? else {
+            stack.pop();
+            continue;
+        };
+        let name = name.to_str().ok_or_else(|| unsafe_path("portable name encoding"))?;
+        portable_name(name)?;
+        let rel = parent.rel.join(name);
+        let full = Path::new(&path).join(&rel);
+        check_portable_limit(items.len(), &rel, &full)?;
+        let file =
+            relative(&parent.file, name, READ, SHARE_RW, nt::FILE_OPEN, 0).map_err(nt_error)?;
+        let (id, dir) = portable_object(&file, &full, volume)?;
+        if !seen.insert(id) {
+            return Err(conflict("duplicate portable identity"));
+        }
+        let item = PortableItem { rel, id, dir, parents: parent.chain.clone() };
+        if dir {
+            stack.push(PortableDir::new(file, &item));
+        }
+        items.push(item);
+    }
+    Ok(items)
+}
+
+pub(crate) fn remove_portable(root: &Path, item: &PortableItem) -> R<()> {
+    let path = if item.rel.as_os_str().is_empty() { root.to_owned() } else { root.join(&item.rel) };
+    let pin = portable_pin(&absolute(&path)?, PortableAccess::Delete(item))?
+        .ok_or_else(|| conflict("portable item disappeared"))?;
+    let depth_changed = pin.item.parents.len() != item.parents.len();
+    if depth_changed || pin.item.id != item.id || pin.item.dir != item.dir {
+        return Err(conflict("portable item changed"));
+    }
+    let mut restart = true;
+    if item.dir && next_child(&pin.file, &mut restart)?.is_some() {
+        return Err(conflict("nonempty portable directory"));
+    }
+    delete_file(&pin.file)
 }
 
 /// Ask for the directory rights without creating probes or changing its DACL.
@@ -1278,6 +1493,165 @@ mod tests {
     }
 
     #[test]
+    fn portable_tree_is_bounded_and_no_follow() {
+        let root = sandbox();
+        let tree = root.join("docs~preview");
+        let rel = Path::new("entry");
+        check_portable_limit(PORTABLE_ITEMS - 1, rel, &tree.join(rel)).unwrap();
+        assert!(check_portable_limit(PORTABLE_ITEMS, rel, &tree.join(rel)).is_err());
+        let long = PathBuf::from("📦".repeat(16384));
+        assert!(check_portable_limit(1, rel, &long).is_err());
+        assert!(walk_portable(&tree).unwrap().is_empty());
+        assert!(walk_portable(&tree.join("missing")).is_err());
+        fs::create_dir(&tree).unwrap();
+        assert!(walk_portable(&root.join("DOCS~PREVIEW")).is_err());
+        let git = tree.join("GiT");
+        fs::create_dir(&git).unwrap();
+        assert!(walk_portable(&tree).is_err());
+        assert!(portable_id(&git.join("unseen")).is_err());
+        fs::remove_dir(git).unwrap();
+
+        let mut path = tree.clone();
+        for _ in 0..PORTABLE_DEPTH {
+            path.push("d");
+            fs::create_dir(&path).unwrap();
+        }
+        assert_eq!(walk_portable(&tree).unwrap().len(), PORTABLE_DEPTH + 1);
+        let extra = path.join("extra");
+        fs::write(&extra, b"kept").unwrap();
+        assert!(walk_portable(&tree).is_err());
+        fs::remove_file(extra).unwrap();
+        for _ in 0..PORTABLE_DEPTH {
+            fs::remove_dir(&path).unwrap();
+            assert!(path.pop());
+        }
+        fs::remove_dir(tree).unwrap();
+        fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn portable_nested_install_is_untouched() {
+        let root = sandbox();
+        let sibling = root.join("docs2");
+        let git = root.join("git");
+        fs::create_dir(&sibling).unwrap();
+        fs::create_dir(&git).unwrap();
+        let guard = get(&git, Mode::Modify);
+        for name in ["docs", ".ref-update-staging", ".ref-backup"] {
+            let tree = root.join(name);
+            let extracted = tree.join("extracted");
+            let app = extracted.join("ref");
+            for dir in [&tree, &extracted, &app] {
+                fs::create_dir(dir).unwrap();
+            }
+            let marker = app.join(".Ref-SETUP");
+            let personal = app.join("keep");
+            fs::write(&personal, b"kept").unwrap();
+            let id = portable_id(&personal).unwrap().unwrap();
+            fs::write(&marker, b"residue").unwrap();
+            assert!(walk_portable(&tree).is_err());
+            assert!(walk_portable(&extracted).is_err());
+            assert!(walk_portable(&personal).is_err());
+            assert!(walk_portable(&app.join("missing")).is_err());
+            exclude_portable(&sibling, Some(&app)).unwrap();
+            assert_eq!(walk_portable(&sibling).unwrap().len(), 1);
+            fs::remove_file(marker).unwrap();
+            for overlap in [&tree, &extracted, &app, &personal] {
+                assert!(exclude_portable(overlap, Some(&app)).is_err());
+            }
+            assert_eq!(portable_id(&personal).unwrap(), Some(id));
+            assert_eq!(fs::read(&personal).unwrap(), b"kept");
+            fs::remove_file(personal).unwrap();
+            for dir in [app, extracted, tree] {
+                fs::remove_dir(dir).unwrap();
+            }
+        }
+        drop(guard);
+        fs::remove_dir(git).unwrap();
+        fs::remove_dir(sibling).unwrap();
+        fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn portable_removal_rechecks_the_snapshot() {
+        let root = sandbox();
+        let tree = root.join("scratch");
+        let dir = tree.join("docs");
+        let path = dir.join("file");
+        fs::create_dir(&tree).unwrap();
+        fs::create_dir(&dir).unwrap();
+        fs::write(&path, b"original").unwrap();
+        let busy = get(&path, Mode::Exclusive);
+        assert_eq!(walk_portable(&tree).unwrap_err().kind, ErrorKind::Busy);
+        drop(busy);
+        let entries = walk_portable(&tree).unwrap();
+        assert_eq!(entries.len(), 3);
+        assert!(entries[0].rel.as_os_str().is_empty());
+        assert_eq!(entries[2].rel, Path::new(r"docs\file"));
+        let leaf = &entries[2];
+        let file = walk_portable(&path).unwrap();
+        assert_eq!(file.len(), 1);
+        assert!(!file[0].dir);
+        assert_eq!(leaf.id, file[0].id);
+
+        let marker = dir.join(CONTROL);
+        fs::create_dir(&marker).unwrap();
+        assert!(remove_portable(&tree, leaf).is_err());
+        fs::remove_dir(marker).unwrap();
+        let saved = tree.join("saved");
+        fs::rename(&path, &saved).unwrap();
+        fs::write(&path, b"original").unwrap();
+        assert!(remove_portable(&tree, leaf).is_err());
+        fs::remove_file(&path).unwrap();
+        let replaced = root.join("old docs");
+        fs::rename(&dir, &replaced).unwrap();
+        fs::create_dir(&dir).unwrap();
+        fs::rename(saved, &path).unwrap();
+        assert_eq!(portable_id(&path).unwrap(), Some(leaf.id));
+        assert!(remove_portable(&tree, leaf).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"original");
+        fs::remove_dir(replaced).unwrap();
+
+        let entries = walk_portable(&tree).unwrap();
+        let added = tree.join("not in snapshot");
+        fs::write(&added, b"new").unwrap();
+        for item in entries[1..].iter().rev() {
+            remove_portable(&tree, item).unwrap();
+        }
+        assert!(remove_portable(&tree, &entries[0]).is_err());
+        assert_eq!(fs::read(&added).unwrap(), b"new");
+        fs::remove_file(added).unwrap();
+        remove_portable(&tree, &entries[0]).unwrap();
+        assert!(walk_portable(&tree).unwrap().is_empty());
+        fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn short_name_never_authorizes_a_portable_write() {
+        let root = sandbox();
+        let path = root.join("Long directory name");
+        fs::create_dir(&path).unwrap();
+        let wide: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
+        let capacity = unsafe { GetShortPathNameW(wide.as_ptr(), null_mut(), 0) };
+        assert_ne!(capacity, 0);
+        let mut short = vec![0; capacity as usize];
+        let len = unsafe { GetShortPathNameW(wide.as_ptr(), short.as_mut_ptr(), capacity) };
+        assert!(len > 0 && (len as usize) < short.len());
+        let alias = PathBuf::from(OsString::from_wide(&short[..len as usize]));
+        // Volumes with short-name creation disabled can return the original spelling.
+        if alias != path {
+            assert!(walk_portable(&alias).is_err());
+            assert!(directory_id(&alias).is_err());
+            let control = path.join(CONTROL);
+            fs::create_dir(&control).unwrap();
+            assert!(marker(&alias).unwrap());
+            fs::remove_dir(control).unwrap();
+        }
+        fs::remove_dir(path).unwrap();
+        fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
     fn check_only_the_required_add_right() {
         let root = sandbox();
         let user = process_user(false).unwrap();
@@ -1416,11 +1790,13 @@ mod tests {
         fs::write(&path, b"private").unwrap();
         fs::hard_link(&path, &link).unwrap();
         assert!(open(&link, Mode::Modify).is_err());
+        assert!(walk_portable(&root).is_err());
         assert!(open(&path, Mode::Read).is_err());
         fs::remove_file(&link).unwrap();
         let ads = root.join("original:notes");
         fs::write(&ads, b"retained").unwrap();
         assert!(open(&path, Mode::Modify).is_err());
+        assert!(walk_portable(&root).is_err());
         assert_eq!(fs::read(&path).unwrap(), b"private");
         assert_eq!(fs::read(&ads).unwrap(), b"retained");
         fs::remove_file(path).unwrap();
@@ -1596,6 +1972,7 @@ mod tests {
         assert_eq!(err.kind, ErrorKind::Io);
         assert_eq!(err.code, Some(ERROR_ACCESS_DENIED as i32));
         assert_eq!(marker(&root).unwrap_err().code, Some(ERROR_ACCESS_DENIED as i32));
+        assert_eq!(walk_portable(&root).unwrap_err().code, Some(ERROR_ACCESS_DENIED as i32));
         fs::remove_file(path).unwrap();
         fs::remove_dir(root).unwrap();
     }
@@ -1645,6 +2022,9 @@ mod tests {
         assert!(open(&link, Mode::Read).is_err());
         assert!(open(&link.join("sentinel"), Mode::Modify).is_err());
         assert!(marker(&link).is_err());
+        assert!(walk_portable(&root).is_err());
+        assert!(walk_portable(&link.join("sentinel")).is_err());
+        assert!(portable_id(&link.join("missing")).is_err());
         assert_eq!(fs::read(outside.join("sentinel")).unwrap(), b"untouched");
         fs::remove_dir(link).unwrap();
         fs::remove_file(outside.join("sentinel")).unwrap();
