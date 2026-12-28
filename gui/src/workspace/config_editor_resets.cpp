@@ -389,8 +389,10 @@ bool possibleExtras(const ScopeIndex& index, const QSet<QString>& released, cons
 		{
 			return false;
 		}
+		const auto root = groupPath(path.mid(0, alias->index + 1));
+		const auto limit = index.aliases.value(root).written.isEmpty() ? path.size() : root.size();
 		bool found = false;
-		for(auto n = alias->index + 1; n <= path.size() && !found; ++n)
+		for(auto n = root.size(); n <= limit && !found; ++n)
 		{
 			auto candidate = groupPath(path.mid(0, n));
 			if(retainedPrefixes.contains(candidate))
@@ -800,7 +802,14 @@ void ConfigEditorController::resetOverrides(const QVariantMap& target, bool all)
 			return;
 		}
 	}
+	const QPointer<ConfigEditorController> self(this);
+	const int epoch = m_mutationEpoch, serial = m_fetchSerial;
+	const auto version = m_draftSerial;
 	setErrorText({});
+	if(!self || epoch != m_mutationEpoch || serial != m_fetchSerial || version != m_draftSerial)
+	{
+		return;
+	}
 	previewResetTask(m_selectedFile, m_edits->revision, draft(), std::move(selection));
 }
 
@@ -818,6 +827,7 @@ bool ConfigEditorController::currentReview(const ResetReview& review) const
 	};
 	return std::equal(review.saved.changes.cbegin(), review.saved.changes.cend(),
 	                  m_edits->changes.cbegin(), m_edits->changes.cend(), same)
+		&& std::equal(review.marks.cbegin(), review.marks.cend(), m_changes.cbegin(), m_changes.cend(), same)
 		&& currentTarget(review.target, m_changes, *m_edits, m_releaseIds);
 }
 
@@ -937,7 +947,7 @@ std::optional<ConfigEditorController::ResetCheck> ConfigEditorController::extraR
 	}
 
 	// Count by the actual markers at dispatch, falling back to S for absent rows.
-	for(const auto& item : m_changes)
+	for(const auto& item : review.marks)
 	{
 		if(item.id)
 		{
@@ -976,7 +986,7 @@ std::optional<ConfigEditorController::ResetCheck> ConfigEditorController::extraR
 QCoro::Task<> ConfigEditorController::previewResetTask(QString file, QString expected, DraftState before, proto::ResetTarget target)
 {
 	ResetReview review{{}, file, expected, ++m_fetchSerial, m_mutationEpoch, m_draftSerial,
-	                   std::move(before), std::move(target), *m_edits, m_knownPaths, {}, {}};
+	                   std::move(before), std::move(target), *m_edits, m_knownPaths, m_changes, {}, {}};
 	const QPointer<ConfigEditorController> self(this);
 	const auto current = [this, self, epoch = review.epoch, serial = review.serial] {
 		return self && epoch == m_mutationEpoch && serial == m_fetchSerial;

@@ -226,6 +226,7 @@ private:
 		proto::ResetTarget target;
 		proto::SubscriptionEdits saved;
 		KnownPaths known;
+		QList<proto::ConfigChange> marks;
 		proto::ConfigResetPreview preview;
 		ResetCheck check;
 	};
