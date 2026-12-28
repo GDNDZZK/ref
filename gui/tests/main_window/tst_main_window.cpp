@@ -11628,6 +11628,43 @@ void TestMainWindow::splitLocalScrollDoesNotMoveGrid()
 	QCOMPARE(s.window->activeFocusItem()->objectName(), u"permissionKeys"_s);
 	checkGrid();
 
+	const auto checkTouchBar = [&](QQuickItem* viewport, QQuickItem* scrollBar) {
+		QVERIFY(scrollBar && scrollBar->property("interactive").toBool());
+		auto* thumb = scrollBar->property("contentItem").value<QQuickItem*>();
+		QVERIFY(thumb);
+		const qreal end = viewport->property("contentHeight").toReal() - viewport->height();
+		for(int direction : {1, -1})
+		{
+			viewport->setProperty("contentY", direction > 0 ? 0.0 : end);
+			QTRY_VERIFY(viewport->property(direction > 0 ? "atYBeginning" : "atYEnd").toBool());
+			QTRY_VERIFY(s.inside(thumb, s.pane));
+			const qreal before = s.offset(viewport);
+			QPoint point = s.center(thumb);
+			QTest::touchEvent(s.window, screen.get()).press(0, point, s.window);
+			const bool pressed = scrollBar->property("pressed").toBool();
+			for(int i = 0; i < 3; ++i)
+			{
+				point.ry() += direction * 10;
+				QTest::touchEvent(s.window, screen.get()).move(0, point, s.window);
+				QTest::qWait(30);
+			}
+			const bool held = scrollBar->property("pressed").toBool();
+			const qreal dragged = s.offset(viewport) - before;
+			QTest::touchEvent(s.window, screen.get()).release(0, point, s.window);
+			QVERIFY(pressed && held);
+			QTRY_VERIFY(!viewport->property("moving").toBool() && !s.outer->property("moving").toBool());
+			QVERIFY(direction * (s.offset(viewport) - before) > 0);
+			QTRY_VERIFY(!scrollBar->property("pressed").toBool());
+			QVERIFY(direction * dragged > 0);
+			QVERIFY(!s.session->question()->isEditing() && s.f.stub.questionReplies().isEmpty());
+			QVERIFY(s.window->activeFocusItem());
+			QCOMPARE(s.window->activeFocusItem()->objectName(), u"permissionKeys"_s);
+			checkGrid();
+		}
+	};
+	checkTouchBar(s.choices, bar);
+	QVERIFY(!QTest::currentTestFailed());
+
 	s.pixels(s.choices, -10000);
 	s.queue(8);
 	QTRY_VERIFY(s.dock->property("scrollable").toBool());
@@ -11636,9 +11673,18 @@ void TestMainWindow::splitLocalScrollDoesNotMoveGrid()
 	QTRY_VERIFY(s.choices->property("atYEnd").toBool());
 	QTRY_VERIFY(s.offset(s.dock) > 0);
 	QTRY_VERIFY(s.dock->property("atYEnd").toBool());
-	swipe(s.dock->mapToScene(QPointF(8, s.dock->height() / 2)).toPoint(), -1);
+	const QPoint dockEdge = s.dock->mapToScene(QPointF(8, s.dock->height() / 2)).toPoint();
+	swipe(dockEdge, -1);
 	QVERIFY(!QTest::currentTestFailed());
 	QVERIFY(s.dock->property("atYEnd").toBool());
+	swipe(dockEdge, 1);
+	QVERIFY(!QTest::currentTestFailed());
+	QVERIFY(!s.dock->property("atYEnd").toBool());
+	auto* dockBar = findItem(s.dock, [](QQuickItem* item) { return item->objectName() == u"dockScrollBar"_s; });
+	checkTouchBar(s.dock, dockBar);
+	QVERIFY(!QTest::currentTestFailed());
+	s.dock->setProperty("contentY", s.dock->property("contentHeight").toReal() - s.dock->height());
+	QTRY_VERIFY(s.dock->property("atYEnd").toBool());
 	s.session->composer()->restoreDraft(s.body(), {});
 	QTRY_VERIFY(view->property("contentHeight").toReal() > view->height());
 	s.pixels(view, -1000);

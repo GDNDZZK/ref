@@ -544,7 +544,10 @@ Item {
 		acceptedButtons: Qt.NoButton
 		boundsBehavior: Flickable.StopAtBounds
 		// The pane clips overflow. Leave the completion popup free to extend above the dock.
-		ScrollBar.vertical: ThemedScrollBar { scrollActive: dockScroller.active }
+		ScrollBar.vertical: ThemedScrollBar {
+			objectName: "dockScrollBar"
+			scrollActive: dockScroller.active
+		}
 		SmoothScroller {
 			id: dockScroller
 			parent: dock
@@ -649,6 +652,7 @@ Item {
 
 	// StopAtBounds gives an outward touch drag to the next Flickable. Only stop it at
 	// the last local edge, before it starts moving the tile grid.
+	// Once caught, the touch must lift before a reverse drag can scroll natively.
 	Item {
 		id: touchEdges
 		anchors.fill: dock
@@ -664,6 +668,11 @@ Item {
 			property bool atTop: false
 			property bool atBottom: false
 
+			function hitsBar(view: Flickable, pos: point): bool {
+				const bar = view.ScrollBar.vertical
+				return bar.enabled && bar.interactive && bar.size < 1 && pane.itemContainsScenePos(bar, pos)
+			}
+
 			function innerView(pos: point): Flickable {
 				if (pane.itemContainsScenePos(questionCard.viewport, pos))
 					return questionCard.viewport
@@ -678,7 +687,14 @@ Item {
 			onGrabChanged: (transition, eventPoint) => {
 				if (transition !== PointerDevice.GrabPassive)
 					return
-				const view = innerView(eventPoint.scenePosition)
+				const pos = eventPoint.scenePosition
+				// Dragging a handle inward moves the finger in the outward content direction.
+				if (hitsBar(dock, pos) || hitsBar(questionCard.viewport, pos)) {
+					atTop = false
+					atBottom = false
+					return
+				}
+				const view = innerView(pos)
 				const innerScrolls = !!view && view.interactive && !(view.atYBeginning && view.atYEnd)
 				const local = dock.scrollable || innerScrolls
 				atTop = local && (!innerScrolls || view.atYBeginning) && (!dock.scrollable || dock.atYBeginning)
