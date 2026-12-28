@@ -592,7 +592,7 @@ pub async fn handle(hub: &Arc<Hub>, conn: &Arc<Conn>, req: Request) -> Reply {
         Request::Undo {
             session_id,
             message_id,
-        } => undo(hub, session_id, message_id).await,
+        } => undo(hub, conn, session_id, message_id).await,
         Request::Close { session_id } => {
             let edit = hub.update.session_edit()?;
             let s = live(hub, &session_id)?;
@@ -1756,6 +1756,9 @@ async fn remove_queued(
 }
 
 const UNDO_CHANGED: &str = "The conversation changed. Please retry undo.";
+const MESSAGE_GONE: &str = "That message is no longer in the conversation.";
+const HISTORY_BARRIER: &str =
+    "历史记录损坏，已保留原记录。模型只使用损坏处之后的上下文，较早消息仍可向上翻阅。";
 
 fn undo_index(messages: &[Message], id: Option<&str>) -> Option<usize> {
     match id {
@@ -1764,131 +1767,291 @@ fn undo_index(messages: &[Message], id: Option<&str>) -> Option<usize> {
     }
 }
 
-/// Drops the conversation from a message on and returns the prompt to edit again.
-async fn undo(hub: &Arc<Hub>, session_id: String, message_id: Option<String>) -> Reply {
-    let s = live(hub, &session_id)?;
-    let (run, window_start, ids, queued, current) = {
-        let st = s.lock();
-        let index = undo_index(&st.messages, message_id.as_deref());
-        let ids = st.messages.iter().map(|m| m.id.clone()).collect::<Vec<_>>();
-        let queued = st.queue.iter().map(|m| m.id.clone()).collect::<Vec<_>>();
-        (
-            st.run.as_ref().map(|r| r.id),
-            st.window_start_seq,
-            ids,
-            queued,
-            index.map(|i| (i, st.messages[i].clone())),
-        )
-    };
-    let index = current.as_ref().map(|(i, _)| *i);
+fn is_summary(m: &Message) -> bool {
+    m.role == Role::User && m.source == MessageSource::Compaction
+}
 
-    // Keep the earlier epoch private until commit. Even a failed cross-window undo
-    // must not expand the live window, reset clients or write a changed transcript.
-    let previous_epoch = message_id.is_some() && index == Some(0);
-    let reload = window_start > 0 && (previous_epoch || index.is_none());
-    let (new_start, target_seq, mut prefix) = if reload {
-        let store = hub.store.clone();
-        let sid = session_id.clone();
-        let mid_opt = message_id.clone();
-        tokio::task::spawn_blocking(move || -> Result<_, String> {
-            let target_seq = if previous_epoch {
-                window_start
-            } else if let Some(id) = mid_opt {
-                store
-                    .message_seq(&sid, &id)?
-                    .filter(|seq| *seq < window_start)
-                    .ok_or_else(|| "That message is no longer in the conversation.".to_string())?
-            } else {
-                store
-                    .last_human_seq_before(&sid, window_start)?
-                    .ok_or_else(|| "Nothing to undo.".to_string())?
-            };
-            let new_start = store.compaction_seq_before(&sid, target_seq)?;
-            let prefix = store.load_messages_range(&sid, new_start, window_start)?;
-            Ok((new_start, target_seq, prefix))
-        })
-        .await
-        .map_err(|e| e.to_string())??
+/// Locate the epoch using the index, but accept only the physical, consecutive
+/// suffix proved by the strict read. Missing attachments are not corrupt rows.
+fn undo_prefix(
+    store: &crate::store::Store,
+    sid: &str,
+    window_start: u64,
+    previous_epoch: bool,
+    mid: Option<&str>,
+) -> Result<(u64, u64, crate::store::StrictRange), String> {
+    let target = if previous_epoch {
+        window_start
     } else {
-        (window_start, window_start, Vec::new())
+        let seq = match mid {
+            Some(id) => store.message_seq(sid, id),
+            None => store.last_human_seq_before(sid, window_start),
+        };
+        let missing = if mid.is_some() {
+            MESSAGE_GONE
+        } else {
+            "Nothing to undo."
+        };
+        seq.map_err(|_| UNDO_CHANGED)?
+            .filter(|&seq| seq < window_start)
+            .ok_or(missing)?
     };
-
-    let (i, target) = match current.as_ref() {
-        Some((i, m)) => (prefix.len() + i, m),
-        None => {
-            let i = undo_index(&prefix, message_id.as_deref()).ok_or(if message_id.is_some() {
-                "That message is no longer in the conversation."
-            } else {
-                "Nothing to undo."
-            })?;
-            (i, &prefix[i])
-        }
-    };
-    let restored = restore_prompt(hub, target, false).await;
-    if index.is_none() {
-        // This target came from the prefix, not from the live snapshot. Don't accept
-        // a different row (including a skipped corrupt last-human row) after restore.
-        let store = hub.store.clone();
-        let sid = session_id.clone();
-        let latest = tokio::task::spawn_blocking(move || {
+    let epoch = store
+        .compaction_seq_before(sid, target)
+        .map_err(|_| UNDO_CHANGED)?;
+    let range = store
+        .load_messages_range_strict(sid, epoch, window_start)
+        .map_err(|_| UNDO_CHANGED)?;
+    let start = range.writable_start;
+    if epoch > start || start > target || window_start - start != range.messages.len() as u64 {
+        return Err(UNDO_CHANGED.into());
+    }
+    if epoch != 0 {
+        let valid = if start == epoch {
+            range.messages.first().is_some_and(is_summary)
+        } else {
+            // A bad row hid the epoch boundary from the returned suffix.
             store
-                .load_messages_range(&sid, target_seq, target_seq + 1)
-                .ok()?
-                .pop()
-        })
-        .await
-        .ok()
-        .flatten();
-        if !latest.is_some_and(|m| crate::engine::same_prompt(&m, target)) {
+                .load_messages_range_strict(sid, epoch, epoch.checked_add(1).ok_or(UNDO_CHANGED)?)
+                .map_err(|_| UNDO_CHANGED)?
+                .messages
+                .first()
+                .is_some_and(is_summary)
+        };
+        if !valid {
             return Err(UNDO_CHANGED.into());
         }
     }
-    let unchanged = |st: &SessionState| {
-        same_live(hub, &s, st)
-            && st.window_start_seq == window_start
-            && st.messages.iter().map(|m| &m.id).eq(&ids)
-            && st.queue.iter().map(|m| &m.id).eq(&queued)
-            && undo_index(&st.messages, message_id.as_deref()) == index
-            && index.is_none_or(|i| crate::engine::same_prompt(&st.messages[i], target))
+    let i = usize::try_from(target - start).map_err(|_| UNDO_CHANGED)?;
+    if !previous_epoch && undo_index(&range.messages, mid) != Some(i) {
+        return Err(UNDO_CHANGED.into());
+    }
+    if range.messages[..i]
+        .iter()
+        .enumerate()
+        .any(|(index, m)| is_summary(m) && (index != 0 || start != epoch))
+    {
+        return Err(UNDO_CHANGED.into());
+    }
+    Ok((epoch, target, range))
+}
+
+struct UndoSnapshot {
+    window: u64,
+    barrier: bool,
+    floor: u64,
+    ids: Vec<String>,
+    current: Option<(usize, Message)>,
+    run: Option<u64>,
+    last_run: Option<u64>,
+}
+
+impl UndoSnapshot {
+    fn capture(st: &SessionState, mid: Option<&str>) -> Result<Self, ApiError> {
+        if !st.queue.is_empty() {
+            return Err("Process or remove queued messages before undo.".into());
+        }
+        let index = undo_index(&st.messages, mid);
+        let window = st.window_start_seq;
+        if index.is_none() && (window == 0 || st.history_barrier) {
+            let missing = if mid.is_some() {
+                MESSAGE_GONE
+            } else {
+                "Nothing to undo."
+            };
+            return Err(missing.into());
+        }
+        let floor = st.text_base.floor();
+        if let Some(i) = index
+            && window.checked_add(i as u64).ok_or(UNDO_CHANGED)? < floor
+        {
+            return Err(attachment_error(Failure::Unavailable));
+        }
+        let ids = st.messages.iter().map(|m| m.id.clone()).collect();
+        Ok(Self {
+            window,
+            barrier: st.history_barrier,
+            floor,
+            ids,
+            current: index.map(|i| (i, st.messages[i].clone())),
+            run: st.run.as_ref().map(|r| r.id),
+            last_run: st.last_run_id,
+        })
+    }
+
+    fn unchanged(&self, st: &SessionState, mid: Option<&str>, removed: Option<&str>) -> bool {
+        if !st.queue.is_empty()
+            || st.last_run_id != self.last_run
+            || st.window_start_seq != self.window
+            || st.history_barrier != self.barrier
+            || st.text_base.floor() != self.floor
+        {
+            return false;
+        }
+        let expected = if st.messages.len() == self.ids.len() {
+            &self.ids[..]
+        } else if let Some((last, rest)) = self.ids.split_last()
+            && removed == Some(last.as_str())
+        {
+            rest
+        } else {
+            return false;
+        };
+        if !st.messages.iter().map(|m| &m.id).eq(expected) {
+            return false;
+        }
+        let index = undo_index(&st.messages, mid);
+        match &self.current {
+            Some((i, target)) => {
+                index == Some(*i) && crate::engine::same_prompt(&st.messages[*i], target)
+            }
+            None => index.is_none(),
+        }
+    }
+}
+
+/// Drop a verified tail. A failed recovery must not stop the run or widen the window.
+async fn undo(
+    hub: &Arc<Hub>,
+    conn: &Arc<Conn>,
+    session_id: String,
+    message_id: Option<String>,
+) -> Reply {
+    let s = live(hub, &session_id)?;
+    let mid = message_id.as_deref();
+    let snapshot = {
+        let st = s.lock();
+        check_restore_authority(conn, &st)?;
+        if !same_live(hub, &s, &st) {
+            return Err(UNDO_CHANGED.into());
+        }
+        UndoSnapshot::capture(&st, mid)?
     };
-    if let Some(run) = run {
-        // Abort may deliver queued prompts. Don't stop a replacement run, or stop
-        // anything at all when the original prompt cannot be restored.
+    let window = snapshot.window;
+    let previous = mid.is_some() && matches!(&snapshot.current, Some((0, _)));
+    let reload = window > 0 && !snapshot.barrier && (previous || snapshot.current.is_none());
+    let read = || {
+        let store = hub.store.clone();
+        let sid = session_id.clone();
+        let id = message_id.clone();
+        tokio::task::spawn_blocking(move || {
+            undo_prefix(&store, &sid, window, previous, id.as_deref())
+        })
+    };
+    let prefix = if reload {
+        let result = read().await.map_err(|_| UNDO_CHANGED)?;
         {
             let st = s.lock();
-            if !unchanged(&st) || st.run.as_ref().map(|r| r.id) != Some(run) {
+            check_restore_authority(conn, &st)?;
+            if !same_live(hub, &s, &st)
+                || !snapshot.unchanged(&st, mid, None)
+                || st.run.as_ref().map(|r| r.id) != snapshot.run
+            {
+                return Err(UNDO_CHANGED.into());
+            }
+        }
+        Some(result?)
+    } else {
+        None
+    };
+    let mut ids = std::collections::HashSet::new();
+    if !snapshot.ids.iter().all(|id| ids.insert(id)) {
+        return Err(UNDO_CHANGED.into());
+    }
+    let (seq, index, target) = if let Some((_, seq, range)) = &prefix {
+        if *seq < snapshot.floor {
+            return Err(attachment_error(Failure::Unavailable));
+        }
+        if !range.messages.iter().all(|m| ids.insert(&m.id)) {
+            return Err(UNDO_CHANGED.into());
+        }
+        let i = usize::try_from(seq - range.writable_start).map_err(|_| UNDO_CHANGED)?;
+        let target = match &snapshot.current {
+            Some((_, target)) => target,
+            None => range.messages.get(i).ok_or(UNDO_CHANGED)?,
+        };
+        (*seq, i, target)
+    } else {
+        let (i, target) = snapshot.current.as_ref().ok_or(UNDO_CHANGED)?;
+        (window.checked_add(*i as u64).ok_or(UNDO_CHANGED)?, *i, target)
+    };
+    drop(ids);
+    let restored = restore_prompt(hub, target, false).await;
+    let prefix = if let Some((epoch, _, range)) = prefix {
+        let (start, seal) = (range.writable_start, range.seal);
+        drop(range);
+        let (next_epoch, next_seq, next) = read()
+            .await
+            .map_err(|_| UNDO_CHANGED)?
+            .map_err(|_| UNDO_CHANGED)?;
+        if next_epoch != epoch
+            || next_seq != seq
+            || next.writable_start != start
+            || next.seal != seal
+        {
+            return Err(UNDO_CHANGED.into());
+        }
+        Some((epoch, next))
+    } else {
+        None
+    };
+
+    let validate = |st: &SessionState, removed| -> Result<(), ApiError> {
+        check_restore_authority(conn, st)?;
+        if !same_live(hub, &s, st)
+            || !snapshot.unchanged(st, mid, removed)
+            || seq < st.text_base.floor()
+        {
+            return Err(UNDO_CHANGED.into());
+        }
+        Ok(())
+    };
+    let receipt = if let Some(run) = snapshot.run {
+        let receipt = {
+            let mut st = s.lock();
+            validate(&st, None)?;
+            if st.run.as_ref().map(|r| r.id) != Some(run) {
                 return Err(UNDO_CHANGED.into());
             }
             if let Err(error) = &restored {
                 return Err(attachment_error(*error));
             }
-        }
-        if !crate::engine::abort_for_undo(hub, &s, run) {
-            return Err(UNDO_CHANGED.into());
-        }
+            crate::engine::abort_for_undo_locked(hub, &s, &mut st, run).ok_or(UNDO_CHANGED)?
+        };
         if !crate::engine::wait_idle(&s, crate::ops::SESSION_STOP_WAIT).await {
             return Err("The session did not stop in time.".into());
         }
-    }
+        Some(receipt)
+    } else {
+        None
+    };
     let reply = {
         let mut st = s.lock();
-        if st.run.is_some() || !unchanged(&st) {
+        let removed = receipt.as_ref().and_then(|r| r.get()).map(String::as_str);
+        validate(&st, removed)?;
+        if st.run.is_some() {
             return Err(UNDO_CHANGED.into());
         }
         let reply = restored.map_err(attachment_error)?;
-        if !prefix.is_empty() {
-            prefix.append(&mut st.messages);
-            st.messages = prefix;
-            st.window_start_seq = new_start;
+        let changed_window = prefix.is_some();
+        if let Some((epoch, range)) = prefix {
+            // The target is in this prefix or exactly the first live message.
+            st.messages = range.messages;
+            st.window_start_seq = range.writable_start;
+            st.history_barrier = range.writable_start > epoch;
+            st.fresh_goal_text = None;
+        } else if let Some((_, _, candidate, _)) = &st.fresh_goal_text
+            && st.messages[index..].iter().any(|m| &m.id == candidate)
+        {
+            st.fresh_goal_text = None;
         }
-        st.messages.truncate(i);
+        st.messages.truncate(index);
         crate::agent_switch::truncated(&mut st);
-        if !st.queue.is_empty() {
-            st.queue.clear();
-            crate::engine::emit_queue(hub, &s, &st);
-        }
         st.info.updated_at = ref_proto::now_ms();
         hub.emit(&s.id, st.reset_event());
+        if changed_window && st.history_barrier {
+            hub.emit(&s.id, ref_proto::SessionEvent::Error { text: HISTORY_BARRIER.into() });
+        }
         hub.emit_info(&st);
         reply
     };
