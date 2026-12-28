@@ -11503,7 +11503,9 @@ void TestMainWindow::splitComposerFitsRemainingHeight()
 	QCOMPARE(model->text(), u"hello"_s);
 	QTest::keyClick(s.window, Qt::Key_Backspace);
 	QCOMPARE(model->text(), u"hell"_s);
-	QTRY_COMPARE(view->height(), shortHeight);
+	QTRY_COMPARE(s.editor->property("lineCount").toInt(), 1);
+	QTRY_COMPARE(view->height(), std::ceil(s.editor->implicitHeight()));
+	QTRY_VERIFY(view->property("contentHeight").toReal() <= view->height());
 	QVERIFY(s.warnings.isEmpty());
 }
 
