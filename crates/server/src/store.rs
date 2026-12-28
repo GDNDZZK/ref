@@ -3496,6 +3496,194 @@ mod tests {
         Ok(())
     }
 
+    fn legacy(dir: &Path, sid: &str, messages: Vec<Message>) {
+        let source = dir.join("sessions");
+        assert!(std::fs::create_dir_all(&source).is_ok());
+        let data = serde_json::to_vec(&persisted(sid, "/", 1, messages)).ok().expect("legacy data");
+        assert!(std::fs::write(source.join(format!("{sid}.json")), data).is_ok());
+    }
+
+    fn history(ids: &[&str], summary: Option<usize>) -> Vec<Message> {
+        ids.iter().enumerate().map(|(i, id)| {
+            let mut m = msg(id, &format!("body-{i}"));
+            if summary == Some(i) { m.source = MessageSource::Compaction; }
+            m
+        }).collect()
+    }
+
+    #[test]
+    fn legacy_cross_epoch_ids_are_preserved() {
+        use base64::Engine as _;
+        let dir = tmp();
+        let mut messages = history(&["x", "c", "x", "tail"], Some(1));
+        for i in [0, 2, 3] {
+            let mut buf = std::io::Cursor::new(Vec::new());
+            let pixels = image::RgbaImage::from_pixel(2, 2, image::Rgba([i as u8, 0, 0, 255]));
+            assert!(pixels.write_to(&mut buf, image::ImageFormat::Png).is_ok());
+            let image = ImageData::new("image/png", base64::engine::general_purpose::STANDARD.encode(buf.into_inner()));
+            messages[i].parts.push(Part::Image { image, name: None });
+        }
+        legacy(&dir, "s", messages.clone());
+        legacy(&dir, "other", vec![messages[0].clone()]);
+        for _ in 0..3 {
+            let a = Store::new(dir.clone());
+            assert!(a.exists("s") && dir.join("sessions.imported/s.json").is_file());
+            let all = a.load("s").ok().expect("raw history").messages;
+            assert!(all.len() == 4 && all.iter().zip(&messages).all(|(m, orig)|
+                crate::session::same_handoff_message(m, orig)));
+            assert!(matches!(a.load_message("other", "x"), Ok(Some(m)) if m.raw_text() == "body-0"));
+            assert!(a.load_message("s", "x").is_err());
+            let page = a.load_display_range("s", 0, 3).ok().expect("projected history");
+            for i in [0, 2] {
+                assert!(page[i].id == format!("history-dup@{i}") && page[i].source == MessageSource::Reminder);
+                assert!(page[i].raw_text().contains(&messages[i].raw_text()));
+                assert!(page[i].parts.iter().all(|p| matches!(p, Part::Text { .. })));
+            }
+            assert!(matches!(a.load_message("s", "tail"), Ok(Some(m)) if m.image("tail:1:0").is_some()));
+            assert!(a.close().is_ok());
+        }
+        assert!(std::fs::remove_dir_all(dir).is_ok());
+    }
+
+    #[test]
+    fn bound_row_requires_one_physical_hit() {
+        let dir = tmp();
+        let mut one = msg("x", "same");
+        one.parts.push(Part::Image { image: attachments::tests::picture(), name: None });
+        legacy(&dir, "s", vec![one.clone(), one.clone(), one]);
+        let a = Store::new(dir.clone());
+        assert!(matches!(a.load_message("s", "absent"), Ok(None)));
+        let db = Connection::open(&a.path).ok().expect("open");
+        for n in [3, 2] {
+            assert!(a.load_message("s", "x").is_err() && a.message_seq("s", "x").is_err());
+            assert!(db.execute("UPDATE messages SET data='{' WHERE seq=?1", [n - 1]).is_ok());
+            assert!(a.load_message("s", "x").is_err());
+            assert!(db.execute("DELETE FROM messages WHERE seq=?1", [n - 1]).is_ok());
+        }
+        assert!(matches!(a.load_message("s", "x"), Ok(Some(m)) if m.image("x:1:0").is_some()));
+        assert!(db.execute_batch("UPDATE messages SET id='wrong'").is_ok());
+        assert!(a.load_message("s", "wrong").is_err());
+        assert!(db.execute_batch("UPDATE messages SET id='x',seq=-1").is_ok());
+        assert!(a.message_seq("s", "x").is_err() && a.load_message("s", "x").is_err());
+        drop(db);
+        assert!(a.close().is_ok() && std::fs::remove_dir_all(dir).is_ok());
+    }
+
+    #[test]
+    fn duplicate_ids_close_only_the_unsafe_window() {
+        for (ids, summary, bad, w) in [
+            (vec!["x", "x"], None, None, 2),
+            (vec!["x", "x", "t"], None, None, 2),
+            (vec!["x", "y", "x", "x", "t"], None, None, 4),
+            (vec!["x", "x", "t"], Some(1), None, 2),
+            (vec!["x", "x", "c", "t"], Some(2), None, 2),
+            (vec!["x", "bad", "x", "t"], None, Some(1), 3),
+            (vec!["x", "x", "bad", "t"], None, Some(2), 3),
+            (vec!["x", "x", "t"], None, Some(0), 2),
+            (vec!["history-dup@0", "t"], None, None, 1),
+        ] {
+            let dir = tmp();
+            legacy(&dir, "s", history(&ids, summary));
+            let a = Store::new(dir.clone());
+            assert!(a.exists("s"));
+            let db = Connection::open(&a.path).ok().expect("open");
+            if let Some(seq) = bad {
+                assert!(db.execute("UPDATE messages SET data='{' WHERE seq=?1", [seq]).is_ok());
+            }
+            let p = a.load_active_window("s").ok().expect("recover tail");
+            assert!(p.window_start_seq == w && p.messages.len() + w as usize == ids.len());
+            assert!(db.execute_batch("UPDATE messages SET layout_meta='{}' WHERE id='t'").is_ok());
+            if ids.contains(&"t") { assert!(a.load_for_live("s").is_err()); }
+            drop(db);
+            assert!(a.close().is_ok() && std::fs::remove_dir_all(dir).is_ok());
+        }
+    }
+
+    fn history_mode(dir: &Path, mode: &str) -> Store {
+        if mode == "text" { return unleased(dir); }
+        let marker = dir.join("attachments/.store-id");
+        let hidden = dir.join("hidden");
+        if mode == "degraded" { assert!(std::fs::rename(&marker, &hidden).is_ok()); }
+        let a = Store::new(dir.to_owned());
+        assert!(a.reference_lease() == Ok(true) && a.attachments().is_err() == (mode == "degraded"));
+        if mode == "degraded" { assert!(std::fs::rename(hidden, marker).is_ok()); }
+        a
+    }
+
+    #[test]
+    fn frozen_duplicates_allow_only_a_proven_tail() {
+        for mode in ["shared", "degraded", "text"] {
+            for summary in [None, Some(1)] {
+                let dir = tmp();
+                legacy(&dir, "s", history(&["x", "c", "x", "history-dup@2"], summary));
+                let seed = Store::new(dir.clone());
+                assert!(seed.exists("s") && seed.close().is_ok());
+                let db = Connection::open(&seed.path).ok().expect("open");
+                let before = snapshot(&db, "s");
+                for round in 0..3 {
+                    let a = history_mode(&dir, mode);
+                    let (mut p, base) = a.load_for_live("s").ok().expect("load frozen");
+                    assert!(p.window_start_seq == 4 && p.messages.len() == usize::from(round != 0));
+                    let page = a.load_display_range("s", 2, 3).ok().expect("alias page");
+                    assert!(page[0].id == "history-dup@2@1" && page[0].raw_text().contains("body-2"));
+                    if round == 0 {
+                        for append in [Some("next"), None, Some("new")] {
+                            if let Some(id) = append {
+                                p.messages.push(msg(id, "tail"));
+                            } else { p.messages.clear(); }
+                            assert!(delivered(&a, p.clone(), base.clone()).is_ok());
+                            assert!(a.check_text_save(base.clone()).is_ok());
+                            assert!(snapshot(&db, "s")[1..5] == before[1..5]);
+                        }
+                    }
+                    assert!(a.load_message("s", "x").is_err());
+                    assert!(a.close().is_ok());
+                }
+                drop(db);
+                assert!(std::fs::remove_dir_all(dir).is_ok());
+            }
+        }
+    }
+
+    #[test]
+    fn frozen_history_rejects_tampering_and_collisions() {
+        for mode in ["shared", "degraded", "text"] {
+            for change in [
+                "DELETE FROM sessions", "DELETE FROM messages WHERE seq=0",
+                "DELETE FROM messages WHERE seq=1", "DELETE FROM messages WHERE seq=2",
+                "UPDATE messages SET id='z' WHERE seq=1",
+                "UPDATE messages SET data=replace(data,'body-0','body-Z') WHERE seq=0",
+                "UPDATE messages SET layout_meta=replace(layout_meta,'human','other') WHERE seq=0",
+                "UPDATE messages SET time=8 WHERE seq=0",
+                "UPDATE messages SET seq=7 WHERE seq=0; UPDATE messages SET seq=0 WHERE seq=1;
+                 UPDATE messages SET seq=1 WHERE seq=7",
+                "window", "prefix", "queue", "twins",
+            ] {
+                let dir = tmp();
+                legacy(&dir, "s", history(&["x", "c", "x", "t"], Some(1)));
+                let seed = Store::new(dir.clone());
+                assert!(seed.exists("s") && seed.close().is_ok());
+                let a = history_mode(&dir, mode);
+                let db = Connection::open(&a.path).ok().expect("open");
+                let (mut p, base) = a.load_for_live("s").ok().expect("load frozen");
+                p.messages.push(msg("draft", "keep"));
+                match change {
+                    "window" => p.window_start_seq = 2,
+                    "prefix" => p.messages.push(msg("x", "new")),
+                    "queue" => p.messages.push(msg("c", "queued")),
+                    "twins" => p.messages.push(msg("draft", "two")),
+                    sql => assert!(db.execute_batch(sql).is_ok()),
+                }
+                let before = snapshot(&db, "s");
+                assert!(delivered(&a, p.clone(), base.clone()).is_err() && base.conflicted());
+                assert!(a.check_text_save(base).is_err() && p.messages[1].raw_text() == "keep");
+                assert!(snapshot(&db, "s") == before);
+                drop(db);
+                assert!(a.close().is_ok() && std::fs::remove_dir_all(dir).is_ok());
+            }
+        }
+    }
+
     fn delete_elsewhere(dir: &Path) {
         let status = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "store::tests::shared_window_requires_its_physical_prefix"])
