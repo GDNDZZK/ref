@@ -1237,7 +1237,7 @@ async fn run_apply_pipeline(
     const STOPPING: &str = "Server shutdown interrupted session handoff.";
     anyhow::ensure!(!hub.shutdown.is_cancelled(), STOPPING);
     let suspended =
-        resume::suspend_live_sessions(hub, state_dir, &from_version, &to_version, pending_tool)?;
+        resume::suspend_for_apply(hub, state_dir, &from_version, &to_version, pending_tool)?;
 
     // Keep the slot and exclusive edit guard until the launch decision is final.
     let launch = if hub.shutdown.is_cancelled() {
