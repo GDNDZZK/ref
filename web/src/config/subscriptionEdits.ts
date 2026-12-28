@@ -1,6 +1,6 @@
 import { inject, provide, type InjectionKey } from 'vue'
 import type { ConfigChange, ConfigResetPreview, ResetTarget, SubscriptionEdits } from '../proto/generated'
-import type { ConfigDocument, ConfigNode } from './configPreview.ts'
+import { readConfig, type ConfigDocument, type ConfigNode } from './configPreview.ts'
 import { MANAGED_PROVIDER_OPTION_KEYS } from './sectionHelpers.ts'
 
 type Paths = readonly (readonly string[])[]
@@ -75,58 +75,120 @@ export function resetTarget(changes: ConfigChange[], paths: Paths): ResetTarget 
   return itemsTarget(changes.filter((change) => groups.has(groupKey(change.path))))
 }
 
-function runtimeNumber(path: string[]): boolean {
-  const [root, , field, , modelField] = path
-  if (root === 'mcp') return ['timeout', 'headers', 'environment', 'env'].includes(field ?? '')
-  if (root === 'provider') {
-    if (field === 'options' || field === 'headers') return true
-    return field === 'models' && ['limit', 'options', 'headers', 'variants'].includes(modelField ?? '')
+type Scope =
+  | 'root'
+  | 'agents'
+  | 'agent'
+  | 'providers'
+  | 'provider'
+  | 'providerOptions'
+  | 'models'
+  | 'model'
+  | 'limit'
+  | 'mcps'
+  | 'mcp'
+  | 'integer'
+  | 'payload'
+  | 'rules'
+  | 'plain'
+
+// Unknown agent fields pass through to requests, as do explicit options.
+const AGENT_FIELDS = new Set([
+  'name',
+  'description',
+  'display_description',
+  'prompt',
+  'model',
+  'variant',
+  'temperature',
+  'top_p',
+  'disable',
+  'disabled',
+  'mode',
+  'hidden',
+  'color',
+  'creatable',
+  'can_spawn',
+  'spawn',
+  'steps',
+  'maxSteps',
+  '$schema',
+])
+
+function childScope(scope: Scope, key: string): Scope {
+  if (scope === 'payload' || scope === 'rules') return scope
+  if (scope === 'root' || scope === 'agent') {
+    if (['permission', 'delay', 'tools'].includes(key)) return 'rules'
+    if (scope === 'agent') return AGENT_FIELDS.has(key) ? 'plain' : 'payload'
+    if (key === 'agent' || key === 'mode') return 'agents'
+    if (key === 'provider') return 'providers'
+    if (key === 'mcp') return 'mcps'
   }
-  // Agent options also include unknown straight-through request fields.
-  return (root === 'agent' || root === 'mode') && !ruleBlock(path.slice(0, 3))
+  if (scope === 'agents') return 'agent'
+  if (scope === 'providers') return 'provider'
+  if (scope === 'models') return 'model'
+  if (scope === 'mcps') return 'mcp'
+  if (scope === 'provider') {
+    if (key === 'models') return 'models'
+    if (key === 'options') return 'providerOptions'
+    if (key === 'headers') return 'payload'
+  }
+  if (scope === 'providerOptions') {
+    if (key === 'chunkTimeout') return 'integer'
+    if (key === 'headers') return 'payload'
+  }
+  if (scope === 'model') {
+    if (key === 'limit') return 'limit'
+    if (['options', 'variants', 'headers'].includes(key)) return 'payload'
+  }
+  if (scope === 'limit' && ['input', 'output', 'context', 'compact'].includes(key)) return 'integer'
+  if (scope === 'mcp') {
+    if (key === 'timeout') return 'integer'
+    if (['env', 'environment', 'headers'].includes(key)) return 'payload'
+  }
+  return 'plain'
+}
+
+function isU64Token(token: string): boolean {
+  const max = '18446744073709551615'
+  return /^\d+$/.test(token) && (token.length < max.length || (token.length === max.length && token <= max))
 }
 
 function same(
   left: ConfigNode | undefined,
   right: ConfigNode | undefined,
-  path: string[],
+  scope: Scope,
   before: string,
   after: string,
-  ordered = ruleBlock(path),
 ): boolean {
   if (!left || !right) return left === right
   if (left.fields && right.fields) {
     if (left.fields.size !== right.fields.size) return false
     const keys = right.fields.keys()
     for (const [key, node] of left.fields) {
-      if (ordered && key !== keys.next().value) return false
-      const child = [...path, key]
-      if (!same(node, right.fields.get(key), child, before, after, ordered || ruleBlock(child))) return false
+      if (scope === 'rules' && key !== keys.next().value) return false
+      if (!same(node, right.fields.get(key), childScope(scope, key), before, after)) return false
     }
     return true
   }
   if (left.items && right.items) {
     if (left.items.length !== right.items.length) return false
-    return left.items.every((node, index) => same(node, right.items![index], path, before, after, ordered))
+    return left.items.every((node, index) => same(node, right.items![index], scope, before, after))
   }
   if (left.numberKey || right.numberKey) {
     if (left.numberKey !== right.numberKey) return false
-    // u64 fields and serialized request/header values distinguish 1.0 from 1.
-    // Unknown root metadata still compares by exact decimal magnitude.
-    if (runtimeNumber(path)) {
-      return before.slice(left.start, left.end) === after.slice(right.start, right.end)
-    }
-    return true
+    if (scope !== 'integer' && scope !== 'payload') return true
+    const a = before.slice(left.start, left.end)
+    const b = after.slice(right.start, right.end)
+    return scope === 'integer' ? isU64Token(a) === isU64Token(b) : a === b
   }
   return left.value === right.value
 }
 
-function ruleBlock(path: string[]): boolean {
-  const key = path.at(-1)
-  return (
-    (key === 'permission' || key === 'delay' || key === 'tools') &&
-    (path.length === 1 || (path.length === 3 && (path[0] === 'agent' || path[0] === 'mode')))
-  )
+export function equivalentDraft(draft: ConfigDocument | undefined, raw: string): boolean {
+  if (!draft || draft.duplicate) return false
+  const result = readConfig(raw)
+  return !!result && !result.duplicate && same(draft.root, result.root, 'root', draft.raw, raw)
 }
 
 // Display only: the server owns the patch and verifies every requested ID/path.
@@ -145,25 +207,32 @@ export function draftChanges(
     changes.set(change.path.length ? JSON.stringify(change.path) : `id:${change.id}`, change)
   }
 
-  function diff(before: ConfigNode | undefined, after: ConfigNode | undefined, path: string[]): void {
+  function diff(
+    before: ConfigNode | undefined,
+    after: ConfigNode | undefined,
+    path: string[],
+    scope: Scope,
+  ): void {
     if (changes.size > 4096) return
-    const ordered = ruleBlock(path)
+    const ordered = scope === 'rules'
     const key = JSON.stringify(path)
     const mark = changes.get(key)
     const descend = before?.fields || (!before && after?.fields?.size)
     if (descend && after?.fields && !ordered && !mark) {
       const names = new Set([...(before?.fields?.keys() ?? []), ...after.fields.keys()])
-      for (const name of names) diff(before?.fields?.get(name), after.fields.get(name), [...path, name])
+      for (const name of names) {
+        diff(before?.fields?.get(name), after.fields.get(name), [...path, name], childScope(scope, name))
+      }
       return
     }
-    if (same(before, after, path, source, text)) return
+    if (same(before, after, scope, source, text)) return
     let kind: ConfigChange['kind'] = 'set'
     if (!after) kind = 'removed'
     else if ((!before && !mark) || mark?.kind === 'added') kind = 'added'
     if (!after && mark?.kind === 'added' && !mark.id) changes.delete(key)
     else changes.set(key, { ...mark, path, kind, blocked: mark?.blocked ?? false })
   }
-  diff(anchor.root, draft.root, [])
+  diff(anchor.root, draft.root, [], 'root')
   return changes.size <= 4096 ? [...changes.values()] : undefined
 }
 
