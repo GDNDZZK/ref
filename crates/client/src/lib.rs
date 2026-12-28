@@ -138,8 +138,8 @@ fn with_root_path(url: &str) -> String {
     }
 }
 
-/// No size limits on incoming frames: a session snapshot carries every image of the session
-/// (tool screenshots included) and easily exceeds tungstenite's 16 MiB default frame limit.
+/// Preserve the native clients' historical limits: even with image stubs, snapshots
+/// and queues can exceed tungstenite's default frame and message sizes.
 fn ws_config() -> WebSocketConfig {
     WebSocketConfig::default()
         .max_message_size(None)
@@ -148,24 +148,7 @@ fn ws_config() -> WebSocketConfig {
 
 /// Opens a WebSocket to `endpoint`.
 pub async fn connect(endpoint: &Endpoint, timeout: Duration) -> Result<Ws, ConnectError> {
-    let attempt = tokio::time::timeout(
-        timeout,
-        tokio_tungstenite::connect_async_with_config(
-            endpoint.url_with_token(),
-            Some(ws_config()),
-            false,
-        ),
-    )
-    .await;
-    let reason = match attempt {
-        Ok(Ok((ws, _))) => return Ok(ws),
-        Ok(Err(e)) => e.to_string(),
-        Err(_) => "timed out".to_string(),
-    };
-    Err(ConnectError::CannotConnect {
-        url: endpoint.url.clone(),
-        reason,
-    })
+    Connector::new(ws_config()).connect(endpoint, timeout).await
 }
 
 /// Validates that `url` is a well-formed `ws://` or `wss://` WebSocket URL with a host.
@@ -218,19 +201,9 @@ pub async fn connect_target(
     target: &Target,
     on_starting_backend: impl FnMut(),
 ) -> Result<(Ws, Endpoint), ConnectError> {
-    match target {
-        Target::Auto => discover(on_starting_backend).await,
-        Target::Explicit { url, token } => {
-            let trimmed = url.trim().to_string();
-            validate_explicit_url(&trimmed)?;
-            let endpoint = Endpoint {
-                url: trimmed,
-                token: token.clone(),
-            };
-            let ws = connect(&endpoint, EXPLICIT_CONNECT_TIMEOUT).await?;
-            Ok((ws, endpoint))
-        }
-    }
+    Connector::new(ws_config())
+        .connect_target(target, on_starting_backend)
+        .await
 }
 
 /// Connects to `target`, skipping local `instances` discovery and spawning whenever
@@ -241,7 +214,9 @@ pub async fn discover_or_connect(
 ) -> Result<ConnectedBackend, ConnectError> {
     match target {
         BackendTarget::Auto => {
-            let (ws, endpoint) = discover(on_starting_backend).await?;
+            let (ws, endpoint) = Connector::new(ws_config())
+                .discover(on_starting_backend)
+                .await?;
             Ok(ConnectedBackend {
                 ws,
                 endpoint,
@@ -284,84 +259,137 @@ pub async fn discover_or_connect(
 
 /// Connects to the newest already-running local backend without creating `instances` or spawning.
 pub async fn discover_existing() -> Result<Option<(Ws, Endpoint)>, ConnectError> {
-    let dir = ref_proto::instances_dir().map_err(ConnectError::StateDir)?;
-    Ok(connect_existing(&dir).await)
+    Connector::new(ws_config()).discover_existing().await
 }
 
-/// Connects to the newest live instance that accepts us.
-async fn connect_existing(dir: &std::path::Path) -> Option<(Ws, Endpoint)> {
-    for instance in instance::instances(dir) {
-        let endpoint = instance::endpoint_for(&instance);
-        if let Ok(ws) = connect(&endpoint, DISCOVERED_CONNECT_TIMEOUT).await {
-            return Some((ws, endpoint));
-        }
-    }
-    None
-}
-
-/// Connects to the newest already-running local backend as a read-only observer without
-/// creating `instances` or spawning.
+/// As [`discover_existing`], using only observer credentials.
 pub async fn discover_existing_observer() -> Result<Option<(Ws, Endpoint)>, ConnectError> {
-    let dir = ref_proto::instances_dir().map_err(ConnectError::StateDir)?;
-    Ok(connect_existing_observer(&dir).await)
+    Connector::new(ws_config()).discover_existing_observer().await
 }
 
-/// Connects to the newest live instance that accepts an observer token.
-async fn connect_existing_observer(dir: &std::path::Path) -> Option<(Ws, Endpoint)> {
-    for instance in instance::instances(dir) {
-        let Some(endpoint) = instance::observer_endpoint_for(&instance) else {
-            continue;
+/// A per-dial WebSocket policy, also applied to every discovery and spawn retry.
+pub struct Connector(WebSocketConfig);
+
+impl Connector {
+    /// The maximum write buffer must exceed the write buffer threshold.
+    pub fn new(config: WebSocketConfig) -> Self {
+        Self(config)
+    }
+
+    pub async fn connect(&self, endpoint: &Endpoint, timeout: Duration) -> Result<Ws, ConnectError> {
+        let dial = tokio_tungstenite::connect_async_with_config(
+            endpoint.url_with_token(),
+            Some(self.0),
+            false,
+        );
+        let reason = match tokio::time::timeout(timeout, dial).await {
+            Ok(Ok((ws, _))) => return Ok(ws),
+            Ok(Err(e)) => e.to_string(),
+            Err(_) => "timed out".to_string(),
         };
-        if let Ok(ws) = connect(&endpoint, DISCOVERED_CONNECT_TIMEOUT).await {
-            return Some((ws, endpoint));
-        }
+        Err(ConnectError::CannotConnect {
+            url: endpoint.url.clone(),
+            reason,
+        })
     }
-    None
-}
 
-/// Discovers a running backend, or launches one.
-async fn discover(mut on_starting_backend: impl FnMut()) -> Result<(Ws, Endpoint), ConnectError> {
-    let dir = ref_proto::instances_dir().map_err(ConnectError::StateDir)?;
-    if let Some(found) = connect_existing(&dir).await {
-        return Ok(found);
+    pub async fn connect_target(
+        &self,
+        target: &Target,
+        on_starting_backend: impl FnMut(),
+    ) -> Result<(Ws, Endpoint), ConnectError> {
+        match target {
+            Target::Auto => self.discover(on_starting_backend).await,
+            Target::Explicit { url, token } => {
+                let trimmed = url.trim().to_string();
+                validate_explicit_url(&trimmed)?;
+                let endpoint = Endpoint {
+                    url: trimmed,
+                    token: token.clone(),
+                };
+                let ws = self.connect(&endpoint, EXPLICIT_CONNECT_TIMEOUT).await?;
+                Ok((ws, endpoint))
+            }
+        }
     }
-    // Only one frontend spawns; the others wait for the lock and then find its instance.
-    // Without the lock (timeout or IO error) we proceed unlocked rather than hang: the worst
-    // case is a second backend.
-    let _lock = match spawn::SpawnLock::acquire(&dir, SPAWN_LOCK_TIMEOUT).await {
-        Ok(lock) => Some(lock),
-        Err(spawn::SpawnLockError::Timeout) => None,
-        Err(spawn::SpawnLockError::Io(e)) => {
-            tracing::debug!("cannot take the spawn lock: {e}");
-            None
-        }
-    };
-    if let Some(found) = connect_existing(&dir).await {
-        return Ok(found);
+
+    pub async fn discover_existing(&self) -> Result<Option<(Ws, Endpoint)>, ConnectError> {
+        let dir = ref_proto::instances_dir().map_err(ConnectError::StateDir)?;
+        Ok(self.connect_existing(&dir).await)
     }
-    let port = spawn::pick_port().ok_or(ConnectError::NoFreePort)?;
-    let started = std::time::Instant::now();
-    spawn::spawn_server(port).map_err(|source| ConnectError::SpawnFailed {
-        binary: spawn::server_binary().display().to_string(),
-        source,
-    })?;
-    let instance = loop {
-        if let Some(i) = spawn::wait_for_instance(&dir, port, STARTING_TICK).await {
-            break i;
+
+    async fn connect_existing(&self, dir: &std::path::Path) -> Option<(Ws, Endpoint)> {
+        for instance in instance::instances(dir) {
+            let endpoint = instance::endpoint_for(&instance);
+            if let Ok(ws) = self.connect(&endpoint, DISCOVERED_CONNECT_TIMEOUT).await {
+                return Some((ws, endpoint));
+            }
         }
-        on_starting_backend();
-        if started.elapsed() > BACKEND_START_TIMEOUT {
-            return Err(ConnectError::StartTimeout);
-        }
-    };
-    let endpoint = instance::endpoint_for(&instance);
-    for _ in 0..NEW_BACKEND_CONNECT_ATTEMPTS {
-        if let Ok(ws) = connect(&endpoint, DISCOVERED_CONNECT_TIMEOUT).await {
-            return Ok((ws, endpoint));
-        }
-        tokio::time::sleep(NEW_BACKEND_CONNECT_PAUSE).await;
+        None
     }
-    Err(ConnectError::CannotConnectNew)
+
+    pub async fn discover_existing_observer(&self) -> Result<Option<(Ws, Endpoint)>, ConnectError> {
+        let dir = ref_proto::instances_dir().map_err(ConnectError::StateDir)?;
+        Ok(self.connect_existing_observer(&dir).await)
+    }
+
+    async fn connect_existing_observer(&self, dir: &std::path::Path) -> Option<(Ws, Endpoint)> {
+        for instance in instance::instances(dir) {
+            let Some(endpoint) = instance::observer_endpoint_for(&instance) else {
+                continue;
+            };
+            if let Ok(ws) = self.connect(&endpoint, DISCOVERED_CONNECT_TIMEOUT).await {
+                return Some((ws, endpoint));
+            }
+        }
+        None
+    }
+
+    async fn discover(
+        &self,
+        mut on_starting_backend: impl FnMut(),
+    ) -> Result<(Ws, Endpoint), ConnectError> {
+        let dir = ref_proto::instances_dir().map_err(ConnectError::StateDir)?;
+        if let Some(found) = self.connect_existing(&dir).await {
+            return Ok(found);
+        }
+        // Only one frontend spawns; the others wait for the lock and then find its instance.
+        // On timeout or IO error proceed unlocked rather than hang.
+        let _lock = match spawn::SpawnLock::acquire(&dir, SPAWN_LOCK_TIMEOUT).await {
+            Ok(lock) => Some(lock),
+            Err(spawn::SpawnLockError::Timeout) => None,
+            Err(spawn::SpawnLockError::Io(e)) => {
+                tracing::debug!("cannot take the spawn lock: {e}");
+                None
+            }
+        };
+        if let Some(found) = self.connect_existing(&dir).await {
+            return Ok(found);
+        }
+        let port = spawn::pick_port().ok_or(ConnectError::NoFreePort)?;
+        let started = std::time::Instant::now();
+        spawn::spawn_server(port).map_err(|source| ConnectError::SpawnFailed {
+            binary: spawn::server_binary().display().to_string(),
+            source,
+        })?;
+        let instance = loop {
+            if let Some(i) = spawn::wait_for_instance(&dir, port, STARTING_TICK).await {
+                break i;
+            }
+            on_starting_backend();
+            if started.elapsed() > BACKEND_START_TIMEOUT {
+                return Err(ConnectError::StartTimeout);
+            }
+        };
+        let endpoint = instance::endpoint_for(&instance);
+        for _ in 0..NEW_BACKEND_CONNECT_ATTEMPTS {
+            if let Ok(ws) = self.connect(&endpoint, DISCOVERED_CONNECT_TIMEOUT).await {
+                return Ok((ws, endpoint));
+            }
+            tokio::time::sleep(NEW_BACKEND_CONNECT_PAUSE).await;
+        }
+        Err(ConnectError::CannotConnectNew)
+    }
 }
 
 #[cfg(test)]
@@ -469,13 +497,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn web_limits_are_per_dial() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = Target::Explicit {
+            url: format!("ws://{}/", listener.local_addr().unwrap()),
+            token: None,
+        };
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (tcp, _) = listener.accept().await.unwrap();
+                tokio_tungstenite::accept_async(tcp).await.unwrap();
+            }
+        });
+        let config = WebSocketConfig::default()
+            .max_frame_size(Some(4096))
+            .max_message_size(Some(8192));
+        let dialer = Connector::new(config);
+        let (web, _) = dialer.connect_target(&target, || panic!()).await.unwrap();
+        let (other, _) = connect_target(&target, || panic!()).await.unwrap();
+        assert_eq!(web.get_config().max_frame_size, Some(4096));
+        assert_eq!(web.get_config().max_message_size, Some(8192));
+        assert_eq!(other.get_config().max_frame_size, None);
+        assert_eq!(other.get_config().max_message_size, None);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn connect_existing_returns_none_without_creating_missing_dir() {
         let dir = std::env::temp_dir().join(format!(
             "ref-client-missing-instances-{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
-        assert!(connect_existing(&dir).await.is_none());
+        let dialer = Connector::new(ws_config());
+        assert!(dialer.connect_existing(&dir).await.is_none());
         assert!(!dir.exists());
     }
 
@@ -486,7 +541,8 @@ mod tests {
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
-        assert!(connect_existing_observer(&dir).await.is_none());
+        let dialer = Connector::new(ws_config());
+        assert!(dialer.connect_existing_observer(&dir).await.is_none());
         assert!(!dir.exists());
     }
 }
