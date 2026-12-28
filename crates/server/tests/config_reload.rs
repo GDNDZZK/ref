@@ -1227,6 +1227,9 @@ async fn local_profiles_do_not_require_subscription_storage() {
     let view: ConfigFilesInfo = serde_json::from_value(call(&hub, &conn, get()).await).unwrap();
     assert!(view.files.iter().any(|f| f.file == "profiles/local.json"));
     assert!(!cfg.join("subscriptions.lock").exists());
+    assert!(!cfg.join(".ref-subscriptions.lock").exists());
+    assert!(!cfg.join("profiles").exists());
+    assert!(view.warnings.iter().any(|w| w == "Merged configuration warnings unavailable."));
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -1239,6 +1242,30 @@ async fn local_profiles_do_not_require_subscription_storage() {
     assert!(saved["subscription_edits"].is_null());
     assert_eq!(std::fs::read_to_string(&manifest).unwrap(), original);
     assert!(!state.exists());
+
+    let local = cfg.join("profiles/local.json");
+    let legacy = cfg.join("profiles/local.json.tmp.json");
+    std::fs::write(&legacy, "not ours").unwrap();
+    let _ = call(&hub, &conn, save("profiles/local.json", raw)).await;
+    assert_eq!(std::fs::read_to_string(&legacy).unwrap(), "not ours");
+    std::fs::remove_file(&legacy).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::os::unix::fs::symlink(&local, &legacy).unwrap();
+        let req = save("profiles/local.json", "{}");
+        assert!(ref_server::api::handle(&hub, &conn, req).await.is_err());
+        assert!(legacy.symlink_metadata().unwrap().is_symlink());
+        std::fs::remove_file(&legacy).unwrap();
+        std::fs::set_permissions(&local, std::fs::Permissions::from_mode(0o400)).unwrap();
+        for request in [save("profiles/local.json", "{}"), delete("profiles/local.json")] {
+            let err = ref_server::api::handle(&hub, &conn, request).await.unwrap_err();
+            assert_ne!(err.code, Some(ref_proto::ERR_CONFIG_COMMIT_UNKNOWN));
+            assert_eq!(std::fs::read_to_string(&manifest).unwrap(), original);
+        }
+        std::fs::set_permissions(&local, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    assert_eq!(std::fs::read_to_string(&local).unwrap(), raw);
 
     std::fs::create_dir(cfg.join("blocked.json.tmp.json")).unwrap();
     let blocked = save("blocked.json", raw);
@@ -1266,7 +1293,9 @@ async fn local_profiles_do_not_require_subscription_storage() {
         large.as_bytes()
     );
     let listed: ConfigFilesInfo = serde_json::from_value(call(&hub, &conn, get()).await).unwrap();
-    assert!(listed.files.iter().any(|f| f.file == "Large.json"));
+    let entry = listed.files.iter().find(|f| f.file == "Large.json").unwrap();
+    assert_eq!(entry.size, large.len() as u64);
+    assert!(entry.exists);
     assert_eq!(std::fs::read(&state).unwrap(), b"{");
     if !cfg.join("large.json").exists() {
         let _ = call(&hub, &conn, save("large.json", "{}")).await;

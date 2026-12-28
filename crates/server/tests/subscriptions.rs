@@ -1149,7 +1149,9 @@ async fn refresh_races_and_reset() {
         assert!(before == disk(&cfg));
     }
     let pinned = info(call(&hub, &conn, get_team()).await);
+    let before_preview = disk(&cfg);
     let preview = call(&hub, &conn, reset_all(&pinned)).await;
+    assert!(before_preview == disk(&cfg));
     let reset: ConfigResetPreview = serde_json::from_value(preview).unwrap();
     assert_eq!(reset.raw_text, pinned.raw_text);
     assert_eq!(reset.release_ids.len(), 1);
@@ -1405,6 +1407,34 @@ async fn create_and_initial_bind_recheck_the_file_after_http() {
         assert!(!cfg.join("profiles.json").exists());
         assert!(!cfg.join("subscriptions-state.json").exists());
     }
+    // Same bytes but a different live object are detectable today. This
+    // does not claim to detect a full ABA that restores the original object.
+    let replace = || Request::SaveConfigFile {
+        file: TEAM.into(),
+        content: EDIT.into(),
+        expected_revision: None,
+        release_ids: vec![],
+        cwd: None,
+    };
+    dispatch(&other, replace()).await.unwrap().unwrap();
+    for response in [
+        MockResp::ok_json(B2.into(), None, None),
+        MockResp::not_modified(),
+        MockResp::error(500, "Error", "sentinel"),
+    ] {
+        let binding = dispatch(&hub, bind_at(&base, TEAM));
+        let request = arrived(&mut rx).await;
+        let path = cfg.join(TEAM);
+        let pinned = std::fs::File::open(&path).unwrap();
+        dispatch(&other, replace()).await.unwrap().unwrap();
+        let before = std::fs::read(cfg.join("profiles.json")).unwrap();
+        request.send(response).unwrap();
+        assert_eq!(binding.await.unwrap().unwrap_err().code, Some(ref_proto::ERR_CONFIG_STALE));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), EDIT);
+        assert_eq!(std::fs::read(cfg.join("profiles.json")).unwrap(), before);
+        assert!(!cfg.join("subscriptions-state.json").exists());
+        drop(pinned);
+    }
     server.abort();
 }
 
@@ -1635,6 +1665,245 @@ async fn delete_checks_fallback_before_mutating() {
     srv.handle.abort();
 }
 
+fn hold_parent(dir: &std::path::Path) -> std::fs::File {
+    let mut opts = std::fs::File::options();
+    opts.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let file = opts.open(dir.join(".ref-subscriptions.lock")).unwrap();
+    file.try_lock().unwrap();
+    file
+}
+
+#[tokio::test]
+async fn candidate_generation_is_a_commit_dependency() {
+    let srv = start_http_server(Arc::new(|_| MockResp::ok_json(B1.into(), None, None))).await;
+    for slot in ["external", "same", "default", "empty"] {
+        let dir = temp_dir("candidate-generation");
+        let cfg = dir.join("config");
+        let hub = make_hub_with_cfg_dir(&dir, &cfg);
+        let conn = client(&hub);
+        let old = info(call(&hub, &conn, create_team(&srv.base)).await);
+        let _ = call(&hub, &conn, Request::SelectConfigFile { file: TEAM.into(), cwd: None }).await;
+        let shared = dir.join("shared");
+        std::fs::create_dir(&shared).unwrap();
+        let (q, parent) = match slot {
+            "external" => (shared.join("q.json").to_string_lossy().replace('\\', "/"), shared),
+            "same" => ("profiles/q.json".to_string(), cfg.join("profiles")),
+            _ => ("ref.json".to_string(), cfg.clone()),
+        };
+        if slot != "empty" {
+            let save_q = Request::SaveConfigFile {
+                file: q.clone(),
+                content: B2.into(),
+                expected_revision: None,
+                release_ids: vec![],
+                cwd: None,
+            };
+            let _ = call(&hub, &conn, save_q).await;
+        }
+        if slot == "default" {
+            std::fs::write(cfg.join("ref.jsonc"), B1).unwrap();
+        }
+        let remove = || Request::DeleteConfigFile {
+            file: TEAM.into(),
+            expected_revision: Some(revision(&old)),
+            cwd: None,
+        };
+        let before = disk(&cfg);
+        let pending = hold_parent(&parent);
+        let err = ref_server::api::handle(&hub, &conn, remove()).await.unwrap_err();
+        assert_eq!(err.code, Some(ref_proto::ERR_CONFIG_UNAVAILABLE), "{slot}");
+        drop(pending);
+        assert!(before == disk(&cfg));
+        assert!(!cfg.join("subscriptions.txn").exists());
+        let result = info(call(&hub, &conn, remove()).await);
+        assert_eq!(result.selected_file, q);
+        assert_eq!(result.has_jsonc_override, slot == "default");
+        assert_eq!(result.files[0].exists, slot != "empty");
+        assert!(!cfg.join(TEAM).exists());
+    }
+    srv.handle.abort();
+
+    // The two roots discover the same parents in opposite order.
+    let dir = temp_dir("reverse-parents");
+    let mut targets = Vec::new();
+    for name in ["one", "two"] {
+        let parent = dir.join(name);
+        std::fs::create_dir(&parent).unwrap();
+        drop(hold_parent(&parent));
+        let path = parent.join("q.json");
+        std::fs::write(&path, B1).unwrap();
+        targets.push(path.to_string_lossy().replace('\\', "/"));
+    }
+    let make = |index: usize| {
+        let root = dir.join(format!("root-{index}"));
+        let cfg = root.join("config");
+        std::fs::create_dir_all(&cfg).unwrap();
+        let manifest = json!({"active":targets[index],"files":targets});
+        std::fs::write(cfg.join("profiles.json"), manifest.to_string()).unwrap();
+        make_hub_with_cfg_dir(&root, &cfg)
+    };
+    let a = make(0);
+    let b = make(1);
+    let select = |index: usize| Request::SelectConfigFile {
+        file: targets[index].clone(),
+        cwd: None,
+    };
+    let (left, right) = tokio::time::timeout(TIMEOUT, async {
+        tokio::join!(dispatch(&a, select(1)), dispatch(&b, select(0)))
+    }).await.unwrap();
+    for (result, target) in [(left, &targets[1]), (right, &targets[0])] {
+        let view = info(result.unwrap().unwrap());
+        assert_eq!(&view.selected_file, target);
+        assert_eq!(view.files.len(), 2);
+    }
+}
+
+#[tokio::test]
+async fn unselected_shared_entry_never_expands() {
+    let dir = temp_dir("unselected");
+    let cfg = dir.join("config");
+    let shared = dir.join("shared");
+    let work = dir.join("work");
+    for folder in [&cfg, &shared, &work] {
+        std::fs::create_dir(folder).unwrap();
+    }
+    let path = shared.join("active.json");
+    let external = path.to_string_lossy().replace('\\', "/");
+    let manifest = json!({"active": external, "files":[external]});
+    std::fs::write(cfg.join("profiles.json"), manifest.to_string()).unwrap();
+    std::fs::write(cfg.join("other.json"), B1).unwrap();
+    let reads = Arc::new(AtomicUsize::new(0));
+    let counted = reads.clone();
+    let mut opts = hub_options(Config::default(), &dir);
+    opts.config_dir = Some(cfg.clone());
+    opts.server_cwd = Some(work);
+    opts.config_loader = Arc::new(move |_| {
+        counted.fetch_add(1, Ordering::SeqCst);
+        let mut cfg = Config::default();
+        cfg.warnings.push("sentinel-warning".into());
+        cfg
+    });
+    let hub = ref_server::Hub::new(opts);
+    let conn = client(&hub);
+    let pending = hold_parent(&shared);
+    let uncommitted = json!({"$name":"sentinel-label", "model":"p/sentinel-model"});
+    std::fs::write(&path, uncommitted.to_string()).unwrap();
+    let other = || Request::GetConfigFiles { file: Some("other.json".into()), cwd: None };
+    let listed = call(&hub, &conn, other()).await;
+    assert!(!listed.to_string().contains("sentinel"));
+    let safe = info(listed);
+    assert_eq!(safe.raw_text, B1);
+    assert_eq!(safe.files.len(), 1);
+    assert_eq!(safe.files[0].file, "other.json");
+    assert!(safe.warnings.iter().any(|w| w == "Config profile unavailable."));
+    assert!(safe.warnings.iter().all(|w| !w.contains(&external)));
+    assert!(ref_server::api::handle(&hub, &conn, get_active()).await.is_err());
+    std::fs::write(&path, B2).unwrap();
+    drop(pending);
+    let released = info(call(&hub, &conn, other()).await);
+    assert_eq!(released.files.len(), 2);
+    assert_eq!(released.files[0].file, external);
+    assert_eq!(info(call(&hub, &conn, get_active()).await).raw_text, B2);
+
+    // The override indicator is derived only from a verified row too.
+    std::fs::write(cfg.join("profiles.json"), json!({"files":[external]}).to_string()).unwrap();
+    let pending = hold_parent(&cfg);
+    std::fs::write(cfg.join("ref.jsonc"), uncommitted.to_string()).unwrap();
+    let selected = || Request::GetConfigFiles { file: Some(external.clone()), cwd: None };
+    let held = call(&hub, &conn, selected()).await;
+    assert!(!held.to_string().contains("sentinel"));
+    assert!(!info(held).has_jsonc_override);
+    std::fs::write(cfg.join("ref.jsonc"), B1).unwrap();
+    drop(pending);
+    assert!(info(call(&hub, &conn, selected()).await).has_jsonc_override);
+    assert_eq!(reads.load(Ordering::SeqCst), 0);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn readonly_external_can_unlink() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let srv = start_http_server(Arc::new(|_| MockResp::ok_json(B1.into(), None, None))).await;
+    for locked in [true, false] {
+        // SAFETY: geteuid has no preconditions. Root can write in 0555.
+        if !locked && unsafe { libc::geteuid() } == 0 {
+            continue;
+        }
+        let dir = temp_dir("readonly-unlink");
+        let cfg = dir.join("config");
+        let parent = dir.join("external");
+        let path = parent.join("q.json");
+        let file = path.to_string_lossy().into_owned();
+        let hub = make_hub_with_cfg_dir(&dir, &cfg);
+        let conn = client(&hub);
+        let _ = call(&hub, &conn, create_team(&srv.base)).await;
+        let initial = info(call(&hub, &conn, create_at(&srv.base, &file)).await);
+        let other = team_state(&cfg);
+        let state = cfg.join("subscriptions-state.json");
+        let rows = || serde_json::from_slice::<Value>(&std::fs::read(&state).unwrap()).unwrap();
+        let mut legacy = rows();
+        let digest = legacy[&file]["content_sha256"].clone();
+        legacy[&file] = json!({"content_sha256":digest, "etag":"legacy"});
+        std::fs::write(&state, legacy.to_string()).unwrap();
+        let lock = parent.join(".ref-subscriptions.lock");
+        if locked {
+            std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o400)).unwrap();
+        } else {
+            std::fs::remove_file(&lock).unwrap();
+        }
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let before = path.metadata().unwrap();
+        let get = || Request::GetConfigFiles { file: Some(file.clone()), cwd: None };
+        let migrated = info(call(&hub, &conn, get()).await);
+        assert_eq!(migrated.subscription_edits.as_ref().unwrap().status, EditStatus::Ready);
+        assert_ne!(revision(&initial), revision(&migrated));
+        assert!(rows()[&file]["etag"].is_null());
+        assert_eq!(path.metadata().unwrap().modified().unwrap(), before.modified().unwrap());
+        let unlink = |rev| Request::SetConfigSubscription {
+            file: file.clone(), expected_revision: rev, subscription: None, cwd: None,
+        };
+        let stale = unlink(Some(revision(&initial)));
+        let err = ref_server::api::handle(&hub, &conn, stale).await.unwrap_err();
+        assert_eq!(err.code, Some(ref_proto::ERR_CONFIG_STALE));
+        std::fs::write(&path, EDIT).unwrap();
+        let drift = info(call(&hub, &conn, get()).await);
+        assert_eq!(drift.subscription_edits.as_ref().unwrap().status, EditStatus::Drift);
+        let prior = std::fs::read(&state).unwrap();
+        for rev in [None, Some(revision(&initial)), Some(revision(&migrated))] {
+            let err = ref_server::api::handle(&hub, &conn, unlink(rev)).await.unwrap_err();
+            assert_eq!(err.code, Some(ref_proto::ERR_CONFIG_STALE));
+            assert_eq!(std::fs::read(&state).unwrap(), prior);
+        }
+        let view = info(call(&hub, &conn, unlink(Some(revision(&drift)))).await);
+        assert_eq!(view.selected_file, file);
+        assert_eq!(view.raw_text, EDIT);
+        assert!(view.subscription_edits.is_none());
+        assert!(view.files.iter().any(|f| f.file == file && f.is_external && f.subscription.is_none()));
+        assert!(rows().get(file.as_str()).is_none());
+        let delete = Request::DeleteConfigFile {
+            file: file.clone(), expected_revision: None, cwd: None,
+        };
+        let removed = info(call(&hub, &conn, delete).await);
+        assert!(!removed.files.iter().any(|f| f.file == file));
+        assert_eq!(team_state(&cfg), other);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), EDIT);
+        let after = path.metadata().unwrap();
+        assert_eq!((after.ino(), after.mode()), (before.ino(), before.mode()));
+        assert_eq!(parent.metadata().unwrap().mode() & 0o777, 0o555);
+        assert_eq!(lock.exists(), locked);
+        if locked {
+            assert_eq!(lock.metadata().unwrap().mode() & 0o777, 0o400);
+        }
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    srv.handle.abort();
+}
+
 #[tokio::test]
 async fn missing_unlink_returns_active_and_leaf_removal_follows_siblings() {
     let source = Arc::new(Mutex::new(r#"{"retry":{"max_delay":1}}"#));
@@ -1687,6 +1956,104 @@ async fn missing_unlink_returns_active_and_leaf_removal_follows_siblings() {
 
 #[tokio::test]
 async fn unsafe_effective_never_loaded() {
+    // Only the child uses the production loader. No global environment
+    // changes, no parent repository discovery, no inherited proxy settings.
+    const CASE: &str = "REF_TEST_EXPLICIT_LAYER";
+    if let Ok(case) = std::env::var(CASE) {
+        let home = std::env::current_dir().unwrap();
+        let scratch = dunce::canonicalize(env!("CARGO_TARGET_TMPDIR")).unwrap();
+        assert!(dunce::canonicalize(&home).unwrap().starts_with(scratch));
+        assert!(home.file_name().unwrap().to_string_lossy().starts_with("ref-test-explicit-"));
+        std::fs::create_dir(home.join(".git")).unwrap();
+        std::fs::write(home.join("clean.json"), "{}").unwrap();
+        let cfg = home.join("xdg/ref");
+        let path = cfg.join("ref.jsonc");
+        let srv = start_http_server(Arc::new(|_| {
+            MockResp::ok_json(r#"{"model":"p/b"}"#.into(), None, None)
+        })).await;
+        let mut opts = ref_server::HubOptions::new(home.join("data"));
+        opts.config_dir = Some(cfg.clone());
+        opts.home = Some(home.clone());
+        opts.server_cwd = Some(home.clone());
+        let hub = ref_server::Hub::new(opts);
+        let conn = client(&hub);
+        let team = json!({
+            "proxy":"direct", "update":{"check":"off"}, "model":"p/a",
+            "provider":{"p":{"api":"chat", "models":{"a":{},"b":{}}}}
+        });
+        let save_team = Request::SaveConfigFile {
+            file: TEAM.into(), content: team.to_string(), expected_revision: None,
+            release_ids: vec![], cwd: None,
+        };
+        let _ = call(&hub, &conn, save_team).await;
+        let select = Request::SelectConfigFile { file: TEAM.into(), cwd: None };
+        let _ = call(&hub, &conn, select).await;
+        let _ = call(&hub, &conn, create_at(&srv.base, "ref.jsonc")).await;
+        let live = session(&hub, &home, "existing", BUILD).await;
+        let covered = case != "control";
+        let model = if covered { "p/b" } else { "p/a" };
+        assert_eq!(live.info().model.key(), model, "clean override: {case}");
+        let prior = live.lock().cfg.clone();
+        let _ = conn.out.drain();
+        std::fs::write(cfg.join("fixture-note"), "sentinel-expansion").unwrap();
+        let substitute = r#"{"model":"p/a","note":"{file:fixture-note}"}"#;
+        for replacement in [Some(substitute), Some("{"), None] {
+            match replacement {
+                Some(bytes) => std::fs::write(&path, bytes).unwrap(),
+                None => std::fs::remove_file(&path).unwrap(),
+            }
+            if covered {
+                for request in [
+                    Request::GetConfig { cwd: None },
+                    Request::ReloadConfig { cwd: None },
+                    Request::McpStatus { cwd: None },
+                    create_at(&srv.base, "new.json"),
+                ] {
+                    let err = ref_server::api::handle(&hub, &conn, request).await.unwrap_err();
+                    assert!(!err.message.contains("sentinel"));
+                }
+                assert!(Arc::ptr_eq(&prior, &live.lock().cfg));
+                assert!(!conn.out.drain().iter().any(|f| matches!(f, ServerFrame::ConfigChanged { .. })));
+                assert!(!cfg.join("new.json").exists());
+            } else {
+                let _ = call(&hub, &conn, Request::ReloadConfig { cwd: None }).await;
+            }
+            assert_eq!(live.info().model.key(), model);
+            assert_eq!(srv.hits.load(Ordering::SeqCst), 1);
+        }
+        srv.handle.abort();
+        return;
+    }
+    for case in ["control", "absolute", "relative", "both", "home"] {
+        // Windows home discovery uses the user profile API, not HOME.
+        if cfg!(windows) && case == "home" {
+            continue;
+        }
+        let home = temp_dir("explicit");
+        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+        cmd.args(["--exact", "unsafe_effective_never_loaded"])
+            .current_dir(&home).env_clear()
+            .env(CASE, case).env("HOME", &home)
+            .env("XDG_CONFIG_HOME", home.join("xdg"));
+        #[cfg(windows)]
+        if let Some(system) = std::env::var_os("SystemRoot") {
+            cmd.env("SystemRoot", system);
+        }
+        match case {
+            "absolute" => { cmd.env("REF_CONFIG", home.join("xdg/ref/ref.jsonc")); }
+            "relative" => { cmd.env("OPENCODE_CONFIG", "xdg/ref/ref.jsonc"); }
+            "both" => {
+                cmd.env("OPENCODE_CONFIG", "clean.json")
+                    .env("REF_CONFIG", "xdg/ref/ref.jsonc");
+            }
+            "home" => { cmd.env("REF_CONFIG", "~/xdg/ref/ref.jsonc"); }
+            _ => {}
+        }
+        assert!(cmd.status().unwrap().success(), "{case}");
+        assert!(home.join("xdg/ref/ref.jsonc").symlink_metadata().is_err());
+        assert!(home.join("xdg/ref/profiles.json").exists());
+    }
+
     let srv = start_http_server(Arc::new(|_| {
         let raw = json!({
             "proxy":"direct", "update":{"check":"off"}, "model":"p/a",
