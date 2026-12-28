@@ -30,7 +30,7 @@ import {
   type ProviderProxyMode,
 } from '../../../config/sectionHelpers.ts'
 import {
-  provideConfigSubEditorHost,
+  DraftCardBody,
   useConfigSubEditorScope,
   useInlineRenameDrafts,
   useJsonObjectDrafts,
@@ -74,8 +74,6 @@ const props = defineProps<{
 const emit = defineEmits<{ 'update:doc': [next: JsonObject] }>()
 const { t } = useI18n()
 const editHost = useEditHost()
-// Nested controls must commit before a provider rename can replace their keyed subtree.
-const children = provideConfigSubEditorHost()
 const clearedSpellings = new Map<string, Map<string, string>>()
 
 const adding = ref(false)
@@ -104,13 +102,6 @@ const optionsDrafts = useJsonObjectDrafts({
   invalidMessage: () => t('config.editor.providers.variantInvalidJson'),
 })
 
-const canRename = computed(
-  () =>
-    !optionsDrafts.hasInvalid.value &&
-    !children.hasUncommittedDraft.value &&
-    !children.hasValidationError.value,
-)
-
 const renames = useInlineRenameDrafts({
   exists: (key) => Object.hasOwn(providersObj.value, key),
   collisionMessage: () => t('config.editor.renameExists'),
@@ -133,16 +124,11 @@ const renames = useInlineRenameDrafts({
 
 const subEditorScope = useConfigSubEditorScope(
   () => ({
-    dirty: optionsDrafts.hasInvalid.value || renames.hasDirty.value || children.hasUncommittedDraft.value,
-    committable:
-      (!renames.hasDirty.value || renames.hasCommittable.value) &&
-      (!children.hasUncommittedDraft.value || children.hasCommittableDraft.value),
-    invalid: optionsDrafts.hasInvalid.value || children.hasValidationError.value,
+    dirty: optionsDrafts.hasInvalid.value || renames.hasDirty.value,
+    committable: renames.hasCommittable.value,
+    invalid: optionsDrafts.hasInvalid.value,
   }),
-  () => {
-    if (children.hasUncommittedDraft.value) children.flushPendingDrafts()
-    else if (canRename.value) renames.flushAll()
-  },
+  () => renames.flushAll(),
 )
 
 watch(
@@ -158,7 +144,6 @@ watch(
 
 if (subEditorScope.resetVersion) {
   watch(subEditorScope.resetVersion, () => {
-    children.notifyExternalReset()
     clearedSpellings.clear()
     optionsDrafts.clearAll()
     renames.clearAll()
@@ -516,7 +501,12 @@ function baseUrlPlaceholderFor(id: string): string {
         </button>
       </div>
 
-      <div v-if="openProviders.has(id)" v-show="openProviders.get(id)" class="card-body">
+      <DraftCardBody
+        v-if="openProviders.has(id)"
+        v-show="openProviders.get(id)"
+        v-slot="{ canRename }"
+        :invalid="!!optionsDrafts.errorOf(id)"
+      >
         <FormRow :label="t('config.editor.providers.providerIdLabel')" :error="renames.errorOf(id)">
           <div class="rename-row">
             <input
@@ -525,15 +515,15 @@ function baseUrlPlaceholderFor(id: string): string {
               class="text-input mono"
               spellcheck="false"
               @input="renames.set(id, ($event.target as HTMLInputElement).value)"
-              @blur="canRename && renames.blur(id)"
-              @keydown.enter.prevent="!$event.isComposing && canRename && renames.commit(id)"
+              @blur="canRename() && renames.blur(id)"
+              @keydown.enter.prevent="!$event.isComposing && canRename() && renames.commit(id)"
             />
             <DialogButton
               small
               :label="t('config.editor.rename')"
-              :disabled="!canRename || !renames.canCommit(id)"
+              :disabled="!canRename() || !renames.canCommit(id)"
               @mousedown.prevent
-              @click="canRename && renames.commit(id)"
+              @click="canRename() && renames.commit(id)"
             />
           </div>
         </FormRow>
@@ -755,7 +745,7 @@ function baseUrlPlaceholderFor(id: string): string {
           :env-status="envStatus"
           @update:doc="emitDoc($event)"
         />
-      </div>
+      </DraftCardBody>
     </div>
   </div>
 </template>

@@ -729,6 +729,30 @@ describe('Visual options JSON editors, inline renames, and ConfigDialog validati
     wrapper.unmount()
   })
 
+  it('allows renaming another provider without clearing invalid options or model drafts', async () => {
+    const { wrapper, saveConfigFile } = await mountConfigDialog(
+      { provider: { a: { models: { m: {} } }, b: {} } },
+      'providers',
+    )
+    for (const toggle of wrapper.findAll('.card .expand-btn')) await toggle.trigger('click')
+    await wrapper.get('.model-card .expand-btn').trigger('click')
+    const extra = 'textarea[aria-label="Extra SDK options (JSON object)"]'
+    const model = 'textarea[aria-label="Model options (JSON object)"]'
+    await wrapper.get(extra).setValue('{ bad provider')
+    await wrapper.get(model).setValue('{ bad model')
+    const second = wrapper.findAll('.rename-row')[1]!
+    await second.get('input').setValue('c')
+    expect(second.get('button').attributes('disabled')).toBeUndefined()
+    await second.get('input').trigger('blur')
+    expect(wrapper.findAll('.card-id')[1]!.text()).toBe('c')
+    expect((wrapper.get(extra).element as HTMLTextAreaElement).value).toBe('{ bad provider')
+    expect((wrapper.get(model).element as HTMLTextAreaElement).value).toBe('{ bad model')
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 's', ctrlKey: true }))
+    await flushPromises()
+    expect(saveConfigFile).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
   it('flushes each list before renaming its provider, without losing a sibling update', async () => {
     const { wrapper, saveConfigFile } = await mountConfigDialog({ provider: { p: {}, b: {} } }, 'providers')
     await wrapper.get('.expand-btn').trigger('click')
@@ -755,6 +779,12 @@ describe('Visual options JSON editors, inline renames, and ConfigDialog validati
     await wrapper.get('.kv-editor .footer button').trigger('click')
     await wrapper.get('.kv-row .secret-field input').setValue('draft')
     await wrapper.get('.mcp-args-editor .add-row input').setValue('--arg')
+    const rename = wrapper.get('.rename-row input')
+    await rename.setValue('renamed')
+    await rename.trigger('blur')
+    await rename.trigger('keydown.enter')
+    expect(wrapper.get('.card-id').text()).toBe('test')
+    expect(wrapper.get('.rename-row button').attributes('disabled')).toBeDefined()
     await toggle.trigger('click')
     window.dispatchEvent(new KeyboardEvent('keydown', { key: 's', ctrlKey: true }))
     await flushPromises()
@@ -762,14 +792,38 @@ describe('Visual options JSON editors, inline renames, and ConfigDialog validati
     await toggle.trigger('click')
     expect((wrapper.get('.kv-row .secret-field input').element as HTMLInputElement).value).toBe('draft')
     await wrapper.get('.key-input').setValue('SYNTHETIC')
+    await rename.trigger('blur')
+    expect(wrapper.get('.card-id').text()).toBe('test')
     window.dispatchEvent(new KeyboardEvent('keydown', { key: 's', ctrlKey: true }))
     await flushPromises()
     expect(saveConfigFile).toHaveBeenCalledTimes(1)
-    expect(JSON.parse(saveConfigFile.mock.calls[0]![1]).mcp.test).toEqual({
+    expect(JSON.parse(saveConfigFile.mock.calls[0]![1]).mcp.renamed).toEqual({
       type: 'local',
       command: ['tool', '--arg'],
       environment: { SYNTHETIC: 'draft' },
     })
+    wrapper.unmount()
+  })
+
+  it('does not unmount an invalid permission row on a custom agent rename', async () => {
+    const permission = { bash: { foo: 'deny', bar: 'ask' }, '*': 'allow' }
+    const { wrapper, saveConfigFile } = await mountConfigDialog({ agent: { a: { permission } } }, 'agents')
+    const agent = wrapper.findAll('.card').at(-1)!
+    await agent.get('.expand-btn').trigger('click')
+    const rows = () => agent.findAll('.rule-row')
+    await rows()[1]!.findAll('button.icon-btn')[1]!.trigger('click')
+    const rename = agent.get('.rename-row input')
+    await rename.setValue('b')
+    await rename.trigger('keydown.enter')
+    await rename.trigger('blur')
+    expect(agent.get('.rename-row button').attributes('disabled')).toBeDefined()
+    expect((rows()[2]!.get('.pattern-input').element as HTMLInputElement).value).toBe('bar')
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 's', ctrlKey: true }))
+    await flushPromises()
+    expect(saveConfigFile).not.toHaveBeenCalled()
+    await rows()[2]!.findAll('button.icon-btn')[0]!.trigger('click')
+    await agent.get('.rename-row button').trigger('click')
+    expect(wrapper.findAll('.card-id').at(-1)!.text()).toBe('b')
     wrapper.unmount()
   })
 

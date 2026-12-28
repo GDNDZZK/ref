@@ -3,6 +3,8 @@
 
 import {
   computed,
+  defineComponent,
+  h,
   inject,
   onBeforeUnmount,
   provide,
@@ -135,6 +137,30 @@ export function useConfigSubEditorScope(
 
   return { hasHost: true, resetVersion: registry.resetVersion }
 }
+
+// A direct rename replaces just this keyed body. Save/reset still see every
+// card, and flush the nested scopes before a section can commit its renames.
+export const DraftCardBody = defineComponent({
+  props: { invalid: Boolean },
+  setup(props, { slots }) {
+    const children = provideConfigSubEditorHost()
+    const parent = useConfigSubEditorScope(
+      () => ({
+        dirty: children.hasUncommittedDraft.value,
+        committable: children.hasCommittableDraft.value,
+        invalid: children.hasValidationError.value,
+      }),
+      children.flushPendingDrafts,
+    )
+    if (parent.resetVersion) watch(parent.resetVersion, children.notifyExternalReset)
+
+    function canRename(): boolean {
+      return !props.invalid && !children.hasUncommittedDraft.value && !children.hasValidationError.value
+    }
+
+    return () => h('div', { class: 'card-body' }, slots.default?.({ canRename }))
+  },
+})
 
 export interface JsonObjectDraftOptions {
   allowEmpty: boolean

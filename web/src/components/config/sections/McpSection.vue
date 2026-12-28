@@ -22,7 +22,11 @@ import {
   splitShellWords,
   uniqueObjectKey,
 } from '../../../config/sectionHelpers.ts'
-import { useConfigSubEditorScope, useInlineRenameDrafts } from '../../../config/subEditorState.ts'
+import {
+  DraftCardBody,
+  useConfigSubEditorScope,
+  useInlineRenameDrafts,
+} from '../../../config/subEditorState.ts'
 import AnimatedIcon from '../../AnimatedIcon.vue'
 import Chevron from '../../Chevron.vue'
 import DialogButton from '../../DialogButton.vue'
@@ -394,7 +398,7 @@ function writeHeaders(name: string, map: Record<string, string>): void {
         </div>
       </div>
 
-      <div v-if="openServers.has(name)" v-show="openServers.get(name)" class="card-body">
+      <DraftCardBody v-if="openServers.has(name)" v-show="openServers.get(name)" v-slot="{ canRename }">
         <FormRow :label="t('config.editor.rename')" :error="renames.errorOf(name)">
           <div class="rename-row">
             <input
@@ -403,15 +407,15 @@ function writeHeaders(name: string, map: Record<string, string>): void {
               class="text-input mono"
               spellcheck="false"
               @input="renames.set(name, ($event.target as HTMLInputElement).value)"
-              @blur="renames.blur(name)"
-              @keydown.enter.prevent="!$event.isComposing && renames.commit(name)"
+              @blur="canRename() && renames.blur(name)"
+              @keydown.enter.prevent="!$event.isComposing && canRename() && renames.commit(name)"
             />
             <DialogButton
               small
               :label="t('config.editor.rename')"
-              :disabled="!renames.canCommit(name)"
+              :disabled="!canRename() || !renames.canCommit(name)"
               @mousedown.prevent
-              @click="renames.commit(name)"
+              @click="canRename() && renames.commit(name)"
             />
           </div>
         </FormRow>
@@ -565,7 +569,7 @@ function writeHeaders(name: string, map: Record<string, string>): void {
             />
           </FormRow>
         </template>
-      </div>
+      </DraftCardBody>
     </div>
   </div>
 </template>

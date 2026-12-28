@@ -27,7 +27,7 @@ import {
 } from '../../config/subscriptionEdits.ts'
 import { highlight, type HighlightToken } from '../../highlight/highlighter.ts'
 import type { IconKey } from '../../icons/generated/icons.ts'
-import { RefError } from '../../net/connection.ts'
+import { RefError, RefResponseError } from '../../net/connection.ts'
 import type {
   ConfigChange,
   ConfigFileEntry,
@@ -617,6 +617,7 @@ function stale(): RefError {
 
 function configError(error: unknown): string {
   const code = error instanceof RefError ? error.code : undefined
+  if (error instanceof RefResponseError && !code) return t('config.editor.subscription.rejected')
   switch (code) {
     case 'config_stale':
     case 'config_commit_unknown':
@@ -1265,12 +1266,19 @@ async function save(continueAfter = false): Promise<void> {
         ? await connection.saveConfigFile(file, rawText.value, cwd, revision, releaseIds.value)
         : await connection.saveConfigFile(file, rawText.value, cwd)
     } catch (error) {
-      if (error instanceof RefError && error.code) throw error
+      if (error instanceof RefResponseError || (error instanceof RefError && error.code)) throw error
       throw new RefError('Unconfirmed save', 'config_commit_unknown')
     }
     check()
     if (incomplete.value || !formReady.value) throw stale()
-    if (info.selected_file !== file) throw stale()
+    if (
+      info?.selected_file !== file ||
+      !Array.isArray(info.files) ||
+      info.files.some((entry) => typeof entry?.file !== 'string') ||
+      typeof info.raw_text !== 'string'
+    ) {
+      throw stale()
+    }
     const subscribed = !!info.files.find((entry) => entry.file === file)?.subscription
     if (subscribed !== !!revision || (subscribed && !validEdits(info.subscription_edits))) throw stale()
     const unchanged = revision && info.subscription_edits?.revision === revision

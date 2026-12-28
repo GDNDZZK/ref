@@ -3,7 +3,7 @@ import { createPinia, setActivePinia } from 'pinia'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { highlight, type Highlighted } from '../../highlight/highlighter.ts'
 import { createAppI18n } from '../../i18n/index.ts'
-import { RefError } from '../../net/connection.ts'
+import { RefError, RefResponseError } from '../../net/connection.ts'
 import { PROTOCOL_VERSION } from '../../proto/generated'
 import type {
   ConfigFilesInfo,
@@ -975,6 +975,46 @@ describe('ConfigDialog', () => {
     expect(wrapper.text()).toContain('Modified: 2')
     expect(wrapper.text()).not.toContain('Undo reset')
     wrapper.unmount()
+  })
+
+  it('keeps the draft writable after a codeless rejection without continuing the switch', async () => {
+    const { wrapper, saveConfigFile, getConfigFiles } = await setup(subscribed())
+    await wrapper.findAll('.topbar-right [role="radio"]')[1]!.trigger('click')
+    const area = () => wrapper.get('.json-pane textarea')
+    const draft = JSON.stringify(Object.fromEntries(Array.from({ length: 4097 }, (_, i) => [`k${i}`, i])))
+    await area().setValue(draft)
+    await wrapper.get('select.profile-select').setValue('ref.json.1.bak')
+    saveConfigFile.mockRejectedValueOnce(new RefResponseError('sensitive-data'))
+    await wrapper.get('.prompt-bar button:last-child').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('The server rejected this request')
+    expect(wrapper.text()).not.toContain('sensitive-data')
+    expect((area().element as HTMLTextAreaElement).value).toBe(draft)
+    const corrected = '{"model":"p/b"}'
+    await area().setValue(corrected)
+    saveConfigFile.mockResolvedValueOnce(subscribed(corrected, { revision: 'r2' }))
+    await shortcut('s')
+    expect(saveConfigFile.mock.calls).toEqual([
+      ['ref.json', draft, '/work', 'r1', []],
+      ['ref.json', corrected, '/work', 'r1', []],
+    ])
+    expect(getConfigFiles).toHaveBeenCalledTimes(1)
+    wrapper.unmount()
+  })
+
+  it('locks writes on a lost or explicitly uncertain save and retains the draft', async () => {
+    for (const error of [new RefError('lost'), new RefResponseError('unknown', 'config_commit_unknown')]) {
+      const { wrapper, saveConfigFile } = await setup(subscribed())
+      const name = wrapper.get('input[placeholder="e.g. Work, Local"]')
+      await name.setValue('Unsaved')
+      saveConfigFile.mockRejectedValueOnce(error)
+      await shortcut('s')
+      expect(wrapper.text()).toContain('Save not confirmed')
+      expect((name.element as HTMLInputElement).value).toBe('Unsaved')
+      await shortcut('s')
+      expect(saveConfigFile).toHaveBeenCalledTimes(1)
+      wrapper.unmount()
+    }
   })
 
   it('keeps draft intact after a stale preview and does not send an unversioned subscription write', async () => {

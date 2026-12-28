@@ -804,6 +804,7 @@
         "config_trust_required": "The destination changed. Review the source and create a separate trusted subscription.",
         "invalid_reset": "Cannot reset this selection. Review the changes and select the whole field.",
         "config_commit_unknown": "Save not confirmed. Copy your draft and reopen to verify before trying again.",
+        "rejected": "The server rejected this request. Check your input and try again.",
         "warning": "The server reported a configuration warning. Review this profile before reloading.",
         "failed": "Configuration request failed. Check the connection and reopen to verify the file.",
         "limit": "Too many changes to list. Reduce the draft before resetting.",

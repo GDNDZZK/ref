@@ -40,6 +40,9 @@ export class RefError extends Error {
   }
 }
 
+// A matched negative response, unlike a lost connection or a malformed reply.
+export class RefResponseError extends RefError {}
+
 export interface ConnectionOptions {
   connect: TransportFactory
   client: string // shown to other clients, e.g. "ref-web"
@@ -239,8 +242,13 @@ export class RefConnection {
       return
     }
     this.pending.delete(frame.id)
-    if (frame.ok) pending.resolve(frame.result)
-    else pending.reject(new RefError(frame.error ?? 'request failed', frame.code))
+    if (frame.ok === true) {
+      pending.resolve(frame.result)
+    } else if (frame.ok === false) {
+      pending.reject(new RefResponseError(frame.error ?? 'request failed', frame.code))
+    } else {
+      pending.reject(new RefError('invalid response'))
+    }
   }
 
   private failPending(error: Error): void {

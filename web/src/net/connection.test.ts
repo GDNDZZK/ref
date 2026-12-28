@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { PROTOCOL_VERSION } from '../proto/generated'
 import type { NotifyKind } from '../proto/generated'
-import { RefConnection, RefError } from './connection.ts'
+import { RefConnection, RefError, RefResponseError } from './connection.ts'
 import type { ConnectionState } from './connection.ts'
 import { RefApi } from './api.ts'
 import type { TransportHandlers } from './transport.ts'
@@ -131,7 +131,17 @@ describe('RefConnection', () => {
     })
 
     await expect(request).rejects.toBeInstanceOf(RefError)
+    await expect(request).rejects.toBeInstanceOf(RefResponseError)
     await expect(request).rejects.toMatchObject({ message: 'nope', code: undefined })
+  })
+
+  it('does not mark a malformed response as an explicit rejection', async () => {
+    const env = setup()
+    const socket = await openFully(env)
+    const request = env.connection.request({ op: 'ping' })
+    socket.serverSends({ kind: 'response', id: socket.sent[1]!['id'] })
+    await expect(request).rejects.toBeInstanceOf(RefError)
+    await expect(request).rejects.not.toBeInstanceOf(RefResponseError)
   })
 
   it('attaches the server error code to RefError when present', async () => {
@@ -235,6 +245,7 @@ describe('RefConnection', () => {
 
     socket.handlers.closed('gone')
     await expect(request).rejects.toThrow('the connection was lost: gone')
+    await expect(request).rejects.not.toBeInstanceOf(RefResponseError)
     expect(env.connection.state).toBe('connecting')
 
     vi.advanceTimersByTime(100)
