@@ -70,7 +70,8 @@ enum Kind {
     Object(BTreeMap<String, Member>),
     Array(Vec<Node>),
     Text(String),
-    Atom(String), // true, false, null, or normalized decimal
+    Atom(String), // true, false, null
+    Number { decimal: String, token: String },
 }
 
 struct Member {
@@ -97,6 +98,17 @@ impl Node {
 
     fn get(&self, key: &str) -> Option<&Node> {
         Some(&self.object()?.get(key)?.value)
+    }
+
+    fn text(&self) -> Option<&str> {
+        match &self.kind {
+            Kind::Text(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    fn atom(&self, value: &str) -> bool {
+        matches!(&self.kind, Kind::Atom(s) if s == value)
     }
 
     fn at(&self, path: &[String]) -> Option<&Node> {
@@ -144,6 +156,17 @@ enum Scope {
     Root,
     Agents,
     Agent,
+    Providers,
+    Provider,
+    ProviderOptions,
+    Models,
+    Model,
+    Limit,
+    Mcps,
+    Mcp,
+    Integer,
+    Payload,
+    Exact, // transport and splice verification, including order and number tokens
     Rules,
     Plain,
 }
@@ -154,6 +177,23 @@ impl Scope {
             (Self::Root, "agent" | "mode") => Self::Agents,
             (Self::Agents, _) => Self::Agent,
             (Self::Root | Self::Agent, "tools" | "permission" | "delay") => Self::Rules,
+            (Self::Root, "provider") => Self::Providers,
+            (Self::Providers, _) => Self::Provider,
+            (Self::Provider, "options") => Self::ProviderOptions,
+            (Self::ProviderOptions, "chunkTimeout") => Self::Integer,
+            (Self::Provider, "models") => Self::Models,
+            (Self::Models, _) => Self::Model,
+            (Self::Model, "limit") => Self::Limit,
+            (Self::Limit, "input" | "output" | "context" | "compact") => Self::Integer,
+            (Self::Root, "mcp") => Self::Mcps,
+            (Self::Mcps, _) => Self::Mcp,
+            (Self::Mcp, "timeout") => Self::Integer,
+            (Self::Mcp, "env" | "environment" | "headers")
+            | (Self::Provider | Self::ProviderOptions, "headers")
+            | (Self::Model, "options" | "variants" | "headers")
+            | (Self::Agent, "options")
+            | (Self::Payload, _) => Self::Payload,
+            (Self::Agent, _) if !agent_field(key) => Self::Payload,
             (Self::Rules, _) => Self::Rules,
             _ => Self::Plain,
         }
@@ -168,11 +208,18 @@ fn same(a: Option<&Node>, b: Option<&Node>, scope: Scope) -> bool {
     };
     match (&a.kind, &b.kind) {
         (Kind::Text(x), Kind::Text(y)) | (Kind::Atom(x), Kind::Atom(y)) => x == y,
+        (Kind::Number { decimal: x, token: u }, Kind::Number { decimal: y, token: v }) => {
+            x == y && match scope {
+                Scope::Payload | Scope::Exact => u == v,
+                Scope::Integer => u.parse::<u64>().is_ok() == v.parse::<u64>().is_ok(),
+                _ => true,
+            }
+        }
         (Kind::Array(x), Kind::Array(y)) => {
             x.len() == y.len() && x.iter().zip(y).all(|(x, y)| same(Some(x), Some(y), scope))
         }
         (Kind::Object(x), Kind::Object(y)) if x.len() == y.len() => {
-            if scope == Scope::Rules {
+            if matches!(scope, Scope::Rules | Scope::Exact) {
                 in_order(x).into_iter().zip(in_order(y)).all(|((k, v), (l, w))| {
                     k == l && same(Some(&v.value), Some(&w.value), scope)
                 })
@@ -318,11 +365,11 @@ impl Scanner<'_> {
                     self.pos += 1;
                 }
                 let token = &self.raw[start..self.pos];
-                Kind::Atom(match token {
-                    "true" | "false" | "null" => token.into(),
+                match token {
+                    "true" | "false" | "null" => Kind::Atom(token.into()),
                     "" => return Err(PatchError::Invalid),
-                    _ => decimal(token)?,
-                })
+                    _ => Kind::Number { decimal: decimal(token)?, token: token.into() },
+                }
             }
         };
         Ok(Node { span: start..self.pos, kind })
@@ -361,6 +408,9 @@ pub(crate) fn parse(raw: &str) -> Result<Document> {
 struct Branch<'a> {
     op: Option<&'a Op>,
     children: BTreeMap<&'a str, Branch<'a>>,
+    // Wire order is significant for insertions. Earlier patches were emitted
+    // in sorted order, so they still reconstruct exactly the same E.
+    order: Vec<&'a str>,
 }
 
 impl<'a> Branch<'a> {
@@ -393,6 +443,9 @@ impl<'a> Branch<'a> {
                     return Err(PatchError::Invalid);
                 }
                 scope = scope.child(key);
+                if !branch.children.contains_key(key.as_str()) {
+                    branch.order.push(key);
+                }
                 branch = branch.children.entry(key).or_insert_with(|| {
                     branches += 1;
                     Self::default()
@@ -413,8 +466,8 @@ impl<'a> Branch<'a> {
         if let Some(op) = self.op {
             out.push(op);
         }
-        for child in self.children.values() {
-            child.collect(out);
+        for &key in &self.order {
+            self.children[key].collect(out);
         }
     }
 
@@ -447,7 +500,8 @@ impl<'a> Branch<'a> {
         }
         let start = out.len();
         out.push('{');
-        for (key, child) in &self.children {
+        for &key in &self.order {
+            let child = &self.children[key];
             let comma = out.len() > start + 1;
             child.append(key, out, comma);
         }
@@ -496,8 +550,9 @@ impl<'a> Branch<'a> {
             previous_comma = m.comma;
         }
         let mut tail = String::new();
-        for (key, child) in &self.children {
-            if !map.contains_key(*key) {
+        for &key in &self.order {
+            if !map.contains_key(key) {
+                let child = &self.children[key];
                 let needs_comma = comma || !tail.is_empty();
                 child.append(key, &mut tail, needs_comma);
             }
@@ -523,7 +578,7 @@ impl<'a> Branch<'a> {
                     let expected = scan(raw)?;
                     let mut compact = String::new();
                     expected.compact(raw, &mut compact);
-                    compact == *raw && same(Some(&expected), after, Scope::Rules)
+                    compact == *raw && same(Some(&expected), after, Scope::Exact)
                 }
             };
             return ok.then_some(()).ok_or(PatchError::Invalid);
@@ -532,7 +587,7 @@ impl<'a> Branch<'a> {
         if let Some(map) = before.and_then(Node::object) {
             for (key, m) in map {
                 if !self.children.contains_key(key.as_str()) {
-                    if !same(Some(&m.value), after.and_then(|n| n.get(key)), Scope::Rules) {
+                    if !same(Some(&m.value), after.and_then(|n| n.get(key)), Scope::Exact) {
                         return Err(PatchError::Invalid);
                     }
                     count += 1;
@@ -553,67 +608,251 @@ impl<'a> Branch<'a> {
     }
 }
 
-fn aliases(path: &[String]) -> Option<(usize, &'static [&'static str])> {
-    let (i, groups): (usize, &[&'static [&'static str]]) = match path {
-        [p, _, o, _, ..] if p == "provider" && o == "options" => {
-            (3, &[&["baseURL", "baseUrl", "base_url"], &["apiKey", "api_key"]])
-        }
-        [p, _, m, _, _, ..] if p == "provider" && m == "models" => {
-            (4, &[&["reasoning", "thinking"]])
-        }
-        [p, _, _, ..] if p == "agent" || p == "mode" => {
-            (2, &[&["disable", "disabled"], &["can_spawn", "spawn"]])
-        }
-        [p, _, _, ..] if p == "mcp" => (2, &[&["environment", "env"]]),
-        _ => return None,
-    };
-    groups.iter().copied().find(|g| g.contains(&path[i].as_str())).map(|g| (i, g))
+fn alias_groups(scope: Scope) -> &'static [&'static [&'static str]] {
+    match scope {
+        Scope::ProviderOptions => &[&["baseURL", "baseUrl", "base_url"], &["apiKey", "api_key"]],
+        Scope::Model => &[&["reasoning", "thinking"]],
+        Scope::Agent => &[&["disable", "disabled"], &["can_spawn", "spawn"]],
+        Scope::Mcp => &[&["environment", "env"]],
+        _ => &[],
+    }
 }
 
+fn aliases(path: &[String]) -> Option<(usize, &'static [&'static str])> {
+    let mut scope = Scope::Root;
+    for (i, key) in path.iter().enumerate() {
+        for &names in alias_groups(scope) {
+            if names.contains(&key.as_str()) {
+                return Some((i, names));
+            }
+        }
+        scope = scope.child(key);
+    }
+    None
+}
+
+fn ambiguous(node: &Node, scope: Scope) -> bool {
+    let Some(map) = node.object() else { return false };
+    alias_groups(scope).iter().any(|names| {
+        names.iter().filter(|&&k| map.contains_key(k)).nth(1).is_some()
+    }) || map.iter().any(|(k, m)| ambiguous(&m.value, scope.child(k)))
+}
+
+// Project each touched group independently. A scalar blocking another branch
+// must not hide a second, independently knowable blocker in this response.
 fn check_aliases(root: &Node, patch: &Patch) -> Result<()> {
     let mut written = BTreeSet::new();
+    let mut removed = BTreeSet::new();
     for op in &patch.0 {
-        if let Some((i, _)) = aliases(&op.path) && matches!(op.action, Action::Put(_)) {
-            written.insert(&op.path[..=i]);
+        if let Some((i, _)) = aliases(&op.path) {
+            if matches!(op.action, Action::Put(_)) {
+                written.insert(&op.path[..=i]);
+            } else if op.path.len() == i + 1 {
+                removed.insert(&op.path[..=i]);
+            }
         }
     }
     let mut blocked = Vec::new();
     for op in &patch.0 {
-        let Some((i, names)) = aliases(&op.path) else {
-            continue;
-        };
-        let Some(parent) = root.at(&op.path[..i]) else {
-            continue;
-        };
-        let mut active = names.iter().copied().filter(|name| parent.get(name).is_some());
-        let Some(name) = active.next() else {
-            continue;
-        };
-        // A tombstone cannot silently become ineffective just because the
-        // source switched spellings. An explicit local rename is different.
-        let mut path = op.path[..=i].to_vec();
-        path[i] = name.into();
-        if active.next().is_some() || (op.path[i] != name && !written.contains(path.as_slice())) {
-            blocked.push(op);
+        if let Some((i, names)) = aliases(&op.path) {
+            let parent = root.at(&op.path[..i]);
+            let mut path = op.path[..=i].to_vec();
+            for &name in names {
+                if name == op.path[i] {
+                    continue;
+                }
+                path[i] = name.into();
+                let other = written.contains(path.as_slice());
+                let existing = field(parent, name).is_some() && !removed.contains(path.as_slice());
+                // Permit a local rename, never a server spelling change that
+                // defeats a tombstone, or a pair of competing writes.
+                if (other && !removed.contains(&op.path[..=i])) || (existing && !other) {
+                    blocked.push(op);
+                    break;
+                }
+            }
+        } else if let Action::Put(raw) = &op.action {
+            let scope = op.path.iter().fold(Scope::Root, |s, k| s.child(k));
+            if matches!(scope, Scope::Providers | Scope::Provider | Scope::ProviderOptions
+                | Scope::Models | Scope::Model | Scope::Agents | Scope::Agent | Scope::Mcps | Scope::Mcp)
+                && ambiguous(&scan(raw)?, scope)
+            {
+                blocked.push(op);
+            }
         }
     }
     require_clear(blocked)
 }
 
 fn require_clear(blocked: Vec<&Op>) -> Result<()> {
-    if !blocked.is_empty() {
-        return Err(PatchError::Conflict(
-            blocked.into_iter().filter_map(|op| op.id.clone()).collect(),
-        ));
+    if blocked.is_empty() {
+        return Ok(());
     }
-    Ok(())
+    let ids = blocked.into_iter().map(|op| op.id.clone()).collect::<Option<Vec<_>>>();
+    Err(PatchError::Conflict(ids.ok_or(PatchError::Invalid)?))
+}
+
+fn members(node: Option<&Node>) -> impl Iterator<Item = (&str, &Node)> {
+    node.and_then(Node::object).into_iter().flatten().map(|(k, m)| (k.as_str(), &m.value))
+}
+
+fn agent_names(root: &Node) -> impl Iterator<Item = &str> {
+    ["mode", "agent"].into_iter().flat_map(move |k| members(root.get(k)).map(|(id, _)| id))
+}
+
+fn agent_node<'a>(root: &'a Node, layer: &str, name: &str) -> Option<&'a Node> {
+    root.get(layer)?.get(name)
+}
+
+// Permission::aliases expands a tool, not a subject. For globs or a
+// tombstone assume overlap unless we can exclude it. Delay uses raw names.
+fn tools(block: Option<&Node>, delay: bool) -> BTreeSet<&str> {
+    let mut out = BTreeSet::new();
+    if block.and_then(Node::object).is_none() {
+        out.insert("*");
+    }
+    for (key, _) in members(block) {
+        if key.contains(['*', '?']) {
+            out.insert("*");
+        } else if delay {
+            out.insert(key);
+        } else {
+            match key {
+                "edit" => out.extend(["write", "edit", "delete"]),
+                "write" | "patch" | "multiedit" | "apply_patch" => out.extend(["write", "edit"]),
+                "glob" | "list" | "ls" => out.extend(["find"]),
+                "shell" => out.extend(["bash"]),
+                "fetch" | "web_fetch" => out.extend(["webfetch"]),
+                _ => out.extend([key]),
+            }
+        }
+    }
+    out
+}
+
+impl<'a> Branch<'a> {
+    fn covering(&self, path: &[&str]) -> Option<&'a Op> {
+        let mut branch = self;
+        for &k in path {
+            if branch.op.is_some() {
+                break;
+            }
+            branch = branch.children.get(k)?;
+        }
+        branch.op
+    }
+}
+
+struct RulePin<'a> {
+    id: &'a str,
+    delay: bool,
+    keys: BTreeSet<&'a str>,
+}
+
+fn rule_layer<'a>(
+    index: &Branch<'a>,
+    prefix: &[&str],
+    before: Option<&'a Node>,
+    after: Option<&Node>,
+    pins: &mut Vec<RulePin<'a>>,
+    ids: &mut BTreeSet<String>,
+) {
+    let mut path = prefix.to_vec();
+    for key in ["tools", "permission", "delay"] {
+        let delay = key == "delay";
+        let a = field(before, key);
+        let b = field(after, key);
+        path.push(key);
+        if let Some(pin) = index.covering(&path) {
+            if (a.is_some() || pin.path.len() == path.len()) && let Some(id) = &pin.id {
+                pins.push(RulePin { id, delay, keys: tools(a, delay) });
+            }
+        } else if !pins.is_empty() && !same(a, b, Scope::Rules) {
+            for block in [a, b].into_iter().flatten() {
+                let higher = tools(Some(block), delay);
+                for pin in &*pins {
+                    if pin.delay == delay && (higher.contains("*") || pin.keys.contains("*")
+                        || higher.iter().any(|k| pin.keys.contains(k)))
+                    {
+                        ids.insert(pin.id.to_owned());
+                    }
+                }
+            }
+        }
+        path.pop();
+    }
+}
+
+// `old` is the last effective tree for these pins. A higher pinned block
+// itself cannot be changed by the source. Only global pins cross agents.
+fn shadowed(old: &Document, next: &Document, patch: &Patch) -> Vec<String> {
+    let Ok(index) = Branch::index(patch) else { return Vec::new() };
+    let a = &old.root;
+    let b = &next.root;
+    let mut ids = BTreeSet::new();
+    let mut pins = Vec::new();
+    rule_layer(&index, &[], Some(a), Some(b), &mut pins, &mut ids);
+    let global = pins.len();
+    let names: BTreeSet<_> = agent_names(a).chain(agent_names(b)).collect();
+    for name in names {
+        let m = agent_node(a, "mode", name);
+        let n = agent_node(b, "mode", name);
+        let x = agent_node(a, "agent", name);
+        let y = agent_node(b, "agent", name);
+        pins.truncate(global);
+        rule_layer(&index, &["mode", name], m, n, &mut pins, &mut ids);
+        rule_layer(&index, &["agent", name], x, y, &mut pins, &mut ids);
+        // Even an empty later definition recreates an agent removed by mode.
+        if x.and_then(Node::object).is_none() && y.and_then(Node::object).is_some()
+            && field(m, "disable").or_else(|| field(m, "disabled")).is_some_and(|n| n.atom("true"))
+        {
+            for key in ["disable", "disabled"] {
+                if let Some(pin) = index.covering(&["mode", name, key])
+                    && let Some(id) = &pin.id
+                {
+                    ids.insert(id.clone());
+                }
+            }
+        }
+        for &group in alias_groups(Scope::Agent) {
+            if group.iter().any(|k| {
+                index.covering(&["agent", name, k]).is_none()
+                    && !same(field(x, k), field(y, k), Scope::Rules)
+            }) {
+                for &key in group {
+                    if let Some(pin) = index.covering(&["mode", name, key])
+                        && (pin.path.len() == 3 || field(m, key).is_some())
+                        && let Some(id) = &pin.id
+                    {
+                        ids.insert(id.clone());
+                    }
+                }
+            }
+        }
+    }
+    ids.into_iter().collect()
 }
 
 pub(crate) fn apply(base: &Document, patch: &Patch) -> Result<Document> {
+    apply_checked(base, patch, Vec::new())
+}
+
+fn apply_checked(base: &Document, patch: &Patch, extra: Vec<String>) -> Result<Document> {
     let index = Branch::index(patch)?;
     let mut blocked = Vec::new();
     index.conflicts(&base.root, &mut blocked);
-    require_clear(blocked)?;
+    let mut ids: BTreeSet<_> = extra.into_iter().collect();
+    for result in [require_clear(blocked), check_aliases(&base.root, patch)] {
+        match result {
+            Err(PatchError::Conflict(more)) => ids.extend(more),
+            other => other?,
+        }
+    }
+    if !ids.is_empty() {
+        let ordered = patch.0.iter().filter_map(|op| op.id.as_ref())
+            .filter(|id| ids.contains(*id)).cloned().collect();
+        return Err(PatchError::Conflict(ordered));
+    }
     let mut edits = Vec::new();
     index.replacements(&base.root, &mut edits)?;
     edits.sort_unstable_by_key(|(span, _)| span.start);
@@ -630,7 +869,6 @@ pub(crate) fn apply(base: &Document, patch: &Patch) -> Result<Document> {
     raw.push_str(&base.raw[cursor..]);
     let root = scan(&raw)?;
     index.verify(Some(&base.root), Some(&root))?;
-    check_aliases(&root, patch)?;
     Ok(Document { raw, root })
 }
 
@@ -662,12 +900,13 @@ impl Diff<'_> {
         }
 
         if scope != Scope::Rules
+            && !matches!(prior.and_then(|p| p.op).map(|op| &op.action), Some(Action::Put(_)))
             && let Some(map) = draft.and_then(Node::object)
             && base.is_none_or(|b| b.object().is_some())
             && !(base.is_none() && map.is_empty())
         {
-            // Expanding a formerly atomic operation or resurrecting a removed
-            // object requires a fresh comparison of that subtree to base.
+            // Resurrection after Remove is a fresh diff. A saved whole Put,
+            // in contrast, must keep pinning even temporarily equal leaves.
             let (anchor, prior) = if prior.is_some_and(|p| p.op.is_some()) {
                 (base, None)
             } else {
@@ -679,6 +918,10 @@ impl Diff<'_> {
             }
             if let Some(branch) = prior {
                 keys.extend(branch.children.keys().copied());
+            }
+            let mut keys: Vec<_> = keys.into_iter().collect();
+            if matches!(scope, Scope::Agent | Scope::Payload) {
+                keys.sort_by_key(|key| map.get(*key).map_or(usize::MAX, |m| m.start));
             }
             for key in keys {
                 self.path.push(key.into());
@@ -791,7 +1034,14 @@ fn field<'a>(node: Option<&'a Node>, key: &str) -> Option<&'a Node> {
 }
 
 fn stable(a: Option<&Node>, b: Option<&Node>, keys: &[&str]) -> bool {
-    keys.iter().all(|key| same(field(a, key), field(b, key), Scope::Plain))
+    keys.iter().all(|key| same(field(a, key), field(b, key), Scope::Exact))
+}
+
+// Objects extend lower objects, whereas null/scalars mask them. Inserting
+// an options object containing only an explicit key need not change a route.
+fn same_container(a: Option<&Node>, b: Option<&Node>) -> bool {
+    (a.is_none_or(|n| n.object().is_some()) && b.is_none_or(|n| n.object().is_some()))
+        || same(a, b, Scope::Exact)
 }
 
 fn dynamic(node: &Node) -> bool {
@@ -799,7 +1049,7 @@ fn dynamic(node: &Node) -> bool {
         Kind::Text(s) => s.contains("{env:") || s.contains("{file:"),
         Kind::Array(items) => items.iter().any(dynamic),
         Kind::Object(map) => map.values().any(|m| dynamic(&m.value)),
-        Kind::Atom(_) => false,
+        Kind::Atom(_) | Kind::Number { .. } => false,
     }
 }
 
@@ -812,19 +1062,223 @@ fn introduced_reference(a: Option<&Node>, b: &Node) -> bool {
     }
 }
 
+// Pass the instructions value or the normalized skills.paths value, never
+// their union. Moving a skill directory into instructions is a new read.
+fn implicit_inputs(root: &Node) -> Result<BTreeSet<&str>> {
+    match &root.kind {
+        Kind::Text(s) => Ok(BTreeSet::from([s.as_str()])),
+        Kind::Array(items) => items.iter().map(|n| n.text().ok_or(PatchError::TrustRequired)).collect(),
+        _ if root.atom("null") => Ok(BTreeSet::new()),
+        _ => Err(PatchError::TrustRequired),
+    }
+}
+
+fn check_inputs(a: &Node, b: &Node) -> Result<()> {
+    fn paths<'a>(root: &'a Node, key: &str) -> Option<&'a Node> {
+        let input = root.get(key)?;
+        if key == "skills" && input.object().is_some() {
+            input.get("paths")
+        } else {
+            Some(input)
+        }
+    }
+    for key in ["instructions", "skills"] {
+        let (old, new) = (paths(a, key), paths(b, key));
+        if !same(old, new, Scope::Plain) && let Some(n) = new {
+            let added = implicit_inputs(n)?;
+            if !added.is_empty()
+                && !added.is_subset(&old.map(implicit_inputs).transpose()?.unwrap_or_default())
+            {
+                return Err(PatchError::TrustRequired);
+            }
+        }
+    }
+    // The sets above already checked the complete path expressions. Do not
+    // treat an array permutation as an additional placeholder read; still
+    // inspect all other fields, including unrecognized skills metadata.
+    for (key, value) in members(Some(b)) {
+        let introduced = match key {
+            "instructions" => false,
+            "skills" => members(Some(value)).any(|(k, n)| {
+                k != "paths" && introduced_reference(field(a.get(key), k), n)
+            }),
+            _ => introduced_reference(a.get(key), value),
+        };
+        if introduced {
+            return Err(PatchError::TrustRequired);
+        }
+    }
+    Ok(())
+}
+
+// Only these fields are consumed by config::apply_agent instead of being
+// forwarded as additional request options.
+fn agent_field(key: &str) -> bool {
+    matches!(key, "name" | "description" | "display_description" | "prompt" | "model"
+        | "variant" | "temperature" | "top_p" | "options" | "permission" | "tools"
+        | "disable" | "disabled" | "mode" | "hidden" | "color" | "creatable"
+        | "can_spawn" | "spawn" | "delay" | "steps" | "maxSteps" | "$schema")
+}
+
+fn snake(key: &str) -> String {
+    let mut out = String::with_capacity(key.len());
+    for (i, ch) in key.chars().enumerate() {
+        if i != 0 && ch.is_ascii_uppercase() {
+            out.push('_');
+        }
+        out.push(ch.to_ascii_lowercase());
+    }
+    out
+}
+
+// A request key may be written by the same spelling in several layers
+// (the normal deep merge). Different spellings, including body/extraBody
+// and Chat/Responses aliases, must not depend on insertion order. Keep an
+// index of potential writers, not a model × agent product.
+#[derive(Default)]
+struct Writes<'a> {
+    origins: BTreeSet<&'a str>,
+    children: BTreeMap<String, Self>,
+}
+
+impl<'a> Writes<'a> {
+    fn record(&mut self, key: String, origin: &'a str) -> Result<&mut Self> {
+        let entry = self.children.entry(key).or_default();
+        entry.origins.insert(origin);
+        if entry.origins.len() > 1 {
+            return Err(PatchError::TrustRequired);
+        }
+        Ok(entry)
+    }
+
+    fn nested(&mut self, value: &'a Node) -> Result<()> {
+        if let Kind::Array(items) = &value.kind {
+            // Arrays replace one another rather than merging by index.
+            for item in items {
+                Self::default().nested(item)?;
+            }
+        }
+        for (key, inner) in members(Some(value)) {
+            self.record(snake(key), key)?.nested(inner)?;
+        }
+        Ok(())
+    }
+
+    fn add(&mut self, options: Option<&'a Node>, direct: bool) -> Result<()> {
+        for (key, value) in members(options) {
+            if direct && agent_field(key) {
+                continue;
+            }
+            if matches!(key, "body" | "extraBody") {
+                for (target, _) in members(Some(value)) {
+                    self.record(target.into(), key)?;
+                }
+                continue;
+            }
+            let target = match key {
+                "textVerbosity" => {
+                    self.record("text".into(), key)?;
+                    "verbosity".into()
+                }
+                _ => snake(key),
+            };
+            self.record(target, key)?.nested(value)?;
+        }
+        Ok(())
+    }
+
+    fn compatible(&self, other: &Self) -> Result<()> {
+        for (key, entry) in &self.children {
+            if let Some(existing) = other.children.get(key) {
+                if existing.origins != entry.origins {
+                    return Err(PatchError::TrustRequired);
+                }
+                entry.compatible(existing)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn include(&mut self, other: Self) {
+        self.origins.extend(other.origins);
+        for (key, entry) in other.children {
+            self.children.entry(key).or_default().include(entry);
+        }
+    }
+}
+
+fn check_overlays(root: &Node, patch: &Patch) -> Result<()> {
+    if patch.0.len() > OPS {
+        return Err(PatchError::Limit);
+    }
+    let mut all = Writes::default();
+    for (_, p) in members(root.get("provider")) {
+        for (_, m) in members(p.get("models")) {
+            let mut model = Writes::default();
+            model.add(m.get("options"), false)?;
+            for (_, v) in members(m.get("variants")) {
+                let mut variant = Writes::default();
+                variant.add(Some(v), false)?;
+                variant.compatible(&model)?;
+                all.include(variant);
+            }
+            all.include(model);
+        }
+    }
+    for name in agent_names(root).collect::<BTreeSet<_>>() {
+        let mut writes = Writes::default();
+        for layer in ["mode", "agent"] {
+            let agent = agent_node(root, layer, name);
+            writes.add(field(agent, "options"), false)?;
+            writes.add(agent, true)?;
+        }
+        writes.compatible(&all)?;
+    }
+    Ok(())
+}
+
+fn safe_overlay(a: Option<&Node>, b: Option<&Node>, direct: bool) -> bool {
+    // Model (capital M) is also `model` on Responses. In the direct
+    // agent fields lower-case `model` is a selector, not a body write.
+    same_container(a, b) && stable(a, b, &["Model"])
+        && (direct || stable(a, b, &["model"]))
+        && ["body", "extraBody"].iter().all(|k| {
+            let (x, y) = (field(a, k), field(b, k));
+            same_container(x, y) && stable(x, y, &["model"])
+        })
+}
+
+fn safe_agent_routes(a: &Node, b: &Node) -> bool {
+    ["mode", "agent"].iter().all(|layer| {
+        let (old, new) = (a.get(layer), b.get(layer));
+        same_container(old, new) && members(old).chain(members(new)).all(|(id, _)| {
+            let (x, y) = (field(old, id), field(new, id));
+            safe_overlay(x, y, true) && safe_overlay(field(x, "options"), field(y, "options"), false)
+        })
+    })
+}
+
 fn safe_headers(a: Option<&Node>, b: Option<&Node>) -> bool {
     // Custom headers may affect virtual-host selection, routing or auth;
     // do not guess semantics based only on the spelling of Host.
-    same(field(a, "headers"), field(b, "headers"), Scope::Plain)
+    same(field(a, "headers"), field(b, "headers"), Scope::Exact)
 }
 
 fn safe_models(a: Option<&Node>, b: Option<&Node>) -> bool {
+    if !same_container(a, b) {
+        return false;
+    }
     let old = a.and_then(Node::object);
     let new = b.and_then(Node::object);
     old.into_iter().chain(new).flat_map(Object::keys).all(|id| {
         let x = field(a, id);
         let y = field(b, id);
-        safe_headers(x, y)
+        same_container(x, y) && safe_headers(x, y)
+            && safe_overlay(field(x, "options"), field(y, "options"), false)
+            && same_container(field(x, "variants"), field(y, "variants"))
+            && members(field(x, "variants")).chain(members(field(y, "variants"))).all(|(k, _)| {
+                safe_overlay(field(field(x, "variants"), k), field(field(y, "variants"), k), false)
+            })
             && stable(x, y, &["id"])
             && !field(y, "headers").is_some_and(dynamic)
     })
@@ -845,6 +1299,7 @@ fn safe_provider(a: &Node, b: &Node) -> bool {
         ((true, false), (false, true)) | ((false, true), (true, false))
     );
     !swapped && !ambiguous
+        && same_container(x, y)
         && stable(Some(a), Some(b), &protocol)
         && stable(x, y, &route)
         && safe_headers(x, y)
@@ -855,8 +1310,371 @@ fn safe_provider(a: &Node, b: &Node) -> bool {
         && !protocol.iter().any(|k| b.get(k).is_some_and(dynamic))
 }
 
+type Recipient<'a> = (&'a str, &'a str, Option<&'a str>);
+
+fn model_ref(node: &Node) -> Result<Recipient<'_>> {
+    let s = node.text().ok_or(PatchError::TrustRequired)?.trim();
+    if dynamic(node) {
+        return Err(PatchError::TrustRequired);
+    }
+    let (base, variant) = s.rsplit_once('#').map_or((s, None), |(s, v)| (s, Some(v)));
+    let (p, m) = base.split_once('/').ok_or(PatchError::TrustRequired)?;
+    if p.is_empty() || m.is_empty() {
+        return Err(PatchError::TrustRequired);
+    }
+    Ok((p, m, variant))
+}
+
+// mode is applied first. Disabling removes the entire accumulated agent;
+// a later object recreates it, not just its model field. An implicit first
+// model is handled separately by the catalog, never guessed here.
+fn recipient<'a>(root: &'a Node, agent: &str) -> Result<Option<Recipient<'a>>> {
+    let mut model = None;
+    let mut variant = None;
+    let mut disabled = false;
+    for layer in ["mode", "agent"] {
+        let Some(n) = agent_node(root, layer, agent).filter(|n| n.object().is_some()) else {
+            continue;
+        };
+        disabled = n.get("disable").or_else(|| n.get("disabled")).is_some_and(|v| v.atom("true"));
+        if disabled {
+            model = None;
+            variant = None;
+            continue;
+        }
+        if let Some(v) = n.get("model") {
+            model = Some(v).filter(|n| {
+                !n.atom("null") && !n.text().is_some_and(|s| s.trim().is_empty())
+            });
+        }
+        if let Some(v) = n.get("variant").filter(|n| n.text().is_some()) {
+            variant = Some(v).filter(|n| n.text() != Some(""));
+        }
+    }
+    if disabled {
+        return Ok(None);
+    }
+    if let Some(n) = model {
+        let (p, m, explicit) = model_ref(n)?;
+        if explicit.is_none() && variant.is_some_and(dynamic) {
+            return Err(PatchError::TrustRequired);
+        }
+        return Ok(Some((p, m, explicit.or_else(|| variant.and_then(Node::text)))));
+    }
+    root.get("model").filter(|v| !v.atom("null")).map(model_ref).transpose()
+}
+
+fn sends(key: &str) -> bool {
+    matches!(key, "options" | "prompt" | "temperature" | "top_p") || !agent_field(key)
+}
+
+// Data flow belongs to the logical agent, not to whichever mode/agent map
+// supplied a field. Ancestor puts and tombstones also cover their payloads.
+#[derive(Default)]
+struct Flows {
+    shared: bool,
+    agents: BTreeSet<String>,
+    model_data: bool,
+}
+
+impl Flows {
+    fn layer(&mut self, layer: Option<&Node>) {
+        for (name, agent) in members(layer) {
+            if members(Some(agent)).any(|(k, _)| sends(k)) {
+                self.agents.insert(name.into());
+            }
+        }
+    }
+
+    fn document(&mut self, root: &Node) {
+        self.shared |= ["instructions", "skills"].iter().any(|k| root.get(k).is_some())
+            || members(root.get("command")).any(|(_, n)| n.get("template").is_some());
+        for key in ["agent", "mode"] {
+            self.layer(root.get(key));
+        }
+        for (_, p) in members(root.get("provider")) {
+            self.model_data |= has_key(p) || p.get("env").is_some()
+                || field(p.get("options"), "headers").is_some()
+                || members(p.get("models")).any(|(_, m)| {
+                    ["headers", "options", "variants"].iter().any(|k| m.get(k).is_some())
+                });
+        }
+    }
+
+    fn patch(&mut self, patch: &Patch) -> Result<()> {
+        for op in &patch.0 {
+            match op.path.as_slice() {
+                [layer, name, rest @ ..] if layer == "mode" || layer == "agent" => {
+                    if rest.first().is_none_or(|key| sends(key)) {
+                        self.agents.insert(name.clone());
+                    }
+                }
+                [layer] if layer == "agent" || layer == "mode" => {
+                    if let Action::Put(raw) = &op.action {
+                        self.layer(Some(&scan(raw)?));
+                    }
+                }
+                [key, ..] if matches!(key.as_str(), "instructions" | "skills" | "command") => {
+                    self.shared = true;
+                }
+                [key, rest @ ..] if key == "provider" => {
+                    self.model_data |= match rest {
+                        [] | [_] => true,
+                        [_, opt, key, ..] if opt == "options" => {
+                            matches!(key.as_str(), "apiKey" | "api_key" | "headers")
+                        }
+                        [_, models, _, key, ..] if models == "models" => {
+                            matches!(key.as_str(), "options" | "variants" | "headers")
+                        }
+                        [_, key, ..] => matches!(key.as_str(), "options" | "models" | "env"),
+                    };
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+}
+
+fn filter_list(node: Option<&Node>) -> BTreeSet<&str> {
+    match node.map(|n| &n.kind) {
+        Some(Kind::Text(s)) => BTreeSet::from([s.as_str()]),
+        Some(Kind::Array(items)) => items.iter().filter_map(Node::text).collect(),
+        _ => BTreeSet::new(),
+    }
+}
+
+struct Catalog<'a> {
+    models: BTreeMap<&'a str, BTreeMap<&'a str, &'a Node>>,
+    uncertain: bool,
+    dynamic_routes: BTreeSet<&'a str>,
+}
+
+impl<'a> Catalog<'a> {
+    fn new(root: &'a Node) -> Self {
+        let allowed = filter_list(root.get("enabled_providers"));
+        let disabled = filter_list(root.get("disabled_providers"));
+        let mut models = BTreeMap::new();
+        let mut dynamic_routes = BTreeSet::new();
+        let mut uncertain = ["enabled_providers", "disabled_providers", "proxy"].iter()
+            .any(|k| root.get(k).is_some_and(dynamic));
+        for (id, p) in members(root.get("provider")) {
+            if disabled.contains(id) || (root.get("enabled_providers").is_some() && !allowed.contains(id)) {
+                continue;
+            }
+            let white = filter_list(p.get("whitelist"));
+            let black = filter_list(p.get("blacklist"));
+            uncertain |= ["whitelist", "blacklist"].iter().any(|k| p.get(k).is_some_and(dynamic));
+            if ["api", "npm", "proxy", "env", "headers"].iter().any(|k| p.get(k).is_some_and(dynamic))
+                || ["baseURL", "baseUrl", "base_url", "headers", "proxy"].iter()
+                    .any(|k| field(p.get("options"), k).is_some_and(dynamic))
+            {
+                dynamic_routes.insert(id);
+            }
+            let mut entries = BTreeMap::new();
+            for (name, m) in members(p.get("models")) {
+                if (white.is_empty() || white.contains(name)) && !black.contains(name)
+                    && (m.object().is_some() || m.atom("null"))
+                    && !m.get("disabled").is_some_and(|v| v.atom("true"))
+                {
+                    entries.insert(name, m);
+                }
+            }
+            if !entries.is_empty() {
+                models.insert(id, entries);
+            }
+        }
+        Self { models, uncertain, dynamic_routes }
+    }
+
+    fn get(&self, p: &str, m: &str) -> Option<&'a Node> {
+        self.models.get(p)?.get(m).copied()
+    }
+
+    fn first(&self) -> Option<(&'a str, &'a str)> {
+        let (&p, models) = self.models.first_key_value()?;
+        Some((p, *models.first_key_value()?.0))
+    }
+}
+
+fn stable_choice(a: &Node, b: &Node, name: &str) -> bool {
+    let mode = agent_node(a, "mode", name);
+    let later = agent_node(a, "agent", name);
+    let next = agent_node(b, "agent", name);
+    stable(mode, agent_node(b, "mode", name), &["model", "variant", "disable", "disabled"])
+        && stable(later, next, &["model", "variant", "disable", "disabled"])
+        // Creating even an empty agent after a disabled mode revives it.
+        && (later.and_then(Node::object).is_some() == next.and_then(Node::object).is_some()
+            || !field(mode, "disable").or_else(|| field(mode, "disabled")).is_some_and(|v| v.atom("true")))
+}
+
+// The provider's endpoint, protocol, proxy and headers have already been
+// checked by safe_service_map. A different plain model on that same service
+// is fine; a new mapping, variant or body route isn't.
+fn compare_choice(
+    old: &Catalog<'_>,
+    new: &Catalog<'_>,
+    a: Option<Recipient<'_>>,
+    b: Option<Recipient<'_>>,
+    budget: &mut usize,
+) -> Result<()> {
+    let (Some((p, m, v)), Some((q, n, w))) = (a, b) else {
+        return Err(PatchError::TrustRequired);
+    };
+    if p != q || v != w || old.uncertain || new.uncertain
+        || old.dynamic_routes.contains(p) || new.dynamic_routes.contains(q)
+    {
+        return Err(PatchError::TrustRequired);
+    }
+    let x = old.get(p, m).ok_or(PatchError::TrustRequired)?;
+    let y = new.get(q, n).ok_or(PatchError::TrustRequired)?;
+    if m == n {
+        return Ok(());
+    }
+    *budget = budget.checked_sub(x.span.len() + y.span.len()).ok_or(PatchError::Limit)?;
+    if !stable(Some(x), Some(y), &["id", "headers", "options"])
+        || v.is_some_and(|k| !same(field(x.get("variants"), k), field(y.get("variants"), k), Scope::Exact))
+        || [x, y].iter().any(|node| {
+            ["headers", "options", "id"].iter().any(|k| node.get(k).is_some_and(dynamic))
+        })
+    {
+        return Err(PatchError::TrustRequired);
+    }
+    Ok(())
+}
+
+fn agent_present(root: &Node, name: &str) -> bool {
+    let mut present = matches!(name, ref_config::DEFAULT_AGENT | "plan" | "general" | "explore"
+        | "ref" | ref_config::COMPACTION_AGENT);
+    for layer in ["mode", "agent"] {
+        if let Some(n) = agent_node(root, layer, name).filter(|n| n.object().is_some()) {
+            present = !n.get("disable").or_else(|| n.get("disabled")).is_some_and(|n| n.atom("true"));
+        }
+    }
+    present
+}
+
+fn default_agent(root: &Node) -> Result<&str> {
+    let name = match root.get("default_agent") {
+        Some(n) if dynamic(n) => return Err(PatchError::TrustRequired),
+        Some(n) => n.text().ok_or(PatchError::TrustRequired)?,
+        None => ref_config::DEFAULT_AGENT,
+    };
+    // A missing named agent might be inherited. A disabled build can fall
+    // through to any visible primary. Neither is evidence for a route.
+    agent_present(root, name).then_some(name).ok_or(PatchError::TrustRequired)
+}
+
+fn check_recipients(old: &Document, next: &Document, patch: &Patch) -> Result<()> {
+    let a = &old.root;
+    let b = &next.root;
+    let mut flows = Flows::default();
+    flows.document(a);
+    flows.document(b);
+    flows.patch(patch)?;
+    if !flows.shared && flows.agents.is_empty() && !flows.model_data {
+        return Ok(());
+    }
+    let x = Catalog::new(a);
+    let y = Catalog::new(b);
+    // Reload can drop a formerly explicit selection, even if the document
+    // still has exactly the same default. Do not assume a session roster.
+    let mut added = x.models.len() != y.models.len();
+    for (&p, models) in &x.models {
+        let remaining = y.models.get(p).ok_or(PatchError::TrustRequired)?;
+        added |= models.len() != remaining.len();
+        for (&m, model) in models {
+            let after = remaining.get(m).ok_or(PatchError::TrustRequired)?;
+            for (name, before) in members(model.get("variants")) {
+                let after = field(after.get("variants"), name);
+                if !stable(Some(before), after, &["disabled"]) || after.is_none() {
+                    return Err(PatchError::TrustRequired);
+                }
+            }
+        }
+    }
+    let mut budget = BYTES * 4;
+    let top_changed = !stable(Some(a), Some(b), &["model"]);
+    let first_changed = x.first() != y.first();
+    let mut names: BTreeSet<_> = flows.agents.iter().map(String::as_str).collect();
+    if flows.shared || flows.model_data {
+        names.extend(agent_names(a).chain(agent_names(b)));
+        names.insert(ref_config::DEFAULT_AGENT);
+        if top_changed {
+            compare_choice(&x, &y, a.get("model").map(model_ref).transpose()?,
+                b.get("model").map(model_ref).transpose()?, &mut budget)?;
+        } else if first_changed && a.get("model").is_none_or(|n| n.atom("null")) {
+            return Err(PatchError::TrustRequired);
+        }
+    }
+    if names.len() > NODES {
+        return Err(PatchError::Limit);
+    }
+    for name in names {
+        let changed = !stable_choice(a, b, name);
+        if !changed && !top_changed && !first_changed && !added {
+            continue;
+        }
+        // The same arbitrarily long top-level reference may otherwise be
+        // parsed once per agent. Bound even unsuccessful selection proofs.
+        for root in [a, b] {
+            if let Some(model) = root.get("model") {
+                budget = budget.checked_sub(model.span.len()).ok_or(PatchError::Limit)?;
+            }
+        }
+        let left = recipient(a, name)?;
+        let right = recipient(b, name)?;
+        if !changed && left == right {
+            if let Some((p, m, _)) = left {
+                if x.get(p, m).is_none() && y.get(p, m).is_some() {
+                    return Err(PatchError::TrustRequired);
+                }
+                continue;
+            }
+            if !first_changed && !top_changed {
+                continue;
+            }
+        }
+        compare_choice(&x, &y, left, right, &mut budget)?;
+    }
+    let wanted = a.get("default_agent").and_then(Node::text).unwrap_or(ref_config::DEFAULT_AGENT);
+    if !stable(Some(a), Some(b), &["default_agent"])
+        || agent_present(a, wanted) != agent_present(b, wanted)
+        || (!agent_present(a, wanted) && !stable(Some(a), Some(b), &["agent", "mode"]))
+    {
+        let left = default_agent(a)?;
+        let right = default_agent(b)?;
+        for layer in ["mode", "agent"] {
+            let before = agent_node(a, layer, left);
+            let after = agent_node(b, layer, right);
+            if !safe_overlay(before, after, true)
+                || !safe_overlay(field(before, "options"), field(after, "options"), false)
+            {
+                return Err(PatchError::TrustRequired);
+            }
+        }
+        compare_choice(&x, &y, recipient(a, left)?, recipient(b, right)?, &mut budget)?;
+    }
+    if !stable(Some(a), Some(b), &["small_model"]) {
+        compare_choice(&x, &y, a.get("small_model").map(model_ref).transpose()?,
+            b.get("small_model").map(model_ref).transpose()?, &mut budget)?;
+    }
+    for (name, _) in members(a.get("command")).chain(members(b.get("command"))) {
+        let before = field(a.get("command"), name);
+        let after = field(b.get("command"), name);
+        if !stable(before, after, &["agent"]) {
+            return Err(PatchError::TrustRequired);
+        }
+        if !stable(before, after, &["model"]) {
+            compare_choice(&x, &y, field(before, "model").map(model_ref).transpose()?,
+                field(after, "model").map(model_ref).transpose()?, &mut budget)?;
+        }
+    }
+    Ok(())
+}
+
 fn safe_service_map(a: Option<&Node>, b: Option<&Node>, mcp: bool) -> bool {
-    if same(a, b, Scope::Plain) {
+    if same(a, b, Scope::Exact) {
         return true;
     }
     let (Some(old), Some(new)) = (a.and_then(Node::object), b.and_then(Node::object)) else {
@@ -868,7 +1686,7 @@ fn safe_service_map(a: Option<&Node>, b: Option<&Node>, mcp: bool) -> bool {
         let Some(next) = new.get(id) else { return false };
         let a = &member.value;
         let b = &next.value;
-        if same(Some(a), Some(b), Scope::Plain) {
+        if same(Some(a), Some(b), Scope::Exact) {
             return true;
         }
         if a.object().is_none() || b.object().is_none() {
@@ -892,17 +1710,22 @@ pub(crate) fn check_destinations(old: &Document, next: &Document, patch: &Patch)
     let a = &old.root;
     let b = &next.root;
     let proxy = b.get("proxy");
-    let safe = same(a.get("proxy"), proxy, Scope::Plain)
+    check_overlays(a, patch)?;
+    check_overlays(b, patch)?;
+    let safe = same(a.get("proxy"), proxy, Scope::Exact)
+        && safe_agent_routes(a, b)
         && stable(Some(a), Some(b), &["enabled_providers", "disabled_providers"])
         && safe_service_map(a.get("provider"), b.get("provider"), false)
         && safe_service_map(a.get("mcp"), b.get("mcp"), true);
     // Even if an endpoint expression itself did not change, its expansion
     // is unknown. Do not combine it with a different credential context.
-    let changed_context = !stable(Some(a), Some(b), &["provider", "mcp"]);
-    if !safe || (proxy.is_some_and(dynamic) && (changed_context || !patch.0.is_empty())) {
+    let changed_context = !stable(Some(a), Some(b), &[
+        "provider", "mcp", "model", "small_model", "agent", "mode", "instructions", "skills", "command",
+    ]);
+    if !safe || (proxy.is_some_and(dynamic) && changed_context) {
         return Err(PatchError::TrustRequired);
     }
-    Ok(())
+    check_recipients(old, next, patch)
 }
 
 // Removing the last explicit key (including replacing it with an empty
@@ -917,6 +1740,7 @@ fn has_key(provider: &Node) -> bool {
 
 fn check_source(old: &Document, next: &Document, patch: &Patch) -> Result<()> {
     check_destinations(old, next, patch)?;
+    check_inputs(&old.root, &next.root)?;
     if let Some(old) = old.root.get("provider").and_then(Node::object) {
         let new = next.root.get("provider");
         if old.iter().any(|(id, entry)| {
@@ -925,18 +1749,15 @@ fn check_source(old: &Document, next: &Document, patch: &Patch) -> Result<()> {
             return Err(PatchError::TrustRequired);
         }
     }
-    if introduced_reference(Some(&old.root), &next.root) {
-        return Err(PatchError::TrustRequired);
-    }
     Ok(())
 }
 
 pub(crate) fn rebase(old: &Document, next: &Document, patch: &Patch) -> Result<Document> {
     // The local overlay must not hide an unsafe change of *either* side.
     check_source(old, next, patch)?;
-    let effective = apply(next, patch)?;
-    check_destinations(next, &effective, patch)?;
     let previous = apply(old, patch)?;
+    let effective = apply_checked(next, patch, shadowed(&previous, next, patch))?;
+    check_destinations(next, &effective, patch)?;
     check_destinations(&previous, &effective, patch)?;
     Ok(effective)
 }
@@ -998,11 +1819,16 @@ impl<'a> Basis<'a> {
 
     fn anchor(&self, retained: &Patch) -> Result<Document> {
         let latest = self.latest();
-        if self.candidate.is_some() {
-            check_source(&self.base, latest, retained)?;
-        }
-        let anchor = apply(latest, retained)?;
+        let previous = apply(&self.base, self.saved)?;
+        let anchor = if self.candidate.is_some() {
+            check_source(&self.base, latest, self.saved)?;
+            let prior = apply(&self.base, retained)?;
+            apply_checked(latest, retained, shadowed(&prior, latest, retained))?
+        } else {
+            apply(latest, retained)?
+        };
         check_destinations(latest, &anchor, retained)?;
+        check_destinations(&previous, &anchor, self.saved)?;
         Ok(anchor)
     }
 
@@ -1016,13 +1842,14 @@ impl<'a> Basis<'a> {
         let latest = self.latest();
         let patch = edit(latest, &anchor, draft, &retained)?;
         drop(anchor);
+        check_destinations(latest, draft, &patch)?;
         let effective = apply(latest, &patch)?;
         if !same(Some(&effective.root), Some(&draft.root), Scope::Root) {
             return Err(PatchError::Invalid);
         }
         check_destinations(latest, &effective, &patch)?;
         let previous = apply(&self.base, self.saved)?;
-        check_destinations(&previous, &effective, &patch)?;
+        check_destinations(&previous, &effective, self.saved)?;
         Ok((patch, effective))
     }
 
@@ -1052,8 +1879,14 @@ impl<'a> Basis<'a> {
                     self.anchor(&prior)?
                 };
                 let mut pending = edit(base, &anchor, draft, &prior)?;
+                check_overlays(&draft.root, &pending)?;
                 drop(anchor);
-                let targets = select(&prior, &pending, ids, draft_paths)?;
+                // Only E is known to have been visible. A draft deletion
+                // derived from a hidden B/C key must not become an oracle in
+                // select(), even when an attacker supplies its exact path.
+                let visible = apply(&self.base, self.saved)?;
+                let targets = select(&prior, &pending, ids, draft_paths, &visible)?;
+                drop(visible);
                 for op in &prior.0 {
                     if hits(&targets, &op.path) {
                         release_ids.push(op.id.clone().ok_or(PatchError::Unavailable)?);
@@ -1084,6 +1917,12 @@ impl<'a> Basis<'a> {
         if verified != expected {
             return Err(PatchError::Conflict(Vec::new()));
         }
+        if verified.0.iter().any(|op| op.id.is_none() && matches!(op.action, Action::Remove)) {
+            let visible = apply(&self.base, self.saved)?;
+            if verified.0.iter().any(|op| !visible_removal(&visible, op)) {
+                return Err(PatchError::InvalidReset);
+            }
+        }
         Ok(ConfigResetPreview {
             file: self.file.into(),
             revision: self.revision.into(),
@@ -1092,6 +1931,11 @@ impl<'a> Basis<'a> {
             changes: changes(latest, &verified, &[]),
         })
     }
+}
+
+fn visible_removal(visible: &Document, op: &Op) -> bool {
+    op.id.is_some() || !matches!(op.action, Action::Remove)
+        || public_removal(&op.path) || visible.root.at(&op.path).is_some()
 }
 
 fn group(path: &[String]) -> Vec<String> {
@@ -1112,6 +1956,7 @@ fn select(
     pending: &Patch,
     ids: &[String],
     paths: &[Vec<String>],
+    visible: &Document,
 ) -> Result<BTreeSet<Vec<String>>> {
     if (ids.is_empty() && paths.is_empty()) || ids.len() > OPS || paths.len() > OPS {
         return Err(PatchError::InvalidReset);
@@ -1120,7 +1965,7 @@ fn select(
         .filter_map(|op| Some((op.id.as_ref()?, &op.path)))
         .collect();
     let draft: BTreeSet<_> = pending.0.iter()
-        .filter(|op| op.id.is_none())
+        .filter(|op| op.id.is_none() && visible_removal(visible, op))
         .map(|op| &op.path)
         .collect();
     let mut exact = BTreeSet::new();
@@ -1443,6 +2288,237 @@ mod tests {
             rebase(&implicit, &keyed, &redirect),
             Err(PatchError::TrustRequired)
         ));
+    }
+
+    fn untrusted(base: Document, next: Document, patch: &Patch) {
+        let error = rebase(&base, &next, patch).unwrap_err();
+        assert_eq!(error, PatchError::TrustRequired);
+        let old = apply(&base, patch).unwrap();
+        let basis = basis(base, patch, Some(next));
+        let release: Vec<_> = patch.0.iter().filter_map(|op| op.id.clone()).collect();
+        assert!(matches!(
+            basis.preview(&old, &[], &ResetTarget::All),
+            Err(PatchError::TrustRequired)
+        ));
+        for draft in [&old, basis.latest()] {
+            let error = basis.propose(draft, &release).unwrap_err();
+            assert_eq!(error, PatchError::TrustRequired);
+            assert!(!format!("{error:?}").contains("SYNTHETIC"));
+        }
+    }
+
+    #[test]
+    fn implicit_inputs_and_agent_routes() {
+        let empty = Patch::default();
+        for raw in [
+            r#"{"instructions":["fixture-note.txt"]}"#,
+            r#"{"instructions":"/absolute"}"#,
+            r#"{"skills":["~/fixture"]}"#,
+            r#"{"skills":{"paths":"fixture"}}"#,
+            r#"{"skills":{"paths":["fixture"]}}"#,
+            r#"{"instructions":[42]}"#,
+        ] {
+            untrusted(doc("{}"), doc(raw), &empty);
+        }
+        let inputs = r#"{"instructions":["a","b"],"skills":["c"]}"#;
+        let hidden = pins(&doc(inputs), &doc("{}"));
+        for raw in [
+            r#"{"instructions":["c"]}"#,
+            r#"{"instructions":"{env:SYNTHETIC}"}"#,
+            r#"{"instructions":["a"],"skills":{"paths":["b"]}}"#,
+        ] {
+            untrusted(doc(inputs), doc(raw), &hidden);
+        }
+        for raw in [
+            r#"{"instructions":["b","\u0061"],"skills":{"paths":["c"]},"retry":{}}"#,
+            r#"{"instructions":"b"}"#,
+            "{}",
+        ] {
+            rebase(&doc(inputs), &doc(raw), &empty).unwrap();
+        }
+
+        let dynamic = doc(r#"{"instructions":["{env:SYNTHETIC}","a"]}"#);
+        let fewer = doc(r#"{"instructions":"{env:SYNTHETIC}"}"#);
+        rebase(&dynamic, &fewer, &empty).unwrap();
+        let routes = r#"{"provider":{"p":{"models":{"m":{},"z":{}}},"q":{"models":{"m":{}}}},"model":"p/m"}"#;
+        for field in [
+            r#""agent":{"build":{"options":{"note":"{env:SYNTHETIC}"}}}"#,
+            r#""agent":{"build":{"prompt":"SYNTHETIC"}}"#,
+            r#""mode":{"build":{"unknown":"SYNTHETIC"}}"#,
+        ] {
+            let local = doc(&format!("{{{field},{}", &routes[1..]));
+            let patch = pins(&doc(routes), &local);
+            untrusted(doc(routes), doc(&routes.replace("p/m", "q/m")), &patch);
+            untrusted(doc(routes), doc(&routes.replace("p/m", "p/m#other")), &patch);
+            rebase(&doc(routes), &doc(&routes.replace("p/m", "p/z")), &patch).unwrap();
+            let sibling = doc(&routes.replace("{\"provider\"", r#"{"agent":{"other":{"model":"q/m"}},"provider""#));
+            rebase(&doc(routes), &sibling, &patch).unwrap();
+            let added = routes.replace(r#""m":{},"z":{}"#, r#""z":{}"#);
+            untrusted(doc(&added), doc(routes), &patch);
+            let header = routes.replace(r#""z":{}"#, r#""z":{"headers":{"Host":"other"}}"#);
+            untrusted(doc(&header), doc(&header.replace("p/m", "p/z")), &patch);
+        }
+        let fixed = r#"{"mode":{"build":{"model":"p/m","prompt":"{env:SYNTHETIC}"}},"agent":{"build":{"variant":"a"}}}"#;
+        untrusted(doc(fixed), doc(&fixed.replace("p/m", "q/m")), &empty);
+        untrusted(doc(fixed), doc(&fixed.replace("\"a\"", "\"b\"")), &empty);
+        let auto = routes.replace(r#","model":"p/m""#, "");
+        let first = auto.replace(r#""m":{},"z":{}"#, r#""m":{}"#);
+        let local = doc(&format!(r#"{{"agent":{{"build":{{"prompt":"private"}}}},{}"#, &first[1..]));
+        let patch = pins(&doc(&first), &local);
+        untrusted(doc(&first), doc(&first.replacen(r#""m":{}"#, "", 1)), &patch);
+        let switch = r#"{"instructions":["a"],"agent":{"build":{"model":"p/m"},"x":{"model":"q/m"}},"default_agent":"build"}"#;
+        untrusted(doc(switch), doc(&switch.replace(":\"build\"", ":\"x\"")), &empty);
+        let disabled = r#"{"mode":{"build":{"disable":true}},"agent":{"build":{"model":"p/m","prompt":"SYNTHETIC"}}}"#;
+        untrusted(doc(disabled), doc(&disabled.replace("p/m", "q/m")), &empty);
+        let filtered = routes.replace(r#""p":{"models""#, r#""p":{"blacklist":["z"],"models""#);
+        untrusted(doc(routes), doc(&filtered), &empty);
+        let explicit = routes.replace("p/m", "p/m#high");
+        let pinned = pins(&doc(&explicit), &doc(&explicit.replace("p/m#high", "q/m")));
+        let local = doc(&explicit.replace("p/m#high", "q/m"));
+        let private = doc(&format!(r#"{{"instructions":["a"],{}"#, &explicit[1..]));
+        let released = basis(private, &pinned, None);
+        assert!(matches!(released.preview(&local, &[], &ResetTarget::All), Err(PatchError::TrustRequired)));
+        assert!(matches!(released.propose(&local, &["op0".into()]), Err(PatchError::TrustRequired)));
+    }
+
+    #[test]
+    fn overlay_and_container_routes() {
+        let empty = Patch::default();
+        let base = r#"{"provider":{"p":{"api":"A","options":null,"models":{"m":{}}}}}"#;
+        let local = doc(&base.replace(r#""m":{}"#, r#""m":{"options":{"note":"SYNTHETIC"}}"#));
+        let patch = pins(&doc(base), &local);
+        untrusted(doc(base), doc(&base.replace("null", "{}")), &patch);
+        let header = r#"{"provider":{"p":{"options":{"headers":{"Host":1}}}}}"#;
+        untrusted(doc(header), doc(&header.replace('1', "1.0")), &empty);
+        let key = r#"{"provider":{"p":{"options":{"api_key":"SYNTHETIC"}}}}"#;
+        let (_, result) = basis(doc(r#"{"provider":{"p":{}}}"#), &empty, None)
+            .propose(&doc(key), &[]).unwrap();
+        equivalent(&result, key);
+        for raw in [
+            r#"{"agent":{"a":{"options":{"model":"x"}}}}"#,
+            r#"{"mode":{"a":{"body":{"model":"x"}}}}"#,
+            r#"{"agent":{"a":{"options":{ "extraBody":{"model":"u"},"body":{"model":"v"} }}}}"#,
+            r#"{"agent":{"a":{"options":{"serviceTier":1,"service_tier":2}}}}"#,
+            r#"{"agent":{"a":{"options":{ "extraBody":{"x":1},"body":{"x":2} }}}}"#,
+        ] {
+            untrusted(doc("{}"), doc(raw), &empty);
+            assert!(matches!(
+                basis(doc("{}"), &empty, None).propose(&doc(raw), &[]),
+                Err(PatchError::TrustRequired)
+            ));
+        }
+        let model = r#"{"provider":{"p":{"models":{"m":{"variants":{"v":{}}}}}}}"#;
+        untrusted(doc(model), doc(&model.replace(r#""v":{}"#, r#""v":{"extraBody":{"model":"u"}}"#)), &empty);
+        let cross = r#"{"provider":{"p":{"models":{"m":{"options":{"serviceTier":1}}}}}}"#;
+        let mapped = format!(r#"{{"mode":{{"build":{{"service_tier":2}}}},{}"#, &cross[1..]);
+        untrusted(doc(cross), doc(&mapped), &empty);
+        let overlay = r#"{"mode":{"x":{"options":{"body":{"note":1}}}}}"#;
+        let both = format!(r#"{{"agent":{{"x":{{"extraBody":{{"note":2}}}}}},{}"#, &overlay[1..]);
+        untrusted(doc(overlay), doc(&both), &empty);
+        let ordinary = doc(r#"{"agent":{"a":{"options":{"z":1,"a":2}}}}"#);
+        let (patch, result) = basis(doc("{}"), &empty, None).propose(&ordinary, &[]).unwrap();
+        assert_eq!(patch.0.len(), 2);
+        assert!(result.raw.contains(r#""z":1,"a":2"#));
+    }
+
+    #[test]
+    fn shadowed_rules_and_aliases() {
+        for (base, local, next) in [
+            (r#"{"tools":{"bash":true}}"#, r#"{"tools":{"bash":false}}"#,
+             r#"{"permission":{"shell":"allow"}}"#),
+            (r#"{}"#, r#"{"permission":{"edit":"deny"}}"#,
+             r#"{"mode":{"a":{"tools":{"patch":true}}}}"#),
+            (r#"{}"#, r#"{"agent":{"a":{"tools":{"bash":false}}}}"#,
+             r#"{"agent":{"a":{"permission":{"b*":"allow"}}}}"#),
+            (r#"{}"#, r#"{"mode":{"a":{"permission":{"*":"deny"}}}}"#,
+             r#"{"agent":{"a":{"permission":{"read":"allow"}}}}"#),
+            (r#"{}"#, r#"{"mode":{"a":{"delay":{"bash":5}}}}"#,
+             r#"{"agent":{"a":{"delay":0}}}"#),
+            (r#"{"mode":{"a":{"spawn":true}}}"#, r#"{"mode":{"a":{"spawn":false}}}"#,
+             r#"{"agent":{"a":{"can_spawn":true}}}"#),
+            (r#"{}"#, r#"{"mode":{"a":{"disabled":true}}}"#,
+             r#"{"agent":{"a":{}}}"#),
+        ] {
+            let p = pins(&doc(base), &doc(local));
+            let error = rebase(&doc(base), &doc(next), &p).unwrap_err();
+            assert_eq!(error, PatchError::Conflict(vec!["op0".into()]));
+            let b = basis(doc(base), &p, Some(doc(next)));
+            assert!(matches!(b.propose(&doc(local), &[]), Err(PatchError::Conflict(_))));
+            let reset = b.preview(&doc(local), &[], &items(&["op0"], &[])).unwrap();
+            equivalent(&doc(&reset.raw_text), next);
+        }
+        let b = doc(r#"{"agent":{"a":null}}"#);
+        let d = doc(r#"{"agent":{"a":{"can_spawn":true,"spawn":false}}}"#);
+        let p = pins(&b, &d);
+        assert!(matches!(apply(&b, &p), Err(PatchError::Conflict(_))));
+        assert!(basis(b, &Patch::default(), None).propose(&d, &[]).is_err());
+        let b = doc(r#"{"agent":{"a":{"spawn":true}},"x":{"k":1}}"#);
+        let d = doc(r#"{"agent":{"a":{"spawn":false}},"x":{"k":2},"tools":{"bash":false}}"#);
+        let p = pins(&b, &d);
+        let c = doc(r#"{"agent":{"a":{"can_spawn":true}},"x":null,"permission":{"*":"allow"}}"#);
+        let error = rebase(&b, &c, &p).unwrap_err();
+        assert_eq!(error, PatchError::Conflict(vec!["op0".into(), "op1".into(), "op2".into()]));
+        let b = basis(b, &p, Some(c));
+        let left = b.preview(&d, &[], &items(&["op2"], &[])).unwrap_err();
+        assert_eq!(left, PatchError::Conflict(vec!["op0".into(), "op1".into()]));
+        let fixed = r#"{"agent":{"a":{"permission":{"bash":"allow"}}}}"#;
+        let local = doc(&fixed.replace(r#""permission""#, r#""tools":{"bash":false},"permission""#));
+        let p = pins(&doc(fixed), &local);
+        let other = doc(&fixed.replace(r#""a":"#, r#""b":{"permission":"allow"},"a":"#));
+        rebase(&doc(fixed), &other, &p).unwrap();
+    }
+
+    #[test]
+    fn numeric_runtime_domains() {
+        let raw = r#"{"mcp":{"x":{"timeout":1000.0}},"provider":{"p":{"options":{"chunkTimeout":1000.0},"models":{"m":{"limit":{"context":1000.0}}}}},"unknown":1.00e3}"#;
+        let draft = doc(&raw.replace("1000.0", "1000").replace("1.00e3", "1000"));
+        let (p, e) = basis(doc(raw), &Patch::default(), None).propose(&draft, &[]).unwrap();
+        assert_eq!(p.0.len(), 3);
+        assert!(e.raw.contains("1.00e3") && !e.raw.contains("1000.0"));
+        assert_eq!(pins(&doc(r#"{"x":0.10000000000000001}"#), &doc(r#"{"x":0.1}"#)).0.len(), 1);
+    }
+
+    #[test]
+    fn sticky_atomic_put() {
+        let zero = doc(r#"{"x":0}"#);
+        let one = doc(r#"{"x":{"a":1,"b":1}}"#);
+        let p = pins(&zero, &one);
+        let b = doc(r#"{"x":{"a":1,"b":2}}"#);
+        let anchor = rebase(&zero, &b, &p).unwrap();
+        let b = basis(b, &p, None);
+        let draft = doc(r#"{"x":{"a":1,"b":3}}"#);
+        let (next, _) = b.propose(&draft, &[]).unwrap();
+        assert_eq!(next.0.len(), 1);
+        assert_eq!(next.0[0].path, ["x"]);
+        assert_eq!(next.0[0].id, p.0[0].id);
+        let upstream = doc(r#"{"x":{"a":9}}"#);
+        equivalent(&rebase(&b.base, &upstream, &next).unwrap(), &draft.raw);
+        assert!(b.propose(&b.base, &[]).unwrap().0.0.is_empty());
+        let reset = b.preview(&anchor, &[], &ResetTarget::All).unwrap();
+        let (again, _) = b.propose(&draft, &reset.release_ids).unwrap();
+        assert_eq!(again.0[0].path, ["x", "b"]);
+    }
+
+    #[test]
+    fn preview_hides_unseen_deletions() {
+        let b = doc(r#"{"s":{"SYNTHETIC":0},"x":1}"#);
+        let local = doc(r#"{"x":2}"#);
+        let p = pins(&b, &local);
+        assert!(!serde_json::to_string(&changes(&b, &p, &[])).unwrap().contains("SYNTHETIC"));
+        let b = basis(b, &p, None);
+        let draft = doc(r#"{"s":{},"x":2}"#);
+        for target in [items(&["op1"], &[]), items(&[], &[&["s", "SYNTHETIC"]])] {
+            let error = b.preview(&draft, &[], &target).unwrap_err();
+            assert_eq!(error, PatchError::InvalidReset);
+            assert!(!format!("{error:?}").contains("SYNTHETIC"));
+        }
+        let restore = b.preview(&draft, &[], &items(&["op0"], &[])).unwrap();
+        assert!(restore.raw_text.contains("SYNTHETIC"));
+        let hidden = b.preview(&local, &[], &items(&["op1"], &[])).unwrap();
+        assert!(!serde_json::to_string(&hidden).unwrap().contains("SYNTHETIC"));
+        let visible = basis(doc(r#"{"s":{"a":1},"x":1}"#), &Patch::default(), None)
+            .preview(&draft, &[], &items(&[], &[&["x"]])).unwrap();
+        assert_eq!(visible.changes[0].path, ["s", "a"]);
     }
 
     #[test]
