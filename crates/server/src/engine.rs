@@ -1039,6 +1039,34 @@ fn openai_choice(api: ApiKind, choice: &Value, declared: &HashSet<&str>) -> bool
     allowed.contains(READ)
 }
 
+/// Check the final object, after defaulting, budget fitting and both overlays.
+/// Unknown is not disabled: it cannot justify disclosing an attachment path.
+fn anthropic_thinking(body: &Value) -> Option<bool> {
+    let Some(thinking) = body.get("thinking") else {
+        return Some(false);
+    };
+    let fields = thinking.as_object()?;
+    let kind = fields.get("type")?.as_str()?;
+    if kind == "disabled" {
+        return (fields.len() == 1).then_some(false);
+    }
+    let limit = body.get("max_tokens")?.as_u64()?;
+    if limit == 0 || body.get("temperature").is_some() || body.get("top_p").is_some() {
+        return None;
+    }
+    match kind {
+        "enabled" if fields.len() == 2 => {
+            let budget = fields.get("budget_tokens")?.as_u64()?;
+            (1024 <= budget && budget < limit).then_some(true)
+        }
+        "adaptive" if fields.len() == 1 => Some(true),
+        "adaptive" if fields.len() == 2 && fields.get("display")?.as_str()? == "summarized" => {
+            Some(true)
+        }
+        _ => None,
+    }
+}
+
 fn anthropic_choice(body: &Value, choice: &Value) -> bool {
     let Some(fields) = choice.as_object() else {
         return false;
@@ -1050,11 +1078,8 @@ fn anthropic_choice(body: &Value, choice: &Value) -> bool {
         return false;
     }
     let count = fields.len() - usize::from(fields.contains_key("disable_parallel_tool_use"));
-    let thinking = match body.get("thinking") {
-        None => false,
-        Some(t) if t == &json!({"type":"disabled"}) => false,
-        Some(t) if matches!(t["type"].as_str(), Some("enabled" | "adaptive")) => true,
-        _ => return false,
+    let Some(thinking) = anthropic_thinking(body) else {
+        return false;
     };
     match choice["type"].as_str() {
         Some("auto") => count == 1,
@@ -2531,6 +2556,63 @@ mod tests {
                     check(json!({"thinking":{"type":mode}}), true);
                     let opts = json!({"thinking":{"type":mode},"body":{"tool_choice":forced}});
                     check(opts, false);
+                    check(json!({"thinking":{"type":mode},"body":{"tool_choice":{"type":"any"}}}), false);
+                    for field in ["temperature", "top_p"] {
+                        let mut opts = json!({"thinking":{"type":mode},"body":{}});
+                        opts["body"][field] = json!(0.3);
+                        check(opts, false);
+                    }
+                }
+                let active = json!({"type":"enabled","budget_tokens":1024});
+                let adaptive = json!({"type":"adaptive"});
+                let disabled = json!({"type":"disabled"});
+                for thinking in [
+                    json!(null),
+                    json!("disabled"),
+                    json!({"type":"unknown"}),
+                    json!({"type":"enabled"}),
+                    json!({"type":"enabled","budgetTokens":1024}),
+                    json!({"type":"enabled","budget_tokens":1024,"budgetTokens":1024}),
+                    json!({"type":"enabled","budget_tokens":1024,"other":true}),
+                    json!({"type":"disabled","budget_tokens":1024}),
+                    json!({"type":"adaptive","display":false}),
+                    json!({"type":"adaptive","display":"other"}),
+                    json!({"type":"adaptive","budgetTokens":1024}),
+                    json!({"type":"adaptive","other":true}),
+                ] {
+                    check(json!({"body":{"thinking":thinking}}), false);
+                }
+                for budget in [
+                    json!(null), json!(false), json!("1024"), json!(1024.0), json!(-1),
+                    json!(0), json!(1023), json!(32000), json!(32001),
+                ] {
+                    check(json!({"body":{"thinking":{"type":"enabled","budget_tokens":budget}}}), false);
+                }
+                for thinking in [&active, &adaptive] {
+                    for limit in [json!(null), json!(true), json!("2048"), json!(2048.0), json!(-1), json!(0)] {
+                        check(json!({"body":{"thinking":thinking,"max_tokens":limit}}), false);
+                    }
+                    let mut missing = expected.clone();
+                    missing["thinking"] = thinking.clone();
+                    missing.as_object_mut().unwrap().remove("max_tokens");
+                    assert!(!super::permits_read(api, &missing, &expected));
+                    for parallel in [true, false] {
+                        let choice = json!({"type":"auto","disable_parallel_tool_use":parallel});
+                        check(json!({"body":{"thinking":thinking,"tool_choice":choice}}), true);
+                    }
+                }
+                check(json!({"body":{"thinking":disabled,"tool_choice":forced}}), true);
+                check(json!({"body":{"thinking":active,"max_tokens":1024}}), false);
+                check(json!({"body":{"thinking":active,"max_tokens":1025,
+                                     "tool_choice":{"type":"auto"}}}), true);
+                check(json!({"thinking":{"type":"enabled","budgetTokens":2048},
+                             "body":{"thinking":adaptive}}), false);
+                check(json!({"extraBody":{"thinking":active},"body":{"thinking":adaptive}}), false);
+                check(json!({"effort":"high","disableParallelToolUse":true}), true);
+                check(json!({"extraBody":{"thinking":{"type":"enabled","budget_tokens":false}},
+                             "body":{"thinking":{"type":"enabled","budget_tokens":2048}}}), true);
+                for budget in [10, 40000] {
+                    check(json!({"thinking":{"type":"enabled","budgetTokens":budget}}), true);
                 }
                 let mut cached = read.clone();
                 cached["cache_control"] = json!({"type":"ephemeral"});
