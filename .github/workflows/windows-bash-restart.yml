@@ -46,15 +46,18 @@ jobs:
           $offline = '{"update":{"check":"off","auto_download":false},"proxy":"direct"}'
 
           function Find-GitRoot {
-            $exe = (Get-Command git.exe -CommandType Application -ErrorAction Stop).Source
-            $dir = [IO.FileInfo]::new($exe).Directory
-            for ($i = 0; $i -lt 3 -and $dir; $i++) {
-              if ([IO.File]::Exists("$dir\cmd\git.exe") -and [IO.File]::Exists("$dir\bin\bash.exe")) {
-                return $dir.FullName
+            $commands = @(Get-Command git.exe -CommandType Application -All -ErrorAction Stop)
+            Write-Host "Git candidates: $($commands.Count)"
+            foreach ($exe in $commands) {
+              $dir = [IO.FileInfo]::new($exe.Path).Directory
+              for ($i = 0; $i -lt 3 -and $dir; $i++) {
+                if ([IO.File]::Exists("$dir\cmd\git.exe") -and [IO.File]::Exists("$dir\bin\bash.exe")) {
+                  return $dir.FullName
+                }
+                $dir = $dir.Parent
               }
-              $dir = $dir.Parent
             }
-            throw 'Git for Windows unavailable'
+            throw 'No Git installation with both cmd/git.exe and bin/bash.exe'
           }
 
           function New-ChildEnvironment($root) {
@@ -192,7 +195,7 @@ jobs:
             Remove-Item -LiteralPath $root -Recurse -Force
           }
 
-          try { $gitRoot = Find-GitRoot } catch { throw 'Git discovery failed' }
+          $gitRoot = Find-GitRoot
           $cases = 'runner', 'cmd-only', 'old-env', 'default-root', 'shadow-first', 'real-first', 'negative-cache'
           $failed = @()
           $verified = $false
