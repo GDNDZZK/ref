@@ -200,7 +200,10 @@ function serverObj(name: string): JsonObject {
 }
 
 function kindOf(name: string): McpKind {
-  const obj = serverObj(name)
+  return kindFor(serverObj(name))
+}
+
+function kindFor(obj: JsonObject): McpKind {
   const rawType = getStringAt(obj, ['type']) ?? ''
   if (rawType === 'remote' || rawType === 'http' || rawType === 'sse' || rawType === 'streamable-http') {
     return 'remote'
@@ -268,6 +271,19 @@ function patchServerString(name: string, subPath: readonly string[], value: stri
 function canSwitchKind(name: string, canRename: () => boolean): boolean {
   if (!canRename() || renames.read(name) !== name || hasPaste(name)) return false
   return !commandDrafts.has(name) && !executableError(name)
+}
+
+function updateUrl(name: string, canRename: () => boolean, event: Event): void {
+  const input = event.target as HTMLInputElement
+  const server = serverObj(name)
+  if (Object.hasOwn(currentMcpMap(), name) && kindFor(server) === 'remote') {
+    const candidate = setAt(server, ['url'], normalizeTrimmedString(input.value))
+    if (kindFor(candidate) === 'remote' || canSwitchKind(name, canRename)) {
+      emitDoc(setAt(currentDoc(), ['mcp', name], candidate))
+      return
+    }
+  }
+  input.value = getStringAt(server, ['url']) ?? ''
 }
 
 function switchKind(name: string, nextKind: McpKind, canRename: () => boolean): void {
@@ -607,7 +623,7 @@ function writeHeaders(name: string, map: Record<string, string>): void {
               class="text-input mono"
               spellcheck="false"
               placeholder="https://mcp.example.com/mcp"
-              @input="patchServerString(name, ['url'], ($event.target as HTMLInputElement).value)"
+              @input="updateUrl(name, canRename, $event)"
             />
           </FormRow>
 
