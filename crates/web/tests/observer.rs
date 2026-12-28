@@ -18,32 +18,25 @@ impl Drop for ChildGuard {
 }
 
 fn spawn_backend(env: &Env, port: u16, extra_args: &[&str]) -> ChildGuard {
-    std::fs::create_dir_all(env.tmp_dir()).unwrap();
-    let config_home = env.dir.join("config");
-    std::fs::create_dir_all(&config_home).unwrap();
     let web = std::path::PathBuf::from(env!("CARGO_BIN_EXE_ref-web"));
     let server = web.with_file_name(format!("ref-server{}", std::env::consts::EXE_SUFFIX));
     let port_str = port.to_string();
-    let child = std::process::Command::new(server)
+    let mut command = std::process::Command::new(server);
+    env.scope_startup(&mut command, true);
+    let child = command
         .args(["--port", &port_str, "--idle-timeout", "-1"])
         .args(extra_args)
-        .env_remove("REF_OBSERVER_TOKEN")
-        .env("TMPDIR", env.tmp_dir())
-        .env("XDG_CONFIG_HOME", &config_home)
-        .env("REF_STATE_DIR", env.state_dir())
-        .env("REF_DATA_DIR", env.dir.join("data"))
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
-        .spawn()
-        .unwrap();
-    ChildGuard(child)
+        .spawn();
+    ChildGuard(startup_ok(child, "O01"))
 }
 
 #[cfg(unix)]
 fn mode_of(path: &std::path::Path) -> u32 {
     use std::os::unix::fs::PermissionsExt as _;
-    std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    startup_ok(std::fs::metadata(path), "O02").permissions().mode() & 0o777
 }
 
 fn assert_dual_urls(out: &str, full_key: &str, observer_key: &str) {
@@ -55,7 +48,7 @@ fn assert_dual_urls(out: &str, full_key: &str, observer_key: &str) {
     let has_ro = out
         .lines()
         .any(|l| l.starts_with("ref-web: read-only:") && l.contains(&obs_frag));
-    assert!(has_full && has_ro, "expected both URLs in:\n{out}");
+    assert!(has_full && has_ro, "O03");
 }
 
 fn live_backend_instance(env: &Env) -> Option<ref_proto::InstanceInfo> {
@@ -75,6 +68,74 @@ fn live_backend_instance(env: &Env) -> Option<ref_proto::InstanceInfo> {
         }
     }
     None
+}
+
+async fn prove_direct(env: &mut Env, info: &ref_proto::InstanceInfo, until: tokio::time::Instant) {
+    let endpoint = ref_client::Endpoint {
+        url: format!("ws://{LOOPBACK}:{}/", info.port),
+        token: Some(info.token.clone()),
+    };
+    let mut ws = startup_ok(ref_client::connect(&endpoint, STEP_TIMEOUT).await, "O04");
+    let mut peer = StatusPeer::Direct(&mut ws);
+    let hello = ref_proto::Request::Hello {
+        client: "ref-server-cli".into(), // not a frontend, no idle/keepalive effect
+        version: ref_proto::PROTOCOL_VERSION,
+        cwd: env.startup_cwd(),
+        token: Some(info.token.clone()),
+        notify: Vec::new(),
+        client_pid: None,
+        relaunch_args: None,
+        client_cwd: None,
+    };
+    match_hello(&peer.request(1, hello).await, info);
+    env.prove_startup(peer, 2, until).await;
+    startup_ok(ws.close(None).await, "O05");
+}
+
+async fn start_proved(env: &mut Env, extra_args: &[&str]) -> (ChildGuard, u16) {
+    let port = free_port();
+    let until = tokio::time::Instant::now() + STEP_TIMEOUT;
+    let mut backend = spawn_backend(env, port, extra_args);
+    startup_step(until, async {
+        wait_until("O06", || {
+            live_backend_instance(env).and_then(|i| i.observer_token).is_some()
+        })
+        .await;
+        let info = env.direct_instance(&mut backend.0, port, -1);
+        if !extra_args.is_empty() {
+            assert!(
+                info.token == FULL_TOKEN && info.observer_token.as_deref() == Some(OBSERVER_TOKEN),
+                "O07"
+            );
+        }
+        prove_direct(env, &info, until).await;
+    })
+    .await;
+    (backend, port)
+}
+
+async fn retire(env: Env, mut web: Web, mut backend: ChildGuard, port: u16) {
+    env.check_web(&mut web, None);
+    #[cfg(unix)]
+    {
+        assert!(ref_sys::terminate(web.pid()), "O08");
+        assert!(web.wait_exit().await.success(), "O09");
+    }
+    #[cfg(windows)]
+    {
+        web.kill_hard();
+        assert!(web.wait_exit().await.code() == Some(1), "O10");
+    }
+    drop(web);
+    // Idle -1: the same direct server must still be alive after Web has gone.
+    env.direct_instance(&mut backend.0, port, -1);
+    #[cfg(unix)]
+    assert!(ref_sys::terminate(backend.0.id()), "O11");
+    #[cfg(windows)]
+    startup_ok(backend.0.kill(), "O12");
+    wait_direct(&mut backend.0).await;
+    drop(backend);
+    env.finish_startup();
 }
 
 fn hello(id: u64, cwd: &str) -> String {
@@ -325,101 +386,67 @@ async fn observer_never_spawns_local_backend_when_none_is_running() {
 
 #[tokio::test]
 async fn observer_connects_to_running_local_backend_and_server_enforces_read_only() {
-    require_ref_server();
-    let env = Env::new("obs-local-backend");
-    let port = free_port();
-    let _backend = spawn_backend(
-        &env,
-        port,
-        &["--token", FULL_TOKEN, "--observer-token", OBSERVER_TOKEN],
-    );
-    wait_until("backend instance file with observer_token", || {
-        live_backend_instance(&env)
-            .and_then(|i| i.observer_token)
-            .is_some()
-    })
-    .await;
+    use serde_json::json;
 
-    let web = env
+    require_ref_server();
+    let mut env = Env::for_startup("obs-local-backend", StartupRoute::DirectWithAuto).await;
+    let (mut backend, port) = start_proved(
+        &mut env,
+        &["--token", FULL_TOKEN, "--observer-token", OBSERVER_TOKEN],
+    )
+    .await;
+    let mut web = env
         .start(&["--key", OWNER_KEY, "--observer-key", OBSERVER_KEY])
         .await;
+    env.check_web(&mut web, None);
 
     // Owner creates a live session first.
-    let mut owner = Channel::sign_in_only(web.ws().await, OWNER_KEY)
-        .await
-        .unwrap();
-    owner.connect_upstream("auto", None, None).await.unwrap();
-    let cwd = env.dir.to_string_lossy().into_owned();
+    let mut owner = startup_ok(Channel::sign_in_only(web.ws().await, OWNER_KEY).await, "O13");
+    startup_ok(owner.connect_upstream("auto", None, None).await, "O14");
+    let cwd = env.startup_cwd();
     let owner_hello = send_hello(&mut owner, 1, &cwd).await;
-    assert_eq!(owner_hello["ok"], true, "{owner_hello}");
-    assert!(owner_hello["result"].get("readonly").is_none());
+    assert!(owner_hello["ok"] == true, "O15");
+    let info = env.direct_instance(&mut backend.0, port, -1);
+    match_hello(&owner_hello["result"], &info);
+    env.check_web(&mut web, None);
 
-    let create = serde_json::json!({
-        "id": 2,
-        "op": "create_session",
-        "cwd": cwd,
-        "name": "obs-view",
-    })
-    .to_string();
-    owner.send_text(&create).await;
-    let sid = loop {
-        let msg: serde_json::Value = serde_json::from_str(&owner.next_text().await).unwrap();
-        if msg["id"] == 2 {
-            assert_eq!(msg["ok"], true, "{msg}");
-            break msg["result"]["session"]["id"].as_str().unwrap().to_string();
-        }
-    };
+    let create = json!({"id": 2, "op": "create_session", "cwd": cwd, "name": "obs-view"});
+    let created = rpc(&mut owner, create).await;
+    assert!(created["ok"] == true, "O16");
+    let sid = created["result"]["session"]["id"].as_str().expect("O17");
 
     // Observer connects via Auto -> discovers running backend's observer_token.
-    let mut obs = Channel::sign_in_only(web.ws().await, OBSERVER_KEY)
-        .await
-        .unwrap();
-    obs.connect_upstream("auto", None, None).await.unwrap();
+    let mut obs = startup_ok(Channel::sign_in_only(web.ws().await, OBSERVER_KEY).await, "O18");
+    startup_ok(obs.connect_upstream("auto", None, None).await, "O19");
     let obs_hello = send_hello(&mut obs, 1, &cwd).await;
-    assert_eq!(obs_hello["ok"], true, "{obs_hello}");
-    assert_eq!(obs_hello["result"]["readonly"], true);
-    assert_eq!(obs_hello["result"]["cwd"], "");
+    assert!(obs_hello["ok"] == true, "O20");
+    assert!(obs_hello["result"]["readonly"] == true, "O21");
+    assert!(obs_hello["result"]["cwd"] == "", "O22");
 
     // Observer can list sessions and attach (with attached forced to 0).
-    obs.send_text(r#"{"id":2,"op":"list_sessions"}"#).await;
-    loop {
-        let msg: serde_json::Value = serde_json::from_str(&obs.next_text().await).unwrap();
-        if msg["id"] == 2 {
-            assert_eq!(msg["ok"], true, "{msg}");
-            assert_eq!(msg["result"]["sessions"].as_array().unwrap().len(), 1);
-            break;
-        }
-    }
+    let list = rpc(&mut obs, json!({"id": 2, "op": "list_sessions"})).await;
+    assert!(list["ok"] == true, "O23");
+    let sessions = list["result"]["sessions"].as_array().expect("O24");
+    assert!(sessions.len() == 1 && sessions[0]["id"] == sid, "O25");
+    let attach = json!({"id": 3, "op": "attach", "session_id": sid, "foreground": true});
+    let attached = rpc(&mut obs, attach).await;
+    assert!(attached["ok"] == true, "O26");
+    assert!(attached["result"]["snapshot"]["info"]["attached"] == 0, "O27");
 
-    let attach = format!(r#"{{"id":3,"op":"attach","session_id":"{sid}","foreground":true}}"#);
-    obs.send_text(&attach).await;
-    loop {
-        let msg: serde_json::Value = serde_json::from_str(&obs.next_text().await).unwrap();
-        if msg["id"] == 3 {
-            assert_eq!(msg["ok"], true, "{msg}");
-            assert_eq!(msg["result"]["snapshot"]["info"]["attached"], 0);
-            break;
-        }
-    }
-
-    // Mutating requests are rejected with ERR_READ_ONLY.
-    obs.send_text(r#"{"id":4,"op":"create_session","cwd":"/tmp"}"#)
-        .await;
-    loop {
-        let msg: serde_json::Value = serde_json::from_str(&obs.next_text().await).unwrap();
-        if msg["id"] == 4 {
-            assert_eq!(msg["ok"], false, "{msg}");
-            assert_eq!(msg["code"], ref_proto::ERR_READ_ONLY);
-            break;
-        }
-    }
-
-    let denied = rpc(&mut obs, serde_json::json!({
+    // Mutating requests and image reads are rejected with ERR_READ_ONLY.
+    let create = json!({"id": 4, "op": "create_session", "cwd": cwd});
+    let refused = rpc(&mut obs, create).await;
+    assert!(refused["ok"] == false && refused["code"] == ref_proto::ERR_READ_ONLY, "O28");
+    let image = json!({
         "id": 5, "op": "get_image", "session_id": sid,
         "image_id": format!("message:m0:{}", "a".repeat(64)),
-    })).await;
-    assert_eq!(denied["code"], ref_proto::ERR_READ_ONLY);
-    assert!(denied["result"].is_null());
+    });
+    let denied = rpc(&mut obs, image).await;
+    assert!(denied["ok"] == false && denied["code"] == ref_proto::ERR_READ_ONLY, "O29");
+    assert!(denied["result"].is_null(), "O30");
+    drop(obs);
+    drop(owner);
+    retire(env, web, backend, port).await;
 }
 
 async fn rpc(tab: &mut Channel, request: serde_json::Value) -> serde_json::Value {
@@ -513,71 +540,44 @@ async fn observer_images_are_live_only_and_never_reuse_owner_links() {
 #[tokio::test]
 async fn default_startup_auto_creates_observer_key_prints_both_urls_and_authenticates() {
     require_ref_server();
-    let env = Env::new("obs-auto-default");
-    let port = free_port();
-    let _backend = spawn_backend(&env, port, &[]);
-    wait_until("backend instance file with observer_token", || {
-        live_backend_instance(&env)
-            .and_then(|i| i.observer_token)
-            .is_some()
-    })
-    .await;
-
-    let web = env.start(&[]).await;
+    let mut env = Env::for_startup("obs-auto-default", StartupRoute::Direct).await;
+    let (mut backend, port) = start_proved(&mut env, &[]).await;
+    let mut web = env.start(&[]).await;
+    env.check_web(&mut web, None);
     let login_path = env.state_dir().join("web/login-token");
     let obs_path = env.state_dir().join("web/observer-token");
-    let login_token = std::fs::read_to_string(&login_path).unwrap();
-    let obs_key = std::fs::read_to_string(&obs_path).unwrap();
-    assert!(!login_token.is_empty());
-    assert!(!obs_key.is_empty());
-    assert_ne!(obs_key, login_token);
+    let login_token = startup_ok(std::fs::read_to_string(&login_path), "O31");
+    let obs_key = startup_ok(std::fs::read_to_string(&obs_path), "O32");
+    assert!(!login_token.is_empty() && !obs_key.is_empty() && obs_key != login_token, "O33");
     #[cfg(unix)]
     {
-        assert_eq!(mode_of(&login_path), 0o600);
-        assert_eq!(mode_of(&obs_path), 0o600);
+        assert!(mode_of(&login_path) == 0o600, "O34");
+        assert!(mode_of(&obs_path) == 0o600, "O35");
     }
     assert_dual_urls(&web.stdout(), &login_token, &obs_key);
 
-    let mut obs = Channel::sign_in_only(web.ws().await, &obs_key)
-        .await
-        .unwrap();
-    assert_eq!(obs.info["readonly"], true);
-    assert_eq!(obs.info["cwd"], "");
-    obs.connect_upstream("auto", None, None).await.unwrap();
-    let cwd = env.dir.to_string_lossy().into_owned();
+    let mut obs = startup_ok(Channel::sign_in_only(web.ws().await, &obs_key).await, "O36");
+    assert!(obs.info["readonly"] == true && obs.info["cwd"] == "", "O37");
+    startup_ok(obs.connect_upstream("auto", None, None).await, "O38");
+    let cwd = env.startup_cwd();
     let obs_hello = send_hello(&mut obs, 1, &cwd).await;
-    assert_eq!(obs_hello["ok"], true, "{obs_hello}");
-    assert_eq!(obs_hello["result"]["readonly"], true);
-    assert_eq!(obs_hello["result"]["cwd"], "");
+    assert!(obs_hello["ok"] == true, "O39");
+    assert!(obs_hello["result"]["readonly"] == true && obs_hello["result"]["cwd"] == "", "O40");
 
-    obs.send_text(r#"{"id":2,"op":"list_sessions"}"#).await;
-    loop {
-        let msg: serde_json::Value = serde_json::from_str(&obs.next_text().await).unwrap();
-        if msg["id"] == 2 {
-            assert_eq!(msg["ok"], true, "{msg}");
-            break;
-        }
-    }
-
-    let create = serde_json::json!({ "id": 3, "op": "create_session", "cwd": cwd }).to_string();
-    obs.send_text(&create).await;
-    loop {
-        let msg: serde_json::Value = serde_json::from_str(&obs.next_text().await).unwrap();
-        if msg["id"] == 3 {
-            assert_eq!(msg["ok"], false, "{msg}");
-            assert_eq!(msg["code"], ref_proto::ERR_READ_ONLY);
-            break;
-        }
-    }
+    let list = rpc(&mut obs, serde_json::json!({"id": 2, "op": "list_sessions"})).await;
+    assert!(list["ok"] == true, "O41");
+    let create = serde_json::json!({"id": 3, "op": "create_session", "cwd": cwd});
+    let refused = rpc(&mut obs, create).await;
+    assert!(refused["ok"] == false && refused["code"] == ref_proto::ERR_READ_ONLY, "O42");
 
     let second = env.run(&["--no-open"]);
-    assert!(second.status.success(), "{second:?}");
+    assert!(second.status.success(), "O43");
     let second_out = String::from_utf8_lossy(&second.stdout);
-    assert!(
-        second_out.contains("already running on port"),
-        "{second_out}"
-    );
+    assert!(second_out.contains("already running on port"), "O44");
     assert_dual_urls(&second_out, &login_token, &obs_key);
+    env.direct_instance(&mut backend.0, port, -1);
+    drop(obs);
+    retire(env, web, backend, port).await;
 }
 
 #[tokio::test]

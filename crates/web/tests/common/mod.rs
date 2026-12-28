@@ -5,19 +5,21 @@
 // Each test file uses a different part of this module.
 #![allow(dead_code)]
 
+use std::fs::{self, File};
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::{Child, Command, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
 use futures_util::{SinkExt as _, StreamExt as _};
 use rustls::pki_types::ServerName;
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::time::Instant;
 use tokio_rustls::TlsConnector;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
@@ -112,18 +114,25 @@ pub fn free_port() -> u16 {
 /// Private state and data directories for ref-web (and a real ref-server).
 pub struct Env {
     pub dir: PathBuf,
+    startup: Option<StartupProbe>,
 }
 
 impl Drop for Env {
     fn drop(&mut self) {
-        // Processes started from this Env are dropped first (declared later in each test).
-        let _ = std::fs::remove_dir_all(&self.dir);
+        // An unfinished startup case may still have a detached backend. Leave its
+        // private root for the supervisor rather than erase evidence or race it.
+        if self.startup.is_none() {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
     }
 }
 
 impl Env {
     pub fn new(tag: &str) -> Env {
-        Env { dir: temp_dir(tag) }
+        Env {
+            dir: temp_dir(tag),
+            startup: None,
+        }
     }
 
     pub fn state_dir(&self) -> PathBuf {
@@ -136,13 +145,17 @@ impl Env {
     }
 
     fn command(&self, args: &[&str]) -> Command {
-        std::fs::create_dir_all(self.tmp_dir()).unwrap();
         let mut command = Command::new(env!("CARGO_BIN_EXE_ref-web"));
-        command
-            .args(args)
-            .env("TMPDIR", self.tmp_dir())
-            .env("REF_STATE_DIR", self.state_dir())
-            .env("REF_DATA_DIR", self.dir.join("data"));
+        command.args(args);
+        if self.startup.is_some() {
+            self.scope_startup(&mut command, false);
+        } else {
+            fs::create_dir_all(self.tmp_dir()).unwrap();
+            command
+                .env("TMPDIR", self.tmp_dir())
+                .env("REF_STATE_DIR", self.state_dir())
+                .env("REF_DATA_DIR", self.dir.join("data"));
+        }
         command
     }
 
@@ -267,6 +280,515 @@ impl Env {
         };
         Ok(web)
     }
+}
+
+// Only the five tests that expect a normal (not --mock) server opt in.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StartupRoute {
+    Direct,
+    DirectWithAuto,
+    Auto,
+}
+
+struct StartupProbe {
+    route: StartupRoute,
+    root: File,
+    listener: std::net::TcpListener,
+    server: OnceLock<(Vec<u8>, u64)>, // exact record and, for Auto, Linux start ticks
+    web: OnceLock<Vec<u8>>,
+    proved: bool,
+}
+
+// Never format errors from private files, commands or the wire.
+pub(crate) fn startup_ok<T, E>(result: Result<T, E>, stage: &'static str) -> T {
+    result.unwrap_or_else(|_| panic!("{stage}"))
+}
+
+pub(crate) async fn startup_step<T>(until: Instant, step: impl Future<Output = T>) -> T {
+    let value = startup_ok(tokio::time::timeout_at(until, step).await, "S01");
+    assert!(Instant::now() < until, "S02");
+    value
+}
+
+impl Env {
+    pub(crate) async fn for_startup(tag: &str, route: StartupRoute) -> Self {
+        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!("ref-web-{tag}-{}-{n}", std::process::id()));
+        assert!(dir.is_absolute(), "S03");
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt as _;
+            builder.mode(0o700);
+        }
+        startup_ok(builder.create(&dir), "S04"); // exclusive; never adopt an old root
+        let root = open_private(&dir, true);
+        for name in ["work", "config", "tmp"] {
+            startup_ok(builder.create(dir.join(name)), "S05");
+        }
+        let listener = startup_ok(TcpListener::bind((LOOPBACK, 0)).await, "S06");
+        Self {
+            dir,
+            startup: Some(StartupProbe {
+                route,
+                root,
+                listener: startup_ok(listener.into_std(), "S07"),
+                server: OnceLock::new(),
+                web: OnceLock::new(),
+                proved: false,
+            }),
+        }
+    }
+
+    fn probe(&self) -> &StartupProbe {
+        let probe = self.startup.as_ref().expect("S08");
+        let current = open_private(&self.dir, true);
+        assert!(file_id(&probe.root) == file_id(&current), "S09");
+        probe
+    }
+
+    pub(crate) fn startup_cwd(&self) -> String {
+        self.dir
+            .join("work")
+            .into_os_string()
+            .into_string()
+            .unwrap_or_else(|_| panic!("S10"))
+    }
+
+    pub(crate) fn scope_startup(&self, cmd: &mut Command, direct: bool) {
+        let probe = self.probe();
+        assert!(!direct || probe.route != StartupRoute::Auto, "S11");
+        for name in ["work", "config", "tmp"] {
+            open_private(&self.dir.join(name), true);
+        }
+        cmd.current_dir(self.dir.join("work"))
+            .env("XDG_CONFIG_HOME", self.dir.join("config"))
+            .env("TMPDIR", self.tmp_dir())
+            .env("TEMP", self.tmp_dir())
+            .env("TMP", self.tmp_dir())
+            .env("REF_STATE_DIR", self.state_dir())
+            .env("REF_DATA_DIR", self.dir.join("data"))
+            .env_remove("REF_OBSERVER_TOKEN")
+            .env_remove("REF_CONFIG")
+            .env_remove("OPENCODE_CONFIG")
+            .env_remove("OPENCODE_CONFIG_DIR")
+            .env_remove("REF_UPDATE_API_BASE");
+        // Auto children inherit this command. Cover even an erroneous second
+        // spawn on the DirectWithAuto path, but never count it as a success.
+        if direct || probe.route != StartupRoute::Direct {
+            let addr = probe.addr();
+            cmd.env("REF_UPDATE_API_BASE", format!("http://{addr}"));
+        }
+    }
+}
+
+impl StartupProbe {
+    fn addr(&self) -> std::net::SocketAddr {
+        let addr = startup_ok(self.listener.local_addr(), "H01");
+        assert!(addr.ip() == std::net::Ipv4Addr::LOCALHOST && addr.port() != 0, "H02");
+        addr
+    }
+
+    fn no_pending(&self) {
+        assert!(
+            matches!(self.listener.accept(), Err(e) if e.kind() == io::ErrorKind::WouldBlock),
+            "H03"
+        );
+    }
+
+    async fn hold_index(&self) -> TcpStream {
+        // Keep the original nonblocking listener through process retirement.
+        let copy = startup_ok(self.listener.try_clone(), "H04");
+        let listener = startup_ok(TcpListener::from_std(copy), "H05");
+        let (mut stream, peer) = startup_ok(listener.accept().await, "H06");
+        let addr = self.addr();
+        assert!(peer.ip() == addr.ip() && peer.port() != 0, "H07");
+        assert!(startup_ok(stream.local_addr(), "H08") == addr, "H09");
+
+        let mut head = [0; 8192];
+        let mut len = 0;
+        loop {
+            assert!(len < head.len(), "H26");
+            let read = startup_ok(stream.read(&mut head[len..]).await, "H10");
+            assert!(read != 0, "H11");
+            len += read;
+            if head[..len].windows(4).any(|w| w == b"\r\n\r\n") {
+                break;
+            }
+        }
+        let text = startup_ok(std::str::from_utf8(&head[..len]), "H12");
+        let mut lines = text.strip_suffix("\r\n\r\n").expect("H13").split("\r\n");
+        assert!(lines.next() == Some("GET /index.json HTTP/1.1"), "H14");
+        let mut names = std::collections::HashSet::new();
+        for line in lines {
+            let (name, value) = line.split_once(':').expect("H15");
+            assert!(value.bytes().all(|b| (32..=126).contains(&b)), "H16");
+            let name = name.to_ascii_lowercase();
+            let value = value.trim();
+            match name.as_str() {
+                "host" => assert!(value == addr.to_string(), "H17"),
+                "content-length" => assert!(value == "0", "H18"),
+                "accept" | "accept-encoding" | "user-agent" => {}
+                _ => panic!("H19"), // includes folded, conditional, proxy and credential fields
+            }
+            assert!(names.insert(name), "H20");
+        }
+        assert!(names.contains("host"), "H21");
+        stream
+    }
+}
+
+pub(crate) enum StatusPeer<'a> {
+    Direct(&'a mut ref_client::Ws),
+    Tab(&'a mut Channel),
+}
+
+impl StatusPeer<'_> {
+    pub(crate) async fn request(&mut self, id: u64, req: ref_proto::Request) -> serde_json::Value {
+        use ref_proto::{ClientFrame, ServerFrame};
+
+        let frame = ClientFrame { id: Some(id), req };
+        let text = startup_ok(serde_json::to_string(&frame), "W01");
+        let sent = match self {
+            Self::Direct(ws) => ws.send(Message::text(text)).await,
+            Self::Tab(tab) => {
+                let wire = tab.seal(Kind::Text, text.as_bytes());
+                tab.ws.send(Message::Binary(wire.into())).await
+            }
+        };
+        startup_ok(sent, "W02");
+        loop {
+            let text = match self {
+                Self::Direct(ws) => match ws.next().await {
+                    Some(Ok(Message::Text(t))) => t.to_string(),
+                    Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
+                    _ => panic!("W03"),
+                },
+                Self::Tab(tab) => match tab.next_event().await {
+                    Event::Text(t) => t,
+                    _ => panic!("W04"),
+                },
+            };
+            assert!(text.len() <= 1024 * 1024, "W05");
+            match startup_ok(serde_json::from_str::<ServerFrame>(&text), "W06") {
+                ServerFrame::Response {
+                    id: got,
+                    ok: true,
+                    error: None,
+                    code: None,
+                    result,
+                } if got == id => return result,
+                ServerFrame::Sessions { .. } | ServerFrame::UpdateStatus { .. } => {}
+                _ => panic!("W07"),
+            }
+        }
+    }
+}
+
+fn checked_status(result: &serde_json::Value) -> ref_proto::UpdateStatusInfo {
+    let status = result.get("status").expect("W08");
+    for field in ["checked_at", "latest_tag", "latest_version", "latest_url"] {
+        assert!(status.get(field).is_some(), "W09");
+    }
+    let info: ref_proto::UpdateStatusInfo = startup_ok(serde_json::from_value(status.clone()), "W10");
+    assert!(
+        info.latest_tag.is_none()
+            && info.latest_version.is_none()
+            && info.latest_url.is_none()
+            && !info.has_update
+            && info.downloaded_bytes == 0,
+        "W11"
+    );
+    info
+}
+
+impl Env {
+    pub(crate) async fn prove_startup(
+        &mut self,
+        mut peer: StatusPeer<'_>,
+        first_id: u64,
+        until: Instant,
+    ) {
+        use ref_proto::Request::GetUpdateStatus;
+
+        let probe = self.probe();
+        assert!(!probe.proved && probe.server.get().is_some(), "W12");
+        startup_step(until, async {
+            let mut stream = probe.hold_index().await;
+            let mut id = first_id;
+            let before = peer.request(id, GetUpdateStatus).await;
+            assert!(checked_status(&before).checked_at.is_none(), "W13");
+            probe.no_pending();
+            let reply = b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            startup_ok(stream.write_all(reply).await, "H22");
+            startup_ok(stream.shutdown().await, "H23");
+            // Even a body or pipelined request in a later TCP segment is an error.
+            assert!(startup_ok(stream.read(&mut [0]).await, "H24") == 0, "H25");
+            drop(stream);
+
+            loop {
+                id = id.checked_add(1).expect("W14");
+                let after = peer.request(id, GetUpdateStatus).await;
+                if let Some(checked) = checked_status(&after).checked_at {
+                    assert!(checked > 0, "W15");
+                    break;
+                }
+                tokio::time::sleep(POLL_FAST).await;
+            }
+            probe.no_pending();
+        })
+        .await;
+        self.startup.as_mut().expect("W16").proved = true;
+    }
+}
+
+fn open_private(path: &Path, directory: bool) -> File {
+    let meta = startup_ok(path.symlink_metadata(), "F01");
+    assert!(if directory { meta.is_dir() } else { meta.is_file() }, "F02");
+    let mut options = File::options();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        // Open directories and inspect reparse points rather than following them.
+        options.custom_flags(0x02000000 | 0x00200000);
+    }
+    let file = startup_ok(options.open(path), "F03");
+    let _ = file_id(&file);
+    file
+}
+
+#[cfg(unix)]
+fn file_id(file: &File) -> (u64, u64) {
+    use std::os::unix::fs::MetadataExt as _;
+    let meta = startup_ok(file.metadata(), "F04");
+    assert!(meta.is_dir() || (meta.is_file() && meta.nlink() == 1), "F05");
+    (meta.dev(), meta.ino())
+}
+
+#[cfg(windows)]
+fn file_id(file: &File) -> (u64, u64) {
+    use std::os::windows::io::{AsRawHandle as _, RawHandle};
+
+    // Stable std MetadataExt doesn't expose the file index or link count.
+    #[repr(C)]
+    #[derive(Default)]
+    struct FileInfo {
+        attributes: u32,
+        times: [u32; 6],
+        volume: u32,
+        size: [u32; 2],
+        links: u32,
+        index_high: u32,
+        index_low: u32,
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetFileInformationByHandle(handle: RawHandle, info: *mut FileInfo) -> i32;
+    }
+    let mut info = FileInfo::default();
+    // SAFETY: the borrowed handle is live and info has the Win32
+    // BY_HANDLE_FILE_INFORMATION layout (13 DWORDs, including three FILETIMEs).
+    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
+    let index = (u64::from(info.index_high) << 32) | u64::from(info.index_low);
+    assert!(ok != 0 && info.attributes & 0x400 == 0 && info.links == 1, "F06");
+    assert!(info.volume != 0 && index != 0, "F21");
+    (info.volume.into(), index)
+}
+
+#[cfg(target_os = "linux")]
+fn auto_birth(web: u32, info: &ref_proto::InstanceInfo) -> u64 {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let proc = PathBuf::from(format!("/proc/{}", info.pid));
+    let stat = startup_ok(fs::read_to_string(proc.join("stat")), "P01");
+    // comm can contain spaces and parentheses. Field 3 is state, 4 ppid, 22 starttime.
+    let mut fields = stat.rsplit_once(')').expect("P02").1.split_whitespace();
+    assert!(!matches!(fields.next(), None | Some("Z" | "X" | "x")), "P03");
+    assert!(fields.next() == Some(web.to_string().as_str()), "P04");
+    let birth = startup_ok(fields.nth(17).expect("P05").parse(), "P06");
+    let sibling = Path::new(env!("CARGO_BIN_EXE_ref-web")).with_file_name("ref-server");
+    let exe = startup_ok(fs::metadata(proc.join("exe")), "P07");
+    let expected = startup_ok(fs::metadata(sibling), "P08");
+    assert!((exe.dev(), exe.ino()) == (expected.dev(), expected.ino()), "P09");
+    let argv = startup_ok(fs::read(proc.join("cmdline")), "P10");
+    let args = format!("\0--port\0{}\0--idle-timeout\0{}\0", info.port, info.idle_timeout);
+    assert!(argv.ends_with(args.as_bytes()), "P11");
+    birth
+}
+
+#[cfg(target_os = "linux")]
+fn check_children(web: u32, expected: Option<u32>) {
+    // A worker thread, not necessarily the leader, may have spawned the backend.
+    let mut children = Vec::new();
+    for task in startup_ok(fs::read_dir(format!("/proc/{web}/task")), "P12") {
+        let task = startup_ok(task, "P13").path();
+        let ids = match fs::read_to_string(task.join("children")) {
+            // Web's wait thread can disappear between listing tasks and opening children.
+            Err(e) if e.kind() == io::ErrorKind::NotFound && matches!(task.try_exists(), Ok(false)) => {
+                continue;
+            }
+            other => startup_ok(other, "P14"),
+        };
+        for id in ids.split_whitespace() {
+            children.push(startup_ok(id.parse::<u32>(), "P15"));
+        }
+    }
+    assert!(children.as_slice() == expected.as_slice(), "P16");
+}
+
+impl Env {
+    // No flatten/filter_map here: an unreadable, malformed, stale or second record
+    // must not look like a single live server (or an empty directory at shutdown).
+    fn startup_record(&self, web: bool) -> Option<Vec<u8>> {
+        let probe = self.probe();
+        let mut dir = self.state_dir();
+        open_private(&dir, true);
+        if web {
+            dir.push("web");
+            open_private(&dir, true);
+        }
+        dir.push("instances");
+        open_private(&dir, true);
+        let mut record = None;
+        let mut saw_lock = false;
+        for entry in startup_ok(fs::read_dir(dir), "F07") {
+            let entry = startup_ok(entry, "F08");
+            let mut file = open_private(&entry.path(), false);
+            if !web && entry.file_name() == ".spawn.lock" {
+                startup_ok(file.try_lock(), "F09");
+                saw_lock = true;
+                continue;
+            }
+            assert!(record.is_none(), "F10");
+            let mut bytes = Vec::new();
+            startup_ok(std::io::Read::read_to_end(&mut file, &mut bytes), "F11");
+            let value: serde_json::Value = startup_ok(serde_json::from_slice(&bytes), "F12");
+            let pid = value["pid"].as_u64().expect("F13");
+            assert!(entry.file_name() == std::ffi::OsStr::new(&format!("{pid}.json")), "F14");
+            record = Some(bytes);
+        }
+        assert!(saw_lock == (!web && probe.route == StartupRoute::Auto), "F15");
+        record
+    }
+
+    pub(crate) fn startup_instance(
+        &self,
+        direct: Option<(u32, u16)>,
+        web: Option<u32>,
+        idle: i64,
+    ) -> ref_proto::InstanceInfo {
+        let probe = self.probe();
+        let raw = self.startup_record(false).expect("P17");
+        let info: ref_proto::InstanceInfo = startup_ok(serde_json::from_slice(&raw), "P18");
+        let observer = info.observer_token.as_deref().expect("P19");
+        assert!(
+            ref_sys::pid_alive(info.pid)
+                && info.version == ref_proto::APP_VERSION
+                && info.started_at > 0
+                && info.bind == LOOPBACK
+                && info.port != 0
+                && info.port != probe.addr().port()
+                && info.idle_timeout == idle
+                && !info.token.is_empty()
+                && !observer.is_empty()
+                && info.token != observer,
+            "P20"
+        );
+        let birth = match (probe.route, direct, web) {
+            (StartupRoute::Direct | StartupRoute::DirectWithAuto, Some(pair), None) => {
+                assert!(pair == (info.pid, info.port), "P21");
+                0
+            }
+            #[cfg(target_os = "linux")]
+            (StartupRoute::Auto, None, Some(parent)) => auto_birth(parent, &info),
+            _ => panic!("P22"),
+        };
+        let identity = (raw, birth);
+        assert!(probe.server.get_or_init(|| identity.clone()) == &identity, "P23");
+        info
+    }
+
+    pub(crate) fn direct_instance(
+        &self,
+        child: &mut Child,
+        port: u16,
+        idle: i64,
+    ) -> ref_proto::InstanceInfo {
+        let info = self.startup_instance(Some((child.id(), port)), None, idle);
+        assert!(startup_ok(child.try_wait(), "P24").is_none(), "P25");
+        info
+    }
+
+    pub(crate) fn check_web(&self, web: &mut Web, child: Option<u32>) {
+        let probe = self.probe();
+        let raw = self.startup_record(true).expect("P26");
+        let record: serde_json::Value = startup_ok(serde_json::from_slice(&raw), "P27");
+        assert!(record["pid"] == web.pid() && record["port"] == web.port, "P28");
+        assert!(probe.web.get_or_init(|| raw.clone()) == &raw, "P29");
+        assert!(startup_ok(web.child.try_wait(), "P30").is_none(), "P31");
+        #[cfg(target_os = "linux")]
+        check_children(web.pid(), child);
+        #[cfg(not(target_os = "linux"))]
+        assert!(child.is_none(), "P32");
+        probe.no_pending();
+    }
+
+    pub(crate) fn check_cold(&self, web: &mut Web) {
+        self.check_web(web, None);
+        assert!(
+            matches!(self.state_dir().join("instances").symlink_metadata(),
+                Err(e) if e.kind() == io::ErrorKind::NotFound),
+            "P33"
+        );
+    }
+
+    pub(crate) fn check_backend_retired(&self) {
+        assert!(self.startup_record(false).is_none(), "P38");
+    }
+
+    pub(crate) fn finish_startup(mut self) {
+        let probe = self.probe();
+        assert!(probe.proved, "F16");
+        let (server, _) = probe.server.get().expect("F17");
+        let web = probe.web.get().expect("F18");
+        // Windows Child::kill is TerminateProcess, so only the exact stale
+        // records we verified while both processes were alive may remain.
+        for (is_web, original) in [(false, server), (true, web)] {
+            let record = self.startup_record(is_web);
+            assert!(record.as_ref() == cfg!(windows).then_some(original), "F19");
+        }
+        probe.no_pending();
+        let dir = self.dir.clone();
+        drop(self.startup.take());
+        drop(self);
+        assert!(
+            matches!(dir.symlink_metadata(), Err(e) if e.kind() == io::ErrorKind::NotFound),
+            "F20"
+        );
+    }
+}
+
+pub(crate) fn match_hello(result: &serde_json::Value, info: &ref_proto::InstanceInfo) {
+    assert!(result["protocol"] == 8 && result["protocol"] == ref_proto::PROTOCOL_VERSION, "W17");
+    assert!(result.get("readonly").is_none() && result["server_version"] == info.version, "W18");
+    let public = serde_json::json!({
+        "pid": info.pid, "port": info.port, "bind": info.bind, "allow_hosts": info.allow_hosts,
+        "idle_timeout": info.idle_timeout, "started_at": info.started_at, "version": info.version,
+    });
+    assert!(result["instance"] == public, "W19");
+}
+
+pub(crate) async fn wait_direct(child: &mut Child) {
+    let status = poll_until("P34", STEP_TIMEOUT, POLL_FAST, async || {
+        startup_ok(child.try_wait(), "P35")
+    })
+    .await;
+    #[cfg(unix)]
+    assert!(status.success(), "P36");
+    #[cfg(windows)]
+    assert!(status.code() == Some(1), "P37");
 }
 
 struct EarlyExit {
