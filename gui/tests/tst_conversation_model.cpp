@@ -6,6 +6,9 @@
 
 #include "proto/parse.h"
 #include <QFile>
+#include <QGuiApplication>
+#include <QSet>
+#include <QTextDocument>
 #include <QJsonDocument>
 #include <QAbstractItemModelTester>
 #include <QSignalSpy>
@@ -17,6 +20,10 @@ using refgui::proto::ToolState;
 using refgui::session::Block;
 using refgui::session::ConversationModel;
 using refgui::session::kindName;
+using refgui::session::ImageReferences;
+using refgui::session::importMarkdown;
+using refgui::session::previewId;
+using refgui::session::previewPicture;
 using namespace refgui::test;
 
 namespace
@@ -41,6 +48,8 @@ class TestConversationModel : public QObject
 private slots:
 	void splitsAssistantTextIntoBlocks();
 	void markdownTimeEndTracksWholeMessage();
+	void indexesPartReferencesOnce();
+	void preservesPreviewPositions();
 	void interleavesReasoningTextAndTools();
 	void marksOnlyTheLastBlockStreaming();
 	void streamsDeltasWithoutReset();
@@ -93,6 +102,8 @@ void TestConversationModel::markdownTimeEndTracksWholeMessage()
 	model.setMessage(message);
 	QVERIFY(!roleOf(model, 0, ConversationModel::StreamingRole).toBool());
 	QCOMPARE(roleOf(model, 0, ConversationModel::TimeEndRole).toLongLong(), 0);
+	QVERIFY(model.allImages().isEmpty());
+	QVERIFY(roleOf(model, 0, ConversationModel::PreviewContextRole).toMap().isEmpty());
 	message.timeEnd = 42;
 	model.setMessage(message);
 	QCOMPARE(roleOf(model, 0, ConversationModel::TimeEndRole).toLongLong(), 42);
@@ -106,7 +117,10 @@ void TestConversationModel::markdownTimeEndTracksWholeMessage()
 	const auto refs = [&](int row) {
 		return roleOf(model, row, ConversationModel::PreviewContextRole).toMap().value(u"references"_s).value<refgui::session::ImageReferences>();
 	};
-	QCOMPARE(refs(0).definitions, u"[r]: first\n[r]: last\n"_s);
+	const auto original = refs(0);
+	QCOMPARE(initial.first().toMap().value(u"id"_s).toString(), previewId(message.id, 0, u"first"_s));
+	QCOMPARE(initial.last().toMap().value(u"id"_s), initial.first().toMap().value(u"id"_s));
+	QCOMPARE(original.stats().indexCalls, 2ULL);
 	QVERIFY(refs(0).pool == refs(2).pool);
 	model.setPreviewImages(2, message.id, 0, {initial.last()});
 	model.setPreviewImages(0, message.id, 0, {initial.first()});
@@ -116,6 +130,8 @@ void TestConversationModel::markdownTimeEndTracksWholeMessage()
 	model.setMessage(message);
 	QVERIFY(model.setPart(message.id, 2, tool(u"read"_s, u"reading"_s, ToolState::Done, u"result"_s)));
 	QCOMPARE(model.allImages().size(), 2);
+	QVERIFY(refs(2).pool == original.pool);
+	QCOMPARE(original.stats().indexCalls, 2ULL);
 	const QVariantList stale{model.allImages().first()};
 	QSignalSpy evicted(&model, &ConversationModel::messagesEvicted);
 	// Eviction is per message, after installation of the new rows. Resetting from
@@ -133,6 +149,8 @@ void TestConversationModel::markdownTimeEndTracksWholeMessage()
 	});
 	model.replaceHistory({message});
 	QCOMPARE(model.allImages().size(), 2);
+	QVERIFY(refs(0).pool == original.pool);
+	QCOMPARE(original.stats().indexCalls, 2ULL);
 	QVERIFY(evicted.isEmpty());
 	model.replaceHistory({});
 	QCOMPARE(evicted.size(), 1);
@@ -146,10 +164,28 @@ void TestConversationModel::markdownTimeEndTracksWholeMessage()
 	QCOMPARE(evicted.size(), 3);
 	QCOMPARE(evicted.last().first().toStringList(), QStringList{u"other"_s});
 	QSignalSpy parts(&model, &ConversationModel::previewPartsEvicted);
+	const auto resetRefs = refs(0);
+	const auto beforePacing = resetRefs.stats();
 	model.setPreviewPacing(message.id, 0, true);
 	model.setPreviewImages(0, message.id, 0, stale);
 	QVERIFY(model.allImages().isEmpty());
+	QCOMPARE(resetRefs.stats().indexCalls, beforePacing.indexCalls);
+	QCOMPARE(resetRefs.stats().collections, beforePacing.collections);
 	model.setPreviewPacing(message.id, 0, false);
+	QString changed = markdown;
+	changed.replace(u"[r]: first"_s, u"[r]: revised"_s);
+	message.parts[0] = text(changed);
+	model.setMessage(message);
+	QVERIFY(refs(0).pool != resetRefs.pool);
+	QVERIFY(refs(0).pool == refs(2).pool);
+	model.setPreviewImages(0, message.id, 0, stale);
+	model.setPreviewImages(2, message.id, 0, {initial.last()});
+	const auto revised = model.allImages();
+	QCOMPARE(revised.size(), 2);
+	for(const auto& entry : revised)
+	{
+		QCOMPARE(entry.toMap().value(u"id"_s).toString(), previewId(message.id, 0, u"revised"_s));
+	}
 	message.parts[0] = text(u"![new](new)"_s);
 	model.setMessage(message);
 	model.setPreviewImages(0, message.id, 0, stale);
@@ -163,6 +199,244 @@ void TestConversationModel::markdownTimeEndTracksWholeMessage()
 	QCOMPARE(evicted.size(), 3); // abort evicts a part, not the message
 	QVERIFY(model.allImages().isEmpty());
 	QCOMPARE(roleOf(model, 0, ConversationModel::TimeEndRole).toLongLong(), 0);
+}
+
+void TestConversationModel::indexesPartReferencesOnce()
+{
+	for(bool longHit : {false, true})
+	{
+		const QString negative = u"`![not][r]`"_s;
+		QString part = u"|"_s + negative + u'|' + u"h|"_s.repeated(99) + u"\n|"_s + u"---|"_s.repeated(100) + u'\n';
+		const auto cellAt = [longHit](int i) {
+			return (longHit ? u"[![%1][r]][o]"_s : u"![%1][r]"_s).arg(i);
+		};
+		const auto bytes = [](const QString& cell) {
+			return static_cast<quint64>(refgui::session::prepareMarkdown(cell, true, true).text.toUtf8().size());
+		};
+		quint64 expectedBytes = bytes(negative);
+		for(int i = 0; i < 10000; ++i)
+		{
+			const QString cell = cellAt(i);
+			expectedBytes += bytes(cell);
+			part += u'|' + cell;
+			if(i % 100 == 99)
+			{
+				part += u"|\n"_s;
+			}
+		}
+		const QString chunk(256 * 1024, u'x');
+		const QString src = longHit ? chunk + u"(&)"_s : u"short"_s;
+		if(longHit)
+		{
+			part += u"\n[r]: "_s + chunk + u"\\(&amp;\\) \""_s + chunk + u"&amp;\"\n[o]: "_s + chunk.repeated(2) + u"\\(&amp;\\)"_s;
+		}
+		else
+		{
+			part += u"\n[unused]: "_s + chunk.repeated(4) + u"\n[r]: short"_s;
+		}
+		ConversationModel model;
+		const QString mid = u"a:b"_s;
+		model.setMessage(assistant(mid, {text(part)}));
+		QCOMPARE(roleOf(model, 0, ConversationModel::TableHeadersRole).toStringList().size(), 100);
+		const auto refs = roleOf(model, 0, ConversationModel::PreviewContextRole).toMap().value(u"references"_s).value<ImageReferences>();
+		QVERIFY(model.allImages(false).isEmpty());
+		model.setPreviewPacing(mid, 0, true);
+		QVERIFY(model.allImages(true).isEmpty());
+		model.setPreviewPacing(mid, 0, false);
+		QCOMPARE(refs.stats().collections, 0ULL);
+		QCOMPARE(refs.stats().indexCalls, 0ULL);
+		const auto gallery = model.allImages(true);
+		QCOMPARE(gallery.size(), 10000);
+		const QString id = previewId(mid, 0, src);
+		for(int i = 0; i < 10000; ++i)
+		{
+			const auto picture = gallery.at(i).toMap();
+			QCOMPARE(picture.value(u"name"_s).toString(), QString::number(i));
+			QCOMPARE(picture.value(u"cell"_s).toInt(), i + 100);
+			QCOMPARE(picture.value(u"id"_s).toString(), id);
+		}
+		const auto stats = refs.stats();
+		QCOMPARE(stats.collections, 1ULL);
+		QCOMPARE(stats.collectionBytes, static_cast<quint64>(part.toUtf8().size()));
+		QCOMPARE(stats.localParseBytes, expectedBytes);
+		QCOMPARE(stats.indexCalls, 10001ULL); // Includes the code-only negative in the header.
+		QCOMPARE(stats.definitionBinds, 2ULL);
+		QCOMPARE(stats.definitionDigests, 2ULL);
+
+		QTextDocument doc;
+		for(int pass = 0; pass < 2; ++pass)
+		{
+			for(int i : {0, 97, 9999})
+			{
+				const QString cell = cellAt(i);
+				const auto result = importMarkdown(&doc, refs.source(cell), {}, {true, true, refs.pool});
+				QCOMPARE(result.inlineImages.size(), 1);
+				const auto& image = result.inlineImages.first();
+				QCOMPARE(previewId(mid, 0, image), id);
+				QCOMPARE(image.alt, QString::number(i));
+				if(longHit)
+				{
+					QCOMPARE(image.outerHref, chunk.repeated(2) + u"(&)"_s);
+					QCOMPARE(image.title, chunk + u'&');
+				}
+				expectedBytes += bytes(cell);
+			}
+			QCOMPARE(refs.stats().localParseBytes, expectedBytes);
+		}
+		const QString html = u"![<b>styled</b>][r]"_s;
+		const auto styled = importMarkdown(&doc, html, {}, {true, true, refs.pool});
+		QCOMPARE(styled.inlineImages.size(), 1);
+		QCOMPARE(styled.inlineImages.first().alt, u"styled"_s);
+		expectedBytes += 2 * bytes(html);
+		QCOMPARE(model.allImages(true), gallery);
+		const auto after = refs.stats();
+		QCOMPARE(after.localParseBytes, expectedBytes);
+		QCOMPARE(after.collections, stats.collections);
+		QCOMPARE(after.indexCalls, stats.indexCalls);
+		QCOMPARE(after.definitionBinds, stats.definitionBinds);
+		QCOMPARE(after.definitionDigests, stats.definitionDigests);
+	}
+}
+
+void TestConversationModel::preservesPreviewPositions()
+{
+	using Model = ConversationModel;
+	auto request = user(u"u"_s, u"look"_s);
+	request.parts.append(refgui::proto::ImagePart{.image = {.mime = u"image/png"_s, .data = {}, .id = u"u:1:0"_s}, .name = u"shot"_s});
+	refgui::proto::ToolPart finished{.callId = u"c"_s, .name = u"read"_s, .state = ToolState::Done, .time = 5};
+	finished.images = {refgui::proto::ImageData{.mime = u"image/png"_s, .data = {}, .id = u"m:2:0"_s}};
+	const QString markdown = u"![first][r] ![$x^2$](same) [link][r] ![missing][none]\n\n"
+		"```\n![ignored](bad)\n```\n\n$$x$$\n\n"
+		"|![head][r]|B|\n|---|---|\n|![a\\|b][r] ![rep][r]|\n|`x|y`|![][r]|![cut](bad)|\n\n"
+		"|A|B|\n|---|---|\n|![`x|y`][r]|tail|\n\n[r]: same \"title\""_s;
+	auto reply = assistant(u"m"_s, {text(u"lead"_s), text(markdown), finished, text(u"![end][r]\n\n[r]: same"_s)});
+	const auto previewRows = [](const Model& model) {
+		QList<int> rows;
+		for(int row = 0; row < model.rowCount(); ++row)
+		{
+			if(!model.index(row).data(Model::PreviewContextRole).toMap().isEmpty())
+			{
+				rows.append(row);
+			}
+		}
+		return rows;
+	};
+	const auto refsAt = [](const Model& model, int row) {
+		return model.index(row).data(Model::PreviewContextRole).toMap().value(u"references"_s).value<ImageReferences>();
+	};
+	Model model;
+	model.reset({request, reply});
+	const auto rows = previewRows(model);
+	QCOMPARE(rows.size(), 4);
+	const auto refs = refsAt(model, rows.first());
+	QVERIFY(refs.pool == refsAt(model, rows.at(2)).pool);
+	QVERIFY(refs.pool != refsAt(model, rows.last()).pool);
+	const auto expected = model.allImages(true);
+	QCOMPARE(expected.size(), 10);
+	const auto standard = model.allImages(false);
+	QCOMPARE(standard.size(), 2);
+	QCOMPARE(expected.first(), standard.first());
+	QCOMPARE(expected.at(8), standard.last());
+	QCOMPARE(expected.first().toMap().value(u"id"_s).toString(), u"u:1:0"_s);
+	QCOMPARE(expected.at(8).toMap().value(u"id"_s).toString(), u"m:2:0"_s);
+	const QStringList names{u"first"_s, u"x²"_s, u"head"_s, u"a|b"_s, u"rep"_s, u"Image"_s, u"x|y"_s, u"end"_s};
+	const QList<int> cells{0, 0, 0, 2, 2, 5, 2, 0};
+	const QList<int> rowIndices{0, 0, 1, 1, 1, 1, 2, 3};
+	QSet<QString> tokens;
+	for(int i = 0; i < names.size(); ++i)
+	{
+		const int part = i == 7 ? 3 : 1;
+		const int row = rows.at(rowIndices.at(i));
+		const int segment = part == 3 ? 0 : row - rows.first();
+		const auto picture = expected.at(i == 7 ? 9 : i + 1).toMap();
+		const auto id = previewId(reply.id, part, u"same"_s);
+		QCOMPARE(picture.value(u"id"_s).toString(), id);
+		QCOMPARE(picture.value(u"name"_s).toString(), names.at(i));
+		QCOMPARE(picture.value(u"cell"_s).toInt(), cells.at(i));
+		QCOMPARE(picture.value(u"segment"_s).toInt(), segment);
+		QCOMPARE(picture.value(u"revision"_s).toString(), refsAt(model, row).revision);
+		const QString token = picture.value(u"token"_s).toString();
+		QCOMPARE(token, id + u":%1:%2:%3"_s.arg(segment).arg(cells.at(i)).arg(i == 1 || i == 4 ? 1 : 0));
+		QVERIFY(!tokens.contains(token));
+		tokens.insert(token);
+	}
+
+	// Simulate real delegates, not a replay of the model's own gallery entries.
+	for(bool partial : {false, true})
+	{
+		Model other;
+		other.reset({request, reply});
+		const auto isolated = refsAt(other, rows.first());
+		QVERIFY(isolated.pool != refs.pool);
+		QTextDocument doc;
+		for(auto it = rows.crbegin(); it != rows.crend(); ++it)
+		{
+			const auto index = other.index(*it);
+			const auto context = index.data(Model::PreviewContextRole).toMap();
+			const auto local = refsAt(other, *it);
+			const int part = index.data(Model::PartIndexRole).toInt();
+			QStringList texts = index.data(Model::TableHeadersRole).toStringList();
+			if(texts.isEmpty())
+			{
+				texts.append(index.data(Model::ContentRole).toString());
+			}
+			else
+			{
+				const auto table = index.data(Model::TableRowsRole).toList();
+				for(const auto& row : table)
+				{
+					texts += row.toStringList();
+				}
+			}
+			for(int cell = static_cast<int>(texts.size()) - 1; cell >= 0; --cell)
+			{
+				if(partial && cell != 2)
+				{
+					continue;
+				}
+				const auto result = importMarkdown(&doc, texts.at(cell), {}, {true, true, local.pool});
+				QVariantList entries;
+				for(const auto& image : result.inlineImages)
+				{
+					const QString name = image.alt.isEmpty() ? u"Image"_s : image.alt;
+					entries.append(previewPicture(context, previewId(reply.id, part, image), name, cell, entries.size()));
+				}
+				other.setPreviewImages(*it, reply.id, part, entries);
+			}
+		}
+		QCOMPARE(other.allImages(true), expected);
+		QCOMPARE(isolated.stats().indexCalls, partial ? 3ULL : 0ULL);
+	}
+
+	// Insert rows ahead of the part, first via a message update, then a history diff.
+	const auto calls = refs.stats().indexCalls;
+	reply.parts[0] = text(u"lead\n\n```\ncode\n```\n\nafter"_s);
+	model.setMessage(reply);
+	const auto shifted = previewRows(model);
+	QCOMPARE(shifted.size(), rows.size());
+	QVERIFY(shifted.first() > rows.first());
+	QVERIFY(refsAt(model, shifted.first()).pool == refs.pool);
+	QCOMPARE(model.allImages(true), expected);
+	model.replaceHistory({user(u"past"_s, u"past"_s), request, reply});
+	QVERIFY(refsAt(model, previewRows(model).first()).pool == refs.pool);
+	QCOMPARE(model.allImages(true), expected);
+	QCOMPARE(refs.stats().indexCalls, calls);
+
+	Model window;
+	window.reset({reply}, 3, 1);
+	std::weak_ptr<refgui::session::ImageReferencePool> weak;
+	{
+		const auto snapshot = refsAt(window, previewRows(window).first());
+		weak = snapshot.pool;
+		window.prependPage({request}, 0);
+		QCOMPARE(window.allImages(true), expected);
+		window.appendPage({user(u"next"_s, u"next"_s)}, 2);
+		QCOMPARE(window.allImages(true), expected);
+		QCOMPARE(window.trimToTail(1), (QStringList{request.id, reply.id}));
+		QVERIFY(window.allImages(true).isEmpty());
+		QVERIFY(!weak.expired());
+	}
+	QVERIFY(weak.expired());
 }
 
 void TestConversationModel::splitsAssistantTextIntoBlocks()
@@ -1516,5 +1790,11 @@ void TestConversationModel::looksUpSeqOfMessageAndToolMatches()
 	QVERIFY(!model.findToolMatchSeq(QString(), u"m_peer_1"_s));
 }
 
-QTEST_GUILESS_MAIN(TestConversationModel)
+int main(int argc, char** argv)
+{
+	qputenv("QT_QPA_PLATFORM", "offscreen");
+	QGuiApplication app(argc, argv);
+	TestConversationModel test;
+	return QTest::qExec(&test, argc, argv);
+}
 #include "tst_conversation_model.moc"

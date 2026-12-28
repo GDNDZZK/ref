@@ -1,6 +1,8 @@
 #include "session/markdown_importer.h"
+#include "session/preview_image.h"
 
 #include <QByteArray>
+#include <QCoreApplication>
 #include <QFont>
 #include <QSet>
 #include <QTextBlock>
@@ -33,6 +35,62 @@ using namespace Qt::StringLiterals;
 
 namespace refgui::session
 {
+
+struct PreviewSource
+{
+	const QString src;
+	const QString digest;
+};
+
+QString previewId(const QString& messageId, int partIndex, const InlineImageAnchor& anchor)
+{
+	const auto& source = anchor.boundSource;
+	if(source && source->src.size() == anchor.src.size() && source->src.constData() == anchor.src.constData())
+	{
+		return previewPart(messageId, partIndex) + u':' + source->digest;
+	}
+	return previewId(messageId, partIndex, anchor.src);
+}
+
+struct ReferenceValue
+{
+	QString src;
+	QString title;
+	std::shared_ptr<const PreviewSource> boundSource;
+};
+
+using ReferenceValues = QList<std::optional<ReferenceValue>>;
+
+// Confined to the model/document thread. The dictionary borrows bytes from backing,
+// which is filled once and destroyed after the dictionary.
+struct ImageReferencePool
+{
+	explicit ImageReferencePool(const QString& source) : part(source) {}
+
+	enum class State { Pending, Ready, Failed };
+	State state = State::Pending;
+	QString part;
+	QByteArray backing;
+	std::unique_ptr<MD_REF_TABLE, decltype(&md_free_ref_table)> table{nullptr, md_free_ref_table};
+	ReferenceValues values;
+	QSet<QString> attributes;
+	ImportContext allowed;
+	ImageReferenceStats stats;
+
+	bool ensureReady();
+};
+
+ImageReferences::ImageReferences() : ImageReferences({}, {}) {}
+
+ImageReferences::ImageReferences(const QString& part, const QString& version)
+	: pool(std::make_shared<ImageReferencePool>(part)), revision(version)
+{
+}
+
+ImageReferenceStats ImageReferences::stats() const
+{
+	return pool->stats;
+}
 
 namespace
 {
@@ -231,6 +289,193 @@ QString resolveAttribute(const MD_ATTRIBUTE& attr)
 	return out;
 }
 
+// Never unwind through md4c: its cleanup runs on negative callback results.
+template<class F>
+int guarded(F callback) noexcept
+{
+	try
+	{
+		return callback();
+	}
+	catch(...)
+	{
+		return -1;
+	}
+}
+
+struct ReferenceBindings
+{
+	explicit ReferenceBindings(ImageReferencePool* shared) : pool(shared) {}
+
+	ImageReferencePool* pool;
+	ReferenceValues local;
+	QSet<QString> attributes;
+
+	QString imageAttribute(const MD_ATTRIBUTE& attr)
+	{
+		auto& intern = pool ? pool->attributes : attributes;
+		return *intern.insert(resolveAttribute(attr));
+	}
+
+	int bind(int index, const MD_ATTRIBUTE& dest, const MD_ATTRIBUTE& title)
+	{
+		if(index < local.size())
+		{
+			return -1;
+		}
+		if(pool)
+		{
+			++pool->stats.definitionBinds;
+		}
+		ReferenceValue value{imageAttribute(dest), imageAttribute(title), {}};
+		if(!value.src.isEmpty())
+		{
+			const QByteArray digest = QCryptographicHash::hash(value.src.toUtf8(), QCryptographicHash::Sha256).toHex();
+			value.boundSource = std::make_shared<PreviewSource>(PreviewSource{value.src, QString::fromLatin1(digest)});
+			if(pool)
+			{
+				++pool->stats.definitionDigests;
+			}
+		}
+		local.resize(index); // Duplicate or shadowed definitions leave holes.
+		local.append(std::optional<ReferenceValue>{std::move(value)});
+		return 0;
+	}
+
+	const ReferenceValue* lookup(int slot) const
+	{
+		if(!slot || (slot > 0 && !pool))
+		{
+			return nullptr;
+		}
+		const auto& values = slot > 0 ? pool->values : local;
+		const int index = slot > 0 ? slot - 1 : -(slot + 1);
+		return index < values.size() && values.at(index) ? &*values.at(index) : nullptr;
+	}
+
+	std::optional<QString> href(const MD_SPAN_A_DETAIL& detail)
+	{
+		if(!detail.ref_slot)
+		{
+			return imageAttribute(detail.href);
+		}
+		if(const auto* value = lookup(detail.ref_slot))
+		{
+			return value->src;
+		}
+		return std::nullopt;
+	}
+
+	bool image(const MD_SPAN_IMG_DETAIL& detail, InlineImageAnchor& anchor)
+	{
+		if(!detail.ref_slot)
+		{
+			anchor.src = imageAttribute(detail.src);
+			anchor.title = imageAttribute(detail.title);
+			return true;
+		}
+		const auto* value = lookup(detail.ref_slot);
+		if(!value)
+		{
+			return false;
+		}
+		anchor.src = value->src;
+		anchor.title = value->title;
+		anchor.boundSource = value->boundSource;
+		return true;
+	}
+};
+
+template<class State>
+int bindReference(int index, const MD_ATTRIBUTE* dest, const MD_ATTRIBUTE* title, void* data)
+{
+	return guarded([&] { return static_cast<State*>(data)->bindings.bind(index, *dest, *title); });
+}
+
+bool parseLocal(const QByteArray& utf8, MD_PARSER& parser, void* data, ImageReferencePool* pool)
+{
+	if(!std::in_range<MD_SIZE>(utf8.size()))
+	{
+		return false;
+	}
+	parser.flags = ParserFlags;
+	if(pool)
+	{
+		parser.shared_refs = pool->table.get();
+		pool->stats.localParseBytes += static_cast<quint64>(utf8.size());
+	}
+	return md_parse(utf8.constData(), static_cast<MD_SIZE>(utf8.size()), &parser, data) == 0;
+}
+
+} // namespace
+
+bool ImageReferencePool::ensureReady()
+{
+	if(state != State::Pending)
+	{
+		return state == State::Ready;
+	}
+	if(!part.contains(u"]:"))
+	{
+		state = State::Ready;
+		return true;
+	}
+	state = State::Failed;
+	backing = part.toUtf8();
+	if(!std::in_range<MD_SIZE>(backing.size()))
+	{
+		return false;
+	}
+
+	struct Collector
+	{
+		ReferenceBindings bindings;
+		ImportContext allowed{};
+		bool failed = false;
+	} collector{ReferenceBindings(this)};
+	MD_REF_TABLE* collected = nullptr;
+	MD_PARSER parser{};
+	parser.flags = ParserFlags & ~static_cast<unsigned>(MD_FLAG_NOHTMLBLOCKS);
+	parser.enter_block = parser.leave_block = [](MD_BLOCKTYPE, void*, void*) { return 0; };
+	parser.collect_refs = &collected;
+	parser.bind_ref = &bindReference<Collector>;
+	parser.ref_definition_line = [](const MD_CHAR* line, MD_SIZE size, void* data) {
+		auto& result = *static_cast<Collector*>(data);
+		const int status = guarded([&] {
+			const auto flags = importContextFor(QString::fromUtf8(line, size));
+			result.allowed.cjkEmphasis = result.allowed.cjkEmphasis && flags.cjkEmphasis;
+			result.allowed.mathPlaceholders = result.allowed.mathPlaceholders && flags.mathPlaceholders;
+			return 0;
+		});
+		result.failed = result.failed || status != 0;
+	};
+	++stats.collections;
+	stats.collectionBytes += static_cast<quint64>(backing.size());
+	const int rc = md_parse(backing.constData(), static_cast<MD_SIZE>(backing.size()), &parser, &collector);
+	if(rc != 0 || collector.failed)
+	{
+		md_free_ref_table(collected);
+		return false;
+	}
+	table.reset(collected);
+	values = std::move(collector.bindings.local);
+	allowed = collector.allowed;
+	state = State::Ready;
+	return true;
+}
+
+namespace
+{
+
+ImportContext previewContextFor(QStringView text, const std::shared_ptr<ImageReferencePool>& pool)
+{
+	ImportContext context = importContextFor(text);
+	context.cjkEmphasis = context.cjkEmphasis && pool->allowed.cjkEmphasis;
+	context.mathPlaceholders = context.mathPlaceholders && pool->allowed.mathPlaceholders;
+	context.previewAttributes = pool;
+	return context;
+}
+
 std::optional<qsizetype> decodeMathIndex(QStringView digits)
 {
 	if(digits.isEmpty())
@@ -406,49 +651,161 @@ struct RawHtmlPlanner
 
 int plannerEnterBlockCallback(MD_BLOCKTYPE /*type*/, void* /*detail*/, void* userdata)
 {
-	static_cast<RawHtmlPlanner*>(userdata)->openContainer();
-	return 0;
+	return guarded([&] { static_cast<RawHtmlPlanner*>(userdata)->openContainer(); return 0; });
 }
 
 int plannerLeaveBlockCallback(MD_BLOCKTYPE /*type*/, void* /*detail*/, void* userdata)
 {
-	static_cast<RawHtmlPlanner*>(userdata)->closeContainer();
-	return 0;
+	return guarded([&] { static_cast<RawHtmlPlanner*>(userdata)->closeContainer(); return 0; });
 }
 
 int plannerEnterSpanCallback(MD_SPANTYPE /*type*/, void* /*detail*/, void* userdata)
 {
-	static_cast<RawHtmlPlanner*>(userdata)->openContainer();
-	return 0;
+	return guarded([&] { static_cast<RawHtmlPlanner*>(userdata)->openContainer(); return 0; });
 }
 
 int plannerLeaveSpanCallback(MD_SPANTYPE /*type*/, void* /*detail*/, void* userdata)
 {
-	static_cast<RawHtmlPlanner*>(userdata)->closeContainer();
-	return 0;
+	return guarded([&] { static_cast<RawHtmlPlanner*>(userdata)->closeContainer(); return 0; });
 }
 
 int plannerTextCallback(MD_TEXTTYPE type, const MD_CHAR* text, MD_SIZE size, void* userdata)
 {
-	static_cast<RawHtmlPlanner*>(userdata)->onText(type, text, size);
-	return 0;
+	return guarded([&] { static_cast<RawHtmlPlanner*>(userdata)->onText(type, text, size); return 0; });
 }
 
-QList<RawHtmlPlan> planRawHtml(const QByteArray& utf8)
+std::optional<QList<RawHtmlPlan>> planRawHtml(const QByteArray& utf8, ImageReferencePool* pool)
 {
+	if(!utf8.contains('<'))
+	{
+		return QList<RawHtmlPlan>{};
+	}
 	RawHtmlPlanner planner;
 	MD_PARSER parser{};
-	parser.abi_version = 0;
-	parser.flags = ParserFlags;
 	parser.enter_block = &plannerEnterBlockCallback;
 	parser.leave_block = &plannerLeaveBlockCallback;
 	parser.enter_span = &plannerEnterSpanCallback;
 	parser.leave_span = &plannerLeaveSpanCallback;
 	parser.text = &plannerTextCallback;
-	const int rc = md_parse(utf8.constData(), static_cast<MD_SIZE>(utf8.size()), &parser, &planner);
-	if(rc != 0)
-		qFatal("md_parse failed: %d", rc);
-	return planner.plans;
+	parser.bind_ref = [](int, const MD_ATTRIBUTE*, const MD_ATTRIBUTE*, void*) { return 0; };
+	if(!parseLocal(utf8, parser, &planner, pool))
+	{
+		return std::nullopt;
+	}
+	return std::move(planner.plans);
+}
+
+constexpr qsizetype MaxEmptyImageLabel = 128;
+
+QString emptyImageLabel(const QString& src)
+{
+	return src.size() <= MaxEmptyImageLabel ? src : QCoreApplication::translate("MarkdownDocument", "Image");
+}
+
+template<class TextSink, class MathSink>
+void emitInlineText(QString& buffer, bool code, const ImportContext& context,
+	const QList<InlineMathToken>& tokens, TextSink text, MathSink math)
+{
+	if(context.cjkEmphasis && !buffer.isEmpty())
+	{
+		buffer.remove(CjkEmphasisSentinel);
+	}
+	const QStringView view(buffer);
+	qsizetype pos = 0;
+	while(!code && context.mathPlaceholders && !tokens.isEmpty() && pos < view.size())
+	{
+		const qsizetype open = view.indexOf(MathPlaceholderOpen, pos);
+		const qsizetype close = open < 0 ? -1 : view.indexOf(MathPlaceholderClose, open + 1);
+		if(close < 0)
+		{
+			break;
+		}
+		if(open > pos)
+		{
+			text(view.sliced(pos, open - pos));
+		}
+		const auto index = decodeMathIndex(view.sliced(open + 1, close - open - 1));
+		if(index && *index < tokens.size())
+		{
+			math(tokens.at(*index));
+		}
+		else
+		{
+			text(view.sliced(open, close - open + 1));
+		}
+		pos = close + 1;
+	}
+	if(pos < view.size())
+	{
+		text(view.sliced(pos));
+	}
+	buffer.clear();
+}
+
+// Both the document and the gallery consume the same sequence of text events.
+// Entities are literal, never another opportunity to expand placeholders.
+template<class State>
+int inlineText(State& state, MD_TEXTTYPE type, const MD_CHAR* text, MD_SIZE size)
+{
+	if(type == MD_TEXT_NORMAL || type == MD_TEXT_CODE)
+	{
+		const bool code = type == MD_TEXT_CODE;
+		if(code != state.textBufferIsCode)
+		{
+			state.flushTextBuffer();
+		}
+		state.textBufferIsCode = code;
+		state.textBuffer += QString::fromUtf8(text, size);
+		return 0;
+	}
+	state.flushTextBuffer();
+	switch(type)
+	{
+	case MD_TEXT_ENTITY:
+		state.writeText(decodeEntity(text, size));
+		break;
+	case MD_TEXT_BR:
+		state.writeText(QString(QChar(HardLineBreakChar)));
+		break;
+	case MD_TEXT_SOFTBR:
+		state.writeText(u" "_s);
+		break;
+	case MD_TEXT_NULLCHAR:
+		state.writeText(QString(QChar(ReplacementChar)));
+		break;
+	case MD_TEXT_HTML:
+	{
+		if(state.nextRawHtmlPlan >= state.rawHtmlPlans.size())
+		{
+			return -1;
+		}
+		const auto plan = state.rawHtmlPlans.at(state.nextRawHtmlPlan++);
+		if(plan.role == RawHtmlRole::Literal)
+		{
+			if(size == 1 && *text == '\n')
+			{
+				state.writeText(u" "_s);
+			}
+			else
+			{
+				state.textBufferIsCode = false;
+				state.textBuffer = QString::fromUtf8(text, size);
+			}
+		}
+		else if(plan.role == RawHtmlRole::LineBreak)
+		{
+			state.writeText(QString(QChar(HardLineBreakChar)));
+		}
+		else
+		{
+			state.formatHtml(plan);
+		}
+		break;
+	}
+	default:
+		break;
+	}
+	return 0;
 }
 
 struct ImporterState
@@ -466,6 +823,7 @@ struct ImporterState
 		, context(ctx)
 		, mathTokens(tokens)
 		, rawHtmlPlans(htmlPlans)
+		, bindings(ctx.previewAttributes.get())
 	{
 		charFormatStack.push_back(QTextCharFormat{});
 	}
@@ -483,7 +841,7 @@ struct ImporterState
 	QList<ListItemState> listItemStack;
 	QList<InlineImageAnchor> imageSpanStack;
 	QList<InlineImageAnchor> images;
-	QSet<QString> imageAttributes;
+	ReferenceBindings bindings;
 	QTextTable* currentTable = nullptr;
 	int tableRow = -1;
 	int tableCol = -1;
@@ -582,38 +940,21 @@ struct ImporterState
 		return fmt;
 	}
 
-	void onRawHtml(const QString& chunk)
+	void formatHtml(RawHtmlPlan plan)
 	{
-		const RawHtmlPlan plan = rawHtmlPlans.at(nextRawHtmlPlan++);
-		switch(plan.role)
+		if(plan.role == RawHtmlRole::Open)
 		{
-		case RawHtmlRole::Literal:
-			if(chunk == u"\n")
-			{
-				flushTextBuffer();
-				cursor.insertText(u" "_s, charFormatStack.back());
-				return;
-			}
-			if(textBufferIsCode && !textBuffer.isEmpty())
-			{
-				flushTextBuffer();
-			}
-			textBufferIsCode = false;
-			textBuffer += chunk;
-			break;
-		case RawHtmlRole::LineBreak:
-			flushTextBuffer();
-			cursor.insertText(QString(QChar(HardLineBreakChar)), charFormatStack.back());
-			break;
-		case RawHtmlRole::Open:
-			flushTextBuffer();
 			charFormatStack.push_back(inlineTagFormat(plan.tag));
-			break;
-		case RawHtmlRole::Close:
-			flushTextBuffer();
-			charFormatStack.pop_back();
-			break;
 		}
+		else
+		{
+			charFormatStack.pop_back();
+		}
+	}
+
+	void writeText(const QString& text)
+	{
+		cursor.insertText(text, charFormatStack.back());
 	}
 
 	void clearTightParagraphFlag()
@@ -688,61 +1029,13 @@ struct ImporterState
 
 	void flushTextBuffer()
 	{
-		if(textBuffer.isEmpty())
-		{
-			return;
-		}
-		if(context.cjkEmphasis)
-		{
-			textBuffer.remove(CjkEmphasisSentinel);
-		}
-		if(textBuffer.isEmpty())
-		{
-			return;
-		}
-		if(textBufferIsCode || !context.mathPlaceholders || mathTokens.isEmpty())
-		{
-			cursor.insertText(textBuffer, charFormatStack.back());
-			textBuffer.clear();
-			return;
-		}
-
-		qsizetype pos = 0;
-		while(pos < textBuffer.size())
-		{
-			const qsizetype openPos = textBuffer.indexOf(MathPlaceholderOpen, pos);
-			if(openPos < 0)
-			{
-				cursor.insertText(textBuffer.sliced(pos), charFormatStack.back());
-				break;
-			}
-			if(openPos > pos)
-			{
-				cursor.insertText(textBuffer.sliced(pos, openPos - pos), charFormatStack.back());
-			}
-			const qsizetype closePos = textBuffer.indexOf(MathPlaceholderClose, openPos + 1);
-			if(closePos < 0)
-			{
-				cursor.insertText(textBuffer.sliced(openPos), charFormatStack.back());
-				break;
-			}
-			const std::optional<qsizetype> tokenIdx = decodeMathIndex(
-				QStringView(textBuffer).sliced(openPos + 1, closePos - openPos - 1));
-			if(tokenIdx && *tokenIdx >= 0 && *tokenIdx < mathTokens.size())
-			{
-				const InlineMathToken& token = mathTokens.at(*tokenIdx);
+		emitInlineText(textBuffer, textBufferIsCode, context, mathTokens,
+			[this](QStringView text) { writeText(text.toString()); },
+			[this](const InlineMathToken& token) {
 				const int start = cursor.position();
-				cursor.insertText(token.fallback, charFormatStack.back());
-				const int length = cursor.position() - start;
-				anchors.append(InlineMathAnchor{token.tex, start, length});
-			}
-			else
-			{
-				cursor.insertText(textBuffer.sliced(openPos, closePos - openPos + 1), charFormatStack.back());
-			}
-			pos = closePos + 1;
-		}
-		textBuffer.clear();
+				writeText(token.fallback);
+				anchors.append(InlineMathAnchor{token.tex, start, cursor.position() - start});
+			});
 	}
 
 	int enterBlock(MD_BLOCKTYPE type, const void* detail)
@@ -988,13 +1281,6 @@ struct ImporterState
 		return 0;
 	}
 
-	// Share repeated attributes across all cells of this part.
-	QString imageAttribute(const MD_ATTRIBUTE& attribute)
-	{
-		auto& pool = context.previewAttributes ? *context.previewAttributes : imageAttributes;
-		return *pool.insert(resolveAttribute(attribute));
-	}
-
 	int enterSpan(MD_SPANTYPE type, const void* detail)
 	{
 		flushTextBuffer();
@@ -1024,17 +1310,40 @@ struct ImporterState
 		}
 		case MD_SPAN_A:
 		{
-			const auto* aDetail = static_cast<const MD_SPAN_A_DETAIL*>(detail);
-			pushLinkFormat(imageAttribute(aDetail->href));
+			const auto href = bindings.href(*static_cast<const MD_SPAN_A_DETAIL*>(detail));
+			if(!href)
+			{
+				return -1;
+			}
+			pushLinkFormat(*href);
 			break;
 		}
 		case MD_SPAN_IMG:
 		{
 			const auto* imgDetail = static_cast<const MD_SPAN_IMG_DETAIL*>(detail);
-			const QString src = imageAttribute(imgDetail->src);
-			imageSpanStack.append(InlineImageAnchor{src, {}, imageAttribute(imgDetail->title),
-			                                         charFormatStack.back().anchorHref(), cursor.position()});
-			pushLinkFormat(src);
+			InlineImageAnchor img;
+			if(imageSpanStack.isEmpty())
+			{
+				if(!bindings.image(*imgDetail, img))
+				{
+					return -1;
+				}
+			}
+			else if(imgDetail->ref_slot && !bindings.lookup(imgDetail->ref_slot))
+			{
+				return -1;
+			}
+			if(!img.src.isEmpty())
+			{
+				img.start = cursor.position();
+				img.outerHref = charFormatStack.back().anchorHref();
+				pushLinkFormat(img.src);
+			}
+			else
+			{
+				charFormatStack.push_back(QTextCharFormat(charFormatStack.back()));
+			}
+			imageSpanStack.append(std::move(img));
 			break;
 		}
 		case MD_SPAN_CODE:
@@ -1060,19 +1369,23 @@ struct ImporterState
 			break;
 		case MD_SPAN_IMG:
 		{
+			if(imageSpanStack.isEmpty())
+			{
+				return -1;
+			}
 			InlineImageAnchor img = imageSpanStack.takeLast();
-			if(cursor.position() == img.start)
-			{
-				cursor.insertText(context.previewAttributes ? u"\uFFFC"_s : img.src, charFormatStack.back());
-			}
-			else
-			{
-				QTextCursor selection(cursor);
-				selection.setPosition(img.start, QTextCursor::KeepAnchor);
-				img.alt = selection.selectedText();
-			}
 			if(imageSpanStack.isEmpty() && !img.src.isEmpty())
 			{
+				if(cursor.position() == img.start)
+				{
+					writeText(context.previewAttributes ? u"\uFFFC"_s : emptyImageLabel(img.src));
+				}
+				else
+				{
+					QTextCursor selection(cursor);
+					selection.setPosition(img.start, QTextCursor::KeepAnchor);
+					img.alt = selection.selectedText();
+				}
 				img.length = cursor.position() - img.start;
 				images.append(std::move(img));
 			}
@@ -1126,73 +1439,33 @@ struct ImporterState
 		}
 
 		ensureLeafBlock();
-		switch(type)
-		{
-		case MD_TEXT_NORMAL:
-			if(textBufferIsCode && !textBuffer.isEmpty())
-			{
-				flushTextBuffer();
-			}
-			textBufferIsCode = false;
-			textBuffer += QString::fromUtf8(text, static_cast<qsizetype>(size));
-			break;
-		case MD_TEXT_CODE:
-			if(!textBufferIsCode && !textBuffer.isEmpty())
-			{
-				flushTextBuffer();
-			}
-			textBufferIsCode = true;
-			textBuffer += QString::fromUtf8(text, static_cast<qsizetype>(size));
-			break;
-		case MD_TEXT_ENTITY:
-			flushTextBuffer();
-			cursor.insertText(decodeEntity(text, size), charFormatStack.back());
-			break;
-		case MD_TEXT_BR:
-			flushTextBuffer();
-			cursor.insertText(QString(QChar(HardLineBreakChar)), charFormatStack.back());
-			break;
-		case MD_TEXT_SOFTBR:
-			flushTextBuffer();
-			cursor.insertText(u" "_s, charFormatStack.back());
-			break;
-		case MD_TEXT_NULLCHAR:
-			flushTextBuffer();
-			cursor.insertText(QString(QChar(ReplacementChar)), charFormatStack.back());
-			break;
-		case MD_TEXT_HTML:
-			onRawHtml(QString::fromUtf8(text, static_cast<qsizetype>(size)));
-			break;
-		default:
-			break;
-		}
-		return 0;
+		return inlineText(*this, type, text, size);
 	}
 };
 
 int enterBlockCallback(MD_BLOCKTYPE type, void* detail, void* userdata)
 {
-	return static_cast<ImporterState*>(userdata)->enterBlock(type, detail);
+	return guarded([&] { return static_cast<ImporterState*>(userdata)->enterBlock(type, detail); });
 }
 
 int leaveBlockCallback(MD_BLOCKTYPE type, void* /*detail*/, void* userdata)
 {
-	return static_cast<ImporterState*>(userdata)->leaveBlock(type);
+	return guarded([&] { return static_cast<ImporterState*>(userdata)->leaveBlock(type); });
 }
 
 int enterSpanCallback(MD_SPANTYPE type, void* detail, void* userdata)
 {
-	return static_cast<ImporterState*>(userdata)->enterSpan(type, detail);
+	return guarded([&] { return static_cast<ImporterState*>(userdata)->enterSpan(type, detail); });
 }
 
 int leaveSpanCallback(MD_SPANTYPE type, void* /*detail*/, void* userdata)
 {
-	return static_cast<ImporterState*>(userdata)->leaveSpan(type);
+	return guarded([&] { return static_cast<ImporterState*>(userdata)->leaveSpan(type); });
 }
 
 int textCallback(MD_TEXTTYPE type, const MD_CHAR* text, MD_SIZE size, void* userdata)
 {
-	return static_cast<ImporterState*>(userdata)->onText(type, text, size);
+	return guarded([&] { return static_cast<ImporterState*>(userdata)->onText(type, text, size); });
 }
 
 ImportResult runImport(
@@ -1200,26 +1473,46 @@ ImportResult runImport(
 	QTextCursor& cursor,
 	QStringView markdown,
 	const MarkdownStyle& style,
-	const ImportContext& context)
+	const ImportContext& requested)
 {
+	const int start = cursor.position();
+	const auto fallback = [&]() -> ImportResult {
+		cursor.setPosition(start);
+		cursor.movePosition(QTextCursor::End, QTextCursor::KeepAnchor);
+		cursor.removeSelectedText();
+		cursor.setBlockFormat(QTextBlockFormat{});
+		cursor.setBlockCharFormat(QTextCharFormat{});
+		cursor.insertText(markdown.toString(), QTextCharFormat{});
+		return {{}, document->lastBlock().blockNumber() + (markdown.isEmpty() ? 0 : 1), {}};
+	};
+	auto* pool = requested.previewAttributes.get();
+	if(pool && !pool->ensureReady())
+	{
+		return fallback();
+	}
+	const auto context = pool ? previewContextFor(markdown, requested.previewAttributes) : requested;
 	const PreparedMarkdown prepared = prepareMarkdown(markdown, context.cjkEmphasis, context.mathPlaceholders);
 	const QByteArray utf8 = prepared.text.toUtf8();
-	const QList<RawHtmlPlan> rawHtmlPlans = utf8.contains('<') ? planRawHtml(utf8) : QList<RawHtmlPlan>{};
-	ImporterState state(document, cursor, style, context, prepared.inlineMath, rawHtmlPlans);
+	const auto plans = planRawHtml(utf8, pool);
+	if(!plans)
+	{
+		return fallback();
+	}
+	ImporterState state(document, cursor, style, context, prepared.inlineMath, *plans);
 
 	if(!prepared.text.isEmpty())
 	{
 		MD_PARSER parser{};
-		parser.abi_version = 0;
-		parser.flags = ParserFlags;
+		parser.bind_ref = &bindReference<ImporterState>;
 		parser.enter_block = &enterBlockCallback;
 		parser.leave_block = &leaveBlockCallback;
 		parser.enter_span = &enterSpanCallback;
 		parser.leave_span = &leaveSpanCallback;
 		parser.text = &textCallback;
-		const int rc = md_parse(utf8.constData(), static_cast<MD_SIZE>(utf8.size()), &parser, &state);
-		if(rc != 0)
-			qFatal("md_parse failed: %d", rc);
+		if(!parseLocal(utf8, parser, &state, pool) || !state.imageSpanStack.isEmpty() || state.nextRawHtmlPlan != plans->size())
+		{
+			return fallback();
+		}
 		state.flushTextBuffer();
 	}
 
@@ -1229,88 +1522,150 @@ ImportResult runImport(
 	return {std::move(state.anchors), nextBlockNumber, std::move(state.images)};
 }
 
+// The gallery needs occurrences even for rows which have never had a QML delegate.
+struct Index
+{
+	ReferenceBindings bindings;
+	const ImportContext& context;
+	const QList<InlineMathToken>& mathTokens;
+	const QList<RawHtmlPlan>& rawHtmlPlans;
+	qsizetype nextRawHtmlPlan = 0;
+	QList<InlineImageAnchor> images{};
+	QList<QString> links{};
+	InlineImageAnchor current{};
+	int depth = 0;
+	QString textBuffer{};
+	bool textBufferIsCode = false;
+
+	void writeText(const QString& text)
+	{
+		// QTextCursor::selectedText uses paragraph separators for embedded newlines.
+		if(text == u"\n" || text == u"\r")
+		{
+			current.alt += u'\u2029';
+		}
+		else
+		{
+			current.alt += text;
+		}
+	}
+
+	void formatHtml(RawHtmlPlan) {}
+
+	void flushTextBuffer()
+	{
+		emitInlineText(textBuffer, textBufferIsCode, context, mathTokens,
+			[this](QStringView text) { current.alt += text; },
+			[this](const InlineMathToken& token) { current.alt += token.fallback; });
+	}
+
+	int enter(MD_SPANTYPE type, void* detail)
+	{
+		flushTextBuffer();
+		if(type == MD_SPAN_A)
+		{
+			const auto href = bindings.href(*static_cast<const MD_SPAN_A_DETAIL*>(detail));
+			if(!href)
+			{
+				return -1;
+			}
+			links.append(*href);
+		}
+		if(type == MD_SPAN_IMG)
+		{
+			const auto& image = *static_cast<MD_SPAN_IMG_DETAIL*>(detail);
+			if(depth++ == 0)
+			{
+				if(!links.isEmpty())
+				{
+					current.outerHref = links.constLast();
+				}
+				return bindings.image(image, current) ? 0 : -1;
+			}
+			if(image.ref_slot && !bindings.lookup(image.ref_slot))
+			{
+				return -1;
+			}
+		}
+		return 0;
+	}
+
+	int leave(MD_SPANTYPE type)
+	{
+		flushTextBuffer();
+		if(type == MD_SPAN_A)
+		{
+			if(links.isEmpty())
+			{
+				return -1;
+			}
+			links.removeLast();
+		}
+		if(type == MD_SPAN_IMG && --depth == 0)
+		{
+			if(!current.src.isEmpty())
+			{
+				images.append(std::move(current));
+			}
+			current = {};
+		}
+		return depth < 0 ? -1 : 0;
+	}
+
+	int onText(MD_TEXTTYPE type, const MD_CHAR* text, MD_SIZE size)
+	{
+		if(size == 0)
+		{
+			return 0;
+		}
+		if(depth == 0)
+		{
+			if(type == MD_TEXT_HTML && ++nextRawHtmlPlan > rawHtmlPlans.size())
+			{
+				return -1;
+			}
+			return 0;
+		}
+		return inlineText(*this, type, text, size);
+	}
+};
+
 } // namespace
 
-QString imageReferenceDefinitions(QStringView part)
+QList<InlineImageAnchor> imageIndex(const QString& text, const ImageReferences& references)
 {
-	if(!part.contains(u"]:"))
+	auto* pool = references.pool.get();
+	++pool->stats.indexCalls;
+	if(!pool->ensureReady())
 	{
 		return {};
 	}
-	QString definitions;
-	MD_PARSER parser{};
-	parser.flags = ParserFlags & ~static_cast<unsigned>(MD_FLAG_NOHTMLBLOCKS);
-	parser.enter_block = parser.leave_block = [](MD_BLOCKTYPE, void*, void*) { return 0; };
-	parser.enter_span = parser.leave_span = [](MD_SPANTYPE, void*, void*) { return 0; };
-	parser.text = [](MD_TEXTTYPE, const MD_CHAR*, MD_SIZE, void*) { return 0; };
-	parser.ref_definition_line = [](const MD_CHAR* line, MD_SIZE size, void* data) {
-		*static_cast<QString*>(data) += QString::fromUtf8(line, size) + u'\n';
-	};
-	const QByteArray utf8 = part.toUtf8();
-	const int rc = md_parse(utf8.constData(), static_cast<MD_SIZE>(utf8.size()), &parser, &definitions);
-	if(rc != 0)
-	{
-		qFatal("md_parse failed: %d", rc);
-	}
-	return definitions;
-}
-
-// The gallery needs occurrences even for rows which have never had a QML delegate.
-QList<InlineImageAnchor> imageIndex(const QString& text, const ImageReferences& references)
-{
-	const QString source = references.source(text);
-	const ImportContext context = importContextFor(source);
-	const PreparedMarkdown prepared = prepareMarkdown(source, context.cjkEmphasis, context.mathPlaceholders);
+	const auto context = previewContextFor(text, references.pool);
+	const auto prepared = prepareMarkdown(text, context.cjkEmphasis, context.mathPlaceholders);
 	const QByteArray utf8 = prepared.text.toUtf8();
-	struct Index
+	const auto plans = planRawHtml(utf8, pool);
+	if(!plans)
 	{
-		QSet<QString>& pool;
-		QList<InlineImageAnchor> images{};
-		int depth = 0;
-		bool cjk;
-	};
-	Index state{*references.pool, {}, 0, context.cjkEmphasis};
+		return {};
+	}
+	Index state{ReferenceBindings(pool), context, prepared.inlineMath, *plans};
 	MD_PARSER parser{};
-	parser.flags = ParserFlags;
+	parser.bind_ref = &bindReference<Index>;
 	parser.enter_block = parser.leave_block = [](MD_BLOCKTYPE, void*, void*) { return 0; };
 	parser.enter_span = [](MD_SPANTYPE type, void* detail, void* data) {
-		auto& index = *static_cast<Index*>(data);
-		if(type == MD_SPAN_IMG && ++index.depth == 1)
-		{
-			const auto& attr = static_cast<MD_SPAN_IMG_DETAIL*>(detail)->src;
-			InlineImageAnchor image;
-			image.src = *index.pool.insert(resolveAttribute(attr));
-			index.images.append(std::move(image));
-		}
-		return 0;
+		return guarded([&] { return static_cast<Index*>(data)->enter(type, detail); });
 	};
 	parser.leave_span = [](MD_SPANTYPE type, void*, void* data) {
-		auto& index = *static_cast<Index*>(data);
-		if(type == MD_SPAN_IMG && --index.depth == 0 && index.images.last().src.isEmpty())
-		{
-			index.images.removeLast();
-		}
-		return 0;
+		return guarded([&] { return static_cast<Index*>(data)->leave(type); });
 	};
-	parser.text = [](MD_TEXTTYPE type, const MD_CHAR* chars, MD_SIZE length, void* data) {
-		auto& index = *static_cast<Index*>(data);
-		if(index.depth > 0)
-		{
-			QString chunk = type == MD_TEXT_ENTITY ? decodeEntity(chars, length) : QString::fromUtf8(chars, length);
-			if(index.cjk)
-			{
-				chunk.remove(CjkEmphasisSentinel);
-			}
-			index.images.last().alt += chunk;
-		}
-		return 0;
+	parser.text = [](MD_TEXTTYPE type, const MD_CHAR* chars, MD_SIZE size, void* data) {
+		return guarded([&] { return static_cast<Index*>(data)->onText(type, chars, size); });
 	};
-	const int rc = md_parse(utf8.constData(), static_cast<MD_SIZE>(utf8.size()), &parser, &state);
-	if(rc != 0)
+	if(!parseLocal(utf8, parser, &state, pool) || state.depth != 0 || !state.links.isEmpty() || state.nextRawHtmlPlan != plans->size())
 	{
-		qFatal("md_parse failed: %d", rc);
+		return {};
 	}
-	return state.images;
+	return std::move(state.images);
 }
 
 ImportContext importContextFor(QStringView wholeSource)

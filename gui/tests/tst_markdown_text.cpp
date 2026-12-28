@@ -1,6 +1,8 @@
 #include "session/markdown_text.h"
 #include "session/markdown_importer.h"
 #include "session/stream_commit.h"
+#include "session/preview_image.h"
+#include "../third_party/md4c/md4c.h"
 
 #include <QColor>
 #include <QFont>
@@ -11,6 +13,7 @@
 #include <QGuiApplication>
 #include <QRandomGenerator>
 #include <QTextBlock>
+#include <QTextCursor>
 #include <QTextDocument>
 #include <QTextFragment>
 #include <QTextFrame>
@@ -25,6 +28,9 @@ using namespace Qt::StringLiterals;
 using refgui::session::appendMarkdown;
 using refgui::session::CjkEmphasisSentinel;
 using refgui::session::findSafeCommitOffset;
+using refgui::session::imageIndex;
+using refgui::session::ImageReferences;
+using refgui::session::previewId;
 using refgui::session::ImportContext;
 using refgui::session::importContextFor;
 using refgui::session::importMarkdown;
@@ -64,6 +70,11 @@ private slots:
 	void codeSpanInheritsDefaultBold();
 	void imagesBecomeLinks();
 	void recordsOnlyImageSpans();
+	void boundsEmptyImageLabels();
+	void matchesIndexedImageAlt();
+	void reusesReferenceBindings();
+	void parserReferenceModes();
+	void previewIdBindsToSource();
 	void rawHtmlIsText();
 	void singleTildeStaysLiteral();
 	void bareBreakTagBecomesLineBreak();
@@ -954,8 +965,9 @@ void TestMarkdownText::recordsOnlyImageSpans()
 	QCOMPARE(quoted.inlineImages.size(), 1);
 	QCOMPARE(quoted.inlineImages.first().src, u"./O'Brien(甲&乙).png"_s);
 	const QString large(8192, u'x');
-	const refgui::session::ImageReferences references{u"[i]: "_s + large + u" \""_s + large + u"\"\n[o]: https://example.org/"_s + large + u'\n'};
 	const QString cellText = u"[![][i]][o]"_s;
+	const ImageReferences references{cellText + u"\n\n[i]: "_s + large + u" \""_s + large + u"\"\n[o]: https://example.org/"_s + large + u'\n', u"version"_s};
+	QCOMPARE(references.source(cellText), cellText);
 	const auto renderCell = [&] {
 		const QString source = references.source(cellText);
 		auto context = importContextFor(source);
@@ -967,15 +979,21 @@ void TestMarkdownText::recordsOnlyImageSpans()
 	QCOMPARE(one.size(), 1);
 	QCOMPARE(two.size(), 1);
 	QCOMPARE(doc.toPlainText().size(), 1);
+	QCOMPARE(doc.toPlainText(), u"\uFFFC"_s);
+	QCOMPARE(one.first().outerHref, u"https://example.org/"_s + large);
+	QCOMPARE(one.first().title, large);
 	QVERIFY(one.first().src.constData() == two.first().src.constData());
 	QVERIFY(one.first().title.constData() == two.first().title.constData());
 	QVERIFY(one.first().outerHref.constData() == two.first().outerHref.constData());
 	const auto indexed = refgui::session::imageIndex(cellText, references);
 	QCOMPARE(indexed.size(), 1);
 	QCOMPARE(indexed.first().src, one.first().src);
-	const QString defs = refgui::session::imageReferenceDefinitions(u"```\n[r]: code\n```\n\n[r]: first\n[r]: last");
-	const QString cell = defs + u"\n![b][r] ![no][missing]"_s;
-	const auto refs = importMarkdown(&doc, cell, testStyle(), importContextFor(cell));
+	const QString cell = u"![b][r] ![no][missing]"_s;
+	const ImageReferences defs{cell + u"\n\n```\n[r]: code\n```\n\n[r]: first\n[r]: last"_s, u"defs"_s};
+	const auto index = imageIndex(cell, defs);
+	QCOMPARE(index.size(), 1);
+	QCOMPARE(index.first().src, u"first"_s);
+	const auto refs = importMarkdown(&doc, cell, testStyle(), {true, true, defs.pool});
 	QCOMPARE(refs.inlineImages.size(), 1);
 	QCOMPARE(refs.inlineImages.first().src, u"first"_s);
 	const QString wrapped = u"[![**one** ![two](nested)](abc \"title\")](https://example.org) $x$"_s;
@@ -987,6 +1005,319 @@ void TestMarkdownText::recordsOnlyImageSpans()
 	QCOMPARE(image.alt, u"one two"_s);
 	QCOMPARE(image.outerHref, u"https://example.org"_s);
 	QCOMPARE(result.inlineMath.size(), 1);
+}
+
+void TestMarkdownText::boundsEmptyImageLabels()
+{
+	QTextDocument doc;
+	for(int length : {127, 128, 129})
+	{
+		const QString src(length, u'x');
+		const QString label = length <= 128 ? src : u"Image"_s;
+		const QString alt(200, u'a');
+		const QString input = u"L ![]("_s + src + u") !["_s + alt + u"](a) R"_s;
+		const auto result = importMarkdown(&doc, input, testStyle(), importContextFor(input));
+		QCOMPARE(doc.toPlainText(), u"L "_s + label + u' ' + alt + u" R"_s);
+		QCOMPARE(result.inlineImages.size(), 2);
+		QCOMPARE(result.inlineImages.first().length, label.size());
+		QVERIFY(result.inlineImages.first().alt.isEmpty());
+		QCOMPARE(result.inlineImages.last().alt, alt);
+		QCOMPARE(anchorHrefAt(doc, label), src);
+		QCOMPARE(imagesInDocument(doc), 0);
+	}
+
+	const QString prefix(256 * 1024, u'x');
+	const QString src = prefix + u"(&)"_s;
+	const QString input = u"L "_s + u"![][r] "_s.repeated(1000) + u"R\n\n[r]: "_s + prefix + u"\\(&amp;\\) \"t&amp;\""_s;
+	const ImageReferences refs(input, u"long"_s);
+	for(bool preview : {true, false, true})
+	{
+		auto context = importContextFor(input);
+		if(preview)
+		{
+			context.previewAttributes = refs.pool;
+		}
+		const auto result = importMarkdown(&doc, input, testStyle(), context);
+		const QString label = preview ? u"\uFFFC"_s : u"Image"_s;
+		QCOMPARE(result.inlineImages.size(), 1000);
+		QVERIFY(doc.characterCount() <= 4 + 1000 * 129);
+		QCOMPARE(doc.toPlainText(), u"L "_s + (label + u' ').repeated(1000) + u'R');
+		QCOMPARE(imagesInDocument(doc), 0);
+		QCOMPARE(anchorHrefAt(doc, label), src);
+		const auto& first = result.inlineImages.first();
+		QCOMPARE(first.src, src);
+		QCOMPARE(first.title, u"t&"_s);
+		int position = 2;
+		for(const auto& image : result.inlineImages)
+		{
+			QVERIFY(image.src.constData() == first.src.constData());
+			QVERIFY(image.title.constData() == first.title.constData());
+			QVERIFY(image.alt.isEmpty());
+			QCOMPARE(image.start, position);
+			QCOMPARE(image.length, label.size());
+			position += image.length + 1;
+		}
+	}
+	QCOMPARE(refs.stats().definitionBinds, 1ULL);
+	QCOMPARE(refs.stats().definitionDigests, 1ULL);
+}
+
+void TestMarkdownText::matchesIndexedImageAlt()
+{
+	QTextDocument doc;
+	const auto check = [&](const QString& input, const QStringList& expected, int mathCount) {
+		const ImageReferences refs(input, u"alt"_s);
+		const auto index = imageIndex(input, refs);
+		const auto result = importMarkdown(&doc, input, testStyle(), {true, true, refs.pool});
+		QCOMPARE(index.size(), expected.size());
+		QCOMPARE(result.inlineImages.size(), expected.size());
+		QTextCursor cursor(&doc);
+		qsizetype replacements = 0;
+		int end = 0;
+		for(qsizetype i = 0; i < expected.size(); ++i)
+		{
+			const auto& image = result.inlineImages.at(i);
+			QCOMPARE(index.at(i).src, image.src);
+			QCOMPARE(index.at(i).alt, expected.at(i));
+			QCOMPARE(image.alt, expected.at(i));
+			QVERIFY(image.start >= end);
+			end = image.start + image.length;
+			cursor.setPosition(image.start);
+			cursor.setPosition(end, QTextCursor::KeepAnchor);
+			if(image.alt.isEmpty())
+			{
+				++replacements;
+				QCOMPARE(image.length, 1);
+				QCOMPARE(cursor.selectedText(), u"\uFFFC"_s);
+			}
+			else
+			{
+				QCOMPARE(cursor.selectedText(), image.alt);
+			}
+		}
+		QCOMPARE(doc.toPlainText().count(u'\uFFFC'), replacements);
+		QCOMPARE(result.inlineMath.size(), mathCount);
+		for(const auto& math : result.inlineMath)
+		{
+			cursor.setPosition(math.start);
+			cursor.setPosition(math.start + math.length, QTextCursor::KeepAnchor);
+			QCOMPARE(cursor.selectedText(), math.tex == u"x^2" ? u"x²"_s : math.tex);
+		}
+	};
+	check(u"![]() ![](<>) ![前![](b)后](a) ![![](b)](c) ![![内](b)]() ![有字]()"_s, {u"前后"_s, QString()}, 0);
+	QVERIFY(doc.toPlainText().contains(u"内 有字"));
+	QVERIFY(!firstCharFormatFor(doc, u"内"_s).isAnchor());
+	QCOMPARE(anchorHrefAt(doc, u"前后"_s), u"a"_s);
+	const auto plain = importMarkdown(&doc, u"![]() ![前![](b)后](a) ![![内](b)]()"_s, testStyle(), {});
+	QCOMPARE(plain.inlineImages.size(), 1);
+	QCOMPARE(doc.toPlainText(), u" 前后 内"_s);
+	QVERIFY(!firstCharFormatFor(doc, u"内"_s).isAnchor());
+	check(u"$p$ ![$x^2$](a) [![$x^2$ $y$](b)](outer) $q$"_s, {u"x²"_s, u"x² y"_s}, 5);
+	check(u"![$x$]\n\n[$x$]: a"_s, {u"$x$"_s}, 0);
+	check(u"<i>out</i> ![**中文** `x` &amp; <b>bold</b><br>ok <z>](a)"_s, {u"中文 x & bold\u2028ok <z>"_s}, 0);
+	check(u"![soft\nbreak  \nhard](a) ![a\0b](b)"_s, {u"soft break\u2028hard"_s, u"a\uFFFDb"_s}, 0);
+	check(u"![\uE000\uE010\uE001 $x$ \u2CF9](a)"_s, {u"\uE000\uE010\uE001 $x$ \u2CF9"_s}, 0);
+	check(u"$x$ ![&#xE000;&#xE010;&#xE001;&#x2CF9;](a)"_s, {u"\uE000\uE010\uE001\u2CF9"_s}, 1);
+	const QString cell = u"![$x^2$](a)"_s;
+	const ImageReferences other{u"\uE000\n\n[r]: a"_s, u"other"_s};
+	const ImageReferences collision{u"[r]: a \"\uE000\""_s, u"collision"_s};
+	const auto expanded = imageIndex(cell, other);
+	const auto literal = imageIndex(cell, collision);
+	QCOMPARE(expanded.size(), 1);
+	QCOMPARE(literal.size(), 1);
+	QCOMPARE(expanded.first().alt, u"x²"_s);
+	QCOMPARE(literal.first().alt, u"$x^2$"_s);
+	const auto original = imageIndex(u"![a\uFFFCb](src)"_s, {});
+	QCOMPARE(original.size(), 1);
+	QCOMPARE(original.first().alt, u"a\uFFFCb"_s);
+}
+
+void TestMarkdownText::reusesReferenceBindings()
+{
+	QTextDocument doc;
+	for(int pass = 0; pass < 12; ++pass)
+	{
+		const QString suffix = QString::number(pass);
+		const ImageReferences refs{u"```\n[r]: code\n```\n\n<div>\n[r]: html\n</div>\n\n"_s
+			+ u"[r]: first \"one\ntwo\"\n[R]: duplicate\n[Ä\n  B]: folded\n\n> [q]: quote\n\n- [l]: list\n\n[wrap]: out"_s + suffix, suffix};
+		const QString cell = u"[plain][r] [![<i>img</i>][R]][wrap] ![r][] ![r] ![U][ä   b] ![q] ![l] ![x][local] <https://example.org/>\n\n[r]: shadow\n[local]: here"_s;
+		const auto index = imageIndex(cell, refs);
+		const auto result = importMarkdown(&doc, cell, testStyle(), {true, true, refs.pool});
+		const QStringList expected{u"first"_s, u"first"_s, u"first"_s, u"folded"_s, u"quote"_s, u"list"_s, u"here"_s};
+		QCOMPARE(result.inlineImages.size(), expected.size());
+		QCOMPARE(index.size(), expected.size());
+		for(qsizetype i = 0; i < expected.size(); ++i)
+		{
+			QCOMPARE(result.inlineImages.at(i).src, expected.at(i));
+			QCOMPARE(index.at(i).src, expected.at(i));
+		}
+		QCOMPARE(anchorHrefAt(doc, u"plain"_s), u"first"_s);
+		QCOMPARE(anchorHrefAt(doc, u"example.org"_s), u"https://example.org/"_s);
+		QCOMPARE(result.inlineImages.first().outerHref, u"out"_s + suffix);
+		QCOMPARE(index.first().outerHref, result.inlineImages.first().outerHref);
+		QCOMPARE(index.first().alt, u"img"_s);
+		QCOMPARE(index.first().title, u"one\ntwo"_s);
+		const auto again = imageIndex(u"![r] ![a][Ä B]"_s, refs);
+		QCOMPARE(again.size(), 2);
+		QVERIFY(again.first().title.constData() == index.first().title.constData());
+		QCOMPARE(again.last().src, u"folded"_s);
+		QCOMPARE(refs.stats().collections, 1ULL);
+		QCOMPARE(refs.stats().definitionBinds, 7ULL); // Five shared, one local per consumer.
+	}
+}
+
+void TestMarkdownText::parserReferenceModes()
+{
+	const QByteArray dest(4096, 'd');
+	const QByteArray defs = "[r]: " + dest + " \"first\"\n[R]: ignored\n\n";
+	const QByteArray cell = "![img][R] [txt][r] ![d](direct) <https://example.org/>";
+	const QByteArray input = defs + cell;
+	struct Trace
+	{
+		QByteArrayView dest;
+		int expectedSlot = 0;
+		int events = 0;
+		int binds = 0;
+		int definitions = 0;
+		int doc = 0;
+	};
+	MD_PARSER parser{};
+	parser.enter_block = parser.leave_block = [](MD_BLOCKTYPE type, void*, void* data) {
+		if(type == MD_BLOCK_DOC)
+		{
+			++static_cast<Trace*>(data)->doc;
+		}
+		return 0;
+	};
+	parser.text = [](MD_TEXTTYPE, const MD_CHAR*, MD_SIZE, void*) { return 0; };
+	parser.ref_definition_line = [](const MD_CHAR*, MD_SIZE, void* data) { ++static_cast<Trace*>(data)->definitions; };
+	parser.enter_span = parser.leave_span = [](MD_SPANTYPE type, void* detail, void* data) {
+		auto& trace = *static_cast<Trace*>(data);
+		const int event = trace.events++ / 2;
+		const bool image = type == MD_SPAN_IMG;
+		if(type != ((event == 0 || event == 2) ? MD_SPAN_IMG : MD_SPAN_A))
+		{
+			return -1;
+		}
+		const auto* a = static_cast<const MD_SPAN_A_DETAIL*>(detail);
+		const auto* img = static_cast<const MD_SPAN_IMG_DETAIL*>(detail);
+		const int slot = image ? img->ref_slot : a->ref_slot;
+		const auto& href = image ? img->src : a->href;
+		const auto& title = image ? img->title : a->title;
+		if(slot != (event < 2 ? trace.expectedSlot : 0) || (!image && (a->is_autolink != 0) != (event == 3)))
+		{
+			return -1;
+		}
+		if(slot != 0)
+		{
+			return !href.text && !href.size && !title.text && !title.size ? 0 : -1;
+		}
+		const QByteArrayView actual(href.text, href.size);
+		if(event < 2)
+		{
+			return actual == trace.dest && QByteArrayView(title.text, title.size) == "first" ? 0 : -1;
+		}
+		return actual == (event == 2 ? "direct" : "https://example.org/") ? 0 : -1;
+	};
+	const auto parse = [&](const QByteArray& bytes, Trace& trace) {
+		return md_parse(bytes.constData(), static_cast<MD_SIZE>(bytes.size()), &parser, &trace);
+	};
+	Trace original{dest};
+	QCOMPARE(parse(input, original), 0);
+	QCOMPARE(original.events, 8);
+	QCOMPARE(original.definitions, 2);
+	parser.bind_ref = [](int index, const MD_ATTRIBUTE* href, const MD_ATTRIBUTE* title, void* data) {
+		auto& trace = *static_cast<Trace*>(data);
+		++trace.binds;
+		return index == 0 && QByteArrayView(href->text, href->size) == trace.dest
+			&& QByteArrayView(title->text, title->size) == "first" ? 0 : -1;
+	};
+	Trace local{dest, -1};
+	QCOMPARE(parse(input, local), 0);
+	QCOMPARE(local.binds, 1);
+	QCOMPARE(local.events, original.events);
+	Trace collected{dest};
+	MD_REF_TABLE* table = nullptr;
+	parser.collect_refs = &table;
+	QCOMPARE(parse(input, collected), 0);
+	std::unique_ptr<MD_REF_TABLE, decltype(&md_free_ref_table)> owner(table, md_free_ref_table);
+	QVERIFY(owner);
+	QCOMPARE(collected.doc, 2);
+	QCOMPARE(collected.definitions, 2);
+	QCOMPARE(collected.events, 0);
+	QCOMPARE(collected.binds, 1);
+	parser.collect_refs = nullptr;
+	parser.shared_refs = owner.get();
+	Trace borrowed{dest, 1};
+	QCOMPARE(parse(cell, borrowed), 0);
+	QCOMPARE(borrowed.events, original.events);
+	QCOMPARE(borrowed.binds, 0);
+	Trace shadowed{dest, 1};
+	QCOMPARE(parse(input, shadowed), 0);
+	QCOMPARE(shadowed.events, original.events);
+	QCOMPARE(shadowed.definitions, 2);
+	QCOMPARE(shadowed.binds, 0);
+	parser.collect_refs = &table;
+	QCOMPARE(parse(input, collected), -1);
+	QVERIFY(!table);
+	parser.collect_refs = nullptr;
+	parser.bind_ref = nullptr;
+	QCOMPARE(parse(cell, borrowed), -1);
+	parser.shared_refs = nullptr;
+	parser.collect_refs = &table;
+	QCOMPARE(parse(input, collected), -1);
+	QVERIFY(!table);
+	parser.bind_ref = [](int, const MD_ATTRIBUTE*, const MD_ATTRIBUTE*, void*) { return -1; };
+	QCOMPARE(parse(input, collected), -1);
+	QVERIFY(!table);
+	parser.bind_ref = [](int index, const MD_ATTRIBUTE*, const MD_ATTRIBUTE*, void*) { return index == 0 ? 0 : -1; };
+	const QByteArray partial = "[one]: a&amp;b \"one\ntwo\"\n[two\nlines]: c&amp;d";
+	QCOMPARE(parse(partial, collected), -1);
+	QVERIFY(!table);
+	QCOMPARE(parse(cell, collected), 0);
+	QVERIFY(table);
+	md_free_ref_table(table);
+	md_free_ref_table(nullptr);
+}
+
+void TestMarkdownText::previewIdBindsToSource()
+{
+	const QString mid = u"a:b"_s;
+	const QString known = u"a:b:m2:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"_s;
+	const auto direct = imageIndex(u"![](abc)"_s, {});
+	QCOMPARE(direct.size(), 1);
+	QVERIFY(!direct.first().boundSource);
+	QCOMPARE(previewId(mid, 2, direct.first()), known);
+	const QString cell = u"![x][r] ![][R]"_s;
+	const QString longPart(32768, u'中');
+	for(bool indexFirst : {true, false})
+	{
+		const QString src = indexFirst ? u"abc"_s : longPart + u"&(%2F)"_s;
+		const QString raw = indexFirst ? u"abc"_s : longPart + u"&amp;\\(%2F\\)"_s;
+		const ImageReferences refs{cell + u"\n\n[r]: "_s + raw, raw};
+		QTextDocument doc;
+		const auto render = [&] { return importMarkdown(&doc, cell, testStyle(), {true, true, refs.pool}).inlineImages; };
+		const auto first = indexFirst ? imageIndex(cell, refs) : render();
+		const auto second = indexFirst ? render() : imageIndex(cell, refs);
+		QCOMPARE(first.size(), 2);
+		QCOMPARE(second.size(), 2);
+		const auto& anchor = first.first();
+		QVERIFY(anchor.boundSource);
+		QVERIFY(anchor.boundSource == first.last().boundSource);
+		QVERIFY(anchor.boundSource == second.last().boundSource);
+		QCOMPARE(anchor.src, src);
+		QCOMPARE(previewId(mid, 2, anchor), indexFirst ? known : previewId(mid, 2, src));
+		QCOMPARE(previewId(mid, 3, anchor), previewId(mid, 3, src));
+		QCOMPARE(previewId(u"other"_s, 2, anchor), previewId(u"other"_s, 2, src));
+		auto changed = anchor;
+		changed.src[0] = u'z';
+		QCOMPARE(previewId(mid, 2, changed), previewId(mid, 2, changed.src));
+		QVERIFY(previewId(mid, 2, changed) != previewId(mid, 2, anchor));
+		changed.src = QString(64, u'f');
+		QCOMPARE(previewId(mid, 2, changed), previewId(mid, 2, changed.src));
+		QCOMPARE(refs.stats().definitionBinds, 1ULL);
+		QCOMPARE(refs.stats().definitionDigests, 1ULL);
+	}
 }
 
 void TestMarkdownText::imagesBecomeLinks()

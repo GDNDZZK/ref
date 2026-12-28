@@ -284,6 +284,7 @@ typedef struct MD_BLOCK_TD_DETAIL {
 typedef struct MD_SPAN_A_DETAIL {
     MD_ATTRIBUTE href;
     MD_ATTRIBUTE title;
+    int ref_slot;               /* Local extension; see MD_PARSER::bind_ref. */
     int is_autolink;            /* nonzero if this is an autolink */
 } MD_SPAN_A_DETAIL;
 
@@ -291,6 +292,7 @@ typedef struct MD_SPAN_A_DETAIL {
 typedef struct MD_SPAN_IMG_DETAIL {
     MD_ATTRIBUTE src;
     MD_ATTRIBUTE title;
+    int ref_slot;               /* Same prefix as MD_SPAN_A_DETAIL. */
 } MD_SPAN_IMG_DETAIL;
 
 /* Detailed info for MD_SPAN_WIKILINK. */
@@ -333,6 +335,9 @@ typedef struct MD_SPAN_WIKILINK {
  */
 #define MD_DIALECT_COMMONMARK               0
 #define MD_DIALECT_GITHUB                   (MD_FLAG_PERMISSIVEAUTOLINKS | MD_FLAG_TABLES | MD_FLAG_STRIKETHROUGH | MD_FLAG_TASKLISTS)
+
+typedef struct MD_REF_TABLE_tag MD_REF_TABLE;
+
 
 /* Parser structure.
  */
@@ -384,6 +389,22 @@ typedef struct MD_PARSER {
     /* Local extension: report lines of valid reference definitions without
      * list or quote prefixes, in document order. Optional (may be NULL). */
     void (*ref_definition_line)(const MD_CHAR*, MD_SIZE, void* userdata);
+
+    /* Local extension. Zero-initialize to retain normal rendering.
+     * collect_refs: only analyze blocks, reporting DOC and definitions;
+     * on success returns an owned table borrowing the immutable input.
+     * shared_refs: borrow a collected table during rendering; its labels
+     * take precedence over local definitions. These modes are exclusive
+     * and both require bind_ref (also usable alone for local bindings).
+     *
+     * bind_ref gets each winning local definition once; copy attributes
+     * before returning 0 (or -1 on failure). Indexes may have gaps.
+     * A/IMG ref_slot = index+1 for shared, -(index+1) for local bindings;
+     * in both cases attributes are omitted, on enter AND leave. Slot 0
+     * means normal attributes, including inline links and autolinks. */
+    MD_REF_TABLE** collect_refs;
+    const MD_REF_TABLE* shared_refs;
+    int (*bind_ref)(int index, const MD_ATTRIBUTE* dest, const MD_ATTRIBUTE* title, void* userdata);
 } MD_PARSER;
 
 
@@ -402,6 +423,9 @@ typedef MD_PARSER MD_RENDERER;
  * returning non-zero, the return value of the callback is returned.
  */
 int md_parse(const MD_CHAR* text, MD_SIZE size, const MD_PARSER* parser, void* userdata);
+
+/* Release before freeing the input of the collecting md_parse(). NULL is safe. */
+void md_free_ref_table(MD_REF_TABLE* table);
 
 
 #ifdef __cplusplus

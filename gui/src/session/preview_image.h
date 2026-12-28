@@ -21,6 +21,9 @@ inline QString previewId(const QString& messageId, int partIndex, const QString&
 	return previewPart(messageId, partIndex) + u':' + QString::fromLatin1(digest);
 }
 
+struct InlineImageAnchor;
+QString previewId(const QString& messageId, int partIndex, const InlineImageAnchor& anchor);
+
 inline QVariantMap previewPicture(const QVariantMap& context, const QString& id, const QString& name, int cell, qsizetype occurrence)
 {
 	using namespace Qt::StringLiterals;

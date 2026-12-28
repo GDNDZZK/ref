@@ -597,40 +597,60 @@ ConversationModel::Built ConversationModel::buildNodes(const QList<proto::Messag
 	return built;
 }
 
+namespace
+{
+
+using PreviewRows = QHash<QString, const Block*>;
+
+QString previewKey(const Block& row)
+{
+	return previewPart(row.messageId, row.partIndex) + u':' + row.previewContext.value(u"segment"_s).toString();
+}
+
+void inheritPreview(Block& row, PreviewRows& previous)
+{
+	if(row.previewContext.isEmpty())
+	{
+		return;
+	}
+	const auto it = previous.find(previewKey(row));
+	if(it == previous.end())
+	{
+		return;
+	}
+	const Block& old = *it.value();
+	if(old.kind == row.kind && old.content == row.content && old.previewContext == row.previewContext)
+	{
+		row.previewContext = old.previewContext;
+		row.previewImages = old.previewImages;
+		previous.erase(it);
+	}
+}
+
+} // namespace
+
 // Undo and jumps replace history without going through removeMessage or either trim path.
 ConversationModel::DiscardedImages ConversationModel::reconcileImages(QList<Block>& rows) const
 {
 	QSet<QString> removed;
-	QHash<QString, const Block*> previews;
-	const auto key = [](const Block& row) {
-		return row.messageId + u':' + QString::number(row.partIndex) + u':' + row.previewContext.value(u"segment"_s).toString();
-	};
+	PreviewRows previews;
 	for(const Block& row : std::as_const(m_rows))
 	{
 		removed.insert(row.messageId);
-		if(!row.previewContext.isEmpty() && !m_pacing.contains({row.messageId, row.partIndex}))
+		if(!row.previewContext.isEmpty())
 		{
-			previews.insert(key(row), &row);
+			previews.insert(previewKey(row), &row);
 		}
 	}
 	for(Block& row : rows)
 	{
 		removed.remove(row.messageId);
-		if(row.previewContext.isEmpty())
-		{
-			continue;
-		}
-		const Block* old = previews.value(key(row));
-		if(old && old->content == row.content && old->previewContext == row.previewContext)
-		{
-			row.previewImages = old->previewImages;
-			previews.remove(key(row));
-		}
+		inheritPreview(row, previews);
 	}
 	QSet<QString> parts;
 	for(const Block* old : std::as_const(previews))
 	{
-		if(!removed.contains(old->messageId))
+		if(!removed.contains(old->messageId) && !m_pacing.contains({old->messageId, old->partIndex}))
 		{
 			parts.insert(previewPart(old->messageId, old->partIndex));
 		}
@@ -1689,24 +1709,34 @@ void ConversationModel::updateAfterPartChange(qsizetype messageIndex, qsizetype 
 	refresh(messageIndex); // a new part ends the streaming of the one before
 }
 
-void ConversationModel::replaceRows(qsizetype first, qsizetype oldCount, const QList<Block>& fresh)
+void ConversationModel::replaceRows(qsizetype first, qsizetype oldCount, const QList<Block>& incoming)
 {
+	// Match before mutating m_rows: inserting an earlier fence may shift an entire later part.
+	QList<Block> fresh = incoming;
+	PreviewRows previews;
 	const qsizetype common = std::min(oldCount, fresh.size());
 	QSet<QString> discarded;
 	bool galleryChanged = false;
 	for(qsizetype i = 0; i < oldCount; ++i)
 	{
 		const Block& old = m_rows.at(first + i);
-		if(old.previewContext.isEmpty() || m_pacing.contains({old.messageId, old.partIndex}))
+		if(!old.previewContext.isEmpty())
 		{
-			continue;
+			previews.insert(previewKey(old), &old);
 		}
-		const auto sameVersion = [&](const Block& next) {
-			return old.partIndex == next.partIndex && old.previewContext == next.previewContext;
-		};
-		if((i >= common || !sameVersion(fresh.at(i))) && !std::ranges::any_of(fresh, sameVersion))
+	}
+	if(!previews.isEmpty())
+	{
+		for(Block& row : fresh)
 		{
-			discarded.insert(previewPart(old.messageId, old.partIndex));
+			inheritPreview(row, previews);
+		}
+		for(const Block* old : std::as_const(previews))
+		{
+			if(!m_pacing.contains({old->messageId, old->partIndex}))
+			{
+				discarded.insert(previewPart(old->messageId, old->partIndex));
+			}
 		}
 	}
 	for(qsizetype i = 0; i < common; ++i)
@@ -1720,10 +1750,6 @@ void ConversationModel::replaceRows(qsizetype first, qsizetype oldCount, const Q
 		   && row.toolName == previous.toolName && row.inputJson == previous.inputJson)
 		{
 			row.richBlocksCache = previous.richBlocksCache;
-			if(row.partIndex == previous.partIndex && row.previewContext == previous.previewContext)
-			{
-				row.previewImages = previous.previewImages;
-			}
 		}
 		const QList<int> roles = changedRoles(previous, row);
 		if(roles.isEmpty())
@@ -1838,7 +1864,7 @@ namespace
 
 void indexCell(const Block& block, int cell, const QString& text)
 {
-	if(!text.contains(u"![") || block.previewImages.contains(cell))
+	if(block.previewImages.contains(cell) || !text.contains(u"!["))
 	{
 		return;
 	}
@@ -1847,7 +1873,7 @@ void indexCell(const Block& block, int cell, const QString& text)
 	QVariantList entries;
 	for(const auto& image : images)
 	{
-		const QString id = previewId(block.messageId, static_cast<int>(block.partIndex), image.src);
+		const QString id = previewId(block.messageId, static_cast<int>(block.partIndex), image);
 		const QString name = image.alt.isEmpty() ? QCoreApplication::translate("MarkdownDocument", "Image") : image.alt;
 		entries.append(previewPicture(block.previewContext, id, name, cell, entries.size()));
 	}
@@ -1891,7 +1917,7 @@ QVariantList ConversationModel::allImages(bool previews) const
 			continue;
 		}
 		indexPreviews(block);
-		for(const QVariantList& cell : block.previewImages)
+		for(const QVariantList& cell : std::as_const(block.previewImages))
 		{
 			list.append(cell);
 		}

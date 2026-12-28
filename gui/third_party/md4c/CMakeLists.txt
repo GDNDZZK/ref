@@ -1,7 +1,10 @@
-# Vendored md4c 0.5.2 with two local patches. Re-apply both when upgrading:
+# Vendored md4c 0.5.2. Re-apply these local patches when upgrading:
 # - md_collect_marks: only "~~" marks strikethrough (a single "~" stays text).
-# - MD_PARSER::ref_definition_line: share resolved reference definitions between split blocks.
-#   Local ABI only: always zero-initialize MD_PARSER and rebuild all callers.
+# - MD_PARSER::ref_definition_line: report definition lines without container prefixes.
+# - collect_refs/shared_refs/bind_ref: transfer dictionaries in md_parse, skip inline
+#   processing on collection, pass signed slots via link dummy marks to A/IMG details.
+#   Preserve attribute allocation failure cleanup and bucket-before-definition teardown.
+#   Local ABI only: always zero-initialize MD_PARSER and rebuild all callers together.
 # Source: https://github.com/mity/md4c/archive/refs/tags/release-0.5.2.tar.gz
 # Tarball SHA256: 55d0111d48fb11883aaee91465e642b8b640775a4d6993c2d0e7a8092758ef21
 

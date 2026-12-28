@@ -26,6 +26,8 @@
 #include "md4c.h"
 
 #include <limits.h>
+#include <stddef.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -259,6 +261,12 @@ struct MD_CTX_tag {
     int html_block_type;    /* For checking closing raw HTML condition. */
     int last_line_has_list_loosening_effect;
     int last_list_item_starts_with_two_blank_lines;
+};
+
+/* Local extension. Only the dictionary fields are populated; no scratch
+ * storage, callbacks or userdata outlive the collecting parse. */
+struct MD_REF_TABLE_tag {
+    MD_CTX lookup;
 };
 
 enum MD_LINETYPE_tag {
@@ -1435,16 +1443,15 @@ md_build_attr_append_substr(MD_CTX* ctx, MD_ATTRIBUTE_BUILD* build,
             MD_LOG("realloc() failed.");
             return -1;
         }
+        build->substr_types = new_substr_types;
         /* Note +1 to reserve space for final offset (== raw_size). */
         new_substr_offsets = (OFF*) realloc(build->substr_offsets,
                                     (build->substr_alloc+1) * sizeof(OFF));
         if(new_substr_offsets == NULL) {
             MD_LOG("realloc() failed.");
-            free(new_substr_types);
             return -1;
         }
 
-        build->substr_types = new_substr_types;
         build->substr_offsets = new_substr_offsets;
     }
 
@@ -1548,6 +1555,7 @@ md_build_attribute(MD_CTX* ctx, const CHAR* raw_text, SZ raw_size,
 
 abort:
     md_free_attribute(ctx, build);
+    memset(build, 0, sizeof(*build));  /* Caller may also clean up on abort. */
     return -1;
 }
 
@@ -1586,6 +1594,15 @@ struct MD_REF_DEF_tag {
     unsigned char label_needs_free : 1;
     unsigned char title_needs_free : 1;
 };
+
+/* A bucket can also point at a separately allocated collision list.
+ * Don't compare unrelated pointers with relational operators. */
+static int
+md_bucket_is_def(const MD_CTX* ctx, const void* bucket)
+{
+    return (uintptr_t)bucket >= (uintptr_t)ctx->ref_defs  &&
+           (uintptr_t)bucket < (uintptr_t)(ctx->ref_defs + ctx->n_ref_defs);
+}
 
 /* Label equivalence is quite complicated with regards to whitespace and case
  * folding. This complicates computing a hash of it as well as direct comparison
@@ -1740,7 +1757,7 @@ md_build_ref_def_hashtable(MD_CTX* ctx)
     if(ctx->n_ref_defs == 0)
         return 0;
 
-    ctx->ref_def_hashtable_size = (ctx->n_ref_defs * 5) / 4;
+    ctx->ref_def_hashtable_size = ctx->n_ref_defs + ctx->n_ref_defs / 4;
     ctx->ref_def_hashtable = malloc(ctx->ref_def_hashtable_size * sizeof(void*));
     if(ctx->ref_def_hashtable == NULL) {
         MD_LOG("malloc() failed.");
@@ -1768,7 +1785,7 @@ md_build_ref_def_hashtable(MD_CTX* ctx)
             continue;
         }
 
-        if(ctx->ref_defs <= (MD_REF_DEF*) bucket  &&  (MD_REF_DEF*) bucket < ctx->ref_defs + ctx->n_ref_defs) {
+        if(md_bucket_is_def(ctx, bucket)) {
             /* The bucket already contains one ref. def. Lets see whether it
              * is the same label (ref. def. duplicate) or different one
              * (hash conflict). */
@@ -1824,7 +1841,7 @@ md_build_ref_def_hashtable(MD_CTX* ctx)
 
         if(bucket == NULL)
             continue;
-        if(ctx->ref_defs <= (MD_REF_DEF*) bucket  &&  (MD_REF_DEF*) bucket < ctx->ref_defs + ctx->n_ref_defs)
+        if(md_bucket_is_def(ctx, bucket))
             continue;
 
         list = (MD_REF_DEF_LIST*) bucket;
@@ -1856,7 +1873,7 @@ md_free_ref_def_hashtable(MD_CTX* ctx)
             void* bucket = ctx->ref_def_hashtable[i];
             if(bucket == NULL)
                 continue;
-            if(ctx->ref_defs <= (MD_REF_DEF*) bucket  &&  (MD_REF_DEF*) bucket < ctx->ref_defs + ctx->n_ref_defs)
+            if(md_bucket_is_def(ctx, bucket))
                 continue;
             free(bucket);
         }
@@ -1866,7 +1883,7 @@ md_free_ref_def_hashtable(MD_CTX* ctx)
 }
 
 static const MD_REF_DEF*
-md_lookup_ref_def(MD_CTX* ctx, const CHAR* label, SZ label_size)
+md_lookup_ref_def(const MD_CTX* ctx, const CHAR* label, SZ label_size)
 {
     unsigned hash;
     void* bucket;
@@ -1879,7 +1896,7 @@ md_lookup_ref_def(MD_CTX* ctx, const CHAR* label, SZ label_size)
 
     if(bucket == NULL) {
         return NULL;
-    } else if(ctx->ref_defs <= (MD_REF_DEF*) bucket  &&  (MD_REF_DEF*) bucket < ctx->ref_defs + ctx->n_ref_defs) {
+    } else if(md_bucket_is_def(ctx, bucket)) {
         const MD_REF_DEF* def = (MD_REF_DEF*) bucket;
 
         if(md_link_label_cmp(def->label, def->label_size, label, label_size) == 0)
@@ -1905,6 +1922,38 @@ md_lookup_ref_def(MD_CTX* ctx, const CHAR* label, SZ label_size)
     }
 }
 
+static int
+md_bind_ref_defs(MD_CTX* ctx)
+{
+    const MD_REF_TABLE* shared = ctx->parser.shared_refs;
+    int i;
+
+    for(i = 0; i < ctx->n_ref_defs; i++) {
+        const MD_REF_DEF* def = &ctx->ref_defs[i];
+        MD_ATTRIBUTE dest, title;
+        MD_ATTRIBUTE_BUILD dest_build, title_build;
+        int ret;
+
+        if(shared != NULL && md_lookup_ref_def(&shared->lookup, def->label, def->label_size) != NULL)
+            continue;
+        if(md_lookup_ref_def(ctx, def->label, def->label_size) != def)
+            continue;
+
+        if(md_build_attribute(ctx, STR(def->dest_beg), def->dest_end - def->dest_beg,
+                              0, &dest, &dest_build) != 0)
+            return -1;
+        ret = md_build_attribute(ctx, def->title, def->title_size, 0, &title, &title_build);
+        if(ret == 0) {
+            ret = ctx->parser.bind_ref(i, &dest, &title, ctx->userdata);
+            md_free_attribute(ctx, &title_build);
+        }
+        md_free_attribute(ctx, &dest_build);
+        if(ret != 0)
+            return -1;
+    }
+    return 0;
+}
+
 
 /***************************
  ***  Recognizing Links  ***
@@ -1922,6 +1971,7 @@ struct MD_LINK_ATTR_tag {
     CHAR* title;
     SZ title_size;
     int title_needs_free;
+    int ref_slot;
 };
 
 
@@ -2228,6 +2278,7 @@ md_is_link_reference_definition(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lin
         new_defs = (MD_REF_DEF*) realloc(ctx->ref_defs, ctx->alloc_ref_defs * sizeof(MD_REF_DEF));
         if(new_defs == NULL) {
             MD_LOG("realloc() failed.");
+            ret = -1;
             goto abort;
         }
 
@@ -2284,6 +2335,7 @@ md_is_link_reference(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines,
                      OFF beg, OFF end, MD_LINK_ATTR* attr)
 {
     const MD_REF_DEF* def;
+    const MD_CTX* owner = ctx;
     const MD_LINE* beg_line;
     int is_multiline;
     CHAR* label;
@@ -2308,17 +2360,31 @@ md_is_link_reference(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines,
         label_size = end - beg;
     }
 
-    def = md_lookup_ref_def(ctx, label, label_size);
-    if(def != NULL) {
+    if(ctx->parser.shared_refs != NULL)
+        owner = &ctx->parser.shared_refs->lookup;
+    def = md_lookup_ref_def(owner, label, label_size);
+    if(def == NULL && owner != ctx) {
+        owner = ctx;
+        def = md_lookup_ref_def(owner, label, label_size);
+    }
+    if(is_multiline)
+        free(label);
+
+    if(def != NULL && ctx->parser.bind_ref != NULL) {
+        ptrdiff_t index = def - owner->ref_defs;
+        if(index < 0 || index >= owner->n_ref_defs)
+            return -1;
+        /* An unsuccessful inline spec may already have filled in offsets
+         * or released its title. Never pass those or shared offsets on. */
+        memset(attr, 0, sizeof(*attr));
+        attr->ref_slot = (owner == ctx ? -1 : 1) * ((int)index + 1);
+    } else if(def != NULL) {
         attr->dest_beg = def->dest_beg;
         attr->dest_end = def->dest_end;
         attr->title = def->title;
         attr->title_size = def->title_size;
         attr->title_needs_free = FALSE;
     }
-
-    if(is_multiline)
-        free(label);
 
     ret = (def != NULL);
 
@@ -3429,7 +3495,7 @@ md_resolve_links(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines)
         int next_index = opener->prev;
         MD_MARK* next_opener;
         MD_MARK* next_closer;
-        MD_LINK_ATTR attr;
+        MD_LINK_ATTR attr = { 0 };
         int is_link = FALSE;
 
         if(next_index >= 0) {
@@ -3626,6 +3692,7 @@ md_resolve_links(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines)
             MD_ASSERT(ctx->marks[opener_index+1].ch == 'D');
             ctx->marks[opener_index+1].beg = attr.dest_beg;
             ctx->marks[opener_index+1].end = attr.dest_end;
+            ctx->marks[opener_index+1].prev = attr.ref_slot;
 
             MD_ASSERT(ctx->marks[opener_index+2].ch == 'D');
             md_mark_store_ptr(ctx, opener_index+2, attr.title);
@@ -4170,25 +4237,36 @@ md_analyze_link_contents(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines,
 static int
 md_enter_leave_span_a(MD_CTX* ctx, int enter, MD_SPANTYPE type,
                       const CHAR* dest, SZ dest_size, int is_autolink,
-                      const CHAR* title, SZ title_size)
+                      const CHAR* title, SZ title_size, int ref_slot)
 {
     MD_ATTRIBUTE_BUILD href_build = { 0 };
     MD_ATTRIBUTE_BUILD title_build = { 0 };
-    MD_SPAN_A_DETAIL det;
+    MD_SPAN_A_DETAIL link = { 0 };
+    MD_SPAN_IMG_DETAIL image = { 0 };
+    void* detail;
     int ret = 0;
 
-    /* Note we here rely on fact that MD_SPAN_A_DETAIL and
-     * MD_SPAN_IMG_DETAIL are binary-compatible. */
-    memset(&det, 0, sizeof(MD_SPAN_A_DETAIL));
-    MD_CHECK(md_build_attribute(ctx, dest, dest_size,
-                    (is_autolink ? MD_BUILD_ATTR_NO_ESCAPES : 0),
-                    &det.href, &href_build));
-    MD_CHECK(md_build_attribute(ctx, title, title_size, 0, &det.title, &title_build));
-    det.is_autolink = is_autolink;
+    link.ref_slot = ref_slot;
+    if(ref_slot == 0) {
+        MD_CHECK(md_build_attribute(ctx, dest, dest_size,
+                        (is_autolink ? MD_BUILD_ATTR_NO_ESCAPES : 0),
+                        &link.href, &href_build));
+        MD_CHECK(md_build_attribute(ctx, title, title_size, 0, &link.title, &title_build));
+        link.is_autolink = is_autolink;
+    }
+    /* Pass the actual detail type to the callback, not an alias. */
+    if(type == MD_SPAN_IMG) {
+        image.src = link.href;
+        image.title = link.title;
+        image.ref_slot = link.ref_slot;
+        detail = &image;
+    } else {
+        detail = &link;
+    }
     if(enter)
-        MD_ENTER_SPAN(type, &det);
+        MD_ENTER_SPAN(type, detail);
     else
-        MD_LEAVE_SPAN(type, &det);
+        MD_LEAVE_SPAN(type, detail);
 
 abort:
     md_free_attribute(ctx, &href_build);
@@ -4364,9 +4442,10 @@ md_process_inlines(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines)
 
                     MD_CHECK(md_enter_leave_span_a(ctx, (mark->ch != ']'),
                                 (opener->ch == '!' ? MD_SPAN_IMG : MD_SPAN_A),
-                                STR(dest_mark->beg), dest_mark->end - dest_mark->beg, FALSE,
+                                dest_mark->prev == 0 ? STR(dest_mark->beg) : NULL,
+                                dest_mark->end - dest_mark->beg, FALSE,
                                 md_mark_get_ptr(ctx, (int)(title_mark - ctx->marks)),
-								title_mark->prev));
+                                title_mark->prev, dest_mark->prev));
 
                     /* link/image closer may span multiple lines. */
                     if(mark->ch == ']') {
@@ -4422,7 +4501,7 @@ md_process_inlines(MD_CTX* ctx, const MD_LINE* lines, MD_SIZE n_lines)
 
                     if(closer->flags & MD_MARK_VALIDPERMISSIVEAUTOLINK)
                         MD_CHECK(md_enter_leave_span_a(ctx, (mark->flags & MD_MARK_OPENER),
-                                    MD_SPAN_A, dest, dest_size, TRUE, NULL, 0));
+                                    MD_SPAN_A, dest, dest_size, TRUE, NULL, 0, 0));
                     break;
                 }
 
@@ -4820,8 +4899,8 @@ md_process_leaf_block(MD_CTX* ctx, const MD_BLOCK* block)
         MD_BLOCK_CODE_DETAIL code;
         MD_BLOCK_TABLE_DETAIL table;
     } det;
-    MD_ATTRIBUTE_BUILD info_build;
-    MD_ATTRIBUTE_BUILD lang_build;
+    MD_ATTRIBUTE_BUILD info_build = { 0 };
+    MD_ATTRIBUTE_BUILD lang_build = { 0 };
     int is_in_tight_list;
     int clean_fence_code_detail = FALSE;
     int ret = 0;
@@ -4994,6 +5073,9 @@ md_push_block_bytes(MD_CTX* ctx, int n_bytes)
 
     if(ctx->n_block_bytes + n_bytes > ctx->alloc_block_bytes) {
         void* new_block_bytes;
+        int has_current_block = (ctx->current_block != NULL);
+        OFF off_current_block = (!has_current_block ? 0 :
+                (OFF)((char*)ctx->current_block - (char*)ctx->block_bytes));
 
         ctx->alloc_block_bytes = (ctx->alloc_block_bytes > 0
                 ? ctx->alloc_block_bytes + ctx->alloc_block_bytes / 2
@@ -5005,8 +5087,7 @@ md_push_block_bytes(MD_CTX* ctx, int n_bytes)
         }
 
         /* Fix the ->current_block after the reallocation. */
-        if(ctx->current_block != NULL) {
-            OFF off_current_block = (OFF) ((char*) ctx->current_block - (char*) ctx->block_bytes);
+        if(has_current_block) {
             ctx->current_block = (MD_BLOCK*) ((char*) new_block_bytes + off_current_block);
         }
 
@@ -5680,7 +5761,7 @@ md_enter_child_containers(MD_CTX* ctx, int n_children)
             case _T('*'):
                 /* Remember offset in ctx->block_bytes so we can revisit the
                  * block if we detect it is a loose list. */
-                md_end_current_block(ctx);
+                MD_CHECK(md_end_current_block(ctx));
                 c->block_byte_off = ctx->n_block_bytes;
 
                 MD_CHECK(md_push_container_bytes(ctx,
@@ -6413,13 +6494,15 @@ md_process_doc(MD_CTX *ctx)
         MD_CHECK(md_process_line(ctx, &pivot_line, line));
     }
 
-    md_end_current_block(ctx);
+    MD_CHECK(md_end_current_block(ctx));
 
     MD_CHECK(md_build_ref_def_hashtable(ctx));
 
-    /* Process all blocks. */
     MD_CHECK(md_leave_child_containers(ctx, 0));
-    MD_CHECK(md_process_all_blocks(ctx));
+    if(ctx->parser.bind_ref != NULL)
+        MD_CHECK(md_bind_ref_defs(ctx));
+    if(ctx->parser.collect_refs == NULL)
+        MD_CHECK(md_process_all_blocks(ctx));
 
     MD_LEAVE_BLOCK(MD_BLOCK_DOC, NULL);
 
@@ -6455,12 +6538,30 @@ abort:
  ***  Public API  ***
  ********************/
 
+void
+md_free_ref_table(MD_REF_TABLE* table)
+{
+    if(table != NULL) {
+        md_free_ref_def_hashtable(&table->lookup);
+        md_free_ref_defs(&table->lookup);
+        free(table);
+    }
+}
+
 int
 md_parse(const MD_CHAR* text, MD_SIZE size, const MD_PARSER* parser, void* userdata)
 {
     MD_CTX ctx;
     int i;
     int ret;
+
+    if(parser->collect_refs != NULL) {
+        *parser->collect_refs = NULL;
+        if(parser->shared_refs != NULL || parser->bind_ref == NULL)
+            return -1;
+    }
+    if(parser->shared_refs != NULL && parser->bind_ref == NULL)
+        return -1;
 
     if(parser->abi_version != 0) {
         if(parser->debug_log != NULL)
@@ -6489,10 +6590,26 @@ md_parse(const MD_CHAR* text, MD_SIZE size, const MD_PARSER* parser, void* userd
 
     /* All the work. */
     ret = md_process_doc(&ctx);
+    if(ret == 0 && parser->collect_refs != NULL) {
+        MD_REF_TABLE* table = calloc(1, sizeof(*table));
+        if(table == NULL) {
+            ret = -1;
+        } else {
+            table->lookup.ref_defs = ctx.ref_defs;
+            table->lookup.n_ref_defs = ctx.n_ref_defs;
+            table->lookup.ref_def_hashtable = ctx.ref_def_hashtable;
+            table->lookup.ref_def_hashtable_size = ctx.ref_def_hashtable_size;
+            ctx.ref_defs = NULL;
+            ctx.n_ref_defs = 0;
+            ctx.ref_def_hashtable = NULL;
+            ctx.ref_def_hashtable_size = 0;
+            *parser->collect_refs = table;
+        }
+    }
 
     /* Clean-up. */
-    md_free_ref_defs(&ctx);
     md_free_ref_def_hashtable(&ctx);
+    md_free_ref_defs(&ctx);
     free(ctx.buffer);
     free(ctx.marks);
     free(ctx.block_bytes);

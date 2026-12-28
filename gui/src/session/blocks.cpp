@@ -259,8 +259,8 @@ QList<Block> textBlocks(const MessageHeader& header, qsizetype index, const QStr
 	if(!streaming && header.role == proto::Role::Assistant && header.timeEnd && !header.error)
 	{
 		const bool hasImages = text.contains(u"![");
-		const QVariant references = hasImages ? QVariant::fromValue(ImageReferences{imageReferenceDefinitions(text)}) : QVariant();
 		const QString revision = hasImages ? QString::fromLatin1(QCryptographicHash::hash(text.toUtf8(), QCryptographicHash::Sha256).toHex()) : QString();
+		const QVariant references = hasImages ? QVariant::fromValue(ImageReferences{text, revision}) : QVariant();
 		for(qsizetype i = 0; i < blocks.size(); ++i)
 		{
 			Block& block = blocks[i];

@@ -6,7 +6,6 @@
 #include <QList>
 #include <QString>
 #include <QMetaType>
-#include <QSet>
 #include <memory>
 #include <QStringView>
 
@@ -24,21 +23,38 @@ struct MarkdownStyle
 	QColor markBackground;
 };
 
+struct ImageReferencePool;
+struct PreviewSource;
+
+struct ImageReferenceStats
+{
+	quint64 collections = 0;
+	quint64 collectionBytes = 0;
+	quint64 localParseBytes = 0;
+	quint64 indexCalls = 0;
+	quint64 definitionBinds = 0;
+	quint64 definitionDigests = 0;
+};
+
 // Copies through QVariant/QML share the pool for the lifetime of one part revision.
 struct ImageReferences
 {
-	QString definitions;
-	std::shared_ptr<QSet<QString>> pool = std::make_shared<QSet<QString>>();
+	ImageReferences();
+	ImageReferences(const QString& part, const QString& revision);
 
-	bool operator==(const ImageReferences& other) const { return definitions == other.definitions; }
-	QString source(const QString& text) const { return definitions.isEmpty() ? text : definitions + u'\n' + text; }
+	std::shared_ptr<ImageReferencePool> pool;
+	QString revision;
+
+	bool operator==(const ImageReferences& other) const { return revision == other.revision; }
+	QString source(const QString& text) const { return text; }
+	ImageReferenceStats stats() const;
 };
 
 struct ImportContext
 {
 	bool cjkEmphasis = true;
 	bool mathPlaceholders = true;
-	std::shared_ptr<QSet<QString>> previewAttributes{};
+	std::shared_ptr<ImageReferencePool> previewAttributes{};
 
 	bool operator==(const ImportContext&) const = default;
 };
@@ -63,6 +79,7 @@ struct InlineImageAnchor
 	QString outerHref;
 	int start = 0;
 	int length = 0;
+	std::shared_ptr<const PreviewSource> boundSource{};
 };
 
 struct ImportResult
@@ -72,8 +89,6 @@ struct ImportResult
 	QList<InlineImageAnchor> inlineImages{};
 };
 
-// Valid definitions in source order, including those outside a rendered cell or segment.
-QString imageReferenceDefinitions(QStringView part);
 QList<InlineImageAnchor> imageIndex(const QString& text, const ImageReferences& references);
 
 // Clears `document` and imports `markdown` starting at block 0.
