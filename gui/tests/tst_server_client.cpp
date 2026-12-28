@@ -136,6 +136,14 @@ private slots:
 		QTest::newRow("invalid-error") << QJsonObject{{u"ok"_s, false}, {u"error"_s, true}} << false;
 		QTest::newRow("invalid-code") << QJsonObject{{u"ok"_s, false}, {u"code"_s, 1}} << false;
 		QTest::newRow("mixed-failure") << QJsonObject{{u"ok"_s, false}, {u"result"_s, promptResult(u"bad"_s)}} << false;
+		for(const auto& code : {u"attachment_missing"_s, u"attachment_damaged"_s})
+		{
+			QJsonObject failure{{u"ok"_s, false}, {u"code"_s, code}, {u"error"_s, u"rejected"_s},
+			                    {u"result"_s, QJsonObject{{u"image"_s, QJsonObject{}}}}};
+			QTest::addRow("mixed-%s", qPrintable(code)) << failure << false;
+			failure.insert(u"result"_s, QJsonValue::Null);
+			QTest::addRow("rejected-%s", qPrintable(code)) << failure << true;
+		}
 		QTest::newRow("mixed-success") << QJsonObject{{u"ok"_s, true}, {u"result"_s, promptResult(u"bad"_s)},
 		                                           {u"error"_s, u"bad"_s}} << false;
 		QTest::newRow("no-code") << QJsonObject{{u"ok"_s, false}, {u"error"_s, u"bad"_s}} << true;
@@ -184,7 +192,8 @@ private slots:
 		QCOMPARE(replies.size(), 2);
 		QVERIFY(!replies.first());
 		QCOMPARE(replies.first().error().serverRejected, rejected);
-		QVERIFY(replies.first().error().code.isEmpty());
+		const auto expectedCode = rejected ? fields.value(u"code"_s).toString() : QString();
+		QVERIFY(replies.first().error().code == expectedCode);
 		QVERIFY(replies.last() && replies.last()->messageId == u"ok"_s);
 		backend.respond(requests.last(), promptResult(u"late"_s));
 		backend.send(fields);
