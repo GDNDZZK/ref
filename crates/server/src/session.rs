@@ -84,6 +84,7 @@ pub struct SessionState {
     pub agent_switch: Option<crate::agent_switch::AgentSwitch>,
     /// Whether the session's model was explicitly chosen rather than inherited from agent/config default.
     pub model_explicit: bool,
+    pub(crate) history_barrier: bool,
     /// 0-based sequence index of `messages[0]` in the persisted transcript.
     pub window_start_seq: u64,
     /// Persist the session row even when `messages` is empty (used when stashing empty sessions).
@@ -131,6 +132,7 @@ impl Session {
                 agent_switch: None,
                 model_explicit: false,
                 window_start_seq: 0,
+                history_barrier: false,
                 force_persist: false,
             }),
         })
@@ -258,10 +260,17 @@ impl SessionState {
             .map(|idx| self.window_start_seq + idx as u64)
     }
 
+    pub(crate) fn display_page(&self, limit: Option<u32>) -> Vec<Message> {
+        if self.history_barrier && self.window_start_seq > 0 && self.messages.is_empty() {
+            return vec![history_gap(self.window_start_seq - 1)];
+        }
+        page(&self.messages, self.messages.len(), limit).0
+    }
+
     /// `Reset` event with the newest page of messages.
     pub(crate) fn reset_event(&self) -> SessionEvent {
         let total_messages = self.window_start_seq + self.messages.len() as u64;
-        let (messages, _) = page(&self.messages, self.messages.len(), None);
+        let messages = self.display_page(None);
         let start_seq = total_messages.saturating_sub(messages.len() as u64);
         let more_before = start_seq > 0;
         SessionEvent::Reset {
@@ -272,6 +281,26 @@ impl SessionState {
             layout_metas: Vec::new(),
             last_compaction_seq: self.last_compaction_seq(),
         }
+    }
+}
+
+/// A display anchor at the damaged row's physical position, never persisted.
+pub(crate) fn history_gap(seq: u64) -> Message {
+    Message {
+        id: format!("history-gap@{seq}"),
+        role: Role::User,
+        time: 0,
+        time_end: None,
+        source: MessageSource::Reminder,
+        parts: vec![Part::Text {
+            text: "此条历史已损坏，原记录已保留。".into(),
+            time: 0,
+        }],
+        model: None,
+        agent: None,
+        usage: None,
+        error: None,
+        goal_context: None,
     }
 }
 
