@@ -40,6 +40,7 @@ function setup(
   const sent: (string | Uint8Array)[] = []
   let socketHandlers!: SocketHandlers
   const socketClose = vi.fn()
+  const onAuthenticated = vi.fn()
   const handlers = { opened: vi.fn(), message: vi.fn(), closed: vi.fn() } satisfies TransportHandlers
   const factory = channelTransport(
     (given) => {
@@ -48,6 +49,8 @@ function setup(
     },
     keys,
     () => hex(fixture.cn, 16),
+    undefined,
+    onAuthenticated,
   )
   const transport = factory(handlers)
   const server = {
@@ -58,7 +61,7 @@ function setup(
     },
     close: (code: number, reason = '') => socketHandlers.closed(code, reason),
   }
-  return { keys, sent, socketClose, handlers, transport, server }
+  return { keys, sent, socketClose, handlers, transport, server, onAuthenticated }
 }
 
 // Through the handshake, up to an open transport.
@@ -79,10 +82,13 @@ describe('channelTransport', () => {
     expect(t.keys.rootFor).toHaveBeenCalledWith(fixture.salt)
     expect(t.sent).toEqual([JSON.stringify({ t: 'auth', cn: fixture.cn, mac: fixture.mac })])
     expect(t.handlers.opened).not.toHaveBeenCalled()
+    expect(t.onAuthenticated).not.toHaveBeenCalled()
 
     await t.server.send(frame(0))
     expect(t.handlers.opened).toHaveBeenCalledOnce()
     expect(t.transport.info).toEqual({ version: '0.2.1', cwd: '/work', mock: false })
+    expect(t.onAuthenticated).toHaveBeenCalledExactlyOnceWith(t.transport.info)
+    expect(t.onAuthenticated).toHaveBeenCalledBefore(t.handlers.opened)
   })
 
   it('hands sealed text frames up and seals what it sends, counting from 0', async () => {
@@ -126,6 +132,17 @@ describe('channelTransport', () => {
     t.server.close(CLOSE_KEY_REJECTED, 'key rejected')
     expect(t.keys.rejected).toHaveBeenCalledOnce()
     expect(t.handlers.closed).toHaveBeenCalledWith('key rejected')
+    expect(t.onAuthenticated).not.toHaveBeenCalled()
+  })
+
+  it('ignores frame 0 on a closed socket', async () => {
+    const t = setup()
+    t.server.open()
+    await t.server.send(helloText())
+    t.transport.close()
+    await t.server.send(frame(0))
+    expect(t.onAuthenticated).not.toHaveBeenCalled()
+    expect(t.handlers.opened).not.toHaveBeenCalled()
   })
 
   it('reports any other close with its reason or code', async () => {
@@ -205,6 +222,7 @@ describe('channelTransport', () => {
       await t.server.send(helloText())
       for (const f of frames) await t.server.send(f)
       expect(t.handlers.opened, name).not.toHaveBeenCalled()
+      expect(t.onAuthenticated, name).not.toHaveBeenCalled()
       expect(t.handlers.closed, name).toHaveBeenCalledWith('a frame from ref-web did not open')
     }
     const repeated = await opened()
@@ -248,6 +266,7 @@ describe('channelTransport', () => {
       await t.server.send(helloText())
       await t.server.send(new Sealer(keys.toPage).seal(KIND_TEXT, utf8(body)))
       expect(t.handlers.opened, body).not.toHaveBeenCalled()
+      expect(t.onAuthenticated, body).not.toHaveBeenCalled()
       expect(t.handlers.closed, body).toHaveBeenCalledWith('ref-web sent no start information')
     }
   })
@@ -263,18 +282,21 @@ describe('channelTransport', () => {
   it('sends sealed connect_upstream and waits for upstream_ready when channel_control is true', async () => {
     const keys = { rootFor: vi.fn().mockResolvedValue(hex(fixture.root, 32)), rejected: vi.fn() }
     const sent: (string | Uint8Array)[] = []
+    const send = vi.fn((data: string | Uint8Array) => void sent.push(data))
+    const onAuthenticated = vi.fn()
     let socketHandlers!: SocketHandlers
     const handlers = { opened: vi.fn(), message: vi.fn(), closed: vi.fn() } satisfies TransportHandlers
     const factory = channelTransport(
       (given) => {
         socketHandlers = given
-        return { send: (data) => void sent.push(data), close: vi.fn() }
+        return { send, close: vi.fn() }
       },
       keys,
       () => hex(fixture.cn, 16),
       { mode: 'explicit', url: 'ws://custom:9000/ws', token: 'tok' },
+      onAuthenticated,
     )
-    factory(handlers)
+    const transport = factory(handlers)
     socketHandlers.opened()
     socketHandlers.message(helloText())
     await flush()
@@ -291,6 +313,8 @@ describe('channelTransport', () => {
 
     expect(handlers.opened).not.toHaveBeenCalled()
     expect(sent).toHaveLength(2)
+    expect(onAuthenticated).toHaveBeenCalledExactlyOnceWith(transport.info)
+    expect(onAuthenticated.mock.invocationCallOrder[0]).toBeLessThan(send.mock.invocationCallOrder[1]!)
     const ctrlWire = sent[1] as Uint8Array
     const ctrlOpened = serverOpener.open(ctrlWire)
     expect(ctrlOpened.kind).toBe(KIND_BINARY)
@@ -305,6 +329,7 @@ describe('channelTransport', () => {
     socketHandlers.message(ready)
     await flush()
     expect(handlers.opened).toHaveBeenCalledOnce()
+    expect(onAuthenticated).toHaveBeenCalledOnce()
   })
 
   it('sends cli_default for mock or cli_server and auto otherwise when no upstream override is set', async () => {
@@ -352,6 +377,7 @@ describe('channelTransport', () => {
     const keys = { rootFor: vi.fn().mockResolvedValue(hex(fixture.root, 32)), rejected: vi.fn() }
     let socketHandlers!: SocketHandlers
     const socketClose = vi.fn()
+    const onAuthenticated = vi.fn()
     const handlers = { opened: vi.fn(), message: vi.fn(), closed: vi.fn() } satisfies TransportHandlers
     const factory = channelTransport(
       (given) => {
@@ -361,6 +387,7 @@ describe('channelTransport', () => {
       keys,
       () => hex(fixture.cn, 16),
       { mode: 'explicit', url: 'ws://custom:9000/ws' },
+      onAuthenticated,
     )
     factory(handlers)
     socketHandlers.opened()
@@ -370,6 +397,8 @@ describe('channelTransport', () => {
     await flush()
 
     expect(handlers.opened).not.toHaveBeenCalled()
+    expect(onAuthenticated).toHaveBeenCalledOnce()
+    expect(onAuthenticated).toHaveBeenCalledBefore(handlers.closed)
     expect(handlers.closed).toHaveBeenCalledWith('this ref-web cannot switch the upstream')
     expect(socketClose).toHaveBeenCalled()
   })
@@ -378,6 +407,7 @@ describe('channelTransport', () => {
     const keys = { rootFor: vi.fn().mockResolvedValue(hex(fixture.root, 32)), rejected: vi.fn() }
     const sent: (string | Uint8Array)[] = []
     let socketHandlers!: SocketHandlers
+    const onAuthenticated = vi.fn()
     const handlers = { opened: vi.fn(), message: vi.fn(), closed: vi.fn() } satisfies TransportHandlers
     const factory = channelTransport(
       (given) => {
@@ -387,6 +417,7 @@ describe('channelTransport', () => {
       keys,
       () => hex(fixture.cn, 16),
       { mode: 'explicit', url: 'ws://saved:9000/ws', token: 'secret' },
+      onAuthenticated,
     )
     const transport = factory(handlers)
     socketHandlers.opened()
@@ -406,6 +437,8 @@ describe('channelTransport', () => {
     socketHandlers.message(serverSealer.seal(KIND_TEXT, utf8(frame0Payload)))
     await flush()
 
+    expect(onAuthenticated).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ readonly: true }))
+    expect(handlers.opened).not.toHaveBeenCalled()
     const ctrlOpened = serverOpener.open(sent[1] as Uint8Array)
     expect(JSON.parse(new TextDecoder().decode(ctrlOpened.plaintext))).toEqual({
       op: 'connect_upstream',
@@ -415,6 +448,7 @@ describe('channelTransport', () => {
     socketHandlers.message(serverSealer.seal(KIND_BINARY, utf8(readyPayload)))
     await flush()
     expect(handlers.opened).toHaveBeenCalledOnce()
+    expect(onAuthenticated).toHaveBeenCalledOnce()
     expect(transport.info?.readonly).toBe(true)
   })
 

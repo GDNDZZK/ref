@@ -31,6 +31,7 @@ class FakeRefWeb {
   static readonlyInfo = false
   static readonlyHello = false
   static failUpstream = false
+  static rejectHello = false
   static deferInfo = false
   readonly url: string
   control?: Record<string, unknown>
@@ -67,12 +68,18 @@ class FakeRefWeb {
     if (opened.kind === KIND_BINARY) {
       this.control = request
       const reply = FakeRefWeb.failUpstream
-        ? { op: 'upstream_error', error: 'observer unavailable' }
+        ? { op: 'upstream_error', error: 'upstream unavailable' }
         : { op: 'upstream_ready', cwd: CWD }
       this.sendSealed(reply, KIND_BINARY)
       return
     }
-    if (request.op === 'hello') this.hello = request
+    if (request.op === 'hello') {
+      this.hello = request
+      if (FakeRefWeb.rejectHello) {
+        this.sendSealed({ kind: 'response', id: request.id, ok: false, error: 'invalid token' })
+        return
+      }
+    }
     const result = {
       server_version: '0.2.1',
       protocol: PROTOCOL_VERSION,
@@ -124,6 +131,7 @@ beforeEach(() => {
   FakeRefWeb.readonlyInfo = false
   FakeRefWeb.readonlyHello = false
   FakeRefWeb.failUpstream = false
+  FakeRefWeb.rejectHello = false
   FakeRefWeb.deferInfo = false
   vi.stubGlobal('WebSocket', FakeRefWeb)
   localStorage.clear()
@@ -163,6 +171,7 @@ describe('connection store through ref-web', () => {
       expect(await connection.submitKey('a wrong key of some length')).toBe(false)
       expect(connection.keyRequired).toBe(true)
       expect(FakeRefWeb.opened[0]!.control).toBeUndefined()
+      expect(connection.serverInfo).toBeUndefined()
       expect(FakeRefWeb.opened[0]!.hello).toBeUndefined()
       expect(localStorage.getItem(STORAGE_KEY)).toBeNull()
       const attempts = FakeRefWeb.opened.length
@@ -182,6 +191,131 @@ describe('connection store through ref-web', () => {
         salt: fixture.salt,
         root: fixture.root,
       })
+    },
+    DERIVE_TIMEOUT_MS * 2,
+  )
+
+  it(
+    'accepts the key only on frame 0 and allows switching away from an unavailable upstream',
+    async () => {
+      FakeRefWeb.deferInfo = true
+      FakeRefWeb.failUpstream = true
+      const connection = useConnectionStore()
+      const onOpen = vi.fn()
+      connection.onOpen(onOpen)
+      const temporary = { url: 'ws://offline/ws', token: 'upstream' }
+      connection.start('ws://ref-web/ws', undefined, { temporary })
+      const accepted = vi.fn()
+      void connection.submitKey(fixture.key).then(accepted)
+      const socket = FakeRefWeb.opened[0]!
+      await until(() => !!socket.resumeInfo)
+      expect(accepted).not.toHaveBeenCalled()
+      expect(connection.keyRequired).toBe(true)
+      expect(connection.serverInfo).toBeUndefined()
+      expect(socket.control).toBeUndefined()
+
+      socket.resumeInfo!()
+      await until(() => connection.detail.includes('upstream unavailable'))
+      expect(accepted).toHaveBeenCalledExactlyOnceWith(true)
+      expect(connection.keyRequired).toBe(false)
+      expect(connection.serverInfo?.channel_control).toBe(true)
+      expect(connection.readonly).toBe(false)
+      expect(connection.state).toBe('connecting')
+      expect(connection.hello).toBeUndefined()
+      expect(onOpen).not.toHaveBeenCalled()
+
+      FakeRefWeb.deferInfo = false
+      FakeRefWeb.failUpstream = false
+      connection.switchBackend({ mode: 'restoreDefault' })
+      await until(() => connection.state === 'open')
+      expect(FakeRefWeb.opened.at(-1)?.control).toEqual({ op: 'connect_upstream', mode: 'auto' })
+      expect(onOpen).toHaveBeenCalledExactlyOnceWith(false)
+      expect(connection.reconnected).toBe(0)
+      expect(accepted).toHaveBeenCalledOnce()
+    },
+    DERIVE_TIMEOUT_MS,
+  )
+
+  it(
+    'keeps Web login separate from a rejected upstream hello and allows sign-out',
+    async () => {
+      FakeRefWeb.rejectHello = true
+      const connection = useConnectionStore()
+      const onOpen = vi.fn()
+      connection.onOpen(onOpen)
+      const temporary = { url: 'ws://upstream/ws', token: 'wrong-token' }
+      connection.start('ws://ref-web/ws', undefined, { temporary })
+      expect(await connection.submitKey(fixture.key)).toBe(true)
+      await until(() => connection.state === 'closed')
+      expect(connection.detail).toBe('invalid token')
+      expect(connection.keyRequired).toBe(false)
+      expect(connection.hello).toBeUndefined()
+      expect(onOpen).not.toHaveBeenCalled()
+      const socket = FakeRefWeb.opened[0]!
+      expect(socket.control).toEqual({ op: 'connect_upstream', mode: 'explicit', ...temporary })
+      expect(socket.hello).toMatchObject({ token: null })
+      connection.signOut()
+      expect(connection.keyRequired).toBe(true)
+      expect(connection.serverInfo).toBeUndefined()
+      expect(keys.hasKey()).toBe(false)
+    },
+    DERIVE_TIMEOUT_MS,
+  )
+
+  it(
+    'signs in an observer without exposing a temporary target or permitting switches on failure',
+    async () => {
+      FakeRefWeb.readonlyInfo = true
+      FakeRefWeb.failUpstream = true
+      const connection = useConnectionStore()
+      const temporary = { url: 'ws://other/ws', token: 'private' }
+      connection.start('ws://ref-web/ws', undefined, { temporary })
+      expect(await connection.submitKey(fixture.key)).toBe(true)
+      expect(connection.keyRequired).toBe(false)
+      expect(connection.readonly).toBe(true)
+      expect(connection.temporaryBackend).toBeUndefined()
+      expect(connection.activeBackendToken).toBeUndefined()
+      expect(FakeRefWeb.opened[0]!.control).toEqual({ op: 'connect_upstream', mode: 'cli_default' })
+      await until(() => connection.detail.includes('upstream unavailable'))
+      connection.switchBackend({ mode: 'temporary', ...temporary })
+      expect(connection.backendSource).toBe('auto')
+      expect(connection.state).toBe('connecting')
+      connection.signOut()
+      expect(connection.keyRequired).toBe(true)
+      expect(connection.readonly).toBe(false)
+    },
+    DERIVE_TIMEOUT_MS,
+  )
+
+  it(
+    'cancels pending logins on resubmission and sign-out, ignoring late frame 0',
+    async () => {
+      FakeRefWeb.deferInfo = true
+      FakeRefWeb.readonlyInfo = true
+      const connection = useConnectionStore()
+      connection.start('ws://ref-web/ws')
+      const first = connection.submitKey(fixture.key)
+      const old = FakeRefWeb.opened[0]!
+      await until(() => !!old.resumeInfo)
+
+      FakeRefWeb.readonlyInfo = false
+      const second = connection.submitKey(fixture.key)
+      expect(await first).toBe(false)
+      const current = FakeRefWeb.opened[1]!
+      await until(() => !!current.resumeInfo)
+      old.resumeInfo!()
+      await new Promise((resolve) => setTimeout(resolve, 0))
+      expect(connection.keyRequired).toBe(true)
+      expect(connection.serverInfo).toBeUndefined()
+      expect(old.control).toBeUndefined()
+
+      connection.signOut()
+      expect(await second).toBe(false)
+      current.resumeInfo!()
+      await new Promise((resolve) => setTimeout(resolve, 0))
+      expect(connection.keyRequired).toBe(true)
+      expect(connection.serverInfo).toBeUndefined()
+      expect(current.control).toBeUndefined()
     },
     DERIVE_TIMEOUT_MS * 2,
   )
@@ -321,7 +455,7 @@ describe('connection store through ref-web', () => {
     FakeRefWeb.failUpstream = true
     const connection = withStoredKey()
     connection.start('ws://ref-web/ws', undefined, { temporary: { url: 'ws://other/ws', token: 'private' } })
-    await until(() => connection.detail.includes('observer unavailable'))
+    await until(() => connection.detail.includes('upstream unavailable'))
     expect(connection.temporaryBackend).toBeUndefined()
     expect(connection.readonly).toBe(true)
     expect(FakeRefWeb.opened[0]!.control).toEqual({ op: 'connect_upstream', mode: 'cli_default' })

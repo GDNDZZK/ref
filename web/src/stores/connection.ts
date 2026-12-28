@@ -123,17 +123,22 @@ export const useConnectionStore = defineStore('connection', () => {
       !target.direct && target.upstreamUrl
         ? { mode: 'explicit', url: target.upstreamUrl, token: target.token }
         : undefined
-    const onObserver = (info: ServerInfo): void => {
+    const onAuthenticated = (info: ServerInfo): void => {
       if (created !== connection) return
-      observerDefault.value = true
-      temporaryBackend.value = undefined
       serverInfo.value = info
+      if (info.readonly) {
+        observerDefault.value = true
+        temporaryBackend.value = undefined
+      }
+      // The Web key is valid even if the upstream is unavailable or rejects hello.
+      keyRequired.value = false
+      settleKey(true)
     }
 
     const created = new RefConnection({
       connect: target.direct
         ? webSocketTransport(target.url)
-        : channelTransport(webSocket(target.url), keys, undefined, upstreamTarget, onObserver),
+        : channelTransport(webSocket(target.url), keys, undefined, upstreamTarget, onAuthenticated),
       client: CLIENT_NAME,
       cwd,
       // The bridge authenticates the explicit upstream during the WS upgrade, not in hello.
@@ -149,8 +154,6 @@ export const useConnectionStore = defineStore('connection', () => {
       state.value = next
       detail.value = why
       if (next !== 'open') return
-      keyRequired.value = false
-      settleKey(true)
       hello.value = created.hello
       serverInfo.value = created.transportInfo
       const isReconnect = opened

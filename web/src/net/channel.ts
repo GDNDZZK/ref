@@ -3,7 +3,8 @@
 //
 //   ref-web: {"t":"hello","v":1,"salt":…,"sn":…}
 //   page:    {"t":"auth","cn":…,"mac":…}        mac proves the key without sending it
-//   ref-web: sealed frame 0 {"version","cwd","mock"}; the transport is now open
+//   ref-web: sealed frame 0 {"version","cwd","mock",…} confirms Web authentication
+//   optional: sealed connect_upstream / upstream_ready before the transport opens
 //   then:    one sealed binary message per protocol frame, both ways
 
 import {
@@ -57,7 +58,7 @@ export function channelTransport(
   keys: KeySource,
   random: RandomBytes = cryptoRandom,
   upstream?: UpstreamTarget,
-  onObserver?: (info: ServerInfo) => void,
+  onAuthenticated?: (info: ServerInfo) => void,
 ): TransportFactory {
   return (handlers) => {
     let phase: Phase = 'hello'
@@ -118,8 +119,8 @@ export function channelTransport(
         if (parsed.readonly === true) {
           // Discard the override even if the observer upstream never becomes ready.
           upstream = undefined
-          onObserver?.(parsed)
         }
+        onAuthenticated?.(parsed)
         if (parsed.channel_control !== true) {
           if (upstream && upstream.mode !== 'auto' && parsed.readonly !== true) {
             end('this ref-web cannot switch the upstream')
@@ -173,7 +174,7 @@ export function channelTransport(
     }
 
     const socket = open({
-      opened: () => {}, // the transport opens when frame 0 has come
+      opened: () => {}, // a raw socket is not yet an authenticated, ready transport
       message: (data) => {
         queue = queue.then(() => receive(data)).catch((error) => end(String(error)))
       },
