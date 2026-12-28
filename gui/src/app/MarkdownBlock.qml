@@ -6,10 +6,21 @@ import RefGui
 Block {
 	id: block
 
+	required property string messageId
+	required property int partIndex
+	required property real timeEnd
+	required property var previewContext
+
 	ProseText {
 		id: prose
 		width: block.columnWidth
 		streaming: block.streaming
+		imageContext: block.contextForImages(block.previewContext, block.messageId, block.partIndex, block.timeEnd)
+		onImageActivated: picture => block.chat.imageClicked(picture)
+		onPreviewImagesChanged: entries => {
+			if (block.chat && block.chat.model)
+				block.chat.model.setPreviewImages(block.index, block.messageId, block.partIndex, entries)
+		}
 		textFormat: TextEdit.MarkdownText
 		markdownSource: block.content
 

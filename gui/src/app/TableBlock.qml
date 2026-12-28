@@ -7,6 +7,11 @@ import RefGui
 Block {
 	id: block
 
+	required property string messageId
+	required property int partIndex
+	required property real timeEnd
+	required property var previewContext
+
 	required property var tableHeaders
 	required property var tableAlignments
 	required property var tableRows
@@ -19,5 +24,11 @@ Block {
 		tableAlignments: block.tableAlignments
 		tableRows: block.tableRows
 		streaming: block.streaming
+		imageContext: block.contextForImages(block.previewContext, block.messageId, block.partIndex, block.timeEnd)
+		onImageActivated: picture => block.chat.imageClicked(picture)
+		onPreviewImagesChanged: entries => {
+			if (block.chat && block.chat.model)
+				block.chat.model.setPreviewImages(block.index, block.messageId, block.partIndex, entries)
+		}
 	}
 }

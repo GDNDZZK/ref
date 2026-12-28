@@ -1,6 +1,7 @@
 #include "session/session_controller.h"
 
 #include "proto/types.h"
+#include "session/preview_image.h"
 
 #include <QPointer>
 
@@ -84,6 +85,7 @@ SessionController::SessionController(client::Backend& backend, QObject* parent)
 	connect(&backend, &client::Backend::stateChanged, this, [this] {
 		if(!isConnected())
 		{
+			m_subscribed = false;
 			++m_pageGen;
 			setLoadingOlder(false);
 			setLoadingNewer(false);
@@ -154,7 +156,7 @@ QCoro::Task<SessionController::Result<void>> SessionController::attach(QString s
 	// Attaching loads the session as it is, which drops an offer to restore it; the reattach that
 	// waited for the answer is gone with it, and the view takes the snapshot as after a reconnect.
 	const bool wasDeferred = std::exchange(m_reattachDeferred, false);
-	const bool onlyModeChanges = m_attached && sessionId == m_sessionId && !wasDeferred;
+	const bool onlyModeChanges = m_subscribed && m_attached && sessionId == m_sessionId && !wasDeferred;
 	const int limit = static_cast<int>(m_model.pageSize());
 	m_attaching = true;
 	const auto snapshot = co_await m_backend.client().attach(sessionId, foreground, limit, std::move(goal));
@@ -718,15 +720,32 @@ QCoro::Task<SessionController::Result<QString>> SessionController::expandCommand
 
 QCoro::Task<SessionController::Result<QByteArray>> SessionController::fetchImage(QString imageId)
 {
+	const bool preview = isPreviewId(imageId);
+	if(preview && !previewsReady())
+	{
+		co_return std::unexpected(client::Failure{u"Unavailable"_s, u"preview_unbound"_s});
+	}
 	const auto image = co_await m_backend.client().getImage(m_sessionId, std::move(imageId));
 	if(!image)
 	{
 		co_return std::unexpected(image.error());
 	}
+	if(preview && image->data.size() > (MaxPreviewBytes + 2) / 3 * 4)
+	{
+		co_return std::unexpected(client::Failure{u"Image too large"_s, u"preview_limit"_s});
+	}
 	QByteArray::FromBase64Result decoded = QByteArray::fromBase64Encoding(image->data.toLatin1(), QByteArray::AbortOnBase64DecodingErrors);
 	if(!decoded)
 	{
 		co_return std::unexpected(QStringLiteral("invalid image data"));
+	}
+	if(preview)
+	{
+		const QByteArray format = previewFormat(decoded.decoded);
+		if(decoded.decoded.size() > MaxPreviewBytes || format.isEmpty() || image->mime != u"image/"_s + QString::fromLatin1(format))
+		{
+			co_return std::unexpected(client::Failure{u"Invalid preview"_s, u"preview_invalid_image"_s});
+		}
 	}
 	co_return std::move(decoded.decoded);
 }
@@ -818,6 +837,8 @@ void SessionController::adopt(const proto::SessionSnapshot& snapshot)
 	setQuestions(snapshot.pendingQuestions);
 	setMoreBefore(snapshot.moreBefore || snapshot.startSeq > 0);
 	setInfo(snapshot.info);
+	m_subscribed = true;
+	emit connectionChanged();
 }
 
 void SessionController::onFrame(const proto::ServerFrame& frame)

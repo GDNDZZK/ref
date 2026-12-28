@@ -11,6 +11,8 @@ Item {
 	property var image: null // {id, mime, size, name}
 	property var images: []
 	property int currentIndex: -1
+	property int retrySerial: 0
+	onImageChanged: retrySerial = 0
 	property real zoom: 1.0
 	property real panX: 0
 	property real panY: 0
@@ -95,6 +97,18 @@ Item {
 		image = idx >= 0 ? images[idx] : picture
 		resetView()
 		forceActiveFocus()
+	}
+
+	function refreshPictures(list) {
+		const idx = image.token
+			? list.findIndex(item => item.token === image.token)
+			: list.findIndex(item => item.id === image.id)
+		if (idx < 0) {
+			close()
+			return
+		}
+		images = list
+		currentIndex = idx
 	}
 
 	function prev() {
@@ -304,7 +318,8 @@ Item {
 					? ""
 					: (lightbox.image && lightbox.image.sourceUrl
 						? lightbox.image.sourceUrl
-						: (lightbox.image && lightbox.image.id ? "image://chatimage/" + lightbox.sessionId + "/" + lightbox.image.id : ""))
+						: (lightbox.image && lightbox.image.id ? "image://chatimage/" + lightbox.sessionId + "/" + lightbox.image.id
+							+ (lightbox.retrySerial ? "?retry=" + lightbox.retrySerial : "") : ""))
 				cache: false
 			}
 
@@ -350,6 +365,15 @@ Item {
 				}
 			}
 		}
+	}
+
+	TextButton {
+		id: retryButton
+		z: 10
+		anchors.centerIn: parent
+		visible: !!lightbox.image && lightbox.image.preview === true && picture.status === Image.Error
+		text: qsTr("Preview unavailable · Retry")
+		onClicked: ++lightbox.retrySerial
 	}
 
 	CircleButton {

@@ -14,6 +14,15 @@ Rectangle {
 	property var tableAlignments: []
 	property var tableRows: []
 	property bool streaming: false
+	property var imageContext: ({})
+	signal imageActivated(var picture)
+	signal previewImagesChanged(var entries)
+
+	function cellContext(text, row, column) {
+		if (!imageContext.sessionId || !text.includes("!["))
+			return ({})
+		return Object.assign({}, imageContext, {cell: row * tableHeaders.length + column})
+	}
 
 	readonly property int cellPadH: 12
 	readonly property int cellPadV: 7
@@ -197,6 +206,9 @@ Rectangle {
 								width: Math.max(0, parent.width - 2 * card.cellPadH)
 								textFormat: TextEdit.MarkdownText
 								markdownSource: headerCell.modelData
+								imageContext: card.cellContext(headerCell.modelData, 0, headerCell.index)
+								onImageActivated: picture => card.imageActivated(picture)
+								onPreviewImagesChanged: entries => card.previewImagesChanged(entries)
 								streaming: card.streaming
 								font.bold: true
 								horizontalAlignment: card.alignmentFor(headerCell.index)
@@ -268,6 +280,9 @@ Rectangle {
 									width: Math.max(0, parent.width - 2 * card.cellPadH)
 									textFormat: TextEdit.MarkdownText
 									markdownSource: bodyCell.modelData
+									imageContext: card.cellContext(bodyCell.modelData, bodyRow.index + 1, bodyCell.index)
+									onImageActivated: picture => card.imageActivated(picture)
+									onPreviewImagesChanged: entries => card.previewImagesChanged(entries)
 									streaming: card.streaming
 									horizontalAlignment: card.alignmentFor(bodyCell.index)
 								}

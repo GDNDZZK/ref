@@ -23,6 +23,7 @@ Item {
 	// the queue strip stays either way.
 	property bool composerShown: true
 	property bool readOnly: false
+	property bool previewsAllowed: true
 	readonly property bool pickerOpen: composerLoader.item ? Boolean(composerLoader.item.pickerOpen) : false
 	readonly property bool lightboxOpen: lightboxLoader.active
 
@@ -185,7 +186,34 @@ Item {
 			armKeys()
 		updateKeyFocus()
 	}
+	function refreshPictures() {
+		const box = lightboxLoader.item as Lightbox
+		if (box && box.shown && !box.isExternalSource && pane.session)
+			box.refreshPictures(pane.session.allImages())
+	}
+
+	Connections {
+		target: pane.session ? pane.session.blocks : null
+		ignoreUnknownSignals: true
+		function onPreviewImagesChanged() { Qt.callLater(pane.refreshPictures) }
+		function onRowsRemoved() { Qt.callLater(pane.refreshPictures) }
+		function onRowsInserted() { Qt.callLater(pane.refreshPictures) }
+		function onModelReset() { Qt.callLater(pane.refreshPictures) }
+	}
+
+	Connections {
+		target: Workspace
+		function onClearImageCacheRequested() {
+			++chat.previewEpoch
+			const box = lightboxLoader.item as Lightbox
+			if (box && box.image && box.image.preview)
+				box.close()
+		}
+	}
+
 	onSessionChanged: {
+		if (lightboxLoader.item)
+			(lightboxLoader.item as Lightbox).close()
 		armKeys()
 		updateKeyFocus()
 	}
@@ -223,6 +251,7 @@ Item {
 		// Detach across prependPage reset so Qt 6 ListView with a header does not keep a phantom row-0 delegate.
 		model: chat.prependingAnchor ? null : pane.session.blocks
 		compact: pane.compact
+		previewsAllowed: pane.previewsAllowed
 		readOnly: pane.readOnly
 		layoutWidth: pane.layoutWidth
 		sidePadding: pane.columnPadding

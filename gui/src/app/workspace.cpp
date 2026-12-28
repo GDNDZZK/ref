@@ -86,6 +86,7 @@ Workspace::Workspace(refgui::cli::LaunchOptions options, QString settingsPath, Q
 		setReadOnly(m_connection.isReadOnly());
 		if(!m_connection.isConnected())
 		{
+			emit clearImageCacheRequested();
 			const bool hadResolved = invalidateResolvedSessions();
 			rebuildKnownSessions(hadResolved);
 			resetReleasesState();
@@ -717,6 +718,7 @@ void Workspace::setReadOnly(bool readOnly)
 
 void Workspace::onBackendConnected()
 {
+	emit clearImageCacheRequested();
 	const bool readOnly = m_connection.isReadOnly();
 	setReadOnly(readOnly);
 	m_resolveUnsupported = false;
@@ -800,6 +802,7 @@ void Workspace::toastWarnings(const QStringList& warnings)
 
 void Workspace::onConfigChanged(const QStringList& warnings)
 {
+	emit clearImageCacheRequested();
 	if(m_readOnly)
 	{
 		return;
@@ -960,9 +963,15 @@ ChatSession& Workspace::chat(const QString& sessionId)
 	{
 		slot = new ChatSession(m_connection.backend(), m_config, sessionId, this, &m_directory);
 		slot->setMessageWindowSize(m_settings.messageWindowSize());
-		connect(slot, &ChatSession::infoChanged, this, [this, sessionId, slot] {
+		connect(slot, &ChatSession::infoChanged, this, [this, sessionId, slot, cwd = QString(), agent = QString()]() mutable {
 			syncConfigCwd();
 			const refgui::proto::SessionInfo& info = slot->controllerInfo();
+			if(!cwd.isEmpty() && (cwd != info.cwd || agent != info.agent))
+			{
+				emit clearImageCacheRequested();
+			}
+			cwd = info.cwd;
+			agent = info.agent;
 			const refgui::proto::SessionInfo* existing = m_directory.find(sessionId);
 			if(existing != nullptr && info.id == sessionId && !m_leaving.contains(sessionId)
 			   && (existing->title != info.title || existing->name != info.name || existing->cwd != info.cwd || existing->goal != info.goal))

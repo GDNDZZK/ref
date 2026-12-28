@@ -2,6 +2,8 @@
 #include "app/chat_image_provider.h"
 #include "app/chat_session.h"
 #include "app/clipboard.h"
+#include "app/markdown_document.h"
+#include <QBuffer>
 #include "app/composer_model_type.h"
 #include "composer/completion_item_model.h"
 #include "app/smooth_wheel_item.h"
@@ -80,6 +82,7 @@ public:
 	}
 
 	void setReadOnly(bool readonly) { m_readonly = readonly; }
+	QString imageData = Png1x1Base64;
 	void setGoalFileHandler(std::function<void(const QJsonObject&)> handler) { m_goalFileHandler = std::move(handler); }
 	void add(const QString& id, qint64 created)
 	{
@@ -450,7 +453,7 @@ private:
 		}
 		else if(op == u"get_image"_s)
 		{
-			m_fake.respond(request, {{u"image"_s, QJsonObject{{u"mime"_s, u"image/png"_s}, {u"data"_s, Png1x1Base64}, {u"id"_s, request.value(u"image_id"_s)}}}});
+			m_fake.respond(request, {{u"image"_s, QJsonObject{{u"mime"_s, u"image/png"_s}, {u"data"_s, imageData}, {u"id"_s, request.value(u"image_id"_s)}}}});
 		}
 		else if(op == u"answer_restore"_s)
 		{
@@ -1133,6 +1136,7 @@ private slots:
 	void splitUnfocusClampsScrollAndTileHeaderHasNoBindingLoop();
 	void queueStripShowsQueuedPromptsAndCoexistsWithTileComposer();
 	void lightboxNavigatesZoomsAndResets();
+	void markdownPreviewOpensLightbox();
 	void sidebarHistoryFilterMenuAndCustomHeightCollapseWork();
 	void splitViewSidebarToggleBlursFadesAndFreezesLayoutWidth();
 	void backendDialogSwitchAndStatusPillActionWorkWithoutWarnings();
@@ -4714,6 +4718,88 @@ void TestMainWindow::queueStripShowsQueuedPromptsAndCoexistsWithTileComposer()
 	QVERIFY(boxB->y() >= stripB->height());
 	QTRY_COMPARE(qRound(boxB->y()), qRound(stripB->height() + composerB->property("queueGap").toReal()));
 	QVERIFY2(warningSpy.isEmpty(), "QueueStrip or tile composer queue coexistence emitted QML warnings");
+}
+
+void TestMainWindow::markdownPreviewOpensLightbox()
+{
+	MainFixture f;
+	QImage image(120, 80, QImage::Format_RGB32);
+	image.fill(Qt::blue);
+	QBuffer buffer;
+	QVERIFY(buffer.open(QIODevice::WriteOnly));
+	QVERIFY(image.save(&buffer, "PNG"));
+	f.stub.imageData = QString::fromLatin1(buffer.data().toBase64());
+	const auto reply = [](const QString& id) {
+		const QString text = u"![first](abc) ![second](abc) [ordinary](abc)"_s;
+		const QJsonObject part{{u"type"_s, u"text"_s}, {u"text"_s, text}, {u"time"_s, 2}};
+		return QJsonObject{{u"id"_s, id}, {u"role"_s, u"assistant"_s}, {u"time"_s, 2},
+		                   {u"time_end"_s, 3}, {u"parts"_s, QJsonArray{part}}};
+	};
+	f.stub.setMessages(u"ses_a"_s, {reply(u"a:b"_s)});
+	f.stub.setMessages(u"ses_b"_s, {});
+	f.workspace->openSession(u"ses_b"_s);
+	QTRY_COMPARE(f.workspace->currentId(), u"ses_b"_s);
+	f.workspace->openSession(u"ses_a"_s);
+	QTRY_COMPARE(f.workspace->currentId(), u"ses_a"_s);
+
+	QQmlEngine engine;
+	engine.addImageProvider(u"icons"_s, new refgui::icons::IconProvider);
+	auto* provider = new ChatImageProvider([ws = QPointer<Workspace>(f.workspace.get())](const QString& id) {
+		return ws ? ws->session(id) : nullptr;
+	});
+	engine.addImageProvider(u"chatimage"_s, provider);
+	QQmlComponent component(&engine, QUrl(u"qrc:/qt/qml/RefGui/Main.qml"_s));
+	QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+	std::unique_ptr<QObject> created(component.create());
+	auto* window = qobject_cast<QQuickWindow*>(created.get());
+	QVERIFY(window);
+	QVERIFY(QTest::qWaitForWindowExposed(window));
+	window->requestActivate();
+	QTRY_VERIFY(window->isActive());
+	QQuickItem* prose = nullptr;
+	QTRY_VERIFY([&] {
+		prose = findItem(window->contentItem(), [](QQuickItem* item) {
+			return item->property("markdownSource").toString().startsWith(u"![first]");
+		});
+		auto* doc = prose ? prose->findChild<MarkdownDocument*>() : nullptr;
+		return doc && !doc->previewsPending() && doc->imageActions().size() == 4;
+	}());
+	const auto images = f.workspace->current()->allImages();
+	QCOMPARE(images.size(), 2);
+	QVERIFY(images.first().toMap().value(u"token"_s) != images.last().toMap().value(u"token"_s));
+	const auto requestsFor = [&](const QString& mid) {
+		return std::ranges::count_if(f.fake.requests(), [&](const auto& req) {
+			return req.value(u"image_id"_s).toString().startsWith(mid + u":m0:"_s);
+		});
+	};
+	QTRY_COMPARE(requestsFor(u"a:b"_s), 1);
+	QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, prose->mapToScene(QPointF(20, 25)).toPoint());
+	QQuickItem* box = nullptr;
+	QTRY_VERIFY([&] {
+		box = findByTypePrefix(window->contentItem(), "Lightbox");
+		return box && box->property("shown").toBool();
+	}());
+	QCOMPARE(box->property("currentIndex").toInt(), 0);
+	QTest::keyClick(window, Qt::Key_Right);
+	QTRY_COMPARE(box->property("currentIndex").toInt(), 1);
+	QTRY_VERIFY(box->property("captionText").toString().contains(u"second"));
+	QTRY_VERIFY(findItem(box, [](QQuickItem* item) {
+		return item->property("source").toUrl().scheme() == u"image" && item->property("status").toInt() == 1;
+	}));
+	QCOMPARE(requestsFor(u"a:b"_s), 1);
+	QTest::keyClick(window, Qt::Key_Escape);
+	f.workspace->toggleSplit();
+	QTRY_VERIFY(f.workspace->isSplitView());
+	QTRY_VERIFY(f.workspace->session(u"ses_b"_s) && f.workspace->session(u"ses_b"_s)->isReady());
+	f.workspace->zoomTile(u"ses_a"_s);
+	QTRY_COMPARE(f.workspace->zoomedId(), u"ses_a"_s);
+	const QJsonObject event{{u"type"_s, u"message"_s}, {u"message"_s, reply(u"hidden"_s)}};
+	f.fake.send({{u"kind"_s, u"event"_s}, {u"session_id"_s, u"ses_b"_s}, {u"event"_s, event}});
+	QTRY_VERIFY(f.workspace->session(u"ses_b"_s)->blocks()->rowCount() > 0);
+	provider->clearAll();
+	emit f.workspace->clearImageCacheRequested();
+	QTest::qWait(600);
+	QCOMPARE(requestsFor(u"hidden"_s), 0);
 }
 
 void TestMainWindow::lightboxNavigatesZoomsAndResets()

@@ -71,6 +71,7 @@ public:
 	// The backend sends this session's events and the snapshot is in the model. False before
 	// the first attach and after detach().
 	bool isAttached() const { return m_attached; }
+	bool previewsReady() const { return m_subscribed && m_attached && !isReadOnly(); }
 	// The reconnect left the attach to the restore offer (resumeDeferredReattach).
 	bool isReattachDeferred() const { return m_reattachDeferred; }
 	// An attach is on its way (attach()): the backend makes the session live with it.
@@ -229,6 +230,7 @@ private:
 	ConversationFeed m_feed;
 	QString m_sessionId;
 	bool m_attached = false;
+	bool m_subscribed = false; // unlike m_attached, never survives a disconnect
 	bool m_foreground = true;
 	bool m_reattachDeferred = false; // the reattach a reconnect left to resumeDeferredReattach()
 	bool m_attaching = false; // attach() is out

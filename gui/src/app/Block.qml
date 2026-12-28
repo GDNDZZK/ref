@@ -56,7 +56,17 @@ Item {
 	// A removed row (undo, a rewritten history) fades out, then its space closes. Rows that leave together with the
 	// tail (undo) keep their height while they fade and are let go once the view has moved on (ChatView.batchRemoving).
 	// A row out of sight leaves at once.
+	property bool leaving: false
+	function contextForImages(context, messageId, partIndex, timeEnd) {
+		if (!context || context.segment === undefined || !timeEnd || streaming || leaving || readOnly || index < 0
+				|| !chat || !chat.previewsAllowed || !chat.sessionId || !chat.session || !chat.session.previewsReady)
+			return ({})
+		return { sessionId: chat.sessionId, messageId, partIndex, segment: context.segment,
+			definitions: context.definitions, epoch: chat.previewEpoch }
+	}
+
 	ListView.onRemove: {
+		leaving = true
 		releaseHeader()
 		if (!chat || chat.trimmingWindow)
 			return

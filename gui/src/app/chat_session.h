@@ -37,6 +37,7 @@ class ChatSession : public QObject
 	Q_PROPERTY(bool busy READ isBusy NOTIFY busyChanged)
 	Q_PROPERTY(bool activelyWorking READ isActivelyWorking NOTIFY activelyWorkingChanged)
 	Q_PROPERTY(bool ready READ isReady NOTIFY readyChanged)
+	Q_PROPERTY(bool previewsReady READ previewsReady NOTIFY readyChanged)
 	Q_PROPERTY(QString statusText READ statusText NOTIFY statusTextChanged)
 	Q_PROPERTY(QString title READ title NOTIFY titleChanged)
 	Q_PROPERTY(QString displayTitle READ displayTitle NOTIFY titleChanged)
@@ -125,6 +126,7 @@ public:
 	bool isActivelyWorking() const;
 	// The backend is reachable and a session is open: prompts can be sent.
 	bool isReady() const;
+	bool previewsReady() const { return m_controller.previewsReady(); }
 	// What the user should be told about this session: the last failure or a remark. Empty when all is well.
 	QString statusText() const;
 	QString title() const;

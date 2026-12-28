@@ -593,6 +593,46 @@ ConversationModel::Built ConversationModel::buildNodes(const QList<proto::Messag
 	return built;
 }
 
+// Undo and jumps replace history without going through removeMessage or either trim path.
+void ConversationModel::reconcileImages(QList<Block>& rows)
+{
+	QSet<QString> removed;
+	QHash<QString, const Block*> previews;
+	const auto key = [](const Block& row) {
+		return row.messageId + u':' + QString::number(row.partIndex) + u':' + row.previewContext.value(u"segment"_s).toString();
+	};
+	for(const Block& row : std::as_const(m_rows))
+	{
+		removed.insert(row.messageId);
+		if(!row.previewContext.isEmpty())
+		{
+			previews.insert(key(row), &row);
+		}
+	}
+	for(Block& row : rows)
+	{
+		removed.remove(row.messageId);
+		if(row.previewContext.isEmpty())
+		{
+			continue;
+		}
+		const Block* old = previews.value(key(row));
+		if(old && old->content == row.content && old->previewContext == row.previewContext)
+		{
+			row.previewImages = old->previewImages;
+			previews.remove(key(row));
+		}
+	}
+	for(const Block* old : std::as_const(previews))
+	{
+		removed.insert(old->messageId);
+	}
+	if(!removed.isEmpty())
+	{
+		emit messagesEvicted(removed.values());
+	}
+}
+
 void ConversationModel::reset(const QList<proto::Message>& messages,
                               quint64 totalMessages,
                               quint64 startSeq,
@@ -600,6 +640,7 @@ void ConversationModel::reset(const QList<proto::Message>& messages,
 {
 	m_pacing.clear();
 	auto [nodes, rows] = buildNodes(messages, startSeq);
+	reconcileImages(rows);
 	const quint64 nextTotal = std::max<quint64>(totalMessages, startSeq + static_cast<quint64>(messages.size()));
 
 	beginResetModel();
@@ -621,6 +662,7 @@ void ConversationModel::replaceHistory(const QList<proto::Message>& messages,
 {
 	m_pacing.clear();
 	auto [nodes, rows] = buildNodes(messages, startSeq);
+	reconcileImages(rows);
 	const quint64 nextTotal = std::max<quint64>(totalMessages, startSeq + static_cast<quint64>(messages.size()));
 
 	const qsizetype comparable = std::min(m_rows.size(), rows.size());

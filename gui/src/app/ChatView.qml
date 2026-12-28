@@ -25,6 +25,8 @@ ListView {
 	readonly property real columnWidth: Math.max(0, Math.min(layoutWidth - 2 * sidePadding, Theme.contentWidth))
 	property bool following: true
 	property real previousHeight: 0
+	property int previewEpoch: 0
+	property bool previewsAllowed: true
 	property string sessionId // the session whose pictures the rows show
 	property var session: null
 	property bool readOnly: false

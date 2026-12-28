@@ -33,6 +33,7 @@ refgui_add_test(tst_main_window
 		${PROJECT_SOURCE_DIR}/src/app/link_colorizer.cpp
 		${PROJECT_SOURCE_DIR}/src/app/link_colorizer.h
 		${PROJECT_SOURCE_DIR}/src/app/markdown_document.cpp
+		${PROJECT_SOURCE_DIR}/src/app/markdown_images.cpp
 		${PROJECT_SOURCE_DIR}/src/app/markdown_document.h
 		${PROJECT_SOURCE_DIR}/src/app/local_only_network.cpp
 		${PROJECT_SOURCE_DIR}/src/app/local_only_network.h

@@ -3313,6 +3313,10 @@ $ARGUMENTS</translation>
 <context>
     <name>Lightbox</name>
     <message>
+        <source>Preview unavailable · Retry</source>
+        <translation>无法预览 · 重试</translation>
+    </message>
+    <message>
         <location filename="../src/app/Lightbox.qml" line="217"/>
         <source>Previous image</source>
         <translation>上一张图片</translation>
@@ -3990,6 +3994,61 @@ $ARGUMENTS</translation>
         <location filename="../src/app/PickList.qml" line="175"/>
         <source>Clear search</source>
         <translation>清除搜索</translation>
+    </message>
+</context>
+<context>
+    <name>MarkdownDocument</name>
+    <message>
+        <source>Image</source>
+        <translation>图片</translation>
+    </message>
+    <message>
+        <source>Access restricted</source>
+        <translation>访问受限</translation>
+    </message>
+    <message>
+        <source>Unsupported or damaged image</source>
+        <translation>图片已损坏或格式不受支持</translation>
+    </message>
+    <message>
+        <source>Image too large</source>
+        <translation>图片过大</translation>
+    </message>
+    <message>
+        <source>Redirect blocked</source>
+        <translation>重定向受限</translation>
+    </message>
+    <message>
+        <source>Server busy</source>
+        <translation>服务器繁忙</translation>
+    </message>
+    <message>
+        <source>Timed out</source>
+        <translation>请求超时</translation>
+    </message>
+    <message>
+        <source>Preview unavailable</source>
+        <translation>无法预览</translation>
+    </message>
+    <message>
+        <source>Loading…</source>
+        <translation>加载中…</translation>
+    </message>
+    <message>
+        <source>Retry</source>
+        <translation>重试</translation>
+    </message>
+    <message>
+        <source>Copy image address</source>
+        <translation>复制图片地址</translation>
+    </message>
+    <message>
+        <source>Open original image</source>
+        <translation>打开原图链接</translation>
+    </message>
+    <message>
+        <source>Open link</source>
+        <translation>打开链接</translation>
     </message>
 </context>
 <context>

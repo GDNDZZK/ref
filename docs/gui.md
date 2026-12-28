@@ -140,13 +140,17 @@ Clicking a desktop notification while in floating mode restores the full window 
 
 - Pictures you attach and pictures a tool returns show as small thumbnails, 72 px high. Click one to see it large over the conversation; Esc, clicking outside the picture, or clicking the close button closes it and returns the cursor to the input box. Pictures are fetched from the backend when needed, and cached images for a session are released immediately when the session closes (as well as when messages are evicted from the active window).
 
+- Markdown images (`![map](./图/map.png)`) load automatically when visible after a successful assistant reply, including in history, tables, references and links. JPEG, PNG, GIF and WebP are supported up to 20 MiB; the desktop viewer shows a still frame. Click a thumbnail to enlarge it and use the arrow keys to browse it alongside attachments. Use **⧉** to copy the address, **↗** for the original web address, and *Open link* for a surrounding link. If loading fails, check the source or permissions and click *Retry*. A preview reflects the file or URL when fetched, not a saved copy.
+- **Privacy:** `ref-server`, not your desktop, reads the image. Relative paths (including `../`) use that session’s working directory on the server. Absolute paths and `file:///` also refer to the server. The same `read` rules apply inside and outside the working directory, **allowing access by default**. A user with normal access to a session may therefore see readable images outside its project. Observer mode does not request Markdown previews.
+- Public HTTPS requests and redirects, including cross-domain redirects, use `webfetch` permission at each hop. Each site sees the server’s outbound IP, request time and its URL parameters. A tracking URL can reveal when you read a reply. Restrict [permissions](configuration.md) for `webfetch` or `read` to prevent automatic access (*ask* and *deny* both block previews without a prompt). These rules also affect the tools.
+
 **Undo**
 
 - *Undo last prompt* (the button under your message, or Ctrl+Shift+U) takes the conversation back to before that prompt and puts the prompt, with its pictures, back in the input box to edit and send again. The removed messages fade out. Files the model changed are not restored.
 
 **Links and untrusted content**
 
-- Links in messages open in your browser, only for http, https and mailto addresses. Images in the model's Markdown (`![]()`) are shown as links, not loaded, and HTML tags in a message are shown as text. Nothing in a conversation makes the GUI load anything from the network by itself.
+- Links in messages open in your browser, only for http, https and mailto addresses. Ordinary links, bare URLs, code and HTML image tags do not trigger previews. A link to a sharing or sign-in page is not a direct image.
 - Hovering a link in a message shows where it leads. A link that will not open is marked "Blocked link".
 
 ## The input box

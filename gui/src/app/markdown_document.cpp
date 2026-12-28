@@ -53,6 +53,7 @@ MarkdownDocument::MarkdownDocument(QObject* parent)
 
 MarkdownDocument::~MarkdownDocument()
 {
+	resetImages();
 	if(m_mathService)
 	{
 		disconnect(m_mathService, &refgui::math::MathService::formulaFinished, this, &MarkdownDocument::onFormulaFinished);
@@ -208,7 +209,14 @@ void MarkdownDocument::setDevicePixelRatio(qreal dpr)
 		return;
 	}
 	m_devicePixelRatio = sanitized;
-	renderPendingMath();
+	if(!m_images.isEmpty())
+	{
+		fullImport();
+	}
+	else
+	{
+		renderPendingMath();
+	}
 	emit devicePixelRatioChanged();
 }
 
@@ -239,6 +247,7 @@ void MarkdownDocument::setMathService(QObject* service)
 
 void MarkdownDocument::resetImportState()
 {
+	resetImages();
 	m_importedSource.clear();
 	m_committedOffset = 0;
 	m_tailBlockNumber = 0;
@@ -254,21 +263,33 @@ void MarkdownDocument::fullImport()
 		return;
 	}
 
-	m_context = refgui::session::importContextFor(m_source);
-	const bool singlePass = !m_streaming && refgui::session::hasLinkReferenceDefinition(m_source);
+	const bool hadImages = !m_images.isEmpty();
+	resetImages();
+	const bool preview = !m_streaming && !m_imageContext.isEmpty() && m_source.contains(u"![");
+	const QString definitions = preview ? m_imageContext.value(u"definitions"_s).toString() : QString();
+	const QString source = definitions.isEmpty() ? m_source : definitions + u'\n' + m_source;
+	m_context = refgui::session::importContextFor(source);
+	const bool singlePass = preview || (!m_streaming && refgui::session::hasLinkReferenceDefinition(m_source));
 	const qsizetype commit = singlePass ? 0 : refgui::session::findSafeCommitOffset(m_source);
 	const refgui::session::MarkdownStyle style = currentStyle();
 
 	if(commit == 0)
 	{
-		const refgui::session::ImportResult result = refgui::session::importMarkdown(
+		refgui::session::ImportResult result = refgui::session::importMarkdown(
 			m_textDocument,
-			m_source,
+			source,
 			style,
 			m_context);
 		m_tailBlockNumber = 0;
 		m_committedMath.clear();
-		m_tailMath = makeMathSpans(result.inlineMath);
+		if(preview)
+		{
+			prepareImages(result);
+		}
+		else
+		{
+			m_tailMath = makeMathSpans(result.inlineMath);
+		}
 	}
 	else
 	{
@@ -297,6 +318,10 @@ void MarkdownDocument::fullImport()
 		}
 	}
 
+	if(hadImages || !m_images.isEmpty())
+	{
+		emit imageActionsChanged();
+	}
 	m_committedOffset = commit;
 	m_importedSource = m_source;
 	renderPendingMath();
@@ -309,7 +334,8 @@ void MarkdownDocument::update()
 		return;
 	}
 
-	const bool full = m_importedSource.isEmpty()
+	const bool full = !m_images.isEmpty() || (!m_streaming && !m_imageContext.isEmpty())
+	                  || m_importedSource.isEmpty()
 	                  || !m_source.startsWith(m_importedSource)
 	                  || refgui::session::importContextFor(m_source) != m_context
 	                  || (!m_streaming && refgui::session::hasLinkReferenceDefinition(m_source));
@@ -457,6 +483,10 @@ void MarkdownDocument::applySpanImage(MathSpan& span, const QString& key, const 
 	span.cursor.endEditBlock();
 	span.replaced = true;
 	span.appliedResName = resName;
+	if(!m_images.isEmpty())
+	{
+		emit imageActionsChanged();
+	}
 }
 
 void MarkdownDocument::onFormulaFinished(const QString& key, bool ok, const QByteArray& svg, const QSizeF& logicalSize, const QString& /*error*/)

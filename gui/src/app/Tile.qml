@@ -376,6 +376,7 @@ Item {
 				bottomMargin: frame.border.width
 			}
 			session: tile.session
+			previewsAllowed: Workspace.splitView && !tile.othersZoomed && !tile.leaving
 			readOnly: Workspace.readOnly
 			compact: !tile.expanded
 			layoutCompact: widthAnim.running ? true : !tile.expanded

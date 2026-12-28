@@ -295,6 +295,7 @@ refgui_add_test(tst_tool_block
 		${PROJECT_SOURCE_DIR}/src/app/link_colorizer.cpp
 		${PROJECT_SOURCE_DIR}/src/app/link_colorizer.h
 		${PROJECT_SOURCE_DIR}/src/app/markdown_document.cpp
+		${PROJECT_SOURCE_DIR}/src/app/markdown_images.cpp
 		${PROJECT_SOURCE_DIR}/src/app/markdown_document.h
 		${PROJECT_SOURCE_DIR}/src/app/shimmer_text_item.cpp
 		${PROJECT_SOURCE_DIR}/src/app/shimmer_text_item.h

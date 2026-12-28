@@ -297,6 +297,7 @@ Window {
 
 						sourceComponent: SessionPane {
 							session: window.shown
+							previewsAllowed: !Workspace.splitView && window.shown === Workspace.current
 							layoutWidth: sidebarWidthAnim.running ? Math.max(0, page.width - sidebar.contentWidth) : width
 							readOnly: Workspace.readOnly
 							keysEnabled: !Workspace.readOnly && !Workspace.splitView

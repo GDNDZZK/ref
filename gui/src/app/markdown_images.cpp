@@ -1,0 +1,439 @@
+#include "app/markdown_document.h"
+#include "session/preview_image.h"
+
+#include <QAbstractTextDocumentLayout>
+#include <QQmlEngine>
+#include <QQuickAsyncImageProvider>
+#include <QQuickWindow>
+#include <QTextBlock>
+#include <QTextImageFormat>
+#include <QTextLayout>
+#include <QUuid>
+
+#include <algorithm>
+#include <memory>
+#include <utility>
+
+using namespace Qt::StringLiterals;
+
+namespace
+{
+
+constexpr qreal ThumbnailWidth = 240;
+constexpr qreal ThumbnailHeight = 72;
+
+// Map through every clip, including the chat, horizontal table and split-view scroll areas.
+QRectF visibleRect(const QQuickItem* item)
+{
+	const QQuickWindow* window = item->window();
+	if(!item->isVisible() || !window || !window->isExposed() || window->visibility() == QWindow::Minimized)
+	{
+		return {};
+	}
+	QRectF rect(QPointF(), QSizeF(window->size()));
+	for(const QQuickItem* parent = item; parent; parent = parent->parentItem())
+	{
+		if(parent->opacity() <= 0)
+		{
+			return {};
+		}
+		if(parent == item || parent->clip())
+		{
+			rect = rect.intersected(parent->mapRectToScene(parent->boundingRect()));
+		}
+	}
+	return item->mapRectFromScene(rect);
+}
+
+bool intersectsImage(const QTextCursor& cursor, const QRectF& visible)
+{
+	if(visible.isEmpty())
+	{
+		return false;
+	}
+	const QTextBlock block = cursor.document()->findBlock(cursor.selectionStart());
+	const QRectF bounds = cursor.document()->documentLayout()->blockBoundingRect(block);
+	if(!visible.intersects(bounds))
+	{
+		return false;
+	}
+	const QTextLayout* layout = block.layout();
+	const int start = cursor.selectionStart() - block.position();
+	const int end = cursor.selectionEnd() - block.position();
+	for(int i = 0; i < layout->lineCount(); ++i)
+	{
+		const QTextLine line = layout->lineAt(i);
+		if(line.textStart() >= end)
+		{
+			break;
+		}
+		if(line.textStart() + line.textLength() > start && visible.intersects(line.rect().translated(bounds.topLeft())))
+		{
+			return true;
+		}
+	}
+	return false;
+}
+
+bool webAddress(const QString& address)
+{
+	const QUrl url(address, QUrl::StrictMode);
+	return url.isValid() && !url.host().isEmpty() && url.userInfo().isEmpty()
+	       && (url.scheme() == u"https" || url.scheme() == u"http");
+}
+
+} // namespace
+
+void MarkdownDocument::setImageContext(const QVariantMap& context)
+{
+	if(context == m_imageContext)
+	{
+		return;
+	}
+	m_imageContext = context;
+	fullImport();
+	emit imageContextChanged();
+}
+
+void MarkdownDocument::cancelResponse(const QString& id)
+{
+	QQuickImageResponse* response = m_responses.take(id);
+	disconnect(response, nullptr, this, nullptr);
+	response->cancel();
+}
+
+void MarkdownDocument::resetImages()
+{
+	const QStringList keys = m_responses.keys();
+	for(const QString& id : keys)
+	{
+		cancelResponse(id);
+	}
+	m_images.clear();
+}
+
+void MarkdownDocument::prepareImages(refgui::session::ImportResult& result)
+{
+	const QString mid = m_imageContext.value(u"messageId"_s).toString();
+	const int part = m_imageContext.value(u"partIndex"_s).toInt();
+	const int segment = m_imageContext.value(u"segment"_s).toInt();
+	const int cell = m_imageContext.value(u"cell"_s).toInt();
+	QVariantList entries;
+	for(const auto& anchor : std::as_const(result.inlineImages))
+	{
+		InlineImageSpan span;
+		span.anchor = anchor;
+		span.id = refgui::session::previewId(mid, part, anchor.src);
+		// The stable occurrence key is not a clickable link. Each import gets fresh action capabilities.
+		const QString token = span.id + u":%1:%2:%3"_s.arg(segment).arg(cell).arg(entries.size());
+		const QString alt = anchor.alt.isEmpty() ? tr("Image") : anchor.alt;
+		span.picture = {{u"token"_s, token}, {u"id"_s, span.id}, {u"name"_s, alt}, {u"preview"_s, true},
+		                {u"segment"_s, segment}, {u"cell"_s, cell}, {u"size"_s, 0}, {u"mime"_s, QString()}};
+		span.link = u"preview:"_s + QUuid::createUuid().toString(QUuid::WithoutBraces);
+		span.cursor = QTextCursor(m_textDocument);
+		span.cursor.setPosition(anchor.start);
+		span.cursor.setPosition(anchor.start + anchor.length, QTextCursor::KeepAnchor);
+		span.cursor.setKeepPositionOnInsert(true);
+		entries.append(span.picture);
+		m_images.append(std::move(span));
+	}
+	// TeX inside alt belongs to the replaced range, not the surrounding prose.
+	result.inlineMath.removeIf([&](const auto& math) {
+		return std::ranges::any_of(result.inlineImages, [&](const auto& image) {
+			return math.start >= image.start && math.start < image.start + image.length;
+		});
+	});
+	m_tailMath = makeMathSpans(result.inlineMath);
+	for(auto it = m_images.rbegin(); it != m_images.rend(); ++it)
+	{
+		writeImage(*it);
+	}
+	if(!entries.isEmpty())
+	{
+		emit previewImagesChanged(entries);
+	}
+}
+
+QString MarkdownDocument::errorLabel(const QString& code) const
+{
+	if(code == u"preview_permission" || code == u"read_only")
+		return tr("Access restricted");
+	if(code == u"preview_invalid_image")
+		return tr("Unsupported or damaged image");
+	if(code == u"preview_limit")
+		return tr("Image too large");
+	if(code == u"preview_redirect")
+		return tr("Redirect blocked");
+	if(code == u"preview_busy")
+		return tr("Server busy");
+	if(code == u"preview_timeout")
+		return tr("Timed out");
+	return tr("Preview unavailable");
+}
+
+void MarkdownDocument::writeImage(InlineImageSpan& span)
+{
+	span.actions.clear();
+	QTextCursor edit(span.cursor);
+	edit.setKeepPositionOnInsert(false);
+	const int start = edit.selectionStart();
+	const QString alt = span.picture.value(u"name"_s).toString();
+	edit.beginEditBlock();
+	edit.removeSelectedText();
+	const auto action = [&](const QString& suffix, const QString& label) {
+		const QString link = span.link + suffix;
+		span.actions.append(QVariantMap{{u"link"_s, link}, {u"label"_s, label}, {u"offset"_s, edit.position() - start}});
+		return link;
+	};
+	const auto linkText = [&](const QString& suffix, const QString& label, const QString& text) {
+		edit.insertText(u" "_s, QTextCharFormat{});
+		QTextCharFormat format;
+		format.setAnchor(true);
+		format.setAnchorHref(action(suffix, label));
+		format.setForeground(m_linkColor);
+		format.setFontUnderline(true);
+		edit.insertText(text, format);
+	};
+	if(!span.thumbnail.isNull())
+	{
+		const QString resource = u"inlinepreview:///"_s + span.link.mid(8);
+		m_textDocument->addResource(QTextDocument::ImageResource, QUrl(resource), span.thumbnail);
+		const QSizeF size = QSizeF(span.thumbnail.size()).scaled(std::min(ThumbnailWidth, m_columnWidth), ThumbnailHeight, Qt::KeepAspectRatio);
+		QTextImageFormat format;
+		format.setName(resource);
+		format.setWidth(std::max<qreal>(1, size.width()));
+		format.setHeight(std::max<qreal>(1, size.height()));
+		format.setVerticalAlignment(QTextCharFormat::AlignMiddle);
+		format.setAnchor(true);
+		format.setAnchorHref(action({}, alt));
+		format.setProperty(QTextFormat::ImageAltText, alt);
+		edit.insertImage(format);
+	}
+	else
+	{
+		const QString status = span.error.isEmpty() ? tr("Loading…") : errorLabel(span.error);
+		edit.insertText(alt + u" · "_s + status, QTextCharFormat{});
+		if(!span.error.isEmpty())
+		{
+			linkText(u"/retry"_s, tr("Retry"), tr("Retry"));
+		}
+	}
+	linkText(u"/copy"_s, tr("Copy image address"), u"⧉"_s);
+	if(webAddress(span.anchor.src))
+	{
+		linkText(u"/source"_s, tr("Open original image"), u"↗"_s);
+	}
+	if(!span.anchor.outerHref.isEmpty())
+	{
+		linkText(u"/outer"_s, tr("Open link"), tr("Open link"));
+	}
+	span.cursor.setPosition(start);
+	span.cursor.setPosition(edit.position(), QTextCursor::KeepAnchor);
+	edit.endEditBlock();
+}
+
+void MarkdownDocument::resizeImages(qreal width)
+{
+	if(width <= 0 || qFuzzyCompare(width, m_columnWidth))
+	{
+		return;
+	}
+	m_columnWidth = width;
+	for(auto& span : m_images)
+	{
+		if(!span.thumbnail.isNull())
+		{
+			writeImage(span);
+		}
+	}
+}
+
+bool MarkdownDocument::previewsPending() const
+{
+	return std::ranges::any_of(m_images, [](const auto& span) { return span.thumbnail.isNull() && span.error.isEmpty(); });
+}
+
+void MarkdownDocument::updateImageVisibility(QQuickItem* item)
+{
+	if(!m_textDocument || m_images.isEmpty())
+	{
+		return;
+	}
+	const QRectF visible = item ? visibleRect(item) : QRectF();
+	if(item)
+	{
+		resizeImages(item->width());
+	}
+	for(auto& span : m_images)
+	{
+		span.visible = intersectsImage(span.cursor, visible);
+	}
+	requestInlineImages();
+}
+
+void MarkdownDocument::requestInlineImages()
+{
+	QSet<QString> wanted;
+	for(const auto& span : std::as_const(m_images))
+	{
+		if(span.visible && span.error.isEmpty() && span.thumbnail.isNull())
+		{
+			wanted.insert(span.id);
+		}
+	}
+	const QStringList active = m_responses.keys();
+	for(const QString& id : active)
+	{
+		if(!wanted.contains(id))
+		{
+			cancelResponse(id);
+		}
+	}
+	QQmlEngine* engine = qmlEngine(this);
+	auto* provider = engine ? dynamic_cast<QQuickAsyncImageProvider*>(engine->imageProvider(u"chatimage"_s)) : nullptr;
+	const QString sid = m_imageContext.value(u"sessionId"_s).toString();
+	for(auto& span : m_images)
+	{
+		const QString id = span.id;
+		if(!wanted.remove(id) || m_responses.contains(id))
+		{
+			continue;
+		}
+		const QString key = sid + u'/' + id + (span.retry ? u"?retry=1"_s : QString());
+		const QSize target = (QSizeF(ThumbnailWidth, ThumbnailHeight) * m_devicePixelRatio).toSize();
+		auto* response = provider ? provider->requestImageResponse(key, target) : nullptr;
+		if(!response)
+		{
+			applyInlineImage(id, {}, u"preview_unavailable"_s);
+			continue;
+		}
+		m_responses.insert(id, response);
+		connect(response, &QQuickImageResponse::finished, response, &QObject::deleteLater);
+		connect(response, &QQuickImageResponse::finished, this, [this, id, response] {
+			if(m_responses.value(id) != response || !m_textDocument)
+			{
+				return;
+			}
+			m_responses.remove(id);
+			const QString error = response->errorString();
+			std::unique_ptr<QQuickTextureFactory> texture(error.isEmpty() ? response->textureFactory() : nullptr);
+			applyInlineImage(id, texture ? texture->image() : QImage(), error);
+		});
+	}
+}
+
+void MarkdownDocument::applyInlineImage(const QString& id, const QImage& image, const QString& error)
+{
+	for(auto& span : m_images)
+	{
+		if(span.id != id || !span.cursor.hasSelection())
+		{
+			continue;
+		}
+		span.thumbnail = image;
+		span.thumbnail.setDevicePixelRatio(m_devicePixelRatio);
+		span.error = image.isNull() && error.isEmpty() ? u"preview_invalid_image"_s : error;
+		span.retry = false;
+		writeImage(span);
+	}
+	emit imageActionsChanged();
+}
+
+QVariantList MarkdownDocument::imageActions() const
+{
+	QVariantList actions;
+	for(const auto& span : m_images)
+	{
+		for(const auto& entry : span.actions)
+		{
+			QVariantMap action = entry.toMap();
+			action.insert(u"position"_s, span.cursor.selectionStart() + action.value(u"offset"_s).toInt());
+			actions.append(action);
+		}
+	}
+	return actions;
+}
+
+QString MarkdownDocument::inlineImageTip(const QString& link) const
+{
+	for(const auto& span : m_images)
+	{
+		for(const auto& entry : span.actions)
+		{
+			const QVariantMap action = entry.toMap();
+			if(link != action.value(u"link"_s).toString())
+			{
+				continue;
+			}
+			const QString label = action.value(u"label"_s).toString();
+			if(link == span.link && !span.anchor.title.isEmpty())
+			{
+				return label + u" · "_s + span.anchor.title;
+			}
+			const QString host = QUrl(link.endsWith(u"/outer") ? span.anchor.outerHref : span.anchor.src).host();
+			return host.isEmpty() ? label : label + u" · "_s + host;
+		}
+	}
+	return {};
+}
+
+bool MarkdownDocument::activateInlineImage(const QString& link)
+{
+	if(inlineImageTip(link).isEmpty())
+	{
+		return false;
+	}
+	for(const auto& span : std::as_const(m_images))
+	{
+		if(!link.startsWith(span.link))
+		{
+			continue;
+		}
+		if(link == span.link)
+		{
+			emit imageActivated(span.picture);
+		}
+		else if(link.endsWith(u"/copy"))
+		{
+			emit copyAddress(span.anchor.src);
+		}
+		else if(link.endsWith(u"/retry"))
+		{
+			const QString id = span.id;
+			for(auto& other : m_images)
+			{
+				if(other.id == id)
+				{
+					other.error.clear();
+					other.retry = true;
+					writeImage(other);
+				}
+			}
+			emit imageActionsChanged();
+		}
+		else
+		{
+			emit openLink(link.endsWith(u"/outer") ? span.anchor.outerHref : span.anchor.src);
+		}
+		return true;
+	}
+	return false;
+}
+
+QString MarkdownDocument::copyText(int start, int end) const
+{
+	QTextCursor selection(m_textDocument);
+	selection.setPosition(start);
+	selection.setPosition(end, QTextCursor::KeepAnchor);
+	QString text = selection.selectedText();
+	for(auto it = m_images.crbegin(); it != m_images.crend(); ++it)
+	{
+		const int left = std::max(start, it->cursor.selectionStart());
+		const int right = std::min(end, it->cursor.selectionEnd());
+		if(left < right)
+		{
+			text.replace(left - start, right - left, it->picture.value(u"name"_s).toString());
+		}
+	}
+	return text;
+}

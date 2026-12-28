@@ -104,8 +104,22 @@ void TestConversationModel::markdownTimeEndTracksWholeMessage()
 	}
 	QCOMPARE(model.allImages().size(), 2);
 	QCOMPARE(model.allImages().first().toMap().value(u"segment"_s).toInt(), 0);
-	message.error = u"aborted"_s;
+	message.parts.append(tool(u"read"_s, u"reading"_s, ToolState::Running));
 	model.setMessage(message);
+	QVERIFY(model.setPart(message.id, 2, tool(u"read"_s, u"reading"_s, ToolState::Done, u"result"_s)));
+	QCOMPARE(model.allImages().size(), 2);
+	QSignalSpy evicted(&model, &ConversationModel::messagesEvicted);
+	model.replaceHistory({message});
+	QCOMPARE(model.allImages().size(), 2);
+	QVERIFY(evicted.isEmpty());
+	model.replaceHistory({});
+	QCOMPARE(evicted.size(), 1);
+	QVERIFY(model.allImages().isEmpty());
+	model.reset({message});
+	model.reset({user(u"other"_s, u"jump"_s)});
+	QCOMPARE(evicted.size(), 2);
+	message.error = u"aborted"_s;
+	model.reset({message});
 	QVERIFY(model.allImages().isEmpty());
 	QCOMPARE(roleOf(model, 0, ConversationModel::TimeEndRole).toLongLong(), 0);
 }

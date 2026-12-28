@@ -1,4 +1,5 @@
 // Adapted from an early version of LightBlueCube/qutie
+pragma ComponentBehavior: Bound
 import QtQuick
 import RefGui
 
@@ -9,6 +10,9 @@ TextEdit {
 	property bool streaming: false
 	property bool highlightImageTokens: false
 	property string markdownSource: ""
+	property var imageContext: ({})
+	signal imageActivated(var picture)
+	signal previewImagesChanged(var entries)
 	readonly property real effectiveDpr: Math.max(1, (Screen.devicePixelRatio || 1) * UiScale.factor)
 
 	readOnly: true
@@ -27,7 +31,7 @@ TextEdit {
 			copy()
 			return
 		}
-		Clipboard.setText(selectedText.replace(/[\u2028\u2029]/g, "\n"))
+		Clipboard.setText(markdown.copyText(selectionStart, selectionEnd).replace(/[\u2028\u2029]/g, "\n"))
 	}
 
 	Keys.onPressed: event => {
@@ -37,9 +41,53 @@ TextEdit {
 		}
 	}
 
-	onLinkActivated: link => Links.open(link)
+	onLinkActivated: link => {
+		if (!markdown.activateInlineImage(link))
+			Links.open(link)
+	}
+	onWidthChanged: markdown.resizeImages(width)
+
+	// Only pending images need viewport checks. Include the document line and every clipping ancestor.
+	Timer {
+		interval: 80
+		repeat: true
+		running: markdown.previewsPending && prose.visible && !!prose.Window.window && prose.Window.window.visible
+		onRunningChanged: {
+			if (!running && markdown.previewsPending)
+				markdown.updateImageVisibility(null)
+		}
+		onTriggered: markdown.updateImageVisibility(prose)
+	}
+
+	Repeater {
+		model: markdown.imageActions
+		delegate: Rectangle {
+			id: action
+			required property var modelData
+			readonly property rect caret: prose.positionToRectangle(modelData.position)
+			x: caret.x
+			y: caret.y
+			width: Math.max(1, Math.min(prose.width - x, prose.positionToRectangle(modelData.position + 1).x - x))
+			height: caret.height
+			color: "transparent"
+			border.color: Theme.accentText
+			border.width: activeFocus ? 1 : 0
+			activeFocusOnTab: true
+			Accessible.role: Accessible.Button
+			Accessible.name: modelData.label
+			Accessible.onPressAction: markdown.activateInlineImage(modelData.link)
+			Keys.onReturnPressed: markdown.activateInlineImage(modelData.link)
+			Keys.onSpacePressed: markdown.activateInlineImage(modelData.link)
+		}
+	}
 
 	MarkdownDocument {
+		id: markdown
+		imageContext: prose.imageContext
+		onImageActivated: picture => prose.imageActivated(picture)
+		onPreviewImagesChanged: entries => prose.previewImagesChanged(entries)
+		onOpenLink: address => Links.open(address)
+		onCopyAddress: address => Clipboard.setText(address)
 		document: prose.textDocument
 		enabled: prose.textFormat !== TextEdit.PlainText
 		source: prose.markdownSource
@@ -98,6 +146,9 @@ TextEdit {
 			delay: 0
 			text: {
 				const link = prose.hoveredLink.trim()
+				const tip = markdown.inlineImageTip(link)
+				if (tip !== "")
+					return tip
 				return Links.isAllowed(link) ? link : qsTr("Blocked link: %1").arg(link)
 			}
 			x: Math.max(0, Math.min(Math.max(0, prose.width - tipWidth), pointer.x - tipWidth / 2))

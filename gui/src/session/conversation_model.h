@@ -263,6 +263,7 @@ private:
 	void updateAfterPartChange(qsizetype messageIndex, qsizetype partIndex);
 
 	// Replaces `oldCount` rows from `first` by `fresh`, touching only what differs.
+	void reconcileImages(QList<Block>& rows);
 	void replaceRows(qsizetype first, qsizetype oldCount, const QList<Block>& fresh);
 	void notifyOpensTurn(qsizetype row);
 

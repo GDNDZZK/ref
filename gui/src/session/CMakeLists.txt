@@ -15,6 +15,7 @@ qt_add_library(refgui_session STATIC
 	markdown_text.h
 	math_splitter.cpp
 	math_splitter.h
+	preview_image.h
 	question_prompt.cpp
 	question_prompt.h
 	session_controller.cpp

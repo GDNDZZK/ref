@@ -1,4 +1,7 @@
 #include "app/clipboard.h"
+#include "app/markdown_document.h"
+#include <QQuickAsyncImageProvider>
+#include <QQuickTextureFactory>
 #include "app/link_colorizer.h"
 #include "app/system_fonts.h"
 #include "math/math_image_provider.h"
@@ -97,6 +100,35 @@ bool hasWeightOver(const QTextDocument* doc, const QString& needle, bool expecte
 	}
 	return checked == needle.size();
 }
+
+class PreviewResponse : public QQuickImageResponse
+{
+public:
+	QString error;
+	bool cancelled = false;
+	void cancel() override { cancelled = true; }
+	QString errorString() const override { return error; }
+	QQuickTextureFactory* textureFactory() const override
+	{
+		QImage image(200, 100, QImage::Format_ARGB32);
+		image.fill(Qt::red);
+		return QQuickTextureFactory::textureFactoryForImage(image);
+	}
+	void complete() { emit finished(); }
+};
+
+class PreviewProvider : public QQuickAsyncImageProvider
+{
+public:
+	QStringList keys;
+	QList<PreviewResponse*> requests;
+	QQuickImageResponse* requestImageResponse(const QString& id, const QSize&) override
+	{
+		keys.append(id);
+		requests.append(new PreviewResponse);
+		return requests.last();
+	}
+};
 
 struct ProseFixture
 {
@@ -224,6 +256,7 @@ private slots:
 	void trailingCharsAfterStreamingEndsStayInSameBlock();
 	void tailInlineMathRendersAfterStreamingEndsAndAppendsCleanly();
 	void linkReferenceDefinitionResolvesAcrossBlocksWhenStreamingEnds();
+	void inlinePreviewUsesOnlyChatProvider();
 };
 
 void TestProseText::initTestCase()
@@ -837,6 +870,61 @@ void TestProseText::linkReferenceDefinitionResolvesAcrossBlocksWhenStreamingEnds
 	}
 	QVERIFY(foundAnchor);
 	QVERIFY2(f.warningSpy->isEmpty(), "ProseText emitted unexpected QML warnings");
+}
+
+void TestProseText::inlinePreviewUsesOnlyChatProvider()
+{
+	ProseFixture f;
+	QVERIFY(f.create(MarkdownProseQml));
+	auto* provider = new PreviewProvider;
+	f.engine->addImageProvider(u"chatimage"_s, provider);
+	auto* markdown = f.prose->findChild<MarkdownDocument*>();
+	QVERIFY(markdown);
+	const QVariantMap context{{u"sessionId"_s, u"s"_s}, {u"messageId"_s, u"a:b"_s}, {u"partIndex"_s, 2}};
+	f.prose->setY(WindowHeight + 5);
+	f.prose->setProperty("imageContext", context);
+	f.prose->setProperty("markdownSource", u"[![one](abc)](https://example.org) ![two](abc) $x$ [link](abc)"_s);
+	QTest::qWait(180);
+	QVERIFY(provider->keys.isEmpty());
+	f.prose->setY(0);
+	QTRY_COMPARE(provider->keys.size(), 1);
+	QCOMPARE(provider->keys.first(), u"s/a:b:m2:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"_s);
+	provider->requests.last()->error = u"preview_permission"_s;
+	provider->requests.last()->complete();
+	QVERIFY(f.doc->toPlainText().contains(u"Access restricted"));
+	QVERIFY(!markdown->activateInlineImage(u"abc"_s));
+	const auto linkFor = [&](const QString& label) {
+		const QVariantList actions = markdown->imageActions();
+		for(const QVariant& action : actions)
+		{
+			if(action.toMap().value(u"label"_s).toString() == label)
+				return action.toMap().value(u"link"_s).toString();
+		}
+		return QString();
+	};
+	QVERIFY(markdown->activateInlineImage(linkFor(u"Retry"_s)));
+	QTRY_COMPARE(provider->keys.size(), 2);
+	QVERIFY(provider->keys.last().endsWith(u"?retry=1"));
+	provider->requests.last()->complete();
+	QVERIFY(findFirstImageFormat(f.doc));
+	QCOMPARE(f.doc->toPlainText().count(QChar::ObjectReplacementCharacter), 2);
+	QCOMPARE(markdown->copyText(0, f.doc->characterCount() - 1), u"one two x link"_s);
+	QSignalSpy activated(markdown, &MarkdownDocument::imageActivated);
+	QVERIFY(markdown->activateInlineImage(linkFor(u"two"_s)));
+	QCOMPARE(activated.size(), 1);
+	QCOMPARE(activated.first().first().toMap().value(u"name"_s).toString(), u"two"_s);
+	QVERIFY(!linkFor(u"Open link"_s).isEmpty());
+	const QString stale = linkFor(u"one"_s);
+	f.prose->setWidth(70);
+	QVERIFY(findFirstImageFormat(f.doc)->width() <= 70);
+	f.prose->setProperty("markdownSource", u"![other](def)"_s);
+	QTRY_COMPARE(provider->keys.size(), 3);
+	f.prose->setProperty("markdownSource", u"new text"_s);
+	QVERIFY(provider->requests.last()->cancelled);
+	provider->requests.last()->complete();
+	QVERIFY(!markdown->activateInlineImage(stale));
+	QCOMPARE(f.doc->toPlainText(), u"new text"_s);
+	QVERIFY(f.warningSpy->isEmpty());
 }
 
 QTEST_MAIN(TestProseText)

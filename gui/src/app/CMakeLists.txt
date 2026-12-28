@@ -31,6 +31,7 @@ qt_add_qml_module(ref-gui
 		link_colorizer.cpp
 		link_colorizer.h
 		markdown_document.cpp
+		markdown_images.cpp
 		markdown_document.h
 		mermaid_svg_item.cpp
 		mermaid_svg_item.h

@@ -9,6 +9,9 @@
 #include <QPointer>
 #include <QQmlParserStatus>
 #include <QQuickTextDocument>
+#include <QQuickItem>
+#include <QQuickImageResponse>
+#include <QVariantMap>
 #include <QSet>
 #include <QSizeF>
 #include <QString>
@@ -39,6 +42,9 @@ class MarkdownDocument : public QObject, public QQmlParserStatus
 	Q_PROPERTY(QColor textColor READ textColor WRITE setTextColor NOTIFY textColorChanged FINAL)
 	Q_PROPERTY(qreal fontSize READ fontSize WRITE setFontSize NOTIFY fontSizeChanged FINAL)
 	Q_PROPERTY(qreal devicePixelRatio READ devicePixelRatio WRITE setDevicePixelRatio NOTIFY devicePixelRatioChanged FINAL)
+	Q_PROPERTY(QVariantMap imageContext READ imageContext WRITE setImageContext NOTIFY imageContextChanged FINAL)
+	Q_PROPERTY(QVariantList imageActions READ imageActions NOTIFY imageActionsChanged FINAL)
+	Q_PROPERTY(bool previewsPending READ previewsPending NOTIFY imageActionsChanged FINAL)
 	Q_PROPERTY(QObject* mathService READ mathService WRITE setMathService NOTIFY mathServiceChanged FINAL)
 
 public:
@@ -87,7 +93,23 @@ public:
 	QObject* mathService() const;
 	void setMathService(QObject* service);
 
+	QVariantMap imageContext() const { return m_imageContext; }
+	void setImageContext(const QVariantMap& context);
+	QVariantList imageActions() const;
+	bool previewsPending() const;
+	Q_INVOKABLE void updateImageVisibility(QQuickItem* item);
+	Q_INVOKABLE void resizeImages(qreal width);
+	Q_INVOKABLE bool activateInlineImage(const QString& link);
+	Q_INVOKABLE QString inlineImageTip(const QString& link) const;
+	Q_INVOKABLE QString copyText(int start, int end) const;
+
 signals:
+	void imageContextChanged();
+	void imageActionsChanged();
+	void imageActivated(const QVariantMap& picture);
+	void previewImagesChanged(const QVariantList& entries);
+	void openLink(const QString& address);
+	void copyAddress(const QString& address);
 	void documentChanged();
 	void enabledChanged();
 	void sourceChanged();
@@ -112,6 +134,27 @@ private:
 		bool replaced = false;
 	};
 
+	struct InlineImageSpan
+	{
+		refgui::session::InlineImageAnchor anchor;
+		QVariantMap picture;
+		QString id;
+		QString link;
+		QTextCursor cursor;
+		QImage thumbnail;
+		QString error;
+		QVariantList actions;
+		bool visible = false;
+		bool retry = false;
+	};
+
+	void resetImages();
+	void prepareImages(refgui::session::ImportResult& result);
+	QString errorLabel(const QString& code) const;
+	void writeImage(InlineImageSpan& span);
+	void requestInlineImages();
+	void applyInlineImage(const QString& id, const QImage& image, const QString& error);
+	void cancelResponse(const QString& id);
 	void resetImportState();
 	void fullImport();
 	void update();
@@ -146,4 +189,8 @@ private:
 	QList<MathSpan> m_committedMath;
 	QList<MathSpan> m_tailMath;
 	bool m_completed = false;
+	QVariantMap m_imageContext;
+	QList<InlineImageSpan> m_images;
+	QHash<QString, QQuickImageResponse*> m_responses;
+	qreal m_columnWidth = 0;
 };
