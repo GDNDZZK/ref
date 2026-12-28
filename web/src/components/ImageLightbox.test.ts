@@ -82,6 +82,58 @@ describe('ImageLightbox', () => {
     }
   })
 
+  it('keeps pan on selection reindex and resets on local navigation', async (): Promise<void> => {
+    const url = `${location.origin}/a`
+    const left = { url, caption: 'left' }
+    const selected: LightboxItem = { url, caption: 'selected', selectionId: 7 }
+    const right = { url, caption: 'right' }
+    const wrapper = mount(ImageLightbox, {
+      props: { images: [left, selected, right], index: 1 },
+      attachTo: document.body,
+      global: { plugins: [createAppI18n(['en'])] },
+    })
+    const picture = () => document.querySelector<HTMLImageElement>('.scrim img')!
+    const text = (selector: string) => document.querySelector(selector)?.textContent?.trim()
+    try {
+      const original = picture()
+      original.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }))
+      await nextTick()
+      expect(text('.zoom-reset')).toBe('200%')
+      original.dispatchEvent(
+        new PointerEvent('pointerdown', { button: 0, pointerId: 1, clientX: 100, clientY: 100 }),
+      )
+      await nextTick()
+      original.dispatchEvent(new PointerEvent('pointermove', { pointerId: 1, clientX: 140, clientY: 125 }))
+      await nextTick()
+      original.dispatchEvent(new PointerEvent('pointerup', { pointerId: 1, clientX: 140, clientY: 125 }))
+      await nextTick()
+      const transform = original.style.transform
+      expect(transform).toBe('translate3d(40px, 25px, 0) scale(2)')
+      expect(text('.counter')).toBe('2 / 3')
+
+      await wrapper.setProps({ images: [{ ...selected }, right], index: 0 })
+      expect(text('.counter')).toBe('1 / 2')
+      expect(text('.caption')).toBe('selected')
+      expect(picture()).toBe(original)
+      expect(original.isConnected).toBe(true)
+      expect(text('.zoom-reset')).toBe('200%')
+      expect(original.style.transform).toBe(transform)
+      expect(wrapper.emitted('update:index')).toBeUndefined()
+
+      document.querySelector<HTMLButtonElement>('.nav.next')!.click()
+      await nextTick()
+      expect(wrapper.emitted('update:index')).toEqual([[1]])
+      expect(text('.counter')).toBe('2 / 2')
+      expect(text('.caption')).toBe('right')
+      expect(original.isConnected).toBe(false)
+      expect(picture()).not.toBe(original)
+      expect(text('.zoom-reset')).toBe('100%')
+      expect(picture().style.transform).toBe('translate3d(0px, 0px, 0) scale(1)')
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
   it.each([
     { selectionId: 1, object: 'b' },
     { selectionId: 2, object: 'a' },
