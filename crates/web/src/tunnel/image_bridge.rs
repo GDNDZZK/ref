@@ -426,6 +426,13 @@ impl Tracking {
         self.ids -= old.ids;
     }
 
+    fn forget_queue(&mut self, session: &mut Session) {
+        if let Some(queue) = session.queued.take() {
+            self.ids -= queue.len();
+            self.bytes -= queue.iter().map(|m| m.id.len()).sum::<usize>();
+        }
+    }
+
     fn add(&mut self, cost: Self) -> Result<(), InspectError> {
         if self.bytes + cost.bytes > TRACKING_BYTES || self.ids + cost.ids > MAX_QUEUE {
             return Err(InspectError::Limit);
@@ -439,7 +446,8 @@ impl Tracking {
 #[derive(PartialEq)]
 enum Rpc {
     Hello,
-    Attach(String),
+    WatchOn,
+    Attach { sid: String, queue_raced: bool },
     Undo(String),
     RemoveQueued { sid: String, mid: String },
     Close(String),
@@ -458,6 +466,7 @@ pub(super) struct ImageBridge {
     sessions: HashMap<String, Session>,
     tracking: Tracking,
     watch_all: bool,
+    watch_confirmed: bool,
     // Reserve *all* in-flight ids, including ordinary RPCs that could otherwise be
     // mistaken for a hello or image response.
     ordinary: HashMap<u64, Rpc>,
@@ -488,6 +497,7 @@ impl ImageBridge {
             sessions: HashMap::new(),
             tracking: Tracking::default(),
             watch_all: false,
+            watch_confirmed: false,
             ordinary: HashMap::new(),
             pending: HashMap::new(),
             discarded: HashMap::new(),
@@ -548,18 +558,35 @@ impl ImageBridge {
             }
             "get_image" => return self.image_request(client, message),
             "list_sessions" => Rpc::LiveList,
-            "attach" => Rpc::Attach(tracked_id(sid)?),
+            "attach" => Rpc::Attach {
+                sid: tracked_id(sid)?,
+                queue_raced: false,
+            },
             "watch_all" => {
                 let enabled = client.enabled.ok_or(BadFrame)?;
-                if self.watch_all && !enabled
-                    && let Some(scope) = &self.scope
-                {
-                    self.store.invalidate_if(scope, |sid, _, _| {
-                        self.sessions.get(sid).is_some_and(|s| !s.attached)
-                    });
+                // Only the latest correlated enable can fence old queue events.
+                for rpc in self.ordinary.values_mut() {
+                    if *rpc == Rpc::WatchOn {
+                        *rpc = Rpc::LiveList;
+                    }
+                }
+                if self.watch_all && !enabled {
+                    self.watch_confirmed = false;
+                    if let Some(scope) = &self.scope {
+                        self.store.invalidate_if(scope, |sid, _, _| {
+                            self.sessions.get(sid).is_some_and(|s| !s.attached)
+                        });
+                    }
+                    for session in self.sessions.values_mut().filter(|s| !s.attached) {
+                        self.tracking.forget_queue(session);
+                    }
                 }
                 self.watch_all = enabled;
-                Rpc::LiveList
+                if enabled && !self.watch_confirmed && client.id.is_some() {
+                    Rpc::WatchOn
+                } else {
+                    Rpc::LiveList
+                }
             }
             "undo" => Rpc::Undo(tracked_id(sid)?),
             "close" | "delete" => Rpc::Close(tracked_id(sid)?),
@@ -572,8 +599,11 @@ impl ImageBridge {
                 self.invalidate(Some(sid), None, None);
                 if let Some(session) = self.sessions.get_mut(sid) {
                     session.attached = false;
+                    if !self.watch_confirmed {
+                        self.tracking.forget_queue(session);
+                    }
                 }
-                self.disarm(|rpc| matches!(rpc, Rpc::Attach(id) if id == sid));
+                self.disarm(|rpc| matches!(rpc, Rpc::Attach { sid: id, .. } if id == sid));
                 Rpc::Other
             }
             _ => Rpc::Other,
@@ -874,12 +904,25 @@ impl ImageBridge {
                 self.scope = Some(self.store.open(self.origin.clone(), self.readonly));
             }
             Some(Rpc::LiveList) => self.live_list(reply.sessions.ok_or(BadFrame)?)?,
-            Some(Rpc::Attach(sid)) => {
+            Some(Rpc::WatchOn) => {
+                self.live_list(reply.sessions.ok_or(BadFrame)?)?;
+                self.watch_confirmed = true;
+            }
+            Some(Rpc::Attach { sid, queue_raced }) => {
                 let snapshot = reply.snapshot.ok_or(BadFrame)?;
                 if snapshot.info.id != sid {
                     return Err(InspectError::BadFrame);
                 }
-                self.info(snapshot.info, Some(snapshot.queued))?;
+                if queue_raced {
+                    // The snapshot may predate an event already applied here.
+                    self.project_tracking(&sid, Some(&snapshot.info), Some(&snapshot.queued))?;
+                    self.info(snapshot.info, None)?;
+                    if let Some(session) = self.sessions.get_mut(&sid) {
+                        session.attached = true;
+                    }
+                } else {
+                    self.info(snapshot.info, Some(snapshot.queued))?;
+                }
             }
             Some(Rpc::Handled) => {}
             Some(Rpc::Undo(sid)) => self.invalidate(Some(&sid), None, None),
@@ -962,7 +1005,25 @@ impl ImageBridge {
             "part" => self.invalidate(Some(sid), event.message_id.as_deref(), event.index),
             "queue" => {
                 let queue = event.queue.ok_or(BadFrame)?;
-                self.check_tracking(sid, None, Some(&queue))?;
+                let attached = self.sessions.get(sid).is_some_and(|s| s.attached);
+                let covered = attached || self.watch_confirmed;
+                if covered {
+                    self.check_tracking(sid, None, Some(&queue))?;
+                } else {
+                    self.project_tracking(sid, None, Some(&queue))?;
+                }
+                for rpc in self.ordinary.values_mut() {
+                    if let Rpc::Attach { sid: id, queue_raced } = rpc
+                        && id.as_str() == sid
+                    {
+                        *queue_raced = true;
+                    }
+                }
+                if !covered {
+                    // A trailing event cannot establish a baseline or cover a new removal.
+                    self.invalidate(Some(sid), None, None);
+                    return Ok(());
+                }
                 let session = self.sessions.entry(sid.to_owned()).or_default();
                 let before = session.queued.as_deref().map(queue_ids);
                 let after = queue_ids(&queue);
@@ -996,7 +1057,9 @@ impl ImageBridge {
         if let Some(old) = self.sessions.remove(sid) {
             self.tracking.subtract(sid, &old);
         }
-        self.disarm(|rpc| matches!(rpc, Rpc::Attach(id) | Rpc::Close(id) if id == sid));
+        self.disarm(|rpc| {
+            matches!(rpc, Rpc::Attach { sid: id, .. } | Rpc::Close(id) if id == sid)
+        });
     }
 
     // Check at the mutation site, after correlation. Unchanged columns carry
@@ -1007,6 +1070,16 @@ impl ImageBridge {
         info: Option<&Info>,
         queue: Option<&[MessageId]>,
     ) -> Result<(), InspectError> {
+        self.tracking = self.project_tracking(sid, info, queue)?;
+        Ok(())
+    }
+
+    fn project_tracking(
+        &self,
+        sid: &str,
+        info: Option<&Info>,
+        queue: Option<&[MessageId]>,
+    ) -> Result<Tracking, InspectError> {
         let old = self.sessions.get(sid);
         let mut next = self.tracking;
         if let Some(old) = old {
@@ -1017,8 +1090,7 @@ impl ImageBridge {
         let info = info.or_else(|| old.and_then(|s| s.info.as_ref()));
         let queue = queue.or_else(|| old.and_then(|s| s.queued.as_deref()));
         next.add(Tracking::measure(sid, info, queue))?;
-        self.tracking = next;
-        Ok(())
+        Ok(next)
     }
 
     fn info(&mut self, info: Info, queue: Option<Vec<MessageId>>) -> Result<(), InspectError> {
@@ -1067,7 +1139,7 @@ impl ImageBridge {
             });
         }
         self.disarm(|rpc| {
-            matches!(rpc, Rpc::Attach(id) | Rpc::Close(id) if absent.contains(id))
+            matches!(rpc, Rpc::Attach { sid: id, .. } | Rpc::Close(id) if absent.contains(id))
         });
         self.sessions.retain(|id, _| !absent.contains(id));
         for info in sessions.into_iter().filter(|i| i.live) {
@@ -1287,6 +1359,7 @@ mod tests {
         };
         assert!(matches!(events("s", MAX_QUEUE + 1), Err(InspectError::Limit)));
         let mut b = bridge(false, false);
+        confirm_watch(&mut b);
         b.apply(events("s", MAX_QUEUE).unwrap()).unwrap();
         assert!(matches!(b.apply(events("t", 1).unwrap()), Err(InspectError::Limit)));
         b.apply(events("s", 0).unwrap()).unwrap();
@@ -1373,6 +1446,146 @@ mod tests {
             assert_eq!(read(b.completed().await.unwrap())["code"], UNBOUND);
             assert!(b.discarded.is_empty());
         }
+    }
+
+    fn live_info(id: &str) -> Value {
+        json!({"id":id, "agent":"a", "cwd":"/", "live":true})
+    }
+
+    fn success(id: u64, result: Value) -> Value {
+        json!({"kind":"response", "id":id, "ok":true, "result":result})
+    }
+
+    fn watch_ack(id: u64) -> Value {
+        success(id, json!({"sessions":[live_info("s"), live_info("t")]}))
+    }
+
+    fn confirm_watch(b: &mut ImageBridge) {
+        forward(b, json!({"op":"watch_all", "enabled":true, "id":20}));
+        receive(b, watch_ack(20));
+    }
+
+    fn queue_event(sid: &str, messages: Value) -> Value {
+        json!({"kind":"event", "session_id":sid, "event":{"type":"queue", "messages":messages}})
+    }
+
+    fn check_cost(b: &ImageBridge) {
+        let mut total = Tracking::default();
+        for (sid, s) in &b.sessions {
+            let cost = Tracking::measure(sid, s.info.as_ref(), s.queued.as_deref());
+            total.add(cost).unwrap();
+        }
+        assert_eq!(b.tracking.bytes, total.bytes);
+        assert_eq!(b.tracking.ids, total.ids);
+    }
+
+    #[tokio::test]
+    async fn queue_baseline_requires_continuous_coverage() {
+        let on = |id: u64| json!({"op":"watch_all", "enabled":true, "id":id});
+        let off = json!({"op":"watch_all", "enabled":false});
+        let detach = json!({"op":"detach", "session_id":"s"});
+        let attach = json!({"id":2, "op":"attach", "session_id":"s"});
+        let snapshot = success(2, json!({"snapshot":{"info":live_info("s"), "queued":[]}}));
+        let empty = queue_event("s", json!([]));
+        let next = queue_event("s", json!([{"id":"m"}, {"id":"m"}]));
+        let mut b = bridge(false, false);
+        forward(&mut b, attach.clone());
+        receive(&mut b, snapshot.clone());
+        receive(&mut b, next.clone());
+        check_cost(&b);
+        assert_eq!(b.tracking.ids, 2);
+        forward(&mut b, on(3));
+        for _ in 0..2 {
+            forward(&mut b, detach.clone());
+            assert!(b.sessions["s"].queued.is_none());
+            check_cost(&b);
+        }
+        forward(&mut b, off.clone());
+        receive(&mut b, watch_ack(3));
+        assert!(!b.watch_confirmed);
+        assert_eq!(receive(&mut b, next.clone()), next);
+        assert!(b.sessions["s"].queued.is_none());
+        check_cost(&b);
+
+        forward(&mut b, on(4));
+        forward(&mut b, on(5));
+        receive(&mut b, watch_ack(4));
+        receive(&mut b, watch_ack(6)); // wrong id
+        forward(&mut b, json!({"op":"list_sessions", "id":7}));
+        receive(&mut b, watch_ack(7));
+        assert!(!b.watch_confirmed && b.awaiting_rpc());
+        receive(&mut b, denied(5, BUSY));
+        forward(&mut b, json!({"op":"watch_all", "enabled":true}));
+        assert!(!b.watch_confirmed && !b.awaiting_rpc());
+        forward(&mut b, on(8));
+        forward(&mut b, json!({
+            "op":"remove_queued", "id":9, "session_id":"s", "message_id":"m"
+        }));
+        let old = grant(&mut b, "m:0:0");
+        receive(&mut b, empty.clone());
+        assert!(!b.store.current(&old));
+        assert!(b.sessions["s"].queued.is_none());
+        receive(&mut b, watch_ack(8));
+        assert!(b.watch_confirmed && b.sessions["s"].queued.is_none());
+        let removed = grant(&mut b, "m:0:0");
+        receive(&mut b, success(9, json!({"removed":true})));
+        assert!(!b.store.current(&removed)); // trailing queue did not disarm remove
+        check_cost(&b);
+
+        forward(&mut b, request(10, "m:0:0"));
+        hold_completion(&mut b, 10);
+        forward(&mut b, request(11, "m:0:0"));
+        receive(&mut b, empty.clone());
+        assert_eq!(read(b.completed().await.unwrap())["code"], UNBOUND);
+        let fresh = grant(&mut b, "m:0:0");
+        assert_eq!(receive(&mut b, answer(11))["code"], UNBOUND);
+        receive(&mut b, empty.clone());
+        assert!(b.store.current(&fresh));
+
+        // Watch remains continuous across another enable and a racing attach.
+        forward(&mut b, on(12));
+        forward(&mut b, attach.clone());
+        receive(&mut b, next.clone());
+        receive(&mut b, watch_ack(12));
+        receive(&mut b, snapshot.clone());
+        assert!(b.sessions["s"].attached && b.store.current(&fresh));
+        assert_eq!(b.tracking.ids, 2);
+        forward(&mut b, off.clone());
+        check_cost(&b);
+        let neighbor = grant(&mut b, "n:0:0");
+        receive(&mut b, empty.clone());
+        assert!(!b.store.current(&fresh) && b.store.current(&neighbor));
+        confirm_watch(&mut b);
+        receive(&mut b, next.clone());
+        forward(&mut b, detach.clone());
+        assert!(!b.store.current(&neighbor));
+        assert_eq!(b.tracking.ids, 2);
+        forward(&mut b, off);
+        assert_eq!(b.tracking.ids, 0);
+        check_cost(&b);
+
+        // No continuous observer: neither the event nor the raced snapshot is a baseline.
+        forward(&mut b, attach);
+        receive(&mut b, next);
+        receive(&mut b, snapshot);
+        assert!(b.sessions["s"].attached && b.sessions["s"].queued.is_none());
+        let stale = grant(&mut b, "m:0:0");
+        let full = queue_event("s", json!(vec![json!({"id":"dup"}); MAX_QUEUE]));
+        receive(&mut b, full.clone());
+        assert!(!b.store.current(&stale));
+        check_cost(&b);
+        let tail = queue_event("unknown", json!([{"id":"m"}]));
+        let frame = inspect(UpMessage::text(tail.to_string()), false).unwrap();
+        assert!(matches!(b.apply(frame), Err(InspectError::Limit)));
+        check_cost(&b);
+        forward(&mut b, detach);
+        assert_eq!(receive(&mut b, tail.clone()), tail);
+        assert!(!b.sessions.contains_key("unknown"));
+        check_cost(&b);
+        confirm_watch(&mut b);
+        receive(&mut b, full);
+        assert_eq!(b.tracking.ids, MAX_QUEUE);
+        check_cost(&b);
     }
 
     #[tokio::test]
@@ -1639,6 +1852,7 @@ mod tests {
             ("delete", json!({"kind":"history_changed", "change":{"kind":"deleted", "session_id":"s"}})),
         ] {
             let mut b = bridge(false, false);
+            confirm_watch(&mut b);
             receive(&mut b, event(json!({"type":"queue", "messages":[{"id":"m"}]})));
             let old = grant(&mut b, "m:0:0");
             let other = grant(&mut b, "n:0:0");

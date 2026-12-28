@@ -566,6 +566,182 @@ async fn other_session(tab: &mut Tab) -> Link {
 }
 
 #[tokio::test]
+async fn resubscribe_retires_stale_queue_grants() {
+    let env = Env::new("images-resubscribe");
+    let (web, listener) = start(&env, &[]).await;
+    let mut tab = Tab::open(&web, &listener, false).await;
+    let mut peer = Tab::open(&web, &listener, false).await;
+    let remote = peer.link(2, STORED, GIF, false).await;
+    let peer_cookie = remote.bind(&web).await;
+    let info = |id: &str| json!({"id":id,"agent":"a","cwd":"/","live":true});
+    let sessions = json!([info("session"), info("other")]);
+    let watch = |id: u64, enabled: bool| json!({"id":id,"op":"watch_all","enabled":enabled});
+    let ack = |id: u64| json!({
+        "kind":"response", "id":id, "ok":true, "result":{"sessions":sessions}
+    });
+    let empty = json!({
+        "kind":"event", "session_id":"session", "event":{"type":"queue", "messages":[]}
+    });
+    tab.request(watch(3, true)).await;
+    tab.send(ack(3)).await;
+    assert_eq!(tab.receive().await["id"], 3);
+    tab.send(empty.clone()).await;
+    assert_eq!(tab.receive().await, empty);
+    let initial = tab.link(4, STORED, GIF, false).await;
+    let cookie = initial.bind(&web).await;
+    tab.request(watch(5, false)).await;
+    deny(initial.get(&web, &cookie)).await;
+    tab.request(watch(6, true)).await;
+    tab.request(watch(7, true)).await;
+    for frame in [ack(5), ack(6), empty.clone(), ack(7)] {
+        tab.send(frame.clone()).await;
+        assert_eq!(tab.receive().await, frame);
+    }
+
+    let other = other_session(&mut tab).await;
+    let start = std::time::Instant::now();
+    let old = tab.link(8, STORED, GIF, false).await;
+    let tag = first(old.get(&web, &cookie), GIF).await;
+    revalidate(old.get(&web, &cookie), &tag).await;
+    tab.ask(9, STORED, false).await;
+    tab.send(empty.clone()).await;
+    assert_eq!(tab.receive().await, empty);
+    revoked(&web, &old, &cookie, &tag).await;
+    assert!(start.elapsed() < STEP_TIMEOUT);
+    let fresh = tab.link(10, STORED, GIF, false).await;
+    assert!(old.object != fresh.object);
+    tab.answer(9, GIF).await;
+    let late = tab.receive().await;
+    assert_eq!(late["id"], 9);
+    assert_eq!(late["code"], "preview_unbound");
+    tab.send(empty.clone()).await;
+    assert_eq!(tab.receive().await, empty);
+    first(fresh.get(&web, &cookie), GIF).await;
+    first(other.get(&web, &cookie), GIF).await;
+    first(remote.get(&web, &peer_cookie), GIF).await;
+}
+
+async fn real_rpc(page: &mut Channel, request: Value) -> Value {
+    let data = serde_json::to_vec(&request).unwrap();
+    let wire = page.seal(channel::Kind::Text, &data);
+    page.ws.send(Message::binary(wire)).await.unwrap();
+    loop {
+        let frame: Value = serde_json::from_str(&page.next_text().await).unwrap();
+        if frame["kind"] == "response" && frame["id"] == request["id"] {
+            assert_eq!(frame["ok"], true);
+            return frame["result"].clone();
+        }
+    }
+}
+
+#[tokio::test]
+async fn real_cross_tab_queue_withdrawal() {
+    use ref_server::session::{RunHandle, Session};
+
+    // Do not leave a synthetic run behind, even on an assertion failure.
+    struct Busy(std::sync::Arc<Session>, bool);
+    impl Drop for Busy {
+        fn drop(&mut self) {
+            let mut state = self.0.lock();
+            state.run = None;
+            state.title_started = self.1;
+        }
+    }
+
+    const TOKEN: &str = "queue-test-only";
+    let env = Env::new("images-real-withdrawal");
+    let (running, _) = real_backend(&env, TOKEN).await;
+    let url = format!("ws://{}/", running.addr);
+    let web = env.start(&["--server", &url, "--token", TOKEN]).await;
+    let mut a = web.channel().await;
+    let mut b = web.channel().await;
+    let cwd = env.dir.to_string_lossy();
+    for page in [&mut a, &mut b] {
+        let hello = json!({
+            "op":"hello", "id":1, "client":"ref-web-test", "cwd":cwd,
+            "version":ref_proto::PROTOCOL_VERSION
+        });
+        real_rpc(page, hello).await;
+    }
+    let created = real_rpc(&mut a, json!({"id":2,"op":"create_session","cwd":cwd})).await;
+    let sid = created["session"]["id"].as_str().unwrap();
+    let session = running.hub.session(sid).unwrap();
+    let busy = {
+        let mut state = session.lock();
+        assert!(state.run.is_none());
+        let guard = Busy(session.clone(), state.title_started);
+        state.title_started = true;
+        state.run = Some(RunHandle {
+            cancel: tokio_util::sync::CancellationToken::new(),
+            retry_now: std::sync::Arc::new(tokio::sync::Notify::new()),
+            id: 1,
+        });
+        guard
+    };
+    let attach = json!({"id":3,"op":"attach","session_id":sid,"foreground":true});
+    let attached = real_rpc(&mut a, attach).await;
+    assert_eq!(attached["snapshot"]["queued"], json!([]));
+    real_rpc(&mut a, json!({"id":4,"op":"detach","session_id":sid})).await;
+    let prompt = json!({
+        "id":5, "op":"prompt", "session_id":sid, "text":"queued",
+        "images":[ref_proto::ImageData::new("image/gif", STANDARD.encode(GIF))]
+    });
+    let queued = real_rpc(&mut a, prompt).await;
+    assert_eq!(queued["queued"], true);
+    let mid = queued["message_id"].as_str().unwrap();
+    // The backend can resize the submitted image.
+    let (image_id, image) = {
+        let state = session.lock();
+        let message = state.queue.front().unwrap();
+        assert_eq!(message.id, mid);
+        let part = message
+            .parts
+            .iter()
+            .position(|p| matches!(p, ref_proto::Part::Image { .. }));
+        let id = ref_proto::image_id(mid, part.unwrap(), 0);
+        let image = message.image(&id).unwrap().clone();
+        (id, image)
+    };
+    let watch = real_rpc(&mut a, json!({"id":6,"op":"watch_all","enabled":true})).await;
+    assert_eq!(watch["sessions"][0]["id"], sid);
+    let start = std::time::Instant::now();
+    let get = json!({"id":7,"op":"get_image","session_id":sid,"image_id":image_id});
+    let result = real_rpc(&mut a, get.clone()).await;
+    let bound: Link = serde_json::from_value(result["image"].clone()).unwrap();
+    let cookie = bound.bind(&web).await;
+    let result = real_rpc(&mut a, get).await;
+    let unused: Link = serde_json::from_value(result["image"].clone()).unwrap();
+    assert!(unused.object == bound.object && unused.bind != bound.bind);
+    let response = unused.get(&web, &cookie).send().await.unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    let tag = cache_headers(&response);
+    assert!(STANDARD.encode(response.bytes().await.unwrap()) == image.data);
+    revalidate(unused.get(&web, &cookie), &tag).await;
+
+    let remove = json!({"id":2,"op":"remove_queued","session_id":sid,"message_id":mid});
+    let restored = real_rpc(&mut b, remove).await;
+    assert_eq!(restored["removed"], true);
+    assert!(restored["images"][0]["data"] == image.data);
+    loop {
+        let frame: Value = serde_json::from_str(&a.next_text().await).unwrap();
+        let session_event = frame["kind"] == "event" && frame["session_id"] == sid;
+        if session_event && frame["event"]["type"] == "queue" {
+            assert!(frame["event"]["messages"] == json!([]));
+            break;
+        }
+    }
+    revoked(&web, &unused, &cookie, &tag).await;
+    assert!(start.elapsed() < STEP_TIMEOUT);
+    drop(busy);
+    drop((a, b));
+    running.hub.shutdown.cancel();
+    tokio::time::timeout(STEP_TIMEOUT, running.task)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
 async fn alias_denial_revokes_only_one_image() {
     let env = Env::new("images-alias");
     let (web, listener) = start(&env, &[]).await;
