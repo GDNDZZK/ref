@@ -117,17 +117,19 @@ pub(super) fn read_local(
         // Never canonicalize through a mock link, even for a metadata lookup.
         walk_no_follow(&input).map_err(|_| Permission)?
     } else {
-        let target = resolve(&input)?;
+        let entry = resolve_entry(&input)?;
+        check(cfg, agent, &entry)?;
+        let target = resolve(&entry)?;
         check(cfg, agent, &target)?;
         let file = open_checked(&target)?;
-        if resolve(&input)? != target {
+        if resolve_entry(&input)? != entry || resolve(&entry)? != target {
             return Err(Permission);
         }
         file
     };
     #[cfg(windows)]
     let file = {
-        let (target, handle) = pin_target(&input, sandbox.is_none())?;
+        let (target, handle) = pin_target(&input, sandbox.is_none(), cfg, agent)?;
         check(cfg, agent, &target)?;
         if let Some(root) = sandbox
             && !target.starts_with(root)
@@ -149,6 +151,14 @@ pub(super) fn read_local(
 #[cfg(unix)]
 fn resolve(path: &Path) -> Result<PathBuf> {
     fs::canonicalize(path).map_err(|_| Unavailable)
+}
+
+// Resolve `..` and directory symlinks, but authorize the last name before following it.
+#[cfg(unix)]
+fn resolve_entry(path: &Path) -> Result<PathBuf> {
+    let parent = path.parent().ok_or(Permission)?;
+    let name = path.file_name().ok_or(Permission)?;
+    Ok(resolve(parent)?.join(name))
 }
 
 /// Walk the canonical path without following a replacement symlink. Match the open
@@ -195,7 +205,7 @@ fn walk_no_follow(target: &Path) -> Result<File> {
 }
 
 #[cfg(windows)]
-fn pin_target(path: &Path, follow: bool) -> Result<(PathBuf, File)> {
+fn pin_target(path: &Path, follow: bool, cfg: &Config, agent: &str) -> Result<(PathBuf, File)> {
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
     use std::path::{Component, Prefix};
@@ -233,6 +243,10 @@ fn pin_target(path: &Path, follow: bool) -> Result<(PathBuf, File)> {
                 return Err(Permission);
             }
             current.push(part);
+            let last = parts.as_path().as_os_str().is_empty();
+            if last {
+                check(cfg, agent, &current)?;
+            }
             let file = File::options()
                 .access_mode(FILE_READ_ATTRIBUTES)
                 .share_mode(FILE_SHARE_READ)
@@ -250,9 +264,13 @@ fn pin_target(path: &Path, follow: bool) -> Result<(PathBuf, File)> {
                 guards.push(file);
                 break;
             }
-            if parts.as_path().as_os_str().is_empty() {
+            if last {
                 return Ok((handle_path(&file)?, file));
             }
+            if !meta.is_dir() {
+                return Err(Unavailable);
+            }
+            current = handle_path(&file)?;
             guards.push(file);
         }
         pending = next.ok_or(Permission)?;
@@ -317,7 +335,7 @@ fn windows_reopens_only_the_pinned_object() {
     fs::create_dir_all(&parent).unwrap();
     let file = parent.join("image");
     fs::write(&file, b"approved").unwrap();
-    let (_, pinned) = pin_target(&file, true).unwrap();
+    let (_, pinned) = pin_target(&file, true, &Config::default(), "build").unwrap();
     // Windows may reject the rename entirely. If allowed, put a different image in its place.
     if fs::rename(&parent, base.join("renamed")).is_ok() {
         fs::create_dir(&parent).unwrap();

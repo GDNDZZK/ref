@@ -132,6 +132,40 @@ fn local_permissions_cover_input_and_target() {
     fs::remove_dir_all(base).unwrap();
 }
 
+#[test]
+fn local_permissions_cover_the_resolved_entry_before_following_links() {
+    #[cfg(unix)]
+    use std::os::unix::fs::{symlink as symlink_dir, symlink as symlink_file};
+    #[cfg(windows)]
+    use std::os::windows::fs::{symlink_dir, symlink_file};
+
+    let base = std::env::temp_dir().join(format!("preview-{}", crate::util::random_hex(8)));
+    fs::create_dir_all(base.join("real/sub")).unwrap();
+    let base = dunce::canonicalize(base).unwrap();
+    let real = base.join("real");
+    let target = real.join("allowed");
+    let entry = real.join("restricted");
+    fs::write(&target, b"image").unwrap();
+    fs::write(base.join("restricted"), b"decoy").unwrap();
+    symlink_file(&target, &entry).unwrap();
+    symlink_dir(&real, base.join("alias")).unwrap();
+    symlink_dir(real.join("sub"), base.join("via")).unwrap();
+
+    for src in [
+        "real/sub/../restricted",
+        "alias/restricted",
+        "via/../restricted",
+    ] {
+        assert_eq!(read(&base, src, json!({})).unwrap(), b"image");
+        for action in ["ask", "deny"] {
+            let rule = json!({"read":{(entry.to_str().unwrap()):action}});
+            assert_eq!(read(&base, src, rule.clone()), Err(Permission), "{src}");
+            assert_eq!(read(&base, "real/allowed", rule).unwrap(), b"image");
+        }
+    }
+    fs::remove_dir_all(base).unwrap();
+}
+
 pub(super) fn sample(format: ImageFormat) -> Vec<u8> {
     let mut bytes = Cursor::new(Vec::new());
     DynamicImage::new_rgba8(2, 2)
@@ -274,6 +308,7 @@ async fn mock_isolation_and_revalidation_in_flight() {
     let base = std::env::temp_dir().join(format!("preview-{}", crate::util::random_hex(8)));
     let cwd = base.join("sandbox");
     fs::create_dir_all(&cwd).unwrap();
+    let cwd = dunce::canonicalize(cwd).unwrap();
     fs::write(base.join("outside"), sample(ImageFormat::Png)).unwrap();
     fs::write(cwd.join("inside"), sample(ImageFormat::Png)).unwrap();
     let mut opts = crate::HubOptions::new(base.join("data"));
