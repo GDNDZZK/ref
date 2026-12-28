@@ -6,7 +6,7 @@ use ref_proto::{
     ClientFrame, ERR_READ_ONLY, ImageData, MessageSource, NotifyKind, Request, ServerFrame,
     SessionEvent, ToastLevel,
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio_tungstenite::tungstenite::Message as WsMsg;
@@ -133,6 +133,204 @@ async fn observer_cannot_preview_config_reset() {
         assert!(!ok);
         assert_eq!(code.as_deref(), Some(ERR_READ_ONLY));
     }
+    running.hub.shutdown.cancel();
+    running.task.await.unwrap();
+}
+
+// Use an empty writable config root and a counting loopback endpoint. A wrongly
+// dispatched subscription can actually issue a GET; never use the system proxy.
+async fn config_server() -> (ref_server::Running, String, std::path::PathBuf, Mock) {
+    let http = mock(Arc::new(|_, _| Reply::Status(200, "{}".into()))).await;
+    let dir = temp_dir("observer-config");
+    let root = dir.join("config");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+    }
+    #[cfg(not(unix))]
+    std::fs::create_dir(&root).unwrap();
+    let mut cfg = config(&http.url);
+    cfg.proxy = ref_config::ProxyConfig::Direct;
+    let mut opts = hub_options(cfg, &dir);
+    opts.config_dir = Some(root.clone());
+    opts.is_mock = true; // Even a regressed ApplyUpdate must not contact an updater.
+    let (auth, _) = ref_server::ws::resolve_hosts(&["127.0.0.1".into()], FULL_TOKEN.into());
+    let auth = auth.with_observer_token(Some(OBSERVER_TOKEN.into()));
+    let running = ref_server::start(opts, "127.0.0.1", 0, auth).await.unwrap();
+    let url = format!("ws://{}/", running.addr);
+    (running, url, root, http)
+}
+
+async fn expect_closed(ws: &mut Ws) {
+    let next = tokio::time::timeout(TIMEOUT, ws.next()).await.unwrap();
+    assert!(matches!(next, None | Some(Err(_) | Ok(WsMsg::Close(_)))));
+}
+
+#[tokio::test]
+async fn old_control_is_control_only() {
+    let (running, url, root, http) = config_server().await;
+    let proto = ref_proto::PROTOCOL_VERSION;
+    let hello = |name: &str, protocol| {
+        let mut req = hello_req(&root, Some(FULL_TOKEN), vec![]);
+        if let Request::Hello {
+            client, version, ..
+        } = &mut req
+        {
+            *client = name.into();
+            *version = protocol;
+        }
+        req
+    };
+    // The query observer cannot use a control name and a full hello token to get in.
+    for (name, token) in [
+        ("PRIVATE_CLIENT", FULL_TOKEN),
+        ("ref-server-cli", OBSERVER_TOKEN),
+    ] {
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!("{url}?token={token}"))
+            .await
+            .unwrap();
+        send(&mut ws, 1, hello(name, proto - 1)).await;
+        let (ok, _, error, code) = response_coded(&mut ws, 1, &mut vec![]).await;
+        assert!(!ok && !error.unwrap().contains("PRIVATE_"));
+        assert_eq!(code.as_deref(), Some(ref_proto::ERR_PROTOCOL_MISMATCH));
+        expect_closed(&mut ws).await;
+    }
+
+    let (mut ws, _) = tokio_tungstenite::connect_async(url.as_str()).await.unwrap();
+    send(&mut ws, 1, hello("ref-server-cli", proto - 1)).await;
+    assert!(response_coded(&mut ws, 1, &mut vec![]).await.0);
+    let mut events = vec![];
+    for req in [
+        Request::SetConfigSubscription {
+            file: "ref.json".into(),
+            subscription: Some(ref_proto::ConfigSubscriptionInput {
+                name: None,
+                url: format!("{}/PRIVATE_URL", http.url),
+                auto_update: false,
+                interval_minutes: 60,
+                update_on_startup: None,
+            }),
+            cwd: None,
+            expected_revision: None,
+        },
+        Request::SaveConfigFile {
+            file: "ref.json".into(),
+            content: r#"{"PRIVATE_KEY":1}"#.into(),
+            cwd: None,
+            expected_revision: None,
+            release_ids: vec![],
+        },
+        Request::PreviewConfigReset {
+            file: "ref.json".into(),
+            expected_revision: "PRIVATE_REV".into(),
+            content: "{}".into(),
+            release_ids: vec![],
+            target: ref_proto::ResetTarget::All,
+        },
+        Request::GetImage {
+            session_id: "PRIVATE_SESSION".into(),
+            image_id: format!("message:m0:{}", "a".repeat(64)),
+        },
+        Request::ApplyUpdate {
+            tag: None,
+            include_prerelease: None,
+        },
+        hello("ref-server-cli", proto),
+        Request::Ping,
+    ] {
+        send(&mut ws, 2, req).await;
+        let (ok, result, error, code) = response_coded(&mut ws, 2, &mut events).await;
+        assert!(!ok && result.is_null());
+        assert_eq!(code.as_deref(), Some(ref_proto::ERR_PROTOCOL_MISMATCH));
+        assert!(!error.unwrap().contains("PRIVATE_"));
+    }
+    send(&mut ws, 3, Request::ListSessions).await;
+    assert!(response_coded(&mut ws, 3, &mut events).await.0);
+    assert!(
+        events
+            .iter()
+            .all(|f| matches!(f, ServerFrame::Sessions { .. }))
+    );
+    assert_eq!(http.count(), 0);
+    assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+
+    // The exception is per connection, not a policy on all control clients.
+    let (mut current, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+    send(&mut current, 1, hello("ref-server-cli", proto)).await;
+    assert!(response_coded(&mut current, 1, &mut vec![]).await.0);
+    send(&mut current, 2, Request::Ping).await;
+    assert!(response_coded(&mut current, 2, &mut vec![]).await.0);
+    assert!(!running.hub.shutdown.is_cancelled());
+    send(&mut ws, 4, Request::Shutdown).await;
+    tokio::time::timeout(TIMEOUT, running.task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(running.hub.shutdown.is_cancelled());
+}
+
+#[tokio::test]
+async fn bad_reset_frame_is_private() {
+    let (running, url, root, http) = config_server().await;
+    let bad = json!({
+        "id": 2, "op": "preview_config_reset", "file": "PRIVATE_FILE.json",
+        "expected_revision": "PRIVATE_REV", "content": "PRIVATE_BODY", "release_ids": [],
+        "target": {"kind": "PRIVATE_KIND"}
+    });
+    let (mut first, _) = tokio_tungstenite::connect_async(url.as_str()).await.unwrap();
+    first.send(WsMsg::text(bad.to_string())).await.unwrap();
+    let (ok, result, error, _) = response_coded(&mut first, 2, &mut vec![]).await;
+    assert!(!ok && result.is_null() && !error.unwrap().contains("PRIVATE_"));
+    expect_closed(&mut first).await;
+
+    let (mut ws, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+    send(&mut ws, 1, hello_req(&root, Some(FULL_TOKEN), vec![])).await;
+    assert!(response_coded(&mut ws, 1, &mut vec![]).await.0);
+    let mut events = vec![];
+    for target in [bad["target"].clone(), json!({"kind":"all", "PRIVATE_KEY":1})] {
+        let mut frame = bad.clone();
+        frame["target"] = target;
+        ws.send(WsMsg::text(frame.to_string())).await.unwrap();
+        let (ok, result, error, code) = response_coded(&mut ws, 2, &mut events).await;
+        assert!(!ok && result.is_null());
+        assert_eq!(code.as_deref(), Some(ref_proto::ERR_INVALID_RESET));
+        assert_eq!(error.as_deref(), Some("Invalid reset target."));
+    }
+    let other = json!({"id": 3, "op": "PRIVATE_OP", "url": format!("{}/PRIVATE_URL", http.url)});
+    for text in [
+        other.to_string(),
+        r#"{"id":3,"op":"PRIVATE_OP","op":"preview_config_reset"}"#.into(),
+    ] {
+        ws.send(WsMsg::text(text)).await.unwrap();
+        let (ok, result, error, code) = response_coded(&mut ws, 3, &mut events).await;
+        assert!(!ok && result.is_null() && code.is_none());
+        assert_eq!(error.as_deref(), Some("Invalid request."));
+    }
+
+    let mut no_id = bad;
+    no_id.as_object_mut().unwrap().remove("id");
+    ws.send(WsMsg::text(no_id.to_string())).await.unwrap();
+    ws.send(WsMsg::text(r#"{"id":"PRIVATE_ID","op":"PRIVATE_OP"}"#))
+        .await
+        .unwrap();
+    // Ping drains the preceding errors and proves the authenticated socket survived.
+    send(&mut ws, 4, Request::Ping).await;
+    assert!(response_coded(&mut ws, 4, &mut events).await.0);
+    let mut toasts = vec![];
+    for frame in &events {
+        match frame {
+            ServerFrame::Sessions { .. } => {}
+            ServerFrame::Toast {
+                level: ToastLevel::Error,
+                text,
+            } => toasts.push(text.as_str()),
+            _ => panic!("unexpected broadcast or reply"),
+        }
+    }
+    assert_eq!(toasts, ["Invalid reset target.", "Invalid frame."]);
+    assert_eq!(http.count(), 0);
+    assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
     running.hub.shutdown.cancel();
     running.task.await.unwrap();
 }

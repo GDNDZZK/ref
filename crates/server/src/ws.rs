@@ -257,8 +257,8 @@ async fn accept_ws(
     .await;
     match accepted {
         Ok(Ok(ws)) => Some((ws, query_role)),
-        Ok(Err(e)) => {
-            tracing::debug!(%peer, "websocket handshake failed: {e}");
+        Ok(Err(_)) => {
+            tracing::debug!(%peer, "websocket handshake failed");
             None
         }
         Err(_) => {
@@ -321,6 +321,7 @@ async fn read_loop(
     auth: &Auth,
     query_role: Option<AccessRole>,
 ) {
+    let mut control_only = false;
     loop {
         let msg = tokio::select! {
             m = source.next() => m,
@@ -331,36 +332,43 @@ async fn read_loop(
             Some(Ok(WsMsg::Text(t))) => t.to_string(),
             Some(Ok(WsMsg::Binary(b))) => String::from_utf8_lossy(&b).to_string(),
             Some(Ok(WsMsg::Close(_))) | None => break,
-            Some(Err(e)) => {
-                tracing::debug!(conn = conn.id, "websocket read failed: {e}");
+            Some(Err(_)) => {
+                tracing::debug!(conn = conn.id, "websocket read failed");
                 break;
             }
             Some(Ok(_)) => continue,
         };
         let frame: ClientFrame = match serde_json::from_str(&text) {
             Ok(f) => f,
-            Err(e) => {
-                let id = serde_json::from_str::<Value>(&text)
-                    .ok()
-                    .and_then(|v| v.get("id").and_then(Value::as_u64));
-                if let Some(id) = id {
-                    conn.send(err_frame(id, format!("Invalid request: {e}").into()));
-                } else {
-                    conn.send(ServerFrame::Toast {
-                        level: ref_proto::ToastLevel::Error,
-                        text: format!("Invalid frame: {e}"),
-                    });
-                }
+            Err(_) => {
+                invalid_frame(conn, &text);
                 if !conn.lock().hello {
+                    tokio::time::sleep(CLOSE_GRACE).await;
                     break;
                 }
                 continue;
             }
         };
         if !conn.lock().hello {
+            let mismatched_control = matches!(
+                &frame.req,
+                Request::Hello { client, version, .. }
+                    if client == CONTROL_CLIENT && *version != ref_proto::PROTOCOL_VERSION
+            );
             if !handle_hello(hub, conn, auth, query_role, frame).await {
                 break;
             }
+            control_only = mismatched_control;
+            continue;
+        }
+        // Cross-version CLI compatibility covers --status and --stop only. Gate
+        // before any dispatch, including spawned image and update requests.
+        if control_only && !matches!(&frame.req, Request::ListSessions | Request::Shutdown) {
+            let error = crate::api::ApiError::coded(
+                ref_proto::ERR_PROTOCOL_MISMATCH,
+                "Protocol mismatch. Only status and shutdown are available.",
+            );
+            send_rpc_result(conn, frame.id, Err(error), None);
             continue;
         }
         if let Request::GetImage { image_id, .. } = &frame.req
@@ -387,6 +395,37 @@ async fn read_loop(
         let res = crate::api::handle(hub, conn, frame.req).await;
         send_rpc_result(conn, frame.id, res, None);
     }
+}
+
+// Serde diagnostics can quote arbitrary request keys and values. Read only the
+// envelope, independently so that a bad or ambiguous op cannot hide a valid id.
+fn invalid_frame(conn: &Conn, text: &str) {
+    #[derive(serde::Deserialize)]
+    struct Correlation {
+        id: u64,
+    }
+    #[derive(serde::Deserialize)]
+    struct Operation {
+        op: String,
+    }
+
+    // Derived structs also accept positional arrays; those are not RPC envelopes.
+    let (id, reset) = if text.trim_start().starts_with('{') {
+        let id = serde_json::from_str::<Correlation>(text).ok().map(|f| f.id);
+        let reset = serde_json::from_str::<Operation>(text)
+            .is_ok_and(|f| f.op == "preview_config_reset");
+        (id, reset)
+    } else {
+        (None, false)
+    };
+    let error = if reset {
+        crate::api::ApiError::coded(ref_proto::ERR_INVALID_RESET, "Invalid reset target.")
+    } else if id.is_some() {
+        "Invalid request.".into()
+    } else {
+        "Invalid frame.".into()
+    };
+    send_rpc_result(conn, id, Err(error), None);
 }
 
 /// Handles the first frame, which must be an authorized hello. Returns false to close the
@@ -423,13 +462,18 @@ async fn handle_hello(
         },
     };
     let readonly = role == AccessRole::Observer;
+    // Keep custom client names out of logs and error responses.
+    let label = match client.as_str() {
+        name @ ("ref" | "ref-tui" | "ref-web" | "ref-gui" | CONTROL_CLIENT) => name,
+        _ => "unknown",
+    };
     if version != ref_proto::PROTOCOL_VERSION && (readonly || client != CONTROL_CLIENT) {
         reject_frame(
             conn,
             frame.id,
             crate::api::ApiError::coded(
                 ref_proto::ERR_PROTOCOL_MISMATCH,
-                protocol_mismatch_text(&client, version),
+                protocol_mismatch_text(label, version),
             ),
         )
         .await;
@@ -458,7 +502,7 @@ async fn handle_hello(
     if is_frontend {
         hub.frontend_joined();
     }
-    tracing::info!(conn = conn.id, %client, version, readonly, "hello");
+    tracing::info!(conn = conn.id, client = label, version, readonly, "hello");
     if let Some(id) = frame.id {
         hub.last_open.send_with_offer(|offer| {
             conn.send(ServerFrame::Response {
