@@ -25,6 +25,7 @@ const
 #else
   PathUserKey = 'Environment';
   PathMachineKey = 'SYSTEM\CurrentControlSet\Control\Session Manager\Environment';
+  PathTokenAccess = $000E;        { TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_IMPERSONATE }
   PathBroadcast = $FFFF;
   PathSettingChange = $001A;
   PathAbortIfHung = $0002;
@@ -51,6 +52,14 @@ function PathQueryDevice(Device, Buffer: String; Capacity: Cardinal): Cardinal;
 function PathDriveType(Root: String): Cardinal;
   external 'GetDriveTypeW@kernel32.dll stdcall setuponly';
 #ifndef RefSetupTest
+function PathCurrentProcess: NativeInt;
+  external 'GetCurrentProcess@kernel32.dll stdcall';
+function PathOpenToken(Process: NativeInt; Access: Cardinal; var Token: NativeInt): Integer;
+  external 'OpenProcessToken@advapi32.dll stdcall';
+function PathCloseToken(Token: NativeInt): Integer;
+  external 'CloseHandle@kernel32.dll stdcall';
+function PathExpandForUser(Token: NativeInt; Source, Buffer: String; Capacity: Cardinal): Integer;
+  external 'ExpandEnvironmentStringsForUserW@userenv.dll stdcall';
 function PathBroadcastMessage(Window: HWND; Msg: Cardinal; Param: NativeInt;
   Topic: String; Flags, Timeout: Cardinal; var Reply: NativeInt): NativeInt;
   external 'SendMessageTimeoutW@user32.dll stdcall';
@@ -74,7 +83,7 @@ begin
       'PATH 过长。请缩短后重试。'));
 end;
 
-function ReadPath(UserScope: Boolean): TPathValue;
+function PathReadVariable(UserScope: Boolean; Name: String): TPathValue;
 var
   Key: HKEY;
   Subkey, Buffer: String;
@@ -93,7 +102,7 @@ begin
   Result.Exists := False;
   Result.Kind := 0;
   Result.Raw := '';
-  Status := PathQuerySize(Key, Subkey, 'Path', PathQueryFlags, Kind, 0, Bytes);
+  Status := PathQuerySize(Key, Subkey, Name, PathQueryFlags, Kind, 0, Bytes);
   if Status = PathNotFound then Exit;
   if Status <> 0 then RaiseException('PATH: ' + SysErrorMessage(Status));
   if (Bytes < 2) or (Bytes mod 2 <> 0) then PathInvalid;
@@ -101,7 +110,7 @@ begin
 
   Capacity := Bytes;
   SetLength(Buffer, Capacity div 2);
-  Status := PathQueryData(Key, Subkey, 'Path', PathQueryFlags, Result.Kind, Buffer, Bytes);
+  Status := PathQueryData(Key, Subkey, Name, PathQueryFlags, Result.Kind, Buffer, Bytes);
   if Status <> 0 then RaiseException('PATH: ' + SysErrorMessage(Status));
   if (Kind <> Result.Kind) or (Bytes <> Capacity) then PathInvalid;
   if (Kind <> PathString) and (Kind <> PathExpandString) then PathInvalid;
@@ -110,47 +119,96 @@ begin
   Result.Exists := True;
 end;
 
-{ Expand comparison copies only. Never substitute the installer's merged %PATH%. }
-function PathExpand(Text: String): String;
+function ReadPath(UserScope: Boolean): TPathValue;
+begin
+  Result := PathReadVariable(UserScope, 'Path');
+end;
+
+#ifdef RefSetupTest
+function PathFixtureVariable(Name: String; UserScope: Boolean): String;
+var
+  Value: TPathValue;
+begin
+  Value := PathReadVariable(UserScope, Name);
+  if UserScope and not Value.Exists then Value := PathReadVariable(False, Name);
+  if not Value.Exists and UserScope and SameText(Name, 'LOCALAPPDATA') then begin
+    Result := '{#FixtureRoot}';
+    Exit;
+  end;
+  if (Value.Kind <> PathString) or (Value.Raw = '') then PathInvalid;
+  Result := Value.Raw;
+end;
+#else
+function PathExpandPersistent(Text: String; UserScope: Boolean): String;
+var
+  Token: NativeInt;
+  Buffer: String;
+  Terminator: Integer;
+begin
+  { NULL selects the system environment; a process token adds the user's profile.
+    Never inherit overrides from the shell which launched Setup. }
+  Token := 0;
+  if UserScope then
+    if PathOpenToken(PathCurrentProcess, PathTokenAccess, Token) = 0 then PathInvalid;
+  try
+    SetLength(Buffer, PathMaxUnits);
+    if PathExpandForUser(Token, Text, Buffer, PathMaxUnits) = 0 then PathInvalid;
+    Terminator := Pos(#0, Buffer);
+    if Terminator <= 1 then PathInvalid;
+    Result := Copy(Buffer, 1, Terminator - 1);
+  finally
+    if Token <> 0 then
+      if PathCloseToken(Token) = 0 then PathInvalid;
+  end;
+end;
+#endif
+
+function PathExpand(Text: String; UserScope: Boolean): String;
 var
   Parts: TArrayOfString;
-  I, ExpandedUnits: Integer;
-  Name, Value: String;
+  I, Units: Integer;
+  Name: String;
 begin
   Result := Text;
   if Pos('%', Text) = 0 then Exit;
   Parts := StringSplit(Text, ['%'], stAll);
   if Length(Parts) mod 2 = 0 then PathInvalid;
-  ExpandedUnits := Length(Parts[0]);
+  Units := Length(Parts[0]);
   I := 1;
   while I < Length(Parts) do begin
     Name := Parts[I];
     if (Name = '') or (Pos(';', Name) <> 0) or SameText(Name, 'PATH') then PathInvalid;
+#ifdef RefSetupTest
+    Parts[I] := PathFixtureVariable(Name, UserScope);
+#else
     { Setup runs under WOW64; the installed programs are native. }
     if SameText(Name, 'ProgramFiles') then Name := 'ProgramW6432';
     if SameText(Name, 'CommonProgramFiles') then Name := 'CommonProgramW6432';
-    Value := GetEnv(Name);
-    if Value = '' then PathInvalid;
-    ExpandedUnits := ExpandedUnits + Length(Value) + Length(Parts[I + 1]);
-    PathCheckSize(ExpandedUnits);
-    Parts[I] := Value;
+    Parts[I] := '%' + Name + '%';
+#endif
+    Units := Units + Length(Parts[I]) + Length(Parts[I + 1]);
+    PathCheckSize(Units);
     I := I + 2;
   end;
   Result := StringJoin('', Parts);
+#ifndef RefSetupTest
+  Result := PathExpandPersistent(Result, UserScope);
+#endif
+  if Pos('%', Result) <> 0 then PathInvalid;
 end;
 
-function PathEffective(const Value: TPathValue): String;
+function PathEffective(const Value: TPathValue; UserScope: Boolean): String;
 begin
   Result := Value.Raw;
-  if Value.Kind = PathExpandString then Result := PathExpand(Result);
+  if Value.Kind = PathExpandString then Result := PathExpand(Result, UserScope);
 end;
 
 function PersistentPath(UserPath, MachinePath: TPathValue): String;
 var
   UserText: String;
 begin
-  Result := PathEffective(MachinePath);
-  UserText := PathEffective(UserPath);
+  Result := PathEffective(MachinePath, False);
+  UserText := PathEffective(UserPath, True);
   if (Result <> '') and (UserText <> '') then Result := Result + ';';
   Result := Result + UserText;
   PathCheckSize(Length(Result));
@@ -158,7 +216,7 @@ end;
 
 function NormalizeEntry(Entry: String; Expand: Boolean): String;
 begin
-  if Expand then Entry := PathExpand(Entry);
+  if Expand then Entry := PathExpand(Entry, True);
   Entry := Trim(Entry);
   if (Copy(Entry, 1, 1) = '"') and (Length(Entry) >= 2) and
      (Copy(Entry, Length(Entry), 1) = '"') then
@@ -346,27 +404,27 @@ begin
   if Length(Result.Added) > 0 then PersistentPath(Result.After, MachinePath);
 end;
 
-function PathEntryMatches(Entry, Expected: String; Expand: Boolean): Boolean;
+{ Return a raw offset, zero if absent, or -1 for an ambiguous/rewritten entry.
+  Expanded directories can disprove ownership but can never establish it. }
+function PathRefOffset(const Current: TPathValue; Expected: String): Integer;
 var
-  Parts: TArrayOfString;
-  I: Integer;
+  Entries: TArrayOfString;
+  I, Matches: Integer;
 begin
-  { A variable may denote several directories but never conveys ownership. }
-  if Expand then Entry := PathExpand(Entry);
-  Parts := StringSplit(Entry, [';'], stExcludeEmpty);
-  Result := False;
-  for I := 0 to Length(Parts) - 1 do
-    if PathSame(NormalizeEntry(Parts[I], False), Expected) then begin
-      Result := True;
-      Exit;
-    end;
+  Result := Pos(';' + Expected + ';', ';' + Current.Raw + ';');
+  Entries := StringSplit(PathEffective(Current, True), [';'], stExcludeEmpty);
+  Matches := 0;
+  for I := 0 to Length(Entries) - 1 do
+    if PathSame(NormalizeEntry(Entries[I], False), Expected) then Inc(Matches);
+  if Result = 0 then begin
+    if Matches <> 0 then Result := -1;
+  end else if Matches <> 1 then Result := -1;
 end;
 
 function PlanRefRemoval(Current: TPathValue; const Owner: TOwnership): TPathPlan;
 var
-  Entries: TArrayOfString;
   Expected: String;
-  I, Offset, FoundAt, Count: Integer;
+  FoundAt, Count: Integer;
 begin
   Result.Before := Current;
   Result.After := Current;
@@ -376,21 +434,9 @@ begin
   Expected := Owner.AppDir + '\.ref-setup\bin';
   if (Owner.AddedRefPath <> Expected) or (PathCommand(Expected) <> 'ref') then PathInvalid;
 
-  { Locate in the raw string. A second equivalent spelling makes ownership ambiguous. }
-  Entries := StringSplit(Current.Raw, [';'], stAll);
-  Offset := 1;
-  FoundAt := 0;
-  for I := 0 to Length(Entries) - 1 do begin
-    if PathEntryMatches(Entries[I], Expected, Current.Kind = PathExpandString) then begin
-      if (FoundAt <> 0) or (Entries[I] <> Expected) then begin
-        PathPush(Result.Conflicts, Expected);
-        Exit;
-      end;
-      FoundAt := Offset;
-    end;
-    Offset := Offset + Length(Entries[I]) + 1;
-  end;
-  if FoundAt = 0 then Exit;
+  FoundAt := PathRefOffset(Current, Expected);
+  if FoundAt < 0 then PathPush(Result.Conflicts, Expected);
+  if FoundAt <= 0 then Exit;
 
   Count := Length(Expected);
   if Owner.AddedSeparator and (FoundAt > 1) then begin
@@ -487,9 +533,14 @@ var
 begin
   Result := False;
   if Length(Plan.Conflicts) <> 0 then Exit;
-  if not Plan.Removal then begin
+  if Plan.Removal then begin
+    if PathRefOffset(Plan.Before, ExpandConstant('{app}\.ref-setup\bin')) < 0 then Exit;
+  end else begin
     for I := 0 to Length(Plan.Requested) - 1 do PathRequireCommand(Plan.Requested[I]);
 #ifdef RefSetupTest
+    if PathFailure('late-tools') then
+      if not RegWriteStringValue(HKCU, PathMachineKey, 'TOOLSDIR', '{#FixtureRoot}\late-tools') then
+        RaiseException('Could not simulate a changed PATH dependency.');
     PathRechecking := True;
     try
 #endif
