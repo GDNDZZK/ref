@@ -673,6 +673,100 @@ async fn mock_mode_isolates_config_profiles_and_hides_host_env() {
 }
 
 #[tokio::test]
+async fn prompt_hot_swap_enforces_read() {
+    use ref_proto::{MessageSource, Part, ToolState};
+    for (rule, expected) in [
+        (json!("allow"), Some(ToolState::Done)),
+        (json!({"*":"allow", "probe.txt":"deny"}), Some(ToolState::Denied)),
+        (json!("deny"), None),
+    ] {
+        let m = mock(Arc::new(move |n, _| {
+            if n == 0 && expected.is_some() {
+                Reply::Tools(vec![tool("probe", "read", json!({"purpose":"check", "path":"probe.txt"}))])
+            } else {
+                Reply::Text("finished".into())
+            }
+        })).await;
+        let mut cfg = config(&m.url);
+        cfg.permission = perms(json!({"read":"allow"}));
+        let source = Arc::new(Mutex::new(cfg.clone()));
+        let (hub, dir) = hub_with(cfg, "prompt-read", |opts| {
+            let source = source.clone();
+            opts.config_loader = Arc::new(move |_| source.lock().unwrap().clone());
+        });
+        let marker = "synthetic-read-output";
+        assert!(std::fs::write(dir.join("probe.txt"), marker).is_ok());
+        let s = session(&hub, &dir, MAIN_SESSION, BUILD).await;
+        let conn = attached_conn(&hub, &s).await;
+        source.lock().unwrap().permission = perms(json!({"read": rule}));
+        assert_eq!(s.lock().cfg.permission_for(BUILD, "read", "probe.txt"), ref_config::Action::Allow);
+        let result = call(&hub, &conn, Request::Prompt {
+            session_id: s.id.clone(), text: "read the probe".into(), images: vec![],
+        }).await;
+        wait_idle(&s).await;
+        let history = messages(&s);
+        let human: Vec<_> = history.iter().filter(|msg| msg.source == MessageSource::Human).collect();
+        assert!(result["queued"] == false && human.len() == 1 && result["message_id"] == human[0].id);
+        let requests = m.bodies();
+        assert_eq!(requests.len(), 1 + usize::from(expected.is_some()));
+        let offered = requests[0]["tools"].as_array().unwrap().iter()
+            .any(|t| t["function"]["name"] == "read");
+        assert_eq!(offered, expected.is_some());
+        let parts = tool_parts(&s);
+        if let Some(want) = expected {
+            let [Part::Tool { state, output: Some(output), .. }] = parts.as_slice() else {
+                panic!("missing tool result");
+            };
+            assert_eq!(*state, want);
+            assert_eq!(output.contains(marker), want == ToolState::Done);
+            assert_eq!(requests[1].to_string().contains(marker), want == ToolState::Done);
+            if want == ToolState::Denied {
+                assert!(output.contains("Permission denied by configuration for tool read."));
+            }
+        } else {
+            assert!(parts.is_empty());
+        }
+        hub.shutdown.cancel();
+        ref_server::ops::shutdown_all(&hub).await;
+        drop((conn, s, hub));
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    }
+}
+
+#[tokio::test]
+async fn reload_receipt_matches_install() {
+    let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (hub, dir) = hub_with(Config::default(), "reload-receipt", |opts| {
+        let reads = reads.clone();
+        opts.config_loader = Arc::new(move |_| {
+            let n = reads.fetch_add(1, Ordering::SeqCst);
+            let mut cfg = Config::default();
+            cfg.agents.insert(BUILD.into(), AgentConfig { name: BUILD.into(), ..Default::default() });
+            cfg.default_agent = BUILD.into();
+            cfg.warnings.push(format!("D{n}"));
+            cfg
+        });
+    });
+    let s = session(&hub, &dir, MAIN_SESSION, BUILD).await;
+    let conn = attached_conn(&hub, &s).await;
+    conn.lock().cwd = s.info().cwd;
+    assert_eq!(reads.load(Ordering::SeqCst), 1);
+    let result = call(&hub, &conn, Request::ReloadConfig { cwd: None }).await;
+    let warnings: Vec<_> = conn.out.drain().into_iter().filter_map(|f| match f {
+        ServerFrame::ConfigChanged { warnings } => Some(warnings),
+        _ => None,
+    }).collect();
+    assert!(warnings.len() == 1 && warnings[0] == ["D1"]);
+    assert!(result["warnings"] == json!(["D1"]) && result["config"]["warnings"] == result["warnings"]);
+    assert!(s.lock().cfg.warnings == ["D1"]);
+    assert_eq!(reads.load(Ordering::SeqCst), 2);
+    hub.shutdown.cancel();
+    ref_server::ops::shutdown_all(&hub).await;
+    drop((conn, s, hub));
+    let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+}
+
+#[tokio::test]
 async fn hot_reload_reconciles_sessions_explicit_models_agents_and_mid_turn_context() {
     let m = mock(Arc::new(|_, _| Reply::Text("done".into()))).await;
     let initial_cfg = {

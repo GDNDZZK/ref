@@ -461,6 +461,8 @@ pub(crate) fn persist_locked(hub: &Hub, s: &Session, st: &SessionState, force: b
     snapshot.force_persist |= force;
     #[cfg(test)]
     tests::after_snapshot();
+    #[cfg(test)]
+    tests::SAVES.set(tests::SAVES.get() + 1);
     hub.store.save_live(snapshot, st.text_base.clone())
 }
 
@@ -552,6 +554,8 @@ pub(crate) async fn close_peer_in_edit(
     hub: &Arc<Hub>, s: &Arc<Session>, edit: &SessionEdit,
 ) -> Result<(), String> {
     let owner = hub.begin_sid(&s.id, SidIntent::Close)?;
+    #[cfg(test)]
+    crate::hub::tests::pause_at("peer-close-reserved");
     close_inner(hub, s, edit, &owner, true).await
 }
 
@@ -844,6 +848,8 @@ pub(crate) async fn reload_all_with_warnings(
         };
         pending.push((s, cwd, cfg));
     }
+    #[cfg(test)]
+    crate::hub::tests::pause_at("reload-planned");
     for (s, cwd, cfg) in pending {
         let (info_changed, explicit_changed) = {
             let mut st = s.lock();
@@ -969,6 +975,7 @@ pub(crate) mod tests {
     }
 
     thread_local! {
+        pub(super) static SAVES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         static PAUSE: std::cell::RefCell<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>> =
             const { std::cell::RefCell::new(None) };
     }
@@ -1013,6 +1020,207 @@ pub(crate) mod tests {
 
     pub(crate) fn attach_req(s: &Session, foreground: bool) -> Request {
         Request::Attach { session_id: s.id.clone(), foreground, limit: None, goal: None }
+    }
+
+    pub(crate) const BUSY: &str = "Session changed or busy. Please retry.";
+    pub(crate) type PausedClose = crate::hub::tests::Paused<Result<(), String>>;
+
+    pub(crate) struct ReloadFixture {
+        pub hub: Arc<Hub>,
+        pub a: Arc<Session>,
+        pub peer: Arc<Session>,
+        pub conn: Arc<Conn>,
+        pub source: Arc<std::sync::Mutex<Config>>,
+        pub reads: Arc<AtomicUsize>,
+        pub denied: Arc<AtomicUsize>,
+        pub probe: Arc<Probe>,
+    }
+
+    pub(crate) async fn reload_fixture(batch: bool) -> ReloadFixture {
+        use ref_config::{Action, AgentConfig, ModelConfig, PermissionRules, ProviderConfig};
+        use serde_json::json;
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/tmp").join(format!("ref-reload-{}", crate::util::random_hex(8)));
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let mut d0 = Config {
+            default_agent: "build".into(),
+            permission: PermissionRules::from_value(&json!({"read":"allow"})).0,
+            model: ModelRef::parse("test/first"),
+            ..Default::default()
+        };
+        for name in ["build", "other"] {
+            d0.agents.insert(name.into(), AgentConfig { name: name.into(), ..Default::default() });
+        }
+        let mut provider = ProviderConfig::default();
+        for name in ["first", "second"] {
+            let mut model = ModelConfig { key: name.into(), ..Default::default() };
+            model.variants.insert("extra".into(), Default::default());
+            provider.models.insert(name.into(), model);
+        }
+        d0.providers.insert("test".into(), provider);
+        let mut d1 = d0.clone();
+        d1.permission = PermissionRules::from_value(&json!({"read":{"*":"allow","probe.txt":"deny"}})).0;
+        d1.warnings.push("D1".into());
+        if batch {
+            d1.model = ModelRef::parse("test/second");
+            d1.agents.get_mut("build").unwrap().description = "changed".into();
+        }
+        for (cfg, action) in [(&d0, Action::Allow), (&d1, Action::Deny)] {
+            assert_eq!(cfg.permission_for("build", "read", "probe.txt"), action);
+            assert!(!cfg.tool_disabled("build", "read"));
+        }
+        let source = Arc::new(std::sync::Mutex::new(d0));
+        let reads = Arc::new(AtomicUsize::new(0));
+        let denied = Arc::new(AtomicUsize::new(0));
+        let mut opts = crate::HubOptions::new(dir);
+        opts.home = None;
+        opts.config_loader = {
+            let (source, reads, denied) = (source.clone(), reads.clone(), denied.clone());
+            Arc::new(move |_| {
+                reads.fetch_add(1, SeqCst);
+                let cfg = source.lock().unwrap().clone();
+                if cfg.permission_for("build", "read", "probe.txt") == Action::Deny {
+                    denied.fetch_add(1, SeqCst);
+                }
+                cfg
+            })
+        };
+        let hub = Hub::new(opts);
+        new_live(&hub).await;
+        new_live(&hub).await;
+        let [peer, a]: [Arc<Session>; 2] = hub.sessions().try_into().ok().expect("two sessions");
+        assert!(peer.id < a.id);
+        let conn = hub.add_conn();
+        let cwd = a.info().cwd;
+        {
+            let mut c = conn.lock();
+            c.hello = true;
+            c.watch_all = true;
+            c.cwd = cwd;
+        }
+        assert!(crate::api::handle(&hub, &conn, attach_req(&a, true)).await.is_ok());
+        assert!(conn.lock().fg.contains(&a.id));
+        assert_eq!(a.info().attached, 1);
+        for s in [&peer, &a] {
+            let mut st = s.lock();
+            assert!(!st.model_explicit && st.info.agent == "build");
+            st.system = Some(vec!["cached".into()]);
+            if batch {
+                st.push_message(user_message(MessageSource::Human, "keep".into(), vec![]));
+                assert!(persist_locked(&hub, s, &st, false));
+            }
+        }
+        assert!(hub.store.flush().is_ok());
+        if batch {
+            assert!(hub.store.exists(&peer.id) && hub.store.exists(&a.id));
+        }
+        conn.out.drain();
+        *source.lock().unwrap() = d1;
+        reads.store(0, SeqCst);
+        let probe = Probe::install(&hub, None);
+        ReloadFixture { hub, a, peer, conn, source, reads, denied, probe }
+    }
+
+    pub(crate) fn paused_close(hub: &Arc<Hub>, a: &Arc<Session>) -> PausedClose {
+        let (h, s) = (hub.clone(), a.clone());
+        let close = crate::hub::tests::paused("peer-close-reserved", async move {
+            let edit = h.update.session_edit()?;
+            close_peer_in_edit(&h, &s, &edit).await
+        });
+        assert!(registered(hub, a) && !a.lock().closed);
+        assert!(hub.loadable_session(&a.id).is_err_and(|e| e == BUSY));
+        close
+    }
+
+    // Compare only synthetic state. Never dump config, paths, frames or message bodies.
+    pub(crate) struct Baseline {
+        states: Vec<(Arc<Config>, serde_json::Value)>,
+        mcp: [usize; 4],
+        saves: usize,
+    }
+
+    impl ReloadFixture {
+        pub fn baseline(&self) -> Baseline {
+            assert!(self.hub.store.flush().is_ok());
+            let states = [&self.peer, &self.a].map(|s| {
+                let saved = self.hub.store.exists(&s.id).then(|| self.hub.store.load(&s.id).ok().expect("saved"));
+                let st = s.lock();
+                let state = serde_json::json!([
+                    saved, st.info, st.model_explicit, st.system, st.messages, st.queue,
+                    st.agent_switch.is_some(), st.title_started, st.fresh_goal_text, st.last_run_id,
+                    st.run.as_ref().map(|r| (r.id, r.cancel.is_cancelled())), st.closed, st.user_aborted
+                ]);
+                (st.cfg.clone(), state)
+            });
+            Baseline { states: states.into(), mcp: self.hub.mcp.counts(), saves: SAVES.get() }
+        }
+
+        pub fn unchanged(&self, before: Baseline) -> bool {
+            let after = self.baseline();
+            let quiet = !self.conn.out.drain().iter().any(|f| matches!(f,
+                ref_proto::ServerFrame::Event { .. } | ref_proto::ServerFrame::ConfigChanged { .. }));
+            quiet && after.mcp == before.mcp && after.saves == before.saves
+                && before.states.iter().zip(after.states).all(|((cfg, state), (now, current))| {
+                    Arc::ptr_eq(cfg, &now) && *state == current
+                })
+        }
+
+        // Poll the actual request once. Keep it pinned while Close obtains its intent.
+        pub async fn reserve_during_read<F: Future + Unpin>(&self, work: &mut F) -> PausedClose {
+            let guard = self.hub.config_files_lock.lock().await;
+            assert!(futures_util::poll!(work).is_pending());
+            assert_eq!(self.probe.count(Point::ConfigWait), 1);
+            let close = paused_close(&self.hub, &self.a);
+            assert_eq!(self.reads.load(SeqCst), 0);
+            drop(guard);
+            close
+        }
+
+        pub fn check_return(&self) {
+            assert_eq!(self.reads.load(SeqCst), 1);
+            assert_eq!(self.denied.load(SeqCst), 1);
+            assert!(crate::api::editable(&self.hub, &self.a, &self.a.lock()).is_ok());
+        }
+    }
+
+    #[tokio::test]
+    async fn peer_close_resolves_attached_tail() {
+        let f = reload_fixture(false).await;
+        let before = f.baseline();
+        let out = crate::peers::run(&f.hub, &f.peer, crate::peers::CLOSE_SESSION,
+            &serde_json::json!({"session":f.a.id})).await;
+        assert!(out.is_error && out.text.contains("foreground session"));
+        assert!(f.unchanged(before));
+        assert!(crate::api::editable(&f.hub, &f.a, &f.a.lock()).is_ok());
+    }
+
+    #[tokio::test]
+    async fn reload_all_rejects_busy_tail() {
+        let f = reload_fixture(true).await;
+        let before = f.baseline();
+        let mut work = Box::pin(reload_all(&f.hub, None));
+        let close = f.reserve_during_read(&mut work).await;
+        let result = work.await;
+        let refused = close.finish();
+        let unchanged = f.unchanged(before);
+        assert!(refused.is_err_and(|e| e.contains("foreground session")));
+        f.check_return();
+        assert!(result.is_err_and(|e| e == BUSY) && unchanged);
+    }
+
+    #[tokio::test]
+    async fn reload_busy_after_plan() {
+        let f = reload_fixture(true).await;
+        let before = f.baseline();
+        let h = f.hub.clone();
+        let work = crate::hub::tests::paused("reload-planned", async move { reload_all(&h, None).await });
+        let close = paused_close(&f.hub, &f.a);
+        let result = work.finish();
+        let refused = close.finish();
+        let unchanged = f.unchanged(before);
+        assert!(refused.is_err_and(|e| e.contains("foreground session")));
+        f.check_return();
+        assert!(result.is_err_and(|e| e == BUSY) && unchanged);
     }
 
     pub(crate) async fn close_history(hub: &Arc<Hub>, s: &Arc<Session>) {

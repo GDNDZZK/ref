@@ -840,6 +840,12 @@ mod tests {
     async fn cancelled_direct_handle_drops_edit() { late_install(Point::ConfigWork, true).await; }
 
     async fn loopback(hub: &Arc<Hub>, readonly: bool) -> (ClientWs, tokio::task::JoinHandle<()>) {
+        loopback_role(hub, readonly, false).await
+    }
+
+    async fn loopback_role(
+        hub: &Arc<Hub>, readonly: bool, mismatch: bool,
+    ) -> (ClientWs, tokio::task::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.ok().expect("bind");
         let addr = listener.local_addr().ok().expect("addr");
         let (auth, _) = resolve_hosts(&["127.0.0.1".into()], String::new());
@@ -851,7 +857,8 @@ mod tests {
         });
         let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/")).await.ok().expect("connect");
         send_frame(&mut ws, 1, Request::Hello {
-            client: "test".into(), version: ref_proto::PROTOCOL_VERSION,
+            client: if mismatch { CONTROL_CLIENT } else { "test" }.into(),
+            version: ref_proto::PROTOCOL_VERSION + u32::from(mismatch),
             cwd: hub.opts.data_dir.to_string_lossy().into_owned(), token: readonly.then(|| "fixture".into()),
             notify: vec![], client_pid: None, relaunch_args: None, client_cwd: None,
         }).await;
@@ -1131,7 +1138,11 @@ mod tests {
     }
 
     async fn through_ping(ws: &mut ClientWs) -> Vec<ServerFrame> {
-        send_frame(ws, 99, Request::Ping).await;
+        through_barrier(ws, Request::Ping).await
+    }
+
+    async fn through_barrier(ws: &mut ClientWs, barrier: Request) -> Vec<ServerFrame> {
+        send_frame(ws, 99, barrier).await;
         tokio::time::timeout(crate::ops::SESSION_STOP_WAIT, async {
             let mut seen = vec![];
             while let Some(Ok(WsMsg::Text(t))) = ws.next().await {
@@ -1143,6 +1154,62 @@ mod tests {
             }
             panic!("missing ping");
         }).await.expect("ping timeout")
+    }
+
+    async fn rejected_on_wire(prompt: bool, id: Option<u64>, observer: bool, mismatch: bool) {
+        use crate::ops::tests::{BUSY, paused_close, reload_fixture};
+        let f = reload_fixture(!prompt).await;
+        let (mut ws, task) = loopback_role(&f.hub, observer, mismatch).await;
+        let before = f.baseline();
+        let close = paused_close(&f.hub, &f.a);
+        let req = if prompt {
+            Request::Prompt { session_id: f.a.id.clone(), text: "probe".into(), images: vec![] }
+        } else {
+            Request::ReloadConfig { cwd: None }
+        };
+        let frame = serde_json::to_string(&ClientFrame { id, req }).unwrap();
+        assert!(ws.send(WsMsg::text(frame)).await.is_ok());
+        let frames = if mismatch {
+            through_barrier(&mut ws, Request::ListSessions).await
+        } else {
+            through_ping(&mut ws).await
+        };
+        let refused = close.finish();
+        let unchanged = f.unchanged(before);
+        let _ = ws.close(None).await;
+        assert!(matches!(tokio::time::timeout(SESSION_STOP_WAIT, task).await, Ok(Ok(()))));
+        assert!(unchanged && refused.is_err_and(|e| e.contains("foreground session")));
+        let expected = if observer { Some(ref_proto::ERR_READ_ONLY) }
+            else if mismatch { Some(ref_proto::ERR_PROTOCOL_MISMATCH) } else { None };
+        if expected.is_some() {
+            assert_eq!(f.reads.load(std::sync::atomic::Ordering::SeqCst), 0);
+        }
+        let replies: Vec<_> = frames.iter().filter(|f| !matches!(f, ServerFrame::Sessions { .. })).collect();
+        match replies.as_slice() {
+            [ServerFrame::Response { id: got, ok: false, result, error: Some(e), code }] => {
+                assert!(Some(*got) == id && result.is_null() && code.as_deref() == expected);
+                assert!(expected.is_some() || e == BUSY);
+            }
+            [ServerFrame::Toast { level: ref_proto::ToastLevel::Error, text }] => {
+                assert!(id.is_none() && text == BUSY);
+            }
+            _ => panic!("expected one rejection"),
+        }
+    }
+
+    #[tokio::test]
+    async fn reload_and_prompt_rejections_on_wire() {
+        for prompt in [true, false] {
+            for id in [Some(2), None] { rejected_on_wire(prompt, id, false, false).await; }
+        }
+    }
+
+    #[tokio::test]
+    async fn reload_and_prompt_access_precedes_loading() {
+        for prompt in [true, false] {
+            rejected_on_wire(prompt, Some(2), true, false).await;
+            rejected_on_wire(prompt, Some(2), false, true).await;
+        }
     }
 
     #[derive(Clone, Copy, PartialEq, Eq)]

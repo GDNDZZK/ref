@@ -1470,6 +1470,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn reload_tool_rejects_busy_tail() {
+        let f = crate::ops::tests::reload_fixture(true).await;
+        let before = f.baseline();
+        let mut work = Box::pin(dispatch(
+            f.hub.clone(), f.a.clone(), Kind::Harness, RELOAD_CONFIG.into(),
+            json!({}), CancellationToken::new(), None, None,
+        ));
+        let close = f.reserve_during_read(&mut work).await;
+        let out = work.await;
+        let refused = close.finish();
+        let unchanged = f.unchanged(before);
+        assert!(refused.is_err_and(|e| e.contains("foreground session")));
+        f.check_return();
+        assert!(unchanged && out.is_error
+            && out.text == format!("Reload failed: {}", crate::ops::tests::BUSY));
+    }
+
+    #[tokio::test]
     async fn reload_config_tool_reloads_disk_changes_and_reports_warnings() {
         let dir =
             std::env::temp_dir().join(format!("ref-toolset-reload-{}", crate::util::random_hex(8)));

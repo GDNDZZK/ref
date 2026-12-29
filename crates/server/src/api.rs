@@ -384,7 +384,13 @@ pub async fn handle(hub: &Arc<Hub>, conn: &Arc<Conn>, req: Request) -> Reply {
                 return Err("An attached image has no data.".into());
             }
             reload_config(hub, &s).await;
+            #[cfg(test)]
+            tests::after_prompt_reload();
+            #[cfg(test)]
+            tests::INGESTS.set(tests::INGESTS.get() + 1);
             let images = attachments::ingest(hub.store.clone(), images).await?;
+            #[cfg(test)]
+            crate::hub::tests::pause_at("prompt-ingested");
             let msg = user_message(MessageSource::Human, text, images);
             let id = msg.id.clone();
             let queued = crate::engine::submit_prompt(hub, &s, msg)?;
@@ -3163,11 +3169,117 @@ mod tests {
     use super::*;
     use crate::hub::tests::paused;
     use crate::ops::tests::{attach_req, fixture};
+    use crate::ops::tests::{BUSY, PausedClose, ReloadFixture, paused_close, reload_fixture};
     use std::sync::mpsc;
 
     thread_local! {
+        static CLOSE: std::cell::RefCell<Option<PausedClose>> = const { std::cell::RefCell::new(None) };
+        pub(super) static INGESTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         pub(super) static PIN_WORKER: std::cell::RefCell<Option<(mpsc::SyncSender<()>, mpsc::Receiver<()>)>> =
             const { std::cell::RefCell::new(None) };
+    }
+
+    pub(super) fn after_prompt_reload() {
+        if let Some(close) = CLOSE.take() {
+            assert!(close.finish().is_err_and(|e| e.contains("foreground session")));
+        }
+    }
+
+    #[tokio::test]
+    async fn reload_foreground_close_is_not_success() {
+        let f = reload_fixture(true).await;
+        let before = f.baseline();
+        let mut work = Box::pin(handle(&f.hub, &f.conn, Request::ReloadConfig { cwd: None }));
+        let close = f.reserve_during_read(&mut work).await;
+        let result = work.await;
+        let refused = close.finish();
+        let unchanged = f.unchanged(before);
+        assert!(refused.is_err_and(|e| e.contains("foreground session")));
+        f.check_return();
+        assert!(result.is_err_and(|e| e.message == BUSY) && unchanged);
+    }
+
+    fn prompt_req(a: &Session, images: Vec<ImageData>) -> Request {
+        Request::Prompt { session_id: a.id.clone(), text: "read probe".into(), images }
+    }
+
+    async fn prompt_close_race(running: bool, images: Vec<ImageData>) {
+        let f = reload_fixture(false).await;
+        let (release, wait) = tokio::sync::oneshot::channel::<()>();
+        if running {
+            crate::engine::start_custom_run(&f.hub, &f.a, move |_, _, _| async move {
+                let _ = wait.await;
+            }).unwrap();
+            f.conn.out.drain();
+        }
+        let before = f.baseline();
+        let mut work = Box::pin(handle(&f.hub, &f.conn, prompt_req(&f.a, images)));
+        let close = f.reserve_during_read(&mut work).await;
+        CLOSE.set(Some(close));
+        let result = work.await;
+        let consumed = CLOSE.take().is_none();
+        let unchanged = f.unchanged(before);
+        let _ = release.send(());
+        assert!(consumed);
+        f.check_return();
+        assert!(result.is_err_and(|e| e.message == BUSY) && unchanged);
+        assert_eq!(INGESTS.get(), 0);
+    }
+
+    #[tokio::test]
+    async fn prompt_rejected_close_cannot_admit_idle() { prompt_close_race(false, vec![]).await; }
+
+    #[tokio::test]
+    async fn prompt_rejected_close_cannot_queue() { prompt_close_race(true, vec![]).await; }
+
+    #[tokio::test]
+    async fn prompt_rejected_close_skips_image_ingest() {
+        prompt_close_race(false, vec![attachments::tests::picture()]).await;
+    }
+
+    fn after_ingest(f: &ReloadFixture, images: Vec<ImageData>) -> crate::hub::tests::Paused<Reply> {
+        let req = prompt_req(&f.a, images);
+        let (hub, conn) = (f.hub.clone(), f.conn.clone());
+        paused("prompt-ingested", async move { handle(&hub, &conn, req).await })
+    }
+
+    #[tokio::test]
+    async fn prompt_late_close() {
+        let f = reload_fixture(false).await;
+        let before = f.baseline();
+        let work = after_ingest(&f, vec![attachments::tests::picture()]);
+        let close = paused_close(&f.hub, &f.a);
+        let result = work.finish();
+        let refused = close.finish();
+        let unchanged = f.unchanged(before);
+        assert!(refused.is_err_and(|e| e.contains("foreground session")));
+        f.check_return();
+        assert!(result.is_err_and(|e| e.message == BUSY) && unchanged);
+    }
+
+    #[tokio::test]
+    async fn prompt_selection_aba() {
+        let f = reload_fixture(false).await;
+        let work = after_ingest(&f, vec![]);
+        for agent in ["other", "build"] {
+            assert!(set_agent(&f.hub, f.a.id.clone(), agent.into()).is_ok());
+        }
+        f.conn.out.drain();
+        let before = f.baseline();
+        let result = work.finish();
+        let unchanged = f.unchanged(before);
+        assert!(result.is_err_and(|e| e.code == Some(ref_proto::ERR_CONFIG_STALE)) && unchanged);
+    }
+
+    #[tokio::test]
+    async fn prompt_ingest_failure() {
+        let f = reload_fixture(false).await;
+        let before = f.baseline();
+        let req = prompt_req(&f.a, vec![ImageData::new("image/png", "AA==")]);
+        let result = handle(&f.hub, &f.conn, req).await;
+        f.check_return();
+        assert_eq!(INGESTS.get(), 1);
+        assert!(result.is_err() && f.unchanged(before));
     }
 
     #[tokio::test]
