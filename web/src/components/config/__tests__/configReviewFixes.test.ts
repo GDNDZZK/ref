@@ -34,6 +34,7 @@ import AgentsSection from '../sections/AgentsSection.vue'
 import CommandsSection from '../sections/CommandsSection.vue'
 import GeneralSection from '../sections/GeneralSection.vue'
 import McpSection from '../sections/McpSection.vue'
+import ProviderModelsEditor from '../sections/ProviderModelsEditor.vue'
 import ProvidersSection from '../sections/ProvidersSection.vue'
 
 function i18nGlobal(locale = 'en') {
@@ -1121,6 +1122,144 @@ describe('Visual options JSON editors, inline renames, and ConfigDialog validati
   const modelDraft = '.models-editor > .add-inline input'
   const modelDelete = '.model-card-head .delete-btn'
   const providerEnv = 'input[placeholder="OPENAI_API_KEY"]'
+
+  const expandModel = '.model-card-head .expand-btn'
+  const modelName = '.model-card-body input.text-input:not(.mono)'
+  const variantDelete = '.variant-head .delete-btn'
+  const variantDraft = '.variants-block .add-inline input'
+
+  it.each(['provider', 'child', 'base', 'key', 'extra', 'blur', 'options', 'variant-name', 'variant'])(
+    'provider and model writes share the current root after deletion #%#',
+    async (scenario: string): Promise<void> => {
+      const p = { name: 'P', models: { m: { variants: { v: {} } } } }
+      const host = await mountConfigDialog({ provider: { p } }, 'providers')
+      const { wrapper } = host
+      try {
+        await expandCard(host, 'p')
+        await wrapper.get(expandModel).trigger('click')
+        const section = wrapper.getComponent(ProvidersSection)
+        const models = wrapper.getComponent(ProviderModelsEditor)
+        const variant = scenario === 'variant'
+        const model = ['blur', 'options', 'variant-name'].includes(scenario)
+        const target = variant ? variantDelete : model ? modelDelete : cardDelete
+        const remove = wrapper.get(target).element as HTMLButtonElement
+        const selectors: Record<string, string> = {
+          provider: 'input[placeholder="p"]',
+          child: modelName,
+          base: 'input[placeholder="https://api.example.com/v1"]',
+          key: 'input[aria-label="API key"]',
+          extra: 'textarea[aria-label="Extra SDK options (JSON object)"]',
+          blur: modelName,
+          options: '.model-card-body textarea',
+          'variant-name': variantDraft,
+          variant: '.variant-card textarea',
+        }
+        const old = wrapper.get(selectors[scenario]!).element
+        let final: JsonObject = {}
+        if (variant) final = { provider: { p: { name: 'P', models: { m: {} } } } }
+        if (model) final = { provider: { p: { name: 'P' } } }
+        remove.click()
+        expect(section.emitted('update:doc')).toEqual([[final]])
+        if (old instanceof HTMLTextAreaElement) {
+          old.value = variant ? '{"edit":true}' : '{bad'
+          old.dispatchEvent(new Event('input', { bubbles: true }))
+        } else if (scenario === 'blur') old.dispatchEvent(new Event('blur'))
+        else inputEvent(old as HTMLInputElement, 'late')
+        expect(section.emitted('update:doc')).toEqual([[final]])
+        expect(models.emitted('update:doc')).toEqual(model || variant ? [[final]] : undefined)
+        await nextTick()
+        expect(wrapper.find(target).exists()).toBe(false)
+        expect(wrapper.find('.card [role="alert"]').exists()).toBe(false)
+        expect(section.props('doc')).toEqual(final)
+        await shortcut()
+        await expectSaved(host, final)
+      } finally {
+        wrapper.unmount()
+      }
+    },
+  )
+
+  it.each(['parent', 'sibling', 'alias', 'variant'])(
+    'provider and model writes share the current root for live targets #%#',
+    async (scenario: string): Promise<void> => {
+      const p = { name: 'P', models: { m: { variants: { v: {} } } }, other: {} }
+      const q = { models: { 'm::1': { variants: { ['__proto__']: null }, other: {} } } }
+      const host = await mountConfigDialog({ provider: { p, q } }, 'providers')
+      const { wrapper } = host
+      try {
+        await expandCard(host, 'p')
+        await expandCard(host, 'q')
+        await cardOf(host, 'q').get(expandModel).trigger('click')
+        const section = wrapper.getComponent(ProvidersSection)
+        const parent = scenario === 'parent' || scenario === 'alias'
+        const remove = cardOf(host, 'p').get(parent ? modelDelete : cardDelete).element as HTMLButtonElement
+        const remaining = { name: 'P', other: {} }
+        const first = { provider: parent ? { p: remaining, q } : { q } }
+        let final: JsonObject
+        if (scenario === 'variant') {
+          const text = cardOf(host, 'q').get('.variant-card textarea').element as HTMLTextAreaElement
+          remove.click()
+          text.value = '{"edit":true}'
+          text.dispatchEvent(new Event('input', { bubbles: true }))
+          const variants = { ['__proto__']: { edit: true } }
+          final = { provider: { q: { models: { 'm::1': { variants, other: {} } } } } }
+        } else if (parent) {
+          const alias = scenario === 'alias'
+          const selector = alias ? 'input[placeholder="https://api.example.com/v1"]' : 'input[placeholder="p"]'
+          const input = cardOf(host, 'p').get(selector).element as HTMLInputElement
+          remove.click()
+          inputEvent(input, alias ? remoteUrl : 'edit')
+          const edit = alias ? { options: { baseURL: remoteUrl } } : { name: 'edit' }
+          final = { provider: { p: { ...remaining, ...edit }, q } }
+        } else {
+          const input = cardOf(host, 'q').get(modelName).element as HTMLInputElement
+          remove.click()
+          inputEvent(input, 'edit')
+          const models = { 'm::1': { ...q.models['m::1'], name: 'edit' } }
+          final = { provider: { q: { models } } }
+        }
+        expect(section.emitted('update:doc')).toEqual([[first], [final]])
+        await nextTick()
+        expect(section.props('doc')).toEqual(final)
+        await shortcut()
+        await expectSaved(host, final)
+      } finally {
+        wrapper.unmount()
+      }
+    },
+  )
+
+  it.each(['model', 'variant'])(
+    'deleted names become available only after removal feedback #%#',
+    async (scenario: string): Promise<void> => {
+      const p = { name: 'P', models: { m: { variants: { v: { old: true } } } } }
+      const host = await mountConfigDialog({ provider: { p } }, 'providers')
+      const { wrapper } = host
+      try {
+        const variant = scenario === 'variant'
+        const selector = variant ? variantDraft : modelDraft
+        const name = variant ? 'v' : 'm'
+        await expandCard(host, 'p')
+        await wrapper.get(expandModel).trigger('click')
+        await wrapper.get(selector).setValue(name)
+        const input = wrapper.get(selector).element as HTMLInputElement
+        const remove = wrapper.get(variant ? variantDelete : modelDelete).element as HTMLButtonElement
+        const section = wrapper.getComponent(ProvidersSection)
+        remove.click()
+        input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter' }))
+        await nextTick()
+        expect(section.emitted('update:doc')).toHaveLength(1)
+        expect((wrapper.get(selector).element as HTMLInputElement).value).toBe(name)
+        await wrapper.get(selector).trigger('keydown.enter')
+        expect(section.emitted('update:doc')).toHaveLength(2)
+        await shortcut()
+        const m = variant ? { variants: { v: {} } } : {}
+        await expectSaved(host, { provider: { p: { name: 'P', models: { m } } } })
+      } finally {
+        wrapper.unmount()
+      }
+    },
+  )
 
   it.each(['name', 'env', 'both'])(
     'last model keeps its provider draft #%#',
