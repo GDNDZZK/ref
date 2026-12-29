@@ -252,6 +252,29 @@ pub(crate) fn update_held(hub: &Hub, s: &Session, st: &SessionState) -> bool {
     st.handoff_queue.is_some() || hub.update.deferred_update_tool_for(&s.id).is_some()
 }
 
+pub(crate) fn combined_conflict() -> String {
+    format!("{SAVE_CONFLICT}\n{}", crate::api::HISTORY_BARRIER)
+}
+
+// Called under the original session lock. An observer with this session open
+// must not lose the barrier if this notice follows its Attach warning. WatchAll
+// alone is a subscription but not an Attach to this session.
+fn emit_barrier_conflict(hub: &Hub, sid: &str) {
+    for conn in hub.conns() {
+        let combined = {
+            let c = conn.lock();
+            if conn.kill.is_cancelled() || !c.subscribed_to(sid) {
+                continue;
+            }
+            c.readonly && (c.fg.contains(sid) || c.watch.contains(sid))
+        };
+        let text = if combined { combined_conflict() } else { SAVE_CONFLICT.into() };
+        conn.send(ref_proto::ServerFrame::Event {
+            session_id: sid.into(), event: SessionEvent::Error { text },
+        });
+    }
+}
+
 fn watch_text_conflict(hub: &Arc<Hub>, s: &Arc<Session>) {
     let base = s.lock().text_base.clone();
     let notice = base.wait_conflict();
@@ -269,7 +292,11 @@ fn watch_text_conflict(hub: &Arc<Hub>, s: &Arc<Session>) {
         if let (Some(hub), Some(s), Some(base)) = (hub.upgrade(), session.upgrade(), base.upgrade()) {
             let st = s.lock();
             if registered(&hub, &s) && Arc::ptr_eq(&base, &st.text_base) && !hub.shutdown.is_cancelled() {
-                hub.emit(&s.id, SessionEvent::Error { text: SAVE_CONFLICT.into() });
+                if st.history_barrier {
+                    emit_barrier_conflict(&hub, &s.id);
+                } else {
+                    hub.emit(&s.id, SessionEvent::Error { text: SAVE_CONFLICT.into() });
+                }
             }
         }
         #[cfg(test)]

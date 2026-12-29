@@ -1296,7 +1296,7 @@ async fn attach<T>(
         }
         let conflict = st.text_base.conflicted();
         if readonly && conflict && st.history_barrier {
-            let both = format!("{}\n{HISTORY_BARRIER}", crate::ops::SAVE_CONFLICT);
+            let both = crate::ops::combined_conflict();
             attach_warning(conn, readonly, &session_id, &both);
         } else {
             if st.history_barrier {
@@ -2041,7 +2041,7 @@ async fn remove_queued(
 
 const UNDO_CHANGED: &str = "The conversation changed. Please retry undo.";
 const MESSAGE_GONE: &str = "That message is no longer in the conversation.";
-const HISTORY_BARRIER: &str =
+pub(crate) const HISTORY_BARRIER: &str =
     "历史记录损坏或消息标识冲突，原记录已保留。模型只使用隔离点之后的上下文，较早文字可翻阅。";
 
 fn undo_index(messages: &[Message], id: Option<&str>) -> Option<usize> {

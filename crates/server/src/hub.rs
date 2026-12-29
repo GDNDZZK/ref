@@ -494,6 +494,10 @@ pub struct ConnState {
 }
 
 impl ConnState {
+    pub(crate) fn subscribed_to(&self, sid: &str) -> bool {
+        self.hello && (self.watch_all || self.fg.contains(sid) || self.watch.contains(sid))
+    }
+
     pub(crate) fn receives_broadcasts(&self) -> bool {
         self.hello && !self.readonly
     }
@@ -1144,8 +1148,7 @@ impl Hub {
             .iter()
             .filter(|c| {
                 let st = c.lock();
-                !c.kill.is_cancelled() && st.hello
-                    && (st.watch_all || st.fg.contains(sid) || st.watch.contains(sid))
+                !c.kill.is_cancelled() && st.subscribed_to(sid)
             })
             .collect();
         // Clone the frame for every connection but the last, which takes it.
