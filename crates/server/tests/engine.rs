@@ -6298,6 +6298,26 @@ async fn text_overflow(
     assert!(!overprotected, "F2_SUMMARY_OVERPROTECTED");
 }
 
+async fn check_sticky_disk(hub: &Arc<Hub>, s: &Arc<Session>, expected: &[ref_proto::Message]) {
+    let hub = hub.clone();
+    let s = s.clone();
+    let rows = tokio::task::spawn_blocking(move || history_rows(&hub, &s))
+        .await
+        .unwrap_or_else(|_| panic!("sticky history worker"));
+    assert!(rows.len() == expected.len(), "sticky history length");
+    for (i, (seq, id, time, data, layout)) in rows.into_iter().enumerate() {
+        let msg = &expected[i];
+        assert!(seq == i as i64 && id == msg.id && time == msg.time, "sticky history columns");
+        let value: Value = serde_json::from_str(&data)
+            .unwrap_or_else(|_| panic!("sticky history data"));
+        assert!(value == json!(msg), "sticky history message");
+        let layout = layout.expect("missing sticky layout");
+        let meta: ref_proto::MessageLayoutMeta = serde_json::from_str(&layout)
+            .unwrap_or_else(|_| panic!("invalid sticky layout"));
+        assert!(meta == ref_proto::compute_layout_meta(i as u64, msg), "sticky history layout");
+    }
+}
+
 async fn retry_scope_is_sticky(log: &PrivateLog) {
     for protected in [true, false] {
         let m = mock(Arc::new(|n, _| match n {
@@ -6315,7 +6335,17 @@ async fn retry_scope_is_sticky(log: &PrivateLog) {
             msg.source = MessageSource::Compaction;
         }
         let began = ref_proto::now_ms();
-        ref_server::engine::submit(&hub, &s, msg.clone());
+        assert!(!ref_server::engine::submit(&hub, &s, msg.clone()));
+        let (run_id, cfg, agent, model, cwd) = {
+            let st = s.lock();
+            (
+                st.run.as_ref().expect("missing sticky run").id,
+                st.cfg.clone(),
+                st.info.agent.clone(),
+                st.info.model.clone(),
+                st.info.cwd.clone(),
+            )
+        };
         let status = diagnostic_status(&s, began).await;
         assert!(m.count() == 1);
         let (retry, end) = if protected {
@@ -6333,30 +6363,79 @@ async fn retry_scope_is_sticky(log: &PrivateLog) {
         };
         let prefix = retry_notes(&notes, &case).await;
         assert!(m.count() == 1);
-        {
-            // Test-only source weakening at the retry barrier. No production edit API.
+        if protected {
+            // Establish the committed summary before replacing it. Human titles may save concurrently.
+            check_sticky_disk(&hub, &s, std::slice::from_ref(&msg)).await;
+        }
+        let next = {
             let mut st = s.lock();
             check_retry_gate(&st.info, &case);
             check_retry_history(&st.messages, &F2History::Text, &needles);
+            assert!(hub.session(&s.id).is_some_and(|live| Arc::ptr_eq(&live, &s)));
+            assert!(!st.closed && st.queue.is_empty());
+            assert!(st.run.as_ref().is_some_and(|r| r.id == run_id && !r.cancel.is_cancelled()));
+            assert!(Arc::ptr_eq(&st.cfg, &cfg));
+            assert!(st.info.agent == agent && st.info.model == model && st.info.cwd == cwd);
             assert!(st.window_start_seq == 0 && st.info.goal.is_none());
             assert!(st.messages.len() == 1);
             let only = &st.messages[0];
             assert!(only.id == msg.id && only.role == Role::User && only.source == msg.source);
             assert!(only.goal_context.is_none());
             assert!(matches!(&only.parts[..], [Part::Text { text, .. }] if text == "sticky-probe"));
-            if protected {
-                st.messages[0].source = MessageSource::Human;
-            }
-        }
+            assert!(json!(only) == json!(msg));
+            // Test-only: weaken the next draft in this retry loop, never rebind a saved id.
+            let next = if protected {
+                let next = ref_proto::Message {
+                    id: ref_server::util::new_msg_id(),
+                    source: MessageSource::Human,
+                    ..msg.clone()
+                };
+                assert!(!next.id.is_empty() && next.id != msg.id);
+                st.messages[0] = next.clone();
+                next
+            } else {
+                msg.clone()
+            };
+            assert!(matches!(&st.messages[..], [m] if m.role == Role::User
+                && m.source == MessageSource::Human && json!(m) == json!(next)));
+            check_retry_history(&st.messages, &F2History::Text, &needles);
+            next
+        };
+        assert!(m.count() == 1);
+        check_retry_gate(&s.info(), &case);
         retry_diagnostic(&hub, &s, &conn).await;
+        assert!(s.info().last_error.as_deref() == Some(case.end), "sticky terminal error");
         let bodies = m.bodies();
         assert!(bodies.len() == 2 && bodies[0]["messages"] == bodies[1]["messages"]);
+        assert!(bodies[0]["model"] == "m" && bodies[1]["model"] == "m");
         let user = non_system(&bodies[1]);
-        assert!(user.len() == 1 && user[0]["content"] == "sticky-probe");
+        assert!(user.len() == 1 && user[0]["role"] == "user" && user[0]["content"] == "sticky-probe");
         let (a, n) = terminal_frames(&conn, &notes, prefix, &case).await;
         let evs = check_terminal(&s, &a, &n, &case, &F2History::Text);
         assert!(evs.iter().any(|e| matches!(e, SessionEvent::Info { info } if info.status == status)));
+        let expected = messages(&s);
+        let [first, last] = expected.as_slice() else {
+            panic!("sticky terminal history");
+        };
+        assert!(json!(first) == json!(next));
+        assert!(last.role == Role::Assistant && last.error.as_deref() == Some(case.end));
+        assert!(last.id != msg.id && last.id != next.id);
+        if protected {
+            assert!(expected.iter().all(|m| m.id != msg.id));
+        }
+        for event in &evs {
+            if let SessionEvent::Removed { message_id } = event {
+                assert!(message_id != &msg.id && message_id != &next.id && message_id != &last.id);
+            }
+        }
         reopen_f2(&hub, &s, &conn, &notes, &case, &F2History::Text).await;
+        let reopened = hub.session(&s.id).expect("missing reopened sticky session");
+        assert!(!Arc::ptr_eq(&reopened, &s));
+        {
+            let st = reopened.lock();
+            assert!(st.window_start_seq == 0 && json!(st.messages) == json!(expected));
+        }
+        check_sticky_disk(&hub, &reopened, &expected).await;
         check_f2_log(log, &[]);
     }
 }
