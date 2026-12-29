@@ -987,7 +987,7 @@ fn slot<T>(result: Result<T, attachments::Failure>) -> anyhow::Result<T> {
 enum Step {
     Pending, Observed, BeforeRename, Renamed, BeforeFeedback, FeedbackRemoved, Removed,
     Retiring, Immediate, Io(SlotOp, IoPoint),
-    WindowTaken, FirstLookupDone, PrefixReturned, MembersReady,
+    WindowTaken, PrefixWorker, PrefixReturned, MembersReady,
     BeforeInstall(usize), Installed(usize), BeforeDispatch(usize),
 }
 
@@ -996,6 +996,7 @@ enum PrefixTrace {
     At(Step),
     Lookup { sid: String, window: u64, ids: Vec<String>, batch: bool },
     Returned(bool),
+    JoinFailed,
 }
 
 #[cfg(test)]
@@ -1043,7 +1044,7 @@ impl Breakpoint {
     }
 
     fn hit(&self, step: Step) -> anyhow::Result<()> {
-        if matches!(step, Step::WindowTaken | Step::FirstLookupDone | Step::PrefixReturned
+        if matches!(step, Step::WindowTaken | Step::PrefixWorker | Step::PrefixReturned
             | Step::MembersReady | Step::BeforeInstall(_) | Step::Installed(_)
             | Step::BeforeDispatch(_) | Step::Retiring | Step::Immediate)
         {
@@ -1618,52 +1619,120 @@ fn queue_start(hub: &Hub, s: &Arc<Session>, st: &SessionState, entry: &Suspended
     Ok(first)
 }
 
-async fn preflight_session(hub: &Arc<Hub>, entry: &SuspendedSession) -> Result<Arc<Session>, String> {
-    let session = crate::ops::get_or_load(hub, &entry.id).await?;
-    let window = session.lock().window_start_seq;
+// One snapshot for all inbound names of this member. Neither queue order
+// nor the caller's message ID can be recovered from individual first hits.
+async fn check_queue_prefix(
+    hub: &Arc<Hub>, sid: &str, window: u64, entry: &SuspendedSession, pt: Option<&PendingUpdateTool>,
+) -> Result<(), String> {
+    if sid != entry.id || pt.is_some_and(|tool| tool.session_id != sid) {
+        return Err(SLOT_ERROR.into());
+    }
+    let ids: Vec<_> = entry.queue.iter().map(|m| m.id.clone())
+        .chain(pt.map(|tool| tool.message_id.clone())).collect();
     #[cfg(test)]
-    hub.update.claim_step.hit(Step::WindowTaken).map_err(|_| SLOT_ERROR)?;
-    if window > 0 && !entry.queue.is_empty() {
-        let store = hub.store.clone();
-        let sid = session.id.clone();
-        let ids: Vec<_> = entry.queue.iter().map(|m| m.id.clone()).collect();
+    let probe = hub.update.claim_step.clone();
+    let check = move |store: &Store, sid: &str, ids: Vec<String>| {
         #[cfg(test)]
-        let probe = hub.update.claim_step.clone();
-        tokio::task::spawn_blocking(move || -> Result<(), String> {
-            #[cfg(test)]
-            let mut first = true;
-            for id in ids {
-                #[cfg(test)]
-                probe.record(PrefixTrace::Lookup { sid: sid.clone(), window, ids: vec![id.clone()], batch: false });
-                let result = store.message_seq(&sid, &id);
-                #[cfg(test)]
-                probe.record(PrefixTrace::Returned(result.is_ok()));
-                if result?.is_some_and(|seq| seq < window) {
-                    return Err(SLOT_ERROR.into());
-                }
-                #[cfg(test)]
-                if std::mem::take(&mut first) {
-                    probe.hit(Step::FirstLookupDone).map_err(|_| SLOT_ERROR)?;
-                }
-            }
-            Ok(())
-        }).await.map_err(|_| SLOT_ERROR)??;
+        probe.record(PrefixTrace::Lookup { sid: sid.into(), window, ids: ids.clone(), batch: true });
+        let result = store.check_prefix(sid, window, ids);
+        #[cfg(test)]
+        probe.record(PrefixTrace::Returned(result.is_ok()));
+        result.map_err(|_| SLOT_ERROR.to_owned())
+    };
+    // Store validates the complete domain even when no read is needed.
+    if window == 0 || ids.is_empty() {
+        return check(&hub.store, sid, ids);
     }
+    let store = hub.store.clone();
+    let sid = sid.to_owned();
     #[cfg(test)]
-    hub.update.claim_step.hit(Step::PrefixReturned).map_err(|_| SLOT_ERROR)?;
-    {
-        let st = session.lock();
-        if st.window_start_seq != window {
-            return Err(SLOT_ERROR.into());
-        }
-        queue_start(hub, &session, &st, entry)?;
-    }
-    Ok(session)
+    let worker = hub.update.claim_step.clone();
+    tokio::task::spawn_blocking(move || {
+        #[cfg(test)]
+        worker.hit(Step::PrefixWorker).map_err(|_| SLOT_ERROR)?;
+        check(&store, &sid, ids)
+    }).await.map_err(|_| {
+        #[cfg(test)]
+        hub.update.claim_step.record(PrefixTrace::JoinFailed);
+        SLOT_ERROR.to_owned()
+    })?
 }
 
-fn install_queue(hub: &Arc<Hub>, session: &Arc<Session>, entry: &SuspendedSession) -> Result<(), String> {
+// Short-lived evidence for installation, not a write receipt or tool grant.
+struct QueueCheck<'a> {
+    session: Arc<Session>,
+    base: Arc<crate::store::TextBase>,
+    window: u64,
+    last: Option<u64>,
+    len: usize,
+    first: usize,
+    entry: &'a SuspendedSession,
+    pt: Option<&'a PendingUpdateTool>,
+    caller_index: Option<usize>,
+}
+
+async fn preflight_session<'a>(
+    hub: &Arc<Hub>, entry: &'a SuspendedSession, pt: Option<&'a PendingUpdateTool>,
+) -> Result<QueueCheck<'a>, String> {
+    let session = crate::ops::get_or_load(hub, &entry.id).await?;
+    let checked = {
+        let st = session.lock();
+        if session.id != entry.id || st.info.id != entry.id {
+            return Err(SLOT_ERROR.into());
+        }
+        let first = queue_start(hub, &session, &st, entry)?;
+        let caller_index = pt.and_then(|tool| match st.unique_mid(&tool.message_id) {
+            Some(crate::session::MidLocation::Message(i)) => Some(i),
+            _ => None,
+        });
+        QueueCheck {
+            session: session.clone(), base: st.text_base.clone(), window: st.window_start_seq,
+            last: st.last_run_id, len: st.messages.len(), first, entry, pt, caller_index,
+        }
+    };
+    #[cfg(test)]
+    hub.update.claim_step.hit(Step::WindowTaken).map_err(|_| SLOT_ERROR)?;
+    check_queue_prefix(hub, &session.id, checked.window, entry, pt).await?;
+    #[cfg(test)]
+    hub.update.claim_step.hit(Step::PrefixReturned).map_err(|_| SLOT_ERROR)?;
+    checked_start(hub, &checked, &session.lock())?;
+    Ok(checked)
+}
+
+// Called only under the original session lock. Recheck even for an empty queue.
+fn checked_start(hub: &Hub, checked: &QueueCheck<'_>, st: &SessionState) -> Result<usize, String> {
+    let session = &checked.session;
+    let entry = checked.entry;
+    if session.id != entry.id || st.info.id != entry.id || !current(hub, session, st)
+        || !hub.loadable_session(&entry.id).is_ok_and(|s| s.is_some_and(|s| Arc::ptr_eq(&s, session)))
+        || !Arc::ptr_eq(&checked.base, &st.text_base) || st.window_start_seq != checked.window
+        || st.last_run_id != checked.last || st.messages.len() != checked.len
+        || checked.window < checked.base.id_floor() || entry.queue.iter().any(|m| checked.base.ambiguous(&m.id))
+    {
+        return Err(SLOT_ERROR.into());
+    }
+    let writable = st.writable_from().ok_or(SLOT_ERROR)?;
+    let first = queue_start(hub, session, st, entry)?;
+    if first != checked.first || first < writable {
+        return Err(SLOT_ERROR.into());
+    }
+    if let Some(tool) = checked.pt {
+        let i = checked.caller_index.ok_or(SLOT_ERROR)?;
+        if tool.session_id != entry.id || i < writable
+            || st.unique_mid(&tool.message_id) != Some(crate::session::MidLocation::Message(i))
+            || !pending_matches(st, tool, true)
+        {
+            return Err(SLOT_ERROR.into());
+        }
+    }
+    Ok(first)
+}
+
+fn install_queue(hub: &Arc<Hub>, checked: &QueueCheck<'_>) -> Result<(), String> {
+    let session = &checked.session;
+    let entry = checked.entry;
     let mut st = session.lock();
-    let first = queue_start(hub, session, &st, entry)?;
+    let first = checked_start(hub, checked, &st)?;
     if !entry.queue.is_empty() {
         st.messages.truncate(first);
         st.queue.extend(entry.queue.iter().cloned());
@@ -1684,9 +1753,12 @@ pub(crate) async fn load_suspended(hub: &Arc<Hub>, entry: SuspendedSession)
     {
         return Err(SLOT_ERROR.into());
     }
-    let session = preflight_session(hub, &entry).await?;
-    install_queue(hub, &session, &entry)?;
-    Ok((session, entry.kind))
+    let checked = preflight_session(hub, &entry, None).await?;
+    if hub.shutdown.is_cancelled() || !hub.update.last_open_allowed() {
+        return Err(SLOT_ERROR.into());
+    }
+    install_queue(hub, &checked)?;
+    Ok((checked.session, entry.kind))
 }
 
 /// Sends the reminder `kind` calls for, which starts a turn. A session that needs none only runs
@@ -2019,43 +2091,43 @@ async fn restore_sessions(
     let hub = &owner.hub;
     let resume = &claim.resume;
     let pending = resume.pending_update_tool.as_ref();
-    let mut loaded = Vec::new();
+    let mut loaded = Vec::with_capacity(resume.sessions.len());
     for entry in &resume.sessions {
         owner.check()?;
-        let session = preflight_session(hub, entry).await.map_err(|_| anyhow::anyhow!(SLOT_ERROR))?;
-        if let Some(tool) = pending.filter(|t| t.session_id == entry.id)
-            && !pending_matches(&session.lock(), tool, true)
-        {
-            anyhow::bail!(SLOT_ERROR)
-        }
-        loaded.push(session);
+        let pt = pending.filter(|t| t.session_id == entry.id);
+        let checked = preflight_session(hub, entry, pt).await;
+        owner.check()?;
+        loaded.push(checked.map_err(|_| anyhow::anyhow!(SLOT_ERROR))?);
     }
     #[cfg(test)]
     hub.update.claim_step.hit(Step::MembersReady)?;
-    for (session, entry) in loaded.iter().zip(&resume.sessions) {
+    // A later load may have invalidated an earlier winner. Reject before
+    // changing any member, then check again at each actual installation.
+    for checked in &loaded {
         owner.check()?;
-        #[cfg(test)]
-        let index = resume.sessions.iter().position(|e| std::ptr::eq(e, entry)).unwrap();
-        #[cfg(test)]
-        hub.update.claim_step.hit(Step::BeforeInstall(index))?;
-        install_queue(hub, session, entry).map_err(|_| anyhow::anyhow!(SLOT_ERROR))?;
-        #[cfg(test)]
-        hub.update.claim_step.hit(Step::Installed(index))?;
+        checked_start(hub, checked, &checked.session.lock()).map_err(|_| anyhow::anyhow!(SLOT_ERROR))?;
     }
-    for (session, entry) in loaded.iter().zip(&resume.sessions) {
+    for (_index, checked) in loaded.iter().enumerate() {
         owner.check()?;
+        #[cfg(test)]
+        hub.update.claim_step.hit(Step::BeforeInstall(_index))?;
+        install_queue(hub, checked).map_err(|_| anyhow::anyhow!(SLOT_ERROR))?;
+        #[cfg(test)]
+        hub.update.claim_step.hit(Step::Installed(_index))?;
+    }
+    for (_index, checked) in loaded.into_iter().enumerate() {
+        owner.check()?;
+        let session = &checked.session;
         ensure!(!session.lock().text_base.conflicted(), SLOT_ERROR);
         #[cfg(test)]
-        hub.update.claim_step.hit(Step::BeforeDispatch(
-            resume.sessions.iter().position(|e| std::ptr::eq(e, entry)).unwrap(),
-        ))?;
-        if let Some(pt) = pending.filter(|pt| pt.session_id == entry.id) {
+        hub.update.claim_step.hit(Step::BeforeDispatch(_index))?;
+        if let Some(pt) = checked.pt {
             let (state, out) = settle_pending_update_tool(pt, update_succeeded, error_text.as_deref());
             crate::engine::finish_tool(hub, session, &pt.message_id, pt.part_index, state, out);
             crate::ops::persist(hub, session);
             crate::engine::resume_run(hub, session);
         } else {
-            resume_by_kind(hub, session, entry.kind.clone(), RestartCause::Update);
+            resume_by_kind(hub, session, checked.entry.kind.clone(), RestartCause::Update);
         }
     }
     owner.check()?;
@@ -2675,27 +2747,22 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn separate_lookups_can_miss_both_names() {
-        // Transferable old-loop counterexample: neither snapshot is clear.
-        let lab = Lab::new().await;
-        let (old, watch) = lab.open("shared");
-        let mut rows = history_tail(&[]);
-        rows[0].id = "b".into();
-        let s = seed(&old, &rows).await;
-        let mut r = pair(ref_proto::now_ms()).0;
-        r.sessions.push(entry(&s, vec![text("a"), text("b")]));
-        assert!(write_resume(&lab.dir, &r).is_ok());
-        close_generation(old, watch).await;
-        let (hub, watch) = lab.open("shared");
-        during(&hub, Step::FirstLookupDone, move |h| {
-            resident(h, &s.id, &rows, 1);
-            rows[0].id = "a".into();
-            rewrite(h, &s.id, &rows, false, false);
-        }).await;
-        let passed = hits(&hub, Step::PrefixReturned) != 0;
-        close_generation(hub, watch).await;
-        let count = lab.reap().await;
-        assert!(!passed && count == 0, "split snapshot passed");
+    async fn either_occupied_snapshot_refuses_the_whole_batch() {
+        for id in ["b", "a"] {
+            let lab = Lab::new().await;
+            let (old, watch) = lab.open("shared");
+            let mut rows = history_tail(&[]);
+            rows[0].id = id.into();
+            let s = seed(&old, &rows).await;
+            close_generation(old, watch).await;
+            let (hub, watch) = lab.open("shared");
+            let e = entry(&s, vec![text("a"), text("b")]);
+            assert!(matches!(load_suspended(&hub, e).await, Err(err) if err == SLOT_ERROR));
+            batches(&hub, &[(&s.id, 1, &["a", "b"], false)]);
+            resident(&hub, &s.id, &rows, 1);
+            close_generation(hub, watch).await;
+            lab.finish(0).await;
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3007,6 +3074,119 @@ mod tests {
         // Close leaves a worker answering Err, not a lost reply.
         batches(&hub, &[(&s.id, 1, &["q"], false)]);
         refused(&hub, &c, &r, None, 0).await;
+        close_generation(hub, watch).await;
+        lab.finish(0).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn prefix_empty_domain_still_validates_inputs() {
+        let lab = Lab::new().await;
+        let (hub, watch) = lab.open("shared");
+        let s = seed(&hub, &[text("old")]).await;
+        let pt = pending(&s.id);
+        let empty = entry(&s, vec![]);
+        let q = entry(&s, vec![text("q")]);
+        let invalid = SuspendedSession { id: "bad@".into(), ..empty.clone() };
+        let fail = |result: Result<(), String>| assert!(matches!(result, Err(e) if e == SLOT_ERROR));
+        assert!(hub.store.close().is_ok());
+        fail(check_queue_prefix(&hub, "other", 0, &empty, None).await);
+        fail(check_queue_prefix(&hub, &s.id, 0, &empty, Some(&pending("other"))).await);
+        batches(&hub, &[]);
+        fail(check_queue_prefix(&hub, &invalid.id, 0, &invalid, None).await);
+        fail(check_queue_prefix(&hub, &s.id, 0, &entry(&s, vec![text("!")]), None).await);
+        fail(check_queue_prefix(&hub, &s.id, 0, &entry(&s, vec![text("q"), text("q")]), None).await);
+        fail(check_queue_prefix(&hub, &s.id, 0, &entry(&s, vec![text("p")]), Some(&pt)).await);
+        fail(check_queue_prefix(&hub, &s.id, u64::MAX, &empty, None).await);
+        assert!(check_queue_prefix(&hub, &s.id, 1, &empty, None).await.is_ok());
+        assert!(check_queue_prefix(&hub, &s.id, 0, &empty, Some(&pt)).await.is_ok());
+        assert!(check_queue_prefix(&hub, &s.id, 0, &q, None).await.is_ok());
+        assert!(hits(&hub, Step::PrefixWorker) == 0);
+        fail(check_queue_prefix(&hub, &s.id, 1, &q, None).await);
+        assert!(hits(&hub, Step::PrefixWorker) == 1);
+        batches(&hub, &[
+            (&invalid.id, 0, &[], false), (&s.id, 0, &["!"], false),
+            (&s.id, 0, &["q", "q"], false), (&s.id, 0, &["p", "p"], false),
+            (&s.id, u64::MAX, &[], false), (&s.id, 1, &[], true),
+            (&s.id, 0, &["p"], true), (&s.id, 0, &["q"], true), (&s.id, 1, &["q"], false),
+        ]);
+        close_generation(hub, watch).await;
+        lab.finish(0).await;
+
+        // These are file-domain rejections, not prefix refusals. Bypass only
+        // the writer, and prove that the recipient did inspect the original.
+        for fault in ["sid", "mid", "caller", "version", "kind"] {
+            let lab = Lab::new().await;
+            let (hub, watch) = lab.open("shared");
+            let a = seed(&hub, &[running()]).await;
+            let b = seed(&hub, &[text("old")]).await;
+            let mut r = pair(ref_proto::now_ms()).0;
+            r.sessions = vec![entry(&a, vec![text("q")]), entry(&b, vec![text("w")])];
+            r.pending_update_tool = Some(pending(&a.id));
+            let scope = Scope::open(&lab.dir, None).ok().expect("scope");
+            assert!(validate(&r, &scope, Some(&hub.store)).is_ok());
+            match fault {
+                "sid" => r.sessions[1].id = a.id.clone(),
+                "mid" => r.sessions[1].queue[0].id = "q".into(),
+                "caller" => r.sessions[1].queue[0].id = "p".into(),
+                "version" => r.updated_from = "other".into(),
+                "kind" => r.sessions[0].kind = ResumeKind::Continue,
+                _ => unreachable!(),
+            }
+            assert!(write_resume(&lab.dir, &r).is_err());
+            publish_raw(&lab.dir, RESUME_FILE, &json!(r));
+            at_step(&hub, Step::Observed, || {
+                assert!(validate(&r, &scope, Some(&hub.store)).is_err());
+            }).await;
+            assert!(!hub.update.last_open_allowed() && lock(&hub.update.recovery).is_none());
+            assert!(lock(&hub.update.claim_step.3).is_empty());
+            let bytes = std::fs::read(lab.dir.join(RESUME_FILE)).ok().expect("unissued");
+            assert!(serde_json::from_slice::<serde_json::Value>(&bytes).ok() == Some(json!(r)));
+            close_generation(hub, watch).await;
+            lab.finish(0).await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn lost_prefix_worker_never_installs() {
+        let lab = Lab::new().await;
+        let (old, watch) = lab.open("shared");
+        let rows = history_tail(&[]);
+        let s = seed(&old, &rows).await;
+        let mut r = pair(ref_proto::now_ms()).0;
+        r.sessions.push(entry(&s, vec![text("q")]));
+        assert!(write_resume(&lab.dir, &r).is_ok());
+        close_generation(old, watch).await;
+        let (hub, watch) = lab.open("shared");
+        let c = observer(&hub);
+        hub.update.claim_step.arm(Step::PrefixWorker, || panic!("lost prefix worker"));
+        tokio::time::timeout(WAIT, restore_after_update(&hub)).await.ok().expect("restore timeout");
+        assert!(matches!(&lock(&hub.update.claim_step.3)[..], [
+            PrefixTrace::At(Step::WindowTaken), PrefixTrace::At(Step::PrefixWorker), PrefixTrace::JoinFailed,
+        ]));
+        resident(&hub, &s.id, &rows, 1);
+        refused(&hub, &c, &r, None, 0).await;
+        close_generation(hub, watch).await;
+        lab.finish(0).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn caller_must_stay_unique_at_its_original_position() {
+        let lab = Lab::new().await;
+        let (hub, watch) = lab.open("shared");
+        let s = seed(&hub, &[running(), text("other")]).await;
+        let e = entry(&s, vec![]);
+        let pt = pending(&s.id);
+        let checked = preflight_session(&hub, &e, Some(&pt)).await.ok().expect("resident");
+        assert!(checked.caller_index == Some(0) && install_queue(&hub, &checked).is_ok());
+        s.lock().messages.swap(0, 1);
+        assert!(pending_matches(&s.lock(), &pt, true));
+        assert!(install_queue(&hub, &checked).is_err());
+        s.lock().messages[0] = running();
+        assert!(preflight_session(&hub, &e, Some(&pt)).await.is_err());
+        s.lock().messages.remove(1);
+        s.lock().messages[0] = text("other");
+        assert!(preflight_session(&hub, &e, Some(&pt)).await.is_err());
+        batches(&hub, &[(&s.id, 0, &["p"], true), (&s.id, 0, &["p"], true), (&s.id, 0, &["p"], true)]);
         close_generation(hub, watch).await;
         lab.finish(0).await;
     }
