@@ -662,9 +662,18 @@ mod tests {
         let dir = temp_dir("filter");
         let hub = hub_in(&dir);
         let live = open_session(&hub, &dir).await;
-        let closed = stored_session(&hub, &dir).await;
-        closed.lock().info.closed_at = Some(now_ms());
+        let closed = open_session(&hub, &dir).await;
+        assert!(Arc::ptr_eq(&hub.session(&closed.id).unwrap(), &closed));
+        let closed_at = Some(now_ms());
+        {
+            let mut st = closed.lock();
+            assert!(!st.closed && !st.text_base.conflicted());
+            st.info.closed_at = closed_at;
+        }
         save(&hub, &closed);
+        assert!(stored_info(&hub, &closed.id).closed_at == closed_at);
+        remove_original(&hub, &closed);
+        assert!(stored_info(&hub, &closed.id).closed_at == closed_at);
         let open = stored_session(&hub, &dir).await;
         leave_file(
             &dir,
@@ -684,7 +693,8 @@ mod tests {
             (live.id.clone(), ResumeKind::None),
         ];
         assert_eq!(written(&dir), expected);
-        let _ = std::fs::remove_dir_all(dir);
+        close_hub(hub);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
@@ -759,11 +769,8 @@ mod tests {
         let dir = temp_dir("accept");
         let hub = hub_in(&dir);
         let idle = stored_session(&hub, &dir).await;
-        let busy = stored_session(&hub, &dir).await;
-        let call = new_message(Role::Assistant, MessageSource::Human, vec![running_tool()]);
-        let call_message_id = call.id.clone();
-        busy.lock().messages.push(call);
-        save(&hub, &busy);
+        let (busy, call) = stored_running(&hub, &dir).await;
+        let call_message_id = call.id;
         leave_file(
             &dir,
             &[
@@ -784,7 +791,9 @@ mod tests {
             assert_eq!(last.source, MessageSource::Reminder);
             assert!(last.raw_text().starts_with("[Reminder] ref-server stopped"));
             assert!(st.run.is_some());
+            assert_eq!(st.messages.iter().filter(|m| m.id == call_message_id).count(), 1);
             let call = &st.messages[st.find_message(&call_message_id).unwrap()];
+            assert_eq!(call.parts.len(), 1);
             assert!(matches!(
                 call.parts[0],
                 Part::Tool {
@@ -803,7 +812,8 @@ mod tests {
         assert_eq!(again.code, Some(ERR_NO_RESTORE_OFFER));
 
         crate::ops::shutdown_all(&hub).await;
-        let _ = std::fs::remove_dir_all(dir);
+        close_hub(hub);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
