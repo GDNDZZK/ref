@@ -304,6 +304,104 @@ std::optional<ScopeIndex> indexScope(const proto::SubscriptionEdits& saved, cons
 	return index;
 }
 
+// Mirror subscription_patch::public_removal only for an originally redacted ID.
+bool publicRemoval(const QStringList& path)
+{
+	static const QSet<QString> roots{
+		u"$name"_s, u"$schema"_s, u"model"_s, u"small_model"_s, u"default_agent"_s, u"permission"_s,
+		u"delay"_s, u"tools"_s, u"provider"_s, u"enabled_providers"_s, u"disabled_providers"_s,
+		u"agent"_s, u"mode"_s, u"mcp"_s, u"command"_s, u"proxy"_s, u"update"_s, u"retry"_s,
+		u"instructions"_s, u"images"_s, u"compaction"_s, u"skills"_s, u"tui"_s,
+	};
+	static const QSet<QStringList> fields{
+		{u"retry"_s, u"max_delay"_s}, {u"retry"_s, u"respect_headers"_s},
+		{u"retry"_s, u"respect_body_fields"_s}, {u"retry"_s, u"parse_error_text"_s},
+		{u"images"_s, u"auto_resize"_s}, {u"update"_s, u"check"_s},
+		{u"update"_s, u"prerelease"_s}, {u"update"_s, u"auto_download"_s},
+		{u"compaction"_s, u"auto"_s}, {u"compaction"_s, u"recommend"_s}, {u"compaction"_s, u"threshold"_s},
+	};
+	return path.size() == 1 ? roots.contains(path.first()) : path.size() == 2 && fields.contains(path);
+}
+
+bool literalPresent(const OrderedJsonObject& result, const QStringList& path)
+{
+	OrderedJsonValue node(result);
+	for(const auto& key : path)
+	{
+		if(!node.isObject())
+		{
+			return false;
+		}
+		node = node.toObject().value(key);
+	}
+	return !path.isEmpty() && !node.isUndefined();
+}
+
+struct CheckedScope
+{
+	ScopeIndex index;
+	SavedPaths next;
+};
+
+// Follow only IDs from S. Neither omitted rows nor new Save IDs establish an
+// old location. Newly disclosed paths constrain the original Remove, not a Put.
+std::optional<CheckedScope> checkedScope(const proto::SubscriptionEdits& prior, const SavedPaths& known,
+                                         const QList<proto::ConfigChange>& changes, const OrderedJsonObject& baseline,
+                                         const OrderedJsonObject& result, bool receipt)
+{
+	SavedPaths saved;
+	for(const auto& pin : prior.changes)
+	{
+		saved.insert(*pin.id, pin.path);
+	}
+	auto next = known;
+	for(const auto& row : changes)
+	{
+		if(!row.id)
+		{
+			continue;
+		}
+		const auto pin = saved.constFind(*row.id);
+		if(pin == saved.cend())
+		{
+			if(receipt)
+			{
+				continue;
+			}
+			return std::nullopt;
+		}
+		const auto old = pin->isEmpty() ? known.value(*row.id) : *pin;
+		if(row.path.isEmpty())
+		{
+			// Protocol validation permits only a redacted Remove here.
+			if(!old.isEmpty() && literalPresent(result, old))
+			{
+				return std::nullopt;
+			}
+			continue;
+		}
+		if(row.path.size() > MaxPathDepth || (!old.isEmpty() && old != row.path))
+		{
+			return std::nullopt;
+		}
+		if(pin->isEmpty())
+		{
+			if((row.kind != "set"_L1 && row.kind != "added"_L1) || publicRemoval(row.path)
+			   || !literalPresent(result, row.path))
+			{
+				return std::nullopt;
+			}
+			next.insert(*row.id, row.path);
+		}
+	}
+	auto index = indexScope(prior, next, baseline);
+	if(!index)
+	{
+		return std::nullopt;
+	}
+	return CheckedScope{std::move(*index), std::move(next)};
+}
+
 // A missing ancestor can hide a tombstone. A rule, scalar or atomic saved operation cannot.
 bool removalSpace(const QStringList& path, const OrderedJsonObject& baseline, const ScopeIndex& index, bool below)
 {
@@ -841,6 +939,30 @@ bool ConfigEditorController::currentReview(const ResetReview& review) const
 		&& currentTarget(review.target, m_changes, *m_edits, m_releaseIds);
 }
 
+bool ConfigEditorController::matchesSavedScope(const proto::SubscriptionEdits& prior, const KnownPaths& known,
+                                                const QList<proto::ConfigChange>& changes, const OrderedJsonObject& baseline,
+                                                const OrderedJsonObject& result, const QStringList& released)
+{
+	const auto scope = checkedScope(prior, known, changes, baseline, result, true);
+	if(!scope)
+	{
+		return false;
+	}
+	QSet<QStringList> groups;
+	for(const auto& id : released)
+	{
+		groups.insert(groupPath(scope->index.paths.value(id)));
+	}
+	for(auto it = scope->index.paths.cbegin(); it != scope->index.paths.cend(); ++it)
+	{
+		if(!released.contains(it.key()) && hits(groups, *it))
+		{
+			return false;
+		}
+	}
+	return true;
+}
+
 std::optional<ConfigEditorController::ResetCheck> ConfigEditorController::extraReleases(const ResetReview& review) const
 {
 	const auto& preview = review.preview;
@@ -872,21 +994,14 @@ std::optional<ConfigEditorController::ResetCheck> ConfigEditorController::extraR
 		return std::nullopt;
 	}
 
-	// A preview may constrain a formerly hidden ID but cannot change its original action.
-	ResetCheck check;
-	check.next = review.known;
-	for(const auto& item : preview.changes)
-	{
-		if(item.id && !item.path.isEmpty() && hidden.contains(*item.id) && !check.next.contains(*item.id))
-		{
-			check.next.insert(*item.id, item.path);
-		}
-	}
-	const auto index = indexScope(review.saved, check.next, m_baselineRoot);
-	if(!index || !validPreviewChanges(preview.changes, index->paths))
+	auto scope = checkedScope(review.saved, review.known, preview.changes, m_baselineRoot, *result, false);
+	if(!scope || !validPreviewChanges(preview.changes, scope->index.paths))
 	{
 		return std::nullopt;
 	}
+	ResetCheck check;
+	check.next = std::move(scope->next);
+	const auto& index = scope->index;
 	const auto& target = review.target;
 	const QSet<QString> selected(target.ids.cbegin(), target.ids.cend());
 	const QSet<QStringList> drafts(target.draftPaths.cbegin(), target.draftPaths.cend());
@@ -906,7 +1021,7 @@ std::optional<ConfigEditorController::ResetCheck> ConfigEditorController::extraR
 			return std::nullopt;
 		}
 		// Selected IDs cannot occur in preview.changes. Only previously adopted evidence counts.
-		const auto path = index->paths.value(id);
+		const auto path = index.paths.value(id);
 		if(path.isEmpty())
 		{
 			++hiddenTargets;
@@ -921,7 +1036,7 @@ std::optional<ConfigEditorController::ResetCheck> ConfigEditorController::extraR
 	}
 	for(const auto& id : released)
 	{
-		const auto path = groupPath(index->paths.value(id));
+		const auto path = groupPath(index.paths.value(id));
 		if(!path.isEmpty())
 		{
 			releasedGroups.insert(path);
@@ -931,7 +1046,7 @@ std::optional<ConfigEditorController::ResetCheck> ConfigEditorController::extraR
 			}
 		}
 	}
-	for(auto it = index->paths.cbegin(); it != index->paths.cend(); ++it)
+	for(auto it = index.paths.cbegin(); it != index.paths.cend(); ++it)
 	{
 		if((!previous.contains(it.key()) && (hits(priorGroups, *it) || drafts.contains(*it)))
 		   || (!released.contains(it.key()) && (hits(groups, *it) || hits(releasedGroups, *it))))
@@ -980,12 +1095,12 @@ std::optional<ConfigEditorController::ResetCheck> ConfigEditorController::extraR
 		}
 		check.extra.append(id);
 		check.hidden += hidden.contains(id);
-		if(!hits(groups, index->paths.value(id)))
+		if(!hits(groups, index.paths.value(id)))
 		{
 			unexplained.append(id);
 		}
 	}
-	if(!unexplained.isEmpty() && !possibleExtras(*index, released, groups, priorGroups, unexplained, hiddenTargets,
+	if(!unexplained.isEmpty() && !possibleExtras(index, released, groups, priorGroups, unexplained, hiddenTargets,
 	                                            target, m_baselineRoot))
 	{
 		return std::nullopt;

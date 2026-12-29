@@ -362,8 +362,9 @@ bool sameBinding(const proto::ConfigSubscription& a, const proto::ConfigSubscrip
 bool matchesSave(const proto::ConfigFilesInfo& info, const QString& file, const QString& sent,
                  const QString& baseline, const std::optional<proto::SubscriptionEdits>& prior,
                  const QStringList& released, const QMap<QString, QStringList>& known,
-                 const std::optional<proto::ConfigSubscription>& binding)
+                 const std::optional<proto::ConfigSubscription>& binding, std::optional<OrderedJsonObject>& resultRoot)
 {
+	resultRoot.reset();
 	if(info.selectedFile != file || !validSelection(info) || info.subscriptionEdits.has_value() != prior.has_value()
 	   || info.parseError || !info.parsed.isObject() || !ConfigJsonPatcher::parseJsonc(info.rawText))
 	{
@@ -422,7 +423,12 @@ bool matchesSave(const proto::ConfigFilesInfo& info, const QString& file, const 
 	}
 	const auto draft = ConfigJsonPatcher::comparisonRoot(sent);
 	const auto returned = ConfigJsonPatcher::comparisonRoot(info.rawText);
-	return draft && returned && *draft == *returned;
+	if(!draft || !returned || *draft != *returned)
+	{
+		return false;
+	}
+	resultRoot = *returned;
+	return true;
 }
 
 QVariantMap fileEntryToMap(const proto::ConfigFileEntry& entry)
@@ -1691,8 +1697,11 @@ QCoro::Task<> ConfigEditorController::saveTask()
 	{
 		co_return;
 	}
+	std::optional<OrderedJsonObject> resultRoot;
 	const bool accepted = result && sameDraft()
-		&& matchesSave(*result, fileName, content, baseline, prior, released, known, binding);
+		&& matchesSave(*result, fileName, content, baseline, prior, released, known, binding, resultRoot)
+		&& (!wasSubscribed || (prior && validBaseline && resultRoot && result->subscriptionEdits
+		    && matchesSavedScope(*prior, known, result->subscriptionEdits->changes, baselineRoot, *resultRoot, released)));
 	if(!accepted)
 	{
 		// Preserve V4's provenance/code policy. Install its lock and message together

@@ -230,6 +230,9 @@ private:
 		proto::ConfigResetPreview preview;
 		ResetCheck check;
 	};
+	static bool matchesSavedScope(const proto::SubscriptionEdits& prior, const KnownPaths& known,
+	                              const QList<proto::ConfigChange>& changes, const OrderedJsonObject& baseline,
+	                              const OrderedJsonObject& result, const QStringList& released);
 	std::optional<ResetCheck> extraReleases(const ResetReview& review) const;
 	bool currentReview(const ResetReview& review) const;
 	void adoptReset(ResetReview review);
