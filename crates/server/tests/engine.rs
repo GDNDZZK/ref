@@ -1814,6 +1814,7 @@ async fn load_from_history_marks_unfinished_tools_cancelled() {
     assert!(matches!(&last.parts[..], [Part::Tool { call_id, name, state: ToolState::Cancelled,
         output: Some(output), time_end: Some(_), run_at: None, .. }]
         if call_id == "c9" && name == "bash" && output == "Cancelled by user."));
+    assert!(hub.store.close().is_ok());
 }
 
 #[tokio::test]
