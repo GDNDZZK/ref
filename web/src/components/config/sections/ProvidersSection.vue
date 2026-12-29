@@ -1,6 +1,6 @@
 <script setup lang="ts">
 // Providers & Models configuration section (`provider.*`).
-import { computed, reactive, ref, toRaw, watch } from 'vue'
+import { computed, reactive, ref, shallowRef, toRaw, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import {
   PROVIDER_PRESETS,
@@ -94,16 +94,32 @@ const customProxyMode = reactive(new Set<string>())
 const customProxyDrafts = reactive(new Map<string, string>())
 let lastEmittedDoc: JsonObject | undefined
 
-const providersObj = computed(() => getObjectAt(props.doc, ['provider']) ?? {})
+// Provider and model handlers can both replace the whole document before prop feedback.
+const pendingDoc = shallowRef<JsonObject>()
+
+function currentDoc(): JsonObject {
+  return pendingDoc.value ?? props.doc
+}
+
+const providersObj = computed(() => getObjectAt(currentDoc(), ['provider']) ?? {})
 const providerIds = computed(() => Object.keys(providersObj.value))
 
 function emitDoc(next: JsonObject): void {
   lastEmittedDoc = next
+  if (subEditorScope.hasHost) pendingDoc.value = next
   emit('update:doc', next)
 }
 
+function hasProvider(id: string): boolean {
+  return Object.hasOwn(providersObj.value, id)
+}
+
+function reservedId(id: string): boolean {
+  return hasProvider(id) || Object.hasOwn(getObjectAt(props.doc, ['provider']) ?? {}, id)
+}
+
 function providerObj(id: string): JsonObject {
-  const raw = providersObj.value[id]
+  const raw = getAt(providersObj.value, [id])
   return isPlainObject(raw) ? raw : {}
 }
 
@@ -113,9 +129,10 @@ const optionsDrafts = useJsonObjectDrafts({
 })
 
 const renames = useInlineRenameDrafts({
-  exists: (key) => Object.hasOwn(providersObj.value, key),
+  exists: reservedId,
   collisionMessage: () => t('config.editor.renameExists'),
   onCommit(oldId, target) {
+    if (!hasProvider(oldId)) return
     const renamed = renameObjectKey(providersObj.value, oldId, target)
     if (openProviders.has(oldId)) {
       openProviders.set(target, openProviders.get(oldId)!)
@@ -128,7 +145,7 @@ const renames = useInlineRenameDrafts({
     }
     optionsDrafts.renameKey(oldId, target)
     renameCustomProxyState(oldId, target)
-    emitDoc(setAt(props.doc, ['provider'], renamed))
+    emitDoc(setAt(currentDoc(), ['provider'], renamed))
   },
 })
 
@@ -142,18 +159,16 @@ const subEditorScope = useConfigSubEditorScope(
 )
 
 function canPruneProvider(id: string, canRename: () => boolean): boolean {
-  return (
-    Object.hasOwn(providersObj.value, id) &&
-    canRename() &&
-    renames.read(id) === id &&
-    !optionsDrafts.errorOf(id)
-  )
+  return hasProvider(id) && canRename() && renames.read(id) === id && !optionsDrafts.errorOf(id)
 }
 
 watch(
   () => props.doc,
   (nextDoc) => {
-    if (toRaw(nextDoc) === toRaw(lastEmittedDoc)) return
+    const echo = toRaw(nextDoc) === toRaw(lastEmittedDoc)
+    pendingDoc.value = undefined
+    lastEmittedDoc = undefined
+    if (echo) return
     const forceClear = !subEditorScope.hasHost
     if (forceClear) cancelAddProvider()
     optionsDrafts.reconcile((id) => extractExtraProviderOptions(providerObj(id)), forceClear)
@@ -164,6 +179,8 @@ watch(
 
 if (subEditorScope.resetVersion) {
   watch(subEditorScope.resetVersion, () => {
+    pendingDoc.value = undefined
+    lastEmittedDoc = undefined
     clearedSpellings.clear()
     optionsDrafts.clearAll()
     renames.clearAll()
@@ -233,30 +250,33 @@ function buildPresetEntry(preset: ProviderPreset): JsonObject {
 
 function confirmAddProvider(): void {
   const id = newProviderId.value.trim()
-  if (id === '' || Object.hasOwn(providersObj.value, id)) return
+  if (id === '' || reservedId(id)) return
   const preset = PROVIDER_PRESETS.find((entry) => entry.id === chosenPresetId.value) ?? PROVIDER_PRESETS[0]!
   const created = buildPresetEntry(preset)
   openProviders.set(id, true)
   cancelAddProvider()
-  emitDoc(setAt(props.doc, ['provider', id], created))
+  emitDoc(setAt(currentDoc(), ['provider', id], created))
 }
 
 function toggleProvider(id: string): void {
+  if (!hasProvider(id)) return
   openProviders.set(id, !openProviders.get(id))
 }
 
 function removeProvider(id: string): void {
+  if (!hasProvider(id)) return
   openProviders.delete(id)
   clearedSpellings.delete(id)
   renames.remove(id)
   optionsDrafts.remove(id)
   clearCustomProxyState(id)
-  emitDoc(setAt(props.doc, ['provider', id], undefined))
+  emitDoc(setAt(currentDoc(), ['provider', id], undefined))
 }
 
 function patchProvider(id: string, subPath: readonly string[], value: unknown): void {
+  if (!hasProvider(id)) return
   const nextProvider = setAt(providerObj(id), subPath, value)
-  emitDoc(setAt(props.doc, ['provider', id], nextProvider))
+  emitDoc(setAt(currentDoc(), ['provider', id], nextProvider))
 }
 
 function patchProviderProse(id: string, subPath: readonly string[], value: string): void {
@@ -285,6 +305,7 @@ function spelling(id: string, keys: string[]): string | undefined {
 }
 
 function writeSubscribedOption(id: string, keys: string[], value: string): void {
+  if (!hasProvider(id)) return
   const key = spelling(id, keys)
   if (!key) return
   // A select-all, delete, then type sequence must not silently switch spelling.
@@ -310,12 +331,13 @@ function readBaseUrl(id: string): string {
 }
 
 function writeBaseUrl(id: string, value: string): void {
+  if (!hasProvider(id)) return
   if (editHost?.subscribed()) return writeSubscribedOption(id, BASE_URL_KEYS, value)
   const trimmed = value.trim()
   let next = setAt(providerObj(id), ['options', 'baseUrl'], undefined)
   next = setAt(next, ['options', 'base_url'], undefined)
   next = setAt(next, ['options', 'baseURL'], trimmed === '' ? undefined : trimmed)
-  emitDoc(setAt(props.doc, ['provider', id], next))
+  emitDoc(setAt(currentDoc(), ['provider', id], next))
 }
 
 function readApiKey(id: string): string {
@@ -325,11 +347,12 @@ function readApiKey(id: string): string {
 }
 
 function writeApiKey(id: string, value: string): void {
+  if (!hasProvider(id)) return
   if (editHost?.subscribed()) return writeSubscribedOption(id, API_KEY_KEYS, value)
   const trimmed = value.trim()
   let next = setAt(providerObj(id), ['options', 'api_key'], undefined)
   next = setAt(next, ['options', 'apiKey'], trimmed === '' ? undefined : trimmed)
-  emitDoc(setAt(props.doc, ['provider', id], next))
+  emitDoc(setAt(currentDoc(), ['provider', id], next))
 }
 
 function readExtraOptionsText(id: string): string {
@@ -341,6 +364,7 @@ function canResetExtraOptions(id: string): boolean {
 }
 
 function updateExtraOptionsText(id: string, text: string): void {
+  if (!hasProvider(id)) return
   const currentExtra = extractExtraProviderOptions(providerObj(id))
   optionsDrafts.update(id, text, currentExtra, (parsed) => {
     patchProvider(id, ['options'], mergeExtraProviderOptions(providerObj(id), parsed))
@@ -348,6 +372,7 @@ function updateExtraOptionsText(id: string, text: string): void {
 }
 
 function resetExtraOptions(id: string): void {
+  if (!hasProvider(id)) return
   optionsDrafts.remove(id)
   patchProvider(id, ['options'], mergeExtraProviderOptions(providerObj(id), undefined))
 }
@@ -401,6 +426,7 @@ function readProxyUrl(id: string): string {
 }
 
 function writeProxyMode(id: string, nextMode: string): void {
+  if (!hasProvider(id)) return
   if (nextMode === 'custom') {
     customProxyMode.add(id)
     const draft = (customProxyDrafts.has(id) ? customProxyDrafts.get(id)! : readProxyUrl(id)).trim()
@@ -430,6 +456,7 @@ function writeProxyMode(id: string, nextMode: string): void {
 }
 
 function writeProxyUrl(id: string, value: string): void {
+  if (!hasProvider(id)) return
   customProxyMode.add(id)
   customProxyDrafts.set(id, value)
   const trimmed = value.trim()
@@ -437,11 +464,12 @@ function writeProxyUrl(id: string, value: string): void {
 }
 
 function blurProxyUrl(id: string): void {
-  if (!customProxyDrafts.has(id)) return
+  if (!hasProvider(id) || !customProxyDrafts.has(id)) return
   customProxyDrafts.set(id, customProxyDrafts.get(id)!.trim())
 }
 
 function resetProxy(id: string): void {
+  if (!hasProvider(id)) return
   clearCustomProxyState(id)
   patchProvider(id, ['options', 'proxy'], undefined)
 }
@@ -553,16 +581,16 @@ function baseUrlPlaceholderFor(id: string): string {
               type="text"
               class="text-input mono"
               spellcheck="false"
-              @input="renames.set(id, ($event.target as HTMLInputElement).value)"
-              @blur="canRename() && renames.blur(id)"
-              @keydown.enter.prevent="!$event.isComposing && canRename() && renames.commit(id)"
+              @input="hasProvider(id) && renames.set(id, ($event.target as HTMLInputElement).value)"
+              @blur="hasProvider(id) && canRename() && renames.blur(id)"
+              @keydown.enter.prevent="!$event.isComposing && hasProvider(id) && canRename() && renames.commit(id)"
             />
             <DialogButton
               small
               :label="t('config.editor.rename')"
               :disabled="!canRename() || !renames.canCommit(id)"
               @mousedown.prevent
-              @click="canRename() && renames.commit(id)"
+              @click="hasProvider(id) && canRename() && renames.commit(id)"
             />
           </div>
         </FormRow>
@@ -751,7 +779,7 @@ function baseUrlPlaceholderFor(id: string): string {
             :placeholder="EXTRA_OPTIONS_PLACEHOLDER"
             :label="t('config.editor.providers.extraOptions')"
             @update:model-value="updateExtraOptionsText(id, $event)"
-            @blur="optionsDrafts.blur(id)"
+            @blur="hasProvider(id) && optionsDrafts.blur(id)"
           />
         </FormRow>
         <FormRow
@@ -780,10 +808,11 @@ function baseUrlPlaceholderFor(id: string): string {
 
         <ProviderModelsEditor
           :doc="doc"
+          :read-current-doc="currentDoc"
           :provider-id="id"
           :can-prune-provider="() => canPruneProvider(id, canRename)"
           :env-status="envStatus"
-          @update:doc="emitDoc($event)"
+          @update:doc="hasProvider(id) && emitDoc($event)"
         />
       </DraftCardBody>
     </div>

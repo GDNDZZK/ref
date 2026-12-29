@@ -29,6 +29,7 @@ import { FormRow, KeyValueEditor, NumberField, TextAreaField } from '../index.ts
 const MODEL_OPTIONS_PLACEHOLDER = '{ "reasoningEffort": "high" }'
 const props = defineProps<{
   doc: JsonObject
+  readCurrentDoc: () => JsonObject
   providerId: string
   canPruneProvider: () => boolean
   envStatus?: Readonly<Record<string, boolean>>
@@ -42,7 +43,9 @@ const openModels = reactive(new Map<string, boolean>())
 const newVariantNames = reactive<Record<string, string>>(Object.create(null))
 let lastEmittedDoc: JsonObject | undefined
 
-const modelsObj = computed(() => getObjectAt(props.doc, ['provider', props.providerId, 'models']) ?? {})
+const modelsObj = computed(
+  () => getObjectAt(props.readCurrentDoc(), ['provider', props.providerId, 'models']) ?? {},
+)
 const modelKeys = computed(() => Object.keys(modelsObj.value))
 
 const suggestedModels = computed(() => {
@@ -56,13 +59,18 @@ function emitDoc(next: JsonObject): void {
   emit('update:doc', next)
 }
 
+function hasModel(modelKey: string): boolean {
+  return Object.hasOwn(modelsObj.value, modelKey)
+}
+
 function modelObject(modelKey: string): JsonObject {
-  const raw = modelsObj.value[modelKey]
+  const raw = getAt(modelsObj.value, [modelKey])
   return isPlainObject(raw) ? raw : {}
 }
 
 function commitModel(modelKey: string, nextModel: JsonObject): void {
-  emitDoc(setAt(props.doc, ['provider', props.providerId, 'models', modelKey], nextModel))
+  if (!hasModel(modelKey)) return
+  emitDoc(setAt(props.readCurrentDoc(), ['provider', props.providerId, 'models', modelKey], nextModel))
 }
 
 function modelPaths(modelKey: string, ...paths: string[][]): string[][] {
@@ -70,6 +78,7 @@ function modelPaths(modelKey: string, ...paths: string[][]): string[][] {
 }
 
 function patchModel(modelKey: string, subPath: readonly string[], value: unknown): void {
+  if (!hasModel(modelKey)) return
   commitModel(modelKey, setAt(modelObject(modelKey), subPath, value))
 }
 
@@ -113,6 +122,12 @@ const subEditorScope = useConfigSubEditorScope(() => ({
   invalid: hasSubEditorError.value,
 }))
 
+function hasVariant(modelKey: string, variantName: string): boolean {
+  if (!hasModel(modelKey)) return false
+  const variants = getObjectAt(modelObject(modelKey), ['variants'])
+  return !!variants && Object.hasOwn(variants, variantName)
+}
+
 function variantObject(modelKey: string, variantName: string): JsonObject | undefined {
   return getObjectAt(modelObject(modelKey), ['variants', variantName])
 }
@@ -145,16 +160,20 @@ if (subEditorScope.resetVersion) {
 
 function addModelByName(rawKey: string, fromSuggestion = false): void {
   const trimmed = rawKey.trim()
-  if (trimmed === '' || Object.hasOwn(modelsObj.value, trimmed)) return
+  const doc = props.readCurrentDoc()
+  if (!Object.hasOwn(getObjectAt(doc, ['provider']) ?? {}, props.providerId)) return
+  if (trimmed === '' || hasModel(trimmed)) return
+  const rendered = getObjectAt(props.doc, ['provider', props.providerId, 'models'])
+  if (rendered && Object.hasOwn(rendered, trimmed)) return
   openModels.set(trimmed, true)
-  commitModel(trimmed, {})
+  emitDoc(setAt(doc, ['provider', props.providerId, 'models', trimmed], {}))
   if (!fromSuggestion || newModelKey.value.trim() === trimmed) newModelKey.value = ''
 }
 
 function canRemoveModel(modelKey: string): boolean {
-  if (!Object.hasOwn(modelsObj.value, modelKey)) return false
+  if (!hasModel(modelKey)) return false
   if (modelKeys.value.length > 1) return true
-  const provider = getObjectAt(props.doc, ['provider', props.providerId])
+  const provider = getObjectAt(props.readCurrentDoc(), ['provider', props.providerId])
   if (!provider || !Object.hasOwn(provider, 'models')) return false
   return Object.keys(provider).length > 1 || props.canPruneProvider()
 }
@@ -165,10 +184,11 @@ function removeModel(modelKey: string): void {
   optionsDrafts.remove(modelKey)
   variantDrafts.removeByPrefix(variantDraftKey(modelKey, ''))
   delete newVariantNames[modelKey]
-  emitDoc(setAt(props.doc, ['provider', props.providerId, 'models', modelKey], undefined))
+  emitDoc(setAt(props.readCurrentDoc(), ['provider', props.providerId, 'models', modelKey], undefined))
 }
 
 function toggleModel(modelKey: string): void {
+  if (!hasModel(modelKey)) return
   openModels.set(modelKey, !openModels.get(modelKey))
 }
 
@@ -181,6 +201,7 @@ function canResetModelOptions(modelKey: string): boolean {
 }
 
 function updateModelOptionsText(modelKey: string, text: string): void {
+  if (!hasModel(modelKey)) return
   const currentOptions = getObjectAt(modelObject(modelKey), ['options'])
   optionsDrafts.update(modelKey, text, currentOptions, (parsed) => {
     patchModel(modelKey, ['options'], parsed)
@@ -188,6 +209,7 @@ function updateModelOptionsText(modelKey: string, text: string): void {
 }
 
 function resetModelOptions(modelKey: string): void {
+  if (!hasModel(modelKey)) return
   optionsDrafts.remove(modelKey)
   patchModel(modelKey, ['options'], undefined)
 }
@@ -208,22 +230,33 @@ function readVariantText(modelKey: string, variantName: string): string {
 }
 
 function updateVariantText(modelKey: string, variantName: string, text: string): void {
+  if (!hasVariant(modelKey, variantName)) return
   const key = variantDraftKey(modelKey, variantName)
   variantDrafts.update(key, text, variantObject(modelKey, variantName), (parsed) => {
     if (parsed) patchModel(modelKey, ['variants', variantName], parsed)
   })
 }
 
+function blurVariant(modelKey: string, variantName: string): void {
+  if (hasVariant(modelKey, variantName)) variantDrafts.blur(variantDraftKey(modelKey, variantName))
+}
+
+function updateVariantName(modelKey: string, event: Event): void {
+  if (hasModel(modelKey)) newVariantNames[modelKey] = (event.target as HTMLInputElement).value
+}
+
 function addVariant(modelKey: string): void {
+  if (!hasModel(modelKey)) return
   const rawName = (newVariantNames[modelKey] ?? '').trim()
-  if (rawName === '') return
-  const existing = getObjectAt(modelObject(modelKey), ['variants'])
-  if (existing && Object.hasOwn(existing, rawName)) return
+  if (rawName === '' || hasVariant(modelKey, rawName)) return
+  const rendered = getObjectAt(props.doc, ['provider', props.providerId, 'models', modelKey, 'variants'])
+  if (rendered && Object.hasOwn(rendered, rawName)) return
   newVariantNames[modelKey] = ''
   patchModel(modelKey, ['variants', rawName], {})
 }
 
 function removeVariant(modelKey: string, variantName: string): void {
+  if (!hasVariant(modelKey, variantName)) return
   variantDrafts.remove(variantDraftKey(modelKey, variantName))
   patchModel(modelKey, ['variants', variantName], undefined)
 }
@@ -236,6 +269,7 @@ function modelHasImage(modelKey: string): boolean {
 }
 
 function writeModelAttachment(modelKey: string, enabled: boolean): void {
+  if (!hasModel(modelKey)) return
   let next = setAt(modelObject(modelKey), ['attachment'], enabled)
   if (!enabled) {
     const rawInput = getAt(next, ['modalities', 'input'])
@@ -258,12 +292,14 @@ function canResetReasoning(modelKey: string): boolean {
 }
 
 function writeModelReasoning(modelKey: string, enabled: boolean): void {
+  if (!hasModel(modelKey)) return
   let next = setAt(modelObject(modelKey), ['thinking'], undefined)
   next = setAt(next, ['reasoning'], enabled)
   commitModel(modelKey, next)
 }
 
 function resetModelReasoning(modelKey: string): void {
+  if (!hasModel(modelKey)) return
   let next = setAt(modelObject(modelKey), ['reasoning'], undefined)
   next = setAt(next, ['thinking'], undefined)
   commitModel(modelKey, next)
@@ -493,7 +529,7 @@ function resetModelReasoning(modelKey: string): void {
             :placeholder="MODEL_OPTIONS_PLACEHOLDER"
             :label="t('config.editor.providers.modelOptions')"
             @update:model-value="updateModelOptionsText(modelKey, $event)"
-            @blur="optionsDrafts.blur(modelKey)"
+            @blur="hasModel(modelKey) && optionsDrafts.blur(modelKey)"
           />
         </FormRow>
 
@@ -518,7 +554,7 @@ function resetModelReasoning(modelKey: string): void {
               :error="variantDrafts.errorOf(variantDraftKey(modelKey, variantName))"
               :label="t('config.editor.providers.variantOptions')"
               @update:model-value="updateVariantText(modelKey, variantName, $event)"
-              @blur="variantDrafts.blur(variantDraftKey(modelKey, variantName))"
+              @blur="blurVariant(modelKey, variantName)"
             />
           </div>
           <div class="add-inline">
@@ -528,7 +564,7 @@ function resetModelReasoning(modelKey: string): void {
               class="text-input mono"
               spellcheck="false"
               :placeholder="t('config.editor.providers.variantNamePlaceholder')"
-              @input="newVariantNames[modelKey] = ($event.target as HTMLInputElement).value"
+              @input="updateVariantName(modelKey, $event)"
               @keydown.enter.prevent="!$event.isComposing && addVariant(modelKey)"
             />
             <DialogButton
