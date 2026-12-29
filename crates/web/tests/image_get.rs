@@ -364,160 +364,246 @@ async fn idle_until(tab: &mut Tab, deadline: tokio::time::Instant) {
 }
 
 async fn expect_full(web: &Web, listener: &TcpListener) {
-    tokio::time::timeout(STEP_TIMEOUT, async {
-        let mut extra = Channel::sign_in_only(web.ws().await, &web.key).await.unwrap();
-        assert_eq!(extra.info["channel_control"], true);
-        assert_eq!(extra.next_close().await, (4429, "bridge busy".into()));
-        let settle = Duration::from_millis(400);
-        assert!(tokio::time::timeout(settle, listener.accept()).await.is_err());
-    })
-    .await
-    .unwrap();
+    let end = Instant::now() + STEP_TIMEOUT;
+    let ws = before(end, web.ws()).await;
+    let mut extra = before(end, Channel::sign_in_only(ws, &web.key)).await.unwrap();
+    assert_eq!(extra.info["channel_control"], true);
+    // No connect_upstream. Don't skip even a control frame after sealed frame 0.
+    let first = before(end, next_message(&mut extra.ws)).await;
+    assert!(matches!(first, Message::Close(Some(c))
+        if u16::from(c.code) == 4429 && c.reason.as_str() == "bridge busy"));
+    let settle = Instant::now() + Duration::from_millis(400);
+    assert!(settle < end);
+    let accept = tokio::time::timeout_at(settle.into(), listener.accept());
+    assert!(before(end, accept).await.is_err());
+    assert!((settle..end).contains(&Instant::now()));
 }
 
 async fn replace_while_stalled(web: &Web, listener: &TcpListener, image: &[u8], resume: bool) {
     use tokio::io::AsyncReadExt as _;
 
-    // Opening each page has a real key handshake. Drive both hops of earlier
-    // neighbors throughout setup and while the old HTTP reader is paused.
-    let live = async |tabs: &mut [Tab]| {
-        let sockets = tabs.iter_mut().flat_map(|tab| [&mut tab.page.ws, &mut tab.backend]);
-        join_all(sockets.map(|ws| async move {
-            loop {
-                let msg = ws.next().await.unwrap().unwrap();
-                assert!(matches!(msg, Message::Ping(_) | Message::Pong(_)));
-                ws.flush().await.unwrap();
+    const LEASE: Duration = Duration::from_secs(30);
+    const LATE: Duration = Duration::from_secs(3);
+
+    fn probe(data: &[u8]) -> bool {
+        <[u8; 8]>::try_from(data).is_ok_and(|bytes| u64::from_be_bytes(bytes) != 0)
+    }
+
+    // Only cancel idle reads, never the business future or an automatic Pong
+    // flush. Join the readers before lending the sockets to the next phase.
+    async fn driving<T>(
+        tabs: &mut [Tab],
+        both: bool,
+        work: impl std::future::Future<Output = T>,
+    ) -> T {
+        let done = tokio_util::sync::CancellationToken::new();
+        let sockets = tabs.iter_mut().flat_map(|tab| {
+            std::iter::once((&mut tab.page.ws, false))
+                .chain(both.then_some((&mut tab.backend, true)))
+        });
+        let live = sockets.map(|(ws, upstream)| {
+            let done = &done;
+            async move {
+                loop {
+                    let msg = tokio::select! {
+                        biased;
+                        _ = done.cancelled() => return,
+                        msg = ws.next() => msg.unwrap().unwrap(),
+                    };
+                    let Message::Ping(data) = msg else {
+                        panic!("unexpected idle frame")
+                    };
+                    assert!(if upstream { probe(&data) } else { data.is_empty() });
+                    before(Instant::now() + STEP_TIMEOUT, ws.flush()).await.unwrap();
+                }
             }
-        }))
-        .await;
-    };
+        });
+        let business = async {
+            let result = work.await;
+            done.cancel();
+            result
+        };
+        let (result, _) = tokio::join!(business, join_all(live));
+        result
+    }
+
     let mut peers = Vec::new();
     let mut tab = loop {
+        let end = Instant::now() + STEP_TIMEOUT;
         let open = async {
-            let mut tab = Tab::open(web, listener, false).await;
-            small_rpc(&mut tab).await;
+            let mut tab = before(end, Tab::open(web, listener, false)).await;
+            before(end, small_rpc(&mut tab)).await;
             tab
         };
-        let tab = tokio::select! {
-            _ = live(&mut peers), if !peers.is_empty() => unreachable!(),
-            tab = tokio::time::timeout(STEP_TIMEOUT, open) => tab.unwrap(),
-        };
+        let tab = before(end, driving(&mut peers, true, open)).await;
         if !resume || peers.len() == 15 {
             break tab;
         }
         peers.push(tab);
     };
+    assert_eq!(peers.len(), if resume { 15 } else { 0 });
 
     let replace = async {
-        let cookie = tab.link(2, GOAL, GIF, false).await.bind(web).await;
-        let started = Instant::now();
-        let old = tab.link(3, STORED, image, false).await;
-        let tag = first(old.get(web, &cookie), image).await;
-        let reader = tokio::time::timeout(STEP_TIMEOUT, stalled_get(web, &old, &cookie, &tag))
-            .await
-            .unwrap();
-        revalidate(old.get(web, &cookie), &tag).await;
+        let end = Instant::now() + STEP_TIMEOUT;
+        let anchor = before(end, tab.link(2, GOAL, GIF, false)).await;
+        assert_eq!(anchor.ttl_ms, 30_000);
+        let cookie = before(end, anchor.bind(web)).await;
+        let a = Instant::now();
+        let end = a + STEP_TIMEOUT;
+        let old = before(end, tab.link(3, STORED, image, false)).await;
+        assert_eq!(old.ttl_ms, 30_000);
+        let tag = before(end, first(old.get(web, &cookie), image)).await;
+        let reader = before(end, stalled_get(web, &old, &cookie, &tag)).await;
+        before(end, revalidate(old.get(web, &cookie), &tag)).await;
+        let b = Instant::now();
+        assert!(b < end);
         if resume {
-            expect_full(web, listener).await;
-            tab.ask(4, STORED, false).await;
-            tab.reject(4, "attachment_missing", "attachment_missing").await;
+            before(end, expect_full(web, listener)).await;
+            before(end, tab.ask(4, STORED, false)).await;
+            before(end, tab.reject(4, "attachment_missing", "attachment_missing")).await;
+            before(end, revoked(web, &old, &cookie, &tag)).await;
         } else {
-            // This bind code has also expired; its 404 is not evidence of revocation.
-            let expires = tokio::time::Instant::now() + Duration::from_millis(old.ttl_ms);
-            idle_until(&mut tab, expires).await;
-        }
-        revoked(web, &old, &cookie, &tag).await;
-        if resume {
-            assert!(started.elapsed() < STEP_TIMEOUT);
-        }
-        let issued = Instant::now();
-        let fresh = tab.link(5, STORED, GIF, true).await;
-        assert!(fresh.object != old.object);
-        let fresh_tag = first(fresh.get(web, &cookie), GIF).await;
-        assert!(fresh_tag != tag);
-        disconnect(tab).await;
-        revoked(web, &fresh, &cookie, &fresh_tag).await;
-        assert!(issued.elapsed() < STEP_TIMEOUT);
-
-        let mut next = tokio::time::timeout(STEP_TIMEOUT, Tab::open(web, listener, false))
-            .await
-            .unwrap();
-        let same = next.link(2, STORED, GIF, false).await;
-        let other = next.link(3, "new:0:0", GIF, false).await;
-        assert!(same.scope != old.scope);
-        let new_cookie = same.bind(web).await;
-        first(same.get(web, &new_cookie), GIF).await;
-        let other_tag = first(other.get(web, &new_cookie), GIF).await;
-        revoked(web, &old, &cookie, &tag).await;
-        deny(
-            old.get(web, &new_cookie)
-                .header("If-None-Match", tag.as_str()),
-        )
-        .await;
-        (next, other, new_cookie, other_tag, reader)
-    };
-    let (next, other, new_cookie, other_tag, mut reader) = tokio::select! {
-        _ = live(&mut peers), if resume => unreachable!(),
-        result = replace => result,
-    };
-    if resume {
-        // Fence any preceding upstream probe with an actual request and response
-        // on each of the same fifteen sockets before trying page seventeen again.
-        let check = async |peer: &mut Tab| {
-            let ping = json!({"id":91,"op":"ping"});
-            peer.page.send_text(&ping.to_string()).await;
-            loop {
-                match next_message(&mut peer.backend).await {
-                    Message::Ping(data) if data.len() == 8 => peer.backend.flush().await.unwrap(),
-                    Message::Text(text) => {
-                        assert!(serde_json::from_str::<Value>(&text).unwrap() == ping);
-                        break;
-                    }
-                    _ => panic!("missing neighbor RPC"),
+            // Issuance is between a and b. HTTP doesn't renew this lease.
+            // Bound it from both sides without trusting the advertised lifetime.
+            let expires = b + LEASE;
+            let wait = async |at: Instant| {
+                tokio::time::sleep_until(at.into()).await;
+                assert!(Instant::now() >= at);
+            };
+            let heartbeat = async {
+                for seconds in [10, 20, 30] {
+                    let at = b + Duration::from_secs(seconds);
+                    let end = (at + STEP_TIMEOUT).min(expires + LATE);
+                    let tabs = std::slice::from_mut(&mut tab);
+                    before(end, driving(tabs, true, wait(at))).await;
+                    before(end, small_rpc(&mut tab)).await;
                 }
+            };
+            let still_live = async {
+                let end = a + LEASE;
+                before(end, wait(end - LATE)).await;
+                before(end, revalidate(old.get(web, &cookie), &tag)).await;
+                eprintln!("pre-expiry 304 ms={}", a.elapsed().as_millis());
+            };
+            tokio::join!(heartbeat, still_live);
+            let check = Instant::now();
+            assert!((expires..expires + LATE).contains(&check));
+            // The unused bind also expired; its 404 here cannot prove revocation.
+            before(check + STEP_TIMEOUT, revoked(web, &old, &cookie, &tag)).await;
+            eprintln!("expiry check ms={}", (check - b).as_millis());
+        }
+
+        let issued = Instant::now();
+        let end = issued + STEP_TIMEOUT;
+        let fresh = before(end, tab.link(5, STORED, GIF, true)).await;
+        assert_eq!(fresh.ttl_ms, 30_000);
+        assert!(fresh.object != old.object);
+        let fresh_tag = before(end, first(fresh.get(web, &cookie), GIF)).await;
+        assert!(fresh_tag != tag);
+        before(end, disconnect(tab)).await;
+        before(end, revoked(web, &fresh, &cookie, &fresh_tag)).await;
+
+        // A Close does not promise a returned permit. Try one replacement once.
+        let open = Instant::now() + STEP_TIMEOUT;
+        let mut next = before(open, Tab::open(web, listener, false)).await;
+        let tail = Instant::now();
+        let end = tail + STEP_TIMEOUT;
+        let same = before(end, next.link(2, STORED, GIF, false)).await;
+        assert_eq!(same.ttl_ms, 30_000);
+        let requested = Instant::now();
+        let other = before(end, next.link(3, "new:0:0", GIF, false)).await;
+        assert_eq!(other.ttl_ms, 30_000);
+        assert!(same.scope != old.scope && other.scope == same.scope);
+        let new_cookie = before(end, same.bind(web)).await;
+        before(end, first(same.get(web, &new_cookie), GIF)).await;
+        let other_tag = before(end, first(other.get(web, &new_cookie), GIF)).await;
+        before(end, revoked(web, &old, &cookie, &tag)).await;
+        let stale = old.get(web, &new_cookie).header("If-None-Match", tag.as_str());
+        before(end, deny(stale)).await;
+        (end, next, requested, other, new_cookie, other_tag, reader)
+    };
+    let (end, mut next, requested, other, new_cookie, other_tag, mut reader) =
+        driving(&mut peers, true, replace).await;
+    assert!(Instant::now() < end);
+    if resume {
+        // At most one already outstanding probe before each FIFO request.
+        // An ordinary pending id suspends probing; its reply resets the probe.
+        let checks = peers.iter_mut().map(|peer| async move {
+            let ping = json!({"id":91,"op":"ping"});
+            let wire = peer.page.seal(channel::Kind::Text, ping.to_string().as_bytes());
+            before(end, peer.page.ws.send(Message::binary(wire))).await.unwrap();
+            let mut msg = before(end, next_message(&mut peer.backend)).await;
+            if let Message::Ping(data) = &msg {
+                assert!(probe(data));
+                before(end, peer.backend.flush()).await.unwrap();
+                msg = before(end, next_message(&mut peer.backend)).await;
             }
+            let Message::Text(text) = msg else {
+                panic!("missing neighbor RPC")
+            };
+            assert!(history_json(&text).as_ref() == Some(&ping));
             let reply = json!({"kind":"response","id":91,"ok":true,"result":{}});
-            peer.send(reply.clone()).await;
-            assert!(peer.receive().await == reply);
-        };
-        tokio::time::timeout(STEP_TIMEOUT, join_all(peers.iter_mut().map(check)))
-            .await
-            .unwrap();
-        expect_full(web, listener).await;
-        let mut rest = Vec::new();
-        tokio::time::timeout(STEP_TIMEOUT, reader.read_to_end(&mut rest))
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(rest == image[GIF.len()..]);
+            before(end, peer.send(reply.clone())).await;
+            let text = before(end, peer.page.next_text()).await;
+            assert!(history_json(&text).as_ref() == Some(&reply));
+            before(end, peer.page.ws.flush()).await.unwrap();
+        });
+        before(end, join_all(checks)).await;
     }
-    drop(reader);
-    revalidate(other.get(web, &new_cookie), &other_tag).await;
-    disconnect(next).await;
-    for peer in peers {
-        disconnect(peer).await;
-    }
+
+    // The independent page ticker can still fire. Never touch the upstream
+    // again before disconnect's first-frame check, including while reading HTTP.
+    let finish = async {
+        if resume {
+            before(end, expect_full(web, listener)).await;
+            let mut rest = Vec::new();
+            before(end, reader.read_to_end(&mut rest)).await.unwrap();
+            assert!(rest == image[GIF.len()..]);
+        }
+        drop(reader);
+        before(end, revalidate(other.get(web, &new_cookie), &other_tag)).await;
+        assert!(requested.elapsed() < LEASE);
+    };
+    let finish = driving(std::slice::from_mut(&mut next), false, finish);
+    before(end, driving(&mut peers, false, finish)).await;
+    let close = |tab| before(end, disconnect(tab));
+    tokio::join!(close(next), before(end, join_all(peers.into_iter().map(close))));
+    assert!(Instant::now() < end);
 }
 
 #[cfg(target_os = "linux")]
 async fn stop_bridge(env: &Env, web: &mut Web, stalled: bool) {
+    stop_bridge_until(env, web, stalled, None).await;
+}
+
+#[cfg(target_os = "linux")]
+async fn stop_bridge_until(
+    env: &Env,
+    web: &mut Web,
+    stalled: bool,
+    window: Option<(Instant, Instant)>,
+) {
     let pid = web.pid();
     assert!(child_pids(pid).is_empty());
     let record = env.state_dir().join(format!("web/instances/{pid}.json"));
     assert!(record.try_exists().unwrap());
     let started = Instant::now();
-    let deadline = (started + STEP_TIMEOUT).into();
+    let mut deadline = started + STEP_TIMEOUT;
+    if let Some((end, quiet_until)) = window {
+        // Recheck *after* the synchronous process and record probes. Don't
+        // signal on a stale heartbeat window or renew the outer deadline.
+        assert!(started < end && deadline < quiet_until);
+        deadline = deadline.min(end);
+    }
     assert!(ref_sys::terminate(pid));
-    let status = tokio::time::timeout_at(deadline, web.wait_exit())
-        .await
-        .unwrap();
+    let status = before(deadline, web.wait_exit()).await;
     let elapsed = started.elapsed();
     assert!(elapsed < STEP_TIMEOUT);
     assert_eq!(status.code(), Some(0));
     assert!(process_gone(pid));
     assert!(!record.try_exists().unwrap());
     let connect = tokio::net::TcpStream::connect((LOOPBACK, web.port));
-    let probe = tokio::time::timeout_at(deadline, connect).await.unwrap();
+    let probe = before(deadline, connect).await;
     assert_eq!(
         probe.unwrap_err().kind(),
         std::io::ErrorKind::ConnectionRefused
@@ -537,64 +623,75 @@ async fn stop_bridge(env: &Env, web: &mut Web, stalled: bool) {
     assert!(!stderr.split_inclusive('\n').any(|s| s == tabs));
     assert!(stderr == if stalled { http } else { "" });
     eprintln!("exit ms={} http_timeouts={warnings}", elapsed.as_millis());
+    assert!(Instant::now() < deadline);
 }
 
 #[cfg(target_os = "linux")]
 async fn stop_while_stalled(env: &Env, mut web: Web, listener: &TcpListener, image: &[u8]) {
     use tokio::io::AsyncReadExt as _;
 
-    let mut tab = Tab::open(&web, listener, false).await;
-    let mut worker = Tab::open(&web, listener, false).await;
-    let old = tab.link(2, STORED, image, false).await;
-    let cookie = old.bind(&web).await;
-    let tag = first(old.get(&web, &cookie), image).await;
-    let mut reader = tokio::time::timeout(STEP_TIMEOUT, stalled_get(&web, &old, &cookie, &tag))
-        .await
-        .unwrap();
-    worker.ask(2, STORED, false).await;
-    worker.answer(2, image).await;
+    // Both ticks start after this anchor. Reserve the whole stop window
+    // before the conservative 27 s boundary; don't drain a stopped socket.
+    let opened = Instant::now();
+    let quiet_until = opened + Duration::from_secs(27);
+    let step = || (Instant::now() + STEP_TIMEOUT).min(quiet_until - STEP_TIMEOUT);
+    let open = opened + STEP_TIMEOUT;
+    let mut tab = before(open, Tab::open(&web, listener, false)).await;
+    let mut worker = before(open, Tab::open(&web, listener, false)).await;
+    let bind = step();
+    let old = before(bind, tab.link(2, STORED, image, false)).await;
+    assert_eq!(old.ttl_ms, 30_000);
+    let cookie = before(bind, old.bind(&web)).await;
+    let tag = before(step(), first(old.get(&web, &cookie), image)).await;
+    let mut reader = before(step(), stalled_get(&web, &old, &cookie, &tag)).await;
+    let answer = step();
+    before(answer, worker.ask(2, STORED, false)).await;
+    before(answer, worker.answer(2, image)).await;
     // Pong fences receipt of the preceding answer, not worker completion.
-    worker
-        .backend
-        .send(Message::Ping(vec![42].into()))
+    let ping = step();
+    before(ping, worker.backend.send(Message::Ping(vec![42].into())))
         .await
         .unwrap();
-    assert!(matches!(next_message(&mut worker.backend).await, Message::Pong(p) if p[..] == [42]));
-    let closes = async {
-        let away = u16::from(CloseCode::Away);
-        assert_eq!(tab.page.next_close().await.0, away);
-        let mut event = worker.page.next_event().await;
+    let pong = before(ping, next_message(&mut worker.backend)).await;
+    assert!(matches!(pong, Message::Pong(p) if p[..] == [42]));
+
+    let end = Instant::now() + STEP_TIMEOUT;
+    assert!(end < quiet_until);
+    let close = async |page: &mut Channel, allow_link: bool| {
+        let mut event = before(end, page.next_event()).await;
         if let Event::Text(ref text) = event {
-            assert!(!text.contains("\"data\""));
-            let frame: Value = serde_json::from_str(text).unwrap();
+            assert!(allow_link);
+            let frame = history_json(text).expect("invalid worker response");
             assert_eq!(frame.as_object().unwrap().len(), 4);
-            assert_eq!(frame["kind"], "response");
-            assert_eq!(frame["id"], 2);
-            assert_eq!(frame["ok"], true);
+            assert!(frame["kind"] == "response" && frame["id"] == 2 && frame["ok"] == true);
             assert_eq!(frame["result"].as_object().unwrap().len(), 1);
-            let link: Link = serde_json::from_value(frame["result"]["image"].clone()).unwrap();
+            let image_link = &frame["result"]["image"];
+            assert_eq!(image_link.as_object().unwrap().len(), 6);
+            let link = Link::deserialize(image_link).unwrap_or_else(|_| panic!("invalid link"));
             for hex in [&link.scope, &link.object, &link.bind] {
                 assert_eq!(hex.len(), 64);
                 assert!(hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
             }
-            assert_eq!(link.size, image.len());
-            assert_eq!(link.mime, "image/gif");
-            assert!((1..=30_000).contains(&link.ttl_ms));
-            event = worker.page.next_event().await;
+            assert!(link.size == image.len() && link.mime == "image/gif");
+            assert_eq!(link.ttl_ms, 30_000);
+            event = before(end, page.next_event()).await;
         }
-        assert!(matches!(event, Event::Close(code, _) if code == away));
+        assert!(matches!(event, Event::Close(1001, reason) if reason == "ref-web is shutting down"));
+        assert!(Instant::now() < end);
     };
-    tokio::time::timeout(STEP_TIMEOUT, async {
-        tokio::join!(stop_bridge(env, &mut web, true), closes);
+    before(end, async {
+        tokio::join!(
+            stop_bridge_until(env, &mut web, true, Some((end, quiet_until))),
+            close(&mut tab.page, false),
+            close(&mut worker.page, true)
+        );
     })
-    .await
-    .unwrap();
+    .await;
 
     // Leave the reader paused until after wait_exit. Require actual truncation.
     let mut rest = Vec::new();
-    let result = tokio::time::timeout(STEP_TIMEOUT, reader.read_to_end(&mut rest))
-        .await
-        .unwrap();
+    let end = Instant::now() + STEP_TIMEOUT;
+    let result = before(end, reader.read_to_end(&mut rest)).await;
     if let Err(e) = result {
         assert_eq!(e.kind(), std::io::ErrorKind::ConnectionReset);
     }
@@ -602,11 +699,34 @@ async fn stop_while_stalled(env: &Env, mut web: Web, listener: &TcpListener, ima
     assert!(delivered < image.len());
     assert!(rest == image[GIF.len()..delivered]);
     eprintln!("HTTP_DRAIN_TIMEOUT delivered={delivered}");
+    assert!(Instant::now() < end);
 }
 
 #[tokio::test]
 async fn slow_get_revocation_replacement_and_shutdown() {
     let _serial = LARGE_CASE.lock().await;
+    // Small controls only. In particular, a positive TTL in the old accepted
+    // range is not enough, and exactly hitting the completion limit is late.
+    let link = json!({
+        "scope":"a".repeat(64), "object":"b".repeat(64), "bind":"c".repeat(64),
+        "size":GIF.len(), "mime":"image/gif", "ttl_ms":30_000
+    });
+    let advertised = |v: &Value| Link::deserialize(v).is_ok_and(|l| l.ttl_ms == 30_000);
+    assert!(advertised(&link));
+    for (key, value) in [("ttl_ms", json!(29_999)), ("data", json!(STANDARD.encode(GIF)))] {
+        let mut wrong = link.clone();
+        wrong[key] = value;
+        assert!(!advertised(&wrong));
+    }
+    let anchor = Instant::now();
+    let expires = anchor + Duration::from_secs(30);
+    let late = expires + Duration::from_secs(3);
+    let check = expires..late;
+    assert!(check.contains(&expires) && !check.contains(&late));
+    assert!(!check.contains(&(expires - Duration::from_nanos(1))));
+    let complete = |at: Instant| at < anchor + STEP_TIMEOUT;
+    assert!(complete(anchor) && !complete(anchor + STEP_TIMEOUT));
+
     let env = Env::new("images-slow-get");
     let (web, listener) = start(&env, &[]).await;
     let mut image = GIF.to_vec();
