@@ -2233,6 +2233,16 @@ pub(crate) mod tests {
             assert!(reply["session"] == json!(info), "switch reply");
             check_switch_note(&draft, &next, first);
 
+            // SetAgent must deliver the full Message/Info prefix before the disk barrier.
+            let mut events = switch_events(&conn, &s.id);
+            let [SessionEvent::Message { message }, rest @ ..] = events.as_slice() else {
+                panic!("switch event order");
+            };
+            let n = if first { 2 } else { 1 };
+            assert!(json!(message) == json!(next.messages[2]) && rest.len() >= n
+                && rest[..n].iter().all(|e| matches!(e, SessionEvent::Info { info: i } if i == &info)),
+                "switch delivery");
+
             // Freeze facts before check_text_save: a failed check can itself
             // set the conflict bit and wake both receivers.
             let disk = switch_disk(&hub, &s.id);
@@ -2254,17 +2264,14 @@ pub(crate) mod tests {
                 assert!(futures_util::poll!(&mut notice).is_pending() && watches() == [0, 0]
                     && exit.count() == 0, "switch premature notice");
             }
-            // Drain only once: an Error may already have reached the queue by
-            // the time SetAgent returns, or arrive after the independent read.
-            let events = switch_events(&conn, &s.id);
-            let [SessionEvent::Message { message }, rest @ ..] = events.as_slice() else {
-                panic!("switch event order");
-            };
-            let n = if first { 2 } else { 1 };
-            assert!(json!(message) == json!(next.messages[2]) && rest.len() == n + usize::from(conflict)
-                && rest[..n].iter().all(|e| matches!(e, SessionEvent::Info { info: i } if i == &info))
-                && (!conflict || matches!(&rest[n], SessionEvent::Error { text } if text == SAVE_CONFLICT)),
-                "switch delivery");
+            // The watcher Error may already be in the first drain. Check the combined tail once.
+            events.extend(switch_events(&conn, &s.id));
+            let tail = &events[1 + n..];
+            assert!(if conflict {
+                matches!(tail, [SessionEvent::Error { text }] if text == SAVE_CONFLICT)
+            } else {
+                tail.is_empty()
+            }, "switch delivery tail");
             assert!(hub.store.check_text_save(base.clone()).is_err() == conflict
                 && base.conflicted() == conflict, "switch postcheck");
             rejected = conflict;
