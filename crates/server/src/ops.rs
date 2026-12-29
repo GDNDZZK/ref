@@ -3933,6 +3933,37 @@ pub(crate) mod tests {
             && e.message == format!("Path is not a goal file of this tool call: {}", paths[1])));
     }
 
+    // Unlike the LG fixtures, the retained tail here is a finished assistant.
+    fn freeze_finished(st: &SessionState, sid: &str) -> Option<Frozen> {
+        use ref_proto::{Message, Part, Role};
+        if st.info.id != sid || st.window_start_seq != 0 || st.history_barrier
+            || st.dup_anchor.is_some() || st.handoff_queue.is_some() || st.run.is_some()
+            || st.closed || st.info.closed_at.is_some() { return None; }
+        let user = |m: &Message, expected: &str| m.role == Role::User && m.source == MessageSource::Human
+            && matches!(m.parts.as_slice(), [Part::Text { text, .. }] if text == expected);
+        let b = match st.messages.as_slice() {
+            [keep, b] if user(keep, "keep") => b,
+            [b] => b,
+            _ => return None,
+        };
+        if b.role != Role::Assistant || b.source != MessageSource::Human || b.time_end.is_none()
+            || st.queue.len() > 1 || st.queue.front().is_some_and(|m| !user(m, "queued")) { return None; }
+        let mut ids = std::collections::HashSet::new();
+        for m in st.messages.iter().chain(&st.queue) {
+            if !crate::store::valid_id(&m.id) || !ids.insert(&m.id) { return None; }
+        }
+        let mut info = st.info.clone();
+        info.live = false;
+        info.attached = 0;
+        info.status = SessionStatus::Idle;
+        info.busy_since = None;
+        Some(Frozen {
+            info, reported: st.reported, context_notice: st.context_notice,
+            model_explicit: st.model_explicit, messages: st.messages.clone(),
+            queue: st.queue.iter().cloned().collect(),
+        })
+    }
+
     // Return true only for a demonstrable bad commit. Keep recording the two
     // entry points independently, even on the pre-fix tree.
     async fn finished_save(text: bool, reopen: bool, truncate: bool, change: &str, checked: bool) -> bool {
@@ -3955,38 +3986,51 @@ pub(crate) mod tests {
         };
         let mut answer = crate::session::new_message(Role::Assistant, MessageSource::Human, vec![part]);
         answer.time_end = Some(answer.time);
-        let original = {
+        let old = {
             let mut st = seed.lock();
-            assert!(st.messages.len() == 1 && st.messages[0].id != answer.id);
+            assert!(st.messages.len() == 1 && st.queue.is_empty() && !st.text_base.conflicted());
             st.messages.push(answer.clone());
-            json!(st.messages)
+            freeze_finished(&st, &seed.id).expect("seed fixture")
         };
+        let original = json!(old.messages);
         persist(&hub, &seed);
         assert!(hub.store.flush().is_ok() && !seed.lock().text_base.conflicted());
-        let mut pending = PendingDb { hub: &hub, db: Some(hub.connect()) };
+        let pending = PendingDb { hub: &hub, db: Some(hub.connect()) };
         let db = pending.db.as_ref().expect("independent connection");
-        check_disk(db, &seed);
-        let s = if reopen {
+        let read = |sid: &str| -> Rows {
+            let tx = db.unchecked_transaction().ok().expect("read begin");
+            let rows = disk(&tx, sid);
+            assert!(tx.commit().is_ok(), "read commit");
+            rows
+        };
+        let seeded = read(&seed.id);
+        assert!(matches_rows(&seeded, &old), "seed rows");
+        let (s, before) = if reopen {
             close_history(&hub, &seed).await;
             let live = get_or_load(&hub, &seed.id).await.ok().expect("reopen");
             assert!(!Arc::ptr_eq(&live, &seed) && hub.store.flush().is_ok());
-            check_disk(db, &live);
-            live
-        } else { seed.clone() };
-        let before = disk(db, &s.id);
+            let reopened = {
+                let st = live.lock();
+                assert!(!st.text_base.conflicted() && st.queue.is_empty() && json!(st.messages) == original);
+                freeze_finished(&st, &seed.id).expect("reopen fixture")
+            };
+            let rows = read(&seed.id);
+            assert!(matches_rows(&rows, &reopened), "reopen rows");
+            (live, rows)
+        } else { (seed.clone(), seeded) };
         let conn = hub.add_conn();
         conn.lock().hello = true;
         conn.lock().watch.insert(s.id.clone());
         if change == "goal" { check_goal_pair(&hub, &conn, &s, &answer.id, &paths).await; }
         let control = change == "same";
-        let (base, draft) = {
+        let (base, mut want) = {
             let mut st = s.lock();
             assert!(registered(&hub, &s) && !st.closed && !st.text_base.conflicted() && st.info.closed_at.is_none());
             assert!(st.window_start_seq == 0 && st.run.is_none() && st.queue.is_empty() && st.handoff_queue.is_none());
             assert!(json!(st.messages) == original);
             if truncate { st.messages.remove(0); }
             let b = st.messages.last_mut().expect("retained");
-            assert!(b.id == answer.id);
+            assert!(b.id == answer.id && b.parts.len() == 1 && json!(b) == json!(answer));
             match change {
                 "same" => {}
                 "text" => b.parts[0] = Part::Text { text: "new".into(), time: 1 },
@@ -4004,13 +4048,18 @@ pub(crate) mod tests {
                 }
                 _ => unreachable!(),
             }
-            assert!((json!(b) == json!(answer)) == control);
+            assert!(b.id == answer.id && (json!(b) == json!(answer)) == control);
             if control && !checked {
                 st.queue.push_back(user_message(MessageSource::Human, "queued".into(), vec![]));
             }
             assert!(st.persisted_locked().is_some());
-            (st.text_base.clone(), json!(st.messages))
+            let want = freeze_finished(&st, &s.id).expect("target fixture");
+            assert!(want.messages.len() == 2 - usize::from(truncate));
+            assert!(want.queue.len() == usize::from(control && !checked)
+                && want.queue.iter().all(|q| old.messages.iter().all(|m| m.id != q.id)));
+            (st.text_base.clone(), want)
         };
+        let draft = json!(want.messages);
         let gate = |point| arm(&hub.store.path, &s.id, point);
         let ordinary = gate(FP::LiveStart);
         let close = gate(FP::CheckedStart);
@@ -4020,7 +4069,10 @@ pub(crate) mod tests {
         if !checked {
             persist(&hub, &s);
             assert!(hub.store.flush().is_ok() && ordinary.count() == 1 && close.count() == 0);
-            if control { check_disk(db, &s); }
+            if control {
+                let saved = read(&s.id);
+                assert!(!base.conflicted() && saved != before && matches_rows(&saved, &want), "queued rows");
+            }
         }
         let invoke_close = checked || control;
         let success = if invoke_close {
@@ -4038,12 +4090,17 @@ pub(crate) mod tests {
         assert!(ordinary.count() == usize::from(!checked));
         if success {
             assert!(!base.conflicted() && registered(&hub, &s) != invoke_close);
-            assert!(s.info().closed_at.is_some() == invoke_close && s.lock().closed == invoke_close);
-            check_disk(db, &s);
-            assert!(disk(db, &s.id) != before);
+            {
+                let st = s.lock();
+                assert!(Arc::ptr_eq(&st.text_base, &base) && st.closed == invoke_close);
+                assert!(st.info.closed_at.is_some() == invoke_close);
+                if invoke_close { want.info.closed_at = st.info.closed_at; }
+            }
+            let after = read(&s.id);
+            assert!(after != before && matches_rows(&after, &want), "committed rows");
         } else {
             assert!(!control && staged.count() == 0 && base.conflicted());
-            assert!(registered(&hub, &s) && disk(db, &s.id) == before);
+            assert!(registered(&hub, &s) && read(&s.id) == before, "rejected rows");
             exit.wait().await;
             let st = s.lock();
             assert!(!st.closed && st.info.closed_at.is_none() && Arc::ptr_eq(&st.text_base, &base));
@@ -4061,7 +4118,7 @@ pub(crate) mod tests {
                 change: Some(HistoryChange::Upserted { session }), .. } if session.id == s.id)));
             let copy = crate::api::handle(&hub, &conn, attach_req(&s, true)).await.ok().expect("copy draft");
             assert!(copy["snapshot"]["messages"] == draft);
-            assert!(hub.store.flush().is_ok() && disk(db, &s.id) == before);
+            assert!(hub.store.flush().is_ok() && read(&s.id) == before, "copied rows");
             if change == "goal" {
                 // Only after proving failure and copyability, isolate the artificial
                 // live edit. The host removal is NOT a successful Close.
@@ -4073,11 +4130,10 @@ pub(crate) mod tests {
                 fresh.lock().hello = true;
                 check_goal_pair(&hub, &fresh, &reader, &answer.id, &paths).await;
                 hub.remove_conn(fresh.id);
-                assert!(hub.store.flush().is_ok() && disk(db, &s.id) == before);
+                assert!(hub.store.flush().is_ok() && read(&s.id) == before, "isolated rows");
             }
         }
         if !conn.kill.is_cancelled() { hub.remove_conn(conn.id); }
-        hub.close_db(pending.db.take().expect("independent connection"));
         success && !control
     }
 
