@@ -2042,6 +2042,209 @@ private slots:
 		QCOMPARE(f.calls(f.preview), previews);
 	}
 
+	void loadFileRechecksAfterClear_data()
+	{
+		scenarios({"write-first", "read-first", "correctable", "locked", "roundtrip", "ordinary"});
+	}
+
+	void loadFileRechecksAfterClear()
+	{
+		QFETCH(QString, scenario);
+		DispatchFixture f;
+		f.load(f.base, {change(u"n"_s, u"N"_s), change(u"y"_s, u"Y"_s)});
+		QVERIFY(!QTest::currentTestFailed());
+		auto& e = f.editor;
+		const auto read = u"get_config_files"_s;
+		QCOMPARE(f.calls(read), 1);
+		QJsonObject initial;
+		for(const auto& request : f.fake.requests())
+		{
+			if(request.value(u"op"_s) == read)
+				initial = request;
+		}
+		QVERIFY(!initial.value(u"cwd"_s).toString().isEmpty());
+		e.resetOverrides({}, false);
+		QVERIFY(!e.errorText().isEmpty() && !e.isDirty() && e.canEdit() && !e.isBusy());
+		QCOMPARE(f.calls(f.preview), 0);
+		const bool ordinary = scenario == "ordinary"_L1;
+		const bool roundtrip = scenario == "roundtrip"_L1;
+		const bool write = !ordinary && !roundtrip;
+		const bool locked = scenario == "locked"_L1;
+		const bool refused = locked || scenario == "correctable"_L1;
+		const auto revision = f.stub.revision(f.file);
+		const auto version = e.draftSerial();
+		const auto draft = uR"({"n":2,"y":3,"x":1})"_s;
+		const auto later = uR"({"n":2,"y":4,"x":1})"_s;
+		const auto base = f.fake.requests().size();
+		const auto answer = f.fake.onRequest;
+		QList<QJsonObject> held;
+		int barriers = 0, clears = 0;
+		bool idle = false, edited = false, claimed = false;
+		QVariantList marks;
+		QSignalSpy files(&e, &Editor::filesChanged);
+		QString trace;
+		QObject observer;
+		connect(&e, &Editor::busyStateChanged, &observer, [&] {
+			trace += e.isSaving() && e.isLoading() ? u'B' : e.isSaving() ? u'S' : e.isLoading() ? u'L' : u'-';
+		});
+		connect(&e, &Editor::saved, &observer, [&] { trace += u'+'; });
+		connect(&e, &Editor::saveFailed, &observer, [&] { trace += u'!'; });
+		connect(&e, &Editor::toastRequested, &observer, [&](const QString& level) { trace += level == "info"_L1 ? u'i' : u'?'; });
+		QMetaObject::Connection clear;
+		const auto cleanup = qScopeGuard([&] {
+			disconnect(clear);
+			disconnect(&e, nullptr, &observer, nullptr);
+			f.fake.onRequest = answer;
+		});
+		f.fake.onRequest = [&](const QJsonObject& request) {
+			const auto op = request.value(u"op"_s).toString();
+			if(op == f.write || (op == read && request.contains(u"cwd"_s)))
+				held.append(request);
+			else
+				answer(request);
+		};
+		clear = connect(&e, &Editor::errorTextChanged, &e, [&] {
+			if(!e.errorText().isEmpty())
+				return;
+			disconnect(clear);
+			++clears;
+			idle = !e.isBusy() && !e.isLoading() && !e.isSaving() && !e.isDirty() && e.canEdit();
+			if(ordinary)
+				return;
+			e.setRawText(draft);
+			edited = e.canEdit() && e.isDirty() && e.parseError().isEmpty() && e.draftSerial() > version;
+			marks = e.subscriptionChanges();
+			if(roundtrip)
+			{
+				e.setRawText(f.base);
+				return;
+			}
+			e.save();
+			claimed = e.isSaving() && e.isBusy() && !e.isLoading();
+		});
+
+		// A barrier is a named Get without cwd on the same connection. It is
+		// never owned by the editor and must not be counted as a business read.
+		const auto sync = [&] {
+			++barriers;
+			f.barrier();
+			return !QTest::currentTestFailed();
+		};
+		const auto traffic = [&] {
+			QList<QJsonObject> business;
+			QList<QJsonValue> ids;
+			int observed = 0;
+			for(const auto& r : f.fake.requests().mid(base))
+			{
+				const auto op = r.value(u"op"_s).toString();
+				if(op != read && op != f.write)
+					continue;
+				const auto id = r.value(u"id"_s);
+				if(id.isUndefined() || ids.contains(id) || r.value(u"file"_s) != f.file)
+					return std::optional<QList<QJsonObject>>{};
+				ids.append(id);
+				if(op == read && !r.contains(u"cwd"_s))
+					++observed;
+				else if(r.value(u"cwd"_s) == initial.value(u"cwd"_s))
+					business.append(r);
+				else
+					return std::optional<QList<QJsonObject>>{};
+			}
+			return observed == barriers ? std::optional{business} : std::nullopt;
+		};
+
+		e.loadFile(e.selectedFile());
+		const bool saving = e.isSaving(), loading = e.isLoading();
+		if(!sync())
+			return;
+		f.fake.onRequest = answer;
+		const auto before = f.stub.snapshot(f.file);
+		auto replies = held;
+		if(scenario == "read-first"_L1)
+			std::reverse(replies.begin(), replies.end());
+		// Answer exactly the packets received, including the old tree's stray
+		// Get. Its contents must not depend on whether Save was answered first.
+		for(const auto& r : std::as_const(replies))
+		{
+			if(r.value(u"op"_s) == read)
+				f.fake.respond(r, before);
+			else if(refused)
+				f.fake.fail(r, u"refused"_s, locked ? u"config_unavailable"_s : u"invalid_reset"_s);
+			else
+				answer(r);
+			if(!sync())
+				return;
+		}
+		QCOMPARE(clears, 1);
+		QVERIFY(idle && (ordinary || edited) && claimed == write);
+		const auto received = traffic();
+		QVERIFY(received && *received == held);
+		if(write)
+			QVERIFY(!held.isEmpty() && held.first().value(u"op"_s) == f.write);
+		QCOMPARE(saving, write);
+		QCOMPARE(loading, ordinary);
+		const auto expected = ordinary ? u"L-"_s : roundtrip ? QString() : refused ? u"S!-"_s : u"S-+i"_s;
+		QCOMPARE(trace, expected);
+		QCOMPARE(held.size(), int(write || ordinary));
+		QCOMPARE(f.calls(f.preview), 0);
+		QCOMPARE(f.calls(f.write), int(write));
+		QCOMPARE(f.calls(read), 1 + barriers + int(ordinary));
+		QVERIFY(!e.isBusy() && !e.isLoading() && !e.isSaving());
+		QCOMPARE(files.size(), int(ordinary || (write && !refused)));
+		QCOMPARE(f.saved.size(), int(write && !refused));
+		QCOMPARE(f.failed.size(), int(refused));
+		QCOMPARE(f.toast.size(), int(write && !refused));
+		QCOMPARE(e.canEdit(), !locked);
+		QCOMPARE(e.isDirty(), refused);
+		QCOMPARE(e.errorText().isEmpty(), !refused);
+		QVERIFY(e.selectedFile() == f.file && e.rawText() == (write ? draft : f.base));
+		if(!write)
+		{
+			QVERIFY(e.draftSerial() > version);
+			QVERIFY(!ordinary || held.first().value(u"op"_s) == read);
+			return;
+		}
+		const auto first = held.first();
+		QVERIFY(first.value(u"content"_s) == draft && first.value(u"expected_revision"_s) == revision);
+		QVERIFY(!first.contains(u"release_ids"_s) && e.subscriptionChanges() == marks);
+		const auto next = f.stub.revision(f.file);
+		QCOMPARE(next == revision, refused);
+		if(locked)
+		{
+			e.save();
+			if(!sync())
+				return;
+			QCOMPARE(f.calls(f.write), 1);
+			QCOMPARE(f.failed.size(), 2);
+			QVERIFY(!e.canEdit() && e.isDirty() && !e.isBusy() && e.rawText() == draft);
+			e.discard();
+			QVERIFY(!e.canEdit() && !e.isDirty() && e.rawText() == f.base);
+			e.loadFile(e.selectedFile());
+			if(!sync())
+				return;
+			QCOMPARE(files.size(), 1);
+			QVERIFY(e.canEdit() && !e.isBusy() && !e.isDirty() && e.rawText() == f.base);
+		}
+		e.setRawText(later);
+		QVERIFY(e.isDirty() && e.canEdit() && e.parseError().isEmpty());
+		e.save();
+		if(!sync())
+			return;
+		const auto all = traffic();
+		QVERIFY(all && all->size() == 2 + int(locked));
+		QVERIFY(all->first() == first && (!locked || all->at(1).value(u"op"_s) == read));
+		const auto second = all->last();
+		QVERIFY(second.value(u"op"_s) == f.write && second.value(u"expected_revision"_s) == next);
+		QVERIFY(second.value(u"content"_s) == later && !second.contains(u"release_ids"_s));
+		QCOMPARE(f.calls(read), 1 + barriers + int(locked));
+		QCOMPARE(f.calls(f.write), 2);
+		QCOMPARE(f.calls(f.preview), 0);
+		QCOMPARE(f.saved.size(), refused ? 1 : 2);
+		QCOMPARE(f.failed.size(), int(refused) + int(locked));
+		QCOMPARE(trace, expected + (locked ? u"!L-"_s : QString()) + u"S-+i"_s);
+		QVERIFY(e.canEdit() && !e.isDirty() && !e.isBusy() && e.rawText() == later && e.errorText().isEmpty());
+	}
+
 	void saveRechecksBeforeDispatch_data()
 	{
 		scenarios({"discard", "equal", "local", "error-discard", "roundtrip", "mode", "history", "reset", "state",
