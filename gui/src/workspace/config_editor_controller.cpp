@@ -521,12 +521,24 @@ void ConfigEditorController::loadFile(const QString& fileName)
 	{
 		return;
 	}
-	if(fileName.trimmed().isEmpty())
+	const QString target = fileName.trimmed();
+	if(target.isEmpty())
 	{
 		return;
 	}
+	// Clearing an error can synchronously dispatch a write or replace the draft.
+	// Don't claim a fetch serial on return from a superseded load.
+	const QPointer<ConfigEditorController> self(this);
+	const int epoch = m_mutationEpoch, serial = m_fetchSerial;
+	const auto version = m_draftSerial;
+	const auto cwd = optionalCwd();
 	setErrorText({});
-	fetchTask(fileName.trimmed(), false);
+	if(!self || epoch != m_mutationEpoch || serial != m_fetchSerial || version != m_draftSerial
+	   || cwd != optionalCwd() || !writable() || m_dirty || m_saving || m_resetReview)
+	{
+		return;
+	}
+	fetchTask(target, false);
 }
 
 void ConfigEditorController::save()
