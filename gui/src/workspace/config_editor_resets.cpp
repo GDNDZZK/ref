@@ -607,7 +607,7 @@ QString ConfigEditorController::editError(const QString& code) const
 	return tr("Configuration is stale or unavailable. Keep a copy of your draft and reload.");
 }
 
-void ConfigEditorController::restoreSavedEdits()
+bool ConfigEditorController::restoreSavedEdits()
 {
 	m_releaseIds.clear();
 	m_anchor.reset();
@@ -622,22 +622,32 @@ void ConfigEditorController::restoreSavedEdits()
 	m_anchorChanges = m_edits ? m_edits->changes : QList<proto::ConfigChange>{};
 	m_changes = m_anchorChanges;
 	m_selectionStart = m_selectionEnd = 0;
-	clearDraftSteps();
+	return clearDraftSteps();
 }
 
 void ConfigEditorController::clearResetHistory()
 {
 	m_knownPaths.clear();
-	clearDraftSteps();
+	const bool revoked = clearDraftSteps();
+	const QPointer<ConfigEditorController> self(this);
+	if(revoked)
+	{
+		emit busyStateChanged();
+	}
+	if(self)
+	{
+		emit draftEditsChanged();
+	}
 }
 
-void ConfigEditorController::clearDraftSteps()
+bool ConfigEditorController::clearDraftSteps()
 {
 	++m_draftSerial;
-	clearReview();
+	const bool revoked = m_resetReview.has_value();
+	m_resetReview.reset();
 	m_undo.clear();
 	m_redo.clear();
-	emit draftEditsChanged();
+	return revoked;
 }
 
 void ConfigEditorController::updateChanges(bool branch)

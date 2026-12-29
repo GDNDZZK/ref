@@ -5,6 +5,7 @@
 #include <QJsonValue>
 #include <QPointer>
 #include <QSet>
+#include <QSignalBlocker>
 #include <QUrl>
 #include <algorithm>
 #include <cmath>
@@ -467,25 +468,22 @@ ConfigEditorController::ConfigEditorController(Connection& connection, BackendCo
 	, m_backendConfig(backendConfig)
 {
 	connect(&m_connection, &Connection::stateChanged, this, [this] {
+		const auto before = beforeInstall();
 		const bool wasSaving = m_saving;
-		if(m_loaded || isBusy())
+		const bool busy = isBusy();
+		++m_fetchSerial;
+		++m_mutationEpoch;
+		++m_draftSerial;
+		if(m_loaded || busy)
 		{
-			setErrorText(editError(wasSaving ? u"config_commit_unknown"_s : QString()));
+			m_errorText = editError(wasSaving ? u"config_commit_unknown"_s : QString());
 		}
 		m_loaded = false;
 		m_knownPaths.clear();
 		m_savedBinding.reset();
-		++m_fetchSerial;
-		++m_mutationEpoch;
-		clearReview();
-		setLoading(false);
-		setSaving(false);
-		if(wasSaving)
-		{
-			emit saveFailed();
-		}
-		++m_draftSerial;
-		emit draftEditsChanged();
+		m_resetReview.reset();
+		m_loading = m_saving = false;
+		notifyInstalled(before, Installation::Disconnected, busy, wasSaving);
 	});
 }
 
@@ -560,31 +558,100 @@ void ConfigEditorController::save()
 	saveTask(m_selectedFile, std::move(contentToSave), wasSubscribed);
 }
 
+ConfigEditorController::BeforeInstall ConfigEditorController::beforeInstall() const
+{
+	return {m_errorText, m_parseError, m_mode, m_dirty};
+}
+
+void ConfigEditorController::notifyInstalled(const BeforeInstall& before, Installation kind, bool busyChanged, bool failed)
+{
+	const QPointer<ConfigEditorController> self(this);
+	const int epoch = m_mutationEpoch, serial = m_fetchSerial;
+	const auto version = m_draftSerial;
+	// Retire the old continuation first. Property invalidations have no payload:
+	// even if a direct slot edits again, observers must see the live values.
+	if(failed)
+	{
+		emit saveFailed();
+	}
+	if(self && busyChanged)
+	{
+		emit busyStateChanged();
+	}
+	if(self && before.parseError != m_parseError)
+	{
+		emit parseErrorChanged();
+	}
+	if(self && before.error != m_errorText)
+	{
+		emit errorTextChanged();
+	}
+	if(self && before.dirty != m_dirty)
+	{
+		emit dirtyChanged();
+	}
+	if(self)
+	{
+		emit draftEditsChanged();
+	}
+	if(!self || kind == Installation::Disconnected)
+	{
+		return;
+	}
+	if(before.mode != m_mode)
+	{
+		emit modeChanged();
+	}
+	if(kind != Installation::Discard && self)
+	{
+		emit filesChanged();
+		if(self)
+		{
+			emit envStatusChanged();
+		}
+	}
+	if(self)
+	{
+		emit parsedChanged();
+	}
+	if(self)
+	{
+		emit rawTextChanged();
+	}
+	if(self && kind == Installation::Discard && epoch == m_mutationEpoch && serial == m_fetchSerial && version == m_draftSerial)
+	{
+		emit draftReplaced(0, 0);
+	}
+}
+
 void ConfigEditorController::discard()
 {
-	m_rawText = m_baselineRawText;
-	if(m_hasValidBaseline)
+	const auto before = beforeInstall();
+	bool revoked;
 	{
-		m_patcher.setOrderedRoot(m_baselineRoot);
-		setParseError({});
+		const QSignalBlocker blocker(this);
+		m_rawText = m_baselineRawText;
+		if(m_hasValidBaseline)
+		{
+			m_patcher.setOrderedRoot(m_baselineRoot);
+			setParseError({});
+		}
+		else
+		{
+			m_patcher.setOrderedRoot({});
+			const auto reparsed = ConfigJsonPatcher::parseJsonc(m_baselineRawText);
+			setParseError(reparsed ? QString() : reparsed.error().message);
+		}
+		++m_revision;
+		setErrorText({});
+		revoked = restoreSavedEdits();
+		updateDirty(false);
+		if(m_selectedFileSubscribed && !visualRoundTripSafe(m_rawText))
+		{
+			m_mode = u"json"_s;
+		}
 	}
-	else
-	{
-		m_patcher.setOrderedRoot({});
-		const auto reparsed = ConfigJsonPatcher::parseJsonc(m_baselineRawText);
-		setParseError(reparsed ? QString() : reparsed.error().message);
-	}
-	++m_revision;
-	setErrorText({});
-	restoreSavedEdits();
-	updateDirty(false);
-	if(m_selectedFileSubscribed && !visualRoundTripSafe(m_rawText))
-	{
-		setMode(u"json"_s);
-	}
-	emit parsedChanged();
-	emit rawTextChanged();
-	emit draftReplaced(0, 0);
+	notifyInstalled(before, Installation::Discard, revoked);
 }
 
 void ConfigEditorController::createProfile(const QString& label, bool cloneCurrent, const QString& file)
@@ -1332,6 +1399,7 @@ QVariantList ConfigEditorController::variantOptions(const QString& modelRef) con
 
 void ConfigEditorController::applyServerInfo(const proto::ConfigFilesInfo& info, bool resetModeOnValid)
 {
+	const auto before = beforeInstall();
 	m_loaded = false;
 	m_knownPaths.clear();
 	m_savedBinding.reset();
@@ -1387,37 +1455,28 @@ void ConfigEditorController::applyServerInfo(const proto::ConfigFilesInfo& info,
 	{
 		m_baselineRoot = parsed ? parsed->orderedRoot() : OrderedJsonObject::fromJsonObject(info.parsed.toObject());
 		m_patcher.setOrderedRoot(m_baselineRoot);
-		setParseError({});
+		m_parseError.clear();
 		if(m_selectedFileSubscribed && !visualRoundTripSafe(info.rawText))
 		{
 			m_mode = u"json"_s;
-			emit modeChanged();
 		}
 		else if(resetModeOnValid && m_mode != "visual"_L1)
 		{
 			m_mode = u"visual"_s;
-			emit modeChanged();
 		}
 	}
 	else
 	{
 		m_baselineRoot = {};
 		m_patcher.setOrderedRoot({});
-		setParseError(info.parseError.value_or(tr("Configuration root must be a JSON object.")));
-		if(m_mode != "json"_L1)
-		{
-			m_mode = u"json"_s;
-			emit modeChanged();
-		}
+		m_parseError = info.parseError.value_or(tr("Configuration root must be a JSON object."));
+		m_mode = u"json"_s;
 	}
 
 	++m_revision;
-	restoreSavedEdits();
-	updateDirty(false);
-	emit filesChanged();
-	emit envStatusChanged();
-	emit parsedChanged();
-	emit rawTextChanged();
+	const bool revoked = restoreSavedEdits();
+	m_dirty = false;
+	notifyInstalled(before, Installation::Baseline, revoked);
 }
 
 void ConfigEditorController::afterPatcherMutated()
@@ -1903,16 +1962,16 @@ QCoro::Task<> ConfigEditorController::reloadTask()
 
 void ConfigEditorController::reset()
 {
+	const auto before = beforeInstall();
+	const bool busy = isBusy();
 	m_loaded = false;
 	m_knownPaths.clear();
 	m_savedBinding.reset();
 	++m_fetchSerial;
 	++m_mutationEpoch;
-	clearReview();
-	setLoading(false);
-	setSaving(false);
-	setErrorText({});
-	setParseError({});
+	m_loading = m_saving = false;
+	m_errorText.clear();
+	m_parseError.clear();
 	m_cwd.clear();
 	m_configDir.clear();
 	m_files.clear();
@@ -1935,11 +1994,8 @@ void ConfigEditorController::reset()
 	m_rawText = m_baselineRawText;
 	++m_revision;
 	restoreSavedEdits();
-	updateDirty(false);
-	emit filesChanged();
-	emit envStatusChanged();
-	emit rawTextChanged();
-	emit parsedChanged();
+	m_dirty = false;
+	notifyInstalled(before, Installation::Reset, busy);
 }
 
 } // namespace refgui::workspace

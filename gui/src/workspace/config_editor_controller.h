@@ -236,8 +236,16 @@ private:
 	void clearReview();
 	DraftState draft() const;
 	void restoreDraft(const DraftState& state, const OrderedJsonObject& root);
-	void restoreSavedEdits();
-	void clearDraftSteps();
+	bool restoreSavedEdits();
+	bool clearDraftSteps();
+	enum class Installation { Discard, Baseline, Reset, Disconnected };
+	struct BeforeInstall
+	{
+		QString error, parseError, mode;
+		bool dirty;
+	};
+	BeforeInstall beforeInstall() const;
+	void notifyInstalled(const BeforeInstall& before, Installation kind, bool busyChanged, bool failed = false);
 	void updateChanges(bool branch = true);
 	bool visualRoundTripSafe(QStringView raw) const;
 	std::optional<QString> expectedRevision() const;
