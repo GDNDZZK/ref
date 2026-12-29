@@ -38,6 +38,10 @@ var
 #ifdef RefSetupTest
   PathRechecking: Boolean;
 #endif
+#if defined(RefSetupTest) && defined(RefSetupPathEdges)
+  S4Mode, S4Events: Cardinal;
+  S4Reading: Boolean;
+#endif
 
 function PathOpenKey(Key: HKEY; Subkey: String; Options, Access: Cardinal;
   var Handle: HKEY): Integer;
@@ -90,6 +94,75 @@ begin
       'PATH 过长。请缩短后重试。'));
 end;
 
+#if defined(RefSetupTest) && defined(RefSetupPathEdges)
+procedure S4Arm;
+begin
+  S4Reading := False;
+  S4Events := 0;
+  if not RegQueryDWordValue(HKCU, PathTestKey, 'S4Mode', S4Mode) then S4Mode := 0;
+  if S4Mode > 18 then S4Mode := 0;
+  if S4Mode <> 0 then
+    if RegValueExists(HKCU, PathTestKey, 'S4Events') then S4Events := 8388608;
+end;
+
+procedure S4Note(Event: Cardinal);
+var
+  Classification, Prefix: Cardinal;
+  Valid: Boolean;
+begin
+  if S4Mode = 0 then Exit;
+  case S4Mode of
+    1, 2: Classification := 4;
+    3, 4, 5, 6, 7: Classification := 8;
+    8, 10, 11: Classification := 32;
+    9: Classification := 16;
+    12, 13, 14: Classification := 64;
+    15: Classification := 128;
+    16: Classification := 256;
+    17: Classification := 512;
+    18: Classification := 1024;
+  else
+    Classification := 0;
+  end;
+  if S4Mode >= 15 then Prefix := 2 else Prefix := 0;
+  { Only switch -> classification -> completion, omitting switch for 1..14. }
+  if Event = 1 then
+    Valid := not S4Reading and (S4Events = Prefix + Classification)
+  else if Event = 2 then
+    Valid := S4Reading and (Prefix = 2) and (S4Events = 0)
+  else
+    Valid := S4Reading and (Event = Classification) and (S4Events = Prefix);
+  if Valid then S4Events := S4Events or Event else S4Events := 8388608;
+  { Never let an observation error stand in for a product exception. }
+  try
+    if not RegWriteDWordValue(HKCU, PathTestKey, 'S4Events', S4Events) then
+      S4Events := 8388608;
+  except
+    S4Events := 8388608;
+  end;
+end;
+
+procedure S4BetweenReads;
+var
+  Changed: Boolean;
+begin
+  if not S4Reading or (S4Mode < 15) then Exit;
+  if S4Events <> 0 then begin
+    S4Note(8388608);
+    Exit;
+  end;
+  case S4Mode of
+    15: Changed := RegWriteExpandStringValue(HKCU, PathUserKey, 'Path', 'AB');
+    16: Changed := RegWriteStringValue(HKCU, PathUserKey, 'Path', 'A');
+    17: Changed := RegWriteStringValue(HKCU, PathUserKey, 'Path', 'ABC');
+    18: Changed := RegDeleteValue(HKCU, PathUserKey, 'Path');
+  else
+    Changed := False;
+  end;
+  if Changed then S4Note(2) else S4Note(8388608);
+end;
+#endif
+
 function PathReadVariable(UserScope: Boolean; Name: String): TPathValue;
 var
   Key, Handle: HKEY;
@@ -110,7 +183,14 @@ begin
   Result.Kind := 0;
   Result.Raw := '';
   Status := PathOpenKey(Key, Subkey, 0, PathQueryAccess, Handle);
-  if Status = PathNotFound then Exit;
+  if Status = PathNotFound then begin
+#if defined(RefSetupTest) && defined(RefSetupPathEdges)
+    if S4Reading then begin
+      if S4Mode = 1 then S4Note(4) else S4Note(8388608);
+    end;
+#endif
+    Exit;
+  end;
   if Status <> 0 then RaiseException('PATH: ' + SysErrorMessage(Status));
   try
     { Query the stored bytes: RegGetValueW can reserve or supply a terminator. }
@@ -119,25 +199,88 @@ begin
     Capacity := 0;
     Bytes := 0;
     Status := PathQuerySize(Handle, Name, 0, Kind, 0, Capacity);
+#if defined(RefSetupTest) && defined(RefSetupPathEdges)
+    if S4Reading and (Status = PathNotFound) then begin
+      if S4Mode = 2 then S4Note(4) else S4Note(8388608);
+    end;
+#endif
     if Status <> PathNotFound then begin
       if Status <> 0 then RaiseException('PATH: ' + SysErrorMessage(Status));
-      if (Kind <> PathString) and (Kind <> PathExpandString) then PathInvalid;
-      if (Capacity < 2) or (Capacity mod 2 <> 0) then PathInvalid;
-      if Capacity > 2 * PathMaxUnits then PathCheckSize(PathMaxUnits);
+      if (Kind <> PathString) and (Kind <> PathExpandString) then begin
+#if defined(RefSetupTest) && defined(RefSetupPathEdges)
+        if S4Reading then begin
+          if (Kind = 4) and (Capacity = 4) then S4Note(16) else S4Note(8388608);
+        end;
+#endif
+        PathInvalid;
+      end;
+      if (Capacity < 2) or (Capacity mod 2 <> 0) then begin
+#if defined(RefSetupTest) && defined(RefSetupPathEdges)
+        if S4Reading then begin
+          if (Kind = 1) and (((S4Mode = 10) and (Capacity = 0)) or
+            ((S4Mode = 11) and (Capacity = 3))) then S4Note(32) else S4Note(8388608);
+        end;
+#endif
+        PathInvalid;
+      end;
+      if Capacity > 2 * PathMaxUnits then begin
+#if defined(RefSetupTest) && defined(RefSetupPathEdges)
+        if S4Reading then begin
+          if (S4Mode = 8) and (Kind = 1) and (Capacity = 65536) then
+            S4Note(32) else S4Note(8388608);
+        end;
+#endif
+        PathCheckSize(PathMaxUnits);
+      end;
 
       SetLength(Buffer, Capacity div 2);
       Bytes := Capacity;
+#if defined(RefSetupTest) && defined(RefSetupPathEdges)
+      if S4Reading and (S4Mode >= 15) then begin
+        if UserScope and (Name = 'Path') and (Kind = 1) and (Capacity = 6) then
+          S4BetweenReads
+        else
+          S4Note(8388608);
+      end;
+#endif
       Status := PathQueryData(Handle, Name, 0, DataKind, Buffer, Bytes);
-      if Status <> 0 then RaiseException('PATH: ' + SysErrorMessage(Status));
-      if (Kind <> DataKind) or (Bytes <> Capacity) then PathInvalid;
+      if Status <> 0 then begin
+#if defined(RefSetupTest) && defined(RefSetupPathEdges)
+        if S4Reading then begin
+          if Status = 234 then S4Note(512)
+          else if Status = PathNotFound then S4Note(1024);
+        end;
+#endif
+        RaiseException('PATH: ' + SysErrorMessage(Status));
+      end;
+      if (Kind <> DataKind) or (Bytes <> Capacity) then begin
+#if defined(RefSetupTest) && defined(RefSetupPathEdges)
+        if S4Reading then begin
+          if (DataKind = 2) and (Bytes = Capacity) then S4Note(128)
+          else if (Kind = DataKind) and (Bytes = 4) then S4Note(256);
+        end;
+#endif
+        PathInvalid;
+      end;
       if Length(Buffer) <> Capacity div 2 then PathInvalid;
-      if Pos(#0, Buffer) <> Length(Buffer) then PathInvalid;
+      if Pos(#0, Buffer) <> Length(Buffer) then begin
+#if defined(RefSetupTest) && defined(RefSetupPathEdges)
+        if S4Reading then S4Note(64);
+#endif
+        PathInvalid;
+      end;
       Result.Raw := Copy(Buffer, 1, Length(Buffer) - 1);
       Result.Kind := Kind;
       Result.Exists := True;
+#if defined(RefSetupTest) && defined(RefSetupPathEdges)
+      if S4Reading then S4Note(8);
+#endif
     end;
   finally
     CloseStatus := PathCloseKey(Handle);
+#if defined(RefSetupTest) && defined(RefSetupPathEdges)
+    if S4Reading and (CloseStatus <> 0) then S4Note(8388608);
+#endif
   end;
   if CloseStatus <> 0 then RaiseException('PATH: ' + SysErrorMessage(CloseStatus));
 end;
@@ -146,6 +289,43 @@ function ReadPath(UserScope: Boolean): TPathValue;
 begin
   Result := PathReadVariable(UserScope, 'Path');
 end;
+
+#if defined(RefSetupTest) && defined(RefSetupPathEdges)
+function S4ReadProbe: Boolean;
+var
+  Value: TPathValue;
+  Rejected, Matches: Boolean;
+begin
+  Result := (S4Mode >= 1) and (S4Mode <= 18);
+  if not Result then Exit;
+  Rejected := False;
+  S4Reading := True;
+  try
+    try
+      Value := ReadPath(S4Mode <> 6);
+    except
+      Rejected := True;
+    end;
+  finally
+    S4Reading := False;
+  end;
+
+  Matches := False;
+  if Rejected then
+    Matches := S4Mode >= 8
+  else begin
+    case S4Mode of
+      1, 2: Matches := not Value.Exists and (Value.Kind = 0) and (Value.Raw = '');
+      3: Matches := Value.Exists and (Value.Kind = 1) and (Value.Raw = '');
+      4, 6: Matches := Value.Exists and (Value.Kind = 1) and (Value.Raw = 'AB');
+      5: Matches := Value.Exists and (Value.Kind = 2) and (Value.Raw = '%TOOLSDIR%');
+      7: Matches := Value.Exists and (Value.Kind = 1) and (Value.Raw = StringOfChar('A', 32766));
+    end;
+  end;
+  { S4Note also requires this mode's exact actual classification before completion. }
+  if Matches then S4Note(1) else S4Note(8388608);
+end;
+#endif
 
 #ifdef RefSetupTest
 function PathFixtureVariable(Name: String; UserScope: Boolean): String;
