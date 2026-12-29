@@ -168,6 +168,7 @@ bool currentTarget(const proto::ResetTarget& target, const QList<proto::ConfigCh
 }
 
 using SavedPaths = QMap<QString, QStringList>;
+using PutKinds = QMap<QString, QString>;
 
 bool validPreviewChanges(const QList<proto::ConfigChange>& changes, const SavedPaths& saved)
 {
@@ -194,6 +195,7 @@ bool validPreviewChanges(const QList<proto::ConfigChange>& changes, const SavedP
 }
 
 constexpr qsizetype MaxPathDepth = 64;
+constexpr qsizetype MaxChanges = 4096;
 
 struct AliasFacts
 {
@@ -341,20 +343,43 @@ struct CheckedScope
 {
 	ScopeIndex index;
 	SavedPaths next;
+	PutKinds nextPuts;
 };
 
 // Follow only IDs from S. Neither omitted rows nor new Save IDs establish an
 // old location. Newly disclosed paths constrain the original Remove, not a Put.
 std::optional<CheckedScope> checkedScope(const proto::SubscriptionEdits& prior, const SavedPaths& known,
-                                         const QList<proto::ConfigChange>& changes, const OrderedJsonObject& baseline,
-                                         const OrderedJsonObject& result, bool receipt)
+                                         const PutKinds& puts, const QList<proto::ConfigChange>& changes,
+                                         const OrderedJsonObject& baseline, const OrderedJsonObject& result, bool receipt)
 {
-	SavedPaths saved;
+	if(prior.changes.size() > MaxChanges || changes.size() > MaxChanges)
+	{
+		return std::nullopt;
+	}
+	QMap<QString, proto::ConfigChange> saved;
 	for(const auto& pin : prior.changes)
 	{
-		saved.insert(*pin.id, pin.path);
+		saved.insert(*pin.id, pin);
+	}
+	for(auto it = known.cbegin(); it != known.cend(); ++it)
+	{
+		const auto pin = saved.constFind(it.key());
+		if(pin == saved.cend() || pin->kind != "removed"_L1 || !pin->path.isEmpty() || it->isEmpty() || publicRemoval(*it))
+		{
+			return std::nullopt;
+		}
+	}
+	for(auto it = puts.cbegin(); it != puts.cend(); ++it)
+	{
+		const auto pin = saved.constFind(it.key());
+		if(pin == saved.cend() || pin->kind != "removed"_L1 || (pin->path.isEmpty() && !known.contains(it.key()))
+		   || (*it != "set"_L1 && *it != "added"_L1))
+		{
+			return std::nullopt;
+		}
 	}
 	auto next = known;
+	auto nextPuts = puts;
 	for(const auto& row : changes)
 	{
 		if(!row.id)
@@ -370,7 +395,17 @@ std::optional<CheckedScope> checkedScope(const proto::SubscriptionEdits& prior, 
 			}
 			return std::nullopt;
 		}
-		const auto old = pin->isEmpty() ? known.value(*row.id) : *pin;
+		const auto old = pin->path.isEmpty() ? known.value(*row.id) : pin->path;
+		if(row.path.size() > MaxPathDepth || (!row.path.isEmpty() && !old.isEmpty() && old != row.path))
+		{
+			return std::nullopt;
+		}
+		// A saved addition cannot turn into a tombstone. A saved Remove can
+		// survive again even after a preview disclosed it as an addition.
+		if(row.kind == "removed"_L1 && pin->kind == "added"_L1)
+		{
+			return std::nullopt;
+		}
 		if(row.path.isEmpty())
 		{
 			// Protocol validation permits only a redacted Remove here.
@@ -380,11 +415,7 @@ std::optional<CheckedScope> checkedScope(const proto::SubscriptionEdits& prior, 
 			}
 			continue;
 		}
-		if(row.path.size() > MaxPathDepth || (!old.isEmpty() && old != row.path))
-		{
-			return std::nullopt;
-		}
-		if(pin->isEmpty())
+		if(pin->path.isEmpty())
 		{
 			if((row.kind != "set"_L1 && row.kind != "added"_L1) || publicRemoval(row.path)
 			   || !literalPresent(result, row.path))
@@ -393,13 +424,27 @@ std::optional<CheckedScope> checkedScope(const proto::SubscriptionEdits& prior, 
 			}
 			next.insert(*row.id, row.path);
 		}
+		if(row.kind != "removed"_L1)
+		{
+			// The same latest document determines set vs added throughout this revision.
+			const bool wasRemoval = pin->kind == "removed"_L1;
+			const auto expected = wasRemoval ? puts.value(*row.id) : pin->kind;
+			if(!expected.isEmpty() && expected != row.kind)
+			{
+				return std::nullopt;
+			}
+			if(wasRemoval)
+			{
+				nextPuts.insert(*row.id, row.kind);
+			}
+		}
 	}
 	auto index = indexScope(prior, next, baseline);
 	if(!index)
 	{
 		return std::nullopt;
 	}
-	return CheckedScope{std::move(*index), std::move(next)};
+	return CheckedScope{std::move(*index), std::move(next), std::move(nextPuts)};
 }
 
 // A missing ancestor can hide a tombstone. A rule, scalar or atomic saved operation cannot.
@@ -972,7 +1017,11 @@ bool ConfigEditorController::matchesSavedScope(const proto::SubscriptionEdits& p
                                                 const QList<proto::ConfigChange>& changes, const OrderedJsonObject& baseline,
                                                 const OrderedJsonObject& result, const QStringList& released)
 {
-	const auto scope = checkedScope(prior, known, changes, baseline, result, true);
+	if(prior.status == "conflict"_L1 && released.isEmpty())
+	{
+		return false;
+	}
+	const auto scope = checkedScope(prior, known.paths, known.puts, changes, baseline, result, true);
 	const QSet<QString> previous(released.cbegin(), released.cend());
 	return scope && releaseCut(scope->index, previous).has_value();
 }
@@ -1008,13 +1057,14 @@ std::optional<ConfigEditorController::ResetCheck> ConfigEditorController::extraR
 		return std::nullopt;
 	}
 
-	auto scope = checkedScope(review.saved, review.known, preview.changes, m_baselineRoot, *result, false);
+	auto scope = checkedScope(review.saved, review.known.paths, review.known.puts, preview.changes,
+	                          m_baselineRoot, *result, false);
 	if(!scope || !validPreviewChanges(preview.changes, scope->index.paths))
 	{
 		return std::nullopt;
 	}
 	ResetCheck check;
-	check.next = std::move(scope->next);
+	check.next = {std::move(scope->next), std::move(scope->nextPuts)};
 	const auto& index = scope->index;
 	// New evidence may disprove an earlier release even if this preview would
 	// put the entire group back on one side of the cut.

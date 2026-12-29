@@ -206,7 +206,17 @@ private:
 		int end = 0;
 	};
 	struct ResetStep { DraftState before; DraftState after; };
-	using KnownPaths = QMap<QString, QStringList>;
+	struct KnownPaths
+	{
+		QMap<QString, QStringList> paths;
+		QMap<QString, QString> puts;
+		void clear()
+		{
+			paths.clear();
+			puts.clear();
+		}
+		bool operator==(const KnownPaths&) const = default;
+	};
 	struct ResetCheck
 	{
 		QStringList extra;

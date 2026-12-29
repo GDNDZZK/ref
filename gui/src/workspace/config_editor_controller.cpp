@@ -1715,7 +1715,7 @@ QCoro::Task<> ConfigEditorController::saveTask()
 	}
 	std::optional<OrderedJsonObject> resultRoot;
 	const bool accepted = result && sameDraft()
-		&& matchesSave(*result, fileName, content, baseline, prior, released, known, binding, resultRoot)
+		&& matchesSave(*result, fileName, content, baseline, prior, released, known.paths, binding, resultRoot)
 		&& (!wasSubscribed || (prior && validBaseline && resultRoot && result->subscriptionEdits
 		    && matchesSavedScope(*prior, known, result->subscriptionEdits->changes, baselineRoot, *resultRoot, released)));
 	if(!accepted)
