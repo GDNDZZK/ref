@@ -472,16 +472,7 @@ FocusScope {
 	}
 
 	function triggerSave(): bool {
-		if (!canSave)
-			return false
-		focusSink.forceActiveFocus()
-		if (editor.mode === "visual" && !commitSectionPending())
-			return false
-		if (!canSave || (!editor.dirty && !canCreateSelected))
-			return false
-		confirmingReset = false
-		editor.save()
-		return true
+		return saveFlow.start(null)
 	}
 
 	function categoryBadge(catId) {
@@ -539,6 +530,8 @@ FocusScope {
 
 	Component.onDestruction: {
 		entered = false
+		if (saveFlow && saveFlow.owner)
+			saveFlow.owner.cancel()
 		if (reviewPopup)
 			cancelReview()
 	}
@@ -589,6 +582,191 @@ FocusScope {
 		onTapped: dialog.requestClose()
 	}
 
+	QtObject {
+		id: saveFlow
+		property var owner: null
+		property var attempt: null
+
+		function active(source: ConfigEditorController): bool {
+			return dialog.entered && dialog.enabled && Workspace.dialog === DialogId.config && source && dialog.editor === source
+				&& source.canEdit && !source.busy
+		}
+
+		function ready(source: ConfigEditorController): bool {
+			return active(source) && dialog.canSave && (source.dirty || dialog.canCreateSelected)
+		}
+
+		function start(action: var): bool {
+			const source = dialog.editor
+			const before = attempt
+			if (!active(source) || !dialog.canSave)
+				return false
+			focusSink.forceActiveFocus()
+			if (before !== attempt || !active(source) || (source.mode === "visual" && !dialog.commitSectionPending()))
+				return false
+			if (before !== attempt || !ready(source))
+				return false
+			dialog.confirmingReset = false
+			if (before !== attempt || !ready(source))
+				return false
+
+			// Clearing the old action is observable. A nested start, even one
+			// that has already finished, supersedes this call.
+			const call = ({})
+			attempt = call
+			if (attempt !== call)
+				return false
+			if (owner)
+				owner.cancel()
+			if (attempt !== call || owner || !ready(source))
+				return false
+			if (!action) {
+				source.save()
+				return true
+			}
+
+			const record = saveWatch.createObject(dialog, { source, action })
+			if (!record)
+				return false
+			if (attempt !== call || owner) {
+				record.cancel()
+				return false
+			}
+			owner = record
+			if (owner === record && attempt === call)
+				dialog.continueAfterSave = action
+			if (owner !== record || attempt !== call || !ready(source) || dialog.pendingDirtyAction) {
+				record.cancel()
+				return false
+			}
+			record.listen()
+			source.save()
+			if (owner === record && !record.started) {
+				record.cancel()
+				return false
+			}
+			return true
+		}
+	}
+
+	// A successful install publishes files while still saving. Once installed,
+	// another busy entry (even before we see the old exit), a draft change or
+	// another baseline revokes this listener. Only saved can grant continuation.
+	Component {
+		id: saveWatch
+		QtObject {
+			id: request
+			required property ConfigEditorController source
+			required property var action
+			property bool started: false
+			property bool listening: false
+			property bool installed: false
+			property bool invalid: false
+			property bool settling: false
+			property string file: ""
+
+			// Keep one ordinary signal connection per attempt, with the same
+			// function for disconnect. Never dispatch saved via a shared owner.
+			readonly property var receive: function handleSaved() { request.finish() }
+
+			function listen(): void {
+				source.saved.connect(receive)
+				listening = true
+				watch.target = source
+			}
+
+			function cancel(): void {
+				if (invalid)
+					return
+				invalid = true
+				if (watch)
+					watch.target = null
+				if (windowWatch)
+					windowWatch.target = null
+				if (listening && source)
+					source.saved.disconnect(receive)
+				if (saveFlow.owner === request) {
+					saveFlow.owner = null
+					if (!saveFlow.owner && dialog.continueAfterSave !== null)
+						dialog.continueAfterSave = null
+				}
+				if (dialog.entered)
+					request.destroy()
+			}
+
+			function eligible(): bool {
+				return !invalid && saveFlow.owner === request && started && installed && action
+					&& saveFlow.active(source) && !source.dirty && source.selectedFile === file && !dialog.pendingDirtyAction
+			}
+
+			function finish(): void {
+				if (invalid || settling || !installed)
+					return
+				if (!eligible()) {
+					cancel()
+					return
+				}
+				settling = true
+				const next = action
+				dialog.continueAfterSave = null
+				if (eligible())
+					dialog.previewText = ""
+				// Both assignments can run direct handlers. Stay connected through
+				// the last check, then detach before invoking the action itself.
+				if (!eligible()) {
+					cancel()
+					return
+				}
+				const call = saveFlow.attempt
+				cancel()
+				if (saveFlow.attempt === call && !saveFlow.owner && !dialog.pendingDirtyAction
+						&& saveFlow.active(source) && !source.dirty && source.selectedFile === file)
+					dialog.executeAction(next)
+			}
+
+			function changed(): void {
+				if (installed || !source.saving)
+					cancel()
+			}
+
+			// DialogHost can retain a closing item through its fade-out.
+			property Connections windowWatch: Connections {
+				target: Workspace
+				function onDialogChanged(): void {
+					if (Workspace.dialog !== DialogId.config)
+						request.cancel()
+				}
+			}
+
+			property Connections watch: Connections {
+				target: null
+				function onBusyStateChanged(): void {
+					const e = request.source
+					if (e.loading || e.resetReview.ticket || (e.saving && request.started))
+						request.cancel()
+					else if (e.saving)
+						request.started = true
+					else if (!request.eligible())
+						request.cancel()
+				}
+				function onFilesChanged(): void {
+					const e = request.source
+					if (!request.started || request.installed || !e.saving || !e.canEdit || e.dirty) {
+						request.cancel()
+						return
+					}
+					request.file = e.selectedFile
+					request.installed = true
+				}
+				function onDraftEditsChanged(): void { request.changed() }
+				function onDirtyChanged(): void { request.changed() }
+				function onModeChanged(): void { request.changed() }
+				function onErrorTextChanged(): void { request.changed() }
+				function onSaveFailed(): void { request.cancel() }
+			}
+		}
+	}
+
 	Connections {
 		target: dialog.editor
 		function onBusyStateChanged(): void { reviewPopup.syncReview() }
@@ -619,14 +797,9 @@ FocusScope {
 				rawEditor.forceActiveFocus()
 			}
 		}
-		function onSaveFailed(): void { dialog.continueAfterSave = null }
 		function onSaved(): void {
-			dialog.previewText = ""
-			if (dialog.continueAfterSave !== null) {
-				const next = dialog.continueAfterSave
-				dialog.continueAfterSave = null
-				dialog.executeAction(next)
-			}
+			if (!saveFlow.owner && !dialog.pendingDirtyAction && saveFlow.active(dialog.editor) && !dialog.editor.dirty)
+				dialog.previewText = ""
 		}
 	}
 
@@ -2308,10 +2481,10 @@ FocusScope {
 							text: qsTr("Save & Continue")
 							onClicked: {
 								const act = dialog.pendingDirtyAction
+								const before = saveFlow.attempt
 								dialog.pendingDirtyAction = null
-								dialog.continueAfterSave = act
-								if (!dialog.triggerSave())
-									dialog.continueAfterSave = null
+								if (act && before === saveFlow.attempt && !dialog.pendingDirtyAction)
+									saveFlow.start(act)
 							}
 						}
 					}
