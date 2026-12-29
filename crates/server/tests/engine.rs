@@ -2164,7 +2164,7 @@ fn private_needles(hub: &Hub, image: &ImageData) -> Vec<String> {
     needles
 }
 
-fn assert_private(text: &str, needles: &[String]) {
+fn private_violation(text: &str, needles: &[String]) -> Option<&'static str> {
     use percent_encoding::percent_decode_str;
 
     let decoded = percent_decode_str(text).decode_utf8_lossy();
@@ -2172,16 +2172,28 @@ fn assert_private(text: &str, needles: &[String]) {
         .replace("\\/", "/")
         .replace("\\\\", "\\")
         .replace('\\', "/");
-    assert!(!normalized.contains("blob:v1:"), "private reference");
-    assert!(!normalized.contains("file:///"), "private URI");
+    if normalized.contains("blob:v1:") {
+        return Some("private reference");
+    }
+    if normalized.contains("file:///") {
+        return Some("private URI");
+    }
     for needle in needles {
         let escaped = json!(needle).to_string();
         let escaped = &escaped[1..escaped.len() - 1];
-        assert!(!text.contains(escaped), "escaped private material");
-        assert!(
-            !normalized.contains(&needle.replace('\\', "/")),
-            "private material"
-        );
+        if text.contains(escaped) {
+            return Some("escaped private material");
+        }
+        if normalized.contains(&needle.replace('\\', "/")) {
+            return Some("private material");
+        }
+    }
+    None
+}
+
+fn assert_private(text: &str, needles: &[String]) {
+    if let Some(reason) = private_violation(text, needles) {
+        panic!("{reason}");
     }
 }
 
@@ -4123,6 +4135,247 @@ const DIAG_MAIN: &str = "diag-c62b-main";
 const DIAG_RETRY: &str = "diag-c62b-retry";
 const DIAG_END: &str = "diag-c62b-end";
 
+struct F2Case<'a> {
+    sid: &'a str,
+    end: &'a str,
+    retry: Option<&'a SessionStatus>,
+    note: Option<&'a str>,
+    needles: &'a [String],
+}
+
+enum F2History<'a> {
+    Text,
+    Window(&'a str),
+    New(&'a str, &'a ImageData),
+    Legacy(&'a str, &'a ImageData),
+    Goal(&'a str, &'a ImageData),
+    Tool(&'a str, usize, &'a ImageData),
+}
+
+impl F2History<'_> {
+    // Message id, JSON pointer relative to that row, independent fixture bytes.
+    fn slot(&self) -> Option<(&str, String, &ImageData)> {
+        match *self {
+            Self::Text | Self::Window(_) => None,
+            Self::New(id, img) | Self::Legacy(id, img) => Some((id, "/parts/1".into(), img)),
+            Self::Goal(id, img) => Some((id, "/goal_context/images/0".into(), img)),
+            Self::Tool(id, i, img) => Some((id, format!("/parts/{i}/images/0"), img)),
+        }
+    }
+
+    fn stub(&self, external: bool) -> ImageData {
+        use sha2::{Digest, Sha256};
+
+        let (id, _, img) = self.slot().expect("missing image fixture");
+        let bytes = STANDARD.decode(&img.data).expect("invalid image fixture");
+        let key = if external {
+            match *self {
+                Self::Goal(..) => ref_proto::goal_image_id(id, 0),
+                Self::Tool(_, i, _) => ref_proto::image_id(id, i, 0),
+                _ => ref_proto::image_id(id, 1, 0),
+            }
+        } else {
+            format!("blob:v1:{:x}", Sha256::digest(&bytes))
+        };
+        ImageData {
+            mime: img.mime.clone(),
+            data: String::new(),
+            id: Some(key),
+            size: Some(bytes.len() as u64),
+        }
+    }
+}
+
+fn shot_done(part: &Part) -> bool {
+    matches!(part, Part::Tool { name, call_id, state: ToolState::Done, .. }
+        if name == "read" && call_id == "shot")
+}
+
+// Enumerate typed slots, but never reserialize the parsed rows for the privacy
+// scan: unknown fields and siblings must survive in the original JSON copy.
+fn image_slots_ok(rows: &mut Value, history: &F2History<'_>, external: bool) -> bool {
+    let Some(rows) = rows.as_array_mut() else { return false };
+    let expected = history.slot();
+    let mut seen = false;
+    let mut ids = std::collections::HashSet::new();
+    for row in rows {
+        let Ok(msg) = serde_json::from_value::<ref_proto::Message>(row.clone()) else {
+            return false;
+        };
+        if msg.id.is_empty() || row["source"] != json!(msg.source) || !ids.insert(msg.id.clone()) {
+            return false;
+        }
+        let mut slots = Vec::new();
+        if let Some(goal) = &msg.goal_context {
+            for (n, img) in goal.images.iter().enumerate() {
+                slots.push((format!("/goal_context/images/{n}"), img));
+            }
+        }
+        for (i, part) in msg.parts.iter().enumerate() {
+            match part {
+                Part::Image { image, .. } => slots.push((format!("/parts/{i}"), image)),
+                Part::Tool { images, .. } if !images.is_empty() => {
+                    if !shot_done(part) {
+                        return false;
+                    }
+                    for (n, img) in images.iter().enumerate() {
+                        slots.push((format!("/parts/{i}/images/{n}"), img));
+                    }
+                }
+                _ => {}
+            }
+        }
+        for (path, img) in slots {
+            let Some((id, want_path, original)) = &expected else { return false };
+            let role = if matches!(history, F2History::Tool(..)) { Role::Assistant } else { Role::User };
+            if seen || msg.id != *id || msg.role != role || msg.source != MessageSource::Human
+                || path != *want_path
+            {
+                return false;
+            }
+            seen = true;
+            let new = matches!(history, F2History::New(..));
+            if external || new {
+                if img != &history.stub(external) {
+                    return false;
+                }
+            } else if img != *original || row.pointer(&path).is_none_or(|v| {
+                v.get("id").is_some() || v.get("size").is_some()
+            }) {
+                return false;
+            }
+            if !external {
+                let leaf = if new { "id" } else { "data" };
+                let Some(field) = row.pointer_mut(&format!("{path}/{leaf}")) else { return false };
+                *field = Value::Null;
+            }
+        }
+    }
+    seen == expected.is_some()
+}
+
+fn internal_clean(mut value: Value, history: &F2History<'_>, needles: &[String]) -> bool {
+    value.get_mut("messages").is_some_and(|rows| image_slots_ok(rows, history, false))
+        && private_violation(&value.to_string(), needles).is_none()
+}
+
+fn check_internal(value: &Value, history: &F2History<'_>, needles: &[String]) {
+    let clean = |v| internal_clean(v, history, needles);
+    assert!(clean(value.clone()), "internal history");
+    let Some((id, path, img)) = history.slot() else { return };
+    let rows = value["messages"].as_array().expect("missing rows");
+    let i = rows.iter().position(|m| m["id"] == id).expect("missing image row");
+    let reject = |path: &str, replacement: Value| {
+        let mut bad = value.clone();
+        *bad.pointer_mut(path).expect("missing control field") = replacement;
+        assert!(!clean(bad), "internal history control");
+    };
+    let row = format!("/messages/{i}");
+    let leaf = if matches!(history, F2History::New(..)) { "id" } else { "data" };
+    let key = format!("{row}{path}/{leaf}");
+    let material = value.pointer(&key).expect("missing control leaf").clone();
+    let mut wrong = material.as_str().expect("missing image value").to_owned();
+    let at = if leaf == "id" { "blob:v1:".len() } else { wrong.len() / 2 };
+    let digit = if wrong.as_bytes()[at] == b'0' { "1" } else { "0" };
+    wrong.replace_range(at..=at, digit);
+    reject(&key, json!(wrong));
+    reject(&format!("{row}{path}/mime"), json!("image/jpeg"));
+    if leaf == "id" {
+        reject(&format!("{row}{path}/size"), json!(1));
+    }
+    reject(&format!("{row}/source"), json!(MessageSource::Compaction));
+    let other = if rows[i]["role"] == "user" { Role::Assistant } else { Role::User };
+    reject(&format!("{row}/role"), json!(other));
+    if value.get("info").is_some() {
+        reject("/info/last_error", material.clone());
+    }
+    reject(&format!("{row}/id"), json!("wrong-id"));
+    reject("/messages/0/parts/0/text", material.clone());
+    let mut copied = value.clone();
+    copied["messages"][0]["parts"].as_array_mut().unwrap().push(json!({
+        "type":"image", "mime":img.mime, "data":"unrelated"
+    }));
+    assert!(!clean(copied), "extra image slot");
+    match history {
+        F2History::New(..) | F2History::Legacy(..) => {
+            reject(&format!("{row}{path}/name"), material);
+            let mut moved = value.clone();
+            moved["messages"][i]["parts"].as_array_mut().unwrap().swap(0, 1);
+            assert!(!clean(moved), "misplaced image");
+        }
+        F2History::Tool(_, index, _) => {
+            reject(&format!("{row}/parts/{index}/meta"), material);
+        }
+        _ => {}
+    }
+    if rows.len() > 1 {
+        let uri = needles.iter().find(|n| n.starts_with("file:///")).expect("missing URI control");
+        for leak in [uri.clone(), uri.replace("file:///", "file%3A%2F%2F%2F"), img.data[..16].into()] {
+            reject("/messages/0/error", json!(leak));
+        }
+    }
+}
+
+fn check_external_rows(rows: &Value, ids: &[String], history: &F2History<'_>) {
+    let rows_match = |mut rows: Value| {
+        rows.as_array().is_some_and(|rows| rows.iter().map(|m| m["id"].as_str())
+            .eq(ids.iter().map(|id| Some(id.as_str())))) && image_slots_ok(&mut rows, history, true)
+    };
+    assert!(rows_match(rows.clone()), "external history");
+    if let Some((id, path, img)) = history.slot() {
+        let i = ids.iter().position(|mid| mid == id).expect("missing stub row");
+        for (leaf, value) in [("id", json!(history.stub(false).id)), ("data", json!(img.data))] {
+            let mut bad = rows.clone();
+            bad[i].pointer_mut(&path).expect("missing stub")[leaf] = value;
+            assert!(!rows_match(bad), "external stub control");
+        }
+    }
+}
+
+fn check_event_images(evs: &[SessionEvent], history: &F2History<'_>) {
+    let mut observed = false;
+    for event in evs {
+        match event {
+            SessionEvent::Message { message } => {
+                let target = history.slot().is_some_and(|(id, ..)| id == message.id);
+                let complete = !matches!(history, F2History::Tool(..))
+                    || message.parts.iter().any(shot_done);
+                let expected = if target && complete {
+                    observed = true;
+                    history
+                } else {
+                    &F2History::Text
+                };
+                assert!(image_slots_ok(&mut json!([message]), expected, true), "message image");
+            }
+            SessionEvent::Part { message_id, index, part } => match part {
+                Part::Tool { images, .. } if shot_done(part) || !images.is_empty() => {
+                    assert!(matches!(history, F2History::Tool(id, i, _)
+                        if message_id == *id && index == i && shot_done(part)));
+                    assert!(images.as_slice() == [history.stub(true)], "tool stub");
+                    observed = true;
+                }
+                Part::Image { image, .. } => {
+                    assert!(matches!(history, F2History::New(id, _) | F2History::Legacy(id, _)
+                        if message_id == *id && *index == 1 && *image == history.stub(true)));
+                }
+                _ => {}
+            },
+            SessionEvent::Queue { messages } | SessionEvent::Reset { messages, .. } => {
+                assert!(image_slots_ok(&mut json!(messages), &F2History::Text, true));
+            }
+            _ => {}
+        }
+    }
+    assert!(observed == history.slot().is_some(), "missing stub event");
+}
+
+fn check_retry_history(rows: &[ref_proto::Message], history: &F2History<'_>, needles: &[String]) {
+    let value = json!({"messages": rows});
+    assert!(rows.iter().all(|m| m.error.is_none()) && diagnostic_free(&value));
+    assert!(internal_clean(value, history, needles), "retry history");
+}
+
 // Only mask a verified leaf in a disposable copy. The original private-material
 // checks still run on the unmodified output; logs never get an exception.
 fn mask_diagnostic(value: &mut Value, path: &str, expected: &str) {
@@ -4204,7 +4457,7 @@ fn check_session_notes(
     assert!(found.eq(expected.iter().copied()), "terminal notification");
 }
 
-fn check_failed(s: &Arc<Session>, expected: &str, needles: &[String]) {
+fn check_failed(s: &Arc<Session>, expected: &str, needles: &[String]) -> Vec<ref_proto::Message> {
     let info = s.info();
     assert_private(&json!(info).to_string(), needles);
     assert!(info.last_error.as_deref() == Some(expected));
@@ -4218,21 +4471,55 @@ fn check_failed(s: &Arc<Session>, expected: &str, needles: &[String]) {
     let mut rows = json!(history);
     mask_last_assistant(&mut rows, &last.id, expected);
     assert!(diagnostic_free(&rows), "private material in history");
+    history
 }
 
-async fn check_reopen(hub: &Arc<Hub>, s: &Session, expected: &str, needles: &[String]) {
-    let id = s.lock().messages.last().expect("missing assistant").id.clone();
+async fn check_reopen(
+    hub: &Arc<Hub>,
+    s: &Session,
+    expected: &str,
+    needles: &[String],
+    f2: Option<&F2History<'_>>,
+) {
+    let (start, mut ids) = {
+        let st = s.lock();
+        (st.window_start_seq, st.messages.iter().map(|m| m.id.clone()).collect::<Vec<_>>())
+    };
+    let id = ids.last().expect("missing assistant").clone();
+    if let Some(history) = f2 {
+        if let F2History::Window(prefix) = history {
+            ids.insert(0, (*prefix).into());
+            assert!(start == 1);
+        } else {
+            assert!(start == 0);
+        }
+    }
     let conn = hello_conn(hub);
     call(hub, &conn, Request::Close { session_id: s.id.clone() }).await;
+    if f2.is_some() {
+        assert!(hub.session(&s.id).is_none(), "session not unloaded");
+    }
     let saved = hub.store.load(&s.id).unwrap_or_else(|_| panic!("readback failed"));
     assert!(saved.info.last_error.as_deref() == Some(expected));
     assert!(saved.messages.last().unwrap().error.as_deref() == Some(expected));
     let mut stored = json!(saved);
+    if let Some(history) = f2 {
+        assert!(saved.info.id == s.id && saved.window_start_seq == 0);
+        assert!(saved.messages.iter().map(|m| &m.id).eq(&ids), "saved history range");
+        check_internal(&stored, history, needles);
+    }
     mask_diagnostic(&mut stored, "/info/last_error", expected);
     mask_last_assistant(&mut stored["messages"], &id, expected);
     assert!(diagnostic_free(&stored), "private material in readback");
     let mut snapshot = call(hub, &conn, attach_request(s, None)).await;
     assert_private(&snapshot.to_string(), needles);
+    if let Some(history) = f2 {
+        let snap = &snapshot["snapshot"];
+        // These tiny histories have no nonzero compaction epoch after reloading.
+        assert!(snap["info"]["id"] == s.id && snap["total_messages"] == ids.len());
+        assert!(snap["start_seq"] == 0 && snap["more_before"] == false);
+        check_external_rows(&snap["messages"], &ids, history);
+    }
     mask_diagnostic(&mut snapshot, "/snapshot/info/last_error", expected);
     mask_last_assistant(&mut snapshot["snapshot"]["messages"], &id, expected);
     assert!(diagnostic_free(&snapshot), "private material in snapshot");
@@ -4245,6 +4532,10 @@ async fn check_reopen(hub: &Arc<Hub>, s: &Session, expected: &str, needles: &[St
     };
     let mut page = call(hub, &conn, req).await;
     assert_private(&page.to_string(), needles);
+    if let Some(history) = f2 {
+        assert!(page["start_seq"] == 0 && page["end_seq"] == ids.len() && page["more_before"] == false);
+        check_external_rows(&page["messages"], &ids, history);
+    }
     mask_last_assistant(&mut page["messages"], &id, expected);
     assert!(diagnostic_free(&page), "private material in page");
 }
@@ -4356,7 +4647,7 @@ async fn private_retry(end: RetryEnd, log: &PrivateLog) {
         check_failed(&s, reason, &needles);
         check_notes(&notes, &[(NotifyKind::TurnError, Some(reason))], &needles);
         if matches!(end, RetryEnd::Exhaust) {
-            check_reopen(&hub, &s, reason, &needles).await;
+            check_reopen(&hub, &s, reason, &needles, None).await;
             let reopened = hub.session(&s.id).unwrap();
             prompt(&hub, &reopened, "next");
             wait_idle(&reopened).await;
@@ -4599,11 +4890,12 @@ fn check_terminal(
     s: &Arc<Session>,
     notes: &Conn,
     evs: &[SessionEvent],
-    expected: &str,
-    needles: &[String],
-    retry: Option<&SessionStatus>,
-    note: Option<&str>,
+    case: &F2Case<'_>,
+    history: &F2History<'_>,
 ) {
+    let F2Case { sid, end: expected, needles, retry, note } = *case;
+    assert!(sid == s.id && s.info().id == sid);
+    check_event_images(evs, history);
     assert_private(&json!(evs).to_string(), needles);
     let errors = evs.iter().filter_map(|event| match event {
         SessionEvent::Error { text } => Some(text.as_str()),
@@ -4612,13 +4904,14 @@ fn check_terminal(
     assert!(errors.eq([expected]));
     assert!(evs.iter().any(|event| matches!(event, SessionEvent::Info { info }
         if info.status.is_idle() && info.last_error.as_deref() == Some(expected))));
-    let last_id = s.lock().messages.last().expect("missing assistant").id.clone();
+    let rows = check_failed(s, expected, needles);
+    check_internal(&json!({"messages": rows}), history, needles);
+    let last_id = &rows.last().expect("missing assistant").id;
     assert!(
-        diagnostic_events_clean(evs, &s.id, &last_id, expected, retry, note),
+        diagnostic_events_clean(evs, sid, last_id, expected, retry, note),
         "private material in events"
     );
     assert!(s.info().status.is_idle());
-    check_failed(s, expected, needles);
     check_session_notes(notes, &[(NotifyKind::TurnError, Some(expected))], needles, Some(&s.id), retry);
 }
 
@@ -4684,8 +4977,9 @@ async fn option_diagnostic(
         needles.retain(|n| n != DIAG_END);
     }
     let evs = events(&conn);
-    check_terminal(&s, &notes, &evs, expected, &needles, None, None);
-    check_reopen(&hub, &s, expected, &needles).await;
+    let case = F2Case { sid: &s.id, end: expected, retry: None, note: None, needles: &needles };
+    check_terminal(&s, &notes, &evs, &case, &F2History::Text);
+    check_reopen(&hub, &s, expected, &needles, Some(&F2History::Text)).await;
     assert_private(&log.take(), &diagnostic_needles());
     !overprotected
 }
@@ -4709,6 +5003,7 @@ async fn option_sources(log: &PrivateLog, options: Value) {
         let mut needles = private_needles(&hub, &image);
         needles.extend(diagnostic_needles());
         let mut msg = history_text("source-probe");
+        let mut prefix_id = None;
         match source {
             "legacy" => msg = ref_server::session::user_message(
                 MessageSource::Human, "source-probe".into(), vec![image.clone()],
@@ -4723,7 +5018,9 @@ async fn option_sources(log: &PrivateLog, options: Value) {
             }
             "summary" => s.lock().messages.push(summary_row()),
             "window" => {
-                s.lock().messages.push(history_text("window-prefix"));
+                let prefix = history_text("window-prefix");
+                prefix_id = Some(prefix.id.clone());
+                s.lock().messages.push(prefix);
                 ref_server::ops::persist(&hub, &s);
                 assert!(hub.store.flush().is_ok());
                 let mut st = s.lock();
@@ -4733,14 +5030,20 @@ async fn option_sources(log: &PrivateLog, options: Value) {
             "new" => {}
             _ => unreachable!(),
         }
+        let mut mid = msg.id.clone();
+        let mut retry = None;
         if source == "new" {
             let began = ref_proto::now_ms();
             let req = image_prompt(&s, "source-probe", std::slice::from_ref(&image));
-            call(&hub, &conn, req).await;
+            let posted = call(&hub, &conn, req).await;
+            mid = posted["message_id"].as_str().expect("missing prompt receipt").into();
             let status = diagnostic_status(&s, began).await;
-            assert!(matches!(status, SessionStatus::Retrying { error, .. } if error == PUBLIC_RATE));
-            assert!(m.count() == 1 && messages(&s)[0].prompt_images()[0].image.is_stub());
-            check_notes(&notes, &[], &needles);
+            assert!(matches!(&status, SessionStatus::Retrying { error, .. } if error == PUBLIC_RATE));
+            retry = Some(status);
+            let rows = messages(&s);
+            assert!(m.count() == 1 && rows[0].prompt_images()[0].image.is_stub());
+            check_retry_history(&rows, &F2History::New(&mid, &image), &needles);
+            check_session_notes(&notes, &[], &needles, Some(&s.id), retry.as_ref());
             retry_diagnostic(&hub, &s, &conn).await;
         } else {
             ref_server::engine::submit(&hub, &s, msg);
@@ -4766,7 +5069,30 @@ async fn option_sources(log: &PrivateLog, options: Value) {
             assert!(evs.iter().any(|e| matches!(e, SessionEvent::Info { info }
                 if matches!(&info.status, SessionStatus::Retrying { error, .. } if error == PUBLIC_RATE))));
         }
-        check_terminal(&s, &notes, &evs, PUBLIC_RATE, &needles, None, None);
+        let history = match source {
+            "new" => F2History::New(&mid, &image),
+            "legacy" => F2History::Legacy(&mid, &image),
+            "goal" => F2History::Goal(&mid, &image),
+            "tool" => {
+                let mut done = evs.iter().filter_map(|ev| match ev {
+                    SessionEvent::Part { message_id, index, part } if shot_done(part) => {
+                        Some((message_id, *index))
+                    }
+                    _ => None,
+                });
+                let (id, i) = done.next().expect("missing tool completion");
+                assert!(done.next().is_none(), "duplicate tool completion");
+                F2History::Tool(id, i, &image)
+            }
+            "window" => F2History::Window(prefix_id.as_deref().expect("missing prefix")),
+            "summary" => F2History::Text,
+            _ => unreachable!(),
+        };
+        let case = F2Case {
+            sid: &s.id, end: PUBLIC_RATE, retry: retry.as_ref(), note: None, needles: &needles,
+        };
+        check_terminal(&s, &notes, &evs, &case, &history);
+        check_reopen(&hub, &s, case.end, case.needles, Some(&history)).await;
         assert_private(&log.take(), &needles);
     }
 }
@@ -5142,6 +5468,7 @@ async fn text_overflow(
     };
     let retry_error = format!("Compaction failed: {retry}");
     assert!(matches!(&status, SessionStatus::Retrying { error, .. } if error == &retry_error));
+    check_retry_history(&messages(&s), &F2History::Text, &needles);
     check_session_notes(&notes, &[], &needles, Some(&s.id), Some(&status));
     retry_diagnostic(&hub, &s, &conn).await;
     let bodies = m.bodies();
@@ -5172,8 +5499,11 @@ async fn text_overflow(
     let mut steps: Vec<_> = steps.collect();
     steps.dedup(); // Info can repeat while a title completes.
     assert!(steps == [0, 1, 2, 3, 4]);
-    check_terminal(&s, &notes, &evs, &failure, &needles, Some(&status), Some(&note));
-    check_reopen(&hub, &s, &failure, &needles).await;
+    let case = F2Case {
+        sid: &s.id, end: &failure, retry: Some(&status), note: Some(&note), needles: &needles,
+    };
+    check_terminal(&s, &notes, &evs, &case, &F2History::Text);
+    check_reopen(&hub, &s, &failure, &needles, Some(&F2History::Text)).await;
     assert_private(&log.take(), &diagnostic_needles());
     assert!(!overprotected, "F2_SUMMARY_OVERPROTECTED");
 }
@@ -5212,6 +5542,7 @@ async fn retry_scope_is_sticky(log: &PrivateLog) {
         {
             // Test-only source weakening at the retry barrier. No production edit API.
             let mut st = s.lock();
+            check_retry_history(&st.messages, &F2History::Text, &needles);
             assert!(st.window_start_seq == 0 && st.info.goal.is_none());
             assert!(st.messages.len() == 1);
             let only = &st.messages[0];
@@ -5229,7 +5560,11 @@ async fn retry_scope_is_sticky(log: &PrivateLog) {
         assert!(user.len() == 1 && user[0]["content"] == "sticky-probe");
         let evs = events(&conn);
         assert!(evs.iter().any(|e| matches!(e, SessionEvent::Info { info } if info.status == status)));
-        check_terminal(&s, &notes, &evs, &end, &needles, Some(&status), None);
+        let case = F2Case {
+            sid: &s.id, end: &end, retry: Some(&status), note: None, needles: &needles,
+        };
+        check_terminal(&s, &notes, &evs, &case, &F2History::Text);
+        check_reopen(&hub, &s, &end, &needles, Some(&F2History::Text)).await;
         assert_private(&log.take(), &diagnostic_needles());
     }
 }
