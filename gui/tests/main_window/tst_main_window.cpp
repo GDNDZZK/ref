@@ -1410,6 +1410,7 @@ private slots:
 	void configRuleOrderAndPrecision();
 	void configFlushBeforeRepeaterRebuild();
 	void configResetBranchUndoRedo();
+	void configUnsentSaveCancelsContinuation();
 	void configWrongReceiptCancelsContinuation();
 	void configExtraResetNeedsConsent();
 	void configRejectedSaveCancelsContinuation();
@@ -14369,6 +14370,47 @@ void TestMainWindow::configResetBranchUndoRedo()
 	QVERIFY(QMetaObject::invokeMethod(undo, "clicked"));
 	editor->setValueAt({u"delay"_s}, 6);
 	QVERIFY(!editor->canRedoReset());
+	QVERIFY(f.warnings.isEmpty());
+}
+
+void TestMainWindow::configUnsentSaveCancelsContinuation()
+{
+	ConfigWindow f;
+	f.stub.configChanges = {configPin(u"model"_s)};
+	const auto original = uR"({"model":"p/a","delay":2})"_s;
+	f.open(original);
+	QVERIFY(f.dialog);
+	auto* editor = f.workspace->configEditor();
+	QSignalSpy failed(editor, &workspace::ConfigEditorController::saveFailed);
+	QSignalSpy saved(editor, &workspace::ConfigEditorController::saved);
+	auto* reset = f.item(u"generalModelRow_reset"_s);
+	QVERIFY(reset && QMetaObject::invokeMethod(reset, "clicked"));
+	QTRY_VERIFY(editor->canUndoReset() && editor->isDirty() && !editor->isBusy());
+	QCOMPARE(editor->rawText(), original);
+	QVERIFY(QMetaObject::invokeMethod(f.dialog, "requestClose"));
+	auto* save = f.item(u"configDirtySaveButton"_s);
+	QVERIFY(save && save->isVisible() && save->isEnabled());
+	QTRY_VERIFY(save->width() > 0 && save->height() > 0);
+	int calls = 0;
+	connect(editor, &workspace::ConfigEditorController::busyStateChanged, editor, [&] {
+		++calls;
+		QVERIFY(editor->isSaving());
+		editor->discard();
+	}, Qt::SingleShotConnection);
+	QTest::mouseClick(f.window, Qt::LeftButton, Qt::NoModifier, save->mapToScene(save->boundingRect().center()).toPoint());
+	QTRY_COMPARE(calls, 1);
+	QTRY_COMPARE(failed.size() + saved.size(), 1);
+	QCOMPARE(failed.size(), 1);
+	QCOMPARE(f.stub.saveConfigCalls(), 0);
+	QCOMPARE(f.workspace->dialog(), u"config"_s);
+	QVERIFY(editor->canEdit() && !editor->isBusy() && !editor->isDirty());
+	editor->setValueAt({u"delay"_s}, 8);
+	QVERIFY(QMetaObject::invokeMethod(f.dialog, "triggerSave"));
+	QTRY_COMPARE(saved.size(), 1);
+	QCOMPARE(f.stub.saveConfigCalls(), 1);
+	QVERIFY(!f.stub.lastSave.contains(u"release_ids"_s));
+	QCOMPARE(failed.size(), 1);
+	QCOMPARE(f.workspace->dialog(), u"config"_s);
 	QVERIFY(f.warnings.isEmpty());
 }
 
