@@ -46,6 +46,25 @@ std::optional<quint64> responseId(const QJsonObject& object)
 	return static_cast<quint64>(id.toInteger());
 }
 
+bool validConfigEnvelope(const QJsonObject& object)
+{
+	const auto absent = [](const QJsonValue& value) { return value.isUndefined() || value.isNull(); };
+	const auto ok = object.value(u"ok"_s);
+	const auto result = object.value(u"result"_s);
+	const auto error = object.value(u"error"_s);
+	const auto code = object.value(u"code"_s);
+	if(!ok.isBool())
+	{
+		return false;
+	}
+	if(ok.toBool())
+	{
+		return result.isObject() && absent(error) && absent(code);
+	}
+	return absent(result) && (absent(error) || error.isString())
+	       && (absent(code) || (code.isString() && !code.toString().isEmpty()));
+}
+
 template<typename Parse>
 auto asResult(const Result<QJsonObject>& response, Parse&& parse)
 	-> Result<typename std::invoke_result_t<Parse, const QJsonObject&>::value_type>
@@ -633,9 +652,11 @@ QCoro::Task<Result<QJsonObject>> ServerClient::request(QJsonObject body)
 		co_return std::unexpected(NotConnected);
 	}
 	const quint64 id = ++m_lastId;
+	const auto op = body.value(u"op"_s).toString();
+	const bool configReply = op == "get_config_files"_L1 || op == "preview_config_reset"_L1 || op == "save_config_file"_L1;
 	body.insert(u"id"_s, static_cast<qint64>(id));
 	m_socket.sendTextMessage(QString::fromUtf8(QJsonDocument(body).toJson(QJsonDocument::Compact)));
-	co_return co_await ResponseAwaiter{.client = *this, .id = id};
+	co_return co_await ResponseAwaiter{.client = *this, .id = id, .configReply = configReply};
 }
 
 void ServerClient::onTextMessage(const QString& text)
@@ -653,6 +674,11 @@ void ServerClient::onTextMessage(const QString& text)
 	const auto id = responseId(object);
 	if(object.value(u"kind"_s).toString() == "response"_L1 && (!id || !m_pending.contains(*id)))
 	{
+		return;
+	}
+	if(id && m_pending.value(*id)->configReply && !validConfigEnvelope(object))
+	{
+		complete(*id, std::unexpected(Failure(u"malformed response"_s)));
 		return;
 	}
 

@@ -201,6 +201,7 @@ private:
 	{
 		ServerClient& client;
 		quint64 id;
+		bool configReply = false;
 		std::coroutine_handle<> waiter{};
 		std::optional<Result<QJsonObject>> result{};
 
