@@ -2589,6 +2589,8 @@ fn load_from(
     let Some((info, extra)) = row else {
         return Err(format!("Session not found: {id}").into());
     };
+    #[cfg(test)]
+    if !active_only { tests::pause_after_probe(id); }
     let info: SessionInfo =
         serde_json::from_str(&info).map_err(|e| format!("Session {id} is corrupt: {e}"))?;
     let extra: Extra = match extra.map(|x| serde_json::from_str(&x)) {
@@ -4403,6 +4405,209 @@ mod tests {
     }
 
     #[test]
+    fn plain_load_reads_one_snapshot() {
+        use serde_json::json;
+        struct Release(mpsc::SyncSender<()>);
+        impl Drop for Release {
+            fn drop(&mut self) { let _ = self.0.try_send(()); }
+        }
+        let mut mixed = [0usize; 2];
+        for mode in ["shared", "text"] {
+            let root = HistoryRoot::new();
+            let cases = ["rollback", "delete", "replace"].map(|kind| {
+                let sid = crate::util::random_hex(24);
+                legacy(&root.dir, &sid, vec![msg("m", "old")]);
+                (kind, sid)
+            });
+            legacy(&root.dir, "tolerant", history(&["x", "bad", "hole", "x"], None));
+            legacy(&root.dir, "info", vec![msg("m", "old")]);
+            legacy(&root.dir, "invalid", vec![msg("bad@id", "old")]);
+            let mut image = msg("ref", "image");
+            root.run("shared", |a, _| {
+                let depot = a.attachments().ok().expect("depot");
+                let original = depot.publish(attachments::tests::picture()).ok().expect("publish");
+                assert!(original.id.is_some() && original.size.is_some() && original.data.is_empty());
+                image.parts.push(Part::Image { image: original, name: Some("name".into()) });
+                a.save(persisted("image", "/", 1, vec![image.clone()]));
+                assert!(a.flush().is_ok());
+            });
+            root.run(mode, |a, db| {
+                assert!(db.execute_batch("UPDATE sessions SET extra='{' WHERE id='tolerant';
+                    UPDATE messages SET data='{' WHERE session_id='tolerant' AND seq=1;
+                    DELETE FROM messages WHERE session_id='tolerant' AND seq=2;
+                    UPDATE sessions SET info='{' WHERE id='info';").is_ok());
+                let p = a.load("tolerant").ok().expect("tolerant read");
+                assert!(p.window_start_seq == 0 && !p.reported && !p.model_explicit && !p.context_notice);
+                assert!(json!(p.messages) == json!([msg("x", "body-0"), msg("x", "body-3")]));
+                assert!(a.load("absent").is_err() && a.load("info").is_err());
+                assert!(a.load("invalid").is_err() == (mode == "text"));
+                if mode == "text" && let Part::Image { image, .. } = &mut image.parts[1] {
+                    image.id = None;
+                    image.size = None;
+                }
+                let p = a.load("image").ok().expect("reference");
+                assert!(json!(p.messages) == json!([image]));
+
+                for (kind, sid) in &cases {
+                    let old = persisted(sid, "/", 1, vec![msg("m", "old")]);
+                    let mut new = persisted(sid, "/", 2, vec![msg("m", "new")]);
+                    new.reported = true;
+                    let read = || a.load(sid).ok().expect("plain load");
+                    assert!(json!(read()) == json!(old));
+                    let (ready, paused) = mpsc::sync_channel(1);
+                    let (go, resume) = mpsc::sync_channel(1);
+                    let prior = PAUSES.lock().unwrap().insert(sid.clone(), (ready, resume));
+                    assert!(prior.is_none());
+                    let first = std::thread::scope(|scope| {
+                        let pending = scope.spawn(read);
+                        // Release before the scope joins even on a writer panic.
+                        let release = Release(go);
+                        let hit = paused.recv_timeout(DB_BUSY_TIMEOUT).is_ok();
+                        let unused = PAUSES.lock().unwrap().remove(sid);
+                        assert!(hit && unused.is_none());
+                        let tx = db.unchecked_transaction().ok().expect("writer");
+                        if *kind == "delete" {
+                            assert!(matches!(tx.execute("DELETE FROM messages WHERE session_id=?1", [sid]), Ok(1)));
+                            assert!(matches!(tx.execute("DELETE FROM sessions WHERE id=?1", [sid]), Ok(1)));
+                        } else {
+                            let info = json!(new.info).to_string();
+                            let extra = json!({"reported":true}).to_string();
+                            let data = json!(new.messages[0]).to_string();
+                            let layout = json!(compute_layout_meta(0, &new.messages[0])).to_string();
+                            assert!(matches!(tx.execute("UPDATE sessions SET info=?2,extra=?3,updated_at=2 WHERE id=?1",
+                                params![sid, info, extra]), Ok(1)));
+                            assert!(matches!(tx.execute("UPDATE messages SET data=?2,layout_meta=?3 WHERE session_id=?1",
+                                params![sid, data, layout]), Ok(1)));
+                        }
+                        if *kind == "rollback" { assert!(tx.rollback().is_ok()); } else { assert!(tx.commit().is_ok()); }
+                        let actual = snapshot(db, sid);
+                        if *kind == "delete" { assert!(actual.is_empty()); } else {
+                            verify_rows(&actual[1..], 0, if *kind == "rollback" { &old.messages } else { &new.messages });
+                        }
+                        assert!(release.0.send(()).is_ok());
+                        pending.join().ok().expect("reader")
+                    });
+                    match *kind {
+                        "delete" => assert!(matches!(a.load(sid), Err(e) if e == format!("Session not found: {sid}"))),
+                        "replace" => assert!(json!(read()) == json!(new)),
+                        _ => assert!(json!(read()) == json!(old)),
+                    }
+                    if json!(first) != json!(old) {
+                        let mut hybrid = old;
+                        hybrid.messages = match *kind {
+                            "delete" => Vec::new(),
+                            "replace" => new.messages,
+                            _ => panic!("mixed rollback"),
+                        };
+                        assert!(json!(first) == json!(hybrid), "unexpected read");
+                        mixed[usize::from(*kind == "replace")] += 1;
+                    }
+                }
+            });
+        }
+        assert_eq!(mixed, [0, 0], "mixed delete and replacement reads");
+    }
+
+    #[test]
+    fn trimmed_windows_release_spare_slots() {
+        use crate::session::same_handoff_message as same;
+        const N: u64 = 4096;
+        let mut oversized = [0usize; 3];
+        for mode in ["shared", "text"] {
+            let root = HistoryRoot::new();
+            let mut windows = Vec::new();
+            for sid in ["same", "cross", "invalid", "bad", "badrepeat", "long"] {
+                let cross = sid == "cross";
+                let mut initial = vec![msg("x", "start")];
+                if cross { initial.extend(history(&["summary"], Some(0))); }
+                initial.extend((0..N).map(|i| msg(&format!("i{i}"), "a")));
+                let barrier = initial.len() as u64;
+                if sid != "long" {
+                    initial.push(msg(match sid { "invalid" => "bad@id", "bad" => "y", _ => "x" }, "barrier"));
+                }
+                legacy(&root.dir, sid, initial);
+                windows.push((sid, u64::from(cross), barrier));
+            }
+            root.run("shared", |_, db| {
+                assert!(matches!(db.execute("UPDATE messages SET data='{' WHERE session_id IN ('bad','badrepeat')
+                    AND seq=?1", [N + 1]), Ok(2)));
+            });
+            root.run(mode, |a, db| {
+                assert!(a.load_messages_range_strict("badrepeat", 0, N + 2).is_err());
+                let LiveLoad { mut p, base, .. } = a.load_for_live("long").ok().expect("untrimmed");
+                let all = a.load_messages_range_strict("long", 0, N + 1).ok().expect("long range");
+                assert!(p.window_start_seq == 0 && p.messages.len() as u64 == N + 1);
+                assert!(all.writable_start == 0 && all.dup_anchor.is_none() && all.messages.len() == p.messages.len());
+                assert!(p.messages.iter().zip(&all.messages).all(|(x, y)| same(x, y)));
+                p.messages.pop();
+                committed(a, db, &p, &base);
+                assert!(a.load("long").is_ok_and(|p| p.messages.len() as u64 == N));
+
+                for &(sid, start, barrier) in &windows[..4] {
+                    let w = barrier + 1;
+                    let anchor = a.load_display_range(sid, barrier, w, w).ok().expect("display").remove(0);
+                    if sid == "bad" { assert!(same(&anchor, &crate::session::history_gap(barrier))); } else {
+                        assert!(anchor.id == format!("history-dup@{barrier}") && anchor.raw_text().contains("barrier"));
+                    }
+                    let mut tail = Vec::new();
+                    for target in [1, 3, 4] {
+                        let end = w + tail.len() as u64;
+                        let seal = walk_rows(db, sid, start, end, |_, _, _| Ok(())).ok().expect("raw seal");
+                        let strict = a.load_messages_range_strict(sid, start, end).ok().expect("range");
+                        let LiveLoad { mut p, base, dup_anchor } = a.load_for_live(sid).ok().expect("live window");
+                        assert!(strict.seal == seal && strict.first_summary == Some(start == 1));
+                        assert!(strict.writable_start == w && p.window_start_seq == w);
+                        assert!(base.floor() == if mode == "text" { w } else { 0 });
+                        assert!(base.id_floor() == if sid == "bad" { 0 } else { w });
+                        assert!([strict.dup_anchor, dup_anchor].iter().all(|m| m.as_ref().is_some_and(|m| same(m, &anchor))));
+                        for (i, messages) in [&strict.messages, &p.messages].into_iter().enumerate() {
+                            assert!(messages.len() == tail.len() && messages.iter().zip(&tail).all(|(x, y)| same(x, y)));
+                            oversized[i] += usize::from(messages.capacity() > 2 * tail.len());
+                        }
+                        while tail.len() < target { tail.push(msg(&format!("t{}", tail.len()), "tail")); }
+                        p.messages.clone_from(&tail);
+                        committed(a, db, &p, &base);
+                    }
+                }
+            });
+            root.run(mode, |a, _| {
+                for &(sid, _, barrier) in &windows[..4] {
+                    let live = a.load_for_live(sid).ok().expect("tail reopened");
+                    assert!(live.p.window_start_seq == barrier + 1 && live.p.messages.len() == 4);
+                    assert!(live.p.messages.iter().enumerate().all(|(i, m)| same(m, &msg(&format!("t{i}"), "tail"))));
+                    if sid != "invalid" || mode != "text" {
+                        let p = a.load(sid).ok().expect("full history");
+                        assert!(p.messages.len() as u64 == barrier + 5 - u64::from(sid == "bad"));
+                    }
+                }
+            });
+            // Measure the actual installation, not persisted() or any later Undo truncate.
+            root.runtime.block_on(async {
+                use crate::ops::{get_or_load, tests::{barrier_fixture, close_history, new_live}};
+                let (hub, _control, db) = barrier_fixture(true, mode == "text").await;
+                let mut capacities = Vec::new();
+                for k in [0, 1, 3] {
+                    let seed = new_live(&hub).await;
+                    seed.lock().messages = (0..N + 1 + k).map(|i| msg(&format!("w{i}"), "a")).collect();
+                    close_history(&hub, &seed).await;
+                    assert!(matches!(db.execute("UPDATE messages SET data='{' WHERE session_id=?1 AND seq=?2",
+                        params![seed.id, N]), Ok(1)));
+                    let live = get_or_load(&hub, &seed.id).await.ok().expect("winner");
+                    assert!(hub.store.flush().is_ok() && crate::ops::registered(&hub, &live));
+                    let st = live.lock();
+                    assert!(!st.text_base.conflicted() && st.window_start_seq == N + 1 && st.history_barrier);
+                    assert!(st.messages.len() as u64 == k && st.messages.iter().enumerate().all(|(i, m)|
+                        m.id == format!("w{}", N + 1 + i as u64)));
+                    capacities.push((st.messages.len(), st.messages.capacity()));
+                }
+                hub.close_db(db);
+                oversized[2] += capacities.iter().filter(|&&(len, cap)| cap > 2 * len).count();
+            });
+        }
+        assert_eq!(oversized, [0; 3], "oversized strict, live and winner windows");
+    }
+
+    #[test]
     fn duplicate_ids_close_only_the_unsafe_window() {
         for (ids, summary, bad, w) in [
             (vec!["x", "x"], None, None, 2),
@@ -4558,6 +4763,365 @@ mod tests {
             drop(db);
             assert!(a.close().is_ok() && std::fs::remove_dir_all(dir).is_ok());
         }
+    }
+
+    // The fixture owns the only deletion right. Use a separate child database
+    // for legacy import and lease changes; retire each generation before reuse.
+    struct HistoryRoot {
+        owner: crate::ops::tests::FixtureHub,
+        dir: PathBuf,
+        runtime: tokio::runtime::Runtime,
+    }
+
+    impl HistoryRoot {
+        fn new() -> Self {
+            let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()
+                .ok().expect("history runtime");
+            let (owner, _) = runtime.block_on(crate::ops::tests::fixture(false));
+            let dir = owner.opts.data_dir.join(crate::util::random_hex(32));
+            let mut builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+            assert!(builder.create(&dir).is_ok() && builder.create(dir.join("sessions")).is_ok());
+            Self { owner, dir, runtime }
+        }
+
+        fn run(&self, mode: &str, test: impl FnOnce(&Store, &Connection)) {
+            use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+            let active = self.owner.task();
+            let mut watch = w3_db::arm(&self.dir).expect("history generation");
+            let a = history_mode(&self.dir, mode);
+            let db = Connection::open_with_flags(&a.path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
+                .ok().expect("history connection");
+            let outcome = catch_unwind(AssertUnwindSafe(|| test(&a, &db)));
+            let closed = db.close().is_ok();
+            let deadline = std::time::Instant::now() + DB_BUSY_TIMEOUT;
+            let reply = a.w3_queue_close();
+            drop(a);
+            let ack = reply.is_ok_and(|rx| matches!(w3_db::receive_before(&rx, deadline), Ok(Ok(()))));
+            let retired = watch.wait_until(deadline);
+            if closed && ack && retired { active.reaped(); }
+            if let Err(error) = outcome { resume_unwind(error); }
+            assert!(closed && ack && retired, "history retirement");
+        }
+    }
+
+    fn verify_rows(rows: &[Vec<SqlValue>], start: u64, expected: &[Message]) {
+        assert!(rows.len() == expected.len());
+        for (i, (row, m)) in rows.iter().zip(expected).enumerate() {
+            let seq = start + i as u64;
+            let [SqlValue::Integer(n), SqlValue::Text(id), SqlValue::Integer(time),
+                SqlValue::Text(data), SqlValue::Text(layout)] = row.as_slice() else { panic!("row shape") };
+            assert!(*n == seq as i64 && id == &m.id && *time == m.time);
+            assert!(serde_json::from_str::<serde_json::Value>(data).ok() == Some(serde_json::json!(m)));
+            assert!(serde_json::from_str::<MessageLayoutMeta>(layout).ok() == Some(compute_layout_meta(seq, m)));
+        }
+    }
+
+    fn committed(a: &Store, db: &Connection, p: &Persisted, base: &Arc<TextBase>) {
+        let ticket = a.save_checked(p.clone(), base.clone()).ok().expect("enqueue good");
+        assert!(ticket.wait(DB_BUSY_TIMEOUT) == Ok(SaveResult::Committed));
+        let rows = snapshot(db, &p.info.id);
+        assert!(rows.len() == 1 + p.window_start_seq as usize + p.messages.len());
+        verify_rows(&rows[1 + p.window_start_seq as usize..], p.window_start_seq, &p.messages);
+    }
+
+    fn finished(parts: Vec<Part>) -> Message {
+        Message { role: Role::Assistant, time_end: Some(2), parts, ..msg("b", "") }
+    }
+
+    fn tool(call: &str, name: &str, state: ToolState) -> Part {
+        Part::Tool {
+            call_id: call.into(), name: name.into(), state, purpose: String::new(),
+            input: serde_json::json!({}), raw_input: "{}".into(), provider_data: None,
+            output: state.is_final().then(|| "out".into()), meta: None, images: vec![],
+            time: 1, time_end: state.is_final().then_some(2), run_at: None,
+        }
+    }
+
+    fn binding_changes() -> Vec<(Message, Message)> {
+        use serde_json::json;
+        let mut cases = Vec::new();
+        let text = finished(msg("b", "old").parts);
+        let done = tool("k", "read", ToolState::Done);
+        let running = tool("next", "read", ToolState::Running);
+        let change = |m: &Message, f: fn(&mut Message)| {
+            let mut new = m.clone();
+            f(&mut new);
+            (m.clone(), new)
+        };
+        cases.push((text.clone(), finished(msg("b", "new").parts)));
+        cases.push(change(&text, |m| m.time_end = None));
+        cases.push(change(&text, |m| m.time_end = Some(3)));
+        cases.push(change(&text, |m| m.model = Some(ModelRef::default())));
+        cases.push(change(&text, |m| m.agent = Some("other".into())));
+        cases.push(change(&text, |m| m.usage = Some(Usage::default())));
+        cases.push(change(&text, |m| m.error = Some("other".into())));
+        cases.push(change(&text, |m| m.parts.push(tool("c9", "bash", ToolState::Running))));
+        cases.push(change(&text, |m| m.parts.clear()));
+        cases.push(change(&text, |m| m.parts[0] = Part::Text { text: "old".into(), time: 2 }));
+        let mut pair = text.clone();
+        pair.parts.push(done.clone());
+        cases.push(change(&pair, |m| m.parts.swap(0, 1)));
+        cases.push(change(&pair, |m| {
+            m.parts[0] = Part::Text { text: "new".into(), time: 1 };
+            m.parts[1] = tool("other", "read", ToolState::Done);
+        }));
+        let reasoning = Part::Reasoning { text: "old".into(), time: 1, time_end: Some(2), provider_data: None };
+        for (key, value) in [("text", json!("new")), ("time", json!(2)), ("time_end", json!(3)),
+            ("provider_data", json!({"signature":1}))] {
+            let mut part = json!(reasoning);
+            part[key] = value;
+            cases.push((finished(vec![reasoning.clone()]),
+                finished(vec![serde_json::from_value(part).ok().expect("reasoning")])));
+        }
+        for state in [ToolState::Done, ToolState::Error, ToolState::Denied, ToolState::Cancelled] {
+            let old = tool("k", "read", state);
+            for (key, value) in [("call_id", json!("j")), ("name", json!("edit")), ("purpose", json!("p")),
+                ("input", json!({"arg":1})), ("raw_input", json!("{ }")), ("provider_data", json!([1])),
+                ("output", json!("alt")), ("meta", json!({"extra":true})), ("time", json!(2)),
+                ("time_end", json!(3)), ("run_at", json!(4)), ("state", json!(ToolState::Running)),
+                ("images", json!([attachments::tests::picture()]))] {
+                let mut part = json!(old);
+                part[key] = value;
+                cases.push((finished(vec![old.clone()]),
+                    finished(vec![serde_json::from_value(part).ok().expect("tool")])));
+            }
+        }
+        for name in ["create_session", "resume_session"] {
+            let mut old = tool("k", name, ToolState::Done);
+            if let Part::Tool { meta, .. } = &mut old { *meta = Some(json!({"goal_files":["/A"]})); }
+            for value in [json!({"goal_files":["/B"]}), json!({"goal_files":["/A"],"extra":1})] {
+                let mut next = old.clone();
+                if let Part::Tool { meta, .. } = &mut next { *meta = Some(value); }
+                cases.push((finished(vec![old.clone()]), finished(vec![next])));
+            }
+        }
+        let mut missing_end = finished(vec![done.clone()]);
+        missing_end.time_end = None;
+        if let Part::Tool { time_end, .. } = &mut missing_end.parts[0] { *time_end = None; }
+        for old in [missing_end, finished(vec![done, running.clone()])] {
+            cases.push(change(&old, |m| {
+                if let Part::Tool { output, .. } = &mut m.parts[0] { *output = Some("alt".into()); }
+            }));
+        }
+        for old in [running, tool("k", "read", ToolState::Streaming)] {
+            cases.push(change(&finished(vec![old]), |m| {
+                if let Part::Tool { call_id, .. } = &mut m.parts[0] { *call_id = "other".into(); }
+            }));
+        }
+        cases.push(change(&finished(vec![tool("k", "read", ToolState::Running)]), |m| {
+            m.parts[0] = tool("k", "read", ToolState::Delayed);
+        }));
+        let mut user = msg("b", "old");
+        user.goal_context = Some(GoalInjection { text: "goal".into(), images: vec![] });
+        cases.push(change(&user, |m| m.goal_context = None));
+        user.parts.push(Part::Image { image: attachments::tests::picture(), name: None });
+        cases.push(change(&user, |m| { m.parts.pop(); }));
+        cases
+    }
+
+    #[test]
+    fn retained_finished_rows_reject_rebinding() {
+        use final_probe::{arm, expect, Point as P};
+        let mut accepted = 0;
+        for mode in ["shared", "degraded", "text"] {
+            let root = HistoryRoot::new();
+            legacy(&root.dir, "control", vec![msg("c", "control")]);
+            let mut cases = Vec::new();
+            for (old, new) in binding_changes() {
+                assert!(serde_json::json!(old) != serde_json::json!(new) && old.id == new.id);
+                for shape in ["same", "truncate", "frozen", "summary"] {
+                    let sid = crate::util::random_hex(24);
+                    let mut initial = match shape {
+                        "frozen" => vec![msg("x", "same"), msg("x", "same"), msg("a", "first")],
+                        "truncate" => vec![msg("a", "first")],
+                        _ => vec![],
+                    };
+                    initial.push(old.clone());
+                    legacy(&root.dir, &sid, initial.clone());
+                    let mut draft = vec![new.clone()];
+                    if shape == "summary" { draft.insert(0, history(&["summary"], Some(0)).remove(0)); }
+                    cases.push((sid, initial, draft));
+                }
+            }
+            root.run("shared", |a, _| assert!(a.exists("control")));
+            root.run(mode, |a, db| {
+                assert!(a.load("control").is_ok());
+                for (sid, initial, draft) in &cases {
+                    let before = snapshot(db, sid);
+                    verify_rows(&before[1..], 0, initial);
+                    let LiveLoad { mut p, base, .. } = a.load_for_live(sid).ok().expect("old base");
+                    let w = if initial.len() == 4 { 2 } else { 0 };
+                    assert!(p.window_start_seq == w && base.id_floor() == w && !base.conflicted());
+                    assert!(base.floor() == if mode == "text" { w } else { 0 });
+                    assert!(serde_json::json!(p.messages) == serde_json::json!(&initial[w as usize..]));
+                    p.messages = draft.clone();
+                    {
+                        let cleanup = arm(&a.path, sid, P::AfterCleanup);
+                        // Only Shared retains the probe's control entry across commands.
+                        // TextOnly clears the entire cache and must never reach Staged.
+                        if mode != "text" { expect(sid, P::AfterCleanup, None, cases.len() + 1, false); }
+                        let stage = arm(&a.path, sid, P::Staged);
+                        let answered = arm(&a.path, sid, P::Answered);
+                        let ticket = a.save_checked(p.clone(), base.clone()).ok().expect("enqueue draft");
+                        // Don't let a waiter timeout cause the very conflict under test.
+                        assert!(answered.reached(DB_BUSY_TIMEOUT));
+                        let receipt = ticket.wait(DB_BUSY_TIMEOUT);
+                        let after = snapshot(db, sid);
+                        if receipt == Ok(SaveResult::Committed) {
+                            verify_rows(&after[1 + w as usize..], w, draft);
+                            assert!(after != before);
+                            accepted += 1;
+                            continue;
+                        }
+                        assert!(receipt.is_err() && base.conflicted() && stage.count() == 0);
+                        assert!(cleanup.count() == 1 && cleanup.reached(Duration::ZERO));
+                        assert!(base.last.lock().unwrap().is_none() && after == before);
+                        assert!(a.save_checked(p, base).is_err() && a.flush().is_ok());
+                        assert!(answered.count() == 1 && snapshot(db, sid) == before);
+                    }
+                    let LiveLoad { p, base, .. } = a.load_for_live(sid).ok().expect("fresh reader");
+                    assert!(serde_json::json!(p.messages) == serde_json::json!(&initial[w as usize..]));
+                    committed(a, db, &p, &base);
+                }
+            });
+        }
+        assert_eq!(accepted, 0, "retained drafts committed");
+    }
+
+    #[test]
+    fn retained_rows_allow_real_progress() {
+        use serde_json::json;
+        use ToolState::*;
+        let mut moved_edits = 0;
+        for mode in ["shared", "degraded", "text"] {
+            let root = HistoryRoot::new();
+            let mut empty = finished(vec![]);
+            empty.time_end = None;
+            legacy(&root.dir, "main", vec![msg("u", "start"), empty]);
+            let old = finished(msg("b", "old").parts);
+            legacy(&root.dir, "move", vec![msg("x", "x"), msg("x", "x"), msg("a", "a"), old.clone()]);
+            legacy(&root.dir, "edit", vec![old.clone()]);
+            root.run("shared", |a, _| assert!(a.exists("main")));
+            let mut expected = Vec::new();
+            root.run(mode, |a, db| {
+                let LiveLoad { mut p, base, .. } = a.load_for_live("main").ok().expect("open");
+                let save = |p: &Persisted| committed(a, db, p, &base);
+                save(&p);
+                let goal = GoalInjection { text: "goal".into(), images: vec![] };
+                p.messages[0].goal_context = Some(goal.clone());
+                p.messages[1].parts = vec![
+                    Part::Text { text: "delta".into(), time: 1 },
+                    Part::Reasoning { text: "start".into(), time: 1, time_end: None, provider_data: None },
+                    tool("temporary", "create_session", Streaming),
+                ];
+                save(&p);
+                p.messages[1] = finished(vec![
+                    Part::Text { text: "final".into(), time: 1 },
+                    Part::Reasoning { text: "end".into(), time: 1, time_end: Some(2), provider_data: Some(json!(1)) },
+                    tool("first", "create_session", Streaming), tool("second", "read", Streaming),
+                ]);
+                p.messages[1].usage = Some(Usage::default());
+                save(&p);
+                for next in [AwaitingPermission, Delayed, Running, Running, Done] {
+                    if let Part::Tool { state, time, run_at, time_end, output, meta, .. } = &mut p.messages[1].parts[2] {
+                        *run_at = (next == Delayed).then_some(3);
+                        if next == Running {
+                            if *state == Running { *meta = Some(json!({"progress":1})); } else { *time = 3; }
+                        } else if next == Done {
+                            *time_end = Some(4);
+                            *output = Some("ok".into());
+                            *meta = Some(json!({"goal_files":["/A"]}));
+                        }
+                        *state = next;
+                    }
+                    save(&p);
+                }
+                // Skip permission/delay on the second call. Preserve the entire first result.
+                p.messages[1].parts[3] = tool("second", "read", Running);
+                save(&p);
+                if mode == "text" {
+                    assert!(crate::session::cancel_unfinished(&mut p.messages, crate::engine::CANCELLED_OUTPUT, None));
+                } else {
+                    let mut done = tool("second", "read", Done);
+                    if let Part::Tool { images, .. } = &mut done { images.push(attachments::tests::picture()); }
+                    p.messages[1].parts[3] = done;
+                }
+                save(&p);
+                p.messages[1].error = Some("Aborted".into());
+                save(&p);
+                p.messages.insert(1, history(&["summary"], Some(0)).remove(0));
+                save(&p);
+                p.messages[1].goal_context = Some(goal);
+                save(&p);
+                let mut partial = finished(vec![Part::Text { text: "partial".into(), time: 1 },
+                    tool("pending", "read", Streaming)]);
+                partial.id = "partial".into();
+                partial.time_end = None;
+                p.messages.push(partial);
+                save(&p);
+                p.messages[3].parts.pop();
+                p.messages[3].time_end = Some(3);
+                p.messages[3].error = Some("Aborted".into());
+                save(&p);
+                p.messages.pop();
+                save(&p);
+                let mut retry = finished(vec![tool("retry", "read", Streaming)]);
+                retry.id = "retry".into();
+                retry.time_end = None;
+                p.messages.push(retry);
+                save(&p);
+                let mut answer = old.clone();
+                answer.id = "fresh".into();
+                p.messages[3] = answer;
+                save(&p);
+                p.messages.push(msg("queued", "tail"));
+                save(&p);
+                expected = p.messages[1..].to_vec();
+
+                let LiveLoad { mut p, base, .. } = a.load_for_live("move").ok().expect("move");
+                assert!(p.window_start_seq == 2);
+                let prefix = snapshot(db, "move");
+                p.messages.remove(0);
+                committed(a, db, &p, &base);
+                p.messages.clear();
+                committed(a, db, &p, &base);
+                assert!(snapshot(db, "move")[1..] == prefix[1..3]);
+
+                if mode != "text" {
+                    let mut edit = a.load("edit").ok().expect("editor");
+                    edit.messages[0] = finished(msg("b", "new").parts);
+                    a.save(edit.clone());
+                    assert!(a.flush().is_ok());
+                    verify_rows(&snapshot(db, "edit")[1..], 0, &edit.messages);
+                    for data in ["AQ==", "Ag=="] {
+                        edit.messages[0].parts.truncate(1);
+                        edit.messages[0].parts.push(Part::Image { image: ImageData::new("image/png", data), name: None });
+                        a.save(edit.clone());
+                        assert!(a.flush().is_ok());
+                        verify_rows(&snapshot(db, "edit")[1..], 0, &edit.messages);
+                    }
+                    let before = snapshot(db, "edit");
+                    edit.messages[0].parts[0] = Part::Text { text: "old".into(), time: 1 };
+                    edit.messages.insert(0, msg("a", "first"));
+                    a.save(edit.clone());
+                    assert!(a.flush().is_ok());
+                    let after = snapshot(db, "edit");
+                    if after != before {
+                        verify_rows(&after[1..], 0, &edit.messages);
+                        moved_edits += 1;
+                    }
+                }
+            });
+            root.run(mode, |a, db| {
+                let LiveLoad { mut p, base, .. } = a.load_for_live("main").ok().expect("reopen");
+                assert!(p.window_start_seq == 1 && json!(p.messages) == json!(expected));
+                p.messages.push(msg("after", "append"));
+                committed(a, db, &p, &base);
+            });
+        }
+        assert_eq!(moved_edits, 0, "bare edit moved and rebound a row");
     }
 
     #[test]

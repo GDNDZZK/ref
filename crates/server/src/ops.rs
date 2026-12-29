@@ -3208,6 +3208,184 @@ pub(crate) mod tests {
         }
     }
 
+    async fn check_goal_pair(hub: &Arc<Hub>, c: &Arc<Conn>, s: &Session, mid: &str, paths: &[String; 2]) {
+        let read = |path: &str| Request::GetGoalFile {
+            session_id: s.id.clone(), message_id: mid.into(), call_id: "k".into(), path: path.into(),
+        };
+        let file = crate::api::handle(hub, c, read(&paths[0])).await.ok().expect("bound file");
+        assert!(file["file"]["text"] == "first" && file["file"]["path"] == paths[0]);
+        let other = crate::api::handle(hub, c, read(&paths[1])).await;
+        assert!(matches!(other, Err(e) if e.code.is_none()
+            && e.message == format!("Path is not a goal file of this tool call: {}", paths[1])));
+    }
+
+    // Return true only for a demonstrable bad commit. Keep recording the two
+    // entry points independently, even on the pre-fix tree.
+    async fn finished_save(text: bool, reopen: bool, truncate: bool, change: &str, checked: bool) -> bool {
+        use ref_proto::{Part, Role, ServerFrame};
+        use serde_json::json;
+        let (hub, seed) = fixture(text).await;
+        assert!(hub.store.reference_lease() == Ok(!text));
+        let paths = [("a.md", "first"), ("b.md", "other")].map(|(name, body)| {
+            let path = hub.opts.data_dir.join(name);
+            assert!(fs::write(&path, body).is_ok());
+            dunce::canonicalize(path).ok().expect("private file").to_str().expect("fixture path").to_owned()
+        });
+        assert!(paths[0] != paths[1]);
+        let part = match change {
+            "goal" | "call" => serde_json::from_value(json!({
+                "type":"tool", "call_id":"k", "name":"create_session", "input":{}, "raw_input":"{}",
+                "state":"done", "output":"ok", "time":1, "time_end":2, "meta":{"goal_files":[paths[0]]}
+            })).ok().expect("completed tool"),
+            _ => Part::Text { text: "old".into(), time: 1 },
+        };
+        let mut answer = crate::session::new_message(Role::Assistant, MessageSource::Human, vec![part]);
+        answer.time_end = Some(answer.time);
+        let original = {
+            let mut st = seed.lock();
+            assert!(st.messages.len() == 1 && st.messages[0].id != answer.id);
+            st.messages.push(answer.clone());
+            json!(st.messages)
+        };
+        persist(&hub, &seed);
+        assert!(hub.store.flush().is_ok() && !seed.lock().text_base.conflicted());
+        let mut pending = PendingDb { hub: &hub, db: Some(hub.connect()) };
+        let db = pending.db.as_ref().expect("independent connection");
+        check_disk(db, &seed);
+        let s = if reopen {
+            close_history(&hub, &seed).await;
+            let live = get_or_load(&hub, &seed.id).await.ok().expect("reopen");
+            assert!(!Arc::ptr_eq(&live, &seed) && hub.store.flush().is_ok());
+            check_disk(db, &live);
+            live
+        } else { seed.clone() };
+        let before = disk(db, &s.id);
+        let conn = hub.add_conn();
+        conn.lock().hello = true;
+        conn.lock().watch.insert(s.id.clone());
+        if change == "goal" { check_goal_pair(&hub, &conn, &s, &answer.id, &paths).await; }
+        let control = change == "same";
+        let (base, draft) = {
+            let mut st = s.lock();
+            assert!(registered(&hub, &s) && !st.closed && !st.text_base.conflicted() && st.info.closed_at.is_none());
+            assert!(st.window_start_seq == 0 && st.run.is_none() && st.queue.is_empty() && st.handoff_queue.is_none());
+            assert!(json!(st.messages) == original);
+            if truncate { st.messages.remove(0); }
+            let b = st.messages.last_mut().expect("retained");
+            assert!(b.id == answer.id);
+            match change {
+                "same" => {}
+                "text" => b.parts[0] = Part::Text { text: "new".into(), time: 1 },
+                "append" => b.parts.push(serde_json::from_value(json!({
+                    "type":"tool", "call_id":"c9", "name":"bash", "input":{}, "raw_input":"{}",
+                    "state":"running"
+                })).ok().expect("new tool")),
+                "call" => {
+                    let Part::Tool { call_id, .. } = &mut b.parts[0] else { panic!("call") };
+                    *call_id = "j".into();
+                }
+                "goal" => {
+                    let Part::Tool { meta: Some(meta), .. } = &mut b.parts[0] else { panic!("meta") };
+                    meta["goal_files"][0] = json!(paths[1]);
+                }
+                _ => unreachable!(),
+            }
+            assert!((json!(b) == json!(answer)) == control);
+            if control && !checked {
+                st.queue.push_back(user_message(MessageSource::Human, "queued".into(), vec![]));
+            }
+            assert!(st.persisted_locked().is_some());
+            (st.text_base.clone(), json!(st.messages))
+        };
+        let gate = |point| arm(&hub.store.path, &s.id, point);
+        let ordinary = gate(FP::LiveStart);
+        let close = gate(FP::CheckedStart);
+        let answered = gate(FP::Answered);
+        let staged = gate(FP::Staged);
+        let exit = gate(FP::WatchExit);
+        if !checked {
+            persist(&hub, &s);
+            assert!(hub.store.flush().is_ok() && ordinary.count() == 1 && close.count() == 0);
+            if control { check_disk(db, &s); }
+        }
+        let invoke_close = checked || control;
+        let success = if invoke_close {
+            let req = Request::Close { session_id: s.id.clone() };
+            let result = crate::api::handle(&hub, &conn, req).await;
+            assert!(hub.store.flush().is_ok() && close.count() == 1 && answered.count() == 1);
+            match result {
+                Ok(_) => true,
+                Err(e) => {
+                    assert!(e.message == SAVE_CONFLICT && e.code.is_none());
+                    false
+                }
+            }
+        } else { !base.conflicted() };
+        assert!(ordinary.count() == usize::from(!checked));
+        if success {
+            assert!(!base.conflicted() && registered(&hub, &s) != invoke_close);
+            assert!(s.info().closed_at.is_some() == invoke_close && s.lock().closed == invoke_close);
+            check_disk(db, &s);
+            assert!(disk(db, &s.id) != before);
+        } else {
+            assert!(!control && staged.count() == 0 && base.conflicted());
+            assert!(registered(&hub, &s) && disk(db, &s.id) == before);
+            exit.wait().await;
+            let st = s.lock();
+            assert!(!st.closed && st.info.closed_at.is_none() && Arc::ptr_eq(&st.text_base, &base));
+            assert!(json!(st.messages) == draft && st.queue.is_empty());
+        }
+        let frames = conn.out.drain();
+        assert_eq!(frames.iter().filter(|f| matches!(f, ServerFrame::Event {
+            session_id, event: SessionEvent::Closed } if session_id == &s.id)).count(),
+            usize::from(success && invoke_close));
+        assert_eq!(frames.iter().filter(|f| matches!(f, ServerFrame::Event {
+            session_id, event: SessionEvent::Error { text } } if session_id == &s.id && text == SAVE_CONFLICT)).count(),
+            usize::from(!success));
+        if !success {
+            assert!(!frames.iter().any(|f| matches!(f, ServerFrame::HistoryChanged {
+                change: Some(HistoryChange::Upserted { session }), .. } if session.id == s.id)));
+            let copy = crate::api::handle(&hub, &conn, attach_req(&s, true)).await.ok().expect("copy draft");
+            assert!(copy["snapshot"]["messages"] == draft);
+            assert!(hub.store.flush().is_ok() && disk(db, &s.id) == before);
+            if change == "goal" {
+                // Only after proving failure and copyability, isolate the artificial
+                // live edit. The host removal is NOT a successful Close.
+                hub.remove_conn(conn.id);
+                assert!(hub.remove_session(&s.id).is_some_and(|old| Arc::ptr_eq(&old, &s)));
+                let reader = get_or_load(&hub, &s.id).await.ok().expect("isolated reader");
+                assert!(!Arc::ptr_eq(&reader, &s) && json!(reader.lock().messages) == original);
+                let fresh = hub.add_conn();
+                fresh.lock().hello = true;
+                check_goal_pair(&hub, &fresh, &reader, &answer.id, &paths).await;
+                hub.remove_conn(fresh.id);
+                assert!(hub.store.flush().is_ok() && disk(db, &s.id) == before);
+            }
+        }
+        if !conn.kill.is_cancelled() { hub.remove_conn(conn.id); }
+        hub.close_db(pending.db.take().expect("independent connection"));
+        success && !control
+    }
+
+    #[tokio::test]
+    async fn live_finished_rows_are_not_editable() {
+        let mut accepted = [0usize; 2];
+        for text in [false, true] {
+            for reopen in [false, true] {
+                for truncate in [false, true] {
+                    for change in ["same", "text", "call", "goal", "append"] {
+                        for checked in [false, true] {
+                            if finished_save(text, reopen, truncate, change, checked).await {
+                                accepted[usize::from(checked)] += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(accepted, [0, 0], "bad ordinary and checked commits");
+    }
+
     async fn close_boundary(text: bool, delete: bool, cut: &str) {
         use ref_proto::ServerFrame;
         let (hub, s) = fixture(text).await;
