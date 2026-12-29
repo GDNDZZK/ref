@@ -693,11 +693,23 @@ async function runRequest(action: (check: () => void) => Promise<void>): Promise
   }
 }
 
+async function readFiles(file?: string): Promise<ConfigFilesInfo> {
+  try {
+    return await connection.getConfigFiles(file, workspace.effectiveCwd)
+  } catch (error: unknown) {
+    // A failed read cannot establish an uncertain write or impose its lock.
+    if (error instanceof RefError && error.code === 'config_commit_unknown') {
+      throw new RefError('Configuration read failed')
+    }
+    throw error
+  }
+}
+
 async function fetchInitial(): Promise<void> {
   loading.value = true
   if (!connected.value) actionError.value = t('config.editor.subscription.config_unavailable')
   await runRequest(async (check) => {
-    const info = await connection.getConfigFiles(undefined, workspace.effectiveCwd)
+    const info = await readFiles()
     check()
     applyFilesInfo(info)
   })
@@ -1159,7 +1171,7 @@ function onProfileSelectChange(event: Event): void {
 
 async function loadProfile(file: string): Promise<void> {
   await runRequest(async (check) => {
-    const info = await connection.getConfigFiles(file, workspace.effectiveCwd)
+    const info = await readFiles(file)
     check()
     if (info.selected_file !== file) throw stale()
     applyFilesInfo(info)
@@ -1372,20 +1384,20 @@ async function reloadCurrent(): Promise<void> {
       info =
         subscribed && !active
           ? await connection.refreshConfigSubscription(file, workspace.effectiveCwd)
-          : await connection.getConfigFiles(file, workspace.effectiveCwd)
+          : await readFiles(file)
       check()
       if (info.selected_file !== file) throw stale()
     } catch (error) {
       check()
       if (dirty.value) throw error
       if (subscribed) {
-        const latest = await connection.getConfigFiles(file, workspace.effectiveCwd)
+        const latest = await readFiles(file)
         check()
         if (!dirty.value && latest.selected_file === file) applyFilesInfo(latest)
         throw error
       }
       if (!(error instanceof RefError && error.code === 'not_found')) throw error
-      info = await connection.getConfigFiles(undefined, workspace.effectiveCwd)
+      info = await readFiles()
       check()
     }
     applyFilesInfo(info)

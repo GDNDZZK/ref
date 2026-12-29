@@ -1548,7 +1548,7 @@ QCoro::Task<> ConfigEditorController::fetchTask(std::optional<QString> fileName,
 	}
 	if(!result)
 	{
-		setErrorText(result.error().message);
+		setErrorText(editError({}));
 		co_return;
 	}
 	if((fileName && *fileName != result->selectedFile) || !validSelection(*result, !fileName, true))
@@ -2014,7 +2014,7 @@ QCoro::Task<> ConfigEditorController::reloadTask()
 		}
 		if(!filesResult)
 		{
-			setErrorText(filesResult.error().message);
+			setErrorText(editError({}));
 			co_return;
 		}
 		applyServerInfo(*filesResult, false);
@@ -2054,7 +2054,7 @@ QCoro::Task<> ConfigEditorController::reloadTask()
 	}
 	if(!filesResult)
 	{
-		setErrorText(filesResult.error().message);
+		setErrorText(editError({}));
 		co_return;
 	}
 	applyServerInfo(*filesResult, false);
