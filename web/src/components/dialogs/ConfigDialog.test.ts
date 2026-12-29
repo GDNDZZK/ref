@@ -2147,8 +2147,9 @@ describe('ConfigDialog', () => {
       reply: ConfigResetPreview,
       target: string | string[],
       released: string[] = [],
-    ) {
-      input().setSelectionRange(1, 2)
+      selection: readonly [number, number] = [1, 2],
+    ): Promise<ReturnType<typeof state>> {
+      input().setSelectionRange(...selection)
       const before = state()
       const count = previewConfigReset.mock.calls.length
       previewConfigReset.mockResolvedValueOnce(reply)
@@ -3134,6 +3135,869 @@ describe('ConfigDialog', () => {
     expect(judge(raw, changes, ids, result('{}', ids)).kind).toBe('reject')
     expect(judge(raw, [hidden], ['opaque'], result('{}', ['opaque'])).kind).toBe('apply')
   })
+
+  // new: previous gate accepts the synthetic success. old: existing refusal.
+  // ok: independent control. Never prime the dialog's evidence or history.
+  async function bodyDialog(initial: ConfigFilesInfo, draft = initial.raw_text): Promise<ResetDialog> {
+    const d = await resetDialog(initial, draft)
+    // A red assertion must not leave a global shortcut handler in the next case.
+    const unmount = vi.spyOn(d.wrapper, 'unmount')
+    onTestFinished(() => {
+      if (!unmount.mock.calls.length) d.wrapper.unmount()
+    })
+    expect(d.state().raw).toBe(draft)
+    return d
+  }
+
+  const bodyReply = (raw: string, ids: string[], changes: ConfigChange[]): ConfigResetPreview => ({
+    ...result(raw, ids),
+    changes,
+  })
+  const addedRow = (row: ConfigChange): ConfigChange => ({ ...row, kind: 'added' })
+  const anonymous = (...path: string[]): ConfigChange => ({ path, kind: 'set', blocked: false })
+  const blocker = { ...addedRow(pin('A', 'a', 'n')), blocked: true }
+  const conflictBase = '{"a":{"n":2},"old":1}'
+  const kTomb = tomb('K')
+  const aliasAdded = addedRow(pin('A', ...aliasPath))
+
+  async function bodyPreview(
+    d: ResetDialog,
+    index: number,
+    target: string | string[],
+    released: string[],
+    reply: ConfigResetPreview,
+    accept: boolean,
+  ): Promise<void> {
+    const before = await d.pick(index, reply, target, released)
+    if (accept) {
+      expect(d.wrapper.find('.prompt-bar').exists()).toBe(false)
+      expect(d.state().raw).toBe(reply.raw_text)
+      expect(d.state().marks).toHaveLength(reply.changes.length)
+      expect(d.wrapper.text()).not.toContain('Copy your draft')
+      // Also distinguish equal-text adoption from a silent no-op.
+      expect(d.wrapper.text()).toContain('Undo reset')
+    } else await d.rejected(before)
+    expect(d.notices.notices).toEqual([])
+    expect(d.getConfigFiles).toHaveBeenCalledTimes(1)
+  }
+
+  it.each([
+    'new-missing', 'new-value', 'new-visible', 'new-anonymous', 'new-remove', 'new-again',
+    'new-conflict', 'new-unknown', 'old-outside', 'old-hidden-add', 'ok-retained', 'ok-reveal',
+    'ok-conflict', 'ok-conflict-hidden', 'ok-unknown', 'ok-null', 'ok-false', 'ok-zero', 'ok-string',
+    'ok-object', 'ok-array', 'ok-segments', 'new-segments', 'new-array-index', 'new-array-order',
+    'ok-semantic', 'new-decimal', 'new-rules', 'ok-rules', 'new-integer', 'ok-integer', 'new-payload',
+    'ok-payload',
+  ])('previewBodyUsesSentDraft: %s', async (scenario: string): Promise<void> => {
+    const ok = scenario.startsWith('ok-')
+    const name = scenario.slice(scenario.indexOf('-') + 1)
+    if (name.startsWith('conflict')) {
+      const initial = subscribed(conflictBase, { status: 'conflict', changes: [blocker, absent] })
+      const draft = scenario === 'ok-conflict' ? '{"a":{"n":2},"old":1,"x":3}' : conflictBase
+      const d = await bodyDialog(initial, draft)
+      const reply =
+        name === 'conflict-hidden'
+          ? bodyReply('{"a":null,"new":1}', ['A'], [absent])
+          : bodyReply('{"a":null,"new":1,"x":3}', ['A'], [shown])
+      await bodyPreview(d, 0, 'A', [], reply, ok)
+      return
+    }
+    if (name === 'again') {
+      const d = await bodyDialog(subscribed('{"y":2}', { changes: [absent, kTomb, yPin] }), firstDraft)
+      await bodyPreview(d, 2, 'Y', [], bodyReply(firstResult, ['Y'], [shown, kTomb]), true)
+      await d.area().setValue('{"x":4,"y":1}')
+      await bodyPreview(d, 1, 'K', ['Y'], bodyReply('{"x":3,"y":1,"z":1}', ['Y', 'K'], [shown]), false)
+      return
+    }
+    if (name === 'unknown' || name === 'outside') {
+      const outside = name === 'outside'
+      const initial = subscribed('{"y":2}', { changes: [absent, outside ? yPin : kTomb] })
+      const d = await bodyDialog(initial, ok ? firstDraft : initial.raw_text)
+      const id = outside ? 'Y' : 'K'
+      const raw = outside ? firstResult : '{"x":3,"y":2,"z":1}'
+      await bodyPreview(d, 1, id, [], bodyReply(raw, [id], [shown]), ok)
+      return
+    }
+
+    // Use the same root as Y so the existing sameOutside check is not the oracle.
+    const agent = name === 'rules' || name === 'payload'
+    const root = agent ? 'agent' : name === 'integer' ? 'mcp' : 'obj'
+    const parent = root === 'obj' ? [root] : [root, 'a']
+    const key = name === 'integer' ? 'timeout' : name === 'rules' ? 'permission' : 'x'
+    const path = [...parent, key]
+    if (name === 'segments') path.push('a.b', '/', '', '0')
+    if (name === 'array-index') path.push('0')
+    const wrap = (y: number, value: string) => {
+      const fields = `{"y":${y}${value ? `,"${key}":${value}` : ''}}`
+      return `{"${root}":${root === 'obj' ? fields : `{"a":${fields}}`}}`
+    }
+    const pair: Record<string, [string, string]> = {
+      missing: ['', '3'],
+      visible: ['', '3'],
+      anonymous: ['', '3'],
+      value: ['4', '3'],
+      remove: ['3', ''],
+      retained: ['', ''],
+      null: ['null', 'null'],
+      false: ['false', 'false'],
+      zero: ['0', '0'],
+      string: ['""', '""'],
+      object: ['{}', '{}'],
+      array: ['[]', '[]'],
+      segments: [
+        ok ? '{"a.b":{"/":{"":{"0":false}}}}' : '{"a":{"b":{"/":{"":{"0":false}}}}}',
+        '{"a.b":{"/":{"":{"0":false}}}}',
+      ],
+      'array-index': ['[1]', '{"0":1}'],
+      'array-order': ['[1,2]', '[2,1]'],
+      semantic: ['{"a":1e1,"b":2}', '{"b":2,"a":10}'],
+      decimal: ['0.10000000000000001', '0.1'],
+      rules: ['{"a":1e1,"b":2}', ok ? '{"a":10,"b":2}' : '{"b":2,"a":10}'],
+      integer: ok ? ['1.0', '1e0'] : ['1', '1.0'],
+      payload: [ok ? '1.0' : '1', '1.0'],
+    }
+    const [sent, returned] = pair[name] ?? ['3', '3']
+    const disclosed = name === 'visible' || name === 'remove'
+    const noId = root !== 'obj' || name === 'anonymous' || name === 'array-index'
+    const y = pin('Y', ...parent, 'y')
+    const h = pin('H', ...path)
+    const changes = noId ? [y] : [disclosed ? h : absent, y]
+    const d = await bodyDialog(subscribed(wrap(2, disclosed ? '2' : ''), { changes }), wrap(2, sent))
+    if (name === 'hidden-add') {
+      await d.wrapper.findAll('[role="listitem"] button')[2]!.trigger('click')
+      await flushPromises()
+      expect(d.wrapper.text()).toContain('Cannot reset this selection')
+      expect(d.previewConfigReset).not.toHaveBeenCalled()
+      expect(d.saveConfigFile).not.toHaveBeenCalled()
+      return
+    }
+    const row = noId ? anonymous(...path) : returned ? h : absent
+    await bodyPreview(d, noId ? 0 : 1, 'Y', [], bodyReply(wrap(1, returned), ['Y'], [row]), ok)
+  })
+
+  const discardBody = (d: ResetDialog) => d.wrapper.get('.footer-actions button:first-child').trigger('click')
+  async function rereadBody(d: ResetDialog, initial: ConfigFilesInfo): Promise<void> {
+    await discardBody(d)
+    d.getConfigFiles.mockResolvedValueOnce(initial)
+    await d.wrapper.get('button[aria-label="Reload profile from disk"]').trigger('click')
+    await flushPromises()
+    expect(d.getConfigFiles.mock.calls.slice(1)).toEqual([[undefined, '/work']])
+    expect(d.reloadConfig).not.toHaveBeenCalled()
+    expect(d.state().raw).toBe(initial.raw_text)
+  }
+
+  function questionHandler(d: ResetDialog): () => void {
+    const buttons = d.wrapper.findAllComponents({ name: 'DialogButton' })
+    const accept = buttons.filter((b) => b.element.closest('.prompt-bar'))[1]!.vm.$.vnode.props!.onClick
+    expect(typeof accept).toBe('function')
+    return accept
+  }
+
+  it.each([
+    'new-pin-set', 'new-pin-added', 'new-pin-set-save', 'new-pin-added-save', 'ok-pin-set-null',
+    'ok-pin-added-save', 'ok-pin-set-delete', 'new-pin-added-delete', 'new-pin-added-delete-save',
+    'ok-pin-added-omit', 'ok-pin-added-omit-save', 'old-pin-set-same', 'new-set', 'new-added',
+    'new-set-save', 'new-added-save', 'new-public', 'new-public-save', 'ok-added-rehide',
+    'ok-added-edit', 'ok-set-edit-save', 'new-hide', 'new-omit', 'new-undo', 'new-redo', 'new-fork',
+    'new-trim', 'new-discard', 'ok-read', 'ok-fresh-id',
+  ])('resetPutKindEvidence: %s', async (scenario: string): Promise<void> => {
+    const ok = scenario.startsWith('ok-')
+    const save = scenario.endsWith('-save')
+    const added = scenario.includes('-added')
+    if (scenario.includes('-pin-')) {
+      const x = pin('X', 'n')
+      const base = '{"n":2,"y":2}'
+      const initial = subscribed(base, { changes: [added ? addedRow(x) : x, yPin] })
+      if (scenario === 'old-pin-set-same') {
+        const d = await bodyDialog(initial, `${base} `)
+        await checkRevision(d, [addedRow(x), yPin], [], false, base)
+        return
+      }
+      const remove = scenario.includes('-delete')
+      const omit = scenario.includes('-omit')
+      const n = scenario.endsWith('-null') ? null : 3
+      const text = (y: number) => JSON.stringify(omit || remove ? { y } : { n, y })
+      const d = await bodyDialog(initial, text(2))
+      const put = ok ? (added ? addedRow(x) : x) : added ? x : addedRow(x)
+      const rows = omit ? [] : [remove ? tomb('X') : put]
+      if (save) await checkRevision(d, [...rows, yPin], [], ok)
+      else await bodyPreview(d, 1, 'Y', [], bodyReply(text(1), ['Y'], rows), ok)
+      return
+    }
+
+    const disclosed = scenario.includes('-public')
+    const key = disclosed ? 'model' : 'x'
+    const h = pin('H', key)
+    const old = disclosed ? { ...absent, path: [key] } : absent
+    const text = (value: number, y: number) => JSON.stringify({ [key]: disclosed ? `p/${value}` : value, y })
+    const initial = subscribed('{"y":2}', { changes: [old, kTomb, yPin] })
+    const d = await bodyDialog(initial, text(3, 2))
+    const first = added ? addedRow(h) : h
+    await bodyPreview(d, 2, 'Y', [], bodyReply(text(3, 1), ['Y'], [first, kTomb]), true)
+    if (scenario === 'ok-fresh-id') {
+      const raw = text(3, 7)
+      await d.area().setValue(raw)
+      const changes = [h, kTomb, pin('F', 'y')]
+      d.saveConfigFile.mockResolvedValueOnce(subscribed(raw, { revision: 'r2', changes }))
+      await shortcut('s')
+      expect(d.saveConfigFile.mock.calls).toEqual([['ref.json', raw, '/work', 'r1', ['Y']]])
+      expect(d.notices.notices).toHaveLength(1)
+      const reply = { ...bodyReply(firstResult, ['F'], [h, kTomb]), revision: 'r2' }
+      d.previewConfigReset.mockResolvedValueOnce(reply)
+      await d.wrapper.findAll('[role="listitem"] button')[2]!.trigger('click')
+      await flushPromises()
+      expect(d.previewConfigReset).toHaveBeenCalledTimes(2)
+      expect(d.previewConfigReset.mock.calls[1]).toEqual([
+        'ref.json', 'r2', raw, [], { kind: 'items', ids: ['F'], draft_paths: [] },
+      ])
+      expect(d.state().raw).toBe(firstResult)
+      return
+    }
+    const edit = scenario.includes('-edit')
+    if (edit) await d.area().setValue(text(4, 1))
+    const row = edit ? first : added ? h : addedRow(h)
+    if (save) {
+      await checkRevision(d, [row, kTomb], ['Y'], ok)
+      return
+    }
+    if (scenario === 'ok-added-rehide') {
+      await d.area().setValue('{"y":1}')
+      await bodyPreview(d, 1, 'K', ['Y'], bodyReply('{"y":1,"z":1}', ['Y', 'K'], [absent]), true)
+      return
+    }
+    const omit = scenario === 'new-omit'
+    if (omit || scenario === 'new-hide' || scenario === 'new-trim') {
+      // Once an ordinary edit separates two resets, each consumes two of twenty steps.
+      for (let i = 0; i < (scenario === 'new-trim' ? 11 : 1); i++) {
+        await d.area().setValue(omit ? text(1, 3) : '{"y":3}')
+        const reply = bodyReply(omit ? text(1, 1) : '{"y":1}', ['Y'], omit ? [kTomb] : [absent, kTomb])
+        await bodyPreview(d, 2, ['y'], ['Y'], reply, true)
+      }
+      await d.area().setValue(text(4, 1))
+    }
+    const rewind = scenario === 'new-undo' || scenario === 'new-fork'
+    if (rewind || scenario === 'new-redo') {
+      await shortcut('z')
+      expect(d.state().raw).toBe(firstDraft)
+      if (scenario === 'new-redo') await shortcut('y')
+      if (scenario === 'new-fork') await d.area().setValue(text(4, 2))
+    }
+    if (scenario === 'new-discard' || scenario === 'ok-read') {
+      await discardBody(d)
+      if (scenario === 'ok-read') {
+        // Keep hello and the editor owner. Only the trusted r3 Get clears K.
+        const fresh = subscribed(initial.raw_text, { revision: 'r3', changes: [old, kTomb, yPin] })
+        d.getConfigFiles.mockResolvedValueOnce(fresh)
+        await d.wrapper.get('button[aria-label="Reload and apply active configuration"]').trigger('click')
+        await flushPromises()
+        expect(d.reloadConfig).toHaveBeenCalledTimes(1)
+        expect(d.getConfigFiles.mock.calls.slice(1)).toEqual([['ref.json', '/work']])
+      }
+      await d.area().setValue(text(4, 2))
+    }
+    const reset = rewind || scenario === 'new-discard' || scenario === 'ok-read'
+    const raw = d.state().raw.replace('{', '{"z":1,')
+    const reply = bodyReply(raw, reset ? ['K'] : ['Y', 'K'], reset ? [row, yPin] : [row])
+    if (scenario === 'ok-read') {
+      d.previewConfigReset.mockResolvedValueOnce({ ...reply, revision: 'r3' })
+      await d.wrapper.findAll('[role="listitem"] button')[1]!.trigger('click')
+      await flushPromises()
+      expect(d.previewConfigReset).toHaveBeenCalledTimes(2)
+      expect(d.previewConfigReset.mock.calls[1]).toEqual([
+        'ref.json', 'r3', text(4, 2), [], { kind: 'items', ids: ['K'], draft_paths: [] },
+      ])
+      expect(d.saveConfigFile).not.toHaveBeenCalled()
+      expect(d.state().raw).toBe(raw)
+      expect(d.state().marks).toHaveLength(2)
+    } else await bodyPreview(d, omit ? 0 : 1, 'K', reset ? [] : ['Y'], reply, ok)
+  })
+
+  it.each([
+    'ok-cancel', 'new-confirm', 'ok-confirm', 'old-mutate-kind', 'old-mutate-path', 'old-owner', 'old-late',
+  ])('resetPutKindEvidence: question %s', async (scenario: string): Promise<void> => {
+    const initial = subscribed('{"agent":{"a":{"can_spawn":false}},"y":2}', {
+      changes: [aliasAdded, kTomb, absent, yPin],
+    })
+    const extra = scenario === 'old-mutate-path' ? ',"w":3' : ''
+    const draft = `{"agent":{"a":{"can_spawn":false}},"x":3,"y":2${extra}}`
+    const d = await bodyDialog(initial, draft)
+    const ids = ['A', 'K']
+    const reply = bodyReply(`{"agent":{"a":{"spawn":true}},"x":3,"y":2${extra}}`, ids, [shown, yPin])
+    if (scenario === 'old-late') {
+      let finish!: (preview: ConfigResetPreview) => void
+      d.previewConfigReset.mockImplementationOnce(() => new Promise((resolve) => (finish = resolve)))
+      await d.wrapper.get('[role="listitem"] button').trigger('click')
+      await flushPromises()
+      expect(d.previewConfigReset.mock.calls).toEqual([
+        ['ref.json', 'r1', draft, [], { kind: 'items', ids: ['A'], draft_paths: [] }],
+      ])
+      d.connection.hello = { ...d.connection.hello! }
+      finish(reply)
+      await flushPromises()
+    } else {
+      const before = await d.pick(0, reply, 'A')
+      expect(d.wrapper.get('.prompt-bar').text()).toContain('1 hidden and 0 visible')
+      expect(d.wrapper.get('.prompt-bar').text()).not.toMatch(/spawn|"x"|"y"/)
+      expect(d.state()).toEqual(before)
+      const accept = questionHandler(d)
+      if (scenario === 'old-owner') {
+        d.connection.hello = { ...d.connection.hello! }
+        accept()
+        await flushPromises()
+      } else {
+        if (scenario === 'old-mutate-kind') reply.changes[0] = addedRow(shown)
+        if (scenario === 'old-mutate-path') reply.changes[0] = pin('H', 'w')
+        await d.answer(scenario !== 'ok-cancel')
+        accept()
+        await flushPromises()
+        expect(d.previewConfigReset).toHaveBeenCalledTimes(1)
+        if (scenario.startsWith('old-mutate')) {
+          await d.rejected(before)
+          return
+        }
+        if (scenario === 'ok-cancel') expect(d.state()).toEqual(before)
+        else {
+          expect(d.state().raw).toBe(reply.raw_text)
+          const next = bodyReply('{"agent":{"a":{"spawn":true}},"x":3,"y":1}', ['A', 'K', 'Y'], [
+            scenario === 'ok-confirm' ? shown : addedRow(shown),
+          ])
+          await bodyPreview(d, 1, 'Y', ids, next, scenario === 'ok-confirm')
+          return
+        }
+      }
+    }
+    expect(d.wrapper.find('.prompt-bar').exists()).toBe(false)
+    expect(d.state().raw).toBe(draft)
+    expect(d.saveConfigFile).not.toHaveBeenCalled()
+    if (scenario !== 'ok-cancel') {
+      await rereadBody(d, initial)
+      await d.area().setValue(draft)
+    }
+    const raw = '{"agent":{"a":{"can_spawn":false}},"x":3,"y":1}'
+    await d.pick(3, bodyReply(raw, ['Y'], [aliasAdded, kTomb, addedRow(shown)]), 'Y')
+    expect(d.state().raw).toBe(raw)
+    expect(d.state().marks).toHaveLength(3)
+    expect(d.previewConfigReset).toHaveBeenCalledTimes(2)
+  })
+
+  it.each([
+    'new-scalar', 'new-scalar-save', 'ok-parent', 'ok-parent-save', 'new-alone', 'new-alone-save',
+    'new-array', 'new-empty', 'new-empty-reverse', 'new-empty-save', 'new-empty-reverse-save',
+    'ok-empty-only', 'ok-missing', 'new-two', 'new-two-reverse', 'new-two-save', 'new-two-reverse-save',
+    'new-equal', 'old-duplicate', 'new-known-save', 'ok-unknown-save', 'ok-releaf-save', 'ok-atomic-save',
+    'ok-alias-save', 'new-rule', 'new-rule-save', 'new-model', 'new-model-save', 'ok-model-clear',
+    'ok-model-clear-save', 'new-retry', 'new-retry-save', 'ok-retry-clear', 'ok-retry-clear-save',
+    'ok-case', 'new-case-clear', 'ok-dot-save', 'new-dot-clear-save', 'new-fresh-clear-save',
+    'ok-fresh-save', 'ok-dynamic', 'new-invisible', 'ok-unreported', 'ok-depth-64', 'old-depth-65',
+    'ok-depth-64-save', 'old-depth-65-save', 'old-duplicate-save', 'new-resurrected-save',
+  ])('resetResultPatchIsIndependent: %s', async (scenario: string): Promise<void> => {
+    const ok = scenario.startsWith('ok-')
+    const save = scenario.endsWith('-save')
+    const name = scenario.split('-')[1]!
+    const x = pin('X', 'obj', 'n')
+    const parent = save ? pin('F', 'obj') : leaf('obj')
+    const removed = tomb('X')
+    if (name === 'known') {
+      const initial = subscribed('{"obj":{},"y":2}', { changes: [absent, yPin] })
+      const d = await bodyDialog(initial, '{"obj":{"n":3},"y":2}')
+      const first = bodyReply('{"obj":{"n":3},"y":1}', ['Y'], [pin('H', 'obj', 'n')])
+      await bodyPreview(d, 1, 'Y', [], first, true)
+      await d.area().setValue('{"obj":{},"y":1}')
+      await checkRevision(d, [absent, parent], ['Y'], false)
+      return
+    }
+    let base: object = { obj: { n: 2 } }
+    let body: object = { obj: 3 }
+    let prior = [x]
+    let rows = [removed, parent]
+    if (name === 'depth') {
+      const path = Array.from({ length: ok ? 64 : 65 }, () => 'k')
+      base = {}
+      body = path.slice(1).reduce<object>((node) => ({ k: node }), { k: 1 })
+      prior = []
+      rows = [addedRow(save ? pin('F', ...path) : anonymous(...path))]
+    } else if (name === 'parent' || name === 'unknown') {
+      rows = [parent]
+      if (name === 'unknown') {
+        prior = [absent]
+        rows.push(absent)
+      }
+    } else if (name === 'alone' || name === 'array' || name === 'missing') {
+      rows = [removed]
+      if (name === 'array') body = { obj: [] }
+      if (name === 'missing') body = {}
+    } else if (name === 'empty' || name === 'equal') {
+      body = { obj: {} }
+      if (scenario === 'ok-empty-only') rows = [removed]
+      if (name === 'equal') rows = [removed, { ...anonymous('obj', 'n'), kind: 'removed' }]
+    } else if (name === 'two' || name === 'duplicate') {
+      body = { obj: { n: 3 } }
+      const duplicate = save ? pin('F', 'obj', 'n') : anonymous('obj', 'n')
+      rows = [x, name === 'two' ? parent : duplicate]
+    } else if (name === 'rule' || name === 'releaf' || name === 'resurrected') {
+      const key = name === 'rule' ? 'permission' : 'retry'
+      base = {}
+      prior = [{ ...tomb('U'), path: [key] }]
+      body = { [key]: { max_delay: 2 } }
+      rows = [save ? pin('F', key, 'max_delay') : anonymous(key, 'max_delay')]
+      if (name === 'resurrected') rows = prior
+    } else if (name === 'atomic') {
+      prior = [parent]
+      body = { obj: { n: 3 } }
+      rows = [parent]
+    } else if (name === 'alias') {
+      base = { agent: { a: { spawn: true } } }
+      body = { agent: { a: { can_spawn: false } } }
+      prior = [pin('X', ...spawnPath)]
+      rows = [removed, aliasAdded]
+    } else if (['dynamic', 'invisible', 'unreported', 'fresh'].includes(name)) {
+      base = name === 'invisible' ? {} : { x: 1 }
+      body = {}
+      prior = []
+      rows = [{ ...(save ? pin('F', 'x') : leaf('x')), kind: 'removed' }]
+      if (scenario === 'ok-fresh-save') rows = [tomb('F')]
+      if (name === 'unreported') rows = []
+    } else if (name !== 'scalar') {
+      const key = name === 'case' ? 'Model' : name === 'dot' ? 'retry.max_delay' : name
+      const retry = name === 'retry'
+      const put = retry ? pin('X', 'retry', 'max_delay') : pin('X', key)
+      base = retry ? { retry: { max_delay: 2 } } : { [key]: 'p/a' }
+      body = retry ? { retry: {} } : {}
+      prior = [put]
+      rows = [scenario.includes('-clear') ? { ...put, kind: 'removed' } : removed]
+    }
+    if (scenario.includes('-reverse')) rows.reverse()
+    const initial = subscribed(JSON.stringify({ ...base, y: 2 }), { changes: [...prior, yPin] })
+    const d = await bodyDialog(initial, JSON.stringify({ ...body, y: 2 }))
+    if (save) await checkRevision(d, [...rows, yPin], [], ok)
+    else {
+      const reply = bodyReply(JSON.stringify({ ...body, y: 1 }), ['Y'], rows)
+      await bodyPreview(d, prior.length, 'Y', [], reply, ok)
+    }
+  })
+
+  // Shape-only limits: no rendering thousands of buttons or passing a 4097-row
+  // Get through validEdits. The Web refusal predates the body checks.
+  it.each(['ok-prior-4096', 'old-prior-4097', 'ok-rows-4096', 'old-rows-4097'])(
+    'resetResultPatchIsIndependent: judge %s',
+    (scenario: string): void => {
+      const prior = scenario.includes('-prior')
+      const ok = scenario.startsWith('ok-')
+      const keys = Array.from({ length: (ok ? 4096 : 4097) - Number(prior) }, (_, i) => String(i))
+      const flat = Object.fromEntries(keys.map((key) => [key, 2]))
+      const raw = JSON.stringify({ ...(prior ? flat : {}), y: 2 })
+      const changes = prior ? [yPin, ...keys.map((key) => addedRow(pin(key, key)))] : [yPin]
+      const draft = JSON.stringify({ ...(prior ? {} : flat), y: 2 })
+      const rows = prior ? [] : keys.map((key) => addedRow(leaf(key)))
+      const reply = bodyReply(JSON.stringify({ ...(prior ? {} : flat), y: 1 }), ['Y'], rows)
+      const decision = judge(raw, changes, ['Y'], reply, {
+        draft, marks: changes, known: new Map(), released: [], paths: [],
+      })
+      expect(decision.kind).toBe(ok ? 'apply' : 'reject')
+    },
+  )
+
+  const liveC = addedRow(anonymous(...modelPath, 'reasoning', 'c'))
+
+  it.each([
+    'new-root', 'new-root-after', 'ok-root', 'ok-root-after', 'ok-root-no-row', 'ok-suffix',
+    'ok-opaque', 'new-equal', 'new-ancestor', 'new-child', 'new-draft', 'new-rules', 'new-alias',
+    'new-known', 'ok-sibling', 'ok-other-parent', 'ok-released', 'old-returned-id',
+  ])('resetTargetCannotLeaveOperations: %s', async (scenario: string): Promise<void> => {
+    const ok = scenario.startsWith('ok-')
+    if (scenario.includes('-root')) {
+      const after = scenario.endsWith('-after')
+      const initial = subscribed(twoLeaves(2, 2, after ? { y: 2 } : {}), {
+        changes: after ? [...modelPins, yPin] : modelPins,
+      })
+      const d = await bodyDialog(initial)
+      const fields = after ? { y: 1 } : {}
+      if (after) await bodyPreview(d, 3, 'Y', [], bodyReply(twoLeaves(2, 2, fields), ['Y'], modelPins), true)
+      const prior = after ? ['Y'] : []
+      const withC = (n: number) => twoLeaves(n, n, fields).replace(`"b":${n}`, `"b":${n},"c":9`)
+      if (!ok || scenario === 'ok-root-no-row') await d.area().setValue(withC(2))
+      const ids = [...prior, 'A', 'H', 'B']
+      const reply = bodyReply(ok ? twoLeaves(1, 1, fields) : withC(1), ids, ok ? [] : [liveC])
+      const before = await d.pick(1, reply, 'H', prior)
+      if (!ok) {
+        await d.rejected(before)
+        return
+      }
+      expect(d.wrapper.get('.prompt-bar').text()).toContain('0 hidden and 2 visible')
+      expect(d.wrapper.get('.prompt-bar').text()).not.toMatch(/thinking|reasoning/)
+      expect(d.state()).toEqual(before)
+      await d.answer(true)
+      expect(d.state().raw).toBe(reply.raw_text)
+      expect(d.previewConfigReset).toHaveBeenCalledTimes(after ? 2 : 1)
+      await checkRevision(d, [], ids, true)
+      return
+    }
+    if (scenario === 'ok-suffix') {
+      // Establish B from disclosure rather than seeding a map. c rules out
+      // the whole reverse root, but thinking.b can still explain the extra.
+      const fields = modelRaw({ reasoning: { b: 2, c: 9 } })
+      const base = subscribed('{"y":2}', { changes: [tomb('B'), absent, yPin] })
+      const d = await bodyDialog(base, fields.replace('{', '{"y":2,'))
+      const first = bodyReply(fields.replace('{', '{"y":1,'), ['Y'], [secondDeep, absent, liveC])
+      await bodyPreview(d, 2, 'Y', [], first, true)
+      const raw = modelRaw({ reasoning: { c: 9 } }).replace('{', '{"y":1,')
+      const before = await d.pick(1, bodyReply(raw, ['Y', 'B', 'H'], [liveC]), 'H', ['Y'])
+      expect(d.wrapper.get('.prompt-bar').text()).toContain('0 hidden and 1 visible')
+      expect(d.state()).toEqual(before)
+      await d.answer(true)
+      expect(d.state().raw).toBe(raw)
+      expect(d.state().marks).toHaveLength(1)
+      return
+    }
+    if (scenario === 'ok-opaque') {
+      const d = await bodyDialog(subscribed('{}', { changes: [absent, kTomb] }))
+      await d.pick(1, result('{}', ['H', 'K']), 'K')
+      expect(d.wrapper.get('.prompt-bar').text()).toContain('1 hidden and 0 visible')
+      await d.answer(true)
+      expect(d.state().marks).toEqual([])
+      return
+    }
+    if (scenario === 'new-known') {
+      const d = await bodyDialog(subscribed('{"y":2}', { changes: [absent, kTomb, yPin] }), firstDraft)
+      await bodyPreview(d, 2, 'Y', [], bodyReply(firstResult, ['Y'], [shown, kTomb]), true)
+      await bodyPreview(d, 0, 'H', ['Y'], bodyReply(firstResult, ['Y', 'H'], [leaf('x'), kTomb]), false)
+      return
+    }
+    if (scenario === 'ok-released') {
+      const z = pin('Z', 'z')
+      const d = await bodyDialog(subscribed('{"y":2,"z":2}', { changes: [z, yPin] }))
+      await bodyPreview(d, 1, 'Y', [], bodyReply('{"y":1,"z":2}', ['Y'], [z]), true)
+      await d.area().setValue('{"y":3,"z":2}')
+      await bodyPreview(d, 0, 'Z', ['Y'], bodyReply('{"y":3,"z":1}', ['Y', 'Z'], [leaf('y')]), true)
+      await checkRevision(d, [pin('F', 'y')], ['Y', 'Z'], true)
+      return
+    }
+    const path = ['obj', 'y']
+    let selected = path
+    let live = path
+    let draft = '{"obj":{"y":2}}'
+    if (scenario === 'new-ancestor') live = ['obj']
+    if (scenario === 'new-child') selected = ['obj']
+    if (scenario === 'new-alias') {
+      selected = spawnPath
+      live = aliasPath
+      draft = aliasRaw
+    }
+    if (scenario === 'new-rules') {
+      selected = ['tools']
+      live = ['tools']
+      draft = '{"tools":{"a":true}}'
+    }
+    if (scenario === 'ok-sibling') {
+      live = ['obj', 'x']
+      draft = '{"obj":{"y":2,"x":3}}'
+    }
+    if (scenario === 'ok-other-parent') {
+      live = ['other', 'y']
+      draft = '{"obj":{"y":2},"other":{"y":3}}'
+    }
+    const draftOnly = scenario === 'new-draft'
+    const base = draftOnly ? '{"obj":{"y":1}}' : scenario === 'new-alias' ? '{"agent":{"a":{"spawn":true}}}' : draft
+    const y = pin('Y', ...selected)
+    const d = await bodyDialog(subscribed(base, { changes: draftOnly ? [] : [y] }), draft)
+    const rows = [scenario === 'old-returned-id' ? y : anonymous(...live)]
+    await bodyPreview(d, 0, draftOnly ? path : 'Y', [], bodyReply(draft, draftOnly ? [] : ['Y'], rows), ok)
+  })
+
+  // Real store and encoder, synthetic WebSocket. Keep the older permutation
+  // coverage too: it is not a new requirement to reject reordered replies.
+  it.each(['ok-siblings', 'ok-after-y'])(
+    'resetTargetCannotLeaveOperations: wire %s',
+    async (scenario: string): Promise<void> => {
+      const after = scenario === 'ok-after-y'
+      const base = after ? twoLeaves(2, 2, { y: 2 }) : modelRaw({ reasoning: { a: 2 } })
+      const changes = after ? [...modelPins, yPin] : [deep, tomb('k0'), tomb('k1'), absent]
+      const w = await openReadWire(subscribed(base, { changes }))
+      const send = async (
+        index: number,
+        id: string,
+        released: string[],
+        content: string,
+        reply: ConfigResetPreview,
+      ) => {
+        await w.wrapper.findAll('[role="listitem"] button')[index]!.trigger('click')
+        await flushPromises()
+        await w.reply({
+          op: 'preview_config_reset', file: 'ref.json', expected_revision: 'r1', content,
+          release_ids: released, target: { kind: 'items', ids: [id], draft_paths: [] },
+        }, { ok: true, result: reply })
+      }
+      const first = twoLeaves(2, 2, { y: 1 })
+      if (after) await send(3, 'Y', [], base, bodyReply(first, ['Y'], modelPins))
+      const ids = after ? ['Y', 'A', 'H', 'B'] : ['A', 'k0', 'k1', 'H']
+      const raw = after ? twoLeaves(1, 1, { y: 1 }) : modelRaw({ reasoning: { a: 1, k0: 1, k1: 1 } })
+      await send(after ? 1 : 3, 'H', after ? ['Y'] : [], after ? first : base, result(raw, ids))
+      expect(w.wrapper.get('.prompt-bar').text()).toContain(after ? '0 hidden and 2 visible' : '2 hidden and 1 visible')
+      await w.wrapper.get('.prompt-bar button:last-child').trigger('click')
+      await flushPromises()
+      w.idle()
+      expect(w.value()).toBe(raw)
+      await shortcut('s')
+      await w.reply({
+        op: 'save_config_file', file: 'ref.json', expected_revision: 'r1', content: raw, release_ids: ids,
+      }, { ok: true, result: subscribed(raw, { revision: 'r2', changes: [] }) })
+      expect(w.notices.notices).toHaveLength(1)
+    },
+  )
+
+  it.each([
+    'new-blocked', 'new-no-blocker', 'new-empty', 'new-undo', 'old-same', 'old-preview-empty',
+    'ok-preview', 'ok-reedit', 'ok-ready', 'ok-equal', 'ok-legacy-get',
+  ])('conflictSaveNeedsReleases: %s', async (scenario: string): Promise<void> => {
+    const mine = addedRow(pin('F', 'mine'))
+    if (scenario === 'ok-legacy-get') {
+      // Structural Get *after* a direct Legacy release of A. Client R starts empty.
+      const d = await bodyDialog(subscribed(twoLeaves(1, 2), { changes: [absent, secondDeep] }))
+      await d.pick(0, result(twoLeaves(1, 1), ['H', 'B']), 'H')
+      expect(d.wrapper.get('.prompt-bar').text()).toContain('0 hidden and 1 visible')
+      await d.answer(true)
+      expect(d.state().raw).toBe(twoLeaves(1, 1))
+      await checkRevision(d, [], ['H', 'B'], true)
+      return
+    }
+    if (scenario === 'new-no-blocker' || scenario === 'ok-equal') {
+      const equal = scenario === 'ok-equal'
+      const base = subscribed('{"y":2}', { status: 'conflict', changes: [yPin] })
+      const d = await bodyDialog(base, equal ? base.raw_text : '{"y":2,"mine":9}')
+      if (equal) await bodyPreview(d, 0, 'Y', [], result(base.raw_text, ['Y']), true)
+      await checkRevision(d, equal ? [] : [yPin, mine], equal ? ['Y'] : [], equal)
+      return
+    }
+    if (scenario === 'new-empty' || scenario === 'ok-ready' || scenario.startsWith('old-')) {
+      const ready = scenario === 'ok-ready'
+      const base = subscribed('{}', { status: ready ? 'ready' : 'conflict', changes: [] })
+      const d = await bodyDialog(base, scenario === 'old-same' ? '{ }' : '{"mine":9}')
+      if (scenario === 'old-same') await checkRevision(d, [], [], false, '{}')
+      else if (scenario === 'old-preview-empty') await bodyPreview(d, 0, ['mine'], [], result('{}', []), false)
+      else await checkRevision(d, [mine], [], ready)
+      return
+    }
+    const base = subscribed(conflictBase, { status: 'conflict', changes: [blocker, absent] })
+    const draft = '{"a":{"n":2},"old":1,"mine":9}'
+    const d = await bodyDialog(base, draft)
+    if (scenario === 'new-blocked') {
+      await checkRevision(d, [absent, mine], [], false)
+      return
+    }
+    const raw = '{"a":null,"new":1,"mine":9}'
+    await bodyPreview(d, 0, 'A', [], bodyReply(raw, ['A'], [absent, addedRow(leaf('mine'))]), true)
+    const undo = scenario === 'new-undo'
+    if (undo) {
+      await shortcut('z')
+      expect(d.state().raw).toBe(draft)
+    } else if (scenario === 'ok-reedit') await d.area().setValue(raw.replace('9', '7'))
+    await checkRevision(d, [absent, mine], undo ? [] : ['A'], !undo)
+  })
+
+  it.each(['ok-refusal', 'new-wrong-success'])(
+    'conflictSaveNeedsReleases: wire %s',
+    async (scenario: string): Promise<void> => {
+      const initial = subscribed(conflictBase, { status: 'conflict', changes: [blocker, absent] })
+      const w = await openReadWire(initial)
+      const draft = '{"a":{"n":2},"old":1,"mine":9}'
+      await w.area().setValue(draft)
+      const write = { op: 'save_config_file', file: 'ref.json', expected_revision: 'r1' }
+      const rows = [absent, addedRow(pin('F', 'mine'))]
+      const success = (raw: string) => ({ ok: true, result: subscribed(raw, { revision: 'r2', changes: rows }) })
+      const wrong = scenario === 'new-wrong-success'
+      await shortcut('s')
+      await w.reply(
+        { ...write, content: draft, release_ids: [] },
+        wrong ? success(draft) : { ok: false, code: 'config_conflict', error: 'refused' },
+      )
+      expect(w.notices.notices).toEqual([])
+      expect(w.value()).toBe(draft)
+      expect(w.disabled()).toBe(wrong)
+      if (wrong) {
+        expect(w.wrapper.text()).toContain('Copy your draft')
+        await shortcut('s')
+        w.idle()
+        return
+      }
+      await w.wrapper.get('[role="listitem"] button').trigger('click')
+      await flushPromises()
+      const raw = '{"a":null,"new":1,"mine":9}'
+      await w.reply({
+        ...write, op: 'preview_config_reset', content: draft, release_ids: [],
+        target: { kind: 'items', ids: ['A'], draft_paths: [] },
+      }, { ok: true, result: bodyReply(raw, ['A'], [absent, addedRow(leaf('mine'))]) })
+      expect(w.value()).toBe(raw)
+      await shortcut('s')
+      await w.reply({ ...write, content: raw, release_ids: ['A'] }, success(raw))
+      expect(w.notices.notices).toHaveLength(1)
+    },
+  )
+
+  type BodyState = ReturnType<ResetDialog['state']>
+  function atBodyStep(d: ResetDialog, step: BodyState): void {
+    const state = d.state()
+    expect(state.raw).toBe(step.raw)
+    expect(state.marks).toEqual(step.marks)
+    expect(state.selection).toEqual(step.selection)
+    expect(d.wrapper.findAll('.topbar-right [role="radio"]')[1]!.attributes('aria-checked')).toBe('true')
+  }
+
+  it.each(['new-preview', 'new-save', 'ok-zero', 'ok-one', 'ok-two'])(
+    'resetBodyKeepsHistory: %s',
+    async (scenario: string): Promise<void> => {
+      const initial = subscribed('{"y":2}', { changes: [absent, kTomb, yPin] })
+      const d = await bodyDialog(initial, firstDraft)
+      const second = '{"x":3,"y":1,"z":1}'
+      const ids = ['Y', 'K']
+      const first = bodyReply(firstResult, ['Y'], [shown, kTomb])
+      const next = bodyReply(second, ids, [shown])
+      const zero = await d.pick(2, first, 'Y', [], [1, 2])
+      const one = d.state()
+      expect(one.raw).toBe(firstResult)
+      expect(one.selection).toEqual([1, 2])
+      expect(one.marks).toHaveLength(2)
+      const beforeTwo = await d.pick(1, next, 'K', ['Y'], [3, 4])
+      const two = d.state()
+      expect(two.raw).toBe(second)
+      expect(two.selection).toEqual([3, 4])
+      expect(two.marks).toHaveLength(1)
+      await shortcut('z')
+      atBodyStep(d, beforeTwo)
+      expect(d.state().selection).toEqual([3, 4])
+      const middle = d.state()
+      if (scenario === 'ok-one') {
+        await checkRevision(d, [shown, kTomb], ['Y'], true)
+        return
+      }
+      const locked = scenario.startsWith('new-')
+      const save = scenario === 'new-save'
+      const bad = addedRow(shown)
+      if (save) {
+        // Deliberately keep both stacks and the pending switch until dispatch.
+        d.saveConfigFile.mockResolvedValueOnce(subscribed(firstResult, { revision: 'r2', changes: [bad, kTomb] }))
+        await d.wrapper.get('select.profile-select').setValue('ref.json.1.bak')
+        await d.wrapper.get('.prompt-bar button:last-child').trigger('click')
+        await flushPromises()
+        expect(d.saveConfigFile.mock.calls).toEqual([['ref.json', firstResult, '/work', 'r1', ['Y']]])
+        expect(d.wrapper.text()).toContain('Copy your draft')
+      } else if (locked) {
+        const before = await d.pick(1, bodyReply(second, ids, [bad]), 'K', ['Y'], [3, 4])
+        expect(before).toEqual(middle)
+        await d.rejected(before)
+      }
+      expect(d.wrapper.find('.prompt-bar').exists()).toBe(false)
+      expect(d.state()).toEqual(middle)
+      expect(d.notices.notices).toEqual([])
+      expect(d.getConfigFiles).toHaveBeenCalledTimes(1)
+      const move = async (key: string, step: BodyState) => {
+        await shortcut(key)
+        atBodyStep(d, step)
+        if (locked) {
+          await shortcut('s')
+          expect(d.saveConfigFile).toHaveBeenCalledTimes(Number(save))
+          expect(d.getConfigFiles).toHaveBeenCalledTimes(1)
+        }
+      }
+      await move('y', two)
+      await move('y', two) // no step past the newest boundary
+      await move('z', beforeTwo)
+      await move('z', zero)
+      await move('z', zero) // no step past the original draft
+      if (scenario === 'ok-zero') {
+        await checkRevision(d, [shown, kTomb, yPin], [], true)
+        return
+      }
+      await move('y', one)
+      await move('y', two)
+      expect(d.previewConfigReset).toHaveBeenCalledTimes(scenario === 'new-preview' ? 3 : 2)
+      if (!locked) {
+        await checkRevision(d, [shown], ids, true)
+        return
+      }
+      // Discard alone cannot unlock. After trusted Get a new save must not
+      // carry Y/K or resume the earlier profile switch.
+      await discardBody(d)
+      await d.area().setValue(firstDraft)
+      await shortcut('s')
+      expect(d.saveConfigFile).toHaveBeenCalledTimes(Number(save))
+      await rereadBody(d, subscribed(initial.raw_text, { revision: 'r3', changes: [absent, kTomb, yPin] }))
+      await d.area().setValue(firstDraft)
+      const fresh = subscribed(firstDraft, { revision: 'r4', changes: [shown, kTomb, yPin] })
+      d.saveConfigFile.mockResolvedValueOnce(fresh)
+      await shortcut('s')
+      expect(d.saveConfigFile).toHaveBeenCalledTimes(Number(save) + 1)
+      expect(d.saveConfigFile).toHaveBeenLastCalledWith('ref.json', firstDraft, '/work', 'r3', [])
+      expect(d.getConfigFiles).toHaveBeenCalledTimes(2)
+      expect(d.notices.notices).toHaveLength(1)
+    },
+  )
+
+  it.each(['ok-cancel', 'ok-confirm', 'ok-stale-ticket'])(
+    'resetBodyKeepsHistory: question %s',
+    async (scenario: string): Promise<void> => {
+      const p = pin('P', 'p')
+      const q = pin('Q', 'q')
+      const initial = subscribed('{"agent":{"a":{"can_spawn":false}},"y":2,"p":2,"q":2}', {
+        changes: [aliasAdded, kTomb, absent, yPin, p, q],
+      })
+      const raw = (left: number, right: number) =>
+        `{"agent":{"a":{"can_spawn":false}},"x":3,"y":2,"p":${left},"q":${right}}`
+      const d = await bodyDialog(initial, raw(2, 2))
+      const rows = [aliasAdded, kTomb, shown, yPin]
+      await d.pick(4, bodyReply(raw(1, 2), ['P'], [...rows, q]), 'P', [], [1, 2])
+      expect(d.state().raw).toBe(raw(1, 2))
+      const two = bodyReply(raw(1, 1), ['P', 'Q'], rows)
+      const middle = await d.pick(4, two, 'Q', ['P'], [3, 4])
+      const after = d.state()
+      expect(after.raw).toBe(raw(1, 1))
+      await shortcut('z')
+      atBodyStep(d, middle)
+      const branch = bodyReply(
+        '{"agent":{"a":{"spawn":true}},"x":3,"y":2,"p":1,"q":2}',
+        ['P', 'A', 'K'],
+        [shown, yPin, q],
+      )
+      const ask = async () => {
+        const before = await d.pick(0, branch, 'A', ['P'], [3, 4])
+        expect(d.wrapper.get('.prompt-bar').text()).toContain('1 hidden and 0 visible')
+        expect(d.state()).toEqual(before)
+      }
+      await ask()
+      if (scenario === 'ok-stale-ticket') {
+        const old = questionHandler(d)
+        await d.answer(false)
+        await ask()
+        old()
+        await flushPromises()
+        expect(d.wrapper.get('.prompt-bar').text()).toContain('1 hidden and 0 visible')
+        atBodyStep(d, middle)
+      }
+      if (scenario === 'ok-confirm') {
+        const accept = d.wrapper.get('.prompt-bar button:last-child')
+        await Promise.all([accept.trigger('click'), accept.trigger('click')])
+        await flushPromises()
+        expect(d.wrapper.find('.prompt-bar').exists()).toBe(false)
+        const adopted = d.state()
+        expect(adopted.raw).toBe(branch.raw_text)
+        expect(adopted.marks).toHaveLength(3)
+        await shortcut('y')
+        atBodyStep(d, adopted)
+        await shortcut('z')
+        atBodyStep(d, middle)
+        await shortcut('y')
+        atBodyStep(d, adopted)
+        expect(d.previewConfigReset).toHaveBeenCalledTimes(3)
+        await checkRevision(d, [shown, yPin, q], ['P', 'A', 'K'], true)
+      } else {
+        await d.answer(false)
+        atBodyStep(d, middle)
+        await shortcut('y')
+        atBodyStep(d, after)
+        expect(d.previewConfigReset).toHaveBeenCalledTimes(scenario === 'ok-stale-ticket' ? 4 : 3)
+        await checkRevision(d, rows, ['P', 'Q'], true)
+      }
+    },
+  )
 
   it('keeps adopted ID path constraints beyond the history limit', async () => {
     const d = await reveal()
