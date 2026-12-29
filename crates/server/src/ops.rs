@@ -2000,6 +2000,18 @@ pub(crate) mod tests {
     }
 
     async fn fixture_at(text_only: bool, cut: &SetupCut) -> (FixtureHub, Arc<Session>) {
+        fixture_at_with(text_only, cut, Arc::new(|_| Config::default())).await
+    }
+
+    pub(crate) async fn fixture_with(
+        text_only: bool, loader: crate::hub::ConfigLoader,
+    ) -> (FixtureHub, Arc<Session>) {
+        fixture_at_with(text_only, &SetupCut::default(), loader).await
+    }
+
+    async fn fixture_at_with(
+        text_only: bool, cut: &SetupCut, loader: crate::hub::ConfigLoader,
+    ) -> (FixtureHub, Arc<Session>) {
         let owner = cut.claim(Family::Ops);
         cut.at(SetupPoint::Leaf).await;
         let dir = owner.path.clone();
@@ -2009,7 +2021,7 @@ pub(crate) mod tests {
         }
         let mut opts = crate::HubOptions::new(dir.clone());
         opts.home = None;
-        opts.config_loader = Arc::new(|_| Config::default());
+        opts.config_loader = loader;
         let hub = open_fixture(owner, opts);
         cut.at(SetupPoint::Hub).await;
         let options = CreateOpts {
@@ -2034,6 +2046,304 @@ pub(crate) mod tests {
 
     pub(crate) fn attach_req(s: &Session, foreground: bool) -> Request {
         Request::Attach { session_id: s.id.clone(), foreground, limit: None, goal: None }
+    }
+
+    fn switch_config(cwd: &Path) -> Config {
+        use ref_config::{AgentConfig, ModelConfig, ProviderConfig, ProxyConfig};
+        let mut cfg = Config {
+            project_root: Some(cwd.to_owned()), default_agent: "build".into(),
+            proxy: ProxyConfig::Direct, model: ModelRef::parse("test/fixed"),
+            ..Default::default()
+        };
+        for name in ["build", "worker", "review", "audit"] {
+            cfg.agents.insert(name.into(), AgentConfig { name: name.into(), ..Default::default() });
+        }
+        let mut provider = ProviderConfig { proxy: ProxyConfig::Direct, ..Default::default() };
+        provider.models.insert("fixed".into(), ModelConfig { key: "fixed".into(), ..Default::default() });
+        cfg.providers.insert("test".into(), provider);
+        cfg
+    }
+
+    // Flush orders the commands, not their success. Keep both SELECTs in one
+    // fresh read transaction, and close the fixture connection before returning.
+    fn switch_disk(hub: &FixtureHub, sid: &str) -> Rows {
+        assert!(hub.store.flush().is_ok(), "switch FIFO");
+        let pending = PendingDb { hub, db: Some(hub.connect()) };
+        let db = pending.db.as_ref().expect("switch reader");
+        assert!(db.busy_timeout(Duration::from_millis(500)).is_ok(), "switch busy limit");
+        let tx = db.unchecked_transaction().ok().expect("switch read begin");
+        let rows = disk(&tx, sid);
+        assert!(tx.commit().is_ok(), "switch read commit");
+        rows
+    }
+
+    fn switch_events(conn: &Conn, sid: &str) -> Vec<SessionEvent> {
+        use ref_proto::ServerFrame;
+        assert!(!conn.kill.is_cancelled() && !conn.out.overflow.load(SeqCst), "switch connection");
+        conn.out.drain().into_iter().filter_map(|frame| match frame {
+            ServerFrame::Event { session_id, event } if session_id == sid => Some(event),
+            ServerFrame::Event { .. } | ServerFrame::Toast { .. } => panic!("switch unexpected frame"),
+            _ => None,
+        }).collect()
+    }
+
+    fn switch_live(
+        hub: &FixtureHub, s: &Arc<Session>, conn: &Conn, base: &Arc<TextBase>, agent: &str, open: bool,
+    ) -> Frozen {
+        use crate::session::MidLocation;
+        assert!(registered(hub, s) && !hub.shutdown.is_cancelled(), "switch registration");
+        {
+            let c = conn.lock();
+            assert!(c.hello && !c.readonly && !c.watch_all && c.watch.is_empty()
+                && c.fg.len() == 1 && c.fg.contains(&s.id), "switch foreground");
+        }
+        let st = s.lock();
+        let mut info = st.info.clone();
+        assert!(info.live && info.id == s.id && info.attached == 1 && info.agent == agent
+            && info.closed_at.is_none() && !st.closed && info.status == SessionStatus::Idle
+            && info.busy_since.is_none() && info.last_error.is_none() && st.run.is_none()
+            && st.last_run_id.is_none() && st.agent_switch.is_some() == open, "switch live");
+        assert!(hub.owner.path.to_str() == Some(info.cwd.as_str())
+            && st.cfg.as_ref() == &switch_config(&hub.owner.path)
+            && st.cfg.model.as_ref() == Some(&info.model) && !st.model_explicit, "switch route");
+        assert!(Arc::ptr_eq(&st.text_base, base) && st.window_start_seq == 0
+            && base.floor() == 0 && base.id_floor() == 0 && !st.history_barrier && st.dup_anchor.is_none()
+            && st.queue.is_empty() && !update_held(hub, s, &st) && st.messages.iter().enumerate()
+                .all(|(i, m)| st.unique_mid(&m.id) == Some(MidLocation::Message(i))), "switch positions");
+        info.live = false;
+        info.attached = 0;
+        Frozen { info, reported: st.reported, context_notice: st.context_notice,
+            model_explicit: st.model_explicit, messages: st.messages.clone(), queue: vec![] }
+    }
+
+    async fn switch_attach(
+        hub: &FixtureHub, conn: &Arc<Conn>, original: &Arc<Session>, want: &Frozen,
+    ) -> Arc<Session> {
+        use serde_json::json;
+        let reply = crate::api::handle(hub, conn, attach_req(original, true)).await.ok().expect("switch Attach");
+        let snap: ref_proto::SessionSnapshot = serde_json::from_value(reply["snapshot"].clone())
+            .ok().expect("switch snapshot");
+        let live = hub.session(&original.id).expect("switch attached");
+        let base = live.lock().text_base.clone();
+        let actual = switch_live(hub, &live, conn, &base, &want.info.agent, false);
+        assert!(snap.info == live.info() && snap.start_seq == 0 && !snap.more_before && snap.queued.is_empty()
+            && snap.total_messages == want.messages.len() as u64 && json!(snap.messages) == json!(want.messages)
+            && json!(actual.messages) == json!(want.messages) && actual.info == want.info, "switch snapshot state");
+        let rows = switch_disk(hub, &live.id);
+        assert!(matches_rows(&rows, want) && matches_rows(&rows, &actual) && !base.conflicted(), "switch attached rows");
+        assert!(matches!(switch_events(conn, &live.id).as_slice(),
+            [SessionEvent::Info { info }] if info == &snap.info), "switch Attach events");
+        live
+    }
+
+    pub(crate) async fn switch_fixture(text_only: bool) -> (FixtureHub, Arc<Session>, Arc<Conn>) {
+        use ref_proto::{Part, Role};
+        let (hub, s) = fixture_with(text_only, Arc::new(switch_config)).await;
+        let mut retain = RetainOnLoss { busy: &hub.owner.busy, pending: true };
+        hub.owner.verify().expect("switch identity");
+        assert!(hub.store.reference_lease() == Ok(!text_only), "switch lease");
+        if !text_only { drop(hub.store.attachments().ok().expect("switch depot")); }
+        assert!(switch_disk(&hub, &s.id).is_empty(), "switch unpersisted seed");
+        // White-box history, not a model request. Keep fixture_with's original Human.
+        let (base, seed) = {
+            let mut st = s.lock();
+            assert!(st.messages.len() == 1 && st.queue.is_empty() && !update_held(&hub, &s, &st)
+                && st.info.agent == "build" && st.info.attached == 0 && st.agent_switch.is_none()
+                && !st.text_base.conflicted() && st.cfg.as_ref() == &switch_config(&hub.owner.path)
+                && hub.owner.path.to_str() == Some(st.info.cwd.as_str()), "switch seed state");
+            let mut answer = crate::session::new_message(Role::Assistant, MessageSource::Human, vec![]);
+            answer.agent = Some("build".into());
+            answer.model = Some(st.info.model.clone());
+            answer.time_end = Some(answer.time);
+            answer.parts.push(Part::Text { text: "ok".into(), time: answer.time });
+            st.messages.push(answer);
+            (st.text_base.clone(), freeze_finished(&st, &s.id).expect("switch answered seed"))
+        };
+        persist(&hub, &s);
+        let rows = switch_disk(&hub, &s.id);
+        assert!(matches_rows(&rows, &seed) && !base.conflicted(), "switch seed commit");
+        let conn = hub.add_conn();
+        {
+            let mut c = conn.lock();
+            c.hello = true;
+            c.cwd = seed.info.cwd.clone();
+        }
+        let attached = switch_attach(&hub, &conn, &s, &seed).await;
+        assert!(Arc::ptr_eq(&attached, &s) && Arc::ptr_eq(&s.lock().text_base, &base), "switch seed generation");
+        retain.pending = false;
+        drop(retain);
+        (hub, s, conn)
+    }
+
+    fn check_switch_note(previous: &Frozen, next: &Frozen, first: bool) {
+        use ref_proto::{Part, Role};
+        use serde_json::json;
+        let [_, _, r] = next.messages.as_slice() else { panic!("switch length") };
+        let to = &next.info.agent;
+        let text = format!(
+            "[Reminder] The user switched the agent from build to {to}. Your instructions and available tools now \
+             come from the {to} agent; where earlier messages conflict with them, follow the {to} agent."
+        );
+        assert!(json!(previous.messages[..2]) == json!(next.messages[..2]) && r.role == Role::User
+            && r.source == MessageSource::Reminder && r.time_end.is_none() && r.agent.is_none()
+            && r.model.is_none() && r.error.is_none() && r.usage.is_none() && r.goal_context.is_none()
+            && matches!(r.parts.as_slice(), [Part::Text { text: body, time }]
+                if body == &text && (!first || *time == r.time)), "switch reminder");
+        if !first {
+            let old = &previous.messages[2];
+            assert!(r.id == old.id && r.time == old.time, "switch identity");
+        }
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum SwitchResult { Reopened, PersistedBConflict, Invalid }
+
+    async fn switch_case(text_only: bool, rewrite: bool) -> SwitchResult {
+        use serde_json::json;
+        let (hub, s, conn) = switch_fixture(text_only).await;
+        // No driver task: drive handle directly. Retain on loss of the product
+        // watcher(s), Close receipt or Attach worker, including during unwind.
+        let mut retain = RetainOnLoss { busy: &hub.owner.busy, pending: true };
+        // The original watcher was spawned by create_session. It looks up this
+        // probe on notification, not at spawn. Do not add a second watcher.
+        let probe = Probe::install(&hub, None);
+        let gate = |point| arm(&hub.store.path, &s.id, point);
+        let exit = gate(FP::WatchExit);
+        let watches = || [Point::WatchReady, Point::WatchDone].map(|p| probe.count(p));
+        let base = s.lock().text_base.clone();
+        let mut notice = base.wait_conflict();
+        let mut draft = switch_live(&hub, &s, &conn, &base, "build", false);
+        let mut rows = switch_disk(&hub, &s.id);
+        assert!(draft.messages.len() == 2 && matches_rows(&rows, &draft) && !base.conflicted()
+            && futures_util::poll!(&mut notice).is_pending(), "switch A");
+        let queued = gate(FP::CheckedQueued);
+        let checked = gate(FP::CheckedStart);
+        let answered = gate(FP::Answered);
+        let receipts = || [queued.count(), checked.count(), answered.count()];
+        let mut rejected = false;
+        for agent in ["worker", "review"] {
+            let first = agent == "worker";
+            if !first && !rewrite { break; }
+            let saves = [FP::LiveStart, FP::Staged, FP::Committed, FP::AfterCleanup].map(gate);
+            let req = Request::SetAgent { session_id: s.id.clone(), agent: agent.into() };
+            let reply = crate::api::handle(&hub, &conn, req).await.ok()
+                .expect(if first { "switch B entry" } else { "switch C entry" });
+            let next = switch_live(&hub, &s, &conn, &base, agent, true);
+            let info = s.info();
+            assert!(reply["session"] == json!(info), "switch reply");
+            check_switch_note(&draft, &next, first);
+
+            // Freeze facts before check_text_save: a failed check can itself
+            // set the conflict bit and wake both receivers.
+            let disk = switch_disk(&hub, &s.id);
+            let counts = saves.each_ref().map(Gate::count);
+            let conflict = base.conflicted();
+            assert!(receipts() == [0; 3], "unexpected checked save");
+            if conflict {
+                assert!(!first && disk == rows && counts == [1, 0, 0, 1], "switch rejected preimage");
+                assert!(matches!(tokio::time::timeout(SESSION_STOP_WAIT, &mut notice).await, Ok(true)),
+                    "switch conflict notice");
+                probe.reached(Point::WatchReady, 1).await;
+                probe.reached(Point::WatchDone, 1).await;
+                exit.wait().await;
+                assert!(watches() == [1, 1] && exit.count() == 1, "switch conflict watcher");
+            } else {
+                assert!(counts == [1; 4], "switch live save counts: {counts:?}");
+                assert!(matches_rows(&disk, &next) && disk[1..3] == rows[1..3]
+                    && (first || disk[3][..3] == rows[3][..3]), "switch missing or partial commit");
+                assert!(futures_util::poll!(&mut notice).is_pending() && watches() == [0, 0]
+                    && exit.count() == 0, "switch premature notice");
+            }
+            // Drain only once: an Error may already have reached the queue by
+            // the time SetAgent returns, or arrive after the independent read.
+            let events = switch_events(&conn, &s.id);
+            let [SessionEvent::Message { message }, rest @ ..] = events.as_slice() else {
+                panic!("switch event order");
+            };
+            let n = if first { 2 } else { 1 };
+            assert!(json!(message) == json!(next.messages[2]) && rest.len() == n + usize::from(conflict)
+                && rest[..n].iter().all(|e| matches!(e, SessionEvent::Info { info: i } if i == &info))
+                && (!conflict || matches!(&rest[n], SessionEvent::Error { text } if text == SAVE_CONFLICT)),
+                "switch delivery");
+            assert!(hub.store.check_text_save(base.clone()).is_err() == conflict
+                && base.conflicted() == conflict, "switch postcheck");
+            rejected = conflict;
+            draft = next;
+            rows = disk;
+        }
+
+        let expected = if rewrite { "review" } else { "worker" };
+        assert!(draft.info.agent == expected && draft.messages.len() == 3, "switch final draft");
+        let close = Request::Close { session_id: s.id.clone() };
+        let result = if rejected {
+            let edit = Request::SetAgent { session_id: s.id.clone(), agent: "audit".into() };
+            let undo = Request::Undo { session_id: s.id.clone(), message_id: Some(draft.messages[2].id.clone()) };
+            let live = gate(FP::LiveStart);
+            for req in [edit, undo, close] {
+                let reply = crate::api::handle(&hub, &conn, req).await;
+                assert!(reply.is_err_and(|e| e.message == SAVE_CONFLICT && e.code.is_none()), "switch refusal");
+                let kept = switch_live(&hub, &s, &conn, &base, "review", true);
+                assert!(base.conflicted() && kept.info == draft.info && json!(kept.messages) == json!(draft.messages),
+                    "switch lost draft");
+            }
+            assert!(switch_disk(&hub, &s.id) == rows && receipts() == [0; 3] && live.count() == 0
+                && switch_events(&conn, &s.id).is_empty(), "switch rejected save or events");
+            SwitchResult::PersistedBConflict
+        } else {
+            // Both the unmodified B control and the successful C rewrite must
+            // survive a real checked Close, then Attach on the same connection.
+            let d = Instant::now() + SESSION_STOP_WAIT / 2;
+            let reply = crate::api::handle(&hub, &conn, close).await;
+            assert!(Instant::now() < d && reply.is_ok() && answered.seen_before(1, d).await
+                && final_probe::fence(&hub.store, &s.id, d) == Ok(true) && receipts() == [1; 3],
+                "switch checked close");
+            let mut closed = draft.clone();
+            {
+                let st = s.lock();
+                assert!(st.closed && st.info.closed_at.is_some() && Arc::ptr_eq(&base, &st.text_base),
+                    "switch closed generation");
+                closed.info.closed_at = st.info.closed_at;
+            }
+            let saved = switch_disk(&hub, &s.id);
+            assert!(hub.session(&s.id).is_none() && !conn.lock().subscribed_to(&s.id)
+                && matches_rows(&saved, &closed) && saved[1..] == rows[1..]
+                && matches!(switch_events(&conn, &s.id).as_slice(), [SessionEvent::Closed]), "switch close state");
+            let new = switch_attach(&hub, &conn, &s, &draft).await;
+            let fresh = new.lock().text_base.clone();
+            assert!(!Arc::ptr_eq(&s, &new) && !Arc::ptr_eq(&base, &fresh) && !base.conflicted()
+                && !fresh.conflicted() && hub.store.check_text_save(fresh.clone()).is_ok()
+                && probe.count(Point::WatchEnter) == 1 && probe.count(Point::WorkerDone) == 2
+                && watches() == [0, 0] && exit.count() == 0 && futures_util::poll!(&mut notice).is_pending(),
+                "switch reopened generation");
+            SwitchResult::Reopened
+        };
+
+        // Keep the original generation alive. On success both silent watchers
+        // must actually exit; cancellation alone proves neither exit nor delivery.
+        hub.remove_conn(conn.id);
+        let d = hub.owner.clock.deadline();
+        hub.shutdown.cancel();
+        let exits = if rejected { 1 } else { 2 };
+        assert!(exit.seen_before(exits, d).await && watches() == [usize::from(rejected); 2]
+            && !probe.expired.load(SeqCst), "switch watcher retirement");
+        retain.pending = false;
+        result
+    }
+
+    #[tokio::test]
+    async fn switched_history_in_both_modes() {
+        use futures_util::FutureExt;
+        use SwitchResult::*;
+        let mut results = Vec::new();
+        for text_only in [false, true] {
+            for rewrite in [false, true] {
+                // Include FixtureHub retirement in each independent outcome.
+                let case = std::panic::AssertUnwindSafe(switch_case(text_only, rewrite));
+                results.push(case.catch_unwind().await.unwrap_or(Invalid));
+            }
+        }
+        assert_eq!(results, [Reopened, Reopened, Reopened, Reopened],
+            "Shared B/BC, TextOnly B/BC");
     }
 
     pub(crate) const BUSY: &str = "Session changed or busy. Please retry.";
