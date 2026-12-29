@@ -3,10 +3,12 @@
 #include "fake_backend.h"
 
 #include <QJsonArray>
+#include <QScopeGuard>
 #include <QSignalSpy>
 #include <QtTest>
 
 #include <algorithm>
+#include <mutex>
 
 using namespace Qt::StringLiterals;
 using namespace std::chrono_literals;
@@ -40,6 +42,37 @@ QJsonObject attachResult()
 QJsonObject toastFrame(const QString& text)
 {
 	return {{u"kind"_s, u"toast"_s}, {u"level"_s, u"info"_s}, {u"text"_s, text}};
+}
+
+struct FrameDiagnostics
+{
+	int nonObject = 0;
+	int unknown = 0;
+	int malformed = 0;
+	bool unexpected = false;
+};
+
+std::mutex diagnosticMutex;
+FrameDiagnostics diagnostics;
+QtMessageHandler previousHandler = nullptr;
+
+void captureFrameDiagnostic(QtMsgType type, const QMessageLogContext& context, const QString& message)
+{
+	QtMessageHandler forward;
+	{
+		const std::lock_guard lock(diagnosticMutex);
+		if(context.category && QLatin1StringView(context.category) == "refgui.client"_L1)
+		{
+			if(type != QtWarningMsg) diagnostics.unexpected = true;
+			else if(message == "frame is not a JSON object"_L1) ++diagnostics.nonObject;
+			else if(message == "ignoring unknown frame"_L1) ++diagnostics.unknown;
+			else if(message == "malformed frame"_L1) ++diagnostics.malformed;
+			else diagnostics.unexpected = true;
+			return;
+		}
+		forward = previousHandler;
+	}
+	if(forward) forward(type, context, message);
 }
 
 } // namespace
@@ -345,6 +378,78 @@ private slots:
 		backend.send(toastFrame(u"c"_s));
 
 		QTRY_COMPARE(texts, (QStringList{u"a"_s, u"b"_s, u"c"_s}));
+	}
+
+	void frameDiagnosticsAreFixed_data()
+	{
+		QTest::addColumn<QString>("scenario");
+		for(const auto* name : {"unknown", "object-kind", "missing-field", "bad-json", "array"})
+			QTest::newRow(name) << QString::fromLatin1(name);
+	}
+
+	void frameDiagnosticsAreFixed()
+	{
+		QFETCH(QString, scenario);
+		FakeBackend backend;
+		QStringList order;
+		bool valid = true;
+		ServerClient client;
+		QVERIFY(open(client, backend));
+		connect(&client, &ServerClient::frameReceived, this, [&](const proto::ServerFrame& frame) {
+			if(const auto* event = std::get_if<proto::ToastFrame>(&frame)) order.append(event->text);
+			else valid = false;
+		});
+		const auto start = [](ServerClient& to, QString name, QStringList& log, bool& ok) -> QCoro::Task<> {
+			const auto result = co_await to.prompt(u"s"_s, name);
+			ok &= result && result->messageId == name;
+			log.append(name);
+		};
+		start(client, u"one"_s, order, valid);
+		start(client, u"two"_s, order, valid);
+		QTRY_VERIFY(backend.requests().size() == 3);
+		const auto one = backend.requests().at(1);
+		const auto two = backend.requests().at(2);
+		const auto id = one.value(u"id"_s);
+		const bool nonObject = scenario == "bad-json"_L1 || scenario == "array"_L1;
+		const bool unknown = scenario == "unknown"_L1;
+		FrameDiagnostics observed;
+		{
+			{
+				const std::lock_guard lock(diagnosticMutex);
+				diagnostics = {};
+				previousHandler = qInstallMessageHandler(captureFrameDiagnostic);
+			}
+			const auto restore = qScopeGuard([&] {
+				const std::lock_guard lock(diagnosticMutex);
+				qInstallMessageHandler(previousHandler);
+				observed = diagnostics;
+			});
+			if(nonObject)
+			{
+				backend.socket()->sendTextMessage(scenario == "array"_L1 ? u"[\"frame-marker\"]"_s : u"frame-marker{"_s);
+			}
+			else
+			{
+				QJsonObject frame{{u"id"_s, id}, {u"kind"_s, u"frame-marker"_s}};
+				if(scenario == "object-kind"_L1) frame.insert(u"kind"_s, QJsonObject{{u"frame-marker"_s, true}});
+				if(scenario == "missing-field"_L1) frame.insert(u"kind"_s, u"toast"_s);
+				backend.send(frame);
+			}
+			backend.send({{u"kind"_s, u"response"_s}, {u"id"_s, 9999}, {u"ok"_s, false}});
+			auto before = toastFrame(u"before"_s);
+			before.insert(u"id"_s, id);
+			backend.send(before);
+			backend.respond(two, promptResult(u"two"_s));
+			backend.respond(two, promptResult(u"duplicate"_s));
+			backend.respond(one, promptResult(u"one"_s));
+			backend.send(toastFrame(u"after"_s));
+			QTRY_VERIFY(order.contains(u"after"_s));
+		}
+		QVERIFY(valid && client.isOpen() && backend.requests().size() == 3);
+		QVERIFY(order == (QStringList{u"before"_s, u"two"_s, u"one"_s, u"after"_s}));
+		QVERIFY(!observed.unexpected);
+		QVERIFY(observed.nonObject == int(nonObject) && observed.unknown == int(unknown));
+		QVERIFY(observed.malformed == int(!nonObject && !unknown));
 	}
 
 	void frameKindsFromTheFutureAreSkipped()
