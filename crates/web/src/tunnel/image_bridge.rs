@@ -7,14 +7,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ref_proto::ERR_READ_ONLY;
-use serde::de::{IgnoredAny, SeqAccess, Visitor};
+use serde::de::{Error as _, IgnoredAny, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use serde_json::value::RawValue;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
 use super::{BadFrame, UpMessage};
-use crate::image_get::{Generation, ImageStore, Link, Scope};
+use crate::image_get::{Generation, ImageStore, Link, ResourceVariant, Scope};
 
 const MAX_SESSIONS: usize = 4096;
 const MAX_QUEUE: usize = 8192;
@@ -730,8 +730,9 @@ impl ImageBridge {
             return Ok(Some(message));
         }
         let id = frame.id.ok_or(BadFrame)?;
-        // Only an explicit upstream denial is a new authorization decision. In
-        // particular a timeout (or an unbound result synthesized here) is not.
+        // Missing attachments can also yield an uncoded upstream failure.
+        // Local timeouts and explicit busy/timeout codes never revoke grants.
+        let uncoded = frame.ok == Some(false) && frame.code.is_none();
         let denied = frame.ok == Some(false)
             && matches!(
                 frame.code.as_deref(),
@@ -740,12 +741,17 @@ impl ImageBridge {
         if let Some(generation) = self.discarded.remove(&id) {
             if denied {
                 self.store.deny(&generation);
+            } else if uncoded {
+                self.store.deny_resource(&generation);
             }
             return Ok(None);
         }
         if let Some(request) = self.pending.remove(&id) {
             if frame.ok == Some(true) {
                 return Ok(self.convert(request, message));
+            }
+            if uncoded {
+                self.store.deny_resource(&request.generation);
             }
             let code = if frame.ok == Some(false) {
                 image_code(frame.code.as_deref())
@@ -822,7 +828,7 @@ impl ImageBridge {
             let _permit = permit;
             let result = parse_image(id, &message).and_then(|image| {
                 store
-                    .prepare_data(&request, &image.mime, &image.data)
+                    .prepare_data(&request, &image.mime, &image.data, image.resource)
                     .map_err(|e| e.code())
             });
             drop(message);
@@ -1171,6 +1177,18 @@ fn image_hint(bytes: &[u8]) -> Option<u64> {
     std::str::from_utf8(&prefix[..end]).ok()?.parse().ok()
 }
 
+fn resource_variant<'de, D: Deserializer<'de>>(
+    d: D,
+) -> Result<Option<ResourceVariant>, D::Error> {
+    let label = CappedStr::<16>::deserialize(d)?;
+    let variants = [ResourceVariant::OriginalV1, ResourceVariant::ObserverV1];
+    let variant = variants
+        .into_iter()
+        .find(|v| Some(v.label()) == label.0.as_deref())
+        .ok_or_else(|| D::Error::custom("invalid resource variant"))?;
+    Ok(Some(variant))
+}
+
 #[derive(Deserialize)]
 struct WireImage<'a> {
     #[serde(borrow)]
@@ -1180,6 +1198,8 @@ struct WireImage<'a> {
     id: Option<CappedStr<2048>>,
     #[serde(rename = "size")]
     _size: Option<u64>,
+    #[serde(skip)]
+    resource: Option<ResourceVariant>,
 }
 
 fn parse_image(id: u64, message: &UpMessage) -> Result<WireImage<'_>, &'static str> {
@@ -1195,6 +1215,8 @@ fn parse_image(id: u64, message: &UpMessage) -> Result<WireImage<'_>, &'static s
     struct Image<'a> {
         #[serde(borrow)]
         image: &'a RawValue,
+        #[serde(default, deserialize_with = "resource_variant")]
+        resource: Option<ResourceVariant>,
     }
     if !object(message) {
         return Err(INVALID);
@@ -1211,7 +1233,8 @@ fn parse_image(id: u64, message: &UpMessage) -> Result<WireImage<'_>, &'static s
     if !result.image.get().starts_with('{') {
         return Err(INVALID);
     }
-    let image: WireImage<'_> = serde_json::from_str(result.image.get()).map_err(|_| INVALID)?;
+    let mut image: WireImage<'_> = serde_json::from_str(result.image.get()).map_err(|_| INVALID)?;
+    image.resource = result.resource;
     if image.id.as_ref().is_some_and(|id| id.0.is_none()) {
         return Err("preview_limit");
     }
@@ -1293,7 +1316,7 @@ pub(super) mod tests {
         let image = parse_image(100, &message).unwrap();
         bridge
             .store
-            .prepare_data(&pending, &image.mime, &image.data)
+            .prepare_data(&pending, &image.mime, &image.data, image.resource)
             .unwrap();
         pending.generation
     }
@@ -1330,10 +1353,36 @@ pub(super) mod tests {
         let plain = UpMessage::text(text.clone());
         let borrowed = parse_image(2, &plain).unwrap();
         assert!(matches!(borrowed.data, Cow::Borrowed(_)));
+        assert!(borrowed.resource.is_none());
         let escaped = UpMessage::text(text.replace("R0lG", r"\u00520lG"));
         let owned = parse_image(2, &escaped).unwrap();
         assert!(matches!(owned.data, Cow::Owned(_)));
         assert!(owned.data == borrowed.data);
+
+        let mut nested = answer(2);
+        nested["result"]["image"]["resource"] = json!("original-v1");
+        let forged = UpMessage::text(nested.to_string());
+        assert!(parse_image(2, &forged).unwrap().resource.is_none());
+        let marked = |value: &str| {
+            let fields = format!(r#""resource":{value},"image":"#);
+            UpMessage::text(text.replacen(r#""image":"#, &fields, 1))
+        };
+        for (value, variant) in [
+            (r#""original-v1""#, ResourceVariant::OriginalV1),
+            (r#""\u006fbserver-v1""#, ResourceVariant::ObserverV1),
+        ] {
+            let msg = marked(value);
+            let parsed = parse_image(2, &msg).unwrap();
+            assert!(parsed.resource == Some(variant));
+            assert!(matches!(parsed.data, Cow::Borrowed(_)));
+        }
+        for bad in [
+            "null", "true", "{}", "[]", "1", r#""""#, r#""Original-v1""#,
+            r#""original-v1-extra""#, r#""original-v1", "\u0072esource":"original-v1""#,
+        ] {
+            assert!(matches!(parse_image(2, &marked(bad)), Err(INVALID)));
+        }
+
         for bad in [
             format!("\u{feff}{text}"),
             r#"{"kind":"response","id":2,"\u0069d":3}"#.to_owned(),
@@ -1393,7 +1442,9 @@ pub(super) mod tests {
         let pending = b.pending.remove(&id).unwrap();
         let msg = UpMessage::text(answer(id).to_string());
         let image = parse_image(id, &msg).unwrap();
-        let link = b.store.prepare_data(&pending, &image.mime, &image.data).unwrap();
+        let link = b.store
+            .prepare_data(&pending, &image.mime, &image.data, image.resource)
+            .unwrap();
         b.converting.insert(id, pending.deadline);
         b.jobs.spawn(async move { (pending, Ok(link)) });
     }
@@ -1646,7 +1697,8 @@ pub(super) mod tests {
         forward(&mut b, request(7, "m:0:0"));
         let msg = UpMessage::text(answer(9).to_string());
         let image = parse_image(9, &msg).unwrap();
-        let result = b.store.prepare_data(&converting, &image.mime, &image.data);
+        let result = b.store
+            .prepare_data(&converting, &image.mime, &image.data, image.resource);
         assert_eq!(result.err().unwrap().code(), UNBOUND);
         assert!(!b.store.deny(&converting.generation));
         assert!(b.store.current(&b.pending[&7].generation));
@@ -2144,7 +2196,9 @@ pub(super) mod tests {
         let request = b.pending.remove(&2).unwrap();
         let msg = UpMessage::text(answer(2).to_string());
         let image = parse_image(2, &msg).unwrap();
-        let result = b.store.prepare_data(&request, &image.mime, &image.data).unwrap();
+        let result = b.store
+            .prepare_data(&request, &image.mime, &image.data, image.resource)
+            .unwrap();
         assert!(!b.store.current(&old));
         assert!(b.store.current(&request.generation));
         b.jobs.spawn(async move { (request, Ok(result)) });
@@ -2291,10 +2345,28 @@ pub(super) mod tests {
         assert!(bridge.completed().await.is_err());
     }
 
+    async fn marked_reply(b: &mut ImageBridge, id: u64, marker: Value, slow: bool) -> Value {
+        let mut reply = answer(id);
+        reply["result"]["resource"] = marker;
+        let mut data = serde_json::to_vec(&reply).unwrap();
+        if slow {
+            data.insert(0, b' ');
+        }
+        assert_eq!(image_hint(&data), (!slow).then_some(id));
+        assert!(b.response(UpMessage::binary(data)).unwrap().is_none());
+        let frame = read(b.completed().await.unwrap());
+        assert_eq!(frame["id"], id);
+        assert!(!frame.to_string().contains("resource"));
+        if frame["ok"] == true {
+            assert_eq!(frame["result"]["image"].as_object().unwrap().len(), 6);
+        }
+        frame
+    }
+
     #[tokio::test]
     async fn binary_retry_out_of_order_and_revocation_during_conversion() {
         let mut bridge = bridge(false, false);
-        let wire = br#"{"op":"get_\u0069mage","id":2,"session_id":"s","image_id":"m:0:0","web_retry":true}"#;
+        let wire = br#"{"op":"get_\u0069mage","id":2,"session_id":"s","image_id":"m:0:0","web_retry":true,"resource":"original-v1","digest":"ignored"}"#;
         let Direction::Upstream(forwarded) = bridge.request(UpMessage::binary(wire.to_vec())).unwrap() else {
             panic!("expected upstream request");
         };
@@ -2352,6 +2424,63 @@ pub(super) mod tests {
         let newer = grant(&mut bridge, "m:0:0");
         assert_eq!(receive(&mut bridge, denied(7, ERR_READ_ONLY))["code"], UNBOUND);
         assert!(bridge.store.current(&newer));
+
+        let uncoded = |id: u64| json!({"kind":"response", "id":id, "ok":false});
+        forward(&mut bridge, request(10, "m:0:0"));
+        assert_eq!(receive(&mut bridge, uncoded(10))["code"], UNAVAILABLE);
+        assert!(bridge.store.current(&newer));
+        forward(&mut bridge, request(21, "inline:0:0"));
+        forward(&mut bridge, request(22, "inline:0:0"));
+        assert_eq!(receive(&mut bridge, uncoded(22))["code"], UNAVAILABLE);
+        hold_completion(&mut bridge, 21);
+        assert_eq!(read(bridge.completed().await.unwrap())["ok"], true);
+
+        // No grant yet: a newer uncoded failure fences only marked results.
+        for slow in [false, true] {
+            let key = if slow { "slow:0:0" } else { "fast:0:0" };
+            forward(&mut bridge, request(11, key));
+            forward(&mut bridge, request(12, key));
+            assert_eq!(receive(&mut bridge, uncoded(12))["code"], UNAVAILABLE);
+            let stale = marked_reply(&mut bridge, 11, json!("original-v1"), slow).await;
+            assert_eq!(stale["code"], UNBOUND);
+            forward(&mut bridge, request(13, key));
+            let invalid = marked_reply(&mut bridge, 13, Value::Null, slow).await;
+            assert_eq!(invalid["code"], INVALID);
+        }
+
+        forward(&mut bridge, request(14, "m:0:0"));
+        forward(&mut bridge, request(15, "m:0:0"));
+        let current = bridge.pending[&15].generation.clone();
+        let fast = marked_reply(&mut bridge, 15, json!("original-v1"), false).await;
+        assert_eq!(fast["ok"], true);
+        assert_eq!(receive(&mut bridge, uncoded(14))["code"], UNBOUND);
+        assert!(bridge.store.current(&current));
+        forward(&mut bridge, request(16, "n:0:0"));
+        let slow = marked_reply(&mut bridge, 16, json!("original-v1"), true).await;
+        assert_eq!(slow["ok"], true);
+        assert!(fast["result"]["image"]["object"] == slow["result"]["image"]["object"]);
+        for code in [BUSY, TIMEOUT] {
+            forward(&mut bridge, request(17, "m:0:0"));
+            assert_eq!(receive(&mut bridge, denied(17, code))["code"], code);
+            assert!(bridge.store.current(&current));
+        }
+        forward(&mut bridge, request(18, "m:0:0"));
+        bridge.pending.get_mut(&18).unwrap().deadline = Instant::now();
+        assert_eq!(read(bridge.completed().await.unwrap())["code"], TIMEOUT);
+        assert!(bridge.store.current(&current));
+        let late = UpMessage::text(uncoded(18).to_string());
+        assert!(bridge.response(late).unwrap().is_none());
+        assert!(!bridge.store.current(&current));
+        assert!(bridge.discarded.is_empty());
+
+        let mut observer = self::bridge(false, true);
+        receive(&mut observer, json!({"kind":"sessions", "sessions":[live_info("s")]}));
+        forward(&mut observer, request(19, "m:0:0"));
+        let mismatch = marked_reply(&mut observer, 19, json!("original-v1"), false).await;
+        assert_eq!(mismatch["code"], ERR_READ_ONLY);
+        forward(&mut observer, request(20, "m:0:0"));
+        let allowed = marked_reply(&mut observer, 20, json!("observer-v1"), true).await;
+        assert_eq!(allowed["ok"], true);
     }
 
     #[test]
