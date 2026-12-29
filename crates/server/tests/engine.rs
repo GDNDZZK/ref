@@ -4261,9 +4261,10 @@ fn internal_clean(mut value: Value, history: &F2History<'_>, needles: &[String])
 
 fn check_internal(value: &Value, history: &F2History<'_>, needles: &[String]) {
     let clean = |v| internal_clean(v, history, needles);
-    assert!(clean(value.clone()), "internal history");
-    let Some((id, path, img)) = history.slot() else { return };
+    assert!(clean(value.clone()), "private material or invalid image in internal history");
     let rows = value["messages"].as_array().expect("missing rows");
+    assert!(rows.iter().rev().skip(1).all(|row| row["error"].is_null()), "nonterminal error");
+    let Some((id, path, img)) = history.slot() else { return };
     let i = rows.iter().position(|m| m["id"] == id).expect("missing image row");
     let reject = |path: &str, replacement: Value| {
         let mut bad = value.clone();
@@ -4318,8 +4319,10 @@ fn check_internal(value: &Value, history: &F2History<'_>, needles: &[String]) {
 
 fn check_external_rows(rows: &Value, ids: &[String], history: &F2History<'_>) {
     let rows_match = |mut rows: Value| {
-        rows.as_array().is_some_and(|rows| rows.iter().map(|m| m["id"].as_str())
-            .eq(ids.iter().map(|id| Some(id.as_str())))) && image_slots_ok(&mut rows, history, true)
+        rows.as_array().is_some_and(|rows| {
+            rows.iter().map(|m| m["id"].as_str()).eq(ids.iter().map(|id| Some(id.as_str())))
+                && rows.iter().rev().skip(1).all(|row| row["error"].is_null())
+        }) && image_slots_ok(&mut rows, history, true)
     };
     assert!(rows_match(rows.clone()), "external history");
     if let Some((id, path, img)) = history.slot() {
@@ -4410,6 +4413,239 @@ fn mask_info(
     if let Some(SessionStatus::Retrying { error, .. }) = retry && Some(&info.status) == retry {
         mask_diagnostic(value, "/status/error", error);
     }
+}
+
+fn checked_drain(conn: &Conn) -> Vec<ServerFrame> {
+    let frames = conn.out.drain();
+    assert!(!conn.out.overflow.load(std::sync::atomic::Ordering::SeqCst), "frame overflow");
+    assert!(!conn.kill.is_cancelled(), "connection cancelled");
+    frames
+}
+
+async fn until_list(
+    conn: &Conn,
+    sid: &str,
+    status: &SessionStatus,
+    last: Option<&str>,
+) -> Vec<ServerFrame> {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut frames = Vec::new();
+        loop {
+            let notified = conn.out.notify.notified();
+            let start = frames.len();
+            frames.extend(checked_drain(conn));
+            if frames[start..].iter().any(|frame| {
+                let ServerFrame::Sessions { sessions } = frame else { return false };
+                let mut rows = sessions.iter().filter(|info| info.id == sid);
+                rows.next().is_some_and(|info| {
+                    &info.status == status && info.last_error.as_deref() == last
+                }) && rows.next().is_none()
+            }) {
+                return frames;
+            }
+            tokio::select! {
+                _ = notified => {}
+                _ = conn.kill.cancelled() => panic!("connection cancelled"),
+            }
+        }
+    })
+    .await
+    .expect("missing session broadcast")
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum F2Stream {
+    RetryNotes,
+    Notes,
+    Attached,
+    Readback,
+}
+
+fn frames_ok(frames: &[ServerFrame], stream: F2Stream, case: &F2Case<'_>) -> bool {
+    use F2Stream::*;
+
+    if private_violation(&json!(frames).to_string(), case.needles).is_some() {
+        return false;
+    }
+    // Only compare snapshots to previous snapshots from this same FIFO. A stale
+    // sample may arrive after a newer synchronous event, even after TurnError.
+    #[derive(Clone, Copy, PartialEq)]
+    enum List {
+        Initial,
+        Retrying,
+        Resumed,
+        FailedBusy,
+        FailedIdle,
+    }
+    let mut list = List::Initial;
+    let mut retry_info = false;
+    let mut terminal = false;
+    let mut idle_info = false;
+    let final_info = |info: &ref_proto::SessionInfo| {
+        info.id == case.sid && info.status.is_idle() && info.last_error.as_deref() == Some(case.end)
+    };
+    for frame in frames {
+        let mut value = json!(frame);
+        match frame {
+            ServerFrame::Event { session_id, event } => {
+                if session_id != case.sid {
+                    return false;
+                }
+                match (stream, event) {
+                    (Readback, SessionEvent::Closed) => {}
+                    (Readback, SessionEvent::Info { info }) if final_info(info) => {
+                        mask_diagnostic(&mut value, "/event/info/last_error", case.end);
+                    }
+                    (Attached, event) => {
+                        match event {
+                            SessionEvent::Error { text } => {
+                                if terminal || text != case.end {
+                                    return false;
+                                }
+                                terminal = true;
+                            }
+                            SessionEvent::Info { info } => {
+                                if info.id != case.sid || info.last_error.as_deref() != terminal.then_some(case.end) {
+                                    return false;
+                                }
+                                if matches!(info.status, SessionStatus::Retrying { .. }) {
+                                    if terminal || Some(&info.status) != case.retry {
+                                        return false;
+                                    }
+                                    retry_info = true;
+                                }
+                                idle_info |= final_info(info);
+                            }
+                            _ => {}
+                        }
+                        // The entire inner event is checked in original order by both
+                        // event_order_ok and diagnostic_events_clean in check_terminal.
+                        if !diagnostic_free(&value["session_id"]) {
+                            return false;
+                        }
+                        continue;
+                    }
+                    _ => return false,
+                }
+            }
+            ServerFrame::Notify { session_id, notify_kind, detail, .. } => {
+                if stream != Notes || terminal || *notify_kind != NotifyKind::TurnError
+                    || session_id != case.sid || detail.as_deref() != Some(case.end)
+                {
+                    return false;
+                }
+                terminal = true;
+                mask_diagnostic(&mut value, "/detail", case.end);
+            }
+            ServerFrame::Sessions { sessions } => {
+                let mut rows = sessions.iter().enumerate().filter(|(_, info)| info.id == case.sid);
+                if let Some((i, info)) = rows.next() {
+                    if rows.next().is_some() {
+                        return false;
+                    }
+                    if stream == Readback {
+                        if !final_info(info) {
+                            return false;
+                        }
+                    } else if let Some(error) = info.last_error.as_deref() {
+                        if !terminal || error != case.end {
+                            return false;
+                        }
+                        list = match info.status {
+                            SessionStatus::Busy if list != List::FailedIdle => List::FailedBusy,
+                            SessionStatus::Idle if stream != Attached || idle_info => List::FailedIdle,
+                            _ => return false,
+                        };
+                    } else if matches!(list, List::FailedBusy | List::FailedIdle) {
+                        return false;
+                    } else if matches!(info.status, SessionStatus::Retrying { .. }) {
+                        if Some(&info.status) != case.retry || list == List::Resumed
+                            || (stream == Attached && !retry_info)
+                        {
+                            return false;
+                        }
+                        list = List::Retrying;
+                    } else if list == List::Retrying {
+                        list = List::Resumed;
+                    }
+                    mask_info(&mut value["sessions"][i], info, Some(case.end), case.retry);
+                } else if stream != Readback {
+                    return false;
+                }
+            }
+            ServerFrame::HistoryChanged {
+                change: Some(ref_proto::HistoryChange::Upserted { session }), ..
+            } if stream == Readback => {
+                if !final_info(session) {
+                    return false;
+                }
+                mask_diagnostic(&mut value, "/change/session/last_error", case.end);
+            }
+            ServerFrame::HistoryChanged { .. } if stream == Readback => return false,
+            _ => {}
+        }
+        if !diagnostic_free(&value) {
+            return false;
+        }
+    }
+    match stream {
+        RetryNotes => list == List::Retrying,
+        Notes | Attached => terminal && list == List::FailedIdle,
+        Readback => true,
+    }
+}
+
+async fn retry_notes(notes: &Conn, case: &F2Case<'_>) -> Vec<ServerFrame> {
+    let status = case.retry.expect("missing retry fixture");
+    let frames = until_list(notes, case.sid, status, None).await;
+    assert!(frames_ok(&frames, F2Stream::RetryNotes, case), "invalid retry broadcast");
+    frames
+}
+
+fn check_retry_gate(info: &ref_proto::SessionInfo, case: &F2Case<'_>) {
+    assert!(info.id == case.sid && info.last_error.is_none() && Some(&info.status) == case.retry);
+    assert!(matches!(info.status, SessionStatus::Retrying { next_at, .. }
+        if ref_proto::now_ms() < next_at), "expired retry gate");
+    let mut value = json!(info);
+    assert_private(&value.to_string(), case.needles);
+    mask_info(&mut value, info, None, case.retry);
+    assert!(diagnostic_free(&value), "private material in retry info");
+}
+
+async fn terminal_frames(
+    conn: &Conn,
+    notes: &Conn,
+    mut prefix: Vec<ServerFrame>,
+    case: &F2Case<'_>,
+) -> (Vec<ServerFrame>, Vec<ServerFrame>) {
+    let idle = SessionStatus::Idle;
+    let (mut attached, tail) = tokio::join!(
+        until_list(conn, case.sid, &idle, Some(case.end)),
+        until_list(notes, case.sid, &idle, Some(case.end)),
+    );
+    prefix.extend(tail);
+    attached.extend(checked_drain(conn));
+    prefix.extend(checked_drain(notes));
+    (attached, prefix)
+}
+
+fn check_readback(conn: &Conn, case: &F2Case<'_>) {
+    let frames = checked_drain(conn);
+    assert!(frames_ok(&frames, F2Stream::Readback, case), "invalid readback frames");
+}
+
+async fn reopen_f2(
+    hub: &Arc<Hub>,
+    s: &Session,
+    conn: &Conn,
+    notes: &Conn,
+    case: &F2Case<'_>,
+    history: &F2History<'_>,
+) {
+    check_reopen(hub, s, case.end, case.needles, Some(history)).await;
+    // Close/re-attach can be coalesced. Inspect what's present, not a new barrier.
+    check_readback(conn, case);
+    check_readback(notes, case);
 }
 
 fn check_notes(conn: &Conn, expected: &[(NotifyKind, Option<&str>)], needles: &[String]) {
@@ -4504,7 +4740,7 @@ async fn check_reopen(
     assert!(saved.messages.last().unwrap().error.as_deref() == Some(expected));
     let mut stored = json!(saved);
     if let Some(history) = f2 {
-        assert!(saved.info.id == s.id && saved.window_start_seq == 0);
+        assert!(saved.info.id == s.id && saved.info.status.is_idle() && saved.window_start_seq == 0);
         assert!(saved.messages.iter().map(|m| &m.id).eq(&ids), "saved history range");
         check_internal(&stored, history, needles);
     }
@@ -4517,6 +4753,7 @@ async fn check_reopen(
         let snap = &snapshot["snapshot"];
         // These tiny histories have no nonzero compaction epoch after reloading.
         assert!(snap["info"]["id"] == s.id && snap["total_messages"] == ids.len());
+        assert!(snap["info"]["status"] == json!(SessionStatus::Idle));
         assert!(snap["start_seq"] == 0 && snap["more_before"] == false);
         check_external_rows(&snap["messages"], &ids, history);
     }
@@ -4538,6 +4775,10 @@ async fn check_reopen(
     }
     mask_last_assistant(&mut page["messages"], &id, expected);
     assert!(diagnostic_free(&page), "private material in page");
+    if f2.is_some() {
+        let case = F2Case { sid: &s.id, end: expected, retry: None, note: None, needles };
+        check_readback(&conn, &case);
+    }
 }
 
 fn rate_limited(message: &str) -> Reply {
@@ -4793,6 +5034,17 @@ fn diagnostic_needles() -> Vec<String> {
     [DIAG_MAIN, DIAG_RETRY, DIAG_END].map(String::from).into()
 }
 
+fn check_f2_log(log: &PrivateLog, needles: &[String]) {
+    let bytes = log.0.lock().unwrap().clone();
+    let text = std::str::from_utf8(&bytes).unwrap_or_else(|_| panic!("invalid trace encoding"));
+    let mut all = diagnostic_needles();
+    all.push(DIAG_PREFIX.into());
+    all.extend_from_slice(needles);
+    all.sort_unstable();
+    all.dedup();
+    assert_private(text, &all);
+}
+
 fn diagnostic_retry() -> Reply {
     Reply::StatusWithHeaders(
         RATE_LIMIT,
@@ -4816,6 +5068,103 @@ async fn retry_diagnostic(hub: &Arc<Hub>, s: &Arc<Session>, conn: &Arc<Conn>) {
     let req = Request::RetryNow { session_id: s.id.clone() };
     assert!(call(hub, conn, req).await["retried"] == true);
     wait_idle(s).await;
+}
+
+fn event_order_ok(evs: &[SessionEvent], last_id: &str, case: &F2Case<'_>) -> bool {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Step {
+        Busy, Running, Open, Remove, Retry, Compact, Reset, Note, Done, Tail, Error, Idle,
+    }
+    use Step::*;
+
+    let ordinary_retry = case.retry.is_some() && case.note.is_none();
+    let mut steps = Vec::new();
+    let mut status = None;
+    let mut temporary = None;
+    let mut first = None;
+    let mut tail = false;
+    let mut failed = false;
+    for event in evs {
+        match event {
+            SessionEvent::Info { info } => {
+                if info.id != case.sid || info.last_error.as_deref() != failed.then_some(case.end) {
+                    return false;
+                }
+                let step = match &info.status {
+                    SessionStatus::Idle if status.is_none() && !failed => continue,
+                    SessionStatus::Idle if failed => Idle,
+                    SessionStatus::Busy => Busy,
+                    SessionStatus::Running if case.retry.is_none() => Running,
+                    SessionStatus::Compacting if case.note.is_some() => Compact,
+                    SessionStatus::Retrying { .. } if Some(&info.status) == case.retry => Retry,
+                    _ => return false,
+                };
+                // A title update may repeat the current status around other events.
+                // Validate the full value above before folding any such repetitions.
+                if status != Some(step) {
+                    steps.push(step);
+                    status = Some(step);
+                }
+            }
+            SessionEvent::Message { message } => {
+                if tail {
+                    return false;
+                }
+                if message.id == last_id {
+                    if message.role != Role::Assistant || message.error.as_deref() != Some(case.end) {
+                        return false;
+                    }
+                    steps.push(Tail);
+                    tail = true;
+                } else if message.error.is_some() {
+                    return false;
+                } else if ordinary_retry && message.role == Role::Assistant {
+                    let id = message.id.as_str();
+                    if id.is_empty() || !message.parts.is_empty() || first == Some(id)
+                        || temporary.is_some()
+                    {
+                        return false;
+                    }
+                    first.get_or_insert(id);
+                    temporary = Some(id);
+                    steps.push(Open);
+                }
+            }
+            SessionEvent::Removed { message_id } if ordinary_retry => {
+                if temporary.take() != Some(message_id.as_str()) {
+                    return false;
+                }
+                steps.push(Remove);
+            }
+            SessionEvent::CompactionStream { reset, done, note, .. } => {
+                if case.note.is_none() {
+                    return false;
+                }
+                match (*reset, *done, note.as_deref()) {
+                    (true, false, None) => steps.push(Reset),
+                    (true, false, Some(text)) if Some(text) == case.note => steps.push(Note),
+                    (false, true, None) => steps.push(Done),
+                    (false, false, None) => {}
+                    _ => return false,
+                }
+            }
+            SessionEvent::Error { text } => {
+                if !tail || failed || text != case.end {
+                    return false;
+                }
+                steps.push(Error);
+                failed = true;
+            }
+            _ => {}
+        }
+    }
+    match (case.retry, case.note) {
+        (None, None) => matches!(steps.as_slice(),
+            [Busy, Tail, Error, Idle] | [Busy, Running, Busy, Tail, Error, Idle]),
+        (Some(_), None) => steps == [Busy, Open, Remove, Retry, Open, Busy, Remove, Tail, Error, Idle],
+        (Some(_), Some(_)) => steps == [Busy, Compact, Reset, Retry, Compact, Note, Done, Busy, Tail, Error, Idle],
+        (None, Some(_)) => false,
+    }
 }
 
 fn diagnostic_events_clean(
@@ -4886,16 +5235,144 @@ fn check_diagnostic_field_controls() {
     assert!(!diagnostic_free(&rows), "earlier message error accepted");
 }
 
+// These copies exercise the predicates, not the scheduler. Never enqueue them.
+fn check_order_controls(
+    evs: &[SessionEvent],
+    notes: &[ServerFrame],
+    last_id: &str,
+    case: &F2Case<'_>,
+) {
+    let ordered = |events: &[SessionEvent]| event_order_ok(events, last_id, case);
+    assert!(ordered(evs));
+    let retry = evs.iter().position(|ev| matches!(ev, SessionEvent::Info { info }
+        if Some(&info.status) == case.retry)).expect("missing retry event");
+    let resumed = evs.iter().enumerate().find_map(|(i, ev)| match ev {
+        SessionEvent::Info { info } if i > retry && Some(&info.status) != case.retry => Some(i),
+        _ => None,
+    }).expect("missing recovery");
+    let error = evs.iter().position(|ev| matches!(ev, SessionEvent::Error { .. })).unwrap();
+    let tail = evs.iter().position(|ev| matches!(ev, SessionEvent::Message { message }
+        if message.id == last_id)).unwrap();
+    let idle = evs.iter().enumerate().find_map(|(i, ev)| match ev {
+        SessionEvent::Info { info } if i > error && info.status.is_idle() => Some(i),
+        _ => None,
+    }).expect("missing terminal info");
+    for (at, allowed) in [(retry + 1, true), (resumed + 1, false), (evs.len(), false)] {
+        let mut copy = evs.to_vec();
+        copy.insert(at, evs[retry].clone());
+        assert!(ordered(&copy) == allowed, "retry replay control");
+    }
+    for change_attempt in [true, false] {
+        let mut copy = evs.to_vec();
+        let SessionEvent::Info { info } = &mut copy[retry] else { unreachable!() };
+        let SessionStatus::Retrying { attempt, next_at, .. } = &mut info.status else { unreachable!() };
+        if change_attempt {
+            *attempt += 1;
+        } else {
+            *next_at += 1;
+        }
+        assert!(!ordered(&copy), "retry identity control");
+    }
+    let mut early = evs.to_vec();
+    let SessionEvent::Info { info } = &mut early[resumed] else { unreachable!() };
+    info.last_error = Some(case.end.into());
+    assert!(!ordered(&early), "early last error");
+    let mut reversed = evs.to_vec();
+    reversed.swap(tail, error);
+    assert!(!ordered(&reversed), "reversed terminal events");
+    assert!(!ordered(&evs[..idle]), "missing idle");
+
+    let list = |i: usize| {
+        let SessionEvent::Info { info } = &evs[i] else { unreachable!() };
+        ServerFrame::Sessions { sessions: vec![info.clone()] }
+    };
+    let mut busy = list(idle);
+    let ServerFrame::Sessions { sessions } = &mut busy else { unreachable!() };
+    sessions[0].status = SessionStatus::Busy;
+    let notify = notes.iter().find(|f| matches!(f, ServerFrame::Notify { .. })).unwrap();
+    let n_ok = |frames: &[ServerFrame]| frames_ok(frames, F2Stream::Notes, case);
+    let n = vec![notify.clone(), list(retry), list(idle)];
+    assert!(n_ok(&n) && !n_ok(&n[..2]), "delayed notification list");
+    assert!(n_ok(&[notify.clone(), busy.clone(), list(idle)]));
+    let mut swapped = [notify.clone(), list(idle)];
+    assert!(n_ok(&swapped));
+    swapped.swap(0, 1);
+    assert!(!n_ok(&swapped), "list before notification");
+    let mut wrong = n.clone();
+    let ServerFrame::Notify { session_id, .. } = &mut wrong[0] else { unreachable!() };
+    session_id.push('x');
+    assert!(!n_ok(&wrong), "wrong notification session");
+    let mut leak = list(idle);
+    let ServerFrame::Sessions { sessions } = &mut leak else { unreachable!() };
+    sessions[0].title = DIAG_END.into();
+    for extra in [list(retry), list(resumed), busy.clone(), notify.clone(), leak] {
+        let mut copy = n.clone();
+        copy.push(extra);
+        assert!(!n_ok(&copy), "notification tail control");
+    }
+    let mut private_tail = n.clone();
+    private_tail.push(ServerFrame::Toast { level: ref_proto::ToastLevel::Info, text: "ok".into() });
+    assert!(n_ok(&private_tail));
+    let Some(ServerFrame::Toast { text, .. }) = private_tail.last_mut() else { unreachable!() };
+    *text = "file:///".into();
+    assert!(!n_ok(&private_tail), "private notification tail");
+    let mut restored = n.clone();
+    restored.insert(2, list(resumed));
+    assert!(n_ok(&restored));
+    restored.insert(3, list(retry));
+    assert!(!n_ok(&restored), "retry after resumed list");
+
+    let a_ok = |frames: &[ServerFrame]| frames_ok(frames, F2Stream::Attached, case);
+    let mut a: Vec<_> = evs.iter().map(|event| ServerFrame::Event {
+        session_id: case.sid.into(), event: event.clone(),
+    }).collect();
+    a.extend([list(retry), list(idle)]);
+    assert!(a_ok(&a), "delayed attached list");
+    let mut copy = a.clone();
+    copy.insert(error + 1, busy.clone());
+    // A newer list sampled after Error excludes an older retry snapshot after it.
+    assert!(!a_ok(&copy), "list regression");
+    copy.remove(evs.len() + 1);
+    assert!(a_ok(&copy), "busy with terminal error");
+    copy.swap(error, error + 1);
+    assert!(!a_ok(&copy), "list before error");
+    let mut early_idle = a.clone();
+    early_idle.remove(evs.len());
+    assert!(a_ok(&early_idle));
+    let final_list = early_idle.pop().unwrap();
+    early_idle.insert(idle, final_list);
+    assert!(!a_ok(&early_idle), "list before terminal idle");
+    for (at, frame) in [
+        (retry, list(retry)),
+        (a.len(), list(retry)),
+        (a.len(), a[retry].clone()),
+        (a.len(), notify.clone()),
+    ] {
+        let mut copy = a.clone();
+        copy.insert(at, frame);
+        assert!(!a_ok(&copy), "attached order control");
+    }
+    let readback = |frames: &[ServerFrame]| frames_ok(frames, F2Stream::Readback, case);
+    assert!(readback(&[list(idle), a[idle].clone()]));
+    assert!(!readback(&[list(retry)]) && !readback(std::slice::from_ref(notify)));
+}
+
 fn check_terminal(
     s: &Arc<Session>,
-    notes: &Conn,
-    evs: &[SessionEvent],
+    attached: &[ServerFrame],
+    notes: &[ServerFrame],
     case: &F2Case<'_>,
     history: &F2History<'_>,
-) {
+) -> Vec<SessionEvent> {
     let F2Case { sid, end: expected, needles, retry, note } = *case;
     assert!(sid == s.id && s.info().id == sid);
-    check_event_images(evs, history);
+    assert!(frames_ok(attached, F2Stream::Attached, case), "invalid attached frames");
+    assert!(frames_ok(notes, F2Stream::Notes, case), "invalid notification frames");
+    let evs: Vec<_> = attached.iter().filter_map(|frame| match frame {
+        ServerFrame::Event { event, .. } => Some(event.clone()),
+        _ => None,
+    }).collect();
+    check_event_images(&evs, history);
     assert_private(&json!(evs).to_string(), needles);
     let errors = evs.iter().filter_map(|event| match event {
         SessionEvent::Error { text } => Some(text.as_str()),
@@ -4907,12 +5384,16 @@ fn check_terminal(
     let rows = check_failed(s, expected, needles);
     check_internal(&json!({"messages": rows}), history, needles);
     let last_id = &rows.last().expect("missing assistant").id;
+    assert!(event_order_ok(&evs, last_id, case), "invalid terminal order");
     assert!(
-        diagnostic_events_clean(evs, sid, last_id, expected, retry, note),
+        diagnostic_events_clean(&evs, sid, last_id, expected, retry, note),
         "private material in events"
     );
     assert!(s.info().status.is_idle());
-    check_session_notes(notes, &[(NotifyKind::TurnError, Some(expected))], needles, Some(&s.id), retry);
+    if case.retry.is_some() {
+        check_order_controls(&evs, notes, last_id, case);
+    }
+    evs
 }
 
 async fn option_diagnostic(
@@ -4976,15 +5457,15 @@ async fn option_diagnostic(
     if !protected && !overprotected {
         needles.retain(|n| n != DIAG_END);
     }
-    let evs = events(&conn);
     let case = F2Case { sid: &s.id, end: expected, retry: None, note: None, needles: &needles };
-    check_terminal(&s, &notes, &evs, &case, &F2History::Text);
-    check_reopen(&hub, &s, expected, &needles, Some(&F2History::Text)).await;
-    assert_private(&log.take(), &diagnostic_needles());
+    let (a, n) = terminal_frames(&conn, &notes, vec![], &case).await;
+    check_terminal(&s, &a, &n, &case, &F2History::Text);
+    reopen_f2(&hub, &s, &conn, &notes, &case, &F2History::Text).await;
+    check_f2_log(log, &[]);
     !overprotected
 }
 
-async fn option_sources(log: &PrivateLog, options: Value) {
+async fn option_sources(log: &PrivateLog, options: Value, log_needles: &mut Vec<String>) {
     for source in ["new", "legacy", "goal", "tool", "summary", "window"] {
         let m = mock(Arc::new(move |n, _| match (source, n) {
             ("new", 0) => diagnostic_retry(),
@@ -5001,6 +5482,7 @@ async fn option_sources(log: &PrivateLog, options: Value) {
         let notes = notifications(&hub).await;
         let image = tiny_png(101);
         let mut needles = private_needles(&hub, &image);
+        log_needles.extend_from_slice(&needles);
         needles.extend(diagnostic_needles());
         let mut msg = history_text("source-probe");
         let mut prefix_id = None;
@@ -5031,19 +5513,24 @@ async fn option_sources(log: &PrivateLog, options: Value) {
             _ => unreachable!(),
         }
         let mut mid = msg.id.clone();
-        let mut retry = None;
+        let mut case = F2Case {
+            sid: &s.id, end: PUBLIC_RATE, retry: None, note: None, needles: &needles,
+        };
+        let status;
+        let mut prefix = Vec::new();
         if source == "new" {
             let began = ref_proto::now_ms();
             let req = image_prompt(&s, "source-probe", std::slice::from_ref(&image));
             let posted = call(&hub, &conn, req).await;
             mid = posted["message_id"].as_str().expect("missing prompt receipt").into();
-            let status = diagnostic_status(&s, began).await;
+            status = diagnostic_status(&s, began).await;
             assert!(matches!(&status, SessionStatus::Retrying { error, .. } if error == PUBLIC_RATE));
-            retry = Some(status);
+            case.retry = Some(&status);
+            prefix = retry_notes(&notes, &case).await;
             let rows = messages(&s);
             assert!(m.count() == 1 && rows[0].prompt_images()[0].image.is_stub());
             check_retry_history(&rows, &F2History::New(&mid, &image), &needles);
-            check_session_notes(&notes, &[], &needles, Some(&s.id), retry.as_ref());
+            check_retry_gate(&s.info(), &case);
             retry_diagnostic(&hub, &s, &conn).await;
         } else {
             ref_server::engine::submit(&hub, &s, msg);
@@ -5064,18 +5551,16 @@ async fn option_sources(log: &PrivateLog, options: Value) {
                 _ => unreachable!(),
             }
         }
-        let evs = events(&conn);
-        if source == "new" {
-            assert!(evs.iter().any(|e| matches!(e, SessionEvent::Info { info }
-                if matches!(&info.status, SessionStatus::Retrying { error, .. } if error == PUBLIC_RATE))));
-        }
+        let (a, n) = terminal_frames(&conn, &notes, prefix, &case).await;
         let history = match source {
             "new" => F2History::New(&mid, &image),
             "legacy" => F2History::Legacy(&mid, &image),
             "goal" => F2History::Goal(&mid, &image),
             "tool" => {
-                let mut done = evs.iter().filter_map(|ev| match ev {
-                    SessionEvent::Part { message_id, index, part } if shot_done(part) => {
+                let mut done = a.iter().filter_map(|frame| match frame {
+                    ServerFrame::Event {
+                        event: SessionEvent::Part { message_id, index, part }, ..
+                    } if shot_done(part) => {
                         Some((message_id, *index))
                     }
                     _ => None,
@@ -5088,12 +5573,12 @@ async fn option_sources(log: &PrivateLog, options: Value) {
             "summary" => F2History::Text,
             _ => unreachable!(),
         };
-        let case = F2Case {
-            sid: &s.id, end: PUBLIC_RATE, retry: retry.as_ref(), note: None, needles: &needles,
-        };
-        check_terminal(&s, &notes, &evs, &case, &history);
-        check_reopen(&hub, &s, case.end, case.needles, Some(&history)).await;
-        assert_private(&log.take(), &needles);
+        let evs = check_terminal(&s, &a, &n, &case, &history);
+        if let Some(status) = case.retry {
+            assert!(evs.iter().any(|e| matches!(e, SessionEvent::Info { info } if &info.status == status)));
+        }
+        reopen_f2(&hub, &s, &conn, &notes, &case, &history).await;
+        check_f2_log(log, log_needles);
     }
 }
 
@@ -5142,9 +5627,10 @@ async fn attachment_plain_option_diagnostics() {
     ] {
         assert!(option_diagnostic(&log, api, options, reasoning, None, true).await);
     }
-    option_sources(&log, json!({"include":include})).await;
-    option_sources(&log, json!({"body":{"temperature":0.3}})).await;
-    assert_private(&log.take(), &diagnostic_needles());
+    let mut log_needles = Vec::new();
+    option_sources(&log, json!({"include":include}), &mut log_needles).await;
+    option_sources(&log, json!({"body":{"temperature":0.3}}), &mut log_needles).await;
+    check_f2_log(&log, &log_needles);
     assert!(mismatches == 0, "F2_OPTIONS_OVERPROTECTED");
 }
 
@@ -5468,8 +5954,16 @@ async fn text_overflow(
     };
     let retry_error = format!("Compaction failed: {retry}");
     assert!(matches!(&status, SessionStatus::Retrying { error, .. } if error == &retry_error));
+    let main = if main_protected { PUBLIC_LIMIT.into() } else { format!("HTTP 413: {DIAG_MAIN}") };
+    let note = format!("Retrying after error (attempt 1): {retry}");
+    let failure = format!("Context window exceeded ({main}) and compaction failed: {end}");
+    let case = F2Case {
+        sid: &s.id, end: &failure, retry: Some(&status), note: Some(&note), needles: &needles,
+    };
+    let prefix = retry_notes(&notes, &case).await;
     check_retry_history(&messages(&s), &F2History::Text, &needles);
-    check_session_notes(&notes, &[], &needles, Some(&s.id), Some(&status));
+    assert!(m.count() == 3);
+    check_retry_gate(&s.info(), &case);
     retry_diagnostic(&hub, &s, &conn).await;
     let bodies = m.bodies();
     assert!(bodies.len() == 4 && bodies[0]["model"] == "m" && bodies[1]["model"] == "m");
@@ -5483,10 +5977,8 @@ async fn text_overflow(
         check_summary_wire(body, summary_api, &summary_options);
     }
     assert!(messages(&s).len() == 4 && messages(&s).iter().all(|m| m.source != MessageSource::Compaction));
-    let main = if main_protected { PUBLIC_LIMIT.into() } else { format!("HTTP 413: {DIAG_MAIN}") };
-    let note = format!("Retrying after error (attempt 1): {retry}");
-    let failure = format!("Context window exceeded ({main}) and compaction failed: {end}");
-    let evs = events(&conn);
+    let (a, n) = terminal_frames(&conn, &notes, prefix, &case).await;
+    let evs = check_terminal(&s, &a, &n, &case, &F2History::Text);
     check_compaction(&evs, &needles, &note, Some(&failure));
     let steps = evs.iter().filter_map(|event| match event {
         SessionEvent::CompactionStream { reset: true, done: false, note: None, .. } => Some(0),
@@ -5499,12 +5991,8 @@ async fn text_overflow(
     let mut steps: Vec<_> = steps.collect();
     steps.dedup(); // Info can repeat while a title completes.
     assert!(steps == [0, 1, 2, 3, 4]);
-    let case = F2Case {
-        sid: &s.id, end: &failure, retry: Some(&status), note: Some(&note), needles: &needles,
-    };
-    check_terminal(&s, &notes, &evs, &case, &F2History::Text);
-    check_reopen(&hub, &s, &failure, &needles, Some(&F2History::Text)).await;
-    assert_private(&log.take(), &diagnostic_needles());
+    reopen_f2(&hub, &s, &conn, &notes, &case, &F2History::Text).await;
+    check_f2_log(log, &[]);
     assert!(!overprotected, "F2_SUMMARY_OVERPROTECTED");
 }
 
@@ -5538,10 +6026,15 @@ async fn retry_scope_is_sticky(log: &PrivateLog) {
         if !protected {
             needles.retain(|n| n == DIAG_MAIN);
         }
-        check_session_notes(&notes, &[], &needles, Some(&s.id), Some(&status));
+        let case = F2Case {
+            sid: &s.id, end: &end, retry: Some(&status), note: None, needles: &needles,
+        };
+        let prefix = retry_notes(&notes, &case).await;
+        assert!(m.count() == 1);
         {
             // Test-only source weakening at the retry barrier. No production edit API.
             let mut st = s.lock();
+            check_retry_gate(&st.info, &case);
             check_retry_history(&st.messages, &F2History::Text, &needles);
             assert!(st.window_start_seq == 0 && st.info.goal.is_none());
             assert!(st.messages.len() == 1);
@@ -5558,14 +6051,11 @@ async fn retry_scope_is_sticky(log: &PrivateLog) {
         assert!(bodies.len() == 2 && bodies[0]["messages"] == bodies[1]["messages"]);
         let user = non_system(&bodies[1]);
         assert!(user.len() == 1 && user[0]["content"] == "sticky-probe");
-        let evs = events(&conn);
+        let (a, n) = terminal_frames(&conn, &notes, prefix, &case).await;
+        let evs = check_terminal(&s, &a, &n, &case, &F2History::Text);
         assert!(evs.iter().any(|e| matches!(e, SessionEvent::Info { info } if info.status == status)));
-        let case = F2Case {
-            sid: &s.id, end: &end, retry: Some(&status), note: None, needles: &needles,
-        };
-        check_terminal(&s, &notes, &evs, &case, &F2History::Text);
-        check_reopen(&hub, &s, &end, &needles, Some(&F2History::Text)).await;
-        assert_private(&log.take(), &diagnostic_needles());
+        reopen_f2(&hub, &s, &conn, &notes, &case, &F2History::Text).await;
+        check_f2_log(log, &[]);
     }
 }
 
@@ -5585,6 +6075,7 @@ async fn attachment_summary_inherits_main_scope() {
     text_overflow(&log, external, OpenAIChat, sampling.clone(), true, true).await; // J
     retry_scope_is_sticky(&log).await;
     text_overflow(&log, json!({}), OpenAIChat, sampling, false, false).await; // T
+    check_f2_log(&log, &[]);
 }
 
 #[tokio::test]
