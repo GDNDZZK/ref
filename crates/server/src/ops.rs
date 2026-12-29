@@ -201,7 +201,7 @@ pub async fn create_session(
     o: CreateOpts,
 ) -> Result<Arc<Session>, crate::api::ApiError> {
     let cwd = validate_cwd(&hub.effective_cwd(&o.cwd))?;
-    let cfg = load_config(hub, &cwd).await?;
+    let cfg = load_config_checked(hub, std::path::PathBuf::from(&cwd)).await?;
     for w in &cfg.warnings {
         tracing::warn!("config: {w}");
     }
