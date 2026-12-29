@@ -2897,25 +2897,105 @@ pub(crate) mod tests {
         check();
     }
 
-    fn check_disk(db: &rusqlite::Connection, s: &Session) {
+    type Rows = Vec<Vec<rusqlite::types::Value>>;
+
+    #[derive(Clone)]
+    struct Frozen {
+        info: SessionInfo,
+        reported: bool,
+        context_notice: bool,
+        model_explicit: bool,
+        messages: Vec<ref_proto::Message>,
+        queue: Vec<ref_proto::Message>,
+    }
+
+    // These fixtures have no prefix or handoff. Keep both segments independent
+    // of the writer's snapshot and of the database being checked.
+    fn freeze_rows(st: &SessionState) -> Option<Frozen> {
+        if st.window_start_seq != 0 || st.handoff_queue.is_some() || st.history_barrier
+            || st.dup_anchor.is_some() { return None; }
+        let mut ids = std::collections::HashSet::new();
+        for m in st.messages.iter().chain(&st.queue) {
+            if m.id.is_empty() || !ids.insert(&m.id) || m.role != ref_proto::Role::User
+                || !matches!(m.parts.as_slice(), [ref_proto::Part::Text { .. }]) { return None; }
+        }
+        let mut info = st.info.clone();
+        info.live = false;
+        info.attached = 0;
+        info.status = SessionStatus::Idle;
+        info.busy_since = None;
+        Some(Frozen {
+            info, reported: st.reported, context_notice: st.context_notice,
+            model_explicit: st.model_explicit, messages: st.messages.clone(),
+            queue: st.queue.iter().cloned().collect(),
+        })
+    }
+
+    fn stimulus(st: &SessionState, sid: &str, body: &[&str], queue: &[&str]) -> Option<Frozen> {
+        let f = freeze_rows(st)?;
+        let segment = |items: &[ref_proto::Message], names: &[&str]| {
+            items.len() == names.len() && items.iter().zip(names).all(|(m, &name)| {
+                let source = if name == "tail" { MessageSource::Reminder } else { MessageSource::Human };
+                m.source == source && m.raw_text() == name
+            })
+        };
+        (f.info.id == sid && segment(&f.messages, body) && segment(&f.queue, queue)).then_some(f)
+    }
+
+    fn memory_matches(st: &SessionState, f: &Frozen, drained: bool) -> bool {
+        let m = f.messages.len();
+        let q = f.queue.len();
+        st.run.is_none() && st.handoff_queue.is_none() && st.info.id == f.info.id
+            && st.messages.len() == if drained { m + q } else { m }
+            && st.queue.len() == if drained { 0 } else { q }
+            && st.messages.iter().chain(&st.queue).zip(f.messages.iter().chain(&f.queue))
+                .all(|(a, b)| crate::session::same_handoff_message(a, b))
+    }
+
+    fn message_row(seq: usize, m: &ref_proto::Message) -> Vec<rusqlite::types::Value> {
+        let meta = ref_proto::compute_layout_meta(seq as u64, m);
+        vec![(seq as i64).into(), m.id.clone().into(), m.time.into(),
+            serde_json::to_string(m).ok().expect("message encoding").into(),
+            serde_json::to_string(&meta).ok().expect("layout encoding").into()]
+    }
+
+    fn matches_rows(actual: &[Vec<rusqlite::types::Value>], want: &Frozen) -> bool {
         use rusqlite::types::Value as V;
-        let p = s.lock().persisted_locked().expect("snapshot");
-        let actual = disk(db, &s.id);
-        assert_eq!(actual.len(), p.messages.len() + 1);
-        let i = &p.info;
-        let extra = serde_json::json!({"reported":p.reported, "context_notice":p.context_notice,
-            "model_explicit":p.model_explicit});
-        let V::Text(raw) = &actual[0][7] else { panic!("missing flags") };
-        assert!(serde_json::from_str::<serde_json::Value>(raw).is_ok_and(|v| v == extra));
-        assert!(actual[0] == vec![V::Text(i.id.clone()), serde_json::to_string(i).unwrap().into(),
+        let n = want.messages.len();
+        if actual.len() != 1 + n + want.queue.len() || actual[0].len() != 12 { return false; }
+        let i = &want.info;
+        let extra = serde_json::json!({"reported":want.reported, "context_notice":want.context_notice,
+            "model_explicit":want.model_explicit});
+        let V::Text(raw) = &actual[0][7] else { return false; };
+        if !serde_json::from_str::<serde_json::Value>(raw).is_ok_and(|v| v == extra) { return false; }
+        if actual[0] != vec![V::Text(i.id.clone()), serde_json::to_string(i).ok().expect("info encoding").into(),
             i.cwd.clone().into(), i.title.clone().into(), i.name.clone().into(), i.created_at.into(),
             i.updated_at.into(), raw.clone().into(), i.parent.clone().into(), i.pinned_at.into(),
-            i.closed_at.into(), V::Null]);
-        for (idx, m) in p.messages.iter().enumerate() {
-            let meta = ref_proto::compute_layout_meta(idx as u64, m);
-            assert!(actual[1 + idx] == vec![V::Integer(idx as i64), m.id.clone().into(), m.time.into(),
-                serde_json::to_string(m).unwrap().into(), serde_json::to_string(&meta).unwrap().into()]);
-        }
+            i.closed_at.into(), V::Null] { return false; }
+        actual[1..].iter().enumerate().all(|(idx, row)| {
+            let item = if idx < n { &want.messages[idx] } else { &want.queue[idx - n] };
+            row.len() == 5 && *row == message_row(idx, item)
+        })
+    }
+
+    fn reject_edits(rows: &Rows, f: &Frozen) {
+        assert!(f.queue.len() == 2 && matches_rows(rows, f));
+        let n = f.messages.len();
+        let mut changed = rows.clone();
+        changed.pop();
+        assert!(!matches_rows(&changed, f));
+        changed.clone_from(rows);
+        changed.push(message_row(n + 2, &f.queue[1]));
+        assert!(!matches_rows(&changed, f));
+        changed.clone_from(rows);
+        changed[n + 1] = message_row(n, &f.queue[1]);
+        changed[n + 2] = message_row(n + 1, &f.queue[0]);
+        assert!(!matches_rows(&changed, f));
+        changed[n + 1] = rows[n + 1].clone();
+        assert!(!matches_rows(&changed, f));
+        changed.clone_from(rows);
+        changed[0][10] = rusqlite::types::Value::Null;
+        assert!(!matches_rows(&changed, f));
     }
 
     #[tokio::test]
@@ -2925,18 +3005,30 @@ pub(crate) mod tests {
             let (hub, _) = fixture(text).await;
             new_live(&hub).await;
             let [s, idle]: [_; 2] = hub.sessions().try_into().ok().expect("pair");
+            let mut old = Vec::new();
             for x in [&s, &idle] {
                 let mut st = x.lock();
                 st.messages.clear();
                 st.push_message(user_message(MessageSource::Human, "old".into(), vec![]));
+                old.push(stimulus(&st, &x.id, &["old"], &[]).expect("old fixture"));
                 assert!(persist_locked(&hub, x, &st, false));
             }
             assert!(hub.store.reference_lease().is_ok_and(|shared| shared != text));
             let path = &hub.store.path;
-            let db = hub.connect();
-            check_disk(&db, &s);
-            check_disk(&db, &idle);
-            idle.lock().queue.push_back(user_message(MessageSource::Human, "idle".into(), vec![]));
+            let connection = PendingDb { hub: &hub, db: Some(hub.connect()) };
+            let db = connection.db.as_ref().unwrap();
+            let before = [disk(db, &s.id), disk(db, &idle.id)];
+            for i in 0..2 { assert!(matches_rows(&before[i], &old[i])); }
+            let idle_want = {
+                let mut st = idle.lock();
+                for body in ["idle", "idle two"] {
+                    st.queue.push_back(user_message(MessageSource::Human, body.into(), vec![]));
+                }
+                stimulus(&st, &idle.id, &["old"], &["idle", "idle two"]).expect("idle fixture")
+            };
+            let draft = Arc::new(OnceLock::new());
+            let send = draft.clone();
+            let want = OnceLock::new();
             let base = s.lock().text_base.clone();
             let (release, stop) = tokio::sync::oneshot::channel();
             let (go, finish) = tokio::sync::oneshot::channel();
@@ -2950,6 +3042,9 @@ pub(crate) mod tests {
                     st.push_message(user_message(MessageSource::Human, "new".into(), vec![]));
                     // Non-redirect: finish_run drains it instead of starting another turn.
                     st.queue.push_back(user_message(MessageSource::Reminder, "tail".into(), vec![]));
+                    if let Some(f) = stimulus(&st, &x.id, &["old", "new"], &["tail"]) {
+                        let _ = send.set(f);
+                    }
                 }
                 persist(&h, &x);
                 let _ = finish.await;
@@ -2976,6 +3071,13 @@ pub(crate) mod tests {
                 live.wait().await;
                 assert!(go.send(()).is_ok());
                 queued.wait().await;
+                {
+                    let st = s.lock();
+                    let mut f = draft.get().expect("run fixture").clone();
+                    assert!(Arc::ptr_eq(&base, &st.text_base) && memory_matches(&st, &f, true));
+                    f.info.updated_at = st.info.updated_at;
+                    assert!(want.set(f).is_ok());
+                }
                 let healthy = !base.conflicted();
                 tokio::time::sleep_until((t + Duration::from_millis(5500)).into()).await;
                 let unlock = Instant::now();
@@ -2995,9 +3097,12 @@ pub(crate) mod tests {
             assert!(commits.at() <= checked.at() && checked.at() <= other.at() && other.at() <= flushed.at());
             assert!(flushed.at() < start.at() + Duration::from_secs(15));
             assert!(s.lock().messages.iter().map(|m| m.raw_text()).eq(["old", "new", "tail"]));
-            check_disk(&db, &s);
-            check_disk(&db, &idle);
-            hub.close_db(db);
+            assert!(memory_matches(&idle.lock(), &idle_want, false));
+            for (i, f) in [want.get().unwrap(), &idle_want].into_iter().enumerate() {
+                let rows = disk(db, &f.info.id);
+                assert!(rows != before[i] && matches_rows(&rows, f));
+            }
+            drop(connection);
         }
     }
 
@@ -3090,6 +3195,7 @@ pub(crate) mod tests {
 
     async fn short_stop_and_failed_receipt() {
         let (hub, _) = fixture(false).await;
+        let seeded = hub.sessions().pop().expect("seeded");
         new_live(&hub).await;
         let [first, second]: [_; 2] = hub.sessions().try_into().ok().expect("pair");
         first.lock().info.title = "reject".into();
@@ -3099,9 +3205,12 @@ pub(crate) mod tests {
         assert!(crate::engine::start_custom_run(&hub, &second, move |_, _, _| async move {
             let _ = done.await;
         }).is_ok());
+        let body: &[&str] = if Arc::ptr_eq(&second, &seeded) { &["keep"] } else { &[] };
+        let want = stimulus(&second.lock(), &second.id, body, &[]).expect("active fixture");
         let path = &hub.store.path;
         assert!(hub.store.flush().is_ok());
-        let db = hub.connect();
+        let connection = PendingDb { hub: &hub, db: Some(hub.connect()) };
+        let db = connection.db.as_ref().unwrap();
         db.execute_batch("CREATE TRIGGER refuse BEFORE INSERT ON sessions WHEN NEW.title='reject'
             BEGIN SELECT RAISE(ABORT,'probe-abort'); END").unwrap();
         let stopped = arm(path, &second.id, FP::WaitingRun);
@@ -3113,11 +3222,11 @@ pub(crate) mod tests {
         assert!(guard.phase == FinalPhase::Done && stopped.count() == 0 && flushed.count() == 1);
         assert!(matches!(guard.slots[0].state.get(), Some(FinalState::Unconfirmed)));
         assert!(matches!(guard.slots[1].state.get(), Some(FinalState::Confirmed(SaveResult::Committed))));
-        assert!(first.lock().text_base.conflicted() && disk(&db, &first.id).is_empty());
+        assert!(first.lock().text_base.conflicted() && disk(db, &first.id).is_empty());
         assert!(second.lock().run.is_some());
-        check_disk(&db, &second);
+        assert!(matches_rows(&disk(db, &second.id), &want));
         assert!(release.send(()).is_ok() && crate::engine::wait_idle(&second, SESSION_STOP_WAIT).await);
-        hub.close_db(db);
+        drop(connection);
     }
 
     #[tokio::test]
@@ -3156,6 +3265,10 @@ pub(crate) mod tests {
                 }).is_ok());
                 held.push((tx, arm(&hub.store.path, &x.id, FP::Received)));
             }
+            let frozen = [
+                stimulus(&s.lock(), &s.id, &["keep"], &[]).expect("active seed"),
+                stimulus(&other.lock(), &other.id, &["second"], &[]).expect("active peer"),
+            ];
             let edit = hub.update.session_edit().ok().expect("edit");
             let settled = arm(&hub.store.path, "", FP::Settled);
             hub.shutdown.cancel();
@@ -3166,17 +3279,18 @@ pub(crate) mod tests {
             drop(edit);
             assert!(tokio::time::timeout(Duration::from_secs(8), work).await.is_ok());
             assert!(settled.at().elapsed() >= SHUTDOWN_WAIT);
-            let db = hub.connect();
-            for x in [&s, &other] {
+            let connection = PendingDb { hub: &hub, db: Some(hub.connect()) };
+            let db = connection.db.as_ref().unwrap();
+            for (x, f) in [&s, &other].into_iter().zip(&frozen) {
                 assert!(x.lock().run.is_some());
-                check_disk(&db, x);
+                assert!(matches_rows(&disk(db, &x.id), f));
             }
             for (tx, gate) in held {
                 assert!(gate.count() == 1 && gate.at() >= settled.at() + SHUTDOWN_WAIT);
                 assert!(tx.send(()).is_ok());
             }
             for x in [&s, &other] { assert!(crate::engine::wait_idle(x, SESSION_STOP_WAIT).await); }
-            hub.close_db(db);
+            drop(connection);
         }
         {
             let (hub, _) = fixture(false).await;
@@ -3394,12 +3508,17 @@ pub(crate) mod tests {
         conn.lock().hello = true;
         conn.lock().watch.insert(s.id.clone());
         let exit = arm(path, &s.id, FP::WatchExit);
-        s.lock().info.closed_at = Some(7);
+        let old = {
+            let mut st = s.lock();
+            st.info.closed_at = Some(7);
+            stimulus(&st, &s.id, &["keep"], &[]).expect("old close fixture")
+        };
         persist(&hub, &s);
         assert!(hub.store.reference_lease().is_ok_and(|shared| shared != text));
-        let db = hub.connect();
-        check_disk(&db, &s);
-        let before = disk(&db, &s.id);
+        let connection = PendingDb { hub: &hub, db: Some(hub.connect()) };
+        let db = connection.db.as_ref().unwrap();
+        let before = disk(db, &s.id);
+        assert!(matches_rows(&before, &old));
         let base = s.lock().text_base.clone();
         let deleted = arm(path, &s.id, FP::Delete);
         let queued = arm(path, &s.id, FP::CheckedQueued);
@@ -3424,14 +3543,16 @@ pub(crate) mod tests {
                 assert!(hub.store.flush().is_ok() && base.conflicted());
             }
         }
-        let draft = {
+        let (draft, mut frozen) = {
             let mut st = s.lock();
             st.info.title = "B".into();
             st.messages.push(user_message(MessageSource::Human, "copy this".into(), vec![]));
             for body in ["queued one", "queued two"] {
                 st.queue.push_back(user_message(MessageSource::Human, body.into(), vec![]));
             }
-            serde_json::json!([st.messages, st.queue])
+            let f = stimulus(&st, &s.id, &["keep", "copy this"], &["queued one", "queued two"])
+                .expect("close fixture");
+            (serde_json::json!([st.messages, st.queue]), f)
         };
         let request = if delete { Request::Delete { session_id: s.id.clone() } }
             else { Request::Close { session_id: s.id.clone() } };
@@ -3456,14 +3577,20 @@ pub(crate) mod tests {
                 _ = gate.wait() => {}
                 _ = &mut work => panic!("early close"),
             }
-            assert!(s.lock().closed && registered(&hub, &s) && !base.conflicted());
-            assert!(s.info().closed_at.is_some_and(|t| t > 7));
-            assert!(answered.count() == 0 && deleted.count() == 0);
+            {
+                let st = s.lock();
+                assert!(st.closed && registered(&hub, &s) && !base.conflicted());
+                assert!(Arc::ptr_eq(&base, &st.text_base) && answered.count() == 0 && deleted.count() == 0);
+                let closed = st.info.closed_at.filter(|&t| t > 7).expect("temporary close");
+                frozen.info.closed_at = Some(closed);
+            }
+            let rows = disk(db, &s.id);
             if cut == "stage" {
-                assert!(disk(&db, &s.id) == before);
+                assert!(rows == before && matches_rows(&rows, &old));
             } else {
-                check_disk(&db, &s);
-                committed = Some(disk(&db, &s.id));
+                assert!(rows != before && matches_rows(&rows, &frozen));
+                if success { reject_edits(&rows, &frozen); }
+                committed = Some(rows);
             }
             if success {
                 gate.release();
@@ -3479,10 +3606,13 @@ pub(crate) mod tests {
         assert_eq!(queued.count(), usize::from(cut != "failed"));
         assert_eq!(answered.count(), queued.count());
         assert_eq!(deleted.count(), usize::from(delete && success));
+        let after = disk(db, &s.id);
         if success && delete {
-            assert!(disk(&db, &s.id).is_empty());
+            assert!(committed.is_some() && after.is_empty());
+        } else if let Some(raw) = committed {
+            assert!(after == raw && matches_rows(&after, &frozen));
         } else {
-            assert!(disk(&db, &s.id) == committed.unwrap_or(before));
+            assert!(!success && after == before && matches_rows(&after, &old));
         }
         if success {
             assert!(!registered(&hub, &s) && !conn.lock().watch.contains(&s.id));
@@ -3516,7 +3646,7 @@ pub(crate) mod tests {
         assert!(weak.upgrade().is_none());
         if success { exit.wait().await; }
         assert_eq!(exit.count(), 1);
-        hub.close_db(db);
+        drop(connection);
     }
 
     async fn close_matrix(text: bool) {
