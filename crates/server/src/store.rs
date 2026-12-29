@@ -4589,6 +4589,80 @@ mod tests {
         assert!(a.close().is_ok() && std::fs::remove_dir_all(dir).is_ok());
     }
 
+    // Inspect the function's map at return, before the TextOnly command loop
+    // would clear it. A second Store::load could simply rebuild the entry.
+    fn check_plain_cache(db: &Connection, text_only: bool, original: &Message) {
+        use serde_json::json;
+        let cached = |p: &Persisted| Cached {
+            info: hash_json(&(&p.info, &Extra {
+                reported: p.reported, context_notice: p.context_notice, model_explicit: p.model_explicit,
+            })),
+            window_start_seq: 0,
+            msgs: p.messages.iter().map(hash_json).collect(),
+        };
+        let load = |sid: &str, expected: Option<Cached>| {
+            let neighbor = "neighbor";
+            assert!(sid != neighbor && valid_id(sid) && valid_id(neighbor));
+            let old = persisted(sid, "/", 9, vec![msg("stale", "old target")]);
+            let other = persisted(neighbor, "/", 7, vec![msg("other", "untouched")]);
+            let mut cache = HashMap::<String, Cached>::from([
+                (sid.into(), cached(&old)), (neighbor.into(), cached(&other)),
+            ]);
+            assert!(cache.len() == 2 && cache.get(sid) == Some(&cached(&old))
+                && cache.get(neighbor) == Some(&cached(&other)) && cache.get(sid) != expected.as_ref());
+            assert!(db.is_autocommit());
+            let result = load_plain(db, &mut cache, sid, text_only);
+            assert!(db.is_autocommit() && cache.len() == 1 + usize::from(expected.is_some()));
+            assert!(cache.get(neighbor) == Some(&cached(&other)) && cache.get(sid) == expected.as_ref());
+            result
+        };
+
+        let gap = persisted("gap", "/", 1, vec![msg("g0", "body-0"), msg("g2", "body-2")]);
+        let rows = snapshot(db, "gap");
+        assert!(rows.len() == 3);
+        verify_rows(&rows[1..2], 0, &gap.messages[..1]);
+        verify_rows(&rows[2..], 2, &gap.messages[1..]);
+        let got = load("gap", None).ok().expect("gap read");
+        assert!(got.window_start_seq == 0 && json!(got) == json!(gap));
+
+        let invalid = persisted("invalid", "/", 1, vec![msg("bad@id", "old")]);
+        let rows = snapshot(db, "invalid");
+        assert!(rows.len() == 2);
+        let SqlValue::Text(raw) = &rows[0][1] else { panic!("invalid parent") };
+        assert!(serde_json::from_str::<SessionInfo>(raw).is_ok_and(|i| json!(i) == json!(invalid.info)));
+        verify_rows(&rows[1..], 0, &invalid.messages);
+        let SqlValue::Text(data) = &rows[1][3] else { panic!("invalid fixture") };
+        let decoded = serde_json::from_str::<Message>(data).ok().expect("decodable row");
+        assert!(!valid_id(&decoded.id) && json!(decoded) == json!(invalid.messages[0]));
+        let result = load("invalid", (!text_only).then(|| cached(&invalid)));
+        if text_only {
+            assert!(matches!(result, Err(e) if e.0 == conflict().0));
+        } else {
+            assert!(result.is_ok_and(|p| json!(p) == json!(invalid)));
+        }
+
+        let image = persisted("image", "/", 1, vec![original.clone()]);
+        let rows = snapshot(db, "image");
+        assert!(rows.len() == 2);
+        verify_rows(&rows[1..], 0, &image.messages);
+        let mut projected = image.clone();
+        let Part::Image { image: reference, .. } = &mut projected.messages[0].parts[1]
+            else { panic!("reference fixture") };
+        assert!(reference.data.is_empty() && reference.id.is_some() && reference.size.is_some());
+        reference.id = None;
+        reference.size = None;
+        assert!(cached(&image).msgs != cached(&projected).msgs);
+        let got = load("image", Some(cached(&image))).ok().expect("image read");
+        let want = if text_only { &projected } else { &image };
+        assert!(json!(got) == json!(want));
+
+        assert!(snapshot(db, "absent").is_empty());
+        assert!(matches!(load("absent", None), Err(e) if e.0 == "Session not found: absent"));
+        let rows = snapshot(db, "info");
+        assert!(matches!(&rows[0][1], SqlValue::Text(raw) if raw == "{"));
+        assert!(matches!(load("info", None), Err(e) if e.0.starts_with("Session info is corrupt: ")));
+    }
+
     #[test]
     fn plain_load_reads_one_snapshot() {
         use serde_json::json;
@@ -4605,6 +4679,7 @@ mod tests {
                 (kind, sid)
             });
             legacy(&root.dir, "tolerant", history(&["x", "bad", "hole", "x"], None));
+            legacy(&root.dir, "gap", history(&["g0", "g1", "g2"], None));
             legacy(&root.dir, "info", vec![msg("m", "old")]);
             legacy(&root.dir, "invalid", vec![msg("bad@id", "old")]);
             let mut image = msg("ref", "image");
@@ -4626,6 +4701,9 @@ mod tests {
                 assert!(json!(p.messages) == json!([msg("x", "body-0"), msg("x", "body-3")]));
                 assert!(a.load("absent").is_err() && a.load("info").is_err());
                 assert!(a.load("invalid").is_err() == (mode == "text"));
+                assert!(a.reference_lease() == Ok(mode != "text"));
+                assert!(matches!(db.execute("DELETE FROM messages WHERE session_id='gap' AND seq=1", []), Ok(1)));
+                check_plain_cache(db, mode == "text", &image);
                 if mode == "text" && let Part::Image { image, .. } = &mut image.parts[1] {
                     image.id = None;
                     image.size = None;
