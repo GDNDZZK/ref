@@ -3298,6 +3298,102 @@ mod tests {
         assert_eq!(windows_binary_stem(".exe", &["exe".into()]), None);
         std::fs::remove_dir_all(&root).unwrap();
     }
+
+    fn history_hub(rows: &[(&str, MessageSource, &str)]) -> (Arc<Hub>, Arc<Conn>) {
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/tmp")
+            .join(format!("ref-api-history-{}", crate::util::random_hex(8)));
+        let legacy = dir.join("sessions");
+        assert!(std::fs::create_dir_all(&legacy).is_ok());
+        let info = SessionInfo {
+            id: "s".into(), name: "history".into(), title: String::new(), agent: "build".into(),
+            model: Default::default(), cwd: dir.to_string_lossy().into_owned(),
+            created_at: 1, updated_at: 2, status: ref_proto::SessionStatus::Idle, attached: 0,
+            live: false, parent: None, must_report: false, context: Default::default(),
+            todos: Vec::new(), busy_since: None, last_error: None, pinned_at: None,
+            closed_at: None, goal: None,
+        };
+        let messages = rows.iter().enumerate().map(|(i, (id, source, text))| {
+            use base64::Engine as _;
+            let mut images = Vec::new();
+            if *source == MessageSource::Human {
+                let mut bytes = std::io::Cursor::new(Vec::new());
+                let pixels = image::RgbaImage::from_pixel(2, 2, image::Rgba([i as u8, 0, 0, 255]));
+                assert!(pixels.write_to(&mut bytes, image::ImageFormat::Png).is_ok());
+                images.push(ImageData::new("image/png",
+                    base64::engine::general_purpose::STANDARD.encode(bytes.into_inner())));
+            }
+            let mut m = user_message(source.clone(), (*text).into(), images);
+            m.id = (*id).into();
+            m
+        }).collect();
+        let data = serde_json::to_vec(&crate::store::Persisted {
+            info, messages, reported: false, context_notice: false, model_explicit: false,
+            window_start_seq: 0, force_persist: false,
+        }).ok().expect("history fixture");
+        assert!(std::fs::write(legacy.join("s.json"), data).is_ok());
+        let mut opts = crate::HubOptions::new(dir);
+        opts.home = None;
+        opts.config_loader = Arc::new(|_| ref_config::Config::default());
+        let hub = Hub::new(opts);
+        let conn = hub.add_conn();
+        conn.lock().hello = true;
+        (hub, conn)
+    }
+
+    async fn history_attach(hub: &Arc<Hub>, conn: &Arc<Conn>) -> SessionSnapshot {
+        let result = handle(hub, conn, Request::Attach {
+            session_id: "s".into(), foreground: true, limit: None, goal: None,
+        }).await.ok().expect("attach");
+        serde_json::from_value(result["snapshot"].clone()).ok().expect("snapshot")
+    }
+
+    #[tokio::test]
+    async fn duplicate_history_is_pageable_without_alias_authority() {
+        use MessageSource::{Compaction, Human};
+        let (hub, conn) = history_hub(&[
+            ("x", Human, "old\ntext"), ("c", Compaction, "summary"),
+            ("x", Human, "new"), ("t", Human, "tail"),
+        ]);
+        let snap = history_attach(&hub, &conn).await;
+        assert!(snap.start_seq == 3 && snap.total_messages == 4 && snap.messages.len() == 1);
+        let result = messages(&hub, "s".into(), None, Some(0), Some(4), None)
+            .await.ok().expect("range");
+        let page: Vec<Message> = serde_json::from_value(result["messages"].clone())
+            .ok().expect("messages");
+        assert!(page.iter().map(|m| m.id.as_str()).eq(["history-dup@0", "c", "history-dup@2", "t"]));
+        for (i, body) in [(0, "old\ntext"), (2, "new")] {
+            let m = &page[i];
+            assert!(m.source == MessageSource::Reminder && m.raw_text().contains(body)
+                && m.parts.iter().all(|p| matches!(p, Part::Text { .. })) && m.goal_context.is_none());
+        }
+        for i in (1..4).rev() {
+            let prev = messages(&hub, "s".into(), Some(page[i].id.clone()), None, None, Some(1))
+                .await.ok().expect("before");
+            assert!(prev["start_seq"] == i - 1 && prev["end_seq"] == i
+                && prev["messages"][0]["id"] == page[i - 1].id.as_str());
+        }
+        for mid in ["x", "history-dup@0", "history-dup@2"] {
+            assert!(matches!(get_image(&hub, &conn, "s".into(), format!("{mid}:1:0")).await,
+                Err(e) if e.code.is_none() && e.message == IMAGE_GONE));
+            assert!(undo(&hub, &conn, "s".into(), Some(mid.into())).await.is_err());
+        }
+        let tail = get_image(&hub, &conn, "s".into(), "t:1:0".into()).await.ok().expect("tail image");
+        assert!(tail["image"]["data"].as_str().is_some_and(|data| !data.is_empty()));
+        let _ = conn.out.drain();
+        let reply = undo(&hub, &conn, "s".into(), None).await.ok().expect("undo tail");
+        assert!(reply["text"] == "tail" && reply["images"].as_array().is_some_and(|a| a.len() == 1));
+        assert!(conn.out.drain().into_iter().any(|f| matches!(f, ref_proto::ServerFrame::Event {
+            event: ref_proto::SessionEvent::Reset { start_seq: 2, total_messages: 3, messages, .. }, ..
+        } if messages.len() == 1 && messages[0].id == "history-dup@2")));
+        assert!(undo(&hub, &conn, "s".into(), None).await.is_err());
+        let snap = history_attach(&hub, &conn).await;
+        assert!(snap.start_seq == 2 && snap.total_messages == 3 && snap.messages.len() == 1
+            && snap.messages[0].id == "history-dup@2");
+        let _ = hub.store.close();
+        let _ = std::fs::remove_dir_all(&hub.opts.data_dir);
+    }
+
     #[tokio::test]
     async fn attach_and_undo_succeed_with_corrupt_history_row() {
         let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
