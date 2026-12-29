@@ -57,6 +57,9 @@ let lastEmittedDoc: JsonObject | undefined
 
 // Only the Visual host accepts replacements synchronously, ahead of prop feedback.
 const pendingDoc = shallowRef<JsonObject>()
+// Event-time arbitration only, not a persistent draft or disabled state.
+type CommandSource = 'direct' | 'paste'
+const commandSources = new Map<string, CommandSource>()
 
 function currentDoc(): JsonObject {
   return pendingDoc.value ?? props.doc
@@ -109,6 +112,11 @@ const renames = useInlineRenameDrafts({
       commandDrafts.set(target, commandDraft)
       commandDrafts.delete(oldName)
     }
+    const source = commandSources.get(oldName)
+    if (source) {
+      commandSources.set(target, source)
+      commandSources.delete(oldName)
+    }
     emitDoc(setAt(currentDoc(), ['mcp'], renamed))
   },
 })
@@ -117,15 +125,21 @@ function hasPaste(name: string): boolean {
   return !!pasteLines[name]
 }
 
+function canEditCommand(name: string): boolean {
+  return hasServer(name, 'local') && !hasPaste(name) && commandSources.get(name) !== 'paste'
+}
+
 function canStartPaste(name: string, canRename: () => boolean): boolean {
   if (!hasServer(name, 'local')) return false
-  return hasPaste(name) || (canRename() && !commandDrafts.has(name) && !executableError(name))
+  if (hasPaste(name)) return true
+  if (commandSources.get(name) === 'direct') return false
+  return canRename() && !commandDrafts.has(name) && !executableError(name)
 }
 
 function updatePaste(name: string, canRename: () => boolean, event: Event): void {
   const input = event.target as HTMLInputElement
   if (canStartPaste(name, canRename)) pasteLines[name] = input.value
-  else input.value = ''
+  else input.value = pasteLines[name] ?? ''
 }
 
 const hasPendingPaste = computed(() =>
@@ -171,6 +185,7 @@ watch(
     const echo = nextDoc === lastEmittedDoc
     pendingDoc.value = undefined
     lastEmittedDoc = undefined
+    commandSources.clear()
     if (echo) return
     renames.reconcileKeys(serverNames.value, !subEditorScope.hasHost)
     if (!subEditorScope.hasHost) {
@@ -193,6 +208,7 @@ if (subEditorScope.resetVersion) {
   watch(subEditorScope.resetVersion, () => {
     pendingDoc.value = undefined
     lastEmittedDoc = undefined
+    commandSources.clear()
     renames.clearAll()
     clearPasteLines()
     commandDrafts.clear()
@@ -263,6 +279,7 @@ function removeServer(name: string): void {
   openServers.delete(name)
   delete pasteLines[name]
   commandDrafts.delete(name)
+  commandSources.delete(name)
   renames.remove(name)
   emitDoc(setAt(currentDoc(), ['mcp', name], undefined))
 }
@@ -334,8 +351,14 @@ function readCommandParts(name: string): { executable: string; args: string[] } 
   }
 }
 
-function writeCommandList(name: string, items: readonly string[]): void {
+function writeCommandList(name: string, items: readonly string[], source: CommandSource): void {
   if (!hasServer(name, 'local')) return
+  const { executable, args } = readCommandParts(name)
+  const changed =
+    executable !== (items[0] ?? '') ||
+    args.length !== Math.max(0, items.length - 1) ||
+    args.some((arg, index) => arg !== items[index + 1])
+  if (changed && subEditorScope.hasHost) commandSources.set(name, source)
   commandDrafts.delete(name)
   let next = setAt(currentDoc(), ['mcp', name, 'args'], undefined)
   next = setAt(next, ['mcp', name, 'command'], [...items])
@@ -343,21 +366,20 @@ function writeCommandList(name: string, items: readonly string[]): void {
 }
 
 function writeCommandParts(name: string, executable: string, args: readonly string[]): void {
-  if (!hasServer(name, 'local') || hasPaste(name)) return
+  if (!canEditCommand(name)) return
   const cleanArgs = [...args]
   if (executable.trim() === '' && cleanArgs.length > 0) {
     commandDrafts.set(name, { executable, args: cleanArgs })
     return
   }
-  commandDrafts.delete(name)
   const nextCommand = executable === '' && cleanArgs.length === 0 ? [] : [executable, ...cleanArgs]
-  writeCommandList(name, nextCommand)
+  writeCommandList(name, nextCommand, 'direct')
 }
 
 function updateExecutable(name: string, event: Event): void {
   const input = event.target as HTMLInputElement
   const { executable, args } = readCommandParts(name)
-  if (!hasServer(name, 'local') || hasPaste(name)) {
+  if (!canEditCommand(name)) {
     input.value = executable
     return
   }
@@ -367,7 +389,7 @@ function updateExecutable(name: string, event: Event): void {
 function commitExecutable(name: string, event: Event): void {
   const input = event.target as HTMLInputElement
   const { executable, args } = readCommandParts(name)
-  if (!hasServer(name, 'local') || hasPaste(name)) {
+  if (!canEditCommand(name)) {
     input.value = executable
     return
   }
@@ -379,7 +401,7 @@ function executableHasSpaces(name: string): boolean {
 }
 
 function splitExecutableIntoArgs(name: string): void {
-  if (!hasServer(name, 'local') || hasPaste(name)) return
+  if (!canEditCommand(name)) return
   const { executable, args } = readCommandParts(name)
   const trimmed = executable.trim()
   if (trimmed === '') return
@@ -395,12 +417,12 @@ function invalidPaste(name: string): boolean {
 }
 
 function applyPastedCommand(name: string): void {
-  if (!hasServer(name, 'local')) return
+  if (!hasServer(name, 'local') || commandSources.get(name) === 'direct') return
   if (!hasPaste(name) || commandDrafts.has(name) || executableError(name)) return
   const argv = splitShellWords(pasteLines[name]!.trim())
   if (!argv[0]?.trim()) return
   pasteLines[name] = ''
-  writeCommandList(name, argv)
+  writeCommandList(name, argv, 'paste')
 }
 
 function readEnvironment(name: string): Record<string, string> {
@@ -616,7 +638,7 @@ function writeHeaders(name: string, map: Record<string, string>): void {
             <StringListEditor
               class="mcp-args-editor"
               :disabled="hasPaste(name)"
-              :can-edit-now="() => hasServer(name, 'local') && !hasPaste(name)"
+              :can-edit-now="() => canEditCommand(name)"
               monospace
               :model-value="readCommandParts(name).args"
               :placeholder="t('config.editor.mcp.argsPlaceholder')"
