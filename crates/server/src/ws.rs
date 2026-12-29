@@ -703,6 +703,8 @@ mod tests {
     use crate::hub::tests::load_refs;
     use crate::ops::tests::{barrier_fixture, check_cancelled, edits_free, history, load_state};
     use crate::api::attach_socket;
+    use crate::session::{self, same_handoff_message};
+    use rusqlite::{Connection, types::Value as SqlValue};
     use futures_util::{FutureExt, poll};
     use std::panic::AssertUnwindSafe;
     use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
@@ -1370,9 +1372,131 @@ mod tests {
         errors
     }
 
+    type CloseImage = (Vec<SqlValue>, Vec<Vec<SqlValue>>);
+
+    // One fresh read transaction per sample; never keep a read snapshot across Close.
+    fn close_image(db: &Connection, sid: &str) -> CloseImage {
+        fn values(row: &rusqlite::Row<'_>) -> rusqlite::Result<Vec<SqlValue>> {
+            (0..row.as_ref().column_count()).map(|i| row.get(i)).collect()
+        }
+        let tx = db.unchecked_transaction().ok().expect("close image start");
+        let parent = tx.query_row(
+            "SELECT id,info,cwd,title,name,created_at,updated_at,extra,parent,pinned_at,closed_at,stashed_resume
+             FROM sessions WHERE id=?1", [sid], values,
+        ).ok().expect("close image parent");
+        let messages = {
+            let mut stmt = tx.prepare(
+                "SELECT seq,id,time,data,layout_meta FROM messages WHERE session_id=?1 ORDER BY seq",
+            ).ok().expect("close image prepare");
+            let rows = stmt.query_map([sid], values).ok().expect("close image query");
+            rows.collect::<rusqlite::Result<Vec<_>>>().ok().expect("close image rows")
+        };
+        assert!(tx.commit().is_ok(), "close image end");
+        (parent, messages)
+    }
+
+    fn refuse_tail(db: &Connection) {
+        assert!(db.execute_batch(
+            "CREATE TRIGGER refuse BEFORE INSERT ON messages
+             WHEN NEW.seq=2 AND EXISTS(SELECT 1 FROM sessions WHERE id=NEW.session_id AND closed_at IS NOT NULL)
+             BEGIN SELECT RAISE(ABORT,'w3_close_insert_refused'); END;",
+        ).is_ok(), "close refusal setup");
+    }
+
+    fn refuse_other_tail(db: &Connection) {
+        assert!(db.execute_batch(
+            "CREATE TRIGGER refuse BEFORE INSERT ON messages
+             WHEN NEW.seq=2 AND EXISTS(SELECT 1 FROM sessions WHERE id=NEW.session_id AND closed_at IS NOT NULL)
+             BEGIN SELECT RAISE(ABORT,'w3_other_refusal'); END;",
+        ).is_ok(), "other refusal setup");
+    }
+
+    struct CloseCase {
+        before: CloseImage,
+        base: Arc<crate::store::TextBase>,
+        draft: ref_proto::Message,
+    }
+
+    impl CloseCase {
+        fn prepare(db: &Connection, s: &session::Session, text_only: bool, setup: fn(&Connection)) -> Self {
+            assert!(matches!(db.query_row("SELECT count(*) FROM sessions", [], |r| r.get::<_, i64>(0)), Ok(1)),
+                "close fixture scope");
+            let before = close_image(db, &s.id);
+            assert!(before.0[10] == SqlValue::Null && before.1.len() == 2
+                && before.1[0][0] == SqlValue::Integer(0) && before.1[1][0] == SqlValue::Integer(1),
+                "close preimage");
+            setup(db);
+            let draft = session::user_message(ref_proto::MessageSource::Human, "copy this".into(), vec![]);
+            let mut st = s.lock();
+            let base = st.text_base.clone();
+            assert!(!base.conflicted() && !st.closed && st.info.closed_at.is_none());
+            assert!(st.history_barrier && st.window_start_seq == 1 && st.messages.len() == 1
+                && st.messages[0].raw_text() == "suffix" && before.1[1][1] == SqlValue::Text(st.messages[0].id.clone()),
+                "close suffix");
+            assert!(before.1.iter().all(|row| matches!(&row[1], SqlValue::Text(id) if id != &draft.id)),
+                "new draft id");
+            assert!(base.arm_w3_close(&s.id, text_only, &draft.id));
+            st.messages.push(draft.clone());
+            assert!(st.persisted_locked().is_some_and(|p| p.messages.len() == 2
+                && same_handoff_message(&p.messages[1], &draft)));
+            assert_eq!(base.w3_close_counts(), [0; 4]);
+            Self { before, base, draft }
+        }
+
+        fn check_restored(&self, hub: &Hub, s: &session::Session, db: &Connection, hits: usize) {
+            assert_eq!(self.base.w3_close_counts(), [1, 1, hits, 1]);
+            assert!(crate::ops::registered(hub, s));
+            {
+                let st = s.lock();
+                assert!(Arc::ptr_eq(&self.base, &st.text_base) && self.base.conflicted());
+                assert!(!st.closed && st.info.closed_at.is_none());
+                assert!(st.messages.len() == 2 && same_handoff_message(&st.messages[1], &self.draft));
+            }
+            assert!(close_image(db, &s.id) == self.before, "close rollback");
+        }
+    }
+
+    async fn close_control(text_only: bool, reject: bool) {
+        let (hub, s, connection) = barrier_fixture(false, text_only).await;
+        let db = connection;
+        let stage = AssertUnwindSafe(async {
+            let full = hub.add_conn();
+            full.lock().hello = true;
+            full.lock().watch.insert(s.id.clone());
+            let setup: fn(&Connection) = if reject { refuse_other_tail } else { |_| {} };
+            let case = CloseCase::prepare(&db, &s, text_only, setup);
+            let req = Request::Close { session_id: s.id.clone() };
+            let result = timeout(SESSION_STOP_WAIT, crate::api::handle(&hub, &full, req)).await;
+            if reject {
+                assert!(matches!(result, Ok(Err(e)) if e.message == SAVE_CONFLICT));
+                case.check_restored(&hub, &s, &db, 0);
+            } else {
+                assert!(matches!(result, Ok(Ok(_))));
+                assert_eq!(case.base.w3_close_counts(), [1, 1, 0, 0]);
+                assert!(hub.session(&s.id).is_none() && !case.base.conflicted());
+                let (parent, rows) = close_image(&db, &s.id);
+                assert!(matches!(parent[10], SqlValue::Integer(_)) && rows.len() == 3
+                    && rows[2][0] == SqlValue::Integer(2) && rows[2][1] == SqlValue::Text(case.draft.id.clone()),
+                    "close committed tail");
+                assert!(matches!(&rows[2][3], SqlValue::Text(data) if serde_json::from_str::<ref_proto::Message>(data)
+                    .is_ok_and(|m| same_handoff_message(&m, &case.draft))), "close committed draft");
+            }
+        }).catch_unwind().await;
+        hub.close_db(db);
+        if let Err(failure) = stage { std::panic::resume_unwind(failure); }
+    }
+
+    #[tokio::test]
+    async fn other_close_error_is_not_trigger_hit() {
+        for text_only in [false, true] { close_control(text_only, true).await; }
+    }
+
+    #[tokio::test]
+    async fn close_without_refusal_commits_tail() {
+        for text_only in [false, true] { close_control(text_only, false).await; }
+    }
+
     async fn warning_order(order: Order, empty: bool, text_only: bool) {
-        use crate::session::user_message;
-        use ref_proto::MessageSource::Human;
         let (hub, s, connection) = barrier_fixture(empty, text_only).await;
         let db = connection; // close the trigger connection before fixture cleanup
         let base = s.lock().text_base.clone();
@@ -1420,16 +1544,17 @@ mod tests {
             let mut explicit = false;
             let mut watch_all = false;
             let mut batches = vec![];
+            let mut failed = None;
             for (step, (reply, expected)) in schedule.into_iter().enumerate() {
                 if step == 1 {
                     if order == Order::FailedClose {
-                        assert!(db.execute_batch("CREATE TRIGGER refuse BEFORE INSERT ON messages BEGIN SELECT RAISE(ABORT,'stop'); END").is_ok());
-                        s.lock().messages.push(user_message(Human, "copy this".into(), vec![]));
+                        let case = CloseCase::prepare(&db, &s, text_only, refuse_tail);
+                        assert!(Arc::ptr_eq(&base, &case.base));
                         let req = Request::Close { session_id: s.id.clone() };
                         let result = timeout(SESSION_STOP_WAIT, crate::api::handle(&hub, full, req)).await;
                         assert!(matches!(result, Ok(Err(e)) if e.message == SAVE_CONFLICT));
-                        let st = s.lock();
-                        assert!(base.conflicted() && !st.closed && st.info.closed_at.is_none());
+                        case.check_restored(&hub, &s, &db, 1);
+                        failed = Some(case);
                     } else {
                         base.mark_conflict();
                     }
@@ -1475,8 +1600,14 @@ mod tests {
                 assert!(errors.iter().map(String::as_str).eq(expected), "observer phase {step}");
                 if let Some(text) = errors.into_iter().last() { last = Some(text); }
                 if order == Order::FailedClose && reply == Some(2) {
-                    assert!(frames.iter().any(|f| matches!(f, ServerFrame::Response { result, .. }
-                        if result["snapshot"]["messages"].to_string().contains("copy this"))));
+                    let draft = &failed.as_ref().expect("failed close").draft;
+                    let expected = serde_json::to_value(draft).ok().expect("draft encode");
+                    assert!(draft.raw_text() == "copy this", "copyable draft");
+                    assert!(frames.iter().any(|f| matches!(f, ServerFrame::Response { id: 2, ok: true, result, .. }
+                        if result["snapshot"]["info"]["id"] == s.id
+                            && result["snapshot"]["messages"].as_array().is_some_and(|rows|
+                                rows.len() == 2 && rows[1]["id"] == draft.id && rows[1] == expected))),
+                        "observer draft");
                 }
                 for (i, frames) in side.iter().enumerate() {
                     let expected = match (step, i) {
@@ -1492,6 +1623,9 @@ mod tests {
             assert_eq!(p.count(Point::WatchReady), 1);
             assert_eq!(p.count(Point::WatchDone), 1);
             assert!(Arc::ptr_eq(&base, &s.lock().text_base));
+            if order == Order::FailedClose {
+                failed.as_ref().expect("failed close").check_restored(&hub, &s, &db, 1);
+            }
         }).catch_unwind().await;
         drop(release);
         if stage.is_err() { for peer in &peers { peer.kill.cancel(); } }

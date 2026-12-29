@@ -593,6 +593,8 @@ impl Drop for CloseDraft {
             st.closed = false;
             st.invalidate_route();
             st.info.closed_at = self.previous;
+            #[cfg(test)]
+            self.base.w3_restored();
             self.base.mark_conflict();
             if st.info.attached != self.attached
                 && let Some(hub) = self.hub.upgrade()

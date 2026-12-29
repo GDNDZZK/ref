@@ -918,6 +918,14 @@ struct FrozenIds {
     repeated: HashSet<String>,
 }
 
+#[cfg(test)]
+struct CloseProof {
+    sid: String,
+    text_only: bool,
+    mid: String,
+    counts: [std::sync::atomic::AtomicUsize; 4],
+}
+
 pub(crate) struct TextBase {
     floor: u64,
     frozen_ids: FrozenIds,
@@ -926,6 +934,8 @@ pub(crate) struct TextBase {
     last: Mutex<Option<LastSave>>,
     failed: AtomicBool,
     notice: tokio::sync::watch::Sender<bool>,
+    #[cfg(test)]
+    w3_close: std::sync::OnceLock<CloseProof>,
 }
 
 enum TextState {
@@ -956,6 +966,8 @@ impl TextBase {
             floor, frozen_ids, state: Mutex::new(state), failed: AtomicBool::new(false),
             sid, last: Mutex::new(None),
             notice: tokio::sync::watch::channel(false).0,
+            #[cfg(test)]
+            w3_close: std::sync::OnceLock::new(),
         })
     }
 
@@ -993,6 +1005,42 @@ impl TextBase {
     pub(crate) fn wait_conflict(&self) -> std::pin::Pin<Box<dyn Future<Output = bool> + Send + 'static>> {
         let mut notice = self.notice.subscribe();
         Box::pin(async move { notice.wait_for(|failed| *failed).await.is_ok() })
+    }
+}
+
+#[cfg(test)]
+impl TextBase {
+    pub(crate) fn arm_w3_close(&self, sid: &str, text_only: bool, mid: &str) -> bool {
+        self.sid.get().is_some_and(|bound| bound == sid) && self.w3_close.set(CloseProof {
+            sid: sid.into(), text_only, mid: mid.into(), counts: Default::default(),
+        }).is_ok()
+    }
+
+    // Checked saves, target snapshots, exact refusal after transaction exit, draft restores.
+    pub(crate) fn w3_close_counts(&self) -> [usize; 4] {
+        let proof = self.w3_close.get().expect("close proof not armed");
+        proof.counts.each_ref().map(|n| n.load(Ordering::SeqCst))
+    }
+
+    fn observe_w3_checked(
+        &self, p: &Persisted, text_only: bool, result: &DbResult<SaveResult>, autocommit: bool,
+    ) {
+        let Some(proof) = self.w3_close.get() else { return; };
+        proof.counts[0].fetch_add(1, Ordering::SeqCst);
+        if p.info.id == proof.sid && text_only == proof.text_only && p.info.closed_at.is_some()
+            && p.window_start_seq == 1 && p.messages.len() == 2 && p.messages[1].id == proof.mid
+        {
+            proof.counts[1].fetch_add(1, Ordering::SeqCst);
+            if autocommit && matches!(result, Err(StoreError(s)) if s == "w3_close_insert_refused") {
+                proof.counts[2].fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    }
+
+    pub(crate) fn w3_restored(&self) {
+        if let Some(proof) = self.w3_close.get() {
+            proof.counts[3].fetch_add(1, Ordering::SeqCst);
+        }
     }
 }
 
@@ -1350,6 +1398,10 @@ fn db_thread(data_dir: &Path, path: &Path, rx: mpsc::Receiver<Cmd>, needs_check:
                         }
                         Ok(done)
                     });
+                    #[cfg(test)]
+                    if reply.is_some() && let Some(b) = &base && b.w3_close.get().is_some() {
+                        b.observe_w3_checked(&p, text_only, &result, db.is_autocommit());
+                    }
                     #[cfg(test)]
                     {
                         if result.as_ref().is_err_and(|e| e.0 == "probe-abort") {
