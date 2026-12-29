@@ -1726,10 +1726,46 @@ async fn load_from_history_marks_unfinished_tools_cancelled() {
     let (_m, hub, _, s) = run_turn(Arc::new(|_, _| Reply::Text("x".into())), "history").await;
     prompt(&hub, &s, "hi");
     wait_idle(&s).await;
-    {
-        let mut st = s.lock();
-        let last = st.messages.last_mut().unwrap();
-        last.parts.push(Part::Tool {
+    // Idle is not a write receipt. Cross the FIFO and verify the complete
+    // physical tail without using the tolerant history loader.
+    async fn saved(hub: &Arc<Hub>, s: &Session, expected: &[ref_proto::Message]) -> Vec<HistoryRow> {
+        let path = hub.opts.data_dir.join("ref.db");
+        let store = hub.store.clone();
+        let sid = s.id.clone();
+        let rows = tokio::task::spawn_blocking(move || {
+            assert!(store.flush().is_ok());
+            let db = rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .ok().expect("history reader");
+            let result = db.prepare(
+                "SELECT seq,id,time,data,layout_meta FROM messages WHERE session_id=?1 ORDER BY seq",
+            ).and_then(|mut query| {
+                query.query_map([sid], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                })?.collect::<rusqlite::Result<Vec<HistoryRow>>>()
+            });
+            assert!(db.close().is_ok());
+            result.ok().expect("history rows")
+        }).await.ok().expect("history worker");
+        assert!(rows.len() == expected.len());
+        for (i, (seq, id, time, data, layout)) in rows.iter().enumerate() {
+            let m = &expected[i];
+            assert!(*seq == i as i64 && id == &m.id && *time == m.time);
+            assert!(serde_json::from_str::<Value>(data).ok() == Some(json!(m)));
+            let layout = layout.as_deref().expect("history layout");
+            assert!(serde_json::from_str::<ref_proto::MessageLayoutMeta>(layout).ok()
+                == Some(ref_proto::compute_layout_meta(i as u64, m)));
+        }
+        rows
+    }
+
+    let mut expected = messages(&s);
+    assert!(expected.last().is_some_and(|m| m.role == Role::Assistant && m.time_end.is_some()
+        && m.error.is_none() && m.raw_text() == "x"));
+    let before = saved(&hub, &s, &expected).await;
+    let mut next = ref_server::session::new_message(
+        Role::Assistant,
+        MessageSource::Human,
+        vec![Part::Tool {
             call_id: "c9".into(),
             name: "bash".into(),
             purpose: String::new(),
@@ -1743,11 +1779,25 @@ async fn load_from_history_marks_unfinished_tools_cancelled() {
             time_end: None,
             run_at: None,
             provider_data: None,
-        });
+        }],
+    );
+    next.time_end = Some(next.time);
+    assert!(!next.id.is_empty() && expected.iter().all(|m| m.id != next.id));
+    {
+        let mut st = s.lock();
+        assert!(st.run.is_none() && st.queue.is_empty() && st.window_start_seq == 0);
+        assert!(json!(st.messages) == json!(expected));
+        st.messages.push(next.clone());
     }
     ref_server::ops::persist(&hub, &s);
-    hub.remove_session(&s.id);
-    let loaded = ref_server::ops::get_or_load(&hub, &s.id).await.unwrap();
+    expected.push(next.clone());
+    let after = saved(&hub, &s, &expected).await;
+    assert!(after.starts_with(&before) && after.iter().filter(|row| row.1 == next.id).count() == 1);
+    assert!(matches!(&next.parts[..], [Part::Tool { call_id, name, state: ToolState::Running,
+        output: None, time_end: None, .. }] if call_id == "c9" && name == "bash"));
+    assert!(hub.remove_session(&s.id).is_some_and(|old| Arc::ptr_eq(&old, &s)));
+    let loaded = ref_server::ops::get_or_load(&hub, &s.id).await.ok().expect("reopen");
+    assert!(!Arc::ptr_eq(&s, &loaded) && hub.session(&s.id).is_some_and(|live| Arc::ptr_eq(&live, &loaded)));
     assert!(loaded.info().live);
     assert!(matches!(
         tool_parts(&loaded).last().unwrap(),
@@ -1756,6 +1806,14 @@ async fn load_from_history_marks_unfinished_tools_cancelled() {
             ..
         }
     ));
+    let restored = messages(&loaded);
+    assert!(restored.len() == expected.len());
+    assert!(json!(&restored[..before.len()]) == json!(&expected[..before.len()]));
+    let last = &restored[before.len()];
+    assert!(last.id == next.id && last.time_end == next.time_end);
+    assert!(matches!(&last.parts[..], [Part::Tool { call_id, name, state: ToolState::Cancelled,
+        output: Some(output), time_end: Some(_), run_at: None, .. }]
+        if call_id == "c9" && name == "bash" && output == "Cancelled by user."));
 }
 
 #[tokio::test]
