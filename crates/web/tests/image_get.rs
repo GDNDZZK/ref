@@ -266,6 +266,14 @@ async fn revalidate(req: RequestBuilder, tag: &str) {
 const MAX_MESSAGE: usize = 128 << 20;
 static LARGE_CASE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+// A ready future can win timeout_at even when a synchronous step ran late.
+async fn before<T>(end: Instant, work: impl std::future::Future<Output = T>) -> T {
+    assert!(Instant::now() < end, "step started late");
+    let value = tokio::time::timeout_at(end.into(), work).await.unwrap();
+    assert!(Instant::now() < end, "step finished late");
+    value
+}
+
 fn wide_window() -> WebSocketConfig {
     WebSocketConfig::default()
         .max_frame_size(Some(MAX_MESSAGE + channel::TAG_LEN))
@@ -1520,11 +1528,11 @@ async fn relay_history(
     held: tokio::sync::oneshot::Sender<()>,
     mut release: tokio::sync::oneshot::Receiver<()>,
 ) {
-    use tokio::time::{Instant, timeout, timeout_at};
     use tokio_tungstenite::tungstenite::handshake::server::Request;
 
     assert_eq!(rpc_id, 8);
     assert!(target.ip().is_loopback());
+    let end = Instant::now() + STEP_TIMEOUT;
     let connect = async {
         let (socket, peer) = listener.accept().await.unwrap();
         assert!(peer.ip().is_loopback());
@@ -1551,7 +1559,7 @@ async fn relay_history(
         .unwrap();
         (web, hub)
     };
-    let (mut web, mut hub) = timeout(STEP_TIMEOUT, connect).await.unwrap();
+    let (mut web, mut hub) = before(end, connect).await;
     let forward = async {
         let mut held = Some(held);
         let mut saved = None;
@@ -1583,10 +1591,12 @@ async fn relay_history(
         .into_iter();
         let mut pending = std::collections::VecDeque::new();
         let mut finished = false;
+        let mut undo_info = None;
+        let mut tail_seen = false;
         loop {
             let step = Instant::now() + STEP_TIMEOUT;
             let until = step.min(hold_until.unwrap_or(step));
-            let closed = timeout_at(until, async {
+            let closed = before(until, async {
                 tokio::select! {
                     result = &mut release, if !released => {
                         result.unwrap();
@@ -1596,7 +1606,7 @@ async fn relay_history(
                     }
                     msg = web.next() => match msg.unwrap().unwrap() {
                         Message::Text(text) => {
-                            let req: Value = serde_json::from_str(&text).unwrap();
+                            let req = history_json(&text).expect("invalid history request");
                             let (id, op) = expected.next().unwrap();
                             assert!(req["id"].as_u64() == Some(id) && req["op"] == op);
                             if id == 1 {
@@ -1628,15 +1638,25 @@ async fn relay_history(
                     },
                     msg = hub.next() => match msg.unwrap().unwrap() {
                         Message::Text(text) => {
-                            let frame: Value = serde_json::from_str(&text).unwrap();
+                            let frame = history_json(&text).expect("invalid Hub frame");
+                            if finished {
+                                // The page may already be stopping. Check the last broadcast
+                                // here too, against the Info queued synchronously by Undo.
+                                assert!(!tail_seen);
+                                let last = undo_info.as_ref().unwrap();
+                                assert!(valid_sessions(&frame, sid.as_deref(), Some(last)));
+                                tail_seen = true;
+                            } else if pending.front() == Some(&11) && frame["event"]["type"] == "info" {
+                                assert!(undo_info.replace(frame["event"]["info"].clone()).is_none());
+                            }
                             let response = frame["kind"] == "response";
                             if response {
                                 let id = frame["id"].as_u64().unwrap();
                                 assert_eq!(pending.pop_front(), Some(id));
-                                assert_eq!(frame["ok"], true);
+                                assert!(frame["ok"] == true);
                                 let result = &frame["result"];
                                 match id {
-                                    1 => assert_eq!(result["protocol"], 8),
+                                    1 => assert!(result["protocol"] == 8),
                                     2 => {
                                         let id = result["session"]["id"].as_str().unwrap();
                                         sid = Some(id.to_owned());
@@ -1672,9 +1692,7 @@ async fn relay_history(
                 }
                 false
             })
-            .await
-            .unwrap();
-            assert!(Instant::now() < until);
+            .await;
             if closed {
                 return;
             }
@@ -1692,12 +1710,274 @@ enum HistorySocket {
     Bridge(Box<Channel>),
 }
 
+fn queued_gif() -> Vec<u8> {
+    let mut bytes = GIF.to_vec();
+    bytes[13] = 127; // Only change the first global colour table entry.
+    bytes
+}
+
+// Don't let a later key erase evidence of a leak (even inside an array).
+// The fixture has no floating-point fields. Build just one tree per frame.
+fn history_json(text: &str) -> Option<Value> {
+    use serde::de::{self, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
+
+    #[derive(Clone, Copy)]
+    struct Wire;
+
+    impl<'de> DeserializeSeed<'de> for Wire {
+        type Value = Value;
+
+        fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Value, D::Error> {
+            d.deserialize_any(self)
+        }
+    }
+
+    impl<'de> Visitor<'de> for Wire {
+        type Value = Value;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("history JSON")
+        }
+
+        fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Value, M::Error> {
+            let mut fields = serde_json::Map::new();
+            while let Some(key) = map.next_key::<String>()? {
+                if fields.contains_key(&key) {
+                    return Err(de::Error::custom("duplicate key"));
+                }
+                fields.insert(key, map.next_value_seed(Wire)?);
+            }
+            Ok(Value::Object(fields))
+        }
+
+        fn visit_seq<S: SeqAccess<'de>>(self, mut seq: S) -> Result<Value, S::Error> {
+            let mut items = Vec::new();
+            while let Some(item) = seq.next_element_seed(Wire)? {
+                items.push(item);
+            }
+            Ok(Value::Array(items))
+        }
+
+        fn visit_str<E: de::Error>(self, v: &str) -> Result<Value, E> {
+            Ok(v.into())
+        }
+
+        fn visit_bool<E: de::Error>(self, v: bool) -> Result<Value, E> {
+            Ok(v.into())
+        }
+
+        fn visit_i64<E: de::Error>(self, v: i64) -> Result<Value, E> {
+            Ok(v.into())
+        }
+
+        fn visit_u64<E: de::Error>(self, v: u64) -> Result<Value, E> {
+            Ok(v.into())
+        }
+
+        fn visit_unit<E: de::Error>(self) -> Result<Value, E> {
+            Ok(Value::Null)
+        }
+    }
+
+    let mut parser = serde_json::Deserializer::from_str(text);
+    let root = Wire.deserialize(&mut parser).ok()?;
+    parser.end().ok()?;
+    root.is_object().then_some(root)
+}
+
+fn clean_meta(v: &Value) -> bool {
+    fn clean(v: &Value, images: &[String; 2]) -> bool {
+        let clear = |s: &str| images.iter().all(|data| !s.contains(data.as_str()));
+        match v {
+            Value::Object(fields) => fields.iter().all(|(key, value)| {
+                !matches!(key.as_str(), "data" | "image" | "images")
+                    && clear(key)
+                    && clean(value, images)
+            }),
+            Value::Array(items) => items.iter().all(|item| clean(item, images)),
+            Value::String(s) => clear(s),
+            _ => true,
+        }
+    }
+    clean(v, &[STANDARD.encode(GIF), STANDARD.encode(queued_gif())])
+}
+
+fn valid_info(info: &Value, sid: &str) -> bool {
+    let Ok(parsed) = ref_proto::SessionInfo::deserialize(info) else {
+        return false;
+    };
+    !sid.is_empty()
+        && parsed.id == sid
+        && parsed.status == ref_proto::SessionStatus::Idle
+        && parsed.attached <= 1
+        && (parsed.live || parsed.attached == 0)
+        && parsed.goal.is_none()
+        && parsed.todos.is_empty()
+        && parsed.last_error.is_none()
+        && parsed.busy_since.is_none()
+        && parsed.pinned_at.is_none()
+        && clean_meta(info)
+        && json!(parsed) == *info
+}
+
+fn valid_sessions(frame: &Value, sid: Option<&str>, final_info: Option<&Value>) -> bool {
+    if frame["kind"] != "sessions" || frame.as_object().map(|o| o.len()) != Some(2) {
+        return false;
+    }
+    let Some(list) = frame["sessions"].as_array() else {
+        return false;
+    };
+    match list.as_slice() {
+        [] => final_info.is_none(),
+        [info] => {
+            let id = info["id"].as_str().unwrap_or_default();
+            valid_info(info, id)
+                && info["live"] == true
+                && sid.is_none_or(|known| known == id)
+                && final_info.is_none_or(|last| sid.is_some() && info == last)
+        }
+        _ => false,
+    }
+}
+
+fn valid_notice(frame: &Value, sid: &str, ids: &[u64]) -> bool {
+    let fields = frame.as_object().map(|o| o.len());
+    if frame["kind"] == "history_changed" {
+        let change = &frame["change"];
+        let info = &change["session"];
+        return ids == [6]
+            && fields == Some(2 + usize::from(frame.get("total").is_some()))
+            && frame.get("total").is_none_or(|n| n.as_u64() == Some(1))
+            && change.as_object().map(|o| o.len()) == Some(2)
+            && change["kind"] == "upserted"
+            && valid_info(info, sid)
+            && info["live"] == false;
+    }
+    if frame["kind"] != "event" || fields != Some(3) || frame["session_id"] != sid {
+        return false;
+    }
+    let event = &frame["event"];
+    let len = event.as_object().map(|o| o.len());
+    match event["type"].as_str() {
+        Some("queue") => {
+            len == Some(2)
+                && event["messages"].is_array()
+                && ids.iter().any(|id| matches!(*id, 9 | 10 | 12 | 13))
+        }
+        Some("info") => {
+            len == Some(2) && valid_info(&event["info"], sid) && event["info"]["live"] == true
+        }
+        Some("closed") => ids == [6] && len == Some(1),
+        Some("reset") => {
+            ids == [11]
+                && *event == json!({
+                    "type":"reset", "messages":[], "more_before":false,
+                    "total_messages":0, "start_seq":0
+                })
+        }
+        _ => false,
+    }
+}
+
+fn valid_snapshot(s: &Value, sid: &str, past: &Value, queued: &Value) -> bool {
+    s.as_object().map(|o| o.len()) == Some(8)
+        && valid_info(&s["info"], sid)
+        && s["info"]["live"] == true
+        && s["info"]["attached"] == 1
+        && s["messages"] == *past
+        && s["queued"] == *queued
+        && s["more_before"] == false
+        && s["total_messages"] == 1
+        && s["start_seq"] == 0
+        && s["pending_permissions"] == json!([])
+        && s["pending_questions"] == json!([])
+}
+
+fn prompt_matches(
+    m: &ref_proto::Message,
+    mid: &str,
+    text: &str,
+    image: Option<&ref_proto::ImageData>,
+) -> bool {
+    use ref_proto::Part;
+
+    let [Part::Text { text: body, time }, rest @ ..] = m.parts.as_slice() else {
+        return false;
+    };
+    !mid.is_empty()
+        && m.id == mid
+        && m.role == ref_proto::Role::User
+        && m.source == ref_proto::MessageSource::Human
+        && m.time_end.is_none()
+        && m.model.is_none()
+        && m.agent.is_none()
+        && m.usage.is_none()
+        && m.error.is_none()
+        && m.goal_context.is_none()
+        && body == text
+        && *time == m.time
+        && match (rest, image) {
+            ([], None) => true,
+            ([Part::Image { image, name: None }], Some(sent)) => {
+                image == sent
+                    && image.mime == "image/gif"
+                    && !image.data.is_empty()
+                    && image.id.is_none()
+                    && image.size.is_none()
+            }
+            _ => false,
+        }
+}
+
+fn valid_stub(part: &Value, mid: &str, bytes: &[u8]) -> bool {
+    *part == json!({
+        "type":"image", "mime":"image/gif", "data":"", "name":null,
+        "id":ref_proto::image_id(mid, 1, 0), "size":bytes.len()
+    })
+}
+
+fn restored(result: &Value, text: &str, sent: Option<&ref_proto::ImageData>) -> bool {
+    // NamedImage flattens the original image and omits an absent name.
+    let images = match sent {
+        Some(image) => json!([{"mime":image.mime, "data":image.data}]),
+        None => json!([]),
+    };
+    result["text"] == text && result["images"] == images
+}
+
+#[cfg(target_os = "linux")]
+fn history_tail(event: &Event, sid: &str, last: &Value, seen: bool) -> Option<bool> {
+    match event {
+        Event::Close(1001, reason) if reason == "ref-web is shutting down" => Some(true),
+        Event::Text(text) if !seen => {
+            valid_sessions(&history_json(text)?, Some(sid), Some(last)).then_some(false)
+        }
+        _ => None,
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn history_close(page: &mut Channel, sid: &str, final_info: &Value, end: Instant) {
+    // Ping 14 fences RPCs, not the debounced list broadcast. One writer,
+    // no further mutations and identical-list suppression bound the tail.
+    for seen in [false, true] {
+        let event = before(end, page.next_event()).await;
+        let done = history_tail(&event, sid, final_info, seen).expect("unexpected history tail");
+        assert!(Instant::now() < end);
+        if done {
+            return;
+        }
+    }
+    unreachable!()
+}
+
 struct V8<'a> {
     path: HistoryPath,
     socket: HistorySocket,
     hub: &'a ref_server::Hub,
     sid: Option<String>,
     received_image: Option<Instant>,
+    sent: Option<(&'a str, &'a ref_proto::ImageData)>,
 }
 
 impl V8<'_> {
@@ -1721,8 +2001,6 @@ impl V8<'_> {
             tokio::sync::oneshot::Sender<()>,
         )>,
     ) -> ([Value; N], Vec<Value>) {
-        use tokio::time::{timeout, timeout_at};
-
         let path = self.path;
         let ids = requests.each_ref().map(|r| r["id"].as_u64().unwrap());
         let ops = requests.each_ref().map(|r| r["op"].as_str().unwrap().to_owned());
@@ -1730,9 +2008,22 @@ impl V8<'_> {
         if gated {
             assert!(path == HistoryPath::HeldReply && ids.as_slice() == [8, 9, 5]);
         }
+        let past_id = if ids.as_slice() == [8, 9, 5] {
+            let [get, prompt, _] = requests.as_slice() else {
+                unreachable!()
+            };
+            let (text, image) = self.sent.unwrap();
+            assert!(prompt["text"] == text && prompt["images"] == json!([image]));
+            let key = get["image_id"].as_str().unwrap();
+            Some(ref_proto::image_message_id(key).unwrap().to_owned())
+        } else {
+            assert!(self.sent.is_none());
+            None
+        };
         let mut release = None;
         for request in requests {
             let id = request["id"].as_u64().unwrap();
+            let end = Instant::now() + STEP_TIMEOUT;
             let text = request.to_string();
             eprintln!("v8 {path:?} request id={id} bytes={}", text.len());
             let send = match &mut self.socket {
@@ -1742,10 +2033,10 @@ impl V8<'_> {
                     page.ws.send(Message::binary(wire))
                 }
             };
-            timeout(STEP_TIMEOUT, send).await.unwrap().unwrap();
+            before(end, send).await.unwrap();
             if let Some((held, resume)) = gate.take() {
                 assert_eq!(id, 8);
-                timeout(STEP_TIMEOUT, held).await.unwrap().unwrap();
+                before(Instant::now() + STEP_TIMEOUT, held).await.unwrap();
                 release = Some(resume);
             }
         }
@@ -1753,70 +2044,46 @@ impl V8<'_> {
         let mut events = Vec::new();
         let mut deadline = Instant::now() + STEP_TIMEOUT;
         while replies.iter().any(Option::is_none) {
-            let text = timeout_at(deadline.into(), async {
+            let text = before(deadline, async {
                 match &mut self.socket {
                     HistorySocket::Direct(ws) => next_text(ws).await,
                     HistorySocket::Bridge(page) => page.next_text().await,
                 }
             })
-            .await
-            .unwrap();
+            .await;
             let received = Instant::now();
             assert!(received < deadline);
-            let mut frame: Value = serde_json::from_str(&text).unwrap();
+            let mut frame = history_json(&text).expect("invalid history frame");
+            let bytes = text.len();
+            drop(text);
             let fields = frame.as_object().unwrap().len();
             if frame["kind"] != "response" {
-                assert!(frame.get("id").is_none() && frame.get("result").is_none());
-                match frame["kind"].as_str() {
-                    Some("event") => {
-                        assert_eq!(fields, 3);
-                        assert!(frame["session_id"] == self.sid.as_deref().unwrap());
-                        let event = &frame["event"];
-                        match event["type"].as_str() {
-                            Some("queue") => {
-                                assert_eq!(event.as_object().unwrap().len(), 2);
-                                assert!(events.is_empty());
-                                eprintln!("v8 {path:?} queue bytes={}", text.len());
-                                events.push(frame);
-                            }
-                            Some("info") => assert!(event["info"]["id"] == frame["session_id"]),
-                            Some("closed") => assert!(ids.contains(&6)),
-                            Some("reset") => {
-                                assert!(ids.contains(&11));
-                                assert!(event["messages"] == json!([]));
-                                assert_eq!(event["total_messages"], 0);
-                            }
-                            _ => panic!("unexpected session event"),
-                        }
+                if frame["kind"] == "sessions" {
+                    assert!(valid_sessions(&frame, self.sid.as_deref(), None));
+                    if let Some(id) = frame["sessions"][0]["id"].as_str() {
+                        self.sid.get_or_insert_with(|| id.to_owned());
                     }
-                    Some("sessions") => {
-                        assert_eq!(fields, 2);
-                        let list = frame["sessions"].as_array().unwrap();
-                        assert!(list.len() <= 1);
-                        if let Some(info) = list.first() {
-                            let id = info["id"].as_str().unwrap();
-                            let known = self.sid.get_or_insert_with(|| id.to_owned());
-                            assert!(known.as_str() == id);
-                        }
+                } else {
+                    assert!(valid_notice(&frame, self.sid.as_deref().unwrap(), &ids));
+                    if frame["event"]["type"] == "queue" {
+                        assert!(events.is_empty());
+                        eprintln!("v8 {path:?} queue bytes={bytes}");
+                        events.push(frame);
                     }
-                    Some("history_changed") => {
-                        let change = &frame["change"];
-                        assert_eq!(change["kind"], "upserted");
-                        assert!(change["session"]["id"] == self.sid.as_deref().unwrap());
-                    }
-                    _ => panic!("unexpected history notification"),
                 }
+                assert!(Instant::now() < deadline);
                 continue;
             }
             let id = frame["id"].as_u64().unwrap();
             let index = ids.iter().position(|&expected| expected == id).unwrap();
-            assert_eq!(frame["ok"], true);
+            assert!(frame["ok"] == true);
             if id == 8 && path != HistoryPath::Direct {
                 assert_eq!(fields, 4);
             } else {
                 assert_eq!(fields, 5);
                 assert!(frame.get("error") == Some(&Value::Null));
             }
+            assert!(frame.get("result").is_some());
             let result = frame["result"].take();
             let keys: &[&str] = match ops[index].as_str() {
                 "hello" => &["server_version", "protocol", "instance", "cwd", "restore_offer"],
@@ -1834,33 +2101,54 @@ impl V8<'_> {
             };
             assert_eq!(result.as_object().unwrap().len(), keys.len());
             assert!(keys.iter().all(|key| result.get(*key).is_some()));
+            if id == 1 {
+                assert!(clean_meta(&result));
+                assert!(result["server_version"].is_string() && result["cwd"].is_string());
+                assert!(result["instance"].is_null() && result["restore_offer"].is_null());
+            }
             if id == 2 {
                 let id = result["session"]["id"].as_str().unwrap();
                 let known = self.sid.get_or_insert_with(|| id.to_owned());
                 assert!(known.as_str() == id);
+                assert!(valid_info(&result["session"], id) && result["session"]["live"] == true);
+            }
+            if matches!(id, 3 | 7) {
+                let list = result["sessions"].as_array().unwrap();
+                assert_eq!(list.len(), 1);
+                assert!(valid_info(&list[0], self.sid.as_deref().unwrap()));
+                assert!(list[0]["live"] == (id == 3));
             }
             if matches!(id, 5 | 16 | 17) {
-                assert_eq!(result["start_seq"], 0);
-                assert_eq!(result["end_seq"], 1);
-                assert_eq!(result["more_before"], false);
+                assert!(result["start_seq"] == 0 && result["end_seq"] == 1);
+                assert!(result["more_before"] == false);
             }
             if id == 8 {
                 assert!(release.is_none() && self.received_image.replace(received).is_none());
             }
-            if gated && id == 9 {
+            if matches!(id, 9 | 10 | 12 | 13) {
                 assert_eq!(events.len(), 1);
-                assert_eq!(result["queued"], true);
+            }
+            if id == 9 {
+                assert!(result["queued"] == true);
                 let mid = result["message_id"].as_str().unwrap();
                 assert!(events[0]["event"]["messages"][1]["id"] == mid);
             }
-            eprintln!("v8 {path:?} response id={id} bytes={}", text.len());
+            eprintln!("v8 {path:?} response id={id} bytes={bytes}");
             assert!(replies[index].replace(result).is_none());
-            if let [None, Some(_), Some(page)] = replies.as_slice()
+            if let [None, Some(queued), Some(page)] = replies.as_slice()
                 && let Some(resume) = release.take()
             {
                 let session = self.hub.session(self.sid.as_deref().unwrap()).unwrap();
                 let mut queue = session.lock().queue.clone();
                 assert_eq!(queue.len(), 2);
+                let (text, image) = self.sent.unwrap();
+                let mid = queued["message_id"].as_str().unwrap();
+                let past_id = past_id.as_deref().unwrap();
+                assert!(mid != queue[0].id && mid != past_id && queue[0].id != past_id);
+                assert!(prompt_matches(&queue[0], &queue[0].id, "first", None));
+                assert!(prompt_matches(&queue[1], mid, text, Some(image)));
+                let stub = &events[0]["event"]["messages"][1]["parts"][1];
+                assert!(valid_stub(stub, mid, &queued_gif()));
                 for message in &mut queue {
                     message.strip_image_data();
                 }
@@ -1868,10 +2156,15 @@ impl V8<'_> {
                 drop(queue);
                 let mut past = session.lock().messages.clone();
                 assert_eq!(past.len(), 1);
+                let original = ref_proto::ImageData::new("image/gif", STANDARD.encode(GIF));
+                assert!(prompt_matches(&past[0], past_id, text, Some(&original)));
+                assert!(valid_stub(&page["messages"][0]["parts"][1], past_id, GIF));
                 past[0].strip_image_data();
                 assert!(page["messages"] == json!(past));
+                assert!(Instant::now() < deadline);
                 resume.send(()).unwrap();
             }
+            assert!(Instant::now() < deadline);
             deadline = Instant::now() + STEP_TIMEOUT;
         }
         (replies.map(Option::unwrap), events)
@@ -1886,7 +2179,6 @@ fn check_queue(events: Vec<Value>, sid: &str, expected: &Value) {
 
 async fn history_round(path: HistoryPath) {
     use tokio::sync::oneshot;
-    use tokio::time::{timeout, timeout_at};
 
     const TOKEN: &str = "history-test-only";
     let env = Env::new("v8-history");
@@ -1913,7 +2205,7 @@ async fn history_round(path: HistoryPath) {
     } else {
         (None, None)
     };
-    let socket = timeout(STEP_TIMEOUT, async {
+    let socket = before(Instant::now() + STEP_TIMEOUT, async {
         match &web {
             Some(web) => {
                 let ws = web
@@ -1937,14 +2229,27 @@ async fn history_round(path: HistoryPath) {
             }
         }
     })
-    .await
-    .unwrap();
+    .await;
+    // Freeze both prompts before sending anything. Identical sizes and MIME
+    // types make a substitution invisible to a stub-only comparison.
+    let size = if cfg!(debug_assertions) {
+        128 << 10
+    } else {
+        20 << 20
+    };
+    const LINE: &str = "记录 abc ";
+    let text = LINE.repeat(size / LINE.len() + 1);
+    let image = ref_proto::ImageData::new("image/gif", STANDARD.encode(GIF));
+    let b = queued_gif();
+    assert!(b.len() == GIF.len() && b != GIF);
+    let b_image = ref_proto::ImageData::new("image/gif", STANDARD.encode(&b));
     let mut client = V8 {
         path,
         socket,
         hub: &running.hub,
         sid: None,
         received_image: None,
+        sent: None,
     };
     let cwd = env.dir.to_string_lossy();
     let hello = json!({
@@ -1960,25 +2265,20 @@ async fn history_round(path: HistoryPath) {
     assert!(sessions["sessions"][0]["id"] == sid);
 
     // One real message can exceed the nominal page budget. No wire padding.
-    let size = if cfg!(debug_assertions) {
-        128 << 10
-    } else {
-        20 << 20
-    };
-    const LINE: &str = "记录 abc ";
-    let text = LINE.repeat(size / LINE.len() + 1);
-    let image = ref_proto::ImageData::new("image/gif", STANDARD.encode(GIF));
     let mut message = user_message(
         ref_proto::MessageSource::Human,
         text.clone(),
         vec![image.clone()],
     );
+    assert!(prompt_matches(&message, &message.id, &text, Some(&image)));
     let live = running.hub.session(sid).unwrap();
     live.lock().messages.push(message.clone());
     ref_server::ops::persist(&running.hub, &live);
     message.strip_image_data();
     let expected = json!([message]);
     let message_id = message.id;
+    assert!(valid_stub(&expected[0]["parts"][1], &message_id, GIF));
+    drop(message.parts);
     let attach = json!({"id":4,"op":"attach","session_id":sid,"foreground":true});
     let range = json!({"id":5,"op":"messages","session_id":sid,"start_seq":0,"end_seq":1});
     for reopened in [false, true] {
@@ -1989,7 +2289,7 @@ async fn history_round(path: HistoryPath) {
             assert!(running.hub.session(sid).is_none());
             running.hub.store.flush().unwrap();
             let history = client.rpc(json!({"id":7,"op":"list_history"})).await;
-            assert_eq!(history["total"], 1);
+            assert!(history["total"] == 1);
             assert_eq!(history["sessions"].as_array().unwrap().len(), 1);
             assert!(history["sessions"][0]["id"] == sid);
         }
@@ -1997,17 +2297,18 @@ async fn history_round(path: HistoryPath) {
         open["id"] = (if reopened { 15 } else { 4 }).into();
         let attached = client.rpc(open).await;
         let snapshot = &attached["snapshot"];
-        assert!(snapshot["info"]["id"] == sid);
-        assert_eq!(snapshot["info"]["attached"], 1);
-        assert_eq!(snapshot["total_messages"], 1);
-        assert_eq!(snapshot["start_seq"], 0);
-        assert!(snapshot["messages"] == expected);
-        assert!(snapshot["queued"] == json!([]));
+        assert!(valid_snapshot(snapshot, sid, &expected, &json!([])));
+        drop(attached);
+        {
+            let session = running.hub.session(sid).unwrap();
+            let state = session.lock();
+            assert_eq!(state.messages.len(), 1);
+            assert!(prompt_matches(&state.messages[0], &message_id, &text, Some(&image)));
+        }
         let mut read = range.clone();
         read["id"] = (if reopened { 17 } else { 16 }).into();
         let page = client.rpc(read).await;
-        assert_eq!(page["start_seq"], 0);
-        assert_eq!(page["end_seq"], 1);
+        assert!(page["start_seq"] == 0 && page["end_seq"] == 1);
         assert!(page["messages"] == expected);
     }
     let reopened = running.hub.session(sid).unwrap();
@@ -2016,108 +2317,124 @@ async fn history_round(path: HistoryPath) {
     let busy = Busy::start(&reopened);
     let first_prompt = json!({"id":12,"op":"prompt","session_id":sid,"text":"first"});
     let ([head], events) = client.exchange([first_prompt]).await;
-    let first_item = reopened.lock().queue.front().unwrap().clone();
-    assert_eq!(head["queued"], true);
+    let first_item = {
+        let state = reopened.lock();
+        assert_eq!(state.queue.len(), 1);
+        state.queue[0].clone()
+    };
+    assert!(head["queued"] == true);
     assert!(first_item.id != message_id);
-    assert!(head["message_id"] == first_item.id);
+    assert!(prompt_matches(&first_item, head["message_id"].as_str().unwrap(), "first", None));
     check_queue(events, sid, &json!([first_item]));
     let get = json!({
         "id":8,"op":"get_image","session_id":sid,"image_id":ref_proto::image_id(&message_id, 1, 0)
     });
-    let prompt = json!({"id":9,"op":"prompt","session_id":sid,"text":text,"images":[image]});
+    let prompt = json!({"id":9,"op":"prompt","session_id":sid,"text":text,"images":[b_image]});
+    client.sent = Some((&text, &b_image));
     // Send the large prompt before asking for a large range in the other direction.
     let started = Instant::now();
     let batch = client.exchange_gated([get, prompt, range], gate);
     let limit = Duration::from_secs(60);
-    let ([got, queued, page], events) = timeout_at((started + limit).into(), batch)
-        .await
-        .unwrap();
-    assert!(started.elapsed() < limit);
+    let ([got, queued, page], events) = before(started + limit, batch).await;
+    client.sent = None;
     assert!(page["messages"] == expected);
     drop(page);
-    drop(expected);
     if let Some(web) = &web {
-        let link: Link = serde_json::from_value(got["image"].clone()).unwrap();
+        assert_eq!(got["image"].as_object().unwrap().len(), 6);
+        let link: Link = serde_json::from_value(got["image"].clone())
+            .unwrap_or_else(|_| panic!("invalid link"));
         for hex in [&link.scope, &link.object, &link.bind] {
             assert_eq!(hex.len(), 64);
             assert!(hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
         }
         assert_eq!(link.mime, "image/gif");
         assert_eq!(link.size, GIF.len());
-        assert!((1..=30_000).contains(&link.ttl_ms));
+        assert_eq!(link.ttl_ms, 30_000);
         let received = client.received_image.unwrap();
-        let cookie = timeout_at((received + STEP_TIMEOUT).into(), link.bind(web))
-            .await
-            .unwrap();
-        assert!(received.elapsed() < STEP_TIMEOUT);
-        timeout(STEP_TIMEOUT, first(link.get(web, &cookie), GIF))
-            .await
-            .unwrap();
+        let cookie = before(received + STEP_TIMEOUT, link.bind(web)).await;
+        before(Instant::now() + STEP_TIMEOUT, first(link.get(web, &cookie), GIF)).await;
     } else {
         assert!(got["image"] == json!(image));
     }
-    assert_eq!(queued["queued"], true);
+    assert!(queued["queued"] == true);
     let mid = queued["message_id"].as_str().unwrap();
     assert!(mid != first_item.id && mid != message_id);
-    let mut waiting = reopened.lock().queue.back().unwrap().clone();
-    assert!(waiting.id == mid);
+    let mut waiting = {
+        let state = reopened.lock();
+        assert_eq!(state.queue.len(), 2);
+        assert!(prompt_matches(&state.queue[0], &first_item.id, "first", None));
+        state.queue[1].clone()
+    };
+    assert!(prompt_matches(&waiting, mid, &text, Some(&b_image)));
     let images = waiting.prompt_images();
     assert_eq!(images.len(), 1);
     assert!(!images[0].image.is_stub());
     waiting.strip_image_data();
     let full = json!([first_item, waiting]);
+    assert!(valid_stub(&full[1]["parts"][1], mid, &b));
+    drop(waiting);
     check_queue(events, sid, &full);
     let mut final_attach = attach;
     final_attach["id"] = 18.into();
     let attached = client.rpc(final_attach).await;
-    assert!(attached["snapshot"]["info"]["id"] == sid);
-    assert!(attached["snapshot"]["queued"] == full);
+    assert!(valid_snapshot(&attached["snapshot"], sid, &expected, &full));
     drop(attached);
     drop(full);
-    drop(waiting);
+    drop(expected);
 
     let remove = json!({"id":10,"op":"remove_queued","session_id":sid,"message_id":mid});
     let ([removed], events) = client.exchange([remove]).await;
     check_queue(events, sid, &json!([first_item]));
-    assert_eq!(removed["removed"], true);
-    assert!(removed["text"] == text && removed["images"] == json!(images));
+    assert!(removed["removed"] == true);
+    assert!(restored(&removed, &text, Some(&b_image)));
+    assert!(removed["images"] == json!(images));
+    drop(removed);
+    {
+        let state = reopened.lock();
+        assert_eq!(state.queue.len(), 1);
+        assert!(prompt_matches(&state.queue[0], &first_item.id, "first", None));
+    }
     let remove = json!({"id":13,"op":"remove_queued","session_id":sid,"message_id":first_item.id});
     let ([removed], events) = client.exchange([remove]).await;
     check_queue(events, sid, &json!([]));
-    assert_eq!(removed["removed"], true);
-    assert!(removed["text"] == "first" && removed["images"] == json!([]));
+    assert!(removed["removed"] == true);
+    assert!(restored(&removed, "first", None));
+    assert!(reopened.lock().queue.is_empty());
     drop(busy);
     let undo = json!({"id":11,"op":"undo","session_id":sid,"message_id":message_id});
     let input = client.rpc(undo).await;
-    assert!(input["text"] == text && input["images"] == json!([image]));
+    assert!(restored(&input, &text, Some(&image)));
+    drop(input);
     assert!(reopened.lock().messages.is_empty());
     // Fence duplicates through this reply only, not through an unbounded future.
     let pong = client.rpc(json!({"id":14,"op":"ping"})).await;
     assert!(pong == json!({}));
-    assert_eq!(reopened.lock().info.attached, 1);
-    timeout(STEP_TIMEOUT, async {
+    let final_info = json!(reopened.info());
+    assert!(valid_info(&final_info, sid));
+    assert!(final_info["live"] == true && final_info["attached"] == 1);
+    let end = Instant::now() + STEP_TIMEOUT;
+    before(end, async {
         match &mut client.socket {
             HistorySocket::Direct(ws) => ws.as_mut().close(None).await.unwrap(),
             HistorySocket::Bridge(page) => {
                 #[cfg(target_os = "linux")]
                 {
-                    let close = async {
-                        assert_eq!(page.next_close().await.0, u16::from(CloseCode::Away));
-                    };
-                    tokio::join!(stop_bridge(&env, web.as_mut().unwrap(), false), close);
+                    tokio::join!(
+                        stop_bridge(&env, web.as_mut().unwrap(), false),
+                        history_close(page, sid, &final_info, end)
+                    );
                 }
                 #[cfg(not(target_os = "linux"))]
                 page.ws.close(None).await.unwrap();
             }
         }
         if let Some(relay) = relay {
-            relay.await.unwrap();
+            before(end, relay).await.unwrap();
         }
         // The Hub removes the attachment in finish; a Close reply is not promised.
-        wait_until("history detach", || reopened.lock().info.attached == 0).await;
+        before(end, wait_until("history detach", || reopened.lock().info.attached == 0)).await;
     })
-    .await
-    .unwrap();
+    .await;
     drop(client);
     #[cfg(not(target_os = "linux"))]
     if let Some(web) = web.as_mut() {
@@ -2127,7 +2444,7 @@ async fn history_round(path: HistoryPath) {
     drop(web);
     drop(reopened);
     running.hub.shutdown.cancel();
-    timeout(STEP_TIMEOUT, running.task).await.unwrap().unwrap();
+    before(Instant::now() + STEP_TIMEOUT, running.task).await.unwrap();
     // These are store barriers, not joins of every detached server thread.
     running.hub.store.flush().unwrap();
     running.hub.store.close().unwrap();
@@ -2137,6 +2454,110 @@ async fn history_round(path: HistoryPath) {
 #[tokio::test]
 async fn v8_history_queue_and_restored_input() {
     let _serial = LARGE_CASE.lock().await;
+    // Small controls, outside the timed exchanges. Exercise the same predicates
+    // as the real frames, including decoded keys hidden by ordinary Value parsing.
+    for bad in [r#"{"a":[{"data":1,"d\u0061ta":0}]}"#, "{}{}", "[]", r#"{"n":0.5}"#] {
+        assert!(history_json(bad).is_none());
+    }
+    let disguised = history_json(r#"{"extra":[{"im\u0061ges":[]}]}"#).unwrap();
+    assert!(!clean_meta(&disguised));
+    let info = json!({
+        "id":"s", "name":"n", "title":"", "agent":"a", "cwd":"/",
+        "model":{"provider":"p","model":"m"}, "created_at":1, "updated_at":2,
+        "status":{"state":"idle"}, "live":true, "attached":1, "parent":null,
+        "must_report":false, "context":ref_proto::ContextUsage::default()
+    });
+    let sessions = json!({"kind":"sessions","sessions":[info]});
+    let tail = |v: &Value| valid_sessions(v, Some("s"), Some(&info));
+    assert!(tail(&sessions));
+    let empty = json!({"kind":"sessions","sessions":[]});
+    assert!(valid_sessions(&empty, None, None) && !tail(&empty));
+    assert!(!tail(&json!({"kind":"sessions","sessions":[info,info]})));
+    for (key, value) in [("id", json!("other")), ("attached", json!(0)), ("data", json!(1))] {
+        let mut wrong = sessions.clone();
+        wrong["sessions"][0][key] = value;
+        assert!(!tail(&wrong));
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let close = Event::Close(1001, "ref-web is shutting down".into());
+        let notice = Event::Text(sessions.to_string());
+        let check = |event: &Event, seen| history_tail(event, "s", &info, seen);
+        assert!(check(&close, false) == Some(true) && check(&close, true) == Some(true));
+        assert!(check(&notice, false) == Some(false) && check(&notice, true).is_none());
+        for bad in [
+            Event::Text(json!({"kind":"response","id":8}).to_string()),
+            Event::Text(json!({"kind":"response","id":14}).to_string()),
+            Event::Binary(vec![]),
+            Event::Close(1001, String::new()),
+            Event::Close(1011, String::new()),
+        ] {
+            assert!(check(&bad, false).is_none());
+        }
+    }
+    let a = ref_proto::ImageData::new("image/gif", STANDARD.encode(GIF));
+    let b = ref_proto::ImageData::new("image/gif", STANDARD.encode(queued_gif()));
+    for image in [&a, &b] {
+        let mut leak = info.clone();
+        leak["title"] = format!("before{}after", image.data).into();
+        assert!(!valid_info(&leak, "s"));
+        assert!(!clean_meta(&json!({(image.data.clone()):null})));
+    }
+    let mut disk = info.clone();
+    disk["live"] = false.into();
+    disk["attached"] = 0.into();
+    let change = json!({"kind":"upserted","session":disk});
+    let mut changed = json!({"kind":"history_changed","change":change,"total":1});
+    assert!(valid_notice(&changed, "s", &[6]));
+    changed["change"]["session"]["model"]["extra"] = json!(a);
+    assert!(!valid_notice(&changed, "s", &[6]));
+    for (id, event) in [
+        (6, json!({"type":"closed"})),
+        (11, json!({"type":"info","info":info})),
+        (11, json!({"type":"reset","messages":[],"more_before":false,"total_messages":0,"start_seq":0})),
+    ] {
+        let mut frame = json!({"kind":"event","session_id":"s","event":event});
+        assert!(valid_notice(&frame, "s", &[id]));
+        frame["event"]["extra"] = json!(b);
+        assert!(!valid_notice(&frame, "s", &[id]));
+    }
+    let mut m = user_message(ref_proto::MessageSource::Human, "x".into(), vec![a.clone()]);
+    assert!(prompt_matches(&m, &m.id, "x", Some(&a)));
+    assert!(!prompt_matches(&m, &m.id, "x", Some(&b)));
+    assert!(!prompt_matches(&m, &m.id, "y", Some(&a)));
+    let mut reply = json!({"text":"x", "images":m.prompt_images()});
+    assert!(restored(&reply, "x", Some(&a)) && !restored(&reply, "x", Some(&b)));
+    assert!(!restored(&reply, "x", None));
+    reply["images"][0]["name"] = Value::Null;
+    assert!(!restored(&reply, "x", Some(&a)));
+    reply["images"] = json!([a, b]);
+    assert!(!restored(&reply, "x", Some(&a)));
+    m.parts.swap(0, 1);
+    assert!(!prompt_matches(&m, &m.id, "x", Some(&a)));
+    m.parts.swap(0, 1);
+    m.strip_image_data();
+    let past = json!([m]);
+    let stub = &past[0]["parts"][1];
+    assert!(valid_stub(stub, &m.id, GIF));
+    let snapshot = json!({
+        "info":info, "messages":past, "queued":past, "total_messages":1, "start_seq":0,
+        "more_before":false, "pending_permissions":[], "pending_questions":[]
+    });
+    assert!(valid_snapshot(&snapshot, "s", &past, &past));
+    for (key, value) in [
+        ("mime", json!("image/png")), ("size", json!(0)), ("id", json!("other")),
+        ("name", json!("x")), ("data", json!(a.data)),
+    ] {
+        let mut wrong = stub.clone();
+        wrong[key] = value;
+        assert!(!valid_stub(&wrong, &m.id, GIF));
+        for field in ["messages", "queued"] {
+            let mut wrong_snapshot = snapshot.clone();
+            wrong_snapshot[field][0]["parts"][1] = wrong.clone();
+            assert!(!valid_snapshot(&wrong_snapshot, "s", &past, &past));
+        }
+    }
+
     history_round(HistoryPath::Direct).await;
     history_round(HistoryPath::Bridge).await;
     history_round(HistoryPath::HeldReply).await;
