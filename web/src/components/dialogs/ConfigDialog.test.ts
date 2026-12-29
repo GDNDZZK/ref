@@ -6,7 +6,7 @@ import { readConfig } from '../../config/configPreview.ts'
 import { parseJsonc } from '../../config/jsonc.ts'
 import { coversUnpickedChild, nextKnownPaths, reviewPreview } from '../../config/subscriptionEdits.ts'
 import { highlight, type Highlighted } from '../../highlight/highlighter.ts'
-import { createAppI18n } from '../../i18n/index.ts'
+import { createAppI18n, translate } from '../../i18n/index.ts'
 import { RefConnection, RefError, RefResponseError } from '../../net/connection.ts'
 import { PROTOCOL_VERSION } from '../../proto/generated'
 import type {
@@ -3160,6 +3160,41 @@ describe('ConfigDialog', () => {
   const kTomb = tomb('K')
   const aliasAdded = addedRow(pin('A', ...aliasPath))
 
+  // A conflict status can predate the request. Only the action banner identifies
+  // the failure; never dump the dialog or server text on a mismatch.
+  function expectBodyError(
+    wrapper: ResetDialog['wrapper'],
+    reason: 'config_stale' | 'config_commit_unknown' | 'config_conflict' | 'invalid_reset',
+  ): void {
+    const key = `config.editor.subscription.${reason}`
+    const expected = translate(key)
+    expect(expected.trim().length > 0 && expected !== key).toBe(true)
+    const reasons = ['config_stale', 'config_commit_unknown', 'config_conflict', 'invalid_reset']
+    for (const other of reasons) {
+      if (other !== reason) expect(expected !== translate(`config.editor.subscription.${other}`)).toBe(true)
+    }
+    const reconnect = translate('config.editor.reconnect')
+    expect(expected !== reconnect && !wrapper.text().includes(reconnect)).toBe(true)
+    const rawError = /refused|sensitive-|read-marker|Unconfirmed save|Configuration changed|Incomplete draft/
+    expect(rawError.test(wrapper.text())).toBe(false)
+    const banner = '.banner.error[role="alert"]'
+    expect(wrapper.findAll(banner).length).toBe(1)
+    const messages = wrapper.findAll(`${banner} > span:last-child`)
+    expect(messages.length).toBe(1)
+    expect(messages[0]!.element.textContent === expected).toBe(true)
+  }
+
+  function expectBodyRows(wrapper: ResetDialog['wrapper'], kinds: ConfigChange['kind'][]): void {
+    const rows = wrapper.findAll('[role="listitem"]')
+    expect(rows.length).toBe(kinds.length)
+    expect(wrapper.findAll('[role="listitem"] .sub-error').length).toBe(0)
+    kinds.forEach((kind, index) => {
+      const pills = rows[index]!.findAll('.sub-pill')
+      expect(pills.length).toBe(1)
+      expect(pills[0]!.text() === translate(`config.editor.subscription.${kind}`)).toBe(true)
+    })
+  }
+
   async function bodyPreview(
     d: ResetDialog,
     index: number,
@@ -3168,19 +3203,28 @@ describe('ConfigDialog', () => {
     reply: ConfigResetPreview,
     accept: boolean,
   ): Promise<void> {
+    expect(d.wrapper.find('.banner.error').exists()).toBe(false)
     const before = await d.pick(index, reply, target, released)
     if (accept) {
+      expect(d.wrapper.find('.banner.error').exists()).toBe(false)
       expect(d.wrapper.find('.prompt-bar').exists()).toBe(false)
       expect(d.state().raw).toBe(reply.raw_text)
       expect(d.state().marks).toHaveLength(reply.changes.length)
       expect(d.wrapper.text()).not.toContain('Copy your draft')
       // Also distinguish equal-text adoption from a silent no-op.
       expect(d.wrapper.text()).toContain('Undo reset')
-    } else await d.rejected(before)
+    } else {
+      expectBodyError(d.wrapper, 'config_stale')
+      await d.rejected(before)
+    }
     expect(d.notices.notices).toEqual([])
     expect(d.getConfigFiles).toHaveBeenCalledTimes(1)
   }
 
+  // ok-rules/ok-integer/ok-payload test scope and token equality, not provenance:
+  // with only Y, a new leaf absent in E would be added, not set. ok-segments lacks
+  // intermediate parents (a hidden leaf delete would not erase them). ok-semantic
+  // does not imply that a real splice rewrites unrelated tokens or formatting.
   it.each([
     'new-missing', 'new-value', 'new-visible', 'new-anonymous', 'new-remove', 'new-again',
     'new-conflict', 'new-unknown', 'old-outside', 'old-hidden-add', 'ok-retained', 'ok-reveal',
@@ -3264,8 +3308,10 @@ describe('ConfigDialog', () => {
     const changes = noId ? [y] : [disclosed ? h : absent, y]
     const d = await bodyDialog(subscribed(wrap(2, disclosed ? '2' : ''), { changes }), wrap(2, sent))
     if (name === 'hidden-add') {
+      expect(d.wrapper.find('.banner.error').exists()).toBe(false)
       await d.wrapper.findAll('[role="listitem"] button')[2]!.trigger('click')
       await flushPromises()
+      expectBodyError(d.wrapper, 'invalid_reset')
       expect(d.wrapper.text()).toContain('Cannot reset this selection')
       expect(d.previewConfigReset).not.toHaveBeenCalled()
       expect(d.saveConfigFile).not.toHaveBeenCalled()
@@ -3412,6 +3458,8 @@ describe('ConfigDialog', () => {
     } else await bodyPreview(d, omit ? 0 : 1, 'K', reset ? [] : ['Y'], reply, ok)
   })
 
+  // ok-cancel contrasts hypothetical upstreams. old-owner/old-late show no
+  // installation and a clean reread, not the contents of evidence before Get.
   it.each([
     'ok-cancel', 'new-confirm', 'ok-confirm', 'old-mutate-kind', 'old-mutate-path', 'old-owner', 'old-late',
   ])('resetPutKindEvidence: question %s', async (scenario: string): Promise<void> => {
@@ -3435,6 +3483,7 @@ describe('ConfigDialog', () => {
       finish(reply)
       await flushPromises()
     } else {
+      expect(d.wrapper.find('.banner.error').exists()).toBe(false)
       const before = await d.pick(0, reply, 'A')
       expect(d.wrapper.get('.prompt-bar').text()).toContain('1 hidden and 0 visible')
       expect(d.wrapper.get('.prompt-bar').text()).not.toMatch(/spawn|"x"|"y"/)
@@ -3447,11 +3496,15 @@ describe('ConfigDialog', () => {
       } else {
         if (scenario === 'old-mutate-kind') reply.changes[0] = addedRow(shown)
         if (scenario === 'old-mutate-path') reply.changes[0] = pin('H', 'w')
+        expect(d.wrapper.find('.banner.error').exists()).toBe(false)
         await d.answer(scenario !== 'ok-cancel')
+        if (scenario.startsWith('old-mutate')) expectBodyError(d.wrapper, 'config_stale')
+        else expect(d.wrapper.find('.banner.error').exists()).toBe(false)
         accept()
         await flushPromises()
         expect(d.previewConfigReset).toHaveBeenCalledTimes(1)
         if (scenario.startsWith('old-mutate')) {
+          expectBodyError(d.wrapper, 'config_stale')
           await d.rejected(before)
           return
         }
@@ -3482,6 +3535,7 @@ describe('ConfigDialog', () => {
 
   it.each([
     'new-scalar', 'new-scalar-save', 'ok-parent', 'ok-parent-save', 'new-alone', 'new-alone-save',
+    'ok-public-missing-parent', 'ok-hidden-missing-parent',
     'new-array', 'new-empty', 'new-empty-reverse', 'new-empty-save', 'new-empty-reverse-save',
     'ok-empty-only', 'ok-missing', 'new-two', 'new-two-reverse', 'new-two-save', 'new-two-reverse-save',
     'new-equal', 'old-duplicate', 'new-known-save', 'ok-unknown-save', 'ok-releaf-save', 'ok-atomic-save',
@@ -3491,6 +3545,50 @@ describe('ConfigDialog', () => {
     'ok-fresh-save', 'ok-dynamic', 'new-invisible', 'ok-unreported', 'ok-depth-64', 'old-depth-65',
     'ok-depth-64-save', 'old-depth-65-save', 'old-duplicate-save', 'new-resurrected-save',
   ])('resetResultPatchIsIndependent: %s', async (scenario: string): Promise<void> => {
+    if (scenario === 'ok-public-missing-parent') {
+      // Delete just max_delay, pin y, then refresh away retry. The saved
+      // public tombstone survives the equal-anchor copy with both segments.
+      const u = { ...tomb('U'), path: ['retry', 'max_delay'] }
+      const d = await bodyDialog(subscribed('{"y":2}', { changes: [u, yPin] }))
+      expectBodyRows(d.wrapper, ['removed', 'set'])
+      expect(d.wrapper.findAll('.footer-actions button')).toHaveLength(1)
+      await bodyPreview(d, 1, 'Y', [], bodyReply('{"y":1}', ['Y'], [u]), true)
+      expectBodyRows(d.wrapper, ['removed'])
+      expect(d.wrapper.get('[role="listitem"] > span:first-child').text() === 'retry.max_delay').toBe(true)
+      expect(d.previewConfigReset).toHaveBeenCalledTimes(1)
+      expect(d.wrapper.findAll('.footer-actions button')).toHaveLength(2)
+      await checkRevision(d, [u], ['Y'], true)
+      return
+    }
+    if (scenario === 'ok-hidden-missing-parent') {
+      // Delete obj.n, pin y/z, refresh away obj. Learn H by adoption, not
+      // by preloading its path. The retained anchor still uses the saved Remove.
+      const z = pin('Z', 'z')
+      const d = await bodyDialog(subscribed('{"y":2,"z":2}', { changes: [absent, yPin, z] }))
+      expectBodyRows(d.wrapper, ['removed', 'set', 'set'])
+      expect(d.wrapper.findAll('.footer-actions button')).toHaveLength(1)
+      const draft = '{"y":2,"z":2,"obj":{"n":3}}'
+      await d.area().setValue(draft)
+      expect(d.state().raw).toBe(draft)
+      expectBodyRows(d.wrapper, ['removed', 'set', 'set', 'added'])
+      const first = bodyReply('{"y":1,"z":2,"obj":{"n":3}}', ['Y'], [addedRow(pin('H', 'obj', 'n')), z])
+      await bodyPreview(d, 1, 'Y', [], first, true)
+      expectBodyRows(d.wrapper, ['added', 'set'])
+      await d.area().setValue('{"y":1,"z":2}')
+      expect(d.state().raw).toBe('{"y":1,"z":2}')
+      // The trailing temporary parent removal is not the target.
+      expectBodyRows(d.wrapper, ['added', 'set', 'removed'])
+      const ids = ['Y', 'Z']
+      await bodyPreview(d, 1, 'Z', ['Y'], bodyReply('{"y":1,"z":1}', ids, [absent]), true)
+      expectBodyRows(d.wrapper, ['removed'])
+      const label = d.wrapper.get('[role="listitem"] > span:first-child').text()
+      expect(label === translate('config.editor.subscription.item', { number: 1 })).toBe(true)
+      expect(d.state().marks[0]!.includes('obj')).toBe(false)
+      expect(d.previewConfigReset).toHaveBeenCalledTimes(2)
+      expect(d.wrapper.findAll('.footer-actions button')).toHaveLength(2)
+      await checkRevision(d, [absent], ids, true)
+      return
+    }
     const ok = scenario.startsWith('ok-')
     const save = scenario.endsWith('-save')
     const name = scenario.split('-')[1]!
@@ -3506,6 +3604,9 @@ describe('ConfigDialog', () => {
       await checkRevision(d, [absent, parent], ['Y'], false)
       return
     }
+    // ok-missing only checks a known Remove under an absent parent. Unlike
+    // ok-empty-only (obj still {}), dropping obj cannot copy the old child Put X:
+    // the diff would remove obj itself without X, not preserve a child tombstone.
     let base: object = { obj: { n: 2 } }
     let body: object = { obj: 3 }
     let prior = [x]
@@ -3535,6 +3636,8 @@ describe('ConfigDialog', () => {
       const duplicate = save ? pin('F', 'obj', 'n') : anonymous('obj', 'n')
       rows = [x, name === 'two' ? parent : duplicate]
     } else if (name === 'rule' || name === 'releaf' || name === 'resurrected') {
+      // new-resurrected-save: U removing a present retry is not a fresh Put
+      // missing its leaf. A resurrected retry re-diffs to a new leaf F.
       const key = name === 'rule' ? 'permission' : 'retry'
       base = {}
       prior = [{ ...tomb('U'), path: [key] }]
@@ -3576,8 +3679,115 @@ describe('ConfigDialog', () => {
     }
   })
 
+  // Existing checkRevision(false) covers draft retention and locking, not cause.
+  // Mirror the old shape failures through the store alongside a fresh-ID pair.
+  it.each(['ok-fresh-leaf-save', 'new-fresh-missing-save', 'old-duplicate-save', 'old-depth-65-save'])(
+    'resetResultPatchIsIndependent: wire %s',
+    async (scenario: string): Promise<void> => {
+      const valid = scenario === 'ok-fresh-leaf-save'
+      let base = '{"obj":{}}'
+      let draft = '{"obj":{"n":3}}'
+      let prior: ConfigChange[] = []
+      let changes = [addedRow(pin('F', 'obj', valid ? 'n' : 'm'))]
+      if (scenario === 'old-duplicate-save') {
+        const x = pin('X', 'obj', 'n')
+        base = '{"obj":{"n":2},"y":2}'
+        draft = '{"obj":{"n":3},"y":2}'
+        prior = [x, yPin]
+        changes = [x, pin('F', 'obj', 'n'), yPin]
+      } else if (scenario === 'old-depth-65-save') {
+        const path = Array.from({ length: 65 }, () => 'k')
+        const body = path.slice(1).reduce<object>((node) => ({ k: node }), { k: 1 })
+        base = '{"y":2}'
+        draft = JSON.stringify({ ...body, y: 2 })
+        prior = [yPin]
+        changes = [addedRow(pin('F', ...path)), yPin]
+      }
+      const w = await openReadWire(subscribed(base, { changes: prior }))
+      const hello = w.connection.hello
+      const file = 'ref.json'
+      const buttons = () => w.wrapper.findAll('.footer-actions button').length
+      const marks = () => w.wrapper.findAll('[role="listitem"]').map((row) => row.text())
+      const discard = () => w.wrapper.get('.footer-actions button:first-child').trigger('click')
+      expect(w.value() === base && w.selected() === file && buttons() === 1).toBe(true)
+      await w.area().setValue(draft)
+      expect(w.value() === draft && !w.disabled() && buttons() === 2).toBe(true)
+      expect(w.wrapper.find('.banner.error, .prompt-bar').exists()).toBe(false)
+      expect(w.notices.notices.length).toBe(0)
+      const before = marks()
+      w.idle()
+      await shortcut('s')
+      await w.reply(
+        { op: 'save_config_file', file, expected_revision: 'r1', content: draft, release_ids: [] },
+        { ok: true, result: subscribed(draft, { revision: 'r2', changes }) },
+      )
+      expect(w.selected() === file && w.value() === draft && w.connection.hello === hello).toBe(true)
+      expect(w.wrapper.find('.prompt-bar').exists()).toBe(false)
+      if (valid) {
+        expect(w.wrapper.find('.banner.error').exists()).toBe(false)
+        expect(buttons()).toBe(1)
+        expect(w.notices.notices).toHaveLength(1)
+        const notice = w.notices.notices[0]!
+        expect(notice.level === 'info' && notice.repeats === 0).toBe(true)
+        expect(notice.text === translate('config.editor.saved', { file })).toBe(true)
+        expectBodyRows(w.wrapper, ['added'])
+        await w.wrapper.get('[role="listitem"] button').trigger('click')
+        await flushPromises()
+        await w.reply(
+          {
+            op: 'preview_config_reset', file, expected_revision: 'r2', content: draft, release_ids: [],
+            target: { kind: 'items', ids: ['F'], draft_paths: [] },
+          },
+          { ok: true, result: { ...result(base, ['F']), revision: 'r2' } },
+        )
+        expect(w.value() === base && buttons() === 2).toBe(true)
+        expectBodyRows(w.wrapper, [])
+        expect(w.wrapper.find('.banner.error, .prompt-bar').exists()).toBe(false)
+        expect(w.notices.notices).toHaveLength(1)
+        expect(w.notices.notices[0]?.repeats).toBe(0)
+        return
+      }
+      const reason = scenario === 'new-fresh-missing-save' ? 'config_stale' : 'config_commit_unknown'
+      const locked = () => {
+        expectBodyError(w.wrapper, reason)
+        expect(w.value() === draft && w.selected() === file && isDeepStrictEqual(marks(), before)).toBe(true)
+        expect(w.disabled() && buttons() === 2 && !(w.area().element as HTMLTextAreaElement).disabled).toBe(true)
+        expect(w.notices.notices.length).toBe(0)
+        expect(w.wrapper.find('.prompt-bar').exists()).toBe(false)
+      }
+      locked()
+      await shortcut('s')
+      w.idle()
+      locked()
+      await discard()
+      expect(w.value() === base && buttons() === 1).toBe(true)
+      await w.area().setValue(`${draft} `)
+      expect(w.value() === `${draft} ` && w.connection.hello === hello).toBe(true)
+      expect(w.disabled() && buttons() === 2).toBe(true)
+      await shortcut('s')
+      w.idle()
+      expect(w.notices.notices.length).toBe(0)
+      await discard()
+      w.idle()
+      await w.reload()
+      await w.reply(
+        { op: 'get_config_files' },
+        { ok: true, result: subscribed(base, { revision: 'r3', changes: prior }) },
+      )
+      expect(w.connection.hello === hello && w.selected() === file && w.value() === base).toBe(true)
+      expect(w.wrapper.find('.banner.error, .prompt-bar').exists()).toBe(false)
+      await w.area().setValue(`${draft} `)
+      expect(w.value() === `${draft} `).toBe(true)
+      expect(!w.disabled() && buttons() === 2).toBe(true)
+      expect(w.notices.notices.length).toBe(0)
+      w.idle()
+    },
+  )
+
   // Shape-only limits: no rendering thousands of buttons or passing a 4097-row
   // Get through validEdits. The Web refusal predates the body checks.
+  // ok-rows-4096 plus Y already needs 4097 pending rows; unlike Qt's direct
+  // Save it is neither a UI dispatch nor a real server boundary control.
   it.each(['ok-prior-4096', 'old-prior-4097', 'ok-rows-4096', 'old-rows-4097'])(
     'resetResultPatchIsIndependent: judge %s',
     (scenario: string): void => {
@@ -3601,10 +3811,35 @@ describe('ConfigDialog', () => {
 
   it.each([
     'new-root', 'new-root-after', 'ok-root', 'ok-root-after', 'ok-root-no-row', 'ok-suffix',
+    'ok-edited-sibling', 'ok-edited-other-parent',
     'ok-opaque', 'new-equal', 'new-ancestor', 'new-child', 'new-draft', 'new-rules', 'new-alias',
     'new-known', 'ok-sibling', 'ok-other-parent', 'ok-released', 'old-returned-id',
   ])('resetTargetCannotLeaveOperations: %s', async (scenario: string): Promise<void> => {
+    if (scenario === 'ok-edited-sibling' || scenario === 'ok-edited-other-parent') {
+      // Upstream caught up with Y. Edit just the other existing leaf.
+      const sibling = scenario === 'ok-edited-sibling'
+      const base = sibling ? '{"obj":{"y":2,"x":1}}' : '{"obj":{"y":2},"other":{"y":1}}'
+      const draft = sibling ? '{"obj":{"y":2,"x":3}}' : '{"obj":{"y":2},"other":{"y":3}}'
+      const path = sibling ? ['obj', 'x'] : ['other', 'y']
+      const d = await bodyDialog(subscribed(base, { changes: [pin('Y', 'obj', 'y')] }))
+      expectBodyRows(d.wrapper, ['set'])
+      expect(d.wrapper.findAll('.footer-actions button')).toHaveLength(1)
+      await d.area().setValue(draft)
+      expect(d.state().raw).toBe(draft)
+      expectBodyRows(d.wrapper, ['set', 'set'])
+      await bodyPreview(d, 0, 'Y', [], bodyReply(draft, ['Y'], [anonymous(...path)]), true)
+      expectBodyRows(d.wrapper, ['set'])
+      await bodyPreview(d, 0, path, ['Y'], result(base, ['Y']), true)
+      expectBodyRows(d.wrapper, [])
+      expect(d.previewConfigReset).toHaveBeenCalledTimes(2)
+      expect(d.wrapper.findAll('.footer-actions button')).toHaveLength(2)
+      await checkRevision(d, [], ['Y'], true)
+      return
+    }
     const ok = scenario.startsWith('ok-')
+    // C4 preserves the supplied [A,H,B,Y] -> [Y,A,H,B]. A fresh Model diff
+    // visits reasoning.a/b together before thinking: [A,B,H,Y] -> [Y,A,B,H].
+    // Append hits in actual Get order, not button order or a new sort.
     if (scenario.includes('-root')) {
       const after = scenario.endsWith('-after')
       const initial = subscribed(twoLeaves(2, 2, after ? { y: 2 } : {}), {
@@ -3618,8 +3853,10 @@ describe('ConfigDialog', () => {
       if (!ok || scenario === 'ok-root-no-row') await d.area().setValue(withC(2))
       const ids = [...prior, 'A', 'H', 'B']
       const reply = bodyReply(ok ? twoLeaves(1, 1, fields) : withC(1), ids, ok ? [] : [liveC])
+      expect(d.wrapper.find('.banner.error').exists()).toBe(false)
       const before = await d.pick(1, reply, 'H', prior)
       if (!ok) {
+        expectBodyError(d.wrapper, 'config_stale')
         await d.rejected(before)
         return
       }
@@ -3627,11 +3864,14 @@ describe('ConfigDialog', () => {
       expect(d.wrapper.get('.prompt-bar').text()).not.toMatch(/thinking|reasoning/)
       expect(d.state()).toEqual(before)
       await d.answer(true)
+      expect(d.wrapper.find('.banner.error').exists()).toBe(false)
       expect(d.state().raw).toBe(reply.raw_text)
       expect(d.previewConfigReset).toHaveBeenCalledTimes(after ? 2 : 1)
       await checkRevision(d, [], ids, true)
       return
     }
+    // ok-suffix is a structural reverse-suffix probe only: E lacks provider;
+    // thinking.b as H would conflict with the first reasoning.b writer B.
     if (scenario === 'ok-suffix') {
       // Establish B from disclosure rather than seeding a map. c rules out
       // the whole reverse root, but thinking.b can still explain the extra.
@@ -3672,6 +3912,8 @@ describe('ConfigDialog', () => {
       await checkRevision(d, [pin('F', 'y')], ['Y', 'Z'], true)
       return
     }
+    // ok-sibling/ok-other-parent only test incomparable paths: with E=D and
+    // only Y, copying the root then filtering Y would leave no anonymous set.
     const path = ['obj', 'y']
     let selected = path
     let live = path
@@ -3706,6 +3948,7 @@ describe('ConfigDialog', () => {
 
   // Real store and encoder, synthetic WebSocket. Keep the older permutation
   // coverage too: it is not a new requirement to reject reordered replies.
+  // Both [A,k0,k1,H] and [A,H,B,Y] are supplied ledgers, not inferred build order.
   it.each(['ok-siblings', 'ok-after-y'])(
     'resetTargetCannotLeaveOperations: wire %s',
     async (scenario: string): Promise<void> => {
@@ -3745,6 +3988,8 @@ describe('ConfigDialog', () => {
     },
   )
 
+  // Empty/no-blocker conflicts are synthetic, not refresh histories.
+  // ok-refusal injects a protocol rejection; ok-legacy-get starts after Legacy.
   it.each([
     'new-blocked', 'new-no-blocker', 'new-empty', 'new-undo', 'old-same', 'old-preview-empty',
     'ok-preview', 'ok-reedit', 'ok-ready', 'ok-equal', 'ok-legacy-get',
@@ -3805,11 +4050,19 @@ describe('ConfigDialog', () => {
       const rows = [absent, addedRow(pin('F', 'mine'))]
       const success = (raw: string) => ({ ok: true, result: subscribed(raw, { revision: 'r2', changes: rows }) })
       const wrong = scenario === 'new-wrong-success'
+      const conflict = translate('config.editor.subscription.config_conflict')
+      const status = w.wrapper.findAll('.sub-error[role="alert"] > span:last-child')
+      expect(status.length === 1 && status[0]!.text() === conflict).toBe(true)
+      expect(w.wrapper.find('.banner.error, .prompt-bar').exists()).toBe(false)
+      expect(!w.disabled() && w.value() === draft).toBe(true)
       await shortcut('s')
       await w.reply(
         { ...write, content: draft, release_ids: [] },
         wrong ? success(draft) : { ok: false, code: 'config_conflict', error: 'refused' },
       )
+      expectBodyError(w.wrapper, wrong ? 'config_stale' : 'config_conflict')
+      expect(w.selected() === 'ref.json' && !(w.area().element as HTMLTextAreaElement).disabled).toBe(true)
+      expect(w.wrapper.find('.prompt-bar').exists()).toBe(false)
       expect(w.notices.notices).toEqual([])
       expect(w.value()).toBe(draft)
       expect(w.disabled()).toBe(wrong)
@@ -3826,9 +4079,12 @@ describe('ConfigDialog', () => {
         ...write, op: 'preview_config_reset', content: draft, release_ids: [],
         target: { kind: 'items', ids: ['A'], draft_paths: [] },
       }, { ok: true, result: bodyReply(raw, ['A'], [absent, addedRow(leaf('mine'))]) })
+      expect(w.wrapper.find('.banner.error, .prompt-bar').exists()).toBe(false)
+      expect(w.notices.notices.length).toBe(0)
       expect(w.value()).toBe(raw)
       await shortcut('s')
       await w.reply({ ...write, content: raw, release_ids: ['A'] }, success(raw))
+      expect(w.wrapper.find('.banner.error, .prompt-bar').exists()).toBe(false)
       expect(w.notices.notices).toHaveLength(1)
     },
   )
@@ -3842,6 +4098,8 @@ describe('ConfigDialog', () => {
     expect(d.wrapper.findAll('.topbar-right [role="radio"]')[1]!.attributes('aria-checked')).toBe('true')
   }
 
+  // Marks are redacted. ok-zero/one/two probe release IDs by separate writable
+  // Saves, not by inspecting hidden identities or a locked history stack.
   it.each(['new-preview', 'new-save', 'ok-zero', 'ok-one', 'ok-two'])(
     'resetBodyKeepsHistory: %s',
     async (scenario: string): Promise<void> => {
@@ -3872,7 +4130,11 @@ describe('ConfigDialog', () => {
       const locked = scenario.startsWith('new-')
       const save = scenario === 'new-save'
       const bad = addedRow(shown)
+      const hello = d.connection.hello
+      expect(d.wrapper.find('.banner.error').exists()).toBe(false)
       if (save) {
+        expect(middle.history.includes(translate('config.editor.subscription.undo'))).toBe(true)
+        expect(middle.history.includes(translate('config.editor.subscription.redo'))).toBe(true)
         // Deliberately keep both stacks and the pending switch until dispatch.
         d.saveConfigFile.mockResolvedValueOnce(subscribed(firstResult, { revision: 'r2', changes: [bad, kTomb] }))
         await d.wrapper.get('select.profile-select').setValue('ref.json.1.bak')
@@ -3883,12 +4145,36 @@ describe('ConfigDialog', () => {
       } else if (locked) {
         const before = await d.pick(1, bodyReply(second, ids, [bad]), 'K', ['Y'], [3, 4])
         expect(before).toEqual(middle)
+        expectBodyError(d.wrapper, 'config_stale')
         await d.rejected(before)
       }
       expect(d.wrapper.find('.prompt-bar').exists()).toBe(false)
       expect(d.state()).toEqual(middle)
       expect(d.notices.notices).toEqual([])
       expect(d.getConfigFiles).toHaveBeenCalledTimes(1)
+      if (save) {
+        // Redo clears the action error and pending switch. Probe the lock first.
+        const checkFirstFailure = () => {
+          expectBodyError(d.wrapper, 'config_stale')
+          expect(d.connection.hello === hello).toBe(true)
+          expect((d.wrapper.get('select.profile-select').element as HTMLSelectElement).value).toBe('ref.json')
+          expect(d.state()).toEqual(middle)
+          atBodyStep(d, middle)
+          expect(d.wrapper.findAll('.footer-actions button')).toHaveLength(2)
+          expect(d.wrapper.get('.footer-actions button:last-child').attributes('disabled')).toBeDefined()
+          expect((d.area().element as HTMLTextAreaElement).disabled).toBe(false)
+          expect(d.wrapper.find('.prompt-bar').exists()).toBe(false)
+          expect(d.saveConfigFile.mock.calls).toEqual([['ref.json', firstResult, '/work', 'r1', ['Y']]])
+          expect(d.previewConfigReset).toHaveBeenCalledTimes(2)
+          expect(d.getConfigFiles).toHaveBeenCalledTimes(1)
+          expect(d.reloadConfig).not.toHaveBeenCalled()
+          expect(d.selectConfigFile).not.toHaveBeenCalled()
+          expect(d.notices.notices.length).toBe(0)
+        }
+        checkFirstFailure()
+        await shortcut('s')
+        checkFirstFailure()
+      }
       const move = async (key: string, step: BodyState) => {
         await shortcut(key)
         atBodyStep(d, step)
@@ -3929,6 +4215,7 @@ describe('ConfigDialog', () => {
       expect(d.saveConfigFile).toHaveBeenLastCalledWith('ref.json', firstDraft, '/work', 'r3', [])
       expect(d.getConfigFiles).toHaveBeenCalledTimes(2)
       expect(d.notices.notices).toHaveLength(1)
+      expect(d.wrapper.find('.banner.error, .prompt-bar').exists()).toBe(false)
     },
   )
 
