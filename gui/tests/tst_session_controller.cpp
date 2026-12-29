@@ -11,6 +11,7 @@
 #include <QTimer>
 #include <QtTest>
 
+#include <algorithm>
 #include <functional>
 #include <memory>
 
@@ -1695,9 +1696,22 @@ void TestSessionController::observerSnapshotThenBarrierAndReset()
 	snapshot[u"total_messages"_s] = 3;
 	snapshot[u"more_before"_s] = true;
 	f.snapshot[u"snapshot"_s] = snapshot;
-	// Wrapping probe using both fb72fa51 texts, not a captured combined server warning.
-	const QString warning = u"保存冲突，本次更改仅在内存。请先复制未保存内容，勿关闭或更新。"
-	                        u"历史记录损坏，已保留原记录。模型只使用损坏处之后的上下文，较早消息仍可向上翻阅。"_s;
+	// Reproduce the read-only Attach warning from 1b806d29, not a captured frame.
+	const QString conflict = u"保存冲突，本次更改仅在内存。请先复制未保存内容，勿关闭或更新。"_s;
+	const QString barrier = u"历史记录损坏，已保留原记录。模型只使用损坏处之后的上下文，较早消息仍可向上翻阅。"_s;
+	const QString warning = conflict + u'\n' + barrier;
+	const auto matchesRaw = [&](const QString& text) {
+		return text.split(u'\n', Qt::KeepEmptyParts) == QStringList{conflict, barrier};
+	};
+	QVERIFY(matchesRaw(warning));
+	QVERIFY(!matchesRaw(conflict + barrier));
+	QVERIFY(!matchesRaw(conflict + u' ' + barrier));
+	QVERIFY(!matchesRaw(conflict + u"\\n"_s + barrier));
+	QVERIFY(!matchesRaw(conflict + u"\r\n"_s + barrier));
+	QVERIFY(!matchesRaw(conflict + u"\n\n"_s + barrier));
+	QVERIFY(!matchesRaw(barrier + u'\n' + conflict));
+	QVERIFY(!matchesRaw(warning.chopped(1)));
+
 	const auto error = eventFrame(sid, {{u"type"_s, u"error"_s}, {u"text"_s, warning}});
 	const auto reset = eventFrame(sid, {{u"type"_s, u"reset"_s}, {u"messages"_s, QJsonArray{kept}},
 	                                    {u"start_seq"_s, 1}, {u"total_messages"_s, 2}, {u"more_before"_s, true}});
@@ -1759,16 +1773,23 @@ void TestSessionController::observerSnapshotThenBarrierAndReset()
 		return text && text->text == u"Queued";
 	};
 	QVERIFY(queueIntact());
+	const auto errorCount = [](const QStringList& rows) {
+		return std::count_if(rows.cbegin(), rows.cend(), [](const QString& row) { return row.startsWith(u"error:"_s); });
+	};
 	if(early)
 	{
 		QCOMPARE(errors.count(), 0);
 		QVERIFY(f.controller.model().tailError().isEmpty());
+		QCOMPARE(errorCount(render(f.controller.model())), 0);
 		return;
 	}
-	QCOMPARE(errors.count(), 1);
-	QVERIFY(errors.first().first().toString() == warning);
-	QVERIFY(f.controller.model().tailError() == warning);
-	QVERIFY(render(f.controller.model()).endsWith(u"error:"_s + warning));
+	const auto warningIntact = [&] {
+		const auto& model = f.controller.model();
+		const auto rows = render(model);
+		return errors.count() == 1 && matchesRaw(errors.first().first().toString()) && matchesRaw(model.tailError())
+		       && errorCount(rows) == 1 && rows.endsWith(u"error:"_s + warning);
+	};
+	QVERIFY(warningIntact());
 
 	f.olderPage = {messageJson(u"late"_s, u"user"_s, u"Late"_s, true)};
 	auto task = f.controller.loadOlder();
@@ -1791,12 +1812,14 @@ void TestSessionController::observerSnapshotThenBarrierAndReset()
 	QTRY_VERIFY(!f.controller.isBusy());
 	QVERIFY(resetWindow());
 	QVERIFY(queueIntact());
+	QVERIFY(warningIntact());
 
 	f.fake.send(drained);
 	f.fake.send(infoFrame(sid, u"busy"_s));
 	QTRY_VERIFY(f.controller.isBusy());
 	QVERIFY(resetWindow());
 	QVERIFY(f.controller.queued().isEmpty());
+	QVERIFY(warningIntact());
 
 	// Keep the same first id so only the page generation rejects this answer.
 	f.answer(held);
@@ -1813,7 +1836,7 @@ void TestSessionController::observerSnapshotThenBarrierAndReset()
 	QTRY_VERIFY(!f.controller.isBusy());
 	QVERIFY(f.ops() == expectedOps);
 	QCOMPARE(failures.count(), 0);
-	QCOMPARE(errors.count(), 1);
+	QVERIFY(warningIntact());
 	QVERIFY(!f.controller.isLoadingOlder() && f.controller.hasMoreBefore());
 	QCOMPARE(f.controller.loadedStart(), 1);
 	QCOMPARE(f.controller.totalMessages(), 2);
