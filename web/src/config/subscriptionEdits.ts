@@ -342,6 +342,36 @@ function validEntry(row: ConfigFileEntry): boolean {
   )
 }
 
+// Reads can legitimately describe missing files, syntax errors or a non-ready
+// subscription. Validate before the editor publishes any part of the snapshot.
+export function readFilesInfo(
+  info: ConfigFilesInfo,
+  file?: string,
+): ConfigFilesInfo | 'stale' | undefined {
+  if (!object(info) || !Array.isArray(info.files) || !info.files.every(object)) return
+  const selected = info.selected_file
+  if (file !== undefined && file !== selected) return 'stale'
+  if (typeof selected !== 'string' || !selected.trim()) return
+  const files = info.files.map((row) =>
+    row.is_external === undefined ? { ...row, is_external: false } : row,
+  )
+  const matches = files.filter((row) => row.file === selected)
+  const row = matches[0]
+  if (!row || matches.length !== 1) return 'stale'
+  if (!files.every(validEntry)) return
+  if (file === undefined && (!row.active || files.filter((entry) => entry.active).length !== 1)) return
+  if (typeof info.config_dir !== 'string' || typeof info.raw_text !== 'string') return
+  if (!strings(info.project_overrides) || !strings(info.warnings)) return
+  if (typeof info.has_jsonc_override !== 'boolean' || !optionalText(info.env_config_override)) return
+  if (!object(info.env_status) || Object.values(info.env_status).some((flag) => typeof flag !== 'boolean')) return
+  const valid = object(info.parsed) && info.parse_error == null
+  const broken = info.parsed === null && typeof info.parse_error === 'string'
+  if (!valid && !broken) return
+  const edits = info.subscription_edits
+  if (edits != null && (!row.subscription || !validEdits(edits))) return
+  return { ...info, files }
+}
+
 // The wire result is untyped at runtime. Check every field consumed by the editor
 // before it can reach either the warning channel or the selected profile.
 export function saveRow(

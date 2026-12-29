@@ -2,7 +2,7 @@
 
 import { defineStore } from 'pinia'
 import { computed, onScopeDispose, ref, shallowRef, watch } from 'vue'
-import { saveRow } from '../config/subscriptionEdits.ts'
+import { readFilesInfo, saveRow } from '../config/subscriptionEdits.ts'
 import { translate } from '../i18n/index.ts'
 import { RefApi } from '../net/api.ts'
 import {
@@ -317,8 +317,11 @@ export const useConnectionStore = defineStore('connection', () => {
     return reloadingCount > 0 ? 'ignored' : 'external'
   }
 
-  function getConfigFiles(file?: string, cwd?: string): Promise<ConfigFilesInfo> {
-    return getApi().getConfigFiles(file, cwd)
+  async function getConfigFiles(file?: string, cwd?: string): Promise<ConfigFilesInfo> {
+    const info = readFilesInfo(await getApi().getConfigFiles(file, cwd), file)
+    if (info === 'stale') throw new RefError('Invalid configuration selection', 'config_stale')
+    if (!info) throw new RefError('Invalid configuration snapshot')
+    return info
   }
 
   function previewConfigReset(

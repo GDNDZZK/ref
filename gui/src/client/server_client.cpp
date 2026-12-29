@@ -275,7 +275,20 @@ QCoro::Task<Result<proto::ReloadConfigResult>> ServerClient::reloadConfig(std::o
 
 QCoro::Task<Result<proto::ConfigFilesInfo>> ServerClient::getConfigFiles(std::optional<QString> file, std::optional<QString> cwd)
 {
-	co_return asResult(co_await request(proto::request::getConfigFiles(file, cwd)), proto::parseConfigFilesResult);
+	const auto response = co_await request(proto::request::getConfigFiles(file, cwd));
+	if(response)
+	{
+		// Fields::value would conflate an omitted parsed field with explicit null.
+		const auto parsed = response->value(u"parsed"_s);
+		const auto error = response->value(u"parse_error"_s);
+		const bool valid = parsed.isObject() && (error.isUndefined() || error.isNull());
+		const bool broken = parsed.isNull() && error.isString();
+		if(!valid && !broken)
+		{
+			co_return std::unexpected(Failure(u"invalid configuration snapshot"_s));
+		}
+	}
+	co_return asResult(response, proto::parseConfigFilesResult);
 }
 
 QCoro::Task<Result<proto::ConfigResetPreview>> ServerClient::previewConfigReset(
