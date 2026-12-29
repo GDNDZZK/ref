@@ -2045,7 +2045,7 @@ fn undo_prefix(
         window_start
     } else {
         let seq = match mid {
-            Some(id) => store.message_seq(sid, id),
+            Some(id) => store.message_seq(sid, id, Some(window_start)),
             None => store.last_human_seq_before(sid, window_start),
         };
         let missing = if mid.is_some() {
@@ -2067,21 +2067,11 @@ fn undo_prefix(
     if epoch > start || start > target || window_start - start != range.messages.len() as u64 {
         return Err(UNDO_CHANGED.into());
     }
-    if epoch != 0 {
-        let valid = if start == epoch {
-            range.messages.first().is_some_and(is_summary)
-        } else {
-            // A bad row hid the epoch boundary from the returned suffix.
-            store
-                .load_messages_range_strict(sid, epoch, epoch.checked_add(1).ok_or(UNDO_CHANGED)?)
-                .map_err(|_| UNDO_CHANGED)?
-                .messages
-                .first()
-                .is_some_and(is_summary)
-        };
-        if !valid {
-            return Err(UNDO_CHANGED.into());
-        }
+    if (epoch != 0 && range.first_summary != Some(true))
+        || (start > epoch) != range.dup_anchor.is_some()
+        || range.dup_anchor.as_ref().is_some_and(|m| parse_anchor(&m.id) != start.checked_sub(1))
+    {
+        return Err(UNDO_CHANGED.into());
     }
     let i = usize::try_from(target - start).map_err(|_| UNDO_CHANGED)?;
     if !previous_epoch && undo_index(&range.messages, mid) != Some(i) {
@@ -2101,6 +2091,8 @@ struct UndoSnapshot {
     window: u64,
     barrier: bool,
     floor: u64,
+    base: Arc<crate::store::TextBase>,
+    anchor: Option<String>,
     ids: Vec<String>,
     current: Option<(usize, Message)>,
     run: Option<u64>,
@@ -2111,6 +2103,16 @@ impl UndoSnapshot {
     fn capture(st: &SessionState, mid: Option<&str>) -> Result<Self, ApiError> {
         if !st.queue.is_empty() {
             return Err("Process or remove queued messages before undo.".into());
+        }
+        if mid.is_some_and(|id| st.unique_mid(id).is_none()) {
+            return Err(MESSAGE_GONE.into());
+        }
+        if !page_disjoint(st, &[]) || st.history_barrier != st.dup_anchor.is_some()
+            || st.dup_anchor.as_ref().is_some_and(|m| {
+                st.window_start_seq == 0 || parse_anchor(&m.id) != st.window_start_seq.checked_sub(1)
+            })
+        {
+            return Err(UNDO_CHANGED.into());
         }
         let index = undo_index(&st.messages, mid);
         let window = st.window_start_seq;
@@ -2133,6 +2135,8 @@ impl UndoSnapshot {
             window,
             barrier: st.history_barrier,
             floor,
+            base: st.text_base.clone(),
+            anchor: st.dup_anchor.as_ref().map(|m| m.id.clone()),
             ids,
             current: index.map(|i| (i, st.messages[i].clone())),
             run: st.run.as_ref().map(|r| r.id),
@@ -2146,6 +2150,8 @@ impl UndoSnapshot {
             || st.window_start_seq != self.window
             || st.history_barrier != self.barrier
             || st.text_base.floor() != self.floor
+            || !Arc::ptr_eq(&self.base, &st.text_base)
+            || st.dup_anchor.as_ref().map(|m| &m.id) != self.anchor.as_ref()
         {
             return false;
         }
@@ -2182,7 +2188,8 @@ async fn undo(
     let mid = message_id.as_deref();
     let check = |st: &SessionState| -> Result<(), ApiError> {
         check_restore_authority(conn, st)?;
-        if !same_live(hub, &s, st) || hub.loadable_session(&s.id).is_err()
+        if !same_live(hub, &s, st)
+            || !matches!(hub.loadable_session(&s.id), Ok(Some(now)) if Arc::ptr_eq(&s, &now))
             || crate::ops::update_held(hub, &s, st)
         {
             return Err(UNDO_CHANGED.into());
@@ -2195,6 +2202,21 @@ async fn undo(
         UndoSnapshot::capture(&st, mid)?
     };
     let window = snapshot.window;
+    let check_run = || -> Result<(), ApiError> {
+        let st = s.lock();
+        check(&st)?;
+        if !snapshot.unchanged(&st, mid, None) || st.run.as_ref().map(|r| r.id) != snapshot.run {
+            return Err(UNDO_CHANGED.into());
+        }
+        Ok(())
+    };
+    // Even an explicit in-memory target can delete a different message
+    // whose ID is still occupied in the frozen prefix.
+    let clear = || prefix_clear(&hub.store, &session_id, window, snapshot.ids.clone());
+    if !clear().await {
+        return Err(UNDO_CHANGED.into());
+    }
+    check_run()?;
     let previous = mid.is_some() && matches!(&snapshot.current, Some((0, _)));
     let reload = window > 0 && !snapshot.barrier && (previous || snapshot.current.is_none());
     let read = || {
@@ -2207,15 +2229,7 @@ async fn undo(
     };
     let prefix = if reload {
         let result = read().await;
-        {
-            let st = s.lock();
-            check(&st)?;
-            if !snapshot.unchanged(&st, mid, None)
-                || st.run.as_ref().map(|r| r.id) != snapshot.run
-            {
-                return Err(UNDO_CHANGED.into());
-            }
-        }
+        check_run()?;
         Some(result.map_err(|_| UNDO_CHANGED)??)
     } else {
         None
@@ -2225,6 +2239,11 @@ async fn undo(
         return Err(UNDO_CHANGED.into());
     }
     let (seq, index, target) = if let Some((_, seq, range)) = &prefix {
+        if range.writable_start < snapshot.base.id_floor() || *seq < snapshot.base.id_floor()
+            || range.messages.iter().any(|m| snapshot.base.ambiguous(&m.id))
+        {
+            return Err(UNDO_CHANGED.into());
+        }
         if *seq < snapshot.floor {
             return Err(attachment_error(Failure::Unavailable));
         }
@@ -2243,12 +2262,17 @@ async fn undo(
     };
     drop(ids);
     let restored = restore_prompt(hub, target, false).await;
-    check(&s.lock())?;
+    if !clear().await {
+        return Err(UNDO_CHANGED.into());
+    }
+    check_run()?;
     let prefix = if let Some((epoch, _, range)) = prefix {
         let (start, seal) = (range.writable_start, range.seal);
+        let first_summary = range.first_summary;
+        let anchor = range.dup_anchor.as_ref().map(|m| m.id.clone());
         drop(range);
         let result = read().await;
-        check(&s.lock())?;
+        check_run()?;
         let (next_epoch, next_seq, next) = result
             .map_err(|_| UNDO_CHANGED)?
             .map_err(|_| UNDO_CHANGED)?;
@@ -2256,6 +2280,9 @@ async fn undo(
             || next_seq != seq
             || next.writable_start != start
             || next.seal != seal
+            || next.first_summary != first_summary
+            || next.dup_anchor.as_ref().map(|m| &m.id) != anchor.as_ref()
+            || next_seq < snapshot.base.id_floor() || next.writable_start < snapshot.base.id_floor()
         {
             return Err(UNDO_CHANGED.into());
         }
@@ -2264,10 +2291,12 @@ async fn undo(
         None
     };
 
+    let install_window = prefix.as_ref().map_or(window, |(_, range)| range.writable_start);
     let validate = |st: &SessionState, removed| -> Result<(), ApiError> {
         check(st)?;
         if !snapshot.unchanged(st, mid, removed)
             || seq < st.text_base.floor()
+            || seq < st.text_base.id_floor() || install_window < st.text_base.id_floor()
         {
             return Err(UNDO_CHANGED.into());
         }
@@ -2307,6 +2336,7 @@ async fn undo(
             st.messages = range.messages;
             st.window_start_seq = range.writable_start;
             st.history_barrier = range.writable_start > epoch;
+            st.dup_anchor = range.dup_anchor;
             st.fresh_goal_text = None;
         } else if let Some((_, _, candidate, _)) = &st.fresh_goal_text
             && st.messages[index..].iter().any(|m| &m.id == candidate)
@@ -2321,9 +2351,9 @@ async fn undo(
             hub.emit(&s.id, ref_proto::SessionEvent::Error { text: HISTORY_BARRIER.into() });
         }
         hub.emit_info(&st);
+        crate::ops::persist_locked(hub, &s, &st, false);
         reply
     };
-    crate::ops::persist(hub, &s);
     Ok(reply)
 }
 
