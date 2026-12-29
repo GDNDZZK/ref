@@ -4296,6 +4296,86 @@ private slots:
 		QVERIFY(f.editor.subscriptionChanges().isEmpty());
 	}
 
+	void previewFailureIsNotSave_data()
+	{
+		scenarios({"config_commit_unknown", "invalid_reset", "empty", "future", "success"});
+	}
+
+	void previewFailureIsNotSave()
+	{
+		QFETCH(QString, scenario);
+		ResetFixture f;
+		auto& e = f.editor;
+		const auto x = change(u"x"_s, u"X"_s);
+		const auto y = change(u"y"_s, u"Y"_s);
+		f.load(uR"({"x":1,"y":2})"_s, {x, y});
+		f.script.preview = e.rawText();
+		f.script.previewChanges = {y};
+		f.adopt(f.pick(u"X"_s), {u"X"_s});
+		const auto target = f.pick(u"Y"_s);
+		QVERIFY(target.value(u"available"_s).toBool());
+		const auto draft = e.rawText();
+		const auto marks = e.subscriptionChanges();
+		const auto serial = e.draftSerial();
+		const bool undo = e.canUndoReset(), redo = e.canRedoReset();
+		const auto count = f.fake.requests().size();
+		QSignalSpy replaced(&e, &Editor::draftReplaced);
+		QSignalSpy saved(&e, &Editor::saved);
+		QSignalSpy failed(&e, &Editor::saveFailed);
+		QSignalSpy toast(&e, &Editor::toastRequested);
+		const bool success = scenario == "success"_L1;
+		const auto expected = scenario == "invalid_reset"_L1
+		    ? u"This change cannot be reset separately. Check the draft or reset the entire block."_s
+		    : u"Configuration is stale or unavailable. Keep a copy of your draft and reload."_s;
+		bool unexpected = false;
+		const auto observer = connect(&e, &Editor::errorTextChanged, this, [&] {
+			unexpected |= !e.errorText().isEmpty() && e.errorText() != expected;
+		});
+		const auto answer = f.fake.onRequest;
+		const auto restore = qScopeGuard([&] { disconnect(observer); f.fake.onRequest = answer; });
+		f.fake.onRequest = [&](const QJsonObject& request) {
+			if(request.value(u"op"_s).toString() != "preview_config_reset"_L1)
+			{
+				answer(request);
+				return;
+			}
+			QJsonObject frame{{u"kind"_s, u"response"_s}, {u"id"_s, request.value(u"id"_s)}, {u"ok"_s, success}};
+			if(success)
+			{
+				frame.insert(u"result"_s, QJsonObject{{u"file"_s, f.file}, {u"revision"_s, f.stub.revision(f.file)},
+				             {u"raw_text"_s, draft}, {u"release_ids"_s, QJsonArray{u"X"_s, u"Y"_s}}, {u"changes"_s, QJsonArray{}}});
+			}
+			else
+			{
+				frame.insert(u"error"_s, u"preview-marker"_s);
+				frame.insert(u"code"_s, scenario == "empty"_L1 ? u""_s : scenario);
+			}
+			f.fake.send(frame);
+		};
+		e.resetOverrides(target, false);
+		QTRY_VERIFY(!e.isLoading() && f.fake.requests().size() == count + 1);
+		f.fake.onRequest = answer;
+		const auto request = f.fake.requests().last();
+		QVERIFY(request.value(u"op"_s).toString() == "preview_config_reset"_L1);
+		QVERIFY(request.value(u"release_ids"_s).toArray() == f.prior && request.value(u"content"_s).toString() == draft);
+		QVERIFY(e.canEdit() && e.isDirty() && !e.isBusy() && e.resetReview().isEmpty());
+		QVERIFY(saved.isEmpty() && failed.isEmpty() && toast.isEmpty() && f.calls(u"save_config_file"_s) == 0);
+		QVERIFY(!unexpected && e.rawText() == draft);
+		if(success)
+		{
+			QVERIFY(replaced.size() == 1 && e.errorText().isEmpty() && e.draftSerial() != serial);
+			f.prior.append(u"Y"_s);
+		}
+		else
+		{
+			QVERIFY(replaced.isEmpty() && e.errorText() == expected && e.draftSerial() == serial);
+			QVERIFY(e.subscriptionChanges() == marks && e.canUndoReset() == undo && e.canRedoReset() == redo);
+		}
+		f.saveDraft();
+		QVERIFY(saved.size() == 1 && failed.isEmpty() && f.calls(u"save_config_file"_s) == 1);
+		QVERIFY(f.fake.requests().last().value(u"release_ids"_s).toArray() == f.prior);
+	}
+
 	void resetReviewIsSingleUse()
 	{
 		EditorFixture f;
