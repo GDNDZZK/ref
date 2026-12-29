@@ -3531,6 +3531,192 @@ private slots:
 		f.receipt({f.x}, true);
 	}
 
+	// Here new means accepted (or offered for confirmation) even after the body gates.
+	void resetProjectionDelta_data()
+	{
+		scenarios({"new-d-scalar", "new-d-array", "new-d-null", "ok-d-parent", "ok-d-object",
+		           "new-opaque-sealed", "ok-opaque-open", "ok-opaque-descendant",
+		           "new-revive-whole", "new-revive-whole-save", "ok-revive-leaf", "ok-revive-leaf-save",
+		           "ok-revive-empty", "ok-revive-rules", "ok-revive-put", "ok-revive-set",
+		           "new-owner-set", "new-owner-set-save", "new-owner-added", "new-owner-added-save",
+		           "ok-owner", "ok-owner-save", "new-owner-known", "new-owner-known-save"});
+	}
+
+	void resetProjectionDelta()
+	{
+		QFETCH(QString, scenario);
+		BodyFixture f;
+		auto& e = f.editor;
+		const bool ok = scenario.startsWith(u"ok-"_s);
+		const bool save = scenario.endsWith(u"-save"_s);
+		const auto group = scenario.section(u'-', 1, 1);
+		const bool known = scenario.startsWith(u"new-owner-known"_s);
+		const auto fresh = save ? u"F"_s : QString();
+		const auto z = change(u"z"_s, u"Z"_s);
+		QString base, draft, result;
+		QJsonArray initial, rows;
+		QString target = u"Y"_s;
+		QJsonArray released{u"Y"_s};
+
+		if(group == "d"_L1)
+		{
+			// Only an object in the sent draft permits deleting p.n. Replacing p
+			// with a scalar instead yields an anonymous Put at p, not a child op.
+			base = uR"({"obj":{"p":{"n":2},"y":2}})"_s;
+			initial = {pinAt({u"obj"_s, u"p"_s, u"n"_s}, u"X"_s), pinAt({u"obj"_s, u"y"_s}, u"Y"_s)};
+			auto value = u"3"_s;
+			if(scenario == "new-d-array"_L1) value = u"[]"_s;
+			if(scenario == "new-d-null"_L1) value = u"null"_s;
+			if(scenario == "ok-d-object"_L1) value = u"{}"_s;
+			draft = uR"({"obj":{"p":%1,"y":2}})"_s.arg(value);
+			const bool parent = scenario == "ok-d-parent"_L1;
+			result = parent ? uR"({"obj":{"p":3,"y":1}})"_s : uR"({"obj":{"p":{},"y":1}})"_s;
+			rows = {parent ? pinAt({u"obj"_s, u"p"_s}, {}) : hiddenChange(u"X"_s)};
+		}
+		else if(group == "opaque"_L1)
+		{
+			// Capacity controls only: a surviving agent root seals every alias
+			// below it; agent.b.hidden does not seal its siblings.
+			base = u"{}"_s;
+			initial = {f.h, f.k};
+			target = u"K"_s;
+			released = {u"H"_s, u"K"_s};
+			if(scenario == "ok-opaque-open"_L1)
+			{
+				draft = uR"({"mode":{},"provider":{},"mcp":{}})"_s;
+			}
+			else if(scenario == "ok-opaque-descendant"_L1)
+			{
+				draft = uR"({"agent":{"b":{"hidden":true}},"mode":{},"provider":{},"mcp":{}})"_s;
+				rows.append(withKind(pinAt({u"agent"_s, u"b"_s, u"hidden"_s}, {}), u"added"_s));
+			}
+			else
+			{
+				draft = uR"({"agent":{},"mode":{},"provider":{},"mcp":{}})"_s;
+				rows.append(withKind(change(u"agent"_s), u"added"_s));
+			}
+			for(const auto& key : {u"mcp"_s, u"mode"_s, u"provider"_s})
+				rows.append(withKind(change(key), u"added"_s));
+			result = draft;
+		}
+		else if(group == "revive"_L1)
+		{
+			// Delete x, then refresh away x upstream. A nonempty plain object
+			// splits into fresh leaves. Without refresh, scalar x:1 permits set.
+			const bool rules = scenario == "ok-revive-rules"_L1;
+			const bool put = scenario == "ok-revive-put"_L1;
+			const auto pin = rules ? change(u"tools"_s, u"U"_s) : f.x;
+			auto old = f.h;
+			if(rules) old = withKind(pin, u"removed"_s);
+			if(put) old = withKind(pin, u"added"_s);
+			base = put ? uR"({"x":2,"y":2})"_s : uR"({"y":2})"_s;
+			initial = {old, f.y};
+			auto field = uR"("x":{"a":3})"_s;
+			if(rules) field = uR"("tools":{"t":true})"_s;
+			if(scenario == "ok-revive-empty"_L1) field = uR"("x":{})"_s;
+			draft = uR"({%1,"y":2})"_s.arg(field);
+			result = uR"({%1,"y":1})"_s.arg(field);
+			const auto row = scenario.startsWith(u"ok-revive-leaf"_s) ? pinAt({u"x"_s, u"a"_s}, fresh) : pin;
+			rows = {scenario == "ok-revive-set"_L1 ? row : withKind(row, u"added"_s)};
+		}
+		else if(known)
+		{
+			base = uR"({"y":2,"z":2})"_s;
+			initial = {f.h, f.y, z};
+			draft = uR"({"x":4,"y":1,"z":2})"_s;
+			target = u"Z"_s;
+			released = {u"Y"_s, u"Z"_s};
+			result = uR"({"x":4,"y":1,"z":1})"_s;
+			rows = {change(u"x"_s, fresh)};
+		}
+		else
+		{
+			// X need not survive, but a surviving operation at n must keep X.
+			const auto x = change(u"n"_s, u"X"_s);
+			base = uR"({"n":2,"y":2})"_s;
+			initial = {x, f.y};
+			draft = uR"({"n":3,"y":2})"_s;
+			result = uR"({"n":3,"y":1})"_s;
+			const auto row = ok ? x : change(u"n"_s, fresh);
+			rows = {scenario.startsWith(u"new-owner-added"_s) ? withKind(row, u"added"_s) : row};
+		}
+
+		const auto checkRows = [&](const QJsonArray& expected) {
+			const auto marks = e.subscriptionChanges();
+			QCOMPARE(marks.size(), expected.size());
+			for(qsizetype i = 0; i < expected.size(); ++i)
+			{
+				const auto row = expected.at(i).toObject();
+				const auto mark = marks.at(i).toMap();
+				const auto path = row.value(u"path"_s).toVariant().toStringList();
+				QVERIFY(mark.contains(u"path"_s));
+				QCOMPARE(mark.value(u"path"_s).toStringList(), path);
+				QCOMPARE(mark.value(u"kind"_s).toString(), row.value(u"kind"_s).toString());
+				QCOMPARE(mark.value(u"blocked"_s), QVariant(false));
+				const auto item = mark.value(u"target"_s).toMap();
+				QVERIFY(item.value(u"available"_s).toBool());
+				if(row.contains(u"id"_s))
+					f.checkTarget(item, {row.value(u"id"_s).toString()});
+				else
+					f.checkTarget(item, {}, {QVariant(path)});
+			}
+		};
+		f.load(base, initial);
+		QCOMPARE(e.rawText(), base);
+		checkRows(initial);
+		if(known)
+		{
+			// Learn the hidden owner's literal path only by installing a real preview.
+			const auto first = uR"({"x":3,"y":2,"z":2})"_s;
+			e.setRawText(first);
+			QCOMPARE(e.rawText(), first);
+			QVERIFY(e.isDirty() && e.parseError().isEmpty());
+			f.script.preview = uR"({"x":3,"y":1,"z":2})"_s;
+			f.script.previewChanges = {f.x, z};
+			f.selectId(u"Y"_s, {u"Y"_s});
+			QCOMPARE(e.rawText(), f.script.preview);
+			checkRows({f.x, z});
+		}
+		e.setRawText(draft);
+		QCOMPARE(e.rawText(), draft);
+		QVERIFY(e.isDirty() && e.canEdit() && e.parseError().isEmpty() && e.errorText().isEmpty());
+		QVERIFY(e.resetReview().isEmpty());
+		QCOMPARE(f.prior, known ? QJsonArray{u"Y"_s} : QJsonArray{});
+		QCOMPARE(f.calls(f.previewOp), int(known));
+		QCOMPARE(f.calls(f.saveOp), 0);
+		if(save)
+		{
+			rows.append(known ? z : f.y);
+			QString failure;
+			const auto listener = connect(&e, &Editor::saveFailed, &e, [&] { failure = e.errorText(); });
+			f.receipt(rows, ok);
+			disconnect(listener);
+			QCOMPARE(f.calls(f.previewOp), int(known));
+			if(!ok) QCOMPARE(failure, u"Save outcome unknown. Keep a copy and reload before retrying."_s);
+			QCOMPARE(e.rawText(), ok ? draft : base);
+			checkRows(ok ? rows : initial);
+			return;
+		}
+
+		f.script.preview = result;
+		f.script.previewChanges = rows;
+		const int extra = ok && group == "opaque"_L1 ? 1 : 0;
+		f.selectId(target, released, ok, extra, extra);
+		QCOMPARE(f.calls(f.previewOp), int(known) + 1 + extra);
+		QVERIFY(e.resetReview().isEmpty() && e.canEdit() && e.isDirty());
+		QCOMPARE(e.rawText(), ok ? result : draft);
+		if(ok)
+		{
+			QVERIFY(e.errorText().isEmpty() && e.canUndoReset());
+			checkRows(rows);
+		}
+		else
+		{
+			QCOMPARE(e.errorText(), u"Configuration is stale or unavailable. Keep a copy of your draft and reload."_s);
+			f.checkTarget(f.pick(target), {target});
+		}
+	}
+
 	void previewChecksReusedRemoval_data()
 	{
 		scenarios({"remove", "remove-model", "model", "retry", "absent", "array-index", "set", "added", "case",
