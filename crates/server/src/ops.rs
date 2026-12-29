@@ -2300,7 +2300,13 @@ pub(crate) mod tests {
         let d = clock.deadline();
         rt.shutdown_timeout(d.saturating_duration_since(Instant::now()));
         let expired = Instant::now() >= d;
-        if let Err(failure) = result { std::panic::resume_unwind(failure); }
+        if let Err(failure) = result {
+            if expired {
+                use std::io::Write;
+                let _ = writeln!(std::io::stderr(), "driver: work failed; shutdown deadline exceeded");
+            }
+            std::panic::resume_unwind(failure);
+        }
         assert!(!expired, "driver shutdown deadline");
     }
 
@@ -2416,11 +2422,21 @@ pub(crate) mod tests {
                 assert_eq!(p.count(Point::ConfigWork), 0);
                 assert_eq!(p.count(Point::ConfigSkipped), 0);
             }).catch_unwind().await;
-            if stage.is_err() { c.kill.cancel(); }
+            let stage_failed = stage.is_err();
+            if stage_failed { c.kill.cancel(); }
             let released = release.send(()).is_ok();
-            let joined = join_driver(&mut blocker, mark, &clock, || c.kill.cancel()).await;
-            assert!(joined && released, "blocking fixture");
-            assert!(stage.is_ok(), "queued cancellation");
+            let driver = AssertUnwindSafe(join_driver(&mut blocker, mark, &clock, || c.kill.cancel()))
+                .catch_unwind().await;
+            let joined = matches!(driver, Ok(true));
+            if let Err(failure) = stage {
+                use std::io::Write;
+                let _ = writeln!(std::io::stderr(),
+                    "queued cancellation failed first: driver_failed={} released={released} joined={joined}",
+                    driver.is_err());
+                std::panic::resume_unwind(failure);
+            }
+            if let Err(failure) = driver { std::panic::resume_unwind(failure); }
+            assert!(joined && released, "blocking fixture: joined={joined} released={released}");
             assert!(timeout(SESSION_STOP_WAIT, hub.config_files_lock.lock()).await.is_ok());
             assert_eq!(p.count(Point::ConfigWait), 1);
             assert_eq!(p.count(Point::ConfigSkipped), 1);
@@ -2579,10 +2595,17 @@ pub(crate) mod tests {
             winner
         }).catch_unwind().await;
         // Kill inside the poll already past check_attach, never before Candidate.
-        if cancel || stage.is_err() { a.kill.cancel(); }
+        let stage_failed = stage.is_err();
+        if cancel || stage_failed { a.kill.cancel(); }
         drop(release);
-        let result = join_driver(&mut first, mark, &clock, || a.kill.cancel()).await;
-        let winner = stage.ok().expect("winner stage");
+        let driver = AssertUnwindSafe(join_driver(&mut first, mark, &clock, || a.kill.cancel()))
+            .catch_unwind().await;
+        let winner = stage.unwrap_or_else(|failure| {
+            use std::io::Write;
+            let _ = writeln!(std::io::stderr(), "winner stage failed first: driver_failed={}", driver.is_err());
+            std::panic::resume_unwind(failure);
+        });
+        let result = driver.unwrap_or_else(|failure| std::panic::resume_unwind(failure));
         if cancel {
             assert!(result.is_err_and(|e| e == "Connection closed."));
         } else {
