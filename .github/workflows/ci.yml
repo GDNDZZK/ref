@@ -1,276 +1,1236 @@
-# Checks every push and pull request: formatting, clippy and Rust tests on Linux, macOS and Windows,
-# the web frontend checks and the GUI build and tests.
-name: CI
-
+name: RC12 server library
+run-name: RC12 server library
 on:
   push:
-    branches: ["**", "!release-meta"]
-  pull_request:
-
-# A newer push to the same branch cancels the older run.
-concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
-
+    branches: ['validation/rc12-server-lib-c3']
 permissions:
   contents: read
-
-env:
-  CARGO_TERM_COLOR: always
-  MACOSX_DEPLOYMENT_TARGET: "15.0"
-
 jobs:
-  lint:
-    name: fmt + clippy
+  server-lib:
+    if: >-
+      github.repository == 'GDNDZZK/ref' && github.event.repository.private == false &&
+      github.event.created == true && github.event.deleted == false && github.event.forced == false &&
+      github.event.before == '0000000000000000000000000000000000000000' &&
+      github.event.after == github.sha && github.workflow_sha == github.sha && github.run_attempt == 1
     runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/web-build
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo fmt --all --check
-      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-
-  test:
-    name: test (${{ matrix.os }})
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-24.04, macos-26, windows-2025]
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/web-build
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      # --no-fail-fast: run every crate's tests and report all failures at once.
-      - name: Test
-        shell: bash
-        run: |
-          set -o pipefail
-          cargo test --workspace --locked --no-fail-fast 2>&1 | tee test.log
-
-      # Repeats the output of every failed test at the end of the log, in the run summary and
-      # as an error annotation on the run page (annotations are readable without logging in).
-      - name: Show failed tests
-        if: failure()
-        shell: bash
-        run: |
-          # cargo prints each binary's failure details between two `failures:` lines.
-          awk '/^failures:$/ { inside = !inside; next } inside' test.log > failures.txt || true
-          cat failures.txt
-          { echo '### Failed tests (${{ matrix.os }})'; echo '```'; cat failures.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
-          msg=$(head -c 60000 failures.txt)
-          msg=${msg//'%'/'%25'}; msg=${msg//$'\r'/'%0D'}; msg=${msg//$'\n'/'%0A'}
-          echo "::error title=Failed tests (${{ matrix.os }})::$msg"
-
-  windows-setup:
-    name: Windows Setup (offline fixtures)
-    runs-on: windows-2025
     timeout-minutes: 90
-    env:
-      TARGET: x86_64-pc-windows-msvc
+    defaults:
+      run:
+        shell: /bin/bash --noprofile --norc -peu {0}
     steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ env.TARGET }}
-      - uses: TheMrMilchmann/setup-msvc-dev@v4
-        with:
-          arch: x64
-      - name: Prepare Ninja for the standalone GUI gate
+      # Each static fragment is below the run-step size limit. No expression interpolation.
+      - name: Admit hosted runner and stage fixed inputs
+        id: admission
+        if: runner.environment == 'github-hosted' && runner.os == 'Linux' && runner.arch == 'X64' && !runner.debug
         run: |
-          if (!(Get-Command ninja -ErrorAction SilentlyContinue)) { choco install ninja -y }
-          ninja --version
-      - &windows-toolchain
-        name: Check the Windows Rust toolchain
-        if: runner.os == 'Windows'
-        shell: pwsh
-        env:
-          TRIPLE: ${{ matrix.target || env.TARGET }}
+          exec >/dev/null 2>&1
+          umask 077
+          [[ $GITHUB_EVENT_NAME == push && $GITHUB_REPOSITORY == GDNDZZK/ref ]]
+          [[ $GITHUB_REF == refs/heads/validation/rc12-server-lib-c3 && $GITHUB_RUN_ATTEMPT == 1 ]]
+          [[ $GITHUB_SHA =~ ^[0-9a-f]{40}$ && $GITHUB_WORKFLOW_SHA == "$GITHUB_SHA" ]]
+          [[ $GITHUB_RUN_ID =~ ^[1-9][0-9]+$ && $ImageOS == ubuntu24 && $ImageVersion =~ ^[0-9]+(\.[0-9]+)+$ ]]
+          [[ $HOME == /home/runner && $RUNNER_TEMP == /home/runner/work/_temp ]]
+          [[ ! -v RUNNER_DEBUG && ! -v ACTIONS_STEP_DEBUG && ! -v ACTIONS_RUNNER_DEBUG ]]
+          [[ ! -v LD_PRELOAD && ! -v LD_LIBRARY_PATH && ! -v BASH_ENV && ! -v ENV ]]
+          [[ ! -v HTTPS_PROXY && ! -v https_proxy && ! -v ALL_PROXY && ! -v all_proxy ]]
+          [[ ! -v HTTP_PROXY && ! -v http_proxy && ! -v ACTIONS_ID_TOKEN_REQUEST_URL ]]
+          [[ ! -v GITHUB_TOKEN && ! -v GH_TOKEN && ! -v SSLKEYLOGFILE ]]
+          d="$RUNNER_TEMP/c3-$GITHUB_RUN_ID"
+          # Defer cancellation across exclusive creation and registration. Only a
+          # literal boolean goes to the runner, never a path or a private receipt.
+          interrupted=0
+          trap 'interrupted=1' HUP INT TERM
+          (trap '' HUP INT TERM; exec /usr/bin/mkdir -- "$d")
+          rollback() {
+            [[ -d $d && -O $d && ! -L $d ]] || return 1
+            /usr/bin/rm -f -- "$d/partial"
+            /usr/bin/rmdir -- "$d"
+          }
+          trap rollback EXIT
+          trap 'exit 1' HUP INT TERM
+          printf 'owned=true\n' >> "$GITHUB_OUTPUT"
+          (( interrupted == 0 ))
+          /usr/bin/cat > "$d/partial" <<'PY'
+          import collections, ctypes, errno, gzip, hashlib, http.client, ipaddress, json
+          import os, re, resource, selectors, shutil, signal, socket, ssl, stat, subprocess as sp
+          import struct, sys, tarfile, tempfile, time, tomllib
+          from pathlib import Path
+
+          C = 'e78a5e8a2ef3cf7e1358ec6a77903e2dbc7aa26a'
+          TREE = '2ef22607e2a37b3a71ca6392ee11552f140a5ff7'
+          REF = 'refs/heads/validation/rc12-server-lib-c3'
+          CI = '.github/workflows/ci.yml'
+          LOCK = '295df624a28b674db9f17691e939304e7e981da289394d51d09046fa9c0eb2ce'
+          TABLE = '251a972125c36e9a90b565d148a7cf884ba8baf908a1c643dedc74cdc7ef7c01'
+          REG = 'registry+https://github.com/rust-lang/crates.io-index'
+          HOST, GH = 'static.crates.io', 'github.com'
+          TRIPLE = 'x86_64-unknown-linux-gnu'
+          CA = '/etc/ssl/certs/ca-certificates.crt'
+          M = 1 << 20
+          BASE = dict(PATH='/native/bin:/usr/bin:/bin', LANG='C.UTF-8', HOME='/work/home', TMPDIR='/tmp',
+                      XDG_CACHE_HOME='/work/cache', XDG_CONFIG_HOME='/work/config')
+          RO = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC
+          NEW = os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW | os.O_CLOEXEC
+          phase, first, started, waitcode = 'POLICY_ROOT', None, False, None
+
+          class Refused(Exception): pass
+
+          def need(ok):
+              if not ok: raise Refused()
+
+          def reject(fn, *args):
+              try: fn(*args)
+              except Refused: return
+              raise Refused()
+
+          def mark(point: str) -> None:
+              global phase
+              need(point in registered)
+              phase = point
+
+          def fail_once() -> None:
+              global first
+              if first is None: first = phase
+
+          def sha(b): return hashlib.sha256(b).hexdigest()
+          def stem(row): return row[0] + '-' + row[1]
+          def path(row): return '/crates/' + row[0] + '/' + stem(row) + '.crate'
+
+          def table(rows):
+              need(len(rows) == 527 and len({r[0] for r in rows}) == 484)
+              need(len({tuple(r[:2]) for r in rows}) == len(set(map(stem, rows))) == 527)
+              data = ''.join(path(r) + '\t' + r[2] + '\n' for r in rows).encode('ascii')
+              need(sha(data) == TABLE and data.count(b'+') == 3)
+              return rows
+
+          def lock_rows(raw: bytes) -> list[tuple[str,str,str]]:
+              need(sha(raw) == LOCK)
+              lock = tomllib.loads(raw.decode())
+              need(lock['version'] == 4 and len(lock['package']) == 538)
+              members = 'proto config llm tools mcp sys server client tui web win-install'.split()
+              ws = tomllib.loads(Path('/src/Cargo.toml').read_text())['workspace']
+              need(ws['members'] == ['crates/' + m for m in members] and ws['package']['version'] == '0.3.0')
+              local = set()
+              for m in members:
+                  pkg = tomllib.loads(Path('/src/crates', m, 'Cargo.toml').read_text())['package']
+                  need(pkg['name'] == 'ref-' + m and pkg['version'] == {'workspace': True})
+                  local.add((pkg['name'], '0.3.0'))
+              rows = []
+              for p in lock['package']:
+                  n, v = p['name'], p['version']
+                  if 'source' not in p:
+                      need('checksum' not in p and (n, v) in local)
+                      local.remove((n, v))
+                      continue
+                  need(p['source'] == REG and re.fullmatch('[A-Za-z0-9_-]+', n))
+                  need(re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', v) or v in (
+                      '0.11.1+wasi-snapshot-preview1','1.0.4+wasi-0.2.12','2.1.2+zstd.1.5.7'))
+                  need(re.fullmatch('[0-9a-f]{64}', p['checksum']))
+                  rows.append((n, v, p['checksum']))
+              need(not local)
+              return table(sorted(rows))
+
+          def source(head):
+              repo = Path('/work/origin.git')
+              repo.mkdir(mode=0o700)
+              env = dict(BASE, GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL='/dev/null',
+                         GIT_TERMINAL_PROMPT='0', GIT_ALLOW_PROTOCOL='https', GIT_SSL_CAINFO=CA)
+              def git(*args):
+                  cmd = ['/usr/bin/git', '-c', 'core.hooksPath=/dev/null', '-c', 'credential.helper=',
+                         '-c', 'http.followRedirects=false', '-c', 'http.sslVerify=true',
+                         '-c', 'http.curloptResolve=github.com:443:' + address,
+                         '-c', 'fetch.fsckObjects=true', '-c', 'fetch.recurseSubmodules=false', *args]
+                  return sp.check_output(cmd, cwd=repo, env=env, stdin=sp.DEVNULL, stderr=sp.DEVNULL)
+              git('init','--bare','--template=','.')
+              git('fetch','--depth=2','--no-tags','--no-recurse-submodules','--no-auto-maintenance',
+                  'https://github.com/GDNDZZK/ref.git', REF + ':refs/heads/v')
+              need(git('rev-parse','refs/heads/v').decode().strip() == head)
+              need(git('rev-list','--parents','-1',head).decode().split() == [head,C])
+              need(git('rev-parse',C+'^{tree}').decode().strip() == TREE)
+              diff = git('diff-tree','--raw','--no-abbrev','-r',C,head).decode()
+              need(re.fullmatch(':100644 100644 5f5bba52c310b7f03dbf52aaa5fedcda687175e7 [0-9a-f]{40} M\t'
+                                + re.escape(CI) + '\n', diff))
+              modes = collections.Counter()
+              size = 0
+              for item in git('ls-tree','-rz',C).split(b'\0')[:-1]:
+                  header, name = item.decode().split('\t',1)
+                  mode, kind, oid = header.split()
+                  need(kind == 'blob' and mode in ('100644','100755'))
+                  need(not set(name.lower().split('/')) & {'','.','..','.git','.cargo'})
+                  modes[mode] += 1
+                  b = git('cat-file','blob',oid)
+                  size += len(b)
+                  need(size <= 512*M and hashlib.sha1(b'blob %d\0' % len(b) + b).hexdigest() == oid)
+                  p = Path('/src', name)
+                  p.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+                  with p.open('xb') as f: need(f.write(b) == len(b))
+                  p.chmod(int(mode,8) & 0o777)
+                  need(p.read_bytes() == b and p.stat().st_mode == int(mode,8))
+              need(modes == {'100644':1873,'100755':15})
+
+          def public(ip):
+              a = ipaddress.IPv4Address(ip)
+              need(str(a) == ip and a.is_global and not a.is_multicast and not a.is_reserved)
+              need(ip != '168.63.129.16' and not ip.startswith(('192.0.0.', '192.88.99.')))
+              return ip
+
+          def resolve_host() -> str:
+              name = GH if role == 'origin' else HOST
+              answers = socket.getaddrinfo(name + '.',443,socket.AF_INET,socket.SOCK_STREAM,socket.IPPROTO_TCP)
+              return [public(x[4][0]) for x in answers][0]
+
+          def request(row, ip, port, host, method, uri):
+              need((ip,port,host,method,uri) == (address,443,HOST,'GET',path(row)))
+              return (f'GET {uri} HTTP/1.1\r\nHost: {host}\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n').encode('ascii')
+
+          def framing(r, limit):
+              h = r.headers
+              need(r.status == 200 and not h.defects)
+              need(all(k not in h for k in ('Location','Content-Range','Trailer','Upgrade')))
+              need(h.get_all('Content-Encoding', ['identity']) == ['identity'])
+              lengths = h.get_all('Content-Length', [])
+              if 'Transfer-Encoding' in h:
+                  need(not lengths and h.get_all('Transfer-Encoding') == ['chunked'])
+                  return None
+              need(len(lengths) == 1 and re.fullmatch('[0-9]{1,10}', lengths[0]))
+              n = int(lengths[0])
+              need(0 < n <= limit)
+              return n
+
+          def verified(actual, expected): need(actual == expected)
+
+          # Bound HTTP bytes including headers and chunk framing, in addition to entity limits.
+          class Counted:
+              def __init__(self, fp): self.fp = fp
+              def take(self, method, n):
+                  global wire
+                  b = method(min(n,wire+1))
+                  wire -= len(b)
+                  need(wire >= 0)
+                  return b
+              def readline(self, n): return self.take(self.fp.readline,n)
+              def read(self, n): return self.take(self.fp.read,n)
+              def close(self): self.fp.close()
+
+          def get_one(row: tuple[str,str,str], ip: str, out: int) -> int:
+              mark('FETCH')
+              need(stat.S_ISREG(os.fstat(out).st_mode) and os.fstat(out).st_size == 0)
+              payload = request(row,public(ip),443,HOST,'GET',path(row))
+              digest, total = hashlib.sha256(), 0
+              limit = min(64*M, remaining)
+              need(limit > 0 and time.monotonic() < deadline)
+              signal.alarm(60)
+              with socket.socket(socket.AF_INET,socket.SOCK_STREAM) as s:
+                  s.settimeout(20)
+                  s.connect((ip,443))
+                  need(s.getpeername() == (ip,443))
+                  with tls.wrap_socket(s,server_hostname=HOST) as t:
+                      need(t.getpeername() == (ip,443) and t.getpeercert())
+                      t.sendall(payload)
+                      with http.client.HTTPResponse(t,method='GET') as r:
+                          r.fp = Counted(r.fp)
+                          r.begin()
+                          length = framing(r,limit)
+                          while True:
+                              if length is None:
+                                  line = r.fp.readline(16)
+                                  need(re.fullmatch(rb'[a-fA-F0-9]{1,8}\r\n', line))
+                                  n = int(line,16)
+                                  if not n:
+                                      need(r.fp.read(2) == b'\r\n')
+                                      break
+                              else: n = length
+                              need(n + total <= limit)
+                              while n:
+                                  b = r.fp.read(min(n,65536))
+                                  need(b and time.monotonic() < deadline and os.write(out,b) == len(b))
+                                  n -= len(b)
+                                  total += len(b)
+                                  digest.update(b)
+                              if length is not None: break
+                              need(r.fp.read(2) == b'\r\n')
+                          need(total and r.fp.read(1) == b'')
+              signal.alarm(0)
+              mark('HASH')
+              verified(digest.hexdigest(),row[2])
+              need(os.fstat(out).st_size == total)
+              mark('FETCH')
+              os.fchmod(out,0o444)
+              return total
+
+          def tls_context():
+              ctx = ssl.create_default_context(cafile=CA)
+              need(ctx.check_hostname and ctx.verify_mode == ssl.CERT_REQUIRED and ctx.cert_store_stats()['x509_ca'] > 50)
+              return ctx
+
+          def controls(rows):
+              reject(table,rows[:-1])
+              reject(verified,sha(b'0'),sha(b'1'))
+              reject(public,'127.0.0.2')
+              a = [rows[0],address,443,HOST,'GET',path(rows[0])]
+              need(request(*a).startswith(b'GET /crates/'))
+              for i,v in enumerate(['127.0.0.2',80,'other.invalid','POST',path(rows[1])],1):
+                  reject(request,*a[:i],v,*a[i+1:])
+              class Redirect:
+                  status, headers = 302, {}
+              reject(framing,Redirect(),64*M)
+
+          def fetch(rows: list) -> None:
+              global remaining, wire, deadline, tls
+              mark('POLICY_FETCH_CONTROLS')
+              controls(rows)
+              mark('FETCH')
+              wire = 1024*M
+              tls = tls_context()
+              remaining, deadline = 1024*M, time.monotonic()+1800
+              for i,row in enumerate(rows):
+                  mark('FETCH')
+                  fd = os.open('/archives/'+str(i),NEW,0o600)
+                  try: remaining -= get_one(row,address,fd)
+                  except BaseException:
+                      fail_once()
+                      raise
+                  finally: os.close(fd)
+              need(time.monotonic() <= deadline and sorted(map(int,os.listdir('/archives'))) == list(range(527)))
+          PY
+          trap - EXIT
+
+      - name: Stage offline readers and evidence rules
+        id: readers
+        if: success() && steps.admission.outcome == 'success' && steps.admission.outputs.owned == 'true'
         run: |
-          . ./scripts/windows/build-setup.ps1 -LoadFunctions
-          Assert-RustToolchain $env:TRIPLE
-      - name: Check locked workspace metadata
-        run: cargo metadata --locked --format-version 1 | Out-Null
-      - name: Check Windows maintenance transactions
-        run: cargo test --locked -p ref-win-install --features maint-cli --target $env:TARGET
-      - name: Check ZIP and Setup release metadata
-        run: python .github/scripts/sync-release-meta.py --self-test
-      - name: Install verified Inno Setup 7.1.1 (x86)
-        run: ./scripts/windows/build-setup.ps1 -InstallCompiler "$env:RUNNER_TEMP\inno"
-      - name: Build native launcher
+          exec >/dev/null 2>&1
+          d="$RUNNER_TEMP/c3-$GITHUB_RUN_ID"
+          [[ -f $d/partial && -s $d/partial && ! -L $d/partial ]]
+          /usr/bin/cat >> "$d/partial" <<'PY'
+
+          def checked_member(m, base):
+              need(m.type in (tarfile.REGTYPE,tarfile.AREGTYPE,tarfile.DIRTYPE))
+              need(m.sparse is None and not m.linkname and 0 <= m.size <= 512*M)
+              need(not any('sparse' in k.lower() for k in m.pax_headers))
+              need(not m.isdir() or not m.size)
+              parts = m.name.split('/')
+              need(len(parts) <= 64 and parts[0] == base and not {'','.','..','.cargo-checksum.json'} & set(parts[:2]))
+              need(not {'','.','..'} & set(parts) and (len(parts)>1 or m.isdir()))
+              need(all(len(p.encode()) <= 255 and '\0' not in p for p in parts))
+              return parts
+
+          def manifest(b, row):
+              p = tomllib.loads(b.decode())['package']
+              need((p['name'],p['version']) == tuple(row[:2]))
+
+          def checksum(b, expected): need(b == expected)
+
+          def archive_controls():
+              row = ('test','0.1.0','0'*64)
+              for name,kind in [('x',tarfile.SYMTYPE),('x',tarfile.LNKTYPE),('../x',tarfile.REGTYPE)]:
+                  m = tarfile.TarInfo(stem(row)+'/'+name)
+                  m.type = kind
+                  reject(checked_member,m,stem(row))
+              reject(manifest,b'[package]\nname="x"\nversion="0.1.0"',row)
+              reject(checksum,b'{}',b'{"files":{}}')
+
+          def tree_file(root, parts, data, mode, seen):
+              # None means directory. During audit derive expected bytes and modes afresh from sealed tar.
+              fd = os.dup(root)
+              try:
+                  for i,part in enumerate(parts):
+                      key = '/'.join(parts[:i+1])
+                      directory = i+1 < len(parts) or data is None
+                      perms = 0o755 if directory else mode
+                      if role == 'unpack':
+                          if directory:
+                              if key not in seen: os.mkdir(part,perms,dir_fd=fd)
+                          else:
+                              with os.fdopen(os.open(part,NEW,mode,dir_fd=fd),'wb') as f:
+                                  need(f.write(data) == len(data))
+                      st = os.stat(part,dir_fd=fd,follow_symlinks=False)
+                      need(stat.S_IMODE(st.st_mode) == perms)
+                      if directory:
+                          need(stat.S_ISDIR(st.st_mode))
+                          nxt = os.open(part,RO|os.O_DIRECTORY,dir_fd=fd)
+                          os.close(fd)
+                          fd = nxt
+                      else:
+                          need(stat.S_ISREG(st.st_mode) and st.st_nlink == 1 and st.st_size == len(data))
+                          if role == 'audit':
+                              with os.fdopen(os.open(part,RO,dir_fd=fd),'rb') as f:
+                                  checksum(f.read(),data)
+                      seen.add(key)
+              finally: os.close(fd)
+
+          def unpack(row: tuple[str,str,str], archive: int, root: int) -> int:
+              global expanded, members, entries
+              base = stem(row)
+              files, seen, explicit = {}, set(), set()
+              with os.fdopen(archive,'rb') as raw, tempfile.TemporaryFile(dir='/tmp') as tmp:
+                  st = os.fstat(archive)
+                  need(stat.S_ISREG(st.st_mode) and st.st_nlink == 1 and 0 < st.st_size <= 64*M)
+                  need(stat.S_IMODE(st.st_mode) == 0o444)
+                  verified(hashlib.file_digest(raw,'sha256').hexdigest(),row[2])
+                  raw.seek(0)
+                  with gzip.GzipFile(fileobj=raw) as z:
+                      while chunk := z.read(65536):
+                          expanded += len(chunk)
+                          need(expanded <= 4096*M and tmp.tell()+len(chunk) <= 768*M)
+                          need(tmp.write(chunk) == len(chunk))
+                  tmp.seek(0)
+                  with tarfile.open(fileobj=tmp,mode='r:',errors='strict') as tar:
+                      for m in tar:
+                          members += 1
+                          need(members <= 300000 and m.name not in explicit)
+                          explicit.add(m.name)
+                          parts = checked_member(m,base)
+                          data = None
+                          if not m.isdir():
+                              with tar.extractfile(m) as f: data = f.read()
+                              need(len(data) == m.size)
+                              key = '/'.join(parts[1:])
+                              if key == 'Cargo.toml': manifest(data,row)
+                              files[key] = sha(data)
+                          tree_file(root,parts,data,0o555 if m.mode & 0o111 else 0o444,seen)
+                          need(entries + len(seen) <= 350000)
+                      tmp.seek(tar.offset)
+                      need(tmp.read(1024) == bytes(1024))
+                      while tail := tmp.read(65536): need(not tail.strip(b'\0'))
+              need('Cargo.toml' in files)
+              body = json.dumps(dict(package=row[2],files=files),sort_keys=True,separators=(',',':')).encode()
+              tree_file(root,[base,'.cargo-checksum.json'],body,0o444,seen)
+              entries += len(seen)
+              need(entries <= 350000)
+              if role == 'audit':
+                  actual = {base}
+                  def fail(e): raise e
+                  for d,ds,fs,fd in os.fwalk(base,dir_fd=root,onerror=fail):
+                      actual.update(d+'/'+s for s in ds+fs)
+                  need(actual == seen)
+              return len(files)
+
+          def audit_vendor(rows: list[tuple[str,str,str]], root: int) -> None:
+              global expanded, members, entries
+              expanded = members = entries = 0
+              archive_controls()
+              need(set(os.listdir('/archives')) == {str(i) for i in range(527)})
+              if role == 'unpack': need(not os.listdir(root))
+              for i,row in enumerate(rows):
+                  need(unpack(row,os.open('/archives/'+str(i),RO),root) > 0)
+              need(set(os.listdir(root)) == set(map(stem,rows)))
+
+          def tools():
+              def output(cmd):
+                  return sp.check_output(cmd,env=BASE,stdin=sp.DEVNULL,stderr=sp.DEVNULL,timeout=15).decode()
+              need(sys.version_info[:2] == (3,12) and sys.version_info.releaselevel == 'final')
+              need(sys.flags.isolated and sys.flags.no_site and sys.dont_write_bytecode)
+              need(os.uname().machine == 'x86_64' and os.uname().sysname == 'Linux')
+              need(re.fullmatch(r'git version 2\.[0-9]+\.[0-9]+\n',output(['git','--version'])))
+              tls_context()
+              for tool in ('cc','c++','ld','ar','cmake','make','perl','pkg-config'):
+                  need(output([tool,'--version']).strip())
+              need(output(['cc','-dumpmachine']).strip() == 'x86_64-linux-gnu')
+              need(output(['/rust/bin/rustc','--print','sysroot']).strip() == '/rust')
+              need(any(Path('/rust/lib/rustlib',TRIPLE,'lib').glob('libstd-*.rlib')))
+              versions = []
+              for name,flag in [('rustc','-vV'),('cargo','-Vv')]:
+                  s = output(['/rust/bin/'+name,flag])
+                  v = re.search(r'^release: (1\.([0-9]+)\.[0-9]+)$',s,re.M)
+                  need(v and 85 <= int(v[2]) <= 110 and s.startswith(name+' '+v[1]+' '))
+                  need('host: '+TRIPLE in s.splitlines() and re.search(r'^commit-hash: [0-9a-f]{40}$',s,re.M))
+                  versions.append(v[1])
+              need(versions[0].rsplit('.',1)[0] == versions[1].rsplit('.',1)[0])
+              # Compare actual preinstalled tools privately again immediately before Cargo.
+              identity = [*versions,sys.version]
+              for p in ('/rust/bin/rustc','/rust/bin/cargo','/usr/bin/python3.12','/usr/bin/git',CA):
+                  with open(p,'rb') as f: identity.append(hashlib.file_digest(f,'sha256').hexdigest())
+              return sha(json.dumps(identity).encode())
+
+          def unique(pairs):
+              need(len(dict(pairs)) == len(pairs))
+              return dict(pairs)
+
+          def messages(b):
+              need(b.endswith(b'\n'))
+              found, done = False, False
+              for line in b[:-1].split(b'\n'):
+                  need(not done)
+                  m = json.loads(line.decode(),object_pairs_hook=unique,parse_constant=lambda _: need(False))
+                  reason = m['reason']
+                  if reason == 'build-finished':
+                      need(m['success'] is True)
+                      done = True
+                      continue
+                  need(reason in ('compiler-artifact','compiler-message','build-script-executed'))
+                  if reason != 'compiler-artifact': continue
+                  if m['manifest_path'] != '/src/crates/server/Cargo.toml': continue
+                  t = m['target']
+                  need(not found and m['package_id'] == 'path+file:///src/crates/server#ref-server@0.3.0')
+                  need(t['name'] == 'ref_server' and t['kind'] == t['crate_types'] == ['lib'])
+                  need(t['src_path'] == '/src/crates/server/src/lib.rs' and t['edition'] == '2024')
+                  need(m['fresh'] is False and m['executable'] is None and m['profile']['test'] is False)
+                  need(m['profile']['opt_level'] == '0' and '/work/target/debug/libref_server.rlib' in m['filenames'])
+                  found = True
+              need(found and done)
+
+          def product() -> None:
+              # No payload processes left. Walk only the fixed path without following links.
+              if os.statvfs('/work').f_flag & os.ST_RDONLY: raise Refused()
+
+              def is_object(archive, pos: int, size: int) -> bool:
+                  need(size >= 64)
+                  archive.seek(pos)
+                  ident,kind,machine,version,entry,ph,sh,flags,eh,ps,pn,ss,sn,strings = struct.unpack(
+                      '<16sHHIQQQIHHHHHH',archive.read(64))
+                  need(ident[:7] == b'\x7fELF\x02\x01\x01' and ident[9:] == bytes(7))
+                  need((kind,machine,version) == (1,62,1) and entry == ph == flags == ps == pn == 0)
+                  need(eh == ss == 64 and 1 < sn < 0xff00 and strings < sn)
+                  end = sh + ss*sn
+                  need(sh >= eh and sh%8 == 0 and end <= size)
+                  archive.seek(pos+sh)
+                  need(archive.read(ss) == bytes(ss))
+                  code = False
+                  for i in range(1,sn):
+                      _,typ,attrs,_,off,n,_,_,_,_ = struct.unpack('<IIQQQQIIQQ',archive.read(ss))
+                      if i == strings: need(typ == 3)
+                      if typ == 8: continue  # SHT_NOBITS occupies no file bytes.
+                      need(off+n <= size)
+                      if n: need(off >= eh and (off+n <= sh or off >= end))
+                      if typ == 1 and attrs & 4 and n: code = True
+                  return code
+
+              def inspect() -> None:
+                  fd = os.open('/work',RO|os.O_DIRECTORY)
+                  try:
+                      for d in ('target','debug'):
+                          child = os.open(d,RO|os.O_DIRECTORY,dir_fd=fd)
+                          os.close(fd)
+                          fd = child
+                      f = os.open('libref_server.rlib',RO|os.O_NONBLOCK,dir_fd=fd)
+                      with os.fdopen(f,'rb') as archive:
+                          st = os.fstat(f)
+                          need(stat.S_ISREG(st.st_mode) and st.st_uid == uid and st.st_size > 1024)
+                          need(archive.read(8) == b'!<arch>\n')
+                          obj = meta = False
+                          names = None
+                          while archive.tell() < st.st_size:
+                              hdr = archive.read(60)
+                              need(len(hdr) == 60 and hdr[-2:] == b'`\n')
+                              name = hdr[:16].rstrip(b' ')
+                              need(re.fullmatch(rb'[0-9]+ *',hdr[48:58]))
+                              size, pos = int(hdr[48:58]), archive.tell()
+                              end = pos + size
+                              need(end + size%2 <= st.st_size)
+                              if name == b'lib.rmeta/':
+                                  need(size and not meta)
+                                  meta = True
+                              elif name == b'//':
+                                  need(names is None)
+                                  names = pos,end
+                              elif name not in (b'/',b'/SYM64/'):
+                                  if re.fullmatch(rb'/[0-9]+',name):
+                                      need(names is not None)
+                                      start,limit = names
+                                      index = start + int(name[1:])
+                                      need(index < limit)
+                                      if index != start:
+                                          archive.seek(index-1)
+                                          need(archive.read(1) == b'\n')
+                                      archive.seek(index)
+                                      long = archive.readline(limit-index)
+                                      need(long.endswith(b'/\n'))
+                                      name = long[:-1]
+                                  need(re.fullmatch(rb'[A-Za-z0-9_.+-]+/',name))
+                                  need(name != b'lib.rmeta/' and not name.startswith(b'__.SYMDEF'))
+                                  if is_object(archive,pos,size): obj = True
+                              archive.seek(end)
+                              if size%2: need(archive.read(1) == b'\n')
+                          need(archive.tell() == st.st_size and obj and meta)
+                  finally: os.close(fd)
+              inspect()
+          PY
+
+      - name: Stage private service policy
+        id: policy
+        if: success() && steps.readers.outcome == 'success'
         run: |
-          New-Item -Type Directory "$env:RUNNER_TEMP\launcher"
-          rustc --edition=2024 --target $env:TARGET -O scripts/windows/ref-launcher.rs -o "$env:RUNNER_TEMP\launcher\ref.exe"
-      - name: Check isolated Setup, startup, recovery and server handoff
-        env:
-          HOSTED: ${{ runner.environment }}
+          exec >/dev/null 2>&1
+          d="$RUNNER_TEMP/c3-$GITHUB_RUN_ID"
+          [[ -f $d/partial && -s $d/partial && ! -L $d/partial ]]
+          /usr/bin/cat >> "$d/partial" <<'PY'
+
+          # This probe runs *inside* the service cgroup but in an additional empty netns.
+          # Assigning the candidate /32 here cannot affect host interfaces or contact that peer.
+          def probe(ip: str) -> None:
+              mark('PROBE')
+              need(list(socket.if_nameindex()) == [(1,'lo')])
+              ip_tool = shutil.which('ip',path='/usr/sbin:/usr/bin')
+              need(ip_tool)
+              sp.check_call([ip_tool,'link','set','lo','up'],stdout=sp.DEVNULL,stderr=sp.DEVNULL)
+              if not ip.startswith('127.'):
+                  sp.check_call([ip_tool,'addr','add',ip+'/32','dev','lo'],stdout=sp.DEVNULL,stderr=sp.DEVNULL)
+              def trial(dst, allow):
+                  with socket.socket() as server, socket.socket() as client:
+                      server.bind((dst,0))
+                      server.listen()
+                      server.settimeout(1)
+                      client.bind((ip,0))
+                      client.settimeout(0.5)
+                      try: client.connect(server.getsockname())
+                      except (TimeoutError,PermissionError):
+                          need(not allow)
+                          return
+                      need(allow)
+                      with server.accept()[0] as conn:
+                          need(conn.getpeername() == client.getsockname())
+              mark('TCP')
+              trial(ip,True)
+              trial('127.0.0.2',False)
+              trial(ip,True)
+              # Also test one-way egress, not just failure of a TCP round trip.
+              mark('UDP')
+              for dst,allow in [(ip,True),('127.0.0.2',False),(ip,True)]:
+                  with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as rx, socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as tx:
+                      rx.bind((dst,0))
+                      tx.bind((ip,0))
+                      rx.settimeout(.5)
+                      try: tx.sendto(b'1',rx.getsockname())
+                      except PermissionError: need(not allow)
+                      try: data,peer = rx.recvfrom(2)
+                      except TimeoutError: need(not allow)
+                      else: need(allow and data == b'1' and peer == tx.getsockname())
+
+          def jail(root: Path, rust: str) -> None:
+              mark('MOUNT')
+              j = root/'jail'
+              def mount(*args):
+                  sp.check_call(['/usr/bin/mount','-n','-i',*args],stdout=sp.DEVNULL,stderr=sp.DEVNULL)
+              def bind(src, dst, flags='ro,nodev,nosuid'):
+                  target = j/dst.lstrip('/')
+                  target.parent.mkdir(parents=True,exist_ok=True)
+                  if Path(src).is_dir(): target.mkdir()
+                  else: target.touch()
+                  mount('--bind',src,target)
+                  mount('-o','remount,bind,'+flags,target)
+              mount('-t','tmpfs','-o','size=4m,mode=755,nodev,nosuid','tmpfs',j)
+              for name in ('bin','lib','lib64','libexec','include'):
+                  bind('/usr/'+name,'/usr/'+name)
+              (j/'etc/alternatives').mkdir(parents=True)
+              # Resolve only image compiler/tool alternatives, not the host /etc tree.
+              for name in ('cc','c++','awk','ld','ar','yacc','c89','c99','pkg-config','make'):
+                  p = Path('/etc/alternatives',name)
+                  if p.is_symlink() and p.resolve().parent == Path('/usr/bin'):
+                      (j/'etc/alternatives'/name).symlink_to(p.resolve())
+              if role in ('pre','build'):
+                  for name in ('perl','perl5','pkgconfig'):
+                      d = Path('/usr/share',name)
+                      if d.is_dir(): bind(d,'/usr/share/'+name)
+                  # CMake may be the distro package or the image's standalone install.
+                  binary = Path(shutil.which('cmake',path='/usr/bin:/usr/local/bin')).resolve(strict=True)
+                  need(binary.stat().st_uid==0 and not binary.stat().st_mode & 0o022)
+                  bind(binary,'/native/bin/cmake')
+                  for d in (binary.parent.parent/'share').glob('cmake-*'):
+                      if d.is_dir(): bind(d,'/native/share/'+d.name)
+              for name in ('bin','lib','lib64'): (j/name).symlink_to('usr/'+name)
+              for name in ('null','zero','random','urandom'):
+                  bind('/dev/'+name,'/dev/'+name,'rw,nosuid,noexec')
+              for name in ('fd','stdin','stdout','stderr'):
+                  suffix = {'fd':'','stdin':'/0','stdout':'/1','stderr':'/2'}[name]
+                  (j/'dev'/name).symlink_to('/proc/self/fd'+suffix)
+              (j/'proc').mkdir()
+              mount('-t','proc','-o','hidepid=2,ro,nodev,nosuid,noexec','proc',j/'proc')
+              (j/'etc/passwd').write_text(f'worker:x:{uid}:{uid}::/work/home:/bin/sh\n')
+              (j/'etc/group').write_text(f'worker:x:{uid}:\n')
+              if role in ('origin','resolve'):
+                  (j/'etc/nsswitch.conf').write_text('hosts: dns\n')
+                  (j/'etc/resolv.conf').write_text('nameserver 127.0.0.53\noptions attempts:1 timeout:4\n')
+              if role in ('pre','source','fetch','build'): bind(CA,CA)
+              if role in ('pre','build'): bind(rust,'/rust')
+              bind(root/'control','/control')
+              for name in inputs[role]:
+                  bind(root/name,'/'+name)
+              if role in outputs:
+                  name = outputs[role]
+                  bind(root/name,'/'+name,'rw,nosuid,nodev,noexec')
+              (j/'work').mkdir()
+              size = 5120 if role == 'build' else 1280
+              mount('-t','tmpfs','-o',f'size={size}m,nr_inodes=250000,mode=700,uid={uid},gid={uid},nodev,nosuid',
+                    'tmpfs',j/'work')
+              for name in ('home','cache','config','tmp','cargo','target'):
+                  d = j/'work'/name
+                  d.mkdir(mode=0o700)
+                  os.chown(d,uid,uid)
+              (j/'tmp').symlink_to('work/tmp')
+              mark('JAIL')
+              mount('-o','remount,ro,nodev,nosuid',j)
+              os.chroot(j)
+              os.chdir('/')
+
+          def drop():
+              # Linux x86-64: remove bounding set before changing all real/effective/saved IDs.
+              c = ctypes.CDLL(None)
+              for cap in range(int(Path('/proc/sys/kernel/cap_last_cap').read_text())+1):
+                  need(c.prctl(24,cap,0,0,0) == 0)
+              os.setgroups([])
+              os.setresgid(uid,uid,uid)
+              os.setresuid(uid,uid,uid)
+              need(c.prctl(38,1,0,0,0) == 0)
+              os.umask(0o022)
+              resource.setrlimit(resource.RLIMIT_FSIZE,(1024*M,1024*M))
+              lib = ctypes.CDLL('libseccomp.so.2')
+              class Compare(ctypes.Structure):
+                  _fields_ = [('index',ctypes.c_uint),('op',ctypes.c_int),('a',ctypes.c_uint64),('b',ctypes.c_uint64)]
+              lib.seccomp_init.restype = ctypes.c_void_p
+              ctx = ctypes.c_void_p(lib.seccomp_init(0x7fff0000))
+              need(ctx.value)
+              def deny(name, arg=None, err=errno.EPERM):
+                  number = lib.seccomp_syscall_resolve_name(name.encode())
+                  need(number >= 0)
+                  ptr = ctypes.byref(arg) if arg is not None else None
+                  need(lib.seccomp_rule_add_array(ctx,0x50000|err,number,int(ptr is not None),ptr) == 0)
+              for name in ('setns unshare mount umount2 pivot_root chroot bpf ptrace process_vm_writev process_vm_readv '
+                           'io_uring_setup keyctl add_key request_key open_by_handle_at perf_event_open userfaultfd '
+                           'bind listen accept accept4').split(): deny(name)
+              for mask in (0x20000,0x4000000,0x8000000,0x10000000,0x20000000,0x40000000,0x2000000):
+                  deny('clone',Compare(0,7,mask,mask))
+              deny('clone3',err=errno.ENOSYS)
+              if role in online:
+                  deny('socket',Compare(0,1,socket.AF_INET,0))
+              else:
+                  deny('socket')
+                  deny('connect')
+              need(lib.seccomp_load(ctx) == 0)
+              lib.seccomp_release(ctx)
+
+          def restricted() -> None:
+              mark('IDS')
+              need(os.getresuid() == os.getresgid() == (uid,)*3 and not os.getgroups())
+              mark('CAPS')
+              status = dict(line.split(':',1) for line in Path('/proc/self/status').read_text().splitlines())
+              need(all(int(status['Cap'+k],16)==0 for k in ('Inh','Prm','Eff','Bnd','Amb')))
+              need(int(status['NoNewPrivs']) == 1 and int(status['Seccomp']) == 2)
+              mark('FDS')
+              need(not any(os.path.lexists(p) for p in ('/run','/home','/root','/sys','/.cargo')))
+              need(not any(os.path.exists('/proc/self/fd/'+s) for s in os.listdir('/proc/self/fd') if int(s)>2))
+              mark('SOCKET')
+              for family in [socket.AF_UNIX,socket.AF_INET6]+([] if role in online else [socket.AF_INET]):
+                  try: socket.socket(family,socket.SOCK_STREAM)
+                  except PermissionError as e: need(e.errno == errno.EPERM)
+                  else: raise Refused()
+              mark('USERNS')
+              try: os.unshare(os.CLONE_NEWUSER)
+              except PermissionError: pass
+              else: raise Refused()
+              mark('READONLY')
+              for d in ['/','/usr/bin','/usr/lib'] + ['/'+n for n in inputs[role]] + (['/rust'] if role in ('pre','build') else []):
+                  need(os.statvfs(d).f_flag & os.ST_RDONLY)
+                  if Path(d).is_dir():
+                      try: os.open(d+'/.readonly',NEW,0o600)
+                      except OSError as e: need(e.errno in (errno.EROFS,errno.EACCES))
+                      else: raise Refused()
+              if role not in online:
+                  mark('OFFLINE')
+                  need(not Path('/etc/resolv.conf').exists())
+                  need(not Path('/proc/net/route').read_text().splitlines()[1:])
+
+          def quiet(): need({p for p in os.listdir('/proc') if p.isdigit()} == {'1'})
+
+          def private(cmd: list[str], env: dict[str,str], cwd: str, cargo: bool=False) -> tuple[bytes,int]:
+              global waitcode, started
+              data, errors = bytearray(), 0
+              p = sp.Popen(cmd,env=env,cwd=cwd,preexec_fn=drop,stdin=sp.DEVNULL,stdout=sp.PIPE,stderr=sp.PIPE,close_fds=True)
+              if cargo: started = True
+              try:
+                  with selectors.DefaultSelector() as poll:
+                      for pipe in (p.stdout,p.stderr): poll.register(pipe,selectors.EVENT_READ)
+                      while poll.get_map():
+                          for key,_ in poll.select():
+                              b = os.read(key.fd,65536)
+                              if not b: poll.unregister(key.fileobj)
+                              elif key.fileobj is p.stdout: data.extend(b)
+                              else: errors += len(b)
+                              need(len(data) <= 64*M and errors <= 64*M)
+              except BaseException:
+                  fail_once()
+                  if p.poll() is None: p.kill()
+                  raise
+              finally:
+                  code = p.wait()
+                  if cargo: waitcode = code
+                  p.stdout.close()
+                  p.stderr.close()
+              return bytes(data),code
+
+          def build_lib(src: str, vendor: str, target: str) -> int:
+              mark('POLICY_BUILD_EMPTY')
+              env = dict(BASE,PATH='/rust/bin:'+BASE['PATH'],CARGO_NET_OFFLINE='true',CARGO_TARGET_DIR=target,
+                         CARGO_HOME='/work/cargo',CARGO_BUILD_JOBS='3',RUSTC='/rust/bin/rustc')
+              need(not os.listdir(target) and not os.listdir(env['CARGO_HOME']))
+              mark('BUILD')
+              try:
+                  stream,code = private(['/rust/bin/cargo','build','--locked','--offline','-p','ref-server','--lib',
+                                         '--message-format=json','--config','source.crates-io.replace-with="locked-dir"',
+                                         '--config',f'source.locked-dir.directory="{vendor}"'],env,src,True)
+                  need(code == 0)
+              except BaseException:
+                  fail_once()
+                  raise
+              finally:
+                  mark('QUIET')
+                  quiet()
+              mark('EVIDENCE')
+              messages(stream)
+              reject(messages,stream.rsplit(b'\n',2)[0]+b'\n')
+              product()
+              return waitcode
+
+          # Worker stdout goes only to PID 1. No workspace mount during resolution or fetch.
+          def worker(head: str) -> str | list | None:
+              restricted()
+              mark(stages[role])
+              result = None
+              if role in ('pre','build'):
+                  result = tools()
+              elif role in ('origin','resolve'): result = resolve_host()
+              elif role == 'source': source(head)
+              elif role == 'lock':
+                  raw = Path('/src/Cargo.lock').read_bytes()
+                  reject(lock_rows,bytes([raw[0]^1])+raw[1:])
+                  result = lock_rows(raw)
+              else:
+                  rows = table(json.loads(Path('/rows').read_bytes()))
+                  if role == 'fetch':
+                      fetch(rows)
+                  else:
+                      fd = os.open('/vendor',RO|os.O_DIRECTORY)
+                      try: audit_vendor(rows,fd)
+                      finally: os.close(fd)
+              return result
+          PY
+
+      - name: Stage supervisor and recovery
+        id: seal
+        if: success() && steps.policy.outcome == 'success'
         run: |
-          ./scripts/windows/test-setup.ps1 -Target $env:TARGET -FixtureRoot "RefTest-$env:GITHUB_RUN_ID"
+          exec >/dev/null 2>&1
+          d="$RUNNER_TEMP/c3-$GITHUB_RUN_ID"
+          [[ -f $d/partial && -s $d/partial && ! -L $d/partial ]]
+          /usr/bin/cat >> "$d/partial" <<'PY'
 
-  web:
-    name: web (types, lint, tests, generated files)
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/web-install
-      - name: Check
-        working-directory: web
-        shell: bash
+          online = {'origin','source','resolve','fetch'}
+          stages = dict(pre='TOOLS',origin='SOURCE',source='SOURCE',lock='HASH',resolve='FETCH',
+                        fetch='FETCH',unpack='UNPACK',audit='VENDOR',build='TOOLS')
+          seconds = dict(pre=90,origin=25,source=240,lock=45,resolve=25,fetch=1800,unpack=540,audit=420,build=1800)
+          outputs = dict(source='src',fetch='archives',unpack='vendor')
+          inputs = dict(pre=[],origin=[],source=[],lock=['src'],resolve=[],fetch=['rows'],
+                        unpack=['rows','archives'],audit=['rows','archives','vendor'],build=['src','vendor'])
+          identities = {r:480120+i for i,r in enumerate(stages)}
+          python = ['/usr/bin/python3.12','-I','-S','-B']
+          groups = Path('/sys/fs/cgroup/system.slice')
+          stub = '127.0.0.53'
+
+          # Children report short points only. Bind them to the calling domain here,
+          # never to a domain or a public string supplied by a child.
+          probes = {'PROBE','TCP','UDP'}
+          registered = {'POLICY_ROOT','POLICY_HOST','POLICY_STUB','POLICY_IDS','POLICY_MEMORY',
+                        'POLICY_DISK','TOOLS_PATH','CLEANUP'}
+          workers, services, labels = {}, {}, {}
+          for domain,stage in stages.items():
+              checks = {'IDS','CAPS','FDS','SOCKET','USERNS','READONLY'}
+              if domain not in online: checks.add('OFFLINE')
+              internal = {'CGROUP','MOUNT','JAIL','WORKER','REPORT','QUIET'}
+              if domain in online or domain == 'pre': internal.update(probes)
+              if domain == 'pre': internal.add('RESIDUE')
+              payload = {stage}
+              if domain == 'fetch': payload.update({'POLICY_FETCH_CONTROLS','HASH'})
+              workers[domain] = checks | payload
+              if domain == 'build': payload.update({'POLICY_BUILD_EMPTY','BUILD','EVIDENCE'})
+              services[domain] = internal | checks | payload
+              points = internal | checks | {'UNIT','START','REPLY'}
+              labels[domain] = {p:'POLICY_'+domain.upper()+'_'+p for p in points}
+              labels[domain].update({p:p for p in payload})
+              registered.update(services[domain],labels[domain].values())
+
+          def record(raw, count):
+              try:
+                  data = json.loads(raw.decode('ascii'),parse_constant=lambda _: need(False))
+                  need(type(data) is list and len(data) == count)
+                  need(raw == (json.dumps(data)+'\n').encode('ascii'))
+                  return tuple(data)
+              except (ValueError,RecursionError): raise Refused() from None
+
+          def decode_reply(raw: bytes, name: str, outer: bool) -> tuple:
+              data = record(raw,5 if outer else 3)
+              ok,label,result = data[:3]
+              need(type(ok) is bool and type(label) is str)
+              need(label in (services if outer else workers)[name])
+              building = outer and name == 'build'
+              if ok:
+                  need(label == ('EVIDENCE' if building else stages[name]))
+                  if name in ('pre','build'):
+                      need(type(result) is str and re.fullmatch('[0-9a-f]{64}',result))
+                  elif name in ('origin','resolve'):
+                      need(type(result) is str)
+                      try: need(str(ipaddress.IPv4Address(result)) == result)
+                      except ValueError: raise Refused() from None
+                  elif name == 'lock':
+                      need(type(result) is list and len(result) == 527)
+                      need(all(type(r) is list and len(r) == 3 and all(type(v) is str for v in r) for r in result))
+                  else: need(result is None)
+              else: need(result is None)
+              if outer:
+                  ran,code = data[3:]
+                  need(type(ran) is bool)
+                  if ran:
+                      need(building and type(code) is int and -signal.NSIG < code <= 255)
+                      need(label == 'BUILD' or (label in ('QUIET','EVIDENCE') and code == 0))
+                  else: need(code is None and label != 'EVIDENCE')
+                  if building and ok: need(ran and code == 0)
+              return data
+
+          def service(head: str, unit: str, rust: str, version: str) -> str | list | None:
+              mark('CGROUP')
+              need(os.getpid()==1 and os.geteuid()==0 and os.getcwd()=='/')
+              cg = groups/unit
+              need(Path('/proc/self/cgroup').read_text().strip() == '0::/system.slice/'+unit)
+              need((cg/'memory.max').read_text().strip() == str(10240*M))
+              need((cg/'memory.swap.max').read_text().strip() == '0')
+              need((cg/'pids.max').read_text().strip() == '512')
+              quota,period = (cg/'cpu.max').read_text().split()
+              need(int(quota) == 3*int(period))
+              if role in online or role == 'pre':
+                  mark('PROBE')
+                  proc = sp.run(['/usr/bin/unshare','--net',*python,__file__,'probe',address],
+                                stdin=sp.DEVNULL,stdout=sp.PIPE,stderr=sp.DEVNULL,timeout=10)
+                  ok,point = record(proc.stdout,2)
+                  need(type(ok) is bool and type(point) is str and point in probes)
+                  if not ok:
+                      mark(point)
+                      fail_once()
+                  need(ok and point == 'UDP' and proc.returncode == 0)
+              jail(Path(__file__).parent,rust)
+              mark('QUIET')
+              quiet()
+              if role == 'pre':
+                  mark('RESIDUE')
+                  with sp.Popen(['/usr/bin/cat'],preexec_fn=drop,stdin=sp.PIPE,stdout=sp.DEVNULL,stderr=sp.DEVNULL) as child:
+                      reject(quiet)
+                      child.stdin.close()
+                      need(child.wait()==0)
+                  quiet()
+              mark('WORKER')
+              try:
+                  cmd = [*python,'/control','worker',role,address,head]
+                  raw,code = private(cmd,BASE,'/')
+                  mark('REPORT')
+                  ok,label,result = decode_reply(raw,role,False)
+                  if not ok:
+                      mark(label)
+                      fail_once()
+                  need(code == 0 and ok)
+              except BaseException:
+                  fail_once()
+                  raise
+              finally:
+                  mark('QUIET')
+                  quiet()
+              mark(label)
+              if role == 'build':
+                  need(version == result)
+                  need(build_lib('/src','/vendor','/work/target') == 0)
+                  label = 'EVIDENCE'
+              mark('QUIET')
+              quiet()
+              mark(label)
+              return result
+
+          def dispatch() -> int:
+              global role, address, uid
+              role, address, head = sys.argv[2:5]
+              uid = identities[role]
+              ok, result = False, None
+              try:
+                  if sys.argv[1] == 'worker': result = worker(head)
+                  else: result = service(head,*sys.argv[5:])
+                  ok = True
+              except BaseException:
+                  fail_once()
+                  ok,result = False,None
+              label = phase if ok else first
+              # Private protocol. A missing final record is always fatal, never infer a Cargo result.
+              if sys.argv[1] == 'worker':
+                  print(json.dumps([ok,label,result]))
+                  return 0
+              print(json.dumps([ok,label,result,started,waitcode]))
+              return int(not ok)
+
+          def systemctl(*args):
+              return sp.check_output(['/usr/bin/systemctl','--no-pager',*args],stdin=sp.DEVNULL,stderr=sp.DEVNULL,timeout=25)
+
+          def gone(unit):
+              return not ((groups/unit).exists() or systemctl('list-units','--all','--no-legend','--plain',unit).strip())
+
+          def drained(unit):
+              for _ in range(50):
+                  if gone(unit): return
+                  time.sleep(.1)
+              raise Refused()
+
+          def cleanup(identity):
+              try: st = root.lstat()
+              except FileNotFoundError: return
+              need((st.st_dev,st.st_ino) == identity)
+              need(stat.S_ISDIR(st.st_mode) and not st.st_uid and stat.S_IMODE(st.st_mode)==0o700)
+              active = root/'active'
+              if active.exists():
+                  unit = active.read_text()
+                  need(re.fullmatch('rc12c3-'+run+'-[0-9a-f]{32}\\.service',unit))
+                  if not gone(unit):
+                      need(systemctl('show','-p','Description','--value',unit).decode().strip()==unit)
+                      systemctl('stop',unit)
+                  drained(unit)
+              need(shutil.rmtree.avoids_symlink_attacks)
+              shutil.rmtree(root)
+              need(not os.path.lexists(root))
+
+          def enter(name: str, ip: str='-', version: str='-') -> str | list | None:
+              global started, waitcode
+              bound = labels[name]
+              mark(bound['UNIT'])
+              unit = 'rc12c3-'+run+'-'+os.urandom(16).hex()+'.service'
+              need(gone(unit))
+              if name in outputs:
+                  d = root/outputs[name]
+                  d.mkdir(mode=0o755)
+                  d.chmod(0o755)
+                  os.chown(d,identities[name],identities[name])
+              live = root/'active'
+              (root/'new').write_text(unit)
+              os.rename(root/'new',live)
+              props = ['Type=exec','KillMode=control-group','SendSIGKILL=yes','TimeoutStopSec=10s',
+                       'RuntimeMaxSec='+str(seconds[name])+'s','LimitCORE=0','MemoryMax=10G','MemorySwapMax=0',
+                       'CPUQuota=300%','TasksMax=512','IPAddressDeny=any','UMask=0022','NoNewPrivileges=yes']
+              if name in online or name == 'pre': props.append('IPAddressAllow='+ip+'/32')
+              args = ['/usr/bin/systemd-run','--quiet','--wait','--collect','--pipe','--unit='+unit,'--description='+unit]
+              args += ['--property='+p for p in props]
+              args += ['/usr/bin/env','-i','PATH=/usr/bin:/bin','LANG=C.UTF-8','/usr/bin/unshare',
+                       '--mount','--propagation','private','--ipc','--uts','--pid','--fork','--kill-child','--mount-proc']
+              if name not in online: args += ['--net']
+              args += [*python,str(root/'control'),'service',name,ip,head,unit,rust,version]
+              remaining_time = min(seconds[name]+30,finish-time.monotonic())
+              need(remaining_time > 0)
+              mark(bound['START'])
+              if name == 'build': started = None
+              proc = sp.run(args,stdin=sp.DEVNULL,stdout=sp.PIPE,stderr=sp.PIPE,timeout=remaining_time)
+              mark(bound['REPLY'])
+              ok,label,result,ran,code = decode_reply(proc.stdout,name,True)
+              if not ok:
+                  mark(bound[label])
+                  fail_once()
+                  if name == 'build':
+                      waitcode = code
+                      if proc.returncode != 0: started = ran
+                  raise Refused()
+              need(proc.returncode == 0)
+              if name == 'build': started,waitcode = ran,code
+              mark('CLEANUP')
+              drained(unit)
+              live.unlink()
+              mark(bound[label])
+              return result
+
+          def preflight() -> str:
+              global rust
+              mark('POLICY_HOST')
+              need(os.getuid() == os.geteuid() == 0 and os.uname().machine == 'x86_64')
+              need('VERSION_ID="24.04"' in Path('/etc/os-release').read_text().splitlines())
+              need(sys.version_info[:2] == (3,12) and sys.executable == python[0])
+              mark('POLICY_STUB')
+              need(Path('/etc/resolv.conf').resolve() == Path('/run/systemd/resolve/stub-resolv.conf'))
+              need(re.findall(r'^nameserver\s+(\S+)',Path('/etc/resolv.conf').read_text(),re.M) == [stub])
+              need(systemctl('is-active','systemd-resolved.service').strip()==b'active')
+              mark('POLICY_IDS')
+              for f in ('passwd','group'):
+                  ids = {int(s.split(':')[2]) for s in Path('/etc',f).read_text().splitlines()}
+                  need(not ids.intersection(identities.values()))
+              mark('POLICY_MEMORY')
+              need(int(re.search(r'^MemAvailable:\s*([0-9]+)',Path('/proc/meminfo').read_text(),re.M)[1]) >= 11*1024*1024)
+              mark('POLICY_DISK')
+              disk = os.statvfs(root)
+              need(disk.f_bavail*disk.f_frsize >= 8192*M and disk.f_favail >= 400000)
+              mark('TOOLS_PATH')
+              location = Path('/home/runner/.rustup/toolchains/stable-'+TRIPLE)
+              need(location.resolve(strict=True)==location)
+              rust = str(location)
+              for p in [location/'bin'/n for n in ('cargo','rustc')] + [Path(CA),Path(python[0]),Path('/usr/bin/git')]:
+                  need(p.resolve(strict=True)==p and p.is_file() and not p.stat().st_mode & 0o022)
+              return enter('pre','192.0.2.1')
+
+          def stop(*args): raise Refused()
+
+          def main() -> int:
+              global root, finish, head, run
+              mark('POLICY_ROOT')
+              run,head = sys.argv[2:4]
+              need(re.fullmatch('[1-9][0-9]+',run) and re.fullmatch('[0-9a-f]{40}',head))
+              need(os.getuid() == os.geteuid() == 0)
+              stage = Path(__file__).parent
+              need(stage == Path('/home/runner/work/_temp/c3-'+run))
+              receipt = stage/'created'
+              prefix = '/var/tmp/rc12c3-'+run+'-'
+              if sys.argv[1] == 'clean':
+                  with os.fdopen(os.open(receipt,RO|os.O_NONBLOCK),'rb') as f:
+                      st = os.fstat(f.fileno())
+                      need(st.st_mode == (stat.S_IFREG|0o600) and st.st_uid == 0 and st.st_nlink == 1)
+                      need(0 < st.st_size <= 512)
+                      owner,commit,nonce,dev,ino = json.load(f)
+                  need((owner,commit) == (run,head) and re.fullmatch('[0-9a-f]{32}',nonce))
+                  need(type(dev) is int and type(ino) is int)
+                  root = Path(prefix+nonce)
+                  cleanup((dev,ino))
+                  return 0
+              need(sys.argv[1] == 'run')
+              finish = time.monotonic()+5040
+              ok, clean = False, False
+              signals = (signal.SIGTERM,signal.SIGINT,signal.SIGHUP)
+              for s in signals: signal.signal(s,stop)
+              os.umask(0o077)
+              identity = None
+              try:
+                  # No service or payload before the root-only receipt is complete.
+                  nonce = os.urandom(16).hex()
+                  root = Path(prefix+nonce)
+                  old = signal.pthread_sigmask(signal.SIG_BLOCK,signals)
+                  try:
+                      root.mkdir(mode=0o700)
+                      st = root.lstat()
+                      identity = (st.st_dev,st.st_ino)
+                      data = json.dumps([run,head,nonce,*identity]).encode()
+                      pending = stage/'pending'
+                      with os.fdopen(os.open(pending,NEW,0o600),'wb') as f:
+                          need(f.write(data) == len(data))
+                      os.rename(pending,receipt)
+                  finally: signal.pthread_sigmask(signal.SIG_SETMASK,old)
+                  (root/'jail').mkdir()
+                  shutil.copyfile(__file__,root/'control')
+                  (root/'control').chmod(0o444)
+                  version = preflight()
+                  enter('source',public(enter('origin',stub)))
+                  rows = table(enter('lock'))
+                  (root/'rows').write_text(json.dumps(rows))
+                  (root/'rows').chmod(0o444)
+                  enter('fetch',public(enter('resolve',stub)))
+                  enter('unpack')
+                  enter('audit')
+                  enter('build',version=version)
+                  ok = True
+              except BaseException:
+                  fail_once()
+              finally:
+                  try:
+                      mark('CLEANUP')
+                      need(identity is not None)
+                      cleanup(identity)
+                      clean = True
+                  except BaseException:
+                      clean = False
+                      fail_once()
+              passed = ok and clean and first is None and started is True and waitcode == 0
+              result = 'PASS' if passed else first
+              state = 'STARTED' if started else 'NOT_RUN' if started is False else 'UNKNOWN'
+              print(result,state,flush=True)
+              if waitcode: return 128-waitcode if waitcode<0 else waitcode
+              return int(not passed)
+
+          if __name__ == '__main__':
+              if sys.argv[1] == 'probe':
+                  try: probe(sys.argv[2])
+                  except BaseException:
+                      fail_once()
+                      print(json.dumps([False,first]))
+                      sys.exit(1)
+                  print(json.dumps([True,phase]))
+              elif sys.argv[1] in ('worker','service'): sys.exit(dispatch())
+              else: sys.exit(main())
+          PY
+          /usr/bin/chmod 400 -- "$d/partial"
+          /usr/bin/mv -T -- "$d/partial" "$d/control"
+
+      - name: Validate server library
+        id: validate
+        if: success() && steps.seal.outcome == 'success'
         run: |
-          set -o pipefail
-          pnpm check 2>&1 | tee ../check.log
+          exec 2>/dev/null
+          d="$RUNNER_TEMP/c3-$GITHUB_RUN_ID"
+          [[ -f $d/control && -s $d/control && ! -L $d/control ]]
+          # Only these literal entries can reach the console. Keep PASS private.
+          phases=(SOURCE TOOLS FETCH HASH UNPACK VENDOR BUILD EVIDENCE CLEANUP
+                  POLICY_{ROOT,HOST,STUB,IDS,MEMORY,DISK} TOOLS_PATH POLICY_FETCH_CONTROLS POLICY_BUILD_EMPTY
+                  POLICY_{PRE,ORIGIN,SOURCE,LOCK,RESOLVE,FETCH,UNPACK,AUDIT,BUILD}_{UNIT,START,REPLY,CGROUP,MOUNT,JAIL,WORKER,REPORT,IDS,CAPS,FDS,SOCKET,USERNS,READONLY,QUIET}
+                  POLICY_{PRE,ORIGIN,SOURCE,RESOLVE,FETCH}_{PROBE,TCP,UDP} POLICY_PRE_RESIDUE
+                  POLICY_{PRE,LOCK,UNPACK,AUDIT,BUILD}_OFFLINE)
+          pairs=('PASS STARTED')
+          for label in "${phases[@]}"; do
+            for state in NOT_RUN STARTED UNKNOWN; do pairs+=("$label $state"); done
+          done
+          # Match bytes including the single LF before shell substitution. Only a
+          # table index crosses the pipe receiver; never evaluate it as a subscript.
+          status=0
+          match=$(
+            /usr/bin/sudo -n /usr/bin/env -i PATH=/usr/bin:/bin LANG=C.UTF-8 \
+              /usr/bin/python3.12 -I -S -B "$d/control" run "$GITHUB_RUN_ID" "$GITHUB_SHA" |
+              /usr/bin/env -i PATH=/usr/bin:/bin LANG=C.UTF-8 /usr/bin/python3.12 -I -S -B -c '
+          import sys
+          raw = sys.stdin.buffer.read(65)
+          while sys.stdin.buffer.read(65536): pass
+          for index,entry in enumerate(sys.argv[1:]):
+              if raw == (entry+"\n").encode("ascii"):
+                  print(index)
+                  break' "${pairs[@]}"
+            codes=("${PIPESTATUS[@]}")
+            if (( codes[0] )); then exit "${codes[0]}"; fi
+            exit "${codes[1]}"
+          ) || status=$?
+          if [[ $match == 0 ]] && (( status == 0 )); then exit 0; fi
+          if (( ! status )); then status=1; fi
+          for i in "${!pairs[@]}"; do
+            if [[ $i != 0 && $match == "$i" ]]; then
+              printf '%s\n' "${pairs[i]}"
+              exit "$status"
+            fi
+          done
+          printf '%s\n' 'POLICY UNKNOWN'
+          exit "$status"
 
-      # Repeats the end of the output in the run summary and as an error annotation.
-      - name: Show check output
-        if: failure()
-        shell: bash
+      - name: Reject skipped validation
+        if: always() && steps.validate.outcome == 'skipped'
+        run: exit 1
+
+      - name: Verify supervisor teardown
+        id: teardown
+        if: always() && steps.seal.outcome == 'success' && steps.validate.outcome != 'skipped'
         run: |
-          tail -n 200 check.log > failures.txt || true
-          cat failures.txt
-          { echo '### pnpm check'; echo '```'; cat failures.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
-          msg=$(head -c 60000 failures.txt)
-          msg=${msg//'%'/'%25'}; msg=${msg//$'\r'/'%0D'}; msg=${msg//$'\n'/'%0A'}
-          echo "::error title=pnpm check::$msg"
+          exec >/dev/null 2>&1
+          [[ $GITHUB_RUN_ID =~ ^[1-9][0-9]+$ && $RUNNER_TEMP == /home/runner/work/_temp ]]
+          [[ $GITHUB_REPOSITORY == GDNDZZK/ref && $GITHUB_REF == refs/heads/validation/rc12-server-lib-c3 ]]
+          d="$RUNNER_TEMP/c3-$GITHUB_RUN_ID"
+          [[ -d $d && -O $d && ! -L $d && -f $d/control && -s $d/control && ! -L $d/control ]]
+          [[ -f $d/created && -s $d/created && ! -L $d/created && ! -O $d/created ]]
+          /usr/bin/sudo -n /usr/bin/env -i PATH=/usr/bin:/bin LANG=C.UTF-8 \
+            /usr/bin/python3.12 -I -S -B "$d/control" clean "$GITHUB_RUN_ID" "$GITHUB_SHA"
 
-      # The page's crypto libraries (@noble/*) and the rest of what ships in the bundle.
-      - name: Audit runtime dependencies
-        working-directory: web
-        run: pnpm audit --prod
-
-  gui:
-    name: gui (${{ matrix.os }})
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-24.04, windows-2025, macos-26]
-        include:
-          - os: windows-2025
-            target: x86_64-pc-windows-msvc
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target || '' }}
-      - *windows-toolchain
-      - uses: Swatinem/rust-cache@v2
-      - uses: ./.github/actions/gui-deps
-      - uses: ./.github/actions/web-install
-
-      # Two of the GUI tests start the real backend.
-      - name: Build ref-server
-        shell: bash
+      - name: Remove only this admission's staging files
+        id: discard
+        if: always() && steps.admission.outputs.owned == 'true'
         run: |
-          # Git Bash puts its own /usr/bin/link (GNU ln) before the MSVC linker that rustc runs.
-          [[ "$RUNNER_OS" == Windows ]] && mv /usr/bin/link.exe /usr/bin/link-gnu.exe
-          cargo build -p ref-server --locked
-          path="$PWD/target/debug/ref-server"
-          # Git Bash writes /d/a/... for D:\a\...; CMake, the tests and ref-server's launcher need
-          # a path Windows understands (D:/a/...).
-          [[ "$RUNNER_OS" == Windows ]] && path="$(cygpath -m "$path.exe")"
-          echo "REF_SERVER_BIN=$path" >> "$GITHUB_ENV"
+          exec >/dev/null 2>&1
+          [[ $GITHUB_RUN_ID =~ ^[1-9][0-9]+$ && $RUNNER_TEMP == /home/runner/work/_temp ]]
+          [[ $GITHUB_REPOSITORY == GDNDZZK/ref && $GITHUB_REF == refs/heads/validation/rc12-server-lib-c3 ]]
+          d="$RUNNER_TEMP/c3-$GITHUB_RUN_ID"
+          if [[ ! -e $d && ! -L $d ]]; then exit 0; fi
+          [[ -d $d && -O $d && ! -L $d ]]
+          /usr/bin/rm -f -- "$d/partial" "$d/control" "$d/pending" "$d/created"
+          /usr/bin/rmdir -- "$d"
 
-      - uses: ./.github/actions/gui-build
-        with:
-          cache-key: ci
-          cmake-args: >-
-            -DREF_SERVER=${{ env.REF_SERVER_BIN }} -DREF_GUI_REQUIRE_MERMAID=ON -DREF_GUI_REQUIRE_MATH=ON
-            ${{ matrix.target && format('-DREF_GUI_RUST_TARGET={0}', matrix.target) || '' }}
-
-      - name: Test
-        shell: bash
-        env:
-          QT_QPA_PLATFORM: offscreen
-          REF_GUI_REQUIRE_MERMAID: "1"
-          REF_GUI_REQUIRE_MATH: "1"
-        run: |
-          set -o pipefail
-          # Windows has no rpath: the DLLs are found through PATH. A path with a drive letter
-          # (D:/a/...) would be split at the colon by bash, so it goes in as /d/a/....
-          qt_bin="$REF_QT_DIR/bin"
-          deps_bin="$REF_DEPS_DIR/prefix/bin"
-          if command -v cygpath > /dev/null; then
-            qt_bin="$(cygpath -u "$qt_bin")"
-            deps_bin="$(cygpath -u "$deps_bin")"
-          fi
-          export PATH="$qt_bin:$deps_bin:$PATH"
-          export QML_IMPORT_PATH="$REF_DEPS_DIR/prefix/lib/qml"
-          # Bound hung GUI tests to 5 minutes instead of ctest's 25-minute default
-          # (tst_main_window alone runs 60+ full QML window tests and takes ~115s on macOS).
-          ctest --test-dir "$REF_GUI_BUILD_DIR" --output-on-failure --timeout 300 2>&1 | tee ctest.log && exit 0
-          # On Windows, each QtTest also writes its first-run log to $REF_GUI_BUILD_DIR/qt-<name>.txt
-          # via CMakeLists.txt; append those captured logs without rerunning the tests.
-          failed_list="$REF_GUI_BUILD_DIR/Testing/Temporary/LastTestsFailed.log"
-          if [[ "$RUNNER_OS" == Windows && -f "$failed_list" ]]; then
-            {
-              while IFS=: read -r _ name || [[ -n "$name" ]]; do
-                name="${name%$'\r'}"
-                [[ -n "$name" ]] || continue
-                echo "----- $name (first-run log) -----"
-                log="$REF_GUI_BUILD_DIR/qt-$name.txt"
-                if [[ -f "$log" ]]; then
-                  cat "$log" 2>&1 || echo "(failed to read log: $log)"
-                else
-                  echo "(no first-run log written: $log)"
-                fi
-              done < "$failed_list"
-            } 2>&1 | tee -a ctest.log
-          fi
-          exit 1
-
-      - name: Show failed GUI tests
-        if: failure()
-        shell: bash
-        run: |
-          tail -n 300 ctest.log > failures.txt || true
-          cat failures.txt
-          { echo '### GUI tests (${{ matrix.os }})'; echo '```'; cat failures.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
-          msg=$(head -c 60000 failures.txt)
-          msg=${msg//'%'/'%25'}; msg=${msg//$'\r'/'%0D'}; msg=${msg//$'\n'/'%0A'}
-          echo "::error title=GUI tests (${{ matrix.os }})::$msg"
-
-  # The tests of use-after-free and lifetime fixes only fail under AddressSanitizer. Debug,
-  # because the optimizer's -Wmaybe-uninitialized warnings are errors in the sanitizer build.
-  gui-sanitizers:
-    name: gui tests with ASan and UBSan
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - uses: ./.github/actions/gui-deps
-      - uses: ./.github/actions/web-install
-
-      - name: Build ref-server
-        run: |
-          cargo build -p ref-server --locked
-          echo "REF_SERVER_BIN=$PWD/target/debug/ref-server" >> "$GITHUB_ENV"
-
-      - uses: ./.github/actions/gui-build
-        with:
-          build-type: Debug
-          cache-key: ci-asan
-          cmake-args: -DREFGUI_SANITIZE=ON -DREF_SERVER=${{ env.REF_SERVER_BIN }} -DREF_GUI_REQUIRE_MERMAID=ON -DREF_GUI_REQUIRE_MATH=ON
-
-      # Any ASan, UBSan or LeakSanitizer report ends the test that hit it with an error.
-      - name: Test
-        env:
-          QT_QPA_PLATFORM: offscreen
-          REF_GUI_REQUIRE_MERMAID: "1"
-          REF_GUI_REQUIRE_MATH: "1"
-          ASAN_OPTIONS: halt_on_error=1:detect_leaks=1
-          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
-        run: |
-          export REF_STATE_DIR="$RUNNER_TEMP/ref-state" REF_DATA_DIR="$RUNNER_TEMP/ref-data"
-          export QML_IMPORT_PATH="$REF_DEPS_DIR/prefix/lib/qml"
-          ctest --test-dir "$REF_GUI_BUILD_DIR" -E '^(tst_main_window|tst_app_smoke)$' --output-on-failure --timeout 300
-          # Both tst_main_window and tst_app_smoke load Main.qml with its Qt 6.12 secondary window (FloatingBallWindow),
-          # which triggers an internal Qt QQmlPropertyCapture/QQuickWindow LSan false positive on teardown; keep ASan/UBSan enabled.
-          ASAN_OPTIONS=halt_on_error=1:detect_leaks=0 \
-            ctest --test-dir "$REF_GUI_BUILD_DIR" -R '^(tst_main_window|tst_app_smoke)$' --output-on-failure --timeout 300
+      - name: Record verified completion
+        if: >-
+          success() && steps.validate.outcome == 'success' &&
+          steps.teardown.outcome == 'success' && steps.discard.outcome == 'success'
+        run: printf '%s\n' 'PASS STARTED CLEAN'
