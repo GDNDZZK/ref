@@ -1066,41 +1066,41 @@ begin
   if not Result then GitExtractCancelled := True;
 end;
 
-procedure GitCheckRecord(const Actual, Expected: TGitBoundItem; Published: Boolean);
+procedure GitCheckRecord(const Actual, Expected: TGitBoundItem; IsPublished: Boolean);
 var
   ID: String;
 begin
   ID := Expected.SourceID;
-  if Published then ID := Expected.FinalID;
+  if IsPublished then ID := Expected.FinalID;
   if (Actual.Rel <> Expected.Rel) or (Actual.SourceID <> ID) then GitUnsafe(Expected.Rel);
   if (Actual.IsDir <> Expected.IsDir) or (Actual.Links <> Expected.Links) then GitUnsafe(Expected.Rel);
   if (Actual.Size <> Expected.Size) or (Actual.SHA256 <> Expected.SHA256) then GitUnsafe(Expected.Rel);
-  if Actual.IsDir and Published then Exit; // created separately; its ID, not M0's stamp
+  if Actual.IsDir and IsPublished then Exit; // created separately; its ID, not M0's stamp
   if Actual.Stamp <> Expected.Stamp then GitUnsafe(Expected.Rel);
 end;
 
 procedure GitCheckInventory(const Stage: TGitStage; Dir: String);
 var
-  Published: Boolean;
+  IsPublished: Boolean;
   RootID: String;
   Items: TGitBoundItems;
   I: Integer;
 begin
-  Published := Dir = Stage.FinalDir;
-  if Published then RootID := Stage.FinalID else RootID := Stage.PrivateID;
+  IsPublished := Dir = Stage.FinalDir;
+  if IsPublished then RootID := Stage.FinalID else RootID := Stage.PrivateID;
   Items := GitReadTree(Dir, RootID);
   if GetArrayLength(Items) <> GetArrayLength(Stage.Pending) then GitUnsafe(Dir);
   for I := 0 to GetArrayLength(Items) - 1 do
-    GitCheckRecord(Items[I], Stage.Pending[I], Published);
+    GitCheckRecord(Items[I], Stage.Pending[I], IsPublished);
 end;
 
-function GitPinParents(const Stage: TGitStage; Rel: String; Published: Boolean;
+function GitPinParents(const Stage: TGitStage; Rel: String; IsPublished: Boolean;
   var Locks: TGitHandles): String;
 var
   Parent, ID: String;
   I, Index: Integer;
 begin
-  if Published then begin
+  if IsPublished then begin
     Parent := Stage.FinalDir;
     ID := Stage.FinalID;
   end else begin
@@ -1113,7 +1113,7 @@ begin
     if Rel[I] <> '/' then Continue;
     Index := GitIndex(Stage.Pending, Copy(Rel, 1, I - 1));
     if Index < 0 then GitUnsafe(Rel);
-    if Published then ID := Stage.Pending[Index].FinalID else ID := Stage.Pending[Index].SourceID;
+    if IsPublished then ID := Stage.Pending[Index].FinalID else ID := Stage.Pending[Index].SourceID;
     if (ID = '') or not Stage.Pending[Index].IsDir then GitUnsafe(Rel);
     GitPin(GitPath(Parent, Stage.Pending[Index].Rel), ID, Locks);
   end;
@@ -1461,7 +1461,7 @@ begin
   GitCheckInventory(Stage, Stage.FinalDir);
 end;
 
-function GitUndoDirectory(const Stage: TGitStage; Index: Integer; Published: Boolean): Boolean;
+function GitUndoDirectory(const Stage: TGitStage; Index: Integer; IsPublished: Boolean): Boolean;
 var
   Locks: TGitHandles;
   ID, Path: String;
@@ -1471,7 +1471,7 @@ begin
     try
       GitPinPath(ExtractFileDir(Stage.Root), Stage.ParentID, Locks);
       if Index < 0 then begin
-        if Published then begin
+        if IsPublished then begin
           Path := Stage.FinalDir;
           ID := Stage.FinalID;
         end else begin
@@ -1479,8 +1479,8 @@ begin
           ID := Stage.PrivateID;
         end;
       end else begin
-        Path := GitPinParents(Stage, Stage.Pending[Index].Rel, Published, Locks);
-        if Published then ID := Stage.Pending[Index].FinalID else ID := Stage.Pending[Index].SourceID;
+        Path := GitPinParents(Stage, Stage.Pending[Index].Rel, IsPublished, Locks);
+        if IsPublished then ID := Stage.Pending[Index].FinalID else ID := Stage.Pending[Index].SourceID;
       end;
       if ID = '' then GitUnsafe(Path);
       GitRemoveOwned(Path, ID, True, '');
