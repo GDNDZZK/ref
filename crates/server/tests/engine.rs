@@ -1817,6 +1817,151 @@ async fn load_from_history_marks_unfinished_tools_cancelled() {
 }
 
 #[tokio::test]
+async fn retained_compaction_source_cannot_become_human() {
+    use rusqlite::types::Value as SqlValue;
+
+    // Same five columns as history_rows, but take the complete parent in the
+    // same read transaction and explicitly close this independent reader.
+    async fn image(hub: &Hub, s: &Session) -> (Vec<SqlValue>, Vec<HistoryRow>) {
+        let store = hub.store.clone();
+        let sid = s.id.clone();
+        tokio::task::spawn_blocking(move || {
+            assert!(store.flush().is_ok());
+            let db = rusqlite::Connection::open_with_flags(
+                &store.path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            ).ok().expect("source reader");
+            let read = || -> rusqlite::Result<(Vec<SqlValue>, Vec<HistoryRow>)> {
+                let tx = db.unchecked_transaction()?;
+                let parent = tx.query_row(
+                    "SELECT id,info,cwd,title,name,created_at,updated_at,extra,parent,pinned_at,closed_at,stashed_resume
+                     FROM sessions WHERE id=?1",
+                    [&sid], |r| (0..12).map(|i| r.get(i)).collect::<rusqlite::Result<Vec<SqlValue>>>(),
+                )?;
+                let mut query = tx.prepare(
+                    "SELECT seq,id,time,data,layout_meta FROM messages WHERE session_id=?1 ORDER BY seq",
+                )?;
+                let rows = query.query_map([&sid], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                })?.collect::<rusqlite::Result<Vec<HistoryRow>>>()?;
+                drop(query);
+                tx.commit()?;
+                Ok((parent, rows))
+            };
+            let result = read();
+            assert!(db.close().is_ok());
+            result.ok().expect("source rows")
+        }).await.ok().expect("source worker")
+    }
+
+    async fn conflict(c: &Conn, sid: &str, frames: &mut Vec<ServerFrame>) {
+        wait_until("source conflict", TIMEOUT, || {
+            frames.extend(checked_drain(c));
+            frames.iter().any(|f| matches!(f, ServerFrame::Event {
+                session_id, event: SessionEvent::Error { text }
+            } if session_id == sid && text == SAVE_CONFLICT))
+        }).await;
+    }
+
+    for case in ["ordinary", "checked", "unchanged"] {
+        let (mock, hub, _, s) = run_turn(Arc::new(|_, _| Reply::Text("unused".into())), "source").await;
+        let conn = attached_conn(&hub, &s).await;
+        {
+            let c = conn.lock();
+            assert!(c.hello && !c.readonly && c.fg.contains(&s.id));
+        }
+        let mut original = history_text("sticky-probe");
+        assert!(original.role == Role::User && original.source == MessageSource::Human);
+        assert!(!original.id.is_empty() && original.goal_context.is_none());
+        original.source = MessageSource::Compaction;
+        {
+            let mut st = s.lock();
+            assert!(st.messages.is_empty() && st.queue.is_empty() && st.run.is_none());
+            assert!(st.window_start_seq == 0 && st.info.goal.is_none() && !st.closed);
+            st.messages.push(original.clone());
+        }
+        ref_server::ops::persist(&hub, &s);
+        let before = image(&hub, &s).await;
+        assert!(before.0[0] == SqlValue::Text(s.id.clone()) && before.0[10] == SqlValue::Null);
+        let [(seq, id, time, data, Some(layout))] = before.1.as_slice() else { panic!("single source row") };
+        assert!(*seq == 0 && id == &original.id && *time == original.time);
+        assert!(serde_json::from_str::<Value>(data).ok() == Some(json!(original)));
+        assert!(serde_json::from_str::<ref_proto::MessageLayoutMeta>(layout).ok()
+            == Some(ref_proto::compute_layout_meta(0, &original)));
+        let saved = hub.store.load(&s.id).ok().expect("read source");
+        assert!(saved.window_start_seq == 0 && saved.info.closed_at.is_none());
+        assert!(json!(saved.messages) == json!([original]));
+        let mut frames = checked_drain(&conn);
+        assert!(!frames.iter().any(|f| matches!(f, ServerFrame::Event {
+            event: SessionEvent::Error { .. } | SessionEvent::Closed, ..
+        }) || matches!(f, ServerFrame::Toast { text, .. } if text == SAVE_CONFLICT)));
+
+        let control = case == "unchanged";
+        let mut draft = original.clone();
+        if !control { draft.source = MessageSource::Human; }
+        {
+            let mut st = s.lock();
+            assert!(hub.session(&s.id).is_some_and(|live| Arc::ptr_eq(&live, &s)));
+            assert!(!st.closed && st.info.closed_at.is_none() && st.run.is_none() && st.queue.is_empty());
+            assert!(st.window_start_seq == 0 && json!(st.messages) == json!([original]));
+            if !control { st.messages[0].source = MessageSource::Human; }
+            assert!(json!(st.messages) == json!([draft]));
+        }
+        if case != "checked" {
+            ref_server::ops::persist(&hub, &s);
+            assert!(image(&hub, &s).await == before);
+            if !control {
+                // No Close has been issued: only the ordinary save can have failed.
+                conflict(&conn, &s.id, &mut frames).await;
+            }
+        }
+        let request = Request::Close { session_id: s.id.clone() };
+        let result = tokio::time::timeout(TIMEOUT, ref_server::api::handle(&hub, &conn, request))
+            .await.ok().expect("source close timeout");
+        if control {
+            assert!(result.is_ok() && hub.session(&s.id).is_none());
+            let after = image(&hub, &s).await;
+            let st = s.lock();
+            assert!(st.closed && st.info.closed_at.is_some());
+            assert!(after.0[10] == SqlValue::from(st.info.closed_at) && after.1 == before.1);
+        } else {
+            assert!(matches!(result, Err(e) if e.message == SAVE_CONFLICT && e.code.is_none()));
+            if case == "checked" { conflict(&conn, &s.id, &mut frames).await; }
+            assert!(hub.session(&s.id).is_some_and(|live| Arc::ptr_eq(&live, &s)));
+            {
+                let st = s.lock();
+                assert!(!st.closed && st.info.closed_at.is_none() && st.window_start_seq == 0);
+                assert!(json!(st.messages) == json!([draft]) && st.queue.is_empty() && st.run.is_none());
+            }
+            assert!(conn.lock().fg.contains(&s.id));
+            frames.extend(checked_drain(&conn));
+            assert!(!frames.iter().any(|f| matches!(f, ServerFrame::Toast { text, .. } if text == SAVE_CONFLICT)));
+            let copy = call(&hub, &conn, attach_request(&s, Some(1))).await;
+            assert!(copy["snapshot"]["messages"] == json!([draft]));
+            assert!(hub.session(&s.id).is_some_and(|live| Arc::ptr_eq(&live, &s)));
+            assert!(image(&hub, &s).await == before);
+        }
+        frames.extend(checked_drain(&conn));
+        assert_eq!(frames.iter().filter(|f| matches!(f, ServerFrame::Event {
+            session_id, event: SessionEvent::Closed
+        } if session_id == &s.id)).count(), usize::from(control));
+        assert_eq!(frames.iter().filter(|f| matches!(f, ServerFrame::Event {
+            session_id, event: SessionEvent::Error { text }
+        } if session_id == &s.id && text == SAVE_CONFLICT)).count(), usize::from(!control));
+        if !control {
+            assert!(!frames.iter().any(|f| matches!(f, ServerFrame::HistoryChanged {
+                change: Some(ref_proto::HistoryChange::Upserted { session }), ..
+            } if session.id == s.id)));
+            assert!(frames.iter().any(|f| matches!(f, ServerFrame::Toast {
+                level: ref_proto::ToastLevel::Warn, text
+            } if text == SAVE_CONFLICT)));
+        }
+        assert!(mock.count() == 0 && mock.titles().is_empty());
+        hub.remove_conn(conn.id);
+        assert!(hub.store.close().is_ok());
+    }
+}
+
+#[tokio::test]
 async fn auto_compaction_when_threshold_reached() {
     auto_compaction_with("autocompact", |cfg| cfg.compaction.threshold = 500.0).await;
 }
