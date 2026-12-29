@@ -3,6 +3,8 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use crate::util::lock;
 
 use ref_proto::{Message, MessageSource, SessionStatus, ToolState};
 use serde::{Deserialize, Serialize};
@@ -491,6 +493,7 @@ async fn claim_managed(
     owner: &Identity,
     last: &Outcome,
     store: Option<&Store>,
+    flight: &RestoreOwner,
 ) -> anyhow::Result<Option<(Claimed, ManagedResult)>> {
     let Some(_pins) = pin_dir(dir, false)? else {
         return Ok(None);
@@ -551,6 +554,7 @@ async fn claim_managed(
     );
     let scope = Scope::open(dir, Some(format!("{}/{}", owner.install_id, last.tx_id)))?;
     validate(&data.resume, &scope, store)?;
+    flight.remember(&data.resume)?;
     rename_once(&file, &dir.join(CLAIMED_FILE)).context("cannot claim suspended sessions")?;
     delete_open(&report).context("cannot clear claimed feedback; inspect manually")?;
     delete_open(&file).context("cannot clear claimed sessions; inspect manually")?;
@@ -558,7 +562,11 @@ async fn claim_managed(
     for path in [resume, result, dir.join(CLAIMED_FILE)] {
         ensure!(matches!(path.symlink_metadata(), Err(e) if e.kind() == io::ErrorKind::NotFound), SLOT_ERROR);
     }
-    Ok(Some((Claimed { resume: data.resume, scope }, feedback)))
+    Ok(Some((Claimed {
+        resume: data.resume, scope,
+        #[cfg(test)]
+        step: flight.hub.update.claim_step.clone(),
+    }, feedback)))
 }
 
 #[cfg(windows)]
@@ -679,12 +687,16 @@ impl Suspension {
     }
 
     pub(super) fn rollback(mut self) -> anyhow::Result<()> {
-        let mut failed = self.slot.as_mut().is_some_and(|slot| slot.discard().is_err());
+        let mut failed = false;
         for held in &self.held {
             if held.restore(&self.hub).is_err() {
                 tracing::error!("update queue ownership changed; retained handoff shadow");
                 failed = true;
             }
+        }
+        if !failed && self.slot.as_mut().is_some_and(|slot| slot.discard().is_err()) {
+            tracing::error!("update handoff cleanup unconfirmed; inspect update state");
+            failed = true;
         }
         self.settled = true;
         ensure!(!failed, SLOT_ERROR);
@@ -733,13 +745,22 @@ pub(super) fn suspend_for_apply(
     to_version: &str,
     pending_tool: Option<PendingUpdateTool>,
 ) -> anyhow::Result<Suspension> {
-    let mut slot = PortableSlot::open(state_dir, true)?.context(SLOT_ERROR)?;
-    let scope = Scope::open(state_dir, None)?;
-    ensure!(scope.directory == slot.dir.id(), SLOT_ERROR);
-    let mut suspended = suspend_with(hub, &scope, from_version, to_version, pending_tool,
-        |resume| slot.publish(resume))?;
-    suspended.slot = Some(slot);
-    Ok(suspended)
+    let edit = hub.update.begin_handoff().map_err(anyhow::Error::msg)?;
+    ensure!(!hub.shutdown.is_cancelled(), SLOT_ERROR);
+    let held = PortableSlot::open(state_dir, true)?.context(SLOT_ERROR)?;
+    ensure!(!hub.shutdown.is_cancelled(), SLOT_ERROR);
+    #[cfg(test)]
+    let held = PortableSlot { step: hub.update.claim_step.clone(), ..held };
+    let scope = held.scope();
+    ensure!(scope.valid(), SLOT_ERROR);
+    slot(held.lock.verify())?;
+    let suspension = Suspension {
+        hub: hub.clone(), _edit: edit, held: Vec::new(), resume: None, slot: Some(held), settled: false,
+    };
+    capture_with(suspension, &scope, from_version, to_version, pending_tool, |s, resume| {
+        validate(resume, &scope, Some(&s.hub.store))?;
+        s.slot.as_mut().context(SLOT_ERROR)?.publish(resume)
+    })
 }
 
 fn pending_matches(st: &SessionState, tool: &PendingUpdateTool, restoring: bool) -> bool {
@@ -753,6 +774,7 @@ fn pending_matches(st: &SessionState, tool: &PendingUpdateTool, restoring: bool)
             && name == "ref_update" && (*state == ToolState::Running || (restoring && *state == ToolState::Cancelled)))
 }
 
+#[cfg(any(windows, test))]
 pub(super) fn suspend_with(
     hub: &Arc<Hub>,
     scope: &Scope,
@@ -763,9 +785,21 @@ pub(super) fn suspend_with(
 ) -> anyhow::Result<Suspension> {
     let edit = hub.update.begin_handoff().map_err(anyhow::Error::msg)?;
     ensure!(!hub.shutdown.is_cancelled(), SLOT_ERROR);
-    let mut suspension = Suspension {
+    let suspension = Suspension {
         hub: hub.clone(), _edit: edit, held: Vec::new(), resume: None, slot: None, settled: false,
     };
+    capture_with(suspension, scope, from_version, to_version, pending_tool, |_, resume| publish(resume))
+}
+
+fn capture_with(
+    mut suspension: Suspension,
+    scope: &Scope,
+    from_version: &str,
+    to_version: &str,
+    pending_tool: Option<PendingUpdateTool>,
+    publish: impl FnOnce(&mut Suspension, &UpdateResume) -> anyhow::Result<()>,
+) -> anyhow::Result<Suspension> {
+    let hub = &suspension.hub.clone();
     let capture = (|| -> anyhow::Result<UpdateResume> {
         let mut sessions = Vec::new();
         let mut captured_tool = None;
@@ -812,7 +846,7 @@ pub(super) fn suspend_with(
             ensure!(held.owns(hub, &st) && !st.text_base.conflicted(), SLOT_ERROR);
         }
         ensure!(!hub.shutdown.is_cancelled(), SLOT_ERROR);
-        publish(&resume)?;
+        publish(&mut suspension, &resume)?;
         Ok(resume)
     })();
     match capture {
@@ -829,7 +863,7 @@ pub(super) fn suspend_with(
 }
 
 const PENDING_FILE: &str = "update-resume.pending";
-const SLOT_ERROR: &str = "Cannot verify the update handoff. Inspect update state before retrying.";
+pub(super) const SLOT_ERROR: &str = "Cannot verify the update handoff. Inspect update state before retrying.";
 const MAX_RESUME: u64 = 128 << 20;
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -840,6 +874,7 @@ pub(crate) struct Scope {
 }
 
 impl Scope {
+    #[cfg(any(windows, test))]
     pub(super) fn open(dir: &Path, attempt: Option<String>) -> anyhow::Result<Self> {
         let directory = slot(attachments::state_dir(dir))?.id();
         let scope = Self { directory, attempt };
@@ -858,30 +893,57 @@ impl Scope {
 pub(crate) struct Claimed {
     resume: UpdateResume,
     scope: Scope,
+    #[cfg(test)]
+    step: Arc<Breakpoint>,
 }
 
 impl Claimed {
+    #[cfg(test)]
+    pub(crate) fn at_retirement(&self) {
+        self.step.hit(Step::Immediate).unwrap();
+    }
+
     pub(crate) fn parts(&self) -> (&UpdateResume, &Scope) {
         (&self.resume, &self.scope)
     }
 }
 
 fn validate(resume: &UpdateResume, scope: &Scope, store: Option<&Store>) -> anyhow::Result<()> {
+    ensure!(scope.valid() && !resume.updated_from.trim().is_empty() && !resume.updated_to.trim().is_empty(), SLOT_ERROR);
     let mut sessions = HashSet::new();
     let mut messages = HashSet::new();
     for s in &resume.sessions {
         ensure!(crate::store::valid_id(&s.id) && sessions.insert(&s.id), SLOT_ERROR);
         for m in &s.queue {
             ensure!(crate::store::valid_id(&m.id) && messages.insert(&m.id), SLOT_ERROR);
+            ensure!(m.role == ref_proto::Role::User && matches!(m.source, MessageSource::Human
+                | MessageSource::Peer { .. } | MessageSource::Spawn { .. }
+                | MessageSource::Shell | MessageSource::Reminder), SLOT_ERROR);
+            ensure!(m.parts.iter().all(|part| match part {
+                ref_proto::Part::Text { .. } => true,
+                ref_proto::Part::Image { image, .. } => matches!(m.source, MessageSource::Human)
+                    && (image.is_stub() || (image.id.is_none() && image.size.is_none())),
+                _ => false,
+            }), SLOT_ERROR);
+            ensure!(m.goal_context.as_ref().is_none_or(|goal| goal.images.iter()
+                .all(|img| !img.is_stub() && img.id.is_none() && img.size.is_none())), SLOT_ERROR);
             ensure!(store.is_some() || attachments::valid_import(m), SLOT_ERROR);
         }
     }
-    if let Some(tool) = &resume.pending_update_tool {
-        ensure!(sessions.contains(&tool.session_id) && tool.from_version == resume.updated_from
-            && tool.to_version == resume.updated_to, SLOT_ERROR);
-    }
+    validate_pending(resume)?;
     if let Some(store) = store {
         attachments::verify_handoff(store, resume, scope).map_err(|_| anyhow::anyhow!(SLOT_ERROR))?;
+    }
+    Ok(())
+}
+
+fn validate_pending(resume: &UpdateResume) -> anyhow::Result<()> {
+    if let Some(tool) = &resume.pending_update_tool {
+        let mut callers = resume.sessions.iter().filter(|s| s.id == tool.session_id);
+        ensure!(callers.next().is_some_and(|s| s.kind == ResumeKind::None) && callers.next().is_none()
+            && crate::store::valid_id(&tool.message_id) && !tool.call_id.trim().is_empty()
+            && tool.from_version == resume.updated_from && tool.to_version == resume.updated_to
+            && !resume.sessions.iter().flat_map(|s| &s.queue).any(|m| m.id == tool.message_id), SLOT_ERROR);
     }
     Ok(())
 }
@@ -892,7 +954,7 @@ fn slot<T>(result: Result<T, attachments::Failure>) -> anyhow::Result<T> {
 
 #[cfg(test)]
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Step { Pending, Observed, BeforeRename, Renamed, BeforeFeedback, Removed, Retiring }
+enum Step { Pending, Observed, BeforeRename, Renamed, BeforeFeedback, Removed, Retiring, Immediate }
 
 #[cfg(test)]
 type Action = Box<dyn FnOnce() -> anyhow::Result<()> + Send>;
@@ -918,6 +980,66 @@ impl Breakpoint {
     }
 }
 
+struct Seen<T> {
+    file: StateFile,
+    value: T,
+    digest: [u8; 32],
+}
+
+struct Pair {
+    resume: Option<Seen<UpdateResume>>,
+    result: Option<Seen<UpdateResultFile>>,
+}
+
+type Delivery = (Option<Claimed>, Option<UpdateResultFile>);
+
+// Accept omitted legacy defaults, but never silently drop unknown fields
+// (in particular a future attachment reference in an expired payload).
+fn known_fields(raw: &serde_json::Value, encoded: &serde_json::Value) -> bool {
+    use serde_json::Value;
+    match (raw, encoded) {
+        (Value::Object(a), Value::Object(b)) => a.iter().all(|(k, v)| {
+            b.get(k).is_some_and(|other| known_fields(v, other))
+        }),
+        (Value::Array(a), Value::Array(b)) => a.len() == b.len()
+            && a.iter().zip(b).all(|(x, y)| known_fields(x, y)),
+        _ => raw == encoded,
+    }
+}
+
+impl Pair {
+    fn validate(&self, now: i64, scope: &Scope, store: Option<&Store>) -> anyhow::Result<()> {
+        if let Some(Seen { value: result, .. }) = &self.result {
+            ensure!(!result.from_version.trim().is_empty() && !result.to_version.trim().is_empty()
+                && result.created_at_ms <= now.saturating_add(MAX_FUTURE_SKEW_MS), SLOT_ERROR);
+        }
+        if let Some(Seen { value: resume, .. }) = &self.resume {
+            ensure!(resume.created_at_ms <= now.saturating_add(MAX_FUTURE_SKEW_MS), SLOT_ERROR);
+            let fresh = is_fresh(resume.created_at_ms, now);
+            if let Some(Seen { value: result, .. }) = &self.result {
+                ensure!(result.from_version == resume.updated_from && result.to_version == resume.updated_to
+                    && result.created_at_ms >= resume.created_at_ms
+                    && (!fresh || is_fresh(result.created_at_ms, now)), SLOT_ERROR);
+            }
+            // An expired reference is not automatically disposable, even
+            // with a matching depot and a still-valid manifest.
+            validate(resume, scope, if fresh { store } else { None })?;
+        }
+        Ok(())
+    }
+}
+
+enum Progress {
+    Empty,
+    Pending { file: StateFile, digest: [u8; 32] },
+    Pair(Published),
+    Unknown,
+}
+
+fn guard(check: anyhow::Result<()>) -> Result<(), attachments::Failure> {
+    check.map_err(|_| attachments::Failure::Damaged)
+}
+
 struct Published {
     pending: StateFile,
     resume: StateFile,
@@ -927,7 +1049,7 @@ struct Published {
 struct PortableSlot {
     dir: Arc<StateDir>,
     lock: StateFile,
-    published: Option<Published>,
+    published: Progress,
     #[cfg(test)]
     step: Arc<Breakpoint>,
 }
@@ -952,7 +1074,7 @@ impl PortableSlot {
         }
         let dir = slot(attachments::state_dir(state_dir))?;
         let lock = slot(dir.slot_lock())?;
-        let this = Self { dir, lock, published: None, #[cfg(test)] step: Arc::default() };
+        let this = Self { dir, lock, published: Progress::Empty, #[cfg(test)] step: Arc::default() };
         this.clear_fences()?;
         Ok(Some(this))
     }
@@ -971,126 +1093,227 @@ impl PortableSlot {
         Ok(())
     }
 
+    fn absent(&self, names: &[&str]) -> anyhow::Result<()> {
+        for name in names {
+            ensure!(self.get(name)?.is_none(), SLOT_ERROR);
+        }
+        slot(self.lock.verify())
+    }
+
     fn publish(&mut self, resume: &UpdateResume) -> anyhow::Result<()> {
+        use attachments::SlotIssue;
+        ensure!(matches!(self.published, Progress::Empty), SLOT_ERROR);
         self.clear_fences()?;
-        ensure!(self.get(RESUME_FILE)?.is_none() && self.get(RESULT_FILE)?.is_none(), SLOT_ERROR);
+        self.absent(&[RESUME_FILE, RESULT_FILE])?;
         let bytes = serde_json::to_vec(resume).map_err(|_| anyhow::anyhow!(SLOT_ERROR))?;
         ensure!(bytes.len() as u64 <= MAX_RESUME, SLOT_ERROR);
         let digest: [u8; 32] = Sha256::digest(&bytes).into();
-        slot(self.dir.publish(PENDING_FILE, &digest, || self.lock.verify()))?;
-        let pending = self.get(PENDING_FILE)?.context(SLOT_ERROR)?;
+        let file = match self.dir.publish_slot(PENDING_FILE, &digest, || {
+            guard(self.absent(&[RESUME_FILE, RESULT_FILE, CLAIMED_FILE]))
+        }) {
+            Ok(file) => file,
+            Err(SlotIssue::Before(_)) => anyhow::bail!(SLOT_ERROR),
+            Err(SlotIssue::Unknown) => {
+                self.published = Progress::Unknown;
+                anyhow::bail!(SLOT_ERROR)
+            }
+        };
+        self.published = Progress::Pending { file, digest };
         #[cfg(test)]
         self.step.hit(Step::Pending)?;
-        slot(self.dir.publish(RESUME_FILE, &bytes, || {
-            pending.verify()?;
-            self.lock.verify()
-        }))?;
-        let resume = self.get(RESUME_FILE)?.context(SLOT_ERROR)?;
-        self.published = Some(Published { pending, resume, digest });
-        self.verify_published()
-    }
-
-    fn verify_published(&self) -> anyhow::Result<()> {
-        let published = self.published.as_ref().context(SLOT_ERROR)?;
-        let pending = self.get(PENDING_FILE)?.context(SLOT_ERROR)?;
-        let resume = self.get(RESUME_FILE)?.context(SLOT_ERROR)?;
-        ensure!(pending.identity() == published.pending.identity()
-            && resume.identity() == published.resume.identity(), SLOT_ERROR);
-        ensure!(slot(pending.read(32))? == published.digest
-            && <[u8; 32]>::from(Sha256::digest(slot(resume.read(MAX_RESUME))?)) == published.digest, SLOT_ERROR);
+        let Progress::Pending { file, .. } = &self.published else { unreachable!() };
+        let pending_digest = Sha256::digest(digest).into();
+        let resume = match self.dir.publish_slot(RESUME_FILE, &bytes, || {
+            file.verify_bytes(32, &pending_digest)?;
+            guard(self.absent(&[RESULT_FILE, CLAIMED_FILE]))
+        }) {
+            Ok(file) => file,
+            Err(SlotIssue::Before(_)) => anyhow::bail!(SLOT_ERROR),
+            Err(SlotIssue::Unknown) => {
+                self.published = Progress::Unknown;
+                anyhow::bail!(SLOT_ERROR)
+            }
+        };
+        let Progress::Pending { file: pending, .. } = std::mem::replace(&mut self.published, Progress::Unknown)
+            else { unreachable!() };
+        self.published = Progress::Pair(Published { pending, resume, digest });
+        if self.verify_published().is_err() {
+            self.published = Progress::Unknown;
+            anyhow::bail!(SLOT_ERROR);
+        }
         Ok(())
     }
 
+    fn verify_published(&self) -> anyhow::Result<()> {
+        let Progress::Pair(p) = &self.published else { anyhow::bail!(SLOT_ERROR) };
+        slot(p.resume.verify_bytes(MAX_RESUME, &p.digest))?;
+        slot(p.pending.verify_bytes(32, &Sha256::digest(p.digest).into()))?;
+        self.absent(&[RESULT_FILE, CLAIMED_FILE])
+    }
+
     fn discard(&mut self) -> anyhow::Result<()> {
-        self.verify_published()?;
-        let published = self.published.take().context(SLOT_ERROR)?;
-        slot(published.resume.remove(|| {
-            published.pending.verify()?;
-            self.lock.verify()
+        // Consume authorization even on failure. A later opener never adopts
+        // a pending marker and a failed deletion is never retried by name.
+        let (pending, digest) = match std::mem::replace(&mut self.published, Progress::Unknown) {
+            Progress::Empty => return Ok(()),
+            Progress::Unknown => anyhow::bail!(SLOT_ERROR),
+            Progress::Pending { file, digest } => (file, digest),
+            Progress::Pair(Published { pending, resume, digest }) => {
+                slot(resume.remove_seen(MAX_RESUME, &digest, || {
+                    pending.verify_bytes(32, &Sha256::digest(digest).into())?;
+                    guard(self.absent(&[RESULT_FILE, CLAIMED_FILE]))
+                }))?;
+                (pending, digest)
+            }
+        };
+        slot(pending.remove_seen(32, &Sha256::digest(digest).into(), || {
+            guard(self.absent(&[RESUME_FILE, RESULT_FILE, CLAIMED_FILE]))
         }))?;
-        ensure!(self.get(RESUME_FILE)?.is_none(), SLOT_ERROR);
-        slot(published.pending.remove(|| self.lock.verify()))
+        self.clear_fences()?;
+        self.absent(&[RESUME_FILE, RESULT_FILE])
     }
 
     fn grant(&mut self) -> anyhow::Result<()> {
-        self.verify_published()?;
-        let published = self.published.take().context(SLOT_ERROR)?;
-        slot(published.pending.remove(|| {
-            published.resume.verify()?;
-            self.lock.verify()
+        if self.verify_published().is_err() {
+            self.published = Progress::Unknown;
+            anyhow::bail!(SLOT_ERROR);
+        }
+        let Progress::Pair(p) = std::mem::replace(&mut self.published, Progress::Unknown)
+            else { anyhow::bail!(SLOT_ERROR) };
+        slot(p.pending.remove_seen(32, &Sha256::digest(p.digest).into(), || {
+            p.resume.verify_bytes(MAX_RESUME, &p.digest)?;
+            guard(self.absent(&[RESULT_FILE, CLAIMED_FILE]))
         }))?;
-        slot(published.resume.verify())
+        slot(p.resume.verify_bytes(MAX_RESUME, &p.digest))?;
+        self.absent(&[PENDING_FILE, RESULT_FILE, CLAIMED_FILE])
     }
 
-    fn take_resume(&mut self, now: i64, store: Option<&Store>) -> anyhow::Result<Option<Claimed>> {
-        self.clear_fences()?;
-        let Some(file) = self.get(RESUME_FILE)? else { return Ok(None) };
-        let resume: UpdateResume = serde_json::from_slice(&slot(file.read(MAX_RESUME))?)
-            .map_err(|_| anyhow::anyhow!(SLOT_ERROR))?;
-        let scope = self.scope();
-        validate(&resume, &scope, store)?;
-        if !is_fresh(resume.created_at_ms, now) {
-            ensure!(resume.sessions.iter().flat_map(|s| &s.queue).all(attachments::valid_import), SLOT_ERROR);
-            slot(file.remove(|| self.lock.verify()))?;
-            return Ok(None);
-        }
-        self.clear_fences()?;
-        #[cfg(test)]
-        self.step.hit(Step::BeforeRename)?;
-        let claimed = slot(file.claim(CLAIMED_FILE, || self.lock.verify()))?;
-        #[cfg(test)]
-        self.step.hit(Step::Renamed)?;
-        ensure!(self.get(RESUME_FILE)?.is_none(), SLOT_ERROR);
-        slot(claimed.remove(|| self.lock.verify()))?;
-        self.clear_fences()?;
-        ensure!(self.get(RESUME_FILE)?.is_none(), SLOT_ERROR);
-        #[cfg(test)]
-        self.step.hit(Step::Removed)?;
-        Ok(Some(Claimed { resume, scope }))
+    fn observe<T: serde::de::DeserializeOwned + Serialize>(&self, name: &str) -> anyhow::Result<Option<Seen<T>>> {
+        let Some(file) = self.get(name)? else { return Ok(None) };
+        let bytes = slot(file.read(MAX_RESUME))?;
+        let digest = Sha256::digest(&bytes).into();
+        let value: T = serde_json::from_slice(&bytes).map_err(|_| anyhow::anyhow!(SLOT_ERROR))?;
+        let raw = serde_json::from_slice(&bytes).map_err(|_| anyhow::anyhow!(SLOT_ERROR))?;
+        drop(bytes);
+        ensure!(known_fields(&raw, &serde_json::to_value(&value)?), SLOT_ERROR);
+        Ok(Some(Seen { file, value, digest }))
     }
 
-    fn feedback(&self) -> anyhow::Result<Option<(StateFile, UpdateResultFile)>> {
-        let Some(file) = self.get(RESULT_FILE)? else { return Ok(None) };
-        let result = serde_json::from_slice(&slot(file.read(MAX_RESUME))?)
-            .map_err(|_| anyhow::anyhow!(SLOT_ERROR))?;
-        Ok(Some((file, result)))
-    }
-
-    fn claim(&mut self, now: i64, store: Option<&Store>) -> anyhow::Result<(Option<Claimed>, Option<UpdateResultFile>)> {
-        let feedback = self.feedback()?;
-        let expected = self.get(RESUME_FILE)?;
-        if let Some((_, result)) = &feedback && let Some(file) = &expected {
-            let resume: UpdateResume = serde_json::from_slice(&slot(file.read(MAX_RESUME))?)
-                .map_err(|_| anyhow::anyhow!(SLOT_ERROR))?;
-            ensure!(result.from_version == resume.updated_from && result.to_version == resume.updated_to
-                && result.created_at_ms >= resume.created_at_ms && is_fresh(result.created_at_ms, now), SLOT_ERROR);
-        }
-        if let Some(file) = expected {
-            slot(file.verify())?;
-        }
+    fn snapshot(&self) -> anyhow::Result<Pair> {
+        self.clear_fences()?;
+        let result = self.observe(RESULT_FILE)?;
+        let resume = self.observe(RESUME_FILE)?;
         #[cfg(test)]
         self.step.hit(Step::Observed)?;
-        let resume = self.take_resume(now, store)?;
-        let feedback = match feedback {
-            Some((file, result)) => {
-                #[cfg(test)]
-                self.step.hit(Step::BeforeFeedback)?;
-                slot(file.remove(|| self.lock.verify()))?;
-                is_fresh(result.created_at_ms, now).then_some(result)
+        Ok(Pair { resume, result })
+    }
+
+    fn check_name<T>(&self, name: &str, seen: Option<&Seen<T>>) -> anyhow::Result<()> {
+        match seen {
+            Some(observed) => {
+                slot(observed.file.verify_bytes(MAX_RESUME, &observed.digest))?;
+                slot(self.lock.verify())
             }
-            None => {
-                ensure!(self.get(RESULT_FILE)?.is_none(), SLOT_ERROR);
-                None
+            None => self.absent(&[name]),
+        }
+    }
+
+    fn claim(&mut self, now: i64, store: Option<&Store>, owner: &RestoreOwner) -> anyhow::Result<Delivery> {
+        let pair = self.snapshot()?;
+        pair.validate(now, &self.scope(), store)?;
+        self.consume_seen(pair, now, Some(owner), ref_proto::now_ms)
+    }
+
+    fn consume_seen(&mut self, pair: Pair, now: i64, owner: Option<&RestoreOwner>,
+        clock: impl Fn() -> i64) -> anyhow::Result<Delivery>
+    {
+        let Pair { mut resume, result } = pair;
+        let created = resume.as_ref().map(|s| s.value.created_at_ms);
+        let reported = result.as_ref().map(|s| s.value.created_at_ms);
+        let fresh = created.is_some_and(|t| is_fresh(t, now));
+        let report = reported.is_some_and(|t| is_fresh(t, now));
+        // Never change from delivery to cleanup (or vice versa) mid-claim.
+        let current = || -> anyhow::Result<()> {
+            if let Some(owner) = owner { owner.check()?; }
+            let at = clock();
+            for (time, expected) in [(created, fresh), (reported, report)] {
+                if let Some(t) = time {
+                    ensure!(t <= at.saturating_add(MAX_FUTURE_SKEW_MS) && is_fresh(t, at) == expected, SLOT_ERROR);
+                }
             }
+            Ok(())
         };
-        Ok((resume, feedback))
+        self.clear_fences()?;
+        self.check_name(RESULT_FILE, result.as_ref())?;
+        self.check_name(RESUME_FILE, resume.as_ref())?;
+        current()?;
+        if let Some(mut seen) = resume.take() {
+            if let Some(owner) = owner { owner.remember(&seen.value)?; }
+            #[cfg(test)]
+            self.step.hit(Step::BeforeRename)?;
+            seen.file = slot(seen.file.claim_seen(CLAIMED_FILE, MAX_RESUME, &seen.digest, || {
+                guard(self.check_name(RESULT_FILE, result.as_ref()))?;
+                guard(self.clear_fences())?;
+                guard(current())
+            }))?;
+            resume = Some(seen);
+            #[cfg(test)]
+            self.step.hit(Step::Renamed)?;
+        }
+        self.absent(&[RESUME_FILE, PENDING_FILE])?;
+        self.check_name(CLAIMED_FILE, resume.as_ref())?;
+        self.check_name(RESULT_FILE, result.as_ref())?;
+        let feedback = if let Some(seen) = result {
+            #[cfg(test)]
+            self.step.hit(Step::BeforeFeedback)?;
+            if let Some(owner) = owner { owner.recovery.issued.store(true, Ordering::Release); }
+            slot(seen.file.remove_seen(MAX_RESUME, &seen.digest, || {
+                guard(self.check_name(CLAIMED_FILE, resume.as_ref()))?;
+                guard(self.absent(&[RESUME_FILE, PENDING_FILE]))?;
+                guard(current())
+            }))?;
+            report.then_some(seen.value)
+        } else {
+            None
+        };
+        self.absent(&[RESUME_FILE, RESULT_FILE, PENDING_FILE])?;
+        let payload = if let Some(seen) = resume {
+            slot(seen.file.remove_seen(MAX_RESUME, &seen.digest, || {
+                guard(self.absent(&[RESUME_FILE, RESULT_FILE, PENDING_FILE]))?;
+                guard(current())
+            }))?;
+            #[cfg(test)]
+            self.step.hit(Step::Removed)?;
+            fresh.then_some(seen.value)
+        } else {
+            None
+        };
+        self.clear_fences()?;
+        self.absent(&[RESUME_FILE, RESULT_FILE])?;
+        current()?;
+        Ok((payload.map(|resume| Claimed {
+            resume, scope: self.scope(),
+            #[cfg(test)]
+            step: self.step.clone(),
+        }), feedback))
+    }
+
+    fn take_resume(&mut self, clock: impl Fn() -> i64, store: Option<&Store>) -> anyhow::Result<Option<Claimed>> {
+        let pair = self.snapshot()?;
+        ensure!(pair.result.is_none(), SLOT_ERROR);
+        let now = clock();
+        pair.validate(now, &self.scope(), store)?;
+        Ok(self.consume_seen(pair, now, None, clock)?.0)
     }
 }
 
 pub fn write_resume(state_dir: &Path, resume: &UpdateResume) -> anyhow::Result<()> {
     let mut slot = PortableSlot::open(state_dir, true)?.context(SLOT_ERROR)?;
     validate(resume, &slot.scope(), None)?;
-    slot.publish(resume)?;
+    if let Err(error) = slot.publish(resume) {
+        slot.discard()?;
+        return Err(error);
+    }
     slot.grant()
 }
 
@@ -1098,7 +1321,10 @@ pub fn write_result(state_dir: &Path, result: &UpdateResultFile) -> anyhow::Resu
     let held = PortableSlot::open(state_dir, true)?.context(SLOT_ERROR)?;
     let data = serde_json::to_vec(result)?;
     ensure!(data.len() as u64 <= MAX_RESUME, SLOT_ERROR);
-    slot(held.dir.publish(RESULT_FILE, &data, || held.lock.verify()))
+    let file = held.dir.publish_slot(RESULT_FILE, &data, || guard(held.clear_fences()))
+        .map_err(|_| anyhow::anyhow!(SLOT_ERROR))?;
+    slot(file.verify_bytes(MAX_RESUME, &Sha256::digest(data).into()))?;
+    held.clear_fences()
 }
 
 fn is_fresh(created_at_ms: i64, now_ms: i64) -> bool {
@@ -1108,17 +1334,26 @@ fn is_fresh(created_at_ms: i64, now_ms: i64) -> bool {
     now_ms.saturating_sub(created_at_ms) <= RESUME_TTL_MS
 }
 
+#[cfg(test)]
 fn claim_portable(state_dir: &Path, now: i64, store: Option<&Store>) -> anyhow::Result<Option<Claimed>> {
     let Some(mut slot) = PortableSlot::open(state_dir, false)? else { return Ok(None) };
-    slot.take_resume(now, store)
+    slot.take_resume(|| now, store)
 }
 
 pub fn consume_resume(state_dir: &Path) -> Option<UpdateResume> {
-    consume_resume_at(state_dir, ref_proto::now_ms())
+    consume_resume_with(state_dir, ref_proto::now_ms)
 }
 
+#[cfg(test)]
 pub(crate) fn consume_resume_at(state_dir: &Path, now_ms: i64) -> Option<UpdateResume> {
-    match claim_portable(state_dir, now_ms, None) {
+    consume_resume_with(state_dir, || now_ms)
+}
+
+fn consume_resume_with(state_dir: &Path, clock: impl Fn() -> i64) -> Option<UpdateResume> {
+    match PortableSlot::open(state_dir, false).and_then(|slot| match slot {
+        Some(mut held) => held.take_resume(clock, None),
+        None => Ok(None),
+    }) {
         Ok(claim) => claim.map(|c| c.resume),
         Err(_) => {
             tracing::warn!("cannot claim update handoff");
@@ -1128,16 +1363,22 @@ pub(crate) fn consume_resume_at(state_dir: &Path, now_ms: i64) -> Option<UpdateR
 }
 
 pub fn consume_result(state_dir: &Path) -> Option<UpdateResultFile> {
-    consume_result_at(state_dir, ref_proto::now_ms())
+    consume_result_with(state_dir, ref_proto::now_ms)
 }
 
+#[cfg(test)]
 pub(crate) fn consume_result_at(state_dir: &Path, now_ms: i64) -> Option<UpdateResultFile> {
+    consume_result_with(state_dir, || now_ms)
+}
+
+fn consume_result_with(state_dir: &Path, clock: impl Fn() -> i64) -> Option<UpdateResultFile> {
     let consume = || -> anyhow::Result<Option<UpdateResultFile>> {
-        let Some(slot) = PortableSlot::open(state_dir, false)? else { return Ok(None) };
-        ensure!(slot.get(RESUME_FILE)?.is_none(), SLOT_ERROR);
-        let Some((file, result)) = slot.feedback()? else { return Ok(None) };
-        file.remove(|| slot.lock.verify()).map_err(|_| anyhow::anyhow!(SLOT_ERROR))?;
-        Ok(is_fresh(result.created_at_ms, now_ms).then_some(result))
+        let Some(mut slot) = PortableSlot::open(state_dir, false)? else { return Ok(None) };
+        let pair = slot.snapshot()?;
+        ensure!(pair.resume.is_none(), SLOT_ERROR);
+        let now = clock();
+        pair.validate(now, &slot.scope(), None)?;
+        Ok(slot.consume_seen(pair, now, None, clock)?.1)
     };
     consume().unwrap_or_else(|_| {
         tracing::warn!("cannot claim update feedback");
@@ -1252,7 +1493,7 @@ fn install_queue(hub: &Arc<Hub>, session: &Arc<Session>, entry: &SuspendedSessio
 pub(crate) async fn load_suspended(hub: &Arc<Hub>, entry: SuspendedSession)
     -> Result<(Arc<Session>, ResumeKind), String> {
     // The last-open path carries no capability. Attachment queues require Claimed.
-    if !entry.queue.iter().all(attachments::valid_import) {
+    if hub.update.quarantined.load(Ordering::Acquire) || !entry.queue.iter().all(attachments::valid_import) {
         return Err(SLOT_ERROR.into());
     }
     let session = preflight_session(hub, &entry).await?;
@@ -1294,84 +1535,158 @@ pub(crate) fn resume_by_kind(
     crate::engine::submit(hub, session, msg);
 }
 
+// The manager retains only inert material. No edit guard, Hub or Claim:
+// shutdown must still be able to drain after an interrupted restore.
+#[derive(Default)]
+pub(super) struct Recovery {
+    incoming: std::sync::Mutex<Option<Arc<UpdateResume>>>,
+    issued: AtomicBool,
+}
+
+struct RestoreOwner {
+    hub: Arc<Hub>,
+    _edit: Arc<tokio::sync::OwnedRwLockWriteGuard<()>>,
+    recovery: Arc<Recovery>,
+    id: Arc<()>,
+    settled: AtomicBool,
+}
+
+impl RestoreOwner {
+    fn begin(hub: &Arc<Hub>) -> Option<Arc<Self>> {
+        let update = &hub.update;
+        let edit = update.begin_handoff().ok()?;
+        if hub.shutdown.is_cancelled() || lock(&update.recovery).is_some() {
+            return None;
+        }
+        let id = Arc::new(());
+        {
+            let mut state = lock(&update.state);
+            // Managed startup can preset restoring, but never restore_id.
+            if state.restore_id.is_some() || super::UpdateManager::is_busy_phase(state.phase)
+                || state.phase == ref_proto::UpdatePhase::Checking
+            {
+                return None;
+            }
+            state.restoring = true;
+            state.restore_id = Some(id.clone());
+        }
+        let recovery = Arc::new(Recovery::default());
+        *lock(&update.recovery) = Some(recovery.clone());
+        Some(Arc::new(Self {
+            hub: hub.clone(), _edit: Arc::new(edit), recovery, id, settled: AtomicBool::new(false),
+        }))
+    }
+
+    fn worker_failed(&self, _: tokio::task::JoinError) -> anyhow::Error {
+        self.hub.update.quarantined.store(true, Ordering::Release);
+        anyhow::anyhow!(SLOT_ERROR)
+    }
+
+    fn check(&self) -> anyhow::Result<()> {
+        let update = &self.hub.update;
+        ensure!(!self.hub.shutdown.is_cancelled() && !update.quarantined.load(Ordering::Acquire)
+            && !update.departing.load(Ordering::Acquire) && !self.settled.load(Ordering::Acquire), SLOT_ERROR);
+        ensure!(lock(&update.recovery).as_ref().is_some_and(|r| Arc::ptr_eq(r, &self.recovery)), SLOT_ERROR);
+        let state = lock(&update.state);
+        ensure!(state.restoring && state.restore_id.as_ref().is_some_and(|id| Arc::ptr_eq(id, &self.id)), SLOT_ERROR);
+        Ok(())
+    }
+
+    fn remember(&self, resume: &UpdateResume) -> anyhow::Result<()> {
+        let copy = Arc::new(resume.clone());
+        self.check()?;
+        let mut incoming = lock(&self.recovery.incoming);
+        ensure!(incoming.is_none(), SLOT_ERROR);
+        *incoming = Some(copy);
+        self.recovery.issued.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    fn finish(&self, complete: bool) {
+        let update = &self.hub.update;
+        let pending = !complete && (self.recovery.issued.load(Ordering::Acquire)
+            || update.quarantined.load(Ordering::Acquire));
+        if pending {
+            update.quarantined.store(true, Ordering::Release);
+        }
+        // The write ticket is still exclusive. No other flight can take either slot.
+        if !lock(&update.recovery).as_ref().is_some_and(|r| Arc::ptr_eq(r, &self.recovery)) {
+            return;
+        }
+        {
+            let mut state = lock(&update.state);
+            if !state.restore_id.as_ref().is_some_and(|id| Arc::ptr_eq(id, &self.id)) {
+                return;
+            }
+            if !complete {
+                state.phase = ref_proto::UpdatePhase::Error;
+                state.error = Some(SLOT_ERROR.into());
+            }
+            state.restore_id = None;
+            state.restoring = false;
+        }
+        if !pending {
+            let released = lock(&update.recovery).take();
+            drop(released);
+        }
+        self.settled.store(true, Ordering::Release);
+        self.hub.broadcast_update_status(&update.status_for(true));
+    }
+}
+
+impl Drop for RestoreOwner {
+    fn drop(&mut self) {
+        if !self.settled.load(Ordering::Acquire) {
+            self.hub.update.quarantined.store(true, Ordering::Release);
+        }
+    }
+}
+
 /// Managed startup publishes its instance first: the helper cannot provide
 /// restart feedback until it has verified that exact instance.
 pub async fn restore_after_update(hub: &Arc<Hub>) {
-    #[cfg(windows)]
-    struct RestoreGuard<'a>(&'a Hub);
-    #[cfg(windows)]
-    impl Drop for RestoreGuard<'_> {
-        fn drop(&mut self) {
-            crate::util::lock(&self.0.update.state).restoring = false;
-            self.0
-                .broadcast_update_status(&self.0.update.status_for(true));
-        }
+    let Some(owner) = RestoreOwner::begin(hub) else { return };
+    // The public waiter can detach, but cannot orphan a blocking claim.
+    if tokio::spawn(async move {
+        let complete = restore_owned(owner.clone()).await.is_ok();
+        owner.finish(complete);
+    }).await.is_err() {
+        tracing::error!("update restore task did not complete");
     }
-    #[cfg(windows)]
-    let _guard = crate::util::lock(&hub.update.state)
-        .restoring
-        .then(|| RestoreGuard(hub));
+}
+
+async fn restore_owned(owner: Arc<RestoreOwner>) -> anyhow::Result<()> {
+    owner.check()?;
+    let hub = &owner.hub;
     let Some(state_dir) = hub.opts.state_dir.as_deref() else {
         #[cfg(windows)]
-        if _guard.is_some() {
-            hub.update
-                .set_post_update_error("Missing update state directory".into());
-        }
-        return;
+        ensure!(matches!(hub.update.checked_scope(), Ok(None)), SLOT_ERROR);
+        return Ok(());
     };
-    let Ok(edit) = hub.update.begin_handoff() else {
-        hub.update.set_post_update_error(SLOT_ERROR.into());
-        return;
-    };
-    let edit = Arc::new(edit);
-    if hub.shutdown.is_cancelled() {
-        return;
-    }
     #[cfg(windows)]
-    match attempt(hub, state_dir) {
-        Ok(None) => return,
-        Ok(Some((dir, Some(last)))) => {
-            if let Err(e) = restore_managed(hub, &dir, &last, &edit).await {
-                hub.update
-                    .set_post_update_error(format!("Cannot resume update: {e:#}"));
-            }
-            return;
-        }
-        Err(e) => {
-            hub.update
-                .set_post_update_error(format!("Cannot verify update handoff: {e:#}"));
-            return;
-        }
-        Ok(Some((_, None))) => {}
+    match attempt(hub, state_dir)? {
+        None => return Ok(()),
+        Some((dir, Some(last))) => return restore_managed(&owner, &dir, &last).await,
+        Some((_, None)) => {}
     }
     let dir = state_dir.to_owned();
     let store = hub.store.clone();
-    let held = edit.clone();
-    #[cfg(test)]
-    let step = hub.update.claim_step.clone();
-    let result = tokio::task::spawn_blocking(move || {
-        let _edit = held;
+    let held = owner.clone();
+    let (claim, update_err) = tokio::task::spawn_blocking(move || {
+        held.check()?;
         match PortableSlot::open(&dir, false)? {
             Some(mut slot) => {
                 #[cfg(test)]
-                { slot.step = step; }
-                slot.claim(ref_proto::now_ms(), Some(&store))
+                { slot.step = held.hub.update.claim_step.clone(); }
+                slot.claim(ref_proto::now_ms(), Some(&store), &held)
             }
             None => Ok((None, None)),
         }
-    }).await;
-    let Ok(Ok((claim, update_err))) = result else {
-        hub.update.set_post_update_error(SLOT_ERROR.into());
-        return;
-    };
+    }).await.map_err(|e| owner.worker_failed(e))??;
+    owner.check()?;
     let error_text = update_err.as_ref().map(|r| r.error.clone());
     let had_error = if let Some(res) = update_err {
-        tracing::warn!(
-            from = %res.from_version,
-            to = %res.to_version,
-            "previous update reported an error: {}",
-            res.error
-        );
+        tracing::warn!("previous update reported an error");
         hub.update.set_post_update_error(res.error);
         true
     } else {
@@ -1379,17 +1694,17 @@ pub async fn restore_after_update(hub: &Arc<Hub>) {
     };
 
     let Some(resume) = claim else {
-        return;
+        return Ok(());
     };
 
     let update_succeeded =
         should_mark_just_updated(had_error, ref_proto::APP_VERSION, &resume.resume.updated_to);
-    restore_sessions(hub, resume, update_succeeded, error_text).await;
+    restore_sessions(&owner, resume, update_succeeded, error_text).await
 }
 
 #[cfg(windows)]
-async fn restore_managed(hub: &Arc<Hub>, dir: &Path, last: &Outcome,
-    edit: &Arc<tokio::sync::OwnedRwLockWriteGuard<()>>) -> anyhow::Result<()> {
+async fn restore_managed(flight: &Arc<RestoreOwner>, dir: &Path, last: &Outcome) -> anyhow::Result<()> {
+    let hub = &flight.hub;
     let owner = hub
         .update
         .checked_scope()
@@ -1397,14 +1712,15 @@ async fn restore_managed(hub: &Arc<Hub>, dir: &Path, last: &Outcome,
         .context("installation changed")?;
     let store = hub.store.clone();
     let (directory, outcome) = (dir.to_owned(), last.clone());
-    let held = edit.clone();
+    let held = flight.clone();
     let runtime = tokio::runtime::Handle::current();
     let Some((resume, result)) = tokio::task::spawn_blocking(move || {
-        let _edit = held;
-        runtime.block_on(claim_managed(&directory, &owner, &outcome, Some(&store)))
-    }).await.map_err(|_| anyhow::anyhow!(SLOT_ERROR))?? else {
+        held.check()?;
+        runtime.block_on(claim_managed(&directory, &owner, &outcome, Some(&store), &held))
+    }).await.map_err(|e| flight.worker_failed(e))?? else {
         return Ok(());
     };
+    flight.check()?;
     let success = restart_succeeded(last, &result, ref_proto::APP_VERSION, &resume.resume.updated_to);
     let error = if success {
         None
@@ -1415,43 +1731,36 @@ async fn restore_managed(hub: &Arc<Hub>, dir: &Path, last: &Outcome,
         hub.update.set_post_update_error(message.clone());
         Some(message)
     };
-    restore_sessions(hub, resume, success, error).await;
-    Ok(())
+    restore_sessions(flight, resume, success, error).await
 }
 
 async fn restore_sessions(
-    hub: &Arc<Hub>,
+    owner: &Arc<RestoreOwner>,
     claim: Claimed,
     update_succeeded: bool,
     error_text: Option<String>,
-) {
+) -> anyhow::Result<()> {
+    let hub = &owner.hub;
     let resume = &claim.resume;
     let pending = resume.pending_update_tool.as_ref();
     let mut loaded = Vec::new();
     for entry in &resume.sessions {
-        let Ok(session) = preflight_session(hub, entry).await else {
-            hub.update.set_post_update_error(SLOT_ERROR.into());
-            return;
-        };
+        owner.check()?;
+        let session = preflight_session(hub, entry).await.map_err(|_| anyhow::anyhow!(SLOT_ERROR))?;
         if let Some(tool) = pending.filter(|t| t.session_id == entry.id)
             && !pending_matches(&session.lock(), tool, true)
         {
-            hub.update.set_post_update_error(SLOT_ERROR.into());
-            return;
+            anyhow::bail!(SLOT_ERROR)
         }
         loaded.push(session);
     }
     for (session, entry) in loaded.iter().zip(&resume.sessions) {
-        if install_queue(hub, session, entry).is_err() {
-            hub.update.set_post_update_error(SLOT_ERROR.into());
-            return;
-        }
+        owner.check()?;
+        install_queue(hub, session, entry).map_err(|_| anyhow::anyhow!(SLOT_ERROR))?;
     }
     for (session, entry) in loaded.iter().zip(&resume.sessions) {
-        if hub.shutdown.is_cancelled() || session.lock().text_base.conflicted() {
-            hub.update.set_post_update_error(SLOT_ERROR.into());
-            return;
-        }
+        owner.check()?;
+        ensure!(!session.lock().text_base.conflicted(), SLOT_ERROR);
         if let Some(pt) = pending.filter(|pt| pt.session_id == entry.id) {
             let (state, out) = settle_pending_update_tool(pt, update_succeeded, error_text.as_deref());
             crate::engine::finish_tool(hub, session, &pt.message_id, pt.part_index, state, out);
@@ -1461,22 +1770,27 @@ async fn restore_sessions(
             resume_by_kind(hub, session, entry.kind.clone(), RestartCause::Update);
         }
     }
-    if update_succeeded {
-        hub.update.set_just_updated_from(Some(resume.updated_from.clone()));
-    }
+    owner.check()?;
+    let from = resume.updated_from.clone();
     if resume.sessions.iter().any(|s| !s.queue.is_empty()) {
-        let store = hub.store.clone();
-        #[cfg(test)]
-        let step = hub.update.claim_step.clone();
-        let retired = tokio::task::spawn_blocking(move || {
-            #[cfg(test)]
-            step.hit(Step::Retiring).unwrap();
-            attachments::retire_handoff(&store, claim)
-        }).await;
-        if !matches!(retired, Ok(Ok(()))) {
-            tracing::warn!("attachment handoff retirement unconfirmed");
-        }
+        retire_owned(owner, claim).await?;
     }
+    owner.check()?;
+    if update_succeeded {
+        hub.update.set_just_updated_from(Some(from));
+    }
+    Ok(())
+}
+
+async fn retire_owned(owner: &Arc<RestoreOwner>, claim: Claimed) -> anyhow::Result<()> {
+    let held = owner.clone();
+    tokio::task::spawn_blocking(move || {
+        #[cfg(test)]
+        held.hub.update.claim_step.hit(Step::Retiring)?;
+        held.check()?;
+        // Store::call waits synchronously for the actual command reply.
+        attachments::retire_handoff(&held.hub.store, claim).map_err(|_| anyhow::anyhow!(SLOT_ERROR))
+    }).await.map_err(|e| owner.worker_failed(e))?
 }
 
 #[cfg(test)]
@@ -1589,6 +1903,58 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn portable_same_inode_still_requires_the_observed_bytes() {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        use std::io::Write;
+        for name in [RESUME_FILE, RESULT_FILE] {
+            let dir = temp_dir("rewrite");
+            let hub = receiver(&dir);
+            let (resume, result) = pair(ref_proto::now_ms());
+            for (leaf, data) in [(RESUME_FILE, serde_json::to_vec(&resume).unwrap()),
+                (RESULT_FILE, serde_json::to_vec(&result).unwrap())]
+            {
+                // Legacy private objects, not a permission change to a sealed file.
+                let mut file = std::fs::File::options().write(true).create_new(true).mode(0o600)
+                    .open(dir.join(leaf)).unwrap();
+                file.write_all(&data).unwrap();
+            }
+            let path = dir.join(name);
+            let ino = path.metadata().unwrap().ino();
+            let target = path.clone();
+            hub.update.claim_step.arm(Step::BeforeRename, move || {
+                // Identical decoded JSON does not authorize different raw bytes.
+                std::fs::File::options().append(true).open(target)?.write_all(b" ")?;
+                Ok(())
+            });
+            restore_after_update(&hub).await;
+            assert_eq!(path.metadata().unwrap().ino(), ino);
+            assert!(std::fs::read(path).unwrap().ends_with(b" "));
+            assert!(result_path(&dir).exists() && resume_path(&dir).exists());
+            assert!(hub.update.status_for(true).error.as_deref() == Some(SLOT_ERROR));
+            hub.store.close().unwrap();
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn single_file_consumers_do_not_split_a_pair() {
+        let dir = temp_dir("adapters");
+        let now = ref_proto::now_ms();
+        let (resume, mut feedback) = pair(now);
+        feedback.from_version = "other".into();
+        write_resume(&dir, &resume).unwrap();
+        write_result(&dir, &feedback).unwrap();
+        assert!(consume_resume(&dir).is_none() && consume_result(&dir).is_none());
+        let slot = PortableSlot::open(&dir, false).unwrap().unwrap();
+        let snapshot = slot.snapshot().unwrap();
+        assert!(snapshot.validate(now + RESUME_TTL_MS + 1, &slot.scope(), None).is_err());
+        assert!(result_path(&dir).exists() && resume_path(&dir).exists());
+        drop(slot);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[tokio::test]
     async fn portable_missing_stays_missing() {
         for (initial_resume, initial_result) in [(false, false), (false, true), (true, false)] {
@@ -1624,13 +1990,30 @@ mod tests {
         write_resume(&dir, &resume).unwrap();
         write_result(&dir, &result).unwrap();
         let mut slot = PortableSlot::open(&dir, false).unwrap().unwrap();
-        assert!(matches!(slot.claim(now, None), Ok((None, None))));
+        let snapshot = slot.snapshot().unwrap();
+        snapshot.validate(now, &slot.scope(), None).unwrap();
+        assert!(matches!(slot.consume_seen(snapshot, now, None, || now), Ok((None, None))));
         drop(slot);
         write_resume(&dir, &pair(now).0).unwrap();
         assert!(consume_resume_at(&dir, now + RESUME_TTL_MS).is_some());
         write_resume(&dir, &pair(now + MAX_FUTURE_SKEW_MS + 1).0).unwrap();
         assert!(consume_resume_at(&dir, now).is_none() && resume_path(&dir).exists());
         assert!(consume_resume_at(&dir, now + 1).is_some());
+        let (resume, _) = pair(now - RESUME_TTL_MS - 1);
+        write_resume(&dir, &resume).unwrap();
+        write_result(&dir, &pair(now).1).unwrap();
+        let mut slot = PortableSlot::open(&dir, false).unwrap().unwrap();
+        let snapshot = slot.snapshot().unwrap();
+        snapshot.validate(now, &slot.scope(), None).unwrap();
+        assert!(matches!(slot.consume_seen(snapshot, now, None, || now), Ok((None, Some(_)))));
+        drop(slot);
+        write_resume(&dir, &pair(now).0).unwrap();
+        let mut slot = PortableSlot::open(&dir, false).unwrap().unwrap();
+        let snapshot = slot.snapshot().unwrap();
+        snapshot.validate(now, &slot.scope(), None).unwrap();
+        assert!(slot.consume_seen(snapshot, now, None, || now + RESUME_TTL_MS + 1).is_err());
+        assert!(resume_path(&dir).exists());
+        drop(slot);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1644,6 +2027,34 @@ mod tests {
         assert!(slot.discard().is_ok());
         drop(slot);
         assert!(!dir.join(PENDING_FILE).exists() && !resume_path(&dir).exists());
+
+        // A real no-replace collision is already issued. Removing the
+        // competing target afterwards does not turn it into Before.
+        let mut slot = PortableSlot::open(&dir, true).unwrap().unwrap();
+        let target = resume_path(&dir);
+        slot.step.arm(Step::Pending, move || {
+            std::fs::write(target, b"occupied")?;
+            Ok(())
+        });
+        assert!(slot.publish(&pair(ref_proto::now_ms()).0).is_err());
+        assert!(matches!(slot.published, Progress::Unknown));
+        assert!(std::fs::read(resume_path(&dir)).unwrap() == b"occupied");
+        std::fs::remove_file(resume_path(&dir)).unwrap();
+        assert!(slot.discard().is_err());
+        drop(slot);
+        assert!(dir.join(PENDING_FILE).exists() && PortableSlot::open(&dir, false).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+
+        let dir = temp_dir("pending-replaced");
+        let mut slot = PortableSlot::open(&dir, true).unwrap().unwrap();
+        slot.step.arm(Step::Pending, || anyhow::bail!("not issued"));
+        assert!(slot.publish(&pair(ref_proto::now_ms()).0).is_err());
+        let pending = dir.join(PENDING_FILE);
+        let original = dir.join("original");
+        std::fs::rename(&pending, &original).unwrap();
+        std::fs::copy(original, &pending).unwrap();
+        assert!(slot.discard().is_err() && pending.exists());
+        drop(slot);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1671,6 +2082,8 @@ mod tests {
             task.abort();
             assert!(task.await.unwrap_err().is_cancelled());
             assert!(hub.update.session_edit().is_err());
+            restore_after_update(&hub).await;
+            assert!(hub.update.is_busy());
             release.send(()).unwrap();
             drop(hub.update.settle_edits().await);
             assert!(hub.update.status_for(true).just_updated_from.as_deref() == Some("1"));
@@ -1691,6 +2104,9 @@ mod tests {
         restore_after_update(&hub).await;
         assert!(dir.join(CLAIMED_FILE).exists() && result_path(&dir).exists());
         assert!(hub.update.status_for(true).just_updated_from.is_none());
+        assert!(hub.update.session_edit().is_err() && hub.update.is_busy());
+        let recovery = lock(&hub.update.recovery).clone().unwrap();
+        assert!(lock(&recovery.incoming).as_ref().is_some_and(|copy| copy.updated_from == resume.updated_from));
         restore_after_update(&hub).await;
         assert!(dir.join(CLAIMED_FILE).exists() && result_path(&dir).exists());
         hub.store.close().unwrap();
@@ -1726,6 +2142,112 @@ mod tests {
         assert!(held);
         drop(settle.await);
         crate::ops::shutdown_all(&hub).await;
+        hub.store.close().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn lost_owner_keeps_body_without_a_second_claim() {
+        let dir = temp_dir("lost-owner");
+        let hub = receiver(&dir);
+        let resume = pair(ref_proto::now_ms()).0;
+        write_resume(&dir, &resume).unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        hub.update.claim_step.arm(Step::Removed, move || {
+            tx.send(()).unwrap();
+            wait.recv()?;
+            Ok(())
+        });
+        let mut task = tokio::spawn(restore_owned(RestoreOwner::begin(&hub).unwrap()));
+        tokio::select! {
+            r = rx => r.unwrap(),
+            _ = &mut task => panic!("no removal"),
+        }
+        task.abort();
+        assert!(matches!(task.await, Err(e) if e.is_cancelled()));
+        assert!(hub.update.begin_handoff().is_err());
+        release.send(()).unwrap();
+        drop(hub.update.settle_edits().await);
+        let recovery = lock(&hub.update.recovery).clone().unwrap();
+        assert!(lock(&recovery.incoming).as_ref().is_some_and(|copy| copy.created_at_ms == resume.created_at_ms));
+        assert!(hub.update.session_edit().is_err() && !resume_path(&dir).exists());
+        assert!(hub.update.status_for(true).just_updated_from.is_none());
+        hub.store.close().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancelled_receiver_cannot_release_edit_inside_retirement() {
+        let (dir, old, session, msg) = queued_fixture();
+        suspend_for_apply(&old, &dir, "1", "2", None).unwrap().commit();
+        old.store.close().unwrap();
+        drop(old);
+        let hub = receiver(&dir);
+        session.lock().messages.push(msg);
+        hub.store.save(session.persisted());
+        hub.store.flush().unwrap();
+        let owner = RestoreOwner::begin(&hub).unwrap();
+        let mut slot = PortableSlot::open(&dir, false).unwrap().unwrap();
+        slot.step = hub.update.claim_step.clone();
+        let claim = slot.claim(ref_proto::now_ms(), Some(&hub.store), &owner).unwrap().0.unwrap();
+        drop(slot);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        hub.update.claim_step.arm(Step::Immediate, move || {
+            tx.send(()).unwrap();
+            wait.recv()?;
+            Ok(())
+        });
+        let mut task = tokio::spawn(async move { retire_owned(&owner, claim).await });
+        tokio::select! {
+            r = rx => r.unwrap(),
+            _ = &mut task => panic!("no retirement transaction"),
+        }
+        task.abort();
+        assert!(matches!(task.await, Err(e) if e.is_cancelled()));
+        let mut settle = std::pin::pin!(hub.update.settle_edits());
+        let held = futures_util::poll!(&mut settle).is_pending();
+        release.send(()).unwrap();
+        assert!(held);
+        drop(settle.await);
+        assert!(hub.update.is_busy() && hub.update.session_edit().is_err());
+        assert_eq!(dir.join("data/attachments/.handoff").read_dir().unwrap().count(), 0);
+        hub.store.close().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn pending_only_publish_failure_rolls_back_with_its_slot() {
+        let (dir, hub, session, msg) = queued_fixture();
+        hub.update.claim_step.arm(Step::Pending, || anyhow::bail!("second write not issued"));
+        assert!(suspend_for_apply(&hub, &dir, "1", "2", None).is_err());
+        assert!(hub.update.claim_step.0.lock().unwrap().is_none());
+        assert!(!dir.join(PENDING_FILE).exists() && !resume_path(&dir).exists());
+        assert!(session.lock().queue.front().is_some_and(|q| q.id == msg.id));
+        assert_eq!(dir.join("data/attachments/.handoff").read_dir().unwrap().count(), 1);
+        hub.store.close().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn only_the_restore_owner_may_release_startup() {
+        let dir = temp_dir("startup");
+        let hub = receiver(&dir);
+        write_resume(&dir, &pair(ref_proto::now_ms()).0).unwrap();
+        let edit = hub.update.session_edit().unwrap();
+        lock(&hub.update.state).restoring = true;
+        restore_after_update(&hub).await;
+        assert!(hub.update.is_busy() && resume_path(&dir).exists());
+        drop(edit);
+        let owner = RestoreOwner::begin(&hub).unwrap();
+        restore_after_update(&hub).await;
+        assert!(owner.check().is_ok() && resume_path(&dir).exists());
+        owner.finish(true);
+        drop(owner);
+        restore_after_update(&hub).await;
+        assert!(!hub.update.is_busy() && !resume_path(&dir).exists());
+        assert!(lock(&hub.update.recovery).is_none());
         hub.store.close().unwrap();
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -1950,6 +2472,8 @@ mod tests {
         let other = Store::new(dir.join("other"));
         let resume = suspend_for_apply(&hub, &dir, "1", "2", None).unwrap().commit();
         let now = resume.created_at_ms;
+        assert!(claim_portable(&dir, now + RESUME_TTL_MS + 1, Some(&hub.store)).is_err());
+        assert!(resume_path(&dir).exists());
         assert!(claim_portable(&dir, now, Some(&other)).is_err());
         assert!(consume_resume_at(&dir, now).is_none());
         let second = dir.join("second");
@@ -2421,6 +2945,21 @@ mod tests {
     }
 
     #[cfg(all(windows, ref_setup_fixture))]
+    async fn managed_reader(dir: &Path, identity: &Identity, last: &Outcome)
+        -> anyhow::Result<Option<(Claimed, ManagedResult)>>
+    {
+        let root = temp_dir("managed-reader");
+        let hub = receiver(&root);
+        let owner = RestoreOwner::begin(&hub).context(SLOT_ERROR)?;
+        let result = claim_managed(dir, identity, last, None, &owner).await;
+        owner.finish(result.is_ok());
+        hub.store.close().map_err(anyhow::Error::msg)?;
+        drop((owner, hub));
+        std::fs::remove_dir_all(root)?;
+        result
+    }
+
+    #[cfg(all(windows, ref_setup_fixture))]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn claim_managed_once() -> anyhow::Result<()> {
         let base = Path::new(env!("REF_SETUP_FIXTURE_ROOT")).join("handoff");
@@ -2430,7 +2969,7 @@ mod tests {
         let state = base.join("claim-state");
         std::fs::create_dir(&state)?;
         let dir = handoff_dir(&state, owner.install_id, last.tx_id)?;
-        assert!(claim_managed(&dir, &owner, &last, None).await?.is_none());
+        assert!(managed_reader(&dir, &owner, &last).await?.is_none());
         ensure_no_pending(&state, &owner)?;
         reserve(&dir)?;
         assert!(reserve(&dir).is_err());
@@ -2464,9 +3003,9 @@ mod tests {
         resume.resume.created_at_ms -= RESUME_TTL_MS + 1;
         std::fs::write(&path, serde_json::to_vec(&resume)?)?;
         ensure_no_pending(&state, &owner)?;
-        assert!(claim_managed(&dir, &owner, &last, None).await.is_err());
+        assert!(managed_reader(&dir, &owner, &last).await.is_err());
         std::fs::write(&path, &data)?;
-        let pending = claim_managed(&dir, &owner, &last, None);
+        let pending = managed_reader(&dir, &owner, &last);
         tokio::pin!(pending);
         assert!(futures_util::poll!(&mut pending).is_pending());
         let mut feedback = ManagedResult {
@@ -2492,17 +3031,17 @@ mod tests {
         assert!(verify_result(&feedback, &owner, &last).is_err());
         feedback.created_at_ms = ref_proto::now_ms();
         std::fs::write(&result, b"{}")?;
-        assert!(claim_managed(&dir, &owner, &last, None).await.is_err());
+        assert!(managed_reader(&dir, &owner, &last).await.is_err());
         std::fs::write(&result, serde_json::to_vec(&feedback)?)?;
         let deny_delete = File::options()
             .read(true)
             .share_mode(FILE_SHARE_READ)
             .open(&path)?;
-        assert!(claim_managed(&dir, &owner, &last, None).await.is_err());
+        assert!(managed_reader(&dir, &owner, &last).await.is_err());
         drop(deny_delete);
         let claimed = dir.join(CLAIMED_FILE);
         std::fs::write(&claimed, b"existing")?;
-        assert!(claim_managed(&dir, &owner, &last, None).await.is_err());
+        assert!(managed_reader(&dir, &owner, &last).await.is_err());
         assert_eq!(std::fs::read(&claimed)?, b"existing");
         std::fs::remove_file(claimed)?;
         std::fs::remove_file(&result)?;
@@ -2515,7 +3054,7 @@ mod tests {
             let runtime = tokio::runtime::Handle::current();
             tokio::task::spawn_blocking(move || {
                 runtime.block_on(async move {
-                    let claim = claim_managed(&dir, &owner, &last, None);
+                    let claim = managed_reader(&dir, &owner, &last);
                     tokio::pin!(claim);
                     let waiting = futures_util::poll!(&mut claim).is_pending();
                     tokio::time::timeout(FEEDBACK_WAIT, barrier.wait())
@@ -2552,7 +3091,7 @@ mod tests {
         }
         assert_eq!(claims, 1);
         ensure_no_pending(&state, &owner)?;
-        assert!(claim_managed(&dir, &owner, &last, None).await?.is_none());
+        assert!(managed_reader(&dir, &owner, &last).await?.is_none());
         assert!(!path.exists());
         Ok(())
     }

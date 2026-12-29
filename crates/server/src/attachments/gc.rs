@@ -393,6 +393,8 @@ pub(crate) fn retire_checked(depot: &Depot, db: &Connection, claim: &Claimed) ->
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).map_err(|_| Unavailable)?;
     require(busy == 0 && frames >= 0 && copied == frames)?;
     let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate).map_err(|_| Unavailable)?;
+    #[cfg(test)]
+    claim.at_retirement();
     require(prior == version()? && depot.matches_database(&tx))?;
     check_receipts(&tx, &bindings)?;
     let bytes = manifest(depot, resume, scope, bindings)?;

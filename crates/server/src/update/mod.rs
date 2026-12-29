@@ -59,6 +59,7 @@ struct UpdateState {
     error: Option<String>,
     just_updated_from: Option<String>,
     restoring: bool,
+    restore_id: Option<Arc<()>>,
 }
 
 /// Combined outcome of [`UpdateManager::check_update`], pairing the status snapshot with an
@@ -89,6 +90,8 @@ pub struct UpdateManager {
     pending_update_tool: Mutex<Option<resume::PendingUpdateTool>>,
     edits: Arc<RwLock<()>>,
     departing: AtomicBool,
+    quarantined: AtomicBool,
+    recovery: Mutex<Option<Arc<resume::Recovery>>>,
     #[cfg(test)]
     claim_step: Arc<resume::Breakpoint>,
 }
@@ -142,6 +145,8 @@ impl UpdateManager {
             pending_update_tool: Mutex::new(None),
             edits: Arc::new(RwLock::new(())),
             departing: AtomicBool::new(false),
+            quarantined: AtomicBool::new(false),
+            recovery: Mutex::new(None),
             #[cfg(test)]
             claim_step: Arc::default(),
         };
@@ -152,7 +157,7 @@ impl UpdateManager {
     pub(crate) fn session_edit(&self) -> Result<SessionEdit, String> {
         let edit = self.edits.clone().try_read_owned().map_err(|_| HANDOFF_BUSY)?;
         // The updater may own the queues even after releasing the write guard.
-        if self.departing.load(Ordering::Acquire) {
+        if self.departing.load(Ordering::Acquire) || self.quarantined.load(Ordering::Acquire) {
             return Err(HANDOFF_BUSY.into());
         }
         Ok(edit)
@@ -160,7 +165,7 @@ impl UpdateManager {
 
     fn begin_handoff(&self) -> Result<OwnedRwLockWriteGuard<()>, String> {
         let edit = self.edits.clone().try_write_owned().map_err(|_| HANDOFF_BUSY)?;
-        if self.departing.load(Ordering::Acquire) {
+        if self.departing.load(Ordering::Acquire) || self.quarantined.load(Ordering::Acquire) {
             return Err(HANDOFF_BUSY.into());
         }
         Ok(edit)
@@ -181,7 +186,11 @@ impl UpdateManager {
 
     pub fn is_busy(&self) -> bool {
         let state = lock(&self.state);
-        state.restoring || Self::is_busy_phase(state.phase)
+        self.restore_blocked(&state) || Self::is_busy_phase(state.phase)
+    }
+
+    fn restore_blocked(&self, state: &UpdateState) -> bool {
+        state.restoring || self.quarantined.load(Ordering::Acquire)
     }
 
     pub fn set_pending_update_tool(&self, tool: resume::PendingUpdateTool) {
@@ -358,10 +367,15 @@ impl UpdateManager {
                 None => (None, None, None, false, false, false),
             };
 
-        #[cfg(windows)]
-        let blocked = if st.restoring {
+        let blocked = if self.quarantined.load(Ordering::Acquire) {
+            Some(resume::SLOT_ERROR.to_owned())
+        } else if st.restoring {
             Some("Waiting for update restart feedback".to_owned())
-        } else if Self::is_busy_phase(st.phase) {
+        } else {
+            None
+        };
+        #[cfg(windows)]
+        let blocked = blocked.or_else(|| if Self::is_busy_phase(st.phase) {
             Some("Update already in progress".to_owned())
         } else if self.is_mock {
             None
@@ -377,9 +391,8 @@ impl UpdateManager {
                 }
                 _ => None,
             }
-        };
+        });
         let should_probe_writable = has_update && is_release_build && !self.is_mock && has_assets;
-        #[cfg(windows)]
         let should_probe_writable = should_probe_writable && blocked.is_none();
         let writable = if !should_probe_writable {
             false
@@ -404,7 +417,6 @@ impl UpdateManager {
                 writable,
                 has_matching_assets: has_assets,
             });
-        #[cfg(windows)]
         let (can_apply_update, cannot_apply_reason) = {
             match blocked {
                 Some(reason) => (false, Some(reason)),
@@ -446,7 +458,7 @@ impl UpdateManager {
     /// `update.check == Startup`). If `cfg.update.auto_download` is enabled and eligible,
     /// pre-downloads and verifies in background without applying until the user confirms.
     pub async fn startup_check(&self, hub: &Arc<Hub>, cfg: &Config) {
-        if self.is_mock || cfg.update.check != UpdateCheckMode::Startup {
+        if self.is_mock || cfg.update.check != UpdateCheckMode::Startup || self.is_busy() {
             return;
         }
         let include_pre = default_include_prerelease(ref_proto::APP_VERSION, cfg.update.prerelease);
@@ -467,6 +479,7 @@ impl UpdateManager {
                 let checked_at = checked.checked_at;
                 let status = {
                     let mut st = lock(&self.state);
+                    if self.restore_blocked(&st) { return; }
                     st.latest_release = release.clone();
                     st.checked_at = Some(checked_at);
                     if !Self::is_busy_phase(st.phase)
@@ -508,7 +521,7 @@ impl UpdateManager {
         {
             let mut st = lock(&self.state);
             let blocked = cfg!(windows) && (st.phase == UpdatePhase::Error || st.error.is_some());
-            if st.restoring || Self::is_busy_phase(st.phase) || blocked {
+            if self.restore_blocked(&st) || Self::is_busy_phase(st.phase) || blocked {
                 return;
             }
             st.phase = UpdatePhase::Downloading;
@@ -608,7 +621,7 @@ impl UpdateManager {
 
         let busy = {
             let mut st = lock(&self.state);
-            if st.restoring || Self::is_busy_phase(st.phase) {
+            if self.restore_blocked(&st) || Self::is_busy_phase(st.phase) {
                 true
             } else {
                 st.phase = UpdatePhase::Checking;
@@ -780,7 +793,7 @@ impl UpdateManager {
         };
         {
             let st = lock(&self.state);
-            if !Self::needs_catalog_sync(&st, expected_tag) {
+            if self.restore_blocked(&st) || !Self::needs_catalog_sync(&st, expected_tag) {
                 return;
             }
         }
@@ -812,7 +825,7 @@ impl UpdateManager {
 
         let local_status = {
             let mut st = lock(&self.state);
-            if !Self::needs_catalog_sync(&st, &release.tag) {
+            if self.restore_blocked(&st) || !Self::needs_catalog_sync(&st, &release.tag) {
                 return;
             }
             st.latest_release = Some(release);
@@ -914,7 +927,7 @@ impl UpdateManager {
         // Single-flight guard: return current status if an update is already in progress.
         {
             let st = lock(&self.state);
-            if st.restoring || Self::is_busy_phase(st.phase) {
+            if self.restore_blocked(&st) || Self::is_busy_phase(st.phase) {
                 return Ok(self.build_status(&st, true));
             }
         }
@@ -1028,7 +1041,7 @@ impl UpdateManager {
         // Transition atomically to Downloading (re-checking single-flight under lock).
         let initial_status = {
             let mut st = lock(&self.state);
-            if st.restoring || Self::is_busy_phase(st.phase) {
+            if self.restore_blocked(&st) || Self::is_busy_phase(st.phase) {
                 return Ok(self.build_status(&st, true));
             }
             st.phase = UpdatePhase::Downloading;

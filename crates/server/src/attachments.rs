@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::Semaphore;
 
-pub(crate) use fs::{Dir as StateDir, Entry as StateFile, data_dir as state_dir};
+pub(crate) use fs::{Dir as StateDir, Entry as StateFile, Issue as SlotIssue, data_dir as state_dir};
 pub(crate) use gc::{Opened, open, pin_handoff, retire_checked, retire_handoff, verify_handoff};
 
 const PREFIX: &str = "blob:v1:";

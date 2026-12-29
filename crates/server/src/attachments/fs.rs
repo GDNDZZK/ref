@@ -1,6 +1,7 @@
 //! Handle-based access below a trusted data directory. No lookup repairs a
 //! permission, follows a shard link or overwrites a pre-existing object.
 use super::Failure::{self, Busy, Damaged, Missing, Unavailable};
+use sha2::{Digest, Sha256};
 use std::fs::{File, TryLockError};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -15,6 +16,17 @@ const SLOT_LOCK: &str = "update-resume.lock";
 pub(super) const WRITER: &str = ".attachments-write.lock";
 pub(super) type Id = (u64, u64);
 type Result<T> = std::result::Result<T, Failure>;
+
+pub(crate) enum Issue {
+    Before(Failure),
+    Unknown,
+}
+
+impl From<Failure> for Issue {
+    fn from(failure: Failure) -> Self {
+        Self::Before(failure)
+    }
+}
 
 fn require(ok: bool) -> Result<()> {
     ok.then_some(()).ok_or(Damaged)
@@ -263,14 +275,28 @@ impl Dir {
     }
 
     pub(crate) fn slot_file(self: &Arc<Self>, name: &str) -> Result<Option<Entry>> {
-        match self.scratch(name) {
-            Ok(entry) => Ok(Some(entry)),
-            Err(Missing) => {
+        component(name)?;
+        self.verify()?;
+        let file = match platform::file(self, name, false) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 self.verify()?;
-                Ok(None)
+                return Ok(None);
             }
-            Err(e) => Err(e),
-        }
+            result => result.map_err(lookup)?,
+        };
+        let readonly = file.metadata().map_err(|_| Unavailable)?.permissions().readonly();
+        let kind = if readonly { Kind::Sealed } else { Kind::Private };
+        let id = platform::inspect(&file, kind)?;
+        Ok(Some(Entry { dir: self.clone(), name: name.into(), file, kind, id }))
+    }
+
+    pub(crate) fn publish_slot(
+        self: &Arc<Self>,
+        name: &str,
+        bytes: &[u8],
+        check: impl Fn() -> Result<()>,
+    ) -> std::result::Result<Entry, Issue> {
+        self.stage_slot_inner(name, |file| file.write_all(bytes), |_| check())
     }
 
     pub(crate) fn publish(
@@ -298,11 +324,24 @@ impl Dir {
         write: impl FnOnce(&mut File) -> io::Result<()>,
         check: impl Fn(Option<&str>) -> Result<()>,
     ) -> Result<()> {
+        self.stage_slot_inner(name, write, check).map(drop).map_err(|e| match e {
+            Issue::Before(failure) => failure,
+            Issue::Unknown => Unavailable,
+        })
+    }
+
+    fn stage_slot_inner(
+        self: &Arc<Self>,
+        name: &str,
+        write: impl FnOnce(&mut File) -> io::Result<()>,
+        check: impl Fn(Option<&str>) -> Result<()>,
+    ) -> std::result::Result<Entry, Issue> {
         component(name)?;
         let temp = format!(".tmp-{}", crate::util::random_hex(32));
         self.verify()?;
         check(None)?;
         let mut stage = self.entry(&temp, Kind::Private, true)?;
+        let mut issued = false;
         let mut published = false;
         let result = (|| {
             stage.verify()?;
@@ -313,42 +352,61 @@ impl Dir {
             stage.file.set_permissions(permissions).map_err(|_| Unavailable)?;
             stage.kind = Kind::Sealed;
             stage.file.sync_all().map_err(|_| Unavailable)?;
-            stage.verify()?;
-            check(Some(&temp))?;
-            platform::publish(&stage, name)?;
+            platform::publish(&stage, name, || {
+                stage.verify()?;
+                check(Some(&temp))?;
+                issued = true;
+                Ok(())
+            })?;
             published = true;
             #[cfg(windows)]
             stage.file.sync_all().map_err(|_| Unavailable)?;
             self.sync()?;
-            require(self.open(name)?.id == stage.id)?;
+            stage.name = name.into();
+            stage.verify()?;
             check(Some(name))
         })();
-        if result.is_err() && !published && stage.remove(|| check(Some(&temp))).is_err() {
-            tracing::warn!("unpublished attachment stage retained");
+        match result {
+            Ok(()) => Ok(stage),
+            Err(e) => {
+                // Only the original temporary object may be cleaned. Its
+                // presence or absence says nothing about an issued rename.
+                if !published && stage.remove(|| check(Some(&temp))).is_err() {
+                    tracing::warn!("unpublished attachment stage retained");
+                }
+                Err(if issued { Issue::Unknown } else { Issue::Before(e) })
+            }
         }
-        result
     }
 }
 
 impl Entry {
-    pub(crate) fn identity(&self) -> Id {
-        self.id
+    pub(crate) fn verify_bytes(&self, max: u64, digest: &[u8; 32]) -> Result<()> {
+        self.verify()?;
+        // A cloned file descriptor would share the original read offset.
+        let fresh = self.dir.entry(&self.name, self.kind, false)?;
+        require(fresh.id == self.id)?;
+        require(<[u8; 32]>::from(Sha256::digest(fresh.read(max)?)) == *digest)?;
+        self.verify()
     }
 
-    pub(crate) fn claim(mut self, name: &str, check: impl Fn() -> Result<()>) -> Result<Self> {
+    pub(crate) fn claim_seen(mut self, name: &str, max: u64, digest: &[u8; 32],
+        check: impl Fn() -> Result<()>) -> Result<Self> {
         component(name)?;
         self.verify()?;
         #[cfg(windows)]
         {
             self.file = platform::delete_handle(&self)?;
         }
-        check()?;
-        platform::publish(&self, name)?;
+        platform::publish(&self, name, || {
+            self.verify_bytes(max, digest)?;
+            check()?;
+            self.verify()
+        })?;
         self.dir.sync()?;
         require(self.dir.slot_file(&self.name)?.is_none())?;
         self.name = name.into();
-        self.verify()?;
-        check()?;
+        self.verify_bytes(max, digest)?;
         Ok(self)
     }
 
@@ -397,11 +455,23 @@ impl Entry {
     }
 
     pub(crate) fn remove(self, check: impl Fn() -> Result<()>) -> Result<()> {
+        self.remove_inner(|_| check())
+    }
+
+    pub(crate) fn remove_seen(self, max: u64, digest: &[u8; 32], check: impl Fn() -> Result<()>) -> Result<()> {
+        self.remove_inner(|entry| {
+            entry.verify_bytes(max, digest)?;
+            check()?;
+            entry.verify()
+        })
+    }
+
+    fn remove_inner(self, check: impl Fn(&Self) -> Result<()>) -> Result<()> {
         self.verify()?;
-        platform::remove(&self, check)?;
+        platform::remove(&self, || check(&self))?;
         drop(self.file);
         self.dir.sync()?;
-        require(matches!(self.dir.open(&self.name), Err(Missing)))
+        require(self.dir.slot_file(&self.name)?.is_none())
     }
 }
 
@@ -557,10 +627,11 @@ mod platform {
         open_at(dir.file.as_raw_fd(), name.as_bytes(), flags)
     }
 
-    pub(super) fn publish(entry: &Entry, name: &str) -> Result<()> {
+    pub(super) fn publish(entry: &Entry, name: &str, before: impl FnOnce() -> Result<()>) -> Result<()> {
         let fd = entry.dir.file.as_raw_fd();
         let from = CString::new(entry.name.as_str()).map_err(|_| Unavailable)?;
         let to = CString::new(name).map_err(|_| Unavailable)?;
+        before()?;
         #[cfg(test)]
         if name == "complete" { at_phase(Phase::Seal); }
         // SAFETY: both NUL-terminated components are relative to the same
@@ -922,7 +993,7 @@ mod platform {
         }))
     }
 
-    pub(super) fn publish(entry: &Entry, name: &str) -> Result<()> {
+    pub(super) fn publish(entry: &Entry, name: &str, before: impl FnOnce() -> Result<()>) -> Result<()> {
         let wide: Vec<_> = name.encode_utf16().collect();
         require(wide.len() <= 255)?;
         let bytes = wide.len() * size_of::<u16>();
@@ -937,6 +1008,7 @@ mod platform {
             (*info).FileNameLength = bytes as u32;
             let dest = buffer.as_mut_ptr().byte_add(offset).cast::<u16>();
             dest.copy_from_nonoverlapping(wide.as_ptr(), wide.len());
+            before()?;
             nt::NtSetInformationFile(entry.file.as_raw_handle(), &mut io, info.cast(), size as u32,
                 nt::FileRenameInformation)
         };
