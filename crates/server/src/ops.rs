@@ -1403,6 +1403,12 @@ pub(crate) mod tests {
         }
     }
 
+    enum AckCut {
+        Off,
+        Armed,
+        Parked(std::sync::Mutex<mpsc::Receiver<Result<(), String>>>),
+    }
+
     struct OwnedLeaf {
         root: PathBuf,
         parent: Arc<StateDir>,
@@ -1415,6 +1421,7 @@ pub(crate) mod tests {
         busy: AtomicBool,
         tasks: Arc<AtomicUsize>,
         clock: Arc<CleanupClock>,
+        ack_cut: AckCut,
         acked: bool,
         spent: bool,
         state: Option<Arc<SetupState>>,
@@ -1438,7 +1445,7 @@ pub(crate) mod tests {
         let mut owner = OwnedLeaf {
             root, parent: parent.clone(), path, leaf: None, ready: false,
             watch: None, store: None, shutdown: None, busy: AtomicBool::new(false),
-            tasks, clock, acked: false, spent: false, state: None,
+            tasks, clock, ack_cut: AckCut::Off, acked: false, spent: false, state: None,
         };
         owner.leaf = Some(pin(&owner.path)?);
         owner.verify()?;
@@ -1490,6 +1497,17 @@ pub(crate) mod tests {
                 if Instant::now() >= d { return Err(CleanupFault::Deadline); }
                 let reply = store.w3_queue_close().map_err(|_| CleanupFault::Queue)?;
                 drop(store);
+                let reply = match self.ack_cut {
+                    AckCut::Off => reply,
+                    AckCut::Armed => {
+                        // Only the observer gets the real reply. The owner sees disconnect.
+                        self.ack_cut = AckCut::Parked(std::sync::Mutex::new(reply));
+                        let (tx, rx) = mpsc::channel();
+                        drop(tx);
+                        rx
+                    }
+                    AckCut::Parked(_) => return Err(CleanupFault::Busy),
+                };
                 if !matches!(w3_db::receive_before(&reply, d), Ok(Ok(()))) {
                     return Err(CleanupFault::Ack);
                 }
@@ -1856,6 +1874,33 @@ pub(crate) mod tests {
             assert!(owner.watch.as_mut().unwrap().wait_until(Instant::now() + SESSION_STOP_WAIT));
             assert!(owner.verify().is_ok() && first.is_err());
             assert_eq!(owner.finish(Instant::now() + SESSION_STOP_WAIT), Err(CleanupFault::Busy));
+            let path = owner.path.clone();
+            let id = owner.leaf.as_ref().unwrap().id();
+            drop(owner);
+            assert!(pin(&path).unwrap().id() == id);
+            release_container(outer);
+
+            // Conversely, a real exit cannot replace the owner's missing Close receipt.
+            let outer = container();
+            let child = claim_leaf(outer.leaf.as_ref().unwrap(), &outer.path, Family::Ops, &"c".repeat(32)).unwrap();
+            let mut opts = crate::HubOptions::new(child.path.clone());
+            opts.home = None;
+            opts.config_loader = Arc::new(|_| Config::default());
+            let FixtureHub { inner, mut owner } = open_fixture(child, opts);
+            owner.ack_cut = AckCut::Armed;
+            assert!(inner.store.reference_lease().is_ok());
+            assert!(w3_db::arm(&owner.path).is_err());
+            drop(inner);
+            let d = Instant::now() + Duration::from_millis(500);
+            let first = owner.finish(d);
+            assert_eq!(first, Err(CleanupFault::Ack));
+            assert!(owner.spent && !owner.acked && owner.verify().is_ok());
+            let AckCut::Parked(reply) = &mut owner.ack_cut else { panic!("missing Close receiver"); };
+            let answered = reply.get_mut().is_ok_and(|rx| matches!(receive_before(rx, d), Ok(Ok(()))));
+            let exited = owner.watch.as_mut().unwrap().wait_until(d);
+            assert!(answered && exited, "Close answered={answered} exited={exited}");
+            assert_eq!(owner.finish(d), Err(CleanupFault::Busy));
+            assert!(first == Err(CleanupFault::Ack) && !owner.acked && owner.verify().is_ok());
             let path = owner.path.clone();
             let id = owner.leaf.as_ref().unwrap().id();
             drop(owner);
