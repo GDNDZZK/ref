@@ -1,7 +1,7 @@
 <script setup lang="ts">
 // MCP Servers configuration section (`mcp.*`): Local (`command[]`, paste-command splitter, `cwd`,
 // `environment`) and Remote (`url`, `headers`), plus `enabled` and `timeout`.
-import { computed, reactive, ref, watch } from 'vue'
+import { computed, reactive, ref, shallowRef, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import {
   getAt,
@@ -55,22 +55,23 @@ const newServerName = ref('')
 const initialSuggestion = ref('')
 let lastEmittedDoc: JsonObject | undefined
 
-let pendingDoc: JsonObject | null = null
+// Only the Visual host accepts replacements synchronously, ahead of prop feedback.
+const pendingDoc = shallowRef<JsonObject>()
 
 function currentDoc(): JsonObject {
-  return pendingDoc ?? props.doc
+  return pendingDoc.value ?? props.doc
 }
 
 function currentMcpMap(): JsonObject {
   return getObjectAt(currentDoc(), ['mcp']) ?? {}
 }
 
-const mcpMap = computed(() => getObjectAt(props.doc, ['mcp']) ?? {})
+const mcpMap = computed(currentMcpMap)
 const serverNames = computed(() => Object.keys(mcpMap.value))
 
 function emitDoc(next: JsonObject): void {
   lastEmittedDoc = next
-  if (pendingDoc !== null) pendingDoc = next
+  if (subEditorScope.hasHost) pendingDoc.value = next
   emit('update:doc', next)
 }
 
@@ -80,10 +81,20 @@ function clearPasteLines(): void {
   }
 }
 
+function hasServer(name: string, kind?: McpKind): boolean {
+  return Object.hasOwn(currentMcpMap(), name) && (!kind || kindOf(name) === kind)
+}
+
+// A removed key is still bound to the old card until Vue renders the deletion.
+function reservedName(name: string): boolean {
+  return hasServer(name) || Object.hasOwn(getObjectAt(props.doc, ['mcp']) ?? {}, name)
+}
+
 const renames = useInlineRenameDrafts({
-  exists: (key) => Object.hasOwn(currentMcpMap(), key),
+  exists: reservedName,
   collisionMessage: () => t('config.editor.renameExists'),
   onCommit(oldName, target) {
+    if (!hasServer(oldName)) return
     const renamed = renameObjectKey(currentMcpMap(), oldName, target)
     if (openServers.has(oldName)) {
       openServers.set(target, openServers.get(oldName)!)
@@ -107,6 +118,7 @@ function hasPaste(name: string): boolean {
 }
 
 function canStartPaste(name: string, canRename: () => boolean): boolean {
+  if (!hasServer(name, 'local')) return false
   return hasPaste(name) || (canRename() && !commandDrafts.has(name) && !executableError(name))
 }
 
@@ -121,16 +133,9 @@ const hasPendingPaste = computed(() =>
 )
 
 function flushPendingDrafts(): void {
-  pendingDoc = props.doc
-  try {
-    renames.flushAll()
-    for (const name of Object.keys(currentMcpMap())) {
-      if (kindOf(name) === 'local' && hasPaste(name)) {
-        applyPastedCommand(name)
-      }
-    }
-  } finally {
-    pendingDoc = null
+  renames.flushAll()
+  for (const name of Object.keys(currentMcpMap())) {
+    if (kindOf(name) === 'local' && hasPaste(name)) applyPastedCommand(name)
   }
 }
 
@@ -163,7 +168,10 @@ const subEditorScope = useConfigSubEditorScope(
 watch(
   () => props.doc,
   (nextDoc) => {
-    if (nextDoc === lastEmittedDoc) return
+    const echo = nextDoc === lastEmittedDoc
+    pendingDoc.value = undefined
+    lastEmittedDoc = undefined
+    if (echo) return
     renames.reconcileKeys(serverNames.value, !subEditorScope.hasHost)
     if (!subEditorScope.hasHost) {
       cancelAdd()
@@ -183,6 +191,8 @@ watch(
 
 if (subEditorScope.resetVersion) {
   watch(subEditorScope.resetVersion, () => {
+    pendingDoc.value = undefined
+    lastEmittedDoc = undefined
     renames.clearAll()
     clearPasteLines()
     commandDrafts.clear()
@@ -195,7 +205,7 @@ const kindOptions = computed(() => [
 ])
 
 function serverObj(name: string): JsonObject {
-  const raw = currentMcpMap()[name]
+  const raw = getAt(currentMcpMap(), [name])
   return isPlainObject(raw) ? raw : {}
 }
 
@@ -235,36 +245,41 @@ function startAdd(kind: McpKind): void {
 function confirmAdd(): void {
   const kind = addingKind.value
   const name = newServerName.value.trim()
-  if (!kind || name === '' || Object.hasOwn(mcpMap.value, name)) return
+  if (!kind || name === '' || reservedName(name)) return
   cancelAdd()
   openServers.set(name, true)
   const initial: JsonObject =
     kind === 'local' ? { type: 'local', command: ['npx'] } : { type: 'remote', url: 'https://' }
-  emitDoc(setAt(props.doc, ['mcp', name], initial))
+  emitDoc(setAt(currentDoc(), ['mcp', name], initial))
 }
 
 function toggleServer(name: string): void {
+  if (!hasServer(name)) return
   openServers.set(name, !openServers.get(name))
 }
 
 function removeServer(name: string): void {
+  if (!hasServer(name)) return
   openServers.delete(name)
   delete pasteLines[name]
   commandDrafts.delete(name)
   renames.remove(name)
-  emitDoc(setAt(props.doc, ['mcp', name], undefined))
+  emitDoc(setAt(currentDoc(), ['mcp', name], undefined))
 }
 
 function patchServer(name: string, subPath: readonly string[], value: unknown): void {
+  if (!hasServer(name)) return
   const nextServer = setAt(serverObj(name), subPath, value)
-  emitDoc(setAt(props.doc, ['mcp', name], nextServer))
+  emitDoc(setAt(currentDoc(), ['mcp', name], nextServer))
 }
 
 function patchServerProse(name: string, subPath: readonly string[], value: string): void {
+  if (!hasServer(name, 'local')) return
   patchServer(name, subPath, normalizeProseInput(value))
 }
 
 function patchServerString(name: string, subPath: readonly string[], value: string): void {
+  if (!hasServer(name, 'local')) return
   patchServer(name, subPath, normalizeTrimmedString(value))
 }
 
@@ -276,7 +291,7 @@ function canSwitchKind(name: string, canRename: () => boolean): boolean {
 function updateUrl(name: string, canRename: () => boolean, event: Event): void {
   const input = event.target as HTMLInputElement
   const server = serverObj(name)
-  if (Object.hasOwn(currentMcpMap(), name) && kindFor(server) === 'remote') {
+  if (hasServer(name, 'remote')) {
     const candidate = setAt(server, ['url'], normalizeTrimmedString(input.value))
     if (kindFor(candidate) === 'remote' || canSwitchKind(name, canRename)) {
       emitDoc(setAt(currentDoc(), ['mcp', name], candidate))
@@ -287,7 +302,7 @@ function updateUrl(name: string, canRename: () => boolean, event: Event): void {
 }
 
 function switchKind(name: string, nextKind: McpKind, canRename: () => boolean): void {
-  if (!Object.hasOwn(currentMcpMap(), name) || kindOf(name) === nextKind) return
+  if (!hasServer(name) || kindOf(name) === nextKind) return
   if (!canSwitchKind(name, canRename)) return
   patchServer(name, ['type'], nextKind)
 }
@@ -320,6 +335,7 @@ function readCommandParts(name: string): { executable: string; args: string[] } 
 }
 
 function writeCommandList(name: string, items: readonly string[]): void {
+  if (!hasServer(name, 'local')) return
   commandDrafts.delete(name)
   let next = setAt(currentDoc(), ['mcp', name, 'args'], undefined)
   next = setAt(next, ['mcp', name, 'command'], [...items])
@@ -327,7 +343,7 @@ function writeCommandList(name: string, items: readonly string[]): void {
 }
 
 function writeCommandParts(name: string, executable: string, args: readonly string[]): void {
-  if (hasPaste(name)) return
+  if (!hasServer(name, 'local') || hasPaste(name)) return
   const cleanArgs = [...args]
   if (executable.trim() === '' && cleanArgs.length > 0) {
     commandDrafts.set(name, { executable, args: cleanArgs })
@@ -341,7 +357,7 @@ function writeCommandParts(name: string, executable: string, args: readonly stri
 function updateExecutable(name: string, event: Event): void {
   const input = event.target as HTMLInputElement
   const { executable, args } = readCommandParts(name)
-  if (hasPaste(name)) {
+  if (!hasServer(name, 'local') || hasPaste(name)) {
     input.value = executable
     return
   }
@@ -351,7 +367,7 @@ function updateExecutable(name: string, event: Event): void {
 function commitExecutable(name: string, event: Event): void {
   const input = event.target as HTMLInputElement
   const { executable, args } = readCommandParts(name)
-  if (hasPaste(name)) {
+  if (!hasServer(name, 'local') || hasPaste(name)) {
     input.value = executable
     return
   }
@@ -363,7 +379,7 @@ function executableHasSpaces(name: string): boolean {
 }
 
 function splitExecutableIntoArgs(name: string): void {
-  if (hasPaste(name)) return
+  if (!hasServer(name, 'local') || hasPaste(name)) return
   const { executable, args } = readCommandParts(name)
   const trimmed = executable.trim()
   if (trimmed === '') return
@@ -379,6 +395,7 @@ function invalidPaste(name: string): boolean {
 }
 
 function applyPastedCommand(name: string): void {
+  if (!hasServer(name, 'local')) return
   if (!hasPaste(name) || commandDrafts.has(name) || executableError(name)) return
   const argv = splitShellWords(pasteLines[name]!.trim())
   if (!argv[0]?.trim()) return
@@ -393,6 +410,7 @@ function readEnvironment(name: string): Record<string, string> {
 }
 
 function allowEmptyEnvironment(name: string, canRename: () => boolean): boolean {
+  if (!hasServer(name, 'local')) return false
   const server = getObjectAt(currentMcpMap(), [name])
   if (!server) return false
   // An empty map removes both spellings. Only the final result can unmount this card.
@@ -402,13 +420,14 @@ function allowEmptyEnvironment(name: string, canRename: () => boolean): boolean 
 }
 
 function writeEnvironment(name: string, map: Record<string, string>): void {
-  if (!Object.hasOwn(currentMcpMap(), name)) return
-  let next = setAt(props.doc, ['mcp', name, 'env'], undefined)
+  if (!hasServer(name, 'local')) return
+  let next = setAt(currentDoc(), ['mcp', name, 'env'], undefined)
   next = setAt(next, ['mcp', name, 'environment'], Object.keys(map).length > 0 ? map : undefined)
   emitDoc(next)
 }
 
 function writeHeaders(name: string, map: Record<string, string>): void {
+  if (!hasServer(name, 'remote')) return
   patchServer(name, ['headers'], Object.keys(map).length > 0 ? map : undefined)
 }
 </script>
@@ -490,16 +509,16 @@ function writeHeaders(name: string, map: Record<string, string>): void {
               type="text"
               class="text-input mono"
               spellcheck="false"
-              @input="renames.set(name, ($event.target as HTMLInputElement).value)"
-              @blur="canRename() && renames.blur(name)"
-              @keydown.enter.prevent="!$event.isComposing && canRename() && renames.commit(name)"
+              @input="hasServer(name) && renames.set(name, ($event.target as HTMLInputElement).value)"
+              @blur="hasServer(name) && canRename() && renames.blur(name)"
+              @keydown.enter.prevent="!$event.isComposing && hasServer(name) && canRename() && renames.commit(name)"
             />
             <DialogButton
               small
               :label="t('config.editor.rename')"
               :disabled="!canRename() || !renames.canCommit(name)"
               @mousedown.prevent
-              @click="canRename() && renames.commit(name)"
+              @click="hasServer(name) && canRename() && renames.commit(name)"
             />
           </div>
         </FormRow>
@@ -597,7 +616,7 @@ function writeHeaders(name: string, map: Record<string, string>): void {
             <StringListEditor
               class="mcp-args-editor"
               :disabled="hasPaste(name)"
-              :can-edit-now="() => !hasPaste(name)"
+              :can-edit-now="() => hasServer(name, 'local') && !hasPaste(name)"
               monospace
               :model-value="readCommandParts(name).args"
               :placeholder="t('config.editor.mcp.argsPlaceholder')"
