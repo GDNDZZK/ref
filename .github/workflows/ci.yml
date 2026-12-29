@@ -1,276 +1,1087 @@
-# Checks every push and pull request: formatting, clippy and Rust tests on Linux, macOS and Windows,
-# the web frontend checks and the GUI build and tests.
-name: CI
-
+name: RC12 Linux server run 3
 on:
   push:
-    branches: ["**", "!release-meta"]
-  pull_request:
-
-# A newer push to the same branch cancels the older run.
-concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
-
-permissions:
-  contents: read
-
-env:
-  CARGO_TERM_COLOR: always
-  MACOSX_DEPLOYMENT_TARGET: "15.0"
+    branches: [validation/rc12-server-run-3]
+permissions: {contents: read}
 
 jobs:
-  lint:
-    name: fmt + clippy
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/web-build
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo fmt --all --check
-      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-
-  test:
-    name: test (${{ matrix.os }})
+  server-run:
+    name: server-run (${{ matrix.mode }})
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-26, windows-2025]
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/web-build
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      # --no-fail-fast: run every crate's tests and report all failures at once.
-      - name: Test
-        shell: bash
-        run: |
-          set -o pipefail
-          cargo test --workspace --locked --no-fail-fast 2>&1 | tee test.log
-
-      # Repeats the output of every failed test at the end of the log, in the run summary and
-      # as an error annotation on the run page (annotations are readable without logging in).
-      - name: Show failed tests
-        if: failure()
-        shell: bash
-        run: |
-          # cargo prints each binary's failure details between two `failures:` lines.
-          awk '/^failures:$/ { inside = !inside; next } inside' test.log > failures.txt || true
-          cat failures.txt
-          { echo '### Failed tests (${{ matrix.os }})'; echo '```'; cat failures.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
-          msg=$(head -c 60000 failures.txt)
-          msg=${msg//'%'/'%25'}; msg=${msg//$'\r'/'%0D'}; msg=${msg//$'\n'/'%0A'}
-          echo "::error title=Failed tests (${{ matrix.os }})::$msg"
-
-  windows-setup:
-    name: Windows Setup (offline fixtures)
-    runs-on: windows-2025
-    timeout-minutes: 90
-    env:
-      TARGET: x86_64-pc-windows-msvc
+        mode: [engine, observer, lib-test]
+    if: >-
+      github.repository == 'GDNDZZK/ref' && github.event_name == 'push' &&
+      github.ref == 'refs/heads/validation/rc12-server-run-3' &&
+      github.event.created == true && toJSON(github.event.deleted) == 'false' &&
+      toJSON(github.event.forced) == 'false' &&
+      github.event.before == '0000000000000000000000000000000000000000' &&
+      github.event.after == github.sha && github.sha == github.workflow_sha &&
+      github.run_attempt == '1'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
         with:
+          ref: 0f9aa288d17b19653fa48c03ed319570e5065617
+          fetch-depth: 1
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ env.TARGET }}
-      - uses: TheMrMilchmann/setup-msvc-dev@v4
-        with:
-          arch: x64
-      - name: Prepare Ninja for the standalone GUI gate
+          submodules: false
+          lfs: false
+
+      - name: Create private cleanup handoff
+        id: handoff
+        if: success() && runner.environment == 'github-hosted'
+        shell: python3 -I {0}
         run: |
-          if (!(Get-Command ninja -ErrorAction SilentlyContinue)) { choco install ninja -y }
-          ninja --version
-      - &windows-toolchain
-        name: Check the Windows Rust toolchain
-        if: runner.os == 'Windows'
-        shell: pwsh
+          import os, re, stat, subprocess as sp, sys
+          from pathlib import Path
+
+          point = 'TREE'
+          try:
+              quiet = dict(stdin=sp.DEVNULL, stderr=sp.DEVNULL)
+              for ref, expected in (('HEAD', b'0f9aa288d17b19653fa48c03ed319570e5065617'),
+                                    ('HEAD^{tree}', b'dd130ef6e1767554fa8675da7b292530684bc310')):
+                  if sp.check_output(['git', 'rev-parse', ref], **quiet).strip() != expected:
+                      raise ValueError
+
+              point = 'BASE'
+              run_id: str = os.environ['GITHUB_RUN_ID']
+              runner = os.getuid()
+              if not re.fullmatch('[0-9]+', run_id) or runner == 0:
+                  raise ValueError
+              directory = Path('/run') / ('rc12-clean-' + run_id)
+              if directory.is_relative_to(Path.cwd()) or Path.cwd().is_relative_to(directory):
+                  raise ValueError
+              for p in reversed(directory.parents):
+                  s = p.lstat()
+                  if not stat.S_ISDIR(s.st_mode) or s.st_uid != 0 or s.st_mode & 0o022:
+                      raise ValueError
+                  if any('acl' in x for x in os.listxattr(p)):
+                      raise ValueError
+
+              point = 'MKDIR'
+              sp.run(['sudo', '-n', 'mkdir', '-m', '0700', '--', directory],
+                     check=True, stdout=sp.DEVNULL, **quiet)
+              point = 'NEW_DIR'
+              created = directory.lstat()
+              if (created.st_mode, created.st_uid) != (stat.S_IFDIR | 0o700, 0):
+                  raise ValueError
+              if any('acl' in x for x in os.listxattr(directory)):
+                  raise ValueError
+              point = 'CHOWN'
+              sp.run(['sudo', '-n', 'chown', '--no-dereference', '--', str(runner), directory],
+                     check=True, stdout=sp.DEVNULL, **quiet)
+              point = 'PRIVATE'
+              s = directory.lstat()
+              if (s.st_dev, s.st_ino) != (created.st_dev, created.st_ino):
+                  raise ValueError
+              if (s.st_mode, s.st_uid) != (stat.S_IFDIR | 0o700, runner):
+                  raise ValueError
+              if any('acl' in x for x in os.listxattr(directory)) or os.listdir(directory):
+                  raise ValueError
+          except Exception:
+              print('HANDOFF', 'at=' + point)
+              print('HANDOFF UNKNOWN')
+              sys.exit(1)
+
+      - name: Prepare, fetch locked dependencies, build offline, list and run one exact test
+        if: success() && steps.handoff.outcome == 'success'
+        timeout-minutes: 42
         env:
-          TRIPLE: ${{ matrix.target || env.TARGET }}
+          MODE: ${{ matrix.mode }}
+          # Static Python literals keep the single supervising run below the Actions limit.
+          RC12_DOMAIN: |
+            import ipaddress, json, os, pwd, stat, subprocess as sp, sys
+            from pathlib import Path
+            stage, mode, path, number, outside, entry, *args = sys.argv[1:]
+            root, uid = Path(path), int(number)
+            home, target = root/'home', root/'target'
+            def check(ok):
+                if not ok:
+                    sys.exit(1)
+            def directory(p, owner, bits=None):
+                s = p.lstat()
+                check(stat.S_ISDIR(s.st_mode) and s.st_uid == owner and not s.st_mode & 0o022)
+                check(bits is None or stat.S_IMODE(s.st_mode) == bits)
+                check(not any('acl' in x for x in os.listxattr(p)))
+            def mount(*args):
+                sp.run(['mount', *args], check=True, stdin=sp.DEVNULL, stdout=sp.DEVNULL)
+            def readonly(p):
+                mount('--bind', p, p)
+                mount('-o', 'remount,bind,ro,nosuid,nodev', p)
+                check(os.statvfs(p).f_flag & os.ST_RDONLY)
+            def blank(p, owner=0):
+                mount('-t', 'tmpfs', '-o', f'nosuid,nodev,mode=0700,uid={owner}', 'tmpfs', p)
+                directory(Path(p), owner, 0o700)
+                check(not any(Path(p).iterdir()))
+            check(stage in ('BUILD','LIST','RUN') and os.getpid() == 1 and uid > 0)
+            check(os.readlink('/proc/self/ns/net') != outside)
+            check(pwd.getpwuid(uid).pw_name == root.name.lower())
+            for parent in reversed(root.parents):
+                directory(parent, 0)
+            directory(root, 0, 0o711)
+            directory(target, uid, 0o755)
+            directory(home, uid, 0o700)
+            directory(root/'cargo', uid, 0o700)
+            for p in (root/'src', root/'stable'):
+                check(stat.S_ISDIR(p.lstat().st_mode) and p.lstat().st_uid != uid)
+                readonly(p)
+            for p in ('/run','/home','/tmp','/var/tmp','/dev/shm','/root','/var/lib','/mnt'):
+                blank(p)
+            check(os.path.samefile('/run','/var/run'))
+            run = stage == 'RUN'
+            if run:
+                disable = Path('/proc/sys/net/ipv6/conf/lo/disable_ipv6')
+                if disable.exists():
+                    disable.write_text('1')
+                sp.run(['ip','link','set','dev','lo','up'], check=True, stdout=sp.DEVNULL)
+            for item in ('ipv4/ip_forward','ipv6/conf/all/forwarding'):
+                p = Path('/proc/sys/net')/item
+                if p.exists():
+                    check(p.read_text().strip() == '0')
+            def ip(*args):
+                return json.loads(sp.check_output(['ip','-j',*args]))
+            link, = ip('address','show')
+            check(link['ifname'] == 'lo' and 'LOOPBACK' in link['flags'] and ('UP' in link['flags']) == run)
+            if run:
+                check(any(a.get('local') == '127.0.0.1' and a['scope'] == 'host' for a in link['addr_info']))
+            local = False
+            for family in ('-4','-6'):
+                for r in ip(family,'route','show','table','all'):
+                    check(r['dev'] == 'lo' and 'gateway' not in r and ipaddress.ip_network(r['dst']).is_loopback)
+                    local |= r.get('type') == 'local' and r['dst'] in ('127.0.0.1','127.0.0.1/32','127.0.0.0/8')
+            check(local == run)
+            blank('/sys')
+            drop = ['setpriv', '--reuid='+number, '--regid=nogroup', '--clear-groups',
+                    '--no-new-privs', '--bounding-set=-all', 'env', '-i', 'PATH='+os.environ['PATH']]
+            if stage == 'BUILD':
+                check(not any(target.iterdir()))
+            else:
+                blank(home, uid)
+                blank(root/'cargo')
+                blank(root/'stable')
+                slots = []
+                if mode != 'lib-test':
+                    for parent in (target, target/'x86_64-unknown-linux-gnu'):
+                        directory(parent, uid)
+                        p = parent/'tmp'
+                        try:
+                            p.lstat()
+                        except FileNotFoundError:
+                            sp.run([*drop,'mkdir','-m','700',p], check=True)
+                        directory(p, uid)
+                        check(not any(p.iterdir()))
+                        slots.append(p)
+                readonly(target)
+                if run:
+                    for p in slots:
+                        blank(p, uid)
+            os.chdir(root/'src/crates/server' if stage != 'BUILD' else root/'src')
+            os.umask(0o022 if stage == 'BUILD' else 0o077)
+            os.execvp('setpriv', [*drop, 'python3','-I','-c',entry,stage,mode,path,number,*args])
+          RC12_GUARD: |
+            import grp, os, stat, sys
+            from pathlib import Path
+            stage, mode, path, number, *argv = sys.argv[1:]
+            root, uid = Path(path), int(number)
+            home, target = root/'home', root/'target'
+            def check(ok):
+                if not ok:
+                    sys.exit(1)
+            def owned(p, writable=True):
+                s = p.lstat()
+                check(stat.S_ISDIR(s.st_mode) and s.st_uid == uid and not s.st_mode & 0o022)
+                check(os.access(p, os.R_OK | os.X_OK) and os.access(p, os.W_OK) == writable)
+            check(os.getpid() == 1 and os.getresuid() == (uid,)*3 and not os.getgroups())
+            check(os.getresgid() == (grp.getgrnam('nogroup').gr_gid,)*3)
+            status = dict(line.split(':',1) for line in Path('/proc/self/status').read_text().splitlines())
+            check(int(status['NoNewPrivs']) == 1 and not any(int(v,16) for k,v in status.items() if k.startswith('Cap')))
+            check(not os.access(root, os.W_OK) and not os.access('.', os.W_OK))
+            owned(home)
+            owned(target, stage == 'BUILD')
+            if stage == 'BUILD':
+                owned(root/'cargo')
+                owned(home/'tmp')
+                owned(home/'xdg')
+                while argv[0] != 'cargo':
+                    k,v = argv.pop(0).split('=',1)
+                    os.environ[k] = v
+                sys.argv[1:] = argv
+            else:
+                check(not any(home.iterdir()) and not os.access(root/'cargo', os.R_OK))
+                os.environ.clear()
+                os.environ['PATH'] = '/usr/bin:/bin:/usr/sbin:/sbin'
+                for k in ('HOME','TMPDIR','XDG_CONFIG_HOME','XDG_DATA_HOME','XDG_STATE_HOME',
+                          'XDG_CACHE_HOME','XDG_RUNTIME_DIR'):
+                    p = home/k
+                    p.mkdir(mode=0o700)
+                    owned(p)
+                    os.environ[k] = str(p)
+                os.environ['TMP'] = os.environ['TEMP'] = os.environ['TMPDIR']
+                slots = (target/'tmp', target/'x86_64-unknown-linux-gnu/tmp')
+                if mode != 'lib-test':
+                    for p in slots:
+                        owned(p, stage == 'RUN')
+                        check(not any(p.iterdir()))
+          RC12_PID1: |
+            import re, selectors, signal, subprocess as sp, time
+            case, exe, *options, end = argv
+            deadline = float(end)
+            check(stage in ('LIST','RUN') and Path(exe).is_absolute() and not os.access(exe, os.W_OK))
+            check(options == (['--list','--format','terse','--color','never'] if stage == 'LIST' else
+                              ['--exact',case,'--test-threads=1','--format','pretty','--color','never']))
+            def data_ok():
+                if stage == 'RUN' and mode != 'lib-test':
+                    leaf, = [x for p in slots for x in p.iterdir()]
+                    tag = {'engine':'attachment-missing','observer':'observer'}[mode]
+                    check_leaf = re.fullmatch('ref-test-'+tag+'-[0-9a-f]{8}', leaf.name)
+                    if not check_leaf:
+                        return False
+                    for p in (leaf, leaf/'work', leaf/'data'):
+                        s = p.lstat()
+                        if not stat.S_ISDIR(s.st_mode) or s.st_uid != uid:
+                            return False
+                    db = (leaf/'data/ref.db').lstat()
+                    return stat.S_ISREG(db.st_mode) and db.st_uid == uid
+                return True
+            interrupted = False
+            def stop(*_):
+                global interrupted
+                interrupted = True
+            for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+                signal.signal(sig, stop)
+            out, err = bytearray(), bytearray()
+            cut = late = clean = data = False
+            sel = selectors.DefaultSelector()
+            def drain(delay):
+                global cut
+                for key,_ in sel.select(delay):
+                    if key.data is None:
+                        continue
+                    chunk = os.read(key.fd,65536)
+                    if not chunk:
+                        sel.unregister(key.fd)
+                    room = (8<<20) - len(key.data)
+                    cut |= len(chunk) > room
+                    key.data.extend(chunk[:room])
+            check(not interrupted and time.monotonic() < deadline)
+            child = sp.Popen([exe,*options], stdin=sp.DEVNULL, stdout=sp.PIPE, stderr=sp.PIPE,
+                             close_fds=True, start_new_session=True)
+            os.write(2,b'\0START\0')
+            sel.register(child.stdout,1,out)
+            sel.register(child.stderr,1,err)
+            pidfd = os.pidfd_open(child.pid)
+            sel.register(pidfd,1,None)
+            while child.poll() is None and not interrupted and time.monotonic() < deadline:
+                drain(0.05)
+            late = time.monotonic() >= deadline
+            def kill_group(sig):
+                try:
+                    os.killpg(child.pid,sig)
+                except ProcessLookupError:
+                    return False
+                return True
+            if child.poll() is None:
+                kill_group(signal.SIGTERM)
+                until = time.monotonic()+2
+                while child.poll() is None and time.monotonic() < until:
+                    drain(0.05)
+                if child.poll() is None:
+                    kill_group(signal.SIGKILL)
+            rc = child.wait(timeout=2)
+            os.write(2,b'\0EXIT=%d\0' % rc)
+            group = kill_group(0)
+            try:
+                os.waitpid(-1,os.WNOHANG)
+                adopted = True
+            except ChildProcessError:
+                adopted = False
+            sel.unregister(pidfd)
+            # No grace period for a pipe held open after wait.
+            while sel.get_map() and sel.select(0) and time.monotonic() < deadline:
+                drain(0)
+            clean = not (group or adopted or sel.get_map() or interrupted)
+            if not clean:
+                kill_group(signal.SIGKILL)
+            elif rc == 0:
+                try:
+                    data = data_ok()
+                except Exception:
+                    data = False
+            sys.stdout.buffer.write(out)
+            sys.stdout.buffer.flush()
+            os.write(2,b'\0END=%d%d%d%d%d\0' % (late,cut,bool(err),clean,data))
+            sys.exit(rc if rc >= 0 else 128-rc)
+          RC12_SUPERVISOR: |
+            def ancestors():
+                scope: str = 'CHAIN'
+                at: str = 'WALK'
+                try:
+                    for i, p in enumerate((*reversed(root.parents),root)):
+                        scope = ('BASE', 'OPT', 'ROOT')[i]
+                        at = 'STAT'
+                        s = p.lstat()
+                        at = 'DIR'
+                        require(stat.S_ISDIR(s.st_mode))
+                        at = 'OWNER'
+                        require(s.st_uid == 0)
+                        at = 'WRITE'
+                        require(not s.st_mode & 0o022)
+                        at = 'XATTR'
+                        names = os.listxattr(p)
+                        at = 'ACL'
+                        require(not any('acl' in x for x in names))
+
+                    at = 'DEVICE'
+                    require(s.st_dev == key.st_dev)
+                    at = 'INODE'
+                    require(s.st_ino == key.st_ino)
+                    at = 'MODE'
+                    require(stat.S_IMODE(s.st_mode) == 0o711)
+
+                    scope = 'ACCOUNT'
+                    at = 'IMPORT'
+                    import grp, pwd
+                    at = 'GROUP_LOOKUP'
+                    gid = grp.getgrnam('nogroup').gr_gid
+                    at = 'UID'
+                    require(uid > 0)
+                    at = 'USER_LOOKUP'
+                    account = pwd.getpwnam(user)
+                    at = 'PRIMARY'
+                    require(account.pw_gid == gid)
+                    at = 'GROUP_LIST'
+                    groups = os.getgrouplist(user,gid)
+                    at = 'MEMBERSHIP'
+                    if groups != [gid]:
+                        if not groups:
+                            at = 'EMPTY'
+                        elif all(g == gid for g in groups):
+                            at = 'REPEATED_BASE'
+                        else:
+                            at = 'OTHER_GROUP'
+                        raise ValueError
+                except Exception as exc:
+                    if isinstance(exc, PermissionError):
+                        kind = 'DENIED'
+                    elif isinstance(exc, OSError):
+                        kind = 'OS'
+                    elif isinstance(exc, KeyError):
+                        kind = 'LOOKUP'
+                    elif isinstance(exc, NameError):
+                        kind = 'NAME'
+                    elif isinstance(exc, ValueError):
+                        kind = 'VALUE'
+                    else:
+                        kind = 'OTHER'
+                    print(f'ISOLATE at=ANCESTOR_{scope}_{at} kind={kind}')
+                    print('ISOLATE ANCESTOR')
+                    sys.exit(1)
+
+            def isolate(stage, program, env):
+                return ['sudo','-n','env','-i','PATH='+system,'unshare','--net','--ipc','--pid',
+                        '--mount-proc','--fork','--kill-child','python3','-I','-c',domain,
+                        stage,mode,str(root),str(uid),os.readlink('/proc/self/ns/net'),guard+'\n'+program,
+                        *(f'{k}={v}' for k,v in env.items())]
+
+            def image(exe):
+                for p in reversed(exe.parents):
+                    require(stat.S_ISDIR(p.lstat().st_mode))
+                with os.fdopen(os.open(exe,os.O_RDONLY|os.O_NOFOLLOW),'rb') as f:
+                    s = os.fstat(f.fileno())
+                    require(stat.S_ISREG(s.st_mode) and s.st_size and os.access(exe,os.X_OK))
+                    return s.st_dev,s.st_ino,s.st_size,hashlib.file_digest(f,'sha256').digest()
+
+            def panic_site(raw: bytes, paths: dict[str,str]) -> str | None:
+                for line in raw.split(b'\n'):
+                    m = re.fullmatch(rb"thread '[^']+'(?: \([0-9]+\))? panicked at ([a-zA-Z0-9_./-]+):([1-9][0-9]{0,7}):([1-9][0-9]{0,7}):",line)
+                    if m and m[1].decode() in paths:
+                        return f'{paths[m[1].decode()]}:{int(m[2])}:{int(m[3])}'
+
+            def test_process(stage: str, args: list[str], seconds: int) -> bytes:
+                limit = 8 << 20
+                out, control = bytearray(), bytearray()
+                cut = late = eof = False
+                deadline = time.monotonic()+seconds
+                child = sp.Popen([*args,str(deadline)], cwd=src, env={'PATH':system}, stdin=sp.DEVNULL,
+                                 stdout=sp.PIPE, stderr=sp.PIPE, start_new_session=True, close_fds=True)
+                try:
+                    with selectors.DefaultSelector() as streams:
+                        streams.register(child.stdout,1,out)
+                        streams.register(child.stderr,1,control)
+                        while streams.get_map() or child.poll() is None:
+                            now = time.monotonic()
+                            late |= now >= deadline
+                            if now >= deadline+5:
+                                break
+                            for k,_ in streams.select(0.02):
+                                chunk = os.read(k.fd,65536)
+                                if not chunk:
+                                    streams.unregister(k.fd)
+                                room = limit-len(k.data)
+                                cut |= len(chunk) > room
+                                k.data.extend(chunk[:room])
+                        eof = not streams.get_map()
+                        late |= time.monotonic() >= deadline
+                finally:
+                    if child.poll() is None:
+                        child.terminate()
+                        try:
+                            child.wait(timeout=2)
+                        except sp.TimeoutExpired:
+                            child.kill()
+                    status = child.wait(timeout=3)
+                    child.stdout.close()
+                    child.stderr.close()
+                frame = re.fullmatch(rb'\0START\0\0EXIT=(-?[0-9]{1,3})\0\0END=([01])([01])([01])([01])([01])\0',control)
+                started = control.startswith(b'\0START\0')
+                if not frame:
+                    print(mode,stage if started else 'ISOLATE',f'started={started}',f'timeout={late}',
+                          f'truncated={cut}', 'UNKNOWN')
+                    sys.exit(1)
+                rc = int(frame[1])
+                timeout, truncated, error, clean, data = (x == b'1' for x in frame.groups()[1:])
+                late |= timeout
+                cut |= truncated
+                final = eof and status == (rc if rc >= 0 else 128-rc)
+                result = f'signal={-rc}' if rc < 0 else f'exit={rc}'
+                print(mode,stage,'started=True',result,f'timeout={late}',f'truncated={cut}',
+                      f'stderr={error}',f'first_clean={clean}',f'final_clean={final}',f'data={data}')
+                if rc or error or late or cut or not (clean and data and final):
+                    if final and not cut and clean:
+                        print('PANIC',panic_site(bytes(out),paths) or 'UNKNOWN')
+                    sys.exit((128-rc if rc < 0 else rc) or 1)
+                return bytes(out)
+
+            def check_list(raw: bytes, case: str, mode: str) -> int:
+                require(raw.endswith(b'\n'))
+                names = set()
+                for line in raw[:-1].split(b'\n'):
+                    m = re.fullmatch(rb'([a-zA-Z_][a-zA-Z_0-9]*(?:::[a-zA-Z_][a-zA-Z_0-9]*)*): test',line)
+                    require(m and m[1] not in names)
+                    names.add(m[1])
+                require(case.encode() in names and len(names) == {'engine':86,'observer':15,'lib-test':len(names)}[mode])
+                return len(names)
+
+            def check_exact(raw: bytes, case: str, total: int) -> None:
+                require(raw.endswith(b'\n'))
+                head, name, result = [line for line in raw.decode().split('\n') if line]
+                require(head == 'running 1 test' and name == f'test {case} ... ok')
+                tail = f'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; {total-1} filtered out; finished in '
+                require(re.fullmatch(re.escape(tail)+r'[0-9]+\.[0-9]{2}s', result))
+
+            def run_case(exe: Path, case: str, mode: str) -> None:
+                global phase
+                def interrupt(*_):
+                    raise InterruptedError
+                for sig in (signal.SIGINT,signal.SIGTERM,signal.SIGHUP):
+                    signal.signal(sig, interrupt)
+                ancestors()
+                fingerprint = image(exe)
+                def dispatch(stage, options, seconds):
+                    global phase
+                    phase = stage
+                    require(image(exe) == fingerprint)
+                    args = isolate(stage,pid1,{}) + [case,str(exe),*options]
+                    try:
+                        raw = test_process(stage,args,seconds)
+                    finally:
+                        require(image(exe) == fingerprint)
+                    return raw
+                raw = dispatch('LIST',['--list','--format','terse','--color','never'],30)
+                total = check_list(raw,case,mode)
+                print(mode,'LIST',case,f'total={total}', 'matches=1')
+                raw = dispatch('RUN',['--exact',case,'--test-threads=1','--format','pretty','--color','never'],90)
+                check_exact(raw,case,total)
+                print(mode,'RUN',case,'passed=1 failed=0 ignored=0 measured=0',f'filtered={total-1}')
+        shell: python3 -I {0}
         run: |
-          . ./scripts/windows/build-setup.ps1 -LoadFunctions
-          Assert-RustToolchain $env:TRIPLE
-      - name: Check locked workspace metadata
-        run: cargo metadata --locked --format-version 1 | Out-Null
-      - name: Check Windows maintenance transactions
-        run: cargo test --locked -p ref-win-install --features maint-cli --target $env:TARGET
-      - name: Check ZIP and Setup release metadata
-        run: python .github/scripts/sync-release-meta.py --self-test
-      - name: Install verified Inno Setup 7.1.1 (x86)
-        run: ./scripts/windows/build-setup.ps1 -InstallCompiler "$env:RUNNER_TEMP\inno"
-      - name: Build native launcher
-        run: |
-          New-Item -Type Directory "$env:RUNNER_TEMP\launcher"
-          rustc --edition=2024 --target $env:TARGET -O scripts/windows/ref-launcher.rs -o "$env:RUNNER_TEMP\launcher\ref.exe"
-      - name: Check isolated Setup, startup, recovery and server handoff
+          import json, os, re, selectors, shutil, subprocess as sp, sys, tomllib, time, signal, hashlib, stat
+          from pathlib import Path
+
+          phase = 'PREPARE'
+          point: str = ''
+          host = 'x86_64-unknown-linux-gnu'
+          system = '/usr/bin:/bin:/usr/sbin:/sbin'
+          quiet = dict(stdin=sp.DEVNULL, stderr=sp.DEVNULL)
+          def command(*args, **kw):
+              return sp.check_output(args, **quiet, **kw).decode().strip()
+
+          def require(ok):
+              if not ok:
+                  raise ValueError
+
+          def publish_cleanup(directory: Path, root: Path, key: os.stat_result, uid: int | None) -> None:
+              runner = os.getuid()
+              require(re.fullmatch(r'/opt/refci[A-Za-z0-9]{10}', str(root)))
+              require(uid is None or uid > 0)
+              prefix = f'{root} {key.st_dev}:{key.st_ino} '.encode('ascii')
+              record = prefix + (b'-' if uid is None else str(uid).encode('ascii')) + b'\n'
+              require(len(record) <= 128)
+              d = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+              try:
+                  s = os.fstat(d)
+                  require((s.st_mode, s.st_uid) == (stat.S_IFDIR | 0o700, runner))
+                  require(not any('acl' in x for x in os.listxattr(d)))
+                  require(os.listdir(d) == ([] if uid is None else ['state']))
+                  if uid is not None:
+                      flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+                      with os.fdopen(os.open('state', flags, dir_fd=d), 'rb') as f:
+                          s = os.fstat(f.fileno())
+                          require((s.st_mode, s.st_uid, s.st_nlink) == (stat.S_IFREG | 0o600, runner, 1))
+                          require(not any('acl' in x for x in os.listxattr(f.fileno())))
+                          require(f.read(129) == prefix + b'-\n')
+                  flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+                  with os.fdopen(os.open('next', flags, 0o600, dir_fd=d), 'wb') as f:
+                      s = os.fstat(f.fileno())
+                      require((s.st_mode, s.st_uid, s.st_nlink) == (stat.S_IFREG | 0o600, runner, 1))
+                      require(not any('acl' in x for x in os.listxattr(f.fileno())))
+                      require(f.write(record) == len(record))
+                  os.replace('next', 'state', src_dir_fd=d, dst_dir_fd=d)
+              finally:
+                  os.close(d)
+
+          def unique_fields(pairs):
+              obj = dict(pairs)
+              require(len(obj) == len(pairs))
+              return obj
+
+          def invalid_number(_):
+              raise ValueError
+
+          def source_map(src: Path) -> dict[str, str]:
+              raw = sp.check_output(['git', 'ls-tree', '-r', '-z', 'HEAD', '--', 'crates'], **quiet)
+              require(raw.endswith(b'\0'))
+              paths = {}
+              for entry in raw[:-1].split(b'\0'):
+                  meta, name = entry.split(b'\t', 1)
+                  if not meta.startswith((b'100644 blob ', b'100755 blob ')):
+                      continue
+                  if not name.startswith(b'crates/') or not name.endswith(b'.rs'):
+                      continue
+                  if all(s not in (b'.', b'..') and re.fullmatch(rb'[a-zA-Z0-9_.-]+', s) for s in name.split(b'/')):
+                      rel = name.decode('ascii')
+                      paths[rel] = paths[str(src/rel)] = rel
+              require('crates/server/src/lib.rs' in paths)
+              return paths
+
+          def location(span: dict, paths: dict[str, str]) -> str:
+              for depth in range(17):
+                  name = span['file_name']
+                  a, b, c, d = (span[k] for k in ('line_start', 'column_start', 'line_end', 'column_end'))
+                  require(isinstance(name, str) and all(type(n) is int and 0 < n < 10**8 for n in (a,b,c,d)))
+                  require((a,b) <= (c,d))
+                  if name in paths:
+                      tag = 'CALLSITE' if depth else 'DIRECT'
+                      return f'{tag} {paths[name]}:{a}:{b}-{c}:{d}'
+                  if depth == 16 or span['expansion'] is None:
+                      break
+                  span = span['expansion']['span']
+                  require(isinstance(span, dict))
+              return 'EXTERNAL'
+
+          def code(msg):
+              value = msg.get('code')
+              if value is not None and re.fullmatch('E[0-9]{4}', value['code']):
+                  return value['code']
+              return 'NO_CODE'
+
+          def trait_tag(msg: dict) -> str:
+              if code(msg) != 'E0277':
+                  return 'UNKNOWN'
+              pairs = set()
+              for text in [msg['message'], *(s['label'] for s in msg['spans'] if s['is_primary'])]:
+                  if text is None:
+                      continue
+                  if len(text) > 1024:
+                      return 'UNKNOWN'
+                  m = re.fullmatch(r'the trait bound `([^`\n]+): ([^`\n]+)` is not satisfied', text)
+                  if m:
+                      ty, trait = m.groups()
+                  else:
+                      m = re.fullmatch(r'the trait `([^`\n]+)` is not implemented for `([^`\n]+)`', text)
+                      if not m:
+                          continue
+                      trait, ty = m.groups()
+                  ty = re.sub(r'^(?:std|core)::option::Option<', 'Option<', ty)
+                  trait = re.sub(r'^rusqlite::(?:types::)?(?=FromSql$|ToSql$|RowIndex$)', '', trait)
+                  trait = re.sub(r'^(?:std|core)::marker::(?=Send$|Sync$)', '', trait)
+                  pairs.add((ty, trait))
+              if len(pairs) != 1:
+                  return 'UNKNOWN'
+              ty, trait = pairs.pop()
+              types = {'u64':'U64', 'Option<u64>':'OPT_U64', 'usize':'USIZE', 'i64':'I64'}
+              traits = {'FromSql':'FROM_SQL', 'ToSql':'TO_SQL', 'RowIndex':'ROW_INDEX', 'Send':'SEND', 'Sync':'SYNC'}
+              return types.get(ty, 'OTHER') + ' ' + traits.get(trait, 'OTHER')
+
+          def diagnostics(event: dict, index: int, paths: dict[str, str]) -> list[str]:
+              msg = event['message']
+              require(isinstance(msg['message'], str))
+              kind = 'LINK' if 'linking with' in msg['message'] else 'RUST'
+              pkg = event['package_id'].rsplit('#', 1)[-1].split('@')[0]
+              if pkg not in packages:
+                  pkg = 'UNKNOWN'
+              spans = msg['spans']
+              require(isinstance(spans, list) and all(type(s['is_primary']) is bool for s in spans))
+              points = [location(s, paths) for s in spans if s['is_primary']]
+              prefix = f'{mode} error={index} {kind} {code(msg)} {pkg} {trait_tag(msg)} primary={len(points)}'
+              return [prefix + ' ' + p for p in points or ['NO_SPAN']]
+
+          def verify_file(event: dict, eligible: bool) -> dict[str, bool | None]:
+              import stat
+              filenames = event['filenames']
+              require(isinstance(filenames, list) and all(isinstance(s, str) for s in filenames))
+              checks = dict.fromkeys(('exe', 'stem', 'root', 'listed', 'parents', 'regular',
+                                      'nonempty', 'xok', 'legacy_deps'))
+              if harness:
+                  exe = event['executable']
+                  checks['exe'] = isinstance(exe, str) and bool(exe)
+                  if not checks['exe']:
+                      return checks
+                  p = Path(exe)
+                  base = target/host/'release'
+                  checks['stem'] = re.fullmatch(target_name + '-[0-9a-f]+', p.name) is not None
+                  checks['root'] = (p.is_absolute() and '\0' not in exe and str(p) == exe
+                                    and '..' not in p.parts and base in p.parents)
+                  checks['listed'] = filenames.count(exe) == 1
+                  checks['legacy_deps'] = exe == str(base/'deps'/p.name)
+                  if not (checks['stem'] and checks['root']):
+                      return checks
+              else:
+                  p = target/'debug/libref_server.rlib'
+                  checks['listed'] = filenames.count(str(p)) == 1
+              if not eligible or not checks['listed']:
+                  return checks
+
+              # After both streams reach EOF, walk from / without following links.
+              checks['parents'] = False
+              try:
+                  for d in reversed(p.parents):
+                      if not stat.S_ISDIR(d.lstat().st_mode):
+                          return checks
+                  checks['parents'] = True
+                  checks['regular'] = False
+                  info = p.lstat()
+              except FileNotFoundError:
+                  return checks
+              checks['regular'] = stat.S_ISREG(info.st_mode)
+              if checks['regular']:
+                  checks['nonempty'] = info.st_size > 0
+                  if harness:
+                      checks['xok'] = os.access(p, os.X_OK)
+              return checks
+
+          def report(stage: str, status: int, stdout: bytes, stderr: bytes) -> Path | None:
+              entered = stage != 'ISOLATE'
+              result = f'signal={-status}' if status < 0 else f'exit={status}'
+              failure = 128-status if status < 0 else status or 1
+              print(mode, stage, result, f'cargo_started={entered}')
+              if not entered or incomplete:
+                  print('VERIFY UNKNOWN diagnostics_complete=False')
+                  sys.exit(failure)
+              count = coded = warnings = 0
+              try:
+                  if stage == 'BUILD':
+                      lines, features = [], set()
+                      candidates, first = 0, None
+                      server_id = f'path+{server.as_uri()}#ref-server@0.3.0'
+                      success = None
+                      for line in stdout.split(b'\n')[:-1]:
+                          require(success is None)
+                          event = json.loads(line.decode(), object_pairs_hook=unique_fields, parse_constant=invalid_number)
+                          reason = event['reason']
+                          if reason == 'build-finished':
+                              success = event['success']
+                              require(type(success) is bool)
+                          elif reason == 'compiler-message':
+                              msg = event['message']
+                              level = msg['level']
+                              require(level in ('error','warning','note','help','failure-note'))
+                              if level == 'error':
+                                  count += 1
+                                  coded += code(msg) != 'NO_CODE'
+                                  lines.extend(diagnostics(event, count, paths))
+                              warnings += level == 'warning'
+                          elif reason == 'compiler-artifact':
+                              t, pkg = event['target'], event['package_id']
+                              kind, types = t['kind'], t['crate_types']
+                              identity = dict(pkg=pkg == server_id, manifest=event['manifest_path'] == str(server/'Cargo.toml'),
+                                              name=t['name'] == target_name, src=t['src_path'] == str(server/relative))
+                              # ITs share package and manifest with the ordinary library and CLI.
+                              if identity['name'] or identity['src'] or (mode == 'lib-test' and any(identity.values())):
+                                  candidates += 1
+                                  if candidates == 1:
+                                      first = event, identity
+                              if kind == ['lib'] and types == ['lib'] and pkg == sql_id and t['name'] == 'rusqlite':
+                                  flags = event.get('features')
+                                  if flags is None:
+                                      features.add(None)
+                                  else:
+                                      require(isinstance(flags, list) and all(isinstance(f, str) for f in flags))
+                                      features.add(('bundled' in flags, 'fallible_uint' in flags))
+                          else:
+                              require(reason == 'build-script-executed')
+                      tail = stdout.endswith(b'\n') and success is not None
+                      artifact = False
+                      summary = dict(candidates='ZERO' if not candidates else 'MANY')
+                      if candidates == 1:
+                          def category(value):
+                              for tag in ('lib', 'bin', 'test'):
+                                  if value == [tag]:
+                                      return tag.upper()
+                              return 'OTHER'
+
+                          def boolean(value):
+                              return 'TRUE' if value is True else 'FALSE' if value is False else 'INVALID'
+
+                          event, identity = first
+                          t, profile = event['target'], event['profile']
+                          kind, types = t['kind'], t['crate_types']
+                          test, opt, fresh = profile['test'], profile['opt_level'], event['fresh']
+                          eligible = (all(identity.values()) and kind == expected_kind and types == expected_types
+                                      and test is True and opt == '3' and fresh is False)
+                          checks = verify_file(event, eligible)
+                          required = ('listed', 'parents', 'regular', 'nonempty')
+                          if harness:
+                              required += ('exe', 'stem', 'root', 'xok')
+                          artifact = eligible and all(checks[k] is True for k in required)
+
+                          yn = {True: 'Y', False: 'N', None: 'NA'}
+                          summary = dict(candidates='ONE')
+                          summary.update((k, yn[v]) for k, v in identity.items())
+                          summary.update(kind=category(kind), types=category(types), test=boolean(test),
+                                         opt='ZERO' if opt == '0' else 'THREE' if opt == '3' else 'OTHER',
+                                         fresh=boolean(fresh))
+                          summary.update((k, yn[v]) for k, v in checks.items())
+                      label = 'harness' if harness else 'rlib'
+                      for row in lines[:512]:
+                          print(row)
+                      if len(lines) > 512:
+                          print('TRUNCATED', len(lines))
+                      complete = tail and len(lines) <= 512
+                      print(f'errors={count} coded={coded} no_code={count-coded} warnings={warnings}')
+                      result = success if tail else 'UNKNOWN'
+                      print(f'VERIFY tail_present={tail} success={result} {label}={artifact} diagnostics_complete={complete}')
+                      print('ARTIFACT', *(f'{k}={v}' for k, v in summary.items()))
+                      if len(features) == 1 and None not in features:
+                          a, b = next(iter(features))
+                          print(f'bundled={a} fallible_uint={b}')
+                      else:
+                          print('FEATURES_UNKNOWN')
+                  if status and not count:
+                      errors = [('CHECKSUM', b'checksum'), ('LOCK', b'lock file'), ('INDEX', b'config.json'),
+                                ('INDEX', b'failed to update registry'), ('DOWNLOAD', b'failed to download'),
+                                ('LINK', b'linking with'), ('LINK', b'linker'), ('CC', b'cc-rs'),
+                                ('CC', b'cmake'), ('OTHER', b'error:')]
+                      text = stderr.lower()
+                      kind = next((k for k, token in errors if token in text), 'UNKNOWN')
+                      print(kind)
+                  if status or count or (stage == 'BUILD' and not (
+                          complete and success and artifact and features == {(True, True)})):
+                      sys.exit(failure)
+                  if stage == 'BUILD':
+                      return Path(event['executable'])
+              except Exception:
+                  print('VERIFY UNKNOWN diagnostics_complete=False')
+                  sys.exit(failure)
+
+          # Drain both pipes to EOF, never forwarding child output to the runner.
+          def supervise(stage: str, args: list[str], env: dict[str, str]) -> Path | None:
+              global incomplete
+              incomplete = False
+              limit = 8 << 20
+              out, err = bytearray(), bytearray()
+              with sp.Popen(args, cwd=src, env=env, stdin=sp.DEVNULL, stdout=sp.PIPE,
+                            stderr=sp.PIPE) as child, selectors.DefaultSelector() as streams:
+                  streams.register(child.stdout, selectors.EVENT_READ, out)
+                  streams.register(child.stderr, selectors.EVENT_READ, err)
+                  while streams.get_map():
+                      for key, _ in streams.select():
+                          chunk = os.read(key.fd, 65536)
+                          if not chunk:
+                              streams.unregister(key.fd)
+                          room = limit - len(key.data)
+                          incomplete |= len(chunk) > room
+                          key.data.extend(chunk[:room])
+                  status = child.wait()
+              if stage == 'BUILD' and b'\0START\0' not in err:
+                  stage = 'ISOLATE'
+              elif stage == 'BUILD':
+                  receipt = re.search(rb'\0EXIT=(-?[0-9]{1,3})\0\Z', err)
+                  rc = int(receipt[1]) if receipt else None
+                  if (err.count(b'\0START\0') != 1 or err.count(b'\0EXIT=') != 1 or
+                      rc is None or status != (rc if rc >= 0 else 128-rc)):
+                      incomplete = True
+                  else:
+                      status = rc
+              return report(stage, status, bytes(out), bytes(err))
+
+          try:
+              # Only fixed step literals; no generated code, files or child data.
+              point = 'LITERALS'
+              exec(os.environ.pop('RC12_SUPERVISOR'))
+              domain = os.environ.pop('RC12_DOMAIN')
+              guard = os.environ.pop('RC12_GUARD')
+              pid1 = os.environ.pop('RC12_PID1')
+              point = 'MODE'
+              mode = os.environ.pop('MODE')
+              selector, target_name, relative, expected_kind, expected_types, case = {
+                  'engine': (['--test','engine'], 'engine', 'tests/engine.rs', ['test'], ['bin'],
+                             'missing_attachment_preserves_history_and_queue'),
+                  'observer': (['--test','observer'], 'observer', 'tests/observer.rs', ['test'], ['bin'],
+                               'observer_bound_attachment'),
+                  'lib-test': (['--lib'], 'ref_server', 'src/lib.rs', ['lib'], ['lib'],
+                               'update::tests::missed_restore_survives_late_check'),
+              }[mode]
+              harness = True
+              point = 'TREE'
+              if (command('git', 'rev-parse', 'HEAD') != '0f9aa288d17b19653fa48c03ed319570e5065617' or
+                  command('git', 'rev-parse', 'HEAD^{tree}') != 'dd130ef6e1767554fa8675da7b292530684bc310'):
+                  raise ValueError
+              point = 'BASE'
+              run_id: str = os.environ['GITHUB_RUN_ID']
+              runner = os.getuid()
+              require(re.fullmatch('[0-9]+', run_id) and runner != 0)
+              directory = Path('/run') / ('rc12-clean-' + run_id)
+              require(not directory.is_relative_to(Path.cwd()) and not Path.cwd().is_relative_to(directory))
+              for p in reversed(directory.parents):
+                  s = p.lstat()
+                  require(stat.S_ISDIR(s.st_mode) and s.st_uid == 0 and not s.st_mode & 0o022)
+                  require(not any('acl' in x for x in os.listxattr(p)))
+              point = 'PRIVATE'
+              s = directory.lstat()
+              require((s.st_mode, s.st_uid) == (stat.S_IFDIR | 0o700, runner))
+              require(not any('acl' in x for x in os.listxattr(directory)))
+              require(not os.listdir(directory))
+              point = 'ROOT'
+              root = Path(command('sudo', '-n', 'mktemp', '-d', '/opt/refciXXXXXXXXXX'))
+              key = root.lstat()
+              point = 'REGISTER'
+              publish_cleanup(directory, root, key, None)
+              point = 'OWNER'
+              user = root.name.lower()
+              command('sudo', '-n', 'chown', str(os.getuid()), root)
+              root.chmod(0o711)
+              src, tools = root/'src', root/'stable'
+              point = 'TOOL_PATH'
+              stable = Path(os.getenv('RUSTUP_HOME', Path.home()/'.rustup'))/'toolchains'/('stable-'+host)
+              point = 'SOURCE'
+              shutil.copytree('.', src, symlinks=True, ignore=shutil.ignore_patterns('.git'))
+              point = 'TOOLS'
+              for part in ('bin', 'lib'):
+                  shutil.copytree(stable/part, tools/part, symlinks=True)
+              point = 'READONLY'
+              command('chmod', '-R', 'a+rX,a-w', src, tools)
+              server = src/'crates/server'
+              point = 'MAP'
+              paths = source_map(src)
+              point = 'LOCK'
+              lock = tomllib.loads((src/'Cargo.lock').read_text())['package']
+              packages = {p['name'] for p in lock if re.fullmatch('[A-Za-z0-9_-]+', p['name'])}
+              sql_id, = [p['source'] + '#rusqlite@0.41.1' for p in lock
+                         if p['name'] == 'rusqlite' and p['version'] == '0.41.1']
+              point = 'HOME'
+              home, cache, target = root/'home', root/'cargo', root/'target'
+              for path in (home, home/'tmp', home/'xdg', cache):
+                  path.mkdir(mode=0o700)
+              env = dict(PATH=f'{tools}/bin:{system}', HOME=str(home), TMPDIR=str(home/'tmp'),
+                         XDG_CONFIG_HOME=str(home/'xdg'), CARGO_HOME=str(cache), CARGO_TARGET_DIR=str(target))
+              for tool in ('cargo', 'rustc'):
+                  point = 'CARGO_VERSION' if tool == 'cargo' else 'RUSTC_VERSION'
+                  version = command(tool, '--version', env=env, cwd=src)
+                  number = re.match(tool + r' ([0-9]+\.[0-9]+\.[0-9]+)\b', version)[1]
+                  print(tool, number, 'V1_MATCH' if number == '1.100.1' else 'V1_DIFFERENT')
+              point = ''
+              phase = 'FETCH'
+              supervise('FETCH', ['cargo', 'fetch', '--locked', '--target', host],
+                        dict(env, CARGO_TARGET_DIR=str(root/'fetch-target'), CARGO_NET_RETRY='0'))
+
+              phase = 'ISOLATE'
+              command('sudo', '-n', 'useradd', '-r', '-M', '-N', '-g', 'nogroup', '-d', home, '-s', '/usr/sbin/nologin', user)
+              target.mkdir()
+              target.chmod(0o755)
+              command('sudo', '-n', 'chown', '-R', user, home, cache, target)
+              uid = int(command('id', '-u', user))
+              point = 'REGISTER_UID'
+              publish_cleanup(directory, root, key, uid)
+              point = ''
+              command('sudo', '-n', 'chown', 'root:root', root)
+              command('sudo', '-n', 'chmod', '0711', root)
+              ancestors()
+              # PID 1 signals actual Cargo startup, not merely a successful unshare.
+              launch = '''import os, subprocess, sys
+          child = subprocess.Popen(sys.argv[1:], stdin=subprocess.DEVNULL)
+          os.write(2, b'\\0START\\0')
+          rc = child.wait()
+          os.write(2, b'\\0EXIT=%d\\0' % rc)
+          sys.exit(rc if rc >= 0 else 128-rc)'''
+              args = isolate('BUILD', launch, env) + [
+                  'cargo', 'test', '--locked', '--release', '--target', host, '--target-dir', str(target),
+                  '-p', 'ref-server', *selector, '--no-run', '--offline', '--message-format=json']
+              exe = supervise('BUILD', args, {'PATH': system})
+              run_case(exe, case, mode)
+          except Exception:
+              if point:
+                  print(phase, 'at=' + point)
+              print(phase, 'UNKNOWN')
+              sys.exit(1)
+
+      - name: Cleanup
+        if: always()
         env:
-          HOSTED: ${{ runner.environment }}
-        run: |
-          ./scripts/windows/test-setup.ps1 -Target $env:TARGET -FixtureRoot "RefTest-$env:GITHUB_RUN_ID"
-
-  web:
-    name: web (types, lint, tests, generated files)
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/web-install
-      - name: Check
-        working-directory: web
+          STATE: ${{ job.status }}
+          HANDOFF: ${{ steps.handoff.outcome }}
         shell: bash
         run: |
-          set -o pipefail
-          pnpm check 2>&1 | tee ../check.log
+          exec 2>/dev/null
+          set -euo pipefail
+          point=GATE
+          trap 'rc=$?; echo "CLEANUP at=$point"; echo "CLEANUP UNKNOWN"; exit "$rc"' EXIT
+          [[ $STATE == success || $STATE == failure ]]
+          [[ $HANDOFF == success ]]
+          set +a
+          unset record RC12_ROOT RC12_KEY RC12_UID
+          point=READER
+          record="$(python3 -I - <<'PY'
+          import os, re, stat, subprocess, sys
+          from pathlib import Path
+          from subprocess import DEVNULL
 
-      # Repeats the end of the output in the run summary and as an error annotation.
-      - name: Show check output
-        if: failure()
-        shell: bash
-        run: |
-          tail -n 200 check.log > failures.txt || true
-          cat failures.txt
-          { echo '### pnpm check'; echo '```'; cat failures.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
-          msg=$(head -c 60000 failures.txt)
-          msg=${msg//'%'/'%25'}; msg=${msg//$'\r'/'%0D'}; msg=${msg//$'\n'/'%0A'}
-          echo "::error title=pnpm check::$msg"
+          code = 21
+          try:
+              run_id: str = os.environ['GITHUB_RUN_ID']
+              runner = os.getuid()
+              if not re.fullmatch('[0-9]+', run_id) or runner == 0:
+                  sys.exit(1)
+              directory = Path('/run') / ('rc12-clean-' + run_id)
+              if directory.is_relative_to(Path.cwd()) or Path.cwd().is_relative_to(directory):
+                  sys.exit(1)
+              for p in reversed(directory.parents):
+                  s = p.lstat()
+                  if not stat.S_ISDIR(s.st_mode) or s.st_uid != 0 or s.st_mode & 0o022:
+                      sys.exit(1)
+                  if any('acl' in x for x in os.listxattr(p)):
+                      sys.exit(1)
 
-      # The page's crypto libraries (@noble/*) and the rest of what ships in the bundle.
-      - name: Audit runtime dependencies
-        working-directory: web
-        run: pnpm audit --prod
+              code = 22
+              d = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+              try:
+                  opened = os.fstat(d)
+                  if (opened.st_mode, opened.st_uid) != (stat.S_IFDIR | 0o700, runner):
+                      sys.exit(1)
+                  if any('acl' in x for x in os.listxattr(d)) or os.listdir(d) != ['state']:
+                      sys.exit(1)
+                  code = 23
+                  flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+                  with os.fdopen(os.open('state', flags, dir_fd=d), 'rb') as f:
+                      s = os.fstat(f.fileno())
+                      if (s.st_mode, s.st_uid, s.st_nlink) != (stat.S_IFREG | 0o600, runner, 1):
+                          sys.exit(1)
+                      if any('acl' in x for x in os.listxattr(f.fileno())):
+                          sys.exit(1)
+                      raw = f.read(129)
+                      match = re.fullmatch(rb'/opt/refci[A-Za-z0-9]{10} [0-9]+:[0-9]+ (-|[1-9][0-9]*)\n', raw)
+                      if len(raw) > 128 or not match or (os.environ['STATE'] == 'success' and match[1] == b'-'):
+                          sys.exit(1)
+                  code = 24
+                  os.unlink('state', dir_fd=d)
+                  if os.listdir(d):
+                      sys.exit(1)
+              finally:
+                  os.close(d)
 
-  gui:
-    name: gui (${{ matrix.os }})
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-24.04, windows-2025, macos-26]
-        include:
-          - os: windows-2025
-            target: x86_64-pc-windows-msvc
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target || '' }}
-      - *windows-toolchain
-      - uses: Swatinem/rust-cache@v2
-      - uses: ./.github/actions/gui-deps
-      - uses: ./.github/actions/web-install
-
-      # Two of the GUI tests start the real backend.
-      - name: Build ref-server
-        shell: bash
-        run: |
-          # Git Bash puts its own /usr/bin/link (GNU ln) before the MSVC linker that rustc runs.
-          [[ "$RUNNER_OS" == Windows ]] && mv /usr/bin/link.exe /usr/bin/link-gnu.exe
-          cargo build -p ref-server --locked
-          path="$PWD/target/debug/ref-server"
-          # Git Bash writes /d/a/... for D:\a\...; CMake, the tests and ref-server's launcher need
-          # a path Windows understands (D:/a/...).
-          [[ "$RUNNER_OS" == Windows ]] && path="$(cygpath -m "$path.exe")"
-          echo "REF_SERVER_BIN=$path" >> "$GITHUB_ENV"
-
-      - uses: ./.github/actions/gui-build
-        with:
-          cache-key: ci
-          cmake-args: >-
-            -DREF_SERVER=${{ env.REF_SERVER_BIN }} -DREF_GUI_REQUIRE_MERMAID=ON -DREF_GUI_REQUIRE_MATH=ON
-            ${{ matrix.target && format('-DREF_GUI_RUST_TARGET={0}', matrix.target) || '' }}
-
-      - name: Test
-        shell: bash
-        env:
-          QT_QPA_PLATFORM: offscreen
-          REF_GUI_REQUIRE_MERMAID: "1"
-          REF_GUI_REQUIRE_MATH: "1"
-        run: |
-          set -o pipefail
-          # Windows has no rpath: the DLLs are found through PATH. A path with a drive letter
-          # (D:/a/...) would be split at the colon by bash, so it goes in as /d/a/....
-          qt_bin="$REF_QT_DIR/bin"
-          deps_bin="$REF_DEPS_DIR/prefix/bin"
-          if command -v cygpath > /dev/null; then
-            qt_bin="$(cygpath -u "$qt_bin")"
-            deps_bin="$(cygpath -u "$deps_bin")"
+              code = 25
+              current = directory.lstat()
+              if (current.st_dev, current.st_ino) != (opened.st_dev, opened.st_ino):
+                  sys.exit(1)
+              subprocess.run(['sudo', '-n', 'rmdir', '--', directory], check=True,
+                             stdin=DEVNULL, stdout=DEVNULL, stderr=DEVNULL)
+              try:
+                  directory.lstat()
+              except FileNotFoundError:
+                  sys.stdout.buffer.write(raw)
+              else:
+                  sys.exit(1)
+          except (Exception, SystemExit):
+              sys.exit(code)
+          PY
+          )" || {
+            rc=$?
+            case $rc in
+              21) point=BASE ;;
+              22) point=PRIVATE ;;
+              23) point=STATE_FRAME ;;
+              24) point=UNLINK ;;
+              25) point=RMDIR ;;
+            esac
+            exit "$rc"
+          }
+          point=FIELDS
+          IFS=' ' read -r RC12_ROOT RC12_KEY RC12_UID <<< "$record"
+          unset record
+          if [[ $RC12_UID == - ]]; then RC12_UID=; fi
+          [[ ${RC12_ROOT:-} =~ ^/opt/refci[A-Za-z0-9]{10}$ ]]
+          [[ ${RC12_KEY:-} =~ ^[0-9]+:[0-9]+$ ]]
+          user=${RC12_ROOT##*/}
+          user=${user,,}
+          same_root() {
+            [[ -d $RC12_ROOT && ! -L $RC12_ROOT && $(stat -c '%d:%i' -- "$RC12_ROOT") == "$RC12_KEY" ]]
+            if [[ -n ${RC12_UID:-} ]]; then
+              [[ $(stat -c '%u:%g:%a' -- "$RC12_ROOT") == 0:0:711 ]]
+            fi
+          }
+          absent() {
+            local rc=0
+            getent passwd "$1" >/dev/null || rc=$?
+            [[ $rc == 2 ]]
+          }
+          point=ROOT
+          same_root
+          point=ACCOUNT
+          if [[ -n ${RC12_UID:-} ]]; then
+            [[ $RC12_UID =~ ^[1-9][0-9]*$ ]]
+            entry=$(getent passwd "$user")
+            [[ $entry == "$user:"*":$RC12_ROOT/home:/usr/sbin/nologin" ]]
+            [[ $(id -u "$user") == "$RC12_UID" && $(getent passwd "$RC12_UID") == "$entry" ]]
+          else
+            absent "$user"
           fi
-          export PATH="$qt_bin:$deps_bin:$PATH"
-          export QML_IMPORT_PATH="$REF_DEPS_DIR/prefix/lib/qml"
-          # Bound hung GUI tests to 5 minutes instead of ctest's 25-minute default
-          # (tst_main_window alone runs 60+ full QML window tests and takes ~115s on macOS).
-          ctest --test-dir "$REF_GUI_BUILD_DIR" --output-on-failure --timeout 300 2>&1 | tee ctest.log && exit 0
-          # On Windows, each QtTest also writes its first-run log to $REF_GUI_BUILD_DIR/qt-<name>.txt
-          # via CMakeLists.txt; append those captured logs without rerunning the tests.
-          failed_list="$REF_GUI_BUILD_DIR/Testing/Temporary/LastTestsFailed.log"
-          if [[ "$RUNNER_OS" == Windows && -f "$failed_list" ]]; then
-            {
-              while IFS=: read -r _ name || [[ -n "$name" ]]; do
-                name="${name%$'\r'}"
-                [[ -n "$name" ]] || continue
-                echo "----- $name (first-run log) -----"
-                log="$REF_GUI_BUILD_DIR/qt-$name.txt"
-                if [[ -f "$log" ]]; then
-                  cat "$log" 2>&1 || echo "(failed to read log: $log)"
-                else
-                  echo "(no first-run log written: $log)"
-                fi
-              done < "$failed_list"
-            } 2>&1 | tee -a ctest.log
+          point=PROCESSES
+          sudo -n python3 -I - "$RC12_ROOT" "${RC12_UID:-}" <<'PY'
+          import os, sys
+          from pathlib import Path
+          root, uid = (s.encode() for s in sys.argv[1:])
+          for p in Path('/proc').iterdir():
+              if not p.name.isdecimal():
+                  continue
+              try:
+                  if uid:
+                      ids, = [l.split()[1:] for l in (p/'status').read_bytes().splitlines() if l.startswith(b'Uid:')]
+                      if uid in ids:
+                          sys.exit(1)
+                  if root in (p/'mountinfo').read_bytes():
+                      sys.exit(1)
+                  if os.readlink(bytes(p/'cwd')).startswith(root):
+                      sys.exit(1)
+              except (FileNotFoundError, ProcessLookupError):
+                  continue
+          PY
+          point=RECHECK
+          same_root
+          if [[ -n ${RC12_UID:-} ]]; then
+            point=USER_DELETE
+            sudo -n userdel "$user" >/dev/null
+            absent "$RC12_UID"
           fi
-          exit 1
-
-      - name: Show failed GUI tests
-        if: failure()
-        shell: bash
-        run: |
-          tail -n 300 ctest.log > failures.txt || true
-          cat failures.txt
-          { echo '### GUI tests (${{ matrix.os }})'; echo '```'; cat failures.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
-          msg=$(head -c 60000 failures.txt)
-          msg=${msg//'%'/'%25'}; msg=${msg//$'\r'/'%0D'}; msg=${msg//$'\n'/'%0A'}
-          echo "::error title=GUI tests (${{ matrix.os }})::$msg"
-
-  # The tests of use-after-free and lifetime fixes only fail under AddressSanitizer. Debug,
-  # because the optimizer's -Wmaybe-uninitialized warnings are errors in the sanitizer build.
-  gui-sanitizers:
-    name: gui tests with ASan and UBSan
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - uses: ./.github/actions/gui-deps
-      - uses: ./.github/actions/web-install
-
-      - name: Build ref-server
-        run: |
-          cargo build -p ref-server --locked
-          echo "REF_SERVER_BIN=$PWD/target/debug/ref-server" >> "$GITHUB_ENV"
-
-      - uses: ./.github/actions/gui-build
-        with:
-          build-type: Debug
-          cache-key: ci-asan
-          cmake-args: -DREFGUI_SANITIZE=ON -DREF_SERVER=${{ env.REF_SERVER_BIN }} -DREF_GUI_REQUIRE_MERMAID=ON -DREF_GUI_REQUIRE_MATH=ON
-
-      # Any ASan, UBSan or LeakSanitizer report ends the test that hit it with an error.
-      - name: Test
-        env:
-          QT_QPA_PLATFORM: offscreen
-          REF_GUI_REQUIRE_MERMAID: "1"
-          REF_GUI_REQUIRE_MATH: "1"
-          ASAN_OPTIONS: halt_on_error=1:detect_leaks=1
-          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
-        run: |
-          export REF_STATE_DIR="$RUNNER_TEMP/ref-state" REF_DATA_DIR="$RUNNER_TEMP/ref-data"
-          export QML_IMPORT_PATH="$REF_DEPS_DIR/prefix/lib/qml"
-          ctest --test-dir "$REF_GUI_BUILD_DIR" -E '^(tst_main_window|tst_app_smoke)$' --output-on-failure --timeout 300
-          # Both tst_main_window and tst_app_smoke load Main.qml with its Qt 6.12 secondary window (FloatingBallWindow),
-          # which triggers an internal Qt QQmlPropertyCapture/QQuickWindow LSan false positive on teardown; keep ASan/UBSan enabled.
-          ASAN_OPTIONS=halt_on_error=1:detect_leaks=0 \
-            ctest --test-dir "$REF_GUI_BUILD_DIR" -R '^(tst_main_window|tst_app_smoke)$' --output-on-failure --timeout 300
+          point=ABSENCE
+          absent "$user"
+          point=ROOT_RECHECK
+          same_root
+          point=ROOT_DELETE
+          sudo -n rm -rf --one-file-system -- "$RC12_ROOT"
+          point=GONE
+          [[ ! -e $RC12_ROOT && ! -L $RC12_ROOT ]]
+          trap - EXIT
+          echo 'CLEANUP OK'
