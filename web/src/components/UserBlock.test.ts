@@ -65,6 +65,7 @@ function imageStub() {
   return {
     imageUrl: vi.fn<(id: string, retry: boolean, signal: AbortSignal) => Promise<string>>().mockResolvedValue(url),
     storedImagesEnabled: true,
+    storedImageBound: (imageId: string, _residentOnly?: boolean): boolean => Boolean(imageId),
     imageGeneration: 0,
     imageRevision: () => 0,
     storedUrl: () => url,
@@ -392,6 +393,100 @@ describe('UserBlock', () => {
       session.dispose()
     }
   })
+
+  it.each([true, false])(
+    'releases a revoked standalone selection and ignores stale intersections (initially visible: %s)',
+    async (visible: boolean): Promise<void> => {
+      const observe = observeImages()
+      const message = userMessage('u', 'attached')
+      const id = 'u:1:0'
+      const url = `${location.origin}/api/image/v1/${'a'.repeat(64)}/${'b'.repeat(64)}`
+      const image = { id, name: null, mime: 'image/png', size: 3 }
+      message.parts.push({ ...image, type: 'image', data: '' })
+      const getImage = vi.fn().mockResolvedValue({ ...image, url, expiresAt: performance.now() + 29_000 })
+      const session = chatSessionWith({ getImage, attach: vi.fn().mockResolvedValue(snapshot([message])) })
+      const load = vi.spyOn(session, 'imageUrl')
+      try {
+        await session.attach(true)
+        const block = session.blocks.find((entry) => entry.kind === 'user')
+        if (!block || block.kind !== 'user' || block.images[0]?.id !== id) throw new Error('missing user block')
+        // Deliberately retain this snapshot prop even after the transcript has moved on.
+        const wrapper = mount(UserBlock, {
+          props: { block, fresh: false },
+          attachTo: document.body,
+          global: {
+            plugins: [createPinia(), createAppI18n(['en'])],
+            provide: { [chatSessionKey as symbol]: session },
+          },
+        })
+        const button = wrapper.element.querySelector<HTMLButtonElement>('button.thumb')
+        let enter!: (shown: boolean) => void
+        try {
+          if (!button) throw new Error('missing thumbnail')
+          enter = observe(button)
+          expect(typeof enter === 'function').toBe(true)
+          let old: HTMLImageElement | null = null
+          if (visible) {
+            enter(true)
+            await flushPromises()
+            old = button.querySelector('img')
+            expect(old?.src === url).toBe(true)
+            button.click()
+            await flushPromises()
+            expect(document.querySelector<HTMLImageElement>('.scrim img')?.src === url).toBe(true)
+          }
+          const views = visible ? 2 : 0
+          const sends = visible ? 1 : 0
+          expect(load.mock.calls.length).toBe(views)
+          const signals = load.mock.calls.map(([, , signal]) => signal)
+          expect(new Set(signals).size).toBe(views)
+          expect(signals.every((signal) => signal?.aborted === false)).toBe(true)
+          expect(getImage.mock.calls.length).toBe(sends)
+          session.applyEvent({ type: 'reset', messages: [], start_seq: 0, total_messages: 0, more_before: false })
+          await flushPromises()
+          const revoked = () => {
+            expect(button.isConnected && session.seqOf('u') === undefined).toBe(true)
+            expect(load.mock.calls.length).toBe(views)
+            expect(getImage.mock.calls.length).toBe(sends)
+            expect(signals.every((signal) => signal?.aborted)).toBe(true)
+            expect(document.querySelector('.scrim') === null).toBe(true)
+            expect(button.querySelector('img, .failed') === null).toBe(true)
+            expect(session.storedError(id) === undefined).toBe(true)
+          }
+          revoked()
+          old?.dispatchEvent(new Event('error'))
+          await nextTick()
+          revoked()
+          if (visible) enter(false)
+          enter(true)
+          await flushPromises()
+          revoked()
+          button.click()
+          await flushPromises()
+          revoked()
+          // A queued-only binding permits a model load, never a stale history viewer.
+          session.applyEvent({ type: 'queue', messages: [message] })
+          await flushPromises()
+          enter(false)
+          enter(true)
+          await flushPromises()
+          revoked()
+          expect((await session.imageUrl(id)) === url).toBe(true)
+          await nextTick()
+          expect(button.querySelector('img') === null).toBe(true)
+        } finally {
+          wrapper.unmount()
+        }
+        const count = load.mock.calls.length
+        enter(true)
+        await flushPromises()
+        expect(load.mock.calls.length).toBe(count)
+      } finally {
+        load.mockRestore()
+        session.dispose()
+      }
+    },
+  )
 
   it('pages a standalone lightbox independently of the thumbnail viewers', async () => {
     const observe = observeImages()

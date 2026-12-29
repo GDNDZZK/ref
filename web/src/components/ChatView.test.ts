@@ -8,11 +8,22 @@ import { chatSessionKey, paneVisibleKey } from '../composables/chatSessionContex
 import { createAppI18n } from '../i18n/index.ts'
 import type { Activity, ChatSession } from '../model/chatSession.ts'
 import type { Block } from '../model/blocks.ts'
-import { assistantMessage, chatSessionWith, snapshot, textPart, userMessage } from '../model/testMessages.ts'
+import {
+  assistantMessage,
+  chatSessionWith,
+  orderedSession,
+  snapshot,
+  textPart,
+  userMessage,
+} from '../model/testMessages.ts'
+import type { OrderedSession } from '../model/testMessages.ts'
 import { DEFAULT_MESSAGE_WINDOW_SIZE } from '../model/transcript.ts'
 import type { MessagesPage, RefApi } from '../net/api.ts'
 import { RefError } from '../net/connection.ts'
+import type { Message, SessionEvent, SessionSnapshot } from '../proto/generated'
 import ChatView from './ChatView.vue'
+import ImageThumbs from './ImageThumbs.vue'
+import UserBlock from './UserBlock.vue'
 
 interface ResizeEntryStub {
   target: Element
@@ -86,12 +97,165 @@ function imageLink(object: string, size = 3) {
   }
 }
 
+function imageResult(object: string) {
+  if (!/^[0-9a-f]$/.test(object)) throw new Error('invalid test object')
+  return {
+    image: {
+      scope: 'a'.repeat(64),
+      object: object.repeat(64),
+      bind: 'c'.repeat(64),
+      mime: 'image/png',
+      size: 3,
+      ttl_ms: 30_000,
+    },
+  }
+}
+
+function holdFrames(): { step(): Promise<void>; pending(): number; restore(): void } {
+  vi.useRealTimers()
+  const frames = new Map<number, FrameRequestCallback>()
+  let serial = 0
+  let time = performance.now()
+  vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) => {
+    frames.set(++serial, callback)
+    return serial
+  })
+  vi.stubGlobal('cancelAnimationFrame', (handle: number) => frames.delete(handle))
+  vi.stubGlobal('matchMedia', (query: string) =>
+    Object.assign(new EventTarget(), { matches: query === '(prefers-reduced-motion: reduce)' }),
+  )
+  return {
+    pending: () => frames.size,
+    async step() {
+      time = Math.max(time + 16, performance.now())
+      for (const [handle, callback] of [...frames]) {
+        if (frames.delete(handle)) callback(time)
+      }
+      await flushPromises()
+      await nextTick()
+    },
+    restore() {
+      frames.clear()
+      vi.unstubAllGlobals()
+    },
+  }
+}
+
 function attachments(id: string, count = 1) {
   const user = userMessage(id, 'attached')
   for (let part = 1; part <= count; part++) {
     user.parts.push({ type: 'image', name: null, id: `${id}:${part}:0`, mime: 'image/png', data: '', size: 3 })
   }
   return user
+}
+
+function resetTo(...messages: Message[]): SessionEvent {
+  return { type: 'reset', messages, start_seq: 0, more_before: false, total_messages: messages.length }
+}
+
+function mountViewer(session: ChatSession): VueWrapper {
+  return mount(ChatView, {
+    props: { session },
+    attachTo: document.body,
+    global: {
+      plugins: [createPinia(), createAppI18n(['en'])],
+      provide: { [chatSessionKey as symbol]: session, [paneVisibleKey as symbol]: ref(true) },
+      stubs: { MetaRow: true },
+    },
+  })
+}
+
+// Each viewer has a separate transport. The only simulated HTTP success is the
+// same-origin bind; src assignment is not evidence of a GET or a browser decode.
+function viewerScene() {
+  const frames = holdFrames()
+  const wires: OrderedSession[] = []
+  const mounted = new Set<VueWrapper>()
+  let binds = 0
+  let unexpected = 0
+  const { scope, bind } = imageResult('1').image
+  vi.stubGlobal('fetch', async (input: unknown, init?: RequestInit) => {
+    if (
+      input !== `${location.origin}/api/image/v1/${scope}/bind` ||
+      init?.method !== 'POST' ||
+      init.mode !== 'same-origin' ||
+      init.credentials !== 'same-origin' ||
+      init.body !== JSON.stringify({ bind })
+    ) {
+      unexpected++
+      throw new Error('unexpected fetch')
+    }
+    binds++
+    return { status: 204 }
+  })
+  async function open(initial: SessionSnapshot, options: {
+    observer?: boolean
+    bridge?: boolean
+    resync?: boolean
+    mountEarly?: boolean
+  } = {}) {
+    const { observer = false, bridge = true, resync = false, mountEarly = false } = options
+    const wire = await orderedSession(observer, bridge)
+    wires.push(wire)
+    const { session } = wire
+    const load = vi.spyOn(session, 'imageUrl')
+    const get = vi.spyOn(wire.api, 'getImage')
+    const attached = Promise.allSettled([session.attach(true)])
+    const early = mountEarly ? mountViewer(session) : undefined
+    if (early) {
+      mounted.add(early)
+      await flushPromises()
+      expect(early.find('button.thumb').exists()).toBe(false)
+      expect(load.mock.calls.length).toBe(0)
+    }
+    expect(wire.imageCount()).toBe(0)
+    await wire.respond('attach', { snapshot: resync ? snapshot([]) : initial })
+    expect((await attached)[0].status).toBe('fulfilled')
+    if (resync) {
+      const syncing = Promise.allSettled([session.resync()])
+      await wire.respond('attach', { snapshot: initial })
+      expect((await syncing)[0].status).toBe('fulfilled')
+    }
+    expect(session.attachment).toBe(observer ? 'watching' : 'foreground')
+    expect(session.storedImagesEnabled && !document.hidden).toBe(true)
+    const wrapper = early ?? mountViewer(session)
+    mounted.add(wrapper)
+    await frames.step()
+    expect(wire.imageCount()).toBe(0)
+    const buttons = wrapper.findAll('button.thumb').map((thumb) => thumb.element as HTMLButtonElement)
+    const button = buttons.at(-1)
+    if (!button?.isConnected) throw new Error('missing thumbnail')
+    const enter = observers.get(button)
+    if (!enter || !instances.has(button)) throw new Error('missing observer')
+    return {
+      wire,
+      session,
+      load,
+      get,
+      wrapper,
+      buttons,
+      button,
+      enter,
+      count: (id: string, retry = false) => wire.count(session.id, id, retry),
+      unmount() {
+        if (mounted.delete(wrapper)) wrapper.unmount()
+      },
+    }
+  }
+  return {
+    frames,
+    open,
+    binds: () => binds,
+    assertDrained() {
+      expect(unexpected).toBe(0)
+      for (const wire of wires) wire.assertDrained()
+    },
+    dispose() {
+      for (const wrapper of mounted) wrapper.unmount()
+      for (const wire of wires) wire.dispose()
+      frames.restore()
+    },
+  }
 }
 
 async function mountImageChat(
@@ -823,6 +987,403 @@ describe('ChatView scroll geometry', () => {
     }
   })
 
+  describe.each([false, true])('after resync: %s', (resync) => {
+    describe.each([false, true])('lightbox open: %s', (opened) => {
+      it.each([false, true])(
+        'mounted reset never resends an absent attachment before paint (observer: %s)',
+        async (observer: boolean): Promise<void> => {
+          const scene = viewerScene()
+          const kept = userMessage('first', 'keep')
+          const id = 'u:1:0'
+          try {
+            const chat = await scene.open(snapshot([kept, attachments('u')]), { observer, resync })
+            const { wire, session, button, wrapper, count, load, get } = chat
+            const blocks = session.blocks
+            const user = () =>
+              wrapper.findAllComponents(UserBlock).find((row) => row.props('block').messageId === 'u')
+            const row = user()
+            if (!row) throw new Error('missing user row')
+            const block = row.props('block')
+            const thumbs = row.findComponent(ImageThumbs)
+            expect(thumbs.exists()).toBe(true)
+            const images = thumbs.props('images')
+            expect(block.images === images && images[0]?.id === id).toBe(true)
+            expect(thumbs.element.contains(button)).toBe(true)
+            expect(session.seqOf('u')).toBe(1)
+            expect(session.queued.length).toBe(0)
+            const batch = instances.get(button)
+            expect(load.mock.calls.length).toBe(0)
+            chat.enter(true)
+            expect(wire.imageCount()).toBe(1)
+            expect(count(id)).toBe(1)
+            await wire.respond('get_image', imageResult('1'))
+            const old = button.querySelector('img')
+            if (!old || old.src !== imageLink('1').url) throw new Error('missing first src')
+            const reply = get.mock.results[0]
+            if (reply?.type !== 'return') throw new Error('missing lease')
+            const lease = await reply.value
+            expect(lease.url === old.src && lease.expiresAt > performance.now()).toBe(true)
+            expect(scene.binds()).toBe(1)
+            if (opened) {
+              button.click()
+              await flushPromises()
+              expect(document.querySelector<HTMLImageElement>('.scrim img')?.src === old.src).toBe(true)
+            }
+            const signals = load.mock.calls.map(([, , signal]) => signal)
+            expect(signals.length).toBe(opened ? 2 : 1)
+            expect(signals.every((signal) => signal?.aborted === false)).toBe(true)
+            expect(wire.imageCount()).toBe(1)
+            const generation = session.imageGeneration
+            await wire.event(resetTo(kept))
+            // Index replaced, but no paint or new intersection: these are still U's props.
+            expect(session.seqOf('first')).toBe(0)
+            expect(session.seqOf('u') === undefined && session.totalMessages === 1).toBe(true)
+            expect(session.storedImagesEnabled).toBe(true)
+            expect(session.imageGeneration).toBeGreaterThan(generation)
+            expect(scene.frames.pending()).toBeGreaterThan(0)
+            expect(session.blocks === blocks && user()?.vm.$ === row.vm.$).toBe(true)
+            expect(row.props('block') === block && row.findComponent(ImageThumbs).vm.$ === thumbs.vm.$).toBe(true)
+            expect(thumbs.props('images') === images && images[0]?.id === id).toBe(true)
+            expect(button.isConnected && instances.get(button) === batch).toBe(true)
+            const noReplacement = () => {
+              expect(wire.imageCount()).toBe(1)
+              expect(count(id)).toBe(1)
+              expect(count(id, true)).toBe(0)
+              expect(get.mock.calls.length).toBe(1)
+              expect(load.mock.calls.length).toBe(signals.length)
+              expect(signals.every((signal) => signal?.aborted)).toBe(true)
+              expect(button.querySelector('img, .failed') === null).toBe(true)
+              expect(button.textContent?.includes('Retry')).toBe(false)
+              expect(document.querySelector('.scrim') === null).toBe(true)
+              expect(session.storedUrl(id) === undefined && session.storedError(id) === undefined).toBe(true)
+            }
+            noReplacement()
+            await scene.frames.step()
+            expect(session.blocks.some((entry) => entry.messageId === 'u')).toBe(false)
+            expect(button.isConnected || old.isConnected).toBe(false)
+            old.dispatchEvent(new Event('error'))
+            await flushPromises()
+            noReplacement()
+            scene.assertDrained()
+          } finally {
+            scene.dispose()
+          }
+        },
+      )
+    })
+  })
+
+  it.each([false, true])(
+    'reset cancels work without admitting a replacement (answer after paint: %s)',
+    async (afterPaint: boolean): Promise<void> => {
+      const scene = viewerScene()
+      const kept = userMessage('first', 'keep')
+      const id = 'u:1:0'
+      try {
+        const { wire, enter, count, load, button, session } = await scene.open(snapshot([kept, attachments('u')]))
+        enter(true)
+        const pending = wire.take('get_image')
+        expect(count(id)).toBe(1)
+        await wire.event(resetTo(kept))
+        expect(button.isConnected && session.seqOf('u') === undefined).toBe(true)
+        expect(wire.imageCount()).toBe(1)
+        expect(load.mock.calls.length).toBe(1)
+        expect(load.mock.calls[0]?.[2]?.aborted).toBe(true)
+        if (afterPaint) await scene.frames.step()
+        expect(button.isConnected).toBe(!afterPaint)
+        await wire.answer(pending, imageResult('2'))
+        expect(scene.binds()).toBe(1)
+        expect(button.querySelector('img, .failed') === null).toBe(true)
+        if (!afterPaint) await scene.frames.step()
+        expect(session.storedUrl(id) === undefined && session.storedError(id) === undefined).toBe(true)
+        expect(wire.imageCount()).toBe(1)
+        scene.assertDrained()
+      } finally {
+        scene.dispose()
+      }
+    },
+  )
+
+  it('reset cancels work without admitting a replacement behind two occupied slots', async (): Promise<void> => {
+    const scene = viewerScene()
+    const kept = attachments('first', 3)
+    const id = 'u:1:0'
+    try {
+      const { wire, session, enter, button, count, load } = await scene.open(snapshot([kept, attachments('u')]))
+      const occupied = Promise.allSettled([session.imageUrl('first:1:0'), session.imageUrl('first:2:0')])
+      const first = wire.take('get_image')
+      const second = wire.take('get_image')
+      expect(count('first:1:0')).toBe(1)
+      expect(count('first:2:0')).toBe(1)
+      enter(true)
+      expect(load.mock.calls[2]?.[0] === id && load.mock.calls[2]?.[2]?.aborted === false).toBe(true)
+      expect(wire.imageCount()).toBe(2)
+      const queued = load.mock.results[2]
+      if (queued?.type !== 'return') throw new Error('missing queued viewer')
+      const result = Promise.allSettled([queued.value])
+      await wire.event(resetTo(kept))
+      expect(button.isConnected && session.seqOf('u') === undefined).toBe(true)
+      const tail = Promise.allSettled([session.imageUrl('first:3:0')])
+      expect(wire.imageCount()).toBe(2)
+      await wire.answer(first, imageResult('1'))
+      // The tail must win the first freed slot, not a second attempt by U.
+      expect(count(id) + count(id, true)).toBe(0)
+      expect(count('first:3:0')).toBe(1)
+      await wire.respond('get_image', imageResult('3'))
+      expect((await tail)[0].status).toBe('fulfilled')
+      await wire.answer(second, imageResult('2'))
+      expect((await occupied).every(({ status }) => status === 'rejected')).toBe(true)
+      expect((await result)[0].status).toBe('rejected')
+      expect(load.mock.calls[2]?.[2]?.aborted).toBe(true)
+      await scene.frames.step()
+      expect(load.mock.calls.length).toBe(4)
+      expect(wire.imageCount()).toBe(3)
+      expect(session.storedUrl(id) === undefined && session.storedError(id) === undefined).toBe(true)
+      scene.assertDrained()
+    } finally {
+      scene.dispose()
+    }
+  })
+
+  it('mounted image requires negotiated image GET', async (): Promise<void> => {
+    const scene = viewerScene()
+    try {
+      const { wire, get, enter, session, button } = await scene.open(snapshot([attachments('u')]), { bridge: false })
+      expect(session.seqOf('u')).toBe(0)
+      enter(true)
+      await flushPromises()
+      expect(get.mock.calls.length).toBe(1)
+      expect(session.storedError('u:1:0')).toBe('image_bridge_required')
+      expect(button.querySelector('.failed') !== null && button.querySelector('img') === null).toBe(true)
+      expect(wire.imageCount()).toBe(0)
+      expect(scene.binds()).toBe(0)
+      scene.assertDrained()
+    } finally {
+      scene.dispose()
+    }
+  })
+
+  it.each([true, false])(
+    'a surviving anchor refreshes exactly once (still has the image: %s)',
+    async (survives: boolean): Promise<void> => {
+      const scene = viewerScene()
+      const kept = attachments('first')
+      const id = 'first:1:0'
+      try {
+        const chat = await scene.open(snapshot([kept, attachments('u')]))
+        const { wire, buttons, count, session } = chat
+        expect(buttons.length).toBe(2)
+        const anchor = buttons[0]!
+        const batch = instances.get(anchor)
+        observers.get(anchor)!(true)
+        chat.enter(true)
+        await wire.respond('get_image', imageResult('1'))
+        await wire.respond('get_image', imageResult('2'))
+        const old = anchor.querySelector('img')
+        if (!old || old.src !== imageLink('1').url) throw new Error('missing anchor src')
+        expect(chat.button.querySelector('img')?.src === imageLink('2').url).toBe(true)
+        const generation = session.imageGeneration
+        await wire.event(resetTo(survives ? kept : userMessage('first', 'attached')))
+        expect(session.imageGeneration).toBeGreaterThan(generation)
+        expect(session.seqOf('first')).toBe(0)
+        expect(session.seqOf('u') === undefined && chat.button.isConnected).toBe(true)
+        expect(anchor.isConnected && instances.get(anchor) === batch).toBe(true)
+        expect(count('u:1:0')).toBe(1)
+        expect(count(id)).toBe(survives ? 2 : 1)
+        expect(wire.imageCount()).toBe(survives ? 3 : 2)
+        expect(old.isConnected || anchor.querySelector('img, .failed') !== null).toBe(false)
+        if (survives) await wire.respond('get_image', imageResult('3'))
+        await scene.frames.step()
+        expect(chat.button.isConnected).toBe(false)
+        expect(anchor.isConnected).toBe(survives)
+        if (survives) {
+          expect(anchor.querySelector('img')?.src === imageLink('3').url).toBe(true)
+          // A config refresh of an unchanged binding can return the same URL.
+          const previous = anchor.querySelector('img')!
+          session.invalidateImagePreviews()
+          session.invalidateStoredImages()
+          await flushPromises()
+          expect(count(id)).toBe(3)
+          expect(previous.isConnected).toBe(false)
+          await wire.respond('get_image', imageResult('3'))
+          const current = anchor.querySelector('img')
+          if (!current || current === previous || current.src !== previous.src) throw new Error('missing renewal')
+          previous.dispatchEvent(new Event('error'))
+          await nextTick()
+          expect(current.isConnected && session.storedError(id) === undefined).toBe(true)
+          current.dispatchEvent(new Event('error'))
+          await nextTick()
+          expect(session.storedError(id)).toBe('preview_unavailable')
+          expect(anchor.querySelector('.failed') !== null).toBe(true)
+          anchor.click()
+          expect(count(id, true)).toBe(1)
+          await wire.respond('get_image', imageResult('4'))
+          expect(anchor.querySelector('img')?.src === imageLink('4').url).toBe(true)
+          expect(session.storedError(id) === undefined).toBe(true)
+        }
+        expect(wire.imageCount()).toBe(survives ? 5 : 2)
+        scene.assertDrained()
+      } finally {
+        scene.dispose()
+      }
+    },
+  )
+
+  it.each([false, true])(
+    'a surviving anchor refreshes exactly once per rebind (separate tasks: %s)',
+    async (separate: boolean): Promise<void> => {
+      const scene = viewerScene()
+      const kept = attachments('first', 2)
+      const id = 'first:1:0'
+      const initial = snapshot([kept, attachments('u')], { start_seq: 1, more_before: true })
+      try {
+        const chat = await scene.open(initial)
+        const { session, wire, count, load, buttons } = chat
+        const generation = session.imageGeneration
+        const anchor = buttons[0]!
+        observers.get(anchor)!(true)
+        chat.enter(true)
+        await wire.respond('get_image', imageResult('1'))
+        await wire.respond('get_image', imageResult('2'))
+        const neighbor = chat.button.querySelector('img')
+        expect(neighbor?.src === imageLink('2').url).toBe(true)
+        expect(anchor.querySelector('img')?.src === imageLink('1').url).toBe(true)
+        const part = (value: Message['parts'][number]): SessionEvent => ({
+          type: 'part',
+          message_id: 'first',
+          index: 1,
+          part: value,
+        })
+        // Leave the second stub in the same set. No prop change or positive
+        // revision to signal the first removal, and no frame before reinsertion.
+        expect(session.imageRevision(id)).toBe(0)
+        const remove = part(textPart(''))
+        const restore = part(kept.parts[1]!)
+        if (separate) {
+          await wire.event(remove)
+          expect(load.mock.calls[0]?.[2]?.aborted).toBe(true)
+          expect(anchor.isConnected && !anchor.querySelector('img, .failed')).toBe(true)
+          expect(wire.imageCount()).toBe(2)
+          await wire.event(restore)
+        } else {
+          session.applyEvent(remove)
+          session.applyEvent(restore)
+          await flushPromises()
+        }
+        const refreshed = async (n: number) => {
+          expect(session.imageGeneration).toBe(generation)
+          expect(count(id)).toBe(n)
+          expect(count('u:1:0')).toBe(1)
+          expect(wire.imageCount()).toBe(n + 1)
+          expect(anchor.isConnected && !anchor.querySelector('img, .failed')).toBe(true)
+          await wire.respond('get_image', imageResult(String(n + 1)))
+          expect(anchor.querySelector('img')?.src === imageLink(String(n + 1)).url).toBe(true)
+          expect(chat.button.querySelector('img') === neighbor).toBe(true)
+          await scene.frames.step()
+          expect(wire.imageCount()).toBe(n + 1)
+        }
+        await refreshed(2)
+        await wire.event(restore)
+        await refreshed(3)
+        await wire.event({ type: 'message', message: kept })
+        await refreshed(4)
+        const page = session.loadOlder()
+        await wire.respond('messages', {
+          messages: [userMessage('older', 'text')],
+          start_seq: 0,
+          end_seq: 1,
+          more_before: false,
+        })
+        await page
+        await scene.frames.step()
+        expect(session.seqOf('older')).toBe(0)
+        expect(anchor.isConnected && neighbor?.isConnected).toBe(true)
+        expect(wire.imageCount()).toBe(5)
+        expect(load.mock.calls.length).toBe(5)
+        scene.assertDrained()
+      } finally {
+        scene.dispose()
+      }
+    },
+  )
+
+  it.each([true, false])(
+    'reopened viewers accept only fresh ownership (pending: %s)',
+    async (pending: boolean): Promise<void> => {
+      const scene = viewerScene()
+      const initial = snapshot([attachments('u')])
+      const id = 'u:1:0'
+      try {
+        const a = await scene.open(initial)
+        a.enter(true)
+        const late = a.wire.take('get_image')
+        expect(a.count(id)).toBe(1)
+        if (!pending) await a.wire.answer(late, imageResult('1'))
+        const old = a.button.querySelector('img')
+        if (!pending) expect(old?.src === imageLink('1').url).toBe(true)
+        await a.wire.event({ type: 'closed' })
+        expect(a.session.storedImagesEnabled).toBe(false)
+        expect(a.load.mock.calls[0]?.[2]?.aborted).toBe(true)
+        a.unmount()
+        a.session.dispose() // keep the transport open for the late reply
+        const b = await scene.open(initial, { mountEarly: true })
+        expect(a.session !== b.session && a.session.id === b.session.id).toBe(true)
+        expect(b.session.storedUrl(id) === undefined).toBe(true)
+        b.enter(true)
+        expect(b.count(id)).toBe(1)
+        await b.wire.respond('get_image', imageResult('1'))
+        const current = b.button.querySelector('img')
+        expect(current?.src === imageLink('1').url).toBe(true)
+        if (pending) await a.wire.answer(late, imageResult('1'))
+        if (old) {
+          expect(old.isConnected || old === current).toBe(false)
+          old.dispatchEvent(new Event('error'))
+        }
+        a.enter(true)
+        await scene.frames.step()
+        expect(a.session.storedUrl(id) === undefined && a.session.storedError(id) === undefined).toBe(true)
+        expect(a.load.mock.calls.length).toBe(1)
+        expect(a.wire.imageCount()).toBe(1)
+        expect(b.wire.imageCount()).toBe(1)
+        expect(b.session.storedUrl(id) === current?.src && b.session.storedError(id) === undefined).toBe(true)
+        expect(current?.isConnected).toBe(true)
+        expect(scene.binds()).toBe(2)
+        scene.assertDrained()
+      } finally {
+        scene.dispose()
+      }
+    },
+  )
+
+  it('reopened viewers accept only fresh ownership after detach', async (): Promise<void> => {
+    const scene = viewerScene()
+    const initial = snapshot([attachments('u')])
+    try {
+      const { session, wire, wrapper, enter, load } = await scene.open(initial)
+      enter(true)
+      await wire.respond('get_image', imageResult('1'))
+      const detached = Promise.allSettled([session.detach()])
+      await wire.respond('detach', {})
+      expect((await detached)[0].status).toBe('fulfilled')
+      expect(session.storedImagesEnabled).toBe(false)
+      expect(load.mock.calls[0]?.[2]?.aborted).toBe(true)
+      enter(true)
+      const attached = Promise.allSettled([session.attach(true)])
+      await wire.respond('attach', { snapshot: initial })
+      expect((await attached)[0].status).toBe('fulfilled')
+      enter(true)
+      expect(wire.imageCount()).toBe(1)
+      const button = wrapper.find('button.thumb').element
+      observers.get(button)!(true)
+      expect(wire.imageCount()).toBe(2)
+      await wire.respond('get_image', imageResult('2'))
+      expect(button.querySelector('img')?.src === imageLink('2').url).toBe(true)
+      scene.assertDrained()
+    } finally {
+      scene.dispose()
+    }
+  })
+
   it('refreshes only a replaced binding in the thumbnail and open lightbox, ignoring late replies', async () => {
     const user = attachments('u')
     const { wrapper, session, getImage, current, dispose } = await mountImageChat(
@@ -1178,10 +1739,10 @@ describe('ChatView scroll geometry', () => {
     }
   })
 
-  it('keeps an open attachment across preview resets and navigates to prose on demand', async () => {
+  it('keeps an open attachment across preview resets and navigates to prose on demand', async (): Promise<void> => {
     vi.useRealTimers()
     const user = userMessage('u', 'attached')
-    user.parts.push({ type: 'image', name: null, mime: 'image/png', id: 'file', data: '', size: 3 })
+    user.parts.push({ type: 'image', name: null, mime: 'image/png', id: 'u:1:0', data: '', size: 3 })
     const prose = assistantMessage('m', [textPart('![one](a) ![two](b)')], { time_end: 1 })
     const attach = vi.fn().mockResolvedValue(snapshot([user, prose]))
     const getImage = vi.fn().mockResolvedValue(imageLink('b')).mockResolvedValueOnce(imageLink('a'))

@@ -1,12 +1,18 @@
 // Builders for tests: the smallest valid messages and sessions.
 
+import { flushPromises } from '@vue/test-utils'
 import { vi } from 'vitest'
-import type { RefApi } from '../net/api.ts'
+import { nextTick } from 'vue'
+import { RefApi } from '../net/api.ts'
+import { protocolOf, RefConnection } from '../net/connection.ts'
+import type { ServerInfo, Transport, TransportHandlers } from '../net/transport.ts'
+import { PROTOCOL_VERSION } from '../proto/generated'
 import type {
   Message,
   Part,
   Question,
   QuestionRequest,
+  SessionEvent,
   SessionInfo,
   SessionSnapshot,
 } from '../proto/generated'
@@ -131,4 +137,148 @@ export function chatSessionWith(api: object, id = 'ses_1'): ChatSession {
     notify: vi.fn(),
     draftRestored: vi.fn(),
   })
+}
+
+export interface OrderedSession {
+  connection: RefConnection
+  api: RefApi
+  session: ChatSession
+  count(sid: string, imageId: string, retry?: boolean): number
+  imageCount(): number
+  take(op: string): number
+  answer(id: number, result: unknown): Promise<void>
+  respond(op: string, result: unknown): Promise<void>
+  event(event: SessionEvent): Promise<void>
+  assertDrained(): void
+  dispose(): void
+}
+
+// Real id matching, promise chain and event dispatch. Keep sends even after their
+// replies so a second request cannot hide behind a discarded result.
+export async function orderedSession(observer = false, bridge = true): Promise<OrderedSession> {
+  let socket!: TransportHandlers
+  const transportInfo: ServerInfo = {
+    version: 'test',
+    cwd: '/work',
+    mock: false,
+    readonly: observer,
+    ...(bridge ? { image_get_v1: true } : {}),
+  }
+  const requests: { op: string; id: number }[] = []
+  const seen = new Set<number>()
+  const held = new Set<number>()
+  const images: { sid: string; imageId: string; retry: boolean }[] = []
+  let errors = 0
+  function send(text: string): void {
+    try {
+      const request = JSON.parse(text) as Record<string, unknown>
+      const { op, id, session_id: sid, image_id: imageId } = request
+      if (typeof op !== 'string' || typeof id !== 'number' || !Number.isSafeInteger(id) || seen.has(id)) {
+        errors++
+        return
+      }
+      seen.add(id)
+      requests.push({ op, id })
+      if (op === 'hello') {
+        if (request.version !== PROTOCOL_VERSION || seen.size !== 1) errors++
+        return
+      }
+      if (sid !== session.id) errors++
+      if (op === 'get_image' && typeof sid === 'string' && typeof imageId === 'string' && imageId) {
+        if ('web_retry' in request && request.web_retry !== true) errors++
+        images.push({ sid, imageId, retry: request.web_retry === true })
+      } else if (op === 'attach') {
+        if (request.foreground !== !observer) errors++
+      } else if (op === 'messages') {
+        // Both late and fresh pages in these fixtures must use this same anchor.
+        if (request.before !== 'first') errors++
+      } else if (op !== 'detach') errors++
+    } catch {
+      errors++
+    }
+  }
+  const connection = new RefConnection({
+    client: 'test',
+    connect(handlers: TransportHandlers): Transport {
+      socket = handlers
+      return { send, close() {}, info: transportInfo }
+    },
+  })
+  const api = new RefApi(connection)
+  const session = new ChatSession('ses_1', {
+    api: () => api,
+    readonly: () => connection.readonly,
+    notify: vi.fn(),
+    draftRestored: vi.fn(),
+  })
+  const stopErrors = connection.onError(() => {
+    errors++
+  })
+  const stopFrames = connection.onFrame((frame) => {
+    if (frame.kind === 'event' && frame.session_id === session.id) session.applyEvent(frame.event)
+    else errors++
+  })
+  async function deliver(frame: unknown): Promise<void> {
+    socket.message(JSON.stringify(frame))
+    await flushPromises() // one message task, not just one microtask
+    await nextTick()
+  }
+  function take(op: string): number {
+    const next = requests.shift()
+    if (!next || next.op !== op || errors) throw new Error('unexpected request')
+    held.add(next.id)
+    return next.id
+  }
+  function answer(id: number, result: unknown): Promise<void> {
+    if (!held.delete(id)) throw new Error('unexpected answer')
+    return deliver({ kind: 'response', id, ok: true, result, error: null })
+  }
+  const respond = (op: string, result: unknown) => answer(take(op), result)
+  function assertDrained(): void {
+    if (errors || requests.length || held.size) throw new Error('frame ledger not drained')
+  }
+  function dispose(): void {
+    stopFrames()
+    stopErrors()
+    session.dispose()
+    connection.close()
+  }
+  try {
+    connection.open()
+    socket.opened()
+    await respond('hello', {
+      server_version: 'test',
+      cwd: '/work',
+      protocol: PROTOCOL_VERSION,
+      readonly: observer,
+    })
+    if (
+      connection.state !== 'open' ||
+      protocolOf(connection.hello) !== PROTOCOL_VERSION ||
+      connection.transportInfo !== transportInfo ||
+      (connection.transportInfo?.image_get_v1 === true) !== bridge ||
+      connection.readonly !== observer ||
+      connection.hello?.readonly !== observer
+    ) {
+      throw new Error('handshake failed')
+    }
+    assertDrained()
+  } catch (error) {
+    dispose()
+    throw error
+  }
+  return {
+    connection,
+    api,
+    session,
+    take,
+    answer,
+    respond,
+    assertDrained,
+    dispose,
+    event: (event) => deliver({ kind: 'event', session_id: session.id, event }),
+    count: (sid, imageId, retry = false) =>
+      images.filter((sent) => sent.sid === sid && sent.imageId === imageId && sent.retry === retry).length,
+    imageCount: () => images.length,
+  }
 }

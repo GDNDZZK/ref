@@ -306,7 +306,7 @@ describe('ImageLightbox', () => {
     wrapper.unmount()
   })
 
-  it('navigates across images from multiple blocks inside ChatView', async () => {
+  it('navigates across images from multiple blocks inside ChatView', async (): Promise<void> => {
     const originalResizeObserver = globalThis.ResizeObserver
     globalThis.ResizeObserver = class {
       observe() {}
@@ -375,6 +375,8 @@ describe('ImageLightbox', () => {
         loadOlder: vi.fn(),
         consumePendingScrollSeq: (): number | undefined => undefined,
         storedImagesEnabled: true,
+        storedImageBound: (imageId: string, _residentOnly?: boolean): boolean =>
+          imageId === 'img_1' || imageId === 'img_2',
         imageGeneration: 0,
         imageRevision: () => 0,
         storedUrl,

@@ -63,7 +63,7 @@ describe('CompactionBlock', () => {
     wrapper.unmount()
   })
 
-  it('embeds goal card above summary and shows pill icon without external toggle pill', async () => {
+  it('embeds goal card above summary and shows pill icon without external toggle pill', async (): Promise<void> => {
     const url = `${location.origin}/api/image/v1/${'a'.repeat(64)}/${'b'.repeat(64)}`
     const imageUrl = vi.fn().mockResolvedValue(url)
     const session = {
@@ -71,6 +71,7 @@ describe('CompactionBlock', () => {
       imageGeneration: 0,
       imageRevision: () => 0,
       storedImagesEnabled: true,
+      storedImageBound: (imageId: string, _residentOnly?: boolean): boolean => imageId === 'c1:g:0',
       storedUrl: () => url,
       storedError: vi.fn(),
     }
