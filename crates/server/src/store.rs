@@ -1979,7 +1979,7 @@ fn stage_save(tx: &rusqlite::Transaction<'_>, p: &Persisted, base: Option<&TextB
             })?;
             ensure(current.id_floor == id_floor)?;
             match previous {
-                TextState::Shared { window, stamp } if w != 0 || *window != 0 => {
+                TextState::Shared { window, stamp } => {
                     ensure(*window >= id_floor && stamp == &current)?;
                 }
                 _ => ensure(w == 0 && id_floor == 0)?,
@@ -4167,6 +4167,25 @@ mod tests {
                 drop(db);
                 assert!(std::fs::remove_dir_all(dir).is_ok());
             }
+        }
+    }
+
+    #[test]
+    fn loaded_full_tail_does_not_adopt_a_changed_row() {
+        for mode in ["shared", "text"] {
+            let dir = tmp();
+            legacy(&dir, "s", history(&["a"], None));
+            let seed = Store::new(dir.clone());
+            assert!(seed.exists("s") && seed.close().is_ok());
+            let a = history_mode(&dir, mode);
+            let LiveLoad { mut p, base, .. } = a.load_for_live("s").ok().expect("full tail");
+            let db = Connection::open(&a.path).ok().expect("open");
+            assert!(db.execute_batch("UPDATE messages SET data=json_set(data,'$.other',1)").is_ok());
+            let before = snapshot(&db, "s");
+            p.messages.push(msg("b", "new"));
+            assert!(delivered(&a, p, base).is_err() && snapshot(&db, "s") == before);
+            drop(db);
+            assert!(a.close().is_ok() && std::fs::remove_dir_all(dir).is_ok());
         }
     }
 
