@@ -230,19 +230,19 @@ pub(crate) fn remove_queued(
     conn: &Arc<crate::hub::Conn>,
     s: &Arc<Session>,
     expected: &Message,
+    window: u64,
 ) -> Option<Message> {
     let removed = {
         let mut st = s.lock();
-        if crate::api::editable(hub, s, &st).is_err() || !crate::api::can_restore(conn) {
+        if st.window_start_seq != window || crate::api::editable(hub, s, &st).is_err()
+            || !crate::api::can_restore(conn)
+        {
             return None;
         }
-        let mut hits = st
-            .queue
-            .iter()
-            .enumerate()
-            .filter(|(_, m)| m.id == expected.id);
-        let (index, current) = hits.next()?;
-        if hits.next().is_some() || !same_prompt(current, expected) {
+        let crate::session::MidLocation::Queued(index) = st.unique_mid(&expected.id)? else {
+            return None;
+        };
+        if !same_prompt(&st.queue[index], expected) {
             return None;
         }
         let removed = st.queue.remove(index)?;
@@ -252,9 +252,9 @@ pub(crate) fn remove_queued(
             st.fresh_goal_text = None;
         }
         emit_queue(hub, s, &st);
+        crate::ops::persist_locked(hub, s, &st, false);
         removed
     };
-    crate::ops::persist(hub, s);
     Some(removed)
 }
 

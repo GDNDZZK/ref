@@ -1952,12 +1952,11 @@ fn check_restore_authority(conn: &Conn, st: &SessionState) -> Result<(), ApiErro
 }
 
 fn unique_queued<'a>(st: &'a SessionState, id: &str) -> Result<Option<&'a Message>, ApiError> {
-    let mut matches = st.queue.iter().filter(|m| m.id == id);
-    let first = matches.next();
-    if matches.next().is_some() {
-        return Err(attachment_error(Failure::Unavailable));
+    match st.unique_mid(id) {
+        Some(MidLocation::Queued(i)) => Ok(Some(&st.queue[i])),
+        Some(MidLocation::Message(_) | MidLocation::Absent) => Ok(None),
+        None => Err(attachment_error(Failure::Unavailable)),
     }
-    Ok(first)
 }
 
 async fn remove_queued(
@@ -1967,27 +1966,44 @@ async fn remove_queued(
     message_id: &str,
 ) -> Reply {
     let s = live(hub, session_id)?;
-    let expected = {
+    let (window, expected) = {
         let st = s.lock();
         check_restore_authority(conn, &st)?;
         if !same_live(hub, &s, &st) {
             return Err(attachment_error(Failure::Unavailable));
         }
         editable(hub, &s, &st)?;
-        unique_queued(&st, message_id)?.cloned()
+        (st.window_start_seq, unique_queued(&st, message_id)?.cloned())
     };
     let Some(expected) = expected else {
         return Ok(json!({ "removed": false }));
     };
+    let clear = || prefix_clear(&hub.store, session_id, window, vec![message_id.to_owned()]);
+    if !clear().await {
+        return Err(attachment_error(Failure::Unavailable));
+    }
+    {
+        let st = s.lock();
+        check_restore_authority(conn, &st)?;
+        if !same_live(hub, &s, &st) || st.window_start_seq != window
+            || !unique_queued(&st, message_id)?.is_some_and(|m| crate::engine::same_prompt(m, &expected))
+        {
+            return Ok(json!({ "removed": false }));
+        }
+        editable(hub, &s, &st)?;
+    }
     let restored = restore_prompt(hub, &expected, true).await;
+    if !clear().await {
+        return Err(attachment_error(Failure::Unavailable));
+    }
     if restored.is_ok()
-        && crate::engine::remove_queued(hub, conn, &s, &expected).is_some()
+        && crate::engine::remove_queued(hub, conn, &s, &expected, window).is_some()
     {
         return restored.map_err(attachment_error);
     }
     let st = s.lock();
     check_restore_authority(conn, &st)?;
-    if !same_live(hub, &s, &st) {
+    if !same_live(hub, &s, &st) || st.window_start_seq != window {
         return Ok(json!({ "removed": false }));
     }
     editable(hub, &s, &st)?;
