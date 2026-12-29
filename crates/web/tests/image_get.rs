@@ -402,13 +402,15 @@ async fn replace_while_stalled(web: &Web, listener: &TcpListener, image: &[u8], 
         <[u8; 8]>::try_from(data).is_ok_and(|bytes| u64::from_be_bytes(bytes) != 0)
     }
 
-    // Only cancel idle reads, never the business future or an automatic Pong
-    // flush. Join the readers before lending the sockets to the next phase.
+    // Stop idle reads at handoff. Any in-flight Pong must finish under both
+    // its own flush timeout and the business deadline before socket reuse.
     async fn driving<T>(
         tabs: &mut [Tab],
         both: bool,
         work: impl std::future::Future<Output = T>,
+        limit: impl FnOnce(&T) -> Instant,
     ) -> T {
+        let active = !tabs.is_empty();
         let done = tokio_util::sync::CancellationToken::new();
         let sockets = tabs.iter_mut().flat_map(|tab| {
             std::iter::once((&mut tab.page.ws, false))
@@ -431,12 +433,15 @@ async fn replace_while_stalled(web: &Web, listener: &TcpListener, image: &[u8], 
                 }
             }
         });
-        let business = async {
-            let result = work.await;
-            done.cancel();
-            result
+        let readers = join_all(live);
+        tokio::pin!(readers);
+        let result = tokio::select! {
+            result = work => result,
+            _ = &mut readers, if active => panic!("idle readers exited before handoff"),
         };
-        let (result, _) = tokio::join!(business, join_all(live));
+        let end = limit(&result);
+        done.cancel();
+        before(end, readers).await;
         result
     }
 
@@ -448,7 +453,7 @@ async fn replace_while_stalled(web: &Web, listener: &TcpListener, image: &[u8], 
             before(end, small_rpc(&mut tab)).await;
             tab
         };
-        let tab = before(end, driving(&mut peers, true, open)).await;
+        let tab = before(end, driving(&mut peers, true, open, |_| end)).await;
         if !resume || peers.len() == 15 {
             break tab;
         }
@@ -488,7 +493,7 @@ async fn replace_while_stalled(web: &Web, listener: &TcpListener, image: &[u8], 
                     let at = b + Duration::from_secs(seconds);
                     let end = (at + STEP_TIMEOUT).min(expires + LATE);
                     let tabs = std::slice::from_mut(&mut tab);
-                    before(end, driving(tabs, true, wait(at))).await;
+                    before(end, driving(tabs, true, wait(at), |_| end)).await;
                     before(end, small_rpc(&mut tab)).await;
                 }
             };
@@ -542,7 +547,7 @@ async fn replace_while_stalled(web: &Web, listener: &TcpListener, image: &[u8], 
         (end, next, requested, other, new_cookie, other_tag, reader)
     };
     let (end, mut next, requested, other, new_cookie, other_tag, mut reader) =
-        driving(&mut peers, true, replace).await;
+        driving(&mut peers, true, replace, |r| r.0).await;
     assert!(Instant::now() < end);
     if resume {
         // At most one already outstanding probe before each FIFO request.
@@ -583,8 +588,8 @@ async fn replace_while_stalled(web: &Web, listener: &TcpListener, image: &[u8], 
         before(end, revalidate(other.get(web, &new_cookie), &other_tag)).await;
         assert!(requested.elapsed() < LEASE);
     };
-    let finish = driving(std::slice::from_mut(&mut next), false, finish);
-    before(end, driving(&mut peers, false, finish)).await;
+    let finish = driving(std::slice::from_mut(&mut next), false, finish, |_| end);
+    before(end, driving(&mut peers, false, finish, |_| end)).await;
     let close = |tab| before(end, disconnect(tab));
     tokio::join!(close(next), before(end, join_all(peers.into_iter().map(close))));
     assert!(Instant::now() < end);
