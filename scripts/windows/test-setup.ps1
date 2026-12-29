@@ -753,8 +753,9 @@ function New-Fixture([string] $Case) {
         $defines = @($defines | Where-Object { !$_.StartsWith('/DMaint=') }) + "/DMaint=$inputs\probe1.exe"
     }
     if ($Case -eq 'shortcuts') { $defines += '/DRefSetupShortcuts=1' }
+    if ($Case -eq 'path-edges') { $defines += '/DRefSetupPathEdges=1' }
     if ($Case -in 'hash', 'cancel') { $defines += "/DGitFailure=$Case" }
-    if ($Case -notin 'offline', 'bad-report', 'shortcuts', 'hash', 'cancel') {
+    if ($Case -notin 'offline', 'path-edges', 'bad-report', 'shortcuts', 'hash', 'cancel') {
         if ($RealArchive) { throw 'Real PortableGit execution is not authorized' }
         $defines += @(Get-GitDefines $Case)
     }
@@ -992,6 +993,65 @@ public static string Read(string path) {
     }
 }
 
+function Initialize-RawPathNative {
+    Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+using Microsoft.Win32;
+using Microsoft.Win32.SafeHandles;
+
+namespace Fixture {
+    public static class RawPath {
+        [DllImport("advapi32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+        private static extern int RegSetValueExW(SafeRegistryHandle key, string name, uint reserved,
+            uint kind, byte[] data, uint bytes);
+        [DllImport("advapi32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+        private static extern int RegQueryValueExW(SafeRegistryHandle key, string name, IntPtr reserved,
+            out uint kind, [Out] byte[] data, ref uint bytes);
+
+        private static RegistryKey Open(bool machine, bool writable) {
+            using var hive = RegistryKey.OpenBaseKey(RegistryHive.CurrentUser, RegistryView.Registry64);
+            return hive.OpenSubKey(machine ? @"Software\GDNDZZK.ref.Test\Machine"
+                                           : @"Software\GDNDZZK.ref.Test\Environment", writable)
+                ?? throw new InvalidOperationException("Missing fixture key");
+        }
+
+        public static void Set(bool machine, uint kind, byte[] data) {
+            using var key = Open(machine, true);
+            uint bytes = (uint)data.Length;
+            byte[] buffer = bytes == 0 ? new byte[1] : data;
+            if (!machine && kind == 1 &&
+                ((bytes == 3 && data[0] == 0x41 && data[1] == 0 && data[2] == 0) ||
+                 (bytes == 4 && data[0] == 0x41 && data[1] == 0 && data[2] == 0x42 && data[3] == 0))) {
+                // Guard against an adjacent NUL being counted in cases 11/12. Keep cbData unchanged.
+                int n = data.Length;
+                buffer = new byte[n + 2];
+                data.CopyTo(buffer, 0);
+                buffer[n] = buffer[n + 1] = 0xA5;
+            }
+            if (kind == 0 || bytes > 65536 || RegSetValueExW(key.Handle, "Path", 0, kind, buffer, bytes) != 0)
+                throw new InvalidOperationException("Raw fixture write failed");
+        }
+
+        public static void AssertValue(bool machine, uint kind, byte[] data) {
+            using var key = Open(machine, false);
+            var actual = new byte[65536];
+            uint bytes = (uint)actual.Length;
+            int status = RegQueryValueExW(key.Handle, "Path", IntPtr.Zero, out uint type, actual, ref bytes);
+            if (kind == 0) {
+                if (status != 2) throw new InvalidOperationException("Expected missing fixture value");
+                return;
+            }
+            if (status != 0 || type != kind || bytes != data.Length || bytes > actual.Length)
+                throw new InvalidOperationException("Unexpected raw fixture shape");
+            for (int i = 0; i < data.Length; i++)
+                if (actual[i] != data[i]) throw new InvalidOperationException("Unexpected raw fixture data");
+        }
+    }
+}
+'@
+}
+
 function Get-TestFileId([string] $Path) {
     return [Fixture.FileIdentity]::Read($Path)
 }
@@ -1095,6 +1155,155 @@ function Test-Preflight {
     Set-ItemProperty "HKCU:\$testKey" PathFailure ''
     Set-TestPath Environment $null
     if (Test-Path $fixtureKey) { throw 'Preflight rejection left an installation' }
+}
+
+function Invoke-PathEdge([string] $Exe, [string[]] $Arguments, [int] $Expected, [int] $Mode, [int] $Events) {
+    $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($testKey, $true)
+    try {
+        $names = $key.GetValueNames()
+        if ($Mode -notin (1..18) -or $names -contains 'S4Mode' -or $names -contains 'S4Events') {
+            throw 'Unexpected read probe arm'
+        }
+        $key.SetValue('S4Mode', $Mode, 'DWord')
+        try {
+            Invoke-SetupCase $Exe $Arguments $Expected
+            if ($key.GetValueKind('S4Mode') -ne 'DWord' -or $key.GetValue('S4Mode') -ne $Mode) {
+                throw 'Changed read probe arm'
+            }
+            $names = $key.GetValueNames()
+            if ($names -notcontains 'S4Events' -or $key.GetValueKind('S4Events') -ne 'DWord' -or
+                $key.GetValue('S4Events') -ne $Events) {
+                # Distinct failure lines within the existing stage/line-only protocol.
+                switch ($Mode) {
+                    1  { throw 'Missing subkey probe failed' }
+                    2  { throw 'Missing value probe failed' }
+                    3  { throw 'Empty string probe failed' }
+                    4  { throw 'String probe failed' }
+                    5  { throw 'Expandable string probe failed' }
+                    6  { throw 'Machine probe failed' }
+                    7  { throw 'Maximum size probe failed' }
+                    8  { throw 'Oversize probe failed' }
+                    9  { throw 'Wrong type probe failed' }
+                    10 { throw 'Zero bytes probe failed' }
+                    11 { throw 'Odd size probe failed' }
+                    12 { throw 'Unterminated probe failed' }
+                    13 { throw 'Embedded NUL probe failed' }
+                    14 { throw 'Extra NUL probe failed' }
+                    15 { throw 'Type change probe failed' }
+                    16 { throw 'Shrink probe failed' }
+                    17 { throw 'Growth probe failed' }
+                    18 { throw 'Deletion probe failed' }
+                    default { throw 'Invalid read probe' }
+                }
+            }
+        } finally {
+            try { $key.DeleteValue('S4Mode') } finally { $key.DeleteValue('S4Events', $false) }
+        }
+    } finally { $key.Dispose() }
+}
+
+function Test-RawPathReads([string] $Exe) {
+    function Invoke-RawRead([int] $Number, [int] $Events, [uint32] $Kind = 0, [byte[]] $Data) {
+        $destination = "$root\raw-read-$Number"
+        if ((Test-Path $fixtureKey) -or (Test-Path -LiteralPath $destination)) { throw 'Expected fresh read target' }
+        if ($Number -ge 3) {
+            [Fixture.RawPath]::Set($false, $Kind, $Data)
+            [Fixture.RawPath]::AssertValue($false, $Kind, $Data)
+        }
+        Invoke-PathEdge $Exe ($silent + "/ROOT=$destination") $anyFailure $Number $Events
+        if ((Test-Path $fixtureKey) -or (Test-Path -LiteralPath $destination)) { throw 'Read probe installed files' }
+    }
+
+    $hive = [Microsoft.Win32.Registry]::CurrentUser
+    if (Test-Path "HKCU:\$testKey") { throw 'Expected fresh read probe domain' }
+    $parent = $hive.CreateSubKey($testKey)
+    $userCreated = $machineCreated = $false
+    try {
+        # No Set-TestPath or native value assertion until the first missing-key read finishes.
+        if ($parent.SubKeyCount -ne 0) { throw 'Unexpected initial subkey' }
+        Invoke-RawRead 1 5
+        if ($parent.SubKeyCount -ne 0) { throw 'Read created a subkey' }
+
+        $parent.CreateSubKey('Environment').Dispose()
+        $userCreated = $true
+        [Fixture.RawPath]::AssertValue($false, 0, $null)
+        Invoke-RawRead 2 5
+        [Fixture.RawPath]::AssertValue($false, 0, $null)
+
+        $le = [Text.Encoding]::Unicode
+        $empty = $le.GetBytes("`0")
+        $ab = $le.GetBytes("AB`0")
+        $expand = $le.GetBytes("%TOOLSDIR%`0")
+        Invoke-RawRead 3 9 1 $empty
+        [Fixture.RawPath]::AssertValue($false, 1, $empty)
+        Invoke-RawRead 4 9 1 $ab
+        [Fixture.RawPath]::AssertValue($false, 1, $ab)
+        Invoke-RawRead 5 9 2 $expand
+        [Fixture.RawPath]::AssertValue($false, 2, $expand)
+
+        if ($parent.GetSubKeyNames() -contains 'Machine') { throw 'Unexpected machine subkey' }
+        $parent.CreateSubKey('Machine').Dispose()
+        $machineCreated = $true
+        $other = $le.GetBytes("CD`0")
+        [Fixture.RawPath]::Set($true, 1, $ab)
+        [Fixture.RawPath]::AssertValue($true, 1, $ab)
+        Invoke-RawRead 6 9 1 $other
+        [Fixture.RawPath]::AssertValue($true, 1, $ab)
+        [Fixture.RawPath]::AssertValue($false, 1, $other)
+        Set-TestPath Machine $null
+        [Fixture.RawPath]::AssertValue($true, 0, $null)
+
+        $limit = $le.GetBytes(('A' * 32766) + "`0")
+        $over = $le.GetBytes(('A' * 32767) + "`0")
+        $dword = [byte[]](1, 0, 0, 0)
+        $zero = [byte[]]::new(0)
+        $odd = [byte[]](65, 0, 0)
+        Invoke-RawRead 7 9 1 $limit
+        [Fixture.RawPath]::AssertValue($false, 1, $limit)
+        Invoke-RawRead 8 33 1 $over
+        [Fixture.RawPath]::AssertValue($false, 1, $over)
+        Invoke-RawRead 9 17 4 $dword
+        [Fixture.RawPath]::AssertValue($false, 4, $dword)
+        Invoke-RawRead 10 33 1 $zero
+        [Fixture.RawPath]::AssertValue($false, 1, $zero)
+        Invoke-RawRead 11 33 1 $odd
+        [Fixture.RawPath]::AssertValue($false, 1, $odd)
+
+        $unterminated = $le.GetBytes('AB')
+        $embedded = $le.GetBytes("A`0B`0")
+        $extra = $le.GetBytes("A`0`0")
+        Invoke-RawRead 12 65 1 $unterminated
+        [Fixture.RawPath]::AssertValue($false, 1, $unterminated)
+        Invoke-RawRead 13 65 2 $embedded
+        [Fixture.RawPath]::AssertValue($false, 2, $embedded)
+        Invoke-RawRead 14 65 1 $extra
+        [Fixture.RawPath]::AssertValue($false, 1, $extra)
+
+        Invoke-RawRead 15 131 1 $ab
+        [Fixture.RawPath]::AssertValue($false, 2, $ab)
+        Invoke-RawRead 16 259 1 $ab
+        [Fixture.RawPath]::AssertValue($false, 1, $le.GetBytes("A`0"))
+        Invoke-RawRead 17 515 1 $ab
+        [Fixture.RawPath]::AssertValue($false, 1, $le.GetBytes("ABC`0"))
+        Invoke-RawRead 18 1027 1 $ab
+        [Fixture.RawPath]::AssertValue($false, 0, $null)
+        [Fixture.RawPath]::AssertValue($true, 0, $null)
+        if ($parent.ValueCount -ne 0) { throw 'Unexpected read probe residue' }
+        foreach ($name in 'Environment', 'Machine') {
+            $key = $parent.OpenSubKey($name)
+            try {
+                if ($key.ValueCount -ne 0) { throw 'Unexpected simulated value' }
+            } finally { $key.Dispose() }
+        }
+    } finally {
+        try {
+            try { if ($userCreated) { Set-TestPath Environment $null } }
+            finally { if ($machineCreated) { Set-TestPath Machine $null } }
+        } finally { $parent.Dispose() }
+    }
+    $hive.DeleteSubKey("$testKey\Environment")
+    $hive.DeleteSubKey("$testKey\Machine")
+    $hive.DeleteSubKey($testKey)
 }
 
 function Test-PathDependencies {
@@ -2163,7 +2372,10 @@ $fixtureArchive = New-FixtureArchive 1
 $common = Get-FixtureDefines $Target
 $script:fixtureStage = 'compile'
 $offline = New-Fixture offline
+$edge = New-Fixture path-edges
 $script:fixtureStage = 'preflight'
+Initialize-RawPathNative
+Test-RawPathReads $edge
 Test-Preflight
 Test-PathDependencies
 $script:fixtureStage = 'git'
