@@ -2154,7 +2154,12 @@ mod tests {
     }
 
     fn swap_observed(target: &Path, replacement: &Path, expected_missing: bool) -> SwapEvidence {
-        let run = || -> anyhow::Result<SwapEvidence> {
+        swap_by(target, replacement, expected_missing, |src, dst| std::fs::rename(src, dst))
+    }
+
+    fn swap_by(target: &Path, replacement: &Path, expected_missing: bool,
+        mut rename: impl FnMut(&Path, &Path) -> std::io::Result<()>) -> SwapEvidence {
+        let mut run = || -> anyhow::Result<SwapEvidence> {
             let root = target.parent().context("target")?;
             let dir = slot(attachments::state_dir(root))?;
             let src = slot(attachments::state_dir(replacement.parent().context("source")?))?;
@@ -2165,7 +2170,7 @@ mod tests {
             ensure!(old.is_none() == expected_missing && object(&dir, "backup")?.is_none());
             if let Some(original) = &old {
                 ensure!(original.0 != copy.0 && target.metadata()?.permissions() == replacement.metadata()?.permissions());
-                if let Err(e) = std::fs::rename(target, root.join("backup")) {
+                if let Err(e) = rename(target, &root.join("backup")) {
                     #[cfg(windows)]
                     if matches!(e.raw_os_error(), Some(5 | 32)) && object(&dir, name)? == old
                         && object(&dir, "backup")?.is_none() && object(&src, leaf)? == Some(copy)
@@ -2176,12 +2181,154 @@ mod tests {
                 }
             }
             ensure!(object(&dir, name)?.is_none());
-            std::fs::rename(replacement, target)?;
+            rename(replacement, target)?;
             ensure!(object(&dir, "backup")? == old && object(&dir, name)? == Some(copy)
                 && object(&src, leaf)?.is_none());
             Ok(if expected_missing { SwapEvidence::Reappeared } else { SwapEvidence::Replaced })
         };
         run().unwrap_or(SwapEvidence::FixtureError)
+    }
+
+    #[test]
+    fn swap_requires_two_successful_moves() {
+        for fail_at in 1..=2 {
+            let dir = temp_dir("swap-control");
+            let target = resume_path(&dir);
+            let replacement = dir.join("copy");
+            write_resume(&dir, &pair(ref_proto::now_ms()).0).unwrap();
+            std::fs::copy(&target, &replacement).unwrap();
+            let mut moves = 0;
+            let evidence = swap_by(&target, &replacement, false, |src, dst| {
+                moves += 1;
+                if moves == fail_at {
+                    std::fs::rename(src, dir.join("absent").join("never"))
+                } else {
+                    std::fs::rename(src, dst)
+                }
+            });
+            assert_eq!(moves, fail_at);
+            assert_eq!(evidence, SwapEvidence::FixtureError);
+            assert!(replacement.exists() && target.exists() == (fail_at == 1));
+            assert_eq!(dir.join("backup").exists(), fail_at == 2);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+        // A different step is not evidence, even if the callback was armed.
+        let step = Breakpoint::default();
+        let (tx, rx) = std::sync::mpsc::channel();
+        step.arm(Step::Observed, move || { tx.send(()).unwrap(); Ok(()) });
+        step.hit(Step::BeforeRename).unwrap();
+        drop(step);
+        assert!(matches!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Disconnected)));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn portable_changed_queue_version_or_missing_report_cannot_win() {
+        for step in [Step::Observed, Step::BeforeRename, Step::Renamed, Step::BeforeFeedback] {
+            let renamed = matches!(step, Step::Renamed | Step::BeforeFeedback);
+            for change in ["queue", "version", "missing"] {
+                let dir = temp_dir("changed");
+                let hub = receiver(&dir);
+                let (mut a, r) = pair(ref_proto::now_ms());
+                write_resume(&dir, &a).unwrap();
+                write_result(&dir, &r).unwrap();
+                let parent = slot(attachments::state_dir(&dir)).unwrap();
+                let original = object(&parent, RESUME_FILE).unwrap();
+                let report = object(&parent, RESULT_FILE).unwrap();
+                let name = if renamed { CLAIMED_FILE } else { RESUME_FILE };
+                if change == "missing" {
+                    at_step(&hub, step, || {
+                        std::fs::rename(result_path(&dir), dir.join("backup")).unwrap();
+                        assert!(object(&parent, RESULT_FILE).unwrap().is_none());
+                    }).await;
+                    assert!(object(&parent, "backup").unwrap() == report);
+                    assert!(object(&parent, name).unwrap() == original);
+                } else {
+                    if change == "queue" {
+                        a.sessions.push(SuspendedSession {
+                            id: "ses_other".into(), kind: ResumeKind::None,
+                            queue: vec![user_message(MessageSource::Human, "different".into(), vec![])],
+                        });
+                    } else {
+                        a.updated_to = "other".into();
+                    }
+                    publish_raw(&dir, "copy", &serde_json::to_value(&a).unwrap());
+                    let copy = object(&parent, "copy").unwrap();
+                    let evidence = at_step(&hub, step, || {
+                        swap_observed(&dir.join(name), &dir.join("copy"), false)
+                    }).await;
+                    assert_eq!(evidence, SwapEvidence::Replaced);
+                    assert!(object(&parent, "backup").unwrap() == original);
+                    assert!(object(&parent, name).unwrap() == copy);
+                    assert!(object(&parent, RESULT_FILE).unwrap() == report);
+                }
+                let expected = if renamed { vec![SlotOp::Rename] } else { vec![] };
+                assert_eq!(calls(&hub, IoPoint::BeforeCall), expected);
+                assert_eq!(calls(&hub, IoPoint::ReturnedOk), expected);
+                assert_eq!(hub.update.quarantined.load(Ordering::Acquire), renamed);
+                assert!(hub.update.status_for(true).error.as_deref() == Some(SLOT_ERROR));
+                drop(parent);
+                hub.store.close().unwrap();
+                std::fs::remove_dir_all(dir).unwrap();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn portable_processes_have_one_winner() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::{TcpListener, TcpStream};
+        const PORT: &str = "REF_TEST_CLAIM_BARRIER_PORT";
+        let winner = |hub: &Hub| {
+            let status = hub.update.status_for(true);
+            assert!(status.error.is_none() && !hub.update.is_busy());
+            let won = status.just_updated_from.is_some();
+            let expected = if won { vec![SlotOp::Rename, SlotOp::Claimed] } else { vec![] };
+            assert_eq!(calls(hub, IoPoint::BeforeCall), expected);
+            assert_eq!(calls(hub, IoPoint::ReturnedOk), expected);
+            u8::from(won)
+        };
+        if let Ok(port) = std::env::var(PORT) {
+            let dir = std::env::current_dir().unwrap();
+            assert!(dir.parent().unwrap().canonicalize().unwrap() == std::env::temp_dir().canonicalize().unwrap());
+            assert!(dir.file_name().unwrap().to_string_lossy().starts_with("ref-update-resume-race-"));
+            let hub = receiver(&dir);
+            hub.store.flush().unwrap();
+            tokio::time::timeout(WAIT, async {
+                let mut socket = TcpStream::connect(("127.0.0.1", port.parse::<u16>().unwrap())).await.unwrap();
+                socket.write_u8(1).await.unwrap();
+                assert_eq!(socket.read_u8().await.unwrap(), 1);
+                restore_after_update(&hub).await;
+                socket.write_u8(winner(&hub)).await.unwrap();
+            }).await.unwrap();
+            hub.store.close().unwrap();
+            return;
+        }
+        let dir = temp_dir("race");
+        let hub = receiver(&dir);
+        hub.store.flush().unwrap();
+        write_resume(&dir, &pair(ref_proto::now_ms()).0).unwrap();
+        let barrier = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut child = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "update::resume::tests::portable_processes_have_one_winner"])
+            .env(PORT, barrier.local_addr().unwrap().port().to_string())
+            .current_dir(&dir).kill_on_drop(true).spawn().unwrap();
+        let other = tokio::time::timeout(WAIT, async {
+            let (mut socket, _) = barrier.accept().await.unwrap();
+            assert_eq!(socket.read_u8().await.unwrap(), 1);
+            socket.write_u8(1).await.unwrap();
+            let (_, result) = tokio::join!(restore_after_update(&hub), socket.read_u8());
+            assert!(child.wait().await.unwrap().success());
+            result.unwrap()
+        }).await.unwrap();
+        assert_eq!(winner(&hub) + other, 1);
+        hub.store.close().unwrap();
+        drop(hub);
+        let next = receiver(&dir);
+        restore_after_update(&next).await;
+        assert_eq!(winner(&next), 0);
+        next.store.close().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
@@ -2625,6 +2772,100 @@ mod tests {
         drop(settle.await);
         crate::ops::shutdown_all(&hub).await;
         hub.store.close().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn shutdown_is_not_an_issue_witness() {
+        for step in [Step::BeforeRename, Step::Renamed] {
+            let dir = temp_dir("shutdown-claim");
+            let hub = receiver(&dir);
+            write_resume(&dir, &pair(ref_proto::now_ms()).0).unwrap();
+            at_step(&hub, step, || hub.shutdown.cancel()).await;
+            let issued = step == Step::Renamed;
+            assert_eq!(hub.update.quarantined.load(Ordering::Acquire), issued);
+            assert_eq!(lock(&hub.update.recovery).is_some(), issued);
+            assert_eq!(dir.join(CLAIMED_FILE).exists(), issued);
+            assert_eq!(resume_path(&dir).exists(), !issued);
+            assert!(hub.shutdown.is_cancelled() && !hub.update.last_open_allowed());
+            assert!(matches!(RestoreOwner::begin(&hub), Admission::Blocked));
+            drop(tokio::time::timeout(WAIT, hub.update.settle_edits()).await.unwrap());
+            hub.store.close().unwrap();
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[cfg(panic = "unwind")]
+    #[tokio::test]
+    async fn lost_worker_before_issue_is_still_unknown() {
+        let dir = temp_dir("worker-lost");
+        let hub = receiver(&dir);
+        write_resume(&dir, &pair(ref_proto::now_ms()).0).unwrap();
+        hub.update.claim_step.arm(Step::BeforeRename, || panic!("injected worker loss"));
+        restore_after_update(&hub).await;
+        let recovery = lock(&hub.update.recovery).clone().unwrap();
+        assert!(lock(&recovery.incoming).is_some() && !recovery.issued.load(Ordering::Acquire));
+        assert!(hub.update.quarantined.load(Ordering::Acquire) && hub.update.session_edit().is_err());
+        restore_after_update(&hub).await;
+        assert!(resume_path(&dir).exists() && calls(&hub, IoPoint::BeforeCall).is_empty());
+        hub.store.close().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn lost_feedback_reply_is_not_replayed() {
+        let dir = temp_dir("lost-report");
+        let hub = receiver(&dir);
+        let mut report = pair(ref_proto::now_ms()).1;
+        report.error = "private failure\nsecond line".into();
+        let expected = serde_json::to_vec(&report).unwrap();
+        write_result(&dir, &report).unwrap();
+        drop(report);
+        let (reached, ready) = tokio::sync::oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        hub.update.claim_step.arm(Step::FeedbackRemoved, move || {
+            reached.send(()).unwrap();
+            wait.recv_timeout(WAIT)?;
+            Ok(())
+        });
+        let Admission::Owner(owner) = RestoreOwner::begin(&hub) else { panic!("not admitted") };
+        let task = tokio::spawn(restore_owned(owner));
+        tokio::time::timeout(WAIT, ready).await.unwrap().unwrap();
+        task.abort();
+        assert!(matches!(task.await, Err(e) if e.is_cancelled()));
+        assert!(hub.update.session_edit().is_err() && !result_path(&dir).exists());
+        release.send(()).unwrap();
+        drop(tokio::time::timeout(WAIT, hub.update.settle_edits()).await.unwrap());
+        let recovery = lock(&hub.update.recovery).clone().unwrap();
+        assert!(matches!(lock(&recovery.incoming).as_ref(),
+            Some(Incoming::Portable { resume: None, feedback: Some(r) })
+                if serde_json::to_vec(r.as_ref()).unwrap() == expected));
+        restore_after_update(&hub).await;
+        assert_eq!(calls(&hub, IoPoint::ReturnedOk), [SlotOp::Feedback]);
+        assert!(hub.update.status_for(true).error.as_deref() == Some(SLOT_ERROR));
+        assert!(!hub.update.last_open_allowed() && hub.update.session_edit().is_err());
+        hub.store.close().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn store_closed_before_retirement_cannot_complete_claim() {
+        let (dir, old, _, _) = queued_fixture();
+        suspend_for_apply(&old, &dir, "1", "2", None).unwrap().commit();
+        old.store.close().unwrap();
+        drop(old);
+        let hub = receiver(&dir);
+        let Admission::Owner(owner) = RestoreOwner::begin(&hub) else { panic!("not admitted") };
+        let mut slot = PortableSlot::open(&dir, false).unwrap().unwrap();
+        let claim = slot.claim(ref_proto::now_ms(), Some(&hub.store), &owner).unwrap().0.unwrap();
+        drop(slot);
+        hub.store.close().unwrap();
+        let result = retire_owned(&owner, claim).await;
+        owner.finish(result.is_ok());
+        drop(owner);
+        assert!(result.is_err() && hub.update.session_edit().is_err());
+        assert!(lock(&hub.update.recovery).is_some());
+        assert_eq!(dir.join("data/attachments/.handoff").read_dir().unwrap().count(), 1);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
