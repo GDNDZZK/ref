@@ -1796,13 +1796,31 @@ pub(crate) mod tests {
                 check(&state);
             }
         }
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+        let normal = |case: &str, state: &SetupState, shared: Option<bool>, expected: bool, released: bool| {
+            let attempts = state.attempts.load(SeqCst);
+            let cleaned = state.result.get() == Some(&Ok(()));
+            let created = state.created.get();
+            let gone = created.is_some_and(|path| absent(path));
+            assert!(shared == Some(expected) && released && attempts == 1 && cleaned && gone,
+                "{case}: shared={shared:?} released={released} attempts={attempts} cleaned={cleaned} created={} gone={gone}",
+                created.is_some());
+        };
         for mode in [false, true] {
             let ops = Arc::new(SetupState::default());
-            drop(fixture_at(mode, &SetupCut { state: Some(ops.clone()), ..Default::default() }).await);
-            check(&ops);
+            let cut = SetupCut { state: Some(ops.clone()), ..Default::default() };
+            let (hub, s) = fixture_at(mode, &cut).await;
+            let shared = hub.store.reference_lease().ok();
+            let released = catch_unwind(AssertUnwindSafe(move || { drop(s); drop(hub); })).is_ok();
+            normal(if mode { "Ops TextOnly" } else { "Ops Shared" }, &ops, shared, !mode, released);
+
+            // Reload's batch flag changes the seed, not the lease.
             let reload = Arc::new(SetupState::default());
-            drop(reload_at(mode, &SetupCut { state: Some(reload.clone()), ..Default::default() }).await);
-            check(&reload);
+            let cut = SetupCut { state: Some(reload.clone()), ..Default::default() };
+            let f = reload_at(mode, &cut).await;
+            let shared = f.hub.store.reference_lease().ok();
+            let released = catch_unwind(AssertUnwindSafe(move || drop(f))).is_ok();
+            normal(if mode { "Reload batch" } else { "Reload nonbatch" }, &reload, shared, true, released);
         }
     }
 
