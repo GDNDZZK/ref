@@ -22,7 +22,7 @@ import {
   draftChanges,
   equivalentDraft,
   itemsTarget,
-  matchesKnownPaths,
+  matchesSavedScope,
   nextKnownPaths,
   provideEditHost,
   resetTarget,
@@ -1440,7 +1440,10 @@ function checkSave(info: ConfigFilesInfo, sent: SaveSnapshot): 'saved' | 'struct
   if (!next || !equivalentDraft(sent.draft, info.raw_text)) throw stale()
   const byId = new Map(next.changes.map((item) => [item.id, item]))
   if (sent.ids.some((id) => byId.has(id))) throw stale()
-  if (!sent.prior || !matchesKnownPaths(sent.prior, sent.known, next.changes)) throw stale()
+  if (!sent.prior) throw stale()
+  if (!matchesSavedScope(sent.prior, sent.known, next.changes, sent.base, info.raw_text, sent.ids)) {
+    throw stale()
+  }
   if (next.revision !== sent.revision) return 'saved'
   if (sent.ids.length || sent.prior.status !== 'ready' || info.raw_text !== sent.base) throw stale()
   const prior = sent.prior.changes

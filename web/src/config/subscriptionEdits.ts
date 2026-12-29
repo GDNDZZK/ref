@@ -408,6 +408,51 @@ export function matchesKnownPaths(
   })
 }
 
+// Mirror subscription_patch::public_removal, not the UI label allowlist.
+// A saved removal at one of these exact paths would never have been hidden.
+const PUBLIC_ROOTS = new Set([
+  '$name',
+  '$schema',
+  'model',
+  'small_model',
+  'default_agent',
+  'permission',
+  'delay',
+  'tools',
+  'provider',
+  'enabled_providers',
+  'disabled_providers',
+  'agent',
+  'mode',
+  'mcp',
+  'command',
+  'proxy',
+  'update',
+  'retry',
+  'instructions',
+  'images',
+  'compaction',
+  'skills',
+  'tui',
+])
+const PUBLIC_FIELDS = new Map([
+  ['retry', ['max_delay', 'respect_headers', 'respect_body_fields', 'parse_error_text']],
+  ['images', ['auto_resize']],
+  ['update', ['check', 'prerelease', 'auto_download']],
+  ['compaction', ['auto', 'recommend', 'threshold']],
+])
+
+function publicRemoval(path: readonly string[]): boolean {
+  if (path.length === 1) return PUBLIC_ROOTS.has(path[0]!)
+  return path.length === 2 && !!PUBLIC_FIELDS.get(path[0]!)?.includes(path[1]!)
+}
+
+function literalPresent(result: ConfigDocument, path: readonly string[]): boolean {
+  let node: ConfigNode | undefined = result.root
+  for (const segment of path) node = node?.fields?.get(segment)
+  return node !== undefined
+}
+
 // Only accepted preview rows can refine a redacted ID. This is a tentative
 // union, not an edit to the old evidence or a source of new reset authority.
 function collectPaths(
@@ -423,12 +468,15 @@ function collectPaths(
     result.set(id, [...path])
   }
   const seen = new Set<string>()
-  for (const { id, path } of changes) {
+  for (const { id, path, kind } of changes) {
     if (!id) continue
     const original = saved.get(id)
     if (!original || seen.has(id)) return
     seen.add(id)
-    if (!original.length && path.length) result.set(id, [...path])
+    if (!original.length && path.length) {
+      if ((kind !== 'set' && kind !== 'added') || publicRemoval(path)) return
+      result.set(id, [...path])
+    }
   }
   const paths = new Map<string, string[]>()
   const literal = new Set<string>()
@@ -512,6 +560,35 @@ function indexScope(saved: ConfigDocument, ledger: Map<string, ConfigChange>, in
   return true
 }
 
+// Shape and identity were checked by the caller. A receipt can allocate new
+// IDs; they neither teach us old paths nor compete for slots in the old patch.
+function checkedScope(
+  prior: SubscriptionEdits,
+  known: KnownPaths,
+  changes: readonly ConfigChange[],
+  saved: ConfigDocument,
+  result: ConfigDocument,
+  receipt: boolean,
+): ScopeIndex | undefined {
+  if (saved.duplicate || result.duplicate) return
+  const ledger = new Map(prior.changes.map((item) => [item.id!, item]))
+  const rows = receipt ? changes.filter(({ id }) => id && ledger.has(id)) : changes
+  const index = collectPaths(prior, known, rows)
+  if (!index) return
+  for (const { id, path } of rows) {
+    if (!id) continue
+    if (path.length) {
+      if (!ledger.get(id)!.path.length && !literalPresent(result, path)) return
+    } else {
+      const old = index.paths.get(id)
+      if (old && literalPresent(result, old)) return
+    }
+  }
+  // Check even omitted and released operations against E, using their saved
+  // actions. In particular a newly visible Put was a removal, not a writer.
+  return indexScope(saved, ledger, index) ? index : undefined
+}
+
 // A missing ancestor is possible: deleting a child need not insert it in E.
 // Check literal prefixes, not sibling branches of a deep Put.
 function openBranch(saved: ConfigDocument, path: string[], index: ScopeIndex): boolean {
@@ -564,6 +641,21 @@ function releasedGroups(index: ScopeIndex, released: Set<string>): Set<string> |
   for (const [id, path] of index.paths) if (released.has(id)) groups.add(groupKey(path))
   for (const [id, path] of index.paths) if (!released.has(id) && hits(groups, path)) return
   return groups
+}
+
+export function matchesSavedScope(
+  prior: SubscriptionEdits,
+  known: KnownPaths,
+  changes: readonly ConfigChange[],
+  base: string,
+  raw: string,
+  released: readonly string[],
+): boolean {
+  const saved = readConfig(base)
+  const result = readConfig(raw)
+  if (!saved || !result) return false
+  const index = checkedScope(prior, known, changes, saved, result, true)
+  return !!index && !!releasedGroups(index, new Set(released))
 }
 
 function reviewItems(
@@ -722,8 +814,8 @@ export function reviewPreview(
   if (edits.status === 'conflict' && !next.size) return reject
   if (edits.changes.some((item) => item.blocked && !next.has(item.id!))) return reject
   if (!saved || saved.duplicate || preview.changes.some((item) => item.id && next.has(item.id))) return reject
-  const index = collectPaths(edits, evidence.known, preview.changes)
-  if (!index || !indexScope(saved, ledger, index)) return reject
+  const index = checkedScope(edits, evidence.known, preview.changes, saved, parsed, false)
+  if (!index) return reject
   const priorGroups = releasedGroups(index, previous)
   if (!priorGroups || !releasedGroups(index, next)) return reject
   if (target.kind === 'all') return next.size === ledger.size && !preview.changes.length ? apply : reject
