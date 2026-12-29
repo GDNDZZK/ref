@@ -7,6 +7,7 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QMap>
 #include <QPointer>
 #include <QScopeGuard>
 #include <QSignalSpy>
@@ -759,24 +760,33 @@ struct EvidenceFixture : ResetFixture
 		const bool undo = editor.canUndoReset(), redo = editor.canRedoReset();
 		const auto raw = stub.m_activeRaw;
 		const auto savedMarks = script.changes;
+		const auto status = script.status;
+		const int generation = script.generation;
 		if(!same)
 		{
 			stub.m_activeRaw = draft;
 			++script.generation;
 		}
 		script.changes = changes;
+		script.status = u"ready"_s;
 		script.saveReply = stub.snapshot(file);
 		script.changes = savedMarks;
-		script.generation = 1;
+		script.status = status;
+		script.generation = generation;
 		stub.m_activeRaw = raw;
 		QSignalSpy saved(&editor, &Editor::saved);
 		QSignalSpy failed(&editor, &Editor::saveFailed);
 		QSignalSpy toast(&editor, &Editor::toastRequested);
 		QSignalSpy replaced(&editor, &Editor::draftReplaced);
+		const auto count = fake.requests().size();
 		editor.save();
+		QTRY_COMPARE(fake.requests().size(), count + 1);
+		QTRY_VERIFY(!editor.isLoading());
 		QTRY_COMPARE(saved.size() + failed.size(), 1);
 		QCOMPARE(calls(u"save_config_file"_s), 1);
 		const auto request = fake.requests().last();
+		QCOMPARE(request.value(u"op"_s).toString(), u"save_config_file"_s);
+		QCOMPARE(request.value(u"file"_s).toString(), file);
 		QCOMPARE(request.value(u"content"_s).toString(), draft);
 		QCOMPARE(request.value(u"expected_revision"_s).toString(), stub.revision(file));
 		QCOMPARE(request.contains(u"release_ids"_s), !prior.isEmpty());
@@ -795,12 +805,89 @@ struct EvidenceFixture : ResetFixture
 		QCOMPARE(editor.subscriptionChanges(), marks);
 		QCOMPARE(editor.canUndoReset(), undo);
 		QCOMPARE(editor.canRedoReset(), redo);
+		QCOMPARE(failed.size(), 1);
+		QVERIFY(editor.resetReview().isEmpty());
+		barrier();
+		QCOMPARE(fake.requests().size(), count + 2);
+		QVERIFY(saved.isEmpty() && toast.isEmpty() && replaced.isEmpty());
 		editor.discard();
 		QVERIFY(!editor.canEdit());
 		editor.open();
 		QTRY_VERIFY(editor.canEdit() && !editor.isBusy());
+		QCOMPARE(fake.requests().size(), count + 3);
+		QCOMPARE(fake.requests().last().value(u"op"_s).toString(), u"get_config_files"_s);
 		QCOMPARE(calls(u"save_config_file"_s), 1);
 		QCOMPARE(failed.size(), 1);
+	}
+};
+
+// Body scenarios: new = accepted by the previous gate, old = already refused,
+// ok = adoption/control. The IDs and cumulative release order are test inputs.
+struct BodyFixture : EvidenceFixture
+{
+	const QString previewOp = u"preview_config_reset"_s;
+	const QString saveOp = u"save_config_file"_s;
+	const QJsonObject spawn = withKind(pinAt({u"agent"_s, u"a"_s, u"can_spawn"_s}, u"A"_s), u"added"_s);
+
+	void review(const QVariantMap& target, const QJsonArray& ids, bool accept, int extras = 0, int hidden = 0)
+	{
+		const auto count = fake.requests().size();
+		const auto previews = calls(previewOp);
+		if(accept)
+			adopt(target, ids, extras, hidden);
+		else
+			reject(target, ids, false, false);
+		QCOMPARE(calls(previewOp), previews + (extras ? 2 : 1));
+		QCOMPARE(fake.requests().size(), count + (extras ? 2 : 1));
+		QCOMPARE(calls(saveOp), 0);
+	}
+
+	void selectId(const QString& id, const QJsonArray& ids, bool accept = true, int extras = 0, int hidden = 0)
+	{
+		const auto target = pick(id);
+		checkTarget(target, {id});
+		review(target, ids, accept, extras, hidden);
+	}
+
+	void selectDraft(const QStringList& path, const QJsonArray& ids, bool accept)
+	{
+		const auto target = exact(path);
+		checkTarget(target, {}, {QVariant(path)});
+		review(target, ids, accept);
+	}
+
+	void question(const QJsonArray& ids, bool accept)
+	{
+		const auto target = pick(u"A"_s);
+		checkTarget(target, {u"A"_s});
+		const auto count = fake.requests().size();
+		const auto text = editor.rawText();
+		const auto marks = editor.subscriptionChanges();
+		QSignalSpy replaced(&editor, &Editor::draftReplaced);
+		send(target, ids);
+		const auto prompt = editor.resetReview();
+		QCOMPARE(prompt.size(), 3);
+		QCOMPARE(prompt.value(u"count"_s).toInt(), 1);
+		QCOMPARE(prompt.value(u"hiddenCount"_s).toInt(), 1);
+		const auto ticket = prompt.value(u"ticket"_s).toString();
+		QVERIFY(!ticket.isEmpty() && editor.isBusy() && replaced.isEmpty());
+		QCOMPARE(editor.rawText(), text);
+		QCOMPARE(editor.subscriptionChanges(), marks);
+		editor.resolveResetReview(ticket, accept);
+		editor.resolveResetReview(ticket, true);
+		QCOMPARE(replaced.size(), int(accept));
+		QVERIFY(!editor.isBusy() && editor.resetReview().isEmpty());
+		QCOMPARE(fake.requests().size(), count + 1);
+		if(accept)
+		{
+			QCOMPARE(editor.rawText(), script.preview);
+			prior = ids;
+		}
+		else
+		{
+			QCOMPARE(editor.rawText(), text);
+			QCOMPARE(editor.subscriptionChanges(), marks);
+		}
 	}
 };
 
@@ -2400,6 +2487,846 @@ private slots:
 		f.saveDraft();
 		QCOMPARE(f.failed.size(), 1);
 		QCOMPARE(f.calls(f.write), int(sent) + 1);
+	}
+
+	void previewBodyUsesSentDraft_data()
+	{
+		scenarios({"new-missing", "new-value", "new-visible", "new-anonymous", "new-remove", "new-again",
+		           "new-conflict", "new-unknown", "old-outside", "ok-retained", "ok-reveal", "ok-conflict",
+		           "ok-conflict-hidden", "ok-unknown", "ok-null", "ok-false", "ok-zero", "ok-string", "ok-object",
+		           "ok-array", "ok-segments", "new-segments", "new-array-index", "new-array-order", "ok-semantic",
+		           "new-decimal", "new-rules", "ok-rules", "new-integer", "ok-integer", "new-payload", "ok-payload"});
+	}
+
+	void previewBodyUsesSentDraft()
+	{
+		QFETCH(QString, scenario);
+		BodyFixture f;
+		auto& s = f.script;
+		const bool ok = scenario.startsWith(u"ok-"_s);
+		const auto name = scenario.section(u'-', 1);
+		if(name.startsWith(u"conflict"_s))
+		{
+			s.status = u"conflict"_s;
+			auto blocker = withKind(pinAt({u"a"_s, u"n"_s}, u"A"_s), u"added"_s);
+			blocker.insert(u"blocked"_s, true);
+			f.load(uR"({"a":{"n":2},"old":1})"_s, {blocker, f.h});
+			if(scenario == "ok-conflict"_L1)
+				f.editor.setRawText(uR"({"a":{"n":2},"old":1,"x":3})"_s);
+			const bool hidden = name == "conflict-hidden"_L1;
+			s.preview = hidden ? uR"({"a":null,"new":1})"_s : uR"({"a":null,"new":1,"x":3})"_s;
+			s.previewChanges = {hidden ? f.h : f.x};
+			f.selectId(u"A"_s, {u"A"_s}, ok);
+			return;
+		}
+		if(name == "unknown"_L1 || name == "again"_L1 || name == "outside"_L1)
+		{
+			if(name == "again"_L1)
+			{
+				f.reveal(u"3"_s);
+				f.editor.setRawText(uR"({"x":4,"y":1})"_s);
+				s.preview = uR"({"x":3,"y":1,"z":1})"_s;
+				s.previewChanges = {f.x};
+				f.selectId(u"K"_s, {u"Y"_s, u"K"_s}, false);
+				return;
+			}
+			const bool outside = name == "outside"_L1;
+			f.load(uR"({"y":2})"_s, {f.h, outside ? f.y : f.k});
+			if(ok)
+				f.editor.setRawText(uR"({"y":2,"x":3})"_s);
+			s.preview = outside ? uR"({"y":1,"x":3})"_s : uR"({"y":2,"x":3,"z":1})"_s;
+			s.previewChanges = {f.x};
+			const auto id = outside ? u"Y"_s : u"K"_s;
+			f.selectId(id, {id}, ok);
+			return;
+		}
+
+		// Both positions under the picked root: sameOutside cannot decide these.
+		const bool agent = name == "rules"_L1 || name == "payload"_L1;
+		const bool integer = name == "integer"_L1;
+		const bool visible = name == "visible"_L1 || name == "remove"_L1;
+		const bool anonymous = name == "anonymous"_L1 || name == "array-index"_L1 || agent || integer;
+		const auto root = agent ? u"agent"_s : integer ? u"mcp"_s : u"obj"_s;
+		const auto key = integer ? u"timeout"_s : name == "rules"_L1 ? u"permission"_s : u"x"_s;
+		const QStringList parent = agent || integer ? QStringList{root, u"a"_s} : QStringList{root};
+		const auto y = pinAt(parent + QStringList{u"y"_s}, u"Y"_s);
+		auto path = parent + QStringList{key};
+		const bool segments = name == "segments"_L1;
+		if(segments)
+			path += QStringList{u"a.b"_s, u"/"_s, u""_s, u"0"_s};
+		if(name == "array-index"_L1)
+			path.append(u"0"_s);
+		const auto text = [&](int n, const QString& value) {
+			auto body = uR"({"y":%1)"_s.arg(n);
+			if(!value.isEmpty())
+				body += uR"(,"%1":%2)"_s.arg(key, value);
+			body += u'}';
+			if(parent.size() == 2)
+				body = uR"({"a":%1})"_s.arg(body);
+			return uR"({"%1":%2})"_s.arg(root, body);
+		};
+		const auto pin = pinAt(path, u"H"_s);
+		const auto base = text(2, visible ? u"2"_s : QString());
+		f.load(base, anonymous ? QJsonArray{y} : QJsonArray{visible ? pin : f.h, y});
+		const QMap<QString, QString> values{{u"null"_s, u"null"_s}, {u"false"_s, u"false"_s}, {u"zero"_s, u"0"_s},
+		                                   {u"string"_s, uR"("")"_s}, {u"object"_s, u"{}"_s}, {u"array"_s, u"[]"_s}};
+		auto sent = values.value(name, u"3"_s);
+		auto returned = sent;
+		if(name == "missing"_L1 || name == "anonymous"_L1 || name == "visible"_L1)
+			sent.clear();
+		else if(name == "value"_L1)
+			sent = u"4"_s;
+		else if(name == "remove"_L1)
+			returned.clear();
+		else if(name == "retained"_L1)
+			sent = returned = QString();
+		else if(segments)
+		{
+			returned = uR"({"a.b":{"/":{"":{"0":false}}}})"_s;
+			sent = ok ? returned : uR"({"a":{"b":{"/":{"":{"0":false}}}}})"_s;
+		}
+		else if(name == "array-index"_L1)
+		{
+			sent = u"[1]"_s;
+			returned = uR"({"0":1})"_s;
+		}
+		else if(name == "array-order"_L1)
+		{
+			sent = u"[1,2]"_s;
+			returned = u"[2,1]"_s;
+		}
+		else if(name == "semantic"_L1 || name == "rules"_L1)
+		{
+			sent = uR"({"a":1e1,"b":2})"_s;
+			returned = scenario == "ok-rules"_L1 ? uR"({"a":10,"b":2})"_s : uR"({"b":2,"a":10})"_s;
+		}
+		else if(name == "decimal"_L1)
+		{
+			sent = u"0.10000000000000001"_s;
+			returned = u"0.1"_s;
+		}
+		else if(integer || name == "payload"_L1)
+		{
+			sent = ok ? u"1.0"_s : u"1"_s;
+			returned = integer && ok ? u"1e0"_s : u"1.0"_s;
+		}
+		f.editor.setRawText(text(2, sent));
+		s.preview = text(1, returned);
+		s.previewChanges = {anonymous ? pinAt(path, {}) : returned.isEmpty() ? f.h : pin};
+		f.selectId(u"Y"_s, {u"Y"_s}, ok);
+	}
+
+	void resetPutKindEvidence_data()
+	{
+		scenarios({"new-pin-set", "new-pin-added", "new-pin-set-save", "new-pin-added-save", "ok-pin-set-null",
+		           "ok-pin-added-save", "ok-pin-set-delete", "new-pin-added-delete", "new-pin-added-delete-save",
+		           "ok-pin-added-omit", "ok-pin-added-omit-save", "old-pin-set-same", "new-set", "new-added",
+		           "new-set-save", "new-added-save", "new-public", "new-public-save", "ok-added-rehide",
+		           "ok-added-edit", "ok-set-edit-save", "new-hide", "new-omit", "new-undo", "new-redo", "new-fork",
+		           "new-trim", "new-discard", "ok-read", "ok-cancel", "ok-late", "new-confirm", "ok-confirm", "ok-fresh-id"});
+	}
+
+	void resetPutKindEvidence()
+	{
+		QFETCH(QString, scenario);
+		BodyFixture f;
+		auto& e = f.editor;
+		auto& s = f.script;
+		const bool ok = scenario.startsWith(u"ok-"_s);
+		const bool added = scenario.contains(u"-added"_s);
+		const bool save = scenario.endsWith(u"-save"_s);
+		const auto kind = added ? u"added"_s : u"set"_s;
+		const auto flip = added ? u"set"_s : u"added"_s;
+		if(scenario.contains(u"-pin-"_s))
+		{
+			const auto n = change(u"n"_s, u"X"_s);
+			f.load(uR"({"n":2,"y":2})"_s, {withKind(n, kind), f.y});
+			if(scenario == "old-pin-set-same"_L1)
+			{
+				f.receipt({withKind(n, flip), f.y}, false, true);
+				return;
+			}
+			const bool omit = scenario.contains(u"-omit"_s);
+			const bool remove = scenario.contains(u"-delete"_s);
+			const auto value = scenario.endsWith(u"-null"_s) ? u"null"_s : u"3"_s;
+			const auto prefix = omit || remove ? u"{"_s : uR"({"n":%1,)"_s.arg(value);
+			e.setRawText(prefix + uR"("y":2})"_s);
+			QJsonArray rows;
+			if(!omit)
+				rows.append(remove ? hiddenChange(u"X"_s) : withKind(n, ok ? kind : flip));
+			if(save)
+			{
+				rows.append(f.y);
+				f.receipt(rows, ok);
+				return;
+			}
+			s.preview = prefix + uR"("y":1})"_s;
+			s.previewChanges = rows;
+			f.selectId(u"Y"_s, {u"Y"_s}, ok);
+			return;
+		}
+		if(scenario.endsWith(u"confirm"_s) || scenario == "ok-cancel"_L1 || scenario == "ok-late"_L1)
+		{
+			const auto draft = uR"({"agent":{"a":{"can_spawn":false}},"x":3,"y":2})"_s;
+			f.load(uR"({"agent":{"a":{"can_spawn":false}},"y":2})"_s, {f.spawn, f.k, f.h, f.y});
+			e.setRawText(draft);
+			s.preview = uR"({"agent":{"a":{"spawn":true}},"x":3,"y":2})"_s;
+			s.previewChanges = {f.x, f.y};
+			const QJsonArray pair{u"A"_s, u"K"_s};
+			const bool confirmed = scenario.endsWith(u"confirm"_s);
+			if(scenario == "ok-late"_L1)
+			{
+				const auto target = f.pick(u"A"_s);
+				f.checkTarget(target, {u"A"_s});
+				f.stub.m_holdPreview = true;
+				s.previewRelease = pair;
+				e.resetOverrides(target, false);
+				QTRY_VERIFY(f.stub.m_heldPreview);
+				const auto held = *f.stub.m_heldPreview;
+				QCOMPARE(f.calls(f.previewOp), 1);
+				QCOMPARE(held.value(u"expected_revision"_s).toString(), f.stub.revision(f.file));
+				QCOMPARE(held.value(u"target"_s).toObject().value(u"draft_paths"_s), QJsonValue(QJsonArray{}));
+				QCOMPARE(held.value(u"content"_s).toString(), draft);
+				QCOMPARE(held.value(u"release_ids"_s), QJsonValue(QJsonArray{}));
+				QCOMPARE(held.value(u"target"_s).toObject().value(u"ids"_s).toArray(), QJsonArray{u"A"_s});
+				e.discard();
+				f.stub.releasePreview();
+				QTRY_VERIFY(!e.isLoading());
+				QVERIFY(!e.canUndoReset() && e.resetReview().isEmpty() && !e.isDirty());
+				e.setRawText(draft);
+			}
+			else
+				f.question(pair, confirmed);
+			s.preview = confirmed ? uR"({"agent":{"a":{"spawn":true}},"x":3,"y":1})"_s
+			                      : uR"({"agent":{"a":{"can_spawn":false}},"x":3,"y":1})"_s;
+			const auto row = scenario == "ok-confirm"_L1 ? f.x : withKind(f.x, u"added"_s);
+			s.previewChanges = confirmed ? QJsonArray{row} : QJsonArray{f.spawn, f.k, row};
+			f.selectId(u"Y"_s, confirmed ? QJsonArray{u"A"_s, u"K"_s, u"Y"_s} : QJsonArray{u"Y"_s}, ok);
+			return;
+		}
+
+		const bool disclosed = scenario.contains(u"-public"_s);
+		const auto key = disclosed ? u"model"_s : u"x"_s;
+		const auto put = change(key, u"H"_s);
+		const auto text = [&](int x, int y) { return uR"({"%1":%2,"y":%3})"_s.arg(key).arg(x).arg(y); };
+		f.load(uR"({"y":2})"_s, {disclosed ? withKind(put, u"removed"_s) : f.h, f.k, f.y});
+		e.setRawText(text(3, 2));
+		s.preview = text(3, 1);
+		s.previewChanges = {withKind(put, kind), f.k};
+		f.selectId(u"Y"_s, {u"Y"_s});
+		if(scenario == "ok-fresh-id"_L1)
+		{
+			e.setRawText(text(3, 7));
+			f.receipt({put, f.k, change(u"y"_s, u"F"_s)}, true);
+			f.checkTarget(f.pick(u"F"_s), {u"F"_s});
+			QVERIFY(f.pick(u"Y"_s).isEmpty());
+			return;
+		}
+		const bool edit = scenario.contains(u"-edit"_s);
+		if(edit)
+			e.setRawText(text(4, 1));
+		const auto row = withKind(put, edit ? kind : flip);
+		if(save)
+		{
+			f.receipt({row, f.k}, ok);
+			return;
+		}
+		if(scenario == "ok-added-rehide"_L1)
+		{
+			e.setRawText(uR"({"y":1})"_s);
+			s.preview = uR"({"y":1,"z":1})"_s;
+			s.previewChanges = {f.h};
+			f.selectId(u"K"_s, {u"Y"_s, u"K"_s});
+			return;
+		}
+		if(scenario == "new-hide"_L1 || scenario == "new-omit"_L1 || scenario == "new-trim"_L1)
+		{
+			const bool omit = scenario == "new-omit"_L1;
+			for(int i = 0; i < (scenario == "new-trim"_L1 ? 13 : 1); ++i)
+			{
+				e.setRawText(omit ? text(1, 3) : uR"({"y":3})"_s);
+				s.preview = omit ? text(1, 1) : uR"({"y":1})"_s;
+				s.previewChanges = omit ? QJsonArray{f.k} : QJsonArray{f.h, f.k};
+				f.selectDraft({u"y"_s}, {u"Y"_s}, true);
+			}
+			e.setRawText(text(4, 1));
+		}
+		const bool rewind = scenario == "new-undo"_L1 || scenario == "new-fork"_L1;
+		const bool discard = scenario == "new-discard"_L1 || scenario == "ok-read"_L1;
+		if(rewind || scenario == "new-redo"_L1)
+		{
+			e.undoReset(false);
+			QCOMPARE(e.rawText(), text(3, 2));
+			if(!rewind)
+				e.undoReset(true);
+			else if(scenario == "new-fork"_L1)
+				e.setRawText(text(4, 2));
+		}
+		if(discard)
+		{
+			e.discard();
+			if(scenario == "ok-read"_L1)
+			{
+				++s.generation;
+				e.open();
+				QTRY_VERIFY(e.canEdit() && !e.isBusy());
+				QVERIFY(e.setMode(u"json"_s));
+			}
+			e.setRawText(text(4, 2));
+		}
+		const bool first = rewind || discard;
+		if(first)
+			f.prior = {};
+		s.preview = e.rawText();
+		s.preview.insert(1, uR"("z":1,)"_s);
+		s.previewChanges = first ? QJsonArray{row, f.y} : QJsonArray{row};
+		f.selectId(u"K"_s, first ? QJsonArray{u"K"_s} : QJsonArray{u"Y"_s, u"K"_s}, ok);
+	}
+
+	void resetResultPatchIsIndependent_data()
+	{
+		scenarios({"new-scalar", "new-scalar-save", "ok-parent", "ok-parent-save", "new-alone", "new-alone-save",
+		           "new-array", "new-empty", "new-empty-reverse", "new-empty-save", "new-empty-reverse-save",
+		           "ok-empty-only", "ok-missing", "new-two", "new-two-reverse", "new-two-save", "new-two-reverse-save",
+		           "new-equal", "old-duplicate", "new-duplicate-save", "new-known-save", "ok-unknown-save", "ok-releaf-save",
+		           "ok-atomic-save", "ok-alias-save", "new-rule", "new-rule-save", "new-model", "new-model-save",
+		           "ok-model-clear", "ok-model-clear-save", "new-retry", "new-retry-save", "ok-retry-clear", "ok-retry-clear-save",
+		           "ok-case", "new-case-clear", "ok-dot-save", "new-dot-clear-save", "new-fresh-clear-save", "ok-fresh-save",
+		           "ok-dynamic", "new-invisible", "ok-unreported", "ok-prior-4096", "new-prior-4097", "ok-rows-4096",
+		           "new-rows-4097", "ok-depth-64", "new-depth-65", "ok-depth-64-save", "new-depth-65-save"});
+	}
+
+	void resetResultPatchIsIndependent()
+	{
+		QFETCH(QString, scenario);
+		BodyFixture f;
+		const bool ok = scenario.startsWith(u"ok-"_s);
+		const bool save = scenario.endsWith(u"-save"_s);
+		const auto name = scenario.section(u'-', 1, 1);
+		const auto x = pinAt({u"obj"_s, u"n"_s}, u"X"_s);
+		const auto removed = hiddenChange(u"X"_s);
+		const auto parent = change(u"obj"_s, save ? u"F"_s : QString());
+		if(name == "prior"_L1 || name == "rows"_L1)
+		{
+			// Isolate the two budgets: many saved IDs vs many *fresh* receipt IDs.
+			const bool prior = name == "prior"_L1;
+			QJsonArray many;
+			QJsonObject flat;
+			for(int i = 0; i < (ok ? 4096 : 4097); ++i)
+			{
+				const auto key = QString::number(i);
+				many.append(withKind(change(key, key), u"added"_s));
+				flat.insert(key, 2);
+			}
+			const auto raw = QString::fromUtf8(QJsonDocument(flat).toJson(QJsonDocument::Compact));
+			f.load(prior ? raw : u"{}"_s, prior ? many : QJsonArray{});
+			f.editor.setRawText(prior ? u"{}"_s : raw);
+			f.receipt(prior ? QJsonArray{} : many, ok);
+			return;
+		}
+		if(name == "known"_L1)
+		{
+			f.load(uR"({"obj":{},"y":2})"_s, {f.h, f.y});
+			f.editor.setRawText(uR"({"obj":{"n":3},"y":2})"_s);
+			f.script.preview = uR"({"obj":{"n":3},"y":1})"_s;
+			f.script.previewChanges = {pinAt({u"obj"_s, u"n"_s}, u"H"_s)};
+			f.selectId(u"Y"_s, {u"Y"_s});
+			f.editor.setRawText(uR"({"obj":{},"y":1})"_s);
+			f.receipt({f.h, parent}, false);
+			return;
+		}
+		// Fragments include the comma before y. Save keeps y; Preview selects only Y.
+		auto base = uR"("obj":{"n":2},)"_s;
+		auto body = uR"("obj":3,)"_s;
+		QJsonArray old{x}, rows{removed, parent};
+		if(name == "depth"_L1)
+		{
+			old = {};
+			base.clear();
+			QStringList path;
+			QString node = u"1"_s;
+			for(int i = 0; i < (ok ? 64 : 65); ++i)
+			{
+				path.append(u"k"_s);
+				node = uR"({"k":%1})"_s.arg(node);
+			}
+			body = node.mid(1, node.size() - 2) + u',';
+			rows = {withKind(pinAt(path, save ? u"F"_s : QString()), u"added"_s)};
+		}
+		else if(name == "parent"_L1 || name == "unknown"_L1)
+		{
+			rows = {parent};
+			if(name == "unknown"_L1)
+			{
+				old = {f.h};
+				rows.append(f.h);
+			}
+		}
+		else if(name == "alone"_L1 || name == "array"_L1 || name == "missing"_L1)
+		{
+			rows = {removed};
+			if(name == "missing"_L1)
+				body.clear();
+			if(name == "array"_L1)
+				body = uR"("obj":[],)"_s;
+		}
+		else if(name == "empty"_L1 || name == "equal"_L1)
+		{
+			body = uR"("obj":{},)"_s;
+			if(scenario == "ok-empty-only"_L1)
+				rows = {removed};
+			if(name == "equal"_L1)
+				rows = {removed, withKind(pinAt({u"obj"_s, u"n"_s}, {}), u"removed"_s)};
+		}
+		else if(name == "two"_L1 || name == "duplicate"_L1)
+		{
+			body = uR"("obj":{"n":3},)"_s;
+			rows = {x, name == "two"_L1 ? parent : pinAt({u"obj"_s, u"n"_s}, save ? u"F"_s : QString())};
+		}
+		else if(name == "rule"_L1 || name == "releaf"_L1)
+		{
+			const bool rule = name == "rule"_L1;
+			const auto key = rule ? u"permission"_s : u"retry"_s;
+			base.clear();
+			old = {withKind(change(key, u"U"_s), u"removed"_s)};
+			body = uR"("%1":{"max_delay":2},)"_s.arg(key);
+			rows = {pinAt({key, u"max_delay"_s}, save ? u"F"_s : QString())};
+		}
+		else if(name == "atomic"_L1)
+		{
+			old = {parent};
+			body = uR"("obj":{"n":3},)"_s;
+			rows = {parent};
+		}
+		else if(name == "alias"_L1)
+		{
+			base = uR"("agent":{"a":{"spawn":true}},)"_s;
+			body = uR"("agent":{"a":{"can_spawn":false}},)"_s;
+			old = {pinAt({u"agent"_s, u"a"_s, u"spawn"_s}, u"X"_s)};
+			rows = {removed, f.spawn};
+		}
+		else if(name == "dynamic"_L1 || name == "invisible"_L1 || name == "unreported"_L1 || name == "fresh"_L1)
+		{
+			base = name == "invisible"_L1 ? QString() : uR"("x":1,)"_s;
+			old = {};
+			body.clear();
+			rows = {withKind(change(u"x"_s, save ? u"F"_s : QString()), u"removed"_s)};
+			if(scenario == "ok-fresh-save"_L1)
+				rows = {hiddenChange(u"F"_s)};
+			if(name == "unreported"_L1)
+				rows = {};
+		}
+		else if(name != "scalar"_L1)
+		{
+			const auto key = name == "case"_L1 ? u"Model"_s : name == "dot"_L1 ? u"retry.max_delay"_s : name;
+			const bool retry = name == "retry"_L1;
+			const auto put = retry ? pinAt({key, u"max_delay"_s}, u"X"_s) : change(key, u"X"_s);
+			base = retry ? uR"("retry":{"max_delay":2},)"_s : uR"("%1":2,)"_s.arg(key);
+			body = retry ? uR"("retry":{},)"_s : QString();
+			old = {put};
+			rows = {scenario.contains(u"-clear"_s) ? withKind(put, u"removed"_s) : removed};
+		}
+		if(scenario.contains(u"-reverse"_s))
+			rows.prepend(rows.takeAt(1));
+		old.append(f.y);
+		f.load(uR"({%1"y":2})"_s.arg(base), old);
+		f.editor.setRawText(uR"({%1"y":2})"_s.arg(body));
+		if(save)
+		{
+			rows.append(f.y);
+			f.receipt(rows, ok);
+			return;
+		}
+		f.script.preview = uR"({%1"y":1})"_s.arg(body);
+		f.script.previewChanges = rows;
+		f.selectId(u"Y"_s, {u"Y"_s}, ok);
+	}
+
+	void resetTargetCannotLeaveOperations_data()
+	{
+		scenarios({"new-root", "new-root-after", "ok-root", "ok-root-after", "ok-root-no-row", "ok-suffix",
+		           "ok-opaque", "new-equal", "new-ancestor", "new-child", "new-draft", "new-rules", "new-alias",
+		           "new-known", "ok-sibling", "ok-other-parent", "ok-released", "old-returned-id"});
+	}
+
+	void resetTargetCannotLeaveOperations()
+	{
+		QFETCH(QString, scenario);
+		BodyFixture f;
+		auto& s = f.script;
+		const bool ok = scenario.startsWith(u"ok-"_s);
+		const auto c = withKind(pinAt(f.root + QStringList{u"c"_s}, {}), u"added"_s);
+		if(scenario.contains(u"-root"_s))
+		{
+			const bool after = scenario.endsWith(u"-after"_s);
+			const auto base = uR"("reasoning":{"a":2,"b":2})"_s;
+			const auto extra = after ? uR"(,"y":1)"_s : QString();
+			QJsonArray marks{f.a, f.h, f.b};
+			if(after)
+				marks.append(f.y);
+			f.load(f.shell(base, after ? uR"(,"y":2)"_s : QString()), marks);
+			if(after)
+			{
+				s.preview = f.shell(base, extra);
+				s.previewChanges = {f.a, f.h, f.b};
+				f.selectId(u"Y"_s, {u"Y"_s});
+			}
+			if(!ok || scenario == "ok-root-no-row"_L1)
+				f.editor.setRawText(f.shell(uR"("reasoning":{"a":2,"b":2,"c":9})"_s, extra));
+			s.preview = f.shell(ok ? uR"("reasoning":{"a":1,"b":1})"_s : uR"("reasoning":{"a":1,"b":1,"c":9})"_s, extra);
+			s.previewChanges = ok ? QJsonArray{} : QJsonArray{c};
+			QJsonArray ids{u"A"_s, u"H"_s, u"B"_s};
+			if(after)
+				ids.prepend(u"Y"_s);
+			f.selectId(u"H"_s, ids, ok, ok ? 2 : 0);
+			if(ok)
+				f.receipt({}, true);
+			return;
+		}
+		if(scenario == "ok-suffix"_L1)
+		{
+			// No original writer. Establish B by real adoption. Live c closes
+			// the root, not thinking.b, as a possible interpretation of H.
+			f.load(uR"({"y":2})"_s, {hiddenChange(u"B"_s), f.h, f.y});
+			const auto fields = uR"("reasoning":{"b":2,"c":9})"_s;
+			f.editor.setRawText(f.shell(fields, uR"(,"y":2)"_s));
+			s.preview = f.shell(fields, uR"(,"y":1)"_s);
+			s.previewChanges = {f.b, f.h, c};
+			f.selectId(u"Y"_s, {u"Y"_s});
+			s.preview = f.shell(uR"("reasoning":{"c":9})"_s, uR"(,"y":1)"_s);
+			s.previewChanges = {c};
+			f.selectId(u"H"_s, {u"Y"_s, u"B"_s, u"H"_s}, true, 1);
+			return;
+		}
+		if(scenario == "ok-opaque"_L1)
+		{
+			f.load(u"{}"_s, {f.h, f.k});
+			s.preview = u"{}"_s;
+			f.selectId(u"K"_s, {u"H"_s, u"K"_s}, true, 1, 1);
+			return;
+		}
+		if(scenario == "new-known"_L1)
+		{
+			f.reveal(u"3"_s);
+			s.previewChanges = {change(u"x"_s), f.k};
+			f.selectId(u"H"_s, {u"Y"_s, u"H"_s}, false);
+			return;
+		}
+		if(scenario == "ok-released"_L1)
+		{
+			const auto z = change(u"z"_s, u"Z"_s);
+			f.load(uR"({"y":2,"z":2})"_s, {z, f.y});
+			s.preview = uR"({"y":1,"z":2})"_s;
+			s.previewChanges = {z};
+			f.selectId(u"Y"_s, {u"Y"_s});
+			f.editor.setRawText(uR"({"y":3,"z":2})"_s);
+			s.preview = uR"({"y":3,"z":1})"_s;
+			s.previewChanges = {change(u"y"_s)};
+			f.selectId(u"Z"_s, {u"Y"_s, u"Z"_s});
+			f.receipt({change(u"y"_s, u"F"_s)}, true);
+			return;
+		}
+		QStringList target{u"obj"_s, u"y"_s};
+		auto live = target;
+		auto draft = uR"({"obj":{"y":2}})"_s;
+		if(scenario == "new-ancestor"_L1)
+			live.removeLast();
+		else if(scenario == "new-child"_L1)
+			target.removeLast();
+		else if(scenario == "new-alias"_L1)
+		{
+			target = {u"agent"_s, u"a"_s, u"spawn"_s};
+			live = {u"agent"_s, u"a"_s, u"can_spawn"_s};
+			draft = uR"({"agent":{"a":{"can_spawn":false}}})"_s;
+		}
+		else if(scenario == "new-rules"_L1)
+		{
+			target = live = QStringList{u"tools"_s};
+			draft = uR"({"tools":{"a":true}})"_s;
+		}
+		else if(scenario == "ok-sibling"_L1)
+		{
+			live.last() = u"x"_s;
+			draft = uR"({"obj":{"y":2,"x":3}})"_s;
+		}
+		else if(scenario == "ok-other-parent"_L1)
+		{
+			live.first() = u"other"_s;
+			draft = uR"({"obj":{"y":2},"other":{"y":3}})"_s;
+		}
+		s.preview = draft;
+		s.previewChanges = {pinAt(live, scenario == "old-returned-id"_L1 ? u"Y"_s : QString())};
+		if(scenario == "new-draft"_L1)
+		{
+			f.load(uR"({"obj":{"y":1}})"_s, {});
+			f.editor.setRawText(draft);
+			f.selectDraft(target, {}, false);
+			return;
+		}
+		const bool alias = scenario == "new-alias"_L1;
+		f.load(alias ? uR"({"agent":{"a":{"spawn":true}}})"_s : draft, {pinAt(target, u"Y"_s)});
+		if(alias)
+			f.editor.setRawText(draft);
+		f.selectId(u"Y"_s, {u"Y"_s}, ok);
+	}
+
+	void conflictSaveNeedsReleases_data()
+	{
+		scenarios({"new-blocked", "new-no-blocker", "new-empty", "new-undo", "old-same", "old-preview-empty",
+		           "ok-preview", "ok-reedit", "ok-ready", "ok-equal", "ok-refusal", "ok-legacy-get"});
+	}
+
+	void conflictSaveNeedsReleases()
+	{
+		QFETCH(QString, scenario);
+		BodyFixture f;
+		auto& e = f.editor;
+		auto& s = f.script;
+		const auto mine = withKind(change(u"mine"_s, u"F"_s), u"added"_s);
+		if(scenario == "ok-legacy-get"_L1)
+		{
+			// Snapshot *after* a direct Legacy Save released A. No client R to reconstruct.
+			f.load(f.shell(uR"("reasoning":{"a":1,"b":2})"_s), {f.h, f.b});
+			s.preview = f.shell(uR"("reasoning":{"a":1,"b":1})"_s);
+			f.selectId(u"H"_s, {u"H"_s, u"B"_s}, true, 1);
+			f.receipt({}, true);
+			return;
+		}
+		if(scenario != "ok-ready"_L1)
+			s.status = u"conflict"_s;
+		if(scenario == "new-no-blocker"_L1 || scenario == "ok-equal"_L1)
+		{
+			f.load(uR"({"y":2})"_s, {f.y});
+			if(scenario == "ok-equal"_L1)
+			{
+				s.preview = f.stub.m_activeRaw;
+				f.selectId(u"Y"_s, {u"Y"_s});
+				QVERIFY(e.isDirty());
+				f.receipt({}, true);
+			}
+			else
+			{
+				e.setRawText(uR"({"y":2,"mine":9})"_s);
+				f.receipt({f.y, mine}, false);
+			}
+			return;
+		}
+		if(scenario == "new-empty"_L1 || scenario == "ok-ready"_L1 || scenario.startsWith(u"old-"_s))
+		{
+			f.load(u"{}"_s, {});
+			if(scenario == "old-same"_L1)
+			{
+				f.receipt({}, false, true);
+				return;
+			}
+			e.setRawText(uR"({"mine":9})"_s);
+			if(scenario == "old-preview-empty"_L1)
+			{
+				s.preview = u"{}"_s;
+				f.selectDraft({u"mine"_s}, {}, false);
+				return;
+			}
+			f.receipt({mine}, scenario == "ok-ready"_L1);
+			return;
+		}
+		auto a = withKind(pinAt({u"a"_s, u"n"_s}, u"A"_s), u"added"_s);
+		a.insert(u"blocked"_s, true);
+		f.load(uR"({"a":{"n":2},"old":1})"_s, {a, f.h});
+		const auto draft = uR"({"a":{"n":2},"old":1,"mine":9})"_s;
+		e.setRawText(draft);
+		if(scenario == "new-blocked"_L1)
+		{
+			f.receipt({f.h, mine}, false);
+			return;
+		}
+		const bool refused = scenario == "ok-refusal"_L1;
+		QSignalSpy failed(&e, &Editor::saveFailed);
+		QSignalSpy saved(&e, &Editor::saved);
+		if(refused)
+		{
+			const auto answer = f.fake.onRequest;
+			const auto restore = qScopeGuard([&] { f.fake.onRequest = answer; });
+			f.fake.onRequest = [&](const QJsonObject& r) { f.fake.fail(r, u"refused"_s, u"config_conflict"_s); };
+			e.save();
+			QTRY_COMPARE(f.calls(f.saveOp), 1);
+			QTRY_COMPARE(failed.size(), 1);
+			const auto request = f.fake.requests().last();
+			QCOMPARE(request.value(u"content"_s).toString(), draft);
+			QCOMPARE(request.value(u"expected_revision"_s).toString(), f.stub.revision(f.file));
+			QVERIFY(!request.contains(u"release_ids"_s));
+			QVERIFY(e.canEdit() && !e.isBusy() && saved.isEmpty());
+			QCOMPARE(e.rawText(), draft);
+		}
+		s.preview = uR"({"a":null,"new":1,"mine":9})"_s;
+		s.previewChanges = {f.h, withKind(change(u"mine"_s), u"added"_s)};
+		if(refused)
+		{
+			const auto target = f.pick(u"A"_s);
+			f.checkTarget(target, {u"A"_s});
+			f.adopt(target, {u"A"_s});
+			s.savedChanges = QJsonArray{f.h, mine};
+			s.status = u"ready"_s;
+			e.save();
+			QTRY_COMPARE(f.calls(f.saveOp), 2);
+			QTRY_COMPARE(saved.size(), 1);
+			const auto request = f.fake.requests().last();
+			QCOMPARE(request.value(u"content"_s).toString(), s.preview);
+			QCOMPARE(request.value(u"release_ids"_s).toArray(), QJsonArray{u"A"_s});
+			QCOMPARE(failed.size(), 1);
+			return;
+		}
+		f.selectId(u"A"_s, {u"A"_s});
+		const bool undo = scenario == "new-undo"_L1;
+		if(undo)
+		{
+			e.undoReset(false);
+			QCOMPARE(e.rawText(), draft);
+			QCOMPARE(e.editStatus(), u"conflict"_s);
+			f.prior = {};
+		}
+		else if(scenario == "ok-reedit"_L1)
+			e.setRawText(uR"({"a":null,"new":1,"mine":7})"_s);
+		f.receipt({f.h, mine}, !undo);
+	}
+
+	void resetBodyKeepsHistory_data()
+	{
+		scenarios({"new-preview", "new-save", "ok-zero", "ok-one", "ok-two", "ok-cancel", "ok-confirm", "ok-stale-ticket"});
+	}
+
+	void resetBodyKeepsHistory()
+	{
+		QFETCH(QString, scenario);
+		BodyFixture f;
+		auto& e = f.editor;
+		auto& s = f.script;
+		const auto check = [&](bool redo, const QString& raw, const QVariantList& marks, int start, int end, bool left, bool right) {
+			QSignalSpy replaced(&e, &Editor::draftReplaced);
+			e.undoReset(redo);
+			QCOMPARE(replaced.size(), 1);
+			QCOMPARE(replaced.first(), (QVariantList{start, end}));
+			QCOMPARE(e.rawText(), raw);
+			QCOMPARE(e.mode(), u"json"_s);
+			QCOMPARE(e.subscriptionChanges(), marks);
+			QCOMPARE(e.canUndoReset(), left);
+			QCOMPARE(e.canRedoReset(), right);
+		};
+		if(scenario == "ok-cancel"_L1 || scenario == "ok-confirm"_L1 || scenario == "ok-stale-ticket"_L1)
+		{
+			const auto p = change(u"p"_s, u"P"_s);
+			const auto q = change(u"q"_s, u"Q"_s);
+			f.load(uR"({"agent":{"a":{"can_spawn":false}},"y":2,"p":2,"q":2})"_s, {f.spawn, f.k, f.h, f.y, p, q});
+			const auto raw = uR"({"agent":{"a":{"can_spawn":false}},"x":3,"y":2,"p":%1,"q":%2})"_s;
+			e.setRawText(raw.arg(2).arg(2));
+			e.setDraftSelection(1, 2);
+			s.preview = raw.arg(1).arg(2);
+			s.previewChanges = {f.spawn, f.k, f.x, f.y, q};
+			f.selectId(u"P"_s, {u"P"_s});
+			const auto one = e.subscriptionChanges();
+			e.setDraftSelection(3, 4);
+			s.preview = raw.arg(1).arg(1);
+			s.previewChanges = {f.spawn, f.k, f.x, f.y};
+			f.selectId(u"Q"_s, {u"P"_s, u"Q"_s});
+			const auto two = e.subscriptionChanges();
+			check(false, raw.arg(1).arg(2), one, 3, 4, true, true);
+			f.prior = {u"P"_s};
+			s.preview = uR"({"agent":{"a":{"spawn":true}},"x":3,"y":2,"p":1,"q":2})"_s;
+			s.previewChanges = {f.x, f.y, q};
+			const QJsonArray ids{u"P"_s, u"A"_s, u"K"_s};
+			if(scenario == "ok-stale-ticket"_L1)
+			{
+				const auto target = f.pick(u"A"_s);
+				f.checkTarget(target, {u"A"_s});
+				f.send(target, ids);
+				const auto stale = e.resetReview().value(u"ticket"_s).toString();
+				QVERIFY(!stale.isEmpty());
+				e.resolveResetReview(stale, false);
+				f.send(target, ids);
+				const auto live = e.resetReview();
+				QVERIFY(!live.isEmpty() && live.value(u"ticket"_s).toString() != stale);
+				e.resolveResetReview(stale, true);
+				QCOMPARE(e.resetReview(), live);
+				e.resolveResetReview(live.value(u"ticket"_s).toString(), false);
+			}
+			else
+				f.question(ids, scenario == "ok-confirm"_L1);
+			if(scenario == "ok-confirm"_L1)
+			{
+				QVERIFY(!e.canRedoReset());
+				const auto branch = e.subscriptionChanges();
+				check(false, raw.arg(1).arg(2), one, 3, 4, true, true);
+				check(true, s.preview, branch, 0, 0, true, false);
+				f.receipt({f.x, f.y, q}, true);
+			}
+			else
+			{
+				QVERIFY(e.canUndoReset() && e.canRedoReset());
+				check(true, raw.arg(1).arg(1), two, 0, 0, true, false);
+				f.prior = {u"P"_s, u"Q"_s};
+				f.receipt({f.spawn, f.k, f.x, f.y}, true);
+			}
+			return;
+		}
+
+		const auto draft = uR"({"x":3,"y":2})"_s;
+		const auto first = uR"({"x":3,"y":1})"_s;
+		const auto second = uR"({"x":3,"y":1,"z":1})"_s;
+		const QJsonArray both{u"Y"_s, u"K"_s};
+		f.load(uR"({"y":2})"_s, {f.h, f.k, f.y});
+		e.setRawText(draft);
+		const auto zero = e.subscriptionChanges();
+		e.setDraftSelection(1, 2);
+		s.preview = first;
+		s.previewChanges = {f.x, f.k};
+		f.selectId(u"Y"_s, {u"Y"_s});
+		const auto one = e.subscriptionChanges();
+		e.setDraftSelection(3, 4);
+		s.preview = second;
+		s.previewChanges = {f.x};
+		f.selectId(u"K"_s, both);
+		const auto two = e.subscriptionChanges();
+		check(false, first, one, 3, 4, true, true);
+		f.prior = {u"Y"_s};
+		const auto bad = withKind(f.x, u"added"_s);
+		f.checkTarget(f.pick(u"K"_s), {u"K"_s});
+		f.checkTarget(f.pick(u"H"_s), {u"H"_s});
+		if(scenario == "new-save"_L1 || scenario == "ok-one"_L1)
+		{
+			// Locked Save cannot move the stacks. receipt checks both flags before discard.
+			const bool accept = scenario == "ok-one"_L1;
+			f.receipt({accept ? f.x : bad, f.k}, accept);
+			return;
+		}
+		if(scenario == "new-preview"_L1)
+		{
+			const auto target = f.pick(u"K"_s);
+			f.checkTarget(target, {u"K"_s});
+			const auto count = f.fake.requests().size();
+			const auto version = e.draftSerial();
+			QSignalSpy replaced(&e, &Editor::draftReplaced);
+			s.previewChanges = {bad};
+			f.send(target, both);
+			QVERIFY(!e.errorText().isEmpty() && e.resetReview().isEmpty() && !e.isBusy());
+			QVERIFY(e.canEdit() && e.isDirty() && replaced.isEmpty() && e.canUndoReset() && e.canRedoReset());
+			QCOMPARE(e.draftSerial(), version);
+			QCOMPARE(e.rawText(), first);
+			QCOMPARE(e.subscriptionChanges(), one);
+			QCOMPARE(f.fake.requests().size(), count + 1);
+			QCOMPARE(f.calls(f.saveOp), 0);
+		}
+		check(true, second, two, 0, 0, true, false);
+		check(false, first, one, 3, 4, true, true);
+		check(false, draft, zero, 1, 2, false, true);
+		if(scenario == "ok-zero"_L1)
+		{
+			f.prior = {};
+			f.receipt({f.x, f.k, f.y}, true);
+			return;
+		}
+		check(true, first, one, 0, 0, true, true);
+		check(true, second, two, 0, 0, true, false);
+		f.prior = both;
+		f.receipt({f.x}, true);
 	}
 
 	void previewChecksReusedRemoval_data()
