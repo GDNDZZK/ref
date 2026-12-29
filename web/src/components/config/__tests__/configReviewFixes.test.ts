@@ -1922,6 +1922,215 @@ describe('Visual options JSON editors, inline renames, and ConfigDialog validati
     },
   )
 
+  const directEdits: [string, 'immediate' | 'tick'][] = [
+    ['item', 'tick'],
+    ['executable', 'tick'],
+    ['blur-trim', 'tick'],
+    ['remove', 'tick'],
+    ['up', 'tick'],
+    ['down', 'tick'],
+    ['split', 'tick'],
+    ['add-enter', 'tick'],
+    ['item', 'immediate'],
+    ['executable', 'immediate'],
+  ]
+
+  it.each(directEdits)(
+    'direct command edits win until feedback #%#',
+    async (scenario: string, timing: 'immediate' | 'tick'): Promise<void> => {
+      const exec = scenario === 'split' ? 'tool sub' : scenario === 'blur-trim' ? 'tool ' : 'tool'
+      const a = { type: 'local', command: [exec, 'old', 'tail'] }
+      const host = await mountConfigDialog({ mcp: { a } }, 'mcp')
+      const { wrapper } = host
+      try {
+        await expandCard(host, 'a')
+        const section = wrapper.getComponent(McpSection)
+        const list = wrapper.getComponent(StringListEditor)
+        const paste = wrapper.get(pasteInput).element as HTMLInputElement
+        const executable = wrapper.get('.mcp-exec-input').element as HTMLInputElement
+        const rows = wrapper.findAll('.item-row')
+        let command = ['tool', 'old', 'tail']
+        if (scenario === 'item') {
+          command[1] = 'edit'
+          inputEvent(wrapper.get(argItem).element as HTMLInputElement, 'edit')
+        } else if (scenario === 'executable') {
+          command[0] = 'newtool'
+          inputEvent(executable, 'newtool')
+        } else if (scenario === 'blur-trim') {
+          executable.dispatchEvent(new Event('blur'))
+        } else if (scenario === 'split') {
+          command.splice(1, 0, 'sub')
+          const button = wrapper.get(splitButton).element as HTMLButtonElement
+          button.click()
+        } else if (scenario === 'add-enter') {
+          const draft = wrapper.get(argDraft)
+          await draft.setValue('--arg')
+          // Synthetic fallback only: the pending row has already disabled paste.
+          expect(paste.disabled).toBe(true)
+          command.push('--arg')
+          draft.element.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter' }))
+        } else {
+          const remove = scenario === 'remove'
+          const up = scenario === 'up'
+          const buttons = rows[up ? 1 : 0]!.findAll('button')
+          const button = buttons[remove ? 2 : up ? 0 : 1]!.element as HTMLButtonElement
+          command = remove ? ['tool', 'tail'] : ['tool', 'tail', 'old']
+          button.click()
+        }
+        const final = { mcp: { a: { ...a, command } } }
+        expect(section.emitted('update:doc')).toEqual([[final]])
+        if (scenario !== 'add-enter') expect(paste.disabled).toBe(false)
+        inputEvent(paste, 'other command')
+        const immediate = paste.value
+        const saving = timing === 'immediate' ? shortcut() : undefined
+        await nextTick()
+        expect(immediate).toBe('')
+        const current = wrapper.get(pasteInput).element as HTMLInputElement
+        expect(current.value).toBe('')
+        expect(current.disabled).toBe(false)
+        expect((wrapper.get('.mcp-exec-input').element as HTMLInputElement).value).toBe(command[0])
+        const args = wrapper.findAll(argItem).map((item) => (item.element as HTMLInputElement).value)
+        expect(args).toEqual(command.slice(1))
+        const fromList = !['executable', 'blur-trim', 'split'].includes(scenario)
+        expect(list.emitted('update:modelValue')).toEqual(fromList ? [[args]] : undefined)
+        await (saving ?? shortcut())
+        expect(section.emitted('update:doc')).toEqual([[final]])
+        await expectSaved(host, final)
+      } finally {
+        wrapper.unmount()
+      }
+    },
+  )
+
+  it.each(['item', 'executable', 'blur', 'same'])(
+    'applied paste excludes direct mutations only on an actual change #%#',
+    async (scenario: string): Promise<void> => {
+      const a = { command: ['tool', 'old'] }
+      const host = await mountConfigDialog({ mcp: { a } }, 'mcp')
+      const { wrapper } = host
+      try {
+        await expandCard(host, 'a')
+        const section = wrapper.getComponent(McpSection)
+        const list = wrapper.getComponent(StringListEditor)
+        const paste = wrapper.get(pasteInput).element as HTMLInputElement
+        const executable = wrapper.get('.mcp-exec-input').element as HTMLInputElement
+        const item = wrapper.get(argItem).element as HTMLInputElement
+        const same = scenario === 'same'
+        inputEvent(paste, same ? 'tool old' : 'other command')
+        paste.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter' }))
+        expect(section.emitted('update:doc')).toHaveLength(1)
+        if (scenario === 'item') inputEvent(item, 'late')
+        else if (scenario === 'blur') executable.dispatchEvent(new Event('blur'))
+        else inputEvent(executable, 'edit')
+        if (scenario !== 'item') expect(executable.value).toBe(same ? 'edit' : 'other')
+        expect(item.value).toBe('old')
+        expect(list.emitted('update:modelValue')).toBeUndefined()
+        const command = same ? ['edit', 'old'] : ['other', 'command']
+        const final = { mcp: { a: { command } } }
+        await nextTick()
+        expect(section.emitted('update:doc')).toEqual(same ? [[{ mcp: { a } }], [final]] : [[final]])
+        expect((wrapper.get(argItem).element as HTMLInputElement).value).toBe(command[1])
+        await shortcut()
+        await expectSaved(host, final)
+      } finally {
+        wrapper.unmount()
+      }
+    },
+  )
+
+  it.each(['same', 'legacy', 'env', 'other', 'feedback', 'collapse', 'discard', 'rename'])(
+    'command exclusion is scoped and expires #%#',
+    async (scenario: string): Promise<void> => {
+      const a: JsonObject = { command: ['tool', 'old'] }
+      if (scenario === 'legacy') {
+        a.command = 'tool'
+        a.args = ['old']
+      }
+      if (scenario === 'env') a.env = { K: 'v' }
+      const b = { command: ['next'] }
+      const host = await mountConfigDialog({ mcp: { a, b } }, 'mcp')
+      const { wrapper } = host
+      try {
+        await expandCard(host, 'a')
+        await expandCard(host, 'b')
+        const other = scenario === 'other'
+        const rename = scenario === 'rename'
+        const card = cardOf(host, 'a')
+        const executable = card.get('.mcp-exec-input').element as HTMLInputElement
+        let paste = cardOf(host, other ? 'b' : 'a').get(pasteInput).element as HTMLInputElement
+        if (scenario === 'same' || scenario === 'legacy') {
+          executable.dispatchEvent(new Event('blur'))
+        } else if (scenario === 'env') {
+          inputEvent(card.get(valueInput).element as HTMLInputElement, 'edit')
+        } else if (scenario === 'discard') {
+          await card.get('.rename-row input').setValue('next')
+          const discard = wrapper.get('.footer-actions button').element as HTMLButtonElement
+          inputEvent(executable, 'edit')
+          discard.click()
+          await nextTick()
+          await expandCard(host, 'a')
+          paste = cardOf(host, 'a').get(pasteInput).element as HTMLInputElement
+        } else if (rename) {
+          await card.get('.rename-row input').setValue('c')
+          const button = card.get('.rename-row button').element as HTMLButtonElement
+          inputEvent(executable, 'edit')
+          button.click()
+          inputEvent(paste, 'stale command')
+          expect(paste.value).toBe('')
+          await nextTick()
+          paste = cardOf(host, 'c').get(pasteInput).element as HTMLInputElement
+        } else {
+          inputEvent(executable, 'edit')
+          if (scenario === 'feedback') await nextTick()
+          if (scenario === 'collapse') {
+            await expandCard(host, 'a')
+            await expandCard(host, 'a')
+            expect(cardOf(host, 'a').get(pasteInput).element).toBe(paste)
+          }
+        }
+        expect(paste.disabled).toBe(false)
+        inputEvent(paste, 'other command')
+        expect(paste.value).toBe('other command')
+        await shortcut()
+        const replacement = { command: ['other', 'command'] }
+        const updated = scenario === 'env' ? { ...replacement, environment: { K: 'edit' } } : replacement
+        const mcp = other
+          ? { a: { command: ['edit', 'old'] }, b: replacement }
+          : { [rename ? 'c' : 'a']: updated, b }
+        await expectSaved(host, { mcp })
+      } finally {
+        wrapper.unmount()
+      }
+    },
+  )
+
+  it.each(['invalid', 'spaces', 'repeat', 'same-blur'])(
+    'rejected paste leaves no validation draft or command override #%#',
+    async (scenario: string): Promise<void> => {
+      const host = await mountConfigDialog({ mcp: { a: { command: ['tool', 'old'] } } }, 'mcp')
+      const { wrapper } = host
+      try {
+        await expandCard(host, 'a')
+        const executable = wrapper.get('.mcp-exec-input').element as HTMLInputElement
+        const paste = wrapper.get(pasteInput).element as HTMLInputElement
+        inputEvent(executable, 'edit')
+        if (scenario === 'repeat') inputEvent(executable, 'again')
+        if (scenario === 'same-blur') executable.dispatchEvent(new Event('blur'))
+        const raw = scenario === 'invalid' ? '""' : scenario === 'spaces' ? '   ' : 'other command'
+        inputEvent(paste, raw)
+        expect(paste.value).toBe('')
+        await nextTick()
+        expect(wrapper.find('.card [role="alert"]').exists()).toBe(false)
+        expect((wrapper.get(pasteInput).element as HTMLInputElement).value).toBe('')
+        await shortcut()
+        const command = [scenario === 'repeat' ? 'again' : 'edit', 'old']
+        await expectSaved(host, { mcp: { a: { command } } })
+      } finally {
+        wrapper.unmount()
+      }
+    },
+  )
+
   it.each(['item', 'move', 'remove', 'exec-input-blur', 'split', 'invalid', 'direct', 'empty', 'spaces'])(
     'paste locks competing mutations only #%#',
     async (scenario: string): Promise<void> => {
