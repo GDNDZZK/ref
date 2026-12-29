@@ -3986,6 +3986,160 @@ mod tests {
         let _ = std::fs::remove_dir_all(&hub.opts.data_dir);
     }
 
+    #[derive(Clone, Copy, PartialEq)]
+    enum PageRoute { Range, Before, Mixed }
+
+    fn range_req(start: u64, end: u64, limit: Option<u32>) -> Request {
+        Request::Messages {
+            session_id: "s".into(), before: None, start_seq: Some(start), end_seq: Some(end), limit,
+        }
+    }
+
+    fn before_req(id: &str, limit: Option<u32>) -> Request {
+        Request::Messages {
+            session_id: "s".into(), before: Some(id.into()), start_seq: None, end_seq: None, limit,
+        }
+    }
+
+    fn page_gone(reply: &Reply) -> bool {
+        matches!(reply, Err(e) if e.message == MESSAGE_GONE && e.code.is_none())
+    }
+
+    // Check the actual wire projection, including the absence of inline image bytes.
+    fn exact_page(reply: &Reply, start: u64, rows: &[(&str, &str, bool)]) -> bool {
+        let Ok(v) = reply else { return false };
+        let Ok(page) = serde_json::from_value::<Vec<Message>>(v["messages"].clone()) else {
+            return false;
+        };
+        v["start_seq"] == start && v["end_seq"] == start + rows.len() as u64
+            && v["more_before"] == (start > 0) && page.len() == rows.len()
+            && page.iter().zip(rows).all(|(m, &(id, text, picture))| {
+                m.id == id && m.raw_text() == text && match m.parts.as_slice() {
+                    [Part::Text { .. }] => !picture,
+                    [Part::Text { .. }, Part::Image { image, .. }] => {
+                        picture && image.is_stub() && image.id.as_deref() == Some(format!("{id}:1:0").as_str())
+                    }
+                    _ => false,
+                }
+            })
+    }
+
+    fn text_row(id: &str, text: &str) -> Message {
+        let mut row = user_message(MessageSource::Human, text.into(), vec![]);
+        row.id = id.into();
+        row
+    }
+
+    fn page_history(route: PageRoute, disk_text: &str) -> (Arc<Hub>, Arc<Conn>) {
+        use MessageSource::{Compaction, Human};
+        let mut rows = vec![("p", Human, "old")];
+        if route == PageRoute::Mixed {
+            rows.push(("d", Human, disk_text));
+        }
+        rows.extend([("c", Compaction, "summary"), ("t", Human, "new")]);
+        history_hub(&rows)
+    }
+
+    #[derive(Debug, PartialEq)]
+    enum PageOutcome { Gone, ReusedStub, Unexpected }
+
+    async fn collision_reply(route: PageRoute, readonly: bool) -> PageOutcome {
+        let (hub, owner) = page_history(route, "disk");
+        let snap = history_attach(&hub, &owner).await;
+        let s = hub.session("s").expect("live");
+        let mixed = route == PageRoute::Mixed;
+        let window = if mixed { 2 } else { 1 };
+        assert!(snap.start_seq == window && snap.total_messages == window + 2);
+        {
+            let st = s.lock();
+            assert!(st.window_start_seq == window && !st.text_base.ambiguous("p")
+                && st.messages.iter().map(|m| m.id.as_str()).eq(["c", "t"])
+                && st.queue.is_empty() && st.handoff_queue.is_none());
+        }
+        let conn = if readonly {
+            let observer = hub.add_conn();
+            observer.lock().hello = true;
+            observer.lock().readonly = true;
+            let _ = history_attach(&hub, &observer).await;
+            observer
+        } else {
+            owner
+        };
+        let ask = |req| handle(&hub, &conn, req);
+        let image = |id: &str| Request::GetImage { session_id: "s".into(), image_id: format!("{id}:1:0") };
+        let old = ask(range_req(0, 1, None)).await;
+        assert!(exact_page(&old, 0, &[("p", "old", true)]));
+        let a = ask(image("p")).await.ok().expect("prefix image");
+        let b = ask(image("t")).await.ok().expect("tail image");
+        assert!(a["image"]["data"].as_str().is_some_and(|v| !v.is_empty())
+            && b["image"]["data"].as_str().is_some_and(|v| !v.is_empty())
+            && a["image"]["data"] != b["image"]["data"]);
+        let clean = [("d", "disk", true), ("c", "summary", false), ("t", "new", true)];
+        let visible = if mixed { &clean[..] } else { &clean[1..] };
+        assert!(exact_page(&ask(range_req(1, window + 2, None)).await, 1, visible));
+
+        // An anomalous unsaved resident, not a duplicate seen during import.
+        {
+            let mut st = s.lock();
+            let mut copy = st.messages[1].clone();
+            copy.id = "p".into();
+            st.messages.push(copy);
+            if route == PageRoute::Before {
+                st.messages.push(text_row("z", "anchor"));
+            }
+        }
+        let reply = ask(match route {
+            PageRoute::Range => range_req(3, 4, None),
+            PageRoute::Before => before_req("z", Some(1)),
+            PageRoute::Mixed => range_req(1, 5, Some(4)),
+        }).await;
+        let mut wrong = if mixed { clean.to_vec() } else { Vec::new() };
+        wrong.push(("p", "new", true));
+        let outcome = if page_gone(&reply) {
+            PageOutcome::Gone
+        } else if exact_page(&reply, if mixed { 1 } else { 3 }, &wrong) {
+            PageOutcome::ReusedStub
+        } else {
+            PageOutcome::Unexpected
+        };
+
+        assert!(page_gone(&ask(range_req(0, 1, None)).await));
+        assert!(page_gone(&ask(before_req("p", None)).await));
+        assert!(ask(image("p")).await.is_err_and(|e| e.message == IMAGE_GONE && e.code.is_none()));
+        if mixed {
+            assert!(page_gone(&ask(range_req(0, 5, None)).await));
+            assert!(exact_page(&ask(range_req(1, 4, None)).await, 1, &clean));
+        }
+        let tail = ask(range_req(window + 1, window + 2, None)).await;
+        assert!(exact_page(&tail, window + 1, &[("t", "new", true)]));
+        assert!(ask(image("t")).await.is_ok_and(|v| v == b));
+        let _ = hub.store.close();
+        let _ = std::fs::remove_dir_all(&hub.opts.data_dir);
+        outcome
+    }
+
+    async fn reject_collision(route: PageRoute) {
+        // Collect both before asserting: ReusedStub is the specific pre-fix failure.
+        let owner = collision_reply(route, false).await;
+        let observer = collision_reply(route, true).await;
+        assert_eq!([owner, observer], [PageOutcome::Gone, PageOutcome::Gone]);
+    }
+
+    #[tokio::test]
+    async fn range_rejects_resident_prefix_collision() {
+        reject_collision(PageRoute::Range).await;
+    }
+
+    #[tokio::test]
+    async fn unique_before_cannot_return_occupied_id() {
+        reject_collision(PageRoute::Before).await;
+    }
+
+    #[tokio::test]
+    async fn mixed_page_checks_prefix_outside_disk_slice() {
+        reject_collision(PageRoute::Mixed).await;
+    }
+
     #[tokio::test]
     async fn live_and_queued_bindings_require_the_whole_prefix() {
         use MessageSource::{Compaction, Human};
