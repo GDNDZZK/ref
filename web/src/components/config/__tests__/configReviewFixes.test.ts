@@ -1921,6 +1921,198 @@ describe('Visual options JSON editors, inline renames, and ConfigDialog validati
     wrapper.unmount()
   })
 
+  const cwdInput = 'input[placeholder="/path/to/dir"]'
+  const remoteUrl = 'https://m.example.test/r'
+
+  it.each(['remove', 'value', 'url', 'exec', 'blur', 'paste', 'args', 'rename', 'prune'])(
+    'deleted MCP target cannot publish again #%#',
+    async (scenario: string): Promise<void> => {
+      const env = { K: 'v' }
+      let a: JsonObject = { command: scenario === 'args' ? ['tool', 'old'] : ['tool'], env }
+      if (scenario === 'prune') a = { env }
+      if (scenario === 'url') a = { url: remoteUrl }
+      const host = await mountConfigDialog({ mcp: { a } }, 'mcp')
+      const { wrapper } = host
+      try {
+        await expandCard(host, 'a')
+        const section = wrapper.getComponent(McpSection)
+        const remove = wrapper.get(scenario === 'prune' ? removePair : cardDelete).element as HTMLButtonElement
+        const selectors: Record<string, string> = {
+          value: valueInput,
+          url: mcpUrl,
+          exec: '.mcp-exec-input',
+          blur: '.mcp-exec-input',
+          paste: pasteInput,
+          args: argItem,
+          rename: '.rename-row input',
+          prune: cwdInput,
+        }
+        const stale = wrapper.get(selectors[scenario] ?? removePair).element
+        remove.click()
+        expect(section.emitted('update:doc')).toEqual([[{}]])
+        if (stale instanceof HTMLButtonElement) stale.click()
+        else if (scenario === 'blur') stale.dispatchEvent(new Event('blur'))
+        else inputEvent(stale as HTMLInputElement, scenario === 'url' ? `${remoteUrl}2` : 'late')
+        const count = section.emitted('update:doc')?.length
+        await nextTick()
+        expect(count).toBe(1)
+        expect(section.emitted('update:doc')).toEqual([[{}]])
+        expect(wrapper.find('.card').exists()).toBe(false)
+        await shortcut()
+        await expectSaved(host, {})
+      } finally {
+        wrapper.unmount()
+      }
+    },
+  )
+
+  it.each(['renamed', 'local', 'sibling', 'recreate', 'discard', 'environment'])(
+    'MCP events follow the surviving target and branch #%#',
+    async (scenario: string): Promise<void> => {
+      const remote = scenario === 'renamed' || scenario === 'local'
+      const a: JsonObject = remote
+        ? { url: remoteUrl, command: ['tool'], headers: { K: 'v' } }
+        : { env: { K: 'v' } }
+      const b = { command: ['next'], other: {} }
+      const host = await mountConfigDialog({ mcp: { a, b } }, 'mcp')
+      const { wrapper } = host
+      try {
+        await expandCard(host, 'a')
+        await expandCard(host, 'b')
+        const section = wrapper.getComponent(McpSection)
+        const card = cardOf(host, 'a')
+        const remove = card.get(cardDelete).element as HTMLButtonElement
+        let final: JsonObject = { mcp: { b } }
+        if (scenario === 'renamed') {
+          const url = card.get(mcpUrl).element as HTMLInputElement
+          await card.get('.rename-row input').setValue('next')
+          const rename = card.get('.rename-row button').element as HTMLButtonElement
+          rename.click()
+          inputEvent(url, `${remoteUrl}2`)
+          final = { mcp: { next: a, b } }
+        } else if (scenario === 'local') {
+          const url = card.get(mcpUrl).element as HTMLInputElement
+          const header = card.get(valueInput).element as HTMLInputElement
+          inputEvent(url, '')
+          inputEvent(header, 'late')
+          final = { mcp: { a: { command: ['tool'], headers: a.headers }, b } }
+        } else if (scenario === 'environment') {
+          inputEvent(card.get(valueInput).element as HTMLInputElement, 'edit')
+          final = { mcp: { a: { environment: { K: 'edit' } }, b } }
+        } else if (scenario === 'sibling') {
+          const cwd = cardOf(host, 'b').get(cwdInput).element as HTMLInputElement
+          remove.click()
+          inputEvent(cwd, '/next')
+          final = { mcp: { b: { ...b, cwd: '/next' } } }
+        } else if (scenario === 'recreate') {
+          const paste = card.get(pasteInput).element as HTMLInputElement
+          await wrapper.get('.top-actions button').trigger('click')
+          await wrapper.get('.add-panel input').setValue('a')
+          const name = wrapper.get('.add-panel input').element as HTMLInputElement
+          remove.click()
+          inputEvent(paste, 'late command')
+          name.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter' }))
+          expect(section.emitted('update:doc')).toEqual([[final]])
+          await nextTick()
+          expect((wrapper.get('.add-panel input').element as HTMLInputElement).value).toBe('a')
+          await wrapper.get('.add-panel input').trigger('keydown.enter')
+          expect((cardOf(host, 'a').get(pasteInput).element as HTMLInputElement).value).toBe('')
+          final = { mcp: { b, a: { type: 'local', command: ['npx'] } } }
+        } else {
+          await card.get(pasteInput).setValue('new command')
+          const discard = wrapper.get('.footer-actions button').element as HTMLButtonElement
+          remove.click()
+          discard.click()
+          await nextTick()
+          await expandCard(host, 'a')
+          expect((cardOf(host, 'a').get(pasteInput).element as HTMLInputElement).value).toBe('')
+          expect(wrapper.getComponent(McpSection).props('doc')).toEqual({ mcp: { a, b } })
+          await shortcut()
+          expectNoRequest(host)
+          return
+        }
+        const two = scenario === 'sibling' || scenario === 'recreate'
+        const expected = two ? [[{ mcp: { b } }], [final]] : [[final]]
+        expect(section.emitted('update:doc')).toEqual(expected)
+        await nextTick()
+        expect(section.props('doc')).toEqual(final)
+        await shortcut()
+        await expectSaved(host, final)
+      } finally {
+        wrapper.unmount()
+      }
+    },
+  )
+
+  it('accumulates a rename and two collapsed MCP pastes in one flush', async (): Promise<void> => {
+    const a = { command: ['tool'] }
+    const b = { command: ['next'] }
+    const host = await mountConfigDialog({ mcp: { a, b } }, 'mcp')
+    const { wrapper } = host
+    try {
+      const section = wrapper.getComponent(McpSection)
+      for (const id of ['a', 'b']) {
+        await expandCard(host, id)
+        await cardOf(host, id).get(pasteInput).setValue(`new ${id}`)
+        if (id === 'a') await cardOf(host, id).get('.rename-row input').setValue('c')
+        await expandCard(host, id)
+      }
+      const c = { command: ['new', 'a'] }
+      const final = { mcp: { c, b: { command: ['new', 'b'] } } }
+      const saving = shortcut()
+      const count = section.emitted('update:doc')?.length
+      await saving
+      expect(count).toBe(3)
+      expect(section.emitted('update:doc')).toEqual([[{ mcp: { c: a, b } }], [{ mcp: { c, b } }], [final]])
+      await expectSaved(host, final)
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('unhosted MCP events require prop feedback for a new base', async (): Promise<void> => {
+    const a = { command: ['tool'] }
+    const wrapper = mount(McpSection, { props: { doc: { mcp: { a } } }, global: i18nGlobal() })
+    try {
+      await wrapper.get('.expand-btn').trigger('click')
+      await wrapper.get(cardDelete).trigger('click')
+      expect(wrapper.get('.card-id').text()).toBe('a')
+      const external = { command: ['other'] }
+      await wrapper.setProps({ doc: { mcp: { a: external } } })
+      await wrapper.get('.expand-btn').trigger('click')
+      await wrapper.get(cwdInput).setValue('/next')
+      expect(wrapper.emitted('update:doc')).toEqual([[{}], [{ mcp: { a: { ...external, cwd: '/next' } } }]])
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('uses a hosted external replacement instead of the pending MCP echo', async (): Promise<void> => {
+    const doc = shallowRef<JsonObject>(splitBase)
+    const wrapper = mount(
+      defineComponent({
+        setup() {
+          provideConfigSubEditorHost()
+          function accept(next: JsonObject): void {
+            doc.value = next
+          }
+          return () => h(McpSection, { doc: doc.value, 'onUpdate:doc': accept })
+        },
+      }),
+      { global: i18nGlobal() },
+    )
+    try {
+      await wrapper.get('.expand-btn').trigger('click')
+      inputEvent(wrapper.get(cwdInput).element as HTMLInputElement, '/first')
+      doc.value = { mcp: { a: { command: ['external'] } } }
+      await nextTick()
+      await wrapper.get(cwdInput).setValue('/next')
+      expect(doc.value).toEqual({ mcp: { a: { command: ['external'], cwd: '/next' } } })
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
   const removePair = '.kv-row .remove-btn'
   const blockedPair = '.kv-editor [role="status"]'
 
