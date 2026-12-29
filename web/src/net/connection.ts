@@ -164,7 +164,10 @@ export class RefConnection {
   private send(transport: Transport, request: Request): Promise<JsonValue> {
     const id = this.nextId++
     return new Promise((resolve, reject) => {
-      const configReply = request.op === 'save_config_file' || request.op === 'preview_config_reset'
+      const configReply =
+        request.op === 'get_config_files' ||
+        request.op === 'save_config_file' ||
+        request.op === 'preview_config_reset'
       this.pending.set(id, { resolve, reject, configReply })
       transport.send(JSON.stringify({ id, ...request }))
     })
