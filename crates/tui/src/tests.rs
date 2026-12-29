@@ -14032,20 +14032,16 @@ fn visible_observer_tail(term: &Terminal<TestBackend>, view: &SessionView, expec
     }
     let left = area.x + 1;
     let right = area.right() - 2; // omit right padding and scrollbar
-    let expected = text::one_line(expected);
-    let mut remaining = expected.as_str();
+    let mut remaining = expected;
+    let mut saw_separator = false;
     let mut next_y = None;
     for y in area.y..area.bottom() {
         let bar = &buf[(left + 2, y)];
         if bar.symbol() != "┃" || bar.fg != crate::ui::theme::ERROR {
             continue;
         }
-        if let Some(next) = next_y {
-            if next != y {
-                return false; // more than one error block
-            }
-            // A soft wrap can consume a separating space.
-            remaining = remaining.strip_prefix(' ').unwrap_or(remaining);
+        if next_y.is_some_and(|next| next != y) {
+            return false; // more than one error block
         }
         let mut line = String::new();
         let mut x = left;
@@ -14057,13 +14053,18 @@ fn visible_observer_tail(term: &Terminal<TestBackend>, view: &SessionView, expec
         let Some(body) = line.trim_end_matches(' ').strip_prefix("  ┃ ") else {
             return false;
         };
+        if body.is_empty() {
+            return false;
+        }
+        // At both fixture widths the separator must be visible within one bar.
+        saw_separator |= body.contains("。 历");
         let Some(rest) = remaining.strip_prefix(body) else {
             return false;
         };
         remaining = rest;
         next_y = Some(y + 1);
     }
-    next_y.is_some() && remaining.is_empty()
+    next_y.is_some() && remaining.is_empty() && (!expected.contains("。 历") || saw_separator)
 }
 
 #[test]
@@ -14071,13 +14072,29 @@ fn observer_snapshot_precedes_warning_and_reset() {
     use crate::app::Pending;
     use crate::net::NetEvent;
 
-    // Wrapping probes using both fb72fa51 texts, not a captured combined server warning.
+    // Reproduce the read-only Attach warning from 1b806d29, not a captured frame.
     const CONFLICT: &str = "保存冲突，本次更改仅在内存。请先复制未保存内容，勿关闭或更新。";
     const BARRIER: &str =
         "历史记录损坏，已保留原记录。模型只使用损坏处之后的上下文，较早消息仍可向上翻阅。";
-    let combined = format!("{CONFLICT}{BARRIER}");
-    let reversed = format!("{BARRIER}{CONFLICT}");
-    let clipped = combined.strip_suffix('。').expect("fixture terminator");
+    let combined = format!("{CONFLICT}\n{BARRIER}");
+    let display = format!("{CONFLICT} {BARRIER}");
+    let joined = format!("{CONFLICT}{BARRIER}");
+    let escaped = format!("{CONFLICT}\\n{BARRIER}");
+    let doubled = format!("{CONFLICT}  {BARRIER}");
+    let (first, second) = display.split_once(' ').expect("fixture separator");
+    let reversed = format!("{second} {first}");
+    let clipped = display.strip_suffix('。').expect("fixture terminator");
+
+    let matches_raw = |text: &str| text.split('\n').eq([CONFLICT, BARRIER]);
+    assert!(matches_raw(&combined));
+    assert!(!matches_raw(&joined));
+    assert!(!matches_raw(&display));
+    assert!(!matches_raw(&escaped));
+    assert!(!matches_raw(&format!("{CONFLICT}\r\n{BARRIER}")));
+    assert!(!matches_raw(&format!("{CONFLICT}\n\n{BARRIER}")));
+    assert!(!matches_raw(&format!("{BARRIER}\n{CONFLICT}")));
+    assert!(!matches_raw(combined.strip_suffix('。').expect("fixture terminator")));
+    assert!(text::one_line(&combined) == display);
 
     let (tx, mut rx) = mpsc::unbounded_channel();
     let mut app = App::new(Client::new(tx), TEST_CWD.into(), InitPlan::default());
@@ -14120,7 +14137,7 @@ fn observer_snapshot_precedes_warning_and_reset() {
 
     let fresh = msg("fresh", Role::User, MessageSource::Human, 3, "fresh row");
     let silent = observer_snapshot(live.clone(), vec![fresh]);
-    let zoom_tail = |app: &mut App, warning: &str, w: u16, h: u16| {
+    let zoom_tail = |app: &mut App, expected_display: &str, w: u16, h: u16| {
         app.toasts.items.clear();
         app.zoom(TEST_SESSION);
         assert!(app.readonly && app.mode == Mode::Watch && app.is_background_view(TEST_SESSION));
@@ -14130,23 +14147,31 @@ fn observer_snapshot_precedes_warning_and_reset() {
         view.chat.scroll_to_bottom(false);
         let (term, screen) = render(app, w, h);
         let view = &app.views[TEST_SESSION];
+        let is_combined = expected_display == display.as_str();
+        if is_combined {
+            // Leave room for chat padding, scrollbar and the error bar's own prefix.
+            let body_width = usize::from(view.chat.area.width.saturating_sub(3 + 4));
+            assert!(body_width >= text::width(&format!("{CONFLICT} 历")));
+            assert!(text::width(&display) > usize::from(view.chat.area.width));
+        }
         assert!(
-            visible_observer_tail(&term, view, warning),
+            visible_observer_tail(&term, view, expected_display),
             "observer zoom tail {w}x{h}"
         );
-        if warning == combined.as_str() {
-            if w == 80 {
-                // A complete match in this viewport necessarily spans several rows.
-                assert!(text::width(warning) > usize::from(view.chat.area.width));
+        if is_combined {
+            for (case, wrong) in [
+                ("joined", joined.as_str()),
+                ("double space", doubled.as_str()),
+                ("escaped LF", escaped.as_str()),
+                ("raw LF", combined.as_str()),
+                ("reversed", reversed.as_str()),
+                ("clipped", clipped),
+            ] {
+                assert!(
+                    !visible_observer_tail(&term, view, wrong),
+                    "accepted {case} tail {w}x{h}"
+                );
             }
-            assert!(
-                !visible_observer_tail(&term, view, &reversed),
-                "accepted reversed tail {w}x{h}"
-            );
-            assert!(
-                !visible_observer_tail(&term, view, clipped),
-                "accepted clipped tail {w}x{h}"
-            );
         }
         screen
     };
@@ -14256,11 +14281,23 @@ fn observer_snapshot_precedes_warning_and_reset() {
                 )
         }));
         // The first new Error on the last connection replaces the retained barrier in one go.
-        let label = crate::util::session_label(&view.info);
-        let toast = text::truncate(&format!("{label}: {}", text::one_line(warning)), 200);
+        let (expected_raw, expected_display) = if reconnect {
+            (combined.as_str(), display.as_str())
+        } else {
+            (BARRIER, BARRIER)
+        };
+        let check_raw = |view: &SessionView| {
+            let actual = view.error.as_deref().expect("missing observer error");
+            assert!(actual == expected_raw);
+            if reconnect {
+                assert!(matches_raw(actual));
+            }
+        };
+        let toast = format!("worker: {expected_display}");
+        assert!(text::width(&toast) <= 200);
         app.toasts.items.clear();
         app.on_net(error(warning));
-        assert!(app.views[TEST_SESSION].error.as_deref() == Some(warning));
+        check_raw(&app.views[TEST_SESSION]);
         assert!(matches!(
             app.toasts.items.as_slice(),
             [t] if t.level == ToastLevel::Error && t.text == toast
@@ -14277,9 +14314,9 @@ fn observer_snapshot_precedes_warning_and_reset() {
             !grid.contains("历史记录损坏") && !grid.contains("保存冲突"),
             "unexpected grid tail 120x32"
         );
-        let screen = zoom_tail(&mut app, warning, 120, 32);
+        let screen = zoom_tail(&mut app, expected_display, 120, 32);
         assert!(screen.contains("removed row") && screen.contains("sample.png"));
-        zoom_tail(&mut app, warning, 80, 24);
+        zoom_tail(&mut app, expected_display, 80, 24);
 
         scroll_to_top_and_load_older(&mut app);
         let (page, start, end) = range_request(&app).expect("missing older page");
@@ -14295,7 +14332,7 @@ fn observer_snapshot_precedes_warning_and_reset() {
         // Same first id and page boundary: the intervening Reset invalidates this reply.
         app.on_net(reset());
         assert!(app.views[TEST_SESSION].history_gen > generation);
-        assert!(app.views[TEST_SESSION].error.as_deref() == Some(warning));
+        check_raw(&app.views[TEST_SESSION]);
         respond_to_range(
             &mut app,
             page,
@@ -14305,8 +14342,8 @@ fn observer_snapshot_precedes_warning_and_reset() {
             }),
         );
         assert!(!app.pending.contains_key(&page));
-        let view = app.views.get_mut(TEST_SESSION).expect("observer view");
-        assert!(view.error.as_deref() == Some(warning));
+        let view = &app.views[TEST_SESSION];
+        check_raw(view);
         assert_eq!((view.loaded_start, view.total_messages), (1, 2));
         assert!(matches!(view.messages.as_slice(), [only] if only.id == kept.id));
         assert!(
@@ -14315,8 +14352,7 @@ fn observer_snapshot_precedes_warning_and_reset() {
                 .iter()
                 .any(|p| matches!(p, Part::Image { .. }))
         );
-        view.chat.scroll_to_bottom(false);
-        let (_, screen) = render(&mut app, 120, 32);
+        let screen = zoom_tail(&mut app, expected_display, 120, 32);
         assert!(screen.contains("kept row"));
         assert!(!screen.contains("removed row") && !screen.contains("sample.png"));
         assert!(!screen.contains("late row"));
