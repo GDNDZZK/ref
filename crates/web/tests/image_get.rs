@@ -597,7 +597,21 @@ async fn replace_while_stalled(web: &Web, listener: &TcpListener, image: &[u8], 
 
 #[cfg(target_os = "linux")]
 async fn stop_bridge(env: &Env, web: &mut Web, stalled: bool) {
-    stop_bridge_until(env, web, stalled, None).await;
+    stop_bridge_until(env, web, stalled, None, None).await;
+}
+
+#[cfg(target_os = "linux")]
+fn stop_deadline(
+    started: Instant,
+    outer: Option<Instant>,
+    quiet_until: Option<Instant>,
+) -> Option<Instant> {
+    // Reserve the full quiet window before shortening the actual wait.
+    let local = started + STEP_TIMEOUT;
+    if outer.is_some_and(|end| started >= end) || quiet_until.is_some_and(|quiet| local >= quiet) {
+        return None;
+    }
+    Some(local.min(outer.unwrap_or(local)))
 }
 
 #[cfg(target_os = "linux")]
@@ -605,20 +619,17 @@ async fn stop_bridge_until(
     env: &Env,
     web: &mut Web,
     stalled: bool,
-    window: Option<(Instant, Instant)>,
+    outer: Option<Instant>,
+    quiet_until: Option<Instant>,
 ) {
     let pid = web.pid();
     assert!(child_pids(pid).is_empty());
     let record = env.state_dir().join(format!("web/instances/{pid}.json"));
     assert!(record.try_exists().unwrap());
     let started = Instant::now();
-    let mut deadline = started + STEP_TIMEOUT;
-    if let Some((end, quiet_until)) = window {
-        // Recheck *after* the synchronous process and record probes. Don't
-        // signal on a stale heartbeat window or renew the outer deadline.
-        assert!(started < end && deadline < quiet_until);
-        deadline = deadline.min(end);
-    }
+    let deadline = stop_deadline(started, outer, quiet_until).expect("missed stop window");
+    let now = Instant::now();
+    assert!(now < deadline && quiet_until.is_none_or(|quiet| now + STEP_TIMEOUT < quiet));
     assert!(ref_sys::terminate(pid));
     let status = before(deadline, web.wait_exit()).await;
     let elapsed = started.elapsed();
@@ -705,7 +716,7 @@ async fn stop_while_stalled(env: &Env, mut web: Web, listener: &TcpListener, ima
     };
     before(end, async {
         tokio::join!(
-            stop_bridge_until(env, &mut web, true, Some((end, quiet_until))),
+            stop_bridge_until(env, &mut web, true, Some(end), Some(quiet_until)),
             close(&mut tab.page, false),
             close(&mut worker.page, true)
         );
@@ -750,6 +761,19 @@ async fn slow_get_revocation_replacement_and_shutdown() {
     assert!(!check.contains(&(expires - Duration::from_nanos(1))));
     let complete = |at: Instant| at < anchor + STEP_TIMEOUT;
     assert!(complete(anchor) && !complete(anchor + STEP_TIMEOUT));
+    #[cfg(target_os = "linux")]
+    {
+        let local = anchor + STEP_TIMEOUT;
+        let earlier = anchor + STEP_TIMEOUT / 2;
+        let quiet = local + Duration::from_nanos(1);
+        assert!(stop_deadline(anchor, None, None) == Some(local));
+        assert!(stop_deadline(anchor, Some(quiet), None) == Some(local));
+        assert!(stop_deadline(anchor, Some(earlier), None) == Some(earlier));
+        assert!(stop_deadline(anchor, Some(earlier), Some(quiet)) == Some(earlier));
+        assert!(stop_deadline(earlier, Some(earlier), None).is_none());
+        assert!(stop_deadline(local, Some(earlier), None).is_none());
+        assert!(stop_deadline(anchor, Some(earlier), Some(local)).is_none());
+    }
 
     let env = Env::new("images-slow-get");
     let (web, listener) = start(&env, &[]).await;
@@ -2564,7 +2588,7 @@ async fn history_round(path: HistoryPath) {
                 #[cfg(target_os = "linux")]
                 {
                     tokio::join!(
-                        stop_bridge(&env, web.as_mut().unwrap(), false),
+                        stop_bridge_until(&env, web.as_mut().unwrap(), false, Some(end), None),
                         history_close(page, sid, &final_info, end)
                     );
                 }
