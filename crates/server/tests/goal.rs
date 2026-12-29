@@ -143,6 +143,175 @@ async fn goal_validation_rejects_bad_files_and_accepts_text_and_png() {
     );
 }
 
+fn hold_goal_queue(
+    hub: &Arc<ref_server::Hub>,
+    s: &Arc<ref_server::session::Session>,
+) -> tokio::sync::oneshot::Sender<()> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let started = ref_server::engine::start_custom_run(hub, s, |_, _, _| async move {
+        let _ = rx.await;
+    });
+    assert!(started.is_ok());
+    tx
+}
+
+async fn seed_goal_history(
+    hub: &Arc<ref_server::Hub>,
+    work: &Path,
+    name: &str,
+) -> (String, tokio::sync::oneshot::Sender<()>) {
+    let goal = SessionGoal {
+        text: "single-injection".into(),
+        files: vec![],
+    };
+    let s = create_with_goal(hub, work, name, Some(goal)).await;
+    s.lock().title_started = true;
+    let release = hold_goal_queue(hub, &s);
+    let conn = hello_conn(hub);
+    let mut png = std::io::Cursor::new(Vec::new());
+    let image = image::DynamicImage::new_rgb8(4, 4);
+    assert!(image.write_to(&mut png, image::ImageFormat::Png).is_ok());
+    let bytes = base64::engine::general_purpose::STANDARD.encode(png.into_inner());
+    for (text, images) in [
+        ("frozen", vec![ref_proto::ImageData::new("image/png", bytes)]),
+        ("old-text", vec![]),
+    ] {
+        let req = Request::Prompt {
+            session_id: s.id.clone(),
+            text: text.into(),
+            images,
+        };
+        assert!(call(hub, &conn, req).await["queued"] == Value::Bool(true));
+    }
+    let Ok(saved) = hub.store.load(&s.id) else {
+        panic!("seed load");
+    };
+    assert!(saved.messages.len() == 2);
+    assert!(saved.messages.iter().all(|m| m.goal_context.is_none()));
+    assert!(saved.messages[0].prompt_images()[0].image.id.is_some());
+    (s.id.clone(), release)
+}
+
+#[tokio::test]
+async fn text_only_goal_targets_only_fresh_text_once() {
+    use ref_proto::SessionEvent;
+    use ref_server::{Hub, ops};
+
+    let m = mock(Arc::new(|n, _| match n {
+        0 => Reply::Status(429, "retry".into()),
+        1 => Reply::Tools(vec![tool("c", "context_window", json!({"purpose":"check"}))]),
+        _ => Reply::Text("ok".into()),
+    }))
+    .await;
+    let cfg = config(&m.url);
+    let (initial, work) = hub(cfg.clone(), "goal-text-only");
+    let data = initial.opts.data_dir.clone();
+    let root = work.parent().expect("work root");
+    let (sid, first) = seed_goal_history(&initial, &work, "with-new").await;
+    let (other, second) = seed_goal_history(&initial, &work, "without-new").await;
+    initial.shutdown.cancel();
+    assert!(first.send(()).is_ok() && second.send(()).is_ok());
+    wait_idle(&initial.session(&sid).expect("seed session")).await;
+    wait_idle(&initial.session(&other).expect("control session")).await;
+    assert!(initial.store.close().is_ok());
+    drop(initial);
+
+    let Ok(lease) = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(data.join(".attachments.lock"))
+    else {
+        panic!("lease open");
+    };
+    assert!(lease.try_lock().is_ok());
+    let hub = Hub::new(hub_options(cfg.clone(), root));
+    let Ok(s) = ops::get_or_load(&hub, &sid).await else {
+        panic!("text-only load");
+    };
+    drop(lease);
+    s.lock().title_started = true;
+    let conn = hello_conn(&hub);
+    call(&hub, &conn, attach_request(&s, None)).await;
+    let release = hold_goal_queue(&hub, &s);
+    let send = |text: &str| Request::Prompt {
+        session_id: sid.clone(),
+        text: text.into(),
+        images: vec![],
+    };
+    let withdrawn = call(&hub, &conn, send("withdraw")).await;
+    let remove = Request::RemoveQueued {
+        session_id: sid.clone(),
+        message_id: withdrawn["message_id"].as_str().expect("withdraw id").into(),
+    };
+    assert!(call(&hub, &conn, remove).await["removed"] == Value::Bool(true));
+    let accepted = call(&hub, &conn, send("first-new")).await;
+    let queued = call(&hub, &conn, send("second-new")).await;
+    assert!(queued["queued"] == Value::Bool(true));
+    let original = s.lock().queue[0].clone();
+    assert!(original.goal_context.is_none() && accepted["message_id"] == original.id);
+    assert!(release.send(()).is_ok());
+    wait_idle(&s).await;
+    assert!(last_text(&s) == "ok" && m.count() == 3);
+    let check = |history: &[ref_proto::Message]| {
+        let count = history.iter().filter(|msg| msg.goal_context.is_some()).count();
+        assert_eq!(count, 1);
+        let fresh = &history[2];
+        assert!(fresh.goal_context.is_some() && fresh.id == original.id);
+        assert!(fresh.time == original.time && fresh.raw_text() == "first-new");
+        assert!(json!(fresh.parts) == json!(original.parts));
+        assert!(history[0].raw_text() == "frozen" && history[1].raw_text() == "old-text");
+        assert!(history[3].raw_text() == "second-new");
+    };
+    check(&messages(&s));
+    assert!(messages(&s)[0].prompt_images()[0].image.id.is_none());
+    let injected = events(&conn).into_iter().filter_map(|event| match event {
+        SessionEvent::Message { message } if message.goal_context.is_some() => Some(message.id),
+        _ => None,
+    });
+    assert!(injected.eq([original.id.as_str()]));
+    for body in m.bodies() {
+        let text = non_system(&body)
+            .iter()
+            .map(user_message_text)
+            .collect::<String>();
+        assert!(text.matches("single-injection").count() == 1);
+        assert!(text.contains("[image unavailable]"));
+        assert!(!text.contains("withdraw"));
+        let (old, goal, fresh) = (
+            text.find("old-text").expect("old"),
+            text.find("single-injection").expect("goal"),
+            text.find("first-new").expect("new"),
+        );
+        assert!(old < goal && goal < fresh);
+    }
+    call(&hub, &conn, send("later")).await;
+    wait_idle(&s).await;
+    check(&messages(&s));
+
+    // General submission isn't proof of a new RPC prompt, even with Human source.
+    let Ok(control) = ops::get_or_load(&hub, &other).await else {
+        panic!("control load");
+    };
+    control.lock().title_started = true;
+    prompt(&hub, &control, "replay");
+    wait_idle(&control).await;
+    assert!(messages(&control).iter().all(|msg| msg.goal_context.is_none()));
+    assert!(last_text(&control) == "ok");
+    ops::close_session(&hub, &s).await;
+    assert!(hub.session(&sid).is_none());
+    assert!(hub.store.close().is_ok());
+    drop(hub);
+
+    let reopened = Hub::new(hub_options(cfg, root));
+    let Ok(saved) = reopened.store.load(&sid) else {
+        panic!("shared reload");
+    };
+    check(&saved.messages);
+    assert!(saved.messages[0].prompt_images()[0].image.id.is_some());
+    assert!(reopened.store.close().is_ok());
+    assert!(std::fs::remove_dir_all(root).is_ok());
+}
+
 #[tokio::test]
 async fn first_prompt_injects_goal_text_file_and_image_without_mutating_user_parts() {
     let m = mock(Arc::new(|_, _| Reply::Text("ok".into()))).await;
@@ -185,17 +354,17 @@ async fn first_prompt_injects_goal_text_file_and_image_without_mutating_user_par
 
     let body = &m.bodies()[0];
     let first = &non_system(body)[0];
-    assert_eq!(first["role"], "user");
+    assert!(first["role"] == "user");
     let text = user_message_text(first);
-    assert!(text.contains("<session_goal>"), "{text}");
-    assert!(text.contains("Goal text"), "{text}");
-    assert!(text.contains("Spec body line"), "{text}");
-    assert!(text.contains("hello"), "{text}");
-    assert!(has_image_url(first, "image/png"), "{first:#?}");
+    assert!(text.contains("<session_goal>"));
+    assert!(text.contains("Goal text"));
+    assert!(text.contains("Spec body line"));
+    assert!(text.contains("hello"));
+    assert!(has_image_url(first, "image/png"));
 
     // Original user message parts stay clean; goal_context carries the injection.
     let msg = messages(&s)[0].clone();
-    assert_eq!(msg.raw_text(), "hello");
+    assert!(msg.raw_text() == "hello");
     assert!(msg.goal_context.is_some());
     assert_eq!(msg.goal_context.as_ref().unwrap().images.len(), 1);
 
@@ -206,7 +375,7 @@ async fn first_prompt_injects_goal_text_file_and_image_without_mutating_user_par
         .id
         .clone()
         .expect("stub id");
-    assert_eq!(stub_id, ref_proto::goal_image_id(&msg.id, 0));
+    assert!(stub_id == ref_proto::goal_image_id(&msg.id, 0));
     let fetched = call(
         &hub,
         &conn,
@@ -216,8 +385,8 @@ async fn first_prompt_injects_goal_text_file_and_image_without_mutating_user_par
         },
     )
     .await;
-    assert_eq!(fetched["image"]["mime"], "image/png");
-    assert_eq!(fetched["image"]["data"], PNG_1X1_B64);
+    assert!(fetched["image"]["mime"] == "image/png");
+    assert!(fetched["image"]["data"] == PNG_1X1_B64);
 }
 
 #[tokio::test]
@@ -242,11 +411,8 @@ async fn non_vision_model_omits_goal_image() {
 
     let first = &non_system(&m.bodies()[0])[0];
     let text = user_message_text(first);
-    assert!(
-        text.contains("[image omitted: model does not support image input]"),
-        "{text}"
-    );
-    assert!(!has_image_url(first, "image/png"), "{first:#?}");
+    assert!(text.contains("[image omitted: model does not support image input]"));
+    assert!(!has_image_url(first, "image/png"));
 }
 
 #[tokio::test]
@@ -271,8 +437,8 @@ async fn oversized_text_file_is_omitted_with_read_hint() {
 
     let first = &non_system(&m.bodies()[0])[0];
     let text = user_message_text(first);
-    assert!(text.contains("omitted=\"too_large\""), "{text}");
-    assert!(text.contains("read"), "{text}");
+    assert!(text.contains("omitted=\"too_large\""));
+    assert!(text.contains("read"));
 }
 
 #[tokio::test]
@@ -304,7 +470,7 @@ async fn compaction_rereads_goal_file_fresh_from_disk() {
     prompt(&hub, &s, "turn1");
     wait_idle(&s).await;
     let first_text = user_message_text(&non_system(&m.bodies()[0])[0]);
-    assert!(first_text.contains("version one"), "{first_text}");
+    assert!(first_text.contains("version one"));
 
     std::fs::write(&plan, "version two").unwrap();
     prompt(&hub, &s, "compact now");
@@ -312,8 +478,8 @@ async fn compaction_rereads_goal_file_fresh_from_disk() {
 
     let after_compact = non_system(&m.bodies()[2]);
     let summary_text = user_message_text(&after_compact[0]);
-    assert!(summary_text.contains("version two"), "{summary_text}");
-    assert!(!summary_text.contains("version one"), "{summary_text}");
+    assert!(summary_text.contains("version two"));
+    assert!(!summary_text.contains("version one"));
 }
 
 #[tokio::test]

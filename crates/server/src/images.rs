@@ -7,12 +7,14 @@
 //! This catches what `images.auto_resize` does not cover: MCP images, the setting turned off,
 //! and many-image requests.
 
+use crate::attachments::{self, Failure};
+use crate::convert::{ChatDraft, IMAGE_UNAVAILABLE};
 use crate::util::lock;
 use ref_llm::{ApiKind, ChatMessage, Model, Provider, Request, UserContent};
 use ref_proto::ImageData;
 use regex::Regex;
 use std::collections::HashMap;
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 
 const MANY_IMAGE_THRESHOLD: usize = 20;
 
@@ -119,7 +121,7 @@ pub(crate) fn learn(provider: &Provider, model: &Model, error: &str) -> bool {
         return false;
     }
     let new = known.min(stated);
-    tracing::info!(provider = %provider.id, ?new, "provider stated a stricter image limit; retrying with smaller images");
+    tracing::info!("provider stated a stricter image limit; retrying with smaller images");
     map.insert(provider.id.clone(), new);
     true
 }
@@ -147,6 +149,76 @@ fn images_mut(messages: &mut [ChatMessage]) -> impl Iterator<Item = &mut ImageDa
                 ChatMessage::Assistant { .. } => Box::new(std::iter::empty()),
             }
         })
+}
+
+/// Aggregate base64 budget for newly materialized attachments, before provider clamping.
+const MAX_ATTACHMENT_BASE64: usize = 96 * 1024 * 1024;
+
+/// Resolve only the human attachment slots. No worker, file access or re-encoding
+/// for ordinary text, tool images, goal images or legacy inline history.
+pub(crate) async fn prepare_attachments(
+    store: crate::store::Store,
+    draft: ChatDraft,
+    cfg: Arc<ref_config::Config>,
+    agent: Option<String>,
+) -> Result<Vec<ChatMessage>, String> {
+    use base64::Engine as _;
+
+    let ChatDraft {
+        mut messages,
+        slots,
+        scope: _,
+    } = draft;
+    if slots.is_empty() {
+        return Ok(messages);
+    }
+    attachments::work_for_model(store, move |depot| {
+        let mut remaining = MAX_ATTACHMENT_BASE64;
+        // An insertion must not move a slot we have yet to visit.
+        for slot in slots.into_iter().rev() {
+            let ChatMessage::User(parts) = &mut messages[slot.chat] else {
+                return Err(Failure::Invalid);
+            };
+            let read = depot.ok_or(Failure::Unavailable).and_then(|d| {
+                let bytes = d.read(&slot.key)?;
+                Ok((d, bytes))
+            });
+            let (depot, bytes) = match read {
+                Ok(pair) => pair,
+                Err(e @ (Failure::Busy | Failure::Limit)) => return Err(e),
+                Err(_) => {
+                    parts[slot.part] = UserContent::Text(IMAGE_UNAVAILABLE.into());
+                    continue;
+                }
+            };
+            let vision = matches!(parts[slot.part], UserContent::Image(_));
+            if vision {
+                let mut image = ImageData::new(
+                    slot.key.mime(),
+                    base64::engine::general_purpose::STANDARD.encode(bytes),
+                );
+                if cfg.images_auto_resize {
+                    image = ref_tools::imgfit::fit_image_data(&image).unwrap_or(image);
+                }
+                remaining = remaining
+                    .checked_sub(image.data.len())
+                    .ok_or(Failure::Limit)?;
+                parts[slot.part] = UserContent::Image(image);
+            }
+            if let Some(agent) = &agent
+                && let Some(uri) = depot.model_uri(&slot.key, &cfg, agent)
+            {
+                let marker = UserContent::Text(format!("![image{}]({uri})", slot.ordinal));
+                if vision {
+                    parts.insert(slot.part, marker);
+                } else {
+                    parts[slot.part] = marker;
+                }
+            }
+        }
+        Ok(messages)
+    })
+    .await
 }
 
 /// Downscales the images of `req` that break the limits known for this provider and model

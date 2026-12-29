@@ -271,12 +271,20 @@ fn ok_with_meta(text: String, meta: Value) -> ToolOutput {
 pub async fn run(hub: &Arc<Hub>, s: &Arc<Session>, name: &str, input: &Value) -> ToolOutput {
     let r = match name {
         LIST_SESSIONS => list_sessions(hub, s, input).await,
-        SEND_MESSAGE => send_message(hub, s, input),
         MESSAGE_STATUS => message_status(hub, input),
         READ_SESSION => read_session(hub, s, input).await,
-        CREATE_SESSION => create_session(hub, s, input).await,
-        RESUME_SESSION => resume_session(hub, s, input).await,
-        CLOSE_SESSION => close_session(hub, s, input).await,
+        SEND_MESSAGE | CREATE_SESSION | RESUME_SESSION | CLOSE_SESSION => {
+            let edit = match hub.update.session_edit() {
+                Ok(edit) => edit,
+                Err(e) => return ToolOutput::err(e),
+            };
+            match name {
+                SEND_MESSAGE => send_message(hub, s, input),
+                CREATE_SESSION => create_session(hub, s, input).await,
+                RESUME_SESSION => resume_session(hub, s, input).await,
+                _ => close_session(hub, s, input, &edit).await,
+            }
+        }
         _ => Err(format!("Unknown tool: {name}")),
     };
     match r {
@@ -502,13 +510,7 @@ async fn list_sessions(
     out.push_str(&format!("You are \"{me}\" (id {}).", s.id));
     Ok(ToolOutput::ok(out))
 }
-/// Deliver a peer message from `from` to `target`. Returns (message id, queued).
-pub fn deliver(
-    hub: &Arc<Hub>,
-    from: &Arc<Session>,
-    target: &Arc<Session>,
-    text: &str,
-) -> (String, bool) {
+fn peer_message(from: &Arc<Session>, text: &str) -> Message {
     let (from_name, from_id) = (from.lock().info.name.clone(), from.id.clone());
     let body = format!(
         "{}\n{text}\n{PEER_FOOTER_PREFIX} to \"{from_id}\" if a reply is needed. Do not reply only to acknowledge.]",
@@ -528,18 +530,143 @@ pub fn deliver(
     if let MessageSource::Peer { msg_id, .. } = &mut msg.source {
         *msg_id = id.clone();
     }
+    msg
+}
+
+/// Exclusive host helper. Both sessions must be current and delivery permitted;
+/// this legacy tuple has no rejection value. Tools use `try_deliver` instead.
+pub fn deliver(
+    hub: &Arc<Hub>, from: &Arc<Session>, target: &Arc<Session>, text: &str,
+) -> (String, bool) {
+    let msg = peer_message(from, text);
+    let id = msg.id.clone();
+    let to_name = target.lock().info.name.clone();
     lock(&hub.peer_msgs).insert(
         id.clone(),
         PeerRecord {
-            from_id,
+            from_id: from.id.clone(),
             to_id: target.id.clone(),
-            to_name: target.lock().info.name.clone(),
+            to_name,
             time: ref_proto::now_ms(),
             preview: preview(text, PREVIEW_CHARS),
         },
     );
     let queued = crate::engine::submit(hub, target, msg);
     (id, queued)
+}
+
+struct GoalPlan {
+    cfg: Arc<ref_config::Config>,
+    agent: String,
+    before: Option<ref_proto::SessionGoal>,
+    next: Option<ref_proto::SessionGoal>,
+}
+
+struct Receipt {
+    info: ref_proto::SessionInfo,
+    sent: Option<(String, bool)>,
+    save_unconfirmed: bool,
+}
+
+impl Receipt {
+    fn warn(&self, out: &mut String) {
+        if self.save_unconfirmed {
+            out.push_str(" Accepted, but saving could not be confirmed.");
+        }
+    }
+}
+
+/// The caller holds its edit ticket. No lock on a connection, the registry
+/// or the message ledger may be held while acquiring the two sessions.
+fn try_deliver(
+    hub: &Arc<Hub>, from: &Arc<Session>, target: &Arc<Session>, msg: Option<Message>,
+    text: Option<&str>, report: bool, goal: Option<GoalPlan>,
+) -> Result<Receipt, String> {
+    const REJECTED: &str = "Message was not accepted.";
+    let preview = text.map(|t| preview(t, PREVIEW_CHARS));
+    let (mut sender, mut st) = match from.id.cmp(&target.id) {
+        std::cmp::Ordering::Less => (Some(from.lock()), target.lock()),
+        std::cmp::Ordering::Greater => {
+            let target = target.lock();
+            (Some(from.lock()), target)
+        }
+        _ if Arc::ptr_eq(from, target) && msg.is_none() => (None, target.lock()),
+        _ => return Err(REJECTED.into()),
+    };
+    let caller = sender.as_deref().unwrap_or(&st);
+    for (session, state) in [(from, caller), (target, &*st)] {
+        if crate::api::editable(hub, session, state).is_err() || state.handoff_queue.is_some()
+            || state.writable_from().is_none()
+        {
+            return Err(REJECTED.into());
+        }
+    }
+    if let Some(plan) = &goal
+        && (st.info.goal != plan.before || st.info.agent != plan.agent || !Arc::ptr_eq(&plan.cfg, &st.cfg))
+    {
+        return Err(REJECTED.into());
+    }
+    let accepted = if let Some(msg) = msg {
+        let (MessageSource::Peer { from_id, from_name, .. } | MessageSource::Spawn { from_id, from_name }) = &msg.source else {
+            return Err(REJECTED.into());
+        };
+        if *from_id != from.id || *from_name != caller.info.name {
+            return Err(REJECTED.into());
+        }
+        let record = preview.map(|preview| PeerRecord {
+            from_id: from.id.clone(), to_id: target.id.clone(), to_name: st.info.name.clone(),
+            time: ref_proto::now_ms(), preview,
+        });
+        let id = msg.id.clone();
+        let accepted = crate::engine::submit_peer_locked(hub, target, &mut st, msg, record)?;
+        if report && let Some(sender) = &mut sender {
+            sender.reported = true;
+        }
+        Some((id, accepted))
+    } else {
+        None
+    };
+    drop(sender);
+    let changed = goal.is_some() || accepted.is_some();
+    if let Some(plan) = goal {
+        st.info.goal = plan.next;
+        if st.info.goal.is_some() { st.force_persist = true; }
+        hub.emit_info(&st);
+    }
+    let sent = accepted.map(|(id, accepted)| {
+        let queued = accepted.queued;
+        crate::engine::announce_peer_locked(hub, target, &mut st, accepted);
+        (id, queued)
+    });
+    let save_unconfirmed = changed && !crate::ops::persist_locked(hub, target, &st, false);
+    Ok(Receipt { info: st.info.clone(), sent, save_unconfirmed })
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn rejected_peer_does_not_report_or_record() {
+    let (hub, a) = crate::ops::tests::fixture(false).await;
+    let mut info = a.info();
+    info.id = "sender".into();
+    let from = Session::new(info, vec![], Default::default(), false, false);
+    hub.insert_session(from.clone());
+    let send = |target: &Arc<Session>| {
+        try_deliver(&hub, &from, target, Some(peer_message(&from, "fixture")), Some("fixture"), true, None)
+    };
+    let owner = hub.begin_delete(&a.id).unwrap_or_else(|_| panic!("reserve"));
+    assert!(send(&a).is_err());
+    drop(owner);
+    crate::ops::close_session(&hub, &a).await;
+    let b = crate::ops::get_or_load(&hub, &a.id).await.unwrap_or_else(|_| panic!("load"));
+    assert!(send(&a).is_err());
+    assert!(!from.lock().reported && lock(&hub.peer_msgs).is_empty());
+    assert!(crate::engine::start_custom_run(&hub, &b, |_, _, _| async {}).is_ok());
+    let receipt = send(&b).unwrap_or_else(|_| panic!("send"));
+    assert!(matches!(receipt.sent, Some((_, true))) && from.lock().reported);
+    assert_eq!(lock(&hub.peer_msgs).len(), 1);
+    assert_eq!(b.lock().queue.len(), 1);
+    b.lock().queue.clear();
+    assert!(crate::engine::wait_idle(&b, crate::ops::SESSION_STOP_WAIT).await);
 }
 
 fn send_message(hub: &Arc<Hub>, s: &Arc<Session>, input: &Value) -> Result<ToolOutput, String> {
@@ -552,13 +679,14 @@ fn send_message(hub: &Arc<Hub>, s: &Arc<Session>, input: &Value) -> Result<ToolO
         return Err(format!("Error: message exceeds {MAX_MESSAGE_BYTES} bytes."));
     }
     let target = resolve(hub, to, Some(&s.id))?;
-    let (id, queued) = deliver(hub, s, &target, text);
-    s.lock().reported = true;
-    let name = target.lock().info.name.clone();
+    let receipt = try_deliver(hub, s, &target, Some(peer_message(s, text)), Some(text), true, None)?;
+    let (id, queued) = receipt.sent.as_ref().expect("sent message");
+    let name = &receipt.info.name;
     let mut out = format!("Delivered to \"{name}\" ({}). Message id {id}.", target.id);
-    if queued {
+    if *queued {
         out.push_str(" They are busy; it will be read after their current step.");
     }
+    receipt.warn(&mut out);
     Ok(ok_with_meta(
         out,
         json!({ "session_id": target.id, "message_id": id }),
@@ -898,8 +1026,9 @@ async fn create_session(
         vec![],
     );
     let msg_id = msg.id.clone();
-    crate::engine::submit(hub, &child, msg);
-    let cname = child.lock().info.name.clone();
+    let receipt = try_deliver(hub, s, &child, Some(msg), None, false, None)
+        .map_err(|_| "Session may have been created; check it before retrying the prompt.")?;
+    let cname = &receipt.info.name;
     let mut out = format!(
         "Created session \"{cname}\" (id {}) with agent {agent} in {cwd}. It runs in the background",
         child.id
@@ -909,6 +1038,7 @@ async fn create_session(
     } else {
         out.push('.');
     }
+    receipt.warn(&mut out);
     Ok(ok_with_meta(
         out,
         with_bound_goal_files(
@@ -918,16 +1048,16 @@ async fn create_session(
     ))
 }
 
-fn apply_resume_goal(
+fn plan_resume_goal(
     hub: &Arc<Hub>,
     target: &Arc<Session>,
     caller_cfg: &ref_config::Config,
     caller_agent: &str,
     caller_cwd: &str,
     update: ref_proto::GoalUpdate,
-) -> Result<bool, String> {
+) -> Result<Option<GoalPlan>, String> {
     if update.is_empty() {
-        return Ok(false);
+        return Ok(None);
     }
     let (target_cfg, target_agent, current) = {
         let st = target.lock();
@@ -963,16 +1093,7 @@ fn apply_resume_goal(
             crate::goal::check_read_permissions(&target_cfg, &target_agent, &added)?;
         }
     }
-    {
-        let mut st = target.lock();
-        st.info.goal = next;
-        if st.info.goal.is_some() {
-            st.force_persist = true;
-        }
-        hub.emit_info(&st);
-    }
-    crate::ops::persist(hub, target);
-    Ok(true)
+    Ok(Some(GoalPlan { cfg: target_cfg, agent: target_agent, before: current, next }))
 }
 
 async fn resume_session(
@@ -1016,81 +1137,48 @@ async fn resume_session(
         files: crate::goal::parse_opt_files(input, "goal_files")?,
     };
     let files_requested = goal_update.files.is_some();
-    if let Some(target) = resolve_live(hub, q, None)? {
-        if prompt.is_some() && target.id == s.id {
-            return Err("Error: that is your own session; choose another session.".into());
-        }
-        let (name, status) = {
-            let st = target.lock();
-            (st.info.name.clone(), st.info.status.clone())
-        };
-        let mut out = format!(
-            "Session \"{name}\" (id {}) is already live (status: {}).",
-            target.id,
-            status_word(&status),
-        );
-        if apply_resume_goal(hub, &target, &caller_cfg, &agent, &caller_cwd, goal_update)? {
-            out.push_str(" Updated goal.");
-        }
-        let bound_files = files_requested.then(|| {
-            target
-                .lock()
-                .info
-                .goal
-                .as_ref()
-                .map_or_else(Vec::new, |g| g.files.clone())
-        });
-        let meta = if let Some(text) = prompt {
-            let (msg_id, queued) = deliver(hub, s, &target, text);
-            out.push_str(&format!(" Delivered prompt (message id {msg_id})."));
-            if queued {
-                out.push_str(" They are busy; it will be read after their current step.");
-            }
-            json!({ "session_id": target.id, "message_id": msg_id })
-        } else {
-            json!({ "session_id": target.id })
-        };
-        return Ok(ok_with_meta(out, with_bound_goal_files(meta, bound_files)));
-    }
-    let store = hub.store.clone();
-    let q_owned = q.to_string();
-    let id = tokio::task::spawn_blocking(move || resolve_history_id(&store, &q_owned))
-        .await
-        .map_err(|e| format!("finding history session failed: {e}"))??;
-    let resumed = crate::ops::get_or_load(hub, &id).await?;
-    let (name, r_agent, cwd) = {
-        let st = resumed.lock();
-        (
-            st.info.name.clone(),
-            st.info.agent.clone(),
-            st.info.cwd.clone(),
-        )
+    let (target, was_live) = if let Some(target) = resolve_live(hub, q, None)? {
+        (target, true)
+    } else {
+        let store = hub.store.clone();
+        let q_owned = q.to_string();
+        let id = tokio::task::spawn_blocking(move || resolve_history_id(&store, &q_owned))
+            .await
+            .map_err(|_| "Finding history session failed.")??;
+        (crate::ops::get_or_load(hub, &id).await?, false)
     };
-    let mut out = format!(
-        "Resumed session \"{name}\" (id {}) (agent {r_agent}, cwd {cwd}).",
-        resumed.id
-    );
-    if apply_resume_goal(hub, &resumed, &caller_cfg, &agent, &caller_cwd, goal_update)? {
+    if prompt.is_some() && target.id == s.id {
+        return Err("Error: that is your own session; choose another session.".into());
+    }
+    let goal = plan_resume_goal(hub, &target, &caller_cfg, &agent, &caller_cwd, goal_update)?;
+    let changed = goal.is_some();
+    let msg = prompt.map(|text| peer_message(s, text));
+    let receipt = try_deliver(hub, s, &target, msg, prompt, false, goal)
+        .map_err(|_| "Session may have resumed; check it before retrying.")?;
+    let info = &receipt.info;
+    let mut out = if was_live {
+        format!("Session \"{}\" (id {}) is already live (status: {}).",
+            info.name, target.id, status_word(&info.status))
+    } else {
+        format!("Resumed session \"{}\" (id {}) (agent {}, cwd {}).",
+            info.name, target.id, info.agent, info.cwd)
+    };
+    if changed {
         out.push_str(" Updated goal.");
     }
     let bound_files = files_requested.then(|| {
-        resumed
-            .lock()
-            .info
-            .goal
-            .as_ref()
-            .map_or_else(Vec::new, |g| g.files.clone())
+        info.goal.as_ref().map_or_else(Vec::new, |g| g.files.clone())
     });
-    let meta = if let Some(text) = prompt {
-        let (msg_id, queued) = deliver(hub, s, &resumed, text);
+    let meta = if let Some((msg_id, queued)) = &receipt.sent {
         out.push_str(&format!(" Delivered prompt (message id {msg_id})."));
-        if queued {
+        if *queued {
             out.push_str(" They are busy; it will be read after their current step.");
         }
-        json!({ "session_id": resumed.id, "message_id": msg_id })
+        json!({ "session_id": target.id, "message_id": msg_id })
     } else {
-        json!({ "session_id": resumed.id })
+        json!({ "session_id": target.id })
     };
+    receipt.warn(&mut out);
     Ok(ok_with_meta(out, with_bound_goal_files(meta, bound_files)))
 }
 
@@ -1098,19 +1186,12 @@ async fn close_session(
     hub: &Arc<Hub>,
     s: &Arc<Session>,
     input: &Value,
+    edit: &crate::update::SessionEdit,
 ) -> Result<ToolOutput, String> {
     let q = str_arg(input, "session")?;
     let target = resolve(hub, q, Some(&s.id))?;
-    let (name, attached) = {
-        let st = target.lock();
-        (st.info.name.clone(), st.info.attached)
-    };
-    if attached > 0 {
-        return Err(format!(
-            "Cannot close \"{name}\": it is a foreground session (a user is attached)."
-        ));
-    }
-    crate::ops::close_session(hub, &target).await;
+    let name = target.lock().info.name.clone();
+    crate::ops::close_peer_in_edit(hub, &target, edit).await?;
     Ok(ok_with_meta(
         format!(
             "Closed session \"{name}\" ({}). It remains in history.",
@@ -1229,6 +1310,7 @@ fn cmd_name(hub: &Arc<Hub>, s: &Arc<Session>, args: &str) -> Result<String, Stri
     }
     {
         let mut st = s.lock();
+        crate::api::editable(hub, s, &st).map_err(|e| e.message)?;
         st.info.name = name.clone();
         hub.emit_info(&st);
     }

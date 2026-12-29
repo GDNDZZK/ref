@@ -1,8 +1,10 @@
 //! Context compaction: model-generated summary (manual / automatic / overflow) or a
 //! summary supplied by the model via `compact_context`.
 
+use crate::convert::ErrorScope;
 use crate::engine::{
-    ABORTED, JITTER_FRACTION, Prep, backoff, effective_retry_after, retry_max_delay,
+    ABORTED, JITTER_FRACTION, Prep, backoff, effective_retry_after, log_reason, public_error,
+    retry_max_delay, snapshot_scope,
 };
 use crate::hub::Hub;
 use crate::session::{Session, user_message};
@@ -89,6 +91,13 @@ pub(crate) fn estimate_tokens(
     (bytes / BYTES_PER_TOKEN) as u64
 }
 
+fn check_insertion(st: &crate::session::SessionState, at: usize) -> Result<(), String> {
+    if st.text_base.conflicted() || st.writable_from().is_none_or(|first| at < first) {
+        return Err("Cannot insert a summary into read-only history.".into());
+    }
+    Ok(())
+}
+
 /// Insert a compaction summary message at `at` (clamped; `None` = append). The transcript
 /// is never shortened: everything before the summary stays visible but is no longer sent
 /// to the model. Messages after `at` (e.g. the prompt being answered) remain in context.
@@ -98,16 +107,18 @@ pub(crate) fn insert_summary(
     prep: &Prep,
     summary: &str,
     at: Option<usize>,
-) {
+) -> Result<(), String> {
     let mut st = s.lock();
+    let len = st.messages.len();
+    let at = at.unwrap_or(len).min(len);
+    check_insertion(&st, at)?;
     let msg = user_message(
         MessageSource::Compaction,
         summary_text(summary, &st.info.todos),
         vec![],
     );
-    let len = st.messages.len();
-    let at = at.unwrap_or(len).min(len);
     st.messages.insert(at, msg.clone());
+    st.fresh_goal_text = None;
     if at == len {
         hub.emit_message(&s.id, &msg);
     } else {
@@ -124,6 +135,7 @@ pub(crate) fn insert_summary(
     // Rebuild the system prompt on the next request (fresh instructions); still stable afterwards.
     st.system = None;
     hub.emit_info(&st);
+    Ok(())
 }
 
 /// Index after the last assistant message, if there is one in the effective context
@@ -156,6 +168,7 @@ pub(crate) async fn compact(
     s: &Arc<Session>,
     prep: &Prep,
     cancel: &CancellationToken,
+    inherited: ErrorScope,
 ) -> Result<(), String> {
     // Summarize everything up to the last assistant message; trailing user messages
     // (the prompt being answered) are kept verbatim after the summary.
@@ -164,13 +177,14 @@ pub(crate) async fn compact(
         let Some(upto) = compactable_upto(&st.messages) else {
             return Err("Nothing to compact.".into());
         };
+        check_insertion(&st, upto)?;
         let prev = st.info.status.clone();
         hub.set_status(&mut st, SessionStatus::Compacting);
         (prev, upto)
     };
-    let res = summarize(hub, s, prep, upto, cancel).await;
-    hub.emit(
-        &s.id,
+    let res = summarize(hub, s, prep, upto, cancel, inherited).await;
+    hub.emit_from(
+        s,
         SessionEvent::CompactionStream {
             reset: false,
             text_delta: String::new(),
@@ -180,10 +194,11 @@ pub(crate) async fn compact(
             done: true,
         },
     );
-    if let Ok(summary) = &res {
-        insert_summary(hub, s, prep, summary, Some(upto));
+    let res = res.and_then(|summary| {
+        insert_summary(hub, s, prep, &summary, Some(upto))?;
         crate::ops::persist(hub, s);
-    }
+        Ok(())
+    });
     {
         let mut st = s.lock();
         let back = if matches!(prev_status, SessionStatus::Idle) {
@@ -193,7 +208,7 @@ pub(crate) async fn compact(
         };
         hub.set_status(&mut st, back);
     }
-    res.map(|_| ())
+    res
 }
 
 /// Model, provider and system prompt for a compaction request: the hidden `compaction`
@@ -245,22 +260,19 @@ async fn summarize(
     prep: &Prep,
     upto: usize,
     cancel: &CancellationToken,
+    inherited: ErrorScope,
 ) -> Result<String, String> {
     let cs = setup(prep)?;
-    let history: Vec<ref_proto::Message> = {
+    let options = crate::engine::option_scope(&cs.provider, &cs.model);
+    let (history, mut scope) = {
         let st = s.lock();
-        st.messages[..upto.min(st.messages.len())].to_vec()
+        let (history, tail) = st.messages.split_at(upto.min(st.messages.len()));
+        let mut scope = inherited.join(snapshot_scope(&st, options));
+        for msg in tail {
+            scope = scope.join(ErrorScope::message(msg));
+        }
+        (history.to_vec(), scope)
     };
-    let mut req = ref_llm::Request {
-        system: cs.system.clone(),
-        messages: crate::convert::to_chat(&history, cs.model.images),
-        tools: vec![],
-        session_id: s.id.clone(),
-    };
-    req.messages.push(ChatMessage::User(vec![UserContent::Text(
-        SUMMARY_REQUEST.into(),
-    )]));
-    let mut req = crate::images::clamp_request(req, &cs.provider, &cs.model).await;
     let max = retry_max_delay(&prep.cfg);
     let mut attempt = 0u32;
     let mut clipped = false;
@@ -268,12 +280,35 @@ async fn summarize(
     let retry_now = s.lock().run.as_ref().map(|r| r.retry_now.clone());
     let mut current_note: Option<String> = None;
     loop {
+        // Re-read the original bindings on every attempt, never a previous clamp's
+        // output. The compaction agent receives no host-injected paths.
+        let draft = crate::convert::draft(&history, cs.model.images);
+        scope = scope.join(draft.scope);
+        let mut messages =
+            crate::images::prepare_attachments(hub.store.clone(), draft, prep.cfg.clone(), None)
+                .await?;
+        if cancel.is_cancelled() {
+            return Err(ABORTED.into());
+        }
+        messages.push(ChatMessage::User(vec![UserContent::Text(
+            SUMMARY_REQUEST.into(),
+        )]));
+        let req = ref_llm::Request {
+            system: cs.system.clone(),
+            messages,
+            tools: vec![],
+            session_id: s.id.clone(),
+        };
+        let mut req = crate::images::clamp_request(req, &cs.provider, &cs.model).await;
+        if clipped {
+            clip_outputs(&mut req.messages, OVERFLOW_CLIP_BYTES);
+        }
         {
             let mut st = s.lock();
             hub.set_status(&mut st, SessionStatus::Compacting);
         }
-        hub.emit(
-            &s.id,
+        hub.emit_from(
+            s,
             SessionEvent::CompactionStream {
                 reset: true,
                 text_delta: String::new(),
@@ -297,8 +332,8 @@ async fn summarize(
                 }
                 match block_kinds.get(index).and_then(|k| k.as_ref()) {
                     Some(BlockKind::Reasoning) => {
-                        hub.emit(
-                            &s.id,
+                        hub.emit_from(
+                            s,
                             SessionEvent::CompactionStream {
                                 reset: false,
                                 text_delta: String::new(),
@@ -310,8 +345,8 @@ async fn summarize(
                         );
                     }
                     Some(BlockKind::Text) | None => {
-                        hub.emit(
-                            &s.id,
+                        hub.emit_from(
+                            s,
                             SessionEvent::CompactionStream {
                                 reset: false,
                                 text_delta: text,
@@ -327,6 +362,10 @@ async fn summarize(
             }
             StreamEvent::BlockEnd { .. } | StreamEvent::Usage(_) => {}
         };
+        if cancel.is_cancelled() {
+            return Err(ABORTED.into());
+        }
+        crate::engine::check_request(hub, s, &s.lock(), prep)?;
         match ref_llm::stream(&cs.provider, &cs.model, &req, cancel, &mut sink).await {
             Ok(resp) => {
                 let text: String = resp
@@ -343,27 +382,31 @@ async fn summarize(
                 }
                 return Ok(text.trim().to_string());
             }
-            Err(e) if e.cancelled || cancel.is_cancelled() => return Err(ABORTED.into()),
-            // The provider stated a stricter image limit (recorded by `learn`): clamp again and resend.
-            Err(e) if crate::images::learn(&cs.provider, &cs.model, &e.message) => {
-                req = crate::images::clamp_request(req, &cs.provider, &cs.model).await;
-                current_note = Some(
-                    "Provider rejected image count; adjusting image limit and retrying…".into(),
-                );
-            }
-            Err(e) if e.context_overflow => {
-                if clipped {
-                    return Err(format!("history too large to summarize: {}", e.message));
+            Err(raw) => {
+                if raw.cancelled || cancel.is_cancelled() {
+                    return Err(ABORTED.into());
                 }
-                clipped = true;
-                clip_outputs(&mut req.messages, OVERFLOW_CLIP_BYTES);
-                current_note = Some(
-                    "History exceeded context limit; clipping oversized tool outputs and retrying…"
-                        .into(),
-                );
-            }
-            Err(e) if !e.retryable => return Err(e.message),
-            Err(e) => {
+                if crate::images::learn(&cs.provider, &cs.model, &raw.message) {
+                    current_note = Some(
+                        "Provider rejected image count; adjusting image limit and retrying…".into(),
+                    );
+                    continue;
+                }
+                let e = public_error(raw, scope);
+                if e.context_overflow {
+                    if clipped {
+                        return Err(format!("history too large to summarize: {}", e.message));
+                    }
+                    clipped = true;
+                    current_note = Some(
+                        "History exceeded context limit; clipping oversized tool outputs and retrying…"
+                            .into(),
+                    );
+                    continue;
+                }
+                if !e.retryable {
+                    return Err(e.message);
+                }
                 attempt += 1;
                 if let Some(limit) = hub.opts.retry_limit
                     && attempt >= limit
@@ -377,7 +420,7 @@ async fn summarize(
                     effective_retry_after(&prep.cfg, &e.retry_hints),
                     rand::random_range(-JITTER_FRACTION..=JITTER_FRACTION),
                 );
-                tracing::warn!(session = %s.id, "compaction request failed ({}); retrying in {:?}", e.message, d);
+                tracing::warn!(session = %s.id, reason = %log_reason(&e), ?d, "retrying compaction");
                 if let Some(notify) = &retry_now {
                     let _ = futures_util::FutureExt::now_or_never(notify.notified());
                 }
@@ -417,8 +460,8 @@ pub async fn manual(hub: Arc<Hub>, s: Arc<Session>, cancel: CancellationToken) {
     let prep = match crate::engine::prepare(&hub, &s, &cancel).await {
         Ok(p) => p,
         Err(e) => {
-            hub.emit(
-                &s.id,
+            hub.emit_from(
+                &s,
                 SessionEvent::Error {
                     text: format!("Compaction failed: {e}"),
                 },
@@ -426,9 +469,9 @@ pub async fn manual(hub: Arc<Hub>, s: Arc<Session>, cancel: CancellationToken) {
             return;
         }
     };
-    if let Err(e) = compact(&hub, &s, &prep, &cancel).await {
-        hub.emit(
-            &s.id,
+    if let Err(e) = compact(&hub, &s, &prep, &cancel, ErrorScope::Plain).await {
+        hub.emit_from(
+            &s,
             SessionEvent::Error {
                 text: format!("Compaction failed: {e}"),
             },

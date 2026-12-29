@@ -190,6 +190,136 @@ fn animated_webp() -> Vec<u8> {
     bytes
 }
 
+fn disposal_apng(metadata: bool) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    let mut encoder = png::Encoder::new(&mut bytes, 2, 2);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_compression(png::Compression::NoCompression);
+    encoder.set_animated(2, 3).unwrap();
+    if metadata {
+        encoder
+            .add_text_chunk("Note".into(), "beacon".into())
+            .unwrap();
+    }
+    let mut writer = encoder.write_header().unwrap();
+    writer.set_dispose_op(png::DisposeOp::Background).unwrap();
+    writer.set_frame_delay(1, 3).unwrap();
+    let mut first = [255, 0, 0, 255].repeat(4);
+    first[12..].copy_from_slice(&[37, 42, 17, 0]);
+    writer.write_image_data(&first).unwrap();
+    writer.set_frame_delay(9, 0).unwrap();
+    writer.set_frame_dimension(1, 1).unwrap();
+    writer.write_image_data(&[0, 0, 255, 255]).unwrap();
+    writer.finish().unwrap();
+    bytes
+}
+
+fn disposal_webp(metadata: bool, last_ms: u32) -> Vec<u8> {
+    use image::{Rgba, RgbaImage};
+
+    let mut bytes = b"RIFF\0\0\0\0WEBPVP8X\x0a\0\0\0\x12\0\0\0\x01\0\0\x01\0\0".to_vec();
+    bytes.extend_from_slice(b"ANIM\x06\0\0\0\0\0\0\0\x03\0");
+    let mut red = RgbaImage::from_pixel(2, 2, Rgba([255, 0, 0, 255]));
+    red.put_pixel(1, 1, Rgba([37, 42, 17, 0]));
+    let blue = RgbaImage::from_pixel(1, 1, Rgba([0, 0, 255, 255]));
+    for (pixels, delay, flags) in [(red, 125, 3), (blue, last_ms, 2)] {
+        let edge = (pixels.width() - 1) as u8;
+        let mut still = Cursor::new(Vec::new());
+        DynamicImage::ImageRgba8(pixels)
+            .write_to(&mut still, ImageFormat::WebP)
+            .unwrap();
+        let payload = &still.get_ref()[12..];
+        bytes.extend_from_slice(b"ANMF");
+        bytes.extend_from_slice(&((16 + payload.len()) as u32).to_le_bytes());
+        bytes.extend_from_slice(&[0, 0, 0, 0, 0, 0, edge, 0, 0, edge, 0, 0]);
+        bytes.extend_from_slice(&delay.to_le_bytes()[..3]);
+        bytes.push(flags);
+        bytes.extend_from_slice(payload);
+    }
+    if metadata {
+        bytes[20] |= 0x0c;
+        bytes.extend_from_slice(b"EXIF\x06\0\0\0beaconXMP \x06\0\0\0beacon");
+    }
+    let len = (bytes.len() - 8) as u32;
+    bytes[4..8].copy_from_slice(&len.to_le_bytes());
+    bytes
+}
+
+fn check_animation_copy(input: &[u8], times: [(u32, u32); 2]) {
+    use image::codecs::png::PngDecoder;
+    use image::metadata::LoopCount;
+
+    let image = observer_attachment(input).unwrap();
+    assert_eq!(image.mime, "image/png");
+    assert!(image.id.is_none() && image.size.is_none());
+    let bytes = STANDARD.decode(image.data).unwrap();
+    assert!(!bytes.windows(6).any(|w| w == b"beacon"));
+    let mut chunks = &bytes[8..];
+    let mut controls = 0;
+    while !chunks.is_empty() {
+        let len = u32::from_be_bytes(chunks[..4].try_into().unwrap()) as usize;
+        let body = &chunks[8..8 + len];
+        match &chunks[4..8] {
+            b"fcTL" => {
+                controls += 1;
+                assert!(body[4..12] == [0, 0, 0, 2, 0, 0, 0, 2]);
+                assert!(body[12..20] == [0; 8] && body[24..] == [0, 0]);
+            }
+            b"IDAT" | b"fdAT" => assert!(!input.windows(len).any(|w| w == body)),
+            b"IHDR" | b"acTL" | b"IEND" => {}
+            _ => panic!("unexpected output chunk"),
+        }
+        chunks = &chunks[len + 12..];
+    }
+    assert_eq!(controls, 2);
+    let decoder = PngDecoder::new(Cursor::new(bytes)).unwrap().apng().unwrap();
+    assert!(matches!(decoder.loop_count(), LoopCount::Finite(n) if n.get() == 3));
+    let mut frames = decoder.into_frames();
+    for (index, (num, den)) in times.into_iter().enumerate() {
+        let frame = frames.next().unwrap().unwrap();
+        assert_eq!(frame.delay(), image::Delay::from_numer_denom_ms(num, den));
+        let mut expected = [0; 16];
+        if index == 0 {
+            expected[..12].copy_from_slice(&[255, 0, 0, 255].repeat(3));
+        } else {
+            expected[..4].copy_from_slice(&[0, 0, 255, 255]);
+        }
+        assert!(frame.buffer().as_raw().as_slice() == expected);
+    }
+    assert!(frames.next().is_none());
+}
+
+#[test]
+fn observer_animation_rebuilds_pixels() {
+    for metadata in [false, true] {
+        check_animation_copy(&disposal_apng(metadata), [(1000, 3), (90, 1)]);
+        check_animation_copy(&disposal_webp(metadata, 70_000), [(125, 1), (70_000, 1)]);
+    }
+    for (count, error) in [(0_u32, InvalidImage), (1, InvalidImage), (9000, Limit)] {
+        let mut apng = disposal_apng(false);
+        let ctl = apng.windows(4).position(|w| w == b"acTL").unwrap();
+        apng[ctl + 4..ctl + 8].copy_from_slice(&count.to_be_bytes());
+        let mut crc = flate2::Crc::new();
+        crc.update(&apng[ctl..ctl + 12]);
+        apng[ctl + 12..ctl + 16].copy_from_slice(&crc.sum().to_be_bytes());
+        assert_eq!(observer_attachment(&apng).err(), Some(error));
+    }
+    let mut apng = disposal_apng(false);
+    let last = apng.windows(4).rposition(|w| w == b"fdAT").unwrap();
+    apng[last + 8] ^= 1;
+    assert!(matches!(observer_attachment(&apng), Err(InvalidImage)));
+    let mut webp = disposal_webp(false, 100);
+    let last = webp.windows(4).rposition(|w| w == b"VP8L").unwrap();
+    webp[last + 8] ^= 1;
+    assert!(matches!(observer_attachment(&webp), Err(InvalidImage)));
+    let too_long = disposal_webp(false, 65_537);
+    assert!(matches!(observer_attachment(&too_long), Err(Limit)));
+    assert!(matches!(
+        observer_attachment(&vec![0; MAX_BYTES + 1]),
+        Err(Limit)
+    ));
+}
+
 #[test]
 fn decode_limits() {
     use decode::decode_preview;

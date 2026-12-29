@@ -40,6 +40,9 @@ fn take_open(st: &mut SessionState) -> Option<AgentSwitch> {
         return Some(note);
     };
     let at = st.find_message(id)?;
+    if at < st.writable_from()? {
+        return None;
+    }
     let busy = st.run.is_some();
     let answered = st.messages[at + 1..]
         .iter()

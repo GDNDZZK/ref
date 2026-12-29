@@ -128,8 +128,9 @@ pub(crate) fn data_values(data: &str) -> Vec<Value> {
         .filter(|l| !l.is_empty() && *l != "[DONE]")
         .filter_map(|l| match serde_json::from_str(l) {
             Ok(v) => Some(v),
-            Err(e) => {
-                tracing::debug!(line = l, error = %e, "skipping unparseable SSE data line");
+            Err(_) => {
+                // A malformed line can echo private request data.
+                tracing::debug!("skipping unparseable SSE data line");
                 None
             }
         })
@@ -144,6 +145,9 @@ pub(crate) fn is_done(data: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fmt::Debug;
+    use std::sync::{Arc, Mutex};
+    use tracing::{Event, Metadata, Subscriber, field::Field, span};
 
     fn ev(event: &str, data: &str) -> SseEvent {
         SseEvent {
@@ -216,5 +220,49 @@ mod tests {
         assert_eq!(vals.len(), 2);
         assert!(data_values("[DONE]").is_empty());
         assert_eq!(data_values("{\"x\":\n1}").len(), 1);
+    }
+
+    struct EventLog(Arc<Mutex<Vec<String>>>);
+
+    impl Subscriber for EventLog {
+        fn enabled(&self, meta: &Metadata<'_>) -> bool {
+            meta.is_event()
+        }
+
+        fn new_span(&self, _: &span::Attributes<'_>) -> span::Id {
+            unreachable!("spans disabled")
+        }
+
+        fn record(&self, _: &span::Id, _: &span::Record<'_>) {}
+        fn record_follows_from(&self, _: &span::Id, _: &span::Id) {}
+        fn enter(&self, _: &span::Id) {}
+        fn exit(&self, _: &span::Id) {}
+
+        fn event(&self, event: &Event<'_>) {
+            let level = event.metadata().level();
+            let mut log = self.0.lock().unwrap();
+            event.record(&mut |field: &Field, value: &dyn Debug| {
+                log.push(format!("{level} {}={value:?}", field.name()));
+            });
+        }
+    }
+
+    #[test]
+    fn invalid_line_does_not_hide_next_value() {
+        let frame = b"data: SSE_ECHO_MARKER\ndata: {\"ok\":true}\ndata: [DONE]\n\n";
+        let events = SseParser::default().push(frame);
+        assert!(events.len() == 1, "unexpected SSE framing");
+        let data = &events[0].data;
+        assert!(data.contains("SSE_ECHO_MARKER"), "missing SSE fixture");
+
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let values = tracing::subscriber::with_default(EventLog(log.clone()), || data_values(data));
+        let expected = serde_json::json!({"ok": true});
+        assert!(values == [expected], "lost SSE value");
+        assert!(is_done(data), "lost SSE terminator");
+        assert!(
+            log.lock().unwrap().as_slice() == ["DEBUG message=skipping unparseable SSE data line"],
+            "unexpected SSE diagnostic"
+        );
     }
 }

@@ -13,9 +13,6 @@ static BUILD_STAMP: [u8; 176] = ref_win_install::build_stamp(
     ref_server::update::install::windows_target(),
 );
 
-/// How long to wait for sessions to be saved on shutdown.
-const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(15);
-
 /// How long to wait for runtime tasks to finish before the process exits.
 const RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -351,12 +348,7 @@ async fn serve(
     }
     hub.shutdown.cancel();
     tracing::info!("shutting down");
-    if tokio::time::timeout(SHUTDOWN_TIMEOUT, ops::shutdown_all(&hub))
-        .await
-        .is_err()
-    {
-        tracing::warn!("saving the sessions timed out; some may not have been saved");
-    }
+    ops::shutdown_all(&hub).await;
     if let Err(e) = std::fs::remove_file(&inst_file)
         && e.kind() != std::io::ErrorKind::NotFound
     {
@@ -416,12 +408,7 @@ async fn serve_mock(port: Option<u16>, idle_timeout: Option<i64>) -> anyhow::Res
         name = signals.recv() => tracing::info!("{name}"),
     }
     hub.shutdown.cancel();
-    if tokio::time::timeout(SHUTDOWN_TIMEOUT, ops::shutdown_all(&hub))
-        .await
-        .is_err()
-    {
-        tracing::warn!("saving the sessions timed out; some may not have been saved");
-    }
+    ops::shutdown_all(&hub).await;
     mock.running.task.abort();
     tracing::info!("bye");
     Ok(())

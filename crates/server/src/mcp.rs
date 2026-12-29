@@ -7,6 +7,8 @@ use ref_proto::{MCP_CONNECTED, MCP_CONNECTING, MCP_DISABLED, MCP_FAILED};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use tokio_util::sync::CancellationToken;
 /// How long `close_all` waits for one server to close.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(3);
@@ -66,6 +68,14 @@ impl McpServer {
 #[derive(Default)]
 pub struct McpManager {
     servers: Mutex<HashMap<String, Arc<McpServer>>>,
+    #[cfg(test)]
+    lookups: AtomicUsize,
+    #[cfg(test)]
+    starts: AtomicUsize,
+    #[cfg(test)]
+    status_reads: AtomicUsize,
+    #[cfg(test)]
+    reconciles: AtomicUsize,
 }
 
 fn effective_proxy(sc: &McpConfig, global_proxy: &ProxyConfig) -> Option<ProxyConfig> {
@@ -159,8 +169,15 @@ fn server_status(
 }
 
 impl McpManager {
+    #[cfg(test)]
+    pub(crate) fn counts(&self) -> [usize; 4] {
+        [&self.lookups, &self.starts, &self.status_reads, &self.reconciles].map(|n| n.load(SeqCst))
+    }
+
     /// Servers (enabled) for a config, sorted by name; starts connecting new ones in the background.
     pub(crate) fn servers_for(&self, cfg: &Config) -> Vec<Arc<McpServer>> {
+        #[cfg(test)]
+        self.lookups.fetch_add(1, SeqCst);
         let mut out = Vec::new();
         let mut map = lock(&self.servers);
         for (name, sc) in &cfg.mcp {
@@ -198,6 +215,8 @@ impl McpManager {
 
     /// Starts connecting the enabled servers of a config; their status is read later.
     pub(crate) fn start_servers(&self, cfg: &Config) {
+        #[cfg(test)]
+        self.starts.fetch_add(1, SeqCst);
         self.servers_for(cfg);
     }
 
@@ -213,6 +232,8 @@ impl McpManager {
 
     /// Status lines for GetConfig: (name, status text).
     pub(crate) fn status_lines(&self, cfg: &Config) -> Vec<(String, String)> {
+        #[cfg(test)]
+        self.status_reads.fetch_add(1, SeqCst);
         self.status(cfg)
             .into_iter()
             .map(|s| {
@@ -230,6 +251,8 @@ impl McpManager {
     /// removes and asynchronously closes servers that were removed, disabled, modified,
     /// or are in `McpStatus::Failed`, then starts connecting enabled servers.
     pub(crate) fn reconcile(&self, configs: &[Config]) {
+        #[cfg(test)]
+        self.reconciles.fetch_add(1, SeqCst);
         let mut to_close = Vec::new();
         {
             let mut map = lock(&self.servers);

@@ -10,6 +10,7 @@ use ref_proto::{
     SessionGoal,
 };
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::io::Read;
 use std::path::Path;
@@ -458,6 +459,67 @@ fn build_injection(goal: &SessionGoal, auto_resize: bool) -> Option<GoalInjectio
     Some(GoalInjection { text: out, images })
 }
 
+fn fresh_text_binding(m: &Message) -> Option<[u8; 32]> {
+    let [ref_proto::Part::Text { text, time }] = m.parts.as_slice() else {
+        return None;
+    };
+    if m.role != Role::User || m.source != MessageSource::Human || m.goal_context.is_some() {
+        return None;
+    }
+    if text.trim().is_empty() {
+        return None;
+    }
+    let mut hash = Sha256::new();
+    hash.update(b"goal-text-v1");
+    hash.update((m.id.len() as u64).to_le_bytes());
+    hash.update(m.id.as_bytes());
+    hash.update(m.time.to_le_bytes());
+    hash.update(time.to_le_bytes());
+    hash.update((text.len() as u64).to_le_bytes());
+    hash.update(text.as_bytes());
+    Some(hash.finalize().into())
+}
+
+fn epoch_summary(slice: &[Message]) -> Option<&str> {
+    slice
+        .first()
+        .filter(|m| m.role == Role::User && m.source == MessageSource::Compaction)
+        .map(|m| m.id.as_str())
+}
+
+fn fresh_candidate<'a>(st: &'a SessionState, slice: &[Message]) -> Option<&'a str> {
+    let (window, summary, id, binding) = st.fresh_goal_text.as_ref()?;
+    if st.window_start_seq != *window || summary.as_deref() != epoch_summary(slice) {
+        return None;
+    }
+    let mut matches = st.messages.iter().chain(&st.queue).filter(|m| m.id == *id);
+    let msg = matches.next()?;
+    if matches.next().is_some() || fresh_text_binding(msg)? != *binding {
+        return None;
+    }
+    Some(id)
+}
+
+/// Only an accepted Prompt RPC can supply this evidence, never history replay.
+pub(crate) fn remember_fresh_text(st: &mut SessionState, msg: &Message) {
+    if st.text_base.floor() <= st.window_start_seq || st.text_base.conflicted() {
+        return;
+    }
+    let slice = &st.messages[crate::convert::effective_start(&st.messages)..];
+    if slice
+        .iter()
+        .any(|m| m.role == Role::Assistant || m.goal_context.is_some())
+    {
+        return;
+    }
+    if fresh_candidate(st, slice).is_some() {
+        return;
+    }
+    let summary = epoch_summary(slice).map(str::to_owned);
+    st.fresh_goal_text = fresh_text_binding(msg)
+        .map(|binding| (st.window_start_seq, summary, msg.id.clone(), binding));
+}
+
 fn find_injection_target(slice: &[Message]) -> Option<&str> {
     slice
         .iter()
@@ -476,10 +538,47 @@ fn find_injection_target(slice: &[Message]) -> Option<&str> {
         .map(|m| m.id.as_str())
 }
 
+fn eligible_target(st: &SessionState) -> Option<&str> {
+    let start = crate::convert::effective_start(&st.messages);
+    let slice = &st.messages[start..];
+    let target = find_injection_target(slice)?;
+    let first = st.writable_from()?;
+    if first <= start || st.find_message(target)? >= first {
+        return Some(target);
+    }
+    let candidate = fresh_candidate(st, slice)?;
+    // Still queued is not delivered. A frozen original must never be edited.
+    st.messages[first..]
+        .iter()
+        .find(|m| m.id == candidate)
+        .map(|m| m.id.as_str())
+}
+
+/// The fallback alone requires proof that the frozen original and the replacement
+/// stayed bound to the same goal and epoch across the disk read.
+fn fallback_proof(hub: &Hub, s: &Arc<Session>, st: &SessionState) -> Option<[u8; 32]> {
+    if st.closed || hub.shutdown.is_cancelled() || st.text_base.conflicted() {
+        return None;
+    }
+    if !Arc::ptr_eq(&hub.session(&s.id)?, s) {
+        return None;
+    }
+    let slice = &st.messages[crate::convert::effective_start(&st.messages)..];
+    let original = find_injection_target(slice)?;
+    let i = st.find_message(original)?;
+    if i >= st.writable_from()? {
+        return None;
+    }
+    let mut hash = Sha256::new();
+    let evidence = (i, &st.messages[i], &st.fresh_goal_text, &st.info.goal);
+    serde_json::to_writer(&mut hash, &evidence).ok()?;
+    Some(hash.finalize().into())
+}
+
 /// Injects a fresh disk read of the session's goal into the first prompt of the current
 /// context epoch (or its compaction summary if no subsequent user prompt exists yet).
 pub(crate) async fn inject_for_epoch(hub: &Arc<Hub>, s: &Arc<Session>, auto_resize: bool) {
-    let (goal, target_id) = {
+    let (goal, target_id, proof) = {
         let st = s.lock();
         let Some(goal) = st.info.goal.clone().filter(|g| !g.is_empty()) else {
             return;
@@ -491,16 +590,26 @@ pub(crate) async fn inject_for_epoch(hub: &Arc<Hub>, s: &Arc<Session>, auto_resi
         {
             return;
         }
-        let Some(target_id) = find_injection_target(slice).map(str::to_string) else {
+        let Some(target) = eligible_target(&st) else {
             return;
         };
-        (goal, target_id)
+        let proof = if st.text_base.floor() <= st.window_start_seq
+            || find_injection_target(slice) == Some(target)
+        {
+            None
+        } else {
+            let Some(proof) = fallback_proof(hub, s, &st) else {
+                return;
+            };
+            Some(proof)
+        };
+        (goal, target.to_owned(), proof)
     };
     let inj = match tokio::task::spawn_blocking(move || build_injection(&goal, auto_resize)).await {
         Ok(Some(inj)) => inj,
         Ok(None) => return,
-        Err(e) => {
-            tracing::warn!("goal injection task failed: {e}");
+        Err(_) => {
+            tracing::warn!("goal injection task failed");
             return;
         }
     };
@@ -516,6 +625,16 @@ pub(crate) async fn inject_for_epoch(hub: &Arc<Hub>, s: &Arc<Session>, auto_resi
         let Some(idx) = st.messages[start..].iter().position(|m| m.id == target_id) else {
             return;
         };
+        if st.writable_from().is_none_or(|first| start + idx < first) {
+            return;
+        }
+        if let Some(proof) = proof
+            && (eligible_target(&st) != Some(target_id.as_str())
+                || fallback_proof(hub, s, &st) != Some(proof))
+        {
+            return;
+        }
+        st.fresh_goal_text = None;
         let msg = &mut st.messages[start + idx];
         msg.goal_context = Some(inj);
         hub.emit_message(&s.id, msg);
@@ -593,6 +712,29 @@ pub(crate) fn parse_opt_files(input: &Value, key: &str) -> Result<Option<Vec<Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fresh_goal_binding_rejects_replay_changes() {
+        let mut msg = crate::session::user_message(MessageSource::Human, "new".into(), vec![]);
+        let binding = fresh_text_binding(&msg);
+        assert!(binding.is_some());
+        msg.time += 1;
+        assert!(fresh_text_binding(&msg) != binding);
+        msg.time -= 1;
+        msg.parts = vec![ref_proto::Part::Text {
+            text: "old".into(),
+            time: msg.time,
+        }];
+        assert!(fresh_text_binding(&msg) != binding);
+        msg.source = MessageSource::Reminder;
+        assert!(fresh_text_binding(&msg).is_none());
+        msg.source = MessageSource::Human;
+        msg.parts.push(ref_proto::Part::Image {
+            image: ImageData::default(),
+            name: None,
+        });
+        assert!(fresh_text_binding(&msg).is_none());
+    }
 
     fn temp_test_dir(tag: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!(

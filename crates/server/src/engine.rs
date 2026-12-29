@@ -1,7 +1,7 @@
 //! Agent loop: prompt submission, LLM streaming with retry, tool batch execution
 //! (permission, delay, abort), must_report reminders, compaction hand-off.
 
-use crate::convert::{parse_tool_input, partial_purpose, to_chat};
+use crate::convert::{ChatDraft, ErrorScope, draft, parse_tool_input, partial_purpose};
 use crate::hub::Hub;
 use crate::session::{
     PendingDelay, PendingPerm, PermReply, REMINDER_PREFIX, RunHandle, Session, SessionState,
@@ -10,13 +10,14 @@ use crate::session::{
 use crate::toolset::{self, Entry, Kind};
 use crate::util::lock;
 use ref_config::{Action, Config};
-use ref_llm::{AssistantBlock, BlockKind, LlmError, Model, Provider, StreamEvent};
+use ref_llm::{ApiKind, AssistantBlock, BlockKind, LlmError, Model, Provider, StreamEvent};
 use ref_proto::{
     Delta, Message, MessageSource, ModelRef, NotifyKind, Part, PermissionRequest, Role,
     SessionEvent, SessionStatus, ToolState, now_ms,
 };
 use serde_json::{Value, json};
-use std::sync::{Arc, Mutex};
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{Notify, oneshot};
 use tokio_util::sync::CancellationToken;
@@ -24,7 +25,7 @@ use tokio_util::sync::CancellationToken;
 pub(crate) const CANCELLED_OUTPUT: &str = "Cancelled by user.";
 
 /// Error text stored on an assistant message whose turn was aborted.
-const ABORTED_ERROR: &str = "Aborted";
+pub(crate) const ABORTED_ERROR: &str = "Aborted";
 /// Error text of a turn or compaction that was aborted.
 pub(crate) const ABORTED: &str = "aborted";
 const MAX_REMINDERS: u32 = 3;
@@ -74,6 +75,7 @@ pub(crate) struct Prep {
     pub(crate) model: Model,
     pub(crate) model_ref: ModelRef,
     pub(crate) agent: String,
+    cwd: String,
     pub(crate) system: Vec<String>,
     pub(crate) tools: Vec<Entry>,
 }
@@ -98,76 +100,212 @@ pub(crate) struct ToolCallRef {
 /// Deliver a user-role message. Idle sessions start a run; busy ones queue it until the next
 /// safe point. Returns true when queued.
 pub fn submit(hub: &Arc<Hub>, s: &Arc<Session>, msg: Message) -> bool {
-    let queued = {
-        let mut st = s.lock();
-        maybe_title(hub, s, &mut st, &msg);
-        if st.run.is_some() {
-            st.queue.push_back(msg);
-            emit_queue(hub, s, &st);
-            true
-        } else {
-            hub.emit_message(&s.id, &msg);
-            st.push_message(msg);
-            start_run_locked(hub, s, &mut st);
-            false
-        }
-    };
+    let queued = submit_locked(hub, s, &mut s.lock(), msg);
     crate::ops::persist(hub, s);
     queued
+}
+
+fn live(hub: &Hub, s: &Arc<Session>, st: &SessionState) -> bool {
+    !st.closed
+        && !hub.shutdown.is_cancelled()
+        && hub.session(&s.id).is_some_and(|now| Arc::ptr_eq(&now, s))
+}
+
+/// Commit the prepared config and the human message under the same live session lock.
+pub(crate) fn submit_prompt(
+    hub: &Arc<Hub>,
+    s: &Arc<Session>,
+    msg: Message,
+    plan: crate::api::PromptPlan,
+) -> Result<bool, crate::api::ApiError> {
+    let queued = {
+        let mut st = s.lock();
+        crate::ops::check_reload(hub, s, &st, &plan.before)?;
+        if plan.changed {
+            st.cfg = plan.loaded;
+            st.system = None;
+            st.invalidate_route();
+        }
+        crate::goal::remember_fresh_text(&mut st, &msg);
+        let queued = submit_locked(hub, s, &mut st, msg);
+        if plan.changed {
+            hub.mcp.start_servers(&st.cfg);
+        }
+        queued
+    };
+    crate::ops::persist(hub, s);
+    Ok(queued)
+}
+
+fn queue_submission(hub: &Hub, s: &Arc<Session>, st: &SessionState) -> bool {
+    st.run.is_some() || crate::ops::update_held(hub, s, st)
+}
+
+#[must_use]
+pub(crate) struct PeerAccepted {
+    pub(crate) queued: bool,
+}
+
+/// Under both session locks. The ledger is a leaf: no lookup, emission,
+/// persistence or spawning under it. Admission failures leave no entry.
+pub(crate) fn submit_peer_locked(
+    hub: &Arc<Hub>, s: &Arc<Session>, st: &mut SessionState, msg: Message,
+    record: Option<crate::hub::PeerRecord>,
+) -> Result<PeerAccepted, String> {
+    const REJECTED: &str = "Message was not accepted.";
+    crate::api::editable(hub, s, st).map_err(|_| REJECTED)?;
+    if st.handoff_queue.is_some() || st.writable_from().is_none() || msg.role != Role::User
+        || st.messages.iter().chain(&st.queue).any(|m| m.id == msg.id)
+    {
+        return Err(REJECTED.into());
+    }
+    let queued = queue_submission(hub, s, st);
+    let accept = |st: &mut SessionState, msg| {
+        if queued { st.queue.push_back(msg); } else { st.push_message(msg); }
+    };
+    match (&msg.source, record) {
+        (MessageSource::Peer { from_id, msg_id, .. }, Some(mut rec))
+            if *msg_id == msg.id && *from_id == rec.from_id && rec.to_id == s.id
+                && rec.to_name == st.info.name =>
+        {
+            let mut ledger = lock(&hub.peer_msgs);
+            let std::collections::hash_map::Entry::Vacant(entry) = ledger.entry(msg.id.clone()) else {
+                return Err(REJECTED.into());
+            };
+            rec.time = now_ms();
+            accept(st, msg);
+            entry.insert(rec);
+        }
+        (MessageSource::Spawn { .. }, None) => accept(st, msg),
+        _ => return Err(REJECTED.into()),
+    }
+    Ok(PeerAccepted { queued })
+}
+
+/// The sender lock is gone but the target lock has never been released.
+pub(crate) fn announce_peer_locked(
+    hub: &Arc<Hub>, s: &Arc<Session>, st: &mut SessionState, accepted: PeerAccepted,
+) {
+    let tail = if accepted.queued { st.queue.back() } else { st.messages.last() };
+    let msg = tail.expect("accepted message").clone();
+    maybe_title(hub, s, st, &msg);
+    if accepted.queued {
+        emit_queue(hub, s, st);
+    } else {
+        hub.emit_message(&s.id, &msg);
+        start_run_locked(hub, s, st);
+    }
+}
+
+fn submit_locked(hub: &Arc<Hub>, s: &Arc<Session>, st: &mut SessionState, msg: Message) -> bool {
+    maybe_title(hub, s, st, &msg);
+    if queue_submission(hub, s, st) {
+        st.queue.push_back(msg);
+        emit_queue(hub, s, st);
+        true
+    } else {
+        hub.emit_message(&s.id, &msg);
+        st.push_message(msg);
+        start_run_locked(hub, s, st);
+        false
+    }
+}
+
+/// Compare the prompt bindings restored outside the session lock.
+pub(crate) fn same_prompt(a: &Message, b: &Message) -> bool {
+    fn bindings(m: &Message) -> impl Iterator<Item = (usize, &ref_proto::ImageData, Option<&str>)> {
+        m.parts.iter().enumerate().filter_map(|(i, p)| match p {
+            Part::Image { image, name } => Some((i, image, name.as_deref())),
+            _ => None,
+        })
+    }
+    fn text(m: &Message) -> impl Iterator<Item = (usize, &str)> {
+        m.parts.iter().enumerate().filter_map(|(i, p)| match p {
+            Part::Text { text, .. } => Some((i, text.as_str())),
+            _ => None,
+        })
+    }
+    a.id == b.id
+        && a.role == b.role
+        && a.source == b.source
+        && bindings(a).eq(bindings(b))
+        && (a.role != Role::User || text(a).eq(text(b)))
 }
 
 /// Withdraw a queued message before it is delivered. Returns `None` when it is no longer queued
 /// (already delivered, or unknown). The queue is drained under the same lock, so a message is
 /// either removed here or delivered, never both.
-pub(crate) fn remove_queued(hub: &Arc<Hub>, s: &Arc<Session>, message_id: &str) -> Option<Message> {
+pub(crate) fn remove_queued(
+    hub: &Arc<Hub>,
+    conn: &Arc<crate::hub::Conn>,
+    s: &Arc<Session>,
+    expected: &Message,
+    window: u64,
+) -> Option<Message> {
     let removed = {
         let mut st = s.lock();
-        let removed = st
-            .queue
-            .iter()
-            .position(|m| m.id == message_id)
-            .and_then(|i| st.queue.remove(i));
-        if removed.is_some() {
-            emit_queue(hub, s, &st);
+        if st.window_start_seq != window || crate::api::editable(hub, s, &st).is_err()
+            || !crate::api::can_restore(conn)
+        {
+            return None;
         }
+        let crate::session::MidLocation::Queued(index) = st.unique_mid(&expected.id)? else {
+            return None;
+        };
+        if !same_prompt(&st.queue[index], expected) {
+            return None;
+        }
+        let removed = st.queue.remove(index)?;
+        if let Some((_, _, id, _)) = &st.fresh_goal_text
+            && *id == removed.id
+        {
+            st.fresh_goal_text = None;
+        }
+        emit_queue(hub, s, &st);
+        crate::ops::persist_locked(hub, s, &st, false);
         removed
     };
-    if removed.is_some() {
-        // Saves include the queue: drop the withdrawn message from disk too.
-        crate::ops::persist(hub, s);
-    }
-    removed
+    Some(removed)
 }
 
 /// Append a message without starting a run (shell output on an idle session).
 pub(crate) fn append_only(hub: &Arc<Hub>, s: &Arc<Session>, msg: Message) {
-    {
-        let mut st = s.lock();
-        if st.run.is_some() {
-            st.queue.push_back(msg);
-            emit_queue(hub, s, &st);
-        } else {
-            hub.emit_message(&s.id, &msg);
-            st.push_message(msg);
-            hub.emit_info(&st);
-        }
+    let mut st = s.lock();
+    if st.closed || !crate::ops::registered(hub, s) {
+        return;
     }
-    crate::ops::persist(hub, s);
+    append_only_locked(hub, s, &mut st, msg);
+    crate::ops::persist_locked(hub, s, &st, false);
+}
+
+pub(crate) fn append_only_locked(
+    hub: &Arc<Hub>, s: &Arc<Session>, st: &mut SessionState, msg: Message,
+) {
+    if queue_submission(hub, s, st) {
+        st.queue.push_back(msg);
+        emit_queue(hub, s, st);
+    } else {
+        hub.emit_message(&s.id, &msg);
+        st.push_message(msg);
+        hub.emit_info(st);
+    }
 }
 
 fn start_run_locked(hub: &Arc<Hub>, s: &Arc<Session>, st: &mut SessionState) {
     // No run starts during shutdown: queued messages stay queued, and the shutdown persist writes
     // them to the transcript.
-    if st.run.is_some() || st.closed || hub.shutdown.is_cancelled() {
+    if !live(hub, s, st) || queue_submission(hub, s, st) {
         return;
     }
     let cancel = CancellationToken::new();
     let retry_now = Arc::new(Notify::new());
     let id = hub.next_run_id();
+    st.last_run_id = Some(id);
     st.run = Some(RunHandle {
         cancel: cancel.clone(),
         retry_now: retry_now.clone(),
         id,
+        undo_removed: None,
     });
     st.user_aborted = false;
     st.info.last_error = None;
@@ -183,6 +321,29 @@ pub(crate) fn resume_run(hub: &Arc<Hub>, s: &Arc<Session>) {
     start_run_locked(hub, s, &mut st);
 }
 
+fn queue_should_restart(st: &SessionState) -> bool {
+    let has_redirect = st
+        .queue
+        .iter()
+        .any(|m| matches!(m.source, MessageSource::Human | MessageSource::Spawn { .. }));
+    !st.closed && (!st.user_aborted || has_redirect)
+}
+
+/// Handoff rollback can race both the original run's exit and a replacement run.
+pub(crate) fn resume_restored_run(hub: &Arc<Hub>, s: &Arc<Session>, run_id: u64) {
+    let mut st = s.lock();
+    if !live(hub, s, &st) || st.last_run_id != Some(run_id) || st.run.is_some() {
+        return;
+    }
+    if st.text_base.conflicted() || !matches!(st.info.status, SessionStatus::Idle) {
+        return;
+    }
+    if st.handoff_queue.is_some() || st.queue.is_empty() || !queue_should_restart(&st) {
+        return;
+    }
+    start_run_locked(hub, s, &mut st);
+}
+
 /// Start an arbitrary task as the session's run (used for manual compaction).
 pub fn start_custom_run<F, Fut>(hub: &Arc<Hub>, s: &Arc<Session>, f: F) -> Result<(), String>
 where
@@ -190,16 +351,19 @@ where
     Fut: std::future::Future<Output = ()> + Send + 'static,
 {
     let mut st = s.lock();
-    if st.run.is_some() {
+    crate::api::editable(hub, s, &st).map_err(|e| e.message)?;
+    if queue_submission(hub, s, &st) {
         return Err("Session is busy.".into());
     }
     let cancel = CancellationToken::new();
     let retry_now = Arc::new(Notify::new());
     let id = hub.next_run_id();
+    st.last_run_id = Some(id);
     st.run = Some(RunHandle {
         cancel: cancel.clone(),
         retry_now,
         id,
+        undo_removed: None,
     });
     st.user_aborted = false;
     st.info.last_error = None;
@@ -248,7 +412,32 @@ pub fn run_tool_now(s: &Session, call_id: Option<&str>) -> bool {
 
 /// Abort the current run (Esc). Pending permissions resolve as denied.
 pub fn abort(hub: &Arc<Hub>, s: &Arc<Session>, by_user: bool) {
-    let mut st = s.lock();
+    abort_locked(hub, s, &mut s.lock(), by_user);
+}
+
+/// Claim the run without unlocking between the caller's final checks and cancellation.
+pub(crate) fn abort_for_undo_locked(
+    hub: &Arc<Hub>,
+    s: &Arc<Session>,
+    st: &mut SessionState,
+    run_id: u64,
+) -> Option<Arc<OnceLock<String>>> {
+    if crate::api::editable(hub, s, st).is_err() || crate::ops::update_held(hub, s, st)
+        || !st.queue.is_empty()
+    {
+        return None;
+    }
+    let run = st.run.as_mut()?;
+    if run.id != run_id || run.cancel.is_cancelled() || run.undo_removed.is_some() {
+        return None;
+    }
+    let receipt = Arc::new(OnceLock::new());
+    run.undo_removed = Some(receipt.clone());
+    abort_locked(hub, s, st, true);
+    Some(receipt)
+}
+
+pub(crate) fn abort_locked(hub: &Arc<Hub>, s: &Arc<Session>, st: &mut SessionState, by_user: bool) {
     if let Some(r) = &st.run {
         r.cancel.cancel();
     }
@@ -272,7 +461,7 @@ pub fn abort(hub: &Arc<Hub>, s: &Arc<Session>, by_user: bool) {
             },
         );
     }
-    crate::question::clear(hub, s, &mut st);
+    crate::question::clear(hub, s, st);
 }
 
 /// Wait (bounded) until the session has no run.
@@ -338,8 +527,10 @@ async fn run_task(
         let deferred = hub.update.deferred_update_tool_for(&s.id);
         let skip = deferred.as_ref().map(|(mid, idx)| (mid.as_str(), *idx));
         let mut st = s.lock();
-        cancel_unfinished(&mut st.messages, CANCELLED_OUTPUT, skip);
-        if let Some(m) = st.messages.last_mut()
+        let first = st.writable_from().unwrap_or(st.messages.len());
+        let tail = &mut st.messages[first..];
+        cancel_unfinished(tail, CANCELLED_OUTPUT, skip);
+        if let Some(m) = tail.last_mut()
             && m.role == Role::Assistant
             && m.error.is_none()
             && skip.is_none_or(|(mid, _)| m.id != mid)
@@ -350,7 +541,7 @@ async fn run_task(
         }
     }
     if let Outcome::Failed(text) = &outcome {
-        tracing::warn!(session = %s.id, "turn failed: {text}");
+        tracing::warn!(session = %s.id, "turn failed");
         // Keep a visible record of the failure (an assistant message without parts is never
         // sent to the model).
         let (model, agent) = {
@@ -385,11 +576,11 @@ fn finish_run(hub: &Arc<Hub>, s: &Arc<Session>, id: u64, completed: bool) {
             return;
         }
         st.run = None;
-        if cancel_unfinished(&mut st.messages, CANCELLED_OUTPUT, skip) {
-            let msgs = st.messages.clone();
-            if let Some(last) = msgs.last().filter(|m| m.role == Role::Assistant) {
-                hub.emit_message(&s.id, last);
-            }
+        if let Some(first) = st.writable_from()
+            && cancel_unfinished(&mut st.messages[first..], CANCELLED_OUTPUT, skip)
+            && let Some(last) = st.messages.last().filter(|m| m.role == Role::Assistant)
+        {
+            hub.emit_message(&s.id, last);
         }
         crate::agent_switch::deliver(hub, &mut st);
         let perms: Vec<PendingPerm> = std::mem::take(&mut st.perms);
@@ -414,11 +605,7 @@ fn finish_run(hub: &Arc<Hub>, s: &Arc<Session>, id: u64, completed: bool) {
         if !st.queue.is_empty() {
             // After a user abort, a prompt the user typed while busy is the redirect they want
             // answered ("type a correction, then interrupt"); peer messages alone do not restart.
-            let has_human = st
-                .queue
-                .iter()
-                .any(|m| matches!(m.source, MessageSource::Human | MessageSource::Spawn { .. }));
-            if st.closed || (st.user_aborted && !has_human) {
+            if !queue_should_restart(&st) {
                 while let Some(m) = st.queue.pop_front() {
                     hub.emit_message(&s.id, &m);
                     st.push_message(m);
@@ -435,6 +622,11 @@ fn finish_run(hub: &Arc<Hub>, s: &Arc<Session>, id: u64, completed: bool) {
         if restart {
             start_run_locked(hub, s, &mut st);
         }
+    }
+    #[cfg(test)]
+    {
+        use crate::store::final_probe::{hit, Point};
+        hit(&hub.store.path, &s.id, Point::BeforeFinishPersist);
     }
     crate::ops::persist(hub, s);
 }
@@ -471,12 +663,14 @@ async fn run_loop(
         };
         let compactable = crate::compaction::compactable_upto(&s.lock().messages).is_some();
         let should_compact = prep.cfg.compaction.auto && auto > 0 && used >= auto && compactable;
-        if should_compact && let Err(e) = crate::compaction::compact(hub, s, &prep, cancel).await {
+        if should_compact
+            && let Err(e) = crate::compaction::compact(hub, s, &prep, cancel, ErrorScope::Plain).await
+        {
             if cancel.is_cancelled() {
                 return Outcome::Aborted;
             }
-            hub.emit(
-                &s.id,
+            hub.emit_from(
+                s,
                 SessionEvent::Error {
                     text: format!("Automatic compaction failed: {e}"),
                 },
@@ -564,8 +758,10 @@ pub(crate) fn emit_queue(hub: &Arc<Hub>, s: &Arc<Session>, st: &SessionState) {
 fn apply_pending_compact(hub: &Arc<Hub>, s: &Arc<Session>, prep: &Prep) {
     let summary = s.lock().pending_compact.take();
     if let Some(summary) = summary {
-        crate::compaction::insert_summary(hub, s, prep, &summary, None);
-        crate::ops::persist(hub, s);
+        match crate::compaction::insert_summary(hub, s, prep, &summary, None) {
+            Ok(()) => crate::ops::persist(hub, s),
+            Err(text) => hub.emit_from(s, SessionEvent::Error { text }),
+        }
     }
 }
 
@@ -680,11 +876,12 @@ pub(crate) async fn prepare(
         let home = hub.opts.home.clone();
         let cfg2 = cfg.clone();
         let agent2 = agent.clone();
+        let prompt_cwd = cwd.clone();
         let parts = tokio::task::spawn_blocking(move || {
             crate::prompt::build(&crate::prompt::PromptInput {
                 cfg: &cfg2,
                 agent: &agent2,
-                cwd: std::path::Path::new(&cwd),
+                cwd: std::path::Path::new(&prompt_cwd),
                 home: home.as_deref(),
                 mcp_instructions,
             })
@@ -693,7 +890,7 @@ pub(crate) async fn prepare(
         .map_err(|e| format!("building the system prompt failed: {e}"))?;
         {
             let mut st = s.lock();
-            if Arc::ptr_eq(&st.cfg, &cfg) && st.info.agent == agent {
+            if Arc::ptr_eq(&st.cfg, &cfg) && st.info.agent == agent && st.info.cwd == cwd {
                 st.system = Some(parts.clone());
             }
         }
@@ -706,19 +903,393 @@ pub(crate) async fn prepare(
         model,
         model_ref,
         agent,
+        cwd,
         system,
         tools,
     })
 }
 
-fn build_request(s: &Arc<Session>, prep: &Prep) -> ref_llm::Request {
-    let st = s.lock();
-    ref_llm::Request {
+/// Recheck the session and the exact configuration used to resolve the recipient
+/// after asynchronous preparation, including on retries and after compaction.
+pub(crate) fn check_request(
+    hub: &Hub,
+    s: &Arc<Session>,
+    st: &SessionState,
+    prep: &Prep,
+) -> Result<(), String> {
+    if !live(hub, s, st)
+        || !Arc::ptr_eq(&st.cfg, &prep.cfg)
+        || st.info.agent != prep.agent
+        || st.info.model != prep.model_ref
+        || st.info.cwd != prep.cwd
+    {
+        return Err("Session or model configuration changed; please retry.".into());
+    }
+    Ok(())
+}
+
+const READ: &str = "read";
+
+/// With a nonempty host tool list none of the three builders derive tools or choice
+/// from messages. Project the same request before resolving any attachment bytes.
+fn wire_read_available(p: &Prep, req: &ref_llm::Request) -> bool {
+    let mut reads = p.tools.iter().filter(|e| e.def.name == READ);
+    if !reads.next().is_some_and(|e| matches!(e.kind, Kind::Builtin)) || reads.next().is_some() {
+        return false;
+    }
+
+    let baseline = Model {
+        id: p.model.id.clone(),
+        options: Default::default(),
+        ..p.model
+    };
+    let Ok(expected) = ref_llm::build_body(&p.provider, &baseline, req) else {
+        return false;
+    };
+    let Ok(body) = ref_llm::build_body(&p.provider, &p.model, req) else {
+        return false;
+    };
+    permits_read(p.provider.api, &body, &expected)
+}
+
+fn tool_name(api: ApiKind, tool: &Value) -> Option<&str> {
+    match api {
+        ApiKind::OpenAIChat => tool.get("function")?.get("name")?.as_str(),
+        ApiKind::OpenAIResponses | ApiKind::Anthropic => tool.get("name")?.as_str(),
+    }
+}
+
+fn same_definition(api: ApiKind, tool: &Value, host: &Value) -> bool {
+    if api != ApiKind::Anthropic {
+        return tool == host;
+    }
+    if let Some(cache) = tool.get("cache_control") {
+        let valid = cache["type"] == "ephemeral"
+            && cache.get("ttl").is_none_or(|v| v == "5m" || v == "1h")
+            && cache.as_object().is_some_and(|fields| {
+                fields.keys().all(|k| matches!(k.as_str(), "type" | "ttl"))
+            });
+        if !valid {
+            return false;
+        }
+    }
+    let Some(fields) = tool.as_object() else {
+        return false;
+    };
+    ["name", "description", "input_schema"]
+        .iter()
+        .all(|key| tool.get(*key) == host.get(*key))
+        && fields.len() == 3 + usize::from(fields.contains_key("cache_control"))
+}
+
+/// Only unambiguous subsets and permutations of the host declarations are proven.
+fn declared_tools<'a>(api: ApiKind, body: &'a Value, expected: &Value) -> Option<HashSet<&'a str>> {
+    let mut host = HashMap::new();
+    for tool in expected.get("tools")?.as_array()? {
+        host.insert(tool_name(api, tool)?, tool);
+    }
+    let mut declared = HashSet::new();
+    for tool in body.get("tools")?.as_array()? {
+        let name = tool_name(api, tool)?;
+        if !declared.insert(name) || !same_definition(api, tool, host.get(name)?) {
+            return None;
+        }
+    }
+    Some(declared)
+}
+
+fn function_choice(api: ApiKind, choice: &Value) -> Option<&str> {
+    if choice["type"] != "function" || choice.as_object()?.len() != 2 {
+        return None;
+    }
+    if api == ApiKind::OpenAIChat && choice.get("function")?.as_object()?.len() != 1 {
+        return None;
+    }
+    tool_name(api, choice)
+}
+
+fn openai_choice(api: ApiKind, choice: &Value, declared: &HashSet<&str>) -> bool {
+    if matches!(choice.as_str(), Some("auto" | "required")) {
+        return true;
+    }
+    if choice["type"] != "allowed_tools" {
+        return function_choice(api, choice) == Some(READ);
+    }
+    let list = if api == ApiKind::OpenAIChat {
+        if choice.as_object().is_none_or(|c| c.len() != 2) {
+            return false;
+        }
+        &choice["allowed_tools"]
+    } else {
+        choice
+    };
+    let fields = if api == ApiKind::OpenAIChat { 2 } else { 3 };
+    if list.as_object().is_none_or(|l| l.len() != fields)
+        || !matches!(list["mode"].as_str(), Some("auto" | "required"))
+    {
+        return false;
+    }
+    let Some(tools) = list["tools"].as_array() else {
+        return false;
+    };
+    let mut allowed = HashSet::new();
+    for tool in tools {
+        let Some(name) = function_choice(api, tool) else {
+            return false;
+        };
+        if !declared.contains(name) || !allowed.insert(name) {
+            return false;
+        }
+    }
+    allowed.contains(READ)
+}
+
+/// Check the final object, after defaulting, budget fitting and both overlays.
+/// Unknown is not disabled: it cannot justify disclosing an attachment path.
+fn anthropic_thinking(body: &Value) -> Option<bool> {
+    let Some(thinking) = body.get("thinking") else {
+        return Some(false);
+    };
+    let fields = thinking.as_object()?;
+    let kind = fields.get("type")?.as_str()?;
+    if kind == "disabled" {
+        return (fields.len() == 1).then_some(false);
+    }
+    let limit = body.get("max_tokens")?.as_u64()?;
+    if limit == 0 || body.get("temperature").is_some() || body.get("top_p").is_some() {
+        return None;
+    }
+    match kind {
+        "enabled" if fields.len() == 2 => {
+            let budget = fields.get("budget_tokens")?.as_u64()?;
+            (1024 <= budget && budget < limit).then_some(true)
+        }
+        "adaptive" if fields.len() == 1 => Some(true),
+        "adaptive" if fields.len() == 2 && fields.get("display")?.as_str()? == "summarized" => {
+            Some(true)
+        }
+        _ => None,
+    }
+}
+
+fn anthropic_choice(body: &Value, choice: &Value) -> bool {
+    let Some(fields) = choice.as_object() else {
+        return false;
+    };
+    if fields
+        .get("disable_parallel_tool_use")
+        .is_some_and(|v| !v.is_boolean())
+    {
+        return false;
+    }
+    let count = fields.len() - usize::from(fields.contains_key("disable_parallel_tool_use"));
+    let Some(thinking) = anthropic_thinking(body) else {
+        return false;
+    };
+    match choice["type"].as_str() {
+        Some("auto") => count == 1,
+        Some("any") => !thinking && count == 1,
+        Some("tool") => !thinking && count == 2 && choice["name"] == READ,
+        _ => false,
+    }
+}
+
+fn permits_read(api: ApiKind, body: &Value, expected: &Value) -> bool {
+    let Some(declared) = declared_tools(api, body, expected) else {
+        return false;
+    };
+    if !declared.contains(READ) {
+        return false;
+    }
+    // Don't interpret legacy functions, aliases or unknown filters as default auto.
+    let Some(fields) = body.as_object() else {
+        return false;
+    };
+    for (key, value) in fields {
+        match key.as_str() {
+            "tools" | "tool_choice" => continue,
+            "parallel_tool_calls" if api != ApiKind::Anthropic && value.is_boolean() => continue,
+            _ => {
+                let key = key.to_ascii_lowercase();
+                if key.contains("tool") || key.contains("function") {
+                    return false;
+                }
+            }
+        }
+    }
+    let Some(choice) = body.get("tool_choice") else {
+        return api == ApiKind::OpenAIChat;
+    };
+    match api {
+        ApiKind::OpenAIChat | ApiKind::OpenAIResponses => openai_choice(api, choice, &declared),
+        ApiKind::Anthropic => anthropic_choice(body, choice),
+    }
+}
+
+/// The single encrypted-reasoning selector must be ignored or already implicit.
+fn plain_include(api: ApiKind, model: &Model, value: &Value) -> bool {
+    let Some([item]) = value.as_array().map(Vec::as_slice) else {
+        return false;
+    };
+    if item != "reasoning.encrypted_content" {
+        return false;
+    }
+    match api {
+        ApiKind::OpenAIChat | ApiKind::Anthropic => return true,
+        ApiKind::OpenAIResponses => {}
+    }
+    let opts = &model.options;
+    if opts.get("store").is_some_and(|v| v.as_bool() != Some(false)) {
+        return false;
+    }
+    // Match Responses' first-present, trimmed option lookup. Never use one
+    // spelling to justify the exemption when the other contradicts it.
+    let alias = |camel: &str, snake: &str| {
+        let first = opts.get(camel);
+        let second = opts.get(snake);
+        if first.zip(second).is_some_and(|(a, b)| a != b) {
+            return None;
+        }
+        let name = first
+            .or(second)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        Some(name)
+    };
+    let Some(effort) = alias("reasoningEffort", "reasoning_effort") else {
+        return false;
+    };
+    let Some(summary) = alias("reasoningSummary", "reasoning_summary") else {
+        return false;
+    };
+    (model.reasoning || effort.is_some() || summary.is_some()) && effort != Some("none")
+}
+
+fn plain_temperature(provider: &Provider, model: &Model, value: &Value) -> bool {
+    let opts = &model.options;
+    if opts.get("temperature").is_some_and(|v| v != value)
+        || model.temperature.is_some_and(|t| Value::from(t) != *value)
+    {
+        return false;
+    }
+    match provider.api {
+        // Both forward the same top-level options.temperature scalar verbatim.
+        ApiKind::OpenAIChat | ApiKind::OpenAIResponses => return true,
+        ApiKind::Anthropic => {}
+    }
+    if ["thinking", "effort", "reasoningEffort", "reasoning_effort"]
+        .iter()
+        .any(|key| opts.contains_key(*key))
+    {
+        return false;
+    }
+    // Anthropic only forwards Model.temperature, and may suppress it based on
+    // model id. Probe that scalar alone, never real input or arbitrary options.
+    let canonical = Model {
+        id: model.id.clone(),
+        options: Default::default(),
+        temperature: value.as_f64(),
+        ..*model
+    };
+    let shell = ref_llm::Request {
+        system: vec![],
+        messages: vec![],
+        tools: vec![],
+        session_id: String::new(),
+    };
+    ref_llm::build_body(provider, &canonical, &shell)
+        .is_ok_and(|body| body.get("temperature") == Some(value))
+}
+
+/// Unknown extensions may replace or augment message input. Check both overlays
+/// independently: a later override cannot make an opaque source trustworthy.
+fn plain_options(provider: &Provider, model: &Model) -> bool {
+    let mut temperature: Option<&Value> = None;
+    let known = model.options.iter().all(|(key, value)| match key.as_str() {
+        "include" => plain_include(provider.api, model, value),
+        "body" | "extraBody" => {
+            let Some(fields) = value.as_object().filter(|fields| fields.len() == 1) else {
+                return false;
+            };
+            let Some(t) = fields.get("temperature") else {
+                return false;
+            };
+            if !t.as_f64().is_some_and(f64::is_finite) || temperature.is_some_and(|v| v != t) {
+                return false;
+            }
+            temperature = Some(t);
+            true
+        }
+        "temperature" | "topP" | "top_p" | "topK" | "top_k" | "max_tokens" | "max_output_tokens"
+        | "max_completion_tokens" | "seed" => value.is_number(),
+        "store" | "parallelToolCalls" | "parallel_tool_calls" | "disableParallelToolUse"
+        | "setCacheKey" | "strictJsonSchema" => value.is_boolean(),
+        "reasoningEffort" | "reasoning_effort" | "reasoningSummary" | "reasoning_summary"
+        | "effort" | "textVerbosity" | "serviceTier" | "service_tier" | "promptCacheKey"
+        | "prompt_cache_key" | "safetyIdentifier" => value.is_string(),
+        "thinking" => value.as_object().is_some_and(|fields| {
+            fields.iter().all(|(key, v)| match key.as_str() {
+                "type" | "display" => v.is_string(),
+                "budget_tokens" | "budgetTokens" => v.is_number(),
+                _ => false,
+            })
+        }),
+        _ => false,
+    });
+    known && temperature.is_none_or(|t| plain_temperature(provider, model, t))
+}
+
+pub(crate) fn option_scope(provider: &Provider, model: &Model) -> ErrorScope {
+    if plain_options(provider, model) {
+        ErrorScope::Plain
+    } else {
+        ErrorScope::Protected
+    }
+}
+
+pub(crate) fn snapshot_scope(st: &SessionState, options: ErrorScope) -> ErrorScope {
+    if st.window_start_seq > 0 {
+        ErrorScope::Protected
+    } else {
+        options
+    }
+}
+
+fn request_scope(st: &SessionState, options: ErrorScope, draft: &ChatDraft) -> ErrorScope {
+    snapshot_scope(st, options).join(draft.scope)
+}
+
+async fn build_request(
+    hub: &Arc<Hub>,
+    s: &Arc<Session>,
+    prep: &Prep,
+) -> Result<(ref_llm::Request, ErrorScope), String> {
+    let mut req = ref_llm::Request {
         system: prep.system.clone(),
-        messages: to_chat(&st.messages, prep.model.images),
+        messages: vec![],
         tools: prep.tools.iter().map(|e| e.def.clone()).collect(),
         session_id: s.id.clone(),
-    }
+    };
+    let options = option_scope(&prep.provider, &prep.model);
+    let (draft, scope) = {
+        let st = s.lock();
+        let draft = draft(&st.messages, prep.model.images);
+        let scope = request_scope(&st, options, &draft);
+        (draft, scope)
+    };
+    let show_paths = !draft.slots.is_empty()
+        && !hub.opts.is_mock
+        && hub.opts.sandbox_cwd.is_none()
+        && wire_read_available(prep, &req);
+    req.messages = crate::images::prepare_attachments(
+        hub.store.clone(),
+        draft,
+        prep.cfg.clone(),
+        show_paths.then(|| prep.agent.clone()),
+    )
+    .await?;
+    Ok((req, scope))
 }
 
 // ---------------------------------------------------------------------------
@@ -769,6 +1340,25 @@ pub fn backoff(
     d.min(max)
 }
 
+pub(crate) fn log_reason(e: &LlmError) -> String {
+    if e.context_overflow {
+        "Model context limit exceeded".into()
+    } else if let Some(status) = e.status {
+        format!("HTTP {status}: model request failed")
+    } else {
+        "Model request failed".into()
+    }
+}
+
+/// Consume only after cancellation and image-limit learning. Classification and
+/// retry hints have already been extracted and must survive redaction.
+pub(crate) fn public_error(mut e: LlmError, scope: ErrorScope) -> LlmError {
+    if matches!(scope, ErrorScope::Protected) {
+        e.message = log_reason(&e);
+    }
+    e
+}
+
 /// Streams one assistant message, retrying failures. Returns the finished message id.
 async fn stream_with_retry(
     hub: &Arc<Hub>,
@@ -781,15 +1371,26 @@ async fn stream_with_retry(
     let mut overflow_compacted = false;
     let max = retry_max_delay(&prep.cfg);
     let mut prep_owned: Option<Prep> = None;
+    let mut scope = ErrorScope::Plain;
     loop {
         let p = prep_owned.as_ref().unwrap_or(prep);
-        let req = crate::images::clamp_request(build_request(s, p), &p.provider, &p.model).await;
+        let req = build_request(hub, s, p).await;
+        if cancel.is_cancelled() {
+            return Err(Outcome::Aborted);
+        }
+        let (req, source) = req.map_err(Outcome::Failed)?;
+        scope = scope.join(source);
+        let req = crate::images::clamp_request(req, &p.provider, &p.model).await;
         let mut m = new_message(Role::Assistant, MessageSource::Human, vec![]);
         m.model = Some(p.model_ref.clone());
         m.agent = Some(p.agent.clone());
         let msg_id = m.id.clone();
         {
             let mut st = s.lock();
+            if cancel.is_cancelled() {
+                return Err(Outcome::Aborted);
+            }
+            check_request(hub, s, &st, p).map_err(Outcome::Failed)?;
             hub.emit_message(&s.id, &m);
             st.messages.push(m);
             hub.set_status(&mut st, SessionStatus::Busy);
@@ -799,39 +1400,41 @@ async fn stream_with_retry(
         let res = ref_llm::stream(&p.provider, &p.model, &req, cancel, &mut on_event).await;
         match res {
             Ok(resp) => {
-                finalize_message(hub, s, &msg_id, resp);
+                finalize_message(hub, s, &msg_id, resp, scope);
                 crate::ops::persist(hub, s);
                 return Ok(msg_id);
             }
-            Err(e) if e.cancelled || cancel.is_cancelled() => {
-                keep_aborted_partial(hub, s, &msg_id);
-                return Err(Outcome::Aborted);
-            }
-            Err(e) => {
+            Err(raw) => {
+                if raw.cancelled || cancel.is_cancelled() {
+                    keep_aborted_partial(hub, s, &msg_id);
+                    return Err(Outcome::Aborted);
+                }
                 remove_message(hub, s, &msg_id);
                 // The provider stated a stricter image limit: the next request is clamped to it.
-                if crate::images::learn(&p.provider, &p.model, &e.message) {
+                if crate::images::learn(&p.provider, &p.model, &raw.message) {
                     continue;
                 }
+                let e = public_error(raw, scope);
                 if e.context_overflow {
-                    let np = recover_from_overflow(hub, s, p, cancel, &mut overflow_compacted, &e)
-                        .await?;
+                    let np =
+                        recover_from_overflow(hub, s, p, cancel, &mut overflow_compacted, &e, scope)
+                            .await?;
                     prep_owned = Some(np);
                     continue;
                 }
                 if !e.retryable {
-                    return Err(Outcome::Failed(e.message.clone()));
+                    return Err(Outcome::Failed(e.message));
                 }
                 attempt += 1;
                 if let Some(limit) = hub.opts.retry_limit
                     && attempt >= limit
                 {
-                    return Err(Outcome::Failed(e.message.clone()));
+                    return Err(Outcome::Failed(e.message));
                 }
                 let jitter = rand::random_range(-JITTER_FRACTION..=JITTER_FRACTION);
                 let retry_after = effective_retry_after(&p.cfg, &e.retry_hints);
                 let delay = backoff(hub.opts.retry_base, attempt, max, retry_after, jitter);
-                tracing::warn!(session = %s.id, attempt, "LLM request failed ({}); retrying in {:?}", e.message, delay);
+                tracing::warn!(session = %s.id, attempt, reason = %log_reason(&e), ?delay, "retrying LLM request");
                 {
                     let mut st = s.lock();
                     let status = SessionStatus::Retrying {
@@ -859,6 +1462,7 @@ async fn recover_from_overflow(
     cancel: &CancellationToken,
     overflow_compacted: &mut bool,
     e: &LlmError,
+    scope: ErrorScope,
 ) -> Result<Prep, Outcome> {
     if *overflow_compacted {
         return Err(Outcome::Failed(format!(
@@ -867,7 +1471,7 @@ async fn recover_from_overflow(
         )));
     }
     *overflow_compacted = true;
-    if let Err(ce) = crate::compaction::compact(hub, s, p, cancel).await {
+    if let Err(ce) = crate::compaction::compact(hub, s, p, cancel, scope).await {
         if cancel.is_cancelled() {
             return Err(Outcome::Aborted);
         }
@@ -883,9 +1487,14 @@ fn short_error(e: &LlmError) -> String {
     crate::util::truncate_chars(e.message.trim(), SHORT_ERROR_CHARS)
 }
 
+fn writable_assistant(st: &SessionState, id: &str) -> Option<usize> {
+    let i = st.find_message(id)?;
+    (i >= st.writable_from()? && st.messages[i].role == Role::Assistant).then_some(i)
+}
+
 fn remove_message(hub: &Arc<Hub>, s: &Arc<Session>, id: &str) {
     let mut st = s.lock();
-    if let Some(i) = st.find_message(id) {
+    if let Some(i) = writable_assistant(&st, id) {
         st.messages.remove(i);
         hub.emit(
             &s.id,
@@ -899,7 +1508,9 @@ fn remove_message(hub: &Arc<Hub>, s: &Arc<Session>, id: &str) {
 /// On abort mid-stream: keep partial text/reasoning (marked "Aborted"), drop unfinished tool calls.
 fn keep_aborted_partial(hub: &Arc<Hub>, s: &Arc<Session>, id: &str) {
     let mut st = s.lock();
-    let Some(i) = st.find_message(id) else { return };
+    let Some(i) = writable_assistant(&st, id) else {
+        return;
+    };
     let m = &mut st.messages[i];
     m.parts.retain(|p| match p {
         Part::Tool { .. } => false,
@@ -907,7 +1518,14 @@ fn keep_aborted_partial(hub: &Arc<Hub>, s: &Arc<Session>, id: &str) {
         _ => true,
     });
     if m.parts.is_empty() {
-        st.messages.remove(i);
+        let removed = st.messages.remove(i);
+        if i == st.messages.len()
+            && let Some(run) = &st.run
+            && run.cancel.is_cancelled()
+            && let Some(receipt) = &run.undo_removed
+        {
+            receipt.get_or_init(|| removed.id);
+        }
         hub.emit(
             &s.id,
             SessionEvent::Removed {
@@ -928,9 +1546,17 @@ fn keep_aborted_partial(hub: &Arc<Hub>, s: &Arc<Session>, id: &str) {
     hub.emit_message(&s.id, m);
 }
 
-fn finalize_message(hub: &Arc<Hub>, s: &Arc<Session>, id: &str, resp: ref_llm::Response) {
+fn finalize_message(
+    hub: &Arc<Hub>,
+    s: &Arc<Session>,
+    id: &str,
+    resp: ref_llm::Response,
+    scope: ErrorScope,
+) {
     let mut st = s.lock();
-    let Some(i) = st.find_message(id) else { return };
+    let Some(i) = writable_assistant(&st, id) else {
+        return;
+    };
     let now = now_ms();
     {
         let m = &mut st.messages[i];
@@ -987,6 +1613,9 @@ fn finalize_message(hub: &Arc<Hub>, s: &Arc<Session>, id: &str, resp: ref_llm::R
                 if !m.parts.iter().any(|p| matches!(p, Part::Tool { .. })) {
                     m.error = Some("The response hit the output token limit.".into());
                 }
+            }
+            other if other != "content_filter" && matches!(scope, ErrorScope::Protected) => {
+                m.error = Some("Response ended unexpectedly.".into());
             }
             other => m.error = Some(format!("Response ended: {other}")),
         }
@@ -1234,10 +1863,13 @@ struct Call {
 /// Update a tool part in place and broadcast it.
 fn update_tool(hub: &Hub, s: &Session, msg_id: &str, index: usize, f: impl FnOnce(&mut Part)) {
     let mut st = s.lock();
-    let Some(mi) = st.find_message(msg_id) else {
+    if st.closed || !crate::ops::registered(hub, s) {
+        return;
+    }
+    let Some(mi) = writable_assistant(&st, msg_id) else {
         return;
     };
-    let Some(part) = st.messages[mi].parts.get_mut(index) else {
+    let Some(part @ Part::Tool { .. }) = st.messages[mi].parts.get_mut(index) else {
         return;
     };
     f(part);
@@ -1327,7 +1959,7 @@ async fn execute_batch(
 ) {
     let calls: Vec<Call> = {
         let st = s.lock();
-        let Some(mi) = st.find_message(msg_id) else {
+        let Some(mi) = writable_assistant(&st, msg_id) else {
             return;
         };
         st.messages[mi]
@@ -1551,19 +2183,15 @@ impl CallCtx<'_> {
             hub.set_status(&mut st, SessionStatus::Running);
         }
         self.set_state(ToolState::Running, None);
-        let on_output = live_output_sink(
-            hub,
-            s,
-            self.msg_id,
-            call.index,
-            matches!(entry.kind, Kind::Builtin | Kind::Harness),
-        );
         let tool_cancel = self.cancel.child_token();
         let call_ref = ToolCallRef {
             message_id: self.msg_id.to_string(),
             call_id: call.call_id.clone(),
             part_index: call.index,
         };
+        let on_output = live_output_sink(
+            hub, s, &call_ref, matches!(entry.kind, Kind::Builtin | Kind::Harness),
+        );
         let mut handle = tokio::spawn(toolset::dispatch(
             hub.clone(),
             s.clone(),
@@ -1663,8 +2291,7 @@ async fn run_one(
 fn live_output_sink(
     hub: &Arc<Hub>,
     s: &Arc<Session>,
-    msg_id: &str,
-    index: usize,
+    call_ref: &ToolCallRef,
     enabled: bool,
 ) -> toolset::OutputSink {
     if !enabled {
@@ -1675,7 +2302,9 @@ fn live_output_sink(
         // As if the last update was a full interval ago: the first chunk goes out at once.
         Instant::now() - LIVE_OUTPUT_INTERVAL,
     )));
-    let (hub, s, msg_id) = (Arc::downgrade(hub), Arc::downgrade(s), msg_id.to_string());
+    let run_id = s.lock().run.as_ref()?.id;
+    let call_ref = call_ref.clone();
+    let (hub, s) = (Arc::downgrade(hub), Arc::downgrade(s));
     Some(Arc::new(move |chunk: &str| {
         let tail = {
             let mut b = lock(&buf);
@@ -1693,15 +2322,28 @@ fn live_output_sink(
         let (Some(hub), Some(s)) = (hub.upgrade(), s.upgrade()) else {
             return;
         };
-        update_tool(&hub, &s, &msg_id, index, |p| {
-            if let Part::Tool { meta, .. } = p {
-                let mut m = match meta.take() {
-                    Some(Value::Object(m)) => m,
-                    _ => serde_json::Map::new(),
-                };
-                m.insert(LIVE_OUTPUT_KEY.into(), json!(tail));
-                *meta = Some(Value::Object(m));
-            }
+        let mut st = s.lock();
+        if st.closed || !crate::ops::registered(&hub, &s)
+            || st.run.as_ref().map(|run| run.id) != Some(run_id)
+        {
+            return;
+        }
+        let Some(mi) = writable_assistant(&st, &call_ref.message_id) else { return };
+        let Some(part) = st.messages[mi].parts.get_mut(call_ref.part_index) else { return };
+        let Part::Tool { call_id, state: ToolState::Running, meta, .. } = part else { return };
+        if *call_id != call_ref.call_id {
+            return;
+        }
+        let mut m = match meta.take() {
+            Some(Value::Object(m)) => m,
+            _ => serde_json::Map::new(),
+        };
+        m.insert(LIVE_OUTPUT_KEY.into(), json!(tail));
+        *meta = Some(Value::Object(m));
+        hub.emit(&s.id, SessionEvent::Part {
+            message_id: call_ref.message_id.clone(),
+            index: call_ref.part_index,
+            part: part.clone(),
         });
     }))
 }
@@ -1776,6 +2418,489 @@ mod tests {
     use serde_json::json;
     use std::sync::Arc;
     use std::time::Duration;
+
+    #[tokio::test]
+    async fn retired_append_is_silent() {
+        use crate::ops::tests::{attach_req, fixture};
+        use ref_proto::ServerFrame;
+        let (hub, a) = fixture(false).await;
+        crate::ops::close_session(&hub, &a).await;
+        let c = hub.add_conn();
+        c.lock().hello = true;
+        assert!(crate::api::handle(&hub, &c, attach_req(&a, true)).await.is_ok());
+        let b = hub.session(&a.id).expect("reopened");
+        c.out.drain();
+        let append = |s| super::append_only(&hub, s, user_message(MessageSource::Shell, "late".into(), vec![]));
+        append(&a);
+        assert!(!c.out.drain().iter().any(|f| matches!(f, ServerFrame::Event { .. })));
+        for s in [&a, &b] {
+            let st = s.lock();
+            assert!(st.messages.len() == 1 && st.queue.is_empty());
+        }
+        assert!(hub.store.load(&b.id).is_ok_and(|p| p.messages.len() == 1));
+        append(&b);
+        assert_eq!(b.lock().messages.len(), 2);
+        assert!(super::start_custom_run(&hub, &b, |_, _, _| async {}).is_ok());
+        append(&b);
+        assert_eq!(b.lock().queue.len(), 1);
+        b.lock().queue.clear();
+        assert!(wait_idle(&b, crate::ops::SESSION_STOP_WAIT).await);
+        b.lock().handoff_queue = Some(Arc::from([]));
+        append(&b);
+        assert_eq!(b.lock().queue.len(), 1);
+        assert!(super::start_custom_run(&hub, &b, |_, _, _| async {}).is_err());
+    }
+
+    #[tokio::test]
+    async fn retired_custom_run_never_starts() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        for temporary in [true, false] {
+            let (hub, s) = crate::ops::tests::fixture(false).await;
+            let c = hub.add_conn();
+            c.lock().hello = true;
+            c.lock().watch_all = true;
+            if temporary {
+                s.lock().closed = true;
+            } else {
+                hub.remove_session(&s.id);
+            }
+            let calls = Arc::new(AtomicUsize::new(0));
+            let count = calls.clone();
+            let result = super::start_custom_run(&hub, &s, move |_, _, _| async move {
+                count.fetch_add(1, Ordering::SeqCst);
+            });
+            assert!(wait_idle(&s, crate::ops::SESSION_STOP_WAIT).await);
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+            assert!(result.is_err() && s.lock().last_run_id.is_none());
+            assert!(!c.out.drain().iter().any(|f| matches!(f, ref_proto::ServerFrame::Event { .. })));
+        }
+    }
+
+    #[tokio::test]
+    async fn late_output_cannot_reopen_a_finished_call() {
+        let (hub, s) = crate::ops::tests::fixture(false).await;
+        let c = hub.add_conn();
+        c.lock().hello = true;
+        c.lock().watch_all = true;
+        let part = super::tool_part("call".into(), "tool".into(), String::new(), json!({}), String::new(), None, 1);
+        let msg = new_message(Role::Assistant, MessageSource::Human, vec![part]);
+        let call = super::ToolCallRef { message_id: msg.id.clone(), call_id: "call".into(), part_index: 0 };
+        s.lock().messages.push(msg);
+        assert!(super::start_custom_run(&hub, &s, |_, _, _| async {}).is_ok());
+        super::set_state(&hub, &s, &call.message_id, 0, ToolState::Running, None);
+        let sink = || super::live_output_sink(&hub, &s, &call, true).expect("output");
+        sink()("before");
+        let late = sink();
+        super::finish_tool(&hub, &s, &call.message_id, 0, ToolState::Done, ref_tools::ToolOutput::ok("done"));
+        c.out.drain();
+        late("after");
+        assert!(c.out.drain().is_empty());
+        assert!(matches!(&s.lock().messages[1].parts[0], Part::Tool { state: ToolState::Done, meta: None, .. }));
+        assert!(wait_idle(&s, crate::ops::SESSION_STOP_WAIT).await);
+    }
+
+    #[test]
+    fn withdrawal_checks_user_text_but_not_streamed_assistant_text() {
+        let mut before = user_message(MessageSource::Human, "a".into(), vec![]);
+        let mut after = before.clone();
+        after.parts = vec![Part::Text {
+            text: "b".into(),
+            time: before.time,
+        }];
+        assert!(!super::same_prompt(&before, &after));
+        before.role = Role::Assistant;
+        after.role = Role::Assistant;
+        assert!(super::same_prompt(&before, &after));
+    }
+
+    #[test]
+    fn public_diagnostics_preserve_classification_and_hints() {
+        use crate::convert::ErrorScope::{Plain, Protected};
+
+        let mut raw = ref_llm::classify_http_error(429, &Default::default(), "private");
+        raw.retry_hints = RetryHints {
+            header: Some(Duration::from_secs(1)),
+            body_field: Some(Duration::from_secs(2)),
+            text: Some(Duration::from_secs(3)),
+        };
+        raw.retry_after = raw.retry_hints.preferred();
+        assert!(super::public_error(raw.clone(), Plain).message == raw.message);
+        for scope in [Plain.join(Protected), Protected.join(Plain)] {
+            let e = super::public_error(raw.clone(), scope);
+            assert!(e.message == "HTTP 429: model request failed");
+            assert!(e.retryable && !e.context_overflow && !e.cancelled);
+            assert!(e.status == raw.status && e.retry_after == raw.retry_after);
+            assert!(e.retry_hints == raw.retry_hints);
+        }
+        let overflow = ref_llm::classify_http_error(413, &Default::default(), "private");
+        let e = super::public_error(overflow, Protected);
+        assert!(e.context_overflow && !e.retryable && e.message == "Model context limit exceeded");
+    }
+
+    #[test]
+    fn opaque_inputs_cannot_prove_plain_text() {
+        use ref_llm::ApiKind::{Anthropic, OpenAIChat, OpenAIResponses};
+        use ref_llm::{ChatMessage, Model, Request, UserContent, build_body};
+        use serde_json::Value;
+
+        let super::Prep { provider, mut model, .. } = wire_prep(OpenAIChat);
+        model.options.insert("temperature".into(), json!(0.3));
+        assert!(super::plain_options(&provider, &model));
+        for key in ["input", "messages", "body", "extraBody", "previous_response_id"] {
+            model.options.insert(key.into(), json!({}));
+            assert!(!super::plain_options(&provider, &model));
+            model.options.remove(key);
+        }
+
+        let req = Request {
+            system: vec!["test".into()],
+            messages: vec![ChatMessage::User(vec![UserContent::Text("question".into())])],
+            tools: vec![],
+            session_id: "fixed-session".into(),
+        };
+        let include = json!(["reasoning.encrypted_content"]);
+        for api in [OpenAIChat, OpenAIResponses, Anthropic] {
+            let super::Prep { provider, mut model, .. } = wire_prep(api);
+            model.id = "m".into();
+            let wire = |m: &Model| {
+                build_body(&provider, m, &req).unwrap_or_else(|_| panic!("diagnostic wire"))
+            };
+            // Compare the entire body against the ordinary spelling. The same
+            // session is important: Responses generates a prompt cache key.
+            let equivalent = |reasoning, options: Value, sampling: bool| {
+                let mut candidate = model.clone();
+                candidate.reasoning = reasoning;
+                candidate.options = options.as_object().unwrap().clone();
+                let mut ordinary = candidate.clone();
+                ordinary.options.remove("include");
+                ordinary.options.remove("body");
+                ordinary.options.remove("extraBody");
+                if sampling {
+                    if api == Anthropic {
+                        ordinary.temperature = Some(0.3);
+                    } else {
+                        ordinary.options.insert("temperature".into(), json!(0.3));
+                    }
+                }
+                assert!(super::plain_options(&provider, &ordinary));
+                let body = wire(&candidate);
+                assert!(body == wire(&ordinary));
+                if sampling {
+                    assert!(body["temperature"] == json!(0.3));
+                } else {
+                    assert!(body.get("temperature").is_none());
+                }
+                if api == OpenAIResponses && options.get("include").is_some() {
+                    assert!(body["include"] == include);
+                } else {
+                    assert!(body.get("include").is_none());
+                }
+                assert!(super::plain_options(&provider, &candidate));
+            };
+            equivalent(true, json!({"store":false,"include":include}), false);
+            equivalent(false, json!({"body":{"temperature":0.3}}), true);
+            equivalent(false, json!({"extraBody":{"temperature":0.3}}), true);
+            equivalent(true, json!({"include":include,"body":{"temperature":0.3},
+                                    "extraBody":{"temperature":0.3}}), true);
+            let rejected = |reasoning, options: Value| {
+                let mut m = model.clone();
+                m.reasoning = reasoning;
+                m.options = options.as_object().unwrap().clone();
+                assert!(!super::plain_options(&provider, &m));
+            };
+            for bad in [
+                json!(null), json!([]), json!("reasoning.encrypted_content"), json!([false]),
+                json!(["other"]), json!(["reasoning.encrypted_content","other"]),
+                json!(["reasoning.encrypted_content","reasoning.encrypted_content"]),
+            ] {
+                rejected(true, json!({"include":bad}));
+            }
+            for key in ["body", "extraBody"] {
+                for bad in [
+                    json!(null), json!(false), json!([]), json!({}), json!({"include":include}),
+                    json!({"temperature":null}), json!({"temperature":true}),
+                    json!({"temperature":"0.3"}), json!({"temperature":{"input":[]}}),
+                    json!({"temperature":0.3,"top_p":0.5}), json!({"temperature":0.3,"messages":[]}),
+                ] {
+                    rejected(true, json!({(key):bad,"include":include}));
+                }
+            }
+            for key in [
+                "messages", "input", "instructions", "system", "previousResponseId",
+                "previous_response_id", "tools", "unknown",
+            ] {
+                rejected(true, json!({(key):"external","include":include,"body":{"temperature":0.3}}));
+            }
+            for bad in [
+                json!({"extraBody":{"temperature":0.5},"body":{"temperature":0.3}}),
+                json!({"extraBody":{"temperature":null},"body":{"temperature":0.3}}),
+                json!({"extraBody":{"input":[]},"body":{"temperature":0.3}}),
+                json!({"temperature":0.5,"body":{"temperature":0.3}}),
+                json!({"store":"false","include":include}),
+            ] {
+                rejected(true, bad);
+            }
+            let mut sampled = model.clone();
+            sampled.options.insert("body".into(), json!({"temperature":0.3}));
+            sampled.temperature = Some(0.5);
+            assert!(!super::plain_options(&provider, &sampled));
+            sampled.temperature = Some(0.3);
+            sampled.options.insert("temperature".into(), json!(0.3));
+            assert!(super::plain_options(&provider, &sampled));
+            if api == OpenAIResponses {
+                for base in [
+                    json!({"reasoningEffort":"high","reasoningSummary":"auto"}),
+                    json!({"reasoning_effort":" high "}),
+                    json!({"reasoning_summary":" auto "}),
+                    json!({"reasoningEffort":" ","reasoningSummary":"auto"}),
+                    json!({"reasoningEffort":"high","reasoning_effort":"high"}),
+                ] {
+                    let mut options = base;
+                    options["include"] = include.clone();
+                    equivalent(false, options, false);
+                }
+                rejected(false, json!({"include":include}));
+                rejected(false, json!({"reasoningEffort":" ","include":include}));
+                rejected(false, json!({"effort":"high","include":include}));
+                rejected(true, json!({"store":true,"include":include}));
+                rejected(true, json!({"reasoning_effort":" none ","include":include}));
+                rejected(true, json!({"reasoningEffort":"high","reasoning_effort":"none","include":include}));
+                rejected(true, json!({"reasoningSummary":"auto","reasoning_summary":" ","include":include}));
+                equivalent(false, json!({"reasoningEffort":"high","reasoningSummary":"auto",
+                                         "include":include,"body":{"temperature":0.3}}), true);
+            } else {
+                equivalent(false, json!({"include":include}), false);
+            }
+            if api == Anthropic {
+                rejected(false, json!({"body":{"temperature":9007199254740993_u64}}));
+                for key in ["effort", "reasoningEffort", "reasoning_effort"] {
+                    rejected(false, json!({(key):"high","body":{"temperature":0.3}}));
+                }
+                rejected(false, json!({"thinking":{"type":"disabled"},"body":{"temperature":0.3}}));
+                for (id, options) in [
+                    ("claude-opus-4-7", json!({})),
+                    ("m", json!({"thinking":{"type":"enabled"}})),
+                ] {
+                    let mut m = model.clone();
+                    m.id = id.into();
+                    m.options = options.as_object().unwrap().clone();
+                    m.temperature = Some(0.3);
+                    assert!(wire(&m).get("temperature").is_none());
+                    m.temperature = None;
+                    m.options.insert("body".into(), json!({"temperature":0.3}));
+                    assert!(wire(&m)["temperature"] == json!(0.3));
+                    assert!(!super::plain_options(&provider, &m));
+                }
+            }
+        }
+    }
+
+    fn wire_prep(api: ref_llm::ApiKind) -> super::Prep {
+        let cfg = Arc::new(Config::default());
+        let mut tools = crate::toolset::assemble(&cfg, "test", &[]);
+        tools.retain(|e| matches!(e.def.name.as_str(), "read" | "write"));
+        tools.sort_by(|a, b| a.def.name.cmp(&b.def.name));
+        super::Prep {
+            cfg,
+            provider: ref_llm::Provider {
+                api,
+                id: "test".into(),
+                base_url: String::new(),
+                api_key: None,
+                headers: Default::default(),
+                proxy: ref_llm::ProxySetting::Direct,
+                set_cache_key: true,
+                chunk_timeout: Duration::ZERO,
+            },
+            model: ref_llm::Model {
+                id: "test".into(),
+                context: 0,
+                output: 0,
+                images: false,
+                reasoning: false,
+                options: Default::default(),
+                temperature: None,
+                top_p: None,
+            },
+            model_ref: Default::default(),
+            agent: "test".into(),
+            cwd: String::new(),
+            system: vec!["test".into()],
+            tools,
+        }
+    }
+
+    #[test]
+    fn wire_read_is_the_effective_choice() {
+        use ref_llm::ApiKind::{Anthropic, OpenAIChat, OpenAIResponses};
+        use ref_llm::{ChatMessage, Request, UserContent, build_body};
+        use serde_json::Value;
+
+        for api in [OpenAIChat, OpenAIResponses, Anthropic] {
+            let mut p = wire_prep(api);
+            let shell = Request {
+                system: p.system.clone(),
+                messages: vec![],
+                tools: p.tools.iter().map(|e| e.def.clone()).collect(),
+                session_id: "test".into(),
+            };
+            let Ok(expected) = build_body(&p.provider, &p.model, &shell) else {
+                panic!("wire baseline");
+            };
+            let read = &expected["tools"][0];
+            let write = &expected["tools"][1];
+            let mut check = |options: Value, allow: bool| {
+                p.model.options = options.as_object().expect("fixture").clone();
+                for vision in [true, false] {
+                    p.model.images = vision;
+                    let mut parts = vec![UserContent::Text("test".into())];
+                    if vision {
+                        let image = ref_proto::ImageData::new("image/png", "AA==");
+                        parts.push(UserContent::Image(image));
+                    }
+                    let req = Request {
+                        messages: vec![ChatMessage::User(parts)],
+                        ..shell.clone()
+                    };
+                    let Ok(body) = build_body(&p.provider, &p.model, &req) else {
+                        panic!("wire request");
+                    };
+                    assert!(super::permits_read(api, &body, &expected) == allow, "actual");
+                    assert!(super::wire_read_available(&p, &shell) == allow, "shell");
+                }
+            };
+            check(json!({}), true);
+            check(json!({"body":{"tools":[write,read],"temperature":0.3}}), true);
+            check(json!({"extraBody":{"tools":[read]}}), true);
+            let mut fake = read.clone();
+            let schema = match api {
+                OpenAIChat => &mut fake["function"]["parameters"],
+                OpenAIResponses => &mut fake["parameters"],
+                Anthropic => &mut fake["input_schema"],
+            };
+            *schema = json!({});
+            for tools in [
+                json!([]),
+                json!(null),
+                json!([read, read]),
+                json!([fake]),
+                json!([write]),
+            ] {
+                check(json!({"body":{"tools":tools}}), false);
+            }
+            for bad in [
+                json!({"tool_choice":null}),
+                json!({"tool_choice":"none"}),
+                json!({"function_call":"none"}),
+                json!({"functions":[]}),
+                json!({"allowedTools":["write"]}),
+            ] {
+                check(json!({"extraBody":bad}), false);
+            }
+            if api == Anthropic {
+                let forced = json!({"type":"tool","name":"read"});
+                check(json!({"tools":[],"disableParallelToolUse":true}), true);
+                check(json!({"body":{"tool_choice":forced}}), true);
+                check(json!({"body":{"tool_choice":{"type":"any"}}}), true);
+                let conflict = json!({"type":"auto","name":"read"});
+                check(json!({"body":{"tool_choice":conflict}}), false);
+                check(json!({"extraBody":{"tools":[]},"body":{"tools":[read]}}), true);
+                for mode in ["enabled", "adaptive"] {
+                    check(json!({"thinking":{"type":mode}}), true);
+                    let opts = json!({"thinking":{"type":mode},"body":{"tool_choice":forced}});
+                    check(opts, false);
+                    check(json!({"thinking":{"type":mode},"body":{"tool_choice":{"type":"any"}}}), false);
+                    for field in ["temperature", "top_p"] {
+                        let mut opts = json!({"thinking":{"type":mode},"body":{}});
+                        opts["body"][field] = json!(0.3);
+                        check(opts, false);
+                    }
+                }
+                let active = json!({"type":"enabled","budget_tokens":1024});
+                let adaptive = json!({"type":"adaptive"});
+                let disabled = json!({"type":"disabled"});
+                for thinking in [
+                    json!(null),
+                    json!("disabled"),
+                    json!({"type":"unknown"}),
+                    json!({"type":"enabled"}),
+                    json!({"type":"enabled","budgetTokens":1024}),
+                    json!({"type":"enabled","budget_tokens":1024,"budgetTokens":1024}),
+                    json!({"type":"enabled","budget_tokens":1024,"other":true}),
+                    json!({"type":"disabled","budget_tokens":1024}),
+                    json!({"type":"adaptive","display":false}),
+                    json!({"type":"adaptive","display":"other"}),
+                    json!({"type":"adaptive","budgetTokens":1024}),
+                    json!({"type":"adaptive","other":true}),
+                ] {
+                    check(json!({"body":{"thinking":thinking}}), false);
+                }
+                for budget in [
+                    json!(null), json!(false), json!("1024"), json!(1024.0), json!(-1),
+                    json!(0), json!(1023), json!(32000), json!(32001),
+                ] {
+                    check(json!({"body":{"thinking":{"type":"enabled","budget_tokens":budget}}}), false);
+                }
+                for thinking in [&active, &adaptive] {
+                    for limit in [json!(null), json!(true), json!("2048"), json!(2048.0), json!(-1), json!(0)] {
+                        check(json!({"body":{"thinking":thinking,"max_tokens":limit}}), false);
+                    }
+                    let mut missing = expected.clone();
+                    missing["thinking"] = thinking.clone();
+                    missing.as_object_mut().unwrap().remove("max_tokens");
+                    assert!(!super::permits_read(api, &missing, &expected));
+                    for parallel in [true, false] {
+                        let choice = json!({"type":"auto","disable_parallel_tool_use":parallel});
+                        check(json!({"body":{"thinking":thinking,"tool_choice":choice}}), true);
+                    }
+                }
+                check(json!({"body":{"thinking":disabled,"tool_choice":forced}}), true);
+                check(json!({"body":{"thinking":active,"max_tokens":1024}}), false);
+                check(json!({"body":{"thinking":active,"max_tokens":1025,
+                                     "tool_choice":{"type":"auto"}}}), true);
+                check(json!({"thinking":{"type":"enabled","budgetTokens":2048},
+                             "body":{"thinking":adaptive}}), false);
+                check(json!({"extraBody":{"thinking":active},"body":{"thinking":adaptive}}), false);
+                check(json!({"effort":"high","disableParallelToolUse":true}), true);
+                check(json!({"extraBody":{"thinking":{"type":"enabled","budget_tokens":false}},
+                             "body":{"thinking":{"type":"enabled","budget_tokens":2048}}}), true);
+                for budget in [10, 40000] {
+                    check(json!({"thinking":{"type":"enabled","budgetTokens":budget}}), true);
+                }
+                let mut cached = read.clone();
+                cached["cache_control"] = json!({"type":"ephemeral"});
+                check(json!({"body":{"tools":[cached]}}), true);
+                cached["cache_control"]["other"] = json!(true);
+                check(json!({"body":{"tools":[cached]}}), false);
+                continue;
+            }
+            let function = |name| match api {
+                OpenAIChat => json!({"type":"function","function":{"name":name}}),
+                _ => json!({"type":"function","name":name}),
+            };
+            check(json!({"toolChoice":"none"}), false);
+            check(json!({"tool_choice":"required","parallelToolCalls":false}), true);
+            check(json!({"tool_choice":"none","body":{"tool_choice":"auto"}}), true);
+            check(json!({"tool_choice":function("read")}), true);
+            check(json!({"tool_choice":function("write")}), false);
+            for (tools, allow) in [
+                (json!([function("read"),function("write")]), true),
+                (json!([function("read"),function("read")]), false),
+                (json!([function("write")]), false),
+                (json!([function("read"),function("unknown")]), false),
+            ] {
+                let chat = json!({
+                    "type":"allowed_tools", "allowed_tools":{"mode":"auto","tools":tools}
+                });
+                let responses = json!({"type":"allowed_tools","mode":"required","tools":tools});
+                check(json!({"body":{"tool_choice":chat}}), allow && api == OpenAIChat);
+                check(
+                    json!({"body":{"tool_choice":responses}}),
+                    allow && api == OpenAIResponses,
+                );
+            }
+        }
+    }
 
     #[tokio::test]
     async fn no_new_run_after_shutdown_cancelled() {

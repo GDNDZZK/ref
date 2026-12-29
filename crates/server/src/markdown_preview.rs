@@ -8,7 +8,7 @@ mod tests;
 
 use crate::api::ApiError;
 use crate::hub::{Conn, Hub};
-use crate::session::Session;
+use crate::session::{MidLocation, Session, SessionState};
 use pulldown_cmark::{CowStr, Event, Options, Parser, Tag, TagEnd};
 use ref_config::{Action, Config};
 use ref_proto::{ImageData, Message, Part, Role};
@@ -53,6 +53,15 @@ impl From<PreviewError> for ApiError {
         };
         Self::coded(code, message)
     }
+}
+
+/// Pure byte validation/transcoding, under the attachment worker budget.
+pub(crate) fn checked_attachment(bytes: &[u8]) -> Result<ImageData> {
+    decode::decode_preview(bytes, false)
+}
+
+pub(crate) fn observer_attachment(bytes: &[u8]) -> Result<ImageData> {
+    decode::decode_observer(bytes)
 }
 
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
@@ -122,46 +131,44 @@ impl Binding {
         Ok(())
     }
 
-    /// Only query SQLite for messages strictly preceding the live window. Recheck after
-    /// storage I/O: undo can move the window, or bring the message back into memory.
-    fn current_text(&self) -> Result<String> {
-        let mut history = None;
-        loop {
-            self.check_subscription()?;
-            let st = self.session.lock();
-            if st.closed || !Arc::ptr_eq(&self.cfg, &st.cfg) {
-                return Err(Unbound);
-            }
-            if self.cwd != st.info.cwd || self.agent != st.info.agent {
-                return Err(Unbound);
-            }
-            if let Some(msg) = st.messages.iter().rev().find(|m| m.id == self.mid) {
-                return self.text(msg).map(str::to_owned);
-            }
-            let start = st.window_start_seq;
-            drop(st);
-            if let Some((seq, msg)) = history {
-                if seq >= start {
-                    return Err(Unbound);
-                }
-                return self.text(&msg).map(str::to_owned);
-            }
-            if start == 0 {
-                return Err(Unbound);
-            }
-            let sid = &self.session.id;
-            let store = &self.hub.store;
-            let seq = store
-                .message_seq(sid, &self.mid)
-                .map_err(|_| Unavailable)?
-                .filter(|seq| *seq < start)
-                .ok_or(Unbound)?;
-            let msg = store
-                .load_message(sid, &self.mid)
-                .map_err(|_| Unavailable)?
-                .ok_or(Unbound)?;
-            history = Some((seq, msg));
+    fn position(&self, st: &SessionState) -> Result<(u64, MidLocation)> {
+        self.check_subscription()?;
+        if st.closed || !Arc::ptr_eq(&self.cfg, &st.cfg)
+            || self.cwd != st.info.cwd || self.agent != st.info.agent
+        {
+            return Err(Unbound);
         }
+        Ok((st.window_start_seq, st.unique_mid(&self.mid).ok_or(Unbound)?))
+    }
+
+    /// Each independent check may find the text in a different window, but
+    /// no single lookup may switch sources across its blocking read.
+    fn current_text(&self) -> Result<String> {
+        let (window, location) = self.position(&self.session.lock())?;
+        let sid = &self.session.id;
+        let store = &self.hub.store;
+        let disk = match location {
+            MidLocation::Message(_) => {
+                store.check_prefix(sid, window, vec![self.mid.clone()]).map_err(|_| Unbound)?;
+                None
+            }
+            MidLocation::Absent if window > 0 => {
+                let (_, msg) = store.load_bound(sid, &self.mid, Some(window))
+                    .map_err(|_| Unbound)?.ok_or(Unbound)?;
+                Some(msg)
+            }
+            _ => return Err(Unbound),
+        };
+        let st = self.session.lock();
+        if self.position(&st)? != (window, location) {
+            return Err(Unbound);
+        }
+        let message = match location {
+            MidLocation::Message(i) => &st.messages[i],
+            MidLocation::Absent => disk.as_ref().ok_or(Unbound)?,
+            MidLocation::Queued(_) => return Err(Unbound),
+        };
+        self.text(message).map(str::to_owned)
     }
 }
 
@@ -295,4 +302,55 @@ fn authorize(cfg: &Config, agent: &str, tool: &str, subject: &str) -> Result<()>
         return Err(Permission);
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn same_markdown_text_is_not_identity() {
+    let (hub, session) = crate::ops::tests::fixture(false).await;
+    let conn = hub.add_conn();
+    {
+        let mut c = conn.lock();
+        c.hello = true;
+        c.frontend = true;
+        c.watch.insert(session.id.clone());
+    }
+    let text = "![](fixture.png)";
+    let mut msg = crate::session::user_message(ref_proto::MessageSource::Human, text.into(), vec![]);
+    msg.role = Role::Assistant;
+    msg.time_end = Some(msg.time);
+    let binding = {
+        let mut st = session.lock();
+        st.messages = vec![msg.clone()];
+        Binding {
+            hub: hub.clone(), conn, session: session.clone(), mid: msg.id.clone(), part: 0,
+            cfg: st.cfg.clone(), cwd: st.info.cwd.clone(), agent: st.info.agent.clone(),
+        }
+    };
+    let preview = Preview { binding, text: text.into() };
+    assert!(preview.recheck().is_ok());
+    crate::ops::persist(&hub, &session);
+    assert!(hub.store.flush().is_ok());
+    session.lock().window_start_seq = 1;
+    assert!(matches!(preview.recheck(), Err(Unbound)));
+    session.lock().messages.clear();
+    assert!(preview.recheck().is_ok());
+    session.lock().queue.push_back(msg.clone());
+    assert!(matches!(preview.recheck(), Err(Unbound)));
+    {
+        let mut st = session.lock();
+        st.queue.clear();
+        st.handoff_queue = Some(vec![msg.clone()].into());
+    }
+    assert!(matches!(preview.recheck(), Err(Unbound)));
+    {
+        let mut st = session.lock();
+        st.handoff_queue = None;
+        st.window_start_seq = 0;
+        st.messages = vec![msg.clone(), msg];
+    }
+    assert!(matches!(preview.recheck(), Err(Unbound)));
+    session.lock().messages.pop();
+    assert!(preview.recheck().is_ok());
+    drop(preview);
 }

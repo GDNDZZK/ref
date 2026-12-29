@@ -2,6 +2,7 @@
 
 mod agent_switch;
 pub mod api;
+mod attachments;
 pub mod compaction;
 pub(crate) mod config_files;
 mod convert;
