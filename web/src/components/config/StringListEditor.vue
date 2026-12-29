@@ -164,6 +164,7 @@ function addDraft(): void {
         :aria-label="t('config.moveDown')"
         :title="t('config.moveDown')"
         :disabled="disabled || index === rows.length - 1"
+        @click="moveItem(index, 1)"
       >
         ↓
       </button>
