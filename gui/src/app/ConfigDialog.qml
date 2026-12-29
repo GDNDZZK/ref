@@ -698,7 +698,8 @@ FocusScope {
 
 			function eligible(): bool {
 				return !invalid && saveFlow.owner === request && started && installed && action
-					&& saveFlow.active(source) && !source.dirty && source.selectedFile === file && !dialog.pendingDirtyAction
+					&& saveFlow.active(source) && !source.dirty && !dialog.effectiveDirty
+					&& source.selectedFile === file && !dialog.pendingDirtyAction
 			}
 
 			function finish(): void {
@@ -722,7 +723,7 @@ FocusScope {
 				const call = saveFlow.attempt
 				cancel()
 				if (saveFlow.attempt === call && !saveFlow.owner && !dialog.pendingDirtyAction
-						&& saveFlow.active(source) && !source.dirty && source.selectedFile === file)
+						&& saveFlow.active(source) && !source.dirty && !dialog.effectiveDirty && source.selectedFile === file)
 					dialog.executeAction(next)
 			}
 
