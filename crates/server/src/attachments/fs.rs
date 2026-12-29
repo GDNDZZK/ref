@@ -980,7 +980,7 @@ mod platform {
             Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
             RootDirectory: parent.as_raw_handle(), ObjectName: &string,
             Attributes: OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE,
-            SecurityDescriptor: security, SecurityQualityOfService: null(),
+            SecurityDescriptor: security.cast_const().cast(), SecurityQualityOfService: null(),
         };
         let mut handle = null_mut();
         let mut io = IO_STATUS_BLOCK::default();
