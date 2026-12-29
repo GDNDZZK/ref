@@ -2401,6 +2401,9 @@ mod tests {
             assert!(hub.store.reference_lease() == Ok(mode != "text"));
             assert!(hub.store.attachments().is_ok() == (mode == "shared"));
             if mode == "degraded" { assert!(std::fs::rename(hidden, marker).is_ok()); }
+            drop(_lease);
+            assert!(hub.store.reference_lease() == Ok(mode != "text"));
+            assert!(hub.store.attachments().is_ok() == (mode == "shared"));
             (hub, watch)
         }
 
@@ -2555,14 +2558,14 @@ mod tests {
         let db = rusqlite::Connection::open_with_flags(&hub.store.path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
             .ok().expect("independent writer");
         let tx = db.unchecked_transaction().ok().expect("write");
-        assert!(tx.execute("DELETE FROM messages WHERE session_id=?1", [sid]).is_ok_and(|n| n > 0));
+        assert!(tx.execute("DELETE FROM messages WHERE session_id=?1", [sid]).is_ok_and(|n| n > 0), "remove rows");
         for n in 0..rows.len() {
             let i = if reverse { rows.len() - 1 - n } else { n };
             let m = &rows[i];
             let data = if bad_first && i == 0 { "{".into() } else { serde_json::to_string(m).ok().expect("body") };
             let layout = ref_proto::compute_layout_meta(i as u64, m);
             assert!(matches!(tx.execute("INSERT INTO messages(session_id,seq,id,time,data,layout_meta) VALUES(?,?,?,?,?,?)",
-                rusqlite::params![sid, i as u64, m.id, m.time, data, json!(layout).to_string()]), Ok(1)));
+                rusqlite::params![sid, i as u64, m.id, m.time, data, json!(layout).to_string()]), Ok(1)), "write row");
         }
         assert!(tx.commit().is_ok() && db.close().is_ok());
         snapshot(hub, sid, rows, bad_first);
@@ -2587,7 +2590,15 @@ mod tests {
         let c = hub.add_conn();
         c.lock().hello = true;
         c.lock().watch_all = true;
+        check_observer(hub, &c);
         c
+    }
+
+    fn check_observer(hub: &Hub, c: &crate::hub::Conn) {
+        assert!(hub.conns().iter().any(|v| std::ptr::eq(v.as_ref(), c)), "observer missing");
+        let st = c.lock();
+        assert!(st.hello && st.watch_all && !c.kill.is_cancelled() && !c.out.overflow.load(Ordering::SeqCst),
+            "incomplete observer");
     }
 
     fn hits(hub: &Hub, step: Step) -> usize {
@@ -2605,9 +2616,162 @@ mod tests {
         assert!(iter.next().is_none());
     }
 
+    fn expect_trace(hub: &Hub, want: &[PrefixTrace]) {
+        use PrefixTrace::*;
+        let log = lock(&hub.update.claim_step.3);
+        assert_eq!(log.len(), want.len(), "prefix trace length");
+        for (i, (got, expected)) in log.iter().zip(want).enumerate() {
+            assert!(match (got, expected) {
+                (At(a), At(b)) => a == b,
+                (Lookup { sid, window, ids, batch: true },
+                    Lookup { sid: s, window: w, ids: k, batch: true }) => sid == s && window == w && ids == k,
+                (Returned(a), Returned(b)) => a == b,
+                (JoinFailed, JoinFailed) => true,
+                _ => false,
+            }, "prefix event {i}");
+        }
+    }
+
+    // Build the expected sequence from fixture inputs, never from recorded events.
+    fn prefixes(expected: &[(&str, u64, &[&str], bool)]) -> Vec<PrefixTrace> {
+        use PrefixTrace::*;
+        let mut trace = Vec::new();
+        for &(sid, window, keys, ok) in expected {
+            trace.push(At(Step::WindowTaken));
+            if window != 0 && !keys.is_empty() { trace.push(At(Step::PrefixWorker)); }
+            trace.push(Lookup { sid: sid.into(), window, ids: keys.iter().map(|k| k.to_string()).collect(), batch: true });
+            trace.push(Returned(ok));
+            if ok { trace.push(At(Step::PrefixReturned)); }
+        }
+        trace
+    }
+
+    fn dispatched(mut trace: Vec<PrefixTrace>, members: usize, pinned: bool) -> Vec<PrefixTrace> {
+        use PrefixTrace::At;
+        trace.push(At(Step::MembersReady));
+        for i in 0..members {
+            trace.push(At(Step::BeforeInstall(i)));
+            trace.push(At(Step::Installed(i)));
+        }
+        for i in 0..members { trace.push(At(Step::BeforeDispatch(i))); }
+        trace.push(At(Step::Retiring));
+        if pinned { trace.push(At(Step::Immediate)); }
+        trace
+    }
+
+    struct Draft {
+        session: Arc<Session>,
+        base: Arc<crate::store::TextBase>,
+        window: u64,
+        last: Option<u64>,
+        force: bool,
+        conflict: bool,
+        closed: bool,
+        messages: Vec<Message>,
+        queue: Vec<Message>,
+        shadow: Option<Arc<[Message]>>,
+        shadow_copy: Option<Vec<Message>>,
+    }
+
+    fn freeze(hub: &Hub, s: &Arc<Session>) -> Draft {
+        let st = s.lock();
+        check_lab_route(hub, &st);
+        assert!(st.info.id == s.id && st.run.is_none(), "draft owner");
+        Draft {
+            session: s.clone(), base: st.text_base.clone(), window: st.window_start_seq, last: st.last_run_id,
+            force: st.force_persist, conflict: st.text_base.conflicted(), closed: st.closed,
+            messages: st.messages.clone(), queue: st.queue.iter().cloned().collect(),
+            shadow: st.handoff_queue.clone(), shadow_copy: st.handoff_queue.as_deref().map(<[Message]>::to_vec),
+        }
+    }
+
+    fn same_messages(a: &[Message], b: &[Message]) {
+        assert_eq!(a.len(), b.len(), "draft length");
+        for (x, y) in a.iter().zip(b) {
+            let left = serde_json::to_value(x).ok().expect("actual message");
+            let right = serde_json::to_value(y).ok().expect("expected message");
+            assert!(left == right, "draft content");
+        }
+    }
+
+    fn unchanged(hub: &Hub, want: &Draft) {
+        let st = want.session.lock();
+        check_lab_route(hub, &st);
+        assert!(st.info.id == want.session.id && st.run.is_none() && Arc::ptr_eq(&st.text_base, &want.base)
+            && st.window_start_seq == want.window && st.last_run_id == want.last && st.force_persist == want.force
+            && st.text_base.conflicted() == want.conflict && st.closed == want.closed, "draft state");
+        same_messages(&st.messages, &want.messages);
+        same_messages(&st.queue.iter().cloned().collect::<Vec<_>>(), &want.queue);
+        match (&st.handoff_queue, &want.shadow, &want.shadow_copy) {
+            (None, None, None) => {}
+            (Some(now), Some(original), Some(copy)) => {
+                assert!(Arc::ptr_eq(now, original), "shadow identity");
+                same_messages(now, copy);
+            }
+            _ => panic!("shadow presence"),
+        }
+    }
+
+    enum Expected {
+        Absent,
+        Live(Draft),
+        Replaced { original: Draft, current: Draft },
+        FirstInstalled(Draft),
+        Cold { window: u64, messages: Vec<Message> },
+    }
+
+    fn check_members(hub: &Hub, r: &UpdateResume, want: &[Expected]) -> usize {
+        assert_eq!(want.len(), r.sessions.len(), "member evidence");
+        let mut seen = HashSet::new();
+        let mut installed = 0;
+        let mut present = 0;
+        for (i, (e, state)) in r.sessions.iter().zip(want).enumerate() {
+            assert!(seen.insert(&e.id), "duplicate member");
+            if matches!(state, Expected::Absent) {
+                assert!(hub.session(&e.id).is_none(), "unexpected load");
+                continue;
+            }
+            present += 1;
+            let s = hub.session(&e.id).expect("missing member");
+            assert!(s.id == e.id, "wrong member");
+            let draft = match state {
+                Expected::Absent => unreachable!(),
+                Expected::Live(draft) => draft,
+                Expected::FirstInstalled(draft) => {
+                    assert!(i == 0 && want.len() == 2 && matches!(&want[1], Expected::Live(_) | Expected::Replaced { .. }),
+                        "partial installation");
+                    installed = 1;
+                    same_messages(&draft.queue, &e.queue);
+                    draft
+                }
+                Expected::Replaced { original, current } => {
+                    assert!(original.session.id == e.id && !Arc::ptr_eq(&s, &original.session), "replacement");
+                    unchanged(hub, original);
+                    current
+                }
+                Expected::Cold { window, messages } => {
+                    let st = s.lock();
+                    check_lab_route(hub, &st);
+                    assert!(st.info.id == e.id && st.window_start_seq == *window && !st.closed && !st.force_persist
+                        && st.run.is_none() && st.last_run_id.is_none() && !st.text_base.conflicted()
+                        && st.queue.is_empty() && st.handoff_queue.is_none(), "cold winner");
+                    same_messages(&st.messages, messages);
+                    continue;
+                }
+            };
+            assert!(Arc::ptr_eq(&s, &draft.session), "winner changed");
+            assert!(draft.last.is_none_or(|id| id == 99)
+                && (i < installed || draft.queue.iter().all(|m| m.id == "arrival")), "unexpected delivery");
+            unchanged(hub, draft);
+        }
+        assert_eq!(hub.sessions().len(), present, "member table");
+        installed
+    }
+
     // The async stack only signals and waits. A separate worker takes the
     // original lock and performs the intervention. Drop releases on unwind.
-    async fn during(hub: &Arc<Hub>, step: Step, change: impl FnOnce(&Arc<Hub>) + Send + 'static) {
+    async fn during<T: Send + 'static>(hub: &Arc<Hub>, step: Step,
+        change: impl FnOnce(&Arc<Hub>) -> T + Send + 'static) -> T {
         let (signal, seen) = std::sync::mpsc::channel();
         let (release, wait) = std::sync::mpsc::channel();
         let (ack, done) = std::sync::mpsc::channel();
@@ -2619,12 +2783,24 @@ mod tests {
         let h = hub.clone();
         let control = tokio::task::spawn_blocking(move || {
             assert!(seen.recv_timeout(WAIT).is_ok());
-            change(&h);
+            let owner = {
+                let rec = lock(&h.update.recovery);
+                let rec = rec.as_ref().expect("gate owner");
+                assert!(rec.issued.load(Ordering::Acquire), "unissued gate");
+                Arc::downgrade(rec)
+            };
+            let evidence = change(&h);
             assert!(release.send(()).is_ok() && done.recv_timeout(WAIT).ok() == Some(true));
+            (owner, evidence)
         });
         tokio::time::timeout(WAIT, restore_after_update(hub)).await.ok().expect("restore timeout");
-        assert!(tokio::time::timeout(WAIT, control).await.is_ok_and(|r| r.is_ok()));
+        let (owner, evidence) = tokio::time::timeout(WAIT, control).await
+            .ok().expect("control timeout").ok().expect("control");
+        if let Some(rec) = lock(&hub.update.recovery).as_ref() {
+            assert!(owner.ptr_eq(&Arc::downgrade(rec)), "changed recovery");
+        }
         assert!(hits(hub, step) > 0 && lock(&hub.update.claim_step.0).is_none());
+        evidence
     }
 
     fn material(hub: &Hub, r: &UpdateResume, result: Option<&UpdateResultFile>) -> Arc<Recovery> {
@@ -2641,35 +2817,49 @@ mod tests {
     }
 
     async fn refused(hub: &Arc<Hub>, c: &crate::hub::Conn, r: &UpdateResume,
-        result: Option<&UpdateResultFile>, installed: usize) {
+        result: Option<&UpdateResultFile>, want: &[Expected]) {
+        let installed = check_members(hub, r, want);
+        let winners = hub.sessions();
+        check_observer(hub, c);
         let rec = material(hub, r, result);
         let status = hub.update.status_for(true);
         assert!(hub.update.quarantined.load(Ordering::Acquire) && !hub.update.last_open_allowed());
         assert!(status.phase == UpdatePhase::Error && status.just_updated_from.is_none());
         assert!(lock(&hub.update.state).error.as_deref() == Some(SLOT_ERROR));
         assert!(hits(hub, Step::Retiring) == 0 && hits(hub, Step::Immediate) == 0);
-        for (i, item) in r.sessions.iter().enumerate() {
+        for i in 0..r.sessions.len() {
             assert!(hits(hub, Step::Installed(i)) == usize::from(i < installed));
             assert!(hits(hub, Step::BeforeDispatch(i)) == 0);
-            if let Some(s) = hub.session(&item.id) {
-                let st = s.lock();
-                check_lab_route(hub, &st);
-                assert!(st.run.is_none() && st.last_run_id.is_none_or(|id| id == 99));
-                if i < installed { assert!(json!(st.queue) == json!(item.queue)); }
-                else { assert!(st.queue.iter().all(|m| m.id == "arrival")); }
-            }
         }
         let dir = hub.opts.state_dir.as_deref().expect("state");
         assert!(!dir.join(RESUME_FILE).try_exists().ok().expect("slot"));
         let trace = lock(&hub.update.claim_step.3).len();
+        let issued = calls(hub, IoPoint::BeforeCall);
+        let expected: &[SlotOp] = if result.is_some() {
+            &[SlotOp::Rename, SlotOp::Feedback, SlotOp::Claimed]
+        } else { &[SlotOp::Rename, SlotOp::Claimed] };
+        assert!(issued.as_slice() == expected && calls(hub, IoPoint::ReturnedOk).as_slice() == expected,
+            "claim operations");
         restore_after_update(hub).await;
         assert!(Arc::ptr_eq(&rec, &material(hub, r, result)) && lock(&hub.update.claim_step.3).len() == trace);
         let old = json!({"sessions":[{"id":r.sessions[0].id}]});
         publish_raw(dir, "last-open.json", &old);
+        let parent = attachments::state_dir(dir).ok().expect("last-open root");
+        let original = object(&parent, "last-open.json").ok().flatten().expect("last-open");
         crate::last_open::start(hub).await;
         hub.last_open.send_with_offer(|offer| assert!(offer.is_none()));
         assert!(std::fs::read(dir.join("last-open.json")).is_ok_and(|b|
             serde_json::from_slice::<serde_json::Value>(&b).ok() == Some(old)));
+        assert!(object(&parent, "last-open.json").ok().flatten() == Some(original), "last-open changed");
+        assert!(Arc::ptr_eq(&rec, &material(hub, r, result)) && lock(&hub.update.claim_step.3).len() == trace
+            && calls(hub, IoPoint::BeforeCall) == issued, "replay");
+        assert_eq!(check_members(hub, r, want), installed);
+        assert!(winners.iter().all(|s| hub.session(&s.id).is_some_and(|v| Arc::ptr_eq(s, &v))), "reloaded winner");
+        no_dispatch(hub, c, r, installed);
+    }
+
+    fn no_dispatch(hub: &Hub, c: &crate::hub::Conn, r: &UpdateResume, installed: usize) {
+        check_observer(hub, c);
         let mut queues = 0;
         for frame in c.out.drain() {
             match frame {
@@ -2684,11 +2874,18 @@ mod tests {
             }
         }
         assert_eq!(queues, installed);
+        check_observer(hub, c);
     }
 
-    async fn delivered(hub: &Arc<Hub>, r: &UpdateResume) {
+    async fn delivered(hub: &Arc<Hub>, r: &UpdateResume, result: Option<&UpdateResultFile>) {
         assert!(lock(&hub.update.recovery).is_none() && !hub.update.quarantined.load(Ordering::Acquire));
-        assert!(hub.update.status_for(true).just_updated_from.as_deref() == Some(r.updated_from.as_str()));
+        let status = hub.update.status_for(true);
+        if let Some(f) = result {
+            assert!(status.phase == UpdatePhase::Error && status.just_updated_from.is_none()
+                && lock(&hub.update.state).error.as_ref() == Some(&f.error), "delivered feedback");
+        } else {
+            assert!(status.just_updated_from.as_deref() == Some(r.updated_from.as_str()));
+        }
         for (i, e) in r.sessions.iter().enumerate() {
             assert!(hits(hub, Step::Installed(i)) == 1 && hits(hub, Step::BeforeDispatch(i)) == 1);
             let s = hub.session(&e.id).expect("delivered");
@@ -2722,22 +2919,28 @@ mod tests {
                 let live = crate::ops::get_or_load(&hub, &s.id).await.ok().expect("cold");
                 let winner = resident(&hub, &s.id, &rows, 3);
                 assert!(Arc::ptr_eq(&winner, &live));
+                let original = freeze(&hub, &live);
                 let alias = live.lock().dup_anchor.as_ref().expect("anchor").id.clone();
                 assert!(alias != q.id && !crate::store::valid_id(&alias));
                 let mut queued = q.clone();
                 queued.id = alias.clone();
                 assert!(load_suspended(&hub, entry(&s, vec![queued])).await.is_err());
                 batches(&hub, &[(&s.id, 3, &[&alias], false)]);
+                unchanged(&hub, &original);
                 rows[0].id = "old".into();
                 rewrite(&hub, &s.id, &rows, reverse, false);
                 assert!(load_suspended(&hub, entry(&s, vec![q.clone()])).await.is_err());
                 batches(&hub, &[(&s.id, 3, &[&alias], false), (&s.id, 3, &["q"], false)]);
+                unchanged(&hub, &original);
                 // Even deleting both physical hits cannot erase the winner's frozen history.
                 rows[2].id = "other".into();
                 rewrite(&hub, &s.id, &rows, reverse, false);
                 assert!(live.lock().text_base.ambiguous(&q.id));
                 assert!(load_suspended(&hub, entry(&s, vec![q])).await.is_err());
                 assert!(hits(&hub, Step::PrefixReturned) == 1 && live.lock().queue.is_empty());
+                expect_trace(&hub, &prefixes(&[(&s.id, 3, &[&alias], false),
+                    (&s.id, 3, &["q"], false), (&s.id, 3, &["q"], true)]));
+                unchanged(&hub, &original);
                 close_generation(hub, watch).await;
                 lab.finish(0).await;
             }
@@ -2772,7 +2975,7 @@ mod tests {
                     let c = observer(&hub);
                     let expected = r.clone();
                     let sid = s.id.clone();
-                    during(&hub, Step::WindowTaken, move |h| {
+                    let want = during(&hub, Step::WindowTaken, move |h| {
                         material(h, &expected, None);
                         let live = resident(h, &sid, &rows, 1);
                         let base = live.lock().text_base.clone();
@@ -2781,12 +2984,20 @@ mod tests {
                             rewrite(h, &sid, &rows, reverse, bad);
                         }
                         assert!(Arc::ptr_eq(&base, &live.lock().text_base));
+                        let draft = freeze(h, &live);
+                        same_messages(&draft.messages, &rows[1..]);
+                        [Expected::Live(draft)]
                     }).await;
-                    batches(&hub, &[(&s.id, 1, &["a", "b", "z"], hit.is_none())]);
+                    let checks: &[(&str, u64, &[&str], bool)] = &[(&s.id, 1, &["a", "b", "z"], hit.is_none())];
+                    batches(&hub, checks);
                     if hit.is_some() {
                         assert!(hits(&hub, Step::BeforeInstall(0)) == 0);
-                        refused(&hub, &c, &r, None, 0).await;
-                    } else { delivered(&hub, &r).await; }
+                        expect_trace(&hub, &prefixes(checks));
+                        refused(&hub, &c, &r, None, &want).await;
+                    } else {
+                        expect_trace(&hub, &dispatched(prefixes(checks), 1, false));
+                        delivered(&hub, &r, None).await;
+                    }
                     if probe {
                         let live = hub.session(&s.id).expect("cold winner");
                         check_prompt(live.lock().system.as_deref().expect("cold system"));
@@ -2845,7 +3056,7 @@ mod tests {
                         let c = observer(&hub);
                         let sid = caller.id.clone();
                         let expected = (r.clone(), result.clone());
-                        during(&hub, Step::WindowTaken, move |h| {
+                        let want = during(&hub, Step::WindowTaken, move |h| {
                             material(h, &expected.0, expected.1.as_ref());
                             // Ordinary loader cancellation is not an update credential.
                             // Only use this control if Running is STILL on disk.
@@ -2856,6 +3067,9 @@ mod tests {
                                 let st = live.lock();
                                 check_lab_route(h, &st);
                                 assert!(st.window_start_seq == 1 && st.messages.len() == 2 && !st.text_base.conflicted());
+                                assert!(st.info.id == sid && !st.closed && !st.force_persist && st.run.is_none()
+                                    && st.last_run_id.is_none() && st.queue.is_empty() && st.handoff_queue.is_none());
+                                same_messages(&st.messages[..1], &rows[1..2]);
                                 assert!(pending_matches(&st, &pending(&sid), true));
                                 assert!(matches!(&st.messages[1].parts[..], [Part::Tool { state: ToolState::Cancelled, .. }]));
                             }
@@ -2863,14 +3077,19 @@ mod tests {
                                 rows[0].id = id.into();
                                 rewrite(h, &sid, &rows, false, false);
                             }
+                            [Expected::Live(freeze(h, &live)), Expected::Absent, Expected::Absent]
                         }).await;
                         let keys: &[&str] = if with_queue { &["u", "v", "p"] } else { &["p"] };
                         if hit.is_some() {
                             batches(&hub, &[(&caller.id, 1, keys, false)]);
                             assert!(hits(&hub, Step::BeforeInstall(0)) == 0);
-                            refused(&hub, &c, &r, result.as_ref(), 0).await;
+                            expect_trace(&hub, &prefixes(&[(&caller.id, 1, keys, false)]));
+                            refused(&hub, &c, &r, result.as_ref(), &want).await;
                         } else {
-                            batches(&hub, &[(&caller.id, 1, keys, true), (&peer.id, 1, &["w"], true), (&silent.id, 1, &[], true)]);
+                            let checks: &[(&str, u64, &[&str], bool)] = &[(&caller.id, 1, keys, true),
+                                (&peer.id, 1, &["w"], true), (&silent.id, 1, &[], true)];
+                            batches(&hub, checks);
+                            expect_trace(&hub, &dispatched(prefixes(checks), 3, false));
                             for i in 0..3 {
                                 assert!(hits(&hub, Step::Installed(i)) == 1 && hits(&hub, Step::BeforeDispatch(i)) == 1);
                             }
@@ -2909,6 +3128,93 @@ mod tests {
         }
     }
 
+    fn perturb(h: &Hub, e: &SuspendedSession, rows: &[Message], s: &Arc<Session>, change: &str) -> Expected {
+        let before = freeze(h, s);
+        assert!(!before.force && !h.shutdown.is_cancelled());
+        if change == "unload" {
+            assert!(h.remove_session(&e.id).is_some_and(|v| Arc::ptr_eq(&v, s)));
+            let other = {
+                let st = s.lock();
+                Session::new(st.info.clone(), rows[1..].to_vec(), st.cfg.clone(), false, false)
+            };
+            assert!(!Arc::ptr_eq(s, &other) && other.id == s.id && other.lock().run.is_none());
+            check_lab_route(h, &other.lock());
+            h.insert_session(other.clone());
+            assert!(h.session(&e.id).is_some_and(|v| Arc::ptr_eq(&v, &other)));
+            unchanged(h, &before);
+            let current = freeze(h, &other);
+            same_messages(&current.messages, &rows[1..]);
+            assert!(current.queue.is_empty() && current.shadow.is_none() && !current.conflict
+                && !current.force && !current.closed && current.last.is_none());
+            return Expected::Replaced { original: freeze(h, s), current };
+        }
+
+        let arrival = matches!(change, "queued" | "shadow").then(|| text("arrival"));
+        let image = (change == "image").then(attachments::tests::picture);
+        {
+            let mut st = s.lock();
+            match change {
+                "control" => {}
+                "base" => st.text_base = crate::store::TextBase::fresh(),
+                "window" => st.window_start_seq = 0,
+                "last" => st.last_run_id = Some(99),
+                "remove" => { assert!(st.messages.pop().is_some()); }
+                "append" => st.messages.extend_from_slice(&e.queue),
+                "replace" => st.messages[1].id = "other".into(),
+                "text" => st.messages[1].parts = vec![Part::Text { text: "changed".into(), time: 1 }],
+                "image" => st.messages[1].parts.push(Part::Image {
+                    image: image.clone().expect("image"), name: None,
+                }),
+                "queued" => st.queue.push_back(arrival.clone().expect("arrival")),
+                "shadow" => st.handoff_queue = Some(vec![arrival.clone().expect("arrival")].into()),
+                "conflict" => st.text_base.mark_conflict(),
+                "shutdown" => h.shutdown.cancel(),
+                _ => unreachable!(),
+            }
+        }
+        let draft = freeze(h, s);
+        assert!(Arc::ptr_eq(&draft.base, &before.base) == (change != "base")
+            && draft.window == u64::from(change != "window") && draft.last == (change == "last").then_some(99)
+            && !draft.force && !draft.closed && draft.conflict == (change == "conflict")
+            && h.shutdown.is_cancelled() == (change == "shutdown"), "intervention state");
+        let mut tail = rows[1..].to_vec();
+        match change {
+            "remove" => tail.truncate(1),
+            "append" => tail.extend_from_slice(&e.queue),
+            "replace" => tail[1].id = "other".into(),
+            "text" => tail[1].parts = vec![Part::Text { text: "changed".into(), time: 1 }],
+            "image" => tail[1].parts.push(Part::Image { image: image.expect("image"), name: None }),
+            _ => {}
+        }
+        same_messages(&draft.messages, &tail);
+        same_messages(&draft.queue, if change == "queued" { arrival.as_slice() } else { &[] });
+        if change == "shadow" {
+            same_messages(draft.shadow.as_deref().expect("arrival shadow"), arrival.as_slice());
+        } else { assert!(draft.shadow.is_none()); }
+        Expected::Live(draft)
+    }
+
+    fn bound_trace(r: &UpdateResume, step: Step, change: &str) -> Vec<PrefixTrace> {
+        use PrefixTrace::At;
+        let mut checks = Vec::new();
+        for e in &r.sessions {
+            let keys: &[&str] = match e.queue[0].id.as_str() {
+                "a" => &["a"], "b" => &["b"], _ => unreachable!(),
+            };
+            checks.push((e.id.as_str(), 1, keys, true));
+        }
+        if change == "control" { return dispatched(prefixes(&checks), 2, false); }
+        if matches!(step, Step::WindowTaken | Step::PrefixReturned) { return prefixes(&checks[..1]); }
+        let mut trace = prefixes(&checks);
+        trace.push(At(Step::MembersReady));
+        if step != Step::MembersReady { trace.push(At(Step::BeforeInstall(0))); }
+        if step == Step::Installed(0) {
+            trace.push(At(Step::Installed(0)));
+            if change != "shutdown" { trace.push(At(Step::BeforeInstall(1))); }
+        }
+        trace
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn queue_prefix_is_bound_until_install() {
         for reverse in [false, true] {
@@ -2937,44 +3243,37 @@ mod tests {
                     let c = observer(&hub);
                     let partial = step == Step::Installed(0);
                     let target = usize::from(partial || step == Step::MembersReady);
-                    let (e, rows) = fixtures.remove(target);
-                    during(&hub, step, move |h| {
-                        let s = resident(h, &e.id, &rows, 1);
-                        if change == "unload" {
-                            assert!(h.remove_session(&e.id).is_some_and(|v| Arc::ptr_eq(&v, &s)));
-                            let other = {
-                                let st = s.lock();
-                                Session::new(st.info.clone(), rows[1..].to_vec(), st.cfg.clone(), false, false)
-                            };
-                            assert!(!Arc::ptr_eq(&s, &other) && other.id == s.id && other.lock().run.is_none());
-                            check_lab_route(h, &other.lock());
-                            h.insert_session(other.clone());
-                            assert!(h.session(&e.id).is_some_and(|v| Arc::ptr_eq(&v, &other)));
-                            return;
-                        }
-                        let mut st = s.lock();
-                        match change {
-                            "control" => {}
-                            "base" => st.text_base = crate::store::TextBase::fresh(),
-                            "window" => st.window_start_seq = 0,
-                            "last" => st.last_run_id = Some(99),
-                            "remove" => { assert!(st.messages.pop().is_some()); }
-                            "append" => st.messages.extend(e.queue),
-                            "replace" => st.messages[1].id = "other".into(),
-                            "text" => st.messages[1].parts = vec![Part::Text { text: "changed".into(), time: 1 }],
-                            "image" => st.messages[1].parts.push(Part::Image {
-                                image: attachments::tests::picture(), name: None,
-                            }),
-                            "queued" => st.queue.push_back(text("arrival")),
-                            "shadow" => st.handoff_queue = Some(vec![text("arrival")].into()),
-                            "conflict" => st.text_base.mark_conflict(),
-                            "shutdown" => h.shutdown.cancel(),
-                            _ => unreachable!(),
-                        }
+                    let early = matches!(step, Step::WindowTaken | Step::PrefixReturned);
+                    let want = during(&hub, step, move |h| {
+                        let (e, rows) = &fixtures[target];
+                        let s = resident(h, &e.id, rows, 1);
+                        let (peer, history) = &fixtures[1 - target];
+                        let other = if early {
+                            assert!(h.session(&peer.id).is_none());
+                            Expected::Absent
+                        } else if partial {
+                            // The original first member has actually installed, not rolled back.
+                            let first = h.session(&peer.id).expect("first installed");
+                            {
+                                let st = first.lock();
+                                assert!(st.window_start_seq == 1 && !st.closed && !st.text_base.conflicted()
+                                    && st.force_persist && st.run.is_none() && st.last_run_id.is_none()
+                                    && st.handoff_queue.is_none(), "first installation");
+                                same_messages(&st.messages, &history[1..2]);
+                                same_messages(&st.queue.iter().cloned().collect::<Vec<_>>(), &peer.queue);
+                            }
+                            Expected::FirstInstalled(freeze(h, &first))
+                        } else {
+                            let live = resident(h, &peer.id, history, 1);
+                            Expected::Live(freeze(h, &live))
+                        };
+                        let changed = perturb(h, e, rows, &s, change);
+                        if target == 0 { [changed, other] } else { [other, changed] }
                     }).await;
                     let ok = change == "control";
-                    if ok { delivered(&hub, &r).await; }
-                    else { refused(&hub, &c, &r, None, usize::from(partial)).await; }
+                    expect_trace(&hub, &bound_trace(&r, step, change));
+                    if ok { delivered(&hub, &r, None).await; }
+                    else { refused(&hub, &c, &r, None, &want).await; }
                     close_generation(hub, watch).await;
                     if ok { lab.expect_members(&[&r.sessions[0].id, &r.sessions[1].id]).await; }
                     else { lab.finish(0).await; }
@@ -3047,7 +3346,7 @@ mod tests {
                         let seen = c.clone();
                         during(&hub, Step::Installed(0), move |h| installed(h, &seen, &e, w)).await;
                         batches(&hub, &[(&s.id, w, &["a", "b"], true)]);
-                        delivered(&hub, &r).await;
+                        delivered(&hub, &r, None).await;
                     } else {
                         assert!(matches!(load_suspended(&hub, e).await, Err(err) if err == SLOT_ERROR));
                         resident(&hub, &s.id, &rows, w as usize);
@@ -3118,95 +3417,209 @@ mod tests {
     fn pin(hub: &Hub, r: &UpdateResume) -> Object {
         let scope = Scope::open(hub.opts.state_dir.as_deref().unwrap(), None).ok().expect("scope");
         assert!(attachments::verify_handoff(&hub.store, r, &scope).is_ok());
-        let path = hub.opts.data_dir.join("attachments/.handoff");
+        pin_object(&hub.opts.data_dir).1
+    }
+
+    fn pin_object(data: &Path) -> (String, Object) {
+        let path = data.join("attachments/.handoff");
         let mut names = path.read_dir().ok().expect("pin directory");
         let name = names.next().and_then(Result::ok).expect("pin").file_name();
         assert!(names.next().is_none());
         let root = attachments::state_dir(&path).ok().expect("pin root");
-        object(&root, name.to_str().expect("name")).ok().flatten().expect("pin object")
+        let name = name.into_string().ok().expect("name");
+        let evidence = object(&root, &name).ok().flatten().expect("pin object");
+        (name, evidence)
+    }
+
+    fn image_slots(dir: &Path, r: &UpdateResume, result: Option<&UpdateResultFile>) -> [Option<Object>; 2] {
+        let root = attachments::state_dir(dir).ok().expect("slot root");
+        for name in [PENDING_FILE, CLAIMED_FILE] {
+            assert!(object(&root, name).ok().expect("fence").is_none(), "unexpected fence");
+        }
+        let slots = [RESUME_FILE, RESULT_FILE].map(|name| object(&root, name).ok().expect("read slot"));
+        let resume = serde_json::to_vec(r).ok().expect("encode resume");
+        let feedback = result.map(|f| serde_json::to_vec(f).ok().expect("encode result"));
+        assert!(slots[0].as_ref().map(|v| &v.1) == Some(&resume)
+            && slots[1].as_ref().map(|v| &v.1) == feedback.as_ref(), "published bytes");
+        let now = ref_proto::now_ms();
+        assert!(is_fresh(r.created_at_ms, now) && result.is_none_or(|f| is_fresh(f.created_at_ms, now)
+            && f.created_at_ms >= r.created_at_ms && f.from_version == r.updated_from
+            && f.to_version == r.updated_to), "published pair");
+        slots
+    }
+
+    async fn unissued_image(hub: &Arc<Hub>, c: &crate::hub::Conn, r: &UpdateResume,
+        result: Option<&UpdateResultFile>) {
+        let dir = hub.opts.state_dir.as_deref().expect("state");
+        let slots = image_slots(dir, r, result);
+        let scope = Scope::open(dir, None).ok().expect("scope");
+        let lease = hub.store.reference_lease().ok().expect("lease mode");
+        assert!(hub.store.attachments().is_err() && hub.sessions().is_empty());
+        assert!(lock(&hub.update.recovery).is_none() && !hub.update.quarantined.load(Ordering::Acquire));
+        check_observer(hub, c);
+        let rec = at_step(hub, Step::Observed, || {
+            let rec = lock(&hub.update.recovery).clone().expect("observed owner");
+            assert!(!rec.issued.load(Ordering::Acquire) && lock(&rec.incoming).is_none(), "early issue");
+            assert!(hub.store.reference_lease() == Ok(lease) && hub.store.attachments().is_err());
+            let now = ref_proto::now_ms();
+            assert!(Scope::open(dir, None).is_ok_and(|s| s.directory == scope.directory)
+                && is_fresh(r.created_at_ms, now) && result.is_none_or(|f| is_fresh(f.created_at_ms, now)));
+            assert!(attachments::verify_handoff(&hub.store, r, &scope).is_err(), "unexpected capability");
+            rec
+        }).await;
+        assert!(lock(&hub.update.claim_step.0).is_none(), "observation missed");
+        assert!(!rec.issued.load(Ordering::Acquire) && lock(&rec.incoming).is_none(), "issued reference");
+        assert!(calls(hub, IoPoint::BeforeCall).is_empty() && lock(&hub.update.claim_step.2).is_empty());
+        expect_trace(hub, &[]);
+        assert!(hub.sessions().is_empty() && image_slots(dir, r, result) == slots);
+        assert!(lock(&hub.update.recovery).is_none() && !hub.update.quarantined.load(Ordering::Acquire));
+        assert!(lock(&hub.update.state).restore_notice == Some(RestoreNotice::Before));
+        let status = hub.update.status_for(true);
+        assert!(!hub.update.last_open_allowed() && status.phase == UpdatePhase::Error
+            && status.error.as_deref() == Some(SLOT_ERROR) && status.just_updated_from.is_none());
+        no_dispatch(hub, c, r, 0);
+    }
+
+    async fn image_case(image_first: bool, feedback: bool, mode: &str, fault: &str) {
+        let lab = Lab::new().await;
+        let (old, watch) = lab.open("shared");
+        let rows = history_tail(&[]);
+        seed(&old, &rows).await;
+        seed(&old, &rows).await;
+        let ordered = old.sessions();
+        let i = usize::from(!image_first);
+        let (image, plain) = (&ordered[i], &ordered[1 - i]);
+        let [stub, other] = attachments::tests::same_size_pair(&old.store.attachments().ok().expect("depot"));
+        assert!(stub.is_stub() && other.is_stub() && stub.size == other.size && stub.id != other.id);
+        let key = attachments::Key::parse(&stub).ok().flatten().expect("key");
+        let mut q = user_message(MessageSource::Human, "image".into(), vec![stub]);
+        q.id = "picture".into();
+        let plain_q = text("plain");
+        image.lock().queue.push_back(q.clone());
+        plain.lock().queue.push_back(plain_q.clone());
+        let r = suspend_for_apply(&old, &lab.dir, "1", ref_proto::APP_VERSION, None)
+            .ok().expect("publish").commit();
+        assert!(r.sessions.len() == 2 && r.sessions[i].id == image.id && r.sessions[1 - i].id == plain.id);
+        assert!(r.updated_from == "1" && r.updated_to == ref_proto::APP_VERSION && r.pending_update_tool.is_none());
+        same_messages(&r.sessions[i].queue, std::slice::from_ref(&q));
+        same_messages(&r.sessions[1 - i].queue, &[plain_q]);
+        drop(ordered);
+        let result = feedback.then(|| pair(ref_proto::now_ms()).1);
+        let feedback = result.as_ref();
+        if let Some(f) = feedback { assert!(write_result(&lab.dir, f).is_ok()); }
+        let scope = Scope::open(&lab.dir, None).ok().expect("published scope");
+        let slots = image_slots(&lab.dir, &r, feedback);
+        let before = pin_object(&old.opts.data_dir);
+        assert!(pin(&old, &r) == before.1 && validate(&r, &scope, Some(&old.store)).is_ok());
+        assert!(old.store.attachments().ok().expect("publisher").read(&key).is_ok());
+        for e in &r.sessions { snapshot(&old, &e.id, &rows, false); }
+        close_generation(old, watch).await;
+
+        let (hub, watch) = lab.open(mode);
+        let c = observer(&hub);
+        assert!(hub.sessions().is_empty() && image_slots(&lab.dir, &r, feedback) == slots);
+        assert!(Scope::open(&lab.dir, None).is_ok_and(|s| s.directory == scope.directory));
+        assert!(pin_object(&hub.opts.data_dir) == before);
+        for e in &r.sessions { snapshot(&hub, &e.id, &rows, false); }
+        if mode != "shared" {
+            assert!(fault == "control" && hub.store.reference_lease() == Ok(mode == "degraded"));
+            unissued_image(&hub, &c, &r, feedback).await;
+            assert!(pin_object(&hub.opts.data_dir) == before && image_slots(&lab.dir, &r, feedback) == slots);
+            close_generation(hub, watch).await;
+            // A fresh capable generation verifies the originals without claiming them.
+            let (reader, watch) = lab.open("shared");
+            assert!(pin(&reader, &r) == before.1 && pin_object(&reader.opts.data_dir) == before);
+            assert!(reader.store.attachments().ok().expect("reader").read(&key).is_ok());
+            assert!(image_slots(&lab.dir, &r, feedback) == slots && reader.sessions().is_empty());
+            close_generation(reader, watch).await;
+            lab.finish(0).await;
+            return;
+        }
+
+        assert!(pin(&hub, &r) == before.1);
+        assert!(hub.store.attachments().ok().expect("reader").read(&key).is_ok());
+        assert!(load_suspended(&hub, r.sessions[i].clone()).await.is_err());
+        assert!(hits(&hub, Step::WindowTaken) == 0 && hub.sessions().is_empty());
+        let victim = if fault == "text" { 1 - i } else { i };
+        let mut checks = Vec::new();
+        for (n, e) in r.sessions.iter().enumerate() {
+            if fault == "stub" && n == i { break; }
+            let ok = fault == "control" || n != victim;
+            let ids: &[&str] = if n == i { &["picture"] } else { &["plain"] };
+            checks.push((e.id.as_str(), 1, ids, ok));
+            if !ok { break; }
+        }
+        let want: Vec<Expected> = if fault == "stub" {
+            let Part::Image { image, .. } = &mut q.parts[1] else { panic!("image") };
+            *image = other;
+            let mut changed = rows.clone();
+            changed.push(q);
+            rewrite(&hub, &r.sessions[i].id, &changed, false, false);
+            let want = (0..2).map(|n| {
+                if n > i { Expected::Absent } else {
+                    let source = if n == i { &changed } else { &rows };
+                    Expected::Cold { window: 1, messages: source[1..].to_vec() }
+                }
+            }).collect();
+            restore_after_update(&hub).await;
+            assert!(hub.session(&r.sessions[i].id).is_some());
+            want
+        } else {
+            let mut winners = Vec::new();
+            for e in &r.sessions {
+                let live = crate::ops::get_or_load(&hub, &e.id).await.ok().expect("reopen");
+                assert!(Arc::ptr_eq(&resident(&hub, &e.id, &rows, 1), &live));
+                winners.push(live);
+            }
+            let expect = r.clone();
+            let f = result.clone();
+            let collide = fault != "control";
+            during(&hub, Step::WindowTaken, move |h| {
+                material(h, &expect, f.as_ref());
+                for (e, live) in expect.sessions.iter().zip(&winners) {
+                    assert!(Arc::ptr_eq(&resident(h, &e.id, &rows, 1), live));
+                }
+                if collide {
+                    let e = &expect.sessions[victim];
+                    let mut changed = rows.clone();
+                    changed[0].id = e.queue[0].id.clone();
+                    rewrite(h, &e.id, &changed, false, false);
+                }
+                winners.iter().map(|live| {
+                    let draft = freeze(h, live);
+                    same_messages(&draft.messages, &rows[1..]);
+                    Expected::Live(draft)
+                }).collect()
+            }).await
+        };
+        batches(&hub, &checks);
+        if fault == "control" {
+            expect_trace(&hub, &dispatched(prefixes(&checks), 2, true));
+            delivered(&hub, &r, feedback).await;
+            assert!(hits(&hub, Step::Retiring) == 1 && hits(&hub, Step::Immediate) == 1);
+            assert!(lab.dir.join("data/attachments/.handoff").read_dir().is_ok_and(|mut it| it.next().is_none()));
+        } else {
+            expect_trace(&hub, &prefixes(&checks));
+            assert!(hits(&hub, Step::BeforeInstall(0)) == 0);
+            refused(&hub, &c, &r, feedback, &want).await;
+            assert!(pin(&hub, &r) == before.1 && pin_object(&hub.opts.data_dir) == before);
+            assert!(hub.store.attachments().ok().expect("reader").read(&key).is_ok());
+        }
+        close_generation(hub, watch).await;
+        if fault == "control" { lab.expect_members(&[&r.sessions[0].id, &r.sessions[1].id]).await; }
+        else { lab.finish(0).await; }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn prefix_failure_precedes_any_member_delivery() {
         for image_first in [true, false] {
-            for fault in ["control", "text", "image", "stub"] {
-                let lab = Lab::new().await;
-                let (old, watch) = lab.open("shared");
-                let rows = history_tail(&[]);
-                seed(&old, &rows).await;
-                seed(&old, &rows).await;
-                let ordered = old.sessions();
-                let i = usize::from(!image_first);
-                let (image, plain) = (&ordered[i], &ordered[1 - i]);
-                let [stub, other] = attachments::tests::same_size_pair(&old.store.attachments().ok().expect("depot"));
-                let key = attachments::Key::parse(&stub).ok().flatten().expect("key");
-                let mut q = user_message(MessageSource::Human, "image".into(), vec![stub]);
-                q.id = "picture".into();
-                image.lock().queue.push_back(q.clone());
-                plain.lock().queue.push_back(text("plain"));
-                let r = suspend_for_apply(&old, &lab.dir, "1", ref_proto::APP_VERSION, None)
-                    .ok().expect("publish").commit();
-                assert!(r.sessions.len() == 2 && r.sessions[i].id == image.id && r.sessions[1 - i].id == plain.id);
-                assert!(json!(r.sessions[i].queue) == json!([q]) && r.sessions[1 - i].queue[0].id == "plain");
-                let mut result = pair(r.created_at_ms).1;
-                result.created_at_ms = ref_proto::now_ms();
-                let feedback = (fault != "control").then_some(result);
-                if let Some(f) = &feedback { assert!(write_result(&lab.dir, f).is_ok()); }
-                let before = pin(&old, &r);
-                close_generation(old, watch).await;
-                let (hub, watch) = lab.open("shared");
-                let c = observer(&hub);
-                assert!(pin(&hub, &r) == before);
-                assert!(hub.store.attachments().ok().expect("reader").read(&key).is_ok());
-                assert!(load_suspended(&hub, r.sessions[i].clone()).await.is_err());
-                assert!(hits(&hub, Step::WindowTaken) == 0);
-                for s in &ordered { snapshot(&hub, &s.id, &rows, false); }
-                if fault == "stub" {
-                    let Part::Image { image, .. } = &mut q.parts[1] else { panic!("image") };
-                    *image = other;
-                    rewrite(&hub, &r.sessions[i].id, &history_tail(&[q]), false, false);
-                    restore_after_update(&hub).await;
-                    assert!(hub.session(&r.sessions[i].id).is_some());
-                } else {
-                    for s in &ordered {
-                        let live = crate::ops::get_or_load(&hub, &s.id).await.ok().expect("reopen");
-                        assert!(Arc::ptr_eq(&resident(&hub, &s.id, &rows, 1), &live));
-                    }
-                    let expect = r.clone();
-                    let f = feedback.clone();
-                    let victim = if fault == "image" { i } else { 1 - i };
-                    during(&hub, Step::WindowTaken, move |h| {
-                        material(h, &expect, f.as_ref());
-                        let e = &expect.sessions[victim];
-                        resident(h, &e.id, &rows, 1);
-                        if fault != "control" {
-                            let mut changed = rows;
-                            changed[0].id = e.queue[0].id.clone();
-                            rewrite(h, &e.id, &changed, false, false);
-                        }
-                    }).await;
-                    let mut expected = Vec::new();
-                    for (n, e) in r.sessions.iter().enumerate() {
-                        let ok = fault == "control" || n != victim;
-                        let ids: &[&str] = if n == i { &["picture"] } else { &["plain"] };
-                        expected.push((e.id.as_str(), 1, ids, ok));
-                        if !ok { break; }
-                    }
-                    batches(&hub, &expected);
+            for feedback in [false, true] {
+                for fault in ["control", "text", "image", "stub"] {
+                    image_case(image_first, feedback, "shared", fault).await;
                 }
-                if fault == "control" {
-                    delivered(&hub, &r).await;
-                    assert!(hits(&hub, Step::Retiring) == 1 && hits(&hub, Step::Immediate) == 1);
-                    assert!(lab.dir.join("data/attachments/.handoff").read_dir().is_ok_and(|mut it| it.next().is_none()));
-                } else {
-                    assert!(hits(&hub, Step::BeforeInstall(0)) == 0);
-                    refused(&hub, &c, &r, feedback.as_ref(), 0).await;
-                    assert!(pin(&hub, &r) == before);
-                    assert!(hub.store.attachments().ok().expect("reader").read(&key).is_ok());
+                for mode in ["degraded", "text"] {
+                    image_case(image_first, feedback, mode, "control").await;
                 }
-                close_generation(hub, watch).await;
-                if fault == "control" { lab.expect_members(&[&image.id, &plain.id]).await; }
-                else { lab.finish(0).await; }
             }
         }
         let lab = Lab::new().await;
@@ -3220,13 +3633,16 @@ mod tests {
         let (hub, watch) = lab.open("shared");
         let c = observer(&hub);
         let sid = s.id.clone();
-        during(&hub, Step::WindowTaken, move |h| {
-            resident(h, &sid, &rows, 1);
+        let want = during(&hub, Step::WindowTaken, move |h| {
+            let live = resident(h, &sid, &rows, 1);
+            let draft = freeze(h, &live);
             assert!(h.store.close().is_ok());
+            [Expected::Live(draft)]
         }).await;
         // Close leaves a worker answering Err, not a lost reply.
         batches(&hub, &[(&s.id, 1, &["q"], false)]);
-        refused(&hub, &c, &r, None, 0).await;
+        expect_trace(&hub, &prefixes(&[(&s.id, 1, &["q"], false)]));
+        refused(&hub, &c, &r, None, &want).await;
         close_generation(hub, watch).await;
         lab.finish(0).await;
     }
@@ -3317,7 +3733,8 @@ mod tests {
             PrefixTrace::At(Step::WindowTaken), PrefixTrace::At(Step::PrefixWorker), PrefixTrace::JoinFailed,
         ]));
         resident(&hub, &s.id, &rows, 1);
-        refused(&hub, &c, &r, None, 0).await;
+        let want = [Expected::Cold { window: 1, messages: rows[1..].to_vec() }];
+        refused(&hub, &c, &r, None, &want).await;
         close_generation(hub, watch).await;
         lab.finish(0).await;
     }
