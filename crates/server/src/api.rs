@@ -1750,6 +1750,8 @@ async fn get_image(
     } else {
         Ok(ImageData::new(&image.mime, &image.data))
     };
+    #[cfg(test)]
+    crate::hub::tests::pause_at("image-resolved");
     // Compare the original slot, not normalized outbound bytes. Invalidation
     // wins over both successful resolution and missing/damaged diagnostics.
     if lookup().await? != (location, image, prompt) {
@@ -1811,6 +1813,8 @@ async fn get_goal_file(
     }
     let requested = path.clone();
     let result = tokio::task::spawn_blocking(move || crate::goal::read_preview(&requested)).await;
+    #[cfg(test)]
+    crate::hub::tests::pause_at("goal-read");
     let (now, current_cfg, current_agent, current_part) = lookup().await?;
     if location != now || !Arc::ptr_eq(&cfg, &current_cfg) || agent != current_agent
         || !matches!((serde_json::to_vec(&part), serde_json::to_vec(&current_part)),
@@ -1993,6 +1997,8 @@ async fn remove_queued(
         editable(hub, &s, &st)?;
     }
     let restored = restore_prompt(hub, &expected, true).await;
+    #[cfg(test)]
+    crate::hub::tests::pause_at("queue-restored");
     if !clear().await {
         return Err(attachment_error(Failure::Unavailable));
     }
@@ -2262,6 +2268,8 @@ async fn undo(
     };
     drop(ids);
     let restored = restore_prompt(hub, target, false).await;
+    #[cfg(test)]
+    crate::hub::tests::pause_at("undo-restored");
     if !clear().await {
         return Err(UNDO_CHANGED.into());
     }
@@ -3618,6 +3626,100 @@ mod tests {
         assert!(matches!(hub.store.load_bound("s", "x", Some(4)), Ok(Some((3, _)))));
         assert!(matches!(get_image(&hub, &conn, "s".into(), "x:1:0".into()).await,
             Err(e) if e.message == IMAGE_GONE && e.code.is_none()));
+        let _ = hub.store.close();
+        let _ = std::fs::remove_dir_all(&hub.opts.data_dir);
+    }
+
+    #[tokio::test]
+    async fn live_and_queued_bindings_require_the_whole_prefix() {
+        use MessageSource::{Compaction, Human};
+        let (hub, conn) = history_hub(&[
+            ("p", Human, "prefix"), ("c", Compaction, "summary"), ("t", Human, "tail"),
+        ]);
+        let _ = history_attach(&hub, &conn).await;
+        let s = hub.session("s").expect("live");
+        let mut queued = s.lock().messages[1].clone();
+        queued.id = "p".into();
+        s.lock().queue.push_back(queued.clone());
+        assert!(matches!(get_image(&hub, &conn, "s".into(), "p:1:0".into()).await,
+            Err(e) if e.message == IMAGE_GONE && e.code.is_none()));
+        assert!(messages(&hub, "s".into(), None, Some(0), Some(1), None).await.is_err());
+        assert!(remove_queued(&hub, &conn, "s", "p").await.is_err());
+        {
+            let mut st = s.lock();
+            assert!(st.queue.len() == 1);
+            st.queue.clear();
+            st.messages.push(queued.clone());
+        }
+        // t itself is unique; a later unsaved message would delete a collision.
+        assert!(matches!(undo(&hub, &conn, "s".into(), Some("t".into())).await,
+            Err(e) if e.message == UNDO_CHANGED));
+        assert!(messages(&hub, "s".into(), Some("p".into()), None, None, None).await.is_err());
+        {
+            let mut st = s.lock();
+            assert!(st.messages.len() == 3);
+            st.messages.pop();
+            queued.id = "q".into();
+            st.queue.push_back(queued.clone());
+        }
+        assert!(get_image(&hub, &conn, "s".into(), "q:1:0".into()).await.is_ok());
+        let (h, c) = (hub.clone(), conn.clone());
+        let withdraw = paused("queue-restored", async move { remove_queued(&h, &c, "s", "q").await });
+        s.lock().handoff_queue = Some(vec![queued].into());
+        assert!(!matches!(withdraw.finish(), Ok(v) if v["removed"] == true || v.get("images").is_some()));
+        assert!(s.lock().queue.len() == 1);
+        s.lock().handoff_queue = None;
+        assert!(matches!(remove_queued(&hub, &conn, "s", "q").await,
+            Ok(v) if v["removed"] == true && v["images"].as_array().is_some_and(|a| a.len() == 1)));
+        assert!(matches!(remove_queued(&hub, &conn, "s", "q").await, Ok(v) if v["removed"] == false));
+        assert!(hub.store.flush().is_ok() && !s.lock().text_base.conflicted());
+        let _ = conn.out.drain();
+        let (h, c) = (hub.clone(), conn.clone());
+        let pending = paused("undo-restored", async move { undo(&h, &c, "s".into(), None).await });
+        {
+            let db = rusqlite::Connection::open(&hub.store.path).ok().expect("fixture");
+            assert!(matches!(db.execute("UPDATE messages SET id='t' WHERE session_id='s' AND seq=0", []), Ok(1)));
+        }
+        assert!(matches!(pending.finish(), Err(e) if e.message == UNDO_CHANGED && e.code.is_none()));
+        assert!(s.lock().messages.len() == 2 && conn.out.drain().is_empty());
+        let _ = hub.store.close();
+        let _ = std::fs::remove_dir_all(&hub.opts.data_dir);
+    }
+
+    #[tokio::test]
+    async fn finished_tool_bindings_recheck_original_slot_and_authority() {
+        let (hub, s) = fixture(false).await;
+        let conn = hub.add_conn();
+        conn.lock().hello = true;
+        let path = hub.opts.data_dir.join("spec.md");
+        assert!(std::fs::write(&path, "fixture").is_ok());
+        let path = dunce::canonicalize(path).ok().expect("fixture").to_string_lossy().into_owned();
+        let tool: Part = serde_json::from_value(json!({
+            "type": "tool", "call_id": "call", "name": "create_session", "state": "done",
+            "meta": { "goal_files": [path] }, "images": [{ "mime": "image/png", "data": "AQ==" }]
+        })).ok().expect("tool");
+        let mut m = crate::session::new_message(Role::Assistant, MessageSource::Human, vec![tool]);
+        m.id = "answer".into();
+        s.lock().messages.push(m.clone());
+        let read = || get_goal_file(&hub, s.id.clone(), "answer".into(), "call".into(), path.clone());
+        assert!(read().await.is_ok());
+        let (h, sid, p) = (hub.clone(), s.id.clone(), path.clone());
+        let pending = paused("goal-read", async move {
+            get_goal_file(&h, sid, "answer".into(), "call".into(), p).await
+        });
+        s.lock().messages.push(m);
+        assert!(matches!(pending.finish(), Err(e) if e.message == TOOL_GONE));
+        assert!(matches!(read().await, Err(e) if e.message == TOOL_GONE));
+        s.lock().messages.pop();
+        assert!(get_image(&hub, &conn, s.id.clone(), "answer:0:0".into()).await.is_ok());
+        let (h, c, sid) = (hub.clone(), conn.clone(), s.id.clone());
+        let image = paused("image-resolved", async move {
+            get_image(&h, &c, sid, "answer:0:0".into()).await
+        });
+        if let Part::Tool { images, .. } = &mut s.lock().messages[1].parts[0] {
+            images[0].size = Some(1); // outward bytes are unchanged
+        }
+        assert!(matches!(image.finish(), Err(e) if e.message == IMAGE_GONE && e.code.is_none()));
         let _ = hub.store.close();
         let _ = std::fs::remove_dir_all(&hub.opts.data_dir);
     }
