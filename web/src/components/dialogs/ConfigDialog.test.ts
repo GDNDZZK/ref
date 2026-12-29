@@ -1566,6 +1566,121 @@ describe('ConfigDialog', () => {
     },
   )
 
+  it.each(['N0', 'N1', 'N2', 'N3', 'N4', 'N5', 'N6'])(
+    'named selection precedes broken rows #%#',
+    async (scenario: string): Promise<void> => {
+      const fallback = scenario === 'N6'
+      const file = 'ref.json'
+      const target = 'ref.json.1.bak'
+      const snapshot = (model: string, selected: string = file): ConfigFilesInfo => {
+        const raw = JSON.stringify({ model })
+        const info = fallback
+          ? subscribed(raw, { changes: [] })
+          : makeInfo({ raw_text: raw, parsed: JSON.parse(raw) })
+        info.files[0]!.summary = `snapshot-${model}`
+        return {
+          ...info, selected_file: selected, warnings: [], env_status: { key: true },
+          has_jsonc_override: false, env_config_override: null,
+        }
+      }
+      const a = snapshot('p/a')
+      const w = await openReadWire(a, scenario === 'N1' ? 'zh-CN' : 'en')
+      const hello = w.connection.hello
+      const t = w.i18n.global.t
+      const buttons = () => w.wrapper.findAll('.footer-actions button').length
+      const errors = () => w.wrapper.findAll('.banner.error[role="alert"] > span:last-child')
+      const checkBase = (base: ConfigFilesInfo, busy = false) => {
+        expect(w.selected() === file && w.value() === base.raw_text).toBe(true)
+        const options = w.wrapper.findAll('select.profile-select option')
+        expect(options.length).toBe(base.files.length)
+        base.files.forEach((row, index) => {
+          const option = options[index]!
+          expect(option.attributes('value') === row.file && option.text().includes(row.summary)).toBe(true)
+        })
+        expect((w.area().element as HTMLTextAreaElement).disabled).toBe(busy)
+        expect(w.connection.hello === hello && buttons() === 1).toBe(true)
+        expect(w.wrapper.find('.prompt-bar, .banner.warn').exists()).toBe(false)
+        expect(/named-marker-|snapshot-p\/b/.test(w.wrapper.text())).toBe(false)
+        expect(w.notices.notices.length).toBe(0)
+      }
+      checkBase(a)
+      if (fallback) {
+        const read = { op: 'get_config_files', file }
+        await w.reload('reload')
+        await w.replyStep({ op: 'reload_config' }, {
+          ok: true, result: { config: { agents: [], models: [], commands: [], mcp: [], warnings: [] }, warnings: [] },
+        })
+        checkBase(a, true)
+        await w.replyStep(read, { ok: false, result: null, error: 'named-marker-first' })
+        checkBase(a, true)
+        await w.reply(read, { ok: true, result: {} })
+      } else {
+        const b = snapshot('p/b', target)
+        const wrong = { ...b, selected_file: file }
+        const replies: Record<string, object> = {
+          N0: { ok: true, result: {} },
+          N1: { ok: true, result: { ...wrong, files: {} } },
+          N2: { ok: true, result: { ...wrong, files: [null] } },
+          N3: { ok: true, result: { ...b, files: {} } },
+          N4: { ok: true, result: { ...b, env_status: { key: 1 } } },
+          N5: { ok: true, result: wrong, error: 'named-marker-mixed' },
+        }
+        await w.choose(target)
+        checkBase(a, true)
+        await w.reply({ op: 'get_config_files', file: target }, replies[scenario]!)
+      }
+      checkBase(a)
+      const locked = ['N0', 'N1', 'N2', 'N6'].includes(scenario)
+      const key = `config.editor.subscription.${locked ? 'config_stale' : 'failed'}`
+      const banners = errors()
+      const correctMessage = banners.length === 1 && t(key) !== key && banners[0]!.text() === t(key) &&
+        !w.wrapper.text().includes(t('config.editor.subscription.config_commit_unknown'))
+      const edit = async (content: string) => {
+        await w.area().setValue(content)
+        expect(buttons() === 2 && w.value() === content).toBe(true)
+        w.idle()
+        return w.disabled()
+      }
+      let saved = snapshot('p/d')
+      let disabled = await edit(saved.raw_text)
+      if (locked) {
+        await shortcut('s')
+        w.idle()
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 's', metaKey: true }))
+        await flushPromises()
+        w.idle()
+        expect(disabled && w.disabled() && buttons() === 2 && w.value() === saved.raw_text).toBe(true)
+        expect(w.selected() === file && w.notices.notices.length === 0).toBe(true)
+        expect(correctMessage).toBe(true)
+        if (scenario !== 'N1') return
+
+        await w.wrapper.get('.footer-actions button:first-child').trigger('click')
+        w.idle()
+        checkBase(a)
+        const c = snapshot('p/c')
+        await w.reload()
+        await w.reply({ op: 'get_config_files' }, { ok: true, result: c })
+        checkBase(c)
+        expect(errors().length).toBe(0)
+        saved = snapshot('p/e')
+        disabled = await edit(saved.raw_text)
+      } else expect(correctMessage).toBe(true)
+
+      expect(disabled).toBe(false)
+      expect(w.notices.notices.length).toBe(0)
+      await shortcut('s')
+      await w.reply({
+        op: 'save_config_file', file, content: saved.raw_text, release_ids: [],
+      }, { ok: true, result: saved })
+      expect(buttons() === 1 && w.selected() === file && w.value() === saved.raw_text).toBe(true)
+      expect(useDialogsStore().current?.kind === 'config' && errors().length === 0).toBe(true)
+      expect(w.notices.notices.length).toBe(1)
+      const notice = w.notices.notices[0]!
+      expect(notice.level === 'info' && notice.repeats === 0).toBe(true)
+      expect(notice.text === t('config.editor.saved', { file })).toBe(true)
+    },
+  )
+
   it.each(['legacy', 'damaged', 'repair', 'missing'])(
     'Get preserves repair and subscription restrictions #%#',
     async (scenario: string): Promise<void> => {
