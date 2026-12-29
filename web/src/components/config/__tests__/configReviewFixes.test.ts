@@ -1990,6 +1990,56 @@ describe('Visual options JSON editors, inline renames, and ConfigDialog validati
     },
   )
 
+  it.each(['provider', 'args', 'paste'])(
+    'down reaches both list callers #%#',
+    async (scenario: string): Promise<void> => {
+      const provider = scenario === 'provider'
+      const doc = provider
+        ? { provider: { p: { env: ['A', 'B'] } } }
+        : { mcp: { a: { command: ['tool', 'a', 'b'] } } }
+      const host = await mountConfigDialog(doc, provider ? 'providers' : 'mcp')
+      const { wrapper } = host
+      try {
+        await expandCard(host, provider ? 'p' : 'a')
+        const section = provider ? wrapper.getComponent(ProvidersSection) : wrapper.getComponent(McpSection)
+        const list = wrapper.findAllComponents(StringListEditor)[0]!
+        const rows = () => list.findAll('.item-row input').map((item) => item.element as HTMLInputElement)
+        const [first, second] = rows()
+        const down = list.get('.item-row').findAll('button')[1]!.element as HTMLButtonElement
+        expect(down.disabled).toBe(false)
+        if (scenario === 'paste') {
+          const paste = wrapper.get(pasteInput).element as HTMLInputElement
+          inputEvent(paste, 'other command')
+          down.click()
+          await nextTick()
+          expect(section.emitted('update:doc')).toBeUndefined()
+          expect(list.emitted('update:modelValue')).toBeUndefined()
+          expect(rows().map((item) => item.value)).toEqual(['a', 'b'])
+          expect(rows()[0]).toBe(first)
+          expect(rows()[1]).toBe(second)
+          expect(down.disabled).toBe(true)
+          await wrapper.get(pasteInput).setValue('')
+          expect(list.get('.item-row').findAll('button')[1]!.element).toBe(down)
+          expect(down.disabled).toBe(false)
+        }
+        down.click()
+        await nextTick()
+        const items = provider ? ['B', 'A'] : ['b', 'a']
+        const final = provider
+          ? { provider: { p: { env: items } } }
+          : { mcp: { a: { command: ['tool', ...items] } } }
+        expect(list.emitted('update:modelValue')).toEqual([[items]])
+        expect(section.emitted('update:doc')).toEqual([[final]])
+        expect(rows()[0]).toBe(second)
+        expect(rows()[1]).toBe(first)
+        await shortcut()
+        await expectSaved(host, final)
+      } finally {
+        wrapper.unmount()
+      }
+    },
+  )
+
   it('keeps provider list entry independent of MCP command arbitration', async (): Promise<void> => {
     const host = await mountConfigDialog({ provider: { p: {} } }, 'providers')
     const { wrapper } = host
