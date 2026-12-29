@@ -726,6 +726,67 @@ function touches(side: PathSide, path: string[]): boolean {
   return hits(side.exact, path) || side.prefixes.has(groupKey(path))
 }
 
+function addPath(side: PathSide, path: string[]): void {
+  side.exact.add(groupKey(path))
+  for (let i = 1; i <= path.length; i++) side.prefixes.add(groupKey(path.slice(0, i)))
+}
+
+// Only the returned operations compete for literal slots. The old index can
+// locate a redacted Remove, but its other rows are not part of this patch.
+function checkBody(
+  changes: readonly ConfigChange[],
+  old: ScopeIndex,
+  saved: ConfigDocument,
+  result: ConfigDocument,
+  sent?: ConfigDocument,
+): PathSide | undefined {
+  const literal = new Set<string>()
+  const parents = new Set<string>()
+  const located: { path: string[]; removed: boolean }[] = []
+  for (const row of changes) {
+    const removed = row.kind === 'removed'
+    let path = row.path
+    if (!path.length) {
+      if (!removed || !row.id) return
+      const known = old.paths.get(row.id)
+      if (!known) continue
+      path = known
+    }
+    if (!path.length || path.length > MAX_PATH) return
+    if (removed) {
+      const visible = publicRemoval(path) || (!row.id && !!sent && literalPresent(saved, path))
+      if (visible !== (row.path.length > 0)) return
+    }
+    const key = JSON.stringify(path)
+    if (literal.has(key) || parents.has(key)) return
+    for (let i = 1; i < path.length; i++) {
+      const prefix = JSON.stringify(path.slice(0, i))
+      if (literal.has(prefix)) return
+      parents.add(prefix)
+    }
+    literal.add(key)
+    located.push({ path, removed })
+  }
+
+  // Compare disjoint subtrees only. A Save already checked the whole draft.
+  const live: PathSide = { exact: new Set(), prefixes: new Set() }
+  for (const { path, removed } of located) {
+    let scope: Scope = 'root'
+    let before: ConfigNode | undefined = sent?.root
+    let after: ConfigNode | undefined = result.root
+    for (const key of path) {
+      if (scope === 'rules' || (after && !after.fields)) return
+      scope = childScope(scope, key)
+      before = before?.fields?.get(key)
+      after = after?.fields?.get(key)
+    }
+    if (removed !== (after === undefined)) return
+    if (sent && !same(before, after, scope, sent.raw, result.raw)) return
+    addPath(live, path)
+  }
+  return live
+}
+
 // Preview selects descendants together and cannot leave an unselected
 // ancestor. Thus comparable saved paths must stay on the same side, even
 // when the evidence that proves this only arrives in a later response.
@@ -735,9 +796,7 @@ function releaseCut(index: ScopeIndex, ids: Set<string>): ReleaseCut | undefined
   for (const [id, path] of index.paths) {
     const isReleased = ids.has(id)
     if (touches(isReleased ? kept : released, path)) return
-    const side = isReleased ? released : kept
-    side.exact.add(groupKey(path))
-    for (let i = 1; i <= path.length; i++) side.prefixes.add(groupKey(path.slice(0, i)))
+    addPath(isReleased ? released : kept, path)
   }
   return { released, kept }
 }
@@ -756,7 +815,8 @@ export function matchesSavedScope(
   if (!saved || !result) return false
   const index = checkedScope(prior, known, changes, saved, result, true)
   // Only our accumulated Preview releases, not a selection rule for legacy writes.
-  return !!index && !!releaseCut(index, new Set(released))
+  if (!index || !releaseCut(index, new Set(released))) return false
+  return !!checkBody(changes, index, saved, result)
 }
 
 function reviewItems(
@@ -920,7 +980,9 @@ export function reviewPreview(
   if (!index) return reject
   const priorCut = releaseCut(index, previous)
   const nextCut = releaseCut(index, next)
-  if (!priorCut || !nextCut) return reject
+  if (!priorCut || !nextCut || !evidence.draft || evidence.draft.duplicate) return reject
+  const live = checkBody(preview.changes, index, saved, parsed, evidence.draft)
+  if (!live) return reject
   if (target.kind === 'all') return next.size === ledger.size && !preview.changes.length ? apply : reject
   // Only the first conflict preview can introduce unrelated upstream edits.
   // Neither extra releases nor returned markers can widen the selected roots.
@@ -928,7 +990,7 @@ export function reviewPreview(
   if (sameBasis && target.ids.every((id) => index.paths.has(id))) {
     const roots = new Set(target.draft_paths.map((path) => path[0]!))
     for (const id of target.ids) roots.add(index.paths.get(id)![0]!)
-    if (!evidence.draft || !sameOutside(evidence.draft, parsed, roots)) return reject
+    if (!sameOutside(evidence.draft, parsed, roots)) return reject
   }
   return reviewItems(saved, ledger, previous, next, target, evidence, index, priorCut, nextCut)
 }
