@@ -1391,7 +1391,18 @@ async function reloadCurrent(): Promise<void> {
       check()
       if (dirty.value) throw error
       if (subscribed) {
-        const latest = await readFiles(file)
+        let latest: ConfigFilesInfo
+        try {
+          latest = await readFiles(file)
+        } catch (readError: unknown) {
+          if (
+            error instanceof RefError &&
+            (error.code === 'config_stale' || error.code === 'config_commit_unknown')
+          ) {
+            throw error
+          }
+          throw readError
+        }
         check()
         if (!dirty.value && latest.selected_file === file) applyFilesInfo(latest)
         throw error
