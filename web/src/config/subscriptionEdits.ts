@@ -348,9 +348,10 @@ export function readFilesInfo(
   info: ConfigFilesInfo,
   file?: string,
 ): ConfigFilesInfo | 'stale' | undefined {
-  if (!object(info) || !Array.isArray(info.files) || !info.files.every(object)) return
+  if (!object(info)) return
   const selected = info.selected_file
   if (file !== undefined && file !== selected) return 'stale'
+  if (!Array.isArray(info.files) || !info.files.every(object)) return
   if (typeof selected !== 'string' || !selected.trim()) return
   const files = info.files.map((row) =>
     row.is_external === undefined ? { ...row, is_external: false } : row,
