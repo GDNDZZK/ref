@@ -306,7 +306,7 @@ std::optional<ScopeIndex> indexScope(const proto::SubscriptionEdits& saved, cons
 	return index;
 }
 
-// Mirror subscription_patch::public_removal only for an originally redacted ID.
+// Mirror subscription_patch::public_removal, not the UI label allowlist.
 bool publicRemoval(const QStringList& path)
 {
 	static const QSet<QString> roots{
@@ -507,6 +507,91 @@ bool touches(const PathSide& side, const QStringList& path)
 	return !path.isEmpty() && (hits(side.exact, path) || side.prefixes.contains(groupPath(path)));
 }
 
+void addPath(PathSide& side, QStringList path)
+{
+	path = groupPath(std::move(path));
+	side.exact.insert(path);
+	while(!path.isEmpty())
+	{
+		side.prefixes.insert(path);
+		path.removeLast();
+	}
+}
+
+// Only the returned operations compete for literal slots. The old index can
+// locate a redacted Remove, but its other rows are not part of this patch.
+std::optional<PathSide> checkBody(const QList<proto::ConfigChange>& changes, const ScopeIndex& old,
+                                  const OrderedJsonObject& baseline, const OrderedJsonObject& result,
+                                  const OrderedJsonObject* sent)
+{
+	QSet<QStringList> literal, parents;
+	for(const auto& row : changes)
+	{
+		const bool removed = row.kind == "removed"_L1;
+		auto path = row.path;
+		if(path.isEmpty())
+		{
+			if(!removed || !row.id)
+			{
+				return std::nullopt;
+			}
+			path = old.paths.value(*row.id);
+			if(path.isEmpty())
+			{
+				continue;
+			}
+		}
+		if(path.size() > MaxPathDepth || literal.contains(path) || parents.contains(path))
+		{
+			return std::nullopt;
+		}
+		if(removed)
+		{
+			const bool visible = publicRemoval(path) || (!row.id && sent && literalPresent(baseline, path));
+			if(visible == row.path.isEmpty())
+			{
+				return std::nullopt;
+			}
+		}
+		OrderedJsonValue node(result);
+		QStringList prefix;
+		for(const auto& key : std::as_const(path))
+		{
+			if(literal.contains(prefix) || isRuleBlock(prefix) || (!node.isObject() && !node.isUndefined()))
+			{
+				return std::nullopt;
+			}
+			parents.insert(prefix);
+			prefix.append(key);
+			node = node.toObject().value(key);
+		}
+		if(node.isUndefined() != removed)
+		{
+			return std::nullopt;
+		}
+		literal.insert(path);
+	}
+
+	// Compare disjoint subtrees only. A Save already checked the whole draft.
+	if(sent)
+	{
+		const ConfigJsonPatcher before(*sent), after(result);
+		for(const auto& path : std::as_const(literal))
+		{
+			if(before.orderedValueAt(path) != after.orderedValueAt(path))
+			{
+				return std::nullopt;
+			}
+		}
+	}
+	PathSide live;
+	for(const auto& path : std::as_const(literal))
+	{
+		addPath(live, path);
+	}
+	return live;
+}
+
 // Our releases come from select(): hitting an ancestor hits its descendants,
 // and hitting a descendant alone would leave a forbidden unselected ancestor.
 // This is not a requirement on the lineage of a fresh Get (e.g. Legacy Save).
@@ -524,14 +609,7 @@ std::optional<ReleaseCut> releaseCut(const ScopeIndex& index, const QSet<QString
 		{
 			return std::nullopt;
 		}
-		auto& side = released ? cut.released : cut.kept;
-		auto path = groupPath(*it);
-		side.exact.insert(path);
-		while(!path.isEmpty())
-		{
-			side.prefixes.insert(path);
-			path.removeLast();
-		}
+		addPath(released ? cut.released : cut.kept, *it);
 	}
 	return cut;
 }
@@ -1023,7 +1101,8 @@ bool ConfigEditorController::matchesSavedScope(const proto::SubscriptionEdits& p
 	}
 	const auto scope = checkedScope(prior, known.paths, known.puts, changes, baseline, result, true);
 	const QSet<QString> previous(released.cbegin(), released.cend());
-	return scope && releaseCut(scope->index, previous).has_value();
+	return scope && releaseCut(scope->index, previous).has_value()
+		&& checkBody(changes, scope->index, baseline, result, nullptr).has_value();
 }
 
 std::optional<ConfigEditorController::ResetCheck> ConfigEditorController::extraReleases(const ResetReview& review) const
@@ -1071,6 +1150,16 @@ std::optional<ConfigEditorController::ResetCheck> ConfigEditorController::extraR
 	const auto priorCut = releaseCut(index, previous);
 	const auto nextCut = releaseCut(index, released);
 	if(!priorCut || !nextCut)
+	{
+		return std::nullopt;
+	}
+	const auto sent = ConfigJsonPatcher::comparisonRoot(review.before.rawText);
+	if(!sent)
+	{
+		return std::nullopt;
+	}
+	const auto live = checkBody(preview.changes, index, m_baselineRoot, *result, &*sent);
+	if(!live)
 	{
 		return std::nullopt;
 	}
@@ -1130,8 +1219,7 @@ std::optional<ConfigEditorController::ResetCheck> ConfigEditorController::extraR
 	}
 	if(!hiddenTargets && (review.saved.status == "ready"_L1 || !previous.isEmpty()))
 	{
-		const auto sent = ConfigJsonPatcher::comparisonRoot(review.before.rawText);
-		if(!sent || !sameOutside(*sent, *result, roots))
+		if(!sameOutside(*sent, *result, roots))
 		{
 			return std::nullopt;
 		}
