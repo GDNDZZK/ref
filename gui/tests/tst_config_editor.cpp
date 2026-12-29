@@ -7,6 +7,7 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QScopeGuard>
 #include <QSignalSpy>
 #include <QtTest>
 #include <algorithm>
@@ -853,6 +854,86 @@ struct SaveRefusalFixture : ResetFixture
 		QCOMPARE(editor.canUndoReset(), !prior.isEmpty());
 		QVERIFY(!editor.canRedoReset());
 		QVERIFY(!editor.errorText().contains(u"do-not-echo"_s));
+	}
+
+	void lockAndDiscard(bool local)
+	{
+		prepare(local);
+		const auto count = fake.requests().size();
+		const auto answer = fake.onRequest;
+		const auto restore = qScopeGuard([&] { fake.onRequest = answer; });
+		fake.onRequest = [&](const QJsonObject& request) {
+			if(request.value(u"op"_s).toString() == "save_config_file"_L1)
+				fake.fail(request, u"do-not-echo"_s, u"config_unavailable"_s);
+			else
+				answer(request);
+		};
+		editor.save();
+		QTRY_VERIFY(failed.size() == 1);
+		QVERIFY(fake.requests().size() == count + 1);
+		checkWrite(fake.requests().last(), draft);
+		checkRefusal();
+		QVERIFY(!editor.canEdit());
+		editor.save();
+		QVERIFY(failed.size() == 2 && !editor.isBusy());
+		editor.discard();
+		QVERIFY(!editor.isDirty() && !editor.canEdit() && editor.rawText() == stub.m_activeRaw);
+		QVERIFY(!editor.canUndoReset() && !editor.canRedoReset());
+		QVERIFY(fake.requests().size() == count + 1);
+	}
+
+	void probeRead(bool local, const QString& scenario)
+	{
+		lockAndDiscard(local);
+		const auto count = fake.requests().size();
+		const auto a = editor.rawText();
+		stub.m_activeRaw = uR"({"x":2})"_s;
+		++script.generation;
+		script.changes = {};
+		const auto fresh = stub.snapshot(file);
+		auto invalid = fresh;
+		invalid.insert(u"warnings"_s, QJsonArray{u"read-marker"_s});
+		const auto answer = fake.onRequest;
+		const auto restore = qScopeGuard([&] { fake.onRequest = answer; });
+		fake.onRequest = [&](const QJsonObject& request) {
+			if(request.value(u"op"_s).toString() != "get_config_files"_L1) answer(request);
+		};
+		editor.reloadFromDisk();
+		QTRY_VERIFY(fake.requests().size() == count + 1);
+		const auto read = fake.requests().last();
+		QVERIFY(read.value(u"op"_s).toString() == "get_config_files"_L1 && !read.contains(u"file"_s));
+		QJsonObject frame{{u"kind"_s, u"response"_s}, {u"id"_s, read.value(u"id"_s)}, {u"ok"_s, true}};
+		frame.insert(scenario, u""_s);
+		frame.insert(u"result"_s, invalid);
+		fake.onRequest = answer;
+		fake.send(frame);
+		QTRY_VERIFY(!editor.isBusy());
+		QVERIFY(!editor.canEdit() && !editor.errorText().isEmpty() && editor.rawText() == a);
+		fake.respond(read, fresh);
+		barrier(); // one extra, explicit Get, not an editor read
+		QVERIFY(fake.requests().size() == count + 2);
+		QVERIFY(editor.rawText() == a && editor.selectedFile() == file && !editor.canEdit());
+		QVERIFY(editor.warnings().isEmpty() && toast.isEmpty() && saved.isEmpty());
+		editor.reloadFromDisk();
+		QTRY_VERIFY(editor.canEdit() && !editor.isBusy());
+		QVERIFY(fake.requests().size() == count + 3);
+		const auto again = fake.requests().last();
+		QVERIFY(again.value(u"op"_s).toString() == "get_config_files"_L1 && !again.contains(u"file"_s));
+		QVERIFY(again.value(u"id"_s) != read.value(u"id"_s));
+		QVERIFY(editor.rawText() == stub.m_activeRaw && !editor.isDirty() && editor.errorText().isEmpty());
+		QVERIFY(!editor.canUndoReset() && !editor.canRedoReset());
+		QVERIFY(editor.setMode(u"json"_s));
+		const auto c = u"{\"x\":3}\n"_s;
+		editor.setRawText(c);
+		script.savedChanges = QJsonArray{change(u"x"_s, u"new"_s)};
+		editor.save();
+		QTRY_VERIFY(saved.size() == 1);
+		barrier();
+		QVERIFY(fake.requests().size() == count + 5 && failed.size() == 2 && toast.size() == 1);
+		const auto write = fake.requests().at(count + 3);
+		QVERIFY(write.value(u"op"_s).toString() == "save_config_file"_L1 && write.value(u"file"_s).toString() == file);
+		QVERIFY(write.value(u"content"_s).toString() == c && !write.contains(u"release_ids"_s));
+		QVERIFY(local ? !write.contains(u"expected_revision"_s) : write.value(u"expected_revision"_s).toString() == "ref.json:2"_L1);
 	}
 };
 
@@ -3378,6 +3459,76 @@ private slots:
 			QTRY_VERIFY(!f.editor.isBusy());
 			QCOMPARE(f.stub.m_requests.size(), count + 2);
 		}
+	}
+
+	void emptyCodeSaveNeedsRead_data()
+	{
+		QTest::addColumn<QString>("scenario");
+		QTest::addColumn<bool>("local");
+		for(const auto* name : {"clean", "negative", "save-error", "save-code", "error", "code"})
+		{
+			QTest::addRow("local-%s", name) << QString::fromLatin1(name) << true;
+			QTest::addRow("subscription-%s", name) << QString::fromLatin1(name) << false;
+		}
+	}
+
+	void emptyCodeSaveNeedsRead()
+	{
+		QFETCH(QString, scenario);
+		QFETCH(bool, local);
+		SaveRefusalFixture f;
+		if(scenario == "error"_L1 || scenario == "code"_L1)
+		{
+			f.probeRead(local, scenario);
+			return;
+		}
+		f.prepare(local);
+		const auto count = f.fake.requests().size();
+		const auto answer = f.fake.onRequest;
+		const auto restore = qScopeGuard([&] { f.fake.onRequest = answer; });
+		f.fake.onRequest = [&](const QJsonObject& request) {
+			if(request.value(u"op"_s).toString() != "save_config_file"_L1) answer(request);
+		};
+		f.editor.save();
+		QTRY_VERIFY(f.fake.requests().size() == count + 1);
+		const auto request = f.fake.requests().last();
+		f.checkWrite(request, f.draft);
+		f.fake.onRequest = answer;
+		QJsonObject frame{{u"kind"_s, u"response"_s}, {u"id"_s, request.value(u"id"_s)}, {u"ok"_s, scenario != "negative"_L1}};
+		if(scenario == "negative"_L1)
+		{
+			frame.insert(u"code"_s, u""_s);
+			frame.insert(u"error"_s, u"do-not-echo"_s);
+			frame.insert(u"result"_s, QJsonValue::Null);
+		}
+		else
+		{
+			f.stub.m_activeRaw = request.value(u"content"_s).toString();
+			f.stub.m_activeExists = true;
+			if(!local)
+			{
+				++f.script.generation;
+				f.script.changes = {change(u"x"_s, u"new"_s)};
+			}
+			frame.insert(u"result"_s, f.stub.snapshot(f.file));
+			if(scenario != "clean"_L1) frame.insert(scenario.mid(5), u""_s);
+		}
+		f.fake.send(frame);
+		QTRY_VERIFY(f.saved.size() + f.failed.size() == 1);
+		if(scenario == "clean"_L1)
+		{
+			QVERIFY(f.saved.size() == 1 && f.toast.size() == 1 && !f.editor.isDirty() && f.editor.canEdit());
+		}
+		else
+		{
+			f.checkRefusal();
+			QVERIFY(!f.editor.canEdit());
+			QVERIFY(f.editor.errorText() == "Save outcome unknown. Keep a copy and reload before retrying."_L1);
+			f.editor.save();
+			QVERIFY(!f.editor.isBusy() && f.failed.size() == 2);
+		}
+		f.barrier();
+		QVERIFY(f.fake.requests().size() == count + 2 && f.calls(u"save_config_file"_s) == 1);
 	}
 
 	void saveRequiresFreshRead_data()

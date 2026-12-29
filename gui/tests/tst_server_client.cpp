@@ -204,6 +204,98 @@ private slots:
 		QCOMPARE(replies.size(), 2);
 	}
 
+	void configEnvelopeKeepsProvenance_data()
+	{
+		QTest::addColumn<QString>("scenario");
+		QTest::addColumn<QString>("op");
+		for(const auto* op : {"get_config_files", "preview_config_reset", "save_config_file"})
+		{
+			for(const auto* name : {"clean", "null-fields", "empty-error", "empty-code", "missing-result", "null-result",
+			                        "bad-code", "missing", "null", "blank-error", "whitespace", "future", "attachment_missing"})
+			{
+				QTest::addRow("%s-%s", op, name) << QString::fromLatin1(name) << QString::fromLatin1(op);
+			}
+		}
+		QTest::newRow("detach-null") << u"null-result"_s << u"detach"_s;
+		QTest::newRow("prompt-empty") << u"bad-code"_s << u"prompt"_s;
+	}
+
+	void configEnvelopeKeepsProvenance()
+	{
+		QFETCH(QString, scenario);
+		QFETCH(QString, op);
+		FakeBackend backend;
+		ServerClient client;
+		QVERIFY(open(client, backend));
+		QSignalSpy events(&client, &ServerClient::frameReceived);
+		const auto file = u"ref.json"_s;
+		const QJsonObject row{{u"file"_s, file}, {u"active"_s, true}, {u"exists"_s, true}, {u"summary"_s, u""_s},
+		                      {u"modified_at"_s, 0}, {u"size"_s, 2}};
+		QJsonObject body{{u"config_dir"_s, u"/work"_s}, {u"files"_s, QJsonArray{row}}, {u"selected_file"_s, file},
+		                 {u"raw_text"_s, u"{}"_s}, {u"parsed"_s, QJsonObject{}}, {u"env_status"_s, QJsonObject{}},
+		                 {u"has_jsonc_override"_s, false}, {u"project_overrides"_s, QJsonArray{}}, {u"warnings"_s, QJsonArray{}}};
+		if(op == "preview_config_reset"_L1)
+		{
+			body = {{u"file"_s, file}, {u"revision"_s, u"r"_s}, {u"raw_text"_s, u"{}"_s},
+			        {u"release_ids"_s, QJsonArray{}}, {u"changes"_s, QJsonArray{}}};
+		}
+		const bool success = scenario == "clean"_L1 || scenario == "null-fields"_L1 || op == "detach"_L1;
+		const bool positive = success || scenario == "empty-error"_L1 || scenario == "empty-code"_L1
+		                      || scenario == "missing-result"_L1 || scenario == "null-result"_L1;
+		const bool rejected = !positive && (scenario != "bad-code"_L1 || op == "prompt"_L1);
+		QJsonObject frame{{u"kind"_s, u"response"_s}, {u"ok"_s, positive}, {u"future"_s, 1}};
+		if(positive)
+		{
+			frame.insert(u"result"_s, body);
+			if(scenario == "empty-error"_L1) frame.insert(u"error"_s, u""_s);
+			if(scenario == "empty-code"_L1) frame.insert(u"code"_s, u""_s);
+			if(scenario == "missing-result"_L1) frame.remove(u"result"_s);
+			if(scenario == "null-result"_L1) frame.insert(u"result"_s, QJsonValue::Null);
+			if(scenario == "null-fields"_L1)
+			{
+				frame.insert(u"error"_s, QJsonValue::Null);
+				frame.insert(u"code"_s, QJsonValue::Null);
+			}
+		}
+		else
+		{
+			frame.insert(u"result"_s, QJsonValue::Null);
+			if(scenario == "bad-code"_L1) frame.insert(u"code"_s, u""_s);
+			else if(scenario == "null"_L1) frame.insert(u"code"_s, QJsonValue::Null);
+			else if(scenario == "blank-error"_L1) frame.insert(u"error"_s, u""_s);
+			else if(scenario == "whitespace"_L1) frame.insert(u"code"_s, u"  "_s);
+			else if(scenario != "missing"_L1) frame.insert(u"code"_s, scenario);
+		}
+		auto other = client.prompt(u"ses_1"_s, u"first"_s);
+		const auto check = [&](auto task) {
+			QTRY_VERIFY(backend.requests().size() == 3);
+			const auto target = backend.requests().last();
+			QVERIFY(target.value(u"op"_s).toString() == op);
+			frame.insert(u"id"_s, target.value(u"id"_s));
+			backend.send(frame);
+			backend.respond(target, body);
+			backend.send(toastFrame(u"between"_s));
+			backend.respond(backend.requests().at(1), promptResult(u"first"_s));
+			const auto out = await(std::move(task));
+			QVERIFY(out && out->has_value() == success);
+			if(!success)
+			{
+				const auto& failure = out->error();
+				QVERIFY(failure.serverRejected == rejected);
+				QVERIFY(failure.code == (rejected ? frame.value(u"code"_s).toString() : QString()));
+				QVERIFY(rejected || failure.message == "malformed response"_L1);
+			}
+		};
+		if(op == "get_config_files"_L1) check(client.getConfigFiles());
+		else if(op == "save_config_file"_L1) check(client.saveConfigFile(file, u"{}"_s));
+		else if(op == "preview_config_reset"_L1) check(client.previewConfigReset(file, u"r"_s, u"{}"_s, {}, {.all = true}));
+		else if(op == "detach"_L1) check(client.detach(u"ses_1"_s));
+		else check(client.prompt(u"ses_1"_s, u"second"_s));
+		const auto first = await(std::move(other));
+		QVERIFY(first && *first && (*first)->messageId == "first"_L1);
+		QVERIFY(events.size() == 1 && backend.requests().size() == 3 && client.isOpen());
+	}
+
 	void errorResponseCarriesTheBackendsText()
 	{
 		FakeBackend backend;
