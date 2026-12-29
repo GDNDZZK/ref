@@ -959,31 +959,19 @@ onBeforeUnmount(() => {
         </button>
         <span v-else class="mcp-space" />
         <div class="footer-actions">
-          <span v-if="update.hasUpdate" class="update-action">
-            <CircleButton
-              class="icon-button"
-              :size="32"
-              tone="accent"
-              :label="updateLabel"
-              @click="dialogs.open({ kind: 'update' })"
-            >
-              <svg
-                xmlns="http://www.w3.org/2000/svg"
-                width="16"
-                height="16"
-                viewBox="0 0 16 16"
-                fill="none"
-                stroke="currentColor"
-                stroke-width="1.5"
-                stroke-linecap="round"
-                stroke-linejoin="round"
-                aria-hidden="true"
-              >
-                <path d="M8 2.75v7.5M5.25 7.5L8 10.25 10.75 7.5M3.25 12.75h9.5" />
-              </svg>
-            </CircleButton>
-            <span class="update-dot" aria-hidden="true" />
-          </span>
+          <CircleButton
+            v-if="update.hasUpdate"
+            class="icon-button update-action"
+            :size="32"
+            tone="accent"
+            :label="updateLabel"
+            @click="dialogs.open({ kind: 'update' })"
+          >
+            <span class="update-glyph">
+              <Icon icon="info-16" class="update-icon" />
+              <span class="update-dot" aria-hidden="true" />
+            </span>
+          </CircleButton>
           <CircleButton
             class="icon-button"
             :size="32"
@@ -1601,21 +1589,31 @@ onBeforeUnmount(() => {
   gap: 6px;
 }
 
-.update-action {
+.update-glyph {
   position: relative;
-  display: inline-flex;
-  flex: none;
+  display: grid;
+  place-items: center;
+  width: var(--circle-size);
+  height: var(--circle-size);
+  color: var(--accent-text);
+  pointer-events: none;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .update-action:active .update-icon {
+    scale: 0.94;
+  }
 }
 
 .update-dot {
   position: absolute;
-  top: 2px;
-  right: 2px;
-  width: 8px;
-  height: 8px;
+  top: 4px;
+  right: 4px;
+  width: 7px;
+  height: 7px;
+  border: 1px solid var(--surface);
   border-radius: 50%;
   background: var(--accent);
-  box-shadow: 0 0 0 2px var(--surface);
   pointer-events: none;
 }
 </style>
