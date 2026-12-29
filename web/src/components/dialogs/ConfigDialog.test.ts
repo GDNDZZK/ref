@@ -1172,7 +1172,7 @@ describe('ConfigDialog', () => {
       expect(sent.length).toBe(0)
     }
 
-    async function reply(expected: Record<string, unknown>, response: object): Promise<void> {
+    async function replyStep(expected: Record<string, unknown>, response: object): Promise<void> {
       expect(sent.length).toBe(1)
       const { id, ...request } = sent.shift()!
       if (typeof id !== 'number' || !Number.isSafeInteger(id) || id < 1 || seen.has(id)) {
@@ -1185,6 +1185,10 @@ describe('ConfigDialog', () => {
       } else expect(isDeepStrictEqual(request, expected)).toBe(true)
       socket.onmessage!({ data: JSON.stringify({ kind: 'response', id, ...response }) })
       await flushPromises()
+    }
+
+    async function reply(expected: Record<string, unknown>, response: object): Promise<void> {
+      await replyStep(expected, response)
       idle()
     }
 
@@ -1195,7 +1199,7 @@ describe('ConfigDialog', () => {
       await flushPromises()
       idle()
     }
-    return { connection, idle, reply, replayLast }
+    return { connection, idle, reply, replyStep, replayLast }
   }
 
   const refusals = [
@@ -1577,6 +1581,85 @@ describe('ConfigDialog', () => {
       const restricted = scenario === 'legacy' || scenario === 'damaged'
       expect(w.disabled()).toBe(restricted)
       if (restricted) await shortcut('s')
+      w.idle()
+    },
+  )
+
+  it.each([
+    ['en', false], ['en', true], ['zh-CN', false], ['zh-CN', true],
+  ] as ['en' | 'zh-CN', boolean][])(
+    'Get never claims a Save #%#',
+    async (locale: 'en' | 'zh-CN', locked: boolean): Promise<void> => {
+      const initial = makeInfo({ warnings: [], raw_text: '{}', parsed: {} })
+      const w = await openReadWire(initial, locale)
+      const file = 'ref.json.1.bak'
+      const content = '{"x":1}'
+      if (locked) {
+        await w.area().setValue(content)
+        await shortcut('s')
+        await w.reply({ op: 'save_config_file', file: 'ref.json', content, release_ids: [] }, {
+          ok: false, code: 'config_unavailable',
+        })
+        expect(w.disabled()).toBe(true)
+        await w.wrapper.get('.footer-actions button:first-child').trigger('click')
+        w.idle()
+        await w.reload()
+      } else await w.choose(file)
+      await w.reply({ op: 'get_config_files', ...(locked ? {} : { file }) }, {
+        ok: false, code: 'config_commit_unknown', error: 'read-marker',
+      })
+      const t = w.i18n.global.t
+      expect(w.wrapper.get('.banner.error > span:last-child').text() === t('config.editor.subscription.failed')).toBe(true)
+      expect(w.wrapper.text().includes(t('config.editor.subscription.config_commit_unknown'))).toBe(false)
+      expect(!w.wrapper.text().includes('read-marker') && w.notices.notices.length === 0).toBe(true)
+      expect(w.value() === initial.raw_text && w.selected() === initial.selected_file).toBe(true)
+      await w.area().setValue(content)
+      expect(w.disabled()).toBe(locked)
+      if (locked) await shortcut('s')
+      w.idle()
+    },
+  )
+
+  it.each(['mixed', 'fallback', 'fallback-error', 'subscription', 'second-error'])(
+    'reload fallback owns a distinct Get #%#',
+    async (scenario: string): Promise<void> => {
+      const sub = scenario === 'subscription' || scenario === 'second-error'
+      const initial = sub ? subscribed() : makeInfo()
+      const w = await openReadWire({ ...initial, warnings: [] })
+      const file = sub ? 'ref.json' : 'ref.json.1.bak'
+      const read = { op: 'get_config_files', file }
+      const rejected = { ok: false, code: 'config_commit_unknown', error: 'read-marker' }
+      if (sub) {
+        await w.reload('reload')
+        await w.replyStep({ op: 'reload_config' }, {
+          ok: true, result: { config: { agents: [], models: [], commands: [], mcp: [], warnings: [] }, warnings: [] },
+        })
+      } else {
+        await w.choose(file)
+        await w.reply(read, { ok: true, result: makeInfo({ selected_file: file, warnings: [] }) })
+        await w.reload()
+      }
+      const previous = w.value()
+      const missing = { ok: false, code: 'not_found', error: 'read-marker' }
+      if (scenario === 'mixed') {
+        await w.reply(read, { ...missing, result: initial })
+      } else {
+        await w.replyStep(read, sub ? rejected : missing)
+        expect(w.value() === previous && w.notices.notices.length === 0).toBe(true)
+        const result = sub ? subscribed('{}', { revision: 'r2', changes: [] }) : makeInfo({ raw_text: '{}', parsed: {} })
+        await w.reply(sub ? read : { op: 'get_config_files' }, scenario.endsWith('error')
+          ? rejected : { ok: true, result: { ...result, warnings: [] } })
+      }
+      const success = scenario === 'fallback'
+      expect(w.value() === (success || scenario === 'subscription' ? '{}' : previous)).toBe(true)
+      expect(w.selected() === (success ? 'ref.json' : file)).toBe(true)
+      expect(w.notices.notices.length).toBe(success ? 1 : 0)
+      if (!success) {
+        const failed = w.i18n.global.t('config.editor.subscription.failed')
+        expect(w.wrapper.get('.banner.error > span:last-child').text() === failed).toBe(true)
+        await w.area().setValue('{"model":"p/c"}')
+        expect(w.disabled()).toBe(false)
+      }
       w.idle()
     },
   )

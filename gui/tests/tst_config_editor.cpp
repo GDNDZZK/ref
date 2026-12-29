@@ -3078,6 +3078,100 @@ private slots:
 		QCoreApplication::processEvents();
 	}
 
+	void getErrorsAreFixed_data()
+	{
+		QTest::addColumn<QString>("scenario");
+		QTest::addColumn<QString>("op");
+		for(const auto* op : {"initial", "locked", "switch", "active", "backup", "fallback"})
+		{
+			for(const auto* name : {"rejected", "path"})
+				QTest::addRow("%s-%s", op, name) << QString::fromLatin1(name) << QString::fromLatin1(op);
+		}
+		QTest::newRow("fallback-ok") << u"ok"_s << u"fallback"_s;
+		QTest::newRow("mixed-not-found") << u"mixed"_s << u"backup"_s;
+	}
+
+	void getErrorsAreFixed()
+	{
+		QFETCH(QString, scenario);
+		QFETCH(QString, op);
+		SaveRefusalFixture f;
+		auto& e = f.editor;
+		QTRY_VERIFY(f.connection.isConnected());
+		const bool first = op == "initial"_L1;
+		const bool locked = op == "locked"_L1;
+		const bool fallback = op == "fallback"_L1;
+		const bool success = scenario == "ok"_L1;
+		const auto backup = f.stub.m_backupFile;
+		if(locked) f.lockAndDiscard(true);
+		else if(!first) f.load(u"{}"_s, {}, true);
+		if(fallback || op == "backup"_L1)
+		{
+			e.loadFile(backup);
+			QTRY_VERIFY(!e.isBusy() && e.selectedFile() == backup);
+		}
+		const auto raw = e.rawText();
+		const auto selected = e.selectedFile();
+		const auto fixed = u"Configuration is stale or unavailable. Keep a copy of your draft and reload."_s;
+		bool unexpected = false;
+		int shown = 0;
+		const auto observer = connect(&e, &Editor::errorTextChanged, this, [&] {
+			if(!e.errorText().isEmpty())
+			{
+				++shown;
+				unexpected |= e.errorText() != fixed;
+			}
+		});
+		const auto answer = f.fake.onRequest;
+		const auto restore = qScopeGuard([&] { disconnect(observer); f.fake.onRequest = answer; });
+		const auto before = f.calls(u"get_config_files"_s);
+		const auto writes = f.calls(u"save_config_file"_s);
+		QList<QJsonObject> reads;
+		f.fake.onRequest = [&](const QJsonObject& request) {
+			if(request.value(u"op"_s).toString() != "get_config_files"_L1)
+			{
+				answer(request);
+				return;
+			}
+			reads.append(request);
+			if(fallback && reads.size() == 1) f.fake.fail(request, u"read-marker"_s, u"not_found"_s);
+			else if(success) answer(request);
+			else if(scenario == "mixed"_L1)
+			{
+				f.fake.send({{u"kind"_s, u"response"_s}, {u"id"_s, request.value(u"id"_s)}, {u"ok"_s, false},
+				             {u"code"_s, u"not_found"_s}, {u"result"_s, QJsonObject{}}});
+			}
+			else if(scenario == "path"_L1)
+			{
+				auto result = f.stub.snapshot(request.value(u"file"_s).toString(f.file));
+				result.insert(u"env_status"_s, QJsonObject{{u"read-marker"_s, 1}});
+				f.fake.respond(request, result);
+			}
+			else f.fake.fail(request, u"read-marker"_s, u"config_commit_unknown"_s);
+		};
+		if(first) e.open();
+		else if(op == "switch"_L1) e.loadFile(backup);
+		else e.reloadFromDisk();
+		QTRY_VERIFY(!e.isBusy() && !reads.isEmpty());
+		f.fake.onRequest = answer;
+		QVERIFY(reads.size() == (fallback ? 2 : 1));
+		if(first || locked) QVERIFY(!reads.first().contains(u"file"_s));
+		else QVERIFY(reads.first().value(u"file"_s).toString() == (op == "active"_L1 ? f.file : backup));
+		if(fallback) QVERIFY(!reads.last().contains(u"file"_s));
+		QVERIFY(f.calls(u"reload_config"_s) == (op == "active"_L1 ? 1 : 0));
+		QVERIFY(!unexpected && shown == (success ? 0 : 1));
+		QVERIFY(success ? e.errorText().isEmpty() : e.errorText() == fixed);
+		QVERIFY(f.toast.size() == (success ? 1 : 0) && f.saved.isEmpty());
+		if(success) QVERIFY(f.toast.first().at(1).toString() == "Reloaded ref.json"_L1);
+		QVERIFY(e.selectedFile() == (success ? f.file : selected));
+		QVERIFY(e.rawText() == (success ? f.stub.m_activeRaw : raw));
+		QVERIFY(e.canEdit() == (!first && !locked));
+		if(first) e.save();
+		f.barrier();
+		QVERIFY(f.calls(u"get_config_files"_s) == before + reads.size() + 1);
+		QVERIFY(f.calls(u"save_config_file"_s) == writes);
+	}
+
 	void failedLoadCannotCreate()
 	{
 		EditorFixture f;
