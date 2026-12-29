@@ -1371,6 +1371,26 @@ pub(crate) mod tests {
         result: OnceLock<Result<(), CleanupFault>>,
     }
 
+    #[derive(Default)]
+    struct CleanupClock(OnceLock<Instant>);
+
+    impl CleanupClock {
+        fn deadline(&self) -> Instant {
+            *self.0.get_or_init(|| Instant::now() + SESSION_STOP_WAIT)
+        }
+    }
+
+    // Losing a handle (including unwinding through a handshake) must NOT be
+    // confused with observing task completion. No automatic decrement on Drop.
+    #[must_use]
+    pub(crate) struct TaskMark(Arc<AtomicUsize>);
+
+    impl TaskMark {
+        pub(crate) fn reaped(self) {
+            assert!(self.0.fetch_sub(1, SeqCst) > 0, "fixture task accounting");
+        }
+    }
+
     struct OwnedLeaf {
         root: PathBuf,
         parent: Arc<StateDir>,
@@ -1382,6 +1402,7 @@ pub(crate) mod tests {
         shutdown: Option<tokio_util::sync::CancellationToken>,
         busy: AtomicBool,
         tasks: Arc<AtomicUsize>,
+        clock: Arc<CleanupClock>,
         acked: bool,
         spent: bool,
         state: Option<Arc<SetupState>>,
@@ -1397,6 +1418,7 @@ pub(crate) mod tests {
         let path = root.join(family.name(suffix));
         let root = root.to_owned();
         let tasks = Arc::new(AtomicUsize::new(0));
+        let clock = Arc::new(CleanupClock::default());
         mkdir(&path).map_err(|e| match e.kind() {
             std::io::ErrorKind::AlreadyExists => CleanupFault::Collision,
             _ => CleanupFault::Root,
@@ -1404,7 +1426,7 @@ pub(crate) mod tests {
         let mut owner = OwnedLeaf {
             root, parent: parent.clone(), path, leaf: None, ready: false,
             watch: None, store: None, shutdown: None, busy: AtomicBool::new(false),
-            tasks, acked: false, spent: false, state: None,
+            tasks, clock, acked: false, spent: false, state: None,
         };
         owner.leaf = Some(pin(&owner.path)?);
         owner.verify()?;
@@ -1444,10 +1466,14 @@ pub(crate) mod tests {
             result
         }
 
+        fn in_use(&self) -> bool {
+            self.busy.load(SeqCst) || self.tasks.load(SeqCst) != 0
+        }
+
         fn retire(&mut self, d: Instant) -> Result<(), CleanupFault> {
             if let Some(stop) = self.shutdown.take() { stop.cancel(); }
             if !self.ready { return Err(CleanupFault::Identity); }
-            if self.busy.load(SeqCst) || self.tasks.load(SeqCst) != 0 { return Err(CleanupFault::Busy); }
+            if self.in_use() { return Err(CleanupFault::Busy); }
             if let Some(store) = self.store.take() {
                 if Instant::now() >= d { return Err(CleanupFault::Deadline); }
                 let reply = store.w3_queue_close().map_err(|_| CleanupFault::Queue)?;
@@ -1479,7 +1505,7 @@ pub(crate) mod tests {
     impl Drop for OwnedLeaf {
         fn drop(&mut self) {
             if self.spent { return; }
-            if let Err(fault) = self.finish(Instant::now() + SESSION_STOP_WAIT) {
+            if let Err(fault) = self.finish(self.clock.deadline()) {
                 if self.ready && !std::thread::panicking() { panic!("fixture cleanup: {fault:?}"); }
                 use std::io::Write;
                 let _ = writeln!(std::io::stderr(), "fixture cleanup: {fault:?}");
@@ -1500,6 +1526,11 @@ pub(crate) mod tests {
     }
 
     impl FixtureHub {
+        pub(crate) fn task(&self) -> TaskMark {
+            self.owner.tasks.fetch_add(1, SeqCst);
+            TaskMark(self.owner.tasks.clone())
+        }
+
         fn connect(&self) -> rusqlite::Connection {
             self.owner.verify().expect("fixture identity");
             assert!(!self.owner.busy.swap(true, SeqCst), "fixture connection busy");
@@ -2182,16 +2213,102 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn dropped_request_leaves_guard_on_worker() { worker_cut(false).await; }
 
+    fn run_driven<F: Future<Output = ()>>(slots: usize, work: impl FnOnce(Arc<CleanupClock>) -> F) {
+        let clock = Arc::new(CleanupClock::default());
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().max_blocking_threads(slots)
+            .build().ok().expect("driver runtime");
+        // Catch outside block_on as well: ordinary Runtime::drop can wait forever
+        // for an already running blocking job. Shutdown itself is not a join proof.
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            rt.block_on(work(clock.clone()));
+        }));
+        let d = clock.deadline();
+        rt.shutdown_timeout(d.saturating_duration_since(Instant::now()));
+        let expired = Instant::now() >= d;
+        if let Err(failure) = result { std::panic::resume_unwind(failure); }
+        assert!(!expired, "driver shutdown deadline");
+    }
+
+    // Only after a timeout: the first poll did not consume the JoinHandle result.
+    async fn reap_before<T>(
+        task: &mut tokio::task::JoinHandle<T>, mark: TaskMark, d: Instant,
+    ) -> Option<Result<T, tokio::task::JoinError>> {
+        if Instant::now() >= d { return None; }
+        let joined = tokio::time::timeout_at(d.into(), task).await.ok()?;
+        mark.reaped();
+        Some(joined)
+    }
+
+    async fn join_driver<T>(
+        task: &mut tokio::task::JoinHandle<T>, mark: TaskMark, clock: &CleanupClock,
+        kill: impl FnOnce(),
+    ) -> T {
+        match tokio::time::timeout(SESSION_STOP_WAIT, &mut *task).await {
+            Ok(result) => {
+                mark.reaped();
+                match result {
+                    Ok(value) => value,
+                    Err(e) if e.is_panic() => panic!("driver panic"),
+                    Err(_) => panic!("driver cancelled"),
+                }
+            }
+            Err(_) => {
+                let d = clock.deadline();
+                kill();
+                task.abort();
+                match reap_before(task, mark, d).await {
+                    None => panic!("driver timeout: not reaped"),
+                    Some(Err(e)) if e.is_panic() => panic!("driver timeout: panic"),
+                    Some(_) => panic!("driver timeout: reaped late"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn blocking_driver_timeout_is_not_reaped() {
+        struct Alive(Arc<AtomicBool>);
+        impl Drop for Alive {
+            fn drop(&mut self) { self.0.store(false, SeqCst); }
+        }
+        run_driven(1, |clock| async move {
+            let (mut hub, _) = fixture(false).await;
+            hub.owner.clock = clock.clone();
+            let alive = Arc::new(AtomicBool::new(true));
+            let guard = Alive(alive.clone());
+            let (started, ready) = tokio::sync::oneshot::channel();
+            let (release, wait) = mpsc::channel();
+            let mark = hub.task();
+            let mut worker = tokio::task::spawn_blocking(move || {
+                let _guard = guard;
+                started.send(()).is_ok() && wait.recv_timeout(SESSION_STOP_WAIT).is_ok()
+            });
+            let running = matches!(tokio::time::timeout(SESSION_STOP_WAIT, ready).await, Ok(Ok(())));
+            let first = tokio::time::timeout_at(tokio::time::Instant::now(), &mut worker).await;
+            if first.is_ok() {
+                mark.reaped();
+                panic!("blocking driver did not remain pending");
+            }
+            let d = clock.deadline();
+            worker.abort();
+            let retained = alive.load(SeqCst) && !worker.is_finished() && hub.owner.in_use();
+            let released = release.send(()).is_ok();
+            let joined = reap_before(&mut worker, mark, d).await;
+            assert!(running && retained && released && matches!(joined, Some(Ok(true))));
+            assert!(first.is_err() && !alive.load(SeqCst) && !hub.owner.in_use());
+            assert!(clock.deadline() == d && Instant::now() < d);
+        });
+    }
+
     #[test]
     fn queued_config_cancel_releases_guard() {
         use futures_util::FutureExt;
         use std::panic::AssertUnwindSafe;
         use tokio::time::timeout;
 
-        let rt = tokio::runtime::Builder::new_current_thread().enable_all().max_blocking_threads(1)
-            .build().ok().expect("runtime");
-        let result = rt.block_on(AssertUnwindSafe(async {
-            let (hub, x, _) = history().await;
+        run_driven(1, |clock| async move {
+            let (mut hub, x, _) = history().await;
+            hub.owner.clock = clock.clone();
             let starts = hub.mcp.counts()[1];
             let c = hub.add_conn();
             let p = Probe::install(&hub, None);
@@ -2204,6 +2321,7 @@ pub(crate) mod tests {
             // Dropping the only sender also unblocks recv_timeout on unwind.
             let (release, wait) = mpsc::channel();
             let (started, ready) = tokio::sync::oneshot::channel();
+            let mark = hub.task();
             let mut blocker = tokio::task::spawn_blocking(move || {
                 started.send(()).is_ok() && wait.recv_timeout(SESSION_STOP_WAIT).is_ok()
             });
@@ -2223,9 +2341,10 @@ pub(crate) mod tests {
                 assert_eq!(p.count(Point::ConfigWork), 0);
                 assert_eq!(p.count(Point::ConfigSkipped), 0);
             }).catch_unwind().await;
+            if stage.is_err() { c.kill.cancel(); }
             let released = release.send(()).is_ok();
-            let joined = timeout(SESSION_STOP_WAIT, &mut blocker).await;
-            assert!(matches!(joined, Ok(Ok(true))) && released, "blocking fixture");
+            let joined = join_driver(&mut blocker, mark, &clock, || c.kill.cancel()).await;
+            assert!(joined && released, "blocking fixture");
             assert!(stage.is_ok(), "queued cancellation");
             assert!(timeout(SESSION_STOP_WAIT, hub.config_files_lock.lock()).await.is_ok());
             assert_eq!(p.count(Point::ConfigWait), 1);
@@ -2234,9 +2353,7 @@ pub(crate) mod tests {
             assert_eq!(p.count(Point::DbResult), 1);
             assert_eq!(p.count(Point::WorkerDone), 1);
             check_cancelled(&hub, &x, &p, starts, &[c.clone()]);
-        }).catch_unwind());
-        rt.shutdown_timeout(SESSION_STOP_WAIT);
-        assert!(result.is_ok(), "queued config test");
+        });
     }
 
     async fn contenders(attach: bool, cancel_first: Option<bool>) {
@@ -2301,13 +2418,20 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn live_contenders_share_initialization() { contenders(true, None).await; }
 
-    async fn install_race(attach: bool, cancel: bool) {
+    fn run_install_race(attach: bool, cancel: bool) {
+        // Unlike the single-slot queue test, A itself occupies a blocking thread
+        // while its nested loads and the coordinator's winner still need workers.
+        run_driven(4, |clock| install_race(attach, cancel, clock));
+    }
+
+    async fn install_race(attach: bool, cancel: bool, clock: Arc<CleanupClock>) {
         use futures_util::FutureExt;
         use ref_proto::ServerFrame;
         use std::panic::AssertUnwindSafe;
         use tokio::time::timeout;
 
-        let (hub, x, y) = history().await;
+        let (mut hub, x, y) = history().await;
+        hub.owner.clock = clock.clone();
         let starts = hub.mcp.counts()[1];
         assert!(x.info().closed_at.is_some() && registered(&hub, &y));
         let (a, b) = (hub.add_conn(), hub.add_conn());
@@ -2347,6 +2471,7 @@ pub(crate) mod tests {
         // block this runtime's driver, B's database/config reads or the winner watcher.
         let runtime = tokio::runtime::Handle::current();
         let (h, sid, conn) = (hub.clone(), x.id.clone(), a.clone());
+        let mark = hub.task();
         let mut first = tokio::task::spawn_blocking(move || {
             runtime.block_on(load_for_attach(&h, &sid, &conn))
         });
@@ -2381,9 +2506,7 @@ pub(crate) mod tests {
         // Kill inside the poll already past check_attach, never before Candidate.
         if cancel || stage.is_err() { a.kill.cancel(); }
         drop(release);
-        let Ok(Ok(result)) = timeout(SESSION_STOP_WAIT, &mut first).await else {
-            panic!("candidate driver did not finish normally");
-        };
+        let result = join_driver(&mut first, mark, &clock, || a.kill.cancel()).await;
         let winner = stage.ok().expect("winner stage");
         if cancel {
             assert!(result.is_err_and(|e| e == "Connection closed."));
@@ -2400,14 +2523,14 @@ pub(crate) mod tests {
         assert!(!winner.lock().text_base.conflicted());
     }
 
-    #[tokio::test]
-    async fn install_loser_returns_ordinary_winner() { install_race(false, false).await; }
+    #[test]
+    fn install_loser_returns_ordinary_winner() { run_install_race(false, false); }
 
-    #[tokio::test]
-    async fn install_loser_returns_attach_winner() { install_race(true, false).await; }
+    #[test]
+    fn install_loser_returns_attach_winner() { run_install_race(true, false); }
 
-    #[tokio::test]
-    async fn killed_install_loser_keeps_attach_winner() { install_race(true, true).await; }
+    #[test]
+    fn killed_install_loser_keeps_attach_winner() { run_install_race(true, true); }
 
     async fn attach_cut(point: &'static str, change: &str) {
         let (hub, x, y) = history().await;

@@ -800,6 +800,7 @@ mod tests {
         let ws = WebSocketStream::from_raw_socket(writer, Role::Server, None).await;
         send_rpc_result(&c, Some(1), Ok(json!({})), None);
         let mut work = Box::pin(attach_socket(&hub, &c, 2, attach_req(&x, true)));
+        let mark = hub.task();
         let mut writer = tokio::spawn(write_loop(c.clone(), ws, WRITE_TIMEOUT));
         let stage = AssertUnwindSafe(async {
             assert!(matches!(timeout(WRITER_JOIN_TIMEOUT, peer.read_u8()).await, Ok(Ok(_))));
@@ -814,8 +815,10 @@ mod tests {
             c.kill.cancel();
             drop(guard);
             assert!(abort_and_reap(&mut writer).await, "writer cleanup");
+            mark.reaped();
             panic!("writer timeout");
         }
+        mark.reaped();
         assert!(matches!(joined, Ok(Ok(()))), "writer failed");
         assert_eq!(stage.ok(), Some((false, Some(1), 0, 3)));
         send_rpc_result(&c, Some(3), Ok(json!({})), None);
@@ -961,6 +964,7 @@ mod tests {
         let starts = hub.mcp.counts()[1];
         let p = Probe::install(&hub, None);
         let guard = hub.config_files_lock.lock().await;
+        let mark = hub.task(); // Includes the handshake; unwinding cannot certify a join.
         let (mut ws, mut task) = loopback(&hub, false).await;
         let clients = hub.conns();
         let stage = AssertUnwindSafe(async {
@@ -981,6 +985,7 @@ mod tests {
         drop(guard);
         drop(ws);
         if joined.is_err() { assert!(abort_and_reap(&mut task).await, "reader cleanup"); }
+        mark.reaped();
         assert!(matches!(joined, Ok(Ok(()))), "reader did not finish normally");
         let local = usize::from(id.is_none());
         assert_eq!(stage.ok(), Some((false, Some(1), local, 3 + local)));
@@ -1390,6 +1395,7 @@ mod tests {
             Order::ConflictLast => [(Some(2), Some(BARRIER)), quiet, notice, quiet, quiet],
         };
 
+        let mark = hub.task();
         let (mut ws, mut task) = loopback(&hub, true).await;
         let peers = hub.conns();
         let stage = AssertUnwindSafe(async {
@@ -1495,6 +1501,7 @@ mod tests {
             for peer in &peers { peer.kill.cancel(); }
             assert!(abort_and_reap(&mut task).await, "warning cleanup");
         }
+        mark.reaped();
         hub.close_db(db);
         assert!(matches!(joined, Ok(Ok(()))), "warning reader did not finish normally");
         assert!(stage.is_ok(), "warning sequence");
