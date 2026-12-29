@@ -1111,6 +1111,11 @@ provide(chatScrollKey, {
 })
 
 // --- Session-wide image lightbox navigation.
+// Published blocks can lag the resident index by a frame. A queue grant is not history.
+function residentStored(session: ChatSession, id: ImageRef['id'] | undefined): boolean {
+  return !!id && session.storedImagesEnabled && session.storedImageBound(id, true)
+}
+
 const sessionImages = computed<ImageRef[]>(() => {
   const list: ImageRef[] = []
   for (const block of blocks.value) {
@@ -1119,12 +1124,12 @@ const sessionImages = computed<ImageRef[]>(() => {
     }
     if (block.kind === 'user' || block.kind === 'compaction') {
       for (const image of block.goalContext?.images ?? []) {
-        if (image.id !== null) list.push(image)
+        if (residentStored(props.session, image.id)) list.push(image)
       }
     }
     if (block.kind !== 'user' && block.kind !== 'tool') continue
     for (const image of block.images) {
-      if (image.id !== null) list.push(image)
+      if (residentStored(props.session, image.id)) list.push(image)
     }
   }
   return list
@@ -1165,7 +1170,9 @@ function imageKey(image: ImageRef): string {
 const lightboxIndex = computed({
   get: () => sessionImages.value.findIndex((image) => imageKey(image) === selectedKey.value),
   set: (index: number) => {
-    selectedKey.value = imageKey(sessionImages.value[index]!)
+    const image = sessionImages.value[index]
+    if (!image) return
+    selectedKey.value = imageKey(image)
   },
 })
 
@@ -1183,7 +1190,7 @@ function currentSelection(lease: SelectionLease): boolean {
   if (!image || image.id !== lease.id || imageKey(image) !== lease.key) return false
   if ((image.preview !== undefined) !== preview || selectedRevision.value !== lease.revision) return false
   if (preview) return session.previewsEnabled && session.previewGeneration === generation
-  return session.storedImagesEnabled && session.imageGeneration === generation
+  return residentStored(session, lease.id) && session.imageGeneration === generation
 }
 
 function selectionUrl({ session, preview, id }: SelectionLease): string | undefined {
@@ -1241,26 +1248,49 @@ watch([() => props.session, () => props.session.imageGeneration], clearLightbox)
 // Only prefetch adjacent stored pictures. Never read a Markdown source speculatively.
 async function ensureImageUrl(image: ImageRef | undefined, signal: AbortSignal): Promise<void> {
   if (!image?.id || image.preview || signal.aborted) return
+  const session = props.session
+  const id = image.id
+  if (!residentStored(session, id)) return
+  const revision = session.imageRevision(id)
   const viewer = new AbortController()
-  const release = () => viewer.abort()
+  // A neighbor can be revoked while the current selection remains valid.
+  const stop = watch(
+    () => session === props.session && residentStored(session, id) && session.imageRevision(id) === revision,
+    (valid) => {
+      if (!valid) release()
+    },
+  )
+  function release(): void {
+    if (viewer.signal.aborted) return
+    signal.removeEventListener('abort', release)
+    stop()
+    viewer.abort()
+  }
   signal.addEventListener('abort', release, { once: true })
   try {
-    await props.session.imageUrl(image.id, false, viewer.signal)
+    await session.imageUrl(id, false, viewer.signal)
   } catch {
     // The cache records errors for when the picture is selected.
   } finally {
-    signal.removeEventListener('abort', release)
     release()
   }
 }
 
 async function loadSelected(index: number, retry = false): Promise<void> {
-  releaseSelection()
-  if (!lightboxOpen.value || !pageVisible.value || !paneVisible.value) return
-  const image = sessionImages.value[index]
-  if (!image?.id || selectedImage.value !== image) return
+  if (!lightboxOpen.value || !pageVisible.value || !paneVisible.value) return releaseSelection()
   const session = props.session
+  const image = selectedImage.value
+  if (!image?.id) return releaseSelection()
   const preview = image.preview
+  if (preview ? !session.previewsEnabled : !residentStored(session, image.id)) return releaseSelection()
+
+  // A stale retry must not release a newer selection or restart a pending load.
+  if (index !== lightboxIndex.value) return
+  if (retry) {
+    const active = selection.value
+    if (!active || !currentSelection(active) || !(active.fallbackError ?? selectionError(active))) return
+  }
+  releaseSelection()
   selectedRequest = new AbortController()
   const { signal } = selectedRequest
   const lease: SelectionLease = {
