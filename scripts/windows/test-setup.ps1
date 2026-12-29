@@ -407,6 +407,7 @@ function Invoke-DisposableUser {
             if (-not [IO.Path]::IsPathFullyQualified($local) -or $local -eq $env:LOCALAPPDATA) {
                 throw 'No independent LocalAppData for fixture'
             }
+            Write-Host 'WINDBG PREPARE_INPUTS'
             New-TestInputs $inputs (Join-Path $local $FixtureRoot)
             $parameters = @{ Target = $Target; FixtureRoot = $FixtureRoot; TestSid = $sid; Commit = $env:GITHUB_SHA }
             if ($EvidenceOnly) {
@@ -442,6 +443,7 @@ try {
             foreach ($arg in '-NoProfile', '-NonInteractive', '-Command', $entry.Replace('DATA', $encoded)) {
                 $start.ArgumentList.Add($arg)
             }
+            Write-Host 'WINDBG START_SUITE'
             try { $child = [Diagnostics.Process]::Start($start) }
             catch { throw "Isolated $mode failed: start-failed" }
             $result = $null
@@ -461,6 +463,7 @@ try {
                 }
                 throw "Isolated $mode failed ($result): $kind"
             } finally { $child.Dispose() }
+            Write-Host 'WINDBG CHECK_RESULT'
             # On failure, stdout carries just the trap frame, independently of native stderr.
             if ($result -ne 0) {
                 $noise = if ($err) { 'nonempty' } else { 'empty' }
