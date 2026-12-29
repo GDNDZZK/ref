@@ -987,6 +987,15 @@ fn slot<T>(result: Result<T, attachments::Failure>) -> anyhow::Result<T> {
 enum Step {
     Pending, Observed, BeforeRename, Renamed, BeforeFeedback, FeedbackRemoved, Removed,
     Retiring, Immediate, Io(SlotOp, IoPoint),
+    WindowTaken, FirstLookupDone, PrefixReturned, MembersReady,
+    BeforeInstall(usize), Installed(usize), BeforeDispatch(usize),
+}
+
+#[cfg(test)]
+enum PrefixTrace {
+    At(Step),
+    Lookup { sid: String, window: u64, ids: Vec<String>, batch: bool },
+    Returned(bool),
 }
 
 #[cfg(test)]
@@ -1006,6 +1015,7 @@ pub(super) struct Breakpoint(
     std::sync::Mutex<Option<(Step, Action)>>,
     std::sync::Mutex<Option<i64>>,
     std::sync::Mutex<Vec<(SlotOp, IoPoint)>>,
+    std::sync::Mutex<Vec<PrefixTrace>>,
 );
 
 #[cfg(test)]
@@ -1028,7 +1038,17 @@ impl Breakpoint {
         assert!(self.0.lock().unwrap().replace((step, Box::new(action))).is_none());
     }
 
+    fn record(&self, event: PrefixTrace) {
+        lock(&self.3).push(event);
+    }
+
     fn hit(&self, step: Step) -> anyhow::Result<()> {
+        if matches!(step, Step::WindowTaken | Step::FirstLookupDone | Step::PrefixReturned
+            | Step::MembersReady | Step::BeforeInstall(_) | Step::Installed(_)
+            | Step::BeforeDispatch(_) | Step::Retiring | Step::Immediate)
+        {
+            self.record(PrefixTrace::At(step));
+        }
         let mut armed = self.0.lock().unwrap();
         if armed.as_ref().is_some_and(|(target, _)| step == *target) {
             let (_, action) = armed.take().unwrap();
@@ -1601,19 +1621,36 @@ fn queue_start(hub: &Hub, s: &Arc<Session>, st: &SessionState, entry: &Suspended
 async fn preflight_session(hub: &Arc<Hub>, entry: &SuspendedSession) -> Result<Arc<Session>, String> {
     let session = crate::ops::get_or_load(hub, &entry.id).await?;
     let window = session.lock().window_start_seq;
+    #[cfg(test)]
+    hub.update.claim_step.hit(Step::WindowTaken).map_err(|_| SLOT_ERROR)?;
     if window > 0 && !entry.queue.is_empty() {
         let store = hub.store.clone();
         let sid = session.id.clone();
         let ids: Vec<_> = entry.queue.iter().map(|m| m.id.clone()).collect();
+        #[cfg(test)]
+        let probe = hub.update.claim_step.clone();
         tokio::task::spawn_blocking(move || -> Result<(), String> {
+            #[cfg(test)]
+            let mut first = true;
             for id in ids {
-                if store.message_seq(&sid, &id)?.is_some_and(|seq| seq < window) {
+                #[cfg(test)]
+                probe.record(PrefixTrace::Lookup { sid: sid.clone(), window, ids: vec![id.clone()], batch: false });
+                let result = store.message_seq(&sid, &id);
+                #[cfg(test)]
+                probe.record(PrefixTrace::Returned(result.is_ok()));
+                if result?.is_some_and(|seq| seq < window) {
                     return Err(SLOT_ERROR.into());
+                }
+                #[cfg(test)]
+                if std::mem::take(&mut first) {
+                    probe.hit(Step::FirstLookupDone).map_err(|_| SLOT_ERROR)?;
                 }
             }
             Ok(())
         }).await.map_err(|_| SLOT_ERROR)??;
     }
+    #[cfg(test)]
+    hub.update.claim_step.hit(Step::PrefixReturned).map_err(|_| SLOT_ERROR)?;
     {
         let st = session.lock();
         if st.window_start_seq != window {
@@ -1993,13 +2030,25 @@ async fn restore_sessions(
         }
         loaded.push(session);
     }
+    #[cfg(test)]
+    hub.update.claim_step.hit(Step::MembersReady)?;
     for (session, entry) in loaded.iter().zip(&resume.sessions) {
         owner.check()?;
+        #[cfg(test)]
+        let index = resume.sessions.iter().position(|e| std::ptr::eq(e, entry)).unwrap();
+        #[cfg(test)]
+        hub.update.claim_step.hit(Step::BeforeInstall(index))?;
         install_queue(hub, session, entry).map_err(|_| anyhow::anyhow!(SLOT_ERROR))?;
+        #[cfg(test)]
+        hub.update.claim_step.hit(Step::Installed(index))?;
     }
     for (session, entry) in loaded.iter().zip(&resume.sessions) {
         owner.check()?;
         ensure!(!session.lock().text_base.conflicted(), SLOT_ERROR);
+        #[cfg(test)]
+        hub.update.claim_step.hit(Step::BeforeDispatch(
+            resume.sessions.iter().position(|e| std::ptr::eq(e, entry)).unwrap(),
+        ))?;
         if let Some(pt) = pending.filter(|pt| pt.session_id == entry.id) {
             let (state, out) = settle_pending_update_tool(pt, update_succeeded, error_text.as_deref());
             crate::engine::finish_tool(hub, session, &pt.message_id, pt.part_index, state, out);
@@ -2133,6 +2182,833 @@ mod tests {
         assert!(tokio::time::timeout(WAIT, completed).await.unwrap().unwrap());
         tokio::time::timeout(WAIT, task).await.unwrap().unwrap();
         evidence
+    }
+
+    use crate::store::w3_db;
+    use ref_proto::{ServerFrame, SessionEvent};
+    use std::sync::atomic::AtomicUsize;
+
+    // Separate generations, one private root. Do not authorize cleanup on a
+    // lost driver, unclosed connection or unobserved Store retirement.
+    struct Lab {
+        dir: PathBuf,
+        config: Config,
+        requests: Arc<AtomicUsize>,
+        model: tokio::task::JoinHandle<()>,
+        active: crate::ops::tests::TaskMark,
+        _root: crate::ops::tests::FixtureHub,
+    }
+
+    impl Lab {
+        async fn new() -> Self {
+            use ref_config::{AgentConfig, ModelConfig, ProviderConfig};
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let (root, _) = crate::ops::tests::fixture(false).await;
+            let active = root.task();
+            let dir = root.opts.data_dir.join(crate::util::random_hex(32));
+            let mut builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+            assert!(builder.create(&dir).is_ok() && builder.create(dir.join("data")).is_ok());
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.ok().expect("loopback");
+            let mut config = Config {
+                default_agent: "build".into(), model: ref_proto::ModelRef::parse("mock/m"),
+                ..Default::default()
+            };
+            config.agents.insert("build".into(), AgentConfig {
+                name: "build".into(), creatable: true, ..Default::default()
+            });
+            let mut provider = ProviderConfig {
+                id: "mock".into(), name: "Mock".into(), api: Some("chat".into()),
+                base_url: Some(format!("http://{}", listener.local_addr().ok().expect("address"))),
+                api_key: Some("test".into()), proxy: ref_config::ProxyConfig::Direct, ..Default::default()
+            };
+            provider.models.insert("m".into(), ModelConfig {
+                key: "m".into(), id: "m".into(), name: "Mock".into(), context: 128_000, ..Default::default()
+            });
+            config.providers.insert("mock".into(), provider);
+            let requests = Arc::new(AtomicUsize::new(0));
+            let count = requests.clone();
+            let model = tokio::spawn(async move {
+                loop {
+                    let (mut stream, _) = listener.accept().await.ok().expect("accept");
+                    let mut bytes = Vec::new();
+                    let end = loop {
+                        assert!(bytes.len() < 65536 && stream.read_buf(&mut bytes).await.is_ok_and(|n| n > 0));
+                        if let Some(i) = bytes.windows(4).position(|w| w == b"\r\n\r\n") { break i + 4; }
+                    };
+                    let len: usize = String::from_utf8_lossy(&bytes[..end]).to_ascii_lowercase().lines()
+                        .find_map(|s| s.strip_prefix("content-length:")?.trim().parse().ok()).expect("length");
+                    assert!(len < 8 << 20 && bytes.len() <= end + len);
+                    let read = bytes.len();
+                    bytes.resize(end + len, 0);
+                    assert!(stream.read_exact(&mut bytes[read..]).await.is_ok());
+                    let body: serde_json::Value = serde_json::from_slice(&bytes[end..]).ok().expect("request");
+                    assert!(body["messages"].is_array() && body["model"] == "m");
+                    count.fetch_add(1, Ordering::SeqCst);
+                    let reply = concat!(
+                        "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"done\"}}]}\n\n",
+                        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                        "data: [DONE]\n\n",
+                    );
+                    let response = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len());
+                    assert!(stream.write_all(response.as_bytes()).await.is_ok());
+                }
+            });
+            Self { dir, config, requests, model, active, _root: root }
+        }
+
+        fn open(&self, mode: &str) -> (Arc<Hub>, w3_db::Watch) {
+            let data = self.dir.join("data");
+            let mut opts = crate::HubOptions::new(data.clone());
+            opts.is_mock = true;
+            opts.home = None;
+            opts.state_dir = Some(self.dir.clone());
+            opts.retry_limit = Some(1);
+            let cfg = self.config.clone();
+            opts.config_loader = Arc::new(move |_| cfg.clone());
+            let marker = data.join("attachments/.store-id");
+            let hidden = self.dir.join("hidden");
+            if mode == "degraded" { assert!(std::fs::rename(&marker, &hidden).is_ok()); }
+            let _lease = (mode == "text").then(|| {
+                let f = std::fs::OpenOptions::new().read(true).write(true).open(data.join(".attachments.lock"))
+                    .ok().expect("lease");
+                assert!(f.try_lock().is_ok());
+                f
+            });
+            let watch = w3_db::arm(&data).expect("watch");
+            let hub = Hub::new(opts);
+            assert!(hub.store.reference_lease() == Ok(mode != "text"));
+            assert!(hub.store.attachments().is_ok() == (mode == "shared"));
+            if mode == "degraded" { assert!(std::fs::rename(hidden, marker).is_ok()); }
+            (hub, watch)
+        }
+
+        async fn finish(self, requests: usize) {
+            assert_eq!(self.reap().await, requests);
+        }
+
+        async fn reap(self) -> usize {
+            self.model.abort();
+            assert!(tokio::time::timeout(WAIT, self.model).await.is_ok_and(|r| r.is_err_and(|e| e.is_cancelled())));
+            self.active.reaped();
+            self.requests.load(Ordering::SeqCst)
+        }
+    }
+
+    async fn close_generation(hub: Arc<Hub>, mut watch: w3_db::Watch) {
+        for s in hub.sessions() { assert!(crate::engine::wait_idle(&s, WAIT).await); }
+        hub.shutdown.cancel();
+        let reply = hub.store.w3_queue_close().expect("close");
+        drop(hub);
+        assert!(tokio::task::spawn_blocking(move || {
+            let d = std::time::Instant::now() + WAIT;
+            matches!(w3_db::receive_before(&reply, d), Ok(Ok(()))) && watch.wait_until(d)
+        }).await.ok() == Some(true));
+    }
+
+    fn text(id: &str) -> Message {
+        let mut m = user_message(MessageSource::Human, "prompt".into(), vec![]);
+        m.id = id.into();
+        m
+    }
+
+    fn history_tail(tail: &[Message]) -> Vec<Message> {
+        let mut rows = vec![text("old"), text("summary")];
+        rows[1].source = MessageSource::Compaction;
+        rows.extend_from_slice(tail);
+        rows
+    }
+
+    fn entry(s: &Session, queue: Vec<Message>) -> SuspendedSession {
+        SuspendedSession { id: s.id.clone(), queue, kind: ResumeKind::None }
+    }
+
+    async fn seed(hub: &Arc<Hub>, rows: &[Message]) -> Arc<Session> {
+        let s = crate::ops::tests::new_live(hub).await;
+        {
+            let mut st = s.lock();
+            st.info.title = "fixed".into();
+            st.messages = rows.to_vec();
+        }
+        crate::ops::persist(hub, &s);
+        assert!(hub.store.flush().is_ok() && !s.lock().text_base.conflicted());
+        snapshot(hub, &s.id, rows, false);
+        s
+    }
+
+    // Verify the parent and every physical column on an independent connection.
+    fn snapshot(hub: &Hub, sid: &str, rows: &[Message], bad_first: bool) {
+        let db = rusqlite::Connection::open_with_flags(&hub.store.path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .ok().expect("reader");
+        let tx = db.unchecked_transaction().ok().expect("snapshot");
+        let info: String = tx.query_row("SELECT info FROM sessions WHERE id=?1 AND closed_at IS NULL",
+            [sid], |r| r.get(0)).ok().expect("parent");
+        assert!(serde_json::from_str::<SessionInfo>(&info).is_ok_and(|i| i.id == sid && i.title == "fixed"));
+        let mut stmt = tx.prepare("SELECT seq,id,time,data,layout_meta FROM messages WHERE session_id=?1 ORDER BY seq")
+            .ok().expect("rows");
+        let mut actual = stmt.query([sid]).ok().expect("query");
+        for (i, m) in rows.iter().enumerate() {
+            let row = actual.next().ok().flatten().expect("missing row");
+            assert!(row.get::<_, u64>(0).ok() == Some(i as u64)
+                && row.get::<_, String>(1).is_ok_and(|v| v == m.id) && row.get::<_, i64>(2).ok() == Some(m.time));
+            let data: String = row.get(3).ok().expect("body");
+            let layout: String = row.get(4).ok().expect("layout");
+            assert!(serde_json::from_str::<ref_proto::MessageLayoutMeta>(&layout).ok()
+                == Some(ref_proto::compute_layout_meta(i as u64, m)));
+            if bad_first && i == 0 { assert!(data == "{"); }
+            else { assert!(serde_json::from_str::<serde_json::Value>(&data).ok() == Some(json!(m))); }
+        }
+        assert!(matches!(actual.next(), Ok(None)));
+        drop(actual);
+        drop(stmt);
+        assert!(tx.commit().is_ok() && db.close().is_ok());
+    }
+
+    fn rewrite(hub: &Hub, sid: &str, rows: &[Message], reverse: bool, bad_first: bool) {
+        let db = rusqlite::Connection::open_with_flags(&hub.store.path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
+            .ok().expect("independent writer");
+        let tx = db.unchecked_transaction().ok().expect("write");
+        assert!(tx.execute("DELETE FROM messages WHERE session_id=?1", [sid]).is_ok_and(|n| n > 0));
+        for n in 0..rows.len() {
+            let i = if reverse { rows.len() - 1 - n } else { n };
+            let m = &rows[i];
+            let data = if bad_first && i == 0 { "{".into() } else { serde_json::to_string(m).ok().expect("body") };
+            let layout = ref_proto::compute_layout_meta(i as u64, m);
+            assert!(matches!(tx.execute("INSERT INTO messages(session_id,seq,id,time,data,layout_meta) VALUES(?,?,?,?,?,?)",
+                rusqlite::params![sid, i as u64, m.id, m.time, data, json!(layout).to_string()]), Ok(1)));
+        }
+        assert!(tx.commit().is_ok() && db.close().is_ok());
+        snapshot(hub, sid, rows, bad_first);
+    }
+
+    fn resident(hub: &Hub, sid: &str, rows: &[Message], w: usize) -> Arc<Session> {
+        assert!(hub.store.flush().is_ok());
+        snapshot(hub, sid, rows, false);
+        let s = hub.session(sid).expect("winner");
+        {
+            let st = s.lock();
+            assert!(st.window_start_seq == w as u64 && st.info.id == sid && !st.closed);
+            assert!(st.run.is_none() && st.queue.is_empty() && st.handoff_queue.is_none());
+            assert!(!st.text_base.conflicted() && st.last_run_id.is_none());
+            assert!(json!(st.messages) == json!(&rows[w..]));
+        }
+        s
+    }
+
+    fn observer(hub: &Arc<Hub>) -> Arc<crate::hub::Conn> {
+        let c = hub.add_conn();
+        c.lock().hello = true;
+        c.lock().watch_all = true;
+        c
+    }
+
+    fn hits(hub: &Hub, step: Step) -> usize {
+        lock(&hub.update.claim_step.3).iter().filter(|t| matches!(t, PrefixTrace::At(s) if *s == step)).count()
+    }
+
+    fn batches(hub: &Hub, expected: &[(&str, u64, &[&str], bool)]) {
+        let log = lock(&hub.update.claim_step.3);
+        let mut iter = log.iter().filter(|t| !matches!(t, PrefixTrace::At(_)));
+        for &(id, w, keys, ok) in expected {
+            assert!(matches!(iter.next(), Some(PrefixTrace::Lookup { sid, window, ids, batch: true })
+                if sid == id && *window == w && ids.iter().map(String::as_str).eq(keys.iter().copied())));
+            assert!(matches!(iter.next(), Some(PrefixTrace::Returned(result)) if *result == ok));
+        }
+        assert!(iter.next().is_none());
+    }
+
+    // The async stack only signals and waits. A separate worker takes the
+    // original lock and performs the intervention. Drop releases on unwind.
+    async fn during(hub: &Arc<Hub>, step: Step, change: impl FnOnce(&Arc<Hub>) + Send + 'static) {
+        let (signal, seen) = std::sync::mpsc::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let (ack, done) = std::sync::mpsc::channel();
+        hub.update.claim_step.arm(step, move || {
+            let _ = signal.send(());
+            let _ = ack.send(wait.recv_timeout(WAIT).is_ok());
+            Ok(())
+        });
+        let h = hub.clone();
+        let control = tokio::task::spawn_blocking(move || {
+            assert!(seen.recv_timeout(WAIT).is_ok());
+            change(&h);
+            assert!(release.send(()).is_ok() && done.recv_timeout(WAIT).ok() == Some(true));
+        });
+        tokio::time::timeout(WAIT, restore_after_update(hub)).await.ok().expect("restore timeout");
+        assert!(tokio::time::timeout(WAIT, control).await.is_ok_and(|r| r.is_ok()));
+        assert!(hits(hub, step) > 0 && lock(&hub.update.claim_step.0).is_none());
+    }
+
+    fn material(hub: &Hub, r: &UpdateResume, result: Option<&UpdateResultFile>) -> Arc<Recovery> {
+        let rec = lock(&hub.update.recovery).clone().expect("retained");
+        assert!(rec.issued.load(Ordering::Acquire));
+        {
+            let incoming = lock(&rec.incoming);
+            let Some(Incoming::Portable { resume: Some(body), feedback }) = incoming.as_ref() else {
+                panic!("missing original")
+            };
+            assert!(json!(body.as_ref()) == json!(r) && json!(feedback.as_deref()) == json!(result));
+        }
+        rec
+    }
+
+    async fn refused(hub: &Arc<Hub>, c: &crate::hub::Conn, r: &UpdateResume,
+        result: Option<&UpdateResultFile>, installed: usize) {
+        let rec = material(hub, r, result);
+        let status = hub.update.status_for(true);
+        assert!(hub.update.quarantined.load(Ordering::Acquire) && !hub.update.last_open_allowed());
+        assert!(status.phase == UpdatePhase::Error && status.just_updated_from.is_none());
+        assert!(lock(&hub.update.state).error.as_deref() == Some(SLOT_ERROR));
+        assert!(hits(hub, Step::Retiring) == 0 && hits(hub, Step::Immediate) == 0);
+        for (i, item) in r.sessions.iter().enumerate() {
+            assert!(hits(hub, Step::Installed(i)) == usize::from(i < installed));
+            assert!(hits(hub, Step::BeforeDispatch(i)) == 0);
+            if let Some(s) = hub.session(&item.id) {
+                let st = s.lock();
+                assert!(st.run.is_none() && st.last_run_id.is_none_or(|id| id == 99));
+                if i < installed { assert!(json!(st.queue) == json!(item.queue)); }
+                else { assert!(st.queue.iter().all(|m| m.id == "arrival")); }
+            }
+        }
+        let dir = hub.opts.state_dir.as_deref().expect("state");
+        assert!(!dir.join(RESUME_FILE).try_exists().ok().expect("slot"));
+        let trace = lock(&hub.update.claim_step.3).len();
+        restore_after_update(hub).await;
+        assert!(Arc::ptr_eq(&rec, &material(hub, r, result)) && lock(&hub.update.claim_step.3).len() == trace);
+        let old = json!({"sessions":[{"id":r.sessions[0].id}]});
+        publish_raw(dir, "last-open.json", &old);
+        crate::last_open::start(hub).await;
+        hub.last_open.send_with_offer(|offer| assert!(offer.is_none()));
+        assert!(std::fs::read(dir.join("last-open.json")).is_ok_and(|b|
+            serde_json::from_slice::<serde_json::Value>(&b).ok() == Some(old)));
+        let mut queues = 0;
+        for frame in c.out.drain() {
+            match frame {
+                ServerFrame::Event { session_id, event: SessionEvent::Queue { messages } } => {
+                    assert!(queues < installed && session_id == r.sessions[queues].id);
+                    assert!(json!(messages) == json!(r.sessions[queues].queue));
+                    queues += 1;
+                }
+                ServerFrame::Event { event: SessionEvent::Part { .. } | SessionEvent::Message { .. }, .. } =>
+                    panic!("unexpected dispatch"),
+                _ => {}
+            }
+        }
+        assert_eq!(queues, installed);
+    }
+
+    async fn delivered(hub: &Arc<Hub>, r: &UpdateResume) {
+        assert!(lock(&hub.update.recovery).is_none() && !hub.update.quarantined.load(Ordering::Acquire));
+        assert!(hub.update.status_for(true).just_updated_from.as_deref() == Some(r.updated_from.as_str()));
+        for (i, e) in r.sessions.iter().enumerate() {
+            assert!(hits(hub, Step::Installed(i)) == 1 && hits(hub, Step::BeforeDispatch(i)) == 1);
+            let s = hub.session(&e.id).expect("delivered");
+            assert!(crate::engine::wait_idle(&s, WAIT).await && hub.store.flush().is_ok());
+            let st = s.lock();
+            assert!(!st.text_base.conflicted() && st.queue.is_empty());
+            assert!(st.last_run_id.is_some() != e.queue.is_empty());
+            if !e.queue.is_empty() {
+                assert!(st.messages.last().is_some_and(|m| m.role == Role::Assistant && m.raw_text() == "done"));
+                for q in &e.queue {
+                    assert!(st.messages.iter().filter(|m| m.id == q.id).count() == 1);
+                }
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn queue_prefix_collision_refuses_delivery() {
+        for mode in ["shared", "degraded", "text"] {
+            for reverse in [false, true] {
+                let lab = Lab::new().await;
+                let (old, watch) = lab.open("shared");
+                let q = text("q");
+                let mut rows = history_tail(std::slice::from_ref(&q));
+                let s = seed(&old, &rows).await;
+                rows[0].id = q.id.clone();
+                rewrite(&old, &s.id, &rows, reverse, false);
+                close_generation(old, watch).await;
+                let (hub, watch) = lab.open(mode);
+                let live = crate::ops::get_or_load(&hub, &s.id).await.ok().expect("cold");
+                let winner = resident(&hub, &s.id, &rows, 3);
+                assert!(Arc::ptr_eq(&winner, &live));
+                let alias = live.lock().dup_anchor.as_ref().expect("anchor").id.clone();
+                assert!(alias != q.id && !crate::store::valid_id(&alias));
+                let mut queued = q.clone();
+                queued.id = alias.clone();
+                assert!(load_suspended(&hub, entry(&s, vec![queued])).await.is_err());
+                batches(&hub, &[(&s.id, 3, &[&alias], false)]);
+                rows[0].id = "old".into();
+                rewrite(&hub, &s.id, &rows, reverse, false);
+                assert!(load_suspended(&hub, entry(&s, vec![q.clone()])).await.is_err());
+                batches(&hub, &[(&s.id, 3, &[&alias], false), (&s.id, 3, &["q"], false)]);
+                // Even deleting both physical hits cannot erase the winner's frozen history.
+                rows[2].id = "other".into();
+                rewrite(&hub, &s.id, &rows, reverse, false);
+                assert!(live.lock().text_base.ambiguous(&q.id));
+                assert!(load_suspended(&hub, entry(&s, vec![q])).await.is_err());
+                assert!(hits(&hub, Step::PrefixReturned) == 1 && live.lock().queue.is_empty());
+                close_generation(hub, watch).await;
+                lab.finish(0).await;
+            }
+            for (landed, reverse, bad) in [(true, false, false), (true, true, false),
+                (true, true, true), (false, false, false), (false, false, true)]
+            {
+                for hit in [None, Some("a"), Some("b"), Some("z")] {
+                    let lab = Lab::new().await;
+                    let (old, watch) = lab.open("shared");
+                    let queue = vec![text("a"), text("b"), text("z")];
+                    let mut rows = history_tail(if landed { &queue } else { &[] });
+                    let s = seed(&old, &rows).await;
+                    let mut r = pair(ref_proto::now_ms()).0;
+                    r.sessions.push(entry(&s, queue));
+                    assert!(write_resume(&lab.dir, &r).is_ok());
+                    close_generation(old, watch).await;
+                    let (hub, watch) = lab.open(mode);
+                    let c = observer(&hub);
+                    let expected = r.clone();
+                    let sid = s.id.clone();
+                    during(&hub, Step::WindowTaken, move |h| {
+                        material(h, &expected, None);
+                        let live = resident(h, &sid, &rows, 1);
+                        let base = live.lock().text_base.clone();
+                        if let Some(id) = hit {
+                            rows[0].id = id.into();
+                            rewrite(h, &sid, &rows, reverse, bad);
+                        }
+                        assert!(Arc::ptr_eq(&base, &live.lock().text_base));
+                    }).await;
+                    batches(&hub, &[(&s.id, 1, &["a", "b", "z"], hit.is_none())]);
+                    if hit.is_some() {
+                        assert!(hits(&hub, Step::BeforeInstall(0)) == 0);
+                        refused(&hub, &c, &r, None, 0).await;
+                    } else { delivered(&hub, &r).await; }
+                    close_generation(hub, watch).await;
+                    lab.finish(usize::from(hit.is_none())).await;
+                }
+            }
+        }
+    }
+
+    fn pending(sid: &str) -> PendingUpdateTool {
+        PendingUpdateTool { session_id: sid.into(), message_id: "p".into(), call_id: "tool".into(),
+            part_index: 0, from_version: "1".into(), to_version: ref_proto::APP_VERSION.into() }
+    }
+
+    fn running() -> Message {
+        let mut m = crate::session::new_message(Role::Assistant, MessageSource::Human, vec![Part::Tool {
+            call_id: "tool".into(), name: "ref_update".into(), purpose: "update".into(),
+            input: json!({"action":"apply"}), raw_input: r#"{"action":"apply"}"#.into(),
+            state: ToolState::Running, output: None, meta: None, images: vec![],
+            time: 1, time_end: None, run_at: None, provider_data: None,
+        }]);
+        m.id = "p".into();
+        m.time_end = Some(m.time);
+        m
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn queue_and_pending_share_one_prefix_read() {
+        for mode in ["shared", "degraded", "text"] {
+            for with_queue in [false, true] {
+                for feedback in [false, true] {
+                    for hit in [None, Some("p"), Some("v")] {
+                        if !with_queue && hit == Some("v") { continue; }
+                        let lab = Lab::new().await;
+                        let (old, watch) = lab.open("shared");
+                        let mut rows = history_tail(&[running()]);
+                        let caller = seed(&old, &rows).await;
+                        let mut other = history_tail(&[]);
+                        other[0].id = "p".into();
+                        let peer = seed(&old, &other).await;
+                        let silent = seed(&old, &other).await;
+                        let (mut r, f) = pair(ref_proto::now_ms());
+                        let q = if with_queue { vec![text("u"), text("v")] } else { vec![] };
+                        r.sessions = vec![entry(&caller, q), entry(&peer, vec![text("w")]), entry(&silent, vec![])];
+                        r.pending_update_tool = Some(pending(&caller.id));
+                        assert!(write_resume(&lab.dir, &r).is_ok());
+                        let result = feedback.then_some(f);
+                        if let Some(f) = &result { assert!(write_result(&lab.dir, f).is_ok()); }
+                        close_generation(old, watch).await;
+                        let (hub, watch) = lab.open(mode);
+                        let c = observer(&hub);
+                        let sid = caller.id.clone();
+                        let expected = (r.clone(), result.clone());
+                        during(&hub, Step::WindowTaken, move |h| {
+                            material(h, &expected.0, expected.1.as_ref());
+                            // Ordinary loader cancellation is not an update credential.
+                            // Only use this control if Running is STILL on disk.
+                            assert!(h.store.flush().is_ok());
+                            snapshot(h, &sid, &rows, false);
+                            let live = h.session(&sid).expect("caller");
+                            {
+                                let st = live.lock();
+                                assert!(st.window_start_seq == 1 && st.messages.len() == 2 && !st.text_base.conflicted());
+                                assert!(pending_matches(&st, &pending(&sid), true));
+                                assert!(matches!(&st.messages[1].parts[..], [Part::Tool { state: ToolState::Cancelled, .. }]));
+                            }
+                            if let Some(id) = hit {
+                                rows[0].id = id.into();
+                                rewrite(h, &sid, &rows, false, false);
+                            }
+                        }).await;
+                        let keys: &[&str] = if with_queue { &["u", "v", "p"] } else { &["p"] };
+                        if hit.is_some() {
+                            batches(&hub, &[(&caller.id, 1, keys, false)]);
+                            assert!(hits(&hub, Step::BeforeInstall(0)) == 0);
+                            refused(&hub, &c, &r, result.as_ref(), 0).await;
+                        } else {
+                            batches(&hub, &[(&caller.id, 1, keys, true), (&peer.id, 1, &["w"], true), (&silent.id, 1, &[], true)]);
+                            assert!(hits(&hub, Step::Installed(2)) == 1 && hits(&hub, Step::BeforeDispatch(0)) == 1);
+                            assert!(hub.session(&silent.id).expect("silent").lock().last_run_id.is_none());
+                        }
+                        close_generation(hub, watch).await;
+                        // A queued caller can persist the loader's cancellation before
+                        // settlement. The gate control is not a terminal-state receipt.
+                        if hit.is_some() { lab.finish(0).await; }
+                        else { assert!(lab.reap().await <= 2); }
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn separate_lookups_can_miss_both_names() {
+        // Transferable old-loop counterexample: neither snapshot is clear.
+        let lab = Lab::new().await;
+        let (old, watch) = lab.open("shared");
+        let mut rows = history_tail(&[]);
+        rows[0].id = "b".into();
+        let s = seed(&old, &rows).await;
+        let mut r = pair(ref_proto::now_ms()).0;
+        r.sessions.push(entry(&s, vec![text("a"), text("b")]));
+        assert!(write_resume(&lab.dir, &r).is_ok());
+        close_generation(old, watch).await;
+        let (hub, watch) = lab.open("shared");
+        during(&hub, Step::FirstLookupDone, move |h| {
+            resident(h, &s.id, &rows, 1);
+            rows[0].id = "a".into();
+            rewrite(h, &s.id, &rows, false, false);
+        }).await;
+        let passed = hits(&hub, Step::PrefixReturned) != 0;
+        close_generation(hub, watch).await;
+        let count = lab.reap().await;
+        assert!(!passed && count == 0, "split snapshot passed");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn queue_prefix_is_bound_until_install() {
+        for reverse in [false, true] {
+            for step in [Step::WindowTaken, Step::PrefixReturned, Step::MembersReady,
+                Step::BeforeInstall(0), Step::Installed(0)]
+            {
+                for change in ["control", "base", "window", "last", "remove", "append", "replace",
+                    "text", "image", "queued", "shadow", "conflict", "unload", "shutdown"]
+                {
+                    let lab = Lab::new().await;
+                    let (old, watch) = lab.open("shared");
+                    let mut fixtures = Vec::new();
+                    for id in ["a", "b"] {
+                        let q = text(id);
+                        let rows = if change == "append" { history_tail(&[]) }
+                            else { history_tail(std::slice::from_ref(&q)) };
+                        let s = seed(&old, &rows).await;
+                        fixtures.push((entry(&s, vec![q]), rows));
+                    }
+                    if reverse { fixtures.reverse(); }
+                    let mut r = pair(ref_proto::now_ms()).0;
+                    r.sessions = fixtures.iter().map(|(e, _)| e.clone()).collect();
+                    assert!(write_resume(&lab.dir, &r).is_ok());
+                    close_generation(old, watch).await;
+                    let (hub, watch) = lab.open("shared");
+                    let c = observer(&hub);
+                    let partial = step == Step::Installed(0);
+                    let target = usize::from(partial || step == Step::MembersReady);
+                    let (e, rows) = fixtures.remove(target);
+                    during(&hub, step, move |h| {
+                        let s = resident(h, &e.id, &rows, 1);
+                        if change == "unload" {
+                            assert!(h.remove_session(&e.id).is_some_and(|v| Arc::ptr_eq(&v, &s)));
+                            let other = test_session(&e.id, "/", SessionStatus::Idle, rows[1..].to_vec());
+                            h.insert_session(other.clone());
+                            assert!(h.session(&e.id).is_some_and(|v| Arc::ptr_eq(&v, &other)));
+                            return;
+                        }
+                        let mut st = s.lock();
+                        match change {
+                            "control" => {}
+                            "base" => st.text_base = crate::store::TextBase::fresh(),
+                            "window" => st.window_start_seq = 0,
+                            "last" => st.last_run_id = Some(99),
+                            "remove" => { assert!(st.messages.pop().is_some()); }
+                            "append" => st.messages.extend(e.queue),
+                            "replace" => st.messages[1].id = "other".into(),
+                            "text" => st.messages[1].parts = vec![Part::Text { text: "changed".into(), time: 1 }],
+                            "image" => st.messages[1].parts.push(Part::Image {
+                                image: attachments::tests::picture(), name: None,
+                            }),
+                            "queued" => st.queue.push_back(text("arrival")),
+                            "shadow" => st.handoff_queue = Some(vec![text("arrival")].into()),
+                            "conflict" => st.text_base.mark_conflict(),
+                            "shutdown" => h.shutdown.cancel(),
+                            _ => unreachable!(),
+                        }
+                    }).await;
+                    let ok = change == "control";
+                    if ok { delivered(&hub, &r).await; }
+                    else { refused(&hub, &c, &r, None, usize::from(partial)).await; }
+                    close_generation(hub, watch).await;
+                    lab.finish(if ok { 2 } else { 0 }).await;
+                }
+            }
+        }
+    }
+
+    fn installed(hub: &Hub, c: &crate::hub::Conn, e: &SuspendedSession, window: u64) {
+        let s = hub.session(&e.id).expect("installed");
+        let st = s.lock();
+        assert!(st.window_start_seq == window && st.run.is_none() && st.last_run_id.is_none());
+        assert!(json!(st.queue) == json!(e.queue));
+        assert!(st.messages.iter().all(|m| e.queue.iter().all(|q| m.id != q.id)));
+        drop(st);
+        let queues: Vec<_> = c.out.drain().into_iter().filter_map(|frame| match frame {
+            ServerFrame::Event { session_id, event: SessionEvent::Queue { messages } } => {
+                assert!(session_id == e.id);
+                Some(messages)
+            }
+            ServerFrame::Event { event: SessionEvent::Part { .. }, .. } => panic!("early part"),
+            _ => None,
+        }).collect();
+        let mut expected = e.queue.clone();
+        for m in &mut expected { m.strip_image_data(); }
+        assert!(queues.len() == 1 && json!(queues[0]) == json!(expected));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn queue_prefix_accepts_only_the_complete_suffix() {
+        for mode in ["shared", "degraded", "text"] {
+            for w in [0, 1] {
+                for shape in ["absent", "exact", "before", "same", "partial", "reverse", "middle",
+                    "after", "part", "role", "source", "duplicate"]
+                {
+                    let lab = Lab::new().await;
+                    let (old, watch) = lab.open("shared");
+                    let (a, b) = (text("a"), text("b"));
+                    let mut q = vec![a.clone(), b.clone()];
+                    let mut tail = q.clone();
+                    let ok = matches!(shape, "absent" | "exact" | "before" | "same");
+                    match shape {
+                        "absent" => tail = vec![text("untouched")],
+                        "exact" => {}
+                        "before" => tail.insert(0, text("before")),
+                        "same" => tail[0].id = "different".into(),
+                        "partial" => tail.truncate(1),
+                        "reverse" => tail.reverse(),
+                        "middle" => tail.insert(1, text("middle")),
+                        "after" => tail.push(text("after")),
+                        "part" => tail[1].parts.push(Part::Text { text: "more".into(), time: 0 }),
+                        "role" => tail[1].role = Role::Assistant,
+                        "source" => tail[0].source = MessageSource::Reminder,
+                        "duplicate" => q[1] = a.clone(),
+                        _ => unreachable!(),
+                    }
+                    if shape == "same" { tail.truncate(1); }
+                    let rows = if w == 0 { tail } else { history_tail(&tail) };
+                    let s = seed(&old, &rows).await;
+                    let _peer = seed(&old, std::slice::from_ref(&a)).await;
+                    let e = entry(&s, q);
+                    let mut r = pair(ref_proto::now_ms()).0;
+                    r.sessions.push(e.clone());
+                    if ok { assert!(write_resume(&lab.dir, &r).is_ok()); }
+                    close_generation(old, watch).await;
+                    let (hub, watch) = lab.open(mode);
+                    let c = observer(&hub);
+                    if ok {
+                        let seen = c.clone();
+                        during(&hub, Step::Installed(0), move |h| installed(h, &seen, &e, w)).await;
+                        batches(&hub, &[(&s.id, w, &["a", "b"], true)]);
+                        delivered(&hub, &r).await;
+                    } else {
+                        assert!(matches!(load_suspended(&hub, e).await, Err(err) if err == SLOT_ERROR));
+                        resident(&hub, &s.id, &rows, w as usize);
+                        assert!(hits(&hub, Step::PrefixReturned) == 0);
+                    }
+                    close_generation(hub, watch).await;
+                    if ok {
+                        let (hub, watch) = lab.open(mode);
+                        restore_after_update(&hub).await;
+                        assert!(hub.sessions().is_empty() && hits(&hub, Step::WindowTaken) == 0);
+                        let live = crate::ops::get_or_load(&hub, &s.id).await.ok().expect("reload");
+                        assert!(live.lock().queue.is_empty());
+                        let saved = hub.store.load(&s.id).ok().expect("history");
+                        for id in ["a", "b"] { assert!(saved.messages.iter().filter(|m| m.id == id).count() == 1); }
+                        close_generation(hub, watch).await;
+                    }
+                    lab.finish(usize::from(ok)).await;
+                }
+            }
+        }
+        // Boundary at W itself after a real unreadable row (no fake summary).
+        // Also exercise stopped-session text delivery without a claim.
+        for hit in [false, true] {
+            let lab = Lab::new().await;
+            let (old, watch) = lab.open("shared");
+            let rows = vec![text("old"), text("q")];
+            let s = seed(&old, &rows).await;
+            rewrite(&old, &s.id, &rows, false, true);
+            close_generation(old, watch).await;
+            let (hub, watch) = lab.open("shared");
+            let c = observer(&hub);
+            let q = if hit { text("old") } else { rows[1].clone() };
+            let e = entry(&s, vec![q]);
+            let result = load_suspended(&hub, e.clone()).await;
+            assert!(result.is_ok() != hit);
+            batches(&hub, &[(&s.id, 1, &[&e.queue[0].id], !hit)]);
+            if !hit { installed(&hub, &c, &e, 1); }
+            close_generation(hub, watch).await;
+            lab.finish(0).await;
+        }
+        // F-1 is a projected reference. The public stopped path refuses it
+        // before lookup, so isolate the existing resident predicate as well.
+        let lab = Lab::new().await;
+        let (old, watch) = lab.open("shared");
+        let img = old.store.attachments().ok().expect("depot").publish(attachments::tests::picture()).ok().expect("image");
+        let frozen = user_message(MessageSource::Human, "image".into(), vec![img]);
+        let q = text("q");
+        let rows = history_tail(&[frozen.clone(), q.clone()]);
+        let s = seed(&old, &rows).await;
+        close_generation(old, watch).await;
+        let (hub, watch) = lab.open("text");
+        let live = crate::ops::get_or_load(&hub, &s.id).await.ok().expect("projection");
+        {
+            let st = live.lock();
+            assert!(st.window_start_seq == 1 && st.text_base.floor() == 3 && st.writable_from() == Some(2));
+            assert!(queue_start(&hub, &live, &st, &entry(&s, st.messages[1..].to_vec())).is_err());
+        }
+        assert!(load_suspended(&hub, entry(&s, vec![frozen])).await.is_err());
+        assert!(hits(&hub, Step::WindowTaken) == 0);
+        assert!(load_suspended(&hub, entry(&s, vec![q])).await.is_ok());
+        assert!(hub.store.flush().is_ok() && !live.lock().text_base.conflicted());
+        snapshot(&hub, &s.id, &rows, false);
+        close_generation(hub, watch).await;
+        lab.finish(0).await;
+    }
+
+    fn pin(hub: &Hub, r: &UpdateResume) -> Object {
+        let scope = Scope::open(hub.opts.state_dir.as_deref().unwrap(), None).ok().expect("scope");
+        assert!(attachments::verify_handoff(&hub.store, r, &scope).is_ok());
+        let path = hub.opts.data_dir.join("attachments/.handoff");
+        let mut names = path.read_dir().ok().expect("pin directory");
+        let name = names.next().and_then(Result::ok).expect("pin").file_name();
+        assert!(names.next().is_none());
+        let root = attachments::state_dir(&path).ok().expect("pin root");
+        object(&root, name.to_str().expect("name")).ok().flatten().expect("pin object")
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn prefix_failure_precedes_any_member_delivery() {
+        for image_first in [true, false] {
+            for fault in ["control", "text", "image", "stub"] {
+                let lab = Lab::new().await;
+                let (old, watch) = lab.open("shared");
+                let rows = history_tail(&[]);
+                seed(&old, &rows).await;
+                seed(&old, &rows).await;
+                let ordered = old.sessions();
+                let i = usize::from(!image_first);
+                let (image, plain) = (&ordered[i], &ordered[1 - i]);
+                let [stub, other] = attachments::tests::same_size_pair(&old.store.attachments().ok().expect("depot"));
+                let key = attachments::Key::parse(&stub).ok().flatten().expect("key");
+                let mut q = user_message(MessageSource::Human, "image".into(), vec![stub]);
+                q.id = "picture".into();
+                image.lock().queue.push_back(q.clone());
+                plain.lock().queue.push_back(text("plain"));
+                let r = suspend_for_apply(&old, &lab.dir, "1", ref_proto::APP_VERSION, None)
+                    .ok().expect("publish").commit();
+                assert!(r.sessions.len() == 2 && r.sessions[i].id == image.id && r.sessions[1 - i].id == plain.id);
+                assert!(json!(r.sessions[i].queue) == json!([q]) && r.sessions[1 - i].queue[0].id == "plain");
+                let mut result = pair(r.created_at_ms).1;
+                result.created_at_ms = ref_proto::now_ms();
+                let feedback = (fault != "control").then_some(result);
+                if let Some(f) = &feedback { assert!(write_result(&lab.dir, f).is_ok()); }
+                let before = pin(&old, &r);
+                close_generation(old, watch).await;
+                let (hub, watch) = lab.open("shared");
+                let c = observer(&hub);
+                assert!(pin(&hub, &r) == before);
+                assert!(hub.store.attachments().ok().expect("reader").read(&key).is_ok());
+                assert!(load_suspended(&hub, r.sessions[i].clone()).await.is_err());
+                assert!(hits(&hub, Step::WindowTaken) == 0);
+                for s in &ordered { snapshot(&hub, &s.id, &rows, false); }
+                if fault == "stub" {
+                    let Part::Image { image, .. } = &mut q.parts[1] else { panic!("image") };
+                    *image = other;
+                    rewrite(&hub, &r.sessions[i].id, &history_tail(&[q]), false, false);
+                    restore_after_update(&hub).await;
+                    assert!(hub.session(&r.sessions[i].id).is_some());
+                } else {
+                    for s in &ordered {
+                        let live = crate::ops::get_or_load(&hub, &s.id).await.ok().expect("reopen");
+                        assert!(Arc::ptr_eq(&resident(&hub, &s.id, &rows, 1), &live));
+                    }
+                    let expect = r.clone();
+                    let f = feedback.clone();
+                    let victim = if fault == "image" { i } else { 1 - i };
+                    during(&hub, Step::WindowTaken, move |h| {
+                        material(h, &expect, f.as_ref());
+                        let e = &expect.sessions[victim];
+                        resident(h, &e.id, &rows, 1);
+                        if fault != "control" {
+                            let mut changed = rows;
+                            changed[0].id = e.queue[0].id.clone();
+                            rewrite(h, &e.id, &changed, false, false);
+                        }
+                    }).await;
+                    let mut expected = Vec::new();
+                    for (n, e) in r.sessions.iter().enumerate() {
+                        let ok = fault == "control" || n != victim;
+                        let ids: &[&str] = if n == i { &["picture"] } else { &["plain"] };
+                        expected.push((e.id.as_str(), 1, ids, ok));
+                        if !ok { break; }
+                    }
+                    batches(&hub, &expected);
+                }
+                if fault == "control" {
+                    delivered(&hub, &r).await;
+                    assert!(hits(&hub, Step::Retiring) == 1 && hits(&hub, Step::Immediate) == 1);
+                    assert!(lab.dir.join("data/attachments/.handoff").read_dir().is_ok_and(|mut it| it.next().is_none()));
+                } else {
+                    assert!(hits(&hub, Step::BeforeInstall(0)) == 0);
+                    refused(&hub, &c, &r, feedback.as_ref(), 0).await;
+                    assert!(pin(&hub, &r) == before);
+                    assert!(hub.store.attachments().ok().expect("reader").read(&key).is_ok());
+                }
+                close_generation(hub, watch).await;
+                lab.finish(if fault == "control" { 2 } else { 0 }).await;
+            }
+        }
+        let lab = Lab::new().await;
+        let (old, watch) = lab.open("shared");
+        let rows = history_tail(&[]);
+        let s = seed(&old, &rows).await;
+        let mut r = pair(ref_proto::now_ms()).0;
+        r.sessions.push(entry(&s, vec![text("q")]));
+        assert!(write_resume(&lab.dir, &r).is_ok());
+        close_generation(old, watch).await;
+        let (hub, watch) = lab.open("shared");
+        let c = observer(&hub);
+        let sid = s.id.clone();
+        during(&hub, Step::WindowTaken, move |h| {
+            resident(h, &sid, &rows, 1);
+            assert!(h.store.close().is_ok());
+        }).await;
+        // Close leaves a worker answering Err, not a lost reply.
+        batches(&hub, &[(&s.id, 1, &["q"], false)]);
+        refused(&hub, &c, &r, None, 0).await;
+        close_generation(hub, watch).await;
+        lab.finish(0).await;
     }
 
     fn calls(hub: &Hub, point: IoPoint) -> Vec<SlotOp> {
