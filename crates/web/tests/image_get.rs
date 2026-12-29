@@ -2055,6 +2055,47 @@ fn valid_notice(frame: &Value, sid: &str, ids: &[u64]) -> bool {
     }
 }
 
+fn history_broadcast(
+    frame: &Value,
+    sid: Option<&str>,
+    ids: &[u64],
+    empty_open: &mut bool,
+    saw_closed: &mut bool,
+) -> bool {
+    if frame["kind"] == "sessions" {
+        if !batch_sessions(frame, sid, ids, *empty_open) {
+            return false;
+        }
+        *empty_open = false;
+        return true;
+    }
+    if !sid.is_some_and(|id| valid_notice(frame, id, ids)) {
+        return false;
+    }
+    if frame["event"]["type"] == "closed" {
+        if *saw_closed {
+            return false;
+        }
+        // Closed precedes removal. A debounced empty list may arrive even
+        // between the history upsert and reply 6: they enqueue separately.
+        *saw_closed = true;
+        *empty_open = true;
+    } else if ids == [15] && frame["event"]["type"] == "info" {
+        *empty_open = false;
+    }
+    true
+}
+
+fn history_replied(empty_open: &mut bool, id: u64) {
+    // Hello queues its list after its reply. Neither 6 nor 7 fences
+    // an unused removal window; the reload does.
+    match id {
+        1 => *empty_open = true,
+        2 | 15 => *empty_open = false,
+        _ => {}
+    }
+}
+
 fn valid_snapshot(s: &Value, sid: &str, past: &Value, queued: &Value) -> bool {
     s.as_object().map(|o| o.len()) == Some(8)
         && valid_info(&s["info"], sid)
@@ -2236,27 +2277,24 @@ impl V8<'_> {
             drop(text);
             let fields = frame.as_object().unwrap().len();
             if frame["kind"] != "response" {
+                assert!(
+                    history_broadcast(
+                        &frame,
+                        self.sid.as_deref(),
+                        &ids,
+                        &mut self.empty_open,
+                        &mut saw_closed,
+                    ),
+                    "unexpected history broadcast"
+                );
                 if frame["kind"] == "sessions" {
-                    assert!(batch_sessions(&frame, self.sid.as_deref(), &ids, self.empty_open));
-                    self.empty_open = false;
                     if let Some(id) = frame["sessions"][0]["id"].as_str() {
                         self.sid.get_or_insert_with(|| id.to_owned());
                     }
-                } else {
-                    assert!(valid_notice(&frame, self.sid.as_deref().unwrap(), &ids));
-                    if frame["event"]["type"] == "closed" {
-                        // Closed precedes removal. One debounced empty list may
-                        // follow during close, list_history or the reload itself.
-                        assert!(!saw_closed, "duplicate history close");
-                        saw_closed = true;
-                        self.empty_open = true;
-                    } else if ids.as_slice() == [15] && frame["event"]["type"] == "info" {
-                        self.empty_open = false;
-                    } else if frame["event"]["type"] == "queue" {
-                        assert!(events.is_empty());
-                        eprintln!("v8 {path:?} queue bytes={bytes}");
-                        events.push(frame);
-                    }
+                } else if frame["event"]["type"] == "queue" {
+                    assert!(events.is_empty());
+                    eprintln!("v8 {path:?} queue bytes={bytes}");
+                    events.push(frame);
                 }
                 assert!(Instant::now() < deadline);
                 continue;
@@ -2322,13 +2360,7 @@ impl V8<'_> {
             }
             eprintln!("v8 {path:?} response id={id} bytes={bytes}");
             assert!(replies[index].replace(result).is_none());
-            // Hello queues its list after its reply. Don't close an unused
-            // removal window on replies 6 or 7: only a reload fences it.
-            match id {
-                1 => self.empty_open = true,
-                2 | 15 => self.empty_open = false,
-                _ => {}
-            }
+            history_replied(&mut self.empty_open, id);
             if let [None, Some(queued), Some(page)] = replies.as_slice()
                 && let Some(resume) = release.take()
             {
@@ -2727,8 +2759,82 @@ async fn v8_history_queue_and_restored_input() {
     let change = json!({"kind":"upserted","session":disk});
     let mut changed = json!({"kind":"history_changed","change":change,"total":1});
     assert!(valid_notice(&changed, "s", &[6]));
+
+    // Each step is (batch id, broadcast or None for success, expected window).
+    // A rejection ends the sequence at the first bad frame, in the current batch.
+    let check = |known: Option<&str>,
+                 steps: &[(u64, Option<&Value>, bool)],
+                 reject: Option<(&[u64], &Value)>| {
+        let mut open = false;
+        let mut saw_closed = false;
+        for &(id, notice, expected) in steps {
+            if let Some(frame) = notice {
+                assert!(history_broadcast(frame, known, &[id], &mut open, &mut saw_closed));
+            } else {
+                history_replied(&mut open, id);
+                saw_closed = false;
+            }
+            assert_eq!(open, expected, "history window in batch {id}");
+        }
+        if let Some((ids, bad)) = reject {
+            let before = (open, saw_closed);
+            assert!(!history_broadcast(bad, known, ids, &mut open, &mut saw_closed));
+            assert_eq!((open, saw_closed), before);
+        }
+    };
+    let r1 = (1, None, true);
+    let e2 = (2, Some(&empty), false);
+    let r2 = (2, None, false);
+    check(None, &[r1, e2, r2], None);
+    check(None, &[r1, e2], Some((&[2], &empty)));
+    check(None, &[r1, r2], None);
+
+    let closed = json!({"kind":"event","session_id":"s","event":{"type":"closed"}});
+    let live = json!({"kind":"event","session_id":"s","event":{"type":"info","info":info}});
+    let c = (6, Some(&closed), true);
+    let u = (6, Some(&changed), true);
+    let spent_u = (6, Some(&changed), false);
+    let e6 = (6, Some(&empty), false);
+    let e7 = (7, Some(&empty), false);
+    let e15 = (15, Some(&empty), false);
+    let i = (15, Some(&live), false);
+    let r6 = (6, None, true);
+    let r7 = (7, None, true);
+    let spent6 = (6, None, false);
+    let spent7 = (7, None, false);
+    let r15 = (15, None, false);
+    check(sid, &[c, e6, spent_u, spent6, spent7, i, r15], None);
+    check(sid, &[c, u, e6, spent6, spent7, i, r15], None);
+    check(sid, &[c, u, r6, e7, spent7, i, r15], None);
+    check(sid, &[c, u, r6, r7, e15, i, r15], None);
+    check(sid, &[c, u, r6, r7, i, r15], None);
+    check(sid, &[c, r6, e7, spent7, i, r15], None);
+
+    let single = (15, Some(&sessions), false);
+    check(sid, &[c, u, r6, r7, single], Some((&[15], &empty)));
+    check(sid, &[], Some((&[6], &empty)));
+    check(sid, &[c, e6], Some((&[6], &closed)));
+    check(sid, &[c, e6, spent_u], Some((&[6], &empty)));
+    check(sid, &[c, u, e6, spent6], Some((&[7], &empty)));
+    check(sid, &[c, u, r6, e7, spent7], Some((&[15], &empty)));
+    check(sid, &[c, u, r6, r7, i], Some((&[15], &empty)));
+    // Isolate the reply transition without relying on the preceding live Info.
+    for ids in [&[17][..], &[8, 9, 5], &[14]] {
+        check(sid, &[c, u, r6, r7, r15], Some((ids, &empty)));
+    }
+    check(sid, &[c, r6], Some((&[7], &changed)));
+    let mut wrong = closed.clone();
+    wrong["session_id"] = "other".into();
+    check(sid, &[], Some((&[6], &wrong)));
+    let mut wrong = changed.clone();
+    wrong["change"]["session"]["id"] = "other".into();
+    check(sid, &[c], Some((&[6], &wrong)));
+    let mut wrong = live.clone();
+    wrong["session_id"] = "other".into();
+    check(sid, &[c, u, r6, r7], Some((&[15], &wrong)));
     changed["change"]["session"]["model"]["extra"] = json!(a);
     assert!(!valid_notice(&changed, "s", &[6]));
+    check(sid, &[c], Some((&[6], &changed)));
     for (id, event) in [
         (6, json!({"type":"closed"})),
         (15, json!({"type":"info","info":info})),
