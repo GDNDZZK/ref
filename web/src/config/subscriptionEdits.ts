@@ -636,11 +636,27 @@ function aliasSlots(saved: ConfigDocument, path: string[], index: ScopeIndex): S
   return slots
 }
 
-function releasedGroups(index: ScopeIndex, released: Set<string>): Set<string> | undefined {
-  const groups = new Set<string>()
-  for (const [id, path] of index.paths) if (released.has(id)) groups.add(groupKey(path))
-  for (const [id, path] of index.paths) if (!released.has(id) && hits(groups, path)) return
-  return groups
+type PathSide = { exact: Set<string>; prefixes: Set<string> }
+type ReleaseCut = { released: PathSide; kept: PathSide }
+
+function touches(side: PathSide, path: string[]): boolean {
+  return hits(side.exact, path) || side.prefixes.has(groupKey(path))
+}
+
+// Preview selects descendants together and cannot leave an unselected
+// ancestor. Thus comparable saved paths must stay on the same side, even
+// when the evidence that proves this only arrives in a later response.
+function releaseCut(index: ScopeIndex, ids: Set<string>): ReleaseCut | undefined {
+  const released: PathSide = { exact: new Set(), prefixes: new Set() }
+  const kept: PathSide = { exact: new Set(), prefixes: new Set() }
+  for (const [id, path] of index.paths) {
+    const isReleased = ids.has(id)
+    if (touches(isReleased ? kept : released, path)) return
+    const side = isReleased ? released : kept
+    side.exact.add(groupKey(path))
+    for (let i = 1; i <= path.length; i++) side.prefixes.add(groupKey(path.slice(0, i)))
+  }
+  return { released, kept }
 }
 
 export function matchesSavedScope(
@@ -655,7 +671,8 @@ export function matchesSavedScope(
   const result = readConfig(raw)
   if (!saved || !result) return false
   const index = checkedScope(prior, known, changes, saved, result, true)
-  return !!index && !!releasedGroups(index, new Set(released))
+  // Only our accumulated Preview releases, not a selection rule for legacy writes.
+  return !!index && !!releaseCut(index, new Set(released))
 }
 
 function reviewItems(
@@ -666,7 +683,8 @@ function reviewItems(
   target: Extract<ResetTarget, { kind: 'items' }>,
   evidence: ReviewEvidence,
   index: ScopeIndex,
-  priorGroups: Set<string>,
+  priorCut: ReleaseCut,
+  nextCut: ReleaseCut,
 ): PreviewDecision {
   const picked = new Set(target.ids)
   if (!picked.size && !target.draft_paths.length) return reject
@@ -697,13 +715,11 @@ function reviewItems(
     if (item.path.length) direct.add(groupKey(path))
   }
 
-  const kept = new Set<string>()
   for (const [id, path] of index.paths) {
     if (!previous.has(id) && draft.has(JSON.stringify(path))) return reject
-    if (next.has(id)) continue
-    if (hits(groups, path)) return reject
-    for (let i = 1; i <= path.length; i++) kept.add(groupKey(path.slice(0, i)))
   }
+  // Draft paths are not themselves in the saved ledger.
+  if (sources.some((path) => touches(nextCut.kept, path))) return reject
   const marks = new Map(evidence.marks.map((item) => [item.id, item.path]))
   const reverse: string[][] = []
   let hidden = 0
@@ -728,7 +744,7 @@ function reviewItems(
   const reserved = new Set<string>()
   let subtree = false
   function available(path: string[]): Set<string> {
-    if (kept.has(groupKey(path))) return new Set()
+    if (touches(priorCut.released, path) || touches(nextCut.kept, path)) return new Set()
     const free = aliasSlots(saved, path, index)
     for (const key of free) if (draft.has(key)) free.delete(key)
     return free
@@ -764,7 +780,8 @@ function reviewItems(
   }
   for (const path of sources) {
     if (!unknownExtras || subtree) break
-    if (hits(priorGroups, path)) continue
+    // A released descendant rules out an exact slot, not sibling branches.
+    if (hits(priorCut.released.exact, path)) continue
     const alias = aliasAt(path)
     if (alias) {
       for (const key of available(path)) slots.add(key)
@@ -816,8 +833,9 @@ export function reviewPreview(
   if (!saved || saved.duplicate || preview.changes.some((item) => item.id && next.has(item.id))) return reject
   const index = checkedScope(edits, evidence.known, preview.changes, saved, parsed, false)
   if (!index) return reject
-  const priorGroups = releasedGroups(index, previous)
-  if (!priorGroups || !releasedGroups(index, next)) return reject
+  const priorCut = releaseCut(index, previous)
+  const nextCut = releaseCut(index, next)
+  if (!priorCut || !nextCut) return reject
   if (target.kind === 'all') return next.size === ledger.size && !preview.changes.length ? apply : reject
   // Only the first conflict preview can introduce unrelated upstream edits.
   // Neither extra releases nor returned markers can widen the selected roots.
@@ -827,5 +845,5 @@ export function reviewPreview(
     for (const id of target.ids) roots.add(index.paths.get(id)![0]!)
     if (!evidence.draft || !sameOutside(evidence.draft, parsed, roots)) return reject
   }
-  return reviewItems(saved, ledger, previous, next, target, evidence, index, priorGroups)
+  return reviewItems(saved, ledger, previous, next, target, evidence, index, priorCut, nextCut)
 }
