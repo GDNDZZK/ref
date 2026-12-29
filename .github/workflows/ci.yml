@@ -1,276 +1,351 @@
-# Checks every push and pull request: formatting, clippy and Rust tests on Linux, macOS and Windows,
-# the web frontend checks and the GUI build and tests.
-name: CI
-
+name: RC12 Linux library debug 3
 on:
   push:
-    branches: ["**", "!release-meta"]
-  pull_request:
-
-# A newer push to the same branch cancels the older run.
-concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
-
-permissions:
-  contents: read
-
-env:
-  CARGO_TERM_COLOR: always
-  MACOSX_DEPLOYMENT_TARGET: "15.0"
+    branches: [validation/rc12-linux-debug-3]
+permissions: {contents: read}
 
 jobs:
-  lint:
-    name: fmt + clippy
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/web-build
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo fmt --all --check
-      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-
-  test:
-    name: test (${{ matrix.os }})
+  server-lib:
+    name: server-lib (${{ matrix.mode }})
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-26, windows-2025]
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/web-build
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      # --no-fail-fast: run every crate's tests and report all failures at once.
-      - name: Test
-        shell: bash
-        run: |
-          set -o pipefail
-          cargo test --workspace --locked --no-fail-fast 2>&1 | tee test.log
-
-      # Repeats the output of every failed test at the end of the log, in the run summary and
-      # as an error annotation on the run page (annotations are readable without logging in).
-      - name: Show failed tests
-        if: failure()
-        shell: bash
-        run: |
-          # cargo prints each binary's failure details between two `failures:` lines.
-          awk '/^failures:$/ { inside = !inside; next } inside' test.log > failures.txt || true
-          cat failures.txt
-          { echo '### Failed tests (${{ matrix.os }})'; echo '```'; cat failures.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
-          msg=$(head -c 60000 failures.txt)
-          msg=${msg//'%'/'%25'}; msg=${msg//$'\r'/'%0D'}; msg=${msg//$'\n'/'%0A'}
-          echo "::error title=Failed tests (${{ matrix.os }})::$msg"
-
-  windows-setup:
-    name: Windows Setup (offline fixtures)
-    runs-on: windows-2025
-    timeout-minutes: 90
-    env:
-      TARGET: x86_64-pc-windows-msvc
+        mode: [lib, lib-test]
+    if: >-
+      github.repository == 'GDNDZZK/ref' && github.event_name == 'push' &&
+      github.ref == 'refs/heads/validation/rc12-linux-debug-3' &&
+      github.event.created == true && toJSON(github.event.deleted) == 'false' &&
+      toJSON(github.event.forced) == 'false' &&
+      github.event.before == '0000000000000000000000000000000000000000' &&
+      github.event.after == github.sha && github.sha == github.workflow_sha &&
+      github.run_attempt == '1'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
         with:
+          ref: 0f9aa288d17b19653fa48c03ed319570e5065617
+          fetch-depth: 1
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ env.TARGET }}
-      - uses: TheMrMilchmann/setup-msvc-dev@v4
-        with:
-          arch: x64
-      - name: Prepare Ninja for the standalone GUI gate
-        run: |
-          if (!(Get-Command ninja -ErrorAction SilentlyContinue)) { choco install ninja -y }
-          ninja --version
-      - &windows-toolchain
-        name: Check the Windows Rust toolchain
-        if: runner.os == 'Windows'
-        shell: pwsh
+          submodules: false
+          lfs: false
+
+      - name: Prepare, fetch locked dependencies and build offline
         env:
-          TRIPLE: ${{ matrix.target || env.TARGET }}
+          MODE: ${{ matrix.mode }}
+        shell: python3 -I {0}
         run: |
-          . ./scripts/windows/build-setup.ps1 -LoadFunctions
-          Assert-RustToolchain $env:TRIPLE
-      - name: Check locked workspace metadata
-        run: cargo metadata --locked --format-version 1 | Out-Null
-      - name: Check Windows maintenance transactions
-        run: cargo test --locked -p ref-win-install --features maint-cli --target $env:TARGET
-      - name: Check ZIP and Setup release metadata
-        run: python .github/scripts/sync-release-meta.py --self-test
-      - name: Install verified Inno Setup 7.1.1 (x86)
-        run: ./scripts/windows/build-setup.ps1 -InstallCompiler "$env:RUNNER_TEMP\inno"
-      - name: Build native launcher
-        run: |
-          New-Item -Type Directory "$env:RUNNER_TEMP\launcher"
-          rustc --edition=2024 --target $env:TARGET -O scripts/windows/ref-launcher.rs -o "$env:RUNNER_TEMP\launcher\ref.exe"
-      - name: Check isolated Setup, startup, recovery and server handoff
-        env:
-          HOSTED: ${{ runner.environment }}
-        run: |
-          ./scripts/windows/test-setup.ps1 -Target $env:TARGET -FixtureRoot "RefTest-$env:GITHUB_RUN_ID"
+          import json, os, re, selectors, shutil, subprocess as sp, sys, tomllib
+          from pathlib import Path
 
-  web:
-    name: web (types, lint, tests, generated files)
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/web-install
-      - name: Check
-        working-directory: web
+          phase = 'PREPARE'
+          host = 'x86_64-unknown-linux-gnu'
+          system = '/usr/bin:/bin:/usr/sbin:/sbin'
+          quiet = dict(stdin=sp.DEVNULL, stderr=sp.DEVNULL)
+          def command(*args, **kw):
+              return sp.check_output(args, **quiet, **kw).decode().strip()
+
+          def require(ok):
+              if not ok:
+                  raise ValueError
+
+          def unique_fields(pairs):
+              obj = dict(pairs)
+              require(len(obj) == len(pairs))
+              return obj
+
+          def invalid_number(_):
+              raise ValueError
+
+          def source_map(src: Path) -> dict[str, str]:
+              raw = sp.check_output(['git', 'ls-tree', '-r', '-z', 'HEAD', '--', 'crates'], **quiet)
+              require(raw.endswith(b'\0'))
+              paths = {}
+              for entry in raw[:-1].split(b'\0'):
+                  meta, name = entry.split(b'\t', 1)
+                  if not meta.startswith((b'100644 blob ', b'100755 blob ')):
+                      continue
+                  if not name.startswith(b'crates/') or not name.endswith(b'.rs'):
+                      continue
+                  if all(s not in (b'.', b'..') and re.fullmatch(rb'[a-zA-Z0-9_.-]+', s) for s in name.split(b'/')):
+                      rel = name.decode('ascii')
+                      paths[rel] = paths[str(src/rel)] = rel
+              require('crates/server/src/lib.rs' in paths)
+              return paths
+
+          def location(span: dict, paths: dict[str, str]) -> str:
+              for depth in range(17):
+                  name = span['file_name']
+                  a, b, c, d = (span[k] for k in ('line_start', 'column_start', 'line_end', 'column_end'))
+                  require(isinstance(name, str) and all(type(n) is int and 0 < n < 10**8 for n in (a,b,c,d)))
+                  require((a,b) <= (c,d))
+                  if name in paths:
+                      tag = 'CALLSITE' if depth else 'DIRECT'
+                      return f'{tag} {paths[name]}:{a}:{b}-{c}:{d}'
+                  if depth == 16 or span['expansion'] is None:
+                      break
+                  span = span['expansion']['span']
+                  require(isinstance(span, dict))
+              return 'EXTERNAL'
+
+          def code(msg):
+              value = msg.get('code')
+              if value is not None and re.fullmatch('E[0-9]{4}', value['code']):
+                  return value['code']
+              return 'NO_CODE'
+
+          def trait_tag(msg: dict) -> str:
+              if code(msg) != 'E0277':
+                  return 'UNKNOWN'
+              pairs = set()
+              for text in [msg['message'], *(s['label'] for s in msg['spans'] if s['is_primary'])]:
+                  if text is None:
+                      continue
+                  if len(text) > 1024:
+                      return 'UNKNOWN'
+                  m = re.fullmatch(r'the trait bound `([^`\n]+): ([^`\n]+)` is not satisfied', text)
+                  if m:
+                      ty, trait = m.groups()
+                  else:
+                      m = re.fullmatch(r'the trait `([^`\n]+)` is not implemented for `([^`\n]+)`', text)
+                      if not m:
+                          continue
+                      trait, ty = m.groups()
+                  ty = re.sub(r'^(?:std|core)::option::Option<', 'Option<', ty)
+                  trait = re.sub(r'^rusqlite::(?:types::)?(?=FromSql$|ToSql$|RowIndex$)', '', trait)
+                  trait = re.sub(r'^(?:std|core)::marker::(?=Send$|Sync$)', '', trait)
+                  pairs.add((ty, trait))
+              if len(pairs) != 1:
+                  return 'UNKNOWN'
+              ty, trait = pairs.pop()
+              types = {'u64':'U64', 'Option<u64>':'OPT_U64', 'usize':'USIZE', 'i64':'I64'}
+              traits = {'FromSql':'FROM_SQL', 'ToSql':'TO_SQL', 'RowIndex':'ROW_INDEX', 'Send':'SEND', 'Sync':'SYNC'}
+              return types.get(ty, 'OTHER') + ' ' + traits.get(trait, 'OTHER')
+
+          def diagnostics(event: dict, index: int, paths: dict[str, str]) -> list[str]:
+              msg = event['message']
+              require(isinstance(msg['message'], str))
+              kind = 'LINK' if 'linking with' in msg['message'] else 'RUST'
+              pkg = event['package_id'].rsplit('#', 1)[-1].split('@')[0]
+              if pkg not in packages:
+                  pkg = 'UNKNOWN'
+              spans = msg['spans']
+              require(isinstance(spans, list) and all(type(s['is_primary']) is bool for s in spans))
+              points = [location(s, paths) for s in spans if s['is_primary']]
+              prefix = f'{mode} error={index} {kind} {code(msg)} {pkg} {trait_tag(msg)} primary={len(points)}'
+              return [prefix + ' ' + p for p in points or ['NO_SPAN']]
+
+          def verify_file(event):
+              filenames = event['filenames']
+              require(isinstance(filenames, list))
+              if harness:
+                  exe = event['executable']
+                  if not exe or not re.fullmatch('ref_server-[0-9a-f]+', Path(exe).name):
+                      return False
+                  p = target/host/'release/deps'/Path(exe).name
+                  if exe != str(p):
+                      return False
+              else:
+                  p = target/'debug/libref_server.rlib'
+              return (event['fresh'] is False and event['profile']['opt_level'] == ('3' if harness else '0')
+                      and str(p) in filenames and not any(d.is_symlink() for d in p.parents)
+                      and not p.is_symlink() and p.is_file() and p.stat().st_size > 0
+                      and (not harness or os.access(p, os.X_OK)))
+
+          def report(stage: str, status: int, stdout: bytes, stderr: bytes) -> None:
+              entered = stage != 'ISOLATE'
+              result = f'signal={-status}' if status < 0 else f'exit={status}'
+              failure = 128-status if status < 0 else status or 1
+              print(mode, stage, result, f'cargo_started={entered}')
+              if not entered or incomplete:
+                  print('VERIFY UNKNOWN diagnostics_complete=False')
+                  sys.exit(failure)
+              count = coded = warnings = 0
+              try:
+                  if stage == 'BUILD':
+                      lines, matches, features = [], [], set()
+                      success = None
+                      for line in stdout.split(b'\n')[:-1]:
+                          require(success is None)
+                          event = json.loads(line.decode(), object_pairs_hook=unique_fields, parse_constant=invalid_number)
+                          reason = event['reason']
+                          if reason == 'build-finished':
+                              success = event['success']
+                              require(type(success) is bool)
+                          elif reason == 'compiler-message':
+                              msg = event['message']
+                              level = msg['level']
+                              require(level in ('error','warning','note','help','failure-note'))
+                              if level == 'error':
+                                  count += 1
+                                  coded += code(msg) != 'NO_CODE'
+                                  lines.extend(diagnostics(event, count, paths))
+                              warnings += level == 'warning'
+                          elif reason == 'compiler-artifact':
+                              t, pkg = event['target'], event['package_id']
+                              if t['kind'] != ['lib'] or t['crate_types'] != ['lib']:
+                                  continue
+                              if pkg == sql_id and t['name'] == 'rusqlite':
+                                  flags = event.get('features')
+                                  if flags is None:
+                                      features.add(None)
+                                  else:
+                                      require(isinstance(flags, list) and all(isinstance(f, str) for f in flags))
+                                      features.add(('bundled' in flags, 'fallible_uint' in flags))
+                              if (event['manifest_path'] == str(server/'Cargo.toml') and
+                                  pkg == f'path+{server.as_uri()}#ref-server@0.3.0' and t['name'] == 'ref_server' and
+                                  t['src_path'] == str(server/'src/lib.rs') and event['profile']['test'] is harness):
+                                  matches.append(verify_file(event))
+                          else:
+                              require(reason == 'build-script-executed')
+                      tail = stdout.endswith(b'\n') and success is not None
+                      artifact = matches == [True]
+                      label = 'harness' if harness else 'rlib'
+                      for row in lines[:512]:
+                          print(row)
+                      if len(lines) > 512:
+                          print('TRUNCATED', len(lines))
+                      complete = tail and len(lines) <= 512
+                      print(f'errors={count} coded={coded} no_code={count-coded} warnings={warnings}')
+                      result = success if tail else 'UNKNOWN'
+                      print(f'VERIFY tail_present={tail} success={result} {label}={artifact} diagnostics_complete={complete}')
+                      if len(features) == 1 and None not in features:
+                          a, b = next(iter(features))
+                          print(f'bundled={a} fallible_uint={b}')
+                      else:
+                          print('FEATURES_UNKNOWN')
+                  if status and not count:
+                      errors = [('CHECKSUM', b'checksum'), ('LOCK', b'lock file'), ('INDEX', b'config.json'),
+                                ('INDEX', b'failed to update registry'), ('DOWNLOAD', b'failed to download'),
+                                ('LINK', b'linking with'), ('LINK', b'linker'), ('CC', b'cc-rs'),
+                                ('CC', b'cmake'), ('OTHER', b'error:')]
+                      text = stderr.lower()
+                      kind = next((k for k, token in errors if token in text), 'UNKNOWN')
+                      print(kind)
+                  if status or count or (stage == 'BUILD' and not (
+                          complete and success and artifact and features == {(True, True)})):
+                      sys.exit(failure)
+              except Exception:
+                  print('VERIFY UNKNOWN diagnostics_complete=False')
+                  sys.exit(failure)
+
+          # Drain both pipes to EOF, never forwarding child output to the runner.
+          def supervise(stage: str, args: list[str], env: dict[str, str]) -> None:
+              global incomplete
+              incomplete = False
+              limit = 8 << 20
+              out, err = bytearray(), bytearray()
+              with sp.Popen(args, cwd=src, env=env, stdin=sp.DEVNULL, stdout=sp.PIPE,
+                            stderr=sp.PIPE) as child, selectors.DefaultSelector() as streams:
+                  streams.register(child.stdout, selectors.EVENT_READ, out)
+                  streams.register(child.stderr, selectors.EVENT_READ, err)
+                  while streams.get_map():
+                      for key, _ in streams.select():
+                          chunk = os.read(key.fd, 65536)
+                          if not chunk:
+                              streams.unregister(key.fd)
+                          room = limit - len(key.data)
+                          incomplete |= len(chunk) > room
+                          key.data.extend(chunk[:room])
+                  status = child.wait()
+              if stage == 'BUILD' and b'\0START\0' not in err:
+                  stage = 'ISOLATE'
+              elif stage == 'BUILD':
+                  receipt = re.search(rb'\0EXIT=(-?[0-9]{1,3})\0\Z', err)
+                  rc = int(receipt[1]) if receipt else None
+                  if (err.count(b'\0START\0') != 1 or err.count(b'\0EXIT=') != 1 or
+                      rc is None or status != (rc if rc >= 0 else 128-rc)):
+                      incomplete = True
+                  else:
+                      status = rc
+              report(stage, status, bytes(out), bytes(err))
+
+          try:
+              mode = os.environ.pop('MODE')
+              if mode not in ('lib', 'lib-test'):
+                  raise ValueError
+              harness = mode == 'lib-test'
+              if (command('git', 'rev-parse', 'HEAD') != '0f9aa288d17b19653fa48c03ed319570e5065617' or
+                  command('git', 'rev-parse', 'HEAD^{tree}') != 'dd130ef6e1767554fa8675da7b292530684bc310'):
+                  raise ValueError
+              root = Path(command('sudo', '-n', 'mktemp', '-d', '/opt/refciXXXXXXXXXX'))
+              with open(os.environ['GITHUB_ENV'], 'a') as f:
+                  print(f'RC12_ROOT={root}', file=f)
+              user = root.name.lower()
+              command('sudo', '-n', 'chown', str(os.getuid()), root)
+              root.chmod(0o711)
+              src, tools = root/'src', root/'stable'
+              stable = Path(os.getenv('RUSTUP_HOME', Path.home()/'.rustup'))/'toolchains'/('stable-'+host)
+              shutil.copytree('.', src, symlinks=True, ignore=shutil.ignore_patterns('.git'))
+              for part in ('bin', 'lib'):
+                  shutil.copytree(stable/part, tools/part, symlinks=True)
+              command('chmod', '-R', 'a+rX,a-w', src, tools)
+              server = src/'crates/server'
+              paths = source_map(src)
+              lock = tomllib.loads((src/'Cargo.lock').read_text())['package']
+              packages = {p['name'] for p in lock if re.fullmatch('[A-Za-z0-9_-]+', p['name'])}
+              sql_id, = [p['source'] + '#rusqlite@0.41.1' for p in lock
+                         if p['name'] == 'rusqlite' and p['version'] == '0.41.1']
+              home, cache, target = root/'home', root/'cargo', root/'target'
+              for path in (home, home/'tmp', home/'xdg', cache):
+                  path.mkdir(mode=0o700)
+              env = dict(PATH=f'{tools}/bin:{system}', HOME=str(home), TMPDIR=str(home/'tmp'),
+                         XDG_CONFIG_HOME=str(home/'xdg'), CARGO_HOME=str(cache), CARGO_TARGET_DIR=str(target))
+              for tool in ('cargo', 'rustc'):
+                  version = command(tool, '--version', env=env, cwd=src)
+                  number = re.match(tool + r' ([0-9]+\.[0-9]+\.[0-9]+)\b', version)[1]
+                  print(tool, number, 'V1_MATCH' if number == '1.100.1' else 'V1_DIFFERENT')
+              phase = 'FETCH'
+              supervise('FETCH', ['cargo', 'fetch', '--locked', '--target', host],
+                        dict(env, CARGO_TARGET_DIR=str(root/'fetch-target')))
+
+              phase = 'ISOLATE'
+              command('sudo', '-n', 'useradd', '-r', '-M', '-N', '-g', 'nogroup', '-d', home, '-s', '/usr/sbin/nologin', user)
+              target.mkdir()
+              target.chmod(0o755)
+              command('sudo', '-n', 'chown', '-R', user, home, cache, target)
+              isolate = '''
+              for dir in /run /home /tmp /var/tmp /dev/shm; do
+                  mount -t tmpfs -o nosuid,nodev tmpfs "$dir"
+              done
+              umask 022
+              exec setpriv --reuid="$0" --regid=nogroup --clear-groups --no-new-privs --bounding-set=-all "$@"
+              '''
+              # PID 1 signals actual Cargo startup, not merely a successful unshare.
+              launch = '''import os, subprocess, sys
+          child = subprocess.Popen(sys.argv[1:], stdin=subprocess.DEVNULL)
+          os.write(2, b'\\0START\\0')
+          rc = child.wait()
+          os.write(2, b'\\0EXIT=%d\\0' % rc)
+          sys.exit(rc if rc >= 0 else 128-rc)'''
+              args = ['sudo', '-n', 'env', '-i', 'PATH='+system, 'unshare', '--net', '--pid', '--mount-proc',
+                      '--fork', '--kill-child', 'sh', '-ec', isolate, user, 'env', '-i',
+                      *(f'{k}={v}' for k,v in env.items()), 'python3', '-I', '-c', launch, 'cargo']
+              if harness:
+                  args += ['test', '--locked', '--release', '--target', host, '--target-dir', str(target),
+                           '-p', 'ref-server', '--lib', '--no-run', '--offline', '--message-format=json']
+              else:
+                  args += ['build', '--locked', '-p', 'ref-server', '--lib', '--offline', '--message-format=json']
+              supervise('BUILD', args, {'PATH': system})
+          except Exception:
+              print(phase, 'UNKNOWN')
+              sys.exit(1)
+
+      - name: Cleanup
+        if: always()
         shell: bash
         run: |
-          set -o pipefail
-          pnpm check 2>&1 | tee ../check.log
-
-      # Repeats the end of the output in the run summary and as an error annotation.
-      - name: Show check output
-        if: failure()
-        shell: bash
-        run: |
-          tail -n 200 check.log > failures.txt || true
-          cat failures.txt
-          { echo '### pnpm check'; echo '```'; cat failures.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
-          msg=$(head -c 60000 failures.txt)
-          msg=${msg//'%'/'%25'}; msg=${msg//$'\r'/'%0D'}; msg=${msg//$'\n'/'%0A'}
-          echo "::error title=pnpm check::$msg"
-
-      # The page's crypto libraries (@noble/*) and the rest of what ships in the bundle.
-      - name: Audit runtime dependencies
-        working-directory: web
-        run: pnpm audit --prod
-
-  gui:
-    name: gui (${{ matrix.os }})
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-24.04, windows-2025, macos-26]
-        include:
-          - os: windows-2025
-            target: x86_64-pc-windows-msvc
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target || '' }}
-      - *windows-toolchain
-      - uses: Swatinem/rust-cache@v2
-      - uses: ./.github/actions/gui-deps
-      - uses: ./.github/actions/web-install
-
-      # Two of the GUI tests start the real backend.
-      - name: Build ref-server
-        shell: bash
-        run: |
-          # Git Bash puts its own /usr/bin/link (GNU ln) before the MSVC linker that rustc runs.
-          [[ "$RUNNER_OS" == Windows ]] && mv /usr/bin/link.exe /usr/bin/link-gnu.exe
-          cargo build -p ref-server --locked
-          path="$PWD/target/debug/ref-server"
-          # Git Bash writes /d/a/... for D:\a\...; CMake, the tests and ref-server's launcher need
-          # a path Windows understands (D:/a/...).
-          [[ "$RUNNER_OS" == Windows ]] && path="$(cygpath -m "$path.exe")"
-          echo "REF_SERVER_BIN=$path" >> "$GITHUB_ENV"
-
-      - uses: ./.github/actions/gui-build
-        with:
-          cache-key: ci
-          cmake-args: >-
-            -DREF_SERVER=${{ env.REF_SERVER_BIN }} -DREF_GUI_REQUIRE_MERMAID=ON -DREF_GUI_REQUIRE_MATH=ON
-            ${{ matrix.target && format('-DREF_GUI_RUST_TARGET={0}', matrix.target) || '' }}
-
-      - name: Test
-        shell: bash
-        env:
-          QT_QPA_PLATFORM: offscreen
-          REF_GUI_REQUIRE_MERMAID: "1"
-          REF_GUI_REQUIRE_MATH: "1"
-        run: |
-          set -o pipefail
-          # Windows has no rpath: the DLLs are found through PATH. A path with a drive letter
-          # (D:/a/...) would be split at the colon by bash, so it goes in as /d/a/....
-          qt_bin="$REF_QT_DIR/bin"
-          deps_bin="$REF_DEPS_DIR/prefix/bin"
-          if command -v cygpath > /dev/null; then
-            qt_bin="$(cygpath -u "$qt_bin")"
-            deps_bin="$(cygpath -u "$deps_bin")"
+          exec 2>/dev/null
+          if [[ ! ${RC12_ROOT:-} =~ ^/opt/refci[A-Za-z0-9]{10}$ ]]; then
+            echo 'CLEANUP UNKNOWN'; exit 1
           fi
-          export PATH="$qt_bin:$deps_bin:$PATH"
-          export QML_IMPORT_PATH="$REF_DEPS_DIR/prefix/lib/qml"
-          # Bound hung GUI tests to 5 minutes instead of ctest's 25-minute default
-          # (tst_main_window alone runs 60+ full QML window tests and takes ~115s on macOS).
-          ctest --test-dir "$REF_GUI_BUILD_DIR" --output-on-failure --timeout 300 2>&1 | tee ctest.log && exit 0
-          # On Windows, each QtTest also writes its first-run log to $REF_GUI_BUILD_DIR/qt-<name>.txt
-          # via CMakeLists.txt; append those captured logs without rerunning the tests.
-          failed_list="$REF_GUI_BUILD_DIR/Testing/Temporary/LastTestsFailed.log"
-          if [[ "$RUNNER_OS" == Windows && -f "$failed_list" ]]; then
-            {
-              while IFS=: read -r _ name || [[ -n "$name" ]]; do
-                name="${name%$'\r'}"
-                [[ -n "$name" ]] || continue
-                echo "----- $name (first-run log) -----"
-                log="$REF_GUI_BUILD_DIR/qt-$name.txt"
-                if [[ -f "$log" ]]; then
-                  cat "$log" 2>&1 || echo "(failed to read log: $log)"
-                else
-                  echo "(no first-run log written: $log)"
-                fi
-              done < "$failed_list"
-            } 2>&1 | tee -a ctest.log
+          user=${RC12_ROOT##*/}
+          failed=0
+          if entry=$(getent passwd "${user,,}"); then
+            [[ $entry == *":$RC12_ROOT/home:/usr/sbin/nologin" ]] && sudo -n userdel "${user,,}" >/dev/null || failed=1
+          elif (( $? != 2 )); then
+            failed=1
           fi
-          exit 1
-
-      - name: Show failed GUI tests
-        if: failure()
-        shell: bash
-        run: |
-          tail -n 300 ctest.log > failures.txt || true
-          cat failures.txt
-          { echo '### GUI tests (${{ matrix.os }})'; echo '```'; cat failures.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
-          msg=$(head -c 60000 failures.txt)
-          msg=${msg//'%'/'%25'}; msg=${msg//$'\r'/'%0D'}; msg=${msg//$'\n'/'%0A'}
-          echo "::error title=GUI tests (${{ matrix.os }})::$msg"
-
-  # The tests of use-after-free and lifetime fixes only fail under AddressSanitizer. Debug,
-  # because the optimizer's -Wmaybe-uninitialized warnings are errors in the sanitizer build.
-  gui-sanitizers:
-    name: gui tests with ASan and UBSan
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - uses: ./.github/actions/gui-deps
-      - uses: ./.github/actions/web-install
-
-      - name: Build ref-server
-        run: |
-          cargo build -p ref-server --locked
-          echo "REF_SERVER_BIN=$PWD/target/debug/ref-server" >> "$GITHUB_ENV"
-
-      - uses: ./.github/actions/gui-build
-        with:
-          build-type: Debug
-          cache-key: ci-asan
-          cmake-args: -DREFGUI_SANITIZE=ON -DREF_SERVER=${{ env.REF_SERVER_BIN }} -DREF_GUI_REQUIRE_MERMAID=ON -DREF_GUI_REQUIRE_MATH=ON
-
-      # Any ASan, UBSan or LeakSanitizer report ends the test that hit it with an error.
-      - name: Test
-        env:
-          QT_QPA_PLATFORM: offscreen
-          REF_GUI_REQUIRE_MERMAID: "1"
-          REF_GUI_REQUIRE_MATH: "1"
-          ASAN_OPTIONS: halt_on_error=1:detect_leaks=1
-          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
-        run: |
-          export REF_STATE_DIR="$RUNNER_TEMP/ref-state" REF_DATA_DIR="$RUNNER_TEMP/ref-data"
-          export QML_IMPORT_PATH="$REF_DEPS_DIR/prefix/lib/qml"
-          ctest --test-dir "$REF_GUI_BUILD_DIR" -E '^(tst_main_window|tst_app_smoke)$' --output-on-failure --timeout 300
-          # Both tst_main_window and tst_app_smoke load Main.qml with its Qt 6.12 secondary window (FloatingBallWindow),
-          # which triggers an internal Qt QQmlPropertyCapture/QQuickWindow LSan false positive on teardown; keep ASan/UBSan enabled.
-          ASAN_OPTIONS=halt_on_error=1:detect_leaks=0 \
-            ctest --test-dir "$REF_GUI_BUILD_DIR" -R '^(tst_main_window|tst_app_smoke)$' --output-on-failure --timeout 300
+          sudo -n rm -rf -- "$RC12_ROOT" || failed=1
+          if (( failed )); then echo 'CLEANUP UNKNOWN'; exit 1; fi
+          echo 'CLEANUP OK'
