@@ -3901,6 +3901,10 @@ mod tests {
                 crate::session::same_handoff_message(m, orig)));
             assert!(matches!(a.load_message("other", "x"), Ok(Some(m)) if m.raw_text() == "body-0"));
             assert!(a.load_message("s", "x").is_err());
+            let strict = a.load_messages_range_strict("s", 1, 4).ok().expect("strict epoch");
+            assert!(strict.first_summary == Some(true) && strict.writable_start == 3
+                && strict.messages.len() == 1 && strict.messages[0].id == "tail");
+            assert!(strict.dup_anchor.is_some_and(|m| m.id == "history-dup@2"));
             let page = a.load_display_range("s", 0, 3, 3).ok().expect("projected history");
             for i in [0, 2] {
                 assert!(page[i].id == format!("history-dup@{i}") && page[i].source == MessageSource::Reminder);
@@ -4048,13 +4052,74 @@ mod tests {
             if let Some(seq) = bad {
                 assert!(db.execute("UPDATE messages SET data='{' WHERE seq=?1", [seq]).is_ok());
             }
-            let p = a.load_active_window("s").ok().expect("recover tail");
+            let LiveLoad { p, dup_anchor, .. } = a.load_for_live("s").ok().expect("recover tail");
+            assert!(dup_anchor.is_some() == (w > summary.unwrap_or(0) as u64));
+            if let Some(anchor) = dup_anchor {
+                let page = a.load_display_range("s", w - 1, w, w).ok().expect("barrier page");
+                assert!(crate::session::same_handoff_message(&anchor, &page[0]));
+            }
             assert!(p.window_start_seq == w && p.messages.len() + w as usize == ids.len());
             assert!(db.execute_batch("UPDATE messages SET layout_meta='{}' WHERE id='t'").is_ok());
             if ids.contains(&"t") { assert!(a.load_for_live("s").is_err()); }
             drop(db);
             assert!(a.close().is_ok() && std::fs::remove_dir_all(dir).is_ok());
         }
+    }
+
+    #[test]
+    fn strict_window_reprobes_earlier_ids_outside_its_seal() {
+        let dir = tmp();
+        legacy(&dir, "s", history(&["x", "c", "x", "t"], Some(1)));
+        let a = Store::new(dir.clone());
+        let loaded = a.load_for_live("s").ok().expect("cross-window");
+        assert!(loaded.base.id_floor() == 3 && loaded.base.ambiguous("x"));
+        let db = Connection::open(&a.path).ok().expect("open");
+        let before = snapshot(&db, "s");
+        a.save(persisted("s", "/", 3, vec![msg("x", "replacement")]));
+        assert!(a.load_message("s", "x").is_err() && snapshot(&db, "s") == before);
+        let strict = || a.load_messages_range_strict("s", 1, 4).ok().expect("strict");
+        let first = strict();
+        assert!(db.execute_batch("DROP INDEX messages_id; UPDATE messages SET id='t' WHERE seq=0").is_ok());
+        let second = strict();
+        assert!(first.seal == second.seal && first.writable_start == 3 && second.writable_start == 4);
+        assert!(second.dup_anchor.is_some_and(|m| m.id == "history-dup@3"));
+        assert!(loaded.base.ambiguous("x") && !loaded.base.ambiguous("t"));
+        assert!(delivered(&a, loaded.p, loaded.base).is_err());
+        drop(db);
+        assert!(a.close().is_ok() && std::fs::remove_dir_all(dir).is_ok());
+    }
+
+    #[test]
+    fn frozen_inline_and_reference_never_bind_to_each_other() {
+        let (dir, seed, image) = mixed_store();
+        assert!(seed.close().is_ok());
+        let db = Connection::open(&seed.path).ok().expect("open");
+        let mut old = msg("image", "inline");
+        old.parts.push(Part::Image { image: attachments::tests::picture(), name: None });
+        let data = serde_json::to_string(&old).ok().expect("inline");
+        let layout = serde_json::to_string(&compute_layout_meta(0, &old)).ok().expect("layout");
+        assert!(db.execute("UPDATE messages SET id='image',data=?1,layout_meta=?2 WHERE seq=0",
+            params![data, layout]).is_ok());
+        let before = snapshot(&db, "s");
+        for mode in ["shared", "degraded", "text"] {
+            let a = history_mode(&dir, mode);
+            let LiveLoad { mut p, base, .. } = a.load_for_live("s").ok().expect("mixed");
+            assert!(p.window_start_seq == 2 && base.id_floor() == 2 && base.ambiguous("image"));
+            assert!(base.floor() == if mode == "text" { 2 } else { 0 });
+            assert!(a.load_message("s", "image").is_err());
+            let page = a.load_display_range("s", 0, 2, 2).ok().expect("mixed page");
+            assert!(page[0].raw_text().contains("inline") && page[1].raw_text().contains("keep"));
+            assert!(page.iter().all(|m| m.prompt_images().is_empty()));
+            p.messages.push(msg(mode, "append"));
+            assert!(delivered(&a, p, base).is_ok() && snapshot(&db, "s")[1..3] == before[1..3]);
+            if mode == "text" { assert!(a.check_delete("s").is_err()); }
+            assert!(a.close().is_ok());
+        }
+        drop(db);
+        let a = Store::new(dir.clone());
+        let all = a.load("s").ok().expect("raw mixed");
+        assert!(all.messages[1].image("image:1:0") == Some(&image));
+        assert!(a.close().is_ok() && std::fs::remove_dir_all(dir).is_ok());
     }
 
     fn history_mode(dir: &Path, mode: &str) -> Store {
@@ -4106,6 +4171,45 @@ mod tests {
     }
 
     #[test]
+    fn retained_ids_move_with_summaries_but_never_rebind() {
+        for mode in ["shared", "degraded", "text"] {
+            let dir = tmp();
+            let mut initial = history(&["x", "x", "a", "b"], None);
+            for m in &mut initial[2..] {
+                m.parts.push(Part::Image { image: attachments::tests::picture(), name: None });
+            }
+            legacy(&dir, "s", initial);
+            let seed = Store::new(dir.clone());
+            assert!(seed.exists("s") && seed.close().is_ok());
+            let a = history_mode(&dir, mode);
+            let db = Connection::open(&a.path).ok().expect("open");
+            let LiveLoad { mut p, base, .. } = a.load_for_live("s").ok().expect("load");
+            let mut summary = msg("summary", "context");
+            summary.source = MessageSource::Compaction;
+            p.messages.insert(0, summary);
+            assert!(delivered(&a, p.clone(), base.clone()).is_ok());
+            assert!(delivered(&a, p, base).is_ok());
+            let before = snapshot(&db, "s");
+            for case in ["old slot", "truncated", "order", "time", "source"] {
+                let LiveLoad { mut p, base, .. } = a.load_for_live("s").ok().expect("reload");
+                match case {
+                    "old slot" => assert!(p.messages[1].parts.pop().is_some()),
+                    "truncated" => {
+                        p.messages.truncate(1);
+                        p.messages.push(msg("b", "queue"));
+                    }
+                    "order" => p.messages.swap(1, 2),
+                    "time" => p.messages[1].time += 1,
+                    _ => p.messages[1].source = MessageSource::Shell,
+                }
+                assert!(delivered(&a, p, base).is_err() && snapshot(&db, "s") == before);
+            }
+            drop(db);
+            assert!(a.close().is_ok() && std::fs::remove_dir_all(dir).is_ok());
+        }
+    }
+
+    #[test]
     fn frozen_history_rejects_tampering_and_collisions() {
         for mode in ["shared", "degraded", "text"] {
             for change in [
@@ -4117,6 +4221,10 @@ mod tests {
                 "UPDATE messages SET time=8 WHERE seq=0",
                 "UPDATE messages SET seq=7 WHERE seq=0; UPDATE messages SET seq=0 WHERE seq=1;
                  UPDATE messages SET seq=1 WHERE seq=7",
+                "CREATE TRIGGER change_prefix AFTER INSERT ON messages BEGIN
+                 UPDATE messages SET time=9 WHERE seq=0; END",
+                "CREATE TRIGGER change_tail AFTER INSERT ON messages BEGIN
+                 UPDATE messages SET data=replace(data,'keep','gone') WHERE seq=NEW.seq; END",
                 "window", "prefix", "queue", "twins",
             ] {
                 let dir = tmp();
@@ -5104,7 +5212,7 @@ mod tests {
                 eqp(HIT_ALL, &[&"ses_09999", &"msg_4200"]),
                 eqp(HIT_PREFIX, &[&"ses_09999", &"msg_0123", &3500]),
             ] {
-                assert!(plan.iter().any(|d| d.contains("SEARCH") && d.contains("messages_id") && d.contains("id=?")));
+                assert!(plan.iter().any(|d| d.contains("SEARCH") && d.contains("messages_id") && d.contains("AND id=?")));
             }
             let row = eqp(BOUND_ROW, &[&"ses_09999", &4200]);
             assert!(row.iter().any(|d| d.contains("SEARCH") && d.contains("seq=?")));
@@ -5150,6 +5258,29 @@ mod tests {
             .load_messages_before("ses_09999", 100, 50, 1 << 20, 3500)
             .unwrap();
         assert_eq!((before_msgs.len(), s_seq, e_seq), (50, 50, 100));
+
+        // Keep the 1500-row normal-window case above. Now isolate nearly all of
+        // it and verify the same one-row tail and two strict reads without an ID index.
+        let db = Connection::open(&store.path).ok().expect("open");
+        assert!(db.execute_batch("UPDATE messages SET id='dense',data=json_set(data,'$.id','dense'),
+            layout_meta=json_set(layout_meta,'$.id','dense')
+            WHERE session_id='ses_09999' AND seq>3500 AND seq<4999").is_ok());
+        for sql in ["", "DROP INDEX messages_id"] {
+            assert!(db.execute_batch(sql).is_ok());
+            let loaded = store.load_for_live("ses_09999").ok().expect("dense");
+            assert!(loaded.base.id_floor() == 4999 && loaded.p.messages.len() == 1);
+            let read = || store.load_messages_range_strict("ses_09999", 3500, 4999).ok().expect("epoch");
+            let first = read();
+            assert!(first.writable_start == 4999 && first.seal == read().seal);
+            assert!(store.load_bound("ses_09999", "dense", Some(4999)).is_err());
+            for limit in [1, 1000] {
+                let (page, start, end) = store.load_messages_before("ses_09999", 4999, limit, 1 << 20, 4999)
+                    .ok().expect("dense page");
+                assert!(page.len() == limit && start + limit as u64 == end && end == 4999);
+                assert!(page.iter().enumerate().all(|(i, m)| m.id == format!("history-dup@{}", start + i as u64)));
+            }
+        }
+        drop(db);
 
         let _ = store.close();
         let _ = std::fs::remove_dir_all(dir);
