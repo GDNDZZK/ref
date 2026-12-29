@@ -72,9 +72,20 @@ describe('image GET', () => {
     })
     expect(fetch).toHaveBeenCalledTimes(3)
     expect(fetch).toHaveBeenLastCalledWith(`${base}bind`, binding)
+
     connection.transportInfo = info()
-    await api.getImage('s', 'a')
-    expect(fetch).toHaveBeenCalledTimes(4)
+    connection.request.mockClear()
+    fetch.mockClear()
+    const sameObject = { ...image, bind: 'f'.repeat(64) }
+    connection.request.mockResolvedValueOnce({ image }).mockResolvedValueOnce({ image: sameObject })
+    const [first, second] = await Promise.all([api.getImage('s', 'a'), api.getImage('t', 'a')])
+    expect(connection.request.mock.calls).toEqual([
+      [{ op: 'get_image', session_id: 's', image_id: 'a' }],
+      [{ op: 'get_image', session_id: 't', image_id: 'a' }],
+    ])
+    expect(first.url === base + image.object).toBe(true)
+    expect(second.url === first.url).toBe(true)
+    expect(fetch).toHaveBeenCalledOnce()
     expect(fetch).toHaveBeenLastCalledWith(`${base}bind`, binding)
   })
 
