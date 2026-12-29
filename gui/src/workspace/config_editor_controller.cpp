@@ -1553,6 +1553,10 @@ QCoro::Task<> ConfigEditorController::fetchTask(std::optional<QString> fileName,
 		co_return;
 	}
 	setLoading(false);
+	if(!self || serial != m_fetchSerial)
+	{
+		co_return;
+	}
 	if(version != m_draftSerial || !writable())
 	{
 		setErrorText(editError({}));
@@ -2018,6 +2022,10 @@ QCoro::Task<> ConfigEditorController::reloadTask()
 			}
 		}
 		setLoading(false);
+		if(!self || serial != m_fetchSerial)
+		{
+			co_return;
+		}
 		if(version != m_draftSerial || !writable() || (filesResult && (!validSelection(*filesResult, !targetFile)
 		   || (targetFile && filesResult->selectedFile != *targetFile))))
 		{
@@ -2058,6 +2066,10 @@ QCoro::Task<> ConfigEditorController::reloadTask()
 		}
 	}
 	setLoading(false);
+	if(!self || serial != m_fetchSerial)
+	{
+		co_return;
+	}
 	if(version != m_draftSerial || !writable() || (filesResult && (!validSelection(*filesResult, !targetFile)
 	   || (targetFile && filesResult->selectedFile != *targetFile))))
 	{
