@@ -1066,6 +1066,65 @@ fn known_fields(raw: &serde_json::Value, encoded: &serde_json::Value) -> bool {
     }
 }
 
+fn inline(image: &ref_proto::ImageData) -> bool {
+    !image.data.is_empty() && image.id.is_none() && image.size.is_none()
+}
+
+fn omit_inline_nulls(raw: &mut serde_json::Value, image: &ref_proto::ImageData) {
+    if inline(image) && let Some(obj) = raw.as_object_mut() {
+        for key in ["id", "size"] {
+            if obj.get(key).is_some_and(serde_json::Value::is_null) { obj.remove(key); }
+        }
+    }
+}
+
+// This is only the comparison tree. Decode from the original bytes and
+// keep their digest; never admit a mixed legacy/manifest payload this way.
+fn normalize_legacy_nulls(raw: &mut serde_json::Value, resume: &UpdateResume) {
+    use ref_proto::Part;
+    use serde_json::Value;
+
+    if resume.pending_update_tool.is_some() || !resume.sessions.iter().flat_map(|s| &s.queue).all(|m| {
+        m.parts.iter().all(|p| match p {
+            Part::Text { .. } => true,
+            Part::Image { image, .. } => matches!(m.source, MessageSource::Human) && inline(image),
+            _ => false,
+        }) && m.goal_context.as_ref().is_none_or(|g| g.images.iter().all(inline))
+    }) {
+        return;
+    }
+    let Some(sessions) = raw.get_mut("sessions").and_then(Value::as_array_mut) else { return };
+    if sessions.len() != resume.sessions.len() { return; }
+    for (s, session) in sessions.iter_mut().zip(&resume.sessions) {
+        let Some(queue) = s.get_mut("queue").and_then(Value::as_array_mut) else { continue };
+        if queue.len() != session.queue.len() { return; }
+        for (message, m) in queue.iter_mut().zip(&session.queue) {
+            let Some(obj) = message.as_object_mut() else { return };
+            if m.goal_context.is_none() && obj.get("goal_context").is_some_and(Value::is_null) {
+                obj.remove("goal_context");
+            }
+            if let Some(goal) = &m.goal_context
+                && let Some(images) = obj.get_mut("goal_context").and_then(|g| g.get_mut("images"))
+                    .and_then(Value::as_array_mut)
+            {
+                if images.len() != goal.images.len() { return; }
+                for (raw, image) in images.iter_mut().zip(&goal.images) {
+                    omit_inline_nulls(raw, image);
+                }
+            }
+            let Some(parts) = obj.get_mut("parts").and_then(Value::as_array_mut) else { return };
+            if parts.len() != m.parts.len() { return; }
+            for (raw, part) in parts.iter_mut().zip(&m.parts) {
+                if let Part::Image { image, .. } = part
+                    && raw.get("type").and_then(Value::as_str) == Some("image")
+                {
+                    omit_inline_nulls(raw, image);
+                }
+            }
+        }
+    }
+}
+
 impl Pair {
     fn validate(&self, now: i64, scope: &Scope, store: Option<&Store>) -> anyhow::Result<()> {
         if let Some(Seen { value: result, .. }) = &self.result {
@@ -1247,21 +1306,23 @@ impl PortableSlot {
         self.absent(&[PENDING_FILE, RESULT_FILE, CLAIMED_FILE])
     }
 
-    fn observe<T: serde::de::DeserializeOwned + Serialize>(&self, name: &str) -> anyhow::Result<Option<Seen<T>>> {
+    fn observe<T: serde::de::DeserializeOwned + Serialize>(&self, name: &str,
+        normalize: impl FnOnce(&mut serde_json::Value, &T)) -> anyhow::Result<Option<Seen<T>>> {
         let Some(file) = self.get(name)? else { return Ok(None) };
         let bytes = slot(file.read(MAX_RESUME))?;
         let digest = Sha256::digest(&bytes).into();
         let value: T = serde_json::from_slice(&bytes).map_err(|_| anyhow::anyhow!(SLOT_ERROR))?;
-        let raw = serde_json::from_slice(&bytes).map_err(|_| anyhow::anyhow!(SLOT_ERROR))?;
+        let mut raw = serde_json::from_slice(&bytes).map_err(|_| anyhow::anyhow!(SLOT_ERROR))?;
         drop(bytes);
+        normalize(&mut raw, &value);
         ensure!(known_fields(&raw, &serde_json::to_value(&value)?), SLOT_ERROR);
         Ok(Some(Seen { file, value, digest }))
     }
 
     fn snapshot(&self) -> anyhow::Result<Pair> {
         self.clear_fences()?;
-        let result = self.observe(RESULT_FILE)?;
-        let resume = self.observe(RESUME_FILE)?;
+        let result = self.observe(RESULT_FILE, |_, _| {})?;
+        let resume = self.observe(RESUME_FILE, normalize_legacy_nulls)?;
         #[cfg(test)]
         self.step.hit(Step::Observed)?;
         Ok(Pair { resume, result })
@@ -2764,6 +2825,191 @@ mod tests {
         assert!(!resume_path(&dir).exists());
 
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn legacy_payload(now: i64) -> serde_json::Value {
+        json!({
+            "created_at_ms": now, "updated_from": "1", "updated_to": ref_proto::APP_VERSION,
+            "sessions": [{"id":"ses_a", "queue":[{
+                "id":"msg_a", "role":"user", "time":1, "goal_context":null,
+                "parts":[{"type":"text", "text":"q"}]
+            }]}]
+        })
+    }
+
+    fn legacy_picture(mask: u8) -> serde_json::Value {
+        let pic = attachments::tests::picture();
+        let mut image = json!({"mime":pic.mime, "data":pic.data});
+        if mask & 1 != 0 { image["id"] = json!(null); }
+        if mask & 2 != 0 { image["size"] = json!(null); }
+        image
+    }
+
+    fn publish_raw(dir: &Path, name: &str, raw: &serde_json::Value) {
+        let parent = slot(attachments::state_dir(dir)).unwrap();
+        slot(parent.publish(name, &serde_json::to_vec(raw).unwrap(), || Ok(()))).unwrap();
+    }
+
+    #[tokio::test]
+    async fn legacy_nulls_only_at_typed_inline_paths() {
+        let dir = temp_dir("legacy-nulls");
+        let now = ref_proto::now_ms();
+        for explicit in [false, true] {
+            let mut raw = legacy_payload(now);
+            if explicit { raw["pending_update_tool"] = json!(null); }
+            publish_raw(&dir, RESUME_FILE, &raw);
+            let a = consume_resume(&dir).unwrap();
+            assert!(a.pending_update_tool.is_none() && a.sessions[0].kind == ResumeKind::None);
+            assert!(a.sessions[0].queue[0].goal_context.is_none());
+            for mask in 0..4 {
+                let mut image = legacy_picture(mask);
+                image["type"] = json!("image");
+                let m = &mut raw["sessions"][0]["queue"][0];
+                m["parts"] = json!([image]);
+                m["goal_context"] = json!({"text":"goal", "images":[legacy_picture(mask)]});
+                publish_raw(&dir, RESUME_FILE, &raw);
+                let a = consume_resume(&dir).unwrap();
+                let m = &a.sessions[0].queue[0];
+                assert!(matches!(&m.parts[0], Part::Image { image, .. } if inline(image)));
+                assert!(inline(&m.goal_context.as_ref().unwrap().images[0]));
+                assert!(!resume_path(&dir).exists());
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+
+        for case in ["unknown", "text", "wrong-layer", "goal", "data", "partial", "future", "tool", "empty-vec"] {
+            let dir = temp_dir("legacy-denied");
+            let mut raw = legacy_payload(now);
+            let m = &mut raw["sessions"][0]["queue"][0];
+            match case {
+                "unknown" => m["future_ref"] = json!(null),
+                "text" => m["parts"][0]["id"] = json!(null),
+                "wrong-layer" => m["size"] = json!(null),
+                "goal" => m["goal_context"] = json!({"text":"goal", "id":null}),
+                "empty-vec" => m["goal_context"] = json!({"text":"goal", "images":[]}),
+                "tool" => raw["pending_update_tool"] = json!({
+                    "session_id":"ses_a", "message_id":"msg_tool", "call_id":"call", "part_index":0,
+                    "from_version":"1", "to_version":ref_proto::APP_VERSION,
+                }),
+                _ => {
+                    let mut image = legacy_picture(3);
+                    image["type"] = json!("image");
+                    match case {
+                        "data" => image["data"] = json!(""),
+                        "partial" => image["id"] = json!("opaque"),
+                        _ => image["future_ref"] = json!(null),
+                    }
+                    m["parts"] = json!([image]);
+                }
+            }
+            publish_raw(&dir, RESUME_FILE, &raw);
+            assert!(consume_resume_at(&dir, now).is_none());
+            assert!(consume_resume_at(&dir, now + RESUME_TTL_MS + 1).is_none());
+            assert!(std::fs::read(resume_path(&dir)).unwrap() == serde_json::to_vec(&raw).unwrap());
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+
+        let dir = temp_dir("strict-result");
+        let mut result = serde_json::to_value(pair(now).1).unwrap();
+        result["goal_context"] = json!(null);
+        publish_raw(&dir, RESULT_FILE, &result);
+        assert!(consume_result_at(&dir, now).is_none() && result_path(&dir).exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn expired_legacy_nulls_use_production_claim() {
+        for (expired, with_error) in [(false, false), (false, true), (true, true)] {
+            let dir = temp_dir("legacy-store");
+            let now = ref_proto::now_ms();
+            let mut opts = crate::HubOptions::new(dir.join("data"));
+            opts.is_mock = true;
+            opts.home = None;
+            opts.config_loader = Arc::new(|_| Config::default());
+            opts.state_dir = Some(dir.clone());
+            let hub = Hub::new(opts);
+            let s = test_session("ses_a", &dir.to_string_lossy(), SessionStatus::Idle,
+                vec![user_message(MessageSource::Human, "history".into(), vec![])]);
+            hub.store.save(s.persisted());
+            hub.store.flush().unwrap();
+            assert!(hub.store.load(&s.id).is_ok() && hub.session(&s.id).is_none());
+            let mut raw = legacy_payload(now);
+            let mut image = legacy_picture(3);
+            image["type"] = json!("image");
+            raw["sessions"][0]["queue"][0]["parts"].as_array_mut().unwrap().push(image);
+            publish_raw(&dir, RESUME_FILE, &raw);
+            if with_error { write_result(&dir, &pair(now).1).unwrap(); }
+            hub.update.claim_step.set_now(if expired { now + RESUME_TTL_MS + 1 } else { now });
+            restore_after_update(&hub).await;
+            let status = hub.update.status_for(true);
+            assert!(hub.update.last_open_allowed() && lock(&hub.update.recovery).is_none());
+            assert_eq!(status.just_updated_from.is_some(), !expired && !with_error);
+            assert!(status.error.as_deref() == (!expired && with_error).then_some("failed"));
+            assert!(!result_path(&dir).exists() && !resume_path(&dir).exists() && !dir.join(CLAIMED_FILE).exists());
+            if expired {
+                assert!(hub.session(&s.id).is_none());
+                write_resume(&dir, &pair(now).0).unwrap();
+                assert!(consume_resume_at(&dir, now).is_some());
+            } else {
+                let loaded = hub.session(&s.id).unwrap();
+                let st = loaded.lock();
+                assert!(st.messages.iter().chain(st.queue.iter()).any(|m| m.id == "msg_a"));
+            }
+            crate::ops::shutdown_all(&hub).await;
+            hub.store.close().unwrap();
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn legacy_nulls_do_not_extend_to_pinned_handoffs() {
+        let dir = temp_dir("mixed-legacy");
+        let hub = receiver(&dir);
+        let t = ref_proto::now_ms();
+        let mut raw = legacy_payload(t);
+        let stub = hub.store.attachments().unwrap().publish(attachments::tests::picture()).unwrap();
+        let mut image = serde_json::to_value(&stub).unwrap();
+        image["type"] = json!("image");
+        raw["sessions"][0]["queue"][0]["parts"].as_array_mut().unwrap().push(image);
+        let typed: UpdateResume = serde_json::from_value(raw.clone()).unwrap();
+        let scope = Scope::open(&dir, None).unwrap();
+        attachments::pin_handoff(&hub.store, &typed, &scope).unwrap();
+        publish_raw(&dir, RESUME_FILE, &raw);
+        restore_after_update(&hub).await;
+        assert!(calls(&hub, IoPoint::BeforeCall).is_empty() && !hub.update.last_open_allowed());
+        assert!(resume_path(&dir).exists() && lock(&hub.update.recovery).is_none());
+        attachments::verify_handoff(&hub.store, &typed, &scope).unwrap();
+
+        // Same logical payload and manifest, now with canonical fields.
+        std::fs::rename(resume_path(&dir), dir.join("legacy")).unwrap();
+        publish_raw(&dir, RESUME_FILE, &serde_json::to_value(&typed).unwrap());
+        hub.update.claim_step.set_now(t + RESUME_TTL_MS);
+        at_step(&hub, Step::BeforeRename, || hub.update.claim_step.set_now(t + RESUME_TTL_MS + 1)).await;
+        assert!(hub.update.session_edit().is_ok() && calls(&hub, IoPoint::BeforeCall).is_empty());
+        attachments::verify_handoff(&hub.store, &typed, &scope).unwrap();
+        assert!(claim_portable(&dir, t, Some(&hub.store)).unwrap().is_some());
+        hub.store.close().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn legacy_normalization_does_not_replace_the_digest() {
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::io::Write;
+        let dir = temp_dir("legacy-bytes");
+        let hub = receiver(&dir);
+        let path = resume_path(&dir);
+        let mut file = std::fs::File::options().create_new(true).write(true).mode(0o600).open(&path).unwrap();
+        let bytes = serde_json::to_vec(&legacy_payload(ref_proto::now_ms())).unwrap();
+        file.write_all(&bytes).unwrap();
+        at_step(&hub, Step::BeforeRename, || file.write_all(b" ").unwrap()).await;
+        drop(file);
+        assert!(std::fs::read(path).unwrap() == [bytes.as_slice(), b" "].concat());
+        assert!(calls(&hub, IoPoint::BeforeCall).is_empty() && !hub.update.last_open_allowed());
+        assert!(hub.update.session_edit().is_ok());
+        hub.store.close().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
