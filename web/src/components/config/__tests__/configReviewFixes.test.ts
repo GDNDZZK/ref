@@ -1262,6 +1262,167 @@ describe('Visual options JSON editors, inline renames, and ConfigDialog validati
     },
   )
 
+  const proxyMode = 'select[aria-label="Proxy"]'
+  const proxyInput = 'input[aria-label="Proxy URL"]'
+  const proxyA = 'http://a.example.test:8080'
+  const proxyC = 'http://c.example.test:8080'
+
+  function expectProxy(host: DraftDialog, id: string, mode: string, url?: string): void {
+    const card = cardOf(host, id)
+    expect((card.get(proxyMode).element as HTMLSelectElement).value).toBe(mode)
+    if (url === undefined) expect(card.find(proxyInput).exists()).toBe(false)
+    else expect((card.get(proxyInput).element as HTMLInputElement).value).toBe(url)
+  }
+
+  // Check synchronous publication separately from Vue's feedback and the later Save receipt.
+  function proxyTrace(host: DraftDialog, initial: JsonObject) {
+    const section = host.wrapper.getComponent(ProvidersSection)
+    const events: [JsonObject][] = []
+    function published(next?: JsonObject): void {
+      if (next) events.push([next])
+      const actual = section.emitted('update:doc') ?? []
+      expect(actual).toEqual(events)
+      expect(JSON.stringify(actual)).toBe(JSON.stringify(events))
+    }
+    function feedback(next?: JsonObject): void {
+      published(next)
+      const expected = events.at(-1)?.[0] ?? initial
+      expect(section.props('doc')).toEqual(expected)
+      expect(JSON.stringify(section.props('doc'))).toBe(JSON.stringify(expected))
+      expect(host.wrapper.find('.banner.error, .card .error').exists()).toBe(false)
+    }
+    return { published, feedback }
+  }
+
+  async function expectProxySaved(
+    host: DraftDialog,
+    expected: JsonObject,
+    controls: Record<string, [string, string?]>,
+  ): Promise<void> {
+    const { wrapper } = host
+    const old = wrapper.getComponent(ProvidersSection).element
+    expectNoRequest(host)
+    expect(wrapper.get(footerSave).attributes('disabled')).toBeUndefined()
+    await shortcut()
+    await expectSaved(host, expected)
+    const section = wrapper.getComponent(ProvidersSection)
+    expect(section.element).not.toBe(old)
+    expect(section.props('doc')).toEqual(expected)
+    expect(JSON.stringify(section.props('doc'))).toBe(JSON.stringify(expected))
+    expect(section.findAll('.card-id').map((id) => id.text())).toEqual(Object.keys(controls))
+    for (const [id, [mode, url]] of Object.entries(controls)) {
+      await expandCard(host, id)
+      expectProxy(host, id, mode, url)
+    }
+    expect(wrapper.find('.banner.error, .card .error').exists()).toBe(false)
+    expect(host.getConfigFiles.mock.calls).toEqual([[undefined, '/work']])
+    expect(host.previewConfigReset).not.toHaveBeenCalled()
+    expect(host.selectConfigFile).not.toHaveBeenCalled()
+  }
+
+  it.each(['prune-url', 'prune-mode', 'explicit', 'survives', 'sibling-rename'])(
+    'provider proxy state follows the live card #%#',
+    async (scenario: string): Promise<void> => {
+      const modeOnly = scenario === 'prune-mode'
+      const explicit = scenario === 'explicit'
+      const survives = scenario === 'survives'
+      const siblings = scenario === 'sibling-rename'
+      const models = { m: {} }
+      const remaining = survives ? { name: 'P', models } : { models }
+      const p = modeOnly ? remaining : { ...remaining, options: { proxy: proxyA } }
+      const q = { name: 'Q' }
+      const r = { name: 'R', options: { proxy: proxyC } }
+      const off = { name: 'R', options: { proxy: 'none' } }
+      const parsed = { provider: siblings ? { p, q, r } : { p } }
+      const host = await mountConfigDialog(parsed, 'providers')
+      const { wrapper } = host
+      try {
+        const { feedback } = proxyTrace(host, parsed)
+        await expandCard(host, 'p')
+        const old = cardOf(host, 'p').element
+        if (siblings) {
+          await expandCard(host, 'q')
+          await expandCard(host, 'r')
+          await cardOf(host, 'r').get(proxyMode).setValue('none')
+          feedback({ provider: { p, q, r: off } })
+          expectProxy(host, 'r', 'none')
+        }
+        if (modeOnly) {
+          await cardOf(host, 'p').get(proxyMode).setValue('custom')
+          feedback()
+          expectProxy(host, 'p', 'custom', '')
+        } else {
+          expectProxy(host, 'p', 'custom', proxyA)
+          await cardOf(host, 'p').get(proxyMode).setValue('inherit')
+          feedback({ provider: siblings ? { p: remaining, q, r: off } : { p: remaining } })
+          expectProxy(host, 'p', 'inherit')
+        }
+
+        const editor = wrapper.getComponent(ProviderModelsEditor)
+        expect(editor.props('providerId')).toBe('p')
+        const target = explicit ? cardDelete : modelDelete
+        const remove = cardOf(host, 'p').get(target).element as HTMLButtonElement
+        expect(remove.disabled).toBe(false)
+        let after: JsonObject = {}
+        if (siblings) after = { provider: { q, r: off } }
+        if (survives) after = { provider: { p: { name: 'P' } } }
+        remove.click()
+        expect(editor.emitted('update:doc')).toEqual(explicit ? undefined : [[after]])
+        await nextTick()
+        feedback(after)
+        expect(old.isConnected).toBe(survives)
+        expect(wrapper.find(modelDelete).exists()).toBe(false)
+        if (survives) {
+          await expandCard(host, 'p')
+          await expandCard(host, 'p')
+          feedback()
+          await cardOf(host, 'p').get(proxyMode).setValue('custom')
+          const expected = { provider: { p: { name: 'P', options: { proxy: proxyA } } } }
+          feedback(expected)
+          expectProxy(host, 'p', 'custom', proxyA)
+          await expectProxySaved(host, expected, { p: ['custom', proxyA] })
+          return
+        }
+
+        const rename = async (id: string, target: string): Promise<void> => {
+          await cardOf(host, id).get('.rename-row input').setValue(target)
+          feedback()
+          await cardOf(host, id).get('.rename-row input').trigger('keydown.enter')
+        }
+        const preset = { options: { apiKey: '{env:ANTHROPIC_API_KEY}' } }
+        if (siblings) {
+          await rename('q', 'p')
+          feedback({ provider: { p: q, r: off } })
+        } else {
+          expect(wrapper.find('.card').exists()).toBe(false)
+          await wrapper.get('.top-actions button').trigger('click')
+          await wrapper.get(panelId).setValue('p')
+          feedback()
+          await wrapper.get(createProvider).trigger('click')
+          feedback({ provider: { p: preset } })
+        }
+        expect(cardOf(host, 'p').element).not.toBe(old)
+        expectProxy(host, 'p', 'inherit')
+        await cardOf(host, 'p').get(proxyMode).setValue('custom')
+        feedback()
+        expectProxy(host, 'p', 'custom', '')
+        if (siblings) {
+          await rename('r', 's')
+          feedback({ provider: { p: q, s: off } })
+          await cardOf(host, 's').get(proxyMode).setValue('custom')
+          const expected = { provider: { p: q, s: r } }
+          feedback(expected)
+          expectProxy(host, 's', 'custom', proxyC)
+          await expectProxySaved(host, expected, { p: ['inherit'], s: ['custom', proxyC] })
+        } else {
+          await expectProxySaved(host, { provider: { p: preset } }, { p: ['inherit'] })
+        }
+      } finally {
+        wrapper.unmount()
+      }
+    },
+  )
+
   it.each(['name', 'env', 'both'])(
     'last model keeps its provider draft #%#',
     async (scenario: string): Promise<void> => {
