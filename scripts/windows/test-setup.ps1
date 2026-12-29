@@ -171,7 +171,54 @@ function New-TestInputs([string] $Directory, [string] $Root) {
         if ($LASTEXITCODE -ne 0) { throw 'Fixture test compilation failed' }
         $messages += cargo test --locked --release --target $Target --target-dir $build -p ref-server `
             --lib --no-run --message-format=json
-        if ($LASTEXITCODE -ne 0) { throw 'Fixture server test compilation failed' }
+        if ($LASTEXITCODE -ne 0) {
+            $cargoExit = $LASTEXITCODE
+            try {
+                $checkout = [IO.Path]::GetFullPath("$PSScriptRoot\..\..")
+                $tree = git -C $checkout ls-tree -r HEAD -- crates 2>$null
+                if ($LASTEXITCODE -eq 0) {
+                    $paths = [Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
+                    $prefix = $checkout.Replace('\', '/') + '/'
+                    foreach ($entry in $tree) {
+                        if ($entry -cmatch '\A100(?:644|755) blob [0-9a-f]{40}\t(crates/(?:[A-Za-z0-9_.-]+/)+[A-Za-z0-9_.-]+\.rs)\z') {
+                            $relative = $Matches[1]
+                            if ($relative -cmatch '/\.{1,2}/') { continue }
+                            $paths[$relative] = $relative
+                            $paths[$prefix + $relative] = $relative
+                        }
+                    }
+
+                    # Both test builds contributed messages. Report only the first mapped primary error.
+                    :diagnostics foreach ($row in $messages) {
+                        if ($row -isnot [string]) { continue }
+                        [Fixture.FileIdentity]::CheckJson($row)
+                        $record = ConvertFrom-Json -InputObject $row -AsHashtable -NoEnumerate
+                        if ($record -isnot [Collections.IDictionary] -or $record['reason'] -isnot [string] -or
+                            !$record['reason'].Equals('compiler-message')) { continue }
+                        $message = $record['message']
+                        if ($message -isnot [Collections.IDictionary] -or $message['level'] -isnot [string] -or
+                            !$message['level'].Equals('error') -or $message['spans'] -isnot [array]) { continue }
+                        foreach ($span in $message['spans']) {
+                            if ($span -isnot [Collections.IDictionary] -or $span['is_primary'] -isnot [bool] -or
+                                !$span['is_primary'] -or $span['file_name'] -isnot [string]) { continue }
+                            $line = $span['line_start']
+                            $column = $span['column_start']
+                            if (($line -isnot [int] -and $line -isnot [long]) -or $line -lt 1 -or $line -gt 99999999 -or
+                                ($column -isnot [int] -and $column -isnot [long]) -or $column -lt 1 -or $column -gt 99999999) { continue }
+                            $file = $span['file_name'].Replace('\', '/')
+                            if (!$paths.ContainsKey($file)) { continue }
+                            Write-Host ('WINDBG SERVER {0}:{1}:{2}' -f $paths[$file], $line, $column)
+                            break diagnostics
+                        }
+                    }
+                }
+            } catch {
+                # Diagnostics must not replace the original failure.
+            } finally {
+                $global:LASTEXITCODE = $cargoExit
+            }
+            throw 'Fixture server test compilation failed'
+        }
         $tests = $messages | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object {
             $_.reason -eq 'compiler-artifact' -and $_.profile.test -and $_.executable
         }
@@ -407,6 +454,7 @@ function Invoke-DisposableUser {
             if (-not [IO.Path]::IsPathFullyQualified($local) -or $local -eq $env:LOCALAPPDATA) {
                 throw 'No independent LocalAppData for fixture'
             }
+            Write-Host 'WINDBG PREPARE_INPUTS'
             New-TestInputs $inputs (Join-Path $local $FixtureRoot)
             $parameters = @{ Target = $Target; FixtureRoot = $FixtureRoot; TestSid = $sid; Commit = $env:GITHUB_SHA }
             if ($EvidenceOnly) {
@@ -442,6 +490,7 @@ try {
             foreach ($arg in '-NoProfile', '-NonInteractive', '-Command', $entry.Replace('DATA', $encoded)) {
                 $start.ArgumentList.Add($arg)
             }
+            Write-Host 'WINDBG START_SUITE'
             try { $child = [Diagnostics.Process]::Start($start) }
             catch { throw "Isolated $mode failed: start-failed" }
             $result = $null
@@ -461,6 +510,7 @@ try {
                 }
                 throw "Isolated $mode failed ($result): $kind"
             } finally { $child.Dispose() }
+            Write-Host 'WINDBG CHECK_RESULT'
             # On failure, stdout carries just the trap frame, independently of native stderr.
             if ($result -ne 0) {
                 $noise = if ($err) { 'nonempty' } else { 'empty' }
