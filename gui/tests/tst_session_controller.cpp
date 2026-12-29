@@ -5,11 +5,13 @@
 #include "session_test_data.h"
 
 #include <QJsonArray>
+#include <QPointer>
 #include <QScopeGuard>
 #include <QSignalSpy>
 #include <QTimer>
 #include <QtTest>
 
+#include <functional>
 #include <memory>
 
 using namespace Qt::StringLiterals;
@@ -197,6 +199,8 @@ private slots:
 	void aHelloWithoutTheOfferKeepsTheReattachWaiting();
 	void passesOnErrors();
 	void watcherAttachDoesNotTakeTheForeground();
+	void awaitDropsLateCompletion_data();
+	void awaitDropsLateCompletion();
 	void upgradingAWatcherKeepsTheConversation_data();
 	void upgradingAWatcherKeepsTheConversation();
 	void detachedControllerIgnoresEventsAndAttachesAgain();
@@ -530,6 +534,110 @@ void TestSessionController::watcherAttachDoesNotTakeTheForeground()
 	QCOMPARE(f.fake.requests().last().value(u"op"_s).toString(), u"attach"_s);
 	QCOMPARE(f.fake.requests().last().value(u"foreground"_s).toBool(), false);
 	QVERIFY(f.controller.isAttached());
+}
+
+void TestSessionController::awaitDropsLateCompletion_data()
+{
+	QTest::addColumn<bool>("closeOnExit");
+	QTest::newRow("late-success-during-next-wait") << false;
+	QTest::newRow("shutdown-after-timeout") << true;
+}
+
+void TestSessionController::awaitDropsLateCompletion()
+{
+	QFETCH(bool, closeOnExit);
+	auto immediate = await([]() -> QCoro::Task<std::unique_ptr<int>> { co_return std::make_unique<int>(42); }());
+	QVERIFY(immediate);
+	const auto moved = std::move(*immediate);
+	QVERIFY(moved && *moved == 42);
+
+	using WatchResult = client::Result<QList<proto::SessionInfo>>;
+	struct Probe
+	{
+		int completions = 0;
+		std::optional<WatchResult> reply;
+	};
+	const auto observe = [](QCoro::Task<WatchResult> pending, std::shared_ptr<Probe> record,
+	                        std::function<void()> onSuccess) -> QCoro::Task<WatchResult> {
+		auto result = co_await pending;
+		++record->completions;
+		record->reply = result;
+		if(result && onSuccess)
+		{
+			onSuccess();
+		}
+		co_return result;
+	};
+	const auto probe = std::make_shared<Probe>();
+	std::optional<WatchResult> timedOut;
+	{
+		Fixture f;
+		const QPointer<FakeBackend> fake(&f.fake);
+		std::function<void()> onSuccess;
+		if(!closeOnExit)
+		{
+			// Only reject the second request on a later turn, after the old continuation ran.
+			onSuccess = [fake] {
+				if(!fake || fake->requests().isEmpty())
+				{
+					return;
+				}
+				const auto next = fake->requests().last();
+				QTimer::singleShot(0, fake.data(), [fake, next] {
+					if(fake)
+					{
+						fake->fail(next, u"second request refused"_s, u"probe_rejected"_s);
+					}
+				});
+			};
+		}
+
+		const auto count = f.fake.requests().size();
+		auto task = observe(f.backend.client().watchAll(true), probe, std::move(onSuccess));
+		auto cancel = qScopeGuard([&f] { f.backend.shutdown(); });
+		QTRY_COMPARE(f.fake.requests().size(), count + 1);
+		const auto old = f.fake.requests().last();
+		QCOMPARE(old.value(u"op"_s).toString(), u"watch_all"_s);
+		QVERIFY(old.value(u"enabled"_s).toBool());
+		QVERIFY(old.value(u"id"_s).toInteger() > 0);
+
+		// The fake holds this request indefinitely; the timer is not racing a reply.
+		timedOut = refgui::test::detail::awaitResult(std::move(task), std::chrono::milliseconds::zero());
+		cancel.dismiss();
+		QVERIFY(!timedOut);
+		QCOMPARE(probe->completions, 0);
+		if(!closeOnExit)
+		{
+			f.fake.onRequest = [fake, old](const QJsonObject& request) {
+				if(fake && request.value(u"op"_s).toString() == u"watch_all" && !request.value(u"enabled"_s).toBool(true))
+				{
+					fake->respond(old, {{u"sessions"_s, QJsonArray()}});
+				}
+			};
+			const auto second = await(f.backend.client().watchAll(false));
+			f.fake.onRequest = {};
+			QCOMPARE(f.fake.requests().size(), count + 2);
+			const auto nextId = f.fake.requests().last().value(u"id"_s).toInteger();
+			QVERIFY(nextId > 0 && nextId != old.value(u"id"_s).toInteger());
+			QVERIFY(second && !second->has_value());
+			QCOMPARE(second->error().message, u"second request refused"_s);
+			QCOMPARE(second->error().code, u"probe_rejected"_s);
+			QVERIFY(second->error().serverRejected);
+		}
+	} // With no reply, the fixture destructor closes the client and resumes the old task.
+	QVERIFY(!timedOut);
+	QCOMPARE(probe->completions, 1);
+	QVERIFY(probe->reply);
+	if(closeOnExit)
+	{
+		QVERIFY(!probe->reply->has_value());
+		QCOMPARE(probe->reply->error().message, client::ConnectionClosed);
+		QVERIFY(!probe->reply->error().serverRejected);
+	}
+	else
+	{
+		QVERIFY(probe->reply->has_value() && probe->reply->value().isEmpty());
+	}
 }
 
 void TestSessionController::upgradingAWatcherKeepsTheConversation_data()
@@ -1693,7 +1801,7 @@ void TestSessionController::observerSnapshotThenBarrierAndReset()
 	// Keep the same first id so only the page generation rejects this answer.
 	f.answer(held);
 	f.fake.send(infoFrame(sid, u"idle"_s));
-	// Fail a missing reply while await's stack-bound result and event loop still exist.
+	// For this page only, shut down early if its reply goes missing.
 	QTimer deadline;
 	deadline.setSingleShot(true);
 	connect(&deadline, &QTimer::timeout, &f.backend, &Backend::shutdown);
