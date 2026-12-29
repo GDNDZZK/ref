@@ -2068,6 +2068,11 @@ pub(crate) mod tests {
     // fresh read transaction, and close the fixture connection before returning.
     fn switch_disk(hub: &FixtureHub, sid: &str) -> Rows {
         assert!(hub.store.flush().is_ok(), "switch FIFO");
+        switch_read(hub, sid)
+    }
+
+    // Safe while the DB thread is parked: no access to the Store FIFO.
+    fn switch_read(hub: &FixtureHub, sid: &str) -> Rows {
         let pending = PendingDb { hub, db: Some(hub.connect()) };
         let db = pending.db.as_ref().expect("switch reader");
         assert!(db.busy_timeout(Duration::from_millis(500)).is_ok(), "switch busy limit");
@@ -2351,6 +2356,280 @@ pub(crate) mod tests {
         }
         assert_eq!(results, [Reopened, Reopened, Reopened, Reopened],
             "Shared B/BC, TextOnly B/BC");
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum SwitchCut { Batch, Staged, Close, Held, Cancel, Timeout }
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum OrderResult { Verified, BindingRejected, Invalid }
+
+    // Both event prefixes must be complete before the DB can commit B or C.
+    async fn ordered_switch(
+        hub: &FixtureHub, s: &Arc<Session>, conn: &Arc<Conn>, base: &Arc<TextBase>,
+        previous: &Frozen, agent: &str,
+    ) -> Frozen {
+        use serde_json::json;
+        let req = Request::SetAgent { session_id: s.id.clone(), agent: agent.into() };
+        let reply = crate::api::handle(hub, conn, req).await.ok().expect("ordered switch entry");
+        let next = switch_live(hub, s, conn, base, agent, true);
+        let first = agent == "worker";
+        check_switch_note(previous, &next, first);
+        let info = s.info();
+        let events = switch_events(conn, &s.id);
+        assert!(!base.conflicted() && reply["session"] == json!(info)
+            && matches!(events.as_slice(), [SessionEvent::Message { message }, rest @ ..]
+                if json!(message) == json!(next.messages[2]) && rest.len() == 1 + usize::from(first)
+                    && rest.iter().all(|e| matches!(e, SessionEvent::Info { info: i } if i == &info))),
+            "ordered switch delivery");
+        next
+    }
+
+    async fn switch_order_case(clock: Arc<CleanupClock>, text_only: bool, cut: SwitchCut) -> OrderResult {
+        use serde_json::json;
+        use SwitchCut::*;
+        let (mut hub, s, conn) = switch_fixture(text_only).await;
+        hub.owner.clock = clock;
+        let mut retain = RetainOnLoss { busy: &hub.owner.busy, pending: true };
+        let probe = Probe::install(&hub, None);
+        let path = &hub.store.path;
+        let gate = |point| arm(path, &s.id, point);
+        let exit = gate(FP::WatchExit);
+        let base = s.lock().text_base.clone();
+        let mut notice = base.wait_conflict();
+        let a = switch_live(&hub, &s, &conn, &base, "build", false);
+        let seed = switch_disk(&hub, &s.id);
+        assert!(a.messages.len() == 2 && matches_rows(&seed, &a) && !base.conflicted()
+            && futures_util::poll!(&mut notice).is_pending(), "ordered seed");
+
+        let queued = gate(FP::CheckedQueued);
+        let checked = gate(FP::CheckedStart);
+        let check = gate(FP::BeforeCheck);
+        let answer = if matches!(cut, Held | Cancel | Timeout) { pause(path, &s.id, FP::BeforeAnswer) }
+            else { gate(FP::BeforeAnswer) };
+        let answered = gate(FP::Answered);
+        let receipts = || [queued.count(), checked.count(), check.count(), answer.count(), answered.count()];
+        let skipped = gate(FP::LiveSkipped);
+        let binding = gate(FP::BindingRejected);
+        let live = gate(FP::LiveStart);
+        let (c, rows, rejected) = {
+            let staged = if cut == Staged { pause(path, &s.id, FP::Staged) } else { gate(FP::Staged) };
+            let first = (cut != Staged).then(|| pause(path, "", FP::FirstReceived));
+            let stop = first.as_ref().unwrap_or(&staged);
+            let committed = pause(path, &s.id, FP::Committed);
+            let cleaned = gate(FP::AfterCleanup);
+            let counts = || [skipped.count(), live.count(), staged.count(), committed.count(),
+                cleaned.count(), binding.count()];
+            let b = ordered_switch(&hub, &s, &conn, &base, &a, "worker").await;
+            let n = usize::from(cut == Staged);
+            assert!(stop.reached(SESSION_STOP_WAIT / 2) && stop.count() == 1
+                && counts() == [0, n, n, 0, 0, 0], "ordered B cut");
+            let c = ordered_switch(&hub, &s, &conn, &base, &b, "review").await;
+            assert!(switch_read(&hub, &s.id) == seed && stop.reached(Duration::ZERO) && stop.count() == 1
+                && counts() == [0, n, n, 0, 0, 0] && receipts() == [0; 5], "ordered C before release");
+            stop.release();
+
+            // The first COMMIT is visible to a fresh reader, but the DB thread
+            // cannot publish it or start a subsequent command until released.
+            assert!(committed.reached(SESSION_STOP_WAIT / 2) && stop.reached(Duration::ZERO), "first COMMIT");
+            let initial = switch_read(&hub, &s.id);
+            let skip = skipped.count();
+            assert!(skip <= 1 && counts() == [skip, 1, 1, 1, 0, 0] && !base.conflicted()
+                && matches_rows(&initial, if skip == 1 { &c } else { &b }) && initial[1..3] == seed[1..]
+                && live.at() <= staged.at() && staged.at() <= committed.at(), "ordered first disk");
+            if skip == 1 {
+                assert!(cut != Staged && skipped.at() <= live.at(), "ordered skipped B");
+            }
+            if let Some(first) = &first { assert!(first.count() == 1, "ordered batch drain"); }
+            drop(first); // do not count the later FIFO barrier as another batch
+            committed.release();
+            let rows = switch_disk(&hub, &s.id);
+            let rejected = base.conflicted();
+            assert!(committed.reached(Duration::ZERO) && staged.reached(Duration::ZERO)
+                && receipts() == [0; 5], "ordered save boundary");
+            if rejected {
+                // B is known committed. Only r changed among the retained rows;
+                // C ran once and failed *inside* the binding comparison.
+                assert!(cut == Staged && counts() == [0, 2, 1, 1, 2, 1] && rows == initial
+                    && committed.at() <= cleaned.at() && cleaned.at() <= binding.at(), "ordered rejected C");
+            } else {
+                // On this parent same-batch C is the sole execution. A future
+                // non-coalescible rewrite must instead commit B and C separately,
+                // not merely run two ordinary saves or skip a staged B.
+                let writes = 2 - skip;
+                assert!(counts() == [skip, 1, writes, writes, writes, 0] && matches_rows(&rows, &c)
+                    && rows[1..3] == seed[1..] && rows[3][..3] == initial[3][..3]
+                    && (skip == 0 || rows == initial), "ordered committed C");
+            }
+            (c, rows, rejected)
+        };
+        let kept = || {
+            let draft = switch_live(&hub, &s, &conn, &base, "review", true);
+            assert!(matches!(hub.loadable_session(&s.id), Ok(Some(now)) if Arc::ptr_eq(&s, &now))
+                && draft.info == c.info && json!(draft.messages) == json!(c.messages)
+                && draft.reported == c.reported && draft.context_notice == c.context_notice, "ordered lost C");
+        };
+        kept();
+        let close = || Request::Close { session_id: s.id.clone() };
+        let mut exits = 1;
+        if rejected {
+            exit.wait().await;
+            assert!(matches!(switch_events(&conn, &s.id).as_slice(),
+                [SessionEvent::Error { text }] if text == SAVE_CONFLICT), "ordered C notice");
+            let refused = crate::api::handle(&hub, &conn, close()).await;
+            assert!(refused.is_err_and(|e| e.message == SAVE_CONFLICT && e.code.is_none())
+                && switch_disk(&hub, &s.id) == rows && receipts() == [0; 5] && binding.count() == 1
+                && live.count() == 2 && skipped.count() == 0, "ordered rejected Close");
+            kept();
+        } else {
+            assert!(exit.count() == 0 && futures_util::poll!(&mut notice).is_pending()
+                && switch_events(&conn, &s.id).is_empty() && hub.store.check_text_save(base.clone()).is_ok()
+                && !base.conflicted(), "ordered pre-Close C");
+        }
+
+        if matches!(cut, Close | Held | Cancel | Timeout) {
+            let late = matches!(cut, Cancel | Timeout);
+            let prior = skipped.count();
+            let staged = gate(FP::Staged);
+            let committed = gate(FP::Committed);
+            let cleaned = gate(FP::AfterCleanup);
+            let saved = || staged.count() == 1 && committed.count() == 1 && cleaned.count() == 1
+                && binding.count() == 0 && skipped.count() == prior && live.count() == 1;
+            let mut closed = c.clone();
+            let mut before = None;
+            let (h, client, req) = (Arc::clone(&hub), conn.clone(), close());
+            let mark = hub.task();
+            let t0 = Instant::now();
+            let short = SESSION_STOP_WAIT / 2;
+            let early = t0 + short;
+            let mut work = tokio::spawn(async move {
+                let result = crate::api::handle(&h, &client, req).await;
+                (Instant::now(), result)
+            });
+            let mut d = early;
+            if cut != Close {
+                assert!(answer.seen_before(1, early).await && queued.seen_before(1, early).await
+                    && receipts() == [1, 1, 1, 1, 0] && hub.loadable_session(&s.id).is_err()
+                    && saved() && !base.conflicted() && !work.is_finished(), "ordered pending receipt");
+                {
+                    let st = s.lock();
+                    assert!(registered(&hub, &s) && st.closed && st.info.closed_at.is_some()
+                        && st.info.attached == 1 && Arc::ptr_eq(&st.text_base, &base)
+                        && memory_matches(&st, &c, false), "ordered temporary close");
+                    closed.info.closed_at = st.info.closed_at;
+                }
+                let raw = switch_read(&hub, &s.id);
+                assert!(matches_rows(&raw, &closed) && raw[1..] == rows[1..] && conn.lock().fg.contains(&s.id)
+                    && switch_events(&conn, &s.id).is_empty() && !work.is_finished() && Instant::now() < early,
+                    "ordered early unload");
+                before = Some(raw);
+                if late {
+                    // Wait for a draft failure, not a reply from the parked DB.
+                    // The timeout case uses Close's own deadline, never abort().
+                    if cut == Cancel { work.abort(); }
+                    let limit = if cut == Timeout { early + SESSION_STOP_WAIT } else { early };
+                    assert!(exit.seen_before(1, limit).await, "ordered draft failure");
+                    while !work.is_finished() && Instant::now() < limit { tokio::task::yield_now().await; }
+                    assert!(work.is_finished() && base.conflicted() && Instant::now() < limit
+                        && matches!(switch_events(&conn, &s.id).as_slice(),
+                            [SessionEvent::Error { text }] if text == SAVE_CONFLICT), "ordered draft restore");
+                    kept();
+                    if cut == Timeout { d = Instant::now() + short; }
+                }
+                assert!(answer.reached(Duration::ZERO) && answered.count() == 0, "ordered premature answer");
+                answer.release();
+            }
+            let joined = reap_before(&mut work, mark, d).await.expect("ordered Close driver");
+            let ret = match (cut, joined) {
+                (Cancel, Err(e)) if e.is_cancelled() => None,
+                (Timeout, Ok((at, Err(e)))) if e.message == SAVE_CONFLICT && e.code.is_none()
+                    && at >= t0 + SESSION_STOP_WAIT => Some(at),
+                (Close | Held, Ok((at, Ok(v)))) if v == json!({}) => Some(at),
+                _ => panic!("ordered Close outcome"),
+            };
+            assert!(answered.seen_before(1, d).await && final_probe::fence(&hub.store, &s.id, d) == Ok(true)
+                && receipts() == [1; 5] && saved() && answer.reached(Duration::ZERO), "ordered Close receipt");
+            // CheckedQueued is after send, Answered after the reply attempt.
+            // Neither is ordered against the other thread's next instruction.
+            let sent = queued.at();
+            let start = checked.at();
+            let end = answered.at();
+            assert!(t0 <= sent && sent < early && t0 <= start && start <= staged.at()
+                && staged.at() <= committed.at() && committed.at() <= check.at() && check.at() <= cleaned.at()
+                && cleaned.at() <= answer.at() && answer.at() < early && answer.at() <= end && end < d
+                && ret.is_none_or(|at| sent <= at && answer.at() <= at && at < d && (!late || at <= end)),
+                "ordered Close interval");
+            if late {
+                // Dropping the Close waiter can detach its blocking receipt job.
+                // A joined sentinel behind it in this private single-slot pool
+                // and release of SaveWait's base are separate from Answered.
+                let mark = hub.task();
+                let mut sentinel = tokio::task::spawn_blocking(|| ());
+                assert!(matches!(reap_before(&mut sentinel, mark, d).await, Some(Ok(())))
+                    && Arc::strong_count(&base) == 2, "ordered receipt retirement");
+                kept();
+                assert!(base.conflicted() && exit.count() == 1, "ordered late answer cleared failure");
+            } else {
+                assert!(hub.session(&s.id).is_none() && !conn.lock().subscribed_to(&s.id)
+                    && !base.conflicted() && matches!(switch_events(&conn, &s.id).as_slice(),
+                        [SessionEvent::Closed]), "ordered confirmed Close");
+                let st = s.lock();
+                assert!(st.closed && Arc::ptr_eq(&st.text_base, &base) && st.info.closed_at.is_some(),
+                    "ordered retired generation");
+                closed.info.closed_at = st.info.closed_at;
+            }
+            let after = switch_read(&hub, &s.id);
+            assert!(matches_rows(&after, &closed) && after[1..] == rows[1..]
+                && before.is_none_or(|raw| raw == after), "ordered Close disk");
+            if !late {
+                let new = switch_attach(&hub, &conn, &s, &c).await;
+                let fresh = new.lock().text_base.clone();
+                assert!(!Arc::ptr_eq(&new, &s) && !Arc::ptr_eq(&fresh, &base) && !fresh.conflicted()
+                    && !base.conflicted() && probe.count(Point::WorkerDone) == 2, "ordered reopened C");
+                exits = 2;
+            }
+        }
+
+        let conflict = rejected || matches!(cut, Cancel | Timeout);
+        if conflict {
+            assert!(matches!(tokio::time::timeout(SESSION_STOP_WAIT, &mut notice).await, Ok(true))
+                && base.conflicted() && exit.count() == 1, "ordered conflict");
+        } else {
+            assert!(exit.count() == 0 && !base.conflicted() && futures_util::poll!(&mut notice).is_pending(),
+                "ordered premature watcher exit");
+        }
+        assert!(switch_events(&conn, &s.id).is_empty(), "ordered event tail");
+        hub.remove_conn(conn.id);
+        let d = hub.owner.clock.deadline();
+        hub.shutdown.cancel();
+        assert!(exit.seen_before(exits, d).await && probe.count(Point::WatchEnter) == exits - 1
+            && probe.count(Point::WatchReady) == usize::from(conflict)
+            && probe.count(Point::WatchDone) == usize::from(conflict) && !probe.expired.load(SeqCst),
+            "ordered watcher retirement");
+        retain.pending = false;
+        if rejected { OrderResult::BindingRejected } else { OrderResult::Verified }
+    }
+
+    #[tokio::test]
+    async fn switch_batch_and_close_order() {
+        use SwitchCut::*;
+        let mut failures = Vec::new();
+        for text_only in [false, true] {
+            for cut in [Batch, Staged, Close, Held, Cancel, Timeout] {
+                // Construct and retire each owner inside its own driver. A red
+                // staged rewrite must not suppress the independent Close cases.
+                let result = tokio::task::spawn_blocking(move || {
+                    let mut result = OrderResult::Invalid;
+                    let out = &mut result;
+                    run_driven(1, |clock| async move {
+                        *out = switch_order_case(clock, text_only, cut).await;
+                    });
+                    result
+                }).await.unwrap_or(OrderResult::Invalid);
+                if result != OrderResult::Verified { failures.push((text_only, cut, result)); }
+            }
+        }
+        assert!(failures.is_empty(), "switch order (text_only, cut, outcome): {failures:?}");
     }
 
     pub(crate) const BUSY: &str = "Session changed or busy. Please retry.";

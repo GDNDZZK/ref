@@ -1366,7 +1366,10 @@ fn db_thread(data_dir: &Path, path: &Path, rx: mpsc::Receiver<Cmd>, needs_check:
                 continue;
             };
             match c {
-                Cmd::Save(_) | Cmd::SaveLive(..) if skip => {}
+                Cmd::Save(_) | Cmd::SaveLive(..) if skip => {
+                    #[cfg(test)]
+                    if let Cmd::SaveLive(p, _) = &c { hit(path, &p.info.id, P::LiveSkipped); }
+                }
                 cmd @ (Cmd::Save(_) | Cmd::SaveLive(..) | Cmd::SaveChecked(..)) => {
                     let (p, base, reply) = match cmd {
                         Cmd::Save(p) => (p, None, None),
@@ -2191,7 +2194,12 @@ fn stage_save(tx: &rusqlite::Transaction<'_>, p: &Persisted, base: Option<&TextB
             // Preserve the public full-history editor contract for a unique
             // same-position row only. Live writers always supply their base.
             let edit = base.is_none() && w == 0 && seq == idx as u64;
-            ensure(edit || same_live_binding(m, &p.messages[idx]))?;
+            let accepted = edit || same_live_binding(m, &p.messages[idx]);
+            #[cfg(test)]
+            if !accepted {
+                final_probe::hit(Path::new(tx.path().unwrap_or_default()), sid, final_probe::Point::BindingRejected);
+            }
+            ensure(accepted)?;
         }
         Ok(())
     };
@@ -4008,6 +4016,7 @@ pub(crate) mod final_probe {
         BeforeCheck, BeforeAnswer, Answered, Flush, Delete, Start, Settled, WaitingRun,
         Received, Skipped, Flushed, WatchExit, BeforeCleanup, AfterCleanup, Aborted,
         FlushQueued, AwaitSave, AwaitBarrier, WorkerReturned,
+        LiveSkipped, BindingRejected,
     }
 
     pub(crate) struct WorkerEnd(pub(crate) PathBuf);
