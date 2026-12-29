@@ -281,7 +281,7 @@ pub async fn get_or_load(hub: &Arc<Hub>, id: &str) -> Result<Arc<Session>, Strin
 async fn get_or_load_in(
     hub: &Arc<Hub>, id: &str, owner: Option<&SidLease>,
 ) -> Result<Arc<Session>, String> {
-    let ticket = hub.load_ticket(id);
+    let ticket = hub.load_ticket(id)?;
     if let Some(s) = hub.loadable_for(id, owner)? {
         return loaded(hub, s, owner);
     }
@@ -298,7 +298,7 @@ async fn get_or_load_in(
         })
         .await
         .map_err(|_| SESSION_GONE)?
-        .map_err(|_| "Session not found or history unavailable.")?;
+        .map_err(|_| crate::hub::LOAD_UNAVAILABLE)?;
     #[cfg(test)]
     crate::hub::tests::pause_at("read-history");
     if let Some(s) = hub.loadable_for(id, owner)? {
@@ -1350,11 +1350,11 @@ pub(crate) mod tests {
         check();
         assert!(locked);
         close_session(&hub, &s).await;
-        let stale = hub.load_ticket(&s.id);
+        let stale = hub.load_ticket(&s.id).ok().expect("ticket");
         let deleting = hub.begin_delete(&s.id).unwrap_or_else(|_| panic!("delete"));
         assert!(get_or_load(&hub, &s.id).await.is_err());
         assert!(hub.install_loaded(s.clone(), &stale).is_err());
-        let during = hub.load_ticket(&s.id);
+        let during = hub.load_ticket(&s.id).ok().expect("ticket");
         drop(deleting);
         assert!(hub.install_loaded(s.clone(), &during).is_err());
         let reopened = get_or_load(&hub, &s.id).await.unwrap_or_else(|_| panic!("load"));

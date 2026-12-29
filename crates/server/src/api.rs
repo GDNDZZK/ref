@@ -541,6 +541,9 @@ pub async fn handle(hub: &Arc<Hub>, conn: &Arc<Conn>, req: Request) -> Reply {
         }
         Request::SetPinned { session_id, pinned } => {
             let edit = hub.update.session_edit()?;
+            if !crate::store::valid_id(&session_id) {
+                return Err("Invalid session id".into());
+            }
             let pinned_at = pinned.then(ref_proto::now_ms);
             if let Some(s) = hub.session(&session_id) {
                 let info = {
@@ -615,6 +618,9 @@ pub async fn handle(hub: &Arc<Hub>, conn: &Arc<Conn>, req: Request) -> Reply {
         } => undo(hub, conn, session_id, message_id).await,
         Request::Close { session_id } => {
             let edit = hub.update.session_edit()?;
+            if !crate::store::valid_id(&session_id) {
+                return Err("Invalid session id".into());
+            }
             let s = live(hub, &session_id)?;
             crate::ops::close_in_edit(hub, &s, &edit).await?;
             Ok(json!({}))
@@ -1193,6 +1199,9 @@ async fn attach<T>(
         return Err("Connection closed.".into());
     }
     let _edit = hub.update.session_edit()?;
+    if !crate::store::valid_id(&session_id) {
+        return Err(crate::hub::LOAD_UNAVAILABLE.into());
+    }
     let s = if readonly {
         live(hub, &session_id)?
     } else {
