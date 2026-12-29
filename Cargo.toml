@@ -62,7 +62,7 @@ unicode-width = "0.2"
 libc = "0.2"
 windows-sys = "0.61"
 tracing = "0.1"
-rusqlite = { version = "0.41", features = ["bundled"] }
+rusqlite = { version = "0.41", features = ["bundled", "fallible_uint"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 dom_query = "0.29"
 dom_smoothie = "0.19"
