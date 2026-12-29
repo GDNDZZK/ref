@@ -623,6 +623,11 @@ fn finish_run(hub: &Arc<Hub>, s: &Arc<Session>, id: u64, completed: bool) {
             start_run_locked(hub, s, &mut st);
         }
     }
+    #[cfg(test)]
+    {
+        use crate::store::final_probe::{hit, Point};
+        hit(&hub.store.path, &s.id, Point::BeforeFinishPersist);
+    }
     crate::ops::persist(hub, s);
 }
 

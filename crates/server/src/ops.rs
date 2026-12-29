@@ -2632,6 +2632,184 @@ pub(crate) mod tests {
         assert!(failures.is_empty(), "switch order (text_only, cut, outcome): {failures:?}");
     }
 
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum DeliveryCut { IdleC, BusyC, BackToA }
+
+    async fn delivery_case(text_only: bool, cut: DeliveryCut) {
+        use crate::session::MidLocation;
+        use futures_util::FutureExt;
+        use serde_json::json;
+        use std::panic::AssertUnwindSafe;
+        use tokio::sync::oneshot;
+        use DeliveryCut::*;
+
+        let (hub, s, conn) = switch_fixture(text_only).await;
+        let mut retain = RetainOnLoss { busy: &hub.owner.busy, pending: true };
+        let base = s.lock().text_base.clone();
+        let mut notice = base.wait_conflict();
+        let a = switch_live(&hub, &s, &conn, &base, "build", false);
+        let seed = switch_disk(&hub, &s.id);
+        assert!(a.messages.len() == 2 && matches_rows(&seed, &a) && !base.conflicted()
+            && futures_util::poll!(&mut notice).is_pending(), "delivery seed");
+        let probe = Probe::install(&hub, None);
+        let gate = |point| arm(&hub.store.path, &s.id, point);
+        let exit = gate(FP::WatchExit);
+        let stop = pause(&hub.store.path, &s.id, FP::BeforeFinishPersist);
+        let writes = [FP::LiveStart, FP::Staged, FP::Committed, FP::AfterCleanup].map(gate);
+        let excluded = [FP::LiveSkipped, FP::BindingRejected, FP::CheckedQueued, FP::CheckedStart].map(gate);
+        let saved = |n| writes.each_ref().map(Gate::count) == [n; 4]
+            && excluded.iter().all(|g| g.count() == 0) && !base.conflicted() && exit.count() == 0;
+
+        // start_custom_run detaches its task. On a private current-thread runtime
+        // the driver cannot poll `left` again until the sending poll (including
+        // RunGuard::finish) returns. Check task retirement *before* shutdown.
+        let (ready, started) = oneshot::channel();
+        let (finish, resume) = oneshot::channel::<()>();
+        let (h, x) = (Arc::clone(&hub), s.clone());
+        let mark = hub.task();
+        let mut driver = tokio::task::spawn_blocking(move || run_driven(1, |_| async move {
+            let (leaving, left) = oneshot::channel();
+            let metrics = tokio::runtime::Handle::current().metrics();
+            assert!(crate::engine::start_custom_run(&h, &x, move |_, session, _| async move {
+                let id = session.lock().run.as_ref().expect("delivery run").id;
+                let _ = ready.send(id);
+                let released = matches!(tokio::time::timeout(SESSION_STOP_WAIT, resume).await, Ok(Ok(())));
+                let _ = leaving.send(released);
+            }).is_ok() && metrics.num_alive_tasks() == 1, "delivery start");
+            assert!(matches!(tokio::time::timeout(SESSION_STOP_WAIT * 2, left).await, Ok(Ok(true)))
+                && metrics.num_alive_tasks() == 0, "delivery task exit");
+        }));
+
+        let held = AssertUnwindSafe(async {
+            let id = tokio::time::timeout(SESSION_STOP_WAIT, started).await.ok()
+                .and_then(Result::ok).expect("delivery ready");
+            let capture = |agent: &str, busy: bool| {
+                let st = s.lock();
+                let info = st.info.clone();
+                let status = if busy { SessionStatus::Busy } else { SessionStatus::Idle };
+                assert!(registered(&hub, &s) && info.live && info.id == s.id && info.attached == 1
+                    && info.agent == agent && st.agent_switch.is_some() == (agent != "build")
+                    && st.last_run_id == Some(id) && st.run.as_ref().map(|r| r.id) == busy.then_some(id)
+                    && info.busy_since.is_some() == busy && info.status == status && info.last_error.is_none() && !st.closed
+                    && info.closed_at.is_none() && info.model == a.info.model && !st.model_explicit,
+                    "delivery session");
+                assert!(Arc::ptr_eq(&st.text_base, &base) && st.window_start_seq == 0 && base.floor() == 0
+                    && base.id_floor() == 0 && !st.history_barrier && st.dup_anchor.is_none()
+                    && st.queue.is_empty() && !update_held(&hub, &s, &st) && st.messages.iter().enumerate()
+                        .all(|(i, m)| st.unique_mid(&m.id) == Some(MidLocation::Message(i))), "delivery positions");
+                let mut frozen = a.clone();
+                frozen.info = info.clone();
+                frozen.info.live = false;
+                frozen.info.attached = 0;
+                frozen.info.status = SessionStatus::Idle;
+                frozen.info.busy_since = None;
+                frozen.messages = st.messages.clone();
+                assert!(st.reported == a.reported && st.context_notice == a.context_notice, "delivery flags");
+                (info, frozen)
+            };
+            let info_only = |want: &SessionInfo| matches!(switch_events(&conn, &s.id).as_slice(),
+                [SessionEvent::Info { info }] if info == want);
+            let (start, initial) = capture("build", true);
+            assert!(info_only(&start) && matches_rows(&seed, &initial) && saved(0), "delivery busy");
+            let last = match cut { IdleC => "worker", BusyC => "review", BackToA => "build" };
+            let mut pending = seed.clone();
+            let n = if cut == IdleC { 1 } else { 2 };
+            for (i, &agent) in ["worker", last][..n].iter().enumerate() {
+                let req = Request::SetAgent { session_id: s.id.clone(), agent: agent.into() };
+                let reply = crate::api::handle(&hub, &conn, req).await.ok().expect("delivery busy switch");
+                let (info, draft) = capture(agent, true);
+                assert!(reply["session"] == json!(info) && info_only(&info) && info.busy_since == start.busy_since
+                    && json!(draft.messages) == json!(a.messages), "delivery pending only");
+                pending = switch_disk(&hub, &s.id);
+                assert!(matches_rows(&pending, &draft) && pending[1..] == seed[1..] && saved(i + 1)
+                    && stop.count() == 0, "delivery selection commit");
+            }
+
+            let entries = probe.count(Point::PersistEnter);
+            assert!(finish.send(()).is_ok() && stop.reached(SESSION_STOP_WAIT / 2), "delivery finish cut");
+            let (idle, delivered) = capture(last, false);
+            let events = switch_events(&conn, &s.id);
+            let tail = if cut == BackToA {
+                assert!(json!(delivered.messages) == json!(a.messages), "delivery cancelled pending");
+                events.as_slice()
+            } else {
+                check_switch_note(&a, &delivered, true);
+                let mut busy = idle.clone();
+                busy.status = SessionStatus::Busy;
+                busy.busy_since = start.busy_since;
+                let [SessionEvent::Message { message }, SessionEvent::Info { info }, rest @ ..] = events.as_slice()
+                    else { panic!("delivery reminder prefix") };
+                assert!(json!(message) == json!(delivered.messages[2]) && info == &busy, "delivery new reminder");
+                rest
+            };
+            assert!(matches!(tail, [SessionEvent::Info { info: x }, SessionEvent::Info { info: y }]
+                if x == &idle && y == &idle), "delivery idle events");
+            // Only the run is parked, never the Store. Drain even here to rule
+            // out an already sent (but not yet executed) save containing r.
+            assert!(switch_disk(&hub, &s.id) == pending && saved(n) && probe.count(Point::PersistEnter) == entries
+                && stop.count() == 1 && stop.reached(Duration::ZERO), "delivery before any reminder send");
+
+            let (want, rows) = if cut == IdleC {
+                let req = Request::SetAgent { session_id: s.id.clone(), agent: "review".into() };
+                let reply = crate::api::handle(&hub, &conn, req).await.ok().expect("delivery idle switch");
+                let (info, c) = capture("review", false);
+                check_switch_note(&delivered, &c, false);
+                assert!(reply["session"] == json!(info) && matches!(switch_events(&conn, &s.id).as_slice(),
+                    [SessionEvent::Message { message }, SessionEvent::Info { info: i }]
+                        if json!(message) == json!(c.messages[2]) && i == &info), "delivery rewrite events");
+                let rows = switch_disk(&hub, &s.id);
+                assert!(matches_rows(&rows, &c) && rows[1..3] == seed[1..], "delivery C first on disk");
+                (c, rows)
+            } else {
+                (delivered, pending)
+            };
+            assert!(saved(2) && stop.reached(Duration::ZERO) && !driver.is_finished(), "delivery held");
+            (id, want, rows, probe.count(Point::PersistEnter))
+        }).catch_unwind().await;
+
+        // Also unblock and actually collect the driver on a failed handshake.
+        stop.release();
+        join_driver(&mut driver, mark, &hub.owner.clock, || stop.release()).await;
+        let (id, want, before, entries) = held.unwrap_or_else(|e| std::panic::resume_unwind(e));
+        let rows = switch_disk(&hub, &s.id);
+        assert!(stop.count() == 1 && stop.reached(Duration::ZERO) && probe.count(Point::PersistEnter) == entries + 1
+            && saved(3) && matches_rows(&rows, &want) && rows[1..3] == seed[1..]
+            && (cut == BusyC || rows == before), "delivery relocked save");
+        {
+            let mut info = want.info.clone();
+            info.live = true;
+            info.attached = 1;
+            let st = s.lock();
+            assert!(registered(&hub, &s) && Arc::ptr_eq(&st.text_base, &base) && st.last_run_id == Some(id)
+                && st.info == info && !st.closed && st.agent_switch.is_some() == (cut != BackToA)
+                && memory_matches(&st, &want, false), "delivery retained draft");
+        }
+        assert!(conn.lock().fg.contains(&s.id), "delivery foreground");
+        assert!(switch_events(&conn, &s.id).is_empty() && futures_util::poll!(&mut notice).is_pending()
+            && hub.store.check_text_save(base.clone()).is_ok() && !base.conflicted(), "delivery final check");
+        hub.remove_conn(conn.id);
+        let d = hub.owner.clock.deadline();
+        hub.shutdown.cancel();
+        assert!(exit.seen_before(1, d).await && probe.count(Point::WatchEnter) == 0
+            && probe.count(Point::WatchReady) == 0 && probe.count(Point::WatchDone) == 0
+            && !probe.expired.load(SeqCst), "delivery watcher retirement");
+        retain.pending = false;
+    }
+
+    #[tokio::test]
+    async fn delivered_before_finish_persist() {
+        use futures_util::FutureExt;
+        use DeliveryCut::*;
+        let mut failures = Vec::new();
+        for text_only in [false, true] {
+            for cut in [IdleC, BusyC, BackToA] {
+                let case = std::panic::AssertUnwindSafe(delivery_case(text_only, cut));
+                if case.catch_unwind().await.is_err() { failures.push((text_only, cut)); }
+            }
+        }
+        assert!(failures.is_empty(), "delivery (text_only, cut): {failures:?}");
+    }
+
     pub(crate) const BUSY: &str = "Session changed or busy. Please retry.";
     pub(crate) type PausedClose = crate::hub::tests::Paused<Result<(), String>>;
 

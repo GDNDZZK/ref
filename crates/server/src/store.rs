@@ -4016,7 +4016,7 @@ pub(crate) mod final_probe {
         BeforeCheck, BeforeAnswer, Answered, Flush, Delete, Start, Settled, WaitingRun,
         Received, Skipped, Flushed, WatchExit, BeforeCleanup, AfterCleanup, Aborted,
         FlushQueued, AwaitSave, AwaitBarrier, WorkerReturned,
-        LiveSkipped, BindingRejected,
+        LiveSkipped, BindingRejected, BeforeFinishPersist,
     }
 
     pub(crate) struct WorkerEnd(pub(crate) PathBuf);
@@ -4060,7 +4060,8 @@ pub(crate) mod final_probe {
 
     pub(crate) fn pause(path: &Path, sid: &str, point: Point) -> Gate {
         assert!(matches!(point, Point::FirstReceived | Point::LiveStart | Point::Staged
-            | Point::Committed | Point::BeforeCheck | Point::BeforeAnswer | Point::Flush));
+            | Point::Committed | Point::BeforeCheck | Point::BeforeAnswer | Point::Flush
+            | Point::BeforeFinishPersist));
         register(path, sid, point, true)
     }
 
