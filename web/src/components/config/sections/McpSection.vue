@@ -360,8 +360,9 @@ function writeCommandList(name: string, items: readonly string[], source: Comman
     args.some((arg, index) => arg !== items[index + 1])
   if (changed && subEditorScope.hasHost) commandSources.set(name, source)
   commandDrafts.delete(name)
-  let next = setAt(currentDoc(), ['mcp', name, 'args'], undefined)
-  next = setAt(next, ['mcp', name, 'command'], [...items])
+  // Deleting the only field first would prune and reappend the server or even mcp.
+  let next = setAt(currentDoc(), ['mcp', name, 'command'], [...items])
+  next = setAt(next, ['mcp', name, 'args'], undefined)
   emitDoc(next)
 }
 
@@ -443,8 +444,8 @@ function allowEmptyEnvironment(name: string, canRename: () => boolean): boolean 
 
 function writeEnvironment(name: string, map: Record<string, string>): void {
   if (!hasServer(name, 'local')) return
-  let next = setAt(currentDoc(), ['mcp', name, 'env'], undefined)
-  next = setAt(next, ['mcp', name, 'environment'], Object.keys(map).length > 0 ? map : undefined)
+  let next = setAt(currentDoc(), ['mcp', name, 'environment'], Object.keys(map).length > 0 ? map : undefined)
+  next = setAt(next, ['mcp', name, 'env'], undefined)
   emitDoc(next)
 }
 
