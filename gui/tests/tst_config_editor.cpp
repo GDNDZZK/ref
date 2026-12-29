@@ -829,10 +829,49 @@ struct BodyFixture : EvidenceFixture
 	const QString saveOp = u"save_config_file"_s;
 	const QJsonObject spawn = withKind(pinAt({u"agent"_s, u"a"_s, u"can_spawn"_s}, u"A"_s), u"added"_s);
 
+	// Count arrivals, not calls to answer() (a held request enters it twice). This
+	// direct read orders the socket without installing a new editor baseline.
+	void checkPreviewArrival(qsizetype before, qsizetype previews, qsizetype saves, qsizetype expected)
+	{
+		QVERIFY(!editor.isBusy() && editor.resetReview().isEmpty() && !stub.m_heldPreview);
+		const auto raw = editor.rawText();
+		const auto marks = editor.subscriptionChanges();
+		const auto version = editor.draftSerial();
+		const auto revision = editor.revision();
+		const bool editable = editor.canEdit();
+		const bool undo = editor.canUndoReset(), redo = editor.canRedoReset(), dirty = editor.isDirty();
+		barrier();
+		const auto& requests = fake.requests();
+		QCOMPARE(requests.size(), before + expected + 1);
+		QCOMPARE(calls(previewOp), previews + expected);
+		QCOMPARE(calls(saveOp), saves);
+		for(qsizetype i = before; i < before + expected; ++i)
+		{
+			const auto& request = requests.at(i);
+			QCOMPARE(request.value(u"op"_s).toString(), previewOp);
+			QCOMPARE(request.value(u"file"_s).toString(), file);
+			QCOMPARE(request.value(u"expected_revision"_s).toString(), stub.revision(file));
+		}
+		const auto& read = requests.last();
+		QCOMPARE(read.value(u"op"_s).toString(), u"get_config_files"_s);
+		QCOMPARE(read.value(u"file"_s).toString(), file);
+		QVERIFY(!read.contains(u"cwd"_s));
+		QVERIFY(!editor.isBusy() && editor.resetReview().isEmpty());
+		QCOMPARE(editor.rawText(), raw);
+		QCOMPARE(editor.subscriptionChanges(), marks);
+		QCOMPARE(editor.draftSerial(), version);
+		QCOMPARE(editor.revision(), revision);
+		QCOMPARE(editor.canUndoReset(), undo);
+		QCOMPARE(editor.canRedoReset(), redo);
+		QCOMPARE(editor.isDirty(), dirty);
+		QCOMPARE(editor.canEdit(), editable);
+	}
+
 	void review(const QVariantMap& target, const QJsonArray& ids, bool accept, int extras = 0, int hidden = 0)
 	{
 		const auto count = fake.requests().size();
 		const auto previews = calls(previewOp);
+		const auto saves = calls(saveOp);
 		if(accept)
 			adopt(target, ids, extras, hidden);
 		else
@@ -840,6 +879,7 @@ struct BodyFixture : EvidenceFixture
 		QCOMPARE(calls(previewOp), previews + (extras ? 2 : 1));
 		QCOMPARE(fake.requests().size(), count + (extras ? 2 : 1));
 		QCOMPARE(calls(saveOp), 0);
+		checkPreviewArrival(count, previews, saves, extras ? 2 : 1);
 	}
 
 	void selectId(const QString& id, const QJsonArray& ids, bool accept = true, int extras = 0, int hidden = 0)
@@ -861,6 +901,7 @@ struct BodyFixture : EvidenceFixture
 		const auto target = pick(u"A"_s);
 		checkTarget(target, {u"A"_s});
 		const auto count = fake.requests().size();
+		const auto previews = calls(previewOp), saves = calls(saveOp);
 		const auto text = editor.rawText();
 		const auto marks = editor.subscriptionChanges();
 		QSignalSpy replaced(&editor, &Editor::draftReplaced);
@@ -888,6 +929,8 @@ struct BodyFixture : EvidenceFixture
 			QCOMPARE(editor.rawText(), text);
 			QCOMPARE(editor.subscriptionChanges(), marks);
 		}
+		checkPreviewArrival(count, previews, saves, 1);
+		QCOMPARE(replaced.size(), int(accept));
 	}
 };
 
@@ -2489,6 +2532,10 @@ private slots:
 		QCOMPARE(f.calls(f.write), int(sent) + 1);
 	}
 
+	// ok-rules/ok-integer/ok-payload test scope and token equality, not provenance:
+	// with only Y, a new leaf absent in E would be added, not set. ok-segments lacks
+	// intermediate parents (a hidden leaf delete would not erase them). ok-semantic
+	// does not imply that a real splice rewrites unrelated tokens or formatting.
 	void previewBodyUsesSentDraft_data()
 	{
 		scenarios({"new-missing", "new-value", "new-visible", "new-anonymous", "new-remove", "new-again",
@@ -2680,6 +2727,8 @@ private slots:
 				f.checkTarget(target, {u"A"_s});
 				f.stub.m_holdPreview = true;
 				s.previewRelease = pair;
+				const auto before = f.fake.requests().size();
+				const auto previews = f.calls(f.previewOp), saves = f.calls(f.saveOp);
 				e.resetOverrides(target, false);
 				QTRY_VERIFY(f.stub.m_heldPreview);
 				const auto held = *f.stub.m_heldPreview;
@@ -2693,6 +2742,7 @@ private slots:
 				f.stub.releasePreview();
 				QTRY_VERIFY(!e.isLoading());
 				QVERIFY(!e.canUndoReset() && e.resetReview().isEmpty() && !e.isDirty());
+				f.checkPreviewArrival(before, previews, saves, 1);
 				e.setRawText(draft);
 			}
 			else
@@ -2786,6 +2836,7 @@ private slots:
 	void resetResultPatchIsIndependent_data()
 	{
 		scenarios({"new-scalar", "new-scalar-save", "ok-parent", "ok-parent-save", "new-alone", "new-alone-save",
+		           "ok-public-missing-parent", "ok-hidden-missing-parent", "ok-fresh-leaf-save", "new-fresh-missing-save",
 		           "new-array", "new-empty", "new-empty-reverse", "new-empty-save", "new-empty-reverse-save",
 		           "ok-empty-only", "ok-missing", "new-two", "new-two-reverse", "new-two-save", "new-two-reverse-save",
 		           "new-equal", "old-duplicate", "new-duplicate-save", "new-known-save", "ok-unknown-save", "ok-releaf-save",
@@ -2800,6 +2851,97 @@ private slots:
 	{
 		QFETCH(QString, scenario);
 		BodyFixture f;
+		auto& e = f.editor;
+		const auto checkRows = [&](const QString& raw, bool dirty, const QJsonArray& rows) {
+			QCOMPARE(e.rawText(), raw);
+			QCOMPARE(e.isDirty(), dirty);
+			QVERIFY(e.errorText().isEmpty() && e.resetReview().isEmpty());
+			const auto marks = e.subscriptionChanges();
+			QCOMPARE(marks.size(), rows.size());
+			for(qsizetype i = 0; i < rows.size(); ++i)
+			{
+				const auto expected = rows.at(i).toObject();
+				const auto mark = marks.at(i).toMap();
+				QCOMPARE(mark.value(u"path"_s).toStringList(), expected.value(u"path"_s).toVariant().toStringList());
+				QVERIFY(mark.contains(u"path"_s));
+				QCOMPARE(mark.value(u"kind"_s).toString(), expected.value(u"kind"_s).toString());
+				QCOMPARE(mark.value(u"blocked"_s), QVariant(false));
+				const auto id = expected.value(u"id"_s).toString();
+				const auto target = f.pick(id);
+				QVERIFY(target.value(u"available"_s).toBool());
+				f.checkTarget(target, {id});
+				QCOMPARE(mark.value(u"target"_s).toMap(), target);
+			}
+		};
+		if(scenario == "ok-public-missing-parent"_L1 || scenario == "ok-hidden-missing-parent"_L1)
+		{
+			// Delete only the leaf, pin y (and z), then refresh away the parent.
+			// The saved Remove survives even though its ancestor is absent.
+			const bool hidden = scenario == "ok-hidden-missing-parent"_L1;
+			const auto u = withKind(pinAt({u"retry"_s, u"max_delay"_s}, u"U"_s), u"removed"_s);
+			const auto z = change(u"z"_s, u"Z"_s);
+			const auto base = hidden ? uR"({"y":2,"z":2})"_s : uR"({"y":2})"_s;
+			const auto initial = hidden ? QJsonArray{f.h, f.y, z} : QJsonArray{u, f.y};
+			f.load(base, initial);
+			checkRows(base, false, initial);
+			if(hidden)
+			{
+				// Learn H by adoption. The next anchor uses retained S, not this Put.
+				const auto draft = uR"({"y":2,"z":2,"obj":{"n":3}})"_s;
+				e.setRawText(draft);
+				QCOMPARE(e.rawText(), draft);
+				QVERIFY(e.isDirty() && e.resetReview().isEmpty());
+				f.script.preview = uR"({"y":1,"z":2,"obj":{"n":3}})"_s;
+				f.script.previewChanges = {withKind(pinAt({u"obj"_s, u"n"_s}, u"H"_s), u"added"_s), z};
+				f.selectId(u"Y"_s, {u"Y"_s});
+				checkRows(f.script.preview, true, f.script.previewChanges);
+				e.setRawText(uR"({"y":1,"z":2})"_s);
+				QCOMPARE(e.rawText(), uR"({"y":1,"z":2})"_s);
+				QVERIFY(e.isDirty() && e.resetReview().isEmpty());
+			}
+			const QJsonArray remaining{hidden ? f.h : u};
+			f.script.preview = hidden ? uR"({"y":1,"z":1})"_s : uR"({"y":1})"_s;
+			f.script.previewChanges = remaining;
+			if(hidden)
+				f.selectId(u"Z"_s, {u"Y"_s, u"Z"_s});
+			else
+				f.selectId(u"Y"_s, {u"Y"_s});
+			checkRows(f.script.preview, true, remaining);
+			QVERIFY(e.isDirty());
+			f.receipt(remaining, true);
+			checkRows(f.script.preview, false, remaining);
+			return;
+		}
+		if(scenario == "ok-fresh-leaf-save"_L1 || scenario == "new-fresh-missing-save"_L1)
+		{
+			const bool valid = scenario == "ok-fresh-leaf-save"_L1;
+			const auto base = uR"({"obj":{}})"_s;
+			const auto draft = uR"({"obj":{"n":3}})"_s;
+			f.load(base, {});
+			checkRows(base, false, {});
+			e.setRawText(draft);
+			QCOMPARE(e.rawText(), draft);
+			QVERIFY(e.isDirty() && e.resetReview().isEmpty());
+			QCOMPARE(f.calls(f.previewOp), 0);
+			const QStringList path{u"obj"_s, valid ? u"n"_s : u"m"_s};
+			const QJsonArray rows{withKind(pinAt(path, u"F"_s), u"added"_s)};
+			if(valid)
+			{
+				f.receipt(rows, true);
+				checkRows(draft, false, rows);
+			}
+			else
+			{
+				QString failure;
+				const auto listener = connect(&e, &Editor::saveFailed, &e, [&] { failure = e.errorText(); });
+				f.receipt(rows, false);
+				disconnect(listener);
+				QCOMPARE(failure, u"Save outcome unknown. Keep a copy and reload before retrying."_s);
+				checkRows(base, false, {});
+			}
+			QCOMPARE(f.calls(f.previewOp), 0);
+			return;
+		}
 		const bool ok = scenario.startsWith(u"ok-"_s);
 		const bool save = scenario.endsWith(u"-save"_s);
 		const auto name = scenario.section(u'-', 1, 1);
@@ -2809,6 +2951,7 @@ private slots:
 		if(name == "prior"_L1 || name == "rows"_L1)
 		{
 			// Isolate the two budgets: many saved IDs vs many *fresh* receipt IDs.
+			// Direct Save, unlike Web's shape-only ok-rows-4096 with another pending Y.
 			const bool prior = name == "prior"_L1;
 			QJsonArray many;
 			QJsonObject flat;
@@ -2835,6 +2978,9 @@ private slots:
 			f.receipt({f.h, parent}, false);
 			return;
 		}
+		// ok-missing only checks a known Remove under an absent parent. Unlike
+		// ok-empty-only (obj still {}), dropping obj cannot copy the old child Put X:
+		// the diff would remove obj itself without X, not preserve a child tombstone.
 		// Fragments include the comma before y. Save keeps y; Preview selects only Y.
 		auto base = uR"("obj":{"n":2},)"_s;
 		auto body = uR"("obj":3,)"_s;
@@ -2945,6 +3091,7 @@ private slots:
 	void resetTargetCannotLeaveOperations_data()
 	{
 		scenarios({"new-root", "new-root-after", "ok-root", "ok-root-after", "ok-root-no-row", "ok-suffix",
+		           "ok-edited-sibling", "ok-edited-other-parent",
 		           "ok-opaque", "new-equal", "new-ancestor", "new-child", "new-draft", "new-rules", "new-alias",
 		           "new-known", "ok-sibling", "ok-other-parent", "ok-released", "old-returned-id"});
 	}
@@ -2954,8 +3101,48 @@ private slots:
 		QFETCH(QString, scenario);
 		BodyFixture f;
 		auto& s = f.script;
+		if(scenario == "ok-edited-sibling"_L1 || scenario == "ok-edited-other-parent"_L1)
+		{
+			// Upstream caught up with Y. Edit just the other existing leaf.
+			const bool sibling = scenario == "ok-edited-sibling"_L1;
+			const auto base = sibling ? uR"({"obj":{"y":2,"x":1}})"_s : uR"({"obj":{"y":2},"other":{"y":1}})"_s;
+			const auto draft = sibling ? uR"({"obj":{"y":2,"x":3}})"_s : uR"({"obj":{"y":2},"other":{"y":3}})"_s;
+			const auto path = sibling ? QStringList{u"obj"_s, u"x"_s} : QStringList{u"other"_s, u"y"_s};
+			auto& e = f.editor;
+			f.load(base, {pinAt({u"obj"_s, u"y"_s}, u"Y"_s)});
+			QCOMPARE(e.rawText(), base);
+			QVERIFY(!e.isDirty() && e.resetReview().isEmpty());
+			e.setRawText(draft);
+			QCOMPARE(e.rawText(), draft);
+			QVERIFY(e.isDirty() && e.resetReview().isEmpty());
+			s.preview = draft;
+			s.previewChanges = {pinAt(path, {})};
+			f.selectId(u"Y"_s, {u"Y"_s});
+			QCOMPARE(e.rawText(), draft);
+			QVERIFY(e.isDirty() && e.errorText().isEmpty() && e.resetReview().isEmpty());
+			const auto marks = e.subscriptionChanges();
+			QCOMPARE(marks.size(), 1);
+			const auto mark = marks.first().toMap();
+			QCOMPARE(mark.value(u"path"_s).toStringList(), path);
+			QCOMPARE(mark.value(u"kind"_s).toString(), u"set"_s);
+			QCOMPARE(mark.value(u"blocked"_s), QVariant(false));
+			f.checkTarget(mark.value(u"target"_s).toMap(), {}, {QVariant(path)});
+			s.preview = base;
+			s.previewChanges = {};
+			f.selectDraft(path, {u"Y"_s}, true);
+			QCOMPARE(e.rawText(), base);
+			QVERIFY(e.isDirty() && e.subscriptionChanges().isEmpty());
+			QVERIFY(e.errorText().isEmpty() && e.resetReview().isEmpty());
+			f.receipt({}, true);
+			QCOMPARE(e.rawText(), base);
+			QVERIFY(e.subscriptionChanges().isEmpty() && e.resetReview().isEmpty());
+			return;
+		}
 		const bool ok = scenario.startsWith(u"ok-"_s);
 		const auto c = withKind(pinAt(f.root + QStringList{u"c"_s}, {}), u"added"_s);
+		// C4 preserves the supplied [A,H,B,Y] -> [Y,A,H,B]. A fresh Model diff
+		// visits reasoning.a/b together before thinking: [A,B,H,Y] -> [Y,A,B,H].
+		// Append hits in actual Get order, not button order or a new sort.
 		if(scenario.contains(u"-root"_s))
 		{
 			const bool after = scenario.endsWith(u"-after"_s);
@@ -2983,6 +3170,8 @@ private slots:
 				f.receipt({}, true);
 			return;
 		}
+		// ok-suffix is a structural reverse-suffix probe only: E lacks provider;
+		// thinking.b as H would conflict with the first reasoning.b writer B.
 		if(scenario == "ok-suffix"_L1)
 		{
 			// No original writer. Establish B by real adoption. Live c closes
@@ -3026,6 +3215,8 @@ private slots:
 			f.receipt({change(u"y"_s, u"F"_s)}, true);
 			return;
 		}
+		// ok-sibling/ok-other-parent only test incomparable paths: with E=D and
+		// only Y, copying the root then filtering Y would leave no anonymous set.
 		QStringList target{u"obj"_s, u"y"_s};
 		auto live = target;
 		auto draft = uR"({"obj":{"y":2}})"_s;
@@ -3083,6 +3274,8 @@ private slots:
 		auto& e = f.editor;
 		auto& s = f.script;
 		const auto mine = withKind(change(u"mine"_s, u"F"_s), u"added"_s);
+		// Empty/no-blocker conflicts are synthetic, not refresh histories.
+		// ok-refusal injects a protocol rejection; ok-legacy-get starts after Legacy.
 		if(scenario == "ok-legacy-get"_L1)
 		{
 			// Snapshot *after* a direct Legacy Save released A. No client R to reconstruct.
@@ -3163,7 +3356,10 @@ private slots:
 		{
 			const auto target = f.pick(u"A"_s);
 			f.checkTarget(target, {u"A"_s});
+			const auto before = f.fake.requests().size();
+			const auto previews = f.calls(f.previewOp), saves = f.calls(f.saveOp);
 			f.adopt(target, {u"A"_s});
+			f.checkPreviewArrival(before, previews, saves, 1);
 			s.savedChanges = QJsonArray{f.h, mine};
 			s.status = u"ready"_s;
 			e.save();
@@ -3237,6 +3433,8 @@ private slots:
 			{
 				const auto target = f.pick(u"A"_s);
 				f.checkTarget(target, {u"A"_s});
+				const auto before = f.fake.requests().size();
+				const auto previews = f.calls(f.previewOp), saves = f.calls(f.saveOp);
 				f.send(target, ids);
 				const auto stale = e.resetReview().value(u"ticket"_s).toString();
 				QVERIFY(!stale.isEmpty());
@@ -3247,6 +3445,7 @@ private slots:
 				e.resolveResetReview(stale, true);
 				QCOMPARE(e.resetReview(), live);
 				e.resolveResetReview(live.value(u"ticket"_s).toString(), false);
+				f.checkPreviewArrival(before, previews, saves, 2);
 			}
 			else
 				f.question(ids, scenario == "ok-confirm"_L1);
@@ -3302,6 +3501,7 @@ private slots:
 			const auto target = f.pick(u"K"_s);
 			f.checkTarget(target, {u"K"_s});
 			const auto count = f.fake.requests().size();
+			const auto previews = f.calls(f.previewOp), saves = f.calls(f.saveOp);
 			const auto version = e.draftSerial();
 			QSignalSpy replaced(&e, &Editor::draftReplaced);
 			s.previewChanges = {bad};
@@ -3313,6 +3513,8 @@ private slots:
 			QCOMPARE(e.subscriptionChanges(), one);
 			QCOMPARE(f.fake.requests().size(), count + 1);
 			QCOMPARE(f.calls(f.saveOp), 0);
+			f.checkPreviewArrival(count, previews, saves, 1);
+			QVERIFY(replaced.isEmpty() && e.canUndoReset() && e.canRedoReset());
 		}
 		check(true, second, two, 0, 0, true, false);
 		check(false, first, one, 3, 4, true, true);
@@ -3564,6 +3766,8 @@ private slots:
 		f.receipt({row, f.y}, accept);
 	}
 
+	// U removing a present retry is not a fresh Put missing its leaf. Keep this
+	// independent of literal/literal-negative (Y released, only F set on Save).
 	// The former positive probe's receipt, independently: old clients accept it.
 	void resurrectedRetryCannotStillBeRemoved()
 	{
