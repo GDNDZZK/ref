@@ -413,7 +413,7 @@ impl Entry {
     }
 
     pub(crate) fn claim_seen(mut self, name: &str, max: u64, digest: &[u8; 32],
-        check: impl Fn() -> Result<()>) -> Result<Self> {
+        check: impl Fn() -> Result<()>, issue: impl Fn()) -> Result<Self> {
         component(name)?;
         self.verify()?;
         #[cfg(windows)]
@@ -426,6 +426,7 @@ impl Entry {
             self.verify()?;
             #[cfg(test)]
             self.probe(IoPoint::BeforeCall)?;
+            issue();
             Ok(())
         })?;
         #[cfg(test)]
@@ -491,12 +492,18 @@ impl Entry {
     }
 
     pub(crate) fn remove_seen(self, max: u64, digest: &[u8; 32], check: impl Fn() -> Result<()>) -> Result<()> {
+        self.remove_seen_marked(max, digest, check, || {})
+    }
+
+    pub(crate) fn remove_seen_marked(self, max: u64, digest: &[u8; 32],
+        check: impl Fn() -> Result<()>, issue: impl Fn()) -> Result<()> {
         self.remove_inner(|entry| {
             entry.verify_bytes(max, digest)?;
             check()?;
             entry.verify()?;
             #[cfg(test)]
             entry.probe(IoPoint::BeforeCall)?;
+            issue();
             Ok(())
         })
     }

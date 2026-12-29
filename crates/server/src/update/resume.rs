@@ -221,6 +221,11 @@ fn verify_object(file: &File, dir: bool) -> anyhow::Result<()> {
 
 #[cfg(windows)]
 fn rename_once(file: &File, target: &Path) -> anyhow::Result<()> {
+    rename_once_marked(file, target, || {})
+}
+
+#[cfg(windows)]
+fn rename_once_marked(file: &File, target: &Path, issue: impl FnOnce()) -> anyhow::Result<()> {
     use std::mem::{offset_of, size_of};
     use std::os::windows::ffi::OsStrExt;
 
@@ -240,11 +245,13 @@ fn rename_once(file: &File, target: &Path) -> anyhow::Result<()> {
             .byte_add(offset_of!(FILE_RENAME_INFO, FileName))
             .cast::<u16>();
         std::ptr::copy_nonoverlapping(name.as_ptr(), start, name.len());
+        let size = size.try_into()?;
+        issue();
         SetFileInformationByHandle(
             file.as_raw_handle(),
             FileRenameInfo,
             info.cast(),
-            size.try_into()?,
+            size,
         )
     };
     if renamed == 0 {
@@ -255,7 +262,13 @@ fn rename_once(file: &File, target: &Path) -> anyhow::Result<()> {
 
 #[cfg(windows)]
 fn delete_open(file: &File) -> anyhow::Result<()> {
+    delete_open_marked(file, || {})
+}
+
+#[cfg(windows)]
+fn delete_open_marked(file: &File, issue: impl FnOnce()) -> anyhow::Result<()> {
     let info = FILE_DISPOSITION_INFO { DeleteFile: true };
+    issue();
     let removed = unsafe {
         SetFileInformationByHandle(
             file.as_raw_handle(),
@@ -494,7 +507,7 @@ async fn claim_managed(
     last: &Outcome,
     store: Option<&Store>,
     flight: &RestoreOwner,
-) -> anyhow::Result<Option<(Claimed, ManagedResult)>> {
+) -> anyhow::Result<Option<(Claimed, Arc<ManagedResult>)>> {
     let Some(_pins) = pin_dir(dir, false)? else {
         return Ok(None);
     };
@@ -556,16 +569,22 @@ async fn claim_managed(
     );
     let scope = Scope::open(dir, Some(format!("{}/{}", owner.install_id, last.tx_id)))?;
     validate(&data.resume, &scope, store)?;
-    flight.remember(&data.resume)?;
+    let feedback = Arc::new(feedback);
+    flight.remember(Incoming::Managed {
+        resume: Arc::new(data.resume.clone()), feedback: feedback.clone(),
+    })?;
     #[cfg(test)]
     flight.hub.update.claim_step.hit(Step::BeforeRename)?;
-    rename_once(&file, &dir.join(CLAIMED_FILE)).context("cannot claim suspended sessions")?;
+    rename_once_marked(&file, &dir.join(CLAIMED_FILE), || flight.mark_issued())
+        .context("cannot claim suspended sessions")?;
     #[cfg(test)]
     flight.hub.update.claim_step.hit(Step::Renamed)?;
-    delete_open(&report).context("cannot clear claimed feedback; inspect manually")?;
+    delete_open_marked(&report, || flight.mark_issued())
+        .context("cannot clear claimed feedback; inspect manually")?;
     #[cfg(test)]
     flight.hub.update.claim_step.hit(Step::FeedbackRemoved)?;
-    delete_open(&file).context("cannot clear claimed sessions; inspect manually")?;
+    delete_open_marked(&file, || flight.mark_issued())
+        .context("cannot clear claimed sessions; inspect manually")?;
     drop((file, report));
     for path in [resume, result, dir.join(CLAIMED_FILE)] {
         ensure!(matches!(path.symlink_metadata(), Err(e) if e.kind() == io::ErrorKind::NotFound), SLOT_ERROR);
@@ -1292,8 +1311,16 @@ impl PortableSlot {
         self.check_name(RESULT_FILE, result.as_ref())?;
         self.check_name(RESUME_FILE, resume.as_ref())?;
         current()?;
+        if let Some(owner) = owner && (resume.is_some() || result.is_some()) {
+            owner.remember(Incoming::Portable {
+                resume: resume.as_ref().map(|a| Arc::new(a.value.clone())),
+                feedback: result.as_ref().map(|r| Arc::new(r.value.clone())),
+            })?;
+        }
+        let issue = || {
+            if let Some(owner) = owner { owner.mark_issued(); }
+        };
         if let Some(mut seen) = resume.take() {
-            if let Some(owner) = owner { owner.remember(&seen.value)?; }
             #[cfg(test)]
             self.step.hit(Step::BeforeRename)?;
             #[cfg(test)]
@@ -1302,7 +1329,7 @@ impl PortableSlot {
                 guard(self.check_name(RESULT_FILE, result.as_ref()))?;
                 guard(self.clear_fences())?;
                 guard(current())
-            }))?;
+            }, issue))?;
             resume = Some(seen);
             #[cfg(test)]
             self.step.hit(Step::Renamed)?;
@@ -1313,18 +1340,17 @@ impl PortableSlot {
         let feedback = if let Some(seen) = result {
             #[cfg(test)]
             self.step.hit(Step::BeforeFeedback)?;
-            if let Some(owner) = owner { owner.recovery.issued.store(true, Ordering::Release); }
             #[cfg(test)]
             let seen = {
                 let mut seen = seen;
                 self.step.bind(&mut seen.file, SlotOp::Feedback);
                 seen
             };
-            slot(seen.file.remove_seen(MAX_RESUME, &seen.digest, || {
+            slot(seen.file.remove_seen_marked(MAX_RESUME, &seen.digest, || {
                 guard(self.check_name(CLAIMED_FILE, resume.as_ref()))?;
                 guard(self.absent(&[RESUME_FILE, PENDING_FILE]))?;
                 guard(current())
-            }))?;
+            }, issue))?;
             #[cfg(test)]
             self.step.hit(Step::FeedbackRemoved)?;
             report.then_some(seen.value)
@@ -1339,10 +1365,10 @@ impl PortableSlot {
                 self.step.bind(&mut seen.file, SlotOp::Claimed);
                 seen
             };
-            slot(seen.file.remove_seen(MAX_RESUME, &seen.digest, || {
+            slot(seen.file.remove_seen_marked(MAX_RESUME, &seen.digest, || {
                 guard(self.absent(&[RESUME_FILE, RESULT_FILE, PENDING_FILE]))?;
                 guard(current())
-            }))?;
+            }, issue))?;
             #[cfg(test)]
             self.step.hit(Step::Removed)?;
             fresh.then_some(seen.value)
@@ -1600,8 +1626,28 @@ pub(crate) fn resume_by_kind(
 // shutdown must still be able to drain after an interrupted restore.
 #[derive(Default)]
 pub(super) struct Recovery {
-    incoming: std::sync::Mutex<Option<Arc<UpdateResume>>>,
+    incoming: std::sync::Mutex<Option<Incoming>>,
     issued: AtomicBool,
+}
+
+enum Incoming {
+    Portable {
+        resume: Option<Arc<UpdateResume>>,
+        feedback: Option<Arc<UpdateResultFile>>,
+    },
+    #[cfg(windows)]
+    Managed { resume: Arc<UpdateResume>, feedback: Arc<ManagedResult> },
+}
+
+impl Incoming {
+    fn has_material(&self) -> bool {
+        match self {
+            Self::Portable { resume, feedback } => resume.is_some() || feedback.is_some(),
+            #[cfg(windows)]
+            Self::Managed { resume, feedback } => feedback.from_version == resume.updated_from
+                && feedback.to_version == resume.updated_to,
+        }
+    }
 }
 
 struct RestoreOwner {
@@ -1653,33 +1699,41 @@ impl RestoreOwner {
         Ok(())
     }
 
-    fn remember(&self, resume: &UpdateResume) -> anyhow::Result<()> {
-        let copy = Arc::new(resume.clone());
+    fn remember(&self, material: Incoming) -> anyhow::Result<()> {
+        ensure!(material.has_material(), SLOT_ERROR);
         self.check()?;
         let mut incoming = lock(&self.recovery.incoming);
         ensure!(incoming.is_none(), SLOT_ERROR);
-        *incoming = Some(copy);
-        self.recovery.issued.store(true, Ordering::Release);
+        *incoming = Some(material);
         Ok(())
+    }
+
+    // Monotone for the whole claim, including subsequent cleanup. Even a
+    // failed syscall does not prove it was safe to reuse this material.
+    fn mark_issued(&self) {
+        self.recovery.issued.store(true, Ordering::Release);
     }
 
     fn finish(&self, complete: bool) {
         let update = &self.hub.update;
-        let pending = !complete && (self.recovery.issued.load(Ordering::Acquire)
-            || update.quarantined.load(Ordering::Acquire));
+        let pending = update.quarantined.load(Ordering::Acquire)
+            || update.departing.load(Ordering::Acquire)
+            || (!complete && self.recovery.issued.load(Ordering::Acquire));
         if pending {
             update.quarantined.store(true, Ordering::Release);
         }
         // The write ticket is still exclusive. No other flight can take either slot.
         if !lock(&update.recovery).as_ref().is_some_and(|r| Arc::ptr_eq(r, &self.recovery)) {
+            update.quarantined.store(true, Ordering::Release);
             return;
         }
         {
             let mut state = lock(&update.state);
-            if !state.restore_id.as_ref().is_some_and(|id| Arc::ptr_eq(id, &self.id)) {
+            if !state.restoring || !state.restore_id.as_ref().is_some_and(|id| Arc::ptr_eq(id, &self.id)) {
+                update.quarantined.store(true, Ordering::Release);
                 return;
             }
-            if !complete {
+            if pending || !complete {
                 state.phase = ref_proto::UpdatePhase::Error;
                 state.error = Some(SLOT_ERROR.into());
             }
@@ -1791,7 +1845,7 @@ async fn restore_managed(flight: &Arc<RestoreOwner>, dir: &Path, last: &Outcome)
         None
     } else {
         let message = result
-            .error
+            .error.clone()
             .unwrap_or_else(|| "Automatic restart not confirmed for this instance".into());
         hub.update.set_post_update_error(message.clone());
         Some(message)
@@ -2027,6 +2081,11 @@ mod tests {
                 let original = before();
                 hub.update.claim_step.set_now(start);
                 at_step(&hub, if a { Step::BeforeRename } else { Step::BeforeFeedback }, || {
+                    let recovery = lock(&hub.update.recovery).clone().unwrap();
+                    assert!(!recovery.issued.load(Ordering::Acquire));
+                    assert!(matches!(lock(&recovery.incoming).as_ref(),
+                        Some(Incoming::Portable { resume, feedback })
+                            if resume.is_some() == a && feedback.is_some() == r));
                     hub.update.claim_step.set_now(end);
                 }).await;
                 assert!(before() == original && calls(&hub, IoPoint::BeforeCall).is_empty());
@@ -2296,7 +2355,7 @@ mod tests {
             let (release, wait) = std::sync::mpsc::channel();
             hub.update.claim_step.arm(step, move || {
                 reached.send(()).unwrap();
-                wait.recv()?;
+                wait.recv_timeout(WAIT)?;
                 Ok(())
             });
             let h = hub.clone();
@@ -2319,6 +2378,81 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn denied_delete_handle_is_before_call() {
+        for name in [RESUME_FILE, RESULT_FILE] {
+            let dir = temp_dir("deny-delete");
+            let hub = receiver(&dir);
+            let (a, r) = pair(ref_proto::now_ms());
+            let step = if name == RESUME_FILE {
+                write_resume(&dir, &a).unwrap();
+                Step::BeforeRename
+            } else {
+                write_result(&dir, &r).unwrap();
+                Step::BeforeFeedback
+            };
+            let denied = File::options().read(true).share_mode(FILE_SHARE_READ).open(dir.join(name)).unwrap();
+            at_step(&hub, step, || {
+                let recovery = lock(&hub.update.recovery).clone().unwrap();
+                assert!(lock(&recovery.incoming).is_some() && !recovery.issued.load(Ordering::Acquire));
+            }).await;
+            assert!(calls(&hub, IoPoint::BeforeCall).is_empty() && dir.join(name).exists());
+            assert!(hub.update.status_for(true).error.as_deref() == Some(SLOT_ERROR));
+            assert!(hub.update.session_edit().is_ok() && lock(&hub.update.recovery).is_none());
+            drop(denied);
+            restore_after_update(&hub).await;
+            assert!(!dir.join(name).exists() && !calls(&hub, IoPoint::ReturnedOk).is_empty());
+            hub.store.close().unwrap();
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn retained_feedback_is_not_delivery() {
+        for (a, r, expired, step) in [
+            (true, true, false, Step::FeedbackRemoved),
+            (true, true, true, Step::Removed),
+            (true, false, false, Step::Io(SlotOp::Claimed, IoPoint::AfterSync)),
+            (false, true, false, Step::Io(SlotOp::Feedback, IoPoint::BeforeSync)),
+            (false, true, true, Step::FeedbackRemoved),
+        ] {
+            let dir = temp_dir("retained");
+            let hub = receiver(&dir);
+            let now = ref_proto::now_ms();
+            let (mut resume, mut report) = pair(now);
+            report.error = "private failure\nsecond line".into();
+            resume.sessions.push(SuspendedSession {
+                id: "ses_keep".into(), kind: ResumeKind::None,
+                queue: ["first", "second"].map(|text| user_message(MessageSource::Human, text.into(), vec![])).into(),
+            });
+            if a { write_resume(&dir, &resume).unwrap(); }
+            if r { write_result(&dir, &report).unwrap(); }
+            let body = a.then(|| serde_json::to_vec(&resume).unwrap());
+            let error = r.then(|| serde_json::to_vec(&report).unwrap());
+            drop((resume, report));
+            hub.update.claim_step.set_now(if expired { now + RESUME_TTL_MS + 1 } else { now });
+            hub.update.claim_step.arm(step, || anyhow::bail!("injected post-call failure"));
+            restore_after_update(&hub).await;
+            assert!(lock(&hub.update.claim_step.0).is_none());
+            assert!(!result_path(&dir).exists() && !resume_path(&dir).exists());
+            let recovery = lock(&hub.update.recovery).clone().unwrap();
+            assert!(recovery.issued.load(Ordering::Acquire));
+            assert!(matches!(lock(&recovery.incoming).as_ref(),
+                Some(Incoming::Portable { resume, feedback })
+                    if resume.as_deref().map(|x| serde_json::to_vec(x).unwrap()) == body
+                    && feedback.as_deref().map(|x| serde_json::to_vec(x).unwrap()) == error));
+            let calls_before = calls(&hub, IoPoint::ReturnedOk);
+            restore_after_update(&hub).await;
+            assert_eq!(calls(&hub, IoPoint::ReturnedOk), calls_before);
+            let status = hub.update.status_for(true);
+            assert!(status.just_updated_from.is_none() && status.error.as_deref() == Some(SLOT_ERROR));
+            assert!(hub.update.session_edit().is_err());
+            hub.store.close().unwrap();
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
     #[tokio::test]
     async fn claim_cleanup_failure_has_no_ticket() {
         let dir = temp_dir("cleanup");
@@ -2332,7 +2466,9 @@ mod tests {
         assert!(hub.update.status_for(true).just_updated_from.is_none());
         assert!(hub.update.session_edit().is_err() && hub.update.is_busy());
         let recovery = lock(&hub.update.recovery).clone().unwrap();
-        assert!(lock(&recovery.incoming).as_ref().is_some_and(|copy| copy.updated_from == resume.updated_from));
+        assert!(matches!(lock(&recovery.incoming).as_ref(),
+            Some(Incoming::Portable { resume: Some(a), feedback: Some(r) })
+                if a.updated_from == resume.updated_from && r.error == result.error));
         restore_after_update(&hub).await;
         assert!(dir.join(CLAIMED_FILE).exists() && result_path(&dir).exists());
         hub.store.close().unwrap();
@@ -2351,7 +2487,7 @@ mod tests {
         let (release, wait) = std::sync::mpsc::channel();
         hub.update.claim_step.arm(Step::Retiring, move || {
             reached.send(()).unwrap();
-            wait.recv()?;
+            wait.recv_timeout(WAIT)?;
             Ok(())
         });
         let h = hub.clone();
@@ -2382,7 +2518,7 @@ mod tests {
         let (release, wait) = std::sync::mpsc::channel();
         hub.update.claim_step.arm(Step::Removed, move || {
             tx.send(()).unwrap();
-            wait.recv()?;
+            wait.recv_timeout(WAIT)?;
             Ok(())
         });
         let mut task = tokio::spawn(restore_owned(RestoreOwner::begin(&hub).unwrap()));
@@ -2396,7 +2532,9 @@ mod tests {
         release.send(()).unwrap();
         drop(hub.update.settle_edits().await);
         let recovery = lock(&hub.update.recovery).clone().unwrap();
-        assert!(lock(&recovery.incoming).as_ref().is_some_and(|copy| copy.created_at_ms == resume.created_at_ms));
+        assert!(matches!(lock(&recovery.incoming).as_ref(),
+            Some(Incoming::Portable { resume: Some(a), feedback: None })
+                if a.created_at_ms == resume.created_at_ms));
         assert!(hub.update.session_edit().is_err() && !resume_path(&dir).exists());
         assert!(hub.update.status_for(true).just_updated_from.is_none());
         hub.store.close().unwrap();
@@ -2422,7 +2560,7 @@ mod tests {
         let (release, wait) = std::sync::mpsc::channel();
         hub.update.claim_step.arm(Step::Immediate, move || {
             tx.send(()).unwrap();
-            wait.recv()?;
+            wait.recv_timeout(WAIT)?;
             Ok(())
         });
         let mut task = tokio::spawn(async move { retire_owned(&owner, claim).await });
@@ -3172,7 +3310,7 @@ mod tests {
 
     #[cfg(all(windows, ref_setup_fixture))]
     async fn managed_reader(dir: &Path, identity: &Identity, last: &Outcome)
-        -> anyhow::Result<Option<(Claimed, ManagedResult)>>
+        -> anyhow::Result<Option<(Claimed, Arc<ManagedResult>)>>
     {
         let root = temp_dir("managed-reader");
         let hub = receiver(&root);
@@ -3183,6 +3321,54 @@ mod tests {
         drop((owner, hub));
         std::fs::remove_dir_all(root)?;
         result
+    }
+
+    #[cfg(all(windows, ref_setup_fixture))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn managed_loss_retains_feedback() -> anyhow::Result<()> {
+        let base = Path::new(env!("REF_SETUP_FIXTURE_ROOT")).join("handoff");
+        let identity = super::super::fixture_owner(&base.join("ref"));
+        let last = txn::last(&identity)?.context(SLOT_ERROR)?;
+        let state = base.join("loss-state");
+        std::fs::create_dir(&state)?;
+        let dir = handoff_dir(&state, identity.install_id, last.tx_id)?;
+        reserve(&dir)?;
+        let now = ref_proto::now_ms();
+        let body = ManagedResume {
+            install_id: identity.install_id, tx_id: last.tx_id,
+            resume: UpdateResume {
+                created_at_ms: now, updated_from: last.from_version.clone(),
+                updated_to: last.to_version.clone(), sessions: vec![], pending_update_tool: None,
+            },
+        };
+        let report = ManagedResult {
+            install_id: identity.install_id, tx_id: last.tx_id, created_at_ms: now,
+            from_version: last.from_version.clone(), to_version: last.to_version.clone(),
+            restart: Restart::Failed, decision: Some(last.decision), receiver: None,
+            error: Some("private failure\nsecond line".into()),
+        };
+        let expected = serde_json::to_vec(&report)?;
+        publish_once(&resume_path(&dir), &serde_json::to_vec(&body)?)?;
+        publish_once(&result_path(&dir), &expected)?;
+        drop((body, report));
+        let root = temp_dir("managed-loss");
+        let hub = receiver(&root);
+        let owner = RestoreOwner::begin(&hub).context(SLOT_ERROR)?;
+        hub.update.claim_step.arm(Step::FeedbackRemoved, || anyhow::bail!("lost report reply"));
+        assert!(claim_managed(&dir, &identity, &last, None, &owner).await.is_err());
+        drop(owner); // no finish: the independent task lost its result
+        assert!(!result_path(&dir).exists() && dir.join(CLAIMED_FILE).exists());
+        assert!(hub.update.session_edit().is_err());
+        let recovery = lock(&hub.update.recovery).clone().unwrap();
+        assert!(recovery.issued.load(Ordering::Acquire));
+        assert!(matches!(lock(&recovery.incoming).as_ref(),
+            Some(Incoming::Managed { resume, feedback }) if resume.created_at_ms == now
+                && serde_json::to_vec(feedback.as_ref())? == expected));
+        hub.store.close().map_err(anyhow::Error::msg)?;
+        drop(hub);
+        std::fs::remove_dir_all(root)?;
+        std::fs::remove_dir_all(state)?;
+        Ok(())
     }
 
     #[cfg(all(windows, ref_setup_fixture))]
