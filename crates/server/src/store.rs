@@ -2436,6 +2436,14 @@ fn read_window(db: &Connection, sid: &str, start: u64, end: u64, for_undo: bool)
         let anchor = load_display_range(db, sid, writable_start - 1, writable_start, writable_start)?
             .pop().ok_or_else(conflict)?;
         ensure(!valid_id(&anchor.id))?;
+        // Both clear and drain retain the scanned prefix's slots. Trim only
+        // once, after the final writable suffix and its anchor are known.
+        let k = messages.len();
+        if k == 0 {
+            messages = Vec::new();
+        } else if messages.capacity() > k.saturating_mul(2) {
+            messages = messages.into_boxed_slice().into_vec();
+        }
         Some(anchor)
     } else { None };
     Ok(StrictRange { writable_start, messages, seal, first_summary, dup_anchor })
