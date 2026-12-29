@@ -41,6 +41,13 @@ struct Tab {
     backend: Ws,
 }
 
+fn same_image_session(frame: &Value, upstream: &Value) -> bool {
+    let Some(sid) = frame.get("session_id").and_then(Value::as_str) else {
+        return false;
+    };
+    !sid.is_empty() && upstream.get("session_id").and_then(Value::as_str) == Some(sid)
+}
+
 impl Tab {
     async fn open(web: &Web, listener: &TcpListener, explicit: bool) -> Self {
         Self::open_with_config(web, listener, explicit, None).await
@@ -97,6 +104,9 @@ impl Tab {
         assert_eq!(upstream["op"], frame["op"]);
         assert_eq!(upstream["image_id"], frame["image_id"]);
         assert!(upstream.get("web_retry").is_none());
+        if frame["op"] == "get_image" {
+            assert!(same_image_session(&frame, &upstream), "upstream image session mismatch");
+        }
     }
 
     async fn ask(&mut self, id: u64, image: &str, retry: bool) {
@@ -773,6 +783,46 @@ async fn slow_get_revocation_replacement_and_shutdown() {
         assert!(stop_deadline(earlier, Some(earlier), None).is_none());
         assert!(stop_deadline(local, Some(earlier), None).is_none());
         assert!(stop_deadline(anchor, Some(earlier), Some(local)).is_none());
+    }
+
+    // Compare each upstream session with its own request, not with the other RPC.
+    {
+        let get = |id: u64, sid: &str, image: &str| {
+            json!({"op":"get_image", "id":id, "session_id":sid, "image_id":image})
+        };
+        let stored = get(2, "session", STORED);
+        let new_image = get(3, "session", "new:0:0");
+        let other = get(2, "other", STORED);
+        let wrong3 = get(3, "other", "new:0:0");
+        for (up2, up3, ok2, ok3) in [
+            (&stored, &new_image, true, true),
+            (&stored, &wrong3, true, false),
+            (&other, &new_image, false, true),
+            (&other, &wrong3, false, false),
+        ] {
+            assert_eq!(same_image_session(&stored, up2), ok2);
+            assert_eq!(same_image_session(&new_image, up3), ok3);
+        }
+        assert!(same_image_session(&other, &other));
+        assert!(!same_image_session(&other, &stored));
+        let upstream = get(5, "session", STORED);
+        let mut retry = upstream.clone();
+        retry["web_retry"] = true.into();
+        assert!(same_image_session(&retry, &upstream));
+
+        let mut bad = new_image.clone();
+        for sid in [json!("session "), json!("Session")] {
+            bad["session_id"] = sid;
+            assert!(!same_image_session(&new_image, &bad));
+        }
+        assert!(bad.as_object_mut().unwrap().remove("session_id").is_some());
+        assert!(!same_image_session(&new_image, &bad));
+        assert!(!same_image_session(&bad, &bad));
+        for sid in [json!(""), Value::Null, json!(3)] {
+            bad["session_id"] = sid;
+            assert!(!same_image_session(&new_image, &bad));
+            assert!(!same_image_session(&bad, &bad));
+        }
     }
 
     let env = Env::new("images-slow-get");
