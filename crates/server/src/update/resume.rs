@@ -4520,10 +4520,58 @@ mod tests {
         Ok(())
     }
 
+    fn within_lock_window(start: Instant, end: Instant) -> bool {
+        end.checked_duration_since(start).is_some_and(|d| d < Duration::from_secs(3))
+    }
+
+    #[test]
+    fn portable_lock_window_is_strict() {
+        let start = Instant::now();
+        let limit = start + Duration::from_secs(3);
+        let ns = Duration::from_nanos(1);
+        assert!(within_lock_window(start, limit - ns));
+        assert!(!within_lock_window(start, limit));
+        assert!(!within_lock_window(start, limit + ns));
+        assert!(!within_lock_window(start, start + Duration::from_secs(4)));
+        assert!(!within_lock_window(limit, start));
+    }
+
+    enum RaceTask {
+        Idle,
+        Running(tokio::task::JoinHandle<()>),
+        Joined(bool),
+    }
+
+    impl RaceTask {
+        async fn join(&mut self) -> anyhow::Result<()> {
+            let Self::Running(handle) = self else { anyhow::bail!("no pending restore") };
+            // Cancellation leaves the handle here. Record Ready before propagating even a JoinError.
+            let result = handle.await;
+            *self = Self::Joined(result.is_ok());
+            result?;
+            Ok(())
+        }
+
+        async fn retired(&mut self, hub: &Hub) -> bool {
+            if matches!(self, Self::Running(_)) {
+                let deadline = RaceTime::now() + WAIT;
+                if !matches!(timeout_at(deadline, self.join()).await, Ok(Ok(())))
+                    || RaceTime::now() >= deadline
+                {
+                    return false;
+                }
+            }
+            // The public waiter can return even after losing its inner owner.
+            if !matches!(self, Self::Idle | Self::Joined(true)) { return false; }
+            let state = lock(&hub.update.state);
+            !state.restoring && state.restore_id.is_none() && state.restore_tail.strong_count() == 0
+        }
+    }
+
     // A dropped release or timed-out gate always continues normally. Only a
     // deliberate release of the Renamed gate injects the interruption.
     async fn drive_claim(hub: &Arc<Hub>, invite: &Invitation, child: bool, socket: &mut TcpStream,
-        task: &mut Option<tokio::task::JoinHandle<()>>) -> anyhow::Result<()> {
+        task: &mut RaceTask) -> anyhow::Result<()> {
         const READY: u8 = 10;
         const GO: u8 = 11;
         const HELD: u8 = 12;
@@ -4543,11 +4591,14 @@ mod tests {
             ensure!(socket.read_u8().await? == READY);
             socket.write_u8(GO).await?;
         }
-        let start = |task: &mut Option<tokio::task::JoinHandle<()>>| {
+        let start = |task: &mut RaceTask| {
+            assert!(matches!(task, RaceTask::Idle), "duplicate restore");
             let h = hub.clone();
-            *task = Some(tokio::spawn(async move { restore_after_update(&h).await }));
+            *task = RaceTask::Running(tokio::spawn(async move { restore_after_update(&h).await }));
         };
         let mut first = None;
+        let timed = !holder && matches!(invite.race, Race::Release | Race::Interrupt);
+        let mut t0 = None;
         if smoke {
             start(task);
         } else if holder {
@@ -4590,13 +4641,17 @@ mod tests {
             ensure!(released.await?, "gate expired");
         } else {
             ensure!(socket.read_u8().await? == HELD);
+            // Bound the entire contender attempt locally: even a late retry can return Ok.
+            t0 = timed.then(Instant::now);
             start(task);
             // Poll only until the first real result. Never sleep to infer contention
             // or wait synchronously on the runtime driving the restore.
             let event = loop {
                 match rx.try_recv() {
                     Ok(event) => break event,
-                    Err(std::sync::mpsc::TryRecvError::Empty) if !task.as_ref().unwrap().is_finished() => {
+                    Err(std::sync::mpsc::TryRecvError::Empty)
+                        if matches!(&*task, RaceTask::Running(handle) if !handle.is_finished()) =>
+                    {
                         tokio::task::yield_now().await;
                     }
                     _ => anyhow::bail!("missing first attempt"),
@@ -4607,9 +4662,8 @@ mod tests {
             first = Some(event);
             socket.write_u8(BLOCKED).await?;
         }
-        let joined = task.as_mut().unwrap().await;
-        drop(task.take());
-        joined?;
+        task.join().await?;
+        let t1 = timed.then(Instant::now);
         ensure!(lock(&hub.update.claim_step.0).is_none(), "gate missed");
         let (end, other) = if smoke {
             if hub.update.status_for(true).just_updated_from.is_some() { (End::Win, End::Empty) }
@@ -4620,6 +4674,9 @@ mod tests {
         let count = finish_lock(hub, rx, invite.lock, first, end);
         ensure!(smoke || (count > 0) != holder, "wrong local count");
         invite.verdict(hub, end);
+        if timed {
+            ensure!(t0.zip(t1).is_some_and(|(a, b)| within_lock_window(a, b)), "claim outside lock window");
+        }
         socket.write_u8(end as u8).await?;
         socket.write_u32(count).await?;
         socket.shutdown().await?;
@@ -4633,16 +4690,14 @@ mod tests {
     // Timeout cancels only the controller. Drop its gate and socket first;
     // never abort the public waiter and mistake a detached owner for exit.
     async fn race_peer(hub: &Arc<Hub>, invite: &Invitation, child: bool, mut socket: TcpStream,
-        deadline: RaceTime) -> bool {
-        let mut task = None;
-        let drive = drive_claim(hub, invite, child, &mut socket, &mut task);
+        deadline: RaceTime, task: &mut RaceTask) -> bool {
+        let drive = drive_claim(hub, invite, child, &mut socket, task);
         let result = AssertUnwindSafe(timeout_at(deadline, drive)).catch_unwind().await;
         drop(socket);
-        if let Some(task) = task {
-            assert!(matches!(tokio::time::timeout(WAIT, task).await, Ok(Ok(()))), "restore did not retire");
-        }
+        let passed = matches!(result, Ok(Ok(Ok(())))) && matches!(task, RaceTask::Joined(true));
+        assert!(task.retired(hub).await, "restore did not retire");
         drop(lock(&hub.update.claim_step.4).take());
-        matches!(result, Ok(Ok(Ok(())))) && RaceTime::now() < deadline
+        passed && RaceTime::now() < deadline
     }
 
     const RACE_SMOKE: &str = "update::resume::tests::portable_processes_have_one_winner";
@@ -4687,7 +4742,8 @@ mod tests {
         assert!(file.verify().is_ok() && root.verify().is_ok());
         invite.same_slot(&dir, Some(RESUME_FILE));
         let (hub, watch) = race_hub(&dir);
-        let passed = race_peer(&hub, &invite, true, socket, deadline).await;
+        let mut task = RaceTask::Idle;
+        let passed = race_peer(&hub, &invite, true, socket, deadline, &mut task).await;
         close_generation(hub, watch).await;
         assert!(passed, "child claim protocol");
         true
@@ -4695,6 +4751,8 @@ mod tests {
 
     async fn race_round(key: &str, race: Race, reverse: bool) {
         let (root, _) = crate::ops::tests::fixture(false).await;
+        // One ticket vetoes recursive cleanup on any failure, including setup and teardown.
+        let active = root.task();
         let nonce = crate::util::random_hex(32);
         let tag = format!("ref-claim-child-{nonce}");
         let dir = root.opts.data_dir.join(&tag);
@@ -4705,7 +4763,6 @@ mod tests {
         let state = attachments::state_dir(&dir).ok().expect("private state");
         let data = attachments::state_dir(&dir.join("data")).ok().expect("private data");
         assert!(state.id().0 == data.id().0 && state.id() != data.id());
-        let active = root.task();
         let (hub, watch) = race_hub(&dir);
         let mid = crate::util::random_hex(32);
         let sentinel = test_session("ses_witness", dir.to_str().expect("cwd"), SessionStatus::Idle, vec![text(&mid)]);
@@ -4731,9 +4788,10 @@ mod tests {
         let spawn = tokio::process::Command::new(std::env::current_exe().ok().expect("test binary"))
             .args(["--exact", key, "--skip", &tag]).current_dir(&dir).env_clear()
             .stdin(std::process::Stdio::null()).kill_on_drop(true).spawn();
+        let mut task = RaceTask::Idle;
         let Ok(mut child) = spawn else {
+            assert!(task.retired(&hub).await, "unexpected restore before spawn");
             close_generation(hub, watch).await;
-            active.reaped();
             panic!("start child");
         };
         let pid = child.id();
@@ -4749,8 +4807,11 @@ mod tests {
                 socket.write_u32(invite.pid).await?;
                 Ok::<_, anyhow::Error>(socket)
             }).await;
-            let Ok(Ok(socket)) = connected else { return false };
-            race_peer(&hub, &invite, false, socket, deadline).await
+            let Ok(Ok(socket)) = connected else {
+                assert!(task.retired(&hub).await, "unexpected restore before handshake");
+                return false;
+            };
+            race_peer(&hub, &invite, false, socket, deadline, &mut task).await
         }).catch_unwind().await;
         drop(barrier);
         // kill_on_drop is only a backstop. Observe an exit even on timeout,
@@ -4767,32 +4828,32 @@ mod tests {
             }
         };
         drop(child);
-        close_generation(hub, watch).await;
         let passed = run.expect("parent controller");
-        active.reaped();
+        close_generation(hub, watch).await;
         assert!(passed && exited, "{race:?} reverse={reverse} protocol={passed} exit={exited}");
 
-        let active = root.task();
         let (next, watch) = race_hub(&dir);
         invite.same_store(&next);
         let rx = watch_lock(&next);
         let end = if race == Race::Interrupt { End::Fenced } else { End::Empty };
         let h = next.clone();
-        let mut task = tokio::spawn(async move { restore_after_update(&h).await });
-        let joined = tokio::time::timeout(WAIT, &mut task).await;
-        if joined.is_err() {
-            assert!(matches!(tokio::time::timeout(WAIT, task).await, Ok(Ok(()))), "unreaped reopen");
-        }
+        let deadline = RaceTime::now() + WAIT;
+        let mut reopen = RaceTask::Running(tokio::spawn(async move { restore_after_update(&h).await }));
+        let joined = matches!(timeout_at(deadline, reopen.join()).await, Ok(Ok(())))
+            && RaceTime::now() < deadline;
+        assert!(reopen.retired(&next).await, "unreaped reopen");
         let checked = std::panic::catch_unwind(AssertUnwindSafe(|| {
-            assert!(matches!(joined, Ok(Ok(()))), "reopen timeout or loss");
+            assert!(joined, "reopen timeout or loss");
             assert!(finish_lock(&next, rx, invite.lock, None, end) == 0);
             invite.verdict(&next, end);
         }));
         close_generation(next, watch).await;
-        active.reaped();
         if let Err(failure) = checked { std::panic::resume_unwind(failure); }
         // Teardown only, after both processes and the reopen have retired.
         // Do not depend on recursive removal clearing read-only attributes.
+        invite.same_slot(&dir, (race == Race::Interrupt).then_some(CLAIMED_FILE));
+        assert!(object(&state, INVITE).ok().expect("invitation read") == Some((marker_id, bytes.clone())),
+            "invitation changed");
         let clean = |name, id, bytes: &[u8]| {
             let file = state.slot_file(name).ok().flatten().expect("cleanup file");
             assert!(file.test_id() == id && file.remove_seen(MAX_RESUME, &Sha256::digest(bytes).into(),
@@ -4802,9 +4863,12 @@ mod tests {
         if race == Race::Interrupt {
             clean(CLAIMED_FILE, invite.original, &serde_json::to_vec(&pair(now).0).ok().expect("encode"));
         }
+        assert!(object(&state, INVITE).ok().expect("invitation check").is_none());
+        invite.same_slot(&dir, None);
         // The fixture owner verifies the whole tree and checks removal after
         // the last handles (including Windows directory pins) have gone.
         drop((state, data));
+        active.reaped();
         drop(root);
     }
 
