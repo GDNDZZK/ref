@@ -1,7 +1,7 @@
 //! Session-level operations shared by the request API and the peer tools:
 //! create / load / close / persist.
 
-use crate::hub::{Hub, SidIntent, SidLease};
+use crate::hub::{Conn, Hub, SidIntent, SidLease};
 use crate::session::{Session, SessionState, cancel_unfinished};
 use crate::store::{SaveWait, TextBase};
 use crate::update::SessionEdit;
@@ -81,20 +81,33 @@ const SHUTDOWN_WAIT: Duration = Duration::from_secs(5);
 
 /// Loads the merged config for `cwd` off the async runtime.
 pub(crate) async fn load_config(hub: &Arc<Hub>, cwd: &str) -> Result<Config, String> {
+    load_config_in(hub, cwd, None).await
+}
+
+async fn load_config_in(
+    hub: &Arc<Hub>, cwd: &str, attach: Option<&Conn>,
+) -> Result<Config, String> {
+    check_attach(hub, attach)?;
     #[cfg(test)]
     if let Some(p) = hub.w3_probe.get() { p.hit(Point::ConfigWait); }
-    let _guard = hub.config_files_lock.lock().await;
+    let guard = hub.config_files_lock.clone().lock_owned().await;
+    check_attach(hub, attach)?;
+    let kill = attach.map(|c| c.kill.clone());
     let hub = hub.clone();
     let cwd = cwd.to_string();
     tokio::task::spawn_blocking(move || {
+        // Dropping the waiter cannot stop recovery already running on this worker.
+        let _guard = guard;
+        if let Some(kill) = kill && (kill.is_cancelled() || hub.shutdown.is_cancelled()) {
+            return Err("Connection closed.".into());
+        }
         let result = hub.try_load_config(std::path::Path::new(&cwd));
         #[cfg(test)]
         if let Some(p) = hub.w3_probe.get() { p.pause_blocking(Point::ConfigWork); }
         result
-    })
-        .await
-        .map_err(|_| "Config loading was interrupted.".to_string())?
-        .map_err(|e| e.message)
+    }).await
+    .map_err(|_| "Config loading was interrupted.".to_string())?
+    .map_err(|e| e.message)
 }
 
 /// The requested agent if usable, else the config default, else the first visible agent.
@@ -275,28 +288,50 @@ fn loaded(hub: &Hub, s: Arc<Session>, owner: Option<&SidLease>) -> Result<Arc<Se
 
 /// Live session by id, loading it from disk if necessary.
 pub async fn get_or_load(hub: &Arc<Hub>, id: &str) -> Result<Arc<Session>, String> {
-    get_or_load_in(hub, id, None).await
+    get_or_load_in(hub, id, None, None).await
+}
+
+pub(crate) async fn load_for_attach(
+    hub: &Arc<Hub>, id: &str, conn: &Conn,
+) -> Result<Arc<Session>, String> {
+    // Only the request owns its ticket, edit and admission permits. Detached
+    // blocking reads cannot install or subscribe on behalf of a cancelled waiter.
+    tokio::select! {
+        biased;
+        _ = conn.kill.cancelled() => Err("Connection closed.".into()),
+        _ = hub.shutdown.cancelled() => Err("Connection closed.".into()),
+        result = get_or_load_in(hub, id, None, Some(conn)) => result,
+    }
+}
+
+fn check_attach(hub: &Hub, attach: Option<&Conn>) -> Result<(), String> {
+    if let Some(c) = attach && (c.kill.is_cancelled() || hub.shutdown.is_cancelled() || c.lock().readonly) {
+        return Err("Connection closed.".into());
+    }
+    Ok(())
 }
 
 async fn get_or_load_in(
-    hub: &Arc<Hub>, id: &str, owner: Option<&SidLease>,
+    hub: &Arc<Hub>, id: &str, owner: Option<&SidLease>, attach: Option<&Conn>,
 ) -> Result<Arc<Session>, String> {
+    check_attach(hub, attach)?;
     let ticket = hub.load_ticket(id)?;
     if let Some(s) = hub.loadable_for(id, owner)? {
         return loaded(hub, s, owner);
     }
+    check_attach(hub, attach)?;
     let store = hub.store.clone();
     let id2 = id.to_string();
     #[cfg(test)]
     let probe = hub.w3_probe.get().cloned();
-    let crate::store::LiveLoad { mut p, base, dup_anchor } =
-        tokio::task::spawn_blocking(move || {
-            let result = store.load_for_live(&id2);
-            #[cfg(test)]
-            if let Some(p) = probe { p.pause_blocking(Point::DbResult); }
-            result
-        })
-        .await
+    let history = tokio::task::spawn_blocking(move || {
+        let result = store.load_for_live(&id2);
+        #[cfg(test)]
+        if let Some(p) = probe { p.pause_blocking(Point::DbResult); }
+        result
+    }).await;
+    check_attach(hub, attach)?;
+    let crate::store::LiveLoad { mut p, base, dup_anchor } = history
         .map_err(|_| SESSION_GONE)?
         .map_err(|_| crate::hub::LOAD_UNAVAILABLE)?;
     #[cfg(test)]
@@ -304,7 +339,9 @@ async fn get_or_load_in(
     if let Some(s) = hub.loadable_for(id, owner)? {
         return loaded(hub, s, owner);
     }
-    let cfg = load_config(hub, &p.info.cwd).await?;
+    let cfg = load_config_in(hub, &p.info.cwd, attach).await;
+    check_attach(hub, attach)?;
+    let cfg = cfg?;
     if let Some(s) = hub.loadable_for(id, owner)? {
         return loaded(hub, s, owner);
     }
@@ -343,9 +380,13 @@ async fn get_or_load_in(
         if owner.is_some() {
             return Err(SESSION_GONE.into());
         }
+        check_attach(hub, attach)?;
         #[cfg(test)]
         crate::hub::tests::pause_at("install");
-        let winner = hub.install_loaded(s.clone(), &ticket)?;
+        let winner = match attach {
+            Some(c) => hub.install_checked(s.clone(), &ticket, None, Some(&c.kill))?,
+            None => hub.install_loaded(s.clone(), &ticket)?,
+        };
         if !Arc::ptr_eq(&winner, &s) {
             drop(st);
             return loaded(hub, winner, owner);

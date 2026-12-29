@@ -1205,8 +1205,11 @@ async fn attach<T>(
     let s = if readonly {
         live(hub, &session_id)?
     } else {
-        crate::ops::get_or_load(hub, &session_id).await?
+        crate::ops::load_for_attach(hub, &session_id, conn).await?
     };
+    if conn.kill.is_cancelled() || hub.shutdown.is_cancelled() || conn.lock().readonly != readonly {
+        return Err("Connection closed.".into());
+    }
     let next_goal = match goal.filter(|u| !u.is_empty()) {
         Some(update) => {
             let (cwd, current) = {
@@ -1247,7 +1250,7 @@ async fn attach<T>(
         crate::hub::tests::pause_at("register");
         let opened_in_front = {
             let mut c = conn.lock();
-            if conn.kill.is_cancelled() || c.readonly != readonly {
+            if conn.kill.is_cancelled() || hub.shutdown.is_cancelled() || c.readonly != readonly {
                 return Err("Session is no longer available.".into());
             }
             if let Some(next) = change {

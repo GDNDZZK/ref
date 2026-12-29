@@ -677,7 +677,7 @@ pub struct Hub {
     pub(crate) peer_msgs: Mutex<HashMap<String, PeerRecord>>,
     pub(crate) files_cache: Mutex<HashMap<String, FileList>>,
     pub(crate) binaries_cache: Mutex<BinariesCache>,
-    pub(crate) config_files_lock: tokio::sync::Mutex<()>,
+    pub(crate) config_files_lock: Arc<tokio::sync::Mutex<()>>,
     pub(crate) stash_lock: tokio::sync::Mutex<()>,
     /// Serializes queries to the lazy persistent shell completion coprocess.
     pub(crate) shell_completer: tokio::sync::Mutex<crate::shell_complete::ShellCompleter>,
@@ -718,7 +718,7 @@ impl Hub {
             peer_msgs: Mutex::new(HashMap::new()),
             files_cache: Mutex::new(HashMap::new()),
             binaries_cache: Mutex::new(None),
-            config_files_lock: tokio::sync::Mutex::new(()),
+            config_files_lock: Arc::new(tokio::sync::Mutex::new(())),
             stash_lock: tokio::sync::Mutex::new(()),
             shell_completer: tokio::sync::Mutex::new(
                 crate::shell_complete::ShellCompleter::default(),
@@ -942,6 +942,13 @@ impl Hub {
     pub(crate) fn install_for(
         &self, s: Arc<Session>, ticket: &LoadTicket, owner: Option<&SidLease>,
     ) -> Result<Arc<Session>, String> {
+        self.install_checked(s, ticket, owner, None)
+    }
+
+    pub(crate) fn install_checked(
+        &self, s: Arc<Session>, ticket: &LoadTicket, owner: Option<&SidLease>,
+        kill: Option<&CancellationToken>,
+    ) -> Result<Arc<Session>, String> {
         let mut index = lock(&self.sessions);
         if ticket.epoch.sid != s.id || !std::ptr::eq(ticket.epoch.hub.as_ptr(), self) {
             return Err(SESSION_BUSY.into());
@@ -954,12 +961,20 @@ impl Hub {
                 return Err(SESSION_BUSY.into());
             }
         } else if let Some(winner) = live {
+            if let Some(kill) = kill && (kill.is_cancelled() || self.shutdown.is_cancelled()) {
+                return Err("Connection closed.".into());
+            }
             return Ok(winner);
         }
         // Don't upgrade another generation here: its last drop takes this same lock.
         if !index.loads.get(&s.id).is_some_and(|w| std::ptr::eq(w.as_ptr(), Arc::as_ptr(&ticket.epoch)))
         {
             return Err(SESSION_BUSY.into());
+        }
+        // Attach commit point: once accepted here, finish shared initialization
+        // even if the initiating connection subsequently disappears.
+        if let Some(kill) = kill && (kill.is_cancelled() || self.shutdown.is_cancelled()) {
+            return Err("Connection closed.".into());
         }
         index.insert(s.clone())?;
         if let Some(lease) = owner {
@@ -1455,6 +1470,18 @@ pub(crate) mod tests {
 
     fn ticket(hub: &Arc<Hub>, id: &str) -> LoadTicket {
         hub.load_ticket(id).ok().expect("ticket")
+    }
+
+    #[tokio::test]
+    async fn cancelled_install_cannot_take_existing_winner() {
+        let (hub, x) = crate::ops::tests::fixture(false).await;
+        let t = ticket(&hub, &x.id);
+        let kill = CancellationToken::new();
+        kill.cancel();
+        let late = Session::new(x.info(), vec![], Default::default(), false, false);
+        assert!(hub.install_checked(late.clone(), &t, None, Some(&kill))
+            .is_err_and(|e| e == "Connection closed."));
+        assert!(hub.install_loaded(late, &t).is_ok_and(|s| Arc::ptr_eq(&s, &x)));
     }
 
     #[tokio::test]
