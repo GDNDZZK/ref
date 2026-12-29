@@ -18,6 +18,7 @@ private slots:
 	void renamesKeysLosslesslyAndRejectsCollisions();
 	void scansEnvReferencesAndDetectsInterpolations();
 	void preservesExactInsertionOrderAndDetectsKeyReordering();
+	void configNumberComparisonPreservesTokens();
 	void preserves64BitIntegersShortestFloatsSurrogatesAndStrictSyntax();
 };
 
@@ -205,6 +206,38 @@ void TestConfigJsonPatcher::preservesExactInsertionOrderAndDetectsKeyReordering(
 	const auto secondOrder = ConfigJsonPatcher::parseJsonc(uR"({"b": 2, "a": 1})"_s);
 	QVERIFY(firstOrder.has_value() && secondOrder.has_value());
 	QVERIFY(firstOrder->orderedRoot() != secondOrder->orderedRoot());
+}
+
+void TestConfigJsonPatcher::configNumberComparisonPreservesTokens()
+{
+	const auto compare = [](QStringView a, QStringView b, bool same) {
+		const auto left = ConfigJsonPatcher::comparisonRoot(a);
+		const auto right = ConfigJsonPatcher::comparisonRoot(b);
+		QVERIFY(left && right);
+		QCOMPARE(*left == *right, same);
+	};
+	compare(uR"({"n":0.10000000000000001})", uR"({"n":0.1})", false);
+	compare(uR"({"n":18446744073709551616})", uR"({"n":18446744073709551617})", false);
+	compare(uR"({"n":1.00E+3, /* trivia */ "z":-0.00,})", uR"({"z":0,"n":1000})", true);
+	compare(uR"({"n":-0.01000e-2})", uR"({"n":-1e-4})", true);
+	compare(uR"({"n":1e1000000})", uR"({"n":10e999999})", true);
+	compare(uR"({"n":1})", uR"({"n":"n1e0"})", false);
+	compare(uR"({"n":[{"a":1,"b":null}]})", uR"({"n":[{"b":null,"a":1.00}]})", true);
+	compare(uR"({"delay":{"a":1,"b":2}})", uR"({"delay":{"b":2,"a":1}})", false);
+	compare(uR"({"mode":{"a":{"delay":{"x":[1.00]}}}})", uR"({"mode":{"a":{"delay":{"x":[1]}}}})", true);
+	compare(uR"({"agent":{"a":{"temperature":1e0}}})", uR"({"agent":{"a":{"temperature":1}}})", true);
+	compare(uR"({"agent":{"a":{"options":{"x":[1e0]}}}})", uR"({"agent":{"a":{"options":{"x":[1]}}}})", false);
+	compare(uR"({"mode":{"a":{"custom":1.0}}})", uR"({"mode":{"a":{"custom":1.00}}})", false);
+	compare(uR"({"mcp":{"m":{"timeout":1000.0}}})", uR"({"mcp":{"m":{"timeout":1000}}})", false);
+	compare(uR"({"mcp":{"m":{"timeout":1000.0}}})", uR"({"mcp":{"m":{"timeout":1e3}}})", true);
+	compare(uR"({"mcp":{"m":{"env":{"x":-0}}}})", uR"({"mcp":{"m":{"env":{"x":0}}}})", false);
+	compare(uR"({"custom":{"timeout":1000.0}})", uR"({"custom":{"timeout":1000}})", true);
+	QVERIFY(!ConfigJsonPatcher::comparisonRoot(uR"({"x":1,"\u0078":2})"));
+	QVERIFY(!ConfigJsonPatcher::comparisonRoot(uR"({"x":10e9223372036854775807})"));
+	QVERIFY(!ConfigJsonPatcher::comparisonRoot(uR"({"x":1/**/2})"));
+	QVERIFY(!ConfigJsonPatcher::comparisonRoot(u"[]"));
+	QVERIFY(!ConfigJsonPatcher::parseJsoncValue(u"-0", true));
+	QVERIFY(ConfigJsonPatcher::parseJsoncValue(u"-0"));
 }
 
 void TestConfigJsonPatcher::preserves64BitIntegersShortestFloatsSurrogatesAndStrictSyntax()

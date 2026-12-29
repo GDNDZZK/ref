@@ -63,8 +63,16 @@ function release(viewer: Viewer): void {
   settled.delete(viewer)
 }
 
+function bound(id: ImageRef['id'] | undefined): boolean {
+  return !!id && session.storedImageBound(id, true)
+}
+
 function viewing(viewer: Viewer, index: number): boolean {
-  return exposed.value && (viewer === 'selection' ? open.value === index : visible.has(index))
+  return (
+    exposed.value &&
+    (viewer === 'selection' ? open.value === index : visible.has(index)) &&
+    bound(props.images[index]?.id)
+  )
 }
 
 async function load(index: number, retry = false, viewer: Viewer = index): Promise<void> {
@@ -159,7 +167,8 @@ watch([enabled, () => session.imageGeneration], () => {
 })
 watch(
   [
-    () => props.images.map(({ id }) => [id, id && session.imageRevision(id)]),
+    // A first binding and an absent one can both have revision zero.
+    () => props.images.map(({ id }) => [id, id && session.imageRevision(id), bound(id)]),
     () => session.imageGeneration,
     open,
     exposed,
@@ -167,7 +176,7 @@ watch(
   () => {
     for (const index of visible) syncViewer(index)
     const index = open.value
-    if (index !== undefined && props.images[index]?.id) syncViewer(index, 'selection')
+    if (index !== undefined && bound(props.images[index]?.id)) syncViewer(index, 'selection')
     else {
       open.value = undefined
       release('selection')

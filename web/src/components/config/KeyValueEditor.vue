@@ -2,7 +2,7 @@
 // Editable key-value map (`headers`, `environment`, etc.). Keeps stable per-row ids so typing into
 // key inputs never remounts or drops focus, and delegates values to SecretField for `{env:VAR}`
 // badges and automatic masking on secret maps / Authorization headers.
-import { computed, ref, watch } from 'vue'
+import { computed, ref, useTemplateRef, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { setOwn } from '../../config/jsonPatch.ts'
 import { useConfigSubEditorScope } from '../../config/subEditorState.ts'
@@ -19,13 +19,14 @@ interface KvRow {
 
 const SENSITIVE_HEADER_KEY = /^(authorization|proxy-authorization|x-api-key|api-key)$/i
 
-withDefaults(
+const props = withDefaults(
   defineProps<{
     keyPlaceholder?: string
     valuePlaceholder?: string
     secretValues?: boolean
     envStatus?: Readonly<Record<string, boolean>>
     disabled?: boolean
+    allowEmptyMap?: () => boolean
   }>(),
   {
     keyPlaceholder: undefined,
@@ -33,6 +34,7 @@ withDefaults(
     secretValues: false,
     envStatus: undefined,
     disabled: false,
+    allowEmptyMap: undefined,
   },
 )
 
@@ -69,6 +71,8 @@ function sameStringMap(a: Record<string, string>, b: Record<string, string>): bo
   return keysA.every((key, index) => key === keysB[index] && a[key] === b[key])
 }
 
+const rootEl = useTemplateRef<HTMLElement>('rootEl')
+const emptyBlocked = ref(false)
 const rows = ref<KvRow[]>(buildRows(entries.value))
 const serialized = computed(() => serializeRows(rows.value))
 const invalid = computed(() => serialized.value === undefined)
@@ -81,6 +85,7 @@ const { resetVersion } = useConfigSubEditorScope(() => ({
 if (resetVersion) {
   watch(resetVersion, () => {
     rows.value = buildRows(entries.value)
+    emptyBlocked.value = false
   })
 }
 
@@ -89,39 +94,71 @@ watch(
   (next) => {
     if (serialized.value && !sameStringMap(serialized.value, next)) {
       rows.value = buildRows(next)
+      emptyBlocked.value = false
     }
   },
   { deep: true },
 )
 
-function emitCurrent(): void {
-  const next = serialized.value
-  if (next && !sameStringMap(next, entries.value)) {
-    entries.value = next
+function commitRows(candidate: KvRow[]): boolean {
+  const next = serializeRows(candidate)
+  const changed = next !== undefined && !sameStringMap(next, entries.value)
+  if (changed && Object.keys(next).length === 0 && props.allowEmptyMap !== undefined) {
+    // A repair must not block itself. Publish only this scope's candidate validity
+    // synchronously for the check, restoring the original rows before any render on refusal.
+    const previous = invalid.value ? rows.value : undefined
+    let allowed = false
+    try {
+      if (previous) rows.value = candidate
+      allowed = props.allowEmptyMap() === true
+    } catch {
+      allowed = false
+    } finally {
+      if (previous && !allowed) rows.value = previous
+    }
+    if (!allowed) {
+      emptyBlocked.value = true
+      return false
+    }
   }
+  rows.value = candidate
+  emptyBlocked.value = false
+  if (changed) entries.value = next
+  return true
 }
 
-function updateKey(index: number, key: string): void {
+function updateKey(index: number, event: Event): void {
   const row = rows.value[index]
   if (!row) return
-  if (row.originalKey === undefined && row.key.trim()) row.originalKey = row.key.trim()
-  row.key = key
-  emitCurrent()
+  const input = event.target as HTMLInputElement
+  const candidate = rows.value.slice()
+  const updated = { ...row, key: input.value }
+  if (row.originalKey === undefined && row.key.trim()) updated.originalKey = row.key.trim()
+  candidate[index] = updated
+  if (!commitRows(candidate)) input.value = row.key
 }
 
 function updateValue(index: number, value: string): void {
   const row = rows.value[index]
   if (!row) return
-  row.value = value
-  emitCurrent()
+  const candidate = rows.value.slice()
+  candidate[index] = { ...row, value }
+  if (commitRows(candidate)) return
+  // SecretField may not re-render when its model did not change.
+  const selector = `[data-row-id="${row.id}"] .value-cell input`
+  const input = rootEl.value?.querySelector<HTMLInputElement>(selector)
+  if (input) input.value = row.value
 }
 
 function removeRow(index: number): void {
-  rows.value.splice(index, 1)
-  emitCurrent()
+  if (!rows.value[index]) return
+  const candidate = rows.value.slice()
+  candidate.splice(index, 1)
+  commitRows(candidate)
 }
 
 function addRow(): void {
+  emptyBlocked.value = false
   rows.value.push({ id: nextRowId++, key: '', value: '' })
 }
 
@@ -131,8 +168,8 @@ function shouldMaskRow(key: string, secretValues: boolean): boolean {
 </script>
 
 <template>
-  <div class="kv-editor" :class="{ disabled }">
-    <div v-for="(row, index) in rows" :key="row.id" class="kv-row">
+  <div ref="rootEl" class="kv-editor" :class="{ disabled }">
+    <div v-for="(row, index) in rows" :key="row.id" class="kv-row" :data-row-id="row.id">
       <input
         :value="row.key"
         type="text"
@@ -142,7 +179,7 @@ function shouldMaskRow(key: string, secretValues: boolean): boolean {
         :disabled="disabled"
         :placeholder="keyPlaceholder ?? t('config.kv.keyPlaceholder')"
         :aria-label="keyPlaceholder ?? t('config.kv.keyPlaceholder')"
-        @input="updateKey(index, ($event.target as HTMLInputElement).value)"
+        @input="updateKey(index, $event)"
       />
       <div class="value-cell">
         <SecretField
@@ -168,6 +205,7 @@ function shouldMaskRow(key: string, secretValues: boolean): boolean {
     </div>
 
     <p v-if="invalid" role="alert">{{ t('config.editor.invalidForm') }}</p>
+    <p v-if="emptyBlocked" role="status">{{ t('config.editor.invalidForm') }}</p>
     <div class="footer">
       <DialogButton small :label="t('config.kv.add')" :disabled="disabled" @click="addRow" />
     </div>

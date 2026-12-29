@@ -50,6 +50,7 @@ interface Pending {
   controller: AbortController
   promise: Promise<ImageLink>
   retry: boolean
+  priorFailure?: string
   viewers: number
   started: boolean
 }
@@ -92,10 +93,24 @@ export class ImagePreviews {
       'abort',
       () => {
         viewers.delete(signal)
-        if (!viewers.size && this.active.get(id) === viewers) this.active.delete(id)
+        if (!viewers.size && this.active.get(id) === viewers) {
+          this.active.delete(id)
+          this.cancelUnused(id, this.pending.get(id))
+        }
       },
       { once: true },
     )
+  }
+
+  private cancelUnused(id: string, job: Pending | undefined): void {
+    // Settled viewers still need renewals; direct calls have no signal in active.
+    if (!job || this.pending.get(id) !== job || job.started) return
+    if (job.viewers !== 0 || this.active.has(id)) return
+    this.pending.delete(id)
+    job.controller.abort()
+    if (job.retry && job.priorFailure !== undefined && !this.pending.has(id) && !this.failures.has(id)) {
+      this.failures.set(id, job.priorFailure)
+    }
   }
 
   private removeLink(id: string): void {
@@ -138,9 +153,9 @@ export class ImagePreviews {
   load(api: RefApi, sid: string, id: string, retry: boolean, signal?: AbortSignal): Promise<string> {
     if (signal?.aborted) return Promise.reject(signal.reason)
     if (signal) this.retain(id, signal)
-    if (retry) this.failures.delete(id)
     const failure = this.failures.get(id)
-    if (failure) return Promise.reject(new RefError('Preview failed', failure))
+    if (retry) this.failures.delete(id)
+    else if (failure) return Promise.reject(new RefError('Preview failed', failure))
     const cached = this.links.get(id)
     if (!retry && cached && performance.now() < cached.expiresAt) return Promise.resolve(cached.url)
     if (cached) this.removeLink(id)
@@ -151,6 +166,7 @@ export class ImagePreviews {
       this.pending.delete(id)
     }
     const job = this.pending.get(id) ?? this.schedule(api, sid, id, retry)
+    if (retry && failure !== undefined && job.priorFailure === undefined) job.priorFailure = failure
     job.viewers++
     const url = job.promise.then((link) => {
       job.controller.signal.throwIfAborted()
@@ -159,7 +175,7 @@ export class ImagePreviews {
     })
     if (!signal) return url
     const leave = () => {
-      if (--job.viewers === 0 && this.pending.get(id) === job && !job.started) this.drop(id)
+      if (--job.viewers === 0) this.cancelUnused(id, job)
     }
     signal.addEventListener('abort', leave, { once: true })
     return url.finally(() => signal.removeEventListener('abort', leave))

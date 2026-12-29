@@ -18,16 +18,22 @@ import { parseJsoncObject } from '../../config/jsonc.ts'
 import type { JsonObject } from '../../config/jsonPatch.ts'
 import { provideConfigSubEditorHost } from '../../config/subEditorState.ts'
 import {
+  coversUnpickedChild,
   draftChanges,
+  equivalentDraft,
   itemsTarget,
+  matchesSavedScope,
+  nextResetEvidence,
   provideEditHost,
   resetTarget,
+  reviewPreview,
+  saveRow,
   validEdits,
-  validPreview,
+  type ResetEvidence,
 } from '../../config/subscriptionEdits.ts'
 import { highlight, type HighlightToken } from '../../highlight/highlighter.ts'
 import type { IconKey } from '../../icons/generated/icons.ts'
-import { RefError } from '../../net/connection.ts'
+import { RefError, RefResponseError } from '../../net/connection.ts'
 import type {
   ConfigChange,
   ConfigFileEntry,
@@ -36,6 +42,7 @@ import type {
   ConfigSubscription,
   ConfigSubscriptionInput,
   ResetTarget,
+  SubscriptionEdits,
 } from '../../proto/generated'
 import { useConnectionStore } from '../../stores/connection.ts'
 import { useDialogsStore, type ConfigSectionId } from '../../stores/dialogs.ts'
@@ -122,10 +129,24 @@ const doc = shallowRef<JsonObject>({})
 const jsonParseError = ref<string | null>(null)
 const documentDraft = computed(() => readConfig(rawText.value))
 const preview = shallowRef<ConfigResetPreview>()
+// Baseline evidence, not draft state. Never mutate published maps or paths.
+function emptyEvidence(): ResetEvidence {
+  return { paths: new Map(), puts: new Map() }
+}
+let knownPaths: ResetEvidence = emptyEvidence()
 // Only known values for *draft-only* operations, never a reconstructed remote file.
 const origins = shallowRef<Map<string, string>>()
 const releaseIds = computed(() => preview.value?.release_ids ?? [])
 const confirmingReset = ref(false)
+type ExtraPrompt = {
+  hidden: number
+  visible: number
+  finish: (accept: boolean) => void
+  accept: () => void
+  cancel: () => void
+}
+const extraReset = shallowRef<ExtraPrompt>()
+const extraPrompt = useTemplateRef<HTMLElement>('extraPrompt')
 const original = ref(false)
 const tokens = shallowRef<HighlightToken[]>()
 const editorKey = ref(0)
@@ -305,6 +326,7 @@ const changes = computed(() => {
     if (!item.id) {
       for (let i = 1; i <= item.path.length; i++) {
         const pin = visiblePins.value.get(JSON.stringify(item.path.slice(0, i)))
+        if (pin?.kind === 'removed' && i < item.path.length) continue
         if (pin) {
           mark = { ...pin, kind: i === item.path.length ? item.kind : 'set', blocked: false }
           break
@@ -597,6 +619,7 @@ function discardEdits(): void {
 
 function applyFilesInfo(info: ConfigFilesInfo): void {
   if (info.files.filter((entry) => entry.file === info.selected_file).length !== 1) throw stale()
+  knownPaths = emptyEvidence()
   loadedHello.value = connection.hello
   filesInfo.value = info
   savedRawText.value = info.raw_text
@@ -617,6 +640,7 @@ function stale(): RefError {
 
 function configError(error: unknown): string {
   const code = error instanceof RefError ? error.code : undefined
+  if (error instanceof RefResponseError && !code) return t('config.editor.subscription.rejected')
   switch (code) {
     case 'config_stale':
     case 'config_commit_unknown':
@@ -673,11 +697,23 @@ async function runRequest(action: (check: () => void) => Promise<void>): Promise
   }
 }
 
+async function readFiles(file?: string): Promise<ConfigFilesInfo> {
+  try {
+    return await connection.getConfigFiles(file, workspace.effectiveCwd)
+  } catch (error: unknown) {
+    // A failed read cannot establish an uncertain write or impose its lock.
+    if (error instanceof RefError && error.code === 'config_commit_unknown') {
+      throw new RefError('Configuration read failed')
+    }
+    throw error
+  }
+}
+
 async function fetchInitial(): Promise<void> {
   loading.value = true
   if (!connected.value) actionError.value = t('config.editor.subscription.config_unavailable')
   await runRequest(async (check) => {
-    const info = await connection.getConfigFiles(undefined, workspace.effectiveCwd)
+    const info = await readFiles()
     check()
     applyFilesInfo(info)
   })
@@ -732,12 +768,69 @@ function onUpdateRawText(nextRaw: string): void {
   recordEdit(raw.slice(0, offset(first)) + middle + raw.slice(offset(normalized.length - tail)))
 }
 
+// A control may already have emitted a document in the stack that starts a flush.
+// Draft registration alone must not defer the first callback.
+let docAwaitingRender = false
+watch(
+  doc,
+  () => {
+    docAwaitingRender = true
+  },
+  { flush: 'sync' },
+)
+watch(
+  doc,
+  () => {
+    docAwaitingRender = false
+  },
+  { flush: 'post' },
+)
+
 // Each flush can emit a replacement document. Let Vue distribute that document
 // before the next scope commits, or two children could write over each other.
 async function flushForm(): Promise<boolean> {
   if (disposed || busy.value) return false
   busy.value = true
   try {
+    if (docAwaitingRender && incomplete.value && formReady.value) {
+      const owner = {
+        dialog: dialogs.current,
+        request: requestSerial,
+        editor: editorKey.value,
+        reset: subEditors.resetVersion.value,
+        section: activeSection.value,
+        mode: editorMode.value,
+        action: pendingDirtyAction.value,
+        files: filesInfo.value,
+        file: selectedFile.value,
+        revision: edits.value?.revision,
+        paths: knownPaths,
+        hello: connection.hello,
+        cwd: workspace.effectiveCwd,
+      }
+      await nextTick()
+      if (
+        disposed ||
+        !busy.value ||
+        docAwaitingRender ||
+        dialogs.current?.kind !== 'config' ||
+        dialogs.current !== owner.dialog ||
+        requestSerial !== owner.request ||
+        editorKey.value !== owner.editor ||
+        subEditors.resetVersion.value !== owner.reset ||
+        activeSection.value !== owner.section ||
+        editorMode.value !== owner.mode ||
+        pendingDirtyAction.value !== owner.action ||
+        filesInfo.value !== owner.files ||
+        selectedFile.value !== owner.file ||
+        edits.value?.revision !== owner.revision ||
+        knownPaths !== owner.paths ||
+        connection.hello !== owner.hello ||
+        workspace.effectiveCwd !== owner.cwd
+      ) {
+        return false
+      }
+    }
     for (let i = 0; i < 64 && incomplete.value && formReady.value; i++) {
       subEditors.flushPendingDrafts()
       await nextTick()
@@ -834,6 +927,7 @@ function validDraft(): boolean {
 function currentTarget(target: ResetTarget, before: ConfigDocument | undefined): boolean {
   if (target.kind === 'all') return true
   const list = changes.value ?? []
+  if (coversUnpickedChild(target, retained.value) || coversUnpickedChild(target, list)) return false
   const ids = new Map(list.filter((item) => item.id).map((item) => [item.id, item]))
   const paths = new Map(list.filter((item) => !item.id).map((item) => [JSON.stringify(item.path), item]))
   const hidden = retained.value.some((item) => !item.path.length)
@@ -864,34 +958,108 @@ function currentTarget(target: ResetTarget, before: ConfigDocument | undefined):
   )
 }
 
+function confirmExtraReset(hidden: number, visible: number): Promise<boolean> {
+  return new Promise((finish) => {
+    const owner: ExtraPrompt = {
+      hidden,
+      visible,
+      finish,
+      accept: () => finishExtraReset(true, owner),
+      cancel: () => finishExtraReset(false, owner),
+    }
+    extraReset.value = owner
+    void nextTick(() => {
+      if (extraReset.value === owner) extraPrompt.value?.querySelector('button')?.focus()
+    })
+  })
+}
+
+function finishExtraReset(accept: boolean, owner: ExtraPrompt | undefined = extraReset.value): void {
+  if (!owner || extraReset.value !== owner) return
+  extraReset.value = undefined
+  owner.finish(accept)
+}
+
+function copyTarget(target: ResetTarget): ResetTarget {
+  if (target.kind === 'all') return { kind: 'all' }
+  return { kind: 'items', ids: [...target.ids], draft_paths: target.draft_paths.map((path) => [...path]) }
+}
+
+function sameChanges(a: ConfigChange[], b: ConfigChange[]): boolean {
+  return a.length === b.length && a.every((item, index) => sameChange(item, b[index]))
+}
+
 async function previewReset(target: ResetTarget): Promise<void> {
   confirmingReset.value = false
   const metadata = edits.value
   const before = documentDraft.value
+  const owner = knownPaths
+  const requested = copyTarget(target)
   if (!canReset.value || !metadata || !(await flushForm())) return
   if (!canReset.value || metadata !== edits.value || !validDraft()) return
   const file = selectedFile.value
   await runRequest(async (check) => {
     await nextTick()
     check()
-    if (incomplete.value || !formReady.value || !currentTarget(target, before)) {
+    if (owner !== knownPaths) throw stale()
+    if (incomplete.value || !formReady.value || !currentTarget(requested, before)) {
       throw new RefError('Incomplete draft', 'invalid_reset')
     }
-    const result = await connection.previewConfigReset(
-      file,
-      metadata.revision,
-      rawText.value,
-      releaseIds.value,
-      target,
-    )
-    check()
-    if (incomplete.value || !formReady.value) throw stale()
-    if (!validPreview(result, file, metadata, releaseIds.value, target)) throw stale()
-    applyResetDraft(result)
+    const prior = { ...metadata, changes: copyChanges(metadata.changes) }
+    const saved = readConfig(savedRawText.value)
+    const content = rawText.value
+    const released = [...releaseIds.value]
+    const evidence = {
+      known: new Map([...owner.paths].map(([id, path]) => [id, [...path]] as const)),
+      puts: new Map(owner.puts),
+      marks: copyChanges(changes.value ?? []),
+      draft: readConfig(content),
+    }
+    const checkEvidence = () => {
+      check()
+      if (!writable.value || !editable.value || incomplete.value || !formReady.value) throw stale()
+      if (metadata !== filesInfo.value?.subscription_edits || saved?.raw !== savedRawText.value) throw stale()
+      if (metadata !== edits.value || prior.status !== metadata.status) throw stale()
+      if (prior.revision !== metadata.revision) throw stale()
+      if (!validEdits(metadata) || !sameChanges(prior.changes, metadata.changes)) throw stale()
+      if (content !== rawText.value || !sameList(released, releaseIds.value)) throw stale()
+      if (owner !== knownPaths || !sameChanges(evidence.marks, changes.value ?? [])) throw stale()
+      if (!currentTarget(requested, before)) throw stale()
+    }
+    checkEvidence()
+    const result = await connection
+      .previewConfigReset(file, prior.revision, content, [...released], copyTarget(requested))
+      .catch((error: unknown) => {
+        if (error instanceof RefError && error.code === 'config_commit_unknown') {
+          throw new RefError('Unconfirmed preview')
+        }
+        throw error
+      })
+    const review = () => {
+      checkEvidence()
+      return reviewPreview(result, file, prior, released, requested, saved, evidence)
+    }
+    const decision = review()
+    if (decision.kind === 'reject') throw stale()
+    if (decision.kind === 'confirm') {
+      const raw = result.raw_text
+      const ids = [...result.release_ids]
+      const changes = copyChanges(result.changes)
+      if (!(await confirmExtraReset(decision.hidden, decision.visible))) return
+      const again = review()
+      if (again.kind !== 'confirm') throw stale()
+      if (again.hidden !== decision.hidden || again.visible !== decision.visible) throw stale()
+      if (raw !== result.raw_text || !sameList(ids, result.release_ids)) throw stale()
+      if (!sameChanges(changes, result.changes)) throw stale()
+    }
+    const copy = { ...result, release_ids: [...result.release_ids], changes: copyChanges(result.changes) }
+    const next = nextResetEvidence(prior, { paths: evidence.known, puts: evidence.puts }, copy.changes)
+    if (!next) throw stale()
+    applyResetDraft(copy, next)
   })
 }
 
-function applyResetDraft(result: ConfigResetPreview): void {
+function applyResetDraft(result: ConfigResetPreview, next: ResetEvidence): void {
   const parsed = readConfig(result.raw_text)
   if (!parsed || parsed.duplicate) throw stale()
   const before = snapshot()
@@ -906,6 +1074,7 @@ function applyResetDraft(result: ConfigResetPreview): void {
   const last = history.at(-1)?.after
   if (last && last.text !== before.text) history.push({ before: last, after: before })
   history.push({ before, after })
+  knownPaths = next
   undo.value = trimHistory(history)
   redo.value = []
   restoreDraft(after)
@@ -1007,7 +1176,7 @@ function onProfileSelectChange(event: Event): void {
 
 async function loadProfile(file: string): Promise<void> {
   await runRequest(async (check) => {
-    const info = await connection.getConfigFiles(file, workspace.effectiveCwd)
+    const info = await readFiles(file)
     check()
     if (info.selected_file !== file) throw stale()
     applyFilesInfo(info)
@@ -1220,20 +1389,31 @@ async function reloadCurrent(): Promise<void> {
       info =
         subscribed && !active
           ? await connection.refreshConfigSubscription(file, workspace.effectiveCwd)
-          : await connection.getConfigFiles(file, workspace.effectiveCwd)
+          : await readFiles(file)
       check()
       if (info.selected_file !== file) throw stale()
     } catch (error) {
       check()
       if (dirty.value) throw error
       if (subscribed) {
-        const latest = await connection.getConfigFiles(file, workspace.effectiveCwd)
+        let latest: ConfigFilesInfo
+        try {
+          latest = await readFiles(file)
+        } catch (readError: unknown) {
+          if (
+            error instanceof RefError &&
+            (error.code === 'config_stale' || error.code === 'config_commit_unknown')
+          ) {
+            throw error
+          }
+          throw readError
+        }
         check()
         if (!dirty.value && latest.selected_file === file) applyFilesInfo(latest)
         throw error
       }
       if (!(error instanceof RefError && error.code === 'not_found')) throw error
-      info = await connection.getConfigFiles(undefined, workspace.effectiveCwd)
+      info = await readFiles()
       check()
     }
     applyFilesInfo(info)
@@ -1244,39 +1424,115 @@ async function reloadCurrent(): Promise<void> {
   })
 }
 
+type SaveSnapshot = Readonly<{
+  file: string
+  content: string
+  base: string
+  cwd: string | undefined
+  revision?: string
+  prior: SubscriptionEdits | undefined
+  ids: readonly string[]
+  draft?: ConfigDocument
+  known: ResetEvidence
+  subscription: ConfigSubscription | null
+}>
+
+function copyChanges(items: ConfigChange[]): ConfigChange[] {
+  return items.map((item) => ({ ...item, path: [...item.path] }))
+}
+
+function sameList(a: readonly string[], b: readonly string[]): boolean {
+  return a.length === b.length && a.every((item, index) => b[index] === item)
+}
+
+function sameChange(a: ConfigChange, b: ConfigChange | undefined): boolean {
+  return !!b && a.id === b.id && a.kind === b.kind && a.blocked === b.blocked && sameList(a.path, b.path)
+}
+
+function sameBinding(a: ConfigSubscription, b: ConfigSubscription): boolean {
+  return (
+    a.url === b.url &&
+    (a.name ?? null) === (b.name ?? null) &&
+    a.auto_update === b.auto_update &&
+    a.interval_minutes === b.interval_minutes &&
+    a.update_on_startup === b.update_on_startup
+  )
+}
+
+function checkSave(info: ConfigFilesInfo, sent: SaveSnapshot): 'saved' | 'structureOnly' {
+  const row = saveRow(info, sent.file, sent.content, sent.revision)
+  if (!row) throw new RefError('Unconfirmed save', 'config_commit_unknown')
+  if (!sent.subscription) return 'saved'
+  if (!row.subscription || !sameBinding(sent.subscription, row.subscription)) throw stale()
+  const next = info.subscription_edits
+  if (!next || !equivalentDraft(sent.draft, info.raw_text)) throw stale()
+  const byId = new Map(next.changes.map((item) => [item.id, item]))
+  if (sent.ids.some((id) => byId.has(id))) throw stale()
+  if (!sent.prior) throw stale()
+  if (!matchesSavedScope(sent.prior, sent.known, next.changes, sent.base, info.raw_text, sent.ids)) {
+    throw stale()
+  }
+  if (next.revision !== sent.revision) return 'saved'
+  if (sent.ids.length || sent.prior.status !== 'ready' || info.raw_text !== sent.base) throw stale()
+  const prior = sent.prior.changes
+  if (prior.length !== byId.size || prior.some((item) => !sameChange(item, byId.get(item.id)))) throw stale()
+  return 'structureOnly'
+}
+
 async function save(continueAfter = false): Promise<void> {
+  const known = knownPaths
   if (!canSave.value || !(await flushForm()) || !writable.value || !validDraft()) return
   if (!changed.value && !missingLocal.value) return
   const action = continueAfter ? pendingDirtyAction.value : null
   pendingDirtyAction.value = null
-  const file = selectedFile.value
-  const active = selectedEntry.value?.active ?? false
-  const revision = edits.value?.revision
   const ok = await runRequest(async (check) => {
     await nextTick()
     check()
-    if (incomplete.value || !formReady.value) {
+    if (known !== knownPaths) throw stale()
+    if (incomplete.value || !formReady.value || !validDraft()) {
       throw new RefError('Incomplete draft', 'invalid_reset')
     }
-    const cwd = workspace.effectiveCwd
+    const active = selectedEntry.value?.active ?? false
+    const prior = edits.value
+    const sent: SaveSnapshot = {
+      file: selectedFile.value,
+      content: rawText.value,
+      base: savedRawText.value,
+      cwd: workspace.effectiveCwd,
+      revision: prior?.revision,
+      known,
+      prior: prior && { ...prior, changes: copyChanges(prior.changes) },
+      ids: [...releaseIds.value],
+      draft: documentDraft.value,
+      subscription: selectedSubscription.value && { ...selectedSubscription.value },
+    }
+    const { file, content, cwd, revision } = sent
     let info: ConfigFilesInfo
     try {
       info = revision
-        ? await connection.saveConfigFile(file, rawText.value, cwd, revision, releaseIds.value)
-        : await connection.saveConfigFile(file, rawText.value, cwd)
+        ? await connection.saveConfigFile(file, content, cwd, revision, [...sent.ids])
+        : await connection.saveConfigFile(file, content, cwd)
     } catch (error) {
-      if (error instanceof RefError && error.code) throw error
+      if (error instanceof RefError) {
+        const code = error.code
+        if (code === 'config_unavailable') {
+          if (!disposed) verifyBeforeWriting.value = true
+          throw error
+        }
+        if (code === 'config_stale' || code === 'config_commit_unknown') throw error
+        const refusal = !code || ['config_conflict', 'config_trust_required', 'invalid_reset'].includes(code)
+        if (error instanceof RefResponseError && refusal) throw error
+      }
       throw new RefError('Unconfirmed save', 'config_commit_unknown')
     }
     check()
-    if (incomplete.value || !formReady.value) throw stale()
-    if (info.selected_file !== file) throw stale()
-    const subscribed = !!info.files.find((entry) => entry.file === file)?.subscription
-    if (subscribed !== !!revision || (subscribed && !validEdits(info.subscription_edits))) throw stale()
-    const unchanged = revision && info.subscription_edits?.revision === revision
-    if (unchanged && (releaseIds.value.length || info.raw_text !== savedRawText.value)) throw stale()
+    if (incomplete.value || !formReady.value || !writable.value) throw stale()
+    if (sent.known !== knownPaths) throw stale()
+    if (content !== rawText.value || !sameList(sent.ids, releaseIds.value)) throw stale()
+    const outcome = checkSave(info, sent)
     applyFilesInfo(info)
-    const notice = unchanged ? t('config.editor.subscription.structureOnly') : saveNoticeText(file, active)
+    const notice =
+      outcome === 'structureOnly' ? t('config.editor.subscription.structureOnly') : saveNoticeText(file, active)
     notices.push('info', notice)
   })
   if (ok && action && !disposed && writable.value && !dirty.value) await proceed(action)
@@ -1299,6 +1555,8 @@ function onWindowKeydown(event: KeyboardEvent): void {
 }
 
 function invalidate(): void {
+  knownPaths = emptyEvidence()
+  finishExtraReset(false)
   disposed = true
   requestSerial++
   draftSerial++
@@ -1342,8 +1600,21 @@ watch(
   { flush: 'sync' },
 )
 
+watch(
+  [connected, () => connection.hello],
+  () => {
+    knownPaths = emptyEvidence()
+    finishExtraReset(false)
+  },
+  { flush: 'sync' },
+)
+
 onMounted(() => {
-  dialogs.setCloseGuard(() => guardDirty({ kind: 'close' }))
+  dialogs.setCloseGuard(() => {
+    if (!extraReset.value) return guardDirty({ kind: 'close' })
+    finishExtraReset(false)
+    return false
+  })
   window.addEventListener('keydown', onWindowKeydown)
   void fetchInitial()
 })
@@ -1758,6 +2029,23 @@ onBeforeUnmount(() => {
       <div v-if="statusText || (selectedSubscription.last_error && !preview)" class="sub-error" role="alert">
         <Icon icon="error-16" class="sub-icon" />
         <span>{{ statusText || t('config.editor.subscription.failed') }}</span>
+      </div>
+    </div>
+
+    <div v-if="extraReset" ref="extraPrompt" class="prompt-bar warn" role="alert">
+      <span class="prompt-text">
+        {{
+          t('config.editor.subscription.confirmExtra', { hidden: extraReset.hidden, visible: extraReset.visible })
+        }}
+      </span>
+      <div class="prompt-actions">
+        <DialogButton small :label="t('dialog.cancel')" :onClick="extraReset.cancel" />
+        <DialogButton
+          small
+          kind="danger"
+          :label="t('config.editor.subscription.applyExtra')"
+          :onClick="extraReset.accept"
+        />
       </div>
     </div>
 

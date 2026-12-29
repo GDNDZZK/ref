@@ -2,6 +2,7 @@
 
 import { defineStore } from 'pinia'
 import { computed, onScopeDispose, ref, shallowRef, watch } from 'vue'
+import { readFilesInfo, saveRow } from '../config/subscriptionEdits.ts'
 import { translate } from '../i18n/index.ts'
 import { RefApi } from '../net/api.ts'
 import {
@@ -16,11 +17,11 @@ import {
 import type { BackendConfig, BackendSource } from '../net/backend.ts'
 import { channelTransport } from '../net/channel.ts'
 import type { UpstreamTarget } from '../net/channel.ts'
-import { RefConnection, protocolOf } from '../net/connection.ts'
+import { RefConnection, RefError, RefFrameError, protocolOf } from '../net/connection.ts'
 import type { ConnectionState, EventFrame, HelloResult } from '../net/connection.ts'
 import { keys } from '../net/keystore.ts'
 import { webSocket, webSocketTransport } from '../net/transport.ts'
-import type { ServerInfo } from '../net/transport.ts'
+import type { BridgeIssue, ServerInfo } from '../net/transport.ts'
 import { PROTOCOL_VERSION } from '../proto/generated'
 import type {
   ConfigFilesInfo,
@@ -57,6 +58,7 @@ export const useConnectionStore = defineStore('connection', () => {
   const deferredDefault = ref(false)
   const state = ref<ConnectionState>('connecting')
   const detail = ref('')
+  const bridgeIssue = ref<BridgeIssue>()
   const hello = shallowRef<HelloResult>()
   const config = shallowRef<ServerConfigInfo>()
   const serverInfo = shallowRef<ServerInfo>()
@@ -155,6 +157,7 @@ export const useConnectionStore = defineStore('connection', () => {
 
     created.onState((next, why) => {
       if (created !== connection) return
+      bridgeIssue.value = created.bridgeIssue
       state.value = next
       detail.value = why
       if (next !== 'open') return
@@ -171,7 +174,8 @@ export const useConnectionStore = defineStore('connection', () => {
     })
     created.onError((error) => {
       if (created !== connection) return
-      notices.pushError(error)
+      if (error instanceof RefFrameError) notices.push('error', translate('connection.unrecognizedFrame'))
+      else notices.pushError(error)
     })
     created.open()
   }
@@ -193,6 +197,7 @@ export const useConnectionStore = defineStore('connection', () => {
     fatal.value = undefined
     state.value = 'connecting'
     detail.value = ''
+    bridgeIssue.value = undefined
     for (const listener of beforeSwitchListeners) listener({ leavingReadonly })
   }
 
@@ -312,8 +317,11 @@ export const useConnectionStore = defineStore('connection', () => {
     return reloadingCount > 0 ? 'ignored' : 'external'
   }
 
-  function getConfigFiles(file?: string, cwd?: string): Promise<ConfigFilesInfo> {
-    return getApi().getConfigFiles(file, cwd)
+  async function getConfigFiles(file?: string, cwd?: string): Promise<ConfigFilesInfo> {
+    const info = readFilesInfo(await getApi().getConfigFiles(file, cwd), file)
+    if (info === 'stale') throw new RefError('Invalid configuration selection', 'config_stale')
+    if (!info) throw new RefError('Invalid configuration snapshot')
+    return info
   }
 
   function previewConfigReset(
@@ -326,9 +334,17 @@ export const useConnectionStore = defineStore('connection', () => {
     return getApi().previewConfigReset(file, expectedRevision, content, releaseIds, target)
   }
 
-  async function configFileResult(result: Promise<ConfigFilesInfo>): Promise<ConfigFilesInfo> {
+  async function configFileResult(
+    result: Promise<ConfigFilesInfo>,
+    save?: { file: string; content: string; revision?: string },
+  ): Promise<ConfigFilesInfo> {
     const source = api
+    const session = hello.value
     const info = await result
+    if (save && !saveRow(info, save.file, save.content, save.revision)) {
+      throw new RefError('Unconfirmed save', 'config_commit_unknown')
+    }
+    if (save && (hello.value !== session || state.value !== 'open')) return info
     // The editor presents a safe subscription warning; don't toast arbitrary server text.
     if (api === source && !info.files.some((entry) => entry.subscription)) pushWarnings(info.warnings)
     return info
@@ -341,7 +357,11 @@ export const useConnectionStore = defineStore('connection', () => {
     expectedRevision?: string,
     releaseIds?: string[],
   ): Promise<ConfigFilesInfo> {
-    return configFileResult(getApi().saveConfigFile(file, content, cwd, expectedRevision, releaseIds))
+    return configFileResult(getApi().saveConfigFile(file, content, cwd, expectedRevision, releaseIds), {
+      file,
+      content,
+      revision: expectedRevision,
+    })
   }
 
   async function createConfigFile(
@@ -425,6 +445,7 @@ export const useConnectionStore = defineStore('connection', () => {
   return {
     state,
     detail,
+    bridgeIssue,
     hello,
     serverInfo,
     protocol,

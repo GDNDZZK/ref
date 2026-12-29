@@ -1111,6 +1111,11 @@ provide(chatScrollKey, {
 })
 
 // --- Session-wide image lightbox navigation.
+// Published blocks can lag the resident index by a frame. A queue grant is not history.
+function residentStored(session: ChatSession, id: ImageRef['id'] | undefined): boolean {
+  return !!id && session.storedImagesEnabled && session.storedImageBound(id, true)
+}
+
 const sessionImages = computed<ImageRef[]>(() => {
   const list: ImageRef[] = []
   for (const block of blocks.value) {
@@ -1119,17 +1124,32 @@ const sessionImages = computed<ImageRef[]>(() => {
     }
     if (block.kind === 'user' || block.kind === 'compaction') {
       for (const image of block.goalContext?.images ?? []) {
-        if (image.id !== null) list.push(image)
+        if (residentStored(props.session, image.id)) list.push(image)
       }
     }
     if (block.kind !== 'user' && block.kind !== 'tool') continue
     for (const image of block.images) {
-      if (image.id !== null) list.push(image)
+      if (residentStored(props.session, image.id)) list.push(image)
     }
   }
   return list
 })
-const selectedUrl = ref<string>()
+
+type SelectionLease = {
+  session: ChatSession
+  key: string
+  id: string
+  preview: boolean
+  generation: number
+  revision: number
+  signal: AbortSignal
+  selectionId: number
+  fallbackError?: string
+}
+
+const selection = shallowRef<SelectionLease>()
+let selectedRequest: AbortController | undefined
+let selectionSerial = 0
 const lightboxOpen = ref(false)
 const selectedKey = ref<string>()
 const everOpenedLightbox = ref(false)
@@ -1150,7 +1170,9 @@ function imageKey(image: ImageRef): string {
 const lightboxIndex = computed({
   get: () => sessionImages.value.findIndex((image) => imageKey(image) === selectedKey.value),
   set: (index: number) => {
-    selectedKey.value = imageKey(sessionImages.value[index]!)
+    const image = sessionImages.value[index]
+    if (!image) return
+    selectedKey.value = imageKey(image)
   },
 })
 
@@ -1159,30 +1181,50 @@ const selectedRevision = computed(() => {
   const id = selectedImage.value?.id
   return id ? props.session.imageRevision(id) : 0
 })
+
+function currentSelection(lease: SelectionLease): boolean {
+  const { session, signal, preview, generation } = lease
+  if (signal.aborted || signal !== selectedRequest?.signal || session !== props.session) return false
+  if (!lightboxOpen.value || !pageVisible.value || !paneVisible.value) return false
+  const image = selectedImage.value
+  if (!image || image.id !== lease.id || imageKey(image) !== lease.key) return false
+  if ((image.preview !== undefined) !== preview || selectedRevision.value !== lease.revision) return false
+  if (preview) return session.previewsEnabled && session.previewGeneration === generation
+  return residentStored(session, lease.id) && session.imageGeneration === generation
+}
+
+function selectionUrl({ session, preview, id }: SelectionLease): string | undefined {
+  return preview ? session.previewUrl(id) : session.storedUrl(id)
+}
+
+function selectionError({ session, preview, id }: SelectionLease): string | undefined {
+  return preview ? session.previewError(id) : session.storedError(id)
+}
+
+// The lease check belongs to the selection. A thumbnail can renew its shared link.
 const lightboxItems = computed<LightboxItem[]>(() =>
-  sessionImages.value.map((image) => {
+  sessionImages.value.map((image, index) => {
     const caption = imageCaption(image) || t('chat.preview.image')
-    if (image !== selectedImage.value) return { caption, url: '' }
-    const id = image.id!
-    const session = props.session
-    const preview = image.preview !== undefined
-    const cached = preview ? session.previewUrl(id) : session.storedUrl(id)
-    const url = cached && cached === selectedUrl.value ? cached : ''
-    const code = preview ? session.previewError(id) : session.storedError(id)
+    const lease = selection.value
+    if (index !== lightboxIndex.value || !lease || !currentSelection(lease)) return { caption, url: '' }
+
+    const { session, preview, id, generation, selectionId, fallbackError } = lease
+    const url = fallbackError ? '' : (selectionUrl(lease) ?? '')
+    const code = fallbackError ?? selectionError(lease)
     const error = code ? t(previewErrorKey(code)) : undefined
-    const generation = preview ? session.previewGeneration : session.imageGeneration
     const decodeFailed = () => {
+      if (!currentSelection(lease) || selectionUrl(lease) !== url) return
       if (preview) session.previewDecodeFailed(id, url, generation)
       else session.storedFailed(id, url, generation)
     }
-    return { url, caption, error, decodeFailed }
+    return { url, caption, error, decodeFailed, selectionId }
   }),
 )
 
 function releaseSelection(): void {
   selectedRequest?.abort()
   selectedRequest = undefined
-  selectedUrl.value = undefined
+  selection.value = undefined
 }
 
 function clearLightbox(): void {
@@ -1203,52 +1245,81 @@ watch(
 )
 watch([() => props.session, () => props.session.imageGeneration], clearLightbox)
 
-let selectedRequest: AbortController | undefined
-
 // Only prefetch adjacent stored pictures. Never read a Markdown source speculatively.
 async function ensureImageUrl(image: ImageRef | undefined, signal: AbortSignal): Promise<void> {
   if (!image?.id || image.preview || signal.aborted) return
+  const session = props.session
+  const id = image.id
+  if (!residentStored(session, id)) return
+  const revision = session.imageRevision(id)
   const viewer = new AbortController()
-  const release = () => viewer.abort()
+  // A neighbor can be revoked while the current selection remains valid.
+  const stop = watch(
+    () => session === props.session && residentStored(session, id) && session.imageRevision(id) === revision,
+    (valid) => {
+      if (!valid) release()
+    },
+  )
+  function release(): void {
+    if (viewer.signal.aborted) return
+    signal.removeEventListener('abort', release)
+    stop()
+    viewer.abort()
+  }
   signal.addEventListener('abort', release, { once: true })
   try {
-    await props.session.imageUrl(image.id, false, viewer.signal)
+    await session.imageUrl(id, false, viewer.signal)
   } catch {
     // The cache records errors for when the picture is selected.
   } finally {
-    signal.removeEventListener('abort', release)
     release()
   }
 }
 
 async function loadSelected(index: number, retry = false): Promise<void> {
-  releaseSelection()
-  if (!lightboxOpen.value || !pageVisible.value || !paneVisible.value) return
-  const image = sessionImages.value[index]
-  if (!image?.id || selectedImage.value !== image) return
+  if (!lightboxOpen.value || !pageVisible.value || !paneVisible.value) return releaseSelection()
   const session = props.session
+  const image = selectedImage.value
+  if (!image?.id) return releaseSelection()
   const preview = image.preview
-  const revision = selectedRevision.value
-  const generation = preview ? session.previewGeneration : session.imageGeneration
+  if (preview ? !session.previewsEnabled : !residentStored(session, image.id)) return releaseSelection()
+
+  // A stale retry must not release a newer selection or restart a pending load.
+  if (index !== lightboxIndex.value) return
+  if (retry) {
+    const active = selection.value
+    if (!active || !currentSelection(active) || !(active.fallbackError ?? selectionError(active))) return
+  }
+  releaseSelection()
   selectedRequest = new AbortController()
   const { signal } = selectedRequest
+  const lease: SelectionLease = {
+    session,
+    key: imageKey(image),
+    id: image.id,
+    preview: preview !== undefined,
+    generation: preview ? session.previewGeneration : session.imageGeneration,
+    revision: selectedRevision.value,
+    signal,
+    selectionId: ++selectionSerial,
+  }
+  let failed = false
   try {
-    const url = await (preview
+    await (preview
       ? session.markdownImageUrl(preview.messageId, preview.partIndex, preview.src, retry, signal)
       : session.imageUrl(image.id, retry, signal))
-    if (signal.aborted || !lightboxOpen.value || !pageVisible.value || !paneVisible.value) return
-    if (selectedKey.value !== imageKey(image) || selectedImage.value?.id !== image.id) return
-    if (selectedRevision.value !== revision) return
-    if (generation !== (preview ? session.previewGeneration : session.imageGeneration)) return
-    selectedUrl.value = url
-    // Only compete for the cache once the selected image has secured its place.
-    const current = lightboxIndex.value
-    void ensureImageUrl(sessionImages.value[current - 1], signal)
-    void ensureImageUrl(sessionImages.value[current + 1], signal)
   } catch {
-    // The shared cache exposes errors. Removal and global revocation close the viewer;
-    // a local replacement keeps the same selection and starts a new request.
+    failed = true
   }
+  if (!currentSelection(lease)) return
+  if (failed && !selectionError(lease)) lease.fallbackError = 'preview_unavailable'
+  selection.value = lease
+  if (failed) return
+
+  // Only compete for the cache once the selected image has secured its place.
+  const current = lightboxIndex.value
+  void ensureImageUrl(sessionImages.value[current - 1], signal)
+  void ensureImageUrl(sessionImages.value[current + 1], signal)
 }
 
 watch(
@@ -1298,7 +1369,7 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   document.removeEventListener('visibilitychange', visibilityChanged)
-  selectedRequest?.abort()
+  releaseSelection()
   window.removeEventListener('keydown', onKeydown)
   sizeObserver.disconnect()
   holdObserver.disconnect()

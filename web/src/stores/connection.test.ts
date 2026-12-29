@@ -5,6 +5,7 @@ import { createPinia, setActivePinia } from 'pinia'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { nextTick } from 'vue'
 import { createAppI18n } from '../i18n/index.ts'
+import { snapshot, userMessage } from '../model/testMessages.ts'
 import {
   KIND_BINARY,
   KIND_TEXT,
@@ -16,12 +17,14 @@ import {
   utf8,
 } from '../net/channelCrypto.ts'
 import { BACKEND_STORAGE_KEY } from '../net/backend.ts'
-import { STORAGE_KEY, keys } from '../net/keystore.ts'
+import { CLOSE_KEY_REJECTED } from '../net/channel.ts'
+import { KeyStore, STORAGE_KEY, keys } from '../net/keystore.ts'
 import { PROTOCOL_VERSION } from '../proto/generated'
 import fixture from '../../../crates/web/fixtures/channel.json'
 import { useConnectionStore } from './connection.ts'
 import { useDialogsStore } from './dialogs.ts'
 import { useNoticesStore } from './notices.ts'
+import { useWorkspaceStore } from './workspace.ts'
 
 const hex = (text: string, length: number): Uint8Array => fromHex(text, length)!
 const ROOT = hex(fixture.root, 32)
@@ -37,7 +40,9 @@ class FakeRefWeb {
   static failUpstream = false
   static rejectHello = false
   static deferInfo = false
+  static bridgeClose?: number
   readonly url: string
+  authAttempts = 0
   control?: Record<string, unknown>
   hello?: Record<string, unknown>
   resumeInfo?: () => void
@@ -65,12 +70,18 @@ class FakeRefWeb {
         this.hello = frame // unsealed development connection
         return
       }
+      this.authAttempts++
       return this.auth(data)
     }
     const opened = this.opener!.open(data)
     const request = JSON.parse(new TextDecoder().decode(opened.plaintext)) as Record<string, unknown>
     if (opened.kind === KIND_BINARY) {
       this.control = request
+      const code = FakeRefWeb.bridgeClose
+      if (code !== undefined) {
+        setTimeout(() => this.onclose?.({ code, reason: 'hidden' }))
+        return
+      }
       const reply = FakeRefWeb.failUpstream
         ? { op: 'upstream_error', error: 'upstream unavailable' }
         : { op: 'upstream_ready', cwd: CWD }
@@ -137,6 +148,7 @@ beforeEach(() => {
   FakeRefWeb.failUpstream = false
   FakeRefWeb.rejectHello = false
   FakeRefWeb.deferInfo = false
+  FakeRefWeb.bridgeClose = undefined
   vi.stubGlobal('WebSocket', FakeRefWeb)
   localStorage.clear()
   keys.rejected()
@@ -147,6 +159,7 @@ afterEach(() => {
   const connection = useConnectionStore()
   connection.stop()
   connection.$dispose()
+  vi.useRealTimers()
   vi.unstubAllGlobals()
   vi.unstubAllEnvs()
 })
@@ -323,6 +336,214 @@ describe('connection store through ref-web', () => {
     },
     DERIVE_TIMEOUT_MS * 2,
   )
+
+  it.each(['startup', 'submit'] as const)('signOut wins during derive #%#', async (scenario) => {
+    vi.useFakeTimers()
+    let resume!: () => void
+    const gate = new Promise<void>((resolve) => {
+      resume = resolve
+    })
+    let attempts = 0
+    const store = new KeyStore(localStorage, async (key) => {
+      attempts++
+      if (attempts === 1) await gate
+      return key === fixture.key ? ROOT : new Uint8Array(ROOT.length)
+    })
+    const connection = useConnectionStore()
+    const required = Object.getOwnPropertyDescriptor(keys, 'required')!
+    try {
+      Object.defineProperty(keys, 'required', {
+        get: () => store.required,
+        set: (value: boolean) => {
+          store.required = value
+        },
+      })
+      vi.spyOn(keys, 'setKey').mockImplementation(store.setKey.bind(store))
+      vi.spyOn(keys, 'hasKey').mockImplementation(store.hasKey.bind(store))
+      vi.spyOn(keys, 'rootFor').mockImplementation(store.rootFor.bind(store))
+      vi.spyOn(keys, 'clear').mockImplementation(store.clear.bind(store))
+      vi.spyOn(keys, 'rejected').mockImplementation(store.rejected.bind(store))
+
+      const opened = vi.fn()
+      connection.onOpen(opened)
+      const first = vi.fn()
+      if (scenario === 'startup') keys.setKey(fixture.key)
+      connection.start('ws://ref-web/ws')
+      if (scenario === 'submit') void connection.submitKey('previous').then(first)
+      await vi.advanceTimersByTimeAsync(1)
+      expect(attempts).toBe(1)
+      expect(first).not.toHaveBeenCalled()
+      const old = FakeRefWeb.opened[0]!
+      connection.signOut()
+      await vi.advanceTimersByTimeAsync(1)
+      if (scenario === 'submit') expect(first).toHaveBeenCalledExactlyOnceWith(false)
+
+      resume()
+      await vi.advanceTimersByTimeAsync(60_000)
+      expect(FakeRefWeb.opened.length).toBe(1)
+      expect(old.authAttempts).toBe(0)
+      expect(old.control === undefined).toBe(true)
+      expect(old.hello === undefined).toBe(true)
+      expect(opened).not.toHaveBeenCalled()
+      expect(connection.keyRequired).toBe(true)
+      expect(connection.serverInfo === undefined).toBe(true)
+      expect(connection.hello === undefined).toBe(true)
+      expect(keys.required).toBe(true)
+      expect(keys.hasKey()).toBe(false)
+      expect(new KeyStore(localStorage).hasKey()).toBe(false)
+
+      const next = vi.fn()
+      void connection.submitKey(fixture.key).then(next)
+      await vi.advanceTimersByTimeAsync(100)
+      expect(attempts).toBe(2)
+      expect(FakeRefWeb.opened.length).toBe(2)
+      expect(FakeRefWeb.opened[1]!.authAttempts).toBe(1)
+      expect(next).toHaveBeenCalledExactlyOnceWith(true)
+      expect(connection.keyRequired).toBe(false)
+      expect(connection.state).toBe('open')
+      expect(opened).toHaveBeenCalledExactlyOnceWith(false)
+      expect(first).toHaveBeenCalledTimes(scenario === 'submit' ? 1 : 0)
+    } finally {
+      connection.stop()
+      resume()
+      vi.restoreAllMocks()
+      Object.defineProperty(keys, 'required', required)
+      store.clear()
+    }
+  })
+
+  it('retries a 4401 after frame 0 without forgetting the Web key', async () => {
+    vi.useFakeTimers()
+    FakeRefWeb.bridgeClose = CLOSE_KEY_REJECTED
+    const connection = withStoredKey()
+    connection.start('ws://ref-web/ws')
+    await vi.advanceTimersByTimeAsync(100)
+    expect(FakeRefWeb.opened.length).toBe(1)
+    expect(FakeRefWeb.opened[0]!.control !== undefined).toBe(true)
+    expect(FakeRefWeb.opened[0]!.hello === undefined).toBe(true)
+    expect(connection.detail.includes('hidden')).toBe(false)
+    expect(connection.bridgeIssue).toBeUndefined()
+    expect(connection.keyRequired).toBe(false)
+    expect(keys.hasKey()).toBe(true)
+
+    FakeRefWeb.bridgeClose = undefined
+    await vi.advanceTimersByTimeAsync(500)
+    expect(FakeRefWeb.opened.length).toBe(2)
+    expect(FakeRefWeb.opened[1]!.authAttempts).toBe(1)
+    expect(connection.state).toBe('open')
+  })
+
+  it(
+    'accepts the key once on a full bridge, then retries the original target',
+    async () => {
+      FakeRefWeb.deferInfo = true
+      FakeRefWeb.bridgeClose = 4429
+      const temporary = { url: 'ws://temp/ws', token: 'only-upstream' }
+      const connection = useConnectionStore()
+      connection.start('ws://ref-web/ws', undefined, { temporary })
+      const accepted = vi.fn()
+      void connection.submitKey(fixture.key).then(accepted)
+      const first = FakeRefWeb.opened[0]!
+      await until(() => !!first.resumeInfo)
+      expect(accepted).not.toHaveBeenCalled()
+      vi.useFakeTimers()
+      first.resumeInfo!()
+      await vi.advanceTimersByTimeAsync(4999)
+      expect(FakeRefWeb.opened).toHaveLength(1)
+      expect(connection.bridgeIssue).toBe('busy')
+      expect(connection.keyRequired).toBe(false)
+      expect(keys.hasKey()).toBe(true)
+      expect(connection.state).toBe('connecting')
+      expect(connection.detail).not.toContain('hidden')
+      expect(connection.hello).toBeUndefined()
+      expect(accepted).toHaveBeenCalledExactlyOnceWith(true)
+      FakeRefWeb.bridgeClose = undefined
+      FakeRefWeb.deferInfo = false
+      await vi.advanceTimersByTimeAsync(100)
+      expect(connection.state).toBe('open')
+      expect(FakeRefWeb.opened).toHaveLength(2)
+      const target = { op: 'connect_upstream', mode: 'explicit', ...temporary }
+      expect(first.control).toEqual(target)
+      expect(first.hello).toBeUndefined()
+      expect(FakeRefWeb.opened[1]!.control).toEqual(target)
+      expect(connection.bridgeIssue).toBeUndefined()
+      expect(accepted).toHaveBeenCalledOnce()
+    },
+    DERIVE_TIMEOUT_MS,
+  )
+
+  it('never sends a temporary token for a busy observer and cancels backoff on logout', async () => {
+    vi.useFakeTimers()
+    FakeRefWeb.bridgeClose = 4429
+    FakeRefWeb.readonlyInfo = true
+    const connection = withStoredKey()
+    connection.start('ws://ref-web/ws', undefined, { temporary: { url: 'ws://temp/ws', token: 'private' } })
+    await vi.advanceTimersByTimeAsync(4999)
+    expect(FakeRefWeb.opened).toHaveLength(1)
+    expect(FakeRefWeb.opened[0]!.control).toEqual({ op: 'connect_upstream', mode: 'cli_default' })
+    expect(connection.temporaryBackend).toBeUndefined()
+    expect(connection.bridgeIssue).toBe('busy')
+    connection.signOut()
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(FakeRefWeb.opened).toHaveLength(1)
+    expect(connection.bridgeIssue).toBeUndefined()
+  })
+
+  it('stops before hello on a bridge limit, retaining the key until a manual switch', async () => {
+    vi.useFakeTimers()
+    FakeRefWeb.bridgeClose = 4413
+    const connection = withStoredKey()
+    connection.start('ws://ref-web/ws')
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(connection.state).toBe('closed')
+    expect(connection.bridgeIssue).toBe('limit')
+    expect(connection.keyRequired).toBe(false)
+    expect(keys.hasKey()).toBe(true)
+    expect(FakeRefWeb.opened).toHaveLength(1)
+    expect(FakeRefWeb.opened[0]!.hello).toBeUndefined()
+    FakeRefWeb.bridgeClose = undefined
+    connection.switchBackend({ mode: 'temporary', url: 'ws://other/ws' })
+    await vi.advanceTimersByTimeAsync(100)
+    expect(connection.bridgeIssue).toBeUndefined()
+    expect(connection.state).toBe('open')
+  })
+
+  it('suspends visible images immediately on a live bridge limit', async () => {
+    createAppI18n(['en'])
+    const connection = withStoredKey()
+    connection.start('ws://ref-web/ws')
+    await until(() => connection.state === 'open')
+    const chat = useWorkspaceStore().chat('ses_1')
+    const id = 'u1:1:0'
+    const prompt = userMessage('u1', 'image')
+    prompt.parts.push({ type: 'image', name: null, mime: 'image/png', data: '', id, size: 12 })
+    const api = connection.getApi()
+    vi.spyOn(api, 'attach').mockResolvedValue(snapshot([prompt]))
+    vi.spyOn(api, 'getImage').mockResolvedValue({
+      url: `${location.origin}/api/image/v1/${'a'.repeat(64)}/${'b'.repeat(64)}`,
+      size: 12,
+      mime: 'image/png',
+      expiresAt: performance.now() + 29_000,
+    })
+    await chat.attach(true)
+    await chat.imageUrl(id)
+    expect(chat.storedUrl(id)).toBeDefined()
+    FakeRefWeb.opened[0]!.onclose?.({ code: 4413, reason: 'hidden' })
+    expect(connection.bridgeIssue).toBe('limit')
+    expect(chat.storedUrl(id)).toBeUndefined()
+    expect(chat.storedImagesEnabled).toBe(false)
+    chat.dispose()
+  })
+
+  it('does not apply bridge policy to direct development sockets', async () => {
+    vi.useFakeTimers()
+    const connection = useConnectionStore()
+    connection.start('ws://direct/ws', '/work', { direct: true })
+    FakeRefWeb.opened[0]!.onclose?.({ code: 4413, reason: 'direct' })
+    await vi.advanceTimersByTimeAsync(500)
+    expect(FakeRefWeb.opened).toHaveLength(2)
+    expect(connection.bridgeIssue).toBeUndefined()
+  })
 
   it('signs in from the stored root alone', async () => {
     localStorage.setItem(STORAGE_KEY, JSON.stringify({ salt: fixture.salt, root: fixture.root }))

@@ -9,7 +9,7 @@ import { createAppI18n } from '../i18n/index.ts'
 import type { Block } from '../model/blocks.ts'
 import type { ChatSession } from '../model/chatSession.ts'
 import ChatView from './ChatView.vue'
-import ImageLightbox from './ImageLightbox.vue'
+import ImageLightbox, { type LightboxItem } from './ImageLightbox.vue'
 
 describe('ImageLightbox', () => {
   afterEach(() => {
@@ -34,6 +34,134 @@ describe('ImageLightbox', () => {
     await nextTick()
     expect(document.body.querySelector('.loading-placeholder')).not.toBeNull()
     wrapper.unmount()
+  })
+
+  it('distinguishes selection identity from standalone position', async (): Promise<void> => {
+    const item = { url: `${location.origin}/a`, caption: 'a' }
+    const selected: LightboxItem = { ...item, selectionId: 0 }
+    const wrapper = mount(ImageLightbox, {
+      props: { images: [selected], index: 0 },
+      attachTo: document.body,
+      global: { plugins: [createAppI18n(['en'])] },
+    })
+    const picture = () => document.querySelector('.scrim img')!
+    async function zoom() {
+      document.querySelector<HTMLButtonElement>('.zoom-in')!.click()
+      await nextTick()
+      expect(picture().classList.contains('zoomed')).toBe(true)
+      return picture()
+    }
+    function replaced(old: Element) {
+      expect(old.isConnected).toBe(false)
+      expect(picture()).not.toBe(old)
+      expect(picture().classList.contains('zoomed')).toBe(false)
+    }
+    try {
+      const original = await zoom()
+      await wrapper.setProps({ images: [item, selected], index: 1 })
+      expect(picture()).toBe(original)
+      expect(original.isConnected).toBe(true)
+      expect(original.classList.contains('zoomed')).toBe(true)
+      expect(document.querySelector('.counter')?.textContent?.trim()).toBe('2 / 2')
+
+      // Selection 0 and standalone index 0 are distinct even at the same URL.
+      await wrapper.setProps({ images: [item, item], index: 0 })
+      replaced(original)
+      const standalone = await zoom()
+      await wrapper.setProps({ index: 1 })
+      replaced(standalone)
+      const second = await zoom()
+      await wrapper.setProps({ images: [item, { ...item, selectionId: 1 }] })
+      replaced(second)
+      const failed = { ...selected, url: '', error: 'Image unavailable' }
+      await wrapper.setProps({ images: [failed, item], index: 0 })
+      document.querySelector<HTMLButtonElement>('.preview-error button')!.click()
+      expect(wrapper.emitted('retry')).toEqual([[0]])
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('keeps pan on selection reindex and resets on local navigation', async (): Promise<void> => {
+    const url = `${location.origin}/a`
+    const left = { url, caption: 'left' }
+    const selected: LightboxItem = { url, caption: 'selected', selectionId: 7 }
+    const right = { url, caption: 'right' }
+    const wrapper = mount(ImageLightbox, {
+      props: { images: [left, selected, right], index: 1 },
+      attachTo: document.body,
+      global: { plugins: [createAppI18n(['en'])] },
+    })
+    const picture = () => document.querySelector<HTMLImageElement>('.scrim img')!
+    const text = (selector: string) => document.querySelector(selector)?.textContent?.trim()
+    try {
+      const original = picture()
+      original.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }))
+      await nextTick()
+      expect(text('.zoom-reset')).toBe('200%')
+      original.dispatchEvent(
+        new PointerEvent('pointerdown', { button: 0, pointerId: 1, clientX: 100, clientY: 100 }),
+      )
+      await nextTick()
+      original.dispatchEvent(new PointerEvent('pointermove', { pointerId: 1, clientX: 140, clientY: 125 }))
+      await nextTick()
+      original.dispatchEvent(new PointerEvent('pointerup', { pointerId: 1, clientX: 140, clientY: 125 }))
+      await nextTick()
+      const transform = original.style.transform
+      expect(transform).toBe('translate3d(40px, 25px, 0) scale(2)')
+      expect(text('.counter')).toBe('2 / 3')
+
+      await wrapper.setProps({ images: [{ ...selected }, right], index: 0 })
+      expect(text('.counter')).toBe('1 / 2')
+      expect(text('.caption')).toBe('selected')
+      expect(picture()).toBe(original)
+      expect(original.isConnected).toBe(true)
+      expect(text('.zoom-reset')).toBe('200%')
+      expect(original.style.transform).toBe(transform)
+      expect(wrapper.emitted('update:index')).toBeUndefined()
+
+      document.querySelector<HTMLButtonElement>('.nav.next')!.click()
+      await nextTick()
+      expect(wrapper.emitted('update:index')).toEqual([[1]])
+      expect(text('.counter')).toBe('2 / 2')
+      expect(text('.caption')).toBe('right')
+      expect(original.isConnected).toBe(false)
+      expect(picture()).not.toBe(original)
+      expect(text('.zoom-reset')).toBe('100%')
+      expect(picture().style.transform).toBe('translate3d(0px, 0px, 0) scale(1)')
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it.each([
+    { selectionId: 1, object: 'b' },
+    { selectionId: 2, object: 'a' },
+  ])('old image error cannot poison same index %#', async ({ selectionId, object }) => {
+    const first = { url: `${location.origin}/a`, caption: 'a', selectionId: 1, decodeFailed: vi.fn() }
+    const next = { url: `${location.origin}/${object}`, caption: 'b', selectionId, decodeFailed: vi.fn() }
+    const wrapper = mount(ImageLightbox, {
+      props: { images: [first] },
+      attachTo: document.body,
+      global: { plugins: [createAppI18n(['en'])] },
+    })
+    try {
+      const old = document.querySelector('.scrim img')!
+      document.querySelector<HTMLButtonElement>('.zoom-in')!.click()
+      await nextTick()
+      expect(old.classList.contains('zoomed')).toBe(true)
+      await wrapper.setProps({ images: [next] })
+      old.dispatchEvent(new Event('error'))
+      expect(first.decodeFailed).not.toHaveBeenCalled()
+      expect(next.decodeFailed).not.toHaveBeenCalled()
+      expect(old.isConnected).toBe(false)
+      const current = document.querySelector('.scrim img')!
+      expect(current.classList.contains('zoomed')).toBe(false)
+      current.dispatchEvent(new Event('error'))
+      expect(next.decodeFailed).toHaveBeenCalledOnce()
+    } finally {
+      wrapper.unmount()
+    }
   })
 
   it('prevents wheel events on the lightbox scrim and image from scrolling behind it and zooms', async () => {
@@ -178,7 +306,7 @@ describe('ImageLightbox', () => {
     wrapper.unmount()
   })
 
-  it('navigates across images from multiple blocks inside ChatView', async () => {
+  it('navigates across images from multiple blocks inside ChatView', async (): Promise<void> => {
     const originalResizeObserver = globalThis.ResizeObserver
     globalThis.ResizeObserver = class {
       observe() {}
@@ -247,6 +375,8 @@ describe('ImageLightbox', () => {
         loadOlder: vi.fn(),
         consumePendingScrollSeq: (): number | undefined => undefined,
         storedImagesEnabled: true,
+        storedImageBound: (imageId: string, _residentOnly?: boolean): boolean =>
+          imageId === 'img_1' || imageId === 'img_2',
         imageGeneration: 0,
         imageRevision: () => 0,
         storedUrl,

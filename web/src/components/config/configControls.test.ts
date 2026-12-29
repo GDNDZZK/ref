@@ -375,6 +375,54 @@ describe('StringListEditor', () => {
     await wrapper.findAll('.item-row')[1]!.findAll('button')[2]!.trigger('click')
     expect(items).toEqual(['--yes', '@modelcontextprotocol/server-github'])
   })
+
+  it('moves down with stable row identity', async (): Promise<void> => {
+    const wrapper = mount(StringListEditor, {
+      props: {
+        modelValue: ['A', 'B', 'C'],
+        'onUpdate:modelValue': (next: string[]) => {
+          void wrapper.setProps({ modelValue: next })
+        },
+      },
+      global: i18nGlobal(),
+    })
+    try {
+      const inputs = () => wrapper.findAll('.item-row input').map((item) => item.element as HTMLInputElement)
+      const button = (row: number, index: number) =>
+        wrapper.findAll('.item-row')[row]!.findAll('button')[index]!.element as HTMLButtonElement
+      const [a, b, c] = inputs()
+      const down = button(0, 1)
+      expect(down.disabled).toBe(false)
+      down.click()
+      await wrapper.vm.$nextTick()
+      expect(wrapper.emitted('update:modelValue')).toEqual([[['B', 'A', 'C']]])
+      expect(inputs()[0]).toBe(b)
+      expect(inputs()[1]).toBe(a)
+      expect(inputs()[2]).toBe(c)
+      expect(button(1, 1)).toBe(down)
+      down.click()
+      await wrapper.vm.$nextTick()
+      expect(inputs().map((input) => input.value)).toEqual(['B', 'C', 'A'])
+      expect(inputs()[2]).toBe(a)
+      expect(button(2, 1).disabled).toBe(true)
+      expect(button(0, 0).disabled).toBe(true)
+      button(2, 1).click()
+      button(0, 0).click()
+      expect(wrapper.emitted('update:modelValue')).toHaveLength(2)
+      button(2, 0).click()
+      await wrapper.vm.$nextTick()
+      button(1, 0).click()
+      await wrapper.vm.$nextTick()
+      expect(inputs().map((input) => input.value)).toEqual(['A', 'B', 'C'])
+      expect(inputs()[0]).toBe(a)
+      await wrapper.setProps({ disabled: true })
+      expect(down.disabled).toBe(true)
+      down.click()
+      expect(wrapper.emitted('update:modelValue')).toHaveLength(4)
+    } finally {
+      wrapper.unmount()
+    }
+  })
 })
 
 describe('KeyValueEditor', () => {

@@ -5,6 +5,7 @@
 #include <QJsonValue>
 #include <QPointer>
 #include <QSet>
+#include <QSignalBlocker>
 #include <QUrl>
 #include <algorithm>
 #include <cmath>
@@ -346,6 +347,90 @@ bool validSelection(const proto::ConfigFilesInfo& info, bool active = false, boo
 	return selected->subscription && !info.subscriptionEdits->revision.isEmpty();
 }
 
+proto::ConfigSubscription stableBinding(const proto::ConfigSubscription& sub)
+{
+	return {.name = sub.name, .url = sub.url, .autoUpdate = sub.autoUpdate,
+	        .intervalMinutes = sub.intervalMinutes, .updateOnStartup = sub.updateOnStartup};
+}
+
+bool sameBinding(const proto::ConfigSubscription& a, const proto::ConfigSubscription& b)
+{
+	return a.name == b.name && a.url == b.url && a.autoUpdate == b.autoUpdate
+		&& a.intervalMinutes == b.intervalMinutes && a.updateOnStartup == b.updateOnStartup;
+}
+
+bool matchesSave(const proto::ConfigFilesInfo& info, const QString& file, const QString& sent,
+                 const QString& baseline, const std::optional<proto::SubscriptionEdits>& prior,
+                 const QStringList& released, const QMap<QString, QStringList>& known,
+                 const std::optional<proto::ConfigSubscription>& binding, std::optional<OrderedJsonObject>& resultRoot)
+{
+	resultRoot.reset();
+	if(info.selectedFile != file || !validSelection(info) || info.subscriptionEdits.has_value() != prior.has_value()
+	   || info.parseError || !info.parsed.isObject() || !ConfigJsonPatcher::parseJsonc(info.rawText))
+	{
+		return false;
+	}
+	const auto selected = std::find_if(info.files.cbegin(), info.files.cend(), [&](const auto& entry) {
+		return entry.file == file;
+	});
+	if(selected == info.files.cend() || !selected->exists || binding.has_value() != prior.has_value()
+	   || selected->subscription.has_value() != binding.has_value()
+	   || (binding && !sameBinding(*binding, *selected->subscription)))
+	{
+		return false;
+	}
+	if(!prior)
+	{
+		return released.isEmpty() && info.rawText == sent;
+	}
+
+	const auto& next = *info.subscriptionEdits;
+	const bool unchanged = next.revision == prior->revision;
+	if(next.status != "ready"_L1)
+	{
+		return false;
+	}
+	// Only a structural no-op can return the old token and the old source text.
+	if(unchanged && (prior->status != "ready"_L1 || !released.isEmpty() || info.rawText != baseline
+	                 || next.changes.size() != prior->changes.size()))
+	{
+		return false;
+	}
+	QMap<QString, proto::ConfigChange> saved;
+	for(const auto& item : prior->changes)
+	{
+		saved.insert(*item.id, item);
+	}
+	for(const auto& item : next.changes)
+	{
+		if(item.blocked || released.contains(*item.id))
+		{
+			return false;
+		}
+		const auto old = saved.constFind(*item.id);
+		if(unchanged && (old == saved.cend() || old->path != item.path || old->kind != item.kind || old->blocked))
+		{
+			return false;
+		}
+		if(old != saved.cend() && !item.path.isEmpty())
+		{
+			const auto path = old->path.isEmpty() ? known.value(*item.id) : old->path;
+			if(!path.isEmpty() && path != item.path)
+			{
+				return false;
+			}
+		}
+	}
+	const auto draft = ConfigJsonPatcher::comparisonRoot(sent);
+	const auto returned = ConfigJsonPatcher::comparisonRoot(info.rawText);
+	if(!draft || !returned || *draft != *returned)
+	{
+		return false;
+	}
+	resultRoot = *returned;
+	return true;
+}
+
 QVariantMap fileEntryToMap(const proto::ConfigFileEntry& entry)
 {
 	const QString label = entry.label.value_or(QString());
@@ -389,22 +474,24 @@ ConfigEditorController::ConfigEditorController(Connection& connection, BackendCo
 	, m_backendConfig(backendConfig)
 {
 	connect(&m_connection, &Connection::stateChanged, this, [this] {
-		const bool wasSaving = m_saving;
-		if(m_loaded || isBusy())
-		{
-			setErrorText(editError(wasSaving ? u"config_commit_unknown"_s : QString()));
-		}
-		m_loaded = false;
+		const auto before = beforeInstall();
+		const bool failed = m_saving && m_savePhase != SavePhase::Finishing;
+		const bool uncertain = failed && m_savePhase != SavePhase::Preparing;
+		m_savePhase = SavePhase::None;
+		const bool busy = isBusy();
 		++m_fetchSerial;
 		++m_mutationEpoch;
-		setLoading(false);
-		setSaving(false);
-		if(wasSaving)
-		{
-			emit saveFailed();
-		}
 		++m_draftSerial;
-		emit draftEditsChanged();
+		if(m_loaded || busy)
+		{
+			m_errorText = editError(uncertain ? u"config_commit_unknown"_s : QString());
+		}
+		m_loaded = false;
+		m_knownPaths.clear();
+		m_savedBinding.reset();
+		m_resetReview.reset();
+		m_loading = m_saving = false;
+		notifyInstalled(before, Installation::Disconnected, busy, failed);
 	});
 }
 
@@ -416,7 +503,7 @@ std::optional<QString> ConfigEditorController::optionalCwd() const
 
 void ConfigEditorController::open(const QString& targetCwd)
 {
-	if(!writable() || m_dirty || m_saving)
+	if(!writable() || m_dirty || m_saving || m_resetReview)
 	{
 		return;
 	}
@@ -430,16 +517,28 @@ void ConfigEditorController::open(const QString& targetCwd)
 
 void ConfigEditorController::loadFile(const QString& fileName)
 {
-	if(!writable() || m_dirty || m_saving)
+	if(!writable() || m_dirty || m_saving || m_resetReview)
 	{
 		return;
 	}
-	if(fileName.trimmed().isEmpty())
+	const QString target = fileName.trimmed();
+	if(target.isEmpty())
 	{
 		return;
 	}
+	// Clearing an error can synchronously dispatch a write or replace the draft.
+	// Don't claim a fetch serial on return from a superseded load.
+	const QPointer<ConfigEditorController> self(this);
+	const int epoch = m_mutationEpoch, serial = m_fetchSerial;
+	const auto version = m_draftSerial;
+	const auto cwd = optionalCwd();
 	setErrorText({});
-	fetchTask(fileName.trimmed(), false);
+	if(!self || epoch != m_mutationEpoch || serial != m_fetchSerial || version != m_draftSerial
+	   || cwd != optionalCwd() || !writable() || m_dirty || m_saving || m_resetReview)
+	{
+		return;
+	}
+	fetchTask(target, false);
 }
 
 void ConfigEditorController::save()
@@ -448,62 +547,108 @@ void ConfigEditorController::save()
 	{
 		return;
 	}
-	if(!canEdit())
+	if(!canEdit() || (m_selectedFileSubscribed && !m_parseError.isEmpty()))
 	{
 		emit saveFailed();
 		return;
 	}
-	setErrorText({});
+	saveTask();
+}
 
-	QString contentToSave;
-	if(m_mode == "json"_L1 || m_selectedFileSubscribed)
+ConfigEditorController::BeforeInstall ConfigEditorController::beforeInstall() const
+{
+	return {m_errorText, m_parseError, m_mode, m_dirty};
+}
+
+void ConfigEditorController::notifyInstalled(const BeforeInstall& before, Installation kind, bool busyChanged, bool failed)
+{
+	const QPointer<ConfigEditorController> self(this);
+	const int epoch = m_mutationEpoch, serial = m_fetchSerial;
+	const auto version = m_draftSerial;
+	// Retire the old continuation first. Property invalidations have no payload:
+	// even if a direct slot edits again, observers must see the live values.
+	if(failed)
 	{
-		const auto checked = ConfigJsonPatcher::parseJsonc(m_rawText);
-		if(!checked)
+		emit saveFailed();
+	}
+	if(self && busyChanged)
+	{
+		emit busyStateChanged();
+	}
+	if(self && before.parseError != m_parseError)
+	{
+		emit parseErrorChanged();
+	}
+	if(self && before.error != m_errorText)
+	{
+		emit errorTextChanged();
+	}
+	if(self && before.dirty != m_dirty)
+	{
+		emit dirtyChanged();
+	}
+	if(self)
+	{
+		emit draftEditsChanged();
+	}
+	if(!self || kind == Installation::Disconnected)
+	{
+		return;
+	}
+	if(before.mode != m_mode)
+	{
+		emit modeChanged();
+	}
+	if(kind != Installation::Discard && self)
+	{
+		emit filesChanged();
+		if(self)
 		{
-			setParseError(checked.error().message);
-			setErrorText(checked.error().message);
-			emit saveFailed();
-			return;
+			emit envStatusChanged();
 		}
-		setParseError({});
-		m_patcher.setOrderedRoot(checked->orderedRoot());
-		contentToSave = m_selectedFileSubscribed || m_rawText.endsWith(u'\n') ? m_rawText : m_rawText + u'\n';
 	}
-	else
+	if(self)
 	{
-		contentToSave = m_patcher.toJson();
+		emit parsedChanged();
 	}
-
-	const bool wasSubscribed = m_selectedFileSubscribed;
-	saveTask(m_selectedFile, std::move(contentToSave), wasSubscribed);
+	if(self)
+	{
+		emit rawTextChanged();
+	}
+	if(self && kind == Installation::Discard && epoch == m_mutationEpoch && serial == m_fetchSerial && version == m_draftSerial)
+	{
+		emit draftReplaced(0, 0);
+	}
 }
 
 void ConfigEditorController::discard()
 {
-	m_rawText = m_baselineRawText;
-	if(m_hasValidBaseline)
+	const auto before = beforeInstall();
+	bool revoked;
 	{
-		m_patcher.setOrderedRoot(m_baselineRoot);
-		setParseError({});
+		const QSignalBlocker blocker(this);
+		m_rawText = m_baselineRawText;
+		if(m_hasValidBaseline)
+		{
+			m_patcher.setOrderedRoot(m_baselineRoot);
+			setParseError({});
+		}
+		else
+		{
+			m_patcher.setOrderedRoot({});
+			const auto reparsed = ConfigJsonPatcher::parseJsonc(m_baselineRawText);
+			setParseError(reparsed ? QString() : reparsed.error().message);
+		}
+		++m_revision;
+		setErrorText({});
+		revoked = restoreSavedEdits();
+		updateDirty(false);
+		if(m_selectedFileSubscribed && !visualRoundTripSafe(m_rawText))
+		{
+			m_mode = u"json"_s;
+		}
 	}
-	else
-	{
-		m_patcher.setOrderedRoot({});
-		const auto reparsed = ConfigJsonPatcher::parseJsonc(m_baselineRawText);
-		setParseError(reparsed ? QString() : reparsed.error().message);
-	}
-	++m_revision;
-	setErrorText({});
-	restoreSavedEdits();
-	updateDirty(false);
-	if(m_selectedFileSubscribed && !visualRoundTripSafe(m_rawText))
-	{
-		setMode(u"json"_s);
-	}
-	emit parsedChanged();
-	emit rawTextChanged();
-	emit draftReplaced(0, 0);
+	notifyInstalled(before, Installation::Discard, revoked);
 }
 
 void ConfigEditorController::createProfile(const QString& label, bool cloneCurrent, const QString& file)
@@ -661,6 +806,7 @@ bool ConfigEditorController::setMode(const QString& targetMode)
 		return true;
 	}
 	++m_draftSerial;
+	clearReview();
 	if(targetMode == "visual"_L1)
 	{
 		const auto checked = ConfigJsonPatcher::parseJsonc(m_rawText);
@@ -1250,7 +1396,10 @@ QVariantList ConfigEditorController::variantOptions(const QString& modelRef) con
 
 void ConfigEditorController::applyServerInfo(const proto::ConfigFilesInfo& info, bool resetModeOnValid)
 {
+	const auto before = beforeInstall();
 	m_loaded = false;
+	m_knownPaths.clear();
+	m_savedBinding.reset();
 	m_configDir = info.configDir;
 	m_selectedFile = info.selectedFile;
 	m_selectedFileActive = (info.selectedFile == "ref.json"_L1);
@@ -1271,6 +1420,10 @@ void ConfigEditorController::applyServerInfo(const proto::ConfigFilesInfo& info,
 			m_selectedFileSubscribed = entry.subscription.has_value();
 			m_loaded = !m_selectedFileSubscribed || info.subscriptionEdits.has_value();
 			m_selectedSubscription = subscriptionToMap(entry.subscription);
+			if(entry.subscription)
+			{
+				m_savedBinding = stableBinding(*entry.subscription);
+			}
 		}
 		mappedFiles.append(fileEntryToMap(entry));
 	}
@@ -1299,37 +1452,28 @@ void ConfigEditorController::applyServerInfo(const proto::ConfigFilesInfo& info,
 	{
 		m_baselineRoot = parsed ? parsed->orderedRoot() : OrderedJsonObject::fromJsonObject(info.parsed.toObject());
 		m_patcher.setOrderedRoot(m_baselineRoot);
-		setParseError({});
+		m_parseError.clear();
 		if(m_selectedFileSubscribed && !visualRoundTripSafe(info.rawText))
 		{
 			m_mode = u"json"_s;
-			emit modeChanged();
 		}
 		else if(resetModeOnValid && m_mode != "visual"_L1)
 		{
 			m_mode = u"visual"_s;
-			emit modeChanged();
 		}
 	}
 	else
 	{
 		m_baselineRoot = {};
 		m_patcher.setOrderedRoot({});
-		setParseError(info.parseError.value_or(tr("Configuration root must be a JSON object.")));
-		if(m_mode != "json"_L1)
-		{
-			m_mode = u"json"_s;
-			emit modeChanged();
-		}
+		m_parseError = info.parseError.value_or(tr("Configuration root must be a JSON object."));
+		m_mode = u"json"_s;
 	}
 
 	++m_revision;
-	restoreSavedEdits();
-	updateDirty(false);
-	emit filesChanged();
-	emit envStatusChanged();
-	emit parsedChanged();
-	emit rawTextChanged();
+	const bool revoked = restoreSavedEdits();
+	m_dirty = false;
+	notifyInstalled(before, Installation::Baseline, revoked);
 }
 
 void ConfigEditorController::afterPatcherMutated()
@@ -1409,6 +1553,10 @@ QCoro::Task<> ConfigEditorController::fetchTask(std::optional<QString> fileName,
 		co_return;
 	}
 	setLoading(false);
+	if(!self || serial != m_fetchSerial)
+	{
+		co_return;
+	}
 	if(version != m_draftSerial || !writable())
 	{
 		setErrorText(editError({}));
@@ -1416,7 +1564,7 @@ QCoro::Task<> ConfigEditorController::fetchTask(std::optional<QString> fileName,
 	}
 	if(!result)
 	{
-		setErrorText(result.error().message);
+		setErrorText(editError({}));
 		co_return;
 	}
 	if((fileName && *fileName != result->selectedFile) || !validSelection(*result, !fileName, true))
@@ -1427,50 +1575,211 @@ QCoro::Task<> ConfigEditorController::fetchTask(std::optional<QString> fileName,
 	applyServerInfo(*result, resetModeOnValid);
 }
 
-QCoro::Task<> ConfigEditorController::saveTask(QString fileName, QString content, bool wasSubscribed)
+void ConfigEditorController::reportWriteFailure(const client::Result<proto::ConfigFilesInfo>& result, bool forSave)
 {
-	if(!canEdit() || fileName != m_selectedFile || wasSubscribed != m_selectedFileSubscribed)
+	// A missing/invalid success payload is no more conclusive than losing the connection.
+	// Only an explicit server rejection can leave the current revision safe to retry.
+	const auto code = !result && result.error().serverRejected ? result.error().code : u"config_commit_unknown"_s;
+	const bool requiresRead = code == "config_commit_unknown"_L1 || code == "config_stale"_L1 || code == "config_unavailable"_L1;
+	const bool correctable = code == "config_conflict"_L1 || code == "config_trust_required"_L1 || code == "invalid_reset"_L1;
+	// A future code is still a rejection, but unlike an uncoded refusal it may invalidate the Save baseline.
+	const bool unknownSaveCode = forSave && !code.isEmpty() && !requiresRead && !correctable;
+	if(requiresRead || unknownSaveCode)
 	{
-		emit saveFailed();
-		co_return;
+		m_loaded = false;
+		emit draftEditsChanged();
 	}
+	else if(!correctable)
+	{
+		setErrorText(tr("The server rejected the save. Check your draft and try again."));
+		return;
+	}
+	setErrorText(editError(unknownSaveCode ? u"config_commit_unknown"_s : code));
+}
+
+QCoro::Task<> ConfigEditorController::saveTask()
+{
+	const QPointer<ConfigEditorController> self(this);
+	const auto fileName = m_selectedFile;
+	const auto raw = m_rawText;
+	const auto mode = m_mode;
+	const bool wasSubscribed = m_selectedFileSubscribed;
+	QString content;
+	if(mode == "json"_L1 || wasSubscribed)
+	{
+		const auto checked = ConfigJsonPatcher::parseJsonc(raw);
+		if(!checked)
+		{
+			const auto before = beforeInstall();
+			m_parseError = m_errorText = checked.error().message;
+			emit saveFailed();
+			if(self && before.parseError != m_parseError)
+			{
+				emit parseErrorChanged();
+			}
+			if(self && before.error != m_errorText)
+			{
+				emit errorTextChanged();
+			}
+			co_return;
+		}
+		m_patcher.setOrderedRoot(checked->orderedRoot());
+		content = wasSubscribed || raw.endsWith(u'\n') ? raw : raw + u'\n';
+	}
+	else
+	{
+		content = m_patcher.toJson();
+	}
+
 	const int serial = ++m_fetchSerial;
 	const int epoch = m_mutationEpoch;
 	const auto version = m_draftSerial;
 	const auto expected = expectedRevision();
-	const QPointer<ConfigEditorController> self(this);
+	const auto prior = m_edits;
+	const auto baseline = m_baselineRawText;
+	const auto baselineRoot = m_baselineRoot;
+	const bool validBaseline = m_hasValidBaseline;
+	const auto released = m_releaseIds;
+	const auto known = m_knownPaths;
+	const auto binding = m_savedBinding;
+	const auto cwd = optionalCwd();
+	const auto current = [this, self, epoch, serial] {
+		return self && epoch == m_mutationEpoch && serial == m_fetchSerial;
+	};
+	const auto owns = [&] {
+		return current() && m_saving && m_savePhase != SavePhase::None;
+	};
+	const auto sameDraft = [&] {
+		if(!owns() || version != m_draftSerial || !canEdit() || m_loading || m_resetReview || !m_parseError.isEmpty()
+		   || fileName != m_selectedFile || wasSubscribed != m_selectedFileSubscribed || mode != m_mode || raw != m_rawText
+		   || expected != expectedRevision() || released != m_releaseIds || known != m_knownPaths || cwd != optionalCwd()
+		   || validBaseline != m_hasValidBaseline || baseline != m_baselineRawText || baselineRoot != m_baselineRoot
+		   || binding.has_value() != m_savedBinding.has_value() || (binding && !sameBinding(*binding, *m_savedBinding))
+		   || prior.has_value() != m_edits.has_value())
+		{
+			return false;
+		}
+		const auto same = [](const auto& a, const auto& b) {
+			return a.id == b.id && a.path == b.path && a.kind == b.kind && a.blocked == b.blocked;
+		};
+		return !prior || (prior->status == m_edits->status
+		       && std::equal(prior->changes.cbegin(), prior->changes.cend(), m_edits->changes.cbegin(), m_edits->changes.cend(), same));
+	};
+	// Consume the continuation while new writes are still excluded. A reset or
+	// disconnect in the signal takes ownership of clearing the busy bit.
+	const auto finishFailure = [&] {
+		m_savePhase = SavePhase::Finishing;
+		emit saveFailed();
+		if(owns() && m_savePhase == SavePhase::Finishing)
+		{
+			m_savePhase = SavePhase::None;
+			setSaving(false);
+		}
+	};
+	const auto abortUnsent = [&] {
+		if(owns() && m_savePhase == SavePhase::Preparing)
+		{
+			finishFailure();
+		}
+	};
+
+	const bool clearParse = !m_parseError.isEmpty();
+	m_parseError.clear();
+	m_savePhase = SavePhase::Preparing;
 	setSaving(true);
-	const auto result = co_await m_connection.backend().client().saveConfigFile(
-		fileName, std::move(content), optionalCwd(), expected, m_releaseIds);
-	if(!self || epoch != m_mutationEpoch)
+	if(!sameDraft())
+	{
+		abortUnsent();
+		co_return;
+	}
+	if(clearParse)
+	{
+		emit parseErrorChanged();
+		if(!sameDraft())
+		{
+			abortUnsent();
+			co_return;
+		}
+	}
+	setErrorText({});
+	if(!sameDraft())
+	{
+		abortUnsent();
+		co_return;
+	}
+	m_savePhase = SavePhase::Sent;
+	const auto result = co_await m_connection.backend().client().saveConfigFile(fileName, content, cwd, expected, released);
+	if(!owns() || m_savePhase != SavePhase::Sent)
 	{
 		co_return;
 	}
-	setSaving(false);
-	if(!result || version != m_draftSerial || serial != m_fetchSerial || !canEdit()
-	   || expected != expectedRevision() || result->selectedFile != fileName || !validSelection(*result)
-	   || wasSubscribed != result->subscriptionEdits.has_value())
+	std::optional<OrderedJsonObject> resultRoot;
+	const bool accepted = result && sameDraft()
+		&& matchesSave(*result, fileName, content, baseline, prior, released, known.paths, binding, resultRoot)
+		&& (!wasSubscribed || (prior && validBaseline && resultRoot && result->subscriptionEdits
+		    && matchesSavedScope(*prior, known, result->subscriptionEdits->changes, baselineRoot, *resultRoot, released)));
+	if(!accepted)
 	{
-		if(result || result.error().code == "config_commit_unknown"_L1)
+		// Preserve V4's provenance/code policy. Install its lock and message together
+		// so a direct draftEditsChanged handler cannot interrupt the classification.
+		const auto before = beforeInstall();
+		const bool loaded = m_loaded;
 		{
-			m_loaded = false;
+			const QSignalBlocker blocker(this);
+			reportWriteFailure(result, true);
+		}
+		if(loaded != m_loaded)
+		{
 			emit draftEditsChanged();
 		}
-		setErrorText(!result && !wasSubscribed ? result.error().message
-		             : editError(result || !writable() ? u"config_commit_unknown"_s : result.error().code));
-		emit saveFailed();
+		if(owns() && before.error != m_errorText)
+		{
+			emit errorTextChanged();
+		}
+		if(owns())
+		{
+			finishFailure();
+		}
 		co_return;
 	}
+
 	applyServerInfo(*result, false);
-	emit saved();
+	if(!owns())
+	{
+		co_return;
+	}
+	const auto clean = [&] {
+		return current() && version + 1 == m_draftSerial && canEdit() && !isDirty();
+	};
+	if(!clean())
+	{
+		finishFailure();
+		co_return;
+	}
 	const auto message = wasSubscribed
 		? tr("Only structural changes are saved to subscriptions. Click Reload to apply.")
 		: m_selectedFileActive ? tr("Saved %1 — click Reload to apply").arg(m_selectedFile)
 		                       : tr("Saved backup profile %1").arg(m_selectedFile);
-	emit toastRequested(ToastLevel::Info, message);
-	if(!result->warnings.isEmpty())
+	const auto warning = result->warnings.isEmpty() ? QString() : toastText(result->warnings.join(u"; "_s));
+	m_savePhase = SavePhase::None;
+	setSaving(false);
+	if(!current())
 	{
-		emit toastRequested(ToastLevel::Warn, toastText(result->warnings.join(u"; "_s)));
+		co_return;
+	}
+	if(!clean())
+	{
+		emit saveFailed();
+		co_return;
+	}
+	emit saved();
+	if(clean())
+	{
+		emit toastRequested(ToastLevel::Info, message);
+	}
+	if(clean() && !warning.isEmpty())
+	{
+		emit toastRequested(ToastLevel::Warn, warning);
 	}
 }
 
@@ -1492,17 +1801,10 @@ QCoro::Task<> ConfigEditorController::createTask(std::optional<QString> label,
 		co_return;
 	}
 	setSaving(false);
-	if(version != m_draftSerial || !writable() || (result ? !validSelection(*result) || isSubscription != result->subscriptionEdits.has_value()
-	                                                     : result.error().code == "config_commit_unknown"_L1))
+	if(version != m_draftSerial || !writable() || !result || !validSelection(*result)
+	   || isSubscription != result->subscriptionEdits.has_value())
 	{
-		m_loaded = false;
-		emit draftEditsChanged();
-		setErrorText(editError(u"config_commit_unknown"_s));
-		co_return;
-	}
-	if(!result)
-	{
-		setErrorText(isSubscription ? editError(result.error().code) : result.error().message);
+		reportWriteFailure(result);
 		co_return;
 	}
 	applyServerInfo(*result, true);
@@ -1540,16 +1842,9 @@ QCoro::Task<> ConfigEditorController::setSubscriptionTask(QString fileName, std:
 		co_return;
 	}
 	setSaving(false);
-	if(version != m_draftSerial || !writable() || (!result && result.error().code == "config_commit_unknown"_L1))
+	if(version != m_draftSerial || !writable() || !result)
 	{
-		m_loaded = false;
-		emit draftEditsChanged();
-		setErrorText(editError(u"config_commit_unknown"_s));
-		co_return;
-	}
-	if(!result)
-	{
-		setErrorText(editError(result.error().code));
+		reportWriteFailure(result);
 		co_return;
 	}
 	const bool fallback = missingUnlink && std::none_of(result->files.cbegin(), result->files.cend(), [&](const auto& entry) {
@@ -1557,9 +1852,7 @@ QCoro::Task<> ConfigEditorController::setSubscriptionTask(QString fileName, std:
 	});
 	if(!validSelection(*result, fallback) || (!fallback && (result->selectedFile != fileName || linking != result->subscriptionEdits.has_value())))
 	{
-		m_loaded = false;
-		emit draftEditsChanged();
-		setErrorText(editError(u"config_commit_unknown"_s));
+		reportWriteFailure(result);
 		co_return;
 	}
 	applyServerInfo(*result, false);
@@ -1630,16 +1923,9 @@ QCoro::Task<> ConfigEditorController::activateTask(QString fileName)
 		co_return;
 	}
 	setSaving(false);
-	if(version != m_draftSerial || !writable() || (result ? !validSelection(*result, true) : result.error().code == "config_commit_unknown"_L1))
+	if(version != m_draftSerial || !writable() || !result || !validSelection(*result, true))
 	{
-		m_loaded = false;
-		emit draftEditsChanged();
-		setErrorText(editError(u"config_commit_unknown"_s));
-		co_return;
-	}
-	if(!result)
-	{
-		setErrorText(m_selectedFileSubscribed ? editError(result.error().code) : result.error().message);
+		reportWriteFailure(result);
 		co_return;
 	}
 	applyServerInfo(*result, false);
@@ -1663,16 +1949,9 @@ QCoro::Task<> ConfigEditorController::deleteTask(QString fileName, bool wasActiv
 		co_return;
 	}
 	setSaving(false);
-	if(version != m_draftSerial || !writable() || (result ? !validSelection(*result) : result.error().code == "config_commit_unknown"_L1))
+	if(version != m_draftSerial || !writable() || !result || !validSelection(*result))
 	{
-		m_loaded = false;
-		emit draftEditsChanged();
-		setErrorText(editError(u"config_commit_unknown"_s));
-		co_return;
-	}
-	if(!result)
-	{
-		setErrorText(m_selectedFileSubscribed ? editError(result.error().code) : result.error().message);
+		reportWriteFailure(result);
 		co_return;
 	}
 	applyServerInfo(*result, false);
@@ -1743,6 +2022,10 @@ QCoro::Task<> ConfigEditorController::reloadTask()
 			}
 		}
 		setLoading(false);
+		if(!self || serial != m_fetchSerial)
+		{
+			co_return;
+		}
 		if(version != m_draftSerial || !writable() || (filesResult && (!validSelection(*filesResult, !targetFile)
 		   || (targetFile && filesResult->selectedFile != *targetFile))))
 		{
@@ -1751,7 +2034,7 @@ QCoro::Task<> ConfigEditorController::reloadTask()
 		}
 		if(!filesResult)
 		{
-			setErrorText(filesResult.error().message);
+			setErrorText(editError({}));
 			co_return;
 		}
 		applyServerInfo(*filesResult, false);
@@ -1783,6 +2066,10 @@ QCoro::Task<> ConfigEditorController::reloadTask()
 		}
 	}
 	setLoading(false);
+	if(!self || serial != m_fetchSerial)
+	{
+		co_return;
+	}
 	if(version != m_draftSerial || !writable() || (filesResult && (!validSelection(*filesResult, !targetFile)
 	   || (targetFile && filesResult->selectedFile != *targetFile))))
 	{
@@ -1791,7 +2078,7 @@ QCoro::Task<> ConfigEditorController::reloadTask()
 	}
 	if(!filesResult)
 	{
-		setErrorText(filesResult.error().message);
+		setErrorText(editError({}));
 		co_return;
 	}
 	applyServerInfo(*filesResult, false);
@@ -1800,13 +2087,18 @@ QCoro::Task<> ConfigEditorController::reloadTask()
 
 void ConfigEditorController::reset()
 {
+	const auto before = beforeInstall();
+	const bool busy = isBusy();
+	const bool failed = m_savePhase == SavePhase::Preparing || m_savePhase == SavePhase::Sent;
+	m_savePhase = SavePhase::None;
 	m_loaded = false;
+	m_knownPaths.clear();
+	m_savedBinding.reset();
 	++m_fetchSerial;
 	++m_mutationEpoch;
-	setLoading(false);
-	setSaving(false);
-	setErrorText({});
-	setParseError({});
+	m_loading = m_saving = false;
+	m_errorText.clear();
+	m_parseError.clear();
 	m_cwd.clear();
 	m_configDir.clear();
 	m_files.clear();
@@ -1829,11 +2121,8 @@ void ConfigEditorController::reset()
 	m_rawText = m_baselineRawText;
 	++m_revision;
 	restoreSavedEdits();
-	updateDirty(false);
-	emit filesChanged();
-	emit envStatusChanged();
-	emit rawTextChanged();
-	emit parsedChanged();
+	m_dirty = false;
+	notifyInstalled(before, Installation::Reset, busy, failed);
 }
 
 } // namespace refgui::workspace

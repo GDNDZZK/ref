@@ -27,6 +27,7 @@ class ConfigEditorController : public QObject
 	Q_PROPERTY(bool loading READ isLoading NOTIFY busyStateChanged)
 	Q_PROPERTY(bool saving READ isSaving NOTIFY busyStateChanged)
 	Q_PROPERTY(bool busy READ isBusy NOTIFY busyStateChanged)
+	Q_PROPERTY(QVariantMap resetReview READ resetReview NOTIFY busyStateChanged)
 	Q_PROPERTY(QString errorText READ errorText NOTIFY errorTextChanged)
 	Q_PROPERTY(QString configDir READ configDir NOTIFY filesChanged)
 	Q_PROPERTY(QVariantList files READ files NOTIFY filesChanged)
@@ -60,7 +61,7 @@ public:
 
 	bool isLoading() const { return m_loading; }
 	bool isSaving() const { return m_saving; }
-	bool isBusy() const { return m_loading || m_saving; }
+	bool isBusy() const { return m_loading || m_saving || m_resetReview.has_value(); }
 	const QString& errorText() const { return m_errorText; }
 	const QString& configDir() const { return m_configDir; }
 	QVariantList files() const { return m_files; }
@@ -83,6 +84,8 @@ public:
 	int revision() const { return m_revision; }
 
 	QVariantList subscriptionChanges() const;
+	QVariantMap resetReview() const;
+	Q_INVOKABLE void resolveResetReview(const QString& ticket, bool accept);
 	QString editStatus() const;
 	quint64 draftSerial() const { return m_draftSerial; }
 	bool canUndoReset() const { return !m_undo.isEmpty(); }
@@ -189,12 +192,13 @@ signals:
 
 private:
 	// A preview is a new comparison point for local markers, never a new disk baseline.
+	// Anchors and origins contain only comparisonRoot values, never the editable tree.
 	using DraftOrigins = QMap<QStringList, OrderedJsonValue>;
 	struct DraftState
 	{
 		QString rawText;
 		QStringList releaseIds;
-		OrderedJsonObject anchor;
+		std::optional<OrderedJsonObject> anchor;
 		QList<proto::ConfigChange> changes;
 		DraftOrigins origins;
 		QString mode;
@@ -202,15 +206,65 @@ private:
 		int end = 0;
 	};
 	struct ResetStep { DraftState before; DraftState after; };
+	struct KnownPaths
+	{
+		QMap<QString, QStringList> paths;
+		QMap<QString, QString> puts;
+		void clear()
+		{
+			paths.clear();
+			puts.clear();
+		}
+		bool operator==(const KnownPaths&) const = default;
+	};
+	struct ResetCheck
+	{
+		QStringList extra;
+		int hidden = 0;
+		KnownPaths next;
+		bool operator==(const ResetCheck&) const = default;
+	};
+	struct ResetReview
+	{
+		QString ticket;
+		QString file;
+		QString expected;
+		int serial;
+		int epoch;
+		quint64 version;
+		DraftState before;
+		proto::ResetTarget target;
+		proto::SubscriptionEdits saved;
+		KnownPaths known;
+		QList<proto::ConfigChange> marks;
+		proto::ConfigResetPreview preview;
+		ResetCheck check;
+	};
+	static bool matchesSavedScope(const proto::SubscriptionEdits& prior, const KnownPaths& known,
+	                              const QList<proto::ConfigChange>& changes, const OrderedJsonObject& baseline,
+	                              const OrderedJsonObject& result, const QStringList& released);
+	std::optional<ResetCheck> extraReleases(const ResetReview& review) const;
+	bool currentReview(const ResetReview& review) const;
+	void adoptReset(ResetReview review);
+	void clearReview();
 	DraftState draft() const;
 	void restoreDraft(const DraftState& state, const OrderedJsonObject& root);
-	void restoreSavedEdits();
+	bool restoreSavedEdits();
+	bool clearDraftSteps();
+	enum class Installation { Discard, Baseline, Reset, Disconnected };
+	struct BeforeInstall
+	{
+		QString error, parseError, mode;
+		bool dirty;
+	};
+	BeforeInstall beforeInstall() const;
+	void notifyInstalled(const BeforeInstall& before, Installation kind, bool busyChanged, bool failed = false);
 	void updateChanges(bool branch = true);
 	bool visualRoundTripSafe(QStringView raw) const;
 	std::optional<QString> expectedRevision() const;
 	QString editError(const QString& code) const;
+	void reportWriteFailure(const client::Result<proto::ConfigFilesInfo>& result, bool forSave = false);
 	QCoro::Task<> previewResetTask(QString file, QString expected, DraftState draft, proto::ResetTarget target);
-	bool applyResetDraft(const proto::ConfigResetPreview& preview);
 
 	std::optional<QString> optionalCwd() const;
 	void applyServerInfo(const proto::ConfigFilesInfo& info, bool resetModeOnValid);
@@ -223,7 +277,7 @@ private:
 	QString uniqueKeyUnder(const QStringList& parentPath, const QString& baseName) const;
 
 	QCoro::Task<> fetchTask(std::optional<QString> fileName, bool resetModeOnValid);
-	QCoro::Task<> saveTask(QString fileName, QString content, bool wasSubscribed);
+	QCoro::Task<> saveTask();
 	QCoro::Task<> createTask(std::optional<QString> label,
 	                         bool cloneCurrent,
 	                         std::optional<QString> file,
@@ -242,17 +296,23 @@ private:
 	QString m_baselineRawText;
 	bool m_hasValidBaseline = true;
 	std::optional<proto::SubscriptionEdits> m_edits;
+	// Adopted evidence about saved removals constrains this baseline, not an undo step.
+	KnownPaths m_knownPaths;
+	std::optional<proto::ConfigSubscription> m_savedBinding;
 	QStringList m_releaseIds;
-	OrderedJsonObject m_anchor;
+	std::optional<OrderedJsonObject> m_anchor;
 	QList<proto::ConfigChange> m_anchorChanges;
 	DraftOrigins m_origins;
 	QList<proto::ConfigChange> m_changes;
+	std::optional<ResetReview> m_resetReview;
 	QList<ResetStep> m_undo;
 	QList<ResetStep> m_redo;
 	int m_selectionStart = 0;
 	int m_selectionEnd = 0;
 	quint64 m_draftSerial = 0;
 
+	enum class SavePhase { None, Preparing, Sent, Finishing };
+	SavePhase m_savePhase = SavePhase::None;
 	bool m_loading = false;
 	bool m_saving = false;
 	QString m_errorText;

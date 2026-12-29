@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <iterator>
 #include <optional>
+#include <utility>
 
 using namespace Qt::StringLiterals;
 
@@ -940,27 +941,38 @@ struct Fence
 	qsizetype length;
 };
 
-// Columns of leading white space.
-qsizetype indentOf(QStringView line)
+// Track only structural prefixes, never strip them from the source sent to
+// MD4C. A tab can partly belong to a quote/list and partly to its content.
+struct CodeLine
 {
-	qsizetype columns = 0;
-	for(const QChar character : line)
+	QStringView body;
+	qsizetype column = 0;
+	qsizetype indent = 0;
+
+	void advance(qsizetype marker)
 	{
-		if(character == u' ')
+		column += marker;
+		body = body.sliced(marker);
+		const qsizetype start = column;
+		while(!body.isEmpty() && (body.front() == u' ' || body.front() == u'\t'))
 		{
-			++columns;
+			column += body.front() == u' ' ? 1 : TabWidth - column % TabWidth;
+			body = body.sliced(1);
 		}
-		else if(character == u'\t')
+		indent = column - start;
+	}
+
+	bool quote() const { return indent <= MaxFenceIndent && body.startsWith(u'>'); }
+
+	void consumeQuote()
+	{
+		advance(1);
+		if(indent > 0)
 		{
-			columns += TabWidth - columns % TabWidth;
-		}
-		else
-		{
-			break;
+			--indent;
 		}
 	}
-	return columns;
-}
+};
 
 std::optional<Fence> openingFence(QStringView line)
 {
@@ -999,11 +1011,11 @@ qsizetype bulletMarkerLength(QStringView content)
 qsizetype numberedMarkerLength(QStringView content)
 {
 	qsizetype digits = 0;
-	while(digits < content.size() && content.at(digits).isDigit())
+	while(digits < content.size() && content.at(digits) >= u'0' && content.at(digits) <= u'9')
 	{
 		++digits;
 	}
-	if(digits == 0 || digits == content.size())
+	if(digits == 0 || digits > 9 || digits == content.size())
 	{
 		return 0;
 	}
@@ -1012,16 +1024,13 @@ qsizetype numberedMarkerLength(QStringView content)
 	return isNumberDelimiter ? digits + 1 : 0;
 }
 
-// The column at which the content of the list item that starts `line` begins, or -1 when it
-// starts none.
-qsizetype listContentColumn(QStringView line)
+qsizetype listMarker(QStringView content)
 {
-	const QStringView content = line.trimmed();
 	const qsizetype bullet = bulletMarkerLength(content);
 	const qsizetype markerLength = bullet > 0 ? bullet : numberedMarkerLength(content);
 	if(markerLength == 0)
 	{
-		return -1;
+		return 0;
 	}
 	if(markerLength < content.size())
 	{
@@ -1029,10 +1038,10 @@ qsizetype listContentColumn(QStringView line)
 		const bool followedBySpace = after == u' ' || after == u'\t';
 		if(!followedBySpace)
 		{
-			return -1;
+			return 0;
 		}
 	}
-	return indentOf(line) + markerLength + 1;
+	return markerLength;
 }
 
 // A stretch of the text that is either code, which stays as it is, or running text.
@@ -1059,7 +1068,7 @@ QList<Segment> splitCode(QStringView markdown)
 {
 	QList<Segment> segments;
 	std::optional<Fence> fence;
-	qsizetype listColumn = -1; // content column of the list item the text is in
+	QList<qsizetype> containers; // 0 for '>', otherwise the list item's content indent
 	bool afterBlank = true;
 	bool afterCode = false; // the last non-blank line was indented code
 
@@ -1070,29 +1079,77 @@ QList<Segment> splitCode(QStringView markdown)
 		end = end < 0 ? markdown.size() : end + 1;
 		const QStringView line = markdown.sliced(start, end - start);
 
+		CodeLine current{line};
+		current.advance(0);
+		while(!current.body.isEmpty() && (current.body.back() == u'\n' || current.body.back() == u'\r'))
+		{
+			current.body = current.body.chopped(1);
+		}
+		qsizetype matched = 0;
+		for(const qsizetype width : std::as_const(containers))
+		{
+			if(width == 0 && current.quote())
+			{
+				current.consumeQuote();
+			}
+			else if(width > 0 && (current.indent >= width || current.body.isEmpty()))
+			{
+				current.indent = std::max<qsizetype>(0, current.indent - width);
+			}
+			else
+			{
+				break;
+			}
+			++matched;
+		}
+		if(matched != containers.size())
+		{
+			containers.resize(matched);
+			fence.reset(); // An unclosed fence ends with its container.
+			afterCode = false;
+		}
 		if(fence)
 		{
 			addSegment(segments, start, end, true);
-			if(closesFence(line, *fence))
+			if(current.indent <= MaxFenceIndent && closesFence(current.body, *fence))
 			{
 				fence.reset();
 			}
 		}
-		else if(line.trimmed().isEmpty())
-		{
-			addSegment(segments, start, end, false);
-			afterBlank = true;
-		}
 		else
 		{
-			const qsizetype indent = indentOf(line);
-			if(indent < listColumn)
+			bool newContainer = false;
+			while(current.indent <= MaxFenceIndent && !current.body.isEmpty())
 			{
-				listColumn = -1;
+				if(current.quote())
+				{
+					containers.append(0);
+					current.consumeQuote();
+				}
+				else
+				{
+					const qsizetype marker = listMarker(current.body);
+					if(marker == 0)
+					{
+						break;
+					}
+					const qsizetype prefix = current.indent + marker;
+					current.advance(marker);
+					const qsizetype padding = current.indent > 0 && current.indent <= IndentedCodeIndent ? current.indent : 1;
+					containers.append(prefix + padding);
+					current.indent = std::max<qsizetype>(0, current.indent - padding);
+				}
+				newContainer = true;
 			}
-			const qsizetype relative = indent - std::max<qsizetype>(listColumn, 0);
-			const bool startsIndentedCode = relative >= IndentedCodeIndent && (afterBlank || afterCode);
-			const std::optional<Fence> opening = relative <= MaxFenceIndent ? openingFence(line) : std::nullopt;
+			if(current.body.isEmpty())
+			{
+				addSegment(segments, start, end, false);
+				afterBlank = true;
+				start = end;
+				continue;
+			}
+			const bool startsIndentedCode = current.indent >= IndentedCodeIndent && (afterBlank || afterCode || newContainer);
+			const auto opening = current.indent <= MaxFenceIndent ? openingFence(current.body) : std::nullopt;
 			if(startsIndentedCode)
 			{
 				addSegment(segments, start, end, true);
@@ -1108,7 +1165,6 @@ QList<Segment> splitCode(QStringView markdown)
 			{
 				addSegment(segments, start, end, false);
 				afterCode = false;
-				listColumn = std::max(listContentColumn(line), listColumn);
 			}
 			afterBlank = false;
 		}

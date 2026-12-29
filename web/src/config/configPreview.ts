@@ -26,12 +26,17 @@ function decimalKey(text: string): string {
   const [mantissa, exponent] = text.toLowerCase().split('e')
   const [integer = '', fraction = ''] = mantissa!.replace(/^-/, '').split('.')
   const digits = (integer + fraction).replace(/^0+/, '')
+  const magnitude = (exponent ?? '').replace(/^[+-]?0*/, '')
+  const exact = `token:${text}`
+  if (magnitude.length > 19) return exact
+  const degree = BigInt(magnitude) * (exponent?.startsWith('-') ? -1n : 1n)
+  if (BigInt.asIntN(64, degree) !== degree) return exact
   if (!digits) return '0'
   let end = digits.length
   while (digits[end - 1] === '0') end--
   const coefficient = digits.slice(0, end)
-  const power = Number(exponent ?? 0) - fraction.length + digits.length - coefficient.length
-  if (!Number.isSafeInteger(power)) return text
+  const power = degree + BigInt(digits.length - coefficient.length - fraction.length)
+  if (BigInt.asIntN(64, power) !== power) return exact
   return `${text.startsWith('-') ? '-' : ''}${coefficient}e${power}`
 }
 

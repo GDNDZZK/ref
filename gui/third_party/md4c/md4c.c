@@ -4807,8 +4807,35 @@ md_process_verbatim_block_contents(MD_CTX* ctx, MD_TEXTTYPE text_type, const MD_
     for(line_index = 0; line_index < n_lines; line_index++) {
         const MD_VERBATIMLINE* line = &lines[line_index];
         int indent = line->indent;
+        OFF content = line->beg;
 
         MD_ASSERT(indent >= 0);
+
+        /* ref: preserve whole tabs in code after removing structural
+         * indentation. Only the remainder of a split tab becomes spaces.
+         * Container prefixes are ASCII; tab stops are absolute columns. */
+        if(text_type == MD_TEXT_CODE && indent > 0) {
+            OFF start = content, pos;
+            unsigned col = 0;
+            while(start > 0 && !ISNEWLINE(start-1))
+                start--;
+            pos = start;
+            while(pos < content) {
+                col = (CH(pos) == _T('\t') ? (col + 4) & ~3u : col + 1);
+                pos++;
+            }
+            if(col >= (unsigned)indent) {
+                unsigned cut = col - (unsigned)indent;
+                pos = start;
+                col = 0;
+                while(pos < content && col < cut) {
+                    col = (CH(pos) == _T('\t') ? (col + 4) & ~3u : col + 1);
+                    pos++;
+                }
+                content = pos;
+                indent = (int)(col - cut);
+            }
+        }
 
         /* Output code indentation. */
         while(indent > (int) indent_chunk_size) {
@@ -4819,7 +4846,7 @@ md_process_verbatim_block_contents(MD_CTX* ctx, MD_TEXTTYPE text_type, const MD_
             MD_TEXT(text_type, indent_chunk_str, indent);
 
         /* Output the code line itself. */
-        MD_TEXT_INSECURE(text_type, STR(line->beg), line->end - line->beg);
+        MD_TEXT_INSECURE(text_type, STR(content), line->end - content);
 
         /* Enforce end-of-line. */
         MD_TEXT(text_type, _T("\n"), 1);
@@ -6282,24 +6309,39 @@ md_analyze_line(MD_CTX* ctx, OFF beg, OFF* p_end,
         }
 
         /* Check for task mark. */
-        if((ctx->parser.flags & MD_FLAG_TASKLISTS)  &&  n_brothers + n_children > 0  &&
-           ISANYOF_(ctx->containers[ctx->n_containers-1].ch, _T("-+*.)")))
-        {
+        if((ctx->parser.flags & MD_FLAG_TASKLISTS)  &&  n_brothers + n_children > 0) {
             OFF tmp = off;
+            MD_CONTAINER* task_container = (n_children > 0 ? &ctx->containers[ctx->n_containers-1] : &container);
 
             while(tmp < ctx->size  &&  tmp < off + 3  &&  ISBLANK(tmp))
                 tmp++;
-            if(tmp + 2 < ctx->size  &&  CH(tmp) == _T('[')  &&
+            if(ISANYOF_(ctx->containers[ctx->n_containers-1].ch, _T("-+*.)"))  &&
+               tmp + 2 < ctx->size  &&  CH(tmp) == _T('[')  &&
                ISANYOF(tmp+1, _T("xX "))  &&  CH(tmp+2) == _T(']')  &&
                (tmp + 3 == ctx->size  ||  ISBLANK(tmp+3)  ||  ISNEWLINE(tmp+3)))
             {
-                MD_CONTAINER* task_container = (n_children > 0 ? &ctx->containers[ctx->n_containers-1] : &container);
                 task_container->is_task = TRUE;
                 task_container->task_mark_off = tmp + 1;
                 off = tmp + 3;
                 while(off < ctx->size  &&  ISWHITESPACE(off))
                     off++;
                 line->beg = off;
+            }
+            else if(ISANYOF_(task_container->ch, _T("-+*.)"))  &&
+                    ctx->size - tmp >= 5  &&  CH(tmp) == _T('[')  &&
+                    ISANYOF2(tmp+1, _T('~'), _T('-'))  &&  CH(tmp+2) == _T(']')  &&
+                    ISBLANK(tmp+3))
+            {
+                /* ref: extended marks need a description on this very line.
+                 * Leave incomplete input untouched while streaming. */
+                OFF body = tmp + 4;
+                while(body < ctx->size  &&  ISBLANK(body))
+                    body++;
+                if(body < ctx->size  &&  !ISNEWLINE(body)) {
+                    task_container->is_task = TRUE;
+                    task_container->task_mark_off = tmp + 1;
+                    line->beg = off = body;
+                }
             }
         }
 

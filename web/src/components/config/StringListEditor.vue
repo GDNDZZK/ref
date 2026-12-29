@@ -1,7 +1,7 @@
 <script setup lang="ts">
 // Editable ordered string list (instructions, command args, provider env/whitelist/blacklist) with
 // stable row ids so clearing an item never deletes or shifts focus to the next row mid-edit.
-import { ref, watch } from 'vue'
+import { computed, ref, useTemplateRef, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useConfigSubEditorScope } from '../../config/subEditorState.ts'
 import AnimatedIcon from '../AnimatedIcon.vue'
@@ -12,24 +12,35 @@ interface ListRow {
   value: string
 }
 
-withDefaults(
+const props = withDefaults(
   defineProps<{
     placeholder?: string
     addLabel?: string
     monospace?: boolean
     disabled?: boolean
+    canEditNow?: () => boolean
   }>(),
   {
     placeholder: undefined,
     addLabel: undefined,
     monospace: false,
     disabled: false,
+    canEditNow: undefined,
   },
 )
 
 const items = defineModel<string[]>({ required: true })
 const { t } = useI18n()
 const draft = ref('')
+const draftEl = useTemplateRef<HTMLInputElement>('draftEl')
+const draftInput = computed({
+  get: (): string => draft.value,
+  set(value: string): void {
+    if (canEdit()) draft.value = value
+    else if (draftEl.value) draftEl.value.value = draft.value
+  },
+})
+
 const { resetVersion } = useConfigSubEditorScope(
   () => ({ dirty: draft.value.trim() !== '', committable: draft.value.trim() !== '', invalid: false }),
   addDraft,
@@ -69,6 +80,16 @@ if (resetVersion) {
   })
 }
 
+// The parent may have accepted a competing edit before disabled was rendered.
+function canEdit(): boolean {
+  if (props.canEditNow === undefined) return true
+  try {
+    return props.canEditNow() === true
+  } catch {
+    return false
+  }
+}
+
 function emitCurrent(): void {
   const serialized = serializeRows(rows.value)
   if (!sameStringList(serialized, items.value)) {
@@ -76,14 +97,20 @@ function emitCurrent(): void {
   }
 }
 
-function updateAt(index: number, value: string): void {
+function updateAt(index: number, event: Event): void {
   const row = rows.value[index]
   if (!row) return
-  row.value = value
+  const input = event.target as HTMLInputElement
+  if (!canEdit()) {
+    input.value = row.value
+    return
+  }
+  row.value = input.value
   emitCurrent()
 }
 
 function moveItem(index: number, delta: -1 | 1): void {
+  if (!canEdit()) return
   const target = index + delta
   if (target < 0 || target >= rows.value.length) return
   const current = rows.value[index]!
@@ -93,11 +120,13 @@ function moveItem(index: number, delta: -1 | 1): void {
 }
 
 function removeAt(index: number): void {
+  if (!canEdit()) return
   rows.value.splice(index, 1)
   emitCurrent()
 }
 
 function addDraft(): void {
+  if (!canEdit()) return
   const trimmed = draft.value.trim()
   if (trimmed === '') return
   rows.value.push({ id: nextRowId++, value: trimmed })
@@ -117,7 +146,7 @@ function addDraft(): void {
         spellcheck="false"
         autocomplete="off"
         :disabled="disabled"
-        @input="updateAt(index, ($event.target as HTMLInputElement).value)"
+        @input="updateAt(index, $event)"
       />
       <button
         type="button"
@@ -135,6 +164,7 @@ function addDraft(): void {
         :aria-label="t('config.moveDown')"
         :title="t('config.moveDown')"
         :disabled="disabled || index === rows.length - 1"
+        @click="moveItem(index, 1)"
       >
         ↓
       </button>
@@ -152,7 +182,8 @@ function addDraft(): void {
 
     <div class="add-row">
       <input
-        v-model="draft"
+        ref="draftEl"
+        v-model="draftInput"
         type="text"
         class="input"
         :class="{ mono: monospace }"

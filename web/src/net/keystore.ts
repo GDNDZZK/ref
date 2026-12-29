@@ -36,6 +36,7 @@ export class KeyStore {
   // True once a connection found that it has no usable key: the key-entry page is due.
   required = false
 
+  private generation = 0
   private pendingKey: string | undefined
   private memory: Stored | undefined
   private readonly storage: KeyStorage | undefined
@@ -53,14 +54,15 @@ export class KeyStore {
 
   // A new key replaces the stored one.
   setKey(key: string): void {
+    this.generation++
     this.remove()
     this.pendingKey = key
     this.required = false
   }
 
-  // The root for ref-web's salt (hex). Undefined when the user has to enter the key: nothing
-  // is stored, or what is stored was made with another salt.
+  // A later attempt or key change supersedes this lookup, even for the same key and salt.
   async rootFor(saltHex: string): Promise<Uint8Array | undefined> {
+    const turn = ++this.generation
     const salt = fromHex(saltHex, 16)
     const stored = this.read()
     if (stored?.salt === saltHex) {
@@ -72,7 +74,16 @@ export class KeyStore {
       this.required = true
       return undefined
     }
-    const root = await this.derive(key, salt)
+
+    let root: Uint8Array
+    try {
+      root = await this.derive(key, salt)
+    } catch (error) {
+      if (turn !== this.generation) return undefined
+      throw error
+    }
+    if (turn !== this.generation) return undefined
+
     this.pendingKey = undefined
     this.write({ salt: saltHex, root: toHex(root) })
     return root
@@ -80,6 +91,7 @@ export class KeyStore {
 
   // Forgets any stored or pending key and asks for one on the next connection.
   clear(): void {
+    this.generation++
     this.pendingKey = undefined
     this.remove()
     this.required = true

@@ -7,6 +7,7 @@
 #include <QList>
 #include <QObject>
 #include <QPointer>
+#include <QPointF>
 #include <QQmlParserStatus>
 #include <QQuickTextDocument>
 #include <QQuickItem>
@@ -15,8 +16,10 @@
 #include <QSet>
 #include <QSizeF>
 #include <QString>
+#include <QTextBlock>
 #include <QTextCursor>
 #include <QTextDocument>
+#include <QTimer>
 #include <QtQmlIntegration>
 #include <QtTypes>
 
@@ -44,6 +47,8 @@ class MarkdownDocument : public QObject, public QQmlParserStatus
 	Q_PROPERTY(qreal devicePixelRatio READ devicePixelRatio WRITE setDevicePixelRatio NOTIFY devicePixelRatioChanged FINAL)
 	Q_PROPERTY(QVariantMap imageContext READ imageContext WRITE setImageContext NOTIFY imageContextChanged FINAL)
 	Q_PROPERTY(QVariantList imageActions READ imageActions NOTIFY imageActionsChanged FINAL)
+	Q_PROPERTY(QVariantList taskDecorations READ taskDecorations NOTIFY taskDecorationsChanged FINAL)
+	Q_PROPERTY(QVariantList codeBlocks READ codeBlocks NOTIFY codeBlocksChanged FINAL)
 	Q_PROPERTY(bool previewsPending READ previewsPending NOTIFY imageActionsChanged FINAL)
 	Q_PROPERTY(QObject* mathService READ mathService WRITE setMathService NOTIFY mathServiceChanged FINAL)
 
@@ -96,6 +101,9 @@ public:
 	QVariantMap imageContext() const { return m_imageContext; }
 	void setImageContext(const QVariantMap& context);
 	QVariantList imageActions() const;
+	QVariantList taskDecorations() const { return m_taskDecorations; }
+	QVariantList codeBlocks() const;
+	Q_INVOKABLE void setCodeHeight(int id, qreal height);
 	bool previewsPending() const;
 	Q_INVOKABLE void updateImageVisibility(QQuickItem* item);
 	Q_INVOKABLE void resizeImages(qreal width);
@@ -109,6 +117,8 @@ public:
 signals:
 	void imageContextChanged();
 	void imageActionsChanged();
+	void taskDecorationsChanged();
+	void codeBlocksChanged();
 	void imageLayoutChanging();
 	void imageLayoutChanged();
 	void imageActivated(const QVariantMap& picture);
@@ -153,6 +163,17 @@ private:
 		bool retry = false;
 	};
 
+	struct CodeSpan
+	{
+		int id;
+		QTextCursor cursor;
+		QString text;
+	};
+
+	void appendCodeBlocks(const refgui::session::ImportResult& result);
+	void refreshTaskBlocks(int fromBlockNumber);
+	void scheduleTaskLayout();
+	void refreshTaskLayout();
 	void resetImages();
 	void prepareImages(refgui::session::ImportResult& result);
 	QString errorLabel(const QString& code) const;
@@ -193,6 +214,16 @@ private:
 	refgui::session::ImportContext m_context;
 	QList<MathSpan> m_committedMath;
 	QList<MathSpan> m_tailMath;
+	QTimer m_layoutTimer;
+	QList<QTextBlock> m_taskBlocks;
+	QList<QPointF> m_taskOrigins;
+	QVariantList m_taskDecorations;
+	QList<CodeSpan> m_code;
+	QList<QPointF> m_codeOrigins;
+	QVariantList m_publishedCode;
+	mutable QVariantList m_codeModel;
+	mutable bool m_codeModelDirty = false;
+	int m_nextCodeId = 1;
 	bool m_completed = false;
 	QVariantMap m_imageContext;
 	QTextCursor m_readingCursor;

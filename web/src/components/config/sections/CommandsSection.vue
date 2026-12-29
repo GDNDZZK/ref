@@ -20,7 +20,11 @@ import {
   patchSkillsPaths,
   renameObjectKey,
 } from '../../../config/sectionHelpers.ts'
-import { useConfigSubEditorScope, useInlineRenameDrafts } from '../../../config/subEditorState.ts'
+import {
+  useConfigSubEditorScope,
+  useInlineRenameDrafts,
+  usePendingAddition,
+} from '../../../config/subEditorState.ts'
 import type { AgentInfo, ModelInfo } from '../../../proto/generated'
 import AnimatedIcon from '../../AnimatedIcon.vue'
 import Chevron from '../../Chevron.vue'
@@ -70,6 +74,12 @@ const renames = useInlineRenameDrafts({
   },
 })
 
+function clearAddition(): void {
+  newCommandName.value = ''
+}
+
+usePendingAddition(() => newCommandName.value !== '', clearAddition)
+
 const subEditorScope = useConfigSubEditorScope(
   () => ({ dirty: renames.hasDirty.value, committable: renames.hasCommittable.value, invalid: false }),
   () => renames.flushAll(),
@@ -79,6 +89,7 @@ watch(
   () => props.doc,
   (nextDoc) => {
     if (nextDoc === lastEmittedDoc) return
+    if (!subEditorScope.hasHost) clearAddition()
     renames.reconcileKeys(commandNames.value, !subEditorScope.hasHost)
   },
 )
@@ -267,6 +278,7 @@ function writeSkills(items: readonly string[]): void {
         @click="addCommand"
       />
     </div>
+    <p v-if="newCommandName !== ''" role="status">{{ t('config.editor.pendingAddition') }}</p>
 
     <FormRow
       vertical

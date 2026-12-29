@@ -1,5 +1,7 @@
 import { createPinia, setActivePinia } from 'pinia'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { createAppI18n } from '../i18n/index.ts'
+import { RefError } from '../net/connection.ts'
 import { useNoticesStore } from './notices.ts'
 
 beforeEach(() => {
@@ -10,6 +12,15 @@ beforeEach(() => {
 afterEach(() => vi.useRealTimers())
 
 describe('notices store', () => {
+  it('localizes attachment failures without echoing details on undo or queue removal', () => {
+    createAppI18n(['zh-CN'])
+    const store = useNoticesStore()
+    store.pushError(new RefError('hidden', 'attachment_missing'))
+    store.pushError(new RefError('hidden', 'attachment_damaged'))
+    store.pushError(new Error('other'))
+    expect(store.notices.map((notice) => notice.text)).toEqual(['图片已丢失', '图片已损坏', 'other'])
+  })
+
   it('keeps a toast for a time that depends on its level', () => {
     const store = useNoticesStore()
     store.push('info', 'saved')

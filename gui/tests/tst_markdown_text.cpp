@@ -36,6 +36,7 @@ using refgui::session::importContextFor;
 using refgui::session::importMarkdown;
 using refgui::session::ImportResult;
 using refgui::session::MarkdownStyle;
+using refgui::session::TaskMarkProperty;
 using refgui::session::MathPlaceholderClose;
 using refgui::session::MathPlaceholderOpen;
 using refgui::session::PreparedMarkdown;
@@ -86,6 +87,7 @@ private slots:
 	void nullCharBecomesReplacement();
 	void tablesRender();
 	void listsAndTasks();
+	void embeddedCodeKeepsSource();
 	void blockquoteColorAndLevel();
 	void inlineMathAnchors();
 	void cjkSentinelNeverInDocument();
@@ -839,6 +841,7 @@ QString documentSignature(const QTextDocument& doc)
 		             .arg(listStart)
 		             .arg(static_cast<int>(bf.marker()))
 		             .arg(bf.intProperty(QTextFormat::BlockQuoteLevel));
+		lines += u"task=%1"_s.arg(bf.intProperty(TaskMarkProperty));
 		for(QTextBlock::iterator it = block.begin(); !it.atEnd(); ++it)
 		{
 			const QTextFragment frag = it.fragment();
@@ -1820,7 +1823,96 @@ void TestMarkdownText::listsAndTasks()
 		const QTextBlock b1 = doc.findBlockByNumber(1);
 		QCOMPARE(b0.blockFormat().marker(), QTextBlockFormat::MarkerType::Unchecked);
 		QCOMPARE(b1.blockFormat().marker(), QTextBlockFormat::MarkerType::Checked);
+		QVERIFY(!b0.blockFormat().hasProperty(TaskMarkProperty));
+		QVERIFY(!b1.blockFormat().hasProperty(TaskMarkProperty));
 	}
+	{
+		QTextDocument doc;
+		const auto input = u"- [X] done\n- [~]\t **进行** [link](here) $x$\n  - [-] ![图](img)\n- [ ] pending"_s;
+		const auto result = importMarkdown(&doc, input, style, importContextFor(input));
+		QCOMPARE(doc.toPlainText(), u"done\n进行 link x\n图\npending"_s);
+		QCOMPARE(doc.firstBlock().blockFormat().marker(), QTextBlockFormat::MarkerType::Checked);
+		QVERIFY(!doc.firstBlock().blockFormat().hasProperty(TaskMarkProperty));
+		QCOMPARE(doc.lastBlock().blockFormat().marker(), QTextBlockFormat::MarkerType::Unchecked);
+		QVERIFY(!doc.lastBlock().blockFormat().hasProperty(TaskMarkProperty));
+		const auto progress = doc.findBlockByNumber(1);
+		const auto cancelled = doc.findBlockByNumber(2);
+		QCOMPARE(progress.blockFormat().marker(), QTextBlockFormat::MarkerType::Unchecked);
+		QCOMPARE(cancelled.blockFormat().marker(), QTextBlockFormat::MarkerType::Unchecked);
+		QCOMPARE(progress.blockFormat().intProperty(TaskMarkProperty), static_cast<int>('~'));
+		QCOMPARE(cancelled.blockFormat().intProperty(TaskMarkProperty), static_cast<int>('-'));
+		QVERIFY(cancelled.textList() && cancelled.textList()->format().indent() == 2);
+		QVERIFY(isBoldAt(doc, u"进行"_s));
+		QCOMPARE(anchorHrefAt(doc, u"link"_s), u"here"_s);
+		QVERIFY(!firstCharFormatFor(doc, u"图"_s).fontStrikeOut());
+		QCOMPARE(result.inlineMath.size(), 1);
+		QCOMPARE(result.inlineImages.size(), 1);
+	}
+	{
+		QTextDocument doc;
+		renderMarkdownDocument(doc, u"> 1. [-] [~] second\n>\n>    continuation\n>\n> 2. [~] next"_s);
+		QCOMPARE(doc.toPlainText(), u"[~] second\ncontinuation\nnext"_s);
+		QCOMPARE(doc.firstBlock().blockFormat().intProperty(TaskMarkProperty), static_cast<int>('-'));
+		QVERIFY(!doc.findBlockByNumber(1).blockFormat().hasProperty(TaskMarkProperty));
+		QCOMPARE(doc.lastBlock().blockFormat().intProperty(TaskMarkProperty), static_cast<int>('~'));
+	}
+	for(const auto& input : QStringList{QString(), u"- ["_s, u"- [~"_s, u"- [~]"_s, u"- [-]  \t"_s,
+	                                  u"- [~] \r\n  text"_s, u"plain [~] text"_s, u"[~] not a list"_s,
+	                                  u"- middle [-] text"_s, u"- start\n\n  [~] continuation"_s,
+	                                  u"- \\[~] escaped"_s, u"- [~](url)"_s, u"- [-][ref]\n\n[ref]: url"_s,
+	                                  u"- [~]foo"_s, u"- [?] text"_s, u"- ~~strike~~"_s, u"- `[~] code`"_s,
+	                                  u"    - [~] code"_s, u"```\n- [-] code\n```"_s})
+	{
+		QTextDocument doc;
+		renderMarkdownDocument(doc, input);
+		for(auto block = doc.begin(); block.isValid(); block = block.next())
+		{
+			QVERIFY2(!block.blockFormat().hasProperty(TaskMarkProperty), qPrintable(input));
+			QCOMPARE(block.blockFormat().marker(), QTextBlockFormat::MarkerType::NoMarker);
+		}
+	}
+}
+
+void TestMarkdownText::embeddedCodeKeepsSource()
+{
+	auto style = testStyle();
+	style.embedCodeBlocks = true;
+	const auto check = [&](const QString& input, const QString& expected) {
+		QTextDocument doc;
+		const auto result = importMarkdown(&doc, input, style, importContextFor(input));
+		QCOMPARE(result.codeBlocks.size(), 1);
+		const auto& code = result.codeBlocks.first();
+		QCOMPARE(code.text, expected);
+		QCOMPARE(doc.characterAt(code.start), QChar(u'\u200B'));
+		QVERIFY(!doc.findBlock(code.start).blockFormat().hasProperty(TaskMarkProperty));
+		QVERIFY(result.inlineImages.isEmpty());
+		QVERIFY(result.inlineMath.isEmpty());
+		QVERIFY(imageIndex(input, ImageReferences(input, u"rev"_s)).isEmpty());
+		const auto plain = importMarkdown(&doc, input, testStyle(), importContextFor(input));
+		QVERIFY(plain.codeBlocks.isEmpty());
+		QVERIFY(doc.toPlainText().contains(expected));
+	};
+	check(u"```text\r\n\tfirst\r\n\r\n  end  \r\n```"_s, u"\tfirst\n\n  end  "_s);
+	check(u"    \tcode\n\t\tnext"_s, u"\tcode\n\tnext"_s);
+	check(u"> ```\n> \tx\ty\n> $x$ ![alt](fake)\n> ```"_s, u"\tx\ty\n$x$ ![alt](fake)"_s);
+	check(u"- ~~~\n  \tfirst\n\t\tsecond\n  ~~~"_s, u"\tfirst\n  \tsecond"_s);
+	check(u"> - ```\n>   - [~] $x$ ![alt](fake)\n>   ```"_s, u"- [~] $x$ ![alt](fake)"_s);
+	check(u"- > ```\n  > $x$ ![a](fake)"_s, u"$x$ ![a](fake)"_s);
+	check(u"```\n```"_s, QString());
+
+	const QString input = u"> ~~~\n> ![hidden](fake) $a$\n\n`inline` $b$ ![real](real)"_s;
+	QTextDocument doc;
+	const auto result = importMarkdown(&doc, input, style, importContextFor(input));
+	QCOMPARE(result.codeBlocks.size(), 1);
+	QCOMPARE(result.codeBlocks.first().text, u"![hidden](fake) $a$"_s);
+	QCOMPARE(result.inlineMath.size(), 1);
+	QCOMPARE(result.inlineMath.first().tex, u"b"_s);
+	QVERIFY(firstCharFormatFor(doc, u"inline"_s).fontFixedPitch());
+	const auto index = imageIndex(input, ImageReferences(input, u"rev"_s));
+	QCOMPARE(index.size(), 1);
+	QCOMPARE(result.inlineImages.size(), 1);
+	QCOMPARE(result.inlineImages.first().src, index.first().src);
+	QCOMPARE(index.first().src, u"real"_s);
 }
 
 void TestMarkdownText::blockquoteColorAndLevel()
@@ -1926,6 +2018,39 @@ void TestMarkdownText::appendEqualsFullImport()
 			}
 		}
 		QCOMPARE(documentSignature(streamDoc), documentSignature(fullDoc));
+	}
+
+	auto embedded = style;
+	embedded.embedCodeBlocks = true;
+	const QString sample = u"- [~] **进行中**\n  - [-] stop\n- [X] ok\n\n> ```\n> a\tb\n> $x$\n> ```\n\n正文 `wrap`\n\n    code\n\n~~~\n- [~] x\n\nend\n~~~\n\nafter"_s;
+	QTextDocument stream;
+	qsizetype offset = 0;
+	int firstTail = 0;
+	QList<refgui::session::CodeAnchor> committedCode;
+	for(qsizetype len = 1; len <= sample.size(); ++len)
+	{
+		const auto prefix = QStringView(sample).first(len);
+		const auto context = importContextFor(prefix);
+		const auto tail = prefix.sliced(offset);
+		const auto delta = findSafeCommitOffset(tail);
+		if(delta > 0)
+		{
+			const auto part = appendMarkdown(&stream, firstTail, tail.first(delta), embedded, context);
+			committedCode.append(part.codeBlocks);
+			firstTail = part.nextBlockNumber;
+			offset += delta;
+		}
+		const auto rest = appendMarkdown(&stream, firstTail, tail.sliced(delta), embedded, context);
+		const auto actual = committedCode + rest.codeBlocks;
+		QTextDocument whole;
+		const auto full = importMarkdown(&whole, prefix, embedded, context);
+		QCOMPARE(documentSignature(stream), documentSignature(whole));
+		QCOMPARE(actual.size(), full.codeBlocks.size());
+		for(qsizetype i = 0; i < actual.size(); ++i)
+		{
+			QCOMPARE(actual.at(i).start, full.codeBlocks.at(i).start);
+			QCOMPARE(actual.at(i).text, full.codeBlocks.at(i).text);
+		}
 	}
 }
 

@@ -10,10 +10,13 @@ export interface ServerInfo {
   image_get_v1?: boolean
   readonly?: boolean
 }
+
+export type BridgeIssue = 'limit' | 'busy'
+
 export interface TransportHandlers {
   opened(): void
   message(text: string): void
-  closed(reason: string): void
+  closed(reason: string, issue?: BridgeIssue): void
 }
 
 export interface Transport {

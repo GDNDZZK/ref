@@ -1,6 +1,7 @@
 // Adapted from an early version of LightBlueCube/qutie
 pragma ComponentBehavior: Bound
 import QtQuick
+import QtQuick.Controls.Basic
 import RefGui
 
 // Read-only, selectable text in the conversation's body style.
@@ -27,6 +28,54 @@ TextEdit {
 	selectedTextColor: Theme.text
 	font.pixelSize: Theme.fontSize
 
+	// positionToRectangle() is a method, not a notifying binding. Even an
+	// unchanged position can move when a preceding paragraph reflows.
+	property int taskRevision: 0
+	property int codeRevision: 0
+	property int imageRevision: 0
+	readonly property var codeModel: markdown.codeBlocks
+	property var partialRange: null
+	onSelectionStartChanged: partialRange = null
+	onSelectionEndChanged: partialRange = null
+
+	function endpoint(x, y) {
+		for (let i = 0; i < codeViews.count; ++i) {
+			const view = codeViews.itemAt(i)
+			if (!view || y < view.y || y >= view.y + view.height || x < view.x || x >= view.x + view.width)
+				continue
+			const p = view.editor.mapFromItem(prose, x, y)
+			if (p.y >= view.editor.height)
+				return null // the horizontal scroll bar
+			return { pos: view.entry.position, id: view.entry.id, index: i, offset: view.editor.positionAt(p.x, p.y), length: view.editor.length }
+		}
+		return { pos: positionAt(x, y), id: 0 }
+	}
+
+	function currentEndpoint(p) {
+		return p && p.pos >= 0 && p.pos <= length && (!p.id || (codeModel[p.index]?.id === p.id && codeModel[p.index].position === p.pos))
+	}
+
+	// A code anchor occupies one position in the outer document. Keep the
+	// two inner offsets as well, including when dragging backwards.
+	function selectAcross(a, b, finished) {
+		if (!currentEndpoint(a) || !currentEndpoint(b))
+			return
+		if (a.id === b.id) {
+			if (a.id && partialRange)
+				deselect()
+			return
+		}
+		const reverse = a.pos > b.pos
+		const first = reverse ? b : a
+		const last = reverse ? a : b
+		const start = first.pos
+		const end = last.pos + (last.id ? 1 : 0)
+		if (finished)
+			forceActiveFocus()
+		select(reverse ? end : start, reverse ? start : end)
+		partialRange = { first: first, last: last }
+	}
+
 	function copySelection() {
 		if (selectedText.length === 0)
 			return
@@ -34,10 +83,18 @@ TextEdit {
 			copy()
 			return
 		}
-		Clipboard.setText(markdown.copyText(selectionStart, selectionEnd).replace(/[\u2028\u2029]/g, "\n"))
+		let value = markdown.copyText(selectionStart, selectionEnd)
+		if (partialRange && currentEndpoint(partialRange.first) && currentEndpoint(partialRange.last)) {
+			const first = partialRange.first
+			const last = partialRange.last
+			value = value.slice(first.id ? first.offset : 0, value.length - (last.id ? last.length - last.offset : 0))
+		}
+		Clipboard.setText(value.replace(/[\u2028\u2029]/g, "\n"))
 	}
 
 	Keys.onPressed: event => {
+		if (event.matches(StandardKey.SelectAll))
+			partialRange = null
 		if (event.matches(StandardKey.Copy) && selectedText.length > 0) {
 			copySelection()
 			event.accepted = true
@@ -73,10 +130,13 @@ TextEdit {
 			id: action
 			objectName: "previewAction"
 			required property var modelData
-			readonly property rect caret: prose.positionToRectangle(modelData.position)
+			readonly property rect caret: {
+				prose.imageRevision
+				return prose.positionToRectangle(Math.min(modelData.position, prose.length))
+			}
 			x: caret.x
 			y: caret.y
-			width: Math.max(1, Math.min(prose.width - x, prose.positionToRectangle(modelData.position + 1).x - x))
+			width: Math.max(1, Math.min(prose.width - x, prose.positionToRectangle(Math.min(modelData.position + 1, prose.length)).x - x))
 			height: caret.height
 			color: "transparent"
 			border.color: Theme.accentText
@@ -90,9 +150,163 @@ TextEdit {
 		}
 	}
 
+	Repeater {
+		model: markdown.taskDecorations
+		delegate: Rectangle {
+			objectName: "taskDecoration"
+			required property var modelData
+			readonly property rect caret: {
+				prose.taskRevision
+				return prose.positionToRectangle(Math.min(modelData.position, prose.length))
+			}
+			readonly property bool progress: modelData.state === "in_progress"
+			x: caret.x + modelData.dx + (progress ? 0 : (modelData.width - width) / 2)
+			y: caret.y + modelData.dy + (modelData.height - height) / 2
+			width: modelData.width * (progress ? 0.5 : 0.75)
+			height: progress ? modelData.height : Math.max(1, modelData.height / 5)
+			color: progress ? Theme.agentBlue : Theme.textMuted
+			Accessible.role: Accessible.Graphic
+			Accessible.name: progress ? qsTr("In progress") : qsTr("Cancelled")
+		}
+	}
+
+	Repeater {
+		id: codeViews
+		// Keep existing scroll positions when only the document geometry changes.
+		model: prose.codeModel.length
+		delegate: Flickable {
+			id: viewport
+			objectName: "embeddedCodeViewport"
+			required property int index
+			readonly property var entry: prose.codeModel[index] ?? { id: 0, position: 0, text: "" }
+			property alias editor: source
+			readonly property rect caret: {
+				prose.codeRevision
+				return prose.positionToRectangle(Math.min(entry.position, prose.length))
+			}
+			x: Math.max(0, Math.min(caret.x, prose.width - prose.font.pixelSize))
+			y: caret.y
+			width: Math.max(0, prose.width - x - prose.rightPadding)
+			height: source.implicitHeight + (interactive ? sideBar.implicitHeight : 0)
+			contentWidth: source.width
+			contentHeight: height
+			flickableDirection: Flickable.HorizontalFlick
+			boundsBehavior: Flickable.StopAtBounds
+			clip: true
+			acceptedButtons: Qt.NoButton
+			interactive: contentWidth > width
+
+			function measure() {
+				markdown.setCodeHeight(entry.id, height)
+				contentX = Math.max(0, Math.min(contentX, contentWidth - width))
+			}
+			Component.onCompleted: Qt.callLater(measure)
+			onHeightChanged: Qt.callLater(measure)
+			onEntryChanged: Qt.callLater(measure)
+			onWidthChanged: Qt.callLater(measure)
+			onContentWidthChanged: Qt.callLater(measure)
+
+			ScrollBar.horizontal: ScrollBar {
+				id: sideBar
+				policy: ScrollBar.AlwaysOn
+				visible: viewport.interactive
+				contentItem: ScrollHandle {
+					implicitHeight: thickness
+					pressed: sideBar.pressed
+				}
+			}
+
+			TextEdit {
+				id: source
+				objectName: "embeddedCodeSource"
+				width: Math.max(viewport.width, Math.ceil(contentWidth))
+				text: viewport.entry.text
+				readOnly: true
+				selectByMouse: true
+				activeFocusOnTab: viewport.interactive
+				wrapMode: TextEdit.NoWrap
+				textFormat: TextEdit.PlainText
+				color: prose.color
+				selectionColor: prose.selectionColor
+				selectedTextColor: prose.selectedTextColor
+				font.family: Theme.monoFamily
+				font.pixelSize: prose.font.pixelSize
+
+				readonly property bool included: prose.selectionStart <= viewport.entry.position && prose.selectionEnd > viewport.entry.position
+				persistentSelection: included
+				function syncHighlight() {
+					if (!included) {
+						if (!activeFocus)
+							deselect()
+						return
+					}
+					const range = prose.partialRange
+					const id = viewport.entry.id
+					select(range && range.first.id === id ? range.first.offset : 0,
+					       range && range.last.id === id ? range.last.offset : length)
+				}
+				onIncludedChanged: syncHighlight()
+				onTextChanged: if (included) syncHighlight()
+				Connections {
+					target: prose
+					function onPartialRangeChanged() { source.syncHighlight() }
+				}
+				Keys.onPressed: event => {
+					if (event.matches(StandardKey.Copy) && included) {
+						prose.copySelection()
+						event.accepted = true
+					} else if (event.matches(StandardKey.Copy) && selectionStart !== selectionEnd) {
+						Clipboard.setText(viewport.entry.text.slice(selectionStart, selectionEnd))
+						event.accepted = true
+					} else if (!event.modifiers && viewport.interactive && (event.key === Qt.Key_Left || event.key === Qt.Key_Right)) {
+						const delta = (event.key === Qt.Key_Right ? 1 : -1) * viewport.width / 2
+						viewport.contentX = Math.max(0, Math.min(viewport.contentX + delta, viewport.contentWidth - viewport.width))
+						event.accepted = true
+					}
+				}
+			}
+		}
+	}
+
+	// Observe mouse drags without stealing links, native single-editor
+	// selections or touch scrolling. Apply after the native mouse event.
+	Item {
+		anchors.fill: parent
+		visible: codeViews.count > 0
+		PointHandler {
+			enabled: codeViews.count > 0
+			acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
+			acceptedButtons: Qt.LeftButton
+			target: null
+			property var anchor: null
+			onCanceled: anchor = null
+			onActiveChanged: {
+				if (active) {
+					anchor = prose.endpoint(point.position.x, point.position.y)
+				} else {
+					if (anchor)
+						Qt.callLater(prose.selectAcross, anchor, prose.endpoint(point.position.x, point.position.y), true)
+					anchor = null
+				}
+			}
+			onPointChanged: {
+				if (active && anchor)
+					Qt.callLater(prose.selectAcross, anchor, prose.endpoint(point.position.x, point.position.y), false)
+			}
+		}
+	}
+
 	MarkdownDocument {
 		id: markdown
 		imageContext: prose.imageContext
+		onImageActionsChanged: prose.imageRevision += 1
+		onTaskDecorationsChanged: prose.taskRevision += 1
+		onCodeBlocksChanged: {
+			prose.codeRevision += 1
+			const range = prose.partialRange
+			if (range && (!prose.currentEndpoint(range.first) || !prose.currentEndpoint(range.last)))
+				prose.partialRange = null
+		}
 		onImageLayoutChanging: {
 			const chat = prose.previewChat
 			prose.trackingImageLayout = !!chat && chat.capturePreviewAnchor()

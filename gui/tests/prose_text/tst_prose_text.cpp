@@ -27,6 +27,7 @@
 #include <QTextFormat>
 #include <QTextFragment>
 #include <QTextImageFormat>
+#include <QTextLayout>
 #include <QUrl>
 #include <QtTest>
 
@@ -190,6 +191,20 @@ struct ProseFixture
 		return doc != nullptr;
 	}
 
+	QList<QQuickItem*> delegates(const QString& name) const
+	{
+		QList<QQuickItem*> items;
+		const auto children = prose->childItems();
+		for(auto* item : children)
+		{
+			if(item->objectName() == name)
+			{
+				items.append(item);
+			}
+		}
+		return items;
+	}
+
 	void selectSubstring(const QString& needle) const
 	{
 		const QString plain = doc->toPlainText();
@@ -237,6 +252,9 @@ private slots:
 	void initTestCase();
 	void orderedListItemCopyHasNoLeadingNewline();
 	void unorderedListItemCopyHasNoLeadingNewline();
+	void extendedTaskDecorations();
+	void embeddedCodeScrollsIndependently();
+	void embeddedLayoutFollowsReplacements();
 	void bmpAndNonBmpEmojiSelectionAndCopy();
 	void multiParagraphCopyNormalizesParagraphSeparator();
 	void plainTextCopyUnchanged();
@@ -317,6 +335,195 @@ void TestProseText::unorderedListItemCopyHasNoLeadingNewline()
 	QTest::keyClick(&f.window, Qt::Key_C, Qt::ControlModifier);
 	QCOMPARE(QGuiApplication::clipboard()->text(), fullItem);
 	QVERIFY2(f.warningSpy->isEmpty(), "ProseText emitted unexpected QML warnings");
+}
+
+void TestProseText::extendedTaskDecorations()
+{
+	ProseFixture f;
+	QVERIFY(f.create(MarkdownProseQml));
+	auto* markdown = f.prose->findChild<MarkdownDocument*>();
+	QVERIFY(markdown);
+	const auto marks = [&] { return f.delegates(u"taskDecoration"_s); };
+	QVERIFY(QMetaObject::invokeMethod(f.prose, "setDarkTheme", Q_ARG(QVariant, false)));
+	const QString intro = u"wrap this long paragraph before the tasks "_s.repeated(3).trimmed();
+	const QString prefix = intro + u"\n\n- [ ] todo\n- [~] "_s;
+	f.prose->setProperty("streaming", true);
+	f.prose->setProperty("markdownSource", prefix);
+	QVERIFY(f.doc->toPlainText().endsWith(u"[~]"));
+	QVERIFY(markdown->taskDecorations().isEmpty());
+	const QString source = prefix + u"**中文**\n- [X] done\n- [-] stop"_s;
+	f.prose->setProperty("markdownSource", source);
+	QTRY_COMPARE(marks().size(), 2);
+	const auto data = markdown->taskDecorations();
+	QCOMPARE(data.size(), 2);
+	const auto progress = data.first().toMap();
+	const auto cancelled = data.last().toMap();
+	QCOMPARE(progress.value(u"state"_s).toString(), u"in_progress"_s);
+	QCOMPARE(cancelled.value(u"state"_s).toString(), u"cancelled"_s);
+	QCOMPARE(progress.value(u"position"_s).toInt(), f.doc->findBlockByNumber(2).position());
+	QCOMPARE(cancelled.value(u"position"_s).toInt(), f.doc->findBlockByNumber(4).position());
+	QVERIFY(marks().first()->width() > 0 && marks().first()->height() > 0);
+	QCOMPARE(marks().first()->width(), progress.value(u"width"_s).toReal() / 2);
+	QVERIFY(marks().last()->width() > marks().last()->height());
+	QVERIFY(!marks().first()->activeFocusOnTab());
+	const auto light = marks().first()->property("color").value<QColor>();
+	const qreal initialY = marks().first()->y();
+	f.prose->setWidth(160);
+	QTRY_VERIFY(marks().size() == 2 && marks().first()->y() > initialY);
+	QVERIFY(QMetaObject::invokeMethod(f.prose, "setDarkTheme", Q_ARG(QVariant, true)));
+	QTRY_VERIFY(marks().size() == 2 && marks().first()->property("color").value<QColor>() != light);
+	QVERIFY(QMetaObject::invokeMethod(f.prose, "selectAll"));
+	QVERIFY(QMetaObject::invokeMethod(f.prose, "copySelection"));
+	QCOMPARE(QGuiApplication::clipboard()->text(), intro + u"\ntodo\n中文\ndone\nstop"_s);
+	f.prose->setProperty("markdownSource", source + u"\n\n- [~] more"_s);
+	QTRY_COMPARE(marks().size(), 3);
+	f.prose->setProperty("markdownSource", u"- [-] replacement"_s);
+	QTRY_COMPARE(marks().size(), 1);
+	QCOMPARE(markdown->taskDecorations().first().toMap().value(u"position"_s).toInt(), 0);
+	markdown->setEnabled(false);
+	QTRY_VERIFY(marks().isEmpty());
+	markdown->setEnabled(true);
+	QTRY_COMPARE(marks().size(), 1);
+	auto* document = markdown->document();
+	markdown->setDevicePixelRatio(1.5);
+	markdown->setDocument(nullptr);
+	QTRY_VERIFY(marks().isEmpty());
+	markdown->setDocument(document);
+	QTRY_COMPARE(marks().size(), 1);
+	f.prose->setProperty("markdownSource", u"- [~] العربية"_s);
+	QTRY_VERIFY(marks().size() == 1 && marks().first()->property("progress").toBool());
+	QVERIFY(QMetaObject::invokeMethod(f.prose, "setUiScale", Q_ARG(QVariant, 2.0)));
+	QTRY_VERIFY(marks().size() == 1 && marks().first()->width() > 0);
+	QCOMPARE(markdown->copyText(0, f.doc->characterCount() - 1), u"العربية"_s);
+	QVERIFY(f.warningSpy->isEmpty());
+}
+
+void TestProseText::embeddedCodeScrollsIndependently()
+{
+	ProseFixture f;
+	QVERIFY(f.create(MarkdownProseQml));
+	auto* markdown = f.prose->findChild<MarkdownDocument*>();
+	QVERIFY(markdown);
+	f.prose->setWidth(180);
+	const auto views = [&] { return f.delegates(u"embeddedCodeViewport"_s); };
+	const QString intro = u"body with inline code and enough words to wrap onto another line"_s;
+	const QString first = u"abc\t"_s + QString(48, u'X') + u"中文\n\n\tend"_s;
+	const QString second = u"second"_s + QString(48, u'Y');
+	const QString source = intro + u"\n\n> ```\n> "_s + QString(first).replace(u'\n', u"\n> "_s)
+	                       + u"\n> ```\n\n- item\n\n  ~~~\n  "_s + second + u"\n  ~~~\n\nafter"_s;
+	f.prose->setProperty("streaming", true);
+	f.prose->setProperty("markdownSource", source);
+	QTRY_COMPARE(views().size(), 2);
+	QCOMPARE(markdown->codeBlocks().size(), 2);
+	const int oldId = markdown->codeBlocks().first().toMap().value(u"id"_s).toInt();
+	auto* left = views().first();
+	auto* right = views().last();
+	QTRY_VERIFY(left->x() > 0 && right->x() > 0);
+	QTRY_VERIFY(left->property("contentWidth").toReal() > left->width());
+	QTRY_VERIFY(right->property("contentWidth").toReal() > right->width());
+	QTRY_VERIFY(right->y() >= left->y() + left->height());
+	QVERIFY(f.doc->firstBlock().layout()->lineCount() > 1);
+	QVERIFY(f.prose->property("contentWidth").toReal() <= f.prose->width() + 1);
+	QList<QQuickItem*> editors;
+	for(auto* viewport : views())
+	{
+		auto* editor = viewport->property("editor").value<QQuickItem*>();
+		QVERIFY(editor);
+		editors.append(editor);
+		auto* text = editor->property("textDocument").value<QQuickTextDocument*>();
+		QVERIFY(text);
+		for(auto block = text->textDocument()->begin(); block.isValid(); block = block.next())
+		{
+			QCOMPARE(block.layout()->lineCount(), 1);
+		}
+	}
+	QCOMPARE(editors.first()->property("text").toString(), first);
+	QCOMPARE(editors.last()->property("text").toString(), second);
+	editors.first()->forceActiveFocus();
+	QTest::keyClick(&f.window, Qt::Key_Right);
+	QTRY_VERIFY(left->property("contentX").toReal() > 0);
+	QCOMPARE(right->property("contentX").toReal(), 0.0);
+	left->setProperty("contentX", 0.0);
+	QVERIFY(QMetaObject::invokeMethod(editors.first(), "selectAll"));
+	QTest::keyClick(&f.window, Qt::Key_C, Qt::ControlModifier);
+	QCOMPARE(QGuiApplication::clipboard()->text(), first);
+
+	// Begin and end *inside* different code editors. Check both drag directions.
+	QRectF a;
+	QRectF b;
+	QVERIFY(QMetaObject::invokeMethod(editors.first(), "positionToRectangle", Q_RETURN_ARG(QRectF, a), Q_ARG(int, 2)));
+	QVERIFY(QMetaObject::invokeMethod(editors.last(), "positionToRectangle", Q_RETURN_ARG(QRectF, b), Q_ARG(int, 3)));
+	const auto from = editors.first()->mapToScene(a.center()).toPoint();
+	const auto to = editors.last()->mapToScene(b.center()).toPoint();
+	const QString partial = first.mid(2) + u"\nitem\n"_s + second.left(3);
+	for(const bool backwards : {false, true})
+	{
+		QTest::mousePress(&f.window, Qt::LeftButton, {}, backwards ? to : from);
+		QTest::mouseMove(&f.window, backwards ? from : to);
+		QTest::mouseRelease(&f.window, Qt::LeftButton, {}, backwards ? from : to);
+		QTRY_VERIFY(f.prose->hasActiveFocus());
+		QTest::keyClick(&f.window, Qt::Key_C, Qt::ControlModifier);
+		QCOMPARE(QGuiApplication::clipboard()->text(), partial);
+	}
+	QRectF c;
+	QVERIFY(QMetaObject::invokeMethod(f.prose, "positionToRectangle", Q_RETURN_ARG(QRectF, c), Q_ARG(int, 3)));
+	QTest::mousePress(&f.window, Qt::LeftButton, {}, c.center().toPoint());
+	QTest::mouseMove(&f.window, from);
+	QTest::mouseRelease(&f.window, Qt::LeftButton, {}, from);
+	QTRY_VERIFY(editors.first()->property("selectedText").toString() == first.left(2));
+	QTest::keyClick(&f.window, Qt::Key_C, Qt::ControlModifier);
+	QCOMPARE(QGuiApplication::clipboard()->text(), intro.mid(3) + u'\n' + first.left(2));
+	QVERIFY(QMetaObject::invokeMethod(f.prose, "selectAll"));
+	QTest::keyClick(&f.window, Qt::Key_C, Qt::ControlModifier);
+	QCOMPARE(QGuiApplication::clipboard()->text(), intro + u'\n' + first + u"\nitem\n"_s + second + u"\nafter"_s);
+	f.prose->setProperty("markdownSource", source + u"\n\nmore"_s);
+	QCOMPARE(markdown->codeBlocks().first().toMap().value(u"id"_s).toInt(), oldId);
+	f.prose->setWidth(2000);
+	QTRY_VERIFY(!left->property("interactive").toBool() && !right->property("interactive").toBool());
+	QTRY_COMPARE(left->property("contentX").toReal(), 0.0);
+	f.prose->setProperty("markdownSource", u"    replacement"_s);
+	QTRY_COMPARE(views().size(), 1);
+	QCOMPARE(markdown->copyText(0, 1), u"replacement"_s);
+	const auto before = f.doc->firstBlock().blockFormat().lineHeight();
+	markdown->setCodeHeight(oldId, 900);
+	QCOMPARE(f.doc->firstBlock().blockFormat().lineHeight(), before);
+	f.prose->setProperty("markdownSource", u"ordinary `inline`"_s);
+	QTRY_VERIFY(views().isEmpty());
+	QVERIFY(f.warningSpy->isEmpty());
+}
+
+void TestProseText::embeddedLayoutFollowsReplacements()
+{
+	refgui::math::MathService service;
+	ProseFixture f;
+	QVERIFY(f.create(MarkdownProseQml, &service));
+	auto* provider = new PreviewProvider;
+	f.engine->addImageProvider(u"chatimage"_s, provider);
+	auto* markdown = f.prose->findChild<MarkdownDocument*>();
+	QVERIFY(markdown);
+	f.prose->setProperty("imageContext", QVariantMap{{u"sessionId"_s, u"s"_s}, {u"messageId"_s, u"m"_s}, {u"partIndex"_s, 0}});
+	f.prose->setProperty("markdownSource", u"$x^2$\n\n![one](abc)\n\n- [~] task\n\n> ```\n> \tcode\n> ```\n\n![two](abc)"_s);
+	const auto views = [&] { return f.delegates(u"embeddedCodeViewport"_s); };
+	const auto marks = [&] { return f.delegates(u"taskDecoration"_s); };
+	QTRY_COMPARE(views().size(), 1);
+	QTRY_COMPARE(marks().size(), 1);
+	if(service.isAvailable())
+	{
+		QTRY_VERIFY_WITH_TIMEOUT(findFirstImageFormat(f.doc).has_value(), MathWaitTimeoutMs);
+	}
+	QTRY_COMPARE(provider->requests.size(), 1);
+	const qreal codeY = views().first()->y();
+	const qreal taskY = marks().first()->y();
+	provider->requests.first()->complete();
+	QTRY_VERIFY(views().size() == 1 && views().first()->y() > codeY);
+	QTRY_VERIFY(marks().size() == 1 && marks().first()->y() > taskY);
+	const int pos = markdown->codeBlocks().first().toMap().value(u"position"_s).toInt();
+	QCOMPARE(f.doc->characterAt(pos), QChar(u'\u200B'));
+	QCOMPARE(markdown->copyText(pos, pos + 1), u"\tcode"_s);
+	QVERIFY(QMetaObject::invokeMethod(f.prose, "selectAll"));
+	QVERIFY(QMetaObject::invokeMethod(f.prose, "copySelection"));
+	QVERIFY(QGuiApplication::clipboard()->text().endsWith(u"\none\ntask\n\tcode\ntwo"));
+	QVERIFY(f.warningSpy->isEmpty());
 }
 
 void TestProseText::bmpAndNonBmpEmojiSelectionAndCopy()

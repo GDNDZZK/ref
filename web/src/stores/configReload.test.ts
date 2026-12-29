@@ -1,5 +1,8 @@
-import { createPinia, setActivePinia } from 'pinia'
+import { isDeepStrictEqual } from 'node:util'
+import { createPinia, disposePinia, getActivePinia, setActivePinia } from 'pinia'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { createAppI18n } from '../i18n/index.ts'
+import { RefError, RefResponseError } from '../net/connection.ts'
 import type { TransportHandlers } from '../net/transport.ts'
 import { PROTOCOL_VERSION, type ConfigFilesInfo, type ServerConfigInfo } from '../proto/generated'
 import { boot } from './boot.ts'
@@ -58,6 +61,23 @@ const SAMPLE_FILES: ConfigFilesInfo = {
   warnings: [],
 }
 
+const SUBSCRIBED: ConfigFilesInfo = {
+  ...SAMPLE_FILES,
+  files: [
+    {
+      ...SAMPLE_FILES.files[0]!,
+      subscription: {
+        url: 'https://example.test/config',
+        auto_update: true,
+        interval_minutes: 60,
+        update_on_startup: true,
+      },
+    },
+  ],
+  subscription_edits: { revision: 'r2', status: 'ready', changes: [] },
+  warnings: ['sensitive-data'],
+}
+
 function respond(id: unknown, result: unknown): void {
   handlers!.message(JSON.stringify({ kind: 'response', id, ok: true, result, error: null }))
 }
@@ -70,6 +90,142 @@ describe('config reload & config_changed coordination', () => {
     vi.stubGlobal('matchMedia', () => ({ matches: false, addEventListener: () => {} }))
     vi.stubGlobal('location', new URL('http://localhost:3000/?cwd=/proj'))
     vi.stubGlobal('Notification', undefined)
+  })
+
+  it.each(['en', 'zh-CN'] as const)('unmatched values never reach notices %s', async (locale) => {
+    createAppI18n([locale])
+    const expected =
+      locale === 'en' ? 'Ignored an unrecognized server message.' : '已忽略无法识别的服务端消息。'
+    const connection = useConnectionStore()
+    const notices = useNoticesStore()
+    let repeats = 0
+    function ignore(raw: string): void {
+      handlers!.message(raw)
+      expect(connection.state).toBe('open')
+      expect(notices.notices.length).toBe(1)
+      const notice = notices.notices[0]!
+      expect(notice.text === expected).toBe(true)
+      expect(notice.level).toBe('error')
+      expect(notice.repeats).toBe(repeats++)
+    }
+    try {
+      connection.start('ws://direct/ws', '/proj', { direct: true })
+      handlers!.opened()
+      respond(sent[0]!['id'], { server_version: 'test', protocol: PROTOCOL_VERSION, cwd: '/proj' })
+      await vi.waitFor(() => expect(connection.state).toBe('open'))
+      ignore('sensitive-data{')
+      ignore('["sensitive-data"]')
+      ignore('"sensitive-data"')
+      ignore('{"kind":"sensitive-data"}')
+      ignore('{"kind":"response","id":999,"error":"sensitive-data"}')
+      const first = connection.getConfigFiles()
+      const second = connection.getConfigFiles()
+      const both = Promise.allSettled([first, second])
+      const id = sent[1]!['id']
+      ignore(JSON.stringify({ kind: 'response', id: String(id), error: 'sensitive-data' }))
+      ignore(JSON.stringify({ kind: { toString: null }, id }))
+      ignore('{"kind":"response","id":{"toString":null}}')
+      ignore('{"kind":"response","error":"sensitive-data"}')
+      respond(sent[2]!['id'], SUBSCRIBED)
+      respond(id, SAMPLE_FILES)
+      expect((await both).map((result) => result.status)).toEqual(['fulfilled', 'fulfilled'])
+      ignore(JSON.stringify({ kind: 'response', id, ok: false, error: 'sensitive-data' }))
+      expect(sent.length).toBe(3)
+      connection.onFrame(() => {
+        throw new Error('listener failed')
+      })
+      handlers!.message('{"kind":"sessions","sessions":[]}')
+      expect(notices.notices[1]?.text === 'listener failed').toBe(true)
+    } finally {
+      connection.stop()
+      notices.clear()
+    }
+  })
+
+  const row = SAMPLE_FILES.files[0]!
+  const backup = { ...row, file: 'other.json', active: false }
+  const edits = SUBSCRIBED.subscription_edits!
+  const malformedReads: Record<string, object> = {
+    raw: { raw_text: [] },
+    files: { files: {} },
+    row: { files: [null] },
+    blank: { selected_file: ' ', files: [{ ...row, file: ' ' }] },
+    inactive: { files: [row, backup], selected_file: backup.file },
+    multiple: { files: [row, { ...backup, active: true }] },
+    external: { files: [{ ...row, is_external: null }] },
+    otherRow: { files: [row, { ...backup, size: '1' }] },
+    flag: { files: [{ ...row, exists: 1 }] },
+    directory: { config_dir: null },
+    override: { has_jsonc_override: 1 },
+    envOverride: { env_config_override: false },
+    projects: { project_overrides: [false] },
+    env: { env_status: { 'read-marker': 1 } },
+    warnings: { warnings: [null] },
+    scalar: { parsed: 1 },
+    array: { parsed: [] },
+    missingParsed: { parsed: undefined, parse_error: 'syntax' },
+    missingError: { parsed: null },
+    conflictError: { parse_error: 'syntax' },
+    badError: { parsed: null, parse_error: false },
+    localEdits: { subscription_edits: edits },
+    revision: { ...SUBSCRIBED, subscription_edits: { ...edits, revision: '' } },
+    status: { ...SUBSCRIBED, subscription_edits: { ...edits, status: 'future' } },
+    pin: { ...SUBSCRIBED, subscription_edits: { ...edits, changes: [{}] } },
+    binding: { files: [{ ...row, subscription: {} }] },
+  }
+  const staleReads: Record<string, object> = {
+    missing: { files: [backup] },
+    duplicate: { files: [row, row] },
+    wrongFile: {},
+  }
+  const goodReads: Record<string, object> = {
+    renamed: { files: [{ ...backup, active: true }], selected_file: backup.file },
+    named: { files: [row, backup], selected_file: backup.file },
+    create: { files: [{ ...row, exists: false }] },
+    repair: { raw_text: '{', parsed: null, parse_error: 'syntax' },
+    defaults: { files: [{ ...row, is_external: undefined, extra: true }], parse_error: null },
+    legacy: { ...SUBSCRIBED, subscription_edits: undefined },
+    hidden: {
+      ...SUBSCRIBED,
+      subscription_edits: { ...edits, changes: [{ id: 'pin', kind: 'removed', path: [], blocked: false }] },
+    },
+  }
+  for (const status of ['ready', 'conflict', 'trust_required', 'baseline_missing', 'drift', 'damaged']) {
+    goodReads[status] = { ...SUBSCRIBED, subscription_edits: { ...edits, status } }
+  }
+  const snapshots = { ...malformedReads, ...staleReads, ...goodReads }
+  it.each(Object.keys(snapshots))('checks Get snapshots before publication #%#', async (scenario: string): Promise<void> => {
+    const pinia = getActivePinia()!
+    const connection = useConnectionStore()
+    const notices = useNoticesStore()
+    try {
+      connection.start('ws://direct/ws', '/proj', { direct: true })
+      handlers!.opened()
+      respond(sent[0]!['id'], { server_version: 'test', protocol: PROTOCOL_VERSION, cwd: '/proj' })
+      await vi.waitFor(() => expect(connection.state).toBe('open'))
+      const file = ['named', 'wrongFile'].includes(scenario) ? backup.file : undefined
+      const pending = connection.getConfigFiles(file)
+      expect(sent[1]?.['op'] === 'get_config_files' && sent[1]?.['file'] === file).toBe(true)
+      const body = { ...SAMPLE_FILES, ...snapshots[scenario], future: true }
+      respond(sent[1]!['id'], body)
+      const [out] = await Promise.allSettled([pending])
+      expect(out.status === 'fulfilled').toBe(scenario in goodReads)
+      if (out.status === 'fulfilled') {
+        const expected = scenario === 'defaults' ? { ...body, files: [{ ...row, extra: true }] } : body
+        expect(isDeepStrictEqual(out.value, JSON.parse(JSON.stringify(expected)))).toBe(true)
+      } else {
+        const error: unknown = out.reason
+        expect(error instanceof RefError && !(error instanceof RefResponseError) &&
+          error.code === (scenario in staleReads ? 'config_stale' : undefined)).toBe(true)
+      }
+      expect(sent.length === 2 && notices.notices.length === 0).toBe(true)
+    } finally {
+      connection.stop()
+      notices.clear()
+      handlers = undefined
+      disposePinia(pinia)
+      vi.unstubAllGlobals()
+    }
   })
 
   it('previews without saving, notifying or reloading, and releases IDs only on explicit save', async () => {
@@ -99,8 +255,9 @@ describe('config reload & config_changed coordination', () => {
     expect(notices.notices).toEqual([])
     const save = connection.saveConfigFile('ref.json', '{}', '/proj', 'r', ['i'])
     expect(sent[1]).toMatchObject({ op: 'save_config_file', expected_revision: 'r', release_ids: ['i'] })
-    respond(sent[1]!['id'], SAMPLE_FILES)
+    respond(sent[1]!['id'], SUBSCRIBED)
     await save
+    expect(notices.notices).toEqual([])
     const unlink = connection.setConfigSubscription('ref.json', null, '/proj', 'r2')
     expect(sent[2]).toMatchObject({ op: 'set_config_subscription', expected_revision: 'r2' })
     respond(sent[2]!['id'], SAMPLE_FILES)
@@ -113,6 +270,18 @@ describe('config reload & config_changed coordination', () => {
     const stale = connection.previewConfigReset('ref.json', 'r', '{}', [], { kind: 'all' })
     respond(sent[4]!['id'], { ...draft, file: 'other.json' })
     await expect(stale).rejects.toMatchObject({ code: 'config_stale' })
+  })
+
+  it.each([undefined, 'r'])('never toasts a mismatched save result #%#', async (revision) => {
+    const connection = useConnectionStore()
+    connection.start('ws://direct/ws', '/proj', { direct: true })
+    handlers!.opened()
+    respond(sent[0]!['id'], { server_version: 'test', protocol: PROTOCOL_VERSION, cwd: '/proj' })
+    await vi.waitFor(() => expect(connection.state).toBe('open'))
+    const saving = connection.saveConfigFile('ref.json', '{}', '/proj', revision)
+    respond(sent.at(-1)!['id'], { ...SAMPLE_FILES, warnings: ['sensitive-data'] })
+    await expect(saving).rejects.toMatchObject({ code: 'config_commit_unknown' })
+    expect(useNoticesStore().notices).toEqual([])
   })
 
   it.each([
@@ -189,8 +358,12 @@ describe('config reload & config_changed coordination', () => {
     const quietSave = connection.saveConfigFile('ref.json', '{}\n', '/proj', 'r', [])
     const quietSaveReq = sent.find((r) => r['op'] === 'save_config_file')!
     expect(quietSaveReq).toMatchObject({ expected_revision: 'r', release_ids: [] })
-    respond(quietSaveReq['id'], { ...SAMPLE_FILES, warnings: ['file warning'] })
-    expect(await quietSave).toEqual({ ...SAMPLE_FILES, warnings: ['file warning'] })
+    respond(quietSaveReq['id'], SUBSCRIBED)
+    expect(await quietSave).toEqual(SUBSCRIBED)
+    expect(notices.notices).toEqual([])
+    const local = connection.saveConfigFile('ref.json', '{}\n', '/proj')
+    respond(sent.at(-1)!['id'], { ...SAMPLE_FILES, warnings: ['file warning'] })
+    expect(await local).toEqual({ ...SAMPLE_FILES, warnings: ['file warning'] })
     expect(sent.filter((r) => r['op'] === 'get_config')).toHaveLength(0)
     expect(sent.filter((r) => r['op'] === 'mcp_status')).toHaveLength(0)
     expect(notices.notices.map((n) => [n.level, n.text, n.repeats])).toEqual([['warn', 'file warning', 0]])

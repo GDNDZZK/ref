@@ -12,13 +12,15 @@ const connection = useConnectionStore()
 const dialogs = useDialogsStore()
 const text = computed(() => {
   if (connection.fatal) return t(connection.fatal)
+  if (connection.bridgeIssue === 'busy') return t('connection.bridgeBusy')
+  if (connection.bridgeIssue === 'limit') return t('connection.bridgeLimit')
   if (connection.state === 'closed') return t('connection.closed', { reason: connection.detail })
   if (connection.state === 'connecting')
     return connection.hello ? t('connection.reconnecting') : t('connection.connecting')
   return ''
 })
 const detail = computed(() =>
-  connection.state === 'connecting' && connection.hello ? connection.detail : '',
+  !connection.bridgeIssue && connection.state === 'connecting' && connection.hello ? connection.detail : '',
 )
 
 // Retain last non-empty text while the banner folds away.

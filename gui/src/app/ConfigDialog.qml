@@ -435,12 +435,30 @@ FocusScope {
 		executeAction(action)
 	}
 
+	function finishResetReview(ticket: string, accept: bool): void {
+		if (!editor || !ticket)
+			return
+		const current = entered && enabled && visible && Workspace.dialog === DialogId.config
+			&& reviewPopup.opened && reviewPopup.ticket === ticket && !sectionHasPending
+			&& !hasBlockingError && !pendingDirtyAction && !continueAfterSave && !confirmingReset
+		editor.resolveResetReview(ticket, accept && current)
+	}
+
+	function cancelReview(): bool {
+		if (!reviewPopup.ticket)
+			return false
+		finishResetReview(reviewPopup.ticket, false)
+		return true
+	}
+
 	function requestClose() {
+		if (cancelReview())
+			return
 		guardOrRun({ type: "close" })
 	}
 
 	function requestQuitWindow() {
-		if (editor.busy)
+		if (cancelReview() || editor.busy)
 			return false
 		focusSink.forceActiveFocus()
 		if (effectiveDirty) {
@@ -454,16 +472,7 @@ FocusScope {
 	}
 
 	function triggerSave(): bool {
-		if (!canSave)
-			return false
-		focusSink.forceActiveFocus()
-		if (editor.mode === "visual" && !commitSectionPending())
-			return false
-		if (!canSave || (!editor.dirty && !canCreateSelected))
-			return false
-		confirmingReset = false
-		editor.save()
-		return true
+		return saveFlow.start(null)
 	}
 
 	function categoryBadge(catId) {
@@ -509,6 +518,7 @@ FocusScope {
 	Component.onCompleted: {
 		entered = true
 		focusSink.forceActiveFocus()
+		reviewPopup.syncReview()
 		if (!editor.dirty)
 			editor.open(Workspace.effectiveCwd)
 		profileSelect.value = editor.selectedFile
@@ -518,6 +528,14 @@ FocusScope {
 			pendingDirtyAction = { type: "quitWindow" }
 	}
 
+	Component.onDestruction: {
+		entered = false
+		if (saveFlow && saveFlow.owner)
+			saveFlow.owner.cancel()
+		if (reviewPopup)
+			cancelReview()
+	}
+
 	Keys.onPressed: event => {
 		if ((event.modifiers & (Qt.ControlModifier | Qt.MetaModifier)) && event.key === Qt.Key_S) {
 			dialog.triggerSave()
@@ -525,6 +543,10 @@ FocusScope {
 			return
 		}
 		if (event.key === Qt.Key_Escape) {
+			if (dialog.cancelReview()) {
+				event.accepted = true
+				return
+			}
 			if (dialog.confirmingReset) {
 				dialog.confirmingReset = false
 				event.accepted = true
@@ -560,8 +582,212 @@ FocusScope {
 		onTapped: dialog.requestClose()
 	}
 
+	QtObject {
+		id: saveFlow
+		property var owner: null
+		property var attempt: null
+
+		function active(source: ConfigEditorController): bool {
+			return dialog.entered && dialog.enabled && Workspace.dialog === DialogId.config && source && dialog.editor === source
+				&& source.canEdit && !source.busy
+		}
+
+		function ready(source: ConfigEditorController): bool {
+			return active(source) && dialog.canSave && (source.dirty || dialog.canCreateSelected)
+		}
+
+		function start(action: var): bool {
+			const source = dialog.editor
+			const before = attempt
+			if (!active(source) || !dialog.canSave)
+				return false
+			focusSink.forceActiveFocus()
+			if (before !== attempt || !active(source) || (source.mode === "visual" && !dialog.commitSectionPending()))
+				return false
+			if (before !== attempt || !ready(source))
+				return false
+			dialog.confirmingReset = false
+			if (before !== attempt || !ready(source))
+				return false
+
+			// Clearing the old action is observable. A nested start, even one
+			// that has already finished, supersedes this call.
+			const call = ({})
+			attempt = call
+			if (attempt !== call)
+				return false
+			if (owner)
+				owner.cancel()
+			if (attempt !== call || owner || !ready(source))
+				return false
+			if (!action) {
+				source.save()
+				return true
+			}
+
+			const record = saveWatch.createObject(dialog, { source, action })
+			if (!record)
+				return false
+			if (attempt !== call || owner) {
+				record.cancel()
+				return false
+			}
+			owner = record
+			if (owner === record && attempt === call)
+				dialog.continueAfterSave = action
+			if (owner !== record || attempt !== call || !ready(source) || dialog.pendingDirtyAction) {
+				record.cancel()
+				return false
+			}
+			record.listen()
+			source.save()
+			if (owner === record && !record.started) {
+				record.cancel()
+				return false
+			}
+			return true
+		}
+	}
+
+	// A successful install publishes files while still saving. Once installed,
+	// another busy entry (even before we see the old exit), a draft change or
+	// another baseline revokes this listener. Only saved can grant continuation.
+	Component {
+		id: saveWatch
+		QtObject {
+			id: request
+			required property ConfigEditorController source
+			required property var action
+			property int launchRevision
+			property bool started: false
+			property bool listening: false
+			property bool installed: false
+			property bool invalid: false
+			property bool settling: false
+			property string file: ""
+
+			// Keep one ordinary signal connection per attempt, with the same
+			// function for disconnect. Never dispatch saved via a shared owner.
+			readonly property var receive: function handleSaved() { request.finish() }
+
+			function listen(): void {
+				launchRevision = source.revision
+				source.saved.connect(receive)
+				listening = true
+				watch.target = source
+			}
+
+			function cancel(): void {
+				if (invalid)
+					return
+				invalid = true
+				if (watch)
+					watch.target = null
+				if (windowWatch)
+					windowWatch.target = null
+				if (listening && source)
+					source.saved.disconnect(receive)
+				if (saveFlow.owner === request) {
+					saveFlow.owner = null
+					if (!saveFlow.owner && dialog.continueAfterSave !== null)
+						dialog.continueAfterSave = null
+				}
+				if (dialog.entered)
+					request.destroy()
+			}
+
+			function eligible(): bool {
+				return !invalid && saveFlow.owner === request && started && installed && action
+					&& saveFlow.active(source) && !source.dirty && !dialog.effectiveDirty
+					&& source.selectedFile === file && !dialog.pendingDirtyAction
+			}
+
+			function finish(): void {
+				if (invalid || settling || !installed)
+					return
+				if (!eligible()) {
+					cancel()
+					return
+				}
+				settling = true
+				const next = action
+				dialog.continueAfterSave = null
+				if (eligible())
+					dialog.previewText = ""
+				// Both assignments can run direct handlers. Stay connected through
+				// the last check, then detach before invoking the action itself.
+				if (!eligible()) {
+					cancel()
+					return
+				}
+				const call = saveFlow.attempt
+				cancel()
+				if (saveFlow.attempt === call && !saveFlow.owner && !dialog.pendingDirtyAction
+						&& saveFlow.active(source) && !source.dirty && !dialog.effectiveDirty && source.selectedFile === file)
+					dialog.executeAction(next)
+			}
+
+			function changed(): void {
+				if (installed || !source.saving)
+					cancel()
+			}
+
+			// DialogHost can retain a closing item through its fade-out.
+			property Connections windowWatch: Connections {
+				target: Workspace
+				function onDialogChanged(): void {
+					if (Workspace.dialog !== DialogId.config)
+						request.cancel()
+				}
+			}
+
+			property Connections watch: Connections {
+				target: null
+				function onBusyStateChanged(): void {
+					const e = request.source
+					if (e.loading || e.resetReview.ticket || (e.saving && request.started))
+						request.cancel()
+					else if (e.saving)
+						request.started = true
+					else if (!request.eligible())
+						request.cancel()
+				}
+				function onFilesChanged(): void {
+					if (request.invalid)
+						return
+					const e = request.source
+					if (saveFlow.owner !== request || !request.started || request.installed || !e.saving
+							|| e.loading || e.resetReview.ticket || !e.canEdit) {
+						request.cancel()
+						return
+					}
+					// An older install can still be publishing after its draft handler
+					// starts this save. Every new baseline advances revision before files.
+					if (e.revision === request.launchRevision) {
+						if (e.dirty || (!e.selectedFileExists && !e.selectedFileSubscribed))
+							return
+						request.cancel()
+						return
+					}
+					if (e.dirty) {
+						request.cancel()
+						return
+					}
+					request.file = e.selectedFile
+					request.installed = true
+				}
+				function onDraftEditsChanged(): void { request.changed() }
+				function onDirtyChanged(): void { request.changed() }
+				function onModeChanged(): void { request.changed() }
+				function onErrorTextChanged(): void { request.changed() }
+				function onSaveFailed(): void { request.cancel() }
+			}
+		}
+	}
+
 	Connections {
 		target: dialog.editor
+		function onBusyStateChanged(): void { reviewPopup.syncReview() }
 		function onFilesChanged() {
 			profileSelect.value = dialog.editor.selectedFile
 			dialog.editingSubscription = false
@@ -589,14 +815,9 @@ FocusScope {
 				rawEditor.forceActiveFocus()
 			}
 		}
-		function onSaveFailed(): void { dialog.continueAfterSave = null }
 		function onSaved(): void {
-			dialog.previewText = ""
-			if (dialog.continueAfterSave !== null) {
-				const next = dialog.continueAfterSave
-				dialog.continueAfterSave = null
-				dialog.executeAction(next)
-			}
+			if (!saveFlow.owner && !dialog.pendingDirtyAction && saveFlow.active(dialog.editor) && !dialog.editor.dirty)
+				dialog.previewText = ""
 		}
 	}
 
@@ -741,6 +962,104 @@ FocusScope {
 		Accessible.role: Accessible.Button
 		Accessible.name: compactBtn.text
 		Accessible.onPressAction: if (compactBtn.enabled) compactBtn.clicked()
+	}
+
+	Popup {
+		id: reviewPopup
+		objectName: "configExtraResetReview"
+		property string ticket: ""
+		property int count: 0
+		property int hiddenCount: 0
+
+		// Keep the old ticket through the entire close transition, even if a new preview arrives.
+		function syncReview(): void {
+			if (!dialog.entered || !dialog.editor)
+				return
+			const review = dialog.editor.resetReview
+			if (ticket) {
+				if (ticket !== review.ticket && visible)
+					close()
+				return
+			}
+			if (!review.ticket)
+				return
+			ticket = review.ticket
+			count = review.count
+			hiddenCount = review.hiddenCount
+			open()
+		}
+
+		modal: true
+		focus: true
+		closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
+		anchors.centerIn: parent
+		padding: 16
+		width: Math.min(420, Math.max(0, dialog.width - 2 * dialog.edgeMargin))
+		height: Math.min(reviewText.implicitHeight + actions.height + 16 + 2 * padding,
+			Math.max(0, dialog.height - 2 * dialog.edgeMargin))
+		background: Rectangle { radius: Theme.radius; color: Theme.surface; border.color: Theme.border }
+		onOpened: {
+			reviewScroll.contentY = 0
+			cancelButton.forceActiveFocus()
+		}
+		onClosed: {
+			const closing = ticket
+			ticket = ""
+			dialog.finishResetReview(closing, false)
+			syncReview()
+		}
+
+		contentItem: Item {
+			Flickable {
+				id: reviewScroll
+				contentWidth: width
+				anchors { top: parent.top; left: parent.left; right: parent.right; bottom: actions.top; bottomMargin: 16 }
+				clip: true
+				contentHeight: reviewText.implicitHeight
+				boundsBehavior: Flickable.StopAtBounds
+				ScrollBar.vertical: ThemedScrollBar {}
+				Text {
+					id: reviewText
+					objectName: "configExtraResetMessage"
+					width: parent.width
+					textFormat: Text.PlainText
+					wrapMode: Text.Wrap
+					color: Theme.text
+					font.pixelSize: Theme.secondaryFontSize
+					text: qsTr("This will also reset %1 other changes (%2 hidden). Their grouping cannot be verified. Apply to draft only?")
+						.arg(reviewPopup.count).arg(reviewPopup.hiddenCount)
+				}
+			}
+			Row {
+				id: actions
+				anchors { bottom: parent.bottom; right: parent.right }
+				spacing: 8
+				CompactActionButton {
+					id: cancelButton
+					objectName: "configExtraResetCancel"
+					text: qsTr("Cancel")
+					active: activeFocus
+					activeFocusOnTab: true
+					KeyNavigation.tab: acceptButton
+					KeyNavigation.backtab: acceptButton
+					Keys.onReturnPressed: clicked()
+					Keys.onEnterPressed: clicked()
+					Keys.onSpacePressed: clicked()
+					onClicked: dialog.finishResetReview(reviewPopup.ticket, false)
+				}
+				CompactActionButton {
+					id: acceptButton
+					objectName: "configExtraResetAccept"
+					text: qsTr("Apply to draft")
+					active: activeFocus
+					activeFocusOnTab: true
+					Keys.onReturnPressed: clicked()
+					Keys.onEnterPressed: clicked()
+					Keys.onSpacePressed: clicked()
+					onClicked: dialog.finishResetReview(reviewPopup.ticket, true)
+				}
+			}
+		}
 	}
 
 	Rectangle {
@@ -1722,6 +2041,7 @@ FocusScope {
 							}
 							CompactActionButton {
 								id: resetItem
+								objectName: "configResetChange" + changeRow.index
 								anchors { right: parent.right; rightMargin: 10; verticalCenter: parent.verticalCenter }
 								text: changeRow.modelData.blocked ? qsTr("Reset conflicts") : qsTr("Reset")
 								enabled: dialog.canReset
@@ -2179,10 +2499,10 @@ FocusScope {
 							text: qsTr("Save & Continue")
 							onClicked: {
 								const act = dialog.pendingDirtyAction
+								const before = saveFlow.attempt
 								dialog.pendingDirtyAction = null
-								dialog.continueAfterSave = act
-								if (!dialog.triggerSave())
-									dialog.continueAfterSave = null
+								if (act && before === saveFlow.attempt && !dialog.pendingDirtyAction)
+									saveFlow.start(act)
 							}
 						}
 					}

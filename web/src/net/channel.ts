@@ -26,6 +26,8 @@ import type { ServerInfo, SocketFactory, Transport, TransportFactory } from './t
 
 // Close codes of ref-web (crates/web/src/tunnel.rs).
 export const CLOSE_KEY_REJECTED = 4401
+const CLOSE_UPSTREAM_LIMIT = 4413
+const CLOSE_BRIDGE_BUSY = 4429
 
 // Where the roots come from: the key store.
 export interface KeySource {
@@ -180,8 +182,15 @@ export function channelTransport(
       },
       closed: (code, reason) => {
         if (phase === 'over') return
-        if (code === CLOSE_KEY_REJECTED) keys.rejected()
+        const awaitingConfirmation = phase === 'frame0' && !info
         phase = 'over'
+        if (code === CLOSE_KEY_REJECTED) {
+          if (!awaitingConfirmation) return handlers.closed('connection closed')
+          keys.rejected()
+          return handlers.closed('key rejected')
+        }
+        if (info && code === CLOSE_UPSTREAM_LIMIT) return handlers.closed('upstream limit', 'limit')
+        if (info && code === CLOSE_BRIDGE_BUSY) return handlers.closed('bridge busy', 'busy')
         handlers.closed(reason || `closed (${code})`)
       },
     })

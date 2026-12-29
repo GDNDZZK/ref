@@ -462,13 +462,30 @@ QString MarkdownDocument::copyText(int start, int end) const
 	selection.setPosition(start);
 	selection.setPosition(end, QTextCursor::KeepAnchor);
 	QString text = selection.selectedText();
-	for(auto it = m_images.crbegin(); it != m_images.crend(); ++it)
+	// Both indexes are in document order. Merge from the right so a longer
+	// replacement never changes any yet-to-be-expanded document offset.
+	auto image = m_images.crbegin();
+	auto code = m_code.crbegin();
+	while(image != m_images.crend() || code != m_code.crend())
 	{
-		const int left = std::max(start, it->cursor.selectionStart());
-		const int right = std::min(end, it->cursor.selectionEnd());
-		if(left < right)
+		if(code != m_code.crend() && (image == m_images.crend() || code->cursor.position() > image->cursor.selectionStart()))
 		{
-			text.replace(left - start, right - left, it->picture.value(u"name"_s).toString());
+			const int pos = code->cursor.position();
+			if(pos >= start && pos < end)
+			{
+				text.replace(pos - start, 1, code->text);
+			}
+			++code;
+		}
+		else
+		{
+			const int left = std::max(start, image->cursor.selectionStart());
+			const int right = std::min(end, image->cursor.selectionEnd());
+			if(left < right)
+			{
+				text.replace(left - start, right - left, image->picture.value(u"name"_s).toString());
+			}
+			++image;
 		}
 	}
 	return text;

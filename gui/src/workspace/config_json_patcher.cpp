@@ -4,6 +4,7 @@
 
 #include <QJsonArray>
 #include <QLocale>
+#include <QMap>
 #include <QSet>
 #include <QSpan>
 
@@ -56,6 +57,126 @@ int hexDigitValue(QChar ch)
 	return -1;
 }
 
+// Mirror subscription_patch::Scope::child. In ordinary parsing no tags or sorting are applied.
+enum class Scope
+{
+	Off, Root, Agents, Agent, Providers, Provider, Options, Models, Model, Limit, Mcps, Mcp, Integer, Payload, Rules, Plain,
+};
+
+Scope childScope(Scope scope, const QString& key)
+{
+	if(scope == Scope::Off || scope == Scope::Payload || scope == Scope::Rules)
+	{
+		return scope;
+	}
+	if((scope == Scope::Root || scope == Scope::Agent)
+	   && (key == "permission"_L1 || key == "tools"_L1 || key == "delay"_L1))
+	{
+		return Scope::Rules;
+	}
+	switch(scope)
+	{
+	case Scope::Root:
+		if(key == "agent"_L1 || key == "mode"_L1) return Scope::Agents;
+		if(key == "provider"_L1) return Scope::Providers;
+		if(key == "mcp"_L1) return Scope::Mcps;
+		break;
+	case Scope::Agents: return Scope::Agent;
+	case Scope::Agent:
+	{
+		// All other keys, including options, are forwarded as request payloads.
+		static const QSet<QString> fields{
+			u"name"_s, u"description"_s, u"display_description"_s, u"prompt"_s, u"model"_s, u"variant"_s,
+			u"temperature"_s, u"top_p"_s, u"disable"_s, u"disabled"_s, u"mode"_s, u"hidden"_s, u"color"_s,
+			u"creatable"_s, u"can_spawn"_s, u"spawn"_s, u"steps"_s, u"maxSteps"_s, u"$schema"_s,
+		};
+		return fields.contains(key) ? Scope::Plain : Scope::Payload;
+	}
+	case Scope::Providers: return Scope::Provider;
+	case Scope::Provider:
+		if(key == "options"_L1) return Scope::Options;
+		if(key == "models"_L1) return Scope::Models;
+		if(key == "headers"_L1) return Scope::Payload;
+		break;
+	case Scope::Options:
+		if(key == "chunkTimeout"_L1) return Scope::Integer;
+		if(key == "headers"_L1) return Scope::Payload;
+		break;
+	case Scope::Models: return Scope::Model;
+	case Scope::Model:
+		if(key == "limit"_L1) return Scope::Limit;
+		if(key == "options"_L1 || key == "variants"_L1 || key == "headers"_L1) return Scope::Payload;
+		break;
+	case Scope::Limit:
+		if(key == "input"_L1 || key == "output"_L1 || key == "context"_L1 || key == "compact"_L1) return Scope::Integer;
+		break;
+	case Scope::Mcps: return Scope::Mcp;
+	case Scope::Mcp:
+		if(key == "timeout"_L1) return Scope::Integer;
+		if(key == "env"_L1 || key == "environment"_L1 || key == "headers"_L1) return Scope::Payload;
+		break;
+	default: break;
+	}
+	return Scope::Plain;
+}
+
+// The grammar is already checked. Keep a signed coefficient and power, never expand the exponent.
+QString comparisonNumber(QStringView token, Scope scope)
+{
+	const bool negative = token.startsWith(u'-');
+	const auto magnitude = token.sliced(negative ? 1 : 0);
+	const auto e = magnitude.indexOf(u'e', 0, Qt::CaseInsensitive);
+	const auto mantissa = e < 0 ? magnitude : magnitude.first(e);
+	qint64 exponent = 0;
+	if(e >= 0)
+	{
+		bool ok = false;
+		exponent = magnitude.sliced(e + 1).toLongLong(&ok);
+		if(!ok)
+		{
+			return {};
+		}
+	}
+	const auto point = mantissa.indexOf(u'.');
+	const auto fraction = point < 0 ? 0 : mantissa.size() - point - 1;
+	QString digits = mantissa.toString();
+	digits.remove(u'.');
+	qsizetype start = 0;
+	while(start < digits.size() && digits[start] == u'0')
+	{
+		++start;
+	}
+	qsizetype end = digits.size();
+	while(end > start && digits[end - 1] == u'0')
+	{
+		--end;
+	}
+	const qint64 shift = digits.size() - end - fraction;
+	if(start != end && ((shift > 0 && exponent > std::numeric_limits<qint64>::max() - shift)
+	                    || (shift < 0 && exponent < std::numeric_limits<qint64>::min() - shift)))
+	{
+		return {};
+	}
+	if(scope == Scope::Payload)
+	{
+		return u"p"_s + token.toString();
+	}
+	if(scope == Scope::Integer && !negative && e < 0 && point < 0)
+	{
+		bool ok = false;
+		(void)token.toULongLong(&ok);
+		if(ok)
+		{
+			return u"u"_s + token.toString();
+		}
+	}
+	if(start == end)
+	{
+		return u"n0"_s;
+	}
+	return (negative ? u"n-"_s : u"n"_s) + digits.sliced(start, end - start) + u'e' + QString::number(exponent + shift);
+}
+
 class JsonParser
 {
 public:
@@ -65,10 +186,10 @@ public:
 	{
 	}
 
-	client::Result<OrderedJsonValue> parseDocument()
+	client::Result<OrderedJsonValue> parseDocument(Scope scope)
 	{
 		skipWhitespace();
-		const auto root = parseValue(0);
+		const auto root = parseValue(0, scope);
 		if(!root)
 		{
 			return root;
@@ -106,7 +227,7 @@ private:
 		return false;
 	}
 
-	client::Result<OrderedJsonValue> parseValue(int depth)
+	client::Result<OrderedJsonValue> parseValue(int depth, Scope scope)
 	{
 		if(depth > MaxJsonDepth)
 		{
@@ -120,16 +241,20 @@ private:
 		const QChar ch = m_text[m_pos];
 		if(ch == u'{')
 		{
-			return parseObject(depth + 1);
+			return parseObject(depth + 1, scope);
 		}
 		if(ch == u'[')
 		{
-			return parseArray(depth + 1);
+			return parseArray(depth + 1, scope);
 		}
 		if(ch == u'"')
 		{
 			const auto str = parseString();
-			return str ? client::Result<OrderedJsonValue>(OrderedJsonValue(*str)) : fail(str.error().message);
+			if(!str)
+			{
+				return fail(str.error().message);
+			}
+			return OrderedJsonValue(scope == Scope::Off ? *str : u"s"_s + *str);
 		}
 		if(ch == u't')
 		{
@@ -145,7 +270,7 @@ private:
 		}
 		if(ch == u'-' || isAsciiDigit(ch))
 		{
-			return parseNumber();
+			return parseNumber(scope);
 		}
 		return fail(u"Unexpected token in JSON input."_s);
 	}
@@ -291,7 +416,7 @@ private:
 		return true;
 	}
 
-	client::Result<OrderedJsonValue> parseNumber()
+	client::Result<OrderedJsonValue> parseNumber(Scope scope)
 	{
 		const qsizetype start = m_pos;
 		consume(u'-');
@@ -336,13 +461,22 @@ private:
 		}
 
 		const QStringView token = m_text.sliced(start, m_pos - start);
+		if(scope != Scope::Off)
+		{
+			const auto key = comparisonNumber(token, scope);
+			if(key.isEmpty())
+			{
+				return fail(u"JSON number is out of range."_s);
+			}
+			return OrderedJsonValue(key);
+		}
 		if(!isFloating)
 		{
 			bool intOk = false;
 			const qint64 intVal = token.toLongLong(&intOk);
 			if(intOk)
 			{
-				if(m_requireSafe && (intVal < -MaxSafeJsInteger || intVal > MaxSafeJsInteger))
+				if(m_requireSafe && (token == u"-0" || intVal < -MaxSafeJsInteger || intVal > MaxSafeJsInteger))
 				{
 					return fail(u"Unsafe integer."_s);
 				}
@@ -363,7 +497,7 @@ private:
 		return OrderedJsonValue(dblVal);
 	}
 
-	client::Result<OrderedJsonValue> parseArray(int depth)
+	client::Result<OrderedJsonValue> parseArray(int depth, Scope scope)
 	{
 		++m_pos; // opening '['
 		skipWhitespace();
@@ -374,7 +508,7 @@ private:
 		}
 		while(true)
 		{
-			const auto elem = parseValue(depth);
+			const auto elem = parseValue(depth, scope);
 			if(!elem)
 			{
 				return elem;
@@ -393,7 +527,7 @@ private:
 		}
 	}
 
-	client::Result<OrderedJsonValue> parseObject(int depth)
+	client::Result<OrderedJsonValue> parseObject(int depth, Scope scope)
 	{
 		++m_pos; // opening '{'
 		skipWhitespace();
@@ -402,6 +536,8 @@ private:
 		{
 			return OrderedJsonValue(std::move(object));
 		}
+		// Even inside atomic arrays, only rule objects compare in insertion order.
+		QMap<QString, OrderedJsonValue> sorted;
 		while(true)
 		{
 			skipWhitespace();
@@ -419,16 +555,27 @@ private:
 			{
 				return fail(u"Expected ':' after key in JSON object."_s);
 			}
-			const auto val = parseValue(depth);
+			const auto val = parseValue(depth, childScope(scope, *key));
 			if(!val)
 			{
 				return val;
 			}
-			if(m_requireSafe && object.contains(*key))
+			if(scope != Scope::Off && scope != Scope::Rules)
 			{
-				return fail(u"Duplicate key."_s);
+				if(sorted.contains(*key))
+				{
+					return fail(u"Duplicate key."_s);
+				}
+				sorted.insert(*key, *val);
 			}
-			object.set(*key, *val);
+			else
+			{
+				if((m_requireSafe || scope == Scope::Rules) && object.contains(*key))
+				{
+					return fail(u"Duplicate key."_s);
+				}
+				object.set(*key, *val);
+			}
 			skipWhitespace();
 			if(consume(u','))
 			{
@@ -436,6 +583,10 @@ private:
 			}
 			if(consume(u'}'))
 			{
+				for(auto it = sorted.cbegin(); it != sorted.cend(); ++it)
+				{
+					object.set(it.key(), it.value());
+				}
 				return OrderedJsonValue(std::move(object));
 			}
 			return fail(u"Expected ',' or '}' in JSON object."_s);
@@ -1140,7 +1291,7 @@ ConfigJsonPatcher::ConfigJsonPatcher(const QJsonObject& root)
 {
 }
 
-client::Result<OrderedJsonValue> ConfigJsonPatcher::parseJsoncValue(QStringView text, bool requireSafe)
+static client::Result<OrderedJsonValue> parseJsoncDocument(QStringView text, bool requireSafe, Scope scope)
 {
 	const auto uncommented = proto::jsonc::stripJsoncComments(text);
 	if(!uncommented)
@@ -1149,7 +1300,26 @@ client::Result<OrderedJsonValue> ConfigJsonPatcher::parseJsoncValue(QStringView 
 	}
 	const QString normalized = proto::jsonc::stripTrailingCommas(*uncommented);
 	JsonParser parser(normalized, requireSafe);
-	return parser.parseDocument();
+	return parser.parseDocument(scope);
+}
+
+client::Result<OrderedJsonValue> ConfigJsonPatcher::parseJsoncValue(QStringView text, bool requireSafe)
+{
+	return parseJsoncDocument(text, requireSafe, Scope::Off);
+}
+
+client::Result<OrderedJsonObject> ConfigJsonPatcher::comparisonRoot(QStringView text)
+{
+	const auto parsed = parseJsoncDocument(text, false, Scope::Root);
+	if(!parsed)
+	{
+		return std::unexpected(parsed.error());
+	}
+	if(!parsed->isObject())
+	{
+		return std::unexpected(client::Failure{u"Configuration root must be a JSON object."_s});
+	}
+	return parsed->toObject();
 }
 
 client::Result<ConfigJsonPatcher> ConfigJsonPatcher::parseJsonc(QStringView text)

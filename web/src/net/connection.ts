@@ -10,7 +10,7 @@
 import { describeError } from '../errorMessage.ts'
 import { PROTOCOL_VERSION } from '../proto/generated'
 import type { JsonValue, NotifyKind, Request, RestoreOffer, ServerFrame } from '../proto/generated'
-import type { ServerInfo, Transport, TransportFactory } from './transport.ts'
+import type { BridgeIssue, ServerInfo, Transport, TransportFactory } from './transport.ts'
 
 export type ConnectionState = 'connecting' | 'open' | 'closed'
 
@@ -40,6 +40,22 @@ export class RefError extends Error {
   }
 }
 
+// A matched negative response, unlike a lost connection or a malformed reply.
+export class RefResponseError extends RefError {}
+
+const FRAME_ERRORS = {
+  json: 'invalid JSON from the server',
+  shape: 'server frame is not an object',
+  kind: 'unknown frame kind',
+  unmatched: 'response for unknown request',
+}
+
+export class RefFrameError extends RefError {
+  constructor(reason: keyof typeof FRAME_ERRORS) {
+    super(FRAME_ERRORS[reason])
+  }
+}
+
 export interface ConnectionOptions {
   connect: TransportFactory
   client: string // shown to other clients, e.g. "ref-web"
@@ -52,13 +68,24 @@ export interface ConnectionOptions {
   giveUp?: () => Promise<boolean>
 }
 
-const MAX_QUOTED_FRAME = 80 // characters of a bad frame that go into the error
-
 const DEFAULT_RETRY_DELAYS_MS = [500, 1000, 2000, 4000, 8000]
+const BRIDGE_BUSY_MIN_DELAY_MS = 5000
 
 interface Pending {
+  configReply: boolean
   resolve(result: JsonValue): void
   reject(error: Error): void
+}
+
+function validConfigEnvelope(frame: Extract<ServerFrame, { kind: 'response' }>): boolean {
+  const { ok, result, error, code } = frame
+  if (ok === true) {
+    if (error != null || code != null) return false
+    return result !== null && typeof result === 'object' && !Array.isArray(result)
+  }
+  if (ok !== false || result != null) return false
+  if (error != null && typeof error !== 'string') return false
+  return code == null || (typeof code === 'string' && code.length > 0)
 }
 
 export class RefConnection {
@@ -72,6 +99,7 @@ export class RefConnection {
   private readonly stateListeners = new Set<(state: ConnectionState, detail: string) => void>()
   private readonly errorListeners = new Set<(error: Error) => void>()
   private helloResult: HelloResult | undefined
+  bridgeIssue?: BridgeIssue
 
   private readonly options: ConnectionOptions
 
@@ -100,6 +128,8 @@ export class RefConnection {
   }
   close(detail = 'closed by the client'): void {
     clearTimeout(this.retryTimer)
+    this.retryTimer = undefined
+    this.bridgeIssue = undefined
     this.setState('closed', detail)
     this.failPending(new RefError('the connection was closed'))
     this.transport?.close()
@@ -134,17 +164,26 @@ export class RefConnection {
   private send(transport: Transport, request: Request): Promise<JsonValue> {
     const id = this.nextId++
     return new Promise((resolve, reject) => {
-      this.pending.set(id, { resolve, reject })
+      const configReply =
+        request.op === 'get_config_files' ||
+        request.op === 'save_config_file' ||
+        request.op === 'preview_config_reset'
+      this.pending.set(id, { resolve, reject, configReply })
       transport.send(JSON.stringify({ id, ...request }))
     })
   }
 
   private dial(): void {
+    this.retryTimer = undefined
     this.setState('connecting', this.attempt === 0 ? 'connecting' : `reconnecting (attempt ${this.attempt})`)
     const transport = this.options.connect({
-      opened: () => void this.handshake(transport),
-      message: (text) => this.receive(text),
-      closed: (reason) => this.lost(transport, reason),
+      opened: () => {
+        if (transport === this.transport) void this.handshake(transport)
+      },
+      message: (text) => {
+        if (transport === this.transport) this.receive(text)
+      },
+      closed: (reason, issue) => this.lost(transport, reason, issue),
     })
     this.transport = transport
   }
@@ -162,6 +201,7 @@ export class RefConnection {
         token: token ?? null,
         notify: transport.info?.readonly === true ? [] : (notifyKinds?.() ?? []),
       })
+      if (transport !== this.transport) return
       this.helloResult = result as unknown as HelloResult
     } catch (error) {
       const lostMeanwhile = transport !== this.transport
@@ -171,21 +211,29 @@ export class RefConnection {
       return
     }
     this.attempt = 0
+    this.bridgeIssue = undefined
     this.setState('open', 'connected')
   }
 
-  private lost(transport: Transport, reason: string): void {
+  private lost(transport: Transport, reason: string, issue?: BridgeIssue): void {
     if (transport !== this.transport) return // an old socket closing late
     this.transport = undefined
     this.failPending(new RefError(`the connection was lost: ${reason}`))
     if (this.currentState === 'closed') return
+    this.bridgeIssue = issue
+    if (issue === 'limit') {
+      // Reattaching could immediately trigger the very same oversized reply.
+      this.setState('closed', reason)
+      return
+    }
 
     const delays = this.options.retryDelaysMs ?? DEFAULT_RETRY_DELAYS_MS
-    const delay = delays[Math.min(this.attempt, delays.length - 1)]!
+    const backoff = delays[Math.min(this.attempt, delays.length - 1)] ?? 0
+    const delay = issue === 'busy' ? Math.max(backoff, BRIDGE_BUSY_MIN_DELAY_MS) : backoff
     this.attempt++
-    this.setState('connecting', `lost (${reason}); retrying`)
     const timer = setTimeout(() => this.dial(), delay)
     this.retryTimer = timer
+    this.setState('connecting', `lost (${reason}); retrying`)
     this.askToGiveUp(timer).catch((error) => this.reportError(error))
   }
 
@@ -198,14 +246,12 @@ export class RefConnection {
     let parsed: unknown
     try {
       parsed = JSON.parse(text)
-    } catch (error) {
-      this.reportError(new RefError(`invalid JSON from the server: ${String(error)}`))
+    } catch {
+      this.reportError(new RefFrameError('json'))
       return
     }
-    if (typeof parsed !== 'object' || parsed === null) {
-      this.reportError(
-        new RefError(`a frame from the server is not an object: ${text.slice(0, MAX_QUOTED_FRAME)}`),
-      )
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+      this.reportError(new RefFrameError('shape'))
       return
     }
     const frame = parsed as ServerFrame
@@ -228,19 +274,28 @@ export class RefConnection {
         for (const listener of [...this.frameListeners]) this.callListener(() => listener(frame))
         return
       default:
-        this.reportError(new RefError(`unknown frame kind "${String((frame as { kind: unknown }).kind)}"`))
+        this.reportError(new RefFrameError('kind'))
     }
   }
 
   private settle(frame: Extract<ServerFrame, { kind: 'response' }>): void {
     const pending = this.pending.get(frame.id)
     if (!pending) {
-      this.reportError(new RefError(`response for unknown request ${frame.id}`))
+      this.reportError(new RefFrameError('unmatched'))
       return
     }
     this.pending.delete(frame.id)
-    if (frame.ok) pending.resolve(frame.result)
-    else pending.reject(new RefError(frame.error ?? 'request failed', frame.code))
+    if (pending.configReply && !validConfigEnvelope(frame)) {
+      pending.reject(new RefError('invalid response'))
+      return
+    }
+    if (frame.ok === true) {
+      pending.resolve(frame.result)
+    } else if (frame.ok === false) {
+      pending.reject(new RefResponseError(frame.error ?? 'request failed', frame.code))
+    } else {
+      pending.reject(new RefError('invalid response'))
+    }
   }
 
   private failPending(error: Error): void {

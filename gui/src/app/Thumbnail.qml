@@ -1,8 +1,8 @@
 import QtQuick
 import RefGui
 
-// A picture of the conversation at thumbnail size: a placeholder until the backend has sent
-// the bytes, an error mark when it cannot. Hover dims it and offers the enlargement.
+// A failed attachment stays clickable: opening the lightbox makes one fresh request.
+// When it succeeds the thumbnail can decode from the provider's byte cache.
 Item {
 	id: thumbnail
 
@@ -14,11 +14,58 @@ Item {
 	signal clicked()
 
 	readonly property bool ready: picture.status === Image.Ready
-	readonly property bool failed: picture.status === Image.Error
+	readonly property bool failed: attachment.errorCode !== "" || picture.status === Image.Error
+	readonly property string failureText: attachment.errorCode === "attachment_missing" ? qsTr("Image missing")
+		: attachment.errorCode === "attachment_damaged" ? qsTr("Image damaged") : qsTr("Image unavailable")
 	readonly property real hoverDim: 0.12
 	readonly property int cornerIcon: 20
 	// image:// URLs without a .svg extension are not treated as scalable by Qt, so sourceSize must include Screen.devicePixelRatio.
 	function scaledPx(n) { return Math.max(1, Math.round(n * (Screen.devicePixelRatio || 1) * UiScale.factor)) }
+
+	// Shared with Lightbox. Keep failures on the view, not in the Markdown negative cache.
+	// Detach a failed source before Qt delivers the queued error; no automatic retry on resize.
+	component AttachmentState: QtObject {
+		id: result
+		required property string sessionId
+		required property string imageId
+		required property bool loading
+		// The standalone tool-card module has no workspace or ChatSession type.
+		readonly property var session: sessionId && imageId && typeof Workspace !== "undefined"
+			? Workspace.findSession(sessionId) : null
+		property string errorCode: ""
+		onSessionIdChanged: errorCode = ""
+		onImageIdChanged: errorCode = ""
+		property Connections results: Connections {
+			target: result.session
+			function onAttachmentResult(imageId, code) {
+				if (imageId === result.imageId)
+					result.errorCode = code
+			}
+			function onMessagesEvicted(ids) {
+				// Ordinary IDs end in :part:index; the message itself may contain colons.
+				if (ids.indexOf(result.imageId.split(":").slice(0, -2).join(":")) >= 0)
+					result.errorCode = "attachment_unavailable"
+			}
+		}
+		property Connections invalidation: Connections {
+			target: result.session ? Workspace : null
+			function onClearImageCacheRequested() {
+				if (result.loading || result.errorCode)
+					result.errorCode = "attachment_unavailable"
+			}
+			function onSessionDropped(session) {
+				if (session === result.session)
+					result.errorCode = "attachment_unavailable"
+			}
+		}
+	}
+
+	AttachmentState {
+		id: attachment
+		sessionId: thumbnail.sessionId
+		imageId: thumbnail.image.id || ""
+		loading: picture.status === Image.Loading
+	}
 
 	width: ready ? picture.paintedWidth : maxWidth
 	height: ready ? picture.paintedHeight : maxHeight
@@ -33,9 +80,21 @@ Item {
 		Icon {
 			anchors.centerIn: parent
 			size: 20
-			name: thumbnail.failed ? "error" : "image"
-			color: thumbnail.failed ? Theme.dangerText : Theme.textMuted
-			visible: !thumbnail.ready
+			name: "image"
+			color: Theme.textMuted
+			visible: !thumbnail.ready && !thumbnail.failed
+		}
+
+		Text {
+			anchors.centerIn: parent
+			width: Math.max(0, parent.width - 8)
+			visible: thumbnail.failed
+			text: thumbnail.failureText
+			textFormat: Text.PlainText
+			horizontalAlignment: Text.AlignHCenter
+			wrapMode: Text.Wrap
+			font.pixelSize: Theme.smallFontSize
+			color: Theme.dangerText
 		}
 	}
 
@@ -47,7 +106,8 @@ Item {
 		asynchronous: true
 		fillMode: Image.PreserveAspectFit
 		sourceSize: Qt.size(thumbnail.scaledPx(thumbnail.maxWidth), thumbnail.scaledPx(thumbnail.maxHeight))
-		source: thumbnail.image.id ? "image://chatimage/" + thumbnail.sessionId + "/" + thumbnail.image.id : ""
+		cache: false
+		source: attachment.imageId && !attachment.errorCode ? "image://chatimage/" + attachment.sessionId + "/" + attachment.imageId : ""
 	}
 
 	// Rounds the corners of the picture and draws its border over it.
@@ -70,11 +130,12 @@ Item {
 		}
 	}
 
-	HoverHandler { id: hover; cursorShape: thumbnail.ready ? Qt.PointingHandCursor : Qt.ArrowCursor }
+	HoverHandler { id: hover; cursorShape: thumbnail.ready || thumbnail.failed ? Qt.PointingHandCursor : Qt.ArrowCursor }
 	TapHandler {
-		enabled: thumbnail.ready
+		enabled: thumbnail.ready || thumbnail.failed
 		onTapped: thumbnail.clicked()
 	}
 	Accessible.role: Accessible.Button
-	Accessible.name: thumbnail.image.name ?? qsTr("Image")
+	Accessible.name: failed ? failureText : (thumbnail.image.name ?? qsTr("Image"))
+	Accessible.onPressAction: if (ready || failed) clicked()
 }

@@ -36,6 +36,35 @@ QUrl withToken(QUrl url, const QString& token)
 	return url;
 }
 
+std::optional<quint64> responseId(const QJsonObject& object)
+{
+	const auto id = object.value(u"id"_s);
+	if(object.value(u"kind"_s).toString() != "response"_L1 || !id.isDouble() || id.toInteger(-1) <= 0)
+	{
+		return std::nullopt;
+	}
+	return static_cast<quint64>(id.toInteger());
+}
+
+bool validConfigEnvelope(const QJsonObject& object)
+{
+	const auto absent = [](const QJsonValue& value) { return value.isUndefined() || value.isNull(); };
+	const auto ok = object.value(u"ok"_s);
+	const auto result = object.value(u"result"_s);
+	const auto error = object.value(u"error"_s);
+	const auto code = object.value(u"code"_s);
+	if(!ok.isBool())
+	{
+		return false;
+	}
+	if(ok.toBool())
+	{
+		return result.isObject() && absent(error) && absent(code);
+	}
+	return absent(result) && (absent(error) || error.isString())
+	       && (absent(code) || (code.isString() && !code.toString().isEmpty()));
+}
+
 template<typename Parse>
 auto asResult(const Result<QJsonObject>& response, Parse&& parse)
 	-> Result<typename std::invoke_result_t<Parse, const QJsonObject&>::value_type>
@@ -246,7 +275,20 @@ QCoro::Task<Result<proto::ReloadConfigResult>> ServerClient::reloadConfig(std::o
 
 QCoro::Task<Result<proto::ConfigFilesInfo>> ServerClient::getConfigFiles(std::optional<QString> file, std::optional<QString> cwd)
 {
-	co_return asResult(co_await request(proto::request::getConfigFiles(file, cwd)), proto::parseConfigFilesResult);
+	const auto response = co_await request(proto::request::getConfigFiles(file, cwd));
+	if(response)
+	{
+		// Fields::value would conflate an omitted parsed field with explicit null.
+		const auto parsed = response->value(u"parsed"_s);
+		const auto error = response->value(u"parse_error"_s);
+		const bool valid = parsed.isObject() && (error.isUndefined() || error.isNull());
+		const bool broken = parsed.isNull() && error.isString();
+		if(!valid && !broken)
+		{
+			co_return std::unexpected(Failure(u"invalid configuration snapshot"_s));
+		}
+	}
+	co_return asResult(response, proto::parseConfigFilesResult);
 }
 
 QCoro::Task<Result<proto::ConfigResetPreview>> ServerClient::previewConfigReset(
@@ -623,34 +665,60 @@ QCoro::Task<Result<QJsonObject>> ServerClient::request(QJsonObject body)
 		co_return std::unexpected(NotConnected);
 	}
 	const quint64 id = ++m_lastId;
+	const auto op = body.value(u"op"_s).toString();
+	const bool configReply = op == "get_config_files"_L1 || op == "preview_config_reset"_L1 || op == "save_config_file"_L1;
 	body.insert(u"id"_s, static_cast<qint64>(id));
 	m_socket.sendTextMessage(QString::fromUtf8(QJsonDocument(body).toJson(QJsonDocument::Compact)));
-	co_return co_await ResponseAwaiter{.client = *this, .id = id};
+	co_return co_await ResponseAwaiter{.client = *this, .id = id, .configReply = configReply};
 }
 
 void ServerClient::onTextMessage(const QString& text)
 {
 	m_silence.restart();
-	QJsonParseError parseError;
-	const QJsonDocument document = QJsonDocument::fromJson(text.toUtf8(), &parseError);
+	const QJsonDocument document = QJsonDocument::fromJson(text.toUtf8());
 	if(!document.isObject())
 	{
-		qCWarning(lcClient) << "frame is not a JSON object:" << parseError.errorString();
+		qCWarning(lcClient) << "frame is not a JSON object";
 		return;
 	}
 
-	const proto::Parsed<proto::ServerFrame> frame = proto::parseServerFrame(document.object());
+	const auto object = document.object();
+	const auto id = responseId(object);
+	if(object.value(u"kind"_s).toString() == "response"_L1 && (!id || !m_pending.contains(*id)))
+	{
+		return;
+	}
+	if(id && m_pending.value(*id)->configReply && !validConfigEnvelope(object))
+	{
+		complete(*id, std::unexpected(Failure(u"malformed response"_s)));
+		return;
+	}
+
+	const auto frame = proto::parseServerFrame(object);
+	if(id)
+	{
+		const auto* response = frame ? std::get_if<proto::ResponseFrame>(&*frame) : nullptr;
+		const bool identified = response && response->id == *id && object.value(u"ok"_s).isBool();
+		const bool hasResult = object.contains(u"result"_s) && !object.value(u"result"_s).isNull();
+		if(!identified || (response->ok ? !response->error.isEmpty() || !response->code.isEmpty() : hasResult))
+		{
+			complete(*id, std::unexpected(Failure(u"malformed response"_s)));
+			return;
+		}
+		if(response->ok)
+		{
+			complete(*id, response->result);
+			return;
+		}
+		Failure error(response->error, response->code);
+		error.serverRejected = true;
+		complete(*id, std::unexpected(std::move(error)));
+		return;
+	}
 	if(!frame)
 	{
 		// A newer backend may send frames this client does not know; they are not an error.
-		qCWarning(lcClient) << (frame.error().unknown ? "ignoring frame:" : "malformed frame:") << frame.error().message;
-		return;
-	}
-
-	if(const auto* response = std::get_if<proto::ResponseFrame>(&*frame))
-	{
-		Result<QJsonObject> result = response->ok ? Result<QJsonObject>(response->result) : std::unexpected(Failure(response->error, response->code));
-		complete(response->id, std::move(result));
+		qCWarning(lcClient) << (frame.error().unknown ? "ignoring unknown frame" : "malformed frame");
 		return;
 	}
 	emit frameReceived(*frame);
@@ -684,7 +752,7 @@ void ServerClient::complete(quint64 id, Result<QJsonObject> result)
 	ResponseAwaiter* awaiter = m_pending.take(id);
 	if(awaiter == nullptr)
 	{
-		qCDebug(lcClient) << "response to no request" << id;
+		qCDebug(lcClient) << "response to no request";
 		return;
 	}
 	awaiter->result = std::move(result);

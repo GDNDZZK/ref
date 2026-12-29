@@ -5,6 +5,8 @@ import { ref } from 'vue'
 import { motion } from '../theme/generated/motion.ts'
 import { metrics } from '../theme/generated/theme.ts'
 import { describeError } from '../errorMessage.ts'
+import { translate } from '../i18n/index.ts'
+import { RefError } from '../net/connection.ts'
 import type { ToastLevel } from '../proto/generated'
 
 export interface Notice {
@@ -77,6 +79,11 @@ export const useNoticesStore = defineStore('notices', () => {
   }
 
   function pushError(error: unknown): void {
+    const code = error instanceof RefError ? error.code : undefined
+    if (code === 'attachment_missing' || code === 'attachment_damaged') {
+      push('error', translate(`chat.preview.${code}`))
+      return
+    }
     push('error', describeError(error))
   }
 

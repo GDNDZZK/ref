@@ -24,7 +24,9 @@ import {
   renameObjectKey,
 } from '../../../config/sectionHelpers.ts'
 import {
+  DraftCardBody,
   useConfigSubEditorScope,
+  usePendingAddition,
   useInlineRenameDrafts,
   useJsonObjectDrafts,
 } from '../../../config/subEditorState.ts'
@@ -117,6 +119,12 @@ const renames = useInlineRenameDrafts({
   },
 })
 
+function clearAddition(): void {
+  newAgentName.value = ''
+}
+
+usePendingAddition(() => newAgentName.value !== '', clearAddition)
+
 const subEditorScope = useConfigSubEditorScope(
   () => ({
     dirty: optionsDrafts.hasInvalid.value || renames.hasDirty.value,
@@ -130,6 +138,7 @@ watch(
   () => props.doc,
   (nextDoc) => {
     if (nextDoc === lastEmittedDoc) return
+    if (!subEditorScope.hasHost) clearAddition()
     const forceClear = !subEditorScope.hasHost
     optionsDrafts.reconcile((name) => getObjectAt(agentObj(name), ['options']), forceClear)
     renames.reconcileKeys(customAgentNames.value, forceClear)
@@ -541,7 +550,12 @@ function inputValue(event: Event): string {
         </button>
       </div>
 
-      <div v-if="openAgents.has(name)" v-show="openAgents.get(name)" class="card-body">
+      <DraftCardBody
+        v-if="openAgents.has(name)"
+        v-show="openAgents.get(name)"
+        v-slot="{ canRename }"
+        :invalid="!!optionsDrafts.errorOf(name)"
+      >
         <FormRow :label="t('config.editor.rename')" :error="renames.errorOf(name)">
           <div class="rename-row">
             <input
@@ -550,15 +564,15 @@ function inputValue(event: Event): string {
               class="text-input mono"
               spellcheck="false"
               @input="renames.set(name, ($event.target as HTMLInputElement).value)"
-              @blur="renames.blur(name)"
-              @keydown.enter.prevent="!$event.isComposing && renames.commit(name)"
+              @blur="canRename() && renames.blur(name)"
+              @keydown.enter.prevent="!$event.isComposing && canRename() && renames.commit(name)"
             />
             <DialogButton
               small
               :label="t('config.editor.rename')"
-              :disabled="!renames.canCommit(name)"
+              :disabled="!canRename() || !renames.canCommit(name)"
               @mousedown.prevent
-              @click="renames.commit(name)"
+              @click="canRename() && renames.commit(name)"
             />
           </div>
         </FormRow>
@@ -790,7 +804,7 @@ function inputValue(event: Event): string {
             @update:model-value="patchAgent(name, ['delay'], $event)"
           />
         </FormRow>
-      </div>
+      </DraftCardBody>
     </div>
 
     <div class="add-inline">
@@ -815,6 +829,7 @@ function inputValue(event: Event): string {
         @click="addCustomAgent"
       />
     </div>
+    <p v-if="newAgentName !== ''" role="status">{{ t('config.editor.pendingAddition') }}</p>
   </div>
 </template>
 
