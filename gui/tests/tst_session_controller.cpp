@@ -5,7 +5,9 @@
 #include "session_test_data.h"
 
 #include <QJsonArray>
+#include <QScopeGuard>
 #include <QSignalSpy>
+#include <QTimer>
 #include <QtTest>
 
 #include <memory>
@@ -195,6 +197,7 @@ private slots:
 	void aHelloWithoutTheOfferKeepsTheReattachWaiting();
 	void passesOnErrors();
 	void watcherAttachDoesNotTakeTheForeground();
+	void upgradingAWatcherKeepsTheConversation_data();
 	void upgradingAWatcherKeepsTheConversation();
 	void detachedControllerIgnoresEventsAndAttachesAgain();
 	void tracksTheQueuedPrompts();
@@ -529,31 +532,99 @@ void TestSessionController::watcherAttachDoesNotTakeTheForeground()
 	QVERIFY(f.controller.isAttached());
 }
 
+void TestSessionController::upgradingAWatcherKeepsTheConversation_data()
+{
+	QTest::addColumn<bool>("viaBackground");
+	QTest::newRow("repeat-attach") << false;
+	QTest::newRow("watch-all-background") << true;
+}
+
 void TestSessionController::upgradingAWatcherKeepsTheConversation()
 {
+	QFETCH(bool, viaBackground);
 	Fixture f;
-	f.snapshot = snapshotJson(u"ses_1"_s, u"idle"_s, {messageJson(u"u1"_s, u"user"_s, u"Hello"_s, true)});
-	QVERIFY(await(f.controller.attach(u"ses_1"_s, false)));
+	const QString sid = u"ses_1"_s;
+	qsizetype count = f.fake.requests().size();
+	if(viaBackground)
+	{
+		// Controller only: WatchAll is already enabled before the tile is promoted.
+		f.fake.onRequest = [&f](const QJsonObject& request) {
+			if(request.value(u"op"_s).toString() == u"watch_all")
+			{
+				f.fake.respond(request, {{u"sessions"_s, QJsonArray()}});
+				return;
+			}
+			f.answer(request);
+		};
+		const auto watching = await(f.backend.client().watchAll(true));
+		QVERIFY(watching && watching->has_value());
+		++count;
+		QCOMPARE(f.fake.requests().size(), count);
+		const auto request = f.fake.requests().last();
+		QVERIFY(request.value(u"op"_s).toString() == u"watch_all" && request.value(u"enabled"_s).toBool());
+	}
+	const auto attachedAs = [&](bool foreground) {
+		const auto request = f.fake.requests().last();
+		return request.value(u"op"_s).toString() == u"attach" && request.value(u"session_id"_s).toString() == sid
+		       && request.value(u"foreground"_s).isBool() && request.value(u"foreground"_s).toBool() == foreground
+		       && f.controller.sessionId() == sid && f.controller.isAttached() && f.controller.isForeground() == foreground;
+	};
+
+	f.snapshot = snapshotJson(sid, u"idle"_s, {messageJson(u"u1"_s, u"user"_s, u"Hello"_s, true)});
+	const auto watcher = await(f.controller.attach(sid, false));
+	QVERIFY(watcher && watcher->has_value());
+	++count;
+	QCOMPARE(f.fake.requests().size(), count);
+	QVERIFY(attachedAs(false));
 	QSignalSpy resets(&f.controller.model(), &QAbstractItemModel::modelReset);
 
-	f.snapshot = snapshotJson(u"ses_1"_s, u"idle"_s, {messageJson(u"u1"_s, u"user"_s, u"Changed"_s, true)});
-	QVERIFY(await(f.controller.attach(u"ses_1"_s, true)));
-
-	QCOMPARE(f.fake.requests().last().value(u"foreground"_s).toBool(), true);
+	f.snapshot = snapshotJson(sid, u"idle"_s, {messageJson(u"u1"_s, u"user"_s, u"Changed"_s, true)});
+	const auto foreground = await(f.controller.attach(sid, true));
+	QVERIFY(foreground && foreground->has_value());
+	++count;
+	QCOMPARE(f.fake.requests().size(), count);
+	QVERIFY(attachedAs(true));
 	QCOMPARE(resets.count(), 0);
-	QCOMPARE(render(f.controller.model()), (QStringList{u"user:Hello"_s}));
+	QVERIFY(render(f.controller.model()) == QStringList{u"user:Hello"_s});
+
+	// Repeating Attach changes the controller's mode; only background() sends Detach.
+	const auto background = await(viaBackground ? f.controller.background() : f.controller.attach(sid, false));
+	QVERIFY(background && background->has_value());
+	++count;
+	QCOMPARE(f.fake.requests().size(), count);
+	QVERIFY(f.controller.isAttached() && !f.controller.isForeground());
+	QVERIFY(render(f.controller.model()) == QStringList{u"user:Hello"_s});
+	if(viaBackground)
+	{
+		const auto request = f.fake.requests().last();
+		QVERIFY(request.value(u"op"_s).toString() == u"detach" && request.value(u"session_id"_s).toString() == sid);
+		QVERIFY(!f.controller.isBusy());
+		f.fake.send(infoFrame(sid, u"busy"_s));
+		QTRY_VERIFY(f.controller.isBusy());
+		f.fake.send(infoFrame(sid, u"idle"_s));
+		QTRY_VERIFY(!f.controller.isBusy());
+	}
+	else
+	{
+		QVERIFY(attachedAs(false));
+	}
 
 	// Already subscribed: even a Reset *before* the promotion reply wins over its snapshot.
-	QVERIFY(await(f.controller.attach(u"ses_1"_s, false)));
-	f.fake.onRequest = [&](const QJsonObject& request) {
-		f.fake.send(eventFrame(u"ses_1"_s, {{u"type"_s, u"reset"_s}, {u"messages"_s, QJsonArray()}}));
+	f.fake.onRequest = [&f, sid](const QJsonObject& request) {
+		if(request.value(u"op"_s).toString() != u"attach" || !request.value(u"foreground"_s).toBool())
+		{
+			f.answer(request);
+			return;
+		}
+		f.fake.send(eventFrame(sid, {{u"type"_s, u"reset"_s}, {u"messages"_s, QJsonArray()}}));
 		f.answer(request);
-		f.fake.send(infoFrame(u"ses_1"_s, u"busy"_s));
+		f.fake.send(infoFrame(sid, u"busy"_s));
 	};
-	const auto promoted = await(f.controller.attach(u"ses_1"_s, true));
+	const auto promoted = await(f.controller.attach(sid, true));
 	QVERIFY(promoted && promoted->has_value());
 	QTRY_VERIFY(f.controller.isBusy());
-	QVERIFY(f.controller.isForeground());
+	QCOMPARE(f.fake.requests().size(), count + 1);
+	QVERIFY(attachedAs(true));
 	QVERIFY(!f.controller.model().containsMessage(u"u1"_s));
 	QCOMPARE(f.controller.totalMessages(), 0);
 }
@@ -1491,11 +1562,18 @@ void TestSessionController::observerSnapshotThenBarrierAndReset()
 	Fixture f(true);
 	QVERIFY(f.controller.isReadOnly());
 	const QString sid = u"ses_1"_s;
+	const auto observerAttached = [&] {
+		const auto request = f.fake.requests().last();
+		return request.value(u"op"_s).toString() == u"attach" && request.value(u"session_id"_s).toString() == sid
+		       && request.value(u"foreground"_s).isBool() && !request.value(u"foreground"_s).toBool() && !request.contains(u"goal"_s)
+		       && f.controller.isReadOnly() && f.controller.isAttached() && !f.controller.isForeground();
+	};
 	if(reconnect)
 	{
 		f.snapshot = snapshotJson(sid, u"idle"_s, {messageJson(u"old"_s, u"user"_s, u"Previous"_s, true)});
 		const auto first = await(f.controller.attach(sid));
 		QVERIFY(first && first->has_value());
+		QVERIFY(observerAttached());
 		QVERIFY(f.controller.model().containsMessage(u"old"_s));
 	}
 
@@ -1509,12 +1587,17 @@ void TestSessionController::observerSnapshotThenBarrierAndReset()
 	snapshot[u"total_messages"_s] = 3;
 	snapshot[u"more_before"_s] = true;
 	f.snapshot[u"snapshot"_s] = snapshot;
-	const QString warning = u"Save conflict. History barrier."_s;
+	// Wrapping probe using both fb72fa51 texts, not a captured combined server warning.
+	const QString warning = u"保存冲突，本次更改仅在内存。请先复制未保存内容，勿关闭或更新。"
+	                        u"历史记录损坏，已保留原记录。模型只使用损坏处之后的上下文，较早消息仍可向上翻阅。"_s;
 	const auto error = eventFrame(sid, {{u"type"_s, u"error"_s}, {u"text"_s, warning}});
 	const auto reset = eventFrame(sid, {{u"type"_s, u"reset"_s}, {u"messages"_s, QJsonArray{kept}},
 	                                    {u"start_seq"_s, 1}, {u"total_messages"_s, 2}, {u"more_before"_s, true}});
 	const auto drained = eventFrame(sid, {{u"type"_s, u"queue"_s}, {u"messages"_s, QJsonArray()}});
 	QSignalSpy errors(&f.controller, &SessionController::errorReported);
+	QSignalSpy failures(&f.controller, &SessionController::reattachFailed);
+	QJsonObject held;
+	const auto clearCallback = qScopeGuard([&f] { f.fake.onRequest = {}; });
 	f.fake.onRequest = [&](const QJsonObject& request) {
 		if(request.value(u"op"_s).toString() == u"attach")
 		{
@@ -1531,13 +1614,9 @@ void TestSessionController::observerSnapshotThenBarrierAndReset()
 			}
 			f.fake.send(infoFrame(sid, u"busy"_s));
 		}
-		else if(request.value(u"op"_s).toString() == u"messages")
+		else if(request.value(u"op"_s).toString() == u"messages" && held.isEmpty())
 		{
-			// Keep the same first id so only the page generation rejects this answer.
-			f.fake.send(reset);
-			f.fake.send(drained);
-			f.answer(request);
-			f.fake.send(infoFrame(sid, u"idle"_s));
+			held = request;
 		}
 	};
 	if(reconnect)
@@ -1550,13 +1629,28 @@ void TestSessionController::observerSnapshotThenBarrierAndReset()
 		QVERIFY(attached && attached->has_value());
 	}
 	QTRY_VERIFY_WITH_TIMEOUT(f.controller.isBusy(), ReconnectTimeoutMs);
-	QVERIFY(f.controller.isReadOnly() && !f.controller.isForeground());
-	QVERIFY(!f.fake.requests().last().value(u"foreground"_s).toBool(true));
+	QStringList expectedOps{u"hello"_s, u"attach"_s};
+	if(reconnect)
+	{
+		expectedOps << u"hello"_s << u"attach"_s;
+	}
+	QVERIFY(f.ops() == expectedOps);
+	QVERIFY(observerAttached());
+	QCOMPARE(failures.count(), 0);
+	QVERIFY(f.controller.model().containsMessage(u"keep"_s));
 	QVERIFY(!f.controller.model().containsMessage(u"old"_s));
 	QVERIFY(f.controller.model().containsMessage(u"drop"_s));
 	QCOMPARE(f.controller.totalMessages(), 3);
-	QCOMPARE(f.controller.queued().size(), 1);
-	QVERIFY(f.controller.queued().first().id == queued.value(u"id"_s).toString());
+	const auto queueIntact = [&] {
+		const auto& queue = f.controller.queued();
+		if(queue.size() != 1 || queue.first().id != queued.value(u"id"_s).toString() || queue.first().parts.size() != 1)
+		{
+			return false;
+		}
+		const auto* text = std::get_if<proto::TextPart>(&queue.first().parts.first());
+		return text && text->text == u"Queued";
+	};
+	QVERIFY(queueIntact());
 	if(early)
 	{
 		QCOMPARE(errors.count(), 0);
@@ -1569,9 +1663,49 @@ void TestSessionController::observerSnapshotThenBarrierAndReset()
 	QVERIFY(render(f.controller.model()).endsWith(u"error:"_s + warning));
 
 	f.olderPage = {messageJson(u"late"_s, u"user"_s, u"Late"_s, true)};
-	const auto page = await(f.controller.loadOlder());
-	QVERIFY(page && page->has_value());
+	auto task = f.controller.loadOlder();
+	// On an early assertion failure close the client (failPending) before dropping the task.
+	auto cancelPage = qScopeGuard([&f] { f.backend.shutdown(); });
+	QTRY_VERIFY(!held.isEmpty());
+	expectedOps << u"messages"_s;
+	QVERIFY(f.ops() == expectedOps);
+	QVERIFY(held.value(u"id"_s).toInteger() > 0 && held.value(u"session_id"_s).toString() == sid);
+	QVERIFY(held.value(u"before"_s).toString() == u"keep" && f.controller.isLoadingOlder());
+
+	// Alternate Info markers so each assertion observes just one more frame of interest.
+	const auto resetWindow = [&] {
+		return !f.controller.isLoadingOlder() && f.controller.hasMoreBefore() && f.controller.loadedStart() == 1
+		       && f.controller.totalMessages() == 2 && f.controller.model().containsMessage(u"keep"_s)
+		       && !f.controller.model().containsMessage(u"drop"_s);
+	};
+	f.fake.send(reset);
+	f.fake.send(infoFrame(sid, u"idle"_s));
 	QTRY_VERIFY(!f.controller.isBusy());
+	QVERIFY(resetWindow());
+	QVERIFY(queueIntact());
+
+	f.fake.send(drained);
+	f.fake.send(infoFrame(sid, u"busy"_s));
+	QTRY_VERIFY(f.controller.isBusy());
+	QVERIFY(resetWindow());
+	QVERIFY(f.controller.queued().isEmpty());
+
+	// Keep the same first id so only the page generation rejects this answer.
+	f.answer(held);
+	f.fake.send(infoFrame(sid, u"idle"_s));
+	// Fail a missing reply while await's stack-bound result and event loop still exist.
+	QTimer deadline;
+	deadline.setSingleShot(true);
+	connect(&deadline, &QTimer::timeout, &f.backend, &Backend::shutdown);
+	deadline.start(AwaitTimeout - std::chrono::seconds(1));
+	const auto page = await(std::move(task));
+	deadline.stop();
+	QVERIFY(page && page->has_value());
+	cancelPage.dismiss();
+	QTRY_VERIFY(!f.controller.isBusy());
+	QVERIFY(f.ops() == expectedOps);
+	QCOMPARE(failures.count(), 0);
+	QCOMPARE(errors.count(), 1);
 	QVERIFY(!f.controller.isLoadingOlder() && f.controller.hasMoreBefore());
 	QCOMPARE(f.controller.loadedStart(), 1);
 	QCOMPARE(f.controller.totalMessages(), 2);
