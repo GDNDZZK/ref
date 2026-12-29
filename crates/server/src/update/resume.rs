@@ -3291,10 +3291,10 @@ mod tests {
         let exits = exits(&hub);
         let gates = PtGates::arm(&hub.store.path, &a, &b);
         let stop = final_probe::pause(&hub.store.path, &b, DbPoint::LiveStart);
-        // One gate moves through the blocking controller. A weak escape hatch
-        // also releases it if during loses its waiter before returning the payload.
+        // Gate::drop skips its expiry check during unwind. Keep an owner
+        // outside the controller even if it panics or loses its waiter.
         let stop = Arc::new(std::sync::Mutex::new(stop));
-        let escape = Arc::downgrade(&stop);
+        let escape = Arc::clone(&stop);
         let baseline = usize::from(queued);
         let accepted = lab.accepted.clone();
         let observed = c.clone();
@@ -3342,13 +3342,20 @@ mod tests {
         });
         let observed = AssertUnwindSafe(timeout_at(deadline.into(), control)).catch_unwind().await;
         let Ok(Ok((stop, gates, da, db, before, cancelled_before, rec))) = observed else {
-            if let Some(stop) = escape.upgrade() {
-                let gate = lock(&stop);
-                gate.release();
-                assert!(gate.count() == 0 || gate.reached(Duration::ZERO), "peer hold expired");
+            let gate = lock(&escape);
+            gate.release();
+            let expired = gate.count() != 0 && !gate.reached(Duration::ZERO);
+            drop(gate);
+            if let Err(failure) = observed {
+                if expired {
+                    use std::io::Write as _;
+                    let _ = writeln!(std::io::stderr(), "peer hold expired");
+                }
+                std::panic::resume_unwind(failure);
             }
-            panic!("installation window lost");
+            panic!("installation window lost (peer hold expired: {expired})");
         };
+        drop(escape);
         let stop = Arc::try_unwrap(stop).ok().expect("gate owner").into_inner().ok().expect("gate");
 
         let mut settled = original;
