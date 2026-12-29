@@ -521,9 +521,21 @@ void addPath(PathSide& side, QStringList path)
 // Only the returned operations compete for literal slots. The old index can
 // locate a redacted Remove, but its other rows are not part of this patch.
 std::optional<PathSide> checkBody(const QList<proto::ConfigChange>& changes, const ScopeIndex& old,
+                                  const proto::SubscriptionEdits& prior, const QSet<QString>& released,
                                   const OrderedJsonObject& baseline, const OrderedJsonObject& result,
                                   const OrderedJsonObject* sent)
 {
+	// A retained operation owns only its exact literal path, not its aliases or descendants.
+	QMap<QStringList, proto::ConfigChange> owners;
+	for(const auto& pin : prior.changes)
+	{
+		const auto path = old.paths.value(*pin.id);
+		if(!path.isEmpty() && !released.contains(*pin.id))
+		{
+			owners.insert(path, pin);
+		}
+	}
+
 	QSet<QStringList> literal, parents;
 	for(const auto& row : changes)
 	{
@@ -542,6 +554,11 @@ std::optional<PathSide> checkBody(const QList<proto::ConfigChange>& changes, con
 			}
 		}
 		if(path.size() > MaxPathDepth || literal.contains(path) || parents.contains(path))
+		{
+			return std::nullopt;
+		}
+		const auto owner = owners.constFind(path);
+		if(owner != owners.cend() && (!row.id || row.id != owner->id))
 		{
 			return std::nullopt;
 		}
@@ -569,16 +586,35 @@ std::optional<PathSide> checkBody(const QList<proto::ConfigChange>& changes, con
 		{
 			return std::nullopt;
 		}
+		// After a Remove, adding a nonempty ordinary object splits it into fresh child operations.
+		if(owner != owners.cend() && owner->kind == "removed"_L1 && row.kind == "added"_L1
+		   && node.isObject() && !node.toObject().isEmpty() && !isRuleBlock(path))
+		{
+			return std::nullopt;
+		}
 		literal.insert(path);
 	}
 
 	// Compare disjoint subtrees only. A Save already checked the whole draft.
 	if(sent)
 	{
-		const ConfigJsonPatcher before(*sent), after(result);
+		const ConfigJsonPatcher after(result);
 		for(const auto& path : std::as_const(literal))
 		{
-			if(before.orderedValueAt(path) != after.orderedValueAt(path))
+			OrderedJsonValue before(*sent);
+			for(const auto& key : path)
+			{
+				if(before.isUndefined())
+				{
+					break;
+				}
+				if(!before.isObject())
+				{
+					return std::nullopt;
+				}
+				before = before.toObject().value(key);
+			}
+			if(before != after.orderedValueAt(path))
 			{
 				return std::nullopt;
 			}
@@ -724,7 +760,8 @@ bool possibleExtras(const ScopeIndex& index, const ReleaseCut& priorCut, const R
 	{
 		for(const auto& root : {u"agent"_s, u"mode"_s, u"mcp"_s, u"provider"_s})
 		{
-			if(canHideBelow({root}, baseline, index))
+			const QStringList path{root};
+			if(!live.exact.contains(path) && canHideBelow(path, baseline, index))
 			{
 				return true;
 			}
@@ -1102,7 +1139,7 @@ bool ConfigEditorController::matchesSavedScope(const proto::SubscriptionEdits& p
 	const auto scope = checkedScope(prior, known.paths, known.puts, changes, baseline, result, true);
 	const QSet<QString> previous(released.cbegin(), released.cend());
 	return scope && releaseCut(scope->index, previous).has_value()
-		&& checkBody(changes, scope->index, baseline, result, nullptr).has_value();
+		&& checkBody(changes, scope->index, prior, previous, baseline, result, nullptr).has_value();
 }
 
 std::optional<ConfigEditorController::ResetCheck> ConfigEditorController::extraReleases(const ResetReview& review) const
@@ -1158,7 +1195,7 @@ std::optional<ConfigEditorController::ResetCheck> ConfigEditorController::extraR
 	{
 		return std::nullopt;
 	}
-	const auto live = checkBody(preview.changes, index, m_baselineRoot, *result, &*sent);
+	const auto live = checkBody(preview.changes, index, review.saved, released, m_baselineRoot, *result, &*sent);
 	if(!live)
 	{
 		return std::nullopt;
