@@ -1872,6 +1872,531 @@ describe('ConfigDialog', () => {
     )
   }
 
+  type ResetDialog = Awaited<ReturnType<typeof resetDialog>>
+
+  async function checkRevision(
+    d: ResetDialog,
+    changes: ConfigChange[],
+    released: string[],
+    valid: boolean,
+    sameBase?: string,
+  ) {
+    const before = d.state()
+    const reply = subscribed(sameBase ?? before.raw, { revision: sameBase ? 'r1' : 'r2', changes })
+    d.saveConfigFile.mockResolvedValueOnce(reply)
+    await d.wrapper.get('select.profile-select').setValue('ref.json.1.bak')
+    await d.wrapper.get('.prompt-bar button:last-child').trigger('click')
+    await flushPromises()
+    expect(d.wrapper.find('.prompt-bar').exists()).toBe(false)
+    expect(d.getConfigFiles).toHaveBeenCalledTimes(valid ? 2 : 1)
+    expect(d.notices.notices).toHaveLength(valid ? 1 : 0)
+    if (!valid) {
+      expect(d.wrapper.text()).toContain('Copy your draft')
+      expect(d.state()).toEqual(before)
+      await shortcut('s')
+      await d.wrapper.get('.footer-actions button:first-child').trigger('click')
+      await d.area().setValue(before.raw + ' ')
+      await shortcut('s')
+      expect(d.wrapper.get('.footer-actions button:last-child').attributes('disabled')).toBeDefined()
+      await d.wrapper.get('.footer-actions button:first-child').trigger('click')
+      await d.wrapper.get('button[aria-label="Reload profile from disk"]').trigger('click')
+      await flushPromises()
+      expect(d.getConfigFiles.mock.calls.slice(1)).toEqual([[undefined, '/work']])
+      expect(d.reloadConfig).not.toHaveBeenCalled()
+      expect(d.notices.notices).toEqual([])
+      await d.area().setValue(before.raw + ' ')
+      expect(d.wrapper.get('.footer-actions button:last-child').attributes('disabled')).toBeUndefined()
+    }
+    expect(d.saveConfigFile.mock.calls).toEqual([['ref.json', before.raw, '/work', 'r1', released]])
+    d.wrapper.unmount()
+  }
+
+  // Same old-ID evidence on Preview and Save. The only selected root is y;
+  // independent k makes even an absent Put a real dirty write.
+  type EvidenceCase = {
+    scenario: string
+    old: ConfigChange
+    row?: ConfigChange
+    base?: object
+    fields?: object
+    valid?: boolean
+  }
+  const absent = tomb('H')
+  const nPin = pin('H', 'n')
+  const evidenceCases: EvidenceCase[] = [
+    { scenario: 'explicit remove', old: absent, row: { ...absent, path: ['x'] } },
+    { scenario: 'public remove', old: absent, row: { ...absent, path: ['model'] } },
+    { scenario: 'public put', old: absent, row: pin('H', 'model'), fields: { model: 'm' } },
+    {
+      scenario: 'public leaf',
+      old: absent,
+      row: pin('H', 'retry', 'max_delay'),
+      fields: { retry: { max_delay: 3 } },
+    },
+    { scenario: 'missing put', old: absent, row: shown },
+    { scenario: 'array is not a map', old: absent, row: pin('H', 'x', '0'), fields: { x: [1] } },
+    { scenario: 'set', old: absent, row: shown, fields: { x: null }, valid: true },
+    { scenario: 'added', old: absent, row: { ...shown, kind: 'added' }, fields: { x: 3 }, valid: true },
+    { scenario: 'case', old: absent, row: pin('H', 'Model'), fields: { Model: 0 }, valid: true },
+    {
+      scenario: 'literal segments',
+      old: absent,
+      row: pin('H', 'retry.max_delay', 'a/b', '', '0'),
+      fields: { 'retry.max_delay': { 'a/b': { '': { '0': false } } } },
+      valid: true,
+    },
+    { scenario: 'unknown', old: absent, row: absent, valid: true },
+    { scenario: 'omitted', old: nPin, base: { n: 2 }, fields: { n: 1 }, valid: true },
+    { scenario: 'gone', old: nPin, row: absent, base: { n: 2 }, valid: true },
+    {
+      scenario: 'other spelling only',
+      old: pin('H', ...aliasPath),
+      base: { agent: { a: { can_spawn: false } } },
+      row: absent,
+      fields: { agent: { a: { spawn: true } } },
+      valid: true,
+    },
+    ...[2, null, false, 0, '', {}, []].map((n) => ({
+      scenario: `still present ${JSON.stringify(n)}`,
+      old: nPin,
+      base: { n: 2 },
+      row: absent,
+      fields: { n },
+    })),
+  ]
+
+  it.each(evidenceCases)('checks explicit evidence for a reused reset ID: $scenario', async (test) => {
+    const initial = subscribed(JSON.stringify({ ...test.base, y: 2 }), { changes: [test.old, yPin] })
+    const d = await resetDialog(initial, JSON.stringify({ ...test.fields, y: 2 }))
+    const reply = result(JSON.stringify({ ...test.fields, y: 1 }), ['Y'])
+    if (test.row) reply.changes = [test.row]
+    const before = await d.pick(1, reply, 'Y')
+    if (test.valid) {
+      expect(d.state().raw).toBe(reply.raw_text)
+      expect(d.state().marks).toHaveLength(reply.changes.length)
+      expect(d.wrapper.text()).toContain('Undo reset')
+    } else await d.rejected(before)
+    d.wrapper.unmount()
+  })
+
+  it.each(evidenceCases)('checks reused removals before changing revision: $scenario', async (test) => {
+    const initial = subscribed(JSON.stringify({ ...test.base, k: 1 }), { changes: [test.old] })
+    const d = await resetDialog(initial, JSON.stringify({ ...test.fields, k: 3 }))
+    const changes = [pin('K', 'k')]
+    if (test.row) changes.push(test.row)
+    await checkRevision(d, changes, [], !!test.valid)
+  })
+
+  it.each(['present', 'null', 'gone', 'omitted'] as const)(
+    'checks explicit evidence for a reused reset ID: after reveal %s',
+    async (scenario) => {
+      const d = await reveal()
+      const raw = {
+        present: firstResult,
+        null: '{"x":null,"y":1}',
+        gone: '{"y":1}',
+        omitted: '{"x":1,"y":1}',
+      }[scenario]
+      await d.area().setValue(raw)
+      const reply = result(raw.replace('{', '{"z":1,'), ['Y', 'K'])
+      if (scenario !== 'omitted') reply.changes = [absent]
+      const before = await d.pick(1, reply, 'K', ['Y'])
+      if (scenario === 'gone' || scenario === 'omitted') expect(d.state().raw).toBe(reply.raw_text)
+      else await d.rejected(before)
+      d.wrapper.unmount()
+    },
+  )
+
+  it.each(['present', 'null', 'original', 'same moved', 'same ledger', 'replacement'])(
+    'checks reused removals before changing revision: after reveal %s',
+    async (scenario) => {
+      const d = await reveal()
+      const k = tomb('K')
+      if (scenario.startsWith('same')) {
+        await d.wrapper.get('.footer-actions button:first-child').trigger('click')
+        await d.area().setValue('{ "y":2}')
+        const valid = scenario === 'same ledger'
+        await checkRevision(d, [valid ? absent : pin('H', 'z'), k, yPin], [], valid, '{"y":2}')
+      } else if (scenario === 'replacement') {
+        await d.area().setValue(firstDraft)
+        await checkRevision(d, [shown, k, pin('fresh', 'y')], ['Y'], true)
+      } else {
+        if (scenario === 'null') await d.area().setValue('{"x":null,"y":1}')
+        const valid = scenario === 'original'
+        await checkRevision(d, [valid ? shown : absent, k], ['Y'], valid)
+      }
+    },
+  )
+
+  it.each([
+    { scenario: 'occupied', base: '{"x":1}', raw: '{"x":2}', path: ['x'] },
+    { scenario: 'new ID', base: '{"x":1}', raw: '{"x":2}', path: ['x'] },
+    { scenario: 'occupied null', base: '{"x":null}', raw: '{"x":2}', path: ['x'] },
+    { scenario: 'scalar', base: '{"x":1}', raw: '{"x":{"v":2}}', path: ['x', 'v'] },
+    { scenario: 'array', base: '{"x":[]}', raw: '{"x":{"0":2}}', path: ['x', '0'] },
+    { scenario: 'rule', base: '{"tools":{}}', raw: '{"tools":{"v":true}}', path: ['tools', 'v'] },
+    {
+      scenario: 'alias',
+      base: aliasRaw,
+      raw: '{"agent":{"a":{"spawn":true}}}',
+      path: ['agent', 'a', 'spawn'],
+    },
+  ])(
+    'checks reused removals before changing revision: first reveal $scenario',
+    async ({ scenario, base, raw, path }) => {
+      const d = await resetDialog(subscribed(base, { changes: [absent] }), raw)
+      const fresh = scenario === 'new ID'
+      await checkRevision(d, fresh ? [absent, pin('fresh', ...path)] : [pin('H', ...path)], [], fresh)
+    },
+  )
+
+  it.each(['equal', 'parent', 'child', 'released'])(
+    'checks reused removals before changing revision: omitted literal overlap %s',
+    async (scenario) => {
+      // No E occupant, duplicate returned row or public path. Only the
+      // previously revealed (now omitted or released) H conflicts with K.
+      const parent = scenario === 'parent'
+      const old = parent ? pin('H', 'x', 'v') : shown
+      const raw = '{"x":{"v":2},"y":1}'
+      const initial = subscribed('{"y":2}', { changes: [absent, tomb('K'), yPin] })
+      const d = await resetDialog(initial, raw.replace('y":1', 'y":2'))
+      await d.pick(2, { ...result(raw, ['Y']), changes: [old, tomb('K')] }, 'Y')
+      expect(d.state().raw).toBe(raw)
+      const released = ['Y']
+      if (scenario === 'released') {
+        released.push('H')
+        await d.pick(0, { ...result(firstResult, released), changes: [tomb('K')] }, 'H', ['Y'])
+        expect(d.state().raw).toBe(firstResult)
+        await d.area().setValue(raw)
+      }
+      const path = parent || scenario === 'equal' ? ['x'] : ['x', 'v']
+      await checkRevision(d, [pin('K', ...path)], released, false)
+    },
+  )
+
+  async function confirmGroup(
+    d: ResetDialog,
+    index: number,
+    reply: ConfigResetPreview,
+    released: string[],
+    count: number,
+  ) {
+    const requests = d.previewConfigReset.mock.calls.length
+    const before = await d.pick(index, reply, 'H', released)
+    const prompt = () => d.wrapper.get('.prompt-bar')
+    const check = () => {
+      expect(prompt().text()).toContain(`0 hidden and ${count} visible`)
+      expect(prompt().text()).not.toMatch(/reasoning|thinking|spawn|\b[AHB]\b/)
+      expect(d.state()).toEqual(before)
+    }
+    check()
+    const staleAccept = d.wrapper
+      .findAllComponents({ name: 'DialogButton' })
+      .filter((button) => button.element.closest('.prompt-bar'))[1]!.vm.$.vnode.props!.onClick
+    await d.answer(false)
+    expect(d.state()).toEqual(before)
+    await d.pick(index, reply, 'H', released)
+    staleAccept()
+    await flushPromises()
+    check()
+    const accept = prompt().get('button:last-child')
+    await Promise.all([accept.trigger('click'), accept.trigger('click')])
+    await flushPromises()
+    expect(d.wrapper.find('.prompt-bar').exists()).toBe(false)
+    expect(d.state().raw).toBe(reply.raw_text)
+    expect(d.state().marks).toHaveLength(reply.changes.length)
+    await shortcut('z')
+    expect(d.state().raw).toBe(before.raw)
+    expect(d.state().marks).toEqual(before.marks)
+    expect(d.state().selection).toEqual(before.selection)
+    await shortcut('y')
+    expect(d.state().raw).toBe(reply.raw_text)
+    expect(d.previewConfigReset).toHaveBeenCalledTimes(requests + 2)
+    expect(d.saveConfigFile).not.toHaveBeenCalled()
+    await checkRevision(d, reply.changes, reply.release_ids, true)
+  }
+
+  const spawnPath = ['agent', 'a', 'spawn']
+  const spawnChild = [...aliasPath, 'k']
+  const aPin: ConfigChange = { ...pin('A', ...spawnChild), kind: 'added' }
+  const agentText = (a: object, y = 2) => JSON.stringify({ agent: { a }, y })
+
+  it.each(['draft', 'A', 'A with H', 'H'])(
+    'rejects a retained canonical ancestor before apply or confirm: %s',
+    async (scenario) => {
+      const draft = scenario === 'draft'
+      const other = draft ? tomb('K') : aPin
+      const base = agentText(draft ? {} : { can_spawn: { k: 2 } })
+      const initial = subscribed(base, { changes: [other, absent, yPin] })
+      const d = await resetDialog(initial, agentText({ spawn: false }))
+      const first = result(agentText({ spawn: false }, 1), ['Y'])
+      first.changes = [pin('H', ...spawnPath)]
+      if (draft) first.changes.unshift(other)
+      await d.pick(2, first, 'Y')
+      expect(d.state().raw).toBe(first.raw_text)
+      await d.wrapper.get('.footer-actions button:first-child').trigger('click')
+      expect(d.state().raw).toBe(base)
+      if (draft) {
+        await d.area().setValue(agentText({ can_spawn: { k: 2 } }))
+        const before = d.state()
+        expect(before.marks).toHaveLength(4)
+        await d.wrapper.findAll('[role="listitem"] button')[3]!.trigger('click')
+        await flushPromises()
+        expect(d.wrapper.text()).toContain('Cannot reset this selection')
+        expect(d.area().attributes('disabled')).toBeUndefined()
+        expect(d.wrapper.find('.prompt-bar').exists()).toBe(false)
+        expect(d.state()).toEqual(before)
+        expect(d.previewConfigReset).toHaveBeenCalledTimes(1)
+        expect(d.saveConfigFile).not.toHaveBeenCalled()
+      } else if (scenario === 'A') {
+        const reply = { ...result(agentText({}), ['A']), changes: [absent, yPin] }
+        await d.rejected(await d.pick(0, reply, 'A'))
+      } else {
+        const reply = { ...result(agentText({ spawn: true }), ['A', 'H']), changes: [yPin] }
+        if (scenario === 'H') return confirmGroup(d, 1, reply, [], 1)
+        await d.rejected(await d.pick(0, reply, 'A'))
+      }
+      d.wrapper.unmount()
+    },
+  )
+
+  it.each(['retained', 'released'])(
+    'rejects a retained canonical ancestor before apply or confirm: literal %s',
+    async (scenario) => {
+      const changes = [{ ...tomb('U'), path: ['retry'] }, yPin]
+      const restored = '{"retry":{"max_delay":1},"y":1}'
+      const released = scenario === 'released'
+      const d = await resetDialog(subscribed('{"y":2}', { changes }), restored.replace('y":1', 'y":2'))
+      const ids = released ? ['U'] : ['Y']
+      const raw = released ? restored.replace('y":1', 'y":2') : restored
+      const reply = { ...result(raw, ids), changes: released ? [yPin] : [] }
+      await d.pick(released ? 0 : 1, reply, released ? 'U' : 'Y')
+      expect(d.state().raw).toBe(raw)
+      await d.area().setValue(raw.replace('delay":1', 'delay":2'))
+      const before = await d.pick(released ? 1 : 0, reply, ['retry', 'max_delay'], ids)
+      if (released) expect(d.state().raw).toBe(raw)
+      else await d.rejected(before)
+      d.wrapper.unmount()
+    },
+  )
+
+  it.each(['draft', 'other parent', 'mode', 'near', 'suffix', 'both', 'also picked'])(
+    'rejects a retained canonical ancestor before apply or confirm: judge %s',
+    (scenario) => {
+      const known = new Map([['H', spawnPath]])
+      if (scenario === 'both') {
+        const raw = agentText({ can_spawn: { k: 2 } })
+        const changes = [aPin, absent, yPin]
+        const reply = { ...result(agentText({ spawn: true }), ['A', 'H']), changes: [yPin] }
+        expect(judge(raw, changes, ['H', 'A'], reply, { known }).kind).toBe('apply')
+        return
+      }
+      const raw = agentText({})
+      const path = [...spawnChild]
+      if (scenario === 'other parent') path[1] = 'b'
+      if (scenario === 'mode') path[0] = 'mode'
+      if (scenario === 'near') path[2] = 'can_spawn_more'
+      if (scenario === 'suffix') known.set('H', [...spawnPath, 'k2'])
+      const draft = JSON.stringify({
+        agent: { a: {} },
+        y: 2,
+        [path[0]!]: { [path[1]!]: { [path[2]!]: { k: 2 } } },
+      })
+      const extra = scenario === 'draft'
+      const picked = scenario === 'also picked' ? ['H'] : []
+      const marks = [absent, yPin]
+      if (extra) marks.unshift(tomb('K'))
+      const reply = result(extra ? agentText({ permission: { '*': 'ask' } }) : raw, extra ? ['K'] : picked)
+      reply.changes = picked.length ? [yPin] : [absent, yPin]
+      const decision = judge(raw, marks, picked, reply, { known, marks, draft, paths: [path], released: [] })
+      expect(decision.kind).toBe(extra ? 'reject' : 'apply')
+    },
+  )
+
+  const secondDeep = pin('B', ...modelPath, 'reasoning', 'b')
+  const modelPins = [deep, absent, secondDeep]
+  const twoLeaves = (a: number, b: number, fields: object = {}) =>
+    JSON.stringify({ provider: { p: { models: { m: { reasoning: { a, b } } } } }, ...fields })
+
+  async function releaseA(d: ResetDialog) {
+    const first = { ...result(twoLeaves(1, 2), ['A']), changes: [absent, secondDeep] }
+    await d.pick(0, first, 'A')
+    expect(d.state().raw).toBe(first.raw_text)
+    expect(d.state().marks).toHaveLength(2)
+  }
+
+  it.each(['extra', 'extra with x', 'only H', 'H first', 'after Y', 'undo redo'])(
+    'does not reuse an ancestor slot across releases: %s',
+    async (scenario) => {
+      const y = scenario === 'after Y'
+      const raw = twoLeaves(2, 2, y ? { y: 2 } : {})
+      const d = await resetDialog(subscribed(raw, { changes: y ? [...modelPins, yPin] : modelPins }))
+      if (y) {
+        const first = { ...result(twoLeaves(2, 2, { y: 1 }), ['Y']), changes: modelPins }
+        await d.pick(3, first, 'Y')
+        expect(d.state().raw).toBe(first.raw_text)
+      }
+      const prior = y ? ['Y'] : []
+      const all = result(twoLeaves(1, 1, y ? { y: 1 } : {}), [...prior, 'A', 'H', 'B'])
+      if (y || scenario === 'H first') return confirmGroup(d, 1, all, prior, 2)
+      await releaseA(d)
+      if (scenario === 'undo redo') {
+        await shortcut('z')
+        expect(d.state().raw).toBe(raw)
+        const before = await d.pick(1, all, 'H')
+        expect(d.wrapper.get('.prompt-bar').text()).toContain('0 hidden and 2 visible')
+        await d.answer(false)
+        expect(d.state()).toEqual(before)
+        await shortcut('y')
+        expect(d.state().raw).toBe(twoLeaves(1, 2))
+      }
+      if (scenario === 'only H') {
+        const reply = { ...result(twoLeaves(1, 2, { x: 1 }), ['A', 'H']), changes: [secondDeep] }
+        await d.pick(0, reply, 'H', ['A'])
+        expect(d.state().raw).toBe(reply.raw_text)
+        await checkRevision(d, reply.changes, reply.release_ids, true)
+        return
+      }
+      if (scenario === 'extra with x') all.raw_text = twoLeaves(1, 1, { x: 1 })
+      await d.rejected(await d.pick(0, all, 'H', ['A']))
+      d.wrapper.unmount()
+    },
+  )
+
+  it.each(['none', 'A'])('checks reused removals before changing revision: prior cut %s', async (cut) => {
+    const d = await resetDialog(subscribed(twoLeaves(2, 2), { changes: modelPins }))
+    const released = cut === 'A'
+    if (released) await releaseA(d)
+    await d.area().setValue(modelRaw({ thinking: false }))
+    const row: ConfigChange = { ...pin('H', ...modelPath, 'thinking'), kind: 'added' }
+    await checkRevision(d, [row], released ? ['A'] : [], !released)
+  })
+
+  // Deliberately impossible prior cuts are pure checks, not histories that
+  // a current dialog can manufacture or rules for a direct legacy Save.
+  const cuts = ['child', 'parent', 'equal'].flatMap((side) => ['prior', 'next'].map((cut) => ({ side, cut })))
+  it.each(cuts)('does not reuse an ancestor slot across releases: $side in $cut', ({ side, cut }) => {
+    const raw = modelRaw({ reasoning: { a: 2 } })
+    const known = new Map([['H', [...modelPath, 'thinking']]])
+    const writer = side === 'equal' ? pin('A', ...modelPath, 'reasoning') : deep
+    const one = side === 'parent' ? 'H' : 'A'
+    const two = side === 'parent' ? 'A' : 'H'
+    const prior = cut === 'prior'
+    const reply = result(raw, prior ? [one, two] : [one])
+    const released = prior ? [one] : []
+    const decision = judge(raw, [writer, absent], [prior ? two : one], reply, { known, released })
+    expect(decision.kind).toBe('reject')
+  })
+
+  it.each(['suffix', 'two suffixes', 'two targets'])(
+    'does not reuse an ancestor slot across releases: no writer %s',
+    (scenario) => {
+      const raw = modelRaw({})
+      const known = new Map([
+        ['A', deep.path],
+        ['B', secondDeep.path],
+        ['C', [...modelPath, 'reasoning', 'c']],
+      ])
+      const ids = scenario === 'two targets' ? ['H', 'K'] : ['H']
+      const extra = scenario === 'suffix' ? ['B'] : ['B', 'C']
+      const changes = ['A', ...ids, ...extra].map(tomb)
+      if (extra.length === 1) known.delete('C')
+      const decision = judge(raw, changes, ids, result(raw, ['A', ...ids, ...extra]), {
+        known,
+        released: ['A'],
+        marks: changes.slice(1),
+      })
+      const confirm = { kind: 'confirm', hidden: extra.length, visible: 0 }
+      expect(decision).toEqual(scenario === 'two suffixes' ? { kind: 'reject' } : confirm)
+    },
+  )
+
+  it.each(['sibling', 'alternate sibling', 'opaque surplus'])(
+    'does not reuse an ancestor slot across releases: %s',
+    (scenario) => {
+      const surplus = scenario === 'opaque surplus'
+      const raw = surplus ? twoLeaves(2, 2) : modelRaw({ reasoning: { a: 2 } })
+      const spelling = scenario === 'sibling' ? 'reasoning' : 'thinking'
+      const draft = surplus ? twoLeaves(1, 2) : modelRaw({ [spelling]: false })
+      const changes = surplus ? [...modelPins, tomb('K')] : [deep, absent]
+      const ids = surplus ? ['H', 'K'] : []
+      const paths = surplus ? [] : [[...modelPath, spelling]]
+      const reply = result(raw, surplus ? ['A', 'H', 'B', 'K'] : ['A', 'H'])
+      const decision = judge(raw, changes, ids, reply, { paths, draft, released: ['A'], marks: [] })
+      expect(decision).toEqual(surplus ? { kind: 'reject' } : { kind: 'confirm', hidden: 1, visible: 0 })
+    },
+  )
+
+  const conflictSteps = ['same basis', 'undo']
+  it.each(conflictSteps)('isolates prior evidence across reload and conflict undo: %s', async (kind) => {
+    const changes = [{ ...yPin, blocked: true }]
+    const initial = subscribed('{"old":1,"y":2,"mine":1}', { changes, status: 'conflict' })
+    const draft = '{"old":1,"y":2,"mine":9}'
+    const d = await resetDialog(initial, draft)
+    const first = { ...result('{"new":1,"y":1,"mine":9}', ['Y']), changes: [leaf('mine')] }
+    await d.pick(0, first, 'Y')
+    expect(d.state().raw).toBe(first.raw_text)
+    if (kind === 'undo') {
+      await shortcut('z')
+      expect(d.state().raw).toBe(draft)
+      expect(d.wrapper.text()).toContain('Redo reset')
+      const next = { ...first, raw_text: '{"remote":2,"y":1,"mine":9}' }
+      await d.pick(0, next, 'Y')
+      expect(d.state().raw).toBe(next.raw_text)
+      expect(d.wrapper.text()).not.toContain('Redo reset')
+    } else {
+      const wrong = result('{"old":1,"y":1,"mine":1}', ['Y'])
+      await d.rejected(await d.pick(0, wrong, ['mine'], ['Y']))
+    }
+    d.wrapper.unmount()
+  })
+
+  const lateSteps = ['waiting', 'late']
+  it.each(lateSteps)('isolates prior evidence across reload and conflict undo: %s', async (kind) => {
+    const initial = subscribed('{"y":2}', { changes: [absent, yPin] })
+    async function hold(d: ResetDialog) {
+      let finish!: (value: ConfigResetPreview) => void
+      const count = d.previewConfigReset.mock.calls.length
+      d.previewConfigReset.mockImplementationOnce(() => new Promise((resolve) => (finish = resolve)))
+      await d.wrapper.findAll('[role="listitem"] button')[1]!.trigger('click')
+      await flushPromises()
+      expect(d.previewConfigReset).toHaveBeenCalledTimes(count + 1)
+      expect(d.previewConfigReset).toHaveBeenLastCalledWith('ref.json', 'r1', d.state().raw, [], {
+        kind: 'items',
+        ids: ['Y'],
+        draft_paths: [],
+      })
+      expect(d.area().attributes('disabled')).toBeDefined()
+      return finish
+    }
+    const old = await resetDialog(initial, firstDraft)
+    const finish = await hold(old)
+    const late = { ...result(firstResult, ['Y']), changes: [shown] }
+    if (kind === 'waiting') {
+      old.connection.hello = { ...old.connection.hello! }
+      finish(late)
+      await flushPromises()
+      expect(old.state().raw).toBe(firstDraft)
+      expect(old.wrapper.text()).not.toContain('Undo reset')
+    }
+    old.wrapper.unmount()
+    const d = await resetDialog(initial, '{"z":3,"y":2}')
+    const next = await hold(d)
+    const before = d.state()
+    if (kind === 'late') {
+      finish(late)
+      await flushPromises()
+      expect(d.area().attributes('disabled')).toBeDefined()
+      expect(d.state()).toEqual(before)
+    }
+    next({ ...result('{"z":3,"y":1}', ['Y']), changes: [pin('H', 'z')] })
+    await flushPromises()
+    expect(d.state().raw).toBe('{"z":3,"y":1}')
+    expect(d.area().attributes('disabled')).toBeUndefined()
+    expect(d.saveConfigFile).not.toHaveBeenCalled()
+    d.wrapper.unmount()
+  })
+
   it.each([
     { raw: '{"agent":{"a":{}}}', path: aliasPath, possible: true },
     { raw: '{"agent":{"a":{"spawn":null}}}', path: aliasPath, possible: false },
