@@ -426,6 +426,10 @@ function readProxyMode(id: string): ProviderProxyMode {
   return parseProviderProxySetting(getAt(providerObj(id), ['options', 'proxy'])).mode
 }
 
+function canEditProxyUrl(id: string): boolean {
+  return hasProvider(id) && readProxyMode(id) === 'custom'
+}
+
 function readProxyUrl(id: string): string {
   if (customProxyDrafts.has(id)) return customProxyDrafts.get(id)!
   const parsed = parseProviderProxySetting(getAt(providerObj(id), ['options', 'proxy']))
@@ -463,7 +467,7 @@ function writeProxyMode(id: string, nextMode: string): void {
 }
 
 function writeProxyUrl(id: string, value: string): void {
-  if (!hasProvider(id)) return
+  if (!canEditProxyUrl(id)) return
   customProxyMode.add(id)
   customProxyDrafts.set(id, value)
   const trimmed = value.trim()
@@ -471,7 +475,7 @@ function writeProxyUrl(id: string, value: string): void {
 }
 
 function blurProxyUrl(id: string): void {
-  if (!hasProvider(id) || !customProxyDrafts.has(id)) return
+  if (!canEditProxyUrl(id) || !customProxyDrafts.has(id)) return
   customProxyDrafts.set(id, customProxyDrafts.get(id)!.trim())
 }
 
