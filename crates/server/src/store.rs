@@ -2013,20 +2013,108 @@ fn check_text_save(db: &Connection, base: &TextBase) -> DbResult<()> {
     ensure(!base.conflicted())
 }
 
-// A retained ID may move past an inserted summary or acquire a goal. Streaming
-// assistant content may grow and tools may finish, but an existing image slot
-// must not become a binding to different bytes, tool or prompt.
-fn same_live_binding(old: &Message, new: &Message) -> bool {
-    old.time == new.time && crate::engine::same_prompt(old, new)
-        && (old.goal_context.is_none() || old.goal_context == new.goal_context)
-        && old.parts.iter().enumerate().all(|(i, part)| match part {
-            ref_proto::Part::Tool { call_id, name, images, .. } if !images.is_empty() => {
-                matches!(new.parts.get(i), Some(ref_proto::Part::Tool {
-                    call_id: next_id, name: next_name, images: next_images, ..
-                }) if call_id == next_id && name == next_name && images == next_images)
+// Saves can skip intermediate states, but a call never goes back to an earlier phase.
+fn tool_step(old: ref_proto::ToolState, new: ref_proto::ToolState) -> bool {
+    use ref_proto::ToolState::*;
+    if old == new { return true; }
+    if old.is_final() { return false; }
+    new.is_final() || matches!((old, new),
+        (Streaming, AwaitingPermission | Delayed | Running)
+        | (AwaitingPermission, Delayed | Running)
+        | (Delayed, Running)
+    )
+}
+
+// Once the model has finished assembling the message, even a Streaming tool
+// has fixed arguments. Only execution can still change its result.
+fn stable_part(old: &ref_proto::Part, new: &ref_proto::Part) -> bool {
+    use ref_proto::{Part, ToolState};
+    match (old, new) {
+        (Part::Text { text, time }, Part::Text { text: next, time: next_time }) => {
+            text == next && time == next_time
+        }
+        (Part::Reasoning { text, time, time_end, provider_data }, Part::Reasoning {
+            text: next, time: next_time, time_end: next_end, provider_data: next_data,
+        }) => {
+            text == next && time == next_time && time_end == next_end && provider_data == next_data
+        }
+        (Part::Image { image, name }, Part::Image { image: next, name: next_name }) => {
+            image == next && name == next_name
+        }
+        (Part::Tool {
+            call_id, name, purpose, input, raw_input, provider_data,
+            state, output, meta, images, time, time_end, run_at,
+        }, Part::Tool {
+            call_id: next_id, name: next_name, purpose: next_purpose, input: next_input,
+            raw_input: next_raw, provider_data: next_data, state: next_state, output: next_output,
+            meta: next_meta, images: next_images, time: next_time, time_end: next_end, run_at: next_run_at,
+        }) => {
+            if call_id != next_id || name != next_name || purpose != next_purpose
+                || input != next_input || raw_input != next_raw || provider_data != next_data
+            {
+                return false;
             }
-            _ => true,
-        })
+            if state.is_final() {
+                return state == next_state && output == next_output && meta == next_meta
+                    && images == next_images && time == next_time && time_end == next_end
+                    && run_at == next_run_at;
+            }
+            // Entering Running resets the start time, even if we only see the final result.
+            let may_start = *state != ToolState::Running
+                && (*next_state == ToolState::Running || next_state.is_final());
+            if !tool_step(*state, *next_state) || (time != next_time && !may_start) {
+                return false;
+            }
+            if next_state.is_final() {
+                return next_run_at.is_none() && (images.is_empty() || images == next_images);
+            }
+            output == next_output && images == next_images && time_end == next_end
+                && (meta == next_meta || *next_state == ToolState::Running)
+                && (run_at == next_run_at || *next_state == ToolState::Delayed || next_run_at.is_none())
+        }
+        _ => false,
+    }
+}
+
+// Compare by retained ID, not by physical row. Only the old snapshot can
+// establish whether the model is still assembling blocks.
+fn same_live_binding(old: &Message, new: &Message) -> bool {
+    use ref_proto::{MessageSource, Part, Role, ToolState};
+    if old.time != new.time || !crate::engine::same_prompt(old, new) {
+        return false;
+    }
+    let may_inject = old.goal_context.is_none() && old.role == Role::User
+        && matches!(old.source, MessageSource::Human | MessageSource::Spawn { .. }
+            | MessageSource::Peer { .. } | MessageSource::Compaction);
+    if old.goal_context != new.goal_context && !may_inject {
+        return false;
+    }
+    if old.role == Role::Assistant {
+        if old.model != new.model || old.agent != new.agent {
+            return false;
+        }
+        if old.time_end.is_none() && old.error.is_none() && !old.parts.iter().any(|part| {
+            matches!(part, Part::Tool { state, .. } if *state != ToolState::Streaming)
+        }) {
+            // Final reconciliation may replace provisional text, signatures and call IDs.
+            return old.parts.iter().enumerate().all(|(i, part)| match part {
+                Part::Tool { call_id, name, images, .. } if !images.is_empty() => {
+                    matches!(new.parts.get(i), Some(Part::Tool {
+                        call_id: next_id, name: next_name, images: next_images, ..
+                    }) if call_id == next_id && name == next_name && images == next_images)
+                }
+                _ => true,
+            });
+        }
+    }
+    // run_task may record an abort after the model finished, filling only a missing end time.
+    let aborted = old.role == Role::Assistant && old.error.is_none()
+        && new.error.as_deref() == Some(crate::engine::ABORTED_ERROR) && new.time_end.is_some();
+    old.usage == new.usage
+        && (old.error == new.error || aborted)
+        && (old.time_end == new.time_end || (aborted && old.time_end.is_none()))
+        && old.parts.len() == new.parts.len()
+        && old.parts.iter().zip(&new.parts).all(|(a, b)| stable_part(a, b))
 }
 
 fn stage_save(tx: &rusqlite::Transaction<'_>, p: &Persisted, base: Option<&TextBase>,

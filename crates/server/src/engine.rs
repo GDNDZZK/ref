@@ -25,7 +25,7 @@ use tokio_util::sync::CancellationToken;
 pub(crate) const CANCELLED_OUTPUT: &str = "Cancelled by user.";
 
 /// Error text stored on an assistant message whose turn was aborted.
-const ABORTED_ERROR: &str = "Aborted";
+pub(crate) const ABORTED_ERROR: &str = "Aborted";
 /// Error text of a turn or compaction that was aborted.
 pub(crate) const ABORTED: &str = "aborted";
 const MAX_REMINDERS: u32 = 3;
