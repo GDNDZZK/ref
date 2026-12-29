@@ -7,10 +7,13 @@ use base64::engine::general_purpose::STANDARD;
 use common::*;
 use futures_util::future::join_all;
 use futures_util::{SinkExt as _, StreamExt as _};
-use ref_server::session::{RunHandle, Session, user_message};
+use ref_server::Hub;
+use ref_server::session::{Session, user_message};
 use reqwest::{RequestBuilder, Response};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt as _;
 use tokio::net::TcpListener;
@@ -1855,29 +1858,92 @@ async fn observed_rpc(page: &mut Channel, request: Value, gap_info: Option<&Valu
     }
 }
 
-// Block model and title generation for real prompt requests.
-struct Busy(std::sync::Arc<Session>, bool);
+// Hold a real run without starting a model or generating a title.
+struct Busy {
+    session: Arc<Session>,
+    title_started: bool,
+    id: u64,
+    release: Option<tokio::sync::oneshot::Sender<()>>,
+    shutdown: tokio_util::sync::CancellationToken,
+    finished: bool,
+}
 
 impl Busy {
-    fn start(session: &std::sync::Arc<Session>) -> Self {
-        let mut state = session.lock();
-        assert!(state.run.is_none());
-        let guard = Self(session.clone(), state.title_started);
-        state.title_started = true;
-        state.run = Some(RunHandle {
-            cancel: tokio_util::sync::CancellationToken::new(),
-            retry_now: std::sync::Arc::new(tokio::sync::Notify::new()),
-            id: 1,
+    fn start(hub: &Arc<Hub>, session: &Arc<Session>) -> Self {
+        let title_started = {
+            let mut state = session.lock();
+            assert!(state.info.status == ref_proto::SessionStatus::Idle);
+            assert!(state.info.busy_since.is_none() && state.run.is_none() && state.queue.is_empty());
+            std::mem::replace(&mut state.title_started, true)
+        };
+        let (release, gate) = tokio::sync::oneshot::channel();
+        let started = ref_server::engine::start_custom_run(hub, session, |_, _, _| async move {
+            let _ = gate.await;
         });
-        guard
+        if started.is_err() {
+            session.lock().title_started = title_started;
+            panic!("busy start failed");
+        }
+        let installed = session.lock().run.as_ref().map(|run| run.id);
+        let Some(id) = installed else {
+            hub.shutdown.cancel();
+            session.lock().title_started = title_started;
+            panic!("busy run not installed");
+        };
+        Self {
+            session: session.clone(),
+            title_started,
+            id,
+            release: Some(release),
+            shutdown: hub.shutdown.clone(),
+            finished: false,
+        }
+    }
+
+    fn info(&self, idle: &Value) -> Value {
+        let current = self.session.info();
+        let mut expected = idle.clone();
+        expected["status"] = json!(ref_proto::SessionStatus::Busy);
+        expected["busy_since"] = current.busy_since.expect("busy start time").into();
+        assert!(json!(current) == expected, "unexpected busy info");
+        expected
+    }
+
+    async fn finish(mut self, end: Instant) {
+        {
+            let state = self.session.lock();
+            let run = state.run.as_ref().expect("busy run missing");
+            assert!(run.id == self.id && !run.cancel.is_cancelled(), "busy run changed");
+            assert!(state.queue.is_empty() && !self.shutdown.is_cancelled());
+            assert!(Instant::now() < end, "busy release late");
+            self.release.take().unwrap().send(()).expect("busy gate closed");
+        }
+        // Releasing the gate isn't a join. Wait for finish_run under the session lock.
+        let idle = wait_until("busy finish", || {
+            let state = self.session.lock();
+            if let Some(run) = &state.run {
+                assert!(run.id == self.id && !run.cancel.is_cancelled(), "busy run changed");
+            }
+            state.run.is_none()
+        });
+        before(end, idle).await;
+        {
+            let state = self.session.lock();
+            assert!(state.run.is_none() && state.queue.is_empty());
+            assert!(state.info.status == ref_proto::SessionStatus::Idle);
+            assert!(state.info.busy_since.is_none());
+        }
+        self.finished = true;
     }
 }
 
 impl Drop for Busy {
     fn drop(&mut self) {
-        let mut state = self.0.lock();
-        state.run = None;
-        state.title_started = self.1;
+        if !self.finished {
+            self.shutdown.cancel();
+            drop(self.release.take());
+        }
+        self.session.lock().title_started = self.title_started;
     }
 }
 
@@ -2298,9 +2364,47 @@ fn history_replied(empty_open: &mut bool, id: u64) {
     }
 }
 
-fn valid_snapshot(s: &Value, sid: &str, past: &Value, queued: &Value) -> bool {
+fn busy_broadcast(frame: &Value, sid: &str, ids: &[u64], busy: &Value) -> bool {
+    *frame == json!({"kind":"sessions", "sessions":[busy]})
+        || (frame["event"]["type"] == "queue" && valid_notice(frame, sid, ids))
+}
+
+// Only a still-in-flight list from the prior state can precede this Info.
+fn info_step(frame: &Value, sid: &str, expected: &Value, prior: Option<&Value>) -> Option<bool> {
+    if *frame == json!({
+        "kind":"event", "session_id":sid, "event":{"type":"info", "info":expected}
+    }) {
+        Some(true)
+    } else if prior.is_some_and(|info| *frame == json!({"kind":"sessions", "sessions":[info]})) {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+// The debounced list is optional; neither of finish_run's Infos belongs to Undo.
+fn undo_step(seen: usize, frame: &Value) -> Option<usize> {
+    match (seen, frame["kind"].as_str(), frame["event"]["type"].as_str()) {
+        (_, Some("sessions"), _) => Some(seen),
+        (0, Some("event"), Some("reset")) => Some(1),
+        (1, Some("event"), Some("info")) => Some(2),
+        (2, Some("response"), _) => Some(3),
+        _ => None,
+    }
+}
+
+fn valid_snapshot(
+    s: &Value,
+    sid: &str,
+    past: &Value,
+    queued: &Value,
+    busy: Option<&Value>,
+) -> bool {
     s.as_object().map(|o| o.len()) == Some(8)
-        && valid_info(&s["info"], sid)
+        && match busy {
+            Some(expected) => expected["id"] == sid && s["info"] == *expected,
+            None => valid_info(&s["info"], sid),
+        }
         && s["info"]["live"] == true
         && s["info"]["attached"] == 1
         && s["messages"] == *past
@@ -2312,18 +2416,15 @@ fn valid_snapshot(s: &Value, sid: &str, past: &Value, queued: &Value) -> bool {
         && s["pending_questions"] == json!([])
 }
 
-fn prompt_matches(
-    m: &ref_proto::Message,
+fn prompt_tail<'a>(
+    m: &'a ref_proto::Message,
     mid: &str,
     text: &str,
-    image: Option<&ref_proto::ImageData>,
-) -> bool {
-    use ref_proto::Part;
-
-    let [Part::Text { text: body, time }, rest @ ..] = m.parts.as_slice() else {
-        return false;
+) -> Option<&'a [ref_proto::Part]> {
+    let [ref_proto::Part::Text { text: body, time }, rest @ ..] = m.parts.as_slice() else {
+        return None;
     };
-    !mid.is_empty()
+    (!mid.is_empty()
         && m.id == mid
         && m.role == ref_proto::Role::User
         && m.source == ref_proto::MessageSource::Human
@@ -2334,18 +2435,47 @@ fn prompt_matches(
         && m.error.is_none()
         && m.goal_context.is_none()
         && body == text
-        && *time == m.time
-        && match (rest, image) {
-            ([], None) => true,
-            ([Part::Image { image, name: None }], Some(sent)) => {
-                image == sent
-                    && image.mime == "image/gif"
-                    && !image.data.is_empty()
-                    && image.id.is_none()
-                    && image.size.is_none()
-            }
-            _ => false,
+        && *time == m.time)
+        .then_some(rest)
+}
+
+fn prompt_matches(
+    m: &ref_proto::Message,
+    mid: &str,
+    text: &str,
+    image: Option<&ref_proto::ImageData>,
+) -> bool {
+    match (prompt_tail(m, mid, text), image) {
+        (Some([]), None) => true,
+        (Some([ref_proto::Part::Image { image, name: None }]), Some(sent)) => {
+            image == sent
+                && image.mime == "image/gif"
+                && !image.data.is_empty()
+                && image.id.is_none()
+                && image.size.is_none()
         }
+        _ => false,
+    }
+}
+
+fn queued_ref(bytes: &[u8]) -> ref_proto::ImageData {
+    ref_proto::ImageData {
+        mime: "image/gif".into(),
+        data: String::new(),
+        id: Some(format!("blob:v1:{:x}", Sha256::digest(bytes))),
+        size: Some(bytes.len() as u64),
+    }
+}
+
+fn queued_matches(m: &ref_proto::Message, mid: &str, text: &str, bytes: &[u8]) -> bool {
+    let Some([ref_proto::Part::Image { image, name: None }]) = prompt_tail(m, mid, text) else {
+        return false;
+    };
+    let images = m.prompt_images();
+    *image == queued_ref(bytes)
+        && images.len() == 1
+        && images[0].name.is_none()
+        && images[0].image == *image
 }
 
 fn valid_stub(part: &Value, mid: &str, bytes: &[u8]) -> bool {
@@ -2396,11 +2526,36 @@ struct V8<'a> {
     hub: &'a ref_server::Hub,
     sid: Option<String>,
     empty_open: bool,
+    busy: Option<Value>,
     received_image: Option<Instant>,
     sent: Option<(&'a str, &'a ref_proto::ImageData)>,
 }
 
 impl V8<'_> {
+    async fn read_text(&mut self, end: Instant) -> String {
+        before(end, async {
+            match &mut self.socket {
+                HistorySocket::Direct(ws) => next_text(ws).await,
+                HistorySocket::Bridge(page) => page.next_text().await,
+            }
+        })
+        .await
+    }
+
+    async fn expect_info(&mut self, expected: &Value, prior: Option<&Value>, end: Instant) {
+        assert!(!self.empty_open);
+        loop {
+            let text = self.read_text(end).await;
+            let frame = history_json(&text).expect("invalid transition frame");
+            let sid = self.sid.as_deref().unwrap();
+            let done = info_step(&frame, sid, expected, prior).expect("unexpected transition frame");
+            assert!(Instant::now() < end, "late transition frame");
+            if done {
+                return;
+            }
+        }
+    }
+
     async fn rpc(&mut self, request: Value) -> Value {
         let ([reply], events) = self.exchange([request]).await;
         assert!(events.is_empty());
@@ -2423,6 +2578,9 @@ impl V8<'_> {
     ) -> ([Value; N], Vec<Value>) {
         let path = self.path;
         let ids = requests.each_ref().map(|r| r["id"].as_u64().unwrap());
+        let held_run = matches!(ids.as_slice(), [12] | [8, 9, 5] | [18] | [10] | [13]);
+        assert_eq!(self.busy.is_some(), held_run);
+        assert!(!held_run || !self.empty_open);
         let ops = requests.each_ref().map(|r| r["op"].as_str().unwrap().to_owned());
         let gated = gate.is_some();
         if gated {
@@ -2463,32 +2621,36 @@ impl V8<'_> {
         let mut replies: [Option<Value>; N] = [const { None }; N];
         let mut events = Vec::new();
         let mut saw_closed = false;
+        let mut undo_seen = 0;
         let mut deadline = Instant::now() + STEP_TIMEOUT;
         while replies.iter().any(Option::is_none) {
-            let text = before(deadline, async {
-                match &mut self.socket {
-                    HistorySocket::Direct(ws) => next_text(ws).await,
-                    HistorySocket::Bridge(page) => page.next_text().await,
-                }
-            })
-            .await;
+            let text = self.read_text(deadline).await;
             let received = Instant::now();
             assert!(received < deadline);
             let mut frame = history_json(&text).expect("invalid history frame");
             let bytes = text.len();
             drop(text);
             let fields = frame.as_object().unwrap().len();
+            if ids.as_slice() == [11] {
+                undo_seen = undo_step(undo_seen, &frame).expect("unexpected undo order");
+                if frame["event"]["type"] == "info" {
+                    let session = self.hub.session(self.sid.as_deref().unwrap()).unwrap();
+                    assert!(frame["event"]["info"] == json!(session.info()), "undo info mismatch");
+                }
+            }
             if frame["kind"] != "response" {
-                assert!(
+                let valid = if let Some(busy) = &self.busy {
+                    busy_broadcast(&frame, self.sid.as_deref().unwrap(), &ids, busy)
+                } else {
                     history_broadcast(
                         &frame,
                         self.sid.as_deref(),
                         &ids,
                         &mut self.empty_open,
                         &mut saw_closed,
-                    ),
-                    "unexpected history broadcast"
-                );
+                    )
+                };
+                assert!(valid, "unexpected history broadcast");
                 if frame["kind"] == "sessions" {
                     if let Some(id) = frame["sessions"][0]["id"].as_str() {
                         self.sid.get_or_insert_with(|| id.to_owned());
@@ -2574,9 +2736,11 @@ impl V8<'_> {
                 let past_id = past_id.as_deref().unwrap();
                 assert!(mid != queue[0].id && mid != past_id && queue[0].id != past_id);
                 assert!(prompt_matches(&queue[0], &queue[0].id, "first", None));
-                assert!(prompt_matches(&queue[1], mid, text, Some(image)));
+                let b = queued_gif();
+                assert!(*image == ref_proto::ImageData::new("image/gif", STANDARD.encode(&b)));
+                assert!(queued_matches(&queue[1], mid, text, &b));
                 let stub = &events[0]["event"]["messages"][1]["parts"][1];
-                assert!(valid_stub(stub, mid, &queued_gif()));
+                assert!(valid_stub(stub, mid, &b));
                 for message in &mut queue {
                     message.strip_image_data();
                 }
@@ -2677,6 +2841,7 @@ async fn history_round(path: HistoryPath) {
         hub: &running.hub,
         sid: None,
         empty_open: false,
+        busy: None,
         received_image: None,
         sent: None,
     };
@@ -2729,7 +2894,7 @@ async fn history_round(path: HistoryPath) {
         let attached = client.rpc(open).await;
         assert!(!client.empty_open);
         let snapshot = &attached["snapshot"];
-        assert!(valid_snapshot(snapshot, sid, &expected, &json!([])));
+        assert!(valid_snapshot(snapshot, sid, &expected, &json!([]), None));
         drop(attached);
         {
             let session = running.hub.session(sid).unwrap();
@@ -2746,7 +2911,13 @@ async fn history_round(path: HistoryPath) {
     let reopened = running.hub.session(sid).unwrap();
     assert!(!std::sync::Arc::ptr_eq(&live, &reopened));
     drop(live);
-    let busy = Busy::start(&reopened);
+    let idle = json!(reopened.info());
+    assert!(valid_info(&idle, sid) && idle["live"] == true && idle["attached"] == 1);
+    let end = Instant::now() + STEP_TIMEOUT;
+    let busy = Busy::start(&running.hub, &reopened);
+    let active = busy.info(&idle);
+    client.expect_info(&active, Some(&idle), end).await;
+    client.busy = Some(active.clone());
     let first_prompt = json!({"id":12,"op":"prompt","session_id":sid,"text":"first"});
     let ([head], events) = client.exchange([first_prompt]).await;
     let first_item = {
@@ -2797,10 +2968,7 @@ async fn history_round(path: HistoryPath) {
         assert!(prompt_matches(&state.queue[0], &first_item.id, "first", None));
         state.queue[1].clone()
     };
-    assert!(prompt_matches(&waiting, mid, &text, Some(&b_image)));
-    let images = waiting.prompt_images();
-    assert_eq!(images.len(), 1);
-    assert!(!images[0].image.is_stub());
+    assert!(queued_matches(&waiting, mid, &text, &b));
     waiting.strip_image_data();
     let full = json!([first_item, waiting]);
     assert!(valid_stub(&full[1]["parts"][1], mid, &b));
@@ -2809,17 +2977,19 @@ async fn history_round(path: HistoryPath) {
     let mut final_attach = attach;
     final_attach["id"] = 18.into();
     let attached = client.rpc(final_attach).await;
-    assert!(valid_snapshot(&attached["snapshot"], sid, &expected, &full));
+    assert!(valid_snapshot(&attached["snapshot"], sid, &expected, &full, Some(&active)));
     drop(attached);
     drop(full);
     drop(expected);
+    // Attach enqueues its reply before emitting the session Info.
+    client.expect_info(&active, Some(&active), Instant::now() + STEP_TIMEOUT).await;
 
     let remove = json!({"id":10,"op":"remove_queued","session_id":sid,"message_id":mid});
     let ([removed], events) = client.exchange([remove]).await;
     check_queue(events, sid, &json!([first_item]));
     assert!(removed["removed"] == true);
     assert!(restored(&removed, &text, Some(&b_image)));
-    assert!(removed["images"] == json!(images));
+    assert!(removed["images"] == json!([b_image]));
     drop(removed);
     {
         let state = reopened.lock();
@@ -2832,7 +3002,12 @@ async fn history_round(path: HistoryPath) {
     assert!(removed["removed"] == true);
     assert!(restored(&removed, "first", None));
     assert!(reopened.lock().queue.is_empty());
-    drop(busy);
+    // set_status(Idle) and the final emit_info share the same session lock.
+    let end = Instant::now() + STEP_TIMEOUT;
+    busy.finish(end).await;
+    client.expect_info(&idle, Some(&active), end).await;
+    client.expect_info(&idle, None, end).await;
+    client.busy = None;
     let undo = json!({"id":11,"op":"undo","session_id":sid,"message_id":message_id});
     let input = client.rpc(undo).await;
     assert!(restored(&input, &text, Some(&image)));
@@ -3071,7 +3246,7 @@ async fn v8_history_queue_and_restored_input() {
         "info":info, "messages":past, "queued":past, "total_messages":1, "start_seq":0,
         "more_before":false, "pending_permissions":[], "pending_questions":[]
     });
-    assert!(valid_snapshot(&snapshot, "s", &past, &past));
+    assert!(valid_snapshot(&snapshot, "s", &past, &past, None));
     for (key, value) in [
         ("mime", json!("image/png")), ("size", json!(0)), ("id", json!("other")),
         ("name", json!("x")), ("data", json!(a.data)),
@@ -3082,9 +3257,63 @@ async fn v8_history_queue_and_restored_input() {
         for field in ["messages", "queued"] {
             let mut wrong_snapshot = snapshot.clone();
             wrong_snapshot[field][0]["parts"][1] = wrong.clone();
-            assert!(!valid_snapshot(&wrong_snapshot, "s", &past, &past));
+            assert!(!valid_snapshot(&wrong_snapshot, "s", &past, &past, None));
         }
     }
+
+    let bytes = queued_gif();
+    let private = queued_ref(&bytes);
+    let prompt = |image| user_message(ref_proto::MessageSource::Human, "x".into(), vec![image]);
+    let mut waiting = prompt(private.clone());
+    assert!(queued_matches(&waiting, &waiting.id, "x", &bytes));
+    assert!(!prompt_matches(&waiting, &waiting.id, "x", Some(&private)));
+    for wrong in [queued_ref(GIF), b.clone()] {
+        let item = prompt(wrong);
+        assert!(!queued_matches(&item, &item.id, "x", &bytes));
+    }
+    waiting.strip_image_data();
+    let mut public = json!(waiting.parts[1]);
+    assert!(valid_stub(&public, &waiting.id, &bytes));
+    public["id"] = json!(private.id);
+    assert!(!valid_stub(&public, &waiting.id, &bytes));
+    reply["images"] = json!([b]);
+    assert!(restored(&reply, "x", Some(&b)));
+    for wrong in [json!(private), json!(a), json!(waiting.prompt_images()[0])] {
+        reply["images"] = json!([wrong]);
+        assert!(!restored(&reply, "x", Some(&b)));
+    }
+
+    let mut active = info.clone();
+    active["status"] = json!({"state":"busy"});
+    active["busy_since"] = 3.into();
+    let list = json!({"kind":"sessions", "sessions":[active]});
+    let mut started = live.clone();
+    started["event"]["info"] = active.clone();
+    assert!(!valid_info(&active, "s") && !tail(&list));
+    assert!(busy_broadcast(&list, "s", &[12], &active));
+    for wrong in [&empty, &sessions, &live, &started] {
+        assert!(!busy_broadcast(wrong, "s", &[12], &active));
+    }
+    let mut attached = snapshot.clone();
+    attached["info"] = active.clone();
+    assert!(valid_snapshot(&attached, "s", &past, &past, Some(&active)));
+    assert!(!valid_snapshot(&attached, "s", &past, &past, None));
+    assert!(!valid_snapshot(&snapshot, "s", &past, &past, Some(&active)));
+    assert!(info_step(&sessions, "s", &active, Some(&info)) == Some(false));
+    assert!(info_step(&started, "s", &active, Some(&info)) == Some(true));
+    assert!(info_step(&live, "s", &active, Some(&info)).is_none());
+    assert!(info_step(&list, "s", &info, Some(&active)) == Some(false));
+    assert!(info_step(&list, "s", &info, None).is_none());
+    assert!(info_step(&live, "s", &info, None) == Some(true));
+    let reset = json!({"kind":"event", "event":{"type":"reset"}});
+    let response = json!({"kind":"response", "id":11});
+    assert!(info_step(&reset, "s", &info, None).is_none());
+    assert!(undo_step(0, &live).is_none());
+    assert!(undo_step(0, &reset) == Some(1));
+    assert!(undo_step(1, &response).is_none());
+    assert!(undo_step(1, &live) == Some(2));
+    assert!(undo_step(2, &live).is_none());
+    assert!(undo_step(2, &response) == Some(3));
 
     history_round(HistoryPath::Direct).await;
     history_round(HistoryPath::Bridge).await;
@@ -3240,9 +3469,14 @@ async fn real_cross_tab_queue_withdrawal() {
     let created = real_rpc(&mut a, json!({"id":2,"op":"create_session","cwd":cwd})).await;
     let sid = created["session"]["id"].as_str().unwrap();
     let session = running.hub.session(sid).unwrap();
-    let busy = Busy::start(&session);
+    let idle = json!(session.info());
+    assert!(idle["id"] == sid && idle["live"] == true && idle["attached"] == 0);
+    let busy = Busy::start(&running.hub, &session);
+    let mut initial = busy.info(&idle);
+    initial["attached"] = 1.into();
     let attach = json!({"id":3,"op":"attach","session_id":sid,"foreground":true});
     let attached = real_rpc(&mut a, attach).await;
+    assert!(attached["snapshot"]["info"] == initial);
     assert_eq!(attached["snapshot"]["queued"], json!([]));
     real_rpc(&mut a, json!({"id":4,"op":"detach","session_id":sid})).await;
     let image = ref_proto::ImageData::new("image/gif", STANDARD.encode(GIF));
@@ -3281,7 +3515,7 @@ async fn real_cross_tab_queue_withdrawal() {
     revoked(&web, &unused, &cookie, &tag).await;
     assert!(start.elapsed() < STEP_TIMEOUT);
     gap_withdrawal(&web, &mut a, &mut b, &session).await;
-    drop(busy);
+    busy.finish(Instant::now() + STEP_TIMEOUT).await;
     drop((a, b));
     running.hub.shutdown.cancel();
     tokio::time::timeout(STEP_TIMEOUT, running.task)
