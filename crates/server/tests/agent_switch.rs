@@ -969,3 +969,346 @@ async fn a_pending_switch_is_not_persisted() {
     assert!(reloaded.lock().agent_switch.is_none());
     wait_idle(&rig.session).await;
 }
+
+// Each continuation owns a fresh pinned rig. Unlike switch_trial, a stale C is
+// only a failed prerequisite here: never try to repair or probe it with Close.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Continuation {
+    BackFromWorker,
+    BackFromReview,
+    UndoReminder,
+    UndoHuman,
+    NextTurn,
+    ReopenUnanswered,
+}
+
+async fn observe(
+    rig: &Rig,
+    info: SessionInfo,
+    messages: Vec<Message>,
+    read_error: &'static str,
+    disk_error: &'static str,
+) -> Result<SwitchSample, &'static str> {
+    let mut events = Vec::new();
+    collect_events(rig, &mut events)?;
+    let disk = disk_after(rig).await.ok_or(read_error)?;
+    collect_events(rig, &mut events)?;
+    if !matches_disk(&disk, &info, &messages) {
+        return Err(disk_error);
+    }
+    Ok(SwitchSample { info, messages, disk, events })
+}
+
+async fn answered_turn(
+    rig: &Rig,
+    agent: &str,
+    prompt: &str,
+    prefix: &[Message],
+) -> Result<SwitchSample, &'static str> {
+    let s = &rig.session;
+    let req = Request::Prompt { session_id: s.id.clone(), text: prompt.into(), images: vec![] };
+    let reply = api::handle(&rig.hub, &rig.conn, req).await.map_err(|_| "turn.entry")?;
+    tokio::time::timeout(TIMEOUT, wait_idle(s)).await.map_err(|_| "turn.timeout")?;
+    let (info, messages) = frozen_live(rig, s, agent, !prefix.is_empty()).ok_or("turn.live")?;
+    if messages.len() != prefix.len() + 2 || !same_messages(&messages[..prefix.len()], prefix) {
+        return Err("turn.history");
+    }
+    let [human, answer] = &messages[prefix.len()..] else { return Err("turn.length") };
+    if reply["queued"] != false || reply["message_id"].as_str() != Some(human.id.as_str())
+        || human.role != Role::User || human.source != MessageSource::Human || human.error.is_some()
+        || !matches!(human.parts.as_slice(), [Part::Text { text, .. }] if text == prompt)
+        || answer.role != Role::Assistant || answer.agent.as_deref() != Some(agent)
+        || answer.model.as_ref() != Some(&info.model) || answer.time_end.is_none()
+        || answer.error.is_some() || !matches!(answer.parts.as_slice(),
+            [Part::Text { text, .. }] if text == "ok")
+    {
+        return Err("turn.answer");
+    }
+    let turn = observe(rig, info, messages, "turn.read", "turn.disk").await?;
+    if turn.events.iter().any(|e| matches!(e, SessionEvent::Error { .. } | SessionEvent::Closed
+        | SessionEvent::Removed { .. } | SessionEvent::Reset { .. }))
+        || !turn.messages[prefix.len()..].iter().all(|m| {
+            turn.events.iter().any(|e| matches!(e, SessionEvent::Message { message }
+                if same_messages(std::slice::from_ref(message), std::slice::from_ref(m))))
+        })
+    {
+        return Err("turn.events");
+    }
+    Ok(turn)
+}
+
+async fn committed_switch(rig: &Rig, case: Continuation) -> Result<SwitchSample, &'static str> {
+    let (_, initial) = frozen_live(rig, &rig.session, BUILD, false).ok_or("fixture.live")?;
+    if !initial.is_empty() || rig.mock.count() != 0 || !rig.mock.titles().is_empty() {
+        return Err("fixture.history");
+    }
+    rig.session.lock().title_started = true;
+    let a = answered_turn(rig, BUILD, "first", &[]).await?;
+    if !one_reply(&rig.mock) {
+        return Err("A.request");
+    }
+    let b = sample_switch(rig, WORKER, &a.messages, None).await?;
+    if !matches_disk(&b.disk, &b.info, &b.messages) || b.disk[1..3] != a.disk[1..] {
+        return Err("B.disk");
+    }
+    if case == Continuation::BackFromWorker {
+        return Ok(b); // Positive control: no rewrite required.
+    }
+    let c = sample_switch(rig, REVIEW, &a.messages, Some(&b.messages[2])).await?;
+    if c.disk == b.disk {
+        return Err("C.still_B");
+    }
+    if !matches_disk(&c.disk, &c.info, &c.messages) || c.disk[1..3] != b.disk[1..3]
+        || c.disk[3][..3] != b.disk[3][..3]
+    {
+        return Err("C.partial_or_wrong_disk");
+    }
+    if c.events.len() != 2 {
+        return Err("C.unexpected_conflict");
+    }
+    Ok(c)
+}
+
+async fn reopen_after(rig: &Rig, before: &SwitchSample) -> Result<Arc<Session>, &'static str> {
+    let Rig { hub, conn, session: old, mock } = rig;
+    let sid = &old.id;
+    let agent = &before.info.agent;
+    api::handle(hub, conn, Request::Close { session_id: sid.clone() }).await
+        .map_err(|_| "close.entry")?;
+    let info = old.info();
+    let unsubscribed = {
+        let c = conn.lock();
+        !c.fg.contains(sid) && !c.watch.contains(sid) && !c.watch_all
+    };
+    if !old.lock().closed || info.closed_at.is_none() || &info.id != sid || &info.agent != agent
+        || hub.session(sid).is_some() || !unsubscribed
+    {
+        return Err("close.retire");
+    }
+    let closed = observe(rig, info, before.messages.clone(), "close.read", "close.disk").await?;
+    if !matches!(closed.events.as_slice(), [SessionEvent::Closed])
+        || closed.disk[1..] != before.disk[1..] || !one_reply(mock)
+    {
+        return Err("close.confirm");
+    }
+    let reply = api::handle(hub, conn, attach_request(old, None)).await.map_err(|_| "attach.entry")?;
+    let snap: SessionSnapshot = serde_json::from_value(reply["snapshot"].clone())
+        .map_err(|_| "attach.decode")?;
+    let new = hub.session(sid).ok_or("attach.missing")?;
+    let (info, messages) = frozen_live(rig, &new, agent, false).ok_or("attach.live")?;
+    if Arc::ptr_eq(old, &new) || snap.info != info || snap.more_before || snap.start_seq != 0
+        || snap.total_messages != before.messages.len() as u64 || !snap.queued.is_empty()
+        || !snap.layout_metas.is_empty() || snap.last_compaction_seq.is_some()
+        || !same_messages(&snap.messages, &before.messages) || !same_messages(&messages, &before.messages)
+    {
+        return Err("attach.snapshot");
+    }
+    let open = observe(rig, info, messages, "attach.read", "attach.disk").await?;
+    if !matches!(open.events.as_slice(), [SessionEvent::Info { info }] if info == &open.info)
+        || open.disk[1..] != before.disk[1..] || !one_reply(mock)
+    {
+        return Err("attach.confirm");
+    }
+    Ok(new)
+}
+
+async fn undo_switch(
+    rig: &Rig,
+    c: &SwitchSample,
+    explicit: bool,
+) -> Result<SwitchSample, &'static str> {
+    let id = explicit.then(|| c.messages[2].id.clone());
+    let req = undo_request(&rig.session, id);
+    let reply = api::handle(&rig.hub, &rig.conn, req).await.map_err(|_| "undo.entry")?;
+    let restored = if explicit { "" } else { "first" };
+    if reply["text"] != restored || reply["images"] != json!([]) {
+        return Err("undo.restore");
+    }
+    // Removing just r leaves a pending switch from Assistant(A), not a change of agent.
+    let (info, live) = frozen_live(rig, &rig.session, REVIEW, explicit).ok_or("undo.live")?;
+    let keep = if explicit { 2 } else { 0 };
+    if !same_messages(&live, &c.messages[..keep]) {
+        return Err("undo.tail");
+    }
+    let undo = observe(rig, info, live, "undo.read", "undo.disk").await?;
+    if !matches!(undo.events.as_slice(), [SessionEvent::Reset { messages, more_before: false,
+        total_messages, start_seq: 0, layout_metas, last_compaction_seq: None },
+        SessionEvent::Info { info }] if *total_messages == keep as u64 && layout_metas.is_empty()
+            && same_messages(messages, &undo.messages) && info == &undo.info)
+        || undo.disk[1..] != c.disk[1..1 + keep] || !one_reply(&rig.mock)
+    {
+        return Err("undo.confirm");
+    }
+    Ok(undo)
+}
+
+async fn switch_after(
+    rig: &Rig,
+    s: &Arc<Session>,
+    agent: &str,
+    has_switch: bool,
+) -> Result<SwitchSample, &'static str> {
+    let req = Request::SetAgent { session_id: s.id.clone(), agent: agent.into() };
+    let reply = api::handle(&rig.hub, &rig.conn, req).await.map_err(|_| "switch.entry")?;
+    let (info, live) = frozen_live(rig, s, agent, has_switch).ok_or("switch.live")?;
+    if !serde_json::from_value::<SessionInfo>(reply["session"].clone()).is_ok_and(|i| i == info) {
+        return Err("switch.reply");
+    }
+    let sample = observe(rig, info, live, "switch.read", "switch.disk").await?;
+    if !one_reply(&rig.mock) {
+        return Err("switch.turn");
+    }
+    Ok(sample)
+}
+
+async fn delete_and_reopen(
+    rig: &Rig,
+    before: &SwitchSample,
+    case: Continuation,
+) -> Result<(), &'static str> {
+    let after = if matches!(case, Continuation::UndoReminder | Continuation::UndoHuman) {
+        let explicit = case == Continuation::UndoReminder;
+        let undo = undo_switch(rig, before, explicit).await?;
+        // After default Undo even switching to a third agent must be silent.
+        let target = if explicit { BUILD } else { WORKER };
+        let back = switch_after(rig, &rig.session, target, false).await?;
+        if !matches!(back.events.as_slice(), [SessionEvent::Info { info }] if info == &back.info)
+            || !same_messages(&back.messages, &undo.messages) || back.disk[1..] != undo.disk[1..]
+        {
+            return Err("undo.resurrected");
+        }
+        back
+    } else {
+        let back = switch_after(rig, &rig.session, BUILD, false).await?;
+        if !matches!(back.events.as_slice(), [SessionEvent::Removed { message_id },
+            SessionEvent::Info { info: inner }, SessionEvent::Info { info: outer }]
+            if message_id == &before.messages[2].id && inner == &back.info && outer == &back.info)
+            || !same_messages(&back.messages, &before.messages[..2]) || back.disk[1..] != before.disk[1..3]
+        {
+            return Err("back.removed");
+        }
+        back
+    };
+    reopen_after(rig, &after).await?;
+    Ok(())
+}
+
+async fn switch_after_reopen(rig: &Rig, c: &SwitchSample) -> Result<(), &'static str> {
+    let new = reopen_after(rig, c).await?;
+    let b = switch_after(rig, &new, WORKER, true).await?;
+    let [_, _, original, note] = b.messages.as_slice() else { return Err("fresh.length") };
+    if !same_messages(&b.messages[..3], &c.messages) || b.disk[1..4] != c.disk[1..]
+        || note.id == original.id || note.role != Role::User || note.source != MessageSource::Reminder
+        || note.time_end.is_some() || note.model.is_some() || note.agent.is_some()
+        || note.usage.is_some() || note.error.is_some() || note.goal_context.is_some()
+        || !matches!(note.parts.as_slice(), [Part::Text { text, time }]
+            if *text == from_to(REVIEW, WORKER) && *time == note.time)
+    {
+        return Err("fresh.reminder");
+    }
+    if !matches!(b.events.as_slice(), [SessionEvent::Message { message },
+        SessionEvent::Info { info: inner }, SessionEvent::Info { info: outer }]
+        if same_messages(std::slice::from_ref(message), &b.messages[3..])
+            && inner == &b.info && outer == &b.info)
+    {
+        return Err("fresh.events");
+    }
+    Ok(())
+}
+
+fn tool_names(body: &serde_json::Value) -> Option<std::collections::BTreeSet<&str>> {
+    let mut names = std::collections::BTreeSet::new();
+    for tool in body["tools"].as_array()? {
+        let name = tool["function"]["name"].as_str()?;
+        if tool["type"] != "function" || name.is_empty() || !names.insert(name) {
+            return None;
+        }
+    }
+    Some(names)
+}
+
+async fn next_turn(rig: &Rig, c: &SwitchSample) -> Result<(), &'static str> {
+    let turn = answered_turn(rig, REVIEW, "second", &c.messages).await?;
+    if turn.disk[1..4] != c.disk[1..] {
+        return Err("next.history");
+    }
+    if rig.mock.count() != 2 || !rig.mock.titles().is_empty() {
+        return Err("next.count");
+    }
+    let bodies = rig.mock.bodies();
+    let [build, review] = bodies.as_slice() else { return Err("next.requests") };
+    let Some([system, first, answer, last]) = review["messages"].as_array().map(Vec::as_slice) else {
+        return Err("next.messages");
+    };
+    let instructions = system["content"].as_str().ok_or("next.system")?;
+    if review["model"] != "m" || system["role"] != "system"
+        || !instructions.contains("Git repository: no") || !instructions.contains("switch-inner-rule")
+        || !instructions.contains("switch-inner-skill") || instructions.contains("switch-outer-rule")
+        || instructions.contains("switch-outer-skill") || instructions.contains(MARKER)
+        || instructions.contains("Agents available for create_session:")
+    {
+        return Err("next.system");
+    }
+    // Chat merges consecutive text-only user messages. Compare the entire user
+    // content, not occurrences in the serialized request (which includes tools).
+    let merged = format!("{}\n\nsecond", from_to(BUILD, REVIEW));
+    if build["messages"].to_string().contains(MARKER)
+        || first["role"] != "user" || first["content"] != "first"
+        || answer["role"] != "assistant" || answer["content"] != "ok"
+        || last["role"] != "user" || last["content"] != merged
+    {
+        return Err("next.content");
+    }
+    // Worker and review both lack spawn tools. The reminder and the completed
+    // assistant's agent above distinguish them; tool absence alone cannot.
+    let mut expected = tool_names(build).ok_or("next.build_tools")?;
+    let actual = tool_names(review).ok_or("next.review_tools")?;
+    if !expected.remove("create_session") || !expected.remove("close_session")
+        || !expected.remove("resume_session") || !actual.contains("read") || actual != expected
+    {
+        return Err("next.tools");
+    }
+    Ok(())
+}
+
+async fn check_continuations(cases: &[Continuation]) {
+    let mut failures = Vec::new();
+    for &case in cases {
+        let rig = pinned_switch_rig().await;
+        let (phase, result) = match committed_switch(&rig, case).await {
+            Err(stage) => ("precondition_failed.downstream_not_reached", Err(stage)),
+            Ok(before) => {
+                let result = match case {
+                    Continuation::NextTurn => next_turn(&rig, &before).await,
+                    Continuation::ReopenUnanswered => switch_after_reopen(&rig, &before).await,
+                    _ => delete_and_reopen(&rig, &before, case).await,
+                };
+                ("downstream", result)
+            }
+        };
+        let stage = result.err().unwrap_or("ok");
+        eprintln!("{case:?} {phase}: {stage}");
+        // As in T0, only the external runner can retire the disposable tree.
+        // Record the public close result separately, even on a failed prerequisite.
+        let closed = stop_switch_hub(&rig.hub).await;
+        drop(rig);
+        eprintln!("{case:?} store.close={closed}");
+        if result.is_err() || !closed {
+            failures.push((case, phase, stage, ("store.close", closed)));
+        }
+    }
+    if !failures.is_empty() {
+        panic!("{failures:?}"); // Only case names, fixed stage keys and booleans.
+    }
+}
+
+#[tokio::test]
+async fn merged_switch_back_and_undo_survive_reopen() {
+    use Continuation::*;
+    check_continuations(&[BackFromWorker, BackFromReview, UndoReminder, UndoHuman]).await;
+}
+
+#[tokio::test]
+async fn only_merged_switch_reaches_next_turn() {
+    check_continuations(&[Continuation::NextTurn, Continuation::ReopenUnanswered]).await;
+}
