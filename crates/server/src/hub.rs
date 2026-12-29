@@ -1471,6 +1471,11 @@ pub(crate) mod tests {
         guard
     }
 
+    // Snapshot only at pinned waits, before any install can invalidate this key.
+    pub(crate) fn load_refs(hub: &Hub, sid: &str) -> Option<usize> {
+        lock(&hub.sessions).loads.get(sid).map(Weak::strong_count)
+    }
+
     fn ticket(hub: &Arc<Hub>, id: &str) -> LoadTicket {
         hub.load_ticket(id).ok().expect("ticket")
     }

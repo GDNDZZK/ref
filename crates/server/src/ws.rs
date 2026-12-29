@@ -700,9 +700,13 @@ mod tests {
     use super::*;
     use crate::ops::tests::{Point, Probe, Release, attach_req, fixture};
     use crate::ops::{SAVE_CONFLICT, SESSION_STOP_WAIT};
-    use crate::ops::tests::{close_history, edits_free, history};
+    use crate::hub::tests::load_refs;
+    use crate::ops::tests::{check_cancelled, cleanup, close_history, edits_free, history, load_state};
     use crate::api::attach_socket;
-    use futures_util::poll;
+    use futures_util::{FutureExt, poll};
+    use std::panic::AssertUnwindSafe;
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    use tokio::time::timeout;
 
     const BARRIER: &str =
         "历史记录损坏或消息标识冲突，原记录已保留。模型只使用隔离点之后的上下文，较早文字可翻阅。";
@@ -713,6 +717,10 @@ mod tests {
 
     async fn admission_cut(stop: bool) {
         let (hub, x, y) = history().await;
+        let _cleanup = cleanup(&hub);
+        let starts = hub.mcp.counts()[1];
+        assert!(edits_free(&hub).await);
+        assert_eq!(load_refs(&hub, &x.id), None);
         let p = Probe::install(&hub, None);
         let guard = hub.config_files_lock.lock().await;
         let preview = hub.preview_slots.available_permits();
@@ -721,7 +729,8 @@ mod tests {
         for (i, c) in clients.iter().enumerate() {
             let mut work = Box::pin(attach_socket(&hub, c, 1, attach_req(&x, true)));
             p.drive(&mut work, Point::ConfigWait, i + 1).await;
-            assert_eq!(c.attach_slots.available_permits(), 0);
+            assert_eq!(load_state(&hub, &x, c).await, (false, Some(i + 1), 0, 3 - i));
+            assert!(hub.session(&x.id).is_none());
             pending.push(work);
         }
         assert_eq!(hub.attach_slots.available_permits(), 0);
@@ -730,26 +739,46 @@ mod tests {
             let mut waiter = std::pin::pin!(attach_socket(&hub, &other, 2, attach_req(&y, false)));
             assert!(poll!(&mut waiter).is_pending());
             assert_eq!(other.attach_slots.available_permits(), 0);
+            assert_eq!(hub.attach_slots.available_permits(), 0);
+            assert_eq!(load_refs(&hub, &y.id), None);
+            assert!(other.lock().watch.is_empty() && other.out.drain().is_empty());
         }
         assert_eq!(other.attach_slots.available_permits(), 1);
-        if stop { hub.shutdown.cancel(); } else { for c in &clients { c.kill.cancel(); } }
+        if stop { hub.shutdown.cancel(); }
         let mut rejected = 0;
-        for work in &mut pending {
-            if matches!(poll!(work), std::task::Poll::Ready(Err(_))) { rejected += 1; }
+        for (i, (work, c)) in pending.iter_mut().zip(&clients).enumerate() {
+            if !stop { c.kill.cancel(); }
+            if matches!(poll!(work), std::task::Poll::Ready(Err(e)) if e.message == "Connection closed.") {
+                rejected += 1;
+            }
+            if !stop {
+                let remaining = 3 - i;
+                assert_eq!(load_state(&hub, &x, c).await,
+                    (remaining == 0, (remaining != 0).then_some(remaining), 1, i + 1));
+                assert!(hub.session(&x.id).is_none());
+            }
         }
-        let free = clients.iter().all(|c| c.attach_slots.available_permits() == 1)
-            && hub.attach_slots.available_permits() == 4;
+        let locals = clients.each_ref().map(|c| c.attach_slots.available_permits());
+        let global = hub.attach_slots.available_permits();
         let settled = edits_free(&hub).await;
-        let live = stop || {
+        let refs = load_refs(&hub, &x.id);
+        assert_eq!(locals, [1; 4]);
+        assert_eq!((global, settled, refs), (4, true, None));
+        assert_eq!(rejected, 4);
+        assert_eq!(p.count(Point::ConfigWait), 4);
+        assert_eq!(p.count(Point::WorkerDone), 4);
+        check_cancelled(&hub, &x, &p, starts, &clients);
+        if !stop {
             let mut next = std::pin::pin!(attach_socket(&hub, &other, 3, attach_req(&y, false)));
-            matches!(poll!(&mut next), std::task::Poll::Ready(Ok(()))) &&
-                matches!(other.out.drain().first(), Some(ServerFrame::Response { id: 3, ok: true, .. }))
-        };
+            assert!(matches!(poll!(&mut next), std::task::Poll::Ready(Ok(()))));
+            assert!(matches!(other.out.drain().first(), Some(ServerFrame::Response { id: 3, ok: true, .. })));
+            assert_eq!(other.attach_slots.available_permits(), 1);
+        }
         assert_eq!(p.count(Point::ConfigWork), 0);
         assert_eq!(hub.preview_slots.available_permits(), preview);
-        assert_eq!(rejected, 4);
-        assert!(free && settled && live && hub.attach_slots.available_permits() == 4);
+        assert_eq!(hub.attach_slots.available_permits(), 4);
         drop(guard);
+        assert!(timeout(SESSION_STOP_WAIT, hub.config_files_lock.lock()).await.is_ok());
     }
 
     #[tokio::test]
@@ -763,33 +792,58 @@ mod tests {
         use tokio::io::AsyncReadExt;
         use tokio_tungstenite::tungstenite::protocol::Role;
         let (hub, x, _) = history().await;
+        let _cleanup = cleanup(&hub);
+        let starts = hub.mcp.counts()[1];
         let p = Probe::install(&hub, None);
         let c = hub.add_conn();
-        let _guard = hub.config_files_lock.lock().await;
+        assert_eq!(load_state(&hub, &x, &c).await, (true, None, 1, 4));
+        let guard = hub.config_files_lock.lock().await;
         let (writer, mut peer) = tokio::io::duplex(16);
         let ws = WebSocketStream::from_raw_socket(writer, Role::Server, None).await;
         send_rpc_result(&c, Some(1), Ok(json!({})), None);
-        let writer = tokio::spawn(write_loop(c.clone(), ws, WRITE_TIMEOUT));
-        assert!(matches!(tokio::time::timeout(WRITER_JOIN_TIMEOUT, peer.read_u8()).await, Ok(Ok(_))));
-        let mut work = std::pin::pin!(attach_socket(&hub, &c, 2, attach_req(&x, true)));
-        p.drive(&mut work, Point::ConfigWait, 1).await;
-        drop(peer);
-        assert!(matches!(tokio::time::timeout(WRITER_JOIN_TIMEOUT, writer).await, Ok(Ok(()))));
+        let mut work = Box::pin(attach_socket(&hub, &c, 2, attach_req(&x, true)));
+        let mut writer = tokio::spawn(write_loop(c.clone(), ws, WRITE_TIMEOUT));
+        let stage = AssertUnwindSafe(async {
+            assert!(matches!(timeout(WRITER_JOIN_TIMEOUT, peer.read_u8()).await, Ok(Ok(_))));
+            p.drive(&mut work, Point::ConfigWait, 1).await;
+            let during = load_state(&hub, &x, &c).await;
+            drop(peer);
+            during
+        }).catch_unwind().await;
+        if stage.is_err() { c.kill.cancel(); }
+        let joined = timeout(WRITER_JOIN_TIMEOUT, &mut writer).await;
+        if joined.is_err() {
+            c.kill.cancel();
+            drop(guard);
+            assert!(abort_and_reap(&mut writer).await, "writer cleanup");
+            panic!("writer timeout");
+        }
+        assert!(matches!(joined, Ok(Ok(()))), "writer failed");
+        assert_eq!(stage.ok(), Some((false, Some(1), 0, 3)));
         send_rpc_result(&c, Some(3), Ok(json!({})), None);
         assert!(c.kill.is_cancelled() && c.out.drain().is_empty());
-        assert!(matches!(poll!(&mut work), std::task::Poll::Ready(Err(_))));
-        assert!(edits_free(&hub).await && c.attach_slots.available_permits() == 1);
-        assert_eq!(hub.attach_slots.available_permits(), 4);
+        let status = poll!(&mut work);
+        let after = load_state(&hub, &x, &c).await;
+        drop(guard);
+        assert!(timeout(SESSION_STOP_WAIT, hub.config_files_lock.lock()).await.is_ok());
+        assert!(matches!(status, std::task::Poll::Ready(Err(e)) if e.message == "Connection closed."));
+        assert_eq!(after, (true, None, 1, 4));
+        assert_eq!(p.count(Point::ConfigWork), 0);
+        assert_eq!(p.count(Point::WorkerDone), 1);
+        check_cancelled(&hub, &x, &p, starts, std::slice::from_ref(&c));
     }
 
     async fn late_install(point: Point, direct: bool) {
         let (hub, x, _) = history().await;
+        let _cleanup = cleanup(&hub);
+        let starts = hub.mcp.counts()[1];
         let c = hub.add_conn();
         c.lock().hello = true;
         c.lock().frontend = true;
         let all = hub.add_conn();
         all.lock().hello = true;
         all.lock().watch_all = true;
+        assert_eq!(load_state(&hub, &x, &c).await, (true, None, 1, 4));
         let p = Probe::install(&hub, Some(point));
         let release = Release(p.clone());
         let guard = if point == Point::ConfigWait { Some(hub.config_files_lock.lock().await) } else { None };
@@ -802,29 +856,28 @@ mod tests {
             else { attach_socket(&hub, &c, 2, req).await }
         });
         p.drive(&mut work, point, 1).await;
-        assert_eq!(hub.attach_slots.available_permits(), if direct { 4 } else { 3 });
-        if point == Point::DbResult { assert!(hub.config_files_lock.try_lock().is_ok()); }
+        let during = load_state(&hub, &x, &c).await;
+        let before_lock_free = hub.config_files_lock.try_lock().is_ok();
         c.kill.cancel();
         let status = poll!(&mut work);
-        let freed = edits_free(&hub).await && hub.attach_slots.available_permits() == 4
-            && c.attach_slots.available_permits() == 1;
+        let after = load_state(&hub, &x, &c).await;
+        let after_lock_free = hub.config_files_lock.try_lock().is_ok();
+        let counts = (p.count(Point::ConfigWait), p.count(Point::ConfigWork));
         drop(guard);
         drop(release);
-        if status.is_pending() { let _ = tokio::time::timeout(SESSION_STOP_WAIT, &mut work).await.expect("load"); }
-        p.reached(Point::WorkerDone, if point == Point::ConfigWork { 2 } else { 1 }).await;
-        assert!(hub.store.flush().is_ok());
-        let saved = hub.store.load(&x.id).ok().expect("history");
-        assert_eq!(p.initializations(), [0; 5]);
-        assert_eq!(p.count(Point::Viewed), 0);
-        assert_eq!(p.count(Point::ConfigWork), usize::from(point == Point::ConfigWork));
-        assert!(hub.session(&x.id).is_none() && saved.info.closed_at == x.info().closed_at);
-        assert!(saved.info.goal.is_none() && saved.messages.len() == 1 && saved.messages[0].raw_text() == "keep");
-        assert!(c.lock().fg.is_empty());
-        assert!(c.lock().watch.is_empty());
-        for conn in [&c, &all] {
-            assert!(!conn.out.drain().iter().any(|f| matches!(f, ServerFrame::Event { .. } | ServerFrame::Response { .. })));
-        }
-        assert!(freed && matches!(status, std::task::Poll::Ready(Err(_))));
+        if status.is_pending() { let _ = timeout(SESSION_STOP_WAIT, &mut work).await.expect("load"); }
+        let done = if point == Point::ConfigWork { 2 } else { 1 };
+        p.reached(Point::WorkerDone, done).await;
+        assert!(timeout(SESSION_STOP_WAIT, hub.config_files_lock.lock()).await.is_ok());
+        assert_eq!(during, (false, Some(1), usize::from(direct), 3 + usize::from(direct)));
+        assert_eq!(after, (true, None, 1, 4));
+        assert!(matches!(status, std::task::Poll::Ready(Err(e)) if e.message == "Connection closed."));
+        assert_eq!(before_lock_free, point == Point::DbResult);
+        assert_eq!(after_lock_free, point == Point::DbResult);
+        assert_eq!(counts, (usize::from(point != Point::DbResult), usize::from(point == Point::ConfigWork)));
+        assert_eq!((p.count(Point::ConfigWait), p.count(Point::ConfigWork)), counts);
+        assert_eq!(p.count(Point::WorkerDone), done);
+        check_cancelled(&hub, &x, &p, starts, &[c.clone(), all]);
     }
 
     #[tokio::test]
@@ -839,6 +892,36 @@ mod tests {
     #[tokio::test]
     async fn cancelled_direct_handle_drops_edit() { late_install(Point::ConfigWork, true).await; }
 
+    // Only for a handle whose result has not already been consumed.
+    async fn abort_and_reap(task: &mut tokio::task::JoinHandle<()>) -> bool {
+        task.abort();
+        match timeout(WRITER_JOIN_TIMEOUT, &mut *task).await {
+            Ok(Ok(())) => true,
+            Ok(Err(e)) => e.is_cancelled(),
+            Err(_) => false,
+        }
+    }
+
+    #[tokio::test]
+    async fn aborted_fixture_is_reaped() {
+        struct Mark(Arc<AtomicBool>);
+        impl Drop for Mark {
+            fn drop(&mut self) { self.0.store(true, SeqCst); }
+        }
+        let dropped = Arc::new(AtomicBool::new(false));
+        let mark = Mark(dropped.clone());
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let mut task = tokio::spawn(async move {
+            let _mark = mark;
+            let _ = started.send(());
+            std::future::pending::<()>().await;
+        });
+        let running = matches!(timeout(WRITER_JOIN_TIMEOUT, ready).await, Ok(Ok(())));
+        let before = dropped.load(SeqCst);
+        let reaped = abort_and_reap(&mut task).await;
+        assert!(running && !before && reaped && dropped.load(SeqCst));
+    }
+
     async fn loopback(hub: &Arc<Hub>, readonly: bool) -> (ClientWs, tokio::task::JoinHandle<()>) {
         loopback_role(hub, readonly, false).await
     }
@@ -851,41 +934,65 @@ mod tests {
         let (auth, _) = resolve_hosts(&["127.0.0.1".into()], String::new());
         let auth = auth.with_observer_token(Some("fixture".into()));
         let h = hub.clone();
-        let task = tokio::spawn(async move {
+        let prior = hub.conns();
+        let mut task = tokio::spawn(async move {
             let (stream, peer) = listener.accept().await.ok().expect("accept");
             handle_conn(h, stream, peer, Arc::new(auth)).await;
         });
-        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/")).await.ok().expect("connect");
-        send_frame(&mut ws, 1, Request::Hello {
-            client: if mismatch { CONTROL_CLIENT } else { "test" }.into(),
-            version: ref_proto::PROTOCOL_VERSION + u32::from(mismatch),
-            cwd: hub.opts.data_dir.to_string_lossy().into_owned(), token: readonly.then(|| "fixture".into()),
-            notify: vec![], client_pid: None, relaunch_args: None, client_cwd: None,
-        }).await;
-        assert!(next_response(&mut ws, SESSION_STOP_WAIT).await.1);
-        (ws, task)
+        let hello = AssertUnwindSafe(async {
+            let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/")).await.ok().expect("connect");
+            send_frame(&mut ws, 1, Request::Hello {
+                client: if mismatch { CONTROL_CLIENT } else { "test" }.into(),
+                version: ref_proto::PROTOCOL_VERSION + u32::from(mismatch),
+                cwd: hub.opts.data_dir.to_string_lossy().into_owned(), token: readonly.then(|| "fixture".into()),
+                notify: vec![], client_pid: None, relaunch_args: None, client_cwd: None,
+            }).await;
+            let (id, ok, _, _) = next_response(&mut ws, SESSION_STOP_WAIT).await;
+            assert!(ok && id == 1);
+            ws
+        }).catch_unwind();
+        if let Ok(Ok(ws)) = timeout(SESSION_STOP_WAIT, hello).await { return (ws, task); }
+        for c in hub.conns() {
+            if !prior.iter().any(|old| Arc::ptr_eq(old, &c)) { c.kill.cancel(); }
+        }
+        assert!(abort_and_reap(&mut task).await, "handshake cleanup");
+        panic!("handshake failed");
     }
 
     async fn reader_cut(id: Option<u64>) {
         let (hub, x, _) = history().await;
-        let (mut ws, mut task) = loopback(&hub, false).await;
+        let _cleanup = cleanup(&hub);
+        let starts = hub.mcp.counts()[1];
         let p = Probe::install(&hub, None);
         let guard = hub.config_files_lock.lock().await;
-        let frame = ClientFrame { id, req: attach_req(&x, true) };
-        let text = serde_json::to_string(&frame).ok().expect("encode");
-        assert!(ws.send(WsMsg::text(text)).await.is_ok());
-        p.reached(Point::ConfigWait, 1).await;
+        let (mut ws, mut task) = loopback(&hub, false).await;
         let clients = hub.conns();
-        let [c] = clients.as_slice() else { panic!("connections"); };
-        assert_eq!(c.attach_slots.available_permits(), usize::from(id.is_none()));
-        c.kill.cancel();
-        // Bound the observation, then always unblock the pre-fix reader and join it.
-        let joined = tokio::time::timeout(WRITER_JOIN_TIMEOUT, &mut task).await;
-        let free = hub.conns().is_empty() && edits_free(&hub).await && c.attach_slots.available_permits() == 1
-            && hub.attach_slots.available_permits() == 4;
+        let stage = AssertUnwindSafe(async {
+            let [c] = clients.as_slice() else { panic!("connections"); };
+            assert_eq!(load_state(&hub, &x, c).await, (true, None, 1, 4));
+            let frame = ClientFrame { id, req: attach_req(&x, true) };
+            let text = serde_json::to_string(&frame).ok().expect("encode");
+            assert!(matches!(timeout(SESSION_STOP_WAIT, ws.send(WsMsg::text(text))).await, Ok(Ok(()))));
+            p.reached(Point::ConfigWait, 1).await;
+            load_state(&hub, &x, c).await
+        }).catch_unwind().await;
+        for c in &clients { c.kill.cancel(); }
+        let joined = timeout(WRITER_JOIN_TIMEOUT, &mut task).await;
+        // No business locks on timeout. Cleanup cannot turn missing evidence into success.
+        let snapshot = if matches!(joined, Ok(Ok(()))) && stage.is_ok() {
+            Some((hub.conns().is_empty(), load_state(&hub, &x, &clients[0]).await))
+        } else { None };
         drop(guard);
-        if joined.is_err() { assert!(task.await.is_ok()); }
-        assert!(matches!(joined, Ok(Ok(()))) && free && hub.session(&x.id).is_none());
+        drop(ws);
+        if joined.is_err() { assert!(abort_and_reap(&mut task).await, "reader cleanup"); }
+        assert!(matches!(joined, Ok(Ok(()))), "reader did not finish normally");
+        let local = usize::from(id.is_none());
+        assert_eq!(stage.ok(), Some((false, Some(1), local, 3 + local)));
+        assert_eq!(snapshot, Some((true, (true, None, 1, 4))));
+        assert!(timeout(SESSION_STOP_WAIT, hub.config_files_lock.lock()).await.is_ok());
+        assert_eq!(p.count(Point::ConfigWork), 0);
+        assert_eq!(p.count(Point::WorkerDone), 1);
+        check_cancelled(&hub, &x, &p, starts, &clients);
     }
 
     #[tokio::test]
@@ -1304,6 +1411,7 @@ mod tests {
         }
         drop(ws);
         assert!(matches!(tokio::time::timeout(SESSION_STOP_WAIT, task).await, Ok(Ok(()))));
+        assert!(!p.expired.load(SeqCst));
         let both = format!("{SAVE_CONFLICT}\n{BARRIER}");
         if order == Order::WatchFirst {
             assert!(warnings(&tail, &s.id, false).is_empty());

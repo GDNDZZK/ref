@@ -111,6 +111,8 @@ async fn load_checked_in(
         // Dropping the waiter cannot stop recovery already running on this worker.
         let _guard = guard;
         if let Some(kill) = kill && (kill.is_cancelled() || hub.shutdown.is_cancelled()) {
+            #[cfg(test)]
+            if let Some(p) = hub.w3_probe.get() { p.hit(Point::ConfigSkipped); }
             return Err("Connection closed.".into());
         }
         let result = hub.try_load_config(&cwd);
@@ -933,17 +935,19 @@ pub(crate) mod tests {
     use crate::session::user_message;
     use ref_proto::{MessageSource, Request};
     use std::sync::mpsc;
-    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+    use crate::hub::tests::load_refs;
     use tokio::sync::Notify;
 
     #[derive(Clone, Copy, PartialEq, Eq)]
     pub(crate) enum Point {
         DbResult, ConfigWait, ConfigWork, WorkerDone, Installed, Applied, Watched, Started,
-        Saving, Viewed, WatchReady, WatchDone,
+        Saving, Viewed, WatchReady, ConfigSkipped, WatchDone,
     }
 
     pub(crate) struct Probe {
         counts: [AtomicUsize; Point::WatchDone as usize + 1],
+        pub(crate) expired: AtomicBool,
         changed: Notify,
         hold: Option<Point>,
         resume: Notify,
@@ -962,6 +966,7 @@ pub(crate) mod tests {
             let (tx, rx) = mpsc::sync_channel(1);
             Arc::new(Self {
                 counts: std::array::from_fn(|_| AtomicUsize::new(0)),
+                expired: AtomicBool::new(false),
                 changed: Notify::new(), hold, resume: Notify::new(), tx,
                 rx: std::sync::Mutex::new(Some(rx)),
             })
@@ -1008,15 +1013,19 @@ pub(crate) mod tests {
         }
 
         pub(crate) async fn pause(&self, point: Point) {
-            if self.record(point) {
-                assert!(tokio::time::timeout(SESSION_STOP_WAIT, self.resume.notified()).await.is_ok());
+            if self.record(point) && tokio::time::timeout(SESSION_STOP_WAIT, self.resume.notified()).await.is_err() {
+                self.expired.store(true, SeqCst);
+                panic!("async gate");
             }
         }
 
         pub(crate) fn pause_blocking(&self, point: Point) {
             if self.record(point) {
                 let rx = self.rx.lock().expect("gate").take().expect("first");
-                assert!(rx.recv_timeout(SESSION_STOP_WAIT).is_ok(), "worker gate");
+                if rx.recv_timeout(SESSION_STOP_WAIT).is_err() {
+                    self.expired.store(true, SeqCst);
+                    panic!("worker gate");
+                }
             }
             self.hit(Point::WorkerDone);
         }
@@ -1030,6 +1039,47 @@ pub(crate) mod tests {
     pub(crate) async fn edits_free(hub: &Hub) -> bool {
         let mut fence = std::pin::pin!(hub.update.settle_edits());
         futures_util::poll!(&mut fence).is_ready()
+    }
+
+    // Keep the owning write waiter inside edits_free, never queued across samples.
+    pub(crate) async fn load_state(hub: &Hub, x: &Session, c: &Conn) -> (bool, Option<usize>, usize, usize) {
+        (edits_free(hub).await, load_refs(hub, &x.id), c.attach_slots.available_permits(),
+            hub.attach_slots.available_permits())
+    }
+
+    pub(crate) fn check_cancelled(hub: &Hub, x: &Session, p: &Probe, starts: usize, clients: &[Arc<Conn>]) {
+        use ref_proto::ServerFrame;
+        assert!(!p.expired.load(SeqCst));
+        assert_eq!(p.initializations(), [0; 5]);
+        assert_eq!(p.count(Point::Viewed), 0);
+        assert_eq!(hub.mcp.counts()[1], starts);
+        assert!(hub.session(&x.id).is_none());
+        for c in clients {
+            assert!(c.lock().fg.is_empty());
+            assert!(c.lock().watch.is_empty());
+            assert!(!c.out.drain().iter().any(|f| matches!(f,
+                ServerFrame::Event { .. } | ServerFrame::Response { .. })));
+        }
+        assert!(hub.store.flush().is_ok());
+        let saved = hub.store.load(&x.id).ok().expect("history");
+        let st = x.lock();
+        assert!(saved.info.closed_at.is_some() && saved.info.closed_at == st.info.closed_at);
+        assert!(saved.info.goal.is_none() && saved.messages.len() == 1 && saved.messages[0].raw_text() == "keep");
+        assert!(saved.messages[0].id == st.messages[0].id);
+    }
+
+    // Only for the dedicated, synthetic fixture directories in these tests.
+    pub(crate) fn cleanup(hub: &Arc<Hub>) -> impl Drop + use<> {
+        struct Cleanup(Arc<Hub>);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                self.0.shutdown.cancel();
+                let closed = self.0.store.close().is_ok();
+                let removed = closed && std::fs::remove_dir_all(&self.0.opts.data_dir).is_ok();
+                if !std::thread::panicking() { assert!(removed, "fixture cleanup"); }
+            }
+        }
+        Cleanup(hub.clone())
     }
 
     thread_local! {
@@ -1323,28 +1373,33 @@ pub(crate) mod tests {
 
     async fn worker_cut(cancel: bool) {
         let (hub, x, _) = history().await;
+        let _cleanup = cleanup(&hub);
+        let starts = hub.mcp.counts()[1];
         let c = hub.add_conn();
         let p = Probe::install(&hub, Some(Point::ConfigWork));
         let release = Release(p.clone());
+        assert_eq!(load_state(&hub, &x, &c).await, (true, None, 1, 4));
         let mut work = Box::pin(crate::api::attach_socket(&hub, &c, 1, attach_req(&x, true)));
         p.drive(&mut work, Point::ConfigWork, 1).await;
+        let during = load_state(&hub, &x, &c).await;
+        let held_before = hub.config_files_lock.try_lock().is_err();
         let mut pending = None;
-        if cancel {
+        let settled = if cancel {
             c.kill.cancel();
             match futures_util::poll!(&mut work) {
-                std::task::Poll::Ready(r) => assert!(r.is_err()),
-                std::task::Poll::Pending => pending = Some(work),
+                std::task::Poll::Ready(r) => r.is_err_and(|e| e.message == "Connection closed."),
+                std::task::Poll::Pending => { pending = Some(work); false }
             }
         } else {
             drop(work);
-        }
-        let free = edits_free(&hub).await && hub.attach_slots.available_permits() == 4
-            && c.attach_slots.available_permits() == 1;
+            true
+        };
+        let after = load_state(&hub, &x, &c).await;
         let held = hub.config_files_lock.try_lock().is_err();
         let cwd = x.info().cwd;
         let mut next = std::pin::pin!(load_config(&hub, &cwd));
         let status = futures_util::poll!(&mut next);
-        let waiting = status.is_pending() && p.count(Point::ConfigWait) == 2 && p.count(Point::ConfigWork) == 1;
+        let waiting = (status.is_pending(), p.count(Point::ConfigWait), p.count(Point::ConfigWork));
         drop(release);
         if let Some(work) = pending {
             assert!(tokio::time::timeout(SESSION_STOP_WAIT, work).await.is_ok_and(|r| r.is_err()));
@@ -1354,7 +1409,13 @@ pub(crate) mod tests {
         }
         p.reached(Point::WorkerDone, 3).await;
         assert!(tokio::time::timeout(SESSION_STOP_WAIT, hub.config_files_lock.lock()).await.is_ok());
-        assert!(free && held && waiting && hub.session(&x.id).is_none());
+        assert_eq!(during, (false, Some(1), 0, 3));
+        assert_eq!(after, (true, None, 1, 4));
+        assert!(settled && held_before && held);
+        assert_eq!(waiting, (true, 2, 1));
+        assert_eq!(p.count(Point::ConfigWork), 2);
+        assert_eq!(p.count(Point::WorkerDone), 3);
+        check_cancelled(&hub, &x, &p, starts, std::slice::from_ref(&c));
     }
 
     #[tokio::test]
@@ -1362,6 +1423,64 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn dropped_request_leaves_guard_on_worker() { worker_cut(false).await; }
+
+    #[test]
+    fn queued_config_cancel_releases_guard() {
+        use futures_util::FutureExt;
+        use std::panic::AssertUnwindSafe;
+        use tokio::time::timeout;
+
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().max_blocking_threads(1)
+            .build().ok().expect("runtime");
+        let result = rt.block_on(AssertUnwindSafe(async {
+            let (hub, x, _) = history().await;
+            let _cleanup = cleanup(&hub);
+            let starts = hub.mcp.counts()[1];
+            let c = hub.add_conn();
+            let p = Probe::install(&hub, None);
+            assert_eq!(load_state(&hub, &x, &c).await, (true, None, 1, 4));
+            let guard = hub.config_files_lock.lock().await;
+            let mut work = Box::pin(crate::api::attach_socket(&hub, &c, 1, attach_req(&x, true)));
+            p.drive(&mut work, Point::ConfigWait, 1).await;
+            assert_eq!(load_state(&hub, &x, &c).await, (false, Some(1), 0, 3));
+
+            // Dropping the only sender also unblocks recv_timeout on unwind.
+            let (release, wait) = mpsc::channel();
+            let (started, ready) = tokio::sync::oneshot::channel();
+            let mut blocker = tokio::task::spawn_blocking(move || {
+                started.send(()).is_ok() && wait.recv_timeout(SESSION_STOP_WAIT).is_ok()
+            });
+            let stage = AssertUnwindSafe(async {
+                assert!(matches!(timeout(SESSION_STOP_WAIT, ready).await, Ok(Ok(()))));
+                drop(guard);
+                assert!(futures_util::poll!(&mut work).is_pending());
+                assert!(hub.config_files_lock.try_lock().is_err());
+                assert_eq!(load_state(&hub, &x, &c).await, (false, Some(1), 0, 3));
+                c.kill.cancel();
+                let status = futures_util::poll!(&mut work);
+                let after = load_state(&hub, &x, &c).await;
+                let held = hub.config_files_lock.try_lock().is_err();
+                assert!(matches!(status, std::task::Poll::Ready(Err(e)) if e.message == "Connection closed."));
+                assert_eq!(after, (true, None, 1, 4));
+                assert!(held);
+                assert_eq!(p.count(Point::ConfigWork), 0);
+                assert_eq!(p.count(Point::ConfigSkipped), 0);
+            }).catch_unwind().await;
+            let released = release.send(()).is_ok();
+            let joined = timeout(SESSION_STOP_WAIT, &mut blocker).await;
+            assert!(matches!(joined, Ok(Ok(true))) && released, "blocking fixture");
+            assert!(stage.is_ok(), "queued cancellation");
+            assert!(timeout(SESSION_STOP_WAIT, hub.config_files_lock.lock()).await.is_ok());
+            assert_eq!(p.count(Point::ConfigWait), 1);
+            assert_eq!(p.count(Point::ConfigSkipped), 1);
+            assert_eq!(p.count(Point::ConfigWork), 0);
+            assert_eq!(p.count(Point::DbResult), 1);
+            assert_eq!(p.count(Point::WorkerDone), 1);
+            check_cancelled(&hub, &x, &p, starts, &[c.clone()]);
+        }).catch_unwind());
+        rt.shutdown_timeout(SESSION_STOP_WAIT);
+        assert!(result.is_ok(), "queued config test");
+    }
 
     async fn contenders(attach: bool, cancel_first: Option<bool>) {
         let (hub, x, y) = history().await;
@@ -1403,6 +1522,7 @@ pub(crate) mod tests {
         assert_eq!(p.initializations(), [1; 5]);
         assert!(winner.info().attached == if cancel_first.is_none() { 1 } else { 0 });
         assert!(hub.store.flush().is_ok() && !winner.lock().text_base.conflicted());
+        assert!(!p.expired.load(SeqCst));
     }
 
     #[tokio::test]
@@ -1522,6 +1642,7 @@ pub(crate) mod tests {
         hub.remove_session(&s.id);
         drop(s);
         assert!(weak.upgrade().is_none());
+        assert!(!p.expired.load(SeqCst));
     }
 
     #[tokio::test]
