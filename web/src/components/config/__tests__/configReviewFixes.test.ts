@@ -1423,6 +1423,89 @@ describe('Visual options JSON editors, inline renames, and ConfigDialog validati
     },
   )
 
+  it.each(['none', 'system', 'inherit', 'reset', 'remember', 'late-blur', 'sibling', 'deleted'])(
+    'provider proxy input belongs to the current branch #%#',
+    async (scenario: string): Promise<void> => {
+      const sibling = scenario === 'sibling'
+      const deleted = scenario === 'deleted'
+      const blur = scenario === 'late-blur'
+      const proxyB = 'http://b.example.test:8080'
+      const spaced = `  ${proxyC}  `
+      const withProxy = (proxy: string) => ({ name: 'P', options: { proxy } })
+      const p = withProxy(proxyA)
+      const q = { options: { proxy: proxyC } }
+      const parsed = { provider: sibling ? { p, q } : { p } }
+      const host = await mountConfigDialog(parsed, 'providers')
+      const { wrapper } = host
+      try {
+        const { published, feedback } = proxyTrace(host, parsed)
+        await expandCard(host, 'p')
+        if (sibling) await expandCard(host, 'q')
+        const input = (id: string) => cardOf(host, id).get(proxyInput).element as HTMLInputElement
+        const edited = { provider: { p: withProxy(proxyC) } }
+        expectProxy(host, 'p', 'custom', proxyA)
+        if (blur) {
+          inputEvent(input('p'), spaced)
+          await nextTick()
+          feedback(edited)
+          expectProxy(host, 'p', 'custom', spaced)
+        }
+        const card = cardOf(host, 'p')
+        const select = card.get(proxyMode).element as HTMLSelectElement
+        const old = input(sibling ? 'q' : 'p')
+        expect(select.disabled).toBe(false)
+        expect(old.disabled).toBe(false)
+        const inherit = scenario === 'inherit' || scenario === 'reset'
+        const mode = inherit ? 'inherit' : scenario === 'system' ? 'system' : 'none'
+        const switched = inherit ? { name: 'P' } : withProxy(mode)
+        const first = deleted ? {} : { provider: sibling ? { p: switched, q } : { p: switched } }
+        const both = { provider: { p: switched, q: { options: { proxy: proxyB } } } }
+
+        // Synthetic same-stack events: the old branch is still mounted until Vue renders.
+        if (deleted) (card.get(cardDelete).element as HTMLButtonElement).click()
+        else if (scenario === 'reset') {
+          const reset = select.closest('.form-row')!.querySelector<HTMLButtonElement>('.text-button')!
+          reset.click()
+        } else {
+          select.value = mode
+          select.dispatchEvent(new Event('change', { bubbles: true }))
+        }
+        published(first)
+        expect(old.isConnected).toBe(true)
+        if (blur) old.dispatchEvent(new Event('blur'))
+        else inputEvent(old, proxyB)
+        published(sibling ? both : undefined)
+        await nextTick()
+        feedback()
+
+        if (deleted) {
+          expect(wrapper.find('.card').exists()).toBe(false)
+          await expectProxySaved(host, {}, {})
+          return
+        }
+        expectProxy(host, 'p', mode)
+        if (sibling) {
+          expectProxy(host, 'q', 'custom', proxyB)
+          await expectProxySaved(host, both, { p: ['none'], q: ['custom', proxyB] })
+        } else if (scenario === 'remember' || blur) {
+          await cardOf(host, 'p').get(proxyMode).setValue('custom')
+          feedback(blur ? edited : parsed)
+          expectProxy(host, 'p', 'custom', blur ? spaced : proxyA)
+          if (blur) input('p').dispatchEvent(new Event('blur'))
+          else inputEvent(input('p'), proxyC)
+          await nextTick()
+          feedback(blur ? undefined : edited)
+          expectProxy(host, 'p', 'custom', proxyC)
+          await expectProxySaved(host, edited, { p: ['custom', proxyC] })
+        } else {
+          await expectProxySaved(host, first, { p: [mode] })
+        }
+      } finally {
+        wrapper.unmount()
+      }
+    },
+  )
+
   it.each(['name', 'env', 'both'])(
     'last model keeps its provider draft #%#',
     async (scenario: string): Promise<void> => {
