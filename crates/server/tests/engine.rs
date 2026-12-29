@@ -1915,8 +1915,14 @@ async fn retained_compaction_source_cannot_become_human() {
             }
         }
         let request = Request::Close { session_id: s.id.clone() };
-        let result = tokio::time::timeout(TIMEOUT, ref_server::api::handle(&hub, &conn, request))
-            .await.ok().expect("source close timeout");
+        // Finish strictly before Close's own 10s deadline, even on a late ready poll.
+        let limit = TIMEOUT / 2;
+        let t0 = std::time::Instant::now();
+        let d = t0 + limit;
+        let first = tokio::time::timeout_at(d.into(), ref_server::api::handle(&hub, &conn, request)).await;
+        let t1 = std::time::Instant::now();
+        assert!(first.is_ok() && t0 <= t1 && t1 < d, "source close deadline");
+        let result = first.ok().expect("source close");
         if control {
             assert!(result.is_ok() && hub.session(&s.id).is_none());
             let after = image(&hub, &s).await;
