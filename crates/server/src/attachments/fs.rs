@@ -278,8 +278,11 @@ impl Dir {
             .or_else(|_| self.open(name))
     }
 
-    pub(crate) fn slot_lock(self: &Arc<Self>) -> Result<Entry> {
-        lock(self, SLOT_LOCK, true)
+    pub(crate) fn slot_lock(
+        self: &Arc<Self>,
+        #[cfg(test)] witness: Option<&dyn Fn(Id, &std::result::Result<(), TryLockError>, bool)>,
+    ) -> Result<Entry> {
+        lock_inner(self, SLOT_LOCK, true, #[cfg(test)] witness)
     }
 
     pub(crate) fn slot_file(self: &Arc<Self>, name: &str) -> Result<Option<Entry>> {
@@ -527,6 +530,13 @@ impl Entry {
 }
 
 pub(super) fn lock(data: &Arc<Dir>, name: &str, exclusive: bool) -> Result<Entry> {
+    lock_inner(data, name, exclusive, #[cfg(test)] None)
+}
+
+fn lock_inner(
+    data: &Arc<Dir>, name: &str, exclusive: bool,
+    #[cfg(test)] witness: Option<&dyn Fn(Id, &std::result::Result<(), TryLockError>, bool)>,
+) -> Result<Entry> {
     require(matches!(name, LEASE | WRITER | SLOT_LOCK))?;
     let entry = match data.entry(name, Kind::Private, false) {
         Err(Missing) if exclusive || name != LEASE => match data.entry(name, Kind::Private, true) {
@@ -546,13 +556,31 @@ pub(super) fn lock(data: &Arc<Dir>, name: &str, exclusive: bool) -> Result<Entry
         } else {
             entry.file.try_lock_shared()
         };
+        #[cfg(test)]
+        let report = |last| {
+            if let Some(observe) = witness { observe(entry.id, &locked, last); }
+        };
         match locked {
-            Ok(()) => break,
-            Err(TryLockError::WouldBlock) if exclusive && name == LEASE => return Err(Busy),
+            Ok(()) => {
+                #[cfg(test)]
+                report(true);
+                break;
+            }
+            Err(TryLockError::WouldBlock) if exclusive && name == LEASE => {
+                #[cfg(test)]
+                report(true);
+                return Err(Busy);
+            }
             Err(TryLockError::WouldBlock) if Instant::now() < until => {
+                #[cfg(test)]
+                report(false);
                 std::thread::sleep(Duration::from_millis(10));
             }
-            Err(_) => return Err(Unavailable),
+            Err(_) => {
+                #[cfg(test)]
+                report(true);
+                return Err(Unavailable);
+            }
         }
     }
     entry.verify()?;

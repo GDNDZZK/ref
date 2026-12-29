@@ -1097,7 +1097,7 @@ mod tests {
             _ => None,
         };
         let dir = state_dir(state).unwrap();
-        let held = dir.slot_lock().unwrap();
+        let held = dir.slot_lock(None).unwrap();
         if let Some(id) = original {
             let granted = [Some((id, bytes.clone())), None, None, None];
             assert_slot(state, dir.id(), &granted);

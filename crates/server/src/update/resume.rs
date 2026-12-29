@@ -1011,16 +1011,37 @@ enum SlotOp { Rename, Feedback, Claimed }
 type Action = Box<dyn FnOnce() -> anyhow::Result<()> + Send>;
 
 #[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LockEvent {
+    Blocked((u64, u64)), Acquired((u64, u64)), Expired((u64, u64)), OtherError,
+}
+
+// Only armed for a particular inbound worker. Keep the original lock result
+// separate from the checks *after* try_lock and from the public SLOT_ERROR.
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LockProof {
+    Lost, Verified((u64, u64)), Failed(attachments::Failure), Fence((u64, u64)),
+    Snapshot(Option<(u64, u64)>, bool), At(Step), Issue,
+}
+
+#[cfg(test)]
 #[derive(Default)]
 pub(super) struct Breakpoint(
     std::sync::Mutex<Option<(Step, Action)>>,
     std::sync::Mutex<Option<i64>>,
     std::sync::Mutex<Vec<(SlotOp, IoPoint)>>,
     std::sync::Mutex<Vec<PrefixTrace>>,
+    std::sync::Mutex<Option<std::sync::mpsc::Sender<LockEvent>>>,
+    std::sync::Mutex<Vec<LockProof>>,
 );
 
 #[cfg(test)]
 impl Breakpoint {
+    fn proof(&self, event: LockProof) {
+        if lock(&self.4).is_some() { lock(&self.5).push(event); }
+    }
+
     fn set_now(&self, at: i64) { *lock(&self.1) = Some(at); }
 
     fn now(&self) -> i64 { (*lock(&self.1)).unwrap_or_else(ref_proto::now_ms) }
@@ -1044,6 +1065,7 @@ impl Breakpoint {
     }
 
     fn hit(&self, step: Step) -> anyhow::Result<()> {
+        if matches!(step, Step::Observed | Step::Renamed) { self.proof(LockProof::At(step)); }
         if matches!(step, Step::WindowTaken | Step::PrefixWorker | Step::PrefixReturned
             | Step::MembersReady | Step::BeforeInstall(_) | Step::Installed(_)
             | Step::BeforeDispatch(_) | Step::Retiring | Step::Immediate)
@@ -1195,6 +1217,12 @@ struct PortableSlot {
 
 impl PortableSlot {
     fn open(state_dir: &Path, create: bool) -> anyhow::Result<Option<Self>> {
+        Self::open_inner(state_dir, create, #[cfg(test)] None)
+    }
+
+    fn open_inner(
+        state_dir: &Path, create: bool, #[cfg(test)] step: Option<&Breakpoint>,
+    ) -> anyhow::Result<Option<Self>> {
         match state_dir.symlink_metadata() {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 if !create {
@@ -1212,9 +1240,36 @@ impl PortableSlot {
             _ => anyhow::bail!(SLOT_ERROR),
         }
         let dir = slot(attachments::state_dir(state_dir))?;
-        let lock = slot(dir.slot_lock())?;
+        #[cfg(test)]
+        let tx = step.and_then(|s| lock(&s.4).clone());
+        #[cfg(test)]
+        let lost = std::cell::Cell::new(false);
+        #[cfg(test)]
+        let report = |id, result: &Result<(), std::fs::TryLockError>, last| {
+            use std::fs::TryLockError::WouldBlock;
+            let event = match (result, last) {
+                (Ok(()), true) => LockEvent::Acquired(id),
+                (Err(WouldBlock), false) => LockEvent::Blocked(id),
+                (Err(WouldBlock), true) => LockEvent::Expired(id),
+                _ => LockEvent::OtherError,
+            };
+            if let Some(tx) = &tx && tx.send(event).is_err() { lost.set(true); }
+        };
+        #[cfg(test)]
+        let witness: Option<&dyn Fn((u64, u64), &Result<(), std::fs::TryLockError>, bool)> =
+            if tx.is_some() { Some(&report) } else { None };
+        let held = dir.slot_lock(#[cfg(test)] witness);
+        #[cfg(test)]
+        if let Some(step) = step {
+            if lost.get() { step.proof(LockProof::Lost); }
+            step.proof(match &held {
+                Ok(file) => LockProof::Verified(file.test_id()),
+                Err(error) => LockProof::Failed(*error),
+            });
+        }
+        let lock = slot(held)?;
         let this = Self { dir, lock, published: Progress::Empty, #[cfg(test)] step: Arc::default() };
-        this.clear_fences()?;
+        this.clear_fences_inner(#[cfg(test)] step)?;
         Ok(Some(this))
     }
 
@@ -1228,7 +1283,17 @@ impl PortableSlot {
     }
 
     fn clear_fences(&self) -> anyhow::Result<()> {
-        ensure!(self.get(PENDING_FILE)?.is_none() && self.get(CLAIMED_FILE)?.is_none(), SLOT_ERROR);
+        self.clear_fences_inner(#[cfg(test)] None)
+    }
+
+    fn clear_fences_inner(&self, #[cfg(test)] step: Option<&Breakpoint>) -> anyhow::Result<()> {
+        ensure!(self.get(PENDING_FILE)?.is_none(), SLOT_ERROR);
+        let claimed = self.get(CLAIMED_FILE)?;
+        #[cfg(test)]
+        if let (Some(step), Some(file)) = (step, &claimed) {
+            step.proof(LockProof::Fence(file.test_id()));
+        }
+        ensure!(claimed.is_none(), SLOT_ERROR);
         Ok(())
     }
 
@@ -1344,6 +1409,8 @@ impl PortableSlot {
         self.clear_fences()?;
         let result = self.observe(RESULT_FILE, |_, _| {})?;
         let resume = self.observe(RESUME_FILE, normalize_legacy_nulls)?;
+        #[cfg(test)]
+        self.step.proof(LockProof::Snapshot(resume.as_ref().map(|s| s.file.test_id()), result.is_some()));
         #[cfg(test)]
         self.step.hit(Step::Observed)?;
         Ok(Pair { resume, result })
@@ -1927,6 +1994,8 @@ impl RestoreOwner {
     // failed syscall does not prove it was safe to reuse this material.
     fn mark_issued(&self) {
         self.recovery.issued.store(true, Ordering::Release);
+        #[cfg(test)]
+        self.hub.update.claim_step.proof(LockProof::Issue);
     }
 
     fn finish(&self, complete: bool) {
@@ -2018,7 +2087,7 @@ async fn restore_owned(owner: Arc<RestoreOwner>) -> anyhow::Result<()> {
     let held = owner.clone();
     let (claim, update_err) = tokio::task::spawn_blocking(move || {
         held.check()?;
-        match PortableSlot::open(&dir, false)? {
+        match PortableSlot::open_inner(&dir, false, #[cfg(test)] Some(&held.hub.update.claim_step))? {
             Some(mut slot) => {
                 #[cfg(test)]
                 { slot.step = held.hub.update.claim_step.clone(); }
@@ -3900,61 +3969,469 @@ mod tests {
         }
     }
 
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    enum Race { Smoke, Release, Exhaust, Interrupt }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum End { Win, Empty, Timeout, Interrupted, Fenced }
+
+    // No paths come from the peer. A fresh, checked and sealed invitation in
+    // the private cwd pins the round independently of the loopback connection.
+    #[derive(Serialize, Deserialize)]
+    struct Invitation {
+        race: Race,
+        reverse: bool,
+        port: u16,
+        pid: u32,
+        answer: String,
+        mid: String,
+        now: i64,
+        state: (u64, u64),
+        data: (u64, u64),
+        lock: (u64, u64),
+        original: (u64, u64),
+    }
+
+    fn race_hub(dir: &Path) -> (Arc<Hub>, w3_db::Watch) {
+        let mut opts = crate::HubOptions::new(dir.join("data"));
+        opts.home = None;
+        opts.config_dir = None;
+        opts.is_mock = true;
+        opts.config_loader = Arc::new(|_| Config::default());
+        opts.state_dir = Some(dir.into());
+        let watch = w3_db::arm(&opts.data_dir).expect("store generation");
+        let hub = Hub::new(opts);
+        #[cfg(windows)]
+        assert!(matches!(hub.update.checked_scope(), Ok(None)), "portable route");
+        assert!(hub.store.path == dir.join("data").join("ref.db") && hub.update.last_open_allowed());
+        (hub, watch)
+    }
+
+    impl Invitation {
+        fn same_slot(&self, dir: &Path, leaf: Option<&str>) {
+            let state = attachments::state_dir(dir).ok().expect("state identity");
+            let data = attachments::state_dir(&dir.join("data")).ok().expect("data identity");
+            let file = state.slot_file("update-resume.lock").ok().flatten().expect("lock file");
+            assert!(state.id() == self.state && data.id() == self.data && file.test_id() == self.lock);
+            let bytes = serde_json::to_vec(&pair(self.now).0).ok().expect("encode");
+            for name in [RESUME_FILE, RESULT_FILE, PENDING_FILE, CLAIMED_FILE] {
+                let actual = object(&state, name).ok().expect("slot read");
+                let expected = (Some(name) == leaf).then_some((self.original, bytes.clone()));
+                assert!(actual == expected, "slot changed");
+            }
+            assert!(file.verify().is_ok() && data.verify().is_ok());
+        }
+
+        fn same_store(&self, hub: &Hub) {
+            let saved = hub.store.load("ses_witness").ok().expect("store sentinel");
+            assert!(saved.info.id == "ses_witness" && saved.messages.len() == 1
+                && saved.messages[0].id == self.mid && saved.messages[0].raw_text() == "prompt"
+                && hub.sessions().is_empty(), "wrong store");
+        }
+
+        fn ends(&self, holder: bool) -> (End, End) {
+            let pair = match self.race {
+                Race::Release => (End::Win, End::Empty),
+                Race::Exhaust => (End::Win, End::Timeout),
+                Race::Interrupt => (End::Interrupted, End::Fenced),
+                Race::Smoke => unreachable!(),
+            };
+            if holder { pair } else { (pair.1, pair.0) }
+        }
+
+        fn proof(&self, hub: &Hub, end: End) {
+            use LockProof::*;
+            let mut want = vec![Verified(self.lock)];
+            match end {
+                End::Timeout => want = vec![Failed(attachments::Failure::Unavailable)],
+                End::Fenced => want.push(Fence(self.original)),
+                End::Empty => want.extend([Snapshot(None, false), At(Step::Observed)]),
+                End::Win | End::Interrupted => {
+                    want.extend([Snapshot(Some(self.original), false), At(Step::Observed),
+                        Issue, At(Step::Renamed)]);
+                    if end == End::Win { want.push(Issue); }
+                }
+            }
+            assert!(*lock(&hub.update.claim_step.5) == want, "inbound order");
+        }
+
+        fn verdict(&self, hub: &Hub, end: End) {
+            self.proof(hub, end);
+            let ops: &[SlotOp] = match end {
+                End::Win => &[SlotOp::Rename, SlotOp::Claimed],
+                End::Interrupted => &[SlotOp::Rename],
+                _ => &[],
+            };
+            for point in [IoPoint::BeforeCall, IoPoint::ReturnedOk, IoPoint::BeforeSync, IoPoint::AfterSync] {
+                assert!(calls(hub, point) == ops, "claim I/O");
+            }
+            let update = &hub.update;
+            let hard = end == End::Interrupted;
+            let before = matches!(end, End::Timeout | End::Fenced);
+            let ok = !hard && !before;
+            let status = update.status_for(true);
+            assert!(status.just_updated_from.as_deref() == (end == End::Win).then_some("1"));
+            assert!(status.error.as_deref() == (!ok).then_some(SLOT_ERROR));
+            assert!(status.phase == if ok { UpdatePhase::Idle } else { UpdatePhase::Error });
+            assert!(update.last_open_allowed() == ok && update.is_busy() == hard
+                && update.session_edit().is_ok() != hard && update.quarantined.load(Ordering::Acquire) == hard);
+            {
+                let state = lock(&update.state);
+                assert!(!state.restoring && state.restore_id.is_none() && state.restore_tail.strong_count() == 0
+                    && state.restore_notice == before.then_some(RestoreNotice::Before));
+            }
+            if hard {
+                material(hub, &pair(self.now).0, None);
+            } else {
+                assert!(lock(&update.recovery).is_none());
+            }
+            assert!(hits(hub, Step::MembersReady) == usize::from(end == End::Win));
+            let leaf = match end {
+                End::Timeout => Some(RESUME_FILE),
+                End::Interrupted | End::Fenced => Some(CLAIMED_FILE),
+                _ => None,
+            };
+            self.same_slot(hub.opts.state_dir.as_deref().expect("state"), leaf);
+        }
+    }
+
+    // Consume the real event stream exactly once. Neither an I/O error nor
+    // losing the producer before the single terminal event is an expiry.
+    fn finish_lock(hub: &Hub, rx: std::sync::mpsc::Receiver<LockEvent>, id: (u64, u64),
+        first: Option<LockEvent>, end: End) -> u32 {
+        use std::sync::mpsc::TryRecvError;
+        assert!(lock(&hub.update.claim_step.4).take().is_some());
+        let mut blocked = 0;
+        let mut events = first.into_iter().chain(rx.try_iter());
+        let last = loop {
+            let event = events.next().expect("missing terminal lock result");
+            if event != LockEvent::Blocked(id) { break event; }
+            blocked += 1;
+        };
+        assert!(last != LockEvent::OtherError, "try_lock I/O failure, not contention");
+        assert!(last == if end == End::Timeout { LockEvent::Expired(id) } else { LockEvent::Acquired(id) });
+        assert!(events.next().is_none() && matches!(rx.try_recv(), Err(TryRecvError::Disconnected)));
+        blocked
+    }
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio::time::{Instant as RaceTime, timeout_at};
+    use futures_util::FutureExt;
+    use std::panic::AssertUnwindSafe;
+
+    fn watch_lock(hub: &Hub) -> std::sync::mpsc::Receiver<LockEvent> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        assert!(lock(&hub.update.claim_step.4).replace(tx).is_none());
+        rx
+    }
+
+    async fn read_end(socket: &mut TcpStream, expected: End, contended: Option<bool>) -> anyhow::Result<()> {
+        ensure!(socket.read_u8().await? == expected as u8, "wrong peer outcome");
+        let count = socket.read_u32().await?;
+        ensure!(contended.is_none_or(|blocked| blocked == (count > 0)), "wrong peer count");
+        Ok(())
+    }
+
+    // A dropped release or timed-out gate always continues normally. Only a
+    // deliberate release of the Renamed gate injects the interruption.
+    async fn drive_claim(hub: &Arc<Hub>, invite: &Invitation, child: bool, socket: &mut TcpStream,
+        task: &mut Option<tokio::task::JoinHandle<()>>) -> anyhow::Result<()> {
+        const READY: u8 = 10;
+        const GO: u8 = 11;
+        const HELD: u8 = 12;
+        const BLOCKED: u8 = 13;
+        let dir = hub.opts.state_dir.as_deref().context("state")?;
+        invite.same_slot(dir, Some(RESUME_FILE));
+        if child { invite.same_store(hub); } // parent checked before spawn
+        let smoke = invite.race == Race::Smoke;
+        let holder = child == invite.reverse;
+        let interrupt = invite.race == Race::Interrupt;
+        let exhaust = invite.race == Race::Exhaust;
+        let rx = watch_lock(hub);
+        if child {
+            socket.write_u8(READY).await?;
+            ensure!(socket.read_u8().await? == GO);
+        } else {
+            ensure!(socket.read_u8().await? == READY);
+            socket.write_u8(GO).await?;
+        }
+        let start = |task: &mut Option<tokio::task::JoinHandle<()>>| {
+            let h = hub.clone();
+            *task = Some(tokio::spawn(async move { restore_after_update(&h).await }));
+        };
+        let mut first = None;
+        if smoke {
+            start(task);
+        } else if holder {
+            let (signal, reached) = tokio::sync::oneshot::channel();
+            let (release, gate) = std::sync::mpsc::channel();
+            let (confirm, released) = tokio::sync::oneshot::channel();
+            let step = if interrupt { Step::Renamed } else { Step::Observed };
+            hub.update.claim_step.arm(step, move || {
+                let granted = signal.send(()).is_ok() && gate.recv_timeout(WAIT).is_ok();
+                if confirm.send(granted).is_ok() && granted && interrupt {
+                    anyhow::bail!("controlled stop after rename");
+                }
+                Ok(())
+            });
+            start(task);
+            reached.await?;
+            let acquired = rx.try_recv()?;
+            ensure!(acquired == LockEvent::Acquired(invite.lock));
+            first = Some(acquired);
+            let leaf = if interrupt { CLAIMED_FILE } else { RESUME_FILE };
+            invite.same_slot(dir, Some(leaf));
+            if interrupt {
+                invite.proof(hub, End::Interrupted);
+                material(hub, &pair(invite.now).0, None);
+            } else {
+                use LockProof::*;
+                ensure!(*lock(&hub.update.claim_step.5) == [Verified(invite.lock),
+                    Snapshot(Some(invite.original), false), At(Step::Observed)]);
+                let rec = lock(&hub.update.recovery).clone().context("owner")?;
+                ensure!(!rec.issued.load(Ordering::Acquire) && lock(&rec.incoming).is_none());
+            }
+            socket.write_u8(HELD).await?;
+            ensure!(socket.read_u8().await? == BLOCKED);
+            if exhaust {
+                // Peer has checked Before, editable, zero observation and the original A.
+                read_end(socket, End::Timeout, Some(true)).await?;
+                invite.same_slot(dir, Some(RESUME_FILE));
+            }
+            release.send(()).map_err(|_| anyhow::anyhow!("lost gate"))?;
+            ensure!(released.await?, "gate expired");
+        } else {
+            ensure!(socket.read_u8().await? == HELD);
+            start(task);
+            // Poll only until the first real result. Never sleep to infer contention
+            // or wait synchronously on the runtime driving the restore.
+            let event = loop {
+                match rx.try_recv() {
+                    Ok(event) => break event,
+                    Err(std::sync::mpsc::TryRecvError::Empty) if !task.as_ref().unwrap().is_finished() => {
+                        tokio::task::yield_now().await;
+                    }
+                    _ => anyhow::bail!("missing first attempt"),
+                }
+            };
+            assert!(event != LockEvent::OtherError, "initial try_lock I/O failure");
+            ensure!(event == LockEvent::Blocked(invite.lock) && lock(&hub.update.claim_step.5).is_empty());
+            first = Some(event);
+            socket.write_u8(BLOCKED).await?;
+        }
+        let joined = task.as_mut().unwrap().await;
+        drop(task.take());
+        joined?;
+        ensure!(lock(&hub.update.claim_step.0).is_none(), "gate missed");
+        let (end, other) = if smoke {
+            if hub.update.status_for(true).just_updated_from.is_some() { (End::Win, End::Empty) }
+            else { (End::Empty, End::Win) }
+        } else {
+            invite.ends(holder)
+        };
+        let count = finish_lock(hub, rx, invite.lock, first, end);
+        ensure!(smoke || (count > 0) != holder, "wrong local count");
+        invite.verdict(hub, end);
+        socket.write_u8(end as u8).await?;
+        socket.write_u32(count).await?;
+        socket.shutdown().await?;
+        if !(holder && exhaust) {
+            read_end(socket, other, (!smoke).then_some(holder)).await?;
+        }
+        ensure!(socket.read(&mut [0]).await? == 0, "extra terminal");
+        Ok(())
+    }
+
+    // Timeout cancels only the controller. Drop its gate and socket first;
+    // never abort the public waiter and mistake a detached owner for exit.
+    async fn race_peer(hub: &Arc<Hub>, invite: &Invitation, child: bool, mut socket: TcpStream,
+        deadline: RaceTime) -> bool {
+        let mut task = None;
+        let drive = drive_claim(hub, invite, child, &mut socket, &mut task);
+        let result = AssertUnwindSafe(timeout_at(deadline, drive)).catch_unwind().await;
+        drop(socket);
+        if let Some(task) = task {
+            assert!(matches!(tokio::time::timeout(WAIT, task).await, Ok(Ok(()))), "restore did not retire");
+        }
+        drop(lock(&hub.update.claim_step.4).take());
+        matches!(result, Ok(Ok(Ok(())))) && RaceTime::now() < deadline
+    }
+
+    const RACE_SMOKE: &str = "update::resume::tests::portable_processes_have_one_winner";
+    const RACE_LOCK: &str = "update::resume::tests::portable_processes_contend_on_claim_lock";
+    const INVITE: &str = "claim-invite";
+
+    fn race_suffix(text: &str) -> bool {
+        text.len() == 32 && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    }
+
+    // --skip carries a non-test name to libtest, not a directory. No env
+    // variable (including the former barrier port) selects a child or a path.
+    async fn race_child(key: &str) -> bool {
+        let args: Vec<_> = std::env::args_os().skip(1).collect();
+        let Some(tag) = args.last().and_then(|a| a.to_str()) else { return false };
+        let Some(nonce) = tag.strip_prefix("ref-claim-child-") else { return false };
+        assert!(args.len() == 4 && args[0] == "--exact" && args[1] == key && args[2] == "--skip"
+            && race_suffix(nonce), "bad child arguments");
+        let deadline = RaceTime::now() + WAIT;
+        let dir = std::env::current_dir().ok().expect("cwd");
+        let tmp = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap().join("target/tmp");
+        let parent = dir.parent().expect("fixture");
+        assert!(parent.parent() == Some(tmp.as_path()) && parent.file_name().and_then(|s| s.to_str())
+            .and_then(|s| s.strip_prefix("ref-ops-")).is_some_and(race_suffix)
+            && dir == parent.join(tag), "wrong fixture");
+        let root = attachments::state_dir(&dir).ok().expect("private root");
+        let file = root.slot_file(INVITE).ok().flatten().expect("missing invitation");
+        let record = file.read(4096).ok().expect("invitation read");
+        let invite: Invitation = serde_json::from_slice(&record).ok().expect("invitation");
+        assert!(race_suffix(&invite.answer) && (key == RACE_SMOKE) == (invite.race == Race::Smoke)
+            && invite.pid != std::process::id() && root.id() == invite.state);
+        let socket = timeout_at(deadline, async {
+            let mut socket = TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, invite.port)).await?;
+            socket.write_all(nonce.as_bytes()).await?;
+            socket.write_u32(std::process::id()).await?;
+            let mut answer = [0; 32];
+            socket.read_exact(&mut answer).await?;
+            ensure!(answer.as_slice() == invite.answer.as_bytes() && socket.read_u32().await? == invite.pid);
+            Ok::<_, anyhow::Error>(socket)
+        }).await.ok().and_then(Result::ok).expect("parent handshake");
+        // Do not open even the Store before the live parent matches this round.
+        assert!(file.verify().is_ok() && root.verify().is_ok());
+        invite.same_slot(&dir, Some(RESUME_FILE));
+        let (hub, watch) = race_hub(&dir);
+        let passed = race_peer(&hub, &invite, true, socket, deadline).await;
+        close_generation(hub, watch).await;
+        assert!(passed, "child claim protocol");
+        true
+    }
+
+    async fn race_round(key: &str, race: Race, reverse: bool) {
+        let (root, _) = crate::ops::tests::fixture(false).await;
+        let nonce = crate::util::random_hex(32);
+        let tag = format!("ref-claim-child-{nonce}");
+        let dir = root.opts.data_dir.join(&tag);
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        assert!(builder.create(&dir).is_ok() && builder.create(dir.join("data")).is_ok());
+        let state = attachments::state_dir(&dir).ok().expect("private state");
+        let data = attachments::state_dir(&dir.join("data")).ok().expect("private data");
+        assert!(state.id().0 == data.id().0 && state.id() != data.id());
+        let active = root.task();
+        let (hub, watch) = race_hub(&dir);
+        let mid = crate::util::random_hex(32);
+        let sentinel = test_session("ses_witness", dir.to_str().expect("cwd"), SessionStatus::Idle, vec![text(&mid)]);
+        hub.store.save(sentinel.persisted());
+        assert!(hub.store.flush().is_ok());
+        let now = ref_proto::now_ms();
+        assert!(write_resume(&dir, &pair(now).0).is_ok());
+        let barrier = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await.ok().expect("loopback");
+        let invite = Invitation {
+            race, reverse, port: barrier.local_addr().ok().expect("barrier").port(),
+            pid: std::process::id(), answer: crate::util::random_hex(32), mid, now,
+            state: state.id(), data: data.id(),
+            lock: state.slot_file("update-resume.lock").ok().flatten().expect("lock").test_id(),
+            original: state.slot_file(RESUME_FILE).ok().flatten().expect("resume").test_id(),
+        };
+        invite.same_store(&hub);
+        invite.same_slot(&dir, Some(RESUME_FILE));
+        let bytes = serde_json::to_vec(&invite).ok().expect("encode");
+        let marker = state.publish_slot(INVITE, &bytes, || state.verify()).ok().expect("invitation");
+        let marker_id = marker.test_id();
+        drop(marker);
+        let deadline = RaceTime::now() + WAIT;
+        let spawn = tokio::process::Command::new(std::env::current_exe().ok().expect("test binary"))
+            .args(["--exact", key, "--skip", &tag]).current_dir(&dir).env_clear()
+            .stdin(std::process::Stdio::null()).kill_on_drop(true).spawn();
+        let Ok(mut child) = spawn else {
+            close_generation(hub, watch).await;
+            active.reaped();
+            panic!("start child");
+        };
+        let pid = child.id();
+        let run = AssertUnwindSafe(async {
+            let connected = timeout_at(deadline, async {
+                let (mut socket, peer) = barrier.accept().await?;
+                let mut challenge = [0; 32];
+                socket.read_exact(&mut challenge).await?;
+                let remote = socket.read_u32().await?;
+                ensure!(peer.ip().is_loopback() && challenge.as_slice() == nonce.as_bytes()
+                    && Some(remote) == pid && remote != invite.pid);
+                socket.write_all(invite.answer.as_bytes()).await?;
+                socket.write_u32(invite.pid).await?;
+                Ok::<_, anyhow::Error>(socket)
+            }).await;
+            let Ok(Ok(socket)) = connected else { return false };
+            race_peer(&hub, &invite, false, socket, deadline).await
+        }).catch_unwind().await;
+        drop(barrier);
+        // kill_on_drop is only a backstop. Observe an exit even on timeout,
+        // protocol failure or unwind, before closing the generation or sweeping.
+        let status = timeout_at(deadline, child.wait()).await;
+        let exited = match status {
+            Ok(Ok(status)) => status.success() && RaceTime::now() < deadline,
+            _ => {
+                let killed = child.start_kill();
+                let reaped = tokio::time::timeout(WAIT, child.wait()).await;
+                assert!(matches!(reaped, Ok(Ok(_))), "unreaped child");
+                if killed.is_err() { eprintln!("child termination failed"); }
+                false
+            }
+        };
+        drop(child);
+        close_generation(hub, watch).await;
+        let passed = run.expect("parent controller");
+        active.reaped();
+        assert!(passed && exited, "{race:?} reverse={reverse} protocol={passed} exit={exited}");
+
+        let active = root.task();
+        let (next, watch) = race_hub(&dir);
+        invite.same_store(&next);
+        let rx = watch_lock(&next);
+        let end = if race == Race::Interrupt { End::Fenced } else { End::Empty };
+        let h = next.clone();
+        let mut task = tokio::spawn(async move { restore_after_update(&h).await });
+        let joined = tokio::time::timeout(WAIT, &mut task).await;
+        if joined.is_err() {
+            assert!(matches!(tokio::time::timeout(WAIT, task).await, Ok(Ok(()))), "unreaped reopen");
+        }
+        let checked = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            assert!(matches!(joined, Ok(Ok(()))), "reopen timeout or loss");
+            assert!(finish_lock(&next, rx, invite.lock, None, end) == 0);
+            invite.verdict(&next, end);
+        }));
+        close_generation(next, watch).await;
+        active.reaped();
+        if let Err(failure) = checked { std::panic::resume_unwind(failure); }
+        // Teardown only, after both processes and the reopen have retired.
+        // Do not depend on recursive removal clearing read-only attributes.
+        let clean = |name, id, bytes: &[u8]| {
+            let file = state.slot_file(name).ok().flatten().expect("cleanup file");
+            assert!(file.test_id() == id && file.remove_seen(MAX_RESUME, &Sha256::digest(bytes).into(),
+                || state.verify()).is_ok(), "fixture cleanup");
+        };
+        clean(INVITE, marker_id, &bytes);
+        if race == Race::Interrupt {
+            clean(CLAIMED_FILE, invite.original, &serde_json::to_vec(&pair(now).0).ok().expect("encode"));
+        }
+        // The fixture owner verifies the whole tree and checks removal after
+        // the last handles (including Windows directory pins) have gone.
+        drop((state, data));
+        drop(root);
+    }
+
     #[tokio::test]
     async fn portable_processes_have_one_winner() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        use tokio::net::{TcpListener, TcpStream};
-        const PORT: &str = "REF_TEST_CLAIM_BARRIER_PORT";
-        let winner = |hub: &Hub| {
-            let status = hub.update.status_for(true);
-            assert!(status.error.is_none() && !hub.update.is_busy());
-            let won = status.just_updated_from.is_some();
-            let expected = if won { vec![SlotOp::Rename, SlotOp::Claimed] } else { vec![] };
-            assert_eq!(calls(hub, IoPoint::BeforeCall), expected);
-            assert_eq!(calls(hub, IoPoint::ReturnedOk), expected);
-            u8::from(won)
-        };
-        if let Ok(port) = std::env::var(PORT) {
-            let dir = std::env::current_dir().unwrap();
-            assert!(dir.parent().unwrap().canonicalize().unwrap() == std::env::temp_dir().canonicalize().unwrap());
-            assert!(dir.file_name().unwrap().to_string_lossy().starts_with("ref-update-resume-race-"));
-            let hub = receiver(&dir);
-            hub.store.flush().unwrap();
-            tokio::time::timeout(WAIT, async {
-                let mut socket = TcpStream::connect(("127.0.0.1", port.parse::<u16>().unwrap())).await.unwrap();
-                socket.write_u8(1).await.unwrap();
-                assert_eq!(socket.read_u8().await.unwrap(), 1);
-                restore_after_update(&hub).await;
-                socket.write_u8(winner(&hub)).await.unwrap();
-            }).await.unwrap();
-            hub.store.close().unwrap();
-            return;
+        if !race_child(RACE_SMOKE).await { race_round(RACE_SMOKE, Race::Smoke, false).await; }
+    }
+
+    #[tokio::test]
+    async fn portable_processes_contend_on_claim_lock() {
+        if race_child(RACE_LOCK).await { return; }
+        for race in [Race::Release, Race::Exhaust, Race::Interrupt] {
+            for reverse in [false, true] { race_round(RACE_LOCK, race, reverse).await; }
         }
-        let dir = temp_dir("race");
-        let hub = receiver(&dir);
-        hub.store.flush().unwrap();
-        write_resume(&dir, &pair(ref_proto::now_ms()).0).unwrap();
-        let barrier = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let mut child = tokio::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "update::resume::tests::portable_processes_have_one_winner"])
-            .env(PORT, barrier.local_addr().unwrap().port().to_string())
-            .current_dir(&dir).kill_on_drop(true).spawn().unwrap();
-        let other = tokio::time::timeout(WAIT, async {
-            let (mut socket, _) = barrier.accept().await.unwrap();
-            assert_eq!(socket.read_u8().await.unwrap(), 1);
-            socket.write_u8(1).await.unwrap();
-            let (_, result) = tokio::join!(restore_after_update(&hub), socket.read_u8());
-            assert!(child.wait().await.unwrap().success());
-            result.unwrap()
-        }).await.unwrap();
-        assert_eq!(winner(&hub) + other, 1);
-        hub.store.close().unwrap();
-        drop(hub);
-        let next = receiver(&dir);
-        restore_after_update(&next).await;
-        assert_eq!(winner(&next), 0);
-        next.store.close().unwrap();
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
