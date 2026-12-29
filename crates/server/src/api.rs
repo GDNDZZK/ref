@@ -3522,6 +3522,107 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn aliases_require_the_exact_display_projection() {
+        use MessageSource::Human;
+        for indexed in [true, false] {
+            let long = "a".repeat(crate::session::PAGE_BYTES);
+            let (hub, conn) = history_hub(&[
+                ("history-dup@2", Human, "occupied"), ("history-dup@2@1", Human, "also occupied"),
+                ("x", Human, &long), ("x", Human, "history-dup@2@2"),
+                ("history-gap@5", Human, "gap name"), ("history-gap@5@1", Human, "bad"),
+            ]);
+            assert!(hub.store.flush().is_ok());
+            {
+                let db = rusqlite::Connection::open(&hub.store.path).ok().expect("fixture");
+                if !indexed {
+                    assert!(db.execute_batch("DROP INDEX messages_id").is_ok());
+                }
+                assert!(matches!(db.execute(
+                    "UPDATE messages SET data='{' WHERE session_id='s' AND seq=5", [],
+                ), Ok(1)));
+            }
+            let snap = history_attach(&hub, &conn).await;
+            assert!(snap.start_seq == 5 && snap.total_messages == 6 && snap.messages.len() == 1
+                && snap.messages[0].id == "history-gap@5@2");
+            let before = |id: &str| messages(&hub, "s".into(), Some(id.into()), None, None, None);
+            for id in [
+                "history-gap@5", "history-gap@5@1", "history-dup@2", "history-dup@2@1",
+                "history-dup@2@0", "history-dup@2@02", "history-dup@02@2", "history-dup@+2@2",
+                "history-dup@2@2@1", "history-gap@2@2", "history-dup@6", "history-dup@2@3",
+                "history-dup@18446744073709551616", "history-gap@5@18446744073709551616", "x",
+            ] {
+                assert!(matches!(before(id).await, Err(e) if e.message == MESSAGE_GONE));
+            }
+            let pair = before("history-gap@5@2").await.ok().expect("pair");
+            assert!(pair["start_seq"] == 3 && pair["end_seq"] == 5
+                && pair["messages"][0]["id"] == "history-dup@3");
+            let large = before("history-dup@3").await.ok().expect("oversize first row");
+            assert!(large["start_seq"] == 2 && large["end_seq"] == 3
+                && large["messages"][0]["id"] == "history-dup@2@2");
+            let first = before("history-dup@2@2").await.ok().expect("first rows");
+            assert!(first["start_seq"] == 0 && first["end_seq"] == 2);
+            let forward = messages(&hub, "s".into(), None, Some(2), Some(6), None)
+                .await.ok().expect("forward");
+            assert!(forward["end_seq"] == 3 && forward["messages"] == large["messages"]);
+            let s = hub.session("s").expect("live");
+            let mut shadow = user_message(Human, "held".into(), vec![]);
+            shadow.id = "history-gap@5@2".into();
+            s.lock().handoff_queue = Some(vec![shadow].into());
+            assert!(before("history-gap@5@2").await.is_err());
+            let _ = hub.store.close();
+            let _ = std::fs::remove_dir_all(&hub.opts.data_dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn strict_undo_reinstalls_the_barrier_and_keeps_the_unique_tail() {
+        use MessageSource::{Compaction, Human};
+        let (hub, conn) = history_hub(&[
+            ("early", Human, "older"), ("x", Human, "old"), ("c", Compaction, "first"),
+            ("x", Human, "new"), ("t", Human, "tail"), ("d", Compaction, "second"),
+        ]);
+        let snap = history_attach(&hub, &conn).await;
+        assert!(snap.start_seq == 5 && snap.total_messages == 6);
+        let _ = conn.out.drain();
+        for id in ["early", "x", "c", "history-dup@3"] {
+            assert!(matches!(undo(&hub, &conn, "s".into(), Some(id.into())).await,
+                Err(e) if e.code.is_none()));
+        }
+        assert!(!conn.out.drain().into_iter().any(|f| matches!(f, ref_proto::ServerFrame::Event {
+            event: ref_proto::SessionEvent::Reset { .. }, ..
+        })));
+        assert!(get_image(&hub, &conn, "s".into(), "early:1:0".into()).await.is_ok());
+        assert!(undo(&hub, &conn, "s".into(), Some("d".into())).await.is_ok());
+        let s = hub.session("s").expect("live");
+        {
+            let st = s.lock();
+            assert!(st.history_barrier && st.window_start_seq == 4 && st.messages.len() == 1
+                && st.messages[0].id == "t" && st.text_base.id_floor() == 4);
+        }
+        assert!(matches!(undo(&hub, &conn, "s".into(), Some("t".into())).await,
+            Ok(v) if v["text"] == "tail"));
+        assert!(undo(&hub, &conn, "s".into(), None).await.is_err());
+        crate::ops::close_session(&hub, &s).await;
+        assert!(hub.session("s").is_none());
+        assert!(get_image(&hub, &conn, "s".into(), "x:1:0".into()).await.is_err());
+        assert!(get_image(&hub, &conn, "s".into(), "early:1:0".into()).await.is_ok());
+        let again = history_attach(&hub, &conn).await;
+        assert!(again.start_seq == 3 && again.total_messages == 4 && again.messages.len() == 1
+            && again.messages[0].id == "history-dup@3");
+        assert!(hub.store.flush().is_ok());
+        {
+            let db = rusqlite::Connection::open(&hub.store.path).ok().expect("fixture");
+            assert!(matches!(db.execute("DELETE FROM messages WHERE session_id='s' AND seq=1", []), Ok(1)));
+        }
+        // A fresh single-hit query alone would now grant the old ambiguous key.
+        assert!(matches!(hub.store.load_bound("s", "x", Some(4)), Ok(Some((3, _)))));
+        assert!(matches!(get_image(&hub, &conn, "s".into(), "x:1:0".into()).await,
+            Err(e) if e.message == IMAGE_GONE && e.code.is_none()));
+        let _ = hub.store.close();
+        let _ = std::fs::remove_dir_all(&hub.opts.data_dir);
+    }
+
+    #[tokio::test]
     async fn attach_and_undo_succeed_with_corrupt_history_row() {
         let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../target/tmp")
