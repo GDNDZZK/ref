@@ -1400,13 +1400,7 @@ fn db_thread(data_dir: &Path, path: &Path, rx: mpsc::Receiver<Cmd>, needs_check:
                     } else { Ok(()) };
                     answer(r, result.map_err(|_| conflict()));
                 }
-                Cmd::Load(id, r) => {
-                    let result = load_from(db, &mut cache, &id, false).and_then(|(mut p, _)| {
-                        project(&mut p.messages, text_only)?;
-                        Ok(p)
-                    });
-                    answer(r, result);
-                }
+                Cmd::Load(id, r) => answer(r, load_plain(db, &mut cache, &id, text_only)),
                 Cmd::LoadForLive(id, r) => {
                     let result = load_for_live(db, &mut cache, &id, text_only);
                     answer(r, result.map_err(|_| conflict()));
@@ -2637,6 +2631,20 @@ fn text_stamp_with(db: &Connection, sid: &str,
         visit(seq, m.as_ref())
     })?);
     Ok((TextStamp { sid: sid.into(), store, end, id_floor, seal: hash.finalize().into() }, floor))
+}
+
+// Keep the tolerant parent and message reads on one snapshot. Publish the
+// pre-projection message hashes only after projection and commit both succeed.
+fn load_plain(db: &Connection, cache: &mut HashMap<String, Cached>, id: &str, text_only: bool)
+    -> DbResult<Persisted> {
+    cache.remove(id);
+    let mut candidate = HashMap::new();
+    let tx = db.unchecked_transaction().map_err(|_| conflict())?;
+    let (mut p, _) = load_from(&tx, &mut candidate, id, false)?;
+    project(&mut p.messages, text_only)?;
+    tx.commit().map_err(|_| conflict())?;
+    cache.extend(candidate);
+    Ok(p)
 }
 
 fn load_for_live(db: &Connection, cache: &mut HashMap<String, Cached>, id: &str, text_only: bool)
