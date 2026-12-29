@@ -736,13 +736,22 @@ function addPath(side: PathSide, path: string[]): void {
 function checkBody(
   changes: readonly ConfigChange[],
   old: ScopeIndex,
+  prior: SubscriptionEdits,
+  released: ReadonlySet<string>,
   saved: ConfigDocument,
   result: ConfigDocument,
   sent?: ConfigDocument,
 ): PathSide | undefined {
+  // A retained operation owns only its exact literal path, not its aliases or descendants.
+  const owners = new Map<string, ConfigChange>()
+  for (const pin of prior.changes) {
+    const path = old.paths.get(pin.id!)
+    if (path?.length && !released.has(pin.id!)) owners.set(JSON.stringify(path), pin)
+  }
+
   const literal = new Set<string>()
   const parents = new Set<string>()
-  const located: { path: string[]; removed: boolean }[] = []
+  const located: { path: string[]; removed: boolean; revivedAdded: boolean }[] = []
   for (const row of changes) {
     const removed = row.kind === 'removed'
     let path = row.path
@@ -759,28 +768,33 @@ function checkBody(
     }
     const key = JSON.stringify(path)
     if (literal.has(key) || parents.has(key)) return
+    const owner = owners.get(key)
+    if (owner && (!row.id || row.id !== owner.id)) return
     for (let i = 1; i < path.length; i++) {
       const prefix = JSON.stringify(path.slice(0, i))
       if (literal.has(prefix)) return
       parents.add(prefix)
     }
     literal.add(key)
-    located.push({ path, removed })
+    const revivedAdded = owner?.kind === 'removed' && row.kind === 'added'
+    located.push({ path, removed, revivedAdded })
   }
 
   // Compare disjoint subtrees only. A Save already checked the whole draft.
   const live: PathSide = { exact: new Set(), prefixes: new Set() }
-  for (const { path, removed } of located) {
+  for (const { path, removed, revivedAdded } of located) {
     let scope: Scope = 'root'
     let before: ConfigNode | undefined = sent?.root
     let after: ConfigNode | undefined = result.root
     for (const key of path) {
-      if (scope === 'rules' || (after && !after.fields)) return
+      if (scope === 'rules' || (after && !after.fields) || (before && !before.fields)) return
       scope = childScope(scope, key)
       before = before?.fields?.get(key)
       after = after?.fields?.get(key)
     }
     if (removed !== (after === undefined)) return
+    // After a Remove, adding a nonempty ordinary object splits it into fresh child operations.
+    if (revivedAdded && scope !== 'rules' && after?.fields?.size) return
     if (sent && !same(before, after, scope, sent.raw, result.raw)) return
     addPath(live, path)
   }
@@ -815,8 +829,9 @@ export function matchesSavedScope(
   if (!saved || !result) return false
   const index = checkedScope(prior, known, changes, saved, result, true)
   // Only our accumulated Preview releases, not a selection rule for legacy writes.
-  if (!index || !releaseCut(index, new Set(released))) return false
-  return !!checkBody(changes, index, saved, result)
+  const previous = new Set(released)
+  if (!index || !releaseCut(index, previous)) return false
+  return !!checkBody(changes, index, prior, previous, saved, result)
 }
 
 function reviewItems(
@@ -941,7 +956,9 @@ function reviewItems(
   // redacted alias group, but only if some dynamic parent can still exist.
   const opaquePair =
     unknownTargets > reserved.size &&
-    ['provider', 'agent', 'mode', 'mcp'].some((root) => mayContainRemoval(saved, [root], index))
+    ['provider', 'agent', 'mode', 'mcp'].some(
+      (root) => !live.exact.has(groupKey([root])) && mayContainRemoval(saved, [root], index),
+    )
   if (!subtree && !opaquePair && unknownExtras + reserved.size > slots.size) return reject
   return { kind: 'confirm', hidden, visible }
 }
@@ -986,7 +1003,7 @@ export function reviewPreview(
   const priorCut = releaseCut(index, previous)
   const nextCut = releaseCut(index, next)
   if (!priorCut || !nextCut || !evidence.draft || evidence.draft.duplicate) return reject
-  const live = checkBody(preview.changes, index, saved, parsed, evidence.draft)
+  const live = checkBody(preview.changes, index, edits, next, saved, parsed, evidence.draft)
   if (!live) return reject
   if (target.kind === 'all') return next.size === ledger.size && !preview.changes.length ? apply : reject
   // Only the first conflict preview can introduce unrelated upstream edits.
