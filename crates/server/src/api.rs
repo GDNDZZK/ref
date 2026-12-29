@@ -383,9 +383,10 @@ pub async fn handle(hub: &Arc<Hub>, conn: &Arc<Conn>, req: Request) -> Reply {
             if images.iter().any(ImageData::is_stub) {
                 return Err("An attached image has no data.".into());
             }
-            reload_config(hub, &s).await;
+            let plan = reload_config(hub, &s).await;
             #[cfg(test)]
             tests::after_prompt_reload();
+            let plan = plan?;
             #[cfg(test)]
             tests::INGESTS.set(tests::INGESTS.get() + 1);
             let images = attachments::ingest(hub.store.clone(), images).await?;
@@ -393,7 +394,7 @@ pub async fn handle(hub: &Arc<Hub>, conn: &Arc<Conn>, req: Request) -> Reply {
             crate::hub::tests::pause_at("prompt-ingested");
             let msg = user_message(MessageSource::Human, text, images);
             let id = msg.id.clone();
-            let queued = crate::engine::submit_prompt(hub, &s, msg)?;
+            let queued = crate::engine::submit_prompt(hub, &s, msg, plan)?;
             Ok(json!({ "queued": queued, "message_id": id }))
         }
         Request::RemoveQueued {
@@ -462,6 +463,9 @@ pub async fn handle(hub: &Arc<Hub>, conn: &Arc<Conn>, req: Request) -> Reply {
                 editable(hub, &s, &st)?;
                 if st.cfg.model(&model).is_none() {
                     return Err(format!("Model {} is not configured.", model.key()).into());
+                }
+                if !st.model_explicit || st.info.model != model {
+                    st.invalidate_route();
                 }
                 st.info.context =
                     crate::models::context_keeping_used(&st.cfg, &model, st.info.context.used);
@@ -1876,6 +1880,9 @@ fn set_agent(hub: &Arc<Hub>, session_id: String, agent: String) -> Reply {
     }
     let old = st.info.agent.clone();
     let changed = old != agent;
+    if changed || model_changed || explicit_changed {
+        st.invalidate_route();
+    }
     if changed {
         st.info.agent = agent;
         st.system = None;
@@ -1906,6 +1913,9 @@ fn set_variant(hub: &Arc<Hub>, session_id: String, variant: Option<String>) -> R
             None => crate::models::next_variant(&list, st.info.model.variant.as_deref()),
         };
         let changed = st.info.model.variant != next;
+        if changed {
+            st.invalidate_route();
+        }
         st.info.model.variant = next;
         hub.emit_info(&st);
         (st.info.clone(), changed)
@@ -2423,29 +2433,27 @@ async fn set_cwd(hub: &Arc<Hub>, s: &Arc<Session>, path: &str) -> Result<(), Api
     if path.is_empty() {
         return Err("Usage: /cd <directory>".into());
     }
-    let (old, busy) = {
+    let (before, busy) = {
         let st = s.lock();
         editable(hub, s, &st)?;
-        (st.info.cwd.clone(), st.run.is_some())
+        (crate::ops::ticket(s, &st), st.run.is_some())
     };
+    let old = &before.cwd;
     if busy {
         return Err(BUSY_CWD.into());
     }
     let home = hub.opts.home.clone().or_else(dirs::home_dir);
     let p = crate::util::expand_home(path, home.as_deref());
-    let p = Path::new(&old).join(p);
+    let p = Path::new(old).join(p);
     let new = crate::ops::validate_cwd(&hub.effective_cwd(&p.to_string_lossy()))?;
-    if new == old {
+    if &new == old {
         return Ok(());
     }
     // Instructions (AGENTS.md), skills and project config depend on the directory.
     let cfg = crate::ops::load_config(hub, &new).await?;
     {
         let mut st = s.lock();
-        editable(hub, s, &st)?;
-        if st.info.cwd != old {
-            return Err("Session changed. Please retry.".into());
-        }
+        crate::ops::check_reload(hub, s, &st, &before)?;
         if st.run.is_some() {
             return Err(BUSY_CWD.into());
         }
@@ -2759,26 +2767,23 @@ fn filter_binaries(all: &[String], query: &str, limit: usize) -> Vec<String> {
     prefix.into_iter().chain(substring).take(limit).collect()
 }
 
-/// Reload the session config before a human prompt; invalidate the cached system prompt
-/// only when the config actually changed (keeps prompt cache hits).
-async fn reload_config(hub: &Arc<Hub>, s: &Arc<Session>) {
-    let cwd = s.lock().info.cwd.clone();
-    let cfg = match crate::ops::load_config(hub, &cwd).await {
-        Ok(cfg) => cfg,
-        Err(e) => {
-            tracing::warn!(session = %s.id, "reloading the config failed: {e}");
-            return;
-        }
+pub(crate) struct PromptPlan {
+    pub(crate) before: crate::ops::ReloadTicket,
+    pub(crate) loaded: Arc<ref_config::Config>,
+    pub(crate) changed: bool,
+}
+
+/// Prepare without changing the session. Ingestion can still fail or outlive this route.
+async fn reload_config(hub: &Arc<Hub>, s: &Arc<Session>) -> Result<PromptPlan, ApiError> {
+    let before = {
+        let st = s.lock();
+        editable(hub, s, &st)?;
+        crate::ops::ticket(s, &st)
     };
-    let mut st = s.lock();
-    if st.info.cwd != cwd || editable(hub, s, &st).is_err() {
-        return;
-    }
-    if *st.cfg != cfg {
-        st.cfg = Arc::new(cfg);
-        st.system = None;
-        hub.mcp.start_servers(&st.cfg);
-    }
+    let cfg = crate::ops::load_config_checked(hub, before.cwd.clone().into()).await?;
+    let changed = *before.cfg != cfg;
+    crate::ops::check_reload(hub, s, &s.lock(), &before)?;
+    Ok(PromptPlan { before, loaded: Arc::new(cfg), changed })
 }
 
 async fn config_info(hub: &Arc<Hub>, cwd: &str) -> Result<ServerConfigInfo, String> {
@@ -3264,11 +3269,7 @@ mod tests {
         for agent in ["other", "build"] {
             assert!(set_agent(&f.hub, f.a.id.clone(), agent.into()).is_ok());
         }
-        f.conn.out.drain();
-        let before = f.baseline();
-        let result = work.finish();
-        let unchanged = f.unchanged(before);
-        assert!(result.is_err_and(|e| e.code == Some(ref_proto::ERR_CONFIG_STALE)) && unchanged);
+        assert_stale(&f, work);
     }
 
     #[tokio::test]
@@ -3279,7 +3280,208 @@ mod tests {
         let result = handle(&f.hub, &f.conn, req).await;
         f.check_return();
         assert_eq!(INGESTS.get(), 1);
+        assert!(result.is_err_and(|e| e.message == Failure::Invalid.message()) && f.unchanged(before));
+    }
+
+    fn assert_stale(f: &ReloadFixture, work: crate::hub::tests::Paused<Reply>) {
+        f.conn.out.drain();
+        let before = f.baseline();
+        let result = work.finish();
+        let unchanged = f.unchanged(before);
+        assert!(result.is_err_and(|e| e.code == Some(ref_proto::ERR_CONFIG_STALE)) && unchanged);
+    }
+
+    #[tokio::test]
+    async fn prompt_variant_aba() {
+        let f = reload_fixture(false).await;
+        let work = after_ingest(&f, vec![]);
+        for variant in ["extra", ""] {
+            assert!(set_variant(&f.hub, f.a.id.clone(), Some(variant.into())).is_ok());
+        }
+        assert_stale(&f, work);
+    }
+
+    #[tokio::test]
+    async fn prompt_model_and_explicit_changes() {
+        for name in ["test/first", "test/second"] {
+            let f = reload_fixture(false).await;
+            let work = after_ingest(&f, vec![]);
+            let req = Request::SetModel {
+                session_id: f.a.id.clone(), model: ref_proto::ModelRef::parse(name).unwrap(),
+            };
+            assert!(handle(&f.hub, &f.conn, req).await.is_ok());
+            assert!(f.a.lock().model_explicit);
+            assert_stale(&f, work);
+        }
+    }
+
+    #[tokio::test]
+    async fn prompt_cwd_aba() {
+        let f = reload_fixture(false).await;
+        let work = after_ingest(&f, vec![]);
+        let cwd = f.a.info().cwd;
+        assert!(std::fs::create_dir(Path::new(&cwd).join("next")).is_ok());
+        for path in ["next", ".."] {
+            assert!(set_cwd(&f.hub, &f.a, path).await.is_ok());
+        }
+        assert!(f.a.info().cwd == cwd);
+        assert_stale(&f, work);
+    }
+
+    #[tokio::test]
+    async fn prompt_cannot_replace_newer_config() {
+        let f = reload_fixture(false).await;
+        let work = after_ingest(&f, vec![]);
+        f.source.lock().unwrap().warnings.push("D2".into());
+        assert!(crate::ops::reload_all(&f.hub, None).await.is_ok());
+        assert!(f.a.lock().cfg.warnings == ["D1", "D2"]);
+        assert_stale(&f, work);
+    }
+
+    #[tokio::test]
+    async fn prompt_cannot_follow_reopened_id() {
+        let mut f = reload_fixture(true).await;
+        let old = f.a.clone();
+        let work = after_ingest(&f, vec![]);
+        assert!(handle(&f.hub, &f.conn, Request::Close { session_id: old.id.clone() }).await.is_ok());
+        assert!(handle(&f.hub, &f.conn, attach_req(&old, true)).await.is_ok());
+        f.a = f.hub.session(&old.id).expect("reopened");
+        assert!(!Arc::ptr_eq(&f.a, &old));
+        f.conn.out.drain();
+        let before = f.baseline();
+        let result = work.finish();
         assert!(result.is_err() && f.unchanged(before));
+        let st = old.lock();
+        assert!(st.closed && st.messages.len() == 1 && st.queue.is_empty() && st.last_run_id.is_none());
+    }
+
+    #[tokio::test]
+    async fn prompt_equal_config_still_checks_reservation() {
+        let f = reload_fixture(false).await;
+        *f.source.lock().unwrap() = (*f.a.lock().cfg).clone();
+        let before = f.baseline();
+        let mut work = Box::pin(handle(&f.hub, &f.conn, prompt_req(&f.a, vec![])));
+        let close = f.reserve_during_read(&mut work).await;
+        CLOSE.set(Some(close));
+        let result = work.await;
+        assert!(CLOSE.take().is_none());
+        assert!(result.is_err_and(|e| e.message == BUSY) && f.unchanged(before));
+        assert_eq!(INGESTS.get(), 0);
+    }
+
+    #[tokio::test]
+    async fn prompt_late_conflict_does_not_install() {
+        let f = reload_fixture(false).await;
+        let work = after_ingest(&f, vec![]);
+        f.a.lock().text_base.mark_conflict();
+        f.probe.reached(crate::ops::tests::Point::WatchDone, 1).await;
+        f.conn.out.drain();
+        let before = f.baseline();
+        let result = work.finish();
+        assert!(result.is_err_and(|e| e.message == crate::ops::SAVE_CONFLICT) && f.unchanged(before));
+    }
+
+    #[tokio::test]
+    async fn prompt_handoff_precedes_read() {
+        let f = reload_fixture(false).await;
+        let fence = f.hub.update.settle_edits().await;
+        let blocked = f.hub.update.session_edit().err().expect("handoff");
+        let result = handle(&f.hub, &f.conn, prompt_req(&f.a, vec![])).await;
+        drop(fence);
+        assert!(result.is_err_and(|e| e.message == blocked));
+        assert_eq!(f.probe.count(crate::ops::tests::Point::ConfigWait), 0);
+        assert_eq!(INGESTS.get(), 0);
+    }
+
+    #[tokio::test]
+    async fn prompt_load_failure() {
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp")
+            .join(format!("ref-prompt-{}", crate::util::random_hex(8)));
+        let root = dir.join("settings");
+        assert!(std::fs::create_dir_all(&root).is_ok());
+        let root = dunce::canonicalize(root).ok().expect("settings");
+        let mut opts = crate::HubOptions::new(dir.clone());
+        opts.home = None;
+        opts.config_dir = Some(root.clone());
+        let interrupt = Arc::new(AtomicBool::new(false));
+        opts.config_loader = {
+            let flag = interrupt.clone();
+            Arc::new(move |_| {
+                assert!(!flag.load(SeqCst), "synthetic worker failure");
+                ref_config::Config::default()
+            })
+        };
+        let hub = Hub::new(opts);
+        let s = crate::ops::tests::new_live(&hub).await;
+        let conn = hub.add_conn();
+        conn.lock().hello = true;
+        conn.lock().watch_all = true;
+        let cfg = s.lock().cfg.clone();
+        let mcp = hub.mcp.counts();
+        let manifest = root.join(ref_config::PROFILES_FILE);
+        assert!(std::fs::write(&manifest, b"{").is_ok());
+        let bad = handle(&hub, &conn, prompt_req(&s, vec![])).await;
+        assert!(bad.is_err_and(|e| e.code == Some(ref_proto::ERR_CONFIG_UNAVAILABLE)
+            && !e.message.contains(root.to_string_lossy().as_ref())));
+        assert!(std::fs::remove_file(manifest).is_ok());
+        interrupt.store(true, SeqCst);
+        let failed = handle(&hub, &conn, prompt_req(&s, vec![])).await;
+        assert!(failed.is_err_and(|e| e.code == Some(ref_proto::ERR_CONFIG_UNAVAILABLE)
+            && e.message == "Config loading was interrupted."));
+        assert_eq!(INGESTS.get(), 0);
+        assert_eq!(hub.mcp.counts(), mcp);
+        assert!(conn.out.drain().iter().all(|f| matches!(f, ref_proto::ServerFrame::Sessions { .. })));
+        assert!(hub.config_files_lock.try_lock().is_ok());
+        {
+            let st = s.lock();
+            assert!(Arc::ptr_eq(&cfg, &st.cfg) && st.last_run_id.is_none()
+                && st.queue.is_empty() && st.messages.is_empty() && !st.title_started);
+        }
+        assert!(hub.store.close().is_ok());
+        drop((conn, s, hub));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn prompt_explicit_retry_queues_once_and_equal_reload_keeps_cache() {
+        let f = reload_fixture(true).await;
+        let (release, wait) = tokio::sync::oneshot::channel::<()>();
+        crate::engine::start_custom_run(&f.hub, &f.a, move |_, _, _| async move {
+            let _ = wait.await;
+        }).unwrap();
+        let old = f.a.info();
+        let close = paused_close(&f.hub, &f.a);
+        let result = handle(&f.hub, &f.conn, prompt_req(&f.a, vec![])).await;
+        assert!(close.finish().is_err_and(|e| e.contains("foreground session")));
+        assert!(result.is_err_and(|e| e.message == BUSY));
+        assert_eq!(f.probe.count(crate::ops::tests::Point::ConfigWait), 0);
+        assert_eq!(INGESTS.get(), 0);
+        // Keep the synthetic run paused; no title or provider work in this fixture.
+        f.a.lock().title_started = true;
+        let mut starts = f.hub.mcp.counts()[1];
+        let mut last = None;
+        for i in 1..=2 {
+            let result = handle(&f.hub, &f.conn, prompt_req(&f.a, vec![])).await.ok().expect("accepted");
+            let mut st = f.a.lock();
+            assert!(result["queued"] == true && st.queue.len() == i
+                && result["message_id"] == st.queue.back().unwrap().id);
+            assert!(st.info.agent == old.agent && st.info.model == old.model && !st.model_explicit);
+            assert!(st.cfg.model != Some(old.model.clone()));
+            if let Some((epoch, cfg)) = last.take() {
+                assert!(Arc::ptr_eq(&epoch, &st.route_epoch) && Arc::ptr_eq(&cfg, &st.cfg));
+                assert!(st.system.as_ref().is_some_and(|s| s.len() == 1 && s[0] == "retained"));
+            } else {
+                starts += 1;
+                assert!(st.system.is_none());
+                st.system = Some(vec!["retained".into()]);
+                last = Some((st.route_epoch.clone(), st.cfg.clone()));
+            }
+            assert_eq!(f.hub.mcp.counts()[1], starts);
+        }
+        f.hub.shutdown.cancel();
+        let _ = release.send(());
+        assert!(crate::engine::wait_idle(&f.a, crate::ops::SESSION_STOP_WAIT).await);
     }
 
     #[tokio::test]

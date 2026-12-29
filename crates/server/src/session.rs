@@ -62,6 +62,8 @@ pub struct SessionState {
     /// Tools allowed for the rest of the session ("always").
     pub always: HashSet<String>,
     pub cfg: Arc<Config>,
+    /// Held by in-flight reloads so changing a selection back cannot revive a plan.
+    pub(crate) route_epoch: Arc<()>,
     /// Cached system prompt parts (kept byte-identical between requests).
     pub system: Option<Vec<String>>,
     /// must_report: whether the session has reported since the last relevant user input.
@@ -126,6 +128,7 @@ impl Session {
                 pending_delay: None,
                 always: HashSet::new(),
                 cfg,
+                route_epoch: Arc::new(()),
                 system: None,
                 reported,
                 reminders: 0,
@@ -205,6 +208,10 @@ pub(crate) enum MidLocation {
 }
 
 impl SessionState {
+    pub(crate) fn invalidate_route(&mut self) {
+        self.route_epoch = Arc::new(());
+    }
+
     /// Local index of the first message outside the frozen physical prefix.
     pub(crate) fn writable_from(&self) -> Option<usize> {
         let offset = self.text_base.floor().saturating_sub(self.window_start_seq);

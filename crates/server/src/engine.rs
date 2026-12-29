@@ -111,17 +111,27 @@ fn live(hub: &Hub, s: &Arc<Session>, st: &SessionState) -> bool {
         && hub.session(&s.id).is_some_and(|now| Arc::ptr_eq(&now, s))
 }
 
-/// Ingestion can race close/reopen. Do not deliver to a detached session.
+/// Commit the prepared config and the human message under the same live session lock.
 pub(crate) fn submit_prompt(
     hub: &Arc<Hub>,
     s: &Arc<Session>,
     msg: Message,
-) -> Result<bool, String> {
+    plan: crate::api::PromptPlan,
+) -> Result<bool, crate::api::ApiError> {
     let queued = {
         let mut st = s.lock();
-        crate::api::editable(hub, s, &st).map_err(|e| e.message)?;
+        crate::ops::check_reload(hub, s, &st, &plan.before)?;
+        if plan.changed {
+            st.cfg = plan.loaded;
+            st.system = None;
+            st.invalidate_route();
+        }
         crate::goal::remember_fresh_text(&mut st, &msg);
-        submit_locked(hub, s, &mut st, msg)
+        let queued = submit_locked(hub, s, &mut st, msg);
+        if plan.changed {
+            hub.mcp.start_servers(&st.cfg);
+        }
+        queued
     };
     crate::ops::persist(hub, s);
     Ok(queued)

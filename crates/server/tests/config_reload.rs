@@ -705,7 +705,9 @@ async fn prompt_hot_swap_enforces_read() {
         }).await;
         wait_idle(&s).await;
         let history = messages(&s);
-        let human: Vec<_> = history.iter().filter(|msg| msg.source == MessageSource::Human).collect();
+        let human: Vec<_> = history.iter().filter(|msg| {
+            msg.role == ref_proto::Role::User && msg.source == MessageSource::Human
+        }).collect();
         assert!(result["queued"] == false && human.len() == 1 && result["message_id"] == human[0].id);
         let requests = m.bodies();
         assert_eq!(requests.len(), 1 + usize::from(expected.is_some()));

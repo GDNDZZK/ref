@@ -1,12 +1,14 @@
 //! Session-level operations shared by the request API and the peer tools:
 //! create / load / close / persist.
 
+use crate::api::ApiError;
 use crate::hub::{Conn, Hub, SidIntent, SidLease};
 use crate::session::{Session, SessionState, cancel_unfinished};
 use crate::store::{SaveWait, TextBase};
 use crate::update::SessionEdit;
 use ref_config::Config;
 use ref_proto::{HistoryChange, ModelRef, SessionEvent, SessionGoal, SessionInfo, SessionStatus};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 #[cfg(test)]
@@ -87,6 +89,16 @@ pub(crate) async fn load_config(hub: &Arc<Hub>, cwd: &str) -> Result<Config, Str
 async fn load_config_in(
     hub: &Arc<Hub>, cwd: &str, attach: Option<&Conn>,
 ) -> Result<Config, String> {
+    load_checked_in(hub, Path::new(cwd), attach).await.map_err(|e| e.message)
+}
+
+pub(crate) async fn load_config_checked(hub: &Arc<Hub>, cwd: PathBuf) -> Result<Config, ApiError> {
+    load_checked_in(hub, &cwd, None).await
+}
+
+async fn load_checked_in(
+    hub: &Arc<Hub>, cwd: &Path, attach: Option<&Conn>,
+) -> Result<Config, ApiError> {
     check_attach(hub, attach)?;
     #[cfg(test)]
     if let Some(p) = hub.w3_probe.get() { p.hit(Point::ConfigWait); }
@@ -94,20 +106,19 @@ async fn load_config_in(
     check_attach(hub, attach)?;
     let kill = attach.map(|c| c.kill.clone());
     let hub = hub.clone();
-    let cwd = cwd.to_string();
+    let cwd = cwd.to_owned();
     tokio::task::spawn_blocking(move || {
         // Dropping the waiter cannot stop recovery already running on this worker.
         let _guard = guard;
         if let Some(kill) = kill && (kill.is_cancelled() || hub.shutdown.is_cancelled()) {
             return Err("Connection closed.".into());
         }
-        let result = hub.try_load_config(std::path::Path::new(&cwd));
+        let result = hub.try_load_config(&cwd);
         #[cfg(test)]
         if let Some(p) = hub.w3_probe.get() { p.pause_blocking(Point::ConfigWork); }
         result
     }).await
-    .map_err(|_| "Config loading was interrupted.".to_string())?
-    .map_err(|e| e.message)
+    .map_err(|_| ApiError::coded(ref_proto::ERR_CONFIG_UNAVAILABLE, "Config loading was interrupted."))?
 }
 
 /// The requested agent if usable, else the config default, else the first visible agent.
@@ -245,6 +256,49 @@ const SESSION_GONE: &str = "Session is no longer available.";
 
 pub(crate) fn registered(hub: &Hub, s: &Session) -> bool {
     hub.session(&s.id).is_some_and(|now| std::ptr::eq(&*now, s))
+}
+
+/// A route snapshot, not a reservation or authority to load a replacement session.
+pub(crate) struct ReloadTicket {
+    session: Arc<Session>,
+    epoch: Arc<()>,
+    pub(crate) cfg: Arc<Config>,
+    pub(crate) cwd: String,
+    agent: String,
+    model: ModelRef,
+    explicit: bool,
+}
+
+pub(crate) fn ticket(s: &Arc<Session>, st: &SessionState) -> ReloadTicket {
+    ReloadTicket {
+        session: s.clone(),
+        epoch: st.route_epoch.clone(),
+        cfg: st.cfg.clone(),
+        cwd: st.info.cwd.clone(),
+        agent: st.info.agent.clone(),
+        model: st.info.model.clone(),
+        explicit: st.model_explicit,
+    }
+}
+
+fn matches_reload(s: &Arc<Session>, st: &SessionState, t: &ReloadTicket) -> bool {
+    Arc::ptr_eq(s, &t.session)
+        && Arc::ptr_eq(&st.route_epoch, &t.epoch)
+        && Arc::ptr_eq(&st.cfg, &t.cfg)
+        && st.info.cwd == t.cwd
+        && st.info.agent == t.agent
+        && st.info.model == t.model
+        && st.model_explicit == t.explicit
+}
+
+pub(crate) fn check_reload(
+    hub: &Hub, s: &Arc<Session>, st: &SessionState, t: &ReloadTicket,
+) -> Result<(), ApiError> {
+    crate::api::editable(hub, s, st)?;
+    if !matches_reload(s, st, t) {
+        return Err(ApiError::coded(ref_proto::ERR_CONFIG_STALE, "Session changed. Please retry."));
+    }
+    Ok(())
 }
 
 /// Check only under the source session lock.
@@ -507,6 +561,7 @@ impl Drop for CloseDraft {
         let mut st = self.session.lock();
         if st.closed && Arc::ptr_eq(&self.base, &st.text_base) {
             st.closed = false;
+            st.invalidate_route();
             st.info.closed_at = self.previous;
             self.base.mark_conflict();
             if st.info.attached != self.attached
@@ -592,6 +647,7 @@ async fn close_inner(
         };
         let previous = st.info.closed_at;
         st.closed = true;
+        st.invalidate_route();
         st.info.closed_at = Some(ref_proto::now_ms());
         snapshot.info.closed_at = st.info.closed_at;
         let info = snapshot.info.clone();
@@ -644,6 +700,7 @@ pub(crate) fn finish_close_owned(
         return Err(SESSION_GONE.into());
     }
     st.closed = true;
+    st.invalidate_route();
     st.info.closed_at = Some(at);
     hub.retire_locked(s, owner)
 }
@@ -775,6 +832,7 @@ pub(crate) fn apply_reloaded_config(
     st.info.context =
         crate::models::context_keeping_used(&new_cfg, &st.info.model, st.info.context.used);
     st.cfg = Arc::new(new_cfg);
+    st.invalidate_route();
     st.system = None;
 
     if let Some(old_agent) = switched_from {
@@ -1034,6 +1092,14 @@ pub(crate) mod tests {
         pub reads: Arc<AtomicUsize>,
         pub denied: Arc<AtomicUsize>,
         pub probe: Arc<Probe>,
+    }
+
+    impl Drop for ReloadFixture {
+        fn drop(&mut self) {
+            self.hub.shutdown.cancel();
+            let _ = self.hub.store.close();
+            let _ = std::fs::remove_dir_all(&self.hub.opts.data_dir);
+        }
     }
 
     pub(crate) async fn reload_fixture(batch: bool) -> ReloadFixture {
