@@ -1645,17 +1645,35 @@ describe('History virtual scrolling and pagination', () => {
       checked_at: 1760000120000,
       just_updated_from: null,
     }
+    for (const [next, label] of [
+      [available, 'Update available: 0.2.8'],
+      [{ ...available, latest_version: null, can_apply_update: false }, 'Update available'],
+      [
+        { ...available, phase: 'downloading', downloaded_bytes: 50, total_bytes: 100 },
+        'Update available: 0.2.8',
+      ],
+    ] as const) {
+      update.handleUpdateStatus(next)
+      await nextTick()
+      expect(labels()).toEqual([label, 'Reload configuration', 'Configuration (ref.json)', 'Settings'])
+
+      const button = wrapper.get('.footer-actions button.update-action')
+      expect(button.attributes('title')).toBe(button.attributes('aria-label'))
+      expect(button.findAll('svg')).toHaveLength(1)
+      expect(button.findAll('.update-dot')).toHaveLength(1)
+      const glyph = button.get('.update-glyph')
+      expect(glyph.get('[data-icon="info-16"]').attributes('aria-hidden')).toBe('true')
+      expect(glyph.get('.update-dot').attributes('aria-hidden')).toBe('true')
+    }
+
+    update.handleUpdateStatus({ ...available, has_update: false })
+    await nextTick()
+    expect(wrapper.find('.footer-actions .update-action').exists()).toBe(false)
+    expect(labels()).toEqual(['Reload configuration', 'Configuration (ref.json)', 'Settings'])
+
     update.handleUpdateStatus(available)
     await nextTick()
-    expect(wrapper.find('.footer-actions .update-action .update-dot').exists()).toBe(true)
-    expect(labels()).toEqual([
-      'Update available: 0.2.8',
-      'Reload configuration',
-      'Configuration (ref.json)',
-      'Settings',
-    ])
-
-    await wrapper.get('.footer-actions .update-action button').trigger('click')
+    await wrapper.get('.footer-actions button.update-action').trigger('click')
     expect(dialogs.current).toEqual({ kind: 'update' })
   })
 
