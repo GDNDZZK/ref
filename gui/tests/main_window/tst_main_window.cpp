@@ -1413,6 +1413,8 @@ private slots:
 	void configResetBranchUndoRedo();
 	void configSaveExitContinuation_data();
 	void configSaveExitContinuation();
+	void configSaveInstallTail_data();
+	void configSaveInstallTail();
 	void configUnsentSaveCancelsContinuation();
 	void configWrongReceiptCancelsContinuation();
 	void configExtraResetNeedsConsent();
@@ -14621,6 +14623,296 @@ void TestMainWindow::configSaveExitContinuation()
 		QVERIFY(dialog && dialog == current() && !dialog->property("creatingNew").toBool());
 		QVERIFY(!e->isBusy() && !e->isDirty() && f.warnings.isEmpty());
 	}
+}
+
+void TestMainWindow::configSaveInstallTail_data()
+{
+	QTest::addColumn<QString>("scenario");
+	for(const auto* name : {"get-tail", "activate-tail", "install-edit", "exit-point", "saved-history"})
+		QTest::newRow(name) << QString::fromLatin1(name);
+}
+
+void TestMainWindow::configSaveInstallTail()
+{
+	QFETCH(QString, scenario);
+	using Editor = workspace::ConfigEditorController;
+	ConfigWindow f;
+	auto* e = f.workspace->configEditor();
+	const bool get = scenario == "get-tail"_L1, activate = scenario == "activate-tail"_L1;
+	const bool tail = get || activate, edit = scenario == "install-edit"_L1;
+	const bool point = scenario == "exit-point"_L1, history = scenario == "saved-history"_L1;
+	const auto file = u"ref.json"_s, raw = uR"({"model":"p/a","delay":2})"_s;
+	const auto read = u"get_config_files"_s, select = u"select_config_file"_s;
+	const auto write = u"save_config_file"_s, preview = u"preview_config_reset"_s;
+	const auto answer = f.fake.onRequest;
+	QList<QJsonObject> held, expected;
+	QPointer<QQuickItem> dialog, save;
+	const auto original = [&] {
+		return dialog && f.workspace->dialog() == "config"_L1 && dialog == findItem(f.window->contentItem(), [](auto* item) {
+			return item->objectName() == "configDialog"_L1;
+		});
+	};
+	const auto action = [&] {
+		return dialog ? f.engine.newQObject(dialog.data()).property(u"continueAfterSave"_s) : QJSValue();
+	};
+	const auto pending = [&] {
+		return dialog ? f.engine.newQObject(dialog.data()).property(u"pendingDirtyAction"_s) : QJSValue();
+	};
+	const auto isAction = [](const QJSValue& value, const QString& type) {
+		return value.isObject() && value.property(u"type"_s).toString() == type;
+	};
+	const auto ready = [&] {
+		return e->selectedFile() == file && e->isSelectedFileActive() && e->isSelectedFileSubscribed() && e->canEdit()
+			&& e->editStatus() == "ready"_L1 && e->mode() == "visual"_L1 && e->errorText().isEmpty() && e->parseError().isEmpty();
+	};
+	const auto clean = [&] {
+		return ready() && !e->isDirty() && !e->canUndoReset() && !e->canRedoReset();
+	};
+	const auto saving = [&] { return e->isSaving() && !e->isLoading() && e->resetReview().isEmpty(); };
+	const auto delay = [&] { return e->valueAt({u"delay"_s}).toInt(); };
+	QString trace, sent;
+	int closed = 0, launch = 0, beforeRead = 0;
+	quint64 draft = 0, readDraft = 0;
+	bool started = false, readStarted = false, readInstalled = false, clicked = false;
+	bool edited = false, clearedHistory = false;
+	struct Publication
+	{
+		int revision;
+		quint64 version;
+		bool saving, dirty, clean, hasNew, cleared, creating;
+	};
+	QList<Publication> files, env;
+	const auto snapshot = [&] {
+		return Publication{e->revision(), e->draftSerial(), saving(), e->isDirty(), clean(), isAction(action(), u"new"_s),
+		                   action().isNull(), dialog && dialog->property("creatingNew").toBool()};
+	};
+	QObject observer;
+	QMetaObject::Connection exit, install, terminal;
+	const auto cleanup = qScopeGuard([&] {
+		disconnect(e, nullptr, &observer, nullptr);
+		disconnect(f.workspace.get(), nullptr, &observer, nullptr);
+		f.fake.onRequest = answer;
+	});
+	// This control must see the installed action before the QML saved listener.
+	if(history)
+	{
+		terminal = connect(e, &Editor::saved, &observer, [&] {
+			disconnect(terminal);
+			if(!original() || !clean() || e->isBusy() || e->rawText() != sent || e->revision() != launch + 1
+			   || e->draftSerial() != draft + 1 || !isAction(action(), u"new"_s))
+				return;
+			e->clearResetHistory();
+			clearedHistory = action().isNull() && clean() && e->rawText() == sent && e->revision() == launch + 1
+				&& e->draftSerial() == draft + 2;
+		}, Qt::DirectConnection);
+	}
+	if(get)
+		f.stub.configChanges = {configPin(u"model"_s)};
+	f.open(raw);
+	QVERIFY(!QTest::currentTestFailed() && f.dialog);
+	dialog = f.dialog;
+	QVERIFY(original() && clean() && !e->isBusy() && e->rawText() == raw && e->subscriptionChanges().size() == int(get));
+	QVERIFY(action().isNull() && pending().isNull());
+	save = f.item(u"configDirtySaveButton"_s);
+	QVERIFY(save);
+	QSignalSpy creating(dialog.data(), SIGNAL(creatingNewChanged()));
+	QVERIFY(creating.isValid());
+	connect(f.workspace.get(), &Workspace::dialogChanged, &observer, [&] {
+		if(f.workspace->dialog().isEmpty())
+			++closed;
+	}, Qt::DirectConnection);
+	connect(e, &Editor::busyStateChanged, &observer, [&] {
+		trace += e->isSaving() ? (e->isLoading() ? u'X' : u'S') : e->isLoading() ? u'L' : u'-';
+	}, Qt::DirectConnection);
+	connect(e, &Editor::filesChanged, &observer, [&] { trace += u'F'; files.append(snapshot()); }, Qt::DirectConnection);
+	connect(e, &Editor::envStatusChanged, &observer, [&] { trace += u'E'; env.append(snapshot()); }, Qt::DirectConnection);
+	connect(e, &Editor::saved, &observer, [&] { trace += u'+'; }, Qt::DirectConnection);
+	connect(e, &Editor::saveFailed, &observer, [&] { trace += u'!'; }, Qt::DirectConnection);
+	connect(e, &Editor::toastRequested, &observer, [&](const QString& level) { trace += level == "info"_L1 ? u'i' : u'?'; }, Qt::DirectConnection);
+
+	const auto base = f.fake.requests().size();
+	const auto packets = [&] {
+		QList<QJsonObject> result;
+		for(const auto& r : f.fake.requests().mid(base))
+		{
+			const auto op = r.value(u"op"_s).toString();
+			if(op == preview || op == read || op == select || op == write)
+				result.append(r);
+		}
+		return result;
+	};
+	const auto receive = [&](const QString& op) {
+		if(held.size() != 1)
+			return false;
+		const auto& r = held.first();
+		if(!r.contains(u"id"_s) || r.value(u"op"_s) != op || r.value(u"file"_s) != file)
+			return false;
+		for(const auto& previous : std::as_const(expected))
+			if(r.value(u"id"_s) == previous.value(u"id"_s))
+				return false;
+		expected.append(r);
+		return packets() == expected;
+	};
+	f.fake.onRequest = [&](const QJsonObject& r) {
+		const auto op = r.value(u"op"_s).toString();
+		if(op == read || op == select || op == write)
+			held.append(r);
+		else
+			answer(r);
+	};
+	// Get-tail takes over A; exit-point takes over B. Observe the rising edge too.
+	if(get || point)
+	{
+		exit = connect(e, &Editor::busyStateChanged, &observer, [&] {
+			if(e->isSaving())
+			{
+				started = true;
+				return;
+			}
+			if(!started)
+				return;
+			disconnect(exit);
+			beforeRead = e->revision();
+			readDraft = e->draftSerial();
+			if(trace != "SFE-"_L1 || !clean() || e->isBusy() || beforeRead != launch + 1 || readDraft != draft + 1
+			   || e->rawText() != sent || (get && !e->subscriptionChanges().isEmpty()))
+				return;
+			e->loadFile(file);
+			readStarted = e->isLoading() && !e->isSaving();
+		}, Qt::DirectConnection);
+	}
+	if(get)
+	{
+		const auto revision = f.stub.configRevision();
+		auto* button = f.item(u"generalModelRow_reset"_s);
+		QVERIFY(button && QMetaObject::invokeMethod(button, "clicked"));
+		QTRY_VERIFY(e->canUndoReset() && e->isDirty() && !e->isBusy());
+		QVERIFY(ready() && e->rawText() == raw && trace == "L-"_L1);
+		trace.clear();
+		expected = packets();
+		QCOMPARE(expected.size(), 1);
+		const auto p = expected.first();
+		QVERIFY(p.contains(u"id"_s) && p.value(u"op"_s) == preview && p.value(u"file"_s) == file && p.value(u"content"_s) == raw);
+		QVERIFY(p.value(u"expected_revision"_s) == revision && p.value(u"release_ids"_s).isArray() && p.value(u"release_ids"_s).toArray().isEmpty());
+		QVERIFY(p.value(u"target"_s).toObject().value(u"ids"_s).toArray() == QJsonArray{u"pin-model"_s});
+		QVERIFY(QMetaObject::invokeMethod(dialog.data(), "requestClose") && isAction(pending(), u"close"_s));
+		QTRY_VERIFY(save && save->isVisible() && save->isEnabled() && save->width() > 0 && save->height() > 0);
+		launch = e->revision();
+		draft = e->draftSerial();
+		sent = raw;
+		QTest::mouseClick(f.window, Qt::LeftButton, Qt::NoModifier, save->mapToScene(save->boundingRect().center()).toPoint());
+		QTRY_VERIFY(!held.isEmpty());
+		QVERIFY(receive(write) && saving() && isAction(action(), u"close"_s) && pending().isNull());
+		const auto a = held.takeFirst();
+		QVERIFY(a.value(u"content"_s) == raw && a.value(u"expected_revision"_s) == revision);
+		QVERIFY(a.value(u"release_ids"_s).toArray() == QJsonArray{u"pin-model"_s});
+		answer(a);
+		QTRY_VERIFY(!e->isSaving());
+		QVERIFY(readStarted && f.stub.configRevision() != revision);
+	}
+	const auto startB = [&] {
+		e->setValueAt({u"delay"_s}, 8);
+		launch = e->revision();
+		draft = e->draftSerial();
+		sent = e->rawText();
+		const QVariant next = QVariantMap{{u"type"_s, u"new"_s}};
+		clicked = original() && ready() && e->isDirty() && delay() == 8 && dialog->property("canSave").toBool()
+			&& QMetaObject::invokeMethod(dialog.data(), "guardOrRun", Q_ARG(QVariant, next)) && isAction(pending(), u"new"_s)
+			&& save && save->isVisible() && save->isEnabled() && QMetaObject::invokeMethod(save.data(), "clicked")
+			&& isAction(action(), u"new"_s) && pending().isNull() && saving();
+	};
+	if(activate)
+	{
+		beforeRead = e->revision();
+		readDraft = e->draftSerial();
+		e->activateProfile(file);
+	}
+	if(tail)
+	{
+		QTRY_VERIFY(!held.isEmpty());
+		QVERIFY(receive(get ? read : select) && original() && action().isNull() && !closed && creating.isEmpty());
+		QVERIFY(get ? (trace == "SFE-L"_L1 && e->isLoading() && !e->isSaving()) : (trace == "S"_L1 && saving()));
+		QCOMPARE(files.size(), int(get));
+		install = connect(e, &Editor::draftEditsChanged, &observer, [&, startB] {
+			disconnect(install);
+			readInstalled = clean() && !e->isBusy() && e->rawText() == raw && e->revision() == beforeRead + 1
+				&& e->draftSerial() == readDraft + 1 && files.size() == int(get) && action().isNull();
+			if(readInstalled)
+				startB();
+		}, Qt::DirectConnection);
+		answer(held.takeFirst());
+		QTRY_VERIFY(env.size() > int(get));
+		QVERIFY(readInstalled && launch == beforeRead + 2 && draft == readDraft + 2);
+	}
+	else
+		startB();
+	QVERIFY(clicked);
+	QTRY_VERIFY(!held.isEmpty());
+	QVERIFY(receive(write) && saving() && e->isDirty() && original() && !closed && creating.isEmpty());
+	const auto b = held.takeFirst();
+	const auto token = f.stub.configRevision();
+	QVERIFY(b.value(u"expected_revision"_s) == token && !b.contains(u"release_ids"_s) && b.value(u"content"_s) == sent);
+	QVERIFY(e->rawText() == sent && delay() == 8 && e->parsed().size() == 2 && e->valueAt({u"model"_s}).toString() == "p/a"_L1);
+	const QString prefix = get ? u"SFE-L-SFE"_s : activate ? u"S-SFEi"_s : u"S"_s;
+	QCOMPARE(trace, prefix);
+	// Freeze the first difference after all G files receivers, but settle B even on the old tree.
+	const bool retained = isAction(action(), u"new"_s);
+	const auto index = files.size();
+	if(edit)
+	{
+		install = connect(e, &Editor::draftEditsChanged, &observer, [&] {
+			disconnect(install);
+			if(!saving() || !clean() || e->rawText() != sent || e->revision() != launch + 1 || e->draftSerial() != draft + 1
+			   || !isAction(action(), u"new"_s))
+				return;
+			e->setValueAt({u"delay"_s}, 9);
+			edited = saving() && e->isDirty() && delay() == 9 && isAction(action(), u"new"_s);
+		}, Qt::DirectConnection);
+	}
+	f.stub.savedChanges = QJsonArray{configPin(u"delay"_s)};
+	answer(b);
+	QTRY_VERIFY(!e->isSaving());
+	QVERIFY(f.stub.configRevision() != token && f.stub.savedConfigRawText() == sent);
+	if(point)
+	{
+		QVERIFY(readStarted);
+		QTRY_VERIFY(!held.isEmpty());
+		QVERIFY(receive(read) && e->isLoading() && !e->isSaving() && trace == "SFE-L"_L1);
+		const bool revoked = action().isNull() && creating.isEmpty();
+		answer(held.takeFirst());
+		QTRY_VERIFY(!e->isBusy());
+		QVERIFY(revoked && e->revision() == beforeRead + 1 && e->draftSerial() == readDraft + 1);
+	}
+	QVERIFY(original() && !closed && ready() && !e->isBusy() && action().isNull() && pending().isNull());
+	QCOMPARE(index, int(get) + int(tail));
+	QCOMPARE(files.size(), index + 1 + int(point));
+	QCOMPARE(env.size(), files.size());
+	const auto& installed = files.at(index);
+	QVERIFY(installed.saving && installed.dirty == edit && installed.clean == !edit);
+	QVERIFY(installed.revision == launch + 1 + int(edit) && installed.version == draft + 1 + int(edit));
+	if(tail)
+	{
+		const auto& old = files.at(index - 1);
+		QVERIFY(old.saving && old.dirty && old.revision == launch && old.version == draft);
+		QCOMPARE(trace, prefix + u"FE-+i"_s);
+		QVERIFY(env.at(index - 1).hasNew);
+		QVERIFY(env.at(index).hasNew && !env.at(index).creating && env.at(index).saving);
+	}
+	QVERIFY(retained);
+	QCOMPARE(creating.size(), int(tail));
+	QCOMPARE(dialog->property("creatingNew").toBool(), tail);
+	if(edit)
+	{
+		QCOMPARE(trace, u"SFE!-"_s);
+		QVERIFY(edited && env.at(index).cleared && env.at(index).saving && e->isDirty() && delay() == 9);
+		e->discard();
+	}
+	if(history)
+		QVERIFY(clearedHistory && trace == "SFE-+"_L1);
+	if(point)
+		QCOMPARE(trace, u"SFE-L-FE"_s);
+	QVERIFY(clean() && e->rawText() == sent && delay() == 8);
+	QVERIFY(packets() == expected && held.isEmpty() && f.warnings.isEmpty());
 }
 
 void TestMainWindow::configUnsentSaveCancelsContinuation()
