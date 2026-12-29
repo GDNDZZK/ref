@@ -4,6 +4,7 @@ import { flushPromises, mount } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { defineComponent, h, nextTick, shallowRef, type VNode } from 'vue'
+import { readConfig, updateVisual } from '../../../config/configPreview.ts'
 import { provideConfigSubEditorHost, type ConfigSubEditorHost } from '../../../config/subEditorState.ts'
 import { provideEditHost, resetTarget } from '../../../config/subscriptionEdits.ts'
 import { LOCALES, createAppI18n } from '../../../i18n/index.ts'
@@ -2441,6 +2442,220 @@ describe('Visual options JSON editors, inline renames, and ConfigDialog validati
       }
     },
   )
+
+  function expectOrderedDoc(actual: JsonObject, expected: JsonObject): void {
+    expect(Object.keys(actual)).toEqual(Object.keys(expected))
+    if (Object.hasOwn(expected, 'mcp')) {
+      const servers = actual.mcp as Record<string, JsonObject>
+      const wanted = expected.mcp as Record<string, JsonObject>
+      expect(Object.keys(servers)).toEqual(Object.keys(wanted))
+      for (const [id, fields] of Object.entries(wanted)) {
+        expect(Object.keys(servers[id]!)).toEqual(Object.keys(fields))
+        for (const alias of ['env', 'args']) {
+          if (!Object.hasOwn(fields, alias)) expect(Object.hasOwn(servers[id]!, alias)).toBe(false)
+        }
+      }
+    } else expect(Object.hasOwn(actual, 'mcp')).toBe(false)
+    expect(actual).toEqual(expected)
+    expect(JSON.stringify(actual)).toBe(JSON.stringify(expected))
+  }
+
+  async function expectOrderedRoundTrip(host: DraftDialog, expected: JsonObject): Promise<void> {
+    const { wrapper, getConfigFiles, saveConfigFile } = host
+    await expectSaved(host, expected)
+    const content = saveConfigFile.mock.calls[0]![1]
+    expectOrderedDoc(JSON.parse(content), expected)
+    expect(getConfigFiles.mock.calls).toEqual([[undefined, '/work']])
+
+    async function checkEditor(doc: JsonObject): Promise<void> {
+      const section = wrapper.getComponent(McpSection)
+      expectOrderedDoc(section.props('doc'), doc)
+      const servers = (doc.mcp ?? {}) as Record<string, JsonObject>
+      expect(section.findAll('.card-id').map((id) => id.text())).toEqual(Object.keys(servers))
+      for (const [id, fields] of Object.entries(servers)) {
+        await expandCard(host, id)
+        const card = cardOf(host, id)
+        const command = (fields.command ?? []) as string[]
+        const values = (selector: string) =>
+          card.findAll(selector).map((row) => (row.element as HTMLInputElement).value)
+        expect(values('.mcp-exec-input')).toEqual([command[0] ?? ''])
+        expect(values(argItem)).toEqual(command.slice(1))
+        expect(values(cwdInput)).toEqual([fields.cwd ?? ''])
+        const env = (fields.environment ?? {}) as JsonObject
+        expect(values('.kv-row .key-input')).toEqual(Object.keys(env))
+        expect(values(valueInput)).toEqual(Object.values(env))
+      }
+      expect(wrapper.find('.banner.error').exists()).toBe(false)
+      expect(wrapper.findAll('.footer-actions button')).toHaveLength(1)
+      expect(wrapper.get(footerSave).attributes('disabled')).toBeDefined()
+    }
+
+    await checkEditor(expected)
+    // Save echoes the request; the default Get would still return the original fixture.
+    const other = 'ref.json.1.bak'
+    getConfigFiles.mockResolvedValueOnce({ ...makeConfigInfo({}), selected_file: other })
+    getConfigFiles.mockResolvedValueOnce({ ...makeConfigInfo(JSON.parse(content)), raw_text: content })
+    await wrapper.get('select.profile-select').setValue(other)
+    await flushPromises()
+    await checkEditor({})
+    await wrapper.get('select.profile-select').setValue('ref.json')
+    await flushPromises()
+    await checkEditor(expected)
+    await shortcut()
+    expect(getConfigFiles.mock.calls).toEqual([
+      [undefined, '/work'],
+      [other, '/work'],
+      ['ref.json', '/work'],
+    ])
+    expect(saveConfigFile).toHaveBeenCalledTimes(1)
+    expect(host.selectConfigFile).not.toHaveBeenCalled()
+    expect(host.previewConfigReset).not.toHaveBeenCalled()
+  }
+
+  it.each(['R1', 'R2', 'R3', 'R4', 'R5', 'R6', 'R7', 'C1', 'C2', 'C3', 'C4', 'C5', 'C6', 'C7'])(
+    'MCP alias edits preserve document and card order: %s',
+    async (scenario: string): Promise<void> => {
+      const env = { K: 'v' }
+      const legacyEnv = { env }
+      const legacyArgs = { args: ['tool', 'old', 'tail'] }
+      const b = { command: ['next'], other: {} }
+      const movedCwd = { ...b, cwd: '/next' }
+      const editedEnv = { environment: { K: 'edit' } }
+      const editedArgs = { command: ['tool', 'edit', 'tail'] }
+      const root = (mcp: JsonObject) => ({ before: {}, mcp, after: [] })
+      const cards = (a: JsonObject) => root({ z: {}, a, b })
+      const removed = root({ z: {}, b })
+      const cases: Record<string, [JsonObject, JsonObject]> = {
+        R1: [cards(legacyEnv), cards(editedEnv)],
+        R2: [cards(legacyArgs), cards(editedArgs)],
+        R3: [cards(legacyArgs), cards({ command: ['other', 'sub'] })],
+        R4: [root({ a: legacyArgs }), root({ a: { command: ['newtool', 'old', 'tail'] } })],
+        R5: [cards({ args: ['tool'] }), cards({ command: [] })],
+        R6: [cards(legacyEnv), root({ z: {}, a: editedEnv, b: movedCwd })],
+        R7: [cards(legacyArgs), root({ z: {}, a: editedArgs, b: movedCwd })],
+        C1: [root({ b, a: legacyEnv }), root({ b, a: { environment: { K: '' } } })],
+        C2: [
+          cards({ env: { X: 'old' }, future: {}, environment: env, tail: [] }),
+          cards({ future: {}, ...editedEnv, tail: [] }),
+        ],
+        C3: [
+          cards({ args: ['old'], future: {}, command: 'tool', tail: [] }),
+          cards({ future: {}, command: ['tool', 'edit'], tail: [] }),
+        ],
+        C4: [cards({ env: { X: 'old' }, environment: env }), removed],
+        C5: [cards(legacyEnv), removed],
+        C6: [cards(legacyArgs), removed],
+        C7: [cards({ args: ['tool', 'old'], future: {} }), cards({ future: {}, command: ['ok', 'old'] })],
+      }
+      const [parsed, expected] = cases[scenario]!
+      const host = await mountConfigDialog(parsed, 'mcp')
+      const { wrapper } = host
+      try {
+        await expandCard(host, 'a')
+        if (scenario === 'R6' || scenario === 'R7') await expandCard(host, 'b')
+        const section = wrapper.getComponent(McpSection)
+        const ids = () => section.findAll('.card-id').map((id) => id.text())
+        const card = () => cardOf(host, 'a')
+        const field = (selector: string) => card().get(selector).element as HTMLInputElement
+        const args = () => card().findAll(argItem).map((row) => (row.element as HTMLInputElement).value)
+        const exec = '.mcp-exec-input'
+        expectOrderedDoc(section.props('doc'), parsed)
+        expect(ids()).toEqual(Object.keys(parsed.mcp as JsonObject))
+        const events: JsonObject[] = []
+        if (scenario === 'R6' || scenario === 'R7') {
+          const cwd = cardOf(host, 'b').get(cwdInput).element as HTMLInputElement
+          const edit = field(scenario === 'R6' ? valueInput : argItem)
+          if (scenario === 'R6') {
+            inputEvent(cwd, '/next')
+            inputEvent(edit, 'edit')
+            events.push(root({ z: {}, a: legacyEnv, b: movedCwd }))
+          } else {
+            inputEvent(edit, 'edit')
+            inputEvent(cwd, '/next')
+            events.push(cards(editedArgs))
+          }
+        } else if (['C4', 'C5', 'C6'].includes(scenario)) {
+          const stale = field(scenario === 'C4' ? cwdInput : scenario === 'C5' ? valueInput : argItem)
+          const remove = card().get(scenario === 'C4' ? removePair : cardDelete).element as HTMLButtonElement
+          const list = wrapper.getComponent(StringListEditor)
+          const kv = wrapper.getComponent(KeyValueEditor)
+          remove.click()
+          inputEvent(stale, 'late')
+          if (scenario === 'C5') expect(kv.emitted('update:modelValue')).toEqual([[{ K: 'late' }]])
+          if (scenario === 'C6') expect(list.emitted('update:modelValue')).toBeUndefined()
+        } else if (scenario === 'C7') {
+          await card().get(exec).setValue('')
+          await shortcut()
+          expect(card().get('.error').text()).toContain('Command is required')
+          expect(args()).toEqual(['old'])
+          expect(section.emitted('update:doc')).toBeUndefined()
+          expectOrderedDoc(section.props('doc'), parsed)
+          expectNoRequest(host)
+          await card().get(exec).setValue('ok')
+        } else if (scenario === 'R3') {
+          await card().get(pasteInput).setValue('other sub')
+          expect(section.emitted('update:doc')).toBeUndefined()
+          expectOrderedDoc(section.props('doc'), parsed)
+        } else if (scenario === 'R4' || scenario === 'R5') {
+          await card().get(exec).setValue(scenario === 'R4' ? 'newtool' : '')
+        } else if (scenario === 'R2' || scenario === 'C3') {
+          const tail = scenario === 'R2' ? ['tail'] : []
+          expect(field(exec).value).toBe('tool')
+          expect(args()).toEqual(['old', ...tail])
+          await card().get(argItem).setValue('edit')
+          expect(wrapper.getComponent(StringListEditor).emitted('update:modelValue')).toEqual([
+            [['edit', ...tail]],
+          ])
+        } else {
+          expect(field('.kv-row .key-input').value).toBe('K')
+          await card().get(valueInput).setValue(scenario === 'C1' ? '' : 'edit')
+        }
+        events.push(expected)
+        await nextTick()
+        expectNoRequest(host)
+        expect(host.getConfigFiles.mock.calls).toEqual([[undefined, '/work']])
+        const save = wrapper.get(footerSave).element as HTMLButtonElement
+        const original = section.element
+        const enabled = !save.disabled
+        // Paste only publishes during Save. Sample its echo before the receipt remounts the editor.
+        const flushing = scenario === 'R3' ? metaShortcut() : undefined
+        if (flushing) await nextTick()
+        const published = section.emitted<[JsonObject]>('update:doc') ?? []
+        const echoed = section.props('doc')
+        const order = ids()
+        const error = wrapper.find('.banner.error').exists()
+        if (flushing) await flushing
+        else if (scenario === 'R1') {
+          save.click()
+          await flushPromises()
+        } else await shortcut()
+
+        const writes = host.saveConfigFile.mock.calls.length
+        expect.soft({ enabled, error, writes }).toEqual({ enabled: true, error: false, writes: 1 })
+        expect(published).toHaveLength(events.length)
+        for (const [i, [doc]] of published.entries()) expectOrderedDoc(doc, events[i]!)
+        expectOrderedDoc(echoed, expected)
+        expect(order).toEqual(Object.keys(expected.mcp as JsonObject))
+        expect(wrapper.getComponent(McpSection).element).not.toBe(original)
+        await expectOrderedRoundTrip(host, expected)
+      } finally {
+        wrapper.unmount()
+      }
+    },
+  )
+
+  it('C8: visual projection permits a pure move or an in-place alias edit but not both', (): void => {
+    const a = { env: { K: 'v' } }
+    const b = { command: ['next'], other: {} }
+    const edited = { environment: { K: 'edit' } }
+    const doc = readConfig(JSON.stringify({ mcp: { a, b } }))!
+    expect(updateVisual(doc, { mcp: { b, a: edited } })).toBeUndefined()
+    for (const next of [{ mcp: { b, a } }, { mcp: { a: edited, b } }]) {
+      const raw = updateVisual(doc, next)
+      expect(raw).toBeDefined()
+      expectOrderedDoc(readConfig(raw!)!.value, next)
+    }
+  })
 
   it('accumulates a rename and two collapsed MCP pastes in one flush', async (): Promise<void> => {
     const a = { command: ['tool'] }
