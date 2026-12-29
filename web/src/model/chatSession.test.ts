@@ -133,10 +133,92 @@ async function imageQueue() {
     one.resolve(link())
     two.resolve(link())
   }
-  return { api, session, id, message, viewer, request, getImage, calls, occupy, dispose }
+  return { api, session, other, one, two, id, message, viewer, request, getImage, calls, occupy, dispose }
 }
 
 describe('ChatSession', () => {
+  it('keeps approvals separate for equal image URLs across sessions', async () => {
+    const queue = await imageQueue()
+    const { session: a, other: b, one, two, id, request, getImage } = queue
+    const shared = link()
+    const late = pendingLink()
+    try {
+      request.mockResolvedValueOnce(shared)
+      const first = a.imageUrl(id)
+      const second = b.imageUrl(id)
+      expect(getImage.mock.calls).toEqual([
+        ['ses_1', id, false],
+        ['other', id, false],
+      ])
+      expect((await first) === shared.url).toBe(true)
+      expect(b.storedUrl(id)).toBeUndefined()
+      one.resolve({ ...shared })
+      expect((await second) === shared.url).toBe(true)
+
+      a.storedFailed(id, shared.url, a.imageGeneration)
+      expect(a.storedError(id)).toBe('preview_unavailable')
+      expect(b.storedError(id)).toBeUndefined()
+      expect((await b.imageUrl(id)) === shared.url).toBe(true)
+      expect(getImage).toHaveBeenCalledTimes(2)
+
+      const left = 'small:1:0'
+      const right = 'second:1:0'
+      const lateId = 'large:1:0'
+      getImage.mockResolvedValueOnce({ ...shared })
+      expect((await a.imageUrl(left)) === shared.url).toBe(true)
+      const pending = b.imageUrl(right)
+      getImage.mockReturnValueOnce(late.promise)
+      const stale = Promise.allSettled([a.imageUrl(lateId)])
+      expect(getImage.mock.calls.slice(2)).toEqual([
+        ['ses_1', left, false],
+        ['other', right, false],
+        ['ses_1', lateId, false],
+      ])
+
+      a.invalidateStoredImages()
+      expect(a.storedUrl(left)).toBeUndefined()
+      expect(a.storedError(id)).toBeUndefined()
+      expect(b.storedUrl(right)).toBeUndefined()
+      two.resolve({ ...shared })
+      expect((await pending) === shared.url).toBe(true)
+      late.resolve(shared)
+      expect((await stale)[0].status).toBe('rejected')
+      expect(a.storedUrl(lateId)).toBeUndefined()
+      expect(a.storedError(lateId)).toBeUndefined()
+      expect(b.storedUrl(id) === shared.url).toBe(true)
+      expect(b.storedUrl(right) === shared.url).toBe(true)
+      expect(b.storedError(right)).toBeUndefined()
+    } finally {
+      late.resolve(shared)
+      queue.dispose()
+    }
+
+    // Start B's first lookup only after A has cached the same public ID.
+    const cold = await imageQueue()
+    try {
+      cold.request.mockResolvedValueOnce(shared)
+      expect((await cold.session.imageUrl(cold.id)) === shared.url).toBe(true)
+      expect(cold.session.storedUrl(cold.id) === shared.url).toBe(true)
+      expect(cold.getImage.mock.calls).toEqual([['ses_1', cold.id, false]])
+      expect(cold.other.storedUrl(cold.id)).toBeUndefined()
+
+      const denied = unbound(cold.other.imageUrl(cold.id))
+      expect(cold.getImage.mock.calls).toEqual([
+        ['ses_1', cold.id, false],
+        ['other', cold.id, false],
+      ])
+      expect(cold.other.storedUrl(cold.id)).toBeUndefined()
+      cold.one.reject(new RefError('Unavailable', 'preview_unbound'))
+      expect(await denied).toBe(true)
+      expect(cold.other.storedUrl(cold.id)).toBeUndefined()
+      expect(cold.other.storedError(cold.id)).toBe('preview_unbound')
+      expect(cold.session.storedUrl(cold.id) === shared.url).toBe(true)
+      expect(cold.session.storedError(cold.id)).toBeUndefined()
+    } finally {
+      cold.dispose()
+    }
+  })
+
   it('retains active images across cache hits and rejects overflow until a viewer leaves', async () => {
     const message = assistantMessage('m', [textPart('![](a) ![](b) ![](c)')], { time_end: 1 })
     const attach = vi.fn().mockResolvedValue(snapshot([message]))
