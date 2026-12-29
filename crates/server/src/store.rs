@@ -3939,6 +3939,15 @@ pub(crate) mod final_probe {
     use std::sync::{LazyLock, OnceLock, atomic::AtomicUsize};
     use std::time::Instant;
 
+    // Only after the writer lock and DB gates have been released. This
+    // drains the existing FIFO without producing another barrier receipt.
+    pub(crate) fn fence(store: &Store, sid: &str, d: Instant) -> Result<bool, ()> {
+        if !valid_id(sid) || Instant::now() >= d { return Err(()); }
+        let (tx, rx) = mpsc::channel();
+        store.tx.send(Cmd::Exists(sid.to_owned(), tx)).map_err(|_| ())?;
+        w3_db::receive_before(&rx, d)?.map_err(|_| ())
+    }
+
     #[derive(Clone, Copy, PartialEq, Eq, Hash)]
     pub(crate) enum Point {
         FirstReceived, Batch, LiveStart, CheckedQueued, CheckedStart, Staged, Committed,
@@ -4004,6 +4013,15 @@ pub(crate) mod final_probe {
             (self.count() != 0 || self.ready.recv_timeout(limit).is_ok())
                 && (self.signal.expected.get().is_none() || self.signal.matched.load(Ordering::Acquire))
                 && !self.signal.expired.load(Ordering::Acquire)
+        }
+        pub(crate) async fn seen_before(&self, n: usize, d: Instant) -> bool {
+            if n == 0 || Instant::now() >= d { return false; }
+            if self.count() == 0
+                && tokio::time::timeout_at(d.into(), self.signal.notify.notified()).await.is_err()
+            { return false; }
+            // Only the first hit notifies.
+            while self.count() < n && Instant::now() < d { tokio::task::yield_now().await; }
+            self.reached(Duration::ZERO) && self.count() == n && Instant::now() < d
         }
         pub(crate) async fn wait(&self) {
             if self.count() == 0 {

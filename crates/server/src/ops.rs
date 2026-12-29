@@ -2998,112 +2998,326 @@ pub(crate) mod tests {
         assert!(!matches_rows(&changed, f));
     }
 
-    #[tokio::test]
-    async fn shutdown_run_budget_is_not_save_budget() {
-        use std::time::Instant;
-        for text in [false, true] {
-            let (hub, _) = fixture(text).await;
-            new_live(&hub).await;
-            let [s, idle]: [_; 2] = hub.sessions().try_into().ok().expect("pair");
-            let mut old = Vec::new();
-            for x in [&s, &idle] {
-                let mut st = x.lock();
-                st.messages.clear();
-                st.push_message(user_message(MessageSource::Human, "old".into(), vec![]));
-                old.push(stimulus(&st, &x.id, &["old"], &[]).expect("old fixture"));
-                assert!(persist_locked(&hub, x, &st, false));
+    use final_probe::Gate;
+
+    fn drive_final<T, F: Future<Output = T>>(run: impl FnOnce(Arc<CleanupClock>) -> F) -> Result<T, ()> {
+        let mut result = None;
+        let out = &mut result;
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_driven(4, |clock| async move { *out = Some(run(clock).await); });
+        })).map_err(|_| ())?;
+        result.ok_or(())
+    }
+
+    // No JoinHandle is available for these product jobs. Install before
+    // PendingDb so an unobserved return vetoes deletion *after* close_db
+    // has cleared its own busy bit, including on cancellation/unwind.
+    struct RetainOnLoss<'a> { busy: &'a AtomicBool, pending: bool }
+
+    impl Drop for RetainOnLoss<'_> {
+        fn drop(&mut self) {
+            if self.pending { self.busy.store(true, SeqCst); }
+        }
+    }
+
+    fn stamp(gate: &Gate) -> Option<Instant> {
+        (gate.count() != 0).then(|| gate.at())
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum DiskClass { Old, New, Other, Unread }
+
+    #[derive(Debug, Default)]
+    struct BudgetSide {
+        before: Option<bool>,
+        at_queue_conflict: Option<bool>,
+        early: Option<(bool, usize, usize)>, // conflict, commits, receipts
+        conflict: Option<bool>,
+        memory: Option<bool>,
+        counts: Option<[usize; 6]>, // queued, started, answered, received, skipped, committed
+        live: Option<usize>,
+        disk: Option<DiskClass>,
+    }
+
+    #[derive(Debug, Default)]
+    struct BudgetRun {
+        text: bool,
+        first: Option<&'static str>,
+        fixture: bool,
+        locked: bool,
+        timing: bool,
+        unlock: Option<(Duration, Duration)>,
+        live: Option<Duration>,
+        rollback: bool,
+        ended: bool,
+        fence: Option<bool>,
+        sides: [BudgetSide; 2],
+        barriers: Option<[usize; 2]>,
+        order: bool,
+        elapsed: Option<Duration>,
+        cleanup: bool,
+    }
+
+    impl BudgetRun {
+        fn record(&mut self, ok: bool, stage: &'static str) -> bool {
+            if !ok { self.first.get_or_insert(stage); }
+            ok
+        }
+
+        fn passed(&self, text: bool) -> bool {
+            self.text == text && self.first.is_none() && self.fixture && self.locked && self.timing
+                && self.rollback && self.ended && self.fence == Some(true) && self.order && self.cleanup
+                && self.barriers == Some([1, 1]) && self.sides.iter().enumerate().all(|(i, side)| {
+                    side.before == Some(true) && side.at_queue_conflict == Some(false)
+                        && side.early == Some((false, 0, 0)) && side.conflict == Some(false)
+                        && side.memory == Some(true) && side.disk == Some(DiskClass::New)
+                        && side.live.is_some_and(|n| if i == 0 { n > 0 } else { n == 0 })
+                        && matches!(side.counts, Some([1, 1, 1, 1, 0, n]) if n > 0 && (i == 0 || n == 1))
+                })
+        }
+    }
+
+    struct SaveProbes {
+        queued: Gate, started: Gate, answered: Gate, received: Gate, skipped: Gate,
+        commits: Gate, live: Gate,
+    }
+
+    impl SaveProbes {
+        fn new(path: &Path, sid: &str) -> Self {
+            let probe = |point| arm(path, sid, point);
+            Self {
+                queued: probe(FP::CheckedQueued), started: probe(FP::CheckedStart),
+                answered: probe(FP::Answered), received: probe(FP::Received),
+                skipped: probe(FP::Skipped), commits: probe(FP::Committed), live: probe(FP::LiveStart),
             }
-            assert!(hub.store.reference_lease().is_ok_and(|shared| shared != text));
-            let path = &hub.store.path;
-            let connection = PendingDb { hub: &hub, db: Some(hub.connect()) };
-            let db = connection.db.as_ref().unwrap();
-            let before = [disk(db, &s.id), disk(db, &idle.id)];
-            for i in 0..2 { assert!(matches_rows(&before[i], &old[i])); }
-            let idle_want = {
-                let mut st = idle.lock();
-                for body in ["idle", "idle two"] {
-                    st.queue.push_back(user_message(MessageSource::Human, body.into(), vec![]));
+        }
+
+        fn counts(&self) -> [usize; 6] {
+            [self.queued.count(), self.started.count(), self.answered.count(),
+                self.received.count(), self.skipped.count(), self.commits.count()]
+        }
+    }
+
+    fn read_rows(db: &rusqlite::Connection, sid: &str) -> Option<Rows> {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| disk(db, sid))).ok()
+    }
+
+    async fn budget_case(hub: &FixtureHub, r: &mut BudgetRun, clock: &CleanupClock) {
+        new_live(hub).await;
+        let Ok(pair) = <[_; 2]>::try_from(hub.sessions()) else {
+            r.record(false, "pair");
+            return;
+        };
+        let [s, idle] = &pair;
+        let bases = pair.each_ref().map(|x| x.lock().text_base.clone());
+        let old = pair.each_ref().map(|x| {
+            let mut st = x.lock();
+            st.messages.clear();
+            st.push_message(user_message(MessageSource::Human, "old".into(), vec![]));
+            let f = stimulus(&st, &x.id, &["old"], &[])?;
+            persist_locked(hub, x, &st, false).then_some(f)
+        });
+        let lease = hub.store.reference_lease().is_ok_and(|shared| shared != r.text);
+        if !r.record(lease, "lease") { return; }
+        let mut retain = RetainOnLoss { busy: &hub.owner.busy, pending: false };
+        let mut connection = PendingDb { hub, db: Some(hub.connect()) };
+        let db = connection.db.as_mut().unwrap();
+        let before = pair.each_ref().map(|x| read_rows(db, &x.id));
+        for i in 0..2 {
+            let valid = before[i].as_ref().zip(old[i].as_ref()).is_some_and(|(a, f)| matches_rows(a, f))
+                && !bases[i].conflicted();
+            r.sides[i].before = Some(valid);
+            r.record(valid, "old");
+        }
+        if r.first.is_some() { return; }
+        let idle_want = {
+            let mut st = idle.lock();
+            for body in ["idle", "idle two"] {
+                st.queue.push_back(user_message(MessageSource::Human, body.into(), vec![]));
+            }
+            stimulus(&st, &idle.id, &["old"], &["idle", "idle two"])
+        };
+        if !r.record(idle_want.is_some(), "idle") { return; }
+        let draft = Arc::new(OnceLock::new());
+        let send = draft.clone();
+        let mut main_want = None;
+        let path = &hub.store.path;
+        let start = arm(path, "", FP::Start);
+        let settled = arm(path, "", FP::Settled);
+        let waiting = arm(path, &s.id, FP::WaitingRun);
+        let saves = pair.each_ref().map(|x| SaveProbes::new(path, &x.id));
+        let flush = arm(path, "", FP::Flush);
+        let flushed = arm(path, "", FP::Flushed);
+        // Drop also rolls back on unwind. No synchronous Store calls under B.
+        let Ok(lock) = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) else {
+            r.record(false, "lock");
+            return;
+        };
+        r.locked = true;
+        retain.pending = true;
+        let (release, stop) = tokio::sync::oneshot::channel();
+        let (go, finish) = tokio::sync::oneshot::channel();
+        let (abort, aborted) = tokio::sync::oneshot::channel();
+        let started = crate::engine::start_custom_run(hub, s, move |h, x, cancel| async move {
+            cancel.cancelled().await;
+            let _ = abort.send(());
+            if stop.await.is_err() { return; }
+            {
+                let mut st = x.lock();
+                st.push_message(user_message(MessageSource::Human, "new".into(), vec![]));
+                st.queue.push_back(user_message(MessageSource::Reminder, "tail".into(), vec![]));
+                if let Some(f) = stimulus(&st, &x.id, &["old", "new"], &["tail"]) {
+                    let _ = send.set(f);
                 }
-                stimulus(&st, &idle.id, &["old"], &["idle", "idle two"]).expect("idle fixture")
-            };
-            let draft = Arc::new(OnceLock::new());
-            let send = draft.clone();
-            let want = OnceLock::new();
-            let base = s.lock().text_base.clone();
-            let (release, stop) = tokio::sync::oneshot::channel();
-            let (go, finish) = tokio::sync::oneshot::channel();
-            let (abort, aborted) = tokio::sync::oneshot::channel();
-            assert!(crate::engine::start_custom_run(&hub, &s, move |h, x, cancel| async move {
-                cancel.cancelled().await;
-                let _ = abort.send(());
-                if stop.await.is_err() { return; }
-                {
-                    let mut st = x.lock();
-                    st.push_message(user_message(MessageSource::Human, "new".into(), vec![]));
-                    // Non-redirect: finish_run drains it instead of starting another turn.
-                    st.queue.push_back(user_message(MessageSource::Reminder, "tail".into(), vec![]));
-                    if let Some(f) = stimulus(&st, &x.id, &["old", "new"], &["tail"]) {
-                        let _ = send.set(f);
-                    }
-                }
-                persist(&h, &x);
-                let _ = finish.await;
-            }).is_ok());
-            let start = arm(path, "", FP::Start);
-            let settled = arm(path, "", FP::Settled);
-            let waiting = arm(path, &s.id, FP::WaitingRun);
-            let live = arm(path, &s.id, FP::LiveStart);
-            let queued = arm(path, &s.id, FP::CheckedQueued);
-            let commits = arm(path, &s.id, FP::Committed);
-            let checked = arm(path, &s.id, FP::Received);
-            let other = arm(path, &idle.id, FP::Received);
-            let other_live = arm(path, &idle.id, FP::LiveStart);
-            let flushed = arm(path, "", FP::Flushed);
-            db.execute_batch("BEGIN IMMEDIATE").unwrap();
-            hub.shutdown.cancel();
-            // This branch keeps advancing even if shutdown returns early.
-            let control = async {
-                settled.wait().await;
-                assert!(matches!(tokio::time::timeout(SESSION_STOP_WAIT, aborted).await, Ok(Ok(()))));
+            }
+            persist(&h, &x);
+            let _ = finish.await;
+        }).is_ok();
+        if !r.record(started, "custom") {
+            r.rollback = lock.rollback().is_ok();
+            retain.pending = !r.rollback;
+            return;
+        }
+        hub.shutdown.cancel();
+        let entered = Instant::now();
+        let control = async {
+            // Failed handshakes disconnect BOTH senders and still roll back.
+            let sequence = async {
+                let limit = entered + SESSION_STOP_WAIT;
+                if !settled.seen_before(1, limit).await { return Err("settled"); }
                 let t = settled.at();
-                tokio::time::sleep_until((t + Duration::from_millis(4500)).into()).await;
-                assert!(release.send(()).is_ok());
-                live.wait().await;
-                assert!(go.send(()).is_ok());
-                queued.wait().await;
+                let stop_at = (t + SHUTDOWN_WAIT).min(limit);
+                if !matches!(tokio::time::timeout_at(stop_at.into(), aborted).await, Ok(Ok(())))
+                    || !waiting.seen_before(1, stop_at).await { return Err("abort"); }
+                let target = t + Duration::from_millis(4500);
+                tokio::time::sleep_until(target.into()).await;
+                if Instant::now() >= stop_at || release.send(()).is_err() { return Err("release"); }
+                if !saves[0].live.seen_before(1, stop_at).await || go.send(()).is_err() {
+                    return Err("live");
+                }
+                for p in &saves {
+                    if !p.queued.seen_before(1, stop_at).await { return Err("queue"); }
+                }
+                let live = saves[0].live.at();
+                r.live = live.checked_duration_since(t);
+                if waiting.at() > live || live < target || live > saves[0].queued.at()
+                    || saves[0].queued.at() > saves[1].queued.at() { return Err("sequence"); }
+                for i in 0..2 {
+                    let conflict = bases[i].conflicted();
+                    r.sides[i].at_queue_conflict = Some(conflict);
+                    r.record(!conflict, "queue conflict");
+                }
                 {
                     let st = s.lock();
-                    let mut f = draft.get().expect("run fixture").clone();
-                    assert!(Arc::ptr_eq(&base, &st.text_base) && memory_matches(&st, &f, true));
-                    f.info.updated_at = st.info.updated_at;
-                    assert!(want.set(f).is_ok());
+                    if let Some(mut f) = draft.get().cloned()
+                        && memory_matches(&st, &f, true) && Arc::ptr_eq(&bases[0], &st.text_base)
+                    {
+                        f.info.updated_at = st.info.updated_at;
+                        main_want = Some(f);
+                    }
                 }
-                let healthy = !base.conflicted();
+                r.fixture = main_want.is_some() && idle_want.as_ref().is_some_and(|f| {
+                    let st = idle.lock();
+                    memory_matches(&st, f, false) && Arc::ptr_eq(&bases[1], &st.text_base)
+                });
+                r.record(r.fixture, "frozen");
                 tokio::time::sleep_until((t + Duration::from_millis(5500)).into()).await;
-                let unlock = Instant::now();
-                let early = commits.count();
-                let conflict = base.conflicted();
-                db.execute_batch("ROLLBACK").unwrap();
-                assert!(waiting.at() <= live.at() && live.at() >= t + Duration::from_millis(4500));
-                assert!(queued.at() >= live.at() && queued.at() < t + SHUTDOWN_WAIT && healthy);
-                assert!(unlock >= t + Duration::from_millis(5500) && unlock - live.at() < SHUTDOWN_WAIT);
-                assert_eq!(early, 0);
-                !conflict
-            };
-            let ((), healthy) = tokio::join!(shutdown_all(&hub), control);
-            assert!(hub.store.flush().is_ok());
-            assert!(healthy && !base.conflicted() && !idle.lock().text_base.conflicted());
-            assert_eq!((checked.count(), other.count(), other_live.count(), flushed.count()), (1, 1, 0, 1));
-            assert!(commits.at() <= checked.at() && checked.at() <= other.at() && other.at() <= flushed.at());
-            assert!(flushed.at() < start.at() + Duration::from_secs(15));
-            assert!(s.lock().messages.iter().map(|m| m.raw_text()).eq(["old", "new", "tail"]));
-            assert!(memory_matches(&idle.lock(), &idle_want, false));
-            for (i, f) in [want.get().unwrap(), &idle_want].into_iter().enumerate() {
-                let rows = disk(db, &f.info.id);
-                assert!(rows != before[i] && matches_rows(&rows, f));
+                Ok((t, live))
+            }.await;
+            if let Err(stage) = sequence {
+                r.record(false, stage);
+                let _ = clock.deadline();
             }
-            drop(connection);
+            for i in 0..2 {
+                let early = (bases[i].conflicted(), saves[i].commits.count(), saves[i].received.count());
+                r.sides[i].early = Some(early);
+                r.record(early == (false, 0, 0), "early");
+            }
+            let unlock = Instant::now();
+            r.rollback = lock.rollback().is_ok();
+            let unlocked = Instant::now();
+            r.record(r.rollback, "rollback");
+            if let Ok((t, live)) = sequence {
+                r.unlock = Some((unlock - t, unlocked - t));
+                r.timing = unlock >= t + Duration::from_millis(5500) && unlocked - live < SHUTDOWN_WAIT;
+                r.record(r.timing, "lock window");
+            }
+        };
+        tokio::join!(shutdown_all(hub), control);
+        let d = clock.deadline();
+        r.rollback &= db.is_autocommit();
+        r.record(r.rollback, "transaction");
+        let idle_run = matches!(tokio::time::timeout_at(d.into(),
+            crate::engine::wait_idle(s, d.saturating_duration_since(Instant::now()))).await, Ok(true));
+        // Flushed follows a successful join; a lost join is not a safe read boundary.
+        r.ended = idle_run && flushed.count() == 1 && Instant::now() < d;
+        r.record(r.ended, "return");
+        if !r.rollback || !r.ended { return; }
+        retain.pending = false;
+        r.fence = final_probe::fence(&hub.store, &s.id, d).ok();
+        r.record(r.fence == Some(true), "fence");
+        let wants = [main_want, idle_want];
+        for i in 0..2 {
+            let st = pair[i].lock();
+            let conflict = bases[i].conflicted();
+            let memory = Arc::ptr_eq(&bases[i], &st.text_base) && registered(hub, &pair[i])
+                && wants[i].as_ref().is_some_and(|f| memory_matches(&st, f, i == 0));
+            drop(st);
+            let counts = saves[i].counts();
+            let live = saves[i].live.count();
+            let side = &mut r.sides[i];
+            side.counts = Some(counts);
+            side.live = Some(live);
+            side.conflict = Some(conflict);
+            side.memory = Some(memory);
+            r.record(!conflict && memory, "memory");
+            r.record(matches!(counts, [1, 1, 1, 1, 0, n] if n > 0 && (i == 0 || n == 1))
+                && (live > 0) == (i == 0), "receipts");
         }
+        r.barriers = Some([flush.count(), flushed.count()]);
+        r.record(r.barriers == Some([1, 1]), "barrier");
+        let end = stamp(&flushed);
+        r.elapsed = end.and_then(|at| at.checked_duration_since(entered));
+        r.order = start.count() == 1 && settled.count() == 1 && waiting.count() == 1
+            && matches!((stamp(&saves[0].commits), stamp(&saves[0].received),
+                stamp(&saves[1].received), end, stamp(&start)),
+                (Some(c), Some(a), Some(b), Some(f), Some(t)) if c <= a && a <= b && b <= f
+                    && entered <= t && f < entered + SHUTDOWN_TIMEOUT);
+        r.record(r.order, "order");
+        if r.fence.is_none() { return; }
+        for i in 0..2 {
+            let class = match read_rows(db, &pair[i].id) {
+                None => DiskClass::Unread,
+                Some(rows) if before[i].as_ref() == Some(&rows) => DiskClass::Old,
+                Some(rows) if wants[i].as_ref().is_some_and(|f| matches_rows(&rows, f)) => DiskClass::New,
+                Some(_) => DiskClass::Other,
+            };
+            r.record(class == DiskClass::New, if i == 0 { "main rows" } else { "idle rows" });
+            r.sides[i].disk = Some(class);
+        }
+    }
+
+    async fn budget_run(text: bool, clock: Arc<CleanupClock>) -> BudgetRun {
+        let (mut hub, _) = fixture(text).await;
+        hub.owner.clock = clock.clone();
+        let mut report = BudgetRun { text, ..Default::default() };
+        budget_case(&hub, &mut report, &clock).await;
+        let FixtureHub { inner, mut owner } = hub;
+        drop(inner);
+        report.cleanup = owner.finish(clock.deadline()).is_ok();
+        report.record(report.cleanup, "cleanup");
+        report
+    }
+
+    #[test]
+    fn shutdown_run_budget_is_not_save_budget() {
+        let shared = drive_final(|c| budget_run(false, c));
+        let text = if shared.as_ref().is_ok_and(|r| r.cleanup) {
+            Some(drive_final(|c| budget_run(true, c)))
+        } else { None }; // Unsafe isolation or an outstanding job: stop, never retry.
+        let a = shared.as_ref().is_ok_and(|r| r.passed(false));
+        let b = matches!(&text, Some(Ok(r)) if r.passed(true));
+        assert!(a && b, "Shared={shared:?} TextOnly={text:?}");
     }
 
     async fn receipt_cut(only_flush: bool) {
