@@ -8,7 +8,7 @@ mod tests;
 
 use crate::api::ApiError;
 use crate::hub::{Conn, Hub};
-use crate::session::Session;
+use crate::session::{MidLocation, Session, SessionState};
 use pulldown_cmark::{CowStr, Event, Options, Parser, Tag, TagEnd};
 use ref_config::{Action, Config};
 use ref_proto::{ImageData, Message, Part, Role};
@@ -131,46 +131,44 @@ impl Binding {
         Ok(())
     }
 
-    /// Only query SQLite for messages strictly preceding the live window. Recheck after
-    /// storage I/O: undo can move the window, or bring the message back into memory.
-    fn current_text(&self) -> Result<String> {
-        let mut history = None;
-        loop {
-            self.check_subscription()?;
-            let st = self.session.lock();
-            if st.closed || !Arc::ptr_eq(&self.cfg, &st.cfg) {
-                return Err(Unbound);
-            }
-            if self.cwd != st.info.cwd || self.agent != st.info.agent {
-                return Err(Unbound);
-            }
-            if let Some(msg) = st.messages.iter().rev().find(|m| m.id == self.mid) {
-                return self.text(msg).map(str::to_owned);
-            }
-            let start = st.window_start_seq;
-            drop(st);
-            if let Some((seq, msg)) = history {
-                if seq >= start {
-                    return Err(Unbound);
-                }
-                return self.text(&msg).map(str::to_owned);
-            }
-            if start == 0 {
-                return Err(Unbound);
-            }
-            let sid = &self.session.id;
-            let store = &self.hub.store;
-            let seq = store
-                .message_seq(sid, &self.mid)
-                .map_err(|_| Unavailable)?
-                .filter(|seq| *seq < start)
-                .ok_or(Unbound)?;
-            let msg = store
-                .load_message(sid, &self.mid)
-                .map_err(|_| Unavailable)?
-                .ok_or(Unbound)?;
-            history = Some((seq, msg));
+    fn position(&self, st: &SessionState) -> Result<(u64, MidLocation)> {
+        self.check_subscription()?;
+        if st.closed || !Arc::ptr_eq(&self.cfg, &st.cfg)
+            || self.cwd != st.info.cwd || self.agent != st.info.agent
+        {
+            return Err(Unbound);
         }
+        Ok((st.window_start_seq, st.unique_mid(&self.mid).ok_or(Unbound)?))
+    }
+
+    /// Each independent check may find the text in a different window, but
+    /// no single lookup may switch sources across its blocking read.
+    fn current_text(&self) -> Result<String> {
+        let (window, location) = self.position(&self.session.lock())?;
+        let sid = &self.session.id;
+        let store = &self.hub.store;
+        let disk = match location {
+            MidLocation::Message(_) => {
+                store.check_prefix(sid, window, vec![self.mid.clone()]).map_err(|_| Unbound)?;
+                None
+            }
+            MidLocation::Absent if window > 0 => {
+                let (_, msg) = store.load_bound(sid, &self.mid, Some(window))
+                    .map_err(|_| Unbound)?.ok_or(Unbound)?;
+                Some(msg)
+            }
+            _ => return Err(Unbound),
+        };
+        let st = self.session.lock();
+        if self.position(&st)? != (window, location) {
+            return Err(Unbound);
+        }
+        let message = match location {
+            MidLocation::Message(i) => &st.messages[i],
+            MidLocation::Absent => disk.as_ref().ok_or(Unbound)?,
+            MidLocation::Queued(_) => return Err(Unbound),
+        };
+        self.text(message).map(str::to_owned)
     }
 }
 

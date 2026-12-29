@@ -1588,31 +1588,116 @@ fn same_live(hub: &Hub, s: &Arc<Session>, st: &SessionState) -> bool {
         && hub.session(&s.id).is_some_and(|now| Arc::ptr_eq(&now, s))
 }
 
-/// Goal images and tool output can be bound to a message too, but never to the depot.
-fn bound_image(m: &Message, id: &str) -> Option<(ImageData, bool)> {
-    let image = m.image(id)?;
-    if is_prompt(m)
-        && let Some((_, i, n)) = ref_proto::parse_image_id(id)
-        && matches!(m.parts.get(i), Some(Part::Image { .. }))
-    {
-        if image.is_stub() && ref_proto::image_id(&m.id, i, n) != id {
-            return None;
-        }
-        Some((image.clone(), true))
-    } else if image.is_stub() {
-        None
-    } else {
-        Some((ImageData::new(&image.mime, &image.data), false))
-    }
-}
-
 const IMAGE_GONE: &str = "Image not found (the message may have been removed).";
 
 #[derive(PartialEq)]
-enum ImageLocation {
+enum BoundRow {
     Message(u64, usize),
     Queued(u64, usize),
     Stored(Option<u64>, u64),
+}
+
+/// A live disk tail can be a stale mirror. Prove exactly one source across
+/// the prefix and the residents, then project just the requested binding
+/// while the resident position (including absence) is still locked.
+async fn bound_message<T>(
+    hub: &Hub,
+    session: Option<&Arc<Session>>,
+    sid: &str,
+    mid: &str,
+    select: impl FnOnce(BoundRow, &Message, Option<&SessionState>) -> Option<T>,
+) -> Option<T> {
+    if !crate::store::valid_id(mid) {
+        return None;
+    }
+    let window = if let Some(s) = session {
+        let (window, location) = {
+            let st = s.lock();
+            if !same_live(hub, s, &st) {
+                return None;
+            }
+            (st.window_start_seq, st.unique_mid(mid)?)
+        };
+        if location != MidLocation::Absent {
+            if !prefix_clear(&hub.store, sid, window, vec![mid.to_owned()]).await {
+                return None;
+            }
+            let st = s.lock();
+            if !same_live(hub, s, &st) || st.window_start_seq != window || st.unique_mid(mid)? != location {
+                return None;
+            }
+            return match location {
+                MidLocation::Message(i) => select(BoundRow::Message(window, i), &st.messages[i], Some(&st)),
+                MidLocation::Queued(i) => select(BoundRow::Queued(window, i), &st.queue[i], Some(&st)),
+                MidLocation::Absent => None,
+            };
+        }
+        if window == 0 {
+            return None;
+        }
+        Some(window)
+    } else {
+        None
+    };
+    let store = hub.store.clone();
+    let (session_id, message_id) = (sid.to_owned(), mid.to_owned());
+    let (seq, message) = tokio::task::spawn_blocking(move || {
+        store.load_bound(&session_id, &message_id, window)
+    }).await.ok()?.ok()??;
+    let row = BoundRow::Stored(window, seq);
+    if let Some(s) = session {
+        let st = s.lock();
+        if !same_live(hub, s, &st) || Some(st.window_start_seq) != window
+            || st.unique_mid(mid)? != MidLocation::Absent
+        {
+            return None;
+        }
+        select(row, &message, Some(&st))
+    } else if hub.session(sid).is_none() && !hub.shutdown.is_cancelled() {
+        select(row, &message, None)
+    } else {
+        None
+    }
+}
+
+#[derive(PartialEq)]
+enum BoundSlot {
+    Image(Option<String>),
+    Goal,
+    Tool(usize, String, String),
+}
+
+#[derive(PartialEq)]
+struct ImageLocation {
+    row: BoundRow,
+    role: Role,
+    source: MessageSource,
+    slot: BoundSlot,
+}
+
+/// Goal images and tool output can be bound to a message too, but never to the depot.
+fn bound_image(row: BoundRow, m: &Message, id: &str) -> Option<(ImageLocation, ImageData, bool)> {
+    let image = m.image(id)?;
+    let slot = if let Some((_, i, n)) = ref_proto::parse_image_id(id) {
+        match m.parts.get(i)? {
+            Part::Image { name, .. } => {
+                if image.is_stub() && ref_proto::image_id(&m.id, i, n) != id {
+                    return None;
+                }
+                BoundSlot::Image(name.clone())
+            }
+            Part::Tool { call_id, name, .. } => BoundSlot::Tool(i, call_id.clone(), name.clone()),
+            _ => return None,
+        }
+    } else {
+        BoundSlot::Goal
+    };
+    let prompt = is_prompt(m) && matches!(slot, BoundSlot::Image(_));
+    if !prompt && image.is_stub() {
+        return None;
+    }
+    let location = ImageLocation { row, role: m.role, source: m.source.clone(), slot };
+    Some((location, image.clone(), prompt))
 }
 
 async fn image_binding(
@@ -1622,61 +1707,8 @@ async fn image_binding(
     mid: &str,
     id: &str,
 ) -> Result<(ImageLocation, ImageData, bool), ApiError> {
-    let window = if let Some(s) = session {
-        let st = s.lock();
-        if !same_live(hub, s, &st) {
-            return Err(IMAGE_GONE.into());
-        }
-        let start = st.window_start_seq;
-        if let Some(i) = st.find_message(mid) {
-            let (image, prompt) = bound_image(&st.messages[i], id).ok_or(IMAGE_GONE)?;
-            return Ok((ImageLocation::Message(start, i), image, prompt));
-        }
-        if let Some((i, m)) = st.queue.iter().enumerate().find(|(_, m)| m.id == mid) {
-            let (image, prompt) = bound_image(m, id).ok_or(IMAGE_GONE)?;
-            return Ok((ImageLocation::Queued(start, i), image, prompt));
-        }
-        if start == 0 {
-            return Err(IMAGE_GONE.into());
-        }
-        Some(start)
-    } else {
-        None
-    };
-
-    // Async saves may still contain a withdrawn message. For a live session only the
-    // prefix is authoritative on disk. Read that exact row and check its message id.
-    let store = hub.store.clone();
-    let (session_id, message_id) = (sid.to_owned(), mid.to_owned());
-    let (seq, message) = tokio::task::spawn_blocking(move || {
-        let seq = store.message_seq(&session_id, &message_id).ok()??;
-        if window.is_some_and(|start| seq >= start) {
-            return None;
-        }
-        let message = store
-            .load_messages_range(&session_id, seq, seq.checked_add(1)?)
-            .ok()?
-            .pop()?;
-        (message.id == message_id).then_some((seq, message))
-    })
-    .await
-    .ok()
-    .flatten()
-    .ok_or(IMAGE_GONE)?;
-    if let Some(s) = session {
-        let st = s.lock();
-        if !same_live(hub, s, &st)
-            || Some(st.window_start_seq) != window
-            || st.find_message(mid).is_some()
-            || st.queue.iter().any(|m| m.id == mid)
-        {
-            return Err(IMAGE_GONE.into());
-        }
-    } else if hub.session(sid).is_some() {
-        return Err(IMAGE_GONE.into());
-    }
-    let (image, prompt) = bound_image(&message, id).ok_or(IMAGE_GONE)?;
-    Ok((ImageLocation::Stored(window, seq), image, prompt))
+    bound_message(hub, session, sid, mid, |row, m, _| bound_image(row, m, id))
+        .await.ok_or_else(|| IMAGE_GONE.into())
 }
 
 /// Stored images and on-demand previews have separate authorization and lookup rules.
@@ -1710,19 +1742,19 @@ async fn get_image(
     let lookup = || image_binding(hub, session.as_ref(), &session_id, mid, &image_id);
     let (location, image, prompt) = lookup().await?;
     let result = if prompt {
-        let result = if projected_unavailable(&hub.store, &image).await {
+        if projected_unavailable(&hub.store, &image).await {
             Err(Failure::Unavailable)
         } else {
             attachments::resolve(hub.store.clone(), image.clone(), observer).await
-        };
-        // Even an inline history row may have changed during the disk read.
-        if lookup().await? != (location, image, true) {
-            return Err(IMAGE_GONE.into());
         }
-        result
     } else {
-        Ok(image)
+        Ok(ImageData::new(&image.mime, &image.data))
     };
+    // Compare the original slot, not normalized outbound bytes. Invalidation
+    // wins over both successful resolution and missing/damaged diagnostics.
+    if lookup().await? != (location, image, prompt) {
+        return Err(IMAGE_GONE.into());
+    }
     if conn.kill.is_cancelled() || hub.shutdown.is_cancelled() || conn.lock().readonly != observer {
         return Err(IMAGE_GONE.into());
     }
@@ -1730,10 +1762,32 @@ async fn get_image(
     Ok(json!({ "image": image }))
 }
 
-fn find_tool_part<'a>(msg: &'a Message, call_id: &str) -> Option<&'a Part> {
-    msg.parts
-        .iter()
-        .find(|p| matches!(p, Part::Tool { call_id: id, .. } if id == call_id))
+const TOOL_GONE: &str = "Tool call not found (the message may have been removed).";
+
+fn find_tool_part<'a>(msg: &'a Message, call_id: &str) -> Option<(usize, &'a Part)> {
+    let mut matches = msg.parts.iter().enumerate()
+        .filter(|(_, p)| matches!(p, Part::Tool { call_id: id, .. } if id == call_id));
+    let first = matches.next()?;
+    matches.next().is_none().then_some(first)
+}
+
+async fn goal_binding(
+    hub: &Arc<Hub>,
+    s: &Arc<Session>,
+    mid: &str,
+    call_id: &str,
+) -> Result<(ImageLocation, Arc<ref_config::Config>, String, Part), ApiError> {
+    bound_message(hub, Some(s), &s.id, mid, |row, m, st| {
+        let st = st?;
+        if matches!(row, BoundRow::Queued(..)) || m.role != Role::Assistant {
+            return None;
+        }
+        let (i, part) = find_tool_part(m, call_id)?;
+        let Part::Tool { name, .. } = part else { return None };
+        let slot = BoundSlot::Tool(i, call_id.into(), name.clone());
+        let location = ImageLocation { row, role: m.role, source: m.source.clone(), slot };
+        Some((location, st.cfg.clone(), st.info.agent.clone(), part.clone()))
+    }).await.ok_or_else(|| TOOL_GONE.into())
 }
 
 /// Reads a goal file recorded in a completed `create_session` / `resume_session` tool call.
@@ -1745,31 +1799,8 @@ async fn get_goal_file(
     path: String,
 ) -> Reply {
     let s = live(hub, &session_id)?;
-    let (cfg, agent, mem_part) = {
-        let st = s.lock();
-        let part = st
-            .messages
-            .iter()
-            .rev()
-            .find(|m| m.id == message_id)
-            .and_then(|m| find_tool_part(m, &call_id).cloned());
-        (st.cfg.clone(), st.info.agent.clone(), part)
-    };
-    let part = match mem_part {
-        Some(p) => Some(p),
-        None => {
-            let store = hub.store.clone();
-            let sid = session_id.clone();
-            let mid = message_id.clone();
-            let msg = tokio::task::spawn_blocking(move || store.load_message(&sid, &mid))
-                .await
-                .map_err(|e| e.to_string())??;
-            msg.as_ref()
-                .and_then(|m| find_tool_part(m, &call_id).cloned())
-        }
-    };
-    let part =
-        part.ok_or_else(|| "Tool call not found (the message may have been removed).".to_string())?;
+    let lookup = || goal_binding(hub, &s, &message_id, &call_id);
+    let (location, cfg, agent, part) = lookup().await?;
     let allowed =
         crate::peers::bound_goal_files(&part).is_some_and(|files| files.contains(&path.as_str()));
     if !allowed {
@@ -1778,9 +1809,18 @@ async fn get_goal_file(
     if cfg.permission_for(&agent, "read", &path) != ref_config::Action::Allow {
         return Err(format!("Preview blocked by `read` permission: {path}").into());
     }
-    let content = tokio::task::spawn_blocking(move || crate::goal::read_preview(&path))
-        .await
-        .map_err(|e| e.to_string())??;
+    let requested = path.clone();
+    let result = tokio::task::spawn_blocking(move || crate::goal::read_preview(&requested)).await;
+    let (now, current_cfg, current_agent, current_part) = lookup().await?;
+    if location != now || !Arc::ptr_eq(&cfg, &current_cfg) || agent != current_agent
+        || !matches!((serde_json::to_vec(&part), serde_json::to_vec(&current_part)),
+            (Ok(a), Ok(b)) if a == b)
+        || !crate::peers::bound_goal_files(&current_part).is_some_and(|files| files.contains(&path.as_str()))
+        || current_cfg.permission_for(&current_agent, "read", &path) != ref_config::Action::Allow
+    {
+        return Err(TOOL_GONE.into());
+    }
+    let content = result.map_err(|_| TOOL_GONE)??;
     Ok(json!({ "file": content }))
 }
 
