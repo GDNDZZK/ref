@@ -114,6 +114,13 @@ function hasProvider(id: string): boolean {
   return Object.hasOwn(providersObj.value, id)
 }
 
+function forwardModelsDoc(id: string, next: JsonObject): void {
+  if (!hasProvider(id)) return
+  // Removing the last model can prune the provider without going through removeProvider.
+  if (!Object.hasOwn(getObjectAt(next, ['provider']) ?? {}, id)) clearCustomProxyState(id)
+  emitDoc(next)
+}
+
 function reservedId(id: string): boolean {
   return hasProvider(id) || Object.hasOwn(getObjectAt(props.doc, ['provider']) ?? {}, id)
 }
@@ -812,7 +819,7 @@ function baseUrlPlaceholderFor(id: string): string {
           :provider-id="id"
           :can-prune-provider="() => canPruneProvider(id, canRename)"
           :env-status="envStatus"
-          @update:doc="hasProvider(id) && emitDoc($event)"
+          @update:doc="forwardModelsDoc(id, $event)"
         />
       </DraftCardBody>
     </div>
