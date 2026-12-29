@@ -829,6 +829,7 @@ function reviewItems(
   index: ScopeIndex,
   priorCut: ReleaseCut,
   nextCut: ReleaseCut,
+  live: PathSide,
 ): PreviewDecision {
   const picked = new Set(target.ids)
   if (!picked.size && !target.draft_paths.length) return reject
@@ -860,10 +861,12 @@ function reviewItems(
   }
 
   for (const [id, path] of index.paths) {
-    if (!previous.has(id) && draft.has(JSON.stringify(path))) return reject
+    // A newly released path was hit by this selection. Older releases can be re-edited.
+    if (previous.has(id)) continue
+    if (draft.has(JSON.stringify(path)) || (next.has(id) && touches(live, path))) return reject
   }
   // Draft paths are not themselves in the saved ledger.
-  if (sources.some((path) => touches(nextCut.kept, path))) return reject
+  if (sources.some((path) => touches(nextCut.kept, path) || touches(live, path))) return reject
   const marks = new Map(evidence.marks.map((item) => [item.id, item.path]))
   const reverse: string[][] = []
   let hidden = 0
@@ -888,7 +891,9 @@ function reviewItems(
   const reserved = new Set<string>()
   let subtree = false
   function available(path: string[]): Set<string> {
-    if (touches(priorCut.released, path) || touches(nextCut.kept, path)) return new Set()
+    if (touches(priorCut.released, path) || touches(nextCut.kept, path) || touches(live, path)) {
+      return new Set()
+    }
     const free = aliasSlots(saved, path, index)
     for (const key of free) if (draft.has(key)) free.delete(key)
     return free
@@ -992,5 +997,5 @@ export function reviewPreview(
     for (const id of target.ids) roots.add(index.paths.get(id)![0]!)
     if (!sameOutside(evidence.draft, parsed, roots)) return reject
   }
-  return reviewItems(saved, ledger, previous, next, target, evidence, index, priorCut, nextCut)
+  return reviewItems(saved, ledger, previous, next, target, evidence, index, priorCut, nextCut, live)
 }
