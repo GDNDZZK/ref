@@ -14023,10 +14023,61 @@ fn observer_readonly_hello_forces_locked_split_and_zero_forbidden_rpcs() {
     assert_eq!(app.tile_ids(), vec!["ses_1"]);
 }
 
+// Read just the visible error bars in this fixture's zoomed chat, not the layout cache.
+fn visible_observer_tail(term: &Terminal<TestBackend>, view: &SessionView, expected: &str) -> bool {
+    let buf = term.backend().buffer();
+    let area = view.chat.area;
+    if area.width <= 7 || area.intersection(buf.area) != area {
+        return false;
+    }
+    let left = area.x + 1;
+    let right = area.right() - 2; // omit right padding and scrollbar
+    let expected = text::one_line(expected);
+    let mut remaining = expected.as_str();
+    let mut next_y = None;
+    for y in area.y..area.bottom() {
+        let bar = &buf[(left + 2, y)];
+        if bar.symbol() != "┃" || bar.fg != crate::ui::theme::ERROR {
+            continue;
+        }
+        if let Some(next) = next_y {
+            if next != y {
+                return false; // more than one error block
+            }
+            // A soft wrap can consume a separating space.
+            remaining = remaining.strip_prefix(' ').unwrap_or(remaining);
+        }
+        let mut line = String::new();
+        let mut x = left;
+        while x < right {
+            let symbol = buf[(x, y)].symbol();
+            line.push_str(symbol);
+            x += text::width(symbol).max(1) as u16;
+        }
+        let Some(body) = line.trim_end_matches(' ').strip_prefix("  ┃ ") else {
+            return false;
+        };
+        let Some(rest) = remaining.strip_prefix(body) else {
+            return false;
+        };
+        remaining = rest;
+        next_y = Some(y + 1);
+    }
+    next_y.is_some() && remaining.is_empty()
+}
+
 #[test]
 fn observer_snapshot_precedes_warning_and_reset() {
     use crate::app::Pending;
     use crate::net::NetEvent;
+
+    // Wrapping probes using both fb72fa51 texts, not a captured combined server warning.
+    const CONFLICT: &str = "保存冲突，本次更改仅在内存。请先复制未保存内容，勿关闭或更新。";
+    const BARRIER: &str =
+        "历史记录损坏，已保留原记录。模型只使用损坏处之后的上下文，较早消息仍可向上翻阅。";
+    let combined = format!("{CONFLICT}{BARRIER}");
+    let reversed = format!("{BARRIER}{CONFLICT}");
+    let clipped = combined.strip_suffix('。').expect("fixture terminator");
 
     let (tx, mut rx) = mpsc::unbounded_channel();
     let mut app = App::new(Client::new(tx), TEST_CWD.into(), InitPlan::default());
@@ -14067,7 +14118,44 @@ fn observer_snapshot_precedes_warning_and_reset() {
     snapshot.more_before = true;
     snapshot.total_messages += 1;
 
-    for reconnect in [false, true] {
+    let fresh = msg("fresh", Role::User, MessageSource::Human, 3, "fresh row");
+    let silent = observer_snapshot(live.clone(), vec![fresh]);
+    let zoom_tail = |app: &mut App, warning: &str, w: u16, h: u16| {
+        app.toasts.items.clear();
+        app.zoom(TEST_SESSION);
+        assert!(app.readonly && app.mode == Mode::Watch && app.is_background_view(TEST_SESSION));
+        assert!(app.watch.zoom.as_deref() == Some(TEST_SESSION));
+        let view = app.views.get_mut(TEST_SESSION).expect("observer view");
+        assert!(!view.foreground);
+        view.chat.scroll_to_bottom(false);
+        let (term, screen) = render(app, w, h);
+        let view = &app.views[TEST_SESSION];
+        assert!(
+            visible_observer_tail(&term, view, warning),
+            "observer zoom tail {w}x{h}"
+        );
+        if warning == combined.as_str() {
+            if w == 80 {
+                // A complete match in this viewport necessarily spans several rows.
+                assert!(text::width(warning) > usize::from(view.chat.area.width));
+            }
+            assert!(
+                !visible_observer_tail(&term, view, &reversed),
+                "accepted reversed tail {w}x{h}"
+            );
+            assert!(
+                !visible_observer_tail(&term, view, clipped),
+                "accepted clipped tail {w}x{h}"
+            );
+        }
+        screen
+    };
+
+    for (reconnect, reply, warning) in [
+        (false, &snapshot, Some(BARRIER)),
+        (true, &silent, None),
+        (true, &snapshot, Some(combined.as_str())),
+    ] {
         if reconnect {
             app.on_net(NetEvent::Disconnected("offline".into()));
         }
@@ -14107,17 +14195,58 @@ fn observer_snapshot_precedes_warning_and_reset() {
             app.on_net(reset());
             assert!(app.toasts.items.is_empty());
             assert_eq!(app.views[TEST_SESSION].history_gen, before);
+            assert!(app.views[TEST_SESSION].error.is_none());
+        } else {
+            assert!(app.views[TEST_SESSION].error.as_deref() == Some(BARRIER));
         }
         app.on_net(NetEvent::Frame(ServerFrame::Response {
             id,
             ok: true,
-            result: json!({"snapshot": snapshot}),
+            result: json!({"snapshot": reply}),
             error: None,
             code: None,
         }));
         assert!(!app.pending.contains_key(&id));
         let view = &app.views[TEST_SESSION];
         assert!(view.loaded && !view.foreground && view.history_gen > before);
+        assert_eq!(
+            (view.loaded_start, view.total_messages),
+            (reply.start_seq, reply.total_messages)
+        );
+        assert_eq!(view.messages.len(), reply.messages.len());
+        assert!(view.error.as_deref() == reconnect.then_some(BARRIER));
+        let generation = view.history_gen;
+        let Some(warning) = warning else {
+            // No new Error: the reused view retains its old tail, not a replay from the server.
+            assert!(view.info.status.is_idle());
+            assert!(view.info.last_error.is_none() && view.queued.is_empty());
+            assert!(matches!(
+                view.messages.as_slice(),
+                [only] if only.id == "fresh" && only.error.is_none()
+            ));
+            assert!(!app.toasts.items.iter().any(|t| t.level == ToastLevel::Error));
+            let screen = zoom_tail(&mut app, BARRIER, 120, 32);
+            assert!(
+                screen.contains("fresh row") && !screen.contains("kept row"),
+                "silent snapshot 120x32"
+            );
+
+            app.on_net(reset());
+            let view = &app.views[TEST_SESSION];
+            assert!(view.history_gen > generation);
+            assert_eq!((view.loaded_start, view.total_messages), (1, 2));
+            assert!(matches!(view.messages.as_slice(), [only] if only.id == kept.id));
+            assert!(view.error.as_deref() == Some(BARRIER));
+            assert!(!app.toasts.items.iter().any(|t| t.level == ToastLevel::Error));
+            let screen = zoom_tail(&mut app, BARRIER, 120, 32);
+            assert!(
+                screen.contains("kept row") && !screen.contains("fresh row"),
+                "silent reset 120x32"
+            );
+            assert!(drain_requests(&mut rx).is_empty());
+            continue;
+        };
+        assert!(view.messages.first().is_some_and(|m| m.id == kept.id));
         assert!(view.last_message().is_some_and(|m| {
             m.id == "drop"
                 && matches!(
@@ -14126,32 +14255,31 @@ fn observer_snapshot_precedes_warning_and_reset() {
                         if image.id.as_deref() == Some("drop:1:0") && image.data.is_empty()
                 )
         }));
-        if !reconnect {
-            assert!(view.error.is_none());
-        }
-        let generation = view.history_gen;
-        if reconnect {
-            // Two Error events compete for one tail slot, even if both toasts survive.
-            app.on_net(error("conflict only"));
-            app.on_net(error("barrier only"));
-            app.toasts.items.clear();
-            let (_, screen) = render(&mut app, 120, 32);
-            assert!(screen.contains("barrier only") && !screen.contains("conflict only"));
-        }
-        let warning = if reconnect {
-            "Save conflict. History barrier."
-        } else {
-            "History barrier."
-        };
+        // The first new Error on the last connection replaces the retained barrier in one go.
+        let label = crate::util::session_label(&view.info);
+        let toast = text::truncate(&format!("{label}: {}", text::one_line(warning)), 200);
+        app.toasts.items.clear();
         app.on_net(error(warning));
         assert!(app.views[TEST_SESSION].error.as_deref() == Some(warning));
-        assert!(app.toasts.items.iter().any(|t| t.text.contains(warning)));
-        // The transcript must show the entire warning without the background toast.
+        assert!(matches!(
+            app.toasts.items.as_slice(),
+            [t] if t.level == ToastLevel::Error && t.text == toast
+        ));
+
+        // The compact grid shows this live tile, but doesn't draw its session error tail.
         app.toasts.items.clear();
-        app.zoom(TEST_SESSION);
-        let (_, screen) = render(&mut app, 120, 32);
-        assert!(screen.contains(warning));
+        app.unzoom();
+        let (_, grid) = render(&mut app, 120, 32);
+        assert!(app.watch.zoom.is_none());
+        assert!(matches!(app.watch.tiles.as_slice(), [(sid, _)] if sid == TEST_SESSION));
+        assert!(grid.contains("removed row"));
+        assert!(
+            !grid.contains("历史记录损坏") && !grid.contains("保存冲突"),
+            "unexpected grid tail 120x32"
+        );
+        let screen = zoom_tail(&mut app, warning, 120, 32);
         assert!(screen.contains("removed row") && screen.contains("sample.png"));
+        zoom_tail(&mut app, warning, 80, 24);
 
         scroll_to_top_and_load_older(&mut app);
         let (page, start, end) = range_request(&app).expect("missing older page");
@@ -14167,6 +14295,7 @@ fn observer_snapshot_precedes_warning_and_reset() {
         // Same first id and page boundary: the intervening Reset invalidates this reply.
         app.on_net(reset());
         assert!(app.views[TEST_SESSION].history_gen > generation);
+        assert!(app.views[TEST_SESSION].error.as_deref() == Some(warning));
         respond_to_range(
             &mut app,
             page,
@@ -14177,6 +14306,7 @@ fn observer_snapshot_precedes_warning_and_reset() {
         );
         assert!(!app.pending.contains_key(&page));
         let view = app.views.get_mut(TEST_SESSION).expect("observer view");
+        assert!(view.error.as_deref() == Some(warning));
         assert_eq!((view.loaded_start, view.total_messages), (1, 2));
         assert!(matches!(view.messages.as_slice(), [only] if only.id == kept.id));
         assert!(
@@ -14192,6 +14322,30 @@ fn observer_snapshot_precedes_warning_and_reset() {
         assert!(!screen.contains("late row"));
         assert!(drain_requests(&mut rx).is_empty());
     }
+
+    // Independent events compete for one slot, not additional warnings from Attach.
+    app.toasts.items.clear();
+    app.on_net(error("conflict only"));
+    assert!(
+        app.views[TEST_SESSION].error.as_deref() == Some("conflict only"),
+        "first independent error"
+    );
+    app.on_net(error("barrier only"));
+    assert!(
+        app.views[TEST_SESSION].error.as_deref() == Some("barrier only"),
+        "second independent error"
+    );
+    assert_eq!(app.toasts.items.len(), 2);
+    let screen = zoom_tail(&mut app, "barrier only", 120, 32);
+    assert!(
+        screen.contains("barrier only") && !screen.contains("conflict only"),
+        "independent error replacement 120x32"
+    );
+    assert!(
+        !screen.contains("保存冲突") && !screen.contains("历史记录损坏"),
+        "stale combined tail 120x32"
+    );
+    assert!(drain_requests(&mut rx).is_empty());
 }
 
 #[test]
