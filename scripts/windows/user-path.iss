@@ -31,12 +31,35 @@ const
   PathAbortIfHung = $0002;
   PathTimeoutMs = 2000;
 #endif
+#if defined(RefSetupTest) && defined(GitFixture)
+  LeftAccessDenied = 5;
+  LeftNotReady = 21;
+  LeftSharingViolation = 32;
+  LeftLockViolation = 33;
+  LeftInvalidParameter = 87;
+  LeftInvalidName = 123;
+  LeftNameTooLong = 206;
+  LeftNotDirectory = 267;
+  LeftDeletePending = 303;
+
+type
+  TLeftRootUnits = array of Word;
+#endif
 
 var
   { When CommitPath fails, a pending ownership intent must survive an uncertain write. }
   PathWriteUncertain: Boolean;
 #ifdef RefSetupTest
   PathRechecking: Boolean;
+#endif
+#if defined(RefSetupTest) && defined(GitFixture)
+  LeftBase: TLeftRootUnits;
+  LeftUnits: Integer;
+  LeftDiff, LeftLevel, LeftCause: String;
+#endif
+#if defined(RefSetupTest) && defined(RefSetupPathEdges)
+  S4Mode, S4Events: Cardinal;
+  S4Reading: Boolean;
 #endif
 
 function PathOpenKey(Key: HKEY; Subkey: String; Options, Access: Cardinal;
@@ -90,6 +113,75 @@ begin
       'PATH 过长。请缩短后重试。'));
 end;
 
+#if defined(RefSetupTest) && defined(RefSetupPathEdges)
+procedure S4Arm;
+begin
+  S4Reading := False;
+  S4Events := 0;
+  if not RegQueryDWordValue(HKCU, PathTestKey, 'S4Mode', S4Mode) then S4Mode := 0;
+  if S4Mode > 18 then S4Mode := 0;
+  if S4Mode <> 0 then
+    if RegValueExists(HKCU, PathTestKey, 'S4Events') then S4Events := 8388608;
+end;
+
+procedure S4Note(Event: Cardinal);
+var
+  Classification, Prefix: Cardinal;
+  Valid: Boolean;
+begin
+  if S4Mode = 0 then Exit;
+  case S4Mode of
+    1, 2: Classification := 4;
+    3, 4, 5, 6, 7: Classification := 8;
+    8, 10, 11: Classification := 32;
+    9: Classification := 16;
+    12, 13, 14: Classification := 64;
+    15: Classification := 128;
+    16: Classification := 256;
+    17: Classification := 512;
+    18: Classification := 1024;
+  else
+    Classification := 0;
+  end;
+  if S4Mode >= 15 then Prefix := 2 else Prefix := 0;
+  { Only switch -> classification -> completion, omitting switch for 1..14. }
+  if Event = 1 then
+    Valid := not S4Reading and (S4Events = Prefix + Classification)
+  else if Event = 2 then
+    Valid := S4Reading and (Prefix = 2) and (S4Events = 0)
+  else
+    Valid := S4Reading and (Event = Classification) and (S4Events = Prefix);
+  if Valid then S4Events := S4Events or Event else S4Events := 8388608;
+  { Never let an observation error stand in for a product exception. }
+  try
+    if not RegWriteDWordValue(HKCU, PathTestKey, 'S4Events', S4Events) then
+      S4Events := 8388608;
+  except
+    S4Events := 8388608;
+  end;
+end;
+
+procedure S4BetweenReads;
+var
+  Changed: Boolean;
+begin
+  if not S4Reading or (S4Mode < 15) then Exit;
+  if S4Events <> 0 then begin
+    S4Note(8388608);
+    Exit;
+  end;
+  case S4Mode of
+    15: Changed := RegWriteExpandStringValue(HKCU, PathUserKey, 'Path', 'AB');
+    16: Changed := RegWriteStringValue(HKCU, PathUserKey, 'Path', 'A');
+    17: Changed := RegWriteStringValue(HKCU, PathUserKey, 'Path', 'ABC');
+    18: Changed := RegDeleteValue(HKCU, PathUserKey, 'Path');
+  else
+    Changed := False;
+  end;
+  if Changed then S4Note(2) else S4Note(8388608);
+end;
+#endif
+
 function PathReadVariable(UserScope: Boolean; Name: String): TPathValue;
 var
   Key, Handle: HKEY;
@@ -110,7 +202,14 @@ begin
   Result.Kind := 0;
   Result.Raw := '';
   Status := PathOpenKey(Key, Subkey, 0, PathQueryAccess, Handle);
-  if Status = PathNotFound then Exit;
+  if Status = PathNotFound then begin
+#if defined(RefSetupTest) && defined(RefSetupPathEdges)
+    if S4Reading then begin
+      if S4Mode = 1 then S4Note(4) else S4Note(8388608);
+    end;
+#endif
+    Exit;
+  end;
   if Status <> 0 then RaiseException('PATH: ' + SysErrorMessage(Status));
   try
     { Query the stored bytes: RegGetValueW can reserve or supply a terminator. }
@@ -119,25 +218,88 @@ begin
     Capacity := 0;
     Bytes := 0;
     Status := PathQuerySize(Handle, Name, 0, Kind, 0, Capacity);
+#if defined(RefSetupTest) && defined(RefSetupPathEdges)
+    if S4Reading and (Status = PathNotFound) then begin
+      if S4Mode = 2 then S4Note(4) else S4Note(8388608);
+    end;
+#endif
     if Status <> PathNotFound then begin
       if Status <> 0 then RaiseException('PATH: ' + SysErrorMessage(Status));
-      if (Kind <> PathString) and (Kind <> PathExpandString) then PathInvalid;
-      if (Capacity < 2) or (Capacity mod 2 <> 0) then PathInvalid;
-      if Capacity > 2 * PathMaxUnits then PathCheckSize(PathMaxUnits);
+      if (Kind <> PathString) and (Kind <> PathExpandString) then begin
+#if defined(RefSetupTest) && defined(RefSetupPathEdges)
+        if S4Reading then begin
+          if (Kind = 4) and (Capacity = 4) then S4Note(16) else S4Note(8388608);
+        end;
+#endif
+        PathInvalid;
+      end;
+      if (Capacity < 2) or (Capacity mod 2 <> 0) then begin
+#if defined(RefSetupTest) && defined(RefSetupPathEdges)
+        if S4Reading then begin
+          if (Kind = 1) and (((S4Mode = 10) and (Capacity = 0)) or
+            ((S4Mode = 11) and (Capacity = 3))) then S4Note(32) else S4Note(8388608);
+        end;
+#endif
+        PathInvalid;
+      end;
+      if Capacity > 2 * PathMaxUnits then begin
+#if defined(RefSetupTest) && defined(RefSetupPathEdges)
+        if S4Reading then begin
+          if (S4Mode = 8) and (Kind = 1) and (Capacity = 65536) then
+            S4Note(32) else S4Note(8388608);
+        end;
+#endif
+        PathCheckSize(PathMaxUnits);
+      end;
 
       SetLength(Buffer, Capacity div 2);
       Bytes := Capacity;
+#if defined(RefSetupTest) && defined(RefSetupPathEdges)
+      if S4Reading and (S4Mode >= 15) then begin
+        if UserScope and (Name = 'Path') and (Kind = 1) and (Capacity = 6) then
+          S4BetweenReads
+        else
+          S4Note(8388608);
+      end;
+#endif
       Status := PathQueryData(Handle, Name, 0, DataKind, Buffer, Bytes);
-      if Status <> 0 then RaiseException('PATH: ' + SysErrorMessage(Status));
-      if (Kind <> DataKind) or (Bytes <> Capacity) then PathInvalid;
+      if Status <> 0 then begin
+#if defined(RefSetupTest) && defined(RefSetupPathEdges)
+        if S4Reading then begin
+          if Status = 234 then S4Note(512)
+          else if Status = PathNotFound then S4Note(1024);
+        end;
+#endif
+        RaiseException('PATH: ' + SysErrorMessage(Status));
+      end;
+      if (Kind <> DataKind) or (Bytes <> Capacity) then begin
+#if defined(RefSetupTest) && defined(RefSetupPathEdges)
+        if S4Reading then begin
+          if (DataKind = 2) and (Bytes = Capacity) then S4Note(128)
+          else if (Kind = DataKind) and (Bytes = 4) then S4Note(256);
+        end;
+#endif
+        PathInvalid;
+      end;
       if Length(Buffer) <> Capacity div 2 then PathInvalid;
-      if Pos(#0, Buffer) <> Length(Buffer) then PathInvalid;
+      if Pos(#0, Buffer) <> Length(Buffer) then begin
+#if defined(RefSetupTest) && defined(RefSetupPathEdges)
+        if S4Reading then S4Note(64);
+#endif
+        PathInvalid;
+      end;
       Result.Raw := Copy(Buffer, 1, Length(Buffer) - 1);
       Result.Kind := Kind;
       Result.Exists := True;
+#if defined(RefSetupTest) && defined(RefSetupPathEdges)
+      if S4Reading then S4Note(8);
+#endif
     end;
   finally
     CloseStatus := PathCloseKey(Handle);
+#if defined(RefSetupTest) && defined(RefSetupPathEdges)
+    if S4Reading and (CloseStatus <> 0) then S4Note(8388608);
+#endif
   end;
   if CloseStatus <> 0 then RaiseException('PATH: ' + SysErrorMessage(CloseStatus));
 end;
@@ -146,6 +308,43 @@ function ReadPath(UserScope: Boolean): TPathValue;
 begin
   Result := PathReadVariable(UserScope, 'Path');
 end;
+
+#if defined(RefSetupTest) && defined(RefSetupPathEdges)
+function S4ReadProbe: Boolean;
+var
+  Value: TPathValue;
+  Rejected, Matches: Boolean;
+begin
+  Result := (S4Mode >= 1) and (S4Mode <= 18);
+  if not Result then Exit;
+  Rejected := False;
+  S4Reading := True;
+  try
+    try
+      Value := ReadPath(S4Mode <> 6);
+    except
+      Rejected := True;
+    end;
+  finally
+    S4Reading := False;
+  end;
+
+  Matches := False;
+  if Rejected then
+    Matches := S4Mode >= 8
+  else begin
+    case S4Mode of
+      1, 2: Matches := not Value.Exists and (Value.Kind = 0) and (Value.Raw = '');
+      3: Matches := Value.Exists and (Value.Kind = 1) and (Value.Raw = '');
+      4, 6: Matches := Value.Exists and (Value.Kind = 1) and (Value.Raw = 'AB');
+      5: Matches := Value.Exists and (Value.Kind = 2) and (Value.Raw = '%TOOLSDIR%');
+      7: Matches := Value.Exists and (Value.Kind = 1) and (Value.Raw = StringOfChar('A', 32766));
+    end;
+  end;
+  { S4Note also requires this mode's exact actual classification before completion. }
+  if Matches then S4Note(1) else S4Note(8388608);
+end;
+#endif
 
 #ifdef RefSetupTest
 function PathFixtureVariable(Name: String; UserScope: Boolean): String;
@@ -286,6 +485,56 @@ begin
 end;
 #endif
 
+#if defined(RefSetupTest) && defined(GitFixture)
+{ Compare only; never use the snapshot to access the source tree. }
+procedure LeftRemember(Value: String);
+var
+  I: Integer;
+begin
+  SetArrayLength(LeftBase, Length(Value));
+  for I := 1 to Length(Value) do LeftBase[I - 1] := Ord(Value[I]);
+end;
+
+procedure LeftObserve(Site, Value: String);
+var
+  I: Integer;
+begin
+  if LeftDiff <> 'same' then Exit;
+  if Value = '' then begin
+    LeftDiff := Site + '-empty';
+    Exit;
+  end;
+  if (LeftUnits > GetArrayLength(LeftBase)) or (Length(Value) <> LeftUnits) then begin
+    LeftDiff := Site + '-changed';
+    Exit;
+  end;
+  for I := 1 to LeftUnits do
+    if Ord(Value[I]) <> LeftBase[I - 1] then begin
+      LeftDiff := Site + '-changed';
+      Exit;
+    end;
+end;
+
+function LeftError(Code: Cardinal): String;
+begin
+  case Code of
+    PathNotFound: Result := 'file';
+    PathParentNotFound: Result := 'path';
+    LeftAccessDenied: Result := 'denied';
+    LeftNotReady: Result := 'not-ready';
+    LeftSharingViolation: Result := 'sharing';
+    LeftLockViolation: Result := 'lock';
+    LeftInvalidParameter: Result := 'parameter';
+    LeftInvalidName: Result := 'invalid-name';
+    LeftNameTooLong: Result := 'too-long';
+    LeftNotDirectory: Result := 'not-directory';
+    LeftDeletePending: Result := 'delete-pending';
+  else
+    Result := 'other';
+  end;
+end;
+#endif
+
 { Inspect the DOS device namespace before asking the drive or its filesystem.
   Only the first mapping is current. Reject redirectors, SUBST and aliases. }
 function PathLocalVolume(Root: String): Boolean;
@@ -294,17 +543,48 @@ var
   I, Terminator: Integer;
 begin
   Result := False;
+#if defined(RefSetupTest) && defined(GitFixture)
+  if LeftDiff <> '' then LeftObserve('volume', Root);
+#endif
 #ifdef RefSetupTest
-  if PathFailure('remote') or (PathRechecking and PathFailure('late-remote')) then Exit;
+  if PathFailure('remote') or (PathRechecking and PathFailure('late-remote')) then begin
+#ifdef GitFixture
+    if LeftDiff <> '' then LeftCause := 'fixture';
+#endif
+    Exit;
+  end;
 #endif
   SetLength(Device, PathDeviceCapacity);
-  if PathQueryDevice(Copy(Root, 1, 2), Device, PathDeviceCapacity) = 0 then Exit;
+  if PathQueryDevice(Copy(Root, 1, 2), Device, PathDeviceCapacity) = 0 then begin
+#if defined(RefSetupTest) && defined(GitFixture)
+    if LeftDiff <> '' then LeftCause := 'query';
+#endif
+    Exit;
+  end;
   Terminator := Pos(#0, Device);
-  if Terminator <= Length(PathDevicePrefix) + 1 then Exit;
-  if not PathStartsWith(Device, PathDevicePrefix, True) then Exit;
+  if Terminator <= Length(PathDevicePrefix) + 1 then begin
+#if defined(RefSetupTest) && defined(GitFixture)
+    if LeftDiff <> '' then LeftCause := 'terminator';
+#endif
+    Exit;
+  end;
+  if not PathStartsWith(Device, PathDevicePrefix, True) then begin
+#if defined(RefSetupTest) && defined(GitFixture)
+    if LeftDiff <> '' then LeftCause := 'prefix';
+#endif
+    Exit;
+  end;
   for I := Length(PathDevicePrefix) + 1 to Terminator - 1 do
-    if (Device[I] < '0') or (Device[I] > '9') then Exit;
+    if (Device[I] < '0') or (Device[I] > '9') then begin
+#if defined(RefSetupTest) && defined(GitFixture)
+      if LeftDiff <> '' then LeftCause := 'digit';
+#endif
+      Exit;
+    end;
   Result := PathDriveType(Root) = PathFixedDrive;
+#if defined(RefSetupTest) && defined(GitFixture)
+  if (LeftDiff <> '') and not Result then LeftCause := 'drive-type';
+#endif
 end;
 
 { GetFileAttributesW reports the link itself only for the final component. }
@@ -314,20 +594,41 @@ var
   NativeName: String;
 begin
   Result := LocalFileUnknown;
+#if defined(RefSetupTest) && defined(GitFixture)
+  if LeftDiff <> '' then LeftObserve('node', Name);
+#endif
   try
     NativeName := ApplyPathRedirRulesForCurrentProcess(True, Name);
   except
+#if defined(RefSetupTest) && defined(GitFixture)
+    if LeftDiff <> '' then LeftCause := 'redir';
+#endif
     Exit;  { An unrepresentable name is not evidence of absence. }
   end;
   Attributes := PathAttributes(NativeName);
   if Attributes = PathInvalidAttributes then begin
     ErrorCode := DLLGetLastError;
+#if defined(RefSetupTest) && defined(GitFixture)
+    if LeftDiff <> '' then LeftCause := LeftError(ErrorCode);
+#endif
     if (ErrorCode = PathNotFound) or (ErrorCode = PathParentNotFound) then
       Result := LocalFileMissing;
     Exit;
   end;
-  if (Attributes and (PathReparse or PathOffline)) <> 0 then Exit;
+  if (Attributes and (PathReparse or PathOffline)) <> 0 then begin
+#if defined(RefSetupTest) && defined(GitFixture)
+    if LeftDiff <> '' then begin
+      if (Attributes and PathReparse) = 0 then LeftCause := 'offline'
+      else if (Attributes and PathOffline) = 0 then LeftCause := 'reparse'
+      else LeftCause := 'both';
+    end;
+#endif
+    Exit;
+  end;
   if ((Attributes and PathDirectory) <> 0) = Directory then Result := LocalFilePresent;
+#if defined(RefSetupTest) && defined(GitFixture)
+  if (LeftDiff <> '') and (Result <> LocalFilePresent) then LeftCause := 'type';
+#endif
 end;
 
 function ProbeLocalDirectory(Dir: String): Integer;
@@ -336,15 +637,41 @@ var
   I: Integer;
 begin
   Result := LocalFileUnknown;
+#if defined(RefSetupTest) && defined(GitFixture)
+  if LeftDiff <> '' then LeftObserve('dir', Dir);
+#endif
   if (Copy(Dir, 2, 2) <> ':\') or PathHasInvalidCharacters(Dir, True) or
-     (Pos('\\', Dir) <> 0) then Exit;
+     (Pos('\\', Dir) <> 0) then begin
+#if defined(RefSetupTest) && defined(GitFixture)
+    if LeftDiff <> '' then begin
+      LeftLevel := 'input';
+      LeftCause := 'format';
+    end;
+#endif
+    Exit;
+  end;
   Root := Copy(Dir, 1, 3);
+#if defined(RefSetupTest) && defined(GitFixture)
+  if LeftDiff <> '' then begin
+    LeftUnits := 3;
+    LeftLevel := 'volume';
+  end;
+#endif
   if not PathLocalVolume(Root) then Exit;
+#if defined(RefSetupTest) && defined(GitFixture)
+  if LeftDiff <> '' then LeftLevel := 'drive';
+#endif
   if PathNodeState(Root, True) <> LocalFilePresent then Exit;
   Result := LocalFilePresent;
   Dir := AddBackslash(Dir);
   for I := Length(Root) + 1 to Length(Dir) do begin
     if Dir[I] <> '\' then Continue;
+#if defined(RefSetupTest) && defined(GitFixture)
+    if LeftDiff <> '' then begin
+      LeftUnits := I - 1;
+      if I = Length(Dir) then LeftLevel := 'leaf' else LeftLevel := 'parent';
+    end;
+#endif
     Result := PathNodeState(Copy(Dir, 1, I - 1), True);
     if Result <> LocalFilePresent then Exit;
   end;
