@@ -192,6 +192,31 @@ describe('ChatSession', () => {
       late.resolve(shared)
       queue.dispose()
     }
+
+    // Start B's first lookup only after A has cached the same public ID.
+    const cold = await imageQueue()
+    try {
+      cold.request.mockResolvedValueOnce(shared)
+      expect((await cold.session.imageUrl(cold.id)) === shared.url).toBe(true)
+      expect(cold.session.storedUrl(cold.id) === shared.url).toBe(true)
+      expect(cold.getImage.mock.calls).toEqual([['ses_1', cold.id, false]])
+      expect(cold.other.storedUrl(cold.id)).toBeUndefined()
+
+      const denied = unbound(cold.other.imageUrl(cold.id))
+      expect(cold.getImage.mock.calls).toEqual([
+        ['ses_1', cold.id, false],
+        ['other', cold.id, false],
+      ])
+      expect(cold.other.storedUrl(cold.id)).toBeUndefined()
+      cold.one.reject(new RefError('Unavailable', 'preview_unbound'))
+      expect(await denied).toBe(true)
+      expect(cold.other.storedUrl(cold.id)).toBeUndefined()
+      expect(cold.other.storedError(cold.id)).toBe('preview_unbound')
+      expect(cold.session.storedUrl(cold.id) === shared.url).toBe(true)
+      expect(cold.session.storedError(cold.id)).toBeUndefined()
+    } finally {
+      cold.dispose()
+    }
   })
 
   it('retains active images across cache hits and rejects overflow until a viewer leaves', async () => {
