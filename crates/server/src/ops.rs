@@ -3995,6 +3995,7 @@ pub(crate) mod tests {
         let original = json!(old.messages);
         persist(&hub, &seed);
         assert!(hub.store.flush().is_ok() && !seed.lock().text_base.conflicted());
+        let mut retain = RetainOnLoss { busy: &hub.owner.busy, pending: false };
         let pending = PendingDb { hub: &hub, db: Some(hub.connect()) };
         let db = pending.db.as_ref().expect("independent connection");
         let read = |sid: &str| -> Rows {
@@ -4019,8 +4020,12 @@ pub(crate) mod tests {
             (live, rows)
         } else { (seed.clone(), seeded) };
         let conn = hub.add_conn();
-        conn.lock().hello = true;
-        conn.lock().watch.insert(s.id.clone());
+        {
+            let mut c = conn.lock();
+            c.hello = true;
+            assert!(!c.readonly && c.watch.insert(s.id.clone()));
+        }
+        let connected = || !conn.kill.is_cancelled() && !conn.out.overflow.load(SeqCst);
         if change == "goal" { check_goal_pair(&hub, &conn, &s, &answer.id, &paths).await; }
         let control = change == "same";
         let (base, mut want) = {
@@ -4062,13 +4067,22 @@ pub(crate) mod tests {
         let draft = json!(want.messages);
         let gate = |point| arm(&hub.store.path, &s.id, point);
         let ordinary = gate(FP::LiveStart);
+        let queued = gate(FP::CheckedQueued);
         let close = gate(FP::CheckedStart);
         let answered = gate(FP::Answered);
         let staged = gate(FP::Staged);
+        let committed = gate(FP::Committed);
+        let check = gate(FP::BeforeCheck);
+        let answering = gate(FP::BeforeAnswer);
         let exit = gate(FP::WatchExit);
+        assert!(connected() && !base.conflicted());
         if !checked {
             persist(&hub, &s);
-            assert!(hub.store.flush().is_ok() && ordinary.count() == 1 && close.count() == 0);
+            assert!(hub.store.flush().is_ok() && ordinary.count() == 1, "ordinary dispatch");
+            assert!(queued.count() == 0 && close.count() == 0 && answered.count() == 0
+                && check.count() == 0 && answering.count() == 0, "ordinary isolation");
+            let saved_count = usize::from(!base.conflicted());
+            assert!(staged.count() == saved_count && committed.count() == saved_count, "ordinary save");
             if control {
                 let saved = read(&s.id);
                 assert!(!base.conflicted() && saved != before && matches_rows(&saved, &want), "queued rows");
@@ -4076,9 +4090,41 @@ pub(crate) mod tests {
         }
         let invoke_close = checked || control;
         let success = if invoke_close {
+            let prior = usize::from(!checked);
+            assert!(ordinary.count() == prior && staged.count() == prior && committed.count() == prior);
+            {
+                let st = s.lock();
+                assert!(registered(&hub, &s) && Arc::ptr_eq(&st.text_base, &base) && !base.conflicted());
+                assert!(!st.closed && st.info.closed_at.is_none() && memory_matches(&st, &want, false));
+            }
+            assert!(connected() && conn.lock().watch.contains(&s.id));
             let req = Request::Close { session_id: s.id.clone() };
+            retain.pending = true;
+            let t0 = Instant::now();
+            let d = t0 + SESSION_STOP_WAIT / 2;
             let result = crate::api::handle(&hub, &conn, req).await;
-            assert!(hub.store.flush().is_ok() && close.count() == 1 && answered.count() == 1);
+            let t1 = Instant::now();
+            assert!(t0 <= t1 && t1 < d, "close return");
+            assert!(answered.seen_before(1, d).await, "close answer");
+            assert!(final_probe::fence(&hub.store, &s.id, d) == Ok(true), "close fence");
+            let n = answered.count();
+            assert!(queued.count() == 1 && close.count() == 1 && n == 1, "close dispatch");
+            let sent = queued.at();
+            let start = close.at();
+            let answer = Some(answered.at());
+            // The queue probe follows send; the answer probe can even trail the caller.
+            let timely = |ret: Instant, n: usize, answer: Option<Instant>| -> bool {
+                t0 <= ret && ret < d && n == 1 && t0 <= sent && sent <= ret
+                    && t0 <= start && start <= ret && answer.is_some_and(|at| start <= at && at < d)
+            };
+            assert!(timely(t1, n, answer), "close interval");
+            retain.pending = false;
+            assert!(!timely(d, n, answer) && !timely(t1, n, Some(d)));
+            assert!(!timely(t1, n, None) && !timely(t1, 2, answer));
+            assert!(timely(t1, n, Some(t1 + Duration::from_nanos(1))));
+            let accepted = usize::from(result.is_ok());
+            assert!(staged.count() == prior + accepted && committed.count() == prior + accepted
+                && check.count() == accepted && answering.count() == accepted, "checked save");
             match result {
                 Ok(_) => true,
                 Err(e) => {
@@ -4089,7 +4135,8 @@ pub(crate) mod tests {
         } else { !base.conflicted() };
         assert!(ordinary.count() == usize::from(!checked));
         if success {
-            assert!(!base.conflicted() && registered(&hub, &s) != invoke_close);
+            assert!(!base.conflicted());
+            if invoke_close { assert!(hub.session(&s.id).is_none()); } else { assert!(registered(&hub, &s)); }
             {
                 let st = s.lock();
                 assert!(Arc::ptr_eq(&st.text_base, &base) && st.closed == invoke_close);
@@ -4102,22 +4149,27 @@ pub(crate) mod tests {
             assert!(!control && staged.count() == 0 && base.conflicted());
             assert!(registered(&hub, &s) && read(&s.id) == before, "rejected rows");
             exit.wait().await;
+            assert!(exit.count() == 1);
             let st = s.lock();
             assert!(!st.closed && st.info.closed_at.is_none() && Arc::ptr_eq(&st.text_base, &base));
-            assert!(json!(st.messages) == draft && st.queue.is_empty());
+            assert!(memory_matches(&st, &want, false) && st.window_start_seq == 0 && json!(st.messages) == draft);
         }
         let frames = conn.out.drain();
+        assert!(connected());
         assert_eq!(frames.iter().filter(|f| matches!(f, ServerFrame::Event {
             session_id, event: SessionEvent::Closed } if session_id == &s.id)).count(),
             usize::from(success && invoke_close));
-        assert_eq!(frames.iter().filter(|f| matches!(f, ServerFrame::Event {
-            session_id, event: SessionEvent::Error { text } } if session_id == &s.id && text == SAVE_CONFLICT)).count(),
-            usize::from(!success));
+        let mut errors = frames.iter().filter_map(|f| match f {
+            ServerFrame::Event { session_id, event: SessionEvent::Error { text } }
+                if session_id == &s.id => Some(text.as_str()),
+            _ => None,
+        });
+        assert!(errors.next() == (!success).then_some(SAVE_CONFLICT) && errors.next().is_none());
         if !success {
             assert!(!frames.iter().any(|f| matches!(f, ServerFrame::HistoryChanged {
                 change: Some(HistoryChange::Upserted { session }), .. } if session.id == s.id)));
             let copy = crate::api::handle(&hub, &conn, attach_req(&s, true)).await.ok().expect("copy draft");
-            assert!(copy["snapshot"]["messages"] == draft);
+            assert!(connected() && copy["snapshot"]["messages"] == draft);
             assert!(hub.store.flush().is_ok() && read(&s.id) == before, "copied rows");
             if change == "goal" {
                 // Only after proving failure and copyability, isolate the artificial
