@@ -1360,6 +1360,25 @@ pub(crate) mod tests {
             .eq(st.messages.iter().map(|m| &m.id)));
     }
 
+    pub(crate) async fn barrier_fixture(
+        empty: bool, text_only: bool,
+    ) -> (Arc<Hub>, Arc<Session>, rusqlite::Connection) {
+        let (hub, old) = fixture(text_only).await;
+        if !empty { old.lock().messages.push(user_message(MessageSource::Human, "suffix".into(), vec![])); }
+        close_history(&hub, &old).await;
+        assert!(hub.store.reference_lease().is_ok_and(|shared| shared != text_only));
+        let db = rusqlite::Connection::open(&hub.store.path).ok().expect("fixture");
+        assert!(matches!(db.execute("UPDATE messages SET data='{' WHERE session_id=? AND seq=0", [&old.id]), Ok(1)));
+        let s = get_or_load(&hub, &old.id).await.ok().expect("reopen");
+        assert!(hub.store.flush().is_ok());
+        {
+            let st = s.lock();
+            assert!(st.history_barrier && st.dup_anchor.is_some() && st.window_start_seq == 1);
+            assert!(st.messages.is_empty() == empty && !st.text_base.conflicted());
+        }
+        (hub, s, db)
+    }
+
     pub(crate) async fn new_live(hub: &Arc<Hub>) -> Arc<Session> {
         create_session(hub, CreateOpts {
             cwd: hub.opts.data_dir.to_string_lossy().into_owned(),
@@ -1722,40 +1741,97 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn disconnect_after_accept_keeps_goal() { attach_cut("register", "accepted").await; }
 
-    async fn stale_watcher(action: &str) {
-        let (hub, s) = fixture(false).await;
+    fn watcher_errors(c: &Conn) -> Vec<(String, String)> {
+        use ref_proto::ServerFrame;
+        c.out.drain().into_iter().filter_map(|f| match f {
+            ServerFrame::Event { session_id, event: SessionEvent::Error { text } } => Some((session_id, text)),
+            ServerFrame::Toast { .. } | ServerFrame::Response { .. } |
+            ServerFrame::Event { event: SessionEvent::Closed, .. } => panic!("unexpected watcher frame"),
+            _ => None,
+        }).collect()
+    }
+
+    async fn stale_watcher(action: &str, barrier: bool) {
+        let (hub, s) = if barrier {
+            let (hub, s, db) = barrier_fixture(false, false).await;
+            drop(db);
+            (hub, s)
+        } else {
+            fixture(false).await
+        };
+        let _cleanup = cleanup(&hub);
+        let base = s.lock().text_base.clone();
+        assert!(registered(&hub, &s) && !base.conflicted());
+        assert_eq!(s.lock().history_barrier, barrier);
         let p = Probe::install(&hub, Some(Point::WatchReady));
         let release = Release(p.clone());
-        let (c, all) = (hub.add_conn(), hub.add_conn());
-        c.lock().hello = true;
-        c.lock().watch.insert(s.id.clone());
-        all.lock().hello = true;
+        let clients = [hub.add_conn(), hub.add_conn(), hub.add_conn()];
+        let [full, observer, all] = &clients;
+        for c in &clients { c.lock().hello = true; }
+        full.lock().watch.insert(s.id.clone());
+        observer.lock().readonly = true;
+        observer.lock().watch.insert(s.id.clone());
         all.lock().watch_all = true;
-        let base = s.lock().text_base.clone();
+        let check_routes = |explicit: bool| {
+            for (i, c) in clients.iter().enumerate() {
+                let st = c.lock();
+                assert!(st.hello && !c.kill.is_cancelled() && st.fg.is_empty());
+                assert_eq!(st.readonly, i == 1);
+                assert_eq!(st.watch_all, i == 2);
+                assert_eq!(st.watch.contains(&s.id), i != 2 && explicit);
+                assert_eq!(st.subscribed_to(&s.id), i == 2 || explicit);
+            }
+        };
+        check_routes(true);
+        for c in &clients { assert!(watcher_errors(c).is_empty()); }
         base.mark_conflict();
         p.reached(Point::WatchReady, 1).await;
         match action {
             "replace" => {
-                hub.remove_session(&s.id);
-                hub.insert_session(Session::new(s.info(), vec![], Default::default(), false, false));
-                c.lock().watch.insert(s.id.clone());
+                assert!(hub.remove_session(&s.id).is_some_and(|old| Arc::ptr_eq(&old, &s)));
+                check_routes(false);
+                let replacement = Session::new(s.info(), vec![], Default::default(), false, false);
+                assert!(!Arc::ptr_eq(&replacement, &s));
+                hub.insert_session(replacement.clone());
+                assert!(registered(&hub, &replacement) && !registered(&hub, &s));
+                for c in [full, observer] { assert!(c.lock().watch.insert(s.id.clone())); }
             }
-            "base" => s.lock().text_base = TextBase::fresh(),
+            "base" => {
+                s.lock().text_base = TextBase::fresh();
+                assert!(registered(&hub, &s) && !Arc::ptr_eq(&s.lock().text_base, &base));
+            }
             "stop" => hub.shutdown.cancel(),
             "closing" => s.lock().closed = true,
             "detach" => {
-                let req = Request::Detach { session_id: s.id.clone() };
-                assert!(crate::api::handle(&hub, &c, req).await.is_ok());
+                for c in [full, observer] {
+                    let req = Request::Detach { session_id: s.id.clone() };
+                    assert!(crate::api::handle(&hub, c, req).await.is_ok());
+                }
             }
             _ => unreachable!(),
         }
+        if action != "replace" { assert!(registered(&hub, &s)); }
+        assert_eq!(Arc::ptr_eq(&s.lock().text_base, &base), action != "base");
+        check_routes(action != "detach");
+        assert_eq!(p.count(Point::WatchDone), 0);
+        for c in &clients { assert!(watcher_errors(c).is_empty()); }
         drop(release);
         p.reached(Point::WatchDone, 1).await;
-        let count = |c: &crate::hub::Conn| c.out.drain().iter().filter(|f| matches!(f,
-            ref_proto::ServerFrame::Event { session_id, event: SessionEvent::Error { text } }
-                if session_id == &s.id && text == SAVE_CONFLICT)).count();
-        assert_eq!(count(&c), usize::from(action == "closing"));
-        assert_eq!(count(&all), usize::from(matches!(action, "closing" | "detach")));
+        assert!(base.conflicted()); // keep even the displaced base alive through WatchDone
+        check_routes(action != "detach");
+        assert_eq!(p.count(Point::WatchReady), 1);
+        assert_eq!(p.count(Point::WatchDone), 1);
+        let both = format!("{SAVE_CONFLICT}\n{}", crate::api::HISTORY_BARRIER);
+        let batches = clients.each_ref().map(|c| watcher_errors(c));
+        for (i, errors) in batches.into_iter().enumerate() {
+            let expected = match (action, i) {
+                ("closing", 1) if barrier => Some(both.as_str()),
+                ("closing", _) | ("detach", 2) => Some(SAVE_CONFLICT),
+                _ => None,
+            };
+            let expected: Vec<_> = expected.into_iter().map(|text| (s.id.clone(), text.to_owned())).collect();
+            assert!(errors == expected, "watcher batch mismatch at recipient {i}");
+        }
         let weak = Arc::downgrade(&s);
         hub.remove_session(&s.id);
         drop(s);
@@ -1764,19 +1840,34 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn stale_conflict_watcher_is_silent() { stale_watcher("replace").await; }
+    async fn stale_conflict_watcher_is_silent() { stale_watcher("replace", false).await; }
 
     #[tokio::test]
-    async fn changed_base_is_silent() { stale_watcher("base").await; }
+    async fn changed_base_is_silent() { stale_watcher("base", false).await; }
 
     #[tokio::test]
-    async fn stopped_watcher_is_silent() { stale_watcher("stop").await; }
+    async fn stopped_watcher_is_silent() { stale_watcher("stop", false).await; }
 
     #[tokio::test]
-    async fn temporary_close_still_warns() { stale_watcher("closing").await; }
+    async fn temporary_close_still_warns() { stale_watcher("closing", false).await; }
 
     #[tokio::test]
-    async fn detached_watcher_keeps_watch_all() { stale_watcher("detach").await; }
+    async fn detached_watcher_keeps_watch_all() { stale_watcher("detach", false).await; }
+
+    #[tokio::test]
+    async fn stale_barrier_watcher_is_silent() { stale_watcher("replace", true).await; }
+
+    #[tokio::test]
+    async fn changed_barrier_base_is_silent() { stale_watcher("base", true).await; }
+
+    #[tokio::test]
+    async fn stopped_barrier_watcher_is_silent() { stale_watcher("stop", true).await; }
+
+    #[tokio::test]
+    async fn temporary_barrier_close_still_warns() { stale_watcher("closing", true).await; }
+
+    #[tokio::test]
+    async fn detached_barrier_watcher_keeps_watch_all() { stale_watcher("detach", true).await; }
 
     #[tokio::test]
     async fn registration_and_retirement_have_no_unowned_interval() {

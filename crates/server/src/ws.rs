@@ -701,7 +701,7 @@ mod tests {
     use crate::ops::tests::{Point, Probe, Release, attach_req, fixture};
     use crate::ops::{SAVE_CONFLICT, SESSION_STOP_WAIT};
     use crate::hub::tests::load_refs;
-    use crate::ops::tests::{check_cancelled, cleanup, close_history, edits_free, history, load_state};
+    use crate::ops::tests::{barrier_fixture, check_cancelled, cleanup, edits_free, history, load_state};
     use crate::api::attach_socket;
     use futures_util::{FutureExt, poll};
     use std::panic::AssertUnwindSafe;
@@ -1320,20 +1320,44 @@ mod tests {
     }
 
     #[derive(Clone, Copy, PartialEq, Eq)]
-    enum Order { WatchFirst, AttachFirst, ConflictLast, FailedClose }
+    enum Order {
+        WatchFirst, AttachFirst, ConflictLast, FailedClose,
+        ReattachFirst, WatchBeforeReattach, WatchAllBeforeAttach,
+    }
 
-    fn warnings(frames: &[ServerFrame], sid: &str, reply: bool) -> Vec<String> {
+    async fn phase(ws: &mut ClientWs, ping: u64) -> Vec<ServerFrame> {
+        timeout(SESSION_STOP_WAIT, async {
+            send_frame(ws, ping, Request::Ping).await;
+            let mut seen = vec![];
+            while let Some(Ok(WsMsg::Text(text))) = ws.next().await {
+                let frame: ServerFrame = serde_json::from_str(&text).ok().expect("phase decode");
+                if let ServerFrame::Response { id, ok, result, error, code } = &frame && *id == ping {
+                    assert!(*ok && result == &json!({}) && error.is_none() && code.is_none());
+                    return seen;
+                }
+                seen.push(frame);
+            }
+            panic!("missing phase marker");
+        }).await.expect("phase timeout")
+    }
+
+    fn warnings(frames: &[ServerFrame], sid: &str, reply: Option<u64>) -> Vec<String> {
         use ref_proto::SessionEvent;
         let mut pending = reply;
         let mut errors = vec![];
         for frame in frames {
             match frame {
-                ServerFrame::Response { id: 2, ok: true, result, .. } if pending => {
-                    assert!(result["snapshot"]["info"]["id"] == sid);
-                    pending = false;
+                ServerFrame::Response { id, ok: true, result, error: None, code: None } if pending == Some(*id) => {
+                    if *id == 4 {
+                        assert!(result["sessions"].as_array().is_some_and(|rows|
+                            rows.len() == 1 && rows[0]["id"] == sid));
+                    } else {
+                        assert!(result["snapshot"]["info"]["id"] == sid);
+                    }
+                    pending = None;
                 }
                 ServerFrame::Event { session_id, event: SessionEvent::Error { text } } => {
-                    assert!(!pending && session_id == sid);
+                    assert!(pending.is_none() && session_id == sid);
                     errors.push(text.clone());
                 }
                 ServerFrame::Response { .. } | ServerFrame::Toast { .. } |
@@ -1341,99 +1365,144 @@ mod tests {
                 _ => {}
             }
         }
-        assert!(!pending);
+        assert!(pending.is_none());
         errors
     }
 
     async fn warning_order(order: Order, empty: bool, text_only: bool) {
         use crate::session::user_message;
         use ref_proto::MessageSource::Human;
-        let (hub, old) = fixture(text_only).await;
-        if !empty { old.lock().messages.push(user_message(Human, "suffix".into(), vec![])); }
-        close_history(&hub, &old).await;
-        assert!(hub.store.reference_lease().is_ok_and(|shared| shared != text_only));
-        let db = rusqlite::Connection::open(&hub.store.path).ok().expect("fixture");
-        assert!(matches!(db.execute("UPDATE messages SET data='{' WHERE session_id=? AND seq=0", [&old.id]), Ok(1)));
-        let s = crate::ops::get_or_load(&hub, &old.id).await.ok().expect("reopen");
-        assert!(hub.store.flush().is_ok());
-        let base = {
-            let st = s.lock();
-            assert!(st.history_barrier && st.dup_anchor.is_some() && st.window_start_seq == 1);
-            assert!(st.messages.is_empty() == empty && !st.text_base.conflicted());
-            st.text_base.clone()
-        };
+        let (hub, s, connection) = barrier_fixture(empty, text_only).await;
+        let _cleanup = cleanup(&hub);
+        let db = connection; // close the trigger connection before fixture cleanup
+        let base = s.lock().text_base.clone();
         let p = Probe::install(&hub, Some(Point::WatchReady));
-        let release = Release(p.clone());
-        let (mut ws, task) = loopback(&hub, true).await;
-        let clients: [_; 7] = std::array::from_fn(|_| {
-            let c = hub.add_conn();
-            c.lock().hello = true;
-            c.lock().readonly = true;
-            c
-        });
-        let [full, attached, all, _idle, silent, killed, other] = &clients;
-        full.lock().readonly = false;
-        full.lock().watch.insert(s.id.clone());
-        attached.lock().watch.insert(s.id.clone());
-        all.lock().watch_all = true;
-        silent.lock().hello = false;
-        silent.lock().watch_all = true;
-        killed.lock().watch_all = true;
-        killed.kill.cancel();
-        other.lock().watch.insert("other".into());
-        let mut early = vec![];
-        if order == Order::ConflictLast {
-            send_frame(&mut ws, 2, attach_req(&s, false)).await;
-            early = through_ping(&mut ws).await;
-        }
-        if order == Order::FailedClose {
-            assert!(db.execute_batch("CREATE TRIGGER refuse BEFORE INSERT ON messages BEGIN SELECT RAISE(ABORT,'stop'); END").is_ok());
-            s.lock().messages.push(user_message(Human, "copy this".into(), vec![]));
-            assert!(crate::api::handle(&hub, full, Request::Close { session_id: s.id.clone() }).await.is_err());
-            assert!(base.conflicted() && !s.lock().closed && s.info().closed_at.is_none());
-        } else {
-            base.mark_conflict();
-        }
-        p.reached(Point::WatchReady, 1).await;
-        if matches!(order, Order::AttachFirst | Order::FailedClose) {
-            send_frame(&mut ws, 2, attach_req(&s, false)).await;
-            early = through_ping(&mut ws).await;
-        }
-        let before = clients.each_ref().map(|c| c.out.drain());
-        drop(release);
-        p.reached(Point::WatchDone, 1).await;
-        let tail = through_ping(&mut ws).await;
-        let after = clients.each_ref().map(|c| c.out.drain());
-        let mut last = vec![];
-        if order == Order::WatchFirst {
-            send_frame(&mut ws, 2, attach_req(&s, false)).await;
-            last = through_ping(&mut ws).await;
-        }
-        drop(ws);
-        assert!(matches!(tokio::time::timeout(SESSION_STOP_WAIT, task).await, Ok(Ok(()))));
-        assert!(!p.expired.load(SeqCst));
+        let mut release = Some(Release(p.clone()));
         let both = format!("{SAVE_CONFLICT}\n{BARRIER}");
-        if order == Order::WatchFirst {
-            assert!(warnings(&tail, &s.id, false).is_empty());
-            assert!(warnings(&last, &s.id, true) == [both.as_str()]);
-        } else {
-            let first = if order == Order::ConflictLast { BARRIER } else { both.as_str() };
-            assert!(warnings(&early, &s.id, true) == [first]);
-            assert!(warnings(&tail, &s.id, false) == [both.as_str()]);
-            if order == Order::FailedClose {
-                assert!(early.iter().any(|f| matches!(f, ServerFrame::Response { result, .. }
-                    if result["snapshot"]["messages"].to_string().contains("copy this"))));
+        let quiet = (None, None);
+        let pre = (Some(3), Some(BARRIER));
+        let current = (Some(2), Some(both.as_str()));
+        let notice = (None, Some(both.as_str()));
+        // Before the conflict, at WatchReady, after WatchDone, optional late Attach, final fence.
+        let schedule = match order {
+            Order::WatchFirst => [quiet, quiet, quiet, current, quiet],
+            Order::WatchBeforeReattach => [pre, quiet, notice, current, quiet],
+            Order::WatchAllBeforeAttach => [
+                (Some(4), None), quiet, (None, Some(SAVE_CONFLICT)), current, quiet,
+            ],
+            Order::ReattachFirst => [pre, current, notice, quiet, quiet],
+            Order::AttachFirst | Order::FailedClose => [quiet, current, notice, quiet, quiet],
+            Order::ConflictLast => [(Some(2), Some(BARRIER)), quiet, notice, quiet, quiet],
+        };
+
+        let (mut ws, mut task) = loopback(&hub, true).await;
+        let peers = hub.conns();
+        let stage = AssertUnwindSafe(async {
+            let [peer] = peers.as_slice() else { panic!("observer count"); };
+            let clients: [_; 7] = std::array::from_fn(|_| {
+                let c = hub.add_conn();
+                c.lock().hello = true;
+                c.lock().readonly = true;
+                c
+            });
+            let [full, attached, all, _idle, silent, killed, other] = &clients;
+            full.lock().readonly = false;
+            full.lock().watch.insert(s.id.clone());
+            attached.lock().watch.insert(s.id.clone());
+            all.lock().watch_all = true;
+            silent.lock().hello = false;
+            silent.lock().watch_all = true;
+            killed.lock().watch_all = true;
+            killed.kill.cancel();
+            other.lock().watch.insert("other".into());
+
+            let mut explicit = false;
+            let mut watch_all = false;
+            let mut batches = vec![];
+            for (step, (reply, expected)) in schedule.into_iter().enumerate() {
+                if step == 1 {
+                    if order == Order::FailedClose {
+                        assert!(db.execute_batch("CREATE TRIGGER refuse BEFORE INSERT ON messages BEGIN SELECT RAISE(ABORT,'stop'); END").is_ok());
+                        s.lock().messages.push(user_message(Human, "copy this".into(), vec![]));
+                        let req = Request::Close { session_id: s.id.clone() };
+                        let result = timeout(SESSION_STOP_WAIT, crate::api::handle(&hub, full, req)).await;
+                        assert!(matches!(result, Ok(Err(e)) if e.message == SAVE_CONFLICT));
+                        let st = s.lock();
+                        assert!(base.conflicted() && !st.closed && st.info.closed_at.is_none());
+                    } else {
+                        base.mark_conflict();
+                    }
+                    p.reached(Point::WatchReady, 1).await;
+                } else if step == 2 {
+                    assert!(base.conflicted() && Arc::ptr_eq(&base, &s.lock().text_base));
+                    assert_eq!(p.count(Point::WatchDone), 0);
+                    drop(release.take());
+                    p.reached(Point::WatchDone, 1).await;
+                } else if step == 3 && reply.is_none() {
+                    continue; // no late Attach in this schedule
+                }
+                let frames = timeout(SESSION_STOP_WAIT, async {
+                    if let Some(id) = reply {
+                        let req = if id == 4 {
+                            watch_all = true;
+                            Request::WatchAll { enabled: true }
+                        } else {
+                            explicit = true;
+                            attach_req(&s, false)
+                        };
+                        send_frame(&mut ws, id, req).await;
+                    }
+                    phase(&mut ws, 90 + step as u64).await
+                }).await.expect("warning phase");
+                // The ping fences only this socket. These queues have no writer;
+                // Attach and WatchDone have already passed the respective enqueues.
+                let side = clients.each_ref().map(|c| c.out.drain());
+                {
+                    let st = peer.lock();
+                    assert!(st.hello && st.readonly && st.fg.is_empty());
+                    assert_eq!(st.watch_all, watch_all);
+                    assert_eq!(st.watch.contains(&s.id), explicit);
+                    assert_eq!(st.watch.len(), usize::from(explicit));
+                }
+                assert_eq!(s.info().attached, 0);
+                batches.push((step, reply, expected, frames, side));
             }
-        }
-        for frames in before { assert!(warnings(&frames, &s.id, false).is_empty()); }
-        for (i, frames) in after.iter().enumerate() {
-            let errors = warnings(frames, &s.id, false);
-            match i {
-                0 | 2 => assert!(errors == [SAVE_CONFLICT]),
-                1 => assert!(errors == [both.as_str()]),
-                _ => assert!(errors.is_empty()),
+
+            let mut last = None;
+            for (step, reply, expected, frames, side) in batches {
+                let errors = warnings(&frames, &s.id, reply);
+                assert!(errors.iter().map(String::as_str).eq(expected), "observer phase {step}");
+                if let Some(text) = errors.into_iter().last() { last = Some(text); }
+                if order == Order::FailedClose && reply == Some(2) {
+                    assert!(frames.iter().any(|f| matches!(f, ServerFrame::Response { result, .. }
+                        if result["snapshot"]["messages"].to_string().contains("copy this"))));
+                }
+                for (i, frames) in side.iter().enumerate() {
+                    let expected = match (step, i) {
+                        (2, 0 | 2) => Some(SAVE_CONFLICT),
+                        (2, 1) => Some(both.as_str()),
+                        _ => None,
+                    };
+                    let errors = warnings(frames, &s.id, None);
+                    assert!(errors.iter().map(String::as_str).eq(expected), "control {i} phase {step}");
+                }
             }
+            assert!(last.as_deref() == Some(both.as_str()));
+            assert_eq!(p.count(Point::WatchReady), 1);
+            assert_eq!(p.count(Point::WatchDone), 1);
+            assert!(Arc::ptr_eq(&base, &s.lock().text_base));
+        }).catch_unwind().await;
+        drop(release);
+        if stage.is_err() { for peer in &peers { peer.kill.cancel(); } }
+        drop(ws);
+        let joined = timeout(SESSION_STOP_WAIT, &mut task).await;
+        if joined.is_err() {
+            for peer in &peers { peer.kill.cancel(); }
+            assert!(abort_and_reap(&mut task).await, "warning cleanup");
         }
+        assert!(matches!(joined, Ok(Ok(()))), "warning reader did not finish normally");
+        assert!(stage.is_ok(), "warning sequence");
+        assert!(!p.expired.load(SeqCst));
     }
 
     #[tokio::test]
@@ -1453,6 +1522,15 @@ mod tests {
 
     #[tokio::test]
     async fn failed_text_close_retains_both() { warning_order(Order::FailedClose, false, true).await; }
+
+    #[tokio::test]
+    async fn reattach_before_watcher() { warning_order(Order::ReattachFirst, false, false).await; }
+
+    #[tokio::test]
+    async fn watcher_before_reattach() { warning_order(Order::WatchBeforeReattach, false, false).await; }
+
+    #[tokio::test]
+    async fn watch_all_before_explicit_attach() { warning_order(Order::WatchAllBeforeAttach, false, false).await; }
 
     #[tokio::test]
     async fn attach_response_precedes_later_changes() {
