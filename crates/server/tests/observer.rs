@@ -331,15 +331,19 @@ async fn observer_animations_are_reencoded() {
         };
         send(&mut owner, 3, get.clone()).await;
         let (ok, full, _, _) = response_coded(&mut owner, 3, &mut vec![]).await;
-        assert!(ok && full["image"] == json!(original));
+        assert!(ok && full == json!({"image": original, "resource": "original-v1"}));
         send(&mut observer, 3, get).await;
         let (ok, result, _, _) = response_coded(&mut observer, 3, &mut vec![]).await;
         assert!(ok);
         let image = &result["image"];
-        assert!(image["mime"] == "image/png" && image["id"].is_null() && image["size"].is_null());
+        assert!(result == json!({
+            "image": {"mime": "image/png", "data": image["data"]},
+            "resource": "observer-v1",
+        }));
         let bytes = STANDARD
             .decode(image["data"].as_str().unwrap())
             .unwrap_or_else(|_| panic!("invalid display data"));
+        assert!(bytes != source);
         assert!(bytes.len() <= 20 << 20 && bytes[25] == png::ColorType::Rgba as u8);
         assert!(!bytes.windows(8).any(|w| w == b"private!"));
         assert!(bytes.windows(12).any(|w| w == b"acTL\0\0\0\x02\0\0\0\x03"));
@@ -392,22 +396,26 @@ async fn observer_bound_attachment() {
     assert!(ok && !snapshot.to_string().contains(&key));
     let stub = &snapshot["snapshot"]["messages"][0]["parts"][1]["image"];
     assert!(stub["id"] == id && stub["data"] == "");
+    assert!(stub.get("resource").is_none());
     let get = |image_id: String| Request::GetImage {
         session_id: s.id.clone(),
         image_id,
     };
     let full = call(hub, &owner, get(id.clone())).await;
-    assert!(full["image"] == json!(original));
+    assert!(full == json!({"image": original, "resource": "original-v1"}));
     send(&mut obs, 3, get(id.clone())).await;
     let (ok, result, _, _) = response_coded(&mut obs, 3, &mut vec![]).await;
     assert!(ok);
     let image: ImageData = serde_json::from_value(result["image"].clone())
         .unwrap_or_else(|_| panic!("invalid image"));
+    assert!(result == json!({"image": image, "resource": "observer-v1"}));
+    assert!(image.mime == "image/jpeg");
     assert!(image.id.is_none() && image.size.is_none() && image.data != original.data);
     let display = STANDARD.decode(image.data).unwrap();
     assert!(!display.windows(4).any(|w| w == b"Exif"));
     assert!(!display.windows(7).any(|w| w == b"private"));
-    let decoded = image::load_from_memory(&display).unwrap();
+    assert!(matches!(image::guess_format(&display), Ok(image::ImageFormat::Jpeg)));
+    let decoded = image::load_from_memory(&display).unwrap_or_else(|_| panic!("display decode"));
     assert_eq!((decoded.width(), decoded.height()), (2, 3));
 
     let alias = format!("{mid}:01:0");
@@ -473,6 +481,14 @@ async fn observer_bound_attachment() {
         assert!(matches!(failed, Err(e) if e.code == Some(expected)));
         assert!(s.lock().messages[0].image(&id) == Some(&value));
     }
+    // Inline bytes take precedence even if the legacy fields match a real reference.
+    let mut inline = internal.clone();
+    inline.data = original.data.clone();
+    replace(inline);
+    send(&mut obs, 6, get(id.clone())).await;
+    let (ok, result, _, _) = response_coded(&mut obs, 6, &mut vec![]).await;
+    assert!(ok && result == json!({"image": original}));
+
     replace(internal);
     let undone = call(hub, &owner, undo_request(&s, None)).await;
     assert!(undone["images"][0] == json!(original));

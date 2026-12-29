@@ -4366,6 +4366,10 @@ async fn missing_attachment_preserves_history_and_queue() {
         session_id: b.id.clone(),
         message_id: qid.into(),
     };
+    let expected = json!({"image": shared, "resource": "original-v1"});
+    for get in [get_attachment(&a, mid), get_attachment(&b, qid)] {
+        assert!(call(&hub, &conn, get).await == expected);
+    }
     let path = original_path(&hub, &shared);
     make_writable(&path);
     std::fs::remove_file(&path).unwrap();
@@ -4401,8 +4405,10 @@ async fn missing_attachment_preserves_history_and_queue() {
             "old".into(),
             vec![legacy.clone()],
         );
+        let get_old = get_attachment(&a, &old.id);
         ref_server::engine::submit(&hub, &a, old);
         wait_idle(&a).await;
+        assert!(call(&hub, &conn, get_old).await == json!({"image": legacy}));
         let json = m.bodies().last().unwrap().to_string();
         assert!(json.contains(text) && json.contains("[image unavailable]"));
         assert!(json.contains(&legacy.data) && json.contains(&other.data));
@@ -4413,7 +4419,7 @@ async fn missing_attachment_preserves_history_and_queue() {
             call(&hub, &conn, retry.clone()).await;
             wait_idle(&a).await;
             for get in [get_attachment(&a, mid), get_attachment(&b, qid)] {
-                assert!(call(&hub, &conn, get).await["image"] == json!(shared));
+                assert!(call(&hub, &conn, get).await == expected);
             }
         } else {
             let failed = ref_server::api::handle(&hub, &conn, retry.clone()).await;
@@ -4427,10 +4433,11 @@ async fn missing_attachment_preserves_history_and_queue() {
     std::fs::set_permissions(&path, permissions).unwrap();
     let restored = call(&hub, &conn, withdraw).await;
     assert!(restored["images"] == json!([shared]));
+    assert!(restored.get("resource").is_none());
     release.send(()).unwrap();
     wait_idle(&b).await;
     let r = call(&hub, &conn, get_attachment(&a, mid)).await;
-    assert!(r["image"] == json!(shared));
+    assert!(r == expected);
 }
 
 const RATE_LIMIT: u16 = 429;
@@ -7023,6 +7030,7 @@ async fn frontends_get_image_stubs_and_undo_returns_the_bytes() {
     assert!(events.contains("image/png"), "image stubs are still sent");
     assert!(!events.contains(&pasted.data) && !events.contains(&tool_img.data));
     assert!(!events.contains("blob:v1:") && !events.contains("file:///"));
+    assert!(!events.contains("\"resource\":"));
     let needles = private_needles(&hub, &pasted);
     assert_private(&events, &needles);
     wait_until("title request", TIMEOUT, || !m.titles().is_empty()).await;
@@ -7053,10 +7061,14 @@ async fn frontends_get_image_stubs_and_undo_returns_the_bytes() {
         session_id: s.id.clone(),
         image_id: id.into(),
     };
-    for (stub, data) in stubs.iter().zip([&pasted.data, &tool_img.data]) {
-        let r = call(&hub, &conn, get(stub.id.as_deref().unwrap())).await;
-        assert!(r["image"]["data"] == data.as_str());
-        assert!(r["image"]["mime"] == "image/png");
+    let expected = [
+        json!({"image": pasted, "resource": "original-v1"}),
+        json!({"image": {"mime": "image/png", "data": tool_img.data}}),
+    ];
+    for (stub, reply) in stubs.iter().zip(&expected) {
+        let id = stub.id.as_deref().unwrap();
+        assert!(matches!(ref_proto::parse_image_id(id), Some((_, _, 0))));
+        assert!(&call(&hub, &conn, get(id)).await == reply);
     }
     assert!(
         ref_server::api::handle(&hub, &conn, get("nonsense"))
@@ -7075,14 +7087,16 @@ async fn frontends_get_image_stubs_and_undo_returns_the_bytes() {
             && !snap.contains(&tool_img.data)
     );
     assert!(!snap.contains("blob:v1:") && !snap.contains("file:///"));
+    assert!(!snap.contains("\"resource\":"));
+    assert_private(&snap, &needles);
     check_original(&hub, &s, &pasted);
     // Session closed: the image is read from the store.
     ref_server::ops::close_session(&hub, &s).await;
     assert!(hub.session(&s.id).is_none());
-    let r = call(&hub, &conn, get(stubs[0].id.as_deref().unwrap())).await;
-    assert!(r["image"] == json!(pasted));
-    let r = call(&hub, &conn, get(stubs[1].id.as_deref().unwrap())).await;
-    assert!(r["image"]["data"] == tool_img.data.as_str());
+    for (stub, reply) in stubs.iter().zip(&expected) {
+        let id = stub.id.as_deref().unwrap();
+        assert!(&call(&hub, &conn, get(id)).await == reply);
+    }
     let r = call(&hub, &conn, attach_request(&s, None)).await;
     assert!(r["snapshot"]["info"]["id"] == s.id.as_str());
     let s = hub.session(&s.id).expect("live again");
@@ -7105,8 +7119,7 @@ async fn frontends_get_image_stubs_and_undo_returns_the_bytes() {
     assert!(e.is_err());
     // Undo returns the prompt with its image bytes.
     let r = call(&hub, &conn, undo_request(&s, None)).await;
-    assert!(r["text"] == "look [Image 1]");
-    assert!(r["images"] == json!([{"mime": "image/png", "data": pasted.data}]));
+    assert!(r == json!({"text": "look [Image 1]", "images": [pasted]}));
 }
 
 #[tokio::test]
