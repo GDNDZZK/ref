@@ -10,6 +10,10 @@ use std::time::{Duration, Instant};
 
 #[cfg(test)]
 use super::gc::{Phase, at_phase};
+#[cfg(test)]
+use crate::update::resume::IoPoint;
+#[cfg(test)]
+type SlotProbe = Arc<dyn Fn(IoPoint) -> Result<()> + Send + Sync>;
 
 pub(super) const LEASE: &str = ".attachments.lock";
 const SLOT_LOCK: &str = "update-resume.lock";
@@ -77,6 +81,8 @@ pub(crate) struct Entry {
     file: File,
     kind: Kind,
     pub(super) id: Id,
+    #[cfg(test)]
+    slot_probe: Option<SlotProbe>,
 }
 
 pub(crate) fn data_dir(path: &Path) -> Result<Arc<Dir>> {
@@ -258,6 +264,8 @@ impl Dir {
             file,
             kind,
             id,
+            #[cfg(test)]
+            slot_probe: None,
         })
     }
 
@@ -287,7 +295,8 @@ impl Dir {
         let readonly = file.metadata().map_err(|_| Unavailable)?.permissions().readonly();
         let kind = if readonly { Kind::Sealed } else { Kind::Private };
         let id = platform::inspect(&file, kind)?;
-        Ok(Some(Entry { dir: self.clone(), name: name.into(), file, kind, id }))
+        Ok(Some(Entry { dir: self.clone(), name: name.into(), file, kind, id,
+            #[cfg(test)] slot_probe: None }))
     }
 
     pub(crate) fn publish_slot(
@@ -381,6 +390,19 @@ impl Dir {
 }
 
 impl Entry {
+    #[cfg(test)]
+    pub(crate) fn test_id(&self) -> (u64, u64) { self.id }
+
+    #[cfg(test)]
+    pub(crate) fn bind_probe(&mut self, f: impl Fn(IoPoint) -> Result<()> + Send + Sync + 'static) {
+        self.slot_probe = Some(Arc::new(f));
+    }
+
+    #[cfg(test)]
+    fn probe(&self, point: IoPoint) -> Result<()> {
+        self.slot_probe.as_ref().map_or(Ok(()), |f| f(point))
+    }
+
     pub(crate) fn verify_bytes(&self, max: u64, digest: &[u8; 32]) -> Result<()> {
         self.verify()?;
         // A cloned file descriptor would share the original read offset.
@@ -401,9 +423,19 @@ impl Entry {
         platform::publish(&self, name, || {
             self.verify_bytes(max, digest)?;
             check()?;
-            self.verify()
+            self.verify()?;
+            #[cfg(test)]
+            self.probe(IoPoint::BeforeCall)?;
+            Ok(())
         })?;
+        #[cfg(test)]
+        {
+            self.probe(IoPoint::ReturnedOk)?;
+            self.probe(IoPoint::BeforeSync)?;
+        }
         self.dir.sync()?;
+        #[cfg(test)]
+        self.probe(IoPoint::AfterSync)?;
         require(self.dir.slot_file(&self.name)?.is_none())?;
         self.name = name.into();
         self.verify_bytes(max, digest)?;
@@ -462,15 +494,27 @@ impl Entry {
         self.remove_inner(|entry| {
             entry.verify_bytes(max, digest)?;
             check()?;
-            entry.verify()
+            entry.verify()?;
+            #[cfg(test)]
+            entry.probe(IoPoint::BeforeCall)?;
+            Ok(())
         })
     }
 
     fn remove_inner(self, check: impl Fn(&Self) -> Result<()>) -> Result<()> {
         self.verify()?;
         platform::remove(&self, || check(&self))?;
+        #[cfg(test)]
+        let probe = self.slot_probe.clone();
         drop(self.file);
+        #[cfg(test)]
+        if let Some(f) = &probe {
+            f(IoPoint::ReturnedOk)?;
+            f(IoPoint::BeforeSync)?;
+        }
         self.dir.sync()?;
+        #[cfg(test)]
+        if let Some(f) = &probe { f(IoPoint::AfterSync)?; }
         require(self.dir.slot_file(&self.name)?.is_none())
     }
 }

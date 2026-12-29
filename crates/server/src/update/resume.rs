@@ -523,6 +523,8 @@ async fn claim_managed(
         );
         tokio::time::sleep(super::apply::PROCESS_POLL_INTERVAL).await;
     }
+    #[cfg(test)]
+    flight.hub.update.claim_step.hit(Step::Observed)?;
     // Only this open object can be renamed. A competing reader may win or
     // force both to stop, but can never execute a second copy.
     let Some((file, data)) = read_exclusive::<ManagedResume>(&resume).await? else {
@@ -555,13 +557,21 @@ async fn claim_managed(
     let scope = Scope::open(dir, Some(format!("{}/{}", owner.install_id, last.tx_id)))?;
     validate(&data.resume, &scope, store)?;
     flight.remember(&data.resume)?;
+    #[cfg(test)]
+    flight.hub.update.claim_step.hit(Step::BeforeRename)?;
     rename_once(&file, &dir.join(CLAIMED_FILE)).context("cannot claim suspended sessions")?;
+    #[cfg(test)]
+    flight.hub.update.claim_step.hit(Step::Renamed)?;
     delete_open(&report).context("cannot clear claimed feedback; inspect manually")?;
+    #[cfg(test)]
+    flight.hub.update.claim_step.hit(Step::FeedbackRemoved)?;
     delete_open(&file).context("cannot clear claimed sessions; inspect manually")?;
     drop((file, report));
     for path in [resume, result, dir.join(CLAIMED_FILE)] {
         ensure!(matches!(path.symlink_metadata(), Err(e) if e.kind() == io::ErrorKind::NotFound), SLOT_ERROR);
     }
+    #[cfg(test)]
+    flight.hub.update.claim_step.hit(Step::Removed)?;
     Ok(Some((Claimed {
         resume: data.resume, scope,
         #[cfg(test)]
@@ -954,17 +964,46 @@ fn slot<T>(result: Result<T, attachments::Failure>) -> anyhow::Result<T> {
 
 #[cfg(test)]
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Step { Pending, Observed, BeforeRename, Renamed, BeforeFeedback, Removed, Retiring, Immediate }
+enum Step {
+    Pending, Observed, BeforeRename, Renamed, BeforeFeedback, FeedbackRemoved, Removed,
+    Retiring, Immediate, Io(SlotOp, IoPoint),
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum IoPoint { BeforeCall, ReturnedOk, BeforeSync, AfterSync }
+
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SlotOp { Rename, Feedback, Claimed }
 
 #[cfg(test)]
 type Action = Box<dyn FnOnce() -> anyhow::Result<()> + Send>;
 
 #[cfg(test)]
 #[derive(Default)]
-pub(super) struct Breakpoint(std::sync::Mutex<Option<(Step, Action)>>);
+pub(super) struct Breakpoint(
+    std::sync::Mutex<Option<(Step, Action)>>,
+    std::sync::Mutex<Option<i64>>,
+    std::sync::Mutex<Vec<(SlotOp, IoPoint)>>,
+);
 
 #[cfg(test)]
 impl Breakpoint {
+    fn set_now(&self, at: i64) { *lock(&self.1) = Some(at); }
+
+    fn now(&self) -> i64 { (*lock(&self.1)).unwrap_or_else(ref_proto::now_ms) }
+
+    fn io(&self, op: SlotOp, point: IoPoint) -> Result<(), attachments::Failure> {
+        lock(&self.2).push((op, point));
+        guard(self.hit(Step::Io(op, point)))
+    }
+
+    fn bind(self: &Arc<Self>, file: &mut StateFile, op: SlotOp) {
+        let step = self.clone();
+        file.bind_probe(move |point| step.io(op, point));
+    }
+
     fn arm(&self, step: Step, action: impl FnOnce() -> anyhow::Result<()> + Send + 'static) {
         assert!(self.0.lock().unwrap().replace((step, Box::new(action))).is_none());
     }
@@ -1221,7 +1260,13 @@ impl PortableSlot {
     fn claim(&mut self, now: i64, store: Option<&Store>, owner: &RestoreOwner) -> anyhow::Result<Delivery> {
         let pair = self.snapshot()?;
         pair.validate(now, &self.scope(), store)?;
-        self.consume_seen(pair, now, Some(owner), ref_proto::now_ms)
+        #[cfg(test)]
+        let step = self.step.clone();
+        #[cfg(test)]
+        let clock = || step.now();
+        #[cfg(not(test))]
+        let clock = ref_proto::now_ms;
+        self.consume_seen(pair, now, Some(owner), clock)
     }
 
     fn consume_seen(&mut self, pair: Pair, now: i64, owner: Option<&RestoreOwner>,
@@ -1251,6 +1296,8 @@ impl PortableSlot {
             if let Some(owner) = owner { owner.remember(&seen.value)?; }
             #[cfg(test)]
             self.step.hit(Step::BeforeRename)?;
+            #[cfg(test)]
+            self.step.bind(&mut seen.file, SlotOp::Rename);
             seen.file = slot(seen.file.claim_seen(CLAIMED_FILE, MAX_RESUME, &seen.digest, || {
                 guard(self.check_name(RESULT_FILE, result.as_ref()))?;
                 guard(self.clear_fences())?;
@@ -1267,17 +1314,31 @@ impl PortableSlot {
             #[cfg(test)]
             self.step.hit(Step::BeforeFeedback)?;
             if let Some(owner) = owner { owner.recovery.issued.store(true, Ordering::Release); }
+            #[cfg(test)]
+            let seen = {
+                let mut seen = seen;
+                self.step.bind(&mut seen.file, SlotOp::Feedback);
+                seen
+            };
             slot(seen.file.remove_seen(MAX_RESUME, &seen.digest, || {
                 guard(self.check_name(CLAIMED_FILE, resume.as_ref()))?;
                 guard(self.absent(&[RESUME_FILE, PENDING_FILE]))?;
                 guard(current())
             }))?;
+            #[cfg(test)]
+            self.step.hit(Step::FeedbackRemoved)?;
             report.then_some(seen.value)
         } else {
             None
         };
         self.absent(&[RESUME_FILE, RESULT_FILE, PENDING_FILE])?;
         let payload = if let Some(seen) = resume {
+            #[cfg(test)]
+            let seen = {
+                let mut seen = seen;
+                self.step.bind(&mut seen.file, SlotOp::Claimed);
+                seen
+            };
             slot(seen.file.remove_seen(MAX_RESUME, &seen.digest, || {
                 guard(self.absent(&[RESUME_FILE, RESULT_FILE, PENDING_FILE]))?;
                 guard(current())
@@ -1678,7 +1739,11 @@ async fn restore_owned(owner: Arc<RestoreOwner>) -> anyhow::Result<()> {
             Some(mut slot) => {
                 #[cfg(test)]
                 { slot.step = held.hub.update.claim_step.clone(); }
-                slot.claim(ref_proto::now_ms(), Some(&store), &held)
+                #[cfg(test)]
+                let now = slot.step.now();
+                #[cfg(not(test))]
+                let now = ref_proto::now_ms();
+                slot.claim(now, Some(&store), &held)
             }
             None => Ok((None, None)),
         }
@@ -1870,30 +1935,192 @@ mod tests {
         Hub::new(opts)
     }
 
+    const WAIT: std::time::Duration = std::time::Duration::from_secs(15);
+
+    // The blocking worker only signals and waits. Fixture failures must not
+    // be returned to the claimant as if it had detected a bad handoff.
+    async fn at_step<T>(hub: &Arc<Hub>, step: Step, action: impl FnOnce() -> T) -> T {
+        let (hit, reached) = tokio::sync::oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let (done, completed) = tokio::sync::oneshot::channel();
+        hub.update.claim_step.arm(step, move || {
+            let _ = hit.send(());
+            let _ = done.send(wait.recv_timeout(WAIT).is_ok());
+            Ok(())
+        });
+        let h = hub.clone();
+        let mut task = tokio::spawn(async move { restore_after_update(&h).await });
+        tokio::select! {
+            r = tokio::time::timeout(WAIT, reached) => r.unwrap().unwrap(),
+            _ = &mut task => panic!("claim missed breakpoint"),
+        }
+        let evidence = action();
+        release.send(()).unwrap();
+        assert!(tokio::time::timeout(WAIT, completed).await.unwrap().unwrap());
+        tokio::time::timeout(WAIT, task).await.unwrap().unwrap();
+        evidence
+    }
+
+    fn calls(hub: &Hub, point: IoPoint) -> Vec<SlotOp> {
+        lock(&hub.update.claim_step.2).iter().filter(|(_, p)| *p == point).map(|(op, _)| *op).collect()
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum SwapEvidence {
+        Replaced, Reappeared, FixtureError,
+        #[cfg(windows)]
+        Denied,
+    }
+
+    type Object = ((u64, u64), Vec<u8>);
+
+    fn object(parent: &Arc<StateDir>, name: &str) -> anyhow::Result<Option<Object>> {
+        let Some(file) = slot(parent.slot_file(name))? else { return Ok(None) };
+        Ok(Some((file.test_id(), slot(file.read(MAX_RESUME))?)))
+    }
+
+    fn swap_observed(target: &Path, replacement: &Path, expected_missing: bool) -> SwapEvidence {
+        let run = || -> anyhow::Result<SwapEvidence> {
+            let root = target.parent().context("target")?;
+            let dir = slot(attachments::state_dir(root))?;
+            let src = slot(attachments::state_dir(replacement.parent().context("source")?))?;
+            let name = target.file_name().and_then(|s| s.to_str()).context("name")?;
+            let leaf = replacement.file_name().and_then(|s| s.to_str()).context("leaf")?;
+            let copy = object(&src, leaf)?.context("missing replacement")?;
+            let old = object(&dir, name)?;
+            ensure!(old.is_none() == expected_missing && object(&dir, "backup")?.is_none());
+            if let Some(original) = &old {
+                ensure!(original.0 != copy.0 && target.metadata()?.permissions() == replacement.metadata()?.permissions());
+                if let Err(e) = std::fs::rename(target, root.join("backup")) {
+                    #[cfg(windows)]
+                    if matches!(e.raw_os_error(), Some(5 | 32)) && object(&dir, name)? == old
+                        && object(&dir, "backup")?.is_none() && object(&src, leaf)? == Some(copy)
+                    {
+                        return Ok(SwapEvidence::Denied);
+                    }
+                    return Err(e.into());
+                }
+            }
+            ensure!(object(&dir, name)?.is_none());
+            std::fs::rename(replacement, target)?;
+            ensure!(object(&dir, "backup")? == old && object(&dir, name)? == Some(copy)
+                && object(&src, leaf)?.is_none());
+            Ok(if expected_missing { SwapEvidence::Reappeared } else { SwapEvidence::Replaced })
+        };
+        run().unwrap_or(SwapEvidence::FixtureError)
+    }
+
+    #[tokio::test]
+    async fn unissued_claim_does_not_quarantine() {
+        let t = 1_760_000_000_000;
+        for (a, r) in [(true, false), (true, true), (false, true)] {
+            for (start, end) in [(t + RESUME_TTL_MS, t + RESUME_TTL_MS + 1),
+                (t - MAX_FUTURE_SKEW_MS, t - MAX_FUTURE_SKEW_MS - 1)]
+            {
+                let dir = temp_dir("unissued");
+                let hub = receiver(&dir);
+                let (resume, report) = pair(t);
+                if a { write_resume(&dir, &resume).unwrap(); }
+                if r { write_result(&dir, &report).unwrap(); }
+                let parent = slot(attachments::state_dir(&dir)).unwrap();
+                let before = || [RESUME_FILE, RESULT_FILE].map(|name| object(&parent, name).unwrap());
+                let original = before();
+                hub.update.claim_step.set_now(start);
+                at_step(&hub, if a { Step::BeforeRename } else { Step::BeforeFeedback }, || {
+                    hub.update.claim_step.set_now(end);
+                }).await;
+                assert!(before() == original && calls(&hub, IoPoint::BeforeCall).is_empty());
+                assert!(hub.update.status_for(true).error.as_deref() == Some(SLOT_ERROR));
+                assert!(lock(&hub.update.recovery).is_none());
+                assert!(!hub.update.quarantined.load(Ordering::Acquire));
+                drop(hub.update.session_edit().unwrap());
+                drop(hub.update.begin_handoff().unwrap());
+                drop(hub.update.settle_edits().await);
+                drop(parent);
+                hub.store.close().unwrap();
+                std::fs::remove_dir_all(dir).unwrap();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn first_issue_survives_later_refusal() {
+        use SlotOp::*;
+        for (step, expected) in [
+            (Step::Io(Rename, IoPoint::BeforeCall), vec![]),
+            (Step::BeforeFeedback, vec![Rename]),
+            (Step::FeedbackRemoved, vec![Rename, Feedback]),
+            (Step::Removed, vec![Rename, Feedback, Claimed]),
+        ] {
+            let dir = temp_dir("issued");
+            let hub = receiver(&dir);
+            let t = ref_proto::now_ms();
+            let (resume, report) = pair(t);
+            write_resume(&dir, &resume).unwrap();
+            write_result(&dir, &report).unwrap();
+            hub.update.claim_step.set_now(t + RESUME_TTL_MS);
+            at_step(&hub, step, || {
+                if expected.is_empty() {
+                    let path = dir.join(CLAIMED_FILE);
+                    std::fs::write(&path, b"occupied").unwrap();
+                    assert!(std::fs::read(path).unwrap() == b"occupied");
+                } else {
+                    hub.update.claim_step.set_now(t + RESUME_TTL_MS + 1);
+                }
+            }).await;
+            assert_eq!(calls(&hub, IoPoint::ReturnedOk), expected);
+            let attempts = calls(&hub, IoPoint::BeforeCall);
+            assert_eq!(attempts, if expected.is_empty() { vec![Rename] } else { expected.clone() });
+            assert_eq!(resume_path(&dir).exists(), expected.is_empty());
+            assert_eq!(result_path(&dir).exists(), expected.len() < 2);
+            assert_eq!(dir.join(CLAIMED_FILE).exists(), expected.len() < 3);
+            assert!(hub.update.quarantined.load(Ordering::Acquire));
+            assert!(lock(&hub.update.recovery).as_ref().unwrap().issued.load(Ordering::Acquire));
+            restore_after_update(&hub).await;
+            assert_eq!(calls(&hub, IoPoint::BeforeCall), attempts);
+            assert!(hub.update.status_for(true).just_updated_from.is_none());
+            hub.store.close().unwrap();
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
     #[tokio::test]
     async fn portable_pair_is_one_observation() {
         for step in [Step::Observed, Step::BeforeRename, Step::Renamed, Step::BeforeFeedback] {
-            for name in [RESUME_FILE, RESULT_FILE] {
+            let renamed = matches!(step, Step::Renamed | Step::BeforeFeedback);
+            for name in [RESUME_FILE, RESULT_FILE, CLAIMED_FILE] {
+                if !renamed && name == CLAIMED_FILE { continue; }
                 let dir = temp_dir("pair");
                 let hub = receiver(&dir);
                 let (resume, result) = pair(ref_proto::now_ms());
                 write_resume(&dir, &resume).unwrap();
                 write_result(&dir, &result).unwrap();
                 let path = dir.join(name);
-                let bytes = std::fs::read(&path).unwrap();
+                let source = if name == CLAIMED_FILE { RESUME_FILE } else { name };
+                let parent = slot(attachments::state_dir(&dir)).unwrap();
+                let original = object(&parent, source).unwrap().unwrap();
                 let replacement = dir.join("replacement");
-                std::fs::copy(&path, &replacement).unwrap();
-                let target = path.clone();
-                hub.update.claim_step.arm(step, move || {
-                    if target.exists() {
-                        std::fs::rename(&target, target.with_extension("previous"))?;
-                    }
-                    std::fs::rename(replacement, target)?;
-                    Ok(())
-                });
-                restore_after_update(&hub).await;
-                assert!(hub.update.claim_step.0.lock().unwrap().is_none());
-                assert!(std::fs::read(path).is_ok_and(|b| b == bytes));
+                std::fs::copy(dir.join(source), &replacement).unwrap();
+                let copy = object(&parent, "replacement").unwrap().unwrap();
+                assert!(copy.0 != original.0 && copy.1 == original.1);
+                let absent = renamed && name == RESUME_FILE;
+                let swap = at_step(&hub, step, || swap_observed(&path, &replacement, absent)).await;
+                #[cfg(windows)]
+                if swap == SwapEvidence::Denied {
+                    assert_eq!(calls(&hub, IoPoint::ReturnedOk), [SlotOp::Rename, SlotOp::Feedback, SlotOp::Claimed]);
+                    assert!(object(&parent, "replacement").unwrap() == Some(copy));
+                    drop(parent);
+                    hub.store.close().unwrap();
+                    std::fs::remove_dir_all(dir).unwrap();
+                    continue;
+                }
+                assert_eq!(swap, if absent { SwapEvidence::Reappeared } else { SwapEvidence::Replaced });
+                assert!(object(&parent, name).unwrap() == Some(copy));
+                assert!(object(&parent, if absent { CLAIMED_FILE } else { "backup" }).unwrap() == Some(original));
+                let expected = if renamed { vec![SlotOp::Rename] } else { vec![] };
+                assert_eq!(calls(&hub, IoPoint::BeforeCall), expected);
+                assert_eq!(calls(&hub, IoPoint::ReturnedOk), expected);
+                drop(parent);
                 let status = hub.update.status_for(true);
                 assert!(status.error.as_deref() == Some(SLOT_ERROR));
                 assert!(status.just_updated_from.is_none());
@@ -1921,16 +2148,16 @@ mod tests {
                 file.write_all(&data).unwrap();
             }
             let path = dir.join(name);
-            let ino = path.metadata().unwrap().ino();
-            let target = path.clone();
-            hub.update.claim_step.arm(Step::BeforeRename, move || {
-                // Identical decoded JSON does not authorize different raw bytes.
-                std::fs::File::options().append(true).open(target)?.write_all(b" ")?;
-                Ok(())
-            });
-            restore_after_update(&hub).await;
-            assert_eq!(path.metadata().unwrap().ino(), ino);
-            assert!(std::fs::read(path).unwrap().ends_with(b" "));
+            let identity = || { let m = path.metadata().unwrap(); (m.dev(), m.ino()) };
+            let original = identity();
+            let old = std::fs::read(&path).unwrap();
+            at_step(&hub, Step::BeforeRename, || {
+                std::fs::File::options().append(true).open(&path).unwrap().write_all(b" ").unwrap();
+            }).await;
+            let new = std::fs::read(&path).unwrap();
+            let decoded = |bytes: &[u8]| serde_json::from_slice::<serde_json::Value>(bytes).unwrap();
+            assert!(identity() == original && new != old && decoded(&new) == decoded(&old));
+            assert!(calls(&hub, IoPoint::BeforeCall).is_empty());
             assert!(result_path(&dir).exists() && resume_path(&dir).exists());
             assert!(hub.update.status_for(true).error.as_deref() == Some(SLOT_ERROR));
             hub.store.close().unwrap();
@@ -1968,12 +2195,11 @@ mod tests {
             }
             let name = if initial_resume { RESULT_FILE } else { RESUME_FILE };
             let late = dir.join(name);
-            hub.update.claim_step.arm(Step::Observed, move || {
-                std::fs::rename(other.join(name), late)?;
-                Ok(())
-            });
-            restore_after_update(&hub).await;
-            assert!(dir.join(name).is_file());
+            let source = other.join(name);
+            let swap = at_step(&hub, Step::Observed, || swap_observed(&late, &source, true)).await;
+            assert_eq!(swap, SwapEvidence::Reappeared);
+            assert!(late.is_file() && !source.exists());
+            assert!(calls(&hub, IoPoint::BeforeCall).is_empty());
             assert!(resume_path(&dir).is_file());
             assert!(hub.update.status_for(true).just_updated_from.is_none());
             assert!(hub.update.status_for(true).error.as_deref() == Some(SLOT_ERROR));
