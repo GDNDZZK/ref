@@ -1341,11 +1341,23 @@ pub(crate) mod tests {
         Ok((root, parent))
     }
 
+    #[cfg(windows)]
+    fn single_file(info: &windows_sys::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION, volume: u64) -> bool {
+        use windows_sys::Win32::Storage::FileSystem::*;
+        info.dwVolumeSerialNumber != 0 && u64::from(info.dwVolumeSerialNumber) == volume
+            && (info.nFileIndexHigh != 0 || info.nFileIndexLow != 0)
+            && info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT
+                | FILE_ATTRIBUTE_DEVICE | FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_RECALL_ON_OPEN
+                | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS) == 0
+            && info.nNumberOfLinks == 1
+    }
+
     // Never follow a child into another tree. Bind mounts on the same device
     // must also be excluded by the isolated namespace prerequisite above.
     fn check_tree(path: &Path, volume: u64) -> Result<(), CleanupFault> {
         for entry in fs::read_dir(path).map_err(|_| CleanupFault::Identity)? {
-            let child = entry.map_err(|_| CleanupFault::Identity)?.path();
+            let entry = entry.map_err(|_| CleanupFault::Identity)?;
+            let child = entry.path();
             let meta = child.symlink_metadata().map_err(|_| CleanupFault::Identity)?;
             #[cfg(unix)]
             {
@@ -1356,10 +1368,43 @@ pub(crate) mod tests {
             }
             #[cfg(windows)]
             {
-                use std::os::windows::fs::MetadataExt;
-                use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+                use std::os::windows::{fs::{MetadataExt, OpenOptionsExt}, io::AsRawHandle};
+                use windows_sys::Win32::Storage::FileSystem::*;
                 if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
                     return Err(CleanupFault::Identity);
+                }
+                if meta.is_file() {
+                    // pin() requires an exact local DOS directory on NTFS. Open its
+                    // enumerated child verbatim and reject any change of spelling.
+                    let parent = path.to_str().ok_or(CleanupFault::Identity)?;
+                    let name = entry.file_name();
+                    let name = name.to_str().ok_or(CleanupFault::Identity)?;
+                    if name.contains(['\\', '/', ':', '\0']) || name.ends_with(['.', ' ']) {
+                        return Err(CleanupFault::Identity);
+                    }
+                    let expected = format!(r"\\?\{parent}\{name}");
+                    let file = fs::File::options().access_mode(FILE_READ_ATTRIBUTES)
+                        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(&expected)
+                        .map_err(|_| CleanupFault::Identity)?;
+                    let handle = file.as_raw_handle();
+                    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+                    let mut actual = vec![0u16; 32768];
+                    // SAFETY: file owns the live handle and both outputs are writable
+                    // for their declared sizes (the name capacity is in UTF-16 units).
+                    let len = unsafe {
+                        if GetFileType(handle) != FILE_TYPE_DISK
+                            || GetFileInformationByHandle(handle, &mut info) == 0
+                        {
+                            return Err(CleanupFault::Identity);
+                        }
+                        GetFinalPathNameByHandleW(handle, actual.as_mut_ptr(), actual.len() as u32,
+                            VOLUME_NAME_DOS | FILE_NAME_NORMALIZED) as usize
+                    };
+                    if len == 0 || len >= actual.len() || !actual[..len].iter().copied().eq(expected.encode_utf16())
+                        || !single_file(&info, volume)
+                    {
+                        return Err(CleanupFault::Identity);
+                    }
                 }
             }
             if meta.is_dir() {
@@ -1683,6 +1728,17 @@ pub(crate) mod tests {
 
     #[test]
     fn fixture_rejects_occupied_leaf() {
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_NORMAL};
+            let mut info = BY_HANDLE_FILE_INFORMATION {
+                dwVolumeSerialNumber: 7, nFileIndexLow: 1, dwFileAttributes: FILE_ATTRIBUTE_NORMAL,
+                nNumberOfLinks: 1, ..Default::default()
+            };
+            assert!(single_file(&info, 7));
+            info.nNumberOfLinks = 2;
+            assert!(!single_file(&info, 7));
+        }
         for family in [Family::Ops, Family::Reload] {
             let outer = container();
             let parent = outer.leaf.as_ref().expect("container");
