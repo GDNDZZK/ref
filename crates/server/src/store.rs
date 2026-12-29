@@ -334,6 +334,13 @@ impl Store {
         self.call(Cmd::Flush)
     }
 
+    /// Queue the FIFO barrier now; the shutdown waiter owns only its receiver.
+    pub(crate) fn queue_flush(&self) -> Result<mpsc::Receiver<Result<(), String>>, String> {
+        let (tx, rx) = mpsc::channel();
+        self.tx.send(Cmd::Flush(tx)).map_err(|_| STORE_UNAVAILABLE.to_string())?;
+        Ok(rx)
+    }
+
     pub fn load(&self, id: &str) -> Result<Persisted, String> {
         if !valid_id(id) {
             return Err(format!("Invalid session id: {id}"));

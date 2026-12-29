@@ -4,7 +4,7 @@
 use crate::api::ApiError;
 use crate::hub::{Conn, Hub, SidIntent, SidLease};
 use crate::session::{Session, SessionState, cancel_unfinished};
-use crate::store::{SaveWait, TextBase};
+use crate::store::{SaveResult, SaveWait, TextBase};
 use crate::update::SessionEdit;
 use ref_config::Config;
 use ref_proto::{HistoryChange, ModelRef, SessionEvent, SessionGoal, SessionInfo, SessionStatus};
@@ -80,7 +80,10 @@ const NAME_SUFFIX_HEX_DIGITS: usize = 4;
 /// How long closing a session or undoing waits for the running turn to stop.
 pub(crate) const SESSION_STOP_WAIT: Duration = Duration::from_secs(10);
 
-/// How long shutdown waits for each session to stop.
+/// One deadline for freeze, abort, edits, snapshots, receipts and MCP cleanup.
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Shared stop budget for all runs, not a limit on final saves.
 const SHUTDOWN_WAIT: Duration = Duration::from_secs(5);
 
 /// Loads the merged config for `cwd` off the async runtime.
@@ -532,16 +535,27 @@ pub(crate) fn persist_locked(hub: &Hub, s: &Session, st: &SessionState, force: b
     hub.store.save_live(snapshot, st.text_base.clone())
 }
 
-pub(crate) fn persist_checked_locked(hub: &Hub, s: &Session, st: &SessionState, force: bool)
-    -> Result<SaveWait, String> {
+fn enqueue_checked_locked(
+    hub: &Hub, s: &Session, st: &SessionState, force: bool, deadline: Option<tokio::time::Instant>,
+) -> Result<SaveWait, String> {
+    let in_time = || {
+        if deadline.is_some_and(|d| tokio::time::Instant::now() >= d) {
+            Err("Final save not queued before shutdown deadline.".to_string())
+        } else {
+            Ok(())
+        }
+    };
+    in_time()?;
     if st.closed || !registered(hub, s) || st.text_base.conflicted() {
         return Err(SAVE_CONFLICT.into());
     }
+    in_time()?;
     let Some(mut snapshot) = st.persisted_locked() else {
         st.text_base.mark_conflict();
         return Err(SAVE_CONFLICT.into());
     };
     snapshot.force_persist |= force;
+    in_time()?;
     hub.store.save_checked(snapshot, st.text_base.clone()).map_err(|_| SAVE_CONFLICT.into())
 }
 
@@ -741,72 +755,193 @@ pub(crate) async fn announce_closed(hub: &Arc<Hub>, closed_info: SessionInfo) {
     }
 }
 
-/// Graceful shutdown: abort every run, persist all sessions, close MCP clients.
-pub async fn shutdown_all(hub: &Arc<Hub>) {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FinalPhase { Freeze, Edits, Snapshots, Receipts, Cleanup, Done }
+
+enum FinalState { Confirmed(SaveResult), Unconfirmed }
+
+struct FinalSlot {
+    base: Arc<TextBase>,
+    force: bool,
+    state: std::sync::OnceLock<FinalState>,
     #[cfg(test)]
-    final_probe::hit(&hub.store.path, "", FP::Start);
-    // Before the aborts below turn every session idle.
-    hub.last_open.freeze(hub);
-    let all = hub.sessions();
-    for s in &all {
-        crate::engine::abort(hub, s, true);
-    }
-    let edits = hub.update.settle_edits().await;
-    #[cfg(test)]
-    final_probe::hit(&hub.store.path, "", FP::Settled);
-    let deadline = tokio::time::Instant::now() + SHUTDOWN_WAIT;
-    let mut pending = Vec::new();
-    for s in hub.sessions() {
-        if s.lock().run.is_some() {
-            crate::engine::abort(hub, &s, true);
-            #[cfg(test)]
-            final_probe::hit(&hub.store.path, &s.id, FP::WaitingRun);
-        }
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if !crate::engine::wait_idle(&s, remaining).await {
-            tracing::warn!("session still running at final save");
-        }
-        let st = s.lock();
-        match persist_checked_locked(hub, &s, &st, false) {
-            Ok(wait) => {
-                #[cfg(test)]
-                pending.push((st.text_base.clone(), wait, s.id.clone()));
-                #[cfg(not(test))]
-                pending.push((st.text_base.clone(), wait));
-            }
-            Err(_) => tracing::warn!("session not saved on shutdown"),
-        }
-    }
-    drop(edits);
-    for entry in pending {
-        let (base, wait) = (entry.0, entry.1);
-        let receipt = tokio::task::spawn_blocking(move || {
-            wait.wait(deadline.saturating_duration_since(tokio::time::Instant::now()))
-        });
-        let answer = tokio::time::timeout_at(deadline, receipt).await;
-        #[cfg(test)]
-        if let Ok(Ok(Ok(done))) = &answer {
-            final_probe::hit(&hub.store.path, &entry.2, if *done == crate::store::SaveResult::Committed {
-                FP::Received
-            } else { FP::Skipped });
-        }
-        if !matches!(answer, Ok(Ok(Ok(_)))) {
-            base.mark_conflict();
+    probe: (PathBuf, String),
+}
+
+impl FinalSlot {
+    fn finish(&self, result: Option<SaveResult>) {
+        let confirmed = result.filter(|r| !self.base.conflicted()
+            && (!self.force || *r == SaveResult::Committed));
+        let state = confirmed.map_or(FinalState::Unconfirmed, FinalState::Confirmed);
+        if self.state.set(state).is_err() { return; }
+        if confirmed.is_none() {
+            self.base.mark_conflict();
             tracing::warn!("session save not confirmed on shutdown");
         }
+        #[cfg(test)]
+        if let Some(done) = confirmed {
+            let point = if done == SaveResult::Committed { FP::Received } else { FP::Skipped };
+            final_probe::hit(&self.probe.0, &self.probe.1, point);
+        }
     }
-    let store = hub.store.clone();
-    let flush = tokio::task::spawn_blocking(move || store.flush());
-    if !matches!(tokio::time::timeout_at(deadline, flush).await, Ok(Ok(Ok(())))) {
-        tracing::warn!("flushing the session store failed");
+}
+
+// Owned by the async caller, not the potentially queued blocking job.
+struct FinalGuard {
+    phase: FinalPhase,
+    slots: Vec<Arc<FinalSlot>>,
+}
+
+impl FinalGuard {
+    fn settle(&self) {
+        let (mut committed, mut skipped, mut unconfirmed) = (0usize, 0usize, 0usize);
+        for slot in &self.slots {
+            if slot.state.get().is_none() { slot.finish(None); }
+            match slot.state.get() {
+                Some(FinalState::Confirmed(SaveResult::Committed)) => committed += 1,
+                Some(FinalState::Confirmed(SaveResult::SkippedEmpty)) => skipped += 1,
+                _ => {
+                    // A worker may have won set(Unconfirmed) just before cancellation.
+                    slot.base.mark_conflict();
+                    unconfirmed += 1;
+                }
+            }
+        }
+        tracing::debug!(committed, skipped, unconfirmed, "shutdown receipts");
+    }
+}
+
+impl Drop for FinalGuard {
+    fn drop(&mut self) {
+        if !matches!(self.phase, FinalPhase::Cleanup | FinalPhase::Done) {
+            self.settle();
+        }
+    }
+}
+
+// Nothing in this worker can enqueue another write or extend the deadline.
+// The return value is the FIFO barrier alone, never a session receipt.
+fn wait_final(
+    pending: Vec<(Arc<FinalSlot>, SaveWait)>,
+    flush: Option<std::sync::mpsc::Receiver<Result<(), String>>>,
+    deadline: std::time::Instant,
+) -> bool {
+    use std::time::Instant;
+    for (slot, wait) in pending {
+        if slot.state.get().is_some() { return false; }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() { return false; }
+        let result = wait.wait(remaining).ok();
+        if Instant::now() >= deadline { return false; }
+        slot.finish(result);
+    }
+    let Some(rx) = flush else { return false; };
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    !remaining.is_zero() && matches!(rx.recv_timeout(remaining), Ok(Ok(()))) && Instant::now() < deadline
+}
+
+/// Graceful shutdown is best effort, not evidence that any particular draft is durable.
+pub async fn shutdown_all(hub: &Arc<Hub>) {
+    let deadline = tokio::time::Instant::now() + SHUTDOWN_TIMEOUT;
+    #[cfg(test)]
+    final_probe::hit(&hub.store.path, "", FP::Start);
+    let mut guard = FinalGuard { phase: FinalPhase::Freeze, slots: Vec::new() };
+    let work = shutdown_all_until(hub, deadline, &mut guard);
+    if tokio::time::timeout_at(deadline, work).await.is_err() || tokio::time::Instant::now() >= deadline {
+        match guard.phase {
+            FinalPhase::Freeze | FinalPhase::Edits | FinalPhase::Snapshots =>
+                tracing::warn!(phase = ?guard.phase, "shutdown timed out; final saves may not have been queued"),
+            FinalPhase::Receipts =>
+                tracing::warn!("shutdown timed out; final saves or store barrier not confirmed"),
+            FinalPhase::Cleanup | FinalPhase::Done =>
+                tracing::warn!("shutdown timed out during cleanup"),
+        }
+    }
+}
+
+async fn shutdown_all_until(hub: &Arc<Hub>, deadline: tokio::time::Instant, guard: &mut FinalGuard) {
+    use tokio::time::{Instant, timeout_at};
+    let expired = || Instant::now() >= deadline;
+    if expired() { return; }
+    hub.last_open.freeze(hub);
+    if expired() { return; }
+    for s in hub.sessions() {
+        if expired() { return; }
+        crate::engine::abort(hub, &s, true);
+    }
+    if expired() { return; }
+    guard.phase = FinalPhase::Edits;
+    let edits = hub.update.settle_edits().await;
+    if expired() { return; }
+    #[cfg(test)]
+    final_probe::hit(&hub.store.path, "", FP::Settled);
+
+    guard.phase = FinalPhase::Snapshots;
+    let sessions = hub.sessions();
+    for s in &sessions {
+        if expired() { return; }
+        let mut st = s.lock();
+        if expired() { return; }
+        if st.run.is_some() { crate::engine::abort_locked(hub, s, &mut st, true); }
+    }
+    // If edits took most of the budget, give the remainder to saving.
+    if expired() { return; }
+    let now = Instant::now();
+    let stop = (now + SHUTDOWN_WAIT).min(deadline.checked_sub(SHUTDOWN_WAIT).unwrap_or(now));
+    let mut pending = Vec::with_capacity(sessions.len());
+    for s in sessions {
+        if expired() { return; }
+        let running = s.lock().run.is_some();
+        let now = Instant::now();
+        if running && now < stop {
+            #[cfg(test)]
+            final_probe::hit(&hub.store.path, &s.id, FP::WaitingRun);
+            if Instant::now() < stop {
+                let _ = timeout_at(stop, crate::engine::wait_idle(&s, stop - now)).await;
+            }
+        }
+        if expired() { return; }
+        let (still_running, queued) = {
+            let st = s.lock();
+            if expired() { return; }
+            let result = enqueue_checked_locked(hub, &s, &st, false, Some(deadline));
+            if let Ok(wait) = result {
+                let slot = Arc::new(FinalSlot {
+                    base: st.text_base.clone(), force: st.force_persist, state: std::sync::OnceLock::new(),
+                    #[cfg(test)]
+                    probe: (hub.store.path.clone(), s.id.clone()),
+                });
+                guard.slots.push(slot.clone());
+                pending.push((slot, wait));
+                (st.run.is_some(), true)
+            } else {
+                (st.run.is_some(), false)
+            }
+        };
+        if still_running { tracing::warn!("session still running; shutdown snapshot is not terminal"); }
+        if !queued { tracing::warn!("session not queued for final save"); }
+    }
+    drop(edits);
+    if expired() { return; }
+    guard.phase = FinalPhase::Receipts;
+    let flush = hub.store.queue_flush().ok();
+    if expired() { return; }
+    let worker = tokio::task::spawn_blocking(move || wait_final(pending, flush, deadline.into_std()));
+    if expired() { return; }
+    let barrier = matches!(worker.await, Ok(true)) && !expired();
+    guard.settle();
+    if !barrier {
+        tracing::warn!("session store barrier not confirmed on shutdown");
     } else {
         #[cfg(test)]
         final_probe::hit(&hub.store.path, "", FP::Flushed);
     }
-    // No more writes to the last-open file: the next ref-server can claim
-    // it while the MCP clients close.
+    if expired() { return; }
+    guard.phase = FinalPhase::Cleanup;
     hub.last_open.release();
+    if expired() { return; }
     hub.mcp.close_all().await;
+    if !expired() { guard.phase = FinalPhase::Done; }
 }
 
 fn push_unique_warnings(dst: &mut Vec<String>, src: &[String]) {
@@ -2176,8 +2311,138 @@ pub(crate) mod tests {
         }
     }
 
+    async fn receipt_cut(only_flush: bool) {
+        let (hub, _) = fixture(false).await;
+        let _cleanup = cleanup(&hub);
+        new_live(&hub).await;
+        let [first, second]: [_; 2] = hub.sessions().try_into().ok().expect("pair");
+        for x in [&first, &second] { x.lock().force_persist = true; }
+        let path = &hub.store.path;
+        let a = arm(path, &first.id, FP::Received);
+        let b = arm(path, &second.id, FP::Received);
+        let blocked = if only_flush { pause(path, "", FP::Flush) }
+            else { pause(path, &second.id, FP::BeforeAnswer) };
+        let flushed = arm(path, "", FP::Flushed);
+        let queued = arm(path, &second.id, FP::CheckedQueued);
+        hub.shutdown.cancel();
+        let mut guard = FinalGuard { phase: FinalPhase::Freeze, slots: vec![] };
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        let _ = tokio::time::timeout_at(deadline, shutdown_all_until(&hub, deadline, &mut guard)).await;
+        assert!(tokio::time::Instant::now() >= deadline && guard.phase == FinalPhase::Receipts);
+        assert!(blocked.count() == 1 && blocked.at() < deadline.into_std());
+        assert_eq!(guard.slots.len(), 2);
+        let slots = guard.slots.clone();
+        drop(guard);
+        assert!(a.count() == 1 && !first.lock().text_base.conflicted());
+        assert_eq!(second.lock().text_base.conflicted(), !only_flush);
+        blocked.release();
+        assert!(hub.store.flush().is_ok() && hub.store.exists(&second.id));
+        assert_eq!((b.count(), queued.count(), flushed.count()), (usize::from(only_flush), 1, 0));
+        for (i, slot) in slots.iter().enumerate() {
+            assert_eq!(matches!(slot.state.get(), Some(FinalState::Confirmed(SaveResult::Committed))),
+                i == 0 || only_flush);
+        }
+    }
+
+    async fn delayed_worker() {
+        let (hub, s) = fixture(false).await;
+        let _cleanup = cleanup(&hub);
+        let (go, held) = mpsc::sync_channel::<()>(1);
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let blocker = tokio::task::spawn_blocking(move || {
+            let _ = started.send(());
+            held.recv_timeout(SESSION_STOP_WAIT).is_ok()
+        });
+        assert!(matches!(tokio::time::timeout(SESSION_STOP_WAIT, ready).await, Ok(Ok(()))));
+        let answer = arm(&hub.store.path, &s.id, FP::Answered);
+        let flush = arm(&hub.store.path, "", FP::Flush);
+        let received = arm(&hub.store.path, &s.id, FP::Received);
+        hub.shutdown.cancel();
+        let mut shutdown = Box::pin(shutdown_all(&hub));
+        tokio::select! {
+            _ = flush.wait() => {}
+            _ = &mut shutdown => panic!("premature join"),
+        }
+        assert!(answer.count() == 1 && !s.lock().text_base.conflicted());
+        drop(shutdown);
+        assert!(s.lock().text_base.conflicted());
+        assert!(go.send(()).is_ok() && matches!(blocker.await, Ok(true)));
+        assert!(tokio::task::spawn_blocking(|| ()).await.is_ok());
+        assert!(received.count() == 0 && s.lock().text_base.conflicted());
+    }
+
+    async fn expired_receivers() {
+        use std::time::Instant;
+        let (hub, s) = fixture(false).await;
+        let _cleanup = cleanup(&hub);
+        let make_slot = |force| Arc::new(FinalSlot {
+            base: s.lock().text_base.clone(), force, state: std::sync::OnceLock::new(),
+            probe: (hub.store.path.clone(), s.id.clone()),
+        });
+        let slot = make_slot(false);
+        let wait = enqueue_checked_locked(&hub, &s, &s.lock(), false, None).unwrap();
+        let flush = hub.store.queue_flush().unwrap();
+        assert!(hub.store.flush().is_ok()); // Both channels are already ready.
+        let expired = Instant::now();
+        assert!(enqueue_checked_locked(&hub, &s, &s.lock(), false, Some(expired.into())).is_err());
+        assert!(!wait_final(vec![(slot.clone(), wait)], Some(flush), expired));
+        let (tx, rx) = mpsc::channel();
+        tx.send(Ok(())).unwrap();
+        assert!(!wait_final(vec![], Some(rx), expired));
+        let (tx, rx) = mpsc::channel();
+        drop(tx);
+        assert!(!wait_final(vec![], Some(rx), Instant::now() + SESSION_STOP_WAIT));
+        assert!(slot.state.get().is_none() && !slot.base.conflicted());
+        let forced = make_slot(true);
+        forced.finish(Some(SaveResult::SkippedEmpty));
+        forced.finish(Some(SaveResult::Committed));
+        assert!(matches!(forced.state.get(), Some(FinalState::Unconfirmed)) && forced.base.conflicted());
+        slot.finish(Some(SaveResult::Committed));
+        assert!(matches!(slot.state.get(), Some(FinalState::Unconfirmed)));
+    }
+
+    async fn short_stop_and_failed_receipt() {
+        let (hub, _) = fixture(false).await;
+        let _cleanup = cleanup(&hub);
+        new_live(&hub).await;
+        let [first, second]: [_; 2] = hub.sessions().try_into().ok().expect("pair");
+        first.lock().info.title = "reject".into();
+        first.lock().force_persist = true;
+        second.lock().force_persist = true;
+        let (release, done) = tokio::sync::oneshot::channel::<()>();
+        assert!(crate::engine::start_custom_run(&hub, &second, move |_, _, _| async move {
+            let _ = done.await;
+        }).is_ok());
+        let path = &hub.store.path;
+        assert!(hub.store.flush().is_ok());
+        let db = rusqlite::Connection::open(path).ok().expect("db");
+        db.execute_batch("CREATE TRIGGER refuse BEFORE INSERT ON sessions WHEN NEW.title='reject'
+            BEGIN SELECT RAISE(ABORT,'probe-abort'); END").unwrap();
+        let stopped = arm(path, &second.id, FP::WaitingRun);
+        let flushed = arm(path, "", FP::Flushed);
+        hub.shutdown.cancel();
+        let mut guard = FinalGuard { phase: FinalPhase::Freeze, slots: vec![] };
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        assert!(tokio::time::timeout_at(deadline, shutdown_all_until(&hub, deadline, &mut guard)).await.is_ok());
+        assert!(guard.phase == FinalPhase::Done && stopped.count() == 0 && flushed.count() == 1);
+        assert!(matches!(guard.slots[0].state.get(), Some(FinalState::Unconfirmed)));
+        assert!(matches!(guard.slots[1].state.get(), Some(FinalState::Confirmed(SaveResult::Committed))));
+        assert!(first.lock().text_base.conflicted() && disk(&db, &first.id).is_empty());
+        assert!(second.lock().run.is_some());
+        check_disk(&db, &second);
+        assert!(release.send(()).is_ok() && crate::engine::wait_idle(&second, SESSION_STOP_WAIT).await);
+    }
+
     #[tokio::test]
     async fn shutdown_spends_one_deadline() {
+        expired_receivers().await;
+        short_stop_and_failed_receipt().await;
+        for only_flush in [false, true] { receipt_cut(only_flush).await; }
+        let isolated = std::thread::spawn(|| {
+            tokio::runtime::Builder::new_current_thread().enable_all().max_blocking_threads(1)
+                .build().unwrap().block_on(delayed_worker());
+        });
+        assert!(isolated.join().is_ok());
         {
             let (hub, s) = fixture(false).await;
             let _cleanup = cleanup(&hub);
@@ -2186,9 +2451,10 @@ pub(crate) mod tests {
             let settled = arm(&hub.store.path, "", FP::Settled);
             let queued = arm(&hub.store.path, &s.id, FP::CheckedQueued);
             hub.shutdown.cancel();
+            let entered = std::time::Instant::now();
             assert!(tokio::time::timeout(Duration::from_secs(17), shutdown_all(&hub)).await.is_ok());
             drop(edit);
-            assert!(start.at().elapsed() >= Duration::from_secs(15));
+            assert!(start.count() == 1 && entered.elapsed() >= SHUTDOWN_TIMEOUT);
             assert!(hub.store.flush().is_ok() && settled.count() == 0 && queued.count() == 0);
             assert!(!s.lock().text_base.conflicted() && !hub.store.exists(&s.id));
         }
