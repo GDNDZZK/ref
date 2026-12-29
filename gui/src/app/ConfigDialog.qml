@@ -658,6 +658,7 @@ FocusScope {
 			id: request
 			required property ConfigEditorController source
 			required property var action
+			property int launchRevision
 			property bool started: false
 			property bool listening: false
 			property bool installed: false
@@ -670,6 +671,7 @@ FocusScope {
 			readonly property var receive: function handleSaved() { request.finish() }
 
 			function listen(): void {
+				launchRevision = source.revision
 				source.saved.connect(receive)
 				listening = true
 				watch.target = source
@@ -750,8 +752,23 @@ FocusScope {
 						request.cancel()
 				}
 				function onFilesChanged(): void {
+					if (request.invalid)
+						return
 					const e = request.source
-					if (!request.started || request.installed || !e.saving || !e.canEdit || e.dirty) {
+					if (saveFlow.owner !== request || !request.started || request.installed || !e.saving
+							|| e.loading || e.resetReview.ticket || !e.canEdit) {
+						request.cancel()
+						return
+					}
+					// An older install can still be publishing after its draft handler
+					// starts this save. Every new baseline advances revision before files.
+					if (e.revision === request.launchRevision) {
+						if (e.dirty || (!e.selectedFileExists && !e.selectedFileSubscribed))
+							return
+						request.cancel()
+						return
+					}
+					if (e.dirty) {
 						request.cancel()
 						return
 					}
