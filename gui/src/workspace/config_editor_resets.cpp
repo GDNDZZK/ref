@@ -447,29 +447,61 @@ bool canHideBelow(const QStringList& path, const OrderedJsonObject& baseline, co
 	return removalSpace(path, baseline, index, true);
 }
 
+struct PathSide
+{
+	QSet<QStringList> exact, prefixes;
+};
+
+struct ReleaseCut
+{
+	PathSide released, kept;
+};
+
+bool touches(const PathSide& side, const QStringList& path)
+{
+	return !path.isEmpty() && (hits(side.exact, path) || side.prefixes.contains(groupPath(path)));
+}
+
+// Our releases come from select(): hitting an ancestor hits its descendants,
+// and hitting a descendant alone would leave a forbidden unselected ancestor.
+// This is not a requirement on the lineage of a fresh Get (e.g. Legacy Save).
+std::optional<ReleaseCut> releaseCut(const ScopeIndex& index, const QSet<QString>& ids)
+{
+	ReleaseCut cut;
+	for(auto it = index.paths.cbegin(); it != index.paths.cend(); ++it)
+	{
+		if(it->isEmpty())
+		{
+			continue;
+		}
+		const bool released = ids.contains(it.key());
+		if(touches(released ? cut.kept : cut.released, *it))
+		{
+			return std::nullopt;
+		}
+		auto& side = released ? cut.released : cut.kept;
+		auto path = groupPath(*it);
+		side.exact.insert(path);
+		while(!path.isEmpty())
+		{
+			side.prefixes.insert(path);
+			path.removeLast();
+		}
+	}
+	return cut;
+}
+
 // A reverse target must be an unknown saved Remove. With a competing Put only the
 // entire other spelling can work. With only Removes, try the shortest legal prefix
 // that would not hit a retained operation; it covers every more specific such target.
-bool possibleExtras(const ScopeIndex& index, const QSet<QString>& released, const QSet<QStringList>& groups,
-                    const QSet<QStringList>& priorGroups, const QStringList& extra, qsizetype hiddenTargets,
+bool possibleExtras(const ScopeIndex& index, const ReleaseCut& priorCut, const ReleaseCut& nextCut,
+                    const QSet<QStringList>& groups, const QStringList& extra, qsizetype hiddenTargets,
                     const proto::ResetTarget& target, const OrderedJsonObject& baseline)
 {
 	const QSet<QStringList> drafts(target.draftPaths.cbegin(), target.draftPaths.cend());
-	QSet<QStringList> retainedPrefixes;
-	for(auto it = index.paths.cbegin(); it != index.paths.cend(); ++it)
-	{
-		if(!released.contains(it.key()))
-		{
-			auto path = groupPath(*it);
-			while(!path.isEmpty())
-			{
-				retainedPrefixes.insert(path);
-				path.removeLast();
-			}
-		}
-	}
 	const auto available = [&](const QStringList& path) {
-		return !drafts.contains(path) && !hits(priorGroups, path) && wholeSlot(path, baseline, index);
+		return !drafts.contains(path) && !touches(priorCut.released, path) && !touches(nextCut.kept, path)
+			&& wholeSlot(path, baseline, index);
 	};
 	qsizetype hidden = 0;
 	QSet<QStringList> reverse;
@@ -493,10 +525,6 @@ bool possibleExtras(const ScopeIndex& index, const QSet<QString>& released, cons
 		for(auto n = root.size(); n <= limit && !found; ++n)
 		{
 			auto candidate = groupPath(path.mid(0, n));
-			if(retainedPrefixes.contains(candidate))
-			{
-				continue;
-			}
 			QStringList only;
 			int choices = 0;
 			for(const auto& name : alias->names)
@@ -530,7 +558,8 @@ bool possibleExtras(const ScopeIndex& index, const QSet<QString>& released, cons
 	const auto targets = groups | reverse;
 	for(const auto& group : targets)
 	{
-		if(hits(priorGroups, group))
+		// An already released child rules out the whole slot, not its siblings.
+		if(hits(priorCut.released.exact, group))
 		{
 			continue;
 		}
@@ -944,23 +973,8 @@ bool ConfigEditorController::matchesSavedScope(const proto::SubscriptionEdits& p
                                                 const OrderedJsonObject& result, const QStringList& released)
 {
 	const auto scope = checkedScope(prior, known, changes, baseline, result, true);
-	if(!scope)
-	{
-		return false;
-	}
-	QSet<QStringList> groups;
-	for(const auto& id : released)
-	{
-		groups.insert(groupPath(scope->index.paths.value(id)));
-	}
-	for(auto it = scope->index.paths.cbegin(); it != scope->index.paths.cend(); ++it)
-	{
-		if(!released.contains(it.key()) && hits(groups, *it))
-		{
-			return false;
-		}
-	}
-	return true;
+	const QSet<QString> previous(released.cbegin(), released.cend());
+	return scope && releaseCut(scope->index, previous).has_value();
 }
 
 std::optional<ConfigEditorController::ResetCheck> ConfigEditorController::extraReleases(const ResetReview& review) const
@@ -1002,10 +1016,18 @@ std::optional<ConfigEditorController::ResetCheck> ConfigEditorController::extraR
 	ResetCheck check;
 	check.next = std::move(scope->next);
 	const auto& index = scope->index;
+	// New evidence may disprove an earlier release even if this preview would
+	// put the entire group back on one side of the cut.
+	const auto priorCut = releaseCut(index, previous);
+	const auto nextCut = releaseCut(index, released);
+	if(!priorCut || !nextCut)
+	{
+		return std::nullopt;
+	}
 	const auto& target = review.target;
 	const QSet<QString> selected(target.ids.cbegin(), target.ids.cend());
 	const QSet<QStringList> drafts(target.draftPaths.cbegin(), target.draftPaths.cend());
-	QSet<QStringList> original, groups, priorGroups, releasedGroups;
+	QSet<QStringList> original, groups;
 	QSet<QString> roots;
 	qsizetype hiddenTargets = 0;
 	for(const auto& path : drafts)
@@ -1034,22 +1056,16 @@ std::optional<ConfigEditorController::ResetCheck> ConfigEditorController::extraR
 			original.insert(groupPath(path));
 		}
 	}
-	for(const auto& id : released)
+	for(const auto& group : std::as_const(groups))
 	{
-		const auto path = groupPath(index.paths.value(id));
-		if(!path.isEmpty())
+		if(touches(nextCut->kept, group))
 		{
-			releasedGroups.insert(path);
-			if(previous.contains(id))
-			{
-				priorGroups.insert(path);
-			}
+			return std::nullopt;
 		}
 	}
 	for(auto it = index.paths.cbegin(); it != index.paths.cend(); ++it)
 	{
-		if((!previous.contains(it.key()) && (hits(priorGroups, *it) || drafts.contains(*it)))
-		   || (!released.contains(it.key()) && (hits(groups, *it) || hits(releasedGroups, *it))))
+		if(!previous.contains(it.key()) && drafts.contains(*it))
 		{
 			return std::nullopt;
 		}
@@ -1100,7 +1116,7 @@ std::optional<ConfigEditorController::ResetCheck> ConfigEditorController::extraR
 			unexplained.append(id);
 		}
 	}
-	if(!unexplained.isEmpty() && !possibleExtras(index, released, groups, priorGroups, unexplained, hiddenTargets,
+	if(!unexplained.isEmpty() && !possibleExtras(index, *priorCut, *nextCut, groups, unexplained, hiddenTargets,
 	                                            target, m_baselineRoot))
 	{
 		return std::nullopt;
