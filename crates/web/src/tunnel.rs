@@ -2046,9 +2046,11 @@ mod tests {
         let argv: Vec<_> = std::env::args_os().skip(1).collect();
         if argv.iter().any(|arg| arg == std::ffi::OsStr::new(MARKER)) {
             assert!(matches_child(&argv), "invalid isolated child arguments");
-            timeout(Duration::from_secs(80), saturated_pump())
+            let until = Instant::now() + Duration::from_secs(80);
+            tokio::time::timeout_at(until, saturated_pump())
                 .await
                 .unwrap();
+            assert!(Instant::now() <= until, "isolated pump body timed out");
             return;
         }
 
