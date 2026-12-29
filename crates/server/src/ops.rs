@@ -13,6 +13,8 @@ use std::sync::Arc;
 use std::time::Duration;
 #[cfg(test)]
 use tests::Point;
+#[cfg(test)]
+use crate::store::final_probe::{self, Point as FP};
 
 pub struct CreateOpts {
     pub cwd: String,
@@ -335,8 +337,12 @@ fn watch_text_conflict(hub: &Arc<Hub>, s: &Arc<Session>) {
     let base = s.lock().text_base.clone();
     let notice = base.wait_conflict();
     let shutdown = hub.shutdown.clone();
+    #[cfg(test)]
+    let exit = final_probe::Watch(hub.store.path.clone(), s.id.clone());
     let (hub, session, base) = (Arc::downgrade(hub), Arc::downgrade(s), Arc::downgrade(&base));
     tokio::spawn(async move {
+        #[cfg(test)]
+        let _exit = exit;
         tokio::select! {
             _ = shutdown.cancelled() => return,
             failed = notice => if !failed { return; },
@@ -737,6 +743,8 @@ pub(crate) async fn announce_closed(hub: &Arc<Hub>, closed_info: SessionInfo) {
 
 /// Graceful shutdown: abort every run, persist all sessions, close MCP clients.
 pub async fn shutdown_all(hub: &Arc<Hub>) {
+    #[cfg(test)]
+    final_probe::hit(&hub.store.path, "", FP::Start);
     // Before the aborts below turn every session idle.
     hub.last_open.freeze(hub);
     let all = hub.sessions();
@@ -744,11 +752,15 @@ pub async fn shutdown_all(hub: &Arc<Hub>) {
         crate::engine::abort(hub, s, true);
     }
     let edits = hub.update.settle_edits().await;
+    #[cfg(test)]
+    final_probe::hit(&hub.store.path, "", FP::Settled);
     let deadline = tokio::time::Instant::now() + SHUTDOWN_WAIT;
     let mut pending = Vec::new();
     for s in hub.sessions() {
         if s.lock().run.is_some() {
             crate::engine::abort(hub, &s, true);
+            #[cfg(test)]
+            final_probe::hit(&hub.store.path, &s.id, FP::WaitingRun);
         }
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if !crate::engine::wait_idle(&s, remaining).await {
@@ -756,16 +768,29 @@ pub async fn shutdown_all(hub: &Arc<Hub>) {
         }
         let st = s.lock();
         match persist_checked_locked(hub, &s, &st, false) {
-            Ok(wait) => pending.push((st.text_base.clone(), wait)),
+            Ok(wait) => {
+                #[cfg(test)]
+                pending.push((st.text_base.clone(), wait, s.id.clone()));
+                #[cfg(not(test))]
+                pending.push((st.text_base.clone(), wait));
+            }
             Err(_) => tracing::warn!("session not saved on shutdown"),
         }
     }
     drop(edits);
-    for (base, wait) in pending {
+    for entry in pending {
+        let (base, wait) = (entry.0, entry.1);
         let receipt = tokio::task::spawn_blocking(move || {
             wait.wait(deadline.saturating_duration_since(tokio::time::Instant::now()))
         });
-        if !matches!(tokio::time::timeout_at(deadline, receipt).await, Ok(Ok(Ok(_)))) {
+        let answer = tokio::time::timeout_at(deadline, receipt).await;
+        #[cfg(test)]
+        if let Ok(Ok(Ok(done))) = &answer {
+            final_probe::hit(&hub.store.path, &entry.2, if *done == crate::store::SaveResult::Committed {
+                FP::Received
+            } else { FP::Skipped });
+        }
+        if !matches!(answer, Ok(Ok(Ok(_)))) {
             base.mark_conflict();
             tracing::warn!("session save not confirmed on shutdown");
         }
@@ -774,6 +799,9 @@ pub async fn shutdown_all(hub: &Arc<Hub>) {
     let flush = tokio::task::spawn_blocking(move || store.flush());
     if !matches!(tokio::time::timeout_at(deadline, flush).await, Ok(Ok(Ok(())))) {
         tracing::warn!("flushing the session store failed");
+    } else {
+        #[cfg(test)]
+        final_probe::hit(&hub.store.path, "", FP::Flushed);
     }
     // No more writes to the last-open file: the next ref-server can claim
     // it while the MCP clients close.
@@ -942,6 +970,7 @@ pub(crate) mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
     use crate::hub::tests::load_refs;
     use tokio::sync::Notify;
+    use final_probe::{arm, disk, pause};
 
     #[derive(Clone, Copy, PartialEq, Eq)]
     pub(crate) enum Point {
@@ -2043,9 +2072,338 @@ pub(crate) mod tests {
         check();
     }
 
+    fn check_disk(db: &rusqlite::Connection, s: &Session) {
+        use rusqlite::types::Value as V;
+        let p = s.lock().persisted_locked().expect("snapshot");
+        let actual = disk(db, &s.id);
+        assert_eq!(actual.len(), p.messages.len() + 1);
+        let i = &p.info;
+        let extra = serde_json::json!({"reported":p.reported, "context_notice":p.context_notice,
+            "model_explicit":p.model_explicit});
+        let V::Text(raw) = &actual[0][7] else { panic!("missing flags") };
+        assert!(serde_json::from_str::<serde_json::Value>(raw).is_ok_and(|v| v == extra));
+        assert!(actual[0] == vec![V::Text(i.id.clone()), serde_json::to_string(i).unwrap().into(),
+            i.cwd.clone().into(), i.title.clone().into(), i.name.clone().into(), i.created_at.into(),
+            i.updated_at.into(), raw.clone().into(), i.parent.clone().into(), i.pinned_at.into(),
+            i.closed_at.into(), V::Null]);
+        for (idx, m) in p.messages.iter().enumerate() {
+            let meta = ref_proto::compute_layout_meta(idx as u64, m);
+            assert!(actual[1 + idx] == vec![V::Integer(idx as i64), m.id.clone().into(), m.time.into(),
+                serde_json::to_string(m).unwrap().into(), serde_json::to_string(&meta).unwrap().into()]);
+        }
+    }
+
+    #[tokio::test]
+    async fn shutdown_run_budget_is_not_save_budget() {
+        use std::time::Instant;
+        for text in [false, true] {
+            let (hub, _) = fixture(text).await;
+            let _cleanup = cleanup(&hub);
+            new_live(&hub).await;
+            let [s, idle]: [_; 2] = hub.sessions().try_into().ok().expect("pair");
+            for x in [&s, &idle] {
+                let mut st = x.lock();
+                st.messages.clear();
+                st.push_message(user_message(MessageSource::Human, "old".into(), vec![]));
+                assert!(persist_locked(&hub, x, &st, false));
+            }
+            assert!(hub.store.reference_lease().is_ok_and(|shared| shared != text));
+            let path = &hub.store.path;
+            let db = rusqlite::Connection::open(path).ok().expect("db");
+            check_disk(&db, &s);
+            check_disk(&db, &idle);
+            idle.lock().queue.push_back(user_message(MessageSource::Human, "idle".into(), vec![]));
+            let base = s.lock().text_base.clone();
+            let (release, stop) = tokio::sync::oneshot::channel();
+            let (go, finish) = tokio::sync::oneshot::channel();
+            let (abort, aborted) = tokio::sync::oneshot::channel();
+            assert!(crate::engine::start_custom_run(&hub, &s, move |h, x, cancel| async move {
+                cancel.cancelled().await;
+                let _ = abort.send(());
+                if stop.await.is_err() { return; }
+                {
+                    let mut st = x.lock();
+                    st.push_message(user_message(MessageSource::Human, "new".into(), vec![]));
+                    // Non-redirect: finish_run drains it instead of starting another turn.
+                    st.queue.push_back(user_message(MessageSource::Reminder, "tail".into(), vec![]));
+                }
+                persist(&h, &x);
+                let _ = finish.await;
+            }).is_ok());
+            let start = arm(path, "", FP::Start);
+            let settled = arm(path, "", FP::Settled);
+            let waiting = arm(path, &s.id, FP::WaitingRun);
+            let live = arm(path, &s.id, FP::LiveStart);
+            let queued = arm(path, &s.id, FP::CheckedQueued);
+            let commits = arm(path, &s.id, FP::Committed);
+            let checked = arm(path, &s.id, FP::Received);
+            let other = arm(path, &idle.id, FP::Received);
+            let other_live = arm(path, &idle.id, FP::LiveStart);
+            let flushed = arm(path, "", FP::Flushed);
+            db.execute_batch("BEGIN IMMEDIATE").unwrap();
+            hub.shutdown.cancel();
+            // This branch keeps advancing even if shutdown returns early.
+            let control = async {
+                settled.wait().await;
+                assert!(matches!(tokio::time::timeout(SESSION_STOP_WAIT, aborted).await, Ok(Ok(()))));
+                let t = settled.at();
+                tokio::time::sleep_until((t + Duration::from_millis(4500)).into()).await;
+                assert!(release.send(()).is_ok());
+                live.wait().await;
+                assert!(go.send(()).is_ok());
+                queued.wait().await;
+                let healthy = !base.conflicted();
+                tokio::time::sleep_until((t + Duration::from_millis(5500)).into()).await;
+                let unlock = Instant::now();
+                let early = commits.count();
+                let conflict = base.conflicted();
+                db.execute_batch("ROLLBACK").unwrap();
+                assert!(waiting.at() <= live.at() && live.at() >= t + Duration::from_millis(4500));
+                assert!(queued.at() >= live.at() && queued.at() < t + SHUTDOWN_WAIT && healthy);
+                assert!(unlock >= t + Duration::from_millis(5500) && unlock - live.at() < SHUTDOWN_WAIT);
+                assert_eq!(early, 0);
+                !conflict
+            };
+            let ((), healthy) = tokio::join!(shutdown_all(&hub), control);
+            assert!(hub.store.flush().is_ok());
+            assert!(healthy && !base.conflicted() && !idle.lock().text_base.conflicted());
+            assert_eq!((checked.count(), other.count(), other_live.count(), flushed.count()), (1, 1, 0, 1));
+            assert!(commits.at() <= checked.at() && checked.at() <= other.at() && other.at() <= flushed.at());
+            assert!(flushed.at() < start.at() + Duration::from_secs(15));
+            assert!(s.lock().messages.iter().map(|m| m.raw_text()).eq(["old", "new", "tail"]));
+            check_disk(&db, &s);
+            check_disk(&db, &idle);
+        }
+    }
+
+    #[tokio::test]
+    async fn shutdown_spends_one_deadline() {
+        {
+            let (hub, s) = fixture(false).await;
+            let _cleanup = cleanup(&hub);
+            let edit = hub.update.session_edit().ok().expect("edit");
+            let start = arm(&hub.store.path, "", FP::Start);
+            let settled = arm(&hub.store.path, "", FP::Settled);
+            let queued = arm(&hub.store.path, &s.id, FP::CheckedQueued);
+            hub.shutdown.cancel();
+            assert!(tokio::time::timeout(Duration::from_secs(17), shutdown_all(&hub)).await.is_ok());
+            drop(edit);
+            assert!(start.at().elapsed() >= Duration::from_secs(15));
+            assert!(hub.store.flush().is_ok() && settled.count() == 0 && queued.count() == 0);
+            assert!(!s.lock().text_base.conflicted() && !hub.store.exists(&s.id));
+        }
+        {
+            let (hub, s) = fixture(false).await;
+            let _cleanup = cleanup(&hub);
+            let other = new_live(&hub).await;
+            other.lock().messages.push(user_message(MessageSource::Human, "second".into(), vec![]));
+            let mut held = Vec::new();
+            for x in [&s, &other] {
+                let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+                assert!(crate::engine::start_custom_run(&hub, x, move |_, _, _| async move {
+                    let _ = rx.await;
+                }).is_ok());
+                held.push((tx, arm(&hub.store.path, &x.id, FP::Received)));
+            }
+            let edit = hub.update.session_edit().ok().expect("edit");
+            let settled = arm(&hub.store.path, "", FP::Settled);
+            hub.shutdown.cancel();
+            let mut work = Box::pin(shutdown_all(&hub));
+            assert!(futures_util::poll!(&mut work).is_pending());
+            for x in [&s, &other] { assert!(x.lock().run.as_ref().unwrap().cancel.is_cancelled()); }
+            assert_eq!(settled.count(), 0);
+            drop(edit);
+            assert!(tokio::time::timeout(Duration::from_secs(8), work).await.is_ok());
+            assert!(settled.at().elapsed() >= SHUTDOWN_WAIT);
+            let db = rusqlite::Connection::open(&hub.store.path).ok().expect("db");
+            for x in [&s, &other] {
+                assert!(x.lock().run.is_some());
+                check_disk(&db, x);
+            }
+            for (tx, gate) in held {
+                assert!(gate.count() == 1 && gate.at() >= settled.at() + SHUTDOWN_WAIT);
+                assert!(tx.send(()).is_ok());
+            }
+            for x in [&s, &other] { assert!(crate::engine::wait_idle(x, SESSION_STOP_WAIT).await); }
+        }
+        {
+            let (hub, _) = fixture(false).await;
+            let _cleanup = cleanup(&hub);
+            let empty = new_live(&hub).await;
+            let forced = new_live(&hub).await;
+            forced.lock().force_persist = true;
+            let skipped = arm(&hub.store.path, &empty.id, FP::Skipped);
+            let committed = arm(&hub.store.path, &forced.id, FP::Received);
+            hub.shutdown.cancel();
+            shutdown_all(&hub).await;
+            assert!(skipped.count() == 1 && committed.count() == 1);
+            assert!(!hub.store.exists(&empty.id) && hub.store.exists(&forced.id));
+        }
+        {
+            let (hub, s) = fixture(true).await;
+            let _cleanup = cleanup(&hub);
+            let gate = pause(&hub.store.path, &s.id, FP::Staged);
+            let late = arm(&hub.store.path, &s.id, FP::Received);
+            hub.shutdown.cancel();
+            let mut work = Box::pin(shutdown_all(&hub));
+            tokio::select! {
+                _ = gate.wait() => {}
+                _ = &mut work => panic!("early shutdown"),
+            }
+            drop(work);
+            let sealed = s.lock().text_base.conflicted();
+            gate.release();
+            assert!(hub.store.flush().is_ok() && sealed && !hub.store.exists(&s.id));
+            assert_eq!(late.count(), 0);
+        }
+    }
+
+    async fn close_boundary(text: bool, delete: bool, cut: &str) {
+        use ref_proto::ServerFrame;
+        let (hub, s) = fixture(text).await;
+        let _cleanup = cleanup(&hub);
+        let path = &hub.store.path;
+        let conn = hub.add_conn();
+        conn.lock().hello = true;
+        conn.lock().watch.insert(s.id.clone());
+        let exit = arm(path, &s.id, FP::WatchExit);
+        s.lock().info.closed_at = Some(7);
+        persist(&hub, &s);
+        assert!(hub.store.reference_lease().is_ok_and(|shared| shared != text));
+        let db = rusqlite::Connection::open(path).ok().expect("db");
+        check_disk(&db, &s);
+        let before = disk(&db, &s.id);
+        let base = s.lock().text_base.clone();
+        let deleted = arm(path, &s.id, FP::Delete);
+        let queued = arm(path, &s.id, FP::CheckedQueued);
+        let answered = arm(path, &s.id, FP::Answered);
+        let aborted = arm(path, &s.id, FP::Aborted);
+        let failed_live = matches!(cut, "pending" | "failed");
+        if failed_live || cut == "success" {
+            db.execute_batch("CREATE TRIGGER refuse BEFORE UPDATE OF title ON sessions
+                WHEN NEW.title='A' BEGIN SELECT RAISE(ABORT,'probe-abort'); END").unwrap();
+        } else if cut == "checked" {
+            db.execute_batch("CREATE TRIGGER refuse BEFORE INSERT ON messages
+                BEGIN SELECT RAISE(ABORT,'probe-abort'); END").unwrap();
+        }
+        let live = (cut == "pending").then(|| pause(path, &s.id, FP::LiveStart));
+        if failed_live {
+            s.lock().info.title = "A".into();
+            persist(&hub, &s);
+            if let Some(gate) = &live {
+                gate.wait().await;
+                assert!(!base.conflicted());
+            } else {
+                assert!(hub.store.flush().is_ok() && base.conflicted());
+            }
+        }
+        let draft = {
+            let mut st = s.lock();
+            st.info.title = "B".into();
+            st.messages.push(user_message(MessageSource::Human, "copy this".into(), vec![]));
+            for body in ["queued one", "queued two"] {
+                st.queue.push_back(user_message(MessageSource::Human, body.into(), vec![]));
+            }
+            serde_json::json!([st.messages, st.queue])
+        };
+        let request = if delete { Request::Delete { session_id: s.id.clone() } }
+            else { Request::Close { session_id: s.id.clone() } };
+        let mut work = Box::pin(crate::api::handle(&hub, &conn, request));
+        let success = cut == "success";
+        let mut committed = None;
+        if let Some(gate) = &live {
+            assert!(!delete); // Delete first goes through check_delete on the DB FIFO.
+            assert!(futures_util::poll!(&mut work).is_pending());
+            assert!(s.lock().closed && queued.count() == 1 && !base.conflicted());
+            gate.release();
+            assert!(work.await.is_err() && aborted.count() == 1);
+        } else if matches!(cut, "failed" | "checked") {
+            assert!(work.await.is_err() && aborted.count() == 1);
+        } else {
+            let point = match cut {
+                "stage" => FP::Staged, "commit" => FP::Committed,
+                "answer" | "success" => FP::BeforeAnswer, _ => unreachable!(),
+            };
+            let gate = pause(path, &s.id, point);
+            tokio::select! {
+                _ = gate.wait() => {}
+                _ = &mut work => panic!("early close"),
+            }
+            assert!(s.lock().closed && registered(&hub, &s) && !base.conflicted());
+            assert!(s.info().closed_at.is_some_and(|t| t > 7));
+            assert!(answered.count() == 0 && deleted.count() == 0);
+            if cut == "stage" {
+                assert!(disk(&db, &s.id) == before);
+            } else {
+                check_disk(&db, &s);
+                committed = Some(disk(&db, &s.id));
+            }
+            if success {
+                gate.release();
+                assert!(work.await.is_ok());
+            } else {
+                drop(work);
+                let st = s.lock();
+                assert!(base.conflicted() && !st.closed && st.info.closed_at == Some(7));
+                gate.release();
+            }
+        }
+        assert!(hub.store.flush().is_ok());
+        assert_eq!(queued.count(), usize::from(cut != "failed"));
+        assert_eq!(answered.count(), queued.count());
+        assert_eq!(deleted.count(), usize::from(delete && success));
+        if success && delete {
+            assert!(disk(&db, &s.id).is_empty());
+        } else {
+            assert!(disk(&db, &s.id) == committed.unwrap_or(before));
+        }
+        if success {
+            assert!(!registered(&hub, &s) && !conn.lock().watch.contains(&s.id));
+            assert!(!base.conflicted());
+        } else {
+            exit.wait().await;
+            assert!(registered(&hub, &s) && conn.lock().watch.contains(&s.id));
+            let st = s.lock();
+            assert!(Arc::ptr_eq(&base, &st.text_base) && base.conflicted() && !st.closed);
+            assert!(st.info.closed_at == Some(7) && draft == serde_json::json!([st.messages, st.queue]));
+        }
+        let frames = conn.out.drain();
+        assert_eq!(frames.iter().filter(|f| matches!(f, ServerFrame::Event {
+            event: SessionEvent::Closed, .. })).count(), usize::from(success));
+        assert_eq!(frames.iter().filter(|f| matches!(f, ServerFrame::HistoryChanged {
+            change: Some(HistoryChange::Deleted { .. }), .. })).count(), usize::from(success && delete));
+        if !success {
+            assert!(frames.iter().any(|f| matches!(f, ServerFrame::Event {
+                event: SessionEvent::Error { text }, .. } if text == SAVE_CONFLICT)));
+            let page = crate::api::handle(&hub, &conn, attach_req(&s, true)).await;
+            assert!(page.is_ok_and(|v| v.to_string().contains("copy this")));
+            assert!(conn.out.drain().iter().any(|f| matches!(f, ServerFrame::Toast { text, .. } if text == SAVE_CONFLICT)));
+            let req = Request::Delete { session_id: s.id.clone() };
+            assert!(crate::api::handle(&hub, &conn, req).await.is_err());
+            assert!(registered(&hub, &s) && deleted.count() == 0);
+            hub.remove_session(&s.id); // teardown only, never a success witness
+        }
+        let weak = Arc::downgrade(&s);
+        drop(base);
+        drop(s);
+        assert!(weak.upgrade().is_none());
+        if success { exit.wait().await; }
+        assert_eq!(exit.count(), 1);
+    }
+
+    async fn close_matrix(text: bool) {
+        for delete in [false, true] {
+            for cut in ["checked", "stage", "commit", "answer", "success"] {
+                close_boundary(text, delete, cut).await;
+            }
+        }
+        for cut in ["failed", "pending"] { close_boundary(text, false, cut).await; }
+    }
+
     #[tokio::test]
     async fn shared_close_conflict_keeps_draft() {
         use ref_proto::ServerFrame;
+        close_matrix(false).await;
         for case in ["failed", "pending", "close", "delete", "cancel", "success"] {
             let (hub, s) = fixture(false).await;
             let conn = hub.add_conn();
@@ -2125,6 +2483,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn text_conflict_keeps_live_draft() {
         use ref_proto::ServerFrame;
+        close_matrix(true).await;
         for cancel in [false, true] {
             let (hub, s) = fixture(true).await;
             let conn = hub.add_conn();

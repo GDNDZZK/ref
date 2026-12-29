@@ -385,6 +385,8 @@ impl Store {
     }
 
     pub(crate) fn save_checked(&self, p: Persisted, base: Arc<TextBase>) -> Result<SaveWait, String> {
+        #[cfg(test)]
+        let sid = p.info.id.clone();
         let (reply, rx) = mpsc::channel();
         if !base.bind(&p.info.id)
             || self.tx.send(Cmd::SaveChecked(Box::new(p), base.clone(), reply)).is_err()
@@ -392,6 +394,8 @@ impl Store {
             base.mark_conflict();
             return Err(conflict().0);
         }
+        #[cfg(test)]
+        final_probe::hit(&self.path, &sid, final_probe::Point::CheckedQueued);
         Ok(SaveWait { base, rx })
     }
 
@@ -1232,6 +1236,8 @@ fn migrate(conn: &Connection) -> DbResult<()> {
 }
 
 fn db_thread(data_dir: &Path, path: &Path, rx: mpsc::Receiver<Cmd>, needs_check: Arc<AtomicBool>) {
+    #[cfg(test)]
+    use final_probe::{Point as P, hit, observe};
     let mut conn = match open(data_dir, path) {
         Ok(c) => Some(c),
         Err(e) => {
@@ -1268,12 +1274,21 @@ fn db_thread(data_dir: &Path, path: &Path, rx: mpsc::Receiver<Cmd>, needs_check:
         .unwrap_or(0);
     let mut cache: HashMap<String, Cached> = HashMap::new();
     while let Ok(first) = rx.recv() {
+        #[cfg(test)]
+        hit(path, "", P::FirstReceived);
         // Only coalesce compatible snapshots within an uninterrupted save run.
         let mut batch = vec![first];
         while let Ok(c) = rx.try_recv() {
             batch.push(c);
         }
         let skip = superseded_saves(&batch);
+        #[cfg(test)]
+        if let [_, Cmd::SaveLive(p, a), Cmd::SaveLive(q, b), Cmd::SaveChecked(_, c, _)] = &batch[..]
+            && Arc::ptr_eq(a, b) && Arc::ptr_eq(a, c) && p.window_start_seq > 0
+            && q.window_start_seq == 0 && !skip.iter().any(|&s| s)
+        {
+            hit(path, &p.info.id, P::Batch);
+        }
         for (c, skip) in batch.into_iter().zip(skip) {
             let Some(db) = conn.as_mut() else {
                 fail(c, &format!("{STORE_UNAVAILABLE} (see server log)"));
@@ -1288,6 +1303,10 @@ fn db_thread(data_dir: &Path, path: &Path, rx: mpsc::Receiver<Cmd>, needs_check:
                         Cmd::SaveChecked(p, base, r) => (p, Some(base), Some(r)),
                         _ => unreachable!(),
                     };
+                    #[cfg(test)]
+                    if base.is_some() {
+                        hit(path, &p.info.id, if reply.is_some() { P::CheckedStart } else { P::LiveStart });
+                    }
                     let result = if text_only {
                         let b = base.clone().unwrap_or_else(TextBase::fresh);
                         save_text_only(db, &mut cache, &mut total_sessions, &p, &b)
@@ -1302,10 +1321,20 @@ fn db_thread(data_dir: &Path, path: &Path, rx: mpsc::Receiver<Cmd>, needs_check:
                         continue;
                     }.and_then(|done| {
                         if reply.is_some() {
+                            #[cfg(test)]
+                            hit(path, &p.info.id, P::BeforeCheck);
                             check_text_save(db, base.as_deref().ok_or_else(conflict)?)?;
                         }
                         Ok(done)
                     });
+                    #[cfg(test)]
+                    {
+                        if result.as_ref().is_err_and(|e| e.0 == "probe-abort") {
+                            hit(path, &p.info.id, P::Aborted);
+                        }
+                        observe(&p.info.id, P::BeforeCleanup, &cache, total_sessions, base.as_deref());
+                        hit(path, &p.info.id, P::BeforeCleanup);
+                    }
                     if result.is_err() {
                         if let Some(b) = &base {
                             b.mark_conflict();
@@ -1314,8 +1343,17 @@ fn db_thread(data_dir: &Path, path: &Path, rx: mpsc::Receiver<Cmd>, needs_check:
                         cache.remove(&p.info.id);
                         tracing::warn!("persisting session failed; check storage before closing");
                     }
+                    #[cfg(test)]
+                    {
+                        observe(&p.info.id, P::AfterCleanup, &cache, total_sessions, base.as_deref());
+                        hit(path, &p.info.id, P::AfterCleanup);
+                    }
                     if let Some(r) = reply {
+                        #[cfg(test)]
+                        if result.is_ok() { hit(path, &p.info.id, P::BeforeAnswer); }
                         answer(r, result.map_err(|_| conflict()));
+                        #[cfg(test)]
+                        hit(path, &p.info.id, P::Answered);
                     }
                 }
                 Cmd::CheckTextSave(base, r) => {
@@ -1496,6 +1534,8 @@ fn db_thread(data_dir: &Path, path: &Path, rx: mpsc::Receiver<Cmd>, needs_check:
                     answer(r, infos(db, &ids));
                 }
                 Cmd::DeleteSession(id, r) => {
+                    #[cfg(test)]
+                    hit(path, &id, P::Delete);
                     cache.remove(&id);
                     answer(r, delete(db, &mut total_sessions, &id, text_only));
                 }
@@ -1602,7 +1642,11 @@ fn db_thread(data_dir: &Path, path: &Path, rx: mpsc::Receiver<Cmd>, needs_check:
                         .ok_or_else(|| StoreError(attachments::Failure::Unavailable.message()));
                     answer(r, result);
                 }
-                Cmd::Flush(r) => answer(r, Ok(())),
+                Cmd::Flush(r) => {
+                    #[cfg(test)]
+                    hit(path, "", P::Flush);
+                    answer(r, Ok(()));
+                }
                 Cmd::Close(r) => {
                     needs_check.store(true, Ordering::Release);
                     conn = None;
@@ -1741,10 +1785,24 @@ fn save_text_only(db: &mut Connection, cache: &mut HashMap<String, Cached>, tota
 fn commit_save(db: &mut Connection, cache: &mut HashMap<String, Cached>, total_sessions: &mut usize,
     p: &Persisted, base: Option<&TextBase>, text_only: bool) -> DbResult<SaveResult> {
     ensure(base.is_none_or(|b| !b.conflicted()))?;
+    #[cfg(test)]
+    let path = PathBuf::from(db.path().unwrap_or_default());
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let staged = stage_save(&tx, p, base, text_only)?;
+    #[cfg(test)]
+    {
+        let point = final_probe::Point::Staged;
+        final_probe::observe(&p.info.id, point, cache, *total_sessions, base);
+        final_probe::hit(&path, &p.info.id, point);
+    }
     ensure(base.is_none_or(|b| !b.conflicted()))?;
     tx.commit()?;
+    #[cfg(test)]
+    {
+        let point = final_probe::Point::Committed;
+        final_probe::observe(&p.info.id, point, cache, *total_sessions, base);
+        final_probe::hit(&path, &p.info.id, point);
+    }
     publish_save(staged, base, cache, total_sessions)
 }
 
@@ -3676,6 +3734,137 @@ fn import_json(db: &mut Connection, data_dir: &Path) -> DbResult<bool> {
 }
 
 #[cfg(test)]
+pub(crate) mod final_probe {
+    use super::*;
+    pub(crate) fn disk(db: &Connection, sid: &str) -> Vec<Vec<SqlValue>> {
+        super::tests::snapshot(db, sid)
+    }
+    use std::sync::{LazyLock, OnceLock, atomic::AtomicUsize};
+    use std::time::Instant;
+
+    #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+    pub(crate) enum Point {
+        FirstReceived, Batch, LiveStart, CheckedQueued, CheckedStart, Staged, Committed,
+        BeforeCheck, BeforeAnswer, Answered, Flush, Delete, Start, Settled, WaitingRun,
+        Received, Skipped, Flushed, WatchExit, BeforeCleanup, AfterCleanup, Aborted,
+    }
+
+    type Key = (PathBuf, String, Point);
+    // SQLite normalizes '..' and may use a different platform path prefix.
+    // Each synthetic database has its own random directory and fixed leaf.
+    fn key(path: &Path, sid: &str, point: Point) -> Key {
+        let dir = path.parent().and_then(Path::file_name).unwrap_or_default();
+        (PathBuf::from(dir).join(path.file_name().unwrap_or_default()), sid.into(), point)
+    }
+
+    static GATES: LazyLock<Mutex<HashMap<Key, Arc<Signal>>>> = LazyLock::new(Default::default);
+    struct Signal {
+        count: AtomicUsize,
+        at: OnceLock<Instant>,
+        ready: mpsc::SyncSender<()>,
+        notify: tokio::sync::Notify,
+        resume: Mutex<Option<mpsc::Receiver<()>>>,
+        expected: OnceLock<(Option<Cached>, usize, bool)>,
+        matched: AtomicBool,
+        expired: AtomicBool,
+    }
+
+    pub(crate) struct Gate {
+        key: Key,
+        signal: Arc<Signal>,
+        ready: mpsc::Receiver<()>,
+        go: mpsc::SyncSender<()>,
+    }
+
+    pub(crate) fn arm(path: &Path, sid: &str, point: Point) -> Gate {
+        register(path, sid, point, false)
+    }
+
+    pub(crate) fn pause(path: &Path, sid: &str, point: Point) -> Gate {
+        assert!(matches!(point, Point::FirstReceived | Point::LiveStart | Point::Staged
+            | Point::Committed | Point::BeforeCheck | Point::BeforeAnswer | Point::Flush));
+        register(path, sid, point, true)
+    }
+
+    fn register(path: &Path, sid: &str, point: Point, hold: bool) -> Gate {
+        let key = key(path, sid, point);
+        let (tx, ready) = mpsc::sync_channel(1);
+        let (go, rx) = mpsc::sync_channel(1);
+        let signal = Arc::new(Signal {
+            count: AtomicUsize::new(0), at: OnceLock::new(), ready: tx,
+            notify: tokio::sync::Notify::new(), resume: Mutex::new(hold.then_some(rx)),
+            expected: OnceLock::new(), matched: AtomicBool::new(false), expired: AtomicBool::new(false),
+        });
+        let old = GATES.lock().unwrap().insert(key.clone(), signal.clone());
+        assert!(old.is_none(), "duplicate gate");
+        Gate { key, signal, ready, go }
+    }
+
+    impl Gate {
+        pub(crate) fn count(&self) -> usize { self.signal.count.load(Ordering::Acquire) }
+        pub(crate) fn at(&self) -> Instant { *self.signal.at.get().expect("probe not hit") }
+        pub(crate) fn reached(&self, limit: Duration) -> bool {
+            (self.count() != 0 || self.ready.recv_timeout(limit).is_ok())
+                && (self.signal.expected.get().is_none() || self.signal.matched.load(Ordering::Acquire))
+                && !self.signal.expired.load(Ordering::Acquire)
+        }
+        pub(crate) async fn wait(&self) {
+            if self.count() == 0 {
+                assert!(tokio::time::timeout(Duration::from_secs(10), self.signal.notify.notified()).await.is_ok(),
+                    "probe timeout");
+            }
+            assert!(self.reached(Duration::ZERO));
+        }
+        pub(crate) fn release(&self) { let _ = self.go.try_send(()); }
+    }
+
+    impl Drop for Gate {
+        fn drop(&mut self) {
+            self.release();
+            GATES.lock().unwrap().remove(&self.key);
+            if !std::thread::panicking() { assert!(!self.signal.expired.load(Ordering::Acquire)); }
+        }
+    }
+
+    pub(crate) fn hit(path: &Path, sid: &str, point: Point) {
+        let signal = GATES.lock().unwrap().get(&key(path, sid, point)).cloned();
+        let Some(s) = signal else { return; };
+        s.at.get_or_init(Instant::now);
+        if s.count.fetch_add(1, Ordering::AcqRel) != 0 { return; }
+        let _ = s.ready.try_send(());
+        s.notify.notify_one();
+        let rx = s.resume.lock().unwrap().take();
+        if let Some(rx) = rx && rx.recv_timeout(Duration::from_secs(22)).is_err() {
+            s.expired.store(true, Ordering::Release);
+        }
+    }
+
+    // Only used for the cache white box with a unique random sid.
+    fn lookup(sid: &str, point: Point) -> Option<Arc<Signal>> {
+        GATES.lock().unwrap().iter().find(|((_, id, p), _)| id == sid && *p == point)
+            .map(|(_, signal)| signal.clone())
+    }
+
+    pub(super) fn expect(sid: &str, point: Point, expected: Option<Cached>, total: usize, has_last: bool) {
+        assert!(lookup(sid, point).expect("armed").expected.set((expected, total, has_last)).is_ok());
+    }
+
+    pub(super) fn observe(sid: &str, point: Point, cache: &HashMap<String, Cached>, total: usize,
+        base: Option<&TextBase>) {
+        let Some(s) = lookup(sid, point) else { return; };
+        let Some((expected, n, last)) = s.expected.get() else { return; };
+        let ok = total == *n && cache.get(sid) == expected.as_ref()
+            && cache.contains_key("control") && base.is_some_and(|b| b.last.lock().unwrap().is_some() == *last);
+        s.matched.store(ok, Ordering::Release);
+    }
+
+    pub(crate) struct Watch(pub(crate) PathBuf, pub(crate) String);
+    impl Drop for Watch {
+        fn drop(&mut self) { hit(&self.0, &self.1, Point::WatchExit); }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use ref_proto::*;
@@ -3842,10 +4031,11 @@ mod tests {
         }
     }
 
-    fn snapshot(db: &Connection, sid: &str) -> Vec<Vec<SqlValue>> {
+    pub(super) fn snapshot(db: &Connection, sid: &str) -> Vec<Vec<SqlValue>> {
         let mut result = Vec::new();
         for sql in [
-            "SELECT * FROM sessions WHERE id=?1",
+            "SELECT id,info,cwd,title,name,created_at,updated_at,extra,parent,pinned_at,closed_at,stashed_resume
+             FROM sessions WHERE id=?1",
             "SELECT seq,id,time,data,layout_meta FROM messages WHERE session_id=?1 ORDER BY seq",
         ] {
             let mut stmt = db.prepare(sql).unwrap();
@@ -4271,29 +4461,186 @@ mod tests {
         }
     }
 
-    fn delete_elsewhere(dir: &Path) {
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
+    fn raw_case(case: &str, compact: bool, text: bool, ordinary: bool) -> bool {
+        let dir = tmp();
+        let a = Store::new(dir.clone());
+        let mut tail = msg("tail", "one");
+        tail.role = Role::Assistant; // Live prompt text, unlike streaming output, is immutable.
+        let mut first = msg("first", "old");
+        if !text {
+            first.parts.push(Part::Image { image: ImageData::new("image/png", "aGlzdG9yeQ=="), name: None });
+        }
+        let mut middle = msg("middle", "summary");
+        if compact { middle.source = MessageSource::Compaction; }
+        a.save(persisted("s", "/", 1, vec![first, middle, tail.clone()]));
+        assert!(a.exists("s"));
+        let a = if text { a.close().unwrap(); unleased(&dir) } else { a };
+        assert!(a.reference_lease().unwrap() != text);
+        let db = Connection::open(&a.path).unwrap();
+        let repair = matches!(case, "layout" | "both" | "guard" | "tamper");
+        let null = matches!(case, "null" | "both" | "guard");
+        db.execute_batch("UPDATE sessions SET info='  '||json_set(info,'$.future',11),
+            extra=' {\"future\":42} ', stashed_resume='{}';").unwrap();
+        if null { db.execute_batch("UPDATE sessions SET extra=NULL").unwrap(); }
+        if !text {
+            db.execute_batch("UPDATE messages SET time=NULL,
+                data='  '||json_set(data,'$.future',12,'$.parts[0].future',43)||' ',
+                layout_meta=json_set(layout_meta,'$.future',15);").unwrap();
+        }
+        if repair {
+            db.execute_batch("UPDATE messages SET layout_meta=json_remove(layout_meta,'$.parts') WHERE seq=2").unwrap();
+        }
+        match case {
+            "guard" => db.execute_batch("CREATE TRIGGER protect BEFORE UPDATE OF id,time,data ON messages
+                BEGIN SELECT RAISE(ABORT,'data'); END;
+                CREATE TRIGGER flags BEFORE UPDATE OF extra ON sessions BEGIN SELECT RAISE(ABORT,'extra'); END").unwrap(),
+            "tamper" => db.execute_batch("CREATE TRIGGER drift AFTER UPDATE OF layout_meta ON messages
+                BEGIN UPDATE messages SET data=json_set(data,'$.future',77) WHERE seq=NEW.seq; END").unwrap(),
+            "time" => db.execute_batch("UPDATE messages SET time=9 WHERE seq=2").unwrap(),
+            "role" => db.execute_batch("UPDATE messages SET layout_meta=json_set(layout_meta,'$.role','user') WHERE seq=2").unwrap(),
+            "source" => db.execute_batch("UPDATE messages SET layout_meta=json_set(layout_meta,'$.source_kind','peer') WHERE seq=2").unwrap(),
+            _ => {}
+        }
+        let mut expected = snapshot(&db, "s");
+        let ok = if matches!(case, "time" | "role" | "source") {
+            assert!(a.load_for_live("s").is_err());
+            let p = a.load("s").unwrap();
+            delivered(&a, p, TextBase::fresh()).is_err() && snapshot(&db, "s") == expected
+        } else {
+            let LiveLoad { mut p, base, .. } = a.load_for_live("s").unwrap();
+            assert_eq!(p.window_start_seq, u64::from(compact));
+            if case != "keep" {
+                p.info.title = "new".into();
+                p.info.closed_at = Some(17);
+            }
+            if case == "tamper" {
+                delivered(&a, p, base.clone()).is_err() && base.conflicted() && snapshot(&db, "s") == expected
+            } else {
+                if case != "keep" {
+                    expected[0][1] = serde_json::to_string(&p.info).unwrap().into();
+                    expected[0][3] = p.info.title.clone().into();
+                    expected[0][10] = 17i64.into();
+                }
+                let layout = compute_layout_meta(2, &tail);
+                if repair { expected[3][4] = serde_json::to_string(&layout).unwrap().into(); }
+                if ordinary {
+                    assert!(a.save_live(p.clone(), base.clone()) && a.check_text_save(base.clone()).is_ok());
+                } else {
+                    let wait = a.save_checked(p.clone(), base.clone()).unwrap();
+                    assert!(matches!(wait.wait(DB_BUSY_TIMEOUT), Ok(SaveResult::Committed)));
+                }
+                let kept = snapshot(&db, "s") == expected;
+                db.execute_batch("CREATE TRIGGER stable BEFORE UPDATE OF layout_meta ON messages
+                    BEGIN SELECT RAISE(ABORT,'layout'); END").unwrap();
+                assert!(delivered(&a, p.clone(), base.clone()).is_ok());
+                let stable = snapshot(&db, "s") == expected;
+                if case == "both" || (case == "null" && text) {
+                    db.execute_batch("DROP TRIGGER stable").unwrap();
+                    p.reported = true;
+                    let last = p.messages.last_mut().unwrap();
+                    last.parts[0] = Part::Text { text: "six".into(), time: 1 };
+                    assert!(compute_layout_meta(2, last) == layout);
+                    expected[0][7] = serde_json::to_string(&Extra { reported: true, ..Default::default() }).unwrap().into();
+                    expected[3][2] = last.time.into();
+                    expected[3][3] = serde_json::to_string(last).unwrap().into();
+                    assert!(delivered(&a, p, base).is_ok() && snapshot(&db, "s") == expected);
+                }
+                kept && stable
+            }
+        };
+        drop(db);
+        assert!(a.close().is_ok() && std::fs::remove_dir_all(dir).is_ok());
+        ok
+    }
+
+    #[test]
+    fn shared_layout_repair_preserves_raw_columns() {
+        // Run both unguarded witnesses before checking either verdict.
+        let layout = raw_case("layout", false, false, false);
+        let extra = raw_case("null", false, false, false);
+        assert_eq!((layout, extra), (true, true));
+        for compact in [false, true] {
+            for ordinary in [false, true] {
+                assert!(raw_case("null", compact, true, ordinary));
+                for case in ["both", "keep", "guard"] {
+                    assert!(raw_case(case, compact, false, ordinary));
+                }
+            }
+            for case in ["tamper", "time", "role", "source"] {
+                assert!(raw_case(case, compact, false, false));
+            }
+        }
+    }
+
+    fn child_root(name: &str) -> PathBuf {
+        let suffix = name.strip_prefix("ref-store-test-").expect("private fixture");
+        assert!(suffix.len() == 8 && suffix.bytes().all(|b| b.is_ascii_hexdigit()));
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp");
+        let dir = root.join(name);
+        assert!(dir.canonicalize().is_ok_and(|d| d.parent() == root.canonicalize().ok().as_deref()));
+        dir
+    }
+
+    fn delete_elsewhere(dir: &Path, orphan: bool) {
+        use std::process::{Command, Stdio};
+        assert!(std::env::var_os("REF_DUMP_REQUESTS").is_none());
+        let name = dir.file_name().unwrap().to_str().unwrap();
+        assert!(dir == child_root(name));
+        let action = if orphan { "orphan" } else { "delete" };
+        let ack = dir.join("child-done");
+        assert!(!ack.exists());
+        let mut child = Command::new(std::env::current_exe().ok().expect("test binary"))
             .args(["--exact", "store::tests::shared_window_requires_its_physical_prefix"])
-            .env("REF_TEST_WINDOW_CHILD", dir.file_name().unwrap())
-            .output().unwrap();
-        assert!(status.status.success());
-        assert!(!exists(&Connection::open(dir.join(DB_FILE)).unwrap(), "s").unwrap());
+            .env_remove("REF_DUMP_REQUESTS").env("REF_TEST_WINDOW_CHILD", name)
+            .env("REF_TEST_WINDOW_ACTION", action).env("REF_TEST_WINDOW_PARENT", std::process::id().to_string())
+            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+            .spawn().ok().expect("spawn child");
+        let end = std::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => { assert!(status.success()); break; }
+                Ok(None) if std::time::Instant::now() < end => std::thread::sleep(Duration::from_millis(20)),
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("child timeout or wait failure");
+                }
+            }
+        }
+        assert!(std::fs::read_to_string(ack).is_ok_and(|s| s == format!("{}:{action}", child.id())));
+        let db = Connection::open(dir.join(DB_FILE)).ok().expect("db");
+        assert!(!exists(&db, "s").unwrap());
+        assert_eq!(snapshot(&db, "s").len(), if orphan { 3 } else { 0 });
     }
 
     #[test]
     fn shared_window_requires_its_physical_prefix() {
         if let Ok(name) = std::env::var("REF_TEST_WINDOW_CHILD") {
-            let suffix = name.strip_prefix("ref-store-test-").unwrap();
-            assert!(suffix.len() == 8 && suffix.bytes().all(|b| b.is_ascii_hexdigit()));
-            let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp").join(name);
-            let b = Store::new(dir);
+            assert!(std::env::var_os("REF_DUMP_REQUESTS").is_none());
+            let parent: u32 = std::env::var("REF_TEST_WINDOW_PARENT").unwrap().parse().unwrap();
+            assert!(parent != std::process::id());
+            let action = std::env::var("REF_TEST_WINDOW_ACTION").unwrap();
+            let dir = child_root(&name);
+            let b = Store::new(dir.clone());
             assert!(b.reference_lease().unwrap() && b.exists("s"));
-            b.delete("s").unwrap();
-            b.close().unwrap();
+            match action.as_str() {
+                "delete" => assert!(b.delete("s").is_ok()),
+                "orphan" => {
+                    let mut db = Connection::open(&b.path).ok().expect("db");
+                    let tx = db.transaction().unwrap();
+                    assert!(matches!(tx.execute("DELETE FROM sessions WHERE id='s'", []), Ok(1)));
+                    tx.commit().unwrap();
+                }
+                _ => panic!("bad child action"),
+            }
+            assert!(b.close().is_ok());
+            use std::io::Write;
+            let mut ack = std::fs::File::create_new(dir.join("child-done")).ok().expect("ack");
+            assert!(write!(ack, "{}:{action}", std::process::id()).is_ok());
             return;
         }
         for degraded in [false, true] {
-            for case in ["deleted", "empty", "force", "head", "hole", "changed", "short", "orphan"] {
+            for case in ["deleted", "empty", "force", "head", "hole", "changed", "short", "orphan", "tail", "raw"] {
                 let (dir, store, image) = mixed_store();
                 let mut first = msg("first", "one");
                 first.parts.push(Part::Image { image, name: None });
@@ -4319,10 +4666,12 @@ mod tests {
                     "short" => "DELETE FROM messages WHERE seq>=1",
                     "orphan" => "DELETE FROM sessions",
                     "changed" => "UPDATE messages SET data=json_set(data,'$.parts[0].text','changed') WHERE seq=0",
-                    _ => { delete_elsewhere(&dir); "" }
+                    "tail" => "UPDATE messages SET data=json_set(data,'$.parts[0].text','six') WHERE seq=2",
+                    "raw" => "UPDATE messages SET data=json_set(data,'$.future',42) WHERE seq=2",
+                    _ => { delete_elsewhere(&dir, false); "" }
                 };
                 db.execute_batch(sql).unwrap();
-                if case == "changed" { a.load("s").unwrap(); }
+                if matches!(case, "changed" | "tail" | "raw") { a.load("s").unwrap(); }
                 let before = snapshot(&db, "s");
                 assert!(delivered(&a, p, base.clone()).is_err() && base.conflicted());
                 assert!(delivered(&a, full, base).is_err());
@@ -4336,6 +4685,49 @@ mod tests {
 
     #[test]
     fn shared_exists_and_write_are_one_transaction() {
+        use final_probe::{arm, pause, Point as P};
+        for narrow_first in [false, true] {
+            let dir = tmp();
+            let a = Store::new(dir.clone());
+            let mut summary = msg("summary", "summary");
+            summary.source = MessageSource::Compaction;
+            let wide = persisted("s", "/", 1, vec![msg("a", "one"), summary, msg("b", "two")]);
+            // A base published at W=0 really can recover a deleted parent. A base
+            // loaded at W>0 cannot, independently of any earlier failed command.
+            let base = TextBase::fresh();
+            delivered(&a, wide.clone(), base.clone()).unwrap();
+            let narrow = a.load_for_live("s").unwrap().p;
+            assert_eq!(narrow.window_start_seq, 1);
+            let db = Connection::open(&a.path).unwrap();
+            let original = snapshot(&db, "s");
+            db.execute_batch("BEGIN IMMEDIATE; DELETE FROM messages; DELETE FROM sessions; COMMIT").unwrap();
+            let gate = pause(&a.path, "", P::FirstReceived);
+            let batch = arm(&a.path, "s", P::Batch);
+            let live = arm(&a.path, "s", P::LiveStart);
+            let checked = arm(&a.path, "s", P::CheckedStart);
+            let committed = arm(&a.path, "s", P::Committed);
+            let (tx, rx) = mpsc::channel();
+            assert!(a.tx.send(Cmd::ReferenceLease(tx)).is_ok());
+            assert!(gate.reached(DB_BUSY_TIMEOUT));
+            if narrow_first { assert!(a.save_live(narrow, base.clone())); }
+            assert!(a.save_live(wide.clone(), base.clone()));
+            let wait = a.save_checked(wide, base.clone()).unwrap();
+            assert!(!base.conflicted() && live.count() == 0);
+            gate.release();
+            assert!(matches!(rx.recv_timeout(DB_BUSY_TIMEOUT), Ok(Ok(true))));
+            let result = wait.wait(DB_BUSY_TIMEOUT);
+            assert_eq!((live.count(), checked.count()), (1 + usize::from(narrow_first), 1));
+            if narrow_first {
+                assert!(batch.count() == 1 && committed.count() == 0);
+                assert!(result.is_err() && base.conflicted() && snapshot(&db, "s").is_empty());
+            } else {
+                assert!(matches!(result, Ok(SaveResult::Committed)) && !base.conflicted());
+                assert!(snapshot(&db, "s") == original);
+            }
+            drop(db);
+            a.close().unwrap();
+            assert!(std::fs::remove_dir_all(dir).is_ok());
+        }
         for append in [false, true] {
             let dir = tmp();
             let sid = crate::util::random_hex(24);
@@ -4386,6 +4778,82 @@ mod tests {
 
     #[test]
     fn checked_save_requires_actual_delivery() {
+        use final_probe::{arm, expect, pause, Point as P};
+        let dir = tmp();
+        let a = Store::new(dir.clone());
+        a.save(persisted("control", "/", 1, vec![msg("a", "one")]));
+        assert!(a.reference_lease().unwrap() && a.exists("control"));
+        let db = Connection::open(&a.path).unwrap();
+        let sid = crate::util::random_hex(24);
+        let p = persisted(&sid, "/", 1, vec![msg("a", "one"), msg("b", "two")]);
+        let cached = || Cached {
+            info: hash_json(&(&p.info, &Extra::default())), window_start_seq: 0,
+            msgs: p.messages.iter().map(hash_json).collect(),
+        };
+        let watch = |point, entry, n, last| {
+            let gate = arm(&a.path, &sid, point);
+            expect(&sid, point, entry, n, last);
+            gate
+        };
+        let last = |base: &TextBase| base.last.lock().unwrap().as_ref()
+            .map(|l| (l.sid.clone(), l.result, l.shared_parent));
+        db.execute_batch("CREATE TRIGGER partial BEFORE INSERT ON messages WHEN NEW.seq=1
+            AND EXISTS(SELECT 1 FROM sessions WHERE id=NEW.session_id)
+            AND EXISTS(SELECT 1 FROM messages WHERE session_id=NEW.session_id AND seq=0)
+            BEGIN SELECT RAISE(ABORT,'probe-abort'); END").unwrap();
+        {
+            let gates = [arm(&a.path, &sid, P::Aborted), watch(P::BeforeCleanup, None, 1, false),
+                watch(P::AfterCleanup, None, 1, false)];
+            let published = arm(&a.path, &sid, P::Committed);
+            let base = TextBase::fresh();
+            assert!(delivered(&a, p.clone(), base.clone()).is_err() && base.conflicted());
+            assert!(gates.iter().all(|g| g.count() == 1 && g.reached(Duration::ZERO)));
+            assert!(published.count() == 0 && last(&base).is_none() && snapshot(&db, &sid).is_empty());
+            assert_eq!(a.total_history_sessions(&[]), Some(1));
+        }
+        db.execute_batch("DROP TRIGGER partial").unwrap();
+        let base = TextBase::fresh();
+        {
+            let gates = [watch(P::Staged, None, 1, false), watch(P::Committed, None, 1, false),
+                watch(P::BeforeCleanup, Some(cached()), 2, true), watch(P::AfterCleanup, Some(cached()), 2, true)];
+            assert!(delivered(&a, p.clone(), base.clone()).is_ok());
+            assert!(gates.iter().all(|g| g.count() == 1 && g.reached(Duration::ZERO)));
+            assert_eq!(a.total_history_sessions(&[]), Some(2));
+            assert_eq!(db.query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get::<_, usize>(0)).unwrap(), 2);
+            let stamp = shared_stamp(&db, &sid).unwrap();
+            assert!(matches!(&*base.state.lock().unwrap(), TextState::Shared { window: 0, stamp: s } if *s == stamp));
+        }
+        let old = last(&base);
+        assert!(old == Some((sid.clone(), SaveResult::Committed, Some(parent_seal(&db, &sid).unwrap()))));
+        let before = snapshot(&db, &sid);
+        let mut draft = p.clone();
+        draft.info.title = "new".into();
+        draft.messages.push(msg("c", "three"));
+        db.execute_batch("CREATE TRIGGER hot BEFORE INSERT ON messages WHEN NEW.seq=2
+            BEGIN SELECT RAISE(ABORT,'probe-abort'); END").unwrap();
+        {
+            let gates = [arm(&a.path, &sid, P::Aborted), watch(P::BeforeCleanup, Some(cached()), 2, true),
+                watch(P::AfterCleanup, None, 2, true)];
+            assert!(delivered(&a, draft.clone(), base.clone()).is_err() && base.conflicted());
+            assert!(gates.iter().all(|g| g.count() == 1 && g.reached(Duration::ZERO)));
+            assert!(old == last(&base) && snapshot(&db, &sid) == before);
+        }
+        db.execute_batch("DROP TRIGGER hot").unwrap();
+        {
+            let base = a.load_for_live(&sid).unwrap().base;
+            let check = pause(&a.path, &sid, P::BeforeCheck);
+            let cleared = watch(P::AfterCleanup, None, 2, true);
+            let commits = arm(&a.path, &sid, P::Committed);
+            let wait = a.save_checked(draft, base.clone()).unwrap();
+            assert!(check.reached(DB_BUSY_TIMEOUT));
+            assert!(snapshot(&db, &sid) != before && last(&base) != old);
+            assert!(matches!(db.execute("UPDATE sessions SET title='external' WHERE id=?1", [&sid]), Ok(1)));
+            check.release();
+            assert!(wait.wait(DB_BUSY_TIMEOUT).is_err() && base.conflicted());
+            assert!(a.flush().is_ok() && commits.count() == 1 && cleared.reached(Duration::ZERO));
+        }
+        drop(db);
+        assert!(a.close().is_ok() && std::fs::remove_dir_all(dir).is_ok());
         for text in [false, true] {
             let dir = tmp();
             let a = Store::new(dir.clone());
@@ -4434,35 +4902,61 @@ mod tests {
 
     #[test]
     fn degraded_store_blocks_cold_sweep() {
-        let (dir, store, image) = mixed_store();
-        let key = attachments::Key::parse(&image).unwrap().unwrap();
-        store.close().unwrap();
-        let marker = dir.join("attachments/.store-id");
-        let hidden = dir.join("off");
-        std::fs::rename(&marker, &hidden).unwrap();
-        let a = Store::new(dir.clone());
-        assert!(a.reference_lease().unwrap() && a.attachments().is_err());
-        let LiveLoad { p, base, .. } = a.load_for_live("s").unwrap();
-        std::fs::rename(&hidden, marker).unwrap();
-        let b = Store::new(dir.clone());
-        b.delete("s").unwrap();
-        b.close().unwrap();
-        for time in [1, 604_800_001] {
-            assert!(attachments::tests::cold(&dir, time).read(&key).is_ok());
+        for degraded in [false, true] {
+            for orphan in [false, true] {
+                let (dir, store, image) = mixed_store();
+                let key = attachments::Key::parse(&image).unwrap().unwrap();
+                let bytes = store.attachments().unwrap().read(&key).unwrap();
+                store.close().unwrap();
+                let marker = dir.join("attachments/.store-id");
+                let hidden = dir.join("off");
+                if degraded { assert!(std::fs::rename(&marker, &hidden).is_ok()); }
+                let a = Store::new(dir.clone());
+                assert!(a.reference_lease().unwrap() && a.attachments().is_err() == degraded);
+                let LiveLoad { p, base, .. } = a.load_for_live("s").unwrap();
+                assert_eq!((p.window_start_seq, p.messages.len()), (0, 3));
+                let db = Connection::open(&a.path).unwrap();
+                let original = snapshot(&db, "s");
+                assert_eq!(original.len(), 4);
+                if degraded { assert!(std::fs::rename(hidden, marker).is_ok()); }
+                delete_elsewhere(&dir, orphan);
+                if orphan {
+                    let bare = snapshot(&db, "s");
+                    assert!(bare == original[1..] && bare.iter().enumerate().all(|(i, r)| r[0] == SqlValue::Integer(i as i64)));
+                    assert!(delivered(&a, p, base.clone()).is_err() && base.conflicted());
+                    for force in [false, true] {
+                        let mut empty = persisted("s", "/", 1, vec![]);
+                        empty.force_persist = force;
+                        assert!(delivered(&a, empty, TextBase::fresh()).is_err());
+                        assert!(snapshot(&db, "s") == bare);
+                    }
+                } else {
+                    assert!(snapshot(&db, "s").is_empty());
+                    for time in [1, 604_800_001] {
+                        assert!(attachments::tests::cold(&dir, time).read(&key).is_ok_and(|b| b == bytes));
+                    }
+                    assert!(!dir.join("attachments/.gc").exists());
+                    delivered(&a, p, base).unwrap();
+                    assert!(snapshot(&db, "s") == original);
+                    assert_eq!(db.query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get::<_, usize>(0)).unwrap(), 1);
+                    assert_eq!(a.total_history_sessions(&[]), Some(1));
+                }
+                drop(db);
+                a.close().unwrap();
+                if !orphan {
+                    for _ in 0..2 {
+                        let b = Store::new(dir.clone());
+                        let p = b.load_for_live("s").unwrap().p;
+                        assert_eq!((p.window_start_seq, p.messages.len()), (0, 3));
+                        let Part::Image { image, .. } = &p.messages[1].parts[1] else { panic!("missing slot") };
+                        let restored = attachments::Key::parse(image).unwrap().unwrap();
+                        assert!(restored == key && b.attachments().unwrap().read(&restored).is_ok_and(|b| b == bytes));
+                        b.close().unwrap();
+                    }
+                }
+                assert!(std::fs::remove_dir_all(dir).is_ok());
+            }
         }
-        assert!(!dir.join("attachments/.gc").exists());
-        delivered(&a, p, base).unwrap();
-        assert_eq!(a.total_history_sessions(&[]), Some(1));
-        assert_eq!(rows(&a.path, "s"), [(0, "first".into()), (1, "image".into()), (2, "last".into())]);
-        a.close().unwrap();
-        for _ in 0..2 {
-            let b = Store::new(dir.clone());
-            let p = b.load_for_live("s").unwrap().p;
-            assert_eq!((p.window_start_seq, p.messages.len()), (0, 3));
-            assert!(b.attachments().unwrap().read(&key).is_ok());
-            b.close().unwrap();
-        }
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     fn unleased(dir: &Path) -> Store {
