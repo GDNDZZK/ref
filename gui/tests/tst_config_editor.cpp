@@ -2637,6 +2637,21 @@ private slots:
 		f.receipt({row, f.y}, accept);
 	}
 
+	// The former positive probe's receipt, independently: old clients accept it.
+	void resurrectedRetryCannotStillBeRemoved()
+	{
+		EvidenceFixture f;
+		const auto removed = withKind(change(u"retry"_s, u"U"_s), u"removed"_s);
+		f.load(uR"({"y":2})"_s, {removed, f.y});
+		f.editor.setRawText(uR"({"y":2,"retry":{"max_delay":1}})"_s);
+		f.script.preview = uR"({"y":1,"retry":{"max_delay":1}})"_s;
+		const auto target = f.pick(u"Y"_s);
+		f.checkTarget(target, {u"Y"_s});
+		f.adopt(target, {u"Y"_s});
+		f.editor.setRawText(u"{\"y\":1,\"retry\":{\"max_delay\":2}}\n"_s);
+		f.receipt({removed}, false);
+	}
+
 	void retainedAncestorBlocksReset_data()
 	{
 		scenarios({"draft", "mode", "other-parent", "near", "saved", "extra-parent", "parent", "both",
@@ -2669,7 +2684,11 @@ private slots:
 			if(released)
 				f.adopt(target, {id});
 			else
+			{
+				// Resurrecting the object diffs its leaves; U cannot still delete retry.
+				f.script.savedChanges = QJsonArray{pinAt(path, u"F"_s)};
 				f.reject(target, {id});
+			}
 			return;
 		}
 		const auto root = scenario == "mode"_L1 ? scenario : u"agent"_s;
