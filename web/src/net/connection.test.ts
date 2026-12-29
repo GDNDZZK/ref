@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 import { PROTOCOL_VERSION } from '../proto/generated'
 import type { NotifyKind } from '../proto/generated'
 import { RefConnection, RefError, RefResponseError } from './connection.ts'
@@ -172,6 +172,7 @@ describe('RefConnection', () => {
       target: { kind: 'all' as const },
       expected_revision: 'r',
     },
+    { op: 'get_config_files' as const },
   ]
   const malformed = [
     {},
@@ -182,6 +183,8 @@ describe('RefConnection', () => {
     { ok: true, result: 1 },
     { ok: true, result: {}, error: 'sensitive-data' },
     { ok: true, result: {}, code: 'config_stale' },
+    { ok: true, result: {}, error: '' },
+    { ok: true, result: {}, code: '' },
     { ok: false, result: {} },
     { ok: false, result: false },
     { ok: false, error: { toString: null } },
@@ -193,6 +196,7 @@ describe('RefConnection', () => {
     'settles malformed config replies once #%#',
     async ({ request, frame }) => {
       const env = setup()
+      onTestFinished(() => env.connection.close())
       const socket = await openFully(env)
       const failed = env.connection.request(request)
       const ping = env.connection.request({ op: 'ping' })
@@ -210,6 +214,7 @@ describe('RefConnection', () => {
 
   it.each(configRequests)('matches only the live config request #%#', async (request) => {
     const env = setup()
+    onTestFinished(() => env.connection.close())
     const socket = await openFully(env)
     const first = env.connection.request(request)
     const second = env.connection.request(request)

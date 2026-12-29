@@ -1187,7 +1187,15 @@ describe('ConfigDialog', () => {
       await flushPromises()
       idle()
     }
-    return { connection, idle, reply }
+
+    async function replayLast(response: object): Promise<void> {
+      const id = [...seen].at(-1)
+      if (id === undefined) throw new Error('no settled request')
+      socket.onmessage!({ data: JSON.stringify({ kind: 'response', id, ...response }) })
+      await flushPromises()
+      idle()
+    }
+    return { connection, idle, reply, replayLast }
   }
 
   const refusals = [
@@ -1352,6 +1360,123 @@ describe('ConfigDialog', () => {
         notices.clear()
         disposePinia(pinia)
       }
+    },
+  )
+
+  const readRows = (names: string[]) =>
+    names.flatMap((name) => [true, false].map((local): [string, boolean] => [name, local]))
+
+  async function checkReadGate(
+    local: boolean,
+    invalid: (info: ConfigFilesInfo) => object,
+  ): Promise<void> {
+    const i18n = createAppI18n(['en'])
+    const { connection, idle, reply, replayLast } = startSaveWire()
+    const dialogs = useDialogsStore()
+    const notices = useNoticesStore()
+    const file = 'ref.json'
+    const read = { op: 'get_config_files' }
+    const a = '{"model":"p/a"}'
+    const b = '{"model":"p/b"}'
+    const d = '{"model":"p/a","small_model":"p/d"}'
+    const c = '{"model":"p/b","small_model":"p/c"}'
+    const snapshot = (raw: string, revision: string): ConfigFilesInfo => {
+      const info = local
+        ? makeInfo({ raw_text: raw, parsed: JSON.parse(raw) })
+        : subscribed(raw, revision === 'r1' ? {} : { revision, changes: [] })
+      return { ...info, warnings: [] }
+    }
+    let unmount: (() => void) | undefined
+    try {
+      await reply({ op: 'hello' }, {
+        ok: true, result: { server_version: 'test', protocol: PROTOCOL_VERSION, cwd: '/work' },
+      })
+      dialogs.open({ kind: 'config' })
+      const wrapper = mount(ConfigDialog, { attachTo: document.body, global: { plugins: [pinia, i18n] } })
+      unmount = () => wrapper.unmount()
+      await reply(read, { ok: true, result: snapshot(a, 'r1') })
+      await wrapper.findAll('.topbar-right [role="radio"]')[1]!.trigger('click')
+      const area = () => wrapper.get('.json-pane textarea')
+      const value = () => (area().element as HTMLTextAreaElement).value
+      const selected = () => (wrapper.get('select.profile-select').element as HTMLSelectElement).value
+      const disabled = () => wrapper.get('.footer-actions button:last-child').attributes('disabled') !== undefined
+      const dirty = () => wrapper.findAll('.footer-actions button').length === 2
+      const discard = () => wrapper.get('.footer-actions button:first-child').trigger('click')
+      const reload = () => wrapper.get(`button[aria-label="${i18n.global.t('config.editor.reloadFile')}"]`).trigger('click')
+      if (!local) {
+        await wrapper.get('[role="listitem"] button').trigger('click')
+        await flushPromises()
+        await reply({
+          op: 'preview_config_reset', file, content: a, expected_revision: 'r1', release_ids: [],
+          target: { kind: 'items', ids: ['pin'], draft_paths: [] },
+        }, { ok: true, result: result(a) })
+      }
+      await area().setValue(d)
+      await wrapper.get('select.profile-select').setValue('ref.json.1.bak')
+      await wrapper.get('.prompt-bar button:last-child').trigger('click')
+      await flushPromises()
+      await reply({
+        op: 'save_config_file', file, content: d, release_ids: local ? [] : ['pin'],
+        ...(local ? {} : { expected_revision: 'r1' }),
+      }, { ok: false, code: 'config_unavailable' })
+      expect(dirty() && disabled() && value() === d).toBe(true)
+      await shortcut('s')
+      idle()
+      if (!local) {
+        await shortcut('z')
+        expect(value() === a && dirty()).toBe(true)
+        await shortcut('y')
+        expect(value() === d).toBe(true)
+      }
+      await discard()
+      expect(!dirty() && value() === a).toBe(true)
+      if (!local) expect(wrapper.findAll('[role="listitem"]').length).toBe(1)
+      idle()
+      await reload()
+      const fresh = snapshot(b, 'r2')
+      await reply(read, invalid({ ...fresh, warnings: ['read-marker'] }))
+      expect(!dirty() && selected() === file && value() === a).toBe(true)
+      expect(wrapper.find('.banner.error').exists() && !wrapper.text().includes('read-marker')).toBe(true)
+      expect(notices.notices.length).toBe(0)
+      await replayLast({ ok: true, result: fresh })
+      expect(value() === a && notices.notices.length === 1).toBe(true)
+      expect(notices.notices[0]?.text === 'Ignored an unrecognized server message.').toBe(true)
+      notices.clear()
+      await area().setValue(c)
+      await shortcut('s')
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 's', metaKey: true }))
+      await flushPromises()
+      expect(dirty() && disabled()).toBe(true)
+      idle()
+      await discard()
+      await reload()
+      await reply(read, { ok: true, result: fresh })
+      await shortcut('z')
+      expect(!dirty() && value() === b).toBe(true)
+      await area().setValue(c)
+      expect(disabled()).toBe(false)
+      await shortcut('s')
+      await reply({
+        op: 'save_config_file', file, content: c, release_ids: [],
+        ...(local ? {} : { expected_revision: 'r2' }),
+      }, { ok: true, result: snapshot(c, 'r3') })
+      expect(!dirty() && selected() === file && dialogs.current?.kind === 'config').toBe(true)
+      expect(notices.notices.length === 1 && notices.notices[0]?.level === 'info').toBe(true)
+    } finally {
+      unmount?.()
+      connection.stop()
+      notices.clear()
+      disposePinia(pinia)
+    }
+  }
+
+  it.each(readRows(['error', 'code', 'emptyError', 'emptyCode']))(
+    'only a valid fresh read releases the save gate #%#',
+    async (scenario: string, local: boolean): Promise<void> => {
+      const key = scenario.toLowerCase().endsWith('error') ? 'error' : 'code'
+      await checkReadGate(local, (result) => ({
+        ok: true, result, [key]: scenario.startsWith('empty') ? '' : 'read-marker',
+      }))
     },
   )
 
