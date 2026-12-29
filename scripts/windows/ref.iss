@@ -15,7 +15,7 @@
   #endif
   #define RefAppID "GDNDZZK.ref.Test"
 #else
-  #if defined(FixtureRoot) || defined(RefSetupRealGit) || defined(RefSetupShortcuts) || defined(GitFailure)
+  #if defined(FixtureRoot) || defined(RefSetupRealGit) || defined(RefSetupShortcuts) || defined(GitFailure) || defined(RefSetupPathEdges)
     #error Fixture options are not available in production
   #endif
   #define RefAppID "GDNDZZK.ref"
@@ -855,6 +855,12 @@ begin
   if not Result then begin
     if WizardSilent then Log(Reason) else MsgBox(Reason, mbError, MB_OK);
   end;
+#if defined(RefSetupTest) && defined(RefSetupPathEdges)
+  if Result then begin
+    S4Arm;
+    if S4ReadProbe then Result := False;
+  end;
+#endif
 end;
 
 procedure InitializeWizard;
