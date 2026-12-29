@@ -161,20 +161,39 @@ impl Tab {
         self.receive_link(id, bytes.len()).await
     }
 
+    async fn resource(&mut self, id: u64, sid: &str, bytes: &[u8], retry: bool) -> Link {
+        let mut frame = json!({
+            "op":"get_image", "id":id, "session_id":sid, "image_id":STORED
+        });
+        if retry {
+            frame["web_retry"] = true.into();
+        }
+        self.request(frame).await;
+        self.send(json!({
+            "kind":"response", "id":id, "ok":true,
+            "result":{
+                "image":{"mime":"image/gif", "data":STANDARD.encode(bytes)},
+                "resource":"original-v1"
+            }
+        }))
+        .await;
+        self.receive_link(id, bytes.len()).await
+    }
+
+    async fn remove_stored(&mut self, sid: &str) {
+        let removed = json!({
+            "kind":"event", "session_id":sid,
+            "event":{"type":"removed", "message_id":"message"}
+        });
+        self.send(removed.clone()).await;
+        assert!(self.receive().await == removed, "missing removal event");
+    }
+
     async fn receive_link(&mut self, id: u64, size: usize) -> Link {
         let frame = self.receive().await;
         assert_eq!(frame["id"], id);
         assert_eq!(frame["ok"], true);
-        let link: Link = serde_json::from_value(frame["result"]["image"].clone())
-            .unwrap_or_else(|_| panic!("invalid image link"));
-        for hex in [&link.scope, &link.object, &link.bind] {
-            assert_eq!(hex.len(), 64);
-            assert!(hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
-        }
-        assert_eq!(link.mime, "image/gif");
-        assert_eq!(link.size, size);
-        assert!((1..=30_000).contains(&link.ttl_ms));
-        link
+        Link::from_result(&frame["result"], size)
     }
 }
 
@@ -190,6 +209,20 @@ struct Link {
 }
 
 impl Link {
+    fn from_result(result: &Value, size: usize) -> Self {
+        assert_eq!(result.as_object().unwrap().len(), 1);
+        let link: Self = serde_json::from_value(result["image"].clone())
+            .unwrap_or_else(|_| panic!("invalid image link"));
+        for hex in [&link.scope, &link.object, &link.bind] {
+            assert_eq!(hex.len(), 64);
+            assert!(hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+        }
+        assert!(link.mime == "image/gif");
+        assert_eq!(link.size, size);
+        assert!((1..=30_000).contains(&link.ttl_ms));
+        link
+    }
+
     fn path(&self) -> String {
         format!("/api/image/v1/{}/{}", self.scope, self.object)
     }
@@ -246,15 +279,29 @@ async fn deny(req: RequestBuilder) {
 }
 
 fn cache_headers(response: &Response) -> String {
+    checked_headers(response, false)
+}
+
+fn checked_headers(response: &Response, stable: bool) -> String {
     let headers = response.headers();
-    assert_eq!(headers["cache-control"], "private, no-cache, must-revalidate");
+    let policy = if stable {
+        "private, max-age=604800, immutable"
+    } else {
+        "private, no-cache, must-revalidate"
+    };
+    assert_eq!(headers.get_all("cache-control").iter().count(), 1);
+    assert!(headers["cache-control"] == policy, "wrong image cache policy");
+    assert_eq!(headers.get_all("vary").iter().count(), 1);
     assert_eq!(headers["vary"], "Cookie");
     assert_eq!(headers["cross-origin-resource-policy"], "same-origin");
     assert_eq!(headers["x-content-type-options"], "nosniff");
     assert_eq!(headers["referrer-policy"], "no-referrer");
     assert!(!headers.contains_key("access-control-allow-origin"));
+    assert_eq!(headers.get_all("etag").iter().count(), 1);
     let tag = headers["etag"].to_str().unwrap();
     assert!(tag.starts_with('"') && tag.ends_with('"'));
+    assert_eq!(tag.len(), 66);
+    assert!(tag[1..65].bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
     tag.to_owned()
 }
 
@@ -284,6 +331,30 @@ async fn revalidate(req: RequestBuilder, tag: &str) {
     assert!(cache_headers(&response) == tag);
     let body = response.bytes().await.unwrap_or_else(|_| panic!("revalidation read failed"));
     assert!(body.is_empty());
+}
+
+async fn resource_get(req: RequestBuilder, expected: &[u8], tag: Option<&str>) -> String {
+    let req = match tag {
+        Some(tag) => req.header("If-None-Match", tag),
+        None => req,
+    };
+    let response = req.send().await.unwrap_or_else(|_| panic!("resource GET failed"));
+    if tag.is_some() {
+        assert_eq!(response.status(), 304);
+    } else {
+        assert_eq!(response.status(), 200);
+        assert!(response.headers()["content-type"] == "image/gif");
+        assert_eq!(response.content_length(), Some(expected.len() as u64));
+    }
+    let actual = checked_headers(&response, true);
+    let body = response.bytes().await.unwrap_or_else(|_| panic!("resource read failed"));
+    if let Some(tag) = tag {
+        assert!(actual == tag, "resource validator changed on 304");
+        assert!(body.is_empty(), "unexpected resource body on 304");
+    } else {
+        assert!(body.as_ref() == expected, "resource body mismatch");
+    }
+    actual
 }
 
 const MAX_MESSAGE: usize = 128 << 20;
@@ -1402,31 +1473,112 @@ async fn roundtrip_and_revalidate() {
         assert!(!objects.contains(&link.object));
         objects.push(link.object.clone());
         let bound = link.bind(&web).await;
-        assert_eq!(cookie.get_or_insert(bound.clone()), &bound);
+        assert!(cookie.get_or_insert(bound.clone()).as_str() == bound.as_str());
         deny(link.post(&web)).await;
         let tag = first(link.get(&web, &bound), GIF).await;
         revalidate(link.get(&web, &bound), &tag).await;
         let same = tab.link(id + 1, image, GIF, false).await;
-        assert_eq!(same.path(), link.path());
-        assert_ne!(same.bind, link.bind);
+        assert!(same.path() == link.path());
+        assert!(same.bind != link.bind);
         revalidate(same.get(&web, &bound), &tag).await;
         id += 2;
     }
     let cookie = cookie.unwrap();
     let original = tab.link(id, &markdown(), GIF, false).await;
     let tag = first(original.get(&web, &cookie), GIF).await;
-    let mut changed = GIF.to_vec();
-    changed[13] = 127; // same length, different colour table
+    let changed = queued_gif();
+    assert!(changed.len() == GIF.len() && changed != GIF);
     let new = tab.link(id + 1, &markdown(), &changed, false).await;
-    assert_ne!(original.path(), new.path());
+    assert!(original.path() != new.path());
     deny(original.get(&web, &cookie).header("If-None-Match", tag.as_str())).await;
     let req = new.get(&web, &cookie).header("If-None-Match", tag.as_str());
-    assert_ne!(first(req, &changed).await, tag);
+    assert!(first(req, &changed).await != tag);
     let retry = tab.link(id + 2, &markdown(), &changed, true).await;
-    assert_ne!(retry.path(), new.path());
+    assert!(retry.path() != new.path());
     deny(new.get(&web, &cookie)).await;
-    assert_eq!(retry.bind(&web).await, cookie);
+    assert!(retry.bind(&web).await == cookie);
     deny(new.post(&web)).await;
+
+    // Same slot spelling, different chats. Both approvals must reach the upstream.
+    // Explicit conditional GETs exercise the bridge, not a browser cache hit.
+    let start = Instant::now();
+    let left = tab.resource(20, "left", GIF, false).await;
+    assert!(!objects.contains(&left.object), "resource aliased an unmarked image");
+    assert!(left.bind(&web).await == cookie);
+    let tag = resource_get(left.get(&web, &cookie), GIF, None).await;
+    let right = tab.resource(21, "right", GIF, false).await;
+    assert!(right.path() == left.path() && right.bind != left.bind);
+    let anonymous = web.http.get(web.url(&right.path()));
+    deny(anonymous.header("If-None-Match", tag.as_str())).await;
+    resource_get(right.get(&web, &cookie), GIF, Some(&tag)).await;
+
+    // Replace only the right source. Equal length and MIME cannot stand in for bytes.
+    let different = tab.resource(22, "right", &changed, false).await;
+    assert!(different.scope == left.scope && different.object != left.object);
+    deny(right.post(&web)).await;
+    let req = different.get(&web, &cookie).header("If-None-Match", tag.as_str());
+    let changed_tag = resource_get(req, &changed, None).await;
+    assert!(changed_tag != tag, "different resource reused validator");
+    resource_get(left.get(&web, &cookie), GIF, Some(&tag)).await;
+
+    let right = tab.resource(23, "right", GIF, false).await;
+    assert!(right.path() == left.path());
+    revoked(&web, &different, &cookie, &changed_tag).await;
+    let unused = tab.resource(24, "left", GIF, false).await;
+    assert!(unused.path() == right.path() && unused.bind != right.bind);
+    tab.remove_stored("left").await;
+    deny(unused.post(&web)).await;
+    assert!(resource_get(right.get(&web, &cookie), GIF, None).await == tag);
+    resource_get(right.get(&web, &cookie), GIF, Some(&tag)).await;
+    tab.remove_stored("right").await;
+    revoked(&web, &right, &cookie, &tag).await;
+    deny(right.get(&web, &cookie).header("If-None-Match", format!("W/{tag}"))).await;
+
+    let retry_start = Instant::now();
+    let again = tab.resource(25, "left", GIF, false).await;
+    assert!(again.path() == left.path() && again.bind != unused.bind);
+    deny(unused.post(&web)).await;
+    resource_get(again.get(&web, &cookie), GIF, Some(&tag)).await;
+    let other = tab.resource(26, "right", GIF, false).await;
+    assert!(other.path() == again.path());
+    deny(right.post(&web)).await;
+    assert!(start.elapsed() < STEP_TIMEOUT); // Neither codes nor leases expired.
+
+    // Retry bypasses the cache only for the requesting slot and this attempt.
+    let retry = tab.resource(27, "left", GIF, true).await;
+    assert!(retry.scope == again.scope && retry.object != again.object);
+    deny(again.post(&web)).await;
+    assert!(retry.bind(&web).await == cookie);
+    let retry_tag = first(retry.get(&web, &cookie), GIF).await;
+    assert!(retry_tag != tag);
+    revalidate(retry.get(&web, &cookie), &retry_tag).await;
+    assert!(other.bind(&web).await == cookie);
+    resource_get(other.get(&web, &cookie), GIF, Some(&tag)).await;
+    tab.remove_stored("right").await;
+    revoked(&web, &other, &cookie, &tag).await;
+    revalidate(retry.get(&web, &cookie), &retry_tag).await;
+    let bypass = tab.resource(28, "left", GIF, true).await;
+    assert!(bypass.scope == left.scope);
+    assert!(bypass.object != retry.object && bypass.object != left.object);
+    revoked(&web, &retry, &cookie, &retry_tag).await;
+    let bypass_tag = first(bypass.get(&web, &cookie), GIF).await;
+    assert!(bypass_tag != retry_tag && bypass_tag != tag);
+    let normal = tab.resource(29, "left", GIF, false).await;
+    assert!(normal.path() == left.path());
+    revoked(&web, &bypass, &cookie, &bypass_tag).await;
+    resource_get(normal.get(&web, &cookie), GIF, Some(&tag)).await;
+    assert!(retry_start.elapsed() < STEP_TIMEOUT);
+
+    let mut peer = Tab::open(&web, &listener, false).await;
+    let remote = peer.resource(2, "left", GIF, false).await;
+    assert!(remote.scope != normal.scope && remote.object != normal.object);
+    let peer_cookie = remote.bind(&web).await;
+    let remote_tag = resource_get(remote.get(&web, &peer_cookie), GIF, None).await;
+    assert!(remote_tag != tag);
+    deny(remote.get(&web, &cookie).header("If-None-Match", remote_tag.as_str())).await;
+    let wrong = peer_cookie.replace(&remote.scope, &normal.scope);
+    deny(normal.get(&web, &wrong).header("If-None-Match", tag.as_str())).await;
+    resource_get(normal.get(&web, &cookie), GIF, Some(&tag)).await;
 }
 
 #[tokio::test]
@@ -2939,13 +3091,28 @@ async fn v8_history_queue_and_restored_input() {
     history_round(HistoryPath::HeldReply).await;
 }
 
+// These Prompt cases require the attachment backend and its original-v1 response.
+// The queue supplies only the slot; its internal reference is not the original.
+fn queued_image_id(session: &Session, mid: &str) -> String {
+    let state = session.lock();
+    let message = state.queue.front().unwrap();
+    assert!(message.id == mid);
+    let part = message
+        .parts
+        .iter()
+        .position(|p| matches!(p, ref_proto::Part::Image { .. }));
+    let id = ref_proto::image_id(mid, part.unwrap(), 0);
+    assert!(message.image(&id).is_some());
+    id
+}
+
 async fn gap_links(web: &Web, a: &mut Channel, get: &Value, info: &Value) -> (Link, String) {
     let result = observed_rpc(a, get.clone(), Some(info)).await;
-    let bound: Link = serde_json::from_value(result["image"].clone()).unwrap();
+    let bound = Link::from_result(&result, GIF.len());
     let cookie = bound.bind(web).await;
     let result = observed_rpc(a, get.clone(), Some(info)).await;
-    let unused: Link = serde_json::from_value(result["image"].clone()).unwrap();
-    assert!(unused.object == bound.object && unused.bind != bound.bind);
+    let unused = Link::from_result(&result, GIF.len());
+    assert!(unused.path() == bound.path() && unused.bind != bound.bind);
     (unused, cookie)
 }
 
@@ -2959,7 +3126,7 @@ async fn gap_withdrawal(
     let watch = real_rpc(a, json!({"id":8,"op":"watch_all","enabled":false})).await;
     assert!(watch["sessions"][0]["id"] == sid);
 
-    // Synthetic live history, not a test of persistence or legacy records.
+    // Hand-injected inline history, deliberately byte-identical to the upload.
     let image = ref_proto::ImageData::new("image/gif", STANDARD.encode(GIF));
     let history = user_message(
         ref_proto::MessageSource::Human,
@@ -2983,42 +3150,28 @@ async fn gap_withdrawal(
     assert_eq!(queued["queued"], true);
     let mid = queued["message_id"].as_str().unwrap();
     assert!(mid != hid.as_str());
-    let (image_id, image) = {
-        let state = session.lock();
-        let message = state.queue.front().unwrap();
-        assert!(message.id == mid);
-        let part = message
-            .parts
-            .iter()
-            .position(|p| matches!(p, ref_proto::Part::Image { .. }));
-        let id = ref_proto::image_id(mid, part.unwrap(), 0);
-        let image = message.image(&id).unwrap().clone();
-        (id, image)
-    };
+    let image_id = queued_image_id(session, mid);
     let get = json!({"id":12,"op":"get_image","session_id":sid,"image_id":image_id});
     let history = json!({
         "id":13,"op":"get_image","session_id":sid,"image_id":ref_proto::image_id(&hid, 1, 0)
     });
     let start = Instant::now();
     let (unused, cookie) = gap_links(web, a, &get, info).await;
-    let response = unused.get(web, &cookie).send().await.unwrap();
-    assert_eq!(response.status(), 200);
-    let tag = cache_headers(&response);
-    assert!(STANDARD.encode(response.bytes().await.unwrap()) == image.data);
-    revalidate(unused.get(web, &cookie), &tag).await;
+    let tag = resource_get(unused.get(web, &cookie), GIF, None).await;
+    resource_get(unused.get(web, &cookie), GIF, Some(&tag)).await;
     let (past, same_cookie) = gap_links(web, a, &history, info).await;
     assert!(same_cookie == cookie);
+    assert!(past.scope == unused.scope && past.object != unused.object);
     let past_tag = first(past.get(web, &cookie), GIF).await;
+    assert!(past_tag != tag);
+    revalidate(past.get(web, &cookie), &past_tag).await;
 
     let remove = json!({"id":3,"op":"remove_queued","session_id":sid,"message_id":mid});
-    let restored = real_rpc(b, remove).await;
-    assert_eq!(restored["removed"], true);
-    assert!(restored["images"][0]["data"] == image.data);
+    let removed = real_rpc(b, remove).await;
+    assert!(removed["removed"] == true);
+    assert!(restored(&removed, "in gap", Some(&image)));
     // B's success alone cannot invalidate the grant on unobserving A.
-    let response = unused.get(web, &cookie).send().await.unwrap();
-    assert_eq!(response.status(), 200);
-    assert!(cache_headers(&response) == tag);
-    assert!(STANDARD.encode(response.bytes().await.unwrap()) == image.data);
+    assert!(resource_get(unused.get(web, &cookie), GIF, None).await == tag);
     let attached = observed_rpc(a, attach.clone(), Some(info)).await;
     same_projection(&attached["snapshot"]["info"], info);
     assert!(attached["snapshot"]["queued"] == json!([]));
@@ -3028,8 +3181,8 @@ async fn gap_withdrawal(
     assert!(start.elapsed() < STEP_TIMEOUT);
 
     let result = real_rpc(a, history.clone()).await;
-    let fresh: Link = serde_json::from_value(result["image"].clone()).unwrap();
-    assert!(fresh.object != past.object);
+    let fresh = Link::from_result(&result, GIF.len());
+    assert!(fresh.object != past.object && fresh.object != unused.object);
     let fresh_tag = first(fresh.get(web, &cookie), GIF).await;
     assert!(fresh_tag != past_tag);
     let known = real_rpc(a, attach).await;
@@ -3062,7 +3215,7 @@ async fn gap_withdrawal(
     assert!(fresh.bind(web).await == cookie);
     revalidate(fresh.get(web, &cookie), &fresh_tag).await;
     let result = real_rpc(a, history).await;
-    let again: Link = serde_json::from_value(result["image"].clone()).unwrap();
+    let again = Link::from_result(&result, GIF.len());
     assert!(again.object == fresh.object && again.bind != fresh.bind);
     revalidate(again.get(web, &cookie), &fresh_tag).await;
 }
@@ -3092,46 +3245,31 @@ async fn real_cross_tab_queue_withdrawal() {
     let attached = real_rpc(&mut a, attach).await;
     assert_eq!(attached["snapshot"]["queued"], json!([]));
     real_rpc(&mut a, json!({"id":4,"op":"detach","session_id":sid})).await;
+    let image = ref_proto::ImageData::new("image/gif", STANDARD.encode(GIF));
     let prompt = json!({
-        "id":5, "op":"prompt", "session_id":sid, "text":"queued",
-        "images":[ref_proto::ImageData::new("image/gif", STANDARD.encode(GIF))]
+        "id":5, "op":"prompt", "session_id":sid, "text":"queued", "images":[image]
     });
     let queued = real_rpc(&mut a, prompt).await;
     assert_eq!(queued["queued"], true);
     let mid = queued["message_id"].as_str().unwrap();
-    // The backend can resize the submitted image.
-    let (image_id, image) = {
-        let state = session.lock();
-        let message = state.queue.front().unwrap();
-        assert_eq!(message.id, mid);
-        let part = message
-            .parts
-            .iter()
-            .position(|p| matches!(p, ref_proto::Part::Image { .. }));
-        let id = ref_proto::image_id(mid, part.unwrap(), 0);
-        let image = message.image(&id).unwrap().clone();
-        (id, image)
-    };
+    let image_id = queued_image_id(&session, mid);
     let watch = real_rpc(&mut a, json!({"id":6,"op":"watch_all","enabled":true})).await;
     assert_eq!(watch["sessions"][0]["id"], sid);
     let start = std::time::Instant::now();
     let get = json!({"id":7,"op":"get_image","session_id":sid,"image_id":image_id});
     let result = real_rpc(&mut a, get.clone()).await;
-    let bound: Link = serde_json::from_value(result["image"].clone()).unwrap();
+    let bound = Link::from_result(&result, GIF.len());
     let cookie = bound.bind(&web).await;
     let result = real_rpc(&mut a, get).await;
-    let unused: Link = serde_json::from_value(result["image"].clone()).unwrap();
-    assert!(unused.object == bound.object && unused.bind != bound.bind);
-    let response = unused.get(&web, &cookie).send().await.unwrap();
-    assert_eq!(response.status(), reqwest::StatusCode::OK);
-    let tag = cache_headers(&response);
-    assert!(STANDARD.encode(response.bytes().await.unwrap()) == image.data);
-    revalidate(unused.get(&web, &cookie), &tag).await;
+    let unused = Link::from_result(&result, GIF.len());
+    assert!(unused.path() == bound.path() && unused.bind != bound.bind);
+    let tag = resource_get(unused.get(&web, &cookie), GIF, None).await;
+    resource_get(unused.get(&web, &cookie), GIF, Some(&tag)).await;
 
     let remove = json!({"id":2,"op":"remove_queued","session_id":sid,"message_id":mid});
-    let restored = real_rpc(&mut b, remove).await;
-    assert_eq!(restored["removed"], true);
-    assert!(restored["images"][0]["data"] == image.data);
+    let removed = real_rpc(&mut b, remove).await;
+    assert!(removed["removed"] == true);
+    assert!(restored(&removed, "queued", Some(&image)));
     loop {
         let frame: Value = serde_json::from_str(&a.next_text().await).unwrap();
         let session_event = frame["kind"] == "event" && frame["session_id"] == sid;
