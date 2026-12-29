@@ -1,6 +1,8 @@
-import { createPinia, setActivePinia } from 'pinia'
+import { isDeepStrictEqual } from 'node:util'
+import { createPinia, disposePinia, getActivePinia, setActivePinia } from 'pinia'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { createAppI18n } from '../i18n/index.ts'
+import { RefError, RefResponseError } from '../net/connection.ts'
 import type { TransportHandlers } from '../net/transport.ts'
 import { PROTOCOL_VERSION, type ConfigFilesInfo, type ServerConfigInfo } from '../proto/generated'
 import { boot } from './boot.ts'
@@ -137,6 +139,92 @@ describe('config reload & config_changed coordination', () => {
     } finally {
       connection.stop()
       notices.clear()
+    }
+  })
+
+  const row = SAMPLE_FILES.files[0]!
+  const backup = { ...row, file: 'other.json', active: false }
+  const edits = SUBSCRIBED.subscription_edits!
+  const malformedReads: Record<string, object> = {
+    raw: { raw_text: [] },
+    files: { files: {} },
+    row: { files: [null] },
+    blank: { selected_file: ' ', files: [{ ...row, file: ' ' }] },
+    inactive: { files: [row, backup], selected_file: backup.file },
+    multiple: { files: [row, { ...backup, active: true }] },
+    external: { files: [{ ...row, is_external: null }] },
+    otherRow: { files: [row, { ...backup, size: '1' }] },
+    flag: { files: [{ ...row, exists: 1 }] },
+    directory: { config_dir: null },
+    override: { has_jsonc_override: 1 },
+    envOverride: { env_config_override: false },
+    projects: { project_overrides: [false] },
+    env: { env_status: { 'read-marker': 1 } },
+    warnings: { warnings: [null] },
+    scalar: { parsed: 1 },
+    array: { parsed: [] },
+    missingParsed: { parsed: undefined, parse_error: 'syntax' },
+    missingError: { parsed: null },
+    conflictError: { parse_error: 'syntax' },
+    badError: { parsed: null, parse_error: false },
+    localEdits: { subscription_edits: edits },
+    revision: { ...SUBSCRIBED, subscription_edits: { ...edits, revision: '' } },
+    status: { ...SUBSCRIBED, subscription_edits: { ...edits, status: 'future' } },
+    pin: { ...SUBSCRIBED, subscription_edits: { ...edits, changes: [{}] } },
+    binding: { files: [{ ...row, subscription: {} }] },
+  }
+  const staleReads: Record<string, object> = {
+    missing: { files: [backup] },
+    duplicate: { files: [row, row] },
+    wrongFile: {},
+  }
+  const goodReads: Record<string, object> = {
+    renamed: { files: [{ ...backup, active: true }], selected_file: backup.file },
+    named: { files: [row, backup], selected_file: backup.file },
+    create: { files: [{ ...row, exists: false }] },
+    repair: { raw_text: '{', parsed: null, parse_error: 'syntax' },
+    defaults: { files: [{ ...row, is_external: undefined, extra: true }], parse_error: null },
+    legacy: { ...SUBSCRIBED, subscription_edits: undefined },
+    hidden: {
+      ...SUBSCRIBED,
+      subscription_edits: { ...edits, changes: [{ id: 'pin', kind: 'removed', path: [], blocked: false }] },
+    },
+  }
+  for (const status of ['ready', 'conflict', 'trust_required', 'baseline_missing', 'drift', 'damaged']) {
+    goodReads[status] = { ...SUBSCRIBED, subscription_edits: { ...edits, status } }
+  }
+  const snapshots = { ...malformedReads, ...staleReads, ...goodReads }
+  it.each(Object.keys(snapshots))('checks Get snapshots before publication #%#', async (scenario: string): Promise<void> => {
+    const pinia = getActivePinia()!
+    const connection = useConnectionStore()
+    const notices = useNoticesStore()
+    try {
+      connection.start('ws://direct/ws', '/proj', { direct: true })
+      handlers!.opened()
+      respond(sent[0]!['id'], { server_version: 'test', protocol: PROTOCOL_VERSION, cwd: '/proj' })
+      await vi.waitFor(() => expect(connection.state).toBe('open'))
+      const file = ['named', 'wrongFile'].includes(scenario) ? backup.file : undefined
+      const pending = connection.getConfigFiles(file)
+      expect(sent[1]?.['op'] === 'get_config_files' && sent[1]?.['file'] === file).toBe(true)
+      const body = { ...SAMPLE_FILES, ...snapshots[scenario], future: true }
+      respond(sent[1]!['id'], body)
+      const [out] = await Promise.allSettled([pending])
+      expect(out.status === 'fulfilled').toBe(scenario in goodReads)
+      if (out.status === 'fulfilled') {
+        const expected = scenario === 'defaults' ? { ...body, files: [{ ...row, extra: true }] } : body
+        expect(isDeepStrictEqual(out.value, JSON.parse(JSON.stringify(expected)))).toBe(true)
+      } else {
+        const error: unknown = out.reason
+        expect(error instanceof RefError && !(error instanceof RefResponseError) &&
+          error.code === (scenario in staleReads ? 'config_stale' : undefined)).toBe(true)
+      }
+      expect(sent.length === 2 && notices.notices.length === 0).toBe(true)
+    } finally {
+      connection.stop()
+      notices.clear()
+      handlers = undefined
+      disposePinia(pinia)
+      vi.unstubAllGlobals()
     }
   })
 

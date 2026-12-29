@@ -890,7 +890,9 @@ struct SaveRefusalFixture : ResetFixture
 		stub.m_activeRaw = uR"({"x":2})"_s;
 		++script.generation;
 		script.changes = {};
-		const auto fresh = stub.snapshot(file);
+		const bool named = scenario == "named"_L1;
+		const auto target = named ? stub.m_backupFile : file;
+		const auto fresh = stub.snapshot(target);
 		auto invalid = fresh;
 		invalid.insert(u"warnings"_s, QJsonArray{u"read-marker"_s});
 		const auto answer = fake.onRequest;
@@ -898,12 +900,43 @@ struct SaveRefusalFixture : ResetFixture
 		fake.onRequest = [&](const QJsonObject& request) {
 			if(request.value(u"op"_s).toString() != "get_config_files"_L1) answer(request);
 		};
-		editor.reloadFromDisk();
+		const auto retry = [&] {
+			if(named) editor.loadFile(target);
+			else editor.reloadFromDisk();
+		};
+		retry();
 		QTRY_VERIFY(fake.requests().size() == count + 1);
 		const auto read = fake.requests().last();
-		QVERIFY(read.value(u"op"_s).toString() == "get_config_files"_L1 && !read.contains(u"file"_s));
+		QVERIFY(read.value(u"op"_s).toString() == "get_config_files"_L1);
+		QVERIFY(named ? read.value(u"file"_s).toString() == target : !read.contains(u"file"_s));
 		QJsonObject frame{{u"kind"_s, u"response"_s}, {u"id"_s, read.value(u"id"_s)}, {u"ok"_s, true}};
-		frame.insert(scenario, u""_s);
+		if(scenario == "named"_L1) frame.insert(u"error"_s, u"read-marker"_s);
+		else if(scenario == "array"_L1) invalid.insert(u"parsed"_s, QJsonArray{});
+		else if(scenario == "scalar"_L1) invalid.insert(u"parsed"_s, 1);
+		else if(scenario == "missing-parsed"_L1)
+		{
+			invalid.remove(u"parsed"_s);
+			invalid.insert(u"parse_error"_s, u"syntax"_s);
+		}
+		else if(scenario == "null"_L1) invalid.insert(u"parsed"_s, QJsonValue::Null);
+		else if(scenario == "contradiction"_L1) invalid.insert(u"parse_error"_s, u"syntax"_s);
+		else if(scenario == "inactive"_L1 || scenario == "missing"_L1 || scenario == "duplicate"_L1)
+		{
+			auto rows = invalid.value(u"files"_s).toArray();
+			if(scenario == "missing"_L1) rows.removeFirst();
+			else if(scenario == "duplicate"_L1) rows.append(rows.at(0));
+			else
+			{
+				for(qsizetype i = 0; i < rows.size(); ++i)
+				{
+					auto row = rows.at(i).toObject();
+					row.insert(u"active"_s, i != 0);
+					rows.replace(i, row);
+				}
+			}
+			invalid.insert(u"files"_s, rows);
+		}
+		else frame.insert(scenario, u""_s);
 		frame.insert(u"result"_s, invalid);
 		fake.onRequest = answer;
 		fake.send(frame);
@@ -914,26 +947,28 @@ struct SaveRefusalFixture : ResetFixture
 		QVERIFY(fake.requests().size() == count + 2);
 		QVERIFY(editor.rawText() == a && editor.selectedFile() == file && !editor.canEdit());
 		QVERIFY(editor.warnings().isEmpty() && toast.isEmpty() && saved.isEmpty());
-		editor.reloadFromDisk();
+		retry();
 		QTRY_VERIFY(editor.canEdit() && !editor.isBusy());
 		QVERIFY(fake.requests().size() == count + 3);
 		const auto again = fake.requests().last();
-		QVERIFY(again.value(u"op"_s).toString() == "get_config_files"_L1 && !again.contains(u"file"_s));
+		QVERIFY(again.value(u"op"_s).toString() == "get_config_files"_L1);
+		QVERIFY(named ? again.value(u"file"_s).toString() == target : !again.contains(u"file"_s));
 		QVERIFY(again.value(u"id"_s) != read.value(u"id"_s));
-		QVERIFY(editor.rawText() == stub.m_activeRaw && !editor.isDirty() && editor.errorText().isEmpty());
+		QVERIFY(editor.rawText() == fresh.value(u"raw_text"_s).toString() && editor.selectedFile() == target);
+		QVERIFY(!editor.isDirty() && editor.errorText().isEmpty());
 		QVERIFY(!editor.canUndoReset() && !editor.canRedoReset());
 		QVERIFY(editor.setMode(u"json"_s));
 		const auto c = u"{\"x\":3}\n"_s;
 		editor.setRawText(c);
-		script.savedChanges = QJsonArray{change(u"x"_s, u"new"_s)};
+		if(!local && !named) script.savedChanges = QJsonArray{change(u"x"_s, u"new"_s)};
 		editor.save();
 		QTRY_VERIFY(saved.size() == 1);
 		barrier();
 		QVERIFY(fake.requests().size() == count + 5 && failed.size() == 2 && toast.size() == 1);
 		const auto write = fake.requests().at(count + 3);
-		QVERIFY(write.value(u"op"_s).toString() == "save_config_file"_L1 && write.value(u"file"_s).toString() == file);
+		QVERIFY(write.value(u"op"_s).toString() == "save_config_file"_L1 && write.value(u"file"_s).toString() == target);
 		QVERIFY(write.value(u"content"_s).toString() == c && !write.contains(u"release_ids"_s));
-		QVERIFY(local ? !write.contains(u"expected_revision"_s) : write.value(u"expected_revision"_s).toString() == "ref.json:2"_L1);
+		QVERIFY(local || named ? !write.contains(u"expected_revision"_s) : write.value(u"expected_revision"_s).toString() == "ref.json:2"_L1);
 	}
 };
 
@@ -3529,6 +3564,105 @@ private slots:
 		}
 		f.barrier();
 		QVERIFY(f.fake.requests().size() == count + 2 && f.calls(u"save_config_file"_s) == 1);
+	}
+
+	void invalidReadKeepsGate_data()
+	{
+		QTest::addColumn<QString>("scenario");
+		QTest::addColumn<bool>("local");
+		for(const auto* name : {"array", "scalar", "missing-parsed", "null", "contradiction", "inactive", "missing", "duplicate", "named"})
+		{
+			QTest::addRow("local-%s", name) << QString::fromLatin1(name) << true;
+			QTest::addRow("subscription-%s", name) << QString::fromLatin1(name) << false;
+		}
+	}
+
+	void invalidReadKeepsGate()
+	{
+		QFETCH(QString, scenario);
+		QFETCH(bool, local);
+		SaveRefusalFixture f;
+		f.probeRead(local, scenario);
+	}
+
+	void readOwnerAndSelection_data()
+	{
+		QTest::addColumn<QString>("scenario");
+		for(const auto* name : {"environment", "wrong", "draft", "superseded", "active", "repair", "create"})
+			QTest::newRow(name) << QString::fromLatin1(name);
+	}
+
+	void readOwnerAndSelection()
+	{
+		QFETCH(QString, scenario);
+		ResetFixture f;
+		f.load(u"{}"_s, {}, true);
+		auto& e = f.editor;
+		const auto backup = f.stub.m_backupFile;
+		const auto answer = f.fake.onRequest;
+		const auto restore = qScopeGuard([&] { f.fake.onRequest = answer; });
+		const auto count = f.fake.requests().size();
+		f.fake.onRequest = [&](const QJsonObject& request) {
+			if(request.value(u"op"_s).toString() != "get_config_files"_L1) answer(request);
+		};
+		const bool initial = scenario == "active"_L1 || scenario == "repair"_L1 || scenario == "create"_L1;
+		if(initial) e.open();
+		else e.loadFile(backup);
+		QTRY_VERIFY(f.fake.requests().size() == count + 1);
+		const auto request = f.fake.requests().last();
+		QVERIFY(initial ? !request.contains(u"file"_s) : request.value(u"file"_s).toString() == backup);
+		f.fake.onRequest = answer;
+		if(scenario == "create"_L1) f.stub.m_activeExists = false;
+		if(scenario == "repair"_L1) f.stub.m_activeRaw = u"{"_s;
+		const bool useActive = scenario == "wrong"_L1 || scenario == "repair"_L1 || scenario == "create"_L1;
+		auto body = f.stub.snapshot(useActive ? f.file : backup);
+		if(scenario == "environment"_L1) body.insert(u"env_status"_s, QJsonObject{{u"key"_s, 1}});
+		if(scenario == "active"_L1)
+		{
+			auto row = body.value(u"files"_s).toArray().at(1).toObject();
+			row.insert(u"active"_s, true);
+			row.remove(u"is_external"_s);
+			body.insert(u"files"_s, QJsonArray{row});
+			body.remove(u"warnings"_s);
+			body.remove(u"project_overrides"_s);
+			body.insert(u"future"_s, 1);
+		}
+		if(scenario == "draft"_L1) e.setRawText(u"{ }"_s);
+		if(scenario == "superseded"_L1) e.loadFile(f.file);
+		f.fake.respond(request, body);
+		f.barrier();
+		QTRY_VERIFY(!e.isBusy());
+		QVERIFY(e.canEdit() && e.selectedFile() == (scenario == "active"_L1 ? backup : f.file));
+		QVERIFY(e.rawText() == (scenario == "draft"_L1 ? u"{ }"_s : scenario == "active"_L1 ? f.stub.m_backupRaw : f.stub.m_activeRaw));
+		if(scenario == "repair"_L1) QVERIFY(e.mode() == "json"_L1 && !e.parseError().isEmpty());
+		if(scenario == "create"_L1) QVERIFY(!e.selectedFileExists());
+		if(scenario == "environment"_L1 || scenario == "wrong"_L1) QVERIFY(!e.errorText().isEmpty());
+		QVERIFY(f.calls(u"save_config_file"_s) == 0 && f.calls(u"preview_config_reset"_s) == 0);
+	}
+
+	void restrictedReadIsNotLocal_data()
+	{
+		scenarios({"legacy", "damaged"});
+	}
+
+	void restrictedReadIsNotLocal()
+	{
+		QFETCH(QString, scenario);
+		ResetFixture f;
+		QTRY_VERIFY(f.connection.isConnected());
+		f.stub.m_activeRaw = uR"({"x":1})"_s;
+		f.stub.m_activeSubscription = QJsonObject{{u"url"_s, u"https://example.org/"_s}};
+		f.stub.m_hideEdits = scenario == "legacy"_L1;
+		f.script.status = u"damaged"_s;
+		f.editor.open();
+		QTRY_VERIFY(!f.editor.isBusy() && f.editor.isSelectedFileSubscribed());
+		QVERIFY(!f.editor.canEdit() && f.editor.rawText() == f.stub.m_activeRaw);
+		f.editor.resetOverrides({}, true);
+		f.editor.setRawText(u"{}"_s);
+		f.editor.save();
+		f.barrier();
+		QVERIFY(!f.editor.isBusy() && !f.editor.canEdit());
+		QVERIFY(f.calls(u"save_config_file"_s) == 0 && f.calls(u"preview_config_reset"_s) == 0);
 	}
 
 	void saveRequiresFreshRead_data()

@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from 'node:util'
 import { flushPromises, mount } from '@vue/test-utils'
 import { createPinia, disposePinia, setActivePinia } from 'pinia'
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 import { readConfig } from '../../config/configPreview.ts'
 import { parseJsonc } from '../../config/jsonc.ts'
 import { coversUnpickedChild, nextKnownPaths, reviewPreview } from '../../config/subscriptionEdits.ts'
@@ -1369,6 +1369,7 @@ describe('ConfigDialog', () => {
   async function checkReadGate(
     local: boolean,
     invalid: (info: ConfigFilesInfo) => object,
+    named = false,
   ): Promise<void> {
     const i18n = createAppI18n(['en'])
     const { connection, idle, reply, replayLast } = startSaveWire()
@@ -1432,9 +1433,15 @@ describe('ConfigDialog', () => {
       expect(!dirty() && value() === a).toBe(true)
       if (!local) expect(wrapper.findAll('[role="listitem"]').length).toBe(1)
       idle()
-      await reload()
-      const fresh = snapshot(b, 'r2')
-      await reply(read, invalid({ ...fresh, warnings: ['read-marker'] }))
+      const target = named ? 'ref.json.1.bak' : file
+      const request = named ? { ...read, file: target } : read
+      const retry = () => named ? wrapper.get('select.profile-select').setValue(target) : reload()
+      const next = (raw: string, revision: string) => named
+        ? makeInfo({ selected_file: target, raw_text: raw, parsed: JSON.parse(raw), warnings: [] })
+        : snapshot(raw, revision)
+      await retry()
+      const fresh = next(b, 'r2')
+      await reply(request, invalid({ ...fresh, warnings: ['read-marker'] }))
       expect(!dirty() && selected() === file && value() === a).toBe(true)
       expect(wrapper.find('.banner.error').exists() && !wrapper.text().includes('read-marker')).toBe(true)
       expect(notices.notices.length).toBe(0)
@@ -1449,18 +1456,18 @@ describe('ConfigDialog', () => {
       expect(dirty() && disabled()).toBe(true)
       idle()
       await discard()
-      await reload()
-      await reply(read, { ok: true, result: fresh })
+      await retry()
+      await reply(request, { ok: true, result: fresh })
       await shortcut('z')
       expect(!dirty() && value() === b).toBe(true)
       await area().setValue(c)
       expect(disabled()).toBe(false)
       await shortcut('s')
       await reply({
-        op: 'save_config_file', file, content: c, release_ids: [],
-        ...(local ? {} : { expected_revision: 'r2' }),
-      }, { ok: true, result: snapshot(c, 'r3') })
-      expect(!dirty() && selected() === file && dialogs.current?.kind === 'config').toBe(true)
+        op: 'save_config_file', file: target, content: c, release_ids: [],
+        ...(local || named ? {} : { expected_revision: 'r2' }),
+      }, { ok: true, result: next(c, 'r3') })
+      expect(!dirty() && selected() === target && dialogs.current?.kind === 'config').toBe(true)
       expect(notices.notices.length === 1 && notices.notices[0]?.level === 'info').toBe(true)
     } finally {
       unmount?.()
@@ -1477,6 +1484,100 @@ describe('ConfigDialog', () => {
       await checkReadGate(local, (result) => ({
         ok: true, result, [key]: scenario.startsWith('empty') ? '' : 'read-marker',
       }))
+    },
+  )
+
+  it.each(readRows(['array', 'inactive', 'missing', 'duplicate', 'named']))(
+    'invalidReadKeepsGate #%#',
+    async (scenario: string, local: boolean): Promise<void> => {
+      await checkReadGate(local, (result) => {
+        if (scenario === 'array') return { ok: true, result: { ...result, parsed: [] } }
+        if (scenario === 'named') return { ok: true, result, error: 'read-marker' }
+        if (scenario === 'inactive') result.files = result.files.map((row) => ({ ...row, active: !row.active }))
+        if (scenario === 'missing') result.files.shift()
+        if (scenario === 'duplicate') result.files.push(result.files[0]!)
+        return { ok: true, result }
+      }, scenario === 'named')
+    },
+  )
+
+  async function openReadWire(initial: ConfigFilesInfo, locale = 'en') {
+    const i18n = createAppI18n([locale])
+    const wire = startSaveWire()
+    const notices = useNoticesStore()
+    let unmount: (() => void) | undefined
+    onTestFinished(() => {
+      unmount?.()
+      wire.connection.stop()
+      notices.clear()
+      disposePinia(pinia)
+    })
+    await wire.reply({ op: 'hello' }, {
+      ok: true, result: { server_version: 'test', protocol: PROTOCOL_VERSION, cwd: '/work' },
+    })
+    useDialogsStore().open({ kind: 'config' })
+    const wrapper = mount(ConfigDialog, { attachTo: document.body, global: { plugins: [pinia, i18n] } })
+    unmount = () => wrapper.unmount()
+    await wire.reply({ op: 'get_config_files' }, { ok: true, result: initial })
+    if (!wrapper.find('.json-pane textarea').exists()) {
+      await wrapper.findAll('.topbar-right [role="radio"]')[1]!.trigger('click')
+    }
+    const area = () => wrapper.get('.json-pane textarea')
+    const selected = () => (wrapper.get('select.profile-select').element as HTMLSelectElement).value
+    const value = () => (area().element as HTMLTextAreaElement).value
+    const disabled = () => wrapper.get('.footer-actions button:last-child').attributes('disabled') !== undefined
+    const choose = (file: string) => wrapper.get('select.profile-select').setValue(file)
+    const reload = (label = 'reloadFile') =>
+      wrapper.get(`button[aria-label="${i18n.global.t(`config.editor.${label}`)}"]`).trigger('click')
+    const dispose = () => {
+      unmount?.()
+      unmount = undefined
+    }
+    return { ...wire, notices, wrapper, i18n, area, value, selected, disabled, choose, reload, dispose }
+  }
+
+  it.each(['environment', 'wrong', 'unmount', 'hello'])(
+    'named read checks selection and owner before replacing the draft #%#',
+    async (scenario: string): Promise<void> => {
+      const initial = makeInfo({ warnings: [] })
+      const w = await openReadWire(initial)
+      const file = 'ref.json.1.bak'
+      await w.choose(file)
+      const result = makeInfo({
+        selected_file: scenario === 'wrong' ? initial.selected_file : file,
+        raw_text: '{}', parsed: {}, warnings: ['read-marker'],
+      })
+      if (scenario === 'unmount') w.dispose()
+      if (scenario === 'hello') w.connection.hello = { ...w.connection.hello!, server_version: 'other' }
+      await w.reply({ op: 'get_config_files', file }, {
+        ok: true, result: scenario === 'environment' ? { ...result, env_status: { key: 1 } } : result,
+      })
+      expect(w.notices.notices.length).toBe(0)
+      if (scenario === 'unmount') return
+      expect(w.value() === initial.raw_text && w.selected() === initial.selected_file).toBe(true)
+      expect(w.wrapper.text().includes('read-marker')).toBe(false)
+      await w.area().setValue('{"x":1}')
+      expect(w.disabled()).toBe(scenario !== 'environment')
+      w.idle()
+    },
+  )
+
+  it.each(['legacy', 'damaged', 'repair', 'missing'])(
+    'Get preserves repair and subscription restrictions #%#',
+    async (scenario: string): Promise<void> => {
+      const initial = scenario === 'repair'
+        ? makeInfo({ raw_text: '{', parsed: null, parse_error: 'syntax' })
+        : scenario === 'missing' ? makeInfo() : subscribed()
+      if (scenario === 'legacy') delete initial.subscription_edits
+      if (scenario === 'damaged') initial.subscription_edits!.status = 'damaged'
+      if (scenario === 'missing') initial.files[0]!.exists = false
+      const w = await openReadWire(initial)
+      expect(w.value() === initial.raw_text).toBe(true)
+      if (scenario !== 'missing') await w.area().setValue('{}')
+      const restricted = scenario === 'legacy' || scenario === 'damaged'
+      expect(w.disabled()).toBe(restricted)
+      if (restricted) await shortcut('s')
+      w.idle()
     },
   )
 
