@@ -4564,6 +4564,169 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn switch_invalidates_old_undo_target() {
+        use crate::ops::tests::{Point, Probe, switch_fixture};
+        use crate::ops::{SAVE_CONFLICT, SESSION_STOP_WAIT};
+        use crate::store::final_probe::{Gate, Point as P, arm, pause};
+        use ref_proto::{ServerFrame, SessionEvent as E, SessionStatus};
+        use std::sync::atomic::Ordering::SeqCst;
+
+        for rewrite in [false, true] {
+            let (hub, s, conn) = switch_fixture(false).await;
+            // Retain on loss of a watcher or a Close/Attach worker, separately
+            // from the joined Undo thread. Only FixtureHub retires the store.
+            let lifecycle = hub.task();
+            let probe = Probe::install(&hub, None);
+            let gate = |p| arm(&hub.store.path, &s.id, p);
+            let exit = gate(P::WatchExit);
+            let saves = || [P::LiveStart, P::Staged, P::Committed, P::AfterCleanup].map(gate);
+            let events = || {
+                assert!(can_restore(&conn) && !conn.out.overflow.load(SeqCst), "undo connection");
+                conn.out.drain().into_iter().filter_map(|frame| match frame {
+                    ServerFrame::Event { session_id, event } if session_id == s.id => Some(event),
+                    ServerFrame::Event { .. } | ServerFrame::Toast { .. } => panic!("undo unexpected frame"),
+                    _ => None,
+                }).collect::<Vec<_>>()
+            };
+            // Read the parent and full W=0 tail in one Store transaction. Never
+            // install this read's base, or call this while FirstReceived is held.
+            let saved = || {
+                assert!(hub.store.flush().is_ok(), "undo FIFO");
+                let loaded = hub.store.load_for_live(&s.id).ok().expect("undo stored history");
+                assert!(loaded.p.window_start_seq == 0 && loaded.dup_anchor.is_none(), "undo stored window");
+                json!(loaded.p)
+            };
+            let (base, seed) = {
+                let st = s.lock();
+                (st.text_base.clone(), json!(st.messages))
+            };
+            let draft = || {
+                let st = s.lock();
+                assert!(same_live(&hub, &s, &st) && matches!(hub.loadable_session(&s.id),
+                    Ok(Some(now)) if Arc::ptr_eq(&s, &now)) && st.info.attached == 1
+                    && st.info.status == SessionStatus::Idle && st.info.busy_since.is_none()
+                    && st.info.last_error.is_none() && !st.stopped_by_user()
+                    && st.run.is_none() && st.last_run_id.is_none() && st.agent_switch.is_some()
+                    && st.queue.is_empty() && !crate::ops::update_held(&hub, &s, &st), "undo idle");
+                assert!(Arc::ptr_eq(&base, &st.text_base) && st.window_start_seq == 0 && base.floor() == 0
+                    && base.id_floor() == 0 && !st.history_barrier && st.dup_anchor.is_none()
+                    && st.messages.iter().enumerate().all(|(i, m)| st.unique_mid(&m.id) == Some(MidLocation::Message(i))),
+                    "undo positions");
+                st.persisted_locked().expect("undo draft")
+            };
+            let switch = |agent: &str| Request::SetAgent { session_id: s.id.clone(), agent: agent.into() };
+            let switched = |reply: Reply, agent: &str| {
+                let p = draft();
+                let info = s.info();
+                assert!(reply.is_ok_and(|v| v["session"] == json!(info)) && p.info.agent == agent
+                    && !base.conflicted(), "undo switch entry");
+                let [_, _, r] = p.messages.as_slice() else { panic!("undo reminder position") };
+                let body = format!(
+                    "[Reminder] The user switched the agent from build to {agent}. Your instructions and available tools now \
+                     come from the {agent} agent; where earlier messages conflict with them, follow the {agent} agent."
+                );
+                assert!(json!(p.messages[..2]) == seed && r.role == Role::User && r.source == MessageSource::Reminder
+                    && matches!(r.parts.as_slice(), [Part::Text { text, .. }] if text == &body), "undo reminder");
+                let infos = if agent == "worker" { 2 } else { 1 };
+                assert!(matches!(events().as_slice(), [E::Message { message }, rest @ ..]
+                    if json!(message) == json!(r) && rest.len() == infos
+                        && rest.iter().all(|e| matches!(e, E::Info { info: i } if i == &info))), "undo switch events");
+                p
+            };
+
+            let initial = saves();
+            let b = switched(handle(&hub, &conn, switch("worker")).await, "worker");
+            assert!(saved() == json!(b) && initial.each_ref().map(Gate::count) == [1; 4]
+                && !base.conflicted() && json!(draft()) == json!(b), "undo committed B");
+            drop(initial);
+
+            let writes = saves();
+            let received = rewrite.then(|| pause(&hub.store.path, "", P::FirstReceived));
+            let req = Request::Undo { session_id: s.id.clone(), message_id: Some(b.messages[2].id.clone()) };
+            let mark = hub.task();
+            let (h, c) = (Arc::clone(&hub), conn.clone());
+            let pending = paused("undo-restored", async move { handle(&h, &c, req).await });
+            let change = if let Some(first) = received {
+                assert!(first.count() == 0 && json!(draft()) == json!(b), "undo paused on B");
+                let next = switched(handle(&hub, &conn, switch("review")).await, "review");
+                assert!(first.reached(SESSION_STOP_WAIT / 2) && first.count() == 1
+                    && writes.each_ref().map(Gate::count) == [0; 4] && !base.conflicted()
+                    && b.messages[2].id == next.messages[2].id && b.messages[2].time == next.messages[2].time,
+                    "undo C received before execution");
+                Some((first, next))
+            } else {
+                None
+            };
+
+            // Both edits use shared tickets. No session guard across the join:
+            // W=0 makes the second prefix_clear local, and FirstReceived is
+            // before batch drain or any DB-side base lock.
+            let result = pending.finish();
+            mark.reaped();
+            let mut conflict = false;
+            if let Some((first, next)) = change {
+                assert!(result.is_err_and(|e| e.message == UNDO_CHANGED && e.code.is_none()), "stale Undo");
+                assert!(first.reached(Duration::ZERO) && first.count() == 1 && !base.conflicted()
+                    && writes.each_ref().map(Gate::count) == [0; 4] && json!(draft()) == json!(next)
+                    && events().is_empty(), "stale Undo changed C");
+
+                // Separate persistence outcome, not the reason Undo failed. The
+                // old binding rejects C; a successful rewrite must store all of C.
+                first.release();
+                let disk = saved();
+                assert!(first.reached(Duration::ZERO), "undo DB gate expired");
+                conflict = base.conflicted();
+                let counts = writes.each_ref().map(Gate::count);
+                if conflict {
+                    assert!(counts == [1, 0, 0, 1] && disk == json!(b), "undo late conflict without intact B");
+                    exit.wait().await;
+                    assert!(matches!(events().as_slice(), [E::Error { text }] if text == SAVE_CONFLICT),
+                        "undo late save notice");
+                } else {
+                    assert!(counts == [1; 4] && disk == json!(next) && events().is_empty(), "undo C commit");
+                }
+                assert!(json!(draft()) == json!(next), "undo late draft loss");
+            } else {
+                assert!(result.is_ok_and(|v| v == json!({ "text": "", "images": [] })), "unchanged Undo");
+                let kept = draft();
+                let info = s.info();
+                assert!(kept.info.agent == "worker" && json!(kept.messages) == seed
+                    && matches!(events().as_slice(), [E::Reset { messages, start_seq: 0, total_messages: 2,
+                        more_before: false, .. }, E::Info { info: i }] if json!(messages) == seed && i == &info),
+                    "unchanged Undo reset");
+                assert!(saved() == json!(kept) && writes.each_ref().map(Gate::count) == [1; 4]
+                    && !base.conflicted(), "undo truncation before Close");
+                drop(writes);
+                let answered = gate(P::Answered);
+                let close = Request::Close { session_id: s.id.clone() };
+                assert!(handle(&hub, &conn, close).await.is_ok()
+                    && answered.seen_before(1, Instant::now() + SESSION_STOP_WAIT).await
+                    && hub.session(&s.id).is_none() && matches!(events().as_slice(), [E::Closed]), "undo Close");
+                let reply = handle(&hub, &conn, attach_req(&s, true)).await.ok().expect("undo Attach");
+                let snap: SessionSnapshot = serde_json::from_value(reply["snapshot"].clone()).ok().expect("undo snapshot");
+                let new = hub.session(&s.id).expect("undo reopened");
+                assert!(!Arc::ptr_eq(&new, &s) && snap.info == new.info() && snap.info.agent == "worker"
+                    && snap.start_seq == 0 && !snap.more_before && snap.total_messages == 2 && snap.queued.is_empty()
+                    && json!(snap.messages) == seed && saved() == json!(kept) && probe.count(Point::WorkerDone) == 2
+                    && matches!(events().as_slice(), [E::Info { info }] if info == &snap.info),
+                    "undo reopened history");
+                let st = new.lock();
+                assert!(!Arc::ptr_eq(&base, &st.text_base) && !st.text_base.conflicted() && !base.conflicted()
+                    && st.agent_switch.is_none() && json!(st.messages) == seed, "undo reopened generation");
+            }
+
+            hub.remove_conn(conn.id);
+            hub.shutdown.cancel();
+            let exits = if rewrite { 1 } else { 2 };
+            assert!(exit.seen_before(exits, Instant::now() + SESSION_STOP_WAIT).await
+                && probe.count(Point::WatchEnter) == exits - 1 && probe.count(Point::WatchReady) == usize::from(conflict)
+                && probe.count(Point::WatchDone) == usize::from(conflict) && !probe.expired.load(SeqCst),
+                "undo watcher retirement");
+            lifecycle.reaped();
+        }
+    }
+
+    #[tokio::test]
     async fn finished_tool_bindings_recheck_original_slot_and_authority() {
         let (hub, s) = fixture(false).await;
         let conn = hub.add_conn();
