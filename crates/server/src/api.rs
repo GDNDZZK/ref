@@ -1397,6 +1397,38 @@ async fn prefix_clear(store: &crate::store::Store, sid: &str, window: u64, ids: 
     matches!(tokio::task::spawn_blocking(move || store.check_prefix(&sid, window, ids)).await, Ok(Ok(())))
 }
 
+/// The resident part of one byte-capped projection. Keep positions and IDs,
+/// not stale contents or disk aliases, across the prefix read.
+struct ResidentPage {
+    first: usize,
+    ids: Vec<String>,
+}
+
+impl ResidentPage {
+    fn capture(first: usize, rows: &[Message]) -> Self {
+        Self { first, ids: rows.iter().map(|m| m.id.clone()).collect() }
+    }
+
+    fn matches(&self, first: usize, rows: &[Message]) -> bool {
+        first == self.first && rows.iter().map(|m| &m.id).eq(&self.ids)
+    }
+
+    async fn prove(
+        &self, store: &crate::store::Store, sid: &str, window: u64, before: Option<&str>,
+    ) -> Result<(), ApiError> {
+        let mut ids = self.ids.clone();
+        if let Some(anchor) = before {
+            ids.push(anchor.to_owned());
+        }
+        if !prefix_clear(store, sid, window, ids).await {
+            return Err(MESSAGE_GONE.into());
+        }
+        #[cfg(test)]
+        crate::hub::tests::pause_at("page-prefix-checked");
+        Ok(())
+    }
+}
+
 async fn messages(
     hub: &Arc<Hub>,
     session_id: String,
@@ -1426,22 +1458,34 @@ async fn messages(
                 _ => Err(MESSAGE_GONE.into()),
             }
         };
-        let (window, index) = {
+        let (window, base, index, candidate) = {
             let st = s.lock();
-            (st.window_start_seq, position(&st, &[])?)
+            let index = position(&st, &[])?;
+            let candidate = index.filter(|&i| i > 0 && st.window_start_seq > 0).map(|i| {
+                let (msgs, _) = crate::session::page(&st.messages, i, limit);
+                ResidentPage::capture(i - msgs.len(), &msgs)
+            });
+            (st.window_start_seq, st.text_base.clone(), index, candidate)
         };
         let (msgs, start, end) = match index {
             Some(i) if i > 0 || window == 0 => {
-                if !prefix_clear(&hub.store, &session_id, window, vec![before_id.clone()]).await {
+                if let Some(page) = &candidate {
+                    page.prove(&hub.store, &session_id, window, Some(&before_id)).await?;
+                } else if !prefix_clear(&hub.store, &session_id, window, vec![before_id.clone()]).await {
                     return Err(MESSAGE_GONE.into());
                 }
                 let st = s.lock();
-                if st.window_start_seq != window || position(&st, &[])? != index {
+                if st.window_start_seq != window || !Arc::ptr_eq(&st.text_base, &base)
+                    || position(&st, &[])? != index
+                {
                     return Err(MESSAGE_GONE.into());
                 }
                 let end = window.checked_add(i as u64).ok_or(MESSAGE_GONE)?;
                 let (msgs, _) = crate::session::page(&st.messages, i, limit);
-                let start = end - msgs.len() as u64;
+                if candidate.is_some_and(|page| !page.matches(i - msgs.len(), &msgs)) {
+                    return Err(MESSAGE_GONE.into());
+                }
+                let start = end.checked_sub(msgs.len() as u64).ok_or(MESSAGE_GONE)?;
                 (msgs, start, end)
             }
             _ => {
@@ -1466,7 +1510,9 @@ async fn messages(
                 .await
                 .map_err(|_| MESSAGE_GONE)??;
                 let st = s.lock();
-                if st.window_start_seq != window || position(&st, &page.0)? != index {
+                if st.window_start_seq != window || !Arc::ptr_eq(&st.text_base, &base)
+                    || position(&st, &page.0)? != index
+                {
                     return Err(MESSAGE_GONE.into());
                 }
                 page
@@ -1485,10 +1531,18 @@ async fn messages(
     }
     enum RangePlan {
         Ready(Vec<Message>, u64, u64),
+        Memory {
+            req_start: u64,
+            end_idx: usize,
+            window: u64,
+            base: Arc<crate::store::TextBase>,
+            page: ResidentPage,
+        },
         DiskAndMem {
             req_start: u64,
             disk_end: u64,
             window: u64,
+            base: Arc<crate::store::TextBase>,
             ids: Vec<String>,
         },
     }
@@ -1497,7 +1551,7 @@ async fn messages(
         if !same_live(hub, &s, &st) || !page_disjoint(&st, &[]) {
             return Err(MESSAGE_GONE.into());
         }
-        let total = st.window_start_seq + st.messages.len() as u64;
+        let total = st.window_start_seq.checked_add(st.messages.len() as u64).ok_or(MESSAGE_GONE)?;
         let req_start = start_seq.unwrap_or(0).min(total);
         let req_end = end_seq.unwrap_or(total).min(total);
         if req_start >= req_end {
@@ -1508,8 +1562,15 @@ async fn messages(
                 let start_idx = (req_start - st.window_start_seq) as usize;
                 let end_idx = (capped_end - st.window_start_seq) as usize;
                 let msgs = crate::session::page_forward(&st.messages, start_idx, end_idx, limit);
-                let actual_end = req_start + msgs.len() as u64;
-                RangePlan::Ready(msgs, req_start, actual_end)
+                if st.window_start_seq == 0 {
+                    let actual_end = req_start.checked_add(msgs.len() as u64).ok_or(MESSAGE_GONE)?;
+                    RangePlan::Ready(msgs, req_start, actual_end)
+                } else {
+                    RangePlan::Memory {
+                        req_start, end_idx, window: st.window_start_seq, base: st.text_base.clone(),
+                        page: ResidentPage::capture(start_idx, &msgs),
+                    }
+                }
             } else {
                 let disk_end = capped_end.min(st.window_start_seq);
                 let mem_take = capped_end.saturating_sub(st.window_start_seq) as usize;
@@ -1518,6 +1579,7 @@ async fn messages(
                     req_start,
                     disk_end,
                     window: st.window_start_seq,
+                    base: st.text_base.clone(),
                     ids,
                 }
             }
@@ -1525,10 +1587,28 @@ async fn messages(
     };
     let (msgs, actual_start, actual_end) = match plan {
         RangePlan::Ready(msgs, start, end) => (msgs, start, end),
+        RangePlan::Memory { req_start, end_idx, window, base, page } => {
+            page.prove(&hub.store, &session_id, window, None).await?;
+            let st = s.lock();
+            if !same_live(hub, &s, &st) || st.window_start_seq != window
+                || !Arc::ptr_eq(&st.text_base, &base) || !page_disjoint(&st, &[])
+                || end_idx > st.messages.len()
+            {
+                return Err(MESSAGE_GONE.into());
+            }
+            let start_idx = (req_start - window) as usize;
+            let msgs = crate::session::page_forward(&st.messages, start_idx, end_idx, limit);
+            if !page.matches(start_idx, &msgs) {
+                return Err(MESSAGE_GONE.into());
+            }
+            let end = req_start.checked_add(msgs.len() as u64).ok_or(MESSAGE_GONE)?;
+            (msgs, req_start, end)
+        }
         RangePlan::DiskAndMem {
             req_start,
             disk_end,
             window,
+            base,
             ids,
         } => {
             let store = hub.store.clone();
@@ -1539,10 +1619,16 @@ async fn messages(
             .await
             .map_err(|_| MESSAGE_GONE)?
             .map_err(|_| MESSAGE_GONE)?;
-            {
+            let disk_len = combined.len();
+            if disk_end.checked_sub(req_start) != Some(disk_len as u64) {
+                return Err(MESSAGE_GONE.into());
+            }
+            // Preserve the count-capped tail as a race fence across both reads.
+            // Only the rows that fit the merged page are prefix candidates.
+            let append_tail = |disk: &mut Vec<Message>| -> Result<(), ApiError> {
                 let st = s.lock();
                 if !same_live(hub, &s, &st) || st.window_start_seq != window
-                    || !page_disjoint(&st, &combined)
+                    || !Arc::ptr_eq(&st.text_base, &base) || !page_disjoint(&st, disk)
                 {
                     return Err(MESSAGE_GONE.into());
                 }
@@ -1550,10 +1636,26 @@ async fn messages(
                 if !tail.iter().map(|m| &m.id).eq(&ids) {
                     return Err(MESSAGE_GONE.into());
                 }
-                combined.extend_from_slice(tail);
+                disk.extend_from_slice(tail);
+                Ok(())
+            };
+            append_tail(&mut combined)?;
+            let mut msgs = crate::session::page_forward(&combined, 0, combined.len(), limit);
+            if msgs.len() > disk_len {
+                if disk_end != window {
+                    return Err(MESSAGE_GONE.into());
+                }
+                let page = ResidentPage::capture(0, &msgs[disk_len..]);
+                drop(msgs);
+                combined.truncate(disk_len);
+                page.prove(&hub.store, &session_id, window, None).await?;
+                append_tail(&mut combined)?;
+                msgs = crate::session::page_forward(&combined, 0, combined.len(), limit);
+                if !page.matches(0, msgs.get(disk_len..).ok_or(MESSAGE_GONE)?) {
+                    return Err(MESSAGE_GONE.into());
+                }
             }
-            let msgs = crate::session::page_forward(&combined, 0, combined.len(), limit);
-            let actual_end = req_start + msgs.len() as u64;
+            let actual_end = req_start.checked_add(msgs.len() as u64).ok_or(MESSAGE_GONE)?;
             (msgs, req_start, actual_end)
         }
     };
@@ -4138,6 +4240,268 @@ mod tests {
     #[tokio::test]
     async fn mixed_page_checks_prefix_outside_disk_slice() {
         reject_collision(PageRoute::Mixed).await;
+    }
+
+    async fn prefix_page_controls(indexed: bool) {
+        use MessageSource::{Compaction, Human};
+        let (hub, conn) = history_hub(&[
+            ("p", Human, "broken"), ("x", Human, "one"), ("x", Human, "two"),
+            ("d", Human, "disk"), ("c", Compaction, "summary"), ("t", Human, "new"),
+        ]);
+        assert!(hub.store.flush().is_ok());
+        {
+            let db = rusqlite::Connection::open(&hub.store.path).ok().expect("fixture");
+            if !indexed {
+                assert!(db.execute_batch("DROP INDEX messages_id").is_ok());
+            }
+            assert!(matches!(db.execute(
+                "UPDATE messages SET data='{' WHERE session_id='s' AND seq=0", [],
+            ), Ok(1)));
+            assert!(matches!(db.execute(
+                "INSERT INTO messages(session_id,seq,id,data) VALUES('other',0,'u','{')", [],
+            ), Ok(1)));
+        }
+        assert!(history_attach(&hub, &conn).await.start_seq == 4);
+        let s = hub.session("s").expect("live");
+        {
+            let mut st = s.lock();
+            assert!(st.text_base.ambiguous("x") && !st.text_base.ambiguous("p"));
+            st.messages.push(text_row("u", "unsaved"));
+            st.queue.push_back(text_row("q", "queued"));
+            st.handoff_queue = Some(vec![text_row("held", "shadow")].into());
+        }
+        let ask = |req| handle(&hub, &conn, req);
+        let rows = [("d", "disk", true), ("c", "summary", false), ("t", "new", true), ("u", "unsaved", false)];
+        assert!(exact_page(&ask(range_req(3, 7, None)).await, 3, &rows));
+        assert!(exact_page(&ask(range_req(4, 7, None)).await, 4, &rows[1..]));
+        assert!(exact_page(&ask(before_req("u", None)).await, 4, &rows[1..3]));
+        assert!(exact_page(&ask(before_req("c", Some(1))).await, 3, &rows[..1]));
+        for (anchor, seq, alias) in [("d", 2, "history-dup@2"), ("history-dup@2", 1, "history-dup@1"),
+            ("history-dup@1", 0, "history-gap@0")]
+        {
+            let v = ask(before_req(anchor, Some(1))).await.ok().expect("disk anchor");
+            assert!(v["start_seq"] == seq && v["end_seq"] == seq + 1 && v["messages"][0]["id"] == alias);
+        }
+        assert!(page_gone(&ask(before_req("history-gap@2", None)).await));
+        assert!(page_gone(&ask(before_req("held", None)).await));
+        // The damaged column still owns p. Neither a later hit in a batch nor
+        // an occupied anchor with a clean preceding page may be overlooked.
+        s.lock().messages.extend([text_row("p", "plain"), text_row("z", "anchor")]);
+        assert!(page_gone(&ask(range_req(6, 8, None)).await));
+        assert!(page_gone(&ask(before_req("z", Some(3))).await));
+        assert!(page_gone(&ask(before_req("p", Some(1))).await));
+        assert!(page_gone(&ask(range_req(3, 8, None)).await));
+        assert!(exact_page(&ask(range_req(6, 8, Some(0))).await, 6, &rows[3..]));
+        assert!(exact_page(&ask(range_req(7, 7, None)).await, 7, &[]));
+        assert!(exact_page(&ask(range_req(7, 4, None)).await, 7, &[]));
+        let _ = hub.store.close();
+        let _ = std::fs::remove_dir_all(&hub.opts.data_dir);
+    }
+
+    async fn byte_capped_page(route: PageRoute) {
+        let long = "a".repeat(crate::session::PAGE_BYTES);
+        for capped in [true, false] {
+            // Vary d only across fresh imports; the live prefix is immutable.
+            let text = if capped { long.as_str() } else { "short" };
+            let (hub, conn) = page_history(route, text);
+            let _ = history_attach(&hub, &conn).await;
+            let s = hub.session("s").expect("live");
+            let (req, start, safe) = {
+                let mut st = s.lock();
+                let p = text_row("p", "occupied");
+                match route {
+                    PageRoute::Range => {
+                        st.messages.extend([text_row("u", text), p]);
+                        (range_req(3, 5, Some(2)), 3, ("u", text, false))
+                    }
+                    PageRoute::Before => {
+                        st.messages.extend([p, text_row("u", text), text_row("z", "anchor")]);
+                        (before_req("z", Some(2)), 4, ("u", text, false))
+                    }
+                    PageRoute::Mixed => {
+                        st.messages.push(p);
+                        (range_req(1, 5, Some(4)), 1, ("d", text, true))
+                    }
+                }
+            };
+            let reply = handle(&hub, &conn, req).await;
+            if capped {
+                assert!(exact_page(&reply, start, &[safe]));
+            } else {
+                assert!(page_gone(&reply));
+            }
+            let _ = hub.store.close();
+            let _ = std::fs::remove_dir_all(&hub.opts.data_dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn page_proof_tracks_only_returned_residents() {
+        for indexed in [true, false] {
+            prefix_page_controls(indexed).await;
+        }
+        for route in [PageRoute::Range, PageRoute::Before, PageRoute::Mixed] {
+            byte_capped_page(route).await;
+        }
+        let (hub, conn) = page_history(PageRoute::Range, "disk");
+        let _ = history_attach(&hub, &conn).await;
+        let s = hub.session("s").expect("live");
+        let (seq, identical) = hub.store.load_bound("s", "p", Some(1)).ok().flatten().expect("prefix");
+        assert!(seq == 0 && identical.image("p:1:0").is_some_and(|i| !i.is_stub()));
+        s.lock().messages.push(identical);
+        assert!(page_gone(&handle(&hub, &conn, range_req(3, 4, None)).await));
+        {
+            let mut st = s.lock();
+            st.messages.pop();
+            st.messages.extend((0..1001).map(|i| text_row(&format!("n{i}"), "short")));
+        }
+        for (limit, count) in [(Some(0), 1), (Some(1), 1), (None, 100), (Some(u32::MAX), 1000)] {
+            let next = handle(&hub, &conn, range_req(3, u64::MAX, limit)).await.ok().expect("forward");
+            let prev = handle(&hub, &conn, before_req("n1000", limit)).await.ok().expect("backward");
+            assert!(next["start_seq"] == 3 && next["end_seq"] == 3 + count
+                && prev["start_seq"] == 1003 - count && prev["end_seq"] == 1003);
+        }
+        let _ = hub.store.close();
+        let _ = std::fs::remove_dir_all(&hub.opts.data_dir);
+
+        // With W=0 neither direction needs the DB. A supplied anchor wins over a range.
+        let (hub, conn) = history_hub(&[("a", MessageSource::Human, "local")]);
+        assert!(history_attach(&hub, &conn).await.start_seq == 0);
+        hub.session("s").expect("live").lock().messages.push(text_row("z", "anchor"));
+        assert!(hub.store.close().is_ok());
+        let mut req = range_req(1, 2, None);
+        if let Request::Messages { before, .. } = &mut req { *before = Some("z".into()); }
+        for query in [req, range_req(0, 1, None)] {
+            assert!(exact_page(&handle(&hub, &conn, query).await, 0, &[("a", "local", true)]));
+        }
+        let _ = std::fs::remove_dir_all(&hub.opts.data_dir);
+    }
+
+    async fn page_after_io(route: PageRoute) {
+        let (hub, conn) = page_history(route, "disk");
+        let _ = history_attach(&hub, &conn).await;
+        let s = hub.session("s").expect("live");
+        let (window, base, original) = {
+            let mut st = s.lock();
+            st.messages.push(text_row("u", "initial"));
+            if route == PageRoute::Before {
+                st.messages.push(text_row("z", "anchor"));
+            }
+            (st.window_start_seq, st.text_base.clone(), st.messages.clone())
+        };
+        let reset = || {
+            let mut st = s.lock();
+            st.window_start_seq = window;
+            st.text_base = base.clone();
+            st.messages.clone_from(&original);
+            st.queue.clear();
+            st.handoff_queue = None;
+            st.closed = false;
+        };
+        let request = || match route {
+            PageRoute::Range => range_req(2, u64::MAX, None),
+            PageRoute::Before => before_req("z", Some(2)),
+            PageRoute::Mixed => range_req(1, u64::MAX, None),
+        };
+        let pause = || {
+            let (h, c, req) = (hub.clone(), conn.clone(), request());
+            paused("page-prefix-checked", async move { handle(&h, &c, req).await })
+        };
+        let attempt = |change: fn(&mut SessionState)| {
+            reset();
+            let work = pause();
+            change(&mut s.lock());
+            work.finish()
+        };
+        assert!(page_gone(&attempt(|st| st.window_start_seq += 1)));
+        assert!(page_gone(&attempt(|st| st.text_base = crate::store::TextBase::fresh())));
+        assert!(page_gone(&attempt(|st| st.closed = true)));
+        assert!(page_gone(&attempt(|st| st.messages.truncate(2))));
+        assert!(page_gone(&attempt(|st| st.messages[2].id = "p".into())));
+        assert!(page_gone(&attempt(|st| st.messages.swap(1, 2))));
+        assert!(page_gone(&attempt(|st| st.queue.push_back(text_row("u", "duplicate")))));
+        if route == PageRoute::Before {
+            assert!(page_gone(&attempt(|st| st.messages.insert(1, text_row("v", "shift")))));
+            assert!(page_gone(&attempt(|st| {
+                st.handoff_queue = Some(vec![st.messages[3].clone()].into());
+            })));
+        }
+        if route == PageRoute::Mixed {
+            assert!(page_gone(&attempt(|st| st.messages.push(text_row("d", "disk name")))));
+            assert!(page_gone(&attempt(|st| {
+                st.handoff_queue = Some(vec![text_row("d", "shadow")].into());
+            })));
+        }
+
+        let rows = [("d", "disk", true), ("c", "summary", false), ("t", "new", true), ("u", "initial", false)];
+        let (start, offset) = if route == PageRoute::Mixed { (1, 0) } else { (2, 2) };
+        let appended = attempt(|st| st.messages.push(text_row("v", "after")));
+        assert!(exact_page(&appended, start, &rows[offset..]));
+        let updated = attempt(|st| {
+            let Part::Text { text, .. } = &mut st.messages[2].parts[0] else { panic!("text") };
+            *text = "updated".into();
+            st.queue.push_back(text_row("q", "unrelated"));
+            st.handoff_queue = Some(vec![st.messages[2].clone()].into());
+        });
+        let mut expected = rows;
+        expected[3].1 = "updated";
+        assert!(exact_page(&updated, start, &expected[offset..]));
+
+        // A growing body cannot silently drop a previously proven row.
+        reset();
+        let (touch, outside) = if route == PageRoute::Before { (2, 1) } else { (1, 2) };
+        let long = "a".repeat(crate::session::PAGE_BYTES);
+        let work = pause();
+        {
+            let mut st = s.lock();
+            let Part::Text { text, .. } = &mut st.messages[touch].parts[0] else { panic!("text") };
+            text.clone_from(&long);
+        }
+        assert!(page_gone(&work.finish()));
+
+        // Conversely, shortening the touching row would now include unproven p.
+        // The mixed projection must reach t (d alone would never hit this gate).
+        s.lock().messages[outside] = text_row("p", "occupied");
+        let capped = handle(&hub, &conn, request()).await;
+        assert!(match route {
+            PageRoute::Range => exact_page(&capped, 2, &[("t", &long, true)]),
+            PageRoute::Before => exact_page(&capped, 3, &[("u", &long, false)]),
+            PageRoute::Mixed => exact_page(&capped, 1, &[rows[0], rows[1], ("t", &long, true)]),
+        });
+        let work = pause();
+        s.lock().messages[touch] = original[touch].clone();
+        assert!(page_gone(&work.finish()));
+        if route == PageRoute::Mixed {
+            // Even an ID outside the byte cap remains in the disk-read race fence.
+            s.lock().messages[touch] = text_row("t", &long);
+            let work = pause();
+            s.lock().messages[outside] = text_row("v", "other");
+            assert!(page_gone(&work.finish()));
+        }
+
+        reset();
+        let work = pause();
+        let replacement = Session::new(s.info(), original.clone(), Default::default(), false, false);
+        {
+            let mut st = replacement.lock();
+            st.window_start_seq = window;
+            st.text_base = base.clone();
+        }
+        assert!(hub.remove_session("s").is_some_and(|old| Arc::ptr_eq(&old, &s)));
+        hub.insert_session(replacement);
+        assert!(page_gone(&work.finish()));
+        assert!(exact_page(&handle(&hub, &conn, request()).await, start, &rows[offset..]));
+        assert!(hub.store.close().is_ok());
+        assert!(page_gone(&handle(&hub, &conn, request()).await));
+        assert!(exact_page(&handle(&hub, &conn, range_req(1, 1, None)).await, 1, &[]));
+        let _ = std::fs::remove_dir_all(&hub.opts.data_dir);
+    }
+
+    #[tokio::test]
+    async fn page_proof_rechecks_after_io() {
+        for route in [PageRoute::Range, PageRoute::Before, PageRoute::Mixed] {
+            page_after_io(route).await;
+        }
     }
 
     #[tokio::test]
