@@ -4,8 +4,8 @@
 
 mod image_bridge;
 
-pub(crate) use image_bridge::PendingImage;
-use image_bridge::{Direction, ImageBridge};
+pub(crate) use image_bridge::{CappedStr, PendingImage};
+use image_bridge::{Direction, Dispatch, ImageBridge, InspectError, inspect};
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -18,18 +18,20 @@ use axum::response::Response;
 use futures_util::{SinkExt as _, StreamExt as _};
 use ref_client::Ws;
 use serde::{Deserialize, Serialize};
-use tokio::sync::OwnedSemaphorePermit;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::{Instant, MissedTickBehavior};
 use tokio_tungstenite::tungstenite::Error as WsError;
 use tokio_tungstenite::tungstenite::Message as UpMessage;
+use tokio_tungstenite::tungstenite::error::CapacityError;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::protocol::{CloseFrame as UpCloseFrame, WebSocketConfig};
+use tokio_util::sync::CancellationToken;
 
 use crate::channel::{self, BadFrame, Kind, NONCE_LEN, Opener, Sealer};
 use crate::guard::{origin_matches_host, text_response};
 use crate::routes::AppState;
 use crate::token;
-use crate::upstream::UpstreamRequest;
+use crate::upstream::{MAX_UPSTREAM_MESSAGE, UpstreamRequest};
 use crate::ws::{self, BrowserSocket};
 /// Same limit as ref-server applies to client messages (prompts carry pasted images).
 const MAX_BROWSER_MESSAGE: usize = 64 << 20;
@@ -44,6 +46,8 @@ const SHUTDOWN_REASON: &str = "ref-web is shutting down";
 const CLOSE_BAD_MESSAGE: u16 = 4400;
 const CLOSE_KEY_REJECTED: u16 = 4401;
 const CLOSE_HANDSHAKE_TIMEOUT: u16 = 4408;
+const CLOSE_UPSTREAM_LIMIT: u16 = 4413;
+const CLOSE_BUSY: u16 = 4429;
 /// Close reasons are fixed texts: details go to the log, not to a browser that may not know
 /// the key.
 const REASON_BACKEND_UNAVAILABLE: &str = "backend unavailable";
@@ -53,6 +57,13 @@ const REASON_BAD_FRAME: &str = "bad frame";
 const REASON_HANDSHAKE_TIMEOUT: &str = "handshake timed out";
 /// Unauthenticated tunnels at once; more are refused with 503.
 pub const MAX_HANDSHAKES: usize = 16;
+pub const MAX_ACTIVE: usize = 16;
+pub(crate) const FAST_BYTES: usize = 64 << 10;
+pub(crate) const STAGE_TIMEOUT: Duration = Duration::from_secs(10);
+static SLOW_WORK: Semaphore = Semaphore::const_new(2);
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
+const CONTROL_TIMEOUT: Duration = Duration::from_secs(60);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(90);
 /// The handshake messages are tiny.
 const MAX_HANDSHAKE_MESSAGE: usize = 1024;
 /// Pause before a rejected key is answered: limits guessing on one connection.
@@ -88,6 +99,7 @@ fn pre_auth_config() -> WebSocketConfig {
 
 fn post_auth_config() -> WebSocketConfig {
     WebSocketConfig::default()
+        .max_write_buffer_size(MAX_UPSTREAM_MESSAGE + 4096)
         .max_message_size(Some(MAX_BROWSER_MESSAGE))
         .max_frame_size(Some(MAX_BROWSER_MESSAGE))
 }
@@ -108,22 +120,50 @@ pub async fn ws_handler(State(state): State<Arc<AppState>>, req: Request) -> Res
         return text_response(StatusCode::FORBIDDEN, "Forbidden: origin not allowed\n");
     };
     let Ok(permit) = state.handshakes.clone().try_acquire_owned() else {
-        return text_response(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "Too many connections are starting\n",
-        );
+        return unavailable();
     };
-    let (response, pending) = match ws::prepare_upgrade(req, pre_auth_config()) {
+    let upgrade = match ws::prepare_upgrade(req, pre_auth_config()) {
         Ok(pair) => pair,
         Err((status, message)) => return text_response(status, message),
     };
-    let tunnels = state.tunnels.clone();
-    tunnels.spawn(async move {
-        if let Some(browser) = pending.finish().await {
-            tunnel(state, browser, permit, origin).await;
+    register_upgrade(state, upgrade, permit, origin)
+}
+
+fn unavailable() -> Response {
+    text_response(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "Too many connections are starting\n",
+    )
+}
+
+fn register_upgrade(
+    state: Arc<AppState>,
+    (response, pending): (Response, ws::PendingUpgrade),
+    permit: OwnedSemaphorePermit,
+    origin: String,
+) -> Response {
+    let tab = state.clone();
+    let task = async move {
+        if let Some(browser) = wait_upgrade(&tab.shutdown, pending.finish()).await {
+            tunnel(tab, browser, permit, origin).await;
         }
-    });
-    response
+    };
+    if state.tunnels.try_spawn(&state.shutdown, task) {
+        response
+    } else {
+        unavailable()
+    }
+}
+
+async fn wait_upgrade(
+    shutdown: &CancellationToken,
+    finish: impl Future<Output = Option<BrowserSocket>>,
+) -> Option<BrowserSocket> {
+    tokio::select! {
+        biased;
+        _ = shutdown.cancelled() => None,
+        browser = finish => browser,
+    }
 }
 
 /// What sealed frame 0 tells the page (it replaces the former `GET /api/info`).
@@ -172,6 +212,7 @@ enum ControlOutcome {
     BrowserClosed,
     BadFrame,
     Shutdown,
+    ShutdownWritingBrowser,
 }
 
 fn seal_control(sealer: &mut Sealer, response: &ControlResponse) -> UpMessage {
@@ -239,14 +280,20 @@ async fn await_upstream_request(
     let mut last_heard = Instant::now();
     loop {
         tokio::select! {
+            biased;
             _ = state.shutdown.cancelled() => return ControlOutcome::Shutdown,
             _ = ticker.tick() => {
                 if last_heard.elapsed() >= heartbeat.pong_timeout {
                     tracing::debug!("browser went silent before connect_upstream, dropping it");
                     return ControlOutcome::BrowserClosed;
                 }
-                if !send_to_browser(browser, UpMessage::Ping(Bytes::new()), heartbeat).await {
-                    return ControlOutcome::BrowserClosed;
+                let ping = UpMessage::Ping(Bytes::new());
+                if let Err(stop) = send_to_browser(browser, ping, state).await {
+                    return match stop {
+                        WriteStop::Cancelled { started: false } => ControlOutcome::Shutdown,
+                        WriteStop::Cancelled { started: true } => ControlOutcome::ShutdownWritingBrowser,
+                        WriteStop::Io | WriteStop::TimedOut => ControlOutcome::BrowserClosed,
+                    };
                 }
             }
             frame = browser.recv() => {
@@ -279,11 +326,9 @@ async fn tunnel(
     handshake_slot: OwnedSemaphorePermit,
     origin: String,
 ) {
-    let Some((mut sealer, mut opener, readonly)) = authenticate(&state, &mut browser).await else {
+    let Some((mut sealer, opener, readonly)) = authenticate(&state, &mut browser).await else {
         return;
     };
-    drop(handshake_slot);
-    browser.set_config(|config| *config = post_auth_config());
 
     let client_cwd = if readonly {
         String::new()
@@ -292,7 +337,7 @@ async fn tunnel(
     };
     let info = Info {
         version: ref_proto::APP_VERSION,
-        cwd: client_cwd.clone(),
+        cwd: client_cwd,
         mock: state.upstream.is_mock(),
         cli_server: state.upstream.is_cli_server(),
         channel_control: true,
@@ -301,14 +346,37 @@ async fn tunnel(
     };
     let info = serde_json::to_vec(&info).expect("plain data serialises");
     let frame_zero = UpMessage::Binary(sealer.seal(Kind::Text, &info).into());
-    if !send_to_browser(&mut browser, frame_zero, state.heartbeat).await {
+    if let Err(stop) = send_to_browser(&mut browser, frame_zero, &state).await {
+        stop.close_if_unstarted(&mut browser).await;
         return;
     }
+    let Ok(active) = state.active.clone().try_acquire_owned() else {
+        close_browser(&mut browser, CLOSE_BUSY, "bridge busy").await;
+        return;
+    };
+    drop(handshake_slot);
+    admitted(state, browser, origin, readonly, sealer, opener).await;
+    // The inner future (including both sockets) has already been dropped.
+    drop(active);
+}
 
-    let request = match await_upstream_request(&state, &mut browser, &mut opener).await {
+async fn admitted(
+    state: Arc<AppState>,
+    mut browser: BrowserSocket,
+    origin: String,
+    readonly: bool,
+    mut sealer: Sealer,
+    mut opener: Opener,
+) {
+    browser.set_config(|config| *config = post_auth_config());
+    let control = await_upstream_request(&state, &mut browser, &mut opener);
+    let Ok(control) = tokio::time::timeout(CONTROL_TIMEOUT, control).await else {
+        return;
+    };
+    let request = match control {
         ControlOutcome::Request(req) => Ok(req),
         ControlOutcome::InvalidTarget => Err("Expected a ws:// or wss:// URL and separate token."),
-        ControlOutcome::BrowserClosed => return,
+        ControlOutcome::BrowserClosed | ControlOutcome::ShutdownWritingBrowser => return,
         ControlOutcome::BadFrame => {
             close_browser(&mut browser, CLOSE_BAD_MESSAGE, REASON_BAD_FRAME).await;
             return;
@@ -341,10 +409,13 @@ async fn tunnel(
         }
     };
     let upstream = tokio::select! {
-        r = connect_fut => r,
+        biased;
         _ = state.shutdown.cancelled() => {
             close_browser(&mut browser, CLOSE_GOING_AWAY, SHUTDOWN_REASON).await;
             return;
+        }
+        r = tokio::time::timeout(CONNECT_TIMEOUT, connect_fut) => {
+            r.unwrap_or(Err(REASON_BACKEND_UNAVAILABLE))
         }
     };
     let mut upstream = match upstream {
@@ -352,7 +423,10 @@ async fn tunnel(
         Err(error) => {
             tracing::warn!("backend connection failed: {error}");
             let err_frame = seal_control(&mut sealer, &ControlResponse::UpstreamError { error });
-            let _ = send_to_browser(&mut browser, err_frame, state.heartbeat).await;
+            if let Err(stop) = send_to_browser(&mut browser, err_frame, &state).await {
+                stop.close_if_unstarted(&mut browser).await;
+                return;
+            }
             close_browser(
                 &mut browser,
                 CLOSE_BACKEND_UNAVAILABLE,
@@ -364,10 +438,16 @@ async fn tunnel(
     };
     let ready = seal_control(
         &mut sealer,
-        &ControlResponse::UpstreamReady { cwd: client_cwd },
+        &ControlResponse::UpstreamReady {
+            cwd: if readonly {
+                String::new()
+            } else {
+                state.cwd.clone()
+            },
+        },
     );
-    if !send_to_browser(&mut browser, ready, state.heartbeat).await {
-        close_upstream(&mut upstream).await;
+    if let Err(stop) = send_to_browser(&mut browser, ready, &state).await {
+        finish(&mut browser, &mut upstream, stop.writing_browser()).await;
         return;
     }
     let mut images = ImageBridge::new(state.images.clone(), origin, readonly);
@@ -375,7 +455,7 @@ async fn tunnel(
         &state,
         &mut browser,
         &mut upstream,
-        &mut sealer,
+        sealer,
         &mut opener,
         &mut images,
     )
@@ -384,14 +464,18 @@ async fn tunnel(
     drop(images);
     finish(&mut browser, &mut upstream, ended).await;
 }
+
 async fn finish(browser: &mut BrowserSocket, upstream: &mut Ws, ended: Ended) {
     match ended {
-        Ended::BrowserClosed => {
+        Ended::BrowserClosed | Ended::ShutdownWritingBrowser => {
             close_upstream(upstream).await;
         }
         Ended::BadFrame => {
             close_upstream(upstream).await;
             close_browser(browser, CLOSE_BAD_MESSAGE, REASON_BAD_FRAME).await;
+        }
+        Ended::UpstreamLimit => {
+            close_browser(browser, CLOSE_UPSTREAM_LIMIT, "upstream limit").await;
         }
         Ended::UpstreamClosed(close) => {
             let (code, reason) = close.unwrap_or((
@@ -402,6 +486,9 @@ async fn finish(browser: &mut BrowserSocket, upstream: &mut Ws, ended: Ended) {
         }
         Ended::Shutdown => {
             close_upstream(upstream).await;
+            close_browser(browser, CLOSE_GOING_AWAY, SHUTDOWN_REASON).await;
+        }
+        Ended::ShutdownWritingUpstream => {
             close_browser(browser, CLOSE_GOING_AWAY, SHUTDOWN_REASON).await;
         }
     }
@@ -422,12 +509,21 @@ async fn authenticate(
     state: &AppState,
     browser: &mut BrowserSocket,
 ) -> Option<(Sealer, Opener, bool)> {
+    let mut writing_hello = false;
     let outcome = tokio::select! {
-        r = tokio::time::timeout(state.handshake_timeout, handshake(state, browser)) => r,
-        _ = state.shutdown.cancelled() => {
-            close_browser(browser, CLOSE_GOING_AWAY, SHUTDOWN_REASON).await;
-            return None;
-        }
+        biased;
+        _ = state.shutdown.cancelled() => None,
+        r = tokio::time::timeout(
+            state.handshake_timeout,
+            handshake(state, browser, &mut writing_hello),
+        ) => Some(r),
+    };
+    if writing_hello {
+        return None;
+    }
+    let Some(outcome) = outcome else {
+        close_browser(browser, CLOSE_GOING_AWAY, SHUTDOWN_REASON).await;
+        return None;
     };
     match outcome {
         Ok(Ok(channel)) => return Some(channel),
@@ -449,13 +545,16 @@ async fn authenticate(
 async fn handshake(
     state: &AppState,
     browser: &mut BrowserSocket,
+    writing_hello: &mut bool,
 ) -> Result<(Sealer, Opener, bool), Reject> {
     let sn = token::random_bytes::<NONCE_LEN>();
     let hello = channel::hello_json(state.key.salt(), &sn);
+    *writing_hello = true;
     browser
         .send(UpMessage::text(hello))
         .await
         .map_err(|_| Reject::Gone)?;
+    *writing_hello = false;
     let auth = loop {
         match browser.recv().await {
             Some(Ok(UpMessage::Text(text))) if text.len() <= MAX_HANDSHAKE_MESSAGE => break text,
@@ -488,7 +587,231 @@ enum Ended {
     BadFrame,
     /// The close code and reason the backend sent, if any.
     UpstreamClosed(Option<(u16, String)>),
+    UpstreamLimit,
     Shutdown,
+    ShutdownWritingUpstream,
+    ShutdownWritingBrowser,
+}
+
+impl From<InspectError> for Ended {
+    fn from(error: InspectError) -> Self {
+        match error {
+            InspectError::BadFrame => Self::BadFrame,
+            InspectError::Limit => Self::UpstreamLimit,
+        }
+    }
+}
+
+/// Liveness is independent of the browser and of individual RPC deadlines.
+/// A matching Pong may interleave with fragments; this is not a FIN deadline.
+pub(crate) struct Probe {
+    serial: u64,
+    last_data: Instant,
+    outstanding: Option<(u64, Instant)>,
+}
+
+impl Probe {
+    pub(crate) fn new(now: Instant) -> Self {
+        Self {
+            serial: 0,
+            last_data: now,
+            outstanding: None,
+        }
+    }
+
+    pub(crate) fn due(&self) -> Instant {
+        match self.outstanding {
+            None => self.last_data + Heartbeat::DEFAULT.ping_interval,
+            Some((_, sent)) => sent + Heartbeat::DEFAULT.pong_timeout,
+        }
+    }
+
+    pub(crate) fn tick(&mut self, now: Instant) -> Result<UpMessage, ()> {
+        if self.outstanding.is_some() {
+            return Err(());
+        }
+        self.serial = self.serial.wrapping_add(1);
+        self.outstanding = Some((self.serial, now));
+        Ok(UpMessage::Ping(self.serial.to_be_bytes().to_vec().into()))
+    }
+
+    pub(crate) fn received(&mut self, msg: &UpMessage, now: Instant) {
+        let matched = matches!(
+            (msg, self.outstanding),
+            (UpMessage::Pong(data), Some((serial, _))) if data.as_ref() == serial.to_be_bytes()
+        );
+        if matched || msg.is_text() || msg.is_binary() {
+            self.last_data = now;
+            self.outstanding = None;
+        }
+    }
+}
+
+/// Acquire before spawning, not inside the blocking pool. Cancellation cannot
+/// free a slot while the detached worker is still retaining a message.
+pub(crate) async fn slow<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, BadFrame> {
+    let permit = SLOW_WORK.acquire().await.map_err(|_| BadFrame)?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        work()
+    })
+    .await
+    .map_err(|_| BadFrame)
+}
+
+struct PumpHeart {
+    ticker: tokio::time::Interval,
+    last_heard: Instant,
+    deferred: Option<UpMessage>,
+}
+
+impl PumpHeart {
+    async fn ping(&self, browser: &mut BrowserSocket, state: &AppState) -> Result<(), Ended> {
+        if self.last_heard.elapsed() >= state.heartbeat.pong_timeout {
+            return Err(Ended::BrowserClosed);
+        }
+        send_to_browser(browser, UpMessage::Ping(Bytes::new()), state)
+            .await
+            .map_err(WriteStop::writing_browser)
+    }
+}
+
+fn stage_deadline(images: &ImageBridge) -> Instant {
+    let end = Instant::now() + STAGE_TIMEOUT;
+    images
+        .nearest_deadline()
+        .map_or(end, |(t, _)| end.min(t.into()))
+}
+
+async fn await_stage<T>(
+    browser: &mut BrowserSocket,
+    state: &AppState,
+    wait: impl Future<Output = Result<T, BadFrame>>,
+    heart: &mut PumpHeart,
+    deadline: Instant,
+    observer_unconfirmed: bool,
+) -> Result<T, Ended> {
+    tokio::pin!(wait);
+    loop {
+        tokio::select! {
+            biased;
+            _ = state.shutdown.cancelled() => return Err(Ended::Shutdown),
+            _ = tokio::time::sleep_until(deadline) => return Err(Ended::UpstreamLimit),
+            result = &mut wait => return result.map_err(|_| Ended::BadFrame),
+            _ = heart.ticker.tick() => {
+                tokio::time::timeout_at(deadline, heart.ping(browser, state))
+                    .await.map_err(|_| Ended::BrowserClosed)??;
+            }
+            frame = browser.recv(), if heart.deferred.is_none() => {
+                heart.last_heard = Instant::now();
+                match frame {
+                    Some(Ok(UpMessage::Ping(_) | UpMessage::Pong(_))) => {}
+                    Some(Ok(UpMessage::Close(_))) | None | Some(Err(_)) => {
+                        return Err(Ended::BrowserClosed);
+                    }
+                    Some(Ok(_)) if observer_unconfirmed => return Err(Ended::BadFrame),
+                    Some(Ok(message)) => heart.deferred = Some(message),
+                }
+            }
+        }
+    }
+}
+
+async fn upstream_reply(
+    state: &AppState,
+    browser: &mut BrowserSocket,
+    images: &mut ImageBridge,
+    heart: &mut PumpHeart,
+    message: UpMessage,
+) -> Result<Option<UpMessage>, Ended> {
+    let dispatch = images.begin_response(message).map_err(|_| Ended::BadFrame)?;
+    match dispatch {
+        Dispatch::Done(reply) => Ok(reply),
+        Dispatch::Inspect {
+            message,
+            observer_hello,
+        } => {
+            let inspected = if message.len() > FAST_BYTES {
+                await_stage(
+                    browser,
+                    state,
+                    slow(move || inspect(message, observer_hello)),
+                    heart,
+                    stage_deadline(images),
+                    observer_hello,
+                )
+                .await??
+            } else {
+                inspect(message, observer_hello)?
+            };
+            Ok(images.apply(inspected)?)
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum WriteStop {
+    Cancelled { started: bool },
+    TimedOut,
+    Io,
+}
+
+impl WriteStop {
+    fn writing_upstream(self) -> Ended {
+        match self {
+            Self::Cancelled { started: false } => Ended::Shutdown,
+            Self::Cancelled { started: true } => Ended::ShutdownWritingUpstream,
+            Self::TimedOut | Self::Io => Ended::UpstreamClosed(None),
+        }
+    }
+
+    fn writing_browser(self) -> Ended {
+        match self {
+            Self::Cancelled { started: false } => Ended::Shutdown,
+            Self::Cancelled { started: true } => Ended::ShutdownWritingBrowser,
+            Self::TimedOut | Self::Io => Ended::BrowserClosed,
+        }
+    }
+
+    async fn close_if_unstarted(self, browser: &mut BrowserSocket) {
+        if let Self::Cancelled { started: false } = self {
+            close_browser(browser, CLOSE_GOING_AWAY, SHUTDOWN_REASON).await;
+        }
+    }
+}
+
+async fn write_until(
+    shutdown: &CancellationToken,
+    deadline: Instant,
+    send: impl Future<Output = Result<(), WsError>>,
+) -> Result<(), WriteStop> {
+    // Even the first poll may have buffered a frame awaiting flush.
+    let mut started = false;
+    let result = tokio::select! {
+        biased;
+        _ = shutdown.cancelled() => None,
+        _ = tokio::time::sleep_until(deadline) => Some(Err(WriteStop::TimedOut)),
+        result = async {
+            started = true;
+            send.await
+        } => Some(result.map_err(|_| WriteStop::Io)),
+    };
+    result.unwrap_or(Err(WriteStop::Cancelled { started }))
+}
+
+async fn send_upstream(
+    state: &AppState,
+    upstream: &mut Ws,
+    message: UpMessage,
+) -> Result<(), WriteStop> {
+    write_until(
+        &state.shutdown,
+        Instant::now() + state.heartbeat.pong_timeout,
+        upstream.send(message),
+    )
+    .await
 }
 
 /// Copies frames both ways until one side ends. Pings from either side are answered by
@@ -497,7 +820,7 @@ async fn pump(
     state: &AppState,
     browser: &mut BrowserSocket,
     upstream: &mut Ws,
-    sealer: &mut Sealer,
+    mut sealer: Sealer,
     opener: &mut Opener,
     images: &mut ImageBridge,
 ) -> Ended {
@@ -507,34 +830,79 @@ async fn pump(
         heartbeat.ping_interval,
     );
     ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    let mut last_heard = Instant::now();
+    let mut heart = PumpHeart {
+        ticker,
+        last_heard: Instant::now(),
+        deferred: None,
+    };
+    let mut probe = Probe::new(Instant::now());
     loop {
-        let reply = tokio::select! {
-            _ = state.shutdown.cancelled() => return Ended::Shutdown,
-            _ = ticker.tick() => {
-                if last_heard.elapsed() >= heartbeat.pong_timeout {
-                    tracing::debug!("browser went silent, dropping it");
-                    return Ended::BrowserClosed;
-                }
-                if !send_to_browser(browser, UpMessage::Ping(Bytes::new()), heartbeat).await {
-                    return Ended::BrowserClosed;
-                }
-                continue;
-            }
-            frame = browser.recv() => {
-                let message = match frame {
-                    Some(Ok(UpMessage::Close(_))) | None => return Ended::BrowserClosed,
-                    Some(Err(e)) => {
-                        tracing::debug!("browser read failed: {e}");
-                        return Ended::BrowserClosed;
+        if state.shutdown.is_cancelled() {
+            return Ended::Shutdown;
+        }
+        // A deferred browser frame is next, before polling either peer or the jobs.
+        // The bounded ordinary-id table only survives a successful upstream
+        // write. Its final reply is complete data and resets any old probe.
+        let probing = !images.awaiting_rpc();
+        let direction = if let Some(message) = heart.deferred.take() {
+            Direction::Upstream(message)
+        } else {
+            tokio::select! {
+                _ = state.shutdown.cancelled() => return Ended::Shutdown,
+                _ = heart.ticker.tick() => {
+                    if let Err(ended) = heart.ping(browser, state).await {
+                        return ended;
                     }
-                    Some(Ok(message)) => message,
-                };
-                // Any frame shows the tab is alive; a large upload can queue its pong.
-                last_heard = Instant::now();
-                if matches!(message, UpMessage::Pong(_)) {
                     continue;
                 }
+                _ = tokio::time::sleep_until(probe.due()), if probing => {
+                    let Ok(ping) = probe.tick(Instant::now()) else {
+                        return Ended::UpstreamClosed(None);
+                    };
+                    if let Err(stop) = send_upstream(state, upstream, ping).await {
+                        return stop.writing_upstream();
+                    }
+                    continue;
+                }
+                frame = browser.recv() => {
+                    heart.last_heard = Instant::now();
+                    match frame {
+                        Some(Ok(UpMessage::Close(_))) | None | Some(Err(_)) => {
+                            return Ended::BrowserClosed;
+                        }
+                        Some(Ok(message)) => Direction::Upstream(message),
+                    }
+                }
+                frame = upstream.next() => {
+                    let message = match frame {
+                        Some(Ok(UpMessage::Close(close))) => {
+                            return Ended::UpstreamClosed(close.map(close_code_and_reason));
+                        }
+                        Some(Ok(message)) => message,
+                        Some(Err(WsError::Capacity(CapacityError::MessageTooLong { .. }))) => {
+                            return Ended::UpstreamLimit;
+                        }
+                        _ => return Ended::UpstreamClosed(None),
+                    };
+                    probe.received(&message, Instant::now());
+                    if !message.is_binary() && !message.is_text() {
+                        continue;
+                    }
+                    match upstream_reply(state, browser, images, &mut heart, message).await {
+                        Ok(Some(reply)) => Direction::Browser(reply),
+                        Ok(None) => continue,
+                        Err(ended) => return ended,
+                    }
+                }
+                reply = images.completed() => match reply {
+                    Ok(reply) => Direction::Browser(reply),
+                    Err(BadFrame) => return Ended::BadFrame,
+                },
+            }
+        };
+        let reply = match direction {
+            Direction::Browser(reply) => reply,
+            Direction::Upstream(message) => {
                 let forward = match to_upstream(opener, message) {
                     Ok(Some(forward)) => forward,
                     Ok(None) => continue,
@@ -544,72 +912,64 @@ async fn pump(
                     Err(BadFrame) => return Ended::BadFrame,
                     Ok(Direction::Browser(reply)) => reply,
                     Ok(Direction::Upstream(request)) => {
-                        let send = tokio::time::timeout(heartbeat.pong_timeout, upstream.send(request));
-                        if !matches!(send.await, Ok(Ok(()))) {
-                            tracing::debug!("backend write failed or timed out");
-                            return Ended::UpstreamClosed(None);
+                        if let Err(stop) = send_upstream(state, upstream, request).await {
+                            return stop.writing_upstream();
                         }
                         continue;
                     }
                 }
             }
-            frame = upstream.next() => {
-                let message = match frame {
-                    Some(Ok(UpMessage::Close(close))) => {
-                        return Ended::UpstreamClosed(close.map(close_code_and_reason));
-                    }
-                    Some(Ok(UpMessage::Ping(_) | UpMessage::Pong(_))) => continue,
-                    Some(Ok(message)) => message,
-                    Some(Err(_)) => {
-                        tracing::debug!("backend read failed");
-                        return Ended::UpstreamClosed(None);
-                    }
-                    None => return Ended::UpstreamClosed(None),
-                };
-                match images.response(message) {
-                    Ok(Some(message)) => message,
-                    Ok(None) => continue,
-                    Err(BadFrame) => return Ended::BadFrame,
+        };
+        if state.shutdown.is_cancelled() {
+            return Ended::Shutdown;
+        }
+        let wire = if reply.len() > FAST_BYTES {
+            let work = slow(move || {
+                let wire = to_browser(&mut sealer, reply);
+                (sealer, wire)
+            });
+            match await_stage(
+                browser,
+                state,
+                work,
+                &mut heart,
+                stage_deadline(images),
+                images.awaiting_observer_hello(),
+            )
+            .await
+            {
+                Ok((next, wire)) => {
+                    sealer = next;
+                    wire
                 }
+                Err(ended) => return ended,
             }
-            reply = images.completed() => match reply {
-                Ok(reply) => reply,
-                Err(BadFrame) => return Ended::BadFrame,
-            },
+        } else {
+            to_browser(&mut sealer, reply)
         };
-        let Some(wire) = to_browser(sealer, reply) else {
-            continue;
-        };
-        if !send_to_browser(browser, wire, heartbeat).await {
-            return Ended::BrowserClosed;
+        if let Some(wire) = wire
+            && let Err(stop) = send_to_browser(browser, wire, state).await
+        {
+            return stop.writing_browser();
         }
     }
 }
 
-/// False when the tab is gone or does not take the frame within the pong timeout (its
-/// receive buffer is full). Waiting longer would also stop the pings.
 async fn send_to_browser(
     browser: &mut BrowserSocket,
     message: UpMessage,
-    heartbeat: Heartbeat,
-) -> bool {
-    match tokio::time::timeout(heartbeat.pong_timeout, browser.send(message)).await {
-        Ok(Ok(())) => true,
-        Ok(Err(e)) => {
-            tracing::debug!("browser is gone: {e}");
-            false
-        }
-        Err(_) => {
-            tracing::debug!("browser does not take data, dropping it");
-            false
-        }
-    }
+    state: &AppState,
+) -> Result<(), WriteStop> {
+    write_until(
+        &state.shutdown,
+        Instant::now() + state.heartbeat.pong_timeout,
+        browser.send(message),
+    )
+    .await
 }
 
 async fn close_upstream(upstream: &mut Ws) {
-    if upstream.close(None).await.is_err() {
-        tracing::debug!("cannot close the backend connection");
-    }
+    let _ = tokio::time::timeout(CLOSE_TIMEOUT, upstream.close(None)).await;
 }
 
 /// Opens what the browser sent. After the handshake every data message is a sealed binary one.
@@ -641,7 +1001,14 @@ fn to_browser(sealer: &mut Sealer, message: UpMessage) -> Option<UpMessage> {
 }
 
 fn close_code_and_reason(close: UpCloseFrame) -> (u16, String) {
-    (u16::from(close.code), close.reason.to_string())
+    match u16::from(close.code) {
+        CLOSE_BAD_MESSAGE | CLOSE_KEY_REJECTED | CLOSE_HANDSHAKE_TIMEOUT | CLOSE_UPSTREAM_LIMIT
+        | CLOSE_BUSY => (
+            CLOSE_BACKEND_UNAVAILABLE,
+            REASON_BACKEND_UNAVAILABLE.to_owned(),
+        ),
+        code => (code, close.reason.to_string()),
+    }
 }
 
 async fn close_browser(browser: &mut BrowserSocket, code: u16, reason: &str) {
@@ -656,9 +1023,7 @@ async fn close_browser(browser: &mut BrowserSocket, code: u16, reason: &str) {
         code: CloseCode::from(code),
         reason: reason.into(),
     };
-    if let Err(e) = browser.send(UpMessage::Close(Some(frame))).await {
-        tracing::debug!("cannot send the close frame to the browser: {e}");
-    }
+    let _ = tokio::time::timeout(CLOSE_TIMEOUT, browser.send(UpMessage::Close(Some(frame)))).await;
 }
 
 #[cfg(test)]
@@ -667,15 +1032,16 @@ mod tests {
     use crate::channel::{SALT_LEN, auth_json, parse_hello};
     use crate::guard::HostPolicy;
     use crate::key::Key;
+    use crate::routes::TunnelGroup;
     use crate::upstream::Upstream;
     use axum::Router;
     use axum::routing::get;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, DuplexStream};
     use tokio::net::TcpListener;
-    use tokio::sync::{Semaphore, oneshot};
+    use tokio::sync::oneshot;
     use tokio::time::timeout;
     use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
-    use tokio_util::sync::CancellationToken;
-    use tokio_util::task::TaskTracker;
+    use tokio_tungstenite::tungstenite::handshake::client::Request as ClientRequest;
 
     const TEST_HEARTBEAT: Heartbeat = Heartbeat {
         ping_interval: Duration::from_millis(50),
@@ -740,21 +1106,26 @@ mod tests {
 
     const TEST_KEY: &str = "a key for the tunnel tests";
 
-    /// Serves the tunnel route alone; returns the page address.
-    async fn serve_tunnel(upstream_url: String) -> String {
-        let state = Arc::new(AppState {
+    fn test_state(upstream_url: String) -> AppState {
+        AppState {
             key: Key::new(TEST_KEY.to_string(), [3; SALT_LEN]),
             images: Arc::new(crate::image_get::ImageStore::new()),
             observer_key: None,
             handshakes: Arc::new(Semaphore::new(MAX_HANDSHAKES)),
+            active: Arc::new(Semaphore::new(MAX_ACTIVE)),
             handshake_timeout: HANDSHAKE_TIMEOUT,
             hosts: HostPolicy::new(LOOPBACK, 0, false),
             cwd: "/tmp/ref-web-tunnel-test".to_string(),
             upstream: Upstream::explicit(upstream_url, None, None),
             heartbeat: TEST_HEARTBEAT,
             shutdown: CancellationToken::new(),
-            tunnels: TaskTracker::new(),
-        });
+            tunnels: TunnelGroup::new(),
+        }
+    }
+
+    /// Serves the tunnel route alone; returns the page address.
+    async fn serve_tunnel(upstream_url: String) -> String {
+        let state = Arc::new(test_state(upstream_url));
         let app = Router::new()
             .route("/ws", get(ws_handler))
             .with_state(state);
@@ -820,6 +1191,910 @@ mod tests {
             }
         }
         (tab, sealer)
+    }
+
+    #[test]
+    fn probe_requires_complete_data_or_a_matching_pong() {
+        let start = Instant::now();
+        let mut probe = Probe::new(start);
+        let ping = probe.tick(probe.due()).unwrap();
+        let deadline = probe.due();
+        probe.received(&UpMessage::Pong(Bytes::new()), deadline);
+        probe.received(&ping, deadline);
+        assert_eq!(probe.due(), deadline);
+        let UpMessage::Ping(bytes) = ping else {
+            unreachable!()
+        };
+        probe.received(&UpMessage::Pong(bytes.clone()), deadline);
+        assert!(probe.due() > deadline);
+        probe.tick(probe.due()).unwrap();
+        probe.received(&UpMessage::text("done"), probe.due());
+        probe.tick(probe.due()).unwrap();
+        let resumed = probe.due();
+        probe.received(&UpMessage::Pong(bytes), resumed);
+        assert_eq!(probe.due(), resumed);
+        assert!(probe.tick(probe.due()).is_err());
+        for code in [4400_u16, 4401, 4408, 4413, 4429] {
+            let close = UpCloseFrame {
+                code: CloseCode::from(code),
+                reason: "not from bridge".into(),
+            };
+            assert_eq!(close_code_and_reason(close).0, 1011);
+        }
+    }
+
+    async fn check_write_priority() {
+        let stop = CancellationToken::new();
+        stop.cancel();
+        let never = async { panic!("polled after cancellation") };
+        let result = write_until(&stop, Instant::now() - WAIT, never).await;
+        assert_eq!(result, Err(WriteStop::Cancelled { started: false }));
+        let stop = CancellationToken::new();
+        let ready = std::future::ready(Ok(()));
+        let result = write_until(&stop, Instant::now() - WAIT, ready).await;
+        assert_eq!(result, Err(WriteStop::TimedOut));
+
+        let stop = CancellationToken::new();
+        let (started, pending) = oneshot::channel();
+        let (release, resume) = oneshot::channel();
+        let send = async {
+            started.send(()).unwrap();
+            resume.await.unwrap();
+            panic!("resumed a cancelled write");
+        };
+        let cancel = async {
+            pending.await.unwrap();
+            release.send(()).unwrap();
+            stop.cancel();
+        };
+        let (_, result) = tokio::join!(cancel, write_until(&stop, Instant::now() + WAIT, send));
+        assert_eq!(result, Err(WriteStop::Cancelled { started: true }));
+
+        let stop = CancellationToken::new();
+        let io = async { Err(WsError::Io(std::io::ErrorKind::BrokenPipe.into())) };
+        let failure = write_until(&stop, Instant::now() + WAIT, io).await;
+        stop.cancel();
+        assert_eq!(failure, Err(WriteStop::Io));
+        let result = write_until(
+            &CancellationToken::new(),
+            Instant::now(),
+            std::future::pending(),
+        )
+        .await;
+        assert_eq!(result, Err(WriteStop::TimedOut));
+        assert!(matches!(
+            WriteStop::TimedOut.writing_upstream(),
+            Ended::UpstreamClosed(None)
+        ));
+        assert!(matches!(WriteStop::Io.writing_browser(), Ended::BrowserClosed));
+    }
+
+    type TestPipe = tokio::io::Join<tokio::io::DuplexStream, tokio::io::DuplexStream>;
+    type TestPage = tokio_tungstenite::WebSocketStream<TestPipe>;
+
+    fn upgrade_request() -> ClientRequest {
+        let mut request = format!("ws://{LOOPBACK}/ws").into_client_request().unwrap();
+        request
+            .headers_mut()
+            .insert(ORIGIN, format!("http://{LOOPBACK}").parse().unwrap());
+        request
+    }
+
+    async fn narrow_client(
+        request: ClientRequest,
+        mut down_read: DuplexStream,
+        up_write: DuplexStream,
+    ) -> Result<TestPage, WsError> {
+        // Tungstenite rejects a handshake split into too many tiny reads.
+        // Coalesce only the HTTP head; leave even the first WS byte in the
+        // real one-byte pipe so it still blocks the server's frame write.
+        let (head_read, mut head_write) = tokio::io::duplex(PRE_AUTH_BUFFER);
+        let client = tokio_tungstenite::client_async(request, tokio::io::join(head_read, up_write));
+        let relay = async move {
+            let mut head = Vec::with_capacity(PRE_AUTH_BUFFER);
+            loop {
+                head.push(down_read.read_u8().await?);
+                if head.ends_with(b"\r\n\r\n") {
+                    head_write.write_all(&head).await?;
+                    return Ok(down_read);
+                }
+                if head.len() == PRE_AUTH_BUFFER {
+                    return Err(WsError::Io(std::io::ErrorKind::InvalidData.into()));
+                }
+            }
+        };
+        let ((mut page, _response), down_read) = tokio::try_join!(client, relay)?;
+        *page.get_mut().reader_mut() = down_read;
+        Ok(page)
+    }
+
+    async fn test_upgrade<F>(
+        window: usize,
+        handler: impl Fn(Request) -> F + Send + 'static,
+    ) -> Result<TestPage, WsError>
+    where
+        F: Future<Output = Response> + Send + 'static,
+    {
+        let (up_read, up_write) = tokio::io::duplex(FAST_BYTES);
+        let (down_read, down_write) = tokio::io::duplex(window);
+        let server = tokio::io::join(up_read, down_write);
+        tokio::spawn(async move {
+            let service = hyper::service::service_fn(move |req: Request<hyper::body::Incoming>| {
+                let response = handler(req.map(|_| axum::body::Body::empty()));
+                async move { Ok::<_, std::convert::Infallible>(response.await) }
+            });
+            hyper::server::conn::http1::Builder::new()
+                .serve_connection(hyper_util::rt::TokioIo::new(server), service)
+                .with_upgrades()
+                .await
+                .unwrap();
+        });
+        let request = upgrade_request();
+        if window == 1 {
+            return narrow_client(request, down_read, up_write).await;
+        }
+        let client = tokio::io::join(down_read, up_write);
+        tokio_tungstenite::client_async(request, client)
+            .await
+            .map(|(page, _)| page)
+    }
+
+    // A single byte of any server frame (even Ping) proves the write is pending.
+    async fn narrow_page(state: Arc<AppState>) -> TestPage {
+        test_upgrade(1, move |req| ws_handler(State(state.clone()), req))
+            .await
+            .unwrap()
+    }
+
+    async fn sealed_reply(page: &mut TestPage, opener: &mut Opener) -> serde_json::Value {
+        let UpMessage::Binary(wire) = page.next().await.unwrap().unwrap() else {
+            panic!("expected sealed reply");
+        };
+        serde_json::from_slice(&opener.open(&wire).unwrap().1).unwrap()
+    }
+
+    async fn narrow_pump(state: &Arc<AppState>) -> (TestPage, Sealer, Opener) {
+        let mut page = narrow_page(state.clone()).await;
+        let hello = page.next().await.unwrap().unwrap().into_text().unwrap();
+        let (_, sn) = parse_hello(&hello).unwrap();
+        let cn = [9; NONCE_LEN];
+        let root = state.key.root();
+        let auth = auth_json(&cn, &root.auth_mac(&sn, &cn));
+        page.send(UpMessage::text(auth)).await.unwrap();
+        let (mut sealer, mut opener) = root.client_channel(&sn, &cn);
+        let info = sealed_reply(&mut page, &mut opener).await;
+        assert_eq!(info["channel_control"], true);
+        let wire = sealer.seal(
+            Kind::Binary,
+            br#"{"op":"connect_upstream","mode":"cli_default"}"#,
+        );
+        page.send(UpMessage::binary(wire)).await.unwrap();
+        let ready = sealed_reply(&mut page, &mut opener).await;
+        assert_eq!(ready["op"], "upstream_ready");
+        (page, sealer, opener)
+    }
+
+    type Backend = tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>;
+
+    async fn accept_backend(listener: &TcpListener) -> Backend {
+        let stream = listener.accept().await.unwrap().0;
+        tokio_tungstenite::accept_async(stream).await.unwrap()
+    }
+
+    async fn blocked_browser_write(ping: bool) {
+        let listener = TcpListener::bind((LOOPBACK, 0)).await.unwrap();
+        let mut state = test_state(format!("ws://{}", listener.local_addr().unwrap()));
+        if !ping {
+            state.heartbeat = Heartbeat::DEFAULT;
+        }
+        let state = Arc::new(state);
+        let ((page, _, _), mut backend) =
+            tokio::join!(narrow_pump(&state), accept_backend(&listener));
+        if !ping {
+            backend.send(UpMessage::text("data")).await.unwrap();
+        }
+        let mut raw = page.into_inner();
+        assert_eq!(raw.read_u8().await.unwrap(), if ping { 0x89 } else { 0x82 });
+        state.shutdown.cancel();
+        state.tunnels.close();
+        let close = backend.next().await.unwrap().unwrap();
+        assert!(close.is_close());
+        let mut rest = Vec::new();
+        raw.read_to_end(&mut rest).await.unwrap();
+        assert!(rest.is_empty(), "resumed the half-written frame");
+        state.tunnels.wait().await;
+        assert_eq!(state.active.available_permits(), MAX_ACTIVE);
+    }
+
+    async fn bind_test_image(
+        http: &Arc<AppState>,
+        page: &mut TestPage,
+        sealer: &mut Sealer,
+        opener: &mut Opener,
+        backend: &mut Backend,
+    ) -> (String, String) {
+        use serde_json::json;
+
+        let hello = json!({"id":1,"op":"hello"});
+        let image = json!({"id":2,"op":"get_image","session_id":"s","image_id":"m:0:0"});
+        let gif = "R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==";
+        let data = json!({"image":{"mime":"image/gif","data":gif}});
+        let mut reply = serde_json::Value::Null;
+        for (request, result) in [(hello, json!({})), (image, data)] {
+            let wire = sealer.seal(Kind::Text, request.to_string().as_bytes());
+            page.send(UpMessage::binary(wire)).await.unwrap();
+            let forwarded = backend.next().await.unwrap().unwrap();
+            let rpc: serde_json::Value = serde_json::from_slice(&forwarded.into_data()).unwrap();
+            assert_eq!(rpc["id"], request["id"]);
+            let answer = json!({
+                "kind":"response", "id":rpc["id"], "ok":true, "result":result
+            });
+            backend.send(UpMessage::text(answer.to_string())).await.unwrap();
+            reply = sealed_reply(page, opener).await;
+            assert_eq!(reply["ok"], true);
+        }
+        let link = &reply["result"]["image"];
+        let scope = link["scope"].as_str().unwrap();
+        let object = link["object"].as_str().unwrap();
+        let path = format!("/api/image/v1/{scope}");
+        let body = json!({"bind":link["bind"]}).to_string();
+        let req = axum::http::Request::post(format!("{path}/bind"))
+            .header(HOST, LOOPBACK)
+            .header(ORIGIN, format!("http://{LOOPBACK}"))
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(body))
+            .unwrap();
+        let bound = crate::image_get::bind(State(http.clone()), req).await;
+        assert_eq!(bound.status(), StatusCode::NO_CONTENT);
+        let cookie = bound.headers()["set-cookie"].to_str().unwrap();
+        let pair = cookie.split_once(';').unwrap().0;
+        (format!("{path}/{object}"), pair.to_owned())
+    }
+
+    async fn image_status(http: &Arc<AppState>, image: &(String, String)) -> StatusCode {
+        let req = axum::http::Request::get(image.0.as_str())
+            .header(HOST, LOOPBACK)
+            .header("cookie", image.1.as_str())
+            .body(axum::body::Body::empty())
+            .unwrap();
+        crate::image_get::serve(State(http.clone()), req)
+            .await
+            .status()
+    }
+
+    async fn blocked_upstream_write() {
+        use tokio_tungstenite::tungstenite::protocol::Role;
+
+        const PAYLOAD: usize = 8 << 20;
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.set_recv_buffer_size(16 << 10).unwrap();
+        socket
+            .bind((std::net::Ipv4Addr::LOCALHOST, 0).into())
+            .unwrap();
+        let listener = socket.listen(1).unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let mut state = test_state(url.clone());
+        state.heartbeat = Heartbeat::DEFAULT;
+        // A cancelled HTTP handler would return 404 even for a live grant.
+        let mut http = test_state(url);
+        http.images = state.images.clone();
+        let http = Arc::new(http);
+        let state = Arc::new(state);
+        let ((mut page, mut sealer, mut opener), mut backend) =
+            tokio::join!(narrow_pump(&state), accept_backend(&listener));
+        let image = bind_test_image(&http, &mut page, &mut sealer, &mut opener, &mut backend).await;
+        assert_eq!(image_status(&http, &image).await, StatusCode::OK);
+
+        let wire = sealer.seal(Kind::Binary, &vec![b'x'; PAYLOAD]);
+        page.send(UpMessage::binary(wire)).await.unwrap();
+        let mut raw = backend.into_inner();
+        let mut prefix = [0; 32];
+        raw.read_exact(&mut prefix).await.unwrap();
+        assert_eq!(&prefix[..2], &[0x82, 0xff]);
+        let size = u64::from_be_bytes(prefix[2..10].try_into().unwrap());
+        assert_eq!(size, PAYLOAD as u64);
+        assert_eq!(image_status(&http, &image).await, StatusCode::OK);
+        state.shutdown.cancel();
+        state.tunnels.close();
+
+        // Stop halfway through close: scope already gone, both sockets still owned.
+        let mut client = page.into_inner();
+        let first = client.read_u8().await.unwrap();
+        assert_eq!(first, 0x88);
+        assert_eq!(state.active.available_permits(), MAX_ACTIVE - 1);
+        assert_eq!(image_status(&http, &image).await, StatusCode::NOT_FOUND);
+        let mut page = TestPage::from_partially_read(client, vec![first], Role::Client, None).await;
+        let UpMessage::Close(Some(frame)) = page.next().await.unwrap().unwrap() else {
+            panic!("healthy tab lost shutdown close");
+        };
+        assert_eq!(u16::from(frame.code), CLOSE_GOING_AWAY);
+        assert_eq!(frame.reason.as_str(), SHUTDOWN_REASON);
+        state.tunnels.wait().await;
+        assert_eq!(state.active.available_permits(), MAX_ACTIVE);
+        let mut tail = Vec::new();
+        raw.read_to_end(&mut tail).await.unwrap();
+        assert!(prefix.len() + tail.len() < PAYLOAD, "write did not block");
+    }
+
+    #[tokio::test]
+    async fn write_cancellation_preserves_the_healthy_peer() {
+        timeout(WAIT, check_write_priority()).await.unwrap();
+        for ping in [false, true] {
+            timeout(WAIT, blocked_browser_write(ping)).await.unwrap();
+        }
+        timeout(Heartbeat::DEFAULT.ping_interval, blocked_upstream_write())
+            .await
+            .unwrap();
+    }
+
+    async fn pause_registration(state: Arc<AppState>, registered: bool) {
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let http = state.clone();
+        let paused = barrier.clone();
+        let request = test_upgrade(PRE_AUTH_BUFFER, move |req| {
+            let state = http.clone();
+            let barrier = paused.clone();
+            async move {
+                let permit = state.handshakes.clone().try_acquire_owned().unwrap();
+                let upgrade = ws::prepare_upgrade(req, pre_auth_config()).unwrap();
+                let origin = format!("http://{LOOPBACK}");
+                let register = || register_upgrade(state, upgrade, permit, origin);
+                let pause = async {
+                    barrier.wait().await;
+                    barrier.wait().await;
+                };
+                if registered {
+                    let response = register();
+                    // Hyper cannot finish the upgrade until we return this 101.
+                    pause.await;
+                    response
+                } else {
+                    pause.await;
+                    register()
+                }
+            }
+        });
+        let shutdown = async {
+            barrier.wait().await;
+            assert_eq!(state.handshakes.available_permits(), MAX_HANDSHAKES - 1);
+            assert_eq!(state.tunnels.is_empty(), !registered);
+            state.shutdown.cancel();
+            state.tunnels.close();
+            state.tunnels.wait().await;
+            assert!(state.tunnels.is_empty());
+            let free = if registered {
+                MAX_HANDSHAKES
+            } else {
+                MAX_HANDSHAKES - 1
+            };
+            assert_eq!(state.handshakes.available_permits(), free);
+            barrier.wait().await;
+        };
+        let (response, ()) = tokio::join!(request, shutdown);
+        match response {
+            Ok(_) if registered => {}
+            Err(WsError::Http(response)) if !registered => {
+                assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            }
+            _ => panic!("wrong upgrade decision"),
+        }
+    }
+
+    async fn rejected_narrow(head: &[u8], eof: bool) -> WsError {
+        let (_up_read, up_write) = tokio::io::duplex(FAST_BYTES);
+        let (down_read, mut down_write) = tokio::io::duplex(1);
+        let client = narrow_client(upgrade_request(), down_read, up_write);
+        // Borrow the writer so non-EOF cases have to finish with it still open.
+        let reply = async {
+            down_write.write_all(head).await.unwrap();
+            if eof {
+                down_write.shutdown().await.unwrap();
+            }
+        };
+        let (result, ()) = tokio::join!(client, reply);
+        let Err(error) = result else {
+            panic!("unexpected upgrade success");
+        };
+        error
+    }
+
+    #[tokio::test]
+    async fn upgrade_registration_is_fenced() {
+        let stop = CancellationToken::new();
+        let (started, waiting) = oneshot::channel();
+        let pending = async {
+            started.send(()).unwrap();
+            std::future::pending().await
+        };
+        let cancel = async {
+            waiting.await.unwrap();
+            stop.cancel();
+        };
+        let interrupted = async { tokio::join!(wait_upgrade(&stop, pending), cancel) };
+        let (socket, ()) = timeout(WAIT, interrupted).await.unwrap();
+        assert!(socket.is_none());
+        let never = async { panic!("upgrade polled after shutdown") };
+        assert!(wait_upgrade(&stop, never).await.is_none());
+
+        let listener = TcpListener::bind((LOOPBACK, 0)).await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        for registered in [false, true] {
+            let state = Arc::new(test_state(url.clone()));
+            timeout(WAIT, pause_registration(state.clone(), registered))
+                .await
+                .unwrap();
+            assert!(state.tunnels.is_empty());
+            assert_eq!(state.handshakes.available_permits(), MAX_HANDSHAKES);
+            assert_eq!(state.active.available_permits(), MAX_ACTIVE);
+        }
+
+        let state = Arc::new(test_state(url));
+        let mut page = timeout(WAIT, narrow_page(state.clone())).await.unwrap();
+        let hello = timeout(WAIT, page.next()).await.unwrap().unwrap().unwrap();
+        assert!(hello.is_text());
+        state.shutdown.cancel();
+        state.tunnels.close();
+        let close = timeout(WAIT, page.next()).await.unwrap().unwrap().unwrap();
+        let UpMessage::Close(Some(frame)) = close else {
+            panic!("upgraded page lost shutdown close");
+        };
+        assert_eq!(u16::from(frame.code), CLOSE_GOING_AWAY);
+        timeout(WAIT, state.tunnels.wait()).await.unwrap();
+        assert!(state.tunnels.is_empty());
+        assert_eq!(state.handshakes.available_permits(), MAX_HANDSHAKES);
+        assert_eq!(state.active.available_permits(), MAX_ACTIVE);
+        assert!(
+            timeout(TEST_HEARTBEAT.ping_interval, listener.accept())
+                .await
+                .is_err()
+        );
+
+        timeout(WAIT, async {
+            use std::io::ErrorKind;
+            use tokio_tungstenite::tungstenite::error::ProtocolError;
+
+            let short = rejected_narrow(b"HTTP/1.1 101\r\n", true).await;
+            assert!(matches!(short, WsError::Io(e) if e.kind() == ErrorKind::UnexpectedEof));
+            let full = rejected_narrow(&[b'x'; PRE_AUTH_BUFFER], false).await;
+            assert!(matches!(full, WsError::Io(e) if e.kind() == ErrorKind::InvalidData));
+
+            let mut head = b"HTTP/1.1 503 Service Unavailable\r\nX-Pad: ".to_vec();
+            head.resize(PRE_AUTH_BUFFER - 4, b'x');
+            head.extend_from_slice(b"\r\n\r\n");
+            let limit = rejected_narrow(&head, false).await;
+            assert!(
+                matches!(limit, WsError::Http(r) if r.status() == StatusCode::SERVICE_UNAVAILABLE)
+            );
+            let bad = rejected_narrow(b"HTTP/1.1 101 Switching Protocols\r\n\r\n", false).await;
+            assert!(matches!(
+                bad,
+                WsError::Protocol(ProtocolError::MissingUpgradeWebSocketHeader)
+            ));
+        })
+        .await
+        .unwrap();
+    }
+
+    async fn stage_sockets() -> (TestPage, BrowserSocket) {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let page = test_upgrade(FAST_BYTES, move |req| {
+            let (response, pending) = ws::prepare_upgrade(req, pre_auth_config()).unwrap();
+            assert!(tx.try_send(pending).is_ok());
+            std::future::ready(response)
+        })
+        .await
+        .unwrap();
+        (page, rx.recv().await.unwrap().finish().await.unwrap())
+    }
+
+    // Block inside the worker, then cancel its waiter, not the worker itself.
+    async fn detach_seal(state: &AppState) -> oneshot::Sender<()> {
+        let (mut page, mut browser) = stage_sockets().await;
+        let (mut sealer, _) = state.key.root().server_channel(&[1; NONCE_LEN], &[2; NONCE_LEN]);
+        let (started, waiting) = oneshot::channel();
+        let (release, resume) = oneshot::channel();
+        let work = slow(move || {
+            let reply = UpMessage::binary(vec![0; FAST_BYTES + 1]);
+            started.send(()).unwrap();
+            resume.blocking_recv().unwrap();
+            to_browser(&mut sealer, reply).unwrap()
+        });
+        let mut heart = PumpHeart {
+            ticker: tokio::time::interval_at(Instant::now() + WAIT, WAIT),
+            last_heard: Instant::now(),
+            deferred: None,
+        };
+        let deadline = Instant::now() + STAGE_TIMEOUT;
+        let first = UpMessage::binary(vec![1]);
+        let second = UpMessage::binary(vec![2]);
+        {
+            let stage = await_stage(&mut browser, state, work, &mut heart, deadline, false);
+            tokio::pin!(stage);
+            tokio::select! {
+                _ = &mut stage => panic!("worker did not block"),
+                result = waiting => result.unwrap(),
+            }
+            page.send(first.clone()).await.unwrap();
+            page.send(second.clone()).await.unwrap();
+            assert!(futures_util::poll!(&mut stage).is_pending());
+            state.shutdown.cancel();
+            assert!(matches!(stage.await, Err(Ended::Shutdown)));
+        }
+        assert_eq!(heart.deferred, Some(first));
+        assert_eq!(browser.recv().await.unwrap().unwrap(), second);
+        release
+    }
+
+    async fn stage_near_image_expiry() {
+        let listener = TcpListener::bind((LOOPBACK, 0)).await.unwrap();
+        let mut state = test_state(format!("ws://{}", listener.local_addr().unwrap()));
+        state.heartbeat.ping_interval = Duration::from_secs(2);
+        state.heartbeat.pong_timeout = WAIT;
+        let state = Arc::new(state);
+        let ((mut page, mut sealer, mut opener), mut peer) =
+            tokio::join!(narrow_pump(&state), accept_backend(&listener));
+        let hello = br#"{"id":1,"op":"hello"}"#;
+        let image = br#"{"id":2,"op":"get_image","session_id":"s","image_id":"m:0:0"}"#;
+        let ordinary = br#"{"id":3,"op":"get_config"}"#;
+        let mut start = Instant::now();
+        for request in [hello.as_slice(), ordinary, image] {
+            start = Instant::now();
+            let wire = sealer.seal(Kind::Text, request);
+            page.send(UpMessage::binary(wire)).await.unwrap();
+            let forwarded = peer.next().await.unwrap().unwrap().into_data();
+            let actual: serde_json::Value = serde_json::from_slice(&forwarded).unwrap();
+            let expected: serde_json::Value = serde_json::from_slice(request).unwrap();
+            assert_eq!(actual, expected);
+            if request == hello {
+                let reply = r#"{"kind":"response","id":1,"ok":true,"result":{}}"#;
+                peer.send(UpMessage::text(reply)).await.unwrap();
+                assert_eq!(sealed_reply(&mut page, &mut opener).await["ok"], true);
+            }
+        }
+
+        // The image has five seconds left, less than a fresh ten-second stage.
+        let expiry = start + Duration::from_secs(60);
+        let enter = expiry - STAGE_TIMEOUT / 2;
+        while let Ok(msg) = tokio::time::timeout_at(enter, page.next()).await {
+            assert!(msg.unwrap().unwrap().is_ping());
+            page.flush().await.unwrap();
+        }
+        peer.send(UpMessage::binary(vec![0; FAST_BYTES + 1]))
+            .await
+            .unwrap();
+        loop {
+            match page.next().await.unwrap().unwrap() {
+                UpMessage::Ping(_) => page.flush().await.unwrap(),
+                UpMessage::Close(Some(frame)) => {
+                    assert_eq!(u16::from(frame.code), CLOSE_UPSTREAM_LIMIT);
+                    break;
+                }
+                _ => panic!("image deadline lost during slow admission"),
+            }
+        }
+        assert!(Instant::now() >= expiry);
+        assert!(Instant::now() < expiry + Duration::from_secs(3));
+        state.tunnels.close();
+        state.tunnels.wait().await;
+        assert_eq!(state.active.available_permits(), MAX_ACTIVE);
+    }
+
+    async fn saturated_pump() {
+        let until = Instant::now() + Duration::from_secs(5);
+        tokio::time::timeout_at(until, image_bridge::tests::real_conversion_slots())
+            .await
+            .unwrap();
+        assert!(Instant::now() <= until, "conversion checks timed out");
+
+        let listener = TcpListener::bind((LOOPBACK, 0)).await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let mut state = test_state(url.clone());
+        state.heartbeat = Heartbeat {
+            ping_interval: Duration::from_millis(250),
+            pong_timeout: WAIT,
+        };
+        let state = Arc::new(state);
+        let mut releases = Vec::new();
+        for remaining in [1, 0] {
+            let waiter = test_state(url.clone());
+            releases.push(timeout(WAIT, detach_seal(&waiter)).await.unwrap());
+            assert_eq!(SLOW_WORK.available_permits(), remaining);
+        }
+
+        let ((mut page, mut sealer, _), mut peer) =
+            tokio::join!(narrow_pump(&state), accept_backend(&listener));
+        let wire = sealer.seal(Kind::Text, br#"{"id":7,"op":"get_config"}"#);
+        page.send(UpMessage::binary(wire)).await.unwrap();
+        assert!(peer.next().await.unwrap().unwrap().is_text());
+        let start = Instant::now();
+        peer.send(UpMessage::binary(vec![0; FAST_BYTES + 1]))
+            .await
+            .unwrap();
+        let stalled = async {
+            let mut pings = 0;
+            loop {
+                match page.next().await.unwrap().unwrap() {
+                    UpMessage::Ping(_) => {
+                        pings += 1;
+                        page.flush().await.unwrap();
+                    }
+                    UpMessage::Close(Some(frame)) => {
+                        assert_eq!(u16::from(frame.code), CLOSE_UPSTREAM_LIMIT);
+                        break;
+                    }
+                    _ => panic!("slow work bypassed admission"),
+                }
+            }
+            assert!(pings > 1);
+            assert!(start.elapsed() >= STAGE_TIMEOUT);
+            assert!(start.elapsed() < STAGE_TIMEOUT + Duration::from_secs(3));
+            assert_eq!(SLOW_WORK.available_permits(), 0);
+        };
+        let fast = async {
+            let ((mut page, _, mut opener), mut peer) =
+                tokio::join!(narrow_pump(&state), accept_backend(&listener));
+            peer.send(UpMessage::text("true")).await.unwrap();
+            assert_eq!(sealed_reply(&mut page, &mut opener).await, true);
+            page.close(None).await.unwrap();
+            assert!(peer.next().await.unwrap().unwrap().is_close());
+        };
+        tokio::join!(stalled, async {
+            timeout(STAGE_TIMEOUT / 2, fast).await.unwrap()
+        });
+        state.tunnels.close();
+        state.tunnels.wait().await;
+        assert_eq!(state.active.available_permits(), MAX_ACTIVE);
+
+        stage_near_image_expiry().await;
+        assert_eq!(SLOW_WORK.available_permits(), 0);
+        releases.pop().unwrap().send(()).unwrap();
+        let (done, finished) = oneshot::channel();
+        let completed = tokio::spawn(slow(move || {
+            let frame = UpMessage::binary(vec![0; FAST_BYTES + 1]);
+            let inspected = inspect(frame, false).unwrap();
+            done.send(()).unwrap();
+            inspected
+        }));
+        finished.await.unwrap();
+        // The result is still unclaimed. Only the other detached worker holds a slot.
+        let one = SLOW_WORK.acquire().await.unwrap();
+        assert!(SLOW_WORK.try_acquire().is_err());
+        let _inspected = completed.await.unwrap().unwrap();
+        releases.pop().unwrap().send(()).unwrap();
+        let two = SLOW_WORK.acquire().await.unwrap();
+        drop((one, two));
+        assert_eq!(SLOW_WORK.available_permits(), 2);
+    }
+
+    const LIST_LIMIT: usize = 64 << 10;
+    const REPORT_LIMIT: usize = 4 << 10;
+    const EXACT_BUDGET: Duration = Duration::from_secs(85);
+
+    async fn capped(
+        r: impl tokio::io::AsyncRead + Unpin,
+        limit: usize,
+    ) -> std::io::Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        r.take(limit as u64 + 1).read_to_end(&mut bytes).await?;
+        if bytes.len() > limit {
+            return Err(std::io::ErrorKind::InvalidData.into());
+        }
+        Ok(bytes)
+    }
+
+    async fn reap_failed(child: &mut tokio::process::Child) -> bool {
+        let until = Instant::now() + Duration::from_secs(2);
+        let (kill_failed, status) = match child.try_wait() {
+            Ok(Some(status)) => (false, Some(status)),
+            _ => {
+                // A failed kill may race a normal exit. Still require a real wait.
+                let failed = child.start_kill().is_err();
+                let waited = tokio::time::timeout_at(until, child.wait()).await;
+                (failed, waited.ok().and_then(Result::ok))
+            }
+        };
+        let reaped = status.is_some() && Instant::now() <= until;
+        eprintln!("isolated cleanup: kill_failed={kill_failed}, status={status:?}");
+        reaped
+    }
+
+    async fn child_report(args: &[&str], budget: Duration) -> Vec<u8> {
+        use std::process::Stdio;
+
+        let limit = if args == ["--list", "--format=terse"] {
+            LIST_LIMIT
+        } else {
+            REPORT_LIMIT
+        };
+        let until = Instant::now() + budget;
+        let mut child = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let stderr = child.stderr.take().unwrap();
+        // Own both pipes in the timed future: on the first error close both
+        // before attempting to kill or reap, even if the child exited first.
+        let collect = async {
+            tokio::try_join!(
+                async { capped(stdout, limit).await.map_err(|e| ("stdout", e.kind())) },
+                async {
+                    capped(stderr, REPORT_LIMIT)
+                        .await
+                        .map_err(|e| ("stderr", e.kind()))
+                },
+                async { child.wait().await.map_err(|e| ("wait", e.kind())) },
+            )
+        };
+        let failure = match tokio::time::timeout_at(until, collect).await {
+            Ok(Err(first)) => first,
+            Ok(Ok((out, err, status))) if Instant::now() <= until => {
+                assert_eq!(status.code(), Some(0), "isolated exit: {status:?}");
+                assert!(err.is_empty(), "isolated child wrote stderr");
+                return out;
+            }
+            _ => ("deadline", std::io::ErrorKind::TimedOut),
+        };
+        let reaped = reap_failed(&mut child).await;
+        panic!("isolated child: {failure:?}, reaped={reaped}");
+    }
+
+    fn child_names(out: &[u8], name: &str, marker: &str) -> usize {
+        // The pinned terse formatter writes one LF per name, no summary.
+        // The independent receipt must also compare the entire frozen roster.
+        let parse = |bytes: &[u8]| -> Option<usize> {
+            let mut names = std::collections::HashSet::new();
+            let text = std::str::from_utf8(bytes).ok()?.strip_suffix('\n')?;
+            for row in text.split('\n') {
+                let test = row.strip_suffix(": test")?;
+                let valid = test.split("::").all(|part| {
+                    !part.is_empty()
+                        && part != "_"
+                        && !part.as_bytes()[0].is_ascii_digit()
+                        && part.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+                });
+                if !valid || !test.contains("::") || test.contains(marker) || !names.insert(test) {
+                    return None;
+                }
+            }
+            names.contains(name).then_some(names.len())
+        };
+        let good = format!("{name}: test\nm::other: test\n");
+        assert_eq!(parse(good.as_bytes()), Some(2));
+        for bad in [
+            format!("{good}unknown\n"),
+            format!("{good}{name}: test\n"),
+            good.replace(name, "m::swapped"),
+            good.replace("other", ""),
+            good.replace("other", marker),
+            good.replace(": test", ": bench"),
+            good.replace('\n', "\r"),
+            good.replace("other", "\u{1b}other"),
+            good.replace("other", "\u{fffd}"),
+            format!("{good}\n"),
+        ] {
+            assert!(parse(bad.as_bytes()).is_none());
+        }
+        assert!(parse(&good.as_bytes()[..good.len() - 1]).is_none());
+        assert!(parse(b"m::\xff: test\n").is_none());
+        parse(out).expect("invalid isolated test list")
+    }
+
+    fn check_child(out: &[u8], name: &str, n: usize) -> Duration {
+        let filtered = n - 1;
+        let parse = |bytes: &[u8]| -> Option<Duration> {
+            let text = std::str::from_utf8(bytes).ok()?;
+            let (_, seconds) = text.strip_suffix("s\n\n")?.rsplit_once(' ')?;
+            let seconds = seconds.parse::<f64>().ok()?;
+            // The two sequential stages assert >= 10 s and >= 60 s.
+            if !(70.0..=EXACT_BUDGET.as_secs_f64()).contains(&seconds) {
+                return None;
+            }
+            let pretty = format!(
+                "\nrunning 1 test\ntest {name} ... ok\n\n\
+                 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; \
+                 {filtered} filtered out; finished in {seconds:.2}s\n\n"
+            );
+            (text == pretty).then(|| Duration::from_secs_f64(seconds))
+        };
+        let good = format!(
+            "\nrunning 1 test\ntest {name} ... ok\n\n\
+             test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; \
+             {filtered} filtered out; finished in 70.01s\n\n"
+        );
+        assert_eq!(parse(good.as_bytes()), Some(Duration::from_millis(70_010)));
+        for bad in [
+            format!("{good}tail\n"),
+            good.replace("70.01s", "70.01s tail"),
+            good.replace("running", "running\r"),
+            good.replace(name, "m::swapped"),
+            good.replace("0 failed", "1 failed"),
+            good.replace(&format!("{filtered} filtered"), &format!("{n} filtered")),
+            good.replace("70.01", "NaN"),
+            good.replace("70.01", "inf"),
+            good.replace("70.01", "70.010"),
+            good.replace("70.01", "69.99"),
+            good.replace("70.01", "85.01"),
+            good.replace("ok\n\n", "ok\n"),
+        ] {
+            assert!(parse(bad.as_bytes()).is_none());
+        }
+        assert!(parse(&good.as_bytes()[..good.len() - 1]).is_none());
+        parse(out).expect("invalid isolated test result")
+    }
+
+    #[tokio::test]
+    async fn pump_holds_slots_until_workers_return() {
+        // Isolate both process-wide pools even in the default parallel libtest run.
+        const NAME: &str = "tunnel::tests::pump_holds_slots_until_workers_return";
+        const MARKER: &str = "isolated-slow-pool";
+        let child_args = [
+            "--exact",
+            NAME,
+            "--skip",
+            MARKER,
+            "--format=pretty",
+            "--test-threads=1",
+            "--color=never",
+        ];
+        let expected = child_args.map(std::ffi::OsString::from);
+        let matches_child = |args: &[std::ffi::OsString]| args == expected.as_slice();
+        let argv: Vec<_> = std::env::args_os().skip(1).collect();
+        if argv.iter().any(|arg| arg == std::ffi::OsStr::new(MARKER)) {
+            assert!(matches_child(&argv), "invalid isolated child arguments");
+            let until = Instant::now() + Duration::from_secs(80);
+            tokio::time::timeout_at(until, saturated_pump())
+                .await
+                .unwrap();
+            assert!(Instant::now() <= until, "isolated pump body timed out");
+            return;
+        }
+
+        let mut wrong = expected.clone();
+        wrong[3] = "wrong-marker".into();
+        assert!(matches_child(&expected) && !matches_child(&wrong));
+        for limit in [LIST_LIMIT, REPORT_LIMIT] {
+            let bytes = vec![0; limit + 1];
+            assert_eq!(capped(&bytes[..limit], limit).await.unwrap().len(), limit);
+            let error = capped(bytes.as_slice(), limit).await.unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        }
+
+        let start = Instant::now();
+        let list = child_report(&["--list", "--format=terse"], WAIT).await;
+        let n = child_names(&list, NAME, MARKER);
+        assert!(start.elapsed() <= WAIT, "isolated list audit timed out");
+
+        let start = Instant::now();
+        let report = child_report(&child_args, EXACT_BUDGET).await;
+        let elapsed = start.elapsed();
+        let printed = check_child(&report, NAME, n);
+        // Pretty rounds to the nearest hundredth, excluding spawn and reap.
+        assert!(printed <= elapsed + Duration::from_millis(5));
+        assert!(start.elapsed() <= EXACT_BUDGET, "isolated audit timed out");
+    }
+
+    #[tokio::test]
+    async fn slow_stage_and_close_release_slots() {
+        let (started, waiting) = oneshot::channel();
+        let (release, resume) = oneshot::channel();
+        let task = tokio::spawn(slow(move || {
+            let _ = started.send(());
+            let _ = resume.blocking_recv();
+        }));
+        timeout(WAIT, waiting).await.unwrap().unwrap();
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        // Abort only cancels the waiter, not the holding worker.
+        assert!(SLOW_WORK.available_permits() < 2);
+        release.send(()).unwrap();
+        let permits = timeout(WAIT, SLOW_WORK.acquire_many(2)).await.unwrap().unwrap();
+        assert_eq!(SLOW_WORK.available_permits(), 0);
+        drop(permits);
     }
 
     #[tokio::test]

@@ -3,12 +3,30 @@
 use std::time::Duration;
 
 use futures_util::{SinkExt as _, StreamExt as _};
-use ref_client::{BackendTarget, ConnectError, Endpoint, MockBackend, Target, Ws};
-use ref_proto::{ClientFrame, Request, ServerFrame};
+use ref_client::{ConnectError, Connector, Endpoint, MockBackend, Target, Ws};
+use ref_proto::{ClientFrame, Request};
+use serde::Deserialize;
 use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio::task::JoinHandle;
-use tokio_tungstenite::tungstenite::Message as WsMessage;
+use tokio::time::{Instant, timeout};
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
+use tokio_tungstenite::tungstenite::{Message as WsMessage, Utf8Bytes};
 use tokio_util::sync::CancellationToken;
+
+use crate::tunnel::{CappedStr, FAST_BYTES, MAX_ACTIVE, Probe, STAGE_TIMEOUT, slow};
+
+pub(crate) const MAX_UPSTREAM_MESSAGE: usize = 128 << 20;
+const MAX_UPSTREAM_FRAME: usize = 128 << 20;
+
+fn web_connector() -> Connector {
+    Connector::new(
+        WebSocketConfig::default()
+            .max_frame_size(Some(MAX_UPSTREAM_FRAME))
+            .max_message_size(Some(MAX_UPSTREAM_MESSAGE))
+            .read_buffer_size(64 << 10)
+            .max_write_buffer_size((64 << 20) + 4096),
+    )
+}
 
 const MOCK_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const KEEPALIVE_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
@@ -69,11 +87,17 @@ impl Upstream {
         let Upstream::Auto(keepalive) = self else {
             return;
         };
-        match ref_client::discover_existing().await {
-            Ok(Some((ws, endpoint))) => {
+        let connector = web_connector();
+        let discovered = tokio::select! {
+            biased;
+            _ = keepalive.shutdown.cancelled() => return,
+            result = connector.discover_existing() => result,
+        };
+        match discovered {
+            Ok(Some((ws, endpoint))) if !keepalive.shutdown.is_cancelled() => {
                 keepalive.attach_existing(ws, endpoint).await;
             }
-            Ok(None) => {}
+            Ok(_) => {}
             Err(e) => {
                 tracing::debug!("skipping initial backend discovery: {e}");
             }
@@ -99,7 +123,7 @@ impl Upstream {
     pub async fn connect(&self) -> Result<Ws, ConnectError> {
         match self {
             Upstream::Auto(keepalive) => {
-                let (ws, endpoint) = ref_client::connect_target(&Target::Auto, || {}).await?;
+                let (ws, endpoint) = web_connector().connect_target(&Target::Auto, || {}).await?;
                 keepalive.ensure(endpoint).await;
                 Ok(ws)
             }
@@ -108,7 +132,7 @@ impl Upstream {
                     url: url.clone(),
                     token: token.clone(),
                 };
-                let (ws, _) = ref_client::connect_target(&target, || {}).await?;
+                let (ws, _) = web_connector().connect_target(&target, || {}).await?;
                 Ok(ws)
             }
             Upstream::Mock(slot) => connect_mock(slot).await,
@@ -119,7 +143,7 @@ impl Upstream {
     pub async fn connect_observer(&self) -> Result<Ws, ConnectError> {
         match self {
             Upstream::Auto(_) => {
-                let Some((ws, _)) = ref_client::discover_existing_observer().await? else {
+                let Some((ws, _)) = web_connector().discover_existing_observer().await? else {
                     return Err(ConnectError::ObserverUnavailable(
                         "no running backend found".into(),
                     ));
@@ -140,7 +164,7 @@ impl Upstream {
                     url: url.clone(),
                     token: Some(token.clone()),
                 };
-                let (ws, _) = ref_client::connect_target(&target, || {}).await?;
+                let (ws, _) = web_connector().connect_target(&target, || {}).await?;
                 Ok(ws)
             }
             Upstream::Mock(slot) => connect_mock_observer(slot).await,
@@ -152,30 +176,23 @@ impl Upstream {
         match request {
             UpstreamRequest::CliDefault => self.connect().await,
             UpstreamRequest::Auto => match self {
-                Upstream::Mock(_) => self.connect().await,
-                Upstream::Auto(keepalive) => {
-                    let connected =
-                        ref_client::discover_or_connect(&BackendTarget::Auto, || {}).await?;
-                    keepalive.ensure(connected.endpoint).await;
-                    Ok(connected.ws)
-                }
+                Upstream::Mock(_) | Upstream::Auto(_) => self.connect().await,
                 Upstream::Explicit { .. } => {
-                    let connected =
-                        ref_client::discover_or_connect(&BackendTarget::Auto, || {}).await?;
-                    Ok(connected.ws)
+                    let (ws, _) = web_connector().connect_target(&Target::Auto, || {}).await?;
+                    Ok(ws)
                 }
             },
             UpstreamRequest::Explicit { url, token } => {
-                let target = BackendTarget::Explicit { url, token };
-                let connected = ref_client::discover_or_connect(&target, || {}).await?;
-                Ok(connected.ws)
+                let target = Target::Explicit { url, token };
+                let (ws, _) = web_connector().connect_target(&target, || {}).await?;
+                Ok(ws)
             }
         }
     }
 }
 
 pub struct Keepalive {
-    tx: mpsc::UnboundedSender<KeepaliveCmd>,
+    tx: mpsc::Sender<KeepaliveCmd>,
     shutdown: CancellationToken,
     task: Mutex<Option<JoinHandle<()>>>,
 }
@@ -195,6 +212,7 @@ enum KeepaliveCmd {
 struct ActiveKeepalive {
     url: String,
     ws: Ws,
+    probe: Probe,
 }
 
 enum IdleStep {
@@ -212,7 +230,7 @@ enum ConnectedStep {
 
 impl Keepalive {
     pub fn new(cwd: String, shutdown: CancellationToken) -> Self {
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = mpsc::channel(MAX_ACTIVE);
         let task_shutdown = shutdown.clone();
         let handle = tokio::spawn(run_keepalive(cwd, task_shutdown, rx));
         Self {
@@ -229,10 +247,7 @@ impl Keepalive {
             endpoint,
             done: done_tx,
         };
-        if self.tx.send(cmd).is_err() {
-            return;
-        }
-        let _ = done_rx.await;
+        self.submit(cmd, done_rx).await;
     }
 
     pub async fn ensure(&self, endpoint: Endpoint) {
@@ -241,10 +256,21 @@ impl Keepalive {
             endpoint,
             done: done_tx,
         };
-        if self.tx.send(cmd).is_err() {
-            return;
+        self.submit(cmd, done_rx).await;
+    }
+
+    async fn submit(&self, cmd: KeepaliveCmd, done: oneshot::Receiver<()>) {
+        tokio::select! {
+            biased;
+            _ = self.shutdown.cancelled() => {}
+            _ = async {
+                if self.tx.send(cmd).await.is_err() {
+                    tracing::debug!("keepalive task stopped");
+                } else if done.await.is_err() {
+                    tracing::debug!("keepalive command not committed");
+                }
+            } => {}
         }
-        let _ = done_rx.await;
     }
 
     pub async fn shutdown(&self) {
@@ -263,7 +289,7 @@ impl Keepalive {
 async fn run_keepalive(
     cwd: String,
     shutdown: CancellationToken,
-    mut rx: mpsc::UnboundedReceiver<KeepaliveCmd>,
+    mut rx: mpsc::Receiver<KeepaliveCmd>,
 ) {
     let mut active: Option<ActiveKeepalive> = None;
     loop {
@@ -281,8 +307,8 @@ async fn run_keepalive(
             ConnectedStep::Stay => {}
             ConnectedStep::ClosedByPeer => active = None,
             ConnectedStep::Replace(next) => {
-                close_ws(&mut conn.ws).await;
-                active = Some(*next);
+                let mut old = std::mem::replace(conn, *next);
+                close_ws(&mut old.ws).await;
             }
             ConnectedStep::Shutdown => {
                 close_ws(&mut conn.ws).await;
@@ -295,7 +321,7 @@ async fn run_keepalive(
 async fn step_idle(
     cwd: &str,
     shutdown: &CancellationToken,
-    rx: &mut mpsc::UnboundedReceiver<KeepaliveCmd>,
+    rx: &mut mpsc::Receiver<KeepaliveCmd>,
 ) -> IdleStep {
     let cmd = tokio::select! {
         _ = shutdown.cancelled() => return IdleStep::Shutdown,
@@ -319,7 +345,7 @@ async fn step_connected(
     conn: &mut ActiveKeepalive,
     cwd: &str,
     shutdown: &CancellationToken,
-    rx: &mut mpsc::UnboundedReceiver<KeepaliveCmd>,
+    rx: &mut mpsc::Receiver<KeepaliveCmd>,
 ) -> ConnectedStep {
     tokio::select! {
         _ = shutdown.cancelled() => ConnectedStep::Shutdown,
@@ -327,8 +353,37 @@ async fn step_connected(
             Some(cmd) => handle_cmd_when_connected(cmd, &conn.url, cwd, shutdown).await,
             None => ConnectedStep::Shutdown,
         },
+        _ = tokio::time::sleep_until(conn.probe.due()) => {
+            match conn.probe.tick(Instant::now()) {
+                Ok(ping) => send_control(conn, ping, shutdown).await,
+                Err(()) => ConnectedStep::ClosedByPeer,
+            }
+        }
         frame = conn.ws.next() => handle_server_frame(conn, frame, shutdown).await,
     }
+}
+
+async fn accept_candidate(
+    mut done: oneshot::Sender<()>,
+    shutdown: &CancellationToken,
+    candidate: impl Future<Output = Option<ActiveKeepalive>>,
+) -> Option<ActiveKeepalive> {
+    if shutdown.is_cancelled() || done.is_closed() {
+        return None;
+    }
+    let next = tokio::select! {
+        biased;
+        _ = shutdown.cancelled() => return None,
+        _ = done.closed() => return None,
+        result = candidate => result?,
+    };
+
+    if shutdown.is_cancelled() {
+        return None;
+    }
+    // Sending commits the handoff, even if the caller never polls the reply.
+    done.send(()).ok()?;
+    Some(next)
 }
 
 async fn handle_cmd_when_idle(
@@ -338,14 +393,12 @@ async fn handle_cmd_when_idle(
 ) -> Option<ActiveKeepalive> {
     match cmd {
         KeepaliveCmd::AttachExisting { ws, endpoint, done } => {
-            let res = finish_keepalive_handshake(*ws, endpoint, cwd, shutdown).await;
-            let _ = done.send(());
-            res
+            let candidate = finish_keepalive_handshake(*ws, endpoint, cwd, shutdown);
+            accept_candidate(done, shutdown, candidate).await
         }
         KeepaliveCmd::Ensure { endpoint, done } => {
-            let res = connect_and_handshake(endpoint, cwd, shutdown).await;
-            let _ = done.send(());
-            res
+            let candidate = connect_and_handshake(endpoint, cwd, shutdown);
+            accept_candidate(done, shutdown, candidate).await
         }
     }
 }
@@ -356,31 +409,25 @@ async fn handle_cmd_when_connected(
     cwd: &str,
     shutdown: &CancellationToken,
 ) -> ConnectedStep {
-    match cmd {
+    let done = match cmd {
         KeepaliveCmd::AttachExisting {
             mut ws,
             endpoint,
             done,
-        } => {
-            if endpoint.url == current_url {
-                close_ws(&mut ws).await;
-                let _ = done.send(());
-                return ConnectedStep::Stay;
-            }
-            let next = finish_keepalive_handshake(*ws, endpoint, cwd, shutdown).await;
-            let _ = done.send(());
-            next_step(next, shutdown).await
+        } if endpoint.url == current_url => {
+            close_ws(&mut ws).await;
+            done
         }
-        KeepaliveCmd::Ensure { endpoint, done } => {
-            if endpoint.url == current_url {
-                let _ = done.send(());
-                return ConnectedStep::Stay;
-            }
-            let next = connect_and_handshake(endpoint, cwd, shutdown).await;
-            let _ = done.send(());
-            next_step(next, shutdown).await
+        KeepaliveCmd::Ensure { endpoint, done } if endpoint.url == current_url => done,
+        cmd => {
+            let next = handle_cmd_when_idle(cmd, cwd, shutdown).await;
+            return next_step(next, shutdown).await;
         }
+    };
+    if done.send(()).is_err() {
+        tracing::debug!("keepalive reuse no longer requested");
     }
+    ConnectedStep::Stay
 }
 
 async fn next_step(next: Option<ActiveKeepalive>, shutdown: &CancellationToken) -> ConnectedStep {
@@ -396,48 +443,50 @@ async fn next_step(next: Option<ActiveKeepalive>, shutdown: &CancellationToken) 
     }
 }
 
+async fn send_control(
+    conn: &mut ActiveKeepalive,
+    frame: WsMessage,
+    shutdown: &CancellationToken,
+) -> ConnectedStep {
+    tokio::select! {
+        _ = shutdown.cancelled() => ConnectedStep::ClosedByPeer,
+        result = timeout(KEEPALIVE_HANDSHAKE_TIMEOUT, conn.ws.send(frame)) => match result {
+            Ok(Ok(())) => ConnectedStep::Stay,
+            _ => ConnectedStep::ClosedByPeer,
+        }
+    }
+}
+
 async fn handle_server_frame(
     conn: &mut ActiveKeepalive,
     frame: Option<Result<WsMessage, tokio_tungstenite::tungstenite::Error>>,
     shutdown: &CancellationToken,
 ) -> ConnectedStep {
-    match frame {
-        Some(Ok(WsMessage::Text(txt))) => {
-            if let Ok(ServerFrame::UpdateApplying {
-                from_version,
-                to_version,
-                ..
-            }) = serde_json::from_str::<ServerFrame>(txt.as_str())
-            {
-                tracing::info!(
-                    from = %from_version,
-                    to = %to_version,
-                    "backend applying update; shutting down ref-web for relaunch"
-                );
-                // Browser sessions proxy directly to ref-server and receive `UpdateApplying`
-                // directly; wait briefly so their frames flush before tearing down tunnels.
-                tokio::time::sleep(UPDATE_APPLYING_FLUSH_GRACE).await;
-                shutdown.cancel();
-                return ConnectedStep::Shutdown;
+    let Some(Ok(message)) = frame else {
+        return ConnectedStep::ClosedByPeer;
+    };
+    conn.probe.received(&message, Instant::now());
+    match message {
+        WsMessage::Text(txt) => {
+            let event = tokio::select! {
+                _ = shutdown.cancelled() => return ConnectedStep::Shutdown,
+                res = timeout(STAGE_TIMEOUT, inspect_keepalive(txt)) => res,
+            };
+            match event {
+                Ok(Ok(KeepaliveEvent::Applying)) => {
+                    tracing::info!("backend applying update; shutting down ref-web for relaunch");
+                    // Allow the proxied update notifications to flush first.
+                    tokio::time::sleep(UPDATE_APPLYING_FLUSH_GRACE).await;
+                    shutdown.cancel();
+                    ConnectedStep::Shutdown
+                }
+                Ok(Ok(_)) => ConnectedStep::Stay,
+                _ => ConnectedStep::ClosedByPeer,
             }
-            ConnectedStep::Stay
         }
-        Some(Ok(WsMessage::Ping(payload))) => {
-            if let Err(e) = conn.ws.send(WsMessage::Pong(payload)).await {
-                tracing::debug!("keepalive pong failed: {e}");
-                return ConnectedStep::ClosedByPeer;
-            }
-            ConnectedStep::Stay
-        }
-        Some(Ok(WsMessage::Close(_))) | None => {
-            tracing::debug!("keepalive backend closed connection");
-            ConnectedStep::ClosedByPeer
-        }
-        Some(Err(e)) => {
-            tracing::debug!("keepalive backend read failed: {e}");
-            ConnectedStep::ClosedByPeer
-        }
-        Some(Ok(_)) => ConnectedStep::Stay,
+        WsMessage::Ping(payload) => send_control(conn, WsMessage::Pong(payload), shutdown).await,
+        WsMessage::Close(_) => ConnectedStep::ClosedByPeer,
+        _ => ConnectedStep::Stay,
     }
 }
 
@@ -446,12 +495,13 @@ async fn connect_and_handshake(
     cwd: &str,
     shutdown: &CancellationToken,
 ) -> Option<ActiveKeepalive> {
+    let connector = web_connector();
     let ws = tokio::select! {
         _ = shutdown.cancelled() => return None,
-        res = ref_client::connect(&endpoint, KEEPALIVE_CONNECT_TIMEOUT) => match res {
+        res = connector.connect(&endpoint, KEEPALIVE_CONNECT_TIMEOUT) => match res {
             Ok(ws) => ws,
-            Err(e) => {
-                tracing::debug!("keepalive connect to {} failed: {e}", endpoint.url);
+            Err(_) => {
+                tracing::debug!("keepalive connect failed");
                 return None;
             }
         }
@@ -466,18 +516,19 @@ async fn finish_keepalive_handshake(
     shutdown: &CancellationToken,
 ) -> Option<ActiveKeepalive> {
     let ok = tokio::select! {
-        _ = shutdown.cancelled() => false,
+        biased;
+        _ = shutdown.cancelled() => return None,
         res = tokio::time::timeout(
             KEEPALIVE_HANDSHAKE_TIMEOUT,
             send_keepalive_hello(&mut ws, cwd, endpoint.token.clone()),
         ) => match res {
             Ok(Ok(())) => true,
-            Ok(Err(e)) => {
-                tracing::debug!("keepalive hello to {} failed: {e}", endpoint.url);
+            Ok(Err(_)) => {
+                tracing::debug!("keepalive hello failed");
                 false
             }
             Err(_) => {
-                tracing::debug!("keepalive hello to {} timed out", endpoint.url);
+                tracing::debug!("keepalive hello timed out");
                 false
             }
         }
@@ -486,6 +537,7 @@ async fn finish_keepalive_handshake(
         Some(ActiveKeepalive {
             url: endpoint.url,
             ws,
+            probe: Probe::new(Instant::now()),
         })
     } else {
         close_ws(&mut ws).await;
@@ -513,11 +565,11 @@ async fn send_keepalive_hello(ws: &mut Ws, cwd: &str, token: Option<String>) -> 
     ws.send(WsMessage::text(text)).await?;
     while let Some(frame) = ws.next().await {
         match frame? {
-            WsMessage::Text(txt) => {
-                if is_hello_response(&txt)? {
-                    return Ok(());
-                }
-            }
+            WsMessage::Text(txt) => match inspect_keepalive(txt).await? {
+                KeepaliveEvent::Hello(true) => return Ok(()),
+                KeepaliveEvent::Hello(false) => anyhow::bail!("hello rejected"),
+                _ => {}
+            },
             WsMessage::Ping(payload) => {
                 ws.send(WsMessage::Pong(payload)).await?;
             }
@@ -528,24 +580,60 @@ async fn send_keepalive_hello(ws: &mut Ws, cwd: &str, token: Option<String>) -> 
     anyhow::bail!("backend disconnected during hello")
 }
 
-fn is_hello_response(txt: &str) -> anyhow::Result<bool> {
-    let frame: ServerFrame = match serde_json::from_str(txt) {
-        Ok(frame) => frame,
-        Err(e) => {
-            tracing::debug!("ignoring unparsed frame during keepalive hello: {e}");
-            return Ok(false);
+enum KeepaliveEvent {
+    Hello(bool),
+    Applying,
+    Other,
+}
+
+async fn inspect_keepalive(text: Utf8Bytes) -> anyhow::Result<KeepaliveEvent> {
+    #[derive(Deserialize)]
+    struct Header {
+        kind: CappedStr<256>,
+        id: Option<u64>,
+        ok: Option<bool>,
+        from_version: Option<CappedStr<256>>,
+        to_version: Option<CappedStr<256>>,
+        relaunch: Option<bool>,
+    }
+
+    let large = text.len() > FAST_BYTES;
+    let inspect = move || {
+        if !text.trim_start().starts_with('{') {
+            return Ok(KeepaliveEvent::Other);
         }
+        let Ok(header) = serde_json::from_str::<Header>(text.as_str()) else {
+            return Ok(KeepaliveEvent::Other);
+        };
+        for field in [&header.from_version, &header.to_version] {
+            if field.as_ref().is_some_and(|s| s.0.is_none()) {
+                anyhow::bail!("keepalive metadata limit");
+            }
+        }
+        let Some(kind) = header.kind.0 else {
+            anyhow::bail!("keepalive metadata limit");
+        };
+        Ok(match kind.as_str() {
+            "response" if header.id == Some(KEEPALIVE_HELLO_ID) => header
+                .ok
+                .map_or(KeepaliveEvent::Other, KeepaliveEvent::Hello),
+            "update_applying"
+                if header.from_version.is_some()
+                    && header.to_version.is_some()
+                    && header.relaunch.is_some() =>
+            {
+                KeepaliveEvent::Applying
+            }
+            _ => KeepaliveEvent::Other,
+        })
     };
-    let ServerFrame::Response { id, ok, error, .. } = frame else {
-        return Ok(false);
-    };
-    if id != KEEPALIVE_HELLO_ID {
-        return Ok(false);
+    if large {
+        slow(inspect)
+            .await
+            .map_err(|_| anyhow::anyhow!("keepalive scan failed"))?
+    } else {
+        inspect()
     }
-    if !ok {
-        anyhow::bail!("{}", error.unwrap_or_else(|| "hello rejected".to_string()));
-    }
-    Ok(true)
 }
 
 async fn close_ws(ws: &mut Ws) {
@@ -563,7 +651,10 @@ async fn connect_mock(slot: &Mutex<Option<MockBackend>>) -> Result<Ws, ConnectEr
     let mut restarted = false;
     loop {
         let backend = running_mock(&mut slot).await?;
-        match ref_client::connect(backend.endpoint(), MOCK_CONNECT_TIMEOUT).await {
+        match web_connector()
+            .connect(backend.endpoint(), MOCK_CONNECT_TIMEOUT)
+            .await
+        {
             Ok(ws) => return Ok(ws),
             Err(e) if restarted => return Err(e),
             Err(_) => {
@@ -610,12 +701,13 @@ async fn connect_mock_observer(slot: &Mutex<Option<MockBackend>>) -> Result<Ws, 
             "observer token is not configured for mock backend".into(),
         ));
     };
-    ref_client::connect(endpoint, MOCK_CONNECT_TIMEOUT).await
+    web_connector().connect(endpoint, MOCK_CONNECT_TIMEOUT).await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ref_proto::ServerFrame;
     use serde_json::json;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -623,6 +715,332 @@ mod tests {
 
     const TEST_WAIT: Duration = Duration::from_secs(3);
     const NO_RESPAWN_WAIT: Duration = Duration::from_millis(150);
+
+    type Peer = tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>;
+
+    fn target(listener: &TcpListener) -> Endpoint {
+        Endpoint {
+            url: format!("ws://{}/", listener.local_addr().unwrap()),
+            token: None,
+        }
+    }
+
+    fn hello() -> WsMessage {
+        WsMessage::text(r#"{"kind":"response","id":1,"ok":true,"result":{}}"#)
+    }
+
+    fn enqueue(keepalive: &Keepalive, listener: &TcpListener) -> oneshot::Receiver<()> {
+        let (done, waiter) = oneshot::channel();
+        let cmd = KeepaliveCmd::Ensure {
+            endpoint: target(listener),
+            done,
+        };
+        assert!(keepalive.tx.try_send(cmd).is_ok());
+        waiter
+    }
+
+    async fn accept_hello(listener: &TcpListener) -> Peer {
+        let stream = listener.accept().await.unwrap().0;
+        let mut peer = tokio_tungstenite::accept_async(stream).await.unwrap();
+        let text = peer.next().await.unwrap().unwrap().into_text().unwrap();
+        let frame: ClientFrame = serde_json::from_str(text.as_str()).unwrap();
+        assert_eq!(frame.id, Some(KEEPALIVE_HELLO_ID));
+        assert!(matches!(frame.req, Request::Hello { .. }));
+        peer
+    }
+
+    async fn ensure_peer(keepalive: &Keepalive, listener: &TcpListener) -> Peer {
+        let confirm = async {
+            let mut peer = accept_hello(listener).await;
+            peer.send(hello()).await.unwrap();
+            peer
+        };
+        let ((), mut peer) = tokio::join!(keepalive.ensure(target(listener)), confirm);
+        check_ping(&mut peer).await;
+        peer
+    }
+
+    async fn check_ping(peer: &mut Peer) {
+        let ping = WsMessage::Ping(vec![1, 2, 3].into());
+        peer.send(ping).await.unwrap();
+        let WsMessage::Pong(data) = peer.next().await.unwrap().unwrap() else {
+            panic!("expected a pong");
+        };
+        assert_eq!(data.as_ref(), [1u8, 2, 3]);
+    }
+
+    async fn check_disconnected(peer: &mut Peer) {
+        assert!(matches!(peer.next().await, None | Some(Err(_))));
+    }
+
+    #[tokio::test]
+    async fn ensure_commit_requires_live_waiter() {
+        use futures_util::poll;
+
+        let a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let b = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let shutdown = CancellationToken::new();
+        let keepalive = Keepalive::new(String::new(), shutdown.clone());
+
+        // An idle, already upgraded candidate must be dropped without waiting for hello.
+        let attach = async {
+            let endpoint = target(&b);
+            let ws = web_connector().connect(&endpoint, TEST_WAIT).await.unwrap();
+            let (done, waiter) = oneshot::channel();
+            let cmd = KeepaliveCmd::AttachExisting {
+                ws: Box::new(ws),
+                endpoint,
+                done,
+            };
+            assert!(keepalive.tx.try_send(cmd).is_ok());
+            waiter
+        };
+        timeout(TEST_WAIT, async {
+            let (waiter, mut idle) = tokio::join!(attach, accept_hello(&b));
+            drop(waiter);
+            check_disconnected(&mut idle).await;
+        })
+        .await
+        .unwrap();
+
+        let mut old = timeout(TEST_WAIT, ensure_peer(&keepalive, &a))
+            .await
+            .unwrap();
+        timeout(TEST_WAIT, async {
+            // Hold B at hello while filling the queue with cancelled commands.
+            let waiter = enqueue(&keepalive, &b);
+            let mut pending = accept_hello(&b).await;
+            for _ in 0..MAX_ACTIVE {
+                drop(enqueue(&keepalive, &b));
+            }
+            assert_eq!(keepalive.tx.capacity(), 0);
+            drop(waiter);
+            if let Err(error) = pending.send(hello()).await {
+                use tokio_tungstenite::tungstenite::Error;
+                assert!(matches!(error, Error::Io(_) | Error::ConnectionClosed));
+            }
+            check_disconnected(&mut pending).await;
+            // This same-address command fences all earlier ones.
+            keepalive.ensure(target(&a)).await;
+            assert_eq!(keepalive.tx.capacity(), MAX_ACTIVE);
+            assert!(timeout(NO_RESPAWN_WAIT, b.accept()).await.is_err());
+            check_ping(&mut old).await;
+        })
+        .await
+        .unwrap();
+
+        // Lose the receiver in the final poll, after closed() was checked.
+        timeout(TEST_WAIT, async {
+            let (done, waiter) = oneshot::channel();
+            let candidate = async {
+                let next = connect_and_handshake(target(&b), "", &shutdown)
+                    .await
+                    .unwrap();
+                drop(waiter);
+                Some(next)
+            };
+            let confirm = async {
+                let mut peer = accept_hello(&b).await;
+                peer.send(hello()).await.unwrap();
+                peer
+            };
+            let accept = accept_candidate(done, &shutdown, candidate);
+            let (next, mut peer) = tokio::join!(accept, confirm);
+            let step = next_step(next, &shutdown).await;
+            assert!(matches!(step, ConnectedStep::Stay));
+            check_disconnected(&mut peer).await;
+            check_ping(&mut old).await;
+        })
+        .await
+        .unwrap();
+
+        // The old peer's close proves handoff. The receiver has never been polled.
+        let mut new = timeout(TEST_WAIT, async {
+            let waiter = enqueue(&keepalive, &b);
+            let mut new = accept_hello(&b).await;
+            assert!(timeout(NO_RESPAWN_WAIT, old.next()).await.is_err());
+            new.send(hello()).await.unwrap();
+            assert!(old.next().await.unwrap().unwrap().is_close());
+            drop(waiter);
+            check_disconnected(&mut old).await;
+            check_ping(&mut new).await;
+            new
+        })
+        .await
+        .unwrap();
+
+        timeout(TEST_WAIT, async {
+            let waiter = enqueue(&keepalive, &a);
+            let mut pending = accept_hello(&a).await;
+            let queued: Vec<_> = (0..MAX_ACTIVE).map(|_| enqueue(&keepalive, &a)).collect();
+            let submit = keepalive.ensure(target(&a));
+            tokio::pin!(submit);
+            assert!(poll!(&mut submit).is_pending());
+            shutdown.cancel();
+            assert!(poll!(&mut submit).is_ready());
+            keepalive.shutdown().await;
+            assert!(waiter.await.is_err());
+            for waiter in queued {
+                assert!(waiter.await.is_err());
+            }
+            check_disconnected(&mut pending).await;
+            assert!(new.next().await.unwrap().unwrap().is_close());
+            assert!(timeout(NO_RESPAWN_WAIT, a.accept()).await.is_err());
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn management_failure_is_local() {
+        use tokio::sync::oneshot::error::TryRecvError;
+
+        let a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let b = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let shutdown = CancellationToken::new();
+        let keepalive = Keepalive::new(String::new(), shutdown.clone());
+        let mut old = timeout(TEST_WAIT, ensure_peer(&keepalive, &a))
+            .await
+            .unwrap();
+
+        timeout(TEST_WAIT, async {
+            let mut waiter = enqueue(&keepalive, &b);
+            let mut peer = accept_hello(&b).await;
+            let wrong = r#"{"kind":"response","id":2,"ok":true}"#;
+            peer.send(WsMessage::text(wrong)).await.unwrap();
+            check_ping(&mut peer).await;
+            assert!(matches!(waiter.try_recv(), Err(TryRecvError::Empty)));
+            let rejected = r#"{"kind":"response","id":1,"ok":false}"#;
+            peer.send(WsMessage::text(rejected)).await.unwrap();
+            assert!(waiter.await.is_err());
+            assert!(peer.next().await.unwrap().unwrap().is_close());
+            check_ping(&mut old).await;
+        })
+        .await
+        .unwrap();
+
+        // Keep the candidate open and silent for the real hello deadline.
+        let started = Instant::now();
+        timeout(KEEPALIVE_HANDSHAKE_TIMEOUT + TEST_WAIT, async {
+            let waiter = enqueue(&keepalive, &b);
+            let mut peer = accept_hello(&b).await;
+            assert!(waiter.await.is_err());
+            assert!(started.elapsed() >= KEEPALIVE_HANDSHAKE_TIMEOUT);
+            assert!(peer.next().await.unwrap().unwrap().is_close());
+            check_ping(&mut old).await;
+        })
+        .await
+        .unwrap();
+
+        timeout(TEST_WAIT, async {
+            for fake in [
+                json!({"kind":"sessions", "text":"update_applying"}),
+                json!({"kind":"update_applying", "from_version":"a", "to_version":"b"}),
+                json!({
+                    "kind":"update_applying", "from_version":"a",
+                    "to_version":"b", "relaunch":1
+                }),
+            ] {
+                old.send(WsMessage::text(fake.to_string())).await.unwrap();
+            }
+            check_ping(&mut old).await;
+
+            let oversized = json!({
+                "kind":"update_applying", "from_version":"a".repeat(257),
+                "to_version":"b", "relaunch":true
+            });
+            let oversized = WsMessage::text(oversized.to_string());
+            old.send(oversized).await.unwrap();
+            check_disconnected(&mut old).await;
+            assert!(!shutdown.is_cancelled());
+            assert!(timeout(NO_RESPAWN_WAIT, a.accept()).await.is_err());
+            assert!(timeout(NO_RESPAWN_WAIT, b.accept()).await.is_err());
+
+            let mut restored = ensure_peer(&keepalive, &a).await;
+            let real = ServerFrame::UpdateApplying {
+                from_version: "old".into(),
+                to_version: "new".into(),
+                relaunch: true,
+            };
+            let update = WsMessage::text(serde_json::to_string(&real).unwrap());
+            let started = Instant::now();
+            restored.send(update).await.unwrap();
+            shutdown.cancelled().await;
+            assert!(started.elapsed() >= UPDATE_APPLYING_FLUSH_GRACE);
+            assert!(restored.next().await.unwrap().unwrap().is_close());
+        })
+        .await
+        .unwrap();
+        keepalive.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn bounded_keepalive_replacement() {
+        use futures_util::FutureExt as _;
+        use tokio::io::AsyncWriteExt as _;
+
+        let stopped = CancellationToken::new();
+        stopped.cancel();
+        let upstream = Upstream::auto(String::new(), stopped);
+        assert!(upstream.attach_existing().now_or_never().is_some());
+        upstream.shutdown().await;
+
+        let local = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let other = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let shutdown = CancellationToken::new();
+        let keepalive = Keepalive::new(String::new(), shutdown.clone());
+        assert_eq!(keepalive.tx.max_capacity(), MAX_ACTIVE);
+        let connector = web_connector();
+        let endpoint = target(&local);
+        let accept = async || {
+            let stream = local.accept().await.unwrap().0;
+            tokio_tungstenite::accept_async(stream).await.unwrap()
+        };
+        let (ws, mut old) = tokio::join!(connector.connect(&endpoint, TEST_WAIT), accept());
+        let ws = ws.unwrap();
+        assert_eq!(ws.get_config().max_frame_size, Some(MAX_UPSTREAM_FRAME));
+        assert_eq!(ws.get_config().max_message_size, Some(MAX_UPSTREAM_MESSAGE));
+        let confirm = async {
+            assert!(old.next().await.unwrap().unwrap().is_text());
+            old.send(hello()).await.unwrap();
+        };
+        tokio::join!(keepalive.attach_existing(ws, endpoint.clone()), confirm);
+        timeout(TEST_WAIT, async {
+            let dial = connector.connect(&endpoint, TEST_WAIT);
+            let (ws, mut extra) = tokio::join!(dial, accept());
+            let ws = ws.unwrap();
+            keepalive.attach_existing(ws, endpoint.clone()).await;
+            assert!(extra.next().await.unwrap().unwrap().is_close());
+            check_ping(&mut old).await;
+        })
+        .await
+        .unwrap();
+        timeout(TEST_WAIT, keepalive.ensure(endpoint)).await.unwrap();
+        assert!(timeout(NO_RESPAWN_WAIT, local.accept()).await.is_err());
+
+        let replace = async {
+            let stream = other.accept().await.unwrap().0;
+            let mut new = tokio_tungstenite::accept_async(stream).await.unwrap();
+            assert!(new.next().await.unwrap().unwrap().is_text());
+            assert!(timeout(NO_RESPAWN_WAIT, old.next()).await.is_err());
+            new.send(hello()).await.unwrap();
+            assert!(old.next().await.unwrap().unwrap().is_close());
+            new
+        };
+        let ((), mut new) = tokio::join!(keepalive.ensure(target(&other)), replace);
+        let fake = json!({"kind":"sessions", "text":"update_applying"});
+        let large = format!("{}{fake}", " ".repeat(FAST_BYTES));
+        new.send(WsMessage::text(large)).await.unwrap();
+        new.send(WsMessage::Ping(vec![7].into())).await.unwrap();
+        assert!(new.next().await.unwrap().unwrap().is_pong());
+        let mut header = vec![0x81, 127];
+        header.extend_from_slice(&(MAX_UPSTREAM_FRAME as u64 + 1).to_be_bytes());
+        new.get_mut().write_all(&header).await.unwrap();
+        assert!(matches!(timeout(TEST_WAIT, new.next()).await, Ok(None | Some(Err(_)))));
+        assert!(!shutdown.is_cancelled());
+        assert!(timeout(NO_RESPAWN_WAIT, other.accept()).await.is_err());
+        keepalive.shutdown().await;
+    }
 
     #[tokio::test]
     async fn keepalive_sends_hello_reuses_same_url_and_closes_on_shutdown() {
