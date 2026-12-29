@@ -258,9 +258,26 @@ private slots:
 		QFETCH(QString, scenario);
 		QFETCH(QString, op);
 		FakeBackend backend;
+		// Closing the client can resume both observers, even on a failed assertion.
+		int targetDone = 0, otherDone = 0;
+		int targetAtEvent = -1, otherAtEvent = -1;
+		bool between = false;
+		const auto observe = [](auto task, int& count) -> decltype(task) {
+			auto result = co_await task;
+			++count;
+			co_return result;
+		};
 		ServerClient client;
 		QVERIFY(open(client, backend));
 		QSignalSpy events(&client, &ServerClient::frameReceived);
+		const auto event = connect(&client, &ServerClient::frameReceived, this, [&](const proto::ServerFrame& frame) {
+			if(targetAtEvent != -1) return;
+			const auto* toast = std::get_if<proto::ToastFrame>(&frame);
+			between = toast && toast->text == "between"_L1;
+			targetAtEvent = targetDone;
+			otherAtEvent = otherDone;
+		});
+		const auto cleanup = qScopeGuard([&] { disconnect(event); });
 		const auto file = u"ref.json"_s;
 		const QJsonObject row{{u"file"_s, file}, {u"active"_s, true}, {u"exists"_s, true}, {u"summary"_s, u""_s},
 		                      {u"modified_at"_s, 0}, {u"size"_s, 2}};
@@ -299,17 +316,22 @@ private slots:
 			else if(scenario == "whitespace"_L1) frame.insert(u"code"_s, u"  "_s);
 			else if(scenario != "missing"_L1) frame.insert(u"code"_s, scenario);
 		}
-		auto other = client.prompt(u"ses_1"_s, u"first"_s);
-		const auto check = [&](auto task) {
+		auto other = observe(client.prompt(u"ses_1"_s, u"first"_s), otherDone);
+		const auto check = [&](auto task) -> void {
+			auto observed = observe(std::move(task), targetDone);
 			QTRY_VERIFY(backend.requests().size() == 3);
+			const auto prompt = backend.requests().at(1);
 			const auto target = backend.requests().last();
 			QVERIFY(target.value(u"op"_s).toString() == op);
+			QVERIFY(prompt.value(u"op"_s).toString() == "prompt"_L1);
+			QVERIFY(prompt.contains(u"id"_s) && target.contains(u"id"_s) && prompt.value(u"id"_s) != target.value(u"id"_s));
+			QVERIFY(targetDone == 0 && otherDone == 0);
 			frame.insert(u"id"_s, target.value(u"id"_s));
 			backend.send(frame);
-			backend.respond(target, body);
 			backend.send(toastFrame(u"between"_s));
-			backend.respond(backend.requests().at(1), promptResult(u"first"_s));
-			const auto out = await(std::move(task));
+			QTRY_VERIFY(targetAtEvent != -1);
+			QVERIFY(between && targetAtEvent == 1 && otherAtEvent == 0);
+			const auto out = await(std::move(observed));
 			QVERIFY(out && out->has_value() == success);
 			if(!success)
 			{
@@ -318,14 +340,19 @@ private slots:
 				QVERIFY(failure.code == (rejected ? frame.value(u"code"_s).toString() : QString()));
 				QVERIFY(rejected || failure.message == "malformed response"_L1);
 			}
+			// The duplicate must not be able to supply the result checked above.
+			backend.respond(target, body);
+			backend.respond(prompt, promptResult(u"first"_s));
 		};
 		if(op == "get_config_files"_L1) check(client.getConfigFiles());
 		else if(op == "save_config_file"_L1) check(client.saveConfigFile(file, u"{}"_s));
 		else if(op == "preview_config_reset"_L1) check(client.previewConfigReset(file, u"r"_s, u"{}"_s, {}, {.all = true}));
 		else if(op == "detach"_L1) check(client.detach(u"ses_1"_s));
 		else check(client.prompt(u"ses_1"_s, u"second"_s));
+		if(QTest::currentTestFailed()) return;
 		const auto first = await(std::move(other));
 		QVERIFY(first && *first && (*first)->messageId == "first"_L1);
+		QVERIFY(targetDone == 1 && otherDone == 1);
 		QVERIFY(events.size() == 1 && backend.requests().size() == 3 && client.isOpen());
 	}
 
