@@ -1457,13 +1457,9 @@ async fn load_proxy_for_cwd(
     hub: &Arc<Hub>,
     cwd: &str,
 ) -> Result<ref_config::ProxyConfig, ApiError> {
-    let hub_clone = hub.clone();
-    let cwd_owned = cwd.to_string();
-    tokio::task::spawn_blocking(move || {
-        hub_clone.try_load_config(Path::new(&cwd_owned)).map(|cfg| cfg.proxy)
-    })
-    .await
-    .map_err(|_| ApiError::from("Loading proxy configuration failed."))?
+    crate::ops::load_config_checked(hub, PathBuf::from(cwd))
+        .await
+        .map(|cfg| cfg.proxy)
 }
 
 impl From<PatchError> for ApiError {

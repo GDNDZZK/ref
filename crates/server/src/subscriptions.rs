@@ -216,7 +216,6 @@ fn is_subscription_due(
 }
 
 async fn load_proxy_for(hub: &Arc<Hub>, cwd: Option<&str>) -> Result<ProxyConfig, String> {
-    let hub_clone = hub.clone();
     let dir = cwd
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -224,9 +223,9 @@ async fn load_proxy_for(hub: &Arc<Hub>, cwd: Option<&str>) -> Result<ProxyConfig
         .or_else(|| hub.opts.server_cwd.clone())
         .or_else(|| std::env::current_dir().ok())
         .unwrap_or_else(|| PathBuf::from("."));
-    tokio::task::spawn_blocking(move || hub_clone.try_load_config(&dir).map(|cfg| cfg.proxy))
+    crate::ops::load_config_checked(hub, dir)
         .await
-        .map_err(|_| NETWORK)?
+        .map(|cfg| cfg.proxy)
         .map_err(|_| NETWORK.into())
 }
 
