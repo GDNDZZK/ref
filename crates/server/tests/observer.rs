@@ -394,7 +394,8 @@ async fn observer_bound_attachment() {
     send(&mut obs, 2, attach_request(&s, None)).await;
     let (ok, snapshot, _, _) = response_coded(&mut obs, 2, &mut vec![]).await;
     assert!(ok && !snapshot.to_string().contains(&key));
-    let stub = &snapshot["snapshot"]["messages"][0]["parts"][1]["image"];
+    let stub = &snapshot["snapshot"]["messages"][0]["parts"][1];
+    assert!(stub["type"] == "image");
     assert!(stub["id"] == id && stub["data"] == "");
     assert!(stub.get("resource").is_none());
     let get = |image_id: String| Request::GetImage {
