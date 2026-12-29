@@ -142,7 +142,7 @@ export class ChatSession {
   private transcript: Transcript
   private readonly flushing = ref(false) // something waits for the next frame
   private readonly images = new ImagePreviews('stored')
-  private readonly messageImages = new Map<string, Set<string>>() // message id -> image ids
+  private readonly messageImages = shallowReactive(new Map<string, Set<string>>()) // message id -> image ids
   private readonly imageRevisions = shallowReactive(new Map<string, number>())
   private readonly removedBeforeFlush = new Set<string>()
   private imageSerial = 0
@@ -216,6 +216,21 @@ export class ChatSession {
 
   imageRevision(imageId: string): number {
     return this.imageRevisions.get(imageId) ?? 0
+  }
+
+  // Blocks can outlive their messages until the next frame (or through an exit
+  // animation). Only the current index can authorize a new viewer.
+  storedImageBound(imageId: string, residentOnly = false): boolean {
+    // Stub ids end in :part:n or :g:n. The message id itself can contain colons.
+    const last = imageId.lastIndexOf(':')
+    const ownerEnd = imageId.lastIndexOf(':', last - 1)
+    if (ownerEnd <= 0 || !/^\d+$/.test(imageId.slice(last + 1))) return false
+    const part = imageId.slice(ownerEnd + 1, last)
+    if (part !== 'g' && !/^\d+$/.test(part)) return false
+    const mid = imageId.slice(0, ownerEnd)
+    if (!this.messageImages.get(mid)?.has(imageId)) return false
+    if (this.seqOf(mid) !== undefined) return true
+    return !residentOnly && this.queued.some((message) => message.id === mid)
   }
 
   get storedImagesEnabled(): boolean {
@@ -813,7 +828,9 @@ export class ChatSession {
       }
       return this.previews.load(this.deps.api(), this.id, imageId, retry, signal)
     }
-    if (!this.storedImagesEnabled) return Promise.reject(new RefError('Unavailable', 'preview_unbound'))
+    if (!this.storedImagesEnabled || !this.storedImageBound(imageId)) {
+      return Promise.reject(new RefError('Unavailable', 'preview_unbound'))
+    }
     return this.images.load(this.deps.api(), this.id, imageId, retry, signal)
   }
 
@@ -915,7 +932,7 @@ export class ChatSession {
   private recordImage(messageId: string, id: string): void {
     let set = this.messageImages.get(messageId)
     if (!set) {
-      set = new Set<string>()
+      set = shallowReactive(new Set<string>())
       this.messageImages.set(messageId, set)
     }
     set.add(id)
