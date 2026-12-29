@@ -79,7 +79,7 @@ pub(crate) struct RawGroup {
 }
 
 /// Session state besides info/messages, stored as JSON in `sessions.extra`.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct Extra {
     #[serde(default)]
     reported: bool,
@@ -1870,9 +1870,12 @@ fn write_parent(tx: &rusqlite::Transaction<'_>, p: &Persisted, extra: &Extra, fr
         if let SqlValue::Text(raw) = &old[1] && serde_json::from_str::<SessionInfo>(raw)? == *i {
             values[1] = old[1].clone();
         }
-        if let SqlValue::Text(raw) = &old[7] && let Ok(previous) = serde_json::from_str::<Extra>(raw)
-            && serde_json::to_string(&previous)? == serde_json::to_string(extra)?
-        {
+        let same_extra = match &old[7] {
+            SqlValue::Null => *extra == Extra::default(),
+            SqlValue::Text(raw) => serde_json::from_str::<Extra>(raw).is_ok_and(|old| old == *extra),
+            _ => false,
+        };
+        if same_extra {
             values[7] = old[7].clone();
         }
         let mut changed = Vec::new();
@@ -1893,10 +1896,25 @@ fn write_parent(tx: &rusqlite::Transaction<'_>, p: &Persisted, extra: &Extra, fr
     Ok(values)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TailOp { Keep, LayoutOnly, Replace }
+
+// Prove retention independently of the new shared stamp. Include the physical
+// sequence and SQLite storage classes, even for a legacy NULL timestamp.
+fn seal_kept(hash: &mut Sha256, row: &rusqlite::Row<'_>, op: TailOp) -> DbResult<()> {
+    let columns = match op {
+        TailOp::Keep => 5,
+        TailOp::LayoutOnly => 4,
+        TailOp::Replace => return Ok(()),
+    };
+    hash.update([columns as u8]);
+    hash_columns(hash, row, columns)
+}
+
 // Stream raw columns, including unreadable data before W. Only the writable
 // range is decoded, never the entire history to check a narrow live window.
 fn shared_rows(db: &Connection, sid: &str, window: Option<&Persisted>,
-    mut compare: impl FnMut(u64, &Message, Option<bool>) -> DbResult<()>)
+    mut compare: impl FnMut(u64, &Message, Option<TailOp>, &rusqlite::Row<'_>) -> DbResult<()>)
     -> DbResult<(SharedStamp, [u8; 32])> {
     ensure(valid_id(sid))?;
     let w = window.map_or(0, |p| p.window_start_seq);
@@ -1925,10 +1943,18 @@ fn shared_rows(db: &Connection, sid: &str, window: Option<&Persisted>,
             let actual = compute_layout_meta(seq, &m);
             ensure(m.id == id && time.is_none_or(|v| v == m.time) && meta.seq == seq
                 && meta.id == id && meta.role == actual.role && meta.source_kind == actual.source_kind)?;
-            let equal = p.messages.get(usize::try_from(seq - w).map_err(|_| conflict())?)
-                .map(|expected| meta == actual && crate::session::same_handoff_message(&m, expected));
+            let op = p.messages.get(usize::try_from(seq - w).map_err(|_| conflict())?)
+                .map(|expected| {
+                    if !crate::session::same_handoff_message(&m, expected) {
+                        TailOp::Replace
+                    } else if meta == actual {
+                        TailOp::Keep
+                    } else {
+                        TailOp::LayoutOnly
+                    }
+                });
             // Check even a row scheduled for deletion: its ID cannot be recycled in the new tail.
-            compare(seq, &m, equal)?;
+            compare(seq, &m, op, row)?;
         }
         if !valid_id(&id) || !ids.insert(id) { id_floor = end; }
     }
@@ -1940,7 +1966,7 @@ fn shared_rows(db: &Connection, sid: &str, window: Option<&Persisted>,
 
 fn shared_stamp(db: &Connection, sid: &str) -> DbResult<SharedStamp> {
     parent_seal(db, sid)?;
-    Ok(shared_rows(db, sid, None, |_, _, _| Ok(()))?.0)
+    Ok(shared_rows(db, sid, None, |_, _, _, _| Ok(()))?.0)
 }
 
 fn check_text_save(db: &Connection, base: &TextBase) -> DbResult<()> {
@@ -1961,7 +1987,7 @@ fn check_text_save(db: &Connection, base: &TextBase) -> DbResult<()> {
         (TextState::Shared { stamp, window }, SaveResult::Committed, Some(parent)) => {
             ensure(stamp.id_floor == base.id_floor() && stamp.id_floor <= *window
                 && parent_seal(&tx, &last.sid)? == parent
-                && &shared_rows(&tx, &last.sid, None, |_, _, _| Ok(()))?.0 == stamp)?;
+                && &shared_rows(&tx, &last.sid, None, |_, _, _, _| Ok(()))?.0 == stamp)?;
         }
         _ => return Err(conflict()),
     }
@@ -2015,7 +2041,11 @@ fn stage_save(tx: &rusqlite::Transaction<'_>, p: &Persisted, base: Option<&TextB
         }
         Ok(())
     };
-    let mut same = Vec::new();
+    let mut ops = Vec::new();
+    let kept_domain = || Sha256::new().chain_update(b"ref/store/kept/v1\0")
+        .chain_update((sid.len() as u64).to_le_bytes()).chain_update(sid).chain_update(w.to_le_bytes());
+    let mut kept = kept_domain();
+    let mut kept_count = 0usize;
     let mut prefix = None;
     let end = if text_only {
         match previous {
@@ -2037,9 +2067,13 @@ fn stage_save(tx: &rusqlite::Transaction<'_>, p: &Persisted, base: Option<&TextB
             0
         } else {
             parent_seal(tx, sid)?;
-            let (current, raw) = shared_rows(tx, sid, Some(p), |seq, m, equal| {
+            let (current, raw) = shared_rows(tx, sid, Some(p), |seq, m, op, row| {
                 check_old(seq, m)?;
-                if let Some(equal) = equal { same.push(equal); }
+                if let Some(op) = op {
+                    seal_kept(&mut kept, row, op)?;
+                    kept_count += usize::from(op != TailOp::Replace);
+                    ops.push(op);
+                }
                 Ok(())
             })?;
             ensure(current.id_floor == id_floor)?;
@@ -2054,6 +2088,9 @@ fn stage_save(tx: &rusqlite::Transaction<'_>, p: &Persisted, base: Option<&TextB
         }
     };
     ensure(w <= end && n >= floor)?;
+    if !text_only {
+        ensure(ops.len() == usize::try_from(end.min(n) - w).map_err(|_| conflict())?)?;
+    }
     let mut last = LastSave { sid: sid.into(), result: SaveResult::Committed, shared_parent: None };
     if fresh {
         ensure(w == 0 && physical_end(tx, sid)? == 0)?;
@@ -2077,7 +2114,7 @@ fn stage_save(tx: &rusqlite::Transaction<'_>, p: &Persisted, base: Option<&TextB
     ensure(base.is_none_or(|b| !b.conflicted()))?;
     let extra = Extra { reported: p.reported, context_notice: p.context_notice, model_explicit: p.model_explicit };
     let parent = write_parent(tx, p, &extra, fresh)?;
-    write_tail(tx, p, first, end, text_only, &same)?;
+    write_tail(tx, p, first, end, text_only, &ops)?;
     ensure(parent_values(tx, sid)? == parent)?;
     let (next, cached) = if text_only {
         let (stamp, new_floor) = text_stamp_with(tx, sid, |seq, m| {
@@ -2095,7 +2132,22 @@ fn stage_save(tx: &rusqlite::Transaction<'_>, p: &Persisted, base: Option<&TextB
         ensure(Some(raw) == prefix)?;
         (TextState::Loaded(stamp), None)
     } else {
-        let (stamp, raw) = shared_rows(tx, sid, Some(p), |_, _, equal| ensure(equal == Some(true)))?;
+        let mut after = kept_domain();
+        let mut after_count = 0usize;
+        let mut seen = 0usize;
+        let (stamp, raw) = shared_rows(tx, sid, Some(p), |seq, _, op, row| {
+            ensure(op == Some(TailOp::Keep))?;
+            // Read back according to the pre-write plan, not the newly computed
+            // Keep. Appended rows have no previous encoding to preserve.
+            if seq < end {
+                let original = *ops.get(seen).ok_or_else(conflict)?;
+                seal_kept(&mut after, row, original)?;
+                after_count += usize::from(original != TailOp::Replace);
+            }
+            seen = seen.checked_add(1).ok_or_else(conflict)?;
+            Ok(())
+        })?;
+        ensure(seen == p.messages.len() && kept_count == after_count && kept.finalize() == after.finalize())?;
         ensure(stamp.end == n && stamp.id_floor == id_floor && prefix.is_none_or(|before| raw == before))?;
         last.shared_parent = Some(parent_seal(tx, sid)?);
         let cached = Cached { info: hash_json(&(&p.info, &extra)), window_start_seq: w,
@@ -2110,15 +2162,29 @@ fn stage_save(tx: &rusqlite::Transaction<'_>, p: &Persisted, base: Option<&TextB
 }
 
 fn write_tail(tx: &rusqlite::Transaction<'_>, p: &Persisted, first: u64, end: u64,
-    text_only: bool, same: &[bool]) -> DbResult<()> {
+    text_only: bool, ops: &[TailOp]) -> DbResult<()> {
     let sid = &p.info.id;
     let mut seq = first;
     let start = usize::try_from(first - p.window_start_seq).map_err(|_| conflict())?;
     for (idx, m) in p.messages.iter().enumerate().skip(start) {
         ensure(!text_only || attachments::valid_import(m))?;
-        if !text_only && seq < end && *same.get(idx).ok_or_else(conflict)? {
-            seq += 1;
-            continue;
+        if !text_only && seq < end {
+            match ops.get(idx).ok_or_else(conflict)? {
+                TailOp::Keep => {
+                    seq += 1;
+                    continue;
+                }
+                TailOp::LayoutOnly => {
+                    let layout = serde_json::to_string(&compute_layout_meta(seq, m))?;
+                    let mut stmt = tx.prepare_cached(
+                        "UPDATE messages SET layout_meta=?3 WHERE session_id=?1 AND seq=?2",
+                    )?;
+                    ensure(stmt.execute(params![sid, seq, layout])? == 1)?;
+                    seq += 1;
+                    continue;
+                }
+                TailOp::Replace => {}
+            }
         }
         let data = serde_json::to_string(m)?;
         let meta = serde_json::to_string(&compute_layout_meta(seq, m))?;
@@ -4516,6 +4582,29 @@ mod tests {
         } else {
             let LiveLoad { mut p, base, .. } = a.load_for_live("s").unwrap();
             assert_eq!(p.window_start_seq, u64::from(compact));
+            if case == "both" {
+                let plan = |draft: &Persisted| {
+                    let mut ops = Vec::new();
+                    shared_rows(&db, "s", Some(draft), |seq, m, op, row| {
+                        ensure(seq == draft.window_start_seq + ops.len() as u64
+                            && seq == row.get::<_, u64>(0)? && m.id == row.get::<_, String>(1)?)?;
+                        ops.push(op);
+                        Ok(())
+                    }).unwrap();
+                    ops
+                };
+                let mut expected_ops = vec![Some(TailOp::Keep); p.messages.len()];
+                let idx = expected_ops.len() - 1;
+                expected_ops[idx] = Some(TailOp::LayoutOnly);
+                assert!(plan(&p) == expected_ops);
+                let mut draft = p.clone();
+                draft.messages[idx].parts[0] = Part::Text { text: "six".into(), time: 1 };
+                expected_ops[idx] = Some(TailOp::Replace);
+                assert!(plan(&draft) == expected_ops);
+                draft.messages.pop();
+                expected_ops[idx] = None;
+                assert!(plan(&draft) == expected_ops);
+            }
             if case != "keep" {
                 p.info.title = "new".into();
                 p.info.closed_at = Some(17);
