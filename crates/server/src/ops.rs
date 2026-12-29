@@ -466,11 +466,15 @@ async fn get_or_load_in(
         check_attach(hub, attach)?;
         #[cfg(test)]
         crate::hub::tests::pause_at("install");
+        #[cfg(test)]
+        if let Some(p) = hub.w3_probe.get() { p.pause_blocking(Point::Candidate); }
         let winner = match attach {
             Some(c) => hub.install_checked(s.clone(), &ticket, None, Some(&c.kill))?,
             None => hub.install_loaded(s.clone(), &ticket)?,
         };
         if !Arc::ptr_eq(&winner, &s) {
+            #[cfg(test)]
+            if let Some(p) = hub.w3_probe.get() { p.hit(Point::OtherWinner); }
             drop(st);
             return loaded(hub, winner, owner);
         }
@@ -942,7 +946,7 @@ pub(crate) mod tests {
     #[derive(Clone, Copy, PartialEq, Eq)]
     pub(crate) enum Point {
         DbResult, ConfigWait, ConfigWork, WorkerDone, Installed, Applied, Watched, Started,
-        Saving, Viewed, WatchReady, ConfigSkipped, WatchDone,
+        Saving, Viewed, WatchReady, ConfigSkipped, Candidate, OtherWinner, Notified, WatchDone,
     }
 
     pub(crate) struct Probe {
@@ -1027,7 +1031,7 @@ pub(crate) mod tests {
                     panic!("worker gate");
                 }
             }
-            self.hit(Point::WorkerDone);
+            if matches!(point, Point::DbResult | Point::ConfigWork) { self.hit(Point::WorkerDone); }
         }
 
         pub(crate) fn release(&self) {
@@ -1484,6 +1488,7 @@ pub(crate) mod tests {
 
     async fn contenders(attach: bool, cancel_first: Option<bool>) {
         let (hub, x, y) = history().await;
+        let _cleanup = cleanup(&hub);
         let p = Probe::install(&hub, Some(Point::DbResult));
         let release = Release(p.clone());
         let (c, other) = (hub.add_conn(), hub.add_conn());
@@ -1499,10 +1504,14 @@ pub(crate) mod tests {
             }
         });
         p.drive(&mut second, Point::ConfigWait, 1).await;
+        assert!(hub.session(&x.id).is_none());
+        assert_eq!(load_refs(&hub, &x.id), Some(2));
         let mut status = std::task::Poll::Pending;
         if cancel_first == Some(true) {
             c.kill.cancel();
             status = futures_util::poll!(&mut first);
+            assert!(hub.session(&x.id).is_none());
+            assert_eq!(load_refs(&hub, &x.id), Some(1));
         }
         drop(guard);
         let winner = tokio::time::timeout(SESSION_STOP_WAIT, second).await.expect("winner");
@@ -1539,6 +1548,115 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn live_contenders_share_initialization() { contenders(true, None).await; }
+
+    async fn install_race(attach: bool, cancel: bool) {
+        use futures_util::FutureExt;
+        use ref_proto::ServerFrame;
+        use std::panic::AssertUnwindSafe;
+        use tokio::time::timeout;
+
+        let (hub, x, y) = history().await;
+        let _cleanup = cleanup(&hub);
+        let starts = hub.mcp.counts()[1];
+        assert!(x.info().closed_at.is_some() && registered(&hub, &y));
+        let (a, b) = (hub.add_conn(), hub.add_conn());
+        a.lock().hello = true;
+        b.lock().hello = true;
+        let p = Probe::install(&hub, Some(Point::Candidate));
+        let release = Release(p.clone());
+        let check_counts = |loads: usize, installs: usize, other: usize| {
+            for point in [Point::DbResult, Point::ConfigWait, Point::ConfigWork, Point::Candidate] {
+                assert_eq!(p.count(point), loads);
+            }
+            assert_eq!(p.count(Point::WorkerDone), 2 * loads);
+            assert_eq!(p.initializations(), [installs; 5]);
+            assert_eq!(p.count(Point::Notified), installs);
+            assert_eq!(hub.mcp.counts()[1], starts + installs);
+            assert_eq!(p.count(Point::OtherWinner), other);
+            assert_eq!(p.count(Point::Viewed), 0);
+            assert!(!p.expired.load(SeqCst));
+        };
+        let check_winner = |winner: &Arc<Session>| {
+            assert!(registered(&hub, winner) && registered(&hub, &y));
+            assert!(winner.id == x.id && !Arc::ptr_eq(winner, &x));
+            assert_eq!(winner.info().attached, 0);
+            assert!(winner.info().goal.is_none());
+            assert!(a.lock().watch.is_empty());
+            assert!(a.lock().fg.is_empty());
+            assert!(b.lock().fg.is_empty());
+            assert_eq!(b.lock().watch.contains(&x.id), attach);
+            for c in [&a, &b] {
+                assert_eq!(c.attach_slots.available_permits(), 1);
+                assert!(c.out.drain().iter().all(|f| matches!(f, ServerFrame::Sessions { .. })));
+            }
+            assert_eq!(hub.attach_slots.available_permits(), 4);
+        };
+
+        // Drive just the load kernel on another thread. Its private lock must not
+        // block this runtime's driver, B's database/config reads or the winner watcher.
+        let runtime = tokio::runtime::Handle::current();
+        let (h, sid, conn) = (hub.clone(), x.id.clone(), a.clone());
+        let mut first = tokio::task::spawn_blocking(move || {
+            runtime.block_on(load_for_attach(&h, &sid, &conn))
+        });
+        let stage = AssertUnwindSafe(async {
+            p.reached(Point::Candidate, 1).await;
+            assert!(hub.session(&x.id).is_none());
+            check_counts(1, 0, 0);
+            let winner = if attach {
+                let request = crate::api::attach_socket(&hub, &b, 2, attach_req(&x, false));
+                assert!(matches!(timeout(SESSION_STOP_WAIT, request).await, Ok(Ok(()))));
+                assert_eq!(b.attach_slots.available_permits(), 0);
+                assert_eq!(hub.attach_slots.available_permits(), 3);
+                let frames = b.out.drain();
+                let mut business = frames.iter().filter(|f| !matches!(f, ServerFrame::Sessions { .. }));
+                assert!(matches!(business.next(), Some(ServerFrame::Response {
+                    id: 2, ok: true, result, error: None, code: None,
+                }) if result["snapshot"]["info"]["id"] == x.id));
+                assert!(matches!(business.next(), Some(ServerFrame::Event {
+                    session_id, event: SessionEvent::Info { .. },
+                }) if session_id == &x.id));
+                assert!(business.next().is_none());
+                hub.session(&x.id).expect("registered attach winner")
+            } else {
+                timeout(SESSION_STOP_WAIT, get_or_load(&hub, &x.id)).await
+                    .expect("ordinary timeout").ok().expect("ordinary winner")
+            };
+            check_winner(&winner);
+            check_counts(2, 1, 0);
+            assert!(!first.is_finished());
+            winner
+        }).catch_unwind().await;
+        // Kill inside the poll already past check_attach, never before Candidate.
+        if cancel || stage.is_err() { a.kill.cancel(); }
+        drop(release);
+        let Ok(Ok(result)) = timeout(SESSION_STOP_WAIT, &mut first).await else {
+            panic!("candidate driver did not finish normally");
+        };
+        let winner = stage.ok().expect("winner stage");
+        if cancel {
+            assert!(result.is_err_and(|e| e == "Connection closed."));
+        } else {
+            assert!(result.is_ok_and(|s| Arc::ptr_eq(&s, &winner)));
+        }
+        check_counts(2, 1, usize::from(!cancel));
+        check_winner(&winner);
+        assert!(hub.store.flush().is_ok());
+        let saved = hub.store.load(&x.id).ok().expect("reopened history");
+        assert!(saved.info.closed_at.is_none() && winner.info().closed_at.is_none());
+        assert!(saved.messages.len() == 1 && saved.messages[0].id == x.lock().messages[0].id);
+        assert!(saved.messages[0].raw_text() == "keep");
+        assert!(!winner.lock().text_base.conflicted());
+    }
+
+    #[tokio::test]
+    async fn install_loser_returns_ordinary_winner() { install_race(false, false).await; }
+
+    #[tokio::test]
+    async fn install_loser_returns_attach_winner() { install_race(true, false).await; }
+
+    #[tokio::test]
+    async fn killed_install_loser_keeps_attach_winner() { install_race(true, true).await; }
 
     async fn attach_cut(point: &'static str, change: &str) {
         let (hub, x, y) = history().await;

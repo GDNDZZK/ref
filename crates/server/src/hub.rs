@@ -1042,6 +1042,8 @@ impl Hub {
     }
 
     pub(crate) fn session_installed(&self) {
+        #[cfg(test)]
+        if let Some(p) = self.w3_probe.get() { p.hit(crate::ops::tests::Point::Notified); }
         self.mark_dirty();
         self.last_open.dismiss(self);
     }
