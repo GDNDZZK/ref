@@ -1156,7 +1156,8 @@ QCoro::Task<> ConfigEditorController::previewResetTask(QString file, QString exp
 	}
 	if(!check)
 	{
-		setErrorText(editError(result ? QString() : result.error().code));
+		const auto code = result || result.error().code == "config_commit_unknown"_L1 ? QString() : result.error().code;
+		setErrorText(editError(code));
 	}
 	else
 	{
