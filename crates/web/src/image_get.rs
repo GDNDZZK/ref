@@ -13,15 +13,17 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
+use hmac::{Hmac, Mac};
 use image::ImageFormat;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_util::sync::CancellationToken;
 
+use crate::channel::to_hex;
 use crate::guard::{constant_time_eq, origin_matches_host};
 use crate::routes::AppState;
-use crate::token::random_hex;
+use crate::token::{random_bytes, random_hex};
 use crate::tunnel::PendingImage;
 
 const PREFIX: &str = "/api/image/v1/";
@@ -64,6 +66,49 @@ pub(crate) struct Link {
     bind: String,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ResourceVariant {
+    OriginalV1,
+    ObserverV1,
+}
+
+impl ResourceVariant {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::OriginalV1 => "original-v1",
+            Self::ObserverV1 => "observer-v1",
+        }
+    }
+
+    fn allows(self, readonly: bool) -> bool {
+        match self {
+            Self::OriginalV1 => !readonly,
+            Self::ObserverV1 => readonly,
+        }
+    }
+}
+
+fn resource_ids(
+    key: &[u8; 32],
+    variant: ResourceVariant,
+    mime: &str,
+    digest: &[u8; 32],
+) -> (String, String) {
+    let id = |domain: &[u8]| {
+        let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("HMAC accepts 32-byte keys");
+        mac.update(domain);
+        mac.update(variant.label().as_bytes());
+        mac.update(b"\0");
+        mac.update(mime.as_bytes());
+        mac.update(b"\0");
+        mac.update(digest);
+        to_hex(&mac.finalize().into_bytes())
+    };
+    let object = id(b"ref-img/object/v1\0");
+    let tag = id(b"ref-img/etag/v1\0");
+    (object, format!("\"{tag}\""))
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct Scope(String);
 
@@ -89,13 +134,25 @@ struct Grant {
     etag: String,
     mime: &'static str,
     digest: [u8; 32],
+    resource: Option<ResourceVariant>,
+    stable: bool,
     forget_at: Instant,
     lease: Option<(Bytes, Instant)>,
+}
+
+impl Grant {
+    fn same_representation(&self, other: &Self) -> bool {
+        self.resource == other.resource
+            && self.stable == other.stable
+            && self.mime == other.mime
+            && self.digest == other.digest
+    }
 }
 
 struct Entry {
     // Latest decision in request order. No version at that order means no grant.
     committed: u64,
+    resource_denied_through: u64,
     version: Option<Grant>,
     _slot: OwnedSemaphorePermit,
 }
@@ -155,12 +212,32 @@ impl AsRef<[u8]> for ChargedBytes {
 struct Tunnel {
     origin: String,
     readonly: bool,
+    cache_key: [u8; 32],
     order: u64,
     entries: HashMap<Arc<Key>, Entry>,
-    objects: HashMap<String, Arc<Key>>,
+    objects: HashMap<String, Vec<Arc<Key>>>,
     codes: HashMap<[u8; 32], BindCode>,
     cookie: Option<Cookie>,
     budget: Budget,
+}
+
+fn retain_members(members: &mut Vec<Arc<Key>>, keep: impl Fn(&Arc<Key>) -> bool) -> bool {
+    members.retain(keep);
+    if members.is_empty() {
+        return false;
+    }
+    if members.capacity() > 4 * members.len() {
+        members.shrink_to_fit();
+    }
+    true
+}
+
+fn unlink(objects: &mut HashMap<String, Vec<Arc<Key>>>, object: &str, key: &Arc<Key>) {
+    if let Some(members) = objects.get_mut(object)
+        && !retain_members(members, |member| !Arc::ptr_eq(member, key))
+    {
+        objects.remove(object);
+    }
 }
 
 impl Tunnel {
@@ -182,7 +259,7 @@ impl Tunnel {
         self.entries.retain(|key, entry| {
             if let Some(version) = &mut entry.version {
                 if version.forget_at <= now {
-                    self.objects.remove(&version.object);
+                    unlink(&mut self.objects, &version.object, key);
                     entry.version = None;
                 } else if matches!(&version.lease, Some((_, until)) if *until <= now) {
                     version.lease = None;
@@ -217,6 +294,27 @@ impl Tunnel {
         Some(value)
     }
 
+    fn member(&self, object: &str, key: &Arc<Key>) -> Option<&Grant> {
+        let (current, entry) = self.entries.get_key_value(key)?;
+        let grant = entry.version.as_ref()?;
+        (Arc::ptr_eq(current, key) && grant.object == object).then_some(grant)
+    }
+
+    fn check_object(&self, candidate: &Grant) -> Result<(), ImageError> {
+        let Some(members) = self.objects.get(&candidate.object) else {
+            return Ok(());
+        };
+        // All members joined under this lock with the same representation.
+        let existing = members.first().and_then(|key| self.member(&candidate.object, key));
+        let compatible = existing.is_some_and(|old| {
+            candidate.stable && old.same_representation(candidate) && old.etag == candidate.etag
+        });
+        if !compatible {
+            return Err(ImageError::Invalid);
+        }
+        Ok(())
+    }
+
     fn redeem(
         &self,
         object: &str,
@@ -231,10 +329,14 @@ impl Tunnel {
         {
             return None;
         }
-        let key = self.objects.get(object)?;
-        let grant = self.entries.get(key)?.version.as_ref()?;
-        let (bytes, expires) = grant.lease.as_ref()?;
-        (grant.object == object && *expires > now).then_some((grant, bytes))
+        self.objects.get(object)?.iter().find_map(|key| {
+            let grant = self.member(object, key)?;
+            if grant.resource.is_some_and(|variant| !variant.allows(self.readonly)) {
+                return None;
+            }
+            let (bytes, expires) = grant.lease.as_ref()?;
+            (*expires > now).then_some((grant, bytes))
+        })
     }
 }
 
@@ -262,6 +364,7 @@ impl ImageStore {
             Tunnel {
                 origin,
                 readonly,
+                cache_key: random_bytes::<32>(),
                 order: 0,
                 entries: HashMap::new(),
                 objects: HashMap::new(),
@@ -300,7 +403,9 @@ impl ImageStore {
         let matches = |key: &Key| predicate(&key.sid, &key.mid, key.part);
         if let Some(tunnel) = self.tunnels.lock().unwrap().get_mut(&scope.0) {
             tunnel.entries.retain(|key, _| !matches(key));
-            tunnel.objects.retain(|_, key| !matches(key));
+            tunnel.objects.retain(|_, members| {
+                retain_members(members, |key| !matches(key))
+            });
             tunnel.codes.retain(|_, code| !matches(&code.key));
         }
     }
@@ -353,6 +458,7 @@ impl ImageStore {
                 key.clone(),
                 Entry {
                     committed: 0,
+                    resource_denied_through: 0,
                     version: None,
                     _slot: slot(&self.keys, 1)?,
                 },
@@ -397,9 +503,36 @@ impl ImageStore {
         }
         entry.committed = generation.order;
         if let Some(grant) = entry.version.take() {
-            tunnel.objects.remove(&grant.object);
+            unlink(&mut tunnel.objects, &grant.object, &generation.key);
         }
         true
+    }
+
+    /// An uncoded upstream failure can mean a lost attachment, even before
+    /// the first conversion commits. It says nothing about unmarked images.
+    pub(crate) fn deny_resource(&self, generation: &Generation) {
+        let mut tunnels = self.tunnels.lock().unwrap();
+        let Some(tunnel) = tunnels.get_mut(&generation.scope.0) else {
+            return;
+        };
+        let MapEntry::Occupied(entry) = tunnel.entries.entry(generation.key.clone()) else {
+            return;
+        };
+        if !Arc::ptr_eq(entry.key(), &generation.key) {
+            return;
+        }
+        let entry = entry.into_mut();
+        entry.resource_denied_through = entry.resource_denied_through.max(generation.order);
+        let Some(grant) = entry.version.as_ref().filter(|v| v.resource.is_some()) else {
+            return;
+        };
+        tunnel.codes.retain(|_, code| {
+            code.order > generation.order || !Arc::ptr_eq(&code.key, &generation.key)
+        });
+        if entry.committed <= generation.order {
+            unlink(&mut tunnel.objects, &grant.object, &generation.key);
+            entry.version = None;
+        }
     }
 
     #[cfg(test)]
@@ -408,7 +541,7 @@ impl ImageStore {
         request: &PendingImage,
         image: ref_proto::ImageData,
     ) -> Result<Link, ImageError> {
-        self.prepare_data(request, &image.mime, &image.data)
+        self.prepare_data(request, &image.mime, &image.data, None)
     }
 
     /// Called only on a permit-limited blocking worker. No decoding, hashing of
@@ -418,23 +551,32 @@ impl ImageStore {
         request: &PendingImage,
         expected_mime: &str,
         encoded: &str,
+        resource: Option<ResourceVariant>,
     ) -> Result<Link, ImageError> {
         let generation = &request.generation;
         if request.scope.0 != generation.scope.0 || request.deadline <= Instant::now() {
             return Err(ImageError::Unbound);
         }
-        let size = decoded_size(encoded, request.markdown)?;
+        if resource.is_some() {
+            let slot = ref_proto::parse_image_id(&generation.key.image_id);
+            if request.markdown || !matches!(slot, Some((_, _, 0))) {
+                return Err(ImageError::Invalid);
+            }
+        }
+        let size = decoded_size(encoded, request.markdown || resource.is_some())?;
         self.prune(Instant::now());
-        let local = {
+        let (local, cache_key) = {
             let tunnels = self.tunnels.lock().unwrap();
             let tunnel = tunnels
                 .get(&request.scope.0)
                 .filter(|t| t.current(generation))
                 .ok_or(ImageError::Unbound)?;
-            if tunnel.readonly && request.markdown {
+            if (tunnel.readonly && request.markdown)
+                || resource.is_some_and(|variant| !variant.allows(tunnel.readonly))
+            {
                 return Err(ImageError::ReadOnly);
             }
-            tunnel.budget.reserve(size)?
+            (tunnel.budget.reserve(size)?, tunnel.cache_key)
         };
         let global = self.budget.reserve(size)?;
         let mut data = vec![0; size];
@@ -452,6 +594,13 @@ impl ImageStore {
             return Err(ImageError::Invalid);
         }
         let digest: [u8; 32] = Sha256::digest(&data).into();
+        let stable_variant = resource.filter(|_| !request.retry);
+        let (object, etag) = match stable_variant {
+            Some(variant) => resource_ids(&cache_key, variant, mime, &digest),
+            None => (random_hex(), format!("\"{}\"", random_hex())),
+        };
+        let bind = random_hex();
+        let bind_digest = Sha256::digest(&bind).into();
         let bytes = Bytes::from_owner(ChargedBytes {
             data,
             _local: local,
@@ -464,8 +613,27 @@ impl ImageStore {
             .filter(|t| request.deadline > now && t.current(generation))
             .ok_or(ImageError::Unbound)?;
         tunnel.prune(now);
-        if tunnel.codes.len() >= MAX_CODES {
+        let entry = &tunnel.entries[&generation.key];
+        if resource.is_some() && generation.order <= entry.resource_denied_through {
+            return Err(ImageError::Unbound);
+        }
+        if tunnel.codes.len() >= MAX_CODES || tunnel.codes.contains_key(&bind_digest) {
             return Err(ImageError::Busy);
+        }
+        let candidate = Grant {
+            object,
+            etag,
+            mime,
+            digest,
+            resource,
+            stable: stable_variant.is_some(),
+            forget_at: now + VERSION_TTL,
+            lease: None,
+        };
+        let renew = !request.retry
+            && entry.version.as_ref().is_some_and(|old| old.same_representation(&candidate));
+        if !renew {
+            tunnel.check_object(&candidate)?;
         }
         let code = BindCode {
             key: generation.key.clone(),
@@ -476,24 +644,16 @@ impl ImageStore {
         let entry = tunnel.entries.get_mut(&generation.key).unwrap();
         // A later request that committed first must never be rolled back.
         entry.committed = generation.order;
-        if let Some(old) = &entry.version
-            && (request.retry || old.digest != digest || old.mime != mime)
-        {
-            tunnel.objects.remove(&old.object);
+        if !renew && let Some(old) = entry.version.take() {
+            unlink(&mut tunnel.objects, &old.object, &generation.key);
             tunnel.codes.retain(|_, code| !Arc::ptr_eq(&code.key, &generation.key));
-            entry.version = None;
         }
         let version = entry.version.get_or_insert_with(|| {
-            let object = random_hex();
-            tunnel.objects.insert(object.clone(), generation.key.clone());
-            Grant {
-                object,
-                etag: format!("\"{}\"", random_hex()),
-                mime,
-                digest,
-                forget_at: now + VERSION_TTL,
-                lease: None,
-            }
+            tunnel.objects
+                .entry(candidate.object.clone())
+                .or_default()
+                .push(generation.key.clone());
+            candidate
         });
         version.forget_at = now + VERSION_TTL;
         if let Some((_, expires)) = &mut version.lease {
@@ -502,8 +662,7 @@ impl ImageStore {
         } else {
             version.lease = Some((bytes, now + LEASE));
         }
-        let bind = random_hex();
-        tunnel.codes.insert(Sha256::digest(&bind).into(), code);
+        tunnel.codes.insert(bind_digest, code);
         Ok(Link {
             scope: request.scope.0.clone(),
             object: version.object.clone(),
@@ -712,7 +871,11 @@ pub(crate) async fn serve(State(state): State<Arc<AppState>>, req: Request) -> R
     let headers = response.headers_mut();
     headers.insert(
         header::CACHE_CONTROL,
-        HeaderValue::from_static("private, no-cache, must-revalidate"),
+        HeaderValue::from_static(if grant.stable && grant.resource.is_some() {
+            "private, max-age=604800, immutable"
+        } else {
+            "private, no-cache, must-revalidate"
+        }),
     );
     headers.insert(header::VARY, HeaderValue::from_static("Cookie"));
     headers.insert(
@@ -774,7 +937,7 @@ mod tests {
         drop(full);
         for data in ["iVBORw0KGgp=", "AAAAAAAAAAA="] {
             assert!(matches!(
-                store.prepare_data(&req, "image/png", data),
+                store.prepare_data(&req, "image/png", data, None),
                 Err(ImageError::Invalid)
             ));
             assert_eq!(store.budget.objects.available_permits(), 1);
@@ -790,6 +953,10 @@ mod tests {
         encoded.pop();
         encoded.push('A');
         assert!(matches!(decoded_size(&encoded, true), Err(ImageError::Limit)));
+        assert!(matches!(
+            store.prepare_data(&req, "image/png", &encoded, Some(ResourceVariant::OriginalV1)),
+            Err(ImageError::Limit)
+        ));
         drop(encoded);
         let mut encoded = "A".repeat(64 * MIB);
         assert_eq!(decoded_size(&encoded, false).unwrap(), 48 * MIB);
@@ -980,7 +1147,183 @@ mod tests {
     }
 
     fn grant<'a>(t: &'a Tunnel, link: &Link) -> &'a Grant {
-        t.entries[&t.objects[&link.object]].version.as_ref().unwrap()
+        let members = &t.objects[&link.object];
+        assert_eq!(members.len(), 1);
+        t.entries[&members[0]].version.as_ref().unwrap()
+    }
+
+    fn resource_variants() {
+        use ResourceVariant::{ObserverV1, OriginalV1};
+
+        let store = ImageStore::new();
+        let full = store.open(ORIGIN.into(), false);
+        let observer = store.open(ORIGIN.into(), true);
+        let key = [7; 32];
+        for tunnel in store.tunnels.lock().unwrap().values_mut() {
+            tunnel.cache_key = key;
+        }
+        let issue = |request: &PendingImage, variant| {
+            store.prepare_data(request, "image/png", &png().data, Some(variant))
+        };
+        let original = request(&store, &full, 0);
+        let copy = request(&store, &observer, 0);
+        assert!(matches!(issue(&original, ObserverV1), Err(ImageError::ReadOnly)));
+        assert!(matches!(issue(&copy, OriginalV1), Err(ImageError::ReadOnly)));
+        let md = image_request(&store, &full, 0, Some(&"a".repeat(64)));
+        assert!(matches!(issue(&md, OriginalV1), Err(ImageError::Invalid)));
+        for (id, part) in [("mid:g:0", None), ("mid:0:1", Some(0))] {
+            let mut wrong = request(&store, &full, 0);
+            wrong.generation = store.generation(&full, "sid", id, "mid", part).unwrap();
+            assert!(matches!(issue(&wrong, OriginalV1), Err(ImageError::Invalid)));
+        }
+
+        let a = issue(&original, OriginalV1).unwrap();
+        let b = issue(&copy, ObserverV1).unwrap();
+        let other = store.open(ORIGIN.into(), false);
+        let c = issue(&request(&store, &other, 0), OriginalV1).unwrap();
+        let tunnels = store.tunnels.lock().unwrap();
+        let a = grant(&tunnels[&full.0], &a);
+        let b = grant(&tunnels[&observer.0], &b);
+        let c = grant(&tunnels[&other.0], &c);
+        assert!(a.stable && b.stable && c.stable);
+        assert!(a.object != b.object && a.etag != b.etag);
+        assert!(a.object != c.object && a.etag != c.etag);
+        let expected = |prefix: &[u8]| {
+            let mut mac = Hmac::<Sha256>::new_from_slice(&key).unwrap();
+            mac.update(prefix);
+            mac.update(&Sha256::digest(PNG));
+            to_hex(&mac.finalize().into_bytes())
+        };
+        assert!(a.object == expected(b"ref-img/object/v1\0original-v1\0image/png\0"));
+        let tag = expected(b"ref-img/etag/v1\0original-v1\0image/png\0");
+        assert!(a.etag == format!("\"{tag}\""));
+    }
+
+    #[test]
+    fn resource_lease_edges() {
+        resource_variants();
+        let store = ImageStore::new();
+        let scope = store.open(ORIGIN.into(), false);
+        let next = |sid: &str| PendingImage {
+            id: 1,
+            scope: scope.clone(),
+            generation: store.generation(&scope, sid, "mid:0:0", "mid", Some(0)).unwrap(),
+            markdown: false,
+            retry: false,
+            deadline: Instant::now() + Duration::from_secs(60),
+        };
+        let issue = |req: &PendingImage| {
+            store.prepare_data(req, "image/png", &png().data, Some(ResourceVariant::OriginalV1))
+        };
+        let first = issue(&next("a")).unwrap();
+        let a = issue(&next("a")).unwrap();
+        let b = issue(&next("b")).unwrap();
+        assert!(first.object == a.object && a.object == b.object && a.bind != b.bind);
+        let tag = {
+            let mut tunnels = store.tunnels.lock().unwrap();
+            let t = tunnels.get_mut(&scope.0).unwrap();
+            let now = Instant::now();
+            let cookie = Sha256::digest(t.bind(&first.bind, ORIGIN, now).unwrap()).into();
+            assert_eq!(t.objects[&a.object].len(), 2);
+            assert_eq!(available(&t.budget), (126, 96 * MIB - 2 * PNG.len()));
+            // Move the second approval one second later on a synthetic timeline.
+            let tick = Duration::from_nanos(1);
+            let gap = Duration::from_secs(1);
+            let members = &t.objects[&a.object];
+            for (key, start) in members.iter().zip([now, now + gap]) {
+                let grant = t.entries.get_mut(key).unwrap().version.as_mut().unwrap();
+                grant.lease.as_mut().unwrap().1 = start + LEASE;
+                grant.forget_at = start + VERSION_TTL;
+            }
+            let left = t.member(&a.object, &members[0]).unwrap();
+            let right = t.member(&b.object, &members[1]).unwrap();
+            assert!(left.etag == right.etag);
+            let tag = left.etag.clone();
+            let read = |at| t.redeem(&a.object, ORIGIN, &cookie, at).map(|(g, _)| g);
+            let end = now + LEASE;
+            assert!(std::ptr::eq(read(end - tick).unwrap(), left));
+            for at in [end, end + tick, end + gap - tick] {
+                assert!(std::ptr::eq(read(at).unwrap(), right));
+            }
+            assert!(read(end + gap).is_none() && read(end + gap + tick).is_none());
+            t.prune(end);
+            assert!(t.redeem(&a.object, ORIGIN, &cookie, end).is_some());
+            assert_eq!(available(&t.budget), (127, 96 * MIB - PNG.len()));
+            t.prune(end + gap);
+            assert_eq!(available(&t.budget), (128, 96 * MIB));
+            let forget = now + VERSION_TTL;
+            t.prune(forget - tick);
+            assert_eq!(t.objects[&a.object].len(), 2);
+            t.prune(forget);
+            assert_eq!(t.objects[&a.object].len(), 1);
+            t.prune(forget + gap);
+            assert!(t.objects.is_empty() && t.entries.is_empty());
+            tag
+        };
+
+        let fresh = issue(&next("a")).unwrap();
+        assert!(fresh.object == a.object);
+        let late = next("a");
+        let renewed = issue(&next("a")).unwrap();
+        store.deny_resource(&late.generation);
+        let other = issue(&next("b")).unwrap();
+        let (cookie, slow) = {
+            let mut tunnels = store.tunnels.lock().unwrap();
+            let t = tunnels.get_mut(&scope.0).unwrap();
+            let now = Instant::now();
+            for old in [&a, &b, &fresh] {
+                assert!(t.bind(&old.bind, ORIGIN, now).is_none());
+            }
+            let cookie = Sha256::digest(t.bind(&renewed.bind, ORIGIN, now).unwrap()).into();
+            let (g, bytes) = t.redeem(&a.object, ORIGIN, &cookie, now).unwrap();
+            assert!(g.etag == tag);
+            (cookie, bytes.slice(1..))
+        };
+        assert!(store.deny(&next("a").generation));
+        {
+            let tunnels = store.tunnels.lock().unwrap();
+            let t = &tunnels[&scope.0];
+            assert!(grant(t, &other).etag == tag);
+            assert!(t.redeem(&a.object, ORIGIN, &cookie, Instant::now()).is_some());
+        }
+        store.deny_resource(&next("b").generation);
+        {
+            let mut tunnels = store.tunnels.lock().unwrap();
+            let t = tunnels.get_mut(&scope.0).unwrap();
+            assert!(t.bind(&other.bind, ORIGIN, Instant::now()).is_none());
+            assert!(t.redeem(&a.object, ORIGIN, &cookie, Instant::now()).is_none());
+            assert!(t.objects.is_empty() && t.codes.is_empty());
+            assert_eq!(available(&t.budget), (127, 96 * MIB - PNG.len()));
+        }
+        assert_eq!(available(&store.budget), (511, 256 * MIB - PNG.len()));
+        drop(slow);
+        assert_eq!(available(&store.budget), (512, 256 * MIB));
+
+        // A conflicting occupied address must not destroy the retry snapshot.
+        let stable = issue(&next("a")).unwrap();
+        assert!(stable.object == a.object);
+        let mut retry = next("b");
+        retry.retry = true;
+        let random = issue(&retry).unwrap();
+        assert!(random.object != a.object);
+        {
+            let mut tunnels = store.tunnels.lock().unwrap();
+            let t = tunnels.get_mut(&scope.0).unwrap();
+            assert!(!grant(t, &random).stable);
+            let key = &t.objects[&a.object][0];
+            t.entries.get_mut(key).unwrap().version.as_mut().unwrap().etag.clear();
+        }
+        let before = available(&store.budget);
+        assert!(matches!(issue(&next("b")), Err(ImageError::Invalid)));
+        assert_eq!(available(&store.budget), before);
+        assert!(store.current(&retry.generation));
+        store.invalidate(&scope, Some("a"), None, None);
+        assert!(issue(&next("b")).unwrap().object == a.object);
+        let mut tunnels = store.tunnels.lock().unwrap();
+        let t = tunnels.get_mut(&scope.0).unwrap();
+        assert!(!t.objects.contains_key(&random.object));
+        assert!(t.bind(&random.bind, ORIGIN, Instant::now()).is_none());
+        assert_eq!(available(&t.budget), (127, 96 * MIB - PNG.len()));
     }
 
     fn synthetic_expiry_edges() {
@@ -1036,7 +1379,9 @@ mod tests {
                 let t = tunnels.get_mut(&scope.0).unwrap();
                 assert_eq!(grant(t, &fresh).etag == tag, before);
                 // The next prepare must also notice expiration without a cleanup pass.
-                let entry = t.entries.get_mut(&t.objects[&fresh.object]).unwrap();
+                let members = &t.objects[&fresh.object];
+                assert_eq!(members.len(), 1);
+                let entry = t.entries.get_mut(&members[0]).unwrap();
                 let expired = entry.version.as_mut().unwrap();
                 expired.lease = None;
                 expired.forget_at = Instant::now();
@@ -1068,7 +1413,9 @@ mod tests {
         let t = tunnels.get_mut(&scope.0).unwrap();
         let code: [u8; 32] = Sha256::digest(&fresh.bind).into();
         t.codes.get_mut(&code).unwrap().expires = issued + BIND_TTL;
-        let entry = t.entries.get_mut(&t.objects[&fresh.object]).unwrap();
+        let members = &t.objects[&fresh.object];
+        assert_eq!(members.len(), 1);
+        let entry = t.entries.get_mut(&members[0]).unwrap();
         let version = entry.version.as_mut().unwrap();
         version.lease.as_mut().unwrap().1 = issued + LEASE;
         version.forget_at = issued + VERSION_TTL;
