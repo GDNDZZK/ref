@@ -1664,6 +1664,165 @@ describe('ConfigDialog', () => {
     },
   )
 
+  it.each(['D0', 'D1', 'D2', 'D3', 'D4', 'D5', 'D6', 'D7', 'D8', 'D9', 'D10'])(
+    'subscription fallback keeps the first locking error #%#',
+    async (scenario: string): Promise<void> => {
+      const refresh = ['D8', 'D9', 'D10'].includes(scenario)
+      const active = 'ref.json'
+      const file = refresh ? 'team.json' : active
+      const read = { op: 'get_config_files', file }
+      const snapshot = (model: string, revision: string, selected: string = active): ConfigFilesInfo => {
+        const info = subscribed(JSON.stringify({ model }), { revision, changes: [] })
+        if (refresh) {
+          info.files.push({
+            ...info.files[0]!, file: 'team.json', active: false, label: 'Team',
+            subscription: { ...info.files[0]!.subscription!, url: 'https://example.com/team.json' },
+          })
+        }
+        info.files.find((row) => row.file === selected)!.summary = `snapshot-${model}`
+        return {
+          ...info, selected_file: selected, warnings: [], has_jsonc_override: false, env_config_override: null,
+        }
+      }
+      const a = snapshot('p/a', 'r1', file)
+      const b = snapshot('p/b', 'r2', file)
+      const initial = refresh ? snapshot('p/start', 'r0') : a
+      const w = await openReadWire(initial, scenario === 'D2' || scenario === 'D8' ? 'zh-CN' : 'en')
+      const hello = w.connection.hello
+      const t = w.i18n.global.t
+      const errors = () => w.wrapper.findAll('.banner.error[role="alert"] > span:last-child')
+      const messageIs = (reason: string) => {
+        const key = `config.editor.subscription.${reason}`
+        const banners = errors()
+        const unknown = t('config.editor.subscription.config_commit_unknown')
+        return banners.length === 1 && t(key) !== key && banners[0]!.text() === t(key) &&
+          w.wrapper.text().includes(unknown) === (reason === 'config_commit_unknown')
+      }
+      const buttons = () => w.wrapper.findAll('.footer-actions button').length
+      const checkBase = (base: ConfigFilesInfo, busy = false) => {
+        expect(w.selected() === base.selected_file && w.value() === base.raw_text).toBe(true)
+        const options = w.wrapper.findAll('select.profile-select option')
+        expect(options.length).toBe(base.files.length)
+        base.files.forEach((row, index) => {
+          const option = options[index]!
+          expect(option.attributes('value') === row.file && option.text().includes(row.summary)).toBe(true)
+          expect(option.text().includes(t('config.editor.activeBadge'))).toBe(row.active)
+        })
+        expect((w.area().element as HTMLTextAreaElement).disabled).toBe(busy)
+        expect(w.connection.hello === hello && buttons() === 1).toBe(true)
+        expect(w.wrapper.find('.prompt-bar, .banner.warn').exists()).toBe(false)
+        expect(w.wrapper.text().includes('fallback-marker-')).toBe(false)
+        expect(w.notices.notices.length).toBe(0)
+      }
+      if (refresh) {
+        await w.choose(file)
+        checkBase(initial, true)
+        await w.reply(read, { ok: true, result: a })
+      }
+      checkBase(a)
+      const stale = 'config_stale'
+      const unknown = 'config_commit_unknown'
+      const denied = (step: string, code?: string) => ({
+        ok: false, result: null, error: `fallback-marker-${scenario}-${step}`, ...(code ? { code } : {}),
+      })
+      const latest = { ok: true, result: b }
+      const pairs: Record<string, [object, object, string]> = {
+        D0: [{ ok: true, result: { ...b, files: b.files.slice(1) } }, denied('second'), stale],
+        D1: [
+          { ok: true, result: { ...b, files: [...b.files, b.files[0]!] } },
+          { ...latest, error: 'fallback-marker-mixed' }, stale,
+        ],
+        D2: [denied('first', stale), denied('second', unknown), stale],
+        D3: [denied('first', unknown), denied('second', stale), stale],
+        D4: [denied('first', unknown), denied('second'), 'rejected'],
+        D5: [denied('first'), denied('second', unknown), 'failed'],
+        D6: [denied('first', stale), latest, stale],
+        D7: [denied('first', stale), denied('second', 'config_unavailable'), stale],
+        D8: [denied('first', unknown), denied('second', unknown), unknown],
+        D9: [denied('first', unknown), denied('second', stale), unknown],
+        D10: [denied('first', unknown), latest, unknown],
+      }
+      const [first, second, reason] = pairs[scenario]!
+      await w.reload(refresh ? 'reloadSubscription' : 'reload')
+      if (refresh) await w.replyStep({ op: 'refresh_config_subscription', file }, first)
+      else if (scenario === 'D7') await w.replyStep({ op: 'reload_config' }, first)
+      else {
+        await w.replyStep({ op: 'reload_config' }, {
+          ok: true, result: { config: { agents: [], models: [], commands: [], mcp: [], warnings: [] }, warnings: [] },
+        })
+        checkBase(a, true)
+        await w.replyStep(read, first)
+      }
+      checkBase(a, true)
+      await w.reply(read, second)
+      const base = scenario === 'D6' || scenario === 'D10' ? b : a
+      checkBase(base)
+      const correctMessage = messageIs(reason)
+      const draft = '{"model":"p/d"}'
+      const edit = async (content: string) => {
+        await w.area().setValue(content)
+        expect(buttons() === 2 && w.value() === content).toBe(true)
+        w.idle()
+        return w.disabled()
+      }
+      const checkLocked = async () => {
+        const disabled = await edit(draft)
+        await shortcut('s')
+        w.idle()
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 's', metaKey: true }))
+        await flushPromises()
+        w.idle()
+        expect(disabled && w.disabled() && buttons() === 2 && w.value() === draft).toBe(true)
+        expect(w.selected() === file && w.notices.notices.length === 0).toBe(true)
+      }
+      const discard = async () => {
+        await w.wrapper.get('.footer-actions button:first-child').trigger('click')
+        w.idle()
+        checkBase(base)
+      }
+      const save = async (content: string, revision: string, next: string) => {
+        expect(await edit(content)).toBe(false)
+        expect(w.notices.notices.length).toBe(0)
+        await shortcut('s')
+        await w.reply({
+          op: 'save_config_file', file: active, content, expected_revision: revision, release_ids: [],
+        }, { ok: true, result: { ...subscribed(content, { revision: next }), warnings: [] } })
+        expect(buttons() === 1 && w.selected() === active && w.value() === content).toBe(true)
+        expect(useDialogsStore().current?.kind === 'config' && errors().length === 0).toBe(true)
+        expect(w.notices.notices.length).toBe(1)
+        const notice = w.notices.notices[0]!
+        expect(notice.level === 'info' && notice.repeats === 0).toBe(true)
+        expect(notice.text === t('config.editor.saved', { file: active })).toBe(true)
+      }
+      if (scenario === 'D4' || scenario === 'D5') {
+        expect(correctMessage).toBe(true)
+        await save(draft, 'r1', 'r2')
+        return
+      }
+      await checkLocked()
+      expect(correctMessage).toBe(true)
+      if (!['D2', 'D6', 'D8'].includes(scenario)) return
+
+      // Neither publishing B in the same action nor discarding a draft authorizes a write.
+      await discard()
+      await checkLocked()
+      await discard()
+      await w.reload()
+      await w.reply({ op: 'get_config_files' }, denied('recovery', unknown))
+      checkBase(base)
+      const failed = messageIs('failed')
+      await checkLocked()
+      expect(failed).toBe(true)
+      await discard()
+      const c = snapshot('p/c', 'r3')
+      await w.reload()
+      await w.reply({ op: 'get_config_files' }, { ok: true, result: c })
+      checkBase(c)
+      expect(errors().length).toBe(0)
+      await save('{"model":"p/e"}', 'r3', 'r4')
+    },
+  )
+
   it('keeps the draft writable after a codeless rejection without continuing the switch', async () => {
     const { wrapper, saveConfigFile, getConfigFiles } = await setup(subscribed())
     await wrapper.findAll('.topbar-right [role="radio"]')[1]!.trigger('click')
