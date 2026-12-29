@@ -35,6 +35,8 @@ const
   GitDownloadUrl = 'https://github.com/git-for-windows/git/releases/download/{#GitTag}/{#GitAsset}';
   GitStageSuffixLength = 22; // \.git- followed by 16 hex digits
 #ifdef GitFixture
+  GitMoveUnseen = 'unseen';
+  GitCallerFormat = 'pin-probe-caller-empty-unknown-input-format';
   GitBytes = {#FixtureGitBytes};
   GitSourceSHA256 = '{#FixtureGitSHA256}';
   GitStart = {#FixtureGitStart};
@@ -381,13 +383,61 @@ begin
   if not GitClose(H) then GitWinError('CloseHandle', DLLGetLastError);
 end;
 
+#ifdef GitFixture
+var
+  GitFixturePhase: String;
+  GitFixtureBinding: Boolean;
+  GitPublishPart: String;
+  GitMoveEmptyAt: String;
+
+procedure GitBindStep(Step: String);
+begin
+  if GitFixtureBinding then GitFixturePhase := Step;
+end;
+#endif
+
+procedure GitUnsafeAt(Path, Reason: String);
+begin
+#ifdef GitFixture
+  if (GitPublishPart <> '') and (GitFixturePhase = '') and WizardSilent and
+    (InstallPlan.RootDir = '{#FixtureRoot}\应用 control-none') then
+    GitFixturePhase := 'pub-' + GitPublishPart + '-' + Reason;
+#endif
+  GitUnsafe(Path);
+end;
+
+#if defined(RefSetupTest) && defined(GitFixture)
+function LeftPinReason(State: Integer): String;
+var
+  Outcome: String;
+begin
+  Result := 'pin-probe';
+  if (GitPublishPart <> 'left') or (LeftDiff = '') then Exit;
+  if (LeftLevel = '') or (LeftCause = '') then Exit;
+  if State = LocalFileMissing then Outcome := 'missing'
+  else if State = LocalFileUnknown then Outcome := 'unknown'
+  else Exit;
+  Result := Result + '-' + LeftDiff + '-' + Outcome + '-' + LeftLevel + '-' + LeftCause;
+  if Result = GitCallerFormat then Result := Result + '-' + GitMoveEmptyAt;
+end;
+#endif
+
 procedure GitReadInfo(H: NativeInt; Path: String; var Info: TGitFileInfo);
 begin
+#ifdef GitFixture
+  GitBindStep('bind-info');
+#endif
   if not GitFileInfo(H, Info) then GitWinError(Path, DLLGetLastError);
+#ifdef GitFixture
+  GitBindStep('bind-attributes');
+#endif
   if (Info.Attributes and (FILE_ATTRIBUTE_REPARSE_POINT or PathOffline)) <> 0 then
-    GitUnsafe(Path);
+    GitUnsafeAt(Path, 'attributes');
+#ifdef GitFixture
+  GitBindStep('bind-links');
+#endif
   if ((Info.Attributes and FILE_ATTRIBUTE_DIRECTORY) = 0) and (Info.Links <> 1) then
-    GitUnsafe(Path);
+    GitUnsafeAt(Path, 'links');
 end;
 
 function GitID(const Info: TGitFileInfo): String;
@@ -446,16 +496,32 @@ begin
   I := GetArrayLength(Locks);
   SetArrayLength(Locks, I + 1);
   Locks[I] := -1;
+#ifdef GitFixture
+  GitBindStep('bind-pin-open');
+#endif
   Locks[I] := GitOpenExistingItem(Path, GitList, GitShareRead or GitShareWrite, Info);
+#ifdef GitFixture
+  GitBindStep('bind-pin-id');
+#endif
   Result := GitID(Info);
-  if not GitDir(Info) or ((Expected <> '') and (Result <> Expected)) then GitUnsafe(Path);
+  if not GitDir(Info) then GitUnsafeAt(Path, 'pin-type');
+  if (Expected <> '') and (Result <> Expected) then GitUnsafeAt(Path, 'pin-id');
 end;
 
 function GitPinPath(Path, Expected: String; var Locks: TGitHandles): String;
 var
   I: Integer;
+#if defined(RefSetupTest) && defined(GitFixture)
+  State: Integer;
+#endif
 begin
-  if ProbeLocalDirectory(Path) <> LocalFilePresent then GitUnsafe(Path);
+#if defined(RefSetupTest) && defined(GitFixture)
+  if LeftDiff <> '' then LeftObserve('pin', Path);
+  State := ProbeLocalDirectory(Path);
+  if State <> LocalFilePresent then GitUnsafeAt(Path, LeftPinReason(State));
+#else
+  if ProbeLocalDirectory(Path) <> LocalFilePresent then GitUnsafeAt(Path, 'pin-probe');
+#endif
   if Length(Path) > 3 then GitPin(Copy(Path, 1, 3), '', Locks);
   for I := 4 to Length(Path) do
     if Path[I] = '\' then GitPin(Copy(Path, 1, I - 1), '', Locks);
@@ -483,6 +549,10 @@ var
   Name: String;
   Code: Cardinal;
 begin
+#ifdef GitFixture
+  if Directory then GitBindStep('bind-dir-stream')
+  else GitBindStep('bind-file-stream');
+#endif
   H := GitFirstStream(Path, 0, Data, 0);
   if H = -1 then begin
     Code := DLLGetLastError;
@@ -490,15 +560,31 @@ begin
     GitWinError(Path, Code);
   end;
   try
+#ifdef GitFixture
+    if Directory then GitBindStep('bind-dir-data')
+    else GitBindStep('bind-stream-name');
+#endif
     Name := '';
     for I := 0 to 295 do begin
       if Data.Name[I] = 0 then Break;
       Name := Name + Chr(Data.Name[I]);
     end;
-    if Directory or (Name <> '::$DATA') then GitUnsafe(Path);
-    if GitNextStream(H, Data) then GitUnsafe(Path);
+    if Directory then GitUnsafeAt(Path, 'dir-stream');
+    if Name <> '::$DATA' then GitUnsafeAt(Path, 'stream-name');
+#ifdef GitFixture
+    GitBindStep('bind-stream-next');
+#endif
+    if GitNextStream(H, Data) then GitUnsafeAt(Path, 'stream-next');
     Code := DLLGetLastError;
+#ifdef GitFixture
+    if Code <> GitEndOfStreams then begin
+      GitBindStep('bind-stream-end');
+      GitWinError(Path, Code);
+    end;
+    GitBindStep('bind-return');
+#else
     if Code <> GitEndOfStreams then GitWinError(Path, Code);
+#endif
   finally
     if not GitFindClose(H) then GitWinError(Path, DLLGetLastError);
   end;
@@ -518,7 +604,7 @@ var
 begin
   Stream := THandleStream.Create(H);
   try
-    if Stream.Seek(0, soFromBeginning) <> 0 then GitUnsafe('PortableGit stream');
+    if Stream.Seek(0, soFromBeginning) <> 0 then GitUnsafeAt('PortableGit stream', 'seek');
     Result := LowerCase(GetSHA256OfStream(Stream));
   finally
     Stream.Free;
@@ -732,6 +818,8 @@ const
   GitFixtureEntries = 19; // ten files, nine directories
   GitFixtureScript = 'etc/post-install/fixture.post';
   GitFixtureOutput = 'init.ok';
+  // Let Inno 7.1.1's 50 ms progress interval elapse before the next file.
+  GitFixtureStartPauseMs = 100;
 
 function GitFindFirst(Pattern: String; var Data: TGitFindData): NativeInt;
   external 'FindFirstFileW@kernel32.dll stdcall setuponly';
@@ -750,6 +838,7 @@ function GitOrder(A, B: String; Fold: Boolean): Integer;
 var
   Compared: Integer;
 begin
+  if Fold then GitBindStep('bind-fold-call');
   Compared := GitCompareOrdinal(A, Length(A), B, Length(B), Fold);
   if Compared = 0 then GitWinError('CompareStringOrdinal', DLLGetLastError);
   Result := Compared - GitEqual;
@@ -775,14 +864,19 @@ var
   Name: String;
 begin
   while Length(Path) > 3 do begin
+    GitBindStep('bind-long-find');
     H := GitFindFirst(Path, Found);
     if H = -1 then GitWinError(Path, DLLGetLastError);
     try
+      GitBindStep('bind-long-read');
       Name := GitLongName(Found);
+      GitBindStep('bind-long-compare');
       if GitOrder(Name, ExtractFileName(Path), False) <> 0 then begin
+        GitBindStep('bind-long-mismatch');
         Log('PortableGit long name changed: ' + AddBackslash(ExtractFileDir(Path)) + Name);
-        GitUnsafe(Path);
+        GitUnsafeAt(Path, 'long-name');
       end;
+      GitBindStep('bind-return');
     finally
       if not GitFindClose(H) then GitWinError(Path, DLLGetLastError);
     end;
@@ -795,19 +889,29 @@ var
   Stem: String;
   I: Integer;
 begin
-  if (Name = '') or (Length(Name) > GitMaxRelative) then GitUnsafe(Name);
-  if Pos(Name[Length(Name)], '. ') <> 0 then GitUnsafe(Name);
+  GitBindStep('bind-component');
+  if (Name = '') or (Length(Name) > GitMaxRelative) then GitUnsafeAt(Name, 'component');
+  GitBindStep('bind-tail');
+  if Pos(Name[Length(Name)], '. ') <> 0 then GitUnsafeAt(Name, 'tail');
+  GitBindStep('bind-chars');
   for I := 1 to Length(Name) do begin
     if (Ord(Name[I]) < 32) or ((Ord(Name[I]) >= 127) and (Ord(Name[I]) <= 159)) then
-      GitUnsafe(Name);
-    if Pos(Name[I], '\/:*?"<>|') <> 0 then GitUnsafe(Name);
+      GitUnsafeAt(Name, 'control-char');
+    // Match \/:*?"<>| by UTF-16 unit; Pos with a Char uses ANSI.
+    case Ord(Name[I]) of
+      $5C, $2F, $3A, $2A, $3F, $22, $3C, $3E, $7C: begin
+        GitBindStep('bind-reserved');
+        GitUnsafeAt(Name, 'reserved');
+      end;
+    end;
   end;
+  GitBindStep('bind-device');
   Stem := UpperCase(Trim(Copy(Name, 1, Pos('.', Name + '.') - 1)));
   if (Stem = 'AUX') or (Stem = 'CON') or (Stem = 'PRN') or (Stem = 'NUL') or
-    (Stem = 'CONIN$') or (Stem = 'CONOUT$') then GitUnsafe(Name);
+    (Stem = 'CONIN$') or (Stem = 'CONOUT$') then GitUnsafeAt(Name, 'device');
   if Length(Stem) <> 4 then Exit;
   if (Copy(Stem, 1, 3) = 'LPT') or (Copy(Stem, 1, 3) = 'COM') then
-    if Pos(Stem[4], '0123456789¹²³') <> 0 then GitUnsafe(Name);
+    if Pos(Stem[4], '0123456789¹²³') <> 0 then GitUnsafeAt(Name, 'port');
 end;
 
 procedure GitAddName(const Found: TGitFindData; Names: TStringList);
@@ -815,13 +919,26 @@ var
   Name: String;
   I: Integer;
 begin
+  GitBindStep('bind-name');
   Name := GitLongName(Found);
   if (Name = '.') or (Name = '..') then Exit;
   GitCheckName(Name);
-  if (Found.Attributes and FILE_ATTRIBUTE_REPARSE_POINT) <> 0 then GitUnsafe(Name);
-  if Names.Count >= GitEntryCount then GitUnsafe(Name);
-  for I := 0 to Names.Count - 1 do
-    if GitOrder(Name, Names[I], True) = 0 then GitUnsafe(Name);
+  if (Found.Attributes and FILE_ATTRIBUTE_REPARSE_POINT) <> 0 then begin
+    GitBindStep('bind-reparse');
+    GitUnsafeAt(Name, 'reparse');
+  end;
+  if Names.Count >= GitEntryCount then begin
+    GitBindStep('bind-list-limit');
+    GitUnsafeAt(Name, 'list-limit');
+  end;
+  for I := 0 to Names.Count - 1 do begin
+    GitBindStep('bind-fold');
+    if GitOrder(Name, Names[I], True) = 0 then begin
+      GitBindStep('bind-duplicate');
+      GitUnsafeAt(Name, 'duplicate');
+    end;
+  end;
+  GitBindStep('bind-add');
   Names.Add(Name);
 end;
 
@@ -831,14 +948,17 @@ var
   H: NativeInt;
   Code: Cardinal;
 begin
+  GitBindStep('bind-first');
   H := GitFindFirst(Dir + '\*', Found);
   if H = -1 then GitWinError(Dir, DLLGetLastError);
   try
     repeat
       GitAddName(Found, Names);
+      GitBindStep('bind-next');
     until not GitFindNext(H, Found);
     Code := DLLGetLastError;
     if Code <> GitEnumerationEnd then GitWinError(Dir, Code);
+    GitBindStep('bind-return');
   finally
     if not GitFindClose(H) then GitWinError(Dir, DLLGetLastError);
   end;
@@ -852,14 +972,14 @@ begin
   Result := '';
   if GitAttributes(Path) = GitInvalidAttributes then begin
     if DLLGetLastError = GitMissingFile then Exit;
-    GitUnsafe(Path);
+    GitUnsafeAt(Path, 'empty-stat');
   end;
   Names := TStringList.Create;
   try
     Result := GitPin(Path, '', Locks);
     GitCheckStreams(Path, True);
     GitChildren(Path, Names);
-    if Names.Count <> 0 then GitUnsafe(Path);
+    if Names.Count <> 0 then GitUnsafeAt(Path, 'nonempty');
   finally
     Names.Free;
     GitUnpin(Locks);
@@ -874,7 +994,13 @@ end;
 
 procedure GitCheckSize(Path: String; const Info: TGitFileInfo; Available: Int64);
 begin
-  if (Info.SizeHigh <> 0) or (Info.SizeLow > Available) then GitUnsafe(Path);
+  GitBindStep('bind-size');
+  if (Info.SizeHigh <> 0) or (Info.SizeLow > Available) then begin
+    if Info.SizeHigh <> 0 then begin
+      GitBindStep('bind-high');
+      GitUnsafeAt(Path, 'size-high');
+    end else GitUnsafeAt(Path, 'size-budget');
+  end;
 end;
 
 // Insert by full relative path, not directory traversal order or system locale.
@@ -882,13 +1008,17 @@ procedure GitInsertItem(const Item: TGitBoundItem; var Items: TGitBoundItems);
 var
   I: Integer;
 begin
+  GitBindStep('bind-grow');
   I := GetArrayLength(Items);
   SetArrayLength(Items, I + 1);
   while I > 0 do begin
+    GitBindStep('bind-sort');
     if GitOrder(Items[I - 1].Rel, Item.Rel, False) < 0 then Break;
+    GitBindStep('bind-shift');
     Items[I] := Items[I - 1];
     I := I - 1;
   end;
+  GitBindStep('bind-store');
   Items[I] := Item;
 end;
 
@@ -901,6 +1031,7 @@ var
   Item: TGitBoundItem;
   Path, Dir: String;
 begin
+  GitBindStep('bind-list');
   Dir := Tree;
   if Prefix <> '' then begin
     Dir := GitPath(Tree, Prefix);
@@ -910,12 +1041,22 @@ begin
   try
     GitChildren(Dir, Names);
     for I := 0 to Names.Count - 1 do begin
+      GitBindStep('bind-rel');
       Item.Rel := Prefix + Names[I];
-      if Length(Item.Rel) > GitMaxRelative then GitUnsafe(Item.Rel);
-      if GetArrayLength(Items) >= GitEntryCount then GitUnsafe(Dir);
+      if Length(Item.Rel) > GitMaxRelative then begin
+        GitBindStep('bind-rel-limit');
+        GitUnsafeAt(Item.Rel, 'rel-limit');
+      end;
+      if GetArrayLength(Items) >= GitEntryCount then begin
+        GitBindStep('bind-item-limit');
+        GitUnsafeAt(Dir, 'item-limit');
+      end;
+      GitBindStep('bind-path');
       Path := GitPath(Tree, Item.Rel);
+      GitBindStep('bind-open');
       H := GitOpenExistingItem(Path, GitRead, GitShareRead, Info);
       try
+        GitBindStep('bind-record');
         Item.SourceID := GitID(Info);
         Item.Stamp := GitStamp(Info);
         Item.IsDir := GitDir(Info);
@@ -925,12 +1066,15 @@ begin
         GitCheckStreams(Path, Item.IsDir);
         if not Item.IsDir then begin
           GitCheckSize(Path, Info, Remaining);
+          GitBindStep('bind-debit');
           Item.Size := Info.SizeLow;
           Remaining := Remaining - Item.Size;
+          GitBindStep('bind-hash');
           Item.SHA256 := LowerCase(GetSHA256OfFile(Path));
         end;
         GitInsertItem(Item, Items);
         if Item.IsDir then GitReadChildren(Tree, Item.Rel, Items, Remaining);
+        GitBindStep('bind-return');
       finally
         GitRelease(H);
       end;
@@ -946,13 +1090,17 @@ var
   Locks: TGitHandles;
 begin
   try
+    GitBindStep('bind-pin');
+    if LeftDiff <> '' then LeftObserve('tree', Tree);
     GitPinPath(Tree, ExpectedRootID, Locks);
     GitCheckLongPath(Tree);
     GitCheckStreams(Tree, True);
+    GitBindStep('bind-array');
     Remaining := GitUnpackedBytes;
     Remaining := Remaining + GitPostBytes;
     SetArrayLength(Result, 0);
     GitReadChildren(Tree, '', Result, Remaining);
+    GitBindStep('bind-return');
   finally
     GitUnpin(Locks);
   end;
@@ -995,9 +1143,10 @@ var
   I: Integer;
 begin
   I := GitIndex(Items, Rel);
-  if I < 0 then GitUnsafe(Rel);
-  if Items[I].IsDir or (Items[I].Size <> Length(Data)) then GitUnsafe(Rel);
-  if Items[I].SHA256 <> LowerCase(GetSHA256OfString(Data)) then GitUnsafe(Rel);
+  if I < 0 then GitUnsafeAt(Rel, 'post-index');
+  if Items[I].IsDir then GitUnsafeAt(Rel, 'post-type');
+  if Items[I].Size <> Length(Data) then GitUnsafeAt(Rel, 'post-size');
+  if Items[I].SHA256 <> LowerCase(GetSHA256OfString(Data)) then GitUnsafeAt(Rel, 'post-hash');
 end;
 
 procedure GitCheckPostScripts(const Items: TGitBoundItems);
@@ -1011,9 +1160,17 @@ procedure GitBindSource(var Stage: TGitStage);
 var
   Candidate: TGitBoundItems;
 begin
-  Candidate := GitReadTree(Stage.Root, Stage.PrivateID);
+  GitFixtureBinding := True;
+  try
+    Candidate := GitReadTree(Stage.Root, Stage.PrivateID);
+  finally
+    GitFixtureBinding := False;
+  end;
+  GitFixturePhase := 'bind-count';
   if GetArrayLength(Candidate) <> GitEntryCount then GitUnsafe(Stage.Root);
+  GitFixturePhase := 'digest';
   if GitTreeDigest(Candidate) <> GitTreeSHA256 then GitUnsafe(Stage.Root);
+  GitFixturePhase := 'scripts';
   GitCheckPostScripts(Candidate);
   Stage.Pending := Candidate;
   Stage.BaseBound := True;
@@ -1021,6 +1178,7 @@ end;
 
 var
   GitExtractCancelled, GitExtractReported: Boolean;
+  GitSawNoMax, GitSawZero, GitSawEnd, GitSawRange: Boolean;
 
 procedure GitFixtureBarrier(Point: String);
 #ifdef GitBarrier
@@ -1051,6 +1209,14 @@ end;
 function OnExtract(const ArchiveName, FileName: String; const Progress, ProgressMax: Int64): Boolean;
 begin
   Result := GitProgress('extract', Progress, ProgressMax);
+  if ProgressMax <= 0 then GitSawNoMax := True
+  else if (Progress < 0) or (Progress > ProgressMax) then GitSawRange := True
+  else if (Progress = 0) and not GitSawZero then begin
+    GitSawZero := True;
+    Sleep(GitFixtureStartPauseMs);
+  end
+  else if Progress = ProgressMax then GitSawEnd := True;
+
   if not GitExtractReported and (Progress > 0) and (Progress < ProgressMax) then begin
     GitExtractReported := True;
     try
@@ -1066,55 +1232,73 @@ begin
   if not Result then GitExtractCancelled := True;
 end;
 
-procedure GitCheckRecord(const Actual, Expected: TGitBoundItem; Published: Boolean);
+function GitFixtureProgressPhase: String;
+begin
+  if GitSawRange then Result := 'progress-range'
+  else if GitSawNoMax then begin
+    if GitSawZero and GitSawEnd then Result := 'progress-nomax-both'
+    else if GitSawZero then Result := 'progress-nomax-zero'
+    else if GitSawEnd then Result := 'progress-nomax-end'
+    else Result := 'progress-nomax';
+  end else if GitSawZero and GitSawEnd then Result := 'progress-both'
+  else if GitSawZero then Result := 'progress-zero'
+  else if GitSawEnd then Result := 'progress-end'
+  else Result := 'progress-none';
+end;
+
+procedure GitCheckRecord(const Actual, Expected: TGitBoundItem; IsPublished: Boolean);
 var
   ID: String;
 begin
   ID := Expected.SourceID;
-  if Published then ID := Expected.FinalID;
-  if (Actual.Rel <> Expected.Rel) or (Actual.SourceID <> ID) then GitUnsafe(Expected.Rel);
-  if (Actual.IsDir <> Expected.IsDir) or (Actual.Links <> Expected.Links) then GitUnsafe(Expected.Rel);
-  if (Actual.Size <> Expected.Size) or (Actual.SHA256 <> Expected.SHA256) then GitUnsafe(Expected.Rel);
-  if Actual.IsDir and Published then Exit; // created separately; its ID, not M0's stamp
-  if Actual.Stamp <> Expected.Stamp then GitUnsafe(Expected.Rel);
+  if IsPublished then ID := Expected.FinalID;
+  if Actual.Rel <> Expected.Rel then GitUnsafeAt(Expected.Rel, 'record-rel');
+  if Actual.SourceID <> ID then GitUnsafeAt(Expected.Rel, 'record-id');
+  if Actual.IsDir <> Expected.IsDir then GitUnsafeAt(Expected.Rel, 'record-type');
+  if Actual.Links <> Expected.Links then GitUnsafeAt(Expected.Rel, 'record-links');
+  if Actual.Size <> Expected.Size then GitUnsafeAt(Expected.Rel, 'record-size');
+  if Actual.SHA256 <> Expected.SHA256 then GitUnsafeAt(Expected.Rel, 'record-hash');
+  if Actual.IsDir and IsPublished then Exit; // created separately; its ID, not M0's stamp
+  if Actual.Stamp <> Expected.Stamp then GitUnsafeAt(Expected.Rel, 'record-stamp');
 end;
 
 procedure GitCheckInventory(const Stage: TGitStage; Dir: String);
 var
-  Published: Boolean;
+  IsPublished: Boolean;
   RootID: String;
   Items: TGitBoundItems;
   I: Integer;
 begin
-  Published := Dir = Stage.FinalDir;
-  if Published then RootID := Stage.FinalID else RootID := Stage.PrivateID;
+  IsPublished := Dir = Stage.FinalDir;
+  if IsPublished then RootID := Stage.FinalID else RootID := Stage.PrivateID;
   Items := GitReadTree(Dir, RootID);
-  if GetArrayLength(Items) <> GetArrayLength(Stage.Pending) then GitUnsafe(Dir);
+  if GetArrayLength(Items) <> GetArrayLength(Stage.Pending) then GitUnsafeAt(Dir, 'inventory-count');
   for I := 0 to GetArrayLength(Items) - 1 do
-    GitCheckRecord(Items[I], Stage.Pending[I], Published);
+    GitCheckRecord(Items[I], Stage.Pending[I], IsPublished);
 end;
 
-function GitPinParents(const Stage: TGitStage; Rel: String; Published: Boolean;
+function GitPinParents(const Stage: TGitStage; Rel: String; IsPublished: Boolean;
   var Locks: TGitHandles): String;
 var
   Parent, ID: String;
   I, Index: Integer;
 begin
-  if Published then begin
+  if IsPublished then begin
     Parent := Stage.FinalDir;
     ID := Stage.FinalID;
   end else begin
     Parent := Stage.Root;
     ID := Stage.PrivateID;
   end;
-  if ID = '' then GitUnsafe(Parent);
+  if ID = '' then GitUnsafeAt(Parent, 'root-id');
   GitPin(Parent, ID, Locks);
   for I := 1 to Length(Rel) do begin
     if Rel[I] <> '/' then Continue;
     Index := GitIndex(Stage.Pending, Copy(Rel, 1, I - 1));
-    if Index < 0 then GitUnsafe(Rel);
-    if Published then ID := Stage.Pending[Index].FinalID else ID := Stage.Pending[Index].SourceID;
-    if (ID = '') or not Stage.Pending[Index].IsDir then GitUnsafe(Rel);
+    if Index < 0 then GitUnsafeAt(Rel, 'parent-index');
+    if IsPublished then ID := Stage.Pending[Index].FinalID else ID := Stage.Pending[Index].SourceID;
+    if ID = '' then GitUnsafeAt(Rel, 'parent-id');
+    if not Stage.Pending[Index].IsDir then GitUnsafeAt(Rel, 'parent-type');
     GitPin(GitPath(Parent, Stage.Pending[Index].Rel), ID, Locks);
   end;
   Result := GitPath(Parent, Rel);
@@ -1137,7 +1321,7 @@ var
   Buffer: TGitRename;
   I: Integer;
 begin
-  if Length(Destination) > 32766 then GitUnsafe(Destination);
+  if Length(Destination) > 32766 then GitUnsafeAt(Destination, 'rename-length');
   Buffer.Replace := 0;
   Buffer.Root := 0;
   Buffer.NameBytes := 2 * Length(Destination);
@@ -1149,10 +1333,12 @@ end;
 
 procedure GitMatchFile(const Item: TGitBoundItem; Path: String; const Info: TGitFileInfo);
 begin
-  if GitDir(Info) or (GitID(Info) <> Item.SourceID) then GitUnsafe(Path);
-  if (GitStamp(Info) <> Item.Stamp) or (Info.Links <> Item.Links) then GitUnsafe(Path);
+  if GitDir(Info) then GitUnsafeAt(Path, 'file-type');
+  if GitID(Info) <> Item.SourceID then GitUnsafeAt(Path, 'file-id');
+  if GitStamp(Info) <> Item.Stamp then GitUnsafeAt(Path, 'file-stamp');
+  if Info.Links <> Item.Links then GitUnsafeAt(Path, 'file-links');
   GitCheckSize(Path, Info, Item.Size);
-  if Info.SizeLow <> Item.Size then GitUnsafe(Path);
+  if Info.SizeLow <> Item.Size then GitUnsafeAt(Path, 'file-size');
 end;
 
 procedure GitChangeFile(var Item: TGitBoundItem; Path, Destination: String);
@@ -1164,7 +1350,7 @@ begin
   try
     GitMatchFile(Item, Path, Info);
     GitCheckStreams(Path, False);
-    if GitHandleDigest(Guard) <> Item.SHA256 then GitUnsafe(Path);
+    if GitHandleDigest(Guard) <> Item.SHA256 then GitUnsafeAt(Path, 'file-hash');
     Action := GitOpenExistingItem(Path, GitDelete or GitReadAttributes, GitShareRead, Info);
     try
       GitMatchFile(Item, Path, Info);
@@ -1229,7 +1415,7 @@ end;
 
 procedure GitCheckPostResults(Tree: String; const Items: TGitBoundItems);
 begin
-  if ProbeLocalFile(GitPath(Tree, GitSetupScript)) <> LocalFileMissing then GitUnsafe(Tree);
+  if ProbeLocalFile(GitPath(Tree, GitSetupScript)) <> LocalFileMissing then GitUnsafeAt(Tree, 'post-bat');
   GitRequireContent(Items, GitFixtureOutput, GitFixtureResult);
 end;
 
@@ -1260,7 +1446,9 @@ begin
   if Initialize then begin
     GitFixtureBarrier('before-init');
     GitCheckInventory(Stage, Tree);
+    GitFixturePhase := 'init';
     OutputID := GitInitialize(Stage);
+    GitFixturePhase := 'post';
     GitFixtureBarrier('after-init');
     GitAcceptPost(Stage, OutputID);
   end;
@@ -1276,7 +1464,7 @@ begin
   Required := [GitWrapper, GitShell, 'usr\bin\bash.exe', 'git-bash.exe',
     '{#GitRuntime}\bin\git.exe', 'LICENSE.txt'];
   for I := 0 to GetArrayLength(Required) - 1 do
-    if ProbeLocalFile(Tree + '\' + Required[I]) <> LocalFilePresent then GitUnsafe(Required[I]);
+    if ProbeLocalFile(Tree + '\' + Required[I]) <> LocalFilePresent then GitUnsafeAt(Required[I], 'required');
   GitRunChecks(Tree, Initialize, Stage);
   Result := True;
 end;
@@ -1286,6 +1474,7 @@ var
   Parent: String;
   Locks: TGitHandles;
 begin
+  GitFixturePhase := 'root';
   if not GitProgress('extract', 0, 0) then GitReportCancellation;
   Parent := ExtractFileDir(Stage.FinalDir);
   try
@@ -1298,21 +1487,32 @@ begin
     if GitEmptyTarget(Stage.Root) <> Stage.PrivateID then GitUnsafe(Stage.Root);
     GitExtractCancelled := False;
     GitExtractReported := False;
+    GitSawNoMax := False;
+    GitSawZero := False;
+    GitSawEnd := False;
+    GitSawRange := False;
     try
+      GitFixturePhase := 'extract';
       ExtractArchive(Archive, Stage.Root, '', True, @OnExtract);
     except
       RaiseException(GitText('PortableGit extraction failed: ', 'PortableGit 解压失败：') +
         GetExceptionMessage);
     end;
     if GitExtractCancelled then GitReportCancellation;
-    if not GitExtractReported then
+    GitFixturePhase := 'progress';
+    if not GitExtractReported then begin
+      GitFixturePhase := GitFixtureProgressPhase;
       RaiseException('GitFixture: missing intermediate extraction progress');
+    end;
+    GitFixturePhase := 'bind';
     if not GitProgress('init', 0, 0) then GitReportCancellation;
     GitFixtureBarrier('before-bind');
     GitBindSource(Stage);
+    GitFixturePhase := 'verify';
     if not VerifyPortable(Stage.Root, True, Stage) then GitUnsafe(Stage.Root);
     if not GitProgress('init', 0, 0) then GitReportCancellation;
     Stage.Ready := True;
+    GitFixturePhase := 'release';
   finally
     GitUnpin(Locks);
   end;
@@ -1325,12 +1525,14 @@ var
   Locked: TFileStream;
   Locks: TGitHandles;
 begin
+  GitFixturePhase := 'slice';
   Count := GitSliceLength(Source);
   Path := Directory + '\payload.7z';
   try
     GitPin(Directory, DirID, Locks);
     ID := GitWriteSlice(Source, Path, Count);
     try
+      GitFixturePhase := 'reopen';
       Locked := TFileStream.Create(Path, GitReadDenyWrite);
       try
         GitVerifyLocked(Locked, Path, ID, GitSliceSHA256, Count);
@@ -1353,6 +1555,7 @@ var
   IsDir: Boolean;
   Locks: TGitHandles;
 begin
+  GitFixturePhase := 'source';
   if (GitEntryCount <> GitFixtureEntries) or (GitUnpackedBytes > 2 * MiB) then GitUnsafe(Archive);
   try
     // The test runner owns this input. Never delete or modify it.
@@ -1385,13 +1588,18 @@ begin
     GitPinPath(ExtractFileDir(Stage.Root), Stage.ParentID, Locks);
     GitPin(Stage.Root, Stage.PrivateID, Locks);
     GitCheckInventory(Stage, Stage.Root);
-    if GitEmptyTarget(Stage.FinalDir) <> Stage.OriginalID then GitUnsafe(Stage.FinalDir);
+    if (GitPublishPart = 'prepare') and (GitFixturePhase = '') and WizardSilent and
+      (InstallPlan.RootDir = '{#FixtureRoot}\应用 control-none') then begin
+      LeftRemember(Stage.Root);
+      GitMoveEmptyAt := GitMoveUnseen;
+    end;
+    if GitEmptyTarget(Stage.FinalDir) <> Stage.OriginalID then GitUnsafeAt(Stage.FinalDir, 'original-id');
     if Stage.OriginalID <> '' then Stage.FinalID := Stage.OriginalID
     else begin
-      if not CreateDir(Stage.FinalDir) then GitUnsafe(Stage.FinalDir);
+      if not CreateDir(Stage.FinalDir) then GitUnsafeAt(Stage.FinalDir, 'root-create');
       Stage.CreatedFinal := True;
       Stage.FinalID := GitPin(Stage.FinalDir, '', Locks);
-      if GitEmptyTarget(Stage.FinalDir) <> Stage.FinalID then GitUnsafe(Stage.FinalDir);
+      if GitEmptyTarget(Stage.FinalDir) <> Stage.FinalID then GitUnsafeAt(Stage.FinalDir, 'root-recheck');
     end;
   finally
     GitUnpin(Locks);
@@ -1408,10 +1616,10 @@ begin
     GitPinPath(ExtractFileDir(Stage.Root), Stage.ParentID, Locks);
     Destination := GitPinParents(Stage, Rel, True, Locks);
     GitCheckLongPath(ExtractFileDir(Destination));
-    if not CreateDir(Destination) then GitUnsafe(Destination);
+    if not CreateDir(Destination) then GitUnsafeAt(Destination, 'dir-create');
     Stage.Pending[Index].CreatedFinal := True;
     Stage.Pending[Index].FinalID := GitPin(Destination, '', Locks);
-    if GitEmptyTarget(Destination) <> Stage.Pending[Index].FinalID then GitUnsafe(Destination);
+    if GitEmptyTarget(Destination) <> Stage.Pending[Index].FinalID then GitUnsafeAt(Destination, 'dir-recheck');
   finally
     GitUnpin(Locks);
   end;
@@ -1422,17 +1630,21 @@ var
   Items: TGitBoundItems;
   I, N: Integer;
 begin
+  if LeftDiff <> '' then LeftObserve('stage', Stage.Root);
   Items := GitReadTree(Stage.Root, Stage.PrivateID);
   N := 0;
   for I := 0 to GetArrayLength(Stage.Pending) - 1 do begin
     if not Stage.Pending[I].IsDir then Continue;
-    if N >= GetArrayLength(Items) then GitUnsafe(Stage.Root);
-    if not Items[N].IsDir or (Items[N].Rel <> Stage.Pending[I].Rel) then GitUnsafe(Stage.Root);
-    if Items[N].SourceID <> Stage.Pending[I].SourceID then GitUnsafe(Items[N].Rel);
+    if N >= GetArrayLength(Items) then GitUnsafeAt(Stage.Root, 'left-short');
+    if not Items[N].IsDir then GitUnsafeAt(Stage.Root, 'left-type');
+    if Items[N].Rel <> Stage.Pending[I].Rel then GitUnsafeAt(Stage.Root, 'left-rel');
+    if Items[N].SourceID <> Stage.Pending[I].SourceID then GitUnsafeAt(Items[N].Rel, 'left-id');
     N := N + 1;
   end;
-  if N <> GetArrayLength(Items) then GitUnsafe(Stage.Root);
+  if N <> GetArrayLength(Items) then GitUnsafeAt(Stage.Root, 'left-extra');
 end;
+
+#define private GitMoveFirstEmpty "(GitMoveEmptyAt = GitMoveUnseen) and (Stage.Root = '')"
 
 procedure GitMoveItems(var Stage: TGitStage);
 var
@@ -1440,15 +1652,21 @@ var
   First: Boolean;
 begin
   GitFixtureBarrier('before-move');
+  GitPublishPart := 'prepare';
   GitPrepareDestination(Stage);
   // The ordinal path order puts every directory before its descendants.
   First := True;
+  if {#GitMoveFirstEmpty} then GitMoveEmptyAt := 'before-loop';
   for I := 0 to GetArrayLength(Stage.Pending) - 1 do begin
     if Stage.Pending[I].IsDir then begin
+      GitPublishPart := 'mkdir';
       GitCreateFinalDirectory(Stage, I);
+      if {#GitMoveFirstEmpty} then GitMoveEmptyAt := 'after-dir';
       Continue;
     end;
+    GitPublishPart := 'move';
     GitActOnBoundItem(Stage, I, True);
+    if {#GitMoveFirstEmpty} then GitMoveEmptyAt := 'after-file';
     if First then begin
       First := False;
       GitFixtureBarrier('after-move');
@@ -1457,11 +1675,23 @@ begin
 #endif
     end;
   end;
+  if {#GitMoveFirstEmpty} then GitMoveEmptyAt := 'loop-exit';
+  GitPublishPart := 'left';
+  if GetArrayLength(LeftBase) > 0 then begin
+    LeftUnits := GetArrayLength(LeftBase);
+    LeftDiff := 'same';
+    if {#GitMoveFirstEmpty} then GitMoveEmptyAt := 'before-global';
+    LeftObserve('global', PendingGit.Root);
+    if {#GitMoveFirstEmpty} then GitMoveEmptyAt := 'after-global';
+    LeftObserve('caller', Stage.Root);
+  end;
   GitCheckRemainder(Stage);
+  LeftDiff := '';
+  GitPublishPart := 'final';
   GitCheckInventory(Stage, Stage.FinalDir);
 end;
 
-function GitUndoDirectory(const Stage: TGitStage; Index: Integer; Published: Boolean): Boolean;
+function GitUndoDirectory(const Stage: TGitStage; Index: Integer; IsPublished: Boolean): Boolean;
 var
   Locks: TGitHandles;
   ID, Path: String;
@@ -1471,7 +1701,7 @@ begin
     try
       GitPinPath(ExtractFileDir(Stage.Root), Stage.ParentID, Locks);
       if Index < 0 then begin
-        if Published then begin
+        if IsPublished then begin
           Path := Stage.FinalDir;
           ID := Stage.FinalID;
         end else begin
@@ -1479,8 +1709,8 @@ begin
           ID := Stage.PrivateID;
         end;
       end else begin
-        Path := GitPinParents(Stage, Stage.Pending[Index].Rel, Published, Locks);
-        if Published then ID := Stage.Pending[Index].FinalID else ID := Stage.Pending[Index].SourceID;
+        Path := GitPinParents(Stage, Stage.Pending[Index].Rel, IsPublished, Locks);
+        if IsPublished then ID := Stage.Pending[Index].FinalID else ID := Stage.Pending[Index].SourceID;
       end;
       if ID = '' then GitUnsafe(Path);
       GitRemoveOwned(Path, ID, True, '');
@@ -1614,9 +1844,21 @@ begin
   if not Stage.Ready or Stage.Busy or Stage.Committed then Exit;
   try
     if not GitProgress('publish', 0, 0) then GitReportCancellation;
-    GitMoveItems(Stage);
-    if not VerifyPortable(Stage.FinalDir, False, Stage) then GitUnsafe(Stage.FinalDir);
-    GitCheckRemainder(Stage);
+    try
+      GitMoveItems(Stage);
+      GitPublishPart := 'verify';
+      if not VerifyPortable(Stage.FinalDir, False, Stage) then GitUnsafe(Stage.FinalDir);
+      GitPublishPart := 'again';
+      GitCheckRemainder(Stage);
+    finally
+      GitMoveEmptyAt := '';
+      GitPublishPart := '';
+      LeftDiff := '';
+      LeftLevel := '';
+      LeftCause := '';
+      LeftUnits := 0;
+      SetArrayLength(LeftBase, 0);
+    end;
     // No synthetic Git may commit or reach PATH registration.
     RaiseException('GitFixture: verified publication; rolling back before commit');
   except
