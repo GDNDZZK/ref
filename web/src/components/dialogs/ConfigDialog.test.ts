@@ -4286,6 +4286,219 @@ describe('ConfigDialog', () => {
     },
   )
 
+  // Here new means accepted (or offered for confirmation) even after the body gates.
+  it.each([
+    'new-d-scalar', 'new-d-array', 'new-d-null', 'ok-d-parent', 'ok-d-object',
+    'new-opaque-sealed', 'ok-opaque-open', 'ok-opaque-descendant',
+    'new-revive-whole', 'new-revive-whole-save', 'ok-revive-leaf', 'ok-revive-leaf-save',
+    'ok-revive-empty', 'ok-revive-rules', 'ok-revive-put', 'ok-revive-set',
+    'new-owner-set', 'new-owner-set-save', 'new-owner-added', 'new-owner-added-save',
+    'ok-owner', 'ok-owner-save', 'new-owner-known', 'new-owner-known-save',
+  ])('resetProjectionDelta: %s', async (scenario: string): Promise<void> => {
+    const ok = scenario.startsWith('ok-')
+    const save = scenario.endsWith('-save')
+    const group = scenario.split('-')[1]
+    const known = scenario.startsWith('new-owner-known')
+    const fresh = (...path: string[]) => (save ? pin('F', ...path) : anonymous(...path))
+    const z = pin('Z', 'z')
+    let base: string
+    let draft: string
+    let after: string
+    let initial: ConfigChange[]
+    let rows: ConfigChange[]
+    let target = 'Y'
+    let released = ['Y']
+
+    if (group === 'd') {
+      // Replacing p with a scalar yields an anonymous Put at p, not a child op.
+      base = '{"obj":{"p":{"n":2},"y":2}}'
+      initial = [pin('X', 'obj', 'p', 'n'), pin('Y', 'obj', 'y')]
+      let value = '3'
+      if (scenario === 'new-d-array') value = '[]'
+      if (scenario === 'new-d-null') value = 'null'
+      if (scenario === 'ok-d-object') value = '{}'
+      draft = `{"obj":{"p":${value},"y":2}}`
+      const parent = scenario === 'ok-d-parent'
+      after = parent ? '{"obj":{"p":3,"y":1}}' : '{"obj":{"p":{},"y":1}}'
+      rows = [parent ? anonymous('obj', 'p') : tomb('X')]
+    } else if (group === 'opaque') {
+      // Capacity controls only: agent.b.hidden does not seal its siblings.
+      base = '{}'
+      initial = [absent, kTomb]
+      target = 'K'
+      released = ['H', 'K']
+      rows = []
+      if (scenario === 'ok-opaque-open') {
+        draft = '{"mode":{},"provider":{},"mcp":{}}'
+      } else if (scenario === 'ok-opaque-descendant') {
+        draft = '{"agent":{"b":{"hidden":true}},"mode":{},"provider":{},"mcp":{}}'
+        rows.push(addedRow(anonymous('agent', 'b', 'hidden')))
+      } else {
+        draft = '{"agent":{},"mode":{},"provider":{},"mcp":{}}'
+        rows.push(addedRow(anonymous('agent')))
+      }
+      for (const key of ['mcp', 'mode', 'provider']) rows.push(addedRow(anonymous(key)))
+      after = draft
+    } else if (group === 'revive') {
+      // Delete x, then refresh away x upstream. A nonempty plain object
+      // splits into fresh leaves. Without refresh, scalar x:1 permits set.
+      const rules = scenario === 'ok-revive-rules'
+      const put = scenario === 'ok-revive-put'
+      const whole = rules ? pin('U', 'tools') : shown
+      let old = absent
+      if (rules) old = { ...whole, kind: 'removed' }
+      if (put) old = addedRow(whole)
+      base = put ? '{"x":2,"y":2}' : '{"y":2}'
+      initial = [old, yPin]
+      let field = '"x":{"a":3}'
+      if (rules) field = '"tools":{"t":true}'
+      if (scenario === 'ok-revive-empty') field = '"x":{}'
+      draft = `{${field},"y":2}`
+      after = `{${field},"y":1}`
+      const row = scenario.startsWith('ok-revive-leaf') ? fresh('x', 'a') : whole
+      rows = [scenario === 'ok-revive-set' ? row : addedRow(row)]
+    } else if (known) {
+      base = '{"y":2,"z":2}'
+      initial = [absent, yPin, z]
+      draft = '{"x":4,"y":1,"z":2}'
+      target = 'Z'
+      released = ['Y', 'Z']
+      after = '{"x":4,"y":1,"z":1}'
+      rows = [fresh('x')]
+    } else {
+      // X need not survive, but a surviving operation at n must keep X.
+      const x = pin('X', 'n')
+      base = '{"n":2,"y":2}'
+      initial = [x, yPin]
+      draft = '{"n":3,"y":2}'
+      after = '{"n":3,"y":1}'
+      const row = ok ? x : fresh('n')
+      rows = [scenario.startsWith('new-owner-added') ? addedRow(row) : row]
+    }
+
+    const d = await bodyDialog(subscribed(base, { changes: initial }))
+    const { wrapper } = d
+    const hello = d.connection.hello
+    const prior = known ? ['Y'] : []
+    expectBodyRows(wrapper, initial.map((row) => row.kind))
+    if (known) {
+      // Learn H only by selecting Y and installing its response.
+      const first = '{"x":3,"y":2,"z":2}'
+      await d.area().setValue(first)
+      expect(d.state().raw).toBe(first)
+      const reply = bodyReply('{"x":3,"y":1,"z":2}', ['Y'], [shown, z])
+      await bodyPreview(d, 1, 'Y', [], reply, true)
+      expectBodyRows(wrapper, ['set', 'set'])
+    }
+    await d.area().setValue(draft)
+    expect(d.state().raw).toBe(draft)
+    expect(wrapper.find('.banner.error, .prompt-bar').exists()).toBe(false)
+    expect(wrapper.findAll('.footer-actions button')).toHaveLength(2)
+    expect(d.previewConfigReset).toHaveBeenCalledTimes(Number(known))
+    expect(d.saveConfigFile).not.toHaveBeenCalled()
+    const checkOwner = (reads = 1) => {
+      expect(d.connection.hello === hello).toBe(true)
+      expect((wrapper.get('select.profile-select').element as HTMLSelectElement).value).toBe('ref.json')
+      expect(d.getConfigFiles).toHaveBeenCalledTimes(reads)
+      expect(d.selectConfigFile).not.toHaveBeenCalled()
+      expect(d.reloadConfig).not.toHaveBeenCalled()
+      expect(wrapper.find('.prompt-bar').exists()).toBe(false)
+    }
+    if (save) {
+      const before = d.state()
+      const changes = [...rows, known ? z : yPin]
+      const checkWrite = (reads = 1) => {
+        checkOwner(reads)
+        expect(d.saveConfigFile.mock.calls).toEqual([['ref.json', draft, '/work', 'r1', prior]])
+        expect(d.previewConfigReset).toHaveBeenCalledTimes(Number(known))
+      }
+      const disabled = () => wrapper.get('.footer-actions button:last-child').attributes('disabled')
+      expect(disabled()).toBeUndefined()
+      d.saveConfigFile.mockResolvedValueOnce(subscribed(draft, { revision: 'r2', changes }))
+      await shortcut('s')
+      checkWrite()
+      if (ok) {
+        expect(wrapper.find('.banner.error').exists()).toBe(false)
+        expect(wrapper.findAll('.footer-actions button')).toHaveLength(1)
+        expect(d.state().raw).toBe(draft)
+        expectBodyRows(wrapper, changes.map((row) => row.kind))
+        expect(d.notices.notices).toHaveLength(1)
+        const notice = d.notices.notices[0]!
+        expect(notice.level === 'info' && notice.repeats === 0).toBe(true)
+        expect(notice.text === translate('config.editor.saved', { file: 'ref.json' })).toBe(true)
+        return
+      }
+      const locked = () => {
+        expectBodyError(wrapper, 'config_stale')
+        expect(d.state()).toEqual(before)
+        expect(wrapper.findAll('.footer-actions button')).toHaveLength(2)
+        expect(disabled()).toBeDefined()
+        expect((d.area().element as HTMLTextAreaElement).disabled).toBe(false)
+        expect(d.notices.notices).toEqual([])
+      }
+      locked()
+      await shortcut('s')
+      checkWrite()
+      locked()
+      await discardBody(d)
+      expect(d.state().raw).toBe(base)
+      await d.area().setValue(draft)
+      expect(disabled()).toBeDefined()
+      await shortcut('s')
+      checkWrite()
+      await rereadBody(d, subscribed(base, { revision: 'r3', changes: initial }))
+      expectBodyRows(wrapper, initial.map((row) => row.kind))
+      await d.area().setValue(draft)
+      expect(disabled()).toBeUndefined()
+      expect(wrapper.find('.banner.error').exists()).toBe(false)
+      expect(d.notices.notices).toEqual([])
+      checkWrite(2)
+      return
+    }
+
+    const reply = bodyReply(after, released, rows)
+    if (group === 'opaque') {
+      // Click only K, never the ambiguous draft additions. Even asking is
+      // wrong when all four possible alias roots have surviving whole Puts.
+      const before = await d.pick(1, reply, 'K')
+      if (!ok) {
+        expect(wrapper.find('.prompt-bar').exists()).toBe(false)
+        expectBodyError(wrapper, 'config_stale')
+        await d.rejected(before)
+      } else {
+        const pending = () => {
+          expect(wrapper.findAll('.prompt-bar')).toHaveLength(1)
+          expect(wrapper.get('.prompt-bar').text()).toContain('1 hidden and 0 visible')
+          expect(wrapper.find('.banner.error').exists()).toBe(false)
+          expect(d.state()).toEqual(before)
+        }
+        pending()
+        const stale = questionHandler(d)
+        await d.answer(false)
+        expect(d.state()).toEqual(before)
+        expect(wrapper.find('.banner.error').exists()).toBe(false)
+        expect(await d.pick(1, reply, 'K')).toEqual(before)
+        pending()
+        stale()
+        await flushPromises()
+        pending()
+        await d.answer(true)
+        expect(d.state().raw).toBe(draft)
+        expect(wrapper.text()).toContain('Undo reset')
+      }
+    } else {
+      await bodyPreview(d, 1, target, prior, reply, ok)
+    }
+    checkOwner()
+    expect(d.previewConfigReset).toHaveBeenCalledTimes(Number(known) + (group === 'opaque' && ok ? 2 : 1))
+    expect(d.saveConfigFile).not.toHaveBeenCalled()
+    expect(d.notices.notices).toEqual([])
+    if (ok) {
+      expect(wrapper.find('.banner.error').exists()).toBe(false)
+      expectBodyRows(wrapper, rows.map((row) => row.kind))
+    }
+  })
+
   it('keeps adopted ID path constraints beyond the history limit', async () => {
     const d = await reveal()
     for (let i = 0; i < 11; i++) {
