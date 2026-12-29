@@ -1007,13 +1007,18 @@ begin
   if GitIndex(Items, GitFixtureOutput) <> -1 then GitUnsafe(GitFixtureOutput);
 end;
 
+var
+  GitFixturePhase: String;
+
 procedure GitBindSource(var Stage: TGitStage);
 var
   Candidate: TGitBoundItems;
 begin
   Candidate := GitReadTree(Stage.Root, Stage.PrivateID);
   if GetArrayLength(Candidate) <> GitEntryCount then GitUnsafe(Stage.Root);
+  GitFixturePhase := 'digest';
   if GitTreeDigest(Candidate) <> GitTreeSHA256 then GitUnsafe(Stage.Root);
+  GitFixturePhase := 'scripts';
   GitCheckPostScripts(Candidate);
   Stage.Pending := Candidate;
   Stage.BaseBound := True;
@@ -1021,6 +1026,7 @@ end;
 
 var
   GitExtractCancelled, GitExtractReported: Boolean;
+  GitSawNoMax, GitSawZero, GitSawEnd, GitSawRange: Boolean;
 
 procedure GitFixtureBarrier(Point: String);
 #ifdef GitBarrier
@@ -1051,6 +1057,11 @@ end;
 function OnExtract(const ArchiveName, FileName: String; const Progress, ProgressMax: Int64): Boolean;
 begin
   Result := GitProgress('extract', Progress, ProgressMax);
+  if ProgressMax <= 0 then GitSawNoMax := True
+  else if (Progress < 0) or (Progress > ProgressMax) then GitSawRange := True
+  else if Progress = 0 then GitSawZero := True
+  else if Progress = ProgressMax then GitSawEnd := True;
+
   if not GitExtractReported and (Progress > 0) and (Progress < ProgressMax) then begin
     GitExtractReported := True;
     try
@@ -1066,41 +1077,55 @@ begin
   if not Result then GitExtractCancelled := True;
 end;
 
-procedure GitCheckRecord(const Actual, Expected: TGitBoundItem; Published: Boolean);
+function GitFixtureProgressPhase: String;
+begin
+  if GitSawRange then Result := 'progress-range'
+  else if GitSawNoMax then begin
+    if GitSawZero and GitSawEnd then Result := 'progress-nomax-both'
+    else if GitSawZero then Result := 'progress-nomax-zero'
+    else if GitSawEnd then Result := 'progress-nomax-end'
+    else Result := 'progress-nomax';
+  end else if GitSawZero and GitSawEnd then Result := 'progress-both'
+  else if GitSawZero then Result := 'progress-zero'
+  else if GitSawEnd then Result := 'progress-end'
+  else Result := 'progress-none';
+end;
+
+procedure GitCheckRecord(const Actual, Expected: TGitBoundItem; IsPublished: Boolean);
 var
   ID: String;
 begin
   ID := Expected.SourceID;
-  if Published then ID := Expected.FinalID;
+  if IsPublished then ID := Expected.FinalID;
   if (Actual.Rel <> Expected.Rel) or (Actual.SourceID <> ID) then GitUnsafe(Expected.Rel);
   if (Actual.IsDir <> Expected.IsDir) or (Actual.Links <> Expected.Links) then GitUnsafe(Expected.Rel);
   if (Actual.Size <> Expected.Size) or (Actual.SHA256 <> Expected.SHA256) then GitUnsafe(Expected.Rel);
-  if Actual.IsDir and Published then Exit; // created separately; its ID, not M0's stamp
+  if Actual.IsDir and IsPublished then Exit; // created separately; its ID, not M0's stamp
   if Actual.Stamp <> Expected.Stamp then GitUnsafe(Expected.Rel);
 end;
 
 procedure GitCheckInventory(const Stage: TGitStage; Dir: String);
 var
-  Published: Boolean;
+  IsPublished: Boolean;
   RootID: String;
   Items: TGitBoundItems;
   I: Integer;
 begin
-  Published := Dir = Stage.FinalDir;
-  if Published then RootID := Stage.FinalID else RootID := Stage.PrivateID;
+  IsPublished := Dir = Stage.FinalDir;
+  if IsPublished then RootID := Stage.FinalID else RootID := Stage.PrivateID;
   Items := GitReadTree(Dir, RootID);
   if GetArrayLength(Items) <> GetArrayLength(Stage.Pending) then GitUnsafe(Dir);
   for I := 0 to GetArrayLength(Items) - 1 do
-    GitCheckRecord(Items[I], Stage.Pending[I], Published);
+    GitCheckRecord(Items[I], Stage.Pending[I], IsPublished);
 end;
 
-function GitPinParents(const Stage: TGitStage; Rel: String; Published: Boolean;
+function GitPinParents(const Stage: TGitStage; Rel: String; IsPublished: Boolean;
   var Locks: TGitHandles): String;
 var
   Parent, ID: String;
   I, Index: Integer;
 begin
-  if Published then begin
+  if IsPublished then begin
     Parent := Stage.FinalDir;
     ID := Stage.FinalID;
   end else begin
@@ -1113,7 +1138,7 @@ begin
     if Rel[I] <> '/' then Continue;
     Index := GitIndex(Stage.Pending, Copy(Rel, 1, I - 1));
     if Index < 0 then GitUnsafe(Rel);
-    if Published then ID := Stage.Pending[Index].FinalID else ID := Stage.Pending[Index].SourceID;
+    if IsPublished then ID := Stage.Pending[Index].FinalID else ID := Stage.Pending[Index].SourceID;
     if (ID = '') or not Stage.Pending[Index].IsDir then GitUnsafe(Rel);
     GitPin(GitPath(Parent, Stage.Pending[Index].Rel), ID, Locks);
   end;
@@ -1260,7 +1285,9 @@ begin
   if Initialize then begin
     GitFixtureBarrier('before-init');
     GitCheckInventory(Stage, Tree);
+    GitFixturePhase := 'init';
     OutputID := GitInitialize(Stage);
+    GitFixturePhase := 'post';
     GitFixtureBarrier('after-init');
     GitAcceptPost(Stage, OutputID);
   end;
@@ -1286,6 +1313,7 @@ var
   Parent: String;
   Locks: TGitHandles;
 begin
+  GitFixturePhase := 'root';
   if not GitProgress('extract', 0, 0) then GitReportCancellation;
   Parent := ExtractFileDir(Stage.FinalDir);
   try
@@ -1298,21 +1326,32 @@ begin
     if GitEmptyTarget(Stage.Root) <> Stage.PrivateID then GitUnsafe(Stage.Root);
     GitExtractCancelled := False;
     GitExtractReported := False;
+    GitSawNoMax := False;
+    GitSawZero := False;
+    GitSawEnd := False;
+    GitSawRange := False;
     try
+      GitFixturePhase := 'extract';
       ExtractArchive(Archive, Stage.Root, '', True, @OnExtract);
     except
       RaiseException(GitText('PortableGit extraction failed: ', 'PortableGit 解压失败：') +
         GetExceptionMessage);
     end;
     if GitExtractCancelled then GitReportCancellation;
-    if not GitExtractReported then
+    GitFixturePhase := 'progress';
+    if not GitExtractReported then begin
+      GitFixturePhase := GitFixtureProgressPhase;
       RaiseException('GitFixture: missing intermediate extraction progress');
+    end;
+    GitFixturePhase := 'bind';
     if not GitProgress('init', 0, 0) then GitReportCancellation;
     GitFixtureBarrier('before-bind');
     GitBindSource(Stage);
+    GitFixturePhase := 'verify';
     if not VerifyPortable(Stage.Root, True, Stage) then GitUnsafe(Stage.Root);
     if not GitProgress('init', 0, 0) then GitReportCancellation;
     Stage.Ready := True;
+    GitFixturePhase := 'release';
   finally
     GitUnpin(Locks);
   end;
@@ -1325,12 +1364,14 @@ var
   Locked: TFileStream;
   Locks: TGitHandles;
 begin
+  GitFixturePhase := 'slice';
   Count := GitSliceLength(Source);
   Path := Directory + '\payload.7z';
   try
     GitPin(Directory, DirID, Locks);
     ID := GitWriteSlice(Source, Path, Count);
     try
+      GitFixturePhase := 'reopen';
       Locked := TFileStream.Create(Path, GitReadDenyWrite);
       try
         GitVerifyLocked(Locked, Path, ID, GitSliceSHA256, Count);
@@ -1353,6 +1394,7 @@ var
   IsDir: Boolean;
   Locks: TGitHandles;
 begin
+  GitFixturePhase := 'source';
   if (GitEntryCount <> GitFixtureEntries) or (GitUnpackedBytes > 2 * MiB) then GitUnsafe(Archive);
   try
     // The test runner owns this input. Never delete or modify it.
@@ -1461,7 +1503,7 @@ begin
   GitCheckInventory(Stage, Stage.FinalDir);
 end;
 
-function GitUndoDirectory(const Stage: TGitStage; Index: Integer; Published: Boolean): Boolean;
+function GitUndoDirectory(const Stage: TGitStage; Index: Integer; IsPublished: Boolean): Boolean;
 var
   Locks: TGitHandles;
   ID, Path: String;
@@ -1471,7 +1513,7 @@ begin
     try
       GitPinPath(ExtractFileDir(Stage.Root), Stage.ParentID, Locks);
       if Index < 0 then begin
-        if Published then begin
+        if IsPublished then begin
           Path := Stage.FinalDir;
           ID := Stage.FinalID;
         end else begin
@@ -1479,8 +1521,8 @@ begin
           ID := Stage.PrivateID;
         end;
       end else begin
-        Path := GitPinParents(Stage, Stage.Pending[Index].Rel, Published, Locks);
-        if Published then ID := Stage.Pending[Index].FinalID else ID := Stage.Pending[Index].SourceID;
+        Path := GitPinParents(Stage, Stage.Pending[Index].Rel, IsPublished, Locks);
+        if IsPublished then ID := Stage.Pending[Index].FinalID else ID := Stage.Pending[Index].SourceID;
       end;
       if ID = '' then GitUnsafe(Path);
       GitRemoveOwned(Path, ID, True, '');
