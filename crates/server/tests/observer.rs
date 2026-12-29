@@ -30,10 +30,11 @@ async fn start_server(idle_timeout: i64) -> (ref_server::Running, String, std::p
     opts.idle_timeout = idle_timeout;
     let (auth, _) = ref_server::ws::resolve_hosts(&["127.0.0.1".into()], FULL_TOKEN.into());
     let auth = auth.with_observer_token(Some(OBSERVER_TOKEN.into()));
-    let running = ref_server::start(opts, "127.0.0.1", 0, auth).await.unwrap();
+    let running = ref_server::start(opts, "127.0.0.1", 0, auth).await
+        .unwrap_or_else(|_| panic!("observer start"));
     let url = format!("ws://127.0.0.1:{}/", running.addr.port());
     let work = dir.join("work");
-    std::fs::create_dir_all(&work).unwrap();
+    assert!(std::fs::create_dir_all(&work).is_ok());
     std::mem::forget(m);
     (running, url, work)
 }

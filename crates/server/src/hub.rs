@@ -9,7 +9,7 @@ use crate::util::lock;
 use ref_config::Config;
 use ref_proto::{
     HistoryChange, IDLE_EXIT_NOW, IDLE_NEVER, InstanceInfo, Message, NotifyKind, RestoreOffer,
-    ServerFrame, SessionEvent, SessionInfo, SessionStatus,
+    ServerFrame, SessionEvent, SessionInfo, SessionSnapshot, SessionStatus,
 };
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
@@ -267,7 +267,38 @@ const MAX_QUEUE: usize = 10_000;
 const GLOBAL_PREVIEWS: usize = 4;
 const CONNECTION_PREVIEWS: usize = 2;
 pub(crate) type PreviewPermits = (OwnedSemaphorePermit, OwnedSemaphorePermit);
-type QueuedFrame = (ServerFrame, Option<PreviewPermits>);
+
+// Item budgets, not byte limits. A slow connection cannot occupy the hub.
+const CONNECTION_ATTACHES: usize = 1;
+const GLOBAL_ATTACHES: usize = 4;
+pub(crate) struct AttachPermits {
+    pub(crate) _connection: OwnedSemaphorePermit,
+    pub(crate) _global: OwnedSemaphorePermit,
+}
+
+// Keep the existing hot path inline. Box only the infrequent snapshot so
+// its size does not become a per-delta cost.
+#[allow(clippy::large_enum_variant)]
+pub(crate) enum QueuedFrame {
+    Regular(ServerFrame, Option<PreviewPermits>),
+    Attach { id: u64, snapshot: Box<SessionSnapshot>, permits: AttachPermits },
+}
+
+impl QueuedFrame {
+    /// Called one item at a time, never under the queue or session lock.
+    pub(crate) fn into_frame(self) -> (ServerFrame, Option<PreviewPermits>, Option<AttachPermits>) {
+        match self {
+            Self::Regular(frame, permits) => (frame, permits, None),
+            Self::Attach { id, snapshot, permits } => {
+                let frame = ServerFrame::Response {
+                    id, ok: true, result: serde_json::json!({ "snapshot": snapshot }),
+                    error: None, code: None,
+                };
+                (frame, None, Some(permits))
+            }
+        }
+    }
+}
 
 #[derive(Clone)]
 pub struct HubOptions {
@@ -326,10 +357,16 @@ pub fn default_config_dir() -> Option<PathBuf> {
         .or_else(|| dirs::home_dir().map(|h| h.join(".config").join("ref")))
 }
 
+#[derive(Default)]
+struct QueueState {
+    frames: VecDeque<QueuedFrame>,
+    stopped: bool,
+}
+
 /// Outgoing frame queue of one connection (coalesces consecutive deltas).
 #[derive(Default)]
 pub struct OutQueue {
-    inner: Mutex<VecDeque<QueuedFrame>>,
+    inner: Mutex<QueueState>,
     pub notify: Notify,
     pub overflow: AtomicBool,
 }
@@ -340,8 +377,20 @@ impl OutQueue {
     }
 
     pub(crate) fn enqueue(&self, f: ServerFrame, permits: Option<PreviewPermits>) {
-        let mut q = lock(&self.inner);
-        if let ServerFrame::Event {
+        self.push_item(QueuedFrame::Regular(f, permits));
+    }
+
+    pub(crate) fn enqueue_attach(&self, id: u64, snapshot: SessionSnapshot, permits: AttachPermits) {
+        self.push_item(QueuedFrame::Attach { id, snapshot: Box::new(snapshot), permits });
+    }
+
+    fn push_item(&self, item: QueuedFrame) {
+        let mut state = lock(&self.inner);
+        if state.stopped || self.overflow.load(Ordering::SeqCst) {
+            return;
+        }
+        let q = &mut state.frames;
+        if let QueuedFrame::Regular(ServerFrame::Event {
             session_id,
             event:
                 SessionEvent::Delta {
@@ -349,8 +398,8 @@ impl OutQueue {
                     index,
                     delta,
                 },
-        } = &f
-            && let Some((
+        }, None) = &item
+            && let Some(QueuedFrame::Regular(
                 ServerFrame::Event {
                     session_id: s2,
                     event:
@@ -360,7 +409,7 @@ impl OutQueue {
                             delta: d2,
                         },
                 },
-                _,
+                None,
             )) = q.back_mut()
             && s2 == session_id
             && m2 == message_id
@@ -377,36 +426,38 @@ impl OutQueue {
                 _ => {}
             }
         }
-        q.push_back((f, permits));
+        q.push_back(item);
         if q.len() > MAX_QUEUE {
             self.overflow.store(true, Ordering::SeqCst);
         }
-        drop(q);
+        drop(state);
         self.notify.notify_one();
     }
 
     pub fn drain(&self) -> Vec<ServerFrame> {
-        self.take().into_iter().map(|(frame, _)| frame).collect()
+        self.take().into_iter().map(|item| item.into_frame().0).collect()
     }
 
     /// Keep permits attached until the writer has actually sent the large replies.
     pub(crate) fn take(&self) -> VecDeque<QueuedFrame> {
-        std::mem::take(&mut *lock(&self.inner))
+        std::mem::take(&mut lock(&self.inner).frames)
+    }
+
+    pub(crate) fn stop(&self) {
+        let pending = {
+            let mut state = lock(&self.inner);
+            state.stopped = true;
+            std::mem::take(&mut state.frames)
+        };
+        drop(pending);
     }
 
     /// True if every queued frame is a delta (worth waiting a bit to coalesce more).
     pub(crate) fn only_deltas(&self) -> bool {
-        let q = lock(&self.inner);
-        !q.is_empty()
-            && q.iter().all(|(f, _)| {
-                matches!(
-                    f,
-                    ServerFrame::Event {
-                        event: SessionEvent::Delta { .. },
-                        ..
-                    }
-                )
-            })
+        let state = lock(&self.inner);
+        !state.frames.is_empty() && state.frames.iter().all(|item| matches!(
+            item, QueuedFrame::Regular(ServerFrame::Event { event: SessionEvent::Delta { .. }, .. }, None)
+        ))
     }
 }
 
@@ -454,6 +505,7 @@ pub struct Conn {
     pub st: Mutex<ConnState>,
     pub kill: CancellationToken,
     pub(crate) preview_slots: Arc<Semaphore>,
+    pub(crate) attach_slots: Arc<Semaphore>,
 }
 
 impl Conn {
@@ -594,6 +646,7 @@ pub struct Hub {
     next_stamp: AtomicU64,
     pub shutdown: CancellationToken,
     pub(crate) preview_slots: Arc<Semaphore>,
+    pub(crate) attach_slots: Arc<Semaphore>,
     #[cfg(test)]
     pub(crate) preview_gate: std::sync::OnceLock<(Notify, Notify)>,
     #[cfg(test)]
@@ -632,6 +685,7 @@ impl Hub {
             next_stamp: AtomicU64::new(1),
             shutdown: CancellationToken::new(),
             preview_slots: Arc::new(Semaphore::new(GLOBAL_PREVIEWS)),
+            attach_slots: Arc::new(Semaphore::new(GLOBAL_ATTACHES)),
             #[cfg(test)]
             preview_gate: std::sync::OnceLock::new(),
             #[cfg(test)]
@@ -1185,6 +1239,7 @@ impl Hub {
             }),
             kill: CancellationToken::new(),
             preview_slots: Arc::new(Semaphore::new(CONNECTION_PREVIEWS)),
+            attach_slots: Arc::new(Semaphore::new(CONNECTION_ATTACHES)),
         });
         lock(&self.conns).insert(id, c.clone());
         c
@@ -1491,6 +1546,59 @@ pub(crate) mod tests {
         assert_eq!(idle_action(-1, true, 0), IdleAction::Nothing);
         assert_eq!(idle_action(30, true, 0), IdleAction::ShutdownAfter(30));
         assert_eq!(idle_action(30, false, 0), IdleAction::Nothing);
+    }
+
+    #[test]
+    fn attach_is_a_fifo_boundary() {
+        let q = OutQueue::default();
+        let local = Arc::new(Semaphore::new(1));
+        let global = Arc::new(Semaphore::new(4));
+        let attach = || {
+            let fixture: serde_json::Value = serde_json::from_str(
+                include_str!("../../proto/fixtures/session_event/info.json"),
+            ).unwrap_or_else(|_| panic!("fixture"));
+            let info = serde_json::from_value(fixture["info"].clone()).unwrap_or_else(|_| panic!("info"));
+            let snapshot = SessionSnapshot {
+                info, messages: vec![], more_before: false, total_messages: 0, start_seq: 0,
+                layout_metas: vec![], last_compaction_seq: None, pending_permissions: vec![],
+                pending_questions: vec![], queued: vec![],
+            };
+            q.enqueue_attach(7, snapshot, AttachPermits {
+                _connection: local.clone().try_acquire_owned().expect("local"),
+                _global: global.clone().try_acquire_owned().expect("global"),
+            });
+        };
+        let delta = || ServerFrame::Event {
+            session_id: "s".into(),
+            event: SessionEvent::Delta {
+                message_id: "m".into(), index: 0, delta: ref_proto::Delta::Text { text: "a".into() },
+            },
+        };
+        q.push(delta());
+        q.push(delta());
+        assert!(q.only_deltas());
+        attach();
+        q.push(delta());
+        assert!(!q.only_deltas() && local.available_permits() == 0);
+        assert!(matches!(q.drain().as_slice(), [
+            ServerFrame::Event { .. }, ServerFrame::Response { id: 7, ok: true, .. }, ServerFrame::Event { .. },
+        ]));
+        assert_eq!(local.available_permits(), 1);
+        for _ in 0..MAX_QUEUE {
+            q.push(ServerFrame::Event { session_id: String::new(), event: SessionEvent::Closed });
+        }
+        assert!(!q.overflow.load(Ordering::SeqCst));
+        attach();
+        q.push(delta());
+        assert!(q.overflow.load(Ordering::SeqCst));
+        assert_eq!(lock(&q.inner).frames.len(), MAX_QUEUE + 1);
+        q.stop();
+        q.stop();
+        assert_eq!(global.available_permits(), 4);
+        q.overflow.store(false, Ordering::SeqCst);
+        attach();
+        q.push(delta());
+        assert!(q.drain().is_empty() && global.available_permits() == 4);
     }
 
     #[test]

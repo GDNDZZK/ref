@@ -218,6 +218,7 @@ async fn handle_conn(hub: Arc<Hub>, stream: TcpStream, peer: SocketAddr, auth: A
             writer.await
         }
     };
+    conn.out.stop();
     if joined.is_err() {
         tracing::warn!(conn = conn.id, "websocket writer terminated");
     }
@@ -268,11 +269,21 @@ async fn accept_ws(
     }
 }
 
+struct WriterExit(Arc<Conn>);
+
+impl Drop for WriterExit {
+    fn drop(&mut self) {
+        self.0.kill.cancel();
+        self.0.out.stop();
+    }
+}
+
 /// Sends the queued frames of the connection until it is killed or the client is too slow.
 async fn write_loop<S>(conn: Arc<Conn>, mut sink: S, deadline: Duration)
 where
     S: futures_util::Sink<WsMsg> + Unpin,
 {
+    let _exit = WriterExit(conn.clone());
     loop {
         tokio::select! {
             _ = conn.out.notify.notified() => {}
@@ -286,12 +297,14 @@ where
             break;
         }
         let flush = async {
-            for (frame, permits) in conn.out.take() {
+            for item in conn.out.take() {
+                let (frame, preview, attach) = item.into_frame();
                 let txt = serde_json::to_string(&frame).expect("ServerFrame serializes");
+                drop(frame);
                 sink.feed(WsMsg::text(txt)).await?;
-                if permits.is_some() {
+                if preview.is_some() || attach.is_some() {
                     sink.flush().await?;
-                    drop(permits);
+                    drop((preview, attach));
                 }
             }
             sink.flush().await
@@ -309,8 +322,6 @@ where
             break;
         }
     }
-    conn.kill.cancel();
-    drop(conn.out.take());
 }
 
 /// Reads client frames until the connection ends: the hello first, then requests.
@@ -392,13 +403,17 @@ async fn read_loop(
             });
             continue;
         }
-        #[cfg(test)]
-        let attach = matches!(&frame.req, Request::Attach { .. });
-        let res = crate::api::handle(hub, conn, frame.req).await;
-        #[cfg(test)]
-        if attach && res.is_ok() && let Some(id) = frame.id {
-            after_attach(hub, id).await;
+        if let Some(id) = frame.id && matches!(&frame.req, Request::Attach { .. }) {
+            match crate::api::attach_socket(hub, conn, id, frame.req).await {
+                Ok(()) => {
+                    #[cfg(test)]
+                    after_attach(hub, id).await;
+                }
+                Err(e) => send_rpc_result(conn, Some(id), Err(e), None),
+            }
+            continue;
         }
+        let res = crate::api::handle(hub, conn, frame.req).await;
         send_rpc_result(conn, frame.id, res, None);
     }
 }
@@ -683,10 +698,209 @@ fn err_frame(id: u64, e: crate::api::ApiError) -> ServerFrame {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ops::tests::{attach_req, fixture};
 
     type ClientWs = tokio_tungstenite::WebSocketStream<
         tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
     >;
+
+    #[tokio::test]
+    async fn stalled_attach_holds_only_its_slots() {
+        use tokio::io::AsyncReadExt;
+        use tokio_tungstenite::tungstenite::protocol::Role;
+        for end in ["kill", "abort", "timeout", "disconnect"] {
+            let (hub, s) = fixture(false).await;
+            let conn = hub.add_conn();
+            conn.lock().hello = true;
+            let preview = hub.preview_slots.available_permits();
+            assert!(crate::api::attach_socket(&hub, &conn, 1, attach_req(&s, true)).await.is_ok());
+            let (writer, mut peer) = tokio::io::duplex(16);
+            let ws = WebSocketStream::from_raw_socket(writer, Role::Server, None).await;
+            let deadline = if end == "timeout" { Duration::from_millis(250) } else { WRITE_TIMEOUT };
+            let writer = tokio::spawn(write_loop(conn.clone(), ws, deadline));
+            assert!(matches!(tokio::time::timeout(WRITER_JOIN_TIMEOUT, peer.read_u8()).await, Ok(Ok(_))));
+            assert_eq!(conn.attach_slots.available_permits(), 0);
+            assert_eq!(hub.attach_slots.available_permits(), 3);
+            assert_eq!(hub.preview_slots.available_permits(), preview);
+            assert!(s.state.try_lock().is_ok() && conn.st.try_lock().is_ok());
+            let mut next = std::pin::pin!(crate::api::attach_socket(&hub, &conn, 2, attach_req(&s, true)));
+            assert!(futures_util::poll!(&mut next).is_pending());
+            assert_eq!(hub.attach_slots.available_permits(), 3);
+            assert!(conn.out.drain().is_empty());
+            let other = hub.add_conn();
+            other.lock().hello = true;
+            assert!(crate::api::attach_socket(&hub, &other, 3, attach_req(&s, false)).await.is_ok());
+            assert!(matches!(other.out.drain().first(), Some(ServerFrame::Response { ok: true, .. })));
+            let undo = Request::Undo { session_id: s.id.clone(), message_id: None };
+            assert!(crate::api::handle(&hub, &other, undo).await.is_ok());
+            assert!(s.lock().messages.is_empty());
+            match end {
+                "kill" => conn.kill.cancel(),
+                "abort" => writer.abort(),
+                "disconnect" => drop(peer),
+                _ => {}
+            }
+            let joined = tokio::time::timeout(WRITER_JOIN_TIMEOUT, writer).await.expect("writer timeout");
+            assert!(joined.is_ok() || (end == "abort" && joined.is_err_and(|e| e.is_cancelled())));
+            assert!(tokio::time::timeout(WRITER_JOIN_TIMEOUT, next).await.is_ok_and(|r| r.is_err()));
+            assert!(conn.kill.is_cancelled());
+            assert_eq!(hub.attach_slots.available_permits(), 4);
+            assert_eq!(conn.attach_slots.available_permits(), 1);
+            send_rpc_result(&conn, Some(4), Ok(json!({})), None);
+            assert!(conn.out.drain().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn attach_waiters_release_partial_permits() {
+        let (hub, s) = fixture(false).await;
+        let mut occupied = vec![];
+        for id in 1..=4 {
+            let conn = hub.add_conn();
+            assert!(crate::api::attach_socket(&hub, &conn, id, attach_req(&s, false)).await.is_ok());
+            occupied.push(conn);
+        }
+        assert_eq!(hub.attach_slots.available_permits(), 0);
+        let other = hub.add_conn();
+        let mut next = std::pin::pin!(crate::api::attach_socket(&hub, &other, 5, attach_req(&s, false)));
+        assert!(futures_util::poll!(&mut next).is_pending());
+        assert_eq!(other.attach_slots.available_permits(), 0);
+        assert!(other.lock().watch.is_empty() && other.out.drain().is_empty());
+        let fence = tokio::time::timeout(WRITER_JOIN_TIMEOUT, hub.update.settle_edits()).await.expect("edit held");
+        drop(fence);
+        let killed = hub.add_conn();
+        let mut blocked = std::pin::pin!(crate::api::attach_socket(&hub, &killed, 6, attach_req(&s, false)));
+        assert!(futures_util::poll!(&mut blocked).is_pending());
+        killed.kill.cancel();
+        assert!(blocked.await.is_err());
+        assert_eq!(killed.attach_slots.available_permits(), 1);
+        occupied[0].out.stop();
+        assert!(tokio::time::timeout(WRITER_JOIN_TIMEOUT, next).await.is_ok_and(|r| r.is_ok()));
+        assert!(other.lock().watch.contains(&s.id));
+        let last = hub.add_conn();
+        let mut pending = std::pin::pin!(crate::api::attach_socket(&hub, &last, 7, attach_req(&s, false)));
+        assert!(futures_util::poll!(&mut pending).is_pending());
+        hub.shutdown.cancel();
+        assert!(pending.await.is_err() && last.attach_slots.available_permits() == 1);
+        for c in occupied { c.out.stop(); }
+        other.out.stop();
+        assert_eq!(hub.attach_slots.available_permits(), 4);
+    }
+
+    fn permission(sid: &str) -> ref_proto::PermissionRequest {
+        ref_proto::PermissionRequest {
+            session_id: sid.into(), message_id: "m".into(), call_id: "c".into(), tool: "tool".into(),
+            purpose: "ask".into(), input: json!({"arg": "\0\"中文"}), time: 1, preview: None,
+        }
+    }
+
+    async fn compare_wire(id: u64, large: bool) {
+        use crate::session::{PendingPerm, PendingQuestion, user_message};
+        use ref_proto::{MessageSource, QuestionRequest};
+        use tokio_tungstenite::tungstenite::protocol::{Role, WebSocketConfig};
+        let (hub, s) = fixture(false).await;
+        let conn = hub.add_conn();
+        conn.lock().hello = true;
+        {
+            let mut st = s.lock();
+            let text = "\0\"多字节\n".repeat(128 * 1024);
+            st.messages.push(user_message(MessageSource::Human, text, vec![]));
+            let queued = if large { 65 } else { 128 };
+            for _ in 0..queued {
+                let text = if large { "q".repeat(1 << 20) } else { "q".into() };
+                st.queue.push_back(user_message(MessageSource::Human, text, vec![]));
+            }
+            st.perms.push(PendingPerm { request: permission(&s.id), tx: None });
+            st.questions.push(PendingQuestion { request: QuestionRequest {
+                session_id: s.id.clone(), message_id: "m".into(), call_id: "q".into(),
+                questions: vec![], time: 1,
+            }, tx: None });
+        }
+        let direct = crate::api::handle(&hub, &conn, attach_req(&s, true)).await
+            .unwrap_or_else(|_| panic!("direct"));
+        assert!(!conn.out.drain().iter().any(|f| matches!(f, ServerFrame::Response { .. })));
+        assert!(crate::api::attach_socket(&hub, &conn, id, attach_req(&s, true)).await.is_ok());
+        let (tx, rx) = tokio::io::duplex(65536);
+        let ws = WebSocketStream::from_raw_socket(tx, Role::Server, None).await;
+        let cfg = WebSocketConfig::default().max_message_size(None).max_frame_size(None);
+        let mut client = WebSocketStream::from_raw_socket(rx, Role::Client, Some(cfg)).await;
+        let writer = tokio::spawn(write_loop(conn.clone(), ws, WRITE_TIMEOUT));
+        let Ok(Some(Ok(WsMsg::Text(text)))) = tokio::time::timeout(WRITE_TIMEOUT, client.next()).await else {
+            panic!("wire");
+        };
+        let minimum = if large { 64 << 20 } else { 1 << 20 };
+        assert!(text.len() > minimum);
+        let frame: Value = serde_json::from_str(&text).unwrap_or_else(|_| panic!("decode"));
+        assert!(frame["kind"] == "response" && frame["id"] == id && frame["ok"] == true);
+        assert!(frame.get("error") == Some(&Value::Null) && frame.get("code").is_none());
+        assert!(frame["result"] == direct);
+        assert!(tokio::time::timeout(WRITER_JOIN_TIMEOUT, conn.attach_slots.acquire()).await.is_ok_and(|p| p.is_ok()));
+        conn.kill.cancel();
+        assert!(tokio::time::timeout(WRITER_JOIN_TIMEOUT, writer).await.is_ok_and(|j| j.is_ok()));
+        assert_eq!(hub.attach_slots.available_permits(), 4);
+    }
+
+    #[tokio::test]
+    async fn attach_wire_matches_direct_result() {
+        for id in [7, u64::MAX] { compare_wire(id, false).await; }
+    }
+
+    #[tokio::test]
+    #[ignore = "isolated large snapshot compatibility case; not a capacity bound"]
+    async fn attach_wire_above_client_inbound_limit() {
+        compare_wire(u64::MAX, true).await;
+    }
+
+    #[tokio::test]
+    async fn attach_warnings_and_later_events_follow_acceptance() {
+        use ref_proto::{SessionEvent as E, ToastLevel};
+        for readonly in [false, true] {
+            let (hub, s) = fixture(false).await;
+            let conn = hub.add_conn();
+            conn.lock().hello = true;
+            conn.lock().readonly = readonly;
+            let fence = hub.update.settle_edits().await;
+            assert!(crate::api::attach_socket(&hub, &conn, 1, attach_req(&s, true)).await.is_err());
+            drop(fence);
+            assert!(conn.out.drain().is_empty() && hub.attach_slots.available_permits() == 4);
+            {
+                let mut st = s.lock();
+                st.history_barrier = true;
+                st.messages.clear();
+                st.window_start_seq = 1;
+                st.text_base.mark_conflict();
+            }
+            // No yield between marking the conflict and inspecting the FIFO:
+            // the independent conflict watcher cannot supply this warning.
+            assert!(crate::api::attach_socket(&hub, &conn, 2, attach_req(&s, true)).await.is_ok());
+            hub.emit_from(&s, E::Queue { messages: vec![] });
+            hub.emit_from(&s, E::Permission { request: permission(&s.id) });
+            hub.emit_from(&s, E::CompactionStream {
+                reset: true, text_delta: String::new(), reasoning_delta: String::new(),
+                model: None, note: None, done: false,
+            });
+            hub.emit_from(&s, E::Closed);
+            let frames = conn.out.drain();
+            let mut events = frames.iter();
+            assert!(matches!(events.next(), Some(ServerFrame::Response { id: 2, ok: true, result, .. })
+                if result["snapshot"]["messages"].as_array().is_some_and(|m| m.len() == 1)));
+            if readonly {
+                assert!(matches!(events.next(), Some(ServerFrame::Event { session_id, event: E::Error { text } })
+                    if session_id == &s.id && text.starts_with(crate::ops::SAVE_CONFLICT) && text.contains('\n')));
+                assert_eq!(s.info().attached, 0);
+            } else {
+                assert!(matches!(events.next(), Some(ServerFrame::Event { event: E::Info { .. }, .. })));
+                for _ in 0..2 {
+                    assert!(matches!(events.next(), Some(ServerFrame::Toast { level: ToastLevel::Warn, .. })));
+                }
+            }
+            assert!(matches!(events.next(), Some(ServerFrame::Event { event: E::Queue { .. }, .. })));
+            assert!(matches!(events.next(), Some(ServerFrame::Event { event: E::Permission { .. }, .. })));
+            assert!(matches!(events.next(), Some(ServerFrame::Event { event: E::CompactionStream { .. }, .. })));
+            assert!(matches!(events.next(), Some(ServerFrame::Event { event: E::Closed, .. })));
+            assert!(events.next().is_none());
+        }
+    }
 
     #[tokio::test]
     async fn stalled_writer_releases_preview_slots() {
@@ -745,15 +959,15 @@ mod tests {
 
     #[tokio::test]
     async fn attach_response_precedes_later_changes() {
-        use crate::ops::tests::attach_req;
         use ref_proto::{MessageSource, SessionEvent};
-        for watch in [false, true] {
+        for (watch, observer) in [(false, false), (true, false), (false, true), (true, true)] {
             let dir = std::env::temp_dir().join(crate::util::random_hex(16));
             assert!(std::fs::create_dir(&dir).is_ok());
             let mut opts = crate::HubOptions::new(dir.clone());
             opts.home = None;
             opts.config_loader = Arc::new(|_| ref_config::Config::default());
             let (auth, _) = resolve_hosts(&["127.0.0.1".into()], String::new());
+            let auth = auth.with_observer_token(Some("fixture".into()));
             let running = crate::start(opts, "127.0.0.1", 0, auth).await.unwrap_or_else(|_| panic!("start"));
             let hub = &running.hub;
             let (_, hit, release) = hub.attach_gate.get_or_init(|| (3, Default::default(), Default::default()));
@@ -765,16 +979,22 @@ mod tests {
             let msg = crate::session::user_message(MessageSource::Human, "withdraw".into(), vec![]);
             s.lock().messages.push(msg.clone());
             let url = format!("ws://{}/", running.addr);
-            let connect = || async {
-                let (mut ws, _) = tokio_tungstenite::connect_async(&url).await.unwrap_or_else(|_| panic!("connect"));
-                send_frame(&mut ws, 1, Request::Hello {
-                    client: "test".into(), version: ref_proto::PROTOCOL_VERSION, cwd: cwd.clone(),
-                    token: None, notify: vec![], client_pid: None, relaunch_args: None, client_cwd: None,
-                }).await;
-                assert!(next_response(&mut ws, crate::ops::SESSION_STOP_WAIT).await.1);
-                ws
+            let connect = |readonly: bool, control: bool| {
+                let (url, cwd) = (url.as_str(), cwd.clone());
+                async move {
+                    let (mut ws, _) = tokio_tungstenite::connect_async(url).await
+                        .unwrap_or_else(|_| panic!("connect"));
+                    send_frame(&mut ws, 1, Request::Hello {
+                        client: if control { CONTROL_CLIENT } else { "test" }.into(),
+                        version: if control { ref_proto::PROTOCOL_VERSION + 1 } else { ref_proto::PROTOCOL_VERSION },
+                        cwd, token: readonly.then(|| "fixture".into()), notify: vec![],
+                        client_pid: None, relaunch_args: None, client_cwd: None,
+                    }).await;
+                    assert!(next_response(&mut ws, crate::ops::SESSION_STOP_WAIT).await.1);
+                    ws
+                }
             };
-            let (mut c, mut d) = (connect().await, connect().await);
+            let (mut c, mut d) = (connect(observer, false).await, connect(false, false).await);
             send_frame(&mut c, 2, Request::WatchAll { enabled: watch }).await;
             assert!(next_response(&mut c, crate::ops::SESSION_STOP_WAIT).await.1);
             send_frame(&mut c, 3, attach_req(&s, true)).await;
@@ -803,6 +1023,41 @@ mod tests {
             send_frame(&mut d, 5, attach_req(&s, false)).await;
             let (_, ok, result, _) = next_response(&mut d, crate::ops::SESSION_STOP_WAIT).await;
             assert!(ok && result["snapshot"]["messages"] == json!([]));
+            let missing = || Request::Attach {
+                session_id: "not-registered".into(), foreground: false, limit: None, goal: None,
+            };
+            for req in [attach_req(&s, false), missing()] {
+                let text = serde_json::to_string(&ClientFrame { id: None, req })
+                    .unwrap_or_else(|_| panic!("encode"));
+                assert!(c.send(WsMsg::text(text)).await.is_ok());
+            }
+            for _ in 0..2 { send_frame(&mut c, 6, attach_req(&s, false)).await; }
+            send_frame(&mut c, 7, missing()).await;
+            if observer {
+                send_frame(&mut c, 8, Request::Attach {
+                    session_id: s.id.clone(), foreground: true, limit: None,
+                    goal: Some(ref_proto::GoalUpdate { text: Some("deny".into()), files: None }),
+                }).await;
+            }
+            let mut responses = vec![];
+            let mut errors = 0;
+            for frame in through_ping(&mut c).await {
+                match frame {
+                    ServerFrame::Response { id, ok, code, .. } => {
+                        if id == 8 { assert!(code.as_deref() == Some(ref_proto::ERR_READ_ONLY)); }
+                        responses.push((id, ok));
+                    }
+                    ServerFrame::Toast { level: ref_proto::ToastLevel::Error, .. } => errors += 1,
+                    _ => {}
+                }
+            }
+            let mut expected = vec![(6, true), (6, true), (7, false)];
+            if observer { expected.push((8, false)); }
+            assert!(responses == expected && errors == 1 && s.info().goal.is_none());
+            let mut control = connect(false, true).await;
+            send_frame(&mut control, 9, attach_req(&s, true)).await;
+            let (id, ok, _, _) = next_response(&mut control, crate::ops::SESSION_STOP_WAIT).await;
+            assert!(id == 9 && !ok);
             hub.shutdown.cancel();
             assert!(running.task.await.is_ok());
         }
@@ -972,7 +1227,7 @@ mod tests {
                     result,
                     error,
                     ..
-                } = serde_json::from_str(&text).unwrap()
+                } = serde_json::from_str(&text).unwrap_or_else(|_| panic!("decode reply"))
                 {
                     return (id, ok, result, error);
                 }
