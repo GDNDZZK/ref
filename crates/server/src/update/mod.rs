@@ -2321,7 +2321,7 @@ mod tests {
         stop.cancel();
         server.await.unwrap();
         hub.store.close().unwrap();
-        std::fs::remove_dir_all(dir).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[tokio::test]
