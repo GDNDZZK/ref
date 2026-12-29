@@ -2871,7 +2871,7 @@ fn summary_row() -> ref_proto::Message {
 }
 
 const HISTORY_WARNING: &str =
-    "历史记录损坏，已保留原记录。模型只使用损坏处之后的上下文，较早消息仍可向上翻阅。";
+    "历史记录损坏或消息标识冲突，原记录已保留。模型只使用隔离点之后的上下文，较早文字可翻阅。";
 const GAP_TEXT: &str = "此条历史已损坏，原记录已保留。";
 
 #[tokio::test]
@@ -3093,23 +3093,138 @@ async fn attach_rejects_a_false_compaction_or_reserved_id() {
     let _fixture = ATTACHMENT_FIXTURE.lock().await;
     let m = mock(Arc::new(|_, _| Reply::Text("ok".into()))).await;
     let (hub, work) = hub(vision_config(&m), "false-epoch");
-    let owner = hello_conn(&hub);
-    for (name, change) in [
-        ("false-summary", "layout_meta=json_set(layout_meta,'$.source_kind','compaction')"),
-        ("reserved-id", "id='history-gap@1', data=json_set(data,'$.id','history-gap@1'),
-          layout_meta=json_set(layout_meta,'$.id','history-gap@1')"),
+    // Reject a false summary installation or a reserved ID gaining real authority.
+    // A readable row with a consistently reserved ID still has a text projection.
+    let reserved = "id='history-gap@1', data=json_set(data,'$.id','history-gap@1'),
+                    layout_meta=json_set(layout_meta,'$.id','history-gap@1')";
+    let images = [tiny_png(41), tiny_png(42)];
+    assert!(images[0] != images[1]);
+    for (name, with_images, change) in [
+        ("false-summary", false, "layout_meta=json_set(layout_meta,'$.source_kind','compaction')"),
+        ("wrong-column", false, "id='different'"),
+        ("reserved-id", false, reserved),
+        ("legal-images", true, ""),
+        ("reserved-images", true, reserved),
     ] {
         let s = session(&hub, &work, name, BUILD).await;
-        s.lock().messages = vec![history_text("first"), history_text("second")];
-        ref_server::ops::close_session(&hub, &s).await;
+        let original = ["first", "second"].into_iter().zip(&images).map(|(text, image)| {
+            let slots = if with_images { vec![image.clone()] } else { vec![] };
+            ref_server::session::user_message(MessageSource::Human, text.into(), slots)
+        }).collect::<Vec<_>>();
+        s.lock().messages = original.clone();
+        let owner = hello_conn(&hub);
+        close_live(&hub, &owner, &s).await;
+        let intact = history_rows(&hub, &s);
+        assert!(intact.len() == 2);
+        for (i, msg) in original.iter().enumerate() {
+            let (seq, id, time, data, layout) = &intact[i];
+            assert!(*seq == i as i64 && *id == msg.id && *time == msg.time);
+            assert!(serde_json::from_str::<Value>(data).is_ok_and(|v| v == json!(msg)));
+            let meta = ref_proto::compute_layout_meta(i as u64, msg);
+            assert!(layout.as_deref().is_some_and(|raw| {
+                serde_json::from_str::<Value>(raw).is_ok_and(|v| v == json!(meta))
+            }));
+            if with_images {
+                let get = get_attachment(&s, id);
+                assert!(call(&hub, &owner, get).await["image"] == json!(images[i]));
+            }
+        }
+        assert!(hub.session(&s.id).is_none());
+        if change.is_empty() {
+            let live_owner = hello_conn(&hub);
+            call(&hub, &live_owner, attach_request(&s, None)).await;
+            let live = hub.session(&s.id).expect("legal history");
+            assert_eq!(live.lock().window_start_seq, 0);
+            assert!(json!(messages(&live)) == json!(original));
+            assert!(!checked_drain(&live_owner).iter().any(|f| matches!(f, ServerFrame::Toast { .. })));
+            let reply = call(&hub, &live_owner, undo_request(&live, None)).await;
+            assert!(reply == json!({"text":"second", "images":[images[1]]}));
+            let events = events(&live_owner);
+            assert_eq!(events.iter().filter(|e| matches!(e, SessionEvent::Reset { .. })).count(), 1);
+            assert!(history_rows(&hub, &live) == intact[..1]);
+            close_live(&hub, &live_owner, &live).await;
+            assert!(history_rows(&hub, &live) == intact[..1]);
+            continue;
+        }
         let sql = format!("UPDATE messages SET {change} WHERE session_id=?1 AND seq=1");
         assert!(matches!(history_db(&hub).execute(&sql, [&s.id]), Ok(1)));
         let rows = history_rows(&hub, &s);
-        let req = attach_request(&s, None);
-        assert!(ref_server::api::handle(&hub, &owner, req).await.is_err());
-        assert!(hub.session(&s.id).is_none());
-        assert!(history_rows(&hub, &s) == rows);
+        assert!(rows.len() == 2 && rows[0] == intact[0] && rows[1] != intact[1]);
+        if change != reserved {
+            let req = attach_request(&s, None);
+            assert!(ref_server::api::handle(&hub, &owner, req).await.is_err());
+            assert!(hub.session(&s.id).is_none());
+            assert!(history_rows(&hub, &s) == rows);
+            continue;
+        }
+
+        let mut second = original[1].clone();
+        second.id = "history-gap@1".into();
+        assert!(rows[1].0 == 1 && rows[1].1 == second.id && rows[1].2 == second.time);
+        assert!(serde_json::from_str::<Value>(&rows[1].3).is_ok_and(|v| v == json!(second)));
+        let meta = ref_proto::compute_layout_meta(1, &second);
+        assert!(rows[1].4.as_deref().is_some_and(|raw| {
+            serde_json::from_str::<Value>(raw).is_ok_and(|v| v == json!(meta))
+        }));
+        let mut anchor = second.clone();
+        anchor.id = "history-dup@1".into();
+        anchor.source = MessageSource::Reminder;
+        let text = |value: &str| Part::Text { text: value.into(), time: second.time };
+        anchor.parts = vec![
+            text("消息标识冲突，仅显示文字（原角色：用户，来源：人工输入）。"),
+            second.parts[0].clone(),
+        ];
+        if with_images {
+            anchor.parts.push(text("[图片已隔离]"));
+        }
+        for _ in 0..2 {
+            let owner = hello_conn(&hub);
+            let reply = call(&hub, &owner, attach_request(&s, None)).await;
+            let snap = &reply["snapshot"];
+            let live = hub.session(&s.id).expect("isolated history");
+            assert_eq!(live.lock().window_start_seq, 2);
+            assert!(messages(&live).is_empty());
+            assert!(snap["total_messages"] == 2 && snap["start_seq"] == 1 && snap["more_before"] == true);
+            assert!(snap["messages"] == json!([anchor]));
+            let frames = checked_drain(&owner);
+            let mut toasts = frames.iter().filter(|f| matches!(f, ServerFrame::Toast { .. }));
+            assert!(matches!(toasts.next(), Some(ServerFrame::Toast {
+                level: ref_proto::ToastLevel::Warn, text
+            }) if text == HISTORY_WARNING));
+            assert!(toasts.next().is_none());
+            let page = call(&hub, &owner, history_page(&s, None, Some(1), 1)).await;
+            assert!(page["start_seq"] == 1 && page["end_seq"] == 2 && page["more_before"] == true);
+            assert!(page["messages"] == snap["messages"]);
+            let before = history_page(&s, Some(&anchor.id), None, 2);
+            let older = call(&hub, &owner, before).await;
+            assert!(older["start_seq"] == 0 && older["end_seq"] == 1 && older["more_before"] == false);
+            assert!(older["messages"].as_array().is_some_and(|a| a.len() == 1));
+            assert!(older["messages"][0]["id"] == original[0].id);
+            for id in [second.id.as_str(), "history-gap@1@1", "history-dup@01"] {
+                let req = history_page(&s, Some(id), None, 1);
+                assert!(ref_server::api::handle(&hub, &owner, req).await.is_err());
+            }
+            if with_images {
+                for id in [&second.id, &anchor.id] {
+                    let get = get_attachment(&s, id);
+                    let result = ref_server::api::handle(&hub, &owner, get).await;
+                    assert!(matches!(result, Err(e) if e.code.is_none()
+                        && e.message == "Image not found (the message may have been removed)."));
+                }
+                let get = get_attachment(&s, &original[0].id);
+                assert!(call(&hub, &owner, get).await["image"] == json!(images[0]));
+            }
+            for id in [Some(second.id.clone()), Some(anchor.id.clone()), None] {
+                let req = undo_request(&live, id);
+                assert!(ref_server::api::handle(&hub, &owner, req).await.is_err());
+            }
+            assert_no_withdrawal(&owner);
+            assert!(history_rows(&hub, &s) == rows);
+            close_live(&hub, &owner, &live).await;
+            assert!(history_rows(&hub, &s) == rows);
+        }
     }
+    assert!(m.count() == 0);
 }
 
 fn single_worker(test: impl std::future::Future<Output = ()>) {
@@ -3125,28 +3240,59 @@ fn single_worker(test: impl std::future::Future<Output = ()>) {
 fn undo_rechecks_the_entire_disk_prefix() {
     single_worker(async {
         let _fixture = ATTACHMENT_FIXTURE.lock().await;
-        let (_, hub, _, s) = run_turn(Arc::new(|_, _| Reply::Text("ok".into())), "prefix-change").await;
-        s.lock().messages = vec![history_text("before"), history_text("target"), summary_row()];
-        ref_server::ops::close_session(&hub, &s).await;
-        let conn = attached_conn(&hub, &s).await;
-        let s = hub.session(&s.id).expect("live session");
-        let req = undo_request(&s, None);
-        let mut undo = std::pin::pin!(ref_server::api::handle(&hub, &conn, req));
-        assert!(futures_util::poll!(&mut undo).is_pending());
-        // Finish the first range read, but don't poll its result until a non-target
-        // row changes without changing its id, layout, time, or byte count.
-        assert!(tokio::task::spawn_blocking(|| ()).await.is_ok());
-        let updated = history_db(&hub).execute(
-            "UPDATE messages SET data=replace(data,'before','edited') WHERE session_id=?1 AND seq=0",
-            [&s.id],
-        );
-        assert!(matches!(updated, Ok(1)));
-        let rows = history_rows(&hub, &s);
-        assert!(rows[0].3.contains("edited"));
-        assert!(undo.await.is_err());
-        assert_eq!(s.lock().window_start_seq, 2);
-        assert!(history_rows(&hub, &s) == rows);
-        assert!(!events(&conn).iter().any(|e| matches!(e, SessionEvent::Reset { .. })));
+        for (tag, edit) in [("prefix-change", true), ("prefix-stable", false)] {
+            let (_mock, hub, _, seed) = run_turn(Arc::new(|_, _| Reply::Text("ok".into())), tag).await;
+            let history = vec![history_text("before"), history_text("target"), summary_row()];
+            seed.lock().messages = history.clone();
+            let conn = hello_conn(&hub);
+            close_live(&hub, &conn, &seed).await;
+            let conn = attached_conn(&hub, &seed).await;
+            let s = hub.session(&seed.id).expect("live session");
+            assert!(!Arc::ptr_eq(&s, &seed) && s.lock().window_start_seq == 2);
+            assert!(json!(messages(&s)) == json!(&history[2..]));
+            let rows = history_rows(&hub, &s);
+            assert!(rows.len() == 3);
+            for (i, msg) in history.iter().enumerate() {
+                assert!(rows[i].0 == i as i64 && rows[i].1 == msg.id && rows[i].2 == msg.time);
+                assert!(serde_json::from_str::<Value>(&rows[i].3).is_ok_and(|v| v == json!(msg)));
+            }
+            let req = undo_request(&s, None);
+            let mut undo = std::pin::pin!(ref_server::api::handle(&hub, &conn, req));
+            // W=2 and one resident summary: first clear its ID, then read the
+            // strict prefix. Leave the same future suspended before consuming it.
+            tokio::time::timeout(TIMEOUT, finish_read(undo.as_mut())).await.expect("prefix check");
+            tokio::time::timeout(TIMEOUT, finish_read(undo.as_mut())).await.expect("first strict read");
+            if edit {
+                let mut expected = rows.clone();
+                let mut edited = history[0].clone();
+                let Part::Text { text, .. } = &mut edited.parts[0] else { panic!("first text") };
+                *text = "edited".into();
+                expected[0].3 = serde_json::to_string(&edited).expect("edited row");
+                assert!(expected[0].3 != rows[0].3 && expected[0].3.len() == rows[0].3.len());
+                let updated = history_db(&hub).execute(
+                    "UPDATE messages SET data=replace(data,?2,?3) WHERE session_id=?1 AND seq=0",
+                    (&s.id, "\"before\"", "\"edited\""),
+                );
+                assert!(matches!(updated, Ok(1)));
+                assert!(history_rows(&hub, &s) == expected);
+                let result = tokio::time::timeout(TIMEOUT, undo).await.expect("second strict read");
+                assert!(matches!(result, Err(e) if e.code.is_none()
+                    && e.message == "The conversation changed. Please retry undo."));
+                assert_eq!(s.lock().window_start_seq, 2);
+                assert!(json!(messages(&s)) == json!(&history[2..]));
+                assert_no_withdrawal(&conn);
+                assert!(history_rows(&hub, &s) == expected);
+            } else {
+                let result = tokio::time::timeout(TIMEOUT, undo).await.expect("stable strict read");
+                assert!(matches!(result, Ok(v) if v == json!({"text":"target", "images":[]})));
+                assert_eq!(s.lock().window_start_seq, 0);
+                assert!(json!(messages(&s)) == json!(&history[..1]));
+                let events = events(&conn);
+                assert_eq!(events.iter().filter(|e| matches!(e, SessionEvent::Reset { .. })).count(), 1);
+                assert!(history_rows(&hub, &s) == rows[..1]);
+            }
+            assert!(hub.session(&s.id).is_some_and(|now| Arc::ptr_eq(&now, &s)));
+        }
     });
 }
 
@@ -3230,21 +3376,63 @@ async fn text_only_preserves_frozen_rows_across_turns() {
     cfg.images_auto_resize = false;
     let (shared, work) = hub(cfg.clone(), "unleased-history");
     let root = work.parent().expect("work root");
-    let seed = session(&shared, &work, MAIN_SESSION, BUILD).await;
-    seed.lock().title_started = true;
+    let verify_rows = |rows: &[HistoryRow], expected: &[ref_proto::Message]| {
+        assert!(rows.len() == expected.len());
+        for (i, (seq, id, time, data, layout)) in rows.iter().enumerate() {
+            let msg = &expected[i];
+            assert!(*seq == i as i64 && *id == msg.id && *time == msg.time);
+            assert!(serde_json::from_str::<Value>(data).is_ok_and(|v| v == json!(msg)));
+            let meta = ref_proto::compute_layout_meta(i as u64, msg);
+            assert!(layout.as_deref().is_some_and(|raw| {
+                serde_json::from_str::<Value>(raw).is_ok_and(|v| v == json!(meta))
+            }));
+        }
+    };
+
+    // Ingest once. The donor's nameless prompt and finished answer stay in
+    // their original order, with their original identities, in this depot.
+    let donor = session(&shared, &work, "image-donor", BUILD).await;
+    donor.lock().title_started = true;
+    assert!(donor.lock().info.goal.is_none());
     let owner = hello_conn(&shared);
     let img = tiny_png(38);
     let old = tiny_png(39);
-    let req = image_prompt(&seed, "frozen", std::slice::from_ref(&img));
-    call(&shared, &owner, req).await;
-    wait_idle(&seed).await;
-    let mut reference = messages(&seed)[0].clone();
-    let Part::Image { name, image } = &mut reference.parts[1] else {
-        panic!("seed image");
+    let req = image_prompt(&donor, "frozen", std::slice::from_ref(&img));
+    assert!(call(&shared, &owner, req).await["queued"] == false);
+    wait_idle(&donor).await;
+    assert!(m.count() == 1 && m.titles().is_empty());
+    let source = messages(&donor);
+    let [prompt, answer] = source.as_slice() else { panic!("donor history") };
+    assert!(prompt.role == Role::User && prompt.source == MessageSource::Human);
+    assert!(prompt.raw_text() == "frozen" && prompt.goal_context.is_none());
+    let [Part::Text { .. }, Part::Image { image, name: None }] = prompt.parts.as_slice() else {
+        panic!("donor image");
     };
-    assert!(image.id.is_some() && image.data.is_empty());
+    let bytes = STANDARD.decode(&img.data).expect("fixture PNG");
+    let key = {
+        use sha2::{Digest, Sha256};
+        format!("blob:v1:{:x}", Sha256::digest(&bytes))
+    };
+    assert!(image.mime == img.mime && image.data.is_empty());
+    assert!(image.id.as_ref() == Some(&key) && image.size == Some(bytes.len() as u64));
+    assert!(answer.role == Role::Assistant && answer.time_end.is_some());
+    assert!(answer.error.is_none() && answer.raw_text() == "ok");
+    close_live(&shared, &owner, &donor).await;
+    let donor_rows = history_rows(&shared, &donor);
+    verify_rows(&donor_rows, &source);
+
+    // Nothing in the target was saved before this single checked first write.
+    let seed = session(&shared, &work, MAIN_SESSION, BUILD).await;
+    assert!(seed.id != donor.id && history_rows(&shared, &seed).is_empty());
+    let parents = history_db(&shared).query_row(
+        "SELECT count(*) FROM sessions WHERE id=?1", [&seed.id], |r| r.get::<_, i64>(0),
+    );
+    assert!(matches!(parents, Ok(0)));
+    let mut reference = ref_server::session::user_message(
+        MessageSource::Human, prompt.raw_text(), vec![image.clone()],
+    );
+    let Part::Image { name, .. } = &mut reference.parts[1] else { panic!("seed image") };
     *name = Some("fixture.png".into());
-    let get = get_attachment(&seed, &reference.id);
     let inline = ref_server::session::user_message(
         MessageSource::Human,
         "inline".into(),
@@ -3252,8 +3440,9 @@ async fn text_only_preserves_frozen_rows_across_turns() {
     );
     // W=1, F=5. The last assistant is before F, but the trailing plain text
     // is writable. Neither a bad disk row nor the summary hides the reference.
-    let assistant = messages(&seed)[1].clone();
-    seed.lock().messages = vec![
+    let mut assistant = answer.clone();
+    assistant.id = ref_server::util::new_msg_id();
+    let first = vec![
         history_text("bad"),
         summary_row(),
         inline,
@@ -3261,9 +3450,28 @@ async fn text_only_preserves_frozen_rows_across_turns() {
         reference,
         history_text("tail"),
     ];
+    let mut ids = std::collections::HashSet::new();
+    assert!(source.iter().chain(&first).all(|msg| ids.insert(msg.id.as_str())));
+    {
+        let mut st = seed.lock();
+        assert!(shared.session(&seed.id).is_some_and(|now| Arc::ptr_eq(&now, &seed)));
+        assert!(!st.closed && st.info.goal.is_none() && st.run.is_none() && st.queue.is_empty());
+        assert!(st.window_start_seq == 0 && st.messages.is_empty());
+        st.title_started = true;
+        st.messages = first.clone();
+    }
     close_live(&shared, &owner, &seed).await;
+    let intact = history_rows(&shared, &seed);
+    verify_rows(&intact, &first);
+    assert!(history_rows(&shared, &donor) == donor_rows);
+    let get = get_attachment(&seed, &intact[4].1);
+    assert!(call(&shared, &owner, get.clone()).await["image"] == json!(img));
+    assert!(shared.session(&seed.id).is_none() && m.count() == 1);
     damage_rows(&shared, &seed, &[0]);
     let rows = history_rows(&shared, &seed);
+    let mut damaged = intact;
+    damaged[0].3 = "{bad".into();
+    assert!(rows == damaged);
     let frozen = &rows[..5];
     assert!(shared.store.close().is_ok());
     drop(shared);
@@ -3272,6 +3480,7 @@ async fn text_only_preserves_frozen_rows_across_turns() {
     let conn = attached_conn(&hub, &seed).await;
     let s = hub.session(&seed.id).expect("degraded session");
     s.lock().title_started = true;
+    assert!(messages(&s).iter().map(|v| &v.id).eq(first[1..].iter().map(|v| &v.id)));
     check_frozen_prompts(&hub, &s, &conn, &old).await;
     for force in [false, true] {
         s.lock().force_persist = force;
@@ -3338,7 +3547,8 @@ async fn text_only_preserves_frozen_rows_across_turns() {
         panic!("shared load");
     };
     let original = history.messages.iter().find(|v| v.id == rows[4].1).expect("reference");
-    assert!(original.prompt_images()[0].image.id.is_some());
+    assert!(json!(original) == json!(first[4]));
+    assert!(original.prompt_images()[0].image == *image);
     assert!(no_depot.store.close().is_ok());
     drop(no_depot);
     assert!(std::fs::remove_file(&depot).is_ok());
@@ -3347,6 +3557,7 @@ async fn text_only_preserves_frozen_rows_across_turns() {
     let owner = attached_conn(&restored, &seed).await;
     assert!(call(&restored, &owner, get).await["image"] == json!(img));
     assert!(history_rows(&restored, &seed).starts_with(&durable));
+    assert!(history_rows(&restored, &donor) == donor_rows);
     assert!(restored.store.close().is_ok());
     assert!(std::fs::remove_dir_all(root).is_ok());
 }
@@ -3763,10 +3974,22 @@ fn restoration_rechecks_authority_and_exact_binding() {
                 replace(draft.clone());
             }
             if queued {
-                s.lock().queue.push_back(draft);
-                assert!(call(&hub, &owner, req).await == json!({"removed":false}));
-                assert_eq!(s.lock().queue.len(), 2);
-                s.lock().queue.pop_back();
+                let rows = history_rows(&hub, &s);
+                let history = messages(&s);
+                let unique = s.lock().queue.clone();
+                assert!(json!(unique) == json!([draft]));
+                s.lock().queue.push_back(draft.clone());
+                let both = s.lock().queue.clone();
+                assert!(json!(both) == json!([draft, draft]));
+                let result = handle(&hub, &owner, req).await;
+                assert!(matches!(result, Err(e) if e.code.is_none()
+                    && e.message == "Attachment storage unavailable. Check the mount or restore a matching backup."));
+                assert!(json!(s.lock().queue) == json!(both));
+                assert!(json!(messages(&s)) == json!(history));
+                assert!(history_rows(&hub, &s) == rows);
+                assert_no_withdrawal(&owner);
+                assert!(json!(s.lock().queue.pop_back()) == json!(draft));
+                assert!(json!(s.lock().queue) == json!(unique));
             }
         }
         let queue = s.lock().queue.clone();
