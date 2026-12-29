@@ -85,6 +85,8 @@ pub struct SessionState {
     /// Whether the session's model was explicitly chosen rather than inherited from agent/config default.
     pub model_explicit: bool,
     pub(crate) history_barrier: bool,
+    /// Display projection of the barrier at W-1; never history or a prompt.
+    pub(crate) dup_anchor: Option<Message>,
     pub(crate) text_base: Arc<crate::store::TextBase>,
     /// Window, summary ID, prompt ID and binding of a new text-only RPC prompt.
     pub(crate) fresh_goal_text: Option<(u64, Option<String>, String, [u8; 32])>,
@@ -136,6 +138,7 @@ impl Session {
                 model_explicit: false,
                 window_start_seq: 0,
                 history_barrier: false,
+                dup_anchor: None,
                 text_base: crate::store::TextBase::fresh(),
                 fresh_goal_text: None,
                 force_persist: false,
@@ -192,6 +195,13 @@ fn with_handoff(
         messages.push(m.clone());
     }
     Some(messages)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MidLocation {
+    Absent,
+    Message(usize),
+    Queued(usize),
 }
 
 impl SessionState {
@@ -264,6 +274,23 @@ impl SessionState {
         self.messages.iter().rposition(|m| m.id == id)
     }
 
+    /// Resident half of an ID proof. An unsettled handoff is not a second
+    /// source of authority, even when the two copies are byte-identical.
+    pub(crate) fn unique_mid(&self, mid: &str) -> Option<MidLocation> {
+        if !crate::store::valid_id(mid) || self.text_base.ambiguous(mid)
+            || self.window_start_seq < self.text_base.id_floor()
+            || self.handoff_queue.as_ref().is_some_and(|q| q.iter().any(|m| m.id == mid))
+        {
+            return None;
+        }
+        let mut hits = self.messages.iter().enumerate()
+            .filter(|(_, m)| m.id == mid).map(|(i, _)| MidLocation::Message(i))
+            .chain(self.queue.iter().enumerate()
+                .filter(|(_, m)| m.id == mid).map(|(i, _)| MidLocation::Queued(i)));
+        let first = hits.next().unwrap_or(MidLocation::Absent);
+        hits.next().is_none().then_some(first)
+    }
+
     /// 0-based sequence index of the last compaction summary message, if any.
     pub(crate) fn last_compaction_seq(&self) -> Option<u64> {
         self.messages
@@ -274,7 +301,7 @@ impl SessionState {
 
     pub(crate) fn display_page(&self, limit: Option<u32>) -> Vec<Message> {
         if self.history_barrier && self.window_start_seq > 0 && self.messages.is_empty() {
-            return vec![history_gap(self.window_start_seq - 1)];
+            return self.dup_anchor.iter().cloned().collect();
         }
         page(&self.messages, self.messages.len(), limit).0
     }

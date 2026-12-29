@@ -2,7 +2,7 @@
 
 use crate::attachments::{self, Failure};
 use crate::hub::{AttachPermits, Conn, Hub};
-use crate::session::{PermReply, REMINDER_PREFIX, Session, SessionState, user_message};
+use crate::session::{MidLocation, PermReply, REMINDER_PREFIX, Session, SessionState, user_message};
 use crate::util::lock;
 use ref_proto::{
     AgentInfo, CommandInfo, GoalUpdate, HistoryChange, ImageData, Message, MessageSource, ModelInfo,
@@ -1305,31 +1305,72 @@ async fn attach<T>(
     Ok(accepted)
 }
 
-/// Only Messages.before may resolve a synthetic anchor. The display projection
-/// mints that id exclusively for an existing damaged row at the given sequence.
+/// Syntax is not proof: only Messages.before may use this candidate, after
+/// comparing it with the actual projection for this session and window.
+fn parse_anchor(id: &str) -> Option<u64> {
+    let raw = id.strip_prefix("history-gap@").or_else(|| id.strip_prefix("history-dup@"))?;
+    let number = |s: &str| {
+        let n = s.parse::<u64>().ok()?;
+        (s == n.to_string()).then_some(n)
+    };
+    if let Some((seq, suffix)) = raw.split_once('@') {
+        if number(suffix)? == 0 {
+            return None;
+        }
+        number(seq)
+    } else {
+        number(raw)
+    }
+}
+
 fn disk_anchor(
     store: &crate::store::Store,
     sid: &str,
     id: &str,
     window: u64,
 ) -> Result<u64, &'static str> {
-    let seq = if let Some(raw) = id.strip_prefix("history-gap@") {
-        let seq = raw.parse::<u64>().map_err(|_| MESSAGE_GONE)?;
-        if raw != seq.to_string() {
-            return Err(MESSAGE_GONE);
-        }
-        seq
+    let seq = if crate::store::valid_id(id) {
+        store.message_seq(sid, id, Some(window)).map_err(|_| MESSAGE_GONE)?.ok_or(MESSAGE_GONE)?
     } else {
-        store.message_seq(sid, id).map_err(|_| MESSAGE_GONE)?.ok_or(MESSAGE_GONE)?
+        parse_anchor(id).ok_or(MESSAGE_GONE)?
     };
     if seq >= window {
         return Err(MESSAGE_GONE);
     }
-    let row = store.load_display_range(sid, seq, seq + 1).map_err(|_| MESSAGE_GONE)?;
+    let end = seq.checked_add(1).ok_or(MESSAGE_GONE)?;
+    let row = store.load_display_range(sid, seq, end, window).map_err(|_| MESSAGE_GONE)?;
     if !matches!(row.as_slice(), [m] if m.id == id) {
         return Err(MESSAGE_GONE);
     }
     Ok(seq)
+}
+
+/// No real resident may occupy an alias. Check even the off-page portion
+/// of the window and all queued/held IDs against each disk projection.
+fn page_disjoint(st: &SessionState, disk: &[Message]) -> bool {
+    let mut ids = std::collections::HashSet::new();
+    let real = |m: &Message| crate::store::valid_id(&m.id) && !st.text_base.ambiguous(&m.id);
+    if st.window_start_seq < st.text_base.id_floor()
+        || !st.messages.iter().chain(&st.queue).all(|m| real(m) && ids.insert(m.id.as_str()))
+    {
+        return false;
+    }
+    for held in st.handoff_queue.iter().flat_map(|q| q.iter()) {
+        if !real(held) {
+            return false;
+        }
+        ids.insert(held.id.as_str());
+    }
+    disk.iter().all(|m| !st.text_base.ambiguous(&m.id) && ids.insert(m.id.as_str()))
+}
+
+async fn prefix_clear(store: &crate::store::Store, sid: &str, window: u64, ids: Vec<String>) -> bool {
+    if window == 0 || ids.is_empty() {
+        return store.check_prefix(sid, window, ids).is_ok();
+    }
+    let store = store.clone();
+    let sid = sid.to_owned();
+    matches!(tokio::task::spawn_blocking(move || store.check_prefix(&sid, window, ids)).await, Ok(Ok(())))
 }
 
 async fn messages(
@@ -1346,65 +1387,63 @@ async fn messages(
     });
 
     if let Some(before_id) = before {
-        enum BeforePlan {
-            Memory(Vec<Message>, u64, u64),
-            DiskBefore(u64),
-            LookupDisk(u64),
-        }
-        let plan = {
-            let st = s.lock();
-            if !same_live(hub, &s, &st) || st.queue.iter().any(|m| m.id == before_id) {
+        // A real anchor must be either absent from all residents or a single
+        // history message. An alias is never interpreted as a real ID.
+        let position = |st: &SessionState| -> Result<Option<usize>, ApiError> {
+            if !same_live(hub, &s, st) || !page_disjoint(st, &[]) {
                 return Err(MESSAGE_GONE.into());
             }
-            if before_id.starts_with("history-gap@") && st.find_message(&before_id).is_some() {
-                return Err(MESSAGE_GONE.into());
+            if parse_anchor(&before_id).is_some() {
+                return Ok(None);
             }
-            match st.find_message(&before_id) {
-                Some(idx) if idx > 0 => {
-                    let before_seq = st.window_start_seq + idx as u64;
-                    let (msgs, _) = crate::session::page(&st.messages, idx, limit);
-                    let start = before_seq.saturating_sub(msgs.len() as u64);
-                    BeforePlan::Memory(msgs, start, before_seq)
-                }
-                Some(_) => {
-                    if st.window_start_seq == 0 {
-                        BeforePlan::Memory(Vec::new(), 0, 0)
-                    } else {
-                        BeforePlan::DiskBefore(st.window_start_seq)
-                    }
-                }
-                None => {
-                    if st.window_start_seq == 0 {
-                        return Err(MESSAGE_GONE.into());
-                    }
-                    BeforePlan::LookupDisk(st.window_start_seq)
-                }
+            match st.unique_mid(&before_id) {
+                Some(MidLocation::Message(i)) => Ok(Some(i)),
+                Some(MidLocation::Absent) => Ok(None),
+                _ => Err(MESSAGE_GONE.into()),
             }
         };
-        let (msgs, start, end) = match plan {
-            BeforePlan::Memory(msgs, start, end) => (msgs, start, end),
-            BeforePlan::DiskBefore(window) | BeforePlan::LookupDisk(window) => {
-                let first = matches!(plan, BeforePlan::DiskBefore(_));
+        let (window, index) = {
+            let st = s.lock();
+            (st.window_start_seq, position(&st)?)
+        };
+        let (msgs, start, end) = match index {
+            Some(i) if i > 0 || window == 0 => {
+                if !prefix_clear(&hub.store, &session_id, window, vec![before_id.clone()]).await {
+                    return Err(MESSAGE_GONE.into());
+                }
+                let st = s.lock();
+                if st.window_start_seq != window || position(&st)? != index {
+                    return Err(MESSAGE_GONE.into());
+                }
+                let end = window.checked_add(i as u64).ok_or(MESSAGE_GONE)?;
+                let (msgs, _) = crate::session::page(&st.messages, i, limit);
+                let start = end - msgs.len() as u64;
+                (msgs, start, end)
+            }
+            _ => {
+                if window == 0 {
+                    return Err(MESSAGE_GONE.into());
+                }
+                let first = index == Some(0);
                 let store = hub.store.clone();
                 let sid = session_id.clone();
                 let bid = before_id.clone();
                 let page = tokio::task::spawn_blocking(move || {
                     let seq = if first {
+                        store.check_prefix(&sid, window, vec![bid.clone()]).map_err(|_| MESSAGE_GONE)?;
                         window
                     } else {
                         disk_anchor(&store, &sid, &bid, window)?
                     };
                     store
-                        .load_messages_before(&sid, seq, effective_limit, crate::session::PAGE_BYTES)
+                        .load_messages_before(&sid, seq, effective_limit, crate::session::PAGE_BYTES, window)
                         .map_err(|_| MESSAGE_GONE)
                 })
                 .await
                 .map_err(|_| MESSAGE_GONE)??;
                 let st = s.lock();
-                if !same_live(hub, &s, &st)
-                    || st.window_start_seq != window
-                    || st.find_message(&before_id) != first.then_some(0)
-                    || st.queue.iter().any(|m| m.id == before_id)
+                if st.window_start_seq != window || position(&st)? != index
+                    || !page_disjoint(&st, &page.0)
                 {
                     return Err(MESSAGE_GONE.into());
                 }
@@ -1433,7 +1472,7 @@ async fn messages(
     }
     let plan = {
         let st = s.lock();
-        if !same_live(hub, &s, &st) {
+        if !same_live(hub, &s, &st) || !page_disjoint(&st, &[]) {
             return Err(MESSAGE_GONE.into());
         }
         let total = st.window_start_seq + st.messages.len() as u64;
@@ -1473,14 +1512,16 @@ async fn messages(
             let store = hub.store.clone();
             let sid = session_id.clone();
             let mut combined = tokio::task::spawn_blocking(move || {
-                store.load_display_range(&sid, req_start, disk_end)
+                store.load_display_range(&sid, req_start, disk_end, window)
             })
             .await
             .map_err(|_| MESSAGE_GONE)?
             .map_err(|_| MESSAGE_GONE)?;
             {
                 let st = s.lock();
-                if !same_live(hub, &s, &st) || st.window_start_seq != window {
+                if !same_live(hub, &s, &st) || st.window_start_seq != window
+                    || !page_disjoint(&st, &combined)
+                {
                     return Err(MESSAGE_GONE.into());
                 }
                 let tail = st.messages.get(..ids.len()).ok_or(MESSAGE_GONE)?;
@@ -1922,7 +1963,7 @@ async fn remove_queued(
 const UNDO_CHANGED: &str = "The conversation changed. Please retry undo.";
 const MESSAGE_GONE: &str = "That message is no longer in the conversation.";
 const HISTORY_BARRIER: &str =
-    "历史记录损坏，已保留原记录。模型只使用损坏处之后的上下文，较早消息仍可向上翻阅。";
+    "历史记录损坏或消息标识冲突，原记录已保留。模型只使用隔离点之后的上下文，较早文字可翻阅。";
 
 fn undo_index(messages: &[Message], id: Option<&str>) -> Option<usize> {
     match id {

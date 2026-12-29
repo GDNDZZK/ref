@@ -274,7 +274,8 @@ async fn get_or_load_in(
     }
     let store = hub.store.clone();
     let id2 = id.to_string();
-    let (mut p, base) = tokio::task::spawn_blocking(move || store.load_for_live(&id2))
+    let crate::store::LiveLoad { mut p, base, dup_anchor } =
+        tokio::task::spawn_blocking(move || store.load_for_live(&id2))
         .await
         .map_err(|_| SESSION_GONE)?
         .map_err(|_| "Session not found or history unavailable.")?;
@@ -305,10 +306,17 @@ async fn get_or_load_in(
         st.model_explicit = p.model_explicit;
         st.window_start_seq = p.window_start_seq;
         st.text_base = base;
-        st.history_barrier = st.window_start_seq > 0
+        st.dup_anchor = dup_anchor;
+        st.history_barrier = st.dup_anchor.is_some() || (st.window_start_seq > 0
             && !st.messages.first().is_some_and(|m| {
                 m.role == ref_proto::Role::User && m.source == ref_proto::MessageSource::Compaction
-            });
+            }));
+        if st.window_start_seq < st.text_base.id_floor()
+            || (st.history_barrier && (st.window_start_seq == 0 || st.dup_anchor.is_none()))
+            || st.messages.iter().any(|m| !crate::store::valid_id(&m.id) || st.text_base.ambiguous(&m.id))
+        {
+            return Err(SESSION_GONE.into());
+        }
         let first = st.writable_from().ok_or(SESSION_GONE)?;
         cancel_unfinished(&mut st.messages[first..], crate::engine::CANCELLED_OUTPUT, None);
         // Restore must instead commit its private candidate before installation.
