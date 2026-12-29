@@ -426,6 +426,69 @@ struct Pair {
     page: Channel,
     peer: Ws,
     ready: Instant,
+    #[cfg(target_os = "linux")]
+    phase: PagePhase,
+}
+
+#[cfg(target_os = "linux")]
+struct PagePhase {
+    base: Instant,
+    seen: u32,
+    last: Option<Instant>,
+    flushing: bool,
+    armed: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl PagePhase {
+    // The pump cannot start before the upstream handshake. A delayed Ping
+    // must never buy another full period measured from its receipt.
+    fn guard(&self) -> Instant {
+        self.base + PING * (self.seen + 1) - SLACK
+    }
+
+    fn check_gap(&self) {
+        if self.armed {
+            assert!(!self.flushing, "fixture has an unflushed page Pong");
+            assert!(Instant::now() < self.guard(), "fixture missed page gap");
+        }
+    }
+
+    fn check_tick(&self, ready: Instant, at: Instant, tick: Duration) {
+        assert!(
+            at >= self.base + tick - SLACK && at.duration_since(ready).abs_diff(tick) <= SLACK,
+            "fixture page Ping out of phase"
+        );
+    }
+
+    async fn tick(&mut self, ws: &mut Ws, ready: Instant) {
+        let tick = PING * (self.seen + 1);
+        let until = ready + tick + SLACK;
+        if !self.flushing {
+            assert!(Instant::now() <= until, "fixture page Ping overdue");
+            let frame = tokio::time::timeout_at(until.into(), ws.next()).await;
+            let at = Instant::now();
+            let Ok(Some(Ok(Message::Ping(data)))) = frame else {
+                panic!("fixture missing page Ping");
+            };
+            assert!(data.is_empty(), "fixture expected empty page Ping");
+            self.check_tick(ready, at, tick);
+            self.last = Some(at);
+            self.flushing = true;
+        }
+
+        // select! can drop the reader here. Resume the same automatic Pong
+        // with the original deadline before reading or counting another Ping.
+        let flush_by = until.min(self.last.unwrap() + STEP_TIMEOUT);
+        assert!(Instant::now() <= flush_by, "fixture page Pong overdue");
+        let flushed = tokio::time::timeout_at(flush_by.into(), ws.flush())
+            .await
+            .expect("fixture page Pong timed out");
+        assert!(flushed.is_ok(), "fixture page Pong failed");
+        assert!(Instant::now() <= flush_by, "fixture page Pong overdue");
+        self.seen += 1;
+        self.flushing = false;
+    }
 }
 
 impl Pair {
@@ -437,12 +500,24 @@ impl Pair {
         send_checked(&mut page, Kind::Binary, CONNECT).await;
         let peer = timeout(STEP_TIMEOUT, async {
             let tcp = listener.accept().await.unwrap().0;
-            tokio_tungstenite::accept_async(TestStream::Plain(tcp))
+            #[cfg(target_os = "linux")]
+            let base = Instant::now();
+            let peer = tokio_tungstenite::accept_async(TestStream::Plain(tcp))
                 .await
-                .unwrap()
+                .unwrap();
+            #[cfg(target_os = "linux")]
+            {
+                (peer, base)
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                peer
+            }
         })
         .await
         .unwrap();
+        #[cfg(target_os = "linux")]
+        let (peer, base) = peer;
         let Event::Binary(bytes) = page.next_event().await else {
             panic!("missing ready");
         };
@@ -452,7 +527,58 @@ impl Pair {
             page,
             peer,
             ready: Instant::now(),
+            #[cfg(target_os = "linux")]
+            phase: PagePhase {
+                base,
+                seen: 0,
+                last: None,
+                flushing: false,
+                armed: false,
+            },
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn arm_ticks(&mut self) {
+        let phase = &mut self.phase;
+        assert!(!phase.armed, "fixture page already armed");
+        assert!(
+            (phase.base..=phase.base + SLACK).contains(&self.ready),
+            "fixture late page readiness"
+        );
+        phase.armed = true;
+        phase.check_gap();
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn finish_ticks(&mut self, expected: u32) {
+        assert!(self.phase.armed, "fixture page not armed");
+        if self.phase.seen >= expected {
+            // Already complete: check the receipt, not the age of this handoff.
+            self.phase_limit(expected);
+            return;
+        }
+        let until = (Instant::now() + STEP_TIMEOUT).min(self.ready + PING * expected + SLACK);
+        tokio::time::timeout_at(until.into(), async {
+            while self.phase.seen < expected {
+                self.phase.tick(&mut self.page.ws, self.ready).await;
+            }
+        })
+        .await
+        .expect("fixture page ticks timed out");
+        self.phase_limit(expected);
+        assert!(Instant::now() <= until, "fixture page ticks overdue");
+    }
+
+    #[cfg(target_os = "linux")]
+    fn phase_limit(&self, expected: u32) -> Instant {
+        let phase = &self.phase;
+        assert!(phase.armed && !phase.flushing, "fixture page not ready");
+        assert_eq!(phase.seen, expected, "fixture page tick count");
+        let at = phase.last.expect("fixture missing last page Ping");
+        assert!(at <= Instant::now(), "fixture page Ping in the future");
+        phase.check_tick(self.ready, at, PING * expected);
+        phase.guard()
     }
 
     async fn request(&mut self, value: Value) {
@@ -478,6 +604,8 @@ impl Pair {
     }
 
     async fn small(&mut self, id: u64) {
+        #[cfg(target_os = "linux")]
+        self.phase.check_gap();
         // A pending probe precedes this request in FIFO order. While the id is
         // outstanding there is no new probe, and the full reply resets its clock.
         let deadline = Instant::now() + STEP_TIMEOUT;
@@ -501,6 +629,8 @@ impl Pair {
         .await
         .unwrap();
         assert!(Instant::now() <= deadline);
+        #[cfg(target_os = "linux")]
+        self.phase.check_gap();
     }
 
     async fn close(mut self) {
@@ -518,9 +648,23 @@ async fn controls(ws: &mut Ws) {
     }
 }
 
+#[cfg(target_os = "linux")]
+async fn page_controls(ws: &mut Ws, phase: &mut PagePhase, ready: Instant) {
+    if !phase.armed {
+        return controls(ws).await;
+    }
+    loop {
+        phase.tick(ws, ready).await;
+    }
+}
+
 async fn keep_live(pairs: &mut [Pair]) {
     futures_util::future::join_all(pairs.iter_mut().map(|pair| async move {
-        tokio::join!(controls(&mut pair.page.ws), controls(&mut pair.peer));
+        #[cfg(target_os = "linux")]
+        let page = page_controls(&mut pair.page.ws, &mut pair.phase, pair.ready);
+        #[cfg(not(target_os = "linux"))]
+        let page = controls(&mut pair.page.ws);
+        tokio::join!(page, controls(&mut pair.peer));
     }))
     .await;
 }
@@ -539,12 +683,13 @@ async fn expect_close(ws: &mut Ws, code: u16) {
 }
 
 #[cfg(target_os = "linux")]
-async fn stop_cleanly(env: &Env, mut web: Web) {
+async fn stop_cleanly(env: &Env, mut web: Web, shared: Option<Instant>) {
     let pid = web.pid();
     let record = env.state_dir().join(format!("web/instances/{pid}.json"));
     assert!(record.exists());
     assert!(child_pids(pid).is_empty());
-    let deadline = Instant::now() + STEP_TIMEOUT;
+    let deadline = shared.unwrap_or_else(|| Instant::now() + STEP_TIMEOUT);
+    assert!(Instant::now() < deadline, "fixture missed stop deadline");
     assert!(ref_sys::terminate(pid));
     let status = tokio::time::timeout_at(deadline.into(), web.wait_exit())
         .await
@@ -709,6 +854,8 @@ async fn write_round(web: &Web, listener: &TcpListener, live: &mut Vec<Pair>, up
     last.close().await;
     let pair = replace(web, listener, live).await;
     let (side, rest) = live.split_first_mut().unwrap();
+    #[cfg(target_os = "linux")]
+    let expected = if up { 2 } else { 4 };
     let round = async {
         let mut blocked = Blocked::start(pair, up).await;
         refuse_extra(web, listener, true).await;
@@ -717,6 +864,8 @@ async fn write_round(web: &Web, listener: &TcpListener, live: &mut Vec<Pair>, up
             _ = keep_live(std::slice::from_mut(side)) => unreachable!(),
             _ = blocked.write_timeout() => {}
         }
+        #[cfg(target_os = "linux")]
+        side.finish_ticks(expected).await;
         side.small(5).await;
         blocked.verify_truncated().await;
     };
@@ -724,6 +873,8 @@ async fn write_round(web: &Web, listener: &TcpListener, live: &mut Vec<Pair>, up
         _ = keep_live(rest) => unreachable!(),
         _ = round => {}
     }
+    #[cfg(target_os = "linux")]
+    futures_util::future::join_all(rest.iter_mut().map(|pair| pair.finish_ticks(expected))).await;
     let replacement = replace(web, listener, live).await;
     live.push(replacement);
 }
@@ -794,7 +945,7 @@ async fn control_and_dial_deadlines() {
     .await
     .unwrap();
     #[cfg(target_os = "linux")]
-    stop_cleanly(&env, web).await;
+    stop_cleanly(&env, web, None).await;
 }
 
 #[tokio::test]
@@ -805,6 +956,14 @@ async fn admission_survives_reconnect_and_backpressure() {
     let web = controlled_web(&env, &listener).await;
     let mut live = Vec::new();
     check_both_pools(&web, &listener, &mut live).await;
+    #[cfg(target_os = "linux")]
+    {
+        assert_eq!(live.len(), ACTIVE);
+        // Only the last slot (observer, then replacements) changes hands.
+        for pair in &mut live[..ACTIVE - 1] {
+            pair.arm_ticks();
+        }
+    }
     for upstream in [true, false] {
         write_round(&web, &listener, &mut live, upstream).await;
     }
@@ -813,13 +972,19 @@ async fn admission_survives_reconnect_and_backpressure() {
         use futures_util::future::join_all;
 
         let mut blocked = Blocked::start(live.pop().unwrap(), false).await;
+        assert_eq!(live.len(), ACTIVE - 1);
         let batch = Instant::now();
         join_all(live.iter_mut().map(|pair| pair.small(6))).await;
+        let limit = live
+            .iter()
+            .map(|pair| pair.phase_limit(4))
+            .fold(batch + PING - SLACK, Instant::min);
         let deadline = Instant::now() + STEP_TIMEOUT;
+        assert!(deadline < limit, "fixture lacks a full page shutdown gap");
         tokio::time::timeout_at(deadline.into(), async {
             tokio::join!(
                 biased;
-                stop_cleanly(&env, web),
+                stop_cleanly(&env, web, Some(deadline)),
                 join_all(live.into_iter().map(Pair::expect_shutdown)),
                 async {
                     let close = blocked.healthy.next().await;
@@ -829,7 +994,8 @@ async fn admission_survives_reconnect_and_backpressure() {
         })
         .await
         .unwrap();
-        assert!(Instant::now() <= deadline);
+        let finished = Instant::now();
+        assert!(finished <= deadline && finished < limit);
         assert!(batch.elapsed() < PING - SLACK);
         blocked.verify_truncated().await;
     }
@@ -885,10 +1051,14 @@ impl Pair {
 
     async fn quiet(&mut self, duration: Duration) {
         let until = Instant::now() + duration;
+        #[cfg(target_os = "linux")]
+        let page = page_controls(&mut self.page.ws, &mut self.phase, self.ready);
+        #[cfg(not(target_os = "linux"))]
+        let page = controls(&mut self.page.ws);
         tokio::select! {
             biased;
             _ = self.peer.get_mut().read_u8() => panic!("unexpected upstream traffic or EOF"),
-            _ = controls(&mut self.page.ws) => unreachable!(),
+            _ = page => unreachable!(),
             _ = tokio::time::sleep_until(until.into()) => {}
         }
     }
@@ -1027,7 +1197,7 @@ async fn wire_probe_resumes_after_last_response() {
     side.close().await;
     assert!(timeout(SETTLE, listener.accept()).await.is_err());
     #[cfg(target_os = "linux")]
-    stop_cleanly(&env, web).await;
+    stop_cleanly(&env, web, None).await;
 }
 
 const HEADER: &[u8] = &[0x81, 126, 1, 0];
@@ -1110,9 +1280,13 @@ async fn unfinished_but_alive(mut pair: Pair) {
 }
 
 async fn active_partial(mut pair: Pair, frame: &[u8], image: bool) -> Pair {
+    #[cfg(target_os = "linux")]
+    pair.phase.check_gap();
     pair.hello().await;
     pair.request(json!({"op":"get_config","id":7})).await;
     let start = Instant::now();
+    #[cfg(target_os = "linux")]
+    pair.phase.check_gap();
     if image {
         let requested = pair.pending_image().await;
         pair.peer.get_mut().write_all(frame).await.unwrap();
@@ -1195,6 +1369,8 @@ async fn partial_frames_stop_only_on_applicable_deadlines() {
     let web = controlled_web(&env, &listener).await;
     rpc_limits(&web, &listener).await;
     let mut side = Pair::open(&web, &listener, &web.key).await;
+    #[cfg(target_os = "linux")]
+    side.arm_ticks();
     let mut active = Vec::new();
     let mut idle = Vec::new();
     #[cfg(target_os = "linux")]
@@ -1203,7 +1379,11 @@ async fn partial_frames_stop_only_on_applicable_deadlines() {
         let open = || Pair::open(&web, &listener, &web.key);
         active.push(active_partial(open().await, frame, frame == BODY));
         #[cfg(target_os = "linux")]
-        stopping.push(active_partial(open().await, frame, false));
+        {
+            let mut pair = open().await;
+            pair.arm_ticks();
+            stopping.push(active_partial(pair, frame, false));
+        }
     }
     for frame in PARTIALS {
         let pair = Pair::open(&web, &listener, &web.key).await;
@@ -1235,6 +1415,14 @@ async fn partial_frames_stop_only_on_applicable_deadlines() {
         _ = keep_live(std::slice::from_mut(&mut side)) => unreachable!(),
         open = cases => open,
     };
+    #[cfg(target_os = "linux")]
+    let mut open = open;
+    #[cfg(target_os = "linux")]
+    {
+        assert_eq!(open.len(), PARTIALS.len());
+        let pages = open.iter_mut().chain([&mut side]);
+        futures_util::future::join_all(pages.map(|pair| pair.finish_ticks(3))).await;
+    }
     side.small(9).await;
     let mut replacement = Pair::open(&web, &listener, &web.key).await;
     replacement.small(10).await;
@@ -1247,18 +1435,25 @@ async fn partial_frames_stop_only_on_applicable_deadlines() {
         // forwarded ids 7 and 8; leave both outstanding across shutdown.
         let batch = Instant::now();
         side.small(11).await;
+        let limit = open
+            .iter()
+            .chain([&side])
+            .map(|pair| pair.phase_limit(3))
+            .fold(batch + PING - SLACK, Instant::min);
         let deadline = Instant::now() + STEP_TIMEOUT;
+        assert!(deadline < limit, "fixture lacks a full page shutdown gap");
         let pages = open.into_iter().chain([side]);
         tokio::time::timeout_at(deadline.into(), async {
             tokio::join!(
                 biased;
-                stop_cleanly(&env, web),
+                stop_cleanly(&env, web, Some(deadline)),
                 join_all(pages.map(Pair::expect_shutdown)),
             );
         })
         .await
         .unwrap();
-        assert!(Instant::now() <= deadline);
+        let finished = Instant::now();
+        assert!(finished <= deadline && finished < limit);
         assert!(batch.elapsed() < PING - SLACK);
     }
     #[cfg(not(target_os = "linux"))]
