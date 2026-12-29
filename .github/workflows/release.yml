@@ -388,12 +388,24 @@ jobs:
           $build = (New-Item -Type Directory "$env:RUNNER_TEMP\production-target").FullName
           cargo build --locked --release --target $target --target-dir $build -p ref-win-install --features maint-cli --bin ref-maint
           if ($LASTEXITCODE -ne 0) { throw 'Could not build ref-maint' }
-          $zip = "dist\ref-all-$env:PACKAGE_VERSION-$target.zip"
-          $digest = (Get-FileHash -LiteralPath $zip).Hash
-          ./scripts/windows/build-setup.ps1 -InspectOnly -Dist dist -Target $target `
-            -PackageVersion $env:PACKAGE_VERSION -DisplayVersion $env:DISPLAY_VERSION `
-            -Maint "$build\$target\release\ref-maint.exe"
-          if ($digest -cne (Get-FileHash -LiteralPath $zip).Hash) { throw 'ZIP changed during inspection' }
+          $invalid = [IO.FileAttributes]'Directory, Device, ReparsePoint'
+          try {
+            $zip = Join-Path $PWD "dist\ref-all-$env:PACKAGE_VERSION-$target.zip"
+            if ([IO.File]::GetAttributes($zip) -band $invalid) { throw 'Invalid ZIP' }
+            $source = [IO.File]::Open($zip, 'Open', 'Read', 'Read')
+            try {
+              if (!$source.Length) { throw 'Empty ZIP' }
+              $digest = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($source))
+              ./scripts/windows/build-setup.ps1 -InspectOnly -Dist dist -Target $target `
+                -PackageVersion $env:PACKAGE_VERSION -DisplayVersion $env:DISPLAY_VERSION `
+                -Maint "$build\$target\release\ref-maint.exe"
+              if (!$? -or $LASTEXITCODE -ne 0) { throw 'ZIP inspection failed' }
+              $source.Position = 0
+              if ($digest -cne [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($source))) {
+                throw 'ZIP changed during inspection'
+              }
+            } finally { $source.Dispose() }
+          } catch { throw 'Could not verify the production ZIP during inspection' }
           "INSPECTED_ZIP=$digest" >> $env:GITHUB_ENV
 
       - uses: TheMrMilchmann/setup-msvc-dev@v4
@@ -414,28 +426,89 @@ jobs:
           HOSTED: ${{ runner.environment }}
         run: |
           $version = $env:PACKAGE_VERSION
-          $work = New-Item -Type Directory "$env:LOCALAPPDATA\setup-check"
+          $expected = $env:INSPECTED_ZIP
+          if ($expected -cnotmatch '\A[0-9A-F]{64}\z') { throw 'Missing or invalid inspected ZIP digest' }
+          $invalid = [IO.FileAttributes]'Directory, Device, ReparsePoint'
+          $stage = 'launcher preparation'
           try {
-            New-Item -Type Directory "$env:RUNNER_TEMP\launcher"
-            rustc --edition=2024 --target $env:TARGET -O scripts/windows/ref-launcher.rs -o "$env:RUNNER_TEMP\launcher\ref.exe"
-            if ($LASTEXITCODE -ne 0) { throw 'Could not build the launcher' }
-            Copy-Item -LiteralPath "dist\ref-all-$version-$env:TARGET.zip" -Destination $work.FullName
-            ./scripts/windows/build-setup.ps1 -InstallCompiler "$env:RUNNER_TEMP\inno"
-            ./scripts/windows/build-setup.ps1 -Dist $work.FullName -Target $env:TARGET `
-              -PackageVersion $version -DisplayVersion $env:DISPLAY_VERSION `
-              -ISCC "$env:RUNNER_TEMP\inno\ISCC.exe" -Launcher "$env:RUNNER_TEMP\launcher\ref.exe" `
-              -Maint "$env:RUNNER_TEMP\production-target\$env:TARGET\release\ref-maint.exe"
-            $exe = Join-Path $work.FullName "ref-setup-$version-$env:TARGET.exe"
-            $digest = (Get-FileHash -LiteralPath $exe).Hash
-            ./scripts/windows/test-setup.ps1 -Setup $exe -Target $env:TARGET -RealArchive `
-              -FixtureRoot "RefTest-$env:GITHUB_RUN_ID"
-            if ($env:SETUP_MODE -ceq 'publish') {
-              "CHECKED_SETUP=$digest" >> $env:GITHUB_ENV
-              Move-Item -LiteralPath $exe -Destination dist
+            $work = New-Item -Type Directory "$env:LOCALAPPDATA\setup-check"
+            $source = $copy = $null
+            try {
+              New-Item -Type Directory "$env:RUNNER_TEMP\launcher" | Out-Null
+              rustc --edition=2024 --target $env:TARGET -O scripts/windows/ref-launcher.rs -o "$env:RUNNER_TEMP\launcher\ref.exe"
+              if ($LASTEXITCODE -ne 0) { throw 'Could not build the launcher' }
+
+              $stage = 'ZIP staging'
+              $dist = Join-Path $PWD 'dist'
+              $name = "ref-all-$version-$env:TARGET.zip"
+              $zip = Join-Path $dist $name
+              $archive = Join-Path $work.FullName $name
+              if ([IO.File]::GetAttributes($zip) -band $invalid) { throw 'Invalid ZIP' }
+              $source = [IO.File]::Open($zip, 'Open', 'Read', 'Read')
+              if (!$source.Length -or $expected -cne [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($source))) {
+                throw 'Inspected ZIP mismatch'
+              }
+              [IO.File]::Copy($zip, $archive, $false)
+              if ([IO.File]::GetAttributes($archive) -band $invalid) { throw 'Invalid ZIP copy' }
+              $copy = [IO.File]::Open($archive, 'Open', 'Read', 'Read')
+              if (!$copy.Length -or $expected -cne [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($copy))) {
+                throw 'Working ZIP mismatch'
+              }
+
+              $stage = 'compiler installation'
+              ./scripts/windows/build-setup.ps1 -InstallCompiler "$env:RUNNER_TEMP\inno"
+              if (!$? -or $LASTEXITCODE -ne 0) { throw 'Could not install the compiler' }
+              $stage = 'production build'
+              ./scripts/windows/build-setup.ps1 -Dist $work.FullName -Target $env:TARGET `
+                -PackageVersion $version -DisplayVersion $env:DISPLAY_VERSION `
+                -ISCC "$env:RUNNER_TEMP\inno\ISCC.exe" -Launcher "$env:RUNNER_TEMP\launcher\ref.exe" `
+                -Maint "$env:RUNNER_TEMP\production-target\$env:TARGET\release\ref-maint.exe"
+              if (!$? -or $LASTEXITCODE -ne 0) { throw 'Could not build Setup' }
+
+              $stage = 'Setup verification'
+              $filename = "ref-setup-$version-$env:TARGET.exe"
+              $exe = Join-Path $work.FullName $filename
+              if ([IO.File]::GetAttributes($exe) -band $invalid) { throw 'Invalid Setup' }
+              $installer = [IO.File]::Open($exe, 'Open', 'Read', 'Read')
+              try {
+                if (!$installer.Length) { throw 'Empty Setup' }
+                $digest = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($installer))
+                ./scripts/windows/test-setup.ps1 -Setup $exe -Target $env:TARGET -RealArchive `
+                  -FixtureRoot "RefTest-$env:GITHUB_RUN_ID"
+                if (!$? -or $LASTEXITCODE -ne 0) { throw 'Setup test failed' }
+                $installer.Position = 0
+                if ($digest -cne [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($installer))) {
+                  throw 'Setup changed during testing'
+                }
+                $source.Position = 0
+                $copy.Position = 0
+                $original = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($source))
+                $staged = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($copy))
+                if ($original -cne $expected -or $staged -cne $expected) { throw 'ZIP changed during build or testing' }
+              } finally { $installer.Dispose() }
+
+              if ($env:SETUP_MODE -ceq 'publish') {
+                $stage = 'Setup delivery'
+                $destination = Join-Path $dist $filename
+                [IO.File]::Move($exe, $destination, $false)
+                if ([IO.File]::GetAttributes($destination) -band $invalid) { throw 'Invalid delivered Setup' }
+                $delivered = [IO.File]::Open($destination, 'Open', 'Read', 'Read')
+                try {
+                  $size = $delivered.Length
+                  $actual = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($delivered))
+                } finally { $delivered.Dispose() }
+                if (!$size -or $actual -cne $digest) { throw 'Delivered Setup mismatch' }
+              }
+              $stage = 'cleanup'
+            } finally {
+              try { ${copy}?.Dispose() } finally {
+                try { ${source}?.Dispose() } finally {
+                  Remove-Item -LiteralPath $work.FullName -Recurse -Force
+                }
+              }
             }
-          } finally {
-            Remove-Item -LiteralPath $work.FullName -Recurse -Force
-          }
+          } catch { throw "Setup failed during $stage" }
+          if ($env:SETUP_MODE -ceq 'publish') { "CHECKED_SETUP=$digest" >> $env:GITHUB_ENV }
 
       - name: Require exactly the expected release files before upload
         shell: bash
