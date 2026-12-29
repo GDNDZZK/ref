@@ -264,7 +264,7 @@ private:
 	QString uniqueKeyUnder(const QStringList& parentPath, const QString& baseName) const;
 
 	QCoro::Task<> fetchTask(std::optional<QString> fileName, bool resetModeOnValid);
-	QCoro::Task<> saveTask(QString fileName, QString content, bool wasSubscribed);
+	QCoro::Task<> saveTask();
 	QCoro::Task<> createTask(std::optional<QString> label,
 	                         bool cloneCurrent,
 	                         std::optional<QString> file,
@@ -298,6 +298,8 @@ private:
 	int m_selectionEnd = 0;
 	quint64 m_draftSerial = 0;
 
+	enum class SavePhase { None, Preparing, Sent, Finishing };
+	SavePhase m_savePhase = SavePhase::None;
 	bool m_loading = false;
 	bool m_saving = false;
 	QString m_errorText;

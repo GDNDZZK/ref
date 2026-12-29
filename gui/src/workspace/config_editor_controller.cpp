@@ -469,21 +469,23 @@ ConfigEditorController::ConfigEditorController(Connection& connection, BackendCo
 {
 	connect(&m_connection, &Connection::stateChanged, this, [this] {
 		const auto before = beforeInstall();
-		const bool wasSaving = m_saving;
+		const bool failed = m_saving && m_savePhase != SavePhase::Finishing;
+		const bool uncertain = failed && m_savePhase != SavePhase::Preparing;
+		m_savePhase = SavePhase::None;
 		const bool busy = isBusy();
 		++m_fetchSerial;
 		++m_mutationEpoch;
 		++m_draftSerial;
 		if(m_loaded || busy)
 		{
-			m_errorText = editError(wasSaving ? u"config_commit_unknown"_s : QString());
+			m_errorText = editError(uncertain ? u"config_commit_unknown"_s : QString());
 		}
 		m_loaded = false;
 		m_knownPaths.clear();
 		m_savedBinding.reset();
 		m_resetReview.reset();
 		m_loading = m_saving = false;
-		notifyInstalled(before, Installation::Disconnected, busy, wasSaving);
+		notifyInstalled(before, Installation::Disconnected, busy, failed);
 	});
 }
 
@@ -532,30 +534,7 @@ void ConfigEditorController::save()
 		emit saveFailed();
 		return;
 	}
-	setErrorText({});
-
-	QString contentToSave;
-	if(m_mode == "json"_L1 || m_selectedFileSubscribed)
-	{
-		const auto checked = ConfigJsonPatcher::parseJsonc(m_rawText);
-		if(!checked)
-		{
-			setParseError(checked.error().message);
-			setErrorText(checked.error().message);
-			emit saveFailed();
-			return;
-		}
-		setParseError({});
-		m_patcher.setOrderedRoot(checked->orderedRoot());
-		contentToSave = m_selectedFileSubscribed || m_rawText.endsWith(u'\n') ? m_rawText : m_rawText + u'\n';
-	}
-	else
-	{
-		contentToSave = m_patcher.toJson();
-	}
-
-	const bool wasSubscribed = m_selectedFileSubscribed;
-	saveTask(m_selectedFile, std::move(contentToSave), wasSubscribed);
+	saveTask();
 }
 
 ConfigEditorController::BeforeInstall ConfigEditorController::beforeInstall() const
@@ -1596,73 +1575,186 @@ void ConfigEditorController::reportWriteFailure(const client::Result<proto::Conf
 	setErrorText(editError(unknownSaveCode ? u"config_commit_unknown"_s : code));
 }
 
-QCoro::Task<> ConfigEditorController::saveTask(QString fileName, QString content, bool wasSubscribed)
+QCoro::Task<> ConfigEditorController::saveTask()
 {
-	if(!canEdit() || fileName != m_selectedFile || wasSubscribed != m_selectedFileSubscribed)
+	const QPointer<ConfigEditorController> self(this);
+	const auto fileName = m_selectedFile;
+	const auto raw = m_rawText;
+	const auto mode = m_mode;
+	const bool wasSubscribed = m_selectedFileSubscribed;
+	QString content;
+	if(mode == "json"_L1 || wasSubscribed)
 	{
-		emit saveFailed();
-		co_return;
+		const auto checked = ConfigJsonPatcher::parseJsonc(raw);
+		if(!checked)
+		{
+			const auto before = beforeInstall();
+			m_parseError = m_errorText = checked.error().message;
+			emit saveFailed();
+			if(self && before.parseError != m_parseError)
+			{
+				emit parseErrorChanged();
+			}
+			if(self && before.error != m_errorText)
+			{
+				emit errorTextChanged();
+			}
+			co_return;
+		}
+		m_patcher.setOrderedRoot(checked->orderedRoot());
+		content = wasSubscribed || raw.endsWith(u'\n') ? raw : raw + u'\n';
 	}
+	else
+	{
+		content = m_patcher.toJson();
+	}
+
 	const int serial = ++m_fetchSerial;
 	const int epoch = m_mutationEpoch;
 	const auto version = m_draftSerial;
 	const auto expected = expectedRevision();
 	const auto prior = m_edits;
 	const auto baseline = m_baselineRawText;
+	const auto baselineRoot = m_baselineRoot;
+	const bool validBaseline = m_hasValidBaseline;
 	const auto released = m_releaseIds;
 	const auto known = m_knownPaths;
 	const auto binding = m_savedBinding;
 	const auto cwd = optionalCwd();
-	const QPointer<ConfigEditorController> self(this);
-	const auto current = [&] { return self && epoch == m_mutationEpoch && serial == m_fetchSerial; };
+	const auto current = [this, self, epoch, serial] {
+		return self && epoch == m_mutationEpoch && serial == m_fetchSerial;
+	};
+	const auto owns = [&] {
+		return current() && m_saving && m_savePhase != SavePhase::None;
+	};
+	const auto sameDraft = [&] {
+		if(!owns() || version != m_draftSerial || !canEdit() || m_loading || m_resetReview || !m_parseError.isEmpty()
+		   || fileName != m_selectedFile || wasSubscribed != m_selectedFileSubscribed || mode != m_mode || raw != m_rawText
+		   || expected != expectedRevision() || released != m_releaseIds || known != m_knownPaths || cwd != optionalCwd()
+		   || validBaseline != m_hasValidBaseline || baseline != m_baselineRawText || baselineRoot != m_baselineRoot
+		   || binding.has_value() != m_savedBinding.has_value() || (binding && !sameBinding(*binding, *m_savedBinding))
+		   || prior.has_value() != m_edits.has_value())
+		{
+			return false;
+		}
+		const auto same = [](const auto& a, const auto& b) {
+			return a.id == b.id && a.path == b.path && a.kind == b.kind && a.blocked == b.blocked;
+		};
+		return !prior || (prior->status == m_edits->status
+		       && std::equal(prior->changes.cbegin(), prior->changes.cend(), m_edits->changes.cbegin(), m_edits->changes.cend(), same));
+	};
+	// Consume the continuation while new writes are still excluded. A reset or
+	// disconnect in the signal takes ownership of clearing the busy bit.
+	const auto finishFailure = [&] {
+		m_savePhase = SavePhase::Finishing;
+		emit saveFailed();
+		if(owns() && m_savePhase == SavePhase::Finishing)
+		{
+			m_savePhase = SavePhase::None;
+			setSaving(false);
+		}
+	};
+	const auto abortUnsent = [&] {
+		if(owns() && m_savePhase == SavePhase::Preparing)
+		{
+			finishFailure();
+		}
+	};
+
+	const bool clearParse = !m_parseError.isEmpty();
+	m_parseError.clear();
+	m_savePhase = SavePhase::Preparing;
 	setSaving(true);
-	if(!current())
+	if(!sameDraft())
 	{
+		abortUnsent();
 		co_return;
 	}
+	if(clearParse)
+	{
+		emit parseErrorChanged();
+		if(!sameDraft())
+		{
+			abortUnsent();
+			co_return;
+		}
+	}
+	setErrorText({});
+	if(!sameDraft())
+	{
+		abortUnsent();
+		co_return;
+	}
+	m_savePhase = SavePhase::Sent;
 	const auto result = co_await m_connection.backend().client().saveConfigFile(fileName, content, cwd, expected, released);
-	if(!current())
+	if(!owns() || m_savePhase != SavePhase::Sent)
 	{
 		co_return;
 	}
-	// Keep writes locked until the receipt has either established a baseline or disabled retries.
-	const bool stillSelected = version == m_draftSerial && canEdit() && fileName == m_selectedFile
-		&& wasSubscribed == m_selectedFileSubscribed && expected == expectedRevision() && released == m_releaseIds
-		&& known == m_knownPaths && binding.has_value() == m_savedBinding.has_value()
-		&& (!binding || sameBinding(*binding, *m_savedBinding));
-	const bool accepted = result && stillSelected
+	const bool accepted = result && sameDraft()
 		&& matchesSave(*result, fileName, content, baseline, prior, released, known, binding);
-	if(accepted)
+	if(!accepted)
 	{
-		applyServerInfo(*result, false);
+		// Preserve V4's provenance/code policy. Install its lock and message together
+		// so a direct draftEditsChanged handler cannot interrupt the classification.
+		const auto before = beforeInstall();
+		const bool loaded = m_loaded;
+		{
+			const QSignalBlocker blocker(this);
+			reportWriteFailure(result, true);
+		}
+		if(loaded != m_loaded)
+		{
+			emit draftEditsChanged();
+		}
+		if(owns() && before.error != m_errorText)
+		{
+			emit errorTextChanged();
+		}
+		if(owns())
+		{
+			finishFailure();
+		}
+		co_return;
 	}
-	else
+
+	applyServerInfo(*result, false);
+	if(!owns())
 	{
-		reportWriteFailure(result, true);
+		co_return;
 	}
+	const auto clean = [&] {
+		return current() && version + 1 == m_draftSerial && canEdit() && !isDirty();
+	};
+	if(!clean())
+	{
+		finishFailure();
+		co_return;
+	}
+	const auto message = wasSubscribed
+		? tr("Only structural changes are saved to subscriptions. Click Reload to apply.")
+		: m_selectedFileActive ? tr("Saved %1 — click Reload to apply").arg(m_selectedFile)
+		                       : tr("Saved backup profile %1").arg(m_selectedFile);
+	const auto warning = result->warnings.isEmpty() ? QString() : toastText(result->warnings.join(u"; "_s));
+	m_savePhase = SavePhase::None;
+	setSaving(false);
 	if(!current())
 	{
 		co_return;
 	}
-	setSaving(false);
-	if(!self)
-	{
-		co_return;
-	}
-	if(!accepted || !current() || !canEdit() || isDirty())
+	if(!clean())
 	{
 		emit saveFailed();
 		co_return;
 	}
 	emit saved();
-	const auto message = wasSubscribed
-		? tr("Only structural changes are saved to subscriptions. Click Reload to apply.")
-		: m_selectedFileActive ? tr("Saved %1 — click Reload to apply").arg(m_selectedFile)
-		                       : tr("Saved backup profile %1").arg(m_selectedFile);
-	emit toastRequested(ToastLevel::Info, message);
-	if(!result->warnings.isEmpty())
+	if(clean())
 	{
-		emit toastRequested(ToastLevel::Warn, toastText(result->warnings.join(u"; "_s)));
+		emit toastRequested(ToastLevel::Info, message);
+	}
+	if(clean() && !warning.isEmpty())
+	{
+		emit toastRequested(ToastLevel::Warn, warning);
 	}
 }
 
@@ -1964,6 +2056,8 @@ void ConfigEditorController::reset()
 {
 	const auto before = beforeInstall();
 	const bool busy = isBusy();
+	const bool failed = m_savePhase == SavePhase::Preparing || m_savePhase == SavePhase::Sent;
+	m_savePhase = SavePhase::None;
 	m_loaded = false;
 	m_knownPaths.clear();
 	m_savedBinding.reset();
@@ -1995,7 +2089,7 @@ void ConfigEditorController::reset()
 	++m_revision;
 	restoreSavedEdits();
 	m_dirty = false;
-	notifyInstalled(before, Installation::Reset, busy);
+	notifyInstalled(before, Installation::Reset, busy, failed);
 }
 
 } // namespace refgui::workspace
