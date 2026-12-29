@@ -155,7 +155,8 @@ impl Tab {
         let frame = self.receive().await;
         assert_eq!(frame["id"], id);
         assert_eq!(frame["ok"], true);
-        let link: Link = serde_json::from_value(frame["result"]["image"].clone()).unwrap();
+        let link: Link = serde_json::from_value(frame["result"]["image"].clone())
+            .unwrap_or_else(|_| panic!("invalid image link"));
         for hex in [&link.scope, &link.object, &link.bind] {
             assert_eq!(hex.len(), 64);
             assert!(hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
@@ -196,7 +197,7 @@ impl Link {
     }
 
     async fn bind(&self, web: &Web) -> String {
-        let response = self.post(web).send().await.unwrap();
+        let response = self.post(web).send().await.unwrap_or_else(|_| panic!("bind failed"));
         assert_eq!(response.status(), 204);
         let headers = response.headers();
         assert_eq!(headers["cache-control"], "no-store");
@@ -207,7 +208,7 @@ impl Link {
             .strip_prefix(&format!("ref_img_{}=", self.scope))
             .unwrap();
         assert_eq!(value.len(), 64);
-        assert_ne!(value, self.bind);
+        assert!(value != self.bind);
         assert!(set.contains(&format!("; Path=/api/image/v1/{}/;", self.scope)));
         for flag in ["HttpOnly", "SameSite=Strict", "Max-Age=120"] {
             assert!(set.split("; ").any(|s| s == flag));
@@ -223,14 +224,15 @@ impl Link {
 }
 
 async fn deny(req: RequestBuilder) {
-    let response = req.send().await.unwrap();
+    let response = req.send().await.unwrap_or_else(|_| panic!("denial request failed"));
     assert_eq!(response.status(), 404);
     let headers = response.headers();
     assert_eq!(headers["cache-control"], "no-store");
     for forbidden in ["etag", "set-cookie", "location", "access-control-allow-origin"] {
         assert!(!headers.contains_key(forbidden));
     }
-    assert!(response.bytes().await.unwrap().is_empty());
+    let body = response.bytes().await.unwrap_or_else(|_| panic!("denial read failed"));
+    assert!(body.is_empty());
 }
 
 fn cache_headers(response: &Response) -> String {
@@ -247,20 +249,31 @@ fn cache_headers(response: &Response) -> String {
 }
 
 async fn first(req: RequestBuilder, bytes: &[u8]) -> String {
-    let response = req.send().await.unwrap();
+    let response = req.send().await.unwrap_or_else(|_| panic!("image GET failed"));
     assert_eq!(response.status(), 200);
     assert_eq!(response.headers()["content-type"], "image/gif");
     assert_eq!(response.content_length(), Some(bytes.len() as u64));
     let tag = cache_headers(&response);
-    assert_eq!(response.bytes().await.unwrap().as_ref(), bytes);
+    let body = response.bytes().await.unwrap_or_else(|_| panic!("image read failed"));
+    assert!(
+        body.as_ref() == bytes,
+        "image mismatch: received {} bytes, expected {}",
+        body.len(),
+        bytes.len()
+    );
     tag
 }
 
 async fn revalidate(req: RequestBuilder, tag: &str) {
-    let response = req.header("If-None-Match", tag).send().await.unwrap();
+    let response = req
+        .header("If-None-Match", tag)
+        .send()
+        .await
+        .unwrap_or_else(|_| panic!("revalidation failed"));
     assert_eq!(response.status(), 304);
-    assert_eq!(cache_headers(&response), tag);
-    assert!(response.bytes().await.unwrap().is_empty());
+    assert!(cache_headers(&response) == tag);
+    let body = response.bytes().await.unwrap_or_else(|_| panic!("revalidation read failed"));
+    assert!(body.is_empty());
 }
 
 const MAX_MESSAGE: usize = 128 << 20;
@@ -506,17 +519,23 @@ async fn replace_while_stalled(web: &Web, listener: &TcpListener, image: &[u8], 
         // A Close does not promise a returned permit. Try one replacement once.
         let open = Instant::now() + STEP_TIMEOUT;
         let mut next = before(open, Tab::open(web, listener, false)).await;
+        // Freeze distinct, equally sized originals before requesting either link.
+        let stored = GIF;
+        let new_image = queued_gif();
+        assert!(!new_image.is_empty() && new_image.len() == stored.len() && new_image != stored);
         let tail = Instant::now();
         let end = tail + STEP_TIMEOUT;
-        let same = before(end, next.link(2, STORED, GIF, false)).await;
+        let same = before(end, next.link(2, STORED, stored, false)).await;
         assert_eq!(same.ttl_ms, 30_000);
         let requested = Instant::now();
-        let other = before(end, next.link(3, "new:0:0", GIF, false)).await;
+        let other = before(end, next.link(3, "new:0:0", &new_image, false)).await;
         assert_eq!(other.ttl_ms, 30_000);
         assert!(same.scope != old.scope && other.scope == same.scope);
+        assert!(same.object != other.object);
         let new_cookie = before(end, same.bind(web)).await;
-        before(end, first(same.get(web, &new_cookie), GIF)).await;
-        let other_tag = before(end, first(other.get(web, &new_cookie), GIF)).await;
+        let same_tag = before(end, first(same.get(web, &new_cookie), stored)).await;
+        let other_tag = before(end, first(other.get(web, &new_cookie), &new_image)).await;
+        assert!(same_tag != other_tag);
         before(end, revoked(web, &old, &cookie, &tag)).await;
         let stale = old.get(web, &new_cookie).header("If-None-Match", tag.as_str());
         before(end, deny(stale)).await;
