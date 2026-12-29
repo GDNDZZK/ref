@@ -139,7 +139,7 @@ enum Cmd {
     CheckDelete(String, Reply<()>),
     CheckStash(String, Reply<()>),
     ReferenceLease(Reply<bool>),
-    LoadForLive(String, Reply<(Persisted, Arc<TextBase>)>),
+    LoadForLive(String, Reply<LiveLoad>),
     LoadMessagesRangeStrict(String, u64, u64, Reply<StrictRange>),
     LoadDisplayRange(String, u64, u64, u64, Reply<Vec<Message>>),
     LoadMessage(String, String, Option<u64>, Reply<Option<(u64, Message)>>),
@@ -417,7 +417,7 @@ impl Store {
         self.call(|r| Cmd::CheckDelete(id.into(), r))
     }
 
-    pub(crate) fn load_for_live(&self, id: &str) -> Result<(Persisted, Arc<TextBase>), String> {
+    pub(crate) fn load_for_live(&self, id: &str) -> Result<LiveLoad, String> {
         if !valid_id(id) {
             return Err(STORE_UNAVAILABLE.into());
         }
@@ -426,7 +426,7 @@ impl Store {
 
     #[cfg(test)]
     fn load_active_window(&self, id: &str) -> Result<Persisted, String> {
-        self.load_for_live(id).map(|(p, _)| p)
+        self.load_for_live(id).map(|loaded| loaded.p)
     }
 
     pub(crate) fn load_messages_range_strict(&self, sid: &str, start: u64, end: u64)
@@ -843,6 +843,14 @@ pub(crate) struct StrictRange {
     pub(crate) writable_start: u64,
     pub(crate) messages: Vec<Message>,
     pub(crate) seal: [u8; 32],
+    pub(crate) first_summary: Option<bool>,
+    pub(crate) dup_anchor: Option<Message>,
+}
+
+pub(crate) struct LiveLoad {
+    pub(crate) p: Persisted,
+    pub(crate) base: Arc<TextBase>,
+    pub(crate) dup_anchor: Option<Message>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -878,11 +886,21 @@ struct LastSave {
 struct SharedStamp {
     sid: String,
     end: u64,
+    id_floor: u64,
     seal: [u8; 32],
+}
+
+// Immutable for this live generation. Even an out-of-band deletion cannot
+// turn a previously ambiguous ID into a usable binding in this session.
+#[derive(Default)]
+struct FrozenIds {
+    end: u64,
+    repeated: HashSet<String>,
 }
 
 pub(crate) struct TextBase {
     floor: u64,
+    frozen_ids: FrozenIds,
     state: Mutex<TextState>,
     sid: std::sync::OnceLock<String>,
     last: Mutex<Option<LastSave>>,
@@ -902,11 +920,12 @@ struct TextStamp {
     sid: String,
     store: String,
     end: u64,
+    id_floor: u64,
     seal: [u8; 32],
 }
 
 impl TextBase {
-    fn new(floor: u64, state: TextState) -> Arc<Self> {
+    fn new(floor: u64, state: TextState, frozen_ids: FrozenIds) -> Arc<Self> {
         let sid = std::sync::OnceLock::new();
         match &state {
             TextState::Loaded(old) => { let _ = sid.set(old.sid.clone()); }
@@ -914,7 +933,7 @@ impl TextBase {
             _ => {}
         }
         Arc::new(Self {
-            floor, state: Mutex::new(state), failed: AtomicBool::new(false),
+            floor, frozen_ids, state: Mutex::new(state), failed: AtomicBool::new(false),
             sid, last: Mutex::new(None),
             notice: tokio::sync::watch::channel(false).0,
         })
@@ -926,7 +945,15 @@ impl TextBase {
     }
 
     pub(crate) fn fresh() -> Arc<Self> {
-        Self::new(0, TextState::Fresh)
+        Self::new(0, TextState::Fresh, FrozenIds::default())
+    }
+
+    pub(crate) fn id_floor(&self) -> u64 {
+        self.frozen_ids.end
+    }
+
+    pub(crate) fn ambiguous(&self, mid: &str) -> bool {
+        self.frozen_ids.repeated.contains(mid)
     }
 
     pub(crate) fn floor(&self) -> u64 {
@@ -1315,7 +1342,7 @@ fn db_thread(data_dir: &Path, path: &Path, rx: mpsc::Receiver<Cmd>, needs_check:
                     answer(r, result.map_err(|_| conflict()));
                 }
                 Cmd::Load(id, r) => {
-                    let result = load_from(db, &mut cache, &id, false).and_then(|mut p| {
+                    let result = load_from(db, &mut cache, &id, false).and_then(|(mut p, _)| {
                         project(&mut p.messages, text_only)?;
                         Ok(p)
                     });
@@ -1341,10 +1368,11 @@ fn db_thread(data_dir: &Path, path: &Path, rx: mpsc::Receiver<Cmd>, needs_check:
                     }));
                 }
                 Cmd::LoadMessagesRangeStrict(sid, start, end, r) => {
-                    let result = load_messages_range_strict(db, &sid, start, end).and_then(|mut range| {
-                        project(&mut range.messages, text_only)?;
-                        Ok(range)
-                    });
+                    let result = read_snapshot(db, |db| load_messages_range_strict(db, &sid, start, end))
+                        .and_then(|mut range| {
+                            project(&mut range.messages, text_only)?;
+                            Ok(range)
+                        });
                     answer(r, result.map_err(|_| conflict()));
                 }
                 Cmd::LoadDisplayRange(sid, start, end, w, r) => {
@@ -1803,13 +1831,15 @@ fn write_parent(tx: &rusqlite::Transaction<'_>, p: &Persisted, extra: &Extra, fr
 // Stream raw columns, including unreadable data before W. Only the writable
 // range is decoded, never the entire history to check a narrow live window.
 fn shared_rows(db: &Connection, sid: &str, window: Option<&Persisted>,
-    mut compare: impl FnMut(bool) -> DbResult<()>) -> DbResult<(SharedStamp, [u8; 32])> {
+    mut compare: impl FnMut(u64, &Message, Option<bool>) -> DbResult<()>)
+    -> DbResult<(SharedStamp, [u8; 32])> {
     ensure(valid_id(sid))?;
     let w = window.map_or(0, |p| p.window_start_seq);
     let mut hash = Sha256::new().chain_update(b"ref/store/shared/v1\0")
         .chain_update((sid.len() as u64).to_le_bytes()).chain_update(sid);
     let mut prefix = hash.clone().chain_update(b"prefix\0").chain_update(w.to_le_bytes());
     let mut ids = HashSet::new();
+    let mut id_floor = 0;
     let mut end = 0u64;
     let mut stmt = db.prepare_cached("SELECT seq,id,time,data,layout_meta FROM messages
         WHERE session_id=?1 ORDER BY seq")?;
@@ -1817,7 +1847,7 @@ fn shared_rows(db: &Connection, sid: &str, window: Option<&Persisted>,
     while let Some(row) = rows.next()? {
         let seq: u64 = row.get(0)?;
         let id: String = row.get(1)?;
-        ensure(seq == end && valid_id(&id))?;
+        ensure(seq == end)?;
         end = seq.checked_add(1).ok_or_else(conflict)?;
         hash_columns(&mut hash, row, 5)?;
         if seq < w {
@@ -1830,20 +1860,22 @@ fn shared_rows(db: &Connection, sid: &str, window: Option<&Persisted>,
             let actual = compute_layout_meta(seq, &m);
             ensure(m.id == id && time.is_none_or(|v| v == m.time) && meta.seq == seq
                 && meta.id == id && meta.role == actual.role && meta.source_kind == actual.source_kind)?;
-            if let Some(expected) = p.messages.get(usize::try_from(seq - w).map_err(|_| conflict())?) {
-                compare(meta == actual && crate::session::same_handoff_message(&m, expected))?;
-            }
+            let equal = p.messages.get(usize::try_from(seq - w).map_err(|_| conflict())?)
+                .map(|expected| meta == actual && crate::session::same_handoff_message(&m, expected));
+            // Check even a row scheduled for deletion: its ID cannot be recycled in the new tail.
+            compare(seq, &m, equal)?;
         }
-        ensure(ids.insert(id))?;
+        if !valid_id(&id) || !ids.insert(id) { id_floor = end; }
     }
     ensure(w <= end && i64::try_from(end).is_ok())?;
     hash.update(end.to_le_bytes());
-    Ok((SharedStamp { sid: sid.into(), end, seal: hash.finalize().into() }, prefix.finalize().into()))
+    let stamp = SharedStamp { sid: sid.into(), end, id_floor, seal: hash.finalize().into() };
+    Ok((stamp, prefix.finalize().into()))
 }
 
 fn shared_stamp(db: &Connection, sid: &str) -> DbResult<SharedStamp> {
     parent_seal(db, sid)?;
-    Ok(shared_rows(db, sid, None, |_| Ok(()))?.0)
+    Ok(shared_rows(db, sid, None, |_, _, _| Ok(()))?.0)
 }
 
 fn check_text_save(db: &Connection, base: &TextBase) -> DbResult<()> {
@@ -1859,16 +1891,33 @@ fn check_text_save(db: &Connection, base: &TextBase) -> DbResult<()> {
         }
         (TextState::Loaded(old), SaveResult::Committed, None) => {
             let (current, floor) = text_stamp(&tx, &last.sid)?;
-            ensure(&current == old && floor == base.floor)?;
+            ensure(&current == old && floor == base.floor && current.id_floor == base.id_floor())?;
         }
-        (TextState::Shared { stamp, .. }, SaveResult::Committed, Some(parent)) => {
-            ensure(parent_seal(&tx, &last.sid)? == parent
-                && &shared_rows(&tx, &last.sid, None, |_| Ok(()))?.0 == stamp)?;
+        (TextState::Shared { stamp, window }, SaveResult::Committed, Some(parent)) => {
+            ensure(stamp.id_floor == base.id_floor() && stamp.id_floor <= *window
+                && parent_seal(&tx, &last.sid)? == parent
+                && &shared_rows(&tx, &last.sid, None, |_, _, _| Ok(()))?.0 == stamp)?;
         }
         _ => return Err(conflict()),
     }
     tx.commit()?;
     ensure(!base.conflicted())
+}
+
+// A retained ID may move past an inserted summary or acquire a goal. Streaming
+// assistant content may grow and tools may finish, but an existing image slot
+// must not become a binding to different bytes, tool or prompt.
+fn same_live_binding(old: &Message, new: &Message) -> bool {
+    old.time == new.time && crate::engine::same_prompt(old, new)
+        && (old.goal_context.is_none() || old.goal_context == new.goal_context)
+        && old.parts.iter().enumerate().all(|(i, part)| match part {
+            ref_proto::Part::Tool { call_id, name, images, .. } if !images.is_empty() => {
+                matches!(new.parts.get(i), Some(ref_proto::Part::Tool {
+                    call_id: next_id, name: next_name, images: next_images, ..
+                }) if call_id == next_id && name == next_name && images == next_images)
+            }
+            _ => true,
+        })
 }
 
 fn stage_save(tx: &rusqlite::Transaction<'_>, p: &Persisted, base: Option<&TextBase>,
@@ -1879,21 +1928,39 @@ fn stage_save(tx: &rusqlite::Transaction<'_>, p: &Persisted, base: Option<&TextB
     let previous = state.as_deref().unwrap_or(&TextState::Fresh);
     let w = p.window_start_seq;
     let n = w.checked_add(u64::try_from(p.messages.len()).map_err(|_| conflict())?).ok_or_else(conflict)?;
-    let mut ids = HashSet::new();
-    ensure(i64::try_from(n).is_ok() && p.messages.iter().all(|m| valid_id(&m.id) && ids.insert(&m.id)))?;
+    let id_floor = base.map_or(0, TextBase::id_floor);
+    ensure(i64::try_from(n).is_ok() && id_floor <= w)?;
+    let ids: Vec<_> = p.messages.iter().map(|m| m.id.clone()).collect();
+    check_prefix(tx, sid, w, &ids)?;
     let fresh = !exists(tx, sid)?;
     #[cfg(test)]
     tests::pause_after_probe(sid);
     let floor = base.map_or(0, TextBase::floor);
     let first = w.max(floor);
+    let positions: HashMap<_, _> = ids.iter().enumerate().map(|(i, id)| (id.as_str(), i)).collect();
+    let mut retained = None;
+    let mut check_old = |seq: u64, m: &Message| -> DbResult<()> {
+        if let Some(&idx) = positions.get(m.id.as_str()) {
+            ensure(retained.is_none_or(|prev| prev < idx))?;
+            retained = Some(idx);
+            // Preserve the public full-history editor contract for a unique
+            // same-position row only. Live writers always supply their base.
+            let edit = base.is_none() && w == 0 && seq == idx as u64;
+            ensure(edit || same_live_binding(m, &p.messages[idx]))?;
+        }
+        Ok(())
+    };
     let mut same = Vec::new();
     let mut prefix = None;
     let end = if text_only {
         match previous {
             TextState::Fresh if fresh => 0,
             TextState::Loaded(old) if !fresh => {
-                let (current, current_floor) = text_stamp(tx, sid)?;
-                ensure(&current == old && current_floor == floor)?;
+                let (current, current_floor) = text_stamp_with(tx, sid, |seq, m| {
+                    if seq >= first { check_old(seq, m.ok_or_else(conflict)?)?; }
+                    Ok(())
+                })?;
+                ensure(&current == old && current_floor == floor && current.id_floor == id_floor)?;
                 old.end
             }
             _ => return Err(conflict()),
@@ -1901,13 +1968,21 @@ fn stage_save(tx: &rusqlite::Transaction<'_>, p: &Persisted, base: Option<&TextB
     } else {
         ensure(floor == 0 && matches!(previous, TextState::Fresh | TextState::Shared { .. }))?;
         if fresh {
+            ensure(!matches!(previous, TextState::Shared { window, .. } if *window != 0))?;
             0
         } else {
             parent_seal(tx, sid)?;
-            let (current, raw) = shared_rows(tx, sid, Some(p), |equal| { same.push(equal); Ok(()) })?;
+            let (current, raw) = shared_rows(tx, sid, Some(p), |seq, m, equal| {
+                check_old(seq, m)?;
+                if let Some(equal) = equal { same.push(equal); }
+                Ok(())
+            })?;
+            ensure(current.id_floor == id_floor)?;
             match previous {
-                TextState::Shared { window, stamp } if w != 0 || *window != 0 => ensure(stamp == &current)?,
-                _ => ensure(w == 0)?,
+                TextState::Shared { window, stamp } if w != 0 || *window != 0 => {
+                    ensure(*window >= id_floor && stamp == &current)?;
+                }
+                _ => ensure(w == 0 && id_floor == 0)?,
             }
             prefix = Some(raw);
             current.end
@@ -1923,7 +1998,8 @@ fn stage_save(tx: &rusqlite::Transaction<'_>, p: &Persisted, base: Option<&TextB
         }
     }
     if text_only {
-        prefix = Some(walk_rows(tx, sid, 0, first, |seq, m| {
+        prefix = Some(walk_rows(tx, sid, 0, first, |seq, m, state| {
+            ensure(seq < w || matches!(state, IdState::First))?;
             if seq >= w {
                 let mut source = m.ok_or_else(conflict)?;
                 text_projection(&mut source)?;
@@ -1939,13 +2015,23 @@ fn stage_save(tx: &rusqlite::Transaction<'_>, p: &Persisted, base: Option<&TextB
     write_tail(tx, p, first, end, text_only, &same)?;
     ensure(parent_values(tx, sid)? == parent)?;
     let (next, cached) = if text_only {
-        let (stamp, new_floor) = text_stamp(tx, sid)?;
-        ensure(stamp.end == n && new_floor == floor)?;
-        ensure(Some(walk_rows(tx, sid, 0, first, |_, _| Ok(()))?) == prefix)?;
+        let (stamp, new_floor) = text_stamp_with(tx, sid, |seq, m| {
+            if seq >= first {
+                let idx = usize::try_from(seq - w).map_err(|_| conflict())?;
+                let expected = p.messages.get(idx).ok_or_else(conflict)?;
+                ensure(crate::session::same_handoff_message(m.ok_or_else(conflict)?, expected))?;
+            }
+            Ok(())
+        })?;
+        ensure(stamp.end == n && new_floor == floor && stamp.id_floor == id_floor)?;
+        let raw = walk_rows(tx, sid, 0, first, |seq, _, state| {
+            ensure(seq < w || matches!(state, IdState::First))
+        })?;
+        ensure(Some(raw) == prefix)?;
         (TextState::Loaded(stamp), None)
     } else {
-        let (stamp, raw) = shared_rows(tx, sid, Some(p), ensure)?;
-        ensure(stamp.end == n && prefix.is_none_or(|before| raw == before))?;
+        let (stamp, raw) = shared_rows(tx, sid, Some(p), |_, _, equal| ensure(equal == Some(true)))?;
+        ensure(stamp.end == n && stamp.id_floor == id_floor && prefix.is_none_or(|before| raw == before))?;
         last.shared_parent = Some(parent_seal(tx, sid)?);
         let cached = Cached { info: hash_json(&(&p.info, &extra)), window_start_seq: w,
             msgs: p.messages.iter().map(hash_json).collect() };
@@ -2014,8 +2100,30 @@ fn hash_columns(hash: &mut Sha256, row: &rusqlite::Row<'_>, count: usize) -> DbR
     Ok(())
 }
 
+enum IdState { First, Invalid, Repeat { unreadable: bool } }
+
+fn frozen_ids(db: &Connection, sid: &str, window: u64) -> DbResult<FrozenIds> {
+    let mut frozen = FrozenIds::default();
+    if window == 0 { return Ok(frozen); }
+    let mut seen = HashSet::new();
+    let mut next = 0;
+    scan_keys(db, sid, window, |id, seq| {
+        ensure(next == seq)?;
+        next += 1;
+        if !valid_id(id) {
+            frozen.end = next;
+        } else if !seen.insert(id.to_owned()) {
+            frozen.repeated.insert(id.to_owned());
+            frozen.end = next;
+        }
+        Ok(())
+    })?;
+    ensure(next == window)?;
+    Ok(frozen)
+}
+
 fn walk_rows(db: &Connection, sid: &str, start: u64, end: u64,
-    mut visit: impl FnMut(u64, Option<Message>) -> DbResult<()>) -> DbResult<[u8; 32]> {
+    mut visit: impl FnMut(u64, Option<Message>, IdState) -> DbResult<()>) -> DbResult<[u8; 32]> {
     ensure(valid_id(sid) && start <= end && i64::try_from(end).is_ok())?;
     let mut hash = Sha256::new().chain_update(b"ref/store/history/v1\0")
         .chain_update((sid.len() as u64).to_le_bytes()).chain_update(sid)
@@ -2026,11 +2134,11 @@ fn walk_rows(db: &Connection, sid: &str, start: u64, end: u64,
     )?;
     let mut rows = stmt.query(params![sid, start, end])?;
     let mut next = start;
-    let mut ids = HashSet::new();
+    let mut ids = HashMap::<String, bool>::new();
     while let Some(row) = rows.next()? {
         let seq: u64 = row.get(0)?;
         let id: String = row.get(1)?;
-        ensure(seq == next && valid_id(&id))?;
+        ensure(seq == next)?;
         next = next.checked_add(1).ok_or_else(conflict)?;
         hash_columns(&mut hash, row, 5)?;
         let time: Option<i64> = row.get(2)?;
@@ -2044,28 +2152,62 @@ fn walk_rows(db: &Connection, sid: &str, start: u64, end: u64,
             ensure(meta.id == id && meta.seq == seq && meta.role == actual.role
                 && meta.source_kind == actual.source_kind)?;
         }
-        ensure(ids.insert(id))?;
-        visit(seq, message)?;
+        // Even an unreadable row owns its column ID. Neither a gap nor an
+        // invalid ID clears the seen set for later records in the segment.
+        let state = if !valid_id(&id) {
+            IdState::Invalid
+        } else if let Some(unreadable) = ids.get_mut(&id) {
+            *unreadable |= message.is_none();
+            IdState::Repeat { unreadable: *unreadable }
+        } else {
+            ids.insert(id, message.is_none());
+            IdState::First
+        };
+        visit(seq, message, state)?;
     }
     ensure(next == end)?;
     Ok(hash.finalize().into())
 }
 
 fn load_messages_range_strict(db: &Connection, sid: &str, start: u64, end: u64) -> DbResult<StrictRange> {
+    read_window(db, sid, start, end, true)
+}
+
+fn read_window(db: &Connection, sid: &str, start: u64, end: u64, for_undo: bool) -> DbResult<StrictRange> {
+    let mut first_summary = None;
     let mut writable_start = start;
     let mut messages = Vec::new();
-    let seal = walk_rows(db, sid, start, end, |seq, m| {
-        match m {
-            Some(m) => messages.push(m),
-            None => {
+    let seal = walk_rows(db, sid, start, end, |seq, m, state| {
+        if seq == start {
+            first_summary = m.as_ref().map(|m| m.role == ref_proto::Role::User
+                && matches!(m.source, ref_proto::MessageSource::Compaction));
+        }
+        match (m, state) {
+            (Some(m), IdState::First) => messages.push(m),
+            (_, IdState::Repeat { unreadable: true }) if for_undo => return Err(conflict()),
+            _ => {
                 writable_start = seq + 1;
                 messages.clear();
             }
         }
         Ok(())
     })?;
+    if start > 0 && !messages.is_empty() {
+        let ids = messages.iter().map(|m| m.id.as_str()).collect();
+        let hits = batch_hits(db, sid, start, &ids)?;
+        if let Some(last) = messages.iter().rposition(|m| hits.get(&m.id) != Some(&Hits::Zero)) {
+            messages.drain(..=last);
+            writable_start = end - messages.len() as u64;
+        }
+    }
     ensure(messages.len() as u64 == end - writable_start)?;
-    Ok(StrictRange { writable_start, messages, seal })
+    let dup_anchor = if writable_start > start {
+        let anchor = load_display_range(db, sid, writable_start - 1, writable_start, writable_start)?
+            .pop().ok_or_else(conflict)?;
+        ensure(!valid_id(&anchor.id))?;
+        Some(anchor)
+    } else { None };
+    Ok(StrictRange { writable_start, messages, seal, first_summary, dup_anchor })
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -2226,6 +2368,11 @@ fn physical_end(db: &Connection, sid: &str) -> DbResult<u64> {
 }
 
 fn text_stamp(db: &Connection, sid: &str) -> DbResult<(TextStamp, u64)> {
+    text_stamp_with(db, sid, |_, _| Ok(()))
+}
+
+fn text_stamp_with(db: &Connection, sid: &str,
+    mut visit: impl FnMut(u64, Option<&Message>) -> DbResult<()>) -> DbResult<(TextStamp, u64)> {
     let store: String = db.query_row(
         "SELECT id FROM attachment_store WHERE singleton=1 AND bound IN (0,1)
          AND (SELECT count(*) FROM attachment_store)=1", [], |r| r.get(0),
@@ -2243,32 +2390,38 @@ fn text_stamp(db: &Connection, sid: &str) -> DbResult<(TextStamp, u64)> {
     hash_columns(&mut hash, row, 11)?;
     let end = physical_end(db, sid)?;
     let mut floor = 0;
-    hash.update(walk_rows(db, sid, 0, end, |seq, m| {
-        if m.as_ref().is_none_or(|m| !attachments::valid_import(m)) {
+    let mut id_floor = 0;
+    hash.update(walk_rows(db, sid, 0, end, |seq, m, state| {
+        let conflict_id = !matches!(state, IdState::First);
+        if conflict_id { id_floor = seq + 1; }
+        if conflict_id || m.as_ref().is_none_or(|m| !attachments::valid_import(m)) {
             floor = seq + 1;
         }
-        Ok(())
+        visit(seq, m.as_ref())
     })?);
-    Ok((TextStamp { sid: sid.into(), store, end, seal: hash.finalize().into() }, floor))
+    Ok((TextStamp { sid: sid.into(), store, end, id_floor, seal: hash.finalize().into() }, floor))
 }
 
 fn load_for_live(db: &Connection, cache: &mut HashMap<String, Cached>, id: &str, text_only: bool)
-    -> DbResult<(Persisted, Arc<TextBase>)> {
+    -> DbResult<LiveLoad> {
     cache.remove(id);
     let tx = db.unchecked_transaction()?;
     let mut candidate = HashMap::new();
-    let mut p = load_from(&tx, &mut candidate, id, true)?;
+    let (mut p, dup_anchor) = load_from(&tx, &mut candidate, id, true)?;
+    let frozen = frozen_ids(&tx, id, p.window_start_seq)?;
     let base = if text_only {
         let (stamp, floor) = text_stamp(&tx, id)?;
+        ensure(stamp.id_floor == frozen.end)?;
         project(&mut p.messages, true)?;
-        TextBase::new(floor, TextState::Loaded(stamp))
+        TextBase::new(floor, TextState::Loaded(stamp), frozen)
     } else {
         let stamp = shared_stamp(&tx, id)?;
-        TextBase::new(0, TextState::Shared { window: p.window_start_seq, stamp })
+        ensure(stamp.id_floor == frozen.end)?;
+        TextBase::new(0, TextState::Shared { window: p.window_start_seq, stamp }, frozen)
     };
     tx.commit()?;
     if !text_only { cache.extend(candidate); }
-    Ok((p, base))
+    Ok(LiveLoad { p, base, dup_anchor })
 }
 
 fn load_from(
@@ -2276,7 +2429,7 @@ fn load_from(
     cache: &mut HashMap<String, Cached>,
     id: &str,
     active_only: bool,
-) -> DbResult<Persisted> {
+) -> DbResult<(Persisted, Option<Message>)> {
     let row: Option<(String, Option<String>)> = db
         .query_row(
             "SELECT info, extra FROM sessions WHERE id = ?1",
@@ -2297,16 +2450,13 @@ fn load_from(
             Extra::default()
         }
     };
-    let (window_start_seq, messages, contiguous) = if active_only {
+    let (window_start_seq, messages, contiguous, dup_anchor) = if active_only {
         ensure(info.id == id)?;
         let epoch = latest_compaction_seq(db, id)?;
         let end = physical_end(db, id)?;
-        let range = load_messages_range_strict(db, id, epoch, end)?;
-        if epoch > 0 && range.writable_start == epoch {
-            let first = range.messages.first().ok_or_else(conflict)?;
-            ensure(first.role == ref_proto::Role::User && matches!(first.source, ref_proto::MessageSource::Compaction))?;
-        }
-        (range.writable_start, range.messages, true)
+        let range = read_window(db, id, epoch, end, false)?;
+        ensure(epoch == 0 || range.first_summary != Some(false))?;
+        (range.writable_start, range.messages, true, range.dup_anchor)
     } else {
         let mut stmt = db.prepare_cached(
             "SELECT seq, data FROM messages WHERE session_id = ?1 ORDER BY seq",
@@ -2321,7 +2471,7 @@ fn load_from(
                 Err(_) => contiguous = false,
             }
         }
-        (0, messages, contiguous)
+        (0, messages, contiguous, None)
     };
     let p = Persisted {
         info,
@@ -2350,7 +2500,7 @@ fn load_from(
         // A tolerant read cannot establish a writable physical window.
         cache.remove(id);
     }
-    Ok(p)
+    Ok((p, dup_anchor))
 }
 
 fn latest_compaction_seq(db: &Connection, id: &str) -> DbResult<u64> {
@@ -3930,7 +4080,9 @@ mod tests {
                 let before = snapshot(&db, "s");
                 for round in 0..3 {
                     let a = history_mode(&dir, mode);
-                    let (mut p, base) = a.load_for_live("s").ok().expect("load frozen");
+                    let LiveLoad { mut p, base, dup_anchor } = a.load_for_live("s").ok().expect("load frozen");
+                    assert!(base.id_floor() == 4 && base.ambiguous("x") && !base.ambiguous("c"));
+                    assert!(dup_anchor.is_some_and(|m| m.id == "history-dup@3"));
                     assert!(p.window_start_seq == 4 && p.messages.len() == usize::from(round != 0));
                     let page = a.load_display_range("s", 2, 3, 4).ok().expect("alias page");
                     assert!(page[0].id == "history-dup@2@1" && page[0].raw_text().contains("body-2"));
@@ -3973,7 +4125,7 @@ mod tests {
                 assert!(seed.exists("s") && seed.close().is_ok());
                 let a = history_mode(&dir, mode);
                 let db = Connection::open(&a.path).ok().expect("open");
-                let (mut p, base) = a.load_for_live("s").ok().expect("load frozen");
+                let LiveLoad { mut p, base, .. } = a.load_for_live("s").ok().expect("load frozen");
                 p.messages.push(msg("draft", "keep"));
                 match change {
                     "window" => p.window_start_seq = 2,
@@ -4031,7 +4183,7 @@ mod tests {
                 if degraded { std::fs::rename(hidden, marker).unwrap(); }
                 let db = Connection::open(&a.path).unwrap();
                 if case == "empty" { db.execute("UPDATE messages SET data='{' WHERE seq=2", []).unwrap(); }
-                let (mut p, base) = a.load_for_live("s").unwrap();
+                let LiveLoad { mut p, base, .. } = a.load_for_live("s").unwrap();
                 assert_eq!((p.window_start_seq, p.messages.len()), if case == "empty" { (3, 0) } else { (1, 2) });
                 p.force_persist = case == "force";
                 let sql = match case {
@@ -4064,7 +4216,7 @@ mod tests {
             assert!(a.reference_lease().unwrap());
             let mut p = persisted(&sid, "/", 1, vec![msg("a", "one")]);
             a.save(p.clone());
-            let (_, base) = a.load_for_live(&sid).unwrap();
+            let base = a.load_for_live(&sid).unwrap().base;
             let db = Connection::open(&a.path).unwrap();
             db.busy_timeout(Duration::ZERO).unwrap();
             if append { p.messages.push(msg("b", "two")); } else { p.info.title = "new".into(); }
@@ -4081,7 +4233,7 @@ mod tests {
             let result = a.check_text_save(base.clone());
             assert!(matches!(begin, Err(e) if e.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy)));
             result.unwrap();
-            let saved = a.load_for_live(&sid).unwrap().0;
+            let saved = a.load_for_live(&sid).unwrap().p;
             assert!(saved.info == p.info && saved.messages.len() == p.messages.len());
             db.execute_batch("BEGIN IMMEDIATE; DELETE FROM messages; DELETE FROM sessions; COMMIT").unwrap();
             delivered(&a, p.clone(), base.clone()).unwrap();
@@ -4113,7 +4265,7 @@ mod tests {
             a.save(persisted("s", "/", 1, vec![msg("a", "one")]));
             a.close().unwrap();
             let a = if text { unleased(&dir) } else { Store::new(dir.clone()) };
-            let (_, loaded) = a.load_for_live("s").unwrap();
+            let loaded = a.load_for_live("s").unwrap().base;
             for base in [TextBase::fresh(), loaded] {
                 assert!(a.check_text_save(base.clone()).is_err() && base.conflicted());
             }
@@ -4129,9 +4281,9 @@ mod tests {
             let db = Connection::open(&a.path).unwrap();
             db.execute("UPDATE sessions SET title='external' WHERE id='empty'", []).unwrap();
             assert!(a.check_text_save(b).is_err());
-            let (_, other) = a.load_for_live("s").unwrap();
+            let other = a.load_for_live("s").unwrap().base;
             assert!(delivered(&a, p.clone(), other).is_err());
-            let (mut draft, old) = a.load_for_live("s").unwrap();
+            let LiveLoad { p: mut draft, base: old, .. } = a.load_for_live("s").unwrap();
             delivered(&a, draft.clone(), old.clone()).unwrap();
             let before = snapshot(&db, "s");
             db.execute_batch("BEGIN IMMEDIATE").unwrap();
@@ -4163,7 +4315,7 @@ mod tests {
         std::fs::rename(&marker, &hidden).unwrap();
         let a = Store::new(dir.clone());
         assert!(a.reference_lease().unwrap() && a.attachments().is_err());
-        let (p, base) = a.load_for_live("s").unwrap();
+        let LiveLoad { p, base, .. } = a.load_for_live("s").unwrap();
         std::fs::rename(&hidden, marker).unwrap();
         let b = Store::new(dir.clone());
         b.delete("s").unwrap();
@@ -4178,7 +4330,7 @@ mod tests {
         a.close().unwrap();
         for _ in 0..2 {
             let b = Store::new(dir.clone());
-            let (p, _) = b.load_for_live("s").unwrap();
+            let p = b.load_for_live("s").unwrap().p;
             assert_eq!((p.window_start_seq, p.messages.len()), (0, 3));
             assert!(b.attachments().unwrap().read(&key).is_ok());
             b.close().unwrap();
@@ -4224,7 +4376,7 @@ mod tests {
         let a = unleased(&dir);
         let db = Connection::open(&store.path).unwrap();
         for id in ["bad", "stash"] {
-            assert_eq!(a.load_for_live(id).unwrap().1.floor(), 0);
+            assert_eq!(a.load_for_live(id).unwrap().base.floor(), 0);
             let before = snapshot(&db, id);
             assert!(a.take_stashed_resume(id).is_err());
             assert!(a.set_stashed_resume(id, Some(stash(msg("m", "replace")))).is_err());
@@ -4235,7 +4387,7 @@ mod tests {
         assert!(a.take_stashed_resume("s").is_err());
         assert!(a.set_stashed_resume("s", None).is_err());
         assert!(a.check_delete("s").is_err() && a.delete("s").is_err());
-        let (mut p, base) = a.load_for_live("s").unwrap();
+        let LiveLoad { mut p, base, .. } = a.load_for_live("s").unwrap();
         assert_eq!(base.floor(), 2);
         assert!(matches!(&p.messages[1].parts[1], Part::Image { image, .. }
             if image.data.is_empty() && image.id.is_none() && image.size.is_none()));
@@ -4274,7 +4426,7 @@ mod tests {
             let db = Connection::open(&store.path).unwrap();
             db.execute("UPDATE messages SET data='{' WHERE seq=0", []).unwrap();
             let a = unleased(&dir);
-            let (p, base) = a.load_for_live("s").unwrap();
+            let LiveLoad { p, base, .. } = a.load_for_live("s").unwrap();
             assert_eq!((p.window_start_seq, base.floor()), (1, 2));
             match change {
                 "key" => {
@@ -4288,7 +4440,7 @@ mod tests {
                 _ => { db.execute("DELETE FROM messages WHERE seq=2", []).unwrap(); }
             }
             let before = snapshot(&db, "s");
-            let (other, _) = a.load_for_live("s").unwrap();
+            let other = a.load_for_live("s").unwrap().p;
             assert!(crate::session::same_handoff_message(&p.messages[0], &other.messages[0]));
             assert!(delivered(&a, p, base).is_err());
             assert!(before == snapshot(&db, "s"));
