@@ -1514,31 +1514,166 @@ mod tests {
     #[tokio::test]
     async fn viewed_survives_disconnect_and_restart() {
         let dir = temp_dir("viewed");
-        let hub = hub_in(&dir);
-        start(&hub).await;
-        let a = open_session(&hub, &dir).await;
-        let b = open_session(&hub, &dir).await;
-        let (first, second) = (frontend(&hub), frontend(&hub));
-        attach_front(&hub, &first, &a.id).await;
-        attach_front(&hub, &second, &b.id).await;
+        let h0 = hub_in(&dir);
+        start(&h0).await;
+        let viewed = || {
+            let guard = lock(&h0.last_open.tracker);
+            guard.as_ref().expect("initial tracker").viewed.clone()
+        };
+        assert!(viewed().is_none(), "initial view");
+        let a = open_session(&h0, &dir).await;
+        let b = open_session(&h0, &dir).await;
+        let (aid, bid) = (a.id.clone(), b.id.clone());
+        assert!(aid != bid, "distinct sessions");
+        for s in [&a, &b] {
+            assert!(h0.session(&s.id).is_some_and(|live| Arc::ptr_eq(&live, s)), "initial live");
+        }
+        let original = b.lock().messages.clone();
+        let [prompt] = original.as_slice() else { panic!("initial prompt count") };
+        assert!(prompt.role == Role::User && prompt.source == MessageSource::Human, "initial prompt");
+        let check_rows = |hub: &Hub, closed_at: Option<i64>, stage: &str| {
+            let rows = hub.store
+                .infos(vec![aid.clone(), bid.clone()])
+                .unwrap_or_else(|_| panic!("{stage}: read history"));
+            assert!(rows.len() == 2, "{stage}: history count");
+            assert!(rows.iter().any(|i| i.id == aid && i.closed_at.is_none()), "{stage}: first row");
+            assert!(rows.iter().any(|i| i.id == bid && i.closed_at == closed_at), "{stage}: second row");
+        };
+        check_rows(&h0, None, "initial");
+
+        let (first, second) = (frontend(&h0), frontend(&h0));
+        assert!(first.id != second.id, "distinct frontends");
+        for conn in [&first, &second] {
+            let st = conn.lock();
+            assert!(st.hello && st.frontend && !st.readonly, "frontend role");
+        }
+        attach_front(&h0, &first, &aid).await;
+        assert!(viewed().as_ref() == Some(&aid), "first attach");
+        attach_front(&h0, &second, &bid).await;
+        assert!(viewed().as_ref() == Some(&bid), "second attach");
 
         // Observers and control clients do not count.
-        let observer = hub.add_conn();
+        let observer = h0.add_conn();
         observer.lock().readonly = true;
-        attach_front(&hub, &observer, &a.id).await;
-        let control = hub.add_conn();
-        attach_front(&hub, &control, &a.id).await;
-        hub.remove_conn(first.id);
-        hub.remove_conn(second.id);
+        attach_front(&h0, &observer, &aid).await;
+        {
+            let st = observer.lock();
+            assert!(st.readonly && !st.frontend, "observer role");
+            assert!(st.watch.contains(&aid) && !st.fg.contains(&aid), "observer watch");
+        }
+        assert!(viewed().as_ref() == Some(&bid), "observer attach");
+        let control = h0.add_conn();
+        attach_front(&h0, &control, &aid).await;
+        {
+            let st = control.lock();
+            assert!(!st.readonly && !st.frontend && st.fg.contains(&aid), "control foreground");
+        }
+        assert!(viewed().as_ref() == Some(&bid), "control attach");
+        h0.remove_conn(first.id);
+        assert!(viewed().as_ref() == Some(&bid), "first disconnect");
+        h0.remove_conn(second.id);
+        assert!(viewed().as_ref() == Some(&bid), "second disconnect");
+        for conn in [&first, &second] {
+            assert!(conn.kill.is_cancelled(), "frontend cancelled");
+            assert!(!h0.conns().iter().any(|c| c.id == conn.id), "frontend removed");
+        }
 
-        let hub = restart(&hub, &dir).await;
-        assert_eq!(offer_of(&hub).unwrap().viewed, Some(b.id.clone()));
+        let h1 = restart(&h0, &dir).await;
+        assert!(lock(&h0.last_open.tracker).is_none(), "initial release");
+        assert!(h0.session(&bid).is_some_and(|live| Arc::ptr_eq(&live, &b)), "old live session");
+        assert!(h1.sessions().is_empty(), "first restart live table");
+        check_rows(&h1, None, "first restart");
+        let offer = offer_of(&h1).expect("first restart offer");
+        assert!(offer.viewed.as_ref() == Some(&bid), "first restart view");
 
-        b.lock().info.closed_at = Some(now_ms());
-        save(&hub, &b);
-        let hub = restart(&hub, &dir).await;
-        assert_eq!(offer_of(&hub).unwrap().viewed, None);
-        assert_eq!(offered(&hub), vec![(a.id.clone(), false)]);
-        let _ = std::fs::remove_dir_all(dir);
+        // Compare both offers with the real file order, not the session creation order.
+        let read_bytes = |stage: &str| {
+            std::fs::read(file_path(&dir)).unwrap_or_else(|_| panic!("{stage}: read file"))
+        };
+        let check_snapshot = |hub: &Hub, offer: &RestoreOffer, bytes: &[u8], stage: &str| {
+            let file = serde_json::from_slice::<LastOpenFile>(bytes)
+                .unwrap_or_else(|_| panic!("{stage}: decode file"));
+            assert!(file.viewed == offer.viewed, "{stage}: file view");
+            assert!(file.sessions.len() == offer.sessions.len(), "{stage}: offer count");
+            for (entry, candidate) in file.sessions.iter().zip(&offer.sessions) {
+                assert!(entry.id == candidate.info.id, "{stage}: offer order");
+                assert!(entry.kind == ResumeKind::None && !candidate.interrupted, "{stage}: idle");
+            }
+            let guard = lock(&hub.last_open.tracker);
+            let tracker = guard.as_ref().unwrap_or_else(|| panic!("{stage}: tracker"));
+            assert!(!tracker.frozen && !tracker.restoring, "{stage}: tracker state");
+            assert!(tracker.viewed == file.viewed, "{stage}: tracker view");
+            assert!(tracker.written.as_ref() == Some(&file), "{stage}: written file");
+            assert!(tracker.offer.len() == file.sessions.len(), "{stage}: tracked count");
+            for (item, entry) in tracker.offer.iter().zip(&file.sessions) {
+                assert!(item.entry == *entry && item.info.id == entry.id, "{stage}: tracked offer");
+            }
+        };
+        let before = read_bytes("first restart");
+        assert!(offer.sessions.len() == 2, "first restart count");
+        for id in [&aid, &bid] {
+            assert!(offer.sessions.iter().any(|c| &c.info.id == id), "first restart candidate");
+        }
+        check_snapshot(&h1, &offer, &before, "first restart");
+        assert!(h0.store.close().is_ok(), "initial store close");
+        drop((first, second, observer, control, a, h0));
+
+        // Loading on h1 would dismiss the entire offer. Close on the next hub before it
+        // starts tracking so install must filter the original file against the updated DB.
+        crate::ops::shutdown_all(&h1).await;
+        assert!(lock(&h1.last_open.tracker).is_none(), "first restart release");
+        assert!(read_bytes("first shutdown") == before, "unanswered offer changed");
+        assert!(h1.store.close().is_ok(), "first restart store close");
+        drop(h1);
+        let h2 = hub_in(&dir);
+        assert!(lock(&h2.last_open.tracker).is_none(), "tracker before load");
+        assert!(h2.sessions().is_empty(), "live table before load");
+        assert!(read_bytes("before load") == before, "file before load");
+        check_rows(&h2, None, "before load");
+        let b2 = {
+            let edit = h2.update.session_edit().unwrap_or_else(|_| panic!("close admission"));
+            let b2 = crate::ops::get_or_load(&h2, &bid)
+                .await
+                .unwrap_or_else(|_| panic!("reload session"));
+            assert!(b2.id == bid && !Arc::ptr_eq(&b2, &b), "reloaded identity");
+            assert!(h2.session(&bid).is_some_and(|live| Arc::ptr_eq(&live, &b2)), "reloaded live");
+            assert!(h2.session(&aid).is_none(), "unrelated session loaded");
+            {
+                let st = b2.lock();
+                assert!(!st.closed && st.info.closed_at.is_none(), "reloaded open");
+                assert!(!st.text_base.conflicted() && st.run.is_none(), "reloaded idle");
+            }
+            assert!(crate::ops::close_in_edit(&h2, &b2, &edit).await.is_ok(), "checked close");
+            b2
+        };
+        let closed_at = {
+            let st = b2.lock();
+            assert!(st.closed, "closed state");
+            st.info.closed_at.expect("close timestamp")
+        };
+        assert!(h2.store.flush().is_ok(), "close flush");
+        check_rows(&h2, Some(closed_at), "after close");
+        let saved = h2.store.load(&bid).unwrap_or_else(|_| panic!("load closed history"));
+        assert!(saved.info.id == bid && saved.info.closed_at == Some(closed_at), "closed history");
+        assert_same(&saved.messages, &original);
+        assert!(h2.sessions().is_empty(), "live table after close");
+        assert!(lock(&h2.last_open.tracker).is_none(), "tracker after close");
+        assert!(read_bytes("after close") == before, "close changed file");
+        drop((b, b2));
+
+        start(&h2).await;
+        let final_offer = offer_of(&h2).expect("second restart offer");
+        assert!(final_offer.viewed.is_none(), "second restart view");
+        assert!(offered(&h2) == [(aid.clone(), false)], "second restart candidates");
+        let after = read_bytes("second restart");
+        assert!(after != before, "stale file after second restart");
+        check_snapshot(&h2, &final_offer, &after, "second restart");
+        assert!(h2.sessions().is_empty(), "second restart live table");
+        check_rows(&h2, Some(closed_at), "second restart");
+        crate::ops::shutdown_all(&h2).await;
+        assert!(lock(&h2.last_open.tracker).is_none(), "second restart release");
+        assert!(h2.store.close().is_ok(), "second restart store close");
+        drop(h2);
+        assert!(std::fs::remove_dir_all(dir).is_ok(), "remove test directory");
     }
 }
