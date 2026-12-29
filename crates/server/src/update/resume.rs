@@ -2265,7 +2265,10 @@ mod tests {
     struct Lab {
         dir: PathBuf,
         config: Config,
-        requests: Arc<AtomicUsize>,
+        data_id: (u64, u64),
+        route_failed: Arc<AtomicBool>,
+        accepted: Arc<AtomicUsize>,
+        requests: Arc<std::sync::Mutex<Vec<String>>>,
         model: tokio::task::JoinHandle<()>,
         active: crate::ops::tests::TaskMark,
         _root: crate::ops::tests::FixtureHub,
@@ -2282,9 +2285,22 @@ mod tests {
             #[cfg(unix)]
             std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
             assert!(builder.create(&dir).is_ok() && builder.create(dir.join("data")).is_ok());
+            // Check both original leaves before resolving names (including reparse points).
+            let state_id = attachments::state_dir(&dir).ok().expect("private state").id();
+            let raw = dir.join("data");
+            let data_id = attachments::state_dir(&raw).ok().expect("private data").id();
+            let dir = dunce::canonicalize(&dir).ok().expect("canonical state");
+            let data = dunce::canonicalize(&raw).ok().expect("canonical data");
+            assert!(data.is_absolute() && data.is_dir() && data.to_str().is_some_and(|s|
+                Path::new(s).as_os_str() == data.as_os_str()), "data spelling");
+            assert!(data.as_os_str() == dir.join("data").as_os_str() && state_id.0 == data_id.0
+                && attachments::state_dir(&dir).ok().expect("state").id() == state_id
+                && attachments::state_dir(&data).ok().expect("data").id() == data_id, "private identity");
+            assert!(builder.create(dir.join(".git")).is_ok(), "fallback boundary");
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.ok().expect("loopback");
             let mut config = Config {
                 default_agent: "build".into(), model: ref_proto::ModelRef::parse("mock/m"),
+                project_root: Some(data), proxy: ref_config::ProxyConfig::Direct,
                 ..Default::default()
             };
             config.agents.insert("build".into(), AgentConfig {
@@ -2299,25 +2315,43 @@ mod tests {
                 key: "m".into(), id: "m".into(), name: "Mock".into(), context: 128_000, ..Default::default()
             });
             config.providers.insert("mock".into(), provider);
-            let requests = Arc::new(AtomicUsize::new(0));
-            let count = requests.clone();
+            let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let received = requests.clone();
+            let accepted = Arc::new(AtomicUsize::new(0));
+            let connections = accepted.clone();
             let model = tokio::spawn(async move {
                 loop {
                     let (mut stream, _) = listener.accept().await.ok().expect("accept");
+                    connections.fetch_add(1, Ordering::SeqCst);
                     let mut bytes = Vec::new();
                     let end = loop {
                         assert!(bytes.len() < 65536 && stream.read_buf(&mut bytes).await.is_ok_and(|n| n > 0));
                         if let Some(i) = bytes.windows(4).position(|w| w == b"\r\n\r\n") { break i + 4; }
                     };
-                    let len: usize = String::from_utf8_lossy(&bytes[..end]).to_ascii_lowercase().lines()
-                        .find_map(|s| s.strip_prefix("content-length:")?.trim().parse().ok()).expect("length");
+                    assert!(end <= 65536, "header size");
+                    let mut lines = std::str::from_utf8(&bytes[..end - 4]).ok().expect("headers").split("\r\n");
+                    assert!(lines.next() == Some("POST /chat/completions HTTP/1.1"), "chat route");
+                    let mut len = None;
+                    let mut sid = None;
+                    for line in lines {
+                        let (name, value) = line.split_once(':').expect("header");
+                        let value = value.trim_matches([' ', '\t']);
+                        if name.eq_ignore_ascii_case("content-length") {
+                            assert!(len.is_none(), "duplicate length");
+                            len = Some(value.parse::<usize>().ok().expect("length"));
+                        } else if name.eq_ignore_ascii_case("x-session-id") {
+                            assert!(sid.is_none() && crate::store::valid_id(value), "session header");
+                            sid = Some(value.to_owned());
+                        }
+                    }
+                    let sid = sid.expect("missing session header");
+                    let len = len.expect("missing length");
                     assert!(len < 8 << 20 && bytes.len() <= end + len);
                     let read = bytes.len();
                     bytes.resize(end + len, 0);
                     assert!(stream.read_exact(&mut bytes[read..]).await.is_ok());
                     let body: serde_json::Value = serde_json::from_slice(&bytes[end..]).ok().expect("request");
                     assert!(body["messages"].is_array() && body["model"] == "m");
-                    count.fetch_add(1, Ordering::SeqCst);
                     let reply = concat!(
                         "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"done\"}}]}\n\n",
                         "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
@@ -2325,20 +2359,34 @@ mod tests {
                     );
                     let response = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len());
                     assert!(stream.write_all(response.as_bytes()).await.is_ok());
+                    lock(&received).push(sid);
                 }
             });
-            Self { dir, config, requests, model, active, _root: root }
+            Self { dir, config, data_id, route_failed: Arc::new(AtomicBool::new(false)),
+                accepted, requests, model, active, _root: root }
         }
 
         fn open(&self, mode: &str) -> (Arc<Hub>, w3_db::Watch) {
-            let data = self.dir.join("data");
+            let data = self.config.project_root.clone().expect("pinned root");
+            assert!(attachments::state_dir(&data).ok().expect("reopen data").id() == self.data_id
+                && dunce::canonicalize(&data).is_ok_and(|p| p.as_os_str() == data.as_os_str()), "data drift");
             let mut opts = crate::HubOptions::new(data.clone());
             opts.is_mock = true;
             opts.home = None;
+            opts.config_dir = None;
+            opts.sandbox_cwd = Some(data.clone());
             opts.state_dir = Some(self.dir.clone());
             opts.retry_limit = Some(1);
             let cfg = self.config.clone();
-            opts.config_loader = Arc::new(move |_| cfg.clone());
+            let failed = self.route_failed.clone();
+            let expected = data.clone();
+            opts.config_loader = Arc::new(move |cwd| {
+                if cwd.as_os_str() != expected.as_os_str() {
+                    failed.store(true, Ordering::SeqCst);
+                    panic!("unexpected fixture cwd");
+                }
+                cfg.clone()
+            });
             let marker = data.join("attachments/.store-id");
             let hidden = self.dir.join("hidden");
             if mode == "degraded" { assert!(std::fs::rename(&marker, &hidden).is_ok()); }
@@ -2357,19 +2405,81 @@ mod tests {
         }
 
         async fn finish(self, requests: usize) {
-            assert_eq!(self.reap().await, requests);
+            assert_eq!(self.reap().await.len(), requests);
         }
 
-        async fn reap(self) -> usize {
+        async fn expect_members(self, ids: &[&str]) {
+            let mut actual = self.reap().await;
+            let mut expected = ids.to_vec();
+            actual.sort_unstable();
+            expected.sort_unstable();
+            assert!(actual.iter().map(String::as_str).eq(expected), "request members");
+        }
+
+        async fn reap(self) -> Vec<String> {
             self.model.abort();
             assert!(tokio::time::timeout(WAIT, self.model).await.is_ok_and(|r| r.is_err_and(|e| e.is_cancelled())));
+            assert!(!self.route_failed.load(Ordering::SeqCst), "fixture route");
+            let requests = std::mem::take(&mut *lock(&self.requests));
+            assert_eq!(self.accepted.load(Ordering::SeqCst), requests.len(), "unfinished request");
             self.active.reaped();
-            self.requests.load(Ordering::SeqCst)
+            requests
         }
     }
 
+    fn check_lab_route(hub: &Hub, st: &SessionState) {
+        let opts = &hub.opts;
+        let data = opts.data_dir.as_os_str();
+        let cfg = &st.cfg;
+        assert!(opts.is_mock && opts.home.is_none() && opts.config_dir.is_none() && opts.retry_limit == Some(1)
+            && opts.sandbox_cwd.as_deref().map(Path::as_os_str) == Some(data)
+            && cfg.project_root.as_deref().map(Path::as_os_str) == Some(data)
+            && Path::new(&st.info.cwd).as_os_str() == data, "fixture root");
+        assert!(cfg.mcp.is_empty() && cfg.instructions.is_empty() && cfg.config_dirs.is_empty()
+            && cfg.global_config_dirs.is_empty() && cfg.skill_paths.is_empty() && st.info.goal.is_none()
+            && cfg.small_model.is_none() && cfg.proxy == ref_config::ProxyConfig::Direct, "discovery");
+        assert!(cfg.agents.len() == 1 && cfg.default_agent == "build" && st.info.agent == "build"
+            && cfg.agents.get("build").is_some_and(|a| a.prompt.is_empty() && a.options.is_empty())
+            && cfg.model == ref_proto::ModelRef::parse("mock/m") && cfg.model.as_ref() == Some(&st.info.model),
+            "fixture agent");
+        let p = cfg.providers.get("mock").expect("fixture provider");
+        assert!(cfg.providers.len() == 1 && p.api.as_deref() == Some("chat") && p.api_key.as_deref() == Some("test")
+            && p.base_url.as_deref().and_then(|url| url.strip_prefix("http://127.0.0.1:"))
+                .is_some_and(|port| port.parse::<u16>().is_ok_and(|n| n != 0))
+            && p.proxy == ref_config::ProxyConfig::Direct && p.env.is_empty() && p.headers.is_empty()
+            && p.options.is_empty() && p.models.len() == 1 && p.models.get("m").is_some_and(|m|
+                m.id == "m" && m.headers.is_empty() && m.options.is_empty()), "fixture model");
+    }
+
+    fn sentinels(lab: &Lab) {
+        use std::io::Write as _;
+        for (dir, name) in [(&lab.dir, "outer"), (lab.config.project_root.as_ref().expect("data"), "inner")] {
+            let mut skill = dir.join(".agents");
+            for part in ["skills", name, "SKILL.md"] {
+                assert!(std::fs::create_dir(&skill).is_ok(), "skill dir");
+                skill.push(part);
+            }
+            for (path, body) in [(dir.join("AGENTS.md"), format!("lab-{name}-rule")),
+                (skill, format!("---\nname: {name}\ndescription: lab-{name}-skill\n---\nfixture\n"))]
+            {
+                assert!(std::fs::File::create_new(path).and_then(|mut f| f.write_all(body.as_bytes())).is_ok(),
+                    "prompt marker");
+            }
+        }
+    }
+
+    fn check_prompt(parts: &[String]) {
+        let prompt = parts.join("\n");
+        assert!(prompt.contains("Git repository: no") && prompt.contains("lab-inner-rule")
+            && prompt.contains("lab-inner-skill") && !prompt.contains("lab-outer-rule")
+            && !prompt.contains("lab-outer-skill"), "prompt boundary");
+    }
+
     async fn close_generation(hub: Arc<Hub>, mut watch: w3_db::Watch) {
-        for s in hub.sessions() { assert!(crate::engine::wait_idle(&s, WAIT).await); }
+        for s in hub.sessions() {
+            assert!(crate::engine::wait_idle(&s, WAIT).await);
+            check_lab_route(&hub, &s.lock());
+        }
         hub.shutdown.cancel();
         let reply = hub.store.w3_queue_close().expect("close");
         drop(hub);
@@ -2400,6 +2510,7 @@ mod tests {
         let s = crate::ops::tests::new_live(hub).await;
         {
             let mut st = s.lock();
+            check_lab_route(hub, &st);
             st.info.title = "fixed".into();
             st.messages = rows.to_vec();
         }
@@ -2414,9 +2525,12 @@ mod tests {
         let db = rusqlite::Connection::open_with_flags(&hub.store.path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
             .ok().expect("reader");
         let tx = db.unchecked_transaction().ok().expect("snapshot");
-        let info: String = tx.query_row("SELECT info FROM sessions WHERE id=?1 AND closed_at IS NULL",
-            [sid], |r| r.get(0)).ok().expect("parent");
-        assert!(serde_json::from_str::<SessionInfo>(&info).is_ok_and(|i| i.id == sid && i.title == "fixed"));
+        let (info, cwd): (String, String) = tx.query_row(
+            "SELECT info,cwd FROM sessions WHERE id=?1 AND closed_at IS NULL",
+            [sid], |r| Ok((r.get(0)?, r.get(1)?))).ok().expect("parent");
+        assert!(Path::new(&cwd).as_os_str() == hub.opts.data_dir.as_os_str()
+            && serde_json::from_str::<SessionInfo>(&info).is_ok_and(|i|
+                i.id == sid && i.title == "fixed" && i.cwd == cwd), "parent route");
         let mut stmt = tx.prepare("SELECT seq,id,time,data,layout_meta FROM messages WHERE session_id=?1 ORDER BY seq")
             .ok().expect("rows");
         let mut actual = stmt.query([sid]).ok().expect("query");
@@ -2460,6 +2574,7 @@ mod tests {
         let s = hub.session(sid).expect("winner");
         {
             let st = s.lock();
+            check_lab_route(hub, &st);
             assert!(st.window_start_seq == w as u64 && st.info.id == sid && !st.closed);
             assert!(st.run.is_none() && st.queue.is_empty() && st.handoff_queue.is_none());
             assert!(!st.text_base.conflicted() && st.last_run_id.is_none());
@@ -2538,6 +2653,7 @@ mod tests {
             assert!(hits(hub, Step::BeforeDispatch(i)) == 0);
             if let Some(s) = hub.session(&item.id) {
                 let st = s.lock();
+                check_lab_route(hub, &st);
                 assert!(st.run.is_none() && st.last_run_id.is_none_or(|id| id == 99));
                 if i < installed { assert!(json!(st.queue) == json!(item.queue)); }
                 else { assert!(st.queue.iter().all(|m| m.id == "arrival")); }
@@ -2578,6 +2694,7 @@ mod tests {
             let s = hub.session(&e.id).expect("delivered");
             assert!(crate::engine::wait_idle(&s, WAIT).await && hub.store.flush().is_ok());
             let st = s.lock();
+            check_lab_route(hub, &st);
             assert!(!st.text_base.conflicted() && st.queue.is_empty());
             assert!(st.last_run_id.is_some() != e.queue.is_empty());
             if !e.queue.is_empty() {
@@ -2629,10 +2746,24 @@ mod tests {
             {
                 for hit in [None, Some("a"), Some("b"), Some("z")] {
                     let lab = Lab::new().await;
+                    let probe = mode == "shared" && landed && !reverse && !bad && hit.is_none();
+                    if probe { sentinels(&lab); }
                     let (old, watch) = lab.open("shared");
                     let queue = vec![text("a"), text("b"), text("z")];
                     let mut rows = history_tail(if landed { &queue } else { &[] });
                     let s = seed(&old, &rows).await;
+                    if probe {
+                        let (cfg, info) = {
+                            let st = s.lock();
+                            check_lab_route(&old, &st);
+                            assert!(st.system.is_none());
+                            (st.cfg.clone(), st.info.clone())
+                        };
+                        check_prompt(&crate::prompt::build(&crate::prompt::PromptInput {
+                            cfg: &cfg, agent: &info.agent, cwd: Path::new(&info.cwd),
+                            home: None, mcp_instructions: vec![],
+                        }));
+                    }
                     let mut r = pair(ref_proto::now_ms()).0;
                     r.sessions.push(entry(&s, queue));
                     assert!(write_resume(&lab.dir, &r).is_ok());
@@ -2656,8 +2787,13 @@ mod tests {
                         assert!(hits(&hub, Step::BeforeInstall(0)) == 0);
                         refused(&hub, &c, &r, None, 0).await;
                     } else { delivered(&hub, &r).await; }
+                    if probe {
+                        let live = hub.session(&s.id).expect("cold winner");
+                        check_prompt(live.lock().system.as_deref().expect("cold system"));
+                    }
                     close_generation(hub, watch).await;
-                    lab.finish(usize::from(hit.is_none())).await;
+                    if hit.is_some() { lab.finish(0).await; }
+                    else { lab.expect_members(&[&s.id]).await; }
                 }
             }
         }
@@ -2690,6 +2826,8 @@ mod tests {
                         let lab = Lab::new().await;
                         let (old, watch) = lab.open("shared");
                         let mut rows = history_tail(&[running()]);
+                        assert!(rows.iter().filter(|m| m.id == "p").count() == 1
+                            && matches!(&rows[2].parts[..], [Part::Tool { state: ToolState::Running, .. }]));
                         let caller = seed(&old, &rows).await;
                         let mut other = history_tail(&[]);
                         other[0].id = "p".into();
@@ -2716,6 +2854,7 @@ mod tests {
                             let live = h.session(&sid).expect("caller");
                             {
                                 let st = live.lock();
+                                check_lab_route(h, &st);
                                 assert!(st.window_start_seq == 1 && st.messages.len() == 2 && !st.text_base.conflicted());
                                 assert!(pending_matches(&st, &pending(&sid), true));
                                 assert!(matches!(&st.messages[1].parts[..], [Part::Tool { state: ToolState::Cancelled, .. }]));
@@ -2732,14 +2871,19 @@ mod tests {
                             refused(&hub, &c, &r, result.as_ref(), 0).await;
                         } else {
                             batches(&hub, &[(&caller.id, 1, keys, true), (&peer.id, 1, &["w"], true), (&silent.id, 1, &[], true)]);
-                            assert!(hits(&hub, Step::Installed(2)) == 1 && hits(&hub, Step::BeforeDispatch(0)) == 1);
-                            assert!(hub.session(&silent.id).expect("silent").lock().last_run_id.is_none());
+                            for i in 0..3 {
+                                assert!(hits(&hub, Step::Installed(i)) == 1 && hits(&hub, Step::BeforeDispatch(i)) == 1);
+                            }
+                            let live = hub.session(&silent.id).expect("silent");
+                            let st = live.lock();
+                            check_lab_route(&hub, &st);
+                            assert!(st.run.is_none() && st.last_run_id.is_none());
                         }
                         close_generation(hub, watch).await;
                         // A queued caller can persist the loader's cancellation before
                         // settlement. The gate control is not a terminal-state receipt.
                         if hit.is_some() { lab.finish(0).await; }
-                        else { assert!(lab.reap().await <= 2); }
+                        else { lab.expect_members(&[&caller.id, &peer.id]).await; }
                     }
                 }
             }
@@ -2798,7 +2942,12 @@ mod tests {
                         let s = resident(h, &e.id, &rows, 1);
                         if change == "unload" {
                             assert!(h.remove_session(&e.id).is_some_and(|v| Arc::ptr_eq(&v, &s)));
-                            let other = test_session(&e.id, "/", SessionStatus::Idle, rows[1..].to_vec());
+                            let other = {
+                                let st = s.lock();
+                                Session::new(st.info.clone(), rows[1..].to_vec(), st.cfg.clone(), false, false)
+                            };
+                            assert!(!Arc::ptr_eq(&s, &other) && other.id == s.id && other.lock().run.is_none());
+                            check_lab_route(h, &other.lock());
                             h.insert_session(other.clone());
                             assert!(h.session(&e.id).is_some_and(|v| Arc::ptr_eq(&v, &other)));
                             return;
@@ -2827,7 +2976,8 @@ mod tests {
                     if ok { delivered(&hub, &r).await; }
                     else { refused(&hub, &c, &r, None, usize::from(partial)).await; }
                     close_generation(hub, watch).await;
-                    lab.finish(if ok { 2 } else { 0 }).await;
+                    if ok { lab.expect_members(&[&r.sessions[0].id, &r.sessions[1].id]).await; }
+                    else { lab.finish(0).await; }
                 }
             }
         }
@@ -2836,6 +2986,7 @@ mod tests {
     fn installed(hub: &Hub, c: &crate::hub::Conn, e: &SuspendedSession, window: u64) {
         let s = hub.session(&e.id).expect("installed");
         let st = s.lock();
+        check_lab_route(hub, &st);
         assert!(st.window_start_seq == window && st.run.is_none() && st.last_run_id.is_none());
         assert!(json!(st.queue) == json!(e.queue));
         assert!(st.messages.iter().all(|m| e.queue.iter().all(|q| m.id != q.id)));
@@ -2913,7 +3064,8 @@ mod tests {
                         for id in ["a", "b"] { assert!(saved.messages.iter().filter(|m| m.id == id).count() == 1); }
                         close_generation(hub, watch).await;
                     }
-                    lab.finish(usize::from(ok)).await;
+                    if ok { lab.expect_members(&[&s.id]).await; }
+                    else { lab.finish(0).await; }
                 }
             }
         }
@@ -3053,7 +3205,8 @@ mod tests {
                     assert!(hub.store.attachments().ok().expect("reader").read(&key).is_ok());
                 }
                 close_generation(hub, watch).await;
-                lab.finish(if fault == "control" { 2 } else { 0 }).await;
+                if fault == "control" { lab.expect_members(&[&image.id, &plain.id]).await; }
+                else { lab.finish(0).await; }
             }
         }
         let lab = Lab::new().await;
