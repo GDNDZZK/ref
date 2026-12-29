@@ -1106,6 +1106,11 @@ pub(crate) mod tests {
     use crate::hub::tests::load_refs;
     use tokio::sync::Notify;
     use final_probe::{arm, disk, pause};
+    use crate::attachments::{StateDir, state_dir};
+    use crate::store::{Store, w3_db};
+    use std::fs;
+    use std::sync::OnceLock;
+    use std::time::Instant;
 
     #[derive(Clone, Copy, PartialEq, Eq)]
     pub(crate) enum Point {
@@ -1236,18 +1241,568 @@ pub(crate) mod tests {
         assert!(saved.messages[0].id == st.messages[0].id);
     }
 
-    // Only for the dedicated, synthetic fixture directories in these tests.
-    pub(crate) fn cleanup(hub: &Arc<Hub>) -> impl Drop + use<> {
-        struct Cleanup(Arc<Hub>);
-        impl Drop for Cleanup {
-            fn drop(&mut self) {
-                self.0.shutdown.cancel();
-                let closed = self.0.store.close().is_ok();
-                let removed = closed && std::fs::remove_dir_all(&self.0.opts.data_dir).is_ok();
-                if !std::thread::panicking() { assert!(removed, "fixture cleanup"); }
+    #[derive(Clone, Copy)]
+    enum Family { Ops, Reload }
+
+    impl Family {
+        fn name(self, suffix: &str) -> String {
+            let prefix = match self { Self::Ops => "ref-ops", Self::Reload => "ref-reload" };
+            format!("{prefix}-{suffix}")
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum CleanupFault { Root, Collision, Identity, Busy, Queue, Ack, Exit, Deadline, Remove }
+
+    // Hard prerequisite: an isolated local checkout, no other same-user writers,
+    // mount changes or concurrent renames. Path revalidation is NOT atomic unlink.
+    fn pin(path: &Path) -> Result<Arc<StateDir>, CleanupFault> {
+        if !path.is_absolute() || path.to_str().is_none()
+            || path.components().any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Err(CleanupFault::Identity);
+        }
+        // Also reject sticky writable ancestors and the macOS symlink exceptions
+        // accepted for ordinary data directories. Check from the root down.
+        #[cfg(unix)]
+        for part in path.ancestors().collect::<Vec<_>>().into_iter().rev() {
+            use std::os::unix::fs::MetadataExt;
+            let meta = part.symlink_metadata().map_err(|_| CleanupFault::Identity)?;
+            if !meta.is_dir() || meta.mode() & 0o022 != 0 { return Err(CleanupFault::Identity); }
+        }
+        state_dir(path).map_err(|_| CleanupFault::Identity)
+    }
+
+    fn same_dir(path: &Path, dir: &StateDir) -> Result<(), CleanupFault> {
+        let fresh = pin(path)?;
+        dir.verify().map_err(|_| CleanupFault::Identity)?;
+        (fresh.id() == dir.id()).then_some(()).ok_or(CleanupFault::Identity)
+    }
+
+    fn mkdir(path: &Path) -> std::io::Result<()> {
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        builder.create(path)
+    }
+
+    #[cfg(unix)]
+    fn local_root(path: &Path) -> Result<(), CleanupFault> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            use std::os::fd::AsRawFd;
+            let dir = fs::File::open(path).map_err(|_| CleanupFault::Root)?;
+            let mut info = std::mem::MaybeUninit::<libc::statfs>::uninit();
+            // SAFETY: the descriptor is live, and the output is read only on success.
+            let info = unsafe {
+                if libc::fstatfs(dir.as_raw_fd(), info.as_mut_ptr()) != 0 { return Err(CleanupFault::Root); }
+                info.assume_init()
+            };
+            #[cfg(target_os = "linux")]
+            let local = [libc::EXT4_SUPER_MAGIC as u32, libc::XFS_SUPER_MAGIC as u32,
+                libc::BTRFS_SUPER_MAGIC as u32, libc::TMPFS_MAGIC as u32,
+                libc::OVERLAYFS_SUPER_MAGIC as u32].contains(&(info.f_type as u32));
+            #[cfg(target_os = "macos")]
+            let local = info.f_flags & libc::MNT_LOCAL != 0;
+            if local { return Ok(()); }
+        }
+        Err(CleanupFault::Root)
+    }
+
+    fn fixture_parent() -> Result<(PathBuf, Arc<StateDir>), CleanupFault> {
+        let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+        if !manifest.ends_with("crates/server") { return Err(CleanupFault::Root); }
+        let mut root = manifest.parent().and_then(Path::parent).ok_or(CleanupFault::Root)?.to_owned();
+        let mut parent = pin(&root).map_err(|_| CleanupFault::Root)?;
+        #[cfg(unix)]
+        local_root(&root)?;
+        for name in ["target", "tmp"] {
+            same_dir(&root, &parent)?;
+            root.push(name);
+            if let Err(e) = mkdir(&root) && e.kind() != std::io::ErrorKind::AlreadyExists {
+                return Err(CleanupFault::Root);
+            }
+            let next = pin(&root).map_err(|_| CleanupFault::Root)?;
+            if next.id().0 != parent.id().0 { return Err(CleanupFault::Root); }
+            parent = next;
+        }
+        Ok((root, parent))
+    }
+
+    // Never follow a child into another tree. Bind mounts on the same device
+    // must also be excluded by the isolated namespace prerequisite above.
+    fn check_tree(path: &Path, volume: u64) -> Result<(), CleanupFault> {
+        for entry in fs::read_dir(path).map_err(|_| CleanupFault::Identity)? {
+            let child = entry.map_err(|_| CleanupFault::Identity)?.path();
+            let meta = child.symlink_metadata().map_err(|_| CleanupFault::Identity)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if meta.dev() != volume || (meta.is_file() && meta.nlink() != 1) {
+                    return Err(CleanupFault::Identity);
+                }
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+                if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                    return Err(CleanupFault::Identity);
+                }
+            }
+            if meta.is_dir() {
+                if pin(&child)?.id().0 != volume { return Err(CleanupFault::Identity); }
+                check_tree(&child, volume)?;
+            } else if !meta.is_file() {
+                return Err(CleanupFault::Identity);
             }
         }
-        Cleanup(hub.clone())
+        Ok(())
+    }
+
+    fn absent(path: &Path) -> bool {
+        path.symlink_metadata().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    }
+
+    #[derive(Default)]
+    struct SetupState {
+        created: OnceLock<PathBuf>,
+        attempts: AtomicUsize,
+        result: OnceLock<Result<(), CleanupFault>>,
+    }
+
+    struct OwnedLeaf {
+        root: PathBuf,
+        parent: Arc<StateDir>,
+        path: PathBuf,
+        leaf: Option<Arc<StateDir>>,
+        ready: bool,
+        watch: Option<w3_db::Watch>,
+        store: Option<Store>,
+        shutdown: Option<tokio_util::sync::CancellationToken>,
+        busy: AtomicBool,
+        tasks: Arc<AtomicUsize>,
+        acked: bool,
+        spent: bool,
+        state: Option<Arc<SetupState>>,
+    }
+
+    fn claim_leaf(parent: &Arc<StateDir>, root: &Path, family: Family, suffix: &str)
+        -> Result<OwnedLeaf, CleanupFault>
+    {
+        if suffix.len() != 32 || !suffix.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+            return Err(CleanupFault::Identity);
+        }
+        same_dir(root, parent)?;
+        let path = root.join(family.name(suffix));
+        let root = root.to_owned();
+        let tasks = Arc::new(AtomicUsize::new(0));
+        mkdir(&path).map_err(|e| match e.kind() {
+            std::io::ErrorKind::AlreadyExists => CleanupFault::Collision,
+            _ => CleanupFault::Root,
+        })?;
+        let mut owner = OwnedLeaf {
+            root, parent: parent.clone(), path, leaf: None, ready: false,
+            watch: None, store: None, shutdown: None, busy: AtomicBool::new(false),
+            tasks, acked: false, spent: false, state: None,
+        };
+        owner.leaf = Some(pin(&owner.path)?);
+        owner.verify()?;
+        if fs::read_dir(&owner.path).map_err(|_| CleanupFault::Identity)?.next().is_some() {
+            return Err(CleanupFault::Identity);
+        }
+        owner.ready = true;
+        Ok(owner)
+    }
+
+    impl OwnedLeaf {
+        fn new(family: Family) -> Result<Self, CleanupFault> {
+            let (root, parent) = fixture_parent()?;
+            for _ in 0..8 {
+                match claim_leaf(&parent, &root, family, &crate::util::random_hex(32)) {
+                    Err(CleanupFault::Collision) => continue,
+                    result => return result,
+                }
+            }
+            Err(CleanupFault::Collision)
+        }
+
+        fn verify(&self) -> Result<(), CleanupFault> {
+            let leaf = self.leaf.as_ref().ok_or(CleanupFault::Identity)?;
+            if self.path.parent() != Some(self.root.as_path()) || self.parent.id().0 != leaf.id().0 {
+                return Err(CleanupFault::Identity);
+            }
+            same_dir(&self.root, &self.parent)?;
+            same_dir(&self.path, leaf)
+        }
+
+        fn finish(&mut self, d: Instant) -> Result<(), CleanupFault> {
+            if std::mem::replace(&mut self.spent, true) { return Err(CleanupFault::Busy); }
+            if let Some(state) = &self.state { state.attempts.fetch_add(1, SeqCst); }
+            let result = self.retire(d);
+            if let Some(state) = &self.state { let _ = state.result.set(result); }
+            result
+        }
+
+        fn retire(&mut self, d: Instant) -> Result<(), CleanupFault> {
+            if let Some(stop) = self.shutdown.take() { stop.cancel(); }
+            if !self.ready { return Err(CleanupFault::Identity); }
+            if self.busy.load(SeqCst) || self.tasks.load(SeqCst) != 0 { return Err(CleanupFault::Busy); }
+            if let Some(store) = self.store.take() {
+                if Instant::now() >= d { return Err(CleanupFault::Deadline); }
+                let reply = store.w3_queue_close().map_err(|_| CleanupFault::Queue)?;
+                drop(store);
+                if !matches!(w3_db::receive_before(&reply, d), Ok(Ok(()))) {
+                    return Err(CleanupFault::Ack);
+                }
+                self.acked = true;
+            }
+            // If Hub construction unwound before returning a Store, the original
+            // generation must still have started and retired by natural disconnect.
+            if let Some(watch) = &mut self.watch && !watch.wait_until(d) {
+                return Err(CleanupFault::Exit);
+            }
+            if Instant::now() >= d { return Err(CleanupFault::Deadline); }
+            self.verify()?;
+            check_tree(&self.path, self.parent.id().0)?;
+            self.verify()?;
+            // Windows pins deny delete sharing. Keep the parent pinned throughout.
+            drop(self.leaf.take());
+            if Instant::now() >= d { return Err(CleanupFault::Deadline); }
+            fs::remove_dir_all(&self.path).map_err(|_| CleanupFault::Remove)?;
+            if !absent(&self.path) { return Err(CleanupFault::Remove); }
+            if Instant::now() >= d { return Err(CleanupFault::Deadline); }
+            Ok(())
+        }
+    }
+
+    impl Drop for OwnedLeaf {
+        fn drop(&mut self) {
+            if self.spent { return; }
+            if let Err(fault) = self.finish(Instant::now() + SESSION_STOP_WAIT) {
+                if self.ready && !std::thread::panicking() { panic!("fixture cleanup: {fault:?}"); }
+                use std::io::Write;
+                let _ = writeln!(std::io::stderr(), "fixture cleanup: {fault:?}");
+            }
+        }
+    }
+
+    // Drop order matters: no strong Hub or Store sender while waiting for retirement.
+    #[must_use]
+    pub(crate) struct FixtureHub {
+        inner: Arc<Hub>,
+        owner: OwnedLeaf,
+    }
+
+    impl std::ops::Deref for FixtureHub {
+        type Target = Arc<Hub>;
+        fn deref(&self) -> &Arc<Hub> { &self.inner }
+    }
+
+    impl FixtureHub {
+        fn connect(&self) -> rusqlite::Connection {
+            self.owner.verify().expect("fixture identity");
+            assert!(!self.owner.busy.swap(true, SeqCst), "fixture connection busy");
+            rusqlite::Connection::open_with_flags(&self.store.path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
+                .ok().expect("fixture connection")
+        }
+
+        // Leave busy set on a failed/unobserved close, even if rusqlite retries on Drop.
+        pub(crate) fn close_db(&self, db: rusqlite::Connection) {
+            let ours = db.path().is_some_and(|p| Path::new(p) == self.store.path.as_path());
+            if db.close().is_ok() && ours && self.owner.busy.load(SeqCst) {
+                self.owner.busy.store(false, SeqCst);
+            } else if !std::thread::panicking() {
+                panic!("fixture connection close");
+            }
+        }
+    }
+
+    struct PendingDb<'a> {
+        hub: &'a FixtureHub,
+        db: Option<rusqlite::Connection>,
+    }
+
+    impl Drop for PendingDb<'_> {
+        fn drop(&mut self) {
+            if let Some(db) = self.db.take() { self.hub.close_db(db); }
+        }
+    }
+
+    fn open_fixture(mut owner: OwnedLeaf, opts: crate::HubOptions) -> FixtureHub {
+        // Unknown contents or options invalidate the namespace assumption; retain
+        // rather than sweeping an unexpected import even on the unwind path.
+        assert!(!owner.busy.swap(true, SeqCst), "fixture busy");
+        assert!(owner.path == opts.data_dir && opts.home.is_none() && opts.config_dir.is_none()
+            && opts.state_dir.is_none() && opts.sandbox_cwd.is_none(), "fixture options");
+        assert!(owner.ready && !owner.spent && owner.watch.is_none(), "fixture stage");
+        owner.verify().expect("fixture identity");
+        check_tree(&owner.path, owner.parent.id().0).expect("fixture contents");
+        for entry in fs::read_dir(&owner.path).ok().expect("fixture contents") {
+            let entry = entry.ok().expect("fixture entry");
+            assert!(entry.file_name() == ".attachments.lock"
+                && fs::read_dir(entry.path()).is_ok_and(|mut dir| dir.next().is_none()),
+                "unexpected fixture contents");
+        }
+        owner.watch = Some(w3_db::arm(&owner.path).expect("fixture watch"));
+        owner.busy.store(false, SeqCst);
+        let inner = Hub::new(opts);
+        owner.store = Some(inner.store.clone());
+        owner.shutdown = Some(inner.shutdown.clone());
+        assert!(inner.store.path == owner.path.join("ref.db"), "fixture store");
+        FixtureHub { inner, owner }
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum SetupPoint { Leaf, LockDir, Hub, Session, Closed, Connected, FirstReload }
+
+    #[derive(Default)]
+    struct SetupCut {
+        target: Option<SetupPoint>,
+        unwind: bool,
+        hit: AtomicBool,
+        reached: Notify,
+        state: Option<Arc<SetupState>>,
+    }
+
+    impl SetupCut {
+        fn claim(&self, family: Family) -> OwnedLeaf {
+            let mut owner = OwnedLeaf::new(family).expect("fixture leaf");
+            if let Some(state) = &self.state {
+                assert!(state.created.set(owner.path.clone()).is_ok());
+                owner.state = Some(state.clone());
+            }
+            owner
+        }
+
+        async fn at(&self, point: SetupPoint) {
+            if self.target == Some(point) {
+                assert!(!self.hit.swap(true, SeqCst));
+                if self.unwind { std::panic::resume_unwind(Box::new(point)); }
+                self.reached.notify_one();
+                std::future::pending::<()>().await;
+            }
+        }
+    }
+
+    // An adversarial case runs inside its own claimed container. Even the outer
+    // owner must not reclaim anything after a failed proof or a test panic.
+    fn container() -> OwnedLeaf {
+        let outer = OwnedLeaf::new(Family::Ops).expect("fixture container");
+        outer.busy.store(true, SeqCst);
+        outer
+    }
+
+    fn release_container(outer: OwnedLeaf) {
+        outer.verify().expect("container identity");
+        outer.busy.store(false, SeqCst);
+    }
+
+    #[cfg(unix)]
+    fn entry_id(path: &Path) -> (u64, u64) {
+        use std::os::unix::fs::MetadataExt;
+        let meta = path.symlink_metadata().ok().expect("entry identity");
+        (meta.dev(), meta.ino())
+    }
+
+    #[cfg(windows)]
+    fn entry_id(path: &Path) -> (u64, u64) {
+        use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+        use windows_sys::Win32::Storage::FileSystem::*;
+        let f = fs::File::options().read(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path).ok().expect("entry handle");
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        // SAFETY: the handle and the writable output are live for the call.
+        assert!(unsafe { GetFileInformationByHandle(f.as_raw_handle(), &mut info) } != 0);
+        let id = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+        assert!(info.dwVolumeSerialNumber != 0 && id != 0);
+        (info.dwVolumeSerialNumber.into(), id)
+    }
+
+    #[test]
+    fn fixture_rejects_occupied_leaf() {
+        for family in [Family::Ops, Family::Reload] {
+            let outer = container();
+            let parent = outer.leaf.as_ref().expect("container");
+            let root = &outer.path;
+            let claim = |s: &str| claim_leaf(parent, root, family, s);
+            let names = ["0", "1", "2", "3", "4", "5"].map(|s| s.repeat(32));
+            let [empty, full, file, link, fresh, raced] = names.each_ref().map(|s| root.join(family.name(s)));
+            assert!(mkdir(&empty).is_ok() && mkdir(&full).is_ok());
+            let target = OwnedLeaf::new(Family::Reload).expect("link target");
+            let files = [file.clone(), full.join("sentinel"), full.join("ref.db"),
+                full.join(".attachments.lock"), target.path.join("sentinel")];
+            let ids = files.each_ref().map(|p| {
+                assert!(fs::write(p, b"unchanged").is_ok());
+                entry_id(p)
+            });
+            let before = [pin(&empty).unwrap(), pin(&full).unwrap()];
+            #[cfg(unix)]
+            let linked = std::os::unix::fs::symlink(&target.path, &link);
+            #[cfg(windows)]
+            let linked = std::os::windows::fs::symlink_dir(&target.path, &link);
+            assert!(linked.is_ok(), "fixture link capability required");
+            let link_id = entry_id(&link);
+            for suffix in &names[..4] {
+                assert!(matches!(claim(suffix), Err(CleanupFault::Collision)));
+            }
+            assert!(matches!(claim("../bad"), Err(CleanupFault::Identity)));
+            let mut won = claim(&names[4]).expect("new name");
+            assert!(won.finish(Instant::now() + SESSION_STOP_WAIT).is_ok() && absent(&fresh));
+            drop(won);
+            // Keep both results until both attempts have completed.
+            let (a, b) = std::thread::scope(|scope| {
+                let thread = scope.spawn(|| claim(&names[5]));
+                let b = claim(&names[5]);
+                (thread.join().ok().expect("claim worker"), b)
+            });
+            let mut winner = match (a, b) {
+                (Ok(w), Err(CleanupFault::Collision)) | (Err(CleanupFault::Collision), Ok(w)) => w,
+                _ => panic!("fixture exclusivity"),
+            };
+            assert!(winner.finish(Instant::now() + SESSION_STOP_WAIT).is_ok() && absent(&raced));
+            drop(winner);
+            assert!(same_dir(&empty, &before[0]).is_ok() && same_dir(&full, &before[1]).is_ok());
+            for (p, id) in files.iter().zip(ids) {
+                assert!(entry_id(p) == id && fs::read(p).is_ok_and(|v| v.as_slice() == b"unchanged"));
+            }
+            for (dir, n) in [(&empty, 0), (&full, 3), (&target.path, 1)] {
+                assert!(fs::read_dir(dir).is_ok_and(|entries| entries.count() == n));
+            }
+            assert!(target.verify().is_ok() && outer.verify().is_ok());
+            assert!(entry_id(&link) == link_id && fs::read_link(&link).is_ok_and(|p| p == target.path));
+            #[cfg(unix)]
+            assert!(fs::remove_file(&link).is_ok());
+            #[cfg(windows)]
+            assert!(fs::remove_dir(&link).is_ok());
+            drop(before);
+            drop(target);
+            release_container(outer);
+        }
+    }
+
+    #[test]
+    fn fixture_refuses_replaced_identity() {
+        let outer = container();
+        let parent = outer.leaf.as_ref().expect("container");
+        let mut original = claim_leaf(parent, &outer.path, Family::Ops, &"a".repeat(32)).unwrap();
+        let path = original.path.clone();
+        let old_id = original.leaf.as_ref().unwrap().id();
+        let moved = outer.path.join("moved");
+        assert!(fs::write(path.join("keep"), b"original").is_ok());
+        #[cfg(unix)]
+        let (old, replacement) = {
+            assert!(fs::rename(&path, &moved).is_ok() && mkdir(&path).is_ok());
+            (moved, path)
+        };
+        #[cfg(windows)]
+        let (old, replacement) = {
+            assert!(fs::rename(&path, &moved).is_err() && absent(&moved));
+            assert!(mkdir(&moved).is_ok());
+            original.path = moved.clone(); // wrong pairing despite the rename denial
+            (path, moved)
+        };
+        let other = pin(&replacement).unwrap();
+        assert!(old_id != other.id() && fs::write(replacement.join("keep"), b"replacement").is_ok());
+        assert_eq!(original.finish(Instant::now() + SESSION_STOP_WAIT), Err(CleanupFault::Identity));
+        assert!(original.spent && pin(&old).unwrap().id() == old_id);
+        assert!(same_dir(&replacement, &other).is_ok());
+        assert!(fs::read(old.join("keep")).is_ok_and(|v| v.as_slice() == b"original"));
+        assert!(fs::read(replacement.join("keep")).is_ok_and(|v| v.as_slice() == b"replacement"));
+        drop((original, other));
+        release_container(outer);
+    }
+
+    #[tokio::test]
+    async fn fixture_owns_partial_setup() {
+        use futures_util::FutureExt;
+        use SetupPoint::*;
+        let check = |state: &SetupState| {
+            assert_eq!(state.attempts.load(SeqCst), 1);
+            assert_eq!(state.result.get(), Some(&Ok(())));
+            assert!(absent(state.created.get().expect("fixture created")));
+        };
+        for point in [Leaf, LockDir, Hub, Session, Closed, Connected, FirstReload] {
+            for unwind in [false, true] {
+                let state = Arc::new(SetupState::default());
+                let cut = SetupCut {
+                    target: Some(point), unwind, state: Some(state.clone()), ..Default::default()
+                };
+                let mut setup = Box::pin(async {
+                    if point == FirstReload {
+                        drop(reload_at(true, &cut).await);
+                    } else {
+                        let (hub, _, db) = barrier_at(false, true, &cut).await;
+                        hub.close_db(db);
+                    }
+                });
+                if unwind {
+                    let result = std::panic::AssertUnwindSafe(setup).catch_unwind().await;
+                    assert!(result.is_err_and(|p| p.downcast_ref::<SetupPoint>() == Some(&point)));
+                } else {
+                    tokio::select! {
+                        _ = cut.reached.notified() => {}
+                        _ = &mut setup => panic!("missing setup cut"),
+                        _ = tokio::time::sleep(SESSION_STOP_WAIT) => panic!("setup timeout"),
+                    }
+                    assert_eq!(state.attempts.load(SeqCst), 0);
+                    drop(setup);
+                }
+                assert!(cut.hit.load(SeqCst));
+                check(&state);
+            }
+        }
+        for mode in [false, true] {
+            let ops = Arc::new(SetupState::default());
+            drop(fixture_at(mode, &SetupCut { state: Some(ops.clone()), ..Default::default() }).await);
+            check(&ops);
+            let reload = Arc::new(SetupState::default());
+            drop(reload_at(mode, &SetupCut { state: Some(reload.clone()), ..Default::default() }).await);
+            check(&reload);
+        }
+    }
+
+    #[test]
+    fn fixture_wait_requires_ack_and_exit() {
+        use w3_db::receive_before;
+        let (tx, rx) = mpsc::channel();
+        tx.send(()).unwrap();
+        assert!(receive_before(&rx, Instant::now()).is_err());
+        assert!(receive_before(&rx, Instant::now() + SESSION_STOP_WAIT).is_ok());
+        let first = receive_before(&rx, Instant::now() + Duration::from_millis(10));
+        tx.send(()).unwrap();
+        assert!(first.is_err() && rx.try_recv().is_ok());
+        drop(tx);
+        assert!(receive_before(&rx, Instant::now() + SESSION_STOP_WAIT).is_err());
+
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().ok().expect("runtime");
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| rt.block_on(async {
+            let outer = container();
+            let child = claim_leaf(outer.leaf.as_ref().unwrap(), &outer.path, Family::Ops, &"b".repeat(32)).unwrap();
+            let mut opts = crate::HubOptions::new(child.path.clone());
+            opts.home = None;
+            opts.config_loader = Arc::new(|_| Config::default());
+            let FixtureHub { inner, mut owner } = open_fixture(child, opts);
+            assert!(inner.store.reference_lease().is_ok());
+            assert!(w3_db::arm(&owner.path).is_err());
+            let held = inner.store.clone();
+            drop(inner);
+            let first = owner.finish(Instant::now() + Duration::from_millis(500));
+            assert_eq!(first, Err(CleanupFault::Exit));
+            assert!(owner.acked && owner.verify().is_ok());
+            drop(held);
+            assert!(owner.watch.as_mut().unwrap().wait_until(Instant::now() + SESSION_STOP_WAIT));
+            assert!(owner.verify().is_ok() && first.is_err());
+            assert_eq!(owner.finish(Instant::now() + SESSION_STOP_WAIT), Err(CleanupFault::Busy));
+            let path = owner.path.clone();
+            let id = owner.leaf.as_ref().unwrap().id();
+            drop(owner);
+            assert!(pin(&path).unwrap().id() == id);
+            release_container(outer);
+        })));
+        rt.shutdown_timeout(SESSION_STOP_WAIT);
+        assert!(result.is_ok(), "fixture exit witness");
     }
 
     thread_local! {
@@ -1263,20 +1818,25 @@ pub(crate) mod tests {
         }
     }
 
-    pub(crate) async fn fixture(text_only: bool) -> (Arc<Hub>, Arc<Session>) {
-        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target/tmp")
-            .join(format!("ref-ops-{}", crate::util::random_hex(8)));
-        assert!(std::fs::create_dir_all(&dir).is_ok());
+    pub(crate) async fn fixture(text_only: bool) -> (FixtureHub, Arc<Session>) {
+        fixture_at(text_only, &SetupCut::default()).await
+    }
+
+    async fn fixture_at(text_only: bool, cut: &SetupCut) -> (FixtureHub, Arc<Session>) {
+        let owner = cut.claim(Family::Ops);
+        cut.at(SetupPoint::Leaf).await;
+        let dir = owner.path.clone();
         if text_only {
-            assert!(std::fs::create_dir(dir.join(".attachments.lock")).is_ok());
+            assert!(mkdir(&dir.join(".attachments.lock")).is_ok(), "fixture lock");
+            cut.at(SetupPoint::LockDir).await;
         }
         let mut opts = crate::HubOptions::new(dir.clone());
         opts.home = None;
         opts.config_loader = Arc::new(|_| Config::default());
-        let hub = Hub::new(opts);
+        let hub = open_fixture(owner, opts);
+        cut.at(SetupPoint::Hub).await;
         let options = CreateOpts {
-            cwd: dir.to_string_lossy().into_owned(),
+            cwd: dir.to_str().expect("fixture cwd").into(),
             agent: None,
             model: None,
             name: None,
@@ -1286,6 +1846,7 @@ pub(crate) mod tests {
             goal: None,
         };
         let s = create_session(&hub, options).await.unwrap_or_else(|_| panic!("create"));
+        cut.at(SetupPoint::Session).await;
         s.lock().messages.push(user_message(
             MessageSource::Human,
             "keep".into(),
@@ -1310,22 +1871,19 @@ pub(crate) mod tests {
         pub reads: Arc<AtomicUsize>,
         pub denied: Arc<AtomicUsize>,
         pub probe: Arc<Probe>,
-    }
-
-    impl Drop for ReloadFixture {
-        fn drop(&mut self) {
-            self.hub.shutdown.cancel();
-            let _ = self.hub.store.close();
-            let _ = std::fs::remove_dir_all(&self.hub.opts.data_dir);
-        }
+        _owner: OwnedLeaf,
     }
 
     pub(crate) async fn reload_fixture(batch: bool) -> ReloadFixture {
+        reload_at(batch, &SetupCut::default()).await
+    }
+
+    async fn reload_at(batch: bool, cut: &SetupCut) -> ReloadFixture {
         use ref_config::{Action, AgentConfig, ModelConfig, PermissionRules, ProviderConfig};
         use serde_json::json;
-        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target/tmp").join(format!("ref-reload-{}", crate::util::random_hex(8)));
-        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let owner = cut.claim(Family::Reload);
+        cut.at(SetupPoint::Leaf).await;
+        let dir = owner.path.clone();
         let mut d0 = Config {
             default_agent: "build".into(),
             permission: PermissionRules::from_value(&json!({"read":"allow"})).0,
@@ -1369,8 +1927,10 @@ pub(crate) mod tests {
                 cfg
             })
         };
-        let hub = Hub::new(opts);
+        let hub = open_fixture(owner, opts);
+        cut.at(SetupPoint::Hub).await;
         new_live(&hub).await;
+        cut.at(SetupPoint::FirstReload).await;
         new_live(&hub).await;
         let [peer, a]: [Arc<Session>; 2] = hub.sessions().try_into().ok().expect("two sessions");
         assert!(peer.id < a.id);
@@ -1402,7 +1962,8 @@ pub(crate) mod tests {
         *source.lock().unwrap() = d1;
         reads.store(0, SeqCst);
         let probe = Probe::install(&hub, None);
-        ReloadFixture { hub, a, peer, conn, source, reads, denied, probe }
+        let FixtureHub { inner: hub, owner: _owner } = hub;
+        ReloadFixture { hub, a, peer, conn, source, reads, denied, probe, _owner }
     }
 
     pub(crate) fn paused_close(hub: &Arc<Hub>, a: &Arc<Session>) -> PausedClose {
@@ -1526,12 +2087,21 @@ pub(crate) mod tests {
 
     pub(crate) async fn barrier_fixture(
         empty: bool, text_only: bool,
-    ) -> (Arc<Hub>, Arc<Session>, rusqlite::Connection) {
-        let (hub, old) = fixture(text_only).await;
+    ) -> (FixtureHub, Arc<Session>, rusqlite::Connection) {
+        barrier_at(empty, text_only, &SetupCut::default()).await
+    }
+
+    async fn barrier_at(
+        empty: bool, text_only: bool, cut: &SetupCut,
+    ) -> (FixtureHub, Arc<Session>, rusqlite::Connection) {
+        let (hub, old) = fixture_at(text_only, cut).await;
         if !empty { old.lock().messages.push(user_message(MessageSource::Human, "suffix".into(), vec![])); }
         close_history(&hub, &old).await;
+        cut.at(SetupPoint::Closed).await;
         assert!(hub.store.reference_lease().is_ok_and(|shared| shared != text_only));
-        let db = rusqlite::Connection::open(&hub.store.path).ok().expect("fixture");
+        let mut pending = PendingDb { hub: &hub, db: Some(hub.connect()) };
+        cut.at(SetupPoint::Connected).await;
+        let db = pending.db.as_ref().expect("fixture connection");
         assert!(matches!(db.execute("UPDATE messages SET data='{' WHERE session_id=? AND seq=0", [&old.id]), Ok(1)));
         let s = get_or_load(&hub, &old.id).await.ok().expect("reopen");
         assert!(hub.store.flush().is_ok());
@@ -1540,18 +2110,20 @@ pub(crate) mod tests {
             assert!(st.history_barrier && st.dup_anchor.is_some() && st.window_start_seq == 1);
             assert!(st.messages.is_empty() == empty && !st.text_base.conflicted());
         }
+        let db = pending.db.take().expect("fixture connection");
+        drop(pending);
         (hub, s, db)
     }
 
     pub(crate) async fn new_live(hub: &Arc<Hub>) -> Arc<Session> {
         create_session(hub, CreateOpts {
-            cwd: hub.opts.data_dir.to_string_lossy().into_owned(),
+            cwd: hub.opts.data_dir.to_str().expect("fixture cwd").into(),
             agent: None, model: None, name: None, unique_suffix: true, parent: None,
             must_report: false, goal: None,
         }).await.ok().expect("create")
     }
 
-    pub(crate) async fn history() -> (Arc<Hub>, Arc<Session>, Arc<Session>) {
+    pub(crate) async fn history() -> (FixtureHub, Arc<Session>, Arc<Session>) {
         let (hub, s) = fixture(false).await;
         close_history(&hub, &s).await;
         let y = new_live(&hub).await;
@@ -1560,7 +2132,6 @@ pub(crate) mod tests {
 
     async fn worker_cut(cancel: bool) {
         let (hub, x, _) = history().await;
-        let _cleanup = cleanup(&hub);
         let starts = hub.mcp.counts()[1];
         let c = hub.add_conn();
         let p = Probe::install(&hub, Some(Point::ConfigWork));
@@ -1621,7 +2192,6 @@ pub(crate) mod tests {
             .build().ok().expect("runtime");
         let result = rt.block_on(AssertUnwindSafe(async {
             let (hub, x, _) = history().await;
-            let _cleanup = cleanup(&hub);
             let starts = hub.mcp.counts()[1];
             let c = hub.add_conn();
             let p = Probe::install(&hub, None);
@@ -1671,7 +2241,6 @@ pub(crate) mod tests {
 
     async fn contenders(attach: bool, cancel_first: Option<bool>) {
         let (hub, x, y) = history().await;
-        let _cleanup = cleanup(&hub);
         let p = Probe::install(&hub, Some(Point::DbResult));
         let release = Release(p.clone());
         let (c, other) = (hub.add_conn(), hub.add_conn());
@@ -1739,7 +2308,6 @@ pub(crate) mod tests {
         use tokio::time::timeout;
 
         let (hub, x, y) = history().await;
-        let _cleanup = cleanup(&hub);
         let starts = hub.mcp.counts()[1];
         assert!(x.info().closed_at.is_some() && registered(&hub, &y));
         let (a, b) = (hub.add_conn(), hub.add_conn());
@@ -1918,12 +2486,11 @@ pub(crate) mod tests {
     async fn stale_watcher(action: &str, barrier: bool) {
         let (hub, s) = if barrier {
             let (hub, s, db) = barrier_fixture(false, false).await;
-            drop(db);
+            hub.close_db(db);
             (hub, s)
         } else {
             fixture(false).await
         };
-        let _cleanup = cleanup(&hub);
         let base = s.lock().text_base.clone();
         assert!(registered(&hub, &s) && !base.conflicted());
         assert_eq!(s.lock().history_barrier, barrier);
@@ -2233,7 +2800,6 @@ pub(crate) mod tests {
         use std::time::Instant;
         for text in [false, true] {
             let (hub, _) = fixture(text).await;
-            let _cleanup = cleanup(&hub);
             new_live(&hub).await;
             let [s, idle]: [_; 2] = hub.sessions().try_into().ok().expect("pair");
             for x in [&s, &idle] {
@@ -2244,7 +2810,7 @@ pub(crate) mod tests {
             }
             assert!(hub.store.reference_lease().is_ok_and(|shared| shared != text));
             let path = &hub.store.path;
-            let db = rusqlite::Connection::open(path).ok().expect("db");
+            let db = hub.connect();
             check_disk(&db, &s);
             check_disk(&db, &idle);
             idle.lock().queue.push_back(user_message(MessageSource::Human, "idle".into(), vec![]));
@@ -2308,12 +2874,12 @@ pub(crate) mod tests {
             assert!(s.lock().messages.iter().map(|m| m.raw_text()).eq(["old", "new", "tail"]));
             check_disk(&db, &s);
             check_disk(&db, &idle);
+            hub.close_db(db);
         }
     }
 
     async fn receipt_cut(only_flush: bool) {
         let (hub, _) = fixture(false).await;
-        let _cleanup = cleanup(&hub);
         new_live(&hub).await;
         let [first, second]: [_; 2] = hub.sessions().try_into().ok().expect("pair");
         for x in [&first, &second] { x.lock().force_persist = true; }
@@ -2346,7 +2912,6 @@ pub(crate) mod tests {
 
     async fn delayed_worker() {
         let (hub, s) = fixture(false).await;
-        let _cleanup = cleanup(&hub);
         let (go, held) = mpsc::sync_channel::<()>(1);
         let (started, ready) = tokio::sync::oneshot::channel();
         let blocker = tokio::task::spawn_blocking(move || {
@@ -2374,7 +2939,6 @@ pub(crate) mod tests {
     async fn expired_receivers() {
         use std::time::Instant;
         let (hub, s) = fixture(false).await;
-        let _cleanup = cleanup(&hub);
         let make_slot = |force| Arc::new(FinalSlot {
             base: s.lock().text_base.clone(), force, state: std::sync::OnceLock::new(),
             probe: (hub.store.path.clone(), s.id.clone()),
@@ -2403,7 +2967,6 @@ pub(crate) mod tests {
 
     async fn short_stop_and_failed_receipt() {
         let (hub, _) = fixture(false).await;
-        let _cleanup = cleanup(&hub);
         new_live(&hub).await;
         let [first, second]: [_; 2] = hub.sessions().try_into().ok().expect("pair");
         first.lock().info.title = "reject".into();
@@ -2415,7 +2978,7 @@ pub(crate) mod tests {
         }).is_ok());
         let path = &hub.store.path;
         assert!(hub.store.flush().is_ok());
-        let db = rusqlite::Connection::open(path).ok().expect("db");
+        let db = hub.connect();
         db.execute_batch("CREATE TRIGGER refuse BEFORE INSERT ON sessions WHEN NEW.title='reject'
             BEGIN SELECT RAISE(ABORT,'probe-abort'); END").unwrap();
         let stopped = arm(path, &second.id, FP::WaitingRun);
@@ -2431,6 +2994,7 @@ pub(crate) mod tests {
         assert!(second.lock().run.is_some());
         check_disk(&db, &second);
         assert!(release.send(()).is_ok() && crate::engine::wait_idle(&second, SESSION_STOP_WAIT).await);
+        hub.close_db(db);
     }
 
     #[tokio::test]
@@ -2445,7 +3009,6 @@ pub(crate) mod tests {
         assert!(isolated.join().is_ok());
         {
             let (hub, s) = fixture(false).await;
-            let _cleanup = cleanup(&hub);
             let edit = hub.update.session_edit().ok().expect("edit");
             let start = arm(&hub.store.path, "", FP::Start);
             let settled = arm(&hub.store.path, "", FP::Settled);
@@ -2460,7 +3023,6 @@ pub(crate) mod tests {
         }
         {
             let (hub, s) = fixture(false).await;
-            let _cleanup = cleanup(&hub);
             let other = new_live(&hub).await;
             other.lock().messages.push(user_message(MessageSource::Human, "second".into(), vec![]));
             let mut held = Vec::new();
@@ -2481,7 +3043,7 @@ pub(crate) mod tests {
             drop(edit);
             assert!(tokio::time::timeout(Duration::from_secs(8), work).await.is_ok());
             assert!(settled.at().elapsed() >= SHUTDOWN_WAIT);
-            let db = rusqlite::Connection::open(&hub.store.path).ok().expect("db");
+            let db = hub.connect();
             for x in [&s, &other] {
                 assert!(x.lock().run.is_some());
                 check_disk(&db, x);
@@ -2491,10 +3053,10 @@ pub(crate) mod tests {
                 assert!(tx.send(()).is_ok());
             }
             for x in [&s, &other] { assert!(crate::engine::wait_idle(x, SESSION_STOP_WAIT).await); }
+            hub.close_db(db);
         }
         {
             let (hub, _) = fixture(false).await;
-            let _cleanup = cleanup(&hub);
             let empty = new_live(&hub).await;
             let forced = new_live(&hub).await;
             forced.lock().force_persist = true;
@@ -2507,7 +3069,6 @@ pub(crate) mod tests {
         }
         {
             let (hub, s) = fixture(true).await;
-            let _cleanup = cleanup(&hub);
             let gate = pause(&hub.store.path, &s.id, FP::Staged);
             let late = arm(&hub.store.path, &s.id, FP::Received);
             hub.shutdown.cancel();
@@ -2527,7 +3088,6 @@ pub(crate) mod tests {
     async fn close_boundary(text: bool, delete: bool, cut: &str) {
         use ref_proto::ServerFrame;
         let (hub, s) = fixture(text).await;
-        let _cleanup = cleanup(&hub);
         let path = &hub.store.path;
         let conn = hub.add_conn();
         conn.lock().hello = true;
@@ -2536,7 +3096,7 @@ pub(crate) mod tests {
         s.lock().info.closed_at = Some(7);
         persist(&hub, &s);
         assert!(hub.store.reference_lease().is_ok_and(|shared| shared != text));
-        let db = rusqlite::Connection::open(path).ok().expect("db");
+        let db = hub.connect();
         check_disk(&db, &s);
         let before = disk(&db, &s.id);
         let base = s.lock().text_base.clone();
@@ -2655,6 +3215,7 @@ pub(crate) mod tests {
         assert!(weak.upgrade().is_none());
         if success { exit.wait().await; }
         assert_eq!(exit.count(), 1);
+        hub.close_db(db);
     }
 
     async fn close_matrix(text: bool) {
@@ -2677,7 +3238,7 @@ pub(crate) mod tests {
             conn.lock().watch.insert(s.id.clone());
             persist(&hub, &s);
             assert!(hub.store.reference_lease().unwrap() && hub.store.exists(&s.id));
-            let db = rusqlite::Connection::open(&hub.store.path).unwrap();
+            let db = hub.connect();
             let base = s.lock().text_base.clone();
             let queued = user_message(MessageSource::Human, "queued".into(), vec![]);
             {
@@ -2691,6 +3252,7 @@ pub(crate) mod tests {
                 assert!(!registered(&hub, &s));
                 assert_eq!(conn.out.drain().iter().filter(|f| matches!(f,
                     ServerFrame::Event { event: SessionEvent::Closed, .. })).count(), 1);
+                hub.close_db(db);
                 continue;
             }
             db.execute_batch("CREATE TRIGGER refuse BEFORE INSERT ON messages BEGIN SELECT RAISE(ABORT,'stop'); END").unwrap();
@@ -2743,6 +3305,7 @@ pub(crate) mod tests {
             hub.remove_session(&s.id);
             drop(s);
             assert!(weak.upgrade().is_none());
+            hub.close_db(db);
         }
     }
 
@@ -2765,8 +3328,7 @@ pub(crate) mod tests {
             ));
             let edit = hub.update.session_edit().unwrap_or_else(|_| panic!("edit"));
             if cancel {
-                let db = rusqlite::Connection::open(&hub.store.path)
-                    .unwrap_or_else(|_| panic!("fixture"));
+                let db = hub.connect();
                 assert!(db.execute_batch("BEGIN IMMEDIATE").is_ok());
                 {
                     let mut close = std::pin::pin!(close_in_edit(&hub, &s, &edit));
@@ -2774,6 +3336,7 @@ pub(crate) mod tests {
                     assert!(s.lock().closed);
                 }
                 assert!(db.execute_batch("ROLLBACK").is_ok());
+                hub.close_db(db);
             } else {
                 assert!(hub.store.delete(&s.id).is_ok());
                 assert!(close_in_edit(&hub, &s, &edit).await.is_err());

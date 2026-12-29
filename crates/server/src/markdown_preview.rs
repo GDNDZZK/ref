@@ -352,6 +352,5 @@ async fn same_markdown_text_is_not_identity() {
     assert!(matches!(preview.recheck(), Err(Unbound)));
     session.lock().messages.pop();
     assert!(preview.recheck().is_ok());
-    let _ = hub.store.close();
-    let _ = std::fs::remove_dir_all(&hub.opts.data_dir);
+    drop(preview);
 }

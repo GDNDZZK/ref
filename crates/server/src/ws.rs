@@ -701,7 +701,7 @@ mod tests {
     use crate::ops::tests::{Point, Probe, Release, attach_req, fixture};
     use crate::ops::{SAVE_CONFLICT, SESSION_STOP_WAIT};
     use crate::hub::tests::load_refs;
-    use crate::ops::tests::{barrier_fixture, check_cancelled, cleanup, edits_free, history, load_state};
+    use crate::ops::tests::{barrier_fixture, check_cancelled, edits_free, history, load_state};
     use crate::api::attach_socket;
     use futures_util::{FutureExt, poll};
     use std::panic::AssertUnwindSafe;
@@ -717,7 +717,6 @@ mod tests {
 
     async fn admission_cut(stop: bool) {
         let (hub, x, y) = history().await;
-        let _cleanup = cleanup(&hub);
         let starts = hub.mcp.counts()[1];
         assert!(edits_free(&hub).await);
         assert_eq!(load_refs(&hub, &x.id), None);
@@ -792,7 +791,6 @@ mod tests {
         use tokio::io::AsyncReadExt;
         use tokio_tungstenite::tungstenite::protocol::Role;
         let (hub, x, _) = history().await;
-        let _cleanup = cleanup(&hub);
         let starts = hub.mcp.counts()[1];
         let p = Probe::install(&hub, None);
         let c = hub.add_conn();
@@ -835,7 +833,6 @@ mod tests {
 
     async fn late_install(point: Point, direct: bool) {
         let (hub, x, _) = history().await;
-        let _cleanup = cleanup(&hub);
         let starts = hub.mcp.counts()[1];
         let c = hub.add_conn();
         c.lock().hello = true;
@@ -961,7 +958,6 @@ mod tests {
 
     async fn reader_cut(id: Option<u64>) {
         let (hub, x, _) = history().await;
-        let _cleanup = cleanup(&hub);
         let starts = hub.mcp.counts()[1];
         let p = Probe::install(&hub, None);
         let guard = hub.config_files_lock.lock().await;
@@ -1373,7 +1369,6 @@ mod tests {
         use crate::session::user_message;
         use ref_proto::MessageSource::Human;
         let (hub, s, connection) = barrier_fixture(empty, text_only).await;
-        let _cleanup = cleanup(&hub);
         let db = connection; // close the trigger connection before fixture cleanup
         let base = s.lock().text_base.clone();
         let p = Probe::install(&hub, Some(Point::WatchReady));
@@ -1500,6 +1495,7 @@ mod tests {
             for peer in &peers { peer.kill.cancel(); }
             assert!(abort_and_reap(&mut task).await, "warning cleanup");
         }
+        hub.close_db(db);
         assert!(matches!(joined, Ok(Ok(()))), "warning reader did not finish normally");
         assert!(stage.is_ok(), "warning sequence");
         assert!(!p.expired.load(SeqCst));

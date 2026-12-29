@@ -329,6 +329,13 @@ impl Store {
         self.call(Cmd::Close)
     }
 
+    #[cfg(test)]
+    pub(crate) fn w3_queue_close(&self) -> Result<mpsc::Receiver<Result<(), String>>, ()> {
+        let (tx, rx) = mpsc::channel();
+        self.tx.send(Cmd::Close(tx)).map_err(|_| ())?;
+        Ok(rx)
+    }
+
     /// Wait until every queued write is committed.
     pub fn flush(&self) -> Result<(), String> {
         self.call(Cmd::Flush)
@@ -1245,6 +1252,8 @@ fn migrate(conn: &Connection) -> DbResult<()> {
 fn db_thread(data_dir: &Path, path: &Path, rx: mpsc::Receiver<Cmd>, needs_check: Arc<AtomicBool>) {
     #[cfg(test)]
     use final_probe::{Point as P, hit, observe};
+    #[cfg(test)]
+    let w3_end = w3_db::started(data_dir);
     let mut conn = match open(data_dir, path) {
         Ok(c) => Some(c),
         Err(e) => {
@@ -1266,6 +1275,11 @@ fn db_thread(data_dir: &Path, path: &Path, rx: mpsc::Receiver<Cmd>, needs_check:
             }
         }
     }
+    #[cfg(test)]
+    let w3_depot = match &opened {
+        attachments::Opened::Shared { depot: Some(d), .. } if w3_end.is_some() => Some(Arc::downgrade(d)),
+        _ => None,
+    };
     let text_only = !opened.shared();
     needs_check.store(text_only, Ordering::Release);
     if conn.as_ref().is_some_and(|db| opened.checkout(db).is_none()) {
@@ -1671,6 +1685,10 @@ fn db_thread(data_dir: &Path, path: &Path, rx: mpsc::Receiver<Cmd>, needs_check:
     drop(conn);
     drop(cache);
     drop(opened);
+    #[cfg(test)]
+    if w3_depot.is_none_or(|d| d.upgrade().is_none()) {
+        w3_db::retired(w3_end);
+    }
 }
 
 /// Never coalesce across a read, an acknowledgement, a changed base or a window shift.
@@ -3934,6 +3952,96 @@ pub(crate) mod final_probe {
     pub(crate) struct Watch(pub(crate) PathBuf, pub(crate) String);
     impl Drop for Watch {
         fn drop(&mut self) { hit(&self.0, &self.1, Point::WatchExit); }
+    }
+}
+
+// Test fixtures need the end of the resource-owning section, not a FIFO barrier,
+// a Close reply, a watcher exit or a claim that the OS thread has been joined.
+#[cfg(test)]
+pub(crate) mod w3_db {
+    use super::*;
+    use std::sync::{LazyLock, MutexGuard, TryLockError, Weak, atomic::AtomicUsize};
+    use std::time::Instant;
+
+    pub(super) struct End {
+        starts: AtomicUsize,
+        exits: AtomicUsize,
+        done: mpsc::Sender<()>,
+    }
+
+    pub(crate) struct Watch {
+        dir: PathBuf,
+        end: Arc<End>,
+        done: Mutex<mpsc::Receiver<()>>,
+    }
+
+    type Registry = HashMap<PathBuf, Weak<End>>;
+    static WATCHES: LazyLock<Mutex<Registry>> = LazyLock::new(Default::default);
+
+    // No I/O, waiting on a channel, callbacks or assertions under this lock.
+    fn registry() -> Result<MutexGuard<'static, Registry>, ()> {
+        for _ in 0..1024 {
+            match WATCHES.try_lock() {
+                Ok(g) => return Ok(g),
+                Err(TryLockError::WouldBlock) => std::thread::yield_now(),
+                Err(TryLockError::Poisoned(_)) => return Err(()),
+            }
+        }
+        Err(())
+    }
+
+    pub(crate) fn arm(dir: &Path) -> Result<Watch, ()> {
+        let dir = std::path::absolute(dir).map_err(|_| ())?;
+        let (tx, rx) = mpsc::channel();
+        let end = Arc::new(End {
+            starts: AtomicUsize::new(0), exits: AtomicUsize::new(0), done: tx,
+        });
+        let mut table = registry()?;
+        if table.contains_key(&dir) { return Err(()); }
+        table.insert(dir.clone(), Arc::downgrade(&end));
+        Ok(Watch { dir, end, done: Mutex::new(rx) })
+    }
+
+    pub(super) fn started(dir: &Path) -> Option<Arc<End>> {
+        let table = registry().ok()?;
+        let end = table.get(dir)?.upgrade()?;
+        end.starts.fetch_add(1, Ordering::SeqCst);
+        Some(end)
+    }
+
+    pub(super) fn retired(end: Option<Arc<End>>) {
+        if let Some(end) = end {
+            end.exits.fetch_add(1, Ordering::SeqCst);
+            let _ = end.done.send(());
+        }
+    }
+
+    pub(crate) fn receive_before<T>(rx: &mpsc::Receiver<T>, d: Instant) -> Result<T, ()> {
+        let now = Instant::now();
+        if now >= d { return Err(()); }
+        let value = rx.recv_timeout(d.saturating_duration_since(now)).map_err(|_| ())?;
+        (Instant::now() < d).then_some(value).ok_or(())
+    }
+
+    impl Watch {
+        pub(crate) fn wait_until(&mut self, d: Instant) -> bool {
+            let Ok(rx) = self.done.get_mut() else { return false; };
+            if receive_before(rx, d).is_err() { return false; }
+            let Ok(table) = registry() else { return false; };
+            table.get(&self.dir).is_some_and(|w| w.ptr_eq(&Arc::downgrade(&self.end)))
+                && self.end.starts.load(Ordering::SeqCst) == 1
+                && self.end.exits.load(Ordering::SeqCst) == 1 && Instant::now() < d
+        }
+    }
+
+    impl Drop for Watch {
+        fn drop(&mut self) {
+            if let Ok(mut table) = registry()
+                && table.get(&self.dir).is_some_and(|w| w.ptr_eq(&Arc::downgrade(&self.end)))
+            {
+                table.remove(&self.dir);
+            }
+        }
     }
 }
 

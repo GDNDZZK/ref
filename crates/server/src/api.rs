@@ -3331,6 +3331,9 @@ mod tests {
         f.check_return();
         assert!(result.is_err_and(|e| e.message == BUSY) && unchanged);
         assert_eq!(INGESTS.get(), 0);
+        if running {
+            assert!(crate::engine::wait_idle(&f.a, crate::ops::SESSION_STOP_WAIT).await);
+        }
     }
 
     #[tokio::test]
@@ -4594,8 +4597,6 @@ mod tests {
             images[0].size = Some(1); // outward bytes are unchanged
         }
         assert!(matches!(image.finish(), Err(e) if e.message == IMAGE_GONE && e.code.is_none()));
-        let _ = hub.store.close();
-        let _ = std::fs::remove_dir_all(&hub.opts.data_dir);
     }
 
     #[tokio::test]
