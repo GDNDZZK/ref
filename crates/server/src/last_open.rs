@@ -215,6 +215,8 @@ impl LastOpen {
 /// stored sessions cannot be read, nothing is tracked and the lock is given up: writing the
 /// file then would drop the sessions the next start should offer.
 pub async fn start(hub: &Arc<Hub>) {
+    let Ok(_edit) = hub.update.session_edit() else { return };
+    if hub.shutdown.is_cancelled() || !hub.update.last_open_allowed() { return; }
     let Some(state_dir) = hub.opts.state_dir.as_deref() else {
         return;
     };
@@ -239,6 +241,7 @@ pub async fn start(hub: &Arc<Hub>) {
         .await
         .map_err(|e| e.to_string())
         .flatten();
+    if hub.shutdown.is_cancelled() || !hub.update.last_open_allowed() { return; }
     match infos {
         Ok(infos) => hub.last_open.install(hub, claimed, path, file, infos),
         Err(e) => tracing::warn!(
@@ -250,6 +253,9 @@ pub async fn start(hub: &Arc<Hub>) {
 /// `Request::AnswerRestore`: restores the offered sessions (`accept`) or drops the offer. A
 /// session that cannot be restored is listed in `failed` and does not affect the others.
 pub(crate) async fn answer(hub: &Arc<Hub>, accept: bool) -> Result<Value, ApiError> {
+    if hub.shutdown.is_cancelled() || !hub.update.last_open_allowed() {
+        return Err(ApiError::from("Stopped sessions cannot be restored until the update handoff is verified."));
+    }
     let Some(offer) = hub.last_open.take_offer(accept) else {
         return Err(ApiError::coded(ERR_NO_RESTORE_OFFER, NOTHING_TO_RESTORE));
     };
@@ -889,6 +895,75 @@ mod tests {
         let expected = vec![(left.id.clone(), true), (live.id.clone(), false)];
         assert_eq!(offered(&next), expected);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn failed_update_never_offers_stopped_copy() {
+        for (leaf, hold_reader) in [(None, true), (Some("update-resume.claimed"), false),
+            (Some("update-resume.pending"), false), (Some("update-resume.json"), false)]
+        {
+            let dir = temp_dir("blocked-update");
+            let hub = hub_in(&dir);
+            let s = stored_session(&hub, &dir).await;
+            let call = new_message(Role::Assistant, MessageSource::Human, vec![running_tool()]);
+            let mid = call.id.clone();
+            s.lock().messages.push(call);
+            save(&hub, &s);
+            let running = || hub.store.load(&s.id).unwrap().messages.iter().any(|m| m.id == mid
+                && matches!(m.parts.as_slice(), [Part::Tool { state: ToolState::Running, .. }]));
+            assert!(running());
+            let kind = if hold_reader { ResumeKind::Continue } else {
+                ResumeKind::Reprompt { wait_kind: "question".into(), detail: "confirm".into() }
+            };
+            leave_file(&dir, &[(&s.id, kind)]);
+            let state = dir.join("state");
+            let old = std::fs::read(file_path(&dir)).unwrap();
+            if let Some(leaf) = leaf {
+                std::fs::write(state.join(leaf), b"invalid").unwrap();
+            } else {
+                write_resume(&state, &UpdateResume {
+                    created_at_ms: now_ms(), updated_from: "1".into(), updated_to: ref_proto::APP_VERSION.into(),
+                    sessions: vec![SuspendedSession { id: s.id.clone(), queue: vec![], kind: ResumeKind::Continue }],
+                    pending_update_tool: None,
+                }).unwrap();
+            }
+            let conn = frontend(&hub);
+            let edit = hold_reader.then(|| hub.update.session_edit().unwrap());
+            restore_after_update(&hub).await;
+            drop(edit);
+            start(&hub).await;
+            assert!(!hub.update.last_open_allowed() && offer_of(&hub).is_none());
+            assert!(lock(&hub.last_open.tracker).is_none());
+            assert!(crate::api::handle(&hub, &conn, Request::AnswerRestore { accept: true }).await.is_err());
+            assert!(restore_frames(&conn).is_empty() && hub.session(&s.id).is_none());
+            assert!(std::fs::read(file_path(&dir)).unwrap() == old && running());
+            assert!(state.join(leaf.unwrap_or("update-resume.json")).exists());
+            hub.store.close().unwrap();
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn missed_restore_does_not_consume_an_existing_offer() {
+        let dir = temp_dir("existing-offer");
+        let hub = hub_in(&dir);
+        let s = stored_session(&hub, &dir).await;
+        leave_file(&dir, &[(&s.id, ResumeKind::Continue)]);
+        restore_after_update(&hub).await; // no update files
+        start(&hub).await;
+        let old = std::fs::read(file_path(&dir)).unwrap();
+        assert!(offer_of(&hub).is_some());
+        let _edit = hub.update.session_edit().unwrap();
+        restore_after_update(&hub).await;
+        for accept in [true, false] {
+            assert!(answer(&hub, accept).await.is_err());
+            assert!(offer_of(&hub).is_some() && hub.session(&s.id).is_none());
+            assert!(std::fs::read(file_path(&dir)).unwrap() == old);
+        }
+        drop(_edit);
+        hub.store.close().unwrap();
+        drop(hub);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]

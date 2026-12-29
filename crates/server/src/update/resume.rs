@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use crate::util::lock;
+use super::RestoreNotice;
 
 use ref_proto::{Message, MessageSource, SessionStatus, ToolState};
 use serde::{Deserialize, Serialize};
@@ -1580,7 +1581,9 @@ fn install_queue(hub: &Arc<Hub>, session: &Arc<Session>, entry: &SuspendedSessio
 pub(crate) async fn load_suspended(hub: &Arc<Hub>, entry: SuspendedSession)
     -> Result<(Arc<Session>, ResumeKind), String> {
     // The last-open path carries no capability. Attachment queues require Claimed.
-    if hub.update.quarantined.load(Ordering::Acquire) || !entry.queue.iter().all(attachments::valid_import) {
+    if hub.shutdown.is_cancelled() || !hub.update.last_open_allowed()
+        || !entry.queue.iter().all(attachments::valid_import)
+    {
         return Err(SLOT_ERROR.into());
     }
     let session = preflight_session(hub, &entry).await?;
@@ -1650,37 +1653,79 @@ impl Incoming {
     }
 }
 
+enum Admission {
+    Owner(Arc<RestoreOwner>),
+    Other,
+    Missed,
+    Blocked,
+}
+
 struct RestoreOwner {
     hub: Arc<Hub>,
     _edit: Arc<tokio::sync::OwnedRwLockWriteGuard<()>>,
+    // Fields drop in declaration order. Keep the tail alive until after
+    // releasing the write ticket; nobody upgrades its weak reference.
+    _tail: Arc<()>,
     recovery: Arc<Recovery>,
     id: Arc<()>,
     settled: AtomicBool,
 }
 
 impl RestoreOwner {
-    fn begin(hub: &Arc<Hub>) -> Option<Arc<Self>> {
+    fn blocked(hub: &Hub) -> bool {
+        hub.shutdown.is_cancelled() || hub.update.departing.load(Ordering::Acquire)
+            || hub.update.quarantined.load(Ordering::Acquire)
+    }
+
+    fn begin(hub: &Arc<Hub>) -> Admission {
         let update = &hub.update;
-        let edit = update.begin_handoff().ok()?;
-        if hub.shutdown.is_cancelled() || lock(&update.recovery).is_some() {
-            return None;
-        }
+        let epoch = {
+            let state = lock(&update.state);
+            if Self::blocked(hub) { return Admission::Blocked; }
+            if state.restore_id.is_some() || state.restore_tail.strong_count() != 0 {
+                return Admission::Other;
+            }
+            state.restore_epoch.clone()
+        };
+        let edit = update.begin_handoff().ok();
+        Self::admit(hub, epoch, edit)
+    }
+
+    fn admit(hub: &Arc<Hub>, epoch: Arc<()>, edit: Option<tokio::sync::OwnedRwLockWriteGuard<()>>) -> Admission {
+        let update = &hub.update;
+        let occupied = lock(&update.recovery).is_some();
         let id = Arc::new(());
+        let tail = Arc::new(());
         {
             let mut state = lock(&update.state);
-            // Managed startup can preset restoring, but never restore_id.
-            if state.restore_id.is_some() || super::UpdateManager::is_busy_phase(state.phase)
+            if Self::blocked(hub) { return Admission::Blocked; }
+            if state.restore_id.is_some() || state.restore_tail.strong_count() != 0
+                || !Arc::ptr_eq(&epoch, &state.restore_epoch)
+            {
+                return Admission::Other;
+            }
+            if occupied {
+                update.quarantined.store(true, Ordering::Release);
+                return Admission::Blocked;
+            }
+            // A managed startup preset is not an owner. Only a real task
+            // or a failed ticket acquisition prevents this generation.
+            if edit.is_none() || super::UpdateManager::is_busy_phase(state.phase)
                 || state.phase == ref_proto::UpdatePhase::Checking
             {
-                return None;
+                state.restore_notice = Some(RestoreNotice::Missed);
+                return Admission::Missed;
             }
+            state.restore_epoch = Arc::new(());
+            state.restore_tail = Arc::downgrade(&tail);
             state.restoring = true;
             state.restore_id = Some(id.clone());
         }
         let recovery = Arc::new(Recovery::default());
         *lock(&update.recovery) = Some(recovery.clone());
-        Some(Arc::new(Self {
-            hub: hub.clone(), _edit: Arc::new(edit), recovery, id, settled: AtomicBool::new(false),
+        Admission::Owner(Arc::new(Self {
+            hub: hub.clone(), _edit: Arc::new(edit.expect("admitted with write ticket")),
+            _tail: tail, recovery, id, settled: AtomicBool::new(false),
         }))
     }
 
@@ -1733,10 +1778,12 @@ impl RestoreOwner {
                 update.quarantined.store(true, Ordering::Release);
                 return;
             }
-            if pending || !complete {
+            if pending {
                 state.phase = ref_proto::UpdatePhase::Error;
                 state.error = Some(SLOT_ERROR.into());
             }
+            state.restore_notice = (!pending && !complete).then_some(RestoreNotice::Before);
+            state.restore_epoch = Arc::new(());
             state.restore_id = None;
             state.restoring = false;
         }
@@ -1760,7 +1807,19 @@ impl Drop for RestoreOwner {
 /// Managed startup publishes its instance first: the helper cannot provide
 /// restart feedback until it has verified that exact instance.
 pub async fn restore_after_update(hub: &Arc<Hub>) {
-    let Some(owner) = RestoreOwner::begin(hub) else { return };
+    let owner = match RestoreOwner::begin(hub) {
+        Admission::Owner(owner) => owner,
+        Admission::Other => return,
+        Admission::Missed => {
+            tracing::warn!("update handoff not inspected: restore admission busy");
+            hub.broadcast_update_status(&hub.update.status_for(true));
+            return;
+        }
+        Admission::Blocked => {
+            tracing::warn!("update restore blocked");
+            return;
+        }
+    };
     // The public waiter can detach, but cannot orphan a blocking claim.
     if tokio::spawn(async move {
         let complete = restore_owned(owner.clone()).await.is_ok();
@@ -2521,7 +2580,8 @@ mod tests {
             wait.recv_timeout(WAIT)?;
             Ok(())
         });
-        let mut task = tokio::spawn(restore_owned(RestoreOwner::begin(&hub).unwrap()));
+        let Admission::Owner(owner) = RestoreOwner::begin(&hub) else { panic!("not admitted") };
+        let mut task = tokio::spawn(restore_owned(owner));
         tokio::select! {
             r = rx => r.unwrap(),
             _ = &mut task => panic!("no removal"),
@@ -2551,7 +2611,7 @@ mod tests {
         session.lock().messages.push(msg);
         hub.store.save(session.persisted());
         hub.store.flush().unwrap();
-        let owner = RestoreOwner::begin(&hub).unwrap();
+        let Admission::Owner(owner) = RestoreOwner::begin(&hub) else { panic!("not admitted") };
         let mut slot = PortableSlot::open(&dir, false).unwrap().unwrap();
         slot.step = hub.update.claim_step.clone();
         let claim = slot.claim(ref_proto::now_ms(), Some(&hub.store), &owner).unwrap().0.unwrap();
@@ -2596,22 +2656,61 @@ mod tests {
 
     #[tokio::test]
     async fn only_the_restore_owner_may_release_startup() {
-        let dir = temp_dir("startup");
+        for preset in [false, true] {
+            let dir = temp_dir("startup");
+            let hub = receiver(&dir);
+            write_resume(&dir, &pair(ref_proto::now_ms()).0).unwrap();
+            let edit = hub.update.session_edit().unwrap();
+            lock(&hub.update.state).restoring = preset;
+            let watch = hub.update.subscribe_status();
+            restore_after_update(&hub).await;
+            assert!(hub.update.is_busy() && resume_path(&dir).exists());
+            assert_eq!(lock(&hub.update.state).restoring, preset);
+            assert_eq!(hub.update.session_edit().is_err(), preset);
+            drop(edit);
+            assert!(lock(&hub.update.recovery).is_none() && !hub.update.last_open_allowed());
+            assert!(calls(&hub, IoPoint::BeforeCall).is_empty());
+            for status in [hub.update.status_for(true), hub.update.status_for(false),
+                watch.borrow().clone(), hub.update.subscribe_status().borrow().clone()]
+            {
+                assert_eq!(status.phase, UpdatePhase::Error);
+                assert!(status.error.as_deref() == Some(SLOT_ERROR));
+                assert!(!status.can_apply_update && status.cannot_apply_reason.as_deref() == Some(SLOT_ERROR));
+            }
+            // Explicit library retry only; releasing a reader never starts one.
+            restore_after_update(&hub).await;
+            assert!(hub.update.last_open_allowed() && !resume_path(&dir).exists());
+            assert!(lock(&hub.update.recovery).is_none() && !hub.update.is_busy());
+            assert!(hub.update.status_for(true).just_updated_from.as_deref() == Some("1"));
+            hub.store.close().unwrap();
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn admission_loser_cannot_overwrite_owner() {
+        let dir = temp_dir("loser");
         let hub = receiver(&dir);
-        write_resume(&dir, &pair(ref_proto::now_ms()).0).unwrap();
-        let edit = hub.update.session_edit().unwrap();
-        lock(&hub.update.state).restoring = true;
-        restore_after_update(&hub).await;
-        assert!(hub.update.is_busy() && resume_path(&dir).exists());
-        drop(edit);
-        let owner = RestoreOwner::begin(&hub).unwrap();
+        let (a, r) = pair(ref_proto::now_ms());
+        write_resume(&dir, &a).unwrap();
+        write_result(&dir, &r).unwrap();
+        let stale = lock(&hub.update.state).restore_epoch.clone();
+        let read = hub.update.session_edit().unwrap();
+        let failed = hub.update.begin_handoff().ok();
+        assert!(failed.is_none());
+        drop(read);
+        let Admission::Owner(owner) = RestoreOwner::begin(&hub) else { panic!("not admitted") };
         restore_after_update(&hub).await;
         assert!(owner.check().is_ok() && resume_path(&dir).exists());
+        assert!(lock(&hub.update.state).restore_notice.is_none());
+        restore_owned(owner.clone()).await.unwrap();
         owner.finish(true);
+        assert!(matches!(RestoreOwner::begin(&hub), Admission::Other));
         drop(owner);
-        restore_after_update(&hub).await;
-        assert!(!hub.update.is_busy() && !resume_path(&dir).exists());
-        assert!(lock(&hub.update.recovery).is_none());
+        assert!(matches!(RestoreOwner::admit(&hub, stale, failed), Admission::Other));
+        assert!(hub.update.last_open_allowed() && lock(&hub.update.recovery).is_none());
+        assert!(hub.update.status_for(true).error.as_deref() == Some(r.error.as_str()));
+        assert_eq!(calls(&hub, IoPoint::ReturnedOk), [SlotOp::Rename, SlotOp::Feedback, SlotOp::Claimed]);
         hub.store.close().unwrap();
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -3062,12 +3161,20 @@ mod tests {
         })
         .unwrap();
         assert!(waiting.lock().queue.is_empty());
-        for entry in snapshot.commit().sessions {
+        let entries = snapshot.commit().sessions;
+        assert!(load_suspended(&hub, entries[0].clone()).await.is_err());
+        assert!(waiting.lock().queue.is_empty());
+        crate::ops::shutdown_all(&hub).await;
+        hub.store.close().expect("close departing store");
+        let hub = receiver(&dir);
+        let waiting = test_session("ses_b", &cwd, SessionStatus::Idle, vec![]);
+        hub.insert_session(waiting.clone());
+        for entry in entries {
             load_suspended(&hub, entry).await.unwrap();
         }
         assert!(hub.session(&caller.id).is_none());
         assert_eq!(waiting.lock().queue.len(), 1);
-        assert_eq!(waiting.lock().queue.front().unwrap().id, message.id);
+        assert!(waiting.lock().queue.front().unwrap().id == message.id);
         crate::ops::shutdown_all(&hub).await;
         hub.store.close().expect("close test session store");
         std::fs::remove_dir_all(dir).unwrap();
@@ -3314,7 +3421,7 @@ mod tests {
     {
         let root = temp_dir("managed-reader");
         let hub = receiver(&root);
-        let owner = RestoreOwner::begin(&hub).context(SLOT_ERROR)?;
+        let Admission::Owner(owner) = RestoreOwner::begin(&hub) else { anyhow::bail!(SLOT_ERROR) };
         let result = claim_managed(dir, identity, last, None, &owner).await;
         owner.finish(result.is_ok());
         hub.store.close().map_err(anyhow::Error::msg)?;
@@ -3353,7 +3460,7 @@ mod tests {
         drop((body, report));
         let root = temp_dir("managed-loss");
         let hub = receiver(&root);
-        let owner = RestoreOwner::begin(&hub).context(SLOT_ERROR)?;
+        let Admission::Owner(owner) = RestoreOwner::begin(&hub) else { anyhow::bail!(SLOT_ERROR) };
         hub.update.claim_step.arm(Step::FeedbackRemoved, || anyhow::bail!("lost report reply"));
         assert!(claim_managed(&dir, &identity, &last, None, &owner).await.is_err());
         drop(owner); // no finish: the independent task lost its result
