@@ -675,11 +675,10 @@ QCoro::Task<Result<QJsonObject>> ServerClient::request(QJsonObject body)
 void ServerClient::onTextMessage(const QString& text)
 {
 	m_silence.restart();
-	QJsonParseError parseError;
-	const QJsonDocument document = QJsonDocument::fromJson(text.toUtf8(), &parseError);
+	const QJsonDocument document = QJsonDocument::fromJson(text.toUtf8());
 	if(!document.isObject())
 	{
-		qCWarning(lcClient) << "frame is not a JSON object:" << parseError.errorString();
+		qCWarning(lcClient) << "frame is not a JSON object";
 		return;
 	}
 
@@ -719,7 +718,7 @@ void ServerClient::onTextMessage(const QString& text)
 	if(!frame)
 	{
 		// A newer backend may send frames this client does not know; they are not an error.
-		qCWarning(lcClient) << (frame.error().unknown ? "ignoring frame:" : "malformed frame:") << frame.error().message;
+		qCWarning(lcClient) << (frame.error().unknown ? "ignoring unknown frame" : "malformed frame");
 		return;
 	}
 	emit frameReceived(*frame);
@@ -753,7 +752,7 @@ void ServerClient::complete(quint64 id, Result<QJsonObject> result)
 	ResponseAwaiter* awaiter = m_pending.take(id);
 	if(awaiter == nullptr)
 	{
-		qCDebug(lcClient) << "response to no request" << id;
+		qCDebug(lcClient) << "response to no request";
 		return;
 	}
 	awaiter->result = std::move(result);
