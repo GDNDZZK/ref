@@ -1098,11 +1098,25 @@ function Test-Preflight {
 }
 
 function Test-PathDependencies {
+    function Assert-ToolsDependency([string] $Expected) {
+        $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey("$testKey\Environment")
+        try {
+            if ($key.GetValueNames() -contains 'TOOLSDIR') { throw 'Unexpected user override' }
+        } finally { $key.Dispose() }
+        $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey("$testKey\Machine")
+        try {
+            if ($key.GetValueNames() -contains 'Path' -or $key.GetValueKind('TOOLSDIR') -ne 'String' -or
+                $key.GetValue('TOOLSDIR') -cne $Expected) { throw 'Unexpected machine dependency' }
+        } finally { $key.Dispose() }
+    }
+
     $parent = "$root\dependencies"
     $app = "$parent\ref"
     $install = $silent + @("/ROOT=$parent", '/REFPATH=yes')
     $machine = "HKCU:\$testKey\Machine"
     $user = "HKCU:\$testKey\Environment"
+    $shadow = Get-ItemSnapshot "$root\shadow\ref.cmd"
+    $late = "$root\late-tools"
     Set-TestPath Machine $null
     Set-TestPath Environment '%TOOLSDIR%' ExpandString
     $before = Read-UserPath
@@ -1111,22 +1125,38 @@ function Test-PathDependencies {
         $env:TOOLSDIR = "$app\.ref-setup\bin"
         Set-ItemProperty $machine TOOLSDIR "$root\shadow"
         Invoke-SetupCase $offline $install $anyFailure
-        Assert-UserPath $before (Read-UserPath) @()
+        Assert-NoEntries '' $before
+        if (Test-Path -LiteralPath $app) { throw 'Machine shadow left a target' }
+
         Set-ItemProperty $machine TOOLSDIR "$root\desktop"
         Set-ItemProperty $user TOOLSDIR "$root\shadow"
-        Invoke-SetupCase $offline $install $anyFailure
-        Assert-UserPath $before (Read-UserPath) @()
-        Remove-ItemProperty $user TOOLSDIR
-        New-Item -Type File -Force "$root\late-tools\ref.cmd" | Out-Null
+        try {
+            Invoke-SetupCase $offline $install $anyFailure
+            Assert-NoEntries '' $before
+            if (Test-Path -LiteralPath $app) { throw 'User shadow left a target' }
+        } finally { Remove-ItemProperty $user TOOLSDIR }
+
+        New-Item -Type File -Force "$late\ref.cmd" | Out-Null
+        $lateShadow = Get-ItemSnapshot "$late\ref.cmd"
         Set-ItemProperty "HKCU:\$testKey" PathFailure late-tools
+        Assert-UserPath @{ Raw = '%TOOLSDIR%'; Kind = 'ExpandString' } (Read-UserPath) @()
+        Assert-ToolsDependency "$root\desktop"
+        if ((Test-Path $fixtureKey) -or (Test-Path -LiteralPath $app)) { throw 'Expected a fresh target' }
         Invoke-SetupCase $offline $install 20
-        Assert-UserPath $before (Read-UserPath) @()
+        Assert-ToolsDependency $late
+        Assert-NoEntries $app $before
+        Invoke-Probe "$app\ref-gui.exe" '--report' 42 | Out-Null
+
         Uninstall-Test $app
-        Assert-UserPath $before (Read-UserPath) @()
+        Assert-NoEntries '' $before
+        if ($shadow -cne (Get-ItemSnapshot "$root\shadow\ref.cmd") -or
+            $lateShadow -cne (Get-ItemSnapshot "$late\ref.cmd")) { throw 'Changed shadow commands' }
+    } finally {
+        $env:TOOLSDIR = $original
         Remove-ItemProperty $machine TOOLSDIR
         Set-ItemProperty "HKCU:\$testKey" PathFailure ''
         Set-TestPath Environment $null
-    } finally { $env:TOOLSDIR = $original }
+    }
 }
 
 function Test-DisplayDrift([string] $App) {
