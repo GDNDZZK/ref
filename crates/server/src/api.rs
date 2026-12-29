@@ -1866,6 +1866,7 @@ async fn get_image(
     let lookup = || image_binding(hub, session.as_ref(), &session_id, mid, &image_id);
     let binding = lookup().await?;
     let (_, image, prompt) = &binding;
+    let uploaded = *prompt && image.is_stub();
     let resolved = if !*prompt {
         None
     } else if projected_unavailable(&hub.store, image).await {
@@ -1890,6 +1891,10 @@ async fn get_image(
             ImageData::new(original.mime, original.data)
         }
     };
+    if uploaded {
+        let resource = if observer { "observer-v1" } else { "original-v1" };
+        return Ok(json!({ "image": image, "resource": resource }));
+    }
     Ok(json!({ "image": image }))
 }
 
