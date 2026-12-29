@@ -618,13 +618,13 @@ std::optional<ReleaseCut> releaseCut(const ScopeIndex& index, const QSet<QString
 // entire other spelling can work. With only Removes, try the shortest legal prefix
 // that would not hit a retained operation; it covers every more specific such target.
 bool possibleExtras(const ScopeIndex& index, const ReleaseCut& priorCut, const ReleaseCut& nextCut,
-                    const QSet<QStringList>& groups, const QStringList& extra, qsizetype hiddenTargets,
-                    const proto::ResetTarget& target, const OrderedJsonObject& baseline)
+                    const PathSide& live, const QSet<QStringList>& groups, const QStringList& extra,
+                    qsizetype hiddenTargets, const proto::ResetTarget& target, const OrderedJsonObject& baseline)
 {
 	const QSet<QStringList> drafts(target.draftPaths.cbegin(), target.draftPaths.cend());
 	const auto available = [&](const QStringList& path) {
 		return !drafts.contains(path) && !touches(priorCut.released, path) && !touches(nextCut.kept, path)
-			&& wholeSlot(path, baseline, index);
+			&& !touches(live, path) && wholeSlot(path, baseline, index);
 	};
 	qsizetype hidden = 0;
 	QSet<QStringList> reverse;
@@ -1197,14 +1197,19 @@ std::optional<ConfigEditorController::ResetCheck> ConfigEditorController::extraR
 	}
 	for(const auto& group : std::as_const(groups))
 	{
-		if(touches(nextCut->kept, group))
+		if(touches(nextCut->kept, group) || touches(*live, group))
 		{
 			return std::nullopt;
 		}
 	}
 	for(auto it = index.paths.cbegin(); it != index.paths.cend(); ++it)
 	{
-		if(!previous.contains(it.key()) && drafts.contains(*it))
+		// A newly released path was hit by this selection. Older releases can be re-edited.
+		if(previous.contains(it.key()))
+		{
+			continue;
+		}
+		if(drafts.contains(*it) || (released.contains(it.key()) && touches(*live, *it)))
 		{
 			return std::nullopt;
 		}
@@ -1254,8 +1259,8 @@ std::optional<ConfigEditorController::ResetCheck> ConfigEditorController::extraR
 			unexplained.append(id);
 		}
 	}
-	if(!unexplained.isEmpty() && !possibleExtras(index, *priorCut, *nextCut, groups, unexplained, hiddenTargets,
-	                                            target, m_baselineRoot))
+	if(!unexplained.isEmpty() && !possibleExtras(index, *priorCut, *nextCut, *live, groups, unexplained,
+	                                            hiddenTargets, target, m_baselineRoot))
 	{
 		return std::nullopt;
 	}
