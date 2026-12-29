@@ -2008,6 +2008,14 @@ fn valid_sessions(frame: &Value, sid: Option<&str>, final_info: Option<&Value>) 
     }
 }
 
+fn batch_sessions(frame: &Value, sid: Option<&str>, ids: &[u64], empty_open: bool) -> bool {
+    if !valid_sessions(frame, sid, None) {
+        return false;
+    }
+    !frame["sessions"].as_array().unwrap().is_empty()
+        || (empty_open && matches!((sid, ids), (None, [2]) | (Some(_), [6] | [7] | [15])))
+}
+
 fn valid_notice(frame: &Value, sid: &str, ids: &[u64]) -> bool {
     let fields = frame.as_object().map(|o| o.len());
     if frame["kind"] == "history_changed" {
@@ -2144,6 +2152,7 @@ struct V8<'a> {
     socket: HistorySocket,
     hub: &'a ref_server::Hub,
     sid: Option<String>,
+    empty_open: bool,
     received_image: Option<Instant>,
     sent: Option<(&'a str, &'a ref_proto::ImageData)>,
 }
@@ -2210,6 +2219,7 @@ impl V8<'_> {
         }
         let mut replies: [Option<Value>; N] = [const { None }; N];
         let mut events = Vec::new();
+        let mut saw_closed = false;
         let mut deadline = Instant::now() + STEP_TIMEOUT;
         while replies.iter().any(Option::is_none) {
             let text = before(deadline, async {
@@ -2227,13 +2237,22 @@ impl V8<'_> {
             let fields = frame.as_object().unwrap().len();
             if frame["kind"] != "response" {
                 if frame["kind"] == "sessions" {
-                    assert!(valid_sessions(&frame, self.sid.as_deref(), None));
+                    assert!(batch_sessions(&frame, self.sid.as_deref(), &ids, self.empty_open));
+                    self.empty_open = false;
                     if let Some(id) = frame["sessions"][0]["id"].as_str() {
                         self.sid.get_or_insert_with(|| id.to_owned());
                     }
                 } else {
                     assert!(valid_notice(&frame, self.sid.as_deref().unwrap(), &ids));
-                    if frame["event"]["type"] == "queue" {
+                    if frame["event"]["type"] == "closed" {
+                        // Closed precedes removal. One debounced empty list may
+                        // follow during close, list_history or the reload itself.
+                        assert!(!saw_closed, "duplicate history close");
+                        saw_closed = true;
+                        self.empty_open = true;
+                    } else if ids.as_slice() == [15] && frame["event"]["type"] == "info" {
+                        self.empty_open = false;
+                    } else if frame["event"]["type"] == "queue" {
                         assert!(events.is_empty());
                         eprintln!("v8 {path:?} queue bytes={bytes}");
                         events.push(frame);
@@ -2303,6 +2322,13 @@ impl V8<'_> {
             }
             eprintln!("v8 {path:?} response id={id} bytes={bytes}");
             assert!(replies[index].replace(result).is_none());
+            // Hello queues its list after its reply. Don't close an unused
+            // removal window on replies 6 or 7: only a reload fences it.
+            match id {
+                1 => self.empty_open = true,
+                2 | 15 => self.empty_open = false,
+                _ => {}
+            }
             if let [None, Some(queued), Some(page)] = replies.as_slice()
                 && let Some(resume) = release.take()
             {
@@ -2416,6 +2442,7 @@ async fn history_round(path: HistoryPath) {
         socket,
         hub: &running.hub,
         sid: None,
+        empty_open: false,
         received_image: None,
         sent: None,
     };
@@ -2424,9 +2451,11 @@ async fn history_round(path: HistoryPath) {
         "op":"hello", "id":1, "client":"ref-web-test", "cwd":cwd, "version":8
     });
     assert_eq!(client.rpc(hello).await["protocol"], 8);
+    assert!(client.empty_open);
     let created = client
         .rpc(json!({"id":2,"op":"create_session","cwd":cwd}))
         .await;
+    assert!(!client.empty_open);
     let sid = created["session"]["id"].as_str().unwrap();
     let sessions = client.rpc(json!({"id":3,"op":"list_sessions"})).await;
     assert_eq!(sessions["sessions"].as_array().unwrap().len(), 1);
@@ -2464,6 +2493,7 @@ async fn history_round(path: HistoryPath) {
         let mut open = attach.clone();
         open["id"] = (if reopened { 15 } else { 4 }).into();
         let attached = client.rpc(open).await;
+        assert!(!client.empty_open);
         let snapshot = &attached["snapshot"];
         assert!(valid_snapshot(snapshot, sid, &expected, &json!([])));
         drop(attached);
@@ -2639,8 +2669,27 @@ async fn v8_history_queue_and_restored_input() {
     let tail = |v: &Value| valid_sessions(v, Some("s"), Some(&info));
     assert!(tail(&sessions));
     let empty = json!({"kind":"sessions","sessions":[]});
-    assert!(valid_sessions(&empty, None, None) && !tail(&empty));
-    assert!(!tail(&json!({"kind":"sessions","sessions":[info,info]})));
+    assert!(!tail(&empty));
+    let sid = Some("s");
+    assert!(batch_sessions(&empty, None, &[2], true));
+    assert!(!batch_sessions(&empty, None, &[2], false));
+    assert!(!batch_sessions(&empty, None, &[1], true));
+    assert!(!batch_sessions(&empty, sid, &[2], true));
+    for id in [6, 7, 15] {
+        assert!(batch_sessions(&empty, sid, &[id], true));
+        assert!(!batch_sessions(&empty, sid, &[id], false));
+        assert!(!batch_sessions(&empty, None, &[id], true));
+    }
+    for id in [3, 4, 16, 17, 12, 18, 10, 13, 11, 14] {
+        assert!(!batch_sessions(&empty, sid, &[id], true));
+    }
+    assert!(!batch_sessions(&empty, sid, &[8, 9, 5], true));
+    assert!(!batch_sessions(&empty, sid, &[6, 7], true));
+    assert!(batch_sessions(&sessions, None, &[2], true));
+    assert!(batch_sessions(&sessions, sid, &[14], false));
+    assert!(!batch_sessions(&sessions, Some("other"), &[15], true));
+    let double = json!({"kind":"sessions","sessions":[info,info]});
+    assert!(!batch_sessions(&double, sid, &[15], true) && !tail(&double));
     for (key, value) in [("id", json!("other")), ("attached", json!(0)), ("data", json!(1))] {
         let mut wrong = sessions.clone();
         wrong["sessions"][0][key] = value;
@@ -2654,6 +2703,7 @@ async fn v8_history_queue_and_restored_input() {
         assert!(check(&close, false) == Some(true) && check(&close, true) == Some(true));
         assert!(check(&notice, false) == Some(false) && check(&notice, true).is_none());
         for bad in [
+            Event::Text(empty.to_string()),
             Event::Text(json!({"kind":"response","id":8}).to_string()),
             Event::Text(json!({"kind":"response","id":14}).to_string()),
             Event::Binary(vec![]),
@@ -2681,11 +2731,13 @@ async fn v8_history_queue_and_restored_input() {
     assert!(!valid_notice(&changed, "s", &[6]));
     for (id, event) in [
         (6, json!({"type":"closed"})),
+        (15, json!({"type":"info","info":info})),
         (11, json!({"type":"info","info":info})),
         (11, json!({"type":"reset","messages":[],"more_before":false,"total_messages":0,"start_seq":0})),
     ] {
         let mut frame = json!({"kind":"event","session_id":"s","event":event});
         assert!(valid_notice(&frame, "s", &[id]));
+        assert!(!valid_notice(&frame, "other", &[id]));
         frame["event"]["extra"] = json!(b);
         assert!(!valid_notice(&frame, "s", &[id]));
     }
