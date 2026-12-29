@@ -337,6 +337,8 @@ fn emit_barrier_conflict(hub: &Hub, sid: &str) {
 }
 
 fn watch_text_conflict(hub: &Arc<Hub>, s: &Arc<Session>) {
+    #[cfg(test)]
+    if let Some(p) = hub.w3_probe.get() { p.hit(Point::WatchEnter); }
     let base = s.lock().text_base.clone();
     let notice = base.wait_conflict();
     let shutdown = hub.shutdown.clone();
@@ -514,6 +516,8 @@ async fn get_or_load_in(
 
 /// Queue an (incremental) save of the session; sessions that never had a message are skipped.
 pub fn persist(hub: &Hub, s: &Session) {
+    #[cfg(test)]
+    if let Some(p) = hub.w3_probe.get() { p.hit(Point::PersistEnter); }
     persist_locked(hub, s, &s.lock(), false);
 }
 
@@ -972,6 +976,8 @@ pub(crate) fn apply_reloaded_config(
     st: &mut crate::session::SessionState,
     new_cfg: Config,
 ) -> (bool, bool) {
+    #[cfg(test)]
+    if let Some(p) = hub.w3_probe.get() { p.hit(Point::ApplyEnter); }
     let old_info = st.info.clone();
     let old_explicit = st.model_explicit;
     let mut switched_from = None;
@@ -1127,7 +1133,8 @@ pub(crate) mod tests {
     #[derive(Clone, Copy, PartialEq, Eq)]
     pub(crate) enum Point {
         DbResult, ConfigWait, ConfigWork, WorkerDone, Installed, Applied, Watched, Started,
-        Saving, Viewed, WatchReady, ConfigSkipped, Candidate, OtherWinner, Notified, WatchDone,
+        Saving, Viewed, WatchReady, ConfigSkipped, Candidate, OtherWinner, Notified,
+        ApplyEnter, WatchEnter, PersistEnter, WatchDone,
     }
 
     pub(crate) struct Probe {
@@ -1178,6 +1185,11 @@ pub(crate) mod tests {
         pub(crate) fn initializations(&self) -> [usize; 5] {
             [Point::Installed, Point::Applied, Point::Watched, Point::Started, Point::Saving]
                 .map(|p| self.count(p))
+        }
+
+        // Calls across threads, independent of the winner's post-call markers.
+        fn entries(&self) -> [usize; 3] {
+            [Point::ApplyEnter, Point::WatchEnter, Point::PersistEnter].map(|p| self.count(p))
         }
 
         pub(crate) async fn reached(&self, point: Point, n: usize) {
@@ -1236,6 +1248,7 @@ pub(crate) mod tests {
         use ref_proto::ServerFrame;
         assert!(!p.expired.load(SeqCst));
         assert_eq!(p.initializations(), [0; 5]);
+        assert_eq!(p.entries(), [0; 3]);
         assert_eq!(p.count(Point::Viewed), 0);
         assert_eq!(hub.mcp.counts()[1], starts);
         assert!(hub.session(&x.id).is_none());
@@ -2592,6 +2605,7 @@ pub(crate) mod tests {
             }
             assert_eq!(p.count(Point::WorkerDone), 2 * loads);
             assert_eq!(p.initializations(), [installs; 5]);
+            assert_eq!(p.entries(), [installs; 3]);
             assert_eq!(p.count(Point::Notified), installs);
             assert_eq!(hub.mcp.counts()[1], starts + installs);
             assert_eq!(p.count(Point::OtherWinner), other);
@@ -2675,6 +2689,7 @@ pub(crate) mod tests {
         assert!(saved.messages.len() == 1 && saved.messages[0].id == x.lock().messages[0].id);
         assert!(saved.messages[0].raw_text() == "keep");
         assert!(!winner.lock().text_base.conflicted());
+        check_counts(2, 1, usize::from(!cancel));
     }
 
     #[test]
@@ -2685,6 +2700,55 @@ pub(crate) mod tests {
 
     #[test]
     fn killed_install_loser_keeps_attach_winner() { run_install_race(true, true); }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn entry_probe_counts_independent_calls() {
+        let (hub, s) = fixture(false).await;
+        let (other, t) = fixture(false).await;
+        let p = Probe::install(&hub, None);
+        let q = Probe::install(&other, None);
+        let check = |expected: [usize; 3]| {
+            assert_eq!(p.entries(), expected);
+            assert_eq!(p.initializations(), [0; 5]);
+        };
+        let apply_same = |h: &Arc<Hub>, session: &Session| {
+            let mut st = session.lock();
+            let cfg = (*st.cfg).clone();
+            assert_eq!(apply_reloaded_config(h, &mut st, cfg), (false, false));
+        };
+        check([0; 3]);
+        apply_same(&hub, &s);
+        check([1, 0, 0]);
+        watch_text_conflict(&hub, &s);
+        check([1, 1, 0]);
+        persist(&hub, &s);
+        check([1; 3]);
+
+        assert_eq!(q.entries(), [0; 3]);
+        apply_same(&other, &t);
+        watch_text_conflict(&other, &t);
+        persist(&other, &t);
+        assert_eq!(q.entries(), [1; 3]);
+        check([1; 3]);
+
+        apply_same(&hub, &s);
+        check([2, 1, 1]);
+        watch_text_conflict(&hub, &s);
+        check([2, 2, 1]);
+        let (h, session) = (Arc::clone(&hub), s.clone());
+        let mark = hub.task();
+        let mut worker = tokio::spawn(async move {
+            persist(&h, &session);
+            std::thread::current().id()
+        });
+        let thread = join_driver(&mut worker, mark, &hub.owner.clock, || {}).await;
+        assert!(thread != std::thread::current().id());
+        check([2; 3]);
+        assert_eq!(q.entries(), [1; 3]);
+        assert_eq!(q.initializations(), [0; 5]);
+        assert!(hub.store.flush().is_ok() && other.store.flush().is_ok());
+        assert!(!s.lock().text_base.conflicted() && !t.lock().text_base.conflicted());
+    }
 
     async fn attach_cut(point: &'static str, change: &str) {
         let (hub, x, y) = history().await;
