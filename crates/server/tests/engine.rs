@@ -4259,11 +4259,39 @@ fn internal_clean(mut value: Value, history: &F2History<'_>, needles: &[String])
         && private_violation(&value.to_string(), needles).is_none()
 }
 
+// Only optional control leaves may be inserted. The caller pins the row and
+// part to the already verified fixture; never synthesize a missing container.
+fn with_control_leaf(base: &Value, parent: &str, key: &str, replacement: Value) -> Option<Value> {
+    let rows = base.get("messages")?.as_array()?;
+    let mut copy = base.clone();
+    let target = copy.pointer_mut(parent)?;
+    match key {
+        "error" if parent == "/messages/0" && rows.len() > 1 => {
+            serde_json::from_value::<ref_proto::Message>(target.clone()).ok()?;
+        }
+        "name" | "meta" => {
+            let (row, index) = parent.strip_prefix("/messages/")?.split_once("/parts/")?;
+            let parts = rows.get(row.parse::<usize>().ok()?)?.get("parts")?.as_array()?;
+            let index = index.parse::<usize>().ok()?;
+            let part = serde_json::from_value::<Part>(parts.get(index)?.clone()).ok()?;
+            match (key, &part) {
+                ("name", Part::Image { .. }) if index == 1 => {}
+                ("meta", Part::Tool { images, .. }) if shot_done(&part) && images.len() == 1 => {}
+                _ => return None,
+            }
+        }
+        _ => return None,
+    }
+    target.as_object_mut()?.insert(key.into(), replacement);
+    Some(copy)
+}
+
 fn check_internal(value: &Value, history: &F2History<'_>, needles: &[String]) {
     let clean = |v| internal_clean(v, history, needles);
     assert!(clean(value.clone()), "private material or invalid image in internal history");
     let rows = value["messages"].as_array().expect("missing rows");
-    assert!(rows.iter().rev().skip(1).all(|row| row["error"].is_null()), "nonterminal error");
+    let prior_clean = |rows: &[Value]| rows.iter().rev().skip(1).all(|row| row["error"].is_null());
+    assert!(prior_clean(rows), "nonterminal error");
     let Some((id, path, img)) = history.slot() else { return };
     let i = rows.iter().position(|m| m["id"] == id).expect("missing image row");
     let reject = |path: &str, replacement: Value| {
@@ -4275,6 +4303,9 @@ fn check_internal(value: &Value, history: &F2History<'_>, needles: &[String]) {
     let leaf = if matches!(history, F2History::New(..)) { "id" } else { "data" };
     let key = format!("{row}{path}/{leaf}");
     let material = value.pointer(&key).expect("missing control leaf").clone();
+    let mut missing = value.clone();
+    let slot = missing.pointer_mut(&format!("{row}{path}")).unwrap().as_object_mut().unwrap();
+    assert!(slot.remove(leaf).is_some() && !clean(missing), "missing image leaf");
     let mut wrong = material.as_str().expect("missing image value").to_owned();
     let at = if leaf == "id" { "blob:v1:".len() } else { wrong.len() / 2 };
     let digit = if wrong.as_bytes()[at] == b'0' { "1" } else { "0" };
@@ -4297,23 +4328,59 @@ fn check_internal(value: &Value, history: &F2History<'_>, needles: &[String]) {
         "type":"image", "mime":img.mime, "data":"unrelated"
     }));
     assert!(!clean(copied), "extra image slot");
+
+    let optional = |parent: &str, key: &str, leaks: &[Value]| {
+        let path = format!("{parent}/{key}");
+        let inject = |base: &Value, replacement: &Value| {
+            let copy = with_control_leaf(base, parent, key, replacement.clone())
+                .expect("invalid optional control parent");
+            assert!(copy.pointer(&path) == Some(replacement), "optional control not written");
+            copy
+        };
+        let mut absent = value.clone();
+        let object = absent.pointer_mut(parent).unwrap().as_object_mut().unwrap();
+        object.remove(key);
+        assert!(absent.pointer(&path).is_none(), "optional control still present");
+        let null = inject(value, &Value::Null);
+        for base in [value, &absent, &null] {
+            // internal_clean parses every Message while validating the slots.
+            assert!(clean(base.clone()), "invalid optional control base");
+            let harmless = inject(base, &json!("harmless"));
+            if key == "error" {
+                assert!(!prior_clean(harmless["messages"].as_array().unwrap()), "nonterminal error gate");
+            }
+            assert!(clean(harmless), "harmless optional control");
+            for leak in leaks {
+                let bad = inject(base, leak);
+                assert!(image_slots_ok(&mut bad["messages"].clone(), history, false), "broken control slots");
+                assert!(!clean(bad), "optional material accepted");
+            }
+        }
+        assert!(with_control_leaf(value, "/missing", key, Value::Null).is_none());
+        assert!(with_control_leaf(value, parent, "unexpected", Value::Null).is_none());
+        let mut wrong = value.clone();
+        for invalid in [Value::Null, json!({"type":"text", "text":"wrong parent"})] {
+            *wrong.pointer_mut(parent).unwrap() = invalid;
+            assert!(with_control_leaf(&wrong, parent, key, Value::Null).is_none());
+        }
+    };
     match history {
         F2History::New(..) | F2History::Legacy(..) => {
-            reject(&format!("{row}{path}/name"), material);
+            optional(&format!("{row}{path}"), "name", &[material]);
             let mut moved = value.clone();
             moved["messages"][i]["parts"].as_array_mut().unwrap().swap(0, 1);
             assert!(!clean(moved), "misplaced image");
         }
         F2History::Tool(_, index, _) => {
-            reject(&format!("{row}/parts/{index}/meta"), material);
+            optional(&format!("{row}/parts/{index}"), "meta", &[material]);
         }
         _ => {}
     }
     if rows.len() > 1 {
         let uri = needles.iter().find(|n| n.starts_with("file:///")).expect("missing URI control");
-        for leak in [uri.clone(), uri.replace("file:///", "file%3A%2F%2F%2F"), img.data[..16].into()] {
-            reject("/messages/0/error", json!(leak));
-        }
+        optional("/messages/0", "error", &[
+            json!(uri), json!(uri.replace("file:///", "file%3A%2F%2F%2F")), json!(&img.data[..16]),
+        ]);
     }
 }
 
@@ -4454,15 +4521,24 @@ async fn until_list(
 }
 
 #[derive(Clone, Copy, PartialEq)]
+enum ReadRole {
+    OldAttached,
+    NotifyOnly,
+    BeforeAttach,
+    Reattached,
+}
+
+#[derive(Clone, Copy, PartialEq)]
 enum F2Stream {
     RetryNotes,
     Notes,
     Attached,
-    Readback,
+    Readback(ReadRole),
 }
 
 fn frames_ok(frames: &[ServerFrame], stream: F2Stream, case: &F2Case<'_>) -> bool {
     use F2Stream::*;
+    use ReadRole::*;
 
     if private_violation(&json!(frames).to_string(), case.needles).is_some() {
         return false;
@@ -4473,12 +4549,18 @@ fn frames_ok(frames: &[ServerFrame], stream: F2Stream, case: &F2Case<'_>) -> boo
     enum List {
         Initial,
         Retrying,
-        Resumed,
+        ResumedCompact,
+        ResumedBusy,
         FailedBusy,
         FailedIdle,
     }
+    let readback = matches!(stream, Readback(_));
     let mut list = List::Initial;
     let mut retry_info = false;
+    let mut compact_info = false;
+    let mut busy_info = false;
+    let mut closed = false;
+    let mut history_seen = false;
     let mut terminal = false;
     let mut idle_info = false;
     let final_info = |info: &ref_proto::SessionInfo| {
@@ -4492,8 +4574,11 @@ fn frames_ok(frames: &[ServerFrame], stream: F2Stream, case: &F2Case<'_>) -> boo
                     return false;
                 }
                 match (stream, event) {
-                    (Readback, SessionEvent::Closed) => {}
-                    (Readback, SessionEvent::Info { info }) if final_info(info) => {
+                    (Readback(OldAttached), SessionEvent::Closed) if !closed => closed = true,
+                    (Readback(OldAttached | Reattached), SessionEvent::Info { info })
+                        if !closed && final_info(info) =>
+                    {
+                        idle_info = true;
                         mask_diagnostic(&mut value, "/event/info/last_error", case.end);
                     }
                     (Attached, event) => {
@@ -4513,6 +4598,11 @@ fn frames_ok(frames: &[ServerFrame], stream: F2Stream, case: &F2Case<'_>) -> boo
                                         return false;
                                     }
                                     retry_info = true;
+                                } else if retry_info && !terminal {
+                                    // Earlier (pre-retry) Info cannot authorize recovery.
+                                    // Keep both witnesses as snapshots may arrive late.
+                                    compact_info |= info.status == SessionStatus::Compacting;
+                                    busy_info |= info.status == SessionStatus::Busy;
                                 }
                                 idle_info |= final_info(info);
                             }
@@ -4543,10 +4633,11 @@ fn frames_ok(frames: &[ServerFrame], stream: F2Stream, case: &F2Case<'_>) -> boo
                     if rows.next().is_some() {
                         return false;
                     }
-                    if stream == Readback {
+                    if readback {
                         if !final_info(info) {
                             return false;
                         }
+                        mask_diagnostic(&mut value["sessions"][i], "/last_error", case.end);
                     } else if let Some(error) = info.last_error.as_deref() {
                         if !terminal || error != case.end {
                             return false;
@@ -4559,29 +4650,46 @@ fn frames_ok(frames: &[ServerFrame], stream: F2Stream, case: &F2Case<'_>) -> boo
                     } else if matches!(list, List::FailedBusy | List::FailedIdle) {
                         return false;
                     } else if matches!(info.status, SessionStatus::Retrying { .. }) {
-                        if Some(&info.status) != case.retry || list == List::Resumed
+                        if Some(&info.status) != case.retry
+                            || !matches!(list, List::Initial | List::Retrying)
                             || (stream == Attached && !retry_info)
                         {
                             return false;
                         }
                         list = List::Retrying;
-                    } else if list == List::Retrying {
-                        list = List::Resumed;
+                    } else if list != List::Initial {
+                        list = match info.status {
+                            SessionStatus::Compacting
+                                if case.note.is_some() && matches!(list, List::Retrying | List::ResumedCompact)
+                                    && (stream != Attached || compact_info) =>
+                            {
+                                List::ResumedCompact
+                            }
+                            SessionStatus::Busy if stream != Attached || busy_info => List::ResumedBusy,
+                            _ => return false,
+                        };
                     }
-                    mask_info(&mut value["sessions"][i], info, Some(case.end), case.retry);
-                } else if stream != Readback {
+                    if !readback {
+                        mask_info(&mut value["sessions"][i], info, Some(case.end), case.retry);
+                    }
+                } else if !readback {
                     return false;
                 }
             }
-            ServerFrame::HistoryChanged {
-                change: Some(ref_proto::HistoryChange::Upserted { session }), ..
-            } if stream == Readback => {
-                if !final_info(session) {
+            ServerFrame::HistoryChanged { change, .. } if readback => {
+                let Some(ref_proto::HistoryChange::Upserted { session }) = change else {
+                    return false;
+                };
+                if history_seen || stream == Readback(Reattached)
+                    || (stream == Readback(OldAttached) && !closed)
+                    || !final_info(session) || session.live || session.attached != 0
+                    || session.closed_at.is_none()
+                {
                     return false;
                 }
+                history_seen = true;
                 mask_diagnostic(&mut value, "/change/session/last_error", case.end);
             }
-            ServerFrame::HistoryChanged { .. } if stream == Readback => return false,
             _ => {}
         }
         if !diagnostic_free(&value) {
@@ -4591,7 +4699,9 @@ fn frames_ok(frames: &[ServerFrame], stream: F2Stream, case: &F2Case<'_>) -> boo
     match stream {
         RetryNotes => list == List::Retrying,
         Notes | Attached => terminal && list == List::FailedIdle,
-        Readback => true,
+        Readback(OldAttached) => closed,
+        Readback(Reattached) => idle_info,
+        Readback(NotifyOnly | BeforeAttach) => true,
     }
 }
 
@@ -4629,9 +4739,9 @@ async fn terminal_frames(
     (attached, prefix)
 }
 
-fn check_readback(conn: &Conn, case: &F2Case<'_>) {
+fn check_readback(conn: &Conn, role: ReadRole, case: &F2Case<'_>) {
     let frames = checked_drain(conn);
-    assert!(frames_ok(&frames, F2Stream::Readback, case), "invalid readback frames");
+    assert!(frames_ok(&frames, F2Stream::Readback(role), case), "invalid readback frames");
 }
 
 async fn reopen_f2(
@@ -4643,9 +4753,9 @@ async fn reopen_f2(
     history: &F2History<'_>,
 ) {
     check_reopen(hub, s, case.end, case.needles, Some(history)).await;
-    // Close/re-attach can be coalesced. Inspect what's present, not a new barrier.
-    check_readback(conn, case);
-    check_readback(notes, case);
+    // Lists may coalesce across Close/Attach; the old subscription ends at Closed.
+    check_readback(conn, ReadRole::OldAttached, case);
+    check_readback(notes, ReadRole::NotifyOnly, case);
 }
 
 fn check_notes(conn: &Conn, expected: &[(NotifyKind, Option<&str>)], needles: &[String]) {
@@ -4747,6 +4857,10 @@ async fn check_reopen(
     mask_diagnostic(&mut stored, "/info/last_error", expected);
     mask_last_assistant(&mut stored["messages"], &id, expected);
     assert!(diagnostic_free(&stored), "private material in readback");
+    let readback = f2.map(|_| F2Case { sid: &s.id, end: expected, retry: None, note: None, needles });
+    if let Some(case) = &readback {
+        check_readback(&conn, ReadRole::BeforeAttach, case);
+    }
     let mut snapshot = call(hub, &conn, attach_request(s, None)).await;
     assert_private(&snapshot.to_string(), needles);
     if let Some(history) = f2 {
@@ -4775,9 +4889,8 @@ async fn check_reopen(
     }
     mask_last_assistant(&mut page["messages"], &id, expected);
     assert!(diagnostic_free(&page), "private material in page");
-    if f2.is_some() {
-        let case = F2Case { sid: &s.id, end: expected, retry: None, note: None, needles };
-        check_readback(&conn, &case);
+    if let Some(case) = &readback {
+        check_readback(&conn, ReadRole::Reattached, case);
     }
 }
 
@@ -5352,9 +5465,198 @@ fn check_order_controls(
         copy.insert(at, frame);
         assert!(!a_ok(&copy), "attached order control");
     }
-    let readback = |frames: &[ServerFrame]| frames_ok(frames, F2Stream::Readback, case);
-    assert!(readback(&[list(idle), a[idle].clone()]));
-    assert!(!readback(&[list(retry)]) && !readback(std::slice::from_ref(notify)));
+
+    // Replay the same late samples with and without the real notification
+    // prefix. Only these copies stop at the first exact retry snapshot.
+    let first = notes.iter().position(|frame| matches!(frame, ServerFrame::Sessions { sessions }
+        if sessions.iter().any(|info| info.id == case.sid && info.last_error.is_none()
+            && Some(&info.status) == case.retry))).expect("missing retry prefix");
+    let prefix = &notes[..=first];
+    assert!(frames_ok(prefix, F2Stream::RetryNotes, case), "invalid retry prefix");
+    let prefixed = [prefix, n.as_slice()].concat();
+    let resumed_busy = evs.iter().enumerate().find_map(|(i, event)| match event {
+        SessionEvent::Info { info } if i > retry && info.status == SessionStatus::Busy
+            && info.last_error.is_none() => Some(i),
+        _ => None,
+    }).expect("missing busy recovery");
+    let mut recoveries = vec![resumed_busy];
+    if case.note.is_some() {
+        recoveries.push(resumed);
+    }
+    for &at in &recoveries {
+        let mut early = a.clone();
+        let sample = early.remove(evs.len());
+        early.insert(retry + 1, sample);
+        early.insert(at + 2, list(at));
+        assert!(a_ok(&early), "recovery after info");
+        early.swap(at + 1, at + 2);
+        assert!(!a_ok(&early), "recovery before info");
+    }
+    for (stream, base) in [
+        (F2Stream::Notes, &n),
+        (F2Stream::Notes, &prefixed),
+        (F2Stream::Attached, &a),
+    ] {
+        // All synchronous events have already arrived, but the FIFO of
+        // snapshots is still at Retrying. A debounce may skip any steps.
+        let accepts = |extra: &[ServerFrame]| {
+            let mut frames = base[..base.len() - 1].to_vec();
+            frames.extend_from_slice(extra);
+            frames.push(list(idle));
+            frames_ok(&frames, stream, case)
+        };
+        assert!(accepts(&[]) && accepts(&[list(retry)]), "direct retry failure");
+        assert!(accepts(std::slice::from_ref(&busy)) && accepts(&[list(idle)]), "terminal samples");
+        assert!(!accepts(&[list(idle), busy.clone()]), "busy after idle failure");
+        for failed in [busy.clone(), list(idle)] {
+            assert!(!accepts(&[failed, list(resumed_busy)]), "lost terminal error");
+        }
+        for &at in &recoveries {
+            assert!(accepts(&[list(at)]), "late recovery");
+            assert!(accepts(&[list(at), list(at)]), "repeated recovery");
+            assert!(accepts(&[list(at), list(resumed_busy), busy.clone()]), "busy failure");
+            assert!(!accepts(&[list(at), list(retry)]), "retry after recovery");
+            let mut invalid = vec![
+                SessionStatus::Idle, SessionStatus::Running,
+                SessionStatus::WaitingPermission, SessionStatus::WaitingQuestion,
+            ];
+            if case.note.is_none() {
+                invalid.push(SessionStatus::Compacting);
+            }
+            for status in invalid {
+                let mut bad = list(at);
+                let ServerFrame::Sessions { sessions } = &mut bad else { unreachable!() };
+                sessions[0].status = status;
+                assert!(!accepts(std::slice::from_ref(&bad)), "invalid first recovery");
+                assert!(!accepts(&[list(at), bad]), "invalid later recovery");
+            }
+        }
+        if case.note.is_some() {
+            assert!(accepts(&[list(resumed), list(resumed_busy)]));
+            assert!(!accepts(&[list(resumed_busy), list(resumed)]), "compacting after busy");
+        }
+    }
+
+    use ReadRole::*;
+    use ref_proto::HistoryChange;
+    let info = a[idle].clone();
+    let closed = ServerFrame::Event { session_id: case.sid.into(), event: SessionEvent::Closed };
+    let SessionEvent::Info { info: final_info } = &evs[idle] else { unreachable!() };
+    let mut session = final_info.clone();
+    session.live = false;
+    session.attached = 0;
+    session.closed_at = Some(session.updated_at);
+    let history = ServerFrame::HistoryChanged {
+        change: Some(HistoryChange::Upserted { session }), total: None,
+    };
+    for role in [OldAttached, NotifyOnly, BeforeAttach, Reattached] {
+        let readback = |frames: &[ServerFrame]| frames_ok(frames, F2Stream::Readback(role), case);
+        let base = match role {
+            OldAttached => vec![info.clone(), closed.clone(), history.clone()],
+            NotifyOnly | BeforeAttach => vec![history.clone()],
+            Reattached => vec![info.clone()],
+        };
+        assert!(readback(&base), "readback fixture");
+        let appended = |frame: ServerFrame| {
+            let mut copy = base.clone();
+            copy.push(frame);
+            readback(&copy)
+        };
+        match role {
+            OldAttached => {
+                assert!(readback(std::slice::from_ref(&closed)));
+                assert!(readback(&base[..2]) && !readback(&base[..1]), "missing closed");
+                assert!(!readback(&[closed.clone(), closed.clone()]), "duplicate closed");
+                let mut moved = base.clone();
+                moved.swap(0, 1);
+                assert!(!readback(&moved), "info after closed");
+                moved = base.clone();
+                moved.swap(1, 2);
+                assert!(!readback(&moved), "history before closed");
+            }
+            NotifyOnly | BeforeAttach => {
+                assert!(readback(&[]));
+                assert!(!readback(std::slice::from_ref(&closed)), "unsubscribed closed");
+                assert!(!readback(std::slice::from_ref(&info)), "unsubscribed info");
+                assert!(!appended(info.clone()), "unsubscribed info");
+            }
+            Reattached => {
+                assert!(readback(&[list(idle), info.clone()]) && appended(info.clone()));
+                assert!(!readback(&[list(idle)]), "missing reattached info");
+            }
+        }
+        assert!(!appended(closed.clone()), "unexpected closed");
+        assert!(!appended(history.clone()), "unexpected history");
+        assert!(!appended(notify.clone()) && !appended(list(retry)), "readback retry or notify");
+        let mut interleaved = base.clone();
+        interleaved.insert(0, list(idle));
+        interleaved.insert(1, ServerFrame::Sessions { sessions: vec![] });
+        interleaved.push(list(idle));
+        assert!(readback(&interleaved), "late readback lists");
+        let mut duplicate = list(idle);
+        let ServerFrame::Sessions { sessions } = &mut duplicate else { unreachable!() };
+        sessions.push(final_info.clone());
+        assert!(!appended(duplicate), "duplicate target session");
+        let toast = |text: &str| ServerFrame::Toast { level: ref_proto::ToastLevel::Info, text: text.into() };
+        assert!(appended(toast("ok")) && !appended(toast("file:///")), "readback private tail");
+
+        // Perturb a single authorized frame, not a batch already missing a
+        // required event. A wrong inner list id alone means an absent sid.
+        for (i, frame) in interleaved.iter().enumerate() {
+            let reject = |bad: ServerFrame| {
+                let mut frames = interleaved.clone();
+                frames[i] = bad;
+                assert!(!readback(&frames), "invalid readback frame");
+            };
+            if let ServerFrame::Event { event, .. } = frame {
+                reject(ServerFrame::Event { session_id: format!("{}x", case.sid), event: event.clone() });
+                if matches!(event, SessionEvent::Closed) {
+                    continue;
+                }
+            }
+            if let ServerFrame::HistoryChanged { change, .. } = frame {
+                for other in [None, Some(HistoryChange::Reload)] {
+                    reject(ServerFrame::HistoryChanged { change: other, total: None });
+                }
+                let Some(HistoryChange::Upserted { session }) = change else { unreachable!() };
+                for bad in [
+                    ref_proto::SessionInfo { live: true, ..session.clone() },
+                    ref_proto::SessionInfo { attached: 1, ..session.clone() },
+                    ref_proto::SessionInfo { closed_at: None, ..session.clone() },
+                ] {
+                    reject(ServerFrame::HistoryChanged {
+                        change: Some(HistoryChange::Upserted { session: bad }), total: None,
+                    });
+                }
+            }
+            if matches!(frame, ServerFrame::Sessions { sessions } if sessions.is_empty()) {
+                continue;
+            }
+            let modified = |change: &dyn Fn(&mut ref_proto::SessionInfo)| {
+                let mut bad = frame.clone();
+                let target = match &mut bad {
+                    ServerFrame::Event { event: SessionEvent::Info { info }, .. } => info,
+                    ServerFrame::HistoryChanged {
+                        change: Some(HistoryChange::Upserted { session }), ..
+                    } => session,
+                    ServerFrame::Sessions { sessions } => &mut sessions[0],
+                    _ => unreachable!(),
+                };
+                change(target);
+                bad
+            };
+            if !matches!(frame, ServerFrame::Sessions { .. }) {
+                reject(modified(&|info| info.id.push('x')));
+            }
+            reject(modified(&|info| info.status = SessionStatus::Busy));
+            reject(modified(&|info| info.last_error = None));
+            reject(modified(&|info| info.last_error = Some("wrong".into())));
+            reject(modified(&|info| info.title = DIAG_END.into()));
+            let mut same = interleaved.clone();
+            same[i] = modified(&|info| info.title = case.end.into());
+            assert!(readback(&same) != case.end.contains(DIAG_PREFIX), "same-text title");
+        }
+    }
 }
 
 fn check_terminal(
