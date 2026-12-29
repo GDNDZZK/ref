@@ -303,3 +303,55 @@ fn authorize(cfg: &Config, agent: &str, tool: &str, subject: &str) -> Result<()>
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[tokio::test]
+async fn same_markdown_text_is_not_identity() {
+    let (hub, session) = crate::ops::tests::fixture(false).await;
+    let conn = hub.add_conn();
+    {
+        let mut c = conn.lock();
+        c.hello = true;
+        c.frontend = true;
+        c.watch.insert(session.id.clone());
+    }
+    let text = "![](fixture.png)";
+    let mut msg = crate::session::user_message(ref_proto::MessageSource::Human, text.into(), vec![]);
+    msg.role = Role::Assistant;
+    msg.time_end = Some(msg.time);
+    let binding = {
+        let mut st = session.lock();
+        st.messages = vec![msg.clone()];
+        Binding {
+            hub: hub.clone(), conn, session: session.clone(), mid: msg.id.clone(), part: 0,
+            cfg: st.cfg.clone(), cwd: st.info.cwd.clone(), agent: st.info.agent.clone(),
+        }
+    };
+    let preview = Preview { binding, text: text.into() };
+    assert!(preview.recheck().is_ok());
+    crate::ops::persist(&hub, &session);
+    assert!(hub.store.flush().is_ok());
+    session.lock().window_start_seq = 1;
+    assert!(matches!(preview.recheck(), Err(Unbound)));
+    session.lock().messages.clear();
+    assert!(preview.recheck().is_ok());
+    session.lock().queue.push_back(msg.clone());
+    assert!(matches!(preview.recheck(), Err(Unbound)));
+    {
+        let mut st = session.lock();
+        st.queue.clear();
+        st.handoff_queue = Some(vec![msg.clone()].into());
+    }
+    assert!(matches!(preview.recheck(), Err(Unbound)));
+    {
+        let mut st = session.lock();
+        st.handoff_queue = None;
+        st.window_start_seq = 0;
+        st.messages = vec![msg.clone(), msg];
+    }
+    assert!(matches!(preview.recheck(), Err(Unbound)));
+    session.lock().messages.pop();
+    assert!(preview.recheck().is_ok());
+    let _ = hub.store.close();
+    let _ = std::fs::remove_dir_all(&hub.opts.data_dir);
+}
