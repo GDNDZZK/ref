@@ -1287,6 +1287,70 @@ describe('ChatSession', () => {
     }
   })
 
+  it.each([true, false])(
+    'decode guards use only their own generation (stored only: %s)',
+    async (storedOnly: boolean): Promise<void> => {
+      const { session, api } = setup()
+      const prose = assistantMessage('m', [textPart('![](a)')], { time_end: 1 })
+      api.attach.mockResolvedValue(snapshot([pictureMessage('u'), prose]))
+      const stored = 'u:1:0'
+      const preview = markdownImageId('m', 0, 'a')
+      const getImage = vi.fn((_sid: string, id: string) => Promise.resolve(link(id === stored ? '1' : '2')))
+      Object.assign(api, { getImage })
+      const loadPreview = () => session.markdownImageUrl('m', 0, 'a')
+      try {
+        await session.attach(true)
+        const { generation, imageGeneration, previewGeneration } = session
+        expect(imageGeneration).toBe(previewGeneration)
+        const [url, markdown] = await Promise.all([session.imageUrl(stored), loadPreview()])
+        expect(Boolean(url && markdown && url !== markdown)).toBe(true)
+        const caches = (hasStored: boolean, hasPreview: boolean) => {
+          expect(session.storedUrl(stored) === (hasStored ? url : undefined)).toBe(true)
+          expect(session.previewUrl(preview) === (hasPreview ? markdown : undefined)).toBe(true)
+          expect(session.storedError(stored) === undefined && session.previewError(preview) === undefined).toBe(true)
+        }
+        caches(true, true)
+        expect(getImage.mock.calls.length).toBe(2)
+        if (storedOnly) session.invalidateStoredImages()
+        else session.invalidateImagePreviews()
+        expect(session.generation).toBe(generation)
+        expect(session.imageGeneration).toBe(imageGeneration + (storedOnly ? 1 : 0))
+        expect(session.previewGeneration).toBe(previewGeneration + (storedOnly ? 0 : 1))
+        expect(session.imageGeneration !== session.previewGeneration).toBe(true)
+        caches(!storedOnly, storedOnly)
+        if (storedOnly) expect((await session.imageUrl(stored)) === url).toBe(true)
+        else expect((await loadPreview()) === markdown).toBe(true)
+        expect(getImage.mock.calls.length).toBe(3)
+        expect(getImage.mock.calls[2]?.[1] === (storedOnly ? stored : preview)).toBe(true)
+        caches(true, true)
+
+        // The stale generation is still current for the other kind of picture.
+        if (storedOnly) session.storedFailed(stored, url, imageGeneration)
+        else session.previewDecodeFailed(preview, markdown, previewGeneration)
+        caches(true, true)
+        if (storedOnly) {
+          session.storedFailed(stored, url, session.imageGeneration)
+          expect(session.storedUrl(stored) === undefined).toBe(true)
+          expect(session.storedError(stored)).toBe('preview_unavailable')
+          expect(session.previewUrl(preview) === markdown && session.previewError(preview) === undefined).toBe(true)
+          session.previewDecodeFailed(preview, markdown, previewGeneration)
+        } else {
+          session.previewDecodeFailed(preview, markdown, session.previewGeneration)
+          expect(session.previewUrl(preview) === undefined).toBe(true)
+          expect(session.previewError(preview)).toBe('preview_unavailable')
+          expect(session.storedUrl(stored) === url && session.storedError(stored) === undefined).toBe(true)
+          session.storedFailed(stored, url, imageGeneration)
+        }
+        expect(session.storedUrl(stored) === undefined && session.previewUrl(preview) === undefined).toBe(true)
+        expect(session.storedError(stored)).toBe('preview_unavailable')
+        expect(session.previewError(preview)).toBe('preview_unavailable')
+        expect(getImage.mock.calls.length).toBe(3)
+      } finally {
+        session.dispose()
+      }
+    },
+  )
+
   it('rejects a late response on reset and ignores stale errors on the same URL after resync', async (): Promise<void> => {
     const { api, session } = setup()
     const late = pendingLink()
