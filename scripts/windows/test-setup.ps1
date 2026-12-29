@@ -19,6 +19,52 @@ $script:isccFormat = 'Fixture error stage=compile tool=ISCC class={0} exit={1} f
 $script:isccFrame = 'Fixture error stage=compile tool=ISCC ' +
     'class=(start-failed|read-failed|timeout|stop-failed|empty|unrecognized|warning|option|identifier|type|syntax|directive|compiler) ' +
     'exit=(none|-?[0-9]{1,10}) file=(unknown|ref\.iss|user-path\.iss|portable-git\.iss) line=([0-9]{1,6})'
+$script:gitOutcomeFormat = 'Fixture error stage=git case={0} expected={1} actual={2}'
+$script:gitLogFormat = 'Fixture error stage=git case={0} verified={1} timeout={2} publish={3} rollback={4}'
+$script:gitControlPhases = 'select|stage|source|slice|reopen|root|extract|progress|progress-none|progress-zero|progress-end|progress-both|progress-nomax|progress-nomax-zero|progress-nomax-end|progress-nomax-both|progress-range|bind|digest|scripts|verify|init|post|release|bind-info|bind-attributes|bind-links|bind-pin-open|bind-pin-id|bind-dir-stream|bind-file-stream|bind-dir-data|bind-stream-name|bind-stream-next|bind-stream-end|bind-return|bind-fold-call|bind-long-find|bind-long-read|bind-long-compare|bind-long-mismatch|bind-component|bind-tail|bind-chars|bind-reserved|bind-device|bind-name|bind-reparse|bind-list-limit|bind-fold|bind-duplicate|bind-add|bind-first|bind-next|bind-size|bind-high|bind-grow|bind-sort|bind-shift|bind-store|bind-list|bind-rel|bind-rel-limit|bind-item-limit|bind-path|bind-open|bind-record|bind-debit|bind-hash|bind-pin|bind-array|bind-count'
+$script:gitPublishPhases = & {
+    $access = 'attributes|links|pin-type|pin-id|pin-probe|dir-stream|stream-name|stream-next|long-name'
+    $names = 'component|tail|control-char|reserved|device|port|reparse|list-limit|duplicate'
+    $empty = 'empty-stat|nonempty'
+    $size = 'size-high|size-budget'
+    $tree = "$access|$names|$size|rel-limit|item-limit"
+    $inventory = "$tree|record-rel|record-id|record-type|record-links|record-size|record-hash|record-stamp|inventory-count"
+    $parents = 'root-id|parent-index|parent-id|parent-type'
+
+    $diff = '(?:same|(?:global|caller|stage|tree|pin|dir)-(?:empty|changed))'
+    $volume = 'volume-(?:fixture|query|terminator|prefix|digit|drive-type)'
+    $node = 'redir|denied|not-ready|sharing|lock|parameter|invalid-name|too-long|not-directory|delete-pending|other|reparse|offline|both|type'
+    $nodes = "missing-(?:parent|leaf)-(?:file|path)|unknown-(?:drive-(?:file|path|$node)|(?:parent|leaf)-(?:$node))"
+    $leftProbe = "left-pin-probe-(?:$diff-unknown-input-format|" +
+        "(?:$diff|volume-(?:empty|changed))-unknown-$volume|" +
+        "(?:$diff|(?:volume|node)-(?:empty|changed))-(?:$nodes))"
+
+    'pub-(?:' +
+        "prepare-(?:$inventory|$empty|original-id|root-create|root-recheck)|" +
+        "mkdir-(?:$access|$names|$empty|$parents|dir-create|dir-recheck)|" +
+        "move-(?:$access|$size|$parents|seek|rename-length|file-type|file-id|file-stamp|file-links|file-size|file-hash)|" +
+        "$leftProbe|" +
+        "(?:left|again)-(?:$tree|left-short|left-type|left-rel|left-id|left-extra)|" +
+        "final-(?:$inventory)|" +
+        "verify-(?:$inventory|required|post-bat|post-index|post-type|post-size|post-hash))"
+}
+$script:gitPrepCases = 'init:none|post:none|extract-cancel:(?:none|source)|extract:source|' +
+    'before-bind:(?:hidden|empty|post|bat|missing|content|stream|hardlink|junction)|' +
+    'bad-tree:none|before-init:(?:replace|case-source|source)|after-init:dll'
+$script:gitMoveCases = 'publish:none|before-move:(?:source|target)|' +
+    'after-move:(?:source|target|moved|case-source)'
+$script:gitVerifiedCases = 'control:none|undo:(?:source|target|moved|case-target)'
+$script:gitUnverifiedCases = "$script:gitPrepCases|$script:gitMoveCases"
+$script:gitOutcomeFrame = 'Fixture error stage=git case=(?:' +
+    "(?<case>$script:gitPrepCases) expected=(?<expected>7) actual=(?<actual>0|20|21|inno-other|other)|" +
+    "(?<case>$script:gitVerifiedCases|$script:gitMoveCases) expected=(?<expected>20) actual=(?<actual>0|7|21|inno-other|other)|" +
+    "(?<case>control:none) expected=(?<expected>20) actual=(?<actual>7) phase=(?<phase>$script:gitControlPhases)|" +
+    "(?:(?<case>$script:gitVerifiedCases) verified=(?<verified>0) timeout=(?<timeout>0)|" +
+    "(?<case>$script:gitUnverifiedCases) verified=(?<verified>1) timeout=(?<timeout>0)|" +
+    "(?<case>$script:gitVerifiedCases|$script:gitUnverifiedCases) verified=(?<verified>[01]) timeout=(?<timeout>1)) " +
+    'publish=(?<publish>select|bound|absent|unsafe|partial|timeout|other) rollback=(?<rollback>outer|both|file|dir|notice|none)|' +
+    '(?<case>control:none) verified=(?<verified>0) timeout=(?<timeout>0) publish=(?<publish>unsafe) ' +
+    "rollback=(?<rollback>outer|both|file|dir|notice|none) phase=(?<phase>$script:gitPublishPhases))"
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $testKey = 'Software\GDNDZZK.ref.Test'
@@ -28,6 +74,16 @@ $anyFailure = -1
 $mode = if ($EvidenceOnly) { 'evidence' } else { 'offline' }
 if ($Setup -or [bool]$RealArchive -ne [bool]$EvidenceOnly) {
     throw 'Only offline fixtures and read-only evidence collection are authorized'
+}
+
+function Format-GitOutcome([hashtable] $Fields) {
+    if ($Fields.ContainsKey('publish') -and $Fields['publish']) {
+        $frame = $script:gitLogFormat -f $Fields['case'], $Fields['verified'], $Fields['timeout'], $Fields['publish'], $Fields['rollback']
+    } else {
+        $frame = $script:gitOutcomeFormat -f $Fields['case'], $Fields['expected'], $Fields['actual']
+    }
+    if ($Fields.ContainsKey('phase') -and $Fields['phase']) { $frame += ' phase=' + $Fields['phase'] }
+    return $frame
 }
 
 function Wait-Result($Process, [int] $Seconds) {
@@ -467,6 +523,10 @@ try {
                 if (!$EvidenceOnly -and $text -cmatch "\A$script:isccFrame\r?\n\z") {
                     throw ($script:isccFormat -f $Matches[1], $Matches[2], $Matches[3], $Matches[4])
                 }
+                if (!$EvidenceOnly -and $result -eq 1 -and $text -cmatch "\A$script:gitOutcomeFrame\r?\n\z") {
+                    $frame = Format-GitOutcome $Matches
+                    throw "$frame (stderr=$noise)"
+                }
                 if ($text -cmatch "\AFixture error stage=($script:fixtureStages) line=([0-9]{1,6})\r?\n\z") {
                     throw "Fixture error stage=$($Matches[1]) line=$($Matches[2]) (stderr=$noise)"
                 }
@@ -634,9 +694,15 @@ function New-GitArchive {
     $source = (New-Item -Type Directory "$root\source").FullName
     $records = [Collections.Generic.SortedDictionary[string,string]]::new([StringComparer]::Ordinal)
     $total = 0L
+    $docBytes = 512KB + 20
     foreach ($rel in 'cmd/git.exe', 'bin/bash.exe', 'usr/bin/bash.exe', 'git-bash.exe', 'LICENSE.txt',
              "$runtime/bin/git.exe", 'post-install.bat', 'etc/post-install/fixture.post', 'docs/中文.txt', 'docs/filler') {
-        $text = if ($rel -ceq 'docs/filler') { 'x' * (1MB + 17) } else { "fixture:$rel" }
+        $text = "fixture:$rel"
+        if ($rel -ceq 'docs/filler') {
+            $text = 'x' * $docBytes
+        } elseif ($rel -ceq 'docs/中文.txt') {
+            $text += 'x' * ($docBytes - [Text.Encoding]::UTF8.GetByteCount($text))
+        }
         $bytes = [Text.Encoding]::UTF8.GetBytes($text)
         $path = [IO.Path]::Combine($source, $rel)
         [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($path))
@@ -753,8 +819,9 @@ function New-Fixture([string] $Case) {
         $defines = @($defines | Where-Object { !$_.StartsWith('/DMaint=') }) + "/DMaint=$inputs\probe1.exe"
     }
     if ($Case -eq 'shortcuts') { $defines += '/DRefSetupShortcuts=1' }
+    if ($Case -eq 'path-edges') { $defines += '/DRefSetupPathEdges=1' }
     if ($Case -in 'hash', 'cancel') { $defines += "/DGitFailure=$Case" }
-    if ($Case -notin 'offline', 'bad-report', 'shortcuts', 'hash', 'cancel') {
+    if ($Case -notin 'offline', 'path-edges', 'bad-report', 'shortcuts', 'hash', 'cancel') {
         if ($RealArchive) { throw 'Real PortableGit execution is not authorized' }
         $defines += @(Get-GitDefines $Case)
     }
@@ -992,6 +1059,65 @@ public static string Read(string path) {
     }
 }
 
+function Initialize-RawPathNative {
+    Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+using Microsoft.Win32;
+using Microsoft.Win32.SafeHandles;
+
+namespace Fixture {
+    public static class RawPath {
+        [DllImport("advapi32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+        private static extern int RegSetValueExW(SafeRegistryHandle key, string name, uint reserved,
+            uint kind, byte[] data, uint bytes);
+        [DllImport("advapi32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+        private static extern int RegQueryValueExW(SafeRegistryHandle key, string name, IntPtr reserved,
+            out uint kind, [Out] byte[] data, ref uint bytes);
+
+        private static RegistryKey Open(bool machine, bool writable) {
+            using var hive = RegistryKey.OpenBaseKey(RegistryHive.CurrentUser, RegistryView.Registry64);
+            return hive.OpenSubKey(machine ? @"Software\GDNDZZK.ref.Test\Machine"
+                                           : @"Software\GDNDZZK.ref.Test\Environment", writable)
+                ?? throw new InvalidOperationException("Missing fixture key");
+        }
+
+        public static void Set(bool machine, uint kind, byte[] data) {
+            using var key = Open(machine, true);
+            uint bytes = (uint)data.Length;
+            byte[] buffer = bytes == 0 ? new byte[1] : data;
+            if (!machine && kind == 1 &&
+                ((bytes == 3 && data[0] == 0x41 && data[1] == 0 && data[2] == 0) ||
+                 (bytes == 4 && data[0] == 0x41 && data[1] == 0 && data[2] == 0x42 && data[3] == 0))) {
+                // Guard against an adjacent NUL being counted in cases 11/12. Keep cbData unchanged.
+                int n = data.Length;
+                buffer = new byte[n + 2];
+                data.CopyTo(buffer, 0);
+                buffer[n] = buffer[n + 1] = 0xA5;
+            }
+            if (kind == 0 || bytes > 65536 || RegSetValueExW(key.Handle, "Path", 0, kind, buffer, bytes) != 0)
+                throw new InvalidOperationException("Raw fixture write failed");
+        }
+
+        public static void AssertValue(bool machine, uint kind, byte[] data) {
+            using var key = Open(machine, false);
+            var actual = new byte[65536];
+            uint bytes = (uint)actual.Length;
+            int status = RegQueryValueExW(key.Handle, "Path", IntPtr.Zero, out uint type, actual, ref bytes);
+            if (kind == 0) {
+                if (status != 2) throw new InvalidOperationException("Expected missing fixture value");
+                return;
+            }
+            if (status != 0 || type != kind || bytes != data.Length || bytes > actual.Length)
+                throw new InvalidOperationException("Unexpected raw fixture shape");
+            for (int i = 0; i < data.Length; i++)
+                if (actual[i] != data[i]) throw new InvalidOperationException("Unexpected raw fixture data");
+        }
+    }
+}
+'@
+}
+
 function Get-TestFileId([string] $Path) {
     return [Fixture.FileIdentity]::Read($Path)
 }
@@ -1095,6 +1221,155 @@ function Test-Preflight {
     Set-ItemProperty "HKCU:\$testKey" PathFailure ''
     Set-TestPath Environment $null
     if (Test-Path $fixtureKey) { throw 'Preflight rejection left an installation' }
+}
+
+function Invoke-PathEdge([string] $Exe, [string[]] $Arguments, [int] $Expected, [int] $Mode, [int] $Events) {
+    $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($testKey, $true)
+    try {
+        $names = $key.GetValueNames()
+        if ($Mode -notin (1..18) -or $names -contains 'S4Mode' -or $names -contains 'S4Events') {
+            throw 'Unexpected read probe arm'
+        }
+        $key.SetValue('S4Mode', $Mode, 'DWord')
+        try {
+            Invoke-SetupCase $Exe $Arguments $Expected
+            if ($key.GetValueKind('S4Mode') -ne 'DWord' -or $key.GetValue('S4Mode') -ne $Mode) {
+                throw 'Changed read probe arm'
+            }
+            $names = $key.GetValueNames()
+            if ($names -notcontains 'S4Events' -or $key.GetValueKind('S4Events') -ne 'DWord' -or
+                $key.GetValue('S4Events') -ne $Events) {
+                # Distinct failure lines within the existing stage/line-only protocol.
+                switch ($Mode) {
+                    1  { throw 'Missing subkey probe failed' }
+                    2  { throw 'Missing value probe failed' }
+                    3  { throw 'Empty string probe failed' }
+                    4  { throw 'String probe failed' }
+                    5  { throw 'Expandable string probe failed' }
+                    6  { throw 'Machine probe failed' }
+                    7  { throw 'Maximum size probe failed' }
+                    8  { throw 'Oversize probe failed' }
+                    9  { throw 'Wrong type probe failed' }
+                    10 { throw 'Zero bytes probe failed' }
+                    11 { throw 'Odd size probe failed' }
+                    12 { throw 'Unterminated probe failed' }
+                    13 { throw 'Embedded NUL probe failed' }
+                    14 { throw 'Extra NUL probe failed' }
+                    15 { throw 'Type change probe failed' }
+                    16 { throw 'Shrink probe failed' }
+                    17 { throw 'Growth probe failed' }
+                    18 { throw 'Deletion probe failed' }
+                    default { throw 'Invalid read probe' }
+                }
+            }
+        } finally {
+            try { $key.DeleteValue('S4Mode') } finally { $key.DeleteValue('S4Events', $false) }
+        }
+    } finally { $key.Dispose() }
+}
+
+function Test-RawPathReads([string] $Exe) {
+    function Invoke-RawRead([int] $Number, [int] $Events, [uint32] $Kind = 0, [byte[]] $Data) {
+        $destination = "$root\raw-read-$Number"
+        if ((Test-Path $fixtureKey) -or (Test-Path -LiteralPath $destination)) { throw 'Expected fresh read target' }
+        if ($Number -ge 3) {
+            [Fixture.RawPath]::Set($false, $Kind, $Data)
+            [Fixture.RawPath]::AssertValue($false, $Kind, $Data)
+        }
+        Invoke-PathEdge $Exe ($silent + "/ROOT=$destination") $anyFailure $Number $Events
+        if ((Test-Path $fixtureKey) -or (Test-Path -LiteralPath $destination)) { throw 'Read probe installed files' }
+    }
+
+    $hive = [Microsoft.Win32.Registry]::CurrentUser
+    if (Test-Path "HKCU:\$testKey") { throw 'Expected fresh read probe domain' }
+    $parent = $hive.CreateSubKey($testKey)
+    $userCreated = $machineCreated = $false
+    try {
+        # No Set-TestPath or native value assertion until the first missing-key read finishes.
+        if ($parent.SubKeyCount -ne 0) { throw 'Unexpected initial subkey' }
+        Invoke-RawRead 1 5
+        if ($parent.SubKeyCount -ne 0) { throw 'Read created a subkey' }
+
+        $parent.CreateSubKey('Environment').Dispose()
+        $userCreated = $true
+        [Fixture.RawPath]::AssertValue($false, 0, $null)
+        Invoke-RawRead 2 5
+        [Fixture.RawPath]::AssertValue($false, 0, $null)
+
+        $le = [Text.Encoding]::Unicode
+        $empty = $le.GetBytes("`0")
+        $ab = $le.GetBytes("AB`0")
+        $expand = $le.GetBytes("%TOOLSDIR%`0")
+        Invoke-RawRead 3 9 1 $empty
+        [Fixture.RawPath]::AssertValue($false, 1, $empty)
+        Invoke-RawRead 4 9 1 $ab
+        [Fixture.RawPath]::AssertValue($false, 1, $ab)
+        Invoke-RawRead 5 9 2 $expand
+        [Fixture.RawPath]::AssertValue($false, 2, $expand)
+
+        if ($parent.GetSubKeyNames() -contains 'Machine') { throw 'Unexpected machine subkey' }
+        $parent.CreateSubKey('Machine').Dispose()
+        $machineCreated = $true
+        $other = $le.GetBytes("CD`0")
+        [Fixture.RawPath]::Set($true, 1, $ab)
+        [Fixture.RawPath]::AssertValue($true, 1, $ab)
+        Invoke-RawRead 6 9 1 $other
+        [Fixture.RawPath]::AssertValue($true, 1, $ab)
+        [Fixture.RawPath]::AssertValue($false, 1, $other)
+        Set-TestPath Machine $null
+        [Fixture.RawPath]::AssertValue($true, 0, $null)
+
+        $limit = $le.GetBytes(('A' * 32766) + "`0")
+        $over = $le.GetBytes(('A' * 32767) + "`0")
+        $dword = [byte[]](1, 0, 0, 0)
+        $zero = [byte[]]::new(0)
+        $odd = [byte[]](65, 0, 0)
+        Invoke-RawRead 7 9 1 $limit
+        [Fixture.RawPath]::AssertValue($false, 1, $limit)
+        Invoke-RawRead 8 33 1 $over
+        [Fixture.RawPath]::AssertValue($false, 1, $over)
+        Invoke-RawRead 9 17 4 $dword
+        [Fixture.RawPath]::AssertValue($false, 4, $dword)
+        Invoke-RawRead 10 33 1 $zero
+        [Fixture.RawPath]::AssertValue($false, 1, $zero)
+        Invoke-RawRead 11 33 1 $odd
+        [Fixture.RawPath]::AssertValue($false, 1, $odd)
+
+        $unterminated = $le.GetBytes('AB')
+        $embedded = $le.GetBytes("A`0B`0")
+        $extra = $le.GetBytes("A`0`0")
+        Invoke-RawRead 12 65 1 $unterminated
+        [Fixture.RawPath]::AssertValue($false, 1, $unterminated)
+        Invoke-RawRead 13 65 2 $embedded
+        [Fixture.RawPath]::AssertValue($false, 2, $embedded)
+        Invoke-RawRead 14 65 1 $extra
+        [Fixture.RawPath]::AssertValue($false, 1, $extra)
+
+        Invoke-RawRead 15 131 1 $ab
+        [Fixture.RawPath]::AssertValue($false, 2, $ab)
+        Invoke-RawRead 16 259 1 $ab
+        [Fixture.RawPath]::AssertValue($false, 1, $le.GetBytes("A`0"))
+        Invoke-RawRead 17 515 1 $ab
+        [Fixture.RawPath]::AssertValue($false, 1, $le.GetBytes("ABC`0"))
+        Invoke-RawRead 18 1027 1 $ab
+        [Fixture.RawPath]::AssertValue($false, 0, $null)
+        [Fixture.RawPath]::AssertValue($true, 0, $null)
+        if ($parent.ValueCount -ne 0) { throw 'Unexpected read probe residue' }
+        foreach ($name in 'Environment', 'Machine') {
+            $key = $parent.OpenSubKey($name)
+            try {
+                if ($key.ValueCount -ne 0) { throw 'Unexpected simulated value' }
+            } finally { $key.Dispose() }
+        }
+    } finally {
+        try {
+            try { if ($userCreated) { Set-TestPath Environment $null } }
+            finally { if ($machineCreated) { Set-TestPath Machine $null } }
+        } finally { $parent.Dispose() }
+    }
+    $hive.DeleteSubKey("$testKey\Environment")
+    $hive.DeleteSubKey("$testKey\Machine")
+    $hive.DeleteSubKey($testKey)
 }
 
 function Test-PathDependencies {
@@ -1608,6 +1883,50 @@ function Read-NewSetupLog([string[]] $Old) {
     return $text
 }
 
+function Read-GitControlPhase([string[]] $Old) {
+    # Optional evidence only. Never consume the log or replace the original mismatch.
+    try {
+        if (!$script:temp.Equals($env:TEMP)) { return }
+        Assert-DirectoryChain $script:temp
+        $logs = @(Get-SetupLogs | Where-Object { $_ -notin $Old })
+        if ($logs.Count -ne 1) { return }
+        $path = $logs[0]
+        if (![IO.Path]::GetExtension($path).Equals('.txt', [StringComparison]::OrdinalIgnoreCase)) { return }
+        $id = Get-TestFileId $path
+        if ($id -cnotmatch '\A[0-9A-F]{48}:1\z') { return }
+        $pin = [Fixture.FileIdentity]::DenyDelete($path)
+        try {
+            $unsafe = [IO.FileAttributes]'Directory,ReparsePoint,Device,Offline'
+            if (([IO.File]::GetAttributes($path) -band $unsafe) -or (Get-TestFileId $path) -cne $id) { return }
+            $stream = [IO.File]::Open($path, 'Open', 'Read', 'Read')
+            try {
+                $length = $stream.Length
+                if ($length -le 0 -or $length -gt 256KB) { return }
+                $bytes = [byte[]]::new($length)
+                $stream.ReadExactly($bytes, 0, $bytes.Length)
+                if ($stream.Length -ne $length -or (Get-TestFileId $path) -cne $id) { return }
+            } finally { $stream.Dispose() }
+        } finally { $pin.Dispose() }
+        if ($length -ge 2 -and $bytes[0] -eq 0xFF -and $bytes[1] -eq 0xFE) {
+            $encoding = [Text.UnicodeEncoding]::new($false, $false, $true)
+            $offset = 2
+        } else {
+            $encoding = [Text.UTF8Encoding]::new($false, $true)
+            $offset = 0
+            if ($length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF) {
+                $offset = 3
+            }
+        }
+        $text = $encoding.GetString($bytes, $offset, $bytes.Length - $offset)
+        if ($text.Contains("`0") -or !$text.EndsWith("`n", [StringComparison]::Ordinal) -or
+            [regex]::Matches($text, 'GitFixtureControlPhase=').Count -ne 1) { return }
+        $stamp = '[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}'
+        if ($text -cmatch "(?m)^[ \t]*(?:$stamp[ \t]+)?GitFixtureControlPhase=(?<phase>$script:gitControlPhases)[ \t]*\r?\n") {
+            return $Matches['phase']
+        }
+    } catch { return }
+}
+
 function Assert-GitRefusal([string] $Case, [string] $Exe, [string[]] $Arguments) {
     $before = Read-UserPath
     $original = Get-TreeSnapshot $tools
@@ -1935,7 +2254,31 @@ function Test-PortableOwnership([string] $Case, [bool] $Real) {
             $outsideSnapshot = Get-TreeSnapshot $outside
             [IO.File]::Open("$signal.go", 'CreateNew', 'Write', 'None').Dispose()
         }
-        if ((Wait-Result $process 240) -ne $expected) { throw 'Wrong Git transaction outcome' }
+        $actual = Wait-Result $process 240
+        if ($actual -isnot [int]) { throw 'Wrong Git transaction outcome' }
+        if ($actual -ne $expected) {
+            $category = switch ($actual) {
+                0 { '0' }
+                7 { '7' }
+                20 { '20' }
+                21 { '21' }
+                { $_ -in 1,2,3,4,5,6,8,9 } { 'inno-other' }
+                default { 'other' }
+            }
+            $candidate = $script:gitOutcomeFormat -f $Case, $expected, $category
+            if (!$EvidenceOnly -and $script:fixtureStage -is [string] -and $script:fixtureStage.Equals('git') -and
+                $Case.Equals('control:none') -and $expected -eq 20 -and $actual -eq 7) {
+                $controlPhase = Read-GitControlPhase $old
+                if ($controlPhase) { $candidate += " phase=$controlPhase" }
+            }
+            if ($candidate -cmatch "\A$script:gitOutcomeFrame\z") {
+                $frame = Format-GitOutcome $Matches
+                $failure = [InvalidOperationException]::new('Wrong Git transaction outcome')
+                $failure.Data['GitOutcome'] = $frame
+                throw $failure
+            }
+            throw 'Wrong Git transaction outcome'
+        }
     } finally {
         if (!$process.HasExited) { $process.Kill($true); $process.WaitForExit() }
     }
@@ -1943,6 +2286,55 @@ function Test-PortableOwnership([string] $Case, [bool] $Real) {
     if (!$control) { Remove-Item -LiteralPath "$signal.ready", "$signal.go" }
     $verified = $log.Contains('GitFixture: verified publication; rolling back before commit')
     if ($verified -ne ($control -or $point -eq 'undo') -or $log.Contains('GitFixture timeout:')) {
+        if (!$EvidenceOnly -and $script:fixtureStage -is [string] -and $script:fixtureStage.Equals('git') -and
+            $log -is [string] -and $verified -is [bool]) {
+            $timeout = [int]($log.Contains('GitFixture timeout:'))
+            if ($log.Contains('PortableGit publish: ')) {
+                if ($log.Contains('PortableGit publish: Unsafe or changed PortableGit path: ')) {
+                    $publish = 'unsafe'
+                } elseif ($log.Contains('PortableGit publish: PortableGit: partial publish fixture')) {
+                    $publish = 'partial'
+                } elseif ($log.Contains('PortableGit publish: GitFixture timeout: ')) {
+                    $publish = 'timeout'
+                } else {
+                    $publish = 'other'
+                }
+            } elseif ($log.Contains('Installation result 20: Git, Git Bash or the persistent PATH changed during installation.')) {
+                $publish = 'select'
+            } elseif ($log.Contains('Installation result 20: Could not install PortableGit: ')) {
+                $publish = 'bound'
+            } else {
+                $publish = 'absent'
+            }
+
+            if ($log.Contains('PortableGit rollback: ')) {
+                $rollback = 'outer'
+            } else {
+                $fileRollback = $log.Contains('PortableGit file rollback: ')
+                $dirRollback = $log.Contains('PortableGit directory rollback: ')
+                if ($fileRollback -and $dirRollback) { $rollback = 'both' }
+                elseif ($fileRollback) { $rollback = 'file' }
+                elseif ($dirRollback) { $rollback = 'dir' }
+                elseif ($log.Contains('PortableGit: check files left in: ')) { $rollback = 'notice' }
+                else { $rollback = 'none' }
+            }
+
+            $candidate = $script:gitLogFormat -f $Case, [int]$verified, $timeout, $publish, $rollback
+            $controlRefusal = $Case.Equals('control:none') -and $expected -eq 20 -and $actual -eq 20 -and
+                !$verified -and $timeout -eq 0 -and $publish -ceq 'unsafe'
+            $singleMarker = $controlRefusal -and !$log.Contains("`0") -and $log.EndsWith("`n", [StringComparison]::Ordinal) -and
+                [regex]::Matches($log, 'GitFixtureControlPhase=').Count -eq 1
+            $stamp = '[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}'
+            if ($singleMarker -and $log -cmatch "(?m)^[ \t]*(?:$stamp[ \t]+)?GitFixtureControlPhase=(?<phase>$script:gitPublishPhases)[ \t]*\r?\n") {
+                $candidate += ' phase=' + $Matches['phase']
+            }
+            if ($candidate -cmatch "\A$script:gitOutcomeFrame\z") {
+                $frame = Format-GitOutcome $Matches
+                $failure = [InvalidOperationException]::new('Unexpected publication result')
+                $failure.Data['GitOutcome'] = $frame
+                throw $failure
+            }
+        }
         throw 'Unexpected publication result'
     }
     if ($expected -eq 20 -and !$log.Contains('PortableGit publish: ')) { throw 'Missing publication attempt' }
@@ -2094,6 +2486,11 @@ trap {
     if (!$TestSid) { break }
     if (!$EvidenceOnly -and $_.Exception.Message -cmatch "\A$script:isccFrame\z") {
         [Console]::Out.WriteLine(($script:isccFormat -f $Matches[1], $Matches[2], $Matches[3], $Matches[4]))
+    } elseif (!$EvidenceOnly -and $script:fixtureStage -is [string] -and $script:fixtureStage -cmatch '\Agit\z' -and
+        ($gitOutcome = $_.Exception.GetBaseException().Data['GitOutcome']) -is [string] -and
+        $gitOutcome -cmatch "\A$script:gitOutcomeFrame\z") {
+        $frame = Format-GitOutcome $Matches
+        [Console]::Out.WriteLine($frame)
     } elseif ($EvidenceOnly -and $_.Exception.Message -cmatch '\AReview candidate: observed S=([0-9]+)\z') {
         [Console]::Out.WriteLine("Review candidate: observed S=$($Matches[1])")
     } else {
@@ -2163,7 +2560,10 @@ $fixtureArchive = New-FixtureArchive 1
 $common = Get-FixtureDefines $Target
 $script:fixtureStage = 'compile'
 $offline = New-Fixture offline
+$edge = New-Fixture path-edges
 $script:fixtureStage = 'preflight'
+Initialize-RawPathNative
+Test-RawPathReads $edge
 Test-Preflight
 Test-PathDependencies
 $script:fixtureStage = 'git'

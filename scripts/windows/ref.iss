@@ -15,7 +15,7 @@
   #endif
   #define RefAppID "GDNDZZK.ref.Test"
 #else
-  #if defined(FixtureRoot) || defined(RefSetupRealGit) || defined(RefSetupShortcuts) || defined(GitFailure)
+  #if defined(FixtureRoot) || defined(RefSetupRealGit) || defined(RefSetupShortcuts) || defined(GitFailure) || defined(RefSetupPathEdges)
     #error Fixture options are not available in production
   #endif
   #define RefAppID "GDNDZZK.ref"
@@ -855,6 +855,12 @@ begin
   if not Result then begin
     if WizardSilent then Log(Reason) else MsgBox(Reason, mbError, MB_OK);
   end;
+#if defined(RefSetupTest) && defined(RefSetupPathEdges)
+  if Result then begin
+    S4Arm;
+    if S4ReadProbe then Result := False;
+  end;
+#endif
 end;
 
 procedure InitializeWizard;
@@ -1280,6 +1286,9 @@ var
 begin
   NeedsRestart := False;
   InstallPlan.Fresh := False;
+#if defined(RefSetupTest) && defined(GitFixture)
+  GitFixturePhase := 'select';
+#endif
   try
     if not PathSame(ExpandConstant('{app}'), InstallPlan.AppDir) then begin
       Result := CustomMessage('InvalidRoot');
@@ -1290,6 +1299,9 @@ begin
       if Result = '' then Result := CheckTargets(InstallPlan, True);
       if Result <> '' then exit;
       if not InstallPlan.WantPortable then break;
+#if defined(RefSetupTest) && defined(GitFixture)
+      GitFixturePhase := 'stage';
+#endif
       Result := TryStage;
       if Result = '' then break;
       if WizardSilent or PendingGit.Busy then begin
@@ -1305,6 +1317,9 @@ begin
       end;
     until False;
     InstallPlan.Fresh := True;
+#if defined(RefSetupTest) && defined(GitFixture)
+    GitFixturePhase := '';
+#endif
   except
     Result := CloseGitStage(GetExceptionMessage);
     Log(Result);
@@ -1330,6 +1345,11 @@ begin
   finally
     EndEntries;
   end;
+#if defined(RefSetupTest) && defined(GitFixture)
+  if WizardSilent and (GitFixturePhase <> '') and
+    (InstallPlan.RootDir = '{#FixtureRoot}\应用 control-none') then
+    Log('GitFixtureControlPhase=' + GitFixturePhase);
+#endif
   if (Notice <> '') and not WizardSilent then MsgBox(Notice, mbError, MB_OK);
 end;
 
