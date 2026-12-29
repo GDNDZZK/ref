@@ -651,6 +651,8 @@ pub struct Hub {
     pub(crate) preview_gate: std::sync::OnceLock<(Notify, Notify)>,
     #[cfg(test)]
     pub(crate) attach_gate: std::sync::OnceLock<(u64, Notify, Notify)>,
+    #[cfg(test)]
+    pub(crate) w3_probe: std::sync::OnceLock<Arc<crate::ops::tests::Probe>>,
     dirty: Arc<Notify>,
     idle: Mutex<IdleState>,
     pub(crate) peer_msgs: Mutex<HashMap<String, PeerRecord>>,
@@ -690,6 +692,8 @@ impl Hub {
             preview_gate: std::sync::OnceLock::new(),
             #[cfg(test)]
             attach_gate: std::sync::OnceLock::new(),
+            #[cfg(test)]
+            w3_probe: std::sync::OnceLock::new(),
             dirty: Arc::new(Notify::new()),
             idle: Mutex::new(IdleState::default()),
             peer_msgs: Mutex::new(HashMap::new()),
@@ -1419,6 +1423,61 @@ pub(crate) mod tests {
         let guard = Paused { release, worker: Some(worker) };
         assert!(ready.recv_timeout(crate::ops::SESSION_STOP_WAIT).is_ok(), "gate hit");
         guard
+    }
+
+    #[tokio::test]
+    async fn invalid_sid_never_reserves() {
+        use crate::ops::tests::{Point, Probe};
+        let (hub, _) = crate::ops::tests::fixture(false).await;
+        let p = Probe::install(&hub, None);
+        let epoch = hub.load_epoch();
+        for sid in ["", " ", "a/b", "a@b", "汉", &"a".repeat(129), &"a".repeat(65536)] {
+            assert!(crate::ops::get_or_load(&hub, sid).await
+                .is_err_and(|e| e == "Session not found or history unavailable."));
+            for kind in [SidIntent::Close, SidIntent::Pin, SidIntent::Delete, SidIntent::Stash, SidIntent::Restore] {
+                assert!(hub.begin_sid(sid, kind).is_err());
+            }
+            assert!(Arc::ptr_eq(&epoch, &hub.load_epoch()));
+            let index = lock(&hub.sessions);
+            assert!(index.loads.is_empty() && index.intents.is_empty());
+        }
+        assert_eq!(p.count(Point::DbResult), 0);
+        for sid in ["x", &"A0_-".repeat(32)] {
+            assert!(hub.begin_delete(sid).is_ok());
+            assert!(crate::ops::get_or_load(&hub, sid).await.is_err());
+        }
+        assert_eq!(p.count(Point::DbResult), 2);
+    }
+
+    #[tokio::test]
+    async fn last_load_ticket_reclaims_without_next() {
+        let (hub, _) = crate::ops::tests::fixture(false).await;
+        let ids: Vec<_> = (0..32).map(|i| format!("missing-{i}")).collect();
+        let tickets: Vec<_> = ids.iter().map(|id| hub.load_ticket(id)).collect();
+        assert_eq!(lock(&hub.sessions).loads.len(), ids.len());
+        for id in &ids { assert!(crate::ops::get_or_load(&hub, id).await.is_err()); }
+        assert_eq!(lock(&hub.sessions).loads.len(), ids.len());
+        let epoch = hub.load_epoch();
+        drop(tickets);
+        assert!(lock(&hub.sessions).loads.is_empty());
+        assert!(Arc::ptr_eq(&epoch, &hub.load_epoch()));
+    }
+
+    #[tokio::test]
+    async fn stale_load_drop_cannot_remove_successor() {
+        let (hub, s) = crate::ops::tests::fixture(false).await;
+        for kind in [SidIntent::Pin, SidIntent::Delete, SidIntent::Stash, SidIntent::Restore] {
+            let mut info = s.info();
+            info.id = "replacement".into();
+            let candidate = Session::new(info, vec![], Default::default(), false, false);
+            let old = hub.load_ticket(&candidate.id);
+            drop(hub.begin_sid(&candidate.id, kind).ok().expect("reserve"));
+            let fresh = hub.load_ticket(&candidate.id);
+            let peer = hub.load_ticket(&candidate.id);
+            drop((old, peer));
+            assert!(hub.install_loaded(candidate.clone(), &fresh).is_ok());
+            assert!(hub.remove_session(&candidate.id).is_some());
+        }
     }
 
     #[tokio::test]

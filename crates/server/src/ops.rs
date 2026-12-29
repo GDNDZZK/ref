@@ -9,6 +9,8 @@ use ref_config::Config;
 use ref_proto::{HistoryChange, ModelRef, SessionEvent, SessionGoal, SessionInfo, SessionStatus};
 use std::sync::Arc;
 use std::time::Duration;
+#[cfg(test)]
+use tests::Point;
 
 pub struct CreateOpts {
     pub cwd: String,
@@ -79,10 +81,17 @@ const SHUTDOWN_WAIT: Duration = Duration::from_secs(5);
 
 /// Loads the merged config for `cwd` off the async runtime.
 pub(crate) async fn load_config(hub: &Arc<Hub>, cwd: &str) -> Result<Config, String> {
+    #[cfg(test)]
+    if let Some(p) = hub.w3_probe.get() { p.hit(Point::ConfigWait); }
     let _guard = hub.config_files_lock.lock().await;
     let hub = hub.clone();
     let cwd = cwd.to_string();
-    tokio::task::spawn_blocking(move || hub.try_load_config(std::path::Path::new(&cwd)))
+    tokio::task::spawn_blocking(move || {
+        let result = hub.try_load_config(std::path::Path::new(&cwd));
+        #[cfg(test)]
+        if let Some(p) = hub.w3_probe.get() { p.pause_blocking(Point::ConfigWork); }
+        result
+    })
         .await
         .map_err(|_| "Config loading was interrupted.".to_string())?
         .map_err(|e| e.message)
@@ -240,14 +249,18 @@ fn watch_text_conflict(hub: &Arc<Hub>, s: &Arc<Session>) {
             _ = shutdown.cancelled() => return,
             failed = notice => if !failed { return; },
         }
-        let (Some(hub), Some(s), Some(base)) = (hub.upgrade(), session.upgrade(), base.upgrade())
-        else {
-            return;
-        };
-        let st = s.lock();
-        if registered(&hub, &s) && Arc::ptr_eq(&base, &st.text_base) && !hub.shutdown.is_cancelled() {
-            hub.emit(&s.id, SessionEvent::Error { text: SAVE_CONFLICT.into() });
+        #[cfg(test)]
+        let probe = hub.upgrade().and_then(|h| h.w3_probe.get().cloned());
+        #[cfg(test)]
+        if let Some(p) = &probe { p.pause(Point::WatchReady).await; }
+        if let (Some(hub), Some(s), Some(base)) = (hub.upgrade(), session.upgrade(), base.upgrade()) {
+            let st = s.lock();
+            if registered(&hub, &s) && Arc::ptr_eq(&base, &st.text_base) && !hub.shutdown.is_cancelled() {
+                hub.emit(&s.id, SessionEvent::Error { text: SAVE_CONFLICT.into() });
+            }
         }
+        #[cfg(test)]
+        if let Some(p) = probe { p.hit(Point::WatchDone); }
     });
 }
 
@@ -274,8 +287,15 @@ async fn get_or_load_in(
     }
     let store = hub.store.clone();
     let id2 = id.to_string();
+    #[cfg(test)]
+    let probe = hub.w3_probe.get().cloned();
     let crate::store::LiveLoad { mut p, base, dup_anchor } =
-        tokio::task::spawn_blocking(move || store.load_for_live(&id2))
+        tokio::task::spawn_blocking(move || {
+            let result = store.load_for_live(&id2);
+            #[cfg(test)]
+            if let Some(p) = probe { p.pause_blocking(Point::DbResult); }
+            result
+        })
         .await
         .map_err(|_| SESSION_GONE)?
         .map_err(|_| "Session not found or history unavailable.")?;
@@ -323,19 +343,34 @@ async fn get_or_load_in(
         if owner.is_some() {
             return Err(SESSION_GONE.into());
         }
+        #[cfg(test)]
+        crate::hub::tests::pause_at("install");
         let winner = hub.install_loaded(s.clone(), &ticket)?;
         if !Arc::ptr_eq(&winner, &s) {
             drop(st);
             return loaded(hub, winner, owner);
         }
+        #[cfg(test)]
+        {
+            if let Some(p) = hub.w3_probe.get() { p.hit(Point::Installed); }
+            crate::hub::tests::pause_at("installed");
+        }
         let (info, explicit) = apply_reloaded_config(hub, &mut st, cfg);
+        #[cfg(test)]
+        if let Some(p) = hub.w3_probe.get() { p.hit(Point::Applied); }
         (info, explicit, st.cfg.clone())
     };
     hub.session_installed();
     watch_text_conflict(hub, &s);
+    #[cfg(test)]
+    if let Some(p) = hub.w3_probe.get() { p.hit(Point::Watched); }
     hub.mcp.start_servers(&cfg);
+    #[cfg(test)]
+    if let Some(p) = hub.w3_probe.get() { p.hit(Point::Started); }
     if info_changed || explicit_changed || had_closed_at {
         persist(hub, &s);
+        #[cfg(test)]
+        if let Some(p) = hub.w3_probe.get() { p.hit(Point::Saving); }
     }
     loaded(hub, s, owner)
 }
@@ -766,6 +801,104 @@ pub(crate) mod tests {
     use crate::session::user_message;
     use ref_proto::{MessageSource, Request};
     use std::sync::mpsc;
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    use tokio::sync::Notify;
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum Point {
+        DbResult, ConfigWait, ConfigWork, WorkerDone, Installed, Applied, Watched, Started,
+        Saving, Viewed, WatchReady, WatchDone,
+    }
+
+    pub(crate) struct Probe {
+        counts: [AtomicUsize; Point::WatchDone as usize + 1],
+        changed: Notify,
+        hold: Option<Point>,
+        resume: Notify,
+        tx: mpsc::SyncSender<()>,
+        rx: std::sync::Mutex<Option<mpsc::Receiver<()>>>,
+    }
+
+    pub(crate) struct Release(pub(crate) Arc<Probe>);
+
+    impl Drop for Release {
+        fn drop(&mut self) { self.0.release(); }
+    }
+
+    impl Probe {
+        pub(crate) fn new(hold: Option<Point>) -> Arc<Self> {
+            let (tx, rx) = mpsc::sync_channel(1);
+            Arc::new(Self {
+                counts: std::array::from_fn(|_| AtomicUsize::new(0)),
+                changed: Notify::new(), hold, resume: Notify::new(), tx,
+                rx: std::sync::Mutex::new(Some(rx)),
+            })
+        }
+
+        pub(crate) fn install(hub: &Hub, hold: Option<Point>) -> Arc<Self> {
+            let p = Self::new(hold);
+            assert!(hub.w3_probe.set(p.clone()).is_ok());
+            p
+        }
+
+        fn record(&self, point: Point) -> bool {
+            let old = self.counts[point as usize].fetch_add(1, SeqCst);
+            self.changed.notify_one();
+            old == 0 && self.hold == Some(point)
+        }
+
+        pub(crate) fn hit(&self, point: Point) { self.record(point); }
+
+        pub(crate) fn count(&self, point: Point) -> usize {
+            self.counts[point as usize].load(SeqCst)
+        }
+
+        pub(crate) fn initializations(&self) -> [usize; 5] {
+            [Point::Installed, Point::Applied, Point::Watched, Point::Started, Point::Saving]
+                .map(|p| self.count(p))
+        }
+
+        pub(crate) async fn reached(&self, point: Point, n: usize) {
+            assert!(tokio::time::timeout(SESSION_STOP_WAIT, async {
+                loop {
+                    let next = self.changed.notified();
+                    if self.count(point) >= n { break; }
+                    next.await;
+                }
+            }).await.is_ok(), "probe timeout");
+        }
+
+        pub(crate) async fn drive<F: Future + Unpin>(&self, work: &mut F, point: Point, n: usize) {
+            tokio::select! {
+                _ = self.reached(point, n) => {},
+                _ = work => panic!("early completion"),
+            }
+        }
+
+        pub(crate) async fn pause(&self, point: Point) {
+            if self.record(point) {
+                assert!(tokio::time::timeout(SESSION_STOP_WAIT, self.resume.notified()).await.is_ok());
+            }
+        }
+
+        pub(crate) fn pause_blocking(&self, point: Point) {
+            if self.record(point) {
+                let rx = self.rx.lock().expect("gate").take().expect("first");
+                assert!(rx.recv_timeout(SESSION_STOP_WAIT).is_ok(), "worker gate");
+            }
+            self.hit(Point::WorkerDone);
+        }
+
+        pub(crate) fn release(&self) {
+            self.resume.notify_one();
+            let _ = self.tx.try_send(());
+        }
+    }
+
+    pub(crate) async fn edits_free(hub: &Hub) -> bool {
+        let mut fence = std::pin::pin!(hub.update.settle_edits());
+        futures_util::poll!(&mut fence).is_ready()
+    }
 
     thread_local! {
         static PAUSE: std::cell::RefCell<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>> =
@@ -813,6 +946,256 @@ pub(crate) mod tests {
     pub(crate) fn attach_req(s: &Session, foreground: bool) -> Request {
         Request::Attach { session_id: s.id.clone(), foreground, limit: None, goal: None }
     }
+
+    pub(crate) async fn close_history(hub: &Arc<Hub>, s: &Arc<Session>) {
+        let c = hub.add_conn();
+        c.lock().hello = true;
+        c.lock().watch.insert(s.id.clone());
+        let req = Request::Close { session_id: s.id.clone() };
+        assert!(crate::api::handle(hub, &c, req).await.is_ok());
+        assert!(!registered(hub, s) && !c.lock().watch.contains(&s.id));
+        assert_eq!(c.out.drain().iter().filter(|f| matches!(f, ref_proto::ServerFrame::Event {
+            session_id, event: SessionEvent::Closed } if session_id == &s.id)).count(), 1);
+        hub.remove_conn(c.id);
+        let saved = hub.store.load(&s.id).ok().expect("closed history");
+        let st = s.lock();
+        assert!(st.info.closed_at.is_some() && saved.info.closed_at == st.info.closed_at);
+        assert!(!saved.messages.is_empty() && saved.messages.iter().map(|m| &m.id)
+            .eq(st.messages.iter().map(|m| &m.id)));
+    }
+
+    pub(crate) async fn new_live(hub: &Arc<Hub>) -> Arc<Session> {
+        create_session(hub, CreateOpts {
+            cwd: hub.opts.data_dir.to_string_lossy().into_owned(),
+            agent: None, model: None, name: None, unique_suffix: true, parent: None,
+            must_report: false, goal: None,
+        }).await.ok().expect("create")
+    }
+
+    pub(crate) async fn history() -> (Arc<Hub>, Arc<Session>, Arc<Session>) {
+        let (hub, s) = fixture(false).await;
+        close_history(&hub, &s).await;
+        let y = new_live(&hub).await;
+        (hub, s, y)
+    }
+
+    async fn worker_cut(cancel: bool) {
+        let (hub, x, _) = history().await;
+        let c = hub.add_conn();
+        let p = Probe::install(&hub, Some(Point::ConfigWork));
+        let release = Release(p.clone());
+        let mut work = Box::pin(crate::api::attach_socket(&hub, &c, 1, attach_req(&x, true)));
+        p.drive(&mut work, Point::ConfigWork, 1).await;
+        let mut pending = None;
+        if cancel {
+            c.kill.cancel();
+            match futures_util::poll!(&mut work) {
+                std::task::Poll::Ready(r) => assert!(r.is_err()),
+                std::task::Poll::Pending => pending = Some(work),
+            }
+        } else {
+            drop(work);
+        }
+        let free = edits_free(&hub).await && hub.attach_slots.available_permits() == 4
+            && c.attach_slots.available_permits() == 1;
+        let held = hub.config_files_lock.try_lock().is_err();
+        let cwd = x.info().cwd;
+        let mut next = std::pin::pin!(load_config(&hub, &cwd));
+        let status = futures_util::poll!(&mut next);
+        let waiting = status.is_pending() && p.count(Point::ConfigWait) == 2 && p.count(Point::ConfigWork) == 1;
+        drop(release);
+        if let Some(work) = pending {
+            assert!(tokio::time::timeout(SESSION_STOP_WAIT, work).await.is_ok_and(|r| r.is_err()));
+        }
+        if status.is_pending() {
+            assert!(tokio::time::timeout(SESSION_STOP_WAIT, next).await.is_ok_and(|r| r.is_ok()));
+        }
+        p.reached(Point::WorkerDone, 3).await;
+        assert!(tokio::time::timeout(SESSION_STOP_WAIT, hub.config_files_lock.lock()).await.is_ok());
+        assert!(free && held && waiting && hub.session(&x.id).is_none());
+    }
+
+    #[tokio::test]
+    async fn config_worker_keeps_only_config_guard() { worker_cut(true).await; }
+
+    #[tokio::test]
+    async fn dropped_request_leaves_guard_on_worker() { worker_cut(false).await; }
+
+    async fn contenders(attach: bool, cancel_first: Option<bool>) {
+        let (hub, x, y) = history().await;
+        let p = Probe::install(&hub, Some(Point::DbResult));
+        let release = Release(p.clone());
+        let (c, other) = (hub.add_conn(), hub.add_conn());
+        let mut first = std::pin::pin!(crate::api::attach_socket(&hub, &c, 1, attach_req(&x, true)));
+        p.drive(&mut first, Point::DbResult, 1).await;
+        let guard = hub.config_files_lock.lock().await;
+        let mut second = std::pin::pin!(async {
+            if attach {
+                assert!(crate::api::handle(&hub, &other, attach_req(&x, false)).await.is_ok());
+                hub.session(&x.id).expect("live")
+            } else {
+                get_or_load(&hub, &x.id).await.ok().expect("ordinary")
+            }
+        });
+        p.drive(&mut second, Point::ConfigWait, 1).await;
+        let mut status = std::task::Poll::Pending;
+        if cancel_first == Some(true) {
+            c.kill.cancel();
+            status = futures_util::poll!(&mut first);
+        }
+        drop(guard);
+        let winner = tokio::time::timeout(SESSION_STOP_WAIT, second).await.expect("winner");
+        if cancel_first == Some(false) {
+            c.kill.cancel();
+            status = futures_util::poll!(&mut first);
+        }
+        drop(release);
+        p.reached(Point::WorkerDone, 3).await;
+        if status.is_pending() {
+            let res = tokio::time::timeout(SESSION_STOP_WAIT, first).await.expect("first");
+            assert!(res.is_ok() && cancel_first.is_none());
+        } else {
+            assert!(matches!(status, std::task::Poll::Ready(Err(_))) && cancel_first.is_some());
+        }
+        assert!(registered(&hub, &winner) && registered(&hub, &y));
+        assert_eq!(p.initializations(), [1; 5]);
+        assert!(winner.info().attached == if cancel_first.is_none() { 1 } else { 0 });
+        assert!(hub.store.flush().is_ok() && !winner.lock().text_base.conflicted());
+    }
+
+    #[tokio::test]
+    async fn cancelled_contender_keeps_shared_winner() { contenders(false, Some(true)).await; }
+
+    #[tokio::test]
+    async fn cancelled_contender_keeps_attach() { contenders(true, Some(true)).await; }
+
+    #[tokio::test]
+    async fn cancellation_after_ordinary_winner() { contenders(false, Some(false)).await; }
+
+    #[tokio::test]
+    async fn cancellation_after_attach_winner() { contenders(true, Some(false)).await; }
+
+    #[tokio::test]
+    async fn live_contenders_share_initialization() { contenders(true, None).await; }
+
+    async fn attach_cut(point: &'static str, change: &str) {
+        let (hub, x, y) = history().await;
+        let c = hub.add_conn();
+        c.lock().frontend = true;
+        let p = Probe::install(&hub, None);
+        let s = if point == "register" { &y } else { &x };
+        let req = Request::Attach {
+            session_id: s.id.clone(), foreground: true, limit: None,
+            goal: Some(ref_proto::GoalUpdate { text: Some("goal".into()), files: None }),
+        };
+        let (h, conn) = (hub.clone(), c.clone());
+        let work = crate::hub::tests::paused(point, async move {
+            crate::api::attach_socket(&h, &conn, 1, req).await
+        });
+        match change {
+            "stop" => hub.shutdown.cancel(),
+            "kill" => c.kill.cancel(),
+            "role" => c.lock().readonly = true,
+            "accepted" => {},
+            _ => unreachable!(),
+        }
+        let accepted = change == "accepted";
+        let result = work.finish();
+        assert!(result.is_ok() == accepted);
+        assert_eq!(p.initializations(), [usize::from(point == "installed"); 5]);
+        assert_eq!(p.count(Point::Viewed), usize::from(accepted));
+        assert!(hub.session(&x.id).is_some() == (point == "installed"));
+        assert!(c.lock().watch.is_empty());
+        assert!(c.lock().fg.contains(&s.id) == accepted);
+        let live = hub.session(&s.id);
+        if let Some(live) = &live {
+            assert!(live.info().goal.is_some() == accepted);
+            assert_eq!(live.info().attached, if accepted { 1 } else { 0 });
+        }
+        hub.remove_conn(c.id);
+        if let Some(live) = live {
+            assert!(live.info().goal.is_some() == accepted && live.info().attached == 0);
+        }
+        let frames = c.out.drain();
+        assert_eq!(frames.iter().filter(|f| matches!(f, ref_proto::ServerFrame::Response { ok: true, .. })).count(), usize::from(accepted));
+        assert_eq!(hub.attach_slots.available_permits(), 4);
+    }
+
+    #[tokio::test]
+    async fn attach_install_and_register_cuts() { attach_cut("install", "kill").await; }
+
+    #[tokio::test]
+    async fn stop_before_install() { attach_cut("install", "stop").await; }
+
+    #[tokio::test]
+    async fn kill_after_install_finishes_initialization() { attach_cut("installed", "kill").await; }
+
+    #[tokio::test]
+    async fn stop_before_register() { attach_cut("register", "stop").await; }
+
+    #[tokio::test]
+    async fn kill_before_register() { attach_cut("register", "kill").await; }
+
+    #[tokio::test]
+    async fn change_role_before_register() { attach_cut("register", "role").await; }
+
+    #[tokio::test]
+    async fn disconnect_after_accept_keeps_goal() { attach_cut("register", "accepted").await; }
+
+    async fn stale_watcher(action: &str) {
+        let (hub, s) = fixture(false).await;
+        let p = Probe::install(&hub, Some(Point::WatchReady));
+        let release = Release(p.clone());
+        let (c, all) = (hub.add_conn(), hub.add_conn());
+        c.lock().hello = true;
+        c.lock().watch.insert(s.id.clone());
+        all.lock().hello = true;
+        all.lock().watch_all = true;
+        let base = s.lock().text_base.clone();
+        base.mark_conflict();
+        p.reached(Point::WatchReady, 1).await;
+        match action {
+            "replace" => {
+                hub.remove_session(&s.id);
+                hub.insert_session(Session::new(s.info(), vec![], Default::default(), false, false));
+                c.lock().watch.insert(s.id.clone());
+            }
+            "base" => s.lock().text_base = TextBase::fresh(),
+            "stop" => hub.shutdown.cancel(),
+            "closing" => s.lock().closed = true,
+            "detach" => {
+                let req = Request::Detach { session_id: s.id.clone() };
+                assert!(crate::api::handle(&hub, &c, req).await.is_ok());
+            }
+            _ => unreachable!(),
+        }
+        drop(release);
+        p.reached(Point::WatchDone, 1).await;
+        let count = |c: &crate::hub::Conn| c.out.drain().iter().filter(|f| matches!(f,
+            ref_proto::ServerFrame::Event { session_id, event: SessionEvent::Error { text } }
+                if session_id == &s.id && text == SAVE_CONFLICT)).count();
+        assert_eq!(count(&c), usize::from(action == "closing"));
+        assert_eq!(count(&all), usize::from(matches!(action, "closing" | "detach")));
+        let weak = Arc::downgrade(&s);
+        hub.remove_session(&s.id);
+        drop(s);
+        assert!(weak.upgrade().is_none());
+    }
+
+    #[tokio::test]
+    async fn stale_conflict_watcher_is_silent() { stale_watcher("replace").await; }
+
+    #[tokio::test]
+    async fn changed_base_is_silent() { stale_watcher("base").await; }
+
+    #[tokio::test]
+    async fn stopped_watcher_is_silent() { stale_watcher("stop").await; }
+
+    #[tokio::test]
+    async fn temporary_close_still_warns() { stale_watcher("closing").await; }
+
+    #[tokio::test]
+    async fn detached_watcher_keeps_watch_all() { stale_watcher("detach").await; }
 
     #[tokio::test]
     async fn registration_and_retirement_have_no_unowned_interval() {

@@ -698,11 +698,194 @@ fn err_frame(id: u64, e: crate::api::ApiError) -> ServerFrame {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ops::tests::{attach_req, fixture};
+    use crate::ops::tests::{Point, Probe, Release, attach_req, fixture};
+    use crate::ops::{SAVE_CONFLICT, SESSION_STOP_WAIT};
+    use crate::ops::tests::{close_history, edits_free, history};
+    use crate::api::attach_socket;
+    use futures_util::poll;
+
+    const BARRIER: &str =
+        "历史记录损坏或消息标识冲突，原记录已保留。模型只使用隔离点之后的上下文，较早文字可翻阅。";
 
     type ClientWs = tokio_tungstenite::WebSocketStream<
         tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
     >;
+
+    async fn admission_cut(stop: bool) {
+        let (hub, x, y) = history().await;
+        let p = Probe::install(&hub, None);
+        let guard = hub.config_files_lock.lock().await;
+        let preview = hub.preview_slots.available_permits();
+        let clients: [_; 4] = std::array::from_fn(|_| hub.add_conn());
+        let mut pending = Vec::new();
+        for (i, c) in clients.iter().enumerate() {
+            let mut work = Box::pin(attach_socket(&hub, c, 1, attach_req(&x, true)));
+            p.drive(&mut work, Point::ConfigWait, i + 1).await;
+            assert_eq!(c.attach_slots.available_permits(), 0);
+            pending.push(work);
+        }
+        assert_eq!(hub.attach_slots.available_permits(), 0);
+        let other = hub.add_conn();
+        {
+            let mut waiter = std::pin::pin!(attach_socket(&hub, &other, 2, attach_req(&y, false)));
+            assert!(poll!(&mut waiter).is_pending());
+            assert_eq!(other.attach_slots.available_permits(), 0);
+        }
+        assert_eq!(other.attach_slots.available_permits(), 1);
+        if stop { hub.shutdown.cancel(); } else { for c in &clients { c.kill.cancel(); } }
+        let mut rejected = 0;
+        for work in &mut pending {
+            if matches!(poll!(work), std::task::Poll::Ready(Err(_))) { rejected += 1; }
+        }
+        let free = clients.iter().all(|c| c.attach_slots.available_permits() == 1)
+            && hub.attach_slots.available_permits() == 4;
+        let settled = edits_free(&hub).await;
+        let live = stop || {
+            let mut next = std::pin::pin!(attach_socket(&hub, &other, 3, attach_req(&y, false)));
+            matches!(poll!(&mut next), std::task::Poll::Ready(Ok(()))) &&
+                matches!(other.out.drain().first(), Some(ServerFrame::Response { id: 3, ok: true, .. }))
+        };
+        assert_eq!(p.count(Point::ConfigWork), 0);
+        assert_eq!(hub.preview_slots.available_permits(), preview);
+        assert_eq!(rejected, 4);
+        assert!(free && settled && live && hub.attach_slots.available_permits() == 4);
+        drop(guard);
+    }
+
+    #[tokio::test]
+    async fn killed_load_releases_admission_and_edit() { admission_cut(false).await; }
+
+    #[tokio::test]
+    async fn stopped_load_releases_edit() { admission_cut(true).await; }
+
+    #[tokio::test]
+    async fn writer_exit_interrupts_loading() {
+        use tokio::io::AsyncReadExt;
+        use tokio_tungstenite::tungstenite::protocol::Role;
+        let (hub, x, _) = history().await;
+        let p = Probe::install(&hub, None);
+        let c = hub.add_conn();
+        let _guard = hub.config_files_lock.lock().await;
+        let (writer, mut peer) = tokio::io::duplex(16);
+        let ws = WebSocketStream::from_raw_socket(writer, Role::Server, None).await;
+        send_rpc_result(&c, Some(1), Ok(json!({})), None);
+        let writer = tokio::spawn(write_loop(c.clone(), ws, WRITE_TIMEOUT));
+        assert!(matches!(tokio::time::timeout(WRITER_JOIN_TIMEOUT, peer.read_u8()).await, Ok(Ok(_))));
+        let mut work = std::pin::pin!(attach_socket(&hub, &c, 2, attach_req(&x, true)));
+        p.drive(&mut work, Point::ConfigWait, 1).await;
+        drop(peer);
+        assert!(matches!(tokio::time::timeout(WRITER_JOIN_TIMEOUT, writer).await, Ok(Ok(()))));
+        send_rpc_result(&c, Some(3), Ok(json!({})), None);
+        assert!(c.kill.is_cancelled() && c.out.drain().is_empty());
+        assert!(matches!(poll!(&mut work), std::task::Poll::Ready(Err(_))));
+        assert!(edits_free(&hub).await && c.attach_slots.available_permits() == 1);
+        assert_eq!(hub.attach_slots.available_permits(), 4);
+    }
+
+    async fn late_install(point: Point, direct: bool) {
+        let (hub, x, _) = history().await;
+        let c = hub.add_conn();
+        c.lock().hello = true;
+        c.lock().frontend = true;
+        let all = hub.add_conn();
+        all.lock().hello = true;
+        all.lock().watch_all = true;
+        let p = Probe::install(&hub, Some(point));
+        let release = Release(p.clone());
+        let guard = if point == Point::ConfigWait { Some(hub.config_files_lock.lock().await) } else { None };
+        let mut work = std::pin::pin!(async {
+            let req = Request::Attach {
+                session_id: x.id.clone(), foreground: true, limit: None,
+                goal: Some(ref_proto::GoalUpdate { text: Some("skip".into()), files: None }),
+            };
+            if direct { crate::api::handle(&hub, &c, req).await.map(|_| ()) }
+            else { attach_socket(&hub, &c, 2, req).await }
+        });
+        p.drive(&mut work, point, 1).await;
+        assert_eq!(hub.attach_slots.available_permits(), if direct { 4 } else { 3 });
+        if point == Point::DbResult { assert!(hub.config_files_lock.try_lock().is_ok()); }
+        c.kill.cancel();
+        let status = poll!(&mut work);
+        let freed = edits_free(&hub).await && hub.attach_slots.available_permits() == 4
+            && c.attach_slots.available_permits() == 1;
+        drop(guard);
+        drop(release);
+        if status.is_pending() { let _ = tokio::time::timeout(SESSION_STOP_WAIT, &mut work).await.expect("load"); }
+        p.reached(Point::WorkerDone, if point == Point::ConfigWork { 2 } else { 1 }).await;
+        assert!(hub.store.flush().is_ok());
+        let saved = hub.store.load(&x.id).ok().expect("history");
+        assert_eq!(p.initializations(), [0; 5]);
+        assert_eq!(p.count(Point::Viewed), 0);
+        assert_eq!(p.count(Point::ConfigWork), usize::from(point == Point::ConfigWork));
+        assert!(hub.session(&x.id).is_none() && saved.info.closed_at == x.info().closed_at);
+        assert!(saved.info.goal.is_none() && saved.messages.len() == 1 && saved.messages[0].raw_text() == "keep");
+        assert!(c.lock().fg.is_empty());
+        assert!(c.lock().watch.is_empty());
+        for conn in [&c, &all] {
+            assert!(!conn.out.drain().iter().any(|f| matches!(f, ServerFrame::Event { .. } | ServerFrame::Response { .. })));
+        }
+        assert!(freed && matches!(status, std::task::Poll::Ready(Err(_))));
+    }
+
+    #[tokio::test]
+    async fn cancelled_history_has_no_late_install() { late_install(Point::ConfigWait, false).await; }
+
+    #[tokio::test]
+    async fn cancelled_db_has_no_late_install() { late_install(Point::DbResult, false).await; }
+
+    #[tokio::test]
+    async fn cancelled_config_has_no_late_install() { late_install(Point::ConfigWork, false).await; }
+
+    #[tokio::test]
+    async fn cancelled_direct_handle_drops_edit() { late_install(Point::ConfigWork, true).await; }
+
+    async fn loopback(hub: &Arc<Hub>, readonly: bool) -> (ClientWs, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.ok().expect("bind");
+        let addr = listener.local_addr().ok().expect("addr");
+        let (auth, _) = resolve_hosts(&["127.0.0.1".into()], String::new());
+        let auth = auth.with_observer_token(Some("fixture".into()));
+        let h = hub.clone();
+        let task = tokio::spawn(async move {
+            let (stream, peer) = listener.accept().await.ok().expect("accept");
+            handle_conn(h, stream, peer, Arc::new(auth)).await;
+        });
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/")).await.ok().expect("connect");
+        send_frame(&mut ws, 1, Request::Hello {
+            client: "test".into(), version: ref_proto::PROTOCOL_VERSION,
+            cwd: hub.opts.data_dir.to_string_lossy().into_owned(), token: readonly.then(|| "fixture".into()),
+            notify: vec![], client_pid: None, relaunch_args: None, client_cwd: None,
+        }).await;
+        assert!(next_response(&mut ws, SESSION_STOP_WAIT).await.1);
+        (ws, task)
+    }
+
+    async fn reader_cut(id: Option<u64>) {
+        let (hub, x, _) = history().await;
+        let (mut ws, mut task) = loopback(&hub, false).await;
+        let p = Probe::install(&hub, None);
+        let guard = hub.config_files_lock.lock().await;
+        let frame = ClientFrame { id, req: attach_req(&x, true) };
+        let text = serde_json::to_string(&frame).ok().expect("encode");
+        assert!(ws.send(WsMsg::text(text)).await.is_ok());
+        p.reached(Point::ConfigWait, 1).await;
+        let clients = hub.conns();
+        let [c] = clients.as_slice() else { panic!("connections"); };
+        assert_eq!(c.attach_slots.available_permits(), usize::from(id.is_none()));
+        c.kill.cancel();
+        // Bound the observation, then always unblock the pre-fix reader and join it.
+        let joined = tokio::time::timeout(WRITER_JOIN_TIMEOUT, &mut task).await;
+        let free = hub.conns().is_empty() && edits_free(&hub).await && c.attach_slots.available_permits() == 1
+            && hub.attach_slots.available_permits() == 4;
+        drop(guard);
+        if joined.is_err() { assert!(task.await.is_ok()); }
+        assert!(matches!(joined, Ok(Ok(()))) && free && hub.session(&x.id).is_none());
+    }
+
+    #[tokio::test]
+    async fn killed_reader_finishes_loading() { reader_cut(Some(2)).await; }
+
+    #[tokio::test]
+    async fn killed_idless_reader_finishes_loading() { reader_cut(None).await; }
 
     #[tokio::test]
     async fn stalled_attach_holds_only_its_slots() {
@@ -868,6 +1051,7 @@ mod tests {
                 st.history_barrier = true;
                 st.messages.clear();
                 st.window_start_seq = 1;
+                st.dup_anchor = Some(crate::session::history_gap(0));
                 st.text_base.mark_conflict();
             }
             // No yield between marking the conflict and inspecting the FIFO:
@@ -883,15 +1067,19 @@ mod tests {
             let frames = conn.out.drain();
             let mut events = frames.iter();
             assert!(matches!(events.next(), Some(ServerFrame::Response { id: 2, ok: true, result, .. })
-                if result["snapshot"]["messages"].as_array().is_some_and(|m| m.len() == 1)));
+                if result["snapshot"]["messages"].as_array().is_some_and(|m| m.len() == 1)
+                    && result["snapshot"]["messages"][0]["id"] == "history-gap@0"
+                    && result["snapshot"]["total_messages"] == 1 && result["snapshot"]["start_seq"] == 0));
+            assert!(s.lock().messages.is_empty());
             if readonly {
                 assert!(matches!(events.next(), Some(ServerFrame::Event { session_id, event: E::Error { text } })
-                    if session_id == &s.id && text.starts_with(crate::ops::SAVE_CONFLICT) && text.contains('\n')));
+                    if session_id == &s.id && text == &format!("{SAVE_CONFLICT}\n{BARRIER}")));
                 assert_eq!(s.info().attached, 0);
             } else {
                 assert!(matches!(events.next(), Some(ServerFrame::Event { event: E::Info { .. }, .. })));
-                for _ in 0..2 {
-                    assert!(matches!(events.next(), Some(ServerFrame::Toast { level: ToastLevel::Warn, .. })));
+                for expected in [BARRIER, SAVE_CONFLICT] {
+                    assert!(matches!(events.next(), Some(ServerFrame::Toast { level: ToastLevel::Warn, text })
+                        if text == expected));
                 }
             }
             assert!(matches!(events.next(), Some(ServerFrame::Event { event: E::Queue { .. }, .. })));
@@ -956,6 +1144,140 @@ mod tests {
             panic!("missing ping");
         }).await.expect("ping timeout")
     }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Order { WatchFirst, AttachFirst, ConflictLast, FailedClose }
+
+    fn warnings(frames: &[ServerFrame], sid: &str, reply: bool) -> Vec<String> {
+        use ref_proto::SessionEvent;
+        let mut pending = reply;
+        let mut errors = vec![];
+        for frame in frames {
+            match frame {
+                ServerFrame::Response { id: 2, ok: true, result, .. } if pending => {
+                    assert!(result["snapshot"]["info"]["id"] == sid);
+                    pending = false;
+                }
+                ServerFrame::Event { session_id, event: SessionEvent::Error { text } } => {
+                    assert!(!pending && session_id == sid);
+                    errors.push(text.clone());
+                }
+                ServerFrame::Response { .. } | ServerFrame::Toast { .. } |
+                ServerFrame::Event { event: SessionEvent::Closed, .. } => panic!("unexpected frame"),
+                _ => {}
+            }
+        }
+        assert!(!pending);
+        errors
+    }
+
+    async fn warning_order(order: Order, empty: bool, text_only: bool) {
+        use crate::session::user_message;
+        use ref_proto::MessageSource::Human;
+        let (hub, old) = fixture(text_only).await;
+        if !empty { old.lock().messages.push(user_message(Human, "suffix".into(), vec![])); }
+        close_history(&hub, &old).await;
+        assert!(hub.store.reference_lease().is_ok_and(|shared| shared != text_only));
+        let db = rusqlite::Connection::open(&hub.store.path).ok().expect("fixture");
+        assert!(matches!(db.execute("UPDATE messages SET data='{' WHERE session_id=? AND seq=0", [&old.id]), Ok(1)));
+        let s = crate::ops::get_or_load(&hub, &old.id).await.ok().expect("reopen");
+        assert!(hub.store.flush().is_ok());
+        let base = {
+            let st = s.lock();
+            assert!(st.history_barrier && st.dup_anchor.is_some() && st.window_start_seq == 1);
+            assert!(st.messages.is_empty() == empty && !st.text_base.conflicted());
+            st.text_base.clone()
+        };
+        let p = Probe::install(&hub, Some(Point::WatchReady));
+        let release = Release(p.clone());
+        let (mut ws, task) = loopback(&hub, true).await;
+        let clients: [_; 7] = std::array::from_fn(|_| {
+            let c = hub.add_conn();
+            c.lock().hello = true;
+            c.lock().readonly = true;
+            c
+        });
+        let [full, attached, all, _idle, silent, killed, other] = &clients;
+        full.lock().readonly = false;
+        full.lock().watch.insert(s.id.clone());
+        attached.lock().watch.insert(s.id.clone());
+        all.lock().watch_all = true;
+        silent.lock().hello = false;
+        silent.lock().watch_all = true;
+        killed.lock().watch_all = true;
+        killed.kill.cancel();
+        other.lock().watch.insert("other".into());
+        let mut early = vec![];
+        if order == Order::ConflictLast {
+            send_frame(&mut ws, 2, attach_req(&s, false)).await;
+            early = through_ping(&mut ws).await;
+        }
+        if order == Order::FailedClose {
+            assert!(db.execute_batch("CREATE TRIGGER refuse BEFORE INSERT ON messages BEGIN SELECT RAISE(ABORT,'stop'); END").is_ok());
+            s.lock().messages.push(user_message(Human, "copy this".into(), vec![]));
+            assert!(crate::api::handle(&hub, full, Request::Close { session_id: s.id.clone() }).await.is_err());
+            assert!(base.conflicted() && !s.lock().closed && s.info().closed_at.is_none());
+        } else {
+            base.mark_conflict();
+        }
+        p.reached(Point::WatchReady, 1).await;
+        if matches!(order, Order::AttachFirst | Order::FailedClose) {
+            send_frame(&mut ws, 2, attach_req(&s, false)).await;
+            early = through_ping(&mut ws).await;
+        }
+        let before = clients.each_ref().map(|c| c.out.drain());
+        drop(release);
+        p.reached(Point::WatchDone, 1).await;
+        let tail = through_ping(&mut ws).await;
+        let after = clients.each_ref().map(|c| c.out.drain());
+        let mut last = vec![];
+        if order == Order::WatchFirst {
+            send_frame(&mut ws, 2, attach_req(&s, false)).await;
+            last = through_ping(&mut ws).await;
+        }
+        drop(ws);
+        assert!(matches!(tokio::time::timeout(SESSION_STOP_WAIT, task).await, Ok(Ok(()))));
+        let both = format!("{SAVE_CONFLICT}\n{BARRIER}");
+        if order == Order::WatchFirst {
+            assert!(warnings(&tail, &s.id, false).is_empty());
+            assert!(warnings(&last, &s.id, true) == [both.as_str()]);
+        } else {
+            let first = if order == Order::ConflictLast { BARRIER } else { both.as_str() };
+            assert!(warnings(&early, &s.id, true) == [first]);
+            assert!(warnings(&tail, &s.id, false) == [both.as_str()]);
+            if order == Order::FailedClose {
+                assert!(early.iter().any(|f| matches!(f, ServerFrame::Response { result, .. }
+                    if result["snapshot"]["messages"].to_string().contains("copy this"))));
+            }
+        }
+        for frames in before { assert!(warnings(&frames, &s.id, false).is_empty()); }
+        for (i, frames) in after.iter().enumerate() {
+            let errors = warnings(frames, &s.id, false);
+            match i {
+                0 | 2 => assert!(errors == [SAVE_CONFLICT]),
+                1 => assert!(errors == [both.as_str()]),
+                _ => assert!(errors.is_empty()),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn watcher_after_combined_warning() { warning_order(Order::AttachFirst, false, false).await; }
+
+    #[tokio::test]
+    async fn watcher_after_empty_window() { warning_order(Order::AttachFirst, true, false).await; }
+
+    #[tokio::test]
+    async fn watcher_before_attach() { warning_order(Order::WatchFirst, false, false).await; }
+
+    #[tokio::test]
+    async fn conflict_after_barrier_attach() { warning_order(Order::ConflictLast, false, false).await; }
+
+    #[tokio::test]
+    async fn failed_shared_close_retains_both() { warning_order(Order::FailedClose, false, false).await; }
+
+    #[tokio::test]
+    async fn failed_text_close_retains_both() { warning_order(Order::FailedClose, false, true).await; }
 
     #[tokio::test]
     async fn attach_response_precedes_later_changes() {

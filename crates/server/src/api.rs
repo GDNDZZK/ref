@@ -1298,6 +1298,8 @@ async fn attach<T>(
     };
     if opened_in_front {
         hub.last_open.note_viewed(&session_id);
+        #[cfg(test)]
+        if let Some(p) = hub.w3_probe.get() { p.hit(crate::ops::tests::Point::Viewed); }
     }
     if goal_changed {
         crate::ops::persist(hub, &s);
@@ -3154,6 +3156,35 @@ mod tests {
     thread_local! {
         pub(super) static PIN_WORKER: std::cell::RefCell<Option<(mpsc::SyncSender<()>, mpsc::Receiver<()>)>> =
             const { std::cell::RefCell::new(None) };
+    }
+
+    #[tokio::test]
+    async fn bad_sid_preserves_access_order() {
+        let (hub, _) = fixture(false).await;
+        let c = hub.add_conn();
+        let id = "@".repeat(4096);
+        let attach = |goal| Request::Attach { session_id: id.clone(), foreground: true, limit: None, goal };
+        let epoch = hub.load_epoch();
+        c.lock().readonly = true;
+        let fence = hub.update.settle_edits().await;
+        let goal = ref_proto::GoalUpdate { text: Some("deny".into()), files: None };
+        assert!(crate::api::attach_socket(&hub, &c, 1, attach(Some(goal))).await
+            .is_err_and(|e| e.code == Some(ref_proto::ERR_READ_ONLY)));
+        let busy = hub.update.session_edit().err().expect("edit busy");
+        assert!(handle(&hub, &c, attach(None)).await.is_err_and(|e| e.message == busy));
+        drop(fence);
+        const MISS: &str = "Session not found or history unavailable.";
+        assert!(handle(&hub, &c, attach(None)).await.is_err_and(|e| e.message == MISS));
+        c.lock().readonly = false;
+        for (req, expected) in [
+            (attach(None), MISS),
+            (Request::Close { session_id: id.clone() }, "Invalid session id"),
+            (Request::SetPinned { session_id: id.clone(), pinned: true }, "Invalid session id"),
+            (Request::Delete { session_id: id.clone() }, "Session deletion could not be confirmed."),
+        ] {
+            assert!(handle(&hub, &c, req).await.is_err_and(|e| e.message == expected));
+            assert!(Arc::ptr_eq(&epoch, &hub.load_epoch()));
+        }
     }
 
     #[tokio::test]
