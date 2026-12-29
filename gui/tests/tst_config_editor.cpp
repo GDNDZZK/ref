@@ -989,12 +989,14 @@ private slots:
 			if(over)
 			{
 				f.script.previewChanges = {};
+				f.script.savedChanges = QJsonArray{marks.at(0), pinAt(root, u"K"_s), hiddenChange(u"J"_s)};
 				f.reject(f.pick(u"H"_s), {u"Y"_s, u"H"_s, u"K"_s, u"J"_s});
 			}
 			else
 			{
 				f.script.previewChanges = {b};
 				f.adopt(f.pick(u"H"_s), {u"Y"_s, u"H"_s, u"K"_s}, 1, 0);
+				f.script.savedChanges = QJsonArray{b};
 				f.saveDraft();
 			}
 			return;
@@ -1190,6 +1192,8 @@ private slots:
 			{
 				f.editor.undoReset(false);
 				f.prior = {};
+				// Undo keeps the ordinary spawn edit. A is absent, not reintroduced by Save.
+				f.script.savedChanges = QJsonArray{pinAt({u"agent"_s, u"a"_s, u"spawn"_s}, u"H"_s), y};
 				f.script.previewChanges = {pinAt({u"agent"_s, u"a"_s, u"can_spawn"_s}, u"H"_s)};
 				f.reject(f.pick(u"Y"_s), {u"Y"_s});
 				return;
@@ -1198,6 +1202,7 @@ private slots:
 			f.script.previewChanges = {};
 			if(scenario == "miss-alias"_L1)
 			{
+				f.script.savedChanges = QJsonArray{pinAt({u"agent"_s, u"a"_s, u"spawn"_s}, u"H"_s)};
 				f.reject(f.pick(u"H"_s), {u"Y"_s, u"H"_s});
 				return;
 			}
@@ -1301,6 +1306,7 @@ private slots:
 					f.editor.setRawText(draft + u'\n');
 				}
 				f.script.preview = uR"({"x":1,"y":2})"_s;
+				f.script.savedChanges = QJsonArray{x, k, y};
 				f.reject(f.pick(u"H"_s), {u"H"_s, u"K"_s});
 				return;
 			}
@@ -1323,6 +1329,7 @@ private slots:
 		if(visible)
 		{
 			f.script.preview = first;
+			f.script.savedChanges = QJsonArray{x, a};
 			f.reject(f.pick(scenario == "visible"_L1 ? u"H"_s : u"A"_s), {u"Y"_s, u"A"_s, u"H"_s});
 		}
 		else if(scenario == "only-H"_L1)
@@ -1337,15 +1344,19 @@ private slots:
 			if(scenario == "move"_L1)
 			{
 				f.script.previewChanges = {change(u"y"_s, u"H"_s)};
+				f.script.savedChanges = QJsonArray{x, k};
 				f.reject(f.pick(u"K"_s), {u"Y"_s, u"K"_s});
 				return;
 			}
 			f.script.previewChanges = {x};
 			f.adopt(f.pick(u"K"_s), {u"Y"_s, u"K"_s});
+			f.script.savedChanges = QJsonArray{x};
 			f.saveDraft();
 		}
 		else
 		{
+			// Only Y was released. H still writes x:3, so its row cannot be redacted.
+			f.script.savedChanges = QJsonArray{x, k};
 			f.reject(f.pick(scenario == "reverse"_L1 ? u"K"_s : u"H"_s), all);
 		}
 	}
@@ -2235,7 +2246,10 @@ private slots:
 			f.adopt(f.pick(u"A"_s), {u"Y"_s, u"A"_s});
 			f.script.previewChanges = {};
 			if(two)
+			{
+				f.script.savedChanges = QJsonArray{f.h, f.b, c};
 				f.reject(f.pick(u"H"_s), {u"Y"_s, u"A"_s, u"H"_s, u"B"_s, u"C"_s});
+			}
 			else
 				f.adopt(f.pick(u"H"_s), {u"Y"_s, u"A"_s, u"H"_s, u"B"_s}, 1);
 			return;
