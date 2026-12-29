@@ -4151,6 +4151,241 @@ private slots:
 		QVERIFY(f.calls(u"save_config_file"_s) == 0 && f.calls(u"preview_config_reset"_s) == 0);
 	}
 
+	void readExitOwnership_data()
+	{
+		scenarios({"point", "active", "backup", "locked-fail", "locked-fresh", "old-error", "reset", "edit",
+		           "plain-point", "plain-active", "plain-backup"});
+	}
+
+	void readExitOwnership()
+	{
+		QFETCH(QString, scenario);
+		const bool active = scenario.endsWith("active"_L1), backup = scenario.endsWith("backup"_L1);
+		const bool locked = scenario.startsWith("locked-"_L1), refused = scenario == "locked-fail"_L1;
+		const bool reset = scenario == "reset"_L1, edit = scenario == "edit"_L1;
+		const bool takeover = !reset && !edit && !scenario.startsWith("plain-"_L1);
+		SaveRefusalFixture f;
+		auto& e = f.editor;
+		const auto read = u"get_config_files"_s, write = u"save_config_file"_s;
+		const auto other = f.stub.m_backupFile;
+		f.stub.m_backupRaw = uR"({"x":0})"_s;
+		if(locked) f.lockAndDiscard(false);
+		else f.load(uR"({"x":1})"_s, {}, true);
+		QVERIFY(!QTest::currentTestFailed());
+		if(backup)
+		{
+			e.loadFile(other);
+			QTRY_VERIFY(!e.isBusy() && e.selectedFile() == other);
+		}
+		QVERIFY(e.writable() && e.canEdit() == !locked && !e.isDirty() && !e.isBusy());
+		QVERIFY(e.selectedFile() == (backup ? other : f.file) && e.isSelectedFileActive() == !backup);
+		QVERIFY(e.rawText() == (backup ? f.stub.m_backupRaw : f.stub.m_activeRaw));
+		QVERIFY(e.isSelectedFileSubscribed() == locked && e.subscriptionChanges().size() == (locked ? 1 : 0));
+		QVERIFY(e.warnings().isEmpty() && e.parseError().isEmpty() && e.errorText().isEmpty());
+		QVERIFY(!e.canUndoReset() && !e.canRedoReset() && e.resetReview().isEmpty());
+		QVERIFY(f.saved.isEmpty() && f.toast.isEmpty() && f.failed.size() == (locked ? 2 : 0));
+		QCOMPARE(f.calls(write), locked ? 1 : 0);
+
+		// Freeze B and C independently, including two distinct ready revisions on the locked path.
+		const auto bFile = active || locked ? f.file : other;
+		const auto cFile = active ? other : f.file;
+		const auto bRaw = uR"({"x":2})"_s, cRaw = uR"({"x":3})"_s, draft = u"{\"x\":4}\n"_s;
+		if(locked)
+		{
+			QCOMPARE(f.stub.m_scripts.value(f.file).generation, 1);
+			f.stub.m_scripts[f.file].changes = {};
+			++f.stub.m_scripts[f.file].generation;
+		}
+		if(bFile == f.file) f.stub.m_activeRaw = bRaw;
+		else f.stub.m_backupRaw = bRaw;
+		auto b = f.stub.snapshot(bFile);
+		const QStringList marker{u"read-marker"_s};
+		b.insert(u"warnings"_s, QJsonArray::fromStringList(marker));
+		if(locked) ++f.stub.m_scripts[f.file].generation;
+		if(cFile == f.file) f.stub.m_activeRaw = cRaw;
+		else f.stub.m_backupRaw = cRaw;
+		const auto c = f.stub.snapshot(cFile);
+		const auto cRevision = f.stub.revision(cFile);
+
+		QSignalSpy files(&e, &Editor::filesChanged), edits(&e, &Editor::draftEditsChanged);
+		QSignalSpy raw(&e, &Editor::rawTextChanged), errors(&e, &Editor::errorTextChanged);
+		struct State
+		{
+			QString file, text, error;
+			QStringList warnings;
+			QVariantList marks;
+			int revision;
+			quint64 serial;
+			bool editable, dirty, undo, redo, review;
+			qsizetype files, edits, raw, errors, toast, saved, failed;
+			bool operator==(const State&) const = default;
+		};
+		const auto state = [&] {
+			return State{e.selectedFile(), e.rawText(), e.errorText(), e.warnings(), e.subscriptionChanges(),
+			             e.revision(), e.draftSerial(), e.canEdit(), e.isDirty(), e.canUndoReset(), e.canRedoReset(),
+			             !e.resetReview().isEmpty(), files.size(), edits.size(), raw.size(), errors.size(),
+			             f.toast.size(), f.saved.size(), f.failed.size()};
+		};
+		const auto initial = state();
+		State afterAction{};
+		const auto start = f.fake.requests().size();
+		const auto answer = f.fake.onRequest;
+		QList<QJsonObject> held;
+		QString busy;
+		bool started = false, enteredIdle = false, leftLoading = false;
+		int exits = 0;
+		QObject observer;
+		connect(&e, &Editor::busyStateChanged, &observer, [&] {
+			busy += e.isSaving() ? u'S' : e.isLoading() ? u'L' : u'-';
+		});
+		QMetaObject::Connection exit;
+		exit = connect(&e, &Editor::busyStateChanged, &observer, [&] {
+			if(e.isLoading())
+			{
+				started = true;
+				return;
+			}
+			if(!started) return;
+			disconnect(exit);
+			++exits;
+			enteredIdle = busy == "L-"_L1 && !e.isBusy() && e.writable() && state() == initial;
+			if(takeover) e.loadFile(cFile);
+			else if(reset) e.reset();
+			else if(edit) e.setRawText(draft);
+			afterAction = state();
+			leftLoading = e.isBusy() && e.isLoading() && !e.isSaving();
+		});
+		const auto cleanup = qScopeGuard([&] {
+			disconnect(&e, nullptr, &observer, nullptr);
+			f.fake.onRequest = answer;
+		});
+		f.fake.onRequest = [&](const QJsonObject& request) {
+			if(request.value(u"op"_s) == read && request.value(u"cwd"_s).toString() == "/work"_L1)
+				held.append(request);
+			else
+				answer(request);
+		};
+
+		// Check the wire log, not the stub's subset. Only barriers omit cwd;
+		// active reload also dispatches mcp_status before its Get.
+		const auto traffic = [&](int reads, int barriers) {
+			const auto requests = f.fake.requests().mid(start);
+			const int prefix = active ? 2 : 0;
+			if(held.size() != reads || requests.size() != prefix + reads + barriers) return false;
+			if(active && (requests.at(0).value(u"op"_s).toString() != "reload_config"_L1
+			              || requests.at(1).value(u"op"_s).toString() != "mcp_status"_L1)) return false;
+			QList<QJsonValue> ids;
+			for(const auto& r : requests)
+			{
+				const auto id = r.value(u"id"_s);
+				if(id.toInteger() <= 0 || ids.contains(id)) return false;
+				ids.append(id);
+			}
+			for(int i = 0; i < reads; ++i)
+			{
+				const auto r = requests.at(prefix + i);
+				if(r != held.at(i) || r.value(u"op"_s) != read) return false;
+				if(i == 0 && locked)
+				{
+					if(r.contains(u"file"_s)) return false;
+				}
+				else if(r.value(u"file"_s) != (i == 0 ? bFile : cFile)) return false;
+			}
+			for(int i = 0; i < barriers; ++i)
+			{
+				const auto r = requests.at(prefix + reads + i);
+				if(r.value(u"op"_s) != read || r.contains(u"cwd"_s) || r.value(u"file"_s) != f.file) return false;
+			}
+			return true;
+		};
+
+		if(active || backup || locked) e.reloadFromDisk();
+		else e.loadFile(bFile);
+		QTRY_COMPARE(held.size(), 1);
+		QVERIFY(traffic(1, 0) && busy == "L"_L1 && e.isLoading() && !e.isSaving());
+		const auto first = held.first();
+		if(scenario == "old-error"_L1) f.fake.fail(first, u"refused"_s, u"config_commit_unknown"_s);
+		else f.fake.respond(first, b);
+		QTRY_COMPARE(exits, 1);
+		QVERIFY(enteredIdle && leftLoading == takeover);
+		if(!reset && !edit) QVERIFY(afterAction == initial);
+		if(edit) QVERIFY(afterAction.dirty && afterAction.serial > initial.serial && afterAction.errors == 0);
+		if(takeover)
+		{
+			QTRY_COMPARE(held.size(), 2);
+			QVERIFY(traffic(2, 0));
+		}
+		f.barrier();
+		QVERIFY(!QTest::currentTestFailed() && traffic(takeover ? 2 : 1, 1));
+		if(takeover)
+		{
+			// Capture the gap before C can mask a stale installation, unlock or error.
+			const bool stillLoading = busy == "L-L"_L1 && e.isLoading() && !e.isSaving() && e.isBusy();
+			const auto pending = state();
+			const auto second = held.last();
+			if(refused) f.fake.fail(second, u"refused"_s, u"config_commit_unknown"_s);
+			else f.fake.respond(second, c);
+			f.barrier();
+			QVERIFY(!QTest::currentTestFailed() && traffic(2, 2));
+			QVERIFY(stillLoading && pending.editable == initial.editable);
+			QVERIFY(pending.errors == 0 && pending.files == 0 && pending == initial);
+		}
+
+		QVERIFY(exits == 1 && busy == (takeover ? u"L-L-"_s : u"L-"_s) && !e.isBusy());
+		QVERIFY(f.saved.isEmpty() && f.failed.size() == initial.failed && e.parseError().isEmpty());
+		QVERIFY(!e.canUndoReset() && !e.canRedoReset() && e.resetReview().isEmpty());
+		if(reset)
+		{
+			QVERIFY(!e.canEdit() && !e.isDirty() && e.files().isEmpty() && e.rawText() == "{}\n"_L1);
+			QVERIFY(e.subscriptionChanges().isEmpty() && e.warnings().isEmpty() && e.errorText().isEmpty());
+			QVERIFY(f.toast.isEmpty() && state() == afterAction);
+			return;
+		}
+		if(edit || refused)
+		{
+			QVERIFY(e.isDirty() == edit && e.canEdit() == edit && e.selectedFile() == initial.file);
+			QVERIFY(e.rawText() == (edit ? draft : initial.text) && files.isEmpty() && f.toast.isEmpty());
+			auto expected = afterAction;
+			expected.error = u"Configuration is stale or unavailable. Keep a copy of your draft and reload."_s;
+			++expected.errors;
+			QVERIFY(state() == expected);
+			return;
+		}
+
+		QVERIFY(files.size() == 1 && edits.size() == 1 && raw.size() == 1 && errors.isEmpty());
+		QVERIFY(e.revision() == initial.revision + 1 && e.draftSerial() == initial.serial + 1);
+		QVERIFY(e.canEdit() && !e.isDirty() && e.errorText().isEmpty() && e.subscriptionChanges().isEmpty());
+		QVERIFY(e.selectedFile() == (takeover ? cFile : bFile) && e.rawText() == (takeover ? cRaw : bRaw));
+		QVERIFY(takeover ? e.warnings().isEmpty() : e.warnings() == marker);
+		if(!takeover && (active || backup))
+		{
+			QCOMPARE(f.toast.size(), 1);
+			QVERIFY(f.toast.first().at(0).toString() == "info"_L1);
+		}
+		else QVERIFY(f.toast.isEmpty());
+
+		if(scenario == "locked-fresh"_L1)
+		{
+			QVERIFY(e.isSelectedFileSubscribed() && e.editStatus() == "ready"_L1 && e.setMode(u"json"_s));
+			const auto count = f.fake.requests().size();
+			e.setRawText(draft);
+			QVERIFY(e.isDirty() && e.parseError().isEmpty());
+			f.stub.m_scripts[f.file].savedChanges = QJsonArray{change(u"x"_s, u"new"_s)};
+			e.save();
+			QTRY_VERIFY(!e.isBusy());
+			f.barrier();
+			QVERIFY(!QTest::currentTestFailed() && f.fake.requests().size() == count + 2);
+			const auto sent = f.fake.requests().at(count);
+			const auto fence = f.fake.requests().last();
+			QVERIFY(fence.value(u"op"_s) == read && !fence.contains(u"cwd"_s) && fence.value(u"file"_s) == f.file);
+			QVERIFY(sent.value(u"id"_s) != fence.value(u"id"_s) && sent.value(u"cwd"_s).toString() == "/work"_L1);
+			QVERIFY(f.calls(write) == 2 && sent.value(u"op"_s) == write && sent.value(u"file"_s) == f.file);
+			QVERIFY(sent.value(u"expected_revision"_s) == cRevision && sent.value(u"content"_s) == draft);
+			QVERIFY(!sent.contains(u"release_ids"_s) && f.saved.size() == 1 && f.failed.size() == initial.failed);
+			QVERIFY(f.toast.size() == 1 && e.canEdit() && !e.isDirty() && !e.isBusy() && e.errorText().isEmpty());
+		}
+	}
+
 	void restrictedReadIsNotLocal_data()
 	{
 		scenarios({"legacy", "damaged"});
