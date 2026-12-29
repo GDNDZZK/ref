@@ -689,12 +689,20 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: read
+    outputs:
+      manifest_sha256: ${{ steps.final_bytes.outputs.manifest_sha256 }}
     steps:
       - *get-packages
       - *checksums
       - name: Require independent final-byte acceptance
+        id: final_bytes
         shell: bash
         run: |
+          manifest=$(sha256sum -- dist/SHA256SUMS)
+          manifest=${manifest%% *}
+          [[ "$manifest" =~ ^[0-9a-f]{64}$ ]] || exit 1
+          echo "manifest_sha256=$manifest" >> "$GITHUB_OUTPUT"
+
           # Must bind H, tag, run/attempt, targets, artifact IDs, tools, final digests,
           # VM results and reviewers to a protected record before pinning SHA256SUMS.
           echo '::error::No protected rc.12 final-byte acceptance is connected.'
@@ -720,7 +728,17 @@ jobs:
       - *checksums
       - name: Require dedicated rc.12 notes and protected publication approval
         shell: bash
+        env:
+          ACCEPTANCE_MANIFEST_SHA256: ${{ needs.rc12-acceptance.outputs.manifest_sha256 }}
         run: |
+          if [[ "$GITHUB_REF_NAME" == v0.3.0-rc.12 ]]; then
+            manifest=$(sha256sum -- dist/SHA256SUMS)
+            manifest=${manifest%% *}
+            [[ "$ACCEPTANCE_MANIFEST_SHA256" =~ ^[0-9a-f]{64}$ && "$manifest" == "$ACCEPTANCE_MANIFEST_SHA256" ]] || {
+              echo '::error::Missing, invalid or mismatched rc.12 manifest digest.'
+              exit 1
+            }
+          fi
           if [[ "${GITHUB_REF_NAME,,}" == v0.3.0-rc.12 ]]; then
             notes_file=.github/release-notes/v0.3.0-rc.12.md
             notices=https://github.com/GDNDZZK/ref/blob/v0.3.0-rc.12/docs/third-party-notices.md
