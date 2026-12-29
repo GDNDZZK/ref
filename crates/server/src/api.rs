@@ -1389,8 +1389,8 @@ async fn messages(
     if let Some(before_id) = before {
         // A real anchor must be either absent from all residents or a single
         // history message. An alias is never interpreted as a real ID.
-        let position = |st: &SessionState| -> Result<Option<usize>, ApiError> {
-            if !same_live(hub, &s, st) || !page_disjoint(st, &[]) {
+        let position = |st: &SessionState, disk: &[Message]| -> Result<Option<usize>, ApiError> {
+            if !same_live(hub, &s, st) || !page_disjoint(st, disk) {
                 return Err(MESSAGE_GONE.into());
             }
             if parse_anchor(&before_id).is_some() {
@@ -1404,7 +1404,7 @@ async fn messages(
         };
         let (window, index) = {
             let st = s.lock();
-            (st.window_start_seq, position(&st)?)
+            (st.window_start_seq, position(&st, &[])?)
         };
         let (msgs, start, end) = match index {
             Some(i) if i > 0 || window == 0 => {
@@ -1412,7 +1412,7 @@ async fn messages(
                     return Err(MESSAGE_GONE.into());
                 }
                 let st = s.lock();
-                if st.window_start_seq != window || position(&st)? != index {
+                if st.window_start_seq != window || position(&st, &[])? != index {
                     return Err(MESSAGE_GONE.into());
                 }
                 let end = window.checked_add(i as u64).ok_or(MESSAGE_GONE)?;
@@ -1442,9 +1442,7 @@ async fn messages(
                 .await
                 .map_err(|_| MESSAGE_GONE)??;
                 let st = s.lock();
-                if st.window_start_seq != window || position(&st)? != index
-                    || !page_disjoint(&st, &page.0)
-                {
+                if st.window_start_seq != window || position(&st, &page.0)? != index {
                     return Err(MESSAGE_GONE.into());
                 }
                 page
@@ -1740,27 +1738,32 @@ async fn get_image(
     }
     let mid = ref_proto::image_message_id(&image_id).ok_or(IMAGE_GONE)?;
     let lookup = || image_binding(hub, session.as_ref(), &session_id, mid, &image_id);
-    let (location, image, prompt) = lookup().await?;
-    let result = if prompt {
-        if projected_unavailable(&hub.store, &image).await {
-            Err(Failure::Unavailable)
-        } else {
-            attachments::resolve(hub.store.clone(), image.clone(), observer).await
-        }
+    let binding = lookup().await?;
+    let (_, image, prompt) = &binding;
+    let resolved = if !*prompt {
+        None
+    } else if projected_unavailable(&hub.store, image).await {
+        Some(Err(Failure::Unavailable))
     } else {
-        Ok(ImageData::new(&image.mime, &image.data))
+        Some(attachments::resolve(hub.store.clone(), image.clone(), observer).await)
     };
     #[cfg(test)]
     crate::hub::tests::pause_at("image-resolved");
     // Compare the original slot, not normalized outbound bytes. Invalidation
     // wins over both successful resolution and missing/damaged diagnostics.
-    if lookup().await? != (location, image, prompt) {
+    if lookup().await? != binding {
         return Err(IMAGE_GONE.into());
     }
     if conn.kill.is_cancelled() || hub.shutdown.is_cancelled() || conn.lock().readonly != observer {
         return Err(IMAGE_GONE.into());
     }
-    let image = result.map_err(attachment_error)?;
+    let image = match resolved {
+        Some(result) => result.map_err(attachment_error)?,
+        None => {
+            let (_, original, _) = binding;
+            ImageData::new(original.mime, original.data)
+        }
+    };
     Ok(json!({ "image": image }))
 }
 
@@ -2240,10 +2243,6 @@ async fn undo(
     } else {
         None
     };
-    let mut ids = std::collections::HashSet::new();
-    if !snapshot.ids.iter().all(|id| ids.insert(id)) {
-        return Err(UNDO_CHANGED.into());
-    }
     let (seq, index, target) = if let Some((_, seq, range)) = &prefix {
         if range.writable_start < snapshot.base.id_floor() || *seq < snapshot.base.id_floor()
             || range.messages.iter().any(|m| snapshot.base.ambiguous(&m.id))
@@ -2253,6 +2252,7 @@ async fn undo(
         if *seq < snapshot.floor {
             return Err(attachment_error(Failure::Unavailable));
         }
+        let mut ids: std::collections::HashSet<_> = snapshot.ids.iter().collect();
         if !range.messages.iter().all(|m| ids.insert(&m.id)) {
             return Err(UNDO_CHANGED.into());
         }
@@ -2266,7 +2266,6 @@ async fn undo(
         let (i, target) = snapshot.current.as_ref().ok_or(UNDO_CHANGED)?;
         (window.checked_add(*i as u64).ok_or(UNDO_CHANGED)?, *i, target)
     };
-    drop(ids);
     let restored = restore_prompt(hub, target, false).await;
     #[cfg(test)]
     crate::hub::tests::pause_at("undo-restored");
