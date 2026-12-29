@@ -32,6 +32,7 @@
 #include <QImage>
 #include <QJsonArray>
 #include <QJsonDocument>
+#include <QJSValue>
 #include "workspace/config_json_patcher.h"
 #include <QJsonObject>
 #include <QLocale>
@@ -1410,6 +1411,8 @@ private slots:
 	void configRuleOrderAndPrecision();
 	void configFlushBeforeRepeaterRebuild();
 	void configResetBranchUndoRedo();
+	void configSaveExitContinuation_data();
+	void configSaveExitContinuation();
 	void configUnsentSaveCancelsContinuation();
 	void configWrongReceiptCancelsContinuation();
 	void configExtraResetNeedsConsent();
@@ -14371,6 +14374,253 @@ void TestMainWindow::configResetBranchUndoRedo()
 	editor->setValueAt({u"delay"_s}, 6);
 	QVERIFY(!editor->canRedoReset());
 	QVERIFY(f.warnings.isEmpty());
+}
+
+void TestMainWindow::configSaveExitContinuation_data()
+{
+	QTest::addColumn<QString>("scenario");
+	for(const auto* name : {"pointed", "reset-open", "nested-plain", "nested-action", "normal-close", "saved-first",
+	                        "early-busy", "early-saved-action", "early-failed-action"})
+		QTest::newRow(name) << QString::fromLatin1(name);
+}
+
+void TestMainWindow::configSaveExitContinuation()
+{
+	QFETCH(QString, scenario);
+	using Editor = workspace::ConfigEditorController;
+	ConfigWindow f;
+	auto* e = f.workspace->configEditor();
+	const bool normal = scenario == "normal-close"_L1;
+	const bool reset = scenario == "reset-open"_L1;
+	const bool reads = scenario == "pointed"_L1 || reset || scenario == "saved-first"_L1;
+	const bool action = scenario.endsWith(u"-action"_s);
+	const bool viaSaved = scenario == "saved-first"_L1 || scenario == "early-saved-action"_L1;
+	const bool viaFailed = scenario == "early-failed-action"_L1;
+	const auto file = u"ref.json"_s;
+	const auto raw = uR"({"model":"p/a","delay":2})"_s;
+	const auto read = u"get_config_files"_s, write = u"save_config_file"_s;
+	const auto revision = f.stub.configRevision();
+	const auto answer = f.fake.onRequest;
+	QList<QJsonObject> held;
+	QPointer<QQuickItem> dialog, save;
+	const auto current = [&] {
+		return findItem(f.window->contentItem(), [](auto* item) { return item->objectName() == "configDialog"_L1; });
+	};
+	const auto continuation = [&] {
+		return dialog ? f.engine.newQObject(dialog.data()).property(u"continueAfterSave"_s) : QJSValue();
+	};
+	const auto pending = [&] { return continuation().isObject(); };
+	int exits = 0, takeovers = 0, closed = 0;
+	bool armed = false, started = false, installed = false, clicked = false, hadAction = false;
+	quint64 version = 0;
+	QString trace;
+	QObject observer;
+	QMetaObject::Connection exit, terminal;
+	connect(f.workspace.get(), &Workspace::dialogChanged, &observer, [&] {
+		if(f.workspace->dialog().isEmpty())
+			++closed;
+	});
+	connect(e, &Editor::busyStateChanged, &observer, [&] {
+		if(armed)
+			trace += e->isSaving() ? u'S' : e->isLoading() ? u'L' : u'-';
+	});
+	connect(e, &Editor::saved, &observer, [&] { trace += u'+'; });
+	connect(e, &Editor::saveFailed, &observer, [&] { trace += u'!'; });
+	connect(e, &Editor::toastRequested, &observer, [&](const QString& level) { trace += level == "info"_L1 ? u'i' : u'?'; });
+
+	const auto takeover = [&] {
+		++takeovers;
+		if(reads)
+		{
+			if(reset)
+			{
+				e->reset();
+				e->open();
+			}
+			else
+				e->loadFile(file);
+			return;
+		}
+		if(!viaFailed)
+			e->setValueAt({u"delay"_s}, 8);
+		if(!action)
+		{
+			e->save();
+			return;
+		}
+		const QVariant next = QVariantMap{{u"type"_s, u"new"_s}};
+		clicked = dialog && QMetaObject::invokeMethod(dialog.data(), "guardOrRun", Q_ARG(QVariant, next))
+			&& save && save->isVisible() && save->isEnabled() && QMetaObject::invokeMethod(save.data(), "clicked");
+		hadAction = pending();
+	};
+	const auto onBusy = [&] {
+		if(!armed)
+			return;
+		if(e->isSaving())
+		{
+			started = true;
+			return;
+		}
+		if(!started)
+			return;
+		disconnect(exit);
+		++exits;
+		installed = trace == "S-"_L1 && !e->isBusy() && !e->isLoading() && e->canEdit() && !e->isDirty()
+			&& e->errorText().isEmpty() && e->draftSerial() == version + 1 && !e->canUndoReset() && !e->canRedoReset()
+			&& e->subscriptionChanges().isEmpty() && e->rawText() == raw && e->selectedFile() == file;
+		if(viaFailed)
+			e->setValueAt({u"delay"_s}, 8);
+		else if(!normal && !viaSaved)
+			takeover();
+	};
+	const auto cleanup = qScopeGuard([&] {
+		disconnect(e, nullptr, &observer, nullptr);
+		disconnect(f.workspace.get(), nullptr, &observer, nullptr);
+		f.fake.onRequest = answer;
+	});
+	// Install these before even creating Main.qml. The old signal must neither
+	// authorize a close after the takeover nor retire a newly created listener.
+	if(viaSaved || viaFailed)
+	{
+		terminal = connect(e, viaSaved ? &Editor::saved : &Editor::saveFailed, &observer, [&] {
+			disconnect(terminal);
+			takeover();
+		});
+	}
+	if(scenario == "early-busy"_L1)
+		exit = connect(e, &Editor::busyStateChanged, &observer, onBusy);
+	f.stub.configChanges = {configPin(u"model"_s)};
+	f.open(raw);
+	QVERIFY(!QTest::currentTestFailed() && f.dialog);
+	dialog = f.dialog;
+	QVERIFY(continuation().isNull());
+	QSignalSpy creating(dialog.data(), SIGNAL(creatingNewChanged()));
+	QVERIFY(creating.isValid());
+	const auto base = f.fake.requests().size();
+	const auto packets = [&] {
+		QList<QJsonObject> result;
+		for(const auto& r : f.fake.requests().mid(base))
+		{
+			const auto op = r.value(u"op"_s).toString();
+			if(op == read || op == write || op == "preview_config_reset"_L1)
+				result.append(r);
+		}
+		return result;
+	};
+	auto* button = f.item(u"generalModelRow_reset"_s);
+	QVERIFY(button && QMetaObject::invokeMethod(button, "clicked"));
+	QTRY_VERIFY(e->canUndoReset() && e->isDirty() && !e->isBusy());
+	QVERIFY(e->rawText() == raw && e->canEdit());
+	QCOMPARE(packets().size(), 1);
+	QVERIFY(packets().first().value(u"op"_s).toString() == "preview_config_reset"_L1);
+	QVERIFY(QMetaObject::invokeMethod(dialog.data(), "requestClose"));
+	save = f.item(u"configDirtySaveButton"_s);
+	QTRY_VERIFY(save && save->isVisible() && save->isEnabled() && save->width() > 0 && save->height() > 0);
+	f.fake.onRequest = [&](const QJsonObject& request) {
+		const auto op = request.value(u"op"_s).toString();
+		if(op == read || op == write)
+			held.append(request);
+		else
+			answer(request);
+	};
+	if(scenario != "early-busy"_L1)
+		exit = connect(e, &Editor::busyStateChanged, &observer, onBusy);
+	version = e->draftSerial();
+	armed = true;
+	QTest::mouseClick(f.window, Qt::LeftButton, Qt::NoModifier, save->mapToScene(save->boundingRect().center()).toPoint());
+	QTRY_COMPARE(held.size(), 1);
+	QVERIFY(dialog && pending() && e->isSaving() && !e->isLoading() && !closed);
+	QCOMPARE(trace, u"S"_s);
+	const auto first = held.takeFirst();
+	QCOMPARE(packets().size(), 2);
+	QVERIFY(packets().last() == first && first.contains(u"id"_s) && first.value(u"op"_s) == write);
+	QVERIFY(first.value(u"file"_s) == file && first.value(u"content"_s) == raw);
+	QVERIFY(first.value(u"expected_revision"_s) == revision && first.value(u"release_ids"_s).toArray() == QJsonArray{u"pin-model"_s});
+	answer(first);
+	QTRY_COMPARE(exits, 1);
+	QVERIFY(installed);
+	const auto nextRevision = f.stub.configRevision();
+	QVERIFY(nextRevision != revision);
+	QCOMPARE(takeovers, int(!normal));
+	if(normal)
+	{
+		QTRY_VERIFY(!dialog && !current());
+		QCOMPARE(closed, 1);
+		QVERIFY(f.workspace->dialog().isEmpty());
+		QCOMPARE(trace, u"S-+"_s);
+		QCOMPARE(packets().size(), 2);
+		QVERIFY(creating.isEmpty() && f.warnings.isEmpty());
+		return;
+	}
+
+	QString expected = viaSaved ? u"S-+"_s : viaFailed ? u"S-!"_s : u"S-"_s;
+	QJsonValue lastId = first.value(u"id"_s);
+	bool cleared = false;
+	if(reads)
+	{
+		QTRY_COMPARE(held.size(), 1);
+		const auto get = held.takeFirst();
+		QVERIFY(get.value(u"op"_s) == read && get.contains(u"file"_s) == !reset);
+		QVERIFY(reset || get.value(u"file"_s) == file);
+		QVERIFY(get.contains(u"id"_s) && get.value(u"id"_s) != lastId);
+		lastId = get.value(u"id"_s);
+		QVERIFY(e->isLoading() && !e->isSaving());
+		QSignalSpy files(e, &Editor::filesChanged);
+		answer(get);
+		QTRY_COMPARE(files.size(), 1);
+		QVERIFY(e->canEdit() && !e->isBusy() && !e->isDirty() && e->rawText() == raw && e->selectedFile() == file);
+		expected += u"L-"_s;
+		cleared = continuation().isNull();
+		QVERIFY(dialog && dialog == current() && !closed);
+		e->setValueAt({u"delay"_s}, 8);
+		QVERIFY(QMetaObject::invokeMethod(dialog.data(), "triggerSave"));
+	}
+	else
+		cleared = continuation().isNull();
+	QVERIFY(e->isSaving() && !e->isLoading() && e->isDirty());
+	QTRY_COMPARE(held.size(), 1);
+	const bool pendingAfterReturn = pending();
+	const auto second = held.takeFirst();
+	QVERIFY(second.contains(u"id"_s) && second.value(u"id"_s) != lastId && second.value(u"id"_s) != first.value(u"id"_s));
+	QVERIFY(second.value(u"op"_s) == write && second.value(u"file"_s) == file);
+	QVERIFY(second.value(u"expected_revision"_s) == nextRevision && !second.contains(u"release_ids"_s));
+	QVERIFY(second.value(u"content"_s) == e->rawText() && e->valueAt({u"delay"_s}).toInt() == 8);
+	QCOMPARE(trace, expected + u'S');
+	QVERIFY(creating.isEmpty() && !closed);
+	f.stub.savedChanges = QJsonArray{configPin(u"delay"_s)};
+	answer(second);
+	QTRY_VERIFY(!e->isBusy());
+	QCOMPARE(packets().size(), 3 + int(reads));
+	QVERIFY(packets().last() == second);
+	QVERIFY(e->canEdit() && !e->isDirty() && e->valueAt({u"delay"_s}).toInt() == 8);
+	QCOMPARE(trace.count(u'+'), 1 + int(viaSaved));
+	QCOMPARE(trace.count(u'!'), int(viaFailed));
+	QCOMPARE(closed, 0);
+	QVERIFY(dialog && dialog == current() && f.workspace->dialog() == "config"_L1);
+	QVERIFY(action ? clicked && hadAction && pendingAfterReturn : cleared && !pendingAfterReturn);
+	QCOMPARE(trace, expected + u"S-+i"_s);
+	QVERIFY(continuation().isNull());
+	QCOMPARE(creating.size(), int(action));
+	QCOMPARE(dialog->property("creatingNew").toBool(), action);
+	QVERIFY(f.warnings.isEmpty());
+
+	if(action)
+	{
+		// A new window on the same controller must not inherit any listener.
+		f.fake.onRequest = answer;
+		QVERIFY(QMetaObject::invokeMethod(dialog.data(), "requestClose"));
+		QTRY_VERIFY(!dialog && !current());
+		f.workspace->commands()->run(u"config"_s);
+		QTRY_VERIFY((dialog = current()) && !e->isBusy() && e->canEdit());
+		QVERIFY(continuation().isNull());
+		e->setValueAt({u"delay"_s}, 9);
+		QVERIFY(QMetaObject::invokeMethod(dialog.data(), "triggerSave"));
+		QTRY_COMPARE(trace.count(u'+'), 2 + int(viaSaved));
+		QCOMPARE(closed, 1);
+		QCOMPARE(packets().size(), 5);
+		QVERIFY(dialog && dialog == current() && !dialog->property("creatingNew").toBool());
+		QVERIFY(!e->isBusy() && !e->isDirty() && f.warnings.isEmpty());
+	}
 }
 
 void TestMainWindow::configUnsentSaveCancelsContinuation()

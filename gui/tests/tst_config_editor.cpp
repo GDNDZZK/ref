@@ -7,6 +7,7 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QPointer>
 #include <QScopeGuard>
 #include <QSignalSpy>
 #include <QtTest>
@@ -1826,6 +1827,219 @@ private slots:
 		ids.append(u"Y"_s);
 		f.adopt(f.pick(u"Y"_s), ids);
 		f.saveDraft();
+	}
+
+	void saveExitOwnership_data()
+	{
+		scenarios({"backup", "reset-open", "new-save", "state", "edit", "normal", "saved-load", "info-reset", "destroy"});
+	}
+
+	void saveExitOwnership()
+	{
+		QFETCH(QString, scenario);
+		DispatchFixture f;
+		const bool destroy = scenario == "destroy"_L1;
+		std::unique_ptr<Editor> temporary;
+		if(destroy)
+		{
+			QTRY_VERIFY(f.connection.isConnected());
+			f.stub.m_activeRaw = f.base;
+			temporary = std::make_unique<Editor>(f.connection, f.backendConfig);
+			temporary->open();
+			QTRY_VERIFY(temporary->canEdit() && !temporary->isBusy());
+			temporary->setValueAt({u"y"_s}, 3);
+			QVERIFY(temporary->isDirty());
+		}
+		else
+		{
+			f.prepare(false, true);
+			QVERIFY(!QTest::currentTestFailed());
+			QVERIFY(f.editor.canUndoReset() && f.editor.rawText() == f.base);
+		}
+		QPointer<Editor> e = destroy ? temporary.get() : &f.editor;
+		const auto sent = destroy ? e->patcher().toJson() : f.base;
+		const auto binding = e->selectedSubscription();
+		const auto revision = f.stub.revision(f.file);
+		const auto version = e->draftSerial();
+		const auto read = u"get_config_files"_s;
+		const auto reads = f.calls(read), previews = f.calls(f.preview);
+		const auto start = f.fake.requests().size();
+		const auto changed = uR"({"n":2,"y":3,"x":1})"_s;
+		const bool backup = scenario == "backup"_L1 || scenario == "saved-load"_L1;
+		const bool reset = scenario == "reset-open"_L1;
+		const bool state = scenario == "state"_L1;
+		const bool nested = scenario == "new-save"_L1;
+		const bool edit = scenario == "edit"_L1;
+		const bool normal = scenario == "normal"_L1;
+		const bool info = scenario == "info-reset"_L1;
+		f.stub.m_warnings = {u"warning"_s};
+		QList<QJsonObject> held;
+		const auto answer = f.fake.onRequest;
+		f.fake.onRequest = [&](const QJsonObject& request) {
+			const auto op = request.value(u"op"_s).toString();
+			if(op == f.write || (op == read && request.contains(u"cwd"_s)))
+				held.append(request);
+			else
+				answer(request);
+		};
+
+		// S/L = saving/loading, - = idle, +/! = saved/failed, i/w = Info/Warn.
+		QString trace;
+		bool started = false, installed = false, validSuccess = true;
+		int exits = 0;
+		QObject observer;
+		connect(e.data(), &Editor::busyStateChanged, &observer, [&] {
+			trace += e->isSaving() ? u'S' : e->isLoading() ? u'L' : u'-';
+		});
+		connect(e.data(), &Editor::saved, &observer, [&] {
+			trace += u'+';
+			validSuccess &= !e->isBusy() && e->canEdit() && !e->isDirty();
+			if(scenario == "saved-load"_L1 && trace.count(u'+') == 1)
+				e->loadFile(f.stub.m_backupFile);
+		});
+		connect(e.data(), &Editor::saveFailed, &observer, [&] { trace += u'!'; });
+		connect(e.data(), &Editor::toastRequested, &observer, [&](const QString& level) {
+			trace += level == "info"_L1 ? u'i' : level == "warn"_L1 ? u'w' : u'?';
+			if(info && level == "info"_L1)
+				e->reset();
+		});
+		QMetaObject::Connection exit;
+		exit = connect(e.data(), &Editor::busyStateChanged, &observer, [&] {
+			if(e->isSaving())
+			{
+				started = true;
+				return;
+			}
+			if(!started)
+				return;
+			disconnect(exit);
+			++exits;
+			installed = trace == "S-"_L1 && !e->isLoading() && !e->isBusy() && e->canEdit() && !e->isDirty()
+				&& e->draftSerial() == version + 1 && e->errorText().isEmpty() && e->rawText() == sent
+				&& !e->canUndoReset() && !e->canRedoReset() && e->resetReview().isEmpty()
+				&& e->selectedSubscription() == binding && (destroy || (e->editStatus() == "ready"_L1
+				    && e->subscriptionChanges().size() == 1 && f.pick(u"N"_s).isEmpty() && !f.pick(u"Y"_s).isEmpty()));
+			if(destroy)
+				temporary.reset();
+			else if(scenario == "backup"_L1)
+				e->loadFile(f.stub.m_backupFile);
+			else if(reset)
+			{
+				e->reset();
+				e->open();
+			}
+			else if(state)
+				f.connection.stateChanged();
+			else if(edit || nested)
+			{
+				e->setRawText(changed);
+				if(nested)
+					e->save();
+			}
+		});
+		const auto cleanup = qScopeGuard([&] {
+			disconnect(exit);
+			if(e)
+				disconnect(e.data(), nullptr, &observer, nullptr);
+			f.fake.onRequest = answer;
+		});
+
+		e->save();
+		QTRY_COMPARE(held.size(), 1);
+		QVERIFY(e->isSaving() && !e->isLoading());
+		const auto first = held.takeFirst();
+		QCOMPARE(f.calls(f.write), 1);
+		QVERIFY(f.fake.requests().at(start) == first && first.contains(u"id"_s));
+		QVERIFY(first.value(u"file"_s) == f.file && first.value(u"content"_s) == sent);
+		QCOMPARE(first.contains(u"expected_revision"_s), !destroy);
+		QCOMPARE(first.contains(u"release_ids"_s), !destroy);
+		if(!destroy)
+		{
+			QVERIFY(first.value(u"expected_revision"_s) == revision);
+			QVERIFY(first.value(u"release_ids"_s).toArray() == QJsonArray{u"N"_s});
+		}
+		answer(first);
+		QTRY_COMPARE(exits, 1);
+		QVERIFY(installed);
+		if(destroy)
+		{
+			QVERIFY(!e && !temporary);
+			f.fake.onRequest = answer;
+			f.load(sent, {}, true);
+			QVERIFY(!QTest::currentTestFailed());
+			QVERIFY(f.editor.rawText() == sent && f.editor.canEdit() && !f.editor.isBusy());
+			QCOMPARE(trace, u"S-"_s);
+			QCOMPARE(f.calls(f.write), 1);
+			return;
+		}
+		const auto next = f.stub.revision(f.file);
+		QVERIFY(next != revision && f.stub.m_activeRaw == f.base);
+		QCOMPARE(f.calls(f.preview), previews);
+		QVERIFY(validSuccess);
+		if(normal || info)
+		{
+			QCOMPARE(trace, normal ? u"S-+iw"_s : u"S-+i"_s);
+			QCOMPARE(e->canEdit(), normal);
+			QVERIFY(!e->isBusy());
+			QCOMPARE(f.calls(read), reads);
+			QCOMPARE(f.calls(f.write), 1);
+			return;
+		}
+		if(state)
+		{
+			QCOMPARE(trace, u"S-"_s);
+			QVERIFY(!e->canEdit() && !e->isBusy() && e->rawText() == f.base);
+			e->loadFile(f.file);
+		}
+		const auto file = backup ? f.stub.m_backupFile : f.file;
+		const bool loads = backup || reset || state;
+		QString expected = scenario == "saved-load"_L1 ? u"S-+"_s : u"S-"_s;
+		QJsonValue lastId = first.value(u"id"_s);
+		if(loads)
+		{
+			QVERIFY(e->isLoading() && !e->isSaving());
+			QTRY_COMPARE(held.size(), 1);
+			const auto get = held.takeFirst();
+			QVERIFY(get.value(u"op"_s) == read && get.contains(u"file"_s) == !reset);
+			QVERIFY(reset || get.value(u"file"_s) == file);
+			QVERIFY(get.contains(u"id"_s) && get.value(u"id"_s) != lastId);
+			lastId = get.value(u"id"_s);
+			QCOMPARE(trace, expected + u'L');
+			answer(get);
+			QTRY_VERIFY(!e->isBusy() && e->canEdit() && !e->isDirty());
+			QVERIFY(e->selectedFile() == file && e->rawText() == (backup ? f.stub.m_backupRaw : f.base));
+			expected += u"L-"_s;
+		}
+		if(edit)
+		{
+			expected += u'!';
+			QVERIFY(e->canEdit() && !e->isBusy() && e->isDirty() && e->rawText() == changed);
+			e->discard();
+			QVERIFY(!e->isDirty() && e->rawText() == f.base && f.pick(u"N"_s).isEmpty() && !f.pick(u"Y"_s).isEmpty());
+		}
+		const auto content = backup ? uR"({"model":"p/b"})"_s + u'\n' : changed;
+		if(!nested)
+		{
+			QCOMPARE(trace, expected);
+			QVERIFY(e->setMode(u"json"_s));
+			e->setRawText(content);
+			e->save();
+		}
+		QVERIFY(e->isSaving() && !e->isLoading() && e->isDirty());
+		QTRY_COMPARE(held.size(), 1);
+		QCOMPARE(trace, expected + u'S');
+		const auto second = held.takeFirst();
+		QVERIFY(second.contains(u"id"_s) && second.value(u"id"_s) != first.value(u"id"_s) && second.value(u"id"_s) != lastId);
+		QVERIFY(second.value(u"op"_s) == f.write && second.value(u"file"_s) == file && second.value(u"content"_s) == content);
+		QVERIFY(!second.contains(u"release_ids"_s) && second.contains(u"expected_revision"_s) == !backup);
+		QVERIFY(backup || second.value(u"expected_revision"_s) == next);
+		answer(second);
+		QTRY_VERIFY(!e->isBusy());
+		QCOMPARE(trace, expected + u"S-+iw"_s);
+		QVERIFY(validSuccess && e->canEdit() && !e->isDirty() && e->rawText() == content);
+		QCOMPARE(f.calls(read), reads + int(loads));
+		QCOMPARE(f.calls(f.write), 2);
+		QCOMPARE(f.calls(f.preview), previews);
 	}
 
 	void saveRechecksBeforeDispatch_data()
