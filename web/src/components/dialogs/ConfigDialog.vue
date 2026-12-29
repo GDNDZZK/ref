@@ -23,12 +23,13 @@ import {
   equivalentDraft,
   itemsTarget,
   matchesSavedScope,
-  nextKnownPaths,
+  nextResetEvidence,
   provideEditHost,
   resetTarget,
   reviewPreview,
   saveRow,
   validEdits,
+  type ResetEvidence,
 } from '../../config/subscriptionEdits.ts'
 import { highlight, type HighlightToken } from '../../highlight/highlighter.ts'
 import type { IconKey } from '../../icons/generated/icons.ts'
@@ -128,8 +129,11 @@ const doc = shallowRef<JsonObject>({})
 const jsonParseError = ref<string | null>(null)
 const documentDraft = computed(() => readConfig(rawText.value))
 const preview = shallowRef<ConfigResetPreview>()
-// Baseline evidence, not draft state. Never mutate a published map or its paths.
-let knownPaths = new Map<string, string[]>()
+// Baseline evidence, not draft state. Never mutate published maps or paths.
+function emptyEvidence(): ResetEvidence {
+  return { paths: new Map(), puts: new Map() }
+}
+let knownPaths: ResetEvidence = emptyEvidence()
 // Only known values for *draft-only* operations, never a reconstructed remote file.
 const origins = shallowRef<Map<string, string>>()
 const releaseIds = computed(() => preview.value?.release_ids ?? [])
@@ -615,7 +619,7 @@ function discardEdits(): void {
 
 function applyFilesInfo(info: ConfigFilesInfo): void {
   if (info.files.filter((entry) => entry.file === info.selected_file).length !== 1) throw stale()
-  knownPaths = new Map()
+  knownPaths = emptyEvidence()
   loadedHello.value = connection.hello
   filesInfo.value = info
   savedRawText.value = info.raw_text
@@ -1006,7 +1010,8 @@ async function previewReset(target: ResetTarget): Promise<void> {
     const content = rawText.value
     const released = [...releaseIds.value]
     const evidence = {
-      known: new Map([...owner].map(([id, path]) => [id, [...path]] as const)),
+      known: new Map([...owner.paths].map(([id, path]) => [id, [...path]] as const)),
+      puts: new Map(owner.puts),
       marks: copyChanges(changes.value ?? []),
       draft: readConfig(content),
     }
@@ -1048,13 +1053,13 @@ async function previewReset(target: ResetTarget): Promise<void> {
       if (!sameChanges(changes, result.changes)) throw stale()
     }
     const copy = { ...result, release_ids: [...result.release_ids], changes: copyChanges(result.changes) }
-    const next = nextKnownPaths(prior, evidence.known, copy.changes)
+    const next = nextResetEvidence(prior, { paths: evidence.known, puts: evidence.puts }, copy.changes)
     if (!next) throw stale()
     applyResetDraft(copy, next)
   })
 }
 
-function applyResetDraft(result: ConfigResetPreview, next: Map<string, string[]>): void {
+function applyResetDraft(result: ConfigResetPreview, next: ResetEvidence): void {
   const parsed = readConfig(result.raw_text)
   if (!parsed || parsed.duplicate) throw stale()
   const before = snapshot()
@@ -1428,7 +1433,7 @@ type SaveSnapshot = Readonly<{
   prior: SubscriptionEdits | undefined
   ids: readonly string[]
   draft?: ConfigDocument
-  known: ReadonlyMap<string, readonly string[]>
+  known: ResetEvidence
   subscription: ConfigSubscription | null
 }>
 
@@ -1550,7 +1555,7 @@ function onWindowKeydown(event: KeyboardEvent): void {
 }
 
 function invalidate(): void {
-  knownPaths = new Map()
+  knownPaths = emptyEvidence()
   finishExtraReset(false)
   disposed = true
   requestSerial++
@@ -1598,7 +1603,7 @@ watch(
 watch(
   [connected, () => connection.hello],
   () => {
-    knownPaths = new Map()
+    knownPaths = emptyEvidence()
     finishExtraReset(false)
   },
   { flush: 'sync' },

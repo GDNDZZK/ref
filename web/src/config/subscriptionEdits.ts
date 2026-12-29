@@ -416,7 +416,14 @@ function hits(groups: Set<string>, path: string[]): boolean {
 }
 
 type KnownPaths = ReadonlyMap<string, readonly string[]>
-type ReviewEvidence = { known: KnownPaths; marks: readonly ConfigChange[]; draft: ConfigDocument | undefined }
+type PutKinds = ReadonlyMap<string, 'set' | 'added'>
+export type ResetEvidence = Readonly<{ paths: KnownPaths; puts: PutKinds }>
+type ReviewEvidence = {
+  known: KnownPaths
+  puts?: PutKinds
+  marks: readonly ConfigChange[]
+  draft: ConfigDocument | undefined
+}
 type AliasFacts = { present: Set<string>; written: Set<string>; whole: Set<string> }
 type ScopeIndex = {
   paths: Map<string, string[]>
@@ -537,6 +544,51 @@ export function nextKnownPaths(
   return collectPaths(edits, known, changes)?.known
 }
 
+// Only reused IDs at their original literal paths reach this check. The
+// latest upstream used for set vs added stays fixed until a new baseline.
+function nextPutKinds(
+  prior: SubscriptionEdits,
+  old: ResetEvidence,
+  rows: readonly ConfigChange[],
+): Map<string, 'set' | 'added'> | undefined {
+  const saved = new Map(prior.changes.map((item) => [item.id!, item]))
+  for (const [id, path] of old.paths) {
+    if (saved.get(id)?.kind !== 'removed' || publicRemoval(path)) return
+  }
+  for (const [id, kind] of old.puts) {
+    const pin = saved.get(id)
+    if (pin?.kind !== 'removed' || (!pin.path.length && !old.paths.has(id))) return
+    if (kind !== 'set' && kind !== 'added') return
+  }
+  const puts = new Map(old.puts)
+  for (const { id, kind } of rows) {
+    if (!id) continue
+    const pin = saved.get(id)
+    if (!pin) return
+    if (kind === 'removed') {
+      // A saved tombstone can survive even after a preview showed an addition.
+      if (pin.kind === 'added') return
+      continue
+    }
+    const expected = pin.kind === 'removed' ? old.puts.get(id) : pin.kind
+    if (expected !== undefined && expected !== kind) return
+    if (pin.kind === 'removed') puts.set(id, kind)
+  }
+  return puts
+}
+
+// Copy evidence for installation only after the entire preview was accepted.
+export function nextResetEvidence(
+  prior: SubscriptionEdits,
+  old: ResetEvidence,
+  changes: readonly ConfigChange[],
+): ResetEvidence | undefined {
+  const paths = nextKnownPaths(prior, old.paths, changes)
+  if (!paths) return
+  const puts = nextPutKinds(prior, old, changes)
+  if (puts) return { paths, puts }
+}
+
 function aliasFacts(saved: ConfigDocument, path: string[], alias: Alias, index: ScopeIndex): AliasFacts {
   const key = groupKey(path.slice(0, alias.index + 1))
   let facts = index.aliases.get(key)
@@ -595,7 +647,7 @@ function indexScope(saved: ConfigDocument, ledger: Map<string, ConfigChange>, in
 // IDs; they neither teach us old paths nor compete for slots in the old patch.
 function checkedScope(
   prior: SubscriptionEdits,
-  known: KnownPaths,
+  old: ResetEvidence,
   changes: readonly ConfigChange[],
   saved: ConfigDocument,
   result: ConfigDocument,
@@ -604,15 +656,15 @@ function checkedScope(
   if (saved.duplicate || result.duplicate) return
   const ledger = new Map(prior.changes.map((item) => [item.id!, item]))
   const rows = receipt ? changes.filter(({ id }) => id && ledger.has(id)) : changes
-  const index = collectPaths(prior, known, rows)
-  if (!index) return
+  const index = collectPaths(prior, old.paths, rows)
+  if (!index || !nextPutKinds(prior, old, rows)) return
   for (const { id, path } of rows) {
     if (!id) continue
     if (path.length) {
       if (!ledger.get(id)!.path.length && !literalPresent(result, path)) return
     } else {
-      const old = index.paths.get(id)
-      if (old && literalPresent(result, old)) return
+      const location = index.paths.get(id)
+      if (location && literalPresent(result, location)) return
     }
   }
   // Check even omitted and released operations against E, using their saved
@@ -692,12 +744,13 @@ function releaseCut(index: ScopeIndex, ids: Set<string>): ReleaseCut | undefined
 
 export function matchesSavedScope(
   prior: SubscriptionEdits,
-  known: KnownPaths,
+  known: ResetEvidence,
   changes: readonly ConfigChange[],
   base: string,
   raw: string,
   released: readonly string[],
 ): boolean {
+  if (prior.status === 'conflict' && !released.length) return false
   const saved = readConfig(base)
   const result = readConfig(raw)
   if (!saved || !result) return false
@@ -862,7 +915,8 @@ export function reviewPreview(
   if (edits.status === 'conflict' && !next.size) return reject
   if (edits.changes.some((item) => item.blocked && !next.has(item.id!))) return reject
   if (!saved || saved.duplicate || preview.changes.some((item) => item.id && next.has(item.id))) return reject
-  const index = checkedScope(edits, evidence.known, preview.changes, saved, parsed, false)
+  const old = { paths: evidence.known, puts: evidence.puts ?? new Map() }
+  const index = checkedScope(edits, old, preview.changes, saved, parsed, false)
   if (!index) return reject
   const priorCut = releaseCut(index, previous)
   const nextCut = releaseCut(index, next)
