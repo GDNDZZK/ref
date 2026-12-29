@@ -827,8 +827,12 @@ fn wait_final(
     deadline: std::time::Instant,
 ) -> bool {
     use std::time::Instant;
+    #[cfg(test)]
+    let probe = pending.first().map(|(slot, _)| slot.probe.0.clone());
     for (slot, wait) in pending {
         if slot.state.get().is_some() { return false; }
+        #[cfg(test)]
+        final_probe::hit(&slot.probe.0, &slot.probe.1, FP::AwaitSave);
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() { return false; }
         let result = wait.wait(remaining).ok();
@@ -836,6 +840,8 @@ fn wait_final(
         slot.finish(result);
     }
     let Some(rx) = flush else { return false; };
+    #[cfg(test)]
+    if let Some(path) = probe { final_probe::hit(&path, "", FP::AwaitBarrier); }
     let remaining = deadline.saturating_duration_since(Instant::now());
     !remaining.is_zero() && matches!(rx.recv_timeout(remaining), Ok(Ok(()))) && Instant::now() < deadline
 }
@@ -926,7 +932,13 @@ async fn shutdown_all_until(hub: &Arc<Hub>, deadline: tokio::time::Instant, guar
     guard.phase = FinalPhase::Receipts;
     let flush = hub.store.queue_flush().ok();
     if expired() { return; }
-    let worker = tokio::task::spawn_blocking(move || wait_final(pending, flush, deadline.into_std()));
+    #[cfg(test)]
+    let path = hub.store.path.clone();
+    let worker = tokio::task::spawn_blocking(move || {
+        #[cfg(test)]
+        let _end = final_probe::WorkerEnd(path);
+        wait_final(pending, flush, deadline.into_std())
+    });
     if expired() { return; }
     let barrier = matches!(worker.await, Ok(true)) && !expired();
     guard.settle();
@@ -3052,9 +3064,11 @@ pub(crate) mod tests {
         ended: bool,
         fence: Option<bool>,
         sides: [BudgetSide; 2],
-        barriers: Option<[usize; 2]>,
+        barriers: Option<[usize; 3]>,
+        returned: Option<usize>,
         order: bool,
         elapsed: Option<Duration>,
+        driver: bool,
         cleanup: bool,
     }
 
@@ -3065,9 +3079,10 @@ pub(crate) mod tests {
         }
 
         fn passed(&self, text: bool) -> bool {
-            self.text == text && self.first.is_none() && self.fixture && self.locked && self.timing
+            self.text == text && self.driver && self.first.is_none() && self.fixture && self.locked && self.timing
                 && self.rollback && self.ended && self.fence == Some(true) && self.order && self.cleanup
-                && self.barriers == Some([1, 1]) && self.sides.iter().enumerate().all(|(i, side)| {
+                && self.returned == Some(1) && self.barriers == Some([1, 1, 1])
+                && self.sides.iter().enumerate().all(|(i, side)| {
                     side.before == Some(true) && side.at_queue_conflict == Some(false)
                         && side.early == Some((false, 0, 0)) && side.conflict == Some(false)
                         && side.memory == Some(true) && side.disk == Some(DiskClass::New)
@@ -3146,8 +3161,7 @@ pub(crate) mod tests {
         let settled = arm(path, "", FP::Settled);
         let waiting = arm(path, &s.id, FP::WaitingRun);
         let saves = pair.each_ref().map(|x| SaveProbes::new(path, &x.id));
-        let flush = arm(path, "", FP::Flush);
-        let flushed = arm(path, "", FP::Flushed);
+        let barrier = BarrierProbes::new(path, false);
         // Drop also rolls back on unwind. No synchronous Store calls under B.
         let Ok(lock) = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) else {
             r.record(false, "lock");
@@ -3249,8 +3263,11 @@ pub(crate) mod tests {
         r.record(r.rollback, "transaction");
         let idle_run = matches!(tokio::time::timeout_at(d.into(),
             crate::engine::wait_idle(s, d.saturating_duration_since(Instant::now()))).await, Ok(true));
-        // Flushed follows a successful join; a lost join is not a safe read boundary.
-        r.ended = idle_run && flushed.count() == 1 && Instant::now() < d;
+        // A missing confirmation must not suppress either final read. Only
+        // missing execution/retirement evidence prevents further business I/O.
+        let returned = barrier.returned.seen_before(1, d).await;
+        r.returned = Some(barrier.returned.count());
+        r.ended = idle_run && returned && Instant::now() < d;
         r.record(r.ended, "return");
         if !r.rollback || !r.ended { return; }
         retain.pending = false;
@@ -3274,11 +3291,13 @@ pub(crate) mod tests {
             r.record(matches!(counts, [1, 1, 1, 1, 0, n] if n > 0 && (i == 0 || n == 1))
                 && (live > 0) == (i == 0), "receipts");
         }
-        r.barriers = Some([flush.count(), flushed.count()]);
-        r.record(r.barriers == Some([1, 1]), "barrier");
-        let end = stamp(&flushed);
+        r.barriers = Some(barrier.counts());
+        r.record(r.barriers == Some([1, 1, 1]) && barrier.returned.count() == 1
+            && barrier.waiting.count() == 1, "barrier");
+        let end = stamp(&barrier.flushed);
         r.elapsed = end.and_then(|at| at.checked_duration_since(entered));
         r.order = start.count() == 1 && settled.count() == 1 && waiting.count() == 1
+            && barrier.after_checked(&saves[1].queued, entered + SHUTDOWN_TIMEOUT)
             && matches!((stamp(&saves[0].commits), stamp(&saves[0].received),
                 stamp(&saves[1].received), end, stamp(&start)),
                 (Some(c), Some(a), Some(b), Some(f), Some(t)) if c <= a && a <= b && b <= f
@@ -3301,7 +3320,10 @@ pub(crate) mod tests {
         let (mut hub, _) = fixture(text).await;
         hub.owner.clock = clock.clone();
         let mut report = BudgetRun { text, ..Default::default() };
-        budget_case(&hub, &mut report, &clock).await;
+        use futures_util::FutureExt;
+        let observed = std::panic::AssertUnwindSafe(budget_case(&hub, &mut report, &clock))
+            .catch_unwind().await;
+        report.record(observed.is_ok(), "observation panic");
         let FixtureHub { inner, mut owner } = hub;
         drop(inner);
         report.cleanup = owner.finish(clock.deadline()).is_ok();
@@ -3309,78 +3331,238 @@ pub(crate) mod tests {
         report
     }
 
+    fn collect_budget(text: bool) -> BudgetRun {
+        // Preserve the completed report even if bounded runtime shutdown fails.
+        let mut report = BudgetRun { text, ..Default::default() };
+        let out = &mut report;
+        let driver = drive_final(|clock| async move { *out = budget_run(text, clock).await; });
+        report.driver = driver.is_ok();
+        report.record(report.driver, "driver");
+        report
+    }
+
     #[test]
     fn shutdown_run_budget_is_not_save_budget() {
-        let shared = drive_final(|c| budget_run(false, c));
-        let text = if shared.as_ref().is_ok_and(|r| r.cleanup) {
-            Some(drive_final(|c| budget_run(true, c)))
+        let shared = collect_budget(false);
+        let text = if shared.driver && shared.cleanup {
+            Some(collect_budget(true))
         } else { None }; // Unsafe isolation or an outstanding job: stop, never retry.
-        let a = shared.as_ref().is_ok_and(|r| r.passed(false));
-        let b = matches!(&text, Some(Ok(r)) if r.passed(true));
+        let a = shared.passed(false);
+        let b = text.as_ref().is_some_and(|r| r.passed(true));
         assert!(a && b, "Shared={shared:?} TextOnly={text:?}");
     }
 
-    async fn receipt_cut(only_flush: bool) {
-        let (hub, _) = fixture(false).await;
+    struct BarrierProbes {
+        sent: Gate, dispatched: Gate, flushed: Gate, waiting: Gate, returned: Gate,
+    }
+
+    impl BarrierProbes {
+        fn new(path: &Path, hold: bool) -> Self {
+            Self {
+                sent: arm(path, "", FP::FlushQueued),
+                dispatched: if hold { pause(path, "", FP::Flush) } else { arm(path, "", FP::Flush) },
+                flushed: arm(path, "", FP::Flushed), waiting: arm(path, "", FP::AwaitBarrier),
+                returned: arm(path, "", FP::WorkerReturned),
+            }
+        }
+
+        fn counts(&self) -> [usize; 3] {
+            [self.sent.count(), self.dispatched.count(), self.flushed.count()]
+        }
+
+        fn after_checked(&self, last: &Gate, d: Instant) -> bool {
+            matches!((stamp(last), stamp(&self.sent)), (Some(q), Some(f)) if q <= f && f < d)
+        }
+
+        // Before the deadline bracket is early; inside it we cannot prove
+        // expiry. The 250 ms observation window never goes to wait_final.
+        async fn held_return(&self, blocked: &Gate, low: Instant, high: Instant) -> bool {
+            let Some(at) = stamp(blocked) else { return false; };
+            let until = (high + Duration::from_millis(250)).min(at + Duration::from_secs(22));
+            let seen = self.returned.seen_before(1, until).await;
+            let Some(end) = stamp(&self.returned) else {
+                eprintln!("shutdown: missing return");
+                return false;
+            };
+            if end < low { eprintln!("shutdown: early return"); return false; }
+            if end < high { eprintln!("shutdown: ambiguous expiry"); return false; }
+            if !seen || end >= until { eprintln!("shutdown: late or duplicate return"); return false; }
+            blocked.count() == 1 && blocked.reached(Duration::ZERO)
+        }
+
+        async fn release_and_drain(
+            &self, hub: &FixtureHub, blocked: &Gate, sid: &str, observed: bool,
+            retain: &mut RetainOnLoss<'_>,
+        ) -> Option<bool> {
+            let d = hub.owner.clock.deadline();
+            blocked.release();
+            // A late return only makes retirement safe. Never use it to
+            // recover a missing held-gate result, or as permission to read.
+            if !self.returned.seen_before(1, d).await { return None; }
+            retain.pending = false;
+            if !observed { return None; }
+            final_probe::fence(&hub.store, sid, d).ok()
+        }
+    }
+
+    fn entered_wait(gate: &Gate, deadline: Instant) -> bool {
+        gate.count() == 1 && gate.reached(Duration::ZERO)
+            && gate.at() + Duration::from_millis(10) < deadline
+    }
+
+    async fn receipt_cut(only_flush: bool, clock: Arc<CleanupClock>) -> bool {
+        let (mut hub, _) = fixture(false).await;
+        hub.owner.clock = clock;
         new_live(&hub).await;
-        let [first, second]: [_; 2] = hub.sessions().try_into().ok().expect("pair");
-        for x in [&first, &second] { x.lock().force_persist = true; }
+        if hub.store.reference_lease() != Ok(true) { return false; }
+        let Ok(pair) = <[_; 2]>::try_from(hub.sessions()) else { return false; };
+        let bases = pair.each_ref().map(|x| {
+            let mut st = x.lock();
+            st.force_persist = true;
+            st.text_base.clone()
+        });
+        if bases.iter().any(|b| b.conflicted()) { return false; }
         let path = &hub.store.path;
-        let a = arm(path, &first.id, FP::Received);
-        let b = arm(path, &second.id, FP::Received);
-        let blocked = if only_flush { pause(path, "", FP::Flush) }
-            else { pause(path, &second.id, FP::BeforeAnswer) };
-        let flushed = arm(path, "", FP::Flushed);
-        let queued = arm(path, &second.id, FP::CheckedQueued);
+        let saves = pair.each_ref().map(|x| SaveProbes::new(path, &x.id));
+        let waits = pair.each_ref().map(|x| arm(path, &x.id, FP::AwaitSave));
+        let second = &pair[1].id;
+        let barrier = BarrierProbes::new(path, only_flush);
+        let answer = (!only_flush).then(|| pause(path, second, FP::BeforeAnswer));
+        let blocked = answer.as_ref().unwrap_or(&barrier.dispatched);
+        let mut retain = RetainOnLoss { busy: &hub.owner.busy, pending: true };
         hub.shutdown.cancel();
         let mut guard = FinalGuard { phase: FinalPhase::Freeze, slots: vec![] };
         let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
         let _ = tokio::time::timeout_at(deadline, shutdown_all_until(&hub, deadline, &mut guard)).await;
-        assert!(tokio::time::Instant::now() >= deadline && guard.phase == FinalPhase::Receipts);
-        assert!(blocked.count() == 1 && blocked.at() < deadline.into_std());
-        assert_eq!(guard.slots.len(), 2);
+        let d = deadline.into_std();
+        let due = Instant::now() >= d && guard.phase == FinalPhase::Receipts;
         let slots = guard.slots.clone();
+        let bound = slots.len() == 2 && slots.iter().enumerate().all(|(i, slot)| {
+            Arc::ptr_eq(&slot.base, &bases[i]) && slot.probe.1 == pair[i].id && slot.force
+        });
         drop(guard);
-        assert!(a.count() == 1 && !first.lock().text_base.conflicted());
-        assert_eq!(second.lock().text_base.conflicted(), !only_flush);
-        blocked.release();
-        assert!(hub.store.flush().is_ok() && hub.store.exists(&second.id));
-        assert_eq!((b.count(), queued.count(), flushed.count()), (usize::from(only_flush), 1, 0));
-        for (i, slot) in slots.iter().enumerate() {
-            assert_eq!(matches!(slot.state.get(), Some(FinalState::Confirmed(SaveResult::Committed))),
-                i == 0 || only_flush);
-        }
+        let fixed = |released: bool| {
+            let n = usize::from(only_flush);
+            bound && slots.iter().enumerate().all(|(i, slot)| {
+                let ok = i == 0 || only_flush;
+                let state_ok = if ok {
+                    matches!(slot.state.get(), Some(FinalState::Confirmed(SaveResult::Committed)))
+                } else { matches!(slot.state.get(), Some(FinalState::Unconfirmed)) };
+                state_ok && Arc::ptr_eq(&pair[i].lock().text_base, &bases[i])
+                    && bases[i].conflicted() != ok && registered(&hub, &pair[i])
+                    && entered_wait(&waits[i], d) && saves[i].live.count() == 0
+            }) && saves[0].counts() == [1, 1, 1, 1, 0, 1]
+                && saves[1].counts() == [1, 1, usize::from(released || only_flush), n, 0, 1]
+                && barrier.counts() == [1, usize::from(released || only_flush), 0]
+                && barrier.after_checked(&saves[1].queued, d)
+                && matches!((stamp(&saves[0].queued), stamp(&saves[1].queued)),
+                    (Some(first), Some(last)) if first <= last)
+                && barrier.waiting.count() == n && (!only_flush || entered_wait(&barrier.waiting, d))
+                && entered_wait(blocked, d)
+        };
+        let initial = due && fixed(false);
+        let observed = initial && barrier.held_return(blocked, d, d).await;
+        let held = observed && fixed(false) && barrier.returned.count() == 1;
+        let parent = barrier.release_and_drain(&hub, blocked, second, observed, &mut retain).await;
+        held && parent == Some(true) && fixed(true) && barrier.returned.count() == 1
     }
 
-    async fn delayed_worker() {
-        let (hub, s) = fixture(false).await;
-        let (go, held) = mpsc::sync_channel::<()>(1);
-        let (started, ready) = tokio::sync::oneshot::channel();
-        let blocker = tokio::task::spawn_blocking(move || {
-            let _ = started.send(());
-            held.recv_timeout(SESSION_STOP_WAIT).is_ok()
-        });
-        assert!(matches!(tokio::time::timeout(SESSION_STOP_WAIT, ready).await, Ok(Ok(()))));
+    async fn staged_drop(clock: Arc<CleanupClock>) -> bool {
+        let (mut hub, s) = fixture(true).await;
+        hub.owner.clock = clock;
+        if hub.store.reference_lease() != Ok(false) || hub.sessions().len() != 1
+            || !registered(&hub, &s) { return false; }
+        let base = s.lock().text_base.clone();
+        if base.conflicted() { return false; }
+        let path = &hub.store.path;
+        let start = arm(path, "", FP::Start);
+        let gate = pause(path, &s.id, FP::Staged);
+        let wait = arm(path, &s.id, FP::AwaitSave);
+        let save = SaveProbes::new(path, &s.id);
+        let barrier = BarrierProbes::new(path, false);
+        let mut retain = RetainOnLoss { busy: &hub.owner.busy, pending: true };
+        hub.shutdown.cancel();
+        let mut work = Box::pin(shutdown_all(&hub));
+        let entered = Instant::now();
+        let limit = entered + SESSION_STOP_WAIT;
+        let both = tokio::select! {
+            _ = &mut work => false,
+            ready = async { gate.seen_before(1, limit).await && wait.seen_before(1, limit).await } => ready,
+        };
+        let low = entered + SHUTDOWN_TIMEOUT;
+        let high = stamp(&start).map(|t| t + SHUTDOWN_TIMEOUT);
+        let ready = both && start.count() == 1 && high.is_some_and(|d| d >= low)
+            && barrier.returned.count() == 0 && !base.conflicted()
+            && Arc::ptr_eq(&s.lock().text_base, &base) && Instant::now() < limit;
+        drop(work);
+        let sealed = base.conflicted() && Instant::now() < limit;
+        let fixed = |released: bool| {
+            let n = usize::from(released);
+            base.conflicted() && Arc::ptr_eq(&s.lock().text_base, &base) && registered(&hub, &s)
+                && entered_wait(&wait, low) && entered_wait(&gate, low)
+                && save.counts() == [1, 1, n, 0, 0, 0] && save.live.count() == 0
+                && barrier.waiting.count() == 0 && barrier.counts() == [1, n, 0]
+                && barrier.after_checked(&save.queued, low)
+        };
+        let initial = ready && sealed && fixed(false);
+        let observed = match high {
+            Some(d) if initial => barrier.held_return(&gate, low, d).await,
+            _ => false,
+        };
+        let held = observed && fixed(false) && barrier.returned.count() == 1;
+        let parent = barrier.release_and_drain(&hub, &gate, &s.id, observed, &mut retain).await;
+        held && parent == Some(false) && fixed(true) && barrier.returned.count() == 1
+    }
+
+    async fn delayed_worker(clock: Arc<CleanupClock>) {
+        let (mut hub, s) = fixture(false).await;
+        hub.owner.clock = clock.clone();
         let answer = arm(&hub.store.path, &s.id, FP::Answered);
         let flush = arm(&hub.store.path, "", FP::Flush);
         let received = arm(&hub.store.path, &s.id, FP::Received);
-        hub.shutdown.cancel();
-        let mut shutdown = Box::pin(shutdown_all(&hub));
-        tokio::select! {
-            _ = flush.wait() => {}
-            _ = &mut shutdown => panic!("premature join"),
+        let returned = arm(&hub.store.path, "", FP::WorkerReturned);
+        let mut retain = RetainOnLoss { busy: &hub.owner.busy, pending: false };
+        let (go, held) = mpsc::sync_channel::<()>(1);
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let mark = hub.task();
+        let mut blocker = tokio::task::spawn_blocking(move || {
+            let _ = started.send(());
+            held.recv_timeout(SESSION_STOP_WAIT).is_ok()
+        });
+        let ready = matches!(tokio::time::timeout(SESSION_STOP_WAIT, ready).await, Ok(Ok(())));
+        let held = if ready {
+            retain.pending = true;
+            hub.shutdown.cancel();
+            let mut shutdown = Box::pin(shutdown_all(&hub));
+            let seen = tokio::select! {
+                seen = flush.seen_before(1, Instant::now() + SESSION_STOP_WAIT) => seen,
+                _ = &mut shutdown => false,
+            };
+            let waiting = seen && answer.count() == 1 && !s.lock().text_base.conflicted()
+                && returned.count() == 0;
+            drop(shutdown);
+            waiting && s.lock().text_base.conflicted()
+        } else { false };
+        let released = go.send(()).is_ok();
+        if !held || !released {
+            let d = clock.deadline();
+            blocker.abort();
+            let reaped = reap_before(&mut blocker, mark, d).await.is_some();
+            if retain.pending && returned.seen_before(1, d).await { retain.pending = false; }
+            panic!("single slot handshake: reaped={reaped}");
         }
-        assert!(answer.count() == 1 && !s.lock().text_base.conflicted());
-        drop(shutdown);
-        assert!(s.lock().text_base.conflicted());
-        assert!(go.send(()).is_ok() && matches!(blocker.await, Ok(true)));
-        assert!(tokio::task::spawn_blocking(|| ()).await.is_ok());
-        assert!(received.count() == 0 && s.lock().text_base.conflicted());
+        let finished = join_driver(&mut blocker, mark, &clock, || {}).await;
+        let mark = hub.task();
+        let mut sentinel = tokio::task::spawn_blocking(|| ());
+        join_driver(&mut sentinel, mark, &clock, || {}).await;
+        retain.pending = returned.count() != 1;
+        assert!(finished && !retain.pending && received.count() == 0 && s.lock().text_base.conflicted());
     }
 
-    async fn expired_receivers() {
+    async fn expired_receivers(clock: Arc<CleanupClock>) {
         use std::time::Instant;
-        let (hub, s) = fixture(false).await;
+        let (mut hub, s) = fixture(false).await;
+        hub.owner.clock = clock;
         let make_slot = |force| Arc::new(FinalSlot {
             base: s.lock().text_base.clone(), force, state: std::sync::OnceLock::new(),
             probe: (hub.store.path.clone(), s.id.clone()),
@@ -3407,14 +3589,15 @@ pub(crate) mod tests {
         assert!(matches!(slot.state.get(), Some(FinalState::Unconfirmed)));
     }
 
-    async fn short_stop_and_failed_receipt() {
-        let (hub, _) = fixture(false).await;
-        let seeded = hub.sessions().pop().expect("seeded");
+    async fn short_stop_and_failed_receipt(clock: Arc<CleanupClock>) {
+        let (mut hub, seeded) = fixture(false).await;
+        hub.owner.clock = clock;
         new_live(&hub).await;
         let [first, second]: [_; 2] = hub.sessions().try_into().ok().expect("pair");
         first.lock().info.title = "reject".into();
         first.lock().force_persist = true;
         second.lock().force_persist = true;
+        let mut retain = RetainOnLoss { busy: &hub.owner.busy, pending: true };
         let (release, done) = tokio::sync::oneshot::channel::<()>();
         assert!(crate::engine::start_custom_run(&hub, &second, move |_, _, _| async move {
             let _ = done.await;
@@ -3441,20 +3624,19 @@ pub(crate) mod tests {
         assert!(matches_rows(&disk(db, &second.id), &want));
         assert!(release.send(()).is_ok() && crate::engine::wait_idle(&second, SESSION_STOP_WAIT).await);
         drop(connection);
+        retain.pending = false;
     }
 
-    #[tokio::test]
-    async fn shutdown_spends_one_deadline() {
-        expired_receivers().await;
-        short_stop_and_failed_receipt().await;
-        for only_flush in [false, true] { receipt_cut(only_flush).await; }
-        let isolated = std::thread::spawn(|| {
-            tokio::runtime::Builder::new_current_thread().enable_all().max_blocking_threads(1)
-                .build().unwrap().block_on(delayed_worker());
-        });
-        assert!(isolated.join().is_ok());
-        {
-            let (hub, s) = fixture(false).await;
+    #[test]
+    fn shutdown_spends_one_deadline() {
+        run_driven(4, expired_receivers);
+        run_driven(4, short_stop_and_failed_receipt);
+        let save = drive_final(|clock| receipt_cut(false, clock)).expect("second answer driver");
+        let flush = drive_final(|clock| receipt_cut(true, clock)).expect("barrier driver");
+        run_driven(1, delayed_worker);
+        run_driven(4, |clock| async move {
+            let (mut hub, s) = fixture(false).await;
+            hub.owner.clock = clock;
             let edit = hub.update.session_edit().ok().expect("edit");
             let start = arm(&hub.store.path, "", FP::Start);
             let settled = arm(&hub.store.path, "", FP::Settled);
@@ -3466,9 +3648,12 @@ pub(crate) mod tests {
             assert!(start.count() == 1 && entered.elapsed() >= SHUTDOWN_TIMEOUT);
             assert!(hub.store.flush().is_ok() && settled.count() == 0 && queued.count() == 0);
             assert!(!s.lock().text_base.conflicted() && !hub.store.exists(&s.id));
-        }
-        {
-            let (hub, s) = fixture(false).await;
+        });
+        run_driven(4, |clock| async move {
+            let (mut hub, s) = fixture(false).await;
+            hub.owner.clock = clock;
+            let mut retain = RetainOnLoss { busy: &hub.owner.busy, pending: true };
+            let returned = arm(&hub.store.path, "", FP::WorkerReturned);
             let other = new_live(&hub).await;
             other.lock().messages.push(user_message(MessageSource::Human, "second".into(), vec![]));
             let mut held = Vec::new();
@@ -3493,6 +3678,7 @@ pub(crate) mod tests {
             drop(edit);
             assert!(tokio::time::timeout(Duration::from_secs(8), work).await.is_ok());
             assert!(settled.at().elapsed() >= SHUTDOWN_WAIT);
+            assert!(returned.count() == 1);
             let connection = PendingDb { hub: &hub, db: Some(hub.connect()) };
             let db = connection.db.as_ref().unwrap();
             for (x, f) in [&s, &other].into_iter().zip(&frozen) {
@@ -3505,9 +3691,13 @@ pub(crate) mod tests {
             }
             for x in [&s, &other] { assert!(crate::engine::wait_idle(x, SESSION_STOP_WAIT).await); }
             drop(connection);
-        }
-        {
-            let (hub, _) = fixture(false).await;
+            retain.pending = false;
+        });
+        run_driven(4, |clock| async move {
+            let (mut hub, _) = fixture(false).await;
+            hub.owner.clock = clock;
+            let mut retain = RetainOnLoss { busy: &hub.owner.busy, pending: true };
+            let returned = arm(&hub.store.path, "", FP::WorkerReturned);
             let empty = new_live(&hub).await;
             let forced = new_live(&hub).await;
             forced.lock().force_persist = true;
@@ -3515,25 +3705,13 @@ pub(crate) mod tests {
             let committed = arm(&hub.store.path, &forced.id, FP::Received);
             hub.shutdown.cancel();
             shutdown_all(&hub).await;
+            assert!(returned.count() == 1);
+            retain.pending = false;
             assert!(skipped.count() == 1 && committed.count() == 1);
             assert!(!hub.store.exists(&empty.id) && hub.store.exists(&forced.id));
-        }
-        {
-            let (hub, s) = fixture(true).await;
-            let gate = pause(&hub.store.path, &s.id, FP::Staged);
-            let late = arm(&hub.store.path, &s.id, FP::Received);
-            hub.shutdown.cancel();
-            let mut work = Box::pin(shutdown_all(&hub));
-            tokio::select! {
-                _ = gate.wait() => {}
-                _ = &mut work => panic!("early shutdown"),
-            }
-            drop(work);
-            let sealed = s.lock().text_base.conflicted();
-            gate.release();
-            assert!(hub.store.flush().is_ok() && sealed && !hub.store.exists(&s.id));
-            assert_eq!(late.count(), 0);
-        }
+        });
+        let staged = drive_final(staged_drop).expect("staged driver");
+        assert!(save && flush && staged, "second={save} flush={flush} staged={staged}");
     }
 
     async fn check_goal_pair(hub: &Arc<Hub>, c: &Arc<Conn>, s: &Session, mid: &str, paths: &[String; 2]) {

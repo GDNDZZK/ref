@@ -345,6 +345,8 @@ impl Store {
     pub(crate) fn queue_flush(&self) -> Result<mpsc::Receiver<Result<(), String>>, String> {
         let (tx, rx) = mpsc::channel();
         self.tx.send(Cmd::Flush(tx)).map_err(|_| STORE_UNAVAILABLE.to_string())?;
+        #[cfg(test)]
+        final_probe::hit(&self.path, "", final_probe::Point::FlushQueued);
         Ok(rx)
     }
 
@@ -3953,6 +3955,15 @@ pub(crate) mod final_probe {
         FirstReceived, Batch, LiveStart, CheckedQueued, CheckedStart, Staged, Committed,
         BeforeCheck, BeforeAnswer, Answered, Flush, Delete, Start, Settled, WaitingRun,
         Received, Skipped, Flushed, WatchExit, BeforeCleanup, AfterCleanup, Aborted,
+        FlushQueued, AwaitSave, AwaitBarrier, WorkerReturned,
+    }
+
+    pub(crate) struct WorkerEnd(pub(crate) PathBuf);
+
+    impl Drop for WorkerEnd {
+        fn drop(&mut self) {
+            if !std::thread::panicking() { hit(&self.0, "", Point::WorkerReturned); }
+        }
     }
 
     type Key = (PathBuf, String, Point);
