@@ -2990,6 +2990,64 @@ pub(crate) mod tests {
         assert!(crate::api::editable(&f.hub, &f.a, &f.a.lock()).is_ok());
     }
 
+    fn busy_observation(f: &ReloadFixture, before: Baseline) -> (bool, String) {
+        use ref_proto::ServerFrame;
+
+        fn bit(v: bool) -> char {
+            if v { '1' } else { '0' }
+        }
+
+        fn delta(old: usize, new: usize) -> char {
+            match new.checked_sub(old) {
+                Some(0) => '0',
+                Some(1) => '1',
+                _ => 'x',
+            }
+        }
+
+        fn row(old: &(Arc<Config>, serde_json::Value), new: &(Arc<Config>, serde_json::Value)) -> [bool; 4] {
+            [
+                Arc::ptr_eq(&old.0, &new.0),
+                old.1 == new.1,
+                old.1[0] == new.1[0],
+                new.0.warnings == ["D1"],
+            ]
+        }
+
+        let after = f.baseline();
+        let frames = f.conn.out.drain();
+        let [apply, _, persist] = f.probe.entries();
+
+        let mut events = [false; 4];
+        for frame in &frames {
+            events[0] |= matches!(frame, ServerFrame::Event { .. });
+            if let ServerFrame::Event { session_id, event: SessionEvent::Info { .. } } = frame {
+                events[1] |= session_id == &f.peer.id;
+                events[2] |= session_id == &f.a.id;
+            }
+            events[3] |= matches!(frame, ServerFrame::ConfigChanged { .. });
+        }
+
+        let peer = row(&before.states[0], &after.states[0]);
+        let a = row(&before.states[1], &after.states[1]);
+        let mcp: String = before.mcp.into_iter().zip(after.mcp)
+            .map(|(old, new)| delta(old, new)).collect();
+        // SAVES is thread-local; Probe counts entries across threads, not successful saves.
+        let tls = delta(before.saves, after.saves);
+        let entries: String = [delta(0, apply), delta(0, persist)].into_iter().collect();
+
+        let quiet = !events[0] && !events[3];
+        let same_mcp = after.mcp == before.mcp;
+        let same_saves = after.saves == before.saves;
+        let same_states = peer[0] && peer[1] && a[0] && a[1];
+        let unchanged = quiet && same_mcp && same_saves && same_states;
+
+        let bits = |v: [bool; 4]| v.map(bit).into_iter().collect::<String>();
+        let detail = format!("{}/{}/{mcp}/{tls}/{entries}/{}/{}",
+            bit(unchanged), bits(events), bits(peer), bits(a));
+        (unchanged, detail)
+    }
+
     #[tokio::test]
     async fn reload_all_rejects_busy_tail() {
         let f = reload_fixture(true).await;
@@ -2998,9 +3056,15 @@ pub(crate) mod tests {
         let close = f.reserve_during_read(&mut work).await;
         let result = work.await;
         let refused = close.finish();
-        let unchanged = f.unchanged(before);
+        let (unchanged, detail) = busy_observation(&f, before);
         assert!(refused.is_err_and(|e| e.contains("foreground session")));
         f.check_return();
+        let out = match &result {
+            Ok(_) => "ok",
+            Err(e) if e.as_str() == BUSY => "busy",
+            Err(_) => "other",
+        };
+        eprintln!("f7bd/r/{out}/{detail}");
         assert!(result.is_err_and(|e| e == BUSY) && unchanged);
     }
 
@@ -3013,9 +3077,15 @@ pub(crate) mod tests {
         let close = paused_close(&f.hub, &f.a);
         let result = work.finish();
         let refused = close.finish();
-        let unchanged = f.unchanged(before);
+        let (unchanged, detail) = busy_observation(&f, before);
         assert!(refused.is_err_and(|e| e.contains("foreground session")));
         f.check_return();
+        let out = match &result {
+            Ok(_) => "ok",
+            Err(e) if e.as_str() == BUSY => "busy",
+            Err(_) => "other",
+        };
+        eprintln!("f7bd/p/{out}/{detail}");
         assert!(result.is_err_and(|e| e == BUSY) && unchanged);
     }
 
