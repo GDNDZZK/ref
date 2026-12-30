@@ -1,276 +1,629 @@
-# Checks every push and pull request: formatting, clippy and Rust tests on Linux, macOS and Windows,
-# the web frontend checks and the GUI build and tests.
-name: CI
+name: RC12 F7 Thumb 2
 
 on:
   push:
-    branches: ["**", "!release-meta"]
-  pull_request:
+    branches: [validation/rc12-f7-thumb-2]
 
-# A newer push to the same branch cancels the older run.
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  group: rc12-f7-thumb-${{ github.ref }}
+  cancel-in-progress: false
 
 permissions:
   contents: read
 
-env:
-  CARGO_TERM_COLOR: always
-  MACOSX_DEPLOYMENT_TARGET: "15.0"
-
 jobs:
-  lint:
-    name: fmt + clippy
+  linux-thumb:
+    if: >-
+      github.repository == 'GDNDZZK/ref' && github.event_name == 'push' &&
+      github.ref_type == 'branch' && github.ref == 'refs/heads/validation/rc12-f7-thumb-2' &&
+      github.event.created == true && github.event.deleted == false &&
+      github.event.forced == false && github.run_attempt == '1'
     runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/web-build
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo fmt --all --check
-      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-
-  test:
-    name: test (${{ matrix.os }})
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-24.04, macos-26, windows-2025]
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/web-build
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      # --no-fail-fast: run every crate's tests and report all failures at once.
-      - name: Test
-        shell: bash
-        run: |
-          set -o pipefail
-          cargo test --workspace --locked --no-fail-fast 2>&1 | tee test.log
-
-      # Repeats the output of every failed test at the end of the log, in the run summary and
-      # as an error annotation on the run page (annotations are readable without logging in).
-      - name: Show failed tests
-        if: failure()
-        shell: bash
-        run: |
-          # cargo prints each binary's failure details between two `failures:` lines.
-          awk '/^failures:$/ { inside = !inside; next } inside' test.log > failures.txt || true
-          cat failures.txt
-          { echo '### Failed tests (${{ matrix.os }})'; echo '```'; cat failures.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
-          msg=$(head -c 60000 failures.txt)
-          msg=${msg//'%'/'%25'}; msg=${msg//$'\r'/'%0D'}; msg=${msg//$'\n'/'%0A'}
-          echo "::error title=Failed tests (${{ matrix.os }})::$msg"
-
-  windows-setup:
-    name: Windows Setup (offline fixtures)
-    runs-on: windows-2025
-    timeout-minutes: 90
-    env:
-      TARGET: x86_64-pc-windows-msvc
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
         with:
+          ref: 47e9c186018b00ccd8fa5fcbac38a0a59ec50083
+          fetch-depth: 2
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ env.TARGET }}
-      - uses: TheMrMilchmann/setup-msvc-dev@v4
-        with:
-          arch: x64
-      - name: Prepare Ninja for the standalone GUI gate
-        run: |
-          if (!(Get-Command ninja -ErrorAction SilentlyContinue)) { choco install ninja -y }
-          ninja --version
-      - &windows-toolchain
-        name: Check the Windows Rust toolchain
-        if: runner.os == 'Windows'
-        shell: pwsh
-        env:
-          TRIPLE: ${{ matrix.target || env.TARGET }}
-        run: |
-          . ./scripts/windows/build-setup.ps1 -LoadFunctions
-          Assert-RustToolchain $env:TRIPLE
-      - name: Check locked workspace metadata
-        run: cargo metadata --locked --format-version 1 | Out-Null
-      - name: Check Windows maintenance transactions
-        run: cargo test --locked -p ref-win-install --features maint-cli --target $env:TARGET
-      - name: Check ZIP and Setup release metadata
-        run: python .github/scripts/sync-release-meta.py --self-test
-      - name: Install verified Inno Setup 7.1.1 (x86)
-        run: ./scripts/windows/build-setup.ps1 -InstallCompiler "$env:RUNNER_TEMP\inno"
-      - name: Build native launcher
-        run: |
-          New-Item -Type Directory "$env:RUNNER_TEMP\launcher"
-          rustc --edition=2024 --target $env:TARGET -O scripts/windows/ref-launcher.rs -o "$env:RUNNER_TEMP\launcher\ref.exe"
-      - name: Check isolated Setup, startup, recovery and server handoff
+
+      - name: Compare software-rendered AttachmentStrip corners
+        shell: bash
         env:
           HOSTED: ${{ runner.environment }}
-        run: |
-          ./scripts/windows/test-setup.ps1 -Target $env:TARGET -FixtureRoot "RefTest-$env:GITHUB_RUN_ID"
+          DEBUG_MODE: ${{ runner.debug }}
+          GATES: input|paths|app|engine|load|root|expose|platform|dpr|backend|mouse|t-bg|close|events
+          BLOCKS: count|delegate|opacity|scale|frames|removes|shown|remove-visible|frame-hidden|x|y|width|height|radius|images|decode|source|null|loading|status|painted-w|painted-h
+          SHOTS: set|call|grab|extent|dpr|alpha|center|stable
+          IMPORTS: core|gui|qml|quick|test
+          LIBRARIES: gl|egl|opengl|glx|xkb|xkb-x11|xcb|font|lib-other
+          CATEGORIES: module-basic|module-quick|module-ref|module-other|plugin|type-unavailable|unknown-type|property|required|syntax|reference|type-error|binding|image|other
+          PROBE: |
+            import re
+            import sys
+            from pathlib import Path
+            from time import monotonic
 
-  web:
-    name: web (types, lint, tests, generated files)
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/web-install
-      - name: Check
-        working-directory: web
-        shell: bash
+            def library(text: str) -> str:
+                match = re.search(MISSING, text)
+                return LIBS.get(match[1], 'lib-other') if match else ''
+
+            warning = ''
+            gate = 'import-core'
+            try:
+                from PySide6.QtCore import QCoreApplication, QLibraryInfo, QPoint, QSize, QUrl
+                gate = 'import-gui'
+                from PySide6.QtGui import QColor, QGuiApplication, QImage
+                gate = 'import-qml'
+                from PySide6.QtQml import QQmlApplicationEngine, QQmlError
+                gate = 'import-quick'
+                from PySide6.QtQuick import QQuickWindow, QSGRendererInterface
+                gate = 'import-test'
+                from PySide6.QtTest import QTest
+
+                gate = 'input'
+                mode, = sys.argv[1:]
+                if mode not in ('control', 'fixed'):
+                    raise ValueError
+                white_url, clear_url = sys.stdin.buffer.read().decode('ascii').splitlines()
+
+                gate = 'paths'
+                def local(path):
+                    return QUrl.fromLocalFile(str(Path.cwd() / path))
+
+                locations = {bytes(local(path).toEncoded()): (name, lines)
+                             for path, (name, lines) in TABLES[mode].items()}
+                patterns = (
+                    ('plugin', 'plugin'),
+                    ('module-basic', r'module "qtquick\.controls\.basic"'),
+                    ('module-quick', 'module "qtquick"'),
+                    ('module-ref', 'module "refgui"'),
+                    ('module-other', 'module '),
+                    ('type-unavailable', 'type .* unavailable'),
+                    ('unknown-type', 'is not a type|unknown type'),
+                    ('required', 'required property'),
+                    ('reference', 'referenceerror'),
+                    ('type-error', 'typeerror'),
+                    ('binding', 'binding'),
+                    ('image', 'qml image|decode|unsupported image|cannot open:'),
+                    ('property', 'property|cannot assign|invalid assignment'),
+                    ('syntax', 'syntax|expected token|unexpected token|parse error'),
+                )
+
+                def qml_reason(messages: list[QQmlError]) -> str:
+                    fallback = None
+                    for message in reversed(messages):
+                        text = message.description().lower()
+                        kind = next((k for k, pat in patterns if re.search(pat, text)), 'other')
+                        location = 'unknown'
+                        entry = locations.get(bytes(message.url().toEncoded()))
+                        if entry:
+                            name, lines = entry
+                            location = name + '-' + lines.get(message.line(), 'Lunknown')
+                        reason = kind + '-' + location
+                        if kind not in ('other', 'type-unavailable'):
+                            return reason
+                        if fallback is None:
+                            fallback = reason
+                    return fallback or 'other-unknown'
+
+                phase = 'load'
+                def warn(messages: list[QQmlError]) -> None:
+                    global warning
+                    if warning:
+                        return
+                    prefix = 'warn-' + phase + '-'
+                    warning = prefix + 'other-unknown'
+                    try:
+                        warning = prefix + qml_reason(messages)
+                    except BaseException:
+                        return  # Keep the first warning latched even if classification fails.
+
+                QCoreApplication.setLibraryPaths([QLibraryInfo.path(QLibraryInfo.LibraryPath.PluginsPath)])
+                gate = 'app'
+                app = QGuiApplication([])
+                gate = 'engine'
+                engine = QQmlApplicationEngine()
+                engine.warnings.connect(warn)
+                qt_imports = QLibraryInfo.path(QLibraryInfo.LibraryPath.QmlImportsPath)
+                engine.setImportPathList([str(Path.cwd()), qt_imports])
+                gate = 'load'
+                engine.load(local('Probe.qml'))
+                if warning:
+                    raise RuntimeError
+                gate = 'root'
+                window, = engine.rootObjects()
+                if not isinstance(window, QQuickWindow):
+                    raise RuntimeError
+                phase = gate = 'expose'
+                if not QTest.qWaitForWindowExposed(window, 5000) or warning:
+                    raise RuntimeError
+                gate = 'platform'
+                if app.platformName() != 'offscreen':
+                    raise RuntimeError
+                gate = 'dpr'
+                if window.devicePixelRatio() != 1:
+                    raise RuntimeError
+                gate = 'backend'
+                if window.rendererInterface().graphicsApi() != QSGRendererInterface.GraphicsApi.Software:
+                    raise RuntimeError
+                gate = 'mouse'
+                QTest.mouseMove(window, QPoint(8, 8))
+                if warning:
+                    raise RuntimeError
+
+                OFFSET = 32
+                SIZE = 56
+                CENTER = range(26, 30)
+                CORNERS = (0, 1, SIZE - 2, SIZE - 1)
+                TOLERANCE = 3
+                WHITE = QColor('#ffffff')
+                SURFACE = QColor('#292a2f')
+                BACKGROUND = QColor('#16171a')
+                CAPTURE_SECONDS = 5
+                ENTER_SECONDS = 0.260  # Motion.standard
+                STABLE_SECONDS = 0.050
+                READY = 1
+
+                def ready(url: str, phase: str) -> bool:
+                    global gate
+                    gate = phase + '-call'
+                    code = window.ready(url)
+                    if warning or type(code) is not int:
+                        raise RuntimeError
+                    if code == READY:
+                        return True
+                    if code not in BLOCKS:
+                        raise RuntimeError
+                    gate = phase + '-' + BLOCKS[code]
+                    if BLOCKS[code] == 'decode':
+                        raise RuntimeError
+                    return False
+
+                def capture(url: str, center: QColor, phase: str) -> QImage:
+                    global gate
+                    prefix = phase + '-'
+                    gate = blocked = prefix + 'set'
+                    deadline = monotonic() + CAPTURE_SECONDS
+                    window.setSource(url)
+                    sample_at = monotonic() + ENTER_SECONDS
+                    previous = None
+                    while monotonic() < deadline:
+                        gate = blocked
+                        QTest.qWait(10)
+                        if warning:
+                            raise RuntimeError
+                        if monotonic() >= deadline:
+                            break
+                        if not ready(url, phase):
+                            blocked = gate
+                            previous = None
+                            continue
+                        if monotonic() < sample_at:
+                            continue
+                        gate = prefix + 'grab'
+                        shot = window.grabWindow()
+                        if warning or shot.isNull():
+                            raise RuntimeError
+                        gate = prefix + 'extent'
+                        if shot.size() != QSize(120, 120):
+                            raise RuntimeError
+                        gate = prefix + 'dpr'
+                        if shot.devicePixelRatio() != 1:
+                            raise RuntimeError
+                        gate = prefix + 'alpha'
+                        pixels = [shot.pixelColor(OFFSET + x, OFFSET + y) for x in CENTER for y in CENTER]
+                        if any(p.alpha() != 255 for p in pixels):
+                            blocked = gate
+                            previous = None
+                            continue
+                        gate = prefix + 'center'
+                        if any(abs(a - b) > TOLERANCE for p in pixels
+                               for a, b in zip(p.getRgb()[:3], center.getRgb()[:3])):
+                            blocked = gate
+                            previous = None
+                            continue
+                        gate = blocked = prefix + 'stable'
+                        region = shot.copy(OFFSET, OFFSET, SIZE, SIZE)
+                        if region.isNull():
+                            raise RuntimeError
+                        if previous is None:
+                            previous = region
+                            sample_at = monotonic() + STABLE_SECONDS
+                            continue
+                        if region == previous:
+                            if not ready(url, phase):
+                                blocked = gate
+                            elif monotonic() < deadline:
+                                return shot
+                        previous = None
+                    gate = blocked
+                    raise TimeoutError
+
+                phase = 'b'
+                white = capture(white_url, WHITE, phase)
+                phase = 't'
+                clear = capture(clear_url, SURFACE, phase)
+                for x in CORNERS:
+                    for y in CORNERS:
+                        gate = 't-bg'
+                        t = clear.pixelColor(OFFSET + x, OFFSET + y)
+                        gate = 'b-white' if mode == 'control' else 'b-bg'
+                        b = white.pixelColor(OFFSET + x, OFFSET + y)
+                        checks = [('t-bg', t, BACKGROUND), ('b-white', b, WHITE)]
+                        if mode == 'fixed':
+                            checks = [('t-bg', t, BACKGROUND), ('b-bg', b, BACKGROUND), ('b-pair', b, t)]
+                        for gate, actual, expected in checks:
+                            if actual.alpha() != 255 or any(abs(a - e) > TOLERANCE
+                                    for a, e in zip(actual.getRgb()[:3], expected.getRgb()[:3])):
+                                raise RuntimeError
+                phase = gate = 'close'
+                if not window.close():
+                    raise RuntimeError
+                gate = 'events'
+                app.processEvents()
+                if warning:
+                    raise RuntimeError
+            except BaseException as exc:
+                if gate.startswith('import-') and isinstance(exc, ImportError):
+                    text = str(exc)
+                    kind = library(text)
+                    if not kind:
+                        kind = 'module' if isinstance(exc, ModuleNotFoundError) else 'other'
+                        if 'undefined symbol' in text or 'cannot import name' in text:
+                            kind = 'symbol'
+                    gate += '-' + kind
+                print('fail ' + (warning or gate))
+                sys.exit(1)
+            print(mode + ' ok')
         run: |
+          set +x
+          exec 2>/dev/null
+          umask 077
+          ulimit -c 0 || { echo 'thumb fail source'; exit 1; }
           set -o pipefail
-          pnpm check 2>&1 | tee ../check.log
+          status=0
+          # Preserve trailing newlines and reject NUL rather than losing bytes in Bash.
+          read_report() {
+            IFS= read -r -d '' bytes && return 2
+            printf '%s.' "$bytes"
+          }
+          reply=$(python3.12 -I -B - 3>&1 >/dev/null <<'PY' | read_report
+          import base64
+          import json
+          import os
+          import re
+          import struct
+          import subprocess
+          import sys
+          import zlib
+          from functools import partial
+          from pathlib import Path
+          from tempfile import TemporaryDirectory
+          from urllib.parse import urlsplit
 
-      # Repeats the end of the output in the run summary and as an error annotation.
-      - name: Show check output
-        if: failure()
-        shell: bash
-        run: |
-          tail -n 200 check.log > failures.txt || true
-          cat failures.txt
-          { echo '### pnpm check'; echo '```'; cat failures.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
-          msg=$(head -c 60000 failures.txt)
-          msg=${msg//'%'/'%25'}; msg=${msg//$'\r'/'%0D'}; msg=${msg//$'\n'/'%0A'}
-          echo "::error title=pnpm check::$msg"
+          H = '47e9c186018b00ccd8fa5fcbac38a0a59ec50083'
+          C = '634bcaa5cbc2af13c2e33ab2f55fab11747a7886'
+          BEFORE = '630181e65ef1365d67789bd803fdfe7ecbeed7d1'
+          AFTER = 'ae38ffe972f6483785aa3808ab47a64158f43b7a'
+          W = '.github/workflows/ci.yml'
+          WORKFLOW_BLOB = '5f5bba52c310b7f03dbf52aaa5fedcda687175e7'
+          A = 'gui/src/app/AttachmentStrip.qml'
+          VERSION = '6.10.1'
+          os.set_inheritable(3, False)
+          LIBS = {'libGL.so.1': 'gl', 'libEGL.so.1': 'egl', 'libOpenGL.so.0': 'opengl',
+                  'libGLX.so.0': 'glx', 'libxkbcommon.so.0': 'xkb', 'libxkbcommon-x11.so.0': 'xkb-x11',
+                  'libxcb.so.1': 'xcb', 'libfontconfig.so.1': 'font'}
+          MISSING = r'(?:^|[\s/])([^\s/:]+\.so(?:\.[^\s/:]+)?): cannot open shared object file'
+          BLOCKS = dict(enumerate(os.environ['BLOCKS'].split('|'), 2))
 
-      # The page's crypto libraries (@noble/*) and the rest of what ships in the bundle.
-      - name: Audit runtime dependencies
-        working-directory: web
-        run: pnpm audit --prod
+          def stderr_kind(data: bytes) -> str:
+              text = data.decode('utf-8', 'replace')
+              match = re.search(MISSING, text)
+              if match:
+                  return 'err-' + LIBS.get(match[1], 'lib-other')
+              patterns = (
+                  ('qpa', r'qt\.qpa|platform plugin'),
+                  ('qml', r'qqml|\.qml[: ]|qml:|qml module'),
+                  ('image', 'image|decode|libpng'),
+                  ('xdg', 'xdg_|qstandardpaths'),
+                  ('font-warning', 'font'),
+                  ('deprecated', 'deprecat'),
+                  ('python', r'traceback \(most recent call last\)'),
+                  ('qt', r'qt\.|\bq[A-Z]\w+[:(]'),
+              )
+              for kind, pattern in patterns:
+                  if re.search(pattern, text, re.I):
+                      return 'err-' + kind
+              return 'err-other'
 
-  gui:
-    name: gui (${{ matrix.os }})
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-24.04, windows-2025, macos-26]
-        include:
-          - os: windows-2025
-            target: x86_64-pc-windows-msvc
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target || '' }}
-      - *windows-toolchain
-      - uses: Swatinem/rust-cache@v2
-      - uses: ./.github/actions/gui-deps
-      - uses: ./.github/actions/web-install
+          def failure_lines(stage, table):
+              reasons = os.environ['GATES'].split('|')
+              reasons.extend(['b-white'] if stage == 'control' else ['b-bg', 'b-pair'])
+              shots = [*BLOCKS.values(), *os.environ['SHOTS'].split('|')]
+              reasons.extend(f'{phase}-{shot}' for phase in ('b', 't') for shot in shots)
+              for module in os.environ['IMPORTS'].split('|'):
+                  reasons.append('import-' + module)
+                  for kind in [*LIBS.values(), 'lib-other', 'module', 'symbol', 'other']:
+                      reasons.append(f'import-{module}-{kind}')
+              locations = ['unknown']
+              for name, lines in table.values():
+                  locations.extend(name + '-' + line for line in [*lines.values(), 'Lunknown'])
+              reasons.extend(f'warn-{phase}-{kind}-{where}' for phase in ('load', 'expose', 'b', 't', 'close')
+                             for kind in os.environ['CATEGORIES'].split('|') for where in locations)
+              return {f'fail {reason}\n'.encode('ascii'): reason for reason in reasons}
 
-      # Two of the GUI tests start the real backend.
-      - name: Build ref-server
-        shell: bash
-        run: |
-          # Git Bash puts its own /usr/bin/link (GNU ln) before the MSVC linker that rustc runs.
-          [[ "$RUNNER_OS" == Windows ]] && mv /usr/bin/link.exe /usr/bin/link-gnu.exe
-          cargo build -p ref-server --locked
-          path="$PWD/target/debug/ref-server"
-          # Git Bash writes /d/a/... for D:\a\...; CMake, the tests and ref-server's launcher need
-          # a path Windows understands (D:/a/...).
-          [[ "$RUNNER_OS" == Windows ]] && path="$(cygpath -m "$path.exe")"
-          echo "REF_SERVER_BIN=$path" >> "$GITHUB_ENV"
+          def outcome(result, stage, failures):
+              if result.returncode < 0:
+                  return 'signal'
+              if result.returncode == 1:
+                  return failures.get(result.stdout, 'protocol')
+              if result.returncode != 0:
+                  return 'exit'
+              if result.stdout != f'{stage} ok\n'.encode('ascii'):
+                  return 'stdout'
+              return 'stderr' if result.stderr else ''
 
-      - uses: ./.github/actions/gui-build
-        with:
-          cache-key: ci
-          cmake-args: >-
-            -DREF_SERVER=${{ env.REF_SERVER_BIN }} -DREF_GUI_REQUIRE_MERMAID=ON -DREF_GUI_REQUIRE_MATH=ON
-            ${{ matrix.target && format('-DREF_GUI_RUST_TARGET={0}', matrix.target) || '' }}
+          def png(opaque: bool) -> str:
+              size = 56
+              pixel = b'\xff\xff\xff' + bytes([255 if opaque else 0])
+              scanlines = (b'\0' + pixel * size) * size
+              header = struct.pack('>IIBBBBB', size, size, 8, 6, 0, 0, 0)
+              data = bytearray(b'\x89PNG\r\n\x1a\n')
+              for kind, body in [(b'IHDR', header), (b'IDAT', zlib.compress(scanlines)), (b'IEND', b'')]:
+                  data.extend(struct.pack('>I', len(body)) + kind + body)
+                  data.extend(struct.pack('>I', zlib.crc32(kind + body)))
+              return 'data:image/png;base64,' + base64.b64encode(data).decode('ascii')
 
-      - name: Test
-        shell: bash
-        env:
-          QT_QPA_PLATFORM: offscreen
-          REF_GUI_REQUIRE_MERMAID: "1"
-          REF_GUI_REQUIRE_MATH: "1"
-        run: |
-          set -o pipefail
-          # Windows has no rpath: the DLLs are found through PATH. A path with a drive letter
-          # (D:/a/...) would be split at the colon by bash, so it goes in as /d/a/....
-          qt_bin="$REF_QT_DIR/bin"
-          deps_bin="$REF_DEPS_DIR/prefix/bin"
-          if command -v cygpath > /dev/null; then
-            qt_bin="$(cygpath -u "$qt_bin")"
-            deps_bin="$(cygpath -u "$deps_bin")"
+          MODULE = '''module RefGui
+          AttachmentStrip 1.0 AttachmentStrip.qml
+          PlainToolTip 1.0 PlainToolTip.qml
+          singleton Theme 1.0 Theme.qml
+          singleton Motion 1.0 Motion.qml
+          singleton UiScale 1.0 UiScale.qml
+          singleton SystemFonts 1.0 SystemFonts.qml
+          Icon 1.0 Icon.qml
+          '''
+          FONTS = '''pragma Singleton
+          import QtQuick
+          QtObject {
+              readonly property font fixed: Qt.font({family: "Monospace"})
+          }
+          '''
+          ICON = '''import QtQuick
+          Item {
+              required property string name
+              property int size
+              property color color
+              width: size
+              height: size
+          }
+          '''
+          WINDOW = '''import QtQuick
+          import RefGui 1.0
+
+          Window {
+              width: 120
+              height: 120
+              visible: true
+              color: "#16171a"
+              Component.onCompleted: {
+                  Theme.dark = true
+                  UiScale.factor = 1
+              }
+
+              AttachmentStrip {
+                  id: strip
+                  x: 32; y: 32
+                  width: 56; height: 56
+                  model: ListModel { id: rows }
+              }
+
+              function setSource(url: string): void {
+                  if (rows.count === 0)
+                      rows.append({name: "probe.png", source: url})
+                  else
+                      rows.setProperty(0, "source", url)
+              }
+
+              function ready(url: string): int {
+                  const READY = 1
+                  if (strip.count !== 1) return 2
+                  const thumb = strip.itemAtIndex(0)
+                  if (!thumb) return 3
+                  if (thumb.opacity !== 1) return 4
+                  if (thumb.scale !== 1) return 5
+
+                  const frames = []
+                  const removes = []
+                  for (const layer of thumb.children) {
+                      for (const item of layer.children) {
+                          if (item.objectName === "attachmentPreviewArea") frames.push(layer)
+                          if (item.objectName === "attachmentRemoveArea") removes.push(layer)
+                      }
+                  }
+                  if (frames.length !== 1) return 6
+                  if (removes.length !== 1) return 7
+                  const frame = frames[0]
+                  const remove = removes[0]
+                  if (remove.shown !== false) return 8
+                  if (remove.visible) return 9
+                  if (!frame.visible) return 10
+                  const origin = frame.mapToItem(null, 0, 0)
+                  if (origin.x !== 32) return 11
+                  if (origin.y !== 32) return 12
+                  if (frame.width !== 56) return 13
+                  if (frame.height !== 56) return 14
+                  if (frame.radius !== 10) return 15
+
+                  const photos = Array.from(frame.children).filter(item => item instanceof Image)
+                  if (photos.length !== 1) return 16
+                  const photo = photos[0]
+                  if (photo.status === Image.Error) return 17
+                  if (photo.source.toString() !== url) return 18
+                  if (photo.status === Image.Null) return 19
+                  if (photo.status === Image.Loading) return 20
+                  if (photo.status !== Image.Ready) return 21
+                  if (!(photo.paintedWidth > 0)) return 22
+                  if (!(photo.paintedHeight > 0)) return 23
+                  return READY
+              }
+          }
+          '''
+
+          stage = 'source'
+          detail = ''
+          try:
+              if os.environ['HOSTED'] != 'github-hosted' or os.environ.get('DEBUG_MODE'):
+                  raise RuntimeError
+              if os.uname().sysname != 'Linux' or os.uname().machine != 'x86_64':
+                  raise RuntimeError
+              if os.environ['GITHUB_REF'] != 'refs/heads/validation/rc12-f7-thumb-2':
+                  raise RuntimeError
+              if sys.implementation.name != 'cpython' or sys.version_info[:2] != (3, 12):
+                  raise RuntimeError
+
+              with TemporaryDirectory(dir=os.environ['RUNNER_TEMP']) as temp:
+                  root = Path(temp)
+                  envs = {}
+                  for label in ('source', 'install', 'control', 'fixed'):
+                      envs[label] = {'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8'}
+                      for key in ('HOME', 'TMPDIR', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME',
+                                  'XDG_CACHE_HOME', 'XDG_STATE_HOME', 'XDG_RUNTIME_DIR'):
+                          path = root / f'{label}-{key}'
+                          path.mkdir(mode=0o700)
+                          envs[label][key] = str(path)
+
+                  run = partial(subprocess.run, check=True, close_fds=True, capture_output=True, timeout=30)
+                  git = partial(run, env=envs['source'] | {'GIT_NO_REPLACE_OBJECTS': '1'})
+                  checks = {
+                      ('rev-list', '-1', '--parents', 'HEAD'): f'{H} {C}\n',
+                      ('rev-parse', H + '^{tree}'): '758f30d2a663c47c666455b9963a01babf0b6e77\n',
+                      ('rev-parse', C + '^{tree}'): '08c7f8e7756353430d54b44acc6a79b19ee34c09\n',
+                      ('diff-tree', '-r', '--raw', '--no-renames', '--no-abbrev', C, H):
+                          f':100644 100644 {BEFORE} {AFTER} M\t{A}\n',
+                      ('rev-parse', C + ':' + A): BEFORE + '\n',
+                      ('rev-parse', H + ':' + A): AFTER + '\n',
+                      ('rev-parse', C + ':' + W): WORKFLOW_BLOB + '\n',
+                      ('rev-parse', H + ':' + W): WORKFLOW_BLOB + '\n',
+                      ('status', '--porcelain=v1', '--ignored', '--untracked-files=all'): '',
+                  }
+                  actual = {args: git(['git', *args]).stdout.decode('ascii') for args in checks}
+                  if actual != checks:
+                      raise RuntimeError
+
+                  probe = root / 'probe.py'
+                  copies = {}
+                  originals = ('AttachmentStrip', 'PlainToolTip', 'Theme', 'Motion', 'UiScale')
+                  for label, rev in [('C', C), ('H', H)]:
+                      module = root / label / 'RefGui'
+                      module.mkdir(parents=True)
+                      copies[module.parent / 'Probe.qml'] = WINDOW.encode()
+                      copies[module / 'qmldir'] = MODULE.encode()
+                      copies[module / 'SystemFonts.qml'] = FONTS.encode()
+                      copies[module / 'Icon.qml'] = ICON.encode()
+                      for name in originals:
+                          src = f'{rev}:gui/src/app/{name}.qml'
+                          copies[module / f'{name}.qml'] = git(['git', 'cat-file', 'blob', src]).stdout
+                  names = {'Probe.qml': 'probe', 'RefGui/AttachmentStrip.qml': 'strip',
+                           'RefGui/PlainToolTip.qml': 'tip', 'RefGui/Theme.qml': 'theme',
+                           'RefGui/Motion.qml': 'motion', 'RefGui/UiScale.qml': 'scale',
+                           'RefGui/SystemFonts.qml': 'fonts', 'RefGui/Icon.qml': 'icon'}
+                  tables = {}
+                  for mode, label in [('control', 'C'), ('fixed', 'H')]:
+                      tables[mode] = {}
+                      for path, name in names.items():
+                          count = len(copies[root / label / path].splitlines())
+                          lines = {n: f'L{n}' for n in range(1, count + 1)}
+                          tables[mode][path] = (name, lines)
+                  header = f'LIBS = {LIBS!r}\nMISSING = {MISSING!r}\nBLOCKS = {BLOCKS!r}\nTABLES = {tables!r}\n'
+                  copies[probe] = (header + os.environ['PROBE']).encode()
+                  for path, content in copies.items():
+                      path.write_bytes(content)
+                  inputs = f'{png(True)}\n{png(False)}\n'.encode('ascii')
+
+                  stage = 'install'
+                  install = partial(run, cwd=root, env=envs[stage] | {'PIP_CONFIG_FILE': '/dev/null'})
+                  install([sys.executable, '-I', '-B', '-m', 'venv', 'venv'], timeout=90)
+                  python = [str(root / 'venv/bin/python'), '-I', '-B']
+                  packages = ('PySide6-Essentials', 'shiboken6')
+                  install([*python, '-m', 'pip', '--isolated', '--disable-pip-version-check', '--no-cache-dir',
+                           'install', '--index-url', 'https://pypi.org/simple', '--only-binary=:all:',
+                           '--no-deps', '--no-compile', '--report', 'report.json',
+                           *(f'{name}=={VERSION}' for name in packages)], timeout=360)
+                  report = json.loads((root / 'report.json').read_bytes())['install']
+                  urls = [urlsplit(item['download_info']['url']) for item in report]
+                  if len(urls) != 2 or not all(u.scheme == 'https' and u.netloc == 'files.pythonhosted.org'
+                          and u.path.endswith('_x86_64.whl') for u in urls):
+                      raise RuntimeError
+                  versions = install([*python, '-c', 'from importlib.metadata import version; '
+                      'from PySide6.QtCore import qVersion; '
+                      'print(version("PySide6-Essentials"), version("shiboken6"), qVersion())'])
+                  if versions.stdout != f'{VERSION} {VERSION} {VERSION}\n'.encode() or versions.stderr:
+                      raise RuntimeError
+
+                  qt = {'QT_QPA_PLATFORM': 'offscreen', 'QT_QUICK_BACKEND': 'software',
+                        'QT_SCALE_FACTOR': '1', 'QML_DISABLE_DISK_CACHE': '1'}
+                  for stage, label in [('control', 'C'), ('fixed', 'H')]:
+                      detail = 'copy'
+                      if any(path.read_bytes() != data for path, data in copies.items()):
+                          raise RuntimeError
+                      failures = failure_lines(stage, tables[stage])
+                      detail = 'spawn'
+                      try:
+                          result = run([*python, str(probe), stage], cwd=root / label,
+                                       env=envs[stage] | qt, input=inputs, check=False)
+                      except subprocess.TimeoutExpired as exc:
+                          detail = 'timeout'
+                          stderr = exc.stderr
+                      else:
+                          detail = outcome(result, stage, failures)
+                          stderr = result.stderr
+                      if stderr:
+                          detail += ' ' + stderr_kind(stderr)
+                      if detail:
+                          raise RuntimeError
+
+                  stage = 'post'
+                  actual = {args: git(['git', *args]).stdout.decode('ascii') for args in checks}
+                  if actual != checks:
+                      raise RuntimeError
+          except BaseException:
+              suffix = ' ' + detail if detail else ''
+              os.write(3, f'thumb fail {stage}{suffix}\n'.encode('ascii'))
+              sys.exit(1)
+          os.write(3, b'thumb ok\n')
+          PY
+          ) || status=$?
+
+          internal() { echo 'thumb fail internal'; exit 1; }
+          [[ $reply == *$'\n.' ]] || internal
+          line=${reply%$'\n.'}
+          if [[ $status == 0 && $line == 'thumb ok' ]]; then
+            echo 'thumb ok'
+            exit 0
           fi
-          export PATH="$qt_bin:$deps_bin:$PATH"
-          export QML_IMPORT_PATH="$REF_DEPS_DIR/prefix/lib/qml"
-          # Bound hung GUI tests to 5 minutes instead of ctest's 25-minute default
-          # (tst_main_window alone runs 60+ full QML window tests and takes ~115s on macOS).
-          ctest --test-dir "$REF_GUI_BUILD_DIR" --output-on-failure --timeout 300 2>&1 | tee ctest.log && exit 0
-          # On Windows, each QtTest also writes its first-run log to $REF_GUI_BUILD_DIR/qt-<name>.txt
-          # via CMakeLists.txt; append those captured logs without rerunning the tests.
-          failed_list="$REF_GUI_BUILD_DIR/Testing/Temporary/LastTestsFailed.log"
-          if [[ "$RUNNER_OS" == Windows && -f "$failed_list" ]]; then
-            {
-              while IFS=: read -r _ name || [[ -n "$name" ]]; do
-                name="${name%$'\r'}"
-                [[ -n "$name" ]] || continue
-                echo "----- $name (first-run log) -----"
-                log="$REF_GUI_BUILD_DIR/qt-$name.txt"
-                if [[ -f "$log" ]]; then
-                  cat "$log" 2>&1 || echo "(failed to read log: $log)"
-                else
-                  echo "(no first-run log written: $log)"
-                fi
-              done < "$failed_list"
-            } 2>&1 | tee -a ctest.log
+          [[ $status == 1 ]] || internal
+          case "$line" in
+            'thumb fail source'|'thumb fail install'|'thumb fail post') echo "$line"; exit 1 ;;
+          esac
+
+          supervisor='copy|spawn|timeout|signal|exit|protocol|stderr|stdout'
+          imports="import-($IMPORTS)(-($LIBRARIES|module|symbol|other))?"
+          file='probe|strip|tip|theme|motion|scale|fonts|icon'
+          where="unknown|($file)-L(unknown|[1-9][0-9]{0,2})"
+          warning="warn-(load|expose|b|t|close)-($CATEGORIES)-($where)"
+          corners='b-white'
+          if [[ $line == 'thumb fail fixed '* ]]; then corners='b-bg|b-pair'; fi
+          reason="$supervisor|$GATES|$corners|$imports|(b|t)-($SHOTS|$BLOCKS)|$warning"
+          err="$LIBRARIES|qpa|qml|image|xdg|font-warning|deprecated|python|qt|other"
+          valid="^thumb fail (control|fixed) ($reason)( err-($err))?$"
+          [[ $line =~ $valid ]] || internal
+          numbered="-($file)-L([1-9][0-9]{0,2})"
+          if [[ $line =~ $numbered ]]; then
+            declare -A limits=([probe]=70 [strip]=161 [tip]=55 [theme]=182 [motion]=57 [scale]=8 [fonts]=5 [icon]=8)
+            if [[ $line == 'thumb fail fixed '* ]]; then limits[strip]=208; fi
+            (( BASH_REMATCH[2] <= limits[${BASH_REMATCH[1]}] )) || internal
           fi
+          printf '%s\n' "$line"
           exit 1
-
-      - name: Show failed GUI tests
-        if: failure()
-        shell: bash
-        run: |
-          tail -n 300 ctest.log > failures.txt || true
-          cat failures.txt
-          { echo '### GUI tests (${{ matrix.os }})'; echo '```'; cat failures.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
-          msg=$(head -c 60000 failures.txt)
-          msg=${msg//'%'/'%25'}; msg=${msg//$'\r'/'%0D'}; msg=${msg//$'\n'/'%0A'}
-          echo "::error title=GUI tests (${{ matrix.os }})::$msg"
-
-  # The tests of use-after-free and lifetime fixes only fail under AddressSanitizer. Debug,
-  # because the optimizer's -Wmaybe-uninitialized warnings are errors in the sanitizer build.
-  gui-sanitizers:
-    name: gui tests with ASan and UBSan
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - uses: ./.github/actions/gui-deps
-      - uses: ./.github/actions/web-install
-
-      - name: Build ref-server
-        run: |
-          cargo build -p ref-server --locked
-          echo "REF_SERVER_BIN=$PWD/target/debug/ref-server" >> "$GITHUB_ENV"
-
-      - uses: ./.github/actions/gui-build
-        with:
-          build-type: Debug
-          cache-key: ci-asan
-          cmake-args: -DREFGUI_SANITIZE=ON -DREF_SERVER=${{ env.REF_SERVER_BIN }} -DREF_GUI_REQUIRE_MERMAID=ON -DREF_GUI_REQUIRE_MATH=ON
-
-      # Any ASan, UBSan or LeakSanitizer report ends the test that hit it with an error.
-      - name: Test
-        env:
-          QT_QPA_PLATFORM: offscreen
-          REF_GUI_REQUIRE_MERMAID: "1"
-          REF_GUI_REQUIRE_MATH: "1"
-          ASAN_OPTIONS: halt_on_error=1:detect_leaks=1
-          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
-        run: |
-          export REF_STATE_DIR="$RUNNER_TEMP/ref-state" REF_DATA_DIR="$RUNNER_TEMP/ref-data"
-          export QML_IMPORT_PATH="$REF_DEPS_DIR/prefix/lib/qml"
-          ctest --test-dir "$REF_GUI_BUILD_DIR" -E '^(tst_main_window|tst_app_smoke)$' --output-on-failure --timeout 300
-          # Both tst_main_window and tst_app_smoke load Main.qml with its Qt 6.12 secondary window (FloatingBallWindow),
-          # which triggers an internal Qt QQmlPropertyCapture/QQuickWindow LSan false positive on teardown; keep ASan/UBSan enabled.
-          ASAN_OPTIONS=halt_on_error=1:detect_leaks=0 \
-            ctest --test-dir "$REF_GUI_BUILD_DIR" -R '^(tst_main_window|tst_app_smoke)$' --output-on-failure --timeout 300
