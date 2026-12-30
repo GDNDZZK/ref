@@ -43,7 +43,7 @@ REF_DUMP_REQUESTS=/tmp/dump ref-server ...                     # 导出 LLM 请�
 | `mcp` | 基于 stdio 和 Streamable HTTP 的 MCP 客户端。 |
 | `sys` | 操作系统层：进程、信号、Windows 相关处理。 |
 | `client` | 通过实例文件查找运行中的后端，或启动程序同目录的 `ref-server`，或启动私有的 `ref-server --mock`。由 `ref` 和 `ref-web` 共用。 |
-| `server` | `ref-server`：会话、智能体循环、权限、上下文压缩、存储（SQLite v5 模式，含 `closed_at` 列、`COALESCE(closed_at, updated_at)` 复合索引、`sessions_fts` FTS5 索引与暂存组）、跨会话消息、WebSocket API。 |
+| `server` | `ref-server`：会话、智能体循环、权限、上下文压缩、存储、跨会话消息和 WebSocket API。SQLite 模式 v6 新增 `attachment_store` 表，将数据库与 `attachments/` 绑定。保留 v5 中的 `closed_at` 列、`COALESCE(closed_at, updated_at)` 复合索引、`sessions_fts` FTS5 索引与暂存组。 |
 | `tui` | `ref`：终端界面（ratatui）。 |
 | `web` | `ref-web`：提供 `web/` 中的前端（嵌入并预压缩）、为浏览器完成登录，并将浏览器的 WebSocket 帧转发给 `ref-server`。见 [Web 界面](web.zh-CN.md)。 |
 
@@ -51,9 +51,22 @@ REF_DUMP_REQUESTS=/tmp/dump ref-server ...                     # 导出 LLM 请�
 
 协议类型定义在 `crates/proto` 中。由它们生成并提交到仓库的文件有两组：`crates/proto/fixtures/` 中每种帧的 JSON 样例（GUI 和 Web 前端的测试会逐个解析），以及 `web/src/proto/generated/` 中的 TypeScript 类型。生成文件过期时，`cargo test -p ref-proto` 会失败；`REF_UPDATE_FIXTURES=1 cargo test -p ref-proto` 会重写它们。`.gitattributes` 让这两个目录保持 LF 换行。
 
-TUI、GUI 和 Web 前端均通过 WebSocket 与后端交换 JSON 帧（当前 `PROTOCOL_VERSION` 为 `7`）。收到 `Hello` 时，服务器要求 `version == PROTOCOL_VERSION`，不匹配会返回 `code: "protocol_mismatch"` 并拒绝连接（供 `--stop` 和 `--status` 使用的 `ref-server-cli` 控制客户端不受此限制）。只有发生不兼容变更或需要强制统一新基线时才递增协议版本号；第 6 版新增按序号范围分页（`Messages` 的 `start_seq` / `end_seq`）、`RetryNow`、`RunToolNow`、`ResolveSessions`，以及暂存组请求（`ListGroups`、`StashAll`、`CreateGroup`、`RenameGroup`、`SetGroupLocked`、`DeleteGroup`、`AddToGroup`、`MoveGroupMember`、`RemoveFromGroup`、`MergeGroups`、`RestoreGroup`、`RestoreGroupMember`）和 `ServerFrame::GroupsChanged`、`ServerFrame::HistoryChanged`；第 7 版新增远程配置订阅与外部配置路径支持（`SetConfigSubscription`、`RefreshConfigSubscription`，`CreateConfigFile` 新增可选的 `file` 与 `subscription` 字段，`ConfigFileEntry` 新增 `is_external` 与可选的 `subscription` 字段）。`SessionSnapshot` 和 `SessionEvent::Reset` 还包含 `layout_metas`（服务端已不再扫描或下发，字段保留为空以兼容旧客户端）以及向后兼容的可选字段 `last_compaction_seq`（用于跟踪压缩边界）。
+TUI、GUI 和 Web 前端均通过 WebSocket 交换 JSON 帧。收到 `Hello` 时，后端检查 `version == PROTOCOL_VERSION`（当前为 `8`），不匹配时返回 `code: "protocol_mismatch"` 并拒绝连接。唯一例外是全权限的 `ref-server-cli` 控制连接，跨版本时仅支持 `--status`（`ListSessions`）和 `--stop`（`Shutdown`）。
 
-`ServerFrame::Response` 在 `ok: false` 时可附带机器可读的 `code` 字段供客户端分支判断（`no_pending_question`、`no_pending_permission`、`not_found`、`protocol_mismatch`、`dir_not_found`、`read_only`），人类可读的 `error` 文本则保留以作兜底。使用 `observer_token` 认证的连接会在 `Hello` 中收到 `readonly: true`，不计入空闲保活且不接收全局 `Toast`/`Notify` 广播，并严格限制为仅限实时会话的只读 RPC（`Ping`、仅限运行中会话的 `ListSessions`、`WatchAll`、强制 `foreground=false` 的仅限运行中会话 `Attach`、`Detach`、仅限运行中会话的 `Messages`、`GetImage` 与 `GetGoalFile`；其余任何 RPC 均返回 `read_only`）。`GetGoalFile` 只能读取成功的 `create_session` / `resume_session` 调用在 `meta.goal_files` 中记录的文件，并会复检 `read` 权限与单文件大小上限。前端以真实连续窗口分页获取历史（而非全局占位虚拟化）：`Attach` 返回最新消息，`Messages` 返回指定消息之前的一页或 `[start_seq, end_seq)` 序号区间，均按 `limit` 截断（服务端默认 `100`、上限 `1000`、单页约 `1 MiB` 字节上限），三端客户端默认窗口均为 `50` 条，按需加载相邻页或区间跳转。图片以占位存根发给前端（MIME 类型、尺寸和 `id`，不含字节数据），`GetImage` 按 `id` 返回图片字节。
+只有发生不兼容变更或要求统一到新基线时才递增协议版本号：
+
+- **第 8 版**新增 `PreviewConfigReset`，可在草稿中预览重置而不写盘。保存已订阅的方案时，`SaveConfigFile` 会核对 `expected_revision` 并保留订阅。
+- **第 7 版**新增远程配置订阅与外部配置路径支持（`SetConfigSubscription`、`RefreshConfigSubscription`，`CreateConfigFile` 新增可选的 `file` 与 `subscription` 字段，`ConfigFileEntry` 新增 `is_external` 与可选的 `subscription` 字段）。
+- **第 6 版**新增按序号范围分页（`Messages` 的 `start_seq` / `end_seq`）、`RetryNow`、`RunToolNow`、`ResolveSessions`，以及暂存组请求（`ListGroups`、`StashAll`、`CreateGroup`、`RenameGroup`、`SetGroupLocked`、`DeleteGroup`、`AddToGroup`、`MoveGroupMember`、`RemoveFromGroup`、`MergeGroups`、`RestoreGroup`、`RestoreGroupMember`）和 `ServerFrame::GroupsChanged`、`ServerFrame::HistoryChanged`。
+
+`SessionSnapshot` 和 `SessionEvent::Reset` 保留空的 `layout_metas` 字段以保持兼容，可选字段 `last_compaction_seq` 用于跟踪压缩边界，即使边界在已加载的窗口之外。
+
+`ServerFrame::Response` 在 `ok: false` 时可附带机器可读的 `code` 字段（例如 `no_pending_question`、`no_pending_permission`、`not_found`、`protocol_mismatch`、`dir_not_found`、`read_only`），人类可读的 `error` 文本则保留以作兜底。使用 `observer_token` 认证的连接会在 `Hello` 中收到 `readonly: true`，不计入空闲保活且不接收全局 `Toast`/`Notify` 广播，仅可对运行中会话使用只读 RPC（`Ping`、`ListSessions`、`WatchAll`、不带目标且强制 `foreground=false` 的 `Attach`、`Detach`、`Messages`、`GetImage` 与 `GetGoalFile`；其他 RPC 返回 `read_only`）。`GetGoalFile` 只能读取成功的 `create_session` / `resume_session` 调用在 `meta.goal_files` 中记录的文件，并会复检 `read` 权限与单文件大小上限。
+
+前端以连续窗口分页获取历史。`Attach` 返回最新消息，`Messages` 返回指定消息之前的一页或 `[start_seq, end_seq)` 序号区间，按 `limit` 截断（服务端默认 `100`、上限 `1000`，每页字节预算约 `1 MiB`）。三端默认窗口均为 `50` 条，按需加载相邻页或跳转到指定区间。
+
+聊天消息携带图片存根（MIME 类型、大小和 `id`），不含图片字节。后端 `GetImage` RPC 经授权后按会话和图片 ID 返回图片数据。观察者不能请求 Markdown 图片预览。Web 端的 `ref-web` 将获准的 `get_image` 结果换成链接，不通过浏览器的 WebSocket 转发图片字节。浏览器通过同源 HTTP GET 获取图片字节。
+
 历史会话列表（`Request::ListHistory`）支持可选的 `offset` 与 `exclude_live` 字段（自 `PROTOCOL_VERSION = 6` 起向后兼容；`limit` 默认 `100`、上限 `1000`），响应返回 `{ sessions, total }`，由服务端通过 SQLite `COUNT(*) + LIMIT/OFFSET`（按 `pinned_at DESC, COALESCE(closed_at, updated_at) DESC, id DESC` 排序，并在后半段偏移 `offset > total / 2` 时启用反向翻页优化）精确分页并返回匹配总数。`SessionInfo.closed_at` 独立记录关闭时间而不改动 `updated_at`（恢复时自动清除），`HistoryChange`（`Upserted` / `Deleted` / `Pinned` / `Reload`）与 `ServerFrame::HistoryChanged { change, total }` 向前端推送增量历史更新，`Request::ResolveSessions { queries }` 用于按需批量查库解析在线及持久化会话 ID 或精确名称（返回 `{ resolved: { [query]: session_id | null } }`）。
 
 客户端使用的其他可选元数据：
@@ -167,10 +180,13 @@ scripts/package.sh --version v0.2.8 --target x86_64-unknown-linux-gnu \
 
 ## 持续集成与发布
 
-`.github/workflows/` 中有两个 GitHub Actions 工作流。两者都先用 `.github/actions/` 中的 action 构建前端（Node 24、带缓存的 pnpm、`pnpm install --frozen-lockfile`、`pnpm build`）。
+`.github/workflows/` 中有三个 GitHub Actions 工作流：
 
-- **`ci.yml`** 在每次推送和 Pull Request 时运行：在 Linux 上执行 `cargo fmt --check` 和 `cargo clippy -D warnings`，在 Linux、macOS（Apple Silicon）和 Windows 上执行 `cargo test`，运行前端的 `pnpm check`，在同样三个系统（`ubuntu-24.04`、`windows-2025`、`macos-26`）上构建 GUI 并运行它的测试（`ctest`），并在 Linux 上运行 `gui tests with ASan and UBSan`（`gui-sanitizers`）。GUI 的依赖库来自 `gui/scripts`，按这些脚本的哈希缓存，GUI 的 C++ 编译通过 `ccache` 缓存（Windows 上配合 MSVC `Embedded` 调试信息）。测试或前端检查失败时，失败输出会在运行摘要中再显示一次。
-- **`release.yml`** 在推送 `v*` 标签时运行。它的任务包括：构建一次前端；随后并行在原生 runner 上为六个目标构建 `ref`、`ref-server` 和 `ref-web`（`build`，每个目标执行一次 `cargo build --release --workspace`）以及为每个目标构建并部署 GUI（`gui`，传入 `-DREF_GUI_BUILD_TESTS=OFF` 跳过测试并启用 `ccache`）；接着用 `scripts/package.sh` 打出四个压缩包，并用 `scripts/verify-gui-package.sh` 检查 GUI 压缩包；最后生成 `SHA256SUMS` 文件，标签触发时发布 GitHub Release。每个打包任务都会在运行摘要中列出各压缩包的体积。
+- **`ci.yml`** 由 Pull Request 和分支推送触发，推送到 `release-meta` 分支除外。Linux 上运行 `cargo fmt --all --check`、将警告视为错误的 Clippy、`pnpm check`、`pnpm audit --prod` 以及启用 ASan 和 UBSan 的 GUI 测试。Rust 工作区测试、GUI 构建与测试（`ctest`）覆盖 `ubuntu-24.04`、`macos-26` 和 `windows-2025`。另有 Windows x64 Setup 任务，测试的是离线夹具，而非生产安装器。
+- **`release.yml`** 先检查构建前提，仅推送符合条件的新 `v*` 标签才可能进入构建。**当前阻止 `v0.3.0-rc.12` 构建**，不回退到仅发布 ZIP 的流程。手动触发（`workflow_dispatch`）的三种模式（`evidence`、`real-fixture`、`test`）均在检出前失败，不生成压缩包或 `SHA256SUMS`。
+- **`release-meta.yml`** 由 Release 事件（`published`、`edited`、`deleted`、`prereleased`、`released`）或手动触发，独立运行。它从默认分支检出 `.github/scripts`，运行 `publish-release-meta.sh` 将元数据同步到 `release-meta` 分支，不构建软件包。
+
+普通标签通过前置检查后，`release.yml` 构建一次 Web 前端，再针对以下六个目标并行执行 Rust 构建和 GUI 构建部署。每个目标用 `scripts/package.sh` 打包，用 `scripts/verify-gui-package.sh` 检查 GUI 压缩包。发布任务生成 `SHA256SUMS` 并新建 GitHub Release，不替换已有 Release。发布后由另一项任务同步发布元数据。
 
 | 目标 | Runner（Linux 的 GUI 与打包） | 压缩包 |
 |---|---|---|
@@ -199,19 +215,8 @@ scripts/package.sh --version v0.2.8 --target x86_64-unknown-linux-gnu \
 
 未传入 `--gui-dir`（即 `cmake --install` 的结果目录，见[部署](#部署)）时不生成 `gui` 压缩包，`all` 里也没有 GUI。
 
-发布新版本：
+**普通标签示例（不适用于 `v0.3.0-rc.12`）。** 标签的基础版本必须匹配 `Cargo.toml` 中的 `[workspace.package]` 版本。例如，`version = "0.2.8"` 时，`v0.2.8-rc.4` 是预发布标签。工作流依次查找 `.github/release-notes/v0.2.8-rc.4.md` 和 `.github/release-notes/v0.2.8.md`，均不存在时才由 GitHub 自动生成说明。
 
-```bash
-# 1. 修改 Cargo.toml 中的版本（[workspace.package] version），并运行
-#    `cargo update --workspace` 刷新 Cargo.lock（CI 用 --locked 构建）。
-#    把发布说明写进 .github/release-notes/v0.2.8.md。提交并推送。
-# 2. 打标签并推送标签：
-git tag v0.2.8
-git push origin v0.2.8
-```
+**`v0.3.0-rc.12` 的发布说明没有回退。** 必须提供专用的 `.github/release-notes/v0.3.0-rc.12.md` 普通文件（不能是符号链接），并在其中链接到该标签下的 `docs/third-party-notices.md`。即使提供了该文件，构建、最终制品独立验收和发布仍受阻。
 
-`ref-gui` 的版本、Windows 和 macOS 的元数据以及压缩包名称都由标签和 `Cargo.toml` 决定。标签与 `Cargo.toml` 中的版本不一致时，工作流的第一个任务会失败。发布说明取自文件 `.github/release-notes/<tag>.md`；文件不存在时，由 GitHub 根据提交自动生成。
-
-构建时，`release.yml` 会自动去掉 Git 标签的前导 `v` 并注入展示版本号（例如 `v0.2.8-rc.4` 变为 `0.2.8-rc.4`，手动触发 `workflow_dispatch` 则为 `<cargo_version>-dev.<sha>`）：Rust 构建通过 `REF_VERSION` 环境变量在编译期注入（即 `ref_proto::APP_VERSION`），GUI 的 CMake 构建则通过 `-DREF_GUI_DISPLAY_VERSION=...` 注入，同时写入 `REF_GUI_VERSION` 宏、macOS 的 `CFBundleShortVersionString` 与 Windows 的 `ProductVersion`。
-
-手动运行 Release 工作流（Actions → Release → Run workflow）会构建压缩包和 `SHA256SUMS` 并附加到该次运行，但不会发布。
+标签构建时，`release.yml` 去掉标签的前导 `v` 作为展示版本号（上例为 `0.2.8-rc.4`）。Rust 编译时接收 `REF_VERSION`（`ref_proto::APP_VERSION`）；CMake 接收 `-DREF_GUI_DISPLAY_VERSION=...`，用于 `REF_GUI_VERSION` 宏、macOS 的 `CFBundleShortVersionString` 和 Windows 的 `ProductVersion`。构建步骤仍保留非标签版本公式 `<cargo_version>-dev.<SHA 前 7 位>`，但手动运行无法进入这些步骤。

@@ -43,7 +43,7 @@ Some tests start `python3` (a fake MCP server) and `bash`. The end-to-end script
 | `mcp` | MCP client over stdio and Streamable HTTP. |
 | `sys` | Operating-system layer: processes, signals, Windows specifics. |
 | `client` | Finds the running backend through the instance files or starts the `ref-server` next to the program, or a private `ref-server --mock`. Shared by `ref` and `ref-web`. |
-| `server` | `ref-server`: sessions, the agent loop, permissions, compaction, storage (SQLite schema v5 with `closed_at`, composite `COALESCE(closed_at, updated_at)` indexes, `sessions_fts` FTS5 index, and stash groups), cross-session messaging, WebSocket API. |
+| `server` | `ref-server`: sessions, the agent loop, permissions, compaction, storage, cross-session messaging and the WebSocket API. SQLite schema v6 adds `attachment_store` to bind the database to `attachments/`. It retains v5's `closed_at`, composite `COALESCE(closed_at, updated_at)` indexes, `sessions_fts` FTS5 index and stash groups. |
 | `tui` | `ref`: the terminal UI (ratatui). |
 | `web` | `ref-web`: serves the web frontend from `web/` (embedded, pre-compressed), signs browsers in, and forwards their WebSocket frames to `ref-server`. See [Web UI](web.md). |
 
@@ -51,9 +51,22 @@ Some tests start `python3` (a fake MCP server) and `bash`. The end-to-end script
 
 The protocol types are in `crates/proto`. Two sets of files are generated from them and checked into the repository: JSON samples of every frame in `crates/proto/fixtures/` (the GUI and the web frontend parse each one in their tests) and the TypeScript types in `web/src/proto/generated/`. `cargo test -p ref-proto` fails when they are out of date; `REF_UPDATE_FIXTURES=1 cargo test -p ref-proto` rewrites them. Both directories are kept on LF line endings by `.gitattributes`.
 
-The TUI, GUI and web frontend exchange JSON frames over WebSocket (`PROTOCOL_VERSION` is currently `7`). On `Hello`, the server checks `version == PROTOCOL_VERSION` and refuses mismatches with `code: "protocol_mismatch"` (the `ref-server-cli` control client used by `--stop` and `--status` is exempt). The protocol version is bumped only for incompatible changes or when a new baseline is enforced; version 6 adds sequence range paging (`start_seq` / `end_seq` on `Messages`), `RetryNow`, `RunToolNow`, `ResolveSessions`, and Stash group requests (`ListGroups`, `StashAll`, `CreateGroup`, `RenameGroup`, `SetGroupLocked`, `DeleteGroup`, `AddToGroup`, `MoveGroupMember`, `RemoveFromGroup`, `MergeGroups`, `RestoreGroup`, `RestoreGroupMember`) plus `ServerFrame::GroupsChanged` and `ServerFrame::HistoryChanged`; version 7 adds remote config subscriptions and external config profile paths (`SetConfigSubscription`, `RefreshConfigSubscription`, optional `file` and `subscription` fields on `CreateConfigFile`, and `is_external` plus optional `subscription` fields on `ConfigFileEntry`). `SessionSnapshot` and `SessionEvent::Reset` also carry `layout_metas` (which the server no longer scans or emits, keeping it empty for compatibility with older clients) and an optional, backward-compatible `last_compaction_seq` field to track compaction boundaries even when the divider sits outside the loaded window.
+The TUI, GUI and web frontend exchange JSON frames over WebSocket. On `Hello`, the backend checks `version == PROTOCOL_VERSION` (currently `8`) and rejects mismatches with `code: "protocol_mismatch"`. The only cross-version exception is a full-access `ref-server-cli` connection for `--status` (`ListSessions`) and `--stop` (`Shutdown`).
 
-`ServerFrame::Response` may carry an optional machine-readable `code` on `ok: false` when clients need to branch on an error (`no_pending_question`, `no_pending_permission`, `not_found`, `protocol_mismatch`, `dir_not_found`, `read_only`); the human-readable `error` text remains as a fallback. Connections authenticated with `observer_token` receive `readonly: true` in `Hello`, do not count toward idle keepalive or global `Toast`/`Notify` broadcasts, and are restricted to live-session read-only RPCs (`Ping`, live-only `ListSessions`, `WatchAll`, live-only `Attach` with forced `foreground=false`, `Detach`, live-only `Messages`, live-only `GetImage`, live-only `GetGoalFile`; any other RPC fails with `read_only`). `GetGoalFile` can only read files recorded in `meta.goal_files` of a successful `create_session` / `resume_session` call, and rechecks `read` permission and the per-file size limit. Frontends fetch history page by page as a real contiguous window (rather than global placeholder virtualization): `Attach` returns the newest messages and `Messages` returns a page before a given message or a `[start_seq, end_seq)` sequence range according to `limit` (server default `100`, maximum `1000`, and a ~1 MiB per-page byte cap), while all three frontends default to a `50`-message window and load adjacent pages or range jumps on demand. Images reach frontends as stubs (MIME type, size, and an `id`, no bytes); `GetImage` returns the bytes for an id.
+The version changes for incompatible updates or a new required baseline:
+
+- **8** adds `PreviewConfigReset` for unsaved drafts. For subscribed profiles, `SaveConfigFile` checks `expected_revision` and preserves the subscription.
+- **7** added remote config subscriptions and external config profile paths (`SetConfigSubscription`, `RefreshConfigSubscription`, optional `file` and `subscription` fields on `CreateConfigFile`, and `is_external` plus optional `subscription` fields on `ConfigFileEntry`).
+- **6** added sequence range paging (`start_seq` / `end_seq` on `Messages`), `RetryNow`, `RunToolNow`, `ResolveSessions`, and Stash group requests (`ListGroups`, `StashAll`, `CreateGroup`, `RenameGroup`, `SetGroupLocked`, `DeleteGroup`, `AddToGroup`, `MoveGroupMember`, `RemoveFromGroup`, `MergeGroups`, `RestoreGroup`, `RestoreGroupMember`) plus `ServerFrame::GroupsChanged` and `ServerFrame::HistoryChanged`.
+
+`SessionSnapshot` and `SessionEvent::Reset` retain an empty `layout_metas` for compatibility and an optional `last_compaction_seq` to track compaction boundaries even outside the loaded window.
+
+`ServerFrame::Response` may carry an optional machine-readable `code` on `ok: false` (for example `no_pending_question`, `no_pending_permission`, `not_found`, `protocol_mismatch`, `dir_not_found`, `read_only`); the human-readable `error` text remains as a fallback. Connections authenticated with `observer_token` receive `readonly: true` in `Hello`, do not count toward idle keepalive or receive global `Toast`/`Notify` broadcasts, and are restricted to live-session read-only RPCs (`Ping`, `ListSessions`, `WatchAll`, `Attach` without a goal and with forced `foreground=false`, `Detach`, `Messages`, `GetImage`, `GetGoalFile`; other RPCs fail with `read_only`). `GetGoalFile` can only read files recorded in `meta.goal_files` of a successful `create_session` / `resume_session` call, and rechecks `read` permission and the per-file size limit.
+
+Frontends fetch history as a contiguous window. `Attach` returns the newest messages and `Messages` returns a page before a given message or a `[start_seq, end_seq)` sequence range according to `limit` (server default `100`, maximum `1000`, and a ~1 MiB per-page byte budget). All three frontends default to a `50`-message window and load adjacent pages or range jumps on demand.
+
+Chat messages carry image stubs (MIME type, size and `id`), not image bytes. The backend's `GetImage` RPC returns image data for a session and image ID after authorization. Observers cannot request Markdown previews. On the web, `ref-web` exchanges an authorized `get_image` result for a link instead of forwarding the bytes over the browser WebSocket. The browser fetches the bytes with a same-origin HTTP GET.
+
 Session history listing (`Request::ListHistory`) supports optional `offset` and `exclude_live` fields (introduced in `PROTOCOL_VERSION = 6`, backward-compatible; `limit` defaults to `100`, capped at `1000`) and returns `{ sessions, total }` with the exact matching count via SQLite `COUNT(*) + LIMIT/OFFSET` (ordered by `pinned_at DESC, COALESCE(closed_at, updated_at) DESC, id DESC`, with reverse-paging optimization for tail offsets `offset > total / 2`). `SessionInfo.closed_at` tracks closure independently without altering `updated_at` (cleared on resume), `HistoryChange` (`Upserted` / `Deleted` / `Pinned` / `Reload`) and `ServerFrame::HistoryChanged { change, total }` push incremental history updates to clients, and `Request::ResolveSessions { queries }` batch-resolves live and persisted session IDs or exact names (`-> { resolved: { [query]: session_id | null } }`).
 
 Additional optional metadata used by clients:
@@ -167,10 +180,13 @@ scripts/package.sh --version v0.2.8 --target x86_64-unknown-linux-gnu \
 
 ## Continuous integration and releases
 
-Two GitHub Actions workflows live in `.github/workflows/`. Both build the frontend first with the actions in `.github/actions/` (Node 24, pnpm with a cached store, `pnpm install --frozen-lockfile`, `pnpm build`).
+`.github/workflows/` contains three GitHub Actions workflows:
 
-- **`ci.yml`** runs on every push and pull request: `cargo fmt --check` and `cargo clippy -D warnings` on Linux, `cargo test` on Linux, macOS (Apple Silicon) and Windows, `pnpm check` for the frontend, the GUI build with its tests (`ctest`) on the same three systems (`ubuntu-24.04`, `windows-2025`, `macos-26`), and `gui tests with ASan and UBSan` (`gui-sanitizers`) on Linux. The GUI libraries come from `gui/scripts` and are cached by the hash of those scripts, and the GUI C++ compilation is cached with `ccache` (using MSVC `Embedded` debug info on Windows). When tests or the frontend check fail, their output is repeated in the run summary.
-- **`release.yml`** runs when a `v*` tag is pushed. Its jobs: build the frontend once; in parallel, build `ref`, `ref-server` and `ref-web` for six targets on native runners (`build`, one `cargo build --release --workspace` per target) and build and deploy the GUI for each target (`gui`, with `-DREF_GUI_BUILD_TESTS=OFF` and `ccache`); pack the four archives with `scripts/package.sh` and check the GUI archive with `scripts/verify-gui-package.sh`; write the `SHA256SUMS` file and, for tags, publish a GitHub Release. Every package job lists the archive sizes in the run summary.
+- **`ci.yml`** runs on pull requests and on pushes to branches other than `release-meta`. Linux runs `cargo fmt --all --check`, Clippy with warnings as errors, `pnpm check`, `pnpm audit --prod` and GUI tests with ASan and UBSan. Rust workspace tests and GUI builds and tests (`ctest`) run on `ubuntu-24.04`, `macos-26` and `windows-2025`. A separate Windows x64 Setup job tests offline fixtures, not production installers.
+- **`release.yml`** checks prerequisites before building. Only qualifying new `v*` tag pushes can reach the build. **`v0.3.0-rc.12` is blocked**, with no fallback to a ZIP-only release. All three manual `workflow_dispatch` modes (`evidence`, `real-fixture`, `test`) fail before checkout and produce no archives or `SHA256SUMS`.
+- **`release-meta.yml`** runs independently on release events (`published`, `edited`, `deleted`, `prereleased`, `released`) or manual dispatch. It checks out `.github/scripts` from the default branch and runs `publish-release-meta.sh` to sync the `release-meta` branch. It does not build packages.
+
+For ordinary tags that pass preflight, `release.yml` builds the web frontend once, then runs the Rust build and the GUI build and deployment in parallel for the six targets below. It packs each target with `scripts/package.sh` and checks the GUI archive with `scripts/verify-gui-package.sh`. The publish job generates `SHA256SUMS` and creates a new GitHub Release without replacing an existing one. A separate job syncs release metadata after publication.
 
 | Target | Runner (Linux GUI and packaging) | Archive |
 |---|---|---|
@@ -199,19 +215,8 @@ scripts/package.sh --version v0.2.8 --target x86_64-unknown-linux-gnu \
 
 Without `--gui-dir` (the folder from `cmake --install`, see [Deploying](#deploying)) no `gui` archive is made and `all` has no GUI.
 
-To make a release:
+**Ordinary tag example (not `v0.3.0-rc.12`).** The tag's base version must match `[workspace.package]` in `Cargo.toml`. For example, with `version = "0.2.8"`, `v0.2.8-rc.4` is a prerelease tag. The workflow looks for `.github/release-notes/v0.2.8-rc.4.md`, then `.github/release-notes/v0.2.8.md`, then asks GitHub to generate notes.
 
-```bash
-# 1. Set the version in Cargo.toml ([workspace.package] version) and run
-#    `cargo update --workspace` to refresh Cargo.lock (CI builds with --locked).
-#    Write the release text in .github/release-notes/v0.2.8.md. Commit and push.
-# 2. Tag and push the tag:
-git tag v0.2.8
-git push origin v0.2.8
-```
+**`v0.3.0-rc.12` has no release notes fallback.** It requires a regular, non-symlink `.github/release-notes/v0.3.0-rc.12.md` linking to that tag's `docs/third-party-notices.md`. Providing the file does not unblock the build, independent acceptance of the final artifacts or publication.
 
-The `ref-gui` version, the Windows and macOS metadata and the archive names follow from the tag and `Cargo.toml`. The first job of the workflow fails when the tag and the version in `Cargo.toml` differ. The release text is the file `.github/release-notes/<tag>.md`; when it does not exist, GitHub generates the text from the commits.
-
-When building, `release.yml` automatically injects the display version derived from the Git tag by stripping its leading `v` (for example `v0.2.8-rc.4` becomes `0.2.8-rc.4`, whereas manual `workflow_dispatch` runs use `<cargo_version>-dev.<sha>`): Rust binaries receive `REF_VERSION` at compile time (exposed as `ref_proto::APP_VERSION`), and the GUI CMake build receives `-DREF_GUI_DISPLAY_VERSION=...`, setting the `REF_GUI_VERSION` macro, macOS `CFBundleShortVersionString`, and Windows `ProductVersion`.
-
-Running the Release workflow by hand (Actions → Release → Run workflow) builds the archives and `SHA256SUMS` and attaches them to the run, without publishing.
+For tag builds, `release.yml` strips the leading `v` for the display version (`0.2.8-rc.4` in the example). Rust receives `REF_VERSION` at compile time (`ref_proto::APP_VERSION`); CMake receives `-DREF_GUI_DISPLAY_VERSION=...` for `REF_GUI_VERSION`, macOS `CFBundleShortVersionString` and Windows `ProductVersion`. The non-tag formula `<cargo_version>-dev.<first 7 SHA characters>` remains in the build steps, but manual runs cannot reach them.
