@@ -40,6 +40,8 @@ use windows_sys::Win32::System::Threading::{
 };
 
 use super::{ManagedPlan, process};
+#[cfg(all(test, windows, ref_setup_fixture))]
+use crate::update::resume::scope_probe::{self as probe, Code, Site};
 
 const MAX_PLAN: usize = 512 * 1024;
 const READY_TIMEOUT: Duration = Duration::from_secs(90);
@@ -84,24 +86,42 @@ fn user_sid() -> Result<String> {
     // SAFETY: aligned buffer includes space for the complete SID. Conversion
     // runs while that buffer is live, and the returned local string is copied.
     let sid = unsafe {
-        ok(OpenProcessToken(
+        let opened = ok(OpenProcessToken(
             GetCurrentProcess(),
             TOKEN_QUERY,
             &mut token,
-        ))?;
+        ));
+        #[cfg(all(test, windows, ref_setup_fixture))]
+        probe::observe(Site::Token, &opened);
+        opened?;
         let token = OwnedHandle::from_raw_handle(token);
-        ok(GetTokenInformation(
+        let queried = ok(GetTokenInformation(
             token.as_raw_handle(),
             TokenUser,
             (&raw mut user).cast(),
             size_of::<User>() as u32,
             &mut len,
-        ))?;
-        ok(ConvertSidToStringSidA(user.token.User.Sid, &mut text))?;
+        ));
+        #[cfg(all(test, windows, ref_setup_fixture))]
+        probe::observe(Site::TokenInfo, &queried);
+        queried?;
+        let converted = ok(ConvertSidToStringSidA(user.token.User.Sid, &mut text));
+        #[cfg(all(test, windows, ref_setup_fixture))]
+        probe::observe(Site::UserConvert, &converted);
+        converted?;
         let sid = CStr::from_ptr(text.cast()).to_owned();
-        ensure!(LocalFree(text.cast()).is_null(), "cannot release SID");
+        #[cfg(all(test, windows, ref_setup_fixture))]
+        let observing = probe::site().is_some();
+        let released = LocalFree(text.cast()).is_null();
+        #[cfg(all(test, windows, ref_setup_fixture))]
+        if !released && observing {
+            probe::win(Site::UserFree, io::Error::last_os_error().raw_os_error());
+        }
+        ensure!(released, "cannot release SID");
         sid
     };
+    #[cfg(all(test, windows, ref_setup_fixture))]
+    probe::point(Site::UserText);
     Ok(sid.into_string()?)
 }
 
@@ -137,24 +157,46 @@ pub(crate) fn check_private(file: &File) -> Result<()> {
         )
     };
     if code != 0 {
+        #[cfg(all(test, windows, ref_setup_fixture))]
+        {
+            probe::point(Site::PSecurity);
+            probe::code(Code::Win(code));
+        }
         return Err(io::Error::from_raw_os_error(code as i32).into());
     }
+    #[cfg(all(test, windows, ref_setup_fixture))]
+    let observing = probe::site().is_some();
     let trusted = |sid: PSID, inherit_only: bool| -> Result<()> {
+        #[cfg(all(test, windows, ref_setup_fixture))]
+        let (convert, free, text_site, trust) = match probe::site() {
+            Some(Site::AllowSid) => (Site::AllowConvert, Site::AllowFree, Site::AllowText, Site::AllowTrust),
+            Some(Site::InheritSid) => (Site::InheritConvert, Site::InheritFree, Site::InheritText, Site::InheritTrust),
+            _ => (Site::OwnerConvert, Site::OwnerFree, Site::OwnerText, Site::OwnerTrust),
+        };
         let mut text = null_mut();
         let name = unsafe {
             ensure!(
                 !sid.is_null() && IsValidSid(sid) != 0,
                 "invalid handoff SID"
             );
-            ok(ConvertSidToStringSidA(sid, &mut text))?;
+            let converted = ok(ConvertSidToStringSidA(sid, &mut text));
+            #[cfg(all(test, windows, ref_setup_fixture))]
+            probe::observe(convert, &converted);
+            converted?;
             let name = CStr::from_ptr(text.cast()).to_owned();
-            ensure!(
-                LocalFree(text.cast()).is_null(),
-                "cannot release handoff SID"
-            );
+            let released = LocalFree(text.cast()).is_null();
+            #[cfg(all(test, windows, ref_setup_fixture))]
+            if !released && observing {
+                probe::win(free, io::Error::last_os_error().raw_os_error());
+            }
+            ensure!(released, "cannot release handoff SID");
             name
         };
+        #[cfg(all(test, windows, ref_setup_fixture))]
+        probe::point(text_site);
         let sid = name.to_str()?;
+        #[cfg(all(test, windows, ref_setup_fixture))]
+        probe::point(trust);
         ensure!(
             sid == user
                 || matches!(sid, "S-1-5-18" | "S-1-5-32-544")
@@ -164,37 +206,49 @@ pub(crate) fn check_private(file: &File) -> Result<()> {
         Ok(())
     };
     let result = (|| -> Result<()> {
+        #[cfg(all(test, windows, ref_setup_fixture))]
+        probe::point(Site::OwnerSid);
         trusted(owner, false)?;
         unsafe {
+            #[cfg(all(test, windows, ref_setup_fixture))]
+            probe::point(Site::PDacl);
             ensure!(
                 !acl.is_null() && IsValidAcl(acl) != 0,
                 "invalid handoff DACL"
             );
             for index in 0..(*acl).AceCount {
                 let mut entry = null_mut();
-                ok(GetAce(acl, index.into(), &mut entry))?;
+                let fetched = ok(GetAce(acl, index.into(), &mut entry));
+                #[cfg(all(test, windows, ref_setup_fixture))]
+                probe::observe(Site::PAce, &fetched);
+                fetched?;
                 let header = &*entry.cast::<ACE_HEADER>();
                 if u32::from(header.AceType) == ACCESS_DENIED_ACE_TYPE {
                     continue;
                 }
+                let allow = u32::from(header.AceType) == ACCESS_ALLOWED_ACE_TYPE;
+                #[cfg(all(test, windows, ref_setup_fixture))]
+                probe::point(if allow { Site::PAceSize } else { Site::PAceType });
                 ensure!(
-                    u32::from(header.AceType) == ACCESS_ALLOWED_ACE_TYPE
-                        && usize::from(header.AceSize) >= size_of::<ACCESS_ALLOWED_ACE>(),
+                    allow && usize::from(header.AceSize) >= size_of::<ACCESS_ALLOWED_ACE>(),
                     "unsupported handoff permission"
                 );
                 let ace = entry.cast::<ACCESS_ALLOWED_ACE>();
-                trusted(
-                    (&raw mut (*ace).SidStart).cast(),
-                    u32::from(header.AceFlags) & INHERIT_ONLY_ACE != 0,
-                )?;
+                let sid = (&raw mut (*ace).SidStart).cast();
+                let inherit_only = u32::from(header.AceFlags) & INHERIT_ONLY_ACE != 0;
+                #[cfg(all(test, windows, ref_setup_fixture))]
+                probe::point(if inherit_only { Site::InheritSid } else { Site::AllowSid });
+                trusted(sid, inherit_only)?;
             }
         }
         Ok(())
     })();
-    ensure!(
-        unsafe { LocalFree(descriptor) }.is_null(),
-        "cannot release handoff descriptor"
-    );
+    let released = unsafe { LocalFree(descriptor) }.is_null();
+    #[cfg(all(test, windows, ref_setup_fixture))]
+    if !released && observing {
+        probe::win(Site::DescriptorFree, io::Error::last_os_error().raw_os_error());
+    }
+    ensure!(released, "cannot release handoff descriptor");
     result
 }
 

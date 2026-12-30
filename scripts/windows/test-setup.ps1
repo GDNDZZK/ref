@@ -21,6 +21,31 @@ $script:isccFrame = 'Fixture error stage=compile tool=ISCC ' +
     'exit=(none|-?[0-9]{1,10}) file=(unknown|ref\.iss|user-path\.iss|portable-git\.iss) line=([0-9]{1,6})'
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
+
+$script:handoffProbe = $null
+$script:handoffNames = [hashtable]::new([StringComparer]::Ordinal)
+$script:handoffNames['update::apply::tests::portable_nested_install_is_untouched'] = 'nested'
+$script:handoffNames['update::apply::tests::startup_cleanup_is_a_gate'] = 'startup'
+$script:handoffNames['update::tests::managed_preflight_precedes_probe'] = 'preflight'
+$script:handoffNames['update::resume::tests::claim_managed_once'] = 'claim'
+$script:handoffNames['update::managed::tests::cancel_partial_download'] = 'cancel'
+$script:handoffNames['update::apply::tests::portable_registered_install_is_untouched'] = 'registered'
+$script:handoffPoints = @{
+    base = '\A(?:entry|tail|gui|(?:server|after)-(?:nested|startup|preflight|claim|cancel))\z'
+    docs = '\A(?:entry|tail|gui|(?:server|after)-registered)\z'
+}
+$script:handoffFormat = 'Fixture error stage=handoff line={0} case={1} point={2} kind={3} exit={4}'
+$script:claimTag = 'at=(temp|hub|admit|read|finish|close|cleanup|exclusive|scope|validate|remember|' +
+    'rename|delreport|delresume|absent|removed|init|publish|denied|stale|pending|feedback|invalid|' +
+    'denydelete|existing|barrierone|writer|barriertwo|waiting|blocked|join|count|final) os=(none|[1-9][0-9]{0,9})' +
+    '(?: part=(?<part>path|root|private|chain|system|next|leaf1|leaf2|valid)' +
+    ' depth=(?<depth>0|[1-9]|[12][0-9]|3[01]|more)' +
+    ' pos=(?<pos>na|drive|tx|install|updates|state|handoff|fixture|local|upper)' +
+    ' site=(?<site>[a-z]{1,16}) rc=(?<rc>none|[wn][0-9A-F]{8})' +
+    '(?: prior=(?<prior>[a-z]{1,16}) prc=(?<prc>none|[wn][0-9A-F]{8}))?)?'
+$script:handoffFrame = '\AFixture error stage=handoff line=([0-9]{1,6}) case=(base|docs) point=([a-z-]+) ' +
+    'kind=(check|start|io|wait|stop|timeout|exit) exit=(none|-?[0-9]{1,10})(?: ' + $script:claimTag + ')?\z'
+
 $testKey = 'Software\GDNDZZK.ref.Test'
 $uninstall = 'Software\Microsoft\Windows\CurrentVersion\Uninstall'
 $silent = '/VERYSILENT', '/SP-', '/SUPPRESSMSGBOXES', '/NORESTART'
@@ -30,9 +55,165 @@ if ($Setup -or [bool]$RealArchive -ne [bool]$EvidenceOnly) {
     throw 'Only offline fixtures and read-only evidence collection are authorized'
 }
 
+function Start-HandoffProbe([string] $Case, [string] $Point) {
+    if ($EvidenceOnly -or $script:fixtureStage -cne 'handoff') { return }
+    if ($Case.Equals('handoff')) { $label = 'base' }
+    elseif ($Case.Equals('handoff\portable\docs')) { $label = 'docs' }
+    else { return }
+    if (![regex]::IsMatch($Point, $script:handoffPoints[$label])) { return }
+
+    # Clear only after success: the isolated trap needs the failing call's context.
+    $script:handoffProbe = @{ case = $label; point = $Point; kind = 'check'; exit = 'none'; claim = $null }
+}
+
+function Get-ScopeSuffix([System.Text.RegularExpressions.Match] $MatchInfo, [string] $At, [string] $Os) {
+    $groups = $MatchInfo.Groups
+    if (!$groups['part'].Success) { return '' }
+    if ($At -cne 'scope' -or $Os -cne 'none') { return $null }
+
+    $part = $groups['part'].Value
+    $depth = $groups['depth'].Value
+    $pos = $groups['pos'].Value
+    $site = $groups['site'].Value
+    $rc = $groups['rc'].Value
+    $leaf = $part -cin 'leaf1', 'leaf2'
+    if ($part -cin 'path', 'valid') {
+        if ($depth -cne '0' -or $pos -cne 'na') { return $null }
+    } elseif ($depth -ceq '0') {
+        if ($pos -cne 'drive' -or $part -cnotin 'root', 'private', 'system') { return $null }
+    } else {
+        if ($pos -cin 'na', 'drive' -or $part -ceq 'root') { return $null }
+        if ($leaf -and $pos -cne 'tx') { return $null }
+        if ($pos -ceq 'tx' -and !$leaf -and $part -cne 'next') { return $null }
+    }
+
+    $privateWin = 'token', 'tokeninfo', 'userconvert', 'userfree', 'psecurity', 'pace', 'descriptorfree',
+        'ownerconvert', 'ownerfree', 'allowconvert', 'allowfree', 'inheritconvert', 'inheritfree'
+    $privateNone = 'usertext', 'pdacl', 'pacetype', 'pacesize', 'ownersid', 'ownertext', 'ownertrust',
+        'allowsid', 'allowtext', 'allowtrust', 'inheritsid', 'inherittext', 'inherittrust'
+    $winSites = @()
+    $noneSites = @()
+    if ($part -cin 'root', 'next' -or $leaf) {
+        $winSites += 'dirinfo', 'idinfo', 'casequery'
+        $noneSites += 'dirattrs', 'idattrs', 'notdir', 'caseflags', 'zeroindex', 'zeroserial'
+    }
+    if ($part -cin 'private', 'chain' -or $leaf) {
+        $winSites += $privateWin
+        $noneSites += $privateNone
+    }
+    if ($part -ceq 'path') {
+        $noneSites += 'encoding', 'prefix'
+    } elseif ($part -ceq 'valid') {
+        $noneSites += 'shape'
+    } elseif ($part -ceq 'root') {
+        $winSites += 'volume', 'guidapi', 'dosapi', 'open'
+        $noneSites += 'drive', 'ntfs', 'guidsize', 'guidutf', 'guidform', 'dossize', 'dosutf', 'dosmatch', 'open'
+    } elseif ($part -ceq 'next') {
+        $winSites += 'parentapi', 'childapi'
+        $noneSites += 'encoding', 'reserved', 'empty', 'long', 'trailing', 'separator', 'crossvol',
+            'parentsize', 'parentutf', 'childsize', 'childutf', 'mismatch'
+    } elseif ($part -ceq 'system') {
+        $winSites += 'ssecurity', 'service', 'sace'
+        $noneSites += 'sowner', 'sdacl', 'sacetype', 'sacesize', 'smutate'
+    } elseif ($leaf) {
+        $winSites += 'streamerr'
+        $noneSites += 'streampresent'
+    }
+
+    $winSuccess = 'w00000000'
+    $ntSuccess = 'n00000000'
+    $handleEof = 'w00000026'
+    if ($rc -ceq 'none') {
+        if ($site -cnotin $noneSites) { return $null }
+    } elseif ($rc.StartsWith('w', [StringComparison]::Ordinal)) {
+        if ($site -cnotin $winSites) { return $null }
+        if ($site -cin 'psecurity', 'ssecurity' -and $rc -ceq $winSuccess) { return $null }
+        if ($site -ceq 'streamerr' -and $rc -ceq $handleEof) { return $null }
+    } elseif ($part -cne 'next' -or $site -cne 'ntopen' -or $rc -ceq $ntSuccess) {
+        return $null
+    }
+
+    $suffix = " part=$part depth=$depth pos=$pos site=$site rc=$rc"
+    if (($part -ceq 'system') -ne $groups['prior'].Success) { return $null }
+    if ($part -cne 'system') { return $suffix }
+    $prior = $groups['prior'].Value
+    $prc = $groups['prc'].Value
+    if ($prc -ceq 'none') {
+        if ($prior -cnotin $privateNone) { return $null }
+    } else {
+        if (!$prc.StartsWith('w', [StringComparison]::Ordinal) -or $prior -cnotin $privateWin) { return $null }
+        if ($prior -ceq 'psecurity' -and $prc -ceq $winSuccess) { return $null }
+    }
+    return "$suffix prior=$prior prc=$prc"
+}
+
+function Get-ClaimTag([string] $Text) {
+    if ($Text.Length -gt 4096) { return $null }
+    $marker = 'REFCLAIM1'
+    $first = $Text.IndexOf($marker, [StringComparison]::Ordinal)
+    if ($first -lt 0 -or $first -ne $Text.LastIndexOf($marker, [StringComparison]::Ordinal)) { return $null }
+
+    $tag = [regex]::Match($Text, '(?m)^' + $marker + ' ' + $script:claimTag + '\r?\n')
+    if (!$tag.Success) { return $null }
+    $at = $tag.Groups[1].Value
+    $os = $tag.Groups[2].Value
+    if ($os -cne 'none') {
+        $culture = [Globalization.CultureInfo]::InvariantCulture
+        $number = 0
+        if (![int]::TryParse($os, [Globalization.NumberStyles]::None, $culture, [ref]$number) -or
+            !$os.Equals($number.ToString($culture))) { return $null }
+    }
+    $suffix = Get-ScopeSuffix $tag $at $os
+    if ($null -eq $suffix) { return $null }
+    return "at=$at os=$os$suffix"
+}
+
+function Get-HandoffFrame([string] $Text) {
+    if ($Text.Length -gt 4096) { return $null }
+    $frame = [regex]::Match($Text, $script:handoffFrame)
+    if (!$frame.Success) { return $null }
+    $line = $frame.Groups[1].Value
+    $label = $frame.Groups[2].Value
+    $point = $frame.Groups[3].Value
+    $kind = $frame.Groups[4].Value
+    $code = $frame.Groups[5].Value
+    if (![regex]::IsMatch($point, $script:handoffPoints[$label])) { return $null }
+
+    if ($code -cne 'none') {
+        $culture = [Globalization.CultureInfo]::InvariantCulture
+        $number = 0
+        if (![int]::TryParse($code, [Globalization.NumberStyles]::AllowLeadingSign, $culture, [ref]$number) -or
+            !$code.Equals($number.ToString($culture))) { return $null }
+    }
+    $expected = if ($point -ceq 'gui') { '42' } else { '0' }
+    if ($kind -ceq 'exit') {
+        if ($code -cin 'none', $expected) { return $null }
+    } elseif ($kind -cin 'io', 'check') {
+        if ($code -cnotin 'none', $expected) { return $null }
+    } elseif ($code -cne 'none') { return $null }
+
+    $base = $script:handoffFormat -f $line, $label, $point, $kind, $code
+    if (!$frame.Groups[6].Success) { return $base }
+    $baseClaim = $label -ceq 'base' -and $point -ceq 'server-claim'
+    if (!$baseClaim -or $kind -cne 'exit' -or $code -cne '101') { return $null }
+
+    $at = $frame.Groups[6].Value
+    $os = $frame.Groups[7].Value
+    if ($os -cne 'none') {
+        $number = 0
+        if (![int]::TryParse($os, [Globalization.NumberStyles]::None, $culture, [ref]$number) -or
+            !$os.Equals($number.ToString($culture))) { return $null }
+    }
+    $suffix = Get-ScopeSuffix $frame $at $os
+    if ($null -eq $suffix) { return $null }
+    return "$base at=$at os=$os$suffix"
+}
+
 function Wait-Result($Process, [int] $Seconds) {
     if (-not $Process.WaitForExit($Seconds * 1000)) {
+        if ($script:handoffProbe) { $script:handoffProbe.kind = 'stop' }
         $Process.Kill($true)
+        if ($script:handoffProbe) { $script:handoffProbe.kind = 'timeout' }
         throw "Timeout: $($Process.StartInfo.FileName)"
     }
     return $Process.ExitCode
@@ -467,6 +648,10 @@ try {
                 if (!$EvidenceOnly -and $text -cmatch "\A$script:isccFrame\r?\n\z") {
                     throw ($script:isccFormat -f $Matches[1], $Matches[2], $Matches[3], $Matches[4])
                 }
+                $handoff = if (!$EvidenceOnly -and $text -cmatch '\A(Fixture error stage=handoff [^\r\n]+)\r?\n\z') {
+                    Get-HandoffFrame $Matches[1]
+                }
+                if ($handoff) { throw "$handoff (stderr=$noise)" }
                 if ($text -cmatch "\AFixture error stage=($script:fixtureStages) line=([0-9]{1,6})\r?\n\z") {
                     throw "Fixture error stage=$($Matches[1]) line=$($Matches[2]) (stderr=$noise)"
                 }
@@ -509,6 +694,7 @@ function Invoke-SetupCase([string] $Exe, [string[]] $Arguments, [int] $Expected)
 }
 
 function Invoke-Probe([string] $Exe, [string[]] $Arguments, [int] $Expected, [string] $Diagnostic, [int] $Seconds = 30) {
+    if ($script:handoffProbe) { $script:handoffProbe.kind = 'start' }
     $start = [Diagnostics.ProcessStartInfo]::new($Exe)
     $start.WorkingDirectory = $root
     $start.RedirectStandardInput = $true
@@ -518,13 +704,35 @@ function Invoke-Probe([string] $Exe, [string[]] $Arguments, [int] $Expected, [st
     $start.StandardErrorEncoding = [Text.Encoding]::UTF8
     foreach ($arg in $Arguments) { $start.ArgumentList.Add($arg) }
     $child = [Diagnostics.Process]::Start($start)
+    if ($script:handoffProbe) { $script:handoffProbe.kind = 'io' }
     $stdout = $child.StandardOutput.ReadToEndAsync()
     $stderr = $child.StandardError.ReadToEndAsync()
     if ($Expected -eq 0x81234567) { $child.StandardInput.Write('pipe') }
     $child.StandardInput.Close()
-    if ((Wait-Result $child $Seconds) -ne $Expected) { throw "Unexpected exit from $Exe ($($child.ExitCode))" }
+    if ($script:handoffProbe) { $script:handoffProbe.kind = 'wait' }
+    $actual = Wait-Result $child $Seconds
+    if ($script:handoffProbe) {
+        $script:handoffProbe.exit = ([int]$actual).ToString([Globalization.CultureInfo]::InvariantCulture)
+    }
+    if ($actual -ne $Expected) {
+        if ($script:handoffProbe) { $script:handoffProbe.kind = 'exit' }
+        $isolatedHandoff = !$EvidenceOnly -and $TestSid -and $script:fixtureStage -ceq 'handoff'
+        $baseClaim = $script:handoffProbe -and $script:handoffProbe.case -ceq 'base' -and
+            $script:handoffProbe.point -ceq 'server-claim'
+        if ($isolatedHandoff -and $baseClaim -and $Expected -eq 0 -and $actual -eq 101) {
+            # Never wait for diagnostics or replace the original exit failure.
+            try {
+                if ($stdout.IsCompletedSuccessfully) {
+                    $script:handoffProbe.claim = Get-ClaimTag $stdout.Result
+                }
+            } catch { $script:handoffProbe.claim = $null }
+        }
+        throw "Unexpected exit from $Exe ($actual)"
+    }
+    if ($script:handoffProbe) { $script:handoffProbe.kind = 'io' }
     $output = $stdout.GetAwaiter().GetResult()
     $err = $stderr.GetAwaiter().GetResult()
+    if ($script:handoffProbe) { $script:handoffProbe.kind = 'check' }
     if ([IO.Path]::GetFileName($Exe) -eq 'ref-maint.exe') {
         $verb = [regex]::Escape($Arguments[0])
         $frame = "\AREFMAINT1 cmd=$verb code=$Expected field=[a-z]+ id=(-|[0-9a-f]{32}) created=([01]) " +
@@ -1371,7 +1579,9 @@ function Invoke-OwnershipCase([string] $Setup, [string] $Target, [string] $Fixtu
         if (!(Test-Path "$bin\ref.exe") -or !(Test-Path $fixtureKey)) { throw 'Deleted pending installation' }
         return
     }
+    Start-HandoffProbe $Case entry
     Assert-Generation $app '0.0.1' $fixtureKey
+    $script:handoffProbe = $null
     if ($Case -in 'existing', 'shortcuts') {
         $created = [int]($Case -ne 'existing')
         $locked = [IO.File]::Open("$control\run.lock", 'Open', 'Read', 'Read')
@@ -1477,8 +1687,13 @@ function Test-Handoff([string] $App, [string] $Case) {
     $snapshot = Get-HandoffSnapshot $App
     $path = Read-UserPath
     foreach ($test in $tests) {
+        $short = $script:handoffNames[$test]
+        Start-HandoffProbe $Case "server-$short"
         Invoke-ExactTest ref_server $test
+        $script:handoffProbe = $null
+        Start-HandoffProbe $Case "after-$short"
         Assert-Generation $App '0.0.1' $fixtureKey
+        $script:handoffProbe = $null
         Assert-UserPath $path (Read-UserPath) @()
         if ($snapshot -cne (Get-HandoffSnapshot $App)) { throw "Unexpected handoff change: $test" }
     }
@@ -1507,8 +1722,12 @@ function Test-Generations([string] $App, [string] $Case) {
         Invoke-ExactTest ownership $Case
         if ($Case -eq 'decision_reentry') { $version = 2 }
     }
+    Start-HandoffProbe $Case tail
     Assert-Generation $App "0.0.$version" $fixtureKey
+    $script:handoffProbe = $null
+    Start-HandoffProbe $Case gui
     Invoke-Probe "$App\ref-gui.exe" '--report' 42 | Out-Null
+    $script:handoffProbe = $null
     if ($receipt -cne (Get-ItemSnapshot "$App\.ref-setup\identity.json")) { throw 'Owner changed during recovery' }
     Assert-UserPath $before (Read-UserPath) @()
     if ($id -cne (Get-ItemProperty -LiteralPath $fixtureKey).RefInstallId -or
@@ -2111,7 +2330,16 @@ trap {
         if ($null -ne $_.InvocationInfo -and $_.InvocationInfo.ScriptLineNumber -cmatch '\A[0-9]{1,6}\z') {
             $line = $_.InvocationInfo.ScriptLineNumber
         }
-        [Console]::Out.WriteLine("Fixture error stage=$stage line=$line")
+        $message = "Fixture error stage=$stage line=$line"
+        if (!$EvidenceOnly -and $stage -ceq 'handoff' -and $script:handoffProbe) {
+            $probe = $script:handoffProbe
+            $handoff = Get-HandoffFrame ($script:handoffFormat -f $line, $probe.case, $probe.point, $probe.kind, $probe.exit)
+            if ($handoff) { $message = $handoff }
+            if ($handoff -and $probe.claim) {
+                $message = (Get-HandoffFrame ($handoff + ' ' + $probe.claim)) ?? $handoff
+            }
+        }
+        [Console]::Out.WriteLine($message)
     }
     exit 1
 }

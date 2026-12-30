@@ -568,9 +568,25 @@ async fn claim_managed(
         txn::current_version(owner)? == *expected,
         "installed generation changed"
     );
+    #[cfg(all(test, windows, ref_setup_fixture))]
+    flight.hub.update.claim_step.mark_claim("scope");
+    #[cfg(all(test, windows, ref_setup_fixture))]
+    let scope = {
+        let capture = scope_probe::Capture::begin();
+        let result = Scope::open(dir, Some(format!("{}/{}", owner.install_id, last.tx_id)));
+        if result.is_err() {
+            flight.hub.update.claim_step.mark_scope(capture.snapshot());
+        }
+        result
+    }?;
+    #[cfg(not(all(test, windows, ref_setup_fixture)))]
     let scope = Scope::open(dir, Some(format!("{}/{}", owner.install_id, last.tx_id)))?;
+    #[cfg(all(test, windows, ref_setup_fixture))]
+    flight.hub.update.claim_step.mark_claim("validate");
     validate(&data.resume, &scope, store)?;
     let feedback = Arc::new(feedback);
+    #[cfg(all(test, windows, ref_setup_fixture))]
+    flight.hub.update.claim_step.mark_claim("remember");
     flight.remember(Incoming::Managed {
         resume: Arc::new(data.resume.clone()), feedback: feedback.clone(),
     })?;
@@ -587,6 +603,8 @@ async fn claim_managed(
     delete_open_marked(&file, || flight.mark_issued())
         .context("cannot clear claimed sessions; inspect manually")?;
     drop((file, report));
+    #[cfg(all(test, windows, ref_setup_fixture))]
+    flight.hub.update.claim_step.mark_claim("absent");
     for path in [resume, result, dir.join(CLAIMED_FILE)] {
         ensure!(matches!(path.symlink_metadata(), Err(e) if e.kind() == io::ErrorKind::NotFound), SLOT_ERROR);
     }
@@ -896,6 +914,171 @@ const PENDING_FILE: &str = "update-resume.pending";
 pub(super) const SLOT_ERROR: &str = "Cannot verify the update handoff. Inspect update state before retrying.";
 const MAX_RESUME: u64 = 128 << 20;
 
+#[cfg(all(test, windows, ref_setup_fixture))]
+pub(crate) mod scope_probe {
+    use std::cell::Cell;
+    use std::marker::PhantomData;
+
+    macro_rules! labels {
+        ($name:ident { $($variant:ident: $text:literal),+ $(,)? }) => {
+            #[derive(Clone, Copy)]
+            pub(crate) enum $name { $($variant),+ }
+
+            impl $name {
+                fn label(self) -> &'static str {
+                    match self { $(Self::$variant => $text),+ }
+                }
+            }
+        };
+    }
+
+    labels!(Part {
+        Path: "path", Root: "root", Private: "private", Chain: "chain", System: "system",
+        Next: "next", Leaf1: "leaf1", Leaf2: "leaf2", Valid: "valid",
+    });
+
+    labels!(Site {
+        Encoding: "encoding", Prefix: "prefix", Shape: "shape",
+        Drive: "drive", Open: "open", Volume: "volume", Ntfs: "ntfs",
+        GuidApi: "guidapi", GuidSize: "guidsize", GuidUtf: "guidutf", GuidForm: "guidform",
+        DosApi: "dosapi", DosSize: "dossize", DosUtf: "dosutf", DosMatch: "dosmatch",
+        DirInfo: "dirinfo", DirAttrs: "dirattrs", IdInfo: "idinfo", IdAttrs: "idattrs",
+        NotDir: "notdir", CaseQuery: "casequery", CaseFlags: "caseflags",
+        ZeroIndex: "zeroindex", ZeroSerial: "zeroserial", CrossVol: "crossvol",
+        Reserved: "reserved", Empty: "empty", Long: "long", Trailing: "trailing",
+        Separator: "separator", NtOpen: "ntopen", Mismatch: "mismatch",
+        ParentApi: "parentapi", ParentSize: "parentsize", ParentUtf: "parentutf",
+        ChildApi: "childapi", ChildSize: "childsize", ChildUtf: "childutf",
+        StreamErr: "streamerr", StreamPresent: "streampresent",
+        Token: "token", TokenInfo: "tokeninfo", UserConvert: "userconvert",
+        UserFree: "userfree", UserText: "usertext", PSecurity: "psecurity", PDacl: "pdacl",
+        PAce: "pace", PAceType: "pacetype", PAceSize: "pacesize",
+        OwnerSid: "ownersid", OwnerConvert: "ownerconvert", OwnerFree: "ownerfree",
+        OwnerText: "ownertext", OwnerTrust: "ownertrust",
+        AllowSid: "allowsid", AllowConvert: "allowconvert", AllowFree: "allowfree",
+        AllowText: "allowtext", AllowTrust: "allowtrust",
+        InheritSid: "inheritsid", InheritConvert: "inheritconvert", InheritFree: "inheritfree",
+        InheritText: "inherittext", InheritTrust: "inherittrust", DescriptorFree: "descriptorfree",
+        SSecurity: "ssecurity", Service: "service", SOwner: "sowner", SDacl: "sdacl",
+        SAce: "sace", SAceType: "sacetype", SAceSize: "sacesize", SMutate: "smutate",
+    });
+
+    #[derive(Clone, Copy)]
+    pub(crate) enum Code { None, Win(u32), Nt(u32) }
+
+    impl Code {
+        fn label(self) -> String {
+            match self {
+                Self::None => "none".to_owned(),
+                Self::Win(value) => format!("w{value:08X}"),
+                Self::Nt(value) => format!("n{value:08X}"),
+            }
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    struct Hit { site: Site, code: Code }
+
+    impl Hit {
+        fn new(site: Site) -> Self { Self { site, code: Code::None } }
+    }
+
+    #[derive(Clone, Copy)]
+    pub(super) struct Detail {
+        part: Part,
+        depth: usize,
+        total: usize,
+        hit: Hit,
+        prior: Option<Hit>,
+    }
+
+    impl Detail {
+        pub(super) fn suffix(self) -> String {
+            let depth = if self.depth > 31 { "more".to_owned() } else { self.depth.to_string() };
+            let pos = match self.part {
+                Part::Path | Part::Valid => "na",
+                _ if self.depth == 0 => "drive",
+                _ => match self.total - self.depth {
+                    0 => "tx", 1 => "install", 2 => "updates", 3 => "state",
+                    4 => "handoff", 5 => "fixture", 6 => "local", _ => "upper",
+                },
+            };
+            let mut suffix = format!(" part={} depth={depth} pos={pos} site={} rc={}",
+                self.part.label(), self.hit.site.label(), self.hit.code.label());
+            if let Some(prior) = self.prior {
+                suffix.push_str(&format!(" prior={} prc={}", prior.site.label(), prior.code.label()));
+            }
+            suffix
+        }
+    }
+
+    thread_local! {
+        static CURRENT: Cell<Option<Detail>> = const { Cell::new(None) };
+    }
+
+    // A capture belongs to one synchronous call, never to the surrounding future.
+    pub(super) struct Capture {
+        saved: Option<Detail>,
+        _local: PhantomData<*mut ()>,
+    }
+
+    impl Capture {
+        pub(super) fn begin() -> Self {
+            let saved = CURRENT.replace(Some(Detail {
+                part: Part::Path, depth: 0, total: 0, hit: Hit::new(Site::Encoding), prior: None,
+            }));
+            Self { saved, _local: PhantomData }
+        }
+
+        pub(super) fn snapshot(&self) -> Option<Detail> { CURRENT.get() }
+    }
+
+    impl Drop for Capture {
+        fn drop(&mut self) { CURRENT.set(self.saved); }
+    }
+
+    fn update(change: impl FnOnce(&mut Detail)) {
+        if let Some(mut detail) = CURRENT.get() {
+            change(&mut detail);
+            CURRENT.set(Some(detail));
+        }
+    }
+
+    pub(crate) fn set_total(total: usize) { update(|d| d.total = total); }
+
+    pub(crate) fn enter(part: Part, depth: usize, site: Site) {
+        update(|d| {
+            d.part = part;
+            d.depth = depth;
+            d.hit = Hit::new(site);
+            d.prior = None;
+        });
+    }
+
+    pub(crate) fn point(site: Site) { update(|d| d.hit = Hit::new(site)); }
+    pub(crate) fn site() -> Option<Site> { CURRENT.get().map(|d| d.hit.site) }
+    pub(crate) fn code(value: Code) { update(|d| d.hit.code = value); }
+
+    pub(crate) fn win(site: Site, raw: Option<i32>) {
+        point(site);
+        if let Some(n) = raw { code(Code::Win(n as u32)); }
+    }
+
+    pub(crate) fn observe<T>(at: Site, result: &std::io::Result<T>) {
+        if let Err(error) = result {
+            if site().is_some() { win(at, error.raw_os_error()); }
+        }
+    }
+
+    pub(crate) fn fallback() {
+        update(|d| {
+            d.part = Part::System;
+            d.prior = Some(d.hit);
+            d.hit = Hit::new(Site::SSecurity);
+        });
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Scope {
@@ -908,6 +1091,8 @@ impl Scope {
     pub(super) fn open(dir: &Path, attempt: Option<String>) -> anyhow::Result<Self> {
         let directory = slot(attachments::state_dir(dir))?.id();
         let scope = Self { directory, attempt };
+        #[cfg(all(test, windows, ref_setup_fixture))]
+        scope_probe::enter(scope_probe::Part::Valid, 0, scope_probe::Site::Shape);
         ensure!(scope.valid(), SLOT_ERROR);
         Ok(scope)
     }
@@ -1034,6 +1219,8 @@ pub(super) struct Breakpoint(
     std::sync::Mutex<Vec<PrefixTrace>>,
     std::sync::Mutex<Option<std::sync::mpsc::Sender<LockEvent>>>,
     std::sync::Mutex<Vec<LockProof>>,
+    #[cfg(all(windows, ref_setup_fixture))]
+    std::sync::Mutex<Option<(&'static str, Option<scope_probe::Detail>)>>,
 );
 
 #[cfg(test)]
@@ -1064,7 +1251,26 @@ impl Breakpoint {
         lock(&self.3).push(event);
     }
 
+    #[cfg(all(windows, ref_setup_fixture))]
+    fn mark_claim(&self, at: &'static str) {
+        *lock(&self.6) = Some((at, None));
+    }
+
+    #[cfg(all(windows, ref_setup_fixture))]
+    fn mark_scope(&self, detail: Option<scope_probe::Detail>) {
+        *lock(&self.6) = Some(("scope", detail));
+    }
+
     fn hit(&self, step: Step) -> anyhow::Result<()> {
+        #[cfg(all(windows, ref_setup_fixture))]
+        match step {
+            Step::Observed => self.mark_claim("exclusive"),
+            Step::BeforeRename => self.mark_claim("rename"),
+            Step::Renamed => self.mark_claim("delreport"),
+            Step::FeedbackRemoved => self.mark_claim("delresume"),
+            Step::Removed => self.mark_claim("removed"),
+            _ => {}
+        }
         if matches!(step, Step::Observed | Step::Renamed) { self.proof(LockProof::At(step)); }
         if matches!(step, Step::WindowTaken | Step::PrefixWorker | Step::PrefixReturned
             | Step::MembersReady | Step::BeforeInstall(_) | Step::Installed(_)
@@ -6464,17 +6670,79 @@ mod tests {
     }
 
     #[cfg(all(windows, ref_setup_fixture))]
-    async fn managed_reader(dir: &Path, identity: &Identity, last: &Outcome)
+    #[derive(Clone, Copy)]
+    struct ClaimNote {
+        at: &'static str,
+        os: Option<i32>,
+        detail: Option<scope_probe::Detail>,
+    }
+
+    #[cfg(all(windows, ref_setup_fixture))]
+    type Note = Arc<std::sync::Mutex<ClaimNote>>;
+
+    #[cfg(all(windows, ref_setup_fixture))]
+    fn claim_note(at: &'static str) -> Note {
+        Arc::new(std::sync::Mutex::new(ClaimNote { at, os: None, detail: None }))
+    }
+
+    #[cfg(all(windows, ref_setup_fixture))]
+    fn mark(note: &Note, at: &'static str, os: Option<i32>) {
+        *lock(note) = ClaimNote { at, os, detail: None };
+    }
+
+    #[cfg(all(windows, ref_setup_fixture))]
+    fn claim_os(error: &anyhow::Error) -> Option<i32> {
+        error.downcast_ref::<io::Error>().and_then(io::Error::raw_os_error)
+            .or_else(|| error.downcast_ref::<ref_win_install::MaintenanceError>()?.code)
+    }
+
+    #[cfg(all(windows, ref_setup_fixture))]
+    struct ClaimReport(Note);
+
+    #[cfg(all(windows, ref_setup_fixture))]
+    impl Drop for ClaimReport {
+        fn drop(&mut self) {
+            let ClaimNote { at, os, detail } = *lock(&self.0);
+            if at == "done" { return; }
+            let code = match os {
+                Some(n) if n > 0 => n.to_string(),
+                _ => "none".to_owned(),
+            };
+            let suffix = match (at, os, detail) {
+                ("scope", None, Some(detail)) => detail.suffix(),
+                _ => String::new(),
+            };
+            // Separate the marker from libtest's prefix. A failed write leaves the H1 frame.
+            let frame = format!("\nREFCLAIM1 at={at} os={code}{suffix}\n");
+            let Ok(()) = io::stdout().lock().write_all(frame.as_bytes()) else { return };
+        }
+    }
+
+    #[cfg(all(windows, ref_setup_fixture))]
+    async fn managed_reader(dir: &Path, identity: &Identity, last: &Outcome, note: &Note)
         -> anyhow::Result<Option<(Claimed, Arc<ManagedResult>)>>
     {
+        mark(note, "temp", None);
         let root = temp_dir("managed-reader");
+        mark(note, "hub", None);
         let hub = receiver(&root);
+        mark(note, "admit", None);
         let Admission::Owner(owner) = RestoreOwner::begin(&hub) else { anyhow::bail!(SLOT_ERROR) };
-        let result = claim_managed(dir, identity, last, None, &owner).await;
+        mark(note, "read", None);
+        let mut os = None;
+        let result = claim_managed(dir, identity, last, None, &owner).await
+            .inspect_err(|e| os = claim_os(e));
+        let (at, detail) = (*lock(&hub.update.claim_step.6)).unwrap_or(("read", None));
+
+        // A teardown error supersedes the read, even for an expected rejection.
+        mark(note, "finish", None);
         owner.finish(result.is_ok());
+        mark(note, "close", None);
         hub.store.close().map_err(anyhow::Error::msg)?;
         drop((owner, hub));
-        std::fs::remove_dir_all(root)?;
+        mark(note, "cleanup", None);
+        std::fs::remove_dir_all(root).inspect_err(|e| mark(note, "cleanup", e.raw_os_error()))?;
+        *lock(note) = ClaimNote { at, os, detail };
         result
     }
 
@@ -6529,16 +6797,29 @@ mod tests {
     #[cfg(all(windows, ref_setup_fixture))]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn claim_managed_once() -> anyhow::Result<()> {
+        let report = ClaimReport(claim_note("init"));
+        let note = &report.0;
+        let on_io = |e: &io::Error| lock(note).os = e.raw_os_error();
+        let on_error = |e: &anyhow::Error| lock(note).os = claim_os(e);
+        let on_maintenance = |e: &ref_win_install::MaintenanceError| lock(note).os = e.code;
+
+        // Switch back to the outer assertion only once its reader has returned.
+        fn check_at<T>(note: &Note, at: &'static str, value: T) -> T {
+            mark(note, at, None);
+            value
+        }
+
         let base = Path::new(env!("REF_SETUP_FIXTURE_ROOT")).join("handoff");
         let owner = super::super::fixture_owner(&base.join("ref"));
-        let last = txn::last(&owner)?.unwrap();
+        let last = txn::last(&owner).inspect_err(on_maintenance)?.unwrap();
         assert_eq!(last.decision, Decision::Committed);
         let state = base.join("claim-state");
-        std::fs::create_dir(&state)?;
-        let dir = handoff_dir(&state, owner.install_id, last.tx_id)?;
-        assert!(managed_reader(&dir, &owner, &last).await?.is_none());
-        ensure_no_pending(&state, &owner)?;
-        reserve(&dir)?;
+        std::fs::create_dir(&state).inspect_err(on_io)?;
+        let dir = handoff_dir(&state, owner.install_id, last.tx_id).inspect_err(on_error)?;
+        let read = || managed_reader(&dir, &owner, &last, note);
+        assert!(check_at(note, "init", read().await?).is_none());
+        ensure_no_pending(&state, &owner).inspect_err(on_error)?;
+        reserve(&dir).inspect_err(on_error)?;
         assert!(reserve(&dir).is_err());
         let mut resume = ManagedResume {
             install_id: owner.install_id,
@@ -6551,30 +6832,41 @@ mod tests {
                 pending_update_tool: None,
             },
         };
+
+        mark(note, "publish", None);
         let path = resume_path(&dir);
         let result = result_path(&dir);
         let data = serde_json::to_vec(&resume)?;
-        publish_once(&path, &data)?;
+        publish_once(&path, &data).inspect_err(on_error)?;
         assert!(publish_once(&path, b"unexpected").is_err());
-        assert_eq!(std::fs::read(&path)?, data);
+        assert_eq!(std::fs::read(&path).inspect_err(on_io)?, data);
         assert!(ensure_no_pending(&state, &owner).is_err());
-        let denied = File::options().read(true).share_mode(0).open(&path)?;
-        let failure = ensure_no_pending(&state, &owner).unwrap_err();
+
+        mark(note, "denied", None);
+        let denied = File::options().read(true).share_mode(0).open(&path).inspect_err(on_io)?;
+        let failure = ensure_no_pending(&state, &owner).inspect_err(on_error).unwrap_err();
         assert_eq!(
             failure
                 .downcast_ref::<io::Error>()
                 .and_then(io::Error::raw_os_error),
             Some(32)
         );
+        mark(note, "denied", None);
         drop(denied);
+
+        mark(note, "stale", None);
         resume.resume.created_at_ms -= RESUME_TTL_MS + 1;
-        std::fs::write(&path, serde_json::to_vec(&resume)?)?;
-        ensure_no_pending(&state, &owner)?;
-        assert!(managed_reader(&dir, &owner, &last).await.is_err());
-        std::fs::write(&path, &data)?;
-        let pending = managed_reader(&dir, &owner, &last);
+        std::fs::write(&path, serde_json::to_vec(&resume)?).inspect_err(on_io)?;
+        ensure_no_pending(&state, &owner).inspect_err(on_error)?;
+        assert!(check_at(note, "stale", read().await).is_err());
+
+        mark(note, "pending", None);
+        std::fs::write(&path, &data).inspect_err(on_io)?;
+        let pending = read();
         tokio::pin!(pending);
-        assert!(futures_util::poll!(&mut pending).is_pending());
+        assert!(check_at(note, "pending", futures_util::poll!(&mut pending)).is_pending());
+
+        mark(note, "feedback", None);
         let mut feedback = ManagedResult {
             install_id: owner.install_id,
             tx_id: last.tx_id,
@@ -6587,8 +6879,9 @@ mod tests {
             error: Some("Update committed but restart failed".into()),
         };
         feedback.tx_id.0[0] ^= 1;
-        publish_once(&result, &serde_json::to_vec(&feedback)?)?;
-        assert!(pending.await.is_err());
+        publish_once(&result, &serde_json::to_vec(&feedback)?).inspect_err(on_error)?;
+        mark(note, "read", None);
+        assert!(check_at(note, "feedback", pending.await).is_err());
         assert!(path.is_file());
         feedback.tx_id = last.tx_id;
         feedback.to_version.push('x');
@@ -6597,69 +6890,101 @@ mod tests {
         feedback.created_at_ms -= RESUME_TTL_MS + 1;
         assert!(verify_result(&feedback, &owner, &last).is_err());
         feedback.created_at_ms = ref_proto::now_ms();
-        std::fs::write(&result, b"{}")?;
-        assert!(managed_reader(&dir, &owner, &last).await.is_err());
-        std::fs::write(&result, serde_json::to_vec(&feedback)?)?;
+
+        mark(note, "invalid", None);
+        std::fs::write(&result, b"{}").inspect_err(on_io)?;
+        assert!(check_at(note, "invalid", read().await).is_err());
+
+        mark(note, "denydelete", None);
+        std::fs::write(&result, serde_json::to_vec(&feedback)?).inspect_err(on_io)?;
         let deny_delete = File::options()
             .read(true)
             .share_mode(FILE_SHARE_READ)
-            .open(&path)?;
-        assert!(managed_reader(&dir, &owner, &last).await.is_err());
+            .open(&path)
+            .inspect_err(on_io)?;
+        assert!(check_at(note, "denydelete", read().await).is_err());
         drop(deny_delete);
+
+        mark(note, "existing", None);
         let claimed = dir.join(CLAIMED_FILE);
-        std::fs::write(&claimed, b"existing")?;
-        assert!(managed_reader(&dir, &owner, &last).await.is_err());
-        assert_eq!(std::fs::read(&claimed)?, b"existing");
-        std::fs::remove_file(claimed)?;
-        std::fs::remove_file(&result)?;
+        std::fs::write(&claimed, b"existing").inspect_err(on_io)?;
+        assert!(check_at(note, "existing", read().await).is_err());
+        assert_eq!(std::fs::read(&claimed).inspect_err(on_io)?, b"existing");
+        std::fs::remove_file(claimed).inspect_err(on_io)?;
+        std::fs::remove_file(&result).inspect_err(on_io)?;
+
         // Separate blocking threads both observe a missing report. Hold both
         // there while the second updater obtains the writer and rechecks last.
+        mark(note, "barrierone", None);
         let barrier = Arc::new(tokio::sync::Barrier::new(3));
-        let contender = || {
+        let contender = |note: Note| {
             let (dir, owner, last) = (dir.clone(), owner.clone(), last.clone());
             let barrier = barrier.clone();
             let runtime = tokio::runtime::Handle::current();
             tokio::task::spawn_blocking(move || {
                 runtime.block_on(async move {
-                    let claim = managed_reader(&dir, &owner, &last);
+                    let claim = managed_reader(&dir, &owner, &last, &note);
                     tokio::pin!(claim);
                     let waiting = futures_util::poll!(&mut claim).is_pending();
+                    mark(&note, "barrierone", None);
                     tokio::time::timeout(FEEDBACK_WAIT, barrier.wait())
                         .await
                         .unwrap();
+                    mark(&note, "barriertwo", None);
                     tokio::time::timeout(FEEDBACK_WAIT, barrier.wait())
                         .await
                         .unwrap();
+                    mark(&note, "waiting", None);
                     assert!(waiting);
+                    mark(&note, "read", None);
                     claim.await
                 })
             })
         };
-        let (a, b) = (contender(), contender());
+        let (first, second) = (claim_note("join"), claim_note("join"));
+        let (a, b) = (contender(first.clone()), contender(second.clone()));
         tokio::time::timeout(FEEDBACK_WAIT, barrier.wait()).await?;
-        publish_once(&result, &serde_json::to_vec(&feedback)?)?;
-        let writer = ref_win_install::lock(&owner, false)?;
+        mark(note, "feedback", None);
+        publish_once(&result, &serde_json::to_vec(&feedback)?).inspect_err(on_error)?;
+        mark(note, "writer", None);
+        let writer = ref_win_install::lock(&owner, false).inspect_err(on_maintenance)?;
         let blocked = ensure_no_pending(&state, writer.owner());
         drop(writer);
+        mark(note, "barriertwo", None);
         tokio::time::timeout(FEEDBACK_WAIT, barrier.wait()).await?;
+        mark(note, "blocked", None);
         assert!(blocked.is_err());
+
+        mark(note, "join", None);
         let (a, b) = tokio::join!(a, b);
         let mut claims = 0;
-        for result in [a?, b?] {
+        let attribute = |worker: &Note| {
+            let snapshot = *lock(worker);
+            *lock(note) = snapshot;
+        };
+        // Check both joins before either claim, in the original order.
+        for (result, worker) in [
+            (a.inspect_err(|_| attribute(&first))?, &first),
+            (b.inspect_err(|_| attribute(&second))?, &second),
+        ] {
             match result {
                 Ok(Some(_)) => claims += 1,
                 Ok(None) => {}
-                Err(e) => assert_eq!(
-                    e.downcast_ref::<io::Error>()
-                        .and_then(io::Error::raw_os_error),
-                    Some(32)
-                ),
+                Err(e) => {
+                    let code = e.downcast_ref::<io::Error>().and_then(io::Error::raw_os_error);
+                    if code != Some(32) { attribute(worker); }
+                    assert_eq!(code, Some(32));
+                }
             }
         }
+
+        mark(note, "count", None);
         assert_eq!(claims, 1);
-        ensure_no_pending(&state, &owner)?;
-        assert!(managed_reader(&dir, &owner, &last).await?.is_none());
+        mark(note, "final", None);
+        ensure_no_pending(&state, &owner).inspect_err(on_error)?;
+        assert!(check_at(note, "final", read().await?).is_none());
         assert!(!path.exists());
+        mark(note, "done", None);
         Ok(())
     }
 

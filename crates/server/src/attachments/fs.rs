@@ -12,6 +12,8 @@ use std::time::{Duration, Instant};
 use super::gc::{Phase, at_phase};
 #[cfg(test)]
 use crate::update::resume::IoPoint;
+#[cfg(all(test, windows, ref_setup_fixture))]
+use crate::update::resume::scope_probe::{self as probe, Code, Part, Site};
 #[cfg(test)]
 type SlotProbe = Arc<dyn Fn(IoPoint) -> Result<()> + Send + Sync>;
 
@@ -111,6 +113,8 @@ pub(crate) fn data_dir(path: &Path) -> Result<Arc<Dir>> {
     }
     #[cfg(unix)]
     let file = platform::directory(None, &path).map_err(lookup)?;
+    #[cfg(all(test, windows, ref_setup_fixture))]
+    probe::enter(Part::Leaf2, ancestors.len(), Site::Token);
     let id = platform::inspect(&file, Kind::Data)?;
     Ok(Arc::new(Dir {
         path,
@@ -814,35 +818,57 @@ mod platform {
                 &mut owner, null_mut(), &mut acl, null_mut(), &mut descriptor,
             )
         };
+        #[cfg(all(test, ref_setup_fixture))]
+        if code != 0 { probe::code(Code::Win(code)); }
         require(code == 0)?;
         let _descriptor = Descriptor(descriptor);
         let installer = c"S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
         let mut service = null_mut();
-        require(unsafe { ConvertStringSidToSidA(installer.as_ptr().cast(), &mut service) != 0 })?;
+        #[cfg(all(test, ref_setup_fixture))]
+        let observing = probe::site().is_some();
+        let converted = unsafe { ConvertStringSidToSidA(installer.as_ptr().cast(), &mut service) != 0 };
+        #[cfg(all(test, ref_setup_fixture))]
+        if !converted && observing {
+            probe::win(Site::Service, io::Error::last_os_error().raw_os_error());
+        }
+        require(converted)?;
         let service = Descriptor(service);
         let trusted = |sid: PSID| unsafe {
             !sid.is_null() && IsValidSid(sid) != 0 && (IsWellKnownSid(sid, WinLocalSystemSid) != 0
                 || IsWellKnownSid(sid, WinBuiltinAdministratorsSid) != 0 || EqualSid(sid, service.0) != 0)
         };
+        #[cfg(all(test, ref_setup_fixture))]
+        probe::point(Site::SOwner);
         require(trusted(owner))?;
         // Public traverse/read/create on a system parent does not authorize
         // replacing an existing pinned child. Reject delete and ACL mutation.
         const MUTATE: u32 = DELETE | FILE_DELETE_CHILD | WRITE_DAC | WRITE_OWNER
             | FILE_WRITE_ATTRIBUTES | GENERIC_ALL | GENERIC_WRITE;
         unsafe {
+            #[cfg(all(test, ref_setup_fixture))]
+            probe::point(Site::SDacl);
             require(!acl.is_null() && IsValidAcl(acl) != 0)?;
             for i in 0..(*acl).AceCount {
                 let mut ptr = null_mut();
-                require(GetAce(acl, i.into(), &mut ptr) != 0)?;
+                let fetched = GetAce(acl, i.into(), &mut ptr) != 0;
+                #[cfg(all(test, ref_setup_fixture))]
+                if !fetched && observing {
+                    probe::win(Site::SAce, io::Error::last_os_error().raw_os_error());
+                }
+                require(fetched)?;
                 let header = &*ptr.cast::<ACE_HEADER>();
                 if u32::from(header.AceType) == ACCESS_DENIED_ACE_TYPE
                     || u32::from(header.AceFlags) & INHERIT_ONLY_ACE != 0
                 {
                     continue;
                 }
-                require(u32::from(header.AceType) == ACCESS_ALLOWED_ACE_TYPE
-                    && usize::from(header.AceSize) >= size_of::<ACCESS_ALLOWED_ACE>())?;
+                let allow = u32::from(header.AceType) == ACCESS_ALLOWED_ACE_TYPE;
+                #[cfg(all(test, ref_setup_fixture))]
+                probe::point(if allow { Site::SAceSize } else { Site::SAceType });
+                require(allow && usize::from(header.AceSize) >= size_of::<ACCESS_ALLOWED_ACE>())?;
                 let ace = ptr.cast::<ACCESS_ALLOWED_ACE>();
+                #[cfg(all(test, ref_setup_fixture))]
+                probe::point(Site::SMutate);
                 require((*ace).Mask & MUTATE == 0 || trusted((&raw mut (*ace).SidStart).cast()))?;
             }
         }
@@ -851,8 +877,20 @@ mod platform {
 
     fn info(file: &File) -> Result<BY_HANDLE_FILE_INFORMATION> {
         let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        #[cfg(all(test, ref_setup_fixture))]
+        let role = probe::site();
         // SAFETY: the handle and output live through the call.
-        require(unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } != 0)?;
+        let queried = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } != 0;
+        #[cfg(all(test, ref_setup_fixture))]
+        if let Some(site) = role {
+            if !queried { probe::win(site, io::Error::last_os_error().raw_os_error()); }
+        }
+        require(queried)?;
+        #[cfg(all(test, ref_setup_fixture))]
+        probe::point(match role {
+            Some(Site::IdInfo) => Site::IdAttrs,
+            _ => Site::DirAttrs,
+        });
         require(info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DEVICE
             | FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_RECALL_ON_OPEN
             | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS) == 0)?;
@@ -860,20 +898,38 @@ mod platform {
     }
 
     pub(super) fn id(file: &File) -> Result<Id> {
+        #[cfg(all(test, ref_setup_fixture))]
+        probe::point(Site::IdInfo);
         let info = info(file)?;
         let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+        #[cfg(all(test, ref_setup_fixture))]
+        probe::point(if index == 0 { Site::ZeroIndex } else { Site::ZeroSerial });
         require(index != 0 && info.dwVolumeSerialNumber != 0)?;
         Ok((info.dwVolumeSerialNumber.into(), index))
     }
 
     fn check_dir(file: &File) -> Result<()> {
-        require(info(file)?.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0)?;
+        #[cfg(all(test, ref_setup_fixture))]
+        probe::point(Site::DirInfo);
+        let attrs = info(file)?.dwFileAttributes;
+        #[cfg(all(test, ref_setup_fixture))]
+        probe::point(Site::NotDir);
+        require(attrs & FILE_ATTRIBUTE_DIRECTORY != 0)?;
         let mut case = FILE_CASE_SENSITIVE_INFO::default();
+        #[cfg(all(test, ref_setup_fixture))]
+        let observing = probe::site().is_some();
         // SAFETY: fixed-size buffer for this information class.
-        require(unsafe {
+        let queried = unsafe {
             GetFileInformationByHandleEx(file.as_raw_handle(), FileCaseSensitiveInfo,
                 (&raw mut case).cast(), size_of_val(&case) as u32) != 0
-        })?;
+        };
+        #[cfg(all(test, ref_setup_fixture))]
+        if !queried && observing {
+            probe::win(Site::CaseQuery, io::Error::last_os_error().raw_os_error());
+        }
+        require(queried)?;
+        #[cfg(all(test, ref_setup_fixture))]
+        probe::point(Site::CaseFlags);
         require(case.Flags == 0)
     }
 
@@ -884,8 +940,14 @@ mod platform {
             buf.as_mut_ptr().cast(), size_of_val(&buf) as u32) };
         if ok == 0 {
             let code = io::Error::last_os_error().raw_os_error();
+            #[cfg(all(test, ref_setup_fixture))]
+            if directory && code != Some(ERROR_HANDLE_EOF as i32) {
+                probe::win(Site::StreamErr, code);
+            }
             return require(directory && code == Some(ERROR_HANDLE_EOF as i32));
         }
+        #[cfg(all(test, ref_setup_fixture))]
+        if directory { probe::point(Site::StreamPresent); }
         const MAIN: &str = "::$DATA";
         let info = unsafe { &*buf.as_ptr().cast::<FILE_STREAM_INFO>() };
         require(!directory && info.NextEntryOffset == 0 && info.StreamNameLength as usize == MAIN.len() * 2)?;
@@ -912,9 +974,25 @@ mod platform {
 
     fn final_name(file: &File, flags: u32) -> io::Result<String> {
         let mut buf = vec![0; 32768];
+        #[cfg(all(test, ref_setup_fixture))]
+        let role = match probe::site() {
+            Some(Site::GuidApi) => Some((Site::GuidApi, Site::GuidSize, Site::GuidUtf)),
+            Some(Site::DosApi) => Some((Site::DosApi, Site::DosSize, Site::DosUtf)),
+            Some(Site::ParentApi) => Some((Site::ParentApi, Site::ParentSize, Site::ParentUtf)),
+            Some(Site::ChildApi) => Some((Site::ChildApi, Site::ChildSize, Site::ChildUtf)),
+            _ => None,
+        };
         // SAFETY: length is in UTF-16 code units.
         let n = unsafe { GetFinalPathNameByHandleW(file.as_raw_handle(), buf.as_mut_ptr(),
             buf.len() as u32, flags | FILE_NAME_NORMALIZED) } as usize;
+        #[cfg(all(test, ref_setup_fixture))]
+        if let Some((api, size, utf)) = role {
+            if n == 0 {
+                probe::win(api, io::Error::last_os_error().raw_os_error());
+            } else {
+                probe::point(if n >= buf.len() { size } else { utf });
+            }
+        }
         if n == 0 || n >= buf.len() {
             return Err(io::ErrorKind::InvalidData.into());
         }
@@ -924,39 +1002,79 @@ mod platform {
     pub(super) fn anchor(path: &Path) -> Result<(Vec<File>, File)> {
         let text = path.to_str().ok_or(Damaged)?;
         let bytes = text.as_bytes();
+        #[cfg(all(test, ref_setup_fixture))]
+        probe::point(Site::Prefix);
         require(bytes.len() > 3 && bytes[0].is_ascii_uppercase() && &bytes[1..3] == b":\\")?;
+        #[cfg(all(test, ref_setup_fixture))]
+        let observing = probe::site().is_some();
+        #[cfg(all(test, ref_setup_fixture))]
+        if observing {
+            probe::set_total(text[3..].split('\\').count());
+            probe::enter(Part::Root, 0, Site::Drive);
+        }
         let drive = &text[..3];
         let wide: Vec<_> = drive.encode_utf16().chain([0]).collect();
         require(matches!(unsafe { GetDriveTypeW(wide.as_ptr()) }, DRIVE_FIXED | DRIVE_REMOVABLE))?;
-        let mut parent = File::options().access_mode(DIR_ACCESS).share_mode(RW)
+        let opened = File::options().access_mode(DIR_ACCESS).share_mode(RW)
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(drive).map_err(lookup)?;
+            .open(drive);
+        #[cfg(all(test, ref_setup_fixture))]
+        probe::observe(Site::Open, &opened);
+        let mut parent = opened.map_err(lookup)?;
         check_dir(&parent)?;
         let volume = id(&parent)?.0;
         let mut filesystem = [0; 32];
-        require(unsafe { GetVolumeInformationByHandleW(parent.as_raw_handle(), null_mut(), 0,
-            null_mut(), null_mut(), null_mut(), filesystem.as_mut_ptr(), filesystem.len() as u32) != 0 })?;
+        let queried = unsafe { GetVolumeInformationByHandleW(parent.as_raw_handle(), null_mut(), 0,
+            null_mut(), null_mut(), null_mut(), filesystem.as_mut_ptr(), filesystem.len() as u32) != 0 };
+        #[cfg(all(test, ref_setup_fixture))]
+        if !queried && observing {
+            probe::win(Site::Volume, io::Error::last_os_error().raw_os_error());
+        }
+        require(queried)?;
+        #[cfg(all(test, ref_setup_fixture))]
+        probe::point(Site::Ntfs);
         require(filesystem[..5].iter().copied().eq("NTFS\0".encode_utf16()))?;
+        #[cfg(all(test, ref_setup_fixture))]
+        probe::point(Site::GuidApi);
         let guid = final_name(&parent, VOLUME_NAME_GUID).map_err(lookup)?;
+        #[cfg(all(test, ref_setup_fixture))]
+        probe::point(Site::GuidForm);
         require(guid.strip_prefix(r"\\?\Volume{").and_then(|v| v.strip_suffix(r"}\"))
             .is_some_and(|v| v.len() == 36 && !v.contains('\\')))?;
-        require(final_name(&parent, VOLUME_NAME_DOS).map_err(lookup)? == format!(r"\\?\{drive}"))?;
+        #[cfg(all(test, ref_setup_fixture))]
+        probe::point(Site::DosApi);
+        require(final_name(&parent, VOLUME_NAME_DOS).map_err(lookup)? == {
+            #[cfg(all(test, ref_setup_fixture))]
+            probe::point(Site::DosMatch);
+            format!(r"\\?\{drive}")
+        })?;
         let mut chain = Vec::new();
         let mut private = false;
         for part in text[3..].split('\\') {
+            #[cfg(all(test, ref_setup_fixture))]
+            probe::enter(if private { Part::Chain } else { Part::Private }, chain.len(), Site::Token);
             if crate::update::check_private(&parent).is_ok() {
                 private = true;
             } else {
                 require(!private)?;
+                #[cfg(all(test, ref_setup_fixture))]
+                probe::fallback();
                 system_parent(&parent)?;
             }
+            #[cfg(all(test, ref_setup_fixture))]
+            probe::enter(Part::Next, chain.len() + 1, Site::Encoding);
             let next = relative(&parent, OsStr::new(part), DIR_ACCESS, RW, nt::FILE_OPEN,
                 nt::FILE_DIRECTORY_FILE, null_mut()).map_err(lookup)?;
             check_dir(&next)?;
-            require(id(&next)?.0 == volume)?;
+            let next_volume = id(&next)?.0;
+            #[cfg(all(test, ref_setup_fixture))]
+            probe::point(Site::CrossVol);
+            require(next_volume == volume)?;
             chain.push(parent);
             parent = next;
         }
+        #[cfg(all(test, ref_setup_fixture))]
+        probe::enter(Part::Leaf1, chain.len(), Site::Token);
         inspect(&parent, Kind::Data)?;
         Ok((chain, parent))
     }
@@ -969,9 +1087,25 @@ mod platform {
         let reserved = matches!(stem.as_str(), "NUL" | "AUX" | "CON" | "PRN" | "CONIN$" | "CONOUT$")
             || stem.strip_prefix("COM").or_else(|| stem.strip_prefix("LPT"))
                 .is_some_and(|v| v.chars().count() == 1 && "0123456789¹²³".contains(v));
-        if reserved || wide.is_empty() || wide.len() > 255 || text.ends_with(['.', ' '])
-            || text.contains(['\\', '/', ':', '\0'])
-        {
+        #[cfg(all(test, ref_setup_fixture))]
+        probe::point(Site::Reserved);
+        if reserved || {
+            #[cfg(all(test, ref_setup_fixture))]
+            probe::point(Site::Empty);
+            wide.is_empty()
+        } || {
+            #[cfg(all(test, ref_setup_fixture))]
+            probe::point(Site::Long);
+            wide.len() > 255
+        } || {
+            #[cfg(all(test, ref_setup_fixture))]
+            probe::point(Site::Trailing);
+            text.ends_with(['.', ' '])
+        } || {
+            #[cfg(all(test, ref_setup_fixture))]
+            probe::point(Site::Separator);
+            text.contains(['\\', '/', ':', '\0'])
+        } {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         let bytes = (wide.len() * size_of::<u16>()) as u16;
@@ -991,6 +1125,11 @@ mod platform {
         // SAFETY: parent, descriptor and counted name live through synchronous open.
         let status = unsafe { nt::NtCreateFile(&mut handle, access, &attrs, &mut io, null(),
             FILE_ATTRIBUTE_NORMAL, share, disposition, options, null(), 0) };
+        #[cfg(all(test, ref_setup_fixture))]
+        if status != STATUS_SUCCESS {
+            probe::point(Site::NtOpen);
+            probe::code(Code::Nt(status as u32));
+        }
         match status {
             STATUS_SUCCESS => {}
             STATUS_OBJECT_NAME_NOT_FOUND => return Err(io::ErrorKind::NotFound.into()),
@@ -998,9 +1137,15 @@ mod platform {
             _ => return Err(io::ErrorKind::PermissionDenied.into()),
         }
         let file = unsafe { File::from_raw_handle(handle) };
+        #[cfg(all(test, ref_setup_fixture))]
+        probe::point(Site::ParentApi);
         let root = final_name(parent, VOLUME_NAME_GUID)?;
         let expected = format!("{}\\{text}", root.trim_end_matches('\\'));
+        #[cfg(all(test, ref_setup_fixture))]
+        probe::point(Site::ChildApi);
         if final_name(&file, VOLUME_NAME_GUID)? != expected {
+            #[cfg(all(test, ref_setup_fixture))]
+            probe::point(Site::Mismatch);
             return Err(io::ErrorKind::InvalidData.into());
         }
         Ok(file)
