@@ -758,10 +758,56 @@ async fn reload_receipt_matches_install() {
         ServerFrame::ConfigChanged { warnings } => Some(warnings),
         _ => None,
     }).collect();
+
+    fn version(value: Option<&str>) -> &'static str {
+        match value {
+            Some("D0") => "v0",
+            Some("D1") => "v1",
+            Some("D2") => "v2",
+            _ => "other",
+        }
+    }
+
+    fn list_version(items: &[String]) -> &'static str {
+        version(match items {
+            [item] => Some(item.as_str()),
+            _ => None,
+        })
+    }
+
+    fn json_version(value: &serde_json::Value) -> &'static str {
+        version(match value.as_array().map(Vec::as_slice) {
+            Some([item]) => item.as_str(),
+            _ => None,
+        })
+    }
+
+    let (frames, broadcast) = match warnings.as_slice() {
+        [] => ("0", "na"),
+        [items] => ("1", list_version(items)),
+        _ => ("many", "na"),
+    };
+    let outer = json_version(&result["warnings"]);
+    let inner = json_version(&result["config"]["warnings"]);
+    let outer_ok = result["warnings"] == json!(["D1"]);
+    let same = result["config"]["warnings"] == result["warnings"];
+    let (install, install_ok) = {
+        let st = s.lock();
+        (list_version(&st.cfg.warnings), st.cfg.warnings == ["D1"])
+    };
+    let total = reads.load(Ordering::SeqCst);
+    let read_bucket = match total {
+        1 => "1",
+        2 => "2",
+        3 => "3",
+        _ => "other",
+    };
+    eprintln!("f7rd/{frames}/{broadcast}/{outer}/{inner}/{install}/{read_bucket}");
+
     assert!(warnings.len() == 1 && warnings[0] == ["D1"]);
-    assert!(result["warnings"] == json!(["D1"]) && result["config"]["warnings"] == result["warnings"]);
-    assert!(s.lock().cfg.warnings == ["D1"]);
-    assert_eq!(reads.load(Ordering::SeqCst), 2);
+    assert!(outer_ok && same);
+    assert!(install_ok);
+    assert_eq!(total, 2);
     hub.shutdown.cancel();
     ref_server::ops::shutdown_all(&hub).await;
     drop((conn, s, hub));
