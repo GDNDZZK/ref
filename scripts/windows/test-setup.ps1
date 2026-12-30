@@ -21,6 +21,23 @@ $script:isccFrame = 'Fixture error stage=compile tool=ISCC ' +
     'exit=(none|-?[0-9]{1,10}) file=(unknown|ref\.iss|user-path\.iss|portable-git\.iss) line=([0-9]{1,6})'
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
+
+$script:handoffProbe = $null
+$script:handoffNames = [hashtable]::new([StringComparer]::Ordinal)
+$script:handoffNames['update::apply::tests::portable_nested_install_is_untouched'] = 'nested'
+$script:handoffNames['update::apply::tests::startup_cleanup_is_a_gate'] = 'startup'
+$script:handoffNames['update::tests::managed_preflight_precedes_probe'] = 'preflight'
+$script:handoffNames['update::resume::tests::claim_managed_once'] = 'claim'
+$script:handoffNames['update::managed::tests::cancel_partial_download'] = 'cancel'
+$script:handoffNames['update::apply::tests::portable_registered_install_is_untouched'] = 'registered'
+$script:handoffPoints = @{
+    base = '\A(?:entry|tail|gui|(?:server|after)-(?:nested|startup|preflight|claim|cancel))\z'
+    docs = '\A(?:entry|tail|gui|(?:server|after)-registered)\z'
+}
+$script:handoffFormat = 'Fixture error stage=handoff line={0} case={1} point={2} kind={3} exit={4}'
+$script:handoffFrame = '\AFixture error stage=handoff line=([0-9]{1,6}) case=(base|docs) point=([a-z-]+) ' +
+    'kind=(check|start|io|wait|stop|timeout|exit) exit=(none|-?[0-9]{1,10})\z'
+
 $testKey = 'Software\GDNDZZK.ref.Test'
 $uninstall = 'Software\Microsoft\Windows\CurrentVersion\Uninstall'
 $silent = '/VERYSILENT', '/SP-', '/SUPPRESSMSGBOXES', '/NORESTART'
@@ -30,9 +47,48 @@ if ($Setup -or [bool]$RealArchive -ne [bool]$EvidenceOnly) {
     throw 'Only offline fixtures and read-only evidence collection are authorized'
 }
 
+function Start-HandoffProbe([string] $Case, [string] $Point) {
+    if ($EvidenceOnly -or $script:fixtureStage -cne 'handoff') { return }
+    if ($Case.Equals('handoff')) { $label = 'base' }
+    elseif ($Case.Equals('handoff\portable\docs')) { $label = 'docs' }
+    else { return }
+    if (![regex]::IsMatch($Point, $script:handoffPoints[$label])) { return }
+
+    # Clear only after success: the isolated trap needs the failing call's context.
+    $script:handoffProbe = @{ case = $label; point = $Point; kind = 'check'; exit = 'none' }
+}
+
+function Get-HandoffFrame([string] $Text) {
+    $frame = [regex]::Match($Text, $script:handoffFrame)
+    if (!$frame.Success) { return $null }
+    $line = $frame.Groups[1].Value
+    $label = $frame.Groups[2].Value
+    $point = $frame.Groups[3].Value
+    $kind = $frame.Groups[4].Value
+    $code = $frame.Groups[5].Value
+    if (![regex]::IsMatch($point, $script:handoffPoints[$label])) { return $null }
+
+    if ($code -cne 'none') {
+        $culture = [Globalization.CultureInfo]::InvariantCulture
+        $number = 0
+        if (![int]::TryParse($code, [Globalization.NumberStyles]::AllowLeadingSign, $culture, [ref]$number) -or
+            !$code.Equals($number.ToString($culture))) { return $null }
+    }
+    $expected = if ($point -ceq 'gui') { '42' } else { '0' }
+    if ($kind -ceq 'exit') {
+        if ($code -cin 'none', $expected) { return $null }
+    } elseif ($kind -cin 'io', 'check') {
+        if ($code -cnotin 'none', $expected) { return $null }
+    } elseif ($code -cne 'none') { return $null }
+
+    return ($script:handoffFormat -f $line, $label, $point, $kind, $code)
+}
+
 function Wait-Result($Process, [int] $Seconds) {
     if (-not $Process.WaitForExit($Seconds * 1000)) {
+        if ($script:handoffProbe) { $script:handoffProbe.kind = 'stop' }
         $Process.Kill($true)
+        if ($script:handoffProbe) { $script:handoffProbe.kind = 'timeout' }
         throw "Timeout: $($Process.StartInfo.FileName)"
     }
     return $Process.ExitCode
@@ -467,6 +523,10 @@ try {
                 if (!$EvidenceOnly -and $text -cmatch "\A$script:isccFrame\r?\n\z") {
                     throw ($script:isccFormat -f $Matches[1], $Matches[2], $Matches[3], $Matches[4])
                 }
+                $handoff = if (!$EvidenceOnly -and $text -cmatch '\A(Fixture error stage=handoff [^\r\n]+)\r?\n\z') {
+                    Get-HandoffFrame $Matches[1]
+                }
+                if ($handoff) { throw "$handoff (stderr=$noise)" }
                 if ($text -cmatch "\AFixture error stage=($script:fixtureStages) line=([0-9]{1,6})\r?\n\z") {
                     throw "Fixture error stage=$($Matches[1]) line=$($Matches[2]) (stderr=$noise)"
                 }
@@ -509,6 +569,7 @@ function Invoke-SetupCase([string] $Exe, [string[]] $Arguments, [int] $Expected)
 }
 
 function Invoke-Probe([string] $Exe, [string[]] $Arguments, [int] $Expected, [string] $Diagnostic, [int] $Seconds = 30) {
+    if ($script:handoffProbe) { $script:handoffProbe.kind = 'start' }
     $start = [Diagnostics.ProcessStartInfo]::new($Exe)
     $start.WorkingDirectory = $root
     $start.RedirectStandardInput = $true
@@ -518,13 +579,24 @@ function Invoke-Probe([string] $Exe, [string[]] $Arguments, [int] $Expected, [st
     $start.StandardErrorEncoding = [Text.Encoding]::UTF8
     foreach ($arg in $Arguments) { $start.ArgumentList.Add($arg) }
     $child = [Diagnostics.Process]::Start($start)
+    if ($script:handoffProbe) { $script:handoffProbe.kind = 'io' }
     $stdout = $child.StandardOutput.ReadToEndAsync()
     $stderr = $child.StandardError.ReadToEndAsync()
     if ($Expected -eq 0x81234567) { $child.StandardInput.Write('pipe') }
     $child.StandardInput.Close()
-    if ((Wait-Result $child $Seconds) -ne $Expected) { throw "Unexpected exit from $Exe ($($child.ExitCode))" }
+    if ($script:handoffProbe) { $script:handoffProbe.kind = 'wait' }
+    $actual = Wait-Result $child $Seconds
+    if ($script:handoffProbe) {
+        $script:handoffProbe.exit = ([int]$actual).ToString([Globalization.CultureInfo]::InvariantCulture)
+    }
+    if ($actual -ne $Expected) {
+        if ($script:handoffProbe) { $script:handoffProbe.kind = 'exit' }
+        throw "Unexpected exit from $Exe ($actual)"
+    }
+    if ($script:handoffProbe) { $script:handoffProbe.kind = 'io' }
     $output = $stdout.GetAwaiter().GetResult()
     $err = $stderr.GetAwaiter().GetResult()
+    if ($script:handoffProbe) { $script:handoffProbe.kind = 'check' }
     if ([IO.Path]::GetFileName($Exe) -eq 'ref-maint.exe') {
         $verb = [regex]::Escape($Arguments[0])
         $frame = "\AREFMAINT1 cmd=$verb code=$Expected field=[a-z]+ id=(-|[0-9a-f]{32}) created=([01]) " +
@@ -1371,7 +1443,9 @@ function Invoke-OwnershipCase([string] $Setup, [string] $Target, [string] $Fixtu
         if (!(Test-Path "$bin\ref.exe") -or !(Test-Path $fixtureKey)) { throw 'Deleted pending installation' }
         return
     }
+    Start-HandoffProbe $Case entry
     Assert-Generation $app '0.0.1' $fixtureKey
+    $script:handoffProbe = $null
     if ($Case -in 'existing', 'shortcuts') {
         $created = [int]($Case -ne 'existing')
         $locked = [IO.File]::Open("$control\run.lock", 'Open', 'Read', 'Read')
@@ -1477,8 +1551,13 @@ function Test-Handoff([string] $App, [string] $Case) {
     $snapshot = Get-HandoffSnapshot $App
     $path = Read-UserPath
     foreach ($test in $tests) {
+        $short = $script:handoffNames[$test]
+        Start-HandoffProbe $Case "server-$short"
         Invoke-ExactTest ref_server $test
+        $script:handoffProbe = $null
+        Start-HandoffProbe $Case "after-$short"
         Assert-Generation $App '0.0.1' $fixtureKey
+        $script:handoffProbe = $null
         Assert-UserPath $path (Read-UserPath) @()
         if ($snapshot -cne (Get-HandoffSnapshot $App)) { throw "Unexpected handoff change: $test" }
     }
@@ -1507,8 +1586,12 @@ function Test-Generations([string] $App, [string] $Case) {
         Invoke-ExactTest ownership $Case
         if ($Case -eq 'decision_reentry') { $version = 2 }
     }
+    Start-HandoffProbe $Case tail
     Assert-Generation $App "0.0.$version" $fixtureKey
+    $script:handoffProbe = $null
+    Start-HandoffProbe $Case gui
     Invoke-Probe "$App\ref-gui.exe" '--report' 42 | Out-Null
+    $script:handoffProbe = $null
     if ($receipt -cne (Get-ItemSnapshot "$App\.ref-setup\identity.json")) { throw 'Owner changed during recovery' }
     Assert-UserPath $before (Read-UserPath) @()
     if ($id -cne (Get-ItemProperty -LiteralPath $fixtureKey).RefInstallId -or
@@ -2111,7 +2194,13 @@ trap {
         if ($null -ne $_.InvocationInfo -and $_.InvocationInfo.ScriptLineNumber -cmatch '\A[0-9]{1,6}\z') {
             $line = $_.InvocationInfo.ScriptLineNumber
         }
-        [Console]::Out.WriteLine("Fixture error stage=$stage line=$line")
+        $message = "Fixture error stage=$stage line=$line"
+        if (!$EvidenceOnly -and $stage -ceq 'handoff' -and $script:handoffProbe) {
+            $probe = $script:handoffProbe
+            $handoff = Get-HandoffFrame ($script:handoffFormat -f $line, $probe.case, $probe.point, $probe.kind, $probe.exit)
+            if ($handoff) { $message = $handoff }
+        }
+        [Console]::Out.WriteLine($message)
     }
     exit 1
 }
