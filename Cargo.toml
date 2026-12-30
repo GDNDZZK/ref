@@ -87,3 +87,6 @@ debug = false
 # scrypt takes seconds per key in an unoptimised build; every ref-web start and test pays it.
 [profile.dev.package.scrypt]
 opt-level = 3
+
+[profile.test.package.sha2]
+opt-level = 3
