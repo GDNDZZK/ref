@@ -31,12 +31,19 @@ const
   PathAbortIfHung = $0002;
   PathTimeoutMs = 2000;
 #endif
+#if defined(RefSetupTest) && defined(RefSetupPathEdges)
+  S4Checked = 4194304;
+  S4Failed = 8388608;
+#endif
 
 var
   { When CommitPath fails, a pending ownership intent must survive an uncertain write. }
   PathWriteUncertain: Boolean;
 #ifdef RefSetupTest
   PathRechecking: Boolean;
+#endif
+#if defined(RefSetupTest) && defined(RefSetupPathEdges)
+  S4Mode, S4Events: Cardinal;
 #endif
 
 function PathOpenKey(Key: HKEY; Subkey: String; Options, Access: Cardinal;
@@ -90,6 +97,99 @@ begin
       'PATH 过长。请缩短后重试。'));
 end;
 
+#if defined(RefSetupTest) && defined(RefSetupPathEdges)
+function S4SetRaw(Key: HKEY; Name: String; Reserved, Kind: Cardinal; Data: String;
+  Bytes: Cardinal): Integer; external 'RegSetValueExW@advapi32.dll stdcall uninstallonly';
+
+procedure S4Arm;
+begin
+  S4Mode := 0;
+  S4Events := 0;
+  if not RegQueryDWordValue(HKCU, PathTestKey, 'S4Mode', S4Mode) then begin
+    S4Mode := 0;
+    Exit;
+  end;
+  if (S4Mode < 21) or (S4Mode > 25) or RegValueExists(HKCU, PathTestKey, 'S4Events') then begin
+    S4Mode := 0;
+    S4Events := S4Failed;
+    RegWriteDWordValue(HKCU, PathTestKey, 'S4Events', S4Failed);
+  end;
+end;
+
+procedure S4Note(Event: Cardinal);
+var
+  Valid, Recorded, RejectPre, CanPlan: Boolean;
+  Pre, BeforePlan, Planned, Reading, BeforeExecute: Cardinal;
+begin
+  if S4Mode = 0 then Exit;
+  RejectPre := (S4Mode = 21) or (S4Mode = 23);
+  CanPlan := not RejectPre;
+  Pre := S4Checked + 2048;
+  if S4Mode = 25 then BeforePlan := S4Checked else BeforePlan := Pre + 4096;
+  Planned := BeforePlan + 8192 + 16384;
+  Reading := Planned + 65536;
+  if S4Mode = 22 then Reading := Reading + 32768;
+  BeforeExecute := Reading;
+  if (S4Events and 131072) <> 0 then BeforeExecute := Reading + 131072;
+  if S4Mode = 25 then BeforeExecute := Planned;
+
+  { Match the entire prefix before the event, not just the final union. }
+  Valid := False;
+  case Event of
+    S4Checked: Valid := S4Events = 0;
+    2048: Valid := (S4Mode <> 25) and (S4Events = S4Checked);
+    4096: Valid := ((S4Mode = 22) or (S4Mode = 24)) and (S4Events = Pre);
+    8192: Valid := CanPlan and (S4Events = BeforePlan);
+    16384: Valid := CanPlan and (S4Events = BeforePlan + 8192);
+    32768: Valid := (S4Mode = 22) and (S4Events = Planned);
+    65536: Valid := ((S4Mode = 22) or (S4Mode = 24)) and (S4Events = Reading - 65536);
+    131072: Valid := (S4Mode = 24) and (S4Events = Reading);
+    64: Valid := (RejectPre and (S4Events = Pre)) or ((S4Mode = 22) and (S4Events = Reading));
+    1048576: Valid := RejectPre and (S4Events = Pre + 64);
+    2097152: Valid := (S4Mode = 22) and (S4Events = Reading + 64);
+    262144: Valid := (S4Mode >= 24) and (S4Events = BeforeExecute);
+    524288: Valid := (S4Mode >= 24) and (S4Events = BeforeExecute + 262144);
+  end;
+  if not Valid then S4Events := S4Events or S4Failed;
+  S4Events := S4Events or Event;
+  try
+    Recorded := RegWriteDWordValue(HKCU, PathTestKey, 'S4Events', S4Events);
+  except
+    { A recording error must not stand in for PathInvalid. }
+    Recorded := False;
+  end;
+  if not Recorded then begin
+    S4Events := S4Events or S4Failed;
+    RegDeleteValue(HKCU, PathTestKey, 'S4Events');
+  end;
+end;
+
+procedure S4BreakAfterPlan;
+var
+  Handle: HKEY;
+  Text: String;
+  Status, CloseStatus: Integer;
+begin
+  if S4Mode <> 22 then Exit;
+  if S4Events <> S4Checked + 2048 + 4096 + 8192 + 16384 then begin
+    S4Note(S4Failed);
+    Exit;
+  end;
+  Text := ExpandConstant('{app}\.ref-setup\bin');
+  Status := PathOpenKey(HKCU, PathUserKey, 0, $0102, Handle);
+  if Status <> 0 then begin
+    S4Note(S4Failed);
+    Exit;
+  end;
+  try
+    Status := S4SetRaw(Handle, 'Path', 0, PathExpandString, Text, 2 * Length(Text));
+  finally
+    CloseStatus := PathCloseKey(Handle);
+  end;
+  if (Status = 0) and (CloseStatus = 0) then S4Note(32768) else S4Note(S4Failed);
+end;
+#endif
+
 function PathReadVariable(UserScope: Boolean; Name: String): TPathValue;
 var
   Key, Handle: HKEY;
@@ -131,13 +231,21 @@ begin
       if Status <> 0 then RaiseException('PATH: ' + SysErrorMessage(Status));
       if (Kind <> DataKind) or (Bytes <> Capacity) then PathInvalid;
       if Length(Buffer) <> Capacity div 2 then PathInvalid;
-      if Pos(#0, Buffer) <> Length(Buffer) then PathInvalid;
+      if Pos(#0, Buffer) <> Length(Buffer) then begin
+#if defined(RefSetupTest) && defined(RefSetupPathEdges)
+        if UserScope and (Name = 'Path') then S4Note(64);
+#endif
+        PathInvalid;
+      end;
       Result.Raw := Copy(Buffer, 1, Length(Buffer) - 1);
       Result.Kind := Kind;
       Result.Exists := True;
     end;
   finally
     CloseStatus := PathCloseKey(Handle);
+#if defined(RefSetupTest) && defined(RefSetupPathEdges)
+    if CloseStatus <> 0 then S4Note(S4Failed);
+#endif
   end;
   if CloseStatus <> 0 then RaiseException('PATH: ' + SysErrorMessage(CloseStatus));
 end;
@@ -534,6 +642,9 @@ end;
 
 function PathWriteUser(const Value: TPathValue): Boolean;
 begin
+#if defined(RefSetupTest) && defined(RefSetupPathEdges)
+  S4Note(131072);
+#endif
   if not Value.Exists then
     Result := RegDeleteValue(HKCU, PathUserKey, 'Path')
   else if Value.Kind = PathString then

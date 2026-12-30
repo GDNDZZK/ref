@@ -15,6 +15,9 @@
   #endif
   #define RefAppID "GDNDZZK.ref.Test"
 #else
+  #ifdef RefSetupPathEdges
+    #error Path edges require RefSetupTest
+  #endif
   #if defined(FixtureRoot) || defined(RefSetupRealGit) || defined(RefSetupShortcuts) || defined(GitFailure)
     #error Fixture options are not available in production
   #endif
@@ -1811,6 +1814,9 @@ function InitializeUninstall: Boolean;
 var
   Report: TMaintReport;
 begin
+#if defined(RefSetupTest) && defined(RefSetupPathEdges)
+  S4Arm;
+#endif
   Result := False;
   UninstallCheckAdded := False;
   if IsAdmin then StageError := CustomMessage('OrdinaryUser')
@@ -1818,6 +1824,9 @@ begin
     BoundId := Report.InstallId;
     CreatedApp := Report.Created;
     UninstallCheckAdded := Report.Added;
+#if defined(RefSetupTest) && defined(RefSetupPathEdges)
+    S4Note(S4Checked);
+#endif
     Result := True;
     exit;
   end;
@@ -1839,6 +1848,9 @@ begin
   Owner.AddedRefPath := Owner.AppDir + '\.ref-setup\bin';
   Owner.PathExisted := Report.Existed;
   Owner.AddedSeparator := Report.Separator;
+#if defined(RefSetupTest) && defined(RefSetupPathEdges)
+  S4Note(65536);
+#endif
   Removal := PlanRefRemoval(ReadPath(True), Owner);
   if Length(Removal.Conflicts) <> 0 then exit;
   Result := CommitPath(Removal);
@@ -1853,23 +1865,55 @@ begin
   { Avoid freezing on an unreadable value. Only remove-plan authorizes removal. }
   if UninstallCheckAdded then begin
     try
+#if defined(RefSetupTest) && defined(RefSetupPathEdges)
+      S4Note(2048);
+#endif
       ReadPath(True);
+#if defined(RefSetupTest) && defined(RefSetupPathEdges)
+      S4Note(4096);
+#endif
     except
       StageError := CustomMessage('UninstallPathCheck');
+#if defined(RefSetupTest) && defined(RefSetupPathEdges)
+      S4Note(1048576);
+#endif
       exit;
     end;
   end;
+#if defined(RefSetupTest) && defined(RefSetupPathEdges)
+  S4Note(8192);
+#endif
   if not RunMaintenance(MaintExe, 'remove-plan', '', Report) then exit;
+#if defined(RefSetupTest) && defined(RefSetupPathEdges)
+  S4Note(16384);
+  if S4Mode = 22 then begin
+    if Report.Added and not Report.Existed and not Report.Separator then
+      S4BreakAfterPlan
+    else S4Note(S4Failed);
+  end;
+#endif
   try
     if not RemoveRefEntry(Report) then begin
       StageError := WithCause(CustomMessage('PathUncertain'), CustomMessage('UninstallPathRetry'));
+#if defined(RefSetupTest) && defined(RefSetupPathEdges)
+      S4Note(2097152);
+#endif
       exit;
     end;
   except
     StageError := WithCause(GetExceptionMessage, CustomMessage('UninstallPathRetry'));
+#if defined(RefSetupTest) && defined(RefSetupPathEdges)
+    S4Note(2097152);
+#endif
     exit;
   end;
+#if defined(RefSetupTest) && defined(RefSetupPathEdges)
+  S4Note(262144);
+#endif
   if not RunMaintenance(MaintExe, 'remove-execute', '', Report) then exit;
+#if defined(RefSetupTest) && defined(RefSetupPathEdges)
+  S4Note(524288);
+#endif
   KeptItems := Report.Kept;
   Result := True;
 end;
