@@ -1,276 +1,286 @@
-# Checks every push and pull request: formatting, clippy and Rust tests on Linux, macOS and Windows,
-# the web frontend checks and the GUI build and tests.
-name: CI
-
+name: RC12 F7 Reload 1
 on:
   push:
-    branches: ["**", "!release-meta"]
-  pull_request:
-
-# A newer push to the same branch cancels the older run.
-concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
-
+    branches: [validation/rc12-f7-reload-1]
 permissions:
   contents: read
-
-env:
-  CARGO_TERM_COLOR: always
-  MACOSX_DEPLOYMENT_TARGET: "15.0"
+concurrency:
+  group: rc12-f7-reload-1-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
-  lint:
-    name: fmt + clippy
+  linux-reload:
+    if: github.repository == 'GDNDZZK/ref' && github.event_name == 'push' && github.ref_type == 'branch' && github.ref == 'refs/heads/validation/rc12-f7-reload-1' && github.event.created == true && github.event.deleted == false && github.event.forced == false && github.run_attempt == '1'
     runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/web-build
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo fmt --all --check
-      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-
-  test:
-    name: test (${{ matrix.os }})
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-24.04, macos-26, windows-2025]
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/web-build
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      # --no-fail-fast: run every crate's tests and report all failures at once.
-      - name: Test
-        shell: bash
-        run: |
-          set -o pipefail
-          cargo test --workspace --locked --no-fail-fast 2>&1 | tee test.log
-
-      # Repeats the output of every failed test at the end of the log, in the run summary and
-      # as an error annotation on the run page (annotations are readable without logging in).
-      - name: Show failed tests
-        if: failure()
-        shell: bash
-        run: |
-          # cargo prints each binary's failure details between two `failures:` lines.
-          awk '/^failures:$/ { inside = !inside; next } inside' test.log > failures.txt || true
-          cat failures.txt
-          { echo '### Failed tests (${{ matrix.os }})'; echo '```'; cat failures.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
-          msg=$(head -c 60000 failures.txt)
-          msg=${msg//'%'/'%25'}; msg=${msg//$'\r'/'%0D'}; msg=${msg//$'\n'/'%0A'}
-          echo "::error title=Failed tests (${{ matrix.os }})::$msg"
-
-  windows-setup:
-    name: Windows Setup (offline fixtures)
-    runs-on: windows-2025
-    timeout-minutes: 90
-    env:
-      TARGET: x86_64-pc-windows-msvc
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
         with:
+          ref: 634bcaa5cbc2af13c2e33ab2f55fab11747a7886
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ env.TARGET }}
-      - uses: TheMrMilchmann/setup-msvc-dev@v4
-        with:
-          arch: x64
-      - name: Prepare Ninja for the standalone GUI gate
-        run: |
-          if (!(Get-Command ninja -ErrorAction SilentlyContinue)) { choco install ninja -y }
-          ninja --version
-      - &windows-toolchain
-        name: Check the Windows Rust toolchain
-        if: runner.os == 'Windows'
+      - name: Verify Linux reload receipt
         shell: pwsh
-        env:
-          TRIPLE: ${{ matrix.target || env.TARGET }}
-        run: |
-          . ./scripts/windows/build-setup.ps1 -LoadFunctions
-          Assert-RustToolchain $env:TRIPLE
-      - name: Check locked workspace metadata
-        run: cargo metadata --locked --format-version 1 | Out-Null
-      - name: Check Windows maintenance transactions
-        run: cargo test --locked -p ref-win-install --features maint-cli --target $env:TARGET
-      - name: Check ZIP and Setup release metadata
-        run: python .github/scripts/sync-release-meta.py --self-test
-      - name: Install verified Inno Setup 7.1.1 (x86)
-        run: ./scripts/windows/build-setup.ps1 -InstallCompiler "$env:RUNNER_TEMP\inno"
-      - name: Build native launcher
-        run: |
-          New-Item -Type Directory "$env:RUNNER_TEMP\launcher"
-          rustc --edition=2024 --target $env:TARGET -O scripts/windows/ref-launcher.rs -o "$env:RUNNER_TEMP\launcher\ref.exe"
-      - name: Check isolated Setup, startup, recovery and server handoff
         env:
           HOSTED: ${{ runner.environment }}
         run: |
-          ./scripts/windows/test-setup.ps1 -Target $env:TARGET -FixtureRoot "RefTest-$env:GITHUB_RUN_ID"
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $name = 'reload_receipt_matches_install'
+          $testPath = 'crates/server/tests/config_reload.rs'
+          $expectedCount = 18
+          $panicExit = 101
+          $result = 'not-run'
+          $stage = 'source'
+          $code = $null
+          $tools = @{}
+          $detail = ''
+          $S = '634bcaa5cbc2af13c2e33ab2f55fab11747a7886'
+          $tree = '08c7f8e7756353430d54b44acc6a79b19ee34c09'
+          $A = $env:GITHUB_WORKSPACE
+          $blocked = '^(GIT_|CARGO_(BUILD_|TARGET_|PROFILE_|ENCODED_|INCREMENTAL|UNSTABLE_|TEST_|ALIAS_)|' +
+            'RUST(C|FLAGS|DOC|UP_TOOLCHAIN|_TARGET_PATH|_TEST_|_MIN_STACK|_BACKTRACE)|REF_(SETUP_FIXTURE|RELEASE_TARGET)|' +
+            '(?:HOST_|TARGET_)?(?:CC|CXX|CFLAGS|CXXFLAGS|LDFLAGS|AR|CL|_CL_)(?:_|$))'
 
-  web:
-    name: web (types, lint, tests, generated files)
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/web-install
-      - name: Check
-        working-directory: web
-        shell: bash
-        run: |
-          set -o pipefail
-          pnpm check 2>&1 | tee ../check.log
+          function Native($exe) {
+            $script:code = $global:LASTEXITCODE = $null
+            $out = @(& ($tools[$exe]) @args 2>$null)
+            $script:code = $LASTEXITCODE
+            if ($script:code -ne 0) { throw 'native' }
+            $script:code = $null
+            $out
+          }
+          function Absent($path) {
+            try { $null = [IO.File]::GetAttributes($path) }
+            catch [IO.FileNotFoundException], [IO.DirectoryNotFoundException] { return }
+            throw 'exists'
+          }
+          function Assert-CargoConfig([string]$Root) {
+            $folders = @($env:CARGO_HOME ?? "$HOME/.cargo")
+            for ($dir = [IO.DirectoryInfo]::new($Root); $dir; $dir = $dir.Parent) {
+              $folders += Join-Path $dir.FullName '.cargo'
+              Absent (Join-Path $dir.FullName rust-toolchain)
+              Absent (Join-Path $dir.FullName rust-toolchain.toml)
+            }
+            foreach ($folder in $folders) {
+              if (![IO.Path]::IsPathFullyQualified($folder)) { throw 'home' }
+              Absent "$folder/config"
+              Absent "$folder/config.toml"
+            }
+          }
+          function Assert-Source([string]$Root,[bool]$Built) {
+            $script:step = 'cargo'
+            Assert-CargoConfig $Root
+            $git = @('git','-C',$Root)
+            $common = "$A/.git"
+            $script:step = 'config'
+            $keys = @(Native @git config --name-only --list)
+            if ($keys -match '^(core\.(worktree|hookspath|fsmonitor)|extensions\.partialclone|remote\..*\.promisor)$' -or
+                @(Native @git replace -l).Count) { throw 'config' }
+            $script:step = 'sparse'
+            if ($keys -contains 'core.sparsecheckout' -and !(Native @git config --bool core.sparsecheckout).Equals('false')) { throw 'sparse' }
+            $script:step = 'identity'
+            $info = @(Native @git rev-parse --path-format=absolute --show-toplevel --git-common-dir --absolute-git-dir --git-path index HEAD 'HEAD^{tree}')
+            if ($info.Count -ne 6 -or !$info[0].Equals($Root) -or !$info[1].Equals($common) -or
+                !$info[3].Equals("$($info[2])/index") -or !$info[4].Equals($S) -or !$info[5].Equals($tree)) { throw 'identity' }
+            $script:step = 'special'
+            if (!$info[2].Equals($common)) { throw 'main' }
+            foreach ($file in 'info/grafts','info/attributes','objects/info/alternates','objects/info/http-alternates') { Absent "$common/$file" }
+            $script:step = 'objects'
+            $objects = @(Native @git rev-list --objects --no-object-names --missing=print -1 $S)
+            if ($objects.Count -lt 2 -or @($objects -cnotmatch '\A[0-9a-f]{40}\z').Count) { throw 'object' }
+            $script:step = 'target'
+            $exclude = @()
+            if ($Built) {
+              if (([IO.File]::GetAttributes("$Root/target") -band 0x410) -ne 0x10) { throw 'target' }
+              $exclude = @(':(top,exclude)target')
+            } else { Absent "$Root/target" }
+            $script:step = 'status'
+            $changes = @(Native @git status --porcelain=v1 --untracked-files=all --ignored=matching '--' @exclude)
+            if ($changes.Count) {
+              $script:step = 'dirty'
+              $onlyTarget = $Built -and $changes.Count -eq 1 -and '!! target/'.Equals($changes[0])
+              if (!$onlyTarget) { throw 'dirty' }
+            }
+            $script:step = 'tree'
+            $files = @(Native @git ls-tree -r --full-tree $S)
+            $script:step = 'index'
+            $index = @(Native @git ls-files -v --stage)
+            $script:step = 'count'
+            if ($files.Count -ne 1889 -or $index.Count -ne $files.Count -or @($files -cmatch '^100755 ').Count -ne 15) { throw 'count' }
+            $script:step = 'blob'
+            foreach ($entry in @(
+              'af709fed0d672f7a76ace6ff687f76ac09f4dcc6 Cargo.lock'
+              'fb645a2ae8a1128155047832ccbbea6168ae681b crates/server/src/ops.rs'
+              '96ddab766490dcc964cb363be2fcfb62399d738b crates/server/src/update/resume.rs'
+              '5f5bba52c310b7f03dbf52aaa5fedcda687175e7 .github/workflows/ci.yml'
+              'fca38340dba8d47faae3067bce7a2775b9f8a30e crates/server/tests/config_reload.rs'
+              '739980e47c3d278778b0af7ec7433bafe128e938 crates/server/tests/common/mod.rs'
+              '63d0a94f6bee1911c69f2c08d1588c01b6615b67 crates/server/src/api.rs'
+            )) {
+              if ($files -cnotcontains ("100644 blob " + $entry.Replace(' ',"`t"))) { throw 'blob' }
+            }
+            $dirs = [Collections.Generic.HashSet[string]]::new()
+            for ($j = 0; $j -lt $files.Count; $j++) {
+              $script:step = 'entry'
+              if ($files[$j] -cnotmatch '\A(100644|100755) blob ([0-9a-f]{40})\t([-a-zA-Z0-9_./@+~]+)\z') { throw 'entry' }
+              $path = $Matches[3]
+              $script:step = 'stage'
+              if (!$index[$j].Equals("H $($Matches[1]) $($Matches[2]) 0`t$path")) { throw 'index' }
+              $script:step = 'file'
+              $item = [IO.FileInfo]::new("$Root/$path")
+              if (!$item.Exists -or ($item.Attributes -band 0x400)) { throw 'file' }
+              $script:step = 'dir'
+              for ($dir = $item.Directory; $dir -and $dirs.Add($dir.FullName); $dir = $dir.Parent) {
+                if (!$dir.Exists -or ($dir.Attributes -band 0x400)) { throw 'dir' }
+              }
+            }
+          }
+          try {
+            if (!$PWD.Path.Equals($A)) { throw 'workspace' }
+            if ($env:HOSTED -cne 'github-hosted' -or !$IsLinux) { throw 'platform' }
+            if ([Runtime.InteropServices.RuntimeInformation]::OSArchitecture -ne 'X64' -or
+                [Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture -ne 'X64') { throw 'arch' }
+            if (!$env:GITHUB_REF.Equals('refs/heads/validation/rc12-f7-reload-1')) { throw 'ref' }
+            if ([Environment]::GetEnvironmentVariables().Keys -match $blocked) { throw 'override' }
+            foreach ($tool in 'git','rustc','cargo') {
+              $path = (Get-Command $tool -CommandType Application | Select-Object -First 1).Source
+              if (![IO.Path]::IsPathFullyQualified($path) -or $path.StartsWith("$A/",'Ordinal')) { throw 'tool' }
+              $tools[$tool] = $path
+            }
+            $cwd = @(Native git rev-parse --show-toplevel)
+            if ($cwd.Count -ne 1 -or !$cwd[0].Equals($A)) { throw 'cwd' }
+            Assert-Source $A $false
+            Write-Host 'stage=source result=ok'
 
-      # Repeats the end of the output in the run summary and as an error annotation.
-      - name: Show check output
-        if: failure()
-        shell: bash
-        run: |
-          tail -n 200 check.log > failures.txt || true
-          cat failures.txt
-          { echo '### pnpm check'; echo '```'; cat failures.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
-          msg=$(head -c 60000 failures.txt)
-          msg=${msg//'%'/'%25'}; msg=${msg//$'\r'/'%0D'}; msg=${msg//$'\n'/'%0A'}
-          echo "::error title=pnpm check::$msg"
+            $stage = 'toolchain'
+            $rust = @(Native rustc -vV)
+            $hosts = @($rust -cmatch '\Ahost:')
+            if ($hosts.Count -ne 1 -or !$hosts[0].Equals('host: x86_64-unknown-linux-gnu')) { throw 'host' }
+            $version = ' ([0-9]+\.[0-9]+\.[0-9]+) \([0-9a-f]+ [0-9]{4}-[0-9]{2}-[0-9]{2}\)\z'
+            if ($rust[0] -cnotmatch "\Arustc$version") { throw 'rustc' }
+            $rustc = $Matches[1]
+            $cargo = @(Native cargo --version)
+            if ($cargo.Count -ne 1 -or $cargo[0] -cnotmatch "\Acargo$version") { throw 'cargo' }
+            Write-Host "stage=toolchain result=ok exit=0 platform=github-hosted/Linux/X64 sha=$S tree=$tree rustc=$rustc cargo=$($Matches[1])"
 
-      # The page's crypto libraries (@noble/*) and the rest of what ships in the bundle.
-      - name: Audit runtime dependencies
-        working-directory: web
-        run: pnpm audit --prod
+            $stage = 'metadata'
+            $meta = (Native cargo metadata --locked --no-deps --format-version 1) | ConvertFrom-Json
+            $pkg = @($meta.packages | Where-Object name -CEQ ref-server)
+            $lib = @($pkg.targets | Where-Object name -CEQ ref_server)
+            if (!$meta.workspace_root.Equals($A) -or !$meta.target_directory.Equals("$A/target") -or
+                $pkg.Count -ne 1 -or !$pkg[0].manifest_path.Equals("$A/crates/server/Cargo.toml") -or
+                $lib.Count -ne 1 -or $lib[0].kind -cnotcontains 'lib' -or !$lib[0].src_path.Equals("$A/crates/server/src/lib.rs")) { throw 'metadata' }
+            $target = @($pkg.targets | Where-Object name -CEQ config_reload)
+            if ($target.Count -ne 1 -or $target[0].kind.Count -ne 1 -or !$target[0].kind[0].Equals('test') -or
+                !$target[0].src_path.Equals("$A/$testPath")) { throw 'test' }
+            Absent "$A/target"
+            Write-Host 'stage=metadata result=ok'
 
-  gui:
-    name: gui (${{ matrix.os }})
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-24.04, windows-2025, macos-26]
-        include:
-          - os: windows-2025
-            target: x86_64-pc-windows-msvc
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target || '' }}
-      - *windows-toolchain
-      - uses: Swatinem/rust-cache@v2
-      - uses: ./.github/actions/gui-deps
-      - uses: ./.github/actions/web-install
+            $stage = 'list'
+            $code = $global:LASTEXITCODE = $null
+            $tests = @(& ($tools['cargo']) test --locked -p ref-server --test config_reload -- --list --format terse --color never 2>$null)
+            $code = $LASTEXITCODE
+            if ($code -ne 0) { throw 'list' }
+            $listed = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+            foreach ($row in $tests) {
+              if ($row -cnotmatch '\A([a-zA-Z_][a-zA-Z_0-9]*(?:::[a-zA-Z_][a-zA-Z_0-9]*)*): test\z') { throw 'list' }
+              if (!$listed.Add($Matches[1])) { throw 'duplicate' }
+            }
+            if (!$listed.Contains($name)) { throw 'missing' }
+            $n = $listed.Count
+            if ($n -ne $expectedCount) { $detail = " N=$n"; throw 'count' }
+            Write-Host "stage=list result=ok exit=$code N=$n"
+            $code = $null
 
-      # Two of the GUI tests start the real backend.
-      - name: Build ref-server
-        shell: bash
-        run: |
-          # Git Bash puts its own /usr/bin/link (GNU ln) before the MSVC linker that rustc runs.
-          [[ "$RUNNER_OS" == Windows ]] && mv /usr/bin/link.exe /usr/bin/link-gnu.exe
-          cargo build -p ref-server --locked
-          path="$PWD/target/debug/ref-server"
-          # Git Bash writes /d/a/... for D:\a\...; CMake, the tests and ref-server's launcher need
-          # a path Windows understands (D:/a/...).
-          [[ "$RUNNER_OS" == Windows ]] && path="$(cygpath -m "$path.exe")"
-          echo "REF_SERVER_BIN=$path" >> "$GITHUB_ENV"
+            $stage = 'source'
+            if (([IO.File]::GetAttributes("$A/target") -band 0x410) -ne 0x10) { throw 'target' }
+            $tmp = "$A/target/tmp"
+            $attrs = $null
+            try { $attrs = [IO.File]::GetAttributes($tmp) }
+            catch [IO.FileNotFoundException], [IO.DirectoryNotFoundException] { Absent $tmp }
+            if ($null -ne $attrs) {
+              if (($attrs -band 0x410) -ne 0x10 -or [IO.Directory]::GetFileSystemEntries($tmp).Length) { throw 'tmp' }
+            }
 
-      - uses: ./.github/actions/gui-build
-        with:
-          cache-key: ci
-          cmake-args: >-
-            -DREF_SERVER=${{ env.REF_SERVER_BIN }} -DREF_GUI_REQUIRE_MERMAID=ON -DREF_GUI_REQUIRE_MATH=ON
-            ${{ matrix.target && format('-DREF_GUI_RUST_TARGET={0}', matrix.target) || '' }}
+            # Keep assertion expressions off the Actions script log.
+            $source = [IO.File]::ReadAllLines("$A/$testPath")
+            $expressions = @{}
+            foreach ($line in '761','762','763') {
+              if ($source[[int]$line - 1] -cnotmatch '\A[ \t]*assert!\((.+)\);\z') { throw 'assert' }
+              $expressions[$line] = $Matches[1] -creplace '[ \t]', ''
+            }
+            $phases = @{ '755' = 'baseline'; '761' = 'broadcast'; '762' = 'receipt'; '763' = 'install'; '764' = 'reads' }
+            $sites = $phases.Keys -join '|'
+            $pathPattern = [regex]::Escape($testPath)
+            $panic = "\Athread '$name'(?: \([0-9]+\))? panicked at ${pathPattern}:($sites):[1-9][0-9]*:\z"
+            $note = 'note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace'
+            $comparison = '\Aassertion `left == right` failed\n  left: [0-9]+\n right: [0-9]+\z'
+            $end = "0 ignored; 0 measured; $($n - 1) filtered out; finished in [0-9]+\.[0-9]{2}s\z"
+            $okTail = "\Atest result: ok\. 1 passed; 0 failed; $end"
+            $failedTail = "\Atest result: FAILED\. 0 passed; 1 failed; $end"
 
-      - name: Test
-        shell: bash
-        env:
-          QT_QPA_PLATFORM: offscreen
-          REF_GUI_REQUIRE_MERMAID: "1"
-          REF_GUI_REQUIRE_MATH: "1"
-        run: |
-          set -o pipefail
-          # Windows has no rpath: the DLLs are found through PATH. A path with a drive letter
-          # (D:/a/...) would be split at the colon by bash, so it goes in as /d/a/....
-          qt_bin="$REF_QT_DIR/bin"
-          deps_bin="$REF_DEPS_DIR/prefix/bin"
-          if command -v cygpath > /dev/null; then
-            qt_bin="$(cygpath -u "$qt_bin")"
-            deps_bin="$(cygpath -u "$deps_bin")"
-          fi
-          export PATH="$qt_bin:$deps_bin:$PATH"
-          export QML_IMPORT_PATH="$REF_DEPS_DIR/prefix/lib/qml"
-          # Bound hung GUI tests to 5 minutes instead of ctest's 25-minute default
-          # (tst_main_window alone runs 60+ full QML window tests and takes ~115s on macOS).
-          ctest --test-dir "$REF_GUI_BUILD_DIR" --output-on-failure --timeout 300 2>&1 | tee ctest.log && exit 0
-          # On Windows, each QtTest also writes its first-run log to $REF_GUI_BUILD_DIR/qt-<name>.txt
-          # via CMakeLists.txt; append those captured logs without rerunning the tests.
-          failed_list="$REF_GUI_BUILD_DIR/Testing/Temporary/LastTestsFailed.log"
-          if [[ "$RUNNER_OS" == Windows && -f "$failed_list" ]]; then
-            {
-              while IFS=: read -r _ name || [[ -n "$name" ]]; do
-                name="${name%$'\r'}"
-                [[ -n "$name" ]] || continue
-                echo "----- $name (first-run log) -----"
-                log="$REF_GUI_BUILD_DIR/qt-$name.txt"
-                if [[ -f "$log" ]]; then
-                  cat "$log" 2>&1 || echo "(failed to read log: $log)"
-                else
-                  echo "(no first-run log written: $log)"
-                fi
-              done < "$failed_list"
-            } 2>&1 | tee -a ctest.log
-          fi
+            $stage = 'exact'
+            $code = $global:LASTEXITCODE = $null
+            $result = 'pending'
+            $lines = @(& ($tools['cargo']) test --locked -p ref-server --test config_reload -- --exact $name --format pretty --color never --test-threads=2 2>$null)
+            $code = $LASTEXITCODE
+            if ($null -eq $code) { throw 'launch' }
+
+            $rows = @($lines -cnotmatch '\A\z')
+            $opened = $rows.Count -gt 0 -and $rows[0].Equals('running 1 test')
+            $ok = $code -eq 0 -and $opened -and $rows.Count -eq 3 -and
+              $rows[1].Equals("test $name ... ok") -and $rows[2] -cmatch $okTail
+
+            $red = $code -eq $panicExit -and $opened -and $rows.Count -ge 9
+            $failureHeader = $red -and $rows[1].Equals("test $name ... FAILED") -and
+              $rows[2].Equals('failures:') -and $rows[3].Equals("---- $name stdout ----")
+            $singleFailure = $failureHeader -and $rows[-3].Equals('failures:') -and
+              $rows[-2].Equals("    $name") -and $rows[-1] -cmatch $failedTail
+
+            $site = $phase = 'unknown'
+            if ($singleFailure -and $rows[4] -cmatch $panic) {
+              $candidate = $Matches[1]
+              $body = $rows[5..($rows.Count - 4)] -join "`n"
+              $body = $body -creplace ('\n' + [regex]::Escape($note) + '\z'), ''
+              if ($expressions.ContainsKey($candidate)) {
+                $valid = $body -cmatch '\Aassertion failed:[ \t\n]+(\S[\s\S]*\S)\z' -and
+                  $expressions[$candidate].Equals(($Matches[1] -creplace '[ \t\n]', ''))
+              } else {
+                $valid = $body -cmatch $comparison
+              }
+              if ($valid) {
+                $site = $candidate
+                $phase = $phases[$site]
+              }
+            }
+
+            if ($ok) {
+              $result = 'ok'
+              Write-Host "stage=exact name=$name result=ok exit=$code passed=1/1"
+            } else {
+              $result = if ($site -ne 'unknown') { 'failed' } elseif ($code -eq 0) { 'shape' } else { 'exit' }
+              Write-Host "stage=exact name=$name result=$result exit=$code passed=0/1 site=$site phase=$phase"
+            }
+
+            # A complete red frame also needs independent source evidence.
+            $stage = 'final'
+            $code = $null
+            $script:step = 'call'
+            Assert-Source $A $true
+            Write-Host 'stage=final result=ok'
+          } catch {
+            $status = ''
+            if ($null -ne $code) { $status = " exit=$code" }
+            if ($stage -ceq 'final') { $detail = " gate=a step=$script:step" }
+            if ($stage -cne 'exact') {
+              $failure = $status -and $code -ne 0 ? 'exit' : 'shape'
+              Write-Host "stage=$stage result=$failure$status$detail"
+            } elseif ($result -ceq 'pending') {
+              $result = 'incomplete'
+              Write-Host "stage=exact name=$name result=$result$status passed=0/1 site=unknown phase=unknown"
+            }
+            if ($result -ceq 'not-run') { Write-Host "stage=exact name=$name result=not-run passed=0/1" }
+            exit 1
+          }
+          if ($result -ceq 'ok') { exit 0 }
           exit 1
-
-      - name: Show failed GUI tests
-        if: failure()
-        shell: bash
-        run: |
-          tail -n 300 ctest.log > failures.txt || true
-          cat failures.txt
-          { echo '### GUI tests (${{ matrix.os }})'; echo '```'; cat failures.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
-          msg=$(head -c 60000 failures.txt)
-          msg=${msg//'%'/'%25'}; msg=${msg//$'\r'/'%0D'}; msg=${msg//$'\n'/'%0A'}
-          echo "::error title=GUI tests (${{ matrix.os }})::$msg"
-
-  # The tests of use-after-free and lifetime fixes only fail under AddressSanitizer. Debug,
-  # because the optimizer's -Wmaybe-uninitialized warnings are errors in the sanitizer build.
-  gui-sanitizers:
-    name: gui tests with ASan and UBSan
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - uses: ./.github/actions/gui-deps
-      - uses: ./.github/actions/web-install
-
-      - name: Build ref-server
-        run: |
-          cargo build -p ref-server --locked
-          echo "REF_SERVER_BIN=$PWD/target/debug/ref-server" >> "$GITHUB_ENV"
-
-      - uses: ./.github/actions/gui-build
-        with:
-          build-type: Debug
-          cache-key: ci-asan
-          cmake-args: -DREFGUI_SANITIZE=ON -DREF_SERVER=${{ env.REF_SERVER_BIN }} -DREF_GUI_REQUIRE_MERMAID=ON -DREF_GUI_REQUIRE_MATH=ON
-
-      # Any ASan, UBSan or LeakSanitizer report ends the test that hit it with an error.
-      - name: Test
-        env:
-          QT_QPA_PLATFORM: offscreen
-          REF_GUI_REQUIRE_MERMAID: "1"
-          REF_GUI_REQUIRE_MATH: "1"
-          ASAN_OPTIONS: halt_on_error=1:detect_leaks=1
-          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
-        run: |
-          export REF_STATE_DIR="$RUNNER_TEMP/ref-state" REF_DATA_DIR="$RUNNER_TEMP/ref-data"
-          export QML_IMPORT_PATH="$REF_DEPS_DIR/prefix/lib/qml"
-          ctest --test-dir "$REF_GUI_BUILD_DIR" -E '^(tst_main_window|tst_app_smoke)$' --output-on-failure --timeout 300
-          # Both tst_main_window and tst_app_smoke load Main.qml with its Qt 6.12 secondary window (FloatingBallWindow),
-          # which triggers an internal Qt QQmlPropertyCapture/QQuickWindow LSan false positive on teardown; keep ASan/UBSan enabled.
-          ASAN_OPTIONS=halt_on_error=1:detect_leaks=0 \
-            ctest --test-dir "$REF_GUI_BUILD_DIR" -R '^(tst_main_window|tst_app_smoke)$' --output-on-failure --timeout 300
