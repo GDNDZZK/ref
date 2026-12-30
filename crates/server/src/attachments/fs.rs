@@ -73,6 +73,8 @@ pub(crate) struct Dir {
     parent: Option<Arc<Dir>>,
     #[cfg(windows)]
     ancestors: Vec<File>,
+    #[cfg(windows)]
+    private_from: usize,
 }
 
 pub(crate) struct Entry {
@@ -87,7 +89,7 @@ pub(crate) struct Entry {
 
 pub(crate) fn data_dir(path: &Path) -> Result<Arc<Dir>> {
     #[cfg(windows)]
-    let (ancestors, file) = platform::anchor(path)?;
+    let (ancestors, file, private_from) = platform::anchor(path, None)?;
     #[cfg(windows)]
     let path = path.to_owned();
     #[cfg(unix)]
@@ -119,6 +121,8 @@ pub(crate) fn data_dir(path: &Path) -> Result<Arc<Dir>> {
         parent: None,
         #[cfg(windows)]
         ancestors,
+        #[cfg(windows)]
+        private_from,
     }))
 }
 
@@ -191,7 +195,8 @@ impl Dir {
         };
         #[cfg(windows)]
         let fresh = if self.parent.is_none() {
-            let (chain, file) = platform::anchor(&self.path)?;
+            // Never extend mixed admission past the original prefix, even at the same ID.
+            let (chain, file, _) = platform::anchor(&self.path, Some(self.private_from))?;
             require(chain.len() == self.ancestors.len())?;
             for (old, new) in self.ancestors.iter().zip(chain) {
                 require(platform::id(old)? == platform::id(&new)?)?;
@@ -230,6 +235,8 @@ impl Dir {
             parent: Some(self.clone()),
             #[cfg(windows)]
             ancestors: Vec::new(),
+            #[cfg(windows)]
+            private_from: 0,
         });
         if create {
             self.sync()?;
@@ -757,15 +764,15 @@ mod platform {
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::{AsRawHandle, FromRawHandle};
-    use std::ffi::{OsStr, c_void};
+    use std::ffi::{CStr, OsStr, c_void};
     use std::mem::{offset_of, size_of_val};
     use std::ptr::{null, null_mut};
     use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
     use windows_sys::Wdk::Storage::FileSystem as nt;
     use windows_sys::Win32::Foundation::*;
     use windows_sys::Win32::Security::Authorization::{
-        ConvertStringSecurityDescriptorToSecurityDescriptorA, ConvertStringSidToSidA, GetSecurityInfo, SDDL_REVISION_1,
-        SE_FILE_OBJECT,
+        ConvertSidToStringSidA, ConvertStringSecurityDescriptorToSecurityDescriptorA,
+        ConvertStringSidToSidA, GetSecurityInfo, SDDL_REVISION_1, SE_FILE_OBJECT,
     };
     use windows_sys::Win32::Security::*;
     use windows_sys::Win32::Storage::FileSystem::*;
@@ -776,8 +783,20 @@ mod platform {
     const DIR_ACCESS: u32 = FILE_READ_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE | READ_CONTROL;
     const RW: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE;
     const ALL: u32 = RW | FILE_SHARE_DELETE;
+    const INSTALLER: &CStr = c"S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
+    const MUTATE: u32 = DELETE | FILE_DELETE_CHILD | WRITE_DAC | WRITE_OWNER
+        | FILE_WRITE_ATTRIBUTES | GENERIC_ALL | GENERIC_WRITE;
+    const WRITES: u32 = MUTATE | FILE_WRITE_EA | FILE_WRITE_DATA | FILE_APPEND_DATA;
 
     struct Descriptor(*mut c_void);
+
+    impl Descriptor {
+        fn release(self) -> Result<()> {
+            let owned = std::mem::ManuallyDrop::new(self);
+            // SAFETY: consume the only owner without a second free in Drop.
+            require(unsafe { LocalFree(owned.0) }.is_null())
+        }
+    }
 
     impl Drop for Descriptor {
         fn drop(&mut self) {
@@ -802,7 +821,38 @@ mod platform {
         Ok(Descriptor(descriptor))
     }
 
-    fn system_parent(file: &File) -> Result<()> {
+    enum ParentRule {
+        Private,
+        System(Option<String>),
+    }
+
+    fn parent_rule(
+        private: bool,
+        depth: usize,
+        mixed_before: Option<usize>,
+        privacy: anyhow::Result<crate::update::ParentPrivacy>,
+    ) -> Result<ParentRule> {
+        use crate::update::ParentPrivacy;
+
+        match privacy {
+            Ok(ParentPrivacy::Private) => Ok(ParentRule::Private),
+            _ if private => Err(Damaged),
+            Ok(ParentPrivacy::OtherAllow(user))
+                if depth > 0 && mixed_before.is_none_or(|limit| depth < limit) =>
+            {
+                Ok(ParentRule::System(Some(user)))
+            }
+            // Keep the old system check, but no mixed candidate on any error.
+            Ok(ParentPrivacy::OtherAllow(_)) | Err(_) => Ok(ParentRule::System(None)),
+        }
+    }
+
+    enum ParentKind {
+        System,
+        Mixed,
+    }
+
+    fn system_parent(file: &File, mixed_user: Option<&str>) -> Result<()> {
         let mut owner = null_mut();
         let mut acl = null_mut();
         let mut descriptor = null_mut();
@@ -815,20 +865,47 @@ mod platform {
             )
         };
         require(code == 0)?;
-        let _descriptor = Descriptor(descriptor);
-        let installer = c"S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
+        let descriptor = Descriptor(descriptor);
         let mut service = null_mut();
-        require(unsafe { ConvertStringSidToSidA(installer.as_ptr().cast(), &mut service) != 0 })?;
+        require(unsafe { ConvertStringSidToSidA(INSTALLER.as_ptr().cast(), &mut service) != 0 })?;
         let service = Descriptor(service);
+        // SAFETY: both allocations stay live until the entire decision is made.
+        let kind = unsafe { system_acl(owner, acl, service.0, mixed_user) }?;
+        if matches!(kind, ParentKind::Mixed) {
+            let service_result = service.release();
+            let descriptor_result = descriptor.release();
+            service_result.and(descriptor_result)?;
+        }
+        Ok(())
+    }
+
+    // SAFETY: entry is an ordinary allow with size bytes in a validated ACL.
+    unsafe fn allow_sid(entry: *mut c_void, size: u16, exact: bool) -> Result<PSID> {
+        const START: usize = offset_of!(ACCESS_ALLOWED_ACE, SidStart);
+        const HEADER: usize = offset_of!(SID, SubAuthority);
+        let tail = usize::from(size).checked_sub(START + HEADER).ok_or(Damaged)?;
+        let sid = unsafe { entry.byte_add(START) };
+        let count = unsafe { *sid.byte_add(offset_of!(SID, SubAuthorityCount)).cast::<u8>() };
+        let bytes = usize::from(count).checked_mul(size_of::<u32>()).ok_or(Damaged)?;
+        require(bytes <= tail && (!exact || bytes == tail))?;
+        Ok(sid)
+    }
+
+    // SAFETY: owner and ACL borrow one descriptor; service is the live installer SID.
+    unsafe fn system_acl(
+        owner: PSID,
+        acl: *mut ACL,
+        service: PSID,
+        mixed_user: Option<&str>,
+    ) -> Result<ParentKind> {
         let trusted = |sid: PSID| unsafe {
-            !sid.is_null() && IsValidSid(sid) != 0 && (IsWellKnownSid(sid, WinLocalSystemSid) != 0
-                || IsWellKnownSid(sid, WinBuiltinAdministratorsSid) != 0 || EqualSid(sid, service.0) != 0)
+            IsWellKnownSid(sid, WinLocalSystemSid) != 0
+                || IsWellKnownSid(sid, WinBuiltinAdministratorsSid) != 0
+                || EqualSid(sid, service) != 0
         };
-        require(trusted(owner))?;
+        require(!owner.is_null() && unsafe { IsValidSid(owner) } != 0 && trusted(owner))?;
         // Public traverse/read/create on a system parent does not authorize
         // replacing an existing pinned child. Reject delete and ACL mutation.
-        const MUTATE: u32 = DELETE | FILE_DELETE_CHILD | WRITE_DAC | WRITE_OWNER
-            | FILE_WRITE_ATTRIBUTES | GENERIC_ALL | GENERIC_WRITE;
         unsafe {
             require(!acl.is_null() && IsValidAcl(acl) != 0)?;
             for i in 0..(*acl).AceCount {
@@ -843,10 +920,71 @@ mod platform {
                 require(u32::from(header.AceType) == ACCESS_ALLOWED_ACE_TYPE
                     && usize::from(header.AceSize) >= size_of::<ACCESS_ALLOWED_ACE>())?;
                 let ace = ptr.cast::<ACCESS_ALLOWED_ACE>();
-                require((*ace).Mask & MUTATE == 0 || trusted((&raw mut (*ace).SidStart).cast()))?;
+                if (*ace).Mask & MUTATE == 0 {
+                    continue;
+                }
+                let sid = allow_sid(ptr, header.AceSize, false)?;
+                require(IsValidSid(sid) != 0)?;
+                if trusted(sid) {
+                    continue;
+                }
+                let user = mixed_user.ok_or(Damaged)?;
+                mixed_acl(owner, acl, user, i)?;
+                return Ok(ParentKind::Mixed);
             }
         }
-        Ok(())
+        Ok(ParentKind::System)
+    }
+
+    // SAFETY: sid is null or points to a complete SID in the live descriptor.
+    unsafe fn sid_text(sid: PSID) -> Result<String> {
+        require(!sid.is_null() && unsafe { IsValidSid(sid) } != 0)?;
+        let mut text = null_mut();
+        require(unsafe { ConvertSidToStringSidA(sid, &mut text) } != 0)?;
+        let copy = unsafe { CStr::from_ptr(text.cast()) }.to_owned();
+        require(unsafe { LocalFree(text.cast()) }.is_null())?;
+        copy.into_string().map_err(|_| Damaged)
+    }
+
+    // SAFETY: reuse system_acl's descriptor, not the earlier privacy snapshot.
+    unsafe fn mixed_acl(owner: PSID, acl: *mut ACL, user: &str, failed: u16) -> Result<()> {
+        let built_in = |sid: &str| matches!(sid, "S-1-5-18" | "S-1-5-32-544");
+        let owner = unsafe { sid_text(owner) }?;
+        require(built_in(&owner))?;
+        require(!acl.is_null() && unsafe { IsValidAcl(acl) } != 0)?;
+        let mut private_rejected = false;
+        let mut user_failed = false;
+        let count = unsafe { (*acl).AceCount };
+        for index in 0..count {
+            let mut entry = null_mut();
+            require(unsafe { GetAce(acl, index.into(), &mut entry) } != 0)?;
+            let header = unsafe { &*entry.cast::<ACE_HEADER>() };
+            if u32::from(header.AceType) == ACCESS_DENIED_ACE_TYPE {
+                continue;
+            }
+            require(u32::from(header.AceType) == ACCESS_ALLOWED_ACE_TYPE
+                && usize::from(header.AceSize) >= size_of::<ACCESS_ALLOWED_ACE>())?;
+            let sid = unsafe { sid_text(allow_sid(entry, header.AceSize, true)?) }?;
+            let mask = unsafe { (*entry.cast::<ACCESS_ALLOWED_ACE>()).Mask };
+            let inherit_only = u32::from(header.AceFlags) & INHERIT_ONLY_ACE != 0;
+            let installer = sid.as_bytes() == INSTALLER.to_bytes();
+            let system = built_in(&sid);
+            let private = system || sid == user || (inherit_only && sid == "S-1-3-0");
+
+            // The first private mismatch must be an effective allow, not IO.
+            if !private_rejected && !private {
+                require(!inherit_only)?;
+                private_rejected = true;
+            }
+            if index == failed {
+                let user_only = sid == user && !system && !installer;
+                require(!inherit_only && mask & MUTATE != 0 && user_only)?;
+                user_failed = true;
+            }
+            // Even inherited and inherit-only writers must pass the non-root policy.
+            require(mask & WRITES == 0 || private || installer)?;
+        }
+        require(private_rejected && user_failed)
     }
 
     fn info(file: &File) -> Result<BY_HANDLE_FILE_INFORMATION> {
@@ -921,7 +1059,10 @@ mod platform {
         String::from_utf16(&buf[..n]).map_err(|_| io::ErrorKind::InvalidData.into())
     }
 
-    pub(super) fn anchor(path: &Path) -> Result<(Vec<File>, File)> {
+    pub(super) fn anchor(
+        path: &Path,
+        mixed_before: Option<usize>,
+    ) -> Result<(Vec<File>, File, usize)> {
         let text = path.to_str().ok_or(Damaged)?;
         let bytes = text.as_bytes();
         require(bytes.len() > 3 && bytes[0].is_ascii_uppercase() && &bytes[1..3] == b":\\")?;
@@ -942,13 +1083,15 @@ mod platform {
             .is_some_and(|v| v.len() == 36 && !v.contains('\\')))?;
         require(final_name(&parent, VOLUME_NAME_DOS).map_err(lookup)? == format!(r"\\?\{drive}"))?;
         let mut chain = Vec::new();
-        let mut private = false;
+        let mut first_private = None;
         for part in text[3..].split('\\') {
-            if crate::update::check_private(&parent).is_ok() {
-                private = true;
-            } else {
-                require(!private)?;
-                system_parent(&parent)?;
+            let depth = chain.len();
+            let privacy = crate::update::parent_privacy(&parent);
+            match parent_rule(first_private.is_some(), depth, mixed_before, privacy)? {
+                ParentRule::Private => {
+                    first_private.get_or_insert(depth);
+                }
+                ParentRule::System(user) => system_parent(&parent, user.as_deref())?,
             }
             let next = relative(&parent, OsStr::new(part), DIR_ACCESS, RW, nt::FILE_OPEN,
                 nt::FILE_DIRECTORY_FILE, null_mut()).map_err(lookup)?;
@@ -958,7 +1101,8 @@ mod platform {
             parent = next;
         }
         inspect(&parent, Kind::Data)?;
-        Ok((chain, parent))
+        let private_from = first_private.unwrap_or(chain.len());
+        Ok((chain, parent, private_from))
     }
 
     fn relative(parent: &File, name: &OsStr, access: u32, share: u32, disposition: u32,
@@ -1118,5 +1262,182 @@ mod platform {
                 size_of::<FILE_DISPOSITION_INFO_EX>() as u32,
             ) != 0
         })
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::update::ParentPrivacy::{OtherAllow, Private};
+
+        const USER: &str = "S-1-5-21-11-22-33-1001";
+        const SERVICE: &str = "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
+
+        fn with_acl(sddl: &str, check: impl FnOnce(PSID, *mut ACL)) {
+            let input = std::ffi::CString::new(sddl).unwrap();
+            let mut descriptor = null_mut();
+            let mut owner = null_mut();
+            let mut acl = null_mut();
+            let mut present = 0;
+            let mut defaulted = 0;
+            // SAFETY: the descriptor owns both outputs through the callback.
+            unsafe {
+                assert!(ConvertStringSecurityDescriptorToSecurityDescriptorA(
+                    input.as_ptr().cast(), SDDL_REVISION_1, &mut descriptor, null_mut(),
+                ) != 0);
+                let descriptor = Descriptor(descriptor);
+                assert!(GetSecurityDescriptorOwner(descriptor.0, &mut owner, &mut defaulted) != 0);
+                assert!(GetSecurityDescriptorDacl(
+                    descriptor.0, &mut present, &mut acl, &mut defaulted,
+                ) != 0);
+                assert!(present != 0 && !acl.is_null());
+                check(owner, acl);
+                assert!(descriptor.release().is_ok());
+            }
+        }
+
+        fn service_sid() -> Descriptor {
+            let mut service = null_mut();
+            assert!(unsafe { ConvertStringSidToSidA(INSTALLER.as_ptr().cast(), &mut service) } != 0);
+            Descriptor(service)
+        }
+
+        #[test]
+        fn mixed_parent_requires_complete_acl() {
+            let service = service_sid();
+            let user = format!("(A;;FA;;;{USER})");
+            for owner in ["SY", "BA"] {
+                for grants in [
+                    format!("{user}(A;;GR;;;WD)"),
+                    format!("(A;;GR;;;WD){user}"),
+                    format!("{user}(A;;GW;;;{USER})(A;;FA;;;{SERVICE})(A;OICIIO;FA;;;CO)"),
+                ] {
+                    let sddl = format!("O:{owner}D:P(A;;FA;;;SY){grants}");
+                    with_acl(&sddl, |owner, acl| unsafe {
+                        assert!(matches!(system_acl(owner, acl, service.0, None), Err(Damaged)));
+                        assert!(matches!(system_acl(owner, acl, service.0, Some(USER)),
+                            Ok(ParentKind::Mixed)));
+                    });
+                }
+            }
+
+            // Original system cases, including sibling creation, must not need mixed.
+            for sddl in [
+                "O:SYD:P(A;;FA;;;BA)(A;;GR;;;WD)".to_owned(),
+                format!("O:{SERVICE}D:P(A;;FA;;;{SERVICE})"),
+                "O:BAD:P(A;;0x6;;;WD)(A;OICIIO;FA;;;WD)".to_owned(),
+            ] {
+                with_acl(&sddl, |owner, acl| unsafe {
+                    for candidate in [None, Some(USER)] {
+                        assert!(matches!(system_acl(owner, acl, service.0, candidate),
+                            Ok(ParentKind::System)));
+                    }
+                });
+            }
+
+            let reject = |sddl: &str| {
+                with_acl(sddl, |owner, acl| unsafe {
+                    assert!(matches!(system_acl(owner, acl, service.0, Some(USER)), Err(Damaged)));
+                });
+            };
+            for owner in [USER, SERVICE, "WD"] {
+                reject(&format!("O:{owner}D:P{user}(A;;GR;;;WD)"));
+            }
+            for other in ["S-1-5-21-11-22-33-10010", "BU",
+                "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478465"] {
+                reject(&format!("O:SYD:P(A;;FA;;;{other})(A;;GR;;;WD)"));
+            }
+            for mask in [DELETE, FILE_DELETE_CHILD, WRITE_DAC, WRITE_OWNER, FILE_WRITE_ATTRIBUTES,
+                GENERIC_ALL, GENERIC_WRITE, FILE_WRITE_EA, FILE_WRITE_DATA, FILE_APPEND_DATA] {
+                let grant = format!("(A;;0x{mask:x};;;BU)");
+                reject(&format!("O:SYD:P(A;;GR;;;WD){user}{grant}"));
+                reject(&format!("O:SYD:P(A;;GR;;;WD){grant}{user}"));
+            }
+            for grant in ["(A;OICIIO;GW;;;BU)", "(A;ID;GW;;;BU)", "(A;;GW;;;CO)",
+                "(D;;FA;;;BU)(A;;GW;;;BU)"] {
+                reject(&format!("O:SYD:P(A;;GR;;;WD){user}{grant}"));
+                reject(&format!("O:SYD:P(A;;GR;;;WD){grant}{user}"));
+            }
+
+            // Neither the earlier classification nor a different failure index is proof.
+            reject(&format!("O:SYD:P{user}"));
+            reject(&format!("O:SYD:P{user}(A;OICIIO;GR;;;WD)"));
+            reject(&format!("O:SYD:P{user}(A;OICIIO;GR;;;WD)(A;;GR;;;WD)"));
+            with_acl(&format!("O:SYD:P{user}(A;;GR;;;WD)"), |owner, acl| unsafe {
+                assert!(mixed_acl(owner, acl, USER, 1).is_err());
+                assert!(mixed_acl(owner, acl, USER, 2).is_err());
+                assert!(mixed_acl(owner, null_mut(), USER, 0).is_err());
+                assert!(system_acl(owner, null_mut(), service.0, Some(USER)).is_err());
+                (*acl).AclRevision = u8::MAX;
+                assert!(mixed_acl(owner, acl, USER, 0).is_err());
+                assert!(system_acl(owner, acl, service.0, Some(USER)).is_err());
+            });
+            check_malformed_allows(&service);
+            assert!(service.release().is_ok());
+        }
+
+        fn check_malformed_allows(service: &Descriptor) {
+            let sddl = format!("O:SYD:P(A;;GR;;;WD)(A;;FA;;;{USER})(A;OICIIO;GR;;;SY)");
+            with_acl(&sddl, |owner, acl| unsafe {
+                // Use only shorter declared lengths with the original full allocation.
+                let mut entry = null_mut();
+                assert!(GetAce(acl, 1, &mut entry) != 0);
+                let size = (*entry.cast::<ACE_HEADER>()).AceSize;
+                for short in 0..size {
+                    assert!(allow_sid(entry, short, false).is_err());
+                    assert!(allow_sid(entry, short, true).is_err());
+                }
+                let sid = allow_sid(entry, size, true).unwrap().cast::<SID>();
+                (*sid).SubAuthorityCount -= 1;
+                assert!(allow_sid(entry, size, false).is_ok());
+                assert!(allow_sid(entry, size, true).is_err());
+                (*sid).SubAuthorityCount += 1;
+
+                // Malformed trailing read-only/IO entries cannot be skipped after U.
+                assert!(GetAce(acl, 2, &mut entry) != 0);
+                let header = entry.cast::<ACE_HEADER>();
+                let sid = allow_sid(entry, (*header).AceSize, true).unwrap().cast::<SID>();
+                (*sid).Revision = 0;
+                assert!(system_acl(owner, acl, service.0, Some(USER)).is_err());
+                (*sid).Revision = 1;
+                (*header).AceType = u8::MAX;
+                assert!(system_acl(owner, acl, service.0, Some(USER)).is_err());
+                (*header).AceFlags = 0;
+                assert!(system_acl(owner, acl, service.0, Some(USER)).is_err());
+            });
+        }
+
+        #[test]
+        fn mixed_parent_stops_before_private() {
+            let other = || Ok(OtherAllow(USER.to_owned()));
+            let error = || Err(anyhow::anyhow!("private check failed"));
+            assert!(matches!(parent_rule(false, 0, None, other()), Ok(ParentRule::System(None))));
+            assert!(matches!(parent_rule(false, 1, None, error()), Ok(ParentRule::System(None))));
+            assert!(matches!(parent_rule(true, 2, None, error()), Err(Damaged)));
+            assert!(matches!(parent_rule(true, 2, None, Ok(Private)), Ok(ParentRule::Private)));
+
+            let service = service_sid();
+            let sddl = format!("O:SYD:P(A;;FA;;;{USER})(A;;GR;;;WD)");
+            with_acl(&sddl, |owner, acl| {
+                let check = |depth, limit| {
+                    let Ok(ParentRule::System(user)) = parent_rule(false, depth, limit, other()) else {
+                        panic!("expected system check");
+                    };
+                    unsafe { system_acl(owner, acl, service.0, user.as_deref()) }
+                };
+                // Recheck the same descriptor twice against the original boundary.
+                for _ in 0..2 {
+                    assert!(matches!(check(1, Some(2)), Ok(ParentKind::Mixed)));
+                    assert!(matches!(check(2, Some(2)), Err(Damaged)));
+                    assert!(matches!(check(3, Some(2)), Err(Damaged)));
+                    assert!(matches!(parent_rule(false, 1, Some(2), Ok(Private)),
+                        Ok(ParentRule::Private)));
+                    assert!(matches!(parent_rule(true, 2, Some(2), other()), Err(Damaged)));
+                }
+                assert!(matches!(check(4, Some(5)), Ok(ParentKind::Mixed)));
+                assert!(matches!(check(5, Some(5)), Err(Damaged)));
+                assert!(matches!(check(2, None), Ok(ParentKind::Mixed)));
+            });
+            assert!(service.release().is_ok());
+        }
     }
 }

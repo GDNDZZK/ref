@@ -3,7 +3,7 @@
 use std::ffi::CStr;
 use std::fs::File;
 use std::io;
-use std::mem::size_of;
+use std::mem::{offset_of, size_of};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::Path;
@@ -20,8 +20,8 @@ use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidA, ConvertStringSecurityDescriptorToSecurityDescriptorA, SDDL_REVISION_1,
 };
 use windows_sys::Win32::Security::{
-    GetTokenInformation, SECURITY_ATTRIBUTES, SECURITY_MAX_SID_SIZE, TOKEN_QUERY, TOKEN_USER,
-    TokenUser,
+    ACL, GetTokenInformation, PSID, SECURITY_ATTRIBUTES, SECURITY_MAX_SID_SIZE, TOKEN_QUERY,
+    TOKEN_USER, TokenUser,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FILE_TYPE_DISK, GetFileType,
@@ -109,15 +109,26 @@ pub(crate) fn user_dacl() -> Result<Vec<u8>> {
     Ok(format!("D:P(A;;GA;;;{})\0", user_sid()?).into_bytes())
 }
 
+pub(crate) enum ParentPrivacy {
+    Private,
+    // Process TokenUser, never the untrusted trustee.
+    OtherAllow(String),
+}
+
+impl ParentPrivacy {
+    fn require_private(self) -> Result<()> {
+        ensure!(matches!(self, Self::Private), "update handoff is not private");
+        Ok(())
+    }
+}
+
 pub(crate) fn check_private(file: &File) -> Result<()> {
+    parent_privacy(file)?.require_private()
+}
+
+pub(crate) fn parent_privacy(file: &File) -> Result<ParentPrivacy> {
     use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT};
-    use windows_sys::Win32::Security::{
-        ACCESS_ALLOWED_ACE, ACE_HEADER, DACL_SECURITY_INFORMATION, GetAce, INHERIT_ONLY_ACE,
-        IsValidAcl, IsValidSid, OWNER_SECURITY_INFORMATION, PSID,
-    };
-    use windows_sys::Win32::System::SystemServices::{
-        ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE,
-    };
+    use windows_sys::Win32::Security::{DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION};
 
     let user = user_sid()?;
     let mut owner = null_mut();
@@ -139,7 +150,24 @@ pub(crate) fn check_private(file: &File) -> Result<()> {
     if code != 0 {
         return Err(io::Error::from_raw_os_error(code as i32).into());
     }
-    let trusted = |sid: PSID, inherit_only: bool| -> Result<()> {
+    let result = unsafe { private_acl(owner, acl, &user) };
+    ensure!(
+        unsafe { LocalFree(descriptor) }.is_null(),
+        "cannot release handoff descriptor"
+    );
+    result
+}
+
+// SAFETY: owner and ACL borrow the live security descriptor for the entire check.
+unsafe fn private_acl(owner: PSID, acl: *mut ACL, user: &str) -> Result<ParentPrivacy> {
+    use windows_sys::Win32::Security::{
+        ACCESS_ALLOWED_ACE, ACE_HEADER, GetAce, INHERIT_ONLY_ACE, IsValidAcl, IsValidSid, SID,
+    };
+    use windows_sys::Win32::System::SystemServices::{
+        ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE,
+    };
+
+    let trusted = |sid: PSID, inherit_only: bool| -> Result<bool> {
         let mut text = null_mut();
         let name = unsafe {
             ensure!(
@@ -155,47 +183,46 @@ pub(crate) fn check_private(file: &File) -> Result<()> {
             name
         };
         let sid = name.to_str()?;
-        ensure!(
-            sid == user
-                || matches!(sid, "S-1-5-18" | "S-1-5-32-544")
-                || (inherit_only && sid == "S-1-3-0"),
-            "update handoff is not private"
-        );
-        Ok(())
+        Ok(sid == user
+            || matches!(sid, "S-1-5-18" | "S-1-5-32-544")
+            || (inherit_only && sid == "S-1-3-0"))
     };
-    let result = (|| -> Result<()> {
-        trusted(owner, false)?;
-        unsafe {
+    ensure!(trusted(owner, false)?, "update handoff is not private");
+    unsafe {
+        ensure!(
+            !acl.is_null() && IsValidAcl(acl) != 0,
+            "invalid handoff DACL"
+        );
+        for index in 0..(*acl).AceCount {
+            let mut entry = null_mut();
+            ok(GetAce(acl, index.into(), &mut entry))?;
+            let header = &*entry.cast::<ACE_HEADER>();
+            if u32::from(header.AceType) == ACCESS_DENIED_ACE_TYPE {
+                continue;
+            }
+            let size = usize::from(header.AceSize);
             ensure!(
-                !acl.is_null() && IsValidAcl(acl) != 0,
-                "invalid handoff DACL"
+                u32::from(header.AceType) == ACCESS_ALLOWED_ACE_TYPE
+                    && size >= size_of::<ACCESS_ALLOWED_ACE>(),
+                "unsupported handoff permission"
             );
-            for index in 0..(*acl).AceCount {
-                let mut entry = null_mut();
-                ok(GetAce(acl, index.into(), &mut entry))?;
-                let header = &*entry.cast::<ACE_HEADER>();
-                if u32::from(header.AceType) == ACCESS_DENIED_ACE_TYPE {
-                    continue;
-                }
-                ensure!(
-                    u32::from(header.AceType) == ACCESS_ALLOWED_ACE_TYPE
-                        && usize::from(header.AceSize) >= size_of::<ACCESS_ALLOWED_ACE>(),
-                    "unsupported handoff permission"
-                );
-                let ace = entry.cast::<ACCESS_ALLOWED_ACE>();
-                trusted(
-                    (&raw mut (*ace).SidStart).cast(),
-                    u32::from(header.AceFlags) & INHERIT_ONLY_ACE != 0,
-                )?;
+
+            // Bound the fixed SID header before reading its variable tail count.
+            const START: usize = offset_of!(ACCESS_ALLOWED_ACE, SidStart);
+            const HEADER: usize = offset_of!(SID, SubAuthority);
+            let tail = size.checked_sub(START + HEADER).context("invalid handoff SID")?;
+            let sid = entry.byte_add(START);
+            let count = *sid.byte_add(offset_of!(SID, SubAuthorityCount)).cast::<u8>();
+            ensure!(usize::from(count) <= tail / size_of::<u32>(), "invalid handoff SID");
+
+            let inherit_only = u32::from(header.AceFlags) & INHERIT_ONLY_ACE != 0;
+            if !trusted(sid, inherit_only)? {
+                ensure!(!inherit_only, "update handoff is not private");
+                return Ok(ParentPrivacy::OtherAllow(user.to_owned()));
             }
         }
-        Ok(())
-    })();
-    ensure!(
-        unsafe { LocalFree(descriptor) }.is_null(),
-        "cannot release handoff descriptor"
-    );
-    result
+    }
+    Ok(ParentPrivacy::Private)
 }
 
 fn launch(exe: &Path, nonce: &str) -> Result<OwnedHandle> {
@@ -618,6 +645,64 @@ mod tests {
     use ref_win_install::{Digest, Id};
     use std::os::windows::fs::OpenOptionsExt;
     use windows_sys::Win32::System::Threading::GetExitCodeProcess;
+
+    fn with_acl(sddl: &str, check: impl FnOnce(PSID, *mut ACL)) {
+        use windows_sys::Win32::Security::{GetSecurityDescriptorDacl, GetSecurityDescriptorOwner};
+
+        let input = std::ffi::CString::new(sddl).unwrap();
+        let mut descriptor = null_mut();
+        let mut owner = null_mut();
+        let mut acl = null_mut();
+        let mut present = 0;
+        let mut defaulted = 0;
+        // SAFETY: all fixtures are in memory; both pointers borrow this descriptor.
+        unsafe {
+            ok(ConvertStringSecurityDescriptorToSecurityDescriptorA(
+                input.as_ptr().cast(), SDDL_REVISION_1, &mut descriptor, null_mut(),
+            )).unwrap();
+            ok(GetSecurityDescriptorOwner(descriptor, &mut owner, &mut defaulted)).unwrap();
+            ok(GetSecurityDescriptorDacl(descriptor, &mut present, &mut acl, &mut defaulted)).unwrap();
+            assert!(present != 0 && !acl.is_null());
+            check(owner, acl);
+            assert!(LocalFree(descriptor).is_null());
+        }
+    }
+
+    #[test]
+    fn private_allow_is_not_private() {
+        const USER: &str = "S-1-5-21-11-22-33-1001";
+        const SERVICE: &str = "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
+        let user = format!("(A;;FA;;;{USER})");
+        for owner in ["SY", "BA"] {
+            for grants in [
+                format!("{user}(A;;GR;;;WD)"),
+                format!("(A;;GR;;;WD){user}"),
+                format!("{user}(A;;GW;;;{USER})(A;;FA;;;{SERVICE})(A;OICIIO;FA;;;CO)"),
+            ] {
+                with_acl(&format!("O:{owner}D:P(A;;FA;;;SY){grants}"), |owner, acl| {
+                    let privacy = unsafe { private_acl(owner, acl, USER) }.unwrap();
+                    assert!(matches!(&privacy, ParentPrivacy::OtherAllow(u) if u == USER));
+                    assert!(privacy.require_private().is_err());
+                });
+            }
+        }
+
+        with_acl(&format!("O:{USER}D:P{user}(A;;FA;;;BA)(A;OICIIO;FA;;;CO)"), |owner, acl| {
+            let privacy = unsafe { private_acl(owner, acl, USER) }.unwrap();
+            assert!(matches!(privacy, ParentPrivacy::Private));
+            privacy.require_private().unwrap();
+            assert!(unsafe { private_acl(owner, null_mut(), USER) }.is_err());
+        });
+        for sddl in [
+            format!("O:{SERVICE}D:P{user}(A;;GR;;;WD)"),
+            format!("O:WDD:P{user}(A;;GR;;;WD)"),
+            format!("O:SYD:P{user}(A;OICIIO;GR;;;WD)(A;;GR;;;WD)"),
+        ] {
+            with_acl(&sddl, |owner, acl| {
+                assert!(unsafe { private_acl(owner, acl, USER) }.is_err());
+            });
+        }
+    }
 
     fn fixture() -> Result<(File, ManagedPlan)> {
         let image = std::env::current_exe()?;
