@@ -48,12 +48,79 @@ ListView {
 			color: Theme.surfaceHover
 			clip: true
 
+			// Keep the decoder visible but outside the frame clip, including any crop overflow.
 			Image {
-				anchors.fill: parent
+				id: photo
+				width: frame.width
+				height: frame.height
+				x: frame.width
+				y: 0
+				clip: true
 				source: thumb.source
 				fillMode: Image.PreserveAspectCrop
 				asynchronous: true
 				sourceSize: Qt.size(strip.scaledPx(strip.thumbSize), strip.scaledPx(strip.thumbSize))
+			}
+
+			// Item.clip is rectangular. Draw the decoded image only inside the frame's rounded path.
+			Canvas {
+				id: crop
+				readonly property real rounding: frame.radius
+				readonly property real imageWidth: photo.paintedWidth
+				readonly property real imageHeight: photo.paintedHeight
+
+				width: strip.scaledPx(strip.thumbSize)
+				height: width
+				transformOrigin: Item.TopLeft
+				scale: frame.width / width
+				renderTarget: Canvas.Image
+				contextType: "2d"
+				antialiasing: true
+				smooth: true
+
+				function repaint(): void {
+					if (available && visible && context)
+						crop.requestPaint()
+				}
+
+				Component.onCompleted: crop.repaint()
+				onAvailableChanged: crop.repaint()
+				onContextChanged: crop.repaint()
+				onVisibleChanged: crop.repaint()
+				onWidthChanged: crop.repaint()
+				onRoundingChanged: crop.repaint()
+				onImageWidthChanged: crop.repaint()
+				onImageHeightChanged: crop.repaint()
+
+				Connections {
+					target: photo
+					function onSourceChanged() { crop.repaint() }
+					function onStatusChanged() { crop.repaint() }
+				}
+
+				onPaint: {
+					const ctx = crop.context
+					if (!ctx)
+						return
+
+					ctx.setTransform(1, 0, 0, 1, 0, 0)
+					ctx.clearRect(0, 0, width, height)
+
+					const w = imageWidth
+					const h = imageHeight
+					const s = frame.width
+					if (photo.status !== Image.Ready || w <= 0 || h <= 0 || s <= 0)
+						return
+
+					const pixelScale = width / s
+					ctx.save()
+					ctx.scale(pixelScale, pixelScale)
+					ctx.beginPath()
+					ctx.roundedRect(0, 0, s, s, rounding, rounding)
+					ctx.clip()
+					ctx.drawImage(photo, (s - w) / 2, (s - h) / 2, w, h)
+					ctx.restore()
+				}
 			}
 
 			Rectangle {
