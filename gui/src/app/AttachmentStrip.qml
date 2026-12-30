@@ -48,12 +48,180 @@ ListView {
 			color: Theme.surfaceHover
 			clip: true
 
+			// Grab only the cropped photo. The frame clips the original out of view.
 			Image {
-				anchors.fill: parent
+				id: photo
+				width: frame.width
+				height: frame.height
+				x: frame.width
+				y: 0
+				clip: true
 				source: thumb.source
 				fillMode: Image.PreserveAspectCrop
 				asynchronous: true
 				sourceSize: Qt.size(strip.scaledPx(strip.thumbSize), strip.scaledPx(strip.thumbSize))
+			}
+
+			Canvas {
+				id: crop
+				width: strip.scaledPx(strip.thumbSize)
+				height: width
+				transformOrigin: Item.TopLeft
+				scale: frame.width / width
+				renderTarget: Canvas.Image
+				contextType: "2d"
+				antialiasing: true
+				smooth: true
+
+				property bool live: false
+				property int revision: 0
+				property var flight: null
+				property var snapshot: null // Keep the grab URL valid until unloadImage.
+				property string imageKey: ""
+				property string phase: "idle"
+
+				readonly property var hostWindow: Window.window
+				readonly property bool windowVisible: !!hostWindow && hostWindow.visible
+				readonly property real rounding: frame.radius
+				readonly property size paintedSize: Qt.size(photo.paintedWidth, photo.paintedHeight)
+				readonly property bool photoReady: photo.status === Image.Ready && paintedSize.width > 0 && paintedSize.height > 0
+				readonly property bool canPaint: live && visible && available && !!context
+				readonly property bool canGrab: canPaint && windowVisible && photoReady && width > 0 && frame.width > 0
+
+				function repaint(): void {
+					if (canPaint)
+						crop.requestPaint()
+				}
+
+				function releaseImage(): void {
+					const oldKey = imageKey
+					imageKey = ""
+					if (oldKey)
+						crop.unloadImage(oldKey)
+					snapshot = null
+				}
+
+				function invalidate(): void {
+					if (!live)
+						return
+					++revision
+					phase = "idle"
+					crop.releaseImage()
+					crop.repaint()
+					// A grab can't be cancelled. Its callback will retry with the latest bindings.
+					if (!flight)
+						Qt.callLater(crop.startGrab)
+				}
+
+				function startGrab(): void {
+					if (!canGrab || flight || phase !== "idle")
+						return
+
+					const ticket = { owner: crop, revision: revision, size: width }
+					flight = ticket
+					phase = "grabbing"
+					const accepted = photo.grabToImage(result => {
+						if (ticket.owner)
+							ticket.owner.acceptGrab(ticket, result)
+					}, Qt.size(ticket.size, ticket.size))
+					if (!accepted) {
+						ticket.owner = null
+						flight = null
+						phase = "rejected"
+					}
+				}
+
+				function acceptGrab(ticket: var, result: var): void {
+					if (flight !== ticket)
+						return
+					flight = null
+					ticket.owner = null
+					if (ticket.revision !== revision || ticket.size !== width || !canGrab) {
+						phase = "idle"
+						Qt.callLater(crop.startGrab)
+						return
+					}
+
+					snapshot = result
+					imageKey = result && result.url ? result.url.toString() : ""
+					if (!imageKey) {
+						snapshot = null
+						phase = "empty"
+						return
+					}
+
+					phase = "loading"
+					crop.loadImage(imageKey)
+					crop.checkLoad()
+				}
+
+				// imageLoaded doesn't identify the request. Check only the current key.
+				function checkLoad(): void {
+					if (!live || phase !== "loading" || !imageKey)
+						return
+					if (crop.isImageError(imageKey)) {
+						phase = "loaderror"
+						crop.releaseImage()
+						crop.repaint()
+					} else if (crop.isImageLoaded(imageKey)) {
+						phase = "loaded"
+						crop.repaint()
+					}
+				}
+
+				Component.onCompleted: {
+					live = true
+					crop.invalidate()
+				}
+				Component.onDestruction: {
+					live = false
+					++revision
+					if (flight)
+						flight.owner = null
+					flight = null
+					crop.releaseImage()
+				}
+
+				Connections {
+					target: photo
+					function onSourceChanged() { crop.invalidate() }
+					function onStatusChanged() { crop.invalidate() }
+					function onSourceSizeChanged() { crop.invalidate() }
+				}
+				onPaintedSizeChanged: crop.invalidate()
+				onWidthChanged: crop.invalidate()
+				onHostWindowChanged: crop.invalidate()
+				onWindowVisibleChanged: crop.invalidate()
+				onVisibleChanged: crop.invalidate()
+				onAvailableChanged: crop.invalidate()
+				onContextChanged: crop.invalidate()
+				onRoundingChanged: crop.repaint()
+				onImageLoaded: crop.checkLoad()
+
+				onPaint: {
+					if (!canPaint)
+						return
+					const ctx = crop.context
+					ctx.setTransform(1, 0, 0, 1, 0, 0)
+					ctx.clearRect(0, 0, width, height)
+
+					const loaded = phase === "loaded" || phase === "drawn"
+					if (!canGrab || !loaded || !crop.isImageLoaded(imageKey))
+						return
+					const r = rounding * width / frame.width
+					ctx.save()
+					try {
+						ctx.beginPath()
+						ctx.roundedRect(0, 0, width, height, r, r)
+						ctx.clip()
+						// Compensate for the grab URL's DPR in drawImage, not in the clip.
+						const dpr = Screen.devicePixelRatio || 1
+						ctx.drawImage(imageKey, 0, 0, width * dpr, height * dpr)
+					} finally {
+						ctx.restore()
+					}
+					phase = "drawn"
+				}
 			}
 
 			Rectangle {
