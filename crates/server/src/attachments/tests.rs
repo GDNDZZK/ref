@@ -32,13 +32,13 @@ pub(crate) fn same_size_pair(depot: &Depot) -> [ImageData; 2] {
 }
 
 fn fixture() -> (PathBuf, Store) {
-    let dir = std::env::temp_dir().join(format!("ref 图片 (#%)-{}", crate::util::random_hex(16)));
+    let dir = fixture_temp().ok().expect("fixture temp").join(format!("ref 图片 (#%)-{}", crate::util::random_hex(16)));
     let store = Store::new(dir.clone());
     (dir, store)
 }
 
 fn publish(depot: &Depot, img: ImageData) -> Key {
-    Key::parse(&depot.publish(img).unwrap()).unwrap().unwrap()
+    published(depot.publish(img))
 }
 
 pub(crate) fn cold(dir: &Path, time: i64) -> Arc<Depot> {
@@ -220,8 +220,8 @@ fn private_atomic_publish() {
     let other = Store::new(dir.clone());
     let second = other.attachments().unwrap();
     let key = std::thread::scope(|scope| {
-        let a = scope.spawn(|| publish(&depot, picture()));
-        let b = publish(&second, picture());
+        let a = scope.spawn(|| { #[cfg(windows)] let _guard = write_probe::arm(); publish(&depot, picture()) });
+        let b = { #[cfg(windows)] let _guard = write_probe::arm(); publish(&second, picture()) };
         assert_eq!(a.join().unwrap(), b);
         b
     });
@@ -744,5 +744,199 @@ fn sweep_rejects_split_mounts() {
             assert!(file.exists());
         }
         disk::remove_dir_all(dir).unwrap();
+    }
+}
+
+fn fixture_temp() -> std::io::Result<PathBuf> {
+    let raw = std::env::temp_dir();
+    #[cfg(not(windows))]
+    {
+        Ok(raw)
+    }
+    #[cfg(windows)]
+    {
+        use std::io::ErrorKind::{InvalidData, InvalidInput};
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+            FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, GetDriveTypeW,
+        };
+        use windows_sys::Win32::System::WindowsProgramming::{DRIVE_FIXED, DRIVE_REMOVABLE};
+
+        fn dos_shape(text: &str) -> Option<(&str, usize)> {
+            const DOS_ROOT_LEN: usize = 3;
+            let (drive, rest) = text.split_at_checked(DOS_ROOT_LEN)?;
+            if !drive.as_bytes()[0].is_ascii_alphabetic() || !drive.ends_with(":\\") {
+                return None;
+            }
+
+            let depth = rest.split('\\').try_fold(0, |depth, part| {
+                let invalid = part.is_empty() || part.contains([':', '/']) || part.ends_with(['.', ' ']);
+                (!invalid).then_some(depth + 1)
+            })?;
+            Some((drive, depth))
+        }
+
+        // Drop only the optional final separator so the last open targets TEMP itself.
+        let text = raw.to_str().ok_or(InvalidInput)?;
+        let text = text.strip_suffix('\\').unwrap_or(text);
+        let (drive, depth) = dos_shape(text).ok_or(InvalidInput)?;
+        let wide: Vec<_> = drive.encode_utf16().chain([0]).collect();
+        // SAFETY: wide is a NUL-terminated DOS drive root.
+        if !matches!(unsafe { GetDriveTypeW(wide.as_ptr()) }, DRIVE_FIXED | DRIVE_REMOVABLE) {
+            return Err(InvalidInput.into());
+        }
+
+        // Trusted, stable TEMP only. Pin each directory before opening its child.
+        let mut pins = Vec::new();
+        for path in Path::new(text).ancestors().collect::<Vec<_>>().into_iter().rev() {
+            let file = disk::File::options()
+                .access_mode(FILE_READ_ATTRIBUTES)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(path)?;
+            let meta = file.metadata()?;
+            if !meta.is_dir() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                return Err(InvalidData.into());
+            }
+            pins.push(file);
+        }
+
+        let canonical = dunce::canonicalize(&raw)?;
+        if canonical.to_str().and_then(dos_shape) != Some((drive, depth)) {
+            return Err(InvalidData.into());
+        }
+        Ok(canonical)
+    }
+}
+
+#[track_caller]
+fn published(result: Result<ImageData, Failure>) -> Key {
+    #[cfg(windows)]
+    if let Some(hit) = write_probe::current() {
+        let stub = result.expect(&hit.message());
+        return Key::parse(&stub).expect("write=parse/na").expect("write=none/na");
+    }
+    Key::parse(&result.unwrap()).unwrap().unwrap()
+}
+
+#[cfg(all(test, windows))]
+pub(in crate::attachments) mod write_probe {
+    use std::cell::Cell;
+    use windows_sys::Win32::Foundation::{
+        ERROR_ACCESS_DENIED, ERROR_DISK_FULL, ERROR_INVALID_HANDLE, ERROR_LOCK_VIOLATION,
+        ERROR_SHARING_VIOLATION,
+    };
+
+    thread_local! {
+        static SLOT: Cell<Option<Hit>> = const { Cell::new(None) };
+    }
+
+    pub(super) struct Guard(Option<Hit>);
+
+    pub(super) fn arm() -> Guard {
+        Guard(SLOT.replace(Some(Hit { step: Step::Input, os: Os::Na })))
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            SLOT.set(self.0);
+        }
+    }
+
+    pub(super) fn current() -> Option<Hit> {
+        SLOT.get()
+    }
+
+    pub(in crate::attachments) fn at(step: Step) {
+        if SLOT.get().is_some() {
+            SLOT.set(Some(Hit { step, os: Os::Na }));
+        }
+    }
+
+    pub(in crate::attachments) fn io(step: Step, e: &std::io::Error) {
+        if SLOT.get().is_none() {
+            return;
+        }
+        let os = match e.raw_os_error().map(|code| code as u32) {
+            Some(ERROR_ACCESS_DENIED) => Os::AccessDenied,
+            Some(ERROR_INVALID_HANDLE) => Os::InvalidHandle,
+            Some(ERROR_SHARING_VIOLATION) => Os::SharingViolation,
+            Some(ERROR_LOCK_VIOLATION) => Os::LockViolation,
+            Some(ERROR_DISK_FULL) => Os::DiskFull,
+            Some(_) => Os::Other,
+            None => Os::None,
+        };
+        SLOT.set(Some(Hit { step, os }));
+    }
+
+    #[derive(Clone, Copy)]
+    pub(super) struct Hit {
+        step: Step,
+        os: Os,
+    }
+
+    #[derive(Clone, Copy)]
+    pub(in crate::attachments) enum Step {
+        Input, Prelock, LockOpen, LockFlush, LockDir, Timeout, TryLock, LockVerify, Postlock,
+        Guard, Shard, ReshardCheck, Lookup, ReuseVerify, ResyncPre, ReuseFlush, ReuseDir, ReusePost,
+        Stage, Write, Metadata, Seal, Flush1, RenamePrep, Rename, Flush2, NewDir, NewVerify,
+        Reopen, Readback, After, Forget, Final,
+    }
+
+    #[derive(Clone, Copy)]
+    enum Os {
+        Na, AccessDenied, InvalidHandle, SharingViolation, LockViolation, DiskFull, Other, None,
+    }
+
+    impl Hit {
+        pub(super) fn message(self) -> String {
+            let step = match self.step {
+                Step::Input => "input",
+                Step::Prelock => "prelock",
+                Step::LockOpen => "lockopen",
+                Step::LockFlush => "lockflush",
+                Step::LockDir => "lockdir",
+                Step::Timeout => "timeout",
+                Step::TryLock => "trylock",
+                Step::LockVerify => "lockverify",
+                Step::Postlock => "postlock",
+                Step::Guard => "guard",
+                Step::Shard => "shard",
+                Step::ReshardCheck => "reshardcheck",
+                Step::Lookup => "lookup",
+                Step::ReuseVerify => "reuseverify",
+                Step::ResyncPre => "resyncpre",
+                Step::ReuseFlush => "reuseflush",
+                Step::ReuseDir => "reusedir",
+                Step::ReusePost => "reusepost",
+                Step::Stage => "stage",
+                Step::Write => "write",
+                Step::Metadata => "metadata",
+                Step::Seal => "seal",
+                Step::Flush1 => "flush1",
+                Step::RenamePrep => "renameprep",
+                Step::Rename => "rename",
+                Step::Flush2 => "flush2",
+                Step::NewDir => "newdir",
+                Step::NewVerify => "newverify",
+                Step::Reopen => "reopen",
+                Step::Readback => "readback",
+                Step::After => "after",
+                Step::Forget => "forget",
+                Step::Final => "final",
+            };
+            let os = match self.os {
+                Os::Na => "na",
+                Os::AccessDenied => "5",
+                Os::InvalidHandle => "6",
+                Os::SharingViolation => "32",
+                Os::LockViolation => "33",
+                Os::DiskFull => "112",
+                Os::Other => "other",
+                Os::None => "none",
+            };
+            format!("write={step}/{os}")
+        }
     }
 }

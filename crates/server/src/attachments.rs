@@ -5,6 +5,8 @@ mod fs;
 mod gc;
 #[cfg(test)]
 pub(crate) mod tests;
+#[cfg(all(test, windows))]
+use tests::write_probe::{Step, at};
 
 use crate::markdown_preview::{PreviewError, checked_attachment, observer_attachment};
 use crate::store::Store;
@@ -200,8 +202,14 @@ impl Depot {
     }
 
     fn writer(&self) -> Result<fs::Entry, Failure> {
+        #[cfg(all(test, windows))]
+        at(Step::Prelock);
         self.check()?;
+        #[cfg(all(test, windows))]
+        at(Step::LockOpen);
         let writer = fs::lock(self.root.parent(), fs::WRITER, true)?;
+        #[cfg(all(test, windows))]
+        at(Step::Postlock);
         self.check()?;
         Ok(writer)
     }
@@ -227,23 +235,50 @@ impl Depot {
             writer.verify()?;
             self.check()
         };
+        #[cfg(all(test, windows))]
+        at(Step::Guard);
         check()?;
+        #[cfg(all(test, windows))]
+        at(Step::Shard);
         let dir = fs::shard(&self.root, &key.hex[..2], &key.hex[2..4], true)?;
         let leaf = key.leaf();
+        #[cfg(all(test, windows))]
+        at(Step::ReshardCheck);
         check()?;
+        #[cfg(all(test, windows))]
+        at(Step::Lookup);
         match dir.open(&leaf) {
             Ok(file) => {
+                #[cfg(all(test, windows))]
+                at(Step::ReuseVerify);
                 key.verify(&file)?;
+                #[cfg(all(test, windows))]
+                at(Step::ResyncPre);
                 file.resync()?;
             }
             Err(Missing) => {
+                #[cfg(all(test, windows))]
+                at(Step::Stage);
                 dir.publish(&leaf, &bytes, check)?;
-                key.verify(&dir.open(&leaf)?)?;
+                #[cfg(all(test, windows))]
+                at(Step::Reopen);
+                key.verify(&{
+                    let file = dir.open(&leaf)?;
+                    #[cfg(all(test, windows))]
+                    at(Step::Readback);
+                    file
+                })?;
             }
             Err(e) => return Err(e),
         }
+        #[cfg(all(test, windows))]
+        at(Step::After);
         check()?;
+        #[cfg(all(test, windows))]
+        at(Step::Forget);
         gc::forget(self, &key.hex, check)?;
+        #[cfg(all(test, windows))]
+        at(Step::Final);
         check()?;
         Ok(key.stub())
     }

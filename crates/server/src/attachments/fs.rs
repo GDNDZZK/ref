@@ -10,6 +10,8 @@ use std::time::{Duration, Instant};
 
 #[cfg(test)]
 use super::gc::{Phase, at_phase};
+#[cfg(all(test, windows))]
+use super::tests::write_probe::{self, Step, at};
 #[cfg(test)]
 use crate::update::resume::IoPoint;
 #[cfg(test)]
@@ -365,23 +367,51 @@ impl Dir {
         let result = (|| {
             stage.verify()?;
             check(Some(&temp))?;
-            write(&mut stage.file).map_err(|_| Unavailable)?;
-            let mut permissions = stage.file.metadata().map_err(|_| Unavailable)?.permissions();
+            write(&mut stage.file).map_err(|_e| {
+                #[cfg(all(test, windows))]
+                write_probe::io(Step::Write, &_e);
+                Unavailable
+            })?;
+            let mut permissions = stage.file.metadata().map_err(|_e| {
+                #[cfg(all(test, windows))]
+                write_probe::io(Step::Metadata, &_e);
+                Unavailable
+            })?.permissions();
             permissions.set_readonly(true);
-            stage.file.set_permissions(permissions).map_err(|_| Unavailable)?;
+            stage.file.set_permissions(permissions).map_err(|_e| {
+                #[cfg(all(test, windows))]
+                write_probe::io(Step::Seal, &_e);
+                Unavailable
+            })?;
             stage.kind = Kind::Sealed;
-            stage.file.sync_all().map_err(|_| Unavailable)?;
+            stage.file.sync_all().map_err(|_e| {
+                #[cfg(all(test, windows))]
+                write_probe::io(Step::Flush1, &_e);
+                Unavailable
+            })?;
+            #[cfg(all(test, windows))]
+            at(Step::RenamePrep);
             platform::publish(&stage, name, || {
                 stage.verify()?;
                 check(Some(&temp))?;
                 issued = true;
+                #[cfg(all(test, windows))]
+                at(Step::Rename);
                 Ok(())
             })?;
             published = true;
             #[cfg(windows)]
-            stage.file.sync_all().map_err(|_| Unavailable)?;
+            stage.file.sync_all().map_err(|_e| {
+                #[cfg(all(test, windows))]
+                write_probe::io(Step::Flush2, &_e);
+                Unavailable
+            })?;
+            #[cfg(all(test, windows))]
+            at(Step::NewDir);
             self.sync()?;
             stage.name = name.into();
+            #[cfg(all(test, windows))]
+            at(Step::NewVerify);
             stage.verify()?;
             check(Some(name))
         })();
@@ -455,8 +485,16 @@ impl Entry {
 
     pub(super) fn resync(&self) -> Result<()> {
         self.verify()?;
-        self.file.sync_all().map_err(|_| Unavailable)?;
+        self.file.sync_all().map_err(|_e| {
+            #[cfg(all(test, windows))]
+            write_probe::io(Step::ReuseFlush, &_e);
+            Unavailable
+        })?;
+        #[cfg(all(test, windows))]
+        at(Step::ReuseDir);
         self.dir.sync()?;
+        #[cfg(all(test, windows))]
+        at(Step::ReusePost);
         self.verify()
     }
 
@@ -548,7 +586,17 @@ fn lock_inner(
     let entry = match data.entry(name, Kind::Private, false) {
         Err(Missing) if exclusive || name != LEASE => match data.entry(name, Kind::Private, true) {
             Ok(created) => {
-                created.file.sync_all().map_err(|_| Unavailable)?;
+                created.file.sync_all().map_err(|_e| {
+                    #[cfg(all(test, windows))]
+                    if name == WRITER {
+                        write_probe::io(Step::LockFlush, &_e);
+                    }
+                    Unavailable
+                })?;
+                #[cfg(all(test, windows))]
+                if name == WRITER {
+                    at(Step::LockDir);
+                }
                 data.sync()?;
                 created
             }
@@ -583,12 +631,23 @@ fn lock_inner(
                 report(false);
                 std::thread::sleep(Duration::from_millis(10));
             }
-            Err(_) => {
+            Err(ref _err) => {
                 #[cfg(test)]
                 report(true);
+                #[cfg(all(test, windows))]
+                if name == WRITER {
+                    match _err {
+                        TryLockError::WouldBlock => at(Step::Timeout),
+                        TryLockError::Error(e) => write_probe::io(Step::TryLock, e),
+                    }
+                }
                 return Err(Unavailable);
             }
         }
+    }
+    #[cfg(all(test, windows))]
+    if name == WRITER {
+        at(Step::LockVerify);
     }
     entry.verify()?;
     Ok(entry)
