@@ -290,9 +290,15 @@ impl Store {
         let p2 = path.clone();
         let needs_check = Arc::new(AtomicBool::new(true));
         let flag = needs_check.clone();
+        #[cfg(all(test, windows))]
+        let active = depot_probe::take_arm();
         std::thread::Builder::new()
             .name("ref-store".into())
-            .spawn(move || db_thread(&data_dir, &p2, rx, flag))
+            .spawn(move || {
+                #[cfg(all(test, windows))]
+                depot_probe::begin(active);
+                db_thread(&data_dir, &p2, rx, flag)
+            })
             .expect("spawning the store thread");
         Store { path, tx, needs_check }
     }
@@ -301,8 +307,16 @@ impl Store {
         let (tx, rx) = mpsc::channel();
         self.tx
             .send(f(tx))
-            .map_err(|_| STORE_UNAVAILABLE.to_string())?;
-        rx.recv().map_err(|_| STORE_UNAVAILABLE.to_string())?
+            .map_err(|_| {
+                #[cfg(all(test, windows))]
+                depot_probe::channel(DS::Send);
+                STORE_UNAVAILABLE.to_string()
+            })?;
+        rx.recv().map_err(|_| {
+            #[cfg(all(test, windows))]
+            depot_probe::channel(DS::Recv);
+            STORE_UNAVAILABLE.to_string()
+        })?
     }
 
     /// Blocking checkout. The returned Arc keeps the cold-sweep lease alive
@@ -1080,6 +1094,9 @@ fn hash_json<T: Serialize>(v: &T) -> u64 {
     w.0.finish()
 }
 
+#[cfg(all(test, windows))]
+use crate::attachments::tests::depot_probe::{self, Site as DS};
+
 fn open(data_dir: &Path, path: &Path) -> DbResult<Connection> {
     let mut builder = std::fs::DirBuilder::new();
     #[cfg(unix)]
@@ -1087,10 +1104,12 @@ fn open(data_dir: &Path, path: &Path) -> DbResult<Connection> {
         use std::os::unix::fs::DirBuilderExt;
         builder.mode(0o700);
     }
+    #[cfg(all(test, windows))] depot_probe::at(DS::Mkdir);
     builder
         .recursive(true)
         .create(data_dir)
         .map_err(|e| format!("cannot create {}: {e}", data_dir.display()))?;
+    #[cfg(all(test, windows))] depot_probe::at(DS::Open);
     let conn =
         Connection::open(path).map_err(|e| format!("cannot open {}: {e}", path.display()))?;
     #[cfg(unix)]
@@ -1099,10 +1118,15 @@ fn open(data_dir: &Path, path: &Path) -> DbResult<Connection> {
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
             .map_err(|e| format!("cannot restrict permissions of {}: {e}", path.display()))?;
     }
+    #[cfg(all(test, windows))] depot_probe::at(DS::Timeout);
     conn.busy_timeout(DB_BUSY_TIMEOUT)?;
+    #[cfg(all(test, windows))] depot_probe::at(DS::Wal);
     conn.pragma_update(None, "journal_mode", "WAL")?;
+    #[cfg(all(test, windows))] depot_probe::at(DS::Sync);
     conn.pragma_update(None, "synchronous", "NORMAL")?;
+    #[cfg(all(test, windows))] depot_probe::at(DS::Foreign);
     conn.pragma_update(None, "foreign_keys", "ON")?;
+    #[cfg(all(test, windows))] depot_probe::at(DS::Migrate);
     migrate(&conn)?;
     Ok(conn)
 }
@@ -1332,9 +1356,13 @@ fn db_thread(data_dir: &Path, path: &Path, rx: mpsc::Receiver<Cmd>, needs_check:
     };
     let text_only = !opened.shared();
     needs_check.store(text_only, Ordering::Release);
+    #[cfg(all(test, windows))]
+    let startup = depot_probe::snapshot();
     if conn.as_ref().is_some_and(|db| opened.checkout(db).is_none()) {
         tracing::warn!("attachment storage unavailable; check the matching database and mount");
     }
+    #[cfg(all(test, windows))]
+    depot_probe::restore(startup);
     let mut total_sessions: usize = conn
         .as_ref()
         .and_then(|c| {
@@ -1362,6 +1390,8 @@ fn db_thread(data_dir: &Path, path: &Path, rx: mpsc::Receiver<Cmd>, needs_check:
         }
         for (c, skip) in batch.into_iter().zip(skip) {
             let Some(db) = conn.as_mut() else {
+                #[cfg(all(test, windows))]
+                if matches!(&c, Cmd::Attachments(_)) { depot_probe::finish(depot_probe::Code::None); }
                 fail(c, &format!("{STORE_UNAVAILABLE} (see server log)"));
                 continue;
             };
@@ -1712,6 +1742,12 @@ fn db_thread(data_dir: &Path, path: &Path, rx: mpsc::Receiver<Cmd>, needs_check:
                     let result = opened.checkout(db)
                         .cloned()
                         .ok_or_else(|| StoreError(attachments::Failure::Unavailable.message()));
+                    #[cfg(all(test, windows))]
+                    if result.is_err() {
+                        depot_probe::finish(depot_probe::Code::Unavailable);
+                    } else {
+                        depot_probe::restore(None);
+                    }
                     answer(r, result);
                 }
                 Cmd::Flush(r) => {

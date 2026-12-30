@@ -7,6 +7,8 @@ use rusqlite::{Connection, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::time::{Duration, Instant};
+#[cfg(all(test, windows))]
+use super::tests::depot_probe::{self as dp, Part as P, Phase as D, Site as S};
 
 const GRACE: i64 = 7 * 24 * 60 * 60 * 1000;
 const MAX_RECORDS: usize = 100_000;
@@ -18,6 +20,7 @@ fn require(ok: bool) -> Result<(), Failure> {
 }
 
 fn identity(db: &Connection) -> Result<(String, bool), Failure> {
+    #[cfg(all(test, windows))] dp::point(P::Sql, S::Query);
     let (id, bound): (String, i64) = db
         .query_row(
             "SELECT id, bound FROM attachment_store
@@ -26,13 +29,18 @@ fn identity(db: &Connection) -> Result<(String, bool), Failure> {
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .map_err(|_| Unavailable)?;
+    #[cfg(all(test, windows))] dp::at(S::Shape);
     require(hex(&id, 32) && matches!(bound, 0 | 1))?;
+    #[cfg(all(test, windows))] dp::at(S::Bound);
     Ok((id, bound == 1))
 }
 
 impl Depot {
     pub(crate) fn matches_database(&self, db: &Connection) -> bool {
-        matches!(identity(db), Ok((id, true)) if id == self.identity)
+        matches!(identity(db), Ok((id, true)) if {
+            #[cfg(all(test, windows))] dp::at(S::Database);
+            id == self.identity
+        })
     }
 }
 
@@ -51,6 +59,7 @@ impl Lease {
     }
 
     pub(super) fn verify(&self) -> Result<(), Failure> {
+        #[cfg(all(test, windows))] dp::point(P::Lease, S::Verify);
         self.data.verify()?;
         self.entry.verify()
     }
@@ -69,7 +78,11 @@ impl Opened {
     pub(crate) fn checkout(&self, db: &Connection) -> Option<&Arc<Depot>> {
         match self {
             Self::Shared { lease, depot: Some(d) }
-                if Arc::ptr_eq(lease, &d.lease) && d.matches_database(db) && d.check().is_ok() => Some(d),
+                if {
+                    #[cfg(all(test, windows))]
+                    { dp::enter(D::Checkout); dp::point(P::Depot, S::Pointer); }
+                    Arc::ptr_eq(lease, &d.lease)
+                } && d.matches_database(db) && d.check().is_ok() => Some(d),
             _ => None,
         }
     }
@@ -92,10 +105,12 @@ fn attach(db: &Connection, lease: Arc<Lease>, root: Arc<fs::Dir>) -> Result<Depo
 }
 
 fn initialize(data: &Arc<fs::Dir>, lease: &Lease, db: &Connection) -> Result<(), Failure> {
+    #[cfg(all(test, windows))] dp::point(P::Lease, S::Exclusive);
     require(lease.exclusive)?;
     let root = fs::open_root(data, true)?;
     #[cfg(unix)]
     root.lock_root(true)?;
+    #[cfg(all(test, windows))] dp::point(P::Sql, S::Begin);
     let tx =
         Transaction::new_unchecked(db, TransactionBehavior::Immediate).map_err(|_| Unavailable)?;
     let (id, bound) = identity(&tx)?;
@@ -105,7 +120,10 @@ fn initialize(data: &Arc<fs::Dir>, lease: &Lease, db: &Connection) -> Result<(),
         // no other state. A bound database never reaches the create path.
         let mut marked = false;
         for e in root.entries()? {
-            require(e? == ".store-id")?;
+            require(e? == {
+                #[cfg(all(test, windows))] dp::point(P::Scan, S::Unexpected);
+                ".store-id"
+            })?;
             marked = true;
         }
         if !marked {
@@ -113,28 +131,42 @@ fn initialize(data: &Arc<fs::Dir>, lease: &Lease, db: &Connection) -> Result<(),
             root.guarded_stage(".store-id", |f| f.write_all(id.as_bytes()), |allowed| {
                 lease.verify()?;
                 let (current, bound) = identity(&tx)?;
+                #[cfg(all(test, windows))] dp::point(P::Guard, S::Guardid);
                 require(!bound && current == id)?;
                 let mut entries = root.entries()?;
-                require(entries.next().transpose()?.as_deref() == allowed)?;
-                require(entries.next().is_none())
+                require(entries.next().transpose()?.as_deref() == {
+                    #[cfg(all(test, windows))] dp::point(P::Guard, S::First);
+                    allowed
+                })?;
+                require({
+                    let absent = entries.next().is_none();
+                    #[cfg(all(test, windows))] dp::point(P::Guard, S::Extra);
+                    absent
+                })
             })?;
         }
         let marker = root.open(".store-id")?;
-        require(marker.read(32)? == id.as_bytes())?;
+        require(marker.read(32)? == {
+            #[cfg(all(test, windows))] dp::point(P::Marker, S::Content);
+            id.as_bytes()
+        })?;
         if marked {
             marker.resync()?;
         }
         data.sync()?;
         root.sync()?;
         lease.verify()?;
+        #[cfg(all(test, windows))] dp::point(P::Sql, S::Update);
         let changed = tx
             .execute(
                 "UPDATE attachment_store SET bound=1 WHERE singleton=1 AND id=? AND bound=0",
                 [&id],
             )
             .map_err(|_| Unavailable)?;
+        #[cfg(all(test, windows))] dp::at(S::Rows);
         require(changed == 1)?;
     }
+    #[cfg(all(test, windows))] dp::point(P::Sql, S::Commit);
     tx.commit().map_err(|_| Unavailable)
 }
 
@@ -167,7 +199,11 @@ pub(super) fn open_at(
 }
 
 fn open_inner(data_dir: &Path, db: &Connection, allow_gc: bool, now: i64) -> Result<Opened, Failure> {
-    let Ok(data) = fs::data_dir(data_dir) else {
+    #[cfg(all(test, windows))] dp::enter(D::Data1);
+    let first = fs::data_dir(data_dir);
+    #[cfg(all(test, windows))]
+    if let Err(e) = &first { dp::failure(e); }
+    let Ok(data) = first else {
         return Ok(Opened::TextOnly);
     };
     let data_id = data.id();
@@ -175,23 +211,49 @@ fn open_inner(data_dir: &Path, db: &Connection, allow_gc: bool, now: i64) -> Res
     let mut disabled = false;
     #[cfg(test)]
     at_phase(Phase::BeforeLease);
-    if let Ok(lease) = Lease::acquire(&data, true) {
+    #[cfg(all(test, windows))] dp::enter(D::Xlock);
+    #[cfg(all(test, windows))] let mut initialization = None;
+    let exclusive = Lease::acquire(&data, true);
+    #[cfg(all(test, windows))]
+    if let Err(e) = &exclusive { dp::failure(e); }
+    if let Ok(lease) = exclusive {
+        #[cfg(all(test, windows))] dp::enter(D::Init);
         if matches!(identity(db), Ok((_, false))) {
+            #[cfg(all(test, windows))]
+            { dp::enter(D::Settings); dp::point(P::Sql, S::Previous); }
             let previous: i64 = db.pragma_query_value(None, "synchronous", |r| r.get(0))
                 .map_err(|_| Unavailable)?;
+            #[cfg(all(test, windows))] dp::at(S::Full);
             db.pragma_update(None, "synchronous", "FULL").map_err(|_| Unavailable)?;
-            disabled = initialize(&data, &lease, db).is_err();
+            #[cfg(all(test, windows))] dp::enter(D::Init);
+            let initialized = initialize(&data, &lease, db);
+            #[cfg(all(test, windows))]
+            if let Err(e) = &initialized {
+                dp::failure(e);
+                initialization = dp::snapshot();
+            }
+            disabled = initialized.is_err();
+            #[cfg(all(test, windows))]
+            { dp::enter(D::Settings); dp::point(P::Sql, S::Restore); }
             db.pragma_update(None, "synchronous", previous).map_err(|_| Unavailable)?;
         }
-        if let Ok(depot) = fs::open_root(&data, false).and_then(|root| attach(db, lease, root)) {
+        #[cfg(all(test, windows))] dp::enter(D::Xattach);
+        let attached = fs::open_root(&data, false).and_then(|root| attach(db, lease, root));
+        #[cfg(all(test, windows))]
+        if let Err(e) = &attached { dp::failure(e); }
+        if let Ok(depot) = attached {
             expected = Some(depot.binding());
             if allow_gc && !disabled {
+                #[cfg(all(test, windows))]
+                { dp::enter(D::Settings); dp::point(P::Sql, S::Readbusy); }
                 let previous: u64 = db.pragma_query_value(None, "busy_timeout", |r| r.get(0))
                     .map_err(|_| Unavailable)?;
+                #[cfg(all(test, windows))] dp::at(S::Zero);
                 db.busy_timeout(Duration::ZERO).map_err(|_| Unavailable)?;
                 let result = sweep(&depot, db, now);
                 #[cfg(test)]
                 at_phase(Phase::Finish);
+                #[cfg(all(test, windows))] dp::point(P::Sql, S::Reset);
                 db.busy_timeout(Duration::from_millis(previous)).map_err(|_| Unavailable)?;
                 match result {
                     Ok(SweepOutcome::Complete | SweepOutcome::Removed) => {}
@@ -204,24 +266,44 @@ fn open_inner(data_dir: &Path, db: &Connection, allow_gc: bool, now: i64) -> Res
         }
     }
     // Never downgrade an open file description or lend references in this gap.
+    #[cfg(all(test, windows))]
+    let preceding = initialization.or_else(dp::snapshot);
     drop(data);
     let until = Instant::now() + Duration::from_secs(3);
     let lease = loop {
-        let Ok(data) = fs::data_dir(data_dir) else { return Ok(Opened::TextOnly) };
+        #[cfg(all(test, windows))] dp::enter(D::Data2);
+        let second = fs::data_dir(data_dir);
+        #[cfg(all(test, windows))]
+        if let Err(e) = &second { dp::failure(e); }
+        let Ok(data) = second else { return Ok(Opened::TextOnly) };
+        #[cfg(all(test, windows))] dp::point(P::Depot, S::Dataid);
         if data.id() != data_id {
             return Ok(Opened::TextOnly);
         }
+        #[cfg(all(test, windows))] dp::enter(D::Slock);
         match Lease::acquire(&data, false) {
             Ok(lease) => break lease,
             Err(Busy) if Instant::now() < until => std::thread::sleep(Duration::from_millis(10)),
-            Err(_) => return Ok(Opened::TextOnly),
+            Err(_e) => {
+                #[cfg(all(test, windows))]
+                { dp::failure(&_e); dp::prior(preceding); }
+                return Ok(Opened::TextOnly);
+            }
         }
     };
     let depot = if disabled {
+        #[cfg(all(test, windows))] dp::restore(preceding);
         None
     } else {
-        fs::open_root(&lease.data, false).and_then(|root| attach(db, lease.clone(), root))
-            .ok().filter(|d| expected.is_none_or(|binding| binding == d.binding())).map(Arc::new)
+        #[cfg(all(test, windows))] dp::enter(D::Sattach);
+        let attached = fs::open_root(&lease.data, false).and_then(|root| attach(db, lease.clone(), root));
+        #[cfg(all(test, windows))]
+        if let Err(e) = &attached { dp::failure(e); }
+        attached.ok().filter(|d| expected.is_none_or(|binding| {
+            #[cfg(all(test, windows))]
+            { dp::enter(D::Binding); dp::point(P::Depot, S::Binding); }
+            binding == d.binding()
+        })).map(Arc::new)
     };
     Ok(Opened::Shared { lease, depot })
 }

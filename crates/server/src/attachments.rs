@@ -191,8 +191,14 @@ impl Depot {
     fn check(&self) -> Result<(), Failure> {
         self.lease.verify().map_err(|_| Unavailable)?;
         let marker = self.root.open(".store-id").map_err(|_| Unavailable)?;
+        #[cfg(all(test, windows))]
+        use tests::depot_probe::{point, Part as P, Site as S};
+        #[cfg(all(test, windows))] point(P::Marker, S::Markerid);
         if marker.id != self.marker
-            || marker.read(32).map_err(|_| Unavailable)? != self.identity.as_bytes()
+            || marker.read(32).map_err(|_| Unavailable)? != {
+                #[cfg(all(test, windows))] point(P::Marker, S::Content);
+                self.identity.as_bytes()
+            }
         {
             return Err(Unavailable);
         }
