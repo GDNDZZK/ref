@@ -29,6 +29,7 @@ For the **modified source**, take `md4c.c`, `md4c.h`, `entity.c`, `entity.h` and
 | --- | --- | --- |
 | 2026-12-23 | Require `~~` for strikethrough; keep a single `~` literal. | 仅以 `~~` 标记删除线，单个 `~` 保留为原文。 |
 | 2026-12-28 | Report reference definition lines without list or quote prefixes. Collect, share and bind references for links and images. Adjust error handling and memory cleanup. | 报告去掉列表或引用块前缀的引用定义行；为链接和图片收集、共享和绑定引用；调整错误处理和内存清理。 |
+| 2026-12-29 | Recognize `[~]` and `[-]` as task markers in list items when followed by whitespace and nonempty text on the same line. Preserve whole tabs after removing structural indentation from code blocks. | 列表项中，`[~]` 和 `[-]` 后有空白分隔且同一行有非空正文时，将其识别为任务标记。去除代码块的结构缩进后，保留完整的制表符。 |
 
 The extended parser ABI is local to ref. Zero-initialize `MD_PARSER` and rebuild all callers with the matching header.
 
