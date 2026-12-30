@@ -37,6 +37,7 @@ fn fixture() -> (PathBuf, Store) {
     (dir, store)
 }
 
+#[cfg_attr(windows, track_caller)]
 fn publish(depot: &Depot, img: ImageData) -> Key {
     Key::parse(&depot.publish(img).unwrap()).unwrap().unwrap()
 }
@@ -807,5 +808,79 @@ fn fixture_temp() -> std::io::Result<PathBuf> {
             return Err(InvalidData.into());
         }
         Ok(canonical)
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn matching_marker_rebinds_after_close() {
+    const READ_WRITE: rusqlite::OpenFlags = rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE;
+
+    fn marker_state(dir: &Path, db: &Connection, id: &str, marker: fs::Id) -> i64 {
+        const MARKER: &str = ".store-id";
+        const ID_LEN: u64 = 32;
+
+        let bound: i64 = db
+            .query_row(
+                "SELECT bound FROM attachment_store WHERE singleton=1 AND id=?1
+                 AND (SELECT count(*) FROM attachment_store)=1",
+                [id],
+                |row| row.get(0),
+            )
+            .ok()
+            .expect("store identity");
+        assert!(matches!(bound, 0 | 1));
+
+        let data = fs::data_dir(dir).ok().expect("data directory");
+        let root = fs::open_root(&data, false).ok().expect("attachment root");
+        let mut entries = root.entries().ok().expect("root entries");
+        assert!(matches!(entries.next(), Some(Ok(name)) if name == MARKER));
+        assert!(entries.next().is_none());
+        let entry = root.open(MARKER).ok().expect("open marker");
+        assert!(entry.id == marker);
+        let bytes = entry.read(ID_LEN).ok().expect("read marker");
+        assert!(bytes == id.as_bytes());
+        bound
+    }
+
+    let (dir, store) = fixture();
+    let depot = store.attachments().ok().expect("first checkout");
+    let path = store.path.clone();
+    let id = depot.identity.clone();
+    let marker = depot.marker;
+    drop(depot);
+    assert!(store.close().is_ok());
+    drop(store);
+
+    let db = Connection::open_with_flags(&path, READ_WRITE).ok().expect("reset open");
+    assert!(marker_state(&dir, &db, &id, marker) == 1);
+    let changed = db.execute(
+        "UPDATE attachment_store SET bound=0 WHERE singleton=1 AND id=?1 AND bound=1",
+        [&id],
+    );
+    assert!(matches!(changed, Ok(1)));
+    assert!(db.is_autocommit());
+    assert!(marker_state(&dir, &db, &id, marker) == 0);
+    assert!(db.close().is_ok());
+
+    let store = Store::new(dir.clone());
+    let checkout = match store.attachments() {
+        Ok(depot) => Some(depot.identity == id && depot.marker == marker),
+        Err(_) => None,
+    };
+    assert!(store.close().is_ok());
+    drop(store);
+
+    let db = Connection::open_with_flags(&path, READ_WRITE).ok().expect("verify open");
+    let bound = marker_state(&dir, &db, &id, marker);
+    assert!(db.close().is_ok());
+    assert!(disk::remove_dir_all(dir).is_ok());
+
+    match (checkout, bound == 1) {
+        (Some(true), true) => (),
+        (None, false) => panic!("denied0"),
+        (None, true) => panic!("denied1"),
+        (Some(true), false) => panic!("granted0"),
+        (Some(false), _) => panic!("mismatch"),
     }
 }
