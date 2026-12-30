@@ -634,9 +634,15 @@ function New-GitArchive {
     $source = (New-Item -Type Directory "$root\source").FullName
     $records = [Collections.Generic.SortedDictionary[string,string]]::new([StringComparer]::Ordinal)
     $total = 0L
+    $docBytes = 512KB + 20
     foreach ($rel in 'cmd/git.exe', 'bin/bash.exe', 'usr/bin/bash.exe', 'git-bash.exe', 'LICENSE.txt',
              "$runtime/bin/git.exe", 'post-install.bat', 'etc/post-install/fixture.post', 'docs/中文.txt', 'docs/filler') {
-        $text = if ($rel -ceq 'docs/filler') { 'x' * (1MB + 17) } else { "fixture:$rel" }
+        $text = "fixture:$rel"
+        if ($rel -ceq 'docs/filler') {
+            $text = 'x' * $docBytes
+        } elseif ($rel -ceq 'docs/中文.txt') {
+            $text += 'x' * ($docBytes - [Text.Encoding]::UTF8.GetByteCount($text))
+        }
         $bytes = [Text.Encoding]::UTF8.GetBytes($text)
         $path = [IO.Path]::Combine($source, $rel)
         [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($path))

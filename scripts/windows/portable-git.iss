@@ -732,6 +732,8 @@ const
   GitFixtureEntries = 19; // ten files, nine directories
   GitFixtureScript = 'etc/post-install/fixture.post';
   GitFixtureOutput = 'init.ok';
+  // Let Inno 7.1.1's 50 ms progress interval elapse before the next file.
+  GitFixtureStartPauseMs = 100;
 
 function GitFindFirst(Pattern: String; var Data: TGitFindData): NativeInt;
   external 'FindFirstFileW@kernel32.dll stdcall setuponly';
@@ -800,7 +802,10 @@ begin
   for I := 1 to Length(Name) do begin
     if (Ord(Name[I]) < 32) or ((Ord(Name[I]) >= 127) and (Ord(Name[I]) <= 159)) then
       GitUnsafe(Name);
-    if Pos(Name[I], '\/:*?"<>|') <> 0 then GitUnsafe(Name);
+    // Match \/:*?"<>| by UTF-16 unit; Pos with a Char uses ANSI.
+    case Ord(Name[I]) of
+      $5C, $2F, $3A, $2A, $3F, $22, $3C, $3E, $7C: GitUnsafe(Name);
+    end;
   end;
   Stem := UpperCase(Trim(Copy(Name, 1, Pos('.', Name + '.') - 1)));
   if (Stem = 'AUX') or (Stem = 'CON') or (Stem = 'PRN') or (Stem = 'NUL') or
@@ -1021,6 +1026,7 @@ end;
 
 var
   GitExtractCancelled, GitExtractReported: Boolean;
+  GitSawZero: Boolean;
 
 procedure GitFixtureBarrier(Point: String);
 #ifdef GitBarrier
@@ -1051,6 +1057,11 @@ end;
 function OnExtract(const ArchiveName, FileName: String; const Progress, ProgressMax: Int64): Boolean;
 begin
   Result := GitProgress('extract', Progress, ProgressMax);
+  if (ProgressMax > 0) and (Progress = 0) and not GitSawZero then begin
+    GitSawZero := True;
+    Sleep(GitFixtureStartPauseMs);
+  end;
+
   if not GitExtractReported and (Progress > 0) and (Progress < ProgressMax) then begin
     GitExtractReported := True;
     try
@@ -1132,18 +1143,20 @@ type
 function GitSetRename(Handle: NativeInt; InfoClass: Integer; var Buffer: TGitRename; Bytes: DWORD): BOOL;
   external 'SetFileInformationByHandle@kernel32.dll stdcall setuponly';
 
+var
+  GitRenameBuffer: TGitRename;
+
 procedure GitRename(H: NativeInt; Destination: String);
 var
-  Buffer: TGitRename;
   I: Integer;
 begin
   if Length(Destination) > 32766 then GitUnsafe(Destination);
-  Buffer.Replace := 0;
-  Buffer.Root := 0;
-  Buffer.NameBytes := 2 * Length(Destination);
-  for I := 1 to Length(Destination) do Buffer.Name[I - 1] := Ord(Destination[I]);
-  Buffer.Name[Length(Destination)] := 0;
-  if not GitSetRename(H, GitRenameClass, Buffer, GitRenameHeaderBytes + Buffer.NameBytes + 2) then
+  GitRenameBuffer.Replace := 0;
+  GitRenameBuffer.Root := 0;
+  GitRenameBuffer.NameBytes := 2 * Length(Destination);
+  for I := 1 to Length(Destination) do GitRenameBuffer.Name[I - 1] := Ord(Destination[I]);
+  GitRenameBuffer.Name[Length(Destination)] := 0;
+  if not GitSetRename(H, GitRenameClass, GitRenameBuffer, GitRenameHeaderBytes + GitRenameBuffer.NameBytes + 2) then
     GitWinError(Destination, DLLGetLastError);
 end;
 
@@ -1202,8 +1215,10 @@ begin
 end;
 
 function GitInitialize(var Stage: TGitStage): String;
+#if GitFailure != "post"
 var
   Locks: TGitHandles;
+#endif
 begin
   Result := '';
 #if GitFailure == "init"
@@ -1298,6 +1313,7 @@ begin
     if GitEmptyTarget(Stage.Root) <> Stage.PrivateID then GitUnsafe(Stage.Root);
     GitExtractCancelled := False;
     GitExtractReported := False;
+    GitSawZero := False;
     try
       ExtractArchive(Archive, Stage.Root, '', True, @OnExtract);
     except
