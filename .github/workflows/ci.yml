@@ -1,276 +1,423 @@
-# Checks every push and pull request: formatting, clippy and Rust tests on Linux, macOS and Windows,
-# the web frontend checks and the GUI build and tests.
-name: CI
-
+name: RC12 F7 Windows Portable Pin 1
 on:
   push:
-    branches: ["**", "!release-meta"]
-  pull_request:
-
-# A newer push to the same branch cancels the older run.
-concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
-
+    branches: [validation/rc12-win-f7-portable-pin-1]
 permissions:
   contents: read
-
-env:
-  CARGO_TERM_COLOR: always
-  MACOSX_DEPLOYMENT_TARGET: "15.0"
+concurrency:
+  group: rc12-f7-portable-pin-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
-  lint:
-    name: fmt + clippy
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/web-build
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo fmt --all --check
-      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-
-  test:
-    name: test (${{ matrix.os }})
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-24.04, macos-26, windows-2025]
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/web-build
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      # --no-fail-fast: run every crate's tests and report all failures at once.
-      - name: Test
-        shell: bash
-        run: |
-          set -o pipefail
-          cargo test --workspace --locked --no-fail-fast 2>&1 | tee test.log
-
-      # Repeats the output of every failed test at the end of the log, in the run summary and
-      # as an error annotation on the run page (annotations are readable without logging in).
-      - name: Show failed tests
-        if: failure()
-        shell: bash
-        run: |
-          # cargo prints each binary's failure details between two `failures:` lines.
-          awk '/^failures:$/ { inside = !inside; next } inside' test.log > failures.txt || true
-          cat failures.txt
-          { echo '### Failed tests (${{ matrix.os }})'; echo '```'; cat failures.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
-          msg=$(head -c 60000 failures.txt)
-          msg=${msg//'%'/'%25'}; msg=${msg//$'\r'/'%0D'}; msg=${msg//$'\n'/'%0A'}
-          echo "::error title=Failed tests (${{ matrix.os }})::$msg"
-
-  windows-setup:
-    name: Windows Setup (offline fixtures)
+  windows-portable-pin:
+    if: github.repository == 'GDNDZZK/ref' && github.event_name == 'push' && github.ref_type == 'branch' && github.ref == 'refs/heads/validation/rc12-win-f7-portable-pin-1' && github.event.created == true && github.event.deleted == false && github.event.forced == false && github.run_attempt == '1'
     runs-on: windows-2025
-    timeout-minutes: 90
-    env:
-      TARGET: x86_64-pc-windows-msvc
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
         with:
+          ref: e6297c906739604209358acff8158259198b65a9
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ env.TARGET }}
-      - uses: TheMrMilchmann/setup-msvc-dev@v4
-        with:
-          arch: x64
-      - name: Prepare Ninja for the standalone GUI gate
-        run: |
-          if (!(Get-Command ninja -ErrorAction SilentlyContinue)) { choco install ninja -y }
-          ninja --version
-      - &windows-toolchain
-        name: Check the Windows Rust toolchain
-        if: runner.os == 'Windows'
+      - name: Verify Windows portable fixture pin
         shell: pwsh
-        env:
-          TRIPLE: ${{ matrix.target || env.TARGET }}
-        run: |
-          . ./scripts/windows/build-setup.ps1 -LoadFunctions
-          Assert-RustToolchain $env:TRIPLE
-      - name: Check locked workspace metadata
-        run: cargo metadata --locked --format-version 1 | Out-Null
-      - name: Check Windows maintenance transactions
-        run: cargo test --locked -p ref-win-install --features maint-cli --target $env:TARGET
-      - name: Check ZIP and Setup release metadata
-        run: python .github/scripts/sync-release-meta.py --self-test
-      - name: Install verified Inno Setup 7.1.1 (x86)
-        run: ./scripts/windows/build-setup.ps1 -InstallCompiler "$env:RUNNER_TEMP\inno"
-      - name: Build native launcher
-        run: |
-          New-Item -Type Directory "$env:RUNNER_TEMP\launcher"
-          rustc --edition=2024 --target $env:TARGET -O scripts/windows/ref-launcher.rs -o "$env:RUNNER_TEMP\launcher\ref.exe"
-      - name: Check isolated Setup, startup, recovery and server handoff
         env:
           HOSTED: ${{ runner.environment }}
         run: |
-          ./scripts/windows/test-setup.ps1 -Target $env:TARGET -FixtureRoot "RefTest-$env:GITHUB_RUN_ID"
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          [string[]]$names = @(
+            'update::resume::tests::portable_processes_have_one_winner'
+            'update::resume::tests::portable_processes_contend_on_claim_lock'
+          )
+          [int[]]$childCounts = @(1, 6)
+          $results = @('not-run') * $names.Count
+          $failed = $false
+          $stage = 'toolchain'
+          $result = 'shape'
+          $subject = ''
+          $code = $null
+          try {
+            if ($env:HOSTED -cne 'github-hosted' -or !$IsWindows) { throw 'platform' }
+            if ([Runtime.InteropServices.RuntimeInformation]::OSArchitecture -ne 'X64' -or
+                [Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture -ne 'X64') { throw 'arch' }
+            if (!$env:GITHUB_REF.Equals('refs/heads/validation/rc12-win-f7-portable-pin-1')) { throw 'ref' }
 
-  web:
-    name: web (types, lint, tests, generated files)
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/web-install
-      - name: Check
-        working-directory: web
-        shell: bash
-        run: |
-          set -o pipefail
-          pnpm check 2>&1 | tee ../check.log
+            $global:LASTEXITCODE = $null
+            $head = @(git rev-parse HEAD 2>$null)
+            $code = $LASTEXITCODE
+            if ($code -ne 0 -or $head.Count -ne 1 -or !$head[0].Equals('e6297c906739604209358acff8158259198b65a9')) { throw 'head' }
+            $code = $global:LASTEXITCODE = $null
+            $tree = @(git rev-parse 'HEAD^{tree}' 2>$null)
+            $code = $LASTEXITCODE
+            if ($code -ne 0 -or $tree.Count -ne 1 -or !$tree[0].Equals('ee99f81e10916068cdc6d9ad3b60fcd49cfb9d3c')) { throw 'tree' }
 
-      # Repeats the end of the output in the run summary and as an error annotation.
-      - name: Show check output
-        if: failure()
-        shell: bash
-        run: |
-          tail -n 200 check.log > failures.txt || true
-          cat failures.txt
-          { echo '### pnpm check'; echo '```'; cat failures.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
-          msg=$(head -c 60000 failures.txt)
-          msg=${msg//'%'/'%25'}; msg=${msg//$'\r'/'%0D'}; msg=${msg//$'\n'/'%0A'}
-          echo "::error title=pnpm check::$msg"
+            $code = $null
+            $blocked = '^(CARGO_(BUILD_|TARGET_|PROFILE_|ENCODED_|INCREMENTAL|UNSTABLE_|TEST_|ALIAS_)|' +
+              'RUST(C|FLAGS|DOC|UP_TOOLCHAIN|_TARGET_PATH|_TEST_|_MIN_STACK|_BACKTRACE)|REF_(SETUP_FIXTURE|RELEASE_TARGET)|' +
+              '(?:HOST_|TARGET_)?(?:CC|CXX|CFLAGS|CXXFLAGS|LDFLAGS|AR|CL|_CL_)(?:_|$))'
+            if ([Environment]::GetEnvironmentVariables().Keys -match $blocked) { throw 'override' }
+            # Refuse config files rather than guessing which TOML keys take effect.
+            $folders = @($env:CARGO_HOME ?? (Join-Path $HOME '.cargo'))
+            for ($dir = Get-Item -LiteralPath $PWD.Path; $dir; $dir = $dir.Parent) {
+              $folders += Join-Path $dir.FullName '.cargo'
+            }
+            foreach ($folder in $folders) {
+              foreach ($file in 'config', 'config.toml') {
+                if (Test-Path -LiteralPath (Join-Path $folder $file)) { throw 'config' }
+              }
+            }
 
-      # The page's crypto libraries (@noble/*) and the rest of what ships in the bundle.
-      - name: Audit runtime dependencies
-        working-directory: web
-        run: pnpm audit --prod
+            $global:LASTEXITCODE = $null
+            $rust = @(rustc -vV 2>$null)
+            $code = $LASTEXITCODE
+            $hosts = @($rust -cmatch '\Ahost:')
+            if ($code -ne 0 -or $hosts.Count -ne 1 -or !$hosts[0].Equals('host: x86_64-pc-windows-msvc')) { throw 'host' }
+            $version = ' ([0-9]+\.[0-9]+\.[0-9]+) \([0-9a-f]+ [0-9]{4}-[0-9]{2}-[0-9]{2}\)\z'
+            if ($rust[0] -cnotmatch "\Arustc$version") { throw 'rustc' }
+            $rustc = $Matches[1]
+            $code = $global:LASTEXITCODE = $null
+            $cargo = @(cargo --version 2>$null)
+            $code = $LASTEXITCODE
+            if ($code -ne 0 -or $cargo.Count -ne 1 -or $cargo[0] -cnotmatch "\Acargo$version") { throw 'cargo' }
+            Write-Host "stage=toolchain result=ok exit=$code platform=github-hosted/Windows/X64 sha=$($head[0]) tree=$($tree[0]) rustc=$rustc cargo=$($Matches[1])"
 
-  gui:
-    name: gui (${{ matrix.os }})
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-24.04, windows-2025, macos-26]
-        include:
-          - os: windows-2025
-            target: x86_64-pc-windows-msvc
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target || '' }}
-      - *windows-toolchain
-      - uses: Swatinem/rust-cache@v2
-      - uses: ./.github/actions/gui-deps
-      - uses: ./.github/actions/web-install
+            $stage = 'list'
+            $code = $global:LASTEXITCODE = $null
+            $tests = @(cargo test --locked -p ref-server --lib --target x86_64-pc-windows-msvc -- --list --format terse --color never 2>$null)
+            $code = $LASTEXITCODE
+            if ($code -ne 0) { throw 'list' }
+            $listed = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+            foreach ($row in $tests) {
+              if ($row -cnotmatch '\A([a-zA-Z_][a-zA-Z_0-9]*(?:::[a-zA-Z_][a-zA-Z_0-9]*)*): test\z') { throw 'list' }
+              if (!$listed.Add($Matches[1])) { throw 'duplicate' }
+            }
+            foreach ($fixture in @(
+              'update::apply::tests::startup_cleanup_is_a_gate'
+              'update::apply::tests::portable_registered_install_is_untouched'
+              'update::managed::tests::cancel_partial_download'
+              'update::tests::managed_preflight_precedes_probe'
+              'update::resume::tests::managed_loss_retains_feedback'
+              'update::resume::tests::claim_managed_once'
+            )) {
+              if ($listed.Contains($fixture)) { throw 'fixture' }
+            }
+            foreach ($name in $names) {
+              if (!$listed.Contains($name)) {
+                $subject = " name=$name"
+                $result = 'missing'
+                throw 'missing'
+              }
+            }
+            $n = $listed.Count
+            Write-Host "stage=list result=ok exit=$code N=$n"
 
-      # Two of the GUI tests start the real backend.
-      - name: Build ref-server
-        shell: bash
-        run: |
-          # Git Bash puts its own /usr/bin/link (GNU ln) before the MSVC linker that rustc runs.
-          [[ "$RUNNER_OS" == Windows ]] && mv /usr/bin/link.exe /usr/bin/link-gnu.exe
-          cargo build -p ref-server --locked
-          path="$PWD/target/debug/ref-server"
-          # Git Bash writes /d/a/... for D:\a\...; CMake, the tests and ref-server's launcher need
-          # a path Windows understands (D:/a/...).
-          [[ "$RUNNER_OS" == Windows ]] && path="$(cygpath -m "$path.exe")"
-          echo "REF_SERVER_BIN=$path" >> "$GITHUB_ENV"
+            $stage = 'exact'
+            $testFailure = 101
+            $header = 'running 1 test'
+            $suffix = "0 ignored; 0 measured; $($n - 1) filtered out; finished in [0-9]+\.[0-9]{2}s\z"
+            $tail = "\Atest result: ok\. 1 passed; 0 failed; $suffix"
+            $failTail = "\Atest result: FAILED\. 0 passed; 1 failed; $suffix"
+            $note = 'note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace'
+            $frame = '\A\s*(?:running\b|test\b|failures\b|----|[a-zA-Z_][a-zA-Z_0-9]*::)|\A    [a-zA-Z_][a-zA-Z_0-9:]*\z'
+            $unexpected = '\bpanicked\b|\A\s*(?:thread\b|note\b|stack backtrace\b|\z)'
 
-      - uses: ./.github/actions/gui-build
-        with:
-          cache-key: ci
-          cmake-args: >-
-            -DREF_SERVER=${{ env.REF_SERVER_BIN }} -DREF_GUI_REQUIRE_MERMAID=ON -DREF_GUI_REQUIRE_MATH=ON
-            ${{ matrix.target && format('-DREF_GUI_RUST_TARGET={0}', matrix.target) || '' }}
+            # P only: O = ops.rs, R = update/resume.rs. Never print a captured string.
+            $leafLine = '1754'
+            $leafSite = "O$leafLine"
+            $rootBody = 'fixture leaf: Root'
+            $parentSites = @(
+              'R4396','R4399','R4400','R4420','R4421'
+              'R4406','R4407','R4408','R4409','R4410','R4412','R4414','R4416'
+              'R4519','R4602','R4497','R4501','R4505','R4506','R4507','R4449','R4460','R4467','R4468','R4469','R4470'
+              'R4474','R4480','R4482','R4488','R4705','R2595','R2599','R2601'
+              $leafSite,'O1719','O1720','O1722','O1723','O1724','O1725','O1726','O1727','O1731','O1736','O2091','O2100'
+              'R4769','R4770','R4771','R4772','R4775','R4777','R4779','R4780','R4782','R4785','R4786','R4790','R4791'
+              'R4795','R4800','R4802','R4818','R4832','R4838','R4840'
+              'R4851','R4853','R4854','R4862','R4865','R4866','R4873','O1510','O1662'
+            )
+            $lockSites = $parentSites + @('R4667','R4871')
+            $details = [hashtable]::new([StringComparer]::Ordinal)
+            $details["${leafSite}:$rootBody"] = 'root'
+            $details["${leafSite}:fixture leaf: Identity"] = 'identity'
+            $details["${leafSite}:fixture leaf: Collision"] = 'collision'
+            $details['O1723:fixture identity: Identity'] = 'identity'
+            $details['O1724:fixture contents: Identity'] = 'identity'
+            foreach ($fault in 'Identity','Busy','Queue','Ack','Exit','Deadline','Remove') {
+              $details["O1662:fixture cleanup: $fault"] = $fault.ToLowerInvariant()
+            }
 
-      - name: Test
-        shell: bash
-        env:
-          QT_QPA_PLATFORM: offscreen
-          REF_GUI_REQUIRE_MERMAID: "1"
-          REF_GUI_REQUIRE_MATH: "1"
-        run: |
-          set -o pipefail
-          # Windows has no rpath: the DLLs are found through PATH. A path with a drive letter
-          # (D:/a/...) would be split at the colon by bash, so it goes in as /d/a/....
-          qt_bin="$REF_QT_DIR/bin"
-          deps_bin="$REF_DEPS_DIR/prefix/bin"
-          if command -v cygpath > /dev/null; then
-            qt_bin="$(cygpath -u "$qt_bin")"
-            deps_bin="$(cygpath -u "$deps_bin")"
-          fi
-          export PATH="$qt_bin:$deps_bin:$PATH"
-          export QML_IMPORT_PATH="$REF_DEPS_DIR/prefix/lib/qml"
-          # Bound hung GUI tests to 5 minutes instead of ctest's 25-minute default
-          # (tst_main_window alone runs 60+ full QML window tests and takes ~115s on macOS).
-          ctest --test-dir "$REF_GUI_BUILD_DIR" --output-on-failure --timeout 300 2>&1 | tee ctest.log && exit 0
-          # On Windows, each QtTest also writes its first-run log to $REF_GUI_BUILD_DIR/qt-<name>.txt
-          # via CMakeLists.txt; append those captured logs without rerunning the tests.
-          failed_list="$REF_GUI_BUILD_DIR/Testing/Temporary/LastTestsFailed.log"
-          if [[ "$RUNNER_OS" == Windows && -f "$failed_list" ]]; then
-            {
-              while IFS=: read -r _ name || [[ -n "$name" ]]; do
-                name="${name%$'\r'}"
-                [[ -n "$name" ]] || continue
-                echo "----- $name (first-run log) -----"
-                log="$REF_GUI_BUILD_DIR/qt-$name.txt"
-                if [[ -f "$log" ]]; then
-                  cat "$log" 2>&1 || echo "(failed to read log: $log)"
-                else
-                  echo "(no first-run log written: $log)"
-                fi
-              done < "$failed_list"
-            } 2>&1 | tee -a ctest.log
-          fi
+            $singleLength = 3
+            $pairLength = 4
+            $singleRoots = @('repo/layout','repo/parents','target/volume','tmp/volume')
+            foreach ($layer in 'target','tmp','leaf') {
+              foreach ($kind in 'denied','not_found','invalid','not_dir','read_only','full','other') {
+                $singleRoots += "$layer/mkdir/$kind"
+              }
+            }
+            $pinRoots = @(@{ Layer = 'repo'; Reason = 'form' })
+            foreach ($layer in 'repo','target','tmp') {
+              foreach ($reason in 'state_missing','state_damaged','state_unavailable') {
+                $pinRoots += @{ Layer = $layer; Reason = $reason }
+              }
+            }
+
+            $stateLength = 5
+            $fieldCount = 5
+            $statePrefix = 'f7-state='
+            $depths = [hashtable]::new([StringComparer]::Ordinal)
+            $depths['na'] = @('na')
+            $depths['drive'] = @('d0')
+            $ancestors = @('upper','parent')
+            foreach ($place in $ancestors + 'end') {
+              $depths[$place] = @('d1','d2','d3','d4','d5','d6','d7','d8','more')
+            }
+
+            $dirSites = @('dirinfo','dirattrs','notdir','casequery','caseflags','idinfo','idattrs','zeroindex','zeroserial')
+            $driveSites = @('drive','volume','ntfs','guidprefix','guidsuffix','guidlen','guidsep','dosmatch')
+            $privateSites = @(
+              'token','tokeninfo','userconvert','userfree','usertext','psecurity','descriptorfree'
+              'ownernull','ownerinvalid','ownerconvert','ownerfree','ownertext','ownertrust'
+              'pdaclnull','pdaclinvalid','pace','pacetype','pacesize','pheader','ptail'
+              'allowinvalid','allowconvert','allowfree','allowtext','otherallow'
+              'inheritinvalid','inheritconvert','inheritfree','inherittext','inherittrust'
+            )
+            $systemSites = @(
+              'ssecurity','service','sownernull','sownerinvalid','sownertrust','sdaclnull','sdaclinvalid'
+              'sace','sacetype','sacesize','sheader','stail','sinvalid','smutate'
+            )
+            $mixedSites = @(
+              'mownerinvalid','mownerconvert','mownerfree','mownertext','mownertrust','mdaclinvalid'
+              'mace','macetype','macesize','mheader','mtail','mextra','mallowinvalid','mallowconvert'
+              'mallowfree','mallowtext','mio','muser','mwriter','mprivate','mservicefree','mdescriptorfree','mbothfree'
+            )
+            $leafSites = $privateSites + $dirSites + @('streamerr','streampresent')
+            $stateRules = [hashtable]::new([StringComparer]::Ordinal)
+            foreach ($rule in @(
+              @{ Part='path'; Places=@('na'); Sites=@('short','letter','prefix'); Priors=@('none') }
+              @{ Part='root'; Places=@('drive'); Sites=$driveSites + $dirSites; Priors=@('none') }
+              @{ Part='chain'; Places=$ancestors; Sites=$privateSites; Priors=@('none') }
+              @{ Part='system'; Places=$ancestors + 'drive'; Sites=$systemSites; Priors=$privateSites }
+              @{ Part='mixed'; Places=$ancestors; Sites=$mixedSites; Priors=@('otherallow') }
+              @{ Part='next'; Places=$ancestors + 'end'; Sites=$dirSites + 'crossvol'; Priors=@('none') }
+              @{ Part='leaf1'; Places=@('end'); Sites=$leafSites; Priors=@('none') }
+              @{ Part='leaf2'; Places=@('end'); Sites=$leafSites; Priors=@('none') }
+            )) { $stateRules[$rule.Part] = $rule }
+
+            $details['R4770:private state'] = 'state'
+            $details['R4771:private data'] = 'data'
+            $details['R4780:loopback'] = 'bind'
+            $details['R4791:invitation'] = 'publish'
+            $details['R4802:start child'] = 'spawn_err'
+            $details['R4832:unreaped child'] = 'unreaped'
+            $details['R4399:portable route'] = 'route'
+            $details['R4414:slot changed'] = 'slot'
+            $details['R4420:store sentinel'] = 'load'
+            $details['R4421:wrong store'] = 'store'
+            $details['R4602:duplicate restore'] = 'duplicate'
+            $details['R4667:initial try_lock I/O failure'] = 'first_io'
+            $details['R4501:missing terminal lock result'] = 'missing_end'
+            $details['R4505:try_lock I/O failure, not contention'] = 'lock_io'
+            $details['R4449:inbound order'] = 'order'
+            $details['R4460:claim I/O'] = 'io'
+            $details['R4705:restore did not retire'] = 'retire'
+            $details['R2599:close: ()'] = 'queue'
+            $details['R4851:unreaped reopen'] = 'reopen_retire'
+            $details['R4853:reopen timeout or loss'] = 'reopen_join'
+            $details['R4862:invitation read'] = 'read'
+            $details['R4862:invitation changed'] = 'changed'
+            $details['R4866:fixture cleanup'] = 'id_or_remove'
+
+            # Index the parent summary by exact case, not observed child count.
+            foreach ($race in 'Smoke','Release','Exhaust','Interrupt') {
+              $case = $race -ceq 'Smoke' ? 0 : 1
+              foreach ($reverse in 'false','true') {
+                if ($case -eq 0 -and $reverse -ceq 'true') { continue }
+                $key = "R4840:${case}:$race reverse=$reverse"
+                $round = $race.ToLowerInvariant() + [int]($reverse -ceq 'true')
+                $details["$key protocol=false exit=false"] = "$round/p0/e0"
+                $details["$key protocol=false exit=true"] = "$round/p0/e1"
+                $details["$key protocol=true exit=false"] = "$round/p1/e0"
+              }
+            }
+
+            for ($i = 0; $i -lt $names.Count; $i++) {
+              $name = $names[$i]
+              $expected = $childCounts[$i]
+              $lines = $rows = @()
+              $code = $global:LASTEXITCODE = $null
+              $seen = 0
+              $children = $extra = $pSite = $pDetail = $cSite = $cDetail = $root = 'unknown'
+              $state = 'unknown'
+              $fields = @()
+              $candidate = $null
+              $results[$i] = 'pending'
+              $lines = @(cargo test --locked -p ref-server --lib --target x86_64-pc-windows-msvc -- --exact $name --format pretty --color never --test-threads=2 2>$null)
+              $code = $LASTEXITCODE
+              if ($null -eq $code) { throw 'launch' }
+
+              # The parent surrounds a contiguous prefix of complete same-name children.
+              $rows = @($lines -cnotmatch '\A\z')
+              $ok = "test $name ... ok"
+              $opened = $rows.Count -gt 0 -and $rows[0].Equals($header)
+              $pos = 1
+              while ($opened -and $pos + 2 -lt $rows.Count -and $rows[$pos].Equals($header) -and
+                     $rows[$pos + 1].Equals($ok) -and $rows[$pos + 2] -cmatch $tail) {
+                $seen++
+                $pos += 3
+              }
+              $closed = $rows.Count -eq ($pos + 2) -and $rows[$pos].Equals($ok) -and $rows[-1] -cmatch $tail
+              if ($code -eq 0 -and $opened -and $seen -eq $expected -and $closed) {
+                $results[$i] = 'ok'
+                Write-Host "stage=exact name=$name result=ok exit=$code parents=1/1 children=$seen/$expected"
+                continue
+              }
+
+              $failed = $true
+              $result = 'shape'
+              if ($code -ne 0) { $result = $opened ? 'exit' : 'incomplete' }
+
+              # H/O/T and F/X are libtest lines; : S : N delimit the captured output.
+              $markers = ''
+              $starts = $ends = @()
+              $capture = "---- $name stdout ----"
+              $listedName = "    $name"
+              for ($j = $pos; $j -lt $rows.Count; $j++) {
+                $line = $rows[$j]
+                if ($line.Equals($header)) { $markers += 'H'; continue }
+                if ($line.Equals($ok)) { $markers += 'O'; continue }
+                if ($line.Equals("test $name ... FAILED")) { $markers += 'F'; $starts += $j; continue }
+                if ($line -cmatch $tail) { $markers += 'T'; continue }
+                if ($line -cmatch $failTail) { $markers += 'X'; $ends += $j; continue }
+                if ($line.Equals('failures:')) { $markers += ':'; continue }
+                if ($line.Equals($capture)) { $markers += 'S'; continue }
+                if ($line.Equals($listedName)) { $markers += 'N'; continue }
+                if ($line.Equals('test binary') -and $markers.EndsWith('F:S')) { continue }
+                if ($line -match $frame) { $markers += '?'; break }
+              }
+
+              # A truncated failure can preserve the count, never identify a process.
+              $shape = $markers -creplace 'F:S:NX','FX' -creplace 'F:(?:S(?::N?)?)?\z','F'
+              $parentOnly = $shape -cin @('', 'O', 'OT', 'F', 'FX')
+              $lastChild = $seen -lt $expected -and $shape -cin @('H', 'HF', 'HFX', 'HFXF', 'HFXFX')
+              $trusted = $opened -and $seen -le $expected -and ($parentOnly -or $lastChild)
+              if ($trusted) {
+                $children = $seen
+                $extra = $lastChild ? 'head' : 'none'
+              }
+
+              # Require D(parent) or H D(child) D(parent), with no gaps or trailing text.
+              $complete = $trusted -and $code -eq $testFailure -and $markers -cin @('F:S:NX','HF:S:NXF:S:NX')
+              $cursor = $pos + [int]$lastChild
+              $complete = $complete -and (!$lastChild -or $rows[$pos].Equals($header)) -and $ends[-1] -eq ($rows.Count - 1)
+              for ($b = 0; $complete -and $b -lt $starts.Count; $b++) {
+                $f = $starts[$b]
+                $x = $ends[$b]
+                $complete = $f -eq $cursor -and $x -ge ($f + 6) -and
+                  $rows[$f + 1].Equals('failures:') -and $rows[$f + 2].Equals($capture) -and
+                  $rows[$x - 2].Equals('failures:') -and $rows[$x - 1].Equals($listedName)
+                $cursor = $x + 1
+              }
+              if ($complete -and $lastChild) { $extra = 'failed' }
+
+              # Only a complete parent-only failure with one panic supports attribution.
+              $index = -1
+              $singles = $pairs = @()
+              if ($complete -and !$lastChild) {
+                $first = $starts[0] + 3
+                $body = $first + 1
+                $last = $ends[0] - 3
+                if ($rows[$last].Equals($note)) { $last-- }
+
+                $prefix = "\Athread '$name'(?: \([0-9]+\))? panicked at crates[\\/]server[\\/]src[\\/]"
+                $panic = $prefix + '(ops\.rs|update[\\/]resume\.rs):([1-9][0-9]*):[1-9][0-9]*:\z'
+                $length = $last - $first + 1
+                $eligible = $extra.Equals('none') -and $seen -lt $expected -and $length -in @($singleLength,$pairLength,$stateLength)
+                $leafPanic = $prefix + "ops\.rs:${leafLine}:[1-9][0-9]*:\z"
+                $marked = $eligible -and $rows[$last - 1] -cmatch $leafPanic -and $rows[$last].Equals($rootBody)
+                if ($marked -and $length -eq $singleLength) { $singles = $singleRoots }
+                if ($marked -and $length -eq $pairLength) { $pairs = $pinRoots }
+
+                $stateFrame = $marked -and $length -eq $stateLength
+                $repoDamage = $stateFrame -and $rows[$first + 1].Equals('f7-pin=state_damaged') -and
+                  $rows[$first + 2].Equals('f7-root=repo/pin')
+                if ($repoDamage -and $rows[$first].StartsWith($statePrefix, [StringComparison]::Ordinal)) {
+                  $fields = $rows[$first].Substring($statePrefix.Length).Split([char]'/', [StringSplitOptions]::None)
+                }
+
+                $cleanBody = !$marked -and $body -le $last -and
+                  !($rows[$body..$last] -match ($unexpected + '|f7-(?:pin|root|state)='))
+                if ($cleanBody -and $rows[$first] -cmatch $panic) {
+                  $file = $Matches[1].Equals('ops.rs') ? 'O' : 'R'
+                  $sites = $i -eq 1 ? $lockSites : $parentSites
+                  $index = [Array]::IndexOf($sites, $file + $Matches[2])
+                }
+              }
+
+              # Ordinal string indices select only fixed table values, never captured text.
+              if ($fields.Count -eq $fieldCount -and $stateRules.ContainsKey($fields[0]) -and $depths.ContainsKey($fields[1])) {
+                $rule = $stateRules[$fields[0]]
+                $buckets = $depths[$fields[1]]
+                $placeIndex = [Array]::IndexOf($rule.Places, $fields[1])
+                $depthIndex = [Array]::IndexOf($buckets, $fields[2])
+                $siteIndex = [Array]::IndexOf($rule.Sites, $fields[3])
+                $priorIndex = [Array]::IndexOf($rule.Priors, $fields[4])
+                $knownLocation = $placeIndex -ge 0 -and $depthIndex -ge 0
+                $knownRejection = $siteIndex -ge 0 -and $priorIndex -ge 0
+
+                # Off the drive, OtherAllow would enter mixed rather than fail at smutate.
+                $wouldMix = !$fields[1].Equals('drive') -and $fields[3].Equals('smutate') -and $fields[4].Equals('otherallow')
+                if ($knownLocation -and $knownRejection -and !$wouldMix) {
+                  $candidate = @($rule.Part, $rule.Places[$placeIndex], $buckets[$depthIndex],
+                                 $rule.Sites[$siteIndex], $rule.Priors[$priorIndex]) -join '/'
+                }
+              }
+              if ($null -ne $candidate -and $rows[$first].Equals($statePrefix + $candidate)) {
+                $state = $candidate
+                $root = 'repo/pin/state_damaged'
+              }
+
+              foreach ($single in $singles) {
+                if ($rows[$first].Equals("f7-root=$single")) { $root = $single; break }
+              }
+              foreach ($pair in $pairs) {
+                if (!$rows[$first].Equals("f7-pin=$($pair.Reason)")) { continue }
+                if (!$rows[$first + 1].Equals("f7-root=$($pair.Layer)/pin")) { continue }
+                $root = "$($pair.Layer)/pin/$($pair.Reason)"
+                break
+              }
+              if (!$root.Equals('unknown')) {
+                $pSite = $leafSite
+                $pDetail = 'root'
+              } elseif ($index -ge 0) {
+                $site = $sites[$index]
+                $message = $rows[$body]
+                $wrongCase = $site -ceq 'R4840' -and $details.ContainsKey("R4840:$(1 - $i):$message")
+                if (!$wrongCase) {
+                  $pSite = $site
+                  $key = $site -ceq 'R4840' ? "R4840:$i" : $site
+                  $pDetail = $body -eq $last ? ($details["${key}:$message"] ?? 'unknown') : 'unknown'
+                }
+              }
+
+              $results[$i] = $result
+              Write-Host "stage=exact name=$name result=$result exit=$code parents=0/1 children=$children/$expected extra=$extra pSite=$pSite pDetail=$pDetail cSite=$cSite cDetail=$cDetail root=$root state=$state"
+            }
+          } catch {
+            $failed = $true
+            $status = ''
+            if ($null -ne $code) { $status = " exit=$code" }
+            if ($stage -ne 'exact') {
+              if ($null -ne $code -and $code -ne 0) { $result = 'exit' }
+              Write-Host "stage=$stage$subject result=$result$status"
+            } elseif ($null -ne $i -and $results[$i] -eq 'pending') {
+              $results[$i] = 'incomplete'
+              Write-Host "stage=exact name=$($names[$i]) result=incomplete$status parents=0/1 children=unknown/$($childCounts[$i]) extra=unknown pSite=unknown pDetail=unknown cSite=unknown cDetail=unknown root=unknown state=unknown"
+            }
+          }
+          for ($i = 0; $i -lt $names.Count; $i++) {
+            if ($results[$i] -eq 'not-run') {
+              Write-Host "stage=exact name=$($names[$i]) result=not-run parents=0/1 children=0/$($childCounts[$i])"
+            }
+          }
+          if (!$failed -and @($results -ceq 'ok').Count -eq $names.Count) { exit 0 }
           exit 1
-
-      - name: Show failed GUI tests
-        if: failure()
-        shell: bash
-        run: |
-          tail -n 300 ctest.log > failures.txt || true
-          cat failures.txt
-          { echo '### GUI tests (${{ matrix.os }})'; echo '```'; cat failures.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
-          msg=$(head -c 60000 failures.txt)
-          msg=${msg//'%'/'%25'}; msg=${msg//$'\r'/'%0D'}; msg=${msg//$'\n'/'%0A'}
-          echo "::error title=GUI tests (${{ matrix.os }})::$msg"
-
-  # The tests of use-after-free and lifetime fixes only fail under AddressSanitizer. Debug,
-  # because the optimizer's -Wmaybe-uninitialized warnings are errors in the sanitizer build.
-  gui-sanitizers:
-    name: gui tests with ASan and UBSan
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - uses: ./.github/actions/gui-deps
-      - uses: ./.github/actions/web-install
-
-      - name: Build ref-server
-        run: |
-          cargo build -p ref-server --locked
-          echo "REF_SERVER_BIN=$PWD/target/debug/ref-server" >> "$GITHUB_ENV"
-
-      - uses: ./.github/actions/gui-build
-        with:
-          build-type: Debug
-          cache-key: ci-asan
-          cmake-args: -DREFGUI_SANITIZE=ON -DREF_SERVER=${{ env.REF_SERVER_BIN }} -DREF_GUI_REQUIRE_MERMAID=ON -DREF_GUI_REQUIRE_MATH=ON
-
-      # Any ASan, UBSan or LeakSanitizer report ends the test that hit it with an error.
-      - name: Test
-        env:
-          QT_QPA_PLATFORM: offscreen
-          REF_GUI_REQUIRE_MERMAID: "1"
-          REF_GUI_REQUIRE_MATH: "1"
-          ASAN_OPTIONS: halt_on_error=1:detect_leaks=1
-          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
-        run: |
-          export REF_STATE_DIR="$RUNNER_TEMP/ref-state" REF_DATA_DIR="$RUNNER_TEMP/ref-data"
-          export QML_IMPORT_PATH="$REF_DEPS_DIR/prefix/lib/qml"
-          ctest --test-dir "$REF_GUI_BUILD_DIR" -E '^(tst_main_window|tst_app_smoke)$' --output-on-failure --timeout 300
-          # Both tst_main_window and tst_app_smoke load Main.qml with its Qt 6.12 secondary window (FloatingBallWindow),
-          # which triggers an internal Qt QQmlPropertyCapture/QQuickWindow LSan false positive on teardown; keep ASan/UBSan enabled.
-          ASAN_OPTIONS=halt_on_error=1:detect_leaks=0 \
-            ctest --test-dir "$REF_GUI_BUILD_DIR" -R '^(tst_main_window|tst_app_smoke)$' --output-on-failure --timeout 300
