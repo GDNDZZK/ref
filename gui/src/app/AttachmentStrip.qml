@@ -49,11 +49,58 @@ ListView {
 			clip: true
 
 			Image {
+				id: photo
 				anchors.fill: parent
+				visible: false
 				source: thumb.source
 				fillMode: Image.PreserveAspectCrop
 				asynchronous: true
 				sourceSize: Qt.size(strip.scaledPx(strip.thumbSize), strip.scaledPx(strip.thumbSize))
+			}
+
+			// Item.clip is rectangular. Draw the decoded image only inside the frame's rounded path.
+			Canvas {
+				id: crop
+				readonly property real rounding: frame.radius
+
+				width: strip.scaledPx(strip.thumbSize)
+				height: width
+				transformOrigin: Item.TopLeft
+				scale: frame.width / width
+				renderTarget: Canvas.Image
+				antialiasing: true
+				smooth: true
+
+				onWidthChanged: crop.requestPaint()
+				onRoundingChanged: crop.requestPaint()
+				Component.onCompleted: crop.requestPaint()
+
+				Connections {
+					target: photo
+					function onSourceChanged() { crop.requestPaint() }
+					function onStatusChanged() { crop.requestPaint() }
+				}
+
+				onPaint: {
+					const ctx = getContext("2d")
+					ctx.setTransform(1, 0, 0, 1, 0, 0)
+					ctx.clearRect(0, 0, width, height)
+
+					const w = photo.paintedWidth
+					const h = photo.paintedHeight
+					if (photo.status !== Image.Ready || w <= 0 || h <= 0)
+						return
+
+					const s = frame.width
+					const pixelScale = width / s
+					ctx.save()
+					ctx.scale(pixelScale, pixelScale)
+					ctx.beginPath()
+					ctx.roundedRect(0, 0, s, s, rounding, rounding)
+					ctx.clip()
+					ctx.drawImage(photo, (s - w) / 2, (s - h) / 2, w, h)
+					ctx.restore()
+				}
 			}
 
 			Rectangle {
