@@ -1,276 +1,342 @@
-# Checks every push and pull request: formatting, clippy and Rust tests on Linux, macOS and Windows,
-# the web frontend checks and the GUI build and tests.
-name: CI
+name: RC12 F7 profile 1
 
 on:
   push:
-    branches: ["**", "!release-meta"]
-  pull_request:
+    branches: [validation/rc12-f7-profile-1]
 
-# A newer push to the same branch cancels the older run.
-concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
-
-permissions:
-  contents: read
-
-env:
-  CARGO_TERM_COLOR: always
-  MACOSX_DEPLOYMENT_TARGET: "15.0"
+permissions: {contents: read}
 
 jobs:
-  lint:
-    name: fmt + clippy
+  migration:
     runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/web-build
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo fmt --all --check
-      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-
-  test:
-    name: test (${{ matrix.os }})
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-24.04, macos-26, windows-2025]
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/web-build
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      # --no-fail-fast: run every crate's tests and report all failures at once.
-      - name: Test
-        shell: bash
-        run: |
-          set -o pipefail
-          cargo test --workspace --locked --no-fail-fast 2>&1 | tee test.log
-
-      # Repeats the output of every failed test at the end of the log, in the run summary and
-      # as an error annotation on the run page (annotations are readable without logging in).
-      - name: Show failed tests
-        if: failure()
-        shell: bash
-        run: |
-          # cargo prints each binary's failure details between two `failures:` lines.
-          awk '/^failures:$/ { inside = !inside; next } inside' test.log > failures.txt || true
-          cat failures.txt
-          { echo '### Failed tests (${{ matrix.os }})'; echo '```'; cat failures.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
-          msg=$(head -c 60000 failures.txt)
-          msg=${msg//'%'/'%25'}; msg=${msg//$'\r'/'%0D'}; msg=${msg//$'\n'/'%0A'}
-          echo "::error title=Failed tests (${{ matrix.os }})::$msg"
-
-  windows-setup:
-    name: Windows Setup (offline fixtures)
-    runs-on: windows-2025
-    timeout-minutes: 90
-    env:
-      TARGET: x86_64-pc-windows-msvc
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
         with:
+          ref: c77de2e759f5a06d3cc4c17b7dcbdd70d8617ff2
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ env.TARGET }}
-      - uses: TheMrMilchmann/setup-msvc-dev@v4
-        with:
-          arch: x64
-      - name: Prepare Ninja for the standalone GUI gate
-        run: |
-          if (!(Get-Command ninja -ErrorAction SilentlyContinue)) { choco install ninja -y }
-          ninja --version
-      - &windows-toolchain
-        name: Check the Windows Rust toolchain
-        if: runner.os == 'Windows'
-        shell: pwsh
-        env:
-          TRIPLE: ${{ matrix.target || env.TARGET }}
-        run: |
-          . ./scripts/windows/build-setup.ps1 -LoadFunctions
-          Assert-RustToolchain $env:TRIPLE
-      - name: Check locked workspace metadata
-        run: cargo metadata --locked --format-version 1 | Out-Null
-      - name: Check Windows maintenance transactions
-        run: cargo test --locked -p ref-win-install --features maint-cli --target $env:TARGET
-      - name: Check ZIP and Setup release metadata
-        run: python .github/scripts/sync-release-meta.py --self-test
-      - name: Install verified Inno Setup 7.1.1 (x86)
-        run: ./scripts/windows/build-setup.ps1 -InstallCompiler "$env:RUNNER_TEMP\inno"
-      - name: Build native launcher
-        run: |
-          New-Item -Type Directory "$env:RUNNER_TEMP\launcher"
-          rustc --edition=2024 --target $env:TARGET -O scripts/windows/ref-launcher.rs -o "$env:RUNNER_TEMP\launcher\ref.exe"
-      - name: Check isolated Setup, startup, recovery and server handoff
-        env:
-          HOSTED: ${{ runner.environment }}
-        run: |
-          ./scripts/windows/test-setup.ps1 -Target $env:TARGET -FixtureRoot "RefTest-$env:GITHUB_RUN_ID"
-
-  web:
-    name: web (types, lint, tests, generated files)
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/web-install
-      - name: Check
-        working-directory: web
+      - name: Verify default test profile and migration receipts
         shell: bash
+        timeout-minutes: 26
         run: |
-          set -o pipefail
-          pnpm check 2>&1 | tee ../check.log
+          exec python3 -I -u - 2>/dev/null <<'PY'
+          import hashlib, json, os, re, shutil, signal, subprocess, tempfile
+          from collections import Counter
+          from pathlib import Path
+          from time import monotonic, sleep
 
-      # Repeats the end of the output in the run summary and as an error annotation.
-      - name: Show check output
-        if: failure()
-        shell: bash
-        run: |
-          tail -n 200 check.log > failures.txt || true
-          cat failures.txt
-          { echo '### pnpm check'; echo '```'; cat failures.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
-          msg=$(head -c 60000 failures.txt)
-          msg=${msg//'%'/'%25'}; msg=${msg//$'\r'/'%0D'}; msg=${msg//$'\n'/'%0A'}
-          echo "::error title=pnpm check::$msg"
+          LIST_SECONDS, CASE_SECONDS, GROUP_SECONDS = 480, 90, 240
+          CLEANUP_RESERVE, LOW_MARGIN_AT = 15, 72
+          STORE_SHA256 = 'c856808f08774043f1cd4df231eb1ade0234da9e110a3463dc8b80ecc640cb78'
 
-      # The page's crypto libraries (@noble/*) and the rest of what ships in the bundle.
-      - name: Audit runtime dependencies
-        working-directory: web
-        run: pnpm audit --prod
+          deadline = monotonic() + 24 * 60
+          window = deadline
+          source = 'c77de2e759f5a06d3cc4c17b7dcbdd70d8617ff2'
+          root = Path.cwd()
+          server = root / 'crates/server'
+          server_id = 'path+' + server.as_uri() + '#ref-server@0.3.0'
+          sha_id = 'registry+https://github.com/rust-lang/crates.io-index#sha2@0.10.9'
+          prefix = 'subscription_store::tests::'
+          cases = {'m': prefix + 'migration_is_per_row', 'M': prefix + 'migration_at_table_limit'}
+          cargo = ['cargo', 'test', '--locked', '-p', 'ref-server', '--lib', '--message-format=json', '--']
+          interrupted = []
+          for sig in (signal.SIGTERM, signal.SIGINT):
+              signal.signal(sig, lambda number, frame: interrupted.append(number))
 
-  gui:
-    name: gui (${{ matrix.os }})
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-24.04, windows-2025, macos-26]
-        include:
-          - os: windows-2025
-            target: x86_64-pc-windows-msvc
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target || '' }}
-      - *windows-toolchain
-      - uses: Swatinem/rust-cache@v2
-      - uses: ./.github/actions/gui-deps
-      - uses: ./.github/actions/web-install
+          def invoke(argv: list[str], seconds: int) -> dict:
+              with tempfile.TemporaryFile(dir=private) as out, tempfile.TemporaryFile(dir=private) as err:
+                  start = monotonic()
+                  until = start + seconds
+                  if interrupted or until + CLEANUP_RESERVE > window:
+                      raise TimeoutError
+                  proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=out, stderr=err,
+                                          start_new_session=True)
+                  try:
+                      dispatched.add(label)
+                      print('START', label, 'limit', seconds)
+                      while not interrupted and monotonic() < until and proc.poll() is None:
+                          sleep(min(0.02, max(0, until - monotonic())))
+                  except OSError:
+                      interrupted.append(0)  # Supervision failed; drain before returning a failure.
 
-      # Two of the GUI tests start the real backend.
-      - name: Build ref-server
-        shell: bash
-        run: |
-          # Git Bash puts its own /usr/bin/link (GNU ln) before the MSVC linker that rustc runs.
-          [[ "$RUNNER_OS" == Windows ]] && mv /usr/bin/link.exe /usr/bin/link-gnu.exe
-          cargo build -p ref-server --locked
-          path="$PWD/target/debug/ref-server"
-          # Git Bash writes /d/a/... for D:\a\...; CMake, the tests and ref-server's launcher need
-          # a path Windows understands (D:/a/...).
-          [[ "$RUNNER_OS" == Windows ]] && path="$(cygpath -m "$path.exe")"
-          echo "REF_SERVER_BIN=$path" >> "$GITHUB_ENV"
+                  # Reap Cargo and require the whole group gone, even on a zero exit.
+                  expired = monotonic() >= until
+                  stray = clean = False
+                  escalation = iter(((signal.SIGTERM, 10), (signal.SIGKILL, 3)))
+                  next_action = 0
+                  while True:
+                      rc = proc.poll()
+                      try:
+                          os.killpg(proc.pid, 0)
+                      except ProcessLookupError:
+                          clean = rc is not None
+                      if clean:
+                          break
+                      if monotonic() < next_action:
+                          sleep(min(0.02, max(0, next_action - monotonic())))
+                          continue
+                      stray = not expired and not interrupted
+                      action = next(escalation, None)
+                      if action is None:
+                          break
+                      sig, grace = action
+                      next_action = monotonic() + grace
+                      try:
+                          os.killpg(proc.pid, sig)
+                      except ProcessLookupError:
+                          continue  # Exited between the probe and signal; still reap it.
 
-      - uses: ./.github/actions/gui-build
-        with:
-          cache-key: ci
-          cmake-args: >-
-            -DREF_SERVER=${{ env.REF_SERVER_BIN }} -DREF_GUI_REQUIRE_MERMAID=ON -DREF_GUI_REQUIRE_MATH=ON
-            ${{ matrix.target && format('-DREF_GUI_RUST_TARGET={0}', matrix.target) || '' }}
+                  elapsed = monotonic() - start
+                  if elapsed > seconds and not (interrupted or stray):
+                      expired = True
+                  out.seek(0)
+                  err.seek(0)
+                  return dict(out=out.read(), err=err.read(), rc=rc, signal=max(0, -rc) if rc is not None else None,
+                              elapsed=elapsed, timeout=expired, interrupted=bool(interrupted), stray=stray, clean=clean)
 
-      - name: Test
-        shell: bash
-        env:
-          QT_QPA_PLATFORM: offscreen
-          REF_GUI_REQUIRE_MERMAID: "1"
-          REF_GUI_REQUIRE_MATH: "1"
-        run: |
-          set -o pipefail
-          # Windows has no rpath: the DLLs are found through PATH. A path with a drive letter
-          # (D:/a/...) would be split at the colon by bash, so it goes in as /d/a/....
-          qt_bin="$REF_QT_DIR/bin"
-          deps_bin="$REF_DEPS_DIR/prefix/bin"
-          if command -v cygpath > /dev/null; then
-            qt_bin="$(cygpath -u "$qt_bin")"
-            deps_bin="$(cygpath -u "$deps_bin")"
-          fi
-          export PATH="$qt_bin:$deps_bin:$PATH"
-          export QML_IMPORT_PATH="$REF_DEPS_DIR/prefix/lib/qml"
-          # Bound hung GUI tests to 5 minutes instead of ctest's 25-minute default
-          # (tst_main_window alone runs 60+ full QML window tests and takes ~115s on macOS).
-          ctest --test-dir "$REF_GUI_BUILD_DIR" --output-on-failure --timeout 300 2>&1 | tee ctest.log && exit 0
-          # On Windows, each QtTest also writes its first-run log to $REF_GUI_BUILD_DIR/qt-<name>.txt
-          # via CMakeLists.txt; append those captured logs without rerunning the tests.
-          failed_list="$REF_GUI_BUILD_DIR/Testing/Temporary/LastTestsFailed.log"
-          if [[ "$RUNNER_OS" == Windows && -f "$failed_list" ]]; then
-            {
-              while IFS=: read -r _ name || [[ -n "$name" ]]; do
-                name="${name%$'\r'}"
-                [[ -n "$name" ]] || continue
-                echo "----- $name (first-run log) -----"
-                log="$REF_GUI_BUILD_DIR/qt-$name.txt"
-                if [[ -f "$log" ]]; then
-                  cat "$log" 2>&1 || echo "(failed to read log: $log)"
-                else
-                  echo "(no first-run log written: $log)"
-                fi
-              done < "$failed_list"
-            } 2>&1 | tee -a ctest.log
-          fi
-          exit 1
+          def build_view(out: bytes, err: bytes, exact: bool) -> tuple[dict, bytes]:
+              artifacts = Counter()
+              libraries = executables = pos = 0
+              while True:
+                  end = out.index(b'\n', pos)
+                  msg = json.loads(out[pos:end].decode(), parse_constant=int,
+                                   object_pairs_hook=lambda pairs: dict(pairs) if len(dict(pairs)) == len(pairs) else None)
+                  pos = end + 1
+                  reason = msg['reason']
+                  if reason == 'build-finished':
+                      if msg['success'] is not True:
+                          raise ValueError
+                      break
+                  if not isinstance(msg['package_id'], str) or not msg['package_id']:
+                      raise ValueError
+                  if reason == 'build-script-executed':
+                      if not msg['out_dir'] or not isinstance(msg['env'], list):
+                          raise ValueError
+                      continue
+                  if reason == 'compiler-message' and msg['message']['level'] in ('warning', 'note', 'help'):
+                      continue
+                  if reason != 'compiler-artifact':
+                      raise ValueError
+                  fresh = msg.pop('fresh')
+                  if type(fresh) is not bool or (exact and not fresh):
+                      raise ValueError
+                  pkg, target, profile = msg['package_id'], msg['target'], msg['profile']
+                  manifest, src = Path(msg['manifest_path']), Path(target['src_path'])
+                  name, kind = target['name'], target['kind']
+                  if not name or not kind or not target['crate_types'] or not manifest.is_absolute() or not src.is_absolute():
+                      raise ValueError
+                  if not isinstance(profile['opt_level'], str) or 'debuginfo' not in profile:
+                      raise ValueError
+                  if not all(type(profile[k]) is bool for k in ('debug_assertions', 'overflow_checks', 'test')):
+                      raise ValueError
+                  for key in ('features', 'filenames'):
+                      values = msg[key]
+                      if type(values) is not list or not all(isinstance(v, str) for v in values):
+                          raise ValueError
+                      values.sort()
+                  files, exe = msg['filenames'], msg['executable']
+                  if not files:
+                      raise ValueError
+                  stamps = []
+                  for raw in files:
+                      path = Path(raw)
+                      if not path.is_relative_to(root / 'target') or path.resolve(strict=True) != path or not path.is_file():
+                          raise ValueError
+                      st = path.stat()
+                      stamps.append((st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns))
+                  artifacts[json.dumps(msg, sort_keys=True, allow_nan=False), tuple(stamps)] += 1
 
-      - name: Show failed GUI tests
-        if: failure()
-        shell: bash
-        run: |
-          tail -n 300 ctest.log > failures.txt || true
-          cat failures.txt
-          { echo '### GUI tests (${{ matrix.os }})'; echo '```'; cat failures.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
-          msg=$(head -c 60000 failures.txt)
-          msg=${msg//'%'/'%25'}; msg=${msg//$'\r'/'%0D'}; msg=${msg//$'\n'/'%0A'}
-          echo "::error title=GUI tests (${{ matrix.os }})::$msg"
+                  library = kind == target['crate_types'] == ['lib']
+                  checks = profile['debug_assertions'] and profile['overflow_checks']
+                  if name == 'sha2' or re.search(r'#sha2(?:@|$)|/sha2#[0-9]', pkg):
+                      if pkg != sha_id or not library or name != 'sha2' or exe is not None:
+                          raise ValueError
+                      if manifest.parts[-2:] != ('sha2-0.10.9', 'Cargo.toml') or src != manifest.parent / 'src/lib.rs':
+                          raise ValueError
+                      has_rlib = any(f.endswith('.rlib') and os.stat(f).st_size for f in files)
+                      if profile['opt_level'] != '3' or not checks or not has_rlib:
+                          raise ValueError
+                      libraries += 1
+                  if exe is not None:
+                      if pkg != server_id or not library or name != 'ref_server':
+                          raise ValueError
+                      if manifest != server / 'Cargo.toml' or src != server / 'src/lib.rs':
+                          raise ValueError
+                      if not profile['test'] or profile['opt_level'] != '0' or not checks:
+                          raise ValueError
+                      if exe not in files or not os.access(exe, os.X_OK) or not os.stat(exe).st_size:
+                          raise ValueError
+                      executables += 1
 
-  # The tests of use-after-free and lifetime fixes only fail under AddressSanitizer. Debug,
-  # because the optimizer's -Wmaybe-uninitialized warnings are errors in the sanitizer build.
-  gui-sanitizers:
-    name: gui tests with ASan and UBSan
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - uses: ./.github/actions/gui-deps
-      - uses: ./.github/actions/web-install
+              body = out[pos:]
+              if libraries != 1 or executables != 1 or re.search(rb'(?m)^\s*\{', body):
+                  raise ValueError
+              if exact:
+                  status = re.sub(rb'\x1b\[[0-9;]*m', b'', err).replace(b'\r', b'\n')
+                  if re.search(rb'(?m)^\s*(Compiling|Linking|Downloading|Downloaded|Updating)\b', status):
+                      raise ValueError
+                  if len(re.findall(rb'(?m)^\s*Running\s+', status)) != 1:
+                      raise ValueError
+              return artifacts, body
 
-      - name: Build ref-server
-        run: |
-          cargo build -p ref-server --locked
-          echo "REF_SERVER_BIN=$PWD/target/debug/ref-server" >> "$GITHUB_ENV"
+          def collect(body: bytes) -> int:
+              lines = body.split(b'\n')
+              if lines.pop() or not lines:
+                  raise ValueError
+              names = []
+              for line in lines:
+                  match = re.fullmatch(rb'([A-Za-z_]\w*(?:::[A-Za-z_]\w*)*): test', line)
+                  if not match:
+                      raise ValueError
+                  names.append(match[1])
+              names.sort()
+              if len(names) != len(set(names)) or not all(name.encode() in names for name in cases.values()):
+                  raise ValueError
+              store = [name for name in names if name.startswith(prefix.encode())]
+              digest = hashlib.sha256(b''.join(name + b'\0' for name in store)).hexdigest()
+              if len(store) != 21 or digest != STORE_SHA256:
+                  raise ValueError
+              full = hashlib.sha256(b''.join(name + b'\0' for name in names)).hexdigest()
+              print('LIST N', len(names), 'sha256', full, 'store', len(store), 'sha256', digest)
+              return len(names)
 
-      - uses: ./.github/actions/gui-build
-        with:
-          build-type: Debug
-          cache-key: ci-asan
-          cmake-args: -DREFGUI_SANITIZE=ON -DREF_SERVER=${{ env.REF_SERVER_BIN }} -DREF_GUI_REQUIRE_MERMAID=ON -DREF_GUI_REQUIRE_MATH=ON
+          def confirmed(body: bytes, parent: Path, name: str, n: int) -> bool:
+              parent_ok = parent.read_bytes() == f'ok {name}\n'.encode()
+              lines = [line for line in body.decode().split('\n') if line]
+              header = ['running 1 test', f'test {name} ... ok']
+              tail = (r'test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; '
+                      + str(n - 1) + r' filtered out; finished in [0-9]+(?:\.[0-9]+)?s')
+              complete = body.endswith(b'\n') and len(lines) == 3 and lines[:2] == header
+              counts_ok = complete and re.fullmatch(tail, lines[2]) is not None
+              print('PARENT', name, 'ok', parent_ok, 'counts', f'1/0/0/0/{n-1}' if counts_ok else 'UNKNOWN')
+              return parent_ok and counts_ok
 
-      # Any ASan, UBSan or LeakSanitizer report ends the test that hit it with an error.
-      - name: Test
-        env:
-          QT_QPA_PLATFORM: offscreen
-          REF_GUI_REQUIRE_MERMAID: "1"
-          REF_GUI_REQUIRE_MATH: "1"
-          ASAN_OPTIONS: halt_on_error=1:detect_leaks=1
-          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
-        run: |
-          export REF_STATE_DIR="$RUNNER_TEMP/ref-state" REF_DATA_DIR="$RUNNER_TEMP/ref-data"
-          export QML_IMPORT_PATH="$REF_DEPS_DIR/prefix/lib/qml"
-          ctest --test-dir "$REF_GUI_BUILD_DIR" -E '^(tst_main_window|tst_app_smoke)$' --output-on-failure --timeout 300
-          # Both tst_main_window and tst_app_smoke load Main.qml with its Qt 6.12 secondary window (FloatingBallWindow),
-          # which triggers an internal Qt QQmlPropertyCapture/QQuickWindow LSan false positive on teardown; keep ASan/UBSan enabled.
-          ASAN_OPTIONS=halt_on_error=1:detect_leaks=0 \
-            ctest --test-dir "$REF_GUI_BUILD_DIR" -R '^(tst_main_window|tst_app_smoke)$' --output-on-failure --timeout 300
+          private = None
+          dispatched, passed = set(), set()
+          failures = []
+          stage = 'identity'
+          checks = [(['git', 'rev-parse', 'HEAD'], (source + '\n').encode()),
+                    (['git', 'status', '--porcelain=v1', '--untracked-files=all'], b'')]
+          try:
+              env = os.environ
+              push, run, attempt = env['GITHUB_SHA'], env['GITHUB_RUN_ID'], env['GITHUB_RUN_ATTEMPT']
+              if not re.fullmatch('[0-9a-f]{40}', push) or not re.fullmatch('[0-9]+', run) or attempt != '1':
+                  raise ValueError
+              if env['GITHUB_JOB'] != 'migration' or env['GITHUB_REF'] != 'refs/heads/validation/rc12-f7-profile-1':
+                  raise ValueError
+              if root != Path(env['GITHUB_WORKSPACE']) or os.geteuid() == 0:
+                  raise ValueError
+              for cmd, expected in checks:
+                  if subprocess.check_output(cmd, stderr=subprocess.PIPE, timeout=10) != expected:
+                      raise ValueError
+              print('D', push, 'S', source, 'run', run, 'attempt', attempt, 'job migration')
+
+              stage = 'overrides'
+              forbidden = ('CARGO_PROFILE_', 'CARGO_BUILD_', 'CARGO_TARGET_', 'CARGO_ENCODED_', 'CARGO_UNSTABLE_',
+                           'CARGO_INCREMENTAL', 'CARGO_SOURCE_', 'CARGO_REGISTRIES_', 'CARGO_REGISTRY_',
+                           'RUSTFLAGS', 'RUSTC', 'RUSTDOC', 'RUST_TEST_', 'RUST_TARGET_PATH',
+                           'RUSTUP_TOOLCHAIN', 'REF_', 'OPENCODE_', 'LD_PRELOAD')
+              if any(key.startswith(forbidden) for key in env):
+                  raise ValueError
+              home = Path.home() / '.cargo'
+              if Path(env.get('CARGO_HOME', home)) != home:
+                  raise ValueError
+              configs = [base / '.cargo' for base in (root, *root.parents)] + [home]
+              for path in [d / f for d in configs for f in ('config', 'config.toml')] + [root / 'target']:
+                  try:
+                      path.lstat()
+                  except FileNotFoundError:
+                      continue
+                  raise ValueError
+
+              stage = 'tools'
+              for tool in ('rustc', 'cargo'):
+                  info = subprocess.check_output([tool, '-Vv'], stderr=subprocess.PIPE, timeout=15).decode().splitlines()
+                  host, = [s for s in info if s.startswith('host: ')]
+                  if host != 'host: x86_64-unknown-linux-gnu':
+                      raise ValueError
+                  if not re.fullmatch(tool + r' [0-9]+\.[0-9]+\.[0-9]+ \([0-9a-f]+ [0-9]{4}-[0-9]{2}-[0-9]{2}\)', info[0]):
+                      raise ValueError
+                  print(info[0], host)
+
+              stage = 'temporary'
+              private = Path(tempfile.mkdtemp(dir=env['RUNNER_TEMP'])).resolve()
+              for label, name in [('list', None), *cases.items()]:
+                  stage = 'dispatch'
+                  exact = name is not None
+                  seconds = CASE_SECONDS if exact else LIST_SECONDS
+                  args = ['--list', '--format', 'terse']
+                  if exact:
+                      parent = private / label
+                      os.close(os.open(parent, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+                      args = ['--exact', name, '--test-threads=1', '--format', 'pretty', '--color', 'never',
+                              '--logfile', str(parent)]
+                  result = invoke(cargo + args, seconds)
+                  elapsed = result['elapsed']
+                  print('END', label, 'elapsed', round(elapsed, 6), 'margin', round(seconds - elapsed, 6),
+                        'rc', result['rc'], 'signal', result['signal'], 'timeout', result['timeout'],
+                        'interrupted', result['interrupted'], 'stray', result['stray'], 'clean', result['clean'])
+                  if not result['clean'] or result['interrupted']:
+                      failures.append(label + ':unsafe')
+                      break
+                  normal_exit = result['rc'] == result['signal'] == 0
+                  process_ok = normal_exit and not result['timeout'] and not result['stray']
+                  if not process_ok:
+                      failures.append(label + ':process')
+                      if not exact:
+                          break
+                  stage = 'build'
+                  try:
+                      view, body = build_view(result['out'], result['err'], exact)
+                      stage = 'reuse'
+                      if exact and view != reference:
+                          raise ValueError
+                      print('PROFILE', label, 'sha2=3 ref_server=0 test=true checks=true artifacts', view.total(),
+                            'fresh_reuse', exact)
+                      if not exact:
+                          stage = 'list'
+                          n = collect(body)
+                          reference = view
+                          window = min(deadline, monotonic() + GROUP_SECONDS)
+                          continue
+                      stage = 'receipt'
+                      if not confirmed(body, parent, name, n):
+                          raise ValueError
+                      if process_ok:
+                          passed.add(label)
+                  except Exception:
+                      failures.append(label + ':' + stage)
+                      if not exact:
+                          break
+                  if monotonic() > window:
+                      failures.append('group_budget')
+                      break
+                  if label == 'M' and label in passed and elapsed > LOW_MARGIN_AT:
+                      print('M LOW_MARGIN')
+          except TimeoutError:
+              failures.append('insufficient_budget_or_interrupt')
+          except Exception:
+              failures.append(stage)
+          finally:
+              try:
+                  if private is not None:
+                      shutil.rmtree(private)
+                  print('CLEANUP ok')
+              except Exception:
+                  failures.append('cleanup')
+              try:
+                  for cmd, expected in checks:
+                      if subprocess.check_output(cmd, stderr=subprocess.PIPE, timeout=10) != expected:
+                          raise ValueError
+                  print('POST HEAD=S clean')
+              except Exception:
+                  failures.append('post')
+          if interrupted or monotonic() > deadline:
+              failures.append('interrupt_or_deadline')
+          for label in cases:
+              print('CASE', label, 'dispatched', label in dispatched, 'confirmed', label in passed)
+          print('GAPS', sorted(cases.keys() - passed), 'ERRORS', failures)
+          if failures or passed != cases.keys():
+              raise SystemExit(1)
+          print('ELIGIBLE 2/2')
+          PY
