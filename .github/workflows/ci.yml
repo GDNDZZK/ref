@@ -1,276 +1,460 @@
-# Checks every push and pull request: formatting, clippy and Rust tests on Linux, macOS and Windows,
-# the web frontend checks and the GUI build and tests.
-name: CI
-
+name: RC12 F7 Windows Portable Temp Peer 1
 on:
   push:
-    branches: ["**", "!release-meta"]
-  pull_request:
-
-# A newer push to the same branch cancels the older run.
-concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
-
+    branches: [validation/rc12-win-f7-portable-temp-peer-1]
 permissions:
   contents: read
-
-env:
-  CARGO_TERM_COLOR: always
-  MACOSX_DEPLOYMENT_TARGET: "15.0"
+concurrency:
+  group: rc12-f7-portable-temp-peer-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
-  lint:
-    name: fmt + clippy
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/web-build
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo fmt --all --check
-      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-
-  test:
-    name: test (${{ matrix.os }})
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-24.04, macos-26, windows-2025]
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/web-build
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      # --no-fail-fast: run every crate's tests and report all failures at once.
-      - name: Test
-        shell: bash
-        run: |
-          set -o pipefail
-          cargo test --workspace --locked --no-fail-fast 2>&1 | tee test.log
-
-      # Repeats the output of every failed test at the end of the log, in the run summary and
-      # as an error annotation on the run page (annotations are readable without logging in).
-      - name: Show failed tests
-        if: failure()
-        shell: bash
-        run: |
-          # cargo prints each binary's failure details between two `failures:` lines.
-          awk '/^failures:$/ { inside = !inside; next } inside' test.log > failures.txt || true
-          cat failures.txt
-          { echo '### Failed tests (${{ matrix.os }})'; echo '```'; cat failures.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
-          msg=$(head -c 60000 failures.txt)
-          msg=${msg//'%'/'%25'}; msg=${msg//$'\r'/'%0D'}; msg=${msg//$'\n'/'%0A'}
-          echo "::error title=Failed tests (${{ matrix.os }})::$msg"
-
-  windows-setup:
-    name: Windows Setup (offline fixtures)
+  windows-portable-temp-peer:
+    if: github.repository == 'GDNDZZK/ref' && github.event_name == 'push' && github.ref_type == 'branch' && github.ref == 'refs/heads/validation/rc12-win-f7-portable-temp-peer-1' && github.event.created == true && github.event.deleted == false && github.event.forced == false && github.run_attempt == '1'
     runs-on: windows-2025
-    timeout-minutes: 90
-    env:
-      TARGET: x86_64-pc-windows-msvc
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
         with:
+          ref: e6297c906739604209358acff8158259198b65a9
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ env.TARGET }}
-      - uses: TheMrMilchmann/setup-msvc-dev@v4
-        with:
-          arch: x64
-      - name: Prepare Ninja for the standalone GUI gate
-        run: |
-          if (!(Get-Command ninja -ErrorAction SilentlyContinue)) { choco install ninja -y }
-          ninja --version
-      - &windows-toolchain
-        name: Check the Windows Rust toolchain
-        if: runner.os == 'Windows'
+      - name: Verify Windows portable peer frames from temporary checkout
         shell: pwsh
-        env:
-          TRIPLE: ${{ matrix.target || env.TARGET }}
-        run: |
-          . ./scripts/windows/build-setup.ps1 -LoadFunctions
-          Assert-RustToolchain $env:TRIPLE
-      - name: Check locked workspace metadata
-        run: cargo metadata --locked --format-version 1 | Out-Null
-      - name: Check Windows maintenance transactions
-        run: cargo test --locked -p ref-win-install --features maint-cli --target $env:TARGET
-      - name: Check ZIP and Setup release metadata
-        run: python .github/scripts/sync-release-meta.py --self-test
-      - name: Install verified Inno Setup 7.1.1 (x86)
-        run: ./scripts/windows/build-setup.ps1 -InstallCompiler "$env:RUNNER_TEMP\inno"
-      - name: Build native launcher
-        run: |
-          New-Item -Type Directory "$env:RUNNER_TEMP\launcher"
-          rustc --edition=2024 --target $env:TARGET -O scripts/windows/ref-launcher.rs -o "$env:RUNNER_TEMP\launcher\ref.exe"
-      - name: Check isolated Setup, startup, recovery and server handoff
         env:
           HOSTED: ${{ runner.environment }}
         run: |
-          ./scripts/windows/test-setup.ps1 -Target $env:TARGET -FixtureRoot "RefTest-$env:GITHUB_RUN_ID"
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          [string[]]$names = @(
+            'update::resume::tests::portable_processes_have_one_winner'
+            'update::resume::tests::portable_processes_contend_on_claim_lock'
+          )
+          [int[]]$childCounts = @(1,6)
+          $results = @('not-run') * $names.Count
+          $failed = $pushed = $false
+          $stage = 'source'
+          $code = $guard = $null
+          $tools = @{}
+          $detail = ''
+          $S = 'e6297c906739604209358acff8158259198b65a9'
+          $tree = 'ee99f81e10916068cdc6d9ad3b60fcd49cfb9d3c'
+          $A = $env:GITHUB_WORKSPACE
+          $blocked = '^(GIT_|CARGO_(BUILD_|TARGET_|PROFILE_|ENCODED_|INCREMENTAL|UNSTABLE_|TEST_|ALIAS_)|' +
+            'RUST(C|FLAGS|DOC|UP_TOOLCHAIN|_TARGET_PATH|_TEST_|_MIN_STACK|_BACKTRACE)|REF_(SETUP_FIXTURE|RELEASE_TARGET)|' +
+            '(?:HOST_|TARGET_)?(?:CC|CXX|CFLAGS|CXXFLAGS|LDFLAGS|AR|CL|_CL_)(?:_|$))'
 
-  web:
-    name: web (types, lint, tests, generated files)
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/web-install
-      - name: Check
-        working-directory: web
-        shell: bash
-        run: |
-          set -o pipefail
-          pnpm check 2>&1 | tee ../check.log
+          function Native($exe) {
+            $script:code = $global:LASTEXITCODE = $null
+            $out = @(& ($tools[$exe]) @args 2>$null)
+            $script:code = $LASTEXITCODE
+            if ($script:code -ne 0) { throw 'native' }
+            $script:code = $null
+            $out
+          }
+          function Absent($path) {
+            try { $null = [IO.File]::GetAttributes($path) }
+            catch [IO.FileNotFoundException], [IO.DirectoryNotFoundException] { return }
+            throw 'exists'
+          }
+          function Assert-CargoConfig([string]$Root) {
+            $folders = @($env:CARGO_HOME ?? "$HOME\.cargo")
+            for ($dir = [IO.DirectoryInfo]::new($Root); $dir; $dir = $dir.Parent) {
+              $folders += Join-Path $dir.FullName '.cargo'
+              Absent (Join-Path $dir.FullName rust-toolchain)
+              Absent (Join-Path $dir.FullName rust-toolchain.toml)
+            }
+            foreach ($folder in $folders) {
+              if (![IO.Path]::IsPathFullyQualified($folder)) { throw 'home' }
+              Absent "$folder\config"
+              Absent "$folder\config.toml"
+            }
+          }
+          function Assert-Source([string]$Root,[bool]$Built) {
+            Assert-CargoConfig $Root
+            $git = @('git.exe','-C',$Root)
+            $common = "$A\.git"
+            $main = $Root.Equals($A)
+            $keys = @(Native @git config --name-only --list)
+            if ($keys -match '^(core\.(worktree|hookspath|fsmonitor)|extensions\.partialclone|remote\..*\.promisor)$' -or
+                @(Native @git replace -l).Count) { throw 'config' }
+            if ($keys -contains 'core.sparsecheckout' -and !(Native @git config --bool core.sparsecheckout).Equals('false')) { throw 'sparse' }
+            $info = @(Native @git rev-parse --path-format=absolute --show-toplevel --git-common-dir --absolute-git-dir --git-path index HEAD 'HEAD^{tree}') -replace '/','\'
+            if ($info.Count -ne 6 -or !$info[0].Equals($Root) -or !$info[1].Equals($common) -or
+                !$info[3].Equals("$($info[2])\index") -or !$info[4].Equals($S) -or !$info[5].Equals($tree)) { throw 'identity' }
+            if ($main) {
+              if (!$info[2].Equals($common)) { throw 'main' }
+              foreach ($file in 'info\grafts','info\attributes','objects\info\alternates','objects\info\http-alternates') { Absent "$common\$file" }
+              $objects = @(Native @git rev-list --objects --no-object-names --missing=print -1 $S)
+              if ($objects.Count -lt 2 -or @($objects -cnotmatch '\A[0-9a-f]{40}\z').Count) { throw 'object' }
+            } elseif (!$info[2].Equals("$common\worktrees\$([IO.Path]::GetFileName($Root))") -or
+                      !(Native @git rev-parse --abbrev-ref HEAD).Equals('HEAD')) { throw 'linked' }
+            $exclude = @()
+            if ($Built) {
+              if ($main -or ([IO.File]::GetAttributes("$Root\target") -band 0x410) -ne 0x10) { throw 'target' }
+              $exclude = @(':(top,exclude)target')
+            } else { Absent "$Root\target" }
+            if (@(Native @git status --porcelain=v1 --untracked-files=all --ignored=matching '--' @exclude).Count) { throw 'dirty' }
+            $files = @(Native @git ls-tree -r --full-tree $S)
+            $index = @(Native @git ls-files -v --stage)
+            if ($files.Count -ne 1889 -or $index.Count -ne $files.Count -or @($files -cmatch '^100755 ').Count -ne 15) { throw 'count' }
+            foreach ($entry in @(
+              'af709fed0d672f7a76ace6ff687f76ac09f4dcc6 Cargo.lock'
+              'd42d600640df4deadf9ef834ab2e3cf6561ae89b crates/server/src/ops.rs'
+              '8c6685616b776edce37579614c3b6486e79971d6 crates/server/src/update/resume.rs'
+              '5f5bba52c310b7f03dbf52aaa5fedcda687175e7 .github/workflows/ci.yml'
+            )) {
+              if ($files -cnotcontains ("100644 blob " + $entry.Replace(' ',"`t"))) { throw 'blob' }
+            }
+            $dirs = [Collections.Generic.HashSet[string]]::new()
+            for ($j = 0; $j -lt $files.Count; $j++) {
+              if ($files[$j] -cnotmatch '\A(100644|100755) blob ([0-9a-f]{40})\t([-a-zA-Z0-9_./@+~]+)\z') { throw 'entry' }
+              $path = $Matches[3]
+              if (!$index[$j].Equals("H $($Matches[1]) $($Matches[2]) 0`t$path")) { throw 'index' }
+              $item = [IO.FileInfo]::new("$Root\$path")
+              if (!$item.Exists -or ($item.Attributes -band 0x400)) { throw 'file' }
+              for ($dir = $item.Directory; $dir -and $dirs.Add($dir.FullName); $dir = $dir.Parent) {
+                if (!$dir.Exists -or ($dir.Attributes -band 0x400)) { throw 'dir' }
+              }
+              if ($main) { continue }
+              # Compare expanded bytes: Git's line-ending policy need not be uniform.
+              $hash = foreach ($base in $A,$Root) {
+                $stream = [IO.File]::OpenRead("$base\$path")
+                try { [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($stream)) }
+                finally { $stream.Dispose() }
+              }
+              if (!$hash[0].Equals($hash[1])) { throw 'bytes' }
+            }
+          }
+          try {
+            if (!$PWD.Path.Equals($A)) { throw 'workspace' }
+            foreach ($rootIndex in 0,1) {
+              $stage = 'source'
+              if ($env:HOSTED -cne 'github-hosted' -or !$IsWindows -or
+                  [Runtime.InteropServices.RuntimeInformation]::OSArchitecture -ne 'X64' -or
+                  [Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture -ne 'X64' -or
+                  !$env:GITHUB_REF.Equals('refs/heads/validation/rc12-win-f7-portable-temp-peer-1')) { throw 'platform' }
+              if ([Environment]::GetEnvironmentVariables().Keys -match $blocked) { throw 'override' }
+              foreach ($tool in 'git.exe','rustc.exe','cargo.exe') {
+                $path = (Get-Command $tool -CommandType Application | Select-Object -First 1).Source
+                if (!$rootIndex) { $tools[$tool] = $path }
+                if (!$tools[$tool].Equals($path) -or $path.StartsWith("$($PWD.Path)\",'OrdinalIgnoreCase')) { throw 'tool' }
+              }
+              $cwd = @(Native git.exe rev-parse --show-toplevel)
+              if ($cwd.Count -ne 1 -or !$cwd[0].Replace('/','\').Equals($PWD.Path)) { throw 'cwd' }
+              Assert-Source $A $false
+              if ($rootIndex) { Assert-Source $B $false }
+              Write-Host 'stage=source result=ok'
 
-      # Repeats the end of the output in the run summary and as an error annotation.
-      - name: Show check output
-        if: failure()
-        shell: bash
-        run: |
-          tail -n 200 check.log > failures.txt || true
-          cat failures.txt
-          { echo '### pnpm check'; echo '```'; cat failures.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
-          msg=$(head -c 60000 failures.txt)
-          msg=${msg//'%'/'%25'}; msg=${msg//$'\r'/'%0D'}; msg=${msg//$'\n'/'%0A'}
-          echo "::error title=pnpm check::$msg"
+              $stage = 'toolchain'
+              $rust = @(Native rustc.exe -vV)
+              $hosts = @($rust -cmatch '\Ahost:')
+              if ($hosts.Count -ne 1 -or !$hosts[0].Equals('host: x86_64-pc-windows-msvc')) { throw 'host' }
+              $version = ' ([0-9]+\.[0-9]+\.[0-9]+) \([0-9a-f]+ [0-9]{4}-[0-9]{2}-[0-9]{2}\)\z'
+              if ($rust[0] -cnotmatch "\Arustc$version") { throw 'rustc' }
+              $rustc = $Matches[1]
+              $cargo = @(Native cargo.exe --version)
+              if ($cargo.Count -ne 1 -or $cargo[0] -cnotmatch "\Acargo$version") { throw 'cargo' }
+              Write-Host "stage=toolchain result=ok exit=0 platform=github-hosted/Windows/X64 sha=$S tree=$tree rustc=$rustc cargo=$($Matches[1])"
+              if ($rootIndex) { break }
 
-      # The page's crypto libraries (@noble/*) and the rest of what ships in the bundle.
-      - name: Audit runtime dependencies
-        working-directory: web
-        run: pnpm audit --prod
+              $stage = 'temp'
+              Add-Type -TypeDefinition @'
+          using System;
+          using System.Collections.Generic;
+          using System.IO;
+          using System.Runtime.InteropServices;
+          using System.Security.AccessControl;
+          using System.Security.Principal;
+          using System.Text.RegularExpressions;
+          using Microsoft.Win32.SafeHandles;
 
-  gui:
-    name: gui (${{ matrix.os }})
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-24.04, windows-2025, macos-26]
-        include:
-          - os: windows-2025
-            target: x86_64-pc-windows-msvc
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target || '' }}
-      - *windows-toolchain
-      - uses: Swatinem/rust-cache@v2
-      - uses: ./.github/actions/gui-deps
-      - uses: ./.github/actions/web-install
+          public sealed class TempCheckout : IDisposable {
+            [StructLayout(LayoutKind.Explicit, Size=52)]
+            struct FileInfoNative {
+              [FieldOffset(0)] public uint Attributes;
+              [FieldOffset(28)] public uint Volume;
+              [FieldOffset(40)] public uint Links;
+              [FieldOffset(44)] public uint High;
+              [FieldOffset(48)] public uint Low;
+            }
+            [DllImport("kernel32", CharSet=CharSet.Unicode, ExactSpelling=true)]
+            static extern SafeFileHandle CreateFileW(string path,uint access,FileShare share,IntPtr security,FileMode mode,uint flags,IntPtr template);
+            [DllImport("kernel32", CharSet=CharSet.Unicode, ExactSpelling=true)]
+            static extern bool CreateDirectoryW(string path,IntPtr security);
+            [DllImport("kernel32")]
+            static extern bool GetFileInformationByHandle(SafeFileHandle h,out FileInfoNative info);
+            [DllImport("kernel32", CharSet=CharSet.Unicode, ExactSpelling=true)]
+            static extern uint GetFinalPathNameByHandleW(SafeFileHandle h,[Out] char[] name,uint capacity,uint flags);
+            [DllImport("advapi32", CharSet=CharSet.Unicode, ExactSpelling=true, SetLastError=true)]
+            static extern bool GetFileSecurityW(string path,uint request,[Out] byte[] data,uint size,out uint needed);
 
-      # Two of the GUI tests start the real backend.
-      - name: Build ref-server
-        shell: bash
-        run: |
-          # Git Bash puts its own /usr/bin/link (GNU ln) before the MSVC linker that rustc runs.
-          [[ "$RUNNER_OS" == Windows ]] && mv /usr/bin/link.exe /usr/bin/link-gnu.exe
-          cargo build -p ref-server --locked
-          path="$PWD/target/debug/ref-server"
-          # Git Bash writes /d/a/... for D:\a\...; CMake, the tests and ref-server's launcher need
-          # a path Windows understands (D:/a/...).
-          [[ "$RUNNER_OS" == Windows ]] && path="$(cygpath -m "$path.exe")"
-          echo "REF_SERVER_BIN=$path" >> "$GITHUB_ENV"
+            readonly List<(SafeFileHandle handle,(uint volume,ulong index,string name) id)> pins = new();
+            public string Root { get; }
+            static void Need(bool ok) { if (!ok) throw new IOException(); }
+            static string[] Parts(string path) {
+              Need(path.Length < 260 && Regex.IsMatch(path, @"\A[A-Z]:\\"));
+              if (path.Length == 3) return new[]{path};
+              var parts = path.Substring(2).Split('\\');
+              parts[0] = path.Substring(0,3);
+              for (int i=1; i<parts.Length; i++) {
+                Need(Regex.IsMatch(parts[i], @"\A[-a-zA-Z0-9_~. ]+(?<![. ])\z") &&
+                  !Regex.IsMatch(parts[i], @"\A(?i:con|prn|aux|nul|com[0-9]|lpt[0-9]) *(\.|\z)"));
+              }
+              return parts;
+            }
+            const uint ListAndReadAttributes=0x81, BackupNoFollow=0x02200000;
+            static SafeFileHandle Open(string path) => CreateFileW(path,ListAndReadAttributes,FileShare.ReadWrite,
+              IntPtr.Zero,FileMode.Open,BackupNoFollow,IntPtr.Zero);
+            static (uint volume,ulong index,string name) Inspect(SafeFileHandle h) {
+              Need(!h.IsInvalid);
+              Need(GetFileInformationByHandle(h,out var f));
+              const uint dir=16, reparse=0x400, device=0x40, offline=0x1000, recall=0x40000|0x400000;
+              ulong index = ((ulong)f.High << 32) | f.Low;
+              Need((f.Attributes & (dir|reparse|device|offline|recall)) == dir && f.Volume != 0 && index != 0);
+              var buf = new char[32768];
+              uint n = GetFinalPathNameByHandleW(h,buf,(uint)buf.Length,0);
+              Need(n>0 && n<buf.Length);
+              var name = new string(buf,0,(int)n);
+              Need(name.StartsWith(@"\\?\",StringComparison.Ordinal));
+              return (f.Volume,index,name.Substring(4));
+            }
+            static void RequirePrivate(string path) {
+              const uint ownerDacl = 5;
+              const int insufficientBuffer = 122;
+              Need(!GetFileSecurityW(path,ownerDacl,null,0,out uint n) && Marshal.GetLastWin32Error()==insufficientBuffer && n>0);
+              var data = new byte[n];
+              Need(GetFileSecurityW(path,ownerDacl,data,n,out var used) && used==n);
+              var sd = new RawSecurityDescriptor(data,0);
+              using var user = WindowsIdentity.GetCurrent();
+              bool Trusted(SecurityIdentifier sid) => sid.Equals(user.User) || sid.Value is "S-1-5-18" or "S-1-5-32-544";
+              Need(Trusted(sd.Owner) && sd.DiscretionaryAcl != null && sd.ControlFlags.HasFlag(ControlFlags.DiscretionaryAclPresent));
+              foreach (CommonAce ace in sd.DiscretionaryAcl) {
+                if (ace.AceType == AceType.AccessDenied) continue;
+                Need(ace.AceType == AceType.AccessAllowed && (Trusted(ace.SecurityIdentifier) ||
+                  (ace.AceFlags.HasFlag(AceFlags.InheritOnly) && ace.SecurityIdentifier.Value=="S-1-3-0")));
+              }
+            }
+            string Pin(string path) {
+              var h = Open(path);
+              try {
+                var id = Inspect(h);
+                var parts = Parts(id.name);
+                Need(parts.Length==pins.Count+1);
+                if (pins.Count==0) Need(id.name==path);
+                else Need(id.volume==pins[0].id.volume && id.name==Path.Combine(pins[^1].id.name,parts[^1]));
+                pins.Add((h,id));
+                return id.name;
+              } catch { h.Dispose(); throw; }
+            }
+            void Reopen() {
+              foreach (var (h,id) in pins) {
+                using var current = Open(id.name);
+                Need(Inspect(h)==id && Inspect(current)==id);
+              }
+            }
+            public TempCheckout(string raw) {
+              try {
+                var parts = Parts(raw.EndsWith('\\') ? raw[..^1] : raw);
+                var drive = new DriveInfo(parts[0]);
+                Need(parts.Length>1 && drive.DriveType==DriveType.Fixed && drive.DriveFormat=="NTFS");
+                string path="", temp="";
+                foreach (var part in parts) temp=Pin(path=Path.Combine(path,part));
+                Reopen();
+                RequirePrivate(temp);
+                Root = Path.Combine(temp,"r-"+Guid.NewGuid().ToString("N"));
+                Parts(Root);
+                Need(CreateDirectoryW(Root,IntPtr.Zero) && Pin(Root)==Root);
+                Check();
+                Need(Directory.GetFileSystemEntries(Root).Length==0);
+              } catch { Dispose(); throw; }
+            }
+            public void Check() {
+              Reopen();
+              RequirePrivate(pins[^2].id.name);
+              RequirePrivate(Root);
+            }
+            public void Dispose() {
+              for (int i=pins.Count-1; i>=0; i--) pins[i].handle.Dispose();
+              pins.Clear();
+            }
+          }
+          '@
+              $guard = [TempCheckout]::new($env:TEMP)
+              $B = $guard.Root
+              if ("$A\".StartsWith("$B\",'OrdinalIgnoreCase') -or "$B\".StartsWith("$A\",'OrdinalIgnoreCase')) { throw 'overlap' }
+              $guard.Check()
+              Write-Host 'stage=temp result=ok'
+              $stage = 'worktree'
+              $null = Native git.exe -C $A worktree add --detach '--' $B $S
+              $guard.Check()
+              Push-Location -LiteralPath $B
+              $pushed = $true
+              if (!$PWD.Path.Equals($B)) { throw 'cwd' }
+              Write-Host 'stage=worktree result=ok'
+            }
 
-      - uses: ./.github/actions/gui-build
-        with:
-          cache-key: ci
-          cmake-args: >-
-            -DREF_SERVER=${{ env.REF_SERVER_BIN }} -DREF_GUI_REQUIRE_MERMAID=ON -DREF_GUI_REQUIRE_MATH=ON
-            ${{ matrix.target && format('-DREF_GUI_RUST_TARGET={0}', matrix.target) || '' }}
+            $stage = 'metadata'
+            $meta = (Native cargo.exe metadata --locked --no-deps --format-version 1) | ConvertFrom-Json
+            $pkg = @($meta.packages | Where-Object name -CEQ ref-server)
+            $lib = @($pkg.targets | Where-Object name -CEQ ref_server)
+            if (!$meta.workspace_root.Equals($B) -or !$meta.target_directory.Equals("$B\target") -or
+                $pkg.Count -ne 1 -or !$pkg[0].manifest_path.Equals("$B\crates\server\Cargo.toml") -or
+                $lib.Count -ne 1 -or $lib[0].kind -cnotcontains 'lib' -or !$lib[0].src_path.Equals("$B\crates\server\src\lib.rs")) { throw 'metadata' }
+            Absent "$B\target"
+            $guard.Check()
+            Write-Host 'stage=metadata result=ok'
 
-      - name: Test
-        shell: bash
-        env:
-          QT_QPA_PLATFORM: offscreen
-          REF_GUI_REQUIRE_MERMAID: "1"
-          REF_GUI_REQUIRE_MATH: "1"
-        run: |
-          set -o pipefail
-          # Windows has no rpath: the DLLs are found through PATH. A path with a drive letter
-          # (D:/a/...) would be split at the colon by bash, so it goes in as /d/a/....
-          qt_bin="$REF_QT_DIR/bin"
-          deps_bin="$REF_DEPS_DIR/prefix/bin"
-          if command -v cygpath > /dev/null; then
-            qt_bin="$(cygpath -u "$qt_bin")"
-            deps_bin="$(cygpath -u "$deps_bin")"
-          fi
-          export PATH="$qt_bin:$deps_bin:$PATH"
-          export QML_IMPORT_PATH="$REF_DEPS_DIR/prefix/lib/qml"
-          # Bound hung GUI tests to 5 minutes instead of ctest's 25-minute default
-          # (tst_main_window alone runs 60+ full QML window tests and takes ~115s on macOS).
-          ctest --test-dir "$REF_GUI_BUILD_DIR" --output-on-failure --timeout 300 2>&1 | tee ctest.log && exit 0
-          # On Windows, each QtTest also writes its first-run log to $REF_GUI_BUILD_DIR/qt-<name>.txt
-          # via CMakeLists.txt; append those captured logs without rerunning the tests.
-          failed_list="$REF_GUI_BUILD_DIR/Testing/Temporary/LastTestsFailed.log"
-          if [[ "$RUNNER_OS" == Windows && -f "$failed_list" ]]; then
-            {
-              while IFS=: read -r _ name || [[ -n "$name" ]]; do
-                name="${name%$'\r'}"
-                [[ -n "$name" ]] || continue
-                echo "----- $name (first-run log) -----"
-                log="$REF_GUI_BUILD_DIR/qt-$name.txt"
-                if [[ -f "$log" ]]; then
-                  cat "$log" 2>&1 || echo "(failed to read log: $log)"
-                else
-                  echo "(no first-run log written: $log)"
-                fi
-              done < "$failed_list"
-            } 2>&1 | tee -a ctest.log
-          fi
+            $stage = 'list'
+            $code = $global:LASTEXITCODE = $null
+            $tests = @(& ($tools['cargo.exe']) test --locked -p ref-server --lib --target x86_64-pc-windows-msvc -- --list --format terse --color never 2>$null)
+            $code = $LASTEXITCODE
+            if ($code -ne 0) { throw 'list' }
+            $listed = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+            foreach ($row in $tests) {
+              if ($row -cnotmatch '\A([a-zA-Z_][a-zA-Z_0-9]*(?:::[a-zA-Z_][a-zA-Z_0-9]*)*): test\z') { throw 'list' }
+              if (!$listed.Add($Matches[1])) { throw 'duplicate' }
+            }
+            foreach ($fixture in @(
+              'update::apply::tests::startup_cleanup_is_a_gate'
+              'update::apply::tests::portable_registered_install_is_untouched'
+              'update::managed::tests::cancel_partial_download'
+              'update::tests::managed_preflight_precedes_probe'
+              'update::resume::tests::managed_loss_retains_feedback'
+              'update::resume::tests::claim_managed_once'
+            )) {
+              if ($listed.Contains($fixture)) { throw 'fixture' }
+            }
+            foreach ($name in $names) {
+              if (!$listed.Contains($name)) { throw 'missing' }
+            }
+            $n = $listed.Count
+            if ($n -ne 525) { $detail = " N=$n"; throw 'count' }
+            Write-Host "stage=list result=ok exit=$code N=$n"
+            $code = $null
+
+            $panic=101
+            $header='running 1 test'
+            $end="0 ignored; 0 measured; $($n - 1) filtered out; finished in [0-9]+\.[0-9]{2}s"
+            $tail="\Atest result: ok\. 1 passed; 0 failed; $end\z"
+            $note='note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace'
+            $line='(test binary\n|(?!(?i:[^\S\n]*(running\b|test\b|failures\b|----|[a-z_][a-z_0-9]*::)|    [a-z_][a-z_0-9:]*\n)).+\n)'
+            for ($i = 0; $i -lt $names.Count; $i++) {
+              $stage = 'source'
+              $code = $null
+              $guard.Check()
+              Absent "$A\target"
+              if (([IO.File]::GetAttributes("$B\target") -band 0x410) -ne 0x10) { throw 'target' }
+              $stage = 'exact'
+              $name = $names[$i]
+              $expected = $childCounts[$i]
+              $lines = $rows = @()
+              $code = $global:LASTEXITCODE = $null
+              $seen = 0
+              $children = 'unknown'
+              $results[$i] = 'pending'
+              $lines = @(& ($tools['cargo.exe']) test --locked -p ref-server --lib --target x86_64-pc-windows-msvc -- --exact $name --format pretty --color never --test-threads=2 2>$null)
+              $code = $LASTEXITCODE
+              if ($null -eq $code) { throw 'launch' }
+
+              $rows = @($lines -cnotmatch '\A\z')
+              $ok = "test $name ... ok"
+              $opened = $rows.Count -gt 0 -and $rows[0].Equals($header)
+              $pos = 1
+              while ($opened -and $pos + 2 -lt $rows.Count -and $rows[$pos].Equals($header) -and
+                     $rows[$pos + 1].Equals($ok) -and $rows[$pos + 2] -cmatch $tail) {
+                $seen++
+                $pos += 3
+              }
+              $closed = $rows.Count -eq ($pos + 2) -and $rows[$pos].Equals($ok) -and $rows[-1] -cmatch $tail
+              if ($code -eq 0 -and $opened -and $seen -eq $expected -and $closed) {
+                $results[$i] = 'ok'
+                Write-Host "stage=exact name=$name result=ok exit=$code parents=1/1 children=$seen/$expected"
+                continue
+              }
+
+              $failed = $true
+              $result = 'shape'
+              if ($code -ne 0) { $result = $opened ? 'exit' : 'incomplete' }
+              $extra=$cObs=$pObs='unknown'
+              $more=$seen -lt $expected
+              $D="test $name \.\.\. FAILED\nfailures:\n---- $name stdout ----\n(?<body>$line+)failures:\n    $name\ntest result: FAILED\. 0 passed; 1 failed; $end"
+              $kidFrame=$D.Replace('<body>','<kid>')
+              $rest=($rows | Select-Object -Skip $pos) -join "`n"
+              $fit=$opened -and $seen -le $expected -and $rest -cmatch "\A($D|(?<head>$header)(\n$kidFrame(?<two>\n$D)?)?)\z"
+              if ($fit -and ($more -or !$Matches.head)) {
+                $children=$seen
+                $extra=!$Matches.head ? 'none' : ($code -eq $panic -and $Matches.two ? 'failed' : 'head')
+              }
+
+              if ($extra -eq 'failed') {
+                $kid,$parent=$Matches.kid,$Matches.body
+                $panicHead="\Athread '$name'( \([0-9]+\))? panicked at crates[\\/]server[\\/]src[\\/]update[\\/]resume\.rs:"
+                $column=':[1-9][0-9]*:\n'
+                $panicTail="\n($note\n)?\z"
+
+                $and=' &&( |\n *)'
+                $kids=@{
+                  R4724='bad child arguments'; R4727='cwd'; R4729='fixture'; R4730='wrong fixture'
+                  R4733='private root'; R4734='missing invitation'; R4735='invitation read'; R4736='invitation'
+                  R4737="assertion failed: race_suffix\(&invite\.answer\)$and\(key == RACE_SMOKE\) == \(invite\.race == Race::Smoke\)" +
+                    "${and}invite\.pid != std::process::id\(\)${and}root\.id\(\) == invite\.state"
+                  R4747='parent handshake'
+                  R4749="assertion failed: file\.verify\(\)\.is_ok\(\)${and}root\.verify\(\)\.is_ok\(\)"
+                  R4755='child claim protocol'
+                  R4406='state identity'; R4407='data identity'; R4408='lock file'
+                  R4410='encode'; R4412='slot read'; R4414='slot changed'
+                  R4396='store generation: \(\)'; R4705='restore did not retire'; R2599='close: \(\)'
+                }
+
+                $mode=$i ? '(Release|Exhaust|Interrupt) reverse=(false|true)' : 'Smoke reverse=false'
+                $parents=@{
+                  R2599='close: \(\)'; R4832='unreaped child'
+                  R4840="$mode protocol=false exit=false"
+                }
+
+                $hits=@($kids.Keys.Where({ $kid -cmatch "$panicHead$($_.Substring(1))$column$($kids[$_])$panicTail" }))
+                if ($hits.Count -eq 1) { $cObs=$hits[0] }
+
+                $hits=@($parents.Keys.Where({ $parent -cmatch "$panicHead$($_.Substring(1))$column$($parents[$_])$panicTail" }))
+                if ($hits.Count -eq 1) { $pObs=$hits[0] }
+              }
+
+              $results[$i] = $result
+              Write-Host "stage=exact name=$name result=$result exit=$code parents=0/1 children=$children/$expected extra=$extra cObs=$cObs pObs=$pObs"
+            }
+            $stage = 'final'
+            $code = $null
+            if (!$failed) {
+              $guard.Check()
+              Assert-Source $A $false
+              Assert-Source $B $true
+              $guard.Check()
+            }
+          } catch {
+            $failed = $true
+            $status = ''
+            if ($null -ne $code) { $status = " exit=$code" }
+            if ($stage -ne 'exact') {
+              $result = $status -and $code -ne 0 ? 'exit' : 'shape'
+              Write-Host "stage=$stage result=$result$status$detail"
+            } elseif ($results[$i] -eq 'pending') {
+              $results[$i] = 'incomplete'
+              Write-Host "stage=exact name=$($names[$i]) result=incomplete$status parents=0/1 children=unknown/$($childCounts[$i]) extra=unknown cObs=unknown pObs=unknown"
+            }
+          } finally {
+            try {
+              if ($pushed) { Pop-Location; if (!$PWD.Path.Equals($A)) { throw 'cwd' } }
+            } catch { $failed = $true; Write-Host 'stage=final result=shape' }
+            try { if ($guard) { $guard.Dispose() } }
+            catch { $failed = $true; Write-Host 'stage=final result=shape' }
+          }
+          for ($i = 0; $i -lt $names.Count; $i++) {
+            if ($results[$i] -eq 'not-run') {
+              Write-Host "stage=exact name=$($names[$i]) result=not-run parents=0/1 children=0/$($childCounts[$i])"
+            }
+          }
+          if (!$failed -and @($results -ceq 'ok').Count -eq $names.Count) {
+            Write-Host 'stage=final result=ok'
+            exit 0
+          }
           exit 1
-
-      - name: Show failed GUI tests
-        if: failure()
-        shell: bash
-        run: |
-          tail -n 300 ctest.log > failures.txt || true
-          cat failures.txt
-          { echo '### GUI tests (${{ matrix.os }})'; echo '```'; cat failures.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
-          msg=$(head -c 60000 failures.txt)
-          msg=${msg//'%'/'%25'}; msg=${msg//$'\r'/'%0D'}; msg=${msg//$'\n'/'%0A'}
-          echo "::error title=GUI tests (${{ matrix.os }})::$msg"
-
-  # The tests of use-after-free and lifetime fixes only fail under AddressSanitizer. Debug,
-  # because the optimizer's -Wmaybe-uninitialized warnings are errors in the sanitizer build.
-  gui-sanitizers:
-    name: gui tests with ASan and UBSan
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - uses: ./.github/actions/gui-deps
-      - uses: ./.github/actions/web-install
-
-      - name: Build ref-server
-        run: |
-          cargo build -p ref-server --locked
-          echo "REF_SERVER_BIN=$PWD/target/debug/ref-server" >> "$GITHUB_ENV"
-
-      - uses: ./.github/actions/gui-build
-        with:
-          build-type: Debug
-          cache-key: ci-asan
-          cmake-args: -DREFGUI_SANITIZE=ON -DREF_SERVER=${{ env.REF_SERVER_BIN }} -DREF_GUI_REQUIRE_MERMAID=ON -DREF_GUI_REQUIRE_MATH=ON
-
-      # Any ASan, UBSan or LeakSanitizer report ends the test that hit it with an error.
-      - name: Test
-        env:
-          QT_QPA_PLATFORM: offscreen
-          REF_GUI_REQUIRE_MERMAID: "1"
-          REF_GUI_REQUIRE_MATH: "1"
-          ASAN_OPTIONS: halt_on_error=1:detect_leaks=1
-          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
-        run: |
-          export REF_STATE_DIR="$RUNNER_TEMP/ref-state" REF_DATA_DIR="$RUNNER_TEMP/ref-data"
-          export QML_IMPORT_PATH="$REF_DEPS_DIR/prefix/lib/qml"
-          ctest --test-dir "$REF_GUI_BUILD_DIR" -E '^(tst_main_window|tst_app_smoke)$' --output-on-failure --timeout 300
-          # Both tst_main_window and tst_app_smoke load Main.qml with its Qt 6.12 secondary window (FloatingBallWindow),
-          # which triggers an internal Qt QQmlPropertyCapture/QQuickWindow LSan false positive on teardown; keep ASan/UBSan enabled.
-          ASAN_OPTIONS=halt_on_error=1:detect_leaks=0 \
-            ctest --test-dir "$REF_GUI_BUILD_DIR" -R '^(tst_main_window|tst_app_smoke)$' --output-on-failure --timeout 300
