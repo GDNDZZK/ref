@@ -1,276 +1,1161 @@
-# Checks every push and pull request: formatting, clippy and Rust tests on Linux, macOS and Windows,
-# the web frontend checks and the GUI build and tests.
-name: CI
+name: RC12 F7 Thumb 10
 
 on:
   push:
-    branches: ["**", "!release-meta"]
-  pull_request:
+    branches: [validation/rc12-f7-thumb-10]
 
-# A newer push to the same branch cancels the older run.
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  group: rc12-f7-thumb-${{ github.ref }}
+  cancel-in-progress: false
 
 permissions:
   contents: read
 
-env:
-  CARGO_TERM_COLOR: always
-  MACOSX_DEPLOYMENT_TARGET: "15.0"
-
 jobs:
-  lint:
-    name: fmt + clippy
+  linux-thumb:
+    if: >-
+      github.repository == 'GDNDZZK/ref' && github.event_name == 'push' &&
+      github.ref_type == 'branch' && github.ref == 'refs/heads/validation/rc12-f7-thumb-10' &&
+      github.event.created == true && github.event.deleted == false &&
+      github.event.forced == false && github.run_attempt == '1'
     runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/web-build
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo fmt --all --check
-      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-
-  test:
-    name: test (${{ matrix.os }})
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-24.04, macos-26, windows-2025]
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/web-build
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      # --no-fail-fast: run every crate's tests and report all failures at once.
-      - name: Test
-        shell: bash
-        run: |
-          set -o pipefail
-          cargo test --workspace --locked --no-fail-fast 2>&1 | tee test.log
-
-      # Repeats the output of every failed test at the end of the log, in the run summary and
-      # as an error annotation on the run page (annotations are readable without logging in).
-      - name: Show failed tests
-        if: failure()
-        shell: bash
-        run: |
-          # cargo prints each binary's failure details between two `failures:` lines.
-          awk '/^failures:$/ { inside = !inside; next } inside' test.log > failures.txt || true
-          cat failures.txt
-          { echo '### Failed tests (${{ matrix.os }})'; echo '```'; cat failures.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
-          msg=$(head -c 60000 failures.txt)
-          msg=${msg//'%'/'%25'}; msg=${msg//$'\r'/'%0D'}; msg=${msg//$'\n'/'%0A'}
-          echo "::error title=Failed tests (${{ matrix.os }})::$msg"
-
-  windows-setup:
-    name: Windows Setup (offline fixtures)
-    runs-on: windows-2025
-    timeout-minutes: 90
-    env:
-      TARGET: x86_64-pc-windows-msvc
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
         with:
+          ref: 1a2dd0c374f5deffb94f2ed6f9f8293e6a844e69
+          fetch-depth: 2
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ env.TARGET }}
-      - uses: TheMrMilchmann/setup-msvc-dev@v4
-        with:
-          arch: x64
-      - name: Prepare Ninja for the standalone GUI gate
-        run: |
-          if (!(Get-Command ninja -ErrorAction SilentlyContinue)) { choco install ninja -y }
-          ninja --version
-      - &windows-toolchain
-        name: Check the Windows Rust toolchain
-        if: runner.os == 'Windows'
-        shell: pwsh
-        env:
-          TRIPLE: ${{ matrix.target || env.TARGET }}
-        run: |
-          . ./scripts/windows/build-setup.ps1 -LoadFunctions
-          Assert-RustToolchain $env:TRIPLE
-      - name: Check locked workspace metadata
-        run: cargo metadata --locked --format-version 1 | Out-Null
-      - name: Check Windows maintenance transactions
-        run: cargo test --locked -p ref-win-install --features maint-cli --target $env:TARGET
-      - name: Check ZIP and Setup release metadata
-        run: python .github/scripts/sync-release-meta.py --self-test
-      - name: Install verified Inno Setup 7.1.1 (x86)
-        run: ./scripts/windows/build-setup.ps1 -InstallCompiler "$env:RUNNER_TEMP\inno"
-      - name: Build native launcher
-        run: |
-          New-Item -Type Directory "$env:RUNNER_TEMP\launcher"
-          rustc --edition=2024 --target $env:TARGET -O scripts/windows/ref-launcher.rs -o "$env:RUNNER_TEMP\launcher\ref.exe"
-      - name: Check isolated Setup, startup, recovery and server handoff
+
+      - name: Diagnose retained snapshot and Canvas fill coverage at DPR 2
+        shell: bash
         env:
           HOSTED: ${{ runner.environment }}
-        run: |
-          ./scripts/windows/test-setup.ps1 -Target $env:TARGET -FixtureRoot "RefTest-$env:GITHUB_RUN_ID"
+          DEBUG_MODE: ${{ runner.debug }}
+          NORMAL: two-frame-frame-full-full-white-white-white-white-white-pass-pass
+          RAW_NORMAL: two-target-target-solid
+          RAW_PATTERN: '(bridge|(one|two)-(small|target|double|other)-(small|target|double|other)-(solid|clear|tile|patch|other))'
+          GRAB_GATES: epoch|bridge|identity|image|nullgrab|raw
+          GATES: input|paths|app|engine|load|root|expose|platform|dpr|backend|mouse|signals|close|events
+          BLOCKS: count|delegate|opacity|scale|frames|removes|shown|remove-visible|frame-hidden|x|y|width|height|radius|images|decode|source|null|loading|status|painted-w|painted-h
+          SHOTS: set|call|geometry|grab|extent|dpr|stable|alpha|observe
+          CANVAS_STATES: missing|unavailable|noctx|idle|grabbing|rejected|empty|loading|loaderror|loaded|drawn
+          IMPORTS: core|gui|qml|quick|test
+          LIBRARIES: gl|egl|opengl|glx|xkb|xkb-x11|xcb|font|lib-other
+          CATEGORIES: module-basic|module-quick|module-ref|module-other|plugin|type-unavailable|unknown-type|property|required|syntax|reference|type-error|binding|image|other
+          WINDOW: |
+            import QtQuick
+            import RefGui 1.0
 
-  web:
-    name: web (types, lint, tests, generated files)
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/web-install
-      - name: Check
-        working-directory: web
-        shell: bash
+            Window {
+                id: root
+                width: 120
+                height: 120
+                visible: true
+                color: "#16171a"
+                property string calls: ""
+
+                Component.onCompleted: {
+                    Theme.dark = true
+                    UiScale.factor = 1
+                }
+
+                component FillFrame: Rectangle {
+                    id: frame
+                    width: 56; height: 56
+                    radius: Theme.radius
+                    color: Theme.surfaceHover
+                    clip: true
+
+                    Canvas {
+                        id: paintArea
+                        width: 112; height: 112
+                        transformOrigin: Item.TopLeft
+                        scale: frame.width / width
+                        renderTarget: Canvas.Image
+                        contextType: "2d"
+                        antialiasing: true
+                        smooth: true
+
+                        property bool filled: false
+
+                        function scheduleFill(): void {
+                            filled = false
+                            if (available && context)
+                                paintArea.requestPaint()
+                        }
+
+                        Component.onCompleted: paintArea.scheduleFill()
+                        onAvailableChanged: paintArea.scheduleFill()
+                        onContextChanged: paintArea.scheduleFill()
+
+                        onPaint: {
+                            filled = false
+                            if (!available || !context) return
+                            const ctx = paintArea.context
+                            ctx.setTransform(1, 0, 0, 1, 0, 0)
+                            ctx.clearRect(0, 0, width, height)
+                            const r = frame.radius * width / frame.width
+                            ctx.save()
+                            try {
+                                ctx.beginPath()
+                                ctx.roundedRect(0, 0, width, height, r, r)
+                                ctx.clip()
+                                ctx.fillStyle = "#ffffff"
+                                ctx.fillRect(0, 0, width, height)
+                            } finally {
+                                ctx.restore()
+                            }
+                            filled = true
+                        }
+                    }
+
+                    Rectangle {
+                        anchors.fill: parent
+                        radius: frame.radius
+                        color: Qt.rgba(0, 0, 0, 0)
+                        border.color: Theme.border
+                    }
+                }
+
+                Item {
+                    id: scaled
+                    transformOrigin: Item.TopLeft
+                    scale: UiScale.factor
+                    width: root.width / scale
+                    height: root.height / scale
+
+                    AttachmentStrip {
+                        id: strip
+                        x: 32; y: 32
+                        width: 56; height: 56
+                        model: ListModel { id: rows }
+
+                        onPreviewRequested: function(row) { root.calls += "p" + row + ";" }
+                        onRemoveRequested: function(row) {
+                            root.calls += "r" + row + ";"
+                            if (row === 0 && rows.count === 1)
+                                rows.remove(row)
+                        }
+                    }
+
+                    Loader {
+                        id: fillLoader
+                        x: 32; y: 32
+                        width: 56; height: 56
+                        active: false
+                        sourceComponent: FillFrame {}
+                    }
+                }
+
+                function setSource(url: string): void {
+                    if (rows.count === 0)
+                        rows.append({name: "probe.png", source: url})
+                    else
+                        rows.setProperty(0, "source", url)
+                }
+
+                readonly property string previewName: "attachmentPreviewArea"
+                readonly property string removeName: "attachmentRemoveArea"
+
+                function areas(thumb: Item, name: string): var {
+                    const found = []
+                    for (const layer of thumb.children) {
+                        for (const item of layer.children) {
+                            if (item.objectName === name) found.push(item)
+                        }
+                    }
+                    return found
+                }
+
+                function ready(url: string, target: int): int {
+                    const READY = 1
+                    if (rows.count !== 1 || strip.count !== 1) return 2
+                    const thumb = strip.itemAtIndex(0)
+                    if (!thumb) return 3
+                    if (thumb.opacity !== 1) return 4
+                    if (thumb.scale !== 1) return 5
+
+                    const previews = areas(thumb, previewName)
+                    const removes = areas(thumb, removeName)
+                    if (previews.length !== 1) return 6
+                    if (removes.length !== 1) return 7
+                    const frame = previews[0].parent
+                    const remove = removes[0].parent
+                    if (remove.shown !== (target !== 0)) return 8
+                    if (target === 0) {
+                        if (remove.visible || remove.opacity !== 0) return 9
+                    } else {
+                        if (!remove.visible || !(Math.abs(remove.opacity - strip.removeBackgroundOpacity) <= 1e-6)) return 9
+                        const hit = target === 1 ? previews[0] : removes[0]
+                        if (!hit.visible || !hit.enabled || !hit.containsMouse || hit.pressed) return 9
+                    }
+                    if (!frame.visible) return 10
+                    const origin = frame.mapToItem(null, 0, 0)
+                    if (origin.x !== 32 * UiScale.factor) return 11
+                    if (origin.y !== 32 * UiScale.factor) return 12
+                    if (frame.width !== 56) return 13
+                    if (frame.height !== 56) return 14
+                    if (frame.radius !== 10) return 15
+
+                    const photos = Array.from(frame.children).filter(item => item instanceof Image)
+                    if (photos.length !== 1) return 16
+                    const photo = photos[0]
+                    if (photo.status === Image.Error) return 17
+                    if (photo.source.toString() !== url) return 18
+                    if (photo.status === Image.Null) return 19
+                    if (photo.status === Image.Loading) return 20
+                    if (photo.status !== Image.Ready) return 21
+                    if (!(photo.paintedWidth > 0)) return 22
+                    if (!(photo.paintedHeight > 0)) return 23
+                    return READY
+                }
+
+                function aligned(pos: point, expected: real): bool {
+                    return Math.abs(pos.x - expected) <= 1e-6 && Math.abs(pos.y - expected) <= 1e-6
+                }
+
+                function geometry(zoom: real, pixels: int): bool {
+                    if (UiScale.factor !== zoom || scaled.scale !== zoom) return false
+                    const frame = areas(strip.itemAtIndex(0), previewName)[0].parent
+                    if (!aligned(frame.mapToItem(null, 0, 0), 32 * zoom)) return false
+                    if (!aligned(frame.mapToItem(null, 56, 56), 88 * zoom)) return false
+                    if (strip.scaledPx(56) !== pixels) return false
+                    const canvas = soleCanvas(frame)
+                    if (!canvas) return false
+                    if (canvas.width !== pixels || canvas.height !== pixels) return false
+                    return aligned(canvas.mapToItem(null, 0, 0), 32 * zoom)
+                        && aligned(canvas.mapToItem(null, pixels, pixels), 88 * zoom)
+                }
+
+                // QWindow.geometry() already exists on the Python wrapper.
+                function checkGeometry(zoom: real, pixels: int): bool { return root.geometry(zoom, pixels) }
+
+                function empty(): bool {
+                    if (rows.count !== 0 || strip.count !== 0 || strip.itemAtIndex(0)) return false
+                    for (const child of strip.contentItem.children) {
+                        if (areas(child, previewName).length || areas(child, removeName).length) return false
+                    }
+                    return true
+                }
+
+                function startFill(): void { fillLoader.active = true }
+
+                function soleCanvas(frame: Item): Item {
+                    const canvases = Array.from(frame.children).filter(item => item instanceof Canvas)
+                    return canvases.length === 1 ? canvases[0] : null
+                }
+
+                function fillState(): int {
+                    if (!empty() || !fillLoader.active) return -1
+                    if (fillLoader.status === Loader.Loading) return 0
+                    if (fillLoader.status !== Loader.Ready) return -1
+                    if (UiScale.factor !== 1 || scaled.scale !== 1) return -1
+                    const frame = fillLoader.item
+                    if (!(frame instanceof Rectangle) || frame.parent !== fillLoader) return -1
+                    if (!frame.visible || !frame.clip || frame.radius !== 10) return -1
+                    if (frame.width !== 56 || frame.height !== 56 || frame.scale !== 1) return -1
+                    if (!aligned(frame.mapToItem(null, 0, 0), 32)) return -1
+                    if (!aligned(frame.mapToItem(null, 56, 56), 88)) return -1
+
+                    const canvas = soleCanvas(frame)
+                    if (!canvas || !canvas.visible || canvas.transformOrigin !== Item.TopLeft) return -1
+                    if (canvas.width !== 112 || canvas.height !== 112 || canvas.scale !== 56 / 112) return -1
+                    if (!aligned(canvas.mapToItem(null, 0, 0), 32)) return -1
+                    if (!aligned(canvas.mapToItem(null, 112, 112), 88)) return -1
+                    if (!canvas.available || !canvas.context || !canvas.filled) return 0
+                    return 1
+                }
+
+                function cropItem(): Item {
+                    const thumb = strip.itemAtIndex(0)
+                    if (!thumb) return null
+                    const previews = areas(thumb, previewName)
+                    if (previews.length !== 1 || !previews[0].parent) return null
+                    return soleCanvas(previews[0].parent)
+                }
+
+                function canvasState(): int {
+                    const canvas = cropItem()
+                    if (!canvas) return 0
+                    if (!canvas.available) return 1
+                    if (!canvas.context) return 2
+                    const phases = ["idle", "grabbing", "rejected", "empty", "loading", "loaderror", "loaded", "drawn"]
+                    const index = phases.indexOf(canvas.phase)
+                    return index < 0 ? -1 : 3 + index
+                }
+
+                function grabEpoch(): int {
+                    const crop = cropItem()
+                    if (!crop || crop.phase !== "drawn" || crop.flight || !crop.snapshot) return -1
+                    if (!crop.imageKey || crop.imageKey !== crop.snapshot.url.toString()) return -1
+                    return crop.isImageLoaded(crop.imageKey) ? crop.revision : -1
+                }
+
+                function currentGrab(): QtObject { return cropItem().snapshot }
+
+                function sameGrab(value: QtObject): bool {
+                    return !!value && value === cropItem().snapshot
+                }
+            }
+          PROBE: |
+            import re
+            import sys
+            from itertools import product
+            from pathlib import Path
+            from time import monotonic
+
+            def library(text: str) -> str:
+                match = re.search(MISSING, text)
+                return LIBS.get(match[1], 'lib-other') if match else ''
+
+            warning = ''
+            gate = 'import-core'
+            try:
+                from PySide6.QtCore import QCoreApplication, QLibraryInfo, QObject, QPoint, QSize, QUrl
+                gate = 'import-gui'
+                from PySide6.QtGui import QGuiApplication, QImage
+                gate = 'import-qml'
+                from PySide6.QtQml import QQmlApplicationEngine, QQmlError
+                gate = 'import-quick'
+                from PySide6.QtQuick import QQuickWindow, QSGRendererInterface
+                gate = 'import-test'
+                from PySide6.QtTest import QTest
+
+                gate = 'input'
+                mode, = sys.argv[1:]
+                if mode not in ('fixed', 'fill'):
+                    raise ValueError
+                fixed = mode == 'fixed'
+                d, u = 2, 1.0
+                WINDOW_SIDE = 120
+                POLL_MS = 10
+                white_url, = sys.stdin.buffer.read().decode('ascii').splitlines()
+
+                gate = 'paths'
+                def local(path):
+                    return QUrl.fromLocalFile(str(Path.cwd() / path))
+
+                locations = {bytes(local(path).toEncoded()): (name, lines)
+                             for path, (name, lines) in TABLES[mode].items()}
+                patterns = (
+                    ('plugin', 'plugin'),
+                    ('module-basic', r'module "qtquick\.controls\.basic"'),
+                    ('module-quick', 'module "qtquick"'),
+                    ('module-ref', 'module "refgui"'),
+                    ('module-other', 'module '),
+                    ('type-unavailable', 'type .* unavailable'),
+                    ('unknown-type', 'is not a type|unknown type'),
+                    ('required', 'required property'),
+                    ('reference', 'referenceerror'),
+                    ('type-error', 'typeerror'),
+                    ('binding', 'binding'),
+                    ('image', 'qml image|decode|unsupported image|cannot open:'),
+                    ('property', 'property|cannot assign|invalid assignment'),
+                    ('syntax', 'syntax|expected token|unexpected token|parse error'),
+                )
+
+                def qml_reason(messages: list[QQmlError]) -> str:
+                    fallback = None
+                    for message in reversed(messages):
+                        text = message.description().lower()
+                        kind = next((k for k, pat in patterns if re.search(pat, text)), 'other')
+                        location = 'unknown'
+                        entry = locations.get(bytes(message.url().toEncoded()))
+                        if entry:
+                            name, lines = entry
+                            location = name + '-' + lines.get(message.line(), 'Lunknown')
+                        reason = kind + '-' + location
+                        if kind not in ('other', 'type-unavailable'):
+                            return reason
+                        if fallback is None:
+                            fallback = reason
+                    return fallback or 'other-unknown'
+
+                phase = 'load'
+                def warn(messages: list[QQmlError]) -> None:
+                    global warning
+                    if warning:
+                        return
+                    prefix = 'warn-' + phase + '-'
+                    warning = prefix + 'other-unknown'
+                    try:
+                        warning = prefix + qml_reason(messages)
+                    except BaseException:
+                        return  # Keep the first warning latched even if classification fails.
+
+                QCoreApplication.setLibraryPaths([QLibraryInfo.path(QLibraryInfo.LibraryPath.PluginsPath)])
+                gate = 'app'
+                app = QGuiApplication([])
+                gate = 'engine'
+                engine = QQmlApplicationEngine()
+                engine.warnings.connect(warn)
+                qt_imports = QLibraryInfo.path(QLibraryInfo.LibraryPath.QmlImportsPath)
+                engine.setImportPathList([str(Path.cwd()), qt_imports])
+                gate = 'load'
+                engine.load(local('Probe.qml'))
+                if warning:
+                    raise RuntimeError
+                gate = 'root'
+                window, = engine.rootObjects()
+                if not isinstance(window, QQuickWindow):
+                    raise RuntimeError
+
+                def check_calls(expected: str) -> None:
+                    global gate
+                    previous = gate
+                    gate = 'signals'
+                    if window.property('calls') != expected or warning:
+                        raise RuntimeError
+                    gate = previous
+
+                calls = ''
+                phase = gate = 'expose'
+                if not QTest.qWaitForWindowExposed(window, 5000) or warning:
+                    raise RuntimeError
+                check_calls(calls)
+                gate = 'platform'
+                if app.platformName() != 'offscreen' or window.size() != QSize(WINDOW_SIDE, WINDOW_SIDE):
+                    raise RuntimeError
+
+                def check_dpr() -> None:
+                    global gate
+                    gate = 'dpr'
+                    if window.devicePixelRatio() != d or window.screen().devicePixelRatio() != d:
+                        raise RuntimeError
+
+                check_dpr()
+                check_calls(calls)
+                gate = 'backend'
+                if window.rendererInterface().graphicsApi() != QSGRendererInterface.GraphicsApi.Software:
+                    raise RuntimeError
+                gate = 'mouse'
+                outside = QPoint(8, 8)
+                QTest.mouseMove(window, outside)
+                check_calls(calls)
+
+                FRAME = range(64, 176)
+                CORE = range(76, 164)
+                CORNERS = (*range(64, 68), *range(172, 176))
+                CENTER = (116, 116)
+                QUADRANTS = ((88, 88), (144, 88), (88, 144), (144, 144))
+                BLOCK_SIDE = 8
+                STARTS = ((32, 'logical'), (64, 'frame'), (92, 'mid'), (120, 'far'))
+                START_TOLERANCE = 4
+                SPANS = ((20, 28, 'quarter'), (48, 56, 'half'), (104, 112, 'full'))
+                DPR_TAGS = {(2,): 'two', (1,): 'one', (1, 2): 'mix'}
+                OPAQUE = 255
+                TOLERANCE = 3
+                WHITE = (255, 255, 255)
+                SURFACE = (0x29, 0x2a, 0x2f)
+                BACKGROUND = (0x16, 0x17, 0x1a)
+                CAPTURE_SECONDS = 5
+                ENTER_SECONDS = 0.260  # Motion.standard
+                STABLE_SECONDS = 0.050
+                READY = 1
+
+                def ready(url: str, phase: str, target: int = 0) -> bool:
+                    global gate
+                    gate = phase + '-call'
+                    code = window.ready(url, target)
+                    check_calls(calls)
+                    if type(code) is not int:
+                        raise RuntimeError
+                    if code == READY:
+                        return True
+                    if code not in BLOCKS:
+                        raise RuntimeError
+                    gate = phase + '-' + BLOCKS[code]
+                    if BLOCKS[code] not in ('count', 'delegate', 'opacity', 'scale', 'null', 'loading'):
+                        raise RuntimeError
+                    return False
+
+                def geometry(phase: str) -> None:
+                    global gate
+                    gate = phase + '-geometry'
+                    if window.checkGeometry(u, len(FRAME)) is not True or warning:
+                        raise RuntimeError
+
+                # Record DPR tags even on frames discarded by readiness or stability checks.
+                seen: set[int] = set()
+
+                def grab(phase: str) -> QImage:
+                    global gate
+                    gate = phase + '-grab'
+                    shot = window.grabWindow()
+                    check_calls(calls)
+                    if shot.isNull():
+                        raise RuntimeError
+                    gate = phase + '-extent'
+                    if shot.size() != QSize(WINDOW_SIDE * d, WINDOW_SIDE * d):
+                        raise RuntimeError
+                    gate = phase + '-dpr'
+                    ratio = shot.devicePixelRatio()
+                    if ratio not in (1, 2):
+                        raise RuntimeError
+                    seen.add(int(ratio))
+                    return shot
+
+                def grab_epoch() -> int:
+                    global gate
+                    gate = 'b-epoch'
+                    epoch = window.grabEpoch()
+                    check_calls(calls)
+                    if type(epoch) is not int or epoch < 0:
+                        raise RuntimeError
+                    return epoch
+
+                def eligible(url: str) -> int | None:
+                    global gate
+                    check_dpr()
+                    check_calls(calls)
+                    if not fixed:
+                        gate = 'b-fill'
+                        code = window.fillState()
+                        check_calls(calls)
+                        if type(code) is not int or code not in (0, READY):
+                            raise RuntimeError
+                        return 0 if code == READY else None
+
+                    if not ready(url, phase):
+                        return None
+                    gate = 'b-canvas'
+                    code = window.canvasState()
+                    check_calls(calls)
+                    if type(code) is not int or code not in range(len(CANVAS_STATES)):
+                        raise RuntimeError
+                    state = CANVAS_STATES[code]
+                    gate = 'b-canvas-' + state
+                    if state in ('missing', 'rejected', 'empty', 'loaderror'):
+                        raise RuntimeError
+                    if state != 'drawn':
+                        return None
+                    geometry(phase)
+                    return grab_epoch()
+
+                def capture(url: str) -> tuple[QImage, int]:
+                    global gate
+                    gate = blocked = 'b-set'
+                    deadline = monotonic() + CAPTURE_SECONDS
+                    if fixed:
+                        window.setSource(url)
+                    else:
+                        window.startFill()
+                    check_calls(calls)
+                    sample_at = monotonic() + ENTER_SECONDS
+                    previous = None
+                    while monotonic() < deadline:
+                        gate = blocked
+                        QTest.qWait(POLL_MS)
+                        check_calls(calls)
+                        if monotonic() >= deadline:
+                            break
+                        epoch = eligible(url)
+                        if epoch is None:
+                            blocked = gate
+                            previous = None
+                            continue
+                        if previous is not None and previous[0] != epoch:
+                            previous = None
+                        if monotonic() < sample_at:
+                            continue
+                        shot = grab(phase)
+                        if eligible(url) != epoch:
+                            blocked = gate
+                            previous = None
+                            continue
+
+                        # Freeze pixel values, not a possibly shared QImage or its DPR tag.
+                        gate = blocked = 'b-stable'
+                        pixels = tuple(shot.pixelColor(x, y) for x, y in
+                                       product(range(shot.width()), range(shot.height())))
+                        if (epoch, pixels) == previous and monotonic() < deadline:
+                            return shot, epoch
+                        previous = epoch, pixels
+                        sample_at = monotonic() + STABLE_SECONDS
+                    gate = blocked
+                    raise TimeoutError
+
+                def near(rgb: tuple, reference: tuple) -> bool:
+                    return all(abs(a - b) <= TOLERANCE for a, b in zip(rgb, reference, strict=True))
+
+                def block(shot: QImage, x: int, y: int) -> str:
+                    colors = {shot.pixelColor(i, j).getRgb()[:3]
+                              for i in range(x, x + BLOCK_SIDE) for j in range(y, y + BLOCK_SIDE)}
+                    if len(colors) != 1:
+                        return 'mixed'
+                    rgb = colors.pop()
+                    for name, reference in (('white', WHITE), ('surface', SURFACE), ('bg', BACKGROUND)):
+                        if near(rgb, reference):
+                            return name
+                    return 'other'
+
+                def origin(value: int) -> str:
+                    for start, name in STARTS:
+                        if abs(value - start) <= START_TOLERANCE:
+                            return name
+                    return 'other'
+
+                def span(length: int) -> str:
+                    for low, high, name in SPANS:
+                        if low <= length <= high:
+                            return name
+                    return 'other'
+
+                def observe(shot: QImage, seen: set[int]) -> str:
+                    global gate
+                    gate = 'b-dpr'
+                    tag = DPR_TAGS[tuple(sorted(seen))]
+
+                    left, top = shot.width(), shot.height()
+                    right = bottom = -1
+                    corners = coverage = True
+                    gate = 'b-alpha'
+                    for x, y in product(range(shot.width()), range(shot.height())):
+                        pixel = shot.pixelColor(x, y)
+                        if pixel.alpha() != OPAQUE:
+                            raise RuntimeError
+                        rgb = pixel.getRgb()[:3]
+                        white = near(rgb, WHITE)
+                        if white:
+                            left, top = min(left, x), min(top, y)
+                            right, bottom = max(right, x), max(bottom, y)
+                        if x in CORNERS and y in CORNERS:
+                            corners &= near(rgb, BACKGROUND)
+                        if x not in FRAME or y not in FRAME:
+                            coverage &= near(rgb, BACKGROUND)
+                        elif x in CORE and y in CORE:
+                            coverage &= white
+
+                    gate = 'b-observe'
+                    box = ('none',) * 4
+                    if right >= 0:
+                        box = (origin(left), origin(top), span(right - left + 1), span(bottom - top + 1))
+                    samples = [block(shot, x, y) for x, y in (CENTER, *QUADRANTS)]
+                    checks = ['pass' if ok else 'miss' for ok in (corners, coverage)]
+                    return '-'.join([tag, *box, *samples, *checks])
+
+                def raw(image: QImage) -> str:
+                    global gate
+                    gate = 'b-raw'
+                    ratio = image.devicePixelRatio()
+                    w, h = image.width(), image.height()
+                    if ratio not in (1, 2) or w <= 0 or h <= 0:
+                        raise RuntimeError
+                    sizes = {56: 'small', 112: 'target', 224: 'double'}
+                    tag = DPR_TAGS[(int(ratio),)]
+
+                    white_count = clear_count = 0
+                    tile = w % 2 == 0 and h % 2 == 0
+                    for x, y in product(range(w), range(h)):
+                        pixel = image.pixelColor(x, y)
+                        clear = pixel.alpha() == 0
+                        white = pixel.alpha() == OPAQUE and near(pixel.getRgb()[:3], WHITE)
+                        clear_count += clear
+                        white_count += white
+                        tile &= white if x < w // 2 and y < h // 2 else clear
+
+                    if white_count == w * h:
+                        content = 'solid'
+                    elif clear_count == w * h:
+                        content = 'clear'
+                    elif tile:
+                        content = 'tile'
+                    else:
+                        content = 'patch' if white_count else 'other'
+                    return '-'.join((tag, sizes.get(w, 'other'), sizes.get(h, 'other'), content))
+
+                class MissingConverter(Exception):
+                    """Only QObject transfers may produce a bridge observation."""
+
+                def bridge(method, *args):
+                    try:
+                        return method(*args)
+                    except (TypeError, RuntimeError) as exc:
+                        if not re.fullmatch(r"Can't find converter for '(QObject|QQuickItemGrabResult)\*'\.?", str(exc)):
+                            raise
+                        raise MissingConverter from exc
+
+                def require_current(result: QObject) -> None:
+                    global gate
+                    gate = 'b-bridge'
+                    same = bridge(window.sameGrab, result)
+                    gate = 'b-identity'
+                    if same is not True:
+                        raise RuntimeError
+
+                def snapshot(epoch: int) -> str:
+                    global gate
+                    if grab_epoch() != epoch:
+                        raise RuntimeError
+                    gate = 'b-bridge'
+                    try:
+                        result = bridge(window.currentGrab)
+                        gate = 'b-identity'
+                        if not isinstance(result, QObject) or not result.inherits('QQuickItemGrabResult'):
+                            raise RuntimeError
+                        require_current(result)
+                        gate = 'b-image'
+                        image = result.property('image')
+                        if not isinstance(image, QImage):
+                            raise RuntimeError
+                        gate = 'b-nullgrab'
+                        if image.isNull():
+                            raise RuntimeError
+                        observation = raw(image)
+                        require_current(result)
+                    except MissingConverter:
+                        observation = 'bridge'
+                    if grab_epoch() != epoch:
+                        raise RuntimeError
+                    return observation
+
+                phase = 'b'
+                shot, epoch = capture(white_url)
+                # Read the retained result before any further event processing.
+                suffix = ' G ' + snapshot(epoch) if fixed else ''
+                body = observe(shot, seen) + suffix
+                reference = NORMAL + ' G ' + RAW_NORMAL if fixed else NORMAL
+
+                phase = gate = 'close'
+                if not window.close():
+                    raise RuntimeError
+                gate = 'events'
+                app.processEvents()
+                check_calls(calls)
+            except BaseException as exc:
+                if gate.startswith('import-') and isinstance(exc, ImportError):
+                    text = str(exc)
+                    kind = library(text)
+                    if not kind:
+                        kind = 'module' if isinstance(exc, ModuleNotFoundError) else 'other'
+                        if 'undefined symbol' in text or 'cannot import name' in text:
+                            kind = 'symbol'
+                    gate += '-' + kind
+                print('fail ' + (warning or gate))
+                sys.exit(1)
+
+            print('obs', 'H' if fixed else 'F', body)
+            sys.exit(int(body != reference))
         run: |
+          set +x
+          exec 2>/dev/null
+          umask 077
+          ulimit -c 0 || { echo 'thumb fail source'; exit 1; }
           set -o pipefail
-          pnpm check 2>&1 | tee ../check.log
+          status=0
+          # Preserve trailing newlines and reject NUL rather than losing bytes in Bash.
+          read_report() {
+            IFS= read -r -d '' bytes && return 2
+            printf '%s.' "$bytes"
+          }
+          reply=$(python3.12 -I -B - 3>&1 >/dev/null <<'PY' | read_report
+          import base64
+          import json
+          import os
+          import re
+          import struct
+          import subprocess
+          import sys
+          import zlib
+          from functools import partial
+          from pathlib import Path
+          from tempfile import TemporaryDirectory
+          from urllib.parse import urlsplit
 
-      # Repeats the end of the output in the run summary and as an error annotation.
-      - name: Show check output
-        if: failure()
-        shell: bash
-        run: |
-          tail -n 200 check.log > failures.txt || true
-          cat failures.txt
-          { echo '### pnpm check'; echo '```'; cat failures.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
-          msg=$(head -c 60000 failures.txt)
-          msg=${msg//'%'/'%25'}; msg=${msg//$'\r'/'%0D'}; msg=${msg//$'\n'/'%0A'}
-          echo "::error title=pnpm check::$msg"
+          H = '1a2dd0c374f5deffb94f2ed6f9f8293e6a844e69'
+          C = '634bcaa5cbc2af13c2e33ab2f55fab11747a7886'
+          STAGES: dict[str, str] = {'fixed': 'H', 'fill': 'F'}
+          NORMAL = os.environ['NORMAL']
+          RAW_NORMAL = os.environ['RAW_NORMAL']
+          RAW_PATTERN = os.environ['RAW_PATTERN']
+          REFERENCES = {'fixed': NORMAL + ' G ' + RAW_NORMAL, 'fill': NORMAL}
+          BEFORE = '630181e65ef1365d67789bd803fdfe7ecbeed7d1'
+          AFTER = 'd707b31404b7c93ce20650b28fa3227b2fd7392d'
+          W = '.github/workflows/ci.yml'
+          WORKFLOW_BLOB = '5f5bba52c310b7f03dbf52aaa5fedcda687175e7'
+          A = 'gui/src/app/AttachmentStrip.qml'
+          VERSION = '6.10.1'
+          os.set_inheritable(3, False)
+          LIBS = {'libGL.so.1': 'gl', 'libEGL.so.1': 'egl', 'libOpenGL.so.0': 'opengl',
+                  'libGLX.so.0': 'glx', 'libxkbcommon.so.0': 'xkb', 'libxkbcommon-x11.so.0': 'xkb-x11',
+                  'libxcb.so.1': 'xcb', 'libfontconfig.so.1': 'font'}
+          MISSING = r'(?:^|[\s/])([^\s/:]+\.so(?:\.[^\s/:]+)?): cannot open shared object file'
+          BLOCKS = dict(enumerate(os.environ['BLOCKS'].split('|'), 2))
+          CANVAS_STATES = os.environ['CANVAS_STATES'].split('|')
 
-      # The page's crypto libraries (@noble/*) and the rest of what ships in the bundle.
-      - name: Audit runtime dependencies
-        working-directory: web
-        run: pnpm audit --prod
+          def stderr_kind(data: bytes) -> str:
+              text = data.decode('utf-8', 'replace')
+              match = re.search(MISSING, text)
+              if match:
+                  return 'err-' + LIBS.get(match[1], 'lib-other')
+              patterns = (
+                  ('qpa', r'qt\.qpa|platform plugin'),
+                  ('qml', r'qqml|\.qml[: ]|qml:|qml module'),
+                  ('image', 'image|decode|libpng'),
+                  ('xdg', 'xdg_|qstandardpaths'),
+                  ('font-warning', 'font'),
+                  ('deprecated', 'deprecat'),
+                  ('python', r'traceback \(most recent call last\)'),
+                  ('qt', r'qt\.|\bq[A-Z]\w+[:(]'),
+              )
+              for kind, pattern in patterns:
+                  if re.search(pattern, text, re.I):
+                      return 'err-' + kind
+              return 'err-other'
 
-  gui:
-    name: gui (${{ matrix.os }})
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-24.04, windows-2025, macos-26]
-        include:
-          - os: windows-2025
-            target: x86_64-pc-windows-msvc
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target || '' }}
-      - *windows-toolchain
-      - uses: Swatinem/rust-cache@v2
-      - uses: ./.github/actions/gui-deps
-      - uses: ./.github/actions/web-install
+          def failure_lines(stage: str, table: dict) -> dict[bytes, str]:
+              reasons = os.environ['GATES'].split('|')
+              shots = os.environ['SHOTS'].split('|')
+              if stage == 'fixed':
+                  reasons.append('b-canvas')
+                  reasons.extend('b-canvas-' + state for state in CANVAS_STATES)
+                  shots.extend(BLOCKS.values())
+                  shots.extend(os.environ['GRAB_GATES'].split('|'))
+              else:
+                  shots.append('fill')
+              reasons.extend('b-' + shot for shot in shots)
+              for module in os.environ['IMPORTS'].split('|'):
+                  reasons.append('import-' + module)
+                  for kind in [*LIBS.values(), 'lib-other', 'module', 'symbol', 'other']:
+                      reasons.append(f'import-{module}-{kind}')
+              locations = ['unknown']
+              for name, lines in table.values():
+                  locations.extend(name + '-' + line for line in [*lines.values(), 'Lunknown'])
+              reasons.extend(f'warn-{phase}-{kind}-{where}' for phase in ('load', 'expose', 'b', 'close')
+                             for kind in os.environ['CATEGORIES'].split('|') for where in locations)
+              return {f'fail {reason}\n'.encode('ascii'): reason for reason in reasons}
 
-      # Two of the GUI tests start the real backend.
-      - name: Build ref-server
-        shell: bash
-        run: |
-          # Git Bash puts its own /usr/bin/link (GNU ln) before the MSVC linker that rustc runs.
-          [[ "$RUNNER_OS" == Windows ]] && mv /usr/bin/link.exe /usr/bin/link-gnu.exe
-          cargo build -p ref-server --locked
-          path="$PWD/target/debug/ref-server"
-          # Git Bash writes /d/a/... for D:\a\...; CMake, the tests and ref-server's launcher need
-          # a path Windows understands (D:/a/...).
-          [[ "$RUNNER_OS" == Windows ]] && path="$(cygpath -m "$path.exe")"
-          echo "REF_SERVER_BIN=$path" >> "$GITHUB_ENV"
+          class ProbeFailure(Exception):
+              """Fixed supervisor reason or an exact failure-table entry."""
 
-      - uses: ./.github/actions/gui-build
-        with:
-          cache-key: ci
-          cmake-args: >-
-            -DREF_SERVER=${{ env.REF_SERVER_BIN }} -DREF_GUI_REQUIRE_MERMAID=ON -DREF_GUI_REQUIRE_MATH=ON
-            ${{ matrix.target && format('-DREF_GUI_RUST_TARGET={0}', matrix.target) || '' }}
+          def outcome(result: subprocess.CompletedProcess[bytes], stage: str, failures: dict[bytes, str]) -> str:
+              rc = result.returncode
+              if rc < 0:
+                  raise ProbeFailure('signal')
+              if rc not in (0, 1):
+                  raise ProbeFailure('exit')
+              if rc == 1 and result.stdout in failures:
+                  raise ProbeFailure(failures[result.stdout])
 
-      - name: Test
-        shell: bash
-        env:
-          QT_QPA_PLATFORM: offscreen
-          REF_GUI_REQUIRE_MERMAID: "1"
-          REF_GUI_REQUIRE_MATH: "1"
-        run: |
-          set -o pipefail
-          # Windows has no rpath: the DLLs are found through PATH. A path with a drive letter
-          # (D:/a/...) would be split at the colon by bash, so it goes in as /d/a/....
-          qt_bin="$REF_QT_DIR/bin"
-          deps_bin="$REF_DEPS_DIR/prefix/bin"
-          if command -v cygpath > /dev/null; then
-            qt_bin="$(cygpath -u "$qt_bin")"
-            deps_bin="$(cygpath -u "$deps_bin")"
+              box = r'((logical|frame|mid|far|other)-){2}((quarter|half|full|other)-){2}'
+              samples = r'((white|surface|bg|other|mixed)-){5}'
+              body = f'(two|one|mix)-({box}|none-none-none-none-){samples}(pass|miss)-(pass|miss)'
+              if stage == 'fixed':
+                  body += ' G ' + RAW_PATTERN
+              pattern = f'obs {STAGES[stage]} ({body})\n'.encode('ascii')
+              match = re.fullmatch(pattern, result.stdout)
+              if not match:
+                  raise ProbeFailure('protocol' if rc else 'stdout')
+              observation = match[1].decode('ascii')
+              if rc != int(observation != REFERENCES[stage]):
+                  raise ProbeFailure('protocol')
+              if result.stderr != b'':
+                  raise ProbeFailure('stderr')
+              return observation
+
+          def png(opaque: bool) -> str:
+              size = 56
+              pixel = b'\xff\xff\xff' + bytes([255 if opaque else 0])
+              scanlines = (b'\0' + pixel * size) * size
+              header = struct.pack('>IIBBBBB', size, size, 8, 6, 0, 0, 0)
+              data = bytearray(b'\x89PNG\r\n\x1a\n')
+              for kind, body in [(b'IHDR', header), (b'IDAT', zlib.compress(scanlines)), (b'IEND', b'')]:
+                  data.extend(struct.pack('>I', len(body)) + kind + body)
+                  data.extend(struct.pack('>I', zlib.crc32(kind + body)))
+              return 'data:image/png;base64,' + base64.b64encode(data).decode('ascii')
+
+          MODULE = '''module RefGui
+          AttachmentStrip 1.0 AttachmentStrip.qml
+          PlainToolTip 1.0 PlainToolTip.qml
+          singleton Theme 1.0 Theme.qml
+          singleton Motion 1.0 Motion.qml
+          singleton UiScale 1.0 UiScale.qml
+          singleton SystemFonts 1.0 SystemFonts.qml
+          Icon 1.0 Icon.qml
+          '''
+          FONTS = '''pragma Singleton
+          import QtQuick
+          QtObject {
+              readonly property font fixed: Qt.font({family: "Monospace"})
+          }
+          '''
+          ICON = '''import QtQuick
+          Item {
+              required property string name
+              property int size
+              property color color
+              width: size
+              height: size
+          }
+          '''
+
+          stage = 'source'
+          detail = ''
+          observations: dict[str, str] = {}
+          try:
+              if os.environ['HOSTED'] != 'github-hosted' or os.environ.get('DEBUG_MODE'):
+                  raise RuntimeError
+              if os.uname().sysname != 'Linux' or os.uname().machine != 'x86_64':
+                  raise RuntimeError
+              if os.environ['GITHUB_REF'] != 'refs/heads/validation/rc12-f7-thumb-10':
+                  raise RuntimeError
+              if sys.implementation.name != 'cpython' or sys.version_info[:2] != (3, 12):
+                  raise RuntimeError
+
+              with TemporaryDirectory(dir=os.environ['RUNNER_TEMP']) as temp:
+                  root = Path(temp)
+                  envs = {}
+                  for label in ('source', 'install', 'runtime', *STAGES):
+                      envs[label] = {'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8'}
+                      for key in ('HOME', 'TMPDIR', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME',
+                                  'XDG_CACHE_HOME', 'XDG_STATE_HOME', 'XDG_RUNTIME_DIR'):
+                          path = root / f'{label}-{key}'
+                          path.mkdir(mode=0o700)
+                          envs[label][key] = str(path)
+
+                  run = partial(subprocess.run, check=True, close_fds=True, capture_output=True, timeout=30)
+                  git = partial(run, env=envs['source'] | {'GIT_NO_REPLACE_OBJECTS': '1'})
+                  checks = {
+                      ('rev-list', '-1', '--parents', 'HEAD'): f'{H} {C}\n',
+                      ('rev-parse', H + '^{tree}'): 'c6c342e43bffc69ee962a260c88316729f8b7e7a\n',
+                      ('rev-parse', C + '^{tree}'): '08c7f8e7756353430d54b44acc6a79b19ee34c09\n',
+                      ('diff-tree', '-r', '--raw', '--no-renames', '--no-abbrev', C, H):
+                          f':100644 100644 {BEFORE} {AFTER} M\t{A}\n',
+                      ('rev-parse', C + ':' + A): BEFORE + '\n',
+                      ('rev-parse', H + ':' + A): AFTER + '\n',
+                      ('rev-parse', C + ':' + W): WORKFLOW_BLOB + '\n',
+                      ('rev-parse', H + ':' + W): WORKFLOW_BLOB + '\n',
+                      ('status', '--porcelain=v1', '--ignored', '--untracked-files=all'): '',
+                  }
+                  actual = {args: git(['git', *args]).stdout.decode('ascii') for args in checks}
+                  if actual != checks:
+                      raise RuntimeError
+
+                  probe = root / 'probe.py'
+                  copies = {}
+                  originals = ('AttachmentStrip', 'PlainToolTip', 'Theme', 'Motion', 'UiScale')
+                  for label in STAGES.values():
+                      module = root / label / 'RefGui'
+                      module.mkdir(parents=True)
+                      copies[module.parent / 'Probe.qml'] = os.environ['WINDOW'].encode()
+                      copies[module / 'qmldir'] = MODULE.encode()
+                      copies[module / 'SystemFonts.qml'] = FONTS.encode()
+                      copies[module / 'Icon.qml'] = ICON.encode()
+                      for name in originals:
+                          src = f'{H}:gui/src/app/{name}.qml'
+                          copies[module / f'{name}.qml'] = git(['git', 'cat-file', 'blob', src]).stdout
+                  names = {'Probe.qml': 'probe', 'RefGui/AttachmentStrip.qml': 'strip',
+                           'RefGui/PlainToolTip.qml': 'tip', 'RefGui/Theme.qml': 'theme',
+                           'RefGui/Motion.qml': 'motion', 'RefGui/UiScale.qml': 'scale',
+                           'RefGui/SystemFonts.qml': 'fonts', 'RefGui/Icon.qml': 'icon'}
+                  tables = {}
+                  for mode, label in STAGES.items():
+                      tables[mode] = {}
+                      for path, name in names.items():
+                          count = len(copies[root / label / path].splitlines())
+                          lines = {n: f'L{n}' for n in range(1, count + 1)}
+                          tables[mode][path] = (name, lines)
+                  header = f'LIBS = {LIBS!r}\nMISSING = {MISSING!r}\nBLOCKS = {BLOCKS!r}\nTABLES = {tables!r}\n'
+                  header += f'CANVAS_STATES = {CANVAS_STATES!r}\nNORMAL = {NORMAL!r}\n'
+                  header += f'RAW_NORMAL = {RAW_NORMAL!r}\n'
+                  copies[probe] = (header + os.environ['PROBE']).encode()
+                  for path, content in copies.items():
+                      path.write_bytes(content)
+                  inputs = f'{png(True)}\n'.encode('ascii')
+
+                  stage = 'install'
+                  install = partial(run, cwd=root, env=envs[stage] | {'PIP_CONFIG_FILE': '/dev/null'})
+                  install([sys.executable, '-I', '-B', '-m', 'venv', 'venv'], timeout=90)
+                  python = [str(root / 'venv/bin/python'), '-I', '-B']
+                  packages = ('PySide6-Essentials', 'shiboken6')
+                  install([*python, '-m', 'pip', '--isolated', '--disable-pip-version-check', '--no-cache-dir',
+                           'install', '--index-url', 'https://pypi.org/simple', '--only-binary=:all:',
+                           '--no-deps', '--no-compile', '--report', 'report.json',
+                           *(f'{name}=={VERSION}' for name in packages)], timeout=360)
+                  report = json.loads((root / 'report.json').read_bytes())['install']
+                  urls = [urlsplit(item['download_info']['url']) for item in report]
+                  if len(urls) != 2 or not all(u.scheme == 'https' and u.netloc == 'files.pythonhosted.org'
+                          and u.path.endswith('_x86_64.whl') for u in urls):
+                      raise RuntimeError
+                  versions = install([*python, '-c', 'from importlib.metadata import version; '
+                      'from PySide6.QtCore import qVersion; '
+                      'print(version("PySide6-Essentials"), version("shiboken6"), qVersion())'])
+                  if versions.stdout != f'{VERSION} {VERSION} {VERSION}\n'.encode() or versions.stderr:
+                      raise RuntimeError
+
+                  stage = 'runtime'
+                  detail = 'setup'
+                  runtime = root / 'runtime'
+                  if not re.fullmatch(r'/[A-Za-z0-9_./-]+', str(runtime)):
+                      raise ValueError
+                  apt = '/usr/bin/apt-get'
+                  dpkg = '/usr/bin/dpkg-deb'
+                  keyring = '/usr/share/keyrings/ubuntu-archive-keyring.gpg'
+                  for tool, access in [(apt, os.X_OK), (dpkg, os.X_OK), (keyring, os.R_OK)]:
+                      if not Path(tool).is_file() or not os.access(tool, access):
+                          raise RuntimeError
+                  runtime.mkdir(mode=0o700)
+                  for directory in ('empty', 'lists/partial', 'cache/archives/partial', 'log', 'debs', 'sysroot'):
+                      (runtime / directory).mkdir(parents=True, mode=0o700)
+                  (runtime / 'status').touch(exist_ok=False)
+                  debs = runtime / 'debs'
+                  sysroot = runtime / 'sysroot'
+                  sources = {'noble': 'archive', 'noble-updates': 'archive', 'noble-security': 'security'}
+                  (runtime / 'ubuntu.list').write_text(''.join(
+                      f'deb [arch=amd64 signed-by={keyring}] https://{host}.ubuntu.com/ubuntu {suite} main\n'
+                      for suite, host in sources.items()), encoding='ascii')
+                  config = runtime / 'apt.conf'
+                  config.write_text(f'''
+          Dir::Etc "{runtime}";
+          Dir::Etc::parts "{runtime}/empty";
+          Dir::Etc::main "/dev/null";
+          Dir::Etc::sourceparts "{runtime}/empty";
+          Dir::Etc::sourcelist "{runtime}/ubuntu.list";
+          Dir::Etc::preferencesparts "{runtime}/empty";
+          Dir::State "{runtime}";
+          Dir::State::lists "{runtime}/lists";
+          Dir::State::status "{runtime}/status";
+          Dir::Cache "{runtime}/cache";
+          Dir::Cache::pkgcache "";
+          Dir::Cache::srcpkgcache "";
+          Dir::Log "{runtime}/log";
+          APT::Architecture "amd64";
+          APT::Architectures {{ "amd64"; }};
+          Acquire::Languages "none";
+          Acquire::Retries "0";
+          ''', encoding='ascii')
+                  apt_env = envs[stage] | {'APT_CONFIG': str(config)}
+                  detail = 'index'
+                  run([apt, '-o', 'APT::Update::Error-Mode=any', 'update'], cwd=runtime, env=apt_env, timeout=90)
+                  for suite in sources:
+                      pattern = f'*_dists_{suite}_main_binary-amd64_Packages*'
+                      if not any(p.is_file() and p.stat().st_size for p in (runtime / 'lists').glob(pattern)):
+                          raise RuntimeError
+
+                  detail = 'download'
+                  libs = {'libegl1': 'libEGL.so.1', 'libglvnd0': 'libGLdispatch.so.0',
+                          'libgl1': 'libGL.so.1', 'libglx0': 'libGLX.so.0', 'libxkbcommon0': 'libxkbcommon.so.0'}
+                  run([apt, 'download', *(name + ':amd64' for name in libs)], cwd=debs, env=apt_env, timeout=60)
+
+                  detail = 'package'
+                  files = list(debs.iterdir())
+                  if len(files) != len(libs):
+                      raise RuntimeError
+                  versions = {}
+                  fields = ('Package', 'Architecture', 'Version')
+                  for path in files:
+                      if path.suffix != '.deb' or path.is_symlink() or not path.is_file():
+                          raise RuntimeError
+                      data = run([dpkg, '-f', path, *fields], cwd=runtime, env=envs[stage]).stdout
+                      rows = data.decode('ascii').splitlines()
+                      info = dict(row.split(': ', 1) for row in rows)
+                      if len(rows) != len(fields) or info.keys() != set(fields):
+                          raise ValueError
+                      name = info['Package']
+                      if name not in libs or name in versions or info['Architecture'] != 'amd64':
+                          raise ValueError
+                      versions[name] = info['Version'].strip()
+                  if versions.keys() != libs.keys() or not all(versions.values()):
+                      raise ValueError
+                  if len({v for name, v in versions.items() if name != 'libxkbcommon0'}) != 1:
+                      raise ValueError
+
+                  detail = 'extract'
+                  for path in files:
+                      run([dpkg, '-x', path, sysroot], cwd=runtime, env=envs[stage])
+                  libdir = sysroot / 'usr/lib/x86_64-linux-gnu'
+                  if libdir.resolve(strict=True) != libdir:
+                      raise ValueError
+                  for soname in libs.values():
+                      target = (libdir / soname).resolve(strict=True)
+                      if not target.is_relative_to(libdir) or not target.is_file() or ':' in str(target):
+                          raise ValueError
+                  detail = ''
+
+                  qt = {'QT_QPA_PLATFORM': 'offscreen', 'QT_QUICK_BACKEND': 'software', 'QT_SCALE_FACTOR': '2',
+                        'LD_LIBRARY_PATH': str(libdir), 'QML_DISABLE_DISK_CACHE': '1'}
+                  for stage, label in STAGES.items():
+                      detail = 'copy'
+                      if any(path.read_bytes() != data for path, data in copies.items()):
+                          raise RuntimeError
+                      failures = failure_lines(stage, tables[stage])
+                      detail = 'spawn'
+                      try:
+                          result = run([*python, str(probe), stage], cwd=root / label,
+                                       env=envs[stage] | qt, input=inputs, check=False)
+                          observations[label] = outcome(result, stage, failures)
+                      except subprocess.TimeoutExpired as exc:
+                          detail = 'timeout'
+                          stderr = exc.stderr
+                      except ProbeFailure as exc:
+                          detail = str(exc)
+                          stderr = result.stderr
+                      else:
+                          detail = ''
+                          continue
+                      if stderr:
+                          detail += ' ' + stderr_kind(stderr)
+                      raise RuntimeError
+
+                  stage = 'post'
+                  actual = {args: git(['git', *args]).stdout.decode('ascii') for args in checks}
+                  if actual != checks:
+                      raise RuntimeError
+
+              # Publish only after both the Git checks and temporary cleanup succeed.
+              fixed, fill = observations['H'], observations['F']
+              report = f'thumb diag H {fixed} F {fill}\n'.encode('ascii')
+              failed = fixed != REFERENCES['fixed'] or fill != REFERENCES['fill']
+          except BaseException:
+              suffix = ' ' + detail if detail else ''
+              os.write(3, f'thumb fail {stage}{suffix}\n'.encode('ascii'))
+              sys.exit(1)
+          os.write(3, report)
+          sys.exit(int(failed))
+          PY
+          ) || status=$?
+
+          internal() { echo 'thumb fail internal'; exit 1; }
+          [[ $reply == *$'\n.' ]] || internal
+          line=${reply%$'\n.'}
+          box='((logical|frame|mid|far|other)-){2}((quarter|half|full|other)-){2}'
+          samples='((white|surface|bg|other|mixed)-){5}'
+          body="(two|one|mix)-($box|none-none-none-none-)$samples(pass|miss)-(pass|miss)"
+          diag="^thumb diag H $body G $RAW_PATTERN F $body$"
+          if [[ $line =~ $diag ]]; then
+            expected=1
+            if [[ $line == "thumb diag H $NORMAL G $RAW_NORMAL F $NORMAL" ]]; then expected=0; fi
+            [[ $status == "$expected" ]] || internal
+            printf '%s\n' "$line"
+            exit "$expected"
           fi
-          export PATH="$qt_bin:$deps_bin:$PATH"
-          export QML_IMPORT_PATH="$REF_DEPS_DIR/prefix/lib/qml"
-          # Bound hung GUI tests to 5 minutes instead of ctest's 25-minute default
-          # (tst_main_window alone runs 60+ full QML window tests and takes ~115s on macOS).
-          ctest --test-dir "$REF_GUI_BUILD_DIR" --output-on-failure --timeout 300 2>&1 | tee ctest.log && exit 0
-          # On Windows, each QtTest also writes its first-run log to $REF_GUI_BUILD_DIR/qt-<name>.txt
-          # via CMakeLists.txt; append those captured logs without rerunning the tests.
-          failed_list="$REF_GUI_BUILD_DIR/Testing/Temporary/LastTestsFailed.log"
-          if [[ "$RUNNER_OS" == Windows && -f "$failed_list" ]]; then
-            {
-              while IFS=: read -r _ name || [[ -n "$name" ]]; do
-                name="${name%$'\r'}"
-                [[ -n "$name" ]] || continue
-                echo "----- $name (first-run log) -----"
-                log="$REF_GUI_BUILD_DIR/qt-$name.txt"
-                if [[ -f "$log" ]]; then
-                  cat "$log" 2>&1 || echo "(failed to read log: $log)"
-                else
-                  echo "(no first-run log written: $log)"
-                fi
-              done < "$failed_list"
-            } 2>&1 | tee -a ctest.log
+          [[ $status == 1 ]] || internal
+          case "$line" in
+            'thumb fail source'|'thumb fail install'|'thumb fail post') echo "$line"; exit 1 ;;
+            'thumb fail runtime setup'|'thumb fail runtime index'|'thumb fail runtime download'|\
+            'thumb fail runtime package'|'thumb fail runtime extract') echo "$line"; exit 1 ;;
+          esac
+
+          supervisor='copy|spawn|timeout|signal|exit|protocol|stderr|stdout'
+          imports="import-($IMPORTS)(-($LIBRARIES|module|symbol|other))?"
+          file='probe|strip|tip|theme|motion|scale|fonts|icon'
+          where="unknown|($file)-L(unknown|[1-9][0-9]{0,2})"
+          phases='load|expose|b|close'
+          case "$line" in
+            'thumb fail fixed '*) shots="$SHOTS|$BLOCKS|$GRAB_GATES|canvas(-($CANVAS_STATES))?" ;;
+            'thumb fail fill '*) shots="$SHOTS|fill" ;;
+            *) internal ;;
+          esac
+          warning="warn-($phases)-($CATEGORIES)-($where)"
+          reason="$supervisor|$GATES|$imports|b-($shots)|$warning"
+          err="$LIBRARIES|qpa|qml|image|xdg|font-warning|deprecated|python|qt|other"
+          valid="^thumb fail (fixed|fill) ($reason)( err-($err))?$"
+          [[ $line =~ $valid ]] || internal
+          numbered="-($file)-L([1-9][0-9]{0,2})"
+          if [[ $line =~ $numbered ]]; then
+            declare -A limits=([probe]=254 [strip]=327 [tip]=55 [theme]=182 [motion]=57 [scale]=8 [fonts]=5 [icon]=8)
+            (( BASH_REMATCH[2] <= limits[${BASH_REMATCH[1]}] )) || internal
           fi
+          printf '%s\n' "$line"
           exit 1
-
-      - name: Show failed GUI tests
-        if: failure()
-        shell: bash
-        run: |
-          tail -n 300 ctest.log > failures.txt || true
-          cat failures.txt
-          { echo '### GUI tests (${{ matrix.os }})'; echo '```'; cat failures.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
-          msg=$(head -c 60000 failures.txt)
-          msg=${msg//'%'/'%25'}; msg=${msg//$'\r'/'%0D'}; msg=${msg//$'\n'/'%0A'}
-          echo "::error title=GUI tests (${{ matrix.os }})::$msg"
-
-  # The tests of use-after-free and lifetime fixes only fail under AddressSanitizer. Debug,
-  # because the optimizer's -Wmaybe-uninitialized warnings are errors in the sanitizer build.
-  gui-sanitizers:
-    name: gui tests with ASan and UBSan
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - uses: ./.github/actions/gui-deps
-      - uses: ./.github/actions/web-install
-
-      - name: Build ref-server
-        run: |
-          cargo build -p ref-server --locked
-          echo "REF_SERVER_BIN=$PWD/target/debug/ref-server" >> "$GITHUB_ENV"
-
-      - uses: ./.github/actions/gui-build
-        with:
-          build-type: Debug
-          cache-key: ci-asan
-          cmake-args: -DREFGUI_SANITIZE=ON -DREF_SERVER=${{ env.REF_SERVER_BIN }} -DREF_GUI_REQUIRE_MERMAID=ON -DREF_GUI_REQUIRE_MATH=ON
-
-      # Any ASan, UBSan or LeakSanitizer report ends the test that hit it with an error.
-      - name: Test
-        env:
-          QT_QPA_PLATFORM: offscreen
-          REF_GUI_REQUIRE_MERMAID: "1"
-          REF_GUI_REQUIRE_MATH: "1"
-          ASAN_OPTIONS: halt_on_error=1:detect_leaks=1
-          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
-        run: |
-          export REF_STATE_DIR="$RUNNER_TEMP/ref-state" REF_DATA_DIR="$RUNNER_TEMP/ref-data"
-          export QML_IMPORT_PATH="$REF_DEPS_DIR/prefix/lib/qml"
-          ctest --test-dir "$REF_GUI_BUILD_DIR" -E '^(tst_main_window|tst_app_smoke)$' --output-on-failure --timeout 300
-          # Both tst_main_window and tst_app_smoke load Main.qml with its Qt 6.12 secondary window (FloatingBallWindow),
-          # which triggers an internal Qt QQmlPropertyCapture/QQuickWindow LSan false positive on teardown; keep ASan/UBSan enabled.
-          ASAN_OPTIONS=halt_on_error=1:detect_leaks=0 \
-            ctest --test-dir "$REF_GUI_BUILD_DIR" -R '^(tst_main_window|tst_app_smoke)$' --output-on-failure --timeout 300
