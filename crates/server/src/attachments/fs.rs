@@ -1,6 +1,8 @@
 //! Handle-based access below a trusted data directory. No lookup repairs a
 //! permission, follows a shard link or overwrites a pre-existing object.
 use super::Failure::{self, Busy, Damaged, Missing, Unavailable};
+#[cfg(all(test, windows))]
+use crate::attachments::tests::pin_probe::{self as pp, Site as S};
 use sha2::{Digest, Sha256};
 use std::fs::{File, TryLockError};
 use std::io::{self, Read, Write};
@@ -113,6 +115,8 @@ pub(crate) fn data_dir(path: &Path) -> Result<Arc<Dir>> {
     }
     #[cfg(unix)]
     let file = platform::directory(None, &path).map_err(lookup)?;
+    #[cfg(all(test, windows))]
+    pp::enter(pp::Part::Leaf2, ancestors.len(), ancestors.len());
     let id = platform::inspect(&file, Kind::Data)?;
     Ok(Arc::new(Dir {
         path,
@@ -856,6 +860,7 @@ mod platform {
         let mut owner = null_mut();
         let mut acl = null_mut();
         let mut descriptor = null_mut();
+        #[cfg(test)] pp::at(S::Ssecurity);
         // SAFETY: the descriptor owns all referenced SIDs and ACEs.
         let code = unsafe {
             GetSecurityInfo(
@@ -867,6 +872,7 @@ mod platform {
         require(code == 0)?;
         let descriptor = Descriptor(descriptor);
         let mut service = null_mut();
+        #[cfg(test)] pp::at(S::Service);
         require(unsafe { ConvertStringSidToSidA(INSTALLER.as_ptr().cast(), &mut service) != 0 })?;
         let service = Descriptor(service);
         // SAFETY: both allocations stay live until the entire decision is made.
@@ -874,6 +880,13 @@ mod platform {
         if matches!(kind, ParentKind::Mixed) {
             let service_result = service.release();
             let descriptor_result = descriptor.release();
+            #[cfg(test)]
+            pp::at(match (service_result.is_err(), descriptor_result.is_err()) {
+                (true, true) => S::Mbothfree,
+                (true, false) => S::Mservicefree,
+                (false, true) => S::Mdescriptorfree,
+                (false, false) => S::Unset,
+            });
             service_result.and(descriptor_result)?;
         }
         Ok(())
@@ -883,11 +896,16 @@ mod platform {
     unsafe fn allow_sid(entry: *mut c_void, size: u16, exact: bool) -> Result<PSID> {
         const START: usize = offset_of!(ACCESS_ALLOWED_ACE, SidStart);
         const HEADER: usize = offset_of!(SID, SubAuthority);
+        #[cfg(test)] pp::at(if exact { S::Mheader } else { S::Sheader });
         let tail = usize::from(size).checked_sub(START + HEADER).ok_or(Damaged)?;
         let sid = unsafe { entry.byte_add(START) };
         let count = unsafe { *sid.byte_add(offset_of!(SID, SubAuthorityCount)).cast::<u8>() };
         let bytes = usize::from(count).checked_mul(size_of::<u32>()).ok_or(Damaged)?;
-        require(bytes <= tail && (!exact || bytes == tail))?;
+        #[cfg(test)] pp::at(if exact { S::Mtail } else { S::Stail });
+        require(bytes <= tail && (!exact || {
+            #[cfg(test)] pp::at(S::Mextra);
+            bytes == tail
+        }))?;
         Ok(sid)
     }
 
@@ -903,13 +921,25 @@ mod platform {
                 || IsWellKnownSid(sid, WinBuiltinAdministratorsSid) != 0
                 || EqualSid(sid, service) != 0
         };
-        require(!owner.is_null() && unsafe { IsValidSid(owner) } != 0 && trusted(owner))?;
+        #[cfg(test)] pp::at(S::Sownernull);
+        require(!owner.is_null() && {
+            #[cfg(test)] pp::at(S::Sownerinvalid);
+            (unsafe { IsValidSid(owner) }) != 0
+        } && {
+            #[cfg(test)] pp::at(S::Sownertrust);
+            trusted(owner)
+        })?;
         // Public traverse/read/create on a system parent does not authorize
         // replacing an existing pinned child. Reject delete and ACL mutation.
         unsafe {
-            require(!acl.is_null() && IsValidAcl(acl) != 0)?;
+            #[cfg(test)] pp::at(S::Sdaclnull);
+            require(!acl.is_null() && {
+                #[cfg(test)] pp::at(S::Sdaclinvalid);
+                IsValidAcl(acl) != 0
+            })?;
             for i in 0..(*acl).AceCount {
                 let mut ptr = null_mut();
+                #[cfg(test)] pp::at(S::Sace);
                 require(GetAce(acl, i.into(), &mut ptr) != 0)?;
                 let header = &*ptr.cast::<ACE_HEADER>();
                 if u32::from(header.AceType) == ACCESS_DENIED_ACE_TYPE
@@ -917,18 +947,24 @@ mod platform {
                 {
                     continue;
                 }
-                require(u32::from(header.AceType) == ACCESS_ALLOWED_ACE_TYPE
-                    && usize::from(header.AceSize) >= size_of::<ACCESS_ALLOWED_ACE>())?;
+                #[cfg(test)] pp::at(S::Sacetype);
+                require(u32::from(header.AceType) == ACCESS_ALLOWED_ACE_TYPE && {
+                    #[cfg(test)] pp::at(S::Sacesize);
+                    usize::from(header.AceSize) >= size_of::<ACCESS_ALLOWED_ACE>()
+                })?;
                 let ace = ptr.cast::<ACCESS_ALLOWED_ACE>();
                 if (*ace).Mask & MUTATE == 0 {
                     continue;
                 }
                 let sid = allow_sid(ptr, header.AceSize, false)?;
+                #[cfg(test)] pp::at(S::Sinvalid);
                 require(IsValidSid(sid) != 0)?;
                 if trusted(sid) {
                     continue;
                 }
+                #[cfg(test)] pp::at(S::Smutate);
                 let user = mixed_user.ok_or(Damaged)?;
+                #[cfg(test)] pp::mixed();
                 mixed_acl(owner, acl, user, i)?;
                 return Ok(ParentKind::Mixed);
             }
@@ -938,32 +974,50 @@ mod platform {
 
     // SAFETY: sid is null or points to a complete SID in the live descriptor.
     unsafe fn sid_text(sid: PSID) -> Result<String> {
-        require(!sid.is_null() && unsafe { IsValidSid(sid) } != 0)?;
+        #[cfg(test)] let owner = pp::site() == Some(S::Mownerinvalid);
+        #[cfg(test)] pp::at(S::Unset);
+        require(!sid.is_null() && {
+            #[cfg(test)] pp::at(if owner { S::Mownerinvalid } else { S::Mallowinvalid });
+            (unsafe { IsValidSid(sid) }) != 0
+        })?;
         let mut text = null_mut();
+        #[cfg(test)] pp::at(if owner { S::Mownerconvert } else { S::Mallowconvert });
         require(unsafe { ConvertSidToStringSidA(sid, &mut text) } != 0)?;
         let copy = unsafe { CStr::from_ptr(text.cast()) }.to_owned();
+        #[cfg(test)] pp::at(if owner { S::Mownerfree } else { S::Mallowfree });
         require(unsafe { LocalFree(text.cast()) }.is_null())?;
+        #[cfg(test)] pp::at(if owner { S::Mownertext } else { S::Mallowtext });
         copy.into_string().map_err(|_| Damaged)
     }
 
     // SAFETY: reuse system_acl's descriptor, not the earlier privacy snapshot.
     unsafe fn mixed_acl(owner: PSID, acl: *mut ACL, user: &str, failed: u16) -> Result<()> {
         let built_in = |sid: &str| matches!(sid, "S-1-5-18" | "S-1-5-32-544");
+        #[cfg(test)] pp::at(S::Mownerinvalid);
         let owner = unsafe { sid_text(owner) }?;
+        #[cfg(test)] pp::at(S::Mownertrust);
         require(built_in(&owner))?;
-        require(!acl.is_null() && unsafe { IsValidAcl(acl) } != 0)?;
+        #[cfg(test)] pp::at(S::Unset);
+        require(!acl.is_null() && {
+            #[cfg(test)] pp::at(S::Mdaclinvalid);
+            (unsafe { IsValidAcl(acl) }) != 0
+        })?;
         let mut private_rejected = false;
         let mut user_failed = false;
         let count = unsafe { (*acl).AceCount };
         for index in 0..count {
             let mut entry = null_mut();
+            #[cfg(test)] pp::at(S::Mace);
             require(unsafe { GetAce(acl, index.into(), &mut entry) } != 0)?;
             let header = unsafe { &*entry.cast::<ACE_HEADER>() };
             if u32::from(header.AceType) == ACCESS_DENIED_ACE_TYPE {
                 continue;
             }
-            require(u32::from(header.AceType) == ACCESS_ALLOWED_ACE_TYPE
-                && usize::from(header.AceSize) >= size_of::<ACCESS_ALLOWED_ACE>())?;
+            #[cfg(test)] pp::at(S::Macetype);
+            require(u32::from(header.AceType) == ACCESS_ALLOWED_ACE_TYPE && {
+                #[cfg(test)] pp::at(S::Macesize);
+                usize::from(header.AceSize) >= size_of::<ACCESS_ALLOWED_ACE>()
+            })?;
             let sid = unsafe { sid_text(allow_sid(entry, header.AceSize, true)?) }?;
             let mask = unsafe { (*entry.cast::<ACCESS_ALLOWED_ACE>()).Mask };
             let inherit_only = u32::from(header.AceFlags) & INHERIT_ONLY_ACE != 0;
@@ -973,24 +1027,35 @@ mod platform {
 
             // The first private mismatch must be an effective allow, not IO.
             if !private_rejected && !private {
+                #[cfg(test)] pp::at(S::Mio);
                 require(!inherit_only)?;
                 private_rejected = true;
             }
             if index == failed {
                 let user_only = sid == user && !system && !installer;
-                require(!inherit_only && mask & MUTATE != 0 && user_only)?;
+                #[cfg(test)] pp::at(S::Unset);
+                require(!inherit_only && mask & MUTATE != 0 && {
+                    #[cfg(test)] pp::at(S::Muser);
+                    user_only
+                })?;
                 user_failed = true;
             }
             // Even inherited and inherit-only writers must pass the non-root policy.
+            #[cfg(test)] pp::at(S::Mwriter);
             require(mask & WRITES == 0 || private || installer)?;
         }
-        require(private_rejected && user_failed)
+        #[cfg(test)] pp::at(S::Mprivate);
+        require(private_rejected && {
+            #[cfg(test)] pp::at(S::Unset);
+            user_failed
+        })
     }
 
     fn info(file: &File) -> Result<BY_HANDLE_FILE_INFORMATION> {
         let mut info = BY_HANDLE_FILE_INFORMATION::default();
         // SAFETY: the handle and output live through the call.
         require(unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } != 0)?;
+        #[cfg(test)] pp::at(if pp::site() == Some(S::Dirinfo) { S::Dirattrs } else { S::Idattrs });
         require(info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DEVICE
             | FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_RECALL_ON_OPEN
             | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS) == 0)?;
@@ -998,20 +1063,30 @@ mod platform {
     }
 
     pub(super) fn id(file: &File) -> Result<Id> {
+        #[cfg(test)] pp::at(S::Idinfo);
         let info = info(file)?;
         let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
-        require(index != 0 && info.dwVolumeSerialNumber != 0)?;
+        #[cfg(test)] pp::at(S::Zeroindex);
+        require(index != 0 && {
+            #[cfg(test)] pp::at(S::Zeroserial);
+            info.dwVolumeSerialNumber != 0
+        })?;
         Ok((info.dwVolumeSerialNumber.into(), index))
     }
 
     fn check_dir(file: &File) -> Result<()> {
-        require(info(file)?.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0)?;
+        #[cfg(test)] pp::at(S::Dirinfo);
+        let attributes = info(file)?.dwFileAttributes;
+        #[cfg(test)] pp::at(S::Notdir);
+        require(attributes & FILE_ATTRIBUTE_DIRECTORY != 0)?;
         let mut case = FILE_CASE_SENSITIVE_INFO::default();
+        #[cfg(test)] pp::at(S::Casequery);
         // SAFETY: fixed-size buffer for this information class.
         require(unsafe {
             GetFileInformationByHandleEx(file.as_raw_handle(), FileCaseSensitiveInfo,
                 (&raw mut case).cast(), size_of_val(&case) as u32) != 0
         })?;
+        #[cfg(test)] pp::at(S::Caseflags);
         require(case.Flags == 0)
     }
 
@@ -1022,10 +1097,12 @@ mod platform {
             buf.as_mut_ptr().cast(), size_of_val(&buf) as u32) };
         if ok == 0 {
             let code = io::Error::last_os_error().raw_os_error();
+            #[cfg(test)] pp::at(S::Streamerr);
             return require(directory && code == Some(ERROR_HANDLE_EOF as i32));
         }
         const MAIN: &str = "::$DATA";
         let info = unsafe { &*buf.as_ptr().cast::<FILE_STREAM_INFO>() };
+        #[cfg(test)] pp::at(S::Streampresent);
         require(!directory && info.NextEntryOffset == 0 && info.StreamNameLength as usize == MAIN.len() * 2)?;
         let name = unsafe {
             let ptr = buf.as_ptr().byte_add(offset_of!(FILE_STREAM_INFO, StreamName));
@@ -1065,9 +1142,18 @@ mod platform {
     ) -> Result<(Vec<File>, File, usize)> {
         let text = path.to_str().ok_or(Damaged)?;
         let bytes = text.as_bytes();
-        require(bytes.len() > 3 && bytes[0].is_ascii_uppercase() && &bytes[1..3] == b":\\")?;
+        #[cfg(test)] pp::at(S::Short);
+        require(bytes.len() > 3 && {
+            #[cfg(test)] pp::at(S::Letter);
+            bytes[0].is_ascii_uppercase()
+        } && {
+            #[cfg(test)] pp::at(S::Prefix);
+            &bytes[1..3] == b":\\"
+        })?;
         let drive = &text[..3];
         let wide: Vec<_> = drive.encode_utf16().chain([0]).collect();
+        #[cfg(test)] pp::enter(pp::Part::Root, 0, 0);
+        #[cfg(test)] pp::at(S::Drive);
         require(matches!(unsafe { GetDriveTypeW(wide.as_ptr()) }, DRIVE_FIXED | DRIVE_REMOVABLE))?;
         let mut parent = File::options().access_mode(DIR_ACCESS).share_mode(RW)
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
@@ -1075,31 +1161,56 @@ mod platform {
         check_dir(&parent)?;
         let volume = id(&parent)?.0;
         let mut filesystem = [0; 32];
+        #[cfg(test)] pp::at(S::Volume);
         require(unsafe { GetVolumeInformationByHandleW(parent.as_raw_handle(), null_mut(), 0,
             null_mut(), null_mut(), null_mut(), filesystem.as_mut_ptr(), filesystem.len() as u32) != 0 })?;
+        #[cfg(test)] pp::at(S::Ntfs);
         require(filesystem[..5].iter().copied().eq("NTFS\0".encode_utf16()))?;
         let guid = final_name(&parent, VOLUME_NAME_GUID).map_err(lookup)?;
-        require(guid.strip_prefix(r"\\?\Volume{").and_then(|v| v.strip_suffix(r"}\"))
-            .is_some_and(|v| v.len() == 36 && !v.contains('\\')))?;
-        require(final_name(&parent, VOLUME_NAME_DOS).map_err(lookup)? == format!(r"\\?\{drive}"))?;
+        #[cfg(test)] pp::at(S::Guidprefix);
+        require(guid.strip_prefix(r"\\?\Volume{").and_then(|v| {
+            #[cfg(test)] pp::at(S::Guidsuffix);
+            v.strip_suffix(r"}\")
+        }).is_some_and(|v| {
+            #[cfg(test)] pp::at(S::Guidlen);
+            v.len() == 36 && {
+                #[cfg(test)] pp::at(S::Guidsep);
+                !v.contains('\\')
+            }
+        }))?;
+        require(final_name(&parent, VOLUME_NAME_DOS).map_err(lookup)? == {
+            #[cfg(test)] pp::at(S::Dosmatch);
+            format!(r"\\?\{drive}")
+        })?;
         let mut chain = Vec::new();
         let mut first_private = None;
+        #[cfg(test)]
+        let total = if pp::snapshot().is_some() { text[3..].split('\\').count() } else { 0 };
         for part in text[3..].split('\\') {
             let depth = chain.len();
+            #[cfg(test)] pp::enter(pp::Part::Chain, depth, total);
             let privacy = crate::update::parent_privacy(&parent);
             match parent_rule(first_private.is_some(), depth, mixed_before, privacy)? {
                 ParentRule::Private => {
                     first_private.get_or_insert(depth);
                 }
-                ParentRule::System(user) => system_parent(&parent, user.as_deref())?,
+                ParentRule::System(user) => {
+                    #[cfg(test)] pp::fallback();
+                    system_parent(&parent, user.as_deref())?
+                }
             }
+            #[cfg(test)] pp::enter(pp::Part::Next, depth + 1, total);
             let next = relative(&parent, OsStr::new(part), DIR_ACCESS, RW, nt::FILE_OPEN,
                 nt::FILE_DIRECTORY_FILE, null_mut()).map_err(lookup)?;
             check_dir(&next)?;
-            require(id(&next)?.0 == volume)?;
+            require(id(&next)?.0 == {
+                #[cfg(test)] pp::at(S::Crossvol);
+                volume
+            })?;
             chain.push(parent);
             parent = next;
         }
+        #[cfg(test)] pp::enter(pp::Part::Leaf1, chain.len(), chain.len());
         inspect(&parent, Kind::Data)?;
         let private_from = first_private.unwrap_or(chain.len());
         Ok((chain, parent, private_from))

@@ -40,6 +40,8 @@ use windows_sys::Win32::System::Threading::{
 };
 
 use super::{ManagedPlan, process};
+#[cfg(all(test, windows))]
+use crate::attachments::tests::pin_probe::{self as pp, Site as S};
 
 const MAX_PLAN: usize = 512 * 1024;
 const READY_TIMEOUT: Duration = Duration::from_secs(90);
@@ -84,12 +86,14 @@ fn user_sid() -> Result<String> {
     // SAFETY: aligned buffer includes space for the complete SID. Conversion
     // runs while that buffer is live, and the returned local string is copied.
     let sid = unsafe {
+        #[cfg(test)] pp::at(S::Token);
         ok(OpenProcessToken(
             GetCurrentProcess(),
             TOKEN_QUERY,
             &mut token,
         ))?;
         let token = OwnedHandle::from_raw_handle(token);
+        #[cfg(test)] pp::at(S::Tokeninfo);
         ok(GetTokenInformation(
             token.as_raw_handle(),
             TokenUser,
@@ -97,11 +101,14 @@ fn user_sid() -> Result<String> {
             size_of::<User>() as u32,
             &mut len,
         ))?;
+        #[cfg(test)] pp::at(S::Userconvert);
         ok(ConvertSidToStringSidA(user.token.User.Sid, &mut text))?;
         let sid = CStr::from_ptr(text.cast()).to_owned();
+        #[cfg(test)] pp::at(S::Userfree);
         ensure!(LocalFree(text.cast()).is_null(), "cannot release SID");
         sid
     };
+    #[cfg(test)] pp::at(S::Usertext);
     Ok(sid.into_string()?)
 }
 
@@ -134,6 +141,7 @@ pub(crate) fn parent_privacy(file: &File) -> Result<ParentPrivacy> {
     let mut owner = null_mut();
     let mut acl = null_mut();
     let mut descriptor = null_mut();
+    #[cfg(test)] pp::at(S::Psecurity);
     // SAFETY: the descriptor owns both pointers and all ACEs until LocalFree.
     let code = unsafe {
         GetSecurityInfo(
@@ -151,10 +159,13 @@ pub(crate) fn parent_privacy(file: &File) -> Result<ParentPrivacy> {
         return Err(io::Error::from_raw_os_error(code as i32).into());
     }
     let result = unsafe { private_acl(owner, acl, &user) };
+    #[cfg(test)] let decision = pp::snapshot();
+    #[cfg(test)] pp::at(S::Descriptorfree);
     ensure!(
         unsafe { LocalFree(descriptor) }.is_null(),
         "cannot release handoff descriptor"
     );
+    #[cfg(test)] pp::restore(decision);
     result
 }
 
@@ -168,54 +179,82 @@ unsafe fn private_acl(owner: PSID, acl: *mut ACL, user: &str) -> Result<ParentPr
     };
 
     let trusted = |sid: PSID, inherit_only: bool| -> Result<bool> {
+        #[cfg(test)]
+        let (invalid, convert, free, decode, trust) = if pp::site() == Some(S::Ownernull) {
+            (S::Ownerinvalid, S::Ownerconvert, S::Ownerfree, S::Ownertext, S::Ownertrust)
+        } else if inherit_only {
+            (S::Inheritinvalid, S::Inheritconvert, S::Inheritfree, S::Inherittext, S::Inherittrust)
+        } else {
+            (S::Allowinvalid, S::Allowconvert, S::Allowfree, S::Allowtext, S::Otherallow)
+        };
         let mut text = null_mut();
         let name = unsafe {
             ensure!(
-                !sid.is_null() && IsValidSid(sid) != 0,
+                !sid.is_null() && {
+                    #[cfg(test)] pp::at(invalid);
+                    IsValidSid(sid) != 0
+                },
                 "invalid handoff SID"
             );
+            #[cfg(test)] pp::at(convert);
             ok(ConvertSidToStringSidA(sid, &mut text))?;
             let name = CStr::from_ptr(text.cast()).to_owned();
+            #[cfg(test)] pp::at(free);
             ensure!(
                 LocalFree(text.cast()).is_null(),
                 "cannot release handoff SID"
             );
             name
         };
+        #[cfg(test)] pp::at(decode);
         let sid = name.to_str()?;
+        #[cfg(test)] pp::at(trust);
         Ok(sid == user
             || matches!(sid, "S-1-5-18" | "S-1-5-32-544")
             || (inherit_only && sid == "S-1-3-0"))
     };
+    #[cfg(test)] pp::at(S::Ownernull);
     ensure!(trusted(owner, false)?, "update handoff is not private");
     unsafe {
+        #[cfg(test)] pp::at(S::Pdaclnull);
         ensure!(
-            !acl.is_null() && IsValidAcl(acl) != 0,
+            !acl.is_null() && {
+                #[cfg(test)] pp::at(S::Pdaclinvalid);
+                IsValidAcl(acl) != 0
+            },
             "invalid handoff DACL"
         );
         for index in 0..(*acl).AceCount {
             let mut entry = null_mut();
+            #[cfg(test)] pp::at(S::Pace);
             ok(GetAce(acl, index.into(), &mut entry))?;
             let header = &*entry.cast::<ACE_HEADER>();
             if u32::from(header.AceType) == ACCESS_DENIED_ACE_TYPE {
                 continue;
             }
             let size = usize::from(header.AceSize);
+            #[cfg(test)] pp::at(S::Pacetype);
             ensure!(
                 u32::from(header.AceType) == ACCESS_ALLOWED_ACE_TYPE
-                    && size >= size_of::<ACCESS_ALLOWED_ACE>(),
+                    && {
+                        #[cfg(test)] pp::at(S::Pacesize);
+                        size >= size_of::<ACCESS_ALLOWED_ACE>()
+                    },
                 "unsupported handoff permission"
             );
 
             // Bound the fixed SID header before reading its variable tail count.
             const START: usize = offset_of!(ACCESS_ALLOWED_ACE, SidStart);
             const HEADER: usize = offset_of!(SID, SubAuthority);
+            #[cfg(test)] pp::at(S::Pheader);
             let tail = size.checked_sub(START + HEADER).context("invalid handoff SID")?;
             let sid = entry.byte_add(START);
             let count = *sid.byte_add(offset_of!(SID, SubAuthorityCount)).cast::<u8>();
+            #[cfg(test)] pp::at(S::Ptail);
             ensure!(usize::from(count) <= tail / size_of::<u32>(), "invalid handoff SID");
 
             let inherit_only = u32::from(header.AceFlags) & INHERIT_ONLY_ACE != 0;
+            #[cfg(test)] pp::at(S::Unset);
             if !trusted(sid, inherit_only)? {
                 ensure!(!inherit_only, "update handoff is not private");
                 return Ok(ParentPrivacy::OtherAllow(user.to_owned()));

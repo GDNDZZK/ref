@@ -809,3 +809,125 @@ fn fixture_temp() -> std::io::Result<PathBuf> {
         Ok(canonical)
     }
 }
+
+#[cfg(all(test, windows))]
+pub(crate) mod pin_probe {
+    use std::{cell::Cell, marker::PhantomData};
+
+    macro_rules! labels {
+        ($vis:vis enum $name:ident { $($item:ident),+ $(,)? }) => {
+            #[derive(Clone, Copy, PartialEq, Eq)]
+            $vis enum $name { $($item),+ }
+            impl $name {
+                fn label(self) -> String {
+                    match self { $(Self::$item => stringify!($item)),+ }.to_ascii_lowercase()
+                }
+            }
+        };
+    }
+
+    labels!(pub(in crate::attachments) enum Part { Path, Root, Chain, System, Mixed, Next, Leaf1, Leaf2 });
+    labels!(enum Pos { Na, Drive, Upper, Parent, End });
+    labels!(enum Depth { Na, D0, D1, D2, D3, D4, D5, D6, D7, D8, More });
+    labels!(pub(crate) enum Site {
+        Unset, Short, Letter, Prefix, Drive, Volume, Ntfs, Guidprefix, Guidsuffix, Guidlen,
+        Guidsep, Dosmatch, Dirinfo, Dirattrs, Notdir, Casequery, Caseflags, Idinfo, Idattrs,
+        Zeroindex, Zeroserial, Crossvol, Streamerr, Streampresent,
+        Token, Tokeninfo, Userconvert, Userfree, Usertext, Psecurity, Descriptorfree,
+        Ownernull, Ownerinvalid, Ownerconvert, Ownerfree, Ownertext, Ownertrust,
+        Pdaclnull, Pdaclinvalid, Pace, Pacetype, Pacesize, Pheader, Ptail,
+        Allowinvalid, Allowconvert, Allowfree, Allowtext, Otherallow,
+        Inheritinvalid, Inheritconvert, Inheritfree, Inherittext, Inherittrust,
+        Ssecurity, Service, Sownernull, Sownerinvalid, Sownertrust, Sdaclnull, Sdaclinvalid,
+        Sace, Sacetype, Sacesize, Sheader, Stail, Sinvalid, Smutate,
+        Mownerinvalid, Mownerconvert, Mownerfree, Mownertext, Mownertrust, Mdaclinvalid,
+        Mace, Macetype, Macesize, Mheader, Mtail, Mextra, Mallowinvalid, Mallowconvert,
+        Mallowfree, Mallowtext, Mio, Muser, Mwriter, Mprivate, Mservicefree, Mdescriptorfree, Mbothfree,
+    });
+
+    #[derive(Clone, Copy)]
+    pub(crate) struct Hit {
+        part: Part,
+        pos: Pos,
+        depth: Depth,
+        site: Site,
+        prior: Option<Site>,
+    }
+
+    thread_local! {
+        static CURRENT: Cell<Option<Hit>> = const { Cell::new(None) };
+    }
+
+    // Only the synchronous repository pin owns this thread's slot.
+    pub(crate) struct Capture {
+        saved: Option<Hit>,
+        _local: PhantomData<*mut ()>,
+    }
+
+    impl Capture {
+        pub(crate) fn begin() -> Self {
+            let saved = CURRENT.replace(Some(Hit {
+                part: Part::Path, pos: Pos::Na, depth: Depth::Na, site: Site::Unset, prior: None,
+            }));
+            Self { saved, _local: PhantomData }
+        }
+    }
+
+    impl Drop for Capture {
+        fn drop(&mut self) { restore(self.saved); }
+    }
+
+    pub(crate) fn snapshot() -> Option<Hit> { CURRENT.get() }
+    pub(crate) fn restore(saved: Option<Hit>) { CURRENT.set(saved); }
+
+    fn change(f: impl FnOnce(&mut Hit)) {
+        if let Some(mut hit) = snapshot() {
+            f(&mut hit);
+            restore(Some(hit));
+        }
+    }
+
+    pub(in crate::attachments) fn enter(part: Part, depth: usize, total: usize) {
+        change(|h| {
+            let pos = if depth == 0 { Pos::Drive } else if depth == total { Pos::End }
+                else if depth + 1 == total { Pos::Parent } else { Pos::Upper };
+            let depth = match depth {
+                0 => Depth::D0, 1 => Depth::D1, 2 => Depth::D2, 3 => Depth::D3,
+                4 => Depth::D4, 5 => Depth::D5, 6 => Depth::D6, 7 => Depth::D7,
+                8 => Depth::D8, _ => Depth::More,
+            };
+            *h = Hit { part, pos, depth, site: Site::Unset, prior: None };
+        });
+    }
+
+    pub(crate) fn at(site: Site) { change(|h| h.site = site); }
+    pub(crate) fn site() -> Option<Site> { snapshot().map(|h| h.site) }
+
+    pub(in crate::attachments) fn fallback() {
+        change(|h| {
+            h.prior = Some(h.site);
+            h.part = Part::System;
+            h.site = Site::Unset;
+        });
+    }
+
+    pub(in crate::attachments) fn mixed() {
+        change(|h| {
+            h.part = Part::Mixed;
+            h.site = Site::Unset;
+        });
+    }
+
+    pub(crate) fn report() {
+        let Some(h) = snapshot() else { return };
+        if h.site == Site::Unset { return; }
+        let prior = match (h.part, h.prior) {
+            (_, Some(Site::Unset)) => return,
+            (Part::System | Part::Mixed, Some(site)) => site.label(),
+            (Part::System | Part::Mixed, None) | (_, Some(_)) => return,
+            (_, None) => "none".into(),
+        };
+        eprintln!("f7-state={}/{}/{}/{}/{prior}",
+            h.part.label(), h.pos.label(), h.depth.label(), h.site.label());
+    }
+}

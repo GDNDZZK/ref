@@ -1305,7 +1305,7 @@ pub(crate) mod tests {
                 use crate::attachments::Failure;
                 eprintln!("f7-pin={}", match _failure {
                     Failure::Missing => "state_missing",
-                    Failure::Damaged => "state_damaged",
+                    Failure::Damaged => { pp::report(); "state_damaged" },
                     Failure::Unavailable => "state_unavailable",
                     _ => "unexpected",
                 });
@@ -1362,7 +1362,7 @@ pub(crate) mod tests {
             eprintln!("f7-root=repo/parents");
             CleanupFault::Root
         })?.to_owned();
-        let mut parent = pin(&root).map_err(|_| {
+        let mut parent = { #[cfg(windows)] let _pin = pp::Capture::begin(); pin(&root) }.map_err(|_| {
             #[cfg(windows)]
             eprintln!("f7-root=repo/pin");
             CleanupFault::Root
@@ -2106,6 +2106,9 @@ pub(crate) mod tests {
         ));
         (hub, s)
     }
+
+    #[cfg(windows)]
+    use crate::attachments::tests::pin_probe as pp;
 
     pub(crate) fn attach_req(s: &Session, foreground: bool) -> Request {
         Request::Attach { session_id: s.id.clone(), foreground, limit: None, goal: None }
