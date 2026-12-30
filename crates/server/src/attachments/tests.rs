@@ -215,8 +215,8 @@ fn uri_roundtrip_and_permissions() {
 
 #[test]
 fn private_atomic_publish() {
-    let (dir, store) = fixture();
-    let depot = store.attachments().unwrap();
+    #[cfg(windows)] depot_probe::arm(); let (dir, store) = fixture();
+    let depot = store.attachments().inspect_err(|_| { #[cfg(windows)] depot_probe::report(dir.join("ref.db").as_os_str() == store.path.as_os_str()); }).unwrap();
     let other = Store::new(dir.clone());
     let second = other.attachments().unwrap();
     let key = std::thread::scope(|scope| {
@@ -744,5 +744,226 @@ fn sweep_rejects_split_mounts() {
             assert!(file.exists());
         }
         disk::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[cfg(all(test, windows))]
+pub(crate) mod depot_probe {
+    use crate::attachments::Failure;
+    use std::{cell::Cell, sync::OnceLock};
+
+    macro_rules! labels {
+        ($vis:vis $name:ident { $($item:ident),+ $(,)? }) => {
+            #[derive(Clone, Copy, PartialEq, Eq)]
+            $vis enum $name { $($item),+ }
+            impl $name {
+                fn label(self) -> String {
+                    match self { $(Self::$item => stringify!($item)),+ }.to_ascii_lowercase()
+                }
+            }
+        };
+    }
+
+    labels!(pub(crate) Phase { Db, Data1, Xlock, Settings, Init, Xattach, Data2, Slock, Sattach, Binding, Checkout });
+    labels!(pub(crate) Part { Sql, Root, Chain, System, Next, Leaf1, Leaf2, Directory, Private,
+        Sealed, Mkdir, Child, Lock, Create, Reopen, Stage, Marker, Lease, Depot, Guard, Scan });
+    labels!(pub(crate) Site { Send, Recv, Mkdir, Open, Timeout, Wal, Sync, Foreign, Migrate, Query, Shape, Bound,
+        Full, Previous, Restore, Readbusy, Zero, Reset, Begin, Update, Rows, Commit, Exclusive,
+        Pointer, Database, Binding, Dataid, Markerid, Content, Guardid, First, Extra, Unexpected,
+        Component, Length, Oldid, Newid, Chainid, Createdid, Flush, Contend, Verify, Write, Metadata,
+        Readonly, Flush1, Flush2, Rename, Resync, Read, Reread, Enumerate, Record, Utf, Descriptor,
+        Encoding, Prefix, Drive, Volume, Ntfs, Guidapi, Guidform, Dosapi, Dosmatch, Info, Attrs,
+        Guidsize, Guidutf, Dossize, Dosutf, Parentsize, Parentutf, Childsize, Childutf,
+        Notdir, Casequery, Caseflags, Zeroindex, Zeroserial, Crossvol, Reserved, Empty, Long,
+        Trailing, Separator, Ntopen, Mismatch, Parentapi, Childapi, Streamerr, Streampresent,
+        Streamname, Notfile, Links, Token, Tokeninfo, Userconvert, Userfree, Usertext, Psecurity,
+        Pdacl, Pace, Pacetype, Pacesize, Ownersid, Ownerconvert, Ownerfree, Ownertext, Ownertrust,
+        Allowsid, Allowconvert, Allowfree, Allowtext, Allowtrust, Inherittrust, Descriptorfree,
+        Otherallow, Privatechain, Ssecurity, Service, Sowner, Sdacl, Sace, Sacetype, Sacesize,
+        Ssid, Smutate, Msid, Mconvert, Mfree, Mtext, Mowner, Mdacl, Mace, Macetype, Mio, Muser,
+        Mwriter, Mfinal, Mrelease });
+    labels!(pub(crate) Code { None, Busy, Missing, Damaged, Unavailable, Before, Unknown });
+    labels!(Depth { D1, D2, D3, D4, D5, D6, D7, D8, More });
+    labels!(Place { Temp, Leaf, Unknown });
+    labels!(Diff { Same, Case, Short, Unicode, Other, Shape });
+
+    #[derive(Clone, Copy)]
+    pub(crate) struct Hit {
+        phase: Phase, part: Part, site: Site, code: Code,
+        prior: Option<(Phase, Part, Site, Code)>,
+        pos: Option<(Depth, Place)>,
+        diff: Option<(Diff, Diff)>,
+    }
+
+    thread_local! {
+        static ARM: Cell<bool> = const { Cell::new(false) };
+        static PARENT: Cell<bool> = const { Cell::new(false) };
+        static CHANNEL: Cell<Option<Site>> = const { Cell::new(None) };
+        static CURRENT: Cell<Option<Hit>> = const { Cell::new(None) };
+    }
+    static FINAL: OnceLock<Hit> = OnceLock::new();
+
+    pub(crate) fn arm() { ARM.set(true); }
+    pub(crate) fn take_arm() -> bool {
+        let active = ARM.replace(false);
+        PARENT.set(active);
+        active
+    }
+    pub(crate) fn channel(site: Site) { if PARENT.get() { CHANNEL.set(Some(site)); } }
+    pub(crate) fn begin(active: bool) {
+        if active {
+            restore(Some(Hit { phase: Phase::Db, part: Part::Sql, site: Site::Mkdir,
+                code: Code::None, prior: None, pos: None, diff: None }));
+        }
+    }
+    pub(crate) fn snapshot() -> Option<Hit> { CURRENT.get() }
+    pub(crate) fn restore(saved: Option<Hit>) { CURRENT.set(saved); }
+    fn change(f: impl FnOnce(&mut Hit)) {
+        if let Some(mut hit) = snapshot() { f(&mut hit); restore(Some(hit)); }
+    }
+    pub(crate) fn enter(phase: Phase) {
+        change(|h| {
+            h.phase = phase; h.code = Code::None; h.prior = None;
+            h.pos = None; h.diff = None;
+        });
+    }
+    pub(crate) fn point(part: Part, site: Site) {
+        change(|h| {
+            h.part = part; h.site = site; h.prior = None;
+            h.pos = None; h.diff = None;
+        });
+    }
+
+    pub(in crate::attachments) fn position(depth: usize, total: usize) {
+        change(|h| {
+            if h.phase != Phase::Data1 || h.part != Part::Next { return; }
+            let child = depth + 1;
+            let bucket = match child {
+                1 => Depth::D1, 2 => Depth::D2, 3 => Depth::D3, 4 => Depth::D4,
+                5 => Depth::D5, 6 => Depth::D6, 7 => Depth::D7, 8 => Depth::D8,
+                _ => Depth::More,
+            };
+            let place = if child == total { Place::Leaf } else { Place::Temp };
+            h.pos = Some((bucket, place));
+        });
+    }
+
+    fn guid_parent(path: &str) -> bool {
+        let Some((prefix, rest)) = path.split_once('{') else { return false };
+        let Some((guid, suffix)) = rest.split_once('}') else { return false };
+        if !prefix.eq_ignore_ascii_case(r"\\?\Volume") || guid.len() != 36 || guid.contains(['\\', '/']) {
+            return false;
+        }
+        suffix.is_empty() || suffix.strip_prefix('\\').is_some_and(|parts|
+            parts.split('\\').all(|part| !part.is_empty() && !part.contains('/')))
+    }
+
+    fn looks_short(name: &str) -> bool {
+        if !name.is_ascii() { return false; }
+        let stem = match name.split_once('.') {
+            Some((stem, ext)) if (1..=3).contains(&ext.len()) && !ext.contains('.') => stem,
+            Some(_) => return false,
+            None => name,
+        };
+        stem.len() <= 8 && stem.rsplit_once('~').is_some_and(|(prefix, digits)|
+            !prefix.is_empty() && !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+    }
+
+    fn difference(want: &str, got: &str, leaf: bool) -> Diff {
+        if want == got { return Diff::Same; }
+        if want.eq_ignore_ascii_case(got) { return Diff::Case; }
+        if leaf && looks_short(want) { return Diff::Short; }
+        if !want.is_ascii() || !got.is_ascii() { return Diff::Unicode; }
+        Diff::Other
+    }
+
+    pub(in crate::attachments) fn mismatch(root: &str, text: &str, actual: &str) {
+        change(|h| {
+            if (h.phase, h.part, h.site) != (Phase::Data1, Part::Next, Site::Mismatch) || h.pos.is_none() {
+                return;
+            }
+            let Some((parent, tail)) = actual.rsplit_once('\\') else {
+                h.diff = Some((Diff::Shape, Diff::Shape));
+                return;
+            };
+            let want = root.trim_end_matches('\\');
+            let parent_diff = if guid_parent(want) && guid_parent(parent) {
+                difference(want, parent, false)
+            } else { Diff::Shape };
+            let tail_diff = if tail.is_empty() || tail.contains('/') {
+                Diff::Shape
+            } else { difference(text, tail, true) };
+            h.diff = Some((parent_diff, tail_diff));
+        });
+    }
+
+    pub(crate) fn fallback(part: Part, site: Site) {
+        change(|h| {
+            h.prior = Some((h.phase, h.part, h.site, Code::None));
+            h.part = part;
+            h.site = site;
+        });
+    }
+    pub(crate) fn name_error(api: bool, utf: bool) {
+        if api { return; }
+        change(|h| h.site = match h.site {
+            Site::Guidapi => if utf { Site::Guidutf } else { Site::Guidsize },
+            Site::Dosapi => if utf { Site::Dosutf } else { Site::Dossize },
+            Site::Parentapi => if utf { Site::Parentutf } else { Site::Parentsize },
+            Site::Childapi => if utf { Site::Childutf } else { Site::Childsize },
+            other => other,
+        });
+    }
+    pub(crate) fn checking_owner() -> bool {
+        snapshot().is_some_and(|h| h.site == Site::Ownertrust)
+    }
+    pub(crate) fn trust(inherit_only: bool) {
+        change(|h| h.site = if h.site == Site::Ownertext { Site::Ownertrust }
+            else if inherit_only { Site::Inherittrust } else { Site::Allowtrust });
+    }
+    pub(crate) fn at(site: Site) { change(|h| h.site = site); }
+    pub(crate) fn code(code: Code) { change(|h| h.code = code); }
+    pub(crate) fn failure(f: &Failure) {
+        change(|h| if h.code == Code::None {
+            h.code = match f {
+                Failure::Busy => Code::Busy, Failure::Damaged => Code::Damaged,
+                Failure::Missing => Code::Missing, Failure::Unavailable => Code::Unavailable,
+                _ => Code::None,
+            };
+        });
+    }
+    pub(crate) fn prior(saved: Option<Hit>) {
+        if let Some(old) = saved {
+            change(|h| if h.part == Part::Lock && h.site == Site::Ntopen
+                && h.code == Code::Missing && old.phase == Phase::Xlock {
+                h.prior = Some((old.phase, old.part, old.site, old.code));
+            });
+        }
+    }
+    pub(crate) fn finish(code: Code) {
+        if let Some(mut h) = CURRENT.take() {
+            if h.code == Code::None { h.code = code; }
+            let _ = FINAL.set(h);
+        }
+    }
+    pub(crate) fn report(same_input: bool) {
+        if let Some(site) = CHANNEL.get() {
+            println!("depot=checkout/channel/{}/none", site.label());
+        } else if let Some(h) = FINAL.get() {
+            if let Hit { phase: Phase::Data1, part: Part::Next, site: Site::Mismatch,
+                code: Code::Unavailable, prior: None, pos: Some((depth, place)),
+                diff: Some((parent, tail)) } = *h
+            {
+                let (place, source) = if same_input { (place, "same") } else { (Place::Unknown, "changed") };
+                println!("depot=data1/next/mismatch/unavailable/path/{}/{}/{source}/{}/{}",
+                    depth.label(), place.label(), parent.label(), tail.label());
+                return;
+            }
+            let prior = h.prior.map_or_else(String::new, |(d, p, s, c)|
+                format!("/prior/{}/{}/{}/{}", d.label(), p.label(), s.label(), c.label()));
+            println!("depot={}/{}/{}/{}{prior}", h.phase.label(), h.part.label(), h.site.label(), h.code.label());
+        } else {
+            println!("depot=unknown");
+        }
     }
 }
