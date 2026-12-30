@@ -141,8 +141,9 @@ ref --server ws://127.0.0.1:7777 --token <token>
 | Path | Contents |
 |---|---|
 | `~/.config/ref/`, `~/.config/opencode/` | Global configuration and legacy `ref.json.<n>.bak` profiles. Keep `profiles.json`, `subscriptions-state.json`, managed profiles and recovery files private: they may contain credentials and full configurations. See [subscriptions and migration](configuration.md#remote-subscriptions). |
-| `~/.local/share/ref/sessions/` | Saved sessions. |
-| `~/.local/share/ref/ref.db` | SQLite session database; image attachments are persisted alongside messages in `ref.db` (no separate image directory). |
+| `~/.local/share/ref/sessions/` | Import directory for legacy JSON sessions. |
+| `~/.local/share/ref/ref.db` | SQLite session database. After the upgrade to schema v6, existing inline images stay in messages. Messages reference images users upload with new prompts. |
+| `~/.local/share/ref/attachments/` | New prompt images, stored as the backend received them. |
 | `~/.local/state/ref/instances/<pid>.json` | One file per running backend: port, token, `observer_token`, and settings. Readable only by you (mode 600). |
 | `~/.local/state/ref/prompt-history.jsonl` | Prompt history (500 entries), shared by `ref` and `ref-gui`. |
 | `~/.local/state/ref/tui.json` | Preferences of `ref` (saved default `backendUrl` and `backendToken`). Readable only by you (mode 600 on Unix). |
@@ -157,6 +158,12 @@ ref --server ws://127.0.0.1:7777 --token <token>
 | `<tmp>/ref-tool-output/`, `<tmp>/ref-mock-*`, `<tmp>/ref-zsh-comp-*` | Temporary files under the system temp directory: full output spilled to disk when `bash` or `webfetch` output is truncated (`<tmp>/ref-tool-output/`), plus temporary mock and shell-completion working directories. |
 
 On Windows, `~` is `%USERPROFILE%`. The modes (600, and 700 for directories) apply on Unix only; on Windows the files rely on the access rights of the user profile.
+
+**Backup and rollback.** Use the backend's actual data directory: `$REF_DATA_DIR`, then `$XDG_DATA_HOME/ref`, otherwise `~/.local/share/ref`.
+
+- **Before upgrading**, stop all backends and other writers. Take a consistent snapshot of `ref.db`, any legacy session directories, the configuration directories and external profiles. Include `ref.db-wal` if present: it may contain committed changes not yet written back to `ref.db`.
+- **After upgrading**, keep writes stopped during each backup and include the entire `attachments/` directory with the database, including hidden metadata such as `.store-id`. Never delete individual objects: multiple messages may share them.
+- **To roll back**, stop all writers and restore the complete pre-upgrade snapshot before starting the old backend. Replacing the binaries alone is not enough.
 
 ## Environment variables
 

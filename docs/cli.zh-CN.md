@@ -141,8 +141,9 @@ ref --server ws://127.0.0.1:7777 --token <token>
 | 路径 | 内容 |
 |---|---|
 | `~/.config/ref/`, `~/.config/opencode/` | 全局配置和旧版 `ref.json.<n>.bak` 方案。`profiles.json`、`subscriptions-state.json`、受管方案和恢复文件可能包含凭据和完整配置，请妥善保密。参见[订阅与迁移](configuration.zh-CN.md#远程订阅)。 |
-| `~/.local/share/ref/sessions/` | 保存的会话。 |
-| `~/.local/share/ref/ref.db` | SQLite 会话数据库；图片附件随消息持久化在 `ref.db` 中（无单独图片目录）。 |
+| `~/.local/share/ref/sessions/` | 旧版 JSON 会话的导入目录。 |
+| `~/.local/share/ref/ref.db` | SQLite 会话数据库。升级到 v6 后，旧图仍内联在消息中，用户随提示新上传的图片则以引用保存。 |
+| `~/.local/share/ref/attachments/` | 新上传的提示图片，按后端收到的原始字节保存。 |
 | `~/.local/state/ref/instances/<pid>.json` | 每个运行中的后端一个文件：端口、令牌、`observer_token` 和设置。只有你自己可读（权限 600）。 |
 | `~/.local/state/ref/prompt-history.jsonl` | 提示历史（500 条），`ref` 和 `ref-gui` 共用。 |
 | `~/.local/state/ref/tui.json` | `ref` 的偏好设置（保存的默认 `backendUrl` 与 `backendToken`）。Unix 下仅本人可读（权限 600）。 |
@@ -157,6 +158,12 @@ ref --server ws://127.0.0.1:7777 --token <token>
 | `<tmp>/ref-tool-output/`、`<tmp>/ref-mock-*`、`<tmp>/ref-zsh-comp-*` | 系统临时目录下的临时文件：`bash`、`webfetch` 超长输出截断后的完整落盘目录（`<tmp>/ref-tool-output/`），以及临时 mock/补全工作目录。 |
 
 在 Windows 上，`~` 指 `%USERPROFILE%`。上述权限（文件 600，目录 700）只在 Unix 上生效；在 Windows 上，这些文件依靠用户配置文件目录的访问权限。
+
+**备份与回退。** 请使用后端实际的数据目录：优先使用 `$REF_DATA_DIR`，其次是 `$XDG_DATA_HOME/ref`，默认是 `~/.local/share/ref`。
+
+- **升级前**，停止所有后端和其他写入进程。为 `ref.db`、已有的旧会话目录、配置目录和外部方案创建同一时点的一致快照。如有 `ref.db-wal`，请一并备份，其中可能有已提交但尚未写回 `ref.db` 的更改。
+- **升级后**，每次备份仍须停写，并将数据库与整个 `attachments/` 目录成套备份，包括 `.store-id` 等隐藏元数据。不要单独删除附件对象，多条消息可能共用同一对象。
+- **回退时**，先停写并恢复完整的升级前快照，再启动旧后端。仅替换程序不够。
 
 ## 环境变量
 
