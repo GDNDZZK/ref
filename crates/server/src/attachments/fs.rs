@@ -455,7 +455,34 @@ impl Entry {
 
     pub(super) fn resync(&self) -> Result<()> {
         self.verify()?;
+        #[cfg(not(all(test, windows)))]
         self.file.sync_all().map_err(|_| Unavailable)?;
+        #[cfg(all(test, windows))]
+        {
+            use windows_sys::Win32::Foundation::{
+                ERROR_ACCESS_DENIED, ERROR_DISK_FULL, ERROR_INVALID_HANDLE, ERROR_LOCK_VIOLATION,
+                ERROR_SHARING_VIOLATION,
+            };
+
+            const MARKER: &str = ".store-id";
+            let kind: &str = if self.name == MARKER { "marker" } else { "object" };
+            eprintln!("f7-resync={kind}/begin");
+            let flushed = self.file.sync_all();
+            let outcome: &str = match &flushed {
+                Ok(()) => "ok/na",
+                Err(e) => match e.raw_os_error().map(|code| code as u32) {
+                    None => "err/none",
+                    Some(ERROR_ACCESS_DENIED) => "err/5",
+                    Some(ERROR_INVALID_HANDLE) => "err/6",
+                    Some(ERROR_SHARING_VIOLATION) => "err/32",
+                    Some(ERROR_LOCK_VIOLATION) => "err/33",
+                    Some(ERROR_DISK_FULL) => "err/112",
+                    Some(_) => "err/other",
+                },
+            };
+            eprintln!("f7-resync={kind}/{outcome}");
+            flushed.map_err(|_| Unavailable)?;
+        }
         self.dir.sync()?;
         self.verify()
     }
