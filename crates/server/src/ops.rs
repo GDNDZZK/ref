@@ -1287,6 +1287,8 @@ pub(crate) mod tests {
         if !path.is_absolute() || path.to_str().is_none()
             || path.components().any(|c| matches!(c, std::path::Component::ParentDir))
         {
+            #[cfg(windows)]
+            eprintln!("f7-pin=form");
             return Err(CleanupFault::Identity);
         }
         // Also reject sticky writable ancestors and the macOS symlink exceptions
@@ -1297,7 +1299,19 @@ pub(crate) mod tests {
             let meta = part.symlink_metadata().map_err(|_| CleanupFault::Identity)?;
             if !meta.is_dir() || meta.mode() & 0o022 != 0 { return Err(CleanupFault::Identity); }
         }
-        state_dir(path).map_err(|_| CleanupFault::Identity)
+        state_dir(path).map_err(|_failure| {
+            #[cfg(windows)]
+            {
+                use crate::attachments::Failure;
+                eprintln!("f7-pin={}", match _failure {
+                    Failure::Missing => "state_missing",
+                    Failure::Damaged => "state_damaged",
+                    Failure::Unavailable => "state_unavailable",
+                    _ => "unexpected",
+                });
+            }
+            CleanupFault::Identity
+        })
     }
 
     fn same_dir(path: &Path, dir: &StateDir) -> Result<(), CleanupFault> {
@@ -1338,19 +1352,53 @@ pub(crate) mod tests {
 
     fn fixture_parent() -> Result<(PathBuf, Arc<StateDir>), CleanupFault> {
         let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
-        if !manifest.ends_with("crates/server") { return Err(CleanupFault::Root); }
-        let mut root = manifest.parent().and_then(Path::parent).ok_or(CleanupFault::Root)?.to_owned();
-        let mut parent = pin(&root).map_err(|_| CleanupFault::Root)?;
+        if !manifest.ends_with("crates/server") {
+            #[cfg(windows)]
+            eprintln!("f7-root=repo/layout");
+            return Err(CleanupFault::Root);
+        }
+        let mut root = manifest.parent().and_then(Path::parent).ok_or_else(|| {
+            #[cfg(windows)]
+            eprintln!("f7-root=repo/parents");
+            CleanupFault::Root
+        })?.to_owned();
+        let mut parent = pin(&root).map_err(|_| {
+            #[cfg(windows)]
+            eprintln!("f7-root=repo/pin");
+            CleanupFault::Root
+        })?;
         #[cfg(unix)]
         local_root(&root)?;
         for name in ["target", "tmp"] {
             same_dir(&root, &parent)?;
             root.push(name);
-            if let Err(e) = mkdir(&root) && e.kind() != std::io::ErrorKind::AlreadyExists {
+            if let Err(e) = mkdir(&root) {
+                use std::io::ErrorKind;
+                let kind = e.kind();
+                if kind != ErrorKind::AlreadyExists {
+                    #[cfg(windows)]
+                    eprintln!("f7-root={name}/mkdir/{}", match kind {
+                        ErrorKind::PermissionDenied => "denied",
+                        ErrorKind::NotFound => "not_found",
+                        ErrorKind::InvalidInput => "invalid",
+                        ErrorKind::NotADirectory => "not_dir",
+                        ErrorKind::ReadOnlyFilesystem => "read_only",
+                        ErrorKind::StorageFull => "full",
+                        _ => "other",
+                    });
+                    return Err(CleanupFault::Root);
+                }
+            }
+            let next = pin(&root).map_err(|_| {
+                #[cfg(windows)]
+                eprintln!("f7-root={name}/pin");
+                CleanupFault::Root
+            })?;
+            if next.id().0 != parent.id().0 {
+                #[cfg(windows)]
+                eprintln!("f7-root={name}/volume");
                 return Err(CleanupFault::Root);
             }
-            let next = pin(&root).map_err(|_| CleanupFault::Root)?;
-            if next.id().0 != parent.id().0 { return Err(CleanupFault::Root); }
             parent = next;
         }
         Ok((root, parent))
@@ -1500,7 +1548,22 @@ pub(crate) mod tests {
         let clock = Arc::new(CleanupClock::default());
         mkdir(&path).map_err(|e| match e.kind() {
             std::io::ErrorKind::AlreadyExists => CleanupFault::Collision,
-            _ => CleanupFault::Root,
+            _kind => {
+                #[cfg(windows)]
+                {
+                    use std::io::ErrorKind;
+                    eprintln!("f7-root=leaf/mkdir/{}", match _kind {
+                        ErrorKind::PermissionDenied => "denied",
+                        ErrorKind::NotFound => "not_found",
+                        ErrorKind::InvalidInput => "invalid",
+                        ErrorKind::NotADirectory => "not_dir",
+                        ErrorKind::ReadOnlyFilesystem => "read_only",
+                        ErrorKind::StorageFull => "full",
+                        _ => "other",
+                    });
+                }
+                CleanupFault::Root
+            }
         })?;
         let mut owner = OwnedLeaf {
             root, parent: parent.clone(), path, leaf: None, ready: false,
