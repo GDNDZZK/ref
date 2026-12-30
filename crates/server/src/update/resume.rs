@@ -4757,6 +4757,9 @@ mod tests {
     }
 
     async fn race_round(key: &str, race: Race, reverse: bool) {
+        #[cfg(windows)]
+        let system = std::env::var_os("SystemRoot")
+            .filter(|v| !v.is_empty()).expect("missing SystemRoot");
         let (root, _) = crate::ops::tests::fixture(false).await;
         // One ticket vetoes recursive cleanup on any failure, including setup and teardown.
         let active = root.task();
@@ -4792,9 +4795,13 @@ mod tests {
         let marker_id = marker.test_id();
         drop(marker);
         let deadline = RaceTime::now() + WAIT;
-        let spawn = tokio::process::Command::new(std::env::current_exe().ok().expect("test binary"))
-            .args(["--exact", key, "--skip", &tag]).current_dir(&dir).env_clear()
-            .stdin(std::process::Stdio::null()).kill_on_drop(true).spawn();
+        let spawn = {
+            let mut cmd = tokio::process::Command::new(std::env::current_exe().ok().expect("test binary"));
+            cmd.args(["--exact", key, "--skip", &tag]).current_dir(&dir).env_clear();
+            #[cfg(windows)]
+            cmd.env("SystemRoot", system);
+            cmd.stdin(std::process::Stdio::null()).kill_on_drop(true).spawn()
+        };
         let mut task = RaceTask::Idle;
         let Ok(mut child) = spawn else {
             assert!(task.retired(&hub).await, "unexpected restore before spawn");
