@@ -17,7 +17,7 @@ type Ws =
 
 const FULL_TOKEN: &str = "full-secret";
 const OBSERVER_TOKEN: &str = "observer-secret";
-const PNG_BASE64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/q842iQAAAABJRU5ErkJggg==";
+const PNG_BASE64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
 
 // The depot's worker slots are process-wide. Keep independent cases out of each other's slots.
 static ATTACHMENT_FIXTURE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
