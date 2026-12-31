@@ -9,6 +9,9 @@ Flow {
 
 	required property var images
 	property string sessionId
+	// A delegate can outlive the model switch. Its image IDs belong to the original session.
+	property string ownerId
+	Component.onCompleted: ownerId = sessionId
 
 	signal imageClicked(var image)
 
@@ -18,16 +21,19 @@ Flow {
 	spacing: 8
 
 	Repeater {
-		model: strip.images
+		model: strip.ownerId ? strip.images : null
 
 		delegate: Thumbnail {
 			required property var modelData
 
-			sessionId: strip.sessionId
+			sessionId: strip.ownerId
 			image: modelData
 			maxWidth: strip.maxWidth
 			maxHeight: strip.maxHeight
-			onClicked: strip.imageClicked(modelData)
+			onClicked: {
+				if (strip.ownerId === strip.sessionId)
+					strip.imageClicked(modelData)
+			}
 		}
 	}
 }

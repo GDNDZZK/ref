@@ -297,7 +297,8 @@ Item {
 		id: chat
 		anchors { left: parent.left; right: parent.right; top: parent.top; bottom: dock.top }
 		// Detach across prependPage reset so Qt 6 ListView with a header does not keep a phantom row-0 delegate.
-		model: chat.prependingAnchor ? null : pane.session.blocks
+		// New image rows must see the ID belonging to their model at creation.
+		model: chat.prependingAnchor || chat.sessionId !== pane.session.sessionId ? null : pane.session.blocks
 		compact: pane.compact
 		previewsAllowed: pane.previewsAllowed
 		readOnly: pane.readOnly

@@ -1236,6 +1236,22 @@ struct ConfigWindow : MainFixture
 	{
 		return findItem(dialog, [&](auto* node) { return node->objectName() == name; });
 	}
+
+	bool dirtySaveExposed(QQuickItem* save) const
+	{
+		if(!save || !save->isVisible() || !save->isEnabled() || save->width() <= 0 || save->height() <= 0)
+			return false;
+
+		// The bar becomes visible before its Column moves the footer out of the way.
+		auto* bar = item(u"configDirtyConfirmBar"_s);
+		auto* panel = item(u"configDialogPanel"_s);
+		if(!bar || !panel || !qFuzzyCompare(panel->opacity(), 1.0))
+			return false;
+
+		auto* column = bar->parentItem();
+		const auto center = save->mapToItem(column, save->boundingRect().center());
+		return column->childAt(center.x(), center.y()) == bar;
+	}
 };
 
 void wireImageEvictions(Workspace& workspace, ChatImageProvider& provider)
@@ -6287,6 +6303,9 @@ void TestMainWindow::missingAttachmentKeepsOtherImages()
 	const QJsonObject textB{{u"type"_s, u"text"_s}, {u"text"_s, u"Look at [Image 1]"_s}};
 	f.stub.setMessages(b, {QJsonObject{{u"id"_s, mid}, {u"role"_s, u"user"_s}, {u"time"_s, 2},
 	                                  {u"parts"_s, QJsonArray{textB, one}}}});
+	QSignalSpy oldFirstSession(failed.data(), SIGNAL(sessionIdChanged()));
+	QSignalSpy oldSecondSession(other.data(), SIGNAL(sessionIdChanged()));
+	QVERIFY(oldFirstSession.isValid() && oldSecondSession.isValid());
 	f.workspace->openSession(b);
 	QTRY_COMPARE(f.workspace->currentId(), b);
 	const QPointer<ChatSession> sessionB = f.workspace->current();
@@ -6297,7 +6316,9 @@ void TestMainWindow::missingAttachmentKeepsOtherImages()
 	QCOMPARE(galleryB.first().toMap().value(u"id"_s).toString(), first);
 	QSignalSpy resultsB(sessionB, &ChatSession::attachmentResult);
 	++expected;
-	QTRY_VERIFY(requestedFirst(b));
+	QTRY_VERIFY2(requestedFirst(b), qPrintable(u"expected %1 requests, got %2; last %3/%4"_s.arg(expected).arg(calls.size())
+		.arg(calls.last().value(u"session_id"_s).toString(), calls.last().value(u"image_id"_s).toString())));
+	QVERIFY(oldFirstSession.isEmpty() && oldSecondSession.isEmpty());
 	const QJsonObject pendingB = calls.last();
 	QVERIFY(pendingB.value(u"id"_s) != beforeB.value(u"id"_s));
 	QTRY_VERIFY(thumb(b, first));
@@ -14520,7 +14541,7 @@ void TestMainWindow::configSaveExitContinuation()
 	QVERIFY(packets().first().value(u"op"_s).toString() == "preview_config_reset"_L1);
 	QVERIFY(QMetaObject::invokeMethod(dialog.data(), "requestClose"));
 	save = f.item(u"configDirtySaveButton"_s);
-	QTRY_VERIFY(save && save->isVisible() && save->isEnabled() && save->width() > 0 && save->height() > 0);
+	QTRY_VERIFY(f.dirtySaveExposed(save));
 	f.fake.onRequest = [&](const QJsonObject& request) {
 		const auto op = request.value(u"op"_s).toString();
 		if(op == read || op == write)
@@ -14799,7 +14820,7 @@ void TestMainWindow::configSaveInstallTail()
 		QVERIFY(p.value(u"expected_revision"_s) == revision && p.value(u"release_ids"_s).isArray() && p.value(u"release_ids"_s).toArray().isEmpty());
 		QVERIFY(p.value(u"target"_s).toObject().value(u"ids"_s).toArray() == QJsonArray{u"pin-model"_s});
 		QVERIFY(QMetaObject::invokeMethod(dialog.data(), "requestClose") && isAction(pending(), u"close"_s));
-		QTRY_VERIFY(save && save->isVisible() && save->isEnabled() && save->width() > 0 && save->height() > 0);
+		QTRY_VERIFY(f.dirtySaveExposed(save));
 		launch = e->revision();
 		draft = e->draftSerial();
 		sent = raw;
@@ -14892,7 +14913,7 @@ void TestMainWindow::configSaveInstallTail()
 	QCOMPARE(env.size(), files.size());
 	const auto& installed = files.at(index);
 	QVERIFY(installed.saving && installed.dirty == edit && installed.clean == !edit);
-	QVERIFY(installed.revision == launch + 1 + int(edit) && installed.version == draft + 1 + int(edit));
+	QVERIFY(installed.revision == launch + 1 + int(edit) && installed.version == draft + 1 + quint64(edit));
 	if(tail)
 	{
 		const auto& old = files.at(index - 1);
@@ -15042,7 +15063,7 @@ void TestMainWindow::configSaveVisualContinuation()
 	};
 	QVERIFY(QMetaObject::invokeMethod(dialog.data(), "requestClose") && isClose(pending()));
 	QPointer<QQuickItem> save = f.item(u"configDirtySaveButton"_s);
-	QTRY_VERIFY(save && save->isVisible() && save->isEnabled() && save->width() > 0 && save->height() > 0);
+	QTRY_VERIFY(f.dirtySaveExposed(save));
 	QTest::mouseClick(f.window, Qt::LeftButton, Qt::NoModifier, save->mapToScene(save->boundingRect().center()).toPoint());
 	QTRY_COMPARE(held.size(), 1);
 	QVERIFY(visual(false) && isClose(action()) && pending().isNull() && !closed && creating.isEmpty());
@@ -15109,7 +15130,7 @@ void TestMainWindow::configUnsentSaveCancelsContinuation()
 	QVERIFY(QMetaObject::invokeMethod(f.dialog, "requestClose"));
 	auto* save = f.item(u"configDirtySaveButton"_s);
 	QVERIFY(save && save->isVisible() && save->isEnabled());
-	QTRY_VERIFY(save->width() > 0 && save->height() > 0);
+	QTRY_VERIFY(f.dirtySaveExposed(save));
 	int calls = 0;
 	connect(editor, &workspace::ConfigEditorController::busyStateChanged, editor, [&] {
 		++calls;
@@ -15151,7 +15172,7 @@ void TestMainWindow::configWrongReceiptCancelsContinuation()
 	QVERIFY(QMetaObject::invokeMethod(f.dialog, "requestClose"));
 	auto* save = f.item(u"configDirtySaveButton"_s);
 	QVERIFY(save && save->isVisible() && save->isEnabled());
-	QTRY_VERIFY(save->width() > 0 && save->height() > 0);
+	QTRY_VERIFY(f.dirtySaveExposed(save));
 	QTest::mouseClick(f.window, Qt::LeftButton, Qt::NoModifier, save->mapToScene(save->boundingRect().center()).toPoint());
 	QTRY_COMPARE(f.stub.saveConfigCalls(), 1);
 	QTRY_COMPARE(failed.size() + saved.size(), 1);
