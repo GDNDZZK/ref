@@ -34,6 +34,7 @@
 
 #ifdef Q_OS_WIN
 #include <windows.h>
+#include <aclapi.h>
 #else
 #include <fcntl.h>
 #ifdef Q_OS_MACOS
@@ -62,6 +63,7 @@ constexpr int MaxBytes = 65536;
 constexpr int MaxHeader = 8192;
 constexpr auto Entries = QDir::AllEntries | QDir::NoDotAndDotDot | QDir::Hidden | QDir::System;
 const QByteArray NotFound = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+const QString MissingSession = u"ref-gui: Session not found or history unavailable.\n"_s;
 
 enum class Route { DirectReady, DirectUnknown, Auto };
 enum class Child { DirectServer, ExplicitGui, AutoGui };
@@ -72,6 +74,37 @@ bool privateDir(const QString& path)
 	const QFileInfo info(path);
 	return info.isDir() && info.isReadable() && !info.isSymLink() && !info.isJunction() && info.canonicalFilePath() == path;
 }
+
+#ifdef Q_OS_WIN
+// QTemporaryDir grants inheritable metadata access to Everyone even for 0700.
+// The restore slot requires private ancestors. Restrict only our new, empty root.
+void restrictFixtureRoot(const QString& path)
+{
+	const QFileInfo info(path);
+	QVERIFY(info.isDir() && !info.isSymLink() && !info.isJunction());
+	QVERIFY(QDir(path).entryList(Entries).isEmpty());
+	const auto native = QDir::toNativeSeparators(path).toStdWString();
+	HANDLE dir = CreateFileW(native.c_str(), WRITE_DAC | READ_CONTROL, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+	                         FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+	QVERIFY(dir != INVALID_HANDLE_VALUE);
+	auto closeDir = qScopeGuard([&] { QVERIFY(CloseHandle(dir)); });
+
+	HANDLE token = nullptr;
+	QVERIFY(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token));
+	auto closeToken = qScopeGuard([&] { QVERIFY(CloseHandle(token)); });
+	alignas(TOKEN_USER) BYTE user[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE]{};
+	DWORD size = 0;
+	QVERIFY(GetTokenInformation(token, TokenUser, user, sizeof(user), &size));
+
+	alignas(ACL) BYTE storage[sizeof(ACL) + sizeof(ACCESS_ALLOWED_ACE) + SECURITY_MAX_SID_SIZE]{};
+	auto* acl = reinterpret_cast<ACL*>(storage);
+	QVERIFY(InitializeAcl(acl, sizeof(storage), ACL_REVISION));
+	QVERIFY(AddAccessAllowedAceEx(acl, ACL_REVISION, OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE, FILE_ALL_ACCESS,
+	                              reinterpret_cast<TOKEN_USER*>(user)->User.Sid));
+	const auto flags = DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION;
+	QCOMPARE(SetSecurityInfo(dir, SE_FILE_OBJECT, flags, nullptr, nullptr, acl, nullptr), DWORD(ERROR_SUCCESS));
+}
+#endif
 
 bool singleFile(const QFileInfo& info)
 {
@@ -698,6 +731,9 @@ void StartupCase::onFrame(const QString& text)
 	const QJsonObject status = result.value(u"status"_s).toObject();
 	if(result.size() != 1 || !emptyStatus(status, version))
 	{
+		const auto handoff = u"Cannot verify the update handoff. Inspect update state before retrying."_s;
+		qInfo() << "Unexpected update status: result/status fields, idle, handoff error" << result.size() << status.size()
+		        << (status.value(u"phase"_s) == u"idle"_s) << (status.value(u"error"_s) == handoff);
 		fail(Fault::Status);
 		return;
 	}
@@ -1075,7 +1111,7 @@ bool expectedGui(const Run& run, const QStringList& args)
 	}
 	if(args.contains(u"ses_does_not_exist"_s))
 	{
-		return run.exitCode == 1 && run.out.isEmpty() && run.err == u"ref-gui: Session not found: ses_does_not_exist\n"_s;
+		return run.exitCode == 1 && run.out.isEmpty() && run.err == MissingSession;
 	}
 	if(args.first() == u"--model"_s || args.first() == u"/this/does/not/exist"_s)
 	{
@@ -1129,6 +1165,10 @@ private:
 void TestAppSmoke::initTestCase()
 {
 	QVERIFY(m_directory.isValid());
+#ifdef Q_OS_WIN
+	restrictFixtureRoot(m_directory.path());
+	QVERIFY(!QTest::currentTestFailed());
+#endif
 	m_work = QDir(m_directory.path()).filePath(u"work"_s);
 	QVERIFY(QDir().mkpath(m_work));
 	QVERIFY(QFileInfo(QStringLiteral(REF_SERVER_BINARY)).isExecutable());
@@ -1415,7 +1455,8 @@ void TestAppSmoke::explicitServerRejectsUnknownSession()
 
 	QVERIFY2(run.finished, "timed out");
 	QCOMPARE(run.exitCode, 1);
-	QVERIFY2(run.err.contains(u"ses_does_not_exist"_s), qPrintable(run.err));
+	QCOMPARE(run.err, MissingSession);
+	QVERIFY(!run.err.contains(u"ses_does_not_exist"_s));
 
 	QVERIFY(stopServer(server, c));
 	guard.dismiss();

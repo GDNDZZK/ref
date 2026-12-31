@@ -95,6 +95,9 @@ if(REF_SERVER)
 		REF_SERVER_BINARY="${REF_SERVER}"
 		REF_GUI_BINARY="$<TARGET_FILE:ref-gui>"
 	)
+	if(WIN32)
+		target_link_libraries(tst_app_smoke PRIVATE advapi32)
+	endif()
 	add_dependencies(tst_app_smoke ref-gui)
 	set_tests_properties(tst_app_smoke PROPERTIES ENVIRONMENT "QML_IMPORT_PATH=${qml_import_path}")
 endif()
