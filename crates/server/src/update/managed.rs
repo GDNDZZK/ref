@@ -659,7 +659,8 @@ mod tests {
         ] {
             let rejected = matches!(&go, Err(GoFailure::NotSent(_)));
             let uncertain = matches!(&go, Err(GoFailure::Uncertain(_)));
-            let root = std::env::temp_dir().join(format!("ref-go-{}", crate::util::random_hex(16)));
+            let name = format!("ref-go-{}", crate::util::random_hex(16));
+            let root = crate::attachments::tests::fixture_temp().join(name);
             let state = root.join("state");
             checked(fs::create_dir(&root));
             checked(fs::create_dir(&state));

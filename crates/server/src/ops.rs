@@ -1729,7 +1729,7 @@ pub(crate) mod tests {
             ]
             .contains(&(info.f_type as u32));
             #[cfg(target_os = "macos")]
-            let local = info.f_flags & libc::MNT_LOCAL != 0;
+            let local = info.f_flags & libc::MNT_LOCAL as u32 != 0;
             if local {
                 return Ok(());
             }
@@ -1737,6 +1737,27 @@ pub(crate) mod tests {
         Err(CleanupFault::Root)
     }
 
+    #[cfg(windows)]
+    pub(crate) use crate::attachments::tests::fixture_temp as scratch_dir;
+
+    #[cfg(unix)]
+    pub(crate) fn scratch_dir() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("target/tmp")
+    }
+
+    #[cfg(windows)]
+    fn fixture_parent() -> Result<(PathBuf, Arc<StateDir>), CleanupFault> {
+        let root = scratch_dir();
+        let parent = pin(&root).map_err(|_| CleanupFault::Root)?;
+        Ok((root, parent))
+    }
+
+    #[cfg(unix)]
     fn fixture_parent() -> Result<(PathBuf, Arc<StateDir>), CleanupFault> {
         let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
         if !manifest.ends_with("crates/server") {
@@ -1748,7 +1769,6 @@ pub(crate) mod tests {
             .ok_or(CleanupFault::Root)?
             .to_owned();
         let mut parent = pin(&root).map_err(|_| CleanupFault::Root)?;
-        #[cfg(unix)]
         local_root(&root)?;
         for name in ["target", "tmp"] {
             same_dir(&root, &parent)?;

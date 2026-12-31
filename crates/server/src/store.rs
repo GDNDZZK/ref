@@ -5036,9 +5036,8 @@ mod tests {
     use ref_proto::*;
 
     fn tmp() -> PathBuf {
-        let d = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target/tmp")
-            .join(format!("ref-store-test-{}", crate::util::random_hex(8)));
+        let name = format!("ref-store-test-{}", crate::util::random_hex(8));
+        let d = crate::ops::tests::scratch_dir().join(name);
         std::fs::create_dir_all(&d).unwrap();
         d
     }
@@ -6974,7 +6973,7 @@ mod tests {
             .strip_prefix("ref-store-test-")
             .expect("private fixture");
         assert!(suffix.len() == 8 && suffix.bytes().all(|b| b.is_ascii_hexdigit()));
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp");
+        let root = crate::ops::tests::scratch_dir();
         let dir = root.join(name);
         assert!(
             dir.canonicalize()

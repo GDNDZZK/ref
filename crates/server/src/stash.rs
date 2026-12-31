@@ -627,12 +627,8 @@ mod tests {
     use ref_proto::{ModelRef, ServerFrame, SessionInfo};
 
     fn test_hub(tag: &str) -> (Arc<Hub>, std::path::PathBuf) {
-        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target/tmp")
-            .join(format!(
-                "ref-stash-test-{tag}-{}",
-                crate::util::random_hex(8)
-            ));
+        let name = format!("ref-stash-test-{tag}-{}", crate::util::random_hex(8));
+        let dir = crate::ops::tests::scratch_dir().join(name);
         std::fs::create_dir_all(&dir).unwrap();
         let mut opts = crate::HubOptions::new(dir.clone());
         opts.home = None;

@@ -2791,13 +2791,12 @@ mod tests {
     use serde_json::json;
 
     fn temp_dir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = crate::attachments::tests::fixture_temp().join(format!(
             "ref-update-resume-{name}-{}-{}",
             std::process::id(),
             crate::util::random_hex(6)
         ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir(&dir).unwrap();
         dir
     }
 
@@ -6434,12 +6433,7 @@ mod tests {
         );
         let deadline = RaceTime::now() + WAIT;
         let dir = std::env::current_dir().unwrap_or_else(|_| panic!("cwd"));
-        let tmp = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .unwrap()
-            .parent()
-            .unwrap()
-            .join("target/tmp");
+        let tmp = crate::ops::tests::scratch_dir();
         let parent = dir.parent().expect("fixture");
         assert!(
             parent.parent() == Some(tmp.as_path())

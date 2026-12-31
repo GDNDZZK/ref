@@ -405,7 +405,7 @@ mod tests {
 
     fn temp_dir(name: &str) -> PathBuf {
         let name = format!("ref-last-open-{name}-{}", crate::util::random_hex(6));
-        let dir = std::env::temp_dir().join(name);
+        let dir = crate::attachments::tests::fixture_temp().join(name);
         private_dir(&dir);
         dir
     }

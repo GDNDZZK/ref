@@ -2165,7 +2165,7 @@ async fn unsafe_effective_never_loaded() {
         }
 
         let home = std::env::current_dir().unwrap();
-        let scratch = dunce::canonicalize(env!("CARGO_TARGET_TMPDIR")).unwrap();
+        let scratch = dunce::canonicalize(scratch_dir()).unwrap();
         assert!(dunce::canonicalize(&home).unwrap().starts_with(scratch));
         assert!(
             home.file_name()

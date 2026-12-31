@@ -333,8 +333,19 @@ pub fn perms(v: Value) -> PermissionRules {
     PermissionRules::from_value(&v).0
 }
 
+#[cfg(windows)]
+mod windows_temp;
+
+#[cfg(windows)]
+pub(crate) use windows_temp::fixture_temp as scratch_dir;
+
+#[cfg(not(windows))]
+pub(crate) fn scratch_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+}
+
 pub fn temp_dir(tag: &str) -> PathBuf {
-    let base = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+    let base = scratch_dir();
     let d = base.join(format!(
         "ref-test-{tag}-{}",
         ref_server::util::random_hex(8)

@@ -98,7 +98,10 @@ static COUNTER: AtomicU32 = AtomicU32::new(0);
 
 pub fn temp_dir(tag: &str) -> PathBuf {
     let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-    let dir = std::env::temp_dir().join(format!("ref-web-{tag}-{}-{n}", std::process::id()));
+    let base = std::env::temp_dir();
+    #[cfg(windows)]
+    let base = dunce::canonicalize(base).expect("long TEMP path");
+    let dir = base.join(format!("ref-web-{tag}-{}-{n}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     dir
 }
