@@ -88,6 +88,10 @@ fn plain_path(path: &Path) -> Result<(), crate::api::ApiError> {
             Component::RootDir | Component::CurDir => continue,
             #[cfg(windows)]
             Component::Prefix(prefix) if matches!(prefix.kind(), std::path::Prefix::Disk(_)) => {
+                // A drive-relative path like x:stream replaces the base on join.
+                if !path.is_absolute() {
+                    return Err(unsafe_layer());
+                }
                 continue;
             }
             Component::Normal(name) => name.to_str().ok_or_else(unsafe_layer)?.to_ascii_lowercase(),

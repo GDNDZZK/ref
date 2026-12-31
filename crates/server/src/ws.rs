@@ -341,7 +341,17 @@ async fn read_loop(
         let text = match msg {
             Some(Ok(WsMsg::Text(t))) => t.to_string(),
             Some(Ok(WsMsg::Binary(b))) => String::from_utf8_lossy(&b).to_string(),
-            Some(Ok(WsMsg::Close(_))) | None => break,
+            Some(Ok(WsMsg::Close(_))) => {
+                // Tungstenite queues the reply. Drive it before finish cancels the writer.
+                match tokio::time::timeout(WRITER_JOIN_TIMEOUT, source.next()).await {
+                    Ok(None) => {}
+                    Ok(Some(Err(e))) => tracing::debug!(conn = conn.id, %e, "close reply failed"),
+                    Ok(Some(Ok(_))) => tracing::debug!(conn = conn.id, "frame after close"),
+                    Err(_) => tracing::debug!(conn = conn.id, "close reply timed out"),
+                }
+                break;
+            }
+            None => break,
             Some(Err(_)) => {
                 tracing::debug!(conn = conn.id, "websocket read failed");
                 break;
@@ -848,6 +858,29 @@ mod tests {
     #[tokio::test]
     async fn stopped_load_releases_edit() {
         admission_cut(true).await;
+    }
+
+    #[tokio::test]
+    async fn peer_close_is_answered_before_writer_cancellation() {
+        use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Role, frame::coding::CloseCode};
+
+        let (hub, _, _) = history().await;
+        let conn = hub.add_conn();
+        let (server, client) = tokio::io::duplex(256);
+        let server = WebSocketStream::from_raw_socket(server, Role::Server, None).await;
+        let mut client = WebSocketStream::from_raw_socket(client, Role::Client, None).await;
+        let (sink, source) = server.split();
+        let close = CloseFrame {
+            code: CloseCode::Normal,
+            reason: "done".into(),
+        };
+        client.close(Some(close.clone())).await.unwrap();
+        read_loop(&hub, &conn, source, &Auth::default(), None).await;
+        finish(&hub, &conn);
+        // Simulate a writer that observes cancellation without polling its sink.
+        drop(sink);
+        let reply = client.next().await.unwrap().unwrap();
+        assert_eq!(reply, WsMsg::Close(Some(close)));
     }
 
     #[tokio::test]
