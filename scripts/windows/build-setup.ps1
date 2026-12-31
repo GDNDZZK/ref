@@ -283,6 +283,22 @@ function Assert-EvidenceIdentity([hashtable] $Report) {
     }
 }
 
+function Assert-PortableReviewFiles([array] $Files, [string[]] $Paths) {
+    $missing = [Collections.Generic.List[string]]::new($Paths)
+    $extra = [Collections.Generic.List[string]]::new()
+    $ordered = $true
+    for ($i = 0; $i -lt $Files.Count; $i++) {
+        $path = $Files[$i].path
+        if ($path -isnot [string]) { throw 'Unexpected review path' }
+        if (!$missing.Remove($path)) { $extra.Add($path) }
+        if ($i -ge $Paths.Count -or !$Paths[$i].Equals($path)) { $ordered = $false }
+    }
+    if ($missing.Count -or $extra.Count) {
+        throw "Unexpected PortableGit script set: missing=[$($missing -join ',')] extra=[$($extra -join ',')]"
+    }
+    if (!$ordered) { throw 'Unexpected PortableGit script set: wrong-order' }
+}
+
 function Get-PortableDefines([hashtable] $Report) {
     Assert-EvidenceIdentity $Report
     $slice = $Report.slice
@@ -295,14 +311,14 @@ function Get-PortableDefines([hashtable] $Report) {
         Signer = $Report.signature.certificateSHA256; Timestamp = $Report.signature.timestampCertificateSHA256
         HeaderHex = $slice.headerHex; SliceSHA256 = $Report.sliceSHA256; TreeSHA256 = $Report.treeSHA256
     }
-    $paths = 'post-install.bat','etc/post-install/01-devices.post','etc/post-install/03-mtab.post',
-             'etc/post-install/06-windows-files.post','etc/post-install/99-post-install-cleanup.post',
-             'README.portable','etc/package-versions.txt'
-    if ($Report.reviewFiles.Count -ne $paths.Count) { throw 'Unexpected PortableGit script set' }
-    for ($i = 0; $i -lt $paths.Count; $i++) {
-        $file = $Report.reviewFiles[$i]
-        if (!$paths[$i].Equals($file.path)) { throw 'Unexpected PortableGit script' }
-        if ($i -lt 5) { $hashes["Script$i"] = $file.sha256 }
+    # Order matches Get-ReviewPaths and GitCheckPostScripts, including the portable-only overlay.
+    $scripts = 'post-install.bat','etc/post-install/01-devices.post','etc/post-install/03-mtab.post',
+               'etc/post-install/06-windows-files.post','etc/post-install/13-copy-dlls.post',
+               'etc/post-install/99-post-install-cleanup.post'
+    $paths = $scripts + @('README.portable','etc/package-versions.txt')
+    Assert-PortableReviewFiles $Report.reviewFiles $paths
+    for ($i = 0; $i -lt $scripts.Count; $i++) {
+        $hashes["Script$i"] = $Report.reviewFiles[$i].sha256
     }
     foreach ($key in $fields.Keys) {
         $n = $fields[$key]

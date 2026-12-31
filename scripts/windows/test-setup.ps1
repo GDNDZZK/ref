@@ -331,19 +331,32 @@ function Select-EvidenceFields([hashtable] $Data, [string] $Section) {
 
 function Test-PortableDefines([hashtable] $Evidence) {
     . "$PSScriptRoot\build-setup.ps1" -LoadFunctions
-    Get-PortableDefines $Evidence | Out-Null
-    foreach ($case in 'signature','source','tool','switch') {
+    $defines = @(Get-PortableDefines $Evidence)
+    if ($defines -cnotcontains "/DPortableScript4=$($Evidence.reviewFiles[4].sha256)" -or
+        $defines -cnotcontains "/DPortableScript5=$($Evidence.reviewFiles[5].sha256)") { throw 'Missing script digest' }
+    foreach ($case in 'signature','source','tool','switch','script-set','script-order','script-hash') {
         $bad = $Evidence.Clone()
         $bad.signature = $Evidence.signature.Clone()
+        $bad.reviewFiles = @(foreach ($file in $Evidence.reviewFiles) { $file.Clone() })
+        $expected = 'Unexpected evidence identity'
         switch ($case) {
             'signature' { $bad.signature.status = 'NotSigned' }
             'source' { $bad.sourceSHA256 = '0' * 64 }
             'tool' { $bad.toolSHA256 = '0' * 64 }
-            'switch' { $bad.treeSHA256 += ' /DRefSetupTest=1' }
+            'switch' { $bad.treeSHA256 += ' /DRefSetupTest=1'; $expected = 'Invalid TreeSHA256' }
+            'script-set' {
+                $bad.reviewFiles[4].path = 'etc/post-install/extra.post'
+                $expected = 'Unexpected PortableGit script set: missing=[etc/post-install/13-copy-dlls.post] extra=[etc/post-install/extra.post]'
+            }
+            'script-order' {
+                [Array]::Reverse($bad.reviewFiles)
+                $expected = 'Unexpected PortableGit script set: wrong-order'
+            }
+            'script-hash' { $bad.reviewFiles[4].sha256 = ''; $expected = 'Invalid Script4' }
         }
         try { Get-PortableDefines $bad | Out-Null }
         catch {
-            if ($_.Exception.Message -notin 'Unexpected evidence identity','Invalid TreeSHA256') { throw }
+            if ($_.Exception.Message -cne $expected) { throw }
             continue
         }
         throw "Accepted invalid PortableGit parameter: $case"
@@ -428,7 +441,13 @@ function Show-Completion([string] $Text) {
         }
     } catch {
         $kind = Get-FailureClass $_
-        throw "Isolated $mode ($Target) stage=completion check=$reason class=$kind exit=0"
+        $context = "Isolated $mode ($Target) stage=completion check=$reason class=$kind exit=0"
+        # Only report the parent-generated diff of schema-checked archive names.
+        if ($reason -eq 'defines' -and $_.Exception.Message -cmatch
+            '\AUnexpected PortableGit script set: (missing=\[[A-Za-z0-9_.,/-]*\] extra=\[[A-Za-z0-9_.,/-]*\]|wrong-order)\z') {
+            throw "$context $($Matches[1])"
+        }
+        throw $context
     }
     Write-Host ($clean | ConvertTo-Json -Compress -Depth 12)
     if ($EvidenceOnly) { return $clean.evidence }

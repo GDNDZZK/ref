@@ -1186,11 +1186,12 @@ var
   Paths, Hashes: TArrayOfString;
   I, N: Integer;
 begin
-  // build-extra/post-install.bat (305dbeb6) and git-sdk-64/etc/post-install (1441750f).
+  // PortableGit includes build-extra/portable/root's 13-copy-dlls.post in addition to SDK scripts.
   Paths := [GitSetupScript, 'etc/post-install/01-devices.post', 'etc/post-install/03-mtab.post',
-    'etc/post-install/06-windows-files.post', 'etc/post-install/99-post-install-cleanup.post'];
+    'etc/post-install/06-windows-files.post', 'etc/post-install/13-copy-dlls.post',
+    'etc/post-install/99-post-install-cleanup.post'];
   Hashes := ['{#PortableScript0}', '{#PortableScript1}', '{#PortableScript2}',
-    '{#PortableScript3}', '{#PortableScript4}'];
+    '{#PortableScript3}', '{#PortableScript4}', '{#PortableScript5}'];
   for I := 0 to GetArrayLength(Paths) - 1 do begin
     N := GitIndex(Items, Paths[I]);
     if N < 0 then GitUnsafe(Paths[I]);
