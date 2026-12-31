@@ -1439,6 +1439,7 @@ mod tests {
                 assert!(!status.can_apply_update);
             }
         }
+        hub.store.close().unwrap();
         if dir.exists() {
             std::fs::remove_dir_all(dir).unwrap();
         }

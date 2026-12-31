@@ -7824,7 +7824,26 @@ async fn attachment_retries_recheck_objects_for_turns_and_summaries() {
         let s = session(&hub, &work, MAIN_SESSION, BUILD).await;
         let img = tiny_png(31);
         let req = image_prompt(&s, "retry", std::slice::from_ref(&img));
-        call(&hub, &hello_conn(&hub), req).await;
+        if let Err(err) = ref_server::api::handle(&hub, &hello_conn(&hub), req).await {
+            let kind = match err.message.as_str() {
+                "Image processing is busy. Try again." => "busy",
+                "Image attachment is damaged." => "damaged",
+                "Image attachment is missing." => "missing",
+                "session store is not available" => "store",
+                msg if msg.starts_with("Attachment storage unavailable.") => "depot",
+                _ => "other",
+            };
+            let data = &hub.opts.data_dir;
+            let probe = |p: &std::path::Path| p.try_exists().map_err(|e| e.kind());
+            let marker = probe(&data.join("attachments").join(".store-id"));
+            let writer = probe(&data.join(".attachments-write.lock"));
+            let published = probe(&original_path(&hub, &img));
+            panic!(
+                "retry prompt: compact={compact} kind={kind} code={:?} \
+                 marker={marker:?} writer={writer:?} published={published:?}",
+                err.code
+            );
+        }
         if compact {
             wait_idle(&s).await;
             ref_server::engine::start_custom_run(&hub, &s, ref_server::compaction::manual).unwrap();

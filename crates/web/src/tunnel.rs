@@ -1030,8 +1030,12 @@ async fn close_browser(browser: &mut BrowserSocket, code: u16, reason: &str) {
         code: CloseCode::from(code),
         reason: reason.into(),
     };
+    let mut sent = false;
     let close = async {
         browser.send(UpMessage::Close(Some(frame))).await?;
+        sent = true;
+        // Drain in-flight frames so dropping the socket won't reset TCP on Windows.
+        // A suspended tab may not read our Close until after we exit.
         loop {
             match browser.recv().await.transpose()? {
                 None | Some(UpMessage::Close(_)) => return Ok::<_, WsError>(()),
@@ -1042,6 +1046,7 @@ async fn close_browser(browser: &mut BrowserSocket, code: u16, reason: &str) {
     match tokio::time::timeout(CLOSE_TIMEOUT, close).await {
         Ok(Ok(())) => {}
         Ok(Err(e)) => tracing::debug!(code, %e, "browser close failed"),
+        Err(_) if sent => tracing::debug!(code, "browser close reply timed out"),
         Err(_) => tracing::warn!(code, "browser close timed out"),
     }
 }

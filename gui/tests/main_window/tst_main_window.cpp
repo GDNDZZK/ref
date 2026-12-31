@@ -7572,13 +7572,19 @@ void TestMainWindow::floatingMiniComposerDismissesAndSummonsCleanly()
 	QVERIFY(composerLoader->height() < 1.0);
 
 	// 2) Clicking StatusLine blank area re-opens and focuses mini composer; clicking StatusLine while open keeps it open.
-	const QPoint statusBlankPt = statusLine->mapToScene(QPointF(statusLine->width() / 2.0, statusLine->height() / 2.0)).toPoint();
-	QTest::mouseMove(ballWin, statusBlankPt);
-	QTest::mouseClick(ballWin, Qt::LeftButton, Qt::NoModifier, statusBlankPt, 20);
+	const auto clickStatusBlank = [&] {
+		const QPoint pt = statusLine->mapToScene(QPointF(statusLine->width() / 2.0, statusLine->height() / 2.0)).toPoint();
+		QTest::mouseMove(ballWin, pt);
+		QTest::mouseClick(ballWin, Qt::LeftButton, Qt::NoModifier, pt, 20);
+	};
+	clickStatusBlank();
 	QTRY_VERIFY(pane->property("composerShown").toBool());
 	QTRY_VERIFY(inputArea->hasActiveFocus());
-	QTest::mouseMove(ballWin, statusBlankPt);
-	QTest::mouseClick(ballWin, Qt::LeftButton, Qt::NoModifier, statusBlankPt, 20);
+	// Focus returns before StatusLine has moved clear of the expanding composer's buttons.
+	auto* box = findItem(composerItem, [](QQuickItem* item) { return item->property("fullHeight").isValid(); });
+	QVERIFY(box);
+	QTRY_COMPARE(box->height(), box->property("fullHeight").toReal());
+	clickStatusBlank();
 	QCoreApplication::processEvents();
 	QVERIFY(pane->property("composerShown").toBool());
 
@@ -7590,9 +7596,7 @@ void TestMainWindow::floatingMiniComposerDismissesAndSummonsCleanly()
 		QTest::mouseClick(ballWin, Qt::LeftButton, Qt::NoModifier, bottomEdgePt, 20);
 		QTRY_VERIFY(!pane->property("composerShown").toBool());
 		QTRY_VERIFY(composerLoader->height() < 1.0);
-		const QPoint settledStatusPt = statusLine->mapToScene(QPointF(statusLine->width() / 2.0, statusLine->height() / 2.0)).toPoint();
-		QTest::mouseMove(ballWin, settledStatusPt);
-		QTest::mouseClick(ballWin, Qt::LeftButton, Qt::NoModifier, settledStatusPt, 20);
+		clickStatusBlank();
 		QTRY_VERIFY(pane->property("composerShown").toBool());
 	}
 	// 4) Clicking non-interactive chat area while composer is open keeps it open; once dismissed,
