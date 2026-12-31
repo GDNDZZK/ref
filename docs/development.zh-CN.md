@@ -183,8 +183,8 @@ scripts/package.sh --version v0.2.8 --target x86_64-unknown-linux-gnu \
 `.github/workflows/` 中有三个 GitHub Actions 工作流：
 
 - **`ci.yml`** 由 Pull Request 和分支推送触发，推送到 `release-meta` 分支除外。Linux 上运行 `cargo fmt --all --check`、将警告视为错误的 Clippy、`pnpm check`、`pnpm audit --prod` 以及启用 ASan 和 UBSan 的 GUI 测试。Rust 工作区测试、GUI 构建与测试（`ctest`）覆盖 `ubuntu-24.04`、`macos-26` 和 `windows-2025`。另有 Windows x64 Setup 任务，测试的是离线夹具，而非生产安装器。
-- **`release.yml`** 先检查构建前提，仅推送符合条件的新 `v*` 标签才可能进入构建。**当前阻止 `v0.3.0-rc.12` 构建**，不回退到仅发布 ZIP 的流程。手动触发（`workflow_dispatch`）的三种模式（`evidence`、`real-fixture`、`test`）均在检出前失败，不生成压缩包或 `SHA256SUMS`。
-- **`release-meta.yml`** 由 Release 事件（`published`、`edited`、`deleted`、`prereleased`、`released`）或手动触发，独立运行。它从默认分支检出 `.github/scripts`，运行 `publish-release-meta.sh` 将元数据同步到 `release-meta` 分支，不构建软件包。
+- **`release.yml`** 仅在 `GDNDZZK/ref` 首次推送精确新标签 `v0.3.0-rc.12` 时打包 Windows x64、ARM64 首装 Setup，不回退到仅发布 ZIP。其他合法标签仅发布归档。分支手动验证：`evidence` 在两种架构上解析官方 PortableGit，`real-fixture` 加测真实装卸，`test` 构建开发版、验证安装器并生成归档校验和。手动产物不发布，也不写索引。
+- **`release-meta.yml`** 由 Release 事件（`published`、`edited`、`deleted`、`prereleased`、`released`）或手动触发，独立运行。它从默认分支检出 `.github/scripts`，运行 `publish-release-meta.sh` 将元数据同步到 `release-meta` 分支，不构建软件包。 同步前也要回读核验 rc.12。
 
 普通标签通过前置检查后，`release.yml` 构建一次 Web 前端，再针对以下六个目标并行执行 Rust 构建和 GUI 构建部署。每个目标用 `scripts/package.sh` 打包，用 `scripts/verify-gui-package.sh` 检查 GUI 压缩包。发布任务生成 `SHA256SUMS` 并新建 GitHub Release，不替换已有 Release。发布后由另一项任务同步发布元数据。
 
@@ -217,6 +217,6 @@ scripts/package.sh --version v0.2.8 --target x86_64-unknown-linux-gnu \
 
 **普通标签示例（不适用于 `v0.3.0-rc.12`）。** 标签的基础版本必须匹配 `Cargo.toml` 中的 `[workspace.package]` 版本。例如，`version = "0.2.8"` 时，`v0.2.8-rc.4` 是预发布标签。工作流依次查找 `.github/release-notes/v0.2.8-rc.4.md` 和 `.github/release-notes/v0.2.8.md`，均不存在时才由 GitHub 自动生成说明。
 
-**`v0.3.0-rc.12` 的发布说明没有回退。** 必须提供专用的 `.github/release-notes/v0.3.0-rc.12.md` 普通文件（不能是符号链接），并在其中链接到该标签下的 `docs/third-party-notices.md`。即使提供了该文件，构建、最终制品独立验收和发布仍受阻。
+**`v0.3.0-rc.12` 的发布说明没有回退。** 必须提供专用的 `.github/release-notes/v0.3.0-rc.12.md` 普通文件（不能是符号链接），并在其中链接到该标签下的 `docs/third-party-notices.md`。双架构必须通过生产装卸、离线套件与真实 Git 夹具。只读任务校验 24 个归档和两个未签名的 Setup；发布任务复算同一份 `SHA256SUMS` 后一次预发布 27 件，不设为最新版。回读核对标志、文件名和下载摘要后才同步索引，稳定版指针不变。
 
-标签构建时，`release.yml` 去掉标签的前导 `v` 作为展示版本号（上例为 `0.2.8-rc.4`）。Rust 编译时接收 `REF_VERSION`（`ref_proto::APP_VERSION`）；CMake 接收 `-DREF_GUI_DISPLAY_VERSION=...`，用于 `REF_GUI_VERSION` 宏、macOS 的 `CFBundleShortVersionString` 和 Windows 的 `ProductVersion`。构建步骤仍保留非标签版本公式 `<cargo_version>-dev.<SHA 前 7 位>`，但手动运行无法进入这些步骤。
+标签构建时，`release.yml` 去掉标签的前导 `v` 作为展示版本号（上例为 `0.2.8-rc.4`）。Rust 编译时接收 `REF_VERSION`（`ref_proto::APP_VERSION`）；CMake 接收 `-DREF_GUI_DISPLAY_VERSION=...`，用于 `REF_GUI_VERSION` 宏、macOS 的 `CFBundleShortVersionString` 和 Windows 的 `ProductVersion`。手动 `test` 构建使用 `<cargo_version>-dev.<SHA 前 7 位>`。

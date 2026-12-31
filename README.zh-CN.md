@@ -108,11 +108,11 @@ GUI 压缩包解压后是一个必须保持完整的目录：`ref-gui` 会在自
 
 #### Windows
 
-**Windows 目前仅发布便携 ZIP。** 解压前，请核对 ZIP 的 SHA-256 是否与同一发布版 `SHA256SUMS` 中**同名文件**的记录一致。校验和不等于签名：ref 未签名，Windows 可能提示未知发布者。
+**核验 Windows 下载文件。** 解压前，请核对 ZIP 的 SHA-256 是否与同一发布版 `SHA256SUMS` 中**同名文件**的记录一致。校验和不等于签名：ref 未签名，Windows 可能提示未知发布者。
 
 **便携 ZIP**：解压到独立目录，直接运行前端（如 `ref-gui.exe`；已附带 Visual C++ 运行库）。`bash` 工具依赖 [Git for Windows](https://git-scm.com/download/win) 提供的 Git Bash。便携版按原包型（TUI、GUI、Web 或 all）用 ZIP 更新，可能替换整个子目录，请把个人文件放在目录外。
 
-**Setup（尚未发布，仅限首装）**：计划中的完整 `ref-all` 安装器仍需在两种架构上验证。若今后的[发布版](https://github.com/GDNDZZK/ref/releases)附有安装器，请选择匹配架构的 EXE，运行前对照该版 `SHA256SUMS` 中**同名 EXE** 的记录核对 SHA-256：
+**Setup（仅首装，未签名）**：如[发布版](https://github.com/GDNDZZK/ref/releases)提供完整 `ref-all` 安装器，请选择匹配架构的 EXE，运行前对照该版 `SHA256SUMS` 中**同名 EXE** 的记录核对 SHA-256：
 
 - x64：`ref-setup-<version>-x86_64-pc-windows-msvc.exe`
 - ARM64：`ref-setup-<version>-aarch64-pc-windows-msvc.exe`
@@ -120,7 +120,7 @@ GUI 压缩包解压后是一个必须保持完整的目录：`ref-gui` 会在自
 以当前用户运行，不要提权。只选一个本地 NTFS 分区上的父目录作为安装根目录（默认 `%LOCALAPPDATA%\Programs`）。父目录可非空，待安装的子目录必须为空或不存在。
 
 - **ref** 固定装入 `<根>\ref`。展开「自定义安装」可更改默认选项：将 `<根>\ref\.ref-setup\bin` 加入用户 `PATH`、创建桌面和开始菜单快捷方式。
-- **Git**：已有可用的 Git 和 Git Bash 时静默复用。否则另显示两项，均默认勾选：将 PortableGit 装入 `<根>\git`，将 `<根>\git\cmd` 加入用户 `PATH`。离线安装请取消勾选 PortableGit。安装器按内置 SHA-256 校验官方下载包。准备阶段失败可重试、仅安装 ref 或取消。没有 Git Bash 时，`bash` 工具可能不可用。
+- **Git**：已有可用的 Git 和 Git Bash 时静默复用。否则另显示两项，均默认勾选：将 PortableGit 装入 `<根>\git`，将 `<根>\git\cmd` 加入用户 `PATH`。离线安装请取消勾选 PortableGit。安装器核验官方下载包的内置 SHA-256 摘要和 Authenticode 签名；校验失败即停止安装。没有 Git Bash 时，`bash` 工具可能不可用。
 
 `PATH` 变化后请完全退出并重开终端或 IDE。待工作结束后正常退出旧 `ref-server`，避免再次连接到旧后端。
 

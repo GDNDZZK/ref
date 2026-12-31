@@ -108,11 +108,11 @@ Each release includes a `SHA256SUMS` file for verifying downloads.
 
 #### Windows
 
-**Windows releases currently offer portable ZIPs only.** Before extracting a ZIP, verify its SHA-256 against the entry for that exact filename in the same release’s `SHA256SUMS`. Checksums aren’t signatures: ref is unsigned, so Windows may warn about an unknown publisher.
+**Verify Windows downloads.** Before extracting a ZIP, verify its SHA-256 against the entry for that exact filename in the same release’s `SHA256SUMS`. Checksums aren’t signatures: ref is unsigned, so Windows may warn about an unknown publisher.
 
 **Portable ZIP.** Extract to a dedicated folder and run the frontend directly (e.g. `ref-gui.exe`; the Visual C++ runtime is included). The `bash` tool uses Git Bash from [Git for Windows](https://git-scm.com/download/win). Updates use the same ZIP type (TUI, GUI, Web or all) and may replace entire subfolders. Keep personal files elsewhere.
 
-**Setup (unreleased, first install only).** The planned `ref-all` installer still needs validation on both architectures. If a future [release](https://github.com/GDNDZZK/ref/releases) includes Setup, choose the matching EXE and verify its SHA-256 against the entry for that exact filename in the same release’s `SHA256SUMS` before running it:
+**Setup (first install only, unsigned).** If the [release](https://github.com/GDNDZZK/ref/releases) includes the `ref-all` installer, choose the matching EXE and verify its SHA-256 against the entry for that exact filename in the same release’s `SHA256SUMS` before running it:
 
 - x64: `ref-setup-<version>-x86_64-pc-windows-msvc.exe`
 - ARM64: `ref-setup-<version>-aarch64-pc-windows-msvc.exe`
@@ -120,7 +120,7 @@ Each release includes a `SHA256SUMS` file for verifying downloads.
 Run as the current user without elevation. Choose one local NTFS parent folder (default `%LOCALAPPDATA%\Programs`). The parent needn’t be empty, but the target subfolders must be empty or absent.
 
 - **ref** installs in `<root>\ref`. Expand **Customize installation** to change the defaults: add `<root>\ref\.ref-setup\bin` to your user `PATH` and create desktop and Start menu shortcuts.
-- **Git:** Setup silently reuses working Git and Git Bash. Only when unavailable does it offer to install PortableGit in `<root>\git` and add `<root>\git\cmd` to your user `PATH` (separate options, both checked). Uncheck PortableGit to install offline. Setup verifies the official download against a pinned SHA-256. If preparation fails, retry, install ref alone or cancel. Without Git Bash the `bash` tool may not work.
+- **Git:** Setup silently reuses working Git and Git Bash. Only when unavailable does it offer to install PortableGit in `<root>\git` and add `<root>\git\cmd` to your user `PATH` (separate options, both checked). Uncheck PortableGit to install offline. Setup checks the official download’s pinned SHA-256 and Authenticode signature. If a check fails, installation stops. Without Git Bash the `bash` tool may not work.
 
 After `PATH` changes, fully restart your terminal or IDE. Once work finishes, exit any old `ref-server` normally to avoid reconnecting to it.
 
