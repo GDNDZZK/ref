@@ -637,7 +637,7 @@ pub async fn handle(hub: &Arc<Hub>, conn: &Arc<Conn>, req: Request) -> Reply {
         }
         Request::Delete { session_id } => {
             let edit = hub.update.session_edit()?;
-            let deleting = hub.begin_delete(&session_id)?;
+            let deleting = Arc::new(hub.begin_delete(&session_id)?);
             let store = hub.store.clone();
             let sid = session_id.clone();
             const REFUSED: &str = "Session deletion could not be confirmed.";

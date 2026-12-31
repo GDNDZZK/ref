@@ -2,7 +2,7 @@
 //! create / load / close / persist.
 
 use crate::api::ApiError;
-use crate::hub::{Conn, Hub, SidIntent, SidLease};
+use crate::hub::{CloseBatch, Conn, Hub, SidIntent, SidLease};
 use crate::session::{Session, SessionState, cancel_unfinished};
 use crate::store::{SaveResult, SaveWait, TextBase};
 use crate::update::SessionEdit;
@@ -634,30 +634,37 @@ pub(crate) async fn close_in_edit(
     s: &Arc<Session>,
     edit: &SessionEdit,
 ) -> Result<(), String> {
-    let owner = hub.begin_sid(&s.id, SidIntent::Close)?;
-    close_inner(hub, s, edit, &owner, false).await
+    close_in_batch(hub, s, edit, None).await
+}
+
+pub(crate) async fn close_in_batch<'a>(
+    hub: &'a Arc<Hub>, s: &Arc<Session>, edit: &SessionEdit, batch: Option<&mut CloseBatch<'a>>,
+) -> Result<(), String> {
+    let owner = Arc::new(hub.begin_sid(&s.id, SidIntent::Close)?);
+    close_inner(hub, s, edit, &owner, false, batch).await
 }
 
 pub(crate) async fn close_peer_in_edit(
     hub: &Arc<Hub>, s: &Arc<Session>, edit: &SessionEdit,
 ) -> Result<(), String> {
-    let owner = hub.begin_sid(&s.id, SidIntent::Close)?;
+    let owner = Arc::new(hub.begin_sid(&s.id, SidIntent::Close)?);
     #[cfg(test)]
     crate::hub::tests::pause_at("peer-close-reserved");
-    close_inner(hub, s, edit, &owner, true).await
+    close_inner(hub, s, edit, &owner, true, None).await
 }
 
 pub(crate) async fn close_owned(
-    hub: &Arc<Hub>, s: &Arc<Session>, edit: &SessionEdit, owner: &SidLease,
+    hub: &Arc<Hub>, s: &Arc<Session>, edit: &SessionEdit, owner: &Arc<SidLease>,
 ) -> Result<(), String> {
     if owner.kind != SidIntent::Delete {
         return Err(SESSION_GONE.into());
     }
-    close_inner(hub, s, edit, owner, false).await
+    close_inner(hub, s, edit, owner, false, None).await
 }
 
-async fn close_inner(
-    hub: &Arc<Hub>, s: &Arc<Session>, _edit: &SessionEdit, owner: &SidLease, peer: bool,
+async fn close_inner<'a>(
+    hub: &'a Arc<Hub>, s: &Arc<Session>, _edit: &SessionEdit, owner: &Arc<SidLease>, peer: bool,
+    batch: Option<&mut CloseBatch<'a>>,
 ) -> Result<(), String> {
     {
         let mut st = s.lock();
@@ -667,6 +674,15 @@ async fn close_inner(
     if !crate::engine::wait_idle(s, SESSION_STOP_WAIT).await {
         return Err("The session did not stop in time.".into());
     }
+    // Ordinary closes don't block the directory while waiting for the engine.
+    let mut single;
+    let batch = match batch {
+        Some(batch) => batch,
+        None => {
+            single = hub.close_batch().await;
+            &mut single
+        }
+    };
     let deadline = tokio::time::Instant::now() + SESSION_STOP_WAIT;
     let (closed_info, mut draft, queued) = {
         let mut st = s.lock();
@@ -712,7 +728,7 @@ async fn close_inner(
         if draft.base.conflicted() || tokio::time::Instant::now() >= deadline {
             return Err(SAVE_CONFLICT.into());
         }
-        finish_close_owned(hub, s, &mut st, owner, closed_info.closed_at.ok_or(SESSION_GONE)?)?;
+        finish_close_owned(hub, s, &mut st, owner, closed_info.closed_at.ok_or(SESSION_GONE)?, batch)?;
         draft.armed = false;
     }
     announce_closed(hub, closed_info).await;
@@ -722,7 +738,8 @@ async fn close_inner(
 
 /// Only after the final save (or sealed stash transfer) has been confirmed.
 pub(crate) fn finish_close_owned(
-    hub: &Arc<Hub>, s: &Arc<Session>, st: &mut SessionState, owner: &SidLease, at: i64,
+    hub: &Arc<Hub>, s: &Arc<Session>, st: &mut SessionState, owner: &Arc<SidLease>, at: i64,
+    batch: &mut CloseBatch<'_>,
 ) -> Result<(), String> {
     let prepared = match owner.kind {
         SidIntent::Close | SidIntent::Delete => st.closed && st.info.closed_at == Some(at),
@@ -735,7 +752,7 @@ pub(crate) fn finish_close_owned(
     st.closed = true;
     st.invalidate_route();
     st.info.closed_at = Some(at);
-    hub.retire_locked(s, owner)
+    hub.retire_locked(s, owner, batch)
 }
 
 /// The caller retains the same sid reservation through the last enqueue.

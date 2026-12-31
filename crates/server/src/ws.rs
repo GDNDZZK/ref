@@ -413,6 +413,12 @@ async fn read_loop(
             }
             continue;
         }
+        // Protect both sampling and enqueue so a stale reply cannot follow a close.
+        let _directory = if matches!(&frame.req, Request::ListSessions) {
+            Some(hub.directory_guard().await)
+        } else {
+            None
+        };
         let res = crate::api::handle(hub, conn, frame.req).await;
         send_rpc_result(conn, frame.id, res, None);
     }
@@ -514,6 +520,7 @@ async fn handle_hello(
     } else {
         hub.effective_cwd(&cwd)
     };
+    let _directory = hub.directory_guard().await;
     {
         let mut st = conn.lock();
         st.hello = true;
@@ -1264,6 +1271,35 @@ mod tests {
             }
             panic!("missing ping");
         }).await.expect("ping timeout")
+    }
+
+    #[tokio::test]
+    async fn stash_directory_precedes_closed_on_wire() {
+        let (hub, a) = fixture(false).await;
+        let b = crate::ops::tests::new_live(&hub).await;
+        let mark = hub.task();
+        let (mut ws, task) = loopback(&hub, false).await;
+        send_frame(&mut ws, 2, attach_req(&a, true)).await;
+        send_frame(&mut ws, 3, attach_req(&b, false)).await;
+        through_ping(&mut ws).await;
+        let frames = through_barrier(&mut ws, Request::StashAll { name: None }).await;
+        ws.close(None).await.unwrap();
+        timeout(SESSION_STOP_WAIT, task).await.unwrap().unwrap();
+        mark.reaped();
+
+        let mut events = frames.iter().filter(|f| match f {
+            // A pre-stash directory can still be in flight.
+            ServerFrame::Sessions { sessions } => sessions.len() != 2,
+            ServerFrame::Event { event: ref_proto::SessionEvent::Closed, .. } => true,
+            _ => false,
+        });
+        assert!(matches!(events.next(), Some(ServerFrame::Sessions { sessions }) if sessions.is_empty()));
+        let mut expected = std::collections::HashSet::from([&a.id, &b.id]);
+        for frame in events {
+            let ServerFrame::Event { session_id, .. } = frame else { panic!("extra directory") };
+            assert!(expected.remove(session_id));
+        }
+        assert!(expected.is_empty());
     }
 
     async fn rejected_on_wire(prompt: bool, id: Option<u64>, observer: bool, mismatch: bool) {

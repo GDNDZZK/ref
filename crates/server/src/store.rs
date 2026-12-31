@@ -248,11 +248,7 @@ enum Cmd {
     },
     FinishRestoreGroup {
         group_id: String,
-        reply: Reply<Vec<RawGroup>>,
-    },
-    FinishRestoreGroupMember {
-        group_id: String,
-        session_id: String,
+        consumed: HashSet<String>,
         reply: Reply<Vec<RawGroup>>,
     },
     Attachments(Reply<Arc<Depot>>),
@@ -838,8 +834,10 @@ impl Store {
         })
     }
 
-    pub(crate) fn finish_restore_group(&self, group_id: String) -> Result<Vec<RawGroup>, String> {
-        self.call(|reply| Cmd::FinishRestoreGroup { group_id, reply })
+    pub(crate) fn finish_restore_group(
+        &self, group_id: String, consumed: HashSet<String>,
+    ) -> Result<Vec<RawGroup>, String> {
+        self.call(|reply| Cmd::FinishRestoreGroup { group_id, consumed, reply })
     }
 
     pub(crate) fn finish_restore_group_member(
@@ -847,11 +845,7 @@ impl Store {
         group_id: String,
         session_id: String,
     ) -> Result<Vec<RawGroup>, String> {
-        self.call(|reply| Cmd::FinishRestoreGroupMember {
-            group_id,
-            session_id,
-            reply,
-        })
+        self.finish_restore_group(group_id, HashSet::from([session_id]))
     }
 }
 
@@ -1688,18 +1682,8 @@ fn db_thread(data_dir: &Path, path: &Path, rx: mpsc::Receiver<Cmd>, needs_check:
                 } => {
                     answer(reply, merge_groups(db, &source_group_id, &target_group_id));
                 }
-                Cmd::FinishRestoreGroup { group_id, reply } => {
-                    answer(reply, finish_restore_group(db, &group_id));
-                }
-                Cmd::FinishRestoreGroupMember {
-                    group_id,
-                    session_id,
-                    reply,
-                } => {
-                    answer(
-                        reply,
-                        finish_restore_group_member(db, &group_id, &session_id),
-                    );
+                Cmd::FinishRestoreGroup { group_id, consumed, reply } => {
+                    answer(reply, finish_restore_group(db, &group_id, &consumed));
                 }
                 Cmd::RetireHandoff(claim, r) => {
                     let result = opened.checkout(db).ok_or_else(conflict).and_then(|depot| {
@@ -1817,8 +1801,7 @@ fn fail(c: Cmd, msg: &str) {
         | Cmd::MoveGroupMember { reply: r, .. }
         | Cmd::RemoveFromGroup { reply: r, .. }
         | Cmd::MergeGroups { reply: r, .. }
-        | Cmd::FinishRestoreGroup { reply: r, .. }
-        | Cmd::FinishRestoreGroupMember { reply: r, .. } => answer(r, Err(m)),
+        | Cmd::FinishRestoreGroup { reply: r, .. } => answer(r, Err(m)),
         Cmd::Close(r) => answer(r, Ok(())),
     }
 }
@@ -3854,30 +3837,20 @@ fn merge_groups(
     list_groups_raw(db)
 }
 
-fn finish_restore_group(db: &mut Connection, group_id: &str) -> DbResult<Vec<RawGroup>> {
-    let tx = db.transaction()?;
-    let locked = ensure_group_exists(&tx, group_id)?;
-    if !locked {
-        tx.execute("DELETE FROM session_groups WHERE id = ?1", [group_id])?;
-    }
-    tx.commit()?;
-    list_groups_raw(db)
-}
-
-fn finish_restore_group_member(
+fn finish_restore_group(
     db: &mut Connection,
     group_id: &str,
-    session_id: &str,
+    consumed: &HashSet<String>,
 ) -> DbResult<Vec<RawGroup>> {
     let now = ref_proto::now_ms();
     let tx = db.transaction()?;
     let locked = ensure_group_exists(&tx, group_id)?;
     if !locked {
         let mut members = group_member_ids(&tx, group_id)?;
-        members.retain(|s| s != session_id);
+        members.retain(|sid| !consumed.contains(sid));
         if members.is_empty() {
             tx.execute("DELETE FROM session_groups WHERE id = ?1", [group_id])?;
-        } else {
+        } else if !consumed.is_empty() {
             write_group_members(&tx, group_id, &members)?;
             tx.execute(
                 "UPDATE session_groups SET updated_at = ?1 WHERE id = ?2",

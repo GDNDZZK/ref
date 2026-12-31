@@ -613,6 +613,8 @@ struct SessionIndex {
     intents: HashMap<String, (SidIntent, Arc<()>)>,
     loads: HashMap<String, Weak<LoadEpoch>>,
     epoch: Arc<()>,
+    // Unlike load tickets, directory snapshots survive reservation changes.
+    live_epoch: Arc<()>,
 }
 
 impl SessionIndex {
@@ -643,6 +645,7 @@ impl SessionIndex {
             return Err(SESSION_BUSY.into());
         }
         self.invalidate(&s.id);
+        self.live_epoch = self.epoch.clone();
         self.live.insert(s.id.clone(), s);
         Ok(())
     }
@@ -677,6 +680,7 @@ pub struct Hub {
     #[cfg(test)]
     pub(crate) w3_probe: std::sync::OnceLock<Arc<crate::ops::tests::Probe>>,
     dirty: Arc<Notify>,
+    directory: tokio::sync::Mutex<Directory>,
     idle: Mutex<IdleState>,
     pub(crate) peer_msgs: Mutex<HashMap<String, PeerRecord>>,
     pub(crate) files_cache: Mutex<HashMap<String, FileList>>,
@@ -718,6 +722,7 @@ impl Hub {
             #[cfg(test)]
             w3_probe: std::sync::OnceLock::new(),
             dirty: Arc::new(Notify::new()),
+            directory: tokio::sync::Mutex::default(),
             idle: Mutex::new(IdleState::default()),
             peer_msgs: Mutex::new(HashMap::new()),
             files_cache: Mutex::new(HashMap::new()),
@@ -1064,6 +1069,7 @@ impl Hub {
             }
             let removed = index.live.remove(&s.id);
             index.invalidate(&s.id);
+            index.live_epoch = index.epoch.clone();
             removed
         };
         #[cfg(test)]
@@ -1074,17 +1080,23 @@ impl Hub {
 
     /// Hold the retiring session lock and reservation until its bits have
     /// been erased. Once unlinked there must never be another sid-only sweep.
-    pub(crate) fn retire_locked(&self, s: &Arc<Session>, owner: &SidLease) -> Result<(), String> {
+    pub(crate) fn retire_locked(
+        &self, s: &Arc<Session>, owner: &Arc<SidLease>, batch: &mut CloseBatch<'_>,
+    ) -> Result<(), String> {
         if !matches!(owner.kind, SidIntent::Close | SidIntent::Delete | SidIntent::Stash)
             || !self.loadable_for(&s.id, Some(owner))?.is_some_and(|now| Arc::ptr_eq(&now, s))
         {
             return Err(SESSION_BUSY.into());
         }
-        self.emit(&s.id, SessionEvent::Closed);
+        let targets = self.conns().iter()
+            .filter(|c| c.lock().subscribed_to(&s.id))
+            .map(Arc::downgrade)
+            .collect();
         #[cfg(test)]
         tests::pause_at("retiring");
         self.clear_subscriptions(&s.id);
         self.unlink_if_current(s).ok_or(SESSION_BUSY)?;
+        batch.closed.push((owner.clone(), targets));
         Ok(())
     }
 
@@ -1093,6 +1105,14 @@ impl Hub {
         let s = self.session(id)?;
         self.clear_subscriptions(id);
         self.unlink_if_current(&s)
+    }
+
+    pub(crate) async fn directory_guard(&self) -> impl Drop + '_ {
+        self.directory.lock().await
+    }
+
+    pub(crate) async fn close_batch(&self) -> CloseBatch<'_> {
+        CloseBatch { hub: self, directory: self.directory.lock().await, closed: Vec::new() }
     }
 
     pub fn infos(&self) -> Vec<SessionInfo> {
@@ -1387,9 +1407,58 @@ impl Hub {
     }
 }
 
+#[derive(Default)]
+struct Directory {
+    last: Option<(Arc<()>, Vec<SessionInfo>)>,
+}
+
+impl Directory {
+    fn publish(&mut self, hub: &Hub) {
+        // Sample the generation first: a concurrent install must not hide a later removal.
+        let epoch = lock(&hub.sessions).live_epoch.clone();
+        let sessions = hub.infos();
+        if let Some((previous, infos)) = &self.last
+            && Arc::ptr_eq(previous, &epoch) && *infos == sessions
+        {
+            return;
+        }
+        for c in hub.conns() {
+            if c.lock().hello {
+                c.send(ServerFrame::Sessions { sessions: sessions.clone() });
+            }
+        }
+        self.last = Some((epoch, sessions));
+    }
+}
+
+/// Hold the directory across retirements, not the individual session locks.
+/// Keep each sid reserved until its original subscribers have been notified.
+pub(crate) struct CloseBatch<'a> {
+    hub: &'a Hub,
+    directory: tokio::sync::MutexGuard<'a, Directory>,
+    closed: Vec<(Arc<SidLease>, Vec<Weak<Conn>>)>,
+}
+
+impl Drop for CloseBatch<'_> {
+    fn drop(&mut self) {
+        // A later member or group write can fail after an irrevocable unlink.
+        if self.closed.is_empty() {
+            return;
+        }
+        self.directory.publish(self.hub);
+        for (owner, targets) in &self.closed {
+            for c in targets.iter().filter_map(Weak::upgrade) {
+                c.send(ServerFrame::Event {
+                    session_id: owner.sid.clone(),
+                    event: SessionEvent::Closed,
+                });
+            }
+        }
+    }
+}
+
 /// Debounced `Sessions` broadcast.
 async fn broadcaster(hub: Weak<Hub>) {
-    let mut last: Option<Vec<SessionInfo>> = None;
     loop {
         let (dirty, shutdown) = {
             let Some(h) = hub.upgrade() else { return };
@@ -1402,20 +1471,10 @@ async fn broadcaster(hub: Weak<Hub>) {
         }
         tokio::time::sleep(SESSIONS_DEBOUNCE).await;
         let Some(h) = hub.upgrade() else { return };
-        let infos = h.infos();
-        // Before the check below: attaching again in the foreground changes only `viewed`.
+        let mut directory = h.directory.lock().await;
+        // Attaching again in the foreground can change only `viewed`.
         h.last_open.observe(&h);
-        if last.as_ref() == Some(&infos) {
-            continue;
-        }
-        last = Some(infos.clone());
-        for c in h.conns() {
-            if c.lock().hello {
-                c.send(ServerFrame::Sessions {
-                    sessions: infos.clone(),
-                });
-            }
-        }
+        directory.publish(&h);
     }
 }
 

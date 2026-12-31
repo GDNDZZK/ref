@@ -1,7 +1,7 @@
 //! Stash groups and session suspend/resume service.
 
 use crate::api::ApiError;
-use crate::hub::Hub;
+use crate::hub::{CloseBatch, Hub};
 use crate::session::{Session, user_message};
 use crate::store::RawGroup;
 use crate::update::SessionEdit;
@@ -94,7 +94,9 @@ async fn preflight(hub: &Hub, sid: &str) -> Result<(), ApiError> {
         .await.map_err(|_| ApiError::from(RETRY))?.map_err(ApiError::from)
 }
 
-async fn stash_live_session(hub: &Arc<Hub>, s: &Arc<Session>, edit: &Arc<SessionEdit>) -> Result<(), ApiError> {
+async fn stash_live_session<'a>(
+    hub: &'a Arc<Hub>, s: &Arc<Session>, edit: &Arc<SessionEdit>, batch: &mut CloseBatch<'a>,
+) -> Result<(), ApiError> {
     preflight(hub, &s.id).await?;
     let (kind, pending_queue) = {
         let mut st = s.lock();
@@ -158,7 +160,7 @@ async fn stash_live_session(hub: &Arc<Hub>, s: &Arc<Session>, edit: &Arc<Session
         Some(serde_json::to_string(&payload).map_err(|e| ApiError::from(e.to_string()))?)
     };
 
-    if let Err(error) = crate::ops::close_in_edit(hub, s, edit).await {
+    if let Err(error) = crate::ops::close_in_batch(hub, s, edit, Some(batch)).await {
         if let Some(raw) = resume_json.as_ref() {
             let payload: StashedResume = serde_json::from_str(raw).map_err(|_| ApiError::from(RETRY))?;
             let mut st = s.lock();
@@ -184,15 +186,28 @@ async fn stash_live_session(hub: &Arc<Hub>, s: &Arc<Session>, edit: &Arc<Session
     Ok(())
 }
 
-async fn prepare_session_for_group(
+async fn prepare_group_members(
     hub: &Arc<Hub>,
-    session_id: &str,
+    session_ids: &[String],
     stash_live: bool,
     edit: &Arc<SessionEdit>,
 ) -> Result<(), ApiError> {
+    let mut batch = if stash_live { Some(hub.close_batch().await) } else { None };
+    for sid in session_ids {
+        prepare_session_for_group(hub, sid, batch.as_mut(), edit).await?;
+    }
+    Ok(())
+}
+
+async fn prepare_session_for_group<'a>(
+    hub: &'a Arc<Hub>,
+    session_id: &str,
+    batch: Option<&mut CloseBatch<'a>>,
+    edit: &Arc<SessionEdit>,
+) -> Result<(), ApiError> {
     if let Some(s) = hub.session(session_id) {
-        if stash_live {
-            stash_live_session(hub, &s, edit).await?;
+        if let Some(batch) = batch {
+            stash_live_session(hub, &s, edit, batch).await?;
         } else {
             let base = {
                 let st = s.lock();
@@ -283,6 +298,7 @@ pub(crate) async fn list_groups(hub: &Arc<Hub>) -> Result<Value, ApiError> {
 pub(crate) async fn stash_all(hub: &Arc<Hub>, name: Option<String>) -> Result<Value, ApiError> {
     let edit = Arc::new(hub.update.session_edit().map_err(ApiError::from)?);
     let _guard = hub.stash_lock.lock().await;
+    let mut batch = hub.close_batch().await;
     let mut live = hub.sessions();
     if live.is_empty() {
         let groups = list_groups_hydrated(hub).await?;
@@ -305,7 +321,7 @@ pub(crate) async fn stash_all(hub: &Arc<Hub>, name: Option<String>) -> Result<Va
     let mut added = 0usize;
     for s in live {
         let step: Result<(), ApiError> = async {
-            stash_live_session(hub, &s, &edit).await?;
+            stash_live_session(hub, &s, &edit, &mut batch).await?;
             let store = hub.store.clone();
             let gid = group_id.clone();
             let sid = s.id.clone();
@@ -323,6 +339,7 @@ pub(crate) async fn stash_all(hub: &Arc<Hub>, name: Option<String>) -> Result<Va
         match step {
             Ok(()) => added += 1,
             Err(e) => {
+                drop(batch);
                 if added == 0 {
                     let store = hub.store.clone();
                     let gid = group_id.clone();
@@ -336,6 +353,7 @@ pub(crate) async fn stash_all(hub: &Arc<Hub>, name: Option<String>) -> Result<Va
             }
         }
     }
+    drop(batch);
 
     let groups = list_groups_hydrated(hub).await?;
     let group = groups.iter().find(|g| g.id == group_id).cloned();
@@ -357,9 +375,7 @@ pub(crate) async fn create_group(
             dedup.push(sid);
         }
     }
-    for sid in &dedup {
-        prepare_session_for_group(hub, sid, stash_live, &edit).await?;
-    }
+    prepare_group_members(hub, &dedup, stash_live, &edit).await?;
     let group_id = format!("grp_{}", crate::util::random_hex(8));
     let group_name = normalize_group_name(name);
     let store = hub.store.clone();
@@ -435,7 +451,7 @@ pub(crate) async fn add_to_group(
 ) -> Result<Value, ApiError> {
     let edit = Arc::new(hub.update.session_edit().map_err(ApiError::from)?);
     let _guard = hub.stash_lock.lock().await;
-    prepare_session_for_group(hub, &session_id, stash_live, &edit).await?;
+    prepare_group_members(hub, std::slice::from_ref(&session_id), stash_live, &edit).await?;
     let store = hub.store.clone();
     let raw =
         in_edit(&edit, move || store.add_to_group(group_id, session_id, position))
@@ -457,7 +473,7 @@ pub(crate) async fn move_group_member(
 ) -> Result<Value, ApiError> {
     let edit = Arc::new(hub.update.session_edit().map_err(ApiError::from)?);
     let _guard = hub.stash_lock.lock().await;
-    prepare_session_for_group(hub, &session_id, stash_live, &edit).await?;
+    prepare_group_members(hub, std::slice::from_ref(&session_id), stash_live, &edit).await?;
     let store = hub.store.clone();
     let raw = in_edit(&edit, move || {
         store.move_group_member(from_group_id, to_group_id, session_id, position)
@@ -513,21 +529,29 @@ pub(crate) async fn restore_group(hub: &Arc<Hub>, group_id: String) -> Result<Va
         .ok_or_else(|| ApiError::from(format!("Stash group not found: {group_id}")))?;
 
     let mut restored_ids = Vec::new();
+    let mut consumed = std::collections::HashSet::new();
+    let mut partial = false;
     for m in &group.members {
-        match restore_session(hub, &m.session_id, &edit).await {
-            Ok(true) => restored_ids.push(m.session_id.clone()),
-            Ok(false) => {}
-            Err(_) => return Err(ApiError::from(RETRY)),
+        let Ok(restored) = restore_session(hub, &m.session_id, &edit).await else {
+            partial = true;
+            continue;
+        };
+        consumed.insert(m.session_id.clone());
+        if restored {
+            restored_ids.push(m.session_id.clone());
         }
     }
 
     let store = hub.store.clone();
-    let raw = in_edit(&edit, move || store.finish_restore_group(group_id))
+    let raw = in_edit(&edit, move || store.finish_restore_group(group_id, consumed))
         .await
         .map_err(|e| ApiError::from(e.to_string()))?
         .map_err(ApiError::from)?;
     let groups = hydrate_groups(hub, raw);
     hub.broadcast_groups_changed(groups.clone());
+    if partial {
+        return Err(ApiError::from(RETRY));
+    }
     Ok(json!({ "restored_ids": restored_ids, "groups": groups }))
 }
 
@@ -611,6 +635,127 @@ mod tests {
         )
     }
 
+    fn directory_events(conn: &crate::hub::Conn) -> Vec<String> {
+        conn.out.drain().into_iter().filter_map(|frame| match frame {
+            ServerFrame::Sessions { sessions } => {
+                let ids = sessions.into_iter().map(|s| s.id).collect::<Vec<_>>();
+                Some(format!("live:{}", ids.join(",")))
+            }
+            ServerFrame::Event { session_id, event: ref_proto::SessionEvent::Closed } => {
+                Some(format!("closed:{session_id}"))
+            }
+            _ => None,
+        }).collect()
+    }
+
+    async fn debounce() {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    }
+
+    #[tokio::test]
+    async fn stash_publishes_only_final_directory_before_closed() {
+        for all in [true, false] {
+            let (hub, dir) = test_hub("batch");
+            let fg = hub.add_conn();
+            fg.lock().hello = true;
+            fg.lock().fg.insert("a".into());
+            let observer = hub.add_conn();
+            observer.lock().hello = true;
+            observer.lock().readonly = true;
+            observer.lock().watch_all = true;
+            hub.insert_session(make_session("a", 1));
+            hub.insert_session(make_session("b", 2));
+            if !all {
+                hub.insert_session(make_session("keep", 3));
+            }
+            debounce().await;
+            for c in [&fg, &observer] {
+                assert_eq!(directory_events(c).len(), 1);
+            }
+
+            // A is already unlinked. Let the debounce expire before B closes.
+            let h = hub.clone();
+            let paused = crate::hub::tests::paused("announce", async move {
+                if all {
+                    stash_all(&h, None).await
+                } else {
+                    create_group(&h, None, vec!["a".into(), "b".into()], true).await
+                }
+            });
+            debounce().await;
+            assert!(directory_events(&observer).is_empty());
+            assert!(directory_events(&fg).is_empty());
+            paused.finish().unwrap();
+
+            let live = if all { "live:" } else { "live:keep" };
+            assert_eq!(directory_events(&fg), [live, "closed:a"]);
+            assert_eq!(directory_events(&observer), [live, "closed:a", "closed:b"]);
+            debounce().await;
+            assert!(directory_events(&observer).is_empty());
+            hub.store.close().unwrap();
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn single_close_publishes_survivor_before_closed() {
+        let (hub, dir) = test_hub("single");
+        let c = hub.add_conn();
+        c.lock().hello = true;
+        c.lock().watch_all = true;
+        let a = make_session("a", 1);
+        hub.insert_session(a.clone());
+        hub.insert_session(make_session("b", 2));
+        crate::ops::close_session(&hub, &a).await;
+        assert_eq!(directory_events(&c), ["live:b", "closed:a"]);
+        debounce().await;
+        assert!(directory_events(&c).is_empty());
+        hub.store.close().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn same_directory_after_churn_still_clears_local_row() {
+        let (hub, dir) = test_hub("churn");
+        let c = hub.add_conn();
+        c.lock().hello = true;
+        hub.insert_session(make_session("keep", 1));
+        debounce().await;
+        assert_eq!(directory_events(&c), ["live:keep"]);
+        hub.insert_session(make_session("x", 2));
+        hub.remove_session("x").unwrap();
+        debounce().await;
+        assert_eq!(directory_events(&c), ["live:keep"]);
+        hub.store.close().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn partial_restore_broadcasts_progress_and_keeps_failed_member() {
+        let (hub, dir) = test_hub("restore");
+        let c = hub.add_conn();
+        c.lock().hello = true;
+        hub.insert_session(make_session("a", 1));
+        hub.insert_session(make_session("b", 2));
+        let result = stash_all(&hub, None).await.unwrap();
+        let gid = result["group"]["id"].as_str().unwrap().to_owned();
+        c.out.drain();
+        let busy = hub.begin_delete("b").unwrap();
+        let err = restore_group(&hub, gid.clone()).await.unwrap_err();
+        assert_eq!(err.message, RETRY);
+        assert!(hub.session("a").is_some() && hub.session("b").is_none());
+        let groups = list_groups_hydrated(&hub).await.unwrap();
+        assert_eq!(groups[0].members.len(), 1);
+        assert_eq!(groups[0].members[0].session_id, "b");
+        assert!(c.out.drain().iter().any(|f| matches!(f,
+            ServerFrame::GroupsChanged { groups: sent } if sent == &groups)));
+        drop(busy);
+        restore_group(&hub, gid).await.unwrap();
+        assert!(list_groups_hydrated(&hub).await.unwrap().is_empty());
+        hub.store.close().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[tokio::test]
     async fn queued_attachment_survives_stash() {
         use crate::attachments::Key;
@@ -623,7 +768,7 @@ mod tests {
         let queued = user_message(MessageSource::Human, "held".into(), vec![image]);
         s.lock().queue.push_back(queued.clone());
         let edit = Arc::new(hub.update.session_edit().unwrap());
-        stash_live_session(&hub, &s, &edit).await.unwrap();
+        stash_live_session(&hub, &s, &edit, &mut hub.close_batch().await).await.unwrap();
         drop(edit);
         assert!(hub.store.load(&s.id).unwrap().messages.is_empty());
         hub.store.close().unwrap();
@@ -641,9 +786,12 @@ mod tests {
         let (hub, dir) = test_hub("partial");
         let conn = hub.add_conn();
         conn.lock().hello = true;
+        let watcher = hub.add_conn();
+        watcher.lock().hello = true;
+        watcher.lock().watch_all = true;
 
         let ok = make_session("ses_ok", 1);
-        // Invalid id (contains `/`) causes `set_stashed_resume` to fail after `ses_ok` succeeds.
+        // The invalid id fails preflight after `ses_ok` has closed.
         let bad = make_session("bad/id", 2);
         hub.insert_session(ok);
         hub.insert_session(bad);
@@ -658,6 +806,7 @@ mod tests {
         assert_eq!(groups[0].members[0].session_id, "ses_ok");
 
         let frames = conn.out.drain();
+        assert_eq!(directory_events(&watcher), ["live:bad/id", "closed:ses_ok"]);
         assert!(
             frames.iter().any(|f| matches!(
                 f,
