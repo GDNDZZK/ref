@@ -305,7 +305,7 @@ impl Store {
         rx.recv().map_err(|_| STORE_UNAVAILABLE.to_string())?
     }
 
-    /// Blocking checkout. The returned Arc keeps the cold-sweep lease alive
+    /// Blocking checkout. The returned Arc keeps the shared lease alive
     /// even if a concurrent Close drops the database thread's reference.
     pub(crate) fn attachments(&self) -> Result<Arc<Depot>, String> {
         self.call(Cmd::Attachments)
@@ -1313,11 +1313,10 @@ fn db_thread(data_dir: &Path, path: &Path, rx: mpsc::Receiver<Cmd>, needs_check:
     };
     let mut opened = attachments::Opened::TextOnly;
     if let Some(db) = conn.as_mut() {
-        let allow_gc = import_json(db, data_dir).unwrap_or_else(|_| {
+        if import_json(db, data_dir).is_err() {
             tracing::warn!("importing legacy JSON sessions failed");
-            false
-        });
-        match attachments::open(data_dir, db, allow_gc) {
+        }
+        match attachments::open(data_dir, db) {
             Ok(mode) => opened = mode,
             Err(_) => {
                 tracing::error!("attachment startup failed to restore database settings");
@@ -3890,12 +3889,11 @@ fn finish_restore_group_member(
     list_groups_raw(db)
 }
 /// One-time import of `<data_dir>/sessions/*.json`; the directory is renamed afterwards.
-/// Returns whether the import was complete enough for a cold sweep.
-fn import_json(db: &mut Connection, data_dir: &Path) -> DbResult<bool> {
+fn import_json(db: &mut Connection, data_dir: &Path) -> DbResult<()> {
     let dir = data_dir.join("sessions");
     let rd = match std::fs::read_dir(&dir) {
         Ok(rd) => rd,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e.to_string().into()),
     };
     let mut files: Vec<PathBuf> = rd
@@ -3989,7 +3987,7 @@ fn import_json(db: &mut Connection, data_dir: &Path) -> DbResult<bool> {
         DB_FILE,
         target.display()
     );
-    Ok(skipped == 0)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -5942,7 +5940,7 @@ mod tests {
     }
 
     #[test]
-    fn degraded_store_blocks_cold_sweep() {
+    fn degraded_store_preserves_save_conflicts() {
         for degraded in [false, true] {
             for orphan in [false, true] {
                 let (dir, store, image) = mixed_store();
@@ -5973,10 +5971,6 @@ mod tests {
                     }
                 } else {
                     assert!(snapshot(&db, "s").is_empty());
-                    for time in [1, 604_800_001] {
-                        assert!(attachments::tests::cold(&dir, time).read(&key).is_ok_and(|b| b == bytes));
-                    }
-                    assert!(!dir.join("attachments/.gc").exists());
                     delivered(&a, p, base).unwrap();
                     assert!(snapshot(&db, "s") == original);
                     assert_eq!(db.query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get::<_, usize>(0)).unwrap(), 1);
@@ -6146,7 +6140,7 @@ mod tests {
     }
 
     #[test]
-    fn wrong_database_never_sweeps() {
+    fn wrong_database_rejects_binding() {
         let dir = tmp();
         let store = Store::new(dir.clone());
         let img = store.attachments().unwrap().publish(attachments::tests::picture()).unwrap();
@@ -6157,7 +6151,6 @@ mod tests {
         let other = Store::new(dir.clone());
         other.flush().unwrap();
         assert!(other.attachments().is_err());
-        assert!(!dir.join("attachments/.gc").exists());
         other.close().unwrap();
         std::fs::rename(dir.join("attachments"), backup.join("attachments")).unwrap();
         let moved = Store::new(backup.clone());

@@ -41,14 +41,6 @@ fn publish(depot: &Depot, img: ImageData) -> Key {
     Key::parse(&depot.publish(img).unwrap()).unwrap().unwrap()
 }
 
-pub(crate) fn cold(dir: &Path, time: i64) -> Arc<Depot> {
-    let db = Connection::open(dir.join("ref.db")).unwrap();
-    match gc::open_at(dir, &db, true, time).unwrap() {
-        Opened::Shared { depot: Some(depot), .. } => depot,
-        _ => panic!("cold depot unavailable"),
-    }
-}
-
 fn writable(path: &Path) {
     let mut p = path.metadata().unwrap().permissions();
     #[cfg(unix)]
@@ -78,17 +70,8 @@ fn shard_mapping_2_2_60() {
     };
     let root = Path::new("attachments");
     let leaf = format!("{tail}.png");
-    assert_eq!(key.path(root), root.join("ab").join("cd").join(&leaf));
+    assert_eq!(key.path(root), root.join("ab").join("cd").join(leaf));
     assert_eq!(key.stub().id, Some(format!("blob:v1:abcd{tail}")));
-    assert_eq!(digest_from_parts("ab", "cd", &leaf), Some(key.hex));
-    for (a, b, name) in [
-        ("Ab", "cd", leaf.clone()), ("ab", "c", leaf.clone()),
-        ("ab", "cd", format!("x/{leaf}")), ("ab", "cd", format!("{tail}.PNG")),
-        ("ab", "cd", format!("{leaf}.png")), ("ab", "cd", format!("a{leaf}")),
-        ("..", "cd", leaf.clone()), ("ab", "cd", format!("{tail}.jpeg")),
-    ] {
-        assert!(digest_from_parts(a, b, &name).is_none());
-    }
     let (dir, store) = fixture();
     let depot = store.attachments().unwrap();
     assert!(matches!(fs::shard(&depot.root, "ab", "cd", false), Err(Missing)));
@@ -288,7 +271,7 @@ fn matching_marker_rebinds_after_close() {
         .unwrap();
     assert_eq!(changed, 1);
 
-    let opened = gc::open_at(&dir, &db, false, 0).unwrap();
+    let opened = open(&dir, &db).unwrap();
     let rebound = opened.checkout(&db).unwrap();
     assert_eq!(rebound.identity, id);
     assert_eq!(rebound.marker, marker_id);
@@ -439,97 +422,14 @@ fn missing_or_changed_object() {
     assert_eq!(depot.publish(original), Err(Damaged));
     drop(depot);
     store.close().unwrap();
-    drop(cold(&dir, 1));
-    let reopened = cold(&dir, 900_000_000);
+    let store = Store::new(dir.clone());
+    let reopened = store.attachments().unwrap();
+    assert_eq!(reopened.read(&key), Err(Damaged));
     assert_eq!(disk::read(&path).unwrap(), changed);
     replace(&path, &bytes);
     assert_eq!(reopened.read(&key).unwrap(), bytes);
     drop(reopened);
-    disk::remove_dir_all(dir).unwrap();
-}
-
-#[test]
-fn cold_sweep_preserves_roots() {
-    let (dir, store) = fixture();
-    let depot = store.attachments().unwrap();
-    let old = publish(&depot, picture());
-    let spare = publish(&depot, input(&sample(ImageFormat::Gif)));
-    let db = Connection::open(&store.path).unwrap();
-    let message = crate::session::user_message(MessageSource::Human, "old".into(), vec![old.stub()]);
-    db.execute(
-        "INSERT INTO messages(session_id,seq,id,data) VALUES ('closed',0,'m',?)",
-        [serde_json::to_string(&message).unwrap()],
-    )
-    .unwrap();
     store.close().unwrap();
-    drop(cold(&dir, 1)); // outstanding worker lease still blocks cold collection
-    assert!(!depot.root.path.join(".gc").exists());
-    drop(depot);
-    let week = 604_800_000;
-    drop(cold(&dir, 2));
-    let root = dir.join("attachments");
-    assert!(root.join(".gc").join(&spare.hex).is_file());
-    assert!(!root.join(".gc").join(&old.hex).exists());
-    drop(cold(&dir, 2 + week - 1));
-    assert!(spare.path(&root).exists());
-    db.execute(
-        "INSERT INTO messages(session_id,seq,id,data) VALUES ('closed',1,'bad','{')",
-        [],
-    )
-    .unwrap();
-    drop(cold(&dir, 2 + week));
-    assert!(spare.path(&root).exists());
-    db.execute("DELETE FROM messages WHERE id='bad'", []).unwrap();
-    let depot = cold(&dir, 1); // clock rollback cannot expire the candidate
-    let handoff = depot.root.child(".handoff", true).unwrap();
-    let bad = "0".repeat(64);
-    handoff.publish(&bad, b"{", || Ok(())).unwrap();
-    drop((depot, handoff));
-    let depot = cold(&dir, 2 + week);
-    assert!(spare.path(&root).exists());
-    depot.root.child(".handoff", false).unwrap().open(&bad).unwrap().remove(|| Ok(())).unwrap();
-    assert_eq!(publish(&depot, input(&sample(ImageFormat::Gif))), spare);
-    drop(depot);
-    drop(cold(&dir, 3 + week));
-    assert!(spare.path(&root).exists());
-    let depot = cold(&dir, 3 + week * 2);
-    assert_eq!(depot.read(&spare), Err(Missing));
-    assert!(depot.read(&old).is_ok());
-    drop((depot, db));
-    disk::remove_dir_all(dir).unwrap();
-}
-
-#[test]
-fn sweep_joins_full_digest() {
-    let (dir, store) = fixture();
-    let depot = store.attachments().unwrap();
-    let key = publish(&depot, picture());
-    let mut different = key.clone();
-    different.hex.replace_range(..4, if key.hex.starts_with("0000") { "1111" } else { "0000" });
-    assert_eq!(different.leaf(), key.leaf());
-    let db = Connection::open(&store.path).unwrap();
-    let message = crate::session::user_message(
-        MessageSource::Human,
-        key.hex.clone(),
-        vec![different.stub()],
-    );
-    db.execute(
-        "INSERT INTO messages(session_id,seq,id,data) VALUES ('s',0,'m',?)",
-        [serde_json::to_string(&message).unwrap()],
-    )
-    .unwrap();
-    let path = key.path(&depot.root.path);
-    let shard = fs::shard(&depot.root, &key.hex[..2], &key.hex[2..4], false).unwrap();
-    let temp = format!(".tmp-{}", "0".repeat(32));
-    shard.publish(&temp, b"partial", || Ok(())).unwrap();
-    shard.publish(".tmp-not-ours", b"keep", || Ok(())).unwrap();
-    drop((shard, depot, db));
-    store.close().unwrap();
-    drop(cold(&dir, 1));
-    drop(cold(&dir, 604_800_001));
-    assert!(!path.exists());
-    assert!(!path.with_file_name(temp).exists());
-    assert!(path.with_file_name(".tmp-not-ours").exists());
     disk::remove_dir_all(dir).unwrap();
 }
 
@@ -545,256 +445,10 @@ fn replaced_lease_cannot_split_a_live_store() {
     let other = Store::new(dir.clone());
     assert!(other.attachments().is_err());
     assert!(path.is_file());
-    assert!(!depot.root.path.join(".gc").exists());
     other.close().unwrap();
     drop(depot);
     store.close().unwrap();
     disk::remove_dir_all(dir).unwrap();
-}
-
-
-fn two_orphans() -> (PathBuf, [PathBuf; 2]) {
-    let (dir, store) = fixture();
-    let depot = store.attachments().unwrap();
-    let paths = [picture(), input(&sample(ImageFormat::Gif))].map(|img| {
-        publish(&depot, img).path(&depot.root.path)
-    });
-    store.close().unwrap();
-    (dir, paths)
-}
-
-#[test]
-fn partial_round_has_no_authority() {
-    let (dir, paths) = two_orphans();
-    let week = 604_800_000;
-    gc::FAIL_AFTER_MARK.set(true);
-    drop(cold(&dir, 1));
-    assert!(!dir.join("attachments/.gc/complete").exists());
-    assert_eq!(dir.join("attachments/.gc").read_dir().unwrap().count(), 1);
-    drop(cold(&dir, 1 + week));
-    drop(cold(&dir, week * 2));
-    assert!(paths.iter().all(|p| p.exists()));
-    drop(cold(&dir, week * 2 + 1));
-    assert_eq!(paths.iter().filter(|p| p.exists()).count(), 1);
-    disk::remove_dir_all(dir).unwrap();
-}
-
-#[test]
-fn late_second_object_never_partially_deletes() {
-    let (dir, paths) = two_orphans();
-    drop(cold(&dir, 1));
-    let complete = dir.join("attachments/.gc/complete");
-    let before = disk::read(&complete).unwrap();
-    gc::EXPIRE_AT_HASH.set(2);
-    drop(cold(&dir, 604_800_001));
-    assert_eq!(gc::EXPIRE_AT_HASH.get(), 0);
-    assert!(disk::read(complete).unwrap() == before);
-    assert!(paths.iter().all(|p| p.exists()));
-    disk::remove_dir_all(dir).unwrap();
-}
-
-#[test]
-fn one_delete_rotates_fairly() {
-    let (dir, paths) = two_orphans();
-    drop(cold(&dir, 1));
-    for i in 0..4 {
-        let parent = paths[0].parent().unwrap();
-        let scratch = parent.join(format!(".tmp-{i:032x}"));
-        let root = fs::data_dir(&dir).unwrap();
-        let shard = fs::shard(&fs::open_root(&root, false).unwrap(),
-            parent.parent().unwrap().file_name().unwrap().to_str().unwrap(),
-            parent.file_name().unwrap().to_str().unwrap(), false).unwrap();
-        shard.publish(scratch.file_name().unwrap().to_str().unwrap(), b"tmp", || Ok(())).unwrap();
-        drop((root, shard));
-        let count = || parent.read_dir().unwrap().count() + paths.iter().skip(1).filter(|p| p.exists()).count();
-        let before = count();
-        drop(cold(&dir, 604_800_001 + i));
-        assert_eq!(count() + 1, before);
-    }
-    assert!(paths.iter().all(|p| !p.exists()));
-    disk::remove_dir_all(dir).unwrap();
-}
-
-use gc::Phase;
-const WEEK: i64 = 604_800_000;
-
-fn traced(dir: &Path, wall: i64, steps: &[(Phase, u64, i64)]) -> Vec<Phase> {
-    let db = Connection::open(dir.join("ref.db")).unwrap();
-    let (opened, trace) = gc::probe(wall, steps, || gc::open(dir, &db, true));
-    assert!(matches!(opened, Ok(Opened::Shared { depot: Some(_), .. })));
-    assert!(trace.contains(&Phase::BeforeLease) && trace.ends_with(&[Phase::Finish]));
-    trace
-}
-
-fn orphan() -> (PathBuf, PathBuf, PathBuf) {
-    let (dir, store) = fixture();
-    let depot = store.attachments().unwrap();
-    let key = publish(&depot, picture());
-    let file = key.path(&depot.root.path);
-    let mark = depot.root.path.join(".gc").join(key.hex);
-    store.close().unwrap();
-    (dir, file, mark)
-}
-
-#[test]
-fn sweep_clock_begins_under_exclusion() {
-    for late in [false, true] {
-        let (dir, file, mark) = orphan();
-        let now = if late { 1 } else { WEEK + 1 };
-        if !late { drop(cold(&dir, 1)); }
-        let delta = if late { WEEK } else { -WEEK + 10 };
-        let trace = traced(&dir, now, &[(Phase::BeforeLease, WEEK as u64, delta)]);
-        assert!(trace.contains(&Phase::Start) && trace.contains(&Phase::Seal));
-        assert!(!trace.contains(&Phase::Unlink) && file.is_file());
-        let saved: serde_json::Value = serde_json::from_slice(&disk::read(&mark).unwrap()).unwrap();
-        let complete = disk::read(mark.with_file_name("complete")).unwrap();
-        let seal: serde_json::Value = serde_json::from_slice(&complete[40..]).unwrap();
-        let since = if late { WEEK + 1 } else { 1 };
-        assert!(saved["since"] == since && seal["at"] == now + delta);
-        drop(cold(&dir, since + WEEK - 1));
-        assert!(file.exists());
-        let trace = traced(&dir, since + WEEK, &[]);
-        assert_eq!(trace.iter().filter(|&&p| p == Phase::Unlink).count(), 1);
-        assert!(!file.exists());
-        disk::remove_dir_all(dir).unwrap();
-    }
-}
-
-#[test]
-fn rollback_at_final_guard_keeps_object() {
-    for changes in [
-        vec![(Phase::Start, 0, 100), (Phase::BeforeUnlink, 1, -50)],
-        vec![(Phase::Start, 0, 100), (Phase::BeforeSeal, 1, -50)],
-        vec![(Phase::BeforeUnlink, 0, 2000)],
-        vec![(Phase::BeforeUnlink, 2000, 0)],
-        vec![(Phase::BeforeLease, 0, -(WEEK + 1))],
-    ] {
-        let (dir, file, _) = orphan();
-        drop(cold(&dir, 1));
-        let trace = traced(&dir, WEEK + 1, &changes);
-        assert!(file.exists() && !trace.contains(&Phase::Unlink));
-        if changes.iter().any(|c| c.0 == Phase::BeforeSeal) { assert!(!trace.contains(&Phase::Seal)); }
-        disk::remove_dir_all(dir).unwrap();
-    }
-}
-
-fn null_sessions(dir: &Path, n: usize) {
-    let db = Connection::open(dir.join("ref.db")).unwrap();
-    db.execute("WITH RECURSIVE nums(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM nums WHERE n<?)
-        INSERT INTO sessions(id,info) SELECT printf('s%d',n),'{}' FROM nums", [n as i64]).unwrap();
-}
-
-#[test]
-fn empty_inventory_skips_history() {
-    let (dir, store) = fixture();
-    assert!(store.attachments().is_ok());
-    store.close().unwrap();
-    null_sessions(&dir, 100_001);
-    let root = dir.join("attachments");
-    for old in [false, true] {
-        if old {
-            let data = fs::data_dir(&dir).unwrap();
-            let gc = fs::open_root(&data, false).unwrap().child(".gc", true).unwrap();
-            gc.publish("complete", b"preserved", || Ok(())).unwrap();
-            disk::write(root.join("unknown"), b"untouched").unwrap();
-        }
-        let trace = traced(&dir, 1, &[]);
-        assert!(trace.contains(&Phase::DirEof));
-        for p in [Phase::Transaction, Phase::History, Phase::Handoff, Phase::Seal] {
-            assert!(!trace.contains(&p));
-        }
-        if old { assert!(disk::read(root.join(".gc/complete")).unwrap() == b"preserved"); }
-        else { assert!(!root.join(".gc").exists()); }
-    }
-    disk::remove_dir_all(dir).unwrap();
-}
-
-#[test]
-fn null_stashes_consume_budget() {
-    for extra in [0, 1] {
-        let (dir, file, mark) = orphan();
-        null_sessions(&dir, 100_000 + extra);
-        let trace = traced(&dir, 1, &[]);
-        assert!(trace.contains(&Phase::History) && file.exists());
-        assert_eq!(trace.contains(&Phase::Seal), extra == 0);
-        assert_eq!(mark.exists(), extra == 0);
-        disk::remove_dir_all(dir).unwrap();
-    }
-}
-
-#[test]
-fn expired_scan_starts_no_more_io() {
-    for cut in [Phase::RowsEof, Phase::DirEof, Phase::ReadBlock, Phase::AfterHash,
-        Phase::BeforeVerify, Phase::BeforeUnlink] {
-        let (dir, file, _) = orphan();
-        drop(cold(&dir, 1));
-        let trace = traced(&dir, WEEK + 1, &[(cut, 2000, 0)]);
-        let at = trace.iter().position(|p| *p == cut).unwrap();
-        assert!(file.exists());
-        assert!(!trace[at + 1..].iter().any(|p| matches!(p, Phase::Transaction | Phase::History |
-            Phase::Handoff | Phase::Read | Phase::Sync | Phase::Verify | Phase::Seal | Phase::Unlink)));
-        let good = traced(&dir, WEEK + 2, &[]);
-        assert!(good.contains(&Phase::Unlink) && !file.exists());
-        disk::remove_dir_all(dir).unwrap();
-    }
-}
-
-// Separate negative denominator. Never select expectations using supports_sweep().
-#[test]
-#[ignore = "requires an independently provisioned unsupported volume"]
-fn unsupported_storage_keeps_all_evidence() {
-    let (dir, file, mark) = orphan();
-    for t in [1, WEEK + 1, 2 * WEEK + 1] {
-        let trace = traced(&dir, t, &[]);
-        assert!(!trace.contains(&Phase::History) && !trace.contains(&Phase::Seal));
-        assert!(file.is_file() && !mark.exists() && !mark.with_file_name("complete").exists());
-    }
-    let depot = cold(&dir, WEEK * 3);
-    let key = publish(&depot, picture());
-    assert!(depot.read(&key).unwrap() == sample(ImageFormat::Png));
-    drop(depot);
-    disk::remove_dir_all(dir).unwrap();
-}
-
-// Run alone, with an isolated VM controller observing this test's temp root.
-// The controller changes the actual namespace and signals only after verifying
-// the requested view; the server never receives an override for mount identity.
-#[cfg(target_os = "linux")]
-#[test]
-#[ignore = "VM controller required: bind, different device, hide and restore"]
-fn sweep_rejects_split_mounts() {
-    for target in ["gc", "handoff", "shard", "lease", "hidden"] {
-        let (dir, file, mark) = orphan();
-        let depot = cold(&dir, 1);
-        depot.root.child(".handoff", true).unwrap();
-        drop(depot);
-        let complete = mark.with_file_name("complete");
-        let before = disk::read(&complete).unwrap();
-        let old = disk::read(&mark).unwrap();
-        let barrier = |phase: &str| {
-            let ready = dir.join(format!("{target}-{phase}"));
-            disk::write(&ready, []).unwrap();
-            let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
-            while ready.exists() {
-                assert!(std::time::Instant::now() < end, "VM barrier missed");
-                std::thread::yield_now();
-            }
-        };
-        barrier("split");
-        let db = Connection::open(dir.join("ref.db")).unwrap();
-        let opened = gc::open_at(&dir, &db, true, WEEK + 1).unwrap();
-        if let Opened::Shared { depot: Some(depot), .. } = opened {
-            assert!(depot.publish(picture()).is_err());
-        }
-        drop(db);
-        barrier("restore");
-        assert!(file.exists() && disk::read(&mark).unwrap() == old && disk::read(complete).unwrap() == before);
-        for t in [WEEK + 1, WEEK * 2 + 1] {
-            drop(cold(&dir, t));
-            assert!(file.exists());
-        }
-        disk::remove_dir_all(dir).unwrap();
-    }
 }
 
 fn fixture_temp() -> std::io::Result<PathBuf> {
@@ -858,4 +512,76 @@ fn fixture_temp() -> std::io::Result<PathBuf> {
         }
         Ok(canonical)
     }
+}
+
+#[test]
+fn bound_reopen_preserves_unknown_files() {
+    let (dir, store) = fixture();
+    let bytes = sample(ImageFormat::Png);
+    let key = publish(&store.attachments().unwrap(), input(&bytes));
+    store.close().unwrap();
+
+    let root = dir.join("attachments");
+    let image = key.path(&root);
+    let mark = root.join(".gc").join(&key.hex);
+    let temp = image.with_file_name(format!(".tmp-{}", "0".repeat(32)));
+    disk::create_dir(mark.parent().unwrap()).unwrap();
+    disk::write(&mark, b"{").unwrap();
+    disk::write(&temp, b"partial").unwrap();
+
+    let store = Store::new(dir.clone());
+    let depot = store.attachments().unwrap();
+    assert_eq!(depot.read(&key).unwrap(), bytes);
+    assert_eq!(publish(&depot, input(&bytes)), key);
+    drop(depot);
+    store.close().unwrap();
+
+    assert_eq!(disk::read(image).unwrap(), bytes);
+    assert_eq!(disk::read(mark).unwrap(), b"{");
+    assert_eq!(disk::read(temp).unwrap(), b"partial");
+    disk::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn unbound_rejects_extra_entries() {
+    let (dir, store) = fixture();
+    let id = store.attachments().unwrap().identity.clone();
+    store.close().unwrap();
+
+    let root = dir.join("attachments");
+    let extra = root.join(".gc");
+    disk::create_dir(&extra).unwrap();
+    let db = Connection::open(&store.path).unwrap();
+    let changed = db
+        .execute(
+            "UPDATE attachment_store SET bound=0 WHERE singleton=1 AND id=? AND bound=1",
+            [&id],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+    let text = crate::session::user_message(MessageSource::Human, "text".into(), vec![]);
+    db.execute(
+        "INSERT INTO messages(session_id,seq,id,data) VALUES ('s',0,?1,?2)",
+        rusqlite::params![text.id, serde_json::to_string(&text).unwrap()],
+    )
+    .unwrap();
+
+    let store = Store::new(dir.clone());
+    assert!(store.attachments().is_err());
+    assert_eq!(store.load_messages_range("s", 0, 1).unwrap()[0].id, text.id);
+    store.close().unwrap();
+
+    let bound: i64 = db
+        .query_row(
+            "SELECT bound FROM attachment_store WHERE singleton=1 AND id=?",
+            [&id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(bound, 0);
+    drop(db);
+    assert_eq!(disk::read(root.join(".store-id")).unwrap(), id.as_bytes());
+    assert_eq!(extra.read_dir().unwrap().count(), 0);
+    assert_eq!(root.read_dir().unwrap().count(), 2);
+    disk::remove_dir_all(dir).unwrap();
 }

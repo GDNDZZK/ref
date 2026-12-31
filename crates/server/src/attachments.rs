@@ -2,7 +2,7 @@
 //! never a client capability. Callers bind a public id to a message first.
 
 mod fs;
-mod gc;
+mod repository;
 #[cfg(test)]
 pub(crate) mod tests;
 
@@ -17,7 +17,9 @@ use std::sync::Arc;
 use tokio::sync::Semaphore;
 
 pub(crate) use fs::{Dir as StateDir, Entry as StateFile, Issue as SlotIssue, data_dir as state_dir};
-pub(crate) use gc::{Opened, open, pin_handoff, retire_checked, retire_handoff, verify_handoff};
+pub(crate) use repository::{
+    Opened, open, pin_handoff, retire_checked, retire_handoff, verify_handoff,
+};
 
 const PREFIX: &str = "blob:v1:";
 const MAX_BYTES: usize = 20 << 20;
@@ -71,12 +73,6 @@ const FORMATS: [(&str, &str, image::ImageFormat); 4] = [
 fn mime_of(bytes: &[u8]) -> Option<&'static str> {
     let format = image::guess_format(bytes).ok()?;
     FORMATS.iter().find(|f| f.2 == format).map(|f| f.0)
-}
-
-fn digest_from_parts(first: &str, second: &str, leaf: &str) -> Option<String> {
-    let (tail, ext) = leaf.split_once('.')?;
-    (hex(first, 2) && hex(second, 2) && hex(tail, 60) && FORMATS.iter().any(|f| f.1 == ext))
-        .then(|| format!("{first}{second}{tail}"))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -182,7 +178,7 @@ fn transcode(
 
 pub(crate) struct Depot {
     root: Arc<fs::Dir>,
-    lease: Arc<gc::Lease>,
+    lease: Arc<repository::Lease>,
     marker: fs::Id,
     identity: String,
 }
@@ -242,8 +238,6 @@ impl Depot {
             }
             Err(e) => return Err(e),
         }
-        check()?;
-        gc::forget(self, &key.hex, check)?;
         check()?;
         Ok(key.stub())
     }

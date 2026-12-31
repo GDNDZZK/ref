@@ -896,8 +896,7 @@ const PENDING_FILE: &str = "update-resume.pending";
 pub(super) const SLOT_ERROR: &str = "Cannot verify the update handoff. Inspect update state before retrying.";
 const MAX_RESUME: u64 = 128 << 20;
 
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Serialize)]
 pub(crate) struct Scope {
     directory: (u64, u64),
     attempt: Option<String>,
@@ -912,7 +911,7 @@ impl Scope {
         Ok(scope)
     }
 
-    pub(crate) fn valid(&self) -> bool {
+    fn valid(&self) -> bool {
         self.directory.1 != 0 && self.attempt.as_deref().is_none_or(|attempt| {
             attempt.len() == 65 && attempt.as_bytes()[32] == b'/'
                 && attempt.bytes().enumerate().all(|(i, c)| i == 32 || matches!(c, b'0'..=b'9' | b'a'..=b'f'))
@@ -5924,7 +5923,6 @@ mod tests {
 
     #[tokio::test]
     async fn handoff_pins_until_persisted() {
-        use crate::attachments::tests::cold;
         use crate::attachments::{Key, retire_handoff};
         for case in 0..3 {
             let (dir, hub, s, msg) = queued_fixture();
@@ -5944,9 +5942,8 @@ mod tests {
             assert!(hub.store.load_message(&s.id, &msg.id).unwrap().is_none());
             assert_eq!(handoff.read_dir().unwrap().count(), 2);
             hub.store.close().unwrap();
-            drop(cold(&data, 1));
-            assert!(cold(&data, 604_800_001).read(&key).is_ok());
             let store = Store::new(data);
+            assert!(store.attachments().unwrap().read(&key).is_ok());
             let ticket = claim_portable(&dir, ref_proto::now_ms(), Some(&store)).unwrap().unwrap();
             assert!(claim_portable(&dir, ref_proto::now_ms(), Some(&store)).unwrap().is_none());
             if case > 0 {

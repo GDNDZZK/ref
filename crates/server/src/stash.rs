@@ -614,7 +614,7 @@ mod tests {
     #[tokio::test]
     async fn queued_attachment_survives_stash() {
         use crate::attachments::Key;
-        use crate::attachments::tests::{cold, picture};
+        use crate::attachments::tests::picture;
         let (hub, dir) = test_hub("attachment");
         let s = make_session("ses_image", 1);
         hub.insert_session(s.clone());
@@ -627,9 +627,8 @@ mod tests {
         drop(edit);
         assert!(hub.store.load(&s.id).unwrap().messages.is_empty());
         hub.store.close().unwrap();
-        drop(cold(&dir, 1));
-        assert!(cold(&dir, 604_800_001).read(&key).is_ok());
         let store = crate::store::Store::new(dir.clone());
+        assert!(store.attachments().unwrap().read(&key).is_ok());
         let json = store.take_stashed_resume(&s.id).unwrap().unwrap();
         let resume: StashedResume = serde_json::from_str(&json).unwrap();
         assert_eq!(resume.pending_queue[0].id, queued.id);

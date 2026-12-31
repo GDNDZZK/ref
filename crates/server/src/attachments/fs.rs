@@ -9,8 +9,6 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 #[cfg(test)]
-use super::gc::{Phase, at_phase};
-#[cfg(test)]
 use crate::update::resume::IoPoint;
 #[cfg(test)]
 type SlotProbe = Arc<dyn Fn(IoPoint) -> Result<()> + Send + Sync>;
@@ -137,31 +135,6 @@ pub(super) fn shard(root: &Arc<Dir>, first: &str, second: &str, create: bool) ->
 }
 
 impl Dir {
-    // Cleanup requires local directory locking and durable namespace updates.
-    pub(super) fn supports_sweep(&self) -> bool {
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        {
-            use std::os::fd::AsRawFd;
-            let mut fs = std::mem::MaybeUninit::<libc::statfs>::uninit();
-            // SAFETY: read only after fstatfs initializes the entire result.
-            if unsafe { libc::fstatfs(self.file.as_raw_fd(), fs.as_mut_ptr()) } != 0 {
-                return false;
-            }
-            let fs = unsafe { fs.assume_init() };
-            #[cfg(target_os = "linux")]
-            {
-                matches!(fs.f_type, libc::EXT4_SUPER_MAGIC | libc::XFS_SUPER_MAGIC
-                    | libc::BTRFS_SUPER_MAGIC | libc::TMPFS_MAGIC)
-            }
-            #[cfg(target_os = "macos")]
-            {
-                fs.f_flags & libc::MNT_LOCAL != 0
-            }
-        }
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-        false
-    }
-
     pub(crate) fn id(&self) -> Id {
         self.id
     }
@@ -246,8 +219,6 @@ impl Dir {
     }
 
     pub(super) fn sync(&self) -> Result<()> {
-        #[cfg(test)]
-        at_phase(Phase::Sync);
         #[cfg(unix)]
         self.file.sync_all().map_err(|_| Unavailable)?;
         // Windows has no unprivileged directory fsync. Pin directories against
@@ -278,11 +249,6 @@ impl Dir {
 
     pub(super) fn open(self: &Arc<Self>, name: &str) -> Result<Entry> {
         self.entry(name, Kind::Sealed, false)
-    }
-
-    pub(super) fn scratch(self: &Arc<Self>, name: &str) -> Result<Entry> {
-        self.entry(name, Kind::Private, false)
-            .or_else(|_| self.open(name))
     }
 
     pub(crate) fn slot_lock(
@@ -463,8 +429,6 @@ impl Entry {
     }
 
     pub(crate) fn verify(&self) -> Result<()> {
-        #[cfg(test)]
-        at_phase(Phase::Verify);
         self.dir.verify()?;
         require(platform::inspect(&self.file, self.kind)? == self.id)?;
         let fresh = platform::file(&self.dir, &self.name, false).map_err(lookup)?;
@@ -479,21 +443,10 @@ impl Entry {
         let len = self.len()?;
         require(len <= max)?;
         let mut bytes = Vec::with_capacity(len as usize);
-        #[cfg(not(test))]
-        (&self.file).take(max + 1).read_to_end(&mut bytes).map_err(|_| Unavailable)?;
-        #[cfg(test)]
-        {
-            struct Reader<'a>(&'a File, u64);
-            impl Read for Reader<'_> {
-                fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-                    at_phase(Phase::Read);
-                    let n = self.0.read(buf)?;
-                    if self.1 > 32 && n != 0 { at_phase(Phase::ReadBlock); }
-                    Ok(n)
-                }
-            }
-            Reader(&self.file, len).take(max + 1).read_to_end(&mut bytes).map_err(|_| Unavailable)?;
-        }
+        (&self.file)
+            .take(max + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|_| Unavailable)?;
         require(bytes.len() as u64 == len && self.len()? == len)?;
         self.verify()?;
         Ok(bytes)
@@ -645,8 +598,6 @@ mod platform {
                 *errno = 0;
                 let entry = libc::readdir(stream.ptr());
                 if entry.is_null() {
-                    #[cfg(test)]
-                    at_phase(Phase::DirEof);
                     return (*errno != 0).then_some(Err(Unavailable));
                 }
                 std::ffi::CStr::from_ptr((*entry).d_name.as_ptr())
@@ -720,8 +671,6 @@ mod platform {
         let from = CString::new(entry.name.as_str()).map_err(|_| Unavailable)?;
         let to = CString::new(name).map_err(|_| Unavailable)?;
         before()?;
-        #[cfg(test)]
-        if name == "complete" { at_phase(Phase::Seal); }
         // SAFETY: both NUL-terminated components are relative to the same
         // held directory. Never emulate no-replace with a check then rename.
         #[cfg(target_os = "linux")]
@@ -750,11 +699,7 @@ mod platform {
     pub(super) fn remove(entry: &Entry, check: impl Fn() -> Result<()>) -> Result<()> {
         let name = CString::new(entry.name.as_str()).map_err(|_| Unavailable)?;
         check()?;
-        #[cfg(test)]
-        if entry.name.ends_with(".png") || entry.name.ends_with(".gif") || entry.name.starts_with(".tmp-") {
-            at_phase(Phase::Unlink);
-        }
-        // SAFETY: verified private parent and leaf, exclusive writer/GC.
+        // SAFETY: verified private parent and leaf, exclusive writer.
         let ok = unsafe { libc::unlinkat(entry.dir.file.as_raw_fd(), name.as_ptr(), 0) == 0 };
         ok.then_some(()).ok_or(Unavailable)
     }
