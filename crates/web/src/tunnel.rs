@@ -1032,18 +1032,12 @@ async fn close_browser(browser: &mut BrowserSocket, code: u16, reason: &str) {
     };
     let close = async {
         browser.send(UpMessage::Close(Some(frame))).await?;
-        if code == CLOSE_BUSY {
-            // Frame zero can already have prompted connect_upstream. Dropping with
-            // unread data can reset TCP before the browser sees the busy code.
-            let mut reply = browser.recv().await.transpose()?;
-            if matches!(reply, Some(UpMessage::Binary(_))) {
-                reply = browser.recv().await.transpose()?;
-            }
-            if !matches!(reply, None | Some(UpMessage::Close(_))) {
-                tracing::debug!("unexpected frame during busy close");
+        loop {
+            match browser.recv().await.transpose()? {
+                None | Some(UpMessage::Close(_)) => return Ok::<_, WsError>(()),
+                Some(_) => {}
             }
         }
-        Ok::<_, WsError>(())
     };
     match tokio::time::timeout(CLOSE_TIMEOUT, close).await {
         Ok(Ok(())) => {}
