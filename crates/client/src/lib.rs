@@ -264,7 +264,9 @@ pub async fn discover_existing() -> Result<Option<(Ws, Endpoint)>, ConnectError>
 
 /// As [`discover_existing`], using only observer credentials.
 pub async fn discover_existing_observer() -> Result<Option<(Ws, Endpoint)>, ConnectError> {
-    Connector::new(ws_config()).discover_existing_observer().await
+    Connector::new(ws_config())
+        .discover_existing_observer()
+        .await
 }
 
 /// A per-dial WebSocket policy, also applied to every discovery and spawn retry.
@@ -276,7 +278,11 @@ impl Connector {
         Self(config)
     }
 
-    pub async fn connect(&self, endpoint: &Endpoint, timeout: Duration) -> Result<Ws, ConnectError> {
+    pub async fn connect(
+        &self,
+        endpoint: &Endpoint,
+        timeout: Duration,
+    ) -> Result<Ws, ConnectError> {
         let dial = tokio_tungstenite::connect_async_with_config(
             endpoint.url_with_token(),
             Some(self.0),

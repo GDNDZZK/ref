@@ -165,10 +165,12 @@ pub(crate) fn subscription_client(url: &Url, proxy: &ProxyConfig) -> Result<reqw
             attempt.follow()
         }
     });
-    Ok(http_builder(url, proxy, Some(API_REQUEST_TIMEOUT), desktop.as_ref())?
-        .referer(false)
-        .redirect(policy)
-        .build()?)
+    Ok(
+        http_builder(url, proxy, Some(API_REQUEST_TIMEOUT), desktop.as_ref())?
+            .referer(false)
+            .redirect(policy)
+            .build()?,
+    )
 }
 
 /// Builds a `reqwest::Client` honoring top-level `ProxyConfig` (failing closed on `Invalid`).

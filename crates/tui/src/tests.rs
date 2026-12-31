@@ -14093,7 +14093,9 @@ fn observer_snapshot_precedes_warning_and_reset() {
     assert!(!matches_raw(&format!("{CONFLICT}\r\n{BARRIER}")));
     assert!(!matches_raw(&format!("{CONFLICT}\n\n{BARRIER}")));
     assert!(!matches_raw(&format!("{BARRIER}\n{CONFLICT}")));
-    assert!(!matches_raw(combined.strip_suffix('。').expect("fixture terminator")));
+    assert!(!matches_raw(
+        combined.strip_suffix('。').expect("fixture terminator")
+    ));
     assert!(text::one_line(&combined) == display);
 
     let (tx, mut rx) = mpsc::unbounded_channel();
@@ -14249,7 +14251,12 @@ fn observer_snapshot_precedes_warning_and_reset() {
                 view.messages.as_slice(),
                 [only] if only.id == "fresh" && only.error.is_none()
             ));
-            assert!(!app.toasts.items.iter().any(|t| t.level == ToastLevel::Error));
+            assert!(
+                !app.toasts
+                    .items
+                    .iter()
+                    .any(|t| t.level == ToastLevel::Error)
+            );
             let screen = zoom_tail(&mut app, BARRIER, 120, 32);
             assert!(
                 screen.contains("fresh row") && !screen.contains("kept row"),
@@ -14262,7 +14269,12 @@ fn observer_snapshot_precedes_warning_and_reset() {
             assert_eq!((view.loaded_start, view.total_messages), (1, 2));
             assert!(matches!(view.messages.as_slice(), [only] if only.id == kept.id));
             assert!(view.error.as_deref() == Some(BARRIER));
-            assert!(!app.toasts.items.iter().any(|t| t.level == ToastLevel::Error));
+            assert!(
+                !app.toasts
+                    .items
+                    .iter()
+                    .any(|t| t.level == ToastLevel::Error)
+            );
             let screen = zoom_tail(&mut app, BARRIER, 120, 32);
             assert!(
                 screen.contains("kept row") && !screen.contains("fresh row"),

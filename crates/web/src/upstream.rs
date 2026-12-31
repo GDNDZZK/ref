@@ -701,7 +701,9 @@ async fn connect_mock_observer(slot: &Mutex<Option<MockBackend>>) -> Result<Ws, 
             "observer token is not configured for mock backend".into(),
         ));
     };
-    web_connector().connect(endpoint, MOCK_CONNECT_TIMEOUT).await
+    web_connector()
+        .connect(endpoint, MOCK_CONNECT_TIMEOUT)
+        .await
 }
 
 #[cfg(test)]
@@ -1014,7 +1016,9 @@ mod tests {
         })
         .await
         .unwrap();
-        timeout(TEST_WAIT, keepalive.ensure(endpoint)).await.unwrap();
+        timeout(TEST_WAIT, keepalive.ensure(endpoint))
+            .await
+            .unwrap();
         assert!(timeout(NO_RESPAWN_WAIT, local.accept()).await.is_err());
 
         let replace = async {
@@ -1035,7 +1039,10 @@ mod tests {
         let mut header = vec![0x81, 127];
         header.extend_from_slice(&(MAX_UPSTREAM_FRAME as u64 + 1).to_be_bytes());
         new.get_mut().write_all(&header).await.unwrap();
-        assert!(matches!(timeout(TEST_WAIT, new.next()).await, Ok(None | Some(Err(_)))));
+        assert!(matches!(
+            timeout(TEST_WAIT, new.next()).await,
+            Ok(None | Some(Err(_)))
+        ));
         assert!(!shutdown.is_cancelled());
         assert!(timeout(NO_RESPAWN_WAIT, other.accept()).await.is_err());
         keepalive.shutdown().await;

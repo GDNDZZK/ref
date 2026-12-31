@@ -24,7 +24,9 @@ pub type ConfigLoader = Arc<dyn Fn(&Path) -> Config + Send + Sync>;
 
 fn default_loader() -> ConfigLoader {
     static LOADER: std::sync::OnceLock<ConfigLoader> = std::sync::OnceLock::new();
-    LOADER.get_or_init(|| Arc::new(|cwd: &Path| Config::load(cwd))).clone()
+    LOADER
+        .get_or_init(|| Arc::new(|cwd: &Path| Config::load(cwd)))
+        .clone()
 }
 
 fn explicit_paths(
@@ -46,21 +48,33 @@ fn explicit_paths(
                 }
             }
             let path = PathBuf::from(value);
-            if path.is_absolute() { path } else { cwd.join(path) }
+            if path.is_absolute() {
+                path
+            } else {
+                cwd.join(path)
+            }
         })
         .collect()
 }
 
 fn unsafe_layer() -> crate::api::ApiError {
-    crate::api::ApiError::coded(ref_proto::ERR_CONFIG_UNAVAILABLE, "Unsafe configuration layer.")
+    crate::api::ApiError::coded(
+        ref_proto::ERR_CONFIG_UNAVAILABLE,
+        "Unsafe configuration layer.",
+    )
 }
 
 // Only explicit files with this narrow spelling may be considered outside
 // the profile reader. A profile error is never a signal to try this route.
 fn plain_leaf(path: &Path) -> bool {
-    path.file_name().and_then(|n| n.to_str()).is_some_and(|name| {
-        !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-    })
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|name| {
+            !name.is_empty()
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        })
 }
 
 fn plain_path(path: &Path) -> Result<(), crate::api::ApiError> {
@@ -73,24 +87,41 @@ fn plain_path(path: &Path) -> Result<(), crate::api::ApiError> {
         let name = match part {
             Component::RootDir | Component::CurDir => continue,
             #[cfg(windows)]
-            Component::Prefix(prefix) if matches!(prefix.kind(), std::path::Prefix::Disk(_)) => continue,
+            Component::Prefix(prefix) if matches!(prefix.kind(), std::path::Prefix::Disk(_)) => {
+                continue;
+            }
             Component::Normal(name) => name.to_str().ok_or_else(unsafe_layer)?.to_ascii_lowercase(),
             _ => return Err(unsafe_layer()),
         };
         // Reject reserved ancestors even through alternate spellings of the
         // root. The private store check also verifies the actual leaf.
-        if name.chars().any(char::is_control) || name.ends_with([' ', '.']) || name.contains(':')
-            || name.starts_with(".ref-subscriptions.") || name.ends_with(".tmp.json")
-            || [ref_config::PROFILES_FILE, crate::subscriptions::SUBSCRIPTIONS_STATE_FILE,
-                "subscriptions.lock", "subscriptions.txn", "update-check.json",
-                "opencode.json", "opencode.jsonc", "config.json"].contains(&name.as_str())
+        if name.chars().any(char::is_control)
+            || name.ends_with([' ', '.'])
+            || name.contains(':')
+            || name.starts_with(".ref-subscriptions.")
+            || name.ends_with(".tmp.json")
+            || [
+                ref_config::PROFILES_FILE,
+                crate::subscriptions::SUBSCRIPTIONS_STATE_FILE,
+                "subscriptions.lock",
+                "subscriptions.txn",
+                "update-check.json",
+                "opencode.json",
+                "opencode.jsonc",
+                "config.json",
+            ]
+            .contains(&name.as_str())
         {
             return Err(unsafe_layer());
         }
         #[cfg(windows)]
-        if name.split('~').skip(1).any(|s| s.starts_with(|c: char| c.is_ascii_digit()))
+        if name
+            .split('~')
+            .skip(1)
+            .any(|s| s.starts_with(|c: char| c.is_ascii_digit()))
             || matches!(name.as_str(), "con" | "prn" | "aux" | "nul")
-            || (name.len() == 4 && (name.starts_with("com") || name.starts_with("lpt"))
+            || (name.len() == 4
+                && (name.starts_with("com") || name.starts_with("lpt"))
                 && name.as_bytes()[3].is_ascii_digit())
         {
             return Err(unsafe_layer());
@@ -119,14 +150,18 @@ fn override_id(file: &std::fs::File) -> Result<(u64, u64), crate::api::ApiError>
         let mut info = BY_HANDLE_FILE_INFORMATION::default();
         // SAFETY: the live file and writable buffer outlive the call.
         if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0
-            || info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT) != 0
-            || info.nNumberOfLinks != 1 || info.dwVolumeSerialNumber == 0
+            || info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)
+                != 0
+            || info.nNumberOfLinks != 1
+            || info.dwVolumeSerialNumber == 0
             || (info.nFileIndexHigh == 0 && info.nFileIndexLow == 0)
         {
             return Err(unsafe_layer());
         }
-        Ok((info.dwVolumeSerialNumber.into(),
-            (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow)))
+        Ok((
+            info.dwVolumeSerialNumber.into(),
+            (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+        ))
     }
 }
 
@@ -160,8 +195,11 @@ struct LocalOverride {
 
 impl LocalOverride {
     fn verify(&self, after: &Self) -> Result<(), crate::api::ApiError> {
-        if self.id != after.id || self.modified != after.modified || self.len != after.len
-            || self.digest != after.digest || override_id(&self.handle)? != self.id
+        if self.id != after.id
+            || self.modified != after.modified
+            || self.len != after.len
+            || self.digest != after.digest
+            || override_id(&self.handle)? != self.id
         {
             return Err(unsafe_layer());
         }
@@ -170,8 +208,11 @@ impl LocalOverride {
 }
 
 fn independent_override(
-    dir: &Path, home: Option<&Path>, manifest: &ref_config::ProfileManifest,
-    requested: &Path, real: &Path,
+    dir: &Path,
+    home: Option<&Path>,
+    manifest: &ref_config::ProfileManifest,
+    requested: &Path,
+    real: &Path,
 ) -> Result<LocalOverride, crate::api::ApiError> {
     use sha2::{Digest, Sha256};
     use std::io::{ErrorKind, Read};
@@ -187,7 +228,10 @@ fn independent_override(
                     return Err(unsafe_layer());
                 }
             }
-            let lock = path.parent().ok_or_else(unsafe_layer)?.join(".ref-subscriptions.lock");
+            let lock = path
+                .parent()
+                .ok_or_else(unsafe_layer)?
+                .join(".ref-subscriptions.lock");
             if !matches!(lock.symlink_metadata(), Err(e) if e.kind() == ErrorKind::NotFound) {
                 return Err(unsafe_layer());
             }
@@ -196,7 +240,9 @@ fn independent_override(
     };
     unguarded()?;
     let (mut handle, id) = override_handle(requested)?;
-    if override_handle(real)?.1 != id || dunce::canonicalize(requested).map_err(|_| unsafe_layer())? != real {
+    if override_handle(real)?.1 != id
+        || dunce::canonicalize(requested).map_err(|_| unsafe_layer())? != real
+    {
         return Err(unsafe_layer());
     }
     // Compare every binding by object, not by extension, canonical spelling,
@@ -223,9 +269,18 @@ fn independent_override(
             // cannot be this open regular file. Never infer absence from a
             // failed canonicalization or a missing ancestor.
             Err(e) if e.kind() == ErrorKind::NotFound => {
-                let leaf = target.path.file_name().and_then(|s| s.to_str()).ok_or_else(unsafe_layer)?;
-                if !leaf.is_ascii() || !leaf.contains('.') || leaf.contains('~')
-                    || !target.path.parent().is_some_and(|p| p.symlink_metadata().is_ok_and(|m| m.is_dir()))
+                let leaf = target
+                    .path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .ok_or_else(unsafe_layer)?;
+                if !leaf.is_ascii()
+                    || !leaf.contains('.')
+                    || leaf.contains('~')
+                    || !target
+                        .path
+                        .parent()
+                        .is_some_and(|p| p.symlink_metadata().is_ok_and(|m| m.is_dir()))
                 {
                     return Err(unsafe_layer());
                 }
@@ -241,18 +296,30 @@ fn independent_override(
     let mut remaining = len;
     loop {
         let n = handle.read(&mut buf).map_err(|_| unsafe_layer())?;
-        if n == 0 { break; }
+        if n == 0 {
+            break;
+        }
         remaining = remaining.checked_sub(n as u64).ok_or_else(unsafe_layer)?;
         hash.update(&buf[..n]);
     }
     let meta = handle.metadata().map_err(|_| unsafe_layer())?;
-    if remaining != 0 || len != meta.len() || modified != meta.modified().map_err(|_| unsafe_layer())?
-        || override_id(&handle)? != id || override_handle(requested)?.1 != id || override_handle(real)?.1 != id
+    if remaining != 0
+        || len != meta.len()
+        || modified != meta.modified().map_err(|_| unsafe_layer())?
+        || override_id(&handle)? != id
+        || override_handle(requested)?.1 != id
+        || override_handle(real)?.1 != id
     {
         return Err(unsafe_layer());
     }
     unguarded()?;
-    Ok(LocalOverride { handle, id, modified, len, digest: hash.finalize().into() })
+    Ok(LocalOverride {
+        handle,
+        id,
+        modified,
+        len,
+        digest: hash.finalize().into(),
+    })
 }
 
 /// The base delay of the retry backoff in production: waits of 2, 4, 8 and 16 seconds.
@@ -281,7 +348,11 @@ pub(crate) struct AttachPermits {
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum QueuedFrame {
     Regular(ServerFrame, Option<PreviewPermits>),
-    Attach { id: u64, snapshot: Box<SessionSnapshot>, permits: AttachPermits },
+    Attach {
+        id: u64,
+        snapshot: Box<SessionSnapshot>,
+        permits: AttachPermits,
+    },
 }
 
 impl QueuedFrame {
@@ -289,10 +360,17 @@ impl QueuedFrame {
     pub(crate) fn into_frame(self) -> (ServerFrame, Option<PreviewPermits>, Option<AttachPermits>) {
         match self {
             Self::Regular(frame, permits) => (frame, permits, None),
-            Self::Attach { id, snapshot, permits } => {
+            Self::Attach {
+                id,
+                snapshot,
+                permits,
+            } => {
                 let frame = ServerFrame::Response {
-                    id, ok: true, result: serde_json::json!({ "snapshot": snapshot }),
-                    error: None, code: None,
+                    id,
+                    ok: true,
+                    result: serde_json::json!({ "snapshot": snapshot }),
+                    error: None,
+                    code: None,
                 };
                 (frame, None, Some(permits))
             }
@@ -380,8 +458,17 @@ impl OutQueue {
         self.push_item(QueuedFrame::Regular(f, permits));
     }
 
-    pub(crate) fn enqueue_attach(&self, id: u64, snapshot: SessionSnapshot, permits: AttachPermits) {
-        self.push_item(QueuedFrame::Attach { id, snapshot: Box::new(snapshot), permits });
+    pub(crate) fn enqueue_attach(
+        &self,
+        id: u64,
+        snapshot: SessionSnapshot,
+        permits: AttachPermits,
+    ) {
+        self.push_item(QueuedFrame::Attach {
+            id,
+            snapshot: Box::new(snapshot),
+            permits,
+        });
     }
 
     fn push_item(&self, item: QueuedFrame) {
@@ -390,15 +477,18 @@ impl OutQueue {
             return;
         }
         let q = &mut state.frames;
-        if let QueuedFrame::Regular(ServerFrame::Event {
-            session_id,
-            event:
-                SessionEvent::Delta {
-                    message_id,
-                    index,
-                    delta,
-                },
-        }, None) = &item
+        if let QueuedFrame::Regular(
+            ServerFrame::Event {
+                session_id,
+                event:
+                    SessionEvent::Delta {
+                        message_id,
+                        index,
+                        delta,
+                    },
+            },
+            None,
+        ) = &item
             && let Some(QueuedFrame::Regular(
                 ServerFrame::Event {
                     session_id: s2,
@@ -435,7 +525,10 @@ impl OutQueue {
     }
 
     pub fn drain(&self) -> Vec<ServerFrame> {
-        self.take().into_iter().map(|item| item.into_frame().0).collect()
+        self.take()
+            .into_iter()
+            .map(|item| item.into_frame().0)
+            .collect()
     }
 
     /// Keep permits attached until the writer has actually sent the large replies.
@@ -455,9 +548,19 @@ impl OutQueue {
     /// True if every queued frame is a delta (worth waiting a bit to coalesce more).
     pub(crate) fn only_deltas(&self) -> bool {
         let state = lock(&self.inner);
-        !state.frames.is_empty() && state.frames.iter().all(|item| matches!(
-            item, QueuedFrame::Regular(ServerFrame::Event { event: SessionEvent::Delta { .. }, .. }, None)
-        ))
+        !state.frames.is_empty()
+            && state.frames.iter().all(|item| {
+                matches!(
+                    item,
+                    QueuedFrame::Regular(
+                        ServerFrame::Event {
+                            event: SessionEvent::Delta { .. },
+                            ..
+                        },
+                        None
+                    )
+                )
+            })
     }
 }
 
@@ -570,7 +673,14 @@ const SESSION_BUSY: &str = "Session changed or busy. Please retry.";
 pub(crate) const LOAD_UNAVAILABLE: &str = "Session not found or history unavailable.";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SidIntent { Close, Delete, Pin, #[cfg(test)] Stash, Restore }
+pub(crate) enum SidIntent {
+    Close,
+    Delete,
+    Pin,
+    #[cfg(test)]
+    Stash,
+    Restore,
+}
 
 /// A try-reservation, not a lock guard. Share the lease itself if work can
 /// outlive its requester; never drop the last owner under `sessions`.
@@ -598,11 +708,17 @@ struct LoadEpoch {
 // our dead Weak by the time we acquire the index; never invalidate its ticket.
 impl Drop for LoadEpoch {
     fn drop(&mut self) {
-        let Some(hub) = self.hub.upgrade() else { return; };
+        let Some(hub) = self.hub.upgrade() else {
+            return;
+        };
         #[cfg(test)]
         tests::pause_at("drop-epoch");
         let mut index = lock(&hub.sessions);
-        if index.loads.get(&self.sid).is_some_and(|w| std::ptr::eq(w.as_ptr(), self)) {
+        if index
+            .loads
+            .get(&self.sid)
+            .is_some_and(|w| std::ptr::eq(w.as_ptr(), self))
+        {
             index.loads.remove(&self.sid);
         }
     }
@@ -625,9 +741,9 @@ impl SessionIndex {
     }
 
     fn owns(&self, lease: &SidLease) -> bool {
-        self.intents.get(&lease.sid).is_some_and(|(kind, owner)| {
-            *kind == lease.kind && Arc::ptr_eq(owner, &lease.owner)
-        })
+        self.intents
+            .get(&lease.sid)
+            .is_some_and(|(kind, owner)| *kind == lease.kind && Arc::ptr_eq(owner, &lease.owner))
     }
 
     fn loadable(&self, id: &str, owner: Option<&SidLease>) -> Result<Option<Arc<Session>>, String> {
@@ -636,7 +752,12 @@ impl SessionIndex {
                 return Err(SESSION_BUSY.into());
             }
         } else if let Some((kind, _)) = self.intents.get(id) {
-            return Err(if *kind == SidIntent::Delete { SESSION_DELETING } else { SESSION_BUSY }.into());
+            return Err(if *kind == SidIntent::Delete {
+                SESSION_DELETING
+            } else {
+                SESSION_BUSY
+            }
+            .into());
         }
         Ok(self.live.get(id).cloned())
     }
@@ -770,7 +891,8 @@ impl Hub {
         };
         // The injected loader has no discoverable environment. Do not add
         // host layers to mock, sandbox, or custom loader configurations.
-        let production = self.opts.sandbox_cwd.is_none() && !self.opts.is_mock
+        let production = self.opts.sandbox_cwd.is_none()
+            && !self.opts.is_mock
             && Arc::ptr_eq(&self.opts.config_loader, &default_loader());
         let overrides = || -> Result<Vec<(PathBuf, PathBuf)>, ApiError> {
             if !production || manifest.subscriptions.is_empty() {
@@ -796,7 +918,8 @@ impl Hub {
                             store::check_path(&real)?;
                             return Ok((path, real));
                         }
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !plain_leaf(&path) => {}
+                        Err(e)
+                            if e.kind() == std::io::ErrorKind::NotFound && !plain_leaf(&path) => {}
                         Err(_) => return Err(unavailable()),
                     }
                     let mut prefix = path.as_path();
@@ -814,7 +937,8 @@ impl Hub {
                 .collect()
         };
         let checked = |raw: &str| -> Result<store::Snapshot, ApiError> {
-            let target = config_files::resolve_profile(dir, home, raw).map_err(|_| unavailable())?;
+            let target =
+                config_files::resolve_profile(dir, home, raw).map_err(|_| unavailable())?;
             if target.path != ref_config::resolve_profile_path(dir, home, raw) {
                 return Err(unavailable());
             }
@@ -841,7 +965,8 @@ impl Hub {
                 return Err(unavailable());
             }
             match snap.status {
-                None | Some(EditStatus::Ready | EditStatus::Conflict | EditStatus::TrustRequired) => {}
+                None
+                | Some(EditStatus::Ready | EditStatus::Conflict | EditStatus::TrustRequired) => {}
                 Some(EditStatus::BaselineMissing) => {
                     // Legacy data is usable only if migration's exact digest,
                     // schema, size and object checks all succeed.
@@ -852,11 +977,17 @@ impl Hub {
             Ok(snap)
         };
         let verify = |sources: &[(PathBuf, PathBuf)]| -> Result<_, ApiError> {
-            let mut profiles = layers.iter().map(|name| checked(name)).collect::<Result<Vec<_>, _>>()?;
+            let mut profiles = layers
+                .iter()
+                .map(|name| checked(name))
+                .collect::<Result<Vec<_>, _>>()?;
             let mut local = Vec::new();
             for (index, (requested, real)) in sources.iter().enumerate() {
                 if plain_leaf(requested) && plain_leaf(real) {
-                    local.push((index, independent_override(dir, home, &manifest, requested, real)?));
+                    local.push((
+                        index,
+                        independent_override(dir, home, &manifest, requested, real)?,
+                    ));
                 } else {
                     profiles.push(checked(real.to_str().ok_or_else(unavailable)?)?);
                 }
@@ -868,13 +999,16 @@ impl Hub {
         guard.finish_read()?;
         let config = self.load_config_locked(cwd);
         let current = overrides()?;
-        if current.len() != explicit.len() || current.iter().zip(&explicit).any(|((a, b), (c, d))| {
-            a.as_os_str() != c.as_os_str() || b.as_os_str() != d.as_os_str()
-        }) {
+        if current.len() != explicit.len()
+            || current.iter().zip(&explicit).any(|((a, b), (c, d))| {
+                a.as_os_str() != c.as_os_str() || b.as_os_str() != d.as_os_str()
+            })
+        {
             return Err(unavailable());
         }
         let (after, fresh) = verify(&current)?;
-        if before.len() != after.len() || local.len() != fresh.len()
+        if before.len() != after.len()
+            || local.len() != fresh.len()
             || !before.iter().zip(&after).all(|(a, b)| a.same_target(b))
         {
             return Err(unavailable());
@@ -893,7 +1027,11 @@ impl Hub {
     pub(crate) fn load_config_locked(&self, cwd: &Path) -> Config {
         let mut config = (self.opts.config_loader)(cwd);
         if !config.warnings.is_empty()
-            && self.opts.config_dir.as_deref().is_some_and(crate::subscription_store::sensitive_warnings)
+            && self
+                .opts
+                .config_dir
+                .as_deref()
+                .is_some_and(crate::subscription_store::sensitive_warnings)
         {
             config.warnings = vec!["Configuration warnings were redacted for privacy.".into()];
         }
@@ -930,16 +1068,25 @@ impl Hub {
             return Err(LOAD_UNAVAILABLE.into());
         }
         let mut index = lock(&self.sessions);
-        let epoch = index.loads.get(sid).and_then(Weak::upgrade).unwrap_or_else(|| {
-            let epoch = Arc::new(LoadEpoch { hub: Arc::downgrade(self), sid: sid.into() });
-            index.loads.insert(sid.into(), Arc::downgrade(&epoch));
-            epoch
-        });
+        let epoch = index
+            .loads
+            .get(sid)
+            .and_then(Weak::upgrade)
+            .unwrap_or_else(|| {
+                let epoch = Arc::new(LoadEpoch {
+                    hub: Arc::downgrade(self),
+                    sid: sid.into(),
+                });
+                index.loads.insert(sid.into(), Arc::downgrade(&epoch));
+                epoch
+            });
         Ok(LoadTicket { epoch })
     }
 
     pub(crate) fn loadable_for(
-        &self, id: &str, owner: Option<&SidLease>,
+        &self,
+        id: &str,
+        owner: Option<&SidLease>,
     ) -> Result<Option<Arc<Session>>, String> {
         lock(&self.sessions).loadable(id, owner)
     }
@@ -951,13 +1098,19 @@ impl Hub {
     /// Caller holds the private candidate lock through initialization. Only
     /// ordinary contenders may take somebody else's installed winner.
     pub(crate) fn install_for(
-        &self, s: Arc<Session>, ticket: &LoadTicket, owner: Option<&SidLease>,
+        &self,
+        s: Arc<Session>,
+        ticket: &LoadTicket,
+        owner: Option<&SidLease>,
     ) -> Result<Arc<Session>, String> {
         self.install_checked(s, ticket, owner, None)
     }
 
     pub(crate) fn install_checked(
-        &self, s: Arc<Session>, ticket: &LoadTicket, owner: Option<&SidLease>,
+        &self,
+        s: Arc<Session>,
+        ticket: &LoadTicket,
+        owner: Option<&SidLease>,
         kill: Option<&CancellationToken>,
     ) -> Result<Arc<Session>, String> {
         let mut index = lock(&self.sessions);
@@ -966,25 +1119,34 @@ impl Hub {
         }
         let live = index.loadable(&s.id, owner)?;
         if let Some(lease) = owner {
-            if lease.kind != SidIntent::Restore || !lease.vacant || live.is_some()
+            if lease.kind != SidIntent::Restore
+                || !lease.vacant
+                || live.is_some()
                 || lease.installed.load(Ordering::Relaxed)
             {
                 return Err(SESSION_BUSY.into());
             }
         } else if let Some(winner) = live {
-            if let Some(kill) = kill && (kill.is_cancelled() || self.shutdown.is_cancelled()) {
+            if let Some(kill) = kill
+                && (kill.is_cancelled() || self.shutdown.is_cancelled())
+            {
                 return Err("Connection closed.".into());
             }
             return Ok(winner);
         }
         // Don't upgrade another generation here: its last drop takes this same lock.
-        if !index.loads.get(&s.id).is_some_and(|w| std::ptr::eq(w.as_ptr(), Arc::as_ptr(&ticket.epoch)))
+        if !index
+            .loads
+            .get(&s.id)
+            .is_some_and(|w| std::ptr::eq(w.as_ptr(), Arc::as_ptr(&ticket.epoch)))
         {
             return Err(SESSION_BUSY.into());
         }
         // Attach commit point: once accepted here, finish shared initialization
         // even if the initiating connection subsequently disappears.
-        if let Some(kill) = kill && (kill.is_cancelled() || self.shutdown.is_cancelled()) {
+        if let Some(kill) = kill
+            && (kill.is_cancelled() || self.shutdown.is_cancelled())
+        {
             return Err("Connection closed.".into());
         }
         index.insert(s.clone())?;
@@ -995,18 +1157,25 @@ impl Hub {
     }
 
     pub(crate) fn install_loaded(
-        &self, s: Arc<Session>, ticket: &LoadTicket,
+        &self,
+        s: Arc<Session>,
+        ticket: &LoadTicket,
     ) -> Result<Arc<Session>, String> {
         self.install_for(s, ticket, None)
     }
 
-    pub(crate) fn begin_sid(self: &Arc<Self>, sid: &str, kind: SidIntent) -> Result<SidLease, String> {
+    pub(crate) fn begin_sid(
+        self: &Arc<Self>,
+        sid: &str,
+        kind: SidIntent,
+    ) -> Result<SidLease, String> {
         if !crate::store::valid_id(sid) {
             return Err(if kind == SidIntent::Delete {
                 "Session deletion could not be confirmed."
             } else {
                 "Invalid session id"
-            }.into());
+            }
+            .into());
         }
         let mut index = lock(&self.sessions);
         let vacant = index.loadable(sid, None)?.is_none();
@@ -1017,7 +1186,12 @@ impl Hub {
         index.intents.insert(sid.into(), (kind, owner.clone()));
         index.invalidate(sid);
         Ok(SidLease {
-            hub: self.clone(), sid: sid.into(), kind, owner, vacant, installed: AtomicBool::new(false),
+            hub: self.clone(),
+            sid: sid.into(),
+            kind,
+            owner,
+            vacant,
+            installed: AtomicBool::new(false),
         })
     }
 
@@ -1046,7 +1220,9 @@ impl Hub {
 
     pub(crate) fn session_installed(&self) {
         #[cfg(test)]
-        if let Some(p) = self.w3_probe.get() { p.hit(crate::ops::tests::Point::Notified); }
+        if let Some(p) = self.w3_probe.get() {
+            p.hit(crate::ops::tests::Point::Notified);
+        }
         self.mark_dirty();
         self.last_open.dismiss(self);
     }
@@ -1079,7 +1255,10 @@ impl Hub {
     /// Hold the retiring session lock and reservation until its bits have
     /// been erased. Once unlinked there must never be another sid-only sweep.
     pub(crate) fn retire_locked(
-        &self, s: &Arc<Session>, owner: &Arc<SidLease>, batch: &mut CloseBatch<'_>,
+        &self,
+        s: &Arc<Session>,
+        owner: &Arc<SidLease>,
+        batch: &mut CloseBatch<'_>,
     ) -> Result<(), String> {
         let retires_session = match owner.kind {
             SidIntent::Close | SidIntent::Delete => true,
@@ -1088,11 +1267,15 @@ impl Hub {
             SidIntent::Pin | SidIntent::Restore => false,
         };
         if !retires_session
-            || !self.loadable_for(&s.id, Some(owner))?.is_some_and(|now| Arc::ptr_eq(&now, s))
+            || !self
+                .loadable_for(&s.id, Some(owner))?
+                .is_some_and(|now| Arc::ptr_eq(&now, s))
         {
             return Err(SESSION_BUSY.into());
         }
-        let targets = self.conns().iter()
+        let targets = self
+            .conns()
+            .iter()
             .filter(|c| c.lock().subscribed_to(&s.id))
             .map(Arc::downgrade)
             .collect();
@@ -1123,12 +1306,18 @@ impl Hub {
         };
         // A broadcast since Hello may already have delivered it.
         if std::mem::take(&mut conn.lock().initial_directory_pending) {
-            conn.send(ServerFrame::Sessions { sessions: self.infos() });
+            conn.send(ServerFrame::Sessions {
+                sessions: self.infos(),
+            });
         }
     }
 
     pub(crate) async fn close_batch(&self) -> CloseBatch<'_> {
-        CloseBatch { hub: self, directory: self.directory.lock().await, closed: Vec::new() }
+        CloseBatch {
+            hub: self,
+            directory: self.directory.lock().await,
+            closed: Vec::new(),
+        }
     }
 
     pub fn infos(&self) -> Vec<SessionInfo> {
@@ -1433,9 +1622,10 @@ impl Directory {
         // Sample the generation first: a concurrent install must not hide a later removal.
         let epoch = lock(&hub.sessions).live_epoch.clone();
         let sessions = hub.infos();
-        let unchanged = self.last.as_ref().is_some_and(|(previous, infos)| {
-            Arc::ptr_eq(previous, &epoch) && *infos == sessions
-        });
+        let unchanged = self
+            .last
+            .as_ref()
+            .is_some_and(|(previous, infos)| Arc::ptr_eq(previous, &epoch) && *infos == sessions);
         for c in hub.conns() {
             let mut st = c.lock();
             if !st.hello || (unchanged && !st.initial_directory_pending) {
@@ -1443,7 +1633,9 @@ impl Directory {
             }
             st.initial_directory_pending = false;
             drop(st);
-            c.send(ServerFrame::Sessions { sessions: sessions.clone() });
+            c.send(ServerFrame::Sessions {
+                sessions: sessions.clone(),
+            });
         }
         self.last = Some((epoch, sessions));
     }
@@ -1510,7 +1702,10 @@ pub(crate) mod tests {
         if GATE.with(|g| g.borrow().as_ref().is_some_and(|g| g.0 == point)) {
             let (_, hit, release) = GATE.take().expect("gate missing");
             assert!(hit.send(()).is_ok());
-            assert!(release.recv_timeout(crate::ops::SESSION_STOP_WAIT).is_ok(), "gate release");
+            assert!(
+                release.recv_timeout(crate::ops::SESSION_STOP_WAIT).is_ok(),
+                "gate release"
+            );
         }
     }
 
@@ -1522,7 +1717,11 @@ pub(crate) mod tests {
     impl<T> Paused<T> {
         pub(crate) fn finish(mut self) -> T {
             assert!(self.release.send(()).is_ok());
-            self.worker.take().expect("worker").join().unwrap_or_else(|_| panic!("worker failed"))
+            self.worker
+                .take()
+                .expect("worker")
+                .join()
+                .unwrap_or_else(|_| panic!("worker failed"))
         }
     }
 
@@ -1536,17 +1735,27 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn paused<T: Send + 'static>(
-        point: &'static str, work: impl std::future::Future<Output = T> + Send + 'static,
+        point: &'static str,
+        work: impl std::future::Future<Output = T> + Send + 'static,
     ) -> Paused<T> {
         let (hit, ready) = mpsc::sync_channel(1);
         let (release, wait) = mpsc::sync_channel(1);
         let worker = std::thread::spawn(move || {
             GATE.set(Some((point, hit, wait)));
-            tokio::runtime::Builder::new_current_thread().enable_all().build()
-                .unwrap_or_else(|_| panic!("runtime")).block_on(work)
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap_or_else(|_| panic!("runtime"))
+                .block_on(work)
         });
-        let guard = Paused { release, worker: Some(worker) };
-        assert!(ready.recv_timeout(crate::ops::SESSION_STOP_WAIT).is_ok(), "gate hit");
+        let guard = Paused {
+            release,
+            worker: Some(worker),
+        };
+        assert!(
+            ready.recv_timeout(crate::ops::SESSION_STOP_WAIT).is_ok(),
+            "gate hit"
+        );
         guard
     }
 
@@ -1566,9 +1775,14 @@ pub(crate) mod tests {
         let kill = CancellationToken::new();
         kill.cancel();
         let late = Session::new(x.info(), vec![], Default::default(), false, false);
-        assert!(hub.install_checked(late.clone(), &t, None, Some(&kill))
-            .is_err_and(|e| e == "Connection closed."));
-        assert!(hub.install_loaded(late, &t).is_ok_and(|s| Arc::ptr_eq(&s, &x)));
+        assert!(
+            hub.install_checked(late.clone(), &t, None, Some(&kill))
+                .is_err_and(|e| e == "Connection closed.")
+        );
+        assert!(
+            hub.install_loaded(late, &t)
+                .is_ok_and(|s| Arc::ptr_eq(&s, &x))
+        );
     }
 
     #[tokio::test]
@@ -1576,7 +1790,9 @@ pub(crate) mod tests {
         let (hub, x) = crate::ops::tests::fixture(false).await;
         hub.remove_session(&x.id);
         let old = ticket(&hub, &x.id);
-        let dropping = paused("drop-epoch", async move { drop(old); });
+        let dropping = paused("drop-epoch", async move {
+            drop(old);
+        });
         let next = ticket(&hub, &x.id);
         dropping.finish();
         let again = ticket(&hub, &x.id);
@@ -1608,11 +1824,28 @@ pub(crate) mod tests {
         let (hub, _) = crate::ops::tests::fixture(false).await;
         let p = Probe::install(&hub, None);
         let epoch = hub.load_epoch();
-        for sid in ["", " ", "a/b", "a@b", "汉", &"a".repeat(129), &"a".repeat(65536)] {
+        for sid in [
+            "",
+            " ",
+            "a/b",
+            "a@b",
+            "汉",
+            &"a".repeat(129),
+            &"a".repeat(65536),
+        ] {
             assert!(hub.load_ticket(sid).is_err_and(|e| e == LOAD_UNAVAILABLE));
-            assert!(crate::ops::get_or_load(&hub, sid).await
-                .is_err_and(|e| e == "Session not found or history unavailable."));
-            for kind in [SidIntent::Close, SidIntent::Pin, SidIntent::Delete, SidIntent::Stash, SidIntent::Restore] {
+            assert!(
+                crate::ops::get_or_load(&hub, sid)
+                    .await
+                    .is_err_and(|e| e == "Session not found or history unavailable.")
+            );
+            for kind in [
+                SidIntent::Close,
+                SidIntent::Pin,
+                SidIntent::Delete,
+                SidIntent::Stash,
+                SidIntent::Restore,
+            ] {
                 assert!(hub.begin_sid(sid, kind).is_err());
             }
             assert!(Arc::ptr_eq(&epoch, &hub.load_epoch()));
@@ -1633,7 +1866,9 @@ pub(crate) mod tests {
         let ids: Vec<_> = (0..32).map(|i| format!("missing-{i}")).collect();
         let tickets: Vec<_> = ids.iter().map(|id| ticket(&hub, id)).collect();
         assert_eq!(lock(&hub.sessions).loads.len(), ids.len());
-        for id in &ids { assert!(crate::ops::get_or_load(&hub, id).await.is_err()); }
+        for id in &ids {
+            assert!(crate::ops::get_or_load(&hub, id).await.is_err());
+        }
         assert_eq!(lock(&hub.sessions).loads.len(), ids.len());
         let epoch = hub.load_epoch();
         drop(tickets);
@@ -1644,12 +1879,20 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn stale_load_drop_cannot_remove_successor() {
         let (hub, s) = crate::ops::tests::fixture(false).await;
-        for kind in [SidIntent::Pin, SidIntent::Delete, SidIntent::Stash, SidIntent::Restore] {
+        for kind in [
+            SidIntent::Pin,
+            SidIntent::Delete,
+            SidIntent::Stash,
+            SidIntent::Restore,
+        ] {
             let mut info = s.info();
             info.id = "replacement".into();
             let candidate = Session::new(info, vec![], Default::default(), false, false);
             let old = ticket(&hub, &candidate.id);
-            drop(hub.begin_sid(&candidate.id, kind).unwrap_or_else(|_| panic!("reserve")));
+            drop(
+                hub.begin_sid(&candidate.id, kind)
+                    .unwrap_or_else(|_| panic!("reserve")),
+            );
             let fresh = ticket(&hub, &candidate.id);
             let peer = ticket(&hub, &candidate.id);
             drop((old, peer));
@@ -1672,11 +1915,21 @@ pub(crate) mod tests {
         assert!(hub.install_loaded(x, &tx).is_ok());
         assert!(hub.install_loaded(y, &ty).is_ok());
         let (other, _) = crate::ops::tests::fixture(false).await;
-        assert!(hub.install_loaded(candidate("x"), &ticket(&other, "x")).is_err());
-        for kind in [SidIntent::Pin, SidIntent::Delete, SidIntent::Stash, SidIntent::Restore] {
+        assert!(
+            hub.install_loaded(candidate("x"), &ticket(&other, "x"))
+                .is_err()
+        );
+        for kind in [
+            SidIntent::Pin,
+            SidIntent::Delete,
+            SidIntent::Stash,
+            SidIntent::Restore,
+        ] {
             let z = candidate("z");
             let before = ticket(&hub, "z");
-            let lease = hub.begin_sid("z", kind).unwrap_or_else(|_| panic!("reserve"));
+            let lease = hub
+                .begin_sid("z", kind)
+                .unwrap_or_else(|_| panic!("reserve"));
             let during = ticket(&hub, "z");
             assert!(hub.owns_sid(&lease) && !other.owns_sid(&lease));
             assert!(hub.loadable_for("x", Some(&lease)).is_err());
@@ -1711,7 +1964,10 @@ pub(crate) mod tests {
             "REF_CONFIG" => Some(" ref.json ".into()),
             _ => None,
         };
-        assert_eq!(explicit_paths(Some(home), cwd, &env), [home.join("team.json"), cwd.join(" ref.json ")]);
+        assert_eq!(
+            explicit_paths(Some(home), cwd, &env),
+            [home.join("team.json"), cwd.join(" ref.json ")]
+        );
         assert_eq!(explicit_paths(None, cwd, &env)[0], cwd.join("~/team.json"));
         let env = |key: &str| Some(if key == "REF_CONFIG" { "~" } else { "  " }.to_owned());
         assert_eq!(explicit_paths(Some(home), cwd, &env), [home.to_owned()]);
@@ -1719,7 +1975,8 @@ pub(crate) mod tests {
         assert!(!Arc::ptr_eq(&injected, &default_loader()));
         assert!(Arc::ptr_eq(&default_loader(), &default_loader()));
 
-        let root = dunce::canonicalize(std::env::temp_dir()).unwrap()
+        let root = dunce::canonicalize(std::env::temp_dir())
+            .unwrap()
             .join(format!("ref-explicit-{}", crate::util::random_hex(12)));
         let dir = root.join("cfg");
         let work = root.join("work");
@@ -1729,7 +1986,8 @@ pub(crate) mod tests {
         let bytes = br#"{"model":"p/b"}"#;
         let mut manifest = ref_config::parse_profiles_manifest(
             r#"{"subscriptions":[{"file":"ref.jsonc","url":"https://example.invalid"}]}"#,
-        ).unwrap();
+        )
+        .unwrap();
         let binding = dir.join("ref.jsonc");
         std::fs::write(&binding, bytes).unwrap();
         let inspect = |manifest: &ref_config::ProfileManifest| {
@@ -1760,12 +2018,21 @@ pub(crate) mod tests {
         std::fs::write(&lock, b"").unwrap();
         assert!(inspect(&manifest).is_err());
         std::fs::remove_file(lock).unwrap();
-        for name in ["override.", "override ", "x:stream", "bad\nname", "x~1", "../override",
-            "profiles.json/override", ".ref-subscriptions.tmp/override"]
-        {
+        for name in [
+            "override.",
+            "override ",
+            "x:stream",
+            "bad\nname",
+            "x~1",
+            "../override",
+            "profiles.json/override",
+            ".ref-subscriptions.tmp/override",
+        ] {
             assert!(plain_path(&work.join(name)).is_err());
         }
-        manifest.subscriptions.push(manifest.subscriptions[0].clone());
+        manifest
+            .subscriptions
+            .push(manifest.subscriptions[0].clone());
         assert!(inspect(&manifest).is_err());
         manifest.subscriptions.pop();
         std::fs::remove_file(binding).unwrap();
@@ -1793,24 +2060,38 @@ pub(crate) mod tests {
         let local = Arc::new(Semaphore::new(1));
         let global = Arc::new(Semaphore::new(4));
         let attach = || {
-            let fixture: serde_json::Value = serde_json::from_str(
-                include_str!("../../proto/fixtures/session_event/info.json"),
-            ).unwrap_or_else(|_| panic!("fixture"));
-            let info = serde_json::from_value(fixture["info"].clone()).unwrap_or_else(|_| panic!("info"));
+            let fixture: serde_json::Value =
+                serde_json::from_str(include_str!("../../proto/fixtures/session_event/info.json"))
+                    .unwrap_or_else(|_| panic!("fixture"));
+            let info =
+                serde_json::from_value(fixture["info"].clone()).unwrap_or_else(|_| panic!("info"));
             let snapshot = SessionSnapshot {
-                info, messages: vec![], more_before: false, total_messages: 0, start_seq: 0,
-                layout_metas: vec![], last_compaction_seq: None, pending_permissions: vec![],
-                pending_questions: vec![], queued: vec![],
+                info,
+                messages: vec![],
+                more_before: false,
+                total_messages: 0,
+                start_seq: 0,
+                layout_metas: vec![],
+                last_compaction_seq: None,
+                pending_permissions: vec![],
+                pending_questions: vec![],
+                queued: vec![],
             };
-            q.enqueue_attach(7, snapshot, AttachPermits {
-                _connection: local.clone().try_acquire_owned().expect("local"),
-                _global: global.clone().try_acquire_owned().expect("global"),
-            });
+            q.enqueue_attach(
+                7,
+                snapshot,
+                AttachPermits {
+                    _connection: local.clone().try_acquire_owned().expect("local"),
+                    _global: global.clone().try_acquire_owned().expect("global"),
+                },
+            );
         };
         let delta = || ServerFrame::Event {
             session_id: "s".into(),
             event: SessionEvent::Delta {
-                message_id: "m".into(), index: 0, delta: ref_proto::Delta::Text { text: "a".into() },
+                message_id: "m".into(),
+                index: 0,
+                delta: ref_proto::Delta::Text { text: "a".into() },
             },
         };
         q.push(delta());
@@ -1819,12 +2100,24 @@ pub(crate) mod tests {
         attach();
         q.push(delta());
         assert!(!q.only_deltas() && local.available_permits() == 0);
-        assert!(matches!(q.drain().as_slice(), [
-            ServerFrame::Event { .. }, ServerFrame::Response { id: 7, ok: true, .. }, ServerFrame::Event { .. },
-        ]));
+        assert!(matches!(
+            q.drain().as_slice(),
+            [
+                ServerFrame::Event { .. },
+                ServerFrame::Response {
+                    id: 7,
+                    ok: true,
+                    ..
+                },
+                ServerFrame::Event { .. },
+            ]
+        ));
         assert_eq!(local.available_permits(), 1);
         for _ in 0..MAX_QUEUE {
-            q.push(ServerFrame::Event { session_id: String::new(), event: SessionEvent::Closed });
+            q.push(ServerFrame::Event {
+                session_id: String::new(),
+                event: SessionEvent::Closed,
+            });
         }
         assert!(!q.overflow.load(Ordering::SeqCst));
         attach();
@@ -1937,7 +2230,10 @@ pub(crate) mod tests {
         assert!(!Arc::ptr_eq(&initial, &epoch));
         assert!(install(&late, &original).is_ok_and(|s| Arc::ptr_eq(&s, &first)));
         assert!(Arc::ptr_eq(&epoch, &hub.load_epoch()));
-        assert!(hub.remove_session(id).is_some_and(|s| Arc::ptr_eq(&s, &first)));
+        assert!(
+            hub.remove_session(id)
+                .is_some_and(|s| Arc::ptr_eq(&s, &first))
+        );
         assert!(install(&late, &installed).is_err());
         assert!(install(&late, &original).is_err());
 

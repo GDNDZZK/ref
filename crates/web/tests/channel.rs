@@ -333,19 +333,30 @@ async fn active_slots_are_separate_from_handshakes() {
     for _ in 0..16 {
         live.push(open().await);
     }
-    let mut extra = Channel::sign_in_only(web.ws().await, &web.key).await.unwrap();
+    let mut extra = Channel::sign_in_only(web.ws().await, &web.key)
+        .await
+        .unwrap();
     assert_eq!(extra.info["channel_control"], true);
     assert_eq!(extra.next_close().await, (4429, "bridge busy".into()));
-    assert!(tokio::time::timeout(SETTLE, listener.accept()).await.is_err());
+    assert!(
+        tokio::time::timeout(SETTLE, listener.accept())
+            .await
+            .is_err()
+    );
     // Even an incomplete upstream frame while a real RPC id is outstanding
     // must not prevent a tab close from releasing its active slot.
     let (mut tab, mut old) = live.pop().unwrap();
     tab.send_text(r#"{"op":"get_config","id":7}"#).await;
     assert!(old.next().await.unwrap().unwrap().is_text());
-    old.get_mut().write_all(&[0x81, 126, 1, 0, b'{']).await.unwrap();
+    old.get_mut()
+        .write_all(&[0x81, 126, 1, 0, b'{'])
+        .await
+        .unwrap();
     tokio::time::sleep(POLL_FAST).await;
     drop(tab);
-    let closed = tokio::time::timeout(STEP_TIMEOUT, old.next()).await.unwrap();
+    let closed = tokio::time::timeout(STEP_TIMEOUT, old.next())
+        .await
+        .unwrap();
     assert!(matches!(closed, Some(Ok(Message::Close(_)))));
     let _replacement = tokio::time::timeout(STEP_TIMEOUT, open()).await.unwrap();
 }
@@ -727,7 +738,9 @@ async fn stop_cleanly(env: &Env, mut web: Web, shared: Option<Instant>) {
 }
 
 async fn refuse_extra(web: &Web, listener: &TcpListener, immediate: bool) {
-    let mut extra = Channel::sign_in_only(web.ws().await, &web.key).await.unwrap();
+    let mut extra = Channel::sign_in_only(web.ws().await, &web.key)
+        .await
+        .unwrap();
     assert_eq!(extra.info["channel_control"], true);
     if immediate {
         send_checked(&mut extra, Kind::Binary, CONNECT).await;
@@ -902,8 +915,12 @@ async fn control_and_dial_deadlines() {
         let bytes = serde_json::to_vec(&info).unwrap();
         std::fs::write(dir.join(format!("{index}.json")), bytes).unwrap();
     }
-    let mut dialing = Channel::sign_in_only(web.ws().await, OBSERVER).await.unwrap();
-    let mut idle = Channel::sign_in_only(web.ws().await, &web.key).await.unwrap();
+    let mut dialing = Channel::sign_in_only(web.ws().await, OBSERVER)
+        .await
+        .unwrap();
+    let mut idle = Channel::sign_in_only(web.ws().await, &web.key)
+        .await
+        .unwrap();
     let start = Instant::now();
     send_checked(&mut dialing, Kind::Binary, CONNECT).await;
     let no_control = async {
@@ -1124,7 +1141,8 @@ async fn reverse_replies(mut pair: Pair, ok: bool) {
     assert!(first.elapsed() > SILENCE);
     pair.pong(1).await;
     pair.reply(json!({"kind":"sessions","sessions":[]})).await;
-    pair.reply(json!({"kind":"response","id":99,"ok":false})).await;
+    pair.reply(json!({"kind":"response","id":99,"ok":false}))
+        .await;
     pair.reply(json!({"kind":"response","id":8,"ok":true,"result":{}}))
         .await;
     pair.quiet(PING + SLACK).await;
@@ -1143,7 +1161,10 @@ async fn reverse_replies(mut pair: Pair, ok: bool) {
             .send(Message::binary(b"done".to_vec()))
             .await
             .unwrap();
-        assert_eq!(pair.page.next_event().await, Event::Binary(b"done".to_vec()));
+        assert_eq!(
+            pair.page.next_event().await,
+            Event::Binary(b"done".to_vec())
+        );
     }
     let ping = pair.probe(reset, 3).await;
     pair.quiet(STEP_TIMEOUT).await;
@@ -1209,7 +1230,10 @@ const UPSTREAM_CAP: usize = 128 << 20;
 async fn rpc_limit(mut pair: Pair, frame: &[u8]) {
     pair.request(json!({"op":"get_config","id":7})).await;
     pair.peer.get_mut().write_all(frame).await.unwrap();
-    assert_eq!(pair.page.next_close().await, (LIMIT, "upstream limit".into()));
+    assert_eq!(
+        pair.page.next_close().await,
+        (LIMIT, "upstream limit".into())
+    );
 }
 
 async fn rpc_limits(web: &Web, listener: &TcpListener) {
@@ -1240,7 +1264,10 @@ async fn rpc_limits(web: &Web, listener: &TcpListener) {
                 .unwrap();
         }
         raw.write_all(&[0x80, 1, 0]).await.unwrap();
-        assert_eq!(pair.page.next_close().await, (LIMIT, "upstream limit".into()));
+        assert_eq!(
+            pair.page.next_close().await,
+            (LIMIT, "upstream limit".into())
+        );
     }
 }
 
@@ -1630,10 +1657,14 @@ async fn backend_cannot_impersonate_bridge_closes() {
     }
 }
 
-type LoaderGate = std::sync::Arc<std::sync::Mutex<Option<(
-    tokio::sync::oneshot::Sender<()>,
-    std::sync::mpsc::Receiver<()>,
-)>>>;
+type LoaderGate = std::sync::Arc<
+    std::sync::Mutex<
+        Option<(
+            tokio::sync::oneshot::Sender<()>,
+            std::sync::mpsc::Receiver<()>,
+        )>,
+    >,
+>;
 
 async fn gated_backend(env: &Env, dir: &str) -> (ref_server::Running, LoaderGate) {
     let gate = LoaderGate::default();
@@ -1646,7 +1677,9 @@ async fn gated_backend(env: &Env, dir: &str) -> (ref_server::Running, LoaderGate
         let armed = slot.lock().unwrap().take();
         if let Some((entered, release)) = armed {
             let _ = entered.send(());
-            release.recv_timeout(Duration::from_secs(120)).expect("loader barrier");
+            release
+                .recv_timeout(Duration::from_secs(120))
+                .expect("loader barrier");
         }
         ref_config::Config::default()
     });
@@ -1657,7 +1690,10 @@ async fn gated_backend(env: &Env, dir: &str) -> (ref_server::Running, LoaderGate
 
 async fn drive_control(ws: &mut Ws, until: tokio::time::Instant) {
     while let Ok(frame) = tokio::time::timeout_at(until, ws.next()).await {
-        assert!(matches!(frame, Some(Ok(Message::Ping(_) | Message::Pong(_)))));
+        assert!(matches!(
+            frame,
+            Some(Ok(Message::Ping(_) | Message::Pong(_)))
+        ));
         ws.flush().await.unwrap();
     }
 }
@@ -1680,13 +1716,16 @@ async fn long_rpc_keeps_its_original_connection() {
         .await
         .unwrap();
     let server = format!("ws://{}/", b.addr);
-    let web = env.start(&["--server", &server, "--token", BACKEND_TOKEN]).await;
+    let web = env
+        .start(&["--server", &server, "--token", BACKEND_TOKEN])
+        .await;
     let mut tab = web.channel().await;
     let mut other = web.channel().await;
     let hello = json!({
         "id":1,"op":"hello","client":"ref-web",
         "version":ref_proto::PROTOCOL_VERSION,"cwd":env.dir
-    }).to_string();
+    })
+    .to_string();
     direct.send(Message::text(hello.clone())).await.unwrap();
     success(next_text(&mut direct).await, 1);
     let sessions: Value = serde_json::from_str(&next_text(&mut direct).await).unwrap();
@@ -1710,7 +1749,10 @@ async fn long_rpc_keeps_its_original_connection() {
         tab.send_text(&get).await;
         direct.send(Message::text(get)).await.unwrap();
         for ready in [ready_a, ready_b] {
-            tokio::time::timeout(STEP_TIMEOUT, ready).await.unwrap().unwrap();
+            tokio::time::timeout(STEP_TIMEOUT, ready)
+                .await
+                .unwrap()
+                .unwrap();
         }
         let small = json!({"op":"list_sessions","id":id}).to_string();
         other.send_text(&small).await;
@@ -1736,7 +1778,10 @@ async fn long_rpc_keeps_its_original_connection() {
     drop((tab, other, direct));
     for server in [a, b] {
         server.hub.shutdown.cancel();
-        tokio::time::timeout(STEP_TIMEOUT, server.task).await.unwrap().unwrap();
+        tokio::time::timeout(STEP_TIMEOUT, server.task)
+            .await
+            .unwrap()
+            .unwrap();
     }
 }
 

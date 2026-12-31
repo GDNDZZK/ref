@@ -215,8 +215,12 @@ impl LastOpen {
 /// stored sessions cannot be read, nothing is tracked and the lock is given up: writing the
 /// file then would drop the sessions the next start should offer.
 pub async fn start(hub: &Arc<Hub>) {
-    let Ok(_edit) = hub.update.session_edit() else { return };
-    if hub.shutdown.is_cancelled() || !hub.update.last_open_allowed() { return; }
+    let Ok(_edit) = hub.update.session_edit() else {
+        return;
+    };
+    if hub.shutdown.is_cancelled() || !hub.update.last_open_allowed() {
+        return;
+    }
     let Some(state_dir) = hub.opts.state_dir.as_deref() else {
         return;
     };
@@ -241,7 +245,9 @@ pub async fn start(hub: &Arc<Hub>) {
         .await
         .map_err(|e| e.to_string())
         .flatten();
-    if hub.shutdown.is_cancelled() || !hub.update.last_open_allowed() { return; }
+    if hub.shutdown.is_cancelled() || !hub.update.last_open_allowed() {
+        return;
+    }
     match infos {
         Ok(infos) => hub.last_open.install(hub, claimed, path, file, infos),
         Err(e) => tracing::warn!(
@@ -254,7 +260,9 @@ pub async fn start(hub: &Arc<Hub>) {
 /// session that cannot be restored is listed in `failed` and does not affect the others.
 pub(crate) async fn answer(hub: &Arc<Hub>, accept: bool) -> Result<Value, ApiError> {
     if hub.shutdown.is_cancelled() || !hub.update.last_open_allowed() {
-        return Err(ApiError::from("Stopped sessions cannot be restored until the update handoff is verified."));
+        return Err(ApiError::from(
+            "Stopped sessions cannot be restored until the update handoff is verified.",
+        ));
     }
     let Some(offer) = hub.last_open.take_offer(accept) else {
         return Err(ApiError::coded(ERR_NO_RESTORE_OFFER, NOTHING_TO_RESTORE));
@@ -791,7 +799,13 @@ mod tests {
             assert_eq!(last.source, MessageSource::Reminder);
             assert!(last.raw_text().starts_with("[Reminder] ref-server stopped"));
             assert!(st.run.is_some());
-            assert_eq!(st.messages.iter().filter(|m| m.id == call_message_id).count(), 1);
+            assert_eq!(
+                st.messages
+                    .iter()
+                    .filter(|m| m.id == call_message_id)
+                    .count(),
+                1
+            );
             let call = &st.messages[st.find_message(&call_message_id).unwrap()];
             assert_eq!(call.parts.len(), 1);
             assert!(matches!(
@@ -936,7 +950,10 @@ mod tests {
             use ref_win_install::{Scope, classify};
             let exe = std::env::current_exe().unwrap();
             let target = crate::update::install::windows_target();
-            assert!(matches!(classify(exe.parent().unwrap(), target), Scope::Portable));
+            assert!(matches!(
+                classify(exe.parent().unwrap(), target),
+                Scope::Portable
+            ));
         }
         let hub = hub_in(dir);
         assert!(!hub.opts.is_mock && hub.opts.home.is_none());
@@ -971,7 +988,9 @@ mod tests {
 
     fn assert_running(hub: &Hub, sid: &str, expected: &Message) {
         let messages = history(hub, sid);
-        let [prompt, call] = messages.as_slice() else { panic!("expected prompt and tool") };
+        let [prompt, call] = messages.as_slice() else {
+            panic!("expected prompt and tool")
+        };
         assert!(prompt.role == Role::User && prompt.source == MessageSource::Human);
         assert!(matches!(prompt.parts.as_slice(), [Part::Text { .. }]));
         assert!(prompt.raw_text() == "hello" && prompt.id != expected.id);
@@ -1022,9 +1041,9 @@ mod tests {
     fn slot_image(state: &Path) -> SlotImage {
         let dir = state_dir(state).unwrap();
         [RESUME, RESULT, PENDING, CLAIMED].map(|name| {
-            dir.slot_file(name).unwrap().map(|file| {
-                (file.test_id(), file.read(MAX_FIXTURE).unwrap())
-            })
+            dir.slot_file(name)
+                .unwrap()
+                .map(|file| (file.test_id(), file.read(MAX_FIXTURE).unwrap()))
         })
     }
 
@@ -1044,7 +1063,11 @@ mod tests {
             created_at_ms: now_ms(),
             updated_from: "0.2.6".into(),
             updated_to: ref_proto::APP_VERSION.into(),
-            sessions: vec![SuspendedSession { id: sid.into(), queue: vec![], kind }],
+            sessions: vec![SuspendedSession {
+                id: sid.into(),
+                queue: vec![],
+                kind,
+            }],
             pending_update_tool: None,
         }
     }
@@ -1055,7 +1078,9 @@ mod tests {
         assert!((0..=resume::RESUME_TTL_MS).contains(&(now_ms() - a.created_at_ms)));
         assert!(a.updated_from == "0.2.6" && a.updated_to == ref_proto::APP_VERSION);
         assert!(a.pending_update_tool.is_none());
-        let [entry] = a.sessions.as_slice() else { panic!("expected one session") };
+        let [entry] = a.sessions.as_slice() else {
+            panic!("expected one session")
+        };
         assert!(entry.id == expected.sessions[0].id && entry.kind == expected.sessions[0].kind);
         assert!(entry.queue.is_empty());
     }
@@ -1110,7 +1135,9 @@ mod tests {
                 }
                 Ok(())
             };
-            let x = file.claim_seen(CLAIMED, MAX_FIXTURE, &digest, check, || {}).unwrap();
+            let x = file
+                .claim_seen(CLAIMED, MAX_FIXTURE, &digest, check, || {})
+                .unwrap();
             assert!(x.test_id() == id);
             assert_slot(state, dir.id(), &[None, None, None, Some((id, bytes))]);
             return;
@@ -1140,7 +1167,12 @@ mod tests {
             Missed | Claimed => unreachable!(),
         }
         let image = slot_image(state);
-        assert!(image.each_ref().map(|f| f.as_ref().map(|(_, b)| b.as_slice())) == expected);
+        assert!(
+            image
+                .each_ref()
+                .map(|f| f.as_ref().map(|(_, b)| b.as_slice()))
+                == expected
+        );
         if let [Some((_, raw)), None, Some((_, pending)), None] = &image {
             assert_resume(raw, a);
             assert!(pending.as_slice() == &Sha256::digest(raw)[..]);
@@ -1148,15 +1180,21 @@ mod tests {
     }
 
     fn reprompt() -> ResumeKind {
-        ResumeKind::Reprompt { wait_kind: "question".into(), detail: "confirm".into() }
+        ResumeKind::Reprompt {
+            wait_kind: "question".into(),
+            detail: "confirm".into(),
+        }
     }
 
     fn expected_file(entries: &[(&str, ResumeKind)]) -> LastOpenFile {
         LastOpenFile {
-            sessions: entries.iter().map(|(id, kind)| OpenSession {
-                id: id.to_string(),
-                kind: kind.clone(),
-            }).collect(),
+            sessions: entries
+                .iter()
+                .map(|(id, kind)| OpenSession {
+                    id: id.to_string(),
+                    kind: kind.clone(),
+                })
+                .collect(),
             viewed: None,
         }
     }
@@ -1178,7 +1216,9 @@ mod tests {
         assert!(lock(&hub.last_open.tracker).is_none());
         assert!(offer_of(hub).is_none());
         let lock_path = dir.join("state").join(LOCK_FILE);
-        assert!(matches!(lock_path.symlink_metadata(), Err(e) if e.kind() == io::ErrorKind::NotFound));
+        assert!(
+            matches!(lock_path.symlink_metadata(), Err(e) if e.kind() == io::ErrorKind::NotFound)
+        );
     }
 
     fn before_restore(hub: &Hub, dir: &Path) -> Arc<Conn> {
@@ -1198,7 +1238,10 @@ mod tests {
         let info = stored_info(hub, sid);
         assert!(info.closed_at.is_none());
         RestoreOffer {
-            sessions: vec![RestoreCandidate { info, interrupted: true }],
+            sessions: vec![RestoreCandidate {
+                info,
+                interrupted: true,
+            }],
             viewed: None,
         }
     }
@@ -1206,7 +1249,11 @@ mod tests {
     fn assert_offer_frame(conn: &Conn, expected: &RestoreOffer) {
         let mut count = 0;
         for frame in conn.out.drain() {
-            if let ServerFrame::RestoreOffer { offer, restored_ids } = frame {
+            if let ServerFrame::RestoreOffer {
+                offer,
+                restored_ids,
+            } = frame
+            {
                 assert!(offer.as_ref() == Some(expected) && restored_ids.is_empty());
                 count += 1;
             }
@@ -1241,22 +1288,30 @@ mod tests {
     }
 
     fn assert_blocked(hub: &Hub, missed: bool) {
-        const ERROR: &str = "Cannot verify the update handoff. Inspect update state before retrying.";
+        const ERROR: &str =
+            "Cannot verify the update handoff. Inspect update state before retrying.";
         assert!(!hub.shutdown.is_cancelled() && !hub.update.last_open_allowed());
         let status = hub.update.status_for(true);
         assert!(status.phase == UpdatePhase::Error && status.error.as_deref() == Some(ERROR));
         assert!(status.just_updated_from.is_none());
         assert_eq!(hub.update.is_busy(), missed);
         if missed {
-            assert!(!status.can_apply_update && status.cannot_apply_reason.as_deref() == Some(ERROR));
+            assert!(
+                !status.can_apply_update && status.cannot_apply_reason.as_deref() == Some(ERROR)
+            );
         }
         drop(hub.update.session_edit().unwrap());
     }
 
     fn assert_refused(reply: Result<Value, ApiError>) {
-        let Err(err) = reply else { panic!("answer unexpectedly succeeded") };
+        let Err(err) = reply else {
+            panic!("answer unexpectedly succeeded")
+        };
         assert!(err.code.is_none());
-        assert!(err.message == "Stopped sessions cannot be restored until the update handoff is verified.");
+        assert!(
+            err.message
+                == "Stopped sessions cannot be restored until the update handoff is verified."
+        );
     }
 
     async fn blocked_copy(case: BlockCase, old_kind: ResumeKind, kind: ResumeKind, reopen: bool) {
@@ -1298,7 +1353,9 @@ mod tests {
         assert_blocked(&hub, missed);
         unchanged();
         for accept in [true, false] {
-            assert_refused(crate::api::handle(&hub, &conn, Request::AnswerRestore { accept }).await);
+            assert_refused(
+                crate::api::handle(&hub, &conn, Request::AnswerRestore { accept }).await,
+            );
             assert_blocked(&hub, missed);
             unchanged();
         }
@@ -1311,7 +1368,15 @@ mod tests {
         use BlockCase::*;
 
         for old in [ResumeKind::Continue, reprompt()] {
-            for case in [Missed, PendingOnly, PendingPair, Claimed, BadResume, BadPending, BadClaimed] {
+            for case in [
+                Missed,
+                PendingOnly,
+                PendingPair,
+                Claimed,
+                BadResume,
+                BadPending,
+                BadClaimed,
+            ] {
                 blocked_copy(case, old.clone(), ResumeKind::Continue, false).await;
             }
             blocked_copy(Claimed, old, ResumeKind::Continue, true).await;
@@ -1360,7 +1425,9 @@ mod tests {
             drop(edit);
             assert_blocked(&hub, true);
             unchanged();
-            assert_refused(crate::api::handle(&hub, &conn, Request::AnswerRestore { accept }).await);
+            assert_refused(
+                crate::api::handle(&hub, &conn, Request::AnswerRestore { accept }).await,
+            );
             assert_blocked(&hub, true);
             unchanged();
         }
@@ -1403,9 +1470,13 @@ mod tests {
                 assert_eq!(st.messages.len(), 2);
                 assert_same(&st.messages[0], &original[0]);
                 assert!(st.messages[1].id == call.id);
-                assert!(matches!(st.messages[1].parts.as_slice(), [Part::Tool {
-                    state: ToolState::Cancelled, ..
-                }]));
+                assert!(matches!(
+                    st.messages[1].parts.as_slice(),
+                    [Part::Tool {
+                        state: ToolState::Cancelled,
+                        ..
+                    }]
+                ));
             } else {
                 assert_same(&st.messages, &original);
             }
@@ -1526,18 +1597,33 @@ mod tests {
         let (aid, bid) = (a.id.clone(), b.id.clone());
         assert!(aid != bid, "distinct sessions");
         for s in [&a, &b] {
-            assert!(h0.session(&s.id).is_some_and(|live| Arc::ptr_eq(&live, s)), "initial live");
+            assert!(
+                h0.session(&s.id).is_some_and(|live| Arc::ptr_eq(&live, s)),
+                "initial live"
+            );
         }
         let original = b.lock().messages.clone();
-        let [prompt] = original.as_slice() else { panic!("initial prompt count") };
-        assert!(prompt.role == Role::User && prompt.source == MessageSource::Human, "initial prompt");
+        let [prompt] = original.as_slice() else {
+            panic!("initial prompt count")
+        };
+        assert!(
+            prompt.role == Role::User && prompt.source == MessageSource::Human,
+            "initial prompt"
+        );
         let check_rows = |hub: &Hub, closed_at: Option<i64>, stage: &str| {
-            let rows = hub.store
+            let rows = hub
+                .store
                 .infos(vec![aid.clone(), bid.clone()])
                 .unwrap_or_else(|_| panic!("{stage}: read history"));
             assert!(rows.len() == 2, "{stage}: history count");
-            assert!(rows.iter().any(|i| i.id == aid && i.closed_at.is_none()), "{stage}: first row");
-            assert!(rows.iter().any(|i| i.id == bid && i.closed_at == closed_at), "{stage}: second row");
+            assert!(
+                rows.iter().any(|i| i.id == aid && i.closed_at.is_none()),
+                "{stage}: first row"
+            );
+            assert!(
+                rows.iter().any(|i| i.id == bid && i.closed_at == closed_at),
+                "{stage}: second row"
+            );
         };
         check_rows(&h0, None, "initial");
 
@@ -1559,14 +1645,20 @@ mod tests {
         {
             let st = observer.lock();
             assert!(st.readonly && !st.frontend, "observer role");
-            assert!(st.watch.contains(&aid) && !st.fg.contains(&aid), "observer watch");
+            assert!(
+                st.watch.contains(&aid) && !st.fg.contains(&aid),
+                "observer watch"
+            );
         }
         assert!(viewed().as_ref() == Some(&bid), "observer attach");
         let control = h0.add_conn();
         attach_front(&h0, &control, &aid).await;
         {
             let st = control.lock();
-            assert!(!st.readonly && !st.frontend && st.fg.contains(&aid), "control foreground");
+            assert!(
+                !st.readonly && !st.frontend && st.fg.contains(&aid),
+                "control foreground"
+            );
         }
         assert!(viewed().as_ref() == Some(&bid), "control attach");
         h0.remove_conn(first.id);
@@ -1575,12 +1667,18 @@ mod tests {
         assert!(viewed().as_ref() == Some(&bid), "second disconnect");
         for conn in [&first, &second] {
             assert!(conn.kill.is_cancelled(), "frontend cancelled");
-            assert!(!h0.conns().iter().any(|c| c.id == conn.id), "frontend removed");
+            assert!(
+                !h0.conns().iter().any(|c| c.id == conn.id),
+                "frontend removed"
+            );
         }
 
         let h1 = restart(&h0, &dir).await;
         assert!(lock(&h0.last_open.tracker).is_none(), "initial release");
-        assert!(h0.session(&bid).is_some_and(|live| Arc::ptr_eq(&live, &b)), "old live session");
+        assert!(
+            h0.session(&bid).is_some_and(|live| Arc::ptr_eq(&live, &b)),
+            "old live session"
+        );
         assert!(h1.sessions().is_empty(), "first restart live table");
         check_rows(&h1, None, "first restart");
         let offer = offer_of(&h1).expect("first restart offer");
@@ -1594,25 +1692,46 @@ mod tests {
             let file = serde_json::from_slice::<LastOpenFile>(bytes)
                 .unwrap_or_else(|_| panic!("{stage}: decode file"));
             assert!(file.viewed == offer.viewed, "{stage}: file view");
-            assert!(file.sessions.len() == offer.sessions.len(), "{stage}: offer count");
+            assert!(
+                file.sessions.len() == offer.sessions.len(),
+                "{stage}: offer count"
+            );
             for (entry, candidate) in file.sessions.iter().zip(&offer.sessions) {
                 assert!(entry.id == candidate.info.id, "{stage}: offer order");
-                assert!(entry.kind == ResumeKind::None && !candidate.interrupted, "{stage}: idle");
+                assert!(
+                    entry.kind == ResumeKind::None && !candidate.interrupted,
+                    "{stage}: idle"
+                );
             }
             let guard = lock(&hub.last_open.tracker);
             let tracker = guard.as_ref().unwrap_or_else(|| panic!("{stage}: tracker"));
-            assert!(!tracker.frozen && !tracker.restoring, "{stage}: tracker state");
+            assert!(
+                !tracker.frozen && !tracker.restoring,
+                "{stage}: tracker state"
+            );
             assert!(tracker.viewed == file.viewed, "{stage}: tracker view");
-            assert!(tracker.written.as_ref() == Some(&file), "{stage}: written file");
-            assert!(tracker.offer.len() == file.sessions.len(), "{stage}: tracked count");
+            assert!(
+                tracker.written.as_ref() == Some(&file),
+                "{stage}: written file"
+            );
+            assert!(
+                tracker.offer.len() == file.sessions.len(),
+                "{stage}: tracked count"
+            );
             for (item, entry) in tracker.offer.iter().zip(&file.sessions) {
-                assert!(item.entry == *entry && item.info.id == entry.id, "{stage}: tracked offer");
+                assert!(
+                    item.entry == *entry && item.info.id == entry.id,
+                    "{stage}: tracked offer"
+                );
             }
         };
         let before = read_bytes("first restart");
         assert!(offer.sessions.len() == 2, "first restart count");
         for id in [&aid, &bid] {
-            assert!(offer.sessions.iter().any(|c| &c.info.id == id), "first restart candidate");
+            assert!(
+                offer.sessions.iter().any(|c| &c.info.id == id),
+                "first restart candidate"
+            );
         }
         check_snapshot(&h1, &offer, &before, "first restart");
         assert!(h0.store.close().is_ok(), "initial store close");
@@ -1621,8 +1740,14 @@ mod tests {
         // Loading on h1 would dismiss the entire offer. Close on the next hub before it
         // starts tracking so install must filter the original file against the updated DB.
         crate::ops::shutdown_all(&h1).await;
-        assert!(lock(&h1.last_open.tracker).is_none(), "first restart release");
-        assert!(read_bytes("first shutdown") == before, "unanswered offer changed");
+        assert!(
+            lock(&h1.last_open.tracker).is_none(),
+            "first restart release"
+        );
+        assert!(
+            read_bytes("first shutdown") == before,
+            "unanswered offer changed"
+        );
         assert!(h1.store.close().is_ok(), "first restart store close");
         drop(h1);
         let h2 = hub_in(&dir);
@@ -1631,19 +1756,31 @@ mod tests {
         assert!(read_bytes("before load") == before, "file before load");
         check_rows(&h2, None, "before load");
         let b2 = {
-            let edit = h2.update.session_edit().unwrap_or_else(|_| panic!("close admission"));
+            let edit = h2
+                .update
+                .session_edit()
+                .unwrap_or_else(|_| panic!("close admission"));
             let b2 = crate::ops::get_or_load(&h2, &bid)
                 .await
                 .unwrap_or_else(|_| panic!("reload session"));
             assert!(b2.id == bid && !Arc::ptr_eq(&b2, &b), "reloaded identity");
-            assert!(h2.session(&bid).is_some_and(|live| Arc::ptr_eq(&live, &b2)), "reloaded live");
+            assert!(
+                h2.session(&bid).is_some_and(|live| Arc::ptr_eq(&live, &b2)),
+                "reloaded live"
+            );
             assert!(h2.session(&aid).is_none(), "unrelated session loaded");
             {
                 let st = b2.lock();
                 assert!(!st.closed && st.info.closed_at.is_none(), "reloaded open");
-                assert!(!st.text_base.conflicted() && st.run.is_none(), "reloaded idle");
+                assert!(
+                    !st.text_base.conflicted() && st.run.is_none(),
+                    "reloaded idle"
+                );
             }
-            assert!(crate::ops::close_in_edit(&h2, &b2, &edit).await.is_ok(), "checked close");
+            assert!(
+                crate::ops::close_in_edit(&h2, &b2, &edit).await.is_ok(),
+                "checked close"
+            );
             b2
         };
         let closed_at = {
@@ -1653,8 +1790,14 @@ mod tests {
         };
         assert!(h2.store.flush().is_ok(), "close flush");
         check_rows(&h2, Some(closed_at), "after close");
-        let saved = h2.store.load(&bid).unwrap_or_else(|_| panic!("load closed history"));
-        assert!(saved.info.id == bid && saved.info.closed_at == Some(closed_at), "closed history");
+        let saved = h2
+            .store
+            .load(&bid)
+            .unwrap_or_else(|_| panic!("load closed history"));
+        assert!(
+            saved.info.id == bid && saved.info.closed_at == Some(closed_at),
+            "closed history"
+        );
         assert_same(&saved.messages, &original);
         assert!(h2.sessions().is_empty(), "live table after close");
         assert!(lock(&h2.last_open.tracker).is_none(), "tracker after close");
@@ -1664,16 +1807,25 @@ mod tests {
         start(&h2).await;
         let final_offer = offer_of(&h2).expect("second restart offer");
         assert!(final_offer.viewed.is_none(), "second restart view");
-        assert!(offered(&h2) == [(aid.clone(), false)], "second restart candidates");
+        assert!(
+            offered(&h2) == [(aid.clone(), false)],
+            "second restart candidates"
+        );
         let after = read_bytes("second restart");
         assert!(after != before, "stale file after second restart");
         check_snapshot(&h2, &final_offer, &after, "second restart");
         assert!(h2.sessions().is_empty(), "second restart live table");
         check_rows(&h2, Some(closed_at), "second restart");
         crate::ops::shutdown_all(&h2).await;
-        assert!(lock(&h2.last_open.tracker).is_none(), "second restart release");
+        assert!(
+            lock(&h2.last_open.tracker).is_none(),
+            "second restart release"
+        );
         assert!(h2.store.close().is_ok(), "second restart store close");
         drop(h2);
-        assert!(std::fs::remove_dir_all(dir).is_ok(), "remove test directory");
+        assert!(
+            std::fs::remove_dir_all(dir).is_ok(),
+            "remove test directory"
+        );
     }
 }

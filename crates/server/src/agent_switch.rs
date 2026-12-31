@@ -37,8 +37,11 @@ impl Rewrite {
     pub(crate) fn permits(edits: &[Self], seq: u64, old: &Message, new: &Message) -> bool {
         // Several switches may precede one enqueue. Require an unbroken chain.
         let mut edits = edits.iter().filter(|edit| edit.seq == seq);
-        let Some(first) = edits.next() else { return false };
-        if old.role != Role::User || old.source != MessageSource::Reminder
+        let Some(first) = edits.next() else {
+            return false;
+        };
+        if old.role != Role::User
+            || old.source != MessageSource::Reminder
             || !matches!(old.parts.as_slice(), [Part::Text { .. }])
             || !same_handoff_message(old, &first.before)
         {
@@ -210,14 +213,25 @@ fn remove_reminder(hub: &Arc<Hub>, st: &mut SessionState, id: &str) {
 fn rewrite_requires_exact_position_and_chain() {
     let b = user_message(MessageSource::Reminder, reminder_text("a", "b"), vec![]);
     let switched = |agent| Message {
-        parts: vec![Part::Text { text: reminder_text("a", agent), time: now_ms() }],
+        parts: vec![Part::Text {
+            text: reminder_text("a", agent),
+            time: now_ms(),
+        }],
         ..b.clone()
     };
     let c = switched("c");
     let d = switched("d");
     let mut edits = [
-        Rewrite { seq: 2, before: b.clone(), after: c.clone() },
-        Rewrite { seq: 2, before: c.clone(), after: d.clone() },
+        Rewrite {
+            seq: 2,
+            before: b.clone(),
+            after: c.clone(),
+        },
+        Rewrite {
+            seq: 2,
+            before: c.clone(),
+            after: d.clone(),
+        },
     ];
     assert!(Rewrite::permits(&edits, 2, &b, &d));
     assert!(!Rewrite::permits(&[], 2, &b, &d));

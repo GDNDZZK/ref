@@ -56,7 +56,11 @@ pub async fn start(
     auth: ws::Auth,
 ) -> anyhow::Result<Running> {
     if let Some(dir) = opts.config_dir.clone() {
-        let home = opts.sandbox_cwd.is_none().then(|| opts.home.clone()).flatten();
+        let home = opts
+            .sandbox_cwd
+            .is_none()
+            .then(|| opts.home.clone())
+            .flatten();
         tokio::task::spawn_blocking(move || {
             let guard = subscription_store::lock_read(&dir)?;
             subscription_store::recover(&guard, home.as_deref())?;

@@ -22,7 +22,8 @@ async fn hello_at(ws: &mut Channel, cwd: &str) -> (serde_json::Value, Vec<String
     let mut response = None;
     let mut sessions = None;
     while response.is_none() || sessions.is_none() {
-        let frame: serde_json::Value = startup_ok(serde_json::from_str(&ws.next_text().await), "M01");
+        let frame: serde_json::Value =
+            startup_ok(serde_json::from_str(&ws.next_text().await), "M01");
         match frame["kind"].as_str() {
             Some("response") => {
                 assert!(frame["id"] == 1 && response.is_none(), "M02");
@@ -51,7 +52,8 @@ async fn create_session_at(ws: &mut Channel, name: &str, cwd: &str) {
     let request = serde_json::json!({"id": 2, "op": "create_session", "cwd": cwd, "name": name});
     ws.send_text(&request.to_string()).await;
     loop {
-        let frame: serde_json::Value = startup_ok(serde_json::from_str(&ws.next_text().await), "M07");
+        let frame: serde_json::Value =
+            startup_ok(serde_json::from_str(&ws.next_text().await), "M07");
         if frame["kind"] == "response" {
             assert!(frame["id"] == 2 && frame["ok"] == true, "M08");
             return;
@@ -162,7 +164,8 @@ async fn first_auto_tab(env: &mut Env, web: &mut Web, marker: bool) -> (Channel,
         let backend = backend_pid(env);
         assert!(backend == info.pid, "M12");
         let first_id = if marker { 3 } else { 2 };
-        env.prove_startup(StatusPeer::Tab(&mut tab), first_id, until).await;
+        env.prove_startup(StatusPeer::Tab(&mut tab), first_id, until)
+            .await;
         env.check_web(web, Some(backend));
         backend
     })
@@ -174,10 +177,11 @@ async fn first_auto_tab(env: &mut Env, web: &mut Web, marker: bool) -> (Channel,
 async fn wait_auto_exit(backend: u32) {
     // Web (or the outer supervisor), not this test, must reap the detached child.
     wait_until("M13", || {
-        process_gone(backend) && matches!(
-            std::fs::metadata(format!("/proc/{backend}")),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound
-        )
+        process_gone(backend)
+            && matches!(
+                std::fs::metadata(format!("/proc/{backend}")),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound
+            )
     })
     .await;
 }
@@ -360,7 +364,12 @@ fn live_backend_pids(env: &Env) -> Vec<u32> {
     rd.map(|entry| startup_ok(entry, "M36").path())
         .filter(|path| path.extension().and_then(|e| e.to_str()) == Some("json"))
         .map(|path| startup_ok(std::fs::read(path), "M37"))
-        .map(|raw| startup_ok(serde_json::from_slice::<ref_proto::InstanceInfo>(&raw), "M38"))
+        .map(|raw| {
+            startup_ok(
+                serde_json::from_slice::<ref_proto::InstanceInfo>(&raw),
+                "M38",
+            )
+        })
         .inspect(|info| assert!(!process_gone(info.pid), "M39"))
         .map(|info| info.pid)
         .collect()

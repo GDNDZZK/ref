@@ -364,7 +364,10 @@ async fn subscription_lifecycle_preserves_edits_until_unlink() {
 
     // Identical bytes and a qualifying 304 must not invalidate outstanding drafts.
     assert_eq!(created.subscription_edits, refreshed_304.subscription_edits);
-    assert_eq!(created.subscription_edits, refreshed_same.subscription_edits);
+    assert_eq!(
+        created.subscription_edits,
+        refreshed_same.subscription_edits
+    );
 
     // 4. Invalid JSON / non-object / 500 preserve local cache and redact URL query string from last_error.
     for bad in ["bad_json", "array", "500"] {
@@ -466,10 +469,9 @@ async fn subscription_lifecycle_preserves_edits_until_unlink() {
 
     // 7. Only explicit unlink removes the binding. Local edits preserve validators.
     let edited = r#"{"$name":"Edited Local","model":"p/local","proxy":"direct"}"#;
-    let saved: ConfigFilesInfo = serde_json::from_value(
-        call(&hub, &conn, save(&updated_meta, edited, vec![])).await,
-    )
-    .unwrap();
+    let saved: ConfigFilesInfo =
+        serde_json::from_value(call(&hub, &conn, save(&updated_meta, edited, vec![])).await)
+            .unwrap();
     assert_ne!(revision(&updated_meta), revision(&saved));
     assert_eq!(saved.parsed["model"], "p/local");
     let entry = saved.files.iter().find(|f| f.file == TEAM).unwrap();
@@ -751,7 +753,13 @@ async fn bad_registered_symlink_warns_without_blocking_list_or_delete() {
 
 fn client(hub: &Arc<ref_server::Hub>) -> Arc<ref_server::hub::Conn> {
     let conn = hello_conn(hub);
-    conn.lock().cwd = hub.opts.server_cwd.as_ref().unwrap().to_string_lossy().into_owned();
+    conn.lock().cwd = hub
+        .opts
+        .server_cwd
+        .as_ref()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
     conn
 }
 
@@ -911,7 +919,10 @@ async fn preview_is_read_only_then_save_recomputes() {
     }
     let first = preview(&info, &info.raw_text, vec![], target("model"));
     let model: ConfigResetPreview = serde_json::from_value(call(&hub, &conn, first).await).unwrap();
-    assert_eq!(ref_config::parse_jsonc(&model.raw_text).unwrap()["model"], "p/b");
+    assert_eq!(
+        ref_config::parse_jsonc(&model.raw_text).unwrap()["model"],
+        "p/b"
+    );
     let second = preview(&info, &model.raw_text, model.release_ids, target("local"));
     let local: ConfigResetPreview =
         serde_json::from_value(call(&hub, &conn, second).await).unwrap();
@@ -937,16 +948,29 @@ async fn preview_is_read_only_then_save_recomputes() {
     assert_eq!(saved.subscription_edits.as_ref().unwrap().changes.len(), 1);
     assert_ne!(revision(&info), revision(&saved));
     for client in [&conn, &other] {
-        assert!(client.out.drain().iter().all(|f| !matches!(f, ServerFrame::ConfigChanged { .. })));
+        assert!(
+            client
+                .out
+                .drain()
+                .iter()
+                .all(|f| !matches!(f, ServerFrame::ConfigChanged { .. }))
+        );
     }
     // Neither a missing file nor an out-of-band edit is a cache miss to heal with a GET.
     std::fs::write(cfg.join(TEAM), b"{\"external\":true}").unwrap();
     for req in [save(&saved, EDIT, vec![]), refresh()] {
         assert!(ref_server::api::handle(&hub, &conn, req).await.is_err());
     }
-    assert_eq!(std::fs::read(cfg.join(TEAM)).unwrap(), b"{\"external\":true}");
+    assert_eq!(
+        std::fs::read(cfg.join(TEAM)).unwrap(),
+        b"{\"external\":true}"
+    );
     std::fs::remove_file(cfg.join(TEAM)).unwrap();
-    assert!(ref_server::api::handle(&hub, &conn, refresh()).await.is_err());
+    assert!(
+        ref_server::api::handle(&hub, &conn, refresh())
+            .await
+            .is_err()
+    );
     assert!(!cfg.join(TEAM).exists());
     assert_eq!(srv.hits.load(Ordering::SeqCst), 2);
     srv.handle.abort();
@@ -985,7 +1009,11 @@ fn assert_preserved(old: &Value, current: &Value) {
 
 #[tokio::test]
 async fn conflict_keeps_effective_and_redacts() {
-    let reply = Arc::new(Mutex::new(MockResp::ok_json(B1.into(), Some("\"v1\""), None)));
+    let reply = Arc::new(Mutex::new(MockResp::ok_json(
+        B1.into(),
+        Some("\"v1\""),
+        None,
+    )));
     let source = reply.clone();
     let srv = start_http_server(Arc::new(move |_| source.lock().unwrap().clone())).await;
     let dir = temp_dir("sub-conflict");
@@ -1000,7 +1028,9 @@ async fn conflict_keeps_effective_and_redacts() {
     let previous = team_state(&cfg);
     let candidate = r#"{"retry":"remote-sentinel","model":"p/b","new":123}"#;
     *reply.lock().unwrap() = MockResp::ok_json(candidate.into(), Some("\"v2\""), None);
-    let err = ref_server::api::handle(&hub, &conn, refresh()).await.unwrap_err();
+    let err = ref_server::api::handle(&hub, &conn, refresh())
+        .await
+        .unwrap_err();
     assert_eq!(err.code, Some(ref_proto::ERR_CONFIG_CONFLICT));
     assert!(!err.message.contains("sentinel"));
     assert!(!err.message.contains("private-path"));
@@ -1031,7 +1061,9 @@ async fn conflict_keeps_effective_and_redacts() {
         MockResp::error(403, "Forbidden", "body-sentinel"),
     ] {
         *reply.lock().unwrap() = bad;
-        let err = ref_server::api::handle(&hub, &conn, refresh()).await.unwrap_err();
+        let err = ref_server::api::handle(&hub, &conn, refresh())
+            .await
+            .unwrap_err();
         assert!(!err.message.contains("sentinel"));
         let got = info(call(&hub, &conn, get_team()).await);
         assert_eq!(got.subscription_edits, conflict.subscription_edits);
@@ -1042,9 +1074,15 @@ async fn conflict_keeps_effective_and_redacts() {
     }
     let next = r#"{"retry":"newest","model":"p/c","new":456}"#;
     *reply.lock().unwrap() = MockResp::ok_json(next.into(), Some("\"v3\""), None);
-    assert!(ref_server::api::handle(&hub, &conn, refresh()).await.is_err());
+    assert!(
+        ref_server::api::handle(&hub, &conn, refresh())
+            .await
+            .is_err()
+    );
     let stale = save(&conflict, &drafted.raw_text, drafted.release_ids);
-    let err = ref_server::api::handle(&hub, &conn, stale).await.unwrap_err();
+    let err = ref_server::api::handle(&hub, &conn, stale)
+        .await
+        .unwrap_err();
     assert_eq!(err.code, Some(ref_proto::ERR_CONFIG_STALE));
     let latest = info(call(&hub, &conn, get_team()).await);
     let reset = call(&hub, &conn, reset_all(&latest)).await;
@@ -1080,7 +1118,9 @@ async fn concurrent_http() -> (
             tokio::spawn(async move {
                 if read_http_req(&mut sock).await.is_some() {
                     let (reply, wait) = tokio::sync::oneshot::channel();
-                    if tx.send(reply).is_ok() && let Ok(resp) = wait.await {
+                    if tx.send(reply).is_ok()
+                        && let Ok(resp) = wait.await
+                    {
                         respond(&mut sock, resp).await;
                     }
                 }
@@ -1091,7 +1131,10 @@ async fn concurrent_http() -> (
 }
 
 async fn arrived(rx: &mut tokio::sync::mpsc::UnboundedReceiver<Respond>) -> Respond {
-    tokio::time::timeout(TIMEOUT, rx.recv()).await.unwrap().unwrap()
+    tokio::time::timeout(TIMEOUT, rx.recv())
+        .await
+        .unwrap()
+        .unwrap()
 }
 
 fn dispatch(
@@ -1158,7 +1201,14 @@ async fn refresh_races_and_reset() {
     let request = save(&pinned, &reset.raw_text, reset.release_ids);
     let released = info(call(&hub, &conn, request).await);
     assert_ne!(revision(&pinned), revision(&released));
-    assert!(released.subscription_edits.as_ref().unwrap().changes.is_empty());
+    assert!(
+        released
+            .subscription_edits
+            .as_ref()
+            .unwrap()
+            .changes
+            .is_empty()
+    );
     let fresh = dispatch(&other, refresh());
     arrived(&mut rx).await.send(ok(r#"{"a":10}"#)).unwrap();
     let latest = info(fresh.await.unwrap().unwrap());
@@ -1246,15 +1296,13 @@ async fn reload_and_updater_read_effective() {
     opts.server_cwd = Some(work.clone());
     let (tx, mut reads) = tokio::sync::mpsc::unbounded_channel();
     opts.config_loader = Arc::new(move |cwd| {
-        let mut config = ref_config::load_in(
-            None,
-            std::slice::from_ref(&cfg),
-            Some(&work),
-            cwd,
-            &|_| None,
-        );
+        let mut config =
+            ref_config::load_in(None, std::slice::from_ref(&cfg), Some(&work), cwd, &|_| {
+                None
+            });
         let (resume, wait) = std::sync::mpsc::channel::<()>();
-        tx.send((config.proxy.clone(), config.update.clone(), resume)).unwrap();
+        tx.send((config.proxy.clone(), config.update.clone(), resume))
+            .unwrap();
         wait.recv_timeout(TIMEOUT).expect("test releases loader");
         config.update.check = UpdateCheckMode::Manual;
         config
@@ -1293,7 +1341,11 @@ async fn reload_and_updater_read_effective() {
 async fn subscription_redirect_trust_and_missing_lock_fail_closed() {
     let sink = start_http_server(Arc::new(|_| MockResp::ok_json(B2.into(), None, None))).await;
     let location = format!("{}/other-sentinel", sink.base);
-    let reply = Arc::new(Mutex::new(MockResp::ok_json(B1.into(), Some("\"v1\""), None)));
+    let reply = Arc::new(Mutex::new(MockResp::ok_json(
+        B1.into(),
+        Some("\"v1\""),
+        None,
+    )));
     let source = reply.clone();
     let srv = start_http_server(Arc::new(move |_| source.lock().unwrap().clone())).await;
     let dir = temp_dir("sub-redirect");
@@ -1313,11 +1365,15 @@ async fn subscription_redirect_trust_and_missing_lock_fail_closed() {
     let mut redirect = MockResp::error(302, "Found", "body-sentinel");
     redirect.headers.push(("Location".into(), location));
     *reply.lock().unwrap() = redirect;
-    let err = ref_server::api::handle(&hub, &conn, refresh()).await.unwrap_err();
+    let err = ref_server::api::handle(&hub, &conn, refresh())
+        .await
+        .unwrap_err();
     assert!(!err.message.contains("sentinel"));
     assert_eq!(sink.hits.load(Ordering::SeqCst), 0);
     *reply.lock().unwrap() = MockResp::ok_json(r#"{"proxy":"direct"}"#.into(), None, None);
-    let err = ref_server::api::handle(&hub, &conn, refresh()).await.unwrap_err();
+    let err = ref_server::api::handle(&hub, &conn, refresh())
+        .await
+        .unwrap_err();
     assert_eq!(err.code, Some(ref_proto::ERR_CONFIG_TRUST_REQUIRED));
     let get = Request::GetConfigFiles {
         file: Some(created.selected_file.clone()),
@@ -1325,12 +1381,21 @@ async fn subscription_redirect_trust_and_missing_lock_fail_closed() {
     };
     let held = info(call(&hub, &conn, get).await);
     assert_eq!(held.raw_text, B1);
-    assert_eq!(held.subscription_edits.as_ref().unwrap().status, EditStatus::TrustRequired);
-    let err = ref_server::api::handle(&hub, &conn, reset_all(&held)).await.unwrap_err();
+    assert_eq!(
+        held.subscription_edits.as_ref().unwrap().status,
+        EditStatus::TrustRequired
+    );
+    let err = ref_server::api::handle(&hub, &conn, reset_all(&held))
+        .await
+        .unwrap_err();
     assert_eq!(err.code, Some(ref_proto::ERR_CONFIG_TRUST_REQUIRED));
     let lock = cfg.join("subscriptions.lock");
     std::fs::remove_file(&lock).unwrap();
-    assert!(ref_server::api::handle(&hub, &conn, reset_all(&held)).await.is_err());
+    assert!(
+        ref_server::api::handle(&hub, &conn, reset_all(&held))
+            .await
+            .is_err()
+    );
     assert!(!lock.exists());
     assert_eq!(srv.hits.load(Ordering::SeqCst), 3);
     srv.handle.abort();
@@ -1347,8 +1412,13 @@ async fn create_and_initial_bind_recheck_the_file_after_http() {
     let request = arrived(&mut rx).await;
     std::fs::create_dir_all(cfg.join("profiles")).unwrap();
     std::fs::write(cfg.join(TEAM), B1).unwrap();
-    request.send(MockResp::ok_json(B2.into(), None, None)).unwrap();
-    assert_eq!(create.await.unwrap().unwrap_err().code, Some(ref_proto::ERR_CONFIG_STALE));
+    request
+        .send(MockResp::ok_json(B2.into(), None, None))
+        .unwrap();
+    assert_eq!(
+        create.await.unwrap().unwrap_err().code,
+        Some(ref_proto::ERR_CONFIG_STALE)
+    );
     let bind = Request::SetConfigSubscription {
         file: TEAM.into(),
         expected_revision: None,
@@ -1358,8 +1428,13 @@ async fn create_and_initial_bind_recheck_the_file_after_http() {
     let binding = dispatch(&hub, bind);
     let request = arrived(&mut rx).await;
     std::fs::write(cfg.join(TEAM), EDIT).unwrap();
-    request.send(MockResp::ok_json(B2.into(), None, None)).unwrap();
-    assert_eq!(binding.await.unwrap().unwrap_err().code, Some(ref_proto::ERR_CONFIG_STALE));
+    request
+        .send(MockResp::ok_json(B2.into(), None, None))
+        .unwrap();
+    assert_eq!(
+        binding.await.unwrap().unwrap_err().code,
+        Some(ref_proto::ERR_CONFIG_STALE)
+    );
     assert_eq!(std::fs::read_to_string(cfg.join(TEAM)).unwrap(), EDIT);
     assert!(!cfg.join("profiles.json").exists());
     assert!(!cfg.join("subscriptions-state.json").exists());
@@ -1429,7 +1504,10 @@ async fn create_and_initial_bind_recheck_the_file_after_http() {
         dispatch(&other, replace()).await.unwrap().unwrap();
         let before = std::fs::read(cfg.join("profiles.json")).unwrap();
         request.send(response).unwrap();
-        assert_eq!(binding.await.unwrap().unwrap_err().code, Some(ref_proto::ERR_CONFIG_STALE));
+        assert_eq!(
+            binding.await.unwrap().unwrap_err().code,
+            Some(ref_proto::ERR_CONFIG_STALE)
+        );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), EDIT);
         assert_eq!(std::fs::read(cfg.join("profiles.json")).unwrap(), before);
         assert!(!cfg.join("subscriptions-state.json").exists());
@@ -1516,7 +1594,11 @@ async fn reserved_parent_never_created() {
 #[tokio::test]
 async fn active_alias_roundtrip() {
     let srv = start_http_server(Arc::new(|_| MockResp::ok_json(B1.into(), None, None))).await;
-    for (name, external) in [("ref.json", true), ("team.json", true), ("team.json", false)] {
+    for (name, external) in [
+        ("ref.json", true),
+        ("team.json", true),
+        ("team.json", false),
+    ] {
         let dir = temp_dir("active-alias");
         let cfg = dir.join("config");
         let hub = make_hub_with_cfg_dir(&dir, &cfg);
@@ -1564,11 +1646,18 @@ async fn active_alias_roundtrip() {
             release_ids: vec![],
             cwd: None,
         };
-        assert!(ref_server::api::handle(&hub, &conn, overwrite).await.is_err());
+        assert!(
+            ref_server::api::handle(&hub, &conn, overwrite)
+                .await
+                .is_err()
+        );
         let mut ambiguous = manifest.clone();
         let mut duplicate = manifest["subscriptions"][0].clone();
         duplicate["file"] = json!(alias);
-        ambiguous["subscriptions"].as_array_mut().unwrap().push(duplicate);
+        ambiguous["subscriptions"]
+            .as_array_mut()
+            .unwrap()
+            .push(duplicate);
         std::fs::write(&path, ambiguous.to_string()).unwrap();
         let overwrite = save(&active, EDIT, vec![]);
         for req in [get_active(), overwrite] {
@@ -1659,7 +1748,10 @@ async fn delete_checks_fallback_before_mutating() {
     let err = remove().await.unwrap_err();
     assert_eq!(err.code, Some(ref_proto::ERR_CONFIG_COMMIT_UNKNOWN));
     assert_eq!(std::fs::read(cfg.join("profiles.json")).unwrap(), before);
-    assert_eq!(std::fs::read_to_string(cfg.join("second.json")).unwrap(), B2);
+    assert_eq!(
+        std::fs::read_to_string(cfg.join("second.json")).unwrap(),
+        B2
+    );
     assert_eq!(std::fs::read_to_string(cfg.join("ref.json")).unwrap(), EDIT);
     assert_eq!(srv.hits.load(Ordering::SeqCst), 1);
     srv.handle.abort();
@@ -1687,11 +1779,22 @@ async fn candidate_generation_is_a_commit_dependency() {
         let hub = make_hub_with_cfg_dir(&dir, &cfg);
         let conn = client(&hub);
         let old = info(call(&hub, &conn, create_team(&srv.base)).await);
-        let _ = call(&hub, &conn, Request::SelectConfigFile { file: TEAM.into(), cwd: None }).await;
+        let _ = call(
+            &hub,
+            &conn,
+            Request::SelectConfigFile {
+                file: TEAM.into(),
+                cwd: None,
+            },
+        )
+        .await;
         let shared = dir.join("shared");
         std::fs::create_dir(&shared).unwrap();
         let (q, parent) = match slot {
-            "external" => (shared.join("q.json").to_string_lossy().replace('\\', "/"), shared),
+            "external" => (
+                shared.join("q.json").to_string_lossy().replace('\\', "/"),
+                shared,
+            ),
             "same" => ("profiles/q.json".to_string(), cfg.join("profiles")),
             _ => ("ref.json".to_string(), cfg.clone()),
         };
@@ -1715,7 +1818,9 @@ async fn candidate_generation_is_a_commit_dependency() {
         };
         let before = disk(&cfg);
         let pending = hold_parent(&parent);
-        let err = ref_server::api::handle(&hub, &conn, remove()).await.unwrap_err();
+        let err = ref_server::api::handle(&hub, &conn, remove())
+            .await
+            .unwrap_err();
         assert_eq!(err.code, Some(ref_proto::ERR_CONFIG_UNAVAILABLE), "{slot}");
         drop(pending);
         assert!(before == disk(&cfg));
@@ -1755,7 +1860,9 @@ async fn candidate_generation_is_a_commit_dependency() {
     };
     let (left, right) = tokio::time::timeout(TIMEOUT, async {
         tokio::join!(dispatch(&a, select(1)), dispatch(&b, select(0)))
-    }).await.unwrap();
+    })
+    .await
+    .unwrap();
     for (result, target) in [(left, &targets[1]), (right, &targets[0])] {
         let view = info(result.unwrap().unwrap());
         assert_eq!(&view.selected_file, target);
@@ -1793,16 +1900,27 @@ async fn unselected_shared_entry_never_expands() {
     let pending = hold_parent(&shared);
     let uncommitted = json!({"$name":"sentinel-label", "model":"p/sentinel-model"});
     std::fs::write(&path, uncommitted.to_string()).unwrap();
-    let other = || Request::GetConfigFiles { file: Some("other.json".into()), cwd: None };
+    let other = || Request::GetConfigFiles {
+        file: Some("other.json".into()),
+        cwd: None,
+    };
     let listed = call(&hub, &conn, other()).await;
     assert!(!listed.to_string().contains("sentinel"));
     let safe = info(listed);
     assert_eq!(safe.raw_text, B1);
     assert_eq!(safe.files.len(), 1);
     assert_eq!(safe.files[0].file, "other.json");
-    assert!(safe.warnings.iter().any(|w| w == "Config profile unavailable."));
+    assert!(
+        safe.warnings
+            .iter()
+            .any(|w| w == "Config profile unavailable.")
+    );
     assert!(safe.warnings.iter().all(|w| !w.contains(&external)));
-    assert!(ref_server::api::handle(&hub, &conn, get_active()).await.is_err());
+    assert!(
+        ref_server::api::handle(&hub, &conn, get_active())
+            .await
+            .is_err()
+    );
     std::fs::write(&path, B2).unwrap();
     drop(pending);
     let released = info(call(&hub, &conn, other()).await);
@@ -1811,10 +1929,17 @@ async fn unselected_shared_entry_never_expands() {
     assert_eq!(info(call(&hub, &conn, get_active()).await).raw_text, B2);
 
     // The override indicator is derived only from a verified row too.
-    std::fs::write(cfg.join("profiles.json"), json!({"files":[external]}).to_string()).unwrap();
+    std::fs::write(
+        cfg.join("profiles.json"),
+        json!({"files":[external]}).to_string(),
+    )
+    .unwrap();
     let pending = hold_parent(&cfg);
     std::fs::write(cfg.join("ref.jsonc"), uncommitted.to_string()).unwrap();
-    let selected = || Request::GetConfigFiles { file: Some(external.clone()), cwd: None };
+    let selected = || Request::GetConfigFiles {
+        file: Some(external.clone()),
+        cwd: None,
+    };
     let held = call(&hub, &conn, selected()).await;
     assert!(!held.to_string().contains("sentinel"));
     assert!(!info(held).has_jsonc_override);
@@ -1858,24 +1983,43 @@ async fn readonly_external_can_unlink() {
         }
         std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o555)).unwrap();
         let before = path.metadata().unwrap();
-        let get = || Request::GetConfigFiles { file: Some(file.clone()), cwd: None };
+        let get = || Request::GetConfigFiles {
+            file: Some(file.clone()),
+            cwd: None,
+        };
         let migrated = info(call(&hub, &conn, get()).await);
-        assert_eq!(migrated.subscription_edits.as_ref().unwrap().status, EditStatus::Ready);
+        assert_eq!(
+            migrated.subscription_edits.as_ref().unwrap().status,
+            EditStatus::Ready
+        );
         assert_ne!(revision(&initial), revision(&migrated));
         assert!(rows()[&file]["etag"].is_null());
-        assert_eq!(path.metadata().unwrap().modified().unwrap(), before.modified().unwrap());
+        assert_eq!(
+            path.metadata().unwrap().modified().unwrap(),
+            before.modified().unwrap()
+        );
         let unlink = |rev| Request::SetConfigSubscription {
-            file: file.clone(), expected_revision: rev, subscription: None, cwd: None,
+            file: file.clone(),
+            expected_revision: rev,
+            subscription: None,
+            cwd: None,
         };
         let stale = unlink(Some(revision(&initial)));
-        let err = ref_server::api::handle(&hub, &conn, stale).await.unwrap_err();
+        let err = ref_server::api::handle(&hub, &conn, stale)
+            .await
+            .unwrap_err();
         assert_eq!(err.code, Some(ref_proto::ERR_CONFIG_STALE));
         std::fs::write(&path, EDIT).unwrap();
         let drift = info(call(&hub, &conn, get()).await);
-        assert_eq!(drift.subscription_edits.as_ref().unwrap().status, EditStatus::Drift);
+        assert_eq!(
+            drift.subscription_edits.as_ref().unwrap().status,
+            EditStatus::Drift
+        );
         let prior = std::fs::read(&state).unwrap();
         for rev in [None, Some(revision(&initial)), Some(revision(&migrated))] {
-            let err = ref_server::api::handle(&hub, &conn, unlink(rev)).await.unwrap_err();
+            let err = ref_server::api::handle(&hub, &conn, unlink(rev))
+                .await
+                .unwrap_err();
             assert_eq!(err.code, Some(ref_proto::ERR_CONFIG_STALE));
             assert_eq!(std::fs::read(&state).unwrap(), prior);
         }
@@ -1883,10 +2027,16 @@ async fn readonly_external_can_unlink() {
         assert_eq!(view.selected_file, file);
         assert_eq!(view.raw_text, EDIT);
         assert!(view.subscription_edits.is_none());
-        assert!(view.files.iter().any(|f| f.file == file && f.is_external && f.subscription.is_none()));
+        assert!(
+            view.files
+                .iter()
+                .any(|f| f.file == file && f.is_external && f.subscription.is_none())
+        );
         assert!(rows().get(file.as_str()).is_none());
         let delete = Request::DeleteConfigFile {
-            file: file.clone(), expected_revision: None, cwd: None,
+            file: file.clone(),
+            expected_revision: None,
+            cwd: None,
         };
         let removed = info(call(&hub, &conn, delete).await);
         assert!(!removed.files.iter().any(|f| f.file == file));
@@ -1974,7 +2124,8 @@ async fn unsafe_effective_never_loaded() {
                 let fd = libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC);
                 assert!(fd >= 0, "{}", std::io::Error::last_os_error());
                 let file = fs::File::from_raw_fd(fd);
-                let wd = libc::inotify_add_watch(fd, path.as_ptr(), libc::IN_OPEN | libc::IN_ACCESS);
+                let wd =
+                    libc::inotify_add_watch(fd, path.as_ptr(), libc::IN_OPEN | libc::IN_ACCESS);
                 assert!(wd >= 0, "{}", std::io::Error::last_os_error());
                 (file, wd)
             }
@@ -1997,7 +2148,12 @@ async fn unsafe_effective_never_loaded() {
                 assert!(n > 0 && n.is_multiple_of(size));
                 for bytes in buffer[..n].chunks_exact(size) {
                     // SAFETY: one complete header, not necessarily aligned.
-                    let event = unsafe { bytes.as_ptr().cast::<libc::inotify_event>().read_unaligned() };
+                    let event = unsafe {
+                        bytes
+                            .as_ptr()
+                            .cast::<libc::inotify_event>()
+                            .read_unaligned()
+                    };
                     assert_eq!(event.len, 0);
                     assert_eq!(event.wd, watch.1);
                     assert!(matches!(event.mask, libc::IN_OPEN | libc::IN_ACCESS));
@@ -2011,7 +2167,12 @@ async fn unsafe_effective_never_loaded() {
         let home = std::env::current_dir().unwrap();
         let scratch = dunce::canonicalize(env!("CARGO_TARGET_TMPDIR")).unwrap();
         assert!(dunce::canonicalize(&home).unwrap().starts_with(scratch));
-        assert!(home.file_name().unwrap().to_string_lossy().starts_with("ref-test-explicit-"));
+        assert!(
+            home.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("ref-test-explicit-")
+        );
         fs::create_dir(home.join(".git")).unwrap();
         fs::write(home.join("clean.json"), "{}").unwrap();
         let work = home.join("work");
@@ -2025,13 +2186,18 @@ async fn unsafe_effective_never_loaded() {
         fs::write(&plain, contents).unwrap();
         fs::write(work.join("first"), r#"{"model":"p/c","small_model":"p/c"}"#).unwrap();
         if case == "reserved" {
-            fs::write(work.join(".ref-subscriptions.fixture"), r#"{"model":"p/b"}"#).unwrap();
+            fs::write(
+                work.join(".ref-subscriptions.fixture"),
+                r#"{"model":"p/b"}"#,
+            )
+            .unwrap();
         }
         let cfg = home.join("xdg/ref");
         let path = cfg.join("ref.jsonc");
         let srv = start_http_server(Arc::new(|_| {
             MockResp::ok_json(r#"{"model":"p/b"}"#.into(), None, None)
-        })).await;
+        }))
+        .await;
         let mut opts = ref_server::HubOptions::new(home.join("data"));
         opts.config_dir = Some(cfg.clone());
         opts.home = Some(home.clone());
@@ -2044,11 +2210,17 @@ async fn unsafe_effective_never_loaded() {
             "provider":{"p":{"api":"chat", "models":{"a":{},"b":{},"c":{}}}}
         });
         let save_team = Request::SaveConfigFile {
-            file: TEAM.into(), content: team.to_string(), expected_revision: None,
-            release_ids: vec![], cwd: None,
+            file: TEAM.into(),
+            content: team.to_string(),
+            expected_revision: None,
+            release_ids: vec![],
+            cwd: None,
         };
         let _ = call(&hub, &conn, save_team).await;
-        let select = Request::SelectConfigFile { file: TEAM.into(), cwd: None };
+        let select = Request::SelectConfigFile {
+            file: TEAM.into(),
+            cwd: None,
+        };
         let _ = call(&hub, &conn, select).await;
         // A reserved explicit name cannot have a successful checked load.
         // Only this negative control needs its old session before binding.
@@ -2058,7 +2230,10 @@ async fn unsafe_effective_never_loaded() {
             None
         };
         let created = info(call(&hub, &conn, create_at(&srv.base, "ref.jsonc")).await);
-        assert_eq!(created.subscription_edits.unwrap().status, EditStatus::Ready);
+        assert_eq!(
+            created.subscription_edits.unwrap().status,
+            EditStatus::Ready
+        );
         let mut manifest = ref_config::load_profiles_manifest(&cfg).unwrap().unwrap();
         assert_eq!(manifest.active.as_deref(), Some(TEAM));
         assert_eq!(manifest.subscriptions.len(), 1);
@@ -2117,7 +2292,9 @@ async fn unsafe_effective_never_loaded() {
                 Request::McpStatus { cwd: None },
                 create_at(&srv.base, "new.json"),
             ] {
-                let err = ref_server::api::handle(&hub, &conn, request).await.unwrap_err();
+                let err = ref_server::api::handle(&hub, &conn, request)
+                    .await
+                    .unwrap_err();
                 #[cfg(target_os = "linux")]
                 check_note(&watch, false);
                 assert!(!err.message.contains("sentinel") && !err.message.contains("fixture-note"));
@@ -2125,7 +2302,11 @@ async fn unsafe_effective_never_loaded() {
                 assert_eq!(live.info().model.key(), model);
                 assert_eq!(hub.mcp.status(&prior), mcp);
                 let frames = conn.out.drain();
-                assert!(!frames.iter().any(|f| matches!(f, ServerFrame::ConfigChanged { .. })));
+                assert!(
+                    !frames
+                        .iter()
+                        .any(|f| matches!(f, ServerFrame::ConfigChanged { .. }))
+                );
                 assert!(!cfg.join("new.json").exists());
                 assert_eq!(srv.hits.load(Ordering::SeqCst), 1);
             }
@@ -2135,7 +2316,8 @@ async fn unsafe_effective_never_loaded() {
             denied().await;
         } else if case.starts_with("plain-") {
             let get = Request::GetConfigFiles {
-                file: Some(plain.to_str().unwrap().into()), cwd: None,
+                file: Some(plain.to_str().unwrap().into()),
+                cwd: None,
             };
             assert!(ref_server::api::handle(&hub, &conn, get).await.is_err());
             if case == "plain-absolute" {
@@ -2182,7 +2364,11 @@ async fn unsafe_effective_never_loaded() {
             fs::write(&path, substitute).unwrap();
             let _ = call(&hub, &conn, Request::ReloadConfig { cwd: None }).await;
             let frames = conn.out.drain();
-            assert!(frames.iter().any(|f| matches!(f, ServerFrame::ConfigChanged { .. })));
+            assert!(
+                frames
+                    .iter()
+                    .any(|f| matches!(f, ServerFrame::ConfigChanged { .. }))
+            );
             let status = call(&hub, &conn, Request::McpStatus { cwd: None }).await;
             assert_eq!(status["servers"], json!(mcp));
             assert_eq!(live.lock().cfg.model.as_ref().unwrap().key(), model);
@@ -2215,9 +2401,19 @@ async fn unsafe_effective_never_loaded() {
     #[cfg(not(target_os = "linux"))]
     eprintln!("T3 expansion access unverified: no inotify on this platform");
     for case in [
-        "control", "absolute", "relative", "both", "home",
-        "plain-absolute", "plain-relative", "plain-both", "plain-home", "plain-repeat",
-        "managed-first", "managed-last", "reserved",
+        "control",
+        "absolute",
+        "relative",
+        "both",
+        "home",
+        "plain-absolute",
+        "plain-relative",
+        "plain-both",
+        "plain-home",
+        "plain-repeat",
+        "managed-first",
+        "managed-last",
+        "reserved",
     ] {
         // Windows home discovery uses the user profile API, not HOME.
         if cfg!(windows) && matches!(case, "home" | "plain-home") {
@@ -2226,8 +2422,10 @@ async fn unsafe_effective_never_loaded() {
         let home = dunce::canonicalize(temp_dir("explicit")).unwrap();
         let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
         cmd.args(["--exact", "unsafe_effective_never_loaded"])
-            .current_dir(&home).env_clear()
-            .env(CASE, case).env("HOME", &home)
+            .current_dir(&home)
+            .env_clear()
+            .env(CASE, case)
+            .env("HOME", &home)
             .env("XDG_CONFIG_HOME", home.join("xdg"));
         #[cfg(windows)]
         if let Some(system) = std::env::var_os("SystemRoot") {
@@ -2237,18 +2435,46 @@ async fn unsafe_effective_never_loaded() {
         let plain = "work/override";
         match case {
             "control" => {}
-            "absolute" => { cmd.env("REF_CONFIG", home.join(bound)); }
-            "relative" => { cmd.env("OPENCODE_CONFIG", bound); }
-            "both" => { cmd.env("OPENCODE_CONFIG", "clean.json").env("REF_CONFIG", bound); }
-            "home" => { cmd.env("REF_CONFIG", "~/xdg/ref/ref.jsonc"); }
-            "plain-absolute" => { cmd.env("REF_CONFIG", home.join(plain)); }
-            "plain-relative" => { cmd.env("OPENCODE_CONFIG", plain); }
-            "plain-both" => { cmd.env("OPENCODE_CONFIG", "work/first").env("REF_CONFIG", plain); }
-            "plain-home" => { cmd.env("REF_CONFIG", "~/work/override"); }
-            "plain-repeat" => { cmd.env("OPENCODE_CONFIG", plain).env("REF_CONFIG", plain); }
-            "managed-first" => { cmd.env("OPENCODE_CONFIG", bound).env("REF_CONFIG", "work/first"); }
-            "managed-last" => { cmd.env("OPENCODE_CONFIG", "work/first").env("REF_CONFIG", bound); }
-            "reserved" => { cmd.env("REF_CONFIG", "work/.ref-subscriptions.fixture"); }
+            "absolute" => {
+                cmd.env("REF_CONFIG", home.join(bound));
+            }
+            "relative" => {
+                cmd.env("OPENCODE_CONFIG", bound);
+            }
+            "both" => {
+                cmd.env("OPENCODE_CONFIG", "clean.json")
+                    .env("REF_CONFIG", bound);
+            }
+            "home" => {
+                cmd.env("REF_CONFIG", "~/xdg/ref/ref.jsonc");
+            }
+            "plain-absolute" => {
+                cmd.env("REF_CONFIG", home.join(plain));
+            }
+            "plain-relative" => {
+                cmd.env("OPENCODE_CONFIG", plain);
+            }
+            "plain-both" => {
+                cmd.env("OPENCODE_CONFIG", "work/first")
+                    .env("REF_CONFIG", plain);
+            }
+            "plain-home" => {
+                cmd.env("REF_CONFIG", "~/work/override");
+            }
+            "plain-repeat" => {
+                cmd.env("OPENCODE_CONFIG", plain).env("REF_CONFIG", plain);
+            }
+            "managed-first" => {
+                cmd.env("OPENCODE_CONFIG", bound)
+                    .env("REF_CONFIG", "work/first");
+            }
+            "managed-last" => {
+                cmd.env("OPENCODE_CONFIG", "work/first")
+                    .env("REF_CONFIG", bound);
+            }
+            "reserved" => {
+                cmd.env("REF_CONFIG", "work/.ref-subscriptions.fixture");
+            }
             _ => unreachable!(),
         }
         let mut child = cmd.spawn().unwrap();
@@ -2335,7 +2561,11 @@ async fn unsafe_effective_never_loaded() {
         std::fs::remove_file(&path).unwrap();
     }
     let frames = conn.out.drain();
-    assert!(!frames.iter().any(|f| matches!(f, ServerFrame::ConfigChanged { .. })));
+    assert!(
+        !frames
+            .iter()
+            .any(|f| matches!(f, ServerFrame::ConfigChanged { .. }))
+    );
 
     // With explicit active, the missing second default is no longer a layer.
     let select = Request::SelectConfigFile {
@@ -2356,7 +2586,11 @@ async fn unsafe_effective_never_loaded() {
     assert_eq!(reads.load(Ordering::SeqCst), before);
     assert_eq!(srv.hits.load(Ordering::SeqCst), 3);
     let frames = conn.out.drain();
-    assert!(!frames.iter().any(|f| matches!(f, ServerFrame::ConfigChanged { .. })));
+    assert!(
+        !frames
+            .iter()
+            .any(|f| matches!(f, ServerFrame::ConfigChanged { .. }))
+    );
     srv.handle.abort();
 }
 
@@ -2395,7 +2629,9 @@ async fn trust_and_permission_replay() {
         ),
     ] {
         *body.lock().unwrap() = candidate;
-        let err = ref_server::api::handle(&hub, &conn, refresh()).await.unwrap_err();
+        let err = ref_server::api::handle(&hub, &conn, refresh())
+            .await
+            .unwrap_err();
         assert_eq!(err.code, Some(code));
         assert!(!err.message.contains("sentinel"));
         let view = info(call(&hub, &conn, get_team()).await);
@@ -2420,7 +2656,9 @@ async fn trust_and_permission_replay() {
         );
         if expected == EditStatus::TrustRequired {
             let before = disk(&cfg);
-            let err = ref_server::api::handle(&hub, &conn, reset_all(&view)).await.unwrap_err();
+            let err = ref_server::api::handle(&hub, &conn, reset_all(&view))
+                .await
+                .unwrap_err();
             assert_eq!(err.code, Some(code));
             assert!(before == disk(&cfg));
         }
@@ -2462,7 +2700,14 @@ impl MergeSample {
         let mut hypothetical = next.clone();
         edit(&mut draft);
         edit(&mut hypothetical);
-        Self { tag, base, draft, next, hypothetical, path }
+        Self {
+            tag,
+            base,
+            draft,
+            next,
+            hypothetical,
+            path,
+        }
     }
 }
 
@@ -2474,17 +2719,39 @@ fn load_sample(cfg: &std::path::Path, work: &std::path::Path) -> Config {
 
 fn control_profile(cfg: &std::path::Path, effective: &Value) {
     std::fs::create_dir_all(cfg.join("profiles")).unwrap();
-    std::fs::write(cfg.join("profiles.json"), json!({"active":TEAM}).to_string()).unwrap();
+    std::fs::write(
+        cfg.join("profiles.json"),
+        json!({"active":TEAM}).to_string(),
+    )
+    .unwrap();
     std::fs::write(cfg.join(TEAM), effective.to_string()).unwrap();
 }
 
 fn assert_private(message: &str) {
     for hidden in [
-        "SYNTHETIC", "private-key", "private-path", "127.0.0.1", "://", "/", "\\",
-        "creatable", "spawn", "permission", "delay", "prompt", "description", "note",
-        "instructions", "hidden", "body", "model",
+        "SYNTHETIC",
+        "private-key",
+        "private-path",
+        "127.0.0.1",
+        "://",
+        "/",
+        "\\",
+        "creatable",
+        "spawn",
+        "permission",
+        "delay",
+        "prompt",
+        "description",
+        "note",
+        "instructions",
+        "hidden",
+        "body",
+        "model",
     ] {
-        assert!(!message.contains(hidden), "configuration error exposed private data");
+        assert!(
+            !message.contains(hidden),
+            "configuration error exposed private data"
+        );
     }
 }
 
@@ -2503,11 +2770,20 @@ async fn rejected(
 }
 
 fn no_config_change(conn: &ref_server::hub::Conn) {
-    assert!(!conn.out.drain().iter().any(|f| matches!(f, ServerFrame::ConfigChanged { .. })));
+    assert!(
+        !conn
+            .out
+            .drain()
+            .iter()
+            .any(|f| matches!(f, ServerFrame::ConfigChanged { .. }))
+    );
 }
 
 fn items(ids: Vec<String>) -> ResetTarget {
-    ResetTarget::Items { ids, draft_paths: vec![] }
+    ResetTarget::Items {
+        ids,
+        draft_paths: vec![],
+    }
 }
 
 fn digest(bytes: &[u8]) -> String {
@@ -2526,22 +2802,38 @@ async fn check_candidate(
 
     let tag = sample.tag;
     let trust = expected == EditStatus::TrustRequired;
-    let code = if trust { ERR_CONFIG_TRUST_REQUIRED } else { ERR_CONFIG_CONFLICT };
+    let code = if trust {
+        ERR_CONFIG_TRUST_REQUIRED
+    } else {
+        ERR_CONFIG_CONFLICT
+    };
     let next = sample.next.to_string();
     let reply = Arc::new(Mutex::new(MockResp::ok_json(
-        sample.base.to_string(), Some(OLD_TAG), Some(OLD_DATE),
+        sample.base.to_string(),
+        Some(OLD_TAG),
+        Some(OLD_DATE),
     )));
     let source = reply.clone();
     let srv = start_http_server(Arc::new(move |_| source.lock().unwrap().clone())).await;
     let conn = client(hub);
     let initial = info(call(hub, &conn, create_team(&srv.base)).await);
-    assert!(initial.subscription_edits.as_ref().unwrap().changes.is_empty());
+    assert!(
+        initial
+            .subscription_edits
+            .as_ref()
+            .unwrap()
+            .changes
+            .is_empty()
+    );
     if tag == "R2" {
         // Let the store create the private directory first. Keep the same
         // lower layer from before activation through both refreshes and Save.
         std::fs::write(cfg.join("opencode.json"), COMPAT_LAYER).unwrap();
     }
-    let select = Request::SelectConfigFile { file: TEAM.into(), cwd: None };
+    let select = Request::SelectConfigFile {
+        file: TEAM.into(),
+        cwd: None,
+    };
     let _ = call(hub, &conn, select).await;
     let req = save(&initial, &sample.draft.to_string(), vec![]);
     let saved = info(call(hub, &conn, req).await);
@@ -2595,7 +2887,10 @@ async fn check_candidate(
         assert_private(state["last_error"].as_str().unwrap());
         let record = &state["record"];
         assert_eq!(record["trust_required"], trust);
-        assert_eq!(record["blocked"], if trust { json!([]) } else { json!(ids) });
+        assert_eq!(
+            record["blocked"],
+            if trust { json!([]) } else { json!(ids) }
+        );
         let candidate = &record["candidate"];
         assert!(candidate["raw"] == next);
         assert_eq!(candidate["sha256"], digest(next.as_bytes()));
@@ -2604,7 +2899,10 @@ async fn check_candidate(
         let request = srv.recorded.lock().unwrap()[attempt].clone();
         let header = |key: &str| request.headers.get(key).map(String::as_str);
         assert_eq!(header("if-none-match"), (attempt == 1).then_some(OLD_TAG));
-        assert_eq!(header("if-modified-since"), (attempt == 1).then_some(OLD_DATE));
+        assert_eq!(
+            header("if-modified-since"),
+            (attempt == 1).then_some(OLD_DATE)
+        );
         no_config_change(&conn);
         no_config_change(&observer);
     }
@@ -2614,7 +2912,10 @@ async fn check_candidate(
     for req in [reset_all(&saved), save(&saved, &next, ids.clone())] {
         rejected(hub, &conn, req, ERR_CONFIG_STALE, tag).await;
     }
-    for req in [save(&held, &held.raw_text, vec![]), save(&held, &next, vec![])] {
+    for req in [
+        save(&held, &held.raw_text, vec![]),
+        save(&held, &next, vec![]),
+    ] {
         rejected(hub, &conn, req, code, tag).await;
     }
     let target = preview(&held, &held.raw_text, vec![], items(ids.clone()));
@@ -2694,25 +2995,34 @@ async fn conditional_agent_permissions_survive_refresh() {
 
     for sample in [
         MergeSample::new(
-            "A1", json!({}), json!({"agent":{"a":{"creatable":true}}}),
-            &["mode", "a", "creatable"], |v| v["mode"]["a"]["creatable"] = json!(false),
+            "A1",
+            json!({}),
+            json!({"agent":{"a":{"creatable":true}}}),
+            &["mode", "a", "creatable"],
+            |v| v["mode"]["a"]["creatable"] = json!(false),
         ),
         MergeSample::new(
-            "A2", json!({"agent":{"a":{"spawn":true}}}),
+            "A2",
+            json!({"agent":{"a":{"spawn":true}}}),
             json!({"agent":{"a":{"spawn":true}},"mode":{"a":{"can_spawn":true}}}),
-            &["agent", "a", "spawn"], |v| {
+            &["agent", "a", "spawn"],
+            |v| {
                 v["agent"]["a"].as_object_mut().unwrap().remove("spawn");
             },
         ),
         MergeSample::new(
-            "A3", json!({"mode":{"plan":{"disable":true}},"agent":{"plan":{}}}),
-            json!({"agent":{"plan":{}}}), &["permission"],
+            "A3",
+            json!({"mode":{"plan":{"disable":true}},"agent":{"plan":{}}}),
+            json!({"agent":{"plan":{}}}),
+            &["permission"],
             |v| v["permission"] = json!({"edit":"deny"}),
         ),
         MergeSample::new(
-            "A4", json!({"agent":{"a":{}}}),
+            "A4",
+            json!({"agent":{"a":{}}}),
             json!({"agent":{"a":{}},"mode":{"a":{"disable":true}}}),
-            &["mode", "a", "delay"], |v| v["mode"]["a"]["delay"] = json!(5),
+            &["mode", "a", "delay"],
+            |v| v["mode"]["a"]["delay"] = json!(5),
         ),
     ] {
         let dir = dunce::canonicalize(temp_dir(sample.tag)).unwrap();
@@ -2787,7 +3097,11 @@ fn route_sample(tag: &'static str, p: &Mock, q: &Mock) -> MergeSample {
         "R4" | "R4-literal" => {
             let mut next = base.clone();
             next["model"] = json!("q/m");
-            let text = if tag == "R4" { "{env:REF_TEST_SYNTHETIC_72E9}" } else { MARKER };
+            let text = if tag == "R4" {
+                "{env:REF_TEST_SYNTHETIC_72E9}"
+            } else {
+                MARKER
+            };
             MergeSample::new(tag, base, next, &["agent", "a", "description"], |v| {
                 v["agent"]["a"]["description"] = json!(text);
             })
@@ -2868,7 +3182,11 @@ impl Receivers {
         } else {
             session(hub, work, MAIN_SESSION, BUILD).await
         };
-        let agent = if tag == "R5" && hypothetical { "a" } else { BUILD };
+        let agent = if tag == "R5" && hypothetical {
+            "a"
+        } else {
+            BUILD
+        };
         assert_eq!(parent.info().agent, agent, "{tag}");
         assert_eq!(parent.info().model.key(), model, "{tag}");
         let loaded = parent.lock().cfg.clone();
@@ -2882,13 +3200,22 @@ impl Receivers {
         self.spawn.store(tag == "R1", Ordering::SeqCst);
         prompt(hub, &parent, "perform the task");
         wait_idle(&parent).await;
-        assert!(parent.info().last_error.is_none(), "{tag}: failed parent request");
+        assert!(
+            parent.info().last_error.is_none(),
+            "{tag}: failed parent request"
+        );
         if tag == "R1" {
             wait_until("inheriting child", TIMEOUT, || {
-                hub.infos().iter().any(|i| i.parent.as_ref() == Some(&parent.id))
+                hub.infos()
+                    .iter()
+                    .any(|i| i.parent.as_ref() == Some(&parent.id))
             })
             .await;
-            let child = hub.sessions().into_iter().find(|s| s.id != parent.id).unwrap();
+            let child = hub
+                .sessions()
+                .into_iter()
+                .find(|s| s.id != parent.id)
+                .unwrap();
             wait_idle(&child).await;
             let info = child.info();
             assert_eq!(info.agent, "a");
@@ -2911,7 +3238,11 @@ impl Receivers {
             .collect();
         assert_eq!(marked.len(), 1, "{tag}: missing or duplicated system data");
         let body = marked[0];
-        let expected = if tag == "R3" && !hypothetical { "u" } else { "m" };
+        let expected = if tag == "R3" && !hypothetical {
+            "u"
+        } else {
+            "m"
+        };
         assert!(body["model"] == expected, "{tag}: wrong wire model");
         let messages = body["messages"].as_array().unwrap();
         if tag == "R1" {
@@ -2982,7 +3313,9 @@ async fn rc11_subscription_migration_starts_without_pins() {
     // had a saved parent Put, and migration must not synthesize one.
     let raw = "{\n  \"agent\": {\"z\": {\"can_spawn\": true, \"spawn\": false}}\n}\n";
     let reply = Arc::new(Mutex::new(MockResp::ok_json(
-        raw.into(), Some(OLD_TAG), Some(OLD_DATE),
+        raw.into(),
+        Some(OLD_TAG),
+        Some(OLD_DATE),
     )));
     let source = reply.clone();
     let srv = start_http_server(Arc::new(move |_| source.lock().unwrap().clone())).await;
@@ -2991,7 +3324,10 @@ async fn rc11_subscription_migration_starts_without_pins() {
     let hub = make_hub_with_cfg_dir(&dir, &cfg);
     let conn = client(&hub);
     let _ = call(&hub, &conn, create_team(&srv.base)).await;
-    let select = Request::SelectConfigFile { file: TEAM.into(), cwd: None };
+    let select = Request::SelectConfigFile {
+        file: TEAM.into(),
+        cwd: None,
+    };
     let _ = call(&hub, &conn, select).await;
     let state_path = cfg.join("subscriptions-state.json");
     let file = cfg.join(TEAM);
@@ -3032,7 +3368,10 @@ async fn rc11_subscription_migration_starts_without_pins() {
     let state = team_state(&cfg);
     assert_eq!(state["record"]["base"], raw);
     assert_eq!(state["record"]["patch"], json!([]));
-    assert_eq!(state["record"]["effective_sha256"], legacy["content_sha256"]);
+    assert_eq!(
+        state["record"]["effective_sha256"],
+        legacy["content_sha256"]
+    );
     assert_eq!(state["content_sha256"], legacy["content_sha256"]);
     assert!(state["etag"].is_null() && state["last_modified"].is_null());
     assert!(state["last_error"].is_null());

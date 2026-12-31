@@ -117,7 +117,10 @@ pub(crate) enum ParentPrivacy {
 
 impl ParentPrivacy {
     fn require_private(self) -> Result<()> {
-        ensure!(matches!(self, Self::Private), "update handoff is not private");
+        ensure!(
+            matches!(self, Self::Private),
+            "update handoff is not private"
+        );
         Ok(())
     }
 }
@@ -210,10 +213,17 @@ unsafe fn private_acl(owner: PSID, acl: *mut ACL, user: &str) -> Result<ParentPr
             // Bound the fixed SID header before reading its variable tail count.
             const START: usize = offset_of!(ACCESS_ALLOWED_ACE, SidStart);
             const HEADER: usize = offset_of!(SID, SubAuthority);
-            let tail = size.checked_sub(START + HEADER).context("invalid handoff SID")?;
+            let tail = size
+                .checked_sub(START + HEADER)
+                .context("invalid handoff SID")?;
             let sid = entry.byte_add(START);
-            let count = *sid.byte_add(offset_of!(SID, SubAuthorityCount)).cast::<u8>();
-            ensure!(usize::from(count) <= tail / size_of::<u32>(), "invalid handoff SID");
+            let count = *sid
+                .byte_add(offset_of!(SID, SubAuthorityCount))
+                .cast::<u8>();
+            ensure!(
+                usize::from(count) <= tail / size_of::<u32>(),
+                "invalid handoff SID"
+            );
 
             let inherit_only = u32::from(header.AceFlags) & INHERIT_ONLY_ACE != 0;
             if !trusted(sid, inherit_only)? {
@@ -658,10 +668,25 @@ mod tests {
         // SAFETY: all fixtures are in memory; both pointers borrow this descriptor.
         unsafe {
             ok(ConvertStringSecurityDescriptorToSecurityDescriptorA(
-                input.as_ptr().cast(), SDDL_REVISION_1, &mut descriptor, null_mut(),
-            )).unwrap();
-            ok(GetSecurityDescriptorOwner(descriptor, &mut owner, &mut defaulted)).unwrap();
-            ok(GetSecurityDescriptorDacl(descriptor, &mut present, &mut acl, &mut defaulted)).unwrap();
+                input.as_ptr().cast(),
+                SDDL_REVISION_1,
+                &mut descriptor,
+                null_mut(),
+            ))
+            .unwrap();
+            ok(GetSecurityDescriptorOwner(
+                descriptor,
+                &mut owner,
+                &mut defaulted,
+            ))
+            .unwrap();
+            ok(GetSecurityDescriptorDacl(
+                descriptor,
+                &mut present,
+                &mut acl,
+                &mut defaulted,
+            ))
+            .unwrap();
             assert!(present != 0 && !acl.is_null());
             check(owner, acl);
             assert!(LocalFree(descriptor).is_null());
@@ -679,20 +704,26 @@ mod tests {
                 format!("(A;;GR;;;WD){user}"),
                 format!("{user}(A;;GW;;;{USER})(A;;FA;;;{SERVICE})(A;OICIIO;FA;;;CO)"),
             ] {
-                with_acl(&format!("O:{owner}D:P(A;;FA;;;SY){grants}"), |owner, acl| {
-                    let privacy = unsafe { private_acl(owner, acl, USER) }.unwrap();
-                    assert!(matches!(&privacy, ParentPrivacy::OtherAllow(u) if u == USER));
-                    assert!(privacy.require_private().is_err());
-                });
+                with_acl(
+                    &format!("O:{owner}D:P(A;;FA;;;SY){grants}"),
+                    |owner, acl| {
+                        let privacy = unsafe { private_acl(owner, acl, USER) }.unwrap();
+                        assert!(matches!(&privacy, ParentPrivacy::OtherAllow(u) if u == USER));
+                        assert!(privacy.require_private().is_err());
+                    },
+                );
             }
         }
 
-        with_acl(&format!("O:{USER}D:P{user}(A;;FA;;;BA)(A;OICIIO;FA;;;CO)"), |owner, acl| {
-            let privacy = unsafe { private_acl(owner, acl, USER) }.unwrap();
-            assert!(matches!(privacy, ParentPrivacy::Private));
-            privacy.require_private().unwrap();
-            assert!(unsafe { private_acl(owner, null_mut(), USER) }.is_err());
-        });
+        with_acl(
+            &format!("O:{USER}D:P{user}(A;;FA;;;BA)(A;OICIIO;FA;;;CO)"),
+            |owner, acl| {
+                let privacy = unsafe { private_acl(owner, acl, USER) }.unwrap();
+                assert!(matches!(privacy, ParentPrivacy::Private));
+                privacy.require_private().unwrap();
+                assert!(unsafe { private_acl(owner, null_mut(), USER) }.is_err());
+            },
+        );
         for sddl in [
             format!("O:{SERVICE}D:P{user}(A;;GR;;;WD)"),
             format!("O:WDD:P{user}(A;;GR;;;WD)"),

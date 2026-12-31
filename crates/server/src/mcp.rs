@@ -5,10 +5,10 @@ use ref_config::{Config, McpConfig, ProxyConfig};
 use ref_mcp::{McpClient, McpTool, ServerConfig, Transport};
 use ref_proto::{MCP_CONNECTED, MCP_CONNECTING, MCP_DISABLED, MCP_FAILED};
 use std::collections::{BTreeMap, HashMap};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
 #[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 /// How long `close_all` waits for one server to close.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(3);
@@ -171,7 +171,13 @@ fn server_status(
 impl McpManager {
     #[cfg(test)]
     pub(crate) fn counts(&self) -> [usize; 4] {
-        [&self.lookups, &self.starts, &self.status_reads, &self.reconciles].map(|n| n.load(SeqCst))
+        [
+            &self.lookups,
+            &self.starts,
+            &self.status_reads,
+            &self.reconciles,
+        ]
+        .map(|n| n.load(SeqCst))
     }
 
     /// Servers (enabled) for a config, sorted by name; starts connecting new ones in the background.

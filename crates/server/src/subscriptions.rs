@@ -7,7 +7,9 @@ use crate::config_files::{
 use crate::http::subscription_client;
 use crate::hub::Hub;
 use crate::subscription_patch::{self as patch, PatchError};
-use crate::subscription_store::{self as store, Candidate, CommitPlan, Record, Snapshot, StoreGuard};
+use crate::subscription_store::{
+    self as store, Candidate, CommitPlan, Record, Snapshot, StoreGuard,
+};
 use ref_config::{ProxyConfig, SubscriptionSpec};
 use reqwest::header::{ETAG, IF_MODIFIED_SINCE, IF_NONE_MATCH, LAST_MODIFIED};
 use reqwest::{StatusCode, Url};
@@ -62,9 +64,9 @@ impl SubscriptionState {
     // Pre-v8 errors could include arbitrary response bodies. Never echo free text.
     pub(crate) fn safe_error(&self) -> Option<String> {
         let error = self.last_error.as_deref()?;
-        let status = error.strip_prefix("HTTP ").is_some_and(|code| {
-            code.len() == 3 && code.bytes().all(|b| b.is_ascii_digit())
-        });
+        let status = error
+            .strip_prefix("HTTP ")
+            .is_some_and(|code| code.len() == 3 && code.bytes().all(|b| b.is_ascii_digit()));
         if status || matches!(error, TOO_LARGE | INVALID | NETWORK | CONFLICT | TRUST) {
             Some(error.into())
         } else {
@@ -167,7 +169,10 @@ pub(crate) async fn fetch_subscription(
         StatusCode::OK => {}
         status => return Err(format!("HTTP {}", status.as_u16())),
     }
-    if resp.content_length().is_some_and(|n| n > MAX_SUBSCRIPTION_BYTES as u64) {
+    if resp
+        .content_length()
+        .is_some_and(|n| n > MAX_SUBSCRIPTION_BYTES as u64)
+    {
         return Err(TOO_LARGE.into());
     }
     let etag = header_value(&resp, ETAG);
@@ -292,7 +297,10 @@ fn finish_fetch(
                         PatchError::Conflict(ids) => ids,
                         _ => Vec::new(),
                     };
-                    let renew = saved.candidate.as_ref().is_none_or(|c| c.raw != download.raw)
+                    let renew = saved
+                        .candidate
+                        .as_ref()
+                        .is_none_or(|c| c.raw != download.raw)
                         || saved.blocked != blocked
                         || saved.trust_required != trust;
                     saved.candidate = Some(download);
@@ -425,7 +433,11 @@ pub(crate) async fn refresh_active_if_subscribed(
         let home = effective_home(hub);
         let target = resolve_profile(dir, home, file)?;
         store::check_path(&target.path)?;
-        if !target.path.try_exists().map_err(|_| PatchError::Unavailable)? {
+        if !target
+            .path
+            .try_exists()
+            .map_err(|_| PatchError::Unavailable)?
+        {
             return Ok(None);
         }
         let active = refresh_identity(&target.path)?;

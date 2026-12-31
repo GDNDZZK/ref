@@ -124,7 +124,9 @@ async fn sigterm_interrupts_startup_discovery() {
         assert!(!record_path(&env, pid).exists());
         assert!(TcpStream::connect((LOOPBACK, port)).await.is_err());
         let mut byte = [0];
-        let eof = timeout(STEP_TIMEOUT, pending.read(&mut byte)).await.unwrap();
+        let eof = timeout(STEP_TIMEOUT, pending.read(&mut byte))
+            .await
+            .unwrap();
         assert_eq!(eof.unwrap(), 0);
         for listener in &listeners {
             assert!(timeout(POLL_FAST, listener.accept()).await.is_err());

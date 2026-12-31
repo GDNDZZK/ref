@@ -2,11 +2,13 @@
 
 use crate::attachments::{self, Failure};
 use crate::hub::{AttachPermits, Conn, Hub};
-use crate::session::{MidLocation, PermReply, REMINDER_PREFIX, Session, SessionState, user_message};
+use crate::session::{
+    MidLocation, PermReply, REMINDER_PREFIX, Session, SessionState, user_message,
+};
 use crate::util::lock;
 use ref_proto::{
-    AgentInfo, CommandInfo, GoalUpdate, HistoryChange, ImageData, Message, MessageSource, ModelInfo,
-    Part, Request, Role, ServerConfigInfo, SessionInfo, SessionSnapshot,
+    AgentInfo, CommandInfo, GoalUpdate, HistoryChange, ImageData, Message, MessageSource,
+    ModelInfo, Part, Request, Role, ServerConfigInfo, SessionInfo, SessionSnapshot,
 };
 use serde_json::{Value, json};
 use std::path::Path;
@@ -1184,7 +1186,10 @@ async fn acquire_attach(hub: &Hub, conn: &Conn) -> Result<AttachPermits, ApiErro
 }
 
 pub(crate) async fn attach_socket(
-    hub: &Arc<Hub>, conn: &Arc<Conn>, id: u64, req: Request,
+    hub: &Arc<Hub>,
+    conn: &Arc<Conn>,
+    id: u64,
+    req: Request,
 ) -> Result<(), ApiError> {
     let readonly = check_access(conn, &req)?;
     if !matches!(&req, Request::Attach { .. }) {
@@ -1193,16 +1198,26 @@ pub(crate) async fn attach_socket(
     let permits = acquire_attach(hub, conn).await?;
     attach(hub, conn, req, readonly, move |snapshot| {
         conn.out.enqueue_attach(id, snapshot, permits);
-    }).await
+    })
+    .await
 }
 
 /// `accept` can only move out the value or append the complete typed reply.
 /// It runs under the session lock; never encode, await or re-enter here.
 async fn attach<T>(
-    hub: &Arc<Hub>, conn: &Arc<Conn>, req: Request, readonly: bool,
+    hub: &Arc<Hub>,
+    conn: &Arc<Conn>,
+    req: Request,
+    readonly: bool,
     accept: impl FnOnce(SessionSnapshot) -> T,
 ) -> Result<T, ApiError> {
-    let Request::Attach { session_id, foreground, limit, goal } = req else {
+    let Request::Attach {
+        session_id,
+        foreground,
+        limit,
+        goal,
+    } = req
+    else {
         return Err("Expected Attach.".into());
     };
     if conn.kill.is_cancelled() || hub.shutdown.is_cancelled() || conn.lock().readonly != readonly {
@@ -1240,7 +1255,9 @@ async fn attach<T>(
     let (accepted, goal_changed, opened_in_front) = {
         let mut st = s.lock();
         if !same_live(hub, &s, &st)
-            || !hub.loadable_session(&s.id)?.is_some_and(|now| Arc::ptr_eq(&now, &s))
+            || !hub
+                .loadable_session(&s.id)?
+                .is_some_and(|now| Arc::ptr_eq(&now, &s))
         {
             return Err("Session is no longer available.".into());
         }
@@ -1283,11 +1300,15 @@ async fn attach<T>(
         let messages = st.display_page(limit);
         let start_seq = total_messages.saturating_sub(messages.len() as u64);
         let more_before = start_seq > 0;
-        let queued = st.queue.iter().map(|msg| {
-            let mut msg = msg.clone();
-            msg.strip_image_data();
-            msg
-        }).collect();
+        let queued = st
+            .queue
+            .iter()
+            .map(|msg| {
+                let mut msg = msg.clone();
+                msg.strip_image_data();
+                msg
+            })
+            .collect();
         let snapshot = SessionSnapshot {
             info: st.info.clone(),
             messages,
@@ -1321,7 +1342,9 @@ async fn attach<T>(
     if opened_in_front {
         hub.last_open.note_viewed(&session_id);
         #[cfg(test)]
-        if let Some(p) = hub.w3_probe.get() { p.hit(crate::ops::tests::Point::Viewed); }
+        if let Some(p) = hub.w3_probe.get() {
+            p.hit(crate::ops::tests::Point::Viewed);
+        }
     }
     if goal_changed {
         crate::ops::persist(hub, &s);
@@ -1332,7 +1355,9 @@ async fn attach<T>(
 /// Syntax is not proof: only Messages.before may use this candidate, after
 /// comparing it with the actual projection for this session and window.
 fn parse_anchor(id: &str) -> Option<u64> {
-    let raw = id.strip_prefix("history-gap@").or_else(|| id.strip_prefix("history-dup@"))?;
+    let raw = id
+        .strip_prefix("history-gap@")
+        .or_else(|| id.strip_prefix("history-dup@"))?;
     let number = |s: &str| {
         let n = s.parse::<u64>().ok()?;
         (s == n.to_string()).then_some(n)
@@ -1354,7 +1379,10 @@ fn disk_anchor(
     window: u64,
 ) -> Result<u64, &'static str> {
     let seq = if crate::store::valid_id(id) {
-        store.message_seq(sid, id, Some(window)).map_err(|_| MESSAGE_GONE)?.ok_or(MESSAGE_GONE)?
+        store
+            .message_seq(sid, id, Some(window))
+            .map_err(|_| MESSAGE_GONE)?
+            .ok_or(MESSAGE_GONE)?
     } else {
         parse_anchor(id).ok_or(MESSAGE_GONE)?
     };
@@ -1362,7 +1390,9 @@ fn disk_anchor(
         return Err(MESSAGE_GONE);
     }
     let end = seq.checked_add(1).ok_or(MESSAGE_GONE)?;
-    let row = store.load_display_range(sid, seq, end, window).map_err(|_| MESSAGE_GONE)?;
+    let row = store
+        .load_display_range(sid, seq, end, window)
+        .map_err(|_| MESSAGE_GONE)?;
     if !matches!(row.as_slice(), [m] if m.id == id) {
         return Err(MESSAGE_GONE);
     }
@@ -1375,7 +1405,11 @@ fn page_disjoint(st: &SessionState, disk: &[Message]) -> bool {
     let mut ids = std::collections::HashSet::new();
     let real = |m: &Message| crate::store::valid_id(&m.id) && !st.text_base.ambiguous(&m.id);
     if st.window_start_seq < st.text_base.id_floor()
-        || !st.messages.iter().chain(&st.queue).all(|m| real(m) && ids.insert(m.id.as_str()))
+        || !st
+            .messages
+            .iter()
+            .chain(&st.queue)
+            .all(|m| real(m) && ids.insert(m.id.as_str()))
     {
         return false;
     }
@@ -1385,16 +1419,25 @@ fn page_disjoint(st: &SessionState, disk: &[Message]) -> bool {
         }
         ids.insert(held.id.as_str());
     }
-    disk.iter().all(|m| !st.text_base.ambiguous(&m.id) && ids.insert(m.id.as_str()))
+    disk.iter()
+        .all(|m| !st.text_base.ambiguous(&m.id) && ids.insert(m.id.as_str()))
 }
 
-async fn prefix_clear(store: &crate::store::Store, sid: &str, window: u64, ids: Vec<String>) -> bool {
+async fn prefix_clear(
+    store: &crate::store::Store,
+    sid: &str,
+    window: u64,
+    ids: Vec<String>,
+) -> bool {
     if window == 0 || ids.is_empty() {
         return store.check_prefix(sid, window, ids).is_ok();
     }
     let store = store.clone();
     let sid = sid.to_owned();
-    matches!(tokio::task::spawn_blocking(move || store.check_prefix(&sid, window, ids)).await, Ok(Ok(())))
+    matches!(
+        tokio::task::spawn_blocking(move || store.check_prefix(&sid, window, ids)).await,
+        Ok(Ok(()))
+    )
 }
 
 /// The resident part of one byte-capped projection. Keep positions and IDs,
@@ -1406,7 +1449,10 @@ struct ResidentPage {
 
 impl ResidentPage {
     fn capture(first: usize, rows: &[Message]) -> Self {
-        Self { first, ids: rows.iter().map(|m| m.id.clone()).collect() }
+        Self {
+            first,
+            ids: rows.iter().map(|m| m.id.clone()).collect(),
+        }
     }
 
     fn matches(&self, first: usize, rows: &[Message]) -> bool {
@@ -1414,7 +1460,11 @@ impl ResidentPage {
     }
 
     async fn prove(
-        &self, store: &crate::store::Store, sid: &str, window: u64, before: Option<&str>,
+        &self,
+        store: &crate::store::Store,
+        sid: &str,
+        window: u64,
+        before: Option<&str>,
     ) -> Result<(), ApiError> {
         let mut ids = self.ids.clone();
         if let Some(anchor) = before {
@@ -1461,21 +1511,27 @@ async fn messages(
         let (window, base, index, candidate) = {
             let st = s.lock();
             let index = position(&st, &[])?;
-            let candidate = index.filter(|&i| i > 0 && st.window_start_seq > 0).map(|i| {
-                let (msgs, _) = crate::session::page(&st.messages, i, limit);
-                ResidentPage::capture(i - msgs.len(), &msgs)
-            });
+            let candidate = index
+                .filter(|&i| i > 0 && st.window_start_seq > 0)
+                .map(|i| {
+                    let (msgs, _) = crate::session::page(&st.messages, i, limit);
+                    ResidentPage::capture(i - msgs.len(), &msgs)
+                });
             (st.window_start_seq, st.text_base.clone(), index, candidate)
         };
         let (msgs, start, end) = match index {
             Some(i) if i > 0 || window == 0 => {
                 if let Some(page) = &candidate {
-                    page.prove(&hub.store, &session_id, window, Some(&before_id)).await?;
-                } else if !prefix_clear(&hub.store, &session_id, window, vec![before_id.clone()]).await {
+                    page.prove(&hub.store, &session_id, window, Some(&before_id))
+                        .await?;
+                } else if !prefix_clear(&hub.store, &session_id, window, vec![before_id.clone()])
+                    .await
+                {
                     return Err(MESSAGE_GONE.into());
                 }
                 let st = s.lock();
-                if st.window_start_seq != window || !Arc::ptr_eq(&st.text_base, &base)
+                if st.window_start_seq != window
+                    || !Arc::ptr_eq(&st.text_base, &base)
                     || position(&st, &[])? != index
                 {
                     return Err(MESSAGE_GONE.into());
@@ -1498,19 +1554,28 @@ async fn messages(
                 let bid = before_id.clone();
                 let page = tokio::task::spawn_blocking(move || {
                     let seq = if first {
-                        store.check_prefix(&sid, window, vec![bid.clone()]).map_err(|_| MESSAGE_GONE)?;
+                        store
+                            .check_prefix(&sid, window, vec![bid.clone()])
+                            .map_err(|_| MESSAGE_GONE)?;
                         window
                     } else {
                         disk_anchor(&store, &sid, &bid, window)?
                     };
                     store
-                        .load_messages_before(&sid, seq, effective_limit, crate::session::PAGE_BYTES, window)
+                        .load_messages_before(
+                            &sid,
+                            seq,
+                            effective_limit,
+                            crate::session::PAGE_BYTES,
+                            window,
+                        )
                         .map_err(|_| MESSAGE_GONE)
                 })
                 .await
                 .map_err(|_| MESSAGE_GONE)??;
                 let st = s.lock();
-                if st.window_start_seq != window || !Arc::ptr_eq(&st.text_base, &base)
+                if st.window_start_seq != window
+                    || !Arc::ptr_eq(&st.text_base, &base)
                     || position(&st, &page.0)? != index
                 {
                     return Err(MESSAGE_GONE.into());
@@ -1551,7 +1616,10 @@ async fn messages(
         if !same_live(hub, &s, &st) || !page_disjoint(&st, &[]) {
             return Err(MESSAGE_GONE.into());
         }
-        let total = st.window_start_seq.checked_add(st.messages.len() as u64).ok_or(MESSAGE_GONE)?;
+        let total = st
+            .window_start_seq
+            .checked_add(st.messages.len() as u64)
+            .ok_or(MESSAGE_GONE)?;
         let req_start = start_seq.unwrap_or(0).min(total);
         let req_end = end_seq.unwrap_or(total).min(total);
         if req_start >= req_end {
@@ -1563,18 +1631,26 @@ async fn messages(
                 let end_idx = (capped_end - st.window_start_seq) as usize;
                 let msgs = crate::session::page_forward(&st.messages, start_idx, end_idx, limit);
                 if st.window_start_seq == 0 {
-                    let actual_end = req_start.checked_add(msgs.len() as u64).ok_or(MESSAGE_GONE)?;
+                    let actual_end = req_start
+                        .checked_add(msgs.len() as u64)
+                        .ok_or(MESSAGE_GONE)?;
                     RangePlan::Ready(msgs, req_start, actual_end)
                 } else {
                     RangePlan::Memory {
-                        req_start, end_idx, window: st.window_start_seq, base: st.text_base.clone(),
+                        req_start,
+                        end_idx,
+                        window: st.window_start_seq,
+                        base: st.text_base.clone(),
                         page: ResidentPage::capture(start_idx, &msgs),
                     }
                 }
             } else {
                 let disk_end = capped_end.min(st.window_start_seq);
                 let mem_take = capped_end.saturating_sub(st.window_start_seq) as usize;
-                let ids = st.messages[..mem_take].iter().map(|m| m.id.clone()).collect();
+                let ids = st.messages[..mem_take]
+                    .iter()
+                    .map(|m| m.id.clone())
+                    .collect();
                 RangePlan::DiskAndMem {
                     req_start,
                     disk_end,
@@ -1587,11 +1663,19 @@ async fn messages(
     };
     let (msgs, actual_start, actual_end) = match plan {
         RangePlan::Ready(msgs, start, end) => (msgs, start, end),
-        RangePlan::Memory { req_start, end_idx, window, base, page } => {
+        RangePlan::Memory {
+            req_start,
+            end_idx,
+            window,
+            base,
+            page,
+        } => {
             page.prove(&hub.store, &session_id, window, None).await?;
             let st = s.lock();
-            if !same_live(hub, &s, &st) || st.window_start_seq != window
-                || !Arc::ptr_eq(&st.text_base, &base) || !page_disjoint(&st, &[])
+            if !same_live(hub, &s, &st)
+                || st.window_start_seq != window
+                || !Arc::ptr_eq(&st.text_base, &base)
+                || !page_disjoint(&st, &[])
                 || end_idx > st.messages.len()
             {
                 return Err(MESSAGE_GONE.into());
@@ -1601,7 +1685,9 @@ async fn messages(
             if !page.matches(start_idx, &msgs) {
                 return Err(MESSAGE_GONE.into());
             }
-            let end = req_start.checked_add(msgs.len() as u64).ok_or(MESSAGE_GONE)?;
+            let end = req_start
+                .checked_add(msgs.len() as u64)
+                .ok_or(MESSAGE_GONE)?;
             (msgs, req_start, end)
         }
         RangePlan::DiskAndMem {
@@ -1627,8 +1713,10 @@ async fn messages(
             // Only the rows that fit the merged page are prefix candidates.
             let append_tail = |disk: &mut Vec<Message>| -> Result<(), ApiError> {
                 let st = s.lock();
-                if !same_live(hub, &s, &st) || st.window_start_seq != window
-                    || !Arc::ptr_eq(&st.text_base, &base) || !page_disjoint(&st, disk)
+                if !same_live(hub, &s, &st)
+                    || st.window_start_seq != window
+                    || !Arc::ptr_eq(&st.text_base, &base)
+                    || !page_disjoint(&st, disk)
                 {
                     return Err(MESSAGE_GONE.into());
                 }
@@ -1655,7 +1743,9 @@ async fn messages(
                     return Err(MESSAGE_GONE.into());
                 }
             }
-            let actual_end = req_start.checked_add(msgs.len() as u64).ok_or(MESSAGE_GONE)?;
+            let actual_end = req_start
+                .checked_add(msgs.len() as u64)
+                .ok_or(MESSAGE_GONE)?;
             (msgs, req_start, actual_end)
         }
     };
@@ -1697,7 +1787,11 @@ async fn projected_unavailable(store: &crate::store::Store, image: &ImageData) -
 }
 
 pub(crate) fn editable(hub: &Hub, s: &Arc<Session>, st: &SessionState) -> Result<(), ApiError> {
-    if !same_live(hub, s, st) || !hub.loadable_session(&s.id)?.is_some_and(|now| Arc::ptr_eq(&now, s)) {
+    if !same_live(hub, s, st)
+        || !hub
+            .loadable_session(&s.id)?
+            .is_some_and(|now| Arc::ptr_eq(&now, s))
+    {
         return Err("Session is no longer available.".into());
     }
     if st.text_base.conflicted() {
@@ -1747,12 +1841,19 @@ async fn bound_message<T>(
                 return None;
             }
             let st = s.lock();
-            if !same_live(hub, s, &st) || st.window_start_seq != window || st.unique_mid(mid)? != location {
+            if !same_live(hub, s, &st)
+                || st.window_start_seq != window
+                || st.unique_mid(mid)? != location
+            {
                 return None;
             }
             return match location {
-                MidLocation::Message(i) => select(BoundRow::Message(window, i), &st.messages[i], Some(&st)),
-                MidLocation::Queued(i) => select(BoundRow::Queued(window, i), &st.queue[i], Some(&st)),
+                MidLocation::Message(i) => {
+                    select(BoundRow::Message(window, i), &st.messages[i], Some(&st))
+                }
+                MidLocation::Queued(i) => {
+                    select(BoundRow::Queued(window, i), &st.queue[i], Some(&st))
+                }
                 MidLocation::Absent => None,
             };
         }
@@ -1765,13 +1866,16 @@ async fn bound_message<T>(
     };
     let store = hub.store.clone();
     let (session_id, message_id) = (sid.to_owned(), mid.to_owned());
-    let (seq, message) = tokio::task::spawn_blocking(move || {
-        store.load_bound(&session_id, &message_id, window)
-    }).await.ok()?.ok()??;
+    let (seq, message) =
+        tokio::task::spawn_blocking(move || store.load_bound(&session_id, &message_id, window))
+            .await
+            .ok()?
+            .ok()??;
     let row = BoundRow::Stored(window, seq);
     if let Some(s) = session {
         let st = s.lock();
-        if !same_live(hub, s, &st) || Some(st.window_start_seq) != window
+        if !same_live(hub, s, &st)
+            || Some(st.window_start_seq) != window
             || st.unique_mid(mid)? != MidLocation::Absent
         {
             return None;
@@ -1820,7 +1924,12 @@ fn bound_image(row: BoundRow, m: &Message, id: &str) -> Option<(ImageLocation, I
     if !prompt && image.is_stub() {
         return None;
     }
-    let location = ImageLocation { row, role: m.role, source: m.source.clone(), slot };
+    let location = ImageLocation {
+        row,
+        role: m.role,
+        source: m.source.clone(),
+        slot,
+    };
     Some((location, image.clone(), prompt))
 }
 
@@ -1832,7 +1941,8 @@ async fn image_binding(
     id: &str,
 ) -> Result<(ImageLocation, ImageData, bool), ApiError> {
     bound_message(hub, session, sid, mid, |row, m, _| bound_image(row, m, id))
-        .await.ok_or_else(|| IMAGE_GONE.into())
+        .await
+        .ok_or_else(|| IMAGE_GONE.into())
 }
 
 /// Stored images and on-demand previews have separate authorization and lookup rules.
@@ -1892,7 +2002,11 @@ async fn get_image(
         }
     };
     if uploaded {
-        let resource = if observer { "observer-v1" } else { "original-v1" };
+        let resource = if observer {
+            "observer-v1"
+        } else {
+            "original-v1"
+        };
         return Ok(json!({ "image": image, "resource": resource }));
     }
     Ok(json!({ "image": image }))
@@ -1901,7 +2015,10 @@ async fn get_image(
 const TOOL_GONE: &str = "Tool call not found (the message may have been removed).";
 
 fn find_tool_part<'a>(msg: &'a Message, call_id: &str) -> Option<(usize, &'a Part)> {
-    let mut matches = msg.parts.iter().enumerate()
+    let mut matches = msg
+        .parts
+        .iter()
+        .enumerate()
         .filter(|(_, p)| matches!(p, Part::Tool { call_id: id, .. } if id == call_id));
     let first = matches.next()?;
     matches.next().is_none().then_some(first)
@@ -1919,11 +2036,25 @@ async fn goal_binding(
             return None;
         }
         let (i, part) = find_tool_part(m, call_id)?;
-        let Part::Tool { name, .. } = part else { return None };
+        let Part::Tool { name, .. } = part else {
+            return None;
+        };
         let slot = BoundSlot::Tool(i, call_id.into(), name.clone());
-        let location = ImageLocation { row, role: m.role, source: m.source.clone(), slot };
-        Some((location, st.cfg.clone(), st.info.agent.clone(), part.clone()))
-    }).await.ok_or_else(|| TOOL_GONE.into())
+        let location = ImageLocation {
+            row,
+            role: m.role,
+            source: m.source.clone(),
+            slot,
+        };
+        Some((
+            location,
+            st.cfg.clone(),
+            st.info.agent.clone(),
+            part.clone(),
+        ))
+    })
+    .await
+    .ok_or_else(|| TOOL_GONE.into())
 }
 
 /// Reads a goal file recorded in a completed `create_session` / `resume_session` tool call.
@@ -1950,10 +2081,13 @@ async fn get_goal_file(
     #[cfg(test)]
     crate::hub::tests::pause_at("goal-read");
     let (now, current_cfg, current_agent, current_part) = lookup().await?;
-    if location != now || !Arc::ptr_eq(&cfg, &current_cfg) || agent != current_agent
+    if location != now
+        || !Arc::ptr_eq(&cfg, &current_cfg)
+        || agent != current_agent
         || !matches!((serde_json::to_vec(&part), serde_json::to_vec(&current_part)),
             (Ok(a), Ok(b)) if a == b)
-        || !crate::peers::bound_goal_files(&current_part).is_some_and(|files| files.contains(&path.as_str()))
+        || !crate::peers::bound_goal_files(&current_part)
+            .is_some_and(|files| files.contains(&path.as_str()))
         || current_cfg.permission_for(&current_agent, "read", &path) != ref_config::Action::Allow
     {
         return Err(TOOL_GONE.into());
@@ -2117,7 +2251,10 @@ async fn remove_queued(
             return Err(attachment_error(Failure::Unavailable));
         }
         editable(hub, &s, &st)?;
-        (st.window_start_seq, unique_queued(&st, message_id)?.cloned())
+        (
+            st.window_start_seq,
+            unique_queued(&st, message_id)?.cloned(),
+        )
     };
     let Some(expected) = expected else {
         return Ok(json!({ "removed": false }));
@@ -2129,8 +2266,10 @@ async fn remove_queued(
     {
         let st = s.lock();
         check_restore_authority(conn, &st)?;
-        if !same_live(hub, &s, &st) || st.window_start_seq != window
-            || !unique_queued(&st, message_id)?.is_some_and(|m| crate::engine::same_prompt(m, &expected))
+        if !same_live(hub, &s, &st)
+            || st.window_start_seq != window
+            || !unique_queued(&st, message_id)?
+                .is_some_and(|m| crate::engine::same_prompt(m, &expected))
         {
             return Ok(json!({ "removed": false }));
         }
@@ -2142,8 +2281,7 @@ async fn remove_queued(
     if !clear().await {
         return Err(attachment_error(Failure::Unavailable));
     }
-    if restored.is_ok()
-        && crate::engine::remove_queued(hub, conn, &s, &expected, window).is_some()
+    if restored.is_ok() && crate::engine::remove_queued(hub, conn, &s, &expected, window).is_some()
     {
         return restored.map_err(attachment_error);
     }
@@ -2215,7 +2353,10 @@ fn undo_prefix(
     }
     if (epoch != 0 && range.first_summary != Some(true))
         || (start > epoch) != range.dup_anchor.is_some()
-        || range.dup_anchor.as_ref().is_some_and(|m| parse_anchor(&m.id) != start.checked_sub(1))
+        || range
+            .dup_anchor
+            .as_ref()
+            .is_some_and(|m| parse_anchor(&m.id) != start.checked_sub(1))
     {
         return Err(UNDO_CHANGED.into());
     }
@@ -2253,9 +2394,11 @@ impl UndoSnapshot {
         if mid.is_some_and(|id| st.unique_mid(id).is_none()) {
             return Err(MESSAGE_GONE.into());
         }
-        if !page_disjoint(st, &[]) || st.history_barrier != st.dup_anchor.is_some()
+        if !page_disjoint(st, &[])
+            || st.history_barrier != st.dup_anchor.is_some()
             || st.dup_anchor.as_ref().is_some_and(|m| {
-                st.window_start_seq == 0 || parse_anchor(&m.id) != st.window_start_seq.checked_sub(1)
+                st.window_start_seq == 0
+                    || parse_anchor(&m.id) != st.window_start_seq.checked_sub(1)
             })
         {
             return Err(UNDO_CHANGED.into());
@@ -2381,8 +2524,12 @@ async fn undo(
         None
     };
     let (seq, index, target) = if let Some((_, seq, range)) = &prefix {
-        if range.writable_start < snapshot.base.id_floor() || *seq < snapshot.base.id_floor()
-            || range.messages.iter().any(|m| snapshot.base.ambiguous(&m.id))
+        if range.writable_start < snapshot.base.id_floor()
+            || *seq < snapshot.base.id_floor()
+            || range
+                .messages
+                .iter()
+                .any(|m| snapshot.base.ambiguous(&m.id))
         {
             return Err(UNDO_CHANGED.into());
         }
@@ -2401,7 +2548,11 @@ async fn undo(
         (*seq, i, target)
     } else {
         let (i, target) = snapshot.current.as_ref().ok_or(UNDO_CHANGED)?;
-        (window.checked_add(*i as u64).ok_or(UNDO_CHANGED)?, *i, target)
+        (
+            window.checked_add(*i as u64).ok_or(UNDO_CHANGED)?,
+            *i,
+            target,
+        )
     };
     let restored = restore_prompt(hub, target, false).await;
     #[cfg(test)]
@@ -2426,7 +2577,8 @@ async fn undo(
             || next.seal != seal
             || next.first_summary != first_summary
             || next.dup_anchor.as_ref().map(|m| &m.id) != anchor.as_ref()
-            || next_seq < snapshot.base.id_floor() || next.writable_start < snapshot.base.id_floor()
+            || next_seq < snapshot.base.id_floor()
+            || next.writable_start < snapshot.base.id_floor()
         {
             return Err(UNDO_CHANGED.into());
         }
@@ -2435,12 +2587,15 @@ async fn undo(
         None
     };
 
-    let install_window = prefix.as_ref().map_or(window, |(_, range)| range.writable_start);
+    let install_window = prefix
+        .as_ref()
+        .map_or(window, |(_, range)| range.writable_start);
     let validate = |st: &SessionState, removed| -> Result<(), ApiError> {
         check(st)?;
         if !snapshot.unchanged(st, mid, removed)
             || seq < st.text_base.floor()
-            || seq < st.text_base.id_floor() || install_window < st.text_base.id_floor()
+            || seq < st.text_base.id_floor()
+            || install_window < st.text_base.id_floor()
         {
             return Err(UNDO_CHANGED.into());
         }
@@ -2492,7 +2647,12 @@ async fn undo(
         st.info.updated_at = ref_proto::now_ms();
         hub.emit(&s.id, st.reset_event());
         if changed_window && st.history_barrier {
-            hub.emit(&s.id, ref_proto::SessionEvent::Error { text: HISTORY_BARRIER.into() });
+            hub.emit(
+                &s.id,
+                ref_proto::SessionEvent::Error {
+                    text: HISTORY_BARRIER.into(),
+                },
+            );
         }
         hub.emit_info(&st);
         crate::ops::persist_locked(hub, &s, &st, false);
@@ -2890,7 +3050,11 @@ async fn reload_config(hub: &Arc<Hub>, s: &Arc<Session>) -> Result<PromptPlan, A
     let cfg = crate::ops::load_config_checked(hub, before.cwd.clone().into()).await?;
     let changed = *before.cfg != cfg;
     crate::ops::check_reload(hub, s, &s.lock(), &before)?;
-    Ok(PromptPlan { before, loaded: Arc::new(cfg), changed })
+    Ok(PromptPlan {
+        before,
+        loaded: Arc::new(cfg),
+        changed,
+    })
 }
 
 async fn config_info(hub: &Arc<Hub>, cwd: &str) -> Result<ServerConfigInfo, String> {
@@ -3284,8 +3448,8 @@ fn export_markdown(info: &SessionInfo, messages: &[Message]) -> String {
 mod tests {
     use super::*;
     use crate::hub::tests::paused;
-    use crate::ops::tests::{attach_req, fixture};
     use crate::ops::tests::{BUSY, PausedClose, ReloadFixture, paused_close, reload_fixture};
+    use crate::ops::tests::{attach_req, fixture};
     use std::sync::mpsc;
 
     thread_local! {
@@ -3297,7 +3461,11 @@ mod tests {
 
     pub(super) fn after_prompt_reload() {
         if let Some(close) = CLOSE.take() {
-            assert!(close.finish().is_err_and(|e| e.contains("foreground session")));
+            assert!(
+                close
+                    .finish()
+                    .is_err_and(|e| e.contains("foreground session"))
+            );
         }
     }
 
@@ -3316,7 +3484,11 @@ mod tests {
     }
 
     fn prompt_req(a: &Session, images: Vec<ImageData>) -> Request {
-        Request::Prompt { session_id: a.id.clone(), text: "read probe".into(), images }
+        Request::Prompt {
+            session_id: a.id.clone(),
+            text: "read probe".into(),
+            images,
+        }
     }
 
     async fn prompt_close_race(running: bool, images: Vec<ImageData>) {
@@ -3325,7 +3497,8 @@ mod tests {
         if running {
             crate::engine::start_custom_run(&f.hub, &f.a, move |_, _, _| async move {
                 let _ = wait.await;
-            }).unwrap();
+            })
+            .unwrap();
             f.conn.out.drain();
         }
         let before = f.baseline();
@@ -3346,10 +3519,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn prompt_rejected_close_cannot_admit_idle() { prompt_close_race(false, vec![]).await; }
+    async fn prompt_rejected_close_cannot_admit_idle() {
+        prompt_close_race(false, vec![]).await;
+    }
 
     #[tokio::test]
-    async fn prompt_rejected_close_cannot_queue() { prompt_close_race(true, vec![]).await; }
+    async fn prompt_rejected_close_cannot_queue() {
+        prompt_close_race(true, vec![]).await;
+    }
 
     #[tokio::test]
     async fn prompt_rejected_close_skips_image_ingest() {
@@ -3359,7 +3536,10 @@ mod tests {
     fn after_ingest(f: &ReloadFixture, images: Vec<ImageData>) -> crate::hub::tests::Paused<Reply> {
         let req = prompt_req(&f.a, images);
         let (hub, conn) = (f.hub.clone(), f.conn.clone());
-        paused("prompt-ingested", async move { handle(&hub, &conn, req).await })
+        paused(
+            "prompt-ingested",
+            async move { handle(&hub, &conn, req).await },
+        )
     }
 
     #[tokio::test]
@@ -3394,7 +3574,9 @@ mod tests {
         let result = handle(&f.hub, &f.conn, req).await;
         f.check_return();
         assert_eq!(INGESTS.get(), 1);
-        assert!(result.is_err_and(|e| e.message == Failure::Invalid.message()) && f.unchanged(before));
+        assert!(
+            result.is_err_and(|e| e.message == Failure::Invalid.message()) && f.unchanged(before)
+        );
     }
 
     fn assert_stale(f: &ReloadFixture, work: crate::hub::tests::Paused<Reply>) {
@@ -3421,7 +3603,8 @@ mod tests {
             let f = reload_fixture(false).await;
             let work = after_ingest(&f, vec![]);
             let req = Request::SetModel {
-                session_id: f.a.id.clone(), model: ref_proto::ModelRef::parse(name).unwrap(),
+                session_id: f.a.id.clone(),
+                model: ref_proto::ModelRef::parse(name).unwrap(),
             };
             assert!(handle(&f.hub, &f.conn, req).await.is_ok());
             assert!(f.a.lock().model_explicit);
@@ -3457,8 +3640,22 @@ mod tests {
         let mut f = reload_fixture(true).await;
         let old = f.a.clone();
         let work = after_ingest(&f, vec![]);
-        assert!(handle(&f.hub, &f.conn, Request::Close { session_id: old.id.clone() }).await.is_ok());
-        assert!(handle(&f.hub, &f.conn, attach_req(&old, true)).await.is_ok());
+        assert!(
+            handle(
+                &f.hub,
+                &f.conn,
+                Request::Close {
+                    session_id: old.id.clone()
+                }
+            )
+            .await
+            .is_ok()
+        );
+        assert!(
+            handle(&f.hub, &f.conn, attach_req(&old, true))
+                .await
+                .is_ok()
+        );
         f.a = f.hub.session(&old.id).expect("reopened");
         assert!(!Arc::ptr_eq(&f.a, &old));
         f.conn.out.drain();
@@ -3466,7 +3663,9 @@ mod tests {
         let result = work.finish();
         assert!(result.is_err() && f.unchanged(before));
         let st = old.lock();
-        assert!(st.closed && st.messages.len() == 1 && st.queue.is_empty() && st.last_run_id.is_none());
+        assert!(
+            st.closed && st.messages.len() == 1 && st.queue.is_empty() && st.last_run_id.is_none()
+        );
     }
 
     #[tokio::test]
@@ -3488,18 +3687,24 @@ mod tests {
         let f = reload_fixture(false).await;
         let work = after_ingest(&f, vec![]);
         f.a.lock().text_base.mark_conflict();
-        f.probe.reached(crate::ops::tests::Point::WatchDone, 1).await;
+        f.probe
+            .reached(crate::ops::tests::Point::WatchDone, 1)
+            .await;
         f.conn.out.drain();
         let before = f.baseline();
         let result = work.finish();
-        assert!(result.is_err_and(|e| e.message == crate::ops::SAVE_CONFLICT) && f.unchanged(before));
+        assert!(
+            result.is_err_and(|e| e.message == crate::ops::SAVE_CONFLICT) && f.unchanged(before)
+        );
     }
 
     #[tokio::test]
     async fn prompt_handoff_precedes_read() {
         let f = reload_fixture(false).await;
         let fence = f.hub.update.settle_edits().await;
-        let Err(blocked) = f.hub.update.session_edit() else { panic!("handoff") };
+        let Err(blocked) = f.hub.update.session_edit() else {
+            panic!("handoff")
+        };
         let result = handle(&f.hub, &f.conn, prompt_req(&f.a, vec![])).await;
         drop(fence);
         assert!(result.is_err_and(|e| e.message == blocked));
@@ -3510,7 +3715,8 @@ mod tests {
     #[tokio::test]
     async fn prompt_load_failure() {
         use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp")
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/tmp")
             .join(format!("ref-prompt-{}", crate::util::random_hex(8)));
         let root = dir.join("settings");
         assert!(std::fs::create_dir_all(&root).is_ok());
@@ -3536,21 +3742,35 @@ mod tests {
         let manifest = root.join(ref_config::PROFILES_FILE);
         assert!(std::fs::write(&manifest, b"{").is_ok());
         let bad = handle(&hub, &conn, prompt_req(&s, vec![])).await;
-        assert!(bad.is_err_and(|e| e.code == Some(ref_proto::ERR_CONFIG_UNAVAILABLE)
-            && !e.message.contains(root.to_string_lossy().as_ref())));
+        assert!(
+            bad.is_err_and(|e| e.code == Some(ref_proto::ERR_CONFIG_UNAVAILABLE)
+                && !e.message.contains(root.to_string_lossy().as_ref()))
+        );
         assert!(std::fs::remove_file(manifest).is_ok());
         interrupt.store(true, SeqCst);
         let failed = handle(&hub, &conn, prompt_req(&s, vec![])).await;
-        assert!(failed.is_err_and(|e| e.code == Some(ref_proto::ERR_CONFIG_UNAVAILABLE)
-            && e.message == "Config loading was interrupted."));
+        assert!(
+            failed.is_err_and(|e| e.code == Some(ref_proto::ERR_CONFIG_UNAVAILABLE)
+                && e.message == "Config loading was interrupted.")
+        );
         assert_eq!(INGESTS.get(), 0);
         assert_eq!(hub.mcp.counts(), mcp);
-        assert!(conn.out.drain().iter().all(|f| matches!(f, ref_proto::ServerFrame::Sessions { .. })));
+        assert!(
+            conn.out
+                .drain()
+                .iter()
+                .all(|f| matches!(f, ref_proto::ServerFrame::Sessions { .. }))
+        );
         assert!(hub.config_files_lock.try_lock().is_ok());
         {
             let st = s.lock();
-            assert!(Arc::ptr_eq(&cfg, &st.cfg) && st.last_run_id.is_none()
-                && st.queue.is_empty() && st.messages.is_empty() && !st.title_started);
+            assert!(
+                Arc::ptr_eq(&cfg, &st.cfg)
+                    && st.last_run_id.is_none()
+                    && st.queue.is_empty()
+                    && st.messages.is_empty()
+                    && !st.title_started
+            );
         }
         assert!(hub.store.close().is_ok());
         drop((conn, s, hub));
@@ -3563,11 +3783,16 @@ mod tests {
         let (release, wait) = tokio::sync::oneshot::channel::<()>();
         crate::engine::start_custom_run(&f.hub, &f.a, move |_, _, _| async move {
             let _ = wait.await;
-        }).unwrap();
+        })
+        .unwrap();
         let old = f.a.info();
         let close = paused_close(&f.hub, &f.a);
         let result = handle(&f.hub, &f.conn, prompt_req(&f.a, vec![])).await;
-        assert!(close.finish().is_err_and(|e| e.contains("foreground session")));
+        assert!(
+            close
+                .finish()
+                .is_err_and(|e| e.contains("foreground session"))
+        );
         assert!(result.is_err_and(|e| e.message == BUSY));
         assert_eq!(f.probe.count(crate::ops::tests::Point::ConfigWait), 0);
         assert_eq!(INGESTS.get(), 0);
@@ -3576,15 +3801,24 @@ mod tests {
         let mut starts = f.hub.mcp.counts()[1];
         let mut last = None;
         for i in 1..=2 {
-            let result = handle(&f.hub, &f.conn, prompt_req(&f.a, vec![])).await.unwrap_or_else(|_| panic!("accepted"));
+            let result = handle(&f.hub, &f.conn, prompt_req(&f.a, vec![]))
+                .await
+                .unwrap_or_else(|_| panic!("accepted"));
             let mut st = f.a.lock();
-            assert!(result["queued"] == true && st.queue.len() == i
-                && result["message_id"] == st.queue.back().unwrap().id);
+            assert!(
+                result["queued"] == true
+                    && st.queue.len() == i
+                    && result["message_id"] == st.queue.back().unwrap().id
+            );
             assert!(st.info.agent == old.agent && st.info.model == old.model && !st.model_explicit);
             assert!(st.cfg.model != Some(old.model.clone()));
             if let Some((epoch, cfg)) = last.take() {
                 assert!(Arc::ptr_eq(&epoch, &st.route_epoch) && Arc::ptr_eq(&cfg, &st.cfg));
-                assert!(st.system.as_ref().is_some_and(|s| s.len() == 1 && s[0] == "retained"));
+                assert!(
+                    st.system
+                        .as_ref()
+                        .is_some_and(|s| s.len() == 1 && s[0] == "retained")
+                );
             } else {
                 starts += 1;
                 assert!(st.system.is_none());
@@ -3603,26 +3837,67 @@ mod tests {
         let (hub, _) = fixture(false).await;
         let c = hub.add_conn();
         let id = "@".repeat(4096);
-        let attach = |goal| Request::Attach { session_id: id.clone(), foreground: true, limit: None, goal };
+        let attach = |goal| Request::Attach {
+            session_id: id.clone(),
+            foreground: true,
+            limit: None,
+            goal,
+        };
         let epoch = hub.load_epoch();
         c.lock().readonly = true;
         let fence = hub.update.settle_edits().await;
-        let goal = ref_proto::GoalUpdate { text: Some("deny".into()), files: None };
-        assert!(crate::api::attach_socket(&hub, &c, 1, attach(Some(goal))).await
-            .is_err_and(|e| e.code == Some(ref_proto::ERR_READ_ONLY)));
-        let Err(busy) = hub.update.session_edit() else { panic!("edit busy") };
-        assert!(handle(&hub, &c, attach(None)).await.is_err_and(|e| e.message == busy));
+        let goal = ref_proto::GoalUpdate {
+            text: Some("deny".into()),
+            files: None,
+        };
+        assert!(
+            crate::api::attach_socket(&hub, &c, 1, attach(Some(goal)))
+                .await
+                .is_err_and(|e| e.code == Some(ref_proto::ERR_READ_ONLY))
+        );
+        let Err(busy) = hub.update.session_edit() else {
+            panic!("edit busy")
+        };
+        assert!(
+            handle(&hub, &c, attach(None))
+                .await
+                .is_err_and(|e| e.message == busy)
+        );
         drop(fence);
         const MISS: &str = "Session not found or history unavailable.";
-        assert!(handle(&hub, &c, attach(None)).await.is_err_and(|e| e.message == MISS));
+        assert!(
+            handle(&hub, &c, attach(None))
+                .await
+                .is_err_and(|e| e.message == MISS)
+        );
         c.lock().readonly = false;
         for (req, expected) in [
             (attach(None), MISS),
-            (Request::Close { session_id: id.clone() }, "Invalid session id"),
-            (Request::SetPinned { session_id: id.clone(), pinned: true }, "Invalid session id"),
-            (Request::Delete { session_id: id.clone() }, "Session deletion could not be confirmed."),
+            (
+                Request::Close {
+                    session_id: id.clone(),
+                },
+                "Invalid session id",
+            ),
+            (
+                Request::SetPinned {
+                    session_id: id.clone(),
+                    pinned: true,
+                },
+                "Invalid session id",
+            ),
+            (
+                Request::Delete {
+                    session_id: id.clone(),
+                },
+                "Session deletion could not be confirmed.",
+            ),
         ] {
-            assert!(handle(&hub, &c, req).await.is_err_and(|e| e.message == expected));
+            assert!(
+                handle(&hub, &c, req)
+                    .await
+                    .is_err_and(|e| e.message == expected)
+            );
             assert!(Arc::ptr_eq(&epoch, &hub.load_epoch()));
         }
     }
@@ -3633,20 +3908,31 @@ mod tests {
             let (hub, s) = fixture(text).await;
             let c = hub.add_conn();
             c.lock().hello = true;
-            let pin = |pinned| Request::SetPinned { session_id: s.id.clone(), pinned };
+            let pin = |pinned| Request::SetPinned {
+                session_id: s.id.clone(),
+                pinned,
+            };
             for pinned in [true, false] {
                 let a = hub.session(&s.id).expect("live");
                 crate::ops::close_session(&hub, &a).await;
                 let (h, id) = (hub.clone(), s.id.clone());
-                let loading = paused("read-history", async move { crate::ops::get_or_load(&h, &id).await });
+                let loading = paused("read-history", async move {
+                    crate::ops::get_or_load(&h, &id).await
+                });
                 let changed = handle(&hub, &c, pin(pinned)).await;
                 assert!(loading.finish().is_err() && changed.is_ok());
-                let b = crate::ops::get_or_load(&hub, &s.id).await.unwrap_or_else(|_| panic!("load"));
+                let b = crate::ops::get_or_load(&hub, &s.id)
+                    .await
+                    .unwrap_or_else(|_| panic!("load"));
                 assert!(b.info().pinned_at.is_some() == pinned);
-                b.lock().messages.push(user_message(MessageSource::Human, "edit".into(), vec![]));
+                b.lock()
+                    .messages
+                    .push(user_message(MessageSource::Human, "edit".into(), vec![]));
                 crate::ops::persist(&hub, &b);
                 let saved = hub.store.load(&s.id).unwrap_or_else(|_| panic!("history"));
-                assert!(saved.info.pinned_at == b.info().pinned_at && !b.lock().text_base.conflicted());
+                assert!(
+                    saved.info.pinned_at == b.info().pinned_at && !b.lock().text_base.conflicted()
+                );
                 assert_eq!(saved.messages.len(), b.lock().messages.len());
             }
             let b = hub.session(&s.id).expect("live");
@@ -3669,10 +3955,20 @@ mod tests {
             let blocked = hub.loadable_session(&s.id).is_err() && hub.begin_delete(&s.id).is_err();
             assert!(release.send(()).is_ok());
             assert!(blocked);
-            assert!(tokio::time::timeout(crate::ops::SESSION_STOP_WAIT, async {
-                while hub.loadable_session(&s.id).is_err() { tokio::task::yield_now().await; }
-            }).await.is_ok());
-            assert!(hub.store.load(&s.id).is_ok_and(|p| p.info.pinned_at.is_some()));
+            assert!(
+                tokio::time::timeout(crate::ops::SESSION_STOP_WAIT, async {
+                    while hub.loadable_session(&s.id).is_err() {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .is_ok()
+            );
+            assert!(
+                hub.store
+                    .load(&s.id)
+                    .is_ok_and(|p| p.info.pinned_at.is_some())
+            );
         }
     }
 
@@ -3681,24 +3977,47 @@ mod tests {
         use ref_proto::ServerFrame;
         let (hub, s) = fixture(false).await;
         let clients = [hub.add_conn(), hub.add_conn()];
-        for c in &clients { c.lock().hello = true; }
+        for c in &clients {
+            c.lock().hello = true;
+        }
         let (h, a) = (hub.clone(), s.clone());
-        let close = paused("announce", async move { crate::ops::close_session(&h, &a).await });
-        let delete = || Request::Delete { session_id: s.id.clone() };
+        let close = paused("announce", async move {
+            crate::ops::close_session(&h, &a).await
+        });
+        let delete = || Request::Delete {
+            session_id: s.id.clone(),
+        };
         let early = handle(&hub, &clients[0], delete()).await;
         close.finish();
         if early.is_err() {
-            let pin = Request::SetPinned { session_id: s.id.clone(), pinned: true };
+            let pin = Request::SetPinned {
+                session_id: s.id.clone(),
+                pinned: true,
+            };
             assert!(handle(&hub, &clients[0], pin).await.is_ok());
             assert!(handle(&hub, &clients[0], delete()).await.is_ok());
         }
         for c in &clients {
-            let order: Vec<_> = c.out.drain().into_iter().filter_map(|f| match f {
-                ServerFrame::HistoryChanged { change: Some(HistoryChange::Upserted { .. }), .. } => Some(1),
-                ServerFrame::HistoryChanged { change: Some(HistoryChange::Pinned { .. }), .. } => Some(2),
-                ServerFrame::HistoryChanged { change: Some(HistoryChange::Deleted { .. }), .. } => Some(3),
-                _ => None,
-            }).collect();
+            let order: Vec<_> = c
+                .out
+                .drain()
+                .into_iter()
+                .filter_map(|f| match f {
+                    ServerFrame::HistoryChanged {
+                        change: Some(HistoryChange::Upserted { .. }),
+                        ..
+                    } => Some(1),
+                    ServerFrame::HistoryChanged {
+                        change: Some(HistoryChange::Pinned { .. }),
+                        ..
+                    } => Some(2),
+                    ServerFrame::HistoryChanged {
+                        change: Some(HistoryChange::Deleted { .. }),
+                        ..
+                    } => Some(3),
+                    _ => None,
+                })
+                .collect();
             assert_eq!(order, [1, 2, 3]);
         }
         assert!(early.is_err());
@@ -3715,9 +4034,18 @@ mod tests {
             let task = paused(point, async move {
                 let session_id = a.id.clone();
                 let req = match point {
-                    "rename" => Request::Rename { session_id, name: "late".into() },
-                    "agent" => Request::SetAgent { session_id, agent: a.info().agent },
-                    "goal" => Request::SetGoal { session_id, goal: None },
+                    "rename" => Request::Rename {
+                        session_id,
+                        name: "late".into(),
+                    },
+                    "agent" => Request::SetAgent {
+                        session_id,
+                        agent: a.info().agent,
+                    },
+                    "goal" => Request::SetGoal {
+                        session_id,
+                        goal: None,
+                    },
                     "compact" => Request::Compact { session_id },
                     _ => {
                         run_shell(h, a, "\0fixture-output".into()).await;
@@ -3730,7 +4058,12 @@ mod tests {
             assert!(handle(&hub, &c, attach_req(&s, true)).await.is_ok());
             c.out.drain();
             assert!(task.finish());
-            assert!(!c.out.drain().iter().any(|f| matches!(f, ref_proto::ServerFrame::Event { .. })));
+            assert!(
+                !c.out
+                    .drain()
+                    .iter()
+                    .any(|f| matches!(f, ref_proto::ServerFrame::Event { .. }))
+            );
             assert_eq!(s.lock().messages.len(), 1);
         }
     }
@@ -3911,31 +4244,58 @@ mod tests {
         let legacy = dir.join("sessions");
         assert!(std::fs::create_dir_all(&legacy).is_ok());
         let info = SessionInfo {
-            id: "s".into(), name: "history".into(), title: String::new(), agent: "build".into(),
-            model: Default::default(), cwd: dir.to_string_lossy().into_owned(),
-            created_at: 1, updated_at: 2, status: ref_proto::SessionStatus::Idle, attached: 0,
-            live: false, parent: None, must_report: false, context: Default::default(),
-            todos: Vec::new(), busy_since: None, last_error: None, pinned_at: None,
-            closed_at: None, goal: None,
+            id: "s".into(),
+            name: "history".into(),
+            title: String::new(),
+            agent: "build".into(),
+            model: Default::default(),
+            cwd: dir.to_string_lossy().into_owned(),
+            created_at: 1,
+            updated_at: 2,
+            status: ref_proto::SessionStatus::Idle,
+            attached: 0,
+            live: false,
+            parent: None,
+            must_report: false,
+            context: Default::default(),
+            todos: Vec::new(),
+            busy_since: None,
+            last_error: None,
+            pinned_at: None,
+            closed_at: None,
+            goal: None,
         };
-        let messages = rows.iter().enumerate().map(|(i, (id, source, text))| {
-            use base64::Engine as _;
-            let mut images = Vec::new();
-            if *source == MessageSource::Human {
-                let mut bytes = std::io::Cursor::new(Vec::new());
-                let pixels = image::RgbaImage::from_pixel(2, 2, image::Rgba([i as u8, 0, 0, 255]));
-                assert!(pixels.write_to(&mut bytes, image::ImageFormat::Png).is_ok());
-                images.push(ImageData::new("image/png",
-                    base64::engine::general_purpose::STANDARD.encode(bytes.into_inner())));
-            }
-            let mut m = user_message(source.clone(), (*text).into(), images);
-            m.id = (*id).into();
-            m
-        }).collect();
+        let messages = rows
+            .iter()
+            .enumerate()
+            .map(|(i, (id, source, text))| {
+                use base64::Engine as _;
+                let mut images = Vec::new();
+                if *source == MessageSource::Human {
+                    let mut bytes = std::io::Cursor::new(Vec::new());
+                    let pixels =
+                        image::RgbaImage::from_pixel(2, 2, image::Rgba([i as u8, 0, 0, 255]));
+                    assert!(pixels.write_to(&mut bytes, image::ImageFormat::Png).is_ok());
+                    images.push(ImageData::new(
+                        "image/png",
+                        base64::engine::general_purpose::STANDARD.encode(bytes.into_inner()),
+                    ));
+                }
+                let mut m = user_message(source.clone(), (*text).into(), images);
+                m.id = (*id).into();
+                m
+            })
+            .collect();
         let data = serde_json::to_vec(&crate::store::Persisted {
-            info, messages, reported: false, context_notice: false, model_explicit: false,
-            window_start_seq: 0, force_persist: false,
-        }).unwrap_or_else(|_| panic!("history fixture"));
+            info,
+            messages,
+            reported: false,
+            context_notice: false,
+            model_explicit: false,
+            window_start_seq: 0,
+            force_persist: false,
+        })
+        .unwrap_or_else(|_| panic!("history fixture"));
         assert!(std::fs::write(legacy.join("s.json"), data).is_ok());
         let mut opts = crate::HubOptions::new(dir);
         opts.home = None;
@@ -3947,9 +4307,18 @@ mod tests {
     }
 
     async fn history_attach(hub: &Arc<Hub>, conn: &Arc<Conn>) -> SessionSnapshot {
-        let result = handle(hub, conn, Request::Attach {
-            session_id: "s".into(), foreground: true, limit: None, goal: None,
-        }).await.unwrap_or_else(|_| panic!("attach"));
+        let result = handle(
+            hub,
+            conn,
+            Request::Attach {
+                session_id: "s".into(),
+                foreground: true,
+                limit: None,
+                goal: None,
+            },
+        )
+        .await
+        .unwrap_or_else(|_| panic!("attach"));
         serde_json::from_value(result["snapshot"].clone()).unwrap_or_else(|_| panic!("snapshot"))
     }
 
@@ -3957,44 +4326,87 @@ mod tests {
     async fn duplicate_history_is_pageable_without_alias_authority() {
         use MessageSource::{Compaction, Human};
         let (hub, conn) = history_hub(&[
-            ("x", Human, "old\ntext"), ("c", Compaction, "summary"),
-            ("x", Human, "new"), ("t", Human, "tail"),
+            ("x", Human, "old\ntext"),
+            ("c", Compaction, "summary"),
+            ("x", Human, "new"),
+            ("t", Human, "tail"),
         ]);
         let snap = history_attach(&hub, &conn).await;
         assert!(snap.start_seq == 3 && snap.total_messages == 4 && snap.messages.len() == 1);
         let result = messages(&hub, "s".into(), None, Some(0), Some(4), None)
-            .await.unwrap_or_else(|_| panic!("range"));
+            .await
+            .unwrap_or_else(|_| panic!("range"));
         let page: Vec<Message> = serde_json::from_value(result["messages"].clone())
             .unwrap_or_else(|_| panic!("messages"));
-        assert!(page.iter().map(|m| m.id.as_str()).eq(["history-dup@0", "c", "history-dup@2", "t"]));
+        assert!(page.iter().map(|m| m.id.as_str()).eq([
+            "history-dup@0",
+            "c",
+            "history-dup@2",
+            "t"
+        ]));
         for (i, body) in [(0, "old\ntext"), (2, "new")] {
             let m = &page[i];
-            assert!(m.source == MessageSource::Reminder && m.raw_text().contains(body)
-                && m.parts.iter().all(|p| matches!(p, Part::Text { .. })) && m.goal_context.is_none());
+            assert!(
+                m.source == MessageSource::Reminder
+                    && m.raw_text().contains(body)
+                    && m.parts.iter().all(|p| matches!(p, Part::Text { .. }))
+                    && m.goal_context.is_none()
+            );
         }
         for i in (1..4).rev() {
-            let prev = messages(&hub, "s".into(), Some(page[i].id.clone()), None, None, Some(1))
-                .await.unwrap_or_else(|_| panic!("before"));
-            assert!(prev["start_seq"] == i - 1 && prev["end_seq"] == i
-                && prev["messages"][0]["id"] == page[i - 1].id.as_str());
+            let prev = messages(
+                &hub,
+                "s".into(),
+                Some(page[i].id.clone()),
+                None,
+                None,
+                Some(1),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("before"));
+            assert!(
+                prev["start_seq"] == i - 1
+                    && prev["end_seq"] == i
+                    && prev["messages"][0]["id"] == page[i - 1].id.as_str()
+            );
         }
         for mid in ["x", "history-dup@0", "history-dup@2"] {
-            assert!(matches!(get_image(&hub, &conn, "s".into(), format!("{mid}:1:0")).await,
-                Err(e) if e.code.is_none() && e.message == IMAGE_GONE));
-            assert!(undo(&hub, &conn, "s".into(), Some(mid.into())).await.is_err());
+            assert!(
+                matches!(get_image(&hub, &conn, "s".into(), format!("{mid}:1:0")).await,
+                Err(e) if e.code.is_none() && e.message == IMAGE_GONE)
+            );
+            assert!(
+                undo(&hub, &conn, "s".into(), Some(mid.into()))
+                    .await
+                    .is_err()
+            );
         }
-        let tail = get_image(&hub, &conn, "s".into(), "t:1:0".into()).await.unwrap_or_else(|_| panic!("tail image"));
-        assert!(tail["image"]["data"].as_str().is_some_and(|data| !data.is_empty()));
+        let tail = get_image(&hub, &conn, "s".into(), "t:1:0".into())
+            .await
+            .unwrap_or_else(|_| panic!("tail image"));
+        assert!(
+            tail["image"]["data"]
+                .as_str()
+                .is_some_and(|data| !data.is_empty())
+        );
         let _ = conn.out.drain();
-        let reply = undo(&hub, &conn, "s".into(), None).await.unwrap_or_else(|_| panic!("undo tail"));
-        assert!(reply["text"] == "tail" && reply["images"].as_array().is_some_and(|a| a.len() == 1));
+        let reply = undo(&hub, &conn, "s".into(), None)
+            .await
+            .unwrap_or_else(|_| panic!("undo tail"));
+        assert!(
+            reply["text"] == "tail" && reply["images"].as_array().is_some_and(|a| a.len() == 1)
+        );
         assert!(conn.out.drain().into_iter().any(|f| matches!(f, ref_proto::ServerFrame::Event {
             event: ref_proto::SessionEvent::Reset { start_seq: 2, total_messages: 3, messages, .. }, ..
         } if messages.len() == 1 && messages[0].id == "history-dup@2")));
         assert!(undo(&hub, &conn, "s".into(), None).await.is_err());
         let snap = history_attach(&hub, &conn).await;
-        assert!(snap.start_seq == 2 && snap.total_messages == 3 && snap.messages.len() == 1
-            && snap.messages[0].id == "history-dup@2");
+        assert!(
+            snap.start_seq == 2
+                && snap.total_messages == 3
+                && snap.messages.len() == 1
+                && snap.messages[0].id == "history-dup@2"
+        );
         let _ = hub.store.close();
         let _ = std::fs::remove_dir_all(&hub.opts.data_dir);
     }
@@ -4005,42 +4417,78 @@ mod tests {
         for indexed in [true, false] {
             let long = "a".repeat(crate::session::PAGE_BYTES);
             let (hub, conn) = history_hub(&[
-                ("history-dup@2", Human, "occupied"), ("history-dup@2@1", Human, "also occupied"),
-                ("x", Human, &long), ("x", Human, "history-dup@2@2"),
-                ("history-gap@5", Human, "gap name"), ("history-gap@5@1", Human, "bad"),
+                ("history-dup@2", Human, "occupied"),
+                ("history-dup@2@1", Human, "also occupied"),
+                ("x", Human, &long),
+                ("x", Human, "history-dup@2@2"),
+                ("history-gap@5", Human, "gap name"),
+                ("history-gap@5@1", Human, "bad"),
             ]);
             assert!(hub.store.flush().is_ok());
             {
-                let db = rusqlite::Connection::open(&hub.store.path).unwrap_or_else(|_| panic!("fixture"));
+                let db = rusqlite::Connection::open(&hub.store.path)
+                    .unwrap_or_else(|_| panic!("fixture"));
                 if !indexed {
                     assert!(db.execute_batch("DROP INDEX messages_id").is_ok());
                 }
-                assert!(matches!(db.execute(
-                    "UPDATE messages SET data='{' WHERE session_id='s' AND seq=5", [],
-                ), Ok(1)));
+                assert!(matches!(
+                    db.execute(
+                        "UPDATE messages SET data='{' WHERE session_id='s' AND seq=5",
+                        [],
+                    ),
+                    Ok(1)
+                ));
             }
             let snap = history_attach(&hub, &conn).await;
-            assert!(snap.start_seq == 5 && snap.total_messages == 6 && snap.messages.len() == 1
-                && snap.messages[0].id == "history-gap@5@2");
+            assert!(
+                snap.start_seq == 5
+                    && snap.total_messages == 6
+                    && snap.messages.len() == 1
+                    && snap.messages[0].id == "history-gap@5@2"
+            );
             let before = |id: &str| messages(&hub, "s".into(), Some(id.into()), None, None, None);
             for id in [
-                "history-gap@5", "history-gap@5@1", "history-dup@2", "history-dup@2@1",
-                "history-dup@2@0", "history-dup@2@02", "history-dup@02@2", "history-dup@+2@2",
-                "history-dup@2@2@1", "history-gap@2@2", "history-dup@6", "history-dup@2@3",
-                "history-dup@18446744073709551616", "history-gap@5@18446744073709551616", "x",
+                "history-gap@5",
+                "history-gap@5@1",
+                "history-dup@2",
+                "history-dup@2@1",
+                "history-dup@2@0",
+                "history-dup@2@02",
+                "history-dup@02@2",
+                "history-dup@+2@2",
+                "history-dup@2@2@1",
+                "history-gap@2@2",
+                "history-dup@6",
+                "history-dup@2@3",
+                "history-dup@18446744073709551616",
+                "history-gap@5@18446744073709551616",
+                "x",
             ] {
                 assert!(matches!(before(id).await, Err(e) if e.message == MESSAGE_GONE));
             }
-            let pair = before("history-gap@5@2").await.unwrap_or_else(|_| panic!("pair"));
-            assert!(pair["start_seq"] == 3 && pair["end_seq"] == 5
-                && pair["messages"][0]["id"] == "history-dup@3");
-            let large = before("history-dup@3").await.unwrap_or_else(|_| panic!("oversize first row"));
-            assert!(large["start_seq"] == 2 && large["end_seq"] == 3
-                && large["messages"][0]["id"] == "history-dup@2@2");
-            let first = before("history-dup@2@2").await.unwrap_or_else(|_| panic!("first rows"));
+            let pair = before("history-gap@5@2")
+                .await
+                .unwrap_or_else(|_| panic!("pair"));
+            assert!(
+                pair["start_seq"] == 3
+                    && pair["end_seq"] == 5
+                    && pair["messages"][0]["id"] == "history-dup@3"
+            );
+            let large = before("history-dup@3")
+                .await
+                .unwrap_or_else(|_| panic!("oversize first row"));
+            assert!(
+                large["start_seq"] == 2
+                    && large["end_seq"] == 3
+                    && large["messages"][0]["id"] == "history-dup@2@2"
+            );
+            let first = before("history-dup@2@2")
+                .await
+                .unwrap_or_else(|_| panic!("first rows"));
             assert!(first["start_seq"] == 0 && first["end_seq"] == 2);
             let forward = messages(&hub, "s".into(), None, Some(2), Some(6), None)
-                .await.unwrap_or_else(|_| panic!("forward"));
+                .await
+                .unwrap_or_else(|_| panic!("forward"));
             assert!(forward["end_seq"] == 3 && forward["messages"] == large["messages"]);
             let s = hub.session("s").expect("live");
             let mut shadow = user_message(Human, "held".into(), vec![]);
@@ -4056,62 +4504,120 @@ mod tests {
     async fn strict_undo_reinstalls_the_barrier_and_keeps_the_unique_tail() {
         use MessageSource::{Compaction, Human};
         let (hub, conn) = history_hub(&[
-            ("early", Human, "older"), ("x", Human, "old"), ("c", Compaction, "first"),
-            ("x", Human, "new"), ("t", Human, "tail"), ("d", Compaction, "second"),
+            ("early", Human, "older"),
+            ("x", Human, "old"),
+            ("c", Compaction, "first"),
+            ("x", Human, "new"),
+            ("t", Human, "tail"),
+            ("d", Compaction, "second"),
         ]);
         let snap = history_attach(&hub, &conn).await;
         assert!(snap.start_seq == 5 && snap.total_messages == 6);
         let _ = conn.out.drain();
         for id in ["early", "x", "c", "history-dup@3"] {
-            assert!(matches!(undo(&hub, &conn, "s".into(), Some(id.into())).await,
-                Err(e) if e.code.is_none()));
+            assert!(
+                matches!(undo(&hub, &conn, "s".into(), Some(id.into())).await,
+                Err(e) if e.code.is_none())
+            );
         }
-        assert!(!conn.out.drain().into_iter().any(|f| matches!(f, ref_proto::ServerFrame::Event {
-            event: ref_proto::SessionEvent::Reset { .. }, ..
-        })));
-        assert!(get_image(&hub, &conn, "s".into(), "early:1:0".into()).await.is_ok());
-        assert!(undo(&hub, &conn, "s".into(), Some("d".into())).await.is_ok());
+        assert!(!conn.out.drain().into_iter().any(|f| matches!(
+            f,
+            ref_proto::ServerFrame::Event {
+                event: ref_proto::SessionEvent::Reset { .. },
+                ..
+            }
+        )));
+        assert!(
+            get_image(&hub, &conn, "s".into(), "early:1:0".into())
+                .await
+                .is_ok()
+        );
+        assert!(
+            undo(&hub, &conn, "s".into(), Some("d".into()))
+                .await
+                .is_ok()
+        );
         let s = hub.session("s").expect("live");
         {
             let st = s.lock();
-            assert!(st.history_barrier && st.window_start_seq == 4 && st.messages.len() == 1
-                && st.messages[0].id == "t" && st.text_base.id_floor() == 4);
+            assert!(
+                st.history_barrier
+                    && st.window_start_seq == 4
+                    && st.messages.len() == 1
+                    && st.messages[0].id == "t"
+                    && st.text_base.id_floor() == 4
+            );
         }
-        assert!(matches!(undo(&hub, &conn, "s".into(), Some("t".into())).await,
-            Ok(v) if v["text"] == "tail"));
+        assert!(
+            matches!(undo(&hub, &conn, "s".into(), Some("t".into())).await,
+            Ok(v) if v["text"] == "tail")
+        );
         assert!(undo(&hub, &conn, "s".into(), None).await.is_err());
         crate::ops::close_session(&hub, &s).await;
         assert!(hub.session("s").is_none());
-        assert!(get_image(&hub, &conn, "s".into(), "x:1:0".into()).await.is_err());
-        assert!(get_image(&hub, &conn, "s".into(), "early:1:0".into()).await.is_ok());
+        assert!(
+            get_image(&hub, &conn, "s".into(), "x:1:0".into())
+                .await
+                .is_err()
+        );
+        assert!(
+            get_image(&hub, &conn, "s".into(), "early:1:0".into())
+                .await
+                .is_ok()
+        );
         let again = history_attach(&hub, &conn).await;
-        assert!(again.start_seq == 3 && again.total_messages == 4 && again.messages.len() == 1
-            && again.messages[0].id == "history-dup@3");
+        assert!(
+            again.start_seq == 3
+                && again.total_messages == 4
+                && again.messages.len() == 1
+                && again.messages[0].id == "history-dup@3"
+        );
         assert!(hub.store.flush().is_ok());
         {
-            let db = rusqlite::Connection::open(&hub.store.path).unwrap_or_else(|_| panic!("fixture"));
-            assert!(matches!(db.execute("DELETE FROM messages WHERE session_id='s' AND seq=1", []), Ok(1)));
+            let db =
+                rusqlite::Connection::open(&hub.store.path).unwrap_or_else(|_| panic!("fixture"));
+            assert!(matches!(
+                db.execute("DELETE FROM messages WHERE session_id='s' AND seq=1", []),
+                Ok(1)
+            ));
         }
         // A fresh single-hit query alone would now grant the old ambiguous key.
-        assert!(matches!(hub.store.load_bound("s", "x", Some(4)), Ok(Some((3, _)))));
-        assert!(matches!(get_image(&hub, &conn, "s".into(), "x:1:0".into()).await,
-            Err(e) if e.message == IMAGE_GONE && e.code.is_none()));
+        assert!(matches!(
+            hub.store.load_bound("s", "x", Some(4)),
+            Ok(Some((3, _)))
+        ));
+        assert!(
+            matches!(get_image(&hub, &conn, "s".into(), "x:1:0".into()).await,
+            Err(e) if e.message == IMAGE_GONE && e.code.is_none())
+        );
         let _ = hub.store.close();
         let _ = std::fs::remove_dir_all(&hub.opts.data_dir);
     }
 
     #[derive(Clone, Copy, PartialEq)]
-    enum PageRoute { Range, Before, Mixed }
+    enum PageRoute {
+        Range,
+        Before,
+        Mixed,
+    }
 
     fn range_req(start: u64, end: u64, limit: Option<u32>) -> Request {
         Request::Messages {
-            session_id: "s".into(), before: None, start_seq: Some(start), end_seq: Some(end), limit,
+            session_id: "s".into(),
+            before: None,
+            start_seq: Some(start),
+            end_seq: Some(end),
+            limit,
         }
     }
 
     fn before_req(id: &str, limit: Option<u32>) -> Request {
         Request::Messages {
-            session_id: "s".into(), before: Some(id.into()), start_seq: None, end_seq: None, limit,
+            session_id: "s".into(),
+            before: Some(id.into()),
+            start_seq: None,
+            end_seq: None,
+            limit,
         }
     }
 
@@ -4125,16 +4631,22 @@ mod tests {
         let Ok(page) = serde_json::from_value::<Vec<Message>>(v["messages"].clone()) else {
             return false;
         };
-        v["start_seq"] == start && v["end_seq"] == start + rows.len() as u64
-            && v["more_before"] == (start > 0) && page.len() == rows.len()
+        v["start_seq"] == start
+            && v["end_seq"] == start + rows.len() as u64
+            && v["more_before"] == (start > 0)
+            && page.len() == rows.len()
             && page.iter().zip(rows).all(|(m, &(id, text, picture))| {
-                m.id == id && m.raw_text() == text && match m.parts.as_slice() {
-                    [Part::Text { .. }] => !picture,
-                    [Part::Text { .. }, Part::Image { image, .. }] => {
-                        picture && image.is_stub() && image.id.as_deref() == Some(format!("{id}:1:0").as_str())
+                m.id == id
+                    && m.raw_text() == text
+                    && match m.parts.as_slice() {
+                        [Part::Text { .. }] => !picture,
+                        [Part::Text { .. }, Part::Image { image, .. }] => {
+                            picture
+                                && image.is_stub()
+                                && image.id.as_deref() == Some(format!("{id}:1:0").as_str())
+                        }
+                        _ => false,
                     }
-                    _ => false,
-                }
             })
     }
 
@@ -4155,7 +4667,11 @@ mod tests {
     }
 
     #[derive(Debug, PartialEq)]
-    enum PageOutcome { Gone, ReusedStub, Unexpected }
+    enum PageOutcome {
+        Gone,
+        ReusedStub,
+        Unexpected,
+    }
 
     async fn collision_reply(route: PageRoute, readonly: bool) -> PageOutcome {
         let (hub, owner) = page_history(route, "disk");
@@ -4166,9 +4682,13 @@ mod tests {
         assert!(snap.start_seq == window && snap.total_messages == window + 2);
         {
             let st = s.lock();
-            assert!(st.window_start_seq == window && !st.text_base.ambiguous("p")
-                && st.messages.iter().map(|m| m.id.as_str()).eq(["c", "t"])
-                && st.queue.is_empty() && st.handoff_queue.is_none());
+            assert!(
+                st.window_start_seq == window
+                    && !st.text_base.ambiguous("p")
+                    && st.messages.iter().map(|m| m.id.as_str()).eq(["c", "t"])
+                    && st.queue.is_empty()
+                    && st.handoff_queue.is_none()
+            );
         }
         let conn = if readonly {
             let observer = hub.add_conn();
@@ -4180,17 +4700,34 @@ mod tests {
             owner
         };
         let ask = |req| handle(&hub, &conn, req);
-        let image = |id: &str| Request::GetImage { session_id: "s".into(), image_id: format!("{id}:1:0") };
+        let image = |id: &str| Request::GetImage {
+            session_id: "s".into(),
+            image_id: format!("{id}:1:0"),
+        };
         let old = ask(range_req(0, 1, None)).await;
         assert!(exact_page(&old, 0, &[("p", "old", true)]));
-        let a = ask(image("p")).await.unwrap_or_else(|_| panic!("prefix image"));
-        let b = ask(image("t")).await.unwrap_or_else(|_| panic!("tail image"));
-        assert!(a["image"]["data"].as_str().is_some_and(|v| !v.is_empty())
-            && b["image"]["data"].as_str().is_some_and(|v| !v.is_empty())
-            && a["image"]["data"] != b["image"]["data"]);
-        let clean = [("d", "disk", true), ("c", "summary", false), ("t", "new", true)];
+        let a = ask(image("p"))
+            .await
+            .unwrap_or_else(|_| panic!("prefix image"));
+        let b = ask(image("t"))
+            .await
+            .unwrap_or_else(|_| panic!("tail image"));
+        assert!(
+            a["image"]["data"].as_str().is_some_and(|v| !v.is_empty())
+                && b["image"]["data"].as_str().is_some_and(|v| !v.is_empty())
+                && a["image"]["data"] != b["image"]["data"]
+        );
+        let clean = [
+            ("d", "disk", true),
+            ("c", "summary", false),
+            ("t", "new", true),
+        ];
         let visible = if mixed { &clean[..] } else { &clean[1..] };
-        assert!(exact_page(&ask(range_req(1, window + 2, None)).await, 1, visible));
+        assert!(exact_page(
+            &ask(range_req(1, window + 2, None)).await,
+            1,
+            visible
+        ));
 
         // An anomalous unsaved resident, not a duplicate seen during import.
         {
@@ -4206,7 +4743,8 @@ mod tests {
             PageRoute::Range => range_req(3, 4, None),
             PageRoute::Before => before_req("z", Some(1)),
             PageRoute::Mixed => range_req(1, 5, Some(4)),
-        }).await;
+        })
+        .await;
         let mut wrong = if mixed { clean.to_vec() } else { Vec::new() };
         wrong.push(("p", "new", true));
         let outcome = if page_gone(&reply) {
@@ -4219,7 +4757,11 @@ mod tests {
 
         assert!(page_gone(&ask(range_req(0, 1, None)).await));
         assert!(page_gone(&ask(before_req("p", None)).await));
-        assert!(ask(image("p")).await.is_err_and(|e| e.message == IMAGE_GONE && e.code.is_none()));
+        assert!(
+            ask(image("p"))
+                .await
+                .is_err_and(|e| e.message == IMAGE_GONE && e.code.is_none())
+        );
         if mixed {
             assert!(page_gone(&ask(range_req(0, 5, None)).await));
             assert!(exact_page(&ask(range_req(1, 4, None)).await, 1, &clean));
@@ -4257,21 +4799,34 @@ mod tests {
     async fn prefix_page_controls(indexed: bool) {
         use MessageSource::{Compaction, Human};
         let (hub, conn) = history_hub(&[
-            ("p", Human, "broken"), ("x", Human, "one"), ("x", Human, "two"),
-            ("d", Human, "disk"), ("c", Compaction, "summary"), ("t", Human, "new"),
+            ("p", Human, "broken"),
+            ("x", Human, "one"),
+            ("x", Human, "two"),
+            ("d", Human, "disk"),
+            ("c", Compaction, "summary"),
+            ("t", Human, "new"),
         ]);
         assert!(hub.store.flush().is_ok());
         {
-            let db = rusqlite::Connection::open(&hub.store.path).unwrap_or_else(|_| panic!("fixture"));
+            let db =
+                rusqlite::Connection::open(&hub.store.path).unwrap_or_else(|_| panic!("fixture"));
             if !indexed {
                 assert!(db.execute_batch("DROP INDEX messages_id").is_ok());
             }
-            assert!(matches!(db.execute(
-                "UPDATE messages SET data='{' WHERE session_id='s' AND seq=0", [],
-            ), Ok(1)));
-            assert!(matches!(db.execute(
-                "INSERT INTO messages(session_id,seq,id,data) VALUES('other',0,'u','{')", [],
-            ), Ok(1)));
+            assert!(matches!(
+                db.execute(
+                    "UPDATE messages SET data='{' WHERE session_id='s' AND seq=0",
+                    [],
+                ),
+                Ok(1)
+            ));
+            assert!(matches!(
+                db.execute(
+                    "INSERT INTO messages(session_id,seq,id,data) VALUES('other',0,'u','{')",
+                    [],
+                ),
+                Ok(1)
+            ));
         }
         assert!(history_attach(&hub, &conn).await.start_seq == 4);
         let s = hub.session("s").expect("live");
@@ -4283,27 +4838,52 @@ mod tests {
             st.handoff_queue = Some(vec![text_row("held", "shadow")].into());
         }
         let ask = |req| handle(&hub, &conn, req);
-        let rows = [("d", "disk", true), ("c", "summary", false), ("t", "new", true), ("u", "unsaved", false)];
+        let rows = [
+            ("d", "disk", true),
+            ("c", "summary", false),
+            ("t", "new", true),
+            ("u", "unsaved", false),
+        ];
         assert!(exact_page(&ask(range_req(3, 7, None)).await, 3, &rows));
         assert!(exact_page(&ask(range_req(4, 7, None)).await, 4, &rows[1..]));
-        assert!(exact_page(&ask(before_req("u", None)).await, 4, &rows[1..3]));
-        assert!(exact_page(&ask(before_req("c", Some(1))).await, 3, &rows[..1]));
-        for (anchor, seq, alias) in [("d", 2, "history-dup@2"), ("history-dup@2", 1, "history-dup@1"),
-            ("history-dup@1", 0, "history-gap@0")]
-        {
-            let v = ask(before_req(anchor, Some(1))).await.unwrap_or_else(|_| panic!("disk anchor"));
-            assert!(v["start_seq"] == seq && v["end_seq"] == seq + 1 && v["messages"][0]["id"] == alias);
+        assert!(exact_page(
+            &ask(before_req("u", None)).await,
+            4,
+            &rows[1..3]
+        ));
+        assert!(exact_page(
+            &ask(before_req("c", Some(1))).await,
+            3,
+            &rows[..1]
+        ));
+        for (anchor, seq, alias) in [
+            ("d", 2, "history-dup@2"),
+            ("history-dup@2", 1, "history-dup@1"),
+            ("history-dup@1", 0, "history-gap@0"),
+        ] {
+            let v = ask(before_req(anchor, Some(1)))
+                .await
+                .unwrap_or_else(|_| panic!("disk anchor"));
+            assert!(
+                v["start_seq"] == seq && v["end_seq"] == seq + 1 && v["messages"][0]["id"] == alias
+            );
         }
         assert!(page_gone(&ask(before_req("history-gap@2", None)).await));
         assert!(page_gone(&ask(before_req("held", None)).await));
         // The damaged column still owns p. Neither a later hit in a batch nor
         // an occupied anchor with a clean preceding page may be overlooked.
-        s.lock().messages.extend([text_row("p", "plain"), text_row("z", "anchor")]);
+        s.lock()
+            .messages
+            .extend([text_row("p", "plain"), text_row("z", "anchor")]);
         assert!(page_gone(&ask(range_req(6, 8, None)).await));
         assert!(page_gone(&ask(before_req("z", Some(3))).await));
         assert!(page_gone(&ask(before_req("p", Some(1))).await));
         assert!(page_gone(&ask(range_req(3, 8, None)).await));
-        assert!(exact_page(&ask(range_req(6, 8, Some(0))).await, 6, &rows[3..]));
+        assert!(exact_page(
+            &ask(range_req(6, 8, Some(0))).await,
+            6,
+            &rows[3..]
+        ));
         assert!(exact_page(&ask(range_req(7, 7, None)).await, 7, &[]));
         assert!(exact_page(&ask(range_req(7, 4, None)).await, 7, &[]));
         let _ = hub.store.close();
@@ -4327,7 +4907,8 @@ mod tests {
                         (range_req(3, 5, Some(2)), 3, ("u", text, false))
                     }
                     PageRoute::Before => {
-                        st.messages.extend([p, text_row("u", text), text_row("z", "anchor")]);
+                        st.messages
+                            .extend([p, text_row("u", text), text_row("z", "anchor")]);
                         (before_req("z", Some(2)), 4, ("u", text, false))
                     }
                     PageRoute::Mixed => {
@@ -4358,20 +4939,39 @@ mod tests {
         let (hub, conn) = page_history(PageRoute::Range, "disk");
         let _ = history_attach(&hub, &conn).await;
         let s = hub.session("s").expect("live");
-        let (seq, identical) = hub.store.load_bound("s", "p", Some(1)).ok().flatten().expect("prefix");
+        let (seq, identical) = hub
+            .store
+            .load_bound("s", "p", Some(1))
+            .ok()
+            .flatten()
+            .expect("prefix");
         assert!(seq == 0 && identical.image("p:1:0").is_some_and(|i| !i.is_stub()));
         s.lock().messages.push(identical);
         assert!(page_gone(&handle(&hub, &conn, range_req(3, 4, None)).await));
         {
             let mut st = s.lock();
             st.messages.pop();
-            st.messages.extend((0..1001).map(|i| text_row(&format!("n{i}"), "short")));
+            st.messages
+                .extend((0..1001).map(|i| text_row(&format!("n{i}"), "short")));
         }
-        for (limit, count) in [(Some(0), 1), (Some(1), 1), (None, 100), (Some(u32::MAX), 1000)] {
-            let next = handle(&hub, &conn, range_req(3, u64::MAX, limit)).await.unwrap_or_else(|_| panic!("forward"));
-            let prev = handle(&hub, &conn, before_req("n1000", limit)).await.unwrap_or_else(|_| panic!("backward"));
-            assert!(next["start_seq"] == 3 && next["end_seq"] == 3 + count
-                && prev["start_seq"] == 1003 - count && prev["end_seq"] == 1003);
+        for (limit, count) in [
+            (Some(0), 1),
+            (Some(1), 1),
+            (None, 100),
+            (Some(u32::MAX), 1000),
+        ] {
+            let next = handle(&hub, &conn, range_req(3, u64::MAX, limit))
+                .await
+                .unwrap_or_else(|_| panic!("forward"));
+            let prev = handle(&hub, &conn, before_req("n1000", limit))
+                .await
+                .unwrap_or_else(|_| panic!("backward"));
+            assert!(
+                next["start_seq"] == 3
+                    && next["end_seq"] == 3 + count
+                    && prev["start_seq"] == 1003 - count
+                    && prev["end_seq"] == 1003
+            );
         }
         let _ = hub.store.close();
         let _ = std::fs::remove_dir_all(&hub.opts.data_dir);
@@ -4379,12 +4979,22 @@ mod tests {
         // With W=0 neither direction needs the DB. A supplied anchor wins over a range.
         let (hub, conn) = history_hub(&[("a", MessageSource::Human, "local")]);
         assert!(history_attach(&hub, &conn).await.start_seq == 0);
-        hub.session("s").expect("live").lock().messages.push(text_row("z", "anchor"));
+        hub.session("s")
+            .expect("live")
+            .lock()
+            .messages
+            .push(text_row("z", "anchor"));
         assert!(hub.store.close().is_ok());
         let mut req = range_req(1, 2, None);
-        if let Request::Messages { before, .. } = &mut req { *before = Some("z".into()); }
+        if let Request::Messages { before, .. } = &mut req {
+            *before = Some("z".into());
+        }
         for query in [req, range_req(0, 1, None)] {
-            assert!(exact_page(&handle(&hub, &conn, query).await, 0, &[("a", "local", true)]));
+            assert!(exact_page(
+                &handle(&hub, &conn, query).await,
+                0,
+                &[("a", "local", true)]
+            ));
         }
         let _ = std::fs::remove_dir_all(&hub.opts.data_dir);
     }
@@ -4399,7 +5009,11 @@ mod tests {
             if route == PageRoute::Before {
                 st.messages.push(text_row("z", "anchor"));
             }
-            (st.window_start_seq, st.text_base.clone(), st.messages.clone())
+            (
+                st.window_start_seq,
+                st.text_base.clone(),
+                st.messages.clone(),
+            )
         };
         let reset = || {
             let mut st = s.lock();
@@ -4417,7 +5031,10 @@ mod tests {
         };
         let pause = || {
             let (h, c, req) = (hub.clone(), conn.clone(), request());
-            paused("page-prefix-checked", async move { handle(&h, &c, req).await })
+            paused(
+                "page-prefix-checked",
+                async move { handle(&h, &c, req).await },
+            )
         };
         let attempt = |change: fn(&mut SessionState)| {
             reset();
@@ -4426,31 +5043,50 @@ mod tests {
             work.finish()
         };
         assert!(page_gone(&attempt(|st| st.window_start_seq += 1)));
-        assert!(page_gone(&attempt(|st| st.text_base = crate::store::TextBase::fresh())));
+        assert!(page_gone(&attempt(
+            |st| st.text_base = crate::store::TextBase::fresh()
+        )));
         assert!(page_gone(&attempt(|st| st.closed = true)));
         assert!(page_gone(&attempt(|st| st.messages.truncate(2))));
         assert!(page_gone(&attempt(|st| st.messages[2].id = "p".into())));
         assert!(page_gone(&attempt(|st| st.messages.swap(1, 2))));
-        assert!(page_gone(&attempt(|st| st.queue.push_back(text_row("u", "duplicate")))));
+        assert!(page_gone(&attempt(|st| st
+            .queue
+            .push_back(text_row("u", "duplicate")))));
         if route == PageRoute::Before {
-            assert!(page_gone(&attempt(|st| st.messages.insert(1, text_row("v", "shift")))));
+            assert!(page_gone(&attempt(|st| st
+                .messages
+                .insert(1, text_row("v", "shift")))));
             assert!(page_gone(&attempt(|st| {
                 st.handoff_queue = Some(vec![st.messages[3].clone()].into());
             })));
         }
         if route == PageRoute::Mixed {
-            assert!(page_gone(&attempt(|st| st.messages.push(text_row("d", "disk name")))));
+            assert!(page_gone(&attempt(|st| st
+                .messages
+                .push(text_row("d", "disk name")))));
             assert!(page_gone(&attempt(|st| {
                 st.handoff_queue = Some(vec![text_row("d", "shadow")].into());
             })));
         }
 
-        let rows = [("d", "disk", true), ("c", "summary", false), ("t", "new", true), ("u", "initial", false)];
-        let (start, offset) = if route == PageRoute::Mixed { (1, 0) } else { (2, 2) };
+        let rows = [
+            ("d", "disk", true),
+            ("c", "summary", false),
+            ("t", "new", true),
+            ("u", "initial", false),
+        ];
+        let (start, offset) = if route == PageRoute::Mixed {
+            (1, 0)
+        } else {
+            (2, 2)
+        };
         let appended = attempt(|st| st.messages.push(text_row("v", "after")));
         assert!(exact_page(&appended, start, &rows[offset..]));
         let updated = attempt(|st| {
-            let Part::Text { text, .. } = &mut st.messages[2].parts[0] else { panic!("text") };
+            let Part::Text { text, .. } = &mut st.messages[2].parts[0] else {
+                panic!("text")
+            };
             *text = "updated".into();
             st.queue.push_back(text_row("q", "unrelated"));
             st.handoff_queue = Some(vec![st.messages[2].clone()].into());
@@ -4461,12 +5097,18 @@ mod tests {
 
         // A growing body cannot silently drop a previously proven row.
         reset();
-        let (touch, outside) = if route == PageRoute::Before { (2, 1) } else { (1, 2) };
+        let (touch, outside) = if route == PageRoute::Before {
+            (2, 1)
+        } else {
+            (1, 2)
+        };
         let long = "a".repeat(crate::session::PAGE_BYTES);
         let work = pause();
         {
             let mut st = s.lock();
-            let Part::Text { text, .. } = &mut st.messages[touch].parts[0] else { panic!("text") };
+            let Part::Text { text, .. } = &mut st.messages[touch].parts[0] else {
+                panic!("text")
+            };
             text.clone_from(&long);
         }
         assert!(page_gone(&work.finish()));
@@ -4493,19 +5135,31 @@ mod tests {
 
         reset();
         let work = pause();
-        let replacement = Session::new(s.info(), original.clone(), Default::default(), false, false);
+        let replacement =
+            Session::new(s.info(), original.clone(), Default::default(), false, false);
         {
             let mut st = replacement.lock();
             st.window_start_seq = window;
             st.text_base = base.clone();
         }
-        assert!(hub.remove_session("s").is_some_and(|old| Arc::ptr_eq(&old, &s)));
+        assert!(
+            hub.remove_session("s")
+                .is_some_and(|old| Arc::ptr_eq(&old, &s))
+        );
         hub.insert_session(replacement);
         assert!(page_gone(&work.finish()));
-        assert!(exact_page(&handle(&hub, &conn, request()).await, start, &rows[offset..]));
+        assert!(exact_page(
+            &handle(&hub, &conn, request()).await,
+            start,
+            &rows[offset..]
+        ));
         assert!(hub.store.close().is_ok());
         assert!(page_gone(&handle(&hub, &conn, request()).await));
-        assert!(exact_page(&handle(&hub, &conn, range_req(1, 1, None)).await, 1, &[]));
+        assert!(exact_page(
+            &handle(&hub, &conn, range_req(1, 1, None)).await,
+            1,
+            &[]
+        ));
         let _ = std::fs::remove_dir_all(&hub.opts.data_dir);
     }
 
@@ -4520,16 +5174,24 @@ mod tests {
     async fn live_and_queued_bindings_require_the_whole_prefix() {
         use MessageSource::{Compaction, Human};
         let (hub, conn) = history_hub(&[
-            ("p", Human, "prefix"), ("c", Compaction, "summary"), ("t", Human, "tail"),
+            ("p", Human, "prefix"),
+            ("c", Compaction, "summary"),
+            ("t", Human, "tail"),
         ]);
         let _ = history_attach(&hub, &conn).await;
         let s = hub.session("s").expect("live");
         let mut queued = s.lock().messages[1].clone();
         queued.id = "p".into();
         s.lock().queue.push_back(queued.clone());
-        assert!(matches!(get_image(&hub, &conn, "s".into(), "p:1:0".into()).await,
-            Err(e) if e.message == IMAGE_GONE && e.code.is_none()));
-        assert!(messages(&hub, "s".into(), None, Some(0), Some(1), None).await.is_err());
+        assert!(
+            matches!(get_image(&hub, &conn, "s".into(), "p:1:0".into()).await,
+            Err(e) if e.message == IMAGE_GONE && e.code.is_none())
+        );
+        assert!(
+            messages(&hub, "s".into(), None, Some(0), Some(1), None)
+                .await
+                .is_err()
+        );
         assert!(remove_queued(&hub, &conn, "s", "p").await.is_err());
         {
             let mut st = s.lock();
@@ -4538,9 +5200,15 @@ mod tests {
             st.messages.push(queued.clone());
         }
         // t itself is unique; a later unsaved message would delete a collision.
-        assert!(matches!(undo(&hub, &conn, "s".into(), Some("t".into())).await,
-            Err(e) if e.message == UNDO_CHANGED));
-        assert!(messages(&hub, "s".into(), Some("p".into()), None, None, None).await.is_err());
+        assert!(
+            matches!(undo(&hub, &conn, "s".into(), Some("t".into())).await,
+            Err(e) if e.message == UNDO_CHANGED)
+        );
+        assert!(
+            messages(&hub, "s".into(), Some("p".into()), None, None, None)
+                .await
+                .is_err()
+        );
         {
             let mut st = s.lock();
             assert!(st.messages.len() == 3);
@@ -4548,25 +5216,46 @@ mod tests {
             queued.id = "q".into();
             st.queue.push_back(queued.clone());
         }
-        assert!(get_image(&hub, &conn, "s".into(), "q:1:0".into()).await.is_ok());
+        assert!(
+            get_image(&hub, &conn, "s".into(), "q:1:0".into())
+                .await
+                .is_ok()
+        );
         let (h, c) = (hub.clone(), conn.clone());
-        let withdraw = paused("queue-restored", async move { remove_queued(&h, &c, "s", "q").await });
+        let withdraw = paused("queue-restored", async move {
+            remove_queued(&h, &c, "s", "q").await
+        });
         s.lock().handoff_queue = Some(vec![queued].into());
-        assert!(!matches!(withdraw.finish(), Ok(v) if v["removed"] == true || v.get("images").is_some()));
+        assert!(
+            !matches!(withdraw.finish(), Ok(v) if v["removed"] == true || v.get("images").is_some())
+        );
         assert!(s.lock().queue.len() == 1);
         s.lock().handoff_queue = None;
         assert!(matches!(remove_queued(&hub, &conn, "s", "q").await,
             Ok(v) if v["removed"] == true && v["images"].as_array().is_some_and(|a| a.len() == 1)));
-        assert!(matches!(remove_queued(&hub, &conn, "s", "q").await, Ok(v) if v["removed"] == false));
+        assert!(
+            matches!(remove_queued(&hub, &conn, "s", "q").await, Ok(v) if v["removed"] == false)
+        );
         assert!(hub.store.flush().is_ok() && !s.lock().text_base.conflicted());
         let _ = conn.out.drain();
         let (h, c) = (hub.clone(), conn.clone());
-        let pending = paused("undo-restored", async move { undo(&h, &c, "s".into(), None).await });
+        let pending = paused("undo-restored", async move {
+            undo(&h, &c, "s".into(), None).await
+        });
         {
-            let db = rusqlite::Connection::open(&hub.store.path).unwrap_or_else(|_| panic!("fixture"));
-            assert!(matches!(db.execute("UPDATE messages SET id='t' WHERE session_id='s' AND seq=0", []), Ok(1)));
+            let db =
+                rusqlite::Connection::open(&hub.store.path).unwrap_or_else(|_| panic!("fixture"));
+            assert!(matches!(
+                db.execute(
+                    "UPDATE messages SET id='t' WHERE session_id='s' AND seq=0",
+                    []
+                ),
+                Ok(1)
+            ));
         }
-        assert!(matches!(pending.finish(), Err(e) if e.message == UNDO_CHANGED && e.code.is_none()));
+        assert!(
+            matches!(pending.finish(), Err(e) if e.message == UNDO_CHANGED && e.code.is_none())
+        );
         assert!(s.lock().messages.len() == 2 && conn.out.drain().is_empty());
         let _ = hub.store.close();
         let _ = std::fs::remove_dir_all(&hub.opts.data_dir);
@@ -4590,19 +5279,36 @@ mod tests {
             let exit = gate(P::WatchExit);
             let saves = || [P::LiveStart, P::Staged, P::Committed, P::AfterCleanup].map(gate);
             let events = || {
-                assert!(can_restore(&conn) && !conn.out.overflow.load(SeqCst), "undo connection");
-                conn.out.drain().into_iter().filter_map(|frame| match frame {
-                    ServerFrame::Event { session_id, event } if session_id == s.id => Some(event),
-                    ServerFrame::Event { .. } | ServerFrame::Toast { .. } => panic!("undo unexpected frame"),
-                    _ => None,
-                }).collect::<Vec<_>>()
+                assert!(
+                    can_restore(&conn) && !conn.out.overflow.load(SeqCst),
+                    "undo connection"
+                );
+                conn.out
+                    .drain()
+                    .into_iter()
+                    .filter_map(|frame| match frame {
+                        ServerFrame::Event { session_id, event } if session_id == s.id => {
+                            Some(event)
+                        }
+                        ServerFrame::Event { .. } | ServerFrame::Toast { .. } => {
+                            panic!("undo unexpected frame")
+                        }
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
             };
             // Read the parent and full W=0 tail in one Store transaction. Never
             // install this read's base, or call this while FirstReceived is held.
             let saved = || {
                 assert!(hub.store.flush().is_ok(), "undo FIFO");
-                let loaded = hub.store.load_for_live(&s.id).unwrap_or_else(|_| panic!("undo stored history"));
-                assert!(loaded.p.window_start_seq == 0 && loaded.dup_anchor.is_none(), "undo stored window");
+                let loaded = hub
+                    .store
+                    .load_for_live(&s.id)
+                    .unwrap_or_else(|_| panic!("undo stored history"));
+                assert!(
+                    loaded.p.window_start_seq == 0 && loaded.dup_anchor.is_none(),
+                    "undo stored window"
+                );
                 json!(loaded.p)
             };
             let (base, seed) = {
@@ -4611,57 +5317,110 @@ mod tests {
             };
             let draft = || {
                 let st = s.lock();
-                assert!(same_live(&hub, &s, &st) && matches!(hub.loadable_session(&s.id),
-                    Ok(Some(now)) if Arc::ptr_eq(&s, &now)) && st.info.attached == 1
-                    && st.info.status == SessionStatus::Idle && st.info.busy_since.is_none()
-                    && st.info.last_error.is_none() && !st.stopped_by_user()
-                    && st.run.is_none() && st.last_run_id.is_none() && st.agent_switch.is_some()
-                    && st.queue.is_empty() && !crate::ops::update_held(&hub, &s, &st), "undo idle");
-                assert!(Arc::ptr_eq(&base, &st.text_base) && st.window_start_seq == 0 && base.floor() == 0
-                    && base.id_floor() == 0 && !st.history_barrier && st.dup_anchor.is_none()
-                    && st.messages.iter().enumerate().all(|(i, m)| st.unique_mid(&m.id) == Some(MidLocation::Message(i))),
-                    "undo positions");
+                assert!(
+                    same_live(&hub, &s, &st)
+                        && matches!(hub.loadable_session(&s.id),
+                    Ok(Some(now)) if Arc::ptr_eq(&s, &now))
+                        && st.info.attached == 1
+                        && st.info.status == SessionStatus::Idle
+                        && st.info.busy_since.is_none()
+                        && st.info.last_error.is_none()
+                        && !st.stopped_by_user()
+                        && st.run.is_none()
+                        && st.last_run_id.is_none()
+                        && st.agent_switch.is_some()
+                        && st.queue.is_empty()
+                        && !crate::ops::update_held(&hub, &s, &st),
+                    "undo idle"
+                );
+                assert!(
+                    Arc::ptr_eq(&base, &st.text_base)
+                        && st.window_start_seq == 0
+                        && base.floor() == 0
+                        && base.id_floor() == 0
+                        && !st.history_barrier
+                        && st.dup_anchor.is_none()
+                        && st
+                            .messages
+                            .iter()
+                            .enumerate()
+                            .all(|(i, m)| st.unique_mid(&m.id) == Some(MidLocation::Message(i))),
+                    "undo positions"
+                );
                 st.persisted_locked().expect("undo draft")
             };
-            let switch = |agent: &str| Request::SetAgent { session_id: s.id.clone(), agent: agent.into() };
+            let switch = |agent: &str| Request::SetAgent {
+                session_id: s.id.clone(),
+                agent: agent.into(),
+            };
             let switched = |reply: Reply, agent: &str| {
                 let p = draft();
                 let info = s.info();
-                assert!(reply.is_ok_and(|v| v["session"] == json!(info)) && p.info.agent == agent
-                    && !base.conflicted(), "undo switch entry");
-                let [_, _, r] = p.messages.as_slice() else { panic!("undo reminder position") };
+                assert!(
+                    reply.is_ok_and(|v| v["session"] == json!(info))
+                        && p.info.agent == agent
+                        && !base.conflicted(),
+                    "undo switch entry"
+                );
+                let [_, _, r] = p.messages.as_slice() else {
+                    panic!("undo reminder position")
+                };
                 let body = format!(
                     "[Reminder] The user switched the agent from build to {agent}. Your instructions and available tools now \
                      come from the {agent} agent; where earlier messages conflict with them, follow the {agent} agent."
                 );
-                assert!(json!(p.messages[..2]) == seed && r.role == Role::User && r.source == MessageSource::Reminder
-                    && matches!(r.parts.as_slice(), [Part::Text { text, .. }] if text == &body), "undo reminder");
+                assert!(
+                    json!(p.messages[..2]) == seed
+                        && r.role == Role::User
+                        && r.source == MessageSource::Reminder
+                        && matches!(r.parts.as_slice(), [Part::Text { text, .. }] if text == &body),
+                    "undo reminder"
+                );
                 let infos = if agent == "worker" { 2 } else { 1 };
-                assert!(matches!(events().as_slice(), [E::Message { message }, rest @ ..]
+                assert!(
+                    matches!(events().as_slice(), [E::Message { message }, rest @ ..]
                     if json!(message) == json!(r) && rest.len() == infos
-                        && rest.iter().all(|e| matches!(e, E::Info { info: i } if i == &info))), "undo switch events");
+                        && rest.iter().all(|e| matches!(e, E::Info { info: i } if i == &info))),
+                    "undo switch events"
+                );
                 p
             };
 
             let initial = saves();
             let b = switched(handle(&hub, &conn, switch("worker")).await, "worker");
-            assert!(saved() == json!(b) && initial.each_ref().map(Gate::count) == [1; 4]
-                && !base.conflicted() && json!(draft()) == json!(b), "undo committed B");
+            assert!(
+                saved() == json!(b)
+                    && initial.each_ref().map(Gate::count) == [1; 4]
+                    && !base.conflicted()
+                    && json!(draft()) == json!(b),
+                "undo committed B"
+            );
             drop(initial);
 
             let writes = saves();
             let received = rewrite.then(|| pause(&hub.store.path, "", P::FirstReceived));
-            let req = Request::Undo { session_id: s.id.clone(), message_id: Some(b.messages[2].id.clone()) };
+            let req = Request::Undo {
+                session_id: s.id.clone(),
+                message_id: Some(b.messages[2].id.clone()),
+            };
             let mark = hub.task();
             let (h, c) = (Arc::clone(&hub), conn.clone());
             let pending = paused("undo-restored", async move { handle(&h, &c, req).await });
             let change = if let Some(first) = received {
-                assert!(first.count() == 0 && json!(draft()) == json!(b), "undo paused on B");
+                assert!(
+                    first.count() == 0 && json!(draft()) == json!(b),
+                    "undo paused on B"
+                );
                 let next = switched(handle(&hub, &conn, switch("review")).await, "review");
-                assert!(first.reached(SESSION_STOP_WAIT / 2) && first.count() == 1
-                    && writes.each_ref().map(Gate::count) == [0; 4] && !base.conflicted()
-                    && b.messages[2].id == next.messages[2].id && b.messages[2].time == next.messages[2].time,
-                    "undo C received before execution");
+                assert!(
+                    first.reached(SESSION_STOP_WAIT / 2)
+                        && first.count() == 1
+                        && writes.each_ref().map(Gate::count) == [0; 4]
+                        && !base.conflicted()
+                        && b.messages[2].id == next.messages[2].id
+                        && b.messages[2].time == next.messages[2].time,
+                    "undo C received before execution"
+                );
                 Some((first, next))
             } else {
                 None
@@ -4674,10 +5433,19 @@ mod tests {
             mark.reaped();
             let mut conflict = false;
             if let Some((first, next)) = change {
-                assert!(result.is_err_and(|e| e.message == UNDO_CHANGED && e.code.is_none()), "stale Undo");
-                assert!(first.reached(Duration::ZERO) && first.count() == 1 && !base.conflicted()
-                    && writes.each_ref().map(Gate::count) == [0; 4] && json!(draft()) == json!(next)
-                    && events().is_empty(), "stale Undo changed C");
+                assert!(
+                    result.is_err_and(|e| e.message == UNDO_CHANGED && e.code.is_none()),
+                    "stale Undo"
+                );
+                assert!(
+                    first.reached(Duration::ZERO)
+                        && first.count() == 1
+                        && !base.conflicted()
+                        && writes.each_ref().map(Gate::count) == [0; 4]
+                        && json!(draft()) == json!(next)
+                        && events().is_empty(),
+                    "stale Undo changed C"
+                );
 
                 // Separate persistence outcome, not the reason Undo failed. The
                 // old binding rejects C; a successful rewrite must store all of C.
@@ -4687,50 +5455,99 @@ mod tests {
                 conflict = base.conflicted();
                 let counts = writes.each_ref().map(Gate::count);
                 if conflict {
-                    assert!(counts == [1, 0, 0, 1] && disk == json!(b), "undo late conflict without intact B");
+                    assert!(
+                        counts == [1, 0, 0, 1] && disk == json!(b),
+                        "undo late conflict without intact B"
+                    );
                     exit.wait().await;
-                    assert!(matches!(events().as_slice(), [E::Error { text }] if text == SAVE_CONFLICT),
-                        "undo late save notice");
+                    assert!(
+                        matches!(events().as_slice(), [E::Error { text }] if text == SAVE_CONFLICT),
+                        "undo late save notice"
+                    );
                 } else {
-                    assert!(counts == [1; 4] && disk == json!(next) && events().is_empty(), "undo C commit");
+                    assert!(
+                        counts == [1; 4] && disk == json!(next) && events().is_empty(),
+                        "undo C commit"
+                    );
                 }
                 assert!(json!(draft()) == json!(next), "undo late draft loss");
             } else {
-                assert!(result.is_ok_and(|v| v == json!({ "text": "", "images": [] })), "unchanged Undo");
+                assert!(
+                    result.is_ok_and(|v| v == json!({ "text": "", "images": [] })),
+                    "unchanged Undo"
+                );
                 let kept = draft();
                 let info = s.info();
-                assert!(kept.info.agent == "worker" && json!(kept.messages) == seed
-                    && matches!(events().as_slice(), [E::Reset { messages, start_seq: 0, total_messages: 2,
+                assert!(
+                    kept.info.agent == "worker"
+                        && json!(kept.messages) == seed
+                        && matches!(events().as_slice(), [E::Reset { messages, start_seq: 0, total_messages: 2,
                         more_before: false, .. }, E::Info { info: i }] if json!(messages) == seed && i == &info),
-                    "unchanged Undo reset");
-                assert!(saved() == json!(kept) && writes.each_ref().map(Gate::count) == [1; 4]
-                    && !base.conflicted(), "undo truncation before Close");
+                    "unchanged Undo reset"
+                );
+                assert!(
+                    saved() == json!(kept)
+                        && writes.each_ref().map(Gate::count) == [1; 4]
+                        && !base.conflicted(),
+                    "undo truncation before Close"
+                );
                 drop(writes);
                 let answered = gate(P::Answered);
-                let close = Request::Close { session_id: s.id.clone() };
-                assert!(handle(&hub, &conn, close).await.is_ok()
-                    && answered.seen_before(1, Instant::now() + SESSION_STOP_WAIT).await
-                    && hub.session(&s.id).is_none() && matches!(events().as_slice(), [E::Closed]), "undo Close");
-                let reply = handle(&hub, &conn, attach_req(&s, true)).await.unwrap_or_else(|_| panic!("undo Attach"));
-                let snap: SessionSnapshot = serde_json::from_value(reply["snapshot"].clone()).unwrap_or_else(|_| panic!("undo snapshot"));
+                let close = Request::Close {
+                    session_id: s.id.clone(),
+                };
+                assert!(
+                    handle(&hub, &conn, close).await.is_ok()
+                        && answered
+                            .seen_before(1, Instant::now() + SESSION_STOP_WAIT)
+                            .await
+                        && hub.session(&s.id).is_none()
+                        && matches!(events().as_slice(), [E::Closed]),
+                    "undo Close"
+                );
+                let reply = handle(&hub, &conn, attach_req(&s, true))
+                    .await
+                    .unwrap_or_else(|_| panic!("undo Attach"));
+                let snap: SessionSnapshot = serde_json::from_value(reply["snapshot"].clone())
+                    .unwrap_or_else(|_| panic!("undo snapshot"));
                 let new = hub.session(&s.id).expect("undo reopened");
-                assert!(!Arc::ptr_eq(&new, &s) && snap.info == new.info() && snap.info.agent == "worker"
-                    && snap.start_seq == 0 && !snap.more_before && snap.total_messages == 2 && snap.queued.is_empty()
-                    && json!(snap.messages) == seed && saved() == json!(kept) && probe.count(Point::WorkerDone) == 2
-                    && matches!(events().as_slice(), [E::Info { info }] if info == &snap.info),
-                    "undo reopened history");
+                assert!(
+                    !Arc::ptr_eq(&new, &s)
+                        && snap.info == new.info()
+                        && snap.info.agent == "worker"
+                        && snap.start_seq == 0
+                        && !snap.more_before
+                        && snap.total_messages == 2
+                        && snap.queued.is_empty()
+                        && json!(snap.messages) == seed
+                        && saved() == json!(kept)
+                        && probe.count(Point::WorkerDone) == 2
+                        && matches!(events().as_slice(), [E::Info { info }] if info == &snap.info),
+                    "undo reopened history"
+                );
                 let st = new.lock();
-                assert!(!Arc::ptr_eq(&base, &st.text_base) && !st.text_base.conflicted() && !base.conflicted()
-                    && st.agent_switch.is_none() && json!(st.messages) == seed, "undo reopened generation");
+                assert!(
+                    !Arc::ptr_eq(&base, &st.text_base)
+                        && !st.text_base.conflicted()
+                        && !base.conflicted()
+                        && st.agent_switch.is_none()
+                        && json!(st.messages) == seed,
+                    "undo reopened generation"
+                );
             }
 
             hub.remove_conn(conn.id);
             hub.shutdown.cancel();
             let exits = if rewrite { 1 } else { 2 };
-            assert!(exit.seen_before(exits, Instant::now() + SESSION_STOP_WAIT).await
-                && probe.count(Point::WatchEnter) == exits - 1 && probe.count(Point::WatchReady) == usize::from(conflict)
-                && probe.count(Point::WatchDone) == usize::from(conflict) && !probe.expired.load(SeqCst),
-                "undo watcher retirement");
+            assert!(
+                exit.seen_before(exits, Instant::now() + SESSION_STOP_WAIT)
+                    .await
+                    && probe.count(Point::WatchEnter) == exits - 1
+                    && probe.count(Point::WatchReady) == usize::from(conflict)
+                    && probe.count(Point::WatchDone) == usize::from(conflict)
+                    && !probe.expired.load(SeqCst),
+                "undo watcher retirement"
+            );
             lifecycle.reaped();
         }
     }
@@ -4742,15 +5559,27 @@ mod tests {
         conn.lock().hello = true;
         let path = hub.opts.data_dir.join("spec.md");
         assert!(std::fs::write(&path, "fixture").is_ok());
-        let path = dunce::canonicalize(path).unwrap_or_else(|_| panic!("fixture")).to_string_lossy().into_owned();
+        let path = dunce::canonicalize(path)
+            .unwrap_or_else(|_| panic!("fixture"))
+            .to_string_lossy()
+            .into_owned();
         let tool: Part = serde_json::from_value(json!({
             "type": "tool", "call_id": "call", "name": "create_session", "state": "done",
             "meta": { "goal_files": [path] }, "images": [{ "mime": "image/png", "data": "AQ==" }]
-        })).unwrap_or_else(|_| panic!("tool"));
+        }))
+        .unwrap_or_else(|_| panic!("tool"));
         let mut m = crate::session::new_message(Role::Assistant, MessageSource::Human, vec![tool]);
         m.id = "answer".into();
         s.lock().messages.push(m.clone());
-        let read = || get_goal_file(&hub, s.id.clone(), "answer".into(), "call".into(), path.clone());
+        let read = || {
+            get_goal_file(
+                &hub,
+                s.id.clone(),
+                "answer".into(),
+                "call".into(),
+                path.clone(),
+            )
+        };
         assert!(read().await.is_ok());
         let (h, sid, p) = (hub.clone(), s.id.clone(), path.clone());
         let pending = paused("goal-read", async move {
@@ -4760,7 +5589,11 @@ mod tests {
         assert!(matches!(pending.finish(), Err(e) if e.message == TOOL_GONE));
         assert!(matches!(read().await, Err(e) if e.message == TOOL_GONE));
         s.lock().messages.pop();
-        assert!(get_image(&hub, &conn, s.id.clone(), "answer:0:0".into()).await.is_ok());
+        assert!(
+            get_image(&hub, &conn, s.id.clone(), "answer:0:0".into())
+                .await
+                .is_ok()
+        );
         let (h, c, sid) = (hub.clone(), conn.clone(), s.id.clone());
         let image = paused("image-resolved", async move {
             get_image(&h, &c, sid, "answer:0:0".into()).await

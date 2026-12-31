@@ -30,7 +30,8 @@ async fn start_server(idle_timeout: i64) -> (ref_server::Running, String, std::p
     opts.idle_timeout = idle_timeout;
     let (auth, _) = ref_server::ws::resolve_hosts(&["127.0.0.1".into()], FULL_TOKEN.into());
     let auth = auth.with_observer_token(Some(OBSERVER_TOKEN.into()));
-    let running = ref_server::start(opts, "127.0.0.1", 0, auth).await
+    let running = ref_server::start(opts, "127.0.0.1", 0, auth)
+        .await
         .unwrap_or_else(|_| panic!("observer start"));
     let url = format!("ws://127.0.0.1:{}/", running.addr.port());
     let work = dir.join("work");
@@ -94,17 +95,31 @@ async fn observer_attach_reports_barrier_after_reply() {
     let hub = &running.hub;
     let s = session(hub, &dir, MAIN_SESSION, BUILD).await;
     for text in ["damaged", "suffix"] {
-        s.lock().messages.push(ref_server::session::user_message(MessageSource::Human, text.into(), vec![]));
+        s.lock().messages.push(ref_server::session::user_message(
+            MessageSource::Human,
+            text.into(),
+            vec![],
+        ));
     }
     ref_server::ops::close_session(hub, &s).await;
     let db = rusqlite::Connection::open(&hub.store.path).unwrap_or_else(|_| panic!("open"));
-    assert!(matches!(db.execute("UPDATE messages SET data='{' WHERE session_id=? AND seq=0", [&s.id]), Ok(1)));
+    assert!(matches!(
+        db.execute(
+            "UPDATE messages SET data='{' WHERE session_id=? AND seq=0",
+            [&s.id]
+        ),
+        Ok(1)
+    ));
     drop(db);
-    let live = ref_server::ops::get_or_load(hub, &s.id).await.unwrap_or_else(|_| panic!("load"));
+    let live = ref_server::ops::get_or_load(hub, &s.id)
+        .await
+        .unwrap_or_else(|_| panic!("load"));
     let other = hello_conn(hub);
     other.lock().watch_all = true;
     for token in [OBSERVER_TOKEN, FULL_TOKEN] {
-        let (mut ws, _) = tokio_tungstenite::connect_async(&url).await.unwrap_or_else(|_| panic!("connect"));
+        let (mut ws, _) = tokio_tungstenite::connect_async(&url)
+            .await
+            .unwrap_or_else(|_| panic!("connect"));
         send(&mut ws, 1, hello_req(&dir, Some(token), vec![])).await;
         assert!(response_coded(&mut ws, 1, &mut vec![]).await.0);
         send(&mut ws, 2, attach_request(&live, None)).await;
@@ -113,20 +128,40 @@ async fn observer_attach_reports_barrier_after_reply() {
         send(&mut ws, 3, Request::Ping).await;
         let mut after = vec![];
         assert!(response_coded(&mut ws, 3, &mut after).await.0);
-        assert!(ok && value["snapshot"]["start_seq"] == 1 && value["snapshot"]["total_messages"] == 2);
-        let warnings = |frames: &[ServerFrame]| frames.iter().filter(|f| match f {
-            ServerFrame::Event { session_id, event: SessionEvent::Error { text } } => {
-                assert!(token == OBSERVER_TOKEN && session_id == &s.id && !text.is_empty());
-                true
-            }
-            ServerFrame::Toast { level: ToastLevel::Warn, text } => {
-                assert!(token == FULL_TOKEN && !text.is_empty());
-                true
-            }
-            ServerFrame::Response { .. } => panic!("duplicate reply"),
-            _ => false,
-        }).count();
-        assert_eq!((warnings(&before), warnings(&after), warnings(&other.out.drain())), (0, 1, 0));
+        assert!(
+            ok && value["snapshot"]["start_seq"] == 1 && value["snapshot"]["total_messages"] == 2
+        );
+        let warnings = |frames: &[ServerFrame]| {
+            frames
+                .iter()
+                .filter(|f| match f {
+                    ServerFrame::Event {
+                        session_id,
+                        event: SessionEvent::Error { text },
+                    } => {
+                        assert!(token == OBSERVER_TOKEN && session_id == &s.id && !text.is_empty());
+                        true
+                    }
+                    ServerFrame::Toast {
+                        level: ToastLevel::Warn,
+                        text,
+                    } => {
+                        assert!(token == FULL_TOKEN && !text.is_empty());
+                        true
+                    }
+                    ServerFrame::Response { .. } => panic!("duplicate reply"),
+                    _ => false,
+                })
+                .count()
+        };
+        assert_eq!(
+            (
+                warnings(&before),
+                warnings(&after),
+                warnings(&other.out.drain())
+            ),
+            (0, 1, 0)
+        );
     }
     hub.shutdown.cancel();
     assert!(running.task.await.is_ok());
@@ -196,9 +231,17 @@ async fn observer_never_receives_attachment_diagnostics() {
     call(&hub, &owner, req).await;
     wait_idle(&s).await;
     assert_eq!(m.count(), 2);
-    assert!(m.bodies().iter().all(|body| body.to_string().contains("data:image/")));
+    assert!(
+        m.bodies()
+            .iter()
+            .all(|body| body.to_string().contains("data:image/"))
+    );
     let frames = watch.out.drain();
-    assert!(!frames.iter().any(|f| matches!(f, ServerFrame::Notify { .. })));
+    assert!(
+        !frames
+            .iter()
+            .any(|f| matches!(f, ServerFrame::Notify { .. }))
+    );
     let delivered = owner.out.drain();
     let errors = delivered.iter().filter_map(|frame| match frame {
         ServerFrame::Notify {
@@ -241,7 +284,10 @@ async fn observer_never_receives_attachment_diagnostics() {
 
 // Non-RGBA input makes it possible to distinguish rebuilding from ancillary chunk removal.
 fn animation(webp: bool, metadata: bool) -> Vec<u8> {
-    let pixels = [[10, 255, 0, 0, 20, 255, 30, 255], [80, 255, 90, 255, 0, 0, 100, 255]];
+    let pixels = [
+        [10, 255, 0, 0, 20, 255, 30, 255],
+        [80, 255, 90, 255, 0, 0, 100, 255],
+    ];
     let mut bytes = Vec::new();
     if !webp {
         let mut encoder = png::Encoder::new(&mut bytes, 2, 2);
@@ -249,7 +295,9 @@ fn animation(webp: bool, metadata: bool) -> Vec<u8> {
         encoder.set_animated(2, 3).unwrap();
         encoder.set_dispose_op(png::DisposeOp::Background).unwrap();
         if metadata {
-            encoder.add_text_chunk("Comment".into(), "private!".into()).unwrap();
+            encoder
+                .add_text_chunk("Comment".into(), "private!".into())
+                .unwrap();
         }
         let mut writer = encoder.write_header().unwrap();
         for (i, frame) in pixels.iter().enumerate() {
@@ -288,11 +336,19 @@ fn animation_frames(bytes: &[u8], webp: bool) -> Vec<image::Frame> {
     use image::AnimationDecoder;
     let input = std::io::Cursor::new(bytes);
     let frames = if webp {
-        image::codecs::webp::WebPDecoder::new(input).unwrap().into_frames()
+        image::codecs::webp::WebPDecoder::new(input)
+            .unwrap()
+            .into_frames()
     } else {
-        image::codecs::png::PngDecoder::new(input).unwrap().apng().unwrap().into_frames()
+        image::codecs::png::PngDecoder::new(input)
+            .unwrap()
+            .apng()
+            .unwrap()
+            .into_frames()
     };
-    frames.collect_frames().unwrap_or_else(|_| panic!("frame decode"))
+    frames
+        .collect_frames()
+        .unwrap_or_else(|_| panic!("frame decode"))
 }
 
 #[tokio::test]
@@ -336,10 +392,13 @@ async fn observer_animations_are_reencoded() {
         let (ok, result, _, _) = response_coded(&mut observer, 3, &mut vec![]).await;
         assert!(ok);
         let image = &result["image"];
-        assert!(result == json!({
-            "image": {"mime": "image/png", "data": image["data"]},
-            "resource": "observer-v1",
-        }));
+        assert!(
+            result
+                == json!({
+                    "image": {"mime": "image/png", "data": image["data"]},
+                    "resource": "observer-v1",
+                })
+        );
         let bytes = STANDARD
             .decode(image["data"].as_str().unwrap())
             .unwrap_or_else(|_| panic!("invalid display data"));
@@ -407,15 +466,18 @@ async fn observer_bound_attachment() {
     send(&mut obs, 3, get(id.clone())).await;
     let (ok, result, _, _) = response_coded(&mut obs, 3, &mut vec![]).await;
     assert!(ok);
-    let image: ImageData = serde_json::from_value(result["image"].clone())
-        .unwrap_or_else(|_| panic!("invalid image"));
+    let image: ImageData =
+        serde_json::from_value(result["image"].clone()).unwrap_or_else(|_| panic!("invalid image"));
     assert!(result == json!({"image": image, "resource": "observer-v1"}));
     assert!(image.mime == "image/jpeg");
     assert!(image.id.is_none() && image.size.is_none() && image.data != original.data);
     let display = STANDARD.decode(image.data).unwrap();
     assert!(!display.windows(4).any(|w| w == b"Exif"));
     assert!(!display.windows(7).any(|w| w == b"private"));
-    assert!(matches!(image::guess_format(&display), Ok(image::ImageFormat::Jpeg)));
+    assert!(matches!(
+        image::guess_format(&display),
+        Ok(image::ImageFormat::Jpeg)
+    ));
     let decoded = image::load_from_memory(&display).unwrap_or_else(|_| panic!("display decode"));
     assert_eq!((decoded.width(), decoded.height()), (2, 3));
 
@@ -624,11 +686,8 @@ async fn before_rejects_withdrawn_tail() {
     use ref_server::ops::{close_session, get_or_load, persist};
     use ref_server::session::user_message;
 
-    let (_mock, hub, _, s) = run_turn(
-        Arc::new(|_, _| Reply::Text("ok".into())),
-        "observer-tail",
-    )
-    .await;
+    let (_mock, hub, _, s) =
+        run_turn(Arc::new(|_, _| Reply::Text("ok".into())), "observer-tail").await;
     let owner = hello_conn(&hub);
     let observer = hello_conn(&hub);
     observer.lock().readonly = true;
@@ -641,7 +700,13 @@ async fn before_rejects_withdrawn_tail() {
         vec![ImageData::new("image/png", PNG_BASE64)],
     );
     let tail = human("tail");
-    s.lock().messages = vec![human("first"), prefix.clone(), summary, hidden.clone(), tail.clone()];
+    s.lock().messages = vec![
+        human("first"),
+        prefix.clone(),
+        summary,
+        hidden.clone(),
+        tail.clone(),
+    ];
     persist(&hub, &s);
     assert!(hub.store.flush().is_ok());
     {
@@ -673,7 +738,9 @@ async fn before_rejects_withdrawn_tail() {
     }
     assert!(range.await.is_err());
     close_session(&hub, &s).await;
-    let reopened = get_or_load(&hub, &s.id).await.unwrap_or_else(|_| panic!("reopen"));
+    let reopened = get_or_load(&hub, &s.id)
+        .await
+        .unwrap_or_else(|_| panic!("reopen"));
     assert!(!Arc::ptr_eq(&s, &reopened));
     let all = call(&hub, &owner, page(None)).await;
     assert!(all["end_seq"] == 3 && !all.to_string().contains("withdrawn"));
@@ -682,7 +749,9 @@ async fn before_rejects_withdrawn_tail() {
 #[tokio::test]
 async fn observer_cannot_preview_config_reset() {
     let (running, url, dir) = start_server(-1).await;
-    let (mut old, _) = tokio_tungstenite::connect_async(url.as_str()).await.unwrap();
+    let (mut old, _) = tokio_tungstenite::connect_async(url.as_str())
+        .await
+        .unwrap();
     let mut hello = hello_req(&dir, Some(FULL_TOKEN), vec![]);
     if let Request::Hello { version, .. } = &mut hello {
         *version = 7;
@@ -726,7 +795,10 @@ async fn config_server() -> (ref_server::Running, String, std::path::PathBuf, Mo
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;
-        std::fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&root)
+            .unwrap();
     }
     #[cfg(not(unix))]
     std::fs::create_dir(&root).unwrap();
@@ -777,7 +849,9 @@ async fn old_control_is_control_only() {
         expect_closed(&mut ws).await;
     }
 
-    let (mut ws, _) = tokio_tungstenite::connect_async(url.as_str()).await.unwrap();
+    let (mut ws, _) = tokio_tungstenite::connect_async(url.as_str())
+        .await
+        .unwrap();
     send(&mut ws, 1, hello("ref-server-cli", proto - 1)).await;
     assert!(response_coded(&mut ws, 1, &mut vec![]).await.0);
     let mut events = vec![];
@@ -858,7 +932,9 @@ async fn bad_reset_frame_is_private() {
         "expected_revision": "PRIVATE_REV", "content": "PRIVATE_BODY", "release_ids": [],
         "target": {"kind": "PRIVATE_KIND"}
     });
-    let (mut first, _) = tokio_tungstenite::connect_async(url.as_str()).await.unwrap();
+    let (mut first, _) = tokio_tungstenite::connect_async(url.as_str())
+        .await
+        .unwrap();
     first.send(WsMsg::text(bad.to_string())).await.unwrap();
     let (ok, result, error, _) = response_coded(&mut first, 2, &mut vec![]).await;
     assert!(!ok && result.is_null() && !error.unwrap().contains("PRIVATE_"));
@@ -868,7 +944,10 @@ async fn bad_reset_frame_is_private() {
     send(&mut ws, 1, hello_req(&root, Some(FULL_TOKEN), vec![])).await;
     assert!(response_coded(&mut ws, 1, &mut vec![]).await.0);
     let mut events = vec![];
-    for target in [bad["target"].clone(), json!({"kind":"all", "PRIVATE_KEY":1})] {
+    for target in [
+        bad["target"].clone(),
+        json!({"kind":"all", "PRIVATE_KEY":1}),
+    ] {
         let mut frame = bad.clone();
         frame["target"] = target;
         ws.send(WsMsg::text(frame.to_string())).await.unwrap();
@@ -1409,7 +1488,9 @@ async fn ref_server_binary_auto_creates_distinct_full_and_observer_tokens() {
             let n = checked(socket.read(&mut buf[used..]).await, "B02");
             assert!(n > 0, "B03");
             used += n;
-            let end = buf[..used].windows(HEADER_END.len()).position(|w| w == HEADER_END);
+            let end = buf[..used]
+                .windows(HEADER_END.len())
+                .position(|w| w == HEADER_END);
             if let Some(end) = end {
                 assert!(end + HEADER_END.len() == used, "B04");
                 break checked(std::str::from_utf8(&buf[..end]), "B05");
@@ -1421,7 +1502,10 @@ async fn ref_server_binary_auto_creates_distinct_full_and_observer_tokens() {
         let mut host = None;
         for line in lines {
             let (name, value) = line.split_once(':').expect("B07");
-            assert!(value.bytes().all(|b| b.is_ascii_graphic() || b == b' '), "B08");
+            assert!(
+                value.bytes().all(|b| b.is_ascii_graphic() || b == b' '),
+                "B08"
+            );
             // Cold GET only: no credentials, validators or body framing.
             match name.to_ascii_lowercase().as_str() {
                 "host" => assert!(host.replace(value.trim()).is_none(), "B09"),
@@ -1441,7 +1525,8 @@ async fn ref_server_binary_auto_creates_distinct_full_and_observer_tokens() {
         for field in ["checked_at", "latest_tag", "latest_version", "latest_url"] {
             assert!(raw.get(field).is_some(), "B14");
         }
-        let status: ref_proto::UpdateStatusInfo = checked(serde_json::from_value(raw.take()), "B15");
+        let status: ref_proto::UpdateStatusInfo =
+            checked(serde_json::from_value(raw.take()), "B15");
         assert!(status.latest_tag.is_none(), "B16");
         assert!(status.latest_version.is_none(), "B17");
         assert!(status.latest_url.is_none(), "B18");
@@ -1526,7 +1611,10 @@ async fn ref_server_binary_auto_creates_distinct_full_and_observer_tokens() {
             }
         };
         assert!(info.pid == child.0.id(), "B38");
-        assert!(info.bind == ref_proto::LOOPBACK_V4 && info.port == port, "B39");
+        assert!(
+            info.bind == ref_proto::LOOPBACK_V4 && info.port == port,
+            "B39"
+        );
         let (socket, peer) = checked(updates.accept().await, "B40");
         assert!(peer.ip().is_loopback(), "B41");
         assert!(matches!(child.0.try_wait(), Ok(None)), "B35");
@@ -1546,7 +1634,10 @@ async fn ref_server_binary_auto_creates_distinct_full_and_observer_tokens() {
         send(&mut full_ws, 1, hello_req(&work, Some(&info.token), vec![])).await;
         let (ok, res, _, _) = response_coded(&mut full_ws, 1, &mut Vec::new()).await;
         assert!(ok && res.get("readonly").is_none(), "B48");
-        assert!(res["cwd"].as_str() == Some(work.to_string_lossy().as_ref()), "B49");
+        assert!(
+            res["cwd"].as_str() == Some(work.to_string_lossy().as_ref()),
+            "B49"
+        );
         check_startup(&mut full_ws, socket, addr).await;
 
         let (mut obs_ws, _) = checked(tokio_tungstenite::connect_async(url).await, "B50");

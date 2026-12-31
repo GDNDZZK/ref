@@ -133,12 +133,17 @@ impl Binding {
 
     fn position(&self, st: &SessionState) -> Result<(u64, MidLocation)> {
         self.check_subscription()?;
-        if st.closed || !Arc::ptr_eq(&self.cfg, &st.cfg)
-            || self.cwd != st.info.cwd || self.agent != st.info.agent
+        if st.closed
+            || !Arc::ptr_eq(&self.cfg, &st.cfg)
+            || self.cwd != st.info.cwd
+            || self.agent != st.info.agent
         {
             return Err(Unbound);
         }
-        Ok((st.window_start_seq, st.unique_mid(&self.mid).ok_or(Unbound)?))
+        Ok((
+            st.window_start_seq,
+            st.unique_mid(&self.mid).ok_or(Unbound)?,
+        ))
     }
 
     /// Each independent check may find the text in a different window, but
@@ -149,12 +154,16 @@ impl Binding {
         let store = &self.hub.store;
         let disk = match location {
             MidLocation::Message(_) => {
-                store.check_prefix(sid, window, vec![self.mid.clone()]).map_err(|_| Unbound)?;
+                store
+                    .check_prefix(sid, window, vec![self.mid.clone()])
+                    .map_err(|_| Unbound)?;
                 None
             }
             MidLocation::Absent if window > 0 => {
-                let (_, msg) = store.load_bound(sid, &self.mid, Some(window))
-                    .map_err(|_| Unbound)?.ok_or(Unbound)?;
+                let (_, msg) = store
+                    .load_bound(sid, &self.mid, Some(window))
+                    .map_err(|_| Unbound)?
+                    .ok_or(Unbound)?;
                 Some(msg)
             }
             _ => return Err(Unbound),
@@ -316,18 +325,28 @@ async fn same_markdown_text_is_not_identity() {
         c.watch.insert(session.id.clone());
     }
     let text = "![](fixture.png)";
-    let mut msg = crate::session::user_message(ref_proto::MessageSource::Human, text.into(), vec![]);
+    let mut msg =
+        crate::session::user_message(ref_proto::MessageSource::Human, text.into(), vec![]);
     msg.role = Role::Assistant;
     msg.time_end = Some(msg.time);
     let binding = {
         let mut st = session.lock();
         st.messages = vec![msg.clone()];
         Binding {
-            hub: hub.clone(), conn, session: session.clone(), mid: msg.id.clone(), part: 0,
-            cfg: st.cfg.clone(), cwd: st.info.cwd.clone(), agent: st.info.agent.clone(),
+            hub: hub.clone(),
+            conn,
+            session: session.clone(),
+            mid: msg.id.clone(),
+            part: 0,
+            cfg: st.cfg.clone(),
+            cwd: st.info.cwd.clone(),
+            agent: st.info.agent.clone(),
         }
     };
-    let preview = Preview { binding, text: text.into() };
+    let preview = Preview {
+        binding,
+        text: text.into(),
+    };
     assert!(preview.recheck().is_ok());
     crate::ops::persist(&hub, &session);
     assert!(hub.store.flush().is_ok());

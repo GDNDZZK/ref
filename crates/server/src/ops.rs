@@ -4,6 +4,8 @@
 use crate::api::ApiError;
 use crate::hub::{CloseBatch, Conn, Hub, SidIntent, SidLease};
 use crate::session::{Session, SessionState, cancel_unfinished};
+#[cfg(test)]
+use crate::store::final_probe::{self, Point as FP};
 use crate::store::{SaveResult, SaveWait, TextBase};
 use crate::update::SessionEdit;
 use ref_config::Config;
@@ -14,8 +16,6 @@ use std::sync::Arc;
 use std::time::Duration;
 #[cfg(test)]
 use tests::Point;
-#[cfg(test)]
-use crate::store::final_probe::{self, Point as FP};
 
 pub struct CreateOpts {
     pub cwd: String,
@@ -93,9 +93,13 @@ pub(crate) async fn load_config(hub: &Arc<Hub>, cwd: &str) -> Result<Config, Str
 }
 
 async fn load_config_in(
-    hub: &Arc<Hub>, cwd: &str, attach: Option<&Conn>,
+    hub: &Arc<Hub>,
+    cwd: &str,
+    attach: Option<&Conn>,
 ) -> Result<Config, String> {
-    load_checked_in(hub, Path::new(cwd), attach).await.map_err(|e| e.message)
+    load_checked_in(hub, Path::new(cwd), attach)
+        .await
+        .map_err(|e| e.message)
 }
 
 pub(crate) async fn load_config_checked(hub: &Arc<Hub>, cwd: PathBuf) -> Result<Config, ApiError> {
@@ -103,11 +107,15 @@ pub(crate) async fn load_config_checked(hub: &Arc<Hub>, cwd: PathBuf) -> Result<
 }
 
 async fn load_checked_in(
-    hub: &Arc<Hub>, cwd: &Path, attach: Option<&Conn>,
+    hub: &Arc<Hub>,
+    cwd: &Path,
+    attach: Option<&Conn>,
 ) -> Result<Config, ApiError> {
     check_attach(hub, attach)?;
     #[cfg(test)]
-    if let Some(p) = hub.w3_probe.get() { p.hit(Point::ConfigWait); }
+    if let Some(p) = hub.w3_probe.get() {
+        p.hit(Point::ConfigWait);
+    }
     let guard = hub.config_files_lock.clone().lock_owned().await;
     check_attach(hub, attach)?;
     let kill = attach.map(|c| c.kill.clone());
@@ -116,17 +124,29 @@ async fn load_checked_in(
     tokio::task::spawn_blocking(move || {
         // Dropping the waiter cannot stop recovery already running on this worker.
         let _guard = guard;
-        if let Some(kill) = kill && (kill.is_cancelled() || hub.shutdown.is_cancelled()) {
+        if let Some(kill) = kill
+            && (kill.is_cancelled() || hub.shutdown.is_cancelled())
+        {
             #[cfg(test)]
-            if let Some(p) = hub.w3_probe.get() { p.hit(Point::ConfigSkipped); }
+            if let Some(p) = hub.w3_probe.get() {
+                p.hit(Point::ConfigSkipped);
+            }
             return Err("Connection closed.".into());
         }
         let result = hub.try_load_config(&cwd);
         #[cfg(test)]
-        if let Some(p) = hub.w3_probe.get() { p.pause_blocking(Point::ConfigWork); }
+        if let Some(p) = hub.w3_probe.get() {
+            p.pause_blocking(Point::ConfigWork);
+        }
         result
-    }).await
-    .map_err(|_| ApiError::coded(ref_proto::ERR_CONFIG_UNAVAILABLE, "Config loading was interrupted."))?
+    })
+    .await
+    .map_err(|_| {
+        ApiError::coded(
+            ref_proto::ERR_CONFIG_UNAVAILABLE,
+            "Config loading was interrupted.",
+        )
+    })?
 }
 
 /// The requested agent if usable, else the config default, else the first visible agent.
@@ -300,11 +320,17 @@ fn matches_reload(s: &Arc<Session>, st: &SessionState, t: &ReloadTicket) -> bool
 }
 
 pub(crate) fn check_reload(
-    hub: &Hub, s: &Arc<Session>, st: &SessionState, t: &ReloadTicket,
+    hub: &Hub,
+    s: &Arc<Session>,
+    st: &SessionState,
+    t: &ReloadTicket,
 ) -> Result<(), ApiError> {
     crate::api::editable(hub, s, st)?;
     if !matches_reload(s, st, t) {
-        return Err(ApiError::coded(ref_proto::ERR_CONFIG_STALE, "Session changed. Please retry."));
+        return Err(ApiError::coded(
+            ref_proto::ERR_CONFIG_STALE,
+            "Session changed. Please retry.",
+        ));
     }
     Ok(())
 }
@@ -330,22 +356,33 @@ fn emit_barrier_conflict(hub: &Hub, sid: &str) {
             }
             c.readonly && (c.fg.contains(sid) || c.watch.contains(sid))
         };
-        let text = if combined { combined_conflict() } else { SAVE_CONFLICT.into() };
+        let text = if combined {
+            combined_conflict()
+        } else {
+            SAVE_CONFLICT.into()
+        };
         conn.send(ref_proto::ServerFrame::Event {
-            session_id: sid.into(), event: SessionEvent::Error { text },
+            session_id: sid.into(),
+            event: SessionEvent::Error { text },
         });
     }
 }
 
 fn watch_text_conflict(hub: &Arc<Hub>, s: &Arc<Session>) {
     #[cfg(test)]
-    if let Some(p) = hub.w3_probe.get() { p.hit(Point::WatchEnter); }
+    if let Some(p) = hub.w3_probe.get() {
+        p.hit(Point::WatchEnter);
+    }
     let base = s.lock().text_base.clone();
     let notice = base.wait_conflict();
     let shutdown = hub.shutdown.clone();
     #[cfg(test)]
     let exit = final_probe::Watch(hub.store.path.clone(), s.id.clone());
-    let (hub, session, base) = (Arc::downgrade(hub), Arc::downgrade(s), Arc::downgrade(&base));
+    let (hub, session, base) = (
+        Arc::downgrade(hub),
+        Arc::downgrade(s),
+        Arc::downgrade(&base),
+    );
     tokio::spawn(async move {
         #[cfg(test)]
         let _exit = exit;
@@ -356,25 +393,42 @@ fn watch_text_conflict(hub: &Arc<Hub>, s: &Arc<Session>) {
         #[cfg(test)]
         let probe = hub.upgrade().and_then(|h| h.w3_probe.get().cloned());
         #[cfg(test)]
-        if let Some(p) = &probe { p.pause(Point::WatchReady).await; }
-        if let (Some(hub), Some(s), Some(base)) = (hub.upgrade(), session.upgrade(), base.upgrade()) {
+        if let Some(p) = &probe {
+            p.pause(Point::WatchReady).await;
+        }
+        if let (Some(hub), Some(s), Some(base)) = (hub.upgrade(), session.upgrade(), base.upgrade())
+        {
             let st = s.lock();
-            if registered(&hub, &s) && Arc::ptr_eq(&base, &st.text_base) && !hub.shutdown.is_cancelled() {
+            if registered(&hub, &s)
+                && Arc::ptr_eq(&base, &st.text_base)
+                && !hub.shutdown.is_cancelled()
+            {
                 if st.history_barrier {
                     emit_barrier_conflict(&hub, &s.id);
                 } else {
-                    hub.emit(&s.id, SessionEvent::Error { text: SAVE_CONFLICT.into() });
+                    hub.emit(
+                        &s.id,
+                        SessionEvent::Error {
+                            text: SAVE_CONFLICT.into(),
+                        },
+                    );
                 }
             }
         }
         #[cfg(test)]
-        if let Some(p) = probe { p.hit(Point::WatchDone); }
+        if let Some(p) = probe {
+            p.hit(Point::WatchDone);
+        }
     });
 }
 
 fn loaded(hub: &Hub, s: Arc<Session>, owner: Option<&SidLease>) -> Result<Arc<Session>, String> {
     let st = s.lock();
-    if st.closed || !hub.loadable_for(&s.id, owner)?.is_some_and(|now| Arc::ptr_eq(&now, &s)) {
+    if st.closed
+        || !hub
+            .loadable_for(&s.id, owner)?
+            .is_some_and(|now| Arc::ptr_eq(&now, &s))
+    {
         return Err(SESSION_GONE.into());
     }
     drop(st);
@@ -392,7 +446,9 @@ pub(crate) async fn load_update_caller(hub: &Arc<Hub>, id: &str) -> Result<Arc<S
 }
 
 pub(crate) async fn load_for_attach(
-    hub: &Arc<Hub>, id: &str, conn: &Conn,
+    hub: &Arc<Hub>,
+    id: &str,
+    conn: &Conn,
 ) -> Result<Arc<Session>, String> {
     // Only the request owns its ticket, edit and admission permits. Detached
     // blocking reads cannot install or subscribe on behalf of a cancelled waiter.
@@ -405,14 +461,20 @@ pub(crate) async fn load_for_attach(
 }
 
 fn check_attach(hub: &Hub, attach: Option<&Conn>) -> Result<(), String> {
-    if let Some(c) = attach && (c.kill.is_cancelled() || hub.shutdown.is_cancelled() || c.lock().readonly) {
+    if let Some(c) = attach
+        && (c.kill.is_cancelled() || hub.shutdown.is_cancelled() || c.lock().readonly)
+    {
         return Err("Connection closed.".into());
     }
     Ok(())
 }
 
 async fn get_or_load_in(
-    hub: &Arc<Hub>, id: &str, owner: Option<&SidLease>, attach: Option<&Conn>, defer_save: bool,
+    hub: &Arc<Hub>,
+    id: &str,
+    owner: Option<&SidLease>,
+    attach: Option<&Conn>,
+    defer_save: bool,
 ) -> Result<Arc<Session>, String> {
     check_attach(hub, attach)?;
     let ticket = hub.load_ticket(id)?;
@@ -427,11 +489,18 @@ async fn get_or_load_in(
     let history = tokio::task::spawn_blocking(move || {
         let result = store.load_for_live(&id2);
         #[cfg(test)]
-        if let Some(p) = probe { p.pause_blocking(Point::DbResult); }
+        if let Some(p) = probe {
+            p.pause_blocking(Point::DbResult);
+        }
         result
-    }).await;
+    })
+    .await;
     check_attach(hub, attach)?;
-    let crate::store::LiveLoad { mut p, base, dup_anchor } = history
+    let crate::store::LiveLoad {
+        mut p,
+        base,
+        dup_anchor,
+    } = history
         .map_err(|_| SESSION_GONE)?
         .map_err(|_| crate::hub::LOAD_UNAVAILABLE)?;
     #[cfg(test)]
@@ -464,18 +533,27 @@ async fn get_or_load_in(
         st.window_start_seq = p.window_start_seq;
         st.text_base = base;
         st.dup_anchor = dup_anchor;
-        st.history_barrier = st.dup_anchor.is_some() || (st.window_start_seq > 0
-            && !st.messages.first().is_some_and(|m| {
-                m.role == ref_proto::Role::User && m.source == ref_proto::MessageSource::Compaction
-            }));
+        st.history_barrier = st.dup_anchor.is_some()
+            || (st.window_start_seq > 0
+                && !st.messages.first().is_some_and(|m| {
+                    m.role == ref_proto::Role::User
+                        && m.source == ref_proto::MessageSource::Compaction
+                }));
         if st.window_start_seq < st.text_base.id_floor()
             || (st.history_barrier && (st.window_start_seq == 0 || st.dup_anchor.is_none()))
-            || st.messages.iter().any(|m| !crate::store::valid_id(&m.id) || st.text_base.ambiguous(&m.id))
+            || st
+                .messages
+                .iter()
+                .any(|m| !crate::store::valid_id(&m.id) || st.text_base.ambiguous(&m.id))
         {
             return Err(SESSION_GONE.into());
         }
         let first = st.writable_from().ok_or(SESSION_GONE)?;
-        cancel_unfinished(&mut st.messages[first..], crate::engine::CANCELLED_OUTPUT, None);
+        cancel_unfinished(
+            &mut st.messages[first..],
+            crate::engine::CANCELLED_OUTPUT,
+            None,
+        );
         // Restore must instead commit its private candidate before installation.
         if owner.is_some() {
             return Err(SESSION_GONE.into());
@@ -484,38 +562,52 @@ async fn get_or_load_in(
         #[cfg(test)]
         crate::hub::tests::pause_at("install");
         #[cfg(test)]
-        if let Some(p) = hub.w3_probe.get() { p.pause_blocking(Point::Candidate); }
+        if let Some(p) = hub.w3_probe.get() {
+            p.pause_blocking(Point::Candidate);
+        }
         let winner = match attach {
             Some(c) => hub.install_checked(s.clone(), &ticket, None, Some(&c.kill))?,
             None => hub.install_loaded(s.clone(), &ticket)?,
         };
         if !Arc::ptr_eq(&winner, &s) {
             #[cfg(test)]
-            if let Some(p) = hub.w3_probe.get() { p.hit(Point::OtherWinner); }
+            if let Some(p) = hub.w3_probe.get() {
+                p.hit(Point::OtherWinner);
+            }
             drop(st);
             return loaded(hub, winner, owner);
         }
         #[cfg(test)]
         {
-            if let Some(p) = hub.w3_probe.get() { p.hit(Point::Installed); }
+            if let Some(p) = hub.w3_probe.get() {
+                p.hit(Point::Installed);
+            }
             crate::hub::tests::pause_at("installed");
         }
         let (info, explicit) = apply_reloaded_config(hub, &mut st, cfg);
         #[cfg(test)]
-        if let Some(p) = hub.w3_probe.get() { p.hit(Point::Applied); }
+        if let Some(p) = hub.w3_probe.get() {
+            p.hit(Point::Applied);
+        }
         (info, explicit, st.cfg.clone())
     };
     hub.session_installed();
     watch_text_conflict(hub, &s);
     #[cfg(test)]
-    if let Some(p) = hub.w3_probe.get() { p.hit(Point::Watched); }
+    if let Some(p) = hub.w3_probe.get() {
+        p.hit(Point::Watched);
+    }
     hub.mcp.start_servers(&cfg);
     #[cfg(test)]
-    if let Some(p) = hub.w3_probe.get() { p.hit(Point::Started); }
+    if let Some(p) = hub.w3_probe.get() {
+        p.hit(Point::Started);
+    }
     if !defer_save && (info_changed || explicit_changed || had_closed_at) {
         persist(hub, &s);
         #[cfg(test)]
-        if let Some(p) = hub.w3_probe.get() { p.hit(Point::Saving); }
+        if let Some(p) = hub.w3_probe.get() {
+            p.hit(Point::Saving);
+        }
     }
     loaded(hub, s, owner)
 }
@@ -523,7 +615,9 @@ async fn get_or_load_in(
 /// Queue an (incremental) save of the session; sessions that never had a message are skipped.
 pub fn persist(hub: &Hub, s: &Session) {
     #[cfg(test)]
-    if let Some(p) = hub.w3_probe.get() { p.hit(Point::PersistEnter); }
+    if let Some(p) = hub.w3_probe.get() {
+        p.hit(Point::PersistEnter);
+    }
     persist_locked(hub, s, &s.lock(), false);
 }
 
@@ -546,7 +640,11 @@ pub(crate) fn persist_locked(hub: &Hub, s: &Session, st: &SessionState, force: b
 }
 
 pub(crate) fn enqueue_checked_locked(
-    hub: &Hub, s: &Session, st: &SessionState, force: bool, deadline: Option<tokio::time::Instant>,
+    hub: &Hub,
+    s: &Session,
+    st: &SessionState,
+    force: bool,
+    deadline: Option<tokio::time::Instant>,
 ) -> Result<SaveWait, String> {
     let in_time = || {
         if deadline.is_some_and(|d| tokio::time::Instant::now() >= d) {
@@ -566,7 +664,9 @@ pub(crate) fn enqueue_checked_locked(
     };
     snapshot.force_persist |= force;
     in_time()?;
-    hub.store.save_checked(snapshot, st.text_base.clone()).map_err(|_| SAVE_CONFLICT.into())
+    hub.store
+        .save_checked(snapshot, st.text_base.clone())
+        .map_err(|_| SAVE_CONFLICT.into())
 }
 
 /// Abort, persist and unload a live session; clients learn of the new history entry.
@@ -613,10 +713,18 @@ impl Drop for CloseDraft {
 }
 
 fn can_close(
-    hub: &Hub, s: &Session, st: &SessionState, owner: &SidLease, peer: bool,
+    hub: &Hub,
+    s: &Session,
+    st: &SessionState,
+    owner: &SidLease,
+    peer: bool,
 ) -> Result<(), String> {
-    if owner.sid != s.id || !matches!(owner.kind, SidIntent::Close | SidIntent::Delete)
-        || !hub.owns_sid(owner) || st.closed || !registered(hub, s) || hub.shutdown.is_cancelled()
+    if owner.sid != s.id
+        || !matches!(owner.kind, SidIntent::Close | SidIntent::Delete)
+        || !hub.owns_sid(owner)
+        || st.closed
+        || !registered(hub, s)
+        || hub.shutdown.is_cancelled()
     {
         return Err(SESSION_GONE.into());
     }
@@ -628,7 +736,8 @@ fn can_close(
     }
     if peer && st.info.attached > 0 {
         return Err(format!(
-            "Cannot close \"{}\": it is a foreground session (a user is attached).", st.info.name
+            "Cannot close \"{}\": it is a foreground session (a user is attached).",
+            st.info.name
         ));
     }
     Ok(())
@@ -643,14 +752,19 @@ pub(crate) async fn close_in_edit(
 }
 
 pub(crate) async fn close_in_batch<'a>(
-    hub: &'a Arc<Hub>, s: &Arc<Session>, edit: &SessionEdit, batch: Option<&mut CloseBatch<'a>>,
+    hub: &'a Arc<Hub>,
+    s: &Arc<Session>,
+    edit: &SessionEdit,
+    batch: Option<&mut CloseBatch<'a>>,
 ) -> Result<(), String> {
     let owner = Arc::new(hub.begin_sid(&s.id, SidIntent::Close)?);
     close_inner(hub, s, edit, &owner, false, batch).await
 }
 
 pub(crate) async fn close_peer_in_edit(
-    hub: &Arc<Hub>, s: &Arc<Session>, edit: &SessionEdit,
+    hub: &Arc<Hub>,
+    s: &Arc<Session>,
+    edit: &SessionEdit,
 ) -> Result<(), String> {
     let owner = Arc::new(hub.begin_sid(&s.id, SidIntent::Close)?);
     #[cfg(test)]
@@ -659,7 +773,10 @@ pub(crate) async fn close_peer_in_edit(
 }
 
 pub(crate) async fn close_owned(
-    hub: &Arc<Hub>, s: &Arc<Session>, edit: &SessionEdit, owner: &Arc<SidLease>,
+    hub: &Arc<Hub>,
+    s: &Arc<Session>,
+    edit: &SessionEdit,
+    owner: &Arc<SidLease>,
 ) -> Result<(), String> {
     if owner.kind != SidIntent::Delete {
         return Err(SESSION_GONE.into());
@@ -668,7 +785,11 @@ pub(crate) async fn close_owned(
 }
 
 async fn close_inner<'a>(
-    hub: &'a Arc<Hub>, s: &Arc<Session>, _edit: &SessionEdit, owner: &Arc<SidLease>, peer: bool,
+    hub: &'a Arc<Hub>,
+    s: &Arc<Session>,
+    _edit: &SessionEdit,
+    owner: &Arc<SidLease>,
+    peer: bool,
     batch: Option<&mut CloseBatch<'a>>,
 ) -> Result<(), String> {
     {
@@ -722,18 +843,32 @@ async fn close_inner<'a>(
     let receipt = tokio::task::spawn_blocking(move || {
         wait.wait(deadline.saturating_duration_since(tokio::time::Instant::now()))
     });
-    if !matches!(tokio::time::timeout_at(deadline, receipt).await, Ok(Ok(Ok(_)))) {
+    if !matches!(
+        tokio::time::timeout_at(deadline, receipt).await,
+        Ok(Ok(Ok(_)))
+    ) {
         return Err(SAVE_CONFLICT.into());
     }
     {
         let mut st = s.lock();
-        if !st.closed || st.run.is_some() || !registered(hub, s) || !Arc::ptr_eq(&draft.base, &st.text_base) {
+        if !st.closed
+            || st.run.is_some()
+            || !registered(hub, s)
+            || !Arc::ptr_eq(&draft.base, &st.text_base)
+        {
             return Err(SESSION_GONE.into());
         }
         if draft.base.conflicted() || tokio::time::Instant::now() >= deadline {
             return Err(SAVE_CONFLICT.into());
         }
-        finish_close_owned(hub, s, &mut st, owner, closed_info.closed_at.ok_or(SESSION_GONE)?, batch)?;
+        finish_close_owned(
+            hub,
+            s,
+            &mut st,
+            owner,
+            closed_info.closed_at.ok_or(SESSION_GONE)?,
+            batch,
+        )?;
         draft.armed = false;
     }
     announce_closed(hub, closed_info).await;
@@ -743,7 +878,11 @@ async fn close_inner<'a>(
 
 /// Only after the final save (or sealed stash transfer) has been confirmed.
 pub(crate) fn finish_close_owned(
-    hub: &Arc<Hub>, s: &Arc<Session>, st: &mut SessionState, owner: &Arc<SidLease>, at: i64,
+    hub: &Arc<Hub>,
+    s: &Arc<Session>,
+    st: &mut SessionState,
+    owner: &Arc<SidLease>,
+    at: i64,
     batch: &mut CloseBatch<'_>,
 ) -> Result<(), String> {
     let prepared = match owner.kind {
@@ -752,7 +891,12 @@ pub(crate) fn finish_close_owned(
         SidIntent::Stash => !st.closed,
         _ => false,
     };
-    if !prepared || st.run.is_some() || owner.sid != s.id || !hub.owns_sid(owner) || !registered(hub, s) {
+    if !prepared
+        || st.run.is_some()
+        || owner.sid != s.id
+        || !hub.owns_sid(owner)
+        || !registered(hub, s)
+    {
         return Err(SESSION_GONE.into());
     }
     st.closed = true;
@@ -786,9 +930,19 @@ pub(crate) async fn announce_closed(hub: &Arc<Hub>, closed_info: SessionInfo) {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum FinalPhase { Freeze, Edits, Snapshots, Receipts, Cleanup, Done }
+enum FinalPhase {
+    Freeze,
+    Edits,
+    Snapshots,
+    Receipts,
+    Cleanup,
+    Done,
+}
 
-enum FinalState { Confirmed(SaveResult), Unconfirmed }
+enum FinalState {
+    Confirmed(SaveResult),
+    Unconfirmed,
+}
 
 struct FinalSlot {
     base: Arc<TextBase>,
@@ -800,17 +954,23 @@ struct FinalSlot {
 
 impl FinalSlot {
     fn finish(&self, result: Option<SaveResult>) {
-        let confirmed = result.filter(|r| !self.base.conflicted()
-            && (!self.force || *r == SaveResult::Committed));
+        let confirmed = result
+            .filter(|r| !self.base.conflicted() && (!self.force || *r == SaveResult::Committed));
         let state = confirmed.map_or(FinalState::Unconfirmed, FinalState::Confirmed);
-        if self.state.set(state).is_err() { return; }
+        if self.state.set(state).is_err() {
+            return;
+        }
         if confirmed.is_none() {
             self.base.mark_conflict();
             tracing::warn!("session save not confirmed on shutdown");
         }
         #[cfg(test)]
         if let Some(done) = confirmed {
-            let point = if done == SaveResult::Committed { FP::Received } else { FP::Skipped };
+            let point = if done == SaveResult::Committed {
+                FP::Received
+            } else {
+                FP::Skipped
+            };
             final_probe::hit(&self.probe.0, &self.probe.1, point);
         }
     }
@@ -826,7 +986,9 @@ impl FinalGuard {
     fn settle(&self) {
         let (mut committed, mut skipped, mut unconfirmed) = (0usize, 0usize, 0usize);
         for slot in &self.slots {
-            if slot.state.get().is_none() { slot.finish(None); }
+            if slot.state.get().is_none() {
+                slot.finish(None);
+            }
             match slot.state.get() {
                 Some(FinalState::Confirmed(SaveResult::Committed)) => committed += 1,
                 Some(FinalState::Confirmed(SaveResult::SkippedEmpty)) => skipped += 1,
@@ -860,20 +1022,32 @@ fn wait_final(
     #[cfg(test)]
     let probe = pending.first().map(|(slot, _)| slot.probe.0.clone());
     for (slot, wait) in pending {
-        if slot.state.get().is_some() { return false; }
+        if slot.state.get().is_some() {
+            return false;
+        }
         #[cfg(test)]
         final_probe::hit(&slot.probe.0, &slot.probe.1, FP::AwaitSave);
         let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() { return false; }
+        if remaining.is_zero() {
+            return false;
+        }
         let result = wait.wait(remaining).ok();
-        if Instant::now() >= deadline { return false; }
+        if Instant::now() >= deadline {
+            return false;
+        }
         slot.finish(result);
     }
-    let Some(rx) = flush else { return false; };
+    let Some(rx) = flush else {
+        return false;
+    };
     #[cfg(test)]
-    if let Some(path) = probe { final_probe::hit(&path, "", FP::AwaitBarrier); }
+    if let Some(path) = probe {
+        final_probe::hit(&path, "", FP::AwaitBarrier);
+    }
     let remaining = deadline.saturating_duration_since(Instant::now());
-    !remaining.is_zero() && matches!(rx.recv_timeout(remaining), Ok(Ok(()))) && Instant::now() < deadline
+    !remaining.is_zero()
+        && matches!(rx.recv_timeout(remaining), Ok(Ok(())))
+        && Instant::now() < deadline
 }
 
 /// Graceful shutdown is best effort, not evidence that any particular draft is durable.
@@ -881,52 +1055,84 @@ pub async fn shutdown_all(hub: &Arc<Hub>) {
     let deadline = tokio::time::Instant::now() + SHUTDOWN_TIMEOUT;
     #[cfg(test)]
     final_probe::hit(&hub.store.path, "", FP::Start);
-    let mut guard = FinalGuard { phase: FinalPhase::Freeze, slots: Vec::new() };
+    let mut guard = FinalGuard {
+        phase: FinalPhase::Freeze,
+        slots: Vec::new(),
+    };
     let work = shutdown_all_until(hub, deadline, &mut guard);
-    if tokio::time::timeout_at(deadline, work).await.is_err() || tokio::time::Instant::now() >= deadline {
+    if tokio::time::timeout_at(deadline, work).await.is_err()
+        || tokio::time::Instant::now() >= deadline
+    {
         match guard.phase {
-            FinalPhase::Freeze | FinalPhase::Edits | FinalPhase::Snapshots =>
-                tracing::warn!(phase = ?guard.phase, "shutdown timed out; final saves may not have been queued"),
-            FinalPhase::Receipts =>
-                tracing::warn!("shutdown timed out; final saves or store barrier not confirmed"),
-            FinalPhase::Cleanup | FinalPhase::Done =>
-                tracing::warn!("shutdown timed out during cleanup"),
+            FinalPhase::Freeze | FinalPhase::Edits | FinalPhase::Snapshots => {
+                tracing::warn!(phase = ?guard.phase, "shutdown timed out; final saves may not have been queued")
+            }
+            FinalPhase::Receipts => {
+                tracing::warn!("shutdown timed out; final saves or store barrier not confirmed")
+            }
+            FinalPhase::Cleanup | FinalPhase::Done => {
+                tracing::warn!("shutdown timed out during cleanup")
+            }
         }
     }
 }
 
-async fn shutdown_all_until(hub: &Arc<Hub>, deadline: tokio::time::Instant, guard: &mut FinalGuard) {
+async fn shutdown_all_until(
+    hub: &Arc<Hub>,
+    deadline: tokio::time::Instant,
+    guard: &mut FinalGuard,
+) {
     use tokio::time::{Instant, timeout_at};
     let expired = || Instant::now() >= deadline;
-    if expired() { return; }
+    if expired() {
+        return;
+    }
     hub.last_open.freeze(hub);
-    if expired() { return; }
+    if expired() {
+        return;
+    }
     for s in hub.sessions() {
-        if expired() { return; }
+        if expired() {
+            return;
+        }
         crate::engine::abort(hub, &s, true);
     }
-    if expired() { return; }
+    if expired() {
+        return;
+    }
     guard.phase = FinalPhase::Edits;
     let edits = hub.update.settle_edits().await;
-    if expired() { return; }
+    if expired() {
+        return;
+    }
     #[cfg(test)]
     final_probe::hit(&hub.store.path, "", FP::Settled);
 
     guard.phase = FinalPhase::Snapshots;
     let sessions = hub.sessions();
     for s in &sessions {
-        if expired() { return; }
+        if expired() {
+            return;
+        }
         let mut st = s.lock();
-        if expired() { return; }
-        if st.run.is_some() { crate::engine::abort_locked(hub, s, &mut st, true); }
+        if expired() {
+            return;
+        }
+        if st.run.is_some() {
+            crate::engine::abort_locked(hub, s, &mut st, true);
+        }
     }
     // If edits took most of the budget, give the remainder to saving.
-    if expired() { return; }
+    if expired() {
+        return;
+    }
     let now = Instant::now();
     let stop = (now + SHUTDOWN_WAIT).min(deadline.checked_sub(SHUTDOWN_WAIT).unwrap_or(now));
     let mut pending = Vec::with_capacity(sessions.len());
     for s in sessions {
-        if expired() { return; }
+        if expired() {
+            return;
+        }
         let running = s.lock().run.is_some();
         let now = Instant::now();
         if running && now < stop {
@@ -936,14 +1142,20 @@ async fn shutdown_all_until(hub: &Arc<Hub>, deadline: tokio::time::Instant, guar
                 let _ = timeout_at(stop, crate::engine::wait_idle(&s, stop - now)).await;
             }
         }
-        if expired() { return; }
+        if expired() {
+            return;
+        }
         let (still_running, queued) = {
             let st = s.lock();
-            if expired() { return; }
+            if expired() {
+                return;
+            }
             let result = enqueue_checked_locked(hub, &s, &st, false, Some(deadline));
             if let Ok(wait) = result {
                 let slot = Arc::new(FinalSlot {
-                    base: st.text_base.clone(), force: st.force_persist, state: std::sync::OnceLock::new(),
+                    base: st.text_base.clone(),
+                    force: st.force_persist,
+                    state: std::sync::OnceLock::new(),
                     #[cfg(test)]
                     probe: (hub.store.path.clone(), s.id.clone()),
                 });
@@ -954,14 +1166,22 @@ async fn shutdown_all_until(hub: &Arc<Hub>, deadline: tokio::time::Instant, guar
                 (st.run.is_some(), false)
             }
         };
-        if still_running { tracing::warn!("session still running; shutdown snapshot is not terminal"); }
-        if !queued { tracing::warn!("session not queued for final save"); }
+        if still_running {
+            tracing::warn!("session still running; shutdown snapshot is not terminal");
+        }
+        if !queued {
+            tracing::warn!("session not queued for final save");
+        }
     }
     drop(edits);
-    if expired() { return; }
+    if expired() {
+        return;
+    }
     guard.phase = FinalPhase::Receipts;
     let flush = hub.store.queue_flush().ok();
-    if expired() { return; }
+    if expired() {
+        return;
+    }
     #[cfg(test)]
     let path = hub.store.path.clone();
     let worker = tokio::task::spawn_blocking(move || {
@@ -969,7 +1189,9 @@ async fn shutdown_all_until(hub: &Arc<Hub>, deadline: tokio::time::Instant, guar
         let _end = final_probe::WorkerEnd(path);
         wait_final(pending, flush, deadline.into_std())
     });
-    if expired() { return; }
+    if expired() {
+        return;
+    }
     let barrier = matches!(worker.await, Ok(true)) && !expired();
     guard.settle();
     if !barrier {
@@ -978,12 +1200,18 @@ async fn shutdown_all_until(hub: &Arc<Hub>, deadline: tokio::time::Instant, guar
         #[cfg(test)]
         final_probe::hit(&hub.store.path, "", FP::Flushed);
     }
-    if expired() { return; }
+    if expired() {
+        return;
+    }
     guard.phase = FinalPhase::Cleanup;
     hub.last_open.release();
-    if expired() { return; }
+    if expired() {
+        return;
+    }
     hub.mcp.close_all().await;
-    if !expired() { guard.phase = FinalPhase::Done; }
+    if !expired() {
+        guard.phase = FinalPhase::Done;
+    }
 }
 
 fn push_unique_warnings(dst: &mut Vec<String>, src: &[String]) {
@@ -1003,7 +1231,9 @@ pub(crate) fn apply_reloaded_config(
     new_cfg: Config,
 ) -> (bool, bool) {
     #[cfg(test)]
-    if let Some(p) = hub.w3_probe.get() { p.hit(Point::ApplyEnter); }
+    if let Some(p) = hub.w3_probe.get() {
+        p.hit(Point::ApplyEnter);
+    }
     let old_info = st.info.clone();
     let old_explicit = st.model_explicit;
     let mut switched_from = None;
@@ -1192,24 +1422,40 @@ fn finish_reload(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::session::user_message;
-    use ref_proto::{MessageSource, Request};
-    use std::sync::mpsc;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
-    use crate::hub::tests::load_refs;
-    use tokio::sync::Notify;
-    use final_probe::{arm, disk, pause};
     use crate::attachments::{StateDir, state_dir};
+    use crate::hub::tests::load_refs;
+    use crate::session::user_message;
     use crate::store::{Store, w3_db};
+    use final_probe::{arm, disk, pause};
+    use ref_proto::{MessageSource, Request};
     use std::fs;
     use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+    use std::sync::mpsc;
     use std::time::Instant;
+    use tokio::sync::Notify;
 
     #[derive(Clone, Copy, PartialEq, Eq)]
     pub(crate) enum Point {
-        DbResult, ConfigWait, ConfigWork, WorkerDone, Installed, Applied, Watched, Started,
-        Saving, Viewed, WatchReady, ConfigSkipped, Candidate, OtherWinner, Notified,
-        ApplyEnter, WatchEnter, PersistEnter, WatchDone,
+        DbResult,
+        ConfigWait,
+        ConfigWork,
+        WorkerDone,
+        Installed,
+        Applied,
+        Watched,
+        Started,
+        Saving,
+        Viewed,
+        WatchReady,
+        ConfigSkipped,
+        Candidate,
+        OtherWinner,
+        Notified,
+        ApplyEnter,
+        WatchEnter,
+        PersistEnter,
+        WatchDone,
     }
 
     pub(crate) struct Probe {
@@ -1225,7 +1471,9 @@ pub(crate) mod tests {
     pub(crate) struct Release(pub(crate) Arc<Probe>);
 
     impl Drop for Release {
-        fn drop(&mut self) { self.0.release(); }
+        fn drop(&mut self) {
+            self.0.release();
+        }
     }
 
     impl Probe {
@@ -1234,7 +1482,10 @@ pub(crate) mod tests {
             Arc::new(Self {
                 counts: std::array::from_fn(|_| AtomicUsize::new(0)),
                 expired: AtomicBool::new(false),
-                changed: Notify::new(), hold, resume: Notify::new(), tx,
+                changed: Notify::new(),
+                hold,
+                resume: Notify::new(),
+                tx,
                 rx: std::sync::Mutex::new(Some(rx)),
             })
         }
@@ -1251,15 +1502,23 @@ pub(crate) mod tests {
             old == 0 && self.hold == Some(point)
         }
 
-        pub(crate) fn hit(&self, point: Point) { self.record(point); }
+        pub(crate) fn hit(&self, point: Point) {
+            self.record(point);
+        }
 
         pub(crate) fn count(&self, point: Point) -> usize {
             self.counts[point as usize].load(SeqCst)
         }
 
         pub(crate) fn initializations(&self) -> [usize; 5] {
-            [Point::Installed, Point::Applied, Point::Watched, Point::Started, Point::Saving]
-                .map(|p| self.count(p))
+            [
+                Point::Installed,
+                Point::Applied,
+                Point::Watched,
+                Point::Started,
+                Point::Saving,
+            ]
+            .map(|p| self.count(p))
         }
 
         // Calls across threads, independent of the winner's post-call markers.
@@ -1268,13 +1527,20 @@ pub(crate) mod tests {
         }
 
         pub(crate) async fn reached(&self, point: Point, n: usize) {
-            assert!(tokio::time::timeout(SESSION_STOP_WAIT, async {
-                loop {
-                    let next = self.changed.notified();
-                    if self.count(point) >= n { break; }
-                    next.await;
-                }
-            }).await.is_ok(), "probe timeout");
+            assert!(
+                tokio::time::timeout(SESSION_STOP_WAIT, async {
+                    loop {
+                        let next = self.changed.notified();
+                        if self.count(point) >= n {
+                            break;
+                        }
+                        next.await;
+                    }
+                })
+                .await
+                .is_ok(),
+                "probe timeout"
+            );
         }
 
         pub(crate) async fn drive<F: Future + Unpin>(&self, work: &mut F, point: Point, n: usize) {
@@ -1285,7 +1551,11 @@ pub(crate) mod tests {
         }
 
         pub(crate) async fn pause(&self, point: Point) {
-            if self.record(point) && tokio::time::timeout(SESSION_STOP_WAIT, self.resume.notified()).await.is_err() {
+            if self.record(point)
+                && tokio::time::timeout(SESSION_STOP_WAIT, self.resume.notified())
+                    .await
+                    .is_err()
+            {
                 self.expired.store(true, SeqCst);
                 panic!("async gate");
             }
@@ -1299,7 +1569,9 @@ pub(crate) mod tests {
                     panic!("worker gate");
                 }
             }
-            if matches!(point, Point::DbResult | Point::ConfigWork) { self.hit(Point::WorkerDone); }
+            if matches!(point, Point::DbResult | Point::ConfigWork) {
+                self.hit(Point::WorkerDone);
+            }
         }
 
         pub(crate) fn release(&self) {
@@ -1314,12 +1586,26 @@ pub(crate) mod tests {
     }
 
     // Keep the owning write waiter inside edits_free, never queued across samples.
-    pub(crate) async fn load_state(hub: &Hub, x: &Session, c: &Conn) -> (bool, Option<usize>, usize, usize) {
-        (edits_free(hub).await, load_refs(hub, &x.id), c.attach_slots.available_permits(),
-            hub.attach_slots.available_permits())
+    pub(crate) async fn load_state(
+        hub: &Hub,
+        x: &Session,
+        c: &Conn,
+    ) -> (bool, Option<usize>, usize, usize) {
+        (
+            edits_free(hub).await,
+            load_refs(hub, &x.id),
+            c.attach_slots.available_permits(),
+            hub.attach_slots.available_permits(),
+        )
     }
 
-    pub(crate) fn check_cancelled(hub: &Hub, x: &Session, p: &Probe, starts: usize, clients: &[Arc<Conn>]) {
+    pub(crate) fn check_cancelled(
+        hub: &Hub,
+        x: &Session,
+        p: &Probe,
+        starts: usize,
+        clients: &[Arc<Conn>],
+    ) {
         use ref_proto::ServerFrame;
         assert!(!p.expired.load(SeqCst));
         assert_eq!(p.initializations(), [0; 5]);
@@ -1330,35 +1616,62 @@ pub(crate) mod tests {
         for c in clients {
             assert!(c.lock().fg.is_empty());
             assert!(c.lock().watch.is_empty());
-            assert!(!c.out.drain().iter().any(|f| matches!(f,
-                ServerFrame::Event { .. } | ServerFrame::Response { .. })));
+            assert!(
+                !c.out
+                    .drain()
+                    .iter()
+                    .any(|f| matches!(f, ServerFrame::Event { .. } | ServerFrame::Response { .. }))
+            );
         }
         assert!(hub.store.flush().is_ok());
         let saved = hub.store.load(&x.id).unwrap_or_else(|_| panic!("history"));
         let st = x.lock();
         assert!(saved.info.closed_at.is_some() && saved.info.closed_at == st.info.closed_at);
-        assert!(saved.info.goal.is_none() && saved.messages.len() == 1 && saved.messages[0].raw_text() == "keep");
+        assert!(
+            saved.info.goal.is_none()
+                && saved.messages.len() == 1
+                && saved.messages[0].raw_text() == "keep"
+        );
         assert!(saved.messages[0].id == st.messages[0].id);
     }
 
     #[derive(Clone, Copy)]
-    enum Family { Ops, Reload }
+    enum Family {
+        Ops,
+        Reload,
+    }
 
     impl Family {
         fn name(self, suffix: &str) -> String {
-            let prefix = match self { Self::Ops => "ref-ops", Self::Reload => "ref-reload" };
+            let prefix = match self {
+                Self::Ops => "ref-ops",
+                Self::Reload => "ref-reload",
+            };
             format!("{prefix}-{suffix}")
         }
     }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    enum CleanupFault { Root, Collision, Identity, Busy, Queue, Ack, Exit, Deadline, Remove }
+    enum CleanupFault {
+        Root,
+        Collision,
+        Identity,
+        Busy,
+        Queue,
+        Ack,
+        Exit,
+        Deadline,
+        Remove,
+    }
 
     // Hard prerequisite: an isolated local checkout, no other same-user writers,
     // mount changes or concurrent renames. Path revalidation is NOT atomic unlink.
     fn pin(path: &Path) -> Result<Arc<StateDir>, CleanupFault> {
-        if !path.is_absolute() || path.to_str().is_none()
-            || path.components().any(|c| matches!(c, std::path::Component::ParentDir))
+        if !path.is_absolute()
+            || path.to_str().is_none()
+            || path
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
         {
             return Err(CleanupFault::Identity);
         }
@@ -1367,8 +1680,12 @@ pub(crate) mod tests {
         #[cfg(unix)]
         for part in path.ancestors().collect::<Vec<_>>().into_iter().rev() {
             use std::os::unix::fs::MetadataExt;
-            let meta = part.symlink_metadata().map_err(|_| CleanupFault::Identity)?;
-            if !meta.is_dir() || meta.mode() & 0o022 != 0 { return Err(CleanupFault::Identity); }
+            let meta = part
+                .symlink_metadata()
+                .map_err(|_| CleanupFault::Identity)?;
+            if !meta.is_dir() || meta.mode() & 0o022 != 0 {
+                return Err(CleanupFault::Identity);
+            }
         }
         state_dir(path).map_err(|_| CleanupFault::Identity)
     }
@@ -1376,7 +1693,9 @@ pub(crate) mod tests {
     fn same_dir(path: &Path, dir: &StateDir) -> Result<(), CleanupFault> {
         let fresh = pin(path)?;
         dir.verify().map_err(|_| CleanupFault::Identity)?;
-        (fresh.id() == dir.id()).then_some(()).ok_or(CleanupFault::Identity)
+        (fresh.id() == dir.id())
+            .then_some(())
+            .ok_or(CleanupFault::Identity)
     }
 
     fn mkdir(path: &Path) -> std::io::Result<()> {
@@ -1395,48 +1714,76 @@ pub(crate) mod tests {
             let mut info = std::mem::MaybeUninit::<libc::statfs>::uninit();
             // SAFETY: the descriptor is live, and the output is read only on success.
             let info = unsafe {
-                if libc::fstatfs(dir.as_raw_fd(), info.as_mut_ptr()) != 0 { return Err(CleanupFault::Root); }
+                if libc::fstatfs(dir.as_raw_fd(), info.as_mut_ptr()) != 0 {
+                    return Err(CleanupFault::Root);
+                }
                 info.assume_init()
             };
             #[cfg(target_os = "linux")]
-            let local = [libc::EXT4_SUPER_MAGIC as u32, libc::XFS_SUPER_MAGIC as u32,
-                libc::BTRFS_SUPER_MAGIC as u32, libc::TMPFS_MAGIC as u32,
-                libc::OVERLAYFS_SUPER_MAGIC as u32].contains(&(info.f_type as u32));
+            let local = [
+                libc::EXT4_SUPER_MAGIC as u32,
+                libc::XFS_SUPER_MAGIC as u32,
+                libc::BTRFS_SUPER_MAGIC as u32,
+                libc::TMPFS_MAGIC as u32,
+                libc::OVERLAYFS_SUPER_MAGIC as u32,
+            ]
+            .contains(&(info.f_type as u32));
             #[cfg(target_os = "macos")]
             let local = info.f_flags & libc::MNT_LOCAL != 0;
-            if local { return Ok(()); }
+            if local {
+                return Ok(());
+            }
         }
         Err(CleanupFault::Root)
     }
 
     fn fixture_parent() -> Result<(PathBuf, Arc<StateDir>), CleanupFault> {
         let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
-        if !manifest.ends_with("crates/server") { return Err(CleanupFault::Root); }
-        let mut root = manifest.parent().and_then(Path::parent).ok_or(CleanupFault::Root)?.to_owned();
+        if !manifest.ends_with("crates/server") {
+            return Err(CleanupFault::Root);
+        }
+        let mut root = manifest
+            .parent()
+            .and_then(Path::parent)
+            .ok_or(CleanupFault::Root)?
+            .to_owned();
         let mut parent = pin(&root).map_err(|_| CleanupFault::Root)?;
         #[cfg(unix)]
         local_root(&root)?;
         for name in ["target", "tmp"] {
             same_dir(&root, &parent)?;
             root.push(name);
-            if let Err(e) = mkdir(&root) && e.kind() != std::io::ErrorKind::AlreadyExists {
+            if let Err(e) = mkdir(&root)
+                && e.kind() != std::io::ErrorKind::AlreadyExists
+            {
                 return Err(CleanupFault::Root);
             }
             let next = pin(&root).map_err(|_| CleanupFault::Root)?;
-            if next.id().0 != parent.id().0 { return Err(CleanupFault::Root); }
+            if next.id().0 != parent.id().0 {
+                return Err(CleanupFault::Root);
+            }
             parent = next;
         }
         Ok((root, parent))
     }
 
     #[cfg(windows)]
-    fn single_file(info: &windows_sys::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION, volume: u64) -> bool {
+    fn single_file(
+        info: &windows_sys::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION,
+        volume: u64,
+    ) -> bool {
         use windows_sys::Win32::Storage::FileSystem::*;
-        info.dwVolumeSerialNumber != 0 && u64::from(info.dwVolumeSerialNumber) == volume
+        info.dwVolumeSerialNumber != 0
+            && u64::from(info.dwVolumeSerialNumber) == volume
             && (info.nFileIndexHigh != 0 || info.nFileIndexLow != 0)
-            && info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT
-                | FILE_ATTRIBUTE_DEVICE | FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_RECALL_ON_OPEN
-                | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS) == 0
+            && info.dwFileAttributes
+                & (FILE_ATTRIBUTE_DIRECTORY
+                    | FILE_ATTRIBUTE_REPARSE_POINT
+                    | FILE_ATTRIBUTE_DEVICE
+                    | FILE_ATTRIBUTE_OFFLINE
+                    | FILE_ATTRIBUTE_RECALL_ON_OPEN
+                    | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS)
+                == 0
             && info.nNumberOfLinks == 1
     }
 
@@ -1446,7 +1793,9 @@ pub(crate) mod tests {
         for entry in fs::read_dir(path).map_err(|_| CleanupFault::Identity)? {
             let entry = entry.map_err(|_| CleanupFault::Identity)?;
             let child = entry.path();
-            let meta = child.symlink_metadata().map_err(|_| CleanupFault::Identity)?;
+            let meta = child
+                .symlink_metadata()
+                .map_err(|_| CleanupFault::Identity)?;
             #[cfg(unix)]
             {
                 use std::os::unix::fs::MetadataExt;
@@ -1456,7 +1805,10 @@ pub(crate) mod tests {
             }
             #[cfg(windows)]
             {
-                use std::os::windows::{fs::{MetadataExt, OpenOptionsExt}, io::AsRawHandle};
+                use std::os::windows::{
+                    fs::{MetadataExt, OpenOptionsExt},
+                    io::AsRawHandle,
+                };
                 use windows_sys::Win32::Storage::FileSystem::*;
                 if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
                     return Err(CleanupFault::Identity);
@@ -1471,8 +1823,10 @@ pub(crate) mod tests {
                         return Err(CleanupFault::Identity);
                     }
                     let expected = format!(r"\\?\{parent}\{name}");
-                    let file = fs::File::options().access_mode(FILE_READ_ATTRIBUTES)
-                        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(&expected)
+                    let file = fs::File::options()
+                        .access_mode(FILE_READ_ATTRIBUTES)
+                        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                        .open(&expected)
                         .map_err(|_| CleanupFault::Identity)?;
                     let handle = file.as_raw_handle();
                     let mut info = BY_HANDLE_FILE_INFORMATION::default();
@@ -1485,10 +1839,16 @@ pub(crate) mod tests {
                         {
                             return Err(CleanupFault::Identity);
                         }
-                        GetFinalPathNameByHandleW(handle, actual.as_mut_ptr(), actual.len() as u32,
-                            VOLUME_NAME_DOS | FILE_NAME_NORMALIZED) as usize
+                        GetFinalPathNameByHandleW(
+                            handle,
+                            actual.as_mut_ptr(),
+                            actual.len() as u32,
+                            VOLUME_NAME_DOS | FILE_NAME_NORMALIZED,
+                        ) as usize
                     };
-                    if len == 0 || len >= actual.len() || !actual[..len].iter().copied().eq(expected.encode_utf16())
+                    if len == 0
+                        || len >= actual.len()
+                        || !actual[..len].iter().copied().eq(expected.encode_utf16())
                         || !single_file(&info, volume)
                     {
                         return Err(CleanupFault::Identity);
@@ -1496,7 +1856,9 @@ pub(crate) mod tests {
                 }
             }
             if meta.is_dir() {
-                if pin(&child)?.id().0 != volume { return Err(CleanupFault::Identity); }
+                if pin(&child)?.id().0 != volume {
+                    return Err(CleanupFault::Identity);
+                }
                 check_tree(&child, volume)?;
             } else if !meta.is_file() {
                 return Err(CleanupFault::Identity);
@@ -1506,7 +1868,8 @@ pub(crate) mod tests {
     }
 
     fn absent(path: &Path) -> bool {
-        path.symlink_metadata().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        path.symlink_metadata()
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
     }
 
     #[derive(Default)]
@@ -1560,10 +1923,17 @@ pub(crate) mod tests {
         state: Option<Arc<SetupState>>,
     }
 
-    fn claim_leaf(parent: &Arc<StateDir>, root: &Path, family: Family, suffix: &str)
-        -> Result<OwnedLeaf, CleanupFault>
-    {
-        if suffix.len() != 32 || !suffix.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+    fn claim_leaf(
+        parent: &Arc<StateDir>,
+        root: &Path,
+        family: Family,
+        suffix: &str,
+    ) -> Result<OwnedLeaf, CleanupFault> {
+        if suffix.len() != 32
+            || !suffix
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        {
             return Err(CleanupFault::Identity);
         }
         same_dir(root, parent)?;
@@ -1576,13 +1946,29 @@ pub(crate) mod tests {
             _ => CleanupFault::Root,
         })?;
         let mut owner = OwnedLeaf {
-            root, parent: parent.clone(), path, leaf: None, ready: false,
-            watch: None, store: None, shutdown: None, busy: AtomicBool::new(false),
-            tasks, clock, ack_cut: AckCut::Off, acked: false, spent: false, state: None,
+            root,
+            parent: parent.clone(),
+            path,
+            leaf: None,
+            ready: false,
+            watch: None,
+            store: None,
+            shutdown: None,
+            busy: AtomicBool::new(false),
+            tasks,
+            clock,
+            ack_cut: AckCut::Off,
+            acked: false,
+            spent: false,
+            state: None,
         };
         owner.leaf = Some(pin(&owner.path)?);
         owner.verify()?;
-        if fs::read_dir(&owner.path).map_err(|_| CleanupFault::Identity)?.next().is_some() {
+        if fs::read_dir(&owner.path)
+            .map_err(|_| CleanupFault::Identity)?
+            .next()
+            .is_some()
+        {
             return Err(CleanupFault::Identity);
         }
         owner.ready = true;
@@ -1603,7 +1989,8 @@ pub(crate) mod tests {
 
         fn verify(&self) -> Result<(), CleanupFault> {
             let leaf = self.leaf.as_ref().ok_or(CleanupFault::Identity)?;
-            if self.path.parent() != Some(self.root.as_path()) || self.parent.id().0 != leaf.id().0 {
+            if self.path.parent() != Some(self.root.as_path()) || self.parent.id().0 != leaf.id().0
+            {
                 return Err(CleanupFault::Identity);
             }
             same_dir(&self.root, &self.parent)?;
@@ -1611,10 +1998,16 @@ pub(crate) mod tests {
         }
 
         fn finish(&mut self, d: Instant) -> Result<(), CleanupFault> {
-            if std::mem::replace(&mut self.spent, true) { return Err(CleanupFault::Busy); }
-            if let Some(state) = &self.state { state.attempts.fetch_add(1, SeqCst); }
+            if std::mem::replace(&mut self.spent, true) {
+                return Err(CleanupFault::Busy);
+            }
+            if let Some(state) = &self.state {
+                state.attempts.fetch_add(1, SeqCst);
+            }
             let result = self.retire(d);
-            if let Some(state) = &self.state { let _ = state.result.set(result); }
+            if let Some(state) = &self.state {
+                let _ = state.result.set(result);
+            }
             result
         }
 
@@ -1623,11 +2016,19 @@ pub(crate) mod tests {
         }
 
         fn retire(&mut self, d: Instant) -> Result<(), CleanupFault> {
-            if let Some(stop) = self.shutdown.take() { stop.cancel(); }
-            if !self.ready { return Err(CleanupFault::Identity); }
-            if self.in_use() { return Err(CleanupFault::Busy); }
+            if let Some(stop) = self.shutdown.take() {
+                stop.cancel();
+            }
+            if !self.ready {
+                return Err(CleanupFault::Identity);
+            }
+            if self.in_use() {
+                return Err(CleanupFault::Busy);
+            }
             if let Some(store) = self.store.take() {
-                if Instant::now() >= d { return Err(CleanupFault::Deadline); }
+                if Instant::now() >= d {
+                    return Err(CleanupFault::Deadline);
+                }
                 let reply = store.w3_queue_close().map_err(|_| CleanupFault::Queue)?;
                 drop(store);
                 let reply = match self.ack_cut {
@@ -1648,28 +2049,42 @@ pub(crate) mod tests {
             }
             // If Hub construction unwound before returning a Store, the original
             // generation must still have started and retired by natural disconnect.
-            if let Some(watch) = &mut self.watch && !watch.wait_until(d) {
+            if let Some(watch) = &mut self.watch
+                && !watch.wait_until(d)
+            {
                 return Err(CleanupFault::Exit);
             }
-            if Instant::now() >= d { return Err(CleanupFault::Deadline); }
+            if Instant::now() >= d {
+                return Err(CleanupFault::Deadline);
+            }
             self.verify()?;
             check_tree(&self.path, self.parent.id().0)?;
             self.verify()?;
             // Windows pins deny delete sharing. Keep the parent pinned throughout.
             drop(self.leaf.take());
-            if Instant::now() >= d { return Err(CleanupFault::Deadline); }
+            if Instant::now() >= d {
+                return Err(CleanupFault::Deadline);
+            }
             fs::remove_dir_all(&self.path).map_err(|_| CleanupFault::Remove)?;
-            if !absent(&self.path) { return Err(CleanupFault::Remove); }
-            if Instant::now() >= d { return Err(CleanupFault::Deadline); }
+            if !absent(&self.path) {
+                return Err(CleanupFault::Remove);
+            }
+            if Instant::now() >= d {
+                return Err(CleanupFault::Deadline);
+            }
             Ok(())
         }
     }
 
     impl Drop for OwnedLeaf {
         fn drop(&mut self) {
-            if self.spent { return; }
+            if self.spent {
+                return;
+            }
             if let Err(fault) = self.finish(self.clock.deadline()) {
-                if self.ready && !std::thread::panicking() { panic!("fixture cleanup: {fault:?}"); }
+                if self.ready && !std::thread::panicking() {
+                    panic!("fixture cleanup: {fault:?}");
+                }
                 use std::io::Write;
                 let _ = writeln!(std::io::stderr(), "fixture cleanup: {fault:?}");
             }
@@ -1685,7 +2100,9 @@ pub(crate) mod tests {
 
     impl std::ops::Deref for FixtureHub {
         type Target = Arc<Hub>;
-        fn deref(&self) -> &Arc<Hub> { &self.inner }
+        fn deref(&self) -> &Arc<Hub> {
+            &self.inner
+        }
     }
 
     impl FixtureHub {
@@ -1696,14 +2113,22 @@ pub(crate) mod tests {
 
         fn connect(&self) -> rusqlite::Connection {
             self.owner.verify().expect("fixture identity");
-            assert!(!self.owner.busy.swap(true, SeqCst), "fixture connection busy");
-            rusqlite::Connection::open_with_flags(&self.store.path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
-                .unwrap_or_else(|_| panic!("fixture connection"))
+            assert!(
+                !self.owner.busy.swap(true, SeqCst),
+                "fixture connection busy"
+            );
+            rusqlite::Connection::open_with_flags(
+                &self.store.path,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+            )
+            .unwrap_or_else(|_| panic!("fixture connection"))
         }
 
         // Leave busy set on a failed/unobserved close, even if rusqlite retries on Drop.
         pub(crate) fn close_db(&self, db: rusqlite::Connection) {
-            let ours = db.path().is_some_and(|p| Path::new(p) == self.store.path.as_path());
+            let ours = db
+                .path()
+                .is_some_and(|p| Path::new(p) == self.store.path.as_path());
             if db.close().is_ok() && ours && self.owner.busy.load(SeqCst) {
                 self.owner.busy.store(false, SeqCst);
             } else if !std::thread::panicking() {
@@ -1719,7 +2144,9 @@ pub(crate) mod tests {
 
     impl Drop for PendingDb<'_> {
         fn drop(&mut self) {
-            if let Some(db) = self.db.take() { self.hub.close_db(db); }
+            if let Some(db) = self.db.take() {
+                self.hub.close_db(db);
+            }
         }
     }
 
@@ -1727,28 +2154,50 @@ pub(crate) mod tests {
         // Unknown contents or options invalidate the namespace assumption; retain
         // rather than sweeping an unexpected import even on the unwind path.
         assert!(!owner.busy.swap(true, SeqCst), "fixture busy");
-        assert!(owner.path == opts.data_dir && opts.home.is_none() && opts.config_dir.is_none()
-            && opts.state_dir.is_none() && opts.sandbox_cwd.is_none(), "fixture options");
-        assert!(owner.ready && !owner.spent && owner.watch.is_none(), "fixture stage");
+        assert!(
+            owner.path == opts.data_dir
+                && opts.home.is_none()
+                && opts.config_dir.is_none()
+                && opts.state_dir.is_none()
+                && opts.sandbox_cwd.is_none(),
+            "fixture options"
+        );
+        assert!(
+            owner.ready && !owner.spent && owner.watch.is_none(),
+            "fixture stage"
+        );
         owner.verify().expect("fixture identity");
         check_tree(&owner.path, owner.parent.id().0).expect("fixture contents");
         for entry in fs::read_dir(&owner.path).unwrap_or_else(|_| panic!("fixture contents")) {
             let entry = entry.unwrap_or_else(|_| panic!("fixture entry"));
-            assert!(entry.file_name() == ".attachments.lock"
-                && fs::read_dir(entry.path()).is_ok_and(|mut dir| dir.next().is_none()),
-                "unexpected fixture contents");
+            assert!(
+                entry.file_name() == ".attachments.lock"
+                    && fs::read_dir(entry.path()).is_ok_and(|mut dir| dir.next().is_none()),
+                "unexpected fixture contents"
+            );
         }
         owner.watch = Some(w3_db::arm(&owner.path).expect("fixture watch"));
         owner.busy.store(false, SeqCst);
         let inner = Hub::new(opts);
         owner.store = Some(inner.store.clone());
         owner.shutdown = Some(inner.shutdown.clone());
-        assert!(inner.store.path == owner.path.join("ref.db"), "fixture store");
+        assert!(
+            inner.store.path == owner.path.join("ref.db"),
+            "fixture store"
+        );
         FixtureHub { inner, owner }
     }
 
     #[derive(Clone, Copy, PartialEq, Eq)]
-    enum SetupPoint { Leaf, LockDir, Hub, Session, Closed, Connected, FirstReload }
+    enum SetupPoint {
+        Leaf,
+        LockDir,
+        Hub,
+        Session,
+        Closed,
+        Connected,
+        FirstReload,
+    }
 
     #[derive(Default)]
     struct SetupCut {
@@ -1772,7 +2221,9 @@ pub(crate) mod tests {
         async fn at(&self, point: SetupPoint) {
             if self.target == Some(point) {
                 assert!(!self.hit.swap(true, SeqCst));
-                if self.unwind { std::panic::resume_unwind(Box::new(point)); }
+                if self.unwind {
+                    std::panic::resume_unwind(Box::new(point));
+                }
                 self.reached.notify_one();
                 std::future::pending::<()>().await;
             }
@@ -1795,7 +2246,9 @@ pub(crate) mod tests {
     #[cfg(unix)]
     fn entry_id(path: &Path) -> (u64, u64) {
         use std::os::unix::fs::MetadataExt;
-        let meta = path.symlink_metadata().unwrap_or_else(|_| panic!("entry identity"));
+        let meta = path
+            .symlink_metadata()
+            .unwrap_or_else(|_| panic!("entry identity"));
         (meta.dev(), meta.ino())
     }
 
@@ -1803,9 +2256,12 @@ pub(crate) mod tests {
     fn entry_id(path: &Path) -> (u64, u64) {
         use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
         use windows_sys::Win32::Storage::FileSystem::*;
-        let f = fs::File::options().read(true)
+        let f = fs::File::options()
+            .read(true)
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
-            .open(path).ok().expect("entry handle");
+            .open(path)
+            .ok()
+            .expect("entry handle");
         let mut info = BY_HANDLE_FILE_INFORMATION::default();
         // SAFETY: the handle and the writable output are live for the call.
         assert!(unsafe { GetFileInformationByHandle(f.as_raw_handle(), &mut info) } != 0);
@@ -1818,10 +2274,15 @@ pub(crate) mod tests {
     fn fixture_rejects_occupied_leaf() {
         #[cfg(windows)]
         {
-            use windows_sys::Win32::Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_NORMAL};
+            use windows_sys::Win32::Storage::FileSystem::{
+                BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_NORMAL,
+            };
             let mut info = BY_HANDLE_FILE_INFORMATION {
-                dwVolumeSerialNumber: 7, nFileIndexLow: 1, dwFileAttributes: FILE_ATTRIBUTE_NORMAL,
-                nNumberOfLinks: 1, ..Default::default()
+                dwVolumeSerialNumber: 7,
+                nFileIndexLow: 1,
+                dwFileAttributes: FILE_ATTRIBUTE_NORMAL,
+                nNumberOfLinks: 1,
+                ..Default::default()
             };
             assert!(single_file(&info, 7));
             info.nNumberOfLinks = 2;
@@ -1833,11 +2294,17 @@ pub(crate) mod tests {
             let root = &outer.path;
             let claim = |s: &str| claim_leaf(parent, root, family, s);
             let names = ["0", "1", "2", "3", "4", "5"].map(|s| s.repeat(32));
-            let [empty, full, file, link, fresh, raced] = names.each_ref().map(|s| root.join(family.name(s)));
+            let [empty, full, file, link, fresh, raced] =
+                names.each_ref().map(|s| root.join(family.name(s)));
             assert!(mkdir(&empty).is_ok() && mkdir(&full).is_ok());
             let target = OwnedLeaf::new(Family::Reload).expect("link target");
-            let files = [file.clone(), full.join("sentinel"), full.join("ref.db"),
-                full.join(".attachments.lock"), target.path.join("sentinel")];
+            let files = [
+                file.clone(),
+                full.join("sentinel"),
+                full.join("ref.db"),
+                full.join(".attachments.lock"),
+                target.path.join("sentinel"),
+            ];
             let ids = files.each_ref().map(|p| {
                 assert!(fs::write(p, b"unchanged").is_ok());
                 entry_id(p)
@@ -1870,13 +2337,17 @@ pub(crate) mod tests {
             drop(winner);
             assert!(same_dir(&empty, &before[0]).is_ok() && same_dir(&full, &before[1]).is_ok());
             for (p, id) in files.iter().zip(ids) {
-                assert!(entry_id(p) == id && fs::read(p).is_ok_and(|v| v.as_slice() == b"unchanged"));
+                assert!(
+                    entry_id(p) == id && fs::read(p).is_ok_and(|v| v.as_slice() == b"unchanged")
+                );
             }
             for (dir, n) in [(&empty, 0), (&full, 3), (&target.path, 1)] {
                 assert!(fs::read_dir(dir).is_ok_and(|entries| entries.count() == n));
             }
             assert!(target.verify().is_ok() && outer.verify().is_ok());
-            assert!(entry_id(&link) == link_id && fs::read_link(&link).is_ok_and(|p| p == target.path));
+            assert!(
+                entry_id(&link) == link_id && fs::read_link(&link).is_ok_and(|p| p == target.path)
+            );
             #[cfg(unix)]
             assert!(fs::remove_file(&link).is_ok());
             #[cfg(windows)]
@@ -1909,8 +2380,13 @@ pub(crate) mod tests {
             (path, moved)
         };
         let other = pin(&replacement).unwrap();
-        assert!(old_id != other.id() && fs::write(replacement.join("keep"), b"replacement").is_ok());
-        assert_eq!(original.finish(Instant::now() + SESSION_STOP_WAIT), Err(CleanupFault::Identity));
+        assert!(
+            old_id != other.id() && fs::write(replacement.join("keep"), b"replacement").is_ok()
+        );
+        assert_eq!(
+            original.finish(Instant::now() + SESSION_STOP_WAIT),
+            Err(CleanupFault::Identity)
+        );
         assert!(original.spent && pin(&old).unwrap().id() == old_id);
         assert!(same_dir(&replacement, &other).is_ok());
         assert!(fs::read(old.join("keep")).is_ok_and(|v| v.as_slice() == b"original"));
@@ -1921,8 +2397,8 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn fixture_owns_partial_setup() {
-        use futures_util::FutureExt;
         use SetupPoint::*;
+        use futures_util::FutureExt;
         let check = |state: &SetupState| {
             assert_eq!(state.attempts.load(SeqCst), 1);
             assert_eq!(state.result.get(), Some(&Ok(())));
@@ -1932,7 +2408,10 @@ pub(crate) mod tests {
             for unwind in [false, true] {
                 let state = Arc::new(SetupState::default());
                 let cut = SetupCut {
-                    target: Some(point), unwind, state: Some(state.clone()), ..Default::default()
+                    target: Some(point),
+                    unwind,
+                    state: Some(state.clone()),
+                    ..Default::default()
                 };
                 let mut setup = Box::pin(async {
                     if point == FirstReload {
@@ -1959,30 +2438,62 @@ pub(crate) mod tests {
             }
         }
         use std::panic::{AssertUnwindSafe, catch_unwind};
-        let normal = |case: &str, state: &SetupState, shared: Option<bool>, expected: bool, released: bool| {
+        let normal = |case: &str,
+                      state: &SetupState,
+                      shared: Option<bool>,
+                      expected: bool,
+                      released: bool| {
             let attempts = state.attempts.load(SeqCst);
             let cleaned = state.result.get() == Some(&Ok(()));
             let created = state.created.get();
             let gone = created.is_some_and(|path| absent(path));
-            assert!(shared == Some(expected) && released && attempts == 1 && cleaned && gone,
+            assert!(
+                shared == Some(expected) && released && attempts == 1 && cleaned && gone,
                 "{case}: shared={shared:?} released={released} attempts={attempts} cleaned={cleaned} created={} gone={gone}",
-                created.is_some());
+                created.is_some()
+            );
         };
         for mode in [false, true] {
             let ops = Arc::new(SetupState::default());
-            let cut = SetupCut { state: Some(ops.clone()), ..Default::default() };
+            let cut = SetupCut {
+                state: Some(ops.clone()),
+                ..Default::default()
+            };
             let (hub, s) = fixture_at(mode, &cut).await;
             let shared = hub.store.reference_lease().ok();
-            let released = catch_unwind(AssertUnwindSafe(move || { drop(s); drop(hub); })).is_ok();
-            normal(if mode { "Ops TextOnly" } else { "Ops Shared" }, &ops, shared, !mode, released);
+            let released = catch_unwind(AssertUnwindSafe(move || {
+                drop(s);
+                drop(hub);
+            }))
+            .is_ok();
+            normal(
+                if mode { "Ops TextOnly" } else { "Ops Shared" },
+                &ops,
+                shared,
+                !mode,
+                released,
+            );
 
             // Reload's batch flag changes the seed, not the lease.
             let reload = Arc::new(SetupState::default());
-            let cut = SetupCut { state: Some(reload.clone()), ..Default::default() };
+            let cut = SetupCut {
+                state: Some(reload.clone()),
+                ..Default::default()
+            };
             let f = reload_at(mode, &cut).await;
             let shared = f.hub.store.reference_lease().ok();
             let released = catch_unwind(AssertUnwindSafe(move || drop(f))).is_ok();
-            normal(if mode { "Reload batch" } else { "Reload nonbatch" }, &reload, shared, true, released);
+            normal(
+                if mode {
+                    "Reload batch"
+                } else {
+                    "Reload nonbatch"
+                },
+                &reload,
+                shared,
+                true,
+                released,
+            );
         }
     }
 
@@ -1999,58 +2510,91 @@ pub(crate) mod tests {
         drop(tx);
         assert!(receive_before(&rx, Instant::now() + SESSION_STOP_WAIT).is_err());
 
-        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap_or_else(|_| panic!("runtime"));
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| rt.block_on(async {
-            let outer = container();
-            let child = claim_leaf(outer.leaf.as_ref().unwrap(), &outer.path, Family::Ops, &"b".repeat(32)).unwrap();
-            let mut opts = crate::HubOptions::new(child.path.clone());
-            opts.home = None;
-            opts.config_loader = Arc::new(|_| Config::default());
-            let FixtureHub { inner, mut owner } = open_fixture(child, opts);
-            assert!(inner.store.reference_lease().is_ok());
-            assert!(w3_db::arm(&owner.path).is_err());
-            let held = inner.store.clone();
-            drop(inner);
-            let first = owner.finish(Instant::now() + Duration::from_millis(500));
-            assert_eq!(first, Err(CleanupFault::Exit));
-            assert!(owner.acked && owner.verify().is_ok());
-            drop(held);
-            assert!(owner.watch.as_mut().unwrap().wait_until(Instant::now() + SESSION_STOP_WAIT));
-            assert!(owner.verify().is_ok() && first.is_err());
-            assert_eq!(owner.finish(Instant::now() + SESSION_STOP_WAIT), Err(CleanupFault::Busy));
-            let path = owner.path.clone();
-            let id = owner.leaf.as_ref().unwrap().id();
-            drop(owner);
-            assert!(pin(&path).unwrap().id() == id);
-            release_container(outer);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap_or_else(|_| panic!("runtime"));
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            rt.block_on(async {
+                let outer = container();
+                let child = claim_leaf(
+                    outer.leaf.as_ref().unwrap(),
+                    &outer.path,
+                    Family::Ops,
+                    &"b".repeat(32),
+                )
+                .unwrap();
+                let mut opts = crate::HubOptions::new(child.path.clone());
+                opts.home = None;
+                opts.config_loader = Arc::new(|_| Config::default());
+                let FixtureHub { inner, mut owner } = open_fixture(child, opts);
+                assert!(inner.store.reference_lease().is_ok());
+                assert!(w3_db::arm(&owner.path).is_err());
+                let held = inner.store.clone();
+                drop(inner);
+                let first = owner.finish(Instant::now() + Duration::from_millis(500));
+                assert_eq!(first, Err(CleanupFault::Exit));
+                assert!(owner.acked && owner.verify().is_ok());
+                drop(held);
+                assert!(
+                    owner
+                        .watch
+                        .as_mut()
+                        .unwrap()
+                        .wait_until(Instant::now() + SESSION_STOP_WAIT)
+                );
+                assert!(owner.verify().is_ok() && first.is_err());
+                assert_eq!(
+                    owner.finish(Instant::now() + SESSION_STOP_WAIT),
+                    Err(CleanupFault::Busy)
+                );
+                let path = owner.path.clone();
+                let id = owner.leaf.as_ref().unwrap().id();
+                drop(owner);
+                assert!(pin(&path).unwrap().id() == id);
+                release_container(outer);
 
-            // Conversely, a real exit cannot replace the owner's missing Close receipt.
-            let outer = container();
-            let child = claim_leaf(outer.leaf.as_ref().unwrap(), &outer.path, Family::Ops, &"c".repeat(32)).unwrap();
-            let mut opts = crate::HubOptions::new(child.path.clone());
-            opts.home = None;
-            opts.config_loader = Arc::new(|_| Config::default());
-            let FixtureHub { inner, mut owner } = open_fixture(child, opts);
-            owner.ack_cut = AckCut::Armed;
-            assert!(inner.store.reference_lease().is_ok());
-            assert!(w3_db::arm(&owner.path).is_err());
-            drop(inner);
-            let d = Instant::now() + Duration::from_millis(500);
-            let first = owner.finish(d);
-            assert_eq!(first, Err(CleanupFault::Ack));
-            assert!(owner.spent && !owner.acked && owner.verify().is_ok());
-            let AckCut::Parked(reply) = &mut owner.ack_cut else { panic!("missing Close receiver"); };
-            let answered = reply.get_mut().is_ok_and(|rx| matches!(receive_before(rx, d), Ok(Ok(()))));
-            let exited = owner.watch.as_mut().unwrap().wait_until(d);
-            assert!(answered && exited, "Close answered={answered} exited={exited}");
-            assert_eq!(owner.finish(d), Err(CleanupFault::Busy));
-            assert!(first == Err(CleanupFault::Ack) && !owner.acked && owner.verify().is_ok());
-            let path = owner.path.clone();
-            let id = owner.leaf.as_ref().unwrap().id();
-            drop(owner);
-            assert!(pin(&path).unwrap().id() == id);
-            release_container(outer);
-        })));
+                // Conversely, a real exit cannot replace the owner's missing Close receipt.
+                let outer = container();
+                let child = claim_leaf(
+                    outer.leaf.as_ref().unwrap(),
+                    &outer.path,
+                    Family::Ops,
+                    &"c".repeat(32),
+                )
+                .unwrap();
+                let mut opts = crate::HubOptions::new(child.path.clone());
+                opts.home = None;
+                opts.config_loader = Arc::new(|_| Config::default());
+                let FixtureHub { inner, mut owner } = open_fixture(child, opts);
+                owner.ack_cut = AckCut::Armed;
+                assert!(inner.store.reference_lease().is_ok());
+                assert!(w3_db::arm(&owner.path).is_err());
+                drop(inner);
+                let d = Instant::now() + Duration::from_millis(500);
+                let first = owner.finish(d);
+                assert_eq!(first, Err(CleanupFault::Ack));
+                assert!(owner.spent && !owner.acked && owner.verify().is_ok());
+                let AckCut::Parked(reply) = &mut owner.ack_cut else {
+                    panic!("missing Close receiver");
+                };
+                let answered = reply
+                    .get_mut()
+                    .is_ok_and(|rx| matches!(receive_before(rx, d), Ok(Ok(()))));
+                let exited = owner.watch.as_mut().unwrap().wait_until(d);
+                assert!(
+                    answered && exited,
+                    "Close answered={answered} exited={exited}"
+                );
+                assert_eq!(owner.finish(d), Err(CleanupFault::Busy));
+                assert!(first == Err(CleanupFault::Ack) && !owner.acked && owner.verify().is_ok());
+                let path = owner.path.clone();
+                let id = owner.leaf.as_ref().unwrap().id();
+                drop(owner);
+                assert!(pin(&path).unwrap().id() == id);
+                release_container(outer);
+            })
+        }));
         rt.shutdown_timeout(SESSION_STOP_WAIT);
         assert!(result.is_ok(), "fixture exit witness");
     }
@@ -2077,19 +2621,25 @@ pub(crate) mod tests {
     }
 
     pub(crate) async fn fixture_with(
-        text_only: bool, loader: crate::hub::ConfigLoader,
+        text_only: bool,
+        loader: crate::hub::ConfigLoader,
     ) -> (FixtureHub, Arc<Session>) {
         fixture_at_with(text_only, &SetupCut::default(), loader).await
     }
 
     async fn fixture_at_with(
-        text_only: bool, cut: &SetupCut, loader: crate::hub::ConfigLoader,
+        text_only: bool,
+        cut: &SetupCut,
+        loader: crate::hub::ConfigLoader,
     ) -> (FixtureHub, Arc<Session>) {
         let owner = cut.claim(Family::Ops);
         cut.at(SetupPoint::Leaf).await;
         let dir = owner.path.clone();
         if text_only {
-            assert!(mkdir(&dir.join(".attachments.lock")).is_ok(), "fixture lock");
+            assert!(
+                mkdir(&dir.join(".attachments.lock")).is_ok(),
+                "fixture lock"
+            );
             cut.at(SetupPoint::LockDir).await;
         }
         let mut opts = crate::HubOptions::new(dir.clone());
@@ -2107,32 +2657,54 @@ pub(crate) mod tests {
             must_report: false,
             goal: None,
         };
-        let s = create_session(&hub, options).await.unwrap_or_else(|_| panic!("create"));
+        let s = create_session(&hub, options)
+            .await
+            .unwrap_or_else(|_| panic!("create"));
         cut.at(SetupPoint::Session).await;
-        s.lock().messages.push(user_message(
-            MessageSource::Human,
-            "keep".into(),
-            vec![],
-        ));
+        s.lock()
+            .messages
+            .push(user_message(MessageSource::Human, "keep".into(), vec![]));
         (hub, s)
     }
 
     pub(crate) fn attach_req(s: &Session, foreground: bool) -> Request {
-        Request::Attach { session_id: s.id.clone(), foreground, limit: None, goal: None }
+        Request::Attach {
+            session_id: s.id.clone(),
+            foreground,
+            limit: None,
+            goal: None,
+        }
     }
 
     fn switch_config(cwd: &Path) -> Config {
         use ref_config::{AgentConfig, ModelConfig, ProviderConfig, ProxyConfig};
         let mut cfg = Config {
-            project_root: Some(cwd.to_owned()), default_agent: "build".into(),
-            proxy: ProxyConfig::Direct, model: ModelRef::parse("test/fixed"),
+            project_root: Some(cwd.to_owned()),
+            default_agent: "build".into(),
+            proxy: ProxyConfig::Direct,
+            model: ModelRef::parse("test/fixed"),
             ..Default::default()
         };
         for name in ["build", "worker", "review", "audit"] {
-            cfg.agents.insert(name.into(), AgentConfig { name: name.into(), ..Default::default() });
+            cfg.agents.insert(
+                name.into(),
+                AgentConfig {
+                    name: name.into(),
+                    ..Default::default()
+                },
+            );
         }
-        let mut provider = ProviderConfig { proxy: ProxyConfig::Direct, ..Default::default() };
-        provider.models.insert("fixed".into(), ModelConfig { key: "fixed".into(), ..Default::default() });
+        let mut provider = ProviderConfig {
+            proxy: ProxyConfig::Direct,
+            ..Default::default()
+        };
+        provider.models.insert(
+            "fixed".into(),
+            ModelConfig {
+                key: "fixed".into(),
+                ..Default::default()
+            },
+        );
         cfg.providers.insert("test".into(), provider);
         cfg
     }
@@ -2146,10 +2718,18 @@ pub(crate) mod tests {
 
     // Safe while the DB thread is parked: no access to the Store FIFO.
     fn switch_read(hub: &FixtureHub, sid: &str) -> Rows {
-        let pending = PendingDb { hub, db: Some(hub.connect()) };
+        let pending = PendingDb {
+            hub,
+            db: Some(hub.connect()),
+        };
         let db = pending.db.as_ref().expect("switch reader");
-        assert!(db.busy_timeout(Duration::from_millis(500)).is_ok(), "switch busy limit");
-        let tx = db.unchecked_transaction().unwrap_or_else(|_| panic!("switch read begin"));
+        assert!(
+            db.busy_timeout(Duration::from_millis(500)).is_ok(),
+            "switch busy limit"
+        );
+        let tx = db
+            .unchecked_transaction()
+            .unwrap_or_else(|_| panic!("switch read begin"));
         let rows = disk(&tx, sid);
         assert!(tx.commit().is_ok(), "switch read commit");
         rows
@@ -2157,89 +2737,198 @@ pub(crate) mod tests {
 
     fn switch_events(conn: &Conn, sid: &str) -> Vec<SessionEvent> {
         use ref_proto::ServerFrame;
-        assert!(!conn.kill.is_cancelled() && !conn.out.overflow.load(SeqCst), "switch connection");
-        conn.out.drain().into_iter().filter_map(|frame| match frame {
-            ServerFrame::Event { session_id, event } if session_id == sid => Some(event),
-            ServerFrame::Event { .. } | ServerFrame::Toast { .. } => panic!("switch unexpected frame"),
-            _ => None,
-        }).collect()
+        assert!(
+            !conn.kill.is_cancelled() && !conn.out.overflow.load(SeqCst),
+            "switch connection"
+        );
+        conn.out
+            .drain()
+            .into_iter()
+            .filter_map(|frame| match frame {
+                ServerFrame::Event { session_id, event } if session_id == sid => Some(event),
+                ServerFrame::Event { .. } | ServerFrame::Toast { .. } => {
+                    panic!("switch unexpected frame")
+                }
+                _ => None,
+            })
+            .collect()
     }
 
     fn switch_live(
-        hub: &FixtureHub, s: &Arc<Session>, conn: &Conn, base: &Arc<TextBase>, agent: &str, open: bool,
+        hub: &FixtureHub,
+        s: &Arc<Session>,
+        conn: &Conn,
+        base: &Arc<TextBase>,
+        agent: &str,
+        open: bool,
     ) -> Frozen {
         use crate::session::MidLocation;
-        assert!(registered(hub, s) && !hub.shutdown.is_cancelled(), "switch registration");
+        assert!(
+            registered(hub, s) && !hub.shutdown.is_cancelled(),
+            "switch registration"
+        );
         {
             let c = conn.lock();
-            assert!(c.hello && !c.readonly && !c.watch_all && c.watch.is_empty()
-                && c.fg.len() == 1 && c.fg.contains(&s.id), "switch foreground");
+            assert!(
+                c.hello
+                    && !c.readonly
+                    && !c.watch_all
+                    && c.watch.is_empty()
+                    && c.fg.len() == 1
+                    && c.fg.contains(&s.id),
+                "switch foreground"
+            );
         }
         let st = s.lock();
         let mut info = st.info.clone();
-        assert!(info.live && info.id == s.id && info.attached == 1 && info.agent == agent
-            && info.closed_at.is_none() && !st.closed && info.status == SessionStatus::Idle
-            && info.busy_since.is_none() && info.last_error.is_none() && st.run.is_none()
-            && st.last_run_id.is_none() && st.agent_switch.is_some() == open, "switch live");
-        assert!(hub.owner.path.to_str() == Some(info.cwd.as_str())
-            && st.cfg.as_ref() == &switch_config(&hub.owner.path)
-            && st.cfg.model.as_ref() == Some(&info.model) && !st.model_explicit, "switch route");
-        assert!(Arc::ptr_eq(&st.text_base, base) && st.window_start_seq == 0
-            && base.floor() == 0 && base.id_floor() == 0 && !st.history_barrier && st.dup_anchor.is_none()
-            && st.queue.is_empty() && !update_held(hub, s, &st) && st.messages.iter().enumerate()
-                .all(|(i, m)| st.unique_mid(&m.id) == Some(MidLocation::Message(i))), "switch positions");
+        assert!(
+            info.live
+                && info.id == s.id
+                && info.attached == 1
+                && info.agent == agent
+                && info.closed_at.is_none()
+                && !st.closed
+                && info.status == SessionStatus::Idle
+                && info.busy_since.is_none()
+                && info.last_error.is_none()
+                && st.run.is_none()
+                && st.last_run_id.is_none()
+                && st.agent_switch.is_some() == open,
+            "switch live"
+        );
+        assert!(
+            hub.owner.path.to_str() == Some(info.cwd.as_str())
+                && st.cfg.as_ref() == &switch_config(&hub.owner.path)
+                && st.cfg.model.as_ref() == Some(&info.model)
+                && !st.model_explicit,
+            "switch route"
+        );
+        assert!(
+            Arc::ptr_eq(&st.text_base, base)
+                && st.window_start_seq == 0
+                && base.floor() == 0
+                && base.id_floor() == 0
+                && !st.history_barrier
+                && st.dup_anchor.is_none()
+                && st.queue.is_empty()
+                && !update_held(hub, s, &st)
+                && st
+                    .messages
+                    .iter()
+                    .enumerate()
+                    .all(|(i, m)| st.unique_mid(&m.id) == Some(MidLocation::Message(i))),
+            "switch positions"
+        );
         info.live = false;
         info.attached = 0;
-        Frozen { info, reported: st.reported, context_notice: st.context_notice,
-            model_explicit: st.model_explicit, messages: st.messages.clone(), queue: vec![] }
+        Frozen {
+            info,
+            reported: st.reported,
+            context_notice: st.context_notice,
+            model_explicit: st.model_explicit,
+            messages: st.messages.clone(),
+            queue: vec![],
+        }
     }
 
     async fn switch_attach(
-        hub: &FixtureHub, conn: &Arc<Conn>, original: &Arc<Session>, want: &Frozen,
+        hub: &FixtureHub,
+        conn: &Arc<Conn>,
+        original: &Arc<Session>,
+        want: &Frozen,
     ) -> Arc<Session> {
         use serde_json::json;
-        let reply = crate::api::handle(hub, conn, attach_req(original, true)).await.unwrap_or_else(|_| panic!("switch Attach"));
+        let reply = crate::api::handle(hub, conn, attach_req(original, true))
+            .await
+            .unwrap_or_else(|_| panic!("switch Attach"));
         let snap: ref_proto::SessionSnapshot = serde_json::from_value(reply["snapshot"].clone())
             .unwrap_or_else(|_| panic!("switch snapshot"));
         let live = hub.session(&original.id).expect("switch attached");
         let base = live.lock().text_base.clone();
         let actual = switch_live(hub, &live, conn, &base, &want.info.agent, false);
-        assert!(snap.info == live.info() && snap.start_seq == 0 && !snap.more_before && snap.queued.is_empty()
-            && snap.total_messages == want.messages.len() as u64 && json!(snap.messages) == json!(want.messages)
-            && json!(actual.messages) == json!(want.messages) && actual.info == want.info, "switch snapshot state");
+        assert!(
+            snap.info == live.info()
+                && snap.start_seq == 0
+                && !snap.more_before
+                && snap.queued.is_empty()
+                && snap.total_messages == want.messages.len() as u64
+                && json!(snap.messages) == json!(want.messages)
+                && json!(actual.messages) == json!(want.messages)
+                && actual.info == want.info,
+            "switch snapshot state"
+        );
         let rows = switch_disk(hub, &live.id);
-        assert!(matches_rows(&rows, want) && matches_rows(&rows, &actual) && !base.conflicted(), "switch attached rows");
-        assert!(matches!(switch_events(conn, &live.id).as_slice(),
-            [SessionEvent::Info { info }] if info == &snap.info), "switch Attach events");
+        assert!(
+            matches_rows(&rows, want) && matches_rows(&rows, &actual) && !base.conflicted(),
+            "switch attached rows"
+        );
+        assert!(
+            matches!(switch_events(conn, &live.id).as_slice(),
+            [SessionEvent::Info { info }] if info == &snap.info),
+            "switch Attach events"
+        );
         live
     }
 
     pub(crate) async fn switch_fixture(text_only: bool) -> (FixtureHub, Arc<Session>, Arc<Conn>) {
         use ref_proto::{Part, Role};
         let (hub, s) = fixture_with(text_only, Arc::new(switch_config)).await;
-        let mut retain = RetainOnLoss { busy: &hub.owner.busy, pending: true };
+        let mut retain = RetainOnLoss {
+            busy: &hub.owner.busy,
+            pending: true,
+        };
         hub.owner.verify().expect("switch identity");
-        assert!(hub.store.reference_lease() == Ok(!text_only), "switch lease");
-        if !text_only { drop(hub.store.attachments().unwrap_or_else(|_| panic!("switch depot"))); }
-        assert!(switch_disk(&hub, &s.id).is_empty(), "switch unpersisted seed");
+        assert!(
+            hub.store.reference_lease() == Ok(!text_only),
+            "switch lease"
+        );
+        if !text_only {
+            drop(
+                hub.store
+                    .attachments()
+                    .unwrap_or_else(|_| panic!("switch depot")),
+            );
+        }
+        assert!(
+            switch_disk(&hub, &s.id).is_empty(),
+            "switch unpersisted seed"
+        );
         // White-box history, not a model request. Keep fixture_with's original Human.
         let (base, seed) = {
             let mut st = s.lock();
-            assert!(st.messages.len() == 1 && st.queue.is_empty() && !update_held(&hub, &s, &st)
-                && st.info.agent == "build" && st.info.attached == 0 && st.agent_switch.is_none()
-                && !st.text_base.conflicted() && st.cfg.as_ref() == &switch_config(&hub.owner.path)
-                && hub.owner.path.to_str() == Some(st.info.cwd.as_str()), "switch seed state");
-            let mut answer = crate::session::new_message(Role::Assistant, MessageSource::Human, vec![]);
+            assert!(
+                st.messages.len() == 1
+                    && st.queue.is_empty()
+                    && !update_held(&hub, &s, &st)
+                    && st.info.agent == "build"
+                    && st.info.attached == 0
+                    && st.agent_switch.is_none()
+                    && !st.text_base.conflicted()
+                    && st.cfg.as_ref() == &switch_config(&hub.owner.path)
+                    && hub.owner.path.to_str() == Some(st.info.cwd.as_str()),
+                "switch seed state"
+            );
+            let mut answer =
+                crate::session::new_message(Role::Assistant, MessageSource::Human, vec![]);
             answer.agent = Some("build".into());
             answer.model = Some(st.info.model.clone());
             answer.time_end = Some(answer.time);
-            answer.parts.push(Part::Text { text: "ok".into(), time: answer.time });
+            answer.parts.push(Part::Text {
+                text: "ok".into(),
+                time: answer.time,
+            });
             st.messages.push(answer);
-            (st.text_base.clone(), freeze_finished(&st, &s.id).expect("switch answered seed"))
+            (
+                st.text_base.clone(),
+                freeze_finished(&st, &s.id).expect("switch answered seed"),
+            )
         };
         persist(&hub, &s);
         let rows = switch_disk(&hub, &s.id);
-        assert!(matches_rows(&rows, &seed) && !base.conflicted(), "switch seed commit");
+        assert!(
+            matches_rows(&rows, &seed) && !base.conflicted(),
+            "switch seed commit"
+        );
         let conn = hub.add_conn();
         {
             let mut c = conn.lock();
@@ -2247,7 +2936,10 @@ pub(crate) mod tests {
             c.cwd = seed.info.cwd.clone();
         }
         let attached = switch_attach(&hub, &conn, &s, &seed).await;
-        assert!(Arc::ptr_eq(&attached, &s) && Arc::ptr_eq(&s.lock().text_base, &base), "switch seed generation");
+        assert!(
+            Arc::ptr_eq(&attached, &s) && Arc::ptr_eq(&s.lock().text_base, &base),
+            "switch seed generation"
+        );
         retain.pending = false;
         drop(retain);
         (hub, s, conn)
@@ -2256,17 +2948,28 @@ pub(crate) mod tests {
     fn check_switch_note(previous: &Frozen, next: &Frozen, first: bool) {
         use ref_proto::{Part, Role};
         use serde_json::json;
-        let [_, _, r] = next.messages.as_slice() else { panic!("switch length") };
+        let [_, _, r] = next.messages.as_slice() else {
+            panic!("switch length")
+        };
         let to = &next.info.agent;
         let text = format!(
             "[Reminder] The user switched the agent from build to {to}. Your instructions and available tools now \
              come from the {to} agent; where earlier messages conflict with them, follow the {to} agent."
         );
-        assert!(json!(previous.messages[..2]) == json!(next.messages[..2]) && r.role == Role::User
-            && r.source == MessageSource::Reminder && r.time_end.is_none() && r.agent.is_none()
-            && r.model.is_none() && r.error.is_none() && r.usage.is_none() && r.goal_context.is_none()
-            && matches!(r.parts.as_slice(), [Part::Text { text: body, time }]
-                if body == &text && (!first || *time == r.time)), "switch reminder");
+        assert!(
+            json!(previous.messages[..2]) == json!(next.messages[..2])
+                && r.role == Role::User
+                && r.source == MessageSource::Reminder
+                && r.time_end.is_none()
+                && r.agent.is_none()
+                && r.model.is_none()
+                && r.error.is_none()
+                && r.usage.is_none()
+                && r.goal_context.is_none()
+                && matches!(r.parts.as_slice(), [Part::Text { text: body, time }]
+                if body == &text && (!first || *time == r.time)),
+            "switch reminder"
+        );
         if !first {
             let old = &previous.messages[2];
             assert!(r.id == old.id && r.time == old.time, "switch identity");
@@ -2274,14 +2977,21 @@ pub(crate) mod tests {
     }
 
     #[derive(Debug, PartialEq, Eq)]
-    enum SwitchResult { Reopened, PersistedBConflict, Invalid }
+    enum SwitchResult {
+        Reopened,
+        PersistedBConflict,
+        Invalid,
+    }
 
     async fn switch_case(text_only: bool, rewrite: bool) -> SwitchResult {
         use serde_json::json;
         let (hub, s, conn) = switch_fixture(text_only).await;
         // No driver task: drive handle directly. Retain on loss of the product
         // watcher(s), Close receipt or Attach worker, including during unwind.
-        let mut retain = RetainOnLoss { busy: &hub.owner.busy, pending: true };
+        let mut retain = RetainOnLoss {
+            busy: &hub.owner.busy,
+            pending: true,
+        };
         // The original watcher was spawned by create_session. It looks up this
         // probe on notification, not at spawn. Do not add a second watcher.
         let probe = Probe::install(&hub, None);
@@ -2292,8 +3002,13 @@ pub(crate) mod tests {
         let mut notice = base.wait_conflict();
         let mut draft = switch_live(&hub, &s, &conn, &base, "build", false);
         let mut rows = switch_disk(&hub, &s.id);
-        assert!(draft.messages.len() == 2 && matches_rows(&rows, &draft) && !base.conflicted()
-            && futures_util::poll!(&mut notice).is_pending(), "switch A");
+        assert!(
+            draft.messages.len() == 2
+                && matches_rows(&rows, &draft)
+                && !base.conflicted()
+                && futures_util::poll!(&mut notice).is_pending(),
+            "switch A"
+        );
         let queued = gate(FP::CheckedQueued);
         let checked = gate(FP::CheckedStart);
         let answered = gate(FP::Answered);
@@ -2301,10 +3016,16 @@ pub(crate) mod tests {
         let mut rejected = false;
         for agent in ["worker", "review"] {
             let first = agent == "worker";
-            if !first && !rewrite { break; }
+            if !first && !rewrite {
+                break;
+            }
             let saves = [FP::LiveStart, FP::Staged, FP::Committed, FP::AfterCleanup].map(gate);
-            let req = Request::SetAgent { session_id: s.id.clone(), agent: agent.into() };
-            let reply = crate::api::handle(&hub, &conn, req).await
+            let req = Request::SetAgent {
+                session_id: s.id.clone(),
+                agent: agent.into(),
+            };
+            let reply = crate::api::handle(&hub, &conn, req)
+                .await
                 .unwrap_or_else(|_| panic!("switch {} entry", if first { "B" } else { "C" }));
             let next = switch_live(&hub, &s, &conn, &base, agent, true);
             let info = s.info();
@@ -2317,9 +3038,14 @@ pub(crate) mod tests {
                 panic!("switch event order");
             };
             let n = if first { 2 } else { 1 };
-            assert!(json!(message) == json!(next.messages[2]) && rest.len() >= n
-                && rest[..n].iter().all(|e| matches!(e, SessionEvent::Info { info: i } if i == &info)),
-                "switch delivery");
+            assert!(
+                json!(message) == json!(next.messages[2])
+                    && rest.len() >= n
+                    && rest[..n]
+                        .iter()
+                        .all(|e| matches!(e, SessionEvent::Info { info: i } if i == &info)),
+                "switch delivery"
+            );
 
             // Freeze facts before check_text_save: a failed check can itself
             // set the conflict bit and wake both receivers.
@@ -2328,78 +3054,149 @@ pub(crate) mod tests {
             let conflict = base.conflicted();
             assert!(receipts() == [0; 3], "unexpected checked save");
             if conflict {
-                assert!(!first && disk == rows && counts == [1, 0, 0, 1], "switch rejected preimage");
-                assert!(matches!(tokio::time::timeout(SESSION_STOP_WAIT, &mut notice).await, Ok(true)),
-                    "switch conflict notice");
+                assert!(
+                    !first && disk == rows && counts == [1, 0, 0, 1],
+                    "switch rejected preimage"
+                );
+                assert!(
+                    matches!(
+                        tokio::time::timeout(SESSION_STOP_WAIT, &mut notice).await,
+                        Ok(true)
+                    ),
+                    "switch conflict notice"
+                );
                 probe.reached(Point::WatchReady, 1).await;
                 probe.reached(Point::WatchDone, 1).await;
                 exit.wait().await;
-                assert!(watches() == [1, 1] && exit.count() == 1, "switch conflict watcher");
+                assert!(
+                    watches() == [1, 1] && exit.count() == 1,
+                    "switch conflict watcher"
+                );
             } else {
                 assert!(counts == [1; 4], "switch live save counts: {counts:?}");
-                assert!(matches_rows(&disk, &next) && disk[1..3] == rows[1..3]
-                    && (first || disk[3][..3] == rows[3][..3]), "switch missing or partial commit");
-                assert!(futures_util::poll!(&mut notice).is_pending() && watches() == [0, 0]
-                    && exit.count() == 0, "switch premature notice");
+                assert!(
+                    matches_rows(&disk, &next)
+                        && disk[1..3] == rows[1..3]
+                        && (first || disk[3][..3] == rows[3][..3]),
+                    "switch missing or partial commit"
+                );
+                assert!(
+                    futures_util::poll!(&mut notice).is_pending()
+                        && watches() == [0, 0]
+                        && exit.count() == 0,
+                    "switch premature notice"
+                );
             }
             // The watcher Error may already be in the first drain. Check the combined tail once.
             events.extend(switch_events(&conn, &s.id));
             let tail = &events[1 + n..];
-            assert!(if conflict {
-                matches!(tail, [SessionEvent::Error { text }] if text == SAVE_CONFLICT)
-            } else {
-                tail.is_empty()
-            }, "switch delivery tail");
-            assert!(hub.store.check_text_save(base.clone()).is_err() == conflict
-                && base.conflicted() == conflict, "switch postcheck");
+            assert!(
+                if conflict {
+                    matches!(tail, [SessionEvent::Error { text }] if text == SAVE_CONFLICT)
+                } else {
+                    tail.is_empty()
+                },
+                "switch delivery tail"
+            );
+            assert!(
+                hub.store.check_text_save(base.clone()).is_err() == conflict
+                    && base.conflicted() == conflict,
+                "switch postcheck"
+            );
             rejected = conflict;
             draft = next;
             rows = disk;
         }
 
         let expected = if rewrite { "review" } else { "worker" };
-        assert!(draft.info.agent == expected && draft.messages.len() == 3, "switch final draft");
-        let close = Request::Close { session_id: s.id.clone() };
+        assert!(
+            draft.info.agent == expected && draft.messages.len() == 3,
+            "switch final draft"
+        );
+        let close = Request::Close {
+            session_id: s.id.clone(),
+        };
         let result = if rejected {
-            let edit = Request::SetAgent { session_id: s.id.clone(), agent: "audit".into() };
-            let undo = Request::Undo { session_id: s.id.clone(), message_id: Some(draft.messages[2].id.clone()) };
+            let edit = Request::SetAgent {
+                session_id: s.id.clone(),
+                agent: "audit".into(),
+            };
+            let undo = Request::Undo {
+                session_id: s.id.clone(),
+                message_id: Some(draft.messages[2].id.clone()),
+            };
             let live = gate(FP::LiveStart);
             for req in [edit, undo, close] {
                 let reply = crate::api::handle(&hub, &conn, req).await;
-                assert!(reply.is_err_and(|e| e.message == SAVE_CONFLICT && e.code.is_none()), "switch refusal");
+                assert!(
+                    reply.is_err_and(|e| e.message == SAVE_CONFLICT && e.code.is_none()),
+                    "switch refusal"
+                );
                 let kept = switch_live(&hub, &s, &conn, &base, "review", true);
-                assert!(base.conflicted() && kept.info == draft.info && json!(kept.messages) == json!(draft.messages),
-                    "switch lost draft");
+                assert!(
+                    base.conflicted()
+                        && kept.info == draft.info
+                        && json!(kept.messages) == json!(draft.messages),
+                    "switch lost draft"
+                );
             }
-            assert!(switch_disk(&hub, &s.id) == rows && receipts() == [0; 3] && live.count() == 0
-                && switch_events(&conn, &s.id).is_empty(), "switch rejected save or events");
+            assert!(
+                switch_disk(&hub, &s.id) == rows
+                    && receipts() == [0; 3]
+                    && live.count() == 0
+                    && switch_events(&conn, &s.id).is_empty(),
+                "switch rejected save or events"
+            );
             SwitchResult::PersistedBConflict
         } else {
             // Both the unmodified B control and the successful C rewrite must
             // survive a real checked Close, then Attach on the same connection.
             let d = Instant::now() + SESSION_STOP_WAIT / 2;
             let reply = crate::api::handle(&hub, &conn, close).await;
-            assert!(Instant::now() < d && reply.is_ok() && answered.seen_before(1, d).await
-                && final_probe::fence(&hub.store, &s.id, d) == Ok(true) && receipts() == [1; 3],
-                "switch checked close");
+            assert!(
+                Instant::now() < d
+                    && reply.is_ok()
+                    && answered.seen_before(1, d).await
+                    && final_probe::fence(&hub.store, &s.id, d) == Ok(true)
+                    && receipts() == [1; 3],
+                "switch checked close"
+            );
             let mut closed = draft.clone();
             {
                 let st = s.lock();
-                assert!(st.closed && st.info.closed_at.is_some() && Arc::ptr_eq(&base, &st.text_base),
-                    "switch closed generation");
+                assert!(
+                    st.closed && st.info.closed_at.is_some() && Arc::ptr_eq(&base, &st.text_base),
+                    "switch closed generation"
+                );
                 closed.info.closed_at = st.info.closed_at;
             }
             let saved = switch_disk(&hub, &s.id);
-            assert!(hub.session(&s.id).is_none() && !conn.lock().subscribed_to(&s.id)
-                && matches_rows(&saved, &closed) && saved[1..] == rows[1..]
-                && matches!(switch_events(&conn, &s.id).as_slice(), [SessionEvent::Closed]), "switch close state");
+            assert!(
+                hub.session(&s.id).is_none()
+                    && !conn.lock().subscribed_to(&s.id)
+                    && matches_rows(&saved, &closed)
+                    && saved[1..] == rows[1..]
+                    && matches!(
+                        switch_events(&conn, &s.id).as_slice(),
+                        [SessionEvent::Closed]
+                    ),
+                "switch close state"
+            );
             let new = switch_attach(&hub, &conn, &s, &draft).await;
             let fresh = new.lock().text_base.clone();
-            assert!(!Arc::ptr_eq(&s, &new) && !Arc::ptr_eq(&base, &fresh) && !base.conflicted()
-                && !fresh.conflicted() && hub.store.check_text_save(fresh.clone()).is_ok()
-                && probe.count(Point::WatchEnter) == 1 && probe.count(Point::WorkerDone) == 2
-                && watches() == [0, 0] && exit.count() == 0 && futures_util::poll!(&mut notice).is_pending(),
-                "switch reopened generation");
+            assert!(
+                !Arc::ptr_eq(&s, &new)
+                    && !Arc::ptr_eq(&base, &fresh)
+                    && !base.conflicted()
+                    && !fresh.conflicted()
+                    && hub.store.check_text_save(fresh.clone()).is_ok()
+                    && probe.count(Point::WatchEnter) == 1
+                    && probe.count(Point::WorkerDone) == 2
+                    && watches() == [0, 0]
+                    && exit.count() == 0
+                    && futures_util::poll!(&mut notice).is_pending(),
+                "switch reopened generation"
+            );
             SwitchResult::Reopened
         };
 
@@ -2409,16 +3206,20 @@ pub(crate) mod tests {
         let d = hub.owner.clock.deadline();
         hub.shutdown.cancel();
         let exits = if rejected { 1 } else { 2 };
-        assert!(exit.seen_before(exits, d).await && watches() == [usize::from(rejected); 2]
-            && !probe.expired.load(SeqCst), "switch watcher retirement");
+        assert!(
+            exit.seen_before(exits, d).await
+                && watches() == [usize::from(rejected); 2]
+                && !probe.expired.load(SeqCst),
+            "switch watcher retirement"
+        );
         retain.pending = false;
         result
     }
 
     #[tokio::test]
     async fn switched_history_in_both_modes() {
-        use futures_util::FutureExt;
         use SwitchResult::*;
+        use futures_util::FutureExt;
         let mut results = Vec::new();
         for text_only in [false, true] {
             for rewrite in [false, true] {
@@ -2427,43 +3228,76 @@ pub(crate) mod tests {
                 results.push(case.catch_unwind().await.unwrap_or(Invalid));
             }
         }
-        assert_eq!(results, [Reopened, Reopened, Reopened, Reopened],
-            "Shared B/BC, TextOnly B/BC");
+        assert_eq!(
+            results,
+            [Reopened, Reopened, Reopened, Reopened],
+            "Shared B/BC, TextOnly B/BC"
+        );
     }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    enum SwitchCut { Batch, Staged, Close, Held, Cancel, Timeout }
+    enum SwitchCut {
+        Batch,
+        Staged,
+        Close,
+        Held,
+        Cancel,
+        Timeout,
+    }
 
     #[derive(Debug, PartialEq, Eq)]
-    enum OrderResult { Verified, BindingRejected, Invalid }
+    enum OrderResult {
+        Verified,
+        BindingRejected,
+        Invalid,
+    }
 
     // Both event prefixes must be complete before the DB can commit B or C.
     async fn ordered_switch(
-        hub: &FixtureHub, s: &Arc<Session>, conn: &Arc<Conn>, base: &Arc<TextBase>,
-        previous: &Frozen, agent: &str,
+        hub: &FixtureHub,
+        s: &Arc<Session>,
+        conn: &Arc<Conn>,
+        base: &Arc<TextBase>,
+        previous: &Frozen,
+        agent: &str,
     ) -> Frozen {
         use serde_json::json;
-        let req = Request::SetAgent { session_id: s.id.clone(), agent: agent.into() };
-        let reply = crate::api::handle(hub, conn, req).await.unwrap_or_else(|_| panic!("ordered switch entry"));
+        let req = Request::SetAgent {
+            session_id: s.id.clone(),
+            agent: agent.into(),
+        };
+        let reply = crate::api::handle(hub, conn, req)
+            .await
+            .unwrap_or_else(|_| panic!("ordered switch entry"));
         let next = switch_live(hub, s, conn, base, agent, true);
         let first = agent == "worker";
         check_switch_note(previous, &next, first);
         let info = s.info();
         let events = switch_events(conn, &s.id);
-        assert!(!base.conflicted() && reply["session"] == json!(info)
-            && matches!(events.as_slice(), [SessionEvent::Message { message }, rest @ ..]
+        assert!(
+            !base.conflicted()
+                && reply["session"] == json!(info)
+                && matches!(events.as_slice(), [SessionEvent::Message { message }, rest @ ..]
                 if json!(message) == json!(next.messages[2]) && rest.len() == 1 + usize::from(first)
                     && rest.iter().all(|e| matches!(e, SessionEvent::Info { info: i } if i == &info))),
-            "ordered switch delivery");
+            "ordered switch delivery"
+        );
         next
     }
 
-    async fn switch_order_case(clock: Arc<CleanupClock>, text_only: bool, cut: SwitchCut) -> OrderResult {
-        use serde_json::json;
+    async fn switch_order_case(
+        clock: Arc<CleanupClock>,
+        text_only: bool,
+        cut: SwitchCut,
+    ) -> OrderResult {
         use SwitchCut::*;
+        use serde_json::json;
         let (mut hub, s, conn) = switch_fixture(text_only).await;
         hub.owner.clock = clock;
-        let mut retain = RetainOnLoss { busy: &hub.owner.busy, pending: true };
+        let mut retain = RetainOnLoss {
+            busy: &hub.owner.busy,
+            pending: true,
+        };
         let probe = Probe::install(&hub, None);
         let path = &hub.store.path;
         let gate = |point| arm(path, &s.id, point);
@@ -2472,92 +3306,181 @@ pub(crate) mod tests {
         let mut notice = base.wait_conflict();
         let a = switch_live(&hub, &s, &conn, &base, "build", false);
         let seed = switch_disk(&hub, &s.id);
-        assert!(a.messages.len() == 2 && matches_rows(&seed, &a) && !base.conflicted()
-            && futures_util::poll!(&mut notice).is_pending(), "ordered seed");
+        assert!(
+            a.messages.len() == 2
+                && matches_rows(&seed, &a)
+                && !base.conflicted()
+                && futures_util::poll!(&mut notice).is_pending(),
+            "ordered seed"
+        );
 
         let queued = gate(FP::CheckedQueued);
         let checked = gate(FP::CheckedStart);
         let check = gate(FP::BeforeCheck);
-        let answer = if matches!(cut, Held | Cancel | Timeout) { pause(path, &s.id, FP::BeforeAnswer) }
-            else { gate(FP::BeforeAnswer) };
+        let answer = if matches!(cut, Held | Cancel | Timeout) {
+            pause(path, &s.id, FP::BeforeAnswer)
+        } else {
+            gate(FP::BeforeAnswer)
+        };
         let answered = gate(FP::Answered);
-        let receipts = || [queued.count(), checked.count(), check.count(), answer.count(), answered.count()];
+        let receipts = || {
+            [
+                queued.count(),
+                checked.count(),
+                check.count(),
+                answer.count(),
+                answered.count(),
+            ]
+        };
         let skipped = gate(FP::LiveSkipped);
         let binding = gate(FP::BindingRejected);
         let live = gate(FP::LiveStart);
         let (c, rows, rejected) = {
-            let staged = if cut == Staged { pause(path, &s.id, FP::Staged) } else { gate(FP::Staged) };
+            let staged = if cut == Staged {
+                pause(path, &s.id, FP::Staged)
+            } else {
+                gate(FP::Staged)
+            };
             let first = (cut != Staged).then(|| pause(path, "", FP::FirstReceived));
             let stop = first.as_ref().unwrap_or(&staged);
             let committed = pause(path, &s.id, FP::Committed);
             let cleaned = gate(FP::AfterCleanup);
-            let counts = || [skipped.count(), live.count(), staged.count(), committed.count(),
-                cleaned.count(), binding.count()];
+            let counts = || {
+                [
+                    skipped.count(),
+                    live.count(),
+                    staged.count(),
+                    committed.count(),
+                    cleaned.count(),
+                    binding.count(),
+                ]
+            };
             let b = ordered_switch(&hub, &s, &conn, &base, &a, "worker").await;
             let n = usize::from(cut == Staged);
-            assert!(stop.reached(SESSION_STOP_WAIT / 2) && stop.count() == 1
-                && counts() == [0, n, n, 0, 0, 0], "ordered B cut");
+            assert!(
+                stop.reached(SESSION_STOP_WAIT / 2)
+                    && stop.count() == 1
+                    && counts() == [0, n, n, 0, 0, 0],
+                "ordered B cut"
+            );
             let c = ordered_switch(&hub, &s, &conn, &base, &b, "review").await;
-            assert!(switch_read(&hub, &s.id) == seed && stop.reached(Duration::ZERO) && stop.count() == 1
-                && counts() == [0, n, n, 0, 0, 0] && receipts() == [0; 5], "ordered C before release");
+            assert!(
+                switch_read(&hub, &s.id) == seed
+                    && stop.reached(Duration::ZERO)
+                    && stop.count() == 1
+                    && counts() == [0, n, n, 0, 0, 0]
+                    && receipts() == [0; 5],
+                "ordered C before release"
+            );
             stop.release();
 
             // The first COMMIT is visible to a fresh reader, but the DB thread
             // cannot publish it or start a subsequent command until released.
-            assert!(committed.reached(SESSION_STOP_WAIT / 2) && stop.reached(Duration::ZERO), "first COMMIT");
+            assert!(
+                committed.reached(SESSION_STOP_WAIT / 2) && stop.reached(Duration::ZERO),
+                "first COMMIT"
+            );
             let initial = switch_read(&hub, &s.id);
             let skip = skipped.count();
-            assert!(skip <= 1 && counts() == [skip, 1, 1, 1, 0, 0] && !base.conflicted()
-                && matches_rows(&initial, if skip == 1 { &c } else { &b }) && initial[1..3] == seed[1..]
-                && live.at() <= staged.at() && staged.at() <= committed.at(), "ordered first disk");
+            assert!(
+                skip <= 1
+                    && counts() == [skip, 1, 1, 1, 0, 0]
+                    && !base.conflicted()
+                    && matches_rows(&initial, if skip == 1 { &c } else { &b })
+                    && initial[1..3] == seed[1..]
+                    && live.at() <= staged.at()
+                    && staged.at() <= committed.at(),
+                "ordered first disk"
+            );
             if skip == 1 {
-                assert!(cut != Staged && skipped.at() <= live.at(), "ordered skipped B");
+                assert!(
+                    cut != Staged && skipped.at() <= live.at(),
+                    "ordered skipped B"
+                );
             }
-            if let Some(first) = &first { assert!(first.count() == 1, "ordered batch drain"); }
+            if let Some(first) = &first {
+                assert!(first.count() == 1, "ordered batch drain");
+            }
             drop(first); // do not count the later FIFO barrier as another batch
             committed.release();
             let rows = switch_disk(&hub, &s.id);
             let rejected = base.conflicted();
-            assert!(committed.reached(Duration::ZERO) && staged.reached(Duration::ZERO)
-                && receipts() == [0; 5], "ordered save boundary");
+            assert!(
+                committed.reached(Duration::ZERO)
+                    && staged.reached(Duration::ZERO)
+                    && receipts() == [0; 5],
+                "ordered save boundary"
+            );
             if rejected {
                 // B is known committed. Only r changed among the retained rows;
                 // C ran once and failed *inside* the binding comparison.
-                assert!(cut == Staged && counts() == [0, 2, 1, 1, 2, 1] && rows == initial
-                    && committed.at() <= cleaned.at() && cleaned.at() <= binding.at(), "ordered rejected C");
+                assert!(
+                    cut == Staged
+                        && counts() == [0, 2, 1, 1, 2, 1]
+                        && rows == initial
+                        && committed.at() <= cleaned.at()
+                        && cleaned.at() <= binding.at(),
+                    "ordered rejected C"
+                );
             } else {
                 // Only same-batch B is skipped. Each executed SaveLive starts once,
                 // including C when B was already staged.
                 let skipped = usize::from(cut != Staged);
                 let writes = 2 - skipped;
-                assert!(counts() == [skipped, writes, writes, writes, writes, 0] && matches_rows(&rows, &c)
-                    && rows[1..3] == seed[1..] && rows[3][..3] == initial[3][..3]
-                    && (skip == 0 || rows == initial), "ordered committed C");
+                assert!(
+                    counts() == [skipped, writes, writes, writes, writes, 0]
+                        && matches_rows(&rows, &c)
+                        && rows[1..3] == seed[1..]
+                        && rows[3][..3] == initial[3][..3]
+                        && (skip == 0 || rows == initial),
+                    "ordered committed C"
+                );
             }
             (c, rows, rejected)
         };
         let kept = || {
             let draft = switch_live(&hub, &s, &conn, &base, "review", true);
-            assert!(matches!(hub.loadable_session(&s.id), Ok(Some(now)) if Arc::ptr_eq(&s, &now))
-                && draft.info == c.info && json!(draft.messages) == json!(c.messages)
-                && draft.reported == c.reported && draft.context_notice == c.context_notice, "ordered lost C");
+            assert!(
+                matches!(hub.loadable_session(&s.id), Ok(Some(now)) if Arc::ptr_eq(&s, &now))
+                    && draft.info == c.info
+                    && json!(draft.messages) == json!(c.messages)
+                    && draft.reported == c.reported
+                    && draft.context_notice == c.context_notice,
+                "ordered lost C"
+            );
         };
         kept();
-        let close = || Request::Close { session_id: s.id.clone() };
+        let close = || Request::Close {
+            session_id: s.id.clone(),
+        };
         let mut exits = 1;
         if rejected {
             exit.wait().await;
-            assert!(matches!(switch_events(&conn, &s.id).as_slice(),
-                [SessionEvent::Error { text }] if text == SAVE_CONFLICT), "ordered C notice");
+            assert!(
+                matches!(switch_events(&conn, &s.id).as_slice(),
+                [SessionEvent::Error { text }] if text == SAVE_CONFLICT),
+                "ordered C notice"
+            );
             let refused = crate::api::handle(&hub, &conn, close()).await;
-            assert!(refused.is_err_and(|e| e.message == SAVE_CONFLICT && e.code.is_none())
-                && switch_disk(&hub, &s.id) == rows && receipts() == [0; 5] && binding.count() == 1
-                && live.count() == 2 && skipped.count() == 0, "ordered rejected Close");
+            assert!(
+                refused.is_err_and(|e| e.message == SAVE_CONFLICT && e.code.is_none())
+                    && switch_disk(&hub, &s.id) == rows
+                    && receipts() == [0; 5]
+                    && binding.count() == 1
+                    && live.count() == 2
+                    && skipped.count() == 0,
+                "ordered rejected Close"
+            );
             kept();
         } else {
-            assert!(exit.count() == 0 && futures_util::poll!(&mut notice).is_pending()
-                && switch_events(&conn, &s.id).is_empty() && hub.store.check_text_save(base.clone()).is_ok()
-                && !base.conflicted(), "ordered pre-Close C");
+            assert!(
+                exit.count() == 0
+                    && futures_util::poll!(&mut notice).is_pending()
+                    && switch_events(&conn, &s.id).is_empty()
+                    && hub.store.check_text_save(base.clone()).is_ok()
+                    && !base.conflicted(),
+                "ordered pre-Close C"
+            );
         }
 
         if matches!(cut, Close | Held | Cancel | Timeout) {
@@ -2566,8 +3489,14 @@ pub(crate) mod tests {
             let staged = gate(FP::Staged);
             let committed = gate(FP::Committed);
             let cleaned = gate(FP::AfterCleanup);
-            let saved = || staged.count() == 1 && committed.count() == 1 && cleaned.count() == 1
-                && binding.count() == 0 && skipped.count() == prior && live.count() == 1;
+            let saved = || {
+                staged.count() == 1
+                    && committed.count() == 1
+                    && cleaned.count() == 1
+                    && binding.count() == 0
+                    && skipped.count() == prior
+                    && live.count() == 1
+            };
             let mut closed = c.clone();
             let mut before = None;
             let (h, client, req) = (Arc::clone(&hub), conn.clone(), close());
@@ -2581,106 +3510,212 @@ pub(crate) mod tests {
             });
             let mut d = early;
             if cut != Close {
-                assert!(answer.seen_before(1, early).await && queued.seen_before(1, early).await
-                    && receipts() == [1, 1, 1, 1, 0] && hub.loadable_session(&s.id).is_err()
-                    && saved() && !base.conflicted() && !work.is_finished(), "ordered pending receipt");
+                assert!(
+                    answer.seen_before(1, early).await
+                        && queued.seen_before(1, early).await
+                        && receipts() == [1, 1, 1, 1, 0]
+                        && hub.loadable_session(&s.id).is_err()
+                        && saved()
+                        && !base.conflicted()
+                        && !work.is_finished(),
+                    "ordered pending receipt"
+                );
                 {
                     let st = s.lock();
-                    assert!(registered(&hub, &s) && st.closed && st.info.closed_at.is_some()
-                        && st.info.attached == 1 && Arc::ptr_eq(&st.text_base, &base)
-                        && memory_matches(&st, &c, false), "ordered temporary close");
+                    assert!(
+                        registered(&hub, &s)
+                            && st.closed
+                            && st.info.closed_at.is_some()
+                            && st.info.attached == 1
+                            && Arc::ptr_eq(&st.text_base, &base)
+                            && memory_matches(&st, &c, false),
+                        "ordered temporary close"
+                    );
                     closed.info.closed_at = st.info.closed_at;
                 }
                 let raw = switch_read(&hub, &s.id);
-                assert!(matches_rows(&raw, &closed) && raw[1..] == rows[1..] && conn.lock().fg.contains(&s.id)
-                    && switch_events(&conn, &s.id).is_empty() && !work.is_finished() && Instant::now() < early,
-                    "ordered early unload");
+                assert!(
+                    matches_rows(&raw, &closed)
+                        && raw[1..] == rows[1..]
+                        && conn.lock().fg.contains(&s.id)
+                        && switch_events(&conn, &s.id).is_empty()
+                        && !work.is_finished()
+                        && Instant::now() < early,
+                    "ordered early unload"
+                );
                 before = Some(raw);
                 if late {
                     // Wait for a draft failure, not a reply from the parked DB.
                     // The timeout case uses Close's own deadline, never abort().
-                    if cut == Cancel { work.abort(); }
-                    let limit = if cut == Timeout { early + SESSION_STOP_WAIT } else { early };
+                    if cut == Cancel {
+                        work.abort();
+                    }
+                    let limit = if cut == Timeout {
+                        early + SESSION_STOP_WAIT
+                    } else {
+                        early
+                    };
                     assert!(exit.seen_before(1, limit).await, "ordered draft failure");
-                    while !work.is_finished() && Instant::now() < limit { tokio::task::yield_now().await; }
-                    assert!(work.is_finished() && base.conflicted() && Instant::now() < limit
-                        && matches!(switch_events(&conn, &s.id).as_slice(),
-                            [SessionEvent::Error { text }] if text == SAVE_CONFLICT), "ordered draft restore");
+                    while !work.is_finished() && Instant::now() < limit {
+                        tokio::task::yield_now().await;
+                    }
+                    assert!(
+                        work.is_finished()
+                            && base.conflicted()
+                            && Instant::now() < limit
+                            && matches!(switch_events(&conn, &s.id).as_slice(),
+                            [SessionEvent::Error { text }] if text == SAVE_CONFLICT),
+                        "ordered draft restore"
+                    );
                     kept();
-                    if cut == Timeout { d = Instant::now() + short; }
+                    if cut == Timeout {
+                        d = Instant::now() + short;
+                    }
                 }
-                assert!(answer.reached(Duration::ZERO) && answered.count() == 0, "ordered premature answer");
+                assert!(
+                    answer.reached(Duration::ZERO) && answered.count() == 0,
+                    "ordered premature answer"
+                );
                 answer.release();
             }
-            let joined = reap_before(&mut work, mark, d).await.expect("ordered Close driver");
+            let joined = reap_before(&mut work, mark, d)
+                .await
+                .expect("ordered Close driver");
             let ret = match (cut, joined) {
                 (Cancel, Err(e)) if e.is_cancelled() => None,
-                (Timeout, Ok((at, Err(e)))) if e.message == SAVE_CONFLICT && e.code.is_none()
-                    && at >= t0 + SESSION_STOP_WAIT => Some(at),
+                (Timeout, Ok((at, Err(e))))
+                    if e.message == SAVE_CONFLICT
+                        && e.code.is_none()
+                        && at >= t0 + SESSION_STOP_WAIT =>
+                {
+                    Some(at)
+                }
                 (Close | Held, Ok((at, Ok(v)))) if v == json!({}) => Some(at),
                 _ => panic!("ordered Close outcome"),
             };
-            assert!(answered.seen_before(1, d).await && final_probe::fence(&hub.store, &s.id, d) == Ok(true)
-                && receipts() == [1; 5] && saved() && answer.reached(Duration::ZERO), "ordered Close receipt");
+            assert!(
+                answered.seen_before(1, d).await
+                    && final_probe::fence(&hub.store, &s.id, d) == Ok(true)
+                    && receipts() == [1; 5]
+                    && saved()
+                    && answer.reached(Duration::ZERO),
+                "ordered Close receipt"
+            );
             // CheckedQueued is after send, Answered after the reply attempt.
             // Neither is ordered against the other thread's next instruction.
             let sent = queued.at();
             let start = checked.at();
             let end = answered.at();
-            assert!(t0 <= sent && sent < early && t0 <= start && start <= staged.at()
-                && staged.at() <= committed.at() && committed.at() <= check.at() && check.at() <= cleaned.at()
-                && cleaned.at() <= answer.at() && answer.at() < early && answer.at() <= end && end < d
-                && ret.is_none_or(|at| sent <= at && answer.at() <= at && at < d && (!late || at <= end)),
-                "ordered Close interval");
+            assert!(
+                t0 <= sent
+                    && sent < early
+                    && t0 <= start
+                    && start <= staged.at()
+                    && staged.at() <= committed.at()
+                    && committed.at() <= check.at()
+                    && check.at() <= cleaned.at()
+                    && cleaned.at() <= answer.at()
+                    && answer.at() < early
+                    && answer.at() <= end
+                    && end < d
+                    && ret.is_none_or(|at| sent <= at
+                        && answer.at() <= at
+                        && at < d
+                        && (!late || at <= end)),
+                "ordered Close interval"
+            );
             if late {
                 // Dropping the Close waiter can detach its blocking receipt job.
                 // A joined sentinel behind it in this private single-slot pool
                 // and release of SaveWait's base are separate from Answered.
                 let mark = hub.task();
                 let mut sentinel = tokio::task::spawn_blocking(|| ());
-                assert!(matches!(reap_before(&mut sentinel, mark, d).await, Some(Ok(())))
-                    && Arc::strong_count(&base) == 2, "ordered receipt retirement");
+                assert!(
+                    matches!(reap_before(&mut sentinel, mark, d).await, Some(Ok(())))
+                        && Arc::strong_count(&base) == 2,
+                    "ordered receipt retirement"
+                );
                 kept();
-                assert!(base.conflicted() && exit.count() == 1, "ordered late answer cleared failure");
+                assert!(
+                    base.conflicted() && exit.count() == 1,
+                    "ordered late answer cleared failure"
+                );
             } else {
-                assert!(hub.session(&s.id).is_none() && !conn.lock().subscribed_to(&s.id)
-                    && !base.conflicted() && matches!(switch_events(&conn, &s.id).as_slice(),
-                        [SessionEvent::Closed]), "ordered confirmed Close");
+                assert!(
+                    hub.session(&s.id).is_none()
+                        && !conn.lock().subscribed_to(&s.id)
+                        && !base.conflicted()
+                        && matches!(
+                            switch_events(&conn, &s.id).as_slice(),
+                            [SessionEvent::Closed]
+                        ),
+                    "ordered confirmed Close"
+                );
                 let st = s.lock();
-                assert!(st.closed && Arc::ptr_eq(&st.text_base, &base) && st.info.closed_at.is_some(),
-                    "ordered retired generation");
+                assert!(
+                    st.closed && Arc::ptr_eq(&st.text_base, &base) && st.info.closed_at.is_some(),
+                    "ordered retired generation"
+                );
                 closed.info.closed_at = st.info.closed_at;
             }
             let after = switch_read(&hub, &s.id);
-            assert!(matches_rows(&after, &closed) && after[1..] == rows[1..]
-                && before.is_none_or(|raw| raw == after), "ordered Close disk");
+            assert!(
+                matches_rows(&after, &closed)
+                    && after[1..] == rows[1..]
+                    && before.is_none_or(|raw| raw == after),
+                "ordered Close disk"
+            );
             if !late {
                 let new = switch_attach(&hub, &conn, &s, &c).await;
                 let fresh = new.lock().text_base.clone();
-                assert!(!Arc::ptr_eq(&new, &s) && !Arc::ptr_eq(&fresh, &base) && !fresh.conflicted()
-                    && !base.conflicted() && probe.count(Point::WorkerDone) == 2, "ordered reopened C");
+                assert!(
+                    !Arc::ptr_eq(&new, &s)
+                        && !Arc::ptr_eq(&fresh, &base)
+                        && !fresh.conflicted()
+                        && !base.conflicted()
+                        && probe.count(Point::WorkerDone) == 2,
+                    "ordered reopened C"
+                );
                 exits = 2;
             }
         }
 
         let conflict = rejected || matches!(cut, Cancel | Timeout);
         if conflict {
-            assert!(matches!(tokio::time::timeout(SESSION_STOP_WAIT, &mut notice).await, Ok(true))
-                && base.conflicted() && exit.count() == 1, "ordered conflict");
+            assert!(
+                matches!(
+                    tokio::time::timeout(SESSION_STOP_WAIT, &mut notice).await,
+                    Ok(true)
+                ) && base.conflicted()
+                    && exit.count() == 1,
+                "ordered conflict"
+            );
         } else {
-            assert!(exit.count() == 0 && !base.conflicted() && futures_util::poll!(&mut notice).is_pending(),
-                "ordered premature watcher exit");
+            assert!(
+                exit.count() == 0
+                    && !base.conflicted()
+                    && futures_util::poll!(&mut notice).is_pending(),
+                "ordered premature watcher exit"
+            );
         }
         assert!(switch_events(&conn, &s.id).is_empty(), "ordered event tail");
         hub.remove_conn(conn.id);
         let d = hub.owner.clock.deadline();
         hub.shutdown.cancel();
-        assert!(exit.seen_before(exits, d).await && probe.count(Point::WatchEnter) == exits - 1
-            && probe.count(Point::WatchReady) == usize::from(conflict)
-            && probe.count(Point::WatchDone) == usize::from(conflict) && !probe.expired.load(SeqCst),
-            "ordered watcher retirement");
+        assert!(
+            exit.seen_before(exits, d).await
+                && probe.count(Point::WatchEnter) == exits - 1
+                && probe.count(Point::WatchReady) == usize::from(conflict)
+                && probe.count(Point::WatchDone) == usize::from(conflict)
+                && !probe.expired.load(SeqCst),
+            "ordered watcher retirement"
+        );
         retain.pending = false;
-        if rejected { OrderResult::BindingRejected } else { OrderResult::Verified }
+        if rejected {
+            OrderResult::BindingRejected
+        } else {
+            OrderResult::Verified
+        }
     }
 
     #[tokio::test]
@@ -2698,40 +3733,69 @@ pub(crate) mod tests {
                         *out = switch_order_case(clock, text_only, cut).await;
                     });
                     result
-                }).await.unwrap_or(OrderResult::Invalid);
-                if result != OrderResult::Verified { failures.push((text_only, cut, result)); }
+                })
+                .await
+                .unwrap_or(OrderResult::Invalid);
+                if result != OrderResult::Verified {
+                    failures.push((text_only, cut, result));
+                }
             }
         }
-        assert!(failures.is_empty(), "switch order (text_only, cut, outcome): {failures:?}");
+        assert!(
+            failures.is_empty(),
+            "switch order (text_only, cut, outcome): {failures:?}"
+        );
     }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    enum DeliveryCut { IdleC, BusyC, BackToA }
+    enum DeliveryCut {
+        IdleC,
+        BusyC,
+        BackToA,
+    }
 
     async fn delivery_case(text_only: bool, cut: DeliveryCut) {
         use crate::session::MidLocation;
+        use DeliveryCut::*;
         use futures_util::FutureExt;
         use serde_json::json;
         use std::panic::AssertUnwindSafe;
         use tokio::sync::oneshot;
-        use DeliveryCut::*;
 
         let (hub, s, conn) = switch_fixture(text_only).await;
-        let mut retain = RetainOnLoss { busy: &hub.owner.busy, pending: true };
+        let mut retain = RetainOnLoss {
+            busy: &hub.owner.busy,
+            pending: true,
+        };
         let base = s.lock().text_base.clone();
         let mut notice = base.wait_conflict();
         let a = switch_live(&hub, &s, &conn, &base, "build", false);
         let seed = switch_disk(&hub, &s.id);
-        assert!(a.messages.len() == 2 && matches_rows(&seed, &a) && !base.conflicted()
-            && futures_util::poll!(&mut notice).is_pending(), "delivery seed");
+        assert!(
+            a.messages.len() == 2
+                && matches_rows(&seed, &a)
+                && !base.conflicted()
+                && futures_util::poll!(&mut notice).is_pending(),
+            "delivery seed"
+        );
         let probe = Probe::install(&hub, None);
         let gate = |point| arm(&hub.store.path, &s.id, point);
         let exit = gate(FP::WatchExit);
         let stop = pause(&hub.store.path, &s.id, FP::BeforeFinishPersist);
         let writes = [FP::LiveStart, FP::Staged, FP::Committed, FP::AfterCleanup].map(gate);
-        let excluded = [FP::LiveSkipped, FP::BindingRejected, FP::CheckedQueued, FP::CheckedStart].map(gate);
-        let saved = |n| writes.each_ref().map(Gate::count) == [n; 4]
-            && excluded.iter().all(|g| g.count() == 0) && !base.conflicted() && exit.count() == 0;
+        let excluded = [
+            FP::LiveSkipped,
+            FP::BindingRejected,
+            FP::CheckedQueued,
+            FP::CheckedStart,
+        ]
+        .map(gate);
+        let saved = |n| {
+            writes.each_ref().map(Gate::count) == [n; 4]
+                && excluded.iter().all(|g| g.count() == 0)
+                && !base.conflicted()
+                && exit.count() == 0
+        };
 
         // start_custom_run detaches its task. On a private current-thread runtime
         // the driver cannot poll `left` again until the sending poll (including
@@ -2740,36 +3804,82 @@ pub(crate) mod tests {
         let (finish, resume) = oneshot::channel::<()>();
         let (h, x) = (Arc::clone(&hub), s.clone());
         let mark = hub.task();
-        let mut driver = tokio::task::spawn_blocking(move || run_driven(1, |_| async move {
-            let (leaving, left) = oneshot::channel();
-            let metrics = tokio::runtime::Handle::current().metrics();
-            assert!(crate::engine::start_custom_run(&h, &x, move |_, session, _| async move {
-                let id = session.lock().run.as_ref().expect("delivery run").id;
-                let _ = ready.send(id);
-                let released = matches!(tokio::time::timeout(SESSION_STOP_WAIT, resume).await, Ok(Ok(())));
-                let _ = leaving.send(released);
-            }).is_ok() && metrics.num_alive_tasks() == 1, "delivery start");
-            assert!(matches!(tokio::time::timeout(SESSION_STOP_WAIT * 2, left).await, Ok(Ok(true)))
-                && metrics.num_alive_tasks() == 0, "delivery task exit");
-        }));
+        let mut driver = tokio::task::spawn_blocking(move || {
+            run_driven(1, |_| async move {
+                let (leaving, left) = oneshot::channel();
+                let metrics = tokio::runtime::Handle::current().metrics();
+                assert!(
+                    crate::engine::start_custom_run(&h, &x, move |_, session, _| async move {
+                        let id = session.lock().run.as_ref().expect("delivery run").id;
+                        let _ = ready.send(id);
+                        let released = matches!(
+                            tokio::time::timeout(SESSION_STOP_WAIT, resume).await,
+                            Ok(Ok(()))
+                        );
+                        let _ = leaving.send(released);
+                    })
+                    .is_ok()
+                        && metrics.num_alive_tasks() == 1,
+                    "delivery start"
+                );
+                assert!(
+                    matches!(
+                        tokio::time::timeout(SESSION_STOP_WAIT * 2, left).await,
+                        Ok(Ok(true))
+                    ) && metrics.num_alive_tasks() == 0,
+                    "delivery task exit"
+                );
+            })
+        });
 
         let held = AssertUnwindSafe(async {
-            let id = tokio::time::timeout(SESSION_STOP_WAIT, started).await.ok()
-                .and_then(Result::ok).expect("delivery ready");
+            let id = tokio::time::timeout(SESSION_STOP_WAIT, started)
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .expect("delivery ready");
             let capture = |agent: &str, busy: bool| {
                 let st = s.lock();
                 let info = st.info.clone();
-                let status = if busy { SessionStatus::Busy } else { SessionStatus::Idle };
-                assert!(registered(&hub, &s) && info.live && info.id == s.id && info.attached == 1
-                    && info.agent == agent && st.agent_switch.is_some() == (agent != "build")
-                    && st.last_run_id == Some(id) && st.run.as_ref().map(|r| r.id) == busy.then_some(id)
-                    && info.busy_since.is_some() == busy && info.status == status && info.last_error.is_none() && !st.closed
-                    && info.closed_at.is_none() && info.model == a.info.model && !st.model_explicit,
-                    "delivery session");
-                assert!(Arc::ptr_eq(&st.text_base, &base) && st.window_start_seq == 0 && base.floor() == 0
-                    && base.id_floor() == 0 && !st.history_barrier && st.dup_anchor.is_none()
-                    && st.queue.is_empty() && !update_held(&hub, &s, &st) && st.messages.iter().enumerate()
-                        .all(|(i, m)| st.unique_mid(&m.id) == Some(MidLocation::Message(i))), "delivery positions");
+                let status = if busy {
+                    SessionStatus::Busy
+                } else {
+                    SessionStatus::Idle
+                };
+                assert!(
+                    registered(&hub, &s)
+                        && info.live
+                        && info.id == s.id
+                        && info.attached == 1
+                        && info.agent == agent
+                        && st.agent_switch.is_some() == (agent != "build")
+                        && st.last_run_id == Some(id)
+                        && st.run.as_ref().map(|r| r.id) == busy.then_some(id)
+                        && info.busy_since.is_some() == busy
+                        && info.status == status
+                        && info.last_error.is_none()
+                        && !st.closed
+                        && info.closed_at.is_none()
+                        && info.model == a.info.model
+                        && !st.model_explicit,
+                    "delivery session"
+                );
+                assert!(
+                    Arc::ptr_eq(&st.text_base, &base)
+                        && st.window_start_seq == 0
+                        && base.floor() == 0
+                        && base.id_floor() == 0
+                        && !st.history_barrier
+                        && st.dup_anchor.is_none()
+                        && st.queue.is_empty()
+                        && !update_held(&hub, &s, &st)
+                        && st
+                            .messages
+                            .iter()
+                            .enumerate()
+                            .all(|(i, m)| st.unique_mid(&m.id) == Some(MidLocation::Message(i))),
+                    "delivery positions"
+                );
                 let mut frozen = a.clone();
                 frozen.info = info.clone();
                 frozen.info.live = false;
@@ -2777,110 +3887,207 @@ pub(crate) mod tests {
                 frozen.info.status = SessionStatus::Idle;
                 frozen.info.busy_since = None;
                 frozen.messages = st.messages.clone();
-                assert!(st.reported == a.reported && st.context_notice == a.context_notice, "delivery flags");
+                assert!(
+                    st.reported == a.reported && st.context_notice == a.context_notice,
+                    "delivery flags"
+                );
                 (info, frozen)
             };
-            let info_only = |want: &SessionInfo| matches!(switch_events(&conn, &s.id).as_slice(),
-                [SessionEvent::Info { info }] if info == want);
+            let info_only = |want: &SessionInfo| {
+                matches!(switch_events(&conn, &s.id).as_slice(),
+                [SessionEvent::Info { info }] if info == want)
+            };
             let (start, initial) = capture("build", true);
-            assert!(info_only(&start) && matches_rows(&seed, &initial) && saved(0), "delivery busy");
-            let last = match cut { IdleC => "worker", BusyC => "review", BackToA => "build" };
+            assert!(
+                info_only(&start) && matches_rows(&seed, &initial) && saved(0),
+                "delivery busy"
+            );
+            let last = match cut {
+                IdleC => "worker",
+                BusyC => "review",
+                BackToA => "build",
+            };
             let mut pending = seed.clone();
             let n = if cut == IdleC { 1 } else { 2 };
             for (i, &agent) in ["worker", last][..n].iter().enumerate() {
-                let req = Request::SetAgent { session_id: s.id.clone(), agent: agent.into() };
-                let reply = crate::api::handle(&hub, &conn, req).await.unwrap_or_else(|_| panic!("delivery busy switch"));
+                let req = Request::SetAgent {
+                    session_id: s.id.clone(),
+                    agent: agent.into(),
+                };
+                let reply = crate::api::handle(&hub, &conn, req)
+                    .await
+                    .unwrap_or_else(|_| panic!("delivery busy switch"));
                 let (info, draft) = capture(agent, true);
-                assert!(reply["session"] == json!(info) && info_only(&info) && info.busy_since == start.busy_since
-                    && json!(draft.messages) == json!(a.messages), "delivery pending only");
+                assert!(
+                    reply["session"] == json!(info)
+                        && info_only(&info)
+                        && info.busy_since == start.busy_since
+                        && json!(draft.messages) == json!(a.messages),
+                    "delivery pending only"
+                );
                 pending = switch_disk(&hub, &s.id);
-                assert!(matches_rows(&pending, &draft) && pending[1..] == seed[1..] && saved(i + 1)
-                    && stop.count() == 0, "delivery selection commit");
+                assert!(
+                    matches_rows(&pending, &draft)
+                        && pending[1..] == seed[1..]
+                        && saved(i + 1)
+                        && stop.count() == 0,
+                    "delivery selection commit"
+                );
             }
 
             let entries = probe.count(Point::PersistEnter);
-            assert!(finish.send(()).is_ok() && stop.reached(SESSION_STOP_WAIT / 2), "delivery finish cut");
+            assert!(
+                finish.send(()).is_ok() && stop.reached(SESSION_STOP_WAIT / 2),
+                "delivery finish cut"
+            );
             let (idle, delivered) = capture(last, false);
             let events = switch_events(&conn, &s.id);
             let tail = if cut == BackToA {
-                assert!(json!(delivered.messages) == json!(a.messages), "delivery cancelled pending");
+                assert!(
+                    json!(delivered.messages) == json!(a.messages),
+                    "delivery cancelled pending"
+                );
                 events.as_slice()
             } else {
                 check_switch_note(&a, &delivered, true);
                 let mut busy = idle.clone();
                 busy.status = SessionStatus::Busy;
                 busy.busy_since = start.busy_since;
-                let [SessionEvent::Message { message }, SessionEvent::Info { info }, rest @ ..] = events.as_slice()
-                    else { panic!("delivery reminder prefix") };
-                assert!(json!(message) == json!(delivered.messages[2]) && info == &busy, "delivery new reminder");
+                let [
+                    SessionEvent::Message { message },
+                    SessionEvent::Info { info },
+                    rest @ ..,
+                ] = events.as_slice()
+                else {
+                    panic!("delivery reminder prefix")
+                };
+                assert!(
+                    json!(message) == json!(delivered.messages[2]) && info == &busy,
+                    "delivery new reminder"
+                );
                 rest
             };
-            assert!(matches!(tail, [SessionEvent::Info { info: x }, SessionEvent::Info { info: y }]
-                if x == &idle && y == &idle), "delivery idle events");
+            assert!(
+                matches!(tail, [SessionEvent::Info { info: x }, SessionEvent::Info { info: y }]
+                if x == &idle && y == &idle),
+                "delivery idle events"
+            );
             // Only the run is parked, never the Store. Drain even here to rule
             // out an already sent (but not yet executed) save containing r.
-            assert!(switch_disk(&hub, &s.id) == pending && saved(n) && probe.count(Point::PersistEnter) == entries
-                && stop.count() == 1 && stop.reached(Duration::ZERO), "delivery before any reminder send");
+            assert!(
+                switch_disk(&hub, &s.id) == pending
+                    && saved(n)
+                    && probe.count(Point::PersistEnter) == entries
+                    && stop.count() == 1
+                    && stop.reached(Duration::ZERO),
+                "delivery before any reminder send"
+            );
 
             let (want, rows) = if cut == IdleC {
-                let req = Request::SetAgent { session_id: s.id.clone(), agent: "review".into() };
-                let reply = crate::api::handle(&hub, &conn, req).await.unwrap_or_else(|_| panic!("delivery idle switch"));
+                let req = Request::SetAgent {
+                    session_id: s.id.clone(),
+                    agent: "review".into(),
+                };
+                let reply = crate::api::handle(&hub, &conn, req)
+                    .await
+                    .unwrap_or_else(|_| panic!("delivery idle switch"));
                 let (info, c) = capture("review", false);
                 check_switch_note(&delivered, &c, false);
-                assert!(reply["session"] == json!(info) && matches!(switch_events(&conn, &s.id).as_slice(),
+                assert!(
+                    reply["session"] == json!(info)
+                        && matches!(switch_events(&conn, &s.id).as_slice(),
                     [SessionEvent::Message { message }, SessionEvent::Info { info: i }]
-                        if json!(message) == json!(c.messages[2]) && i == &info), "delivery rewrite events");
+                        if json!(message) == json!(c.messages[2]) && i == &info),
+                    "delivery rewrite events"
+                );
                 let rows = switch_disk(&hub, &s.id);
-                assert!(matches_rows(&rows, &c) && rows[1..3] == seed[1..], "delivery C first on disk");
+                assert!(
+                    matches_rows(&rows, &c) && rows[1..3] == seed[1..],
+                    "delivery C first on disk"
+                );
                 (c, rows)
             } else {
                 (delivered, pending)
             };
-            assert!(saved(2) && stop.reached(Duration::ZERO) && !driver.is_finished(), "delivery held");
+            assert!(
+                saved(2) && stop.reached(Duration::ZERO) && !driver.is_finished(),
+                "delivery held"
+            );
             (id, want, rows, probe.count(Point::PersistEnter))
-        }).catch_unwind().await;
+        })
+        .catch_unwind()
+        .await;
 
         // Also unblock and actually collect the driver on a failed handshake.
         stop.release();
         join_driver(&mut driver, mark, &hub.owner.clock, || stop.release()).await;
         let (id, want, before, entries) = held.unwrap_or_else(|e| std::panic::resume_unwind(e));
         let rows = switch_disk(&hub, &s.id);
-        assert!(stop.count() == 1 && stop.reached(Duration::ZERO) && probe.count(Point::PersistEnter) == entries + 1
-            && saved(3) && matches_rows(&rows, &want) && rows[1..3] == seed[1..]
-            && (cut == BusyC || rows == before), "delivery relocked save");
+        assert!(
+            stop.count() == 1
+                && stop.reached(Duration::ZERO)
+                && probe.count(Point::PersistEnter) == entries + 1
+                && saved(3)
+                && matches_rows(&rows, &want)
+                && rows[1..3] == seed[1..]
+                && (cut == BusyC || rows == before),
+            "delivery relocked save"
+        );
         {
             let mut info = want.info.clone();
             info.live = true;
             info.attached = 1;
             let st = s.lock();
-            assert!(registered(&hub, &s) && Arc::ptr_eq(&st.text_base, &base) && st.last_run_id == Some(id)
-                && st.info == info && !st.closed && st.agent_switch.is_some() == (cut != BackToA)
-                && memory_matches(&st, &want, false), "delivery retained draft");
+            assert!(
+                registered(&hub, &s)
+                    && Arc::ptr_eq(&st.text_base, &base)
+                    && st.last_run_id == Some(id)
+                    && st.info == info
+                    && !st.closed
+                    && st.agent_switch.is_some() == (cut != BackToA)
+                    && memory_matches(&st, &want, false),
+                "delivery retained draft"
+            );
         }
         assert!(conn.lock().fg.contains(&s.id), "delivery foreground");
-        assert!(switch_events(&conn, &s.id).is_empty() && futures_util::poll!(&mut notice).is_pending()
-            && hub.store.check_text_save(base.clone()).is_ok() && !base.conflicted(), "delivery final check");
+        assert!(
+            switch_events(&conn, &s.id).is_empty()
+                && futures_util::poll!(&mut notice).is_pending()
+                && hub.store.check_text_save(base.clone()).is_ok()
+                && !base.conflicted(),
+            "delivery final check"
+        );
         hub.remove_conn(conn.id);
         let d = hub.owner.clock.deadline();
         hub.shutdown.cancel();
-        assert!(exit.seen_before(1, d).await && probe.count(Point::WatchEnter) == 0
-            && probe.count(Point::WatchReady) == 0 && probe.count(Point::WatchDone) == 0
-            && !probe.expired.load(SeqCst), "delivery watcher retirement");
+        assert!(
+            exit.seen_before(1, d).await
+                && probe.count(Point::WatchEnter) == 0
+                && probe.count(Point::WatchReady) == 0
+                && probe.count(Point::WatchDone) == 0
+                && !probe.expired.load(SeqCst),
+            "delivery watcher retirement"
+        );
         retain.pending = false;
     }
 
     #[tokio::test]
     async fn delivered_before_finish_persist() {
-        use futures_util::FutureExt;
         use DeliveryCut::*;
+        use futures_util::FutureExt;
         let mut failures = Vec::new();
         for text_only in [false, true] {
             for cut in [IdleC, BusyC, BackToA] {
                 let case = std::panic::AssertUnwindSafe(delivery_case(text_only, cut));
-                if case.catch_unwind().await.is_err() { failures.push((text_only, cut)); }
+                if case.catch_unwind().await.is_err() {
+                    failures.push((text_only, cut));
+                }
             }
         }
-        assert!(failures.is_empty(), "delivery (text_only, cut): {failures:?}");
+        assert!(
+            failures.is_empty(),
+            "delivery (text_only, cut): {failures:?}"
+        );
     }
 
     pub(crate) const BUSY: &str = "Session changed or busy. Please retry.";
@@ -2915,17 +4122,27 @@ pub(crate) mod tests {
             ..Default::default()
         };
         for name in ["build", "other"] {
-            d0.agents.insert(name.into(), AgentConfig { name: name.into(), ..Default::default() });
+            d0.agents.insert(
+                name.into(),
+                AgentConfig {
+                    name: name.into(),
+                    ..Default::default()
+                },
+            );
         }
         let mut provider = ProviderConfig::default();
         for name in ["first", "second"] {
-            let mut model = ModelConfig { key: name.into(), ..Default::default() };
+            let mut model = ModelConfig {
+                key: name.into(),
+                ..Default::default()
+            };
             model.variants.insert("extra".into(), Default::default());
             provider.models.insert(name.into(), model);
         }
         d0.providers.insert("test".into(), provider);
         let mut d1 = d0.clone();
-        d1.permission = PermissionRules::from_value(&json!({"read":{"*":"allow","probe.txt":"deny"}})).0;
+        d1.permission =
+            PermissionRules::from_value(&json!({"read":{"*":"allow","probe.txt":"deny"}})).0;
         d1.warnings.push("D1".into());
         if batch {
             d1.model = ModelRef::parse("test/second");
@@ -2966,7 +4183,11 @@ pub(crate) mod tests {
             c.watch_all = true;
             c.cwd = cwd;
         }
-        assert!(crate::api::handle(&hub, &conn, attach_req(&a, true)).await.is_ok());
+        assert!(
+            crate::api::handle(&hub, &conn, attach_req(&a, true))
+                .await
+                .is_ok()
+        );
         assert!(conn.lock().fg.contains(&a.id));
         assert_eq!(a.info().attached, 1);
         for s in [&peer, &a] {
@@ -2986,8 +4207,21 @@ pub(crate) mod tests {
         *source.lock().unwrap() = d1;
         reads.store(0, SeqCst);
         let probe = Probe::install(&hub, None);
-        let FixtureHub { inner: hub, owner: _owner } = hub;
-        ReloadFixture { hub, a, peer, conn, source, reads, denied, probe, _owner }
+        let FixtureHub {
+            inner: hub,
+            owner: _owner,
+        } = hub;
+        ReloadFixture {
+            hub,
+            a,
+            peer,
+            conn,
+            source,
+            reads,
+            denied,
+            probe,
+            _owner,
+        }
     }
 
     pub(crate) fn paused_close(hub: &Arc<Hub>, a: &Arc<Session>) -> PausedClose {
@@ -3012,26 +4246,56 @@ pub(crate) mod tests {
         pub fn baseline(&self) -> Baseline {
             assert!(self.hub.store.flush().is_ok());
             let states = [&self.peer, &self.a].map(|s| {
-                let saved = self.hub.store.exists(&s.id).then(|| self.hub.store.load(&s.id).unwrap_or_else(|_| panic!("saved")));
+                let saved = self.hub.store.exists(&s.id).then(|| {
+                    self.hub
+                        .store
+                        .load(&s.id)
+                        .unwrap_or_else(|_| panic!("saved"))
+                });
                 let st = s.lock();
                 let state = serde_json::json!([
-                    saved, st.info, st.model_explicit, st.system, st.messages, st.queue,
-                    st.agent_switch.is_some(), st.title_started, st.fresh_goal_text, st.last_run_id,
-                    st.run.as_ref().map(|r| (r.id, r.cancel.is_cancelled())), st.closed, st.user_aborted
+                    saved,
+                    st.info,
+                    st.model_explicit,
+                    st.system,
+                    st.messages,
+                    st.queue,
+                    st.agent_switch.is_some(),
+                    st.title_started,
+                    st.fresh_goal_text,
+                    st.last_run_id,
+                    st.run.as_ref().map(|r| (r.id, r.cancel.is_cancelled())),
+                    st.closed,
+                    st.user_aborted
                 ]);
                 (st.cfg.clone(), state)
             });
-            Baseline { states: states.into(), mcp: self.hub.mcp.counts(), saves: SAVES.get() }
+            Baseline {
+                states: states.into(),
+                mcp: self.hub.mcp.counts(),
+                saves: SAVES.get(),
+            }
         }
 
         pub fn unchanged(&self, before: Baseline) -> bool {
             let after = self.baseline();
-            let quiet = !self.conn.out.drain().iter().any(|f| matches!(f,
-                ref_proto::ServerFrame::Event { .. } | ref_proto::ServerFrame::ConfigChanged { .. }));
-            quiet && after.mcp == before.mcp && after.saves == before.saves
-                && before.states.iter().zip(after.states).all(|((cfg, state), (now, current))| {
-                    Arc::ptr_eq(cfg, &now) && *state == current
-                })
+            let quiet = !self.conn.out.drain().iter().any(|f| {
+                matches!(
+                    f,
+                    ref_proto::ServerFrame::Event { .. }
+                        | ref_proto::ServerFrame::ConfigChanged { .. }
+                )
+            });
+            quiet
+                && after.mcp == before.mcp
+                && after.saves == before.saves
+                && before
+                    .states
+                    .iter()
+                    .zip(after.states)
+                    .all(|((cfg, state), (now, current))| {
+                        Arc::ptr_eq(cfg, &now) && *state == current
+                    })
         }
 
         // Poll the actual request once. Keep it pinned while Close obtains its intent.
@@ -3056,8 +4320,13 @@ pub(crate) mod tests {
     async fn peer_close_resolves_attached_tail() {
         let f = reload_fixture(false).await;
         let before = f.baseline();
-        let out = crate::peers::run(&f.hub, &f.peer, crate::peers::CLOSE_SESSION,
-            &serde_json::json!({"session":f.a.id})).await;
+        let out = crate::peers::run(
+            &f.hub,
+            &f.peer,
+            crate::peers::CLOSE_SESSION,
+            &serde_json::json!({"session":f.a.id}),
+        )
+        .await;
         assert!(out.is_error && out.text.contains("foreground session"));
         assert!(f.unchanged(before));
         assert!(crate::api::editable(&f.hub, &f.a, &f.a.lock()).is_ok());
@@ -3082,7 +4351,8 @@ pub(crate) mod tests {
         let f = reload_fixture(true).await;
         let before = f.baseline();
         let h = f.hub.clone();
-        let work = crate::hub::tests::paused("reload-planned", async move { reload_all(&h, None).await });
+        let work =
+            crate::hub::tests::paused("reload-planned", async move { reload_all(&h, None).await });
         let close = paused_close(&f.hub, &f.a);
         let result = work.finish();
         let refused = close.finish();
@@ -3143,38 +4413,78 @@ pub(crate) mod tests {
         let c = hub.add_conn();
         c.lock().hello = true;
         c.lock().watch.insert(s.id.clone());
-        let req = Request::Close { session_id: s.id.clone() };
+        let req = Request::Close {
+            session_id: s.id.clone(),
+        };
         assert!(crate::api::handle(hub, &c, req).await.is_ok());
         assert!(!registered(hub, s) && !c.lock().watch.contains(&s.id));
-        assert_eq!(c.out.drain().iter().filter(|f| matches!(f, ref_proto::ServerFrame::Event {
-            session_id, event: SessionEvent::Closed } if session_id == &s.id)).count(), 1);
+        assert_eq!(
+            c.out
+                .drain()
+                .iter()
+                .filter(|f| matches!(f, ref_proto::ServerFrame::Event {
+            session_id, event: SessionEvent::Closed } if session_id == &s.id))
+                .count(),
+            1
+        );
         hub.remove_conn(c.id);
-        let saved = hub.store.load(&s.id).unwrap_or_else(|_| panic!("closed history"));
+        let saved = hub
+            .store
+            .load(&s.id)
+            .unwrap_or_else(|_| panic!("closed history"));
         let st = s.lock();
         assert!(st.info.closed_at.is_some() && saved.info.closed_at == st.info.closed_at);
-        assert!(!saved.messages.is_empty() && saved.messages.iter().map(|m| &m.id)
-            .eq(st.messages.iter().map(|m| &m.id)));
+        assert!(
+            !saved.messages.is_empty()
+                && saved
+                    .messages
+                    .iter()
+                    .map(|m| &m.id)
+                    .eq(st.messages.iter().map(|m| &m.id))
+        );
     }
 
     pub(crate) async fn barrier_fixture(
-        empty: bool, text_only: bool,
+        empty: bool,
+        text_only: bool,
     ) -> (FixtureHub, Arc<Session>, rusqlite::Connection) {
         barrier_at(empty, text_only, &SetupCut::default()).await
     }
 
     async fn barrier_at(
-        empty: bool, text_only: bool, cut: &SetupCut,
+        empty: bool,
+        text_only: bool,
+        cut: &SetupCut,
     ) -> (FixtureHub, Arc<Session>, rusqlite::Connection) {
         let (hub, old) = fixture_at(text_only, cut).await;
-        if !empty { old.lock().messages.push(user_message(MessageSource::Human, "suffix".into(), vec![])); }
+        if !empty {
+            old.lock()
+                .messages
+                .push(user_message(MessageSource::Human, "suffix".into(), vec![]));
+        }
         close_history(&hub, &old).await;
         cut.at(SetupPoint::Closed).await;
-        assert!(hub.store.reference_lease().is_ok_and(|shared| shared != text_only));
-        let mut pending = PendingDb { hub: &hub, db: Some(hub.connect()) };
+        assert!(
+            hub.store
+                .reference_lease()
+                .is_ok_and(|shared| shared != text_only)
+        );
+        let mut pending = PendingDb {
+            hub: &hub,
+            db: Some(hub.connect()),
+        };
         cut.at(SetupPoint::Connected).await;
         let db = pending.db.as_ref().expect("fixture connection");
-        assert!(matches!(db.execute("UPDATE messages SET data='{' WHERE session_id=? AND seq=0", [&old.id]), Ok(1)));
-        let s = get_or_load(&hub, &old.id).await.unwrap_or_else(|_| panic!("reopen"));
+        assert!(matches!(
+            db.execute(
+                "UPDATE messages SET data='{' WHERE session_id=? AND seq=0",
+                [&old.id]
+            ),
+            Ok(1)
+        ));
+        let s = get_or_load(&hub, &old.id)
+            .await
+            .unwrap_or_else(|_| panic!("reopen"));
         assert!(hub.store.flush().is_ok());
         {
             let st = s.lock();
@@ -3187,11 +4497,21 @@ pub(crate) mod tests {
     }
 
     pub(crate) async fn new_live(hub: &Arc<Hub>) -> Arc<Session> {
-        create_session(hub, CreateOpts {
-            cwd: hub.opts.data_dir.to_str().expect("fixture cwd").into(),
-            agent: None, model: None, name: None, unique_suffix: true, parent: None,
-            must_report: false, goal: None,
-        }).await.unwrap_or_else(|_| panic!("create"))
+        create_session(
+            hub,
+            CreateOpts {
+                cwd: hub.opts.data_dir.to_str().expect("fixture cwd").into(),
+                agent: None,
+                model: None,
+                name: None,
+                unique_suffix: true,
+                parent: None,
+                must_report: false,
+                goal: None,
+            },
+        )
+        .await
+        .unwrap_or_else(|_| panic!("create"))
     }
 
     pub(crate) async fn history() -> (FixtureHub, Arc<Session>, Arc<Session>) {
@@ -3217,7 +4537,10 @@ pub(crate) mod tests {
             c.kill.cancel();
             match futures_util::poll!(&mut work) {
                 std::task::Poll::Ready(r) => r.is_err_and(|e| e.message == "Connection closed."),
-                std::task::Poll::Pending => { pending = Some(work); false }
+                std::task::Poll::Pending => {
+                    pending = Some(work);
+                    false
+                }
             }
         } else {
             drop(work);
@@ -3228,16 +4551,32 @@ pub(crate) mod tests {
         let cwd = x.info().cwd;
         let mut next = std::pin::pin!(load_config(&hub, &cwd));
         let status = futures_util::poll!(&mut next);
-        let waiting = (status.is_pending(), p.count(Point::ConfigWait), p.count(Point::ConfigWork));
+        let waiting = (
+            status.is_pending(),
+            p.count(Point::ConfigWait),
+            p.count(Point::ConfigWork),
+        );
         drop(release);
         if let Some(work) = pending {
-            assert!(tokio::time::timeout(SESSION_STOP_WAIT, work).await.is_ok_and(|r| r.is_err()));
+            assert!(
+                tokio::time::timeout(SESSION_STOP_WAIT, work)
+                    .await
+                    .is_ok_and(|r| r.is_err())
+            );
         }
         if status.is_pending() {
-            assert!(tokio::time::timeout(SESSION_STOP_WAIT, next).await.is_ok_and(|r| r.is_ok()));
+            assert!(
+                tokio::time::timeout(SESSION_STOP_WAIT, next)
+                    .await
+                    .is_ok_and(|r| r.is_ok())
+            );
         }
         p.reached(Point::WorkerDone, 3).await;
-        assert!(tokio::time::timeout(SESSION_STOP_WAIT, hub.config_files_lock.lock()).await.is_ok());
+        assert!(
+            tokio::time::timeout(SESSION_STOP_WAIT, hub.config_files_lock.lock())
+                .await
+                .is_ok()
+        );
         assert_eq!(during, (false, Some(1), 0, 3));
         assert_eq!(after, (true, None, 1, 4));
         assert!(settled && held_before && held);
@@ -3248,15 +4587,22 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn config_worker_keeps_only_config_guard() { worker_cut(true).await; }
+    async fn config_worker_keeps_only_config_guard() {
+        worker_cut(true).await;
+    }
 
     #[tokio::test]
-    async fn dropped_request_leaves_guard_on_worker() { worker_cut(false).await; }
+    async fn dropped_request_leaves_guard_on_worker() {
+        worker_cut(false).await;
+    }
 
     fn run_driven<F: Future<Output = ()>>(slots: usize, work: impl FnOnce(Arc<CleanupClock>) -> F) {
         let clock = Arc::new(CleanupClock::default());
-        let rt = tokio::runtime::Builder::new_current_thread().enable_all().max_blocking_threads(slots)
-            .build().unwrap_or_else(|_| panic!("driver runtime"));
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(slots)
+            .build()
+            .unwrap_or_else(|_| panic!("driver runtime"));
         // Catch outside block_on as well: ordinary Runtime::drop can wait forever
         // for an already running blocking job. Shutdown itself is not a join proof.
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -3268,7 +4614,10 @@ pub(crate) mod tests {
         if let Err(failure) = result {
             if expired {
                 use std::io::Write;
-                let _ = writeln!(std::io::stderr(), "driver: work failed; shutdown deadline exceeded");
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "driver: work failed; shutdown deadline exceeded"
+                );
             }
             std::panic::resume_unwind(failure);
         }
@@ -3277,16 +4626,22 @@ pub(crate) mod tests {
 
     // Only after a timeout: the first poll did not consume the JoinHandle result.
     async fn reap_before<T>(
-        task: &mut tokio::task::JoinHandle<T>, mark: TaskMark, d: Instant,
+        task: &mut tokio::task::JoinHandle<T>,
+        mark: TaskMark,
+        d: Instant,
     ) -> Option<Result<T, tokio::task::JoinError>> {
-        if Instant::now() >= d { return None; }
+        if Instant::now() >= d {
+            return None;
+        }
         let joined = tokio::time::timeout_at(d.into(), task).await.ok()?;
         mark.reaped();
         Some(joined)
     }
 
     async fn join_driver<T>(
-        task: &mut tokio::task::JoinHandle<T>, mark: TaskMark, clock: &CleanupClock,
+        task: &mut tokio::task::JoinHandle<T>,
+        mark: TaskMark,
+        clock: &CleanupClock,
         kill: impl FnOnce(),
     ) -> T {
         match tokio::time::timeout(SESSION_STOP_WAIT, &mut *task).await {
@@ -3315,7 +4670,9 @@ pub(crate) mod tests {
     fn blocking_driver_timeout_is_not_reaped() {
         struct Alive(Arc<AtomicBool>);
         impl Drop for Alive {
-            fn drop(&mut self) { self.0.store(false, SeqCst); }
+            fn drop(&mut self) {
+                self.0.store(false, SeqCst);
+            }
         }
         run_driven(1, |clock| async move {
             let (mut hub, _) = fixture(false).await;
@@ -3329,7 +4686,10 @@ pub(crate) mod tests {
                 let _guard = guard;
                 started.send(()).is_ok() && wait.recv_timeout(SESSION_STOP_WAIT).is_ok()
             });
-            let running = matches!(tokio::time::timeout(SESSION_STOP_WAIT, ready).await, Ok(Ok(())));
+            let running = matches!(
+                tokio::time::timeout(SESSION_STOP_WAIT, ready).await,
+                Ok(Ok(()))
+            );
             let first = tokio::time::timeout_at(tokio::time::Instant::now(), &mut worker).await;
             if first.is_ok() {
                 mark.reaped();
@@ -3388,21 +4748,36 @@ pub(crate) mod tests {
                 assert_eq!(p.count(Point::ConfigSkipped), 0);
             }).catch_unwind().await;
             let stage_failed = stage.is_err();
-            if stage_failed { c.kill.cancel(); }
+            if stage_failed {
+                c.kill.cancel();
+            }
             let released = release.send(()).is_ok();
-            let driver = AssertUnwindSafe(join_driver(&mut blocker, mark, &clock, || c.kill.cancel()))
-                .catch_unwind().await;
+            let driver =
+                AssertUnwindSafe(join_driver(&mut blocker, mark, &clock, || c.kill.cancel()))
+                    .catch_unwind()
+                    .await;
             let joined = matches!(driver, Ok(true));
             if let Err(failure) = stage {
                 use std::io::Write;
-                let _ = writeln!(std::io::stderr(),
+                let _ = writeln!(
+                    std::io::stderr(),
                     "queued cancellation failed first: driver_failed={} released={released} joined={joined}",
-                    driver.is_err());
+                    driver.is_err()
+                );
                 std::panic::resume_unwind(failure);
             }
-            if let Err(failure) = driver { std::panic::resume_unwind(failure); }
-            assert!(joined && released, "blocking fixture: joined={joined} released={released}");
-            assert!(timeout(SESSION_STOP_WAIT, hub.config_files_lock.lock()).await.is_ok());
+            if let Err(failure) = driver {
+                std::panic::resume_unwind(failure);
+            }
+            assert!(
+                joined && released,
+                "blocking fixture: joined={joined} released={released}"
+            );
+            assert!(
+                timeout(SESSION_STOP_WAIT, hub.config_files_lock.lock())
+                    .await
+                    .is_ok()
+            );
             assert_eq!(p.count(Point::ConfigWait), 1);
             assert_eq!(p.count(Point::ConfigSkipped), 1);
             assert_eq!(p.count(Point::ConfigWork), 0);
@@ -3417,15 +4792,22 @@ pub(crate) mod tests {
         let p = Probe::install(&hub, Some(Point::DbResult));
         let release = Release(p.clone());
         let (c, other) = (hub.add_conn(), hub.add_conn());
-        let mut first = std::pin::pin!(crate::api::attach_socket(&hub, &c, 1, attach_req(&x, true)));
+        let mut first =
+            std::pin::pin!(crate::api::attach_socket(&hub, &c, 1, attach_req(&x, true)));
         p.drive(&mut first, Point::DbResult, 1).await;
         let guard = hub.config_files_lock.lock().await;
         let mut second = std::pin::pin!(async {
             if attach {
-                assert!(crate::api::handle(&hub, &other, attach_req(&x, false)).await.is_ok());
+                assert!(
+                    crate::api::handle(&hub, &other, attach_req(&x, false))
+                        .await
+                        .is_ok()
+                );
                 hub.session(&x.id).expect("live")
             } else {
-                get_or_load(&hub, &x.id).await.unwrap_or_else(|_| panic!("ordinary"))
+                get_or_load(&hub, &x.id)
+                    .await
+                    .unwrap_or_else(|_| panic!("ordinary"))
             }
         });
         p.drive(&mut second, Point::ConfigWait, 1).await;
@@ -3439,7 +4821,9 @@ pub(crate) mod tests {
             assert_eq!(load_refs(&hub, &x.id), Some(1));
         }
         drop(guard);
-        let winner = tokio::time::timeout(SESSION_STOP_WAIT, second).await.expect("winner");
+        let winner = tokio::time::timeout(SESSION_STOP_WAIT, second)
+            .await
+            .expect("winner");
         if cancel_first == Some(false) {
             c.kill.cancel();
             status = futures_util::poll!(&mut first);
@@ -3447,7 +4831,9 @@ pub(crate) mod tests {
         drop(release);
         p.reached(Point::WorkerDone, 3).await;
         if status.is_pending() {
-            let res = tokio::time::timeout(SESSION_STOP_WAIT, first).await.expect("first");
+            let res = tokio::time::timeout(SESSION_STOP_WAIT, first)
+                .await
+                .expect("first");
             assert!(res.is_ok() && cancel_first.is_none());
         } else {
             assert!(matches!(status, std::task::Poll::Ready(Err(_))) && cancel_first.is_some());
@@ -3460,19 +4846,29 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn cancelled_contender_keeps_shared_winner() { contenders(false, Some(true)).await; }
+    async fn cancelled_contender_keeps_shared_winner() {
+        contenders(false, Some(true)).await;
+    }
 
     #[tokio::test]
-    async fn cancelled_contender_keeps_attach() { contenders(true, Some(true)).await; }
+    async fn cancelled_contender_keeps_attach() {
+        contenders(true, Some(true)).await;
+    }
 
     #[tokio::test]
-    async fn cancellation_after_ordinary_winner() { contenders(false, Some(false)).await; }
+    async fn cancellation_after_ordinary_winner() {
+        contenders(false, Some(false)).await;
+    }
 
     #[tokio::test]
-    async fn cancellation_after_attach_winner() { contenders(true, Some(false)).await; }
+    async fn cancellation_after_attach_winner() {
+        contenders(true, Some(false)).await;
+    }
 
     #[tokio::test]
-    async fn live_contenders_share_initialization() { contenders(true, None).await; }
+    async fn live_contenders_share_initialization() {
+        contenders(true, None).await;
+    }
 
     fn run_install_race(attach: bool, cancel: bool) {
         // Unlike the single-slot queue test, A itself occupies a blocking thread
@@ -3496,7 +4892,12 @@ pub(crate) mod tests {
         let p = Probe::install(&hub, Some(Point::Candidate));
         let release = Release(p.clone());
         let check_counts = |loads: usize, installs: usize, other: usize| {
-            for point in [Point::DbResult, Point::ConfigWait, Point::ConfigWork, Point::Candidate] {
+            for point in [
+                Point::DbResult,
+                Point::ConfigWait,
+                Point::ConfigWork,
+                Point::Candidate,
+            ] {
                 assert_eq!(p.count(point), loads);
             }
             assert_eq!(p.count(Point::WorkerDone), 2 * loads);
@@ -3519,7 +4920,12 @@ pub(crate) mod tests {
             assert_eq!(b.lock().watch.contains(&x.id), attach);
             for c in [&a, &b] {
                 assert_eq!(c.attach_slots.available_permits(), 1);
-                assert!(c.out.drain().iter().all(|f| matches!(f, ServerFrame::Sessions { .. })));
+                assert!(
+                    c.out
+                        .drain()
+                        .iter()
+                        .all(|f| matches!(f, ServerFrame::Sessions { .. }))
+                );
             }
             assert_eq!(hub.attach_slots.available_permits(), 4);
         };
@@ -3529,20 +4935,24 @@ pub(crate) mod tests {
         let runtime = tokio::runtime::Handle::current();
         let (h, sid, conn) = (hub.clone(), x.id.clone(), a.clone());
         let mark = hub.task();
-        let mut first = tokio::task::spawn_blocking(move || {
-            runtime.block_on(load_for_attach(&h, &sid, &conn))
-        });
+        let mut first =
+            tokio::task::spawn_blocking(move || runtime.block_on(load_for_attach(&h, &sid, &conn)));
         let stage = AssertUnwindSafe(async {
             p.reached(Point::Candidate, 1).await;
             assert!(hub.session(&x.id).is_none());
             check_counts(1, 0, 0);
             let winner = if attach {
                 let request = crate::api::attach_socket(&hub, &b, 2, attach_req(&x, false));
-                assert!(matches!(timeout(SESSION_STOP_WAIT, request).await, Ok(Ok(()))));
+                assert!(matches!(
+                    timeout(SESSION_STOP_WAIT, request).await,
+                    Ok(Ok(()))
+                ));
                 assert_eq!(b.attach_slots.available_permits(), 0);
                 assert_eq!(hub.attach_slots.available_permits(), 3);
                 let frames = b.out.drain();
-                let mut business = frames.iter().filter(|f| !matches!(f, ServerFrame::Sessions { .. }));
+                let mut business = frames
+                    .iter()
+                    .filter(|f| !matches!(f, ServerFrame::Sessions { .. }));
                 assert!(matches!(business.next(), Some(ServerFrame::Response {
                     id: 2, ok: true, result, error: None, code: None,
                 }) if result["snapshot"]["info"]["id"] == x.id));
@@ -3552,23 +4962,34 @@ pub(crate) mod tests {
                 assert!(business.next().is_none());
                 hub.session(&x.id).expect("registered attach winner")
             } else {
-                timeout(SESSION_STOP_WAIT, get_or_load(&hub, &x.id)).await
-                    .expect("ordinary timeout").unwrap_or_else(|_| panic!("ordinary winner"))
+                timeout(SESSION_STOP_WAIT, get_or_load(&hub, &x.id))
+                    .await
+                    .expect("ordinary timeout")
+                    .unwrap_or_else(|_| panic!("ordinary winner"))
             };
             check_winner(&winner);
             check_counts(2, 1, 0);
             assert!(!first.is_finished());
             winner
-        }).catch_unwind().await;
+        })
+        .catch_unwind()
+        .await;
         // Kill inside the poll already past check_attach, never before Candidate.
         let stage_failed = stage.is_err();
-        if cancel || stage_failed { a.kill.cancel(); }
+        if cancel || stage_failed {
+            a.kill.cancel();
+        }
         drop(release);
         let driver = AssertUnwindSafe(join_driver(&mut first, mark, &clock, || a.kill.cancel()))
-            .catch_unwind().await;
+            .catch_unwind()
+            .await;
         let winner = stage.unwrap_or_else(|failure| {
             use std::io::Write;
-            let _ = writeln!(std::io::stderr(), "winner stage failed first: driver_failed={}", driver.is_err());
+            let _ = writeln!(
+                std::io::stderr(),
+                "winner stage failed first: driver_failed={}",
+                driver.is_err()
+            );
             std::panic::resume_unwind(failure);
         });
         let result = driver.unwrap_or_else(|failure| std::panic::resume_unwind(failure));
@@ -3580,7 +5001,10 @@ pub(crate) mod tests {
         check_counts(2, 1, usize::from(!cancel));
         check_winner(&winner);
         assert!(hub.store.flush().is_ok());
-        let saved = hub.store.load(&x.id).unwrap_or_else(|_| panic!("reopened history"));
+        let saved = hub
+            .store
+            .load(&x.id)
+            .unwrap_or_else(|_| panic!("reopened history"));
         assert!(saved.info.closed_at.is_none() && winner.info().closed_at.is_none());
         assert!(saved.messages.len() == 1 && saved.messages[0].id == x.lock().messages[0].id);
         assert!(saved.messages[0].raw_text() == "keep");
@@ -3589,13 +5013,19 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn install_loser_returns_ordinary_winner() { run_install_race(false, false); }
+    fn install_loser_returns_ordinary_winner() {
+        run_install_race(false, false);
+    }
 
     #[test]
-    fn install_loser_returns_attach_winner() { run_install_race(true, false); }
+    fn install_loser_returns_attach_winner() {
+        run_install_race(true, false);
+    }
 
     #[test]
-    fn killed_install_loser_keeps_attach_winner() { run_install_race(true, true); }
+    fn killed_install_loser_keeps_attach_winner() {
+        run_install_race(true, true);
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn entry_probe_counts_independent_calls() {
@@ -3653,8 +5083,13 @@ pub(crate) mod tests {
         let p = Probe::install(&hub, None);
         let s = if point == "register" { &y } else { &x };
         let req = Request::Attach {
-            session_id: s.id.clone(), foreground: true, limit: None,
-            goal: Some(ref_proto::GoalUpdate { text: Some("goal".into()), files: None }),
+            session_id: s.id.clone(),
+            foreground: true,
+            limit: None,
+            goal: Some(ref_proto::GoalUpdate {
+                text: Some("goal".into()),
+                files: None,
+            }),
         };
         let (h, conn) = (hub.clone(), c.clone());
         let work = crate::hub::tests::paused(point, async move {
@@ -3664,7 +5099,7 @@ pub(crate) mod tests {
             "stop" => hub.shutdown.cancel(),
             "kill" => c.kill.cancel(),
             "role" => c.lock().readonly = true,
-            "accepted" => {},
+            "accepted" => {}
             _ => unreachable!(),
         }
         let accepted = change == "accepted";
@@ -3685,39 +5120,70 @@ pub(crate) mod tests {
             assert!(live.info().goal.is_some() == accepted && live.info().attached == 0);
         }
         let frames = c.out.drain();
-        assert_eq!(frames.iter().filter(|f| matches!(f, ref_proto::ServerFrame::Response { ok: true, .. })).count(), usize::from(accepted));
+        assert_eq!(
+            frames
+                .iter()
+                .filter(|f| matches!(f, ref_proto::ServerFrame::Response { ok: true, .. }))
+                .count(),
+            usize::from(accepted)
+        );
         assert_eq!(hub.attach_slots.available_permits(), 4);
     }
 
     #[tokio::test]
-    async fn attach_install_and_register_cuts() { attach_cut("install", "kill").await; }
+    async fn attach_install_and_register_cuts() {
+        attach_cut("install", "kill").await;
+    }
 
     #[tokio::test]
-    async fn stop_before_install() { attach_cut("install", "stop").await; }
+    async fn stop_before_install() {
+        attach_cut("install", "stop").await;
+    }
 
     #[tokio::test]
-    async fn kill_after_install_finishes_initialization() { attach_cut("installed", "kill").await; }
+    async fn kill_after_install_finishes_initialization() {
+        attach_cut("installed", "kill").await;
+    }
 
     #[tokio::test]
-    async fn stop_before_register() { attach_cut("register", "stop").await; }
+    async fn stop_before_register() {
+        attach_cut("register", "stop").await;
+    }
 
     #[tokio::test]
-    async fn kill_before_register() { attach_cut("register", "kill").await; }
+    async fn kill_before_register() {
+        attach_cut("register", "kill").await;
+    }
 
     #[tokio::test]
-    async fn change_role_before_register() { attach_cut("register", "role").await; }
+    async fn change_role_before_register() {
+        attach_cut("register", "role").await;
+    }
 
     #[tokio::test]
-    async fn disconnect_after_accept_keeps_goal() { attach_cut("register", "accepted").await; }
+    async fn disconnect_after_accept_keeps_goal() {
+        attach_cut("register", "accepted").await;
+    }
 
     fn watcher_errors(c: &Conn) -> Vec<(String, String)> {
         use ref_proto::ServerFrame;
-        c.out.drain().into_iter().filter_map(|f| match f {
-            ServerFrame::Event { session_id, event: SessionEvent::Error { text } } => Some((session_id, text)),
-            ServerFrame::Toast { .. } | ServerFrame::Response { .. } |
-            ServerFrame::Event { event: SessionEvent::Closed, .. } => panic!("unexpected watcher frame"),
-            _ => None,
-        }).collect()
+        c.out
+            .drain()
+            .into_iter()
+            .filter_map(|f| match f {
+                ServerFrame::Event {
+                    session_id,
+                    event: SessionEvent::Error { text },
+                } => Some((session_id, text)),
+                ServerFrame::Toast { .. }
+                | ServerFrame::Response { .. }
+                | ServerFrame::Event {
+                    event: SessionEvent::Closed,
+                    ..
+                } => panic!("unexpected watcher frame"),
+                _ => None,
+            })
+            .collect()
     }
 
     async fn stale_watcher(action: &str, barrier: bool) {
@@ -3735,7 +5201,9 @@ pub(crate) mod tests {
         let release = Release(p.clone());
         let clients = [hub.add_conn(), hub.add_conn(), hub.add_conn()];
         let [full, observer, all] = &clients;
-        for c in &clients { c.lock().hello = true; }
+        for c in &clients {
+            c.lock().hello = true;
+        }
         full.lock().watch.insert(s.id.clone());
         observer.lock().readonly = true;
         observer.lock().watch.insert(s.id.clone());
@@ -3751,18 +5219,25 @@ pub(crate) mod tests {
             }
         };
         check_routes(true);
-        for c in &clients { assert!(watcher_errors(c).is_empty()); }
+        for c in &clients {
+            assert!(watcher_errors(c).is_empty());
+        }
         base.mark_conflict();
         p.reached(Point::WatchReady, 1).await;
         match action {
             "replace" => {
-                assert!(hub.remove_session(&s.id).is_some_and(|old| Arc::ptr_eq(&old, &s)));
+                assert!(
+                    hub.remove_session(&s.id)
+                        .is_some_and(|old| Arc::ptr_eq(&old, &s))
+                );
                 check_routes(false);
                 let replacement = Session::new(s.info(), vec![], Default::default(), false, false);
                 assert!(!Arc::ptr_eq(&replacement, &s));
                 hub.insert_session(replacement.clone());
                 assert!(registered(&hub, &replacement) && !registered(&hub, &s));
-                for c in [full, observer] { assert!(c.lock().watch.insert(s.id.clone())); }
+                for c in [full, observer] {
+                    assert!(c.lock().watch.insert(s.id.clone()));
+                }
             }
             "base" => {
                 s.lock().text_base = TextBase::fresh();
@@ -3772,17 +5247,23 @@ pub(crate) mod tests {
             "closing" => s.lock().closed = true,
             "detach" => {
                 for c in [full, observer] {
-                    let req = Request::Detach { session_id: s.id.clone() };
+                    let req = Request::Detach {
+                        session_id: s.id.clone(),
+                    };
                     assert!(crate::api::handle(&hub, c, req).await.is_ok());
                 }
             }
             _ => unreachable!(),
         }
-        if action != "replace" { assert!(registered(&hub, &s)); }
+        if action != "replace" {
+            assert!(registered(&hub, &s));
+        }
         assert_eq!(Arc::ptr_eq(&s.lock().text_base, &base), action != "base");
         check_routes(action != "detach");
         assert_eq!(p.count(Point::WatchDone), 0);
-        for c in &clients { assert!(watcher_errors(c).is_empty()); }
+        for c in &clients {
+            assert!(watcher_errors(c).is_empty());
+        }
         drop(release);
         p.reached(Point::WatchDone, 1).await;
         assert!(base.conflicted()); // keep even the displaced base alive through WatchDone
@@ -3797,8 +5278,14 @@ pub(crate) mod tests {
                 ("closing", _) | ("detach", 2) => Some(SAVE_CONFLICT),
                 _ => None,
             };
-            let expected: Vec<_> = expected.into_iter().map(|text| (s.id.clone(), text.to_owned())).collect();
-            assert!(errors == expected, "watcher batch mismatch at recipient {i}");
+            let expected: Vec<_> = expected
+                .into_iter()
+                .map(|text| (s.id.clone(), text.to_owned()))
+                .collect();
+            assert!(
+                errors == expected,
+                "watcher batch mismatch at recipient {i}"
+            );
         }
         let weak = Arc::downgrade(&s);
         hub.remove_session(&s.id);
@@ -3808,34 +5295,54 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn stale_conflict_watcher_is_silent() { stale_watcher("replace", false).await; }
+    async fn stale_conflict_watcher_is_silent() {
+        stale_watcher("replace", false).await;
+    }
 
     #[tokio::test]
-    async fn changed_base_is_silent() { stale_watcher("base", false).await; }
+    async fn changed_base_is_silent() {
+        stale_watcher("base", false).await;
+    }
 
     #[tokio::test]
-    async fn stopped_watcher_is_silent() { stale_watcher("stop", false).await; }
+    async fn stopped_watcher_is_silent() {
+        stale_watcher("stop", false).await;
+    }
 
     #[tokio::test]
-    async fn temporary_close_still_warns() { stale_watcher("closing", false).await; }
+    async fn temporary_close_still_warns() {
+        stale_watcher("closing", false).await;
+    }
 
     #[tokio::test]
-    async fn detached_watcher_keeps_watch_all() { stale_watcher("detach", false).await; }
+    async fn detached_watcher_keeps_watch_all() {
+        stale_watcher("detach", false).await;
+    }
 
     #[tokio::test]
-    async fn stale_barrier_watcher_is_silent() { stale_watcher("replace", true).await; }
+    async fn stale_barrier_watcher_is_silent() {
+        stale_watcher("replace", true).await;
+    }
 
     #[tokio::test]
-    async fn changed_barrier_base_is_silent() { stale_watcher("base", true).await; }
+    async fn changed_barrier_base_is_silent() {
+        stale_watcher("base", true).await;
+    }
 
     #[tokio::test]
-    async fn stopped_barrier_watcher_is_silent() { stale_watcher("stop", true).await; }
+    async fn stopped_barrier_watcher_is_silent() {
+        stale_watcher("stop", true).await;
+    }
 
     #[tokio::test]
-    async fn temporary_barrier_close_still_warns() { stale_watcher("closing", true).await; }
+    async fn temporary_barrier_close_still_warns() {
+        stale_watcher("closing", true).await;
+    }
 
     #[tokio::test]
-    async fn detached_barrier_watcher_keeps_watch_all() { stale_watcher("detach", true).await; }
+    async fn detached_barrier_watcher_keeps_watch_all() {
+        stale_watcher("detach", true).await;
+    }
 
     #[tokio::test]
     async fn registration_and_retirement_have_no_unowned_interval() {
@@ -3849,11 +5356,16 @@ pub(crate) mod tests {
         assert!(attach.finish().is_err());
         assert!(a.info().attached == 0 && c.lock().fg.is_empty());
         let d = hub.add_conn();
-        assert!(crate::api::handle(&hub, &d, attach_req(&a, true)).await.is_ok());
+        assert!(
+            crate::api::handle(&hub, &d, attach_req(&a, true))
+                .await
+                .is_ok()
+        );
         let edit = hub.update.session_edit().unwrap_or_else(|_| panic!("edit"));
         assert!(close_peer_in_edit(&hub, &a, &edit).await.is_err());
         let (h, s) = (hub.clone(), a.clone());
-        let close = crate::hub::tests::paused("retiring", async move { close_session(&h, &s).await });
+        let close =
+            crate::hub::tests::paused("retiring", async move { close_session(&h, &s).await });
         assert!(hub.loadable_session(&a.id).is_err() && registered(&hub, &a));
         assert!(a.state.try_lock().is_err() && d.lock().fg.contains(&a.id));
         close.finish();
@@ -3880,8 +5392,20 @@ pub(crate) mod tests {
         let raced = handle(&hub, &new, attach_req(&a, true)).await;
         closing.finish();
         for (c, count) in [(&fg, 1), (&watch, 1), (&new, 0), (&all, 1), (&idle, 0)] {
-            assert_eq!(c.out.drain().iter().filter(|f| matches!(f,
-                ServerFrame::Event { event: SessionEvent::Closed, .. })).count(), count);
+            assert_eq!(
+                c.out
+                    .drain()
+                    .iter()
+                    .filter(|f| matches!(
+                        f,
+                        ServerFrame::Event {
+                            event: SessionEvent::Closed,
+                            ..
+                        }
+                    ))
+                    .count(),
+                count
+            );
         }
         if raced.is_err() {
             assert!(handle(&hub, &new, attach_req(&a, true)).await.is_ok());
@@ -3901,17 +5425,34 @@ pub(crate) mod tests {
             hub.emit(&b.id, SessionEvent::Queue { messages: vec![] });
         }
         for (c, count) in [(&fg, 0), (&watch, 2), (&new, 2), (&all, 2), (&idle, 0)] {
-            assert_eq!(c.out.drain().iter().filter(|f| matches!(f, ServerFrame::Event {
-                event: SessionEvent::Message { .. } | SessionEvent::Queue { .. }, .. })).count(), count);
+            assert_eq!(
+                c.out
+                    .drain()
+                    .iter()
+                    .filter(|f| matches!(
+                        f,
+                        ServerFrame::Event {
+                            event: SessionEvent::Message { .. } | SessionEvent::Queue { .. },
+                            ..
+                        }
+                    ))
+                    .count(),
+                count
+            );
         }
         for _ in 0..2 {
-            let req = Request::Detach { session_id: b.id.clone() };
+            let req = Request::Detach {
+                session_id: b.id.clone(),
+            };
             assert!(handle(&hub, &watch, req).await.is_ok());
             assert_eq!(b.info().attached, 1);
         }
         close_session(&hub, &b).await;
         assert!(handle(&hub, &new, attach_req(&a, true)).await.is_ok());
-        assert_eq!(hub.session(&a.id).expect("second reopen").info().attached, 1);
+        assert_eq!(
+            hub.session(&a.id).expect("second reopen").info().attached,
+            1
+        );
     }
 
     #[tokio::test]
@@ -3928,19 +5469,32 @@ pub(crate) mod tests {
                     if point == "disconnect" {
                         h.remove_conn(old.id);
                     } else {
-                        assert!(handle(&h, &old, Request::Detach { session_id }).await.is_ok());
+                        assert!(
+                            handle(&h, &old, Request::Detach { session_id })
+                                .await
+                                .is_ok()
+                        );
                     }
                 })
             };
             close_session(&hub, &a).await;
-            let d = if point == "disconnect" { hub.add_conn() } else { c.clone() };
+            let d = if point == "disconnect" {
+                hub.add_conn()
+            } else {
+                c.clone()
+            };
             d.lock().hello = true;
             assert!(handle(&hub, &d, attach_req(&a, true)).await.is_ok());
             d.out.drain();
             late.finish();
             assert!(d.lock().fg.contains(&a.id));
             assert_eq!(hub.session(&a.id).expect("replacement").info().attached, 1);
-            assert!(!d.out.drain().iter().any(|f| matches!(f, ref_proto::ServerFrame::Event { .. })));
+            assert!(
+                !d.out
+                    .drain()
+                    .iter()
+                    .any(|f| matches!(f, ref_proto::ServerFrame::Event { .. }))
+            );
             hub.remove_conn(d.id);
             hub.remove_conn(d.id);
             assert_eq!(hub.session(&a.id).expect("replacement").info().attached, 0);
@@ -3997,9 +5551,13 @@ pub(crate) mod tests {
         let during = hub.load_ticket(&s.id).unwrap_or_else(|_| panic!("ticket"));
         drop(deleting);
         assert!(hub.install_loaded(s.clone(), &during).is_err());
-        let reopened = get_or_load(&hub, &s.id).await.unwrap_or_else(|_| panic!("load"));
+        let reopened = get_or_load(&hub, &s.id)
+            .await
+            .unwrap_or_else(|_| panic!("load"));
         assert!(!Arc::ptr_eq(&s, &reopened));
-        let winner = hub.install_loaded(s.clone(), &stale).unwrap_or_else(|_| panic!("winner"));
+        let winner = hub
+            .install_loaded(s.clone(), &stale)
+            .unwrap_or_else(|_| panic!("winner"));
         assert!(Arc::ptr_eq(&winner, &reopened));
         assert!(!persist_locked(&hub, &s, &s.lock(), true));
         assert!(persist_locked(&hub, &reopened, &reopened.lock(), true));
@@ -4026,12 +5584,22 @@ pub(crate) mod tests {
     // These fixtures have no prefix or handoff. Keep both segments independent
     // of the writer's snapshot and of the database being checked.
     fn freeze_rows(st: &SessionState) -> Option<Frozen> {
-        if st.window_start_seq != 0 || st.handoff_queue.is_some() || st.history_barrier
-            || st.dup_anchor.is_some() { return None; }
+        if st.window_start_seq != 0
+            || st.handoff_queue.is_some()
+            || st.history_barrier
+            || st.dup_anchor.is_some()
+        {
+            return None;
+        }
         let mut ids = std::collections::HashSet::new();
         for m in st.messages.iter().chain(&st.queue) {
-            if m.id.is_empty() || !ids.insert(&m.id) || m.role != ref_proto::Role::User
-                || !matches!(m.parts.as_slice(), [ref_proto::Part::Text { .. }]) { return None; }
+            if m.id.is_empty()
+                || !ids.insert(&m.id)
+                || m.role != ref_proto::Role::User
+                || !matches!(m.parts.as_slice(), [ref_proto::Part::Text { .. }])
+            {
+                return None;
+            }
         }
         let mut info = st.info.clone();
         info.live = false;
@@ -4039,8 +5607,11 @@ pub(crate) mod tests {
         info.status = SessionStatus::Idle;
         info.busy_since = None;
         Some(Frozen {
-            info, reported: st.reported, context_notice: st.context_notice,
-            model_explicit: st.model_explicit, messages: st.messages.clone(),
+            info,
+            reported: st.reported,
+            context_notice: st.context_notice,
+            model_explicit: st.model_explicit,
+            messages: st.messages.clone(),
             queue: st.queue.iter().cloned().collect(),
         })
     }
@@ -4048,10 +5619,15 @@ pub(crate) mod tests {
     fn stimulus(st: &SessionState, sid: &str, body: &[&str], queue: &[&str]) -> Option<Frozen> {
         let f = freeze_rows(st)?;
         let segment = |items: &[ref_proto::Message], names: &[&str]| {
-            items.len() == names.len() && items.iter().zip(names).all(|(m, &name)| {
-                let source = if name == "tail" { MessageSource::Reminder } else { MessageSource::Human };
-                m.source == source && m.raw_text() == name
-            })
+            items.len() == names.len()
+                && items.iter().zip(names).all(|(m, &name)| {
+                    let source = if name == "tail" {
+                        MessageSource::Reminder
+                    } else {
+                        MessageSource::Human
+                    };
+                    m.source == source && m.raw_text() == name
+                })
         };
         (f.info.id == sid && segment(&f.messages, body) && segment(&f.queue, queue)).then_some(f)
     }
@@ -4059,35 +5635,75 @@ pub(crate) mod tests {
     fn memory_matches(st: &SessionState, f: &Frozen, drained: bool) -> bool {
         let m = f.messages.len();
         let q = f.queue.len();
-        st.run.is_none() && st.handoff_queue.is_none() && st.info.id == f.info.id
+        st.run.is_none()
+            && st.handoff_queue.is_none()
+            && st.info.id == f.info.id
             && st.messages.len() == if drained { m + q } else { m }
             && st.queue.len() == if drained { 0 } else { q }
-            && st.messages.iter().chain(&st.queue).zip(f.messages.iter().chain(&f.queue))
+            && st
+                .messages
+                .iter()
+                .chain(&st.queue)
+                .zip(f.messages.iter().chain(&f.queue))
                 .all(|(a, b)| crate::session::same_handoff_message(a, b))
     }
 
     fn message_row(seq: usize, m: &ref_proto::Message) -> Vec<rusqlite::types::Value> {
         let meta = ref_proto::compute_layout_meta(seq as u64, m);
-        vec![(seq as i64).into(), m.id.clone().into(), m.time.into(),
-            serde_json::to_string(m).unwrap_or_else(|_| panic!("message encoding")).into(),
-            serde_json::to_string(&meta).unwrap_or_else(|_| panic!("layout encoding")).into()]
+        vec![
+            (seq as i64).into(),
+            m.id.clone().into(),
+            m.time.into(),
+            serde_json::to_string(m)
+                .unwrap_or_else(|_| panic!("message encoding"))
+                .into(),
+            serde_json::to_string(&meta)
+                .unwrap_or_else(|_| panic!("layout encoding"))
+                .into(),
+        ]
     }
 
     fn matches_rows(actual: &[Vec<rusqlite::types::Value>], want: &Frozen) -> bool {
         use rusqlite::types::Value as V;
         let n = want.messages.len();
-        if actual.len() != 1 + n + want.queue.len() || actual[0].len() != 12 { return false; }
+        if actual.len() != 1 + n + want.queue.len() || actual[0].len() != 12 {
+            return false;
+        }
         let i = &want.info;
         let extra = serde_json::json!({"reported":want.reported, "context_notice":want.context_notice,
             "model_explicit":want.model_explicit});
-        let V::Text(raw) = &actual[0][7] else { return false; };
-        if !serde_json::from_str::<serde_json::Value>(raw).is_ok_and(|v| v == extra) { return false; }
-        if actual[0] != vec![V::Text(i.id.clone()), serde_json::to_string(i).unwrap_or_else(|_| panic!("info encoding")).into(),
-            i.cwd.clone().into(), i.title.clone().into(), i.name.clone().into(), i.created_at.into(),
-            i.updated_at.into(), raw.clone().into(), i.parent.clone().into(), i.pinned_at.into(),
-            i.closed_at.into(), V::Null] { return false; }
+        let V::Text(raw) = &actual[0][7] else {
+            return false;
+        };
+        if !serde_json::from_str::<serde_json::Value>(raw).is_ok_and(|v| v == extra) {
+            return false;
+        }
+        if actual[0]
+            != vec![
+                V::Text(i.id.clone()),
+                serde_json::to_string(i)
+                    .unwrap_or_else(|_| panic!("info encoding"))
+                    .into(),
+                i.cwd.clone().into(),
+                i.title.clone().into(),
+                i.name.clone().into(),
+                i.created_at.into(),
+                i.updated_at.into(),
+                raw.clone().into(),
+                i.parent.clone().into(),
+                i.pinned_at.into(),
+                i.closed_at.into(),
+                V::Null,
+            ]
+        {
+            return false;
+        }
         actual[1..].iter().enumerate().all(|(idx, row)| {
-            let item = if idx < n { &want.messages[idx] } else { &want.queue[idx - n] };
+            let item = if idx < n {
+                &want.messages[idx]
+            } else {
+                &want.queue[idx - n]
+            };
             row.len() == 5 && *row == message_row(idx, item)
         })
     }
@@ -4114,23 +5730,33 @@ pub(crate) mod tests {
 
     use final_probe::Gate;
 
-    fn drive_final<T, F: Future<Output = T>>(run: impl FnOnce(Arc<CleanupClock>) -> F) -> Result<T, ()> {
+    fn drive_final<T, F: Future<Output = T>>(
+        run: impl FnOnce(Arc<CleanupClock>) -> F,
+    ) -> Result<T, ()> {
         let mut result = None;
         let out = &mut result;
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            run_driven(4, |clock| async move { *out = Some(run(clock).await); });
-        })).map_err(|_| ())?;
+            run_driven(4, |clock| async move {
+                *out = Some(run(clock).await);
+            });
+        }))
+        .map_err(|_| ())?;
         result.ok_or(())
     }
 
     // No JoinHandle is available for these product jobs. Install before
     // PendingDb so an unobserved return vetoes deletion *after* close_db
     // has cleared its own busy bit, including on cancellation/unwind.
-    struct RetainOnLoss<'a> { busy: &'a AtomicBool, pending: bool }
+    struct RetainOnLoss<'a> {
+        busy: &'a AtomicBool,
+        pending: bool,
+    }
 
     impl Drop for RetainOnLoss<'_> {
         fn drop(&mut self) {
-            if self.pending { self.busy.store(true, SeqCst); }
+            if self.pending {
+                self.busy.store(true, SeqCst);
+            }
         }
     }
 
@@ -4139,7 +5765,12 @@ pub(crate) mod tests {
     }
 
     #[derive(Debug, PartialEq, Eq)]
-    enum DiskClass { Old, New, Other, Unread }
+    enum DiskClass {
+        Old,
+        New,
+        Other,
+        Unread,
+    }
 
     #[derive(Debug, Default)]
     struct BudgetSide {
@@ -4176,7 +5807,9 @@ pub(crate) mod tests {
 
     impl BudgetRun {
         fn record(&mut self, ok: bool, stage: &'static str) -> bool {
-            if !ok { self.first.get_or_insert(stage); }
+            if !ok {
+                self.first.get_or_insert(stage);
+            }
             ok
         }
 
@@ -4195,23 +5828,38 @@ pub(crate) mod tests {
     }
 
     struct SaveProbes {
-        queued: Gate, started: Gate, answered: Gate, received: Gate, skipped: Gate,
-        commits: Gate, live: Gate,
+        queued: Gate,
+        started: Gate,
+        answered: Gate,
+        received: Gate,
+        skipped: Gate,
+        commits: Gate,
+        live: Gate,
     }
 
     impl SaveProbes {
         fn new(path: &Path, sid: &str) -> Self {
             let probe = |point| arm(path, sid, point);
             Self {
-                queued: probe(FP::CheckedQueued), started: probe(FP::CheckedStart),
-                answered: probe(FP::Answered), received: probe(FP::Received),
-                skipped: probe(FP::Skipped), commits: probe(FP::Committed), live: probe(FP::LiveStart),
+                queued: probe(FP::CheckedQueued),
+                started: probe(FP::CheckedStart),
+                answered: probe(FP::Answered),
+                received: probe(FP::Received),
+                skipped: probe(FP::Skipped),
+                commits: probe(FP::Committed),
+                live: probe(FP::LiveStart),
             }
         }
 
         fn counts(&self) -> [usize; 6] {
-            [self.queued.count(), self.started.count(), self.answered.count(),
-                self.received.count(), self.skipped.count(), self.commits.count()]
+            [
+                self.queued.count(),
+                self.started.count(),
+                self.answered.count(),
+                self.received.count(),
+                self.skipped.count(),
+                self.commits.count(),
+            ]
         }
     }
 
@@ -4234,27 +5882,46 @@ pub(crate) mod tests {
             let f = stimulus(&st, &x.id, &["old"], &[])?;
             persist_locked(hub, x, &st, false).then_some(f)
         });
-        let lease = hub.store.reference_lease().is_ok_and(|shared| shared != r.text);
-        if !r.record(lease, "lease") { return; }
-        let mut retain = RetainOnLoss { busy: &hub.owner.busy, pending: false };
-        let mut connection = PendingDb { hub, db: Some(hub.connect()) };
+        let lease = hub
+            .store
+            .reference_lease()
+            .is_ok_and(|shared| shared != r.text);
+        if !r.record(lease, "lease") {
+            return;
+        }
+        let mut retain = RetainOnLoss {
+            busy: &hub.owner.busy,
+            pending: false,
+        };
+        let mut connection = PendingDb {
+            hub,
+            db: Some(hub.connect()),
+        };
         let db = connection.db.as_mut().unwrap();
         let before = pair.each_ref().map(|x| read_rows(db, &x.id));
         for i in 0..2 {
-            let valid = before[i].as_ref().zip(old[i].as_ref()).is_some_and(|(a, f)| matches_rows(a, f))
+            let valid = before[i]
+                .as_ref()
+                .zip(old[i].as_ref())
+                .is_some_and(|(a, f)| matches_rows(a, f))
                 && !bases[i].conflicted();
             r.sides[i].before = Some(valid);
             r.record(valid, "old");
         }
-        if r.first.is_some() { return; }
+        if r.first.is_some() {
+            return;
+        }
         let idle_want = {
             let mut st = idle.lock();
             for body in ["idle", "idle two"] {
-                st.queue.push_back(user_message(MessageSource::Human, body.into(), vec![]));
+                st.queue
+                    .push_back(user_message(MessageSource::Human, body.into(), vec![]));
             }
             stimulus(&st, &idle.id, &["old"], &["idle", "idle two"])
         };
-        if !r.record(idle_want.is_some(), "idle") { return; }
+        if !r.record(idle_want.is_some(), "idle") {
+            return;
+        }
         let draft = Arc::new(OnceLock::new());
         let send = draft.clone();
         let mut main_want = None;
@@ -4265,7 +5932,8 @@ pub(crate) mod tests {
         let saves = pair.each_ref().map(|x| SaveProbes::new(path, &x.id));
         let barrier = BarrierProbes::new(path, false);
         // Drop also rolls back on unwind. No synchronous Store calls under B.
-        let Ok(lock) = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) else {
+        let Ok(lock) = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        else {
             r.record(false, "lock");
             return;
         };
@@ -4277,18 +5945,22 @@ pub(crate) mod tests {
         let started = crate::engine::start_custom_run(hub, s, move |h, x, cancel| async move {
             cancel.cancelled().await;
             let _ = abort.send(());
-            if stop.await.is_err() { return; }
+            if stop.await.is_err() {
+                return;
+            }
             {
                 let mut st = x.lock();
                 st.push_message(user_message(MessageSource::Human, "new".into(), vec![]));
-                st.queue.push_back(user_message(MessageSource::Reminder, "tail".into(), vec![]));
+                st.queue
+                    .push_back(user_message(MessageSource::Reminder, "tail".into(), vec![]));
                 if let Some(f) = stimulus(&st, &x.id, &["old", "new"], &["tail"]) {
                     let _ = send.set(f);
                 }
             }
             persist(&h, &x);
             let _ = finish.await;
-        }).is_ok();
+        })
+        .is_ok();
         if !r.record(started, "custom") {
             r.rollback = lock.rollback().is_ok();
             retain.pending = !r.rollback;
@@ -4300,24 +5972,40 @@ pub(crate) mod tests {
             // Failed handshakes disconnect BOTH senders and still roll back.
             let sequence = async {
                 let limit = entered + SESSION_STOP_WAIT;
-                if !settled.seen_before(1, limit).await { return Err("settled"); }
+                if !settled.seen_before(1, limit).await {
+                    return Err("settled");
+                }
                 let t = settled.at();
                 let stop_at = (t + SHUTDOWN_WAIT).min(limit);
-                if !matches!(tokio::time::timeout_at(stop_at.into(), aborted).await, Ok(Ok(())))
-                    || !waiting.seen_before(1, stop_at).await { return Err("abort"); }
+                if !matches!(
+                    tokio::time::timeout_at(stop_at.into(), aborted).await,
+                    Ok(Ok(()))
+                ) || !waiting.seen_before(1, stop_at).await
+                {
+                    return Err("abort");
+                }
                 let target = t + Duration::from_millis(4500);
                 tokio::time::sleep_until(target.into()).await;
-                if Instant::now() >= stop_at || release.send(()).is_err() { return Err("release"); }
+                if Instant::now() >= stop_at || release.send(()).is_err() {
+                    return Err("release");
+                }
                 if !saves[0].live.seen_before(1, stop_at).await || go.send(()).is_err() {
                     return Err("live");
                 }
                 for p in &saves {
-                    if !p.queued.seen_before(1, stop_at).await { return Err("queue"); }
+                    if !p.queued.seen_before(1, stop_at).await {
+                        return Err("queue");
+                    }
                 }
                 let live = saves[0].live.at();
                 r.live = live.checked_duration_since(t);
-                if waiting.at() > live || live < target || live > saves[0].queued.at()
-                    || saves[0].queued.at() > saves[1].queued.at() { return Err("sequence"); }
+                if waiting.at() > live
+                    || live < target
+                    || live > saves[0].queued.at()
+                    || saves[0].queued.at() > saves[1].queued.at()
+                {
+                    return Err("sequence");
+                }
                 for (i, base) in bases.iter().enumerate() {
                     let conflict = base.conflicted();
                     r.sides[i].at_queue_conflict = Some(conflict);
@@ -4326,26 +6014,33 @@ pub(crate) mod tests {
                 {
                     let st = s.lock();
                     if let Some(mut f) = draft.get().cloned()
-                        && memory_matches(&st, &f, true) && Arc::ptr_eq(&bases[0], &st.text_base)
+                        && memory_matches(&st, &f, true)
+                        && Arc::ptr_eq(&bases[0], &st.text_base)
                     {
                         f.info.updated_at = st.info.updated_at;
                         main_want = Some(f);
                     }
                 }
-                r.fixture = main_want.is_some() && idle_want.as_ref().is_some_and(|f| {
-                    let st = idle.lock();
-                    memory_matches(&st, f, false) && Arc::ptr_eq(&bases[1], &st.text_base)
-                });
+                r.fixture = main_want.is_some()
+                    && idle_want.as_ref().is_some_and(|f| {
+                        let st = idle.lock();
+                        memory_matches(&st, f, false) && Arc::ptr_eq(&bases[1], &st.text_base)
+                    });
                 r.record(r.fixture, "frozen");
                 tokio::time::sleep_until((t + Duration::from_millis(5500)).into()).await;
                 Ok((t, live))
-            }.await;
+            }
+            .await;
             if let Err(stage) = sequence {
                 r.record(false, stage);
                 let _ = clock.deadline();
             }
             for i in 0..2 {
-                let early = (bases[i].conflicted(), saves[i].commits.count(), saves[i].received.count());
+                let early = (
+                    bases[i].conflicted(),
+                    saves[i].commits.count(),
+                    saves[i].received.count(),
+                );
                 r.sides[i].early = Some(early);
                 r.record(early == (false, 0, 0), "early");
             }
@@ -4355,7 +6050,8 @@ pub(crate) mod tests {
             r.record(r.rollback, "rollback");
             if let Ok((t, live)) = sequence {
                 r.unlock = Some((unlock - t, unlocked - t));
-                r.timing = unlock >= t + Duration::from_millis(5500) && unlocked - live < SHUTDOWN_WAIT;
+                r.timing =
+                    unlock >= t + Duration::from_millis(5500) && unlocked - live < SHUTDOWN_WAIT;
                 r.record(r.timing, "lock window");
             }
         };
@@ -4363,15 +6059,23 @@ pub(crate) mod tests {
         let d = clock.deadline();
         r.rollback &= db.is_autocommit();
         r.record(r.rollback, "transaction");
-        let idle_run = matches!(tokio::time::timeout_at(d.into(),
-            crate::engine::wait_idle(s, d.saturating_duration_since(Instant::now()))).await, Ok(true));
+        let idle_run = matches!(
+            tokio::time::timeout_at(
+                d.into(),
+                crate::engine::wait_idle(s, d.saturating_duration_since(Instant::now()))
+            )
+            .await,
+            Ok(true)
+        );
         // A missing confirmation must not suppress either final read. Only
         // missing execution/retirement evidence prevents further business I/O.
         let returned = barrier.returned.seen_before(1, d).await;
         r.returned = Some(barrier.returned.count());
         r.ended = idle_run && returned && Instant::now() < d;
         r.record(r.ended, "return");
-        if !r.rollback || !r.ended { return; }
+        if !r.rollback || !r.ended {
+            return;
+        }
         retain.pending = false;
         r.fence = final_probe::fence(&hub.store, &s.id, d).ok();
         r.record(r.fence == Some(true), "fence");
@@ -4379,8 +6083,11 @@ pub(crate) mod tests {
         for i in 0..2 {
             let st = pair[i].lock();
             let conflict = bases[i].conflicted();
-            let memory = Arc::ptr_eq(&bases[i], &st.text_base) && registered(hub, &pair[i])
-                && wants[i].as_ref().is_some_and(|f| memory_matches(&st, f, i == 0));
+            let memory = Arc::ptr_eq(&bases[i], &st.text_base)
+                && registered(hub, &pair[i])
+                && wants[i]
+                    .as_ref()
+                    .is_some_and(|f| memory_matches(&st, f, i == 0));
             drop(st);
             let counts = saves[i].counts();
             let live = saves[i].live.count();
@@ -4390,30 +6097,46 @@ pub(crate) mod tests {
             side.conflict = Some(conflict);
             side.memory = Some(memory);
             r.record(!conflict && memory, "memory");
-            r.record(matches!(counts, [1, 1, 1, 1, 0, n] if n > 0 && (i == 0 || n == 1))
-                && (live > 0) == (i == 0), "receipts");
+            r.record(
+                matches!(counts, [1, 1, 1, 1, 0, n] if n > 0 && (i == 0 || n == 1))
+                    && (live > 0) == (i == 0),
+                "receipts",
+            );
         }
         r.barriers = Some(barrier.counts());
-        r.record(r.barriers == Some([1, 1, 1]) && barrier.returned.count() == 1
-            && barrier.waiting.count() == 1, "barrier");
+        r.record(
+            r.barriers == Some([1, 1, 1])
+                && barrier.returned.count() == 1
+                && barrier.waiting.count() == 1,
+            "barrier",
+        );
         let end = stamp(&barrier.flushed);
         r.elapsed = end.and_then(|at| at.checked_duration_since(entered));
-        r.order = start.count() == 1 && settled.count() == 1 && waiting.count() == 1
+        r.order = start.count() == 1
+            && settled.count() == 1
+            && waiting.count() == 1
             && barrier.after_checked(&saves[1].queued, entered + SHUTDOWN_TIMEOUT)
             && matches!((stamp(&saves[0].commits), stamp(&saves[0].received),
                 stamp(&saves[1].received), end, stamp(&start)),
                 (Some(c), Some(a), Some(b), Some(f), Some(t)) if c <= a && a <= b && b <= f
                     && entered <= t && f < entered + SHUTDOWN_TIMEOUT);
         r.record(r.order, "order");
-        if r.fence.is_none() { return; }
+        if r.fence.is_none() {
+            return;
+        }
         for i in 0..2 {
             let class = match read_rows(db, &pair[i].id) {
                 None => DiskClass::Unread,
                 Some(rows) if before[i].as_ref() == Some(&rows) => DiskClass::Old,
-                Some(rows) if wants[i].as_ref().is_some_and(|f| matches_rows(&rows, f)) => DiskClass::New,
+                Some(rows) if wants[i].as_ref().is_some_and(|f| matches_rows(&rows, f)) => {
+                    DiskClass::New
+                }
                 Some(_) => DiskClass::Other,
             };
-            r.record(class == DiskClass::New, if i == 0 { "main rows" } else { "idle rows" });
+            r.record(
+                class == DiskClass::New,
+                if i == 0 { "main rows" } else { "idle rows" },
+            );
             r.sides[i].disk = Some(class);
         }
     }
@@ -4421,10 +6144,14 @@ pub(crate) mod tests {
     async fn budget_run(text: bool, clock: Arc<CleanupClock>) -> BudgetRun {
         let (mut hub, _) = fixture(text).await;
         hub.owner.clock = clock.clone();
-        let mut report = BudgetRun { text, ..Default::default() };
+        let mut report = BudgetRun {
+            text,
+            ..Default::default()
+        };
         use futures_util::FutureExt;
         let observed = std::panic::AssertUnwindSafe(budget_case(&hub, &mut report, &clock))
-            .catch_unwind().await;
+            .catch_unwind()
+            .await;
         report.record(observed.is_ok(), "observation panic");
         let FixtureHub { inner, mut owner } = hub;
         drop(inner);
@@ -4435,9 +6162,14 @@ pub(crate) mod tests {
 
     fn collect_budget(text: bool) -> BudgetRun {
         // Preserve the completed report even if bounded runtime shutdown fails.
-        let mut report = BudgetRun { text, ..Default::default() };
+        let mut report = BudgetRun {
+            text,
+            ..Default::default()
+        };
         let out = &mut report;
-        let driver = drive_final(|clock| async move { *out = budget_run(text, clock).await; });
+        let driver = drive_final(|clock| async move {
+            *out = budget_run(text, clock).await;
+        });
         report.driver = driver.is_ok();
         report.record(report.driver, "driver");
         report
@@ -4448,28 +6180,43 @@ pub(crate) mod tests {
         let shared = collect_budget(false);
         let text = if shared.driver && shared.cleanup {
             Some(collect_budget(true))
-        } else { None }; // Unsafe isolation or an outstanding job: stop, never retry.
+        } else {
+            None
+        }; // Unsafe isolation or an outstanding job: stop, never retry.
         let a = shared.passed(false);
         let b = text.as_ref().is_some_and(|r| r.passed(true));
         assert!(a && b, "Shared={shared:?} TextOnly={text:?}");
     }
 
     struct BarrierProbes {
-        sent: Gate, dispatched: Gate, flushed: Gate, waiting: Gate, returned: Gate,
+        sent: Gate,
+        dispatched: Gate,
+        flushed: Gate,
+        waiting: Gate,
+        returned: Gate,
     }
 
     impl BarrierProbes {
         fn new(path: &Path, hold: bool) -> Self {
             Self {
                 sent: arm(path, "", FP::FlushQueued),
-                dispatched: if hold { pause(path, "", FP::Flush) } else { arm(path, "", FP::Flush) },
-                flushed: arm(path, "", FP::Flushed), waiting: arm(path, "", FP::AwaitBarrier),
+                dispatched: if hold {
+                    pause(path, "", FP::Flush)
+                } else {
+                    arm(path, "", FP::Flush)
+                },
+                flushed: arm(path, "", FP::Flushed),
+                waiting: arm(path, "", FP::AwaitBarrier),
                 returned: arm(path, "", FP::WorkerReturned),
             }
         }
 
         fn counts(&self) -> [usize; 3] {
-            [self.sent.count(), self.dispatched.count(), self.flushed.count()]
+            [
+                self.sent.count(),
+                self.dispatched.count(),
+                self.flushed.count(),
+            ]
         }
 
         fn after_checked(&self, last: &Gate, d: Instant) -> bool {
@@ -4479,36 +6226,56 @@ pub(crate) mod tests {
         // Before the deadline bracket is early; inside it we cannot prove
         // expiry. The 250 ms observation window never goes to wait_final.
         async fn held_return(&self, blocked: &Gate, low: Instant, high: Instant) -> bool {
-            let Some(at) = stamp(blocked) else { return false; };
+            let Some(at) = stamp(blocked) else {
+                return false;
+            };
             let until = (high + Duration::from_millis(250)).min(at + Duration::from_secs(22));
             let seen = self.returned.seen_before(1, until).await;
             let Some(end) = stamp(&self.returned) else {
                 eprintln!("shutdown: missing return");
                 return false;
             };
-            if end < low { eprintln!("shutdown: early return"); return false; }
-            if end < high { eprintln!("shutdown: ambiguous expiry"); return false; }
-            if !seen || end >= until { eprintln!("shutdown: late or duplicate return"); return false; }
+            if end < low {
+                eprintln!("shutdown: early return");
+                return false;
+            }
+            if end < high {
+                eprintln!("shutdown: ambiguous expiry");
+                return false;
+            }
+            if !seen || end >= until {
+                eprintln!("shutdown: late or duplicate return");
+                return false;
+            }
             blocked.count() == 1 && blocked.reached(Duration::ZERO)
         }
 
         async fn release_and_drain(
-            &self, hub: &FixtureHub, blocked: &Gate, sid: &str, observed: bool,
+            &self,
+            hub: &FixtureHub,
+            blocked: &Gate,
+            sid: &str,
+            observed: bool,
             retain: &mut RetainOnLoss<'_>,
         ) -> Option<bool> {
             let d = hub.owner.clock.deadline();
             blocked.release();
             // A late return only makes retirement safe. Never use it to
             // recover a missing held-gate result, or as permission to read.
-            if !self.returned.seen_before(1, d).await { return None; }
+            if !self.returned.seen_before(1, d).await {
+                return None;
+            }
             retain.pending = false;
-            if !observed { return None; }
+            if !observed {
+                return None;
+            }
             final_probe::fence(&hub.store, sid, d).ok()
         }
     }
 
     fn entered_wait(gate: &Gate, deadline: Instant) -> bool {
-        gate.count() == 1 && gate.reached(Duration::ZERO)
+        gate.count() == 1
+            && gate.reached(Duration::ZERO)
             && gate.at() + Duration::from_millis(10) < deadline
     }
 
@@ -4516,14 +6283,20 @@ pub(crate) mod tests {
         let (mut hub, _) = fixture(false).await;
         hub.owner.clock = clock;
         new_live(&hub).await;
-        if hub.store.reference_lease() != Ok(true) { return false; }
-        let Ok(pair) = <[_; 2]>::try_from(hub.sessions()) else { return false; };
+        if hub.store.reference_lease() != Ok(true) {
+            return false;
+        }
+        let Ok(pair) = <[_; 2]>::try_from(hub.sessions()) else {
+            return false;
+        };
         let bases = pair.each_ref().map(|x| {
             let mut st = x.lock();
             st.force_persist = true;
             st.text_base.clone()
         });
-        if bases.iter().any(|b| b.conflicted()) { return false; }
+        if bases.iter().any(|b| b.conflicted()) {
+            return false;
+        }
         let path = &hub.store.path;
         let saves = pair.each_ref().map(|x| SaveProbes::new(path, &x.id));
         let waits = pair.each_ref().map(|x| arm(path, &x.id, FP::AwaitSave));
@@ -4531,58 +6304,88 @@ pub(crate) mod tests {
         let barrier = BarrierProbes::new(path, only_flush);
         let answer = (!only_flush).then(|| pause(path, second, FP::BeforeAnswer));
         let blocked = answer.as_ref().unwrap_or(&barrier.dispatched);
-        let mut retain = RetainOnLoss { busy: &hub.owner.busy, pending: true };
+        let mut retain = RetainOnLoss {
+            busy: &hub.owner.busy,
+            pending: true,
+        };
         hub.shutdown.cancel();
-        let mut guard = FinalGuard { phase: FinalPhase::Freeze, slots: vec![] };
+        let mut guard = FinalGuard {
+            phase: FinalPhase::Freeze,
+            slots: vec![],
+        };
         let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
-        let _ = tokio::time::timeout_at(deadline, shutdown_all_until(&hub, deadline, &mut guard)).await;
+        let _ =
+            tokio::time::timeout_at(deadline, shutdown_all_until(&hub, deadline, &mut guard)).await;
         let d = deadline.into_std();
         let due = Instant::now() >= d && guard.phase == FinalPhase::Receipts;
         let slots = guard.slots.clone();
-        let bound = slots.len() == 2 && slots.iter().enumerate().all(|(i, slot)| {
-            Arc::ptr_eq(&slot.base, &bases[i]) && slot.probe.1 == pair[i].id && slot.force
-        });
+        let bound = slots.len() == 2
+            && slots.iter().enumerate().all(|(i, slot)| {
+                Arc::ptr_eq(&slot.base, &bases[i]) && slot.probe.1 == pair[i].id && slot.force
+            });
         drop(guard);
         let fixed = |released: bool| {
             let n = usize::from(only_flush);
-            bound && slots.iter().enumerate().all(|(i, slot)| {
-                let ok = i == 0 || only_flush;
-                let state_ok = if ok {
-                    matches!(slot.state.get(), Some(FinalState::Confirmed(SaveResult::Committed)))
-                } else { matches!(slot.state.get(), Some(FinalState::Unconfirmed)) };
-                state_ok && Arc::ptr_eq(&pair[i].lock().text_base, &bases[i])
-                    && bases[i].conflicted() != ok && registered(&hub, &pair[i])
-                    && entered_wait(&waits[i], d) && saves[i].live.count() == 0
-            }) && saves[0].counts() == [1, 1, 1, 1, 0, 1]
+            bound
+                && slots.iter().enumerate().all(|(i, slot)| {
+                    let ok = i == 0 || only_flush;
+                    let state_ok = if ok {
+                        matches!(
+                            slot.state.get(),
+                            Some(FinalState::Confirmed(SaveResult::Committed))
+                        )
+                    } else {
+                        matches!(slot.state.get(), Some(FinalState::Unconfirmed))
+                    };
+                    state_ok
+                        && Arc::ptr_eq(&pair[i].lock().text_base, &bases[i])
+                        && bases[i].conflicted() != ok
+                        && registered(&hub, &pair[i])
+                        && entered_wait(&waits[i], d)
+                        && saves[i].live.count() == 0
+                })
+                && saves[0].counts() == [1, 1, 1, 1, 0, 1]
                 && saves[1].counts() == [1, 1, usize::from(released || only_flush), n, 0, 1]
                 && barrier.counts() == [1, usize::from(released || only_flush), 0]
                 && barrier.after_checked(&saves[1].queued, d)
                 && matches!((stamp(&saves[0].queued), stamp(&saves[1].queued)),
                     (Some(first), Some(last)) if first <= last)
-                && barrier.waiting.count() == n && (!only_flush || entered_wait(&barrier.waiting, d))
+                && barrier.waiting.count() == n
+                && (!only_flush || entered_wait(&barrier.waiting, d))
                 && entered_wait(blocked, d)
         };
         let initial = due && fixed(false);
         let observed = initial && barrier.held_return(blocked, d, d).await;
         let held = observed && fixed(false) && barrier.returned.count() == 1;
-        let parent = barrier.release_and_drain(&hub, blocked, second, observed, &mut retain).await;
+        let parent = barrier
+            .release_and_drain(&hub, blocked, second, observed, &mut retain)
+            .await;
         held && parent == Some(true) && fixed(true) && barrier.returned.count() == 1
     }
 
     async fn staged_drop(clock: Arc<CleanupClock>) -> bool {
         let (mut hub, s) = fixture(true).await;
         hub.owner.clock = clock;
-        if hub.store.reference_lease() != Ok(false) || hub.sessions().len() != 1
-            || !registered(&hub, &s) { return false; }
+        if hub.store.reference_lease() != Ok(false)
+            || hub.sessions().len() != 1
+            || !registered(&hub, &s)
+        {
+            return false;
+        }
         let base = s.lock().text_base.clone();
-        if base.conflicted() { return false; }
+        if base.conflicted() {
+            return false;
+        }
         let path = &hub.store.path;
         let start = arm(path, "", FP::Start);
         let gate = pause(path, &s.id, FP::Staged);
         let wait = arm(path, &s.id, FP::AwaitSave);
         let save = SaveProbes::new(path, &s.id);
         let barrier = BarrierProbes::new(path, false);
-        let mut retain = RetainOnLoss { busy: &hub.owner.busy, pending: true };
+        let mut retain = RetainOnLoss {
+            busy: &hub.owner.busy,
+            pending: true,
+        };
         hub.shutdown.cancel();
         let mut work = Box::pin(shutdown_all(&hub));
         let entered = Instant::now();
@@ -4593,17 +6396,26 @@ pub(crate) mod tests {
         };
         let low = entered + SHUTDOWN_TIMEOUT;
         let high = stamp(&start).map(|t| t + SHUTDOWN_TIMEOUT);
-        let ready = both && start.count() == 1 && high.is_some_and(|d| d >= low)
-            && barrier.returned.count() == 0 && !base.conflicted()
-            && Arc::ptr_eq(&s.lock().text_base, &base) && Instant::now() < limit;
+        let ready = both
+            && start.count() == 1
+            && high.is_some_and(|d| d >= low)
+            && barrier.returned.count() == 0
+            && !base.conflicted()
+            && Arc::ptr_eq(&s.lock().text_base, &base)
+            && Instant::now() < limit;
         drop(work);
         let sealed = base.conflicted() && Instant::now() < limit;
         let fixed = |released: bool| {
             let n = usize::from(released);
-            base.conflicted() && Arc::ptr_eq(&s.lock().text_base, &base) && registered(&hub, &s)
-                && entered_wait(&wait, low) && entered_wait(&gate, low)
-                && save.counts() == [1, 1, n, 0, 0, 0] && save.live.count() == 0
-                && barrier.waiting.count() == 0 && barrier.counts() == [1, n, 0]
+            base.conflicted()
+                && Arc::ptr_eq(&s.lock().text_base, &base)
+                && registered(&hub, &s)
+                && entered_wait(&wait, low)
+                && entered_wait(&gate, low)
+                && save.counts() == [1, 1, n, 0, 0, 0]
+                && save.live.count() == 0
+                && barrier.waiting.count() == 0
+                && barrier.counts() == [1, n, 0]
                 && barrier.after_checked(&save.queued, low)
         };
         let initial = ready && sealed && fixed(false);
@@ -4612,7 +6424,9 @@ pub(crate) mod tests {
             _ => false,
         };
         let held = observed && fixed(false) && barrier.returned.count() == 1;
-        let parent = barrier.release_and_drain(&hub, &gate, &s.id, observed, &mut retain).await;
+        let parent = barrier
+            .release_and_drain(&hub, &gate, &s.id, observed, &mut retain)
+            .await;
         held && parent == Some(false) && fixed(true) && barrier.returned.count() == 1
     }
 
@@ -4623,7 +6437,10 @@ pub(crate) mod tests {
         let flush = arm(&hub.store.path, "", FP::Flush);
         let received = arm(&hub.store.path, &s.id, FP::Received);
         let returned = arm(&hub.store.path, "", FP::WorkerReturned);
-        let mut retain = RetainOnLoss { busy: &hub.owner.busy, pending: false };
+        let mut retain = RetainOnLoss {
+            busy: &hub.owner.busy,
+            pending: false,
+        };
         let (go, held) = mpsc::sync_channel::<()>(1);
         let (started, ready) = tokio::sync::oneshot::channel();
         let mark = hub.task();
@@ -4631,7 +6448,10 @@ pub(crate) mod tests {
             let _ = started.send(());
             held.recv_timeout(SESSION_STOP_WAIT).is_ok()
         });
-        let ready = matches!(tokio::time::timeout(SESSION_STOP_WAIT, ready).await, Ok(Ok(())));
+        let ready = matches!(
+            tokio::time::timeout(SESSION_STOP_WAIT, ready).await,
+            Ok(Ok(()))
+        );
         let held = if ready {
             retain.pending = true;
             hub.shutdown.cancel();
@@ -4640,17 +6460,23 @@ pub(crate) mod tests {
                 seen = flush.seen_before(1, Instant::now() + SESSION_STOP_WAIT) => seen,
                 _ = &mut shutdown => false,
             };
-            let waiting = seen && answer.count() == 1 && !s.lock().text_base.conflicted()
+            let waiting = seen
+                && answer.count() == 1
+                && !s.lock().text_base.conflicted()
                 && returned.count() == 0;
             drop(shutdown);
             waiting && s.lock().text_base.conflicted()
-        } else { false };
+        } else {
+            false
+        };
         let released = go.send(()).is_ok();
         if !held || !released {
             let d = clock.deadline();
             blocker.abort();
             let reaped = reap_before(&mut blocker, mark, d).await.is_some();
-            if retain.pending && returned.seen_before(1, d).await { retain.pending = false; }
+            if retain.pending && returned.seen_before(1, d).await {
+                retain.pending = false;
+            }
             panic!("single slot handshake: reaped={reaped}");
         }
         let finished = join_driver(&mut blocker, mark, &clock, || {}).await;
@@ -4658,35 +6484,51 @@ pub(crate) mod tests {
         let mut sentinel = tokio::task::spawn_blocking(|| ());
         join_driver(&mut sentinel, mark, &clock, || {}).await;
         retain.pending = returned.count() != 1;
-        assert!(finished && !retain.pending && received.count() == 0 && s.lock().text_base.conflicted());
+        assert!(
+            finished && !retain.pending && received.count() == 0 && s.lock().text_base.conflicted()
+        );
     }
 
     async fn expired_receivers(clock: Arc<CleanupClock>) {
         use std::time::Instant;
         let (mut hub, s) = fixture(false).await;
         hub.owner.clock = clock;
-        let make_slot = |force| Arc::new(FinalSlot {
-            base: s.lock().text_base.clone(), force, state: std::sync::OnceLock::new(),
-            probe: (hub.store.path.clone(), s.id.clone()),
-        });
+        let make_slot = |force| {
+            Arc::new(FinalSlot {
+                base: s.lock().text_base.clone(),
+                force,
+                state: std::sync::OnceLock::new(),
+                probe: (hub.store.path.clone(), s.id.clone()),
+            })
+        };
         let slot = make_slot(false);
         let wait = enqueue_checked_locked(&hub, &s, &s.lock(), false, None).unwrap();
         let flush = hub.store.queue_flush().unwrap();
         assert!(hub.store.flush().is_ok()); // Both channels are already ready.
         let expired = Instant::now();
         assert!(enqueue_checked_locked(&hub, &s, &s.lock(), false, Some(expired.into())).is_err());
-        assert!(!wait_final(vec![(slot.clone(), wait)], Some(flush), expired));
+        assert!(!wait_final(
+            vec![(slot.clone(), wait)],
+            Some(flush),
+            expired
+        ));
         let (tx, rx) = mpsc::channel();
         tx.send(Ok(())).unwrap();
         assert!(!wait_final(vec![], Some(rx), expired));
         let (tx, rx) = mpsc::channel();
         drop(tx);
-        assert!(!wait_final(vec![], Some(rx), Instant::now() + SESSION_STOP_WAIT));
+        assert!(!wait_final(
+            vec![],
+            Some(rx),
+            Instant::now() + SESSION_STOP_WAIT
+        ));
         assert!(slot.state.get().is_none() && !slot.base.conflicted());
         let forced = make_slot(true);
         forced.finish(Some(SaveResult::SkippedEmpty));
         forced.finish(Some(SaveResult::Committed));
-        assert!(matches!(forced.state.get(), Some(FinalState::Unconfirmed)) && forced.base.conflicted());
+        assert!(
+            matches!(forced.state.get(), Some(FinalState::Unconfirmed)) && forced.base.conflicted()
+        );
         slot.finish(Some(SaveResult::Committed));
         assert!(matches!(slot.state.get(), Some(FinalState::Unconfirmed)));
     }
@@ -4699,32 +6541,63 @@ pub(crate) mod tests {
         first.lock().info.title = "reject".into();
         first.lock().force_persist = true;
         second.lock().force_persist = true;
-        let mut retain = RetainOnLoss { busy: &hub.owner.busy, pending: true };
+        let mut retain = RetainOnLoss {
+            busy: &hub.owner.busy,
+            pending: true,
+        };
         let (release, done) = tokio::sync::oneshot::channel::<()>();
-        assert!(crate::engine::start_custom_run(&hub, &second, move |_, _, _| async move {
-            let _ = done.await;
-        }).is_ok());
-        let body: &[&str] = if Arc::ptr_eq(&second, &seeded) { &["keep"] } else { &[] };
+        assert!(
+            crate::engine::start_custom_run(&hub, &second, move |_, _, _| async move {
+                let _ = done.await;
+            })
+            .is_ok()
+        );
+        let body: &[&str] = if Arc::ptr_eq(&second, &seeded) {
+            &["keep"]
+        } else {
+            &[]
+        };
         let want = stimulus(&second.lock(), &second.id, body, &[]).expect("active fixture");
         let path = &hub.store.path;
         assert!(hub.store.flush().is_ok());
-        let connection = PendingDb { hub: &hub, db: Some(hub.connect()) };
+        let connection = PendingDb {
+            hub: &hub,
+            db: Some(hub.connect()),
+        };
         let db = connection.db.as_ref().unwrap();
-        db.execute_batch("CREATE TRIGGER refuse BEFORE INSERT ON sessions WHEN NEW.title='reject'
-            BEGIN SELECT RAISE(ABORT,'probe-abort'); END").unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER refuse BEFORE INSERT ON sessions WHEN NEW.title='reject'
+            BEGIN SELECT RAISE(ABORT,'probe-abort'); END",
+        )
+        .unwrap();
         let stopped = arm(path, &second.id, FP::WaitingRun);
         let flushed = arm(path, "", FP::Flushed);
         hub.shutdown.cancel();
-        let mut guard = FinalGuard { phase: FinalPhase::Freeze, slots: vec![] };
+        let mut guard = FinalGuard {
+            phase: FinalPhase::Freeze,
+            slots: vec![],
+        };
         let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-        assert!(tokio::time::timeout_at(deadline, shutdown_all_until(&hub, deadline, &mut guard)).await.is_ok());
+        assert!(
+            tokio::time::timeout_at(deadline, shutdown_all_until(&hub, deadline, &mut guard))
+                .await
+                .is_ok()
+        );
         assert!(guard.phase == FinalPhase::Done && stopped.count() == 0 && flushed.count() == 1);
-        assert!(matches!(guard.slots[0].state.get(), Some(FinalState::Unconfirmed)));
-        assert!(matches!(guard.slots[1].state.get(), Some(FinalState::Confirmed(SaveResult::Committed))));
+        assert!(matches!(
+            guard.slots[0].state.get(),
+            Some(FinalState::Unconfirmed)
+        ));
+        assert!(matches!(
+            guard.slots[1].state.get(),
+            Some(FinalState::Confirmed(SaveResult::Committed))
+        ));
         assert!(first.lock().text_base.conflicted() && disk(db, &first.id).is_empty());
         assert!(second.lock().run.is_some());
         assert!(matches_rows(&disk(db, &second.id), &want));
-        assert!(release.send(()).is_ok() && crate::engine::wait_idle(&second, SESSION_STOP_WAIT).await);
+        assert!(
+            release.send(()).is_ok() && crate::engine::wait_idle(&second, SESSION_STOP_WAIT).await
+        );
         drop(connection);
         retain.pending = false;
     }
@@ -4745,7 +6618,11 @@ pub(crate) mod tests {
             let queued = arm(&hub.store.path, &s.id, FP::CheckedQueued);
             hub.shutdown.cancel();
             let entered = std::time::Instant::now();
-            assert!(tokio::time::timeout(Duration::from_secs(17), shutdown_all(&hub)).await.is_ok());
+            assert!(
+                tokio::time::timeout(Duration::from_secs(17), shutdown_all(&hub))
+                    .await
+                    .is_ok()
+            );
             drop(edit);
             assert!(start.count() == 1 && entered.elapsed() >= SHUTDOWN_TIMEOUT);
             assert!(hub.store.flush().is_ok() && settled.count() == 0 && queued.count() == 0);
@@ -4754,16 +6631,25 @@ pub(crate) mod tests {
         run_driven(4, |clock| async move {
             let (mut hub, s) = fixture(false).await;
             hub.owner.clock = clock;
-            let mut retain = RetainOnLoss { busy: &hub.owner.busy, pending: true };
+            let mut retain = RetainOnLoss {
+                busy: &hub.owner.busy,
+                pending: true,
+            };
             let returned = arm(&hub.store.path, "", FP::WorkerReturned);
             let other = new_live(&hub).await;
-            other.lock().messages.push(user_message(MessageSource::Human, "second".into(), vec![]));
+            other
+                .lock()
+                .messages
+                .push(user_message(MessageSource::Human, "second".into(), vec![]));
             let mut held = Vec::new();
             for x in [&s, &other] {
                 let (tx, rx) = tokio::sync::oneshot::channel::<()>();
-                assert!(crate::engine::start_custom_run(&hub, x, move |_, _, _| async move {
-                    let _ = rx.await;
-                }).is_ok());
+                assert!(
+                    crate::engine::start_custom_run(&hub, x, move |_, _, _| async move {
+                        let _ = rx.await;
+                    })
+                    .is_ok()
+                );
                 held.push((tx, arm(&hub.store.path, &x.id, FP::Received)));
             }
             let frozen = [
@@ -4775,13 +6661,22 @@ pub(crate) mod tests {
             hub.shutdown.cancel();
             let mut work = Box::pin(shutdown_all(&hub));
             assert!(futures_util::poll!(&mut work).is_pending());
-            for x in [&s, &other] { assert!(x.lock().run.as_ref().unwrap().cancel.is_cancelled()); }
+            for x in [&s, &other] {
+                assert!(x.lock().run.as_ref().unwrap().cancel.is_cancelled());
+            }
             assert_eq!(settled.count(), 0);
             drop(edit);
-            assert!(tokio::time::timeout(Duration::from_secs(8), work).await.is_ok());
+            assert!(
+                tokio::time::timeout(Duration::from_secs(8), work)
+                    .await
+                    .is_ok()
+            );
             assert!(settled.at().elapsed() >= SHUTDOWN_WAIT);
             assert!(returned.count() == 1);
-            let connection = PendingDb { hub: &hub, db: Some(hub.connect()) };
+            let connection = PendingDb {
+                hub: &hub,
+                db: Some(hub.connect()),
+            };
             let db = connection.db.as_ref().unwrap();
             for (x, f) in [&s, &other].into_iter().zip(&frozen) {
                 assert!(x.lock().run.is_some());
@@ -4791,14 +6686,19 @@ pub(crate) mod tests {
                 assert!(gate.count() == 1 && gate.at() >= settled.at() + SHUTDOWN_WAIT);
                 assert!(tx.send(()).is_ok());
             }
-            for x in [&s, &other] { assert!(crate::engine::wait_idle(x, SESSION_STOP_WAIT).await); }
+            for x in [&s, &other] {
+                assert!(crate::engine::wait_idle(x, SESSION_STOP_WAIT).await);
+            }
             drop(connection);
             retain.pending = false;
         });
         run_driven(4, |clock| async move {
             let (mut hub, _) = fixture(false).await;
             hub.owner.clock = clock;
-            let mut retain = RetainOnLoss { busy: &hub.owner.busy, pending: true };
+            let mut retain = RetainOnLoss {
+                busy: &hub.owner.busy,
+                pending: true,
+            };
             let returned = arm(&hub.store.path, "", FP::WorkerReturned);
             let empty = new_live(&hub).await;
             let forced = new_live(&hub).await;
@@ -4813,14 +6713,28 @@ pub(crate) mod tests {
             assert!(!hub.store.exists(&empty.id) && hub.store.exists(&forced.id));
         });
         let staged = drive_final(staged_drop).expect("staged driver");
-        assert!(save && flush && staged, "second={save} flush={flush} staged={staged}");
+        assert!(
+            save && flush && staged,
+            "second={save} flush={flush} staged={staged}"
+        );
     }
 
-    async fn check_goal_pair(hub: &Arc<Hub>, c: &Arc<Conn>, s: &Session, mid: &str, paths: &[String; 2]) {
+    async fn check_goal_pair(
+        hub: &Arc<Hub>,
+        c: &Arc<Conn>,
+        s: &Session,
+        mid: &str,
+        paths: &[String; 2],
+    ) {
         let read = |path: &str| Request::GetGoalFile {
-            session_id: s.id.clone(), message_id: mid.into(), call_id: "k".into(), path: path.into(),
+            session_id: s.id.clone(),
+            message_id: mid.into(),
+            call_id: "k".into(),
+            path: path.into(),
         };
-        let file = crate::api::handle(hub, c, read(&paths[0])).await.unwrap_or_else(|_| panic!("bound file"));
+        let file = crate::api::handle(hub, c, read(&paths[0]))
+            .await
+            .unwrap_or_else(|_| panic!("bound file"));
         assert!(file["file"]["text"] == "first" && file["file"]["path"] == paths[0]);
         let other = crate::api::handle(hub, c, read(&paths[1])).await;
         assert!(matches!(other, Err(e) if e.code.is_none()
@@ -4830,21 +6744,40 @@ pub(crate) mod tests {
     // Unlike the LG fixtures, the retained tail here is a finished assistant.
     fn freeze_finished(st: &SessionState, sid: &str) -> Option<Frozen> {
         use ref_proto::{Message, Part, Role};
-        if st.info.id != sid || st.window_start_seq != 0 || st.history_barrier
-            || st.dup_anchor.is_some() || st.handoff_queue.is_some() || st.run.is_some()
-            || st.closed || st.info.closed_at.is_some() { return None; }
-        let user = |m: &Message, expected: &str| m.role == Role::User && m.source == MessageSource::Human
-            && matches!(m.parts.as_slice(), [Part::Text { text, .. }] if text == expected);
+        if st.info.id != sid
+            || st.window_start_seq != 0
+            || st.history_barrier
+            || st.dup_anchor.is_some()
+            || st.handoff_queue.is_some()
+            || st.run.is_some()
+            || st.closed
+            || st.info.closed_at.is_some()
+        {
+            return None;
+        }
+        let user = |m: &Message, expected: &str| {
+            m.role == Role::User
+                && m.source == MessageSource::Human
+                && matches!(m.parts.as_slice(), [Part::Text { text, .. }] if text == expected)
+        };
         let b = match st.messages.as_slice() {
             [keep, b] if user(keep, "keep") => b,
             [b] => b,
             _ => return None,
         };
-        if b.role != Role::Assistant || b.source != MessageSource::Human || b.time_end.is_none()
-            || st.queue.len() > 1 || st.queue.front().is_some_and(|m| !user(m, "queued")) { return None; }
+        if b.role != Role::Assistant
+            || b.source != MessageSource::Human
+            || b.time_end.is_none()
+            || st.queue.len() > 1
+            || st.queue.front().is_some_and(|m| !user(m, "queued"))
+        {
+            return None;
+        }
         let mut ids = std::collections::HashSet::new();
         for m in st.messages.iter().chain(&st.queue) {
-            if !crate::store::valid_id(&m.id) || !ids.insert(&m.id) { return None; }
+            if !crate::store::valid_id(&m.id) || !ids.insert(&m.id) {
+                return None;
+            }
         }
         let mut info = st.info.clone();
         info.live = false;
@@ -4852,15 +6785,24 @@ pub(crate) mod tests {
         info.status = SessionStatus::Idle;
         info.busy_since = None;
         Some(Frozen {
-            info, reported: st.reported, context_notice: st.context_notice,
-            model_explicit: st.model_explicit, messages: st.messages.clone(),
+            info,
+            reported: st.reported,
+            context_notice: st.context_notice,
+            model_explicit: st.model_explicit,
+            messages: st.messages.clone(),
             queue: st.queue.iter().cloned().collect(),
         })
     }
 
     // Return true only for a demonstrable bad commit. Keep recording the two
     // entry points independently, even on the pre-fix tree.
-    async fn finished_save(text: bool, reopen: bool, truncate: bool, change: &str, checked: bool) -> bool {
+    async fn finished_save(
+        text: bool,
+        reopen: bool,
+        truncate: bool,
+        change: &str,
+        checked: bool,
+    ) -> bool {
         use ref_proto::{Part, Role, ServerFrame};
         use serde_json::json;
         let (hub, seed) = fixture(text).await;
@@ -4868,7 +6810,11 @@ pub(crate) mod tests {
         let paths = [("a.md", "first"), ("b.md", "other")].map(|(name, body)| {
             let path = hub.opts.data_dir.join(name);
             assert!(fs::write(&path, body).is_ok());
-            dunce::canonicalize(path).unwrap_or_else(|_| panic!("private file")).to_str().expect("fixture path").to_owned()
+            dunce::canonicalize(path)
+                .unwrap_or_else(|_| panic!("private file"))
+                .to_str()
+                .expect("fixture path")
+                .to_owned()
         });
         assert!(paths[0] != paths[1]);
         let part = match change {
@@ -4878,7 +6824,8 @@ pub(crate) mod tests {
             })).unwrap_or_else(|_| panic!("completed tool")),
             _ => Part::Text { text: "old".into(), time: 1 },
         };
-        let mut answer = crate::session::new_message(Role::Assistant, MessageSource::Human, vec![part]);
+        let mut answer =
+            crate::session::new_message(Role::Assistant, MessageSource::Human, vec![part]);
         answer.time_end = Some(answer.time);
         let old = {
             let mut st = seed.lock();
@@ -4889,11 +6836,19 @@ pub(crate) mod tests {
         let original = json!(old.messages);
         persist(&hub, &seed);
         assert!(hub.store.flush().is_ok() && !seed.lock().text_base.conflicted());
-        let mut retain = RetainOnLoss { busy: &hub.owner.busy, pending: false };
-        let pending = PendingDb { hub: &hub, db: Some(hub.connect()) };
+        let mut retain = RetainOnLoss {
+            busy: &hub.owner.busy,
+            pending: false,
+        };
+        let pending = PendingDb {
+            hub: &hub,
+            db: Some(hub.connect()),
+        };
         let db = pending.db.as_ref().expect("independent connection");
         let read = |sid: &str| -> Rows {
-            let tx = db.unchecked_transaction().unwrap_or_else(|_| panic!("read begin"));
+            let tx = db
+                .unchecked_transaction()
+                .unwrap_or_else(|_| panic!("read begin"));
             let rows = disk(&tx, sid);
             assert!(tx.commit().is_ok(), "read commit");
             rows
@@ -4902,17 +6857,25 @@ pub(crate) mod tests {
         assert!(matches_rows(&seeded, &old), "seed rows");
         let (s, before) = if reopen {
             close_history(&hub, &seed).await;
-            let live = get_or_load(&hub, &seed.id).await.unwrap_or_else(|_| panic!("reopen"));
+            let live = get_or_load(&hub, &seed.id)
+                .await
+                .unwrap_or_else(|_| panic!("reopen"));
             assert!(!Arc::ptr_eq(&live, &seed) && hub.store.flush().is_ok());
             let reopened = {
                 let st = live.lock();
-                assert!(!st.text_base.conflicted() && st.queue.is_empty() && json!(st.messages) == original);
+                assert!(
+                    !st.text_base.conflicted()
+                        && st.queue.is_empty()
+                        && json!(st.messages) == original
+                );
                 freeze_finished(&st, &seed.id).expect("reopen fixture")
             };
             let rows = read(&seed.id);
             assert!(matches_rows(&rows, &reopened), "reopen rows");
             (live, rows)
-        } else { (seed.clone(), seeded) };
+        } else {
+            (seed.clone(), seeded)
+        };
         let conn = hub.add_conn();
         {
             let mut c = conn.lock();
@@ -4920,42 +6883,77 @@ pub(crate) mod tests {
             assert!(!c.readonly && c.watch.insert(s.id.clone()));
         }
         let connected = || !conn.kill.is_cancelled() && !conn.out.overflow.load(SeqCst);
-        if change == "goal" { check_goal_pair(&hub, &conn, &s, &answer.id, &paths).await; }
+        if change == "goal" {
+            check_goal_pair(&hub, &conn, &s, &answer.id, &paths).await;
+        }
         let control = change == "same";
         let (base, mut want) = {
             let mut st = s.lock();
-            assert!(registered(&hub, &s) && !st.closed && !st.text_base.conflicted() && st.info.closed_at.is_none());
-            assert!(st.window_start_seq == 0 && st.run.is_none() && st.queue.is_empty() && st.handoff_queue.is_none());
+            assert!(
+                registered(&hub, &s)
+                    && !st.closed
+                    && !st.text_base.conflicted()
+                    && st.info.closed_at.is_none()
+            );
+            assert!(
+                st.window_start_seq == 0
+                    && st.run.is_none()
+                    && st.queue.is_empty()
+                    && st.handoff_queue.is_none()
+            );
             assert!(json!(st.messages) == original);
-            if truncate { st.messages.remove(0); }
+            if truncate {
+                st.messages.remove(0);
+            }
             let b = st.messages.last_mut().expect("retained");
             assert!(b.id == answer.id && b.parts.len() == 1 && json!(b) == json!(answer));
             match change {
                 "same" => {}
-                "text" => b.parts[0] = Part::Text { text: "new".into(), time: 1 },
-                "append" => b.parts.push(serde_json::from_value(json!({
-                    "type":"tool", "call_id":"c9", "name":"bash", "input":{}, "raw_input":"{}",
-                    "state":"running"
-                })).unwrap_or_else(|_| panic!("new tool"))),
+                "text" => {
+                    b.parts[0] = Part::Text {
+                        text: "new".into(),
+                        time: 1,
+                    }
+                }
+                "append" => b.parts.push(
+                    serde_json::from_value(json!({
+                        "type":"tool", "call_id":"c9", "name":"bash", "input":{}, "raw_input":"{}",
+                        "state":"running"
+                    }))
+                    .unwrap_or_else(|_| panic!("new tool")),
+                ),
                 "call" => {
-                    let Part::Tool { call_id, .. } = &mut b.parts[0] else { panic!("call") };
+                    let Part::Tool { call_id, .. } = &mut b.parts[0] else {
+                        panic!("call")
+                    };
                     *call_id = "j".into();
                 }
                 "goal" => {
-                    let Part::Tool { meta: Some(meta), .. } = &mut b.parts[0] else { panic!("meta") };
+                    let Part::Tool {
+                        meta: Some(meta), ..
+                    } = &mut b.parts[0]
+                    else {
+                        panic!("meta")
+                    };
                     meta["goal_files"][0] = json!(paths[1]);
                 }
                 _ => unreachable!(),
             }
             assert!(b.id == answer.id && (json!(b) == json!(answer)) == control);
             if control && !checked {
-                st.queue.push_back(user_message(MessageSource::Human, "queued".into(), vec![]));
+                st.queue
+                    .push_back(user_message(MessageSource::Human, "queued".into(), vec![]));
             }
             assert!(st.persisted_locked().is_some());
             let want = freeze_finished(&st, &s.id).expect("target fixture");
             assert!(want.messages.len() == 2 - usize::from(truncate));
-            assert!(want.queue.len() == usize::from(control && !checked)
-                && want.queue.iter().all(|q| old.messages.iter().all(|m| m.id != q.id)));
+            assert!(
+                want.queue.len() == usize::from(control && !checked)
+                    && want
+                        .queue
+                        .iter()
+                        .all(|q| old.messages.iter().all(|m| m.id != q.id))
+            );
             (st.text_base.clone(), want)
         };
         let draft = json!(want.messages);
@@ -4972,27 +6970,50 @@ pub(crate) mod tests {
         assert!(connected() && !base.conflicted());
         if !checked {
             persist(&hub, &s);
-            assert!(hub.store.flush().is_ok() && ordinary.count() == 1, "ordinary dispatch");
-            assert!(queued.count() == 0 && close.count() == 0 && answered.count() == 0
-                && check.count() == 0 && answering.count() == 0, "ordinary isolation");
+            assert!(
+                hub.store.flush().is_ok() && ordinary.count() == 1,
+                "ordinary dispatch"
+            );
+            assert!(
+                queued.count() == 0
+                    && close.count() == 0
+                    && answered.count() == 0
+                    && check.count() == 0
+                    && answering.count() == 0,
+                "ordinary isolation"
+            );
             let saved_count = usize::from(!base.conflicted());
-            assert!(staged.count() == saved_count && committed.count() == saved_count, "ordinary save");
+            assert!(
+                staged.count() == saved_count && committed.count() == saved_count,
+                "ordinary save"
+            );
             if control {
                 let saved = read(&s.id);
-                assert!(!base.conflicted() && saved != before && matches_rows(&saved, &want), "queued rows");
+                assert!(
+                    !base.conflicted() && saved != before && matches_rows(&saved, &want),
+                    "queued rows"
+                );
             }
         }
         let invoke_close = checked || control;
         let success = if invoke_close {
             let prior = usize::from(!checked);
-            assert!(ordinary.count() == prior && staged.count() == prior && committed.count() == prior);
+            assert!(
+                ordinary.count() == prior && staged.count() == prior && committed.count() == prior
+            );
             {
                 let st = s.lock();
-                assert!(registered(&hub, &s) && Arc::ptr_eq(&st.text_base, &base) && !base.conflicted());
-                assert!(!st.closed && st.info.closed_at.is_none() && memory_matches(&st, &want, false));
+                assert!(
+                    registered(&hub, &s) && Arc::ptr_eq(&st.text_base, &base) && !base.conflicted()
+                );
+                assert!(
+                    !st.closed && st.info.closed_at.is_none() && memory_matches(&st, &want, false)
+                );
             }
             assert!(connected() && conn.lock().watch.contains(&s.id));
-            let req = Request::Close { session_id: s.id.clone() };
+            let req = Request::Close {
+                session_id: s.id.clone(),
+            };
             retain.pending = true;
             let t0 = Instant::now();
             let d = t0 + SESSION_STOP_WAIT / 2;
@@ -5000,16 +7021,28 @@ pub(crate) mod tests {
             let t1 = Instant::now();
             assert!(t0 <= t1 && t1 < d, "close return");
             assert!(answered.seen_before(1, d).await, "close answer");
-            assert!(final_probe::fence(&hub.store, &s.id, d) == Ok(true), "close fence");
+            assert!(
+                final_probe::fence(&hub.store, &s.id, d) == Ok(true),
+                "close fence"
+            );
             let n = answered.count();
-            assert!(queued.count() == 1 && close.count() == 1 && n == 1, "close dispatch");
+            assert!(
+                queued.count() == 1 && close.count() == 1 && n == 1,
+                "close dispatch"
+            );
             let sent = queued.at();
             let start = close.at();
             let answer = Some(answered.at());
             // The queue probe follows send; the answer probe can even trail the caller.
             let timely = |ret: Instant, n: usize, answer: Option<Instant>| -> bool {
-                t0 <= ret && ret < d && n == 1 && t0 <= sent && sent <= ret
-                    && t0 <= start && start <= ret && answer.is_some_and(|at| start <= at && at < d)
+                t0 <= ret
+                    && ret < d
+                    && n == 1
+                    && t0 <= sent
+                    && sent <= ret
+                    && t0 <= start
+                    && start <= ret
+                    && answer.is_some_and(|at| start <= at && at < d)
             };
             assert!(timely(t1, n, answer), "close interval");
             retain.pending = false;
@@ -5017,8 +7050,13 @@ pub(crate) mod tests {
             assert!(!timely(t1, n, None) && !timely(t1, 2, answer));
             assert!(timely(t1, n, Some(t1 + Duration::from_nanos(1))));
             let accepted = usize::from(result.is_ok());
-            assert!(staged.count() == prior + accepted && committed.count() == prior + accepted
-                && check.count() == accepted && answering.count() == accepted, "checked save");
+            assert!(
+                staged.count() == prior + accepted
+                    && committed.count() == prior + accepted
+                    && check.count() == accepted
+                    && answering.count() == accepted,
+                "checked save"
+            );
             match result {
                 Ok(_) => true,
                 Err(e) => {
@@ -5026,60 +7064,104 @@ pub(crate) mod tests {
                     false
                 }
             }
-        } else { !base.conflicted() };
+        } else {
+            !base.conflicted()
+        };
         assert!(ordinary.count() == usize::from(!checked));
         if success {
             assert!(!base.conflicted());
-            if invoke_close { assert!(hub.session(&s.id).is_none()); } else { assert!(registered(&hub, &s)); }
+            if invoke_close {
+                assert!(hub.session(&s.id).is_none());
+            } else {
+                assert!(registered(&hub, &s));
+            }
             {
                 let st = s.lock();
                 assert!(Arc::ptr_eq(&st.text_base, &base) && st.closed == invoke_close);
                 assert!(st.info.closed_at.is_some() == invoke_close);
-                if invoke_close { want.info.closed_at = st.info.closed_at; }
+                if invoke_close {
+                    want.info.closed_at = st.info.closed_at;
+                }
             }
             let after = read(&s.id);
-            assert!(after != before && matches_rows(&after, &want), "committed rows");
+            assert!(
+                after != before && matches_rows(&after, &want),
+                "committed rows"
+            );
         } else {
             assert!(!control && staged.count() == 0 && base.conflicted());
-            assert!(registered(&hub, &s) && read(&s.id) == before, "rejected rows");
+            assert!(
+                registered(&hub, &s) && read(&s.id) == before,
+                "rejected rows"
+            );
             exit.wait().await;
             assert!(exit.count() == 1);
             let st = s.lock();
             assert!(!st.closed && st.info.closed_at.is_none() && Arc::ptr_eq(&st.text_base, &base));
-            assert!(memory_matches(&st, &want, false) && st.window_start_seq == 0 && json!(st.messages) == draft);
+            assert!(
+                memory_matches(&st, &want, false)
+                    && st.window_start_seq == 0
+                    && json!(st.messages) == draft
+            );
         }
         let frames = conn.out.drain();
         assert!(connected());
-        assert_eq!(frames.iter().filter(|f| matches!(f, ServerFrame::Event {
-            session_id, event: SessionEvent::Closed } if session_id == &s.id)).count(),
-            usize::from(success && invoke_close));
+        assert_eq!(
+            frames
+                .iter()
+                .filter(|f| matches!(f, ServerFrame::Event {
+            session_id, event: SessionEvent::Closed } if session_id == &s.id))
+                .count(),
+            usize::from(success && invoke_close)
+        );
         let mut errors = frames.iter().filter_map(|f| match f {
-            ServerFrame::Event { session_id, event: SessionEvent::Error { text } }
-                if session_id == &s.id => Some(text.as_str()),
+            ServerFrame::Event {
+                session_id,
+                event: SessionEvent::Error { text },
+            } if session_id == &s.id => Some(text.as_str()),
             _ => None,
         });
         assert!(errors.next() == (!success).then_some(SAVE_CONFLICT) && errors.next().is_none());
         if !success {
-            assert!(!frames.iter().any(|f| matches!(f, ServerFrame::HistoryChanged {
-                change: Some(HistoryChange::Upserted { session }), .. } if session.id == s.id)));
-            let copy = crate::api::handle(&hub, &conn, attach_req(&s, true)).await.unwrap_or_else(|_| panic!("copy draft"));
+            assert!(
+                !frames
+                    .iter()
+                    .any(|f| matches!(f, ServerFrame::HistoryChanged {
+                change: Some(HistoryChange::Upserted { session }), .. } if session.id == s.id))
+            );
+            let copy = crate::api::handle(&hub, &conn, attach_req(&s, true))
+                .await
+                .unwrap_or_else(|_| panic!("copy draft"));
             assert!(connected() && copy["snapshot"]["messages"] == draft);
-            assert!(hub.store.flush().is_ok() && read(&s.id) == before, "copied rows");
+            assert!(
+                hub.store.flush().is_ok() && read(&s.id) == before,
+                "copied rows"
+            );
             if change == "goal" {
                 // Only after proving failure and copyability, isolate the artificial
                 // live edit. The host removal is NOT a successful Close.
                 hub.remove_conn(conn.id);
-                assert!(hub.remove_session(&s.id).is_some_and(|old| Arc::ptr_eq(&old, &s)));
-                let reader = get_or_load(&hub, &s.id).await.unwrap_or_else(|_| panic!("isolated reader"));
+                assert!(
+                    hub.remove_session(&s.id)
+                        .is_some_and(|old| Arc::ptr_eq(&old, &s))
+                );
+                let reader = get_or_load(&hub, &s.id)
+                    .await
+                    .unwrap_or_else(|_| panic!("isolated reader"));
                 assert!(!Arc::ptr_eq(&reader, &s) && json!(reader.lock().messages) == original);
                 let fresh = hub.add_conn();
                 fresh.lock().hello = true;
                 check_goal_pair(&hub, &fresh, &reader, &answer.id, &paths).await;
                 hub.remove_conn(fresh.id);
-                assert!(hub.store.flush().is_ok() && read(&s.id) == before, "isolated rows");
+                assert!(
+                    hub.store.flush().is_ok() && read(&s.id) == before,
+                    "isolated rows"
+                );
             }
         }
-        if !conn.kill.is_cancelled() { hub.remove_conn(conn.id); }
+        if !conn.kill.is_cancelled() {
+            hub.remove_conn(conn.id);
+        }
         success && !control
     }
 
@@ -5116,8 +7198,15 @@ pub(crate) mod tests {
             stimulus(&st, &s.id, &["keep"], &[]).expect("old close fixture")
         };
         persist(&hub, &s);
-        assert!(hub.store.reference_lease().is_ok_and(|shared| shared != text));
-        let connection = PendingDb { hub: &hub, db: Some(hub.connect()) };
+        assert!(
+            hub.store
+                .reference_lease()
+                .is_ok_and(|shared| shared != text)
+        );
+        let connection = PendingDb {
+            hub: &hub,
+            db: Some(hub.connect()),
+        };
         let db = connection.db.as_ref().unwrap();
         let before = disk(db, &s.id);
         assert!(matches_rows(&before, &old));
@@ -5128,11 +7217,17 @@ pub(crate) mod tests {
         let aborted = arm(path, &s.id, FP::Aborted);
         let failed_live = matches!(cut, "pending" | "failed");
         if failed_live || cut == "success" {
-            db.execute_batch("CREATE TRIGGER refuse BEFORE UPDATE OF title ON sessions
-                WHEN NEW.title='A' BEGIN SELECT RAISE(ABORT,'probe-abort'); END").unwrap();
+            db.execute_batch(
+                "CREATE TRIGGER refuse BEFORE UPDATE OF title ON sessions
+                WHEN NEW.title='A' BEGIN SELECT RAISE(ABORT,'probe-abort'); END",
+            )
+            .unwrap();
         } else if cut == "checked" {
-            db.execute_batch("CREATE TRIGGER refuse BEFORE INSERT ON messages
-                BEGIN SELECT RAISE(ABORT,'probe-abort'); END").unwrap();
+            db.execute_batch(
+                "CREATE TRIGGER refuse BEFORE INSERT ON messages
+                BEGIN SELECT RAISE(ABORT,'probe-abort'); END",
+            )
+            .unwrap();
         }
         let live = (cut == "pending").then(|| pause(path, &s.id, FP::LiveStart));
         if failed_live {
@@ -5148,16 +7243,33 @@ pub(crate) mod tests {
         let (draft, mut frozen) = {
             let mut st = s.lock();
             st.info.title = "B".into();
-            st.messages.push(user_message(MessageSource::Human, "copy this".into(), vec![]));
+            st.messages.push(user_message(
+                MessageSource::Human,
+                "copy this".into(),
+                vec![],
+            ));
             for body in ["queued one", "queued two"] {
-                st.queue.push_back(user_message(MessageSource::Human, body.into(), vec![]));
+                st.queue
+                    .push_back(user_message(MessageSource::Human, body.into(), vec![]));
             }
-            let f = stimulus(&st, &s.id, &["keep", "copy this"], &["queued one", "queued two"])
-                .expect("close fixture");
+            let f = stimulus(
+                &st,
+                &s.id,
+                &["keep", "copy this"],
+                &["queued one", "queued two"],
+            )
+            .expect("close fixture");
             (serde_json::json!([st.messages, st.queue]), f)
         };
-        let request = if delete { Request::Delete { session_id: s.id.clone() } }
-            else { Request::Close { session_id: s.id.clone() } };
+        let request = if delete {
+            Request::Delete {
+                session_id: s.id.clone(),
+            }
+        } else {
+            Request::Close {
+                session_id: s.id.clone(),
+            }
+        };
         let mut work = Box::pin(crate::api::handle(&hub, &conn, request));
         let success = cut == "success";
         let mut committed = None;
@@ -5171,8 +7283,10 @@ pub(crate) mod tests {
             assert!(work.await.is_err() && aborted.count() == 1);
         } else {
             let point = match cut {
-                "stage" => FP::Staged, "commit" => FP::Committed,
-                "answer" | "success" => FP::BeforeAnswer, _ => unreachable!(),
+                "stage" => FP::Staged,
+                "commit" => FP::Committed,
+                "answer" | "success" => FP::BeforeAnswer,
+                _ => unreachable!(),
             };
             let gate = pause(path, &s.id, point);
             tokio::select! {
@@ -5182,8 +7296,16 @@ pub(crate) mod tests {
             {
                 let st = s.lock();
                 assert!(st.closed && registered(&hub, &s) && !base.conflicted());
-                assert!(Arc::ptr_eq(&base, &st.text_base) && answered.count() == 0 && deleted.count() == 0);
-                let closed = st.info.closed_at.filter(|&t| t > 7).expect("temporary close");
+                assert!(
+                    Arc::ptr_eq(&base, &st.text_base)
+                        && answered.count() == 0
+                        && deleted.count() == 0
+                );
+                let closed = st
+                    .info
+                    .closed_at
+                    .filter(|&t| t > 7)
+                    .expect("temporary close");
                 frozen.info.closed_at = Some(closed);
             }
             let rows = disk(db, &s.id);
@@ -5191,7 +7313,9 @@ pub(crate) mod tests {
                 assert!(rows == before && matches_rows(&rows, &old));
             } else {
                 assert!(rows != before && matches_rows(&rows, &frozen));
-                if success { reject_edits(&rows, &frozen); }
+                if success {
+                    reject_edits(&rows, &frozen);
+                }
                 committed = Some(rows);
             }
             if success {
@@ -5224,20 +7348,51 @@ pub(crate) mod tests {
             assert!(registered(&hub, &s) && conn.lock().watch.contains(&s.id));
             let st = s.lock();
             assert!(Arc::ptr_eq(&base, &st.text_base) && base.conflicted() && !st.closed);
-            assert!(st.info.closed_at == Some(7) && draft == serde_json::json!([st.messages, st.queue]));
+            assert!(
+                st.info.closed_at == Some(7) && draft == serde_json::json!([st.messages, st.queue])
+            );
         }
         let frames = conn.out.drain();
-        assert_eq!(frames.iter().filter(|f| matches!(f, ServerFrame::Event {
-            event: SessionEvent::Closed, .. })).count(), usize::from(success));
-        assert_eq!(frames.iter().filter(|f| matches!(f, ServerFrame::HistoryChanged {
-            change: Some(HistoryChange::Deleted { .. }), .. })).count(), usize::from(success && delete));
+        assert_eq!(
+            frames
+                .iter()
+                .filter(|f| matches!(
+                    f,
+                    ServerFrame::Event {
+                        event: SessionEvent::Closed,
+                        ..
+                    }
+                ))
+                .count(),
+            usize::from(success)
+        );
+        assert_eq!(
+            frames
+                .iter()
+                .filter(|f| matches!(
+                    f,
+                    ServerFrame::HistoryChanged {
+                        change: Some(HistoryChange::Deleted { .. }),
+                        ..
+                    }
+                ))
+                .count(),
+            usize::from(success && delete)
+        );
         if !success {
             assert!(frames.iter().any(|f| matches!(f, ServerFrame::Event {
                 event: SessionEvent::Error { text }, .. } if text == SAVE_CONFLICT)));
             let page = crate::api::handle(&hub, &conn, attach_req(&s, true)).await;
             assert!(page.is_ok_and(|v| v.to_string().contains("copy this")));
-            assert!(conn.out.drain().iter().any(|f| matches!(f, ServerFrame::Toast { text, .. } if text == SAVE_CONFLICT)));
-            let req = Request::Delete { session_id: s.id.clone() };
+            assert!(
+                conn.out
+                    .drain()
+                    .iter()
+                    .any(|f| matches!(f, ServerFrame::Toast { text, .. } if text == SAVE_CONFLICT))
+            );
+            let req = Request::Delete {
+                session_id: s.id.clone(),
+            };
             assert!(crate::api::handle(&hub, &conn, req).await.is_err());
             assert!(registered(&hub, &s) && deleted.count() == 0);
             hub.remove_session(&s.id); // teardown only, never a success witness
@@ -5246,7 +7401,9 @@ pub(crate) mod tests {
         drop(base);
         drop(s);
         assert!(weak.upgrade().is_none());
-        if success { exit.wait().await; }
+        if success {
+            exit.wait().await;
+        }
         assert_eq!(exit.count(), 1);
         drop(connection);
     }
@@ -5257,7 +7414,9 @@ pub(crate) mod tests {
                 close_boundary(text, delete, cut).await;
             }
         }
-        for cut in ["failed", "pending"] { close_boundary(text, false, cut).await; }
+        for cut in ["failed", "pending"] {
+            close_boundary(text, false, cut).await;
+        }
     }
 
     #[tokio::test]
@@ -5277,14 +7436,32 @@ pub(crate) mod tests {
             {
                 let mut st = s.lock();
                 st.queue.push_back(queued.clone());
-                st.messages.push(user_message(MessageSource::Human, "copy this".into(), vec![]));
+                st.messages.push(user_message(
+                    MessageSource::Human,
+                    "copy this".into(),
+                    vec![],
+                ));
             }
-            let close = Request::Close { session_id: s.id.clone() };
+            let close = Request::Close {
+                session_id: s.id.clone(),
+            };
             if case == "success" {
                 assert!(crate::api::handle(&hub, &conn, close).await.is_ok());
                 assert!(!registered(&hub, &s));
-                assert_eq!(conn.out.drain().iter().filter(|f| matches!(f,
-                    ServerFrame::Event { event: SessionEvent::Closed, .. })).count(), 1);
+                assert_eq!(
+                    conn.out
+                        .drain()
+                        .iter()
+                        .filter(|f| matches!(
+                            f,
+                            ServerFrame::Event {
+                                event: SessionEvent::Closed,
+                                ..
+                            }
+                        ))
+                        .count(),
+                    1
+                );
                 hub.close_db(db);
                 continue;
             }
@@ -5309,31 +7486,68 @@ pub(crate) mod tests {
                         assert!(hub.store.exists(&s.id) && base.conflicted());
                     }
                 }
-                let req = if case == "delete" { Request::Delete { session_id: s.id.clone() } } else { close };
+                let req = if case == "delete" {
+                    Request::Delete {
+                        session_id: s.id.clone(),
+                    }
+                } else {
+                    close
+                };
                 assert!(crate::api::handle(&hub, &conn, req).await.is_err());
             }
             assert!(registered(&hub, &s) && base.conflicted());
             assert!(conn.lock().watch.contains(&s.id));
             {
                 let st = s.lock();
-                assert!(Arc::ptr_eq(&base, &st.text_base) && !st.closed && st.info.closed_at.is_none());
-                assert!(st.messages[1].raw_text() == "copy this" && st.queue.front().is_some_and(|m| m.id == queued.id));
+                assert!(
+                    Arc::ptr_eq(&base, &st.text_base) && !st.closed && st.info.closed_at.is_none()
+                );
+                assert!(
+                    st.messages[1].raw_text() == "copy this"
+                        && st.queue.front().is_some_and(|m| m.id == queued.id)
+                );
             }
             assert!(hub.store.exists(&s.id));
-            let count: i64 = db.query_row("SELECT count(*) FROM messages", [], |r| r.get(0)).unwrap();
+            let count: i64 = db
+                .query_row("SELECT count(*) FROM messages", [], |r| r.get(0))
+                .unwrap();
             assert_eq!(count, 1);
             tokio::time::timeout(SESSION_STOP_WAIT, async {
                 loop {
                     let frames = conn.out.drain();
-                    assert!(!frames.iter().any(|f| matches!(f, ServerFrame::Event { event: SessionEvent::Closed, .. })));
-                    if frames.iter().any(|f| matches!(f, ServerFrame::Event {
-                        event: SessionEvent::Error { text }, .. } if text == SAVE_CONFLICT)) { break; }
+                    assert!(!frames.iter().any(|f| matches!(
+                        f,
+                        ServerFrame::Event {
+                            event: SessionEvent::Closed,
+                            ..
+                        }
+                    )));
+                    if frames.iter().any(|f| {
+                        matches!(f, ServerFrame::Event {
+                        event: SessionEvent::Error { text }, .. } if text == SAVE_CONFLICT)
+                    }) {
+                        break;
+                    }
                     tokio::task::yield_now().await;
                 }
-            }).await.unwrap();
-            let request = Request::Attach { session_id: s.id.clone(), foreground: true, limit: None, goal: None };
-            assert!(matches!(crate::api::handle(&hub, &conn, request).await, Ok(v) if v.to_string().contains("copy this")));
-            assert!(conn.out.drain().iter().any(|f| matches!(f, ServerFrame::Toast { text, .. } if text == SAVE_CONFLICT)));
+            })
+            .await
+            .unwrap();
+            let request = Request::Attach {
+                session_id: s.id.clone(),
+                foreground: true,
+                limit: None,
+                goal: None,
+            };
+            assert!(
+                matches!(crate::api::handle(&hub, &conn, request).await, Ok(v) if v.to_string().contains("copy this"))
+            );
+            assert!(
+                conn.out
+                    .drain()
+                    .iter()
+                    .any(|f| matches!(f, ServerFrame::Toast { text, .. } if text == SAVE_CONFLICT))
+            );
             let weak = Arc::downgrade(&s);
             hub.remove_session(&s.id);
             drop(s);
@@ -5384,7 +7598,8 @@ pub(crate) mod tests {
                     for frame in conn.out.drain() {
                         if let ServerFrame::Event { event, .. } = frame {
                             assert!(!matches!(event, SessionEvent::Closed));
-                            if matches!(event, SessionEvent::Error { text } if text == SAVE_CONFLICT) {
+                            if matches!(event, SessionEvent::Error { text } if text == SAVE_CONFLICT)
+                            {
                                 return;
                             }
                         }
@@ -5392,7 +7607,11 @@ pub(crate) mod tests {
                     tokio::task::yield_now().await;
                 }
             };
-            assert!(tokio::time::timeout(SESSION_STOP_WAIT, notice).await.is_ok());
+            assert!(
+                tokio::time::timeout(SESSION_STOP_WAIT, notice)
+                    .await
+                    .is_ok()
+            );
             let attach = Request::Attach {
                 session_id: s.id.clone(),
                 foreground: true,

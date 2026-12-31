@@ -36,7 +36,10 @@ fn spawn_backend(env: &Env, port: u16, extra_args: &[&str]) -> ChildGuard {
 #[cfg(unix)]
 fn mode_of(path: &std::path::Path) -> u32 {
     use std::os::unix::fs::PermissionsExt as _;
-    startup_ok(std::fs::metadata(path), "O02").permissions().mode() & 0o777
+    startup_ok(std::fs::metadata(path), "O02")
+        .permissions()
+        .mode()
+        & 0o777
 }
 
 fn assert_dual_urls(out: &str, full_key: &str, observer_key: &str) {
@@ -98,7 +101,9 @@ async fn start_proved(env: &mut Env, extra_args: &[&str]) -> (ChildGuard, u16) {
     let mut backend = spawn_backend(env, port, extra_args);
     startup_step(until, async {
         wait_until("O06", || {
-            live_backend_instance(env).and_then(|i| i.observer_token).is_some()
+            live_backend_instance(env)
+                .and_then(|i| i.observer_token)
+                .is_some()
         })
         .await;
         let info = env.direct_instance(&mut backend.0, port, -1);
@@ -173,7 +178,11 @@ async fn cli_rejects_missing_observer_token_equal_keys_and_short_observer_key() 
         ("ws://private@server", FULL_TOKEN, OBSERVER_TOKEN),
         ("ws://user:private@server", FULL_TOKEN, OBSERVER_TOKEN),
         ("ws://server/?token=private", FULL_TOKEN, OBSERVER_TOKEN),
-        ("wss://server/p?a=1&TOKeN=private", FULL_TOKEN, OBSERVER_TOKEN),
+        (
+            "wss://server/p?a=1&TOKeN=private",
+            FULL_TOKEN,
+            OBSERVER_TOKEN,
+        ),
         ("ws://server?to%6ben=private", FULL_TOKEN, OBSERVER_TOKEN),
         ("ws://server/#private", FULL_TOKEN, OBSERVER_TOKEN),
         ("ws:///private", FULL_TOKEN, OBSERVER_TOKEN),
@@ -184,7 +193,13 @@ async fn cli_rejects_missing_observer_token_equal_keys_and_short_observer_key() 
         (NO_BACKEND, FULL_TOKEN, FULL_TOKEN),
     ] {
         let output = env.run(&[
-            "--no-open", "--server", url, "--token", full, "--observer-token", observer,
+            "--no-open",
+            "--server",
+            url,
+            "--token",
+            full,
+            "--observer-token",
+            observer,
         ]);
         assert!(!output.status.success());
         let err = String::from_utf8_lossy(&output.stderr);
@@ -316,16 +331,28 @@ async fn observer_requires_confirmed_readonly_hello() {
     let url = format!("ws://{}/path?tenant=test", listener.local_addr().unwrap());
     let web = env
         .start(&[
-            "--server", &url, "--observer-token", OBSERVER_TOKEN,
-            "--key", OWNER_KEY, "--observer-key", OBSERVER_KEY,
+            "--server",
+            &url,
+            "--observer-token",
+            OBSERVER_TOKEN,
+            "--key",
+            OWNER_KEY,
+            "--observer-key",
+            OBSERVER_KEY,
         ])
         .await;
     let pending_hello = || async {
         let accept = async {
             let stream = listener.accept().await.unwrap().0;
-            tokio_tungstenite::accept_async(TestStream::Plain(stream)).await.unwrap()
+            tokio_tungstenite::accept_async(TestStream::Plain(stream))
+                .await
+                .unwrap()
         };
-        let sign_in = async { Channel::sign_in(web.ws().await, OBSERVER_KEY).await.unwrap() };
+        let sign_in = async {
+            Channel::sign_in(web.ws().await, OBSERVER_KEY)
+                .await
+                .unwrap()
+        };
         let (mut tab, backend) = tokio::join!(sign_in, tokio::time::timeout(STEP_TIMEOUT, accept));
         let mut backend = backend.unwrap();
         let frame = hello(7, "");
@@ -359,7 +386,10 @@ async fn observer_requires_confirmed_readonly_hello() {
                "result":{"readonly":true, "image":{"data":"private"}}}),
     ] {
         let (mut tab, mut backend) = pending_hello().await;
-        backend.send(Message::text(frame.to_string())).await.unwrap();
+        backend
+            .send(Message::text(frame.to_string()))
+            .await
+            .unwrap();
         // next_close fails if *any* business frame was delivered before close.
         assert_eq!(tab.next_close().await, (4400, "bad frame".to_owned()));
     }
@@ -407,7 +437,10 @@ async fn observer_connects_to_running_local_backend_and_server_enforces_read_onl
     env.check_web(&mut web, None);
 
     // Owner creates a live session first.
-    let mut owner = startup_ok(Channel::sign_in_only(web.ws().await, OWNER_KEY).await, "O13");
+    let mut owner = startup_ok(
+        Channel::sign_in_only(web.ws().await, OWNER_KEY).await,
+        "O13",
+    );
     startup_ok(owner.connect_upstream("auto", None, None).await, "O14");
     let cwd = env.startup_cwd();
     let owner_hello = send_hello(&mut owner, 1, &cwd).await;
@@ -422,7 +455,10 @@ async fn observer_connects_to_running_local_backend_and_server_enforces_read_onl
     let sid = created["result"]["session"]["id"].as_str().expect("O17");
 
     // Observer connects via Auto -> discovers running backend's observer_token.
-    let mut obs = startup_ok(Channel::sign_in_only(web.ws().await, OBSERVER_KEY).await, "O18");
+    let mut obs = startup_ok(
+        Channel::sign_in_only(web.ws().await, OBSERVER_KEY).await,
+        "O18",
+    );
     startup_ok(obs.connect_upstream("auto", None, None).await, "O19");
     let obs_hello = send_hello(&mut obs, 1, &cwd).await;
     assert!(obs_hello["ok"] == true, "O20");
@@ -437,18 +473,27 @@ async fn observer_connects_to_running_local_backend_and_server_enforces_read_onl
     let attach = json!({"id": 3, "op": "attach", "session_id": sid, "foreground": true});
     let attached = rpc(&mut obs, attach).await;
     assert!(attached["ok"] == true, "O26");
-    assert!(attached["result"]["snapshot"]["info"]["attached"] == 0, "O27");
+    assert!(
+        attached["result"]["snapshot"]["info"]["attached"] == 0,
+        "O27"
+    );
 
     // Mutating requests and image reads are rejected with ERR_READ_ONLY.
     let create = json!({"id": 4, "op": "create_session", "cwd": cwd});
     let refused = rpc(&mut obs, create).await;
-    assert!(refused["ok"] == false && refused["code"] == ref_proto::ERR_READ_ONLY, "O28");
+    assert!(
+        refused["ok"] == false && refused["code"] == ref_proto::ERR_READ_ONLY,
+        "O28"
+    );
     let image = json!({
         "id": 5, "op": "get_image", "session_id": sid,
         "image_id": format!("message:m0:{}", "a".repeat(64)),
     });
     let denied = rpc(&mut obs, image).await;
-    assert!(denied["ok"] == false && denied["code"] == ref_proto::ERR_READ_ONLY, "O29");
+    assert!(
+        denied["ok"] == false && denied["code"] == ref_proto::ERR_READ_ONLY,
+        "O29"
+    );
     assert!(denied["result"].is_null(), "O30");
     drop(obs);
     drop(owner);
@@ -480,14 +525,26 @@ async fn observer_images_are_live_only_and_never_reuse_owner_links() {
     let url = format!("ws://{}/", running.addr);
     let web = env
         .start(&[
-            "--server", &url, "--token", FULL_TOKEN, "--observer-token", OBSERVER_TOKEN,
-            "--key", OWNER_KEY, "--observer-key", OBSERVER_KEY,
+            "--server",
+            &url,
+            "--token",
+            FULL_TOKEN,
+            "--observer-token",
+            OBSERVER_TOKEN,
+            "--key",
+            OWNER_KEY,
+            "--observer-key",
+            OBSERVER_KEY,
         ])
         .await;
     let mut owner = Channel::sign_in(web.ws().await, OWNER_KEY).await.unwrap();
     let cwd = env.dir.to_string_lossy().into_owned();
     assert_eq!(send_hello(&mut owner, 1, &cwd).await["ok"], true);
-    let created = rpc(&mut owner, json!({"id": 2, "op": "create_session", "cwd": cwd})).await;
+    let created = rpc(
+        &mut owner,
+        json!({"id": 2, "op": "create_session", "cwd": cwd}),
+    )
+    .await;
     let sid = created["result"]["session"]["id"].as_str().unwrap();
     let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
     let message = ref_server::session::user_message(
@@ -500,8 +557,13 @@ async fn observer_images_are_live_only_and_never_reuse_owner_links() {
     session.lock().messages.push(message);
     ref_server::ops::persist(&running.hub, &session);
 
-    let mut observer = Channel::sign_in(web.ws().await, OBSERVER_KEY).await.unwrap();
-    assert_eq!(send_hello(&mut observer, 1, &cwd).await["result"]["readonly"], true);
+    let mut observer = Channel::sign_in(web.ws().await, OBSERVER_KEY)
+        .await
+        .unwrap();
+    assert_eq!(
+        send_hello(&mut observer, 1, &cwd).await["result"]["readonly"],
+        true
+    );
     let list = rpc(&mut observer, json!({"id": 2, "op": "list_sessions"})).await;
     assert_eq!(list["result"]["sessions"][0]["id"], sid);
     let request = json!({"id": 3, "op": "get_image", "session_id": sid, "image_id": image_id});
@@ -518,28 +580,49 @@ async fn observer_images_are_live_only_and_never_reuse_owner_links() {
         assert_ne!(link[field], full["result"]["image"][field]);
     }
     let base = format!("/api/image/v1/{}", link["scope"].as_str().unwrap());
-    let bind = web.http.post(web.url(&format!("{base}/bind")))
+    let bind = web
+        .http
+        .post(web.url(&format!("{base}/bind")))
         .header("origin", web.origin())
         .header("content-type", "application/json")
         .body(json!({"bind": link["bind"]}).to_string())
-        .send().await.unwrap();
+        .send()
+        .await
+        .unwrap();
     assert_eq!(bind.status(), 204);
-    let cookie = bind.headers()["set-cookie"].to_str().unwrap().split(';').next().unwrap();
+    let cookie = bind.headers()["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap();
     let path = format!("{base}/{}", link["object"].as_str().unwrap());
     let get = || web.http.get(web.url(&path)).header("cookie", cookie);
     let image = get().send().await.unwrap();
     assert_eq!(image.status(), 200);
 
-    let close = rpc(&mut owner, json!({"id": 4, "op": "close", "session_id": sid})).await;
+    let close = rpc(
+        &mut owner,
+        json!({"id": 4, "op": "close", "session_id": sid}),
+    )
+    .await;
     assert_eq!(close["ok"], true);
     let empty = rpc(&mut observer, json!({"id": 4, "op": "list_sessions"})).await;
     assert_eq!(empty["result"]["sessions"], json!([]));
-    let denied = rpc(&mut observer, json!({
-        "id": 5, "op": "get_image", "session_id": sid, "image_id": image_id,
-    })).await;
+    let denied = rpc(
+        &mut observer,
+        json!({
+            "id": 5, "op": "get_image", "session_id": sid, "image_id": image_id,
+        }),
+    )
+    .await;
     assert_eq!(denied["ok"], false);
     assert!(denied["result"].is_null());
-    let old = get().header("if-none-match", image.headers()["etag"].clone()).send().await.unwrap();
+    let old = get()
+        .header("if-none-match", image.headers()["etag"].clone())
+        .send()
+        .await
+        .unwrap();
     assert_eq!(old.status(), 404);
 }
 
@@ -554,7 +637,10 @@ async fn default_startup_auto_creates_observer_key_prints_both_urls_and_authenti
     let obs_path = env.state_dir().join("web/observer-token");
     let login_token = startup_ok(std::fs::read_to_string(&login_path), "O31");
     let obs_key = startup_ok(std::fs::read_to_string(&obs_path), "O32");
-    assert!(!login_token.is_empty() && !obs_key.is_empty() && obs_key != login_token, "O33");
+    assert!(
+        !login_token.is_empty() && !obs_key.is_empty() && obs_key != login_token,
+        "O33"
+    );
     #[cfg(unix)]
     {
         assert!(mode_of(&login_path) == 0o600, "O34");
@@ -568,13 +654,23 @@ async fn default_startup_auto_creates_observer_key_prints_both_urls_and_authenti
     let cwd = env.startup_cwd();
     let obs_hello = send_hello(&mut obs, 1, &cwd).await;
     assert!(obs_hello["ok"] == true, "O39");
-    assert!(obs_hello["result"]["readonly"] == true && obs_hello["result"]["cwd"] == "", "O40");
+    assert!(
+        obs_hello["result"]["readonly"] == true && obs_hello["result"]["cwd"] == "",
+        "O40"
+    );
 
-    let list = rpc(&mut obs, serde_json::json!({"id": 2, "op": "list_sessions"})).await;
+    let list = rpc(
+        &mut obs,
+        serde_json::json!({"id": 2, "op": "list_sessions"}),
+    )
+    .await;
     assert!(list["ok"] == true, "O41");
     let create = serde_json::json!({"id": 3, "op": "create_session", "cwd": cwd});
     let refused = rpc(&mut obs, create).await;
-    assert!(refused["ok"] == false && refused["code"] == ref_proto::ERR_READ_ONLY, "O42");
+    assert!(
+        refused["ok"] == false && refused["code"] == ref_proto::ERR_READ_ONLY,
+        "O42"
+    );
 
     let second = env.run(&["--no-open"]);
     assert!(second.status.success(), "O43");

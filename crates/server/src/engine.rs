@@ -149,27 +149,43 @@ pub(crate) struct PeerAccepted {
 /// Under both session locks. The ledger is a leaf: no lookup, emission,
 /// persistence or spawning under it. Admission failures leave no entry.
 pub(crate) fn submit_peer_locked(
-    hub: &Arc<Hub>, s: &Arc<Session>, st: &mut SessionState, msg: Message,
+    hub: &Arc<Hub>,
+    s: &Arc<Session>,
+    st: &mut SessionState,
+    msg: Message,
     record: Option<crate::hub::PeerRecord>,
 ) -> Result<PeerAccepted, String> {
     const REJECTED: &str = "Message was not accepted.";
     crate::api::editable(hub, s, st).map_err(|_| REJECTED)?;
-    if st.handoff_queue.is_some() || st.writable_from().is_none() || msg.role != Role::User
+    if st.handoff_queue.is_some()
+        || st.writable_from().is_none()
+        || msg.role != Role::User
         || st.messages.iter().chain(&st.queue).any(|m| m.id == msg.id)
     {
         return Err(REJECTED.into());
     }
     let queued = queue_submission(hub, s, st);
     let accept = |st: &mut SessionState, msg| {
-        if queued { st.queue.push_back(msg); } else { st.push_message(msg); }
+        if queued {
+            st.queue.push_back(msg);
+        } else {
+            st.push_message(msg);
+        }
     };
     match (&msg.source, record) {
-        (MessageSource::Peer { from_id, msg_id, .. }, Some(mut rec))
-            if *msg_id == msg.id && *from_id == rec.from_id && rec.to_id == s.id
-                && rec.to_name == st.info.name =>
+        (
+            MessageSource::Peer {
+                from_id, msg_id, ..
+            },
+            Some(mut rec),
+        ) if *msg_id == msg.id
+            && *from_id == rec.from_id
+            && rec.to_id == s.id
+            && rec.to_name == st.info.name =>
         {
             let mut ledger = lock(&hub.peer_msgs);
-            let std::collections::hash_map::Entry::Vacant(entry) = ledger.entry(msg.id.clone()) else {
+            let std::collections::hash_map::Entry::Vacant(entry) = ledger.entry(msg.id.clone())
+            else {
                 return Err(REJECTED.into());
             };
             rec.time = now_ms();
@@ -184,9 +200,16 @@ pub(crate) fn submit_peer_locked(
 
 /// The sender lock is gone but the target lock has never been released.
 pub(crate) fn announce_peer_locked(
-    hub: &Arc<Hub>, s: &Arc<Session>, st: &mut SessionState, accepted: PeerAccepted,
+    hub: &Arc<Hub>,
+    s: &Arc<Session>,
+    st: &mut SessionState,
+    accepted: PeerAccepted,
 ) {
-    let tail = if accepted.queued { st.queue.back() } else { st.messages.last() };
+    let tail = if accepted.queued {
+        st.queue.back()
+    } else {
+        st.messages.last()
+    };
     let msg = tail.expect("accepted message").clone();
     maybe_title(hub, s, st, &msg);
     if accepted.queued {
@@ -244,7 +267,8 @@ pub(crate) fn remove_queued(
 ) -> Option<Message> {
     let removed = {
         let mut st = s.lock();
-        if st.window_start_seq != window || crate::api::editable(hub, s, &st).is_err()
+        if st.window_start_seq != window
+            || crate::api::editable(hub, s, &st).is_err()
             || !crate::api::can_restore(conn)
         {
             return None;
@@ -279,7 +303,10 @@ pub(crate) fn append_only(hub: &Arc<Hub>, s: &Arc<Session>, msg: Message) {
 }
 
 pub(crate) fn append_only_locked(
-    hub: &Arc<Hub>, s: &Arc<Session>, st: &mut SessionState, msg: Message,
+    hub: &Arc<Hub>,
+    s: &Arc<Session>,
+    st: &mut SessionState,
+    msg: Message,
 ) {
     if queue_submission(hub, s, st) {
         st.queue.push_back(msg);
@@ -422,7 +449,8 @@ pub(crate) fn abort_for_undo_locked(
     st: &mut SessionState,
     run_id: u64,
 ) -> Option<Arc<OnceLock<String>>> {
-    if crate::api::editable(hub, s, st).is_err() || crate::ops::update_held(hub, s, st)
+    if crate::api::editable(hub, s, st).is_err()
+        || crate::ops::update_held(hub, s, st)
         || !st.queue.is_empty()
     {
         return None;
@@ -625,7 +653,7 @@ fn finish_run(hub: &Arc<Hub>, s: &Arc<Session>, id: u64, completed: bool) {
     }
     #[cfg(test)]
     {
-        use crate::store::final_probe::{hit, Point};
+        use crate::store::final_probe::{Point, hit};
         hit(&hub.store.path, &s.id, Point::BeforeFinishPersist);
     }
     crate::ops::persist(hub, s);
@@ -664,7 +692,8 @@ async fn run_loop(
         let compactable = crate::compaction::compactable_upto(&s.lock().messages).is_some();
         let should_compact = prep.cfg.compaction.auto && auto > 0 && used >= auto && compactable;
         if should_compact
-            && let Err(e) = crate::compaction::compact(hub, s, &prep, cancel, ErrorScope::Plain).await
+            && let Err(e) =
+                crate::compaction::compact(hub, s, &prep, cancel, ErrorScope::Plain).await
         {
             if cancel.is_cancelled() {
                 return Outcome::Aborted;
@@ -934,7 +963,11 @@ const READ: &str = "read";
 /// from messages. Project the same request before resolving any attachment bytes.
 fn wire_read_available(p: &Prep, req: &ref_llm::Request) -> bool {
     let mut reads = p.tools.iter().filter(|e| e.def.name == READ);
-    if !reads.next().is_some_and(|e| matches!(e.kind, Kind::Builtin)) || reads.next().is_some() {
+    if !reads
+        .next()
+        .is_some_and(|e| matches!(e.kind, Kind::Builtin))
+        || reads.next().is_some()
+    {
         return false;
     }
 
@@ -966,9 +999,9 @@ fn same_definition(api: ApiKind, tool: &Value, host: &Value) -> bool {
     if let Some(cache) = tool.get("cache_control") {
         let valid = cache["type"] == "ephemeral"
             && cache.get("ttl").is_none_or(|v| v == "5m" || v == "1h")
-            && cache.as_object().is_some_and(|fields| {
-                fields.keys().all(|k| matches!(k.as_str(), "type" | "ttl"))
-            });
+            && cache
+                .as_object()
+                .is_some_and(|fields| fields.keys().all(|k| matches!(k.as_str(), "type" | "ttl")));
         if !valid {
             return false;
         }
@@ -1139,7 +1172,10 @@ fn plain_include(api: ApiKind, model: &Model, value: &Value) -> bool {
         ApiKind::OpenAIResponses => {}
     }
     let opts = &model.options;
-    if opts.get("store").is_some_and(|v| v.as_bool() != Some(false)) {
+    if opts
+        .get("store")
+        .is_some_and(|v| v.as_bool() != Some(false))
+    {
         return false;
     }
     // Match Responses' first-present, trimmed option lookup. Never use one
@@ -1169,7 +1205,11 @@ fn plain_include(api: ApiKind, model: &Model, value: &Value) -> bool {
 fn plain_temperature(provider: &Provider, model: &Model, value: &Value) -> bool {
     let opts = &model.options;
     if opts.get("temperature").is_some_and(|v| v != value)
-        || model.temperature.map(Value::from).as_ref().is_some_and(|v| v != value)
+        || model
+            .temperature
+            .map(Value::from)
+            .as_ref()
+            .is_some_and(|v| v != value)
     {
         return false;
     }
@@ -1221,10 +1261,21 @@ fn plain_options(provider: &Provider, model: &Model) -> bool {
             temperature = Some(t);
             true
         }
-        "temperature" | "topP" | "top_p" | "topK" | "top_k" | "max_tokens" | "max_output_tokens"
-        | "max_completion_tokens" | "seed" => value.is_number(),
-        "store" | "parallelToolCalls" | "parallel_tool_calls" | "disableParallelToolUse"
-        | "setCacheKey" | "strictJsonSchema" => value.is_boolean(),
+        "temperature"
+        | "topP"
+        | "top_p"
+        | "topK"
+        | "top_k"
+        | "max_tokens"
+        | "max_output_tokens"
+        | "max_completion_tokens"
+        | "seed" => value.is_number(),
+        "store"
+        | "parallelToolCalls"
+        | "parallel_tool_calls"
+        | "disableParallelToolUse"
+        | "setCacheKey"
+        | "strictJsonSchema" => value.is_boolean(),
         "reasoningEffort" | "reasoning_effort" | "reasoningSummary" | "reasoning_summary"
         | "effort" | "textVerbosity" | "serviceTier" | "service_tier" | "promptCacheKey"
         | "prompt_cache_key" | "safetyIdentifier" => value.is_string(),
@@ -1416,9 +1467,16 @@ async fn stream_with_retry(
                 }
                 let e = public_error(raw, scope);
                 if e.context_overflow {
-                    let np =
-                        recover_from_overflow(hub, s, p, cancel, &mut overflow_compacted, &e, scope)
-                            .await?;
+                    let np = recover_from_overflow(
+                        hub,
+                        s,
+                        p,
+                        cancel,
+                        &mut overflow_compacted,
+                        &e,
+                        scope,
+                    )
+                    .await?;
                     prep_owned = Some(np);
                     continue;
                 }
@@ -2192,7 +2250,10 @@ impl CallCtx<'_> {
             part_index: call.index,
         };
         let on_output = live_output_sink(
-            hub, s, &call_ref, matches!(entry.kind, Kind::Builtin | Kind::Harness),
+            hub,
+            s,
+            &call_ref,
+            matches!(entry.kind, Kind::Builtin | Kind::Harness),
         );
         let mut handle = tokio::spawn(toolset::dispatch(
             hub.clone(),
@@ -2325,14 +2386,27 @@ fn live_output_sink(
             return;
         };
         let mut st = s.lock();
-        if st.closed || !crate::ops::registered(&hub, &s)
+        if st.closed
+            || !crate::ops::registered(&hub, &s)
             || st.run.as_ref().map(|run| run.id) != Some(run_id)
         {
             return;
         }
-        let Some(mi) = writable_assistant(&st, &call_ref.message_id) else { return };
-        let Some(part) = st.messages[mi].parts.get_mut(call_ref.part_index) else { return };
-        let Part::Tool { call_id, state: ToolState::Running, meta, .. } = part else { return };
+        let Some(mi) = writable_assistant(&st, &call_ref.message_id) else {
+            return;
+        };
+        let Some(part) = st.messages[mi].parts.get_mut(call_ref.part_index) else {
+            return;
+        };
+        let Part::Tool {
+            call_id,
+            state: ToolState::Running,
+            meta,
+            ..
+        } = part
+        else {
+            return;
+        };
         if *call_id != call_ref.call_id {
             return;
         }
@@ -2342,11 +2416,14 @@ fn live_output_sink(
         };
         m.insert(LIVE_OUTPUT_KEY.into(), json!(tail));
         *meta = Some(Value::Object(m));
-        hub.emit(&s.id, SessionEvent::Part {
-            message_id: call_ref.message_id.clone(),
-            index: call_ref.part_index,
-            part: part.clone(),
-        });
+        hub.emit(
+            &s.id,
+            SessionEvent::Part {
+                message_id: call_ref.message_id.clone(),
+                index: call_ref.part_index,
+                part: part.clone(),
+            },
+        );
     }))
 }
 
@@ -2429,12 +2506,27 @@ mod tests {
         crate::ops::close_session(&hub, &a).await;
         let c = hub.add_conn();
         c.lock().hello = true;
-        assert!(crate::api::handle(&hub, &c, attach_req(&a, true)).await.is_ok());
+        assert!(
+            crate::api::handle(&hub, &c, attach_req(&a, true))
+                .await
+                .is_ok()
+        );
         let b = hub.session(&a.id).expect("reopened");
         c.out.drain();
-        let append = |s| super::append_only(&hub, s, user_message(MessageSource::Shell, "late".into(), vec![]));
+        let append = |s| {
+            super::append_only(
+                &hub,
+                s,
+                user_message(MessageSource::Shell, "late".into(), vec![]),
+            )
+        };
         append(&a);
-        assert!(!c.out.drain().iter().any(|f| matches!(f, ServerFrame::Event { .. })));
+        assert!(
+            !c.out
+                .drain()
+                .iter()
+                .any(|f| matches!(f, ServerFrame::Event { .. }))
+        );
         for s in [&a, &b] {
             let st = s.lock();
             assert!(st.messages.len() == 1 && st.queue.is_empty());
@@ -2474,7 +2566,12 @@ mod tests {
             assert!(wait_idle(&s, crate::ops::SESSION_STOP_WAIT).await);
             assert_eq!(calls.load(Ordering::SeqCst), 0);
             assert!(result.is_err() && s.lock().last_run_id.is_none());
-            assert!(!c.out.drain().iter().any(|f| matches!(f, ref_proto::ServerFrame::Event { .. })));
+            assert!(
+                !c.out
+                    .drain()
+                    .iter()
+                    .any(|f| matches!(f, ref_proto::ServerFrame::Event { .. }))
+            );
         }
     }
 
@@ -2484,20 +2581,46 @@ mod tests {
         let c = hub.add_conn();
         c.lock().hello = true;
         c.lock().watch_all = true;
-        let part = super::tool_part("call".into(), "tool".into(), String::new(), json!({}), String::new(), None, 1);
+        let part = super::tool_part(
+            "call".into(),
+            "tool".into(),
+            String::new(),
+            json!({}),
+            String::new(),
+            None,
+            1,
+        );
         let msg = new_message(Role::Assistant, MessageSource::Human, vec![part]);
-        let call = super::ToolCallRef { message_id: msg.id.clone(), call_id: "call".into(), part_index: 0 };
+        let call = super::ToolCallRef {
+            message_id: msg.id.clone(),
+            call_id: "call".into(),
+            part_index: 0,
+        };
         s.lock().messages.push(msg);
         assert!(super::start_custom_run(&hub, &s, |_, _, _| async {}).is_ok());
         super::set_state(&hub, &s, &call.message_id, 0, ToolState::Running, None);
         let sink = || super::live_output_sink(&hub, &s, &call, true).expect("output");
         sink()("before");
         let late = sink();
-        super::finish_tool(&hub, &s, &call.message_id, 0, ToolState::Done, ref_tools::ToolOutput::ok("done"));
+        super::finish_tool(
+            &hub,
+            &s,
+            &call.message_id,
+            0,
+            ToolState::Done,
+            ref_tools::ToolOutput::ok("done"),
+        );
         c.out.drain();
         late("after");
         assert!(c.out.drain().is_empty());
-        assert!(matches!(&s.lock().messages[1].parts[0], Part::Tool { state: ToolState::Done, meta: None, .. }));
+        assert!(matches!(
+            &s.lock().messages[1].parts[0],
+            Part::Tool {
+                state: ToolState::Done,
+                meta: None,
+                ..
+            }
+        ));
         assert!(wait_idle(&s, crate::ops::SESSION_STOP_WAIT).await);
     }
 
@@ -2545,10 +2668,20 @@ mod tests {
         use ref_llm::{ChatMessage, Model, Request, UserContent, build_body};
         use serde_json::Value;
 
-        let super::Prep { provider, mut model, .. } = wire_prep(OpenAIChat);
+        let super::Prep {
+            provider,
+            mut model,
+            ..
+        } = wire_prep(OpenAIChat);
         model.options.insert("temperature".into(), json!(0.3));
         assert!(super::plain_options(&provider, &model));
-        for key in ["input", "messages", "body", "extraBody", "previous_response_id"] {
+        for key in [
+            "input",
+            "messages",
+            "body",
+            "extraBody",
+            "previous_response_id",
+        ] {
             model.options.insert(key.into(), json!({}));
             assert!(!super::plain_options(&provider, &model));
             model.options.remove(key);
@@ -2556,13 +2689,19 @@ mod tests {
 
         let req = Request {
             system: vec!["test".into()],
-            messages: vec![ChatMessage::User(vec![UserContent::Text("question".into())])],
+            messages: vec![ChatMessage::User(vec![UserContent::Text(
+                "question".into(),
+            )])],
             tools: vec![],
             session_id: "fixed-session".into(),
         };
         let include = json!(["reasoning.encrypted_content"]);
         for api in [OpenAIChat, OpenAIResponses, Anthropic] {
-            let super::Prep { provider, mut model, .. } = wire_prep(api);
+            let super::Prep {
+                provider,
+                mut model,
+                ..
+            } = wire_prep(api);
             model.id = "m".into();
             let wire = |m: &Model| {
                 build_body(&provider, m, &req).unwrap_or_else(|_| panic!("diagnostic wire"))
@@ -2602,8 +2741,12 @@ mod tests {
             equivalent(true, json!({"store":false,"include":include}), false);
             equivalent(false, json!({"body":{"temperature":0.3}}), true);
             equivalent(false, json!({"extraBody":{"temperature":0.3}}), true);
-            equivalent(true, json!({"include":include,"body":{"temperature":0.3},
-                                    "extraBody":{"temperature":0.3}}), true);
+            equivalent(
+                true,
+                json!({"include":include,"body":{"temperature":0.3},
+                                    "extraBody":{"temperature":0.3}}),
+                true,
+            );
             let rejected = |reasoning, options: Value| {
                 let mut m = model.clone();
                 m.reasoning = reasoning;
@@ -2611,27 +2754,47 @@ mod tests {
                 assert!(!super::plain_options(&provider, &m));
             };
             for bad in [
-                json!(null), json!([]), json!("reasoning.encrypted_content"), json!([false]),
-                json!(["other"]), json!(["reasoning.encrypted_content","other"]),
-                json!(["reasoning.encrypted_content","reasoning.encrypted_content"]),
+                json!(null),
+                json!([]),
+                json!("reasoning.encrypted_content"),
+                json!([false]),
+                json!(["other"]),
+                json!(["reasoning.encrypted_content", "other"]),
+                json!(["reasoning.encrypted_content", "reasoning.encrypted_content"]),
             ] {
                 rejected(true, json!({"include":bad}));
             }
             for key in ["body", "extraBody"] {
                 for bad in [
-                    json!(null), json!(false), json!([]), json!({}), json!({"include":include}),
-                    json!({"temperature":null}), json!({"temperature":true}),
-                    json!({"temperature":"0.3"}), json!({"temperature":{"input":[]}}),
-                    json!({"temperature":0.3,"top_p":0.5}), json!({"temperature":0.3,"messages":[]}),
+                    json!(null),
+                    json!(false),
+                    json!([]),
+                    json!({}),
+                    json!({"include":include}),
+                    json!({"temperature":null}),
+                    json!({"temperature":true}),
+                    json!({"temperature":"0.3"}),
+                    json!({"temperature":{"input":[]}}),
+                    json!({"temperature":0.3,"top_p":0.5}),
+                    json!({"temperature":0.3,"messages":[]}),
                 ] {
                     rejected(true, json!({(key):bad,"include":include}));
                 }
             }
             for key in [
-                "messages", "input", "instructions", "system", "previousResponseId",
-                "previous_response_id", "tools", "unknown",
+                "messages",
+                "input",
+                "instructions",
+                "system",
+                "previousResponseId",
+                "previous_response_id",
+                "tools",
+                "unknown",
             ] {
-                rejected(true, json!({(key):"external","include":include,"body":{"temperature":0.3}}));
+                rejected(
+                    true,
+                    json!({(key):"external","include":include,"body":{"temperature":0.3}}),
+                );
             }
             for bad in [
                 json!({"extraBody":{"temperature":0.5},"body":{"temperature":0.3}}),
@@ -2643,7 +2806,9 @@ mod tests {
                 rejected(true, bad);
             }
             let mut sampled = model.clone();
-            sampled.options.insert("body".into(), json!({"temperature":0.3}));
+            sampled
+                .options
+                .insert("body".into(), json!({"temperature":0.3}));
             sampled.temperature = Some(0.5);
             assert!(!super::plain_options(&provider, &sampled));
             sampled.temperature = Some(0.3);
@@ -2666,10 +2831,20 @@ mod tests {
                 rejected(false, json!({"effort":"high","include":include}));
                 rejected(true, json!({"store":true,"include":include}));
                 rejected(true, json!({"reasoning_effort":" none ","include":include}));
-                rejected(true, json!({"reasoningEffort":"high","reasoning_effort":"none","include":include}));
-                rejected(true, json!({"reasoningSummary":"auto","reasoning_summary":" ","include":include}));
-                equivalent(false, json!({"reasoningEffort":"high","reasoningSummary":"auto",
-                                         "include":include,"body":{"temperature":0.3}}), true);
+                rejected(
+                    true,
+                    json!({"reasoningEffort":"high","reasoning_effort":"none","include":include}),
+                );
+                rejected(
+                    true,
+                    json!({"reasoningSummary":"auto","reasoning_summary":" ","include":include}),
+                );
+                equivalent(
+                    false,
+                    json!({"reasoningEffort":"high","reasoningSummary":"auto",
+                                         "include":include,"body":{"temperature":0.3}}),
+                    true,
+                );
             } else {
                 equivalent(false, json!({"include":include}), false);
             }
@@ -2678,7 +2853,10 @@ mod tests {
                 for key in ["effort", "reasoningEffort", "reasoning_effort"] {
                     rejected(false, json!({(key):"high","body":{"temperature":0.3}}));
                 }
-                rejected(false, json!({"thinking":{"type":"disabled"},"body":{"temperature":0.3}}));
+                rejected(
+                    false,
+                    json!({"thinking":{"type":"disabled"},"body":{"temperature":0.3}}),
+                );
                 for (id, options) in [
                     ("claude-opus-4-7", json!({})),
                     ("m", json!({"thinking":{"type":"enabled"}})),
@@ -2767,12 +2945,18 @@ mod tests {
                     let Ok(body) = build_body(&p.provider, &p.model, &req) else {
                         panic!("wire request");
                     };
-                    assert!(super::permits_read(api, &body, &expected) == allow, "actual");
+                    assert!(
+                        super::permits_read(api, &body, &expected) == allow,
+                        "actual"
+                    );
                     assert!(super::wire_read_available(&p, &shell) == allow, "shell");
                 }
             };
             check(json!({}), true);
-            check(json!({"body":{"tools":[write,read],"temperature":0.3}}), true);
+            check(
+                json!({"body":{"tools":[write,read],"temperature":0.3}}),
+                true,
+            );
             check(json!({"extraBody":{"tools":[read]}}), true);
             let mut fake = read.clone();
             let schema = match api {
@@ -2806,12 +2990,18 @@ mod tests {
                 check(json!({"body":{"tool_choice":{"type":"any"}}}), true);
                 let conflict = json!({"type":"auto","name":"read"});
                 check(json!({"body":{"tool_choice":conflict}}), false);
-                check(json!({"extraBody":{"tools":[]},"body":{"tools":[read]}}), true);
+                check(
+                    json!({"extraBody":{"tools":[]},"body":{"tools":[read]}}),
+                    true,
+                );
                 for mode in ["enabled", "adaptive"] {
                     check(json!({"thinking":{"type":mode}}), true);
                     let opts = json!({"thinking":{"type":mode},"body":{"tool_choice":forced}});
                     check(opts, false);
-                    check(json!({"thinking":{"type":mode},"body":{"tool_choice":{"type":"any"}}}), false);
+                    check(
+                        json!({"thinking":{"type":mode},"body":{"tool_choice":{"type":"any"}}}),
+                        false,
+                    );
                     for field in ["temperature", "top_p"] {
                         let mut opts = json!({"thinking":{"type":mode},"body":{}});
                         opts["body"][field] = json!(0.3);
@@ -2838,14 +3028,34 @@ mod tests {
                     check(json!({"body":{"thinking":thinking}}), false);
                 }
                 for budget in [
-                    json!(null), json!(false), json!("1024"), json!(1024.0), json!(-1),
-                    json!(0), json!(1023), json!(32000), json!(32001),
+                    json!(null),
+                    json!(false),
+                    json!("1024"),
+                    json!(1024.0),
+                    json!(-1),
+                    json!(0),
+                    json!(1023),
+                    json!(32000),
+                    json!(32001),
                 ] {
-                    check(json!({"body":{"thinking":{"type":"enabled","budget_tokens":budget}}}), false);
+                    check(
+                        json!({"body":{"thinking":{"type":"enabled","budget_tokens":budget}}}),
+                        false,
+                    );
                 }
                 for thinking in [&active, &adaptive] {
-                    for limit in [json!(null), json!(true), json!("2048"), json!(2048.0), json!(-1), json!(0)] {
-                        check(json!({"body":{"thinking":thinking,"max_tokens":limit}}), false);
+                    for limit in [
+                        json!(null),
+                        json!(true),
+                        json!("2048"),
+                        json!(2048.0),
+                        json!(-1),
+                        json!(0),
+                    ] {
+                        check(
+                            json!({"body":{"thinking":thinking,"max_tokens":limit}}),
+                            false,
+                        );
                     }
                     let mut missing = expected.clone();
                     missing["thinking"] = thinking.clone();
@@ -2853,21 +3063,42 @@ mod tests {
                     assert!(!super::permits_read(api, &missing, &expected));
                     for parallel in [true, false] {
                         let choice = json!({"type":"auto","disable_parallel_tool_use":parallel});
-                        check(json!({"body":{"thinking":thinking,"tool_choice":choice}}), true);
+                        check(
+                            json!({"body":{"thinking":thinking,"tool_choice":choice}}),
+                            true,
+                        );
                     }
                 }
-                check(json!({"body":{"thinking":disabled,"tool_choice":forced}}), true);
+                check(
+                    json!({"body":{"thinking":disabled,"tool_choice":forced}}),
+                    true,
+                );
                 check(json!({"body":{"thinking":active,"max_tokens":1024}}), false);
-                check(json!({"body":{"thinking":active,"max_tokens":1025,
-                                     "tool_choice":{"type":"auto"}}}), true);
-                check(json!({"thinking":{"type":"enabled","budgetTokens":2048},
-                             "body":{"thinking":adaptive}}), false);
-                check(json!({"extraBody":{"thinking":active},"body":{"thinking":adaptive}}), false);
+                check(
+                    json!({"body":{"thinking":active,"max_tokens":1025,
+                                     "tool_choice":{"type":"auto"}}}),
+                    true,
+                );
+                check(
+                    json!({"thinking":{"type":"enabled","budgetTokens":2048},
+                             "body":{"thinking":adaptive}}),
+                    false,
+                );
+                check(
+                    json!({"extraBody":{"thinking":active},"body":{"thinking":adaptive}}),
+                    false,
+                );
                 check(json!({"effort":"high","disableParallelToolUse":true}), true);
-                check(json!({"extraBody":{"thinking":{"type":"enabled","budget_tokens":false}},
-                             "body":{"thinking":{"type":"enabled","budget_tokens":2048}}}), true);
+                check(
+                    json!({"extraBody":{"thinking":{"type":"enabled","budget_tokens":false}},
+                             "body":{"thinking":{"type":"enabled","budget_tokens":2048}}}),
+                    true,
+                );
                 for budget in [10, 40000] {
-                    check(json!({"thinking":{"type":"enabled","budgetTokens":budget}}), true);
+                    check(
+                        json!({"thinking":{"type":"enabled","budgetTokens":budget}}),
+                        true,
+                    );
                 }
                 let mut cached = read.clone();
                 cached["cache_control"] = json!({"type":"ephemeral"});
@@ -2881,21 +3112,30 @@ mod tests {
                 _ => json!({"type":"function","name":name}),
             };
             check(json!({"toolChoice":"none"}), false);
-            check(json!({"tool_choice":"required","parallelToolCalls":false}), true);
-            check(json!({"tool_choice":"none","body":{"tool_choice":"auto"}}), true);
+            check(
+                json!({"tool_choice":"required","parallelToolCalls":false}),
+                true,
+            );
+            check(
+                json!({"tool_choice":"none","body":{"tool_choice":"auto"}}),
+                true,
+            );
             check(json!({"tool_choice":function("read")}), true);
             check(json!({"tool_choice":function("write")}), false);
             for (tools, allow) in [
-                (json!([function("read"),function("write")]), true),
-                (json!([function("read"),function("read")]), false),
+                (json!([function("read"), function("write")]), true),
+                (json!([function("read"), function("read")]), false),
                 (json!([function("write")]), false),
-                (json!([function("read"),function("unknown")]), false),
+                (json!([function("read"), function("unknown")]), false),
             ] {
                 let chat = json!({
                     "type":"allowed_tools", "allowed_tools":{"mode":"auto","tools":tools}
                 });
                 let responses = json!({"type":"allowed_tools","mode":"required","tools":tools});
-                check(json!({"body":{"tool_choice":chat}}), allow && api == OpenAIChat);
+                check(
+                    json!({"body":{"tool_choice":chat}}),
+                    allow && api == OpenAIChat,
+                );
                 check(
                     json!({"body":{"tool_choice":responses}}),
                     allow && api == OpenAIResponses,

@@ -10,8 +10,8 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -24,8 +24,8 @@ use tokio_rustls::TlsConnector;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
-use tokio_tungstenite::tungstenite::protocol::{CloseFrame, WebSocketConfig};
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+use tokio_tungstenite::tungstenite::protocol::{CloseFrame, WebSocketConfig};
 
 /// The page's half of the channel is the code ref-web uses, from the same file.
 #[path = "../../src/channel.rs"]
@@ -395,7 +395,10 @@ impl Env {
 impl StartupProbe {
     fn addr(&self) -> std::net::SocketAddr {
         let addr = startup_ok(self.listener.local_addr(), "H01");
-        assert!(addr.ip() == std::net::Ipv4Addr::LOCALHOST && addr.port() != 0, "H02");
+        assert!(
+            addr.ip() == std::net::Ipv4Addr::LOCALHOST && addr.port() != 0,
+            "H02"
+        );
         addr
     }
 
@@ -500,7 +503,8 @@ fn checked_status(result: &serde_json::Value) -> ref_proto::UpdateStatusInfo {
     for field in ["checked_at", "latest_tag", "latest_version", "latest_url"] {
         assert!(status.get(field).is_some(), "W09");
     }
-    let info: ref_proto::UpdateStatusInfo = startup_ok(serde_json::from_value(status.clone()), "W10");
+    let info: ref_proto::UpdateStatusInfo =
+        startup_ok(serde_json::from_value(status.clone()), "W10");
     assert!(
         info.latest_tag.is_none()
             && info.latest_version.is_none()
@@ -558,7 +562,14 @@ impl Env {
 
 fn open_private(path: &Path, directory: bool) -> File {
     let meta = startup_ok(path.symlink_metadata(), "F01");
-    assert!(if directory { meta.is_dir() } else { meta.is_file() }, "F02");
+    assert!(
+        if directory {
+            meta.is_dir()
+        } else {
+            meta.is_file()
+        },
+        "F02"
+    );
     let mut options = File::options();
     options.read(true);
     #[cfg(windows)]
@@ -576,7 +587,10 @@ fn open_private(path: &Path, directory: bool) -> File {
 fn file_id(file: &File) -> (u64, u64) {
     use std::os::unix::fs::MetadataExt as _;
     let meta = startup_ok(file.metadata(), "F04");
-    assert!(meta.is_dir() || (meta.is_file() && meta.nlink() == 1), "F05");
+    assert!(
+        meta.is_dir() || (meta.is_file() && meta.nlink() == 1),
+        "F05"
+    );
     (meta.dev(), meta.ino())
 }
 
@@ -605,7 +619,10 @@ fn file_id(file: &File) -> (u64, u64) {
     // BY_HANDLE_FILE_INFORMATION layout (13 DWORDs, including three FILETIMEs).
     let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
     let index = (u64::from(info.index_high) << 32) | u64::from(info.index_low);
-    assert!(ok != 0 && info.attributes & 0x400 == 0 && info.links == 1, "F06");
+    assert!(
+        ok != 0 && info.attributes & 0x400 == 0 && info.links == 1,
+        "F06"
+    );
     assert!(info.volume != 0 && index != 0, "F21");
     (info.volume.into(), index)
 }
@@ -618,15 +635,24 @@ fn auto_birth(web: u32, info: &ref_proto::InstanceInfo) -> u64 {
     let stat = startup_ok(fs::read_to_string(proc.join("stat")), "P01");
     // comm can contain spaces and parentheses. Field 3 is state, 4 ppid, 22 starttime.
     let mut fields = stat.rsplit_once(')').expect("P02").1.split_whitespace();
-    assert!(!matches!(fields.next(), None | Some("Z" | "X" | "x")), "P03");
+    assert!(
+        !matches!(fields.next(), None | Some("Z" | "X" | "x")),
+        "P03"
+    );
     assert!(fields.next() == Some(web.to_string().as_str()), "P04");
     let birth = startup_ok(fields.nth(17).expect("P05").parse(), "P06");
     let sibling = Path::new(env!("CARGO_BIN_EXE_ref-web")).with_file_name("ref-server");
     let exe = startup_ok(fs::metadata(proc.join("exe")), "P07");
     let expected = startup_ok(fs::metadata(sibling), "P08");
-    assert!((exe.dev(), exe.ino()) == (expected.dev(), expected.ino()), "P09");
+    assert!(
+        (exe.dev(), exe.ino()) == (expected.dev(), expected.ino()),
+        "P09"
+    );
     let argv = startup_ok(fs::read(proc.join("cmdline")), "P10");
-    let args = format!("\0--port\0{}\0--idle-timeout\0{}\0", info.port, info.idle_timeout);
+    let args = format!(
+        "\0--port\0{}\0--idle-timeout\0{}\0",
+        info.port, info.idle_timeout
+    );
     assert!(argv.ends_with(args.as_bytes()), "P11");
     birth
 }
@@ -639,7 +665,10 @@ fn check_children(web: u32, expected: Option<u32>) {
         let task = startup_ok(task, "P13").path();
         let ids = match fs::read_to_string(task.join("children")) {
             // Web's wait thread can disappear between listing tasks and opening children.
-            Err(e) if e.kind() == io::ErrorKind::NotFound && matches!(task.try_exists(), Ok(false)) => {
+            Err(e)
+                if e.kind() == io::ErrorKind::NotFound
+                    && matches!(task.try_exists(), Ok(false)) =>
+            {
                 continue;
             }
             other => startup_ok(other, "P14"),
@@ -679,10 +708,16 @@ impl Env {
             startup_ok(std::io::Read::read_to_end(&mut file, &mut bytes), "F11");
             let value: serde_json::Value = startup_ok(serde_json::from_slice(&bytes), "F12");
             let pid = value["pid"].as_u64().expect("F13");
-            assert!(entry.file_name() == std::ffi::OsStr::new(&format!("{pid}.json")), "F14");
+            assert!(
+                entry.file_name() == std::ffi::OsStr::new(&format!("{pid}.json")),
+                "F14"
+            );
             record = Some(bytes);
         }
-        assert!(saw_lock == (!web && probe.route == StartupRoute::Auto), "F15");
+        assert!(
+            saw_lock == (!web && probe.route == StartupRoute::Auto),
+            "F15"
+        );
         record
     }
 
@@ -719,7 +754,10 @@ impl Env {
             _ => panic!("P22"),
         };
         let identity = (raw, birth);
-        assert!(probe.server.get_or_init(|| identity.clone()) == &identity, "P23");
+        assert!(
+            probe.server.get_or_init(|| identity.clone()) == &identity,
+            "P23"
+        );
         info
     }
 
@@ -738,7 +776,10 @@ impl Env {
         let probe = self.probe();
         let raw = self.startup_record(true).expect("P26");
         let record: serde_json::Value = startup_ok(serde_json::from_slice(&raw), "P27");
-        assert!(record["pid"] == web.pid() && record["port"] == web.port, "P28");
+        assert!(
+            record["pid"] == web.pid() && record["port"] == web.port,
+            "P28"
+        );
         assert!(probe.web.get_or_init(|| raw.clone()) == &raw, "P29");
         assert!(startup_ok(web.child.try_wait(), "P30").is_none(), "P31");
         #[cfg(target_os = "linux")]
@@ -784,8 +825,14 @@ impl Env {
 }
 
 pub(crate) fn match_hello(result: &serde_json::Value, info: &ref_proto::InstanceInfo) {
-    assert!(result["protocol"] == 8 && result["protocol"] == ref_proto::PROTOCOL_VERSION, "W17");
-    assert!(result.get("readonly").is_none() && result["server_version"] == info.version, "W18");
+    assert!(
+        result["protocol"] == 8 && result["protocol"] == ref_proto::PROTOCOL_VERSION,
+        "W17"
+    );
+    assert!(
+        result.get("readonly").is_none() && result["server_version"] == info.version,
+        "W18"
+    );
     let public = serde_json::json!({
         "pid": info.pid, "port": info.port, "bind": info.bind, "allow_hosts": info.allow_hosts,
         "idle_timeout": info.idle_timeout, "started_at": info.started_at, "version": info.version,

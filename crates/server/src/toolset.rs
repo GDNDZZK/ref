@@ -604,8 +604,12 @@ fn run_goal_tool(hub: &Arc<Hub>, s: &Arc<Session>, input: &Value) -> Result<Stri
     }
     let (saved, note) = {
         let mut st = s.lock();
-        if st.closed || !crate::ops::registered(hub, s) || st.info.cwd != cwd
-            || st.info.goal != current || st.info.agent != agent || !Arc::ptr_eq(&st.cfg, &cfg)
+        if st.closed
+            || !crate::ops::registered(hub, s)
+            || st.info.cwd != cwd
+            || st.info.goal != current
+            || st.info.agent != agent
+            || !Arc::ptr_eq(&st.cfg, &cfg)
         {
             return Err("Session changed. Please retry.".into());
         }
@@ -1473,8 +1477,14 @@ mod tests {
         let f = crate::ops::tests::reload_fixture(true).await;
         let before = f.baseline();
         let mut work = Box::pin(dispatch(
-            f.hub.clone(), f.a.clone(), Kind::Harness, RELOAD_CONFIG.into(),
-            json!({}), CancellationToken::new(), None, None,
+            f.hub.clone(),
+            f.a.clone(),
+            Kind::Harness,
+            RELOAD_CONFIG.into(),
+            json!({}),
+            CancellationToken::new(),
+            None,
+            None,
         ));
         let close = f.reserve_during_read(&mut work).await;
         let out = work.await;
@@ -1482,8 +1492,11 @@ mod tests {
         let unchanged = f.unchanged(before);
         assert!(refused.is_err_and(|e| e.contains("foreground session")));
         f.check_return();
-        assert!(unchanged && out.is_error
-            && out.text == format!("Reload failed: {}", crate::ops::tests::BUSY));
+        assert!(
+            unchanged
+                && out.is_error
+                && out.text == format!("Reload failed: {}", crate::ops::tests::BUSY)
+        );
     }
 
     #[tokio::test]

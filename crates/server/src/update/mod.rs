@@ -164,7 +164,11 @@ impl UpdateManager {
     }
 
     pub(crate) fn session_edit(&self) -> Result<SessionEdit, String> {
-        let edit = self.edits.clone().try_read_owned().map_err(|_| HANDOFF_BUSY)?;
+        let edit = self
+            .edits
+            .clone()
+            .try_read_owned()
+            .map_err(|_| HANDOFF_BUSY)?;
         // The updater may own the queues even after releasing the write guard.
         if self.departing.load(Ordering::Acquire) || self.quarantined.load(Ordering::Acquire) {
             return Err(HANDOFF_BUSY.into());
@@ -177,7 +181,11 @@ impl UpdateManager {
     }
 
     fn begin_handoff(&self) -> Result<OwnedRwLockWriteGuard<()>, String> {
-        let edit = self.edits.clone().try_write_owned().map_err(|_| HANDOFF_BUSY)?;
+        let edit = self
+            .edits
+            .clone()
+            .try_write_owned()
+            .map_err(|_| HANDOFF_BUSY)?;
         if self.departing.load(Ordering::Acquire) || self.quarantined.load(Ordering::Acquire) {
             return Err(HANDOFF_BUSY.into());
         }
@@ -203,14 +211,18 @@ impl UpdateManager {
     }
 
     fn restore_blocked(&self, state: &UpdateState) -> bool {
-        state.restoring || state.restore_notice == Some(RestoreNotice::Missed)
+        state.restoring
+            || state.restore_notice == Some(RestoreNotice::Missed)
             || self.quarantined.load(Ordering::Acquire)
     }
 
     pub(crate) fn last_open_allowed(&self) -> bool {
         let state = lock(&self.state);
-        !self.departing.load(Ordering::Acquire) && !self.quarantined.load(Ordering::Acquire)
-            && !state.restoring && state.restore_id.is_none() && state.restore_notice.is_none()
+        !self.departing.load(Ordering::Acquire)
+            && !self.quarantined.load(Ordering::Acquire)
+            && !state.restoring
+            && state.restore_id.is_none()
+            && state.restore_notice.is_none()
     }
 
     pub fn set_pending_update_tool(&self, tool: resume::PendingUpdateTool) {
@@ -396,21 +408,23 @@ impl UpdateManager {
             None
         };
         #[cfg(windows)]
-        let blocked = blocked.or_else(|| if Self::is_busy_phase(st.phase) {
-            Some("Update already in progress".to_owned())
-        } else if self.is_mock {
-            None
-        } else {
-            match (
-                self.update_scope(),
-                &st.latest_release,
-                ref_proto::RELEASE_TARGET,
-            ) {
-                (Err(e), _, _) => Some(e),
-                (Ok(Some(owner)), Some(release), Some(target)) if has_update => {
-                    install::managed_eligible(&owner, release, target).err()
+        let blocked = blocked.or_else(|| {
+            if Self::is_busy_phase(st.phase) {
+                Some("Update already in progress".to_owned())
+            } else if self.is_mock {
+                None
+            } else {
+                match (
+                    self.update_scope(),
+                    &st.latest_release,
+                    ref_proto::RELEASE_TARGET,
+                ) {
+                    (Err(e), _, _) => Some(e),
+                    (Ok(Some(owner)), Some(release), Some(target)) if has_update => {
+                        install::managed_eligible(&owner, release, target).err()
+                    }
+                    _ => None,
                 }
-                _ => None,
             }
         });
         let should_probe_writable = has_update && is_release_build && !self.is_mock && has_assets;
@@ -462,7 +476,10 @@ impl UpdateManager {
             phase: if notice { UpdatePhase::Error } else { st.phase },
             downloaded_bytes: st.downloaded_bytes,
             total_bytes: st.total_bytes,
-            error: st.error.clone().or_else(|| notice.then(|| resume::SLOT_ERROR.to_owned())),
+            error: st
+                .error
+                .clone()
+                .or_else(|| notice.then(|| resume::SLOT_ERROR.to_owned())),
             checked_at: st.checked_at,
             just_updated_from: st.just_updated_from.clone(),
         }
@@ -503,7 +520,9 @@ impl UpdateManager {
                 let checked_at = checked.checked_at;
                 let status = {
                     let mut st = lock(&self.state);
-                    if self.restore_blocked(&st) { return; }
+                    if self.restore_blocked(&st) {
+                        return;
+                    }
                     st.latest_release = release.clone();
                     st.checked_at = Some(checked_at);
                     if !Self::is_busy_phase(st.phase)
@@ -545,7 +564,11 @@ impl UpdateManager {
         {
             let mut st = lock(&self.state);
             let blocked = cfg!(windows) && (st.phase == UpdatePhase::Error || st.error.is_some());
-            if self.restore_blocked(&st) || st.restore_notice.is_some() || Self::is_busy_phase(st.phase) || blocked {
+            if self.restore_blocked(&st)
+                || st.restore_notice.is_some()
+                || Self::is_busy_phase(st.phase)
+                || blocked
+            {
                 return;
             }
             st.phase = UpdatePhase::Downloading;
@@ -1720,14 +1743,26 @@ mod tests {
             let name = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
             // SAFETY: the flags are valid; a successful call returns a new fd.
             let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
-            assert!(fd >= 0, "inotify_init1: {}", std::io::Error::last_os_error());
+            assert!(
+                fd >= 0,
+                "inotify_init1: {}",
+                std::io::Error::last_os_error()
+            );
             // SAFETY: this is the sole owner of the new descriptor.
             let file = unsafe { std::fs::File::from_raw_fd(fd) };
             // SAFETY: the live descriptor and NUL-terminated path outlive the call.
             let wd = unsafe {
-                libc::inotify_add_watch(file.as_raw_fd(), name.as_ptr(), libc::IN_OPEN | libc::IN_ACCESS)
+                libc::inotify_add_watch(
+                    file.as_raw_fd(),
+                    name.as_ptr(),
+                    libc::IN_OPEN | libc::IN_ACCESS,
+                )
             };
-            assert!(wd >= 0, "inotify_add_watch: {}", std::io::Error::last_os_error());
+            assert!(
+                wd >= 0,
+                "inotify_add_watch: {}",
+                std::io::Error::last_os_error()
+            );
             (file, wd)
         }
 
@@ -1752,7 +1787,12 @@ mod tests {
                     assert!(events.len() >= header);
                     // SAFETY: the complete integer header is in bounds and
                     // is copied without assuming alignment of the byte array.
-                    let event = unsafe { events.as_ptr().cast::<libc::inotify_event>().read_unaligned() };
+                    let event = unsafe {
+                        events
+                            .as_ptr()
+                            .cast::<libc::inotify_event>()
+                            .read_unaligned()
+                    };
                     assert_eq!(event.wd, watch.1);
                     assert_eq!(event.len, 0, "unexpected directory event");
                     assert_ne!(event.mask, 0);
@@ -1767,7 +1807,9 @@ mod tests {
 
         const CHILD: &str = "REF_TEST_UPDATE_EXPLICIT_ROOT";
         let fixture = std::env::var_os(CHILD).map(PathBuf::from);
-        let dir = fixture.clone().unwrap_or_else(|| std::env::temp_dir().join(crate::util::random_hex(16)));
+        let dir = fixture
+            .clone()
+            .unwrap_or_else(|| std::env::temp_dir().join(crate::util::random_hex(16)));
         let root = dir.join("xdg/ref");
         let explicit = std::env::var_os("REF_TEST_UPDATE_MODE");
         let control = explicit.as_deref() == Some(std::ffi::OsStr::new("control"));
@@ -1780,7 +1822,11 @@ mod tests {
             let mut manifest = snap.manifest.clone();
             if fixture.is_some() {
                 manifest.active = Some("team.json".into());
-                std::fs::write(root.join("team.json"), r#"{"model":"fixture/team","proxy":"direct"}"#).unwrap();
+                std::fs::write(
+                    root.join("team.json"),
+                    r#"{"model":"fixture/team","proxy":"direct"}"#,
+                )
+                .unwrap();
                 std::fs::write(root.join("fixture-note"), "fixture-substitution").unwrap();
             }
             manifest.subscriptions.push(ref_config::SubscriptionSpec {
@@ -1865,7 +1911,10 @@ mod tests {
         let clean = hub.try_load_config(&dir).unwrap();
         assert_unread();
         if fixture.is_some() {
-            assert_eq!(clean.model.unwrap().model, if control { "team" } else { "override" });
+            assert_eq!(
+                clean.model.unwrap().model,
+                if control { "team" } else { "override" }
+            );
         }
         let path = root.join(file);
         let replacement = r#"{"proxy":"direct","model":"fixture/replaced","instructions":["{file:fixture-note}"]}"#;
@@ -1876,7 +1925,10 @@ mod tests {
                 std::fs::remove_file(&path).unwrap();
             }
             if fixture.is_some() && control {
-                assert_eq!(hub.try_load_config(&dir).unwrap().model.unwrap().model, "team");
+                assert_eq!(
+                    hub.try_load_config(&dir).unwrap().model.unwrap().model,
+                    "team"
+                );
                 assert_unread();
                 continue;
             }
@@ -1884,7 +1936,10 @@ mod tests {
             assert_unread();
             check_startup_config(hub.clone()).await;
             assert_unread();
-            let result = hub.update.check_update(&hub, &dir.to_string_lossy(), true, None, true).await;
+            let result = hub
+                .update
+                .check_update(&hub, &dir.to_string_lossy(), true, None, true)
+                .await;
             assert_unread();
             assert!(result.is_err());
             assert_eq!(calls.load(Ordering::SeqCst), usize::from(fixture.is_none()));
@@ -1905,7 +1960,11 @@ mod tests {
             let child = std::env::temp_dir().join(crate::util::random_hex(16));
             std::fs::create_dir_all(child.join(".git")).unwrap();
             let mut command = std::process::Command::new(std::env::current_exe().unwrap());
-            command.args(["--exact", "update::tests::drift_stops_update_before_network"])
+            command
+                .args([
+                    "--exact",
+                    "update::tests::drift_stops_update_before_network",
+                ])
                 .current_dir(&child)
                 .env_clear()
                 .env(CHILD, &child)
@@ -1917,13 +1976,20 @@ mod tests {
                 command.env("SystemRoot", system);
             }
             match mode {
-                "absolute" => { command.env("REF_CONFIG", child.join("xdg/ref/ref.jsonc")); }
-                "relative" => { command.env("OPENCODE_CONFIG", "xdg/ref/ref.jsonc"); }
+                "absolute" => {
+                    command.env("REF_CONFIG", child.join("xdg/ref/ref.jsonc"));
+                }
+                "relative" => {
+                    command.env("OPENCODE_CONFIG", "xdg/ref/ref.jsonc");
+                }
                 "both" => {
-                    command.env("OPENCODE_CONFIG", "xdg/ref/team.json")
+                    command
+                        .env("OPENCODE_CONFIG", "xdg/ref/team.json")
                         .env("REF_CONFIG", "xdg/ref/ref.jsonc");
                 }
-                "tilde" => { command.env("REF_CONFIG", "~/xdg/ref/ref.jsonc"); }
+                "tilde" => {
+                    command.env("REF_CONFIG", "~/xdg/ref/ref.jsonc");
+                }
                 _ => {}
             }
             let mut process = command.spawn().unwrap();
@@ -1940,7 +2006,11 @@ mod tests {
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
-            assert_eq!(std::fs::read(child.join("done")).unwrap(), b"done", "{mode}");
+            assert_eq!(
+                std::fs::read(child.join("done")).unwrap(),
+                b"done",
+                "{mode}"
+            );
             let _ = std::fs::remove_dir_all(child);
         }
     }
@@ -2277,13 +2347,21 @@ mod tests {
     async fn missed_restore_survives_late_check() {
         let dir = std::env::temp_dir().join(crate::util::random_hex(16));
         let tag = "v99.2.6";
-        let index = make_test_index(Some(tag), Some(tag), &[(tag, false, "releases/99/2/6/release.json")]);
+        let index = make_test_index(
+            Some(tag),
+            Some(tag),
+            &[(tag, false, "releases/99/2/6/release.json")],
+        );
         let release = make_test_release(tag, false);
         let (base, stop, server) = start_mock_catalog_server(move |path, _| {
-            let body = if path == "/index.json" { serde_json::to_string(&index) }
-                else { serde_json::to_string(&release) };
+            let body = if path == "/index.json" {
+                serde_json::to_string(&index)
+            } else {
+                serde_json::to_string(&release)
+            };
             (200, None, body.unwrap())
-        }).await;
+        })
+        .await;
         let hub = make_test_hub(&dir, &base, false, "missed");
         let conn = hub.add_conn();
         {
@@ -2302,17 +2380,24 @@ mod tests {
                 r = watch.changed() => r.unwrap(),
                 _ = &mut check => panic!("check never suspended"),
             }
-        }).await.unwrap();
+        })
+        .await
+        .unwrap();
         assert_eq!(watch.borrow().phase, UpdatePhase::Checking);
         restore_after_update(&hub).await;
-        let missed = |s: &UpdateStatusInfo| !s.can_apply_update
-            && s.cannot_apply_reason.as_deref() == Some(resume::SLOT_ERROR);
+        let missed = |s: &UpdateStatusInfo| {
+            !s.can_apply_update && s.cannot_apply_reason.as_deref() == Some(resume::SLOT_ERROR)
+        };
         assert!(missed(&watch.borrow()) && watch.borrow().error.is_none());
         assert!(conn.out.drain().into_iter().any(|frame| matches!(frame,
             ref_proto::ServerFrame::UpdateStatus { status } if missed(&status) && status.phase == UpdatePhase::Checking)));
         let outcome = tokio::time::timeout(wait, check).await.unwrap().unwrap();
         assert!(outcome.catalog.is_some());
-        for status in [outcome.status, hub.update.status_for(false), hub.update.subscribe_status().borrow().clone()] {
+        for status in [
+            outcome.status,
+            hub.update.status_for(false),
+            hub.update.subscribe_status().borrow().clone(),
+        ] {
             assert!(missed(&status) && status.phase == UpdatePhase::Error);
             assert!(status.error.as_deref() == Some(resume::SLOT_ERROR));
         }

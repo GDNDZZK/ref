@@ -46,7 +46,10 @@ impl ErrorScope {
         // Includes a summary at index zero: effective_start cannot distinguish that
         // from a complete, uncompacted history.
         let summary = m.role == Role::User && m.source == MessageSource::Compaction;
-        let goal_images = m.goal_context.as_ref().is_some_and(|g| !g.images.is_empty());
+        let goal_images = m
+            .goal_context
+            .as_ref()
+            .is_some_and(|g| !g.images.is_empty());
         let images = m.parts.iter().any(|part| match part {
             Part::Image { .. } => true,
             Part::Tool { images, .. } => !images.is_empty(),
@@ -336,8 +339,16 @@ mod tests {
             vec![summary.clone()],
             vec![plain, summary],
             vec![goal],
-            vec![new_message(Role::Assistant, MessageSource::Human, vec![tool])],
-            vec![user_message(MessageSource::Human, String::new(), vec![image])],
+            vec![new_message(
+                Role::Assistant,
+                MessageSource::Human,
+                vec![tool],
+            )],
+            vec![user_message(
+                MessageSource::Human,
+                String::new(),
+                vec![image],
+            )],
             vec![user_message(
                 MessageSource::Human,
                 String::new(),

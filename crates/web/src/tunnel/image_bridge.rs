@@ -539,7 +539,9 @@ impl ImageBridge {
         }
         let sid = client.session_id.as_deref();
         let tracked_id = |id: Option<&str>| {
-            id.filter(|s| s.len() <= 1024).map(str::to_owned).ok_or(BadFrame)
+            id.filter(|s| s.len() <= 1024)
+                .map(str::to_owned)
+                .ok_or(BadFrame)
         };
         let op = client.op.as_deref().unwrap_or_default();
         if self.awaiting_observer_hello() && op != "hello" {
@@ -640,9 +642,19 @@ impl ImageBridge {
                 }
                 (mid, Some(i), true, Cow::Borrowed(image_id))
             } else if let Some((mid, i, n)) = ref_proto::parse_image_id(image_id) {
-                (mid, Some(i), false, Cow::Owned(ref_proto::image_id(mid, i, n)))
+                (
+                    mid,
+                    Some(i),
+                    false,
+                    Cow::Owned(ref_proto::image_id(mid, i, n)),
+                )
             } else if let Some((mid, n)) = ref_proto::parse_goal_image_id(image_id) {
-                (mid, None, false, Cow::Owned(ref_proto::goal_image_id(mid, n)))
+                (
+                    mid,
+                    None,
+                    false,
+                    Cow::Owned(ref_proto::goal_image_id(mid, n)),
+                )
             } else {
                 return reject(UNBOUND);
             };
@@ -650,13 +662,22 @@ impl ImageBridge {
             return reject(UNBOUND);
         }
         // Only live metadata counts for observers, including an upstream-only observer.
-        if self.readonly && self.sessions.get(sid).and_then(|s| s.info.as_ref()).is_none() {
+        if self.readonly
+            && self
+                .sessions
+                .get(sid)
+                .and_then(|s| s.info.as_ref())
+                .is_none()
+        {
             return reject(UNBOUND);
         }
         if self.pending.len() + self.jobs.len() >= MAX_PENDING {
             return reject(BUSY);
         }
-        let generation = match self.store.generation(scope, sid, key_id.as_ref(), mid, part) {
+        let generation = match self
+            .store
+            .generation(scope, sid, key_id.as_ref(), mid, part)
+        {
             Ok(token) => token,
             Err(e) => return reject(e.code()),
         };
@@ -664,7 +685,10 @@ impl ImageBridge {
         // the sid so that even a first list omitting it invalidates in-flight work.
         if !self.sessions.contains_key(sid) {
             if self.sessions.len() >= MAX_SESSIONS
-                || self.tracking.add(Tracking::measure(sid, None, None)).is_err()
+                || self
+                    .tracking
+                    .add(Tracking::measure(sid, None, None))
+                    .is_err()
             {
                 return reject(BUSY);
             }
@@ -682,7 +706,8 @@ impl ImageBridge {
         // Only forward the actual server RPC. web_retry belongs to this bridge alone.
         let wire = serde_json::json!({
             "id": id, "op": "get_image", "session_id": sid, "image_id": image_id,
-        }).to_string();
+        })
+        .to_string();
         Ok(Direction::Upstream(if message.is_binary() {
             UpMessage::binary(wire.into_bytes())
         } else {
@@ -709,7 +734,10 @@ impl ImageBridge {
         &mut self,
         inspected: Inspected,
     ) -> Result<Option<UpMessage>, InspectError> {
-        let Inspected { message, projection } = inspected;
+        let Inspected {
+            message,
+            projection,
+        } = inspected;
         let Some(frame) = projection else {
             return Ok(Some(message));
         };
@@ -841,7 +869,11 @@ impl ImageBridge {
         self.pending
             .values()
             .map(|r| (r.deadline, r.id))
-            .chain(self.converting.iter().map(|(&id, &deadline)| (deadline, id)))
+            .chain(
+                self.converting
+                    .iter()
+                    .map(|(&id, &deadline)| (deadline, id)),
+            )
             .min()
     }
 
@@ -1019,7 +1051,10 @@ impl ImageBridge {
                     self.project_tracking(sid, None, Some(&queue))?;
                 }
                 for rpc in self.ordinary.values_mut() {
-                    if let Rpc::Attach { sid: id, queue_raced } = rpc
+                    if let Rpc::Attach {
+                        sid: id,
+                        queue_raced,
+                    } = rpc
                         && id.as_str() == sid
                     {
                         *queue_raced = true;
@@ -1063,9 +1098,7 @@ impl ImageBridge {
         if let Some(old) = self.sessions.remove(sid) {
             self.tracking.subtract(sid, &old);
         }
-        self.disarm(|rpc| {
-            matches!(rpc, Rpc::Attach { sid: id, .. } | Rpc::Close(id) if id == sid)
-        });
+        self.disarm(|rpc| matches!(rpc, Rpc::Attach { sid: id, .. } | Rpc::Close(id) if id == sid));
     }
 
     // Check at the mutation site, after correlation. Unchanged columns carry
@@ -1177,9 +1210,7 @@ fn image_hint(bytes: &[u8]) -> Option<u64> {
     std::str::from_utf8(&prefix[..end]).ok()?.parse().ok()
 }
 
-fn resource_variant<'de, D: Deserializer<'de>>(
-    d: D,
-) -> Result<Option<ResourceVariant>, D::Error> {
+fn resource_variant<'de, D: Deserializer<'de>>(d: D) -> Result<Option<ResourceVariant>, D::Error> {
     let label = CappedStr::<16>::deserialize(d)?;
     let variants = [ResourceVariant::OriginalV1, ResourceVariant::ObserverV1];
     let variant = variants
@@ -1266,10 +1297,13 @@ fn image_code(code: Option<&str>) -> &'static str {
 }
 
 fn error(id: u64, code: &'static str) -> UpMessage {
-    UpMessage::text(serde_json::json!({
-        "kind": "response", "id": id, "ok": false, "result": null,
-        "error": "Image unavailable.", "code": code,
-    }).to_string())
+    UpMessage::text(
+        serde_json::json!({
+            "kind": "response", "id": id, "ok": false, "result": null,
+            "error": "Image unavailable.", "code": code,
+        })
+        .to_string(),
+    )
 }
 
 #[cfg(test)]
@@ -1287,9 +1321,12 @@ pub(super) mod tests {
             web_readonly,
         );
         forward(&mut bridge, json!({"id":1, "op":"hello", "token":null}));
-        receive(&mut bridge, json!({
-            "kind":"response", "ok":true, "id":1, "result":{"readonly":backend_readonly},
-        }));
+        receive(
+            &mut bridge,
+            json!({
+                "kind":"response", "ok":true, "id":1, "result":{"readonly":backend_readonly},
+            }),
+        );
         bridge
     }
 
@@ -1377,8 +1414,15 @@ pub(super) mod tests {
             assert!(matches!(parsed.data, Cow::Borrowed(_)));
         }
         for bad in [
-            "null", "true", "{}", "[]", "1", r#""""#, r#""Original-v1""#,
-            r#""original-v1-extra""#, r#""original-v1", "\u0072esource":"original-v1""#,
+            "null",
+            "true",
+            "{}",
+            "[]",
+            "1",
+            r#""""#,
+            r#""Original-v1""#,
+            r#""original-v1-extra""#,
+            r#""original-v1", "\u0072esource":"original-v1""#,
         ] {
             assert!(matches!(parse_image(2, &marked(bad)), Err(INVALID)));
         }
@@ -1410,11 +1454,17 @@ pub(super) mod tests {
                 "kind":"event","session_id":sid,"event":{"type":"queue","messages":items}
             }))
         };
-        assert!(matches!(events("s", MAX_QUEUE + 1), Err(InspectError::Limit)));
+        assert!(matches!(
+            events("s", MAX_QUEUE + 1),
+            Err(InspectError::Limit)
+        ));
         let mut b = bridge(false, false);
         confirm_watch(&mut b);
         b.apply(events("s", MAX_QUEUE).unwrap()).unwrap();
-        assert!(matches!(b.apply(events("t", 1).unwrap()), Err(InspectError::Limit)));
+        assert!(matches!(
+            b.apply(events("t", 1).unwrap()),
+            Err(InspectError::Limit)
+        ));
         b.apply(events("s", 0).unwrap()).unwrap();
         assert_eq!(b.tracking.ids, 0);
         let sessions = |prefix: char| {
@@ -1431,7 +1481,10 @@ pub(super) mod tests {
         b.live_list(sessions('b')).unwrap();
         assert_eq!(b.tracking.bytes, TRACKING_BYTES);
         reject(&mut b, request(2, "m:0:0"), BUSY);
-        assert!(matches!(b.apply(events("b0000", 1).unwrap()), Err(InspectError::Limit)));
+        assert!(matches!(
+            b.apply(events("b0000", 1).unwrap()),
+            Err(InspectError::Limit)
+        ));
         b.closed("b0001");
         b.apply(events("b0000", 1).unwrap()).unwrap();
         assert_eq!(b.tracking.bytes, TRACKING_BYTES - 2048 + 1);
@@ -1442,7 +1495,8 @@ pub(super) mod tests {
         let pending = b.pending.remove(&id).unwrap();
         let msg = UpMessage::text(answer(id).to_string());
         let image = parse_image(id, &msg).unwrap();
-        let link = b.store
+        let link = b
+            .store
             .prepare_data(&pending, &image.mime, &image.data, image.resource)
             .unwrap();
         b.converting.insert(id, pending.deadline);
@@ -1549,7 +1603,10 @@ pub(super) mod tests {
                 "scope":image["scope"], "object":image["object"], "bind":image["bind"],
                 "mime":"image/gif", "size":34, "ttl_ms":30_000,
             }});
-            assert!(frame == success(id, expected), "wrong preview link for {id}");
+            assert!(
+                frame == success(id, expected),
+                "wrong preview link for {id}"
+            );
         };
         let release = |send: mpsc::Sender<()>, left: oneshot::Receiver<bool>| async move {
             send.send(()).unwrap();
@@ -1657,7 +1714,10 @@ pub(super) mod tests {
         ledger(&fresh, &[], 4);
         forward(&mut fresh, request(41, "fresh:0:0"));
         let reply = UpMessage::binary(serde_json::to_vec(&answer(41)).unwrap());
-        assert!(matches!(fresh.begin_response(reply), Ok(Dispatch::Done(None))));
+        assert!(matches!(
+            fresh.begin_response(reply),
+            Ok(Dispatch::Done(None))
+        ));
         link(fresh.completed().await.unwrap(), 41);
         ledger(&fresh, &[], 4);
     }
@@ -1697,12 +1757,17 @@ pub(super) mod tests {
         forward(&mut b, request(7, "m:0:0"));
         let msg = UpMessage::text(answer(9).to_string());
         let image = parse_image(9, &msg).unwrap();
-        let result = b.store
+        let result = b
+            .store
             .prepare_data(&converting, &image.mime, &image.data, image.resource);
         assert_eq!(result.err().unwrap().code(), UNBOUND);
         assert!(!b.store.deny(&converting.generation));
         assert!(b.store.current(&b.pending[&7].generation));
-        reject(&mut b, request(6, &format!("m:0:{}", "0".repeat(2045))), "preview_limit");
+        reject(
+            &mut b,
+            request(6, &format!("m:0:{}", "0".repeat(2045))),
+            "preview_limit",
+        );
 
         for (canonical, alias) in [("a:01:2:3", "a:01:+02:003"), ("m:g:0", "m:g:+00")] {
             forward(&mut b, request(5, canonical));
@@ -1783,17 +1848,31 @@ pub(super) mod tests {
             let mut next = frame.clone();
             let value = next.pointer_mut(pointer).unwrap();
             *value = format!("{}x", value.as_str().unwrap()).into();
-            assert!(matches!(project(&next), Err(InspectError::Limit)), "{pointer}");
+            assert!(
+                matches!(project(&next), Err(InspectError::Limit)),
+                "{pointer}"
+            );
         };
         for pointer in [
-            "/kind", "/code", "/session_id", "/change/kind", "/change/session_id",
-            "/event/type", "/event/message/id", "/event/message_id", "/result/snapshot/queued/0/id",
+            "/kind",
+            "/code",
+            "/session_id",
+            "/change/kind",
+            "/change/session_id",
+            "/event/type",
+            "/event/message/id",
+            "/event/message_id",
+            "/result/snapshot/queued/0/id",
         ] {
             overflow(pointer);
         }
         for info in [
-            "/sessions/0", "/change/session", "/event/info", "/result/session",
-            "/result/sessions/0", "/result/snapshot/info",
+            "/sessions/0",
+            "/change/session",
+            "/event/info",
+            "/result/session",
+            "/result/sessions/0",
+            "/result/snapshot/info",
         ] {
             for name in ["id", "agent", "cwd"] {
                 overflow(&format!("{info}/{name}"));
@@ -1805,9 +1884,7 @@ pub(super) mod tests {
         apply_metadata(&mut b, queue_event("s", json!([{"id":id}]))).unwrap();
         metadata_limit(&mut b, queue_event("s", json!([{"id":format!("{id}x")}])));
         assert!(b.sessions["s"].queued.as_ref().unwrap()[0].id == id);
-        let remove = |sid: &str, mid: &str| {
-            json!({"op":"remove_queued", "id":2, "session_id":sid, "message_id":mid})
-        };
+        let remove = |sid: &str, mid: &str| json!({"op":"remove_queued", "id":2, "session_id":sid, "message_id":mid});
         let extra = format!("{id}x");
         for invalid in [remove(&extra, &id), remove(&id, &extra)] {
             assert!(b.request(UpMessage::text(invalid.to_string())).is_err());
@@ -1819,7 +1896,11 @@ pub(super) mod tests {
             image
         };
         let digits = 2048 - id.len() - ":0:".len();
-        for invalid in [image(&extra, &id, 1), image(&id, &extra, 1), image(&id, &id, digits + 1)] {
+        for invalid in [
+            image(&extra, &id, 1),
+            image(&id, &extra, 1),
+            image(&id, &id, digits + 1),
+        ] {
             reject(&mut b, invalid, "preview_limit");
         }
         forward(&mut b, image(&id, &id, digits));
@@ -1830,7 +1911,9 @@ pub(super) mod tests {
     fn session_capacity() {
         let mut b = bridge(false, false);
         let list = |prefix: char, count: usize| {
-            (0..count).map(|i| live_info(&format!("{prefix}{i}"))).collect::<Vec<_>>()
+            (0..count)
+                .map(|i| live_info(&format!("{prefix}{i}")))
+                .collect::<Vec<_>>()
         };
         let top = |items: Vec<Value>| json!({"kind":"sessions", "sessions":items});
         let result = |items: Vec<Value>| success(2, json!({"sessions":items}));
@@ -1839,7 +1922,10 @@ pub(super) mod tests {
         forward(&mut b, json!({"op":"list_sessions", "id":2}));
         metadata_limit(&mut b, result(list('b', MAX_SESSIONS + 1)));
         let duplicates = result(vec![live_info("s"), live_info("s")]);
-        assert!(matches!(apply_metadata(&mut b, duplicates), Err(InspectError::BadFrame)));
+        assert!(matches!(
+            apply_metadata(&mut b, duplicates),
+            Err(InspectError::BadFrame)
+        ));
         assert!(b.sessions.contains_key("a0"));
         apply_metadata(&mut b, result(list('b', MAX_SESSIONS))).unwrap();
         assert!(!b.sessions.contains_key("a0"));
@@ -1850,9 +1936,13 @@ pub(super) mod tests {
         });
         metadata_limit(&mut b, add.clone());
         reject(&mut b, request(3, "m:0:0"), BUSY);
-        apply_metadata(&mut b, json!({
-            "kind":"history_changed", "change":{"kind":"deleted", "session_id":"b0"}
-        })).unwrap();
+        apply_metadata(
+            &mut b,
+            json!({
+                "kind":"history_changed", "change":{"kind":"deleted", "session_id":"b0"}
+            }),
+        )
+        .unwrap();
         forward(&mut b, request(3, "m:0:0"));
         assert_eq!(b.sessions.len(), MAX_SESSIONS);
         check_cost(&b);
@@ -1890,9 +1980,12 @@ pub(super) mod tests {
         attach(&mut b, "t");
         metadata_limit(&mut b, snapshot(live_info("t"), messages(1)));
         assert!(!b.sessions["t"].attached);
-        forward(&mut b, json!({
-            "op":"remove_queued", "id":3, "session_id":"s", "message_id":"m"
-        }));
+        forward(
+            &mut b,
+            json!({
+                "op":"remove_queued", "id":3, "session_id":"s", "message_id":"m"
+            }),
+        );
         apply_metadata(&mut b, success(3, json!({"removed":true}))).unwrap();
         assert_eq!((b.tracking.ids, b.tracking.bytes), (0, 8));
 
@@ -1903,7 +1996,10 @@ pub(super) mod tests {
         let left = 1024 - 8;
         metadata_limit(&mut b, queue_event("t", json!([last(left + 1)])));
         apply_metadata(&mut b, queue_event("t", json!([last(left)]))).unwrap();
-        assert_eq!((b.tracking.ids, b.tracking.bytes), (MAX_QUEUE, TRACKING_BYTES));
+        assert_eq!(
+            (b.tracking.ids, b.tracking.bytes),
+            (MAX_QUEUE, TRACKING_BYTES)
+        );
         let mut unknown = request(4, "m:0:0");
         unknown["session_id"] = "u".into();
         reject(&mut b, unknown.clone(), BUSY);
@@ -1912,25 +2008,45 @@ pub(super) mod tests {
         existing["session_id"] = "t".into();
         forward(&mut b, existing);
         let unchanged = live_info("t");
-        apply_metadata(&mut b, json!({
-            "kind":"event", "session_id":"t", "event":{"type":"info", "info":unchanged}
-        })).unwrap();
-        apply_metadata(&mut b, json!({
-            "kind":"history_changed", "change":{"kind":"updated", "session":unchanged}
-        })).unwrap();
+        apply_metadata(
+            &mut b,
+            json!({
+                "kind":"event", "session_id":"t", "event":{"type":"info", "info":unchanged}
+            }),
+        )
+        .unwrap();
+        apply_metadata(
+            &mut b,
+            json!({
+                "kind":"history_changed", "change":{"kind":"updated", "session":unchanged}
+            }),
+        )
+        .unwrap();
         apply_metadata(&mut b, success(5, json!({"session":unchanged}))).unwrap();
         let mut info = live_info("t");
         info["cwd"] = "//".into();
-        metadata_limit(&mut b, json!({
-            "kind":"event", "session_id":"t", "event":{"type":"info", "info":info}
-        }));
-        metadata_limit(&mut b, json!({
-            "kind":"history_changed", "change":{"kind":"updated", "session":info}
-        }));
+        metadata_limit(
+            &mut b,
+            json!({
+                "kind":"event", "session_id":"t", "event":{"type":"info", "info":info}
+            }),
+        );
+        metadata_limit(
+            &mut b,
+            json!({
+                "kind":"history_changed", "change":{"kind":"updated", "session":info}
+            }),
+        );
         metadata_limit(&mut b, success(5, json!({"session":info})));
-        metadata_limit(&mut b, json!({"kind":"sessions", "sessions":[info, live_info("s")]}));
+        metadata_limit(
+            &mut b,
+            json!({"kind":"sessions", "sessions":[info, live_info("s")]}),
+        );
         forward(&mut b, json!({"op":"list_sessions", "id":6}));
-        metadata_limit(&mut b, success(6, json!({"sessions":[info, live_info("s")]})));
+        metadata_limit(
+            &mut b,
+            success(6, json!({"sessions":[info, live_info("s")]})),
+        );
         assert_eq!(b.sessions["t"].info.as_ref().unwrap().cwd, "/");
         attach(&mut b, "t");
         metadata_limit(&mut b, snapshot(info.clone(), vec![last(left)]));
@@ -1939,10 +2055,17 @@ pub(super) mod tests {
         apply_metadata(&mut b, snapshot(info, vec![last(left - 1)])).unwrap();
         assert!(b.sessions["t"].attached);
         assert!(!b.store.current(&b.pending[&7].generation));
-        assert_eq!((b.tracking.ids, b.tracking.bytes), (MAX_QUEUE, TRACKING_BYTES));
-        apply_metadata(&mut b, json!({
-            "kind":"event", "session_id":"s", "event":{"type":"closed"}
-        })).unwrap();
+        assert_eq!(
+            (b.tracking.ids, b.tracking.bytes),
+            (MAX_QUEUE, TRACKING_BYTES)
+        );
+        apply_metadata(
+            &mut b,
+            json!({
+                "kind":"event", "session_id":"s", "event":{"type":"closed"}
+            }),
+        )
+        .unwrap();
         assert_eq!((b.tracking.ids, b.tracking.bytes), (1, 1024 - 4));
         forward(&mut b, unknown);
         check_cost(&b);
@@ -1951,7 +2074,10 @@ pub(super) mod tests {
 
     #[tokio::test]
     async fn tracking_and_projection_at_real_caps() {
-        assert_eq!((MAX_SESSIONS, MAX_QUEUE, TRACKING_BYTES), (4096, 8192, 8 << 20));
+        assert_eq!(
+            (MAX_SESSIONS, MAX_QUEUE, TRACKING_BYTES),
+            (4096, 8192, 8 << 20)
+        );
         assert_eq!(MAX_PENDING, 32);
         projection_fields();
         session_capacity();
@@ -1962,7 +2088,10 @@ pub(super) mod tests {
         for id in 1..=4096 {
             forward(&mut b, ordinary(id));
         }
-        assert!(b.request(UpMessage::text(ordinary(4097).to_string())).is_err());
+        assert!(
+            b.request(UpMessage::text(ordinary(4097).to_string()))
+                .is_err()
+        );
         assert_eq!(b.ordinary.len(), 4096);
         receive(&mut b, denied(1, BUSY));
         forward(&mut b, ordinary(4097));
@@ -2030,9 +2159,12 @@ pub(super) mod tests {
         forward(&mut b, json!({"op":"watch_all", "enabled":true}));
         assert!(!b.watch_confirmed && !b.awaiting_rpc());
         forward(&mut b, on(8));
-        forward(&mut b, json!({
-            "op":"remove_queued", "id":9, "session_id":"s", "message_id":"m"
-        }));
+        forward(
+            &mut b,
+            json!({
+                "op":"remove_queued", "id":9, "session_id":"s", "message_id":"m"
+            }),
+        );
         let old = grant(&mut b, "m:0:0");
         receive(&mut b, empty.clone());
         assert!(!b.store.current(&old));
@@ -2184,7 +2316,11 @@ pub(super) mod tests {
         assert_eq!(read(b.completed().await.unwrap())["code"], TIMEOUT);
         let text = format!("{}{}", " ".repeat(70 << 10), denied(3, MISSING));
         let dispatch = b.begin_response(UpMessage::text(text)).unwrap();
-        let Dispatch::Inspect { message, observer_hello } = dispatch else {
+        let Dispatch::Inspect {
+            message,
+            observer_hello,
+        } = dispatch
+        else {
             panic!("denial bypassed projection");
         };
         let inspected = super::super::slow(move || inspect(message, observer_hello))
@@ -2196,7 +2332,8 @@ pub(super) mod tests {
         let request = b.pending.remove(&2).unwrap();
         let msg = UpMessage::text(answer(2).to_string());
         let image = parse_image(2, &msg).unwrap();
-        let result = b.store
+        let result = b
+            .store
             .prepare_data(&request, &image.mime, &image.data, image.resource)
             .unwrap();
         assert!(!b.store.current(&old));
@@ -2228,7 +2365,10 @@ pub(super) mod tests {
         let mut fresh = ImageBridge::new(Arc::new(ImageStore::new()), String::new(), false);
         reject(&mut fresh, request(1, "m:0:0"), UNBOUND);
         forward(&mut fresh, json!({"op":"hello", "id":2}));
-        receive(&mut fresh, json!({"kind":"response", "id":3, "ok":true, "result":{}}));
+        receive(
+            &mut fresh,
+            json!({"kind":"response", "id":3, "ok":true, "result":{}}),
+        );
         reject(&mut fresh, request(4, "m:0:0"), UNBOUND);
         receive(&mut fresh, json!({"kind":"response", "id":2, "ok":false}));
         reject(&mut fresh, request(5, "m:0:0"), UNBOUND);
@@ -2236,28 +2376,48 @@ pub(super) mod tests {
         assert!(fresh.request(token).is_err());
 
         forward(&mut fresh, json!({"op":"hello", "id":7}));
-        receive(&mut fresh, json!({"kind":"response", "id":7, "ok":true, "result":{}}));
+        receive(
+            &mut fresh,
+            json!({"kind":"response", "id":7, "ok":true, "result":{}}),
+        );
         assert!(fresh.scope.is_some() && !fresh.readonly);
 
         let observer = || ImageBridge::new(Arc::new(ImageStore::new()), String::new(), true);
         let mut waiting = observer();
         for bad in [
-            "raw", "[]", r#"{"op":"hello"}"#, r#"{"op":"hello","id":1,"token":"x"}"#,
+            "raw",
+            "[]",
+            r#"{"op":"hello"}"#,
+            r#"{"op":"hello","id":1,"token":"x"}"#,
             r#"{"op":"attach","session_id":"s","id":2}"#,
         ] {
-            assert!(waiting.request(UpMessage::binary(bad.as_bytes().to_vec())).is_err());
+            assert!(
+                waiting
+                    .request(UpMessage::binary(bad.as_bytes().to_vec()))
+                    .is_err()
+            );
         }
         forward(&mut waiting, json!({"op":"hello", "id":1}));
-        assert!(waiting.request(UpMessage::text(r#"{"op":"hello","id":2}"#)).is_err());
+        assert!(
+            waiting
+                .request(UpMessage::text(r#"{"op":"hello","id":2}"#))
+                .is_err()
+        );
         assert!(waiting.response(UpMessage::binary(vec![1, 2])).is_err());
         for result in [
-            json!({}), json!({"readonly":false}), json!({"readonly":"true"}),
+            json!({}),
+            json!({"readonly":false}),
+            json!({"readonly":"true"}),
             json!([null, true, null, null, null, null]),
         ] {
             let mut waiting = observer();
             forward(&mut waiting, json!({"op":"hello", "id":1}));
             let reply = json!({"kind":"response", "id":1, "ok":true, "result":result});
-            assert!(waiting.response(UpMessage::text(reply.to_string())).is_err());
+            assert!(
+                waiting
+                    .response(UpMessage::text(reply.to_string()))
+                    .is_err()
+            );
             assert!(waiting.scope.is_none());
         }
 
@@ -2266,9 +2426,12 @@ pub(super) mod tests {
             let markdown = format!("m:m1:{}", "a".repeat(64));
             reject(&mut bridge, request(2, &markdown), ERR_READ_ONLY);
             reject(&mut bridge, request(3, "m:g:0"), UNBOUND);
-            receive(&mut bridge, json!({
-                "kind":"sessions", "sessions":[{"id":"s", "agent":"a", "cwd":"/", "live":true}],
-            }));
+            receive(
+                &mut bridge,
+                json!({
+                    "kind":"sessions", "sessions":[{"id":"s", "agent":"a", "cwd":"/", "live":true}],
+                }),
+            );
             forward(&mut bridge, request(4, "m:g:0"));
             receive(&mut bridge, json!({"kind":"sessions", "sessions":[]}));
             assert_eq!(receive(&mut bridge, answer(4))["code"], UNBOUND);
@@ -2287,16 +2450,23 @@ pub(super) mod tests {
             assert!(bridge.request(UpMessage::text(invalid)).is_err());
         }
         forward(&mut bridge, json!({"id":2,"op":"ping"}));
-        assert!(bridge.request(UpMessage::text(request(2, "m:0:0").to_string())).is_err());
+        assert!(
+            bridge
+                .request(UpMessage::text(request(2, "m:0:0").to_string()))
+                .is_err()
+        );
         for id in [2, 3] {
             let msg = UpMessage::binary(serde_json::to_vec(&answer(id)).unwrap());
             assert!(bridge.response(msg).is_err());
         }
         forward(&mut bridge, request(4, "m:0:0"));
-        let denied = receive(&mut bridge, json!({
-            "kind":"response", "id":4, "ok":false, "code":"preview_private_path",
-            "error":"/private", "result":answer(4)["result"],
-        }));
+        let denied = receive(
+            &mut bridge,
+            json!({
+                "kind":"response", "id":4, "ok":false, "code":"preview_private_path",
+                "error":"/private", "result":answer(4)["result"],
+            }),
+        );
         assert_eq!(denied["code"], UNAVAILABLE);
         assert!(denied["result"].is_null());
         assert!(!denied.to_string().contains("private"));
@@ -2367,7 +2537,9 @@ pub(super) mod tests {
     async fn binary_retry_out_of_order_and_revocation_during_conversion() {
         let mut bridge = bridge(false, false);
         let wire = br#"{"op":"get_\u0069mage","id":2,"session_id":"s","image_id":"m:0:0","web_retry":true,"resource":"original-v1","digest":"ignored"}"#;
-        let Direction::Upstream(forwarded) = bridge.request(UpMessage::binary(wire.to_vec())).unwrap() else {
+        let Direction::Upstream(forwarded) =
+            bridge.request(UpMessage::binary(wire.to_vec())).unwrap()
+        else {
             panic!("expected upstream request");
         };
         assert!(forwarded.is_binary());
@@ -2381,10 +2553,13 @@ pub(super) mod tests {
             assert!(bridge.response(UpMessage::binary(data)).unwrap().is_none());
         }
         assert_eq!(receive(&mut bridge, answer(4))["code"], BUSY);
-        receive(&mut bridge, json!({
-            "kind":"event", "session_id":"s",
-            "event":{"type":"part", "message_id":"m", "index":0},
-        }));
+        receive(
+            &mut bridge,
+            json!({
+                "kind":"event", "session_id":"s",
+                "event":{"type":"part", "message_id":"m", "index":0},
+            }),
+        );
         let mut ids = HashSet::new();
         for _ in 0..2 {
             let frame = read(bridge.completed().await.unwrap());
@@ -2393,11 +2568,18 @@ pub(super) mod tests {
             assert!(!frame.to_string().contains("data"));
             match id {
                 2 => assert_eq!(frame["code"], UNBOUND),
-                3 => assert_eq!(frame["result"]["image"]["scope"].as_str().unwrap().len(), 64),
+                3 => assert_eq!(
+                    frame["result"]["image"]["scope"].as_str().unwrap().len(),
+                    64
+                ),
                 _ => panic!("wrong RPC id"),
             }
         }
-        assert!(bridge.response(UpMessage::text(answer(3).to_string())).is_err());
+        assert!(
+            bridge
+                .response(UpMessage::text(answer(3).to_string()))
+                .is_err()
+        );
 
         for ready in [false, true] {
             forward(&mut bridge, request(9, "m:0:0"));
@@ -2422,7 +2604,10 @@ pub(super) mod tests {
 
         forward(&mut bridge, request(7, "m:0:0"));
         let newer = grant(&mut bridge, "m:0:0");
-        assert_eq!(receive(&mut bridge, denied(7, ERR_READ_ONLY))["code"], UNBOUND);
+        assert_eq!(
+            receive(&mut bridge, denied(7, ERR_READ_ONLY))["code"],
+            UNBOUND
+        );
         assert!(bridge.store.current(&newer));
 
         let uncoded = |id: u64| json!({"kind":"response", "id":id, "ok":false});
@@ -2474,7 +2659,10 @@ pub(super) mod tests {
         assert!(bridge.discarded.is_empty());
 
         let mut observer = self::bridge(false, true);
-        receive(&mut observer, json!({"kind":"sessions", "sessions":[live_info("s")]}));
+        receive(
+            &mut observer,
+            json!({"kind":"sessions", "sessions":[live_info("s")]}),
+        );
         forward(&mut observer, request(19, "m:0:0"));
         let mismatch = marked_reply(&mut observer, 19, json!("original-v1"), false).await;
         assert_eq!(mismatch["code"], ERR_READ_ONLY);
@@ -2486,7 +2674,8 @@ pub(super) mod tests {
     #[test]
     fn mutations_only_revoke_on_change() {
         let info = json!({"id":"s", "agent":"a", "cwd":"/", "live":true});
-        let response = |result: Value| json!({"kind":"response", "id":2, "ok":true, "result":result});
+        let response =
+            |result: Value| json!({"kind":"response", "id":2, "ok":true, "result":result});
         let failure = json!({"kind":"response", "id":2, "ok":false});
         for (op, field) in [("set_cwd", "cwd"), ("set_agent", "agent")] {
             let mut b = bridge(false, false);
@@ -2509,14 +2698,26 @@ pub(super) mod tests {
         let event = |body: Value| json!({"kind":"event", "session_id":"s", "event":body});
         for (op, change) in [
             ("undo", event(json!({"type":"reset"}))),
-            ("remove_queued", event(json!({"type":"queue", "messages":[]}))),
-            ("remove_queued", event(json!({"type":"removed", "message_id":"m"}))),
+            (
+                "remove_queued",
+                event(json!({"type":"queue", "messages":[]})),
+            ),
+            (
+                "remove_queued",
+                event(json!({"type":"removed", "message_id":"m"})),
+            ),
             ("close", event(json!({"type":"closed"}))),
-            ("delete", json!({"kind":"history_changed", "change":{"kind":"deleted", "session_id":"s"}})),
+            (
+                "delete",
+                json!({"kind":"history_changed", "change":{"kind":"deleted", "session_id":"s"}}),
+            ),
         ] {
             let mut b = bridge(false, false);
             confirm_watch(&mut b);
-            receive(&mut b, event(json!({"type":"queue", "messages":[{"id":"m"}]})));
+            receive(
+                &mut b,
+                event(json!({"type":"queue", "messages":[{"id":"m"}]})),
+            );
             let old = grant(&mut b, "m:0:0");
             let other = grant(&mut b, "n:0:0");
             let command = json!({"id":2, "op":op, "session_id":"s", "message_id":"m"});
@@ -2547,7 +2748,10 @@ pub(super) mod tests {
             forward(&mut b, command.clone());
             receive(&mut b, success);
             assert!(!b.store.current(&fresh));
-            receive(&mut b, event(json!({"type":"queue", "messages":[{"id":"m"}]})));
+            receive(
+                &mut b,
+                event(json!({"type":"queue", "messages":[{"id":"m"}]})),
+            );
             let last = grant(&mut b, "m:0:0");
             forward(&mut b, command);
             receive(&mut b, change);
@@ -2566,11 +2770,17 @@ pub(super) mod tests {
             let old = grant(&mut b, "m:0:0");
             forward(&mut b, json!({"id":3, "op":op, "session_id":"s"}));
             assert_eq!(b.store.current(&old), op == "close");
-            receive(&mut b, json!({"kind":"response", "id":3, "ok":true, "result":{}}));
+            receive(
+                &mut b,
+                json!({"kind":"response", "id":3, "ok":true, "result":{}}),
+            );
             assert!(!b.store.current(&old));
-            receive(&mut b, json!({
-                "kind":"response", "id":2, "ok":true, "result":{"snapshot":{"info":info}},
-            }));
+            receive(
+                &mut b,
+                json!({
+                    "kind":"response", "id":2, "ok":true, "result":{"snapshot":{"info":info}},
+                }),
+            );
             assert!(!b.sessions.get("s").is_some_and(|s| s.attached));
         }
     }
@@ -2588,15 +2798,21 @@ pub(super) mod tests {
             json!({"type":"delta", "message_id":"another", "index":0}),
             json!({"type":"message", "message":{"id":"another"}}),
         ] {
-            receive(&mut bridge, json!({"kind":"event", "session_id":"s", "event":event}));
+            receive(
+                &mut bridge,
+                json!({"kind":"event", "session_id":"s", "event":event}),
+            );
             assert!(bridge.store.current(&generation));
         }
         forward(&mut bridge, json!({"op":"watch_all", "enabled":false}));
         assert!(!bridge.store.current(&generation));
         forward(&mut bridge, request(3, "m:0:0"));
-        receive(&mut bridge, json!({
-            "kind":"sessions", "sessions":[{"id":"s", "agent":"b", "cwd":"/", "live":true}],
-        }));
+        receive(
+            &mut bridge,
+            json!({
+                "kind":"sessions", "sessions":[{"id":"s", "agent":"b", "cwd":"/", "live":true}],
+            }),
+        );
         assert_eq!(receive(&mut bridge, answer(3))["code"], UNBOUND);
         forward(&mut bridge, request(4, "m:0:0"));
         let generation = bridge.pending[&4].generation.clone();

@@ -1728,7 +1728,11 @@ async fn load_from_history_marks_unfinished_tools_cancelled() {
     wait_idle(&s).await;
     // Idle is not a write receipt. Cross the FIFO and verify the complete
     // physical tail without using the tolerant history loader.
-    async fn saved(hub: &Arc<Hub>, s: &Session, expected: &[ref_proto::Message]) -> Vec<HistoryRow> {
+    async fn saved(
+        hub: &Arc<Hub>,
+        s: &Session,
+        expected: &[ref_proto::Message],
+    ) -> Vec<HistoryRow> {
         let path = hub.opts.data_dir.join("ref.db");
         let store = hub.store.clone();
         let sid = s.id.clone();
@@ -1752,15 +1756,19 @@ async fn load_from_history_marks_unfinished_tools_cancelled() {
             assert!(*seq == i as i64 && id == &m.id && *time == m.time);
             assert!(serde_json::from_str::<Value>(data).ok() == Some(json!(m)));
             let layout = layout.as_deref().expect("history layout");
-            assert!(serde_json::from_str::<ref_proto::MessageLayoutMeta>(layout).ok()
-                == Some(ref_proto::compute_layout_meta(i as u64, m)));
+            assert!(
+                serde_json::from_str::<ref_proto::MessageLayoutMeta>(layout).ok()
+                    == Some(ref_proto::compute_layout_meta(i as u64, m))
+            );
         }
         rows
     }
 
     let mut expected = messages(&s);
-    assert!(expected.last().is_some_and(|m| m.role == Role::Assistant && m.time_end.is_some()
-        && m.error.is_none() && m.raw_text() == "x"));
+    assert!(expected.last().is_some_and(|m| m.role == Role::Assistant
+        && m.time_end.is_some()
+        && m.error.is_none()
+        && m.raw_text() == "x"));
     let before = saved(&hub, &s, &expected).await;
     let mut next = ref_server::session::new_message(
         Role::Assistant,
@@ -1793,11 +1801,23 @@ async fn load_from_history_marks_unfinished_tools_cancelled() {
     expected.push(next.clone());
     let after = saved(&hub, &s, &expected).await;
     assert!(after.starts_with(&before) && after.iter().filter(|row| row.1 == next.id).count() == 1);
-    assert!(matches!(&next.parts[..], [Part::Tool { call_id, name, state: ToolState::Running,
-        output: None, time_end: None, .. }] if call_id == "c9" && name == "bash"));
-    assert!(hub.remove_session(&s.id).is_some_and(|old| Arc::ptr_eq(&old, &s)));
-    let loaded = ref_server::ops::get_or_load(&hub, &s.id).await.unwrap_or_else(|_| panic!("reopen"));
-    assert!(!Arc::ptr_eq(&s, &loaded) && hub.session(&s.id).is_some_and(|live| Arc::ptr_eq(&live, &loaded)));
+    assert!(
+        matches!(&next.parts[..], [Part::Tool { call_id, name, state: ToolState::Running,
+        output: None, time_end: None, .. }] if call_id == "c9" && name == "bash")
+    );
+    assert!(
+        hub.remove_session(&s.id)
+            .is_some_and(|old| Arc::ptr_eq(&old, &s))
+    );
+    let loaded = ref_server::ops::get_or_load(&hub, &s.id)
+        .await
+        .unwrap_or_else(|_| panic!("reopen"));
+    assert!(
+        !Arc::ptr_eq(&s, &loaded)
+            && hub
+                .session(&s.id)
+                .is_some_and(|live| Arc::ptr_eq(&live, &loaded))
+    );
     assert!(loaded.info().live);
     assert!(matches!(
         tool_parts(&loaded).last().unwrap(),
@@ -1811,9 +1831,11 @@ async fn load_from_history_marks_unfinished_tools_cancelled() {
     assert!(json!(&restored[..before.len()]) == json!(&expected[..before.len()]));
     let last = &restored[before.len()];
     assert!(last.id == next.id && last.time_end == next.time_end);
-    assert!(matches!(&last.parts[..], [Part::Tool { call_id, name, state: ToolState::Cancelled,
+    assert!(
+        matches!(&last.parts[..], [Part::Tool { call_id, name, state: ToolState::Cancelled,
         output: Some(output), time_end: Some(_), run_at: None, .. }]
-        if call_id == "c9" && name == "bash" && output == "Cancelled by user."));
+        if call_id == "c9" && name == "bash" && output == "Cancelled by user.")
+    );
     assert!(hub.store.close().is_ok());
 }
 
@@ -1857,14 +1879,18 @@ async fn retained_compaction_source_cannot_become_human() {
     async fn conflict(c: &Conn, sid: &str, frames: &mut Vec<ServerFrame>) {
         wait_until("source conflict", TIMEOUT, || {
             frames.extend(checked_drain(c));
-            frames.iter().any(|f| matches!(f, ServerFrame::Event {
+            frames.iter().any(|f| {
+                matches!(f, ServerFrame::Event {
                 session_id, event: SessionEvent::Error { text }
-            } if session_id == sid && text == SAVE_CONFLICT))
-        }).await;
+            } if session_id == sid && text == SAVE_CONFLICT)
+            })
+        })
+        .await;
     }
 
     for case in ["ordinary", "checked", "unchanged"] {
-        let (mock, hub, _, s) = run_turn(Arc::new(|_, _| Reply::Text("unused".into())), "source").await;
+        let (mock, hub, _, s) =
+            run_turn(Arc::new(|_, _| Reply::Text("unused".into())), "source").await;
         let conn = attached_conn(&hub, &s).await;
         {
             let c = conn.lock();
@@ -1883,28 +1909,51 @@ async fn retained_compaction_source_cannot_become_human() {
         ref_server::ops::persist(&hub, &s);
         let before = image(&hub, &s).await;
         assert!(before.0[0] == SqlValue::Text(s.id.clone()) && before.0[10] == SqlValue::Null);
-        let [(seq, id, time, data, Some(layout))] = before.1.as_slice() else { panic!("single source row") };
+        let [(seq, id, time, data, Some(layout))] = before.1.as_slice() else {
+            panic!("single source row")
+        };
         assert!(*seq == 0 && id == &original.id && *time == original.time);
         assert!(serde_json::from_str::<Value>(data).ok() == Some(json!(original)));
-        assert!(serde_json::from_str::<ref_proto::MessageLayoutMeta>(layout).ok()
-            == Some(ref_proto::compute_layout_meta(0, &original)));
-        let saved = hub.store.load(&s.id).unwrap_or_else(|_| panic!("read source"));
+        assert!(
+            serde_json::from_str::<ref_proto::MessageLayoutMeta>(layout).ok()
+                == Some(ref_proto::compute_layout_meta(0, &original))
+        );
+        let saved = hub
+            .store
+            .load(&s.id)
+            .unwrap_or_else(|_| panic!("read source"));
         assert!(saved.window_start_seq == 0 && saved.info.closed_at.is_none());
         assert!(json!(saved.messages) == json!([original]));
         let mut frames = checked_drain(&conn);
-        assert!(!frames.iter().any(|f| matches!(f, ServerFrame::Event {
-            event: SessionEvent::Error { .. } | SessionEvent::Closed, ..
-        }) || matches!(f, ServerFrame::Toast { text, .. } if text == SAVE_CONFLICT)));
+        assert!(!frames.iter().any(|f| matches!(
+            f,
+            ServerFrame::Event {
+                event: SessionEvent::Error { .. } | SessionEvent::Closed,
+                ..
+            }
+        ) || matches!(f, ServerFrame::Toast { text, .. } if text == SAVE_CONFLICT)));
 
         let control = case == "unchanged";
         let mut draft = original.clone();
-        if !control { draft.source = MessageSource::Human; }
+        if !control {
+            draft.source = MessageSource::Human;
+        }
         {
             let mut st = s.lock();
-            assert!(hub.session(&s.id).is_some_and(|live| Arc::ptr_eq(&live, &s)));
-            assert!(!st.closed && st.info.closed_at.is_none() && st.run.is_none() && st.queue.is_empty());
+            assert!(
+                hub.session(&s.id)
+                    .is_some_and(|live| Arc::ptr_eq(&live, &s))
+            );
+            assert!(
+                !st.closed
+                    && st.info.closed_at.is_none()
+                    && st.run.is_none()
+                    && st.queue.is_empty()
+            );
             assert!(st.window_start_seq == 0 && json!(st.messages) == json!([original]));
-            if !control { st.messages[0].source = MessageSource::Human; }
+            if !control {
+                st.messages[0].source = MessageSource::Human;
+            }
             assert!(json!(st.messages) == json!([draft]));
         }
         if case != "checked" {
@@ -1915,12 +1964,15 @@ async fn retained_compaction_source_cannot_become_human() {
                 conflict(&conn, &s.id, &mut frames).await;
             }
         }
-        let request = Request::Close { session_id: s.id.clone() };
+        let request = Request::Close {
+            session_id: s.id.clone(),
+        };
         // Finish strictly before Close's own 10s deadline, even on a late ready poll.
         let limit = TIMEOUT / 2;
         let t0 = std::time::Instant::now();
         let d = t0 + limit;
-        let first = tokio::time::timeout_at(d.into(), ref_server::api::handle(&hub, &conn, request)).await;
+        let first =
+            tokio::time::timeout_at(d.into(), ref_server::api::handle(&hub, &conn, request)).await;
         let t1 = std::time::Instant::now();
         assert!(first.is_ok() && t0 <= t1 && t1 < d, "source close deadline");
         let result = first.unwrap_or_else(|_| panic!("source close"));
@@ -1932,32 +1984,62 @@ async fn retained_compaction_source_cannot_become_human() {
             assert!(after.0[10] == SqlValue::from(st.info.closed_at) && after.1 == before.1);
         } else {
             assert!(matches!(result, Err(e) if e.message == SAVE_CONFLICT && e.code.is_none()));
-            if case == "checked" { conflict(&conn, &s.id, &mut frames).await; }
-            assert!(hub.session(&s.id).is_some_and(|live| Arc::ptr_eq(&live, &s)));
+            if case == "checked" {
+                conflict(&conn, &s.id, &mut frames).await;
+            }
+            assert!(
+                hub.session(&s.id)
+                    .is_some_and(|live| Arc::ptr_eq(&live, &s))
+            );
             {
                 let st = s.lock();
                 assert!(!st.closed && st.info.closed_at.is_none() && st.window_start_seq == 0);
-                assert!(json!(st.messages) == json!([draft]) && st.queue.is_empty() && st.run.is_none());
+                assert!(
+                    json!(st.messages) == json!([draft]) && st.queue.is_empty() && st.run.is_none()
+                );
             }
             assert!(conn.lock().fg.contains(&s.id));
             frames.extend(checked_drain(&conn));
-            assert!(!frames.iter().any(|f| matches!(f, ServerFrame::Toast { text, .. } if text == SAVE_CONFLICT)));
+            assert!(
+                !frames
+                    .iter()
+                    .any(|f| matches!(f, ServerFrame::Toast { text, .. } if text == SAVE_CONFLICT))
+            );
             let copy = call(&hub, &conn, attach_request(&s, Some(1))).await;
             assert!(copy["snapshot"]["messages"] == json!([draft]));
-            assert!(hub.session(&s.id).is_some_and(|live| Arc::ptr_eq(&live, &s)));
+            assert!(
+                hub.session(&s.id)
+                    .is_some_and(|live| Arc::ptr_eq(&live, &s))
+            );
             assert!(image(&hub, &s).await == before);
         }
         frames.extend(checked_drain(&conn));
-        assert_eq!(frames.iter().filter(|f| matches!(f, ServerFrame::Event {
+        assert_eq!(
+            frames
+                .iter()
+                .filter(|f| matches!(f, ServerFrame::Event {
             session_id, event: SessionEvent::Closed
-        } if session_id == &s.id)).count(), usize::from(control));
-        assert_eq!(frames.iter().filter(|f| matches!(f, ServerFrame::Event {
+        } if session_id == &s.id))
+                .count(),
+            usize::from(control)
+        );
+        assert_eq!(
+            frames
+                .iter()
+                .filter(|f| matches!(f, ServerFrame::Event {
             session_id, event: SessionEvent::Error { text }
-        } if session_id == &s.id && text == SAVE_CONFLICT)).count(), usize::from(!control));
+        } if session_id == &s.id && text == SAVE_CONFLICT))
+                .count(),
+            usize::from(!control)
+        );
         if !control {
-            assert!(!frames.iter().any(|f| matches!(f, ServerFrame::HistoryChanged {
+            assert!(
+                !frames
+                    .iter()
+                    .any(|f| matches!(f, ServerFrame::HistoryChanged {
                 change: Some(ref_proto::HistoryChange::Upserted { session }), ..
-            } if session.id == s.id)));
+            } if session.id == s.id))
+            );
             assert!(frames.iter().any(|f| matches!(f, ServerFrame::Toast {
                 level: ref_proto::ToastLevel::Warn, text
             } if text == SAVE_CONFLICT)));
@@ -2355,7 +2437,10 @@ fn private_needles(hub: &Hub, image: &ImageData) -> Vec<String> {
 
     let path = original_path(hub, image);
     let uri = reqwest::Url::from_file_path(&path).unwrap();
-    let hash = format!("{:x}", Sha256::digest(STANDARD.decode(&image.data).unwrap()));
+    let hash = format!(
+        "{:x}",
+        Sha256::digest(STANDARD.decode(&image.data).unwrap())
+    );
     let mut needles = vec![
         path.to_string_lossy().into_owned(),
         uri.to_string(),
@@ -2445,7 +2530,10 @@ fn get_attachment(s: &Session, mid: &str) -> Request {
 
 fn original_path(hub: &Hub, image: &ImageData) -> std::path::PathBuf {
     use sha2::{Digest, Sha256};
-    let hash = format!("{:x}", Sha256::digest(STANDARD.decode(&image.data).unwrap()));
+    let hash = format!(
+        "{:x}",
+        Sha256::digest(STANDARD.decode(&image.data).unwrap())
+    );
     hub.opts
         .data_dir
         .join("attachments")
@@ -2520,46 +2608,75 @@ fn thinking_cases() -> [(Value, bool, Value, u64, Value); 10] {
     [
         (
             json!({"body":{"thinking":enabled(json!(false))}}),
-            false, enabled(json!(false)), 32000, auto.clone(),
+            false,
+            enabled(json!(false)),
+            32000,
+            auto.clone(),
         ),
         (
             json!({"body":{"thinking":{"type":"enabled"}}}),
-            false, json!({"type":"enabled"}), 32000, auto.clone(),
+            false,
+            json!({"type":"enabled"}),
+            32000,
+            auto.clone(),
         ),
         (
             json!({"thinking":{"type":"enabled","budgetTokens":2048},
                    "body":{"thinking":adaptive}}),
-            false, json!({"type":"adaptive","budget_tokens":2048}), 32000, auto.clone(),
+            false,
+            json!({"type":"adaptive","budget_tokens":2048}),
+            32000,
+            auto.clone(),
         ),
         (
             json!({"extraBody":{"thinking":enabled(json!(1024))},"body":{"thinking":adaptive}}),
-            false, json!({"type":"adaptive","budget_tokens":1024}), 32000, auto.clone(),
+            false,
+            json!({"type":"adaptive","budget_tokens":1024}),
+            32000,
+            auto.clone(),
         ),
         (
             json!({"body":{"thinking":enabled(json!(1024)),"max_tokens":1024}}),
-            false, enabled(json!(1024)), 1024, auto.clone(),
+            false,
+            enabled(json!(1024)),
+            1024,
+            auto.clone(),
         ),
         (
             json!({"body":{"thinking":{"type":"adaptive","display":false}}}),
-            false, json!({"type":"adaptive","display":false}), 32000, auto.clone(),
+            false,
+            json!({"type":"adaptive","display":false}),
+            32000,
+            auto.clone(),
         ),
         (
             json!({"body":{"thinking":enabled(json!(1024)),"max_tokens":1025,"tool_choice":auto}}),
-            true, enabled(json!(1024)), 1025, auto.clone(),
+            true,
+            enabled(json!(1024)),
+            1025,
+            auto.clone(),
         ),
         (
             json!({"thinking":{"type":"enabled"}}),
-            true, enabled(json!(16384)), 32000, auto.clone(),
+            true,
+            enabled(json!(16384)),
+            32000,
+            auto.clone(),
         ),
         (
             json!({"effort":"high","disableParallelToolUse":true}),
-            true, json!({"type":"adaptive","display":"summarized"}), 32000,
+            true,
+            json!({"type":"adaptive","display":"summarized"}),
+            32000,
             json!({"type":"auto","disable_parallel_tool_use":true}),
         ),
         (
             json!({"extraBody":{"thinking":enabled(json!(false))},
                    "body":{"thinking":enabled(json!(2048))}}),
-            true, enabled(json!(2048)), 32000, auto,
+            true,
+            enabled(json!(2048)),
+            32000,
+            auto,
         ),
     ]
 }
@@ -2589,17 +2706,29 @@ fn wire_cases(api: ApiKind, mut read: Value) -> Vec<(Value, bool)> {
         (json!({"body":{"tools":[read]}}), true),
         (json!({"extraBody":{"tool_choice":force("read")}}), true),
         (json!({"body":{"temperature":0.3}}), true),
-        (json!({"extraBody":{"tools":[]},"body":{"tools":[read]}}), true),
+        (
+            json!({"extraBody":{"tools":[]},"body":{"tools":[read]}}),
+            true,
+        ),
         (json!({"extraBody":{"tools":[]}}), false),
         (json!({"body":{"tools":null}}), false),
         (json!({"body":{"tools":[fake]}}), false),
         (json!({"body":{"tools":[read,read]}}), false),
         (json!({"extraBody":{"tool_choice":none}}), false),
         (json!({"body":{"tool_choice":null}}), false),
-        (json!({"body":{"tool_choice":force("context_window")}}), false),
+        (
+            json!({"body":{"tool_choice":force("context_window")}}),
+            false,
+        ),
         (json!({"body":{"tool_choice":{"type":"function"}}}), false),
-        (json!({"extraBody":{"tools":[read]},"body":{"tools":[]}}), false),
-        (json!({"body":{"tools":[]},"extraBody":{"tools":[read]}}), api != Anthropic),
+        (
+            json!({"extraBody":{"tools":[read]},"body":{"tools":[]}}),
+            false,
+        ),
+        (
+            json!({"body":{"tools":[]},"extraBody":{"tools":[read]}}),
+            api != Anthropic,
+        ),
         (json!({"tools":[]}), api == Anthropic),
     ];
     if api == Anthropic {
@@ -2608,11 +2737,20 @@ fn wire_cases(api: ApiKind, mut read: Value) -> Vec<(Value, bool)> {
             (json!({"body":{"tool_choice":{"type":"any"}}}), true),
             (json!({"body":{"thinking":{"type":"adaptive"}}}), true),
             (json!({"body":{"tool_choice":"auto"}}), false),
-            (json!({"extraBody":{"tool_choice":force("read")},
-                    "body":{"tool_choice":{"type":"auto"}}}), false),
-            (json!({"body":{"thinking":{"type":"adaptive"},"tool_choice":force("read")}}), false),
-            (json!({"body":{"thinking":{"type":"enabled","budget_tokens":1024},
-                            "tool_choice":{"type":"any"}}}), false),
+            (
+                json!({"extraBody":{"tool_choice":force("read")},
+                    "body":{"tool_choice":{"type":"auto"}}}),
+                false,
+            ),
+            (
+                json!({"body":{"thinking":{"type":"adaptive"},"tool_choice":force("read")}}),
+                false,
+            ),
+            (
+                json!({"body":{"thinking":{"type":"enabled","budget_tokens":1024},
+                            "tool_choice":{"type":"any"}}}),
+                false,
+            ),
         ]);
         cases.extend(thinking_cases().map(|(options, allow, ..)| (options, allow)));
     } else {
@@ -2691,8 +2829,7 @@ fn wire_control(api: ApiKind, vision: bool, shell: &ref_llm::Request, options: &
         temperature: None,
         top_p: None,
     };
-    ref_llm::build_body(&provider, &model, shell)
-        .unwrap_or_else(|_| panic!("wire control failed"))
+    ref_llm::build_body(&provider, &model, shell).unwrap_or_else(|_| panic!("wire control failed"))
 }
 
 const WIRE_TEXT: &str = "file:user-authored [Image 7] then [Image 2]";
@@ -2825,7 +2962,10 @@ async fn wire_matrix(api: ApiKind, vision: bool) -> usize {
         }
     }
     assert_eq!(m.titles().len(), 1);
-    assert_private(&m.titles()[0].to_string(), &private_needles(&hub, &images[1]));
+    assert_private(
+        &m.titles()[0].to_string(),
+        &private_needles(&hub, &images[1]),
+    );
     mismatches
 }
 
@@ -2894,7 +3034,11 @@ async fn attachment_request_only() {
     let _fixture = ATTACHMENT_FIXTURE.lock().await;
     for vision in [true, false] {
         let m = mock(Arc::new(|n, _| match n {
-            1 => Reply::Tools(vec![tool("c", "context_window", json!({"purpose": "check"}))]),
+            1 => Reply::Tools(vec![tool(
+                "c",
+                "context_window",
+                json!({"purpose": "check"}),
+            )]),
             _ => Reply::Text("ok".into()),
         }))
         .await;
@@ -3051,7 +3195,9 @@ fn history_db(hub: &Hub) -> rusqlite::Connection {
 fn history_rows(hub: &Hub, s: &Session) -> Vec<HistoryRow> {
     let db = history_db(hub);
     let mut query = db
-        .prepare("SELECT seq,id,time,data,layout_meta FROM messages WHERE session_id=?1 ORDER BY seq")
+        .prepare(
+            "SELECT seq,id,time,data,layout_meta FROM messages WHERE session_id=?1 ORDER BY seq",
+        )
         .unwrap_or_else(|_| panic!("history query"));
     let rows = query
         .query_map([&s.id], |r| {
@@ -3125,10 +3271,12 @@ async fn undo_corrupt_prefix_is_read_only() {
         assert!(undone["text"] == "target");
         assert!(history_rows(&hub, &s) == rows[..keep]);
         let events = events(&conn);
-        let reset = events.iter().position(|e| matches!(e, SessionEvent::Reset { .. }));
-        let warning = events.iter().position(|e| {
-            matches!(e, SessionEvent::Error { text } if text == HISTORY_WARNING)
-        });
+        let reset = events
+            .iter()
+            .position(|e| matches!(e, SessionEvent::Reset { .. }));
+        let warning = events
+            .iter()
+            .position(|e| matches!(e, SessionEvent::Error { text } if text == HISTORY_WARNING));
         assert!(matches!((reset, warning), (Some(a), Some(b)) if a < b));
         assert!(s.lock().info.last_error.is_none());
         if with_image {
@@ -3189,11 +3337,8 @@ async fn check_gap_pages(hub: &Arc<Hub>, conn: &Arc<Conn>, s: &Session, first: &
 #[tokio::test]
 async fn history_barrier_survives_append_and_reopen() {
     let _fixture = ATTACHMENT_FIXTURE.lock().await;
-    let (m, hub, _, seed) = run_turn(
-        Arc::new(|_, _| Reply::Text("ok".into())),
-        "history-barrier",
-    )
-    .await;
+    let (m, hub, _, seed) =
+        run_turn(Arc::new(|_, _| Reply::Text("ok".into())), "history-barrier").await;
     let earlier = history_text("hidden-before-gap");
     let first = earlier.id.clone();
     seed.lock().messages = vec![earlier, history_text("bad1"), history_text("bad2")];
@@ -3207,14 +3352,24 @@ async fn history_barrier_survives_append_and_reopen() {
         let s = hub.session(&seed.id).expect("live session");
         s.lock().title_started = true;
         assert_eq!(s.lock().window_start_seq, 3);
-        assert!(owner.out.drain().iter().any(|f| matches!(f, ServerFrame::Toast {
+        assert!(
+            owner
+                .out
+                .drain()
+                .iter()
+                .any(|f| matches!(f, ServerFrame::Toast {
             level: ref_proto::ToastLevel::Warn, text
-        } if text == HISTORY_WARNING)));
+        } if text == HISTORY_WARNING))
+        );
         let watch = hello_conn(&hub);
         watch.lock().readonly = true;
         call(&hub, &watch, attach_request(&s, Some(1))).await;
         let frames = watch.out.drain();
-        assert!(!frames.iter().any(|f| matches!(f, ServerFrame::Toast { .. })));
+        assert!(
+            !frames
+                .iter()
+                .any(|f| matches!(f, ServerFrame::Toast { .. }))
+        );
         assert!(frames.iter().any(|f| matches!(f, ServerFrame::Event {
             session_id, event: SessionEvent::Error { text }
         } if session_id == &s.id && text == HISTORY_WARNING)));
@@ -3224,7 +3379,11 @@ async fn history_barrier_survives_append_and_reopen() {
             let req = undo_request(&s, Some(id.into()));
             assert!(ref_server::api::handle(&hub, &owner, req).await.is_err());
         }
-        assert!(!events(&owner).iter().any(|e| matches!(e, SessionEvent::Reset { .. })));
+        assert!(
+            !events(&owner)
+                .iter()
+                .any(|e| matches!(e, SessionEvent::Reset { .. }))
+        );
         assert!(history_rows(&hub, &s) == before);
         if pass == 0 {
             assert!(messages(&s).is_empty());
@@ -3311,17 +3470,29 @@ async fn attach_rejects_a_false_compaction_or_reserved_id() {
     let images = [tiny_png(41), tiny_png(42)];
     assert!(images[0] != images[1]);
     for (name, with_images, change) in [
-        ("false-summary", false, "layout_meta=json_set(layout_meta,'$.source_kind','compaction')"),
+        (
+            "false-summary",
+            false,
+            "layout_meta=json_set(layout_meta,'$.source_kind','compaction')",
+        ),
         ("wrong-column", false, "id='different'"),
         ("reserved-id", false, reserved),
         ("legal-images", true, ""),
         ("reserved-images", true, reserved),
     ] {
         let s = session(&hub, &work, name, BUILD).await;
-        let original = ["first", "second"].into_iter().zip(&images).map(|(text, image)| {
-            let slots = if with_images { vec![image.clone()] } else { vec![] };
-            ref_server::session::user_message(MessageSource::Human, text.into(), slots)
-        }).collect::<Vec<_>>();
+        let original = ["first", "second"]
+            .into_iter()
+            .zip(&images)
+            .map(|(text, image)| {
+                let slots = if with_images {
+                    vec![image.clone()]
+                } else {
+                    vec![]
+                };
+                ref_server::session::user_message(MessageSource::Human, text.into(), slots)
+            })
+            .collect::<Vec<_>>();
         s.lock().messages = original.clone();
         let owner = hello_conn(&hub);
         close_live(&hub, &owner, &s).await;
@@ -3347,11 +3518,21 @@ async fn attach_rejects_a_false_compaction_or_reserved_id() {
             let live = hub.session(&s.id).expect("legal history");
             assert_eq!(live.lock().window_start_seq, 0);
             assert!(json!(messages(&live)) == json!(original));
-            assert!(!checked_drain(&live_owner).iter().any(|f| matches!(f, ServerFrame::Toast { .. })));
+            assert!(
+                !checked_drain(&live_owner)
+                    .iter()
+                    .any(|f| matches!(f, ServerFrame::Toast { .. }))
+            );
             let reply = call(&hub, &live_owner, undo_request(&live, None)).await;
             assert!(reply == json!({"text":"second", "images":[images[1]]}));
             let events = events(&live_owner);
-            assert_eq!(events.iter().filter(|e| matches!(e, SessionEvent::Reset { .. })).count(), 1);
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|e| matches!(e, SessionEvent::Reset { .. }))
+                    .count(),
+                1
+            );
             assert!(history_rows(&hub, &live) == intact[..1]);
             close_live(&hub, &live_owner, &live).await;
             assert!(history_rows(&hub, &live) == intact[..1]);
@@ -3380,7 +3561,10 @@ async fn attach_rejects_a_false_compaction_or_reserved_id() {
         let mut anchor = second.clone();
         anchor.id = "history-dup@1".into();
         anchor.source = MessageSource::Reminder;
-        let text = |value: &str| Part::Text { text: value.into(), time: second.time };
+        let text = |value: &str| Part::Text {
+            text: value.into(),
+            time: second.time,
+        };
         anchor.parts = vec![
             text("消息标识冲突，仅显示文字（原角色：用户，来源：人工输入）。"),
             second.parts[0].clone(),
@@ -3395,10 +3579,16 @@ async fn attach_rejects_a_false_compaction_or_reserved_id() {
             let live = hub.session(&s.id).expect("isolated history");
             assert_eq!(live.lock().window_start_seq, 2);
             assert!(messages(&live).is_empty());
-            assert!(snap["total_messages"] == 2 && snap["start_seq"] == 1 && snap["more_before"] == true);
+            assert!(
+                snap["total_messages"] == 2
+                    && snap["start_seq"] == 1
+                    && snap["more_before"] == true
+            );
             assert!(snap["messages"] == json!([anchor]));
             let frames = checked_drain(&owner);
-            let mut toasts = frames.iter().filter(|f| matches!(f, ServerFrame::Toast { .. }));
+            let mut toasts = frames
+                .iter()
+                .filter(|f| matches!(f, ServerFrame::Toast { .. }));
             assert!(matches!(toasts.next(), Some(ServerFrame::Toast {
                 level: ref_proto::ToastLevel::Warn, text
             }) if text == HISTORY_WARNING));
@@ -3408,7 +3598,9 @@ async fn attach_rejects_a_false_compaction_or_reserved_id() {
             assert!(page["messages"] == snap["messages"]);
             let before = history_page(&s, Some(&anchor.id), None, 2);
             let older = call(&hub, &owner, before).await;
-            assert!(older["start_seq"] == 0 && older["end_seq"] == 1 && older["more_before"] == false);
+            assert!(
+                older["start_seq"] == 0 && older["end_seq"] == 1 && older["more_before"] == false
+            );
             assert!(older["messages"].as_array().is_some_and(|a| a.len() == 1));
             assert!(older["messages"][0]["id"] == original[0].id);
             for id in [second.id.as_str(), "history-gap@1@1", "history-dup@01"] {
@@ -3452,8 +3644,13 @@ fn undo_rechecks_the_entire_disk_prefix() {
     single_worker(async {
         let _fixture = ATTACHMENT_FIXTURE.lock().await;
         for (tag, edit) in [("prefix-change", true), ("prefix-stable", false)] {
-            let (_mock, hub, _, seed) = run_turn(Arc::new(|_, _| Reply::Text("ok".into())), tag).await;
-            let history = vec![history_text("before"), history_text("target"), summary_row()];
+            let (_mock, hub, _, seed) =
+                run_turn(Arc::new(|_, _| Reply::Text("ok".into())), tag).await;
+            let history = vec![
+                history_text("before"),
+                history_text("target"),
+                summary_row(),
+            ];
             seed.lock().messages = history.clone();
             let conn = hello_conn(&hub);
             close_live(&hub, &conn, &seed).await;
@@ -3471,12 +3668,18 @@ fn undo_rechecks_the_entire_disk_prefix() {
             let mut undo = std::pin::pin!(ref_server::api::handle(&hub, &conn, req));
             // W=2 and one resident summary: first clear its ID, then read the
             // strict prefix. Leave the same future suspended before consuming it.
-            tokio::time::timeout(TIMEOUT, finish_read(undo.as_mut())).await.expect("prefix check");
-            tokio::time::timeout(TIMEOUT, finish_read(undo.as_mut())).await.expect("first strict read");
+            tokio::time::timeout(TIMEOUT, finish_read(undo.as_mut()))
+                .await
+                .expect("prefix check");
+            tokio::time::timeout(TIMEOUT, finish_read(undo.as_mut()))
+                .await
+                .expect("first strict read");
             if edit {
                 let mut expected = rows.clone();
                 let mut edited = history[0].clone();
-                let Part::Text { text, .. } = &mut edited.parts[0] else { panic!("first text") };
+                let Part::Text { text, .. } = &mut edited.parts[0] else {
+                    panic!("first text")
+                };
                 *text = "edited".into();
                 expected[0].3 = serde_json::to_string(&edited).expect("edited row");
                 assert!(expected[0].3 != rows[0].3 && expected[0].3.len() == rows[0].3.len());
@@ -3486,7 +3689,9 @@ fn undo_rechecks_the_entire_disk_prefix() {
                 );
                 assert!(matches!(updated, Ok(1)));
                 assert!(history_rows(&hub, &s) == expected);
-                let result = tokio::time::timeout(TIMEOUT, undo).await.expect("second strict read");
+                let result = tokio::time::timeout(TIMEOUT, undo)
+                    .await
+                    .expect("second strict read");
                 assert!(matches!(result, Err(e) if e.code.is_none()
                     && e.message == "The conversation changed. Please retry undo."));
                 assert_eq!(s.lock().window_start_seq, 2);
@@ -3494,12 +3699,20 @@ fn undo_rechecks_the_entire_disk_prefix() {
                 assert_no_withdrawal(&conn);
                 assert!(history_rows(&hub, &s) == expected);
             } else {
-                let result = tokio::time::timeout(TIMEOUT, undo).await.expect("stable strict read");
+                let result = tokio::time::timeout(TIMEOUT, undo)
+                    .await
+                    .expect("stable strict read");
                 assert!(matches!(result, Ok(v) if v == json!({"text":"target", "images":[]})));
                 assert_eq!(s.lock().window_start_seq, 0);
                 assert!(json!(messages(&s)) == json!(&history[..1]));
                 let events = events(&conn);
-                assert_eq!(events.iter().filter(|e| matches!(e, SessionEvent::Reset { .. })).count(), 1);
+                assert_eq!(
+                    events
+                        .iter()
+                        .filter(|e| matches!(e, SessionEvent::Reset { .. }))
+                        .count(),
+                    1
+                );
                 assert!(history_rows(&hub, &s) == rows[..1]);
             }
             assert!(hub.session(&s.id).is_some_and(|now| Arc::ptr_eq(&now, &s)));
@@ -3613,7 +3826,9 @@ async fn text_only_preserves_frozen_rows_across_turns() {
     wait_idle(&donor).await;
     assert!(m.count() == 1 && m.titles().is_empty());
     let source = messages(&donor);
-    let [prompt, answer] = source.as_slice() else { panic!("donor history") };
+    let [prompt, answer] = source.as_slice() else {
+        panic!("donor history")
+    };
     assert!(prompt.role == Role::User && prompt.source == MessageSource::Human);
     assert!(prompt.raw_text() == "frozen" && prompt.goal_context.is_none());
     let [Part::Text { .. }, Part::Image { image, name: None }] = prompt.parts.as_slice() else {
@@ -3636,19 +3851,22 @@ async fn text_only_preserves_frozen_rows_across_turns() {
     let seed = session(&shared, &work, MAIN_SESSION, BUILD).await;
     assert!(seed.id != donor.id && history_rows(&shared, &seed).is_empty());
     let parents = history_db(&shared).query_row(
-        "SELECT count(*) FROM sessions WHERE id=?1", [&seed.id], |r| r.get::<_, i64>(0),
+        "SELECT count(*) FROM sessions WHERE id=?1",
+        [&seed.id],
+        |r| r.get::<_, i64>(0),
     );
     assert!(matches!(parents, Ok(0)));
     let mut reference = ref_server::session::user_message(
-        MessageSource::Human, prompt.raw_text(), vec![image.clone()],
-    );
-    let Part::Image { name, .. } = &mut reference.parts[1] else { panic!("seed image") };
-    *name = Some("fixture.png".into());
-    let inline = ref_server::session::user_message(
         MessageSource::Human,
-        "inline".into(),
-        vec![old.clone()],
+        prompt.raw_text(),
+        vec![image.clone()],
     );
+    let Part::Image { name, .. } = &mut reference.parts[1] else {
+        panic!("seed image")
+    };
+    *name = Some("fixture.png".into());
+    let inline =
+        ref_server::session::user_message(MessageSource::Human, "inline".into(), vec![old.clone()]);
     // W=1, F=5. The last assistant is before F, but the trailing plain text
     // is writable. Neither a bad disk row nor the summary hides the reference.
     let mut assistant = answer.clone();
@@ -3662,10 +3880,19 @@ async fn text_only_preserves_frozen_rows_across_turns() {
         history_text("tail"),
     ];
     let mut ids = std::collections::HashSet::new();
-    assert!(source.iter().chain(&first).all(|msg| ids.insert(msg.id.as_str())));
+    assert!(
+        source
+            .iter()
+            .chain(&first)
+            .all(|msg| ids.insert(msg.id.as_str()))
+    );
     {
         let mut st = seed.lock();
-        assert!(shared.session(&seed.id).is_some_and(|now| Arc::ptr_eq(&now, &seed)));
+        assert!(
+            shared
+                .session(&seed.id)
+                .is_some_and(|now| Arc::ptr_eq(&now, &seed))
+        );
         assert!(!st.closed && st.info.goal.is_none() && st.run.is_none() && st.queue.is_empty());
         assert!(st.window_start_seq == 0 && st.messages.is_empty());
         st.title_started = true;
@@ -3691,7 +3918,12 @@ async fn text_only_preserves_frozen_rows_across_turns() {
     let conn = attached_conn(&hub, &seed).await;
     let s = hub.session(&seed.id).expect("degraded session");
     s.lock().title_started = true;
-    assert!(messages(&s).iter().map(|v| &v.id).eq(first[1..].iter().map(|v| &v.id)));
+    assert!(
+        messages(&s)
+            .iter()
+            .map(|v| &v.id)
+            .eq(first[1..].iter().map(|v| &v.id))
+    );
     check_frozen_prompts(&hub, &s, &conn, &old).await;
     for force in [false, true] {
         s.lock().force_persist = force;
@@ -3701,7 +3933,11 @@ async fn text_only_preserves_frozen_rows_across_turns() {
     compact_history(&hub, &s).await;
     assert_eq!(m.count(), 1);
     assert!(history_rows(&hub, &s) == rows);
-    assert!(events(&conn).iter().any(|e| matches!(e, SessionEvent::Error { .. })));
+    assert!(
+        events(&conn)
+            .iter()
+            .any(|e| matches!(e, SessionEvent::Error { .. }))
+    );
     let tail = call(&hub, &conn, undo_request(&s, None)).await;
     assert!(tail["text"] == "tail" && history_rows(&hub, &s) == frozen);
     let release = hold_queue(&hub, &s);
@@ -3733,7 +3969,11 @@ async fn text_only_preserves_frozen_rows_across_turns() {
     compact_history(&hub, &s).await;
     assert_eq!(m.count(), 6);
     assert!(history_rows(&hub, &s).starts_with(&durable));
-    assert!(messages(&s).last().is_some_and(|v| v.source == MessageSource::Compaction));
+    assert!(
+        messages(&s)
+            .last()
+            .is_some_and(|v| v.source == MessageSource::Compaction)
+    );
     for body in &m.bodies()[1..] {
         let wire = body.to_string();
         // Both PNGs have the same header and trailer. Exclude only the known
@@ -3757,7 +3997,11 @@ async fn text_only_preserves_frozen_rows_across_turns() {
     let Ok(history) = no_depot.store.load(&seed.id) else {
         panic!("shared load");
     };
-    let original = history.messages.iter().find(|v| v.id == rows[4].1).expect("reference");
+    let original = history
+        .messages
+        .iter()
+        .find(|v| v.id == rows[4].1)
+        .expect("reference");
     assert!(json!(original) == json!(first[4]));
     assert!(original.prompt_images()[0].image == *image);
     assert!(no_depot.store.close().is_ok());
@@ -3807,7 +4051,11 @@ async fn check_copyable_draft(hub: &Arc<Hub>, s: &Arc<Session>, owner: &Arc<Conn
     ] {
         assert!(ref_server::api::handle(hub, &fresh, req).await.is_err());
         assert!(hub.session(&s.id).is_some_and(|live| Arc::ptr_eq(&live, s)));
-        assert!(messages(s).last().is_some_and(|v| v.raw_text() == "copy me"));
+        assert!(
+            messages(s)
+                .last()
+                .is_some_and(|v| v.raw_text() == "copy me")
+        );
     }
 }
 
@@ -3822,7 +4070,12 @@ async fn text_only_conflicts_keep_the_live_draft_without_resurrecting_rows() {
     let bound = session(&shared, &work, "bound", BUILD).await;
     bound.lock().title_started = true;
     for n in [40, 41] {
-        call(&shared, &owner, image_prompt(&bound, "same", &[tiny_png(n)])).await;
+        call(
+            &shared,
+            &owner,
+            image_prompt(&bound, "same", &[tiny_png(n)]),
+        )
+        .await;
         wait_idle(&bound).await;
     }
     let mut swapped = messages(&bound)[0].clone();
@@ -3852,7 +4105,10 @@ async fn text_only_conflicts_keep_the_live_draft_without_resurrecting_rows() {
     let weak = Arc::downgrade(&plain);
     close_live(&hub, &owner, &plain).await;
     drop(plain);
-    wait_until("live instance released", TIMEOUT, || weak.upgrade().is_none()).await;
+    wait_until("live instance released", TIMEOUT, || {
+        weak.upgrade().is_none()
+    })
+    .await;
     let reply = call(&hub, &owner, reopen).await;
     assert!(reply["snapshot"]["messages"][0]["id"] == rows[0].1);
     assert!(reply["snapshot"]["messages"][1]["id"] == rows[1].1);
@@ -3910,9 +4166,11 @@ async fn text_only_conflicts_keep_the_live_draft_without_resurrecting_rows() {
 }
 
 fn assert_no_withdrawal(conn: &Conn) {
-    assert!(!events(conn).iter().any(|e| {
-        matches!(e, SessionEvent::Reset { .. } | SessionEvent::Queue { .. })
-    }));
+    assert!(
+        !events(conn)
+            .iter()
+            .any(|e| { matches!(e, SessionEvent::Reset { .. } | SessionEvent::Queue { .. }) })
+    );
 }
 
 #[tokio::test]
@@ -3945,7 +4203,10 @@ async fn undo_stops_only_original_stream() {
         assert!(s.lock().run.is_none() && messages(&s).is_empty());
         let changes = events(&conn);
         assert_eq!(
-            changes.iter().filter(|e| matches!(e, SessionEvent::Reset { .. })).count(),
+            changes
+                .iter()
+                .filter(|e| matches!(e, SessionEvent::Reset { .. }))
+                .count(),
             1
         );
         assert_eq!(m.count(), n);
@@ -4121,12 +4382,19 @@ fn withdrawal_is_single_winner() {
             assert!(matches!(pending.await, Ok(v) if v == json!({"removed":false})));
             assert!(call(&hub, &conn, remove).await == json!({"removed":false}));
             let frames = events(&conn);
-            let queues = frames.iter().filter(|event| {
-                matches!(event, SessionEvent::Queue { messages } if messages.is_empty())
-            });
+            let queues = frames.iter().filter(
+                |event| matches!(event, SessionEvent::Queue { messages } if messages.is_empty()),
+            );
             assert_eq!(queues.count(), 1);
-            assert!(!frames.iter().any(|e| matches!(e, SessionEvent::Reset { .. })));
-            assert_eq!(messages(&s).iter().filter(|v| v.id == original.id).count(), usize::from(deliver));
+            assert!(
+                !frames
+                    .iter()
+                    .any(|e| matches!(e, SessionEvent::Reset { .. }))
+            );
+            assert_eq!(
+                messages(&s).iter().filter(|v| v.id == original.id).count(),
+                usize::from(deliver)
+            );
             assert_eq!(m.count(), usize::from(deliver));
         }
         assert!(m.bodies()[0].to_string().contains(&img.data));
@@ -4274,7 +4542,14 @@ fn undo_rejects_a_replaced_run_or_live_window() {
         finish_read(arrived.as_mut()).await;
         prompt(&hub, &s, "arrived");
         assert!(arrived.await.is_err());
-        assert!(!s.lock().run.as_ref().expect("original run").cancel.is_cancelled());
+        assert!(
+            !s.lock()
+                .run
+                .as_ref()
+                .expect("original run")
+                .cancel
+                .is_cancelled()
+        );
         assert!(release.send(()).is_ok());
         wait_idle(&s).await;
         assert!(m.count() == 2 && m.bodies()[1].to_string().contains("arrived"));
@@ -4512,10 +4787,14 @@ async fn private_process(test: &str) -> Option<PrivateLog> {
                 }
             }
             match test {
-                "attachment_plain_option_diagnostics" if report.contains("F2_OPTIONS_OVERPROTECTED") => {
+                "attachment_plain_option_diagnostics"
+                    if report.contains("F2_OPTIONS_OVERPROTECTED") =>
+                {
                     panic!("plain option diagnostics overprotected");
                 }
-                "attachment_summary_inherits_main_scope" if report.contains("F2_SUMMARY_OVERPROTECTED") => {
+                "attachment_summary_inherits_main_scope"
+                    if report.contains("F2_SUMMARY_OVERPROTECTED") =>
+                {
                     panic!("plain summary diagnostics overprotected");
                 }
                 _ => {}
@@ -4548,7 +4827,10 @@ async fn private_process(test: &str) -> Option<PrivateLog> {
     Some(log)
 }
 
-async fn diagnostic_session(mut cfg: ref_config::Config, attempts: u32) -> (Arc<Hub>, Arc<Session>) {
+async fn diagnostic_session(
+    mut cfg: ref_config::Config,
+    attempts: u32,
+) -> (Arc<Hub>, Arc<Session>) {
     let root = std::env::current_dir()
         .unwrap()
         .join(ref_server::util::random_hex(8));
@@ -4635,7 +4917,9 @@ fn shot_done(part: &Part) -> bool {
 // Enumerate typed slots, but never reserialize the parsed rows for the privacy
 // scan: unknown fields and siblings must survive in the original JSON copy.
 fn image_slots_ok(rows: &mut Value, history: &F2History<'_>, external: bool) -> bool {
-    let Some(rows) = rows.as_array_mut() else { return false };
+    let Some(rows) = rows.as_array_mut() else {
+        return false;
+    };
     let expected = history.slot();
     let mut seen = false;
     let mut ids = std::collections::HashSet::new();
@@ -4667,9 +4951,18 @@ fn image_slots_ok(rows: &mut Value, history: &F2History<'_>, external: bool) -> 
             }
         }
         for (path, img) in slots {
-            let Some((id, want_path, original)) = &expected else { return false };
-            let role = if matches!(history, F2History::Tool(..)) { Role::Assistant } else { Role::User };
-            if seen || msg.id != *id || msg.role != role || msg.source != MessageSource::Human
+            let Some((id, want_path, original)) = &expected else {
+                return false;
+            };
+            let role = if matches!(history, F2History::Tool(..)) {
+                Role::Assistant
+            } else {
+                Role::User
+            };
+            if seen
+                || msg.id != *id
+                || msg.role != role
+                || msg.source != MessageSource::Human
                 || path != *want_path
             {
                 return false;
@@ -4680,14 +4973,18 @@ fn image_slots_ok(rows: &mut Value, history: &F2History<'_>, external: bool) -> 
                 if img != &history.stub(external) {
                     return false;
                 }
-            } else if img != *original || row.pointer(&path).is_none_or(|v| {
-                v.get("id").is_some() || v.get("size").is_some()
-            }) {
+            } else if img != *original
+                || row
+                    .pointer(&path)
+                    .is_none_or(|v| v.get("id").is_some() || v.get("size").is_some())
+            {
                 return false;
             }
             if !external {
                 let leaf = if new { "id" } else { "data" };
-                let Some(field) = row.pointer_mut(&format!("{path}/{leaf}")) else { return false };
+                let Some(field) = row.pointer_mut(&format!("{path}/{leaf}")) else {
+                    return false;
+                };
                 *field = Value::Null;
             }
         }
@@ -4696,7 +4993,9 @@ fn image_slots_ok(rows: &mut Value, history: &F2History<'_>, external: bool) -> 
 }
 
 fn internal_clean(mut value: Value, history: &F2History<'_>, needles: &[String]) -> bool {
-    value.get_mut("messages").is_some_and(|rows| image_slots_ok(rows, history, false))
+    value
+        .get_mut("messages")
+        .is_some_and(|rows| image_slots_ok(rows, history, false))
         && private_violation(&value.to_string(), needles).is_none()
 }
 
@@ -4712,7 +5011,10 @@ fn with_control_leaf(base: &Value, parent: &str, key: &str, replacement: Value) 
         }
         "name" | "meta" => {
             let (row, index) = parent.strip_prefix("/messages/")?.split_once("/parts/")?;
-            let parts = rows.get(row.parse::<usize>().ok()?)?.get("parts")?.as_array()?;
+            let parts = rows
+                .get(row.parse::<usize>().ok()?)?
+                .get("parts")?
+                .as_array()?;
             let index = index.parse::<usize>().ok()?;
             let part = serde_json::from_value::<Part>(parts.get(index)?.clone()).ok()?;
             match (key, &part) {
@@ -4729,27 +5031,54 @@ fn with_control_leaf(base: &Value, parent: &str, key: &str, replacement: Value) 
 
 fn check_internal(value: &Value, history: &F2History<'_>, needles: &[String]) {
     let clean = |v| internal_clean(v, history, needles);
-    assert!(clean(value.clone()), "private material or invalid image in internal history");
+    assert!(
+        clean(value.clone()),
+        "private material or invalid image in internal history"
+    );
     let rows = value["messages"].as_array().expect("missing rows");
     let prior_clean = |rows: &[Value]| rows.iter().rev().skip(1).all(|row| row["error"].is_null());
     assert!(prior_clean(rows), "nonterminal error");
-    let Some((id, path, img)) = history.slot() else { return };
-    let i = rows.iter().position(|m| m["id"] == id).expect("missing image row");
+    let Some((id, path, img)) = history.slot() else {
+        return;
+    };
+    let i = rows
+        .iter()
+        .position(|m| m["id"] == id)
+        .expect("missing image row");
     let reject = |path: &str, replacement: Value| {
         let mut bad = value.clone();
         *bad.pointer_mut(path).expect("missing control field") = replacement;
         assert!(!clean(bad), "internal history control");
     };
     let row = format!("/messages/{i}");
-    let leaf = if matches!(history, F2History::New(..)) { "id" } else { "data" };
+    let leaf = if matches!(history, F2History::New(..)) {
+        "id"
+    } else {
+        "data"
+    };
     let key = format!("{row}{path}/{leaf}");
     let material = value.pointer(&key).expect("missing control leaf").clone();
     let mut missing = value.clone();
-    let slot = missing.pointer_mut(&format!("{row}{path}")).unwrap().as_object_mut().unwrap();
-    assert!(slot.remove(leaf).is_some() && !clean(missing), "missing image leaf");
+    let slot = missing
+        .pointer_mut(&format!("{row}{path}"))
+        .unwrap()
+        .as_object_mut()
+        .unwrap();
+    assert!(
+        slot.remove(leaf).is_some() && !clean(missing),
+        "missing image leaf"
+    );
     let mut wrong = material.as_str().expect("missing image value").to_owned();
-    let at = if leaf == "id" { "blob:v1:".len() } else { wrong.len() / 2 };
-    let digit = if wrong.as_bytes()[at] == b'0' { "1" } else { "0" };
+    let at = if leaf == "id" {
+        "blob:v1:".len()
+    } else {
+        wrong.len() / 2
+    };
+    let digit = if wrong.as_bytes()[at] == b'0' {
+        "1"
+    } else {
+        "0"
+    };
     wrong.replace_range(at..=at, digit);
     reject(&key, json!(wrong));
     reject(&format!("{row}{path}/mime"), json!("image/jpeg"));
@@ -4757,7 +5086,11 @@ fn check_internal(value: &Value, history: &F2History<'_>, needles: &[String]) {
         reject(&format!("{row}{path}/size"), json!(1));
     }
     reject(&format!("{row}/source"), json!(MessageSource::Compaction));
-    let other = if rows[i]["role"] == "user" { Role::Assistant } else { Role::User };
+    let other = if rows[i]["role"] == "user" {
+        Role::Assistant
+    } else {
+        Role::User
+    };
     reject(&format!("{row}/role"), json!(other));
     if value.get("info").is_some() {
         reject("/info/last_error", material.clone());
@@ -4765,9 +5098,12 @@ fn check_internal(value: &Value, history: &F2History<'_>, needles: &[String]) {
     reject(&format!("{row}/id"), json!("wrong-id"));
     reject("/messages/0/parts/0/text", material.clone());
     let mut copied = value.clone();
-    copied["messages"][0]["parts"].as_array_mut().unwrap().push(json!({
-        "type":"image", "mime":img.mime, "data":"unrelated"
-    }));
+    copied["messages"][0]["parts"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({
+            "type":"image", "mime":img.mime, "data":"unrelated"
+        }));
     assert!(!clean(copied), "extra image slot");
 
     let optional = |parent: &str, key: &str, leaks: &[Value]| {
@@ -4775,25 +5111,37 @@ fn check_internal(value: &Value, history: &F2History<'_>, needles: &[String]) {
         let inject = |base: &Value, replacement: &Value| {
             let copy = with_control_leaf(base, parent, key, replacement.clone())
                 .expect("invalid optional control parent");
-            assert!(copy.pointer(&path) == Some(replacement), "optional control not written");
+            assert!(
+                copy.pointer(&path) == Some(replacement),
+                "optional control not written"
+            );
             copy
         };
         let mut absent = value.clone();
         let object = absent.pointer_mut(parent).unwrap().as_object_mut().unwrap();
         object.remove(key);
-        assert!(absent.pointer(&path).is_none(), "optional control still present");
+        assert!(
+            absent.pointer(&path).is_none(),
+            "optional control still present"
+        );
         let null = inject(value, &Value::Null);
         for base in [value, &absent, &null] {
             // internal_clean parses every Message while validating the slots.
             assert!(clean(base.clone()), "invalid optional control base");
             let harmless = inject(base, &json!("harmless"));
             if key == "error" {
-                assert!(!prior_clean(harmless["messages"].as_array().unwrap()), "nonterminal error gate");
+                assert!(
+                    !prior_clean(harmless["messages"].as_array().unwrap()),
+                    "nonterminal error gate"
+                );
             }
             assert!(clean(harmless), "harmless optional control");
             for leak in leaks {
                 let bad = inject(base, leak);
-                assert!(image_slots_ok(&mut bad["messages"].clone(), history, false), "broken control slots");
+                assert!(
+                    image_slots_ok(&mut bad["messages"].clone(), history, false),
+                    "broken control slots"
+                );
                 assert!(!clean(bad), "optional material accepted");
             }
         }
@@ -4809,7 +5157,10 @@ fn check_internal(value: &Value, history: &F2History<'_>, needles: &[String]) {
         F2History::New(..) | F2History::Legacy(..) => {
             optional(&format!("{row}{path}"), "name", &[material]);
             let mut moved = value.clone();
-            moved["messages"][i]["parts"].as_array_mut().unwrap().swap(0, 1);
+            moved["messages"][i]["parts"]
+                .as_array_mut()
+                .unwrap()
+                .swap(0, 1);
             assert!(!clean(moved), "misplaced image");
         }
         F2History::Tool(_, index, _) => {
@@ -4818,24 +5169,41 @@ fn check_internal(value: &Value, history: &F2History<'_>, needles: &[String]) {
         _ => {}
     }
     if rows.len() > 1 {
-        let uri = needles.iter().find(|n| n.starts_with("file:///")).expect("missing URI control");
-        optional("/messages/0", "error", &[
-            json!(uri), json!(uri.replace("file:///", "file%3A%2F%2F%2F")), json!(&img.data[..16]),
-        ]);
+        let uri = needles
+            .iter()
+            .find(|n| n.starts_with("file:///"))
+            .expect("missing URI control");
+        optional(
+            "/messages/0",
+            "error",
+            &[
+                json!(uri),
+                json!(uri.replace("file:///", "file%3A%2F%2F%2F")),
+                json!(&img.data[..16]),
+            ],
+        );
     }
 }
 
 fn check_external_rows(rows: &Value, ids: &[String], history: &F2History<'_>) {
     let rows_match = |mut rows: Value| {
         rows.as_array().is_some_and(|rows| {
-            rows.iter().map(|m| m["id"].as_str()).eq(ids.iter().map(|id| Some(id.as_str())))
+            rows.iter()
+                .map(|m| m["id"].as_str())
+                .eq(ids.iter().map(|id| Some(id.as_str())))
                 && rows.iter().rev().skip(1).all(|row| row["error"].is_null())
         }) && image_slots_ok(&mut rows, history, true)
     };
     assert!(rows_match(rows.clone()), "external history");
     if let Some((id, path, img)) = history.slot() {
-        let i = ids.iter().position(|mid| mid == id).expect("missing stub row");
-        for (leaf, value) in [("id", json!(history.stub(false).id)), ("data", json!(img.data))] {
+        let i = ids
+            .iter()
+            .position(|mid| mid == id)
+            .expect("missing stub row");
+        for (leaf, value) in [
+            ("id", json!(history.stub(false).id)),
+            ("data", json!(img.data)),
+        ] {
             let mut bad = rows.clone();
             bad[i].pointer_mut(&path).expect("missing stub")[leaf] = value;
             assert!(!rows_match(bad), "external stub control");
@@ -4849,17 +5217,24 @@ fn check_event_images(evs: &[SessionEvent], history: &F2History<'_>) {
         match event {
             SessionEvent::Message { message } => {
                 let target = history.slot().is_some_and(|(id, ..)| id == message.id);
-                let complete = !matches!(history, F2History::Tool(..))
-                    || message.parts.iter().any(shot_done);
+                let complete =
+                    !matches!(history, F2History::Tool(..)) || message.parts.iter().any(shot_done);
                 let expected = if target && complete {
                     observed = true;
                     history
                 } else {
                     &F2History::Text
                 };
-                assert!(image_slots_ok(&mut json!([message]), expected, true), "message image");
+                assert!(
+                    image_slots_ok(&mut json!([message]), expected, true),
+                    "message image"
+                );
             }
-            SessionEvent::Part { message_id, index, part } => match part {
+            SessionEvent::Part {
+                message_id,
+                index,
+                part,
+            } => match part {
                 Part::Tool { images, .. } if shot_done(part) || !images.is_empty() => {
                     assert!(matches!(history, F2History::Tool(id, i, _)
                         if message_id == *id && index == i && shot_done(part)));
@@ -4867,8 +5242,10 @@ fn check_event_images(evs: &[SessionEvent], history: &F2History<'_>) {
                     observed = true;
                 }
                 Part::Image { image, .. } => {
-                    assert!(matches!(history, F2History::New(id, _) | F2History::Legacy(id, _)
-                        if message_id == *id && *index == 1 && *image == history.stub(true)));
+                    assert!(
+                        matches!(history, F2History::New(id, _) | F2History::Legacy(id, _)
+                        if message_id == *id && *index == 1 && *image == history.stub(true))
+                    );
                 }
                 _ => {}
             },
@@ -4891,7 +5268,10 @@ fn check_retry_history(rows: &[ref_proto::Message], history: &F2History<'_>, nee
 // checks still run on the unmodified output; logs never get an exception.
 fn mask_diagnostic(value: &mut Value, path: &str, expected: &str) {
     let field = value.pointer_mut(path).expect("missing diagnostic field");
-    assert!(field.as_str() == Some(expected), "unexpected diagnostic field");
+    assert!(
+        field.as_str() == Some(expected),
+        "unexpected diagnostic field"
+    );
     if expected.contains(DIAG_PREFIX) {
         *field = Value::Null;
     }
@@ -4900,12 +5280,20 @@ fn mask_diagnostic(value: &mut Value, path: &str, expected: &str) {
 fn diagnostic_free(value: &Value) -> bool {
     let text = value.to_string();
     !text.contains(DIAG_PREFIX)
-        && !percent_encoding::percent_decode_str(&text).decode_utf8_lossy().contains(DIAG_PREFIX)
+        && !percent_encoding::percent_decode_str(&text)
+            .decode_utf8_lossy()
+            .contains(DIAG_PREFIX)
 }
 
 fn mask_last_assistant(messages: &mut Value, id: &str, expected: &str) {
-    let last = messages.as_array_mut().and_then(|rows| rows.last_mut()).expect("missing tail");
-    assert!(last["role"] == "assistant" && last["id"] == id, "unexpected tail");
+    let last = messages
+        .as_array_mut()
+        .and_then(|rows| rows.last_mut())
+        .expect("missing tail");
+    assert!(
+        last["role"] == "assistant" && last["id"] == id,
+        "unexpected tail"
+    );
     mask_diagnostic(last, "/error", expected);
 }
 
@@ -4915,17 +5303,24 @@ fn mask_info(
     terminal: Option<&str>,
     retry: Option<&SessionStatus>,
 ) {
-    if let Some(expected) = terminal && info.last_error.is_some() {
+    if let Some(expected) = terminal
+        && info.last_error.is_some()
+    {
         mask_diagnostic(value, "/last_error", expected);
     }
-    if let Some(SessionStatus::Retrying { error, .. }) = retry && Some(&info.status) == retry {
+    if let Some(SessionStatus::Retrying { error, .. }) = retry
+        && Some(&info.status) == retry
+    {
         mask_diagnostic(value, "/status/error", error);
     }
 }
 
 fn checked_drain(conn: &Conn) -> Vec<ServerFrame> {
     let frames = conn.out.drain();
-    assert!(!conn.out.overflow.load(std::sync::atomic::Ordering::SeqCst), "frame overflow");
+    assert!(
+        !conn.out.overflow.load(std::sync::atomic::Ordering::SeqCst),
+        "frame overflow"
+    );
     assert!(!conn.kill.is_cancelled(), "connection cancelled");
     frames
 }
@@ -4943,7 +5338,9 @@ async fn until_list(
             let start = frames.len();
             frames.extend(checked_drain(conn));
             if frames[start..].iter().any(|frame| {
-                let ServerFrame::Sessions { sessions } = frame else { return false };
+                let ServerFrame::Sessions { sessions } = frame else {
+                    return false;
+                };
                 let mut rows = sessions.iter().filter(|info| info.id == sid);
                 rows.next().is_some_and(|info| {
                     &info.status == status && info.last_error.as_deref() == last
@@ -5031,7 +5428,9 @@ fn frames_ok(frames: &[ServerFrame], stream: F2Stream, case: &F2Case<'_>) -> boo
                                 terminal = true;
                             }
                             SessionEvent::Info { info } => {
-                                if info.id != case.sid || info.last_error.as_deref() != terminal.then_some(case.end) {
+                                if info.id != case.sid
+                                    || info.last_error.as_deref() != terminal.then_some(case.end)
+                                {
                                     return false;
                                 }
                                 if matches!(info.status, SessionStatus::Retrying { .. }) {
@@ -5059,9 +5458,17 @@ fn frames_ok(frames: &[ServerFrame], stream: F2Stream, case: &F2Case<'_>) -> boo
                     _ => return false,
                 }
             }
-            ServerFrame::Notify { session_id, notify_kind, detail, .. } => {
-                if stream != Notes || terminal || *notify_kind != NotifyKind::TurnError
-                    || session_id != case.sid || detail.as_deref() != Some(case.end)
+            ServerFrame::Notify {
+                session_id,
+                notify_kind,
+                detail,
+                ..
+            } => {
+                if stream != Notes
+                    || terminal
+                    || *notify_kind != NotifyKind::TurnError
+                    || session_id != case.sid
+                    || detail.as_deref() != Some(case.end)
                 {
                     return false;
                 }
@@ -5069,7 +5476,10 @@ fn frames_ok(frames: &[ServerFrame], stream: F2Stream, case: &F2Case<'_>) -> boo
                 mask_diagnostic(&mut value, "/detail", case.end);
             }
             ServerFrame::Sessions { sessions } => {
-                let mut rows = sessions.iter().enumerate().filter(|(_, info)| info.id == case.sid);
+                let mut rows = sessions
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, info)| info.id == case.sid);
                 if let Some((i, info)) = rows.next() {
                     if rows.next().is_some() {
                         return false;
@@ -5085,7 +5495,9 @@ fn frames_ok(frames: &[ServerFrame], stream: F2Stream, case: &F2Case<'_>) -> boo
                         }
                         list = match info.status {
                             SessionStatus::Busy if list != List::FailedIdle => List::FailedBusy,
-                            SessionStatus::Idle if stream != Attached || idle_info => List::FailedIdle,
+                            SessionStatus::Idle if stream != Attached || idle_info => {
+                                List::FailedIdle
+                            }
                             _ => return false,
                         };
                     } else if matches!(list, List::FailedBusy | List::FailedIdle) {
@@ -5101,12 +5513,15 @@ fn frames_ok(frames: &[ServerFrame], stream: F2Stream, case: &F2Case<'_>) -> boo
                     } else if list != List::Initial {
                         list = match info.status {
                             SessionStatus::Compacting
-                                if case.note.is_some() && matches!(list, List::Retrying | List::ResumedCompact)
+                                if case.note.is_some()
+                                    && matches!(list, List::Retrying | List::ResumedCompact)
                                     && (stream != Attached || compact_info) =>
                             {
                                 List::ResumedCompact
                             }
-                            SessionStatus::Busy if stream != Attached || busy_info => List::ResumedBusy,
+                            SessionStatus::Busy if stream != Attached || busy_info => {
+                                List::ResumedBusy
+                            }
                             _ => return false,
                         };
                     }
@@ -5121,9 +5536,12 @@ fn frames_ok(frames: &[ServerFrame], stream: F2Stream, case: &F2Case<'_>) -> boo
                 let Some(ref_proto::HistoryChange::Upserted { session }) = change else {
                     return false;
                 };
-                if history_seen || stream == Readback(Reattached)
+                if history_seen
+                    || stream == Readback(Reattached)
                     || (stream == Readback(OldAttached) && !closed)
-                    || !final_info(session) || session.live || session.attached != 0
+                    || !final_info(session)
+                    || session.live
+                    || session.attached != 0
                     || session.closed_at.is_none()
                 {
                     return false;
@@ -5149,14 +5567,20 @@ fn frames_ok(frames: &[ServerFrame], stream: F2Stream, case: &F2Case<'_>) -> boo
 async fn retry_notes(notes: &Conn, case: &F2Case<'_>) -> Vec<ServerFrame> {
     let status = case.retry.expect("missing retry fixture");
     let frames = until_list(notes, case.sid, status, None).await;
-    assert!(frames_ok(&frames, F2Stream::RetryNotes, case), "invalid retry broadcast");
+    assert!(
+        frames_ok(&frames, F2Stream::RetryNotes, case),
+        "invalid retry broadcast"
+    );
     frames
 }
 
 fn check_retry_gate(info: &ref_proto::SessionInfo, case: &F2Case<'_>) {
     assert!(info.id == case.sid && info.last_error.is_none() && Some(&info.status) == case.retry);
-    assert!(matches!(info.status, SessionStatus::Retrying { next_at, .. }
-        if ref_proto::now_ms() < next_at), "expired retry gate");
+    assert!(
+        matches!(info.status, SessionStatus::Retrying { next_at, .. }
+        if ref_proto::now_ms() < next_at),
+        "expired retry gate"
+    );
     let mut value = json!(info);
     assert_private(&value.to_string(), case.needles);
     mask_info(&mut value, info, None, case.retry);
@@ -5182,7 +5606,10 @@ async fn terminal_frames(
 
 fn check_readback(conn: &Conn, role: ReadRole, case: &F2Case<'_>) {
     let frames = checked_drain(conn);
-    assert!(frames_ok(&frames, F2Stream::Readback(role), case), "invalid readback frames");
+    assert!(
+        frames_ok(&frames, F2Stream::Readback(role), case),
+        "invalid readback frames"
+    );
 }
 
 async fn reopen_f2(
@@ -5219,7 +5646,11 @@ fn check_session_notes(
     for frame in &frames {
         let mut value = json!(frame);
         match frame {
-            ServerFrame::Notify { notify_kind: NotifyKind::TurnError, session_id, .. } => {
+            ServerFrame::Notify {
+                notify_kind: NotifyKind::TurnError,
+                session_id,
+                ..
+            } => {
                 if let Some(detail) = terminal {
                     assert!(session.is_none_or(|id| session_id == id));
                     mask_diagnostic(&mut value, "/detail", detail);
@@ -5235,10 +5666,17 @@ fn check_session_notes(
             }
             _ => {}
         }
-        assert!(diagnostic_free(&value), "private material in notification frames");
+        assert!(
+            diagnostic_free(&value),
+            "private material in notification frames"
+        );
     }
     let found = frames.iter().filter_map(|frame| match frame {
-        ServerFrame::Notify { notify_kind, detail, .. } => Some((*notify_kind, detail.as_deref())),
+        ServerFrame::Notify {
+            notify_kind,
+            detail,
+            ..
+        } => Some((*notify_kind, detail.as_deref())),
         _ => None,
     });
     assert!(found.eq(expected.iter().copied()), "terminal notification");
@@ -5270,7 +5708,10 @@ async fn check_reopen(
 ) {
     let (start, mut ids) = {
         let st = s.lock();
-        (st.window_start_seq, st.messages.iter().map(|m| m.id.clone()).collect::<Vec<_>>())
+        (
+            st.window_start_seq,
+            st.messages.iter().map(|m| m.id.clone()).collect::<Vec<_>>(),
+        )
     };
     let id = ids.last().expect("missing assistant").clone();
     if let Some(history) = f2 {
@@ -5282,23 +5723,44 @@ async fn check_reopen(
         }
     }
     let conn = hello_conn(hub);
-    call(hub, &conn, Request::Close { session_id: s.id.clone() }).await;
+    call(
+        hub,
+        &conn,
+        Request::Close {
+            session_id: s.id.clone(),
+        },
+    )
+    .await;
     if f2.is_some() {
         assert!(hub.session(&s.id).is_none(), "session not unloaded");
     }
-    let saved = hub.store.load(&s.id).unwrap_or_else(|_| panic!("readback failed"));
+    let saved = hub
+        .store
+        .load(&s.id)
+        .unwrap_or_else(|_| panic!("readback failed"));
     assert!(saved.info.last_error.as_deref() == Some(expected));
     assert!(saved.messages.last().unwrap().error.as_deref() == Some(expected));
     let mut stored = json!(saved);
     if let Some(history) = f2 {
-        assert!(saved.info.id == s.id && saved.info.status.is_idle() && saved.window_start_seq == 0);
-        assert!(saved.messages.iter().map(|m| &m.id).eq(&ids), "saved history range");
+        assert!(
+            saved.info.id == s.id && saved.info.status.is_idle() && saved.window_start_seq == 0
+        );
+        assert!(
+            saved.messages.iter().map(|m| &m.id).eq(&ids),
+            "saved history range"
+        );
         check_internal(&stored, history, needles);
     }
     mask_diagnostic(&mut stored, "/info/last_error", expected);
     mask_last_assistant(&mut stored["messages"], &id, expected);
     assert!(diagnostic_free(&stored), "private material in readback");
-    let readback = f2.map(|_| F2Case { sid: &s.id, end: expected, retry: None, note: None, needles });
+    let readback = f2.map(|_| F2Case {
+        sid: &s.id,
+        end: expected,
+        retry: None,
+        note: None,
+        needles,
+    });
     if let Some(case) = &readback {
         check_readback(&conn, ReadRole::BeforeAttach, case);
     }
@@ -5325,7 +5787,9 @@ async fn check_reopen(
     let mut page = call(hub, &conn, req).await;
     assert_private(&page.to_string(), needles);
     if let Some(history) = f2 {
-        assert!(page["start_seq"] == 0 && page["end_seq"] == ids.len() && page["more_before"] == false);
+        assert!(
+            page["start_seq"] == 0 && page["end_seq"] == ids.len() && page["more_before"] == false
+        );
         check_external_rows(&page["messages"], &ids, history);
     }
     mask_last_assistant(&mut page["messages"], &id, expected);
@@ -5345,7 +5809,9 @@ fn rate_limited(message: &str) -> Reply {
 
 fn echoed_uri(body: &Value) -> String {
     let serialized = body.to_string();
-    let (_, suffix) = serialized.split_once("![image1](").expect("upstream marker");
+    let (_, suffix) = serialized
+        .split_once("![image1](")
+        .expect("upstream marker");
     suffix.split_once(')').expect("closed marker").0.into()
 }
 
@@ -5363,7 +5829,9 @@ async fn private_retry(end: RetryEnd, log: &PrivateLog) {
     let m = mock(Arc::new(move |n, body| match (n, end) {
         (0, _) => {
             let uri = echoed_uri(body);
-            rate_limited(&format!("{uri} {ECHO_MARKER} too many tokens. Please try again in 90s"))
+            rate_limited(&format!(
+                "{uri} {ECHO_MARKER} too many tokens. Please try again in 90s"
+            ))
         }
         (1, RetryEnd::Exhaust) => rate_limited(&data),
         _ => Reply::Text("ok".into()),
@@ -5382,15 +5850,18 @@ async fn private_retry(end: RetryEnd, log: &PrivateLog) {
     let posted = call(&hub, &conn, request).await;
     wait_session(&s, "protected retry", |s| {
         matches!(s.info().status, SessionStatus::Retrying { .. })
-    }).await;
+    })
+    .await;
     let first = &m.bodies()[0];
     let path = original_path(&hub, &image);
     let uri = reqwest::Url::parse(&echoed_uri(first)).unwrap();
     assert!(uri.to_file_path().unwrap() == dunce::canonicalize(&path).unwrap());
     assert!(first.to_string().contains(&image.data));
     let retry = s.info().status;
-    assert!(matches!(retry, SessionStatus::Retrying { attempt: 1, next_at, .. }
-        if next_at >= began + 30_000 && next_at <= ref_proto::now_ms() + 30_000));
+    assert!(
+        matches!(retry, SessionStatus::Retrying { attempt: 1, next_at, .. }
+        if next_at >= began + 30_000 && next_at <= ref_proto::now_ms() + 30_000)
+    );
     check_notes(&notes, &[], &needles);
     match end {
         RetryEnd::Abort => ref_server::engine::abort(&hub, &s, true),
@@ -5401,7 +5872,9 @@ async fn private_retry(end: RetryEnd, log: &PrivateLog) {
         RetryEnd::Exhaust | RetryEnd::Recover => {
             make_writable(&path);
             std::fs::remove_file(path).unwrap();
-            let req = Request::RetryNow { session_id: s.id.clone() };
+            let req = Request::RetryNow {
+                session_id: s.id.clone(),
+            };
             assert!(call(&hub, &conn, req).await["retried"] == true);
         }
     }
@@ -5466,7 +5939,10 @@ async fn error_transports(log: &PrivateLog) {
     let failed = json!({"type":"response.failed","response":{"error":error}});
     let anthropic = json!({"type":"error","error":error});
     let fragment = &image.data[image.data.len() - 16..];
-    let encoded = format!("{fragment} file%3A%2F%2F%2F{ECHO_MARKER}{}", "x".repeat(2500));
+    let encoded = format!(
+        "{fragment} file%3A%2F%2F%2F{ECHO_MARKER}{}",
+        "x".repeat(2500)
+    );
     let partial = json!({"choices":[{"index":0,"delta":{"content":"partial"}}]});
     for (api, reply, expected) in [
         (OpenAIChat, Reply::Status(RATE_LIMIT, encoded), PUBLIC_RATE),
@@ -5516,7 +5992,9 @@ async fn error_transports(log: &PrivateLog) {
     let m = mock(Arc::new(move |_, _| {
         let chunk = json!({"choices":[{"index":0,"delta":{"content":"ok"},
                                       "finish_reason":ECHO_MARKER}]});
-        Reply::RawSse(format!("data: {ECHO_MARKER}\ndata: {chunk}\n\ndata: [DONE]\n\n"))
+        Reply::RawSse(format!(
+            "data: {ECHO_MARKER}\ndata: {chunk}\n\ndata: [DONE]\n\n"
+        ))
     }))
     .await;
     let (hub, s) = diagnostic_session(vision_config(&m), 1).await;
@@ -5535,7 +6013,10 @@ async fn error_transports(log: &PrivateLog) {
 
 async fn protected_sources(log: &PrivateLog) {
     for source in ["legacy", "stub", "goal", "summary", "opaque", "plain"] {
-        let m = mock(Arc::new(|_, _| Reply::Status(RATE_LIMIT, ECHO_MARKER.into()))).await;
+        let m = mock(Arc::new(|_, _| {
+            Reply::Status(RATE_LIMIT, ECHO_MARKER.into())
+        }))
+        .await;
         let mut cfg = config(&m.url);
         if source == "opaque" {
             cfg.agents.get_mut(BUILD).unwrap().options.insert(
@@ -5613,13 +6094,17 @@ async fn diagnostic_status(s: &Arc<Session>, began: i64) -> SessionStatus {
     })
     .await;
     let status = s.info().status;
-    assert!(matches!(status, SessionStatus::Retrying { attempt: 1, next_at, .. }
-        if next_at >= began + 30_000 && next_at <= ref_proto::now_ms() + 30_000));
+    assert!(
+        matches!(status, SessionStatus::Retrying { attempt: 1, next_at, .. }
+        if next_at >= began + 30_000 && next_at <= ref_proto::now_ms() + 30_000)
+    );
     status
 }
 
 async fn retry_diagnostic(hub: &Arc<Hub>, s: &Arc<Session>, conn: &Arc<Conn>) {
-    let req = Request::RetryNow { session_id: s.id.clone() };
+    let req = Request::RetryNow {
+        session_id: s.id.clone(),
+    };
     assert!(call(hub, conn, req).await["retried"] == true);
     wait_idle(s).await;
 }
@@ -5627,7 +6112,18 @@ async fn retry_diagnostic(hub: &Arc<Hub>, s: &Arc<Session>, conn: &Arc<Conn>) {
 fn event_order_ok(evs: &[SessionEvent], last_id: &str, case: &F2Case<'_>) -> bool {
     #[derive(Clone, Copy, PartialEq)]
     enum Step {
-        Busy, Running, Open, Remove, Retry, Compact, Reset, Note, Done, Tail, Error, Idle,
+        Busy,
+        Running,
+        Open,
+        Remove,
+        Retry,
+        Compact,
+        Reset,
+        Note,
+        Done,
+        Tail,
+        Error,
+        Idle,
     }
     use Step::*;
 
@@ -5665,7 +6161,8 @@ fn event_order_ok(evs: &[SessionEvent], last_id: &str, case: &F2Case<'_>) -> boo
                     return false;
                 }
                 if message.id == last_id {
-                    if message.role != Role::Assistant || message.error.as_deref() != Some(case.end) {
+                    if message.role != Role::Assistant || message.error.as_deref() != Some(case.end)
+                    {
                         return false;
                     }
                     steps.push(Tail);
@@ -5674,7 +6171,9 @@ fn event_order_ok(evs: &[SessionEvent], last_id: &str, case: &F2Case<'_>) -> boo
                     return false;
                 } else if ordinary_retry && message.role == Role::Assistant {
                     let id = message.id.as_str();
-                    if id.is_empty() || !message.parts.is_empty() || first == Some(id)
+                    if id.is_empty()
+                        || !message.parts.is_empty()
+                        || first == Some(id)
                         || temporary.is_some()
                     {
                         return false;
@@ -5690,7 +6189,9 @@ fn event_order_ok(evs: &[SessionEvent], last_id: &str, case: &F2Case<'_>) -> boo
                 }
                 steps.push(Remove);
             }
-            SessionEvent::CompactionStream { reset, done, note, .. } => {
+            SessionEvent::CompactionStream {
+                reset, done, note, ..
+            } => {
                 if case.note.is_none() {
                     return false;
                 }
@@ -5713,10 +6214,22 @@ fn event_order_ok(evs: &[SessionEvent], last_id: &str, case: &F2Case<'_>) -> boo
         }
     }
     match (case.retry, case.note) {
-        (None, None) => matches!(steps.as_slice(),
-            [Busy, Tail, Error, Idle] | [Busy, Running, Busy, Tail, Error, Idle]),
-        (Some(_), None) => steps == [Busy, Open, Remove, Retry, Open, Busy, Remove, Tail, Error, Idle],
-        (Some(_), Some(_)) => steps == [Busy, Compact, Reset, Retry, Compact, Note, Done, Busy, Tail, Error, Idle],
+        (None, None) => matches!(
+            steps.as_slice(),
+            [Busy, Tail, Error, Idle] | [Busy, Running, Busy, Tail, Error, Idle]
+        ),
+        (Some(_), None) => {
+            steps
+                == [
+                    Busy, Open, Remove, Retry, Open, Busy, Remove, Tail, Error, Idle,
+                ]
+        }
+        (Some(_), Some(_)) => {
+            steps
+                == [
+                    Busy, Compact, Reset, Retry, Compact, Note, Done, Busy, Tail, Error, Idle,
+                ]
+        }
         (None, Some(_)) => false,
     }
 }
@@ -5729,14 +6242,19 @@ fn diagnostic_events_clean(
     retry: Option<&SessionStatus>,
     note: Option<&str>,
 ) -> bool {
-    let tail = evs.iter().rposition(|ev| matches!(ev, SessionEvent::Message { .. }))
+    let tail = evs
+        .iter()
+        .rposition(|ev| matches!(ev, SessionEvent::Message { .. }))
         .expect("missing terminal message");
     let mut terminal = None;
     for (i, event) in evs.iter().enumerate() {
         let mut value = json!(event);
         match event {
             SessionEvent::Message { message } if i == tail => {
-                assert!(message.role == Role::Assistant && message.id == last_id, "unexpected assistant");
+                assert!(
+                    message.role == Role::Assistant && message.id == last_id,
+                    "unexpected assistant"
+                );
                 mask_diagnostic(&mut value, "/message/error", expected);
             }
             SessionEvent::Error { .. } => {
@@ -5746,7 +6264,12 @@ fn diagnostic_events_clean(
             SessionEvent::Info { info } if info.id == session => {
                 mask_info(&mut value["info"], info, terminal, retry);
             }
-            SessionEvent::CompactionStream { reset: true, done: false, note: Some(_), .. } => {
+            SessionEvent::CompactionStream {
+                reset: true,
+                done: false,
+                note: Some(_),
+                ..
+            } => {
                 if let Some(note) = note {
                     mask_diagnostic(&mut value, "/note", note);
                 }
@@ -5766,8 +6289,12 @@ fn check_diagnostic_field_controls() {
     last.role = Role::Assistant;
     last.error = Some(expected.clone());
     let mut evs = vec![
-        SessionEvent::Message { message: last.clone() },
-        SessionEvent::Error { text: expected.clone() },
+        SessionEvent::Message {
+            message: last.clone(),
+        },
+        SessionEvent::Error {
+            text: expected.clone(),
+        },
     ];
     let clean = |events: &[SessionEvent]| {
         diagnostic_events_clean(events, "session", &last.id, &expected, None, None)
@@ -5776,13 +6303,20 @@ fn check_diagnostic_field_controls() {
     evs.push(SessionEvent::Delta {
         message_id: last.id.clone(),
         index: 0,
-        delta: ref_proto::Delta::Text { text: expected.clone() },
+        delta: ref_proto::Delta::Text {
+            text: expected.clone(),
+        },
     });
     assert!(!clean(&evs), "same-text delta accepted");
     evs.pop();
     let mut earlier = last.clone();
     earlier.id = "earlier".into();
-    evs.insert(0, SessionEvent::Message { message: earlier.clone() });
+    evs.insert(
+        0,
+        SessionEvent::Message {
+            message: earlier.clone(),
+        },
+    );
     assert!(!clean(&evs), "earlier message event accepted");
     let mut rows = json!([earlier, last]);
     mask_last_assistant(&mut rows, &last.id, &expected);
@@ -5798,19 +6332,40 @@ fn check_order_controls(
 ) {
     let ordered = |events: &[SessionEvent]| event_order_ok(events, last_id, case);
     assert!(ordered(evs));
-    let retry = evs.iter().position(|ev| matches!(ev, SessionEvent::Info { info }
-        if Some(&info.status) == case.retry)).expect("missing retry event");
-    let resumed = evs.iter().enumerate().find_map(|(i, ev)| match ev {
-        SessionEvent::Info { info } if i > retry && Some(&info.status) != case.retry => Some(i),
-        _ => None,
-    }).expect("missing recovery");
-    let error = evs.iter().position(|ev| matches!(ev, SessionEvent::Error { .. })).unwrap();
-    let tail = evs.iter().position(|ev| matches!(ev, SessionEvent::Message { message }
-        if message.id == last_id)).unwrap();
-    let idle = evs.iter().enumerate().find_map(|(i, ev)| match ev {
-        SessionEvent::Info { info } if i > error && info.status.is_idle() => Some(i),
-        _ => None,
-    }).expect("missing terminal info");
+    let retry = evs
+        .iter()
+        .position(|ev| {
+            matches!(ev, SessionEvent::Info { info }
+        if Some(&info.status) == case.retry)
+        })
+        .expect("missing retry event");
+    let resumed = evs
+        .iter()
+        .enumerate()
+        .find_map(|(i, ev)| match ev {
+            SessionEvent::Info { info } if i > retry && Some(&info.status) != case.retry => Some(i),
+            _ => None,
+        })
+        .expect("missing recovery");
+    let error = evs
+        .iter()
+        .position(|ev| matches!(ev, SessionEvent::Error { .. }))
+        .unwrap();
+    let tail = evs
+        .iter()
+        .position(|ev| {
+            matches!(ev, SessionEvent::Message { message }
+        if message.id == last_id)
+        })
+        .unwrap();
+    let idle = evs
+        .iter()
+        .enumerate()
+        .find_map(|(i, ev)| match ev {
+            SessionEvent::Info { info } if i > error && info.status.is_idle() => Some(i),
+            _ => None,
+        })
+        .expect("missing terminal info");
     for (at, allowed) in [(retry + 1, true), (resumed + 1, false), (evs.len(), false)] {
         let mut copy = evs.to_vec();
         copy.insert(at, evs[retry].clone());
@@ -5818,8 +6373,15 @@ fn check_order_controls(
     }
     for change_attempt in [true, false] {
         let mut copy = evs.to_vec();
-        let SessionEvent::Info { info } = &mut copy[retry] else { unreachable!() };
-        let SessionStatus::Retrying { attempt, next_at, .. } = &mut info.status else { unreachable!() };
+        let SessionEvent::Info { info } = &mut copy[retry] else {
+            unreachable!()
+        };
+        let SessionStatus::Retrying {
+            attempt, next_at, ..
+        } = &mut info.status
+        else {
+            unreachable!()
+        };
         if change_attempt {
             *attempt += 1;
         } else {
@@ -5828,7 +6390,9 @@ fn check_order_controls(
         assert!(!ordered(&copy), "retry identity control");
     }
     let mut early = evs.to_vec();
-    let SessionEvent::Info { info } = &mut early[resumed] else { unreachable!() };
+    let SessionEvent::Info { info } = &mut early[resumed] else {
+        unreachable!()
+    };
     info.last_error = Some(case.end.into());
     assert!(!ordered(&early), "early last error");
     let mut reversed = evs.to_vec();
@@ -5837,13 +6401,22 @@ fn check_order_controls(
     assert!(!ordered(&evs[..idle]), "missing idle");
 
     let list = |i: usize| {
-        let SessionEvent::Info { info } = &evs[i] else { unreachable!() };
-        ServerFrame::Sessions { sessions: vec![info.clone()] }
+        let SessionEvent::Info { info } = &evs[i] else {
+            unreachable!()
+        };
+        ServerFrame::Sessions {
+            sessions: vec![info.clone()],
+        }
     };
     let mut busy = list(idle);
-    let ServerFrame::Sessions { sessions } = &mut busy else { unreachable!() };
+    let ServerFrame::Sessions { sessions } = &mut busy else {
+        unreachable!()
+    };
     sessions[0].status = SessionStatus::Busy;
-    let notify = notes.iter().find(|f| matches!(f, ServerFrame::Notify { .. })).unwrap();
+    let notify = notes
+        .iter()
+        .find(|f| matches!(f, ServerFrame::Notify { .. }))
+        .unwrap();
     let n_ok = |frames: &[ServerFrame]| frames_ok(frames, F2Stream::Notes, case);
     let n = vec![notify.clone(), list(retry), list(idle)];
     assert!(n_ok(&n) && !n_ok(&n[..2]), "delayed notification list");
@@ -5853,21 +6426,36 @@ fn check_order_controls(
     swapped.swap(0, 1);
     assert!(!n_ok(&swapped), "list before notification");
     let mut wrong = n.clone();
-    let ServerFrame::Notify { session_id, .. } = &mut wrong[0] else { unreachable!() };
+    let ServerFrame::Notify { session_id, .. } = &mut wrong[0] else {
+        unreachable!()
+    };
     session_id.push('x');
     assert!(!n_ok(&wrong), "wrong notification session");
     let mut leak = list(idle);
-    let ServerFrame::Sessions { sessions } = &mut leak else { unreachable!() };
+    let ServerFrame::Sessions { sessions } = &mut leak else {
+        unreachable!()
+    };
     sessions[0].title = DIAG_END.into();
-    for extra in [list(retry), list(resumed), busy.clone(), notify.clone(), leak] {
+    for extra in [
+        list(retry),
+        list(resumed),
+        busy.clone(),
+        notify.clone(),
+        leak,
+    ] {
         let mut copy = n.clone();
         copy.push(extra);
         assert!(!n_ok(&copy), "notification tail control");
     }
     let mut private_tail = n.clone();
-    private_tail.push(ServerFrame::Toast { level: ref_proto::ToastLevel::Info, text: "ok".into() });
+    private_tail.push(ServerFrame::Toast {
+        level: ref_proto::ToastLevel::Info,
+        text: "ok".into(),
+    });
     assert!(n_ok(&private_tail));
-    let Some(ServerFrame::Toast { text, .. }) = private_tail.last_mut() else { unreachable!() };
+    let Some(ServerFrame::Toast { text, .. }) = private_tail.last_mut() else {
+        unreachable!()
+    };
     *text = "file:///".into();
     assert!(!n_ok(&private_tail), "private notification tail");
     let mut restored = n.clone();
@@ -5877,9 +6465,13 @@ fn check_order_controls(
     assert!(!n_ok(&restored), "retry after resumed list");
 
     let a_ok = |frames: &[ServerFrame]| frames_ok(frames, F2Stream::Attached, case);
-    let mut a: Vec<_> = evs.iter().map(|event| ServerFrame::Event {
-        session_id: case.sid.into(), event: event.clone(),
-    }).collect();
+    let mut a: Vec<_> = evs
+        .iter()
+        .map(|event| ServerFrame::Event {
+            session_id: case.sid.into(),
+            event: event.clone(),
+        })
+        .collect();
     a.extend([list(retry), list(idle)]);
     assert!(a_ok(&a), "delayed attached list");
     let mut copy = a.clone();
@@ -5909,17 +6501,32 @@ fn check_order_controls(
 
     // Replay the same late samples with and without the real notification
     // prefix. Only these copies stop at the first exact retry snapshot.
-    let first = notes.iter().position(|frame| matches!(frame, ServerFrame::Sessions { sessions }
+    let first = notes
+        .iter()
+        .position(|frame| {
+            matches!(frame, ServerFrame::Sessions { sessions }
         if sessions.iter().any(|info| info.id == case.sid && info.last_error.is_none()
-            && Some(&info.status) == case.retry))).expect("missing retry prefix");
+            && Some(&info.status) == case.retry))
+        })
+        .expect("missing retry prefix");
     let prefix = &notes[..=first];
-    assert!(frames_ok(prefix, F2Stream::RetryNotes, case), "invalid retry prefix");
+    assert!(
+        frames_ok(prefix, F2Stream::RetryNotes, case),
+        "invalid retry prefix"
+    );
     let prefixed = [prefix, n.as_slice()].concat();
-    let resumed_busy = evs.iter().enumerate().find_map(|(i, event)| match event {
-        SessionEvent::Info { info } if i > retry && info.status == SessionStatus::Busy
-            && info.last_error.is_none() => Some(i),
-        _ => None,
-    }).expect("missing busy recovery");
+    let resumed_busy = evs
+        .iter()
+        .enumerate()
+        .find_map(|(i, event)| match event {
+            SessionEvent::Info { info }
+                if i > retry && info.status == SessionStatus::Busy && info.last_error.is_none() =>
+            {
+                Some(i)
+            }
+            _ => None,
+        })
+        .expect("missing busy recovery");
     let mut recoveries = vec![resumed_busy];
     if case.note.is_some() {
         recoveries.push(resumed);
@@ -5946,49 +6553,80 @@ fn check_order_controls(
             frames.push(list(idle));
             frames_ok(&frames, stream, case)
         };
-        assert!(accepts(&[]) && accepts(&[list(retry)]), "direct retry failure");
-        assert!(accepts(std::slice::from_ref(&busy)) && accepts(&[list(idle)]), "terminal samples");
-        assert!(!accepts(&[list(idle), busy.clone()]), "busy after idle failure");
+        assert!(
+            accepts(&[]) && accepts(&[list(retry)]),
+            "direct retry failure"
+        );
+        assert!(
+            accepts(std::slice::from_ref(&busy)) && accepts(&[list(idle)]),
+            "terminal samples"
+        );
+        assert!(
+            !accepts(&[list(idle), busy.clone()]),
+            "busy after idle failure"
+        );
         for failed in [busy.clone(), list(idle)] {
-            assert!(!accepts(&[failed, list(resumed_busy)]), "lost terminal error");
+            assert!(
+                !accepts(&[failed, list(resumed_busy)]),
+                "lost terminal error"
+            );
         }
         for &at in &recoveries {
             assert!(accepts(&[list(at)]), "late recovery");
             assert!(accepts(&[list(at), list(at)]), "repeated recovery");
-            assert!(accepts(&[list(at), list(resumed_busy), busy.clone()]), "busy failure");
+            assert!(
+                accepts(&[list(at), list(resumed_busy), busy.clone()]),
+                "busy failure"
+            );
             assert!(!accepts(&[list(at), list(retry)]), "retry after recovery");
             let mut invalid = vec![
-                SessionStatus::Idle, SessionStatus::Running,
-                SessionStatus::WaitingPermission, SessionStatus::WaitingQuestion,
+                SessionStatus::Idle,
+                SessionStatus::Running,
+                SessionStatus::WaitingPermission,
+                SessionStatus::WaitingQuestion,
             ];
             if case.note.is_none() {
                 invalid.push(SessionStatus::Compacting);
             }
             for status in invalid {
                 let mut bad = list(at);
-                let ServerFrame::Sessions { sessions } = &mut bad else { unreachable!() };
+                let ServerFrame::Sessions { sessions } = &mut bad else {
+                    unreachable!()
+                };
                 sessions[0].status = status;
-                assert!(!accepts(std::slice::from_ref(&bad)), "invalid first recovery");
+                assert!(
+                    !accepts(std::slice::from_ref(&bad)),
+                    "invalid first recovery"
+                );
                 assert!(!accepts(&[list(at), bad]), "invalid later recovery");
             }
         }
         if case.note.is_some() {
             assert!(accepts(&[list(resumed), list(resumed_busy)]));
-            assert!(!accepts(&[list(resumed_busy), list(resumed)]), "compacting after busy");
+            assert!(
+                !accepts(&[list(resumed_busy), list(resumed)]),
+                "compacting after busy"
+            );
         }
     }
 
     use ReadRole::*;
     use ref_proto::HistoryChange;
     let info = a[idle].clone();
-    let closed = ServerFrame::Event { session_id: case.sid.into(), event: SessionEvent::Closed };
-    let SessionEvent::Info { info: final_info } = &evs[idle] else { unreachable!() };
+    let closed = ServerFrame::Event {
+        session_id: case.sid.into(),
+        event: SessionEvent::Closed,
+    };
+    let SessionEvent::Info { info: final_info } = &evs[idle] else {
+        unreachable!()
+    };
     let mut session = final_info.clone();
     session.live = false;
     session.attached = 0;
     session.closed_at = Some(session.updated_at);
     let history = ServerFrame::HistoryChanged {
-        change: Some(HistoryChange::Upserted { session }), total: None,
+        change: Some(HistoryChange::Upserted { session }),
+        total: None,
     };
     for role in [OldAttached, NotifyOnly, BeforeAttach, Reattached] {
         let readback = |frames: &[ServerFrame]| frames_ok(frames, F2Stream::Readback(role), case);
@@ -6006,8 +6644,14 @@ fn check_order_controls(
         match role {
             OldAttached => {
                 assert!(readback(std::slice::from_ref(&closed)));
-                assert!(readback(&base[..2]) && !readback(&base[..1]), "missing closed");
-                assert!(!readback(&[closed.clone(), closed.clone()]), "duplicate closed");
+                assert!(
+                    readback(&base[..2]) && !readback(&base[..1]),
+                    "missing closed"
+                );
+                assert!(
+                    !readback(&[closed.clone(), closed.clone()]),
+                    "duplicate closed"
+                );
                 let mut moved = base.clone();
                 moved.swap(0, 1);
                 assert!(!readback(&moved), "info after closed");
@@ -6017,7 +6661,10 @@ fn check_order_controls(
             }
             NotifyOnly | BeforeAttach => {
                 assert!(readback(&[]));
-                assert!(!readback(std::slice::from_ref(&closed)), "unsubscribed closed");
+                assert!(
+                    !readback(std::slice::from_ref(&closed)),
+                    "unsubscribed closed"
+                );
                 assert!(!readback(std::slice::from_ref(&info)), "unsubscribed info");
                 assert!(!appended(info.clone()), "unsubscribed info");
             }
@@ -6028,18 +6675,29 @@ fn check_order_controls(
         }
         assert!(!appended(closed.clone()), "unexpected closed");
         assert!(!appended(history.clone()), "unexpected history");
-        assert!(!appended(notify.clone()) && !appended(list(retry)), "readback retry or notify");
+        assert!(
+            !appended(notify.clone()) && !appended(list(retry)),
+            "readback retry or notify"
+        );
         let mut interleaved = base.clone();
         interleaved.insert(0, list(idle));
         interleaved.insert(1, ServerFrame::Sessions { sessions: vec![] });
         interleaved.push(list(idle));
         assert!(readback(&interleaved), "late readback lists");
         let mut duplicate = list(idle);
-        let ServerFrame::Sessions { sessions } = &mut duplicate else { unreachable!() };
+        let ServerFrame::Sessions { sessions } = &mut duplicate else {
+            unreachable!()
+        };
         sessions.push(final_info.clone());
         assert!(!appended(duplicate), "duplicate target session");
-        let toast = |text: &str| ServerFrame::Toast { level: ref_proto::ToastLevel::Info, text: text.into() };
-        assert!(appended(toast("ok")) && !appended(toast("file:///")), "readback private tail");
+        let toast = |text: &str| ServerFrame::Toast {
+            level: ref_proto::ToastLevel::Info,
+            text: text.into(),
+        };
+        assert!(
+            appended(toast("ok")) && !appended(toast("file:///")),
+            "readback private tail"
+        );
 
         // Perturb a single authorized frame, not a batch already missing a
         // required event. A wrong inner list id alone means an absent sid.
@@ -6050,23 +6708,41 @@ fn check_order_controls(
                 assert!(!readback(&frames), "invalid readback frame");
             };
             if let ServerFrame::Event { event, .. } = frame {
-                reject(ServerFrame::Event { session_id: format!("{}x", case.sid), event: event.clone() });
+                reject(ServerFrame::Event {
+                    session_id: format!("{}x", case.sid),
+                    event: event.clone(),
+                });
                 if matches!(event, SessionEvent::Closed) {
                     continue;
                 }
             }
             if let ServerFrame::HistoryChanged { change, .. } = frame {
                 for other in [None, Some(HistoryChange::Reload)] {
-                    reject(ServerFrame::HistoryChanged { change: other, total: None });
+                    reject(ServerFrame::HistoryChanged {
+                        change: other,
+                        total: None,
+                    });
                 }
-                let Some(HistoryChange::Upserted { session }) = change else { unreachable!() };
+                let Some(HistoryChange::Upserted { session }) = change else {
+                    unreachable!()
+                };
                 for bad in [
-                    ref_proto::SessionInfo { live: true, ..session.clone() },
-                    ref_proto::SessionInfo { attached: 1, ..session.clone() },
-                    ref_proto::SessionInfo { closed_at: None, ..session.clone() },
+                    ref_proto::SessionInfo {
+                        live: true,
+                        ..session.clone()
+                    },
+                    ref_proto::SessionInfo {
+                        attached: 1,
+                        ..session.clone()
+                    },
+                    ref_proto::SessionInfo {
+                        closed_at: None,
+                        ..session.clone()
+                    },
                 ] {
                     reject(ServerFrame::HistoryChanged {
-                        change: Some(HistoryChange::Upserted { session: bad }), total: None,
+                        change: Some(HistoryChange::Upserted { session: bad }),
+                        total: None,
                     });
                 }
             }
@@ -6076,9 +6752,13 @@ fn check_order_controls(
             let modified = |change: &dyn Fn(&mut ref_proto::SessionInfo)| {
                 let mut bad = frame.clone();
                 let target = match &mut bad {
-                    ServerFrame::Event { event: SessionEvent::Info { info }, .. } => info,
+                    ServerFrame::Event {
+                        event: SessionEvent::Info { info },
+                        ..
+                    } => info,
                     ServerFrame::HistoryChanged {
-                        change: Some(HistoryChange::Upserted { session }), ..
+                        change: Some(HistoryChange::Upserted { session }),
+                        ..
                     } => session,
                     ServerFrame::Sessions { sessions } => &mut sessions[0],
                     _ => unreachable!(),
@@ -6095,7 +6775,10 @@ fn check_order_controls(
             reject(modified(&|info| info.title = DIAG_END.into()));
             let mut same = interleaved.clone();
             same[i] = modified(&|info| info.title = case.end.into());
-            assert!(readback(&same) != case.end.contains(DIAG_PREFIX), "same-text title");
+            assert!(
+                readback(&same) != case.end.contains(DIAG_PREFIX),
+                "same-text title"
+            );
         }
     }
 }
@@ -6107,14 +6790,29 @@ fn check_terminal(
     case: &F2Case<'_>,
     history: &F2History<'_>,
 ) -> Vec<SessionEvent> {
-    let F2Case { sid, end: expected, needles, retry, note } = *case;
+    let F2Case {
+        sid,
+        end: expected,
+        needles,
+        retry,
+        note,
+    } = *case;
     assert!(sid == s.id && s.info().id == sid);
-    assert!(frames_ok(attached, F2Stream::Attached, case), "invalid attached frames");
-    assert!(frames_ok(notes, F2Stream::Notes, case), "invalid notification frames");
-    let evs: Vec<_> = attached.iter().filter_map(|frame| match frame {
-        ServerFrame::Event { event, .. } => Some(event.clone()),
-        _ => None,
-    }).collect();
+    assert!(
+        frames_ok(attached, F2Stream::Attached, case),
+        "invalid attached frames"
+    );
+    assert!(
+        frames_ok(notes, F2Stream::Notes, case),
+        "invalid notification frames"
+    );
+    let evs: Vec<_> = attached
+        .iter()
+        .filter_map(|frame| match frame {
+            ServerFrame::Event { event, .. } => Some(event.clone()),
+            _ => None,
+        })
+        .collect();
     check_event_images(&evs, history);
     assert_private(&json!(evs).to_string(), needles);
     let errors = evs.iter().filter_map(|event| match event {
@@ -6122,12 +6820,18 @@ fn check_terminal(
         _ => None,
     });
     assert!(errors.eq([expected]));
-    assert!(evs.iter().any(|event| matches!(event, SessionEvent::Info { info }
-        if info.status.is_idle() && info.last_error.as_deref() == Some(expected))));
+    assert!(
+        evs.iter()
+            .any(|event| matches!(event, SessionEvent::Info { info }
+        if info.status.is_idle() && info.last_error.as_deref() == Some(expected)))
+    );
     let rows = check_failed(s, expected, needles);
     check_internal(&json!({"messages": rows}), history, needles);
     let last_id = &rows.last().expect("missing assistant").id;
-    assert!(event_order_ok(&evs, last_id, case), "invalid terminal order");
+    assert!(
+        event_order_ok(&evs, last_id, case),
+        "invalid terminal order"
+    );
     assert!(
         diagnostic_events_clean(&evs, sid, last_id, expected, retry, note),
         "private material in events"
@@ -6149,7 +6853,13 @@ async fn option_diagnostic(
 ) -> bool {
     let m = mock(Arc::new(|_, _| Reply::Status(RATE_LIMIT, DIAG_END.into()))).await;
     let mut cfg = api_config(&m, api, false);
-    let model = cfg.providers.get_mut("mock").unwrap().models.get_mut("m").unwrap();
+    let model = cfg
+        .providers
+        .get_mut("mock")
+        .unwrap()
+        .models
+        .get_mut("m")
+        .unwrap();
     model.reasoning = reasoning;
     model.temperature = temperature;
     cfg.agents.get_mut(BUILD).unwrap().options = options.as_object().unwrap().clone();
@@ -6162,17 +6872,22 @@ async fn option_diagnostic(
     let body = &m.bodies()[0];
     assert!(body["model"] == "m");
     let overlay = |field: &str| {
-        options["body"].get(field).or_else(|| options["extraBody"].get(field))
+        options["body"]
+            .get(field)
+            .or_else(|| options["extraBody"].get(field))
     };
     let t = temperature.map(Value::from);
-    let sampling = overlay("temperature").or_else(|| options.get("temperature")).or(t.as_ref());
+    let sampling = overlay("temperature")
+        .or_else(|| options.get("temperature"))
+        .or(t.as_ref());
     assert!(body.get("temperature") == sampling);
     if options.get("thinking").is_some() {
         assert!(body["thinking"]["type"] == "enabled");
     }
     if api == OpenAIResponses {
         assert!(body["store"] == false);
-        let default = (reasoning || options.get("reasoningEffort").is_some()).then(encrypted_include);
+        let default =
+            (reasoning || options.get("reasoningEffort").is_some()).then(encrypted_include);
         assert!(body.get("include") == options.get("include").or(default.as_ref()));
         if options.get("reasoningEffort").is_some() {
             assert!(body["reasoning"] == json!({"effort":"high","summary":"auto"}));
@@ -6195,12 +6910,22 @@ async fn option_diagnostic(
     }
     let plain = format!("HTTP 429: {DIAG_END}");
     let overprotected = !protected && s.info().last_error.as_deref() == Some(PUBLIC_RATE);
-    let expected = if protected || overprotected { PUBLIC_RATE } else { &plain };
+    let expected = if protected || overprotected {
+        PUBLIC_RATE
+    } else {
+        &plain
+    };
     let mut needles = diagnostic_needles();
     if !protected && !overprotected {
         needles.retain(|n| n != DIAG_END);
     }
-    let case = F2Case { sid: &s.id, end: expected, retry: None, note: None, needles: &needles };
+    let case = F2Case {
+        sid: &s.id,
+        end: expected,
+        retry: None,
+        note: None,
+        needles: &needles,
+    };
     let (a, n) = terminal_frames(&conn, &notes, vec![], &case).await;
     check_terminal(&s, &a, &n, &case, &F2History::Text);
     reopen_f2(&hub, &s, &conn, &notes, &case, &F2History::Text).await;
@@ -6213,7 +6938,9 @@ async fn option_sources(log: &PrivateLog, options: Value, log_needles: &mut Vec<
         let m = mock(Arc::new(move |n, _| match (source, n) {
             ("new", 0) => diagnostic_retry(),
             ("tool", 0) => Reply::Tools(vec![tool(
-                "shot", "read", json!({"purpose":"check","path":"shot.png"}),
+                "shot",
+                "read",
+                json!({"purpose":"check","path":"shot.png"}),
             )]),
             _ => Reply::Status(RATE_LIMIT, DIAG_END.into()),
         }))
@@ -6230,13 +6957,19 @@ async fn option_sources(log: &PrivateLog, options: Value, log_needles: &mut Vec<
         let mut msg = history_text("source-probe");
         let mut prefix_id = None;
         match source {
-            "legacy" => msg = ref_server::session::user_message(
-                MessageSource::Human, "source-probe".into(), vec![image.clone()],
-            ),
-            "goal" => msg.goal_context = Some(ref_proto::GoalInjection {
-                text: "goal".into(),
-                images: vec![image.clone()],
-            }),
+            "legacy" => {
+                msg = ref_server::session::user_message(
+                    MessageSource::Human,
+                    "source-probe".into(),
+                    vec![image.clone()],
+                )
+            }
+            "goal" => {
+                msg.goal_context = Some(ref_proto::GoalInjection {
+                    text: "goal".into(),
+                    images: vec![image.clone()],
+                })
+            }
             "tool" => {
                 let path = std::path::Path::new(&s.info().cwd).join("shot.png");
                 assert!(std::fs::write(path, STANDARD.decode(&image.data).unwrap()).is_ok());
@@ -6257,7 +6990,11 @@ async fn option_sources(log: &PrivateLog, options: Value, log_needles: &mut Vec<
         }
         let mut mid = msg.id.clone();
         let mut case = F2Case {
-            sid: &s.id, end: PUBLIC_RATE, retry: None, note: None, needles: &needles,
+            sid: &s.id,
+            end: PUBLIC_RATE,
+            retry: None,
+            note: None,
+            needles: &needles,
         };
         let status;
         let mut prefix = Vec::new();
@@ -6265,9 +7002,14 @@ async fn option_sources(log: &PrivateLog, options: Value, log_needles: &mut Vec<
             let began = ref_proto::now_ms();
             let req = image_prompt(&s, "source-probe", std::slice::from_ref(&image));
             let posted = call(&hub, &conn, req).await;
-            mid = posted["message_id"].as_str().expect("missing prompt receipt").into();
+            mid = posted["message_id"]
+                .as_str()
+                .expect("missing prompt receipt")
+                .into();
             status = diagnostic_status(&s, began).await;
-            assert!(matches!(&status, SessionStatus::Retrying { error, .. } if error == PUBLIC_RATE));
+            assert!(
+                matches!(&status, SessionStatus::Retrying { error, .. } if error == PUBLIC_RATE)
+            );
             case.retry = Some(&status);
             prefix = retry_notes(&notes, &case).await;
             let rows = messages(&s);
@@ -6289,8 +7031,15 @@ async fn option_sources(log: &PrivateLog, options: Value, log_needles: &mut Vec<
                 "new" => assert!(wire.contains(&image.data) && wire.contains("![image1](file:///")),
                 "legacy" | "goal" => assert!(wire.contains("[image omitted:")),
                 "tool" => assert!(wire.contains(&image.data) == (n == 1)),
-                "summary" => assert!(non_system(body)[0]["content"].as_str().unwrap().contains("summary")),
-                "window" => assert!(s.lock().window_start_seq == 1 && !wire.contains("window-prefix")),
+                "summary" => assert!(
+                    non_system(body)[0]["content"]
+                        .as_str()
+                        .unwrap()
+                        .contains("summary")
+                ),
+                "window" => {
+                    assert!(s.lock().window_start_seq == 1 && !wire.contains("window-prefix"))
+                }
                 _ => unreachable!(),
             }
         }
@@ -6302,10 +7051,14 @@ async fn option_sources(log: &PrivateLog, options: Value, log_needles: &mut Vec<
             "tool" => {
                 let mut done = a.iter().filter_map(|frame| match frame {
                     ServerFrame::Event {
-                        event: SessionEvent::Part { message_id, index, part }, ..
-                    } if shot_done(part) => {
-                        Some((message_id, *index))
-                    }
+                        event:
+                            SessionEvent::Part {
+                                message_id,
+                                index,
+                                part,
+                            },
+                        ..
+                    } if shot_done(part) => Some((message_id, *index)),
                     _ => None,
                 });
                 let (id, i) = done.next().expect("missing tool completion");
@@ -6318,7 +7071,10 @@ async fn option_sources(log: &PrivateLog, options: Value, log_needles: &mut Vec<
         };
         let evs = check_terminal(&s, &a, &n, &case, &history);
         if let Some(status) = case.retry {
-            assert!(evs.iter().any(|e| matches!(e, SessionEvent::Info { info } if &info.status == status)));
+            assert!(
+                evs.iter()
+                    .any(|e| matches!(e, SessionEvent::Info { info } if &info.status == status))
+            );
         }
         reopen_f2(&hub, &s, &conn, &notes, &case, &history).await;
         check_f2_log(log, log_needles);
@@ -6335,19 +7091,28 @@ async fn attachment_plain_option_diagnostics() {
     let mut mismatches = 0;
     for api in [OpenAIChat, OpenAIResponses, Anthropic] {
         let reasoning = api == OpenAIResponses;
-        let base = if reasoning { json!({"store":false}) } else { json!({}) };
+        let base = if reasoning {
+            json!({"store":false})
+        } else {
+            json!({})
+        };
         assert!(option_diagnostic(&log, api, base.clone(), reasoning, None, false).await);
         let mut explicit = base;
         explicit["include"] = include.clone();
-        mismatches += usize::from(!option_diagnostic(&log, api, explicit, reasoning, None, false).await);
+        mismatches +=
+            usize::from(!option_diagnostic(&log, api, explicit, reasoning, None, false).await);
         let (canonical, t) = if api == Anthropic {
             (json!({}), Some(0.3))
         } else {
             (json!({"temperature":0.3}), None)
         };
         assert!(option_diagnostic(&log, api, canonical, false, t, false).await);
-        for options in [json!({"body":{"temperature":0.3}}), json!({"extraBody":{"temperature":0.3}})] {
-            mismatches += usize::from(!option_diagnostic(&log, api, options, false, None, false).await);
+        for options in [
+            json!({"body":{"temperature":0.3}}),
+            json!({"extraBody":{"temperature":0.3}}),
+        ] {
+            mismatches +=
+                usize::from(!option_diagnostic(&log, api, options, false, None, false).await);
         }
     }
     for options in [
@@ -6355,18 +7120,40 @@ async fn attachment_plain_option_diagnostics() {
         json!({"reasoningEffort":"high","reasoningSummary":"auto","include":include,
                "body":{"temperature":0.3}}),
     ] {
-        mismatches += usize::from(!option_diagnostic(&log, OpenAIResponses, options, false, None, false).await);
+        mismatches += usize::from(
+            !option_diagnostic(&log, OpenAIResponses, options, false, None, false).await,
+        );
     }
     let replacement = json!([{"role":"user","content":"external"}]);
     for (api, options, reasoning) in [
-        (OpenAIChat, json!({"body":{"temperature":0.3,"messages":replacement}}), false),
-        (OpenAIResponses, json!({"body":{"temperature":0.3,"input":replacement}}), false),
-        (OpenAIChat, json!({"extraBody":{"messages":replacement},"body":{"temperature":0.3}}), false),
-        (OpenAIResponses, json!({"include":include,"body":{"input":replacement}}), true),
+        (
+            OpenAIChat,
+            json!({"body":{"temperature":0.3,"messages":replacement}}),
+            false,
+        ),
+        (
+            OpenAIResponses,
+            json!({"body":{"temperature":0.3,"input":replacement}}),
+            false,
+        ),
+        (
+            OpenAIChat,
+            json!({"extraBody":{"messages":replacement},"body":{"temperature":0.3}}),
+            false,
+        ),
+        (
+            OpenAIResponses,
+            json!({"include":include,"body":{"input":replacement}}),
+            true,
+        ),
         (OpenAIResponses, json!({"include":["unknown"]}), true),
         (OpenAIResponses, json!({"include":include}), false),
         (OpenAIChat, json!({"body":{"temperature":"0.3"}}), false),
-        (Anthropic, json!({"thinking":{"type":"enabled"},"body":{"temperature":0.3}}), false),
+        (
+            Anthropic,
+            json!({"thinking":{"type":"enabled"},"body":{"temperature":0.3}}),
+            false,
+        ),
     ] {
         assert!(option_diagnostic(&log, api, options, reasoning, None, true).await);
     }
@@ -6428,7 +7215,12 @@ fn check_compaction(evs: &[SessionEvent], needles: &[String], note: &str, error:
     let mut errors = vec![];
     for ev in evs {
         match ev {
-            SessionEvent::CompactionStream { reset, done: finished, note, .. } => {
+            SessionEvent::CompactionStream {
+                reset,
+                done: finished,
+                note,
+                ..
+            } => {
                 resets += usize::from(*reset);
                 done += usize::from(*finished);
                 if let Some(note) = note {
@@ -6497,14 +7289,20 @@ async fn summary_retry(log: &PrivateLog, automatic: bool, recover: bool) {
         assert!(!wire.contains("file:///"));
     }
     assert_eq!(bodies[1].to_string().contains(&image.data), !automatic);
-    assert_eq!(bodies[2].to_string().contains("[image unavailable]"), !automatic);
+    assert_eq!(
+        bodies[2].to_string().contains("[image unavailable]"),
+        !automatic
+    );
     assert_private(&log.take(), &needles);
     let retry_error = format!("Compaction failed: {PUBLIC_RATE}");
     assert!(matches!(
         &status, SessionStatus::Retrying { attempt: 1, error, .. } if error == &retry_error
     ));
     let evs = events(&conn);
-    assert!(evs.iter().any(|e| matches!(e, SessionEvent::Info { info } if info.status == status)));
+    assert!(
+        evs.iter()
+            .any(|e| matches!(e, SessionEvent::Info { info } if info.status == status))
+    );
     let failure = if automatic {
         format!("Automatic compaction failed: {PUBLIC_RATE}")
     } else {
@@ -6517,7 +7315,12 @@ async fn summary_retry(log: &PrivateLog, automatic: bool, recover: bool) {
         (!recover).then_some(failure.as_str()),
     );
     assert!(s.info().last_error.is_none() && s.info().status.is_idle());
-    assert_eq!(messages(&s).iter().any(|msg| msg.source == MessageSource::Compaction), recover);
+    assert_eq!(
+        messages(&s)
+            .iter()
+            .any(|msg| msg.source == MessageSource::Compaction),
+        recover
+    );
     if automatic {
         assert!(bodies[3].to_string().contains(&image.data));
         check_notes(&notes, &[(NotifyKind::TurnDone, None)], &needles);
@@ -6557,15 +7360,27 @@ async fn clipped_overflow(log: &PrivateLog, summary_succeeds: bool) {
     for body in &bodies[1..4] {
         assert!(body.to_string().contains(&image.data));
     }
-    assert!(bodies[3].to_string().contains(ref_server::compaction::SUMMARY_REQUEST));
-    assert!(bodies[4].to_string().contains(ref_server::compaction::SUMMARY_REQUEST));
+    assert!(
+        bodies[3]
+            .to_string()
+            .contains(ref_server::compaction::SUMMARY_REQUEST)
+    );
+    assert!(
+        bodies[4]
+            .to_string()
+            .contains(ref_server::compaction::SUMMARY_REQUEST)
+    );
     assert!(!bodies[4].to_string().contains("base64,"));
     let failure = if summary_succeeds {
         let rebuilt = bodies[5].to_string();
         assert!(rebuilt.contains("new context") && !rebuilt.contains("base64,"));
-        format!("The conversation exceeds the model's context window even after compaction: {PUBLIC_LIMIT}")
+        format!(
+            "The conversation exceeds the model's context window even after compaction: {PUBLIC_LIMIT}"
+        )
     } else {
-        format!("Context window exceeded ({PUBLIC_LIMIT}) and compaction failed: history too large to summarize: {PUBLIC_LIMIT}")
+        format!(
+            "Context window exceeded ({PUBLIC_LIMIT}) and compaction failed: history too large to summarize: {PUBLIC_LIMIT}"
+        )
     };
     assert_private(&log.take(), &needles);
     check_compaction(
@@ -6591,7 +7406,11 @@ fn check_summary_wire(body: &Value, api: ApiKind, options: &Value) {
     assert!(body["model"] == "small-wire" && body.get("tools").is_none());
     assert!(body.get("temperature") == options.pointer("/body/temperature"));
     assert!(body.get("previous_response_id") == options.get("previous_response_id"));
-    let expected = [FIRST_TEXT, FIRST_REPLY, ref_server::compaction::SUMMARY_REQUEST];
+    let expected = [
+        FIRST_TEXT,
+        FIRST_REPLY,
+        ref_server::compaction::SUMMARY_REQUEST,
+    ];
     if api == OpenAIResponses {
         assert!(body["instructions"] == SUMMARY_SYSTEM);
         assert!(body["include"] == encrypted_include() && body.get("reasoning").is_none());
@@ -6599,13 +7418,24 @@ fn check_summary_wire(body: &Value, api: ApiKind, options: &Value) {
         assert!(items.len() == expected.len());
         for (i, item) in items.iter().enumerate() {
             let kind = if i == 1 { "output_text" } else { "input_text" };
-            assert!(item["content"].as_array().is_some_and(|parts| parts.len() == 1));
-            assert!(item["content"][0]["type"] == kind && item["content"][0]["text"] == expected[i]);
+            assert!(
+                item["content"]
+                    .as_array()
+                    .is_some_and(|parts| parts.len() == 1)
+            );
+            assert!(
+                item["content"][0]["type"] == kind && item["content"][0]["text"] == expected[i]
+            );
         }
     } else {
         assert!(api == OpenAIChat && body["messages"][0]["content"] == SUMMARY_SYSTEM);
         let input = non_system(body);
-        assert!(input.iter().map(|msg| msg["content"].as_str()).eq(expected.map(Some)));
+        assert!(
+            input
+                .iter()
+                .map(|msg| msg["content"].as_str())
+                .eq(expected.map(Some))
+        );
     }
 }
 
@@ -6681,7 +7511,8 @@ async fn text_overflow(
         }
     }
     let t_case = !summary_protected && summary_options == json!({"body":{"temperature":0.3}});
-    let overprotected = t_case && matches!(&status, SessionStatus::Retrying { error, .. }
+    let overprotected = t_case
+        && matches!(&status, SessionStatus::Retrying { error, .. }
         if error == &format!("Compaction failed: {PUBLIC_RATE}"));
     let mut needles = diagnostic_needles();
     if !main_protected {
@@ -6693,15 +7524,26 @@ async fn text_overflow(
     let (retry, end) = if summary_protected || overprotected {
         (PUBLIC_RATE.into(), PUBLIC_RATE.into())
     } else {
-        (format!("HTTP 429: {DIAG_RETRY}"), format!("HTTP 429: {DIAG_END}"))
+        (
+            format!("HTTP 429: {DIAG_RETRY}"),
+            format!("HTTP 429: {DIAG_END}"),
+        )
     };
     let retry_error = format!("Compaction failed: {retry}");
     assert!(matches!(&status, SessionStatus::Retrying { error, .. } if error == &retry_error));
-    let main = if main_protected { PUBLIC_LIMIT.into() } else { format!("HTTP 413: {DIAG_MAIN}") };
+    let main = if main_protected {
+        PUBLIC_LIMIT.into()
+    } else {
+        format!("HTTP 413: {DIAG_MAIN}")
+    };
     let note = format!("Retrying after error (attempt 1): {retry}");
     let failure = format!("Context window exceeded ({main}) and compaction failed: {end}");
     let case = F2Case {
-        sid: &s.id, end: &failure, retry: Some(&status), note: Some(&note), needles: &needles,
+        sid: &s.id,
+        end: &failure,
+        retry: Some(&status),
+        note: Some(&note),
+        needles: &needles,
     };
     let prefix = retry_notes(&notes, &case).await;
     check_retry_history(&messages(&s), &F2History::Text, &needles);
@@ -6719,15 +7561,34 @@ async fn text_overflow(
     for body in &bodies[2..] {
         check_summary_wire(body, summary_api, &summary_options);
     }
-    assert!(messages(&s).len() == 4 && messages(&s).iter().all(|m| m.source != MessageSource::Compaction));
+    assert!(
+        messages(&s).len() == 4
+            && messages(&s)
+                .iter()
+                .all(|m| m.source != MessageSource::Compaction)
+    );
     let (a, n) = terminal_frames(&conn, &notes, prefix, &case).await;
     let evs = check_terminal(&s, &a, &n, &case, &F2History::Text);
     check_compaction(&evs, &needles, &note, Some(&failure));
     let steps = evs.iter().filter_map(|event| match event {
-        SessionEvent::CompactionStream { reset: true, done: false, note: None, .. } => Some(0),
+        SessionEvent::CompactionStream {
+            reset: true,
+            done: false,
+            note: None,
+            ..
+        } => Some(0),
         SessionEvent::Info { info } if info.status == status => Some(1),
-        SessionEvent::CompactionStream { reset: true, done: false, note: Some(_), .. } => Some(2),
-        SessionEvent::CompactionStream { reset: false, done: true, .. } => Some(3),
+        SessionEvent::CompactionStream {
+            reset: true,
+            done: false,
+            note: Some(_),
+            ..
+        } => Some(2),
+        SessionEvent::CompactionStream {
+            reset: false,
+            done: true,
+            ..
+        } => Some(3),
         SessionEvent::Error { .. } => Some(4),
         _ => None,
     });
@@ -6748,14 +7609,20 @@ async fn check_sticky_disk(hub: &Arc<Hub>, s: &Arc<Session>, expected: &[ref_pro
     assert!(rows.len() == expected.len(), "sticky history length");
     for (i, (seq, id, time, data, layout)) in rows.into_iter().enumerate() {
         let msg = &expected[i];
-        assert!(seq == i as i64 && id == msg.id && time == msg.time, "sticky history columns");
-        let value: Value = serde_json::from_str(&data)
-            .unwrap_or_else(|_| panic!("sticky history data"));
+        assert!(
+            seq == i as i64 && id == msg.id && time == msg.time,
+            "sticky history columns"
+        );
+        let value: Value =
+            serde_json::from_str(&data).unwrap_or_else(|_| panic!("sticky history data"));
         assert!(value == json!(msg), "sticky history message");
         let layout = layout.expect("missing sticky layout");
-        let meta: ref_proto::MessageLayoutMeta = serde_json::from_str(&layout)
-            .unwrap_or_else(|_| panic!("invalid sticky layout"));
-        assert!(meta == ref_proto::compute_layout_meta(i as u64, msg), "sticky history layout");
+        let meta: ref_proto::MessageLayoutMeta =
+            serde_json::from_str(&layout).unwrap_or_else(|_| panic!("invalid sticky layout"));
+        assert!(
+            meta == ref_proto::compute_layout_meta(i as u64, msg),
+            "sticky history layout"
+        );
     }
 }
 
@@ -6767,7 +7634,10 @@ async fn retry_scope_is_sticky(log: &PrivateLog) {
         }))
         .await;
         let cfg = config(&m.url);
-        assert!(cfg.agents[BUILD].options.is_empty() && cfg.providers["mock"].models["m"].options.is_empty());
+        assert!(
+            cfg.agents[BUILD].options.is_empty()
+                && cfg.providers["mock"].models["m"].options.is_empty()
+        );
         let (hub, s) = diagnostic_session(cfg, 2).await;
         let conn = attached_conn(&hub, &s).await;
         let notes = notifications(&hub).await;
@@ -6792,7 +7662,10 @@ async fn retry_scope_is_sticky(log: &PrivateLog) {
         let (retry, end) = if protected {
             (PUBLIC_RATE.into(), PUBLIC_RATE.into())
         } else {
-            (format!("HTTP 429: {DIAG_RETRY}"), format!("HTTP 429: {DIAG_END}"))
+            (
+                format!("HTTP 429: {DIAG_RETRY}"),
+                format!("HTTP 429: {DIAG_END}"),
+            )
         };
         assert!(matches!(&status, SessionStatus::Retrying { error, .. } if error == &retry));
         let mut needles = diagnostic_needles();
@@ -6800,7 +7673,11 @@ async fn retry_scope_is_sticky(log: &PrivateLog) {
             needles.retain(|n| n == DIAG_MAIN);
         }
         let case = F2Case {
-            sid: &s.id, end: &end, retry: Some(&status), note: None, needles: &needles,
+            sid: &s.id,
+            end: &end,
+            retry: Some(&status),
+            note: None,
+            needles: &needles,
         };
         let prefix = retry_notes(&notes, &case).await;
         assert!(m.count() == 1);
@@ -6812,9 +7689,16 @@ async fn retry_scope_is_sticky(log: &PrivateLog) {
             let mut st = s.lock();
             check_retry_gate(&st.info, &case);
             check_retry_history(&st.messages, &F2History::Text, &needles);
-            assert!(hub.session(&s.id).is_some_and(|live| Arc::ptr_eq(&live, &s)));
+            assert!(
+                hub.session(&s.id)
+                    .is_some_and(|live| Arc::ptr_eq(&live, &s))
+            );
             assert!(!st.closed && st.queue.is_empty());
-            assert!(st.run.as_ref().is_some_and(|r| r.id == run_id && !r.cancel.is_cancelled()));
+            assert!(
+                st.run
+                    .as_ref()
+                    .is_some_and(|r| r.id == run_id && !r.cancel.is_cancelled())
+            );
             assert!(Arc::ptr_eq(&st.cfg, &cfg));
             assert!(st.info.agent == agent && st.info.model == model && st.info.cwd == cwd);
             assert!(st.window_start_seq == 0 && st.info.goal.is_none());
@@ -6845,15 +7729,23 @@ async fn retry_scope_is_sticky(log: &PrivateLog) {
         assert!(m.count() == 1);
         check_retry_gate(&s.info(), &case);
         retry_diagnostic(&hub, &s, &conn).await;
-        assert!(s.info().last_error.as_deref() == Some(case.end), "sticky terminal error");
+        assert!(
+            s.info().last_error.as_deref() == Some(case.end),
+            "sticky terminal error"
+        );
         let bodies = m.bodies();
         assert!(bodies.len() == 2 && bodies[0]["messages"] == bodies[1]["messages"]);
         assert!(bodies[0]["model"] == "m" && bodies[1]["model"] == "m");
         let user = non_system(&bodies[1]);
-        assert!(user.len() == 1 && user[0]["role"] == "user" && user[0]["content"] == "sticky-probe");
+        assert!(
+            user.len() == 1 && user[0]["role"] == "user" && user[0]["content"] == "sticky-probe"
+        );
         let (a, n) = terminal_frames(&conn, &notes, prefix, &case).await;
         let evs = check_terminal(&s, &a, &n, &case, &F2History::Text);
-        assert!(evs.iter().any(|e| matches!(e, SessionEvent::Info { info } if info.status == status)));
+        assert!(
+            evs.iter()
+                .any(|e| matches!(e, SessionEvent::Info { info } if info.status == status))
+        );
         let expected = messages(&s);
         let [first, last] = expected.as_slice() else {
             panic!("sticky terminal history");
@@ -7040,8 +7932,9 @@ async fn frontends_get_image_stubs_and_undo_returns_the_bytes() {
     assert_private(&titles[0].to_string(), &needles);
     let snap = call(&hub, &conn, attach_request(&s, None)).await;
     // Stubs carry an id (and the decoded size); GetImage returns the bytes.
-    let msgs: Vec<ref_proto::Message> = serde_json::from_value(snap["snapshot"]["messages"].clone())
-        .unwrap_or_else(|_| panic!("invalid test snapshot"));
+    let msgs: Vec<ref_proto::Message> =
+        serde_json::from_value(snap["snapshot"]["messages"].clone())
+            .unwrap_or_else(|_| panic!("invalid test snapshot"));
     let stubs: Vec<ref_proto::ImageData> = msgs
         .iter()
         .flat_map(|m| m.parts.iter())
@@ -7282,8 +8175,10 @@ async fn learn_once(log: &PrivateLog, summary: bool, bytes: bool) {
     assert_private(&log.take(), &needles);
     let evs = events(&conn);
     assert_private(&json!(evs).to_string(), &needles);
-    assert!(!evs.iter().any(|ev| matches!(ev, SessionEvent::Info { info }
-        if matches!(info.status, SessionStatus::Retrying { .. }))));
+    assert!(
+        !evs.iter().any(|ev| matches!(ev, SessionEvent::Info { info }
+        if matches!(info.status, SessionStatus::Retrying { .. })))
+    );
     if summary {
         let failure = format!("Compaction failed: {PUBLIC_RATE}");
         check_compaction(

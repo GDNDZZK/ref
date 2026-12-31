@@ -284,16 +284,29 @@ impl SessionState {
     /// Resident half of an ID proof. An unsettled handoff is not a second
     /// source of authority, even when the two copies are byte-identical.
     pub(crate) fn unique_mid(&self, mid: &str) -> Option<MidLocation> {
-        if !crate::store::valid_id(mid) || self.text_base.ambiguous(mid)
+        if !crate::store::valid_id(mid)
+            || self.text_base.ambiguous(mid)
             || self.window_start_seq < self.text_base.id_floor()
-            || self.handoff_queue.as_ref().is_some_and(|q| q.iter().any(|m| m.id == mid))
+            || self
+                .handoff_queue
+                .as_ref()
+                .is_some_and(|q| q.iter().any(|m| m.id == mid))
         {
             return None;
         }
-        let mut hits = self.messages.iter().enumerate()
-            .filter(|(_, m)| m.id == mid).map(|(i, _)| MidLocation::Message(i))
-            .chain(self.queue.iter().enumerate()
-                .filter(|(_, m)| m.id == mid).map(|(i, _)| MidLocation::Queued(i)));
+        let mut hits = self
+            .messages
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| m.id == mid)
+            .map(|(i, _)| MidLocation::Message(i))
+            .chain(
+                self.queue
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, m)| m.id == mid)
+                    .map(|(i, _)| MidLocation::Queued(i)),
+            );
         let first = hits.next().unwrap_or(MidLocation::Absent);
         hits.next().is_none().then_some(first)
     }
@@ -489,7 +502,12 @@ mod tests {
         let held = [history[0].clone(), prompt("held")];
         let mut queue = VecDeque::from([held[1].clone(), prompt("later")]);
         let snapshot = with_handoff(&history, &held, &queue).expect("snapshot");
-        assert!(snapshot.iter().map(Message::raw_text).eq(["first", "held", "later"]));
+        assert!(
+            snapshot
+                .iter()
+                .map(Message::raw_text)
+                .eq(["first", "held", "later"])
+        );
         queue[0].time += 1;
         assert!(with_handoff(&history, &held, &queue).is_none());
         queue[0] = prompt("other");

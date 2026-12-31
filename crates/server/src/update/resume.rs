@@ -1,18 +1,18 @@
 //! Silent graceful session suspend/resume and post-update error handoff files.
 
+use super::RestoreNotice;
+use crate::util::lock;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use crate::util::lock;
-use super::RestoreNotice;
 
 use ref_proto::{Message, MessageSource, SessionStatus, ToolState};
 use serde::{Deserialize, Serialize};
 
+use crate::attachments::{self, StateDir, StateFile};
 use crate::hub::Hub;
 use crate::session::{Session, SessionState, user_message};
-use crate::attachments::{self, StateDir, StateFile};
 use crate::store::Store;
 use sha2::{Digest, Sha256};
 
@@ -248,12 +248,7 @@ fn rename_once_marked(file: &File, target: &Path, issue: impl FnOnce()) -> anyho
         std::ptr::copy_nonoverlapping(name.as_ptr(), start, name.len());
         let size = size.try_into()?;
         issue();
-        SetFileInformationByHandle(
-            file.as_raw_handle(),
-            FileRenameInfo,
-            info.cast(),
-            size,
-        )
+        SetFileInformationByHandle(file.as_raw_handle(), FileRenameInfo, info.cast(), size)
     };
     if renamed == 0 {
         return Err(io::Error::last_os_error().into());
@@ -572,7 +567,8 @@ async fn claim_managed(
     validate(&data.resume, &scope, store)?;
     let feedback = Arc::new(feedback);
     flight.remember(Incoming::Managed {
-        resume: Arc::new(data.resume.clone()), feedback: feedback.clone(),
+        resume: Arc::new(data.resume.clone()),
+        feedback: feedback.clone(),
     })?;
     #[cfg(test)]
     flight.hub.update.claim_step.hit(Step::BeforeRename)?;
@@ -588,15 +584,22 @@ async fn claim_managed(
         .context("cannot clear claimed sessions; inspect manually")?;
     drop((file, report));
     for path in [resume, result, dir.join(CLAIMED_FILE)] {
-        ensure!(matches!(path.symlink_metadata(), Err(e) if e.kind() == io::ErrorKind::NotFound), SLOT_ERROR);
+        ensure!(
+            matches!(path.symlink_metadata(), Err(e) if e.kind() == io::ErrorKind::NotFound),
+            SLOT_ERROR
+        );
     }
     #[cfg(test)]
     flight.hub.update.claim_step.hit(Step::Removed)?;
-    Ok(Some((Claimed {
-        resume: data.resume, scope,
-        #[cfg(test)]
-        step: flight.hub.update.claim_step.clone(),
-    }, feedback)))
+    Ok(Some((
+        Claimed {
+            resume: data.resume,
+            scope,
+            #[cfg(test)]
+            step: flight.hub.update.claim_step.clone(),
+        },
+        feedback,
+    )))
 }
 
 #[cfg(windows)]
@@ -663,13 +666,19 @@ pub(super) struct Suspension {
 }
 
 fn current(hub: &Hub, session: &Arc<Session>, st: &SessionState) -> bool {
-    !st.closed && hub.session(&session.id).is_some_and(|live| Arc::ptr_eq(&live, session))
+    !st.closed
+        && hub
+            .session(&session.id)
+            .is_some_and(|live| Arc::ptr_eq(&live, session))
 }
 
 impl Held {
     fn owns(&self, hub: &Hub, st: &SessionState) -> bool {
         current(hub, &self.session, st)
-            && st.handoff_queue.as_ref().is_some_and(|shadow| Arc::ptr_eq(shadow, &self.queue))
+            && st
+                .handoff_queue
+                .as_ref()
+                .is_some_and(|shadow| Arc::ptr_eq(shadow, &self.queue))
     }
 
     fn restore(&self, hub: &Arc<Hub>) -> anyhow::Result<()> {
@@ -678,9 +687,16 @@ impl Held {
         ensure!(self.owns(hub, &st), SLOT_ERROR);
         let mut restore = Vec::new();
         for msg in self.queue.iter() {
-            let mut matches = st.messages.iter().chain(&st.queue).filter(|m| m.id == msg.id);
+            let mut matches = st
+                .messages
+                .iter()
+                .chain(&st.queue)
+                .filter(|m| m.id == msg.id);
             if let Some(existing) = matches.next() {
-                ensure!(matches.next().is_none() && crate::session::same_handoff_message(existing, msg), SLOT_ERROR);
+                ensure!(
+                    matches.next().is_none() && crate::session::same_handoff_message(existing, msg),
+                    SLOT_ERROR
+                );
             }
             if !st.messages.iter().any(|m| m.id == msg.id) {
                 restore.push(msg.clone());
@@ -692,9 +708,17 @@ impl Held {
             st.queue.push_front(msg);
         }
         st.handoff_queue = None;
-        let finished = self.run.filter(|id| st.run.is_none() && st.last_run_id == Some(*id)
-            && !st.queue.is_empty() && !hub.shutdown.is_cancelled() && !st.text_base.conflicted());
-        let human = st.queue.iter().any(|m| matches!(m.source, MessageSource::Human | MessageSource::Spawn { .. }));
+        let finished = self.run.filter(|id| {
+            st.run.is_none()
+                && st.last_run_id == Some(*id)
+                && !st.queue.is_empty()
+                && !hub.shutdown.is_cancelled()
+                && !st.text_base.conflicted()
+        });
+        let human = st
+            .queue
+            .iter()
+            .any(|m| matches!(m.source, MessageSource::Human | MessageSource::Spawn { .. }));
         if finished.is_some() && st.user_aborted && !human {
             while let Some(m) = st.queue.pop_front() {
                 hub.emit_message(&s.id, &m);
@@ -713,7 +737,10 @@ impl Held {
 
 impl Suspension {
     fn departing(&self) {
-        self.hub.update.departing.store(true, std::sync::atomic::Ordering::Release);
+        self.hub
+            .update
+            .departing
+            .store(true, std::sync::atomic::Ordering::Release);
     }
 
     pub(super) fn rollback(mut self) -> anyhow::Result<()> {
@@ -724,7 +751,12 @@ impl Suspension {
                 failed = true;
             }
         }
-        if !failed && self.slot.as_mut().is_some_and(|slot| slot.discard().is_err()) {
+        if !failed
+            && self
+                .slot
+                .as_mut()
+                .is_some_and(|slot| slot.discard().is_err())
+        {
             tracing::error!("update handoff cleanup unconfirmed; inspect update state");
             failed = true;
         }
@@ -737,7 +769,9 @@ impl Suspension {
         self.departing();
         self.settled = true;
         if self.slot.as_mut().is_some_and(|slot| slot.grant().is_err()) {
-            tracing::error!("updater launched but resume grant uncertain; retaining handoff protection");
+            tracing::error!(
+                "updater launched but resume grant uncertain; retaining handoff protection"
+            );
             self.hub.update.set_post_update_error(SLOT_ERROR.into());
         } else {
             for held in &self.held {
@@ -780,26 +814,44 @@ pub(super) fn suspend_for_apply(
     let held = PortableSlot::open(state_dir, true)?.context(SLOT_ERROR)?;
     ensure!(!hub.shutdown.is_cancelled(), SLOT_ERROR);
     #[cfg(test)]
-    let held = PortableSlot { step: hub.update.claim_step.clone(), ..held };
+    let held = PortableSlot {
+        step: hub.update.claim_step.clone(),
+        ..held
+    };
     let scope = held.scope();
     ensure!(scope.valid(), SLOT_ERROR);
     slot(held.lock.verify())?;
     let suspension = Suspension {
-        hub: hub.clone(), _edit: edit, held: Vec::new(), resume: None, slot: Some(held), settled: false,
+        hub: hub.clone(),
+        _edit: edit,
+        held: Vec::new(),
+        resume: None,
+        slot: Some(held),
+        settled: false,
     };
-    capture_with(suspension, &scope, from_version, to_version, pending_tool, |s, resume| {
-        validate(resume, &scope, Some(&s.hub.store))?;
-        s.slot.as_mut().context(SLOT_ERROR)?.publish(resume)
-    })
+    capture_with(
+        suspension,
+        &scope,
+        from_version,
+        to_version,
+        pending_tool,
+        |s, resume| {
+            validate(resume, &scope, Some(&s.hub.store))?;
+            s.slot.as_mut().context(SLOT_ERROR)?.publish(resume)
+        },
+    )
 }
 
 fn pending_matches(st: &SessionState, tool: &PendingUpdateTool, restoring: bool) -> bool {
-    let Some(index) = st.find_message(&tool.message_id) else { return false };
+    let Some(index) = st.find_message(&tool.message_id) else {
+        return false;
+    };
     if !st.writable_from().is_some_and(|start| index >= start) {
         return false;
     }
     let message = &st.messages[index];
-    message.role == ref_proto::Role::Assistant && matches!(message.parts.get(tool.part_index),
+    message.role == ref_proto::Role::Assistant
+        && matches!(message.parts.get(tool.part_index),
         Some(ref_proto::Part::Tool { call_id, name, state, .. }) if call_id == &tool.call_id
             && name == "ref_update" && (*state == ToolState::Running || (restoring && *state == ToolState::Cancelled)))
 }
@@ -816,9 +868,21 @@ pub(super) fn suspend_with(
     let edit = hub.update.begin_handoff().map_err(anyhow::Error::msg)?;
     ensure!(!hub.shutdown.is_cancelled(), SLOT_ERROR);
     let suspension = Suspension {
-        hub: hub.clone(), _edit: edit, held: Vec::new(), resume: None, slot: None, settled: false,
+        hub: hub.clone(),
+        _edit: edit,
+        held: Vec::new(),
+        resume: None,
+        slot: None,
+        settled: false,
     };
-    capture_with(suspension, scope, from_version, to_version, pending_tool, |_, resume| publish(resume))
+    capture_with(
+        suspension,
+        scope,
+        from_version,
+        to_version,
+        pending_tool,
+        |_, resume| publish(resume),
+    )
 }
 
 fn capture_with(
@@ -839,10 +903,18 @@ fn capture_with(
             if st.closed {
                 continue;
             }
-            ensure!(current(hub, &s, &st) && st.handoff_queue.is_none() && !st.text_base.conflicted(), SLOT_ERROR);
-            let kind = if let Some(tool) = pending_tool.as_ref().filter(|pt| pt.session_id == s.id) {
-                ensure!(pending_matches(&st, tool, false) && tool.from_version == from_version
-                    && tool.to_version == to_version, SLOT_ERROR);
+            ensure!(
+                current(hub, &s, &st) && st.handoff_queue.is_none() && !st.text_base.conflicted(),
+                SLOT_ERROR
+            );
+            let kind = if let Some(tool) = pending_tool.as_ref().filter(|pt| pt.session_id == s.id)
+            {
+                ensure!(
+                    pending_matches(&st, tool, false)
+                        && tool.from_version == from_version
+                        && tool.to_version == to_version,
+                    SLOT_ERROR
+                );
                 captured_tool = Some(tool.clone());
                 ResumeKind::None
             } else {
@@ -855,25 +927,41 @@ fn capture_with(
             let queue: Arc<[Message]> = st.queue.drain(..).collect::<Vec<_>>().into();
             st.handoff_queue = Some(queue.clone());
             st.force_persist = true;
-            suspension.held.push(Held { session: s.clone(), run: st.run.as_ref().map(|run| run.id), queue: queue.clone() });
+            suspension.held.push(Held {
+                session: s.clone(),
+                run: st.run.as_ref().map(|run| run.id),
+                queue: queue.clone(),
+            });
             let base = st.text_base.clone();
             if text_only {
                 ensure!(crate::ops::persist_locked(hub, &s, &st, true), SLOT_ERROR);
             }
             drop(st);
             if text_only {
-                hub.store.check_text_save(base).map_err(anyhow::Error::msg)?;
+                hub.store
+                    .check_text_save(base)
+                    .map_err(anyhow::Error::msg)?;
             }
-            sessions.push(SuspendedSession { id: s.id.clone(), queue: queue.to_vec(), kind });
+            sessions.push(SuspendedSession {
+                id: s.id.clone(),
+                queue: queue.to_vec(),
+                kind,
+            });
         }
         let resume = UpdateResume {
-            created_at_ms: ref_proto::now_ms(), updated_from: from_version.to_owned(),
-            updated_to: to_version.to_owned(), sessions, pending_update_tool: captured_tool,
+            created_at_ms: ref_proto::now_ms(),
+            updated_from: from_version.to_owned(),
+            updated_to: to_version.to_owned(),
+            sessions,
+            pending_update_tool: captured_tool,
         };
         attachments::pin_handoff(&hub.store, &resume, scope).map_err(anyhow::Error::msg)?;
         for held in &suspension.held {
             let st = held.session.lock();
-            ensure!(held.owns(hub, &st) && !st.text_base.conflicted(), SLOT_ERROR);
+            ensure!(
+                held.owns(hub, &st) && !st.text_base.conflicted(),
+                SLOT_ERROR
+            );
         }
         ensure!(!hub.shutdown.is_cancelled(), SLOT_ERROR);
         publish(&mut suspension, &resume)?;
@@ -893,7 +981,8 @@ fn capture_with(
 }
 
 const PENDING_FILE: &str = "update-resume.pending";
-pub(super) const SLOT_ERROR: &str = "Cannot verify the update handoff. Inspect update state before retrying.";
+pub(super) const SLOT_ERROR: &str =
+    "Cannot verify the update handoff. Inspect update state before retrying.";
 const MAX_RESUME: u64 = 128 << 20;
 
 #[derive(Clone, Serialize)]
@@ -912,10 +1001,15 @@ impl Scope {
     }
 
     fn valid(&self) -> bool {
-        self.directory.1 != 0 && self.attempt.as_deref().is_none_or(|attempt| {
-            attempt.len() == 65 && attempt.as_bytes()[32] == b'/'
-                && attempt.bytes().enumerate().all(|(i, c)| i == 32 || matches!(c, b'0'..=b'9' | b'a'..=b'f'))
-        })
+        self.directory.1 != 0
+            && self.attempt.as_deref().is_none_or(|attempt| {
+                attempt.len() == 65
+                    && attempt.as_bytes()[32] == b'/'
+                    && attempt
+                        .bytes()
+                        .enumerate()
+                        .all(|(i, c)| i == 32 || matches!(c, b'0'..=b'9' | b'a'..=b'f'))
+            })
     }
 }
 
@@ -938,30 +1032,60 @@ impl Claimed {
 }
 
 fn validate(resume: &UpdateResume, scope: &Scope, store: Option<&Store>) -> anyhow::Result<()> {
-    ensure!(scope.valid() && !resume.updated_from.trim().is_empty() && !resume.updated_to.trim().is_empty(), SLOT_ERROR);
+    ensure!(
+        scope.valid()
+            && !resume.updated_from.trim().is_empty()
+            && !resume.updated_to.trim().is_empty(),
+        SLOT_ERROR
+    );
     let mut sessions = HashSet::new();
     let mut messages = HashSet::new();
     for s in &resume.sessions {
-        ensure!(crate::store::valid_id(&s.id) && sessions.insert(&s.id), SLOT_ERROR);
+        ensure!(
+            crate::store::valid_id(&s.id) && sessions.insert(&s.id),
+            SLOT_ERROR
+        );
         for m in &s.queue {
-            ensure!(crate::store::valid_id(&m.id) && messages.insert(&m.id), SLOT_ERROR);
-            ensure!(m.role == ref_proto::Role::User && matches!(m.source, MessageSource::Human
-                | MessageSource::Peer { .. } | MessageSource::Spawn { .. }
-                | MessageSource::Shell | MessageSource::Reminder), SLOT_ERROR);
-            ensure!(m.parts.iter().all(|part| match part {
-                ref_proto::Part::Text { .. } => true,
-                ref_proto::Part::Image { image, .. } => matches!(m.source, MessageSource::Human)
-                    && (image.is_stub() || (image.id.is_none() && image.size.is_none())),
-                _ => false,
-            }), SLOT_ERROR);
-            ensure!(m.goal_context.as_ref().is_none_or(|goal| goal.images.iter()
-                .all(|img| !img.is_stub() && img.id.is_none() && img.size.is_none())), SLOT_ERROR);
+            ensure!(
+                crate::store::valid_id(&m.id) && messages.insert(&m.id),
+                SLOT_ERROR
+            );
+            ensure!(
+                m.role == ref_proto::Role::User
+                    && matches!(
+                        m.source,
+                        MessageSource::Human
+                            | MessageSource::Peer { .. }
+                            | MessageSource::Spawn { .. }
+                            | MessageSource::Shell
+                            | MessageSource::Reminder
+                    ),
+                SLOT_ERROR
+            );
+            ensure!(
+                m.parts.iter().all(|part| match part {
+                    ref_proto::Part::Text { .. } => true,
+                    ref_proto::Part::Image { image, .. } =>
+                        matches!(m.source, MessageSource::Human)
+                            && (image.is_stub() || (image.id.is_none() && image.size.is_none())),
+                    _ => false,
+                }),
+                SLOT_ERROR
+            );
+            ensure!(
+                m.goal_context.as_ref().is_none_or(|goal| goal
+                    .images
+                    .iter()
+                    .all(|img| !img.is_stub() && img.id.is_none() && img.size.is_none())),
+                SLOT_ERROR
+            );
             ensure!(store.is_some() || attachments::valid_import(m), SLOT_ERROR);
         }
     }
     validate_pending(resume)?;
     if let Some(store) = store {
-        attachments::verify_handoff(store, resume, scope).map_err(|_| anyhow::anyhow!(SLOT_ERROR))?;
+        attachments::verify_handoff(store, resume, scope)
+            .map_err(|_| anyhow::anyhow!(SLOT_ERROR))?;
     }
     Ok(())
 }
@@ -969,10 +1093,20 @@ fn validate(resume: &UpdateResume, scope: &Scope, store: Option<&Store>) -> anyh
 fn validate_pending(resume: &UpdateResume) -> anyhow::Result<()> {
     if let Some(tool) = &resume.pending_update_tool {
         let mut callers = resume.sessions.iter().filter(|s| s.id == tool.session_id);
-        ensure!(callers.next().is_some_and(|s| s.kind == ResumeKind::None) && callers.next().is_none()
-            && crate::store::valid_id(&tool.message_id) && !tool.call_id.trim().is_empty()
-            && tool.from_version == resume.updated_from && tool.to_version == resume.updated_to
-            && !resume.sessions.iter().flat_map(|s| &s.queue).any(|m| m.id == tool.message_id), SLOT_ERROR);
+        ensure!(
+            callers.next().is_some_and(|s| s.kind == ResumeKind::None)
+                && callers.next().is_none()
+                && crate::store::valid_id(&tool.message_id)
+                && !tool.call_id.trim().is_empty()
+                && tool.from_version == resume.updated_from
+                && tool.to_version == resume.updated_to
+                && !resume
+                    .sessions
+                    .iter()
+                    .flat_map(|s| &s.queue)
+                    .any(|m| m.id == tool.message_id),
+            SLOT_ERROR
+        );
     }
     Ok(())
 }
@@ -984,27 +1118,54 @@ fn slot<T>(result: Result<T, attachments::Failure>) -> anyhow::Result<T> {
 #[cfg(test)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Step {
-    Pending, Observed, BeforeRename, Renamed, BeforeFeedback, FeedbackRemoved, Removed,
-    Retiring, Immediate, Io(SlotOp, IoPoint),
-    WindowTaken, PrefixWorker, PrefixReturned, MembersReady,
-    BeforeInstall(usize), Installed(usize), BeforeDispatch(usize),
+    Pending,
+    Observed,
+    BeforeRename,
+    Renamed,
+    BeforeFeedback,
+    FeedbackRemoved,
+    Removed,
+    Retiring,
+    Immediate,
+    Io(SlotOp, IoPoint),
+    WindowTaken,
+    PrefixWorker,
+    PrefixReturned,
+    MembersReady,
+    BeforeInstall(usize),
+    Installed(usize),
+    BeforeDispatch(usize),
 }
 
 #[cfg(test)]
 enum PrefixTrace {
     At(Step),
-    Lookup { sid: String, window: u64, ids: Vec<String>, batch: bool },
+    Lookup {
+        sid: String,
+        window: u64,
+        ids: Vec<String>,
+        batch: bool,
+    },
     Returned(bool),
     JoinFailed,
 }
 
 #[cfg(test)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum IoPoint { BeforeCall, ReturnedOk, BeforeSync, AfterSync }
+pub(crate) enum IoPoint {
+    BeforeCall,
+    ReturnedOk,
+    BeforeSync,
+    AfterSync,
+}
 
 #[cfg(test)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum SlotOp { Rename, Feedback, Claimed }
+enum SlotOp {
+    Rename,
+    Feedback,
+    Claimed,
+}
 
 #[cfg(test)]
 type Action = Box<dyn FnOnce() -> anyhow::Result<()> + Send>;
@@ -1012,7 +1173,10 @@ type Action = Box<dyn FnOnce() -> anyhow::Result<()> + Send>;
 #[cfg(test)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LockEvent {
-    Blocked((u64, u64)), Acquired((u64, u64)), Expired((u64, u64)), OtherError,
+    Blocked((u64, u64)),
+    Acquired((u64, u64)),
+    Expired((u64, u64)),
+    OtherError,
 }
 
 // Only armed for a particular inbound worker. Keep the original lock result
@@ -1020,8 +1184,13 @@ enum LockEvent {
 #[cfg(test)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LockProof {
-    Lost, Verified((u64, u64)), Failed(attachments::Failure), Fence((u64, u64)),
-    Snapshot(Option<(u64, u64)>, bool), At(Step), Issue,
+    Lost,
+    Verified((u64, u64)),
+    Failed(attachments::Failure),
+    Fence((u64, u64)),
+    Snapshot(Option<(u64, u64)>, bool),
+    At(Step),
+    Issue,
 }
 
 #[cfg(test)]
@@ -1038,12 +1207,18 @@ pub(super) struct Breakpoint(
 #[cfg(test)]
 impl Breakpoint {
     fn proof(&self, event: LockProof) {
-        if lock(&self.4).is_some() { lock(&self.5).push(event); }
+        if lock(&self.4).is_some() {
+            lock(&self.5).push(event);
+        }
     }
 
-    fn set_now(&self, at: i64) { *lock(&self.1) = Some(at); }
+    fn set_now(&self, at: i64) {
+        *lock(&self.1) = Some(at);
+    }
 
-    fn now(&self) -> i64 { (*lock(&self.1)).unwrap_or_else(ref_proto::now_ms) }
+    fn now(&self) -> i64 {
+        (*lock(&self.1)).unwrap_or_else(ref_proto::now_ms)
+    }
 
     fn io(&self, op: SlotOp, point: IoPoint) -> Result<(), attachments::Failure> {
         lock(&self.2).push((op, point));
@@ -1056,7 +1231,13 @@ impl Breakpoint {
     }
 
     fn arm(&self, step: Step, action: impl FnOnce() -> anyhow::Result<()> + Send + 'static) {
-        assert!(self.0.lock().unwrap().replace((step, Box::new(action))).is_none());
+        assert!(
+            self.0
+                .lock()
+                .unwrap()
+                .replace((step, Box::new(action)))
+                .is_none()
+        );
     }
 
     fn record(&self, event: PrefixTrace) {
@@ -1064,11 +1245,21 @@ impl Breakpoint {
     }
 
     fn hit(&self, step: Step) -> anyhow::Result<()> {
-        if matches!(step, Step::Observed | Step::Renamed) { self.proof(LockProof::At(step)); }
-        if matches!(step, Step::WindowTaken | Step::PrefixWorker | Step::PrefixReturned
-            | Step::MembersReady | Step::BeforeInstall(_) | Step::Installed(_)
-            | Step::BeforeDispatch(_) | Step::Retiring | Step::Immediate)
-        {
+        if matches!(step, Step::Observed | Step::Renamed) {
+            self.proof(LockProof::At(step));
+        }
+        if matches!(
+            step,
+            Step::WindowTaken
+                | Step::PrefixWorker
+                | Step::PrefixReturned
+                | Step::MembersReady
+                | Step::BeforeInstall(_)
+                | Step::Installed(_)
+                | Step::BeforeDispatch(_)
+                | Step::Retiring
+                | Step::Immediate
+        ) {
             self.record(PrefixTrace::At(step));
         }
         let mut armed = self.0.lock().unwrap();
@@ -1099,11 +1290,12 @@ type Delivery = (Option<Claimed>, Option<UpdateResultFile>);
 fn known_fields(raw: &serde_json::Value, encoded: &serde_json::Value) -> bool {
     use serde_json::Value;
     match (raw, encoded) {
-        (Value::Object(a), Value::Object(b)) => a.iter().all(|(k, v)| {
-            b.get(k).is_some_and(|other| known_fields(v, other))
-        }),
-        (Value::Array(a), Value::Array(b)) => a.len() == b.len()
-            && a.iter().zip(b).all(|(x, y)| known_fields(x, y)),
+        (Value::Object(a), Value::Object(b)) => a
+            .iter()
+            .all(|(k, v)| b.get(k).is_some_and(|other| known_fields(v, other))),
+        (Value::Array(a), Value::Array(b)) => {
+            a.len() == b.len() && a.iter().zip(b).all(|(x, y)| known_fields(x, y))
+        }
         _ => raw == encoded,
     }
 }
@@ -1113,9 +1305,13 @@ fn inline(image: &ref_proto::ImageData) -> bool {
 }
 
 fn omit_inline_nulls(raw: &mut serde_json::Value, image: &ref_proto::ImageData) {
-    if inline(image) && let Some(obj) = raw.as_object_mut() {
+    if inline(image)
+        && let Some(obj) = raw.as_object_mut()
+    {
         for key in ["id", "size"] {
-            if obj.get(key).is_some_and(serde_json::Value::is_null) { obj.remove(key); }
+            if obj.get(key).is_some_and(serde_json::Value::is_null) {
+                obj.remove(key);
+            }
         }
     }
 }
@@ -1126,36 +1322,61 @@ fn normalize_legacy_nulls(raw: &mut serde_json::Value, resume: &UpdateResume) {
     use ref_proto::Part;
     use serde_json::Value;
 
-    if resume.pending_update_tool.is_some() || !resume.sessions.iter().flat_map(|s| &s.queue).all(|m| {
-        m.parts.iter().all(|p| match p {
-            Part::Text { .. } => true,
-            Part::Image { image, .. } => matches!(m.source, MessageSource::Human) && inline(image),
-            _ => false,
-        }) && m.goal_context.as_ref().is_none_or(|g| g.images.iter().all(inline))
-    }) {
+    if resume.pending_update_tool.is_some()
+        || !resume.sessions.iter().flat_map(|s| &s.queue).all(|m| {
+            m.parts.iter().all(|p| match p {
+                Part::Text { .. } => true,
+                Part::Image { image, .. } => {
+                    matches!(m.source, MessageSource::Human) && inline(image)
+                }
+                _ => false,
+            }) && m
+                .goal_context
+                .as_ref()
+                .is_none_or(|g| g.images.iter().all(inline))
+        })
+    {
         return;
     }
-    let Some(sessions) = raw.get_mut("sessions").and_then(Value::as_array_mut) else { return };
-    if sessions.len() != resume.sessions.len() { return; }
+    let Some(sessions) = raw.get_mut("sessions").and_then(Value::as_array_mut) else {
+        return;
+    };
+    if sessions.len() != resume.sessions.len() {
+        return;
+    }
     for (s, session) in sessions.iter_mut().zip(&resume.sessions) {
-        let Some(queue) = s.get_mut("queue").and_then(Value::as_array_mut) else { continue };
-        if queue.len() != session.queue.len() { return; }
+        let Some(queue) = s.get_mut("queue").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        if queue.len() != session.queue.len() {
+            return;
+        }
         for (message, m) in queue.iter_mut().zip(&session.queue) {
-            let Some(obj) = message.as_object_mut() else { return };
+            let Some(obj) = message.as_object_mut() else {
+                return;
+            };
             if m.goal_context.is_none() && obj.get("goal_context").is_some_and(Value::is_null) {
                 obj.remove("goal_context");
             }
             if let Some(goal) = &m.goal_context
-                && let Some(images) = obj.get_mut("goal_context").and_then(|g| g.get_mut("images"))
+                && let Some(images) = obj
+                    .get_mut("goal_context")
+                    .and_then(|g| g.get_mut("images"))
                     .and_then(Value::as_array_mut)
             {
-                if images.len() != goal.images.len() { return; }
+                if images.len() != goal.images.len() {
+                    return;
+                }
                 for (raw, image) in images.iter_mut().zip(&goal.images) {
                     omit_inline_nulls(raw, image);
                 }
             }
-            let Some(parts) = obj.get_mut("parts").and_then(Value::as_array_mut) else { return };
-            if parts.len() != m.parts.len() { return; }
+            let Some(parts) = obj.get_mut("parts").and_then(Value::as_array_mut) else {
+                return;
+            };
+            if parts.len() != m.parts.len() {
+                return;
+            }
             for (raw, part) in parts.iter_mut().zip(&m.parts) {
                 if let Part::Image { image, .. } = part
                     && raw.get("type").and_then(Value::as_str) == Some("image")
@@ -1170,16 +1391,27 @@ fn normalize_legacy_nulls(raw: &mut serde_json::Value, resume: &UpdateResume) {
 impl Pair {
     fn validate(&self, now: i64, scope: &Scope, store: Option<&Store>) -> anyhow::Result<()> {
         if let Some(Seen { value: result, .. }) = &self.result {
-            ensure!(!result.from_version.trim().is_empty() && !result.to_version.trim().is_empty()
-                && result.created_at_ms <= now.saturating_add(MAX_FUTURE_SKEW_MS), SLOT_ERROR);
+            ensure!(
+                !result.from_version.trim().is_empty()
+                    && !result.to_version.trim().is_empty()
+                    && result.created_at_ms <= now.saturating_add(MAX_FUTURE_SKEW_MS),
+                SLOT_ERROR
+            );
         }
         if let Some(Seen { value: resume, .. }) = &self.resume {
-            ensure!(resume.created_at_ms <= now.saturating_add(MAX_FUTURE_SKEW_MS), SLOT_ERROR);
+            ensure!(
+                resume.created_at_ms <= now.saturating_add(MAX_FUTURE_SKEW_MS),
+                SLOT_ERROR
+            );
             let fresh = is_fresh(resume.created_at_ms, now);
             if let Some(Seen { value: result, .. }) = &self.result {
-                ensure!(result.from_version == resume.updated_from && result.to_version == resume.updated_to
-                    && result.created_at_ms >= resume.created_at_ms
-                    && (!fresh || is_fresh(result.created_at_ms, now)), SLOT_ERROR);
+                ensure!(
+                    result.from_version == resume.updated_from
+                        && result.to_version == resume.updated_to
+                        && result.created_at_ms >= resume.created_at_ms
+                        && (!fresh || is_fresh(result.created_at_ms, now)),
+                    SLOT_ERROR
+                );
             }
             // An expired reference is not automatically disposable, even
             // with a matching depot and a still-valid manifest.
@@ -1216,11 +1448,18 @@ struct PortableSlot {
 
 impl PortableSlot {
     fn open(state_dir: &Path, create: bool) -> anyhow::Result<Option<Self>> {
-        Self::open_inner(state_dir, create, #[cfg(test)] None)
+        Self::open_inner(
+            state_dir,
+            create,
+            #[cfg(test)]
+            None,
+        )
     }
 
     fn open_inner(
-        state_dir: &Path, create: bool, #[cfg(test)] step: Option<&Breakpoint>,
+        state_dir: &Path,
+        create: bool,
+        #[cfg(test)] step: Option<&Breakpoint>,
     ) -> anyhow::Result<Option<Self>> {
         match state_dir.symlink_metadata() {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -1233,7 +1472,10 @@ impl PortableSlot {
                     use std::os::unix::fs::DirBuilderExt;
                     builder.mode(0o700);
                 }
-                builder.recursive(true).create(state_dir).map_err(|_| anyhow::anyhow!(SLOT_ERROR))?;
+                builder
+                    .recursive(true)
+                    .create(state_dir)
+                    .map_err(|_| anyhow::anyhow!(SLOT_ERROR))?;
             }
             Ok(meta) if meta.is_dir() => {}
             _ => anyhow::bail!(SLOT_ERROR),
@@ -1252,27 +1494,48 @@ impl PortableSlot {
                 (Err(WouldBlock), true) => LockEvent::Expired(id),
                 _ => LockEvent::OtherError,
             };
-            if let Some(tx) = &tx && tx.send(event).is_err() { lost.set(true); }
+            if let Some(tx) = &tx
+                && tx.send(event).is_err()
+            {
+                lost.set(true);
+            }
         };
         #[cfg(test)]
         let witness = tx.is_some().then_some(&report as &dyn Fn(_, &_, _));
-        let held = dir.slot_lock(#[cfg(test)] witness);
+        let held = dir.slot_lock(
+            #[cfg(test)]
+            witness,
+        );
         #[cfg(test)]
         if let Some(step) = step {
-            if lost.get() { step.proof(LockProof::Lost); }
+            if lost.get() {
+                step.proof(LockProof::Lost);
+            }
             step.proof(match &held {
                 Ok(file) => LockProof::Verified(file.test_id()),
                 Err(error) => LockProof::Failed(*error),
             });
         }
         let lock = slot(held)?;
-        let this = Self { dir, lock, published: Progress::Empty, #[cfg(test)] step: Arc::default() };
-        this.clear_fences_inner(#[cfg(test)] step)?;
+        let this = Self {
+            dir,
+            lock,
+            published: Progress::Empty,
+            #[cfg(test)]
+            step: Arc::default(),
+        };
+        this.clear_fences_inner(
+            #[cfg(test)]
+            step,
+        )?;
         Ok(Some(this))
     }
 
     fn scope(&self) -> Scope {
-        Scope { directory: self.dir.id(), attempt: None }
+        Scope {
+            directory: self.dir.id(),
+            attempt: None,
+        }
     }
 
     fn get(&self, name: &str) -> anyhow::Result<Option<StateFile>> {
@@ -1281,7 +1544,10 @@ impl PortableSlot {
     }
 
     fn clear_fences(&self) -> anyhow::Result<()> {
-        self.clear_fences_inner(#[cfg(test)] None)
+        self.clear_fences_inner(
+            #[cfg(test)]
+            None,
+        )
     }
 
     fn clear_fences_inner(&self, #[cfg(test)] step: Option<&Breakpoint>) -> anyhow::Result<()> {
@@ -1323,7 +1589,9 @@ impl PortableSlot {
         self.published = Progress::Pending { file, digest };
         #[cfg(test)]
         self.step.hit(Step::Pending)?;
-        let Progress::Pending { file, .. } = &self.published else { unreachable!() };
+        let Progress::Pending { file, .. } = &self.published else {
+            unreachable!()
+        };
         let pending_digest = Sha256::digest(digest).into();
         let resume = match self.dir.publish_slot(RESUME_FILE, &bytes, || {
             file.verify_bytes(32, &pending_digest)?;
@@ -1336,9 +1604,16 @@ impl PortableSlot {
                 anyhow::bail!(SLOT_ERROR)
             }
         };
-        let Progress::Pending { file: pending, .. } = std::mem::replace(&mut self.published, Progress::Unknown)
-            else { unreachable!() };
-        self.published = Progress::Pair(Published { pending, resume, digest });
+        let Progress::Pending { file: pending, .. } =
+            std::mem::replace(&mut self.published, Progress::Unknown)
+        else {
+            unreachable!()
+        };
+        self.published = Progress::Pair(Published {
+            pending,
+            resume,
+            digest,
+        });
         if self.verify_published().is_err() {
             self.published = Progress::Unknown;
             anyhow::bail!(SLOT_ERROR);
@@ -1347,7 +1622,9 @@ impl PortableSlot {
     }
 
     fn verify_published(&self) -> anyhow::Result<()> {
-        let Progress::Pair(p) = &self.published else { anyhow::bail!(SLOT_ERROR) };
+        let Progress::Pair(p) = &self.published else {
+            anyhow::bail!(SLOT_ERROR)
+        };
         slot(p.resume.verify_bytes(MAX_RESUME, &p.digest))?;
         slot(p.pending.verify_bytes(32, &Sha256::digest(p.digest).into()))?;
         self.absent(&[RESULT_FILE, CLAIMED_FILE])
@@ -1360,7 +1637,11 @@ impl PortableSlot {
             Progress::Empty => return Ok(()),
             Progress::Unknown => anyhow::bail!(SLOT_ERROR),
             Progress::Pending { file, digest } => (file, digest),
-            Progress::Pair(Published { pending, resume, digest }) => {
+            Progress::Pair(Published {
+                pending,
+                resume,
+                digest,
+            }) => {
                 slot(resume.remove_seen(MAX_RESUME, &digest, || {
                     pending.verify_bytes(32, &Sha256::digest(digest).into())?;
                     guard(self.absent(&[RESULT_FILE, CLAIMED_FILE]))
@@ -1380,27 +1661,43 @@ impl PortableSlot {
             self.published = Progress::Unknown;
             anyhow::bail!(SLOT_ERROR);
         }
-        let Progress::Pair(p) = std::mem::replace(&mut self.published, Progress::Unknown)
-            else { anyhow::bail!(SLOT_ERROR) };
-        slot(p.pending.remove_seen(32, &Sha256::digest(p.digest).into(), || {
-            p.resume.verify_bytes(MAX_RESUME, &p.digest)?;
-            guard(self.absent(&[RESULT_FILE, CLAIMED_FILE]))
-        }))?;
+        let Progress::Pair(p) = std::mem::replace(&mut self.published, Progress::Unknown) else {
+            anyhow::bail!(SLOT_ERROR)
+        };
+        slot(
+            p.pending
+                .remove_seen(32, &Sha256::digest(p.digest).into(), || {
+                    p.resume.verify_bytes(MAX_RESUME, &p.digest)?;
+                    guard(self.absent(&[RESULT_FILE, CLAIMED_FILE]))
+                }),
+        )?;
         slot(p.resume.verify_bytes(MAX_RESUME, &p.digest))?;
         self.absent(&[PENDING_FILE, RESULT_FILE, CLAIMED_FILE])
     }
 
-    fn observe<T: serde::de::DeserializeOwned + Serialize>(&self, name: &str,
-        normalize: impl FnOnce(&mut serde_json::Value, &T)) -> anyhow::Result<Option<Seen<T>>> {
-        let Some(file) = self.get(name)? else { return Ok(None) };
+    fn observe<T: serde::de::DeserializeOwned + Serialize>(
+        &self,
+        name: &str,
+        normalize: impl FnOnce(&mut serde_json::Value, &T),
+    ) -> anyhow::Result<Option<Seen<T>>> {
+        let Some(file) = self.get(name)? else {
+            return Ok(None);
+        };
         let bytes = slot(file.read(MAX_RESUME))?;
         let digest = Sha256::digest(&bytes).into();
         let value: T = serde_json::from_slice(&bytes).map_err(|_| anyhow::anyhow!(SLOT_ERROR))?;
         let mut raw = serde_json::from_slice(&bytes).map_err(|_| anyhow::anyhow!(SLOT_ERROR))?;
         drop(bytes);
         normalize(&mut raw, &value);
-        ensure!(known_fields(&raw, &serde_json::to_value(&value)?), SLOT_ERROR);
-        Ok(Some(Seen { file, value, digest }))
+        ensure!(
+            known_fields(&raw, &serde_json::to_value(&value)?),
+            SLOT_ERROR
+        );
+        Ok(Some(Seen {
+            file,
+            value,
+            digest,
+        }))
     }
 
     fn snapshot(&self) -> anyhow::Result<Pair> {
@@ -1408,7 +1705,10 @@ impl PortableSlot {
         let result = self.observe(RESULT_FILE, |_, _| {})?;
         let resume = self.observe(RESUME_FILE, normalize_legacy_nulls)?;
         #[cfg(test)]
-        self.step.proof(LockProof::Snapshot(resume.as_ref().map(|s| s.file.test_id()), result.is_some()));
+        self.step.proof(LockProof::Snapshot(
+            resume.as_ref().map(|s| s.file.test_id()),
+            result.is_some(),
+        ));
         #[cfg(test)]
         self.step.hit(Step::Observed)?;
         Ok(Pair { resume, result })
@@ -1424,7 +1724,12 @@ impl PortableSlot {
         }
     }
 
-    fn claim(&mut self, now: i64, store: Option<&Store>, owner: &RestoreOwner) -> anyhow::Result<Delivery> {
+    fn claim(
+        &mut self,
+        now: i64,
+        store: Option<&Store>,
+        owner: &RestoreOwner,
+    ) -> anyhow::Result<Delivery> {
         let pair = self.snapshot()?;
         pair.validate(now, &self.scope(), store)?;
         #[cfg(test)]
@@ -1436,9 +1741,13 @@ impl PortableSlot {
         self.consume_seen(pair, now, Some(owner), clock)
     }
 
-    fn consume_seen(&mut self, pair: Pair, now: i64, owner: Option<&RestoreOwner>,
-        clock: impl Fn() -> i64) -> anyhow::Result<Delivery>
-    {
+    fn consume_seen(
+        &mut self,
+        pair: Pair,
+        now: i64,
+        owner: Option<&RestoreOwner>,
+        clock: impl Fn() -> i64,
+    ) -> anyhow::Result<Delivery> {
         let Pair { mut resume, result } = pair;
         let created = resume.as_ref().map(|s| s.value.created_at_ms);
         let reported = result.as_ref().map(|s| s.value.created_at_ms);
@@ -1446,11 +1755,16 @@ impl PortableSlot {
         let report = reported.is_some_and(|t| is_fresh(t, now));
         // Never change from delivery to cleanup (or vice versa) mid-claim.
         let current = || -> anyhow::Result<()> {
-            if let Some(owner) = owner { owner.check()?; }
+            if let Some(owner) = owner {
+                owner.check()?;
+            }
             let at = clock();
             for (time, expected) in [(created, fresh), (reported, report)] {
                 if let Some(t) = time {
-                    ensure!(t <= at.saturating_add(MAX_FUTURE_SKEW_MS) && is_fresh(t, at) == expected, SLOT_ERROR);
+                    ensure!(
+                        t <= at.saturating_add(MAX_FUTURE_SKEW_MS) && is_fresh(t, at) == expected,
+                        SLOT_ERROR
+                    );
                 }
             }
             Ok(())
@@ -1459,25 +1773,35 @@ impl PortableSlot {
         self.check_name(RESULT_FILE, result.as_ref())?;
         self.check_name(RESUME_FILE, resume.as_ref())?;
         current()?;
-        if let Some(owner) = owner && (resume.is_some() || result.is_some()) {
+        if let Some(owner) = owner
+            && (resume.is_some() || result.is_some())
+        {
             owner.remember(Incoming::Portable {
                 resume: resume.as_ref().map(|a| Arc::new(a.value.clone())),
                 feedback: result.as_ref().map(|r| Arc::new(r.value.clone())),
             })?;
         }
         let issue = || {
-            if let Some(owner) = owner { owner.mark_issued(); }
+            if let Some(owner) = owner {
+                owner.mark_issued();
+            }
         };
         if let Some(mut seen) = resume.take() {
             #[cfg(test)]
             self.step.hit(Step::BeforeRename)?;
             #[cfg(test)]
             self.step.bind(&mut seen.file, SlotOp::Rename);
-            seen.file = slot(seen.file.claim_seen(CLAIMED_FILE, MAX_RESUME, &seen.digest, || {
-                guard(self.check_name(RESULT_FILE, result.as_ref()))?;
-                guard(self.clear_fences())?;
-                guard(current())
-            }, issue))?;
+            seen.file = slot(seen.file.claim_seen(
+                CLAIMED_FILE,
+                MAX_RESUME,
+                &seen.digest,
+                || {
+                    guard(self.check_name(RESULT_FILE, result.as_ref()))?;
+                    guard(self.clear_fences())?;
+                    guard(current())
+                },
+                issue,
+            ))?;
             resume = Some(seen);
             #[cfg(test)]
             self.step.hit(Step::Renamed)?;
@@ -1494,11 +1818,16 @@ impl PortableSlot {
                 self.step.bind(&mut seen.file, SlotOp::Feedback);
                 seen
             };
-            slot(seen.file.remove_seen_marked(MAX_RESUME, &seen.digest, || {
-                guard(self.check_name(CLAIMED_FILE, resume.as_ref()))?;
-                guard(self.absent(&[RESUME_FILE, PENDING_FILE]))?;
-                guard(current())
-            }, issue))?;
+            slot(seen.file.remove_seen_marked(
+                MAX_RESUME,
+                &seen.digest,
+                || {
+                    guard(self.check_name(CLAIMED_FILE, resume.as_ref()))?;
+                    guard(self.absent(&[RESUME_FILE, PENDING_FILE]))?;
+                    guard(current())
+                },
+                issue,
+            ))?;
             #[cfg(test)]
             self.step.hit(Step::FeedbackRemoved)?;
             report.then_some(seen.value)
@@ -1513,10 +1842,15 @@ impl PortableSlot {
                 self.step.bind(&mut seen.file, SlotOp::Claimed);
                 seen
             };
-            slot(seen.file.remove_seen_marked(MAX_RESUME, &seen.digest, || {
-                guard(self.absent(&[RESUME_FILE, RESULT_FILE, PENDING_FILE]))?;
-                guard(current())
-            }, issue))?;
+            slot(seen.file.remove_seen_marked(
+                MAX_RESUME,
+                &seen.digest,
+                || {
+                    guard(self.absent(&[RESUME_FILE, RESULT_FILE, PENDING_FILE]))?;
+                    guard(current())
+                },
+                issue,
+            ))?;
             #[cfg(test)]
             self.step.hit(Step::Removed)?;
             fresh.then_some(seen.value)
@@ -1526,14 +1860,22 @@ impl PortableSlot {
         self.clear_fences()?;
         self.absent(&[RESUME_FILE, RESULT_FILE])?;
         current()?;
-        Ok((payload.map(|resume| Claimed {
-            resume, scope: self.scope(),
-            #[cfg(test)]
-            step: self.step.clone(),
-        }), feedback))
+        Ok((
+            payload.map(|resume| Claimed {
+                resume,
+                scope: self.scope(),
+                #[cfg(test)]
+                step: self.step.clone(),
+            }),
+            feedback,
+        ))
     }
 
-    fn take_resume(&mut self, clock: impl Fn() -> i64, store: Option<&Store>) -> anyhow::Result<Option<Claimed>> {
+    fn take_resume(
+        &mut self,
+        clock: impl Fn() -> i64,
+        store: Option<&Store>,
+    ) -> anyhow::Result<Option<Claimed>> {
         let pair = self.snapshot()?;
         ensure!(pair.result.is_none(), SLOT_ERROR);
         let now = clock();
@@ -1556,7 +1898,9 @@ pub fn write_result(state_dir: &Path, result: &UpdateResultFile) -> anyhow::Resu
     let held = PortableSlot::open(state_dir, true)?.context(SLOT_ERROR)?;
     let data = serde_json::to_vec(result)?;
     ensure!(data.len() as u64 <= MAX_RESUME, SLOT_ERROR);
-    let file = held.dir.publish_slot(RESULT_FILE, &data, || guard(held.clear_fences()))
+    let file = held
+        .dir
+        .publish_slot(RESULT_FILE, &data, || guard(held.clear_fences()))
         .map_err(|_| anyhow::anyhow!(SLOT_ERROR))?;
     slot(file.verify_bytes(MAX_RESUME, &Sha256::digest(data).into()))?;
     held.clear_fences()
@@ -1570,8 +1914,14 @@ fn is_fresh(created_at_ms: i64, now_ms: i64) -> bool {
 }
 
 #[cfg(test)]
-fn claim_portable(state_dir: &Path, now: i64, store: Option<&Store>) -> anyhow::Result<Option<Claimed>> {
-    let Some(mut slot) = PortableSlot::open(state_dir, false)? else { return Ok(None) };
+fn claim_portable(
+    state_dir: &Path,
+    now: i64,
+    store: Option<&Store>,
+) -> anyhow::Result<Option<Claimed>> {
+    let Some(mut slot) = PortableSlot::open(state_dir, false)? else {
+        return Ok(None);
+    };
     slot.take_resume(|| now, store)
 }
 
@@ -1608,7 +1958,9 @@ pub(crate) fn consume_result_at(state_dir: &Path, now_ms: i64) -> Option<UpdateR
 
 fn consume_result_with(state_dir: &Path, clock: impl Fn() -> i64) -> Option<UpdateResultFile> {
     let consume = || -> anyhow::Result<Option<UpdateResultFile>> {
-        let Some(mut slot) = PortableSlot::open(state_dir, false)? else { return Ok(None) };
+        let Some(mut slot) = PortableSlot::open(state_dir, false)? else {
+            return Ok(None);
+        };
         let pair = slot.snapshot()?;
         ensure!(pair.resume.is_none(), SLOT_ERROR);
         let now = clock();
@@ -1662,9 +2014,18 @@ fn settle_pending_update_tool(
     (ToolState::Error, ref_tools::ToolOutput::err(text))
 }
 
-fn queue_start(hub: &Hub, s: &Arc<Session>, st: &SessionState, entry: &SuspendedSession) -> Result<usize, String> {
-    if !current(hub, s, st) || st.run.is_some() || st.handoff_queue.is_some()
-        || st.text_base.conflicted() || hub.shutdown.is_cancelled() || !st.queue.is_empty()
+fn queue_start(
+    hub: &Hub,
+    s: &Arc<Session>,
+    st: &SessionState,
+    entry: &SuspendedSession,
+) -> Result<usize, String> {
+    if !current(hub, s, st)
+        || st.run.is_some()
+        || st.handoff_queue.is_some()
+        || st.text_base.conflicted()
+        || hub.shutdown.is_cancelled()
+        || !st.queue.is_empty()
     {
         return Err(SLOT_ERROR.into());
     }
@@ -1676,8 +2037,11 @@ fn queue_start(hub: &Hub, s: &Arc<Session>, st: &SessionState, entry: &Suspended
     let Some(first) = st.messages.iter().position(|m| ids.contains(&m.id)) else {
         return Ok(len);
     };
-    let exact = len - first == entry.queue.len() && st.messages[first..].iter().zip(&entry.queue)
-        .all(|(m, q)| crate::session::same_handoff_message(m, q));
+    let exact = len - first == entry.queue.len()
+        && st.messages[first..]
+            .iter()
+            .zip(&entry.queue)
+            .all(|(m, q)| crate::session::same_handoff_message(m, q));
     if !exact || first < st.writable_from().ok_or(SLOT_ERROR)? {
         return Err(SLOT_ERROR.into());
     }
@@ -1687,18 +2051,31 @@ fn queue_start(hub: &Hub, s: &Arc<Session>, st: &SessionState, entry: &Suspended
 // One snapshot for all inbound names of this member. Neither queue order
 // nor the caller's message ID can be recovered from individual first hits.
 async fn check_queue_prefix(
-    hub: &Arc<Hub>, sid: &str, window: u64, entry: &SuspendedSession, pt: Option<&PendingUpdateTool>,
+    hub: &Arc<Hub>,
+    sid: &str,
+    window: u64,
+    entry: &SuspendedSession,
+    pt: Option<&PendingUpdateTool>,
 ) -> Result<(), String> {
     if sid != entry.id || pt.is_some_and(|tool| tool.session_id != sid) {
         return Err(SLOT_ERROR.into());
     }
-    let ids: Vec<_> = entry.queue.iter().map(|m| m.id.clone())
-        .chain(pt.map(|tool| tool.message_id.clone())).collect();
+    let ids: Vec<_> = entry
+        .queue
+        .iter()
+        .map(|m| m.id.clone())
+        .chain(pt.map(|tool| tool.message_id.clone()))
+        .collect();
     #[cfg(test)]
     let probe = hub.update.claim_step.clone();
     let check = move |store: &Store, sid: &str, ids: Vec<String>| {
         #[cfg(test)]
-        probe.record(PrefixTrace::Lookup { sid: sid.into(), window, ids: ids.clone(), batch: true });
+        probe.record(PrefixTrace::Lookup {
+            sid: sid.into(),
+            window,
+            ids: ids.clone(),
+            batch: true,
+        });
         let result = store.check_prefix(sid, window, ids);
         #[cfg(test)]
         probe.record(PrefixTrace::Returned(result.is_ok()));
@@ -1716,7 +2093,9 @@ async fn check_queue_prefix(
         #[cfg(test)]
         worker.hit(Step::PrefixWorker).map_err(|_| SLOT_ERROR)?;
         check(&store, &sid, ids)
-    }).await.map_err(|_| {
+    })
+    .await
+    .map_err(|_| {
         #[cfg(test)]
         hub.update.claim_step.record(PrefixTrace::JoinFailed);
         SLOT_ERROR.to_owned()
@@ -1737,7 +2116,9 @@ struct QueueCheck<'a> {
 }
 
 async fn preflight_session<'a>(
-    hub: &Arc<Hub>, entry: &'a SuspendedSession, pt: Option<&'a PendingUpdateTool>,
+    hub: &Arc<Hub>,
+    entry: &'a SuspendedSession,
+    pt: Option<&'a PendingUpdateTool>,
 ) -> Result<QueueCheck<'a>, String> {
     let session = if pt.is_some() {
         crate::ops::load_update_caller(hub, &entry.id).await?
@@ -1755,15 +2136,28 @@ async fn preflight_session<'a>(
             _ => None,
         });
         QueueCheck {
-            session: session.clone(), base: st.text_base.clone(), window: st.window_start_seq,
-            last: st.last_run_id, len: st.messages.len(), first, entry, pt, caller_index,
+            session: session.clone(),
+            base: st.text_base.clone(),
+            window: st.window_start_seq,
+            last: st.last_run_id,
+            len: st.messages.len(),
+            first,
+            entry,
+            pt,
+            caller_index,
         }
     };
     #[cfg(test)]
-    hub.update.claim_step.hit(Step::WindowTaken).map_err(|_| SLOT_ERROR)?;
+    hub.update
+        .claim_step
+        .hit(Step::WindowTaken)
+        .map_err(|_| SLOT_ERROR)?;
     check_queue_prefix(hub, &session.id, checked.window, entry, pt).await?;
     #[cfg(test)]
-    hub.update.claim_step.hit(Step::PrefixReturned).map_err(|_| SLOT_ERROR)?;
+    hub.update
+        .claim_step
+        .hit(Step::PrefixReturned)
+        .map_err(|_| SLOT_ERROR)?;
     checked_start(hub, &checked, &session.lock())?;
     Ok(checked)
 }
@@ -1772,11 +2166,18 @@ async fn preflight_session<'a>(
 fn checked_start(hub: &Hub, checked: &QueueCheck<'_>, st: &SessionState) -> Result<usize, String> {
     let session = &checked.session;
     let entry = checked.entry;
-    if session.id != entry.id || st.info.id != entry.id || !current(hub, session, st)
-        || !hub.loadable_session(&entry.id).is_ok_and(|s| s.is_some_and(|s| Arc::ptr_eq(&s, session)))
-        || !Arc::ptr_eq(&checked.base, &st.text_base) || st.window_start_seq != checked.window
-        || st.last_run_id != checked.last || st.messages.len() != checked.len
-        || checked.window < checked.base.id_floor() || entry.queue.iter().any(|m| checked.base.ambiguous(&m.id))
+    if session.id != entry.id
+        || st.info.id != entry.id
+        || !current(hub, session, st)
+        || !hub
+            .loadable_session(&entry.id)
+            .is_ok_and(|s| s.is_some_and(|s| Arc::ptr_eq(&s, session)))
+        || !Arc::ptr_eq(&checked.base, &st.text_base)
+        || st.window_start_seq != checked.window
+        || st.last_run_id != checked.last
+        || st.messages.len() != checked.len
+        || checked.window < checked.base.id_floor()
+        || entry.queue.iter().any(|m| checked.base.ambiguous(&m.id))
     {
         return Err(SLOT_ERROR.into());
     }
@@ -1787,7 +2188,8 @@ fn checked_start(hub: &Hub, checked: &QueueCheck<'_>, st: &SessionState) -> Resu
     }
     if let Some(tool) = checked.pt {
         let i = checked.caller_index.ok_or(SLOT_ERROR)?;
-        if tool.session_id != entry.id || i < writable
+        if tool.session_id != entry.id
+            || i < writable
             || st.unique_mid(&tool.message_id) != Some(crate::session::MidLocation::Message(i))
             || !pending_matches(st, tool, true)
         {
@@ -1797,8 +2199,10 @@ fn checked_start(hub: &Hub, checked: &QueueCheck<'_>, st: &SessionState) -> Resu
     Ok(first)
 }
 
-fn install_queue<'a>(hub: &Arc<Hub>, checked: &'a QueueCheck<'_>)
-    -> Result<std::sync::MutexGuard<'a, SessionState>, String> {
+fn install_queue<'a>(
+    hub: &Arc<Hub>,
+    checked: &'a QueueCheck<'_>,
+) -> Result<std::sync::MutexGuard<'a, SessionState>, String> {
     let session = &checked.session;
     let entry = checked.entry;
     let mut st = session.lock();
@@ -1811,8 +2215,12 @@ fn install_queue<'a>(hub: &Arc<Hub>, checked: &'a QueueCheck<'_>)
     Ok(st)
 }
 
-fn install_claim(hub: &Arc<Hub>, checked: &QueueCheck<'_>, success: bool, error: Option<&str>)
-    -> anyhow::Result<Option<crate::store::SaveWait>> {
+fn install_claim(
+    hub: &Arc<Hub>,
+    checked: &QueueCheck<'_>,
+    success: bool,
+    error: Option<&str>,
+) -> anyhow::Result<Option<crate::store::SaveWait>> {
     let mut st = install_queue(hub, checked).map_err(|_| anyhow::anyhow!(SLOT_ERROR))?;
     if let Some(pt) = checked.pt {
         // checked_start verified this writable tool slot under the same lock.
@@ -1830,10 +2238,13 @@ fn install_claim(hub: &Arc<Hub>, checked: &QueueCheck<'_>, success: bool, error:
     Ok(Some(wait))
 }
 
-pub(crate) async fn load_suspended(hub: &Arc<Hub>, entry: SuspendedSession)
-    -> Result<(Arc<Session>, ResumeKind), String> {
+pub(crate) async fn load_suspended(
+    hub: &Arc<Hub>,
+    entry: SuspendedSession,
+) -> Result<(Arc<Session>, ResumeKind), String> {
     // The last-open path carries no capability. Attachment queues require Claimed.
-    if hub.shutdown.is_cancelled() || !hub.update.last_open_allowed()
+    if hub.shutdown.is_cancelled()
+        || !hub.update.last_open_allowed()
         || !entry.queue.iter().all(attachments::valid_import)
     {
         return Err(SLOT_ERROR.into());
@@ -1902,7 +2313,10 @@ enum Incoming {
         feedback: Option<Arc<UpdateResultFile>>,
     },
     #[cfg(windows)]
-    Managed { resume: Arc<UpdateResume>, feedback: Arc<ManagedResult> },
+    Managed {
+        resume: Arc<UpdateResume>,
+        feedback: Arc<ManagedResult>,
+    },
 }
 
 impl Incoming {
@@ -1910,8 +2324,10 @@ impl Incoming {
         match self {
             Self::Portable { resume, feedback } => resume.is_some() || feedback.is_some(),
             #[cfg(windows)]
-            Self::Managed { resume, feedback } => feedback.from_version == resume.updated_from
-                && feedback.to_version == resume.updated_to,
+            Self::Managed { resume, feedback } => {
+                feedback.from_version == resume.updated_from
+                    && feedback.to_version == resume.updated_to
+            }
         }
     }
 }
@@ -1936,7 +2352,8 @@ struct RestoreOwner {
 
 impl RestoreOwner {
     fn blocked(hub: &Hub) -> bool {
-        hub.shutdown.is_cancelled() || hub.update.departing.load(Ordering::Acquire)
+        hub.shutdown.is_cancelled()
+            || hub.update.departing.load(Ordering::Acquire)
             || hub.update.quarantined.load(Ordering::Acquire)
     }
 
@@ -1944,7 +2361,9 @@ impl RestoreOwner {
         let update = &hub.update;
         let epoch = {
             let state = lock(&update.state);
-            if Self::blocked(hub) { return Admission::Blocked; }
+            if Self::blocked(hub) {
+                return Admission::Blocked;
+            }
             if state.restore_id.is_some() || state.restore_tail.strong_count() != 0 {
                 return Admission::Other;
             }
@@ -1954,15 +2373,22 @@ impl RestoreOwner {
         Self::admit(hub, epoch, edit)
     }
 
-    fn admit(hub: &Arc<Hub>, epoch: Arc<()>, edit: Option<tokio::sync::OwnedRwLockWriteGuard<()>>) -> Admission {
+    fn admit(
+        hub: &Arc<Hub>,
+        epoch: Arc<()>,
+        edit: Option<tokio::sync::OwnedRwLockWriteGuard<()>>,
+    ) -> Admission {
         let update = &hub.update;
         let occupied = lock(&update.recovery).is_some();
         let id = Arc::new(());
         let tail = Arc::new(());
         {
             let mut state = lock(&update.state);
-            if Self::blocked(hub) { return Admission::Blocked; }
-            if state.restore_id.is_some() || state.restore_tail.strong_count() != 0
+            if Self::blocked(hub) {
+                return Admission::Blocked;
+            }
+            if state.restore_id.is_some()
+                || state.restore_tail.strong_count() != 0
                 || !Arc::ptr_eq(&epoch, &state.restore_epoch)
             {
                 return Admission::Other;
@@ -1973,7 +2399,8 @@ impl RestoreOwner {
             }
             // A managed startup preset is not an owner. Only a real task
             // or a failed ticket acquisition prevents this generation.
-            if edit.is_none() || super::UpdateManager::is_busy_phase(state.phase)
+            if edit.is_none()
+                || super::UpdateManager::is_busy_phase(state.phase)
                 || state.phase == ref_proto::UpdatePhase::Checking
             {
                 state.restore_notice = Some(RestoreNotice::Missed);
@@ -1987,8 +2414,12 @@ impl RestoreOwner {
         let recovery = Arc::new(Recovery::default());
         *lock(&update.recovery) = Some(recovery.clone());
         Admission::Owner(Arc::new(Self {
-            hub: hub.clone(), _edit: Arc::new(edit.expect("admitted with write ticket")),
-            _tail: tail, recovery, id, settled: AtomicBool::new(false),
+            hub: hub.clone(),
+            _edit: Arc::new(edit.expect("admitted with write ticket")),
+            _tail: tail,
+            recovery,
+            id,
+            settled: AtomicBool::new(false),
         }))
     }
 
@@ -1999,11 +2430,28 @@ impl RestoreOwner {
 
     fn check(&self) -> anyhow::Result<()> {
         let update = &self.hub.update;
-        ensure!(!self.hub.shutdown.is_cancelled() && !update.quarantined.load(Ordering::Acquire)
-            && !update.departing.load(Ordering::Acquire) && !self.settled.load(Ordering::Acquire), SLOT_ERROR);
-        ensure!(lock(&update.recovery).as_ref().is_some_and(|r| Arc::ptr_eq(r, &self.recovery)), SLOT_ERROR);
+        ensure!(
+            !self.hub.shutdown.is_cancelled()
+                && !update.quarantined.load(Ordering::Acquire)
+                && !update.departing.load(Ordering::Acquire)
+                && !self.settled.load(Ordering::Acquire),
+            SLOT_ERROR
+        );
+        ensure!(
+            lock(&update.recovery)
+                .as_ref()
+                .is_some_and(|r| Arc::ptr_eq(r, &self.recovery)),
+            SLOT_ERROR
+        );
         let state = lock(&update.state);
-        ensure!(state.restoring && state.restore_id.as_ref().is_some_and(|id| Arc::ptr_eq(id, &self.id)), SLOT_ERROR);
+        ensure!(
+            state.restoring
+                && state
+                    .restore_id
+                    .as_ref()
+                    .is_some_and(|id| Arc::ptr_eq(id, &self.id)),
+            SLOT_ERROR
+        );
         Ok(())
     }
 
@@ -2033,13 +2481,21 @@ impl RestoreOwner {
             update.quarantined.store(true, Ordering::Release);
         }
         // The write ticket is still exclusive. No other flight can take either slot.
-        if !lock(&update.recovery).as_ref().is_some_and(|r| Arc::ptr_eq(r, &self.recovery)) {
+        if !lock(&update.recovery)
+            .as_ref()
+            .is_some_and(|r| Arc::ptr_eq(r, &self.recovery))
+        {
             update.quarantined.store(true, Ordering::Release);
             return;
         }
         {
             let mut state = lock(&update.state);
-            if !state.restoring || !state.restore_id.as_ref().is_some_and(|id| Arc::ptr_eq(id, &self.id)) {
+            if !state.restoring
+                || !state
+                    .restore_id
+                    .as_ref()
+                    .is_some_and(|id| Arc::ptr_eq(id, &self.id))
+            {
                 update.quarantined.store(true, Ordering::Release);
                 return;
             }
@@ -2089,7 +2545,10 @@ pub async fn restore_after_update(hub: &Arc<Hub>) {
     if tokio::spawn(async move {
         let complete = restore_owned(owner.clone()).await.is_ok();
         owner.finish(complete);
-    }).await.is_err() {
+    })
+    .await
+    .is_err()
+    {
         tracing::error!("update restore task did not complete");
     }
 }
@@ -2113,10 +2572,17 @@ async fn restore_owned(owner: Arc<RestoreOwner>) -> anyhow::Result<()> {
     let held = owner.clone();
     let (claim, update_err) = tokio::task::spawn_blocking(move || {
         held.check()?;
-        match PortableSlot::open_inner(&dir, false, #[cfg(test)] Some(&held.hub.update.claim_step))? {
+        match PortableSlot::open_inner(
+            &dir,
+            false,
+            #[cfg(test)]
+            Some(&held.hub.update.claim_step),
+        )? {
             Some(mut slot) => {
                 #[cfg(test)]
-                { slot.step = held.hub.update.claim_step.clone(); }
+                {
+                    slot.step = held.hub.update.claim_step.clone();
+                }
                 #[cfg(test)]
                 let now = slot.step.now();
                 #[cfg(not(test))]
@@ -2125,7 +2591,9 @@ async fn restore_owned(owner: Arc<RestoreOwner>) -> anyhow::Result<()> {
             }
             None => Ok((None, None)),
         }
-    }).await.map_err(|e| owner.worker_failed(e))??;
+    })
+    .await
+    .map_err(|e| owner.worker_failed(e))??;
     owner.check()?;
     let error_text = update_err.as_ref().map(|r| r.error.clone());
     let had_error = if let Some(res) = update_err {
@@ -2146,7 +2614,11 @@ async fn restore_owned(owner: Arc<RestoreOwner>) -> anyhow::Result<()> {
 }
 
 #[cfg(windows)]
-async fn restore_managed(flight: &Arc<RestoreOwner>, dir: &Path, last: &Outcome) -> anyhow::Result<()> {
+async fn restore_managed(
+    flight: &Arc<RestoreOwner>,
+    dir: &Path,
+    last: &Outcome,
+) -> anyhow::Result<()> {
     let hub = &flight.hub;
     let owner = hub
         .update
@@ -2159,17 +2631,32 @@ async fn restore_managed(flight: &Arc<RestoreOwner>, dir: &Path, last: &Outcome)
     let runtime = tokio::runtime::Handle::current();
     let Some((resume, result)) = tokio::task::spawn_blocking(move || {
         held.check()?;
-        runtime.block_on(claim_managed(&directory, &owner, &outcome, Some(&store), &held))
-    }).await.map_err(|e| flight.worker_failed(e))?? else {
+        runtime.block_on(claim_managed(
+            &directory,
+            &owner,
+            &outcome,
+            Some(&store),
+            &held,
+        ))
+    })
+    .await
+    .map_err(|e| flight.worker_failed(e))??
+    else {
         return Ok(());
     };
     flight.check()?;
-    let success = restart_succeeded(last, &result, ref_proto::APP_VERSION, &resume.resume.updated_to);
+    let success = restart_succeeded(
+        last,
+        &result,
+        ref_proto::APP_VERSION,
+        &resume.resume.updated_to,
+    );
     let error = if success {
         None
     } else {
         let message = result
-            .error.clone()
+            .error
+            .clone()
             .unwrap_or_else(|| "Automatic restart not confirmed for this instance".into());
         hub.update.set_post_update_error(message.clone());
         Some(message)
@@ -2200,7 +2687,8 @@ async fn restore_sessions(
     // changing any member, then check again at each actual installation.
     for checked in &loaded {
         owner.check()?;
-        checked_start(hub, checked, &checked.session.lock()).map_err(|_| anyhow::anyhow!(SLOT_ERROR))?;
+        checked_start(hub, checked, &checked.session.lock())
+            .map_err(|_| anyhow::anyhow!(SLOT_ERROR))?;
     }
     let mut receipts = Vec::new();
     for (_index, checked) in (0..).zip(&loaded) {
@@ -2217,9 +2705,15 @@ async fn restore_sessions(
     if !receipts.is_empty() {
         let committed = tokio::task::spawn_blocking(move || {
             let deadline = std::time::Instant::now() + crate::ops::SESSION_STOP_WAIT;
-            receipts.into_iter().all(|wait| matches!(wait.wait(deadline.saturating_duration_since(std::time::Instant::now())),
-                Ok(crate::store::SaveResult::Committed)))
-        }).await.context(SLOT_ERROR)?;
+            receipts.into_iter().all(|wait| {
+                matches!(
+                    wait.wait(deadline.saturating_duration_since(std::time::Instant::now())),
+                    Ok(crate::store::SaveResult::Committed)
+                )
+            })
+        })
+        .await
+        .context(SLOT_ERROR)?;
         ensure!(committed, SLOT_ERROR);
     }
     for (_index, checked) in (0..).zip(loaded) {
@@ -2232,15 +2726,33 @@ async fn restore_sessions(
             let part = {
                 let st = session.lock();
                 let index = checked.caller_index.context(SLOT_ERROR)?;
-                let message = st.messages.get(index).filter(|m| m.id == pt.message_id).context(SLOT_ERROR)?;
-                message.parts.get(pt.part_index).context(SLOT_ERROR)?.clone()
+                let message = st
+                    .messages
+                    .get(index)
+                    .filter(|m| m.id == pt.message_id)
+                    .context(SLOT_ERROR)?;
+                message
+                    .parts
+                    .get(pt.part_index)
+                    .context(SLOT_ERROR)?
+                    .clone()
             };
-            hub.emit(&session.id, ref_proto::SessionEvent::Part {
-                message_id: pt.message_id.clone(), index: pt.part_index, part,
-            });
+            hub.emit(
+                &session.id,
+                ref_proto::SessionEvent::Part {
+                    message_id: pt.message_id.clone(),
+                    index: pt.part_index,
+                    part,
+                },
+            );
             crate::engine::resume_run(hub, session);
         } else {
-            resume_by_kind(hub, session, checked.entry.kind.clone(), RestartCause::Update);
+            resume_by_kind(
+                hub,
+                session,
+                checked.entry.kind.clone(),
+                RestartCause::Update,
+            );
         }
     }
     owner.check()?;
@@ -2263,7 +2775,9 @@ async fn retire_owned(owner: &Arc<RestoreOwner>, claim: Claimed) -> anyhow::Resu
         held.check()?;
         // Store::call waits synchronously for the actual command reply.
         attachments::retire_handoff(&held.hub.store, claim).map_err(|_| anyhow::anyhow!(SLOT_ERROR))
-    }).await.map_err(|e| owner.worker_failed(e))?
+    })
+    .await
+    .map_err(|e| owner.worker_failed(e))?
 }
 
 #[cfg(test)]
@@ -2325,12 +2839,17 @@ mod tests {
 
     fn pair(now: i64) -> (UpdateResume, UpdateResultFile) {
         let resume = UpdateResume {
-            created_at_ms: now, updated_from: "1".into(), updated_to: ref_proto::APP_VERSION.into(),
-            sessions: vec![], pending_update_tool: None,
+            created_at_ms: now,
+            updated_from: "1".into(),
+            updated_to: ref_proto::APP_VERSION.into(),
+            sessions: vec![],
+            pending_update_tool: None,
         };
         let result = UpdateResultFile {
-            created_at_ms: now, from_version: resume.updated_from.clone(),
-            to_version: resume.updated_to.clone(), error: "failed".into(),
+            created_at_ms: now,
+            from_version: resume.updated_from.clone(),
+            to_version: resume.updated_to.clone(),
+            error: "failed".into(),
         };
         (resume, result)
     }
@@ -2364,7 +2883,12 @@ mod tests {
         }
         let evidence = action();
         release.send(()).unwrap();
-        assert!(tokio::time::timeout(WAIT, completed).await.unwrap().unwrap());
+        assert!(
+            tokio::time::timeout(WAIT, completed)
+                .await
+                .unwrap()
+                .unwrap()
+        );
         tokio::time::timeout(WAIT, task).await.unwrap().unwrap();
         evidence
     }
@@ -2388,35 +2912,55 @@ mod tests {
     }
 
     #[derive(PartialEq, Eq)]
-    enum PtWire { Caller { queued: bool, feedback: bool }, Peer, Other }
+    enum PtWire {
+        Caller { queued: bool, feedback: bool },
+        Peer,
+        Other,
+    }
 
     // Independent of settlement and conversion. Chat transmits the result
     // text, not the internal is_error bit.
     fn pt_output(feedback: bool) -> String {
         let target = ref_proto::APP_VERSION;
-        if feedback { format!("Update from 1 to {target} failed: failed") }
-        else { format!("Updated successfully from 1 to {target}.") }
+        if feedback {
+            format!("Update from 1 to {target} failed: failed")
+        } else {
+            format!("Updated successfully from 1 to {target}.")
+        }
     }
 
     fn pt_wire(body: &serde_json::Value) -> PtWire {
-        let Some((system, messages)) = body["messages"].as_array().and_then(|v| v.split_first()) else {
+        let Some((system, messages)) = body["messages"].as_array().and_then(|v| v.split_first())
+        else {
             return PtWire::Other;
         };
-        if system["role"] != "system" { return PtWire::Other; }
-        if messages == [json!({"role":"user", "content":"prompt\n\npeer-w"})] { return PtWire::Peer; }
-        let [summary, call, result, tail @ ..] = messages else { return PtWire::Other };
+        if system["role"] != "system" {
+            return PtWire::Other;
+        }
+        if messages == [json!({"role":"user", "content":"prompt\n\npeer-w"})] {
+            return PtWire::Peer;
+        }
+        let [summary, call, result, tail @ ..] = messages else {
+            return PtWire::Other;
+        };
         if *summary != json!({"role":"user", "content":"prompt"})
-            || *call != json!({"role":"assistant", "content":null, "tool_calls":[{
-                "id":"tool", "type":"function",
-                "function":{"name":"ref_update", "arguments":r#"{"action":"apply"}"#}
-            }]})
+            || *call
+                != json!({"role":"assistant", "content":null, "tool_calls":[{
+                    "id":"tool", "type":"function",
+                    "function":{"name":"ref_update", "arguments":r#"{"action":"apply"}"#}
+                }]})
             || !(tail.is_empty() || tail == [json!({"role":"user", "content":"caller-u"})])
         {
             return PtWire::Other;
         }
         for feedback in [false, true] {
-            if *result == json!({"role":"tool", "tool_call_id":"tool", "content":pt_output(feedback)}) {
-                return PtWire::Caller { queued: !tail.is_empty(), feedback };
+            if *result
+                == json!({"role":"tool", "tool_call_id":"tool", "content":pt_output(feedback)})
+            {
+                return PtWire::Caller {
+                    queued: !tail.is_empty(),
+                    feedback,
+                };
             }
         }
         PtWire::Other
@@ -2438,34 +2982,80 @@ mod tests {
             std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
             assert!(builder.create(&dir).is_ok() && builder.create(dir.join("data")).is_ok());
             // Check both original leaves before resolving names (including reparse points).
-            let state_id = attachments::state_dir(&dir).unwrap_or_else(|_| panic!("private state")).id();
+            let state_id = attachments::state_dir(&dir)
+                .unwrap_or_else(|_| panic!("private state"))
+                .id();
             let raw = dir.join("data");
-            let data_id = attachments::state_dir(&raw).unwrap_or_else(|_| panic!("private data")).id();
+            let data_id = attachments::state_dir(&raw)
+                .unwrap_or_else(|_| panic!("private data"))
+                .id();
             let dir = dunce::canonicalize(&dir).unwrap_or_else(|_| panic!("canonical state"));
             let data = dunce::canonicalize(&raw).unwrap_or_else(|_| panic!("canonical data"));
-            assert!(data.is_absolute() && data.is_dir() && data.to_str().is_some_and(|s|
-                Path::new(s).as_os_str() == data.as_os_str()), "data spelling");
-            assert!(data.as_os_str() == dir.join("data").as_os_str() && state_id.0 == data_id.0
-                && attachments::state_dir(&dir).unwrap_or_else(|_| panic!("state")).id() == state_id
-                && attachments::state_dir(&data).unwrap_or_else(|_| panic!("data")).id() == data_id, "private identity");
-            assert!(builder.create(dir.join(".git")).is_ok(), "fallback boundary");
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap_or_else(|_| panic!("loopback"));
+            assert!(
+                data.is_absolute()
+                    && data.is_dir()
+                    && data
+                        .to_str()
+                        .is_some_and(|s| Path::new(s).as_os_str() == data.as_os_str()),
+                "data spelling"
+            );
+            assert!(
+                data.as_os_str() == dir.join("data").as_os_str()
+                    && state_id.0 == data_id.0
+                    && attachments::state_dir(&dir)
+                        .unwrap_or_else(|_| panic!("state"))
+                        .id()
+                        == state_id
+                    && attachments::state_dir(&data)
+                        .unwrap_or_else(|_| panic!("data"))
+                        .id()
+                        == data_id,
+                "private identity"
+            );
+            assert!(
+                builder.create(dir.join(".git")).is_ok(),
+                "fallback boundary"
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .unwrap_or_else(|_| panic!("loopback"));
             let mut config = Config {
-                default_agent: "build".into(), model: ref_proto::ModelRef::parse("mock/m"),
-                project_root: Some(data), proxy: ref_config::ProxyConfig::Direct,
+                default_agent: "build".into(),
+                model: ref_proto::ModelRef::parse("mock/m"),
+                project_root: Some(data),
+                proxy: ref_config::ProxyConfig::Direct,
                 ..Default::default()
             };
-            config.agents.insert("build".into(), AgentConfig {
-                name: "build".into(), creatable: true, ..Default::default()
-            });
+            config.agents.insert(
+                "build".into(),
+                AgentConfig {
+                    name: "build".into(),
+                    creatable: true,
+                    ..Default::default()
+                },
+            );
             let mut provider = ProviderConfig {
-                id: "mock".into(), name: "Mock".into(), api: Some("chat".into()),
-                base_url: Some(format!("http://{}", listener.local_addr().unwrap_or_else(|_| panic!("address")))),
-                api_key: Some("test".into()), proxy: ref_config::ProxyConfig::Direct, ..Default::default()
+                id: "mock".into(),
+                name: "Mock".into(),
+                api: Some("chat".into()),
+                base_url: Some(format!(
+                    "http://{}",
+                    listener.local_addr().unwrap_or_else(|_| panic!("address"))
+                )),
+                api_key: Some("test".into()),
+                proxy: ref_config::ProxyConfig::Direct,
+                ..Default::default()
             };
-            provider.models.insert("m".into(), ModelConfig {
-                key: "m".into(), id: "m".into(), name: "Mock".into(), context: 128_000, ..Default::default()
-            });
+            provider.models.insert(
+                "m".into(),
+                ModelConfig {
+                    key: "m".into(),
+                    id: "m".into(),
+                    name: "Mock".into(),
+                    context: 128_000,
+                    ..Default::default()
+                },
+            );
             config.providers.insert("mock".into(), provider);
             let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
             let received = requests.clone();
@@ -2473,16 +3063,27 @@ mod tests {
             let connections = accepted.clone();
             let model = tokio::spawn(async move {
                 loop {
-                    let (mut stream, _) = listener.accept().await.unwrap_or_else(|_| panic!("accept"));
+                    let (mut stream, _) =
+                        listener.accept().await.unwrap_or_else(|_| panic!("accept"));
                     connections.fetch_add(1, Ordering::SeqCst);
                     let mut bytes = Vec::new();
                     let end = loop {
-                        assert!(bytes.len() < 65536 && stream.read_buf(&mut bytes).await.is_ok_and(|n| n > 0));
-                        if let Some(i) = bytes.windows(4).position(|w| w == b"\r\n\r\n") { break i + 4; }
+                        assert!(
+                            bytes.len() < 65536
+                                && stream.read_buf(&mut bytes).await.is_ok_and(|n| n > 0)
+                        );
+                        if let Some(i) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break i + 4;
+                        }
                     };
                     assert!(end <= 65536, "header size");
-                    let mut lines = std::str::from_utf8(&bytes[..end - 4]).unwrap_or_else(|_| panic!("headers")).split("\r\n");
-                    assert!(lines.next() == Some("POST /chat/completions HTTP/1.1"), "chat route");
+                    let mut lines = std::str::from_utf8(&bytes[..end - 4])
+                        .unwrap_or_else(|_| panic!("headers"))
+                        .split("\r\n");
+                    assert!(
+                        lines.next() == Some("POST /chat/completions HTTP/1.1"),
+                        "chat route"
+                    );
                     let mut len = None;
                     let mut sid = None;
                     for line in lines {
@@ -2492,7 +3093,10 @@ mod tests {
                             assert!(len.is_none(), "duplicate length");
                             len = Some(value.parse::<usize>().unwrap_or_else(|_| panic!("length")));
                         } else if name.eq_ignore_ascii_case("x-session-id") {
-                            assert!(sid.is_none() && crate::store::valid_id(value), "session header");
+                            assert!(
+                                sid.is_none() && crate::store::valid_id(value),
+                                "session header"
+                            );
                             sid = Some(value.to_owned());
                         }
                     }
@@ -2502,7 +3106,8 @@ mod tests {
                     let read = bytes.len();
                     bytes.resize(end + len, 0);
                     assert!(stream.read_exact(&mut bytes[read..]).await.is_ok());
-                    let body: serde_json::Value = serde_json::from_slice(&bytes[end..]).unwrap_or_else(|_| panic!("request"));
+                    let body: serde_json::Value =
+                        serde_json::from_slice(&bytes[end..]).unwrap_or_else(|_| panic!("request"));
                     assert!(body["messages"].is_array() && body["model"] == "m");
                     let observation = tx.as_ref().map(|_| (sid.clone(), pt_wire(&body)));
                     let reply = concat!(
@@ -2510,7 +3115,10 @@ mod tests {
                         "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
                         "data: [DONE]\n\n",
                     );
-                    let response = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len());
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                        reply.len()
+                    );
                     assert!(stream.write_all(response.as_bytes()).await.is_ok());
                     lock(&received).push(sid);
                     if let (Some(tx), Some(frame)) = (&tx, observation) {
@@ -2518,14 +3126,29 @@ mod tests {
                     }
                 }
             });
-            Self { dir, config, data_id, route_failed: Arc::new(AtomicBool::new(false)),
-                accepted, requests, model, active, _root: root }
+            Self {
+                dir,
+                config,
+                data_id,
+                route_failed: Arc::new(AtomicBool::new(false)),
+                accepted,
+                requests,
+                model,
+                active,
+                _root: root,
+            }
         }
 
         fn open(&self, mode: &str) -> (Arc<Hub>, w3_db::Watch) {
             let data = self.config.project_root.clone().expect("pinned root");
-            assert!(attachments::state_dir(&data).unwrap_or_else(|_| panic!("reopen data")).id() == self.data_id
-                && dunce::canonicalize(&data).is_ok_and(|p| p.as_os_str() == data.as_os_str()), "data drift");
+            assert!(
+                attachments::state_dir(&data)
+                    .unwrap_or_else(|_| panic!("reopen data"))
+                    .id()
+                    == self.data_id
+                    && dunce::canonicalize(&data).is_ok_and(|p| p.as_os_str() == data.as_os_str()),
+                "data drift"
+            );
             let mut opts = crate::HubOptions::new(data.clone());
             opts.is_mock = true;
             opts.home = None;
@@ -2545,9 +3168,14 @@ mod tests {
             });
             let marker = data.join("attachments/.store-id");
             let hidden = self.dir.join("hidden");
-            if mode == "degraded" { assert!(std::fs::rename(&marker, &hidden).is_ok()); }
+            if mode == "degraded" {
+                assert!(std::fs::rename(&marker, &hidden).is_ok());
+            }
             let _lease = (mode == "text").then(|| {
-                let f = std::fs::OpenOptions::new().read(true).write(true).open(data.join(".attachments.lock"))
+                let f = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(data.join(".attachments.lock"))
                     .unwrap_or_else(|_| panic!("lease"));
                 assert!(f.try_lock().is_ok());
                 f
@@ -2556,7 +3184,9 @@ mod tests {
             let hub = Hub::new(opts);
             assert!(hub.store.reference_lease() == Ok(mode != "text"));
             assert!(hub.store.attachments().is_ok() == (mode == "shared"));
-            if mode == "degraded" { assert!(std::fs::rename(hidden, marker).is_ok()); }
+            if mode == "degraded" {
+                assert!(std::fs::rename(hidden, marker).is_ok());
+            }
             drop(_lease);
             assert!(hub.store.reference_lease() == Ok(mode != "text"));
             assert!(hub.store.attachments().is_ok() == (mode == "shared"));
@@ -2572,15 +3202,26 @@ mod tests {
             let mut expected = ids.to_vec();
             actual.sort_unstable();
             expected.sort_unstable();
-            assert!(actual.iter().map(String::as_str).eq(expected), "request members");
+            assert!(
+                actual.iter().map(String::as_str).eq(expected),
+                "request members"
+            );
         }
 
         async fn reap(self) -> Vec<String> {
             self.model.abort();
-            assert!(tokio::time::timeout(WAIT, self.model).await.is_ok_and(|r| r.is_err_and(|e| e.is_cancelled())));
+            assert!(
+                tokio::time::timeout(WAIT, self.model)
+                    .await
+                    .is_ok_and(|r| r.is_err_and(|e| e.is_cancelled()))
+            );
             assert!(!self.route_failed.load(Ordering::SeqCst), "fixture route");
             let requests = std::mem::take(&mut *lock(&self.requests));
-            assert_eq!(self.accepted.load(Ordering::SeqCst), requests.len(), "unfinished request");
+            assert_eq!(
+                self.accepted.load(Ordering::SeqCst),
+                requests.len(),
+                "unfinished request"
+            );
             self.active.reaped();
             requests
         }
@@ -2590,48 +3231,98 @@ mod tests {
         let opts = &hub.opts;
         let data = opts.data_dir.as_os_str();
         let cfg = &st.cfg;
-        assert!(opts.is_mock && opts.home.is_none() && opts.config_dir.is_none() && opts.retry_limit == Some(1)
-            && opts.sandbox_cwd.as_deref().map(Path::as_os_str) == Some(data)
-            && cfg.project_root.as_deref().map(Path::as_os_str) == Some(data)
-            && Path::new(&st.info.cwd).as_os_str() == data, "fixture root");
-        assert!(cfg.mcp.is_empty() && cfg.instructions.is_empty() && cfg.config_dirs.is_empty()
-            && cfg.global_config_dirs.is_empty() && cfg.skill_paths.is_empty() && st.info.goal.is_none()
-            && cfg.small_model.is_none() && cfg.proxy == ref_config::ProxyConfig::Direct, "discovery");
-        assert!(cfg.agents.len() == 1 && cfg.default_agent == "build" && st.info.agent == "build"
-            && cfg.agents.get("build").is_some_and(|a| a.prompt.is_empty() && a.options.is_empty())
-            && cfg.model == ref_proto::ModelRef::parse("mock/m") && cfg.model.as_ref() == Some(&st.info.model),
-            "fixture agent");
+        assert!(
+            opts.is_mock
+                && opts.home.is_none()
+                && opts.config_dir.is_none()
+                && opts.retry_limit == Some(1)
+                && opts.sandbox_cwd.as_deref().map(Path::as_os_str) == Some(data)
+                && cfg.project_root.as_deref().map(Path::as_os_str) == Some(data)
+                && Path::new(&st.info.cwd).as_os_str() == data,
+            "fixture root"
+        );
+        assert!(
+            cfg.mcp.is_empty()
+                && cfg.instructions.is_empty()
+                && cfg.config_dirs.is_empty()
+                && cfg.global_config_dirs.is_empty()
+                && cfg.skill_paths.is_empty()
+                && st.info.goal.is_none()
+                && cfg.small_model.is_none()
+                && cfg.proxy == ref_config::ProxyConfig::Direct,
+            "discovery"
+        );
+        assert!(
+            cfg.agents.len() == 1
+                && cfg.default_agent == "build"
+                && st.info.agent == "build"
+                && cfg
+                    .agents
+                    .get("build")
+                    .is_some_and(|a| a.prompt.is_empty() && a.options.is_empty())
+                && cfg.model == ref_proto::ModelRef::parse("mock/m")
+                && cfg.model.as_ref() == Some(&st.info.model),
+            "fixture agent"
+        );
         let p = cfg.providers.get("mock").expect("fixture provider");
-        assert!(cfg.providers.len() == 1 && p.api.as_deref() == Some("chat") && p.api_key.as_deref() == Some("test")
-            && p.base_url.as_deref().and_then(|url| url.strip_prefix("http://127.0.0.1:"))
-                .is_some_and(|port| port.parse::<u16>().is_ok_and(|n| n != 0))
-            && p.proxy == ref_config::ProxyConfig::Direct && p.env.is_empty() && p.headers.is_empty()
-            && p.options.is_empty() && p.models.len() == 1 && p.models.get("m").is_some_and(|m|
-                m.id == "m" && m.headers.is_empty() && m.options.is_empty()), "fixture model");
+        assert!(
+            cfg.providers.len() == 1
+                && p.api.as_deref() == Some("chat")
+                && p.api_key.as_deref() == Some("test")
+                && p.base_url
+                    .as_deref()
+                    .and_then(|url| url.strip_prefix("http://127.0.0.1:"))
+                    .is_some_and(|port| port.parse::<u16>().is_ok_and(|n| n != 0))
+                && p.proxy == ref_config::ProxyConfig::Direct
+                && p.env.is_empty()
+                && p.headers.is_empty()
+                && p.options.is_empty()
+                && p.models.len() == 1
+                && p.models
+                    .get("m")
+                    .is_some_and(|m| m.id == "m" && m.headers.is_empty() && m.options.is_empty()),
+            "fixture model"
+        );
     }
 
     fn sentinels(lab: &Lab) {
         use std::io::Write as _;
-        for (dir, name) in [(&lab.dir, "outer"), (lab.config.project_root.as_ref().expect("data"), "inner")] {
+        for (dir, name) in [
+            (&lab.dir, "outer"),
+            (lab.config.project_root.as_ref().expect("data"), "inner"),
+        ] {
             let mut skill = dir.join(".agents");
             for part in ["skills", name, "SKILL.md"] {
                 assert!(std::fs::create_dir(&skill).is_ok(), "skill dir");
                 skill.push(part);
             }
-            for (path, body) in [(dir.join("AGENTS.md"), format!("lab-{name}-rule")),
-                (skill, format!("---\nname: {name}\ndescription: lab-{name}-skill\n---\nfixture\n"))]
-            {
-                assert!(std::fs::File::create_new(path).and_then(|mut f| f.write_all(body.as_bytes())).is_ok(),
-                    "prompt marker");
+            for (path, body) in [
+                (dir.join("AGENTS.md"), format!("lab-{name}-rule")),
+                (
+                    skill,
+                    format!("---\nname: {name}\ndescription: lab-{name}-skill\n---\nfixture\n"),
+                ),
+            ] {
+                assert!(
+                    std::fs::File::create_new(path)
+                        .and_then(|mut f| f.write_all(body.as_bytes()))
+                        .is_ok(),
+                    "prompt marker"
+                );
             }
         }
     }
 
     fn check_prompt(parts: &[String]) {
         let prompt = parts.join("\n");
-        assert!(prompt.contains("Git repository: no") && prompt.contains("lab-inner-rule")
-            && prompt.contains("lab-inner-skill") && !prompt.contains("lab-outer-rule")
-            && !prompt.contains("lab-outer-skill"), "prompt boundary");
+        assert!(
+            prompt.contains("Git repository: no")
+                && prompt.contains("lab-inner-rule")
+                && prompt.contains("lab-inner-skill")
+                && !prompt.contains("lab-outer-rule")
+                && !prompt.contains("lab-outer-skill"),
+            "prompt boundary"
+        );
     }
 
     async fn close_generation(hub: Arc<Hub>, mut watch: w3_db::Watch) {
@@ -2642,10 +3333,15 @@ mod tests {
         hub.shutdown.cancel();
         let reply = hub.store.w3_queue_close().expect("close");
         drop(hub);
-        assert!(tokio::task::spawn_blocking(move || {
-            let d = std::time::Instant::now() + WAIT;
-            matches!(w3_db::receive_before(&reply, d), Ok(Ok(()))) && watch.wait_until(d)
-        }).await.ok() == Some(true));
+        assert!(
+            tokio::task::spawn_blocking(move || {
+                let d = std::time::Instant::now() + WAIT;
+                matches!(w3_db::receive_before(&reply, d), Ok(Ok(()))) && watch.wait_until(d)
+            })
+            .await
+            .ok()
+                == Some(true)
+        );
     }
 
     fn text(id: &str) -> Message {
@@ -2662,7 +3358,11 @@ mod tests {
     }
 
     fn entry(s: &Session, queue: Vec<Message>) -> SuspendedSession {
-        SuspendedSession { id: s.id.clone(), queue, kind: ResumeKind::None }
+        SuspendedSession {
+            id: s.id.clone(),
+            queue,
+            kind: ResumeKind::None,
+        }
     }
 
     async fn seed(hub: &Arc<Hub>, rows: &[Message]) -> Arc<Session> {
@@ -2685,28 +3385,46 @@ mod tests {
     }
 
     fn snapshot_at(path: &Path, data: &Path, sid: &str, rows: &[Message], bad_first: bool) {
-        let db = rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-            .unwrap_or_else(|_| panic!("reader"));
-        let tx = db.unchecked_transaction().unwrap_or_else(|_| panic!("snapshot"));
-        let (info, cwd): (String, String) = tx.query_row(
-            "SELECT info,cwd FROM sessions WHERE id=?1 AND closed_at IS NULL",
-            [sid], |r| Ok((r.get(0)?, r.get(1)?))).unwrap_or_else(|_| panic!("parent"));
-        assert!(Path::new(&cwd).as_os_str() == data.as_os_str()
-            && serde_json::from_str::<SessionInfo>(&info).is_ok_and(|i|
-                i.id == sid && i.title == "fixed" && i.cwd == cwd), "parent route");
+        let db =
+            rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .unwrap_or_else(|_| panic!("reader"));
+        let tx = db
+            .unchecked_transaction()
+            .unwrap_or_else(|_| panic!("snapshot"));
+        let (info, cwd): (String, String) = tx
+            .query_row(
+                "SELECT info,cwd FROM sessions WHERE id=?1 AND closed_at IS NULL",
+                [sid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap_or_else(|_| panic!("parent"));
+        assert!(
+            Path::new(&cwd).as_os_str() == data.as_os_str()
+                && serde_json::from_str::<SessionInfo>(&info)
+                    .is_ok_and(|i| i.id == sid && i.title == "fixed" && i.cwd == cwd),
+            "parent route"
+        );
         let mut stmt = tx.prepare("SELECT seq,id,time,data,layout_meta FROM messages WHERE session_id=?1 ORDER BY seq")
             .unwrap_or_else(|_| panic!("rows"));
         let mut actual = stmt.query([sid]).unwrap_or_else(|_| panic!("query"));
         for (i, m) in rows.iter().enumerate() {
             let row = actual.next().ok().flatten().expect("missing row");
-            assert!(row.get::<_, u64>(0).ok() == Some(i as u64)
-                && row.get::<_, String>(1).is_ok_and(|v| v == m.id) && row.get::<_, i64>(2).ok() == Some(m.time));
+            assert!(
+                row.get::<_, u64>(0).ok() == Some(i as u64)
+                    && row.get::<_, String>(1).is_ok_and(|v| v == m.id)
+                    && row.get::<_, i64>(2).ok() == Some(m.time)
+            );
             let data: String = row.get(3).unwrap_or_else(|_| panic!("body"));
             let layout: String = row.get(4).unwrap_or_else(|_| panic!("layout"));
-            assert!(serde_json::from_str::<ref_proto::MessageLayoutMeta>(&layout).ok()
-                == Some(ref_proto::compute_layout_meta(i as u64, m)));
-            if bad_first && i == 0 { assert!(data == "{"); }
-            else { assert!(serde_json::from_str::<serde_json::Value>(&data).ok() == Some(json!(m))); }
+            assert!(
+                serde_json::from_str::<ref_proto::MessageLayoutMeta>(&layout).ok()
+                    == Some(ref_proto::compute_layout_meta(i as u64, m))
+            );
+            if bad_first && i == 0 {
+                assert!(data == "{");
+            } else {
+                assert!(serde_json::from_str::<serde_json::Value>(&data).ok() == Some(json!(m)));
+            }
         }
         assert!(matches!(actual.next(), Ok(None)));
         drop(actual);
@@ -2715,14 +3433,27 @@ mod tests {
     }
 
     fn rewrite(hub: &Hub, sid: &str, rows: &[Message], reverse: bool, bad_first: bool) {
-        let db = rusqlite::Connection::open_with_flags(&hub.store.path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
-            .unwrap_or_else(|_| panic!("independent writer"));
-        let tx = db.unchecked_transaction().unwrap_or_else(|_| panic!("write"));
-        assert!(tx.execute("DELETE FROM messages WHERE session_id=?1", [sid]).is_ok_and(|n| n > 0), "remove rows");
+        let db = rusqlite::Connection::open_with_flags(
+            &hub.store.path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+        )
+        .unwrap_or_else(|_| panic!("independent writer"));
+        let tx = db
+            .unchecked_transaction()
+            .unwrap_or_else(|_| panic!("write"));
+        assert!(
+            tx.execute("DELETE FROM messages WHERE session_id=?1", [sid])
+                .is_ok_and(|n| n > 0),
+            "remove rows"
+        );
         for n in 0..rows.len() {
             let i = if reverse { rows.len() - 1 - n } else { n };
             let m = &rows[i];
-            let data = if bad_first && i == 0 { "{".into() } else { serde_json::to_string(m).unwrap_or_else(|_| panic!("body")) };
+            let data = if bad_first && i == 0 {
+                "{".into()
+            } else {
+                serde_json::to_string(m).unwrap_or_else(|_| panic!("body"))
+            };
             let layout = ref_proto::compute_layout_meta(i as u64, m);
             assert!(matches!(tx.execute("INSERT INTO messages(session_id,seq,id,time,data,layout_meta) VALUES(?,?,?,?,?,?)",
                 rusqlite::params![sid, i as u64, m.id, m.time, data, json!(layout).to_string()]), Ok(1)), "write row");
@@ -2755,22 +3486,35 @@ mod tests {
     }
 
     fn check_observer(hub: &Hub, c: &crate::hub::Conn) {
-        assert!(hub.conns().iter().any(|v| std::ptr::eq(v.as_ref(), c)), "observer missing");
+        assert!(
+            hub.conns().iter().any(|v| std::ptr::eq(v.as_ref(), c)),
+            "observer missing"
+        );
         let st = c.lock();
-        assert!(st.hello && st.watch_all && !c.kill.is_cancelled() && !c.out.overflow.load(Ordering::SeqCst),
-            "incomplete observer");
+        assert!(
+            st.hello
+                && st.watch_all
+                && !c.kill.is_cancelled()
+                && !c.out.overflow.load(Ordering::SeqCst),
+            "incomplete observer"
+        );
     }
 
     fn hits(hub: &Hub, step: Step) -> usize {
-        lock(&hub.update.claim_step.3).iter().filter(|t| matches!(t, PrefixTrace::At(s) if *s == step)).count()
+        lock(&hub.update.claim_step.3)
+            .iter()
+            .filter(|t| matches!(t, PrefixTrace::At(s) if *s == step))
+            .count()
     }
 
     fn batches(hub: &Hub, expected: &[(&str, u64, &[&str], bool)]) {
         let log = lock(&hub.update.claim_step.3);
         let mut iter = log.iter().filter(|t| !matches!(t, PrefixTrace::At(_)));
         for &(id, w, keys, ok) in expected {
-            assert!(matches!(iter.next(), Some(PrefixTrace::Lookup { sid, window, ids, batch: true })
-                if sid == id && *window == w && ids.iter().map(String::as_str).eq(keys.iter().copied())));
+            assert!(
+                matches!(iter.next(), Some(PrefixTrace::Lookup { sid, window, ids, batch: true })
+                if sid == id && *window == w && ids.iter().map(String::as_str).eq(keys.iter().copied()))
+            );
             assert!(matches!(iter.next(), Some(PrefixTrace::Returned(result)) if *result == ok));
         }
         assert!(iter.next().is_none());
@@ -2781,14 +3525,29 @@ mod tests {
         let log = lock(&hub.update.claim_step.3);
         assert_eq!(log.len(), want.len(), "prefix trace length");
         for (i, (got, expected)) in log.iter().zip(want).enumerate() {
-            assert!(match (got, expected) {
-                (At(a), At(b)) => a == b,
-                (Lookup { sid, window, ids, batch: true },
-                    Lookup { sid: s, window: w, ids: k, batch: true }) => sid == s && window == w && ids == k,
-                (Returned(a), Returned(b)) => a == b,
-                (JoinFailed, JoinFailed) => true,
-                _ => false,
-            }, "prefix event {i}");
+            assert!(
+                match (got, expected) {
+                    (At(a), At(b)) => a == b,
+                    (
+                        Lookup {
+                            sid,
+                            window,
+                            ids,
+                            batch: true,
+                        },
+                        Lookup {
+                            sid: s,
+                            window: w,
+                            ids: k,
+                            batch: true,
+                        },
+                    ) => sid == s && window == w && ids == k,
+                    (Returned(a), Returned(b)) => a == b,
+                    (JoinFailed, JoinFailed) => true,
+                    _ => false,
+                },
+                "prefix event {i}"
+            );
         }
     }
 
@@ -2798,10 +3557,19 @@ mod tests {
         let mut trace = Vec::new();
         for &(sid, window, keys, ok) in expected {
             trace.push(At(Step::WindowTaken));
-            if window != 0 && !keys.is_empty() { trace.push(At(Step::PrefixWorker)); }
-            trace.push(Lookup { sid: sid.into(), window, ids: keys.iter().map(|k| k.to_string()).collect(), batch: true });
+            if window != 0 && !keys.is_empty() {
+                trace.push(At(Step::PrefixWorker));
+            }
+            trace.push(Lookup {
+                sid: sid.into(),
+                window,
+                ids: keys.iter().map(|k| k.to_string()).collect(),
+                batch: true,
+            });
             trace.push(Returned(ok));
-            if ok { trace.push(At(Step::PrefixReturned)); }
+            if ok {
+                trace.push(At(Step::PrefixReturned));
+            }
         }
         trace
     }
@@ -2813,9 +3581,13 @@ mod tests {
             trace.push(At(Step::BeforeInstall(i)));
             trace.push(At(Step::Installed(i)));
         }
-        for i in 0..members { trace.push(At(Step::BeforeDispatch(i))); }
+        for i in 0..members {
+            trace.push(At(Step::BeforeDispatch(i)));
+        }
         trace.push(At(Step::Retiring));
-        if pinned { trace.push(At(Step::Immediate)); }
+        if pinned {
+            trace.push(At(Step::Immediate));
+        }
         trace
     }
 
@@ -2838,10 +3610,17 @@ mod tests {
         check_lab_route(hub, &st);
         assert!(st.info.id == s.id && st.run.is_none(), "draft owner");
         Draft {
-            session: s.clone(), base: st.text_base.clone(), window: st.window_start_seq, last: st.last_run_id,
-            force: st.force_persist, conflict: st.text_base.conflicted(), closed: st.closed,
-            messages: st.messages.clone(), queue: st.queue.iter().cloned().collect(),
-            shadow: st.handoff_queue.clone(), shadow_copy: st.handoff_queue.as_deref().map(<[Message]>::to_vec),
+            session: s.clone(),
+            base: st.text_base.clone(),
+            window: st.window_start_seq,
+            last: st.last_run_id,
+            force: st.force_persist,
+            conflict: st.text_base.conflicted(),
+            closed: st.closed,
+            messages: st.messages.clone(),
+            queue: st.queue.iter().cloned().collect(),
+            shadow: st.handoff_queue.clone(),
+            shadow_copy: st.handoff_queue.as_deref().map(<[Message]>::to_vec),
         }
     }
 
@@ -2857,9 +3636,17 @@ mod tests {
     fn unchanged(hub: &Hub, want: &Draft) {
         let st = want.session.lock();
         check_lab_route(hub, &st);
-        assert!(st.info.id == want.session.id && st.run.is_none() && Arc::ptr_eq(&st.text_base, &want.base)
-            && st.window_start_seq == want.window && st.last_run_id == want.last && st.force_persist == want.force
-            && st.text_base.conflicted() == want.conflict && st.closed == want.closed, "draft state");
+        assert!(
+            st.info.id == want.session.id
+                && st.run.is_none()
+                && Arc::ptr_eq(&st.text_base, &want.base)
+                && st.window_start_seq == want.window
+                && st.last_run_id == want.last
+                && st.force_persist == want.force
+                && st.text_base.conflicted() == want.conflict
+                && st.closed == want.closed,
+            "draft state"
+        );
         same_messages(&st.messages, &want.messages);
         same_messages(&st.queue.iter().cloned().collect::<Vec<_>>(), &want.queue);
         match (&st.handoff_queue, &want.shadow, &want.shadow_copy) {
@@ -2898,30 +3685,49 @@ mod tests {
                 Expected::Absent => unreachable!(),
                 Expected::Live(draft) => draft,
                 Expected::FirstInstalled(draft) => {
-                    assert!(i == 0 && want.len() == 2 && matches!(&want[1], Expected::Live(_) | Expected::Replaced { .. }),
-                        "partial installation");
+                    assert!(
+                        i == 0
+                            && want.len() == 2
+                            && matches!(&want[1], Expected::Live(_) | Expected::Replaced { .. }),
+                        "partial installation"
+                    );
                     installed = 1;
                     same_messages(&draft.queue, &e.queue);
                     draft
                 }
                 Expected::Replaced { original, current } => {
-                    assert!(original.session.id == e.id && !Arc::ptr_eq(&s, &original.session), "replacement");
+                    assert!(
+                        original.session.id == e.id && !Arc::ptr_eq(&s, &original.session),
+                        "replacement"
+                    );
                     unchanged(hub, original);
                     current
                 }
                 Expected::Cold { window, messages } => {
                     let st = s.lock();
                     check_lab_route(hub, &st);
-                    assert!(st.info.id == e.id && st.window_start_seq == *window && !st.closed && !st.force_persist
-                        && st.run.is_none() && st.last_run_id.is_none() && !st.text_base.conflicted()
-                        && st.queue.is_empty() && st.handoff_queue.is_none(), "cold winner");
+                    assert!(
+                        st.info.id == e.id
+                            && st.window_start_seq == *window
+                            && !st.closed
+                            && !st.force_persist
+                            && st.run.is_none()
+                            && st.last_run_id.is_none()
+                            && !st.text_base.conflicted()
+                            && st.queue.is_empty()
+                            && st.handoff_queue.is_none(),
+                        "cold winner"
+                    );
                     same_messages(&st.messages, messages);
                     continue;
                 }
             };
             assert!(Arc::ptr_eq(&s, &draft.session), "winner changed");
-            assert!(draft.last.is_none_or(|id| id == 99)
-                && (i < installed || draft.queue.iter().all(|m| m.id == "arrival")), "unexpected delivery");
+            assert!(
+                draft.last.is_none_or(|id| id == 99)
+                    && (i < installed || draft.queue.iter().all(|m| m.id == "arrival")),
+                "unexpected delivery"
+            );
             unchanged(hub, draft);
         }
         assert_eq!(hub.sessions().len(), present, "member table");
@@ -2930,8 +3736,11 @@ mod tests {
 
     // The async stack only signals and waits. A separate worker takes the
     // original lock and performs the intervention. Drop releases on unwind.
-    async fn during<T: Send + 'static>(hub: &Arc<Hub>, step: Step,
-        change: impl FnOnce(&Arc<Hub>) -> T + Send + 'static) -> T {
+    async fn during<T: Send + 'static>(
+        hub: &Arc<Hub>,
+        step: Step,
+        change: impl FnOnce(&Arc<Hub>) -> T + Send + 'static,
+    ) -> T {
         let (signal, seen) = std::sync::mpsc::channel();
         let (release, wait) = std::sync::mpsc::channel();
         let (ack, done) = std::sync::mpsc::channel();
@@ -2953,9 +3762,13 @@ mod tests {
             assert!(release.send(()).is_ok() && done.recv_timeout(WAIT).ok() == Some(true));
             (owner, evidence)
         });
-        tokio::time::timeout(WAIT, restore_after_update(hub)).await.unwrap_or_else(|_| panic!("restore timeout"));
-        let (owner, evidence) = tokio::time::timeout(WAIT, control).await
-            .unwrap_or_else(|_| panic!("control timeout")).unwrap_or_else(|_| panic!("control"));
+        tokio::time::timeout(WAIT, restore_after_update(hub))
+            .await
+            .unwrap_or_else(|_| panic!("restore timeout"));
+        let (owner, evidence) = tokio::time::timeout(WAIT, control)
+            .await
+            .unwrap_or_else(|_| panic!("control timeout"))
+            .unwrap_or_else(|_| panic!("control"));
         if let Some(rec) = lock(&hub.update.recovery).as_ref() {
             assert!(owner.ptr_eq(&Arc::downgrade(rec)), "changed recovery");
         }
@@ -2968,16 +3781,27 @@ mod tests {
         assert!(rec.issued.load(Ordering::Acquire));
         {
             let incoming = lock(&rec.incoming);
-            let Some(Incoming::Portable { resume: Some(body), feedback }) = incoming.as_ref() else {
+            let Some(Incoming::Portable {
+                resume: Some(body),
+                feedback,
+            }) = incoming.as_ref()
+            else {
                 panic!("missing original")
             };
-            assert!(json!(body.as_ref()) == json!(r) && json!(feedback.as_deref()) == json!(result));
+            assert!(
+                json!(body.as_ref()) == json!(r) && json!(feedback.as_deref()) == json!(result)
+            );
         }
         rec
     }
 
-    async fn refused(hub: &Arc<Hub>, c: &crate::hub::Conn, r: &UpdateResume,
-        result: Option<&UpdateResultFile>, want: &[Expected]) {
+    async fn refused(
+        hub: &Arc<Hub>,
+        c: &crate::hub::Conn,
+        r: &UpdateResume,
+        result: Option<&UpdateResultFile>,
+        want: &[Expected],
+    ) {
         let installed = check_members(hub, r, want);
         let winners = hub.sessions();
         check_observer(hub, c);
@@ -2992,29 +3816,61 @@ mod tests {
             assert!(hits(hub, Step::BeforeDispatch(i)) == 0);
         }
         let dir = hub.opts.state_dir.as_deref().expect("state");
-        assert!(!dir.join(RESUME_FILE).try_exists().unwrap_or_else(|_| panic!("slot")));
+        assert!(
+            !dir.join(RESUME_FILE)
+                .try_exists()
+                .unwrap_or_else(|_| panic!("slot"))
+        );
         let trace = lock(&hub.update.claim_step.3).len();
         let issued = calls(hub, IoPoint::BeforeCall);
         let expected: &[SlotOp] = if result.is_some() {
             &[SlotOp::Rename, SlotOp::Feedback, SlotOp::Claimed]
-        } else { &[SlotOp::Rename, SlotOp::Claimed] };
-        assert!(issued.as_slice() == expected && calls(hub, IoPoint::ReturnedOk).as_slice() == expected,
-            "claim operations");
+        } else {
+            &[SlotOp::Rename, SlotOp::Claimed]
+        };
+        assert!(
+            issued.as_slice() == expected && calls(hub, IoPoint::ReturnedOk).as_slice() == expected,
+            "claim operations"
+        );
         restore_after_update(hub).await;
-        assert!(Arc::ptr_eq(&rec, &material(hub, r, result)) && lock(&hub.update.claim_step.3).len() == trace);
+        assert!(
+            Arc::ptr_eq(&rec, &material(hub, r, result))
+                && lock(&hub.update.claim_step.3).len() == trace
+        );
         let old = json!({"sessions":[{"id":r.sessions[0].id}]});
         publish_raw(dir, "last-open.json", &old);
         let parent = attachments::state_dir(dir).unwrap_or_else(|_| panic!("last-open root"));
-        let original = object(&parent, "last-open.json").ok().flatten().expect("last-open");
+        let original = object(&parent, "last-open.json")
+            .ok()
+            .flatten()
+            .expect("last-open");
         crate::last_open::start(hub).await;
-        hub.last_open.send_with_offer(|offer| assert!(offer.is_none()));
-        assert!(std::fs::read(dir.join("last-open.json")).is_ok_and(|b|
-            serde_json::from_slice::<serde_json::Value>(&b).ok() == Some(old)));
-        assert!(object(&parent, "last-open.json").ok().flatten() == Some(original), "last-open changed");
-        assert!(Arc::ptr_eq(&rec, &material(hub, r, result)) && lock(&hub.update.claim_step.3).len() == trace
-            && calls(hub, IoPoint::BeforeCall) == issued, "replay");
+        hub.last_open
+            .send_with_offer(|offer| assert!(offer.is_none()));
+        assert!(
+            std::fs::read(dir.join("last-open.json")).is_ok_and(|b| serde_json::from_slice::<
+                serde_json::Value,
+            >(&b)
+            .ok()
+                == Some(old))
+        );
+        assert!(
+            object(&parent, "last-open.json").ok().flatten() == Some(original),
+            "last-open changed"
+        );
+        assert!(
+            Arc::ptr_eq(&rec, &material(hub, r, result))
+                && lock(&hub.update.claim_step.3).len() == trace
+                && calls(hub, IoPoint::BeforeCall) == issued,
+            "replay"
+        );
         assert_eq!(check_members(hub, r, want), installed);
-        assert!(winners.iter().all(|s| hub.session(&s.id).is_some_and(|v| Arc::ptr_eq(s, &v))), "reloaded winner");
+        assert!(
+            winners
+                .iter()
+                .all(|s| hub.session(&s.id).is_some_and(|v| Arc::ptr_eq(s, &v))),
+            "reloaded winner"
+        );
         no_dispatch(hub, c, r, installed);
     }
 
@@ -3023,13 +3879,18 @@ mod tests {
         let mut queues = 0;
         for frame in c.out.drain() {
             match frame {
-                ServerFrame::Event { session_id, event: SessionEvent::Queue { messages } } => {
+                ServerFrame::Event {
+                    session_id,
+                    event: SessionEvent::Queue { messages },
+                } => {
                     assert!(queues < installed && session_id == r.sessions[queues].id);
                     assert!(json!(messages) == json!(r.sessions[queues].queue));
                     queues += 1;
                 }
-                ServerFrame::Event { event: SessionEvent::Part { .. } | SessionEvent::Message { .. }, .. } =>
-                    panic!("unexpected dispatch"),
+                ServerFrame::Event {
+                    event: SessionEvent::Part { .. } | SessionEvent::Message { .. },
+                    ..
+                } => panic!("unexpected dispatch"),
                 _ => {}
             }
         }
@@ -3038,11 +3899,17 @@ mod tests {
     }
 
     async fn delivered(hub: &Arc<Hub>, r: &UpdateResume, result: Option<&UpdateResultFile>) {
-        assert!(lock(&hub.update.recovery).is_none() && !hub.update.quarantined.load(Ordering::Acquire));
+        assert!(
+            lock(&hub.update.recovery).is_none() && !hub.update.quarantined.load(Ordering::Acquire)
+        );
         let status = hub.update.status_for(true);
         if let Some(f) = result {
-            assert!(status.phase == UpdatePhase::Error && status.just_updated_from.is_none()
-                && lock(&hub.update.state).error.as_ref() == Some(&f.error), "delivered feedback");
+            assert!(
+                status.phase == UpdatePhase::Error
+                    && status.just_updated_from.is_none()
+                    && lock(&hub.update.state).error.as_ref() == Some(&f.error),
+                "delivered feedback"
+            );
         } else {
             assert!(status.just_updated_from.as_deref() == Some(r.updated_from.as_str()));
         }
@@ -3055,7 +3922,11 @@ mod tests {
             assert!(!st.text_base.conflicted() && st.queue.is_empty());
             assert!(st.last_run_id.is_some() != e.queue.is_empty());
             if !e.queue.is_empty() {
-                assert!(st.messages.last().is_some_and(|m| m.role == Role::Assistant && m.raw_text() == "done"));
+                assert!(
+                    st.messages
+                        .last()
+                        .is_some_and(|m| m.role == Role::Assistant && m.raw_text() == "done")
+                );
                 for q in &e.queue {
                     assert!(st.messages.iter().filter(|m| m.id == q.id).count() == 1);
                 }
@@ -3076,7 +3947,9 @@ mod tests {
                 rewrite(&old, &s.id, &rows, reverse, false);
                 close_generation(old, watch).await;
                 let (hub, watch) = lab.open(mode);
-                let live = crate::ops::get_or_load(&hub, &s.id).await.unwrap_or_else(|_| panic!("cold"));
+                let live = crate::ops::get_or_load(&hub, &s.id)
+                    .await
+                    .unwrap_or_else(|_| panic!("cold"));
                 let winner = resident(&hub, &s.id, &rows, 3);
                 assert!(Arc::ptr_eq(&winner, &live));
                 let original = freeze(&hub, &live);
@@ -3089,8 +3962,15 @@ mod tests {
                 unchanged(&hub, &original);
                 rows[0].id = "old".into();
                 rewrite(&hub, &s.id, &rows, reverse, false);
-                assert!(load_suspended(&hub, entry(&s, vec![q.clone()])).await.is_err());
-                batches(&hub, &[(&s.id, 3, &[&alias], false), (&s.id, 3, &["q"], false)]);
+                assert!(
+                    load_suspended(&hub, entry(&s, vec![q.clone()]))
+                        .await
+                        .is_err()
+                );
+                batches(
+                    &hub,
+                    &[(&s.id, 3, &[&alias], false), (&s.id, 3, &["q"], false)],
+                );
                 unchanged(&hub, &original);
                 // Even deleting both physical hits cannot erase the winner's frozen history.
                 rows[2].id = "other".into();
@@ -3098,19 +3978,31 @@ mod tests {
                 assert!(live.lock().text_base.ambiguous(&q.id));
                 assert!(load_suspended(&hub, entry(&s, vec![q])).await.is_err());
                 assert!(hits(&hub, Step::PrefixReturned) == 1 && live.lock().queue.is_empty());
-                expect_trace(&hub, &prefixes(&[(&s.id, 3, &[&alias], false),
-                    (&s.id, 3, &["q"], false), (&s.id, 3, &["q"], true)]));
+                expect_trace(
+                    &hub,
+                    &prefixes(&[
+                        (&s.id, 3, &[&alias], false),
+                        (&s.id, 3, &["q"], false),
+                        (&s.id, 3, &["q"], true),
+                    ]),
+                );
                 unchanged(&hub, &original);
                 close_generation(hub, watch).await;
                 lab.finish(0).await;
             }
-            for (landed, reverse, bad) in [(true, false, false), (true, true, false),
-                (true, true, true), (false, false, false), (false, false, true)]
-            {
+            for (landed, reverse, bad) in [
+                (true, false, false),
+                (true, true, false),
+                (true, true, true),
+                (false, false, false),
+                (false, false, true),
+            ] {
                 for hit in [None, Some("a"), Some("b"), Some("z")] {
                     let lab = Lab::new().await;
                     let probe = mode == "shared" && landed && !reverse && !bad && hit.is_none();
-                    if probe { sentinels(&lab); }
+                    if probe {
+                        sentinels(&lab);
+                    }
                     let (old, watch) = lab.open("shared");
                     let queue = vec![text("a"), text("b"), text("z")];
                     let mut rows = history_tail(if landed { &queue } else { &[] });
@@ -3123,8 +4015,11 @@ mod tests {
                             (st.cfg.clone(), st.info.clone())
                         };
                         check_prompt(&crate::prompt::build(&crate::prompt::PromptInput {
-                            cfg: &cfg, agent: &info.agent, cwd: Path::new(&info.cwd),
-                            home: None, mcp_instructions: vec![],
+                            cfg: &cfg,
+                            agent: &info.agent,
+                            cwd: Path::new(&info.cwd),
+                            home: None,
+                            mcp_instructions: vec![],
                         }));
                     }
                     let mut r = pair(ref_proto::now_ms()).0;
@@ -3147,8 +4042,10 @@ mod tests {
                         let draft = freeze(h, &live);
                         same_messages(&draft.messages, &rows[1..]);
                         [Expected::Live(draft)]
-                    }).await;
-                    let checks: &[(&str, u64, &[&str], bool)] = &[(&s.id, 1, &["a", "b", "z"], hit.is_none())];
+                    })
+                    .await;
+                    let checks: &[(&str, u64, &[&str], bool)] =
+                        &[(&s.id, 1, &["a", "b", "z"], hit.is_none())];
                     batches(&hub, checks);
                     if hit.is_some() {
                         assert!(hits(&hub, Step::BeforeInstall(0)) == 0);
@@ -3163,25 +4060,47 @@ mod tests {
                         check_prompt(live.lock().system.as_deref().expect("cold system"));
                     }
                     close_generation(hub, watch).await;
-                    if hit.is_some() { lab.finish(0).await; }
-                    else { lab.expect_members(&[&s.id]).await; }
+                    if hit.is_some() {
+                        lab.finish(0).await;
+                    } else {
+                        lab.expect_members(&[&s.id]).await;
+                    }
                 }
             }
         }
     }
 
     fn pending(sid: &str) -> PendingUpdateTool {
-        PendingUpdateTool { session_id: sid.into(), message_id: "p".into(), call_id: "tool".into(),
-            part_index: 0, from_version: "1".into(), to_version: ref_proto::APP_VERSION.into() }
+        PendingUpdateTool {
+            session_id: sid.into(),
+            message_id: "p".into(),
+            call_id: "tool".into(),
+            part_index: 0,
+            from_version: "1".into(),
+            to_version: ref_proto::APP_VERSION.into(),
+        }
     }
 
     fn running() -> Message {
-        let mut m = crate::session::new_message(Role::Assistant, MessageSource::Human, vec![Part::Tool {
-            call_id: "tool".into(), name: "ref_update".into(), purpose: "update".into(),
-            input: json!({"action":"apply"}), raw_input: r#"{"action":"apply"}"#.into(),
-            state: ToolState::Running, output: None, meta: None, images: vec![],
-            time: 1, time_end: None, run_at: None, provider_data: None,
-        }]);
+        let mut m = crate::session::new_message(
+            Role::Assistant,
+            MessageSource::Human,
+            vec![Part::Tool {
+                call_id: "tool".into(),
+                name: "ref_update".into(),
+                purpose: "update".into(),
+                input: json!({"action":"apply"}),
+                raw_input: r#"{"action":"apply"}"#.into(),
+                state: ToolState::Running,
+                output: None,
+                meta: None,
+                images: vec![],
+                time: 1,
+                time_end: None,
+                run_at: None,
+                provider_data: None,
+            }],
+        );
         m.id = "p".into();
         m.time_end = Some(m.time);
         m
@@ -3198,23 +4117,42 @@ mod tests {
 
     // Drain disjoint intervals. Empty Queue notifications, streaming Parts
     // and whole-message replays cannot witness an installation or settlement.
-    fn pt_events(hub: &Hub, c: &crate::hub::Conn, r: &UpdateResume, installing: bool) -> Option<Part> {
+    fn pt_events(
+        hub: &Hub,
+        c: &crate::hub::Conn,
+        r: &UpdateResume,
+        installing: bool,
+    ) -> Option<Part> {
         check_observer(hub, c);
-        let mut expected = r.sessions.iter().filter(|s| installing && !s.queue.is_empty());
+        let mut expected = r
+            .sessions
+            .iter()
+            .filter(|s| installing && !s.queue.is_empty());
         let mut terminal = None;
         for frame in c.out.drain() {
-            let ServerFrame::Event { session_id, event } = frame else { continue };
+            let ServerFrame::Event { session_id, event } = frame else {
+                continue;
+            };
             match event {
                 SessionEvent::Queue { messages } if !messages.is_empty() => {
                     let next = expected.next().expect("extra installation");
                     assert!(session_id == next.id, "installation order");
                     same_messages(&messages, &next.queue);
                 }
-                SessionEvent::Part { message_id, index, part } if message_id == "p"
+                SessionEvent::Part {
+                    message_id,
+                    index,
+                    part,
+                } if message_id == "p"
                     || matches!(&part, Part::Tool { call_id, .. } if call_id == "tool") =>
                 {
-                    assert!(session_id == r.sessions[0].id && message_id == "p" && index == 0
-                        && matches!(&part, Part::Tool { call_id, .. } if call_id == "tool"), "wrong slot");
+                    assert!(
+                        session_id == r.sessions[0].id
+                            && message_id == "p"
+                            && index == 0
+                            && matches!(&part, Part::Tool { call_id, .. } if call_id == "tool"),
+                        "wrong slot"
+                    );
                     assert!(terminal.replace(part).is_none(), "duplicate settlement");
                 }
                 _ => {}
@@ -3228,10 +4166,29 @@ mod tests {
     // Only the clock value comes from the observation. Preserve the sealed
     // assistant, tool identity, input, start, absent metadata and cleared run_at.
     fn pt_message(original: &Message, observed: &Part, want: ToolState, text: String) -> Message {
-        let Part::Tool { time_end: Some(end), .. } = observed else { panic!("missing tool end") };
-        assert!(*end >= original.time && *end <= ref_proto::now_ms(), "tool clock");
+        let Part::Tool {
+            time_end: Some(end),
+            ..
+        } = observed
+        else {
+            panic!("missing tool end")
+        };
+        assert!(
+            *end >= original.time && *end <= ref_proto::now_ms(),
+            "tool clock"
+        );
         let mut m = original.clone();
-        let [Part::Tool { state, output, time_end, .. }] = &mut m.parts[..] else { panic!("fixture slot") };
+        let [
+            Part::Tool {
+                state,
+                output,
+                time_end,
+                ..
+            },
+        ] = &mut m.parts[..]
+        else {
+            panic!("fixture slot")
+        };
         *state = want;
         *output = Some(text);
         *time_end = Some(*end);
@@ -3239,24 +4196,50 @@ mod tests {
         m
     }
 
-    fn pt_run(hub: &Hub, draft: &Draft, history: &[Message], conflict: bool, finished: bool) -> (u64, Message) {
+    fn pt_run(
+        hub: &Hub,
+        draft: &Draft,
+        history: &[Message],
+        conflict: bool,
+        finished: bool,
+    ) -> (u64, Message) {
         let s = &draft.session;
-        assert!(hub.session(&s.id).is_some_and(|v| Arc::ptr_eq(&v, s)), "winner changed");
+        assert!(
+            hub.session(&s.id).is_some_and(|v| Arc::ptr_eq(&v, s)),
+            "winner changed"
+        );
         let st = s.lock();
         check_lab_route(hub, &st);
         let run = st.last_run_id.expect("missing run");
-        assert!(st.info.id == s.id && !st.closed && Arc::ptr_eq(&st.text_base, &draft.base)
-            && st.text_base.conflicted() == conflict && st.window_start_seq == 1
-            && st.queue.is_empty() && st.handoff_queue.is_none() && st.run.as_ref().is_none_or(|r| r.id == run));
+        assert!(
+            st.info.id == s.id
+                && !st.closed
+                && Arc::ptr_eq(&st.text_base, &draft.base)
+                && st.text_base.conflicted() == conflict
+                && st.window_start_seq == 1
+                && st.queue.is_empty()
+                && st.handoff_queue.is_none()
+                && st.run.as_ref().is_none_or(|r| r.id == run)
+        );
         let (tail, prefix) = st.messages.split_last().expect("model tail");
         same_messages(prefix, &history[1..]);
-        assert!(tail.role == Role::Assistant && tail.agent.as_deref() == Some("build")
-            && tail.model.as_ref() == Some(&st.info.model) && tail.error.is_none()
-            && !history.iter().any(|m| m.id == tail.id));
+        assert!(
+            tail.role == Role::Assistant
+                && tail.agent.as_deref() == Some("build")
+                && tail.model.as_ref() == Some(&st.info.model)
+                && tail.error.is_none()
+                && !history.iter().any(|m| m.id == tail.id)
+        );
         if finished {
-            assert!(st.run.is_none() && st.info.status == SessionStatus::Idle && st.info.last_error.is_none()
-                && tail.time_end.is_some() && tail.usage.is_some()
-                && matches!(&tail.parts[..], [Part::Text { text, .. }] if text == "done"), "model completion");
+            assert!(
+                st.run.is_none()
+                    && st.info.status == SessionStatus::Idle
+                    && st.info.last_error.is_none()
+                    && tail.time_end.is_some()
+                    && tail.usage.is_some()
+                    && matches!(&tail.parts[..], [Part::Text { text, .. }] if text == "done"),
+                "model completion"
+            );
         }
         (run, tail.clone())
     }
@@ -3278,20 +4261,33 @@ mod tests {
             use DbPoint::*;
             let arm = |sid, p| final_probe::arm(path, sid, p);
             Self {
-                live: arm(a, LiveStart), staged: arm(a, Staged), committed: arm(a, Committed),
-                cleaned: arm(a, AfterCleanup), checked: [arm(a, CheckedQueued), arm(a, CheckedStart),
-                    arm(b, CheckedQueued), arm(b, CheckedStart)],
+                live: arm(a, LiveStart),
+                staged: arm(a, Staged),
+                committed: arm(a, Committed),
+                cleaned: arm(a, AfterCleanup),
+                checked: [
+                    arm(a, CheckedQueued),
+                    arm(a, CheckedStart),
+                    arm(b, CheckedQueued),
+                    arm(b, CheckedStart),
+                ],
                 answered: [arm(a, Answered), arm(b, Answered)],
             }
         }
 
         fn held(&self, peer: &Gate) {
-            assert!(peer.reached(Duration::ZERO) && peer.count() == 1, "peer save gate");
+            assert!(
+                peer.reached(Duration::ZERO) && peer.count() == 1,
+                "peer save gate"
+            );
             assert_eq!(self.live.count(), 0, "unchecked caller save");
             for gate in [&self.staged, &self.committed, &self.cleaned] {
                 assert_eq!(gate.count(), 1, "caller save before peer");
             }
-            assert!(self.checked.iter().all(|g| g.count() == 1), "missing or duplicate checked save");
+            assert!(
+                self.checked.iter().all(|g| g.count() == 1),
+                "missing or duplicate checked save"
+            );
             assert_eq!(self.answered.each_ref().map(Gate::count), [1, 0]);
         }
     }
@@ -3299,7 +4295,9 @@ mod tests {
     async fn pt_close(hub: Arc<Hub>, watch: w3_db::Watch, exits: [Gate; 2]) {
         close_generation(hub, watch).await;
         let deadline = Instant::now() + WAIT;
-        for exit in exits { assert!(exit.seen_before(1, deadline).await, "conflict watcher"); }
+        for exit in exits {
+            assert!(exit.seen_before(1, deadline).await, "conflict watcher");
+        }
     }
 
     async fn pt_receipt_case(mode: &str, queued: bool, feedback: bool) -> PtEvidence {
@@ -3312,20 +4310,28 @@ mod tests {
         let peer = seed(&old, &other).await;
         let (a, b) = (caller.id.clone(), peer.id.clone());
         assert!(a != b);
-        let exits = |hub: &Hub| [&a, &b].map(|id| final_probe::arm(&hub.store.path, id, DbPoint::WatchExit));
+        let exits = |hub: &Hub| {
+            [&a, &b].map(|id| final_probe::arm(&hub.store.path, id, DbPoint::WatchExit))
+        };
         let prompt = |id: &str, body: &str| {
             let mut m = user_message(MessageSource::Human, body.into(), vec![]);
             m.id = id.into();
             m
         };
         let (mut r, f) = pair(ref_proto::now_ms());
-        let q = if queued { vec![prompt("u", "caller-u")] } else { vec![] };
+        let q = if queued {
+            vec![prompt("u", "caller-u")]
+        } else {
+            vec![]
+        };
         r.sessions = vec![entry(&caller, q), entry(&peer, vec![prompt("w", "peer-w")])];
         r.pending_update_tool = Some(pending(&a));
         // Ordinary inbound samples, not evidence of the old apply's authority.
         assert!(write_resume(&lab.dir, &r).is_ok());
         let result = feedback.then_some(f);
-        if let Some(f) = &result { assert!(write_result(&lab.dir, f).is_ok()); }
+        if let Some(f) = &result {
+            assert!(write_result(&lab.dir, f).is_ok());
+        }
         drop((caller, peer));
         let old_exits = exits(&old);
         pt_close(old, watch, old_exits).await;
@@ -3355,24 +4361,46 @@ mod tests {
             let h = &hub;
             let expected = &r;
             let rec = material(h, expected, result.as_ref());
-            let ops: &[SlotOp] = if feedback { &[SlotOp::Rename, SlotOp::Feedback, SlotOp::Claimed] }
-                else { &[SlotOp::Rename, SlotOp::Claimed] };
+            let ops: &[SlotOp] = if feedback {
+                &[SlotOp::Rename, SlotOp::Feedback, SlotOp::Claimed]
+            } else {
+                &[SlotOp::Rename, SlotOp::Claimed]
+            };
             assert!(calls(h, IoPoint::BeforeCall) == ops && calls(h, IoPoint::ReturnedOk) == ops);
-            assert!(probe.initializations() == [2, 2, 2, 2, 0]
-                && probe.count(crate::ops::tests::Point::OtherWinner) == 0 && h.sessions().len() == 2);
+            assert!(
+                probe.initializations() == [2, 2, 2, 2, 0]
+                    && probe.count(crate::ops::tests::Point::OtherWinner) == 0
+                    && h.sessions().len() == 2
+            );
             let winner = |entry: &SuspendedSession| {
                 let s = h.session(&entry.id).expect("missing winner");
                 let d = freeze(h, &s);
-                assert!(s.id == entry.id && d.window == 1 && d.last.is_none() && !d.closed
-                    && !d.conflict && d.shadow.is_none() && d.force != entry.queue.is_empty());
+                assert!(
+                    s.id == entry.id
+                        && d.window == 1
+                        && d.last.is_none()
+                        && !d.closed
+                        && !d.conflict
+                        && d.shadow.is_none()
+                        && d.force != entry.queue.is_empty()
+                );
                 same_messages(&d.queue, &entry.queue);
                 d
             };
             let da = winner(&expected.sessions[0]);
             let db = winner(&expected.sessions[1]);
             assert!(!Arc::ptr_eq(&da.base, &db.base));
-            let state = if feedback { ToolState::Error } else { ToolState::Done };
-            before[2] = pt_message(&original[2], &da.messages[1].parts[0], state, pt_output(feedback));
+            let state = if feedback {
+                ToolState::Error
+            } else {
+                ToolState::Done
+            };
+            before[2] = pt_message(
+                &original[2],
+                &da.messages[1].parts[0],
+                state,
+                pt_output(feedback),
+            );
             same_messages(&da.messages, &before[1..]);
             same_messages(&db.messages, &other[1..]);
             assert!(pt_events(h, &c, expected, true).is_none());
@@ -3384,42 +4412,85 @@ mod tests {
             assert!(Instant::now() < deadline);
             (da, db, Arc::downgrade(&rec))
         };
-        let cancelled_before = matches!(before[2].parts[0], Part::Tool { state: ToolState::Cancelled, .. });
+        let cancelled_before = matches!(
+            before[2].parts[0],
+            Part::Tool {
+                state: ToolState::Cancelled,
+                ..
+            }
+        );
         let reader = hub.clone();
         let rows = [(a.clone(), before.clone()), (b.clone(), delivered.clone())];
         tokio::task::spawn_blocking(move || {
-            for (sid, rows) in rows { snapshot(&reader, &sid, &rows, false); }
-        }).await.unwrap_or_else(|_| panic!("held snapshot"));
+            for (sid, rows) in rows {
+                snapshot(&reader, &sid, &rows, false);
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("held snapshot"));
         gates.held(&stop);
-        let early_pair = hits(&hub, Step::BeforeDispatch(0)) != 0 || hits(&hub, Step::BeforeDispatch(1)) != 0;
+        let early_pair =
+            hits(&hub, Step::BeforeDispatch(0)) != 0 || hits(&hub, Step::BeforeDispatch(1)) != 0;
         assert!(!restore.is_finished() && !early_pair && hits(&hub, Step::Retiring) == 0);
-        assert!(matches!(rx.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Empty)));
+        assert!(matches!(
+            rx.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ));
         stop.release();
-        assert!(matches!(timeout_at(deadline.into(), restore).await, Ok(Ok(()))));
-        assert!(stop.reached(Duration::ZERO) && Instant::now() < deadline, "peer hold expired");
+        assert!(matches!(
+            timeout_at(deadline.into(), restore).await,
+            Ok(Ok(()))
+        ));
+        assert!(
+            stop.reached(Duration::ZERO) && Instant::now() < deadline,
+            "peer hold expired"
+        );
         let mut settled = original;
         let dispatch = async {
             let keys: &[&str] = if queued { &["u", "p"] } else { &["p"] };
-            expect_trace(&hub, &dispatched(prefixes(&[(&a, 1, keys, true), (&b, 1, &["w"], true)]), 2, false));
+            expect_trace(
+                &hub,
+                &dispatched(
+                    prefixes(&[(&a, 1, keys, true), (&b, 1, &["w"], true)]),
+                    2,
+                    false,
+                ),
+            );
             assert!(rec.upgrade().is_none() && lock(&hub.update.recovery).is_none());
-            assert!(hub.update.last_open_allowed() && !hub.update.quarantined.load(Ordering::Acquire));
+            assert!(
+                hub.update.last_open_allowed() && !hub.update.quarantined.load(Ordering::Acquire)
+            );
             let status = hub.update.status_for(true);
             if feedback {
-                assert!(status.phase == UpdatePhase::Error && status.just_updated_from.is_none()
-                    && lock(&hub.update.state).error.as_deref() == Some("failed"));
+                assert!(
+                    status.phase == UpdatePhase::Error
+                        && status.just_updated_from.is_none()
+                        && lock(&hub.update.state).error.as_deref() == Some("failed")
+                );
             } else {
-                assert!(status.phase == UpdatePhase::Idle && status.just_updated_from.as_deref() == Some("1"));
+                assert!(
+                    status.phase == UpdatePhase::Idle
+                        && status.just_updated_from.as_deref() == Some("1")
+                );
             }
             let mut seen = [false; 2];
             for _ in 0..2 {
                 let (sid, wire) = rx.recv().await.expect("model probe closed");
-                let i = if sid == a && wire == (PtWire::Caller { queued, feedback }) { 0 }
-                    else if sid == b && wire == PtWire::Peer { 1 }
-                    else { panic!("unexpected model request") };
+                let i = if sid == a && wire == (PtWire::Caller { queued, feedback }) {
+                    0
+                } else if sid == b && wire == PtWire::Peer {
+                    1
+                } else {
+                    panic!("unexpected model request")
+                };
                 assert!(!std::mem::replace(&mut seen[i], true), "duplicate request");
             }
             let part = pt_events(&hub, &c, &r, false).expect("missing tool settlement");
-            let state = if feedback { ToolState::Error } else { ToolState::Done };
+            let state = if feedback {
+                ToolState::Error
+            } else {
+                ToolState::Done
+            };
             settled[2] = pt_message(&settled[2], &part, state, pt_output(feedback));
             settled.extend_from_slice(&da.queue);
             let ra = pt_run(&hub, &da, &settled, false, false);
@@ -3429,14 +4500,19 @@ mod tests {
             same_messages(&settled, &before);
             (ra, rb)
         };
-        let (ra, rb) = timeout_at(deadline.into(), dispatch).await.expect("dispatch window lost");
+        let (ra, rb) = timeout_at(deadline.into(), dispatch)
+            .await
+            .expect("dispatch window lost");
 
         // Idle precedes finish_run's persist. In this isolated generation the
         // index and Draft are the only permanent Session owners. RunGuard and
         // run_task both retain it across the final enqueue.
         let end = Instant::now() + WAIT;
         for d in [&da, &db] {
-            assert!(crate::engine::wait_idle(&d.session, end.saturating_duration_since(Instant::now())).await);
+            assert!(
+                crate::engine::wait_idle(&d.session, end.saturating_duration_since(Instant::now()))
+                    .await
+            );
             while Arc::strong_count(&d.session) != 2 {
                 assert!(Instant::now() < end, "run owner retained");
                 tokio::task::yield_now().await;
@@ -3449,13 +4525,20 @@ mod tests {
         let store = hub.store.clone();
         let sid = a.clone();
         let fence = tokio::task::spawn_blocking(move || final_probe::fence(&store, &sid, end));
-        assert!(matches!(timeout_at(end.into(), fence).await, Ok(Ok(Ok(true)))), "store drain");
+        assert!(
+            matches!(timeout_at(end.into(), fence).await, Ok(Ok(Ok(true)))),
+            "store drain"
+        );
         assert!(stop.reached(Duration::ZERO) && gates.checked.iter().all(|g| g.count() == 1));
         assert_eq!(gates.answered.each_ref().map(Gate::count), [1, 1]);
         assert_eq!(gates.live.count() + 1, gates.cleaned.count());
         let caller_conflict = da.base.conflicted();
-        assert!(!caller_conflict && gates.committed.count() > 1
-            && gates.committed.count() == gates.cleaned.count() && gates.staged.count() == gates.committed.count());
+        assert!(
+            !caller_conflict
+                && gates.committed.count() > 1
+                && gates.committed.count() == gates.cleaned.count()
+                && gates.staged.count() == gates.committed.count()
+        );
         let (run_a, tail_a) = pt_run(&hub, &da, &settled, caller_conflict, true);
         let (run_b, tail_b) = pt_run(&hub, &db, &delivered, false, true);
         assert!(run_a == ra.0 && run_b == rb.0 && tail_a.id == ra.1.id && tail_b.id == rb.1.id);
@@ -3466,13 +4549,21 @@ mod tests {
         let data = hub.opts.data_dir.clone();
         // Classify the physical caller independently of the conflict flag.
         // Both full snapshots below must then agree with the entire history.
-        let db_read = rusqlite::Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-            .unwrap_or_else(|_| panic!("terminal reader"));
-        let raw: String = db_read.query_row(
-            "SELECT data FROM messages WHERE session_id=?1 AND seq=2 AND id='p'",
-            [&a], |row| row.get(0)).unwrap_or_else(|_| panic!("terminal row"));
+        let db_read = rusqlite::Connection::open_with_flags(
+            &path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap_or_else(|_| panic!("terminal reader"));
+        let raw: String = db_read
+            .query_row(
+                "SELECT data FROM messages WHERE session_id=?1 AND seq=2 AND id='p'",
+                [&a],
+                |row| row.get(0),
+            )
+            .unwrap_or_else(|_| panic!("terminal row"));
         assert!(db_read.close().is_ok());
-        let saved: serde_json::Value = serde_json::from_str(&raw).unwrap_or_else(|_| panic!("terminal data"));
+        let saved: serde_json::Value =
+            serde_json::from_str(&raw).unwrap_or_else(|_| panic!("terminal data"));
         let disk_cancelled = saved["parts"][0]["state"] == json!(ToolState::Cancelled);
         let disk_matches_part = saved == json!(settled[2]);
         assert!(disk_cancelled != disk_matches_part && disk_cancelled == caller_conflict);
@@ -3484,8 +4575,17 @@ mod tests {
         snapshot_at(&path, &data, &a, disk, false);
         snapshot_at(&path, &data, &b, &delivered, false);
         lab.expect_members(&[&a, &b]).await;
-        assert!(matches!(rx.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Disconnected)));
-        PtEvidence { cancelled_before, early_pair, caller_conflict, disk_cancelled, disk_matches_part }
+        assert!(matches!(
+            rx.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Disconnected)
+        ));
+        PtEvidence {
+            cancelled_before,
+            early_pair,
+            caller_conflict,
+            disk_cancelled,
+            disk_matches_part,
+        }
     }
 
     // A missed dispatch or missing model request is not a passing control.
@@ -3504,16 +4604,26 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn claimed_tool_must_not_persist_loader_cancellation() {
         let cases = pt_matrix().await;
-        let safe = |e: &PtEvidence| !e.cancelled_before && !e.caller_conflict && !e.disk_cancelled && e.disk_matches_part;
-        assert!(cases.iter().all(|(_, _, queued, control)| safe(control) && safe(queued)),
-            "terminal durability (mode, feedback, queued, control): {cases:?}");
+        let safe = |e: &PtEvidence| {
+            !e.cancelled_before && !e.caller_conflict && !e.disk_cancelled && e.disk_matches_part
+        };
+        assert!(
+            cases
+                .iter()
+                .all(|(_, _, queued, control)| safe(control) && safe(queued)),
+            "terminal durability (mode, feedback, queued, control): {cases:?}"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn claimed_tool_must_not_dispatch_without_receipts() {
         let cases = pt_matrix().await;
-        assert!(cases.iter().all(|(_, _, queued, control)| !queued.early_pair && !control.early_pair),
-            "premature dispatch (mode, feedback, queued, control): {cases:?}");
+        assert!(
+            cases
+                .iter()
+                .all(|(_, _, queued, control)| !queued.early_pair && !control.early_pair),
+            "premature dispatch (mode, feedback, queued, control): {cases:?}"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3522,24 +4632,44 @@ mod tests {
             for with_queue in [false, true] {
                 for feedback in [false, true] {
                     for hit in [None, Some("p"), Some("v")] {
-                        if !with_queue && hit == Some("v") { continue; }
+                        if !with_queue && hit == Some("v") {
+                            continue;
+                        }
                         let lab = Lab::new().await;
                         let (old, watch) = lab.open("shared");
                         let mut rows = history_tail(&[running()]);
-                        assert!(rows.iter().filter(|m| m.id == "p").count() == 1
-                            && matches!(&rows[2].parts[..], [Part::Tool { state: ToolState::Running, .. }]));
+                        assert!(
+                            rows.iter().filter(|m| m.id == "p").count() == 1
+                                && matches!(
+                                    &rows[2].parts[..],
+                                    [Part::Tool {
+                                        state: ToolState::Running,
+                                        ..
+                                    }]
+                                )
+                        );
                         let caller = seed(&old, &rows).await;
                         let mut other = history_tail(&[]);
                         other[0].id = "p".into();
                         let peer = seed(&old, &other).await;
                         let silent = seed(&old, &other).await;
                         let (mut r, f) = pair(ref_proto::now_ms());
-                        let q = if with_queue { vec![text("u"), text("v")] } else { vec![] };
-                        r.sessions = vec![entry(&caller, q), entry(&peer, vec![text("w")]), entry(&silent, vec![])];
+                        let q = if with_queue {
+                            vec![text("u"), text("v")]
+                        } else {
+                            vec![]
+                        };
+                        r.sessions = vec![
+                            entry(&caller, q),
+                            entry(&peer, vec![text("w")]),
+                            entry(&silent, vec![]),
+                        ];
                         r.pending_update_tool = Some(pending(&caller.id));
                         assert!(write_resume(&lab.dir, &r).is_ok());
                         let result = feedback.then_some(f);
-                        if let Some(f) = &result { assert!(write_result(&lab.dir, f).is_ok()); }
+                        if let Some(f) = &result {
+                            assert!(write_result(&lab.dir, f).is_ok());
+                        }
                         close_generation(old, watch).await;
                         let (hub, watch) = lab.open(mode);
                         let c = observer(&hub);
@@ -3555,19 +4685,41 @@ mod tests {
                             {
                                 let st = live.lock();
                                 check_lab_route(h, &st);
-                                assert!(st.window_start_seq == 1 && st.messages.len() == 2 && !st.text_base.conflicted());
-                                assert!(st.info.id == sid && !st.closed && !st.force_persist && st.run.is_none()
-                                    && st.last_run_id.is_none() && st.queue.is_empty() && st.handoff_queue.is_none());
+                                assert!(
+                                    st.window_start_seq == 1
+                                        && st.messages.len() == 2
+                                        && !st.text_base.conflicted()
+                                );
+                                assert!(
+                                    st.info.id == sid
+                                        && !st.closed
+                                        && !st.force_persist
+                                        && st.run.is_none()
+                                        && st.last_run_id.is_none()
+                                        && st.queue.is_empty()
+                                        && st.handoff_queue.is_none()
+                                );
                                 same_messages(&st.messages[..1], &rows[1..2]);
                                 assert!(pending_matches(&st, &pending(&sid), true));
-                                assert!(matches!(&st.messages[1].parts[..], [Part::Tool { state: ToolState::Cancelled, .. }]));
+                                assert!(matches!(
+                                    &st.messages[1].parts[..],
+                                    [Part::Tool {
+                                        state: ToolState::Cancelled,
+                                        ..
+                                    }]
+                                ));
                             }
                             if let Some(id) = hit {
                                 rows[0].id = id.into();
                                 rewrite(h, &sid, &rows, false, false);
                             }
-                            [Expected::Live(freeze(h, &live)), Expected::Absent, Expected::Absent]
-                        }).await;
+                            [
+                                Expected::Live(freeze(h, &live)),
+                                Expected::Absent,
+                                Expected::Absent,
+                            ]
+                        })
+                        .await;
                         let keys: &[&str] = if with_queue { &["u", "v", "p"] } else { &["p"] };
                         if hit.is_some() {
                             batches(&hub, &[(&caller.id, 1, keys, false)]);
@@ -3575,12 +4727,18 @@ mod tests {
                             expect_trace(&hub, &prefixes(&[(&caller.id, 1, keys, false)]));
                             refused(&hub, &c, &r, result.as_ref(), &want).await;
                         } else {
-                            let checks: &[(&str, u64, &[&str], bool)] = &[(&caller.id, 1, keys, true),
-                                (&peer.id, 1, &["w"], true), (&silent.id, 1, &[], true)];
+                            let checks: &[(&str, u64, &[&str], bool)] = &[
+                                (&caller.id, 1, keys, true),
+                                (&peer.id, 1, &["w"], true),
+                                (&silent.id, 1, &[], true),
+                            ];
                             batches(&hub, checks);
                             expect_trace(&hub, &dispatched(prefixes(checks), 3, false));
                             for i in 0..3 {
-                                assert!(hits(&hub, Step::Installed(i)) == 1 && hits(&hub, Step::BeforeDispatch(i)) == 1);
+                                assert!(
+                                    hits(&hub, Step::Installed(i)) == 1
+                                        && hits(&hub, Step::BeforeDispatch(i)) == 1
+                                );
                             }
                             let live = hub.session(&silent.id).expect("silent");
                             let st = live.lock();
@@ -3588,8 +4746,11 @@ mod tests {
                             assert!(st.run.is_none() && st.last_run_id.is_none());
                         }
                         close_generation(hub, watch).await;
-                        if hit.is_some() { lab.finish(0).await; }
-                        else { lab.expect_members(&[&caller.id, &peer.id]).await; }
+                        if hit.is_some() {
+                            lab.finish(0).await;
+                        } else {
+                            lab.expect_members(&[&caller.id, &peer.id]).await;
+                        }
                     }
                 }
             }
@@ -3615,14 +4776,26 @@ mod tests {
         }
     }
 
-    fn perturb(h: &Hub, e: &SuspendedSession, rows: &[Message], s: &Arc<Session>, change: &str) -> Expected {
+    fn perturb(
+        h: &Hub,
+        e: &SuspendedSession,
+        rows: &[Message],
+        s: &Arc<Session>,
+        change: &str,
+    ) -> Expected {
         let before = freeze(h, s);
         assert!(!before.force && !h.shutdown.is_cancelled());
         if change == "unload" {
             assert!(h.remove_session(&e.id).is_some_and(|v| Arc::ptr_eq(&v, s)));
             let other = {
                 let st = s.lock();
-                Session::new(st.info.clone(), rows[1..].to_vec(), st.cfg.clone(), false, false)
+                Session::new(
+                    st.info.clone(),
+                    rows[1..].to_vec(),
+                    st.cfg.clone(),
+                    false,
+                    false,
+                )
             };
             assert!(!Arc::ptr_eq(s, &other) && other.id == s.id && other.lock().run.is_none());
             check_lab_route(h, &other.lock());
@@ -3631,9 +4804,18 @@ mod tests {
             unchanged(h, &before);
             let current = freeze(h, &other);
             same_messages(&current.messages, &rows[1..]);
-            assert!(current.queue.is_empty() && current.shadow.is_none() && !current.conflict
-                && !current.force && !current.closed && current.last.is_none());
-            return Expected::Replaced { original: freeze(h, s), current };
+            assert!(
+                current.queue.is_empty()
+                    && current.shadow.is_none()
+                    && !current.conflict
+                    && !current.force
+                    && !current.closed
+                    && current.last.is_none()
+            );
+            return Expected::Replaced {
+                original: freeze(h, s),
+                current,
+            };
         }
 
         let arrival = matches!(change, "queued" | "shadow").then(|| text("arrival"));
@@ -3645,12 +4827,20 @@ mod tests {
                 "base" => st.text_base = crate::store::TextBase::fresh(),
                 "window" => st.window_start_seq = 0,
                 "last" => st.last_run_id = Some(99),
-                "remove" => { assert!(st.messages.pop().is_some()); }
+                "remove" => {
+                    assert!(st.messages.pop().is_some());
+                }
                 "append" => st.messages.extend_from_slice(&e.queue),
                 "replace" => st.messages[1].id = "other".into(),
-                "text" => st.messages[1].parts = vec![Part::Text { text: "changed".into(), time: 1 }],
+                "text" => {
+                    st.messages[1].parts = vec![Part::Text {
+                        text: "changed".into(),
+                        time: 1,
+                    }]
+                }
                 "image" => st.messages[1].parts.push(Part::Image {
-                    image: image.clone().expect("image"), name: None,
+                    image: image.clone().expect("image"),
+                    name: None,
                 }),
                 "queued" => st.queue.push_back(arrival.clone().expect("arrival")),
                 "shadow" => st.handoff_queue = Some(vec![arrival.clone().expect("arrival")].into()),
@@ -3660,24 +4850,50 @@ mod tests {
             }
         }
         let draft = freeze(h, s);
-        assert!(Arc::ptr_eq(&draft.base, &before.base) == (change != "base")
-            && draft.window == u64::from(change != "window") && draft.last == (change == "last").then_some(99)
-            && !draft.force && !draft.closed && draft.conflict == (change == "conflict")
-            && h.shutdown.is_cancelled() == (change == "shutdown"), "intervention state");
+        assert!(
+            Arc::ptr_eq(&draft.base, &before.base) == (change != "base")
+                && draft.window == u64::from(change != "window")
+                && draft.last == (change == "last").then_some(99)
+                && !draft.force
+                && !draft.closed
+                && draft.conflict == (change == "conflict")
+                && h.shutdown.is_cancelled() == (change == "shutdown"),
+            "intervention state"
+        );
         let mut tail = rows[1..].to_vec();
         match change {
             "remove" => tail.truncate(1),
             "append" => tail.extend_from_slice(&e.queue),
             "replace" => tail[1].id = "other".into(),
-            "text" => tail[1].parts = vec![Part::Text { text: "changed".into(), time: 1 }],
-            "image" => tail[1].parts.push(Part::Image { image: image.expect("image"), name: None }),
+            "text" => {
+                tail[1].parts = vec![Part::Text {
+                    text: "changed".into(),
+                    time: 1,
+                }]
+            }
+            "image" => tail[1].parts.push(Part::Image {
+                image: image.expect("image"),
+                name: None,
+            }),
             _ => {}
         }
         same_messages(&draft.messages, &tail);
-        same_messages(&draft.queue, if change == "queued" { arrival.as_slice() } else { &[] });
+        same_messages(
+            &draft.queue,
+            if change == "queued" {
+                arrival.as_slice()
+            } else {
+                &[]
+            },
+        );
         if change == "shadow" {
-            same_messages(draft.shadow.as_deref().expect("arrival shadow"), arrival.as_slice());
-        } else { assert!(draft.shadow.is_none()); }
+            same_messages(
+                draft.shadow.as_deref().expect("arrival shadow"),
+                arrival.as_slice(),
+            );
+        } else {
+            assert!(draft.shadow.is_none());
+        }
         Expected::Live(draft)
     }
 
@@ -3686,18 +4902,28 @@ mod tests {
         let mut checks = Vec::new();
         for e in &r.sessions {
             let keys: &[&str] = match e.queue[0].id.as_str() {
-                "a" => &["a"], "b" => &["b"], _ => unreachable!(),
+                "a" => &["a"],
+                "b" => &["b"],
+                _ => unreachable!(),
             };
             checks.push((e.id.as_str(), 1, keys, true));
         }
-        if change == "control" { return dispatched(prefixes(&checks), 2, false); }
-        if matches!(step, Step::WindowTaken | Step::PrefixReturned) { return prefixes(&checks[..1]); }
+        if change == "control" {
+            return dispatched(prefixes(&checks), 2, false);
+        }
+        if matches!(step, Step::WindowTaken | Step::PrefixReturned) {
+            return prefixes(&checks[..1]);
+        }
         let mut trace = prefixes(&checks);
         trace.push(At(Step::MembersReady));
-        if step != Step::MembersReady { trace.push(At(Step::BeforeInstall(0))); }
+        if step != Step::MembersReady {
+            trace.push(At(Step::BeforeInstall(0)));
+        }
         if step == Step::Installed(0) {
             trace.push(At(Step::Installed(0)));
-            if change != "shutdown" { trace.push(At(Step::BeforeInstall(1))); }
+            if change != "shutdown" {
+                trace.push(At(Step::BeforeInstall(1)));
+            }
         }
         trace
     }
@@ -3705,23 +4931,33 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn queue_prefix_is_bound_until_install() {
         for reverse in [false, true] {
-            for step in [Step::WindowTaken, Step::PrefixReturned, Step::MembersReady,
-                Step::BeforeInstall(0), Step::Installed(0)]
-            {
-                for change in ["control", "base", "window", "last", "remove", "append", "replace",
-                    "text", "image", "queued", "shadow", "conflict", "unload", "shutdown"]
-                {
+            for step in [
+                Step::WindowTaken,
+                Step::PrefixReturned,
+                Step::MembersReady,
+                Step::BeforeInstall(0),
+                Step::Installed(0),
+            ] {
+                for change in [
+                    "control", "base", "window", "last", "remove", "append", "replace", "text",
+                    "image", "queued", "shadow", "conflict", "unload", "shutdown",
+                ] {
                     let lab = Lab::new().await;
                     let (old, watch) = lab.open("shared");
                     let mut fixtures = Vec::new();
                     for id in ["a", "b"] {
                         let q = text(id);
-                        let rows = if change == "append" { history_tail(&[]) }
-                            else { history_tail(std::slice::from_ref(&q)) };
+                        let rows = if change == "append" {
+                            history_tail(&[])
+                        } else {
+                            history_tail(std::slice::from_ref(&q))
+                        };
                         let s = seed(&old, &rows).await;
                         fixtures.push((entry(&s, vec![q]), rows));
                     }
-                    if reverse { fixtures.reverse(); }
+                    if reverse {
+                        fixtures.reverse();
+                    }
                     let mut r = pair(ref_proto::now_ms()).0;
                     r.sessions = fixtures.iter().map(|(e, _)| e.clone()).collect();
                     assert!(write_resume(&lab.dir, &r).is_ok());
@@ -3743,11 +4979,21 @@ mod tests {
                             let first = h.session(&peer.id).expect("first installed");
                             {
                                 let st = first.lock();
-                                assert!(st.window_start_seq == 1 && !st.closed && !st.text_base.conflicted()
-                                    && st.force_persist && st.run.is_none() && st.last_run_id.is_none()
-                                    && st.handoff_queue.is_none(), "first installation");
+                                assert!(
+                                    st.window_start_seq == 1
+                                        && !st.closed
+                                        && !st.text_base.conflicted()
+                                        && st.force_persist
+                                        && st.run.is_none()
+                                        && st.last_run_id.is_none()
+                                        && st.handoff_queue.is_none(),
+                                    "first installation"
+                                );
                                 same_messages(&st.messages, &history[1..2]);
-                                same_messages(&st.queue.iter().cloned().collect::<Vec<_>>(), &peer.queue);
+                                same_messages(
+                                    &st.queue.iter().cloned().collect::<Vec<_>>(),
+                                    &peer.queue,
+                                );
                             }
                             Expected::FirstInstalled(freeze(h, &first))
                         } else {
@@ -3755,15 +5001,27 @@ mod tests {
                             Expected::Live(freeze(h, &live))
                         };
                         let changed = perturb(h, e, rows, &s, change);
-                        if target == 0 { [changed, other] } else { [other, changed] }
-                    }).await;
+                        if target == 0 {
+                            [changed, other]
+                        } else {
+                            [other, changed]
+                        }
+                    })
+                    .await;
                     let ok = change == "control";
                     expect_trace(&hub, &bound_trace(&r, step, change));
-                    if ok { delivered(&hub, &r, None).await; }
-                    else { refused(&hub, &c, &r, None, &want).await; }
+                    if ok {
+                        delivered(&hub, &r, None).await;
+                    } else {
+                        refused(&hub, &c, &r, None, &want).await;
+                    }
                     close_generation(hub, watch).await;
-                    if ok { lab.expect_members(&[&r.sessions[0].id, &r.sessions[1].id]).await; }
-                    else { lab.finish(0).await; }
+                    if ok {
+                        lab.expect_members(&[&r.sessions[0].id, &r.sessions[1].id])
+                            .await;
+                    } else {
+                        lab.finish(0).await;
+                    }
                 }
             }
         }
@@ -3775,18 +5033,35 @@ mod tests {
         check_lab_route(hub, &st);
         assert!(st.window_start_seq == window && st.run.is_none() && st.last_run_id.is_none());
         assert!(json!(st.queue) == json!(e.queue));
-        assert!(st.messages.iter().all(|m| e.queue.iter().all(|q| m.id != q.id)));
+        assert!(
+            st.messages
+                .iter()
+                .all(|m| e.queue.iter().all(|q| m.id != q.id))
+        );
         drop(st);
-        let queues: Vec<_> = c.out.drain().into_iter().filter_map(|frame| match frame {
-            ServerFrame::Event { session_id, event: SessionEvent::Queue { messages } } => {
-                assert!(session_id == e.id);
-                Some(messages)
-            }
-            ServerFrame::Event { event: SessionEvent::Part { .. }, .. } => panic!("early part"),
-            _ => None,
-        }).collect();
+        let queues: Vec<_> = c
+            .out
+            .drain()
+            .into_iter()
+            .filter_map(|frame| match frame {
+                ServerFrame::Event {
+                    session_id,
+                    event: SessionEvent::Queue { messages },
+                } => {
+                    assert!(session_id == e.id);
+                    Some(messages)
+                }
+                ServerFrame::Event {
+                    event: SessionEvent::Part { .. },
+                    ..
+                } => panic!("early part"),
+                _ => None,
+            })
+            .collect();
         let mut expected = e.queue.clone();
-        for m in &mut expected { m.strip_image_data(); }
+        for m in &mut expected {
+            m.strip_image_data();
+        }
         assert!(queues.len() == 1 && json!(queues[0]) == json!(expected));
     }
 
@@ -3794,9 +5069,20 @@ mod tests {
     async fn queue_prefix_accepts_only_the_complete_suffix() {
         for mode in ["shared", "degraded", "text"] {
             for w in [0, 1] {
-                for shape in ["absent", "exact", "before", "same", "partial", "reverse", "middle",
-                    "after", "part", "role", "source", "duplicate"]
-                {
+                for shape in [
+                    "absent",
+                    "exact",
+                    "before",
+                    "same",
+                    "partial",
+                    "reverse",
+                    "middle",
+                    "after",
+                    "part",
+                    "role",
+                    "source",
+                    "duplicate",
+                ] {
                     let lab = Lab::new().await;
                     let (old, watch) = lab.open("shared");
                     let (a, b) = (text("a"), text("b"));
@@ -3812,30 +5098,42 @@ mod tests {
                         "reverse" => tail.reverse(),
                         "middle" => tail.insert(1, text("middle")),
                         "after" => tail.push(text("after")),
-                        "part" => tail[1].parts.push(Part::Text { text: "more".into(), time: 0 }),
+                        "part" => tail[1].parts.push(Part::Text {
+                            text: "more".into(),
+                            time: 0,
+                        }),
                         "role" => tail[1].role = Role::Assistant,
                         "source" => tail[0].source = MessageSource::Reminder,
                         "duplicate" => q[1] = a.clone(),
                         _ => unreachable!(),
                     }
-                    if shape == "same" { tail.truncate(1); }
+                    if shape == "same" {
+                        tail.truncate(1);
+                    }
                     let rows = if w == 0 { tail } else { history_tail(&tail) };
                     let s = seed(&old, &rows).await;
                     let _peer = seed(&old, std::slice::from_ref(&a)).await;
                     let e = entry(&s, q);
                     let mut r = pair(ref_proto::now_ms()).0;
                     r.sessions.push(e.clone());
-                    if ok { assert!(write_resume(&lab.dir, &r).is_ok()); }
+                    if ok {
+                        assert!(write_resume(&lab.dir, &r).is_ok());
+                    }
                     close_generation(old, watch).await;
                     let (hub, watch) = lab.open(mode);
                     let c = observer(&hub);
                     if ok {
                         let seen = c.clone();
-                        during(&hub, Step::Installed(0), move |h| installed(h, &seen, &e, w)).await;
+                        during(&hub, Step::Installed(0), move |h| {
+                            installed(h, &seen, &e, w)
+                        })
+                        .await;
                         batches(&hub, &[(&s.id, w, &["a", "b"], true)]);
                         delivered(&hub, &r, None).await;
                     } else {
-                        assert!(matches!(load_suspended(&hub, e).await, Err(err) if err == SLOT_ERROR));
+                        assert!(
+                            matches!(load_suspended(&hub, e).await, Err(err) if err == SLOT_ERROR)
+                        );
                         resident(&hub, &s.id, &rows, w as usize);
                         assert!(hits(&hub, Step::PrefixReturned) == 0);
                     }
@@ -3844,14 +5142,21 @@ mod tests {
                         let (hub, watch) = lab.open(mode);
                         restore_after_update(&hub).await;
                         assert!(hub.sessions().is_empty() && hits(&hub, Step::WindowTaken) == 0);
-                        let live = crate::ops::get_or_load(&hub, &s.id).await.unwrap_or_else(|_| panic!("reload"));
+                        let live = crate::ops::get_or_load(&hub, &s.id)
+                            .await
+                            .unwrap_or_else(|_| panic!("reload"));
                         assert!(live.lock().queue.is_empty());
                         let saved = hub.store.load(&s.id).unwrap_or_else(|_| panic!("history"));
-                        for id in ["a", "b"] { assert!(saved.messages.iter().filter(|m| m.id == id).count() == 1); }
+                        for id in ["a", "b"] {
+                            assert!(saved.messages.iter().filter(|m| m.id == id).count() == 1);
+                        }
                         close_generation(hub, watch).await;
                     }
-                    if ok { lab.expect_members(&[&s.id]).await; }
-                    else { lab.finish(0).await; }
+                    if ok {
+                        lab.expect_members(&[&s.id]).await;
+                    } else {
+                        lab.finish(0).await;
+                    }
                 }
             }
         }
@@ -3871,7 +5176,9 @@ mod tests {
             let result = load_suspended(&hub, e.clone()).await;
             assert!(result.is_ok() != hit);
             batches(&hub, &[(&s.id, 1, &[&e.queue[0].id], !hit)]);
-            if !hit { installed(&hub, &c, &e, 1); }
+            if !hit {
+                installed(&hub, &c, &e, 1);
+            }
             close_generation(hub, watch).await;
             lab.finish(0).await;
         }
@@ -3879,17 +5186,28 @@ mod tests {
         // before lookup, so isolate the existing resident predicate as well.
         let lab = Lab::new().await;
         let (old, watch) = lab.open("shared");
-        let img = old.store.attachments().unwrap_or_else(|_| panic!("depot")).publish(attachments::tests::picture()).unwrap_or_else(|_| panic!("image"));
+        let img = old
+            .store
+            .attachments()
+            .unwrap_or_else(|_| panic!("depot"))
+            .publish(attachments::tests::picture())
+            .unwrap_or_else(|_| panic!("image"));
         let frozen = user_message(MessageSource::Human, "image".into(), vec![img]);
         let q = text("q");
         let rows = history_tail(&[frozen.clone(), q.clone()]);
         let s = seed(&old, &rows).await;
         close_generation(old, watch).await;
         let (hub, watch) = lab.open("text");
-        let live = crate::ops::get_or_load(&hub, &s.id).await.unwrap_or_else(|_| panic!("projection"));
+        let live = crate::ops::get_or_load(&hub, &s.id)
+            .await
+            .unwrap_or_else(|_| panic!("projection"));
         {
             let st = live.lock();
-            assert!(st.window_start_seq == 1 && st.text_base.floor() == 3 && st.writable_from() == Some(2));
+            assert!(
+                st.window_start_seq == 1
+                    && st.text_base.floor() == 3
+                    && st.writable_from() == Some(2)
+            );
             assert!(queue_start(&hub, &live, &st, &entry(&s, st.messages[1..].to_vec())).is_err());
         }
         assert!(load_suspended(&hub, entry(&s, vec![frozen])).await.is_err());
@@ -3902,7 +5220,8 @@ mod tests {
     }
 
     fn pin(hub: &Hub, r: &UpdateResume) -> Object {
-        let scope = Scope::open(hub.opts.state_dir.as_deref().unwrap(), None).unwrap_or_else(|_| panic!("scope"));
+        let scope = Scope::open(hub.opts.state_dir.as_deref().unwrap(), None)
+            .unwrap_or_else(|_| panic!("scope"));
         assert!(attachments::verify_handoff(&hub.store, r, &scope).is_ok());
         pin_object(&hub.opts.data_dir).1
     }
@@ -3918,52 +5237,104 @@ mod tests {
         (name, evidence)
     }
 
-    fn image_slots(dir: &Path, r: &UpdateResume, result: Option<&UpdateResultFile>) -> [Option<Object>; 2] {
+    fn image_slots(
+        dir: &Path,
+        r: &UpdateResume,
+        result: Option<&UpdateResultFile>,
+    ) -> [Option<Object>; 2] {
         let root = attachments::state_dir(dir).unwrap_or_else(|_| panic!("slot root"));
         for name in [PENDING_FILE, CLAIMED_FILE] {
-            assert!(object(&root, name).unwrap_or_else(|_| panic!("fence")).is_none(), "unexpected fence");
+            assert!(
+                object(&root, name)
+                    .unwrap_or_else(|_| panic!("fence"))
+                    .is_none(),
+                "unexpected fence"
+            );
         }
-        let slots = [RESUME_FILE, RESULT_FILE].map(|name| object(&root, name).unwrap_or_else(|_| panic!("read slot")));
+        let slots = [RESUME_FILE, RESULT_FILE]
+            .map(|name| object(&root, name).unwrap_or_else(|_| panic!("read slot")));
         let resume = serde_json::to_vec(r).unwrap_or_else(|_| panic!("encode resume"));
-        let feedback = result.map(|f| serde_json::to_vec(f).unwrap_or_else(|_| panic!("encode result")));
-        assert!(slots[0].as_ref().map(|v| &v.1) == Some(&resume)
-            && slots[1].as_ref().map(|v| &v.1) == feedback.as_ref(), "published bytes");
+        let feedback =
+            result.map(|f| serde_json::to_vec(f).unwrap_or_else(|_| panic!("encode result")));
+        assert!(
+            slots[0].as_ref().map(|v| &v.1) == Some(&resume)
+                && slots[1].as_ref().map(|v| &v.1) == feedback.as_ref(),
+            "published bytes"
+        );
         let now = ref_proto::now_ms();
-        assert!(is_fresh(r.created_at_ms, now) && result.is_none_or(|f| is_fresh(f.created_at_ms, now)
-            && f.created_at_ms >= r.created_at_ms && f.from_version == r.updated_from
-            && f.to_version == r.updated_to), "published pair");
+        assert!(
+            is_fresh(r.created_at_ms, now)
+                && result.is_none_or(|f| is_fresh(f.created_at_ms, now)
+                    && f.created_at_ms >= r.created_at_ms
+                    && f.from_version == r.updated_from
+                    && f.to_version == r.updated_to),
+            "published pair"
+        );
         slots
     }
 
-    async fn unissued_image(hub: &Arc<Hub>, c: &crate::hub::Conn, r: &UpdateResume,
-        result: Option<&UpdateResultFile>) {
+    async fn unissued_image(
+        hub: &Arc<Hub>,
+        c: &crate::hub::Conn,
+        r: &UpdateResume,
+        result: Option<&UpdateResultFile>,
+    ) {
         let dir = hub.opts.state_dir.as_deref().expect("state");
         let slots = image_slots(dir, r, result);
         let scope = Scope::open(dir, None).unwrap_or_else(|_| panic!("scope"));
-        let lease = hub.store.reference_lease().unwrap_or_else(|_| panic!("lease mode"));
+        let lease = hub
+            .store
+            .reference_lease()
+            .unwrap_or_else(|_| panic!("lease mode"));
         assert!(hub.store.attachments().is_err() && hub.sessions().is_empty());
-        assert!(lock(&hub.update.recovery).is_none() && !hub.update.quarantined.load(Ordering::Acquire));
+        assert!(
+            lock(&hub.update.recovery).is_none() && !hub.update.quarantined.load(Ordering::Acquire)
+        );
         check_observer(hub, c);
         let rec = at_step(hub, Step::Observed, || {
             let rec = lock(&hub.update.recovery).clone().expect("observed owner");
-            assert!(!rec.issued.load(Ordering::Acquire) && lock(&rec.incoming).is_none(), "early issue");
+            assert!(
+                !rec.issued.load(Ordering::Acquire) && lock(&rec.incoming).is_none(),
+                "early issue"
+            );
             assert!(hub.store.reference_lease() == Ok(lease) && hub.store.attachments().is_err());
             let now = ref_proto::now_ms();
-            assert!(Scope::open(dir, None).is_ok_and(|s| s.directory == scope.directory)
-                && is_fresh(r.created_at_ms, now) && result.is_none_or(|f| is_fresh(f.created_at_ms, now)));
-            assert!(attachments::verify_handoff(&hub.store, r, &scope).is_err(), "unexpected capability");
+            assert!(
+                Scope::open(dir, None).is_ok_and(|s| s.directory == scope.directory)
+                    && is_fresh(r.created_at_ms, now)
+                    && result.is_none_or(|f| is_fresh(f.created_at_ms, now))
+            );
+            assert!(
+                attachments::verify_handoff(&hub.store, r, &scope).is_err(),
+                "unexpected capability"
+            );
             rec
-        }).await;
-        assert!(lock(&hub.update.claim_step.0).is_none(), "observation missed");
-        assert!(!rec.issued.load(Ordering::Acquire) && lock(&rec.incoming).is_none(), "issued reference");
-        assert!(calls(hub, IoPoint::BeforeCall).is_empty() && lock(&hub.update.claim_step.2).is_empty());
+        })
+        .await;
+        assert!(
+            lock(&hub.update.claim_step.0).is_none(),
+            "observation missed"
+        );
+        assert!(
+            !rec.issued.load(Ordering::Acquire) && lock(&rec.incoming).is_none(),
+            "issued reference"
+        );
+        assert!(
+            calls(hub, IoPoint::BeforeCall).is_empty() && lock(&hub.update.claim_step.2).is_empty()
+        );
         expect_trace(hub, &[]);
         assert!(hub.sessions().is_empty() && image_slots(dir, r, result) == slots);
-        assert!(lock(&hub.update.recovery).is_none() && !hub.update.quarantined.load(Ordering::Acquire));
+        assert!(
+            lock(&hub.update.recovery).is_none() && !hub.update.quarantined.load(Ordering::Acquire)
+        );
         assert!(lock(&hub.update.state).restore_notice == Some(RestoreNotice::Before));
         let status = hub.update.status_for(true);
-        assert!(!hub.update.last_open_allowed() && status.phase == UpdatePhase::Error
-            && status.error.as_deref() == Some(SLOT_ERROR) && status.just_updated_from.is_none());
+        assert!(
+            !hub.update.last_open_allowed()
+                && status.phase == UpdatePhase::Error
+                && status.error.as_deref() == Some(SLOT_ERROR)
+                && status.just_updated_from.is_none()
+        );
         no_dispatch(hub, c, r, 0);
     }
 
@@ -3976,8 +5347,12 @@ mod tests {
         let ordered = old.sessions();
         let i = usize::from(!image_first);
         let (image, plain) = (&ordered[i], &ordered[1 - i]);
-        let [stub, other] = attachments::tests::same_size_pair(&old.store.attachments().unwrap_or_else(|_| panic!("depot")));
-        assert!(stub.is_stub() && other.is_stub() && stub.size == other.size && stub.id != other.id);
+        let [stub, other] = attachments::tests::same_size_pair(
+            &old.store.attachments().unwrap_or_else(|_| panic!("depot")),
+        );
+        assert!(
+            stub.is_stub() && other.is_stub() && stub.size == other.size && stub.id != other.id
+        );
         let key = attachments::Key::parse(&stub).ok().flatten().expect("key");
         let mut q = user_message(MessageSource::Human, "image".into(), vec![stub]);
         q.id = "picture".into();
@@ -3985,21 +5360,40 @@ mod tests {
         image.lock().queue.push_back(q.clone());
         plain.lock().queue.push_back(plain_q.clone());
         let r = suspend_for_apply(&old, &lab.dir, "1", ref_proto::APP_VERSION, None)
-            .unwrap_or_else(|_| panic!("publish")).commit();
-        assert!(r.sessions.len() == 2 && r.sessions[i].id == image.id && r.sessions[1 - i].id == plain.id);
-        assert!(r.updated_from == "1" && r.updated_to == ref_proto::APP_VERSION && r.pending_update_tool.is_none());
+            .unwrap_or_else(|_| panic!("publish"))
+            .commit();
+        assert!(
+            r.sessions.len() == 2
+                && r.sessions[i].id == image.id
+                && r.sessions[1 - i].id == plain.id
+        );
+        assert!(
+            r.updated_from == "1"
+                && r.updated_to == ref_proto::APP_VERSION
+                && r.pending_update_tool.is_none()
+        );
         same_messages(&r.sessions[i].queue, std::slice::from_ref(&q));
         same_messages(&r.sessions[1 - i].queue, &[plain_q]);
         drop(ordered);
         let result = feedback.then(|| pair(ref_proto::now_ms()).1);
         let feedback = result.as_ref();
-        if let Some(f) = feedback { assert!(write_result(&lab.dir, f).is_ok()); }
+        if let Some(f) = feedback {
+            assert!(write_result(&lab.dir, f).is_ok());
+        }
         let scope = Scope::open(&lab.dir, None).unwrap_or_else(|_| panic!("published scope"));
         let slots = image_slots(&lab.dir, &r, feedback);
         let before = pin_object(&old.opts.data_dir);
         assert!(pin(&old, &r) == before.1 && validate(&r, &scope, Some(&old.store)).is_ok());
-        assert!(old.store.attachments().unwrap_or_else(|_| panic!("publisher")).read(&key).is_ok());
-        for e in &r.sessions { snapshot(&old, &e.id, &rows, false); }
+        assert!(
+            old.store
+                .attachments()
+                .unwrap_or_else(|_| panic!("publisher"))
+                .read(&key)
+                .is_ok()
+        );
+        for e in &r.sessions {
+            snapshot(&old, &e.id, &rows, false);
+        }
         close_generation(old, watch).await;
 
         let (hub, watch) = lab.open(mode);
@@ -4007,16 +5401,28 @@ mod tests {
         assert!(hub.sessions().is_empty() && image_slots(&lab.dir, &r, feedback) == slots);
         assert!(Scope::open(&lab.dir, None).is_ok_and(|s| s.directory == scope.directory));
         assert!(pin_object(&hub.opts.data_dir) == before);
-        for e in &r.sessions { snapshot(&hub, &e.id, &rows, false); }
+        for e in &r.sessions {
+            snapshot(&hub, &e.id, &rows, false);
+        }
         if mode != "shared" {
             assert!(fault == "control" && hub.store.reference_lease() == Ok(mode == "degraded"));
             unissued_image(&hub, &c, &r, feedback).await;
-            assert!(pin_object(&hub.opts.data_dir) == before && image_slots(&lab.dir, &r, feedback) == slots);
+            assert!(
+                pin_object(&hub.opts.data_dir) == before
+                    && image_slots(&lab.dir, &r, feedback) == slots
+            );
             close_generation(hub, watch).await;
             // A fresh capable generation verifies the originals without claiming them.
             let (reader, watch) = lab.open("shared");
             assert!(pin(&reader, &r) == before.1 && pin_object(&reader.opts.data_dir) == before);
-            assert!(reader.store.attachments().unwrap_or_else(|_| panic!("reader")).read(&key).is_ok());
+            assert!(
+                reader
+                    .store
+                    .attachments()
+                    .unwrap_or_else(|_| panic!("reader"))
+                    .read(&key)
+                    .is_ok()
+            );
             assert!(image_slots(&lab.dir, &r, feedback) == slots && reader.sessions().is_empty());
             close_generation(reader, watch).await;
             lab.finish(0).await;
@@ -4024,37 +5430,58 @@ mod tests {
         }
 
         assert!(pin(&hub, &r) == before.1);
-        assert!(hub.store.attachments().unwrap_or_else(|_| panic!("reader")).read(&key).is_ok());
+        assert!(
+            hub.store
+                .attachments()
+                .unwrap_or_else(|_| panic!("reader"))
+                .read(&key)
+                .is_ok()
+        );
         assert!(load_suspended(&hub, r.sessions[i].clone()).await.is_err());
         assert!(hits(&hub, Step::WindowTaken) == 0 && hub.sessions().is_empty());
         let victim = if fault == "text" { 1 - i } else { i };
         let mut checks = Vec::new();
         for (n, e) in r.sessions.iter().enumerate() {
-            if fault == "stub" && n == i { break; }
+            if fault == "stub" && n == i {
+                break;
+            }
             let ok = fault == "control" || n != victim;
             let ids: &[&str] = if n == i { &["picture"] } else { &["plain"] };
             checks.push((e.id.as_str(), 1, ids, ok));
-            if !ok { break; }
+            if !ok {
+                break;
+            }
         }
         let want: Vec<Expected> = if fault == "stub" {
-            let Part::Image { image, .. } = &mut q.parts[1] else { panic!("image") };
+            let Part::Image { image, .. } = &mut q.parts[1] else {
+                panic!("image")
+            };
             *image = other;
             let mut changed = rows.clone();
             changed.push(q);
             rewrite(&hub, &r.sessions[i].id, &changed, false, false);
-            let want = (0..2).map(|n| {
-                if n > i { Expected::Absent } else {
-                    let source = if n == i { &changed } else { &rows };
-                    Expected::Cold { window: 1, messages: source[1..].to_vec() }
-                }
-            }).collect();
+            let want = (0..2)
+                .map(|n| {
+                    if n > i {
+                        Expected::Absent
+                    } else {
+                        let source = if n == i { &changed } else { &rows };
+                        Expected::Cold {
+                            window: 1,
+                            messages: source[1..].to_vec(),
+                        }
+                    }
+                })
+                .collect();
             restore_after_update(&hub).await;
             assert!(hub.session(&r.sessions[i].id).is_some());
             want
         } else {
             let mut winners = Vec::new();
             for e in &r.sessions {
-                let live = crate::ops::get_or_load(&hub, &e.id).await.unwrap_or_else(|_| panic!("reopen"));
+                let live = crate::ops::get_or_load(&hub, &e.id)
+                    .await
+                    .unwrap_or_else(|_| panic!("reopen"));
                 assert!(Arc::ptr_eq(&resident(&hub, &e.id, &rows, 1), &live));
                 winners.push(live);
             }
@@ -4072,29 +5499,48 @@ mod tests {
                     changed[0].id = e.queue[0].id.clone();
                     rewrite(h, &e.id, &changed, false, false);
                 }
-                winners.iter().map(|live| {
-                    let draft = freeze(h, live);
-                    same_messages(&draft.messages, &rows[1..]);
-                    Expected::Live(draft)
-                }).collect()
-            }).await
+                winners
+                    .iter()
+                    .map(|live| {
+                        let draft = freeze(h, live);
+                        same_messages(&draft.messages, &rows[1..]);
+                        Expected::Live(draft)
+                    })
+                    .collect()
+            })
+            .await
         };
         batches(&hub, &checks);
         if fault == "control" {
             expect_trace(&hub, &dispatched(prefixes(&checks), 2, true));
             delivered(&hub, &r, feedback).await;
             assert!(hits(&hub, Step::Retiring) == 1 && hits(&hub, Step::Immediate) == 1);
-            assert!(lab.dir.join("data/attachments/.handoff").read_dir().is_ok_and(|mut it| it.next().is_none()));
+            assert!(
+                lab.dir
+                    .join("data/attachments/.handoff")
+                    .read_dir()
+                    .is_ok_and(|mut it| it.next().is_none())
+            );
         } else {
             expect_trace(&hub, &prefixes(&checks));
             assert!(hits(&hub, Step::BeforeInstall(0)) == 0);
             refused(&hub, &c, &r, feedback, &want).await;
             assert!(pin(&hub, &r) == before.1 && pin_object(&hub.opts.data_dir) == before);
-            assert!(hub.store.attachments().unwrap_or_else(|_| panic!("reader")).read(&key).is_ok());
+            assert!(
+                hub.store
+                    .attachments()
+                    .unwrap_or_else(|_| panic!("reader"))
+                    .read(&key)
+                    .is_ok()
+            );
         }
         close_generation(hub, watch).await;
-        if fault == "control" { lab.expect_members(&[&r.sessions[0].id, &r.sessions[1].id]).await; }
-        else { lab.finish(0).await; }
+        if fault == "control" {
+            lab.expect_members(&[&r.sessions[0].id, &r.sessions[1].id])
+                .await;
+        } else {
+            lab.finish(0).await;
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -4125,7 +5571,8 @@ mod tests {
             let draft = freeze(h, &live);
             assert!(h.store.close().is_ok());
             [Expected::Live(draft)]
-        }).await;
+        })
+        .await;
         // Close leaves a worker answering Err, not a lost reply.
         batches(&hub, &[(&s.id, 1, &["q"], false)]);
         expect_trace(&hub, &prefixes(&[(&s.id, 1, &["q"], false)]));
@@ -4142,29 +5589,51 @@ mod tests {
         let pt = pending(&s.id);
         let empty = entry(&s, vec![]);
         let q = entry(&s, vec![text("q")]);
-        let invalid = SuspendedSession { id: "bad@".into(), ..empty.clone() };
-        let fail = |result: Result<(), String>| assert!(matches!(result, Err(e) if e == SLOT_ERROR));
+        let invalid = SuspendedSession {
+            id: "bad@".into(),
+            ..empty.clone()
+        };
+        let fail =
+            |result: Result<(), String>| assert!(matches!(result, Err(e) if e == SLOT_ERROR));
         assert!(hub.store.close().is_ok());
         fail(check_queue_prefix(&hub, "other", 0, &empty, None).await);
         fail(check_queue_prefix(&hub, &s.id, 0, &empty, Some(&pending("other"))).await);
         batches(&hub, &[]);
         fail(check_queue_prefix(&hub, &invalid.id, 0, &invalid, None).await);
         fail(check_queue_prefix(&hub, &s.id, 0, &entry(&s, vec![text("!")]), None).await);
-        fail(check_queue_prefix(&hub, &s.id, 0, &entry(&s, vec![text("q"), text("q")]), None).await);
+        fail(
+            check_queue_prefix(&hub, &s.id, 0, &entry(&s, vec![text("q"), text("q")]), None).await,
+        );
         fail(check_queue_prefix(&hub, &s.id, 0, &entry(&s, vec![text("p")]), Some(&pt)).await);
         fail(check_queue_prefix(&hub, &s.id, u64::MAX, &empty, None).await);
-        assert!(check_queue_prefix(&hub, &s.id, 1, &empty, None).await.is_ok());
-        assert!(check_queue_prefix(&hub, &s.id, 0, &empty, Some(&pt)).await.is_ok());
+        assert!(
+            check_queue_prefix(&hub, &s.id, 1, &empty, None)
+                .await
+                .is_ok()
+        );
+        assert!(
+            check_queue_prefix(&hub, &s.id, 0, &empty, Some(&pt))
+                .await
+                .is_ok()
+        );
         assert!(check_queue_prefix(&hub, &s.id, 0, &q, None).await.is_ok());
         assert!(hits(&hub, Step::PrefixWorker) == 0);
         fail(check_queue_prefix(&hub, &s.id, 1, &q, None).await);
         assert!(hits(&hub, Step::PrefixWorker) == 1);
-        batches(&hub, &[
-            (&invalid.id, 0, &[], false), (&s.id, 0, &["!"], false),
-            (&s.id, 0, &["q", "q"], false), (&s.id, 0, &["p", "p"], false),
-            (&s.id, u64::MAX, &[], false), (&s.id, 1, &[], true),
-            (&s.id, 0, &["p"], true), (&s.id, 0, &["q"], true), (&s.id, 1, &["q"], false),
-        ]);
+        batches(
+            &hub,
+            &[
+                (&invalid.id, 0, &[], false),
+                (&s.id, 0, &["!"], false),
+                (&s.id, 0, &["q", "q"], false),
+                (&s.id, 0, &["p", "p"], false),
+                (&s.id, u64::MAX, &[], false),
+                (&s.id, 1, &[], true),
+                (&s.id, 0, &["p"], true),
+                (&s.id, 0, &["q"], true),
+                (&s.id, 1, &["q"], false),
+            ],
+        );
         close_generation(hub, watch).await;
         lab.finish(0).await;
 
@@ -4192,10 +5661,12 @@ mod tests {
             publish_raw(&lab.dir, RESUME_FILE, &json!(r));
             at_step(&hub, Step::Observed, || {
                 assert!(validate(&r, &scope, Some(&hub.store)).is_err());
-            }).await;
+            })
+            .await;
             assert!(!hub.update.last_open_allowed() && lock(&hub.update.recovery).is_none());
             assert!(lock(&hub.update.claim_step.3).is_empty());
-            let bytes = std::fs::read(lab.dir.join(RESUME_FILE)).unwrap_or_else(|_| panic!("unissued"));
+            let bytes =
+                std::fs::read(lab.dir.join(RESUME_FILE)).unwrap_or_else(|_| panic!("unissued"));
             assert!(serde_json::from_slice::<serde_json::Value>(&bytes).ok() == Some(json!(r)));
             close_generation(hub, watch).await;
             lab.finish(0).await;
@@ -4214,13 +5685,25 @@ mod tests {
         close_generation(old, watch).await;
         let (hub, watch) = lab.open("shared");
         let c = observer(&hub);
-        hub.update.claim_step.arm(Step::PrefixWorker, || panic!("lost prefix worker"));
-        tokio::time::timeout(WAIT, restore_after_update(&hub)).await.unwrap_or_else(|_| panic!("restore timeout"));
-        assert!(matches!(&lock(&hub.update.claim_step.3)[..], [
-            PrefixTrace::At(Step::WindowTaken), PrefixTrace::At(Step::PrefixWorker), PrefixTrace::JoinFailed,
-        ]));
+        hub.update
+            .claim_step
+            .arm(Step::PrefixWorker, || panic!("lost prefix worker"));
+        tokio::time::timeout(WAIT, restore_after_update(&hub))
+            .await
+            .unwrap_or_else(|_| panic!("restore timeout"));
+        assert!(matches!(
+            &lock(&hub.update.claim_step.3)[..],
+            [
+                PrefixTrace::At(Step::WindowTaken),
+                PrefixTrace::At(Step::PrefixWorker),
+                PrefixTrace::JoinFailed,
+            ]
+        ));
         resident(&hub, &s.id, &rows, 1);
-        let want = [Expected::Cold { window: 1, messages: rows[1..].to_vec() }];
+        let want = [Expected::Cold {
+            window: 1,
+            messages: rows[1..].to_vec(),
+        }];
         refused(&hub, &c, &r, None, &want).await;
         close_generation(hub, watch).await;
         lab.finish(0).await;
@@ -4233,7 +5716,9 @@ mod tests {
         let s = seed(&hub, &[running(), text("other")]).await;
         let e = entry(&s, vec![]);
         let pt = pending(&s.id);
-        let checked = preflight_session(&hub, &e, Some(&pt)).await.unwrap_or_else(|_| panic!("resident"));
+        let checked = preflight_session(&hub, &e, Some(&pt))
+            .await
+            .unwrap_or_else(|_| panic!("resident"));
         assert!(checked.caller_index == Some(0) && install_queue(&hub, &checked).is_ok());
         s.lock().messages.swap(0, 1);
         assert!(pending_matches(&s.lock(), &pt, true));
@@ -4243,18 +5728,31 @@ mod tests {
         s.lock().messages.remove(1);
         s.lock().messages[0] = text("other");
         assert!(preflight_session(&hub, &e, Some(&pt)).await.is_err());
-        batches(&hub, &[(&s.id, 0, &["p"], true), (&s.id, 0, &["p"], true), (&s.id, 0, &["p"], true)]);
+        batches(
+            &hub,
+            &[
+                (&s.id, 0, &["p"], true),
+                (&s.id, 0, &["p"], true),
+                (&s.id, 0, &["p"], true),
+            ],
+        );
         close_generation(hub, watch).await;
         lab.finish(0).await;
     }
 
     fn calls(hub: &Hub, point: IoPoint) -> Vec<SlotOp> {
-        lock(&hub.update.claim_step.2).iter().filter(|(_, p)| *p == point).map(|(op, _)| *op).collect()
+        lock(&hub.update.claim_step.2)
+            .iter()
+            .filter(|(_, p)| *p == point)
+            .map(|(op, _)| *op)
+            .collect()
     }
 
     #[derive(Debug, PartialEq, Eq)]
     enum SwapEvidence {
-        Replaced, Reappeared, FixtureError,
+        Replaced,
+        Reappeared,
+        FixtureError,
         #[cfg(windows)]
         Denied,
     }
@@ -4262,31 +5760,53 @@ mod tests {
     type Object = ((u64, u64), Vec<u8>);
 
     fn object(parent: &Arc<StateDir>, name: &str) -> anyhow::Result<Option<Object>> {
-        let Some(file) = slot(parent.slot_file(name))? else { return Ok(None) };
+        let Some(file) = slot(parent.slot_file(name))? else {
+            return Ok(None);
+        };
         Ok(Some((file.test_id(), slot(file.read(MAX_RESUME))?)))
     }
 
     fn swap_observed(target: &Path, replacement: &Path, expected_missing: bool) -> SwapEvidence {
-        swap_by(target, replacement, expected_missing, |src, dst| std::fs::rename(src, dst))
+        swap_by(target, replacement, expected_missing, |src, dst| {
+            std::fs::rename(src, dst)
+        })
     }
 
-    fn swap_by(target: &Path, replacement: &Path, expected_missing: bool,
-        mut rename: impl FnMut(&Path, &Path) -> std::io::Result<()>) -> SwapEvidence {
+    fn swap_by(
+        target: &Path,
+        replacement: &Path,
+        expected_missing: bool,
+        mut rename: impl FnMut(&Path, &Path) -> std::io::Result<()>,
+    ) -> SwapEvidence {
         let mut run = || -> anyhow::Result<SwapEvidence> {
             let root = target.parent().context("target")?;
             let dir = slot(attachments::state_dir(root))?;
-            let src = slot(attachments::state_dir(replacement.parent().context("source")?))?;
-            let name = target.file_name().and_then(|s| s.to_str()).context("name")?;
-            let leaf = replacement.file_name().and_then(|s| s.to_str()).context("leaf")?;
+            let src = slot(attachments::state_dir(
+                replacement.parent().context("source")?,
+            ))?;
+            let name = target
+                .file_name()
+                .and_then(|s| s.to_str())
+                .context("name")?;
+            let leaf = replacement
+                .file_name()
+                .and_then(|s| s.to_str())
+                .context("leaf")?;
             let copy = object(&src, leaf)?.context("missing replacement")?;
             let old = object(&dir, name)?;
             ensure!(old.is_none() == expected_missing && object(&dir, "backup")?.is_none());
             if let Some(original) = &old {
-                ensure!(original.0 != copy.0 && target.metadata()?.permissions() == replacement.metadata()?.permissions());
+                ensure!(
+                    original.0 != copy.0
+                        && target.metadata()?.permissions()
+                            == replacement.metadata()?.permissions()
+                );
                 if let Err(e) = rename(target, &root.join("backup")) {
                     #[cfg(windows)]
-                    if matches!(e.raw_os_error(), Some(5 | 32)) && object(&dir, name)? == old
-                        && object(&dir, "backup")?.is_none() && object(&src, leaf)? == Some(copy)
+                    if matches!(e.raw_os_error(), Some(5 | 32))
+                        && object(&dir, name)? == old
+                        && object(&dir, "backup")?.is_none()
+                        && object(&src, leaf)? == Some(copy)
                     {
                         return Ok(SwapEvidence::Denied);
                     }
@@ -4295,9 +5815,16 @@ mod tests {
             }
             ensure!(object(&dir, name)?.is_none());
             rename(replacement, target)?;
-            ensure!(object(&dir, "backup")? == old && object(&dir, name)? == Some(copy)
-                && object(&src, leaf)?.is_none());
-            Ok(if expected_missing { SwapEvidence::Reappeared } else { SwapEvidence::Replaced })
+            ensure!(
+                object(&dir, "backup")? == old
+                    && object(&dir, name)? == Some(copy)
+                    && object(&src, leaf)?.is_none()
+            );
+            Ok(if expected_missing {
+                SwapEvidence::Reappeared
+            } else {
+                SwapEvidence::Replaced
+            })
         };
         run().unwrap_or(SwapEvidence::FixtureError)
     }
@@ -4328,16 +5855,27 @@ mod tests {
         // A different step is not evidence, even if the callback was armed.
         let step = Breakpoint::default();
         let (tx, rx) = std::sync::mpsc::channel();
-        step.arm(Step::Observed, move || { tx.send(()).unwrap(); Ok(()) });
+        step.arm(Step::Observed, move || {
+            tx.send(()).unwrap();
+            Ok(())
+        });
         step.hit(Step::BeforeRename).unwrap();
         drop(step);
-        assert!(matches!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Disconnected)));
+        assert!(matches!(
+            rx.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Disconnected)
+        ));
     }
 
     #[cfg(unix)]
     #[tokio::test]
     async fn portable_changed_queue_version_or_missing_report_cannot_win() {
-        for step in [Step::Observed, Step::BeforeRename, Step::Renamed, Step::BeforeFeedback] {
+        for step in [
+            Step::Observed,
+            Step::BeforeRename,
+            Step::Renamed,
+            Step::BeforeFeedback,
+        ] {
             let renamed = matches!(step, Step::Renamed | Step::BeforeFeedback);
             for change in ["queue", "version", "missing"] {
                 let dir = temp_dir("changed");
@@ -4353,14 +5891,20 @@ mod tests {
                     at_step(&hub, step, || {
                         std::fs::rename(result_path(&dir), dir.join("backup")).unwrap();
                         assert!(object(&parent, RESULT_FILE).unwrap().is_none());
-                    }).await;
+                    })
+                    .await;
                     assert!(object(&parent, "backup").unwrap() == report);
                     assert!(object(&parent, name).unwrap() == original);
                 } else {
                     if change == "queue" {
                         a.sessions.push(SuspendedSession {
-                            id: "ses_other".into(), kind: ResumeKind::None,
-                            queue: vec![user_message(MessageSource::Human, "different".into(), vec![])],
+                            id: "ses_other".into(),
+                            kind: ResumeKind::None,
+                            queue: vec![user_message(
+                                MessageSource::Human,
+                                "different".into(),
+                                vec![],
+                            )],
                         });
                     } else {
                         a.updated_to = "other".into();
@@ -4369,13 +5913,18 @@ mod tests {
                     let copy = object(&parent, "copy").unwrap();
                     let evidence = at_step(&hub, step, || {
                         swap_observed(&dir.join(name), &dir.join("copy"), false)
-                    }).await;
+                    })
+                    .await;
                     assert_eq!(evidence, SwapEvidence::Replaced);
                     assert!(object(&parent, "backup").unwrap() == original);
                     assert!(object(&parent, name).unwrap() == copy);
                     assert!(object(&parent, RESULT_FILE).unwrap() == report);
                 }
-                let expected = if renamed { vec![SlotOp::Rename] } else { vec![] };
+                let expected = if renamed {
+                    vec![SlotOp::Rename]
+                } else {
+                    vec![]
+                };
                 assert_eq!(calls(&hub, IoPoint::BeforeCall), expected);
                 assert_eq!(calls(&hub, IoPoint::ReturnedOk), expected);
                 assert_eq!(hub.update.quarantined.load(Ordering::Acquire), renamed);
@@ -4388,10 +5937,21 @@ mod tests {
     }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-    enum Race { Smoke, Release, Exhaust, Interrupt }
+    enum Race {
+        Smoke,
+        Release,
+        Exhaust,
+        Interrupt,
+    }
 
     #[derive(Clone, Copy, PartialEq, Eq)]
-    enum End { Win, Empty, Timeout, Interrupted, Fenced }
+    enum End {
+        Win,
+        Empty,
+        Timeout,
+        Interrupted,
+        Fenced,
+    }
 
     // No paths come from the peer. A fresh, checked and sealed invitation in
     // the private cwd pins the round independently of the loopback connection.
@@ -4420,17 +5980,29 @@ mod tests {
         let watch = w3_db::arm(&opts.data_dir).expect("store generation");
         let hub = Hub::new(opts);
         #[cfg(windows)]
-        assert!(matches!(hub.update.checked_scope(), Ok(None)), "portable route");
-        assert!(hub.store.path == dir.join("data").join("ref.db") && hub.update.last_open_allowed());
+        assert!(
+            matches!(hub.update.checked_scope(), Ok(None)),
+            "portable route"
+        );
+        assert!(
+            hub.store.path == dir.join("data").join("ref.db") && hub.update.last_open_allowed()
+        );
         (hub, watch)
     }
 
     impl Invitation {
         fn same_slot(&self, dir: &Path, leaf: Option<&str>) {
             let state = attachments::state_dir(dir).unwrap_or_else(|_| panic!("state identity"));
-            let data = attachments::state_dir(&dir.join("data")).unwrap_or_else(|_| panic!("data identity"));
-            let file = state.slot_file("update-resume.lock").ok().flatten().expect("lock file");
-            assert!(state.id() == self.state && data.id() == self.data && file.test_id() == self.lock);
+            let data = attachments::state_dir(&dir.join("data"))
+                .unwrap_or_else(|_| panic!("data identity"));
+            let file = state
+                .slot_file("update-resume.lock")
+                .ok()
+                .flatten()
+                .expect("lock file");
+            assert!(
+                state.id() == self.state && data.id() == self.data && file.test_id() == self.lock
+            );
             let bytes = serde_json::to_vec(&pair(self.now).0).unwrap_or_else(|_| panic!("encode"));
             for name in [RESUME_FILE, RESULT_FILE, PENDING_FILE, CLAIMED_FILE] {
                 let actual = object(&state, name).unwrap_or_else(|_| panic!("slot read"));
@@ -4441,10 +6013,18 @@ mod tests {
         }
 
         fn same_store(&self, hub: &Hub) {
-            let saved = hub.store.load("ses_witness").unwrap_or_else(|_| panic!("store sentinel"));
-            assert!(saved.info.id == "ses_witness" && saved.messages.len() == 1
-                && saved.messages[0].id == self.mid && saved.messages[0].raw_text() == "prompt"
-                && hub.sessions().is_empty(), "wrong store");
+            let saved = hub
+                .store
+                .load("ses_witness")
+                .unwrap_or_else(|_| panic!("store sentinel"));
+            assert!(
+                saved.info.id == "ses_witness"
+                    && saved.messages.len() == 1
+                    && saved.messages[0].id == self.mid
+                    && saved.messages[0].raw_text() == "prompt"
+                    && hub.sessions().is_empty(),
+                "wrong store"
+            );
         }
 
         fn ends(&self, holder: bool) -> (End, End) {
@@ -4465,9 +6045,15 @@ mod tests {
                 End::Fenced => want.push(Fence(self.original)),
                 End::Empty => want.extend([Snapshot(None, false), At(Step::Observed)]),
                 End::Win | End::Interrupted => {
-                    want.extend([Snapshot(Some(self.original), false), At(Step::Observed),
-                        Issue, At(Step::Renamed)]);
-                    if end == End::Win { want.push(Issue); }
+                    want.extend([
+                        Snapshot(Some(self.original), false),
+                        At(Step::Observed),
+                        Issue,
+                        At(Step::Renamed),
+                    ]);
+                    if end == End::Win {
+                        want.push(Issue);
+                    }
                 }
             }
             assert!(*lock(&hub.update.claim_step.5) == want, "inbound order");
@@ -4480,7 +6066,12 @@ mod tests {
                 End::Interrupted => &[SlotOp::Rename],
                 _ => &[],
             };
-            for point in [IoPoint::BeforeCall, IoPoint::ReturnedOk, IoPoint::BeforeSync, IoPoint::AfterSync] {
+            for point in [
+                IoPoint::BeforeCall,
+                IoPoint::ReturnedOk,
+                IoPoint::BeforeSync,
+                IoPoint::AfterSync,
+            ] {
                 assert!(calls(hub, point) == ops, "claim I/O");
             }
             let update = &hub.update;
@@ -4490,13 +6081,28 @@ mod tests {
             let status = update.status_for(true);
             assert!(status.just_updated_from.as_deref() == (end == End::Win).then_some("1"));
             assert!(status.error.as_deref() == (!ok).then_some(SLOT_ERROR));
-            assert!(status.phase == if ok { UpdatePhase::Idle } else { UpdatePhase::Error });
-            assert!(update.last_open_allowed() == ok && update.is_busy() == hard
-                && update.session_edit().is_ok() != hard && update.quarantined.load(Ordering::Acquire) == hard);
+            assert!(
+                status.phase
+                    == if ok {
+                        UpdatePhase::Idle
+                    } else {
+                        UpdatePhase::Error
+                    }
+            );
+            assert!(
+                update.last_open_allowed() == ok
+                    && update.is_busy() == hard
+                    && update.session_edit().is_ok() != hard
+                    && update.quarantined.load(Ordering::Acquire) == hard
+            );
             {
                 let state = lock(&update.state);
-                assert!(!state.restoring && state.restore_id.is_none() && state.restore_tail.strong_count() == 0
-                    && state.restore_notice == before.then_some(RestoreNotice::Before));
+                assert!(
+                    !state.restoring
+                        && state.restore_id.is_none()
+                        && state.restore_tail.strong_count() == 0
+                        && state.restore_notice == before.then_some(RestoreNotice::Before)
+                );
             }
             if hard {
                 material(hub, &pair(self.now).0, None);
@@ -4515,28 +6121,46 @@ mod tests {
 
     // Consume the real event stream exactly once. Neither an I/O error nor
     // losing the producer before the single terminal event is an expiry.
-    fn finish_lock(hub: &Hub, rx: std::sync::mpsc::Receiver<LockEvent>, id: (u64, u64),
-        first: Option<LockEvent>, end: End) -> u32 {
+    fn finish_lock(
+        hub: &Hub,
+        rx: std::sync::mpsc::Receiver<LockEvent>,
+        id: (u64, u64),
+        first: Option<LockEvent>,
+        end: End,
+    ) -> u32 {
         use std::sync::mpsc::TryRecvError;
         assert!(lock(&hub.update.claim_step.4).take().is_some());
         let mut blocked = 0;
         let mut events = first.into_iter().chain(rx.try_iter());
         let last = loop {
             let event = events.next().expect("missing terminal lock result");
-            if event != LockEvent::Blocked(id) { break event; }
+            if event != LockEvent::Blocked(id) {
+                break event;
+            }
             blocked += 1;
         };
-        assert!(last != LockEvent::OtherError, "try_lock I/O failure, not contention");
-        assert!(last == if end == End::Timeout { LockEvent::Expired(id) } else { LockEvent::Acquired(id) });
-        assert!(events.next().is_none() && matches!(rx.try_recv(), Err(TryRecvError::Disconnected)));
+        assert!(
+            last != LockEvent::OtherError,
+            "try_lock I/O failure, not contention"
+        );
+        assert!(
+            last == if end == End::Timeout {
+                LockEvent::Expired(id)
+            } else {
+                LockEvent::Acquired(id)
+            }
+        );
+        assert!(
+            events.next().is_none() && matches!(rx.try_recv(), Err(TryRecvError::Disconnected))
+        );
         blocked
     }
 
+    use futures_util::FutureExt;
+    use std::panic::AssertUnwindSafe;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
     use tokio::time::{Instant as RaceTime, timeout_at};
-    use futures_util::FutureExt;
-    use std::panic::AssertUnwindSafe;
 
     fn watch_lock(hub: &Hub) -> std::sync::mpsc::Receiver<LockEvent> {
         let (tx, rx) = std::sync::mpsc::channel();
@@ -4544,15 +6168,26 @@ mod tests {
         rx
     }
 
-    async fn read_end(socket: &mut TcpStream, expected: End, contended: Option<bool>) -> anyhow::Result<()> {
-        ensure!(socket.read_u8().await? == expected as u8, "wrong peer outcome");
+    async fn read_end(
+        socket: &mut TcpStream,
+        expected: End,
+        contended: Option<bool>,
+    ) -> anyhow::Result<()> {
+        ensure!(
+            socket.read_u8().await? == expected as u8,
+            "wrong peer outcome"
+        );
         let count = socket.read_u32().await?;
-        ensure!(contended.is_none_or(|blocked| blocked == (count > 0)), "wrong peer count");
+        ensure!(
+            contended.is_none_or(|blocked| blocked == (count > 0)),
+            "wrong peer count"
+        );
         Ok(())
     }
 
     fn within_lock_window(start: Instant, end: Instant) -> bool {
-        end.checked_duration_since(start).is_some_and(|d| d < Duration::from_secs(3))
+        end.checked_duration_since(start)
+            .is_some_and(|d| d < Duration::from_secs(3))
     }
 
     #[test]
@@ -4575,7 +6210,9 @@ mod tests {
 
     impl RaceTask {
         async fn join(&mut self) -> anyhow::Result<()> {
-            let Self::Running(handle) = self else { anyhow::bail!("no pending restore") };
+            let Self::Running(handle) = self else {
+                anyhow::bail!("no pending restore")
+            };
             // Cancellation leaves the handle here. Record Ready before propagating even a JoinError.
             let result = handle.await;
             *self = Self::Joined(result.is_ok());
@@ -4593,7 +6230,9 @@ mod tests {
                 }
             }
             // The public waiter can return even after losing its inner owner.
-            if !matches!(self, Self::Idle | Self::Joined(true)) { return false; }
+            if !matches!(self, Self::Idle | Self::Joined(true)) {
+                return false;
+            }
             let state = lock(&hub.update.state);
             !state.restoring && state.restore_id.is_none() && state.restore_tail.strong_count() == 0
         }
@@ -4601,15 +6240,22 @@ mod tests {
 
     // A dropped release or timed-out gate always continues normally. Only a
     // deliberate release of the Renamed gate injects the interruption.
-    async fn drive_claim(hub: &Arc<Hub>, invite: &Invitation, child: bool, socket: &mut TcpStream,
-        task: &mut RaceTask) -> anyhow::Result<()> {
+    async fn drive_claim(
+        hub: &Arc<Hub>,
+        invite: &Invitation,
+        child: bool,
+        socket: &mut TcpStream,
+        task: &mut RaceTask,
+    ) -> anyhow::Result<()> {
         const READY: u8 = 10;
         const GO: u8 = 11;
         const HELD: u8 = 12;
         const BLOCKED: u8 = 13;
         let dir = hub.opts.state_dir.as_deref().context("state")?;
         invite.same_slot(dir, Some(RESUME_FILE));
-        if child { invite.same_store(hub); } // parent checked before spawn
+        if child {
+            invite.same_store(hub);
+        } // parent checked before spawn
         let smoke = invite.race == Race::Smoke;
         let holder = child == invite.reverse;
         let interrupt = invite.race == Race::Interrupt;
@@ -4636,7 +6282,11 @@ mod tests {
             let (signal, reached) = tokio::sync::oneshot::channel();
             let (release, gate) = std::sync::mpsc::channel();
             let (confirm, released) = tokio::sync::oneshot::channel();
-            let step = if interrupt { Step::Renamed } else { Step::Observed };
+            let step = if interrupt {
+                Step::Renamed
+            } else {
+                Step::Observed
+            };
             hub.update.claim_step.arm(step, move || {
                 let granted = signal.send(()).is_ok() && gate.recv_timeout(WAIT).is_ok();
                 if confirm.send(granted).is_ok() && granted && interrupt {
@@ -4656,8 +6306,14 @@ mod tests {
                 material(hub, &pair(invite.now).0, None);
             } else {
                 use LockProof::*;
-                ensure!(*lock(&hub.update.claim_step.5) == [Verified(invite.lock),
-                    Snapshot(Some(invite.original), false), At(Step::Observed)]);
+                ensure!(
+                    *lock(&hub.update.claim_step.5)
+                        == [
+                            Verified(invite.lock),
+                            Snapshot(Some(invite.original), false),
+                            At(Step::Observed)
+                        ]
+                );
                 let rec = lock(&hub.update.recovery).clone().context("owner")?;
                 ensure!(!rec.issued.load(Ordering::Acquire) && lock(&rec.incoming).is_none());
             }
@@ -4680,16 +6336,21 @@ mod tests {
             let event = loop {
                 match rx.try_recv() {
                     Ok(event) => break event,
-                    Err(std::sync::mpsc::TryRecvError::Empty)
-                        if matches!(&*task, RaceTask::Running(handle) if !handle.is_finished()) =>
+                    Err(std::sync::mpsc::TryRecvError::Empty) if matches!(&*task, RaceTask::Running(handle) if !handle.is_finished()) =>
                     {
                         tokio::task::yield_now().await;
                     }
                     _ => anyhow::bail!("missing first attempt"),
                 }
             };
-            assert!(event != LockEvent::OtherError, "initial try_lock I/O failure");
-            ensure!(event == LockEvent::Blocked(invite.lock) && lock(&hub.update.claim_step.5).is_empty());
+            assert!(
+                event != LockEvent::OtherError,
+                "initial try_lock I/O failure"
+            );
+            ensure!(
+                event == LockEvent::Blocked(invite.lock)
+                    && lock(&hub.update.claim_step.5).is_empty()
+            );
             first = Some(event);
             socket.write_u8(BLOCKED).await?;
         }
@@ -4697,8 +6358,11 @@ mod tests {
         let t1 = timed.then(Instant::now);
         ensure!(lock(&hub.update.claim_step.0).is_none(), "gate missed");
         let (end, other) = if smoke {
-            if hub.update.status_for(true).just_updated_from.is_some() { (End::Win, End::Empty) }
-            else { (End::Empty, End::Win) }
+            if hub.update.status_for(true).just_updated_from.is_some() {
+                (End::Win, End::Empty)
+            } else {
+                (End::Empty, End::Win)
+            }
         } else {
             invite.ends(holder)
         };
@@ -4706,7 +6370,10 @@ mod tests {
         ensure!(smoke || (count > 0) != holder, "wrong local count");
         invite.verdict(hub, end);
         if timed {
-            ensure!(t0.zip(t1).is_some_and(|(a, b)| within_lock_window(a, b)), "claim outside lock window");
+            ensure!(
+                t0.zip(t1).is_some_and(|(a, b)| within_lock_window(a, b)),
+                "claim outside lock window"
+            );
         }
         socket.write_u8(end as u8).await?;
         socket.write_u32(count).await?;
@@ -4720,10 +6387,18 @@ mod tests {
 
     // Timeout cancels only the controller. Drop its gate and socket first;
     // never abort the public waiter and mistake a detached owner for exit.
-    async fn race_peer(hub: &Arc<Hub>, invite: &Invitation, child: bool, mut socket: TcpStream,
-        deadline: RaceTime, task: &mut RaceTask) -> bool {
+    async fn race_peer(
+        hub: &Arc<Hub>,
+        invite: &Invitation,
+        child: bool,
+        mut socket: TcpStream,
+        deadline: RaceTime,
+        task: &mut RaceTask,
+    ) -> bool {
         let drive = drive_claim(hub, invite, child, &mut socket, task);
-        let result = AssertUnwindSafe(timeout_at(deadline, drive)).catch_unwind().await;
+        let result = AssertUnwindSafe(timeout_at(deadline, drive))
+            .catch_unwind()
+            .await;
         drop(socket);
         let passed = matches!(result, Ok(Ok(Ok(())))) && matches!(task, RaceTask::Joined(true));
         assert!(task.retired(hub).await, "restore did not retire");
@@ -4743,32 +6418,73 @@ mod tests {
     // variable (including the former barrier port) selects a child or a path.
     async fn race_child(key: &str) -> bool {
         let args: Vec<_> = std::env::args_os().skip(1).collect();
-        let Some(tag) = args.last().and_then(|a| a.to_str()) else { return false };
-        let Some(nonce) = tag.strip_prefix("ref-claim-child-") else { return false };
-        assert!(args.len() == 4 && args[0] == "--exact" && args[1] == key && args[2] == "--skip"
-            && race_suffix(nonce), "bad child arguments");
+        let Some(tag) = args.last().and_then(|a| a.to_str()) else {
+            return false;
+        };
+        let Some(nonce) = tag.strip_prefix("ref-claim-child-") else {
+            return false;
+        };
+        assert!(
+            args.len() == 4
+                && args[0] == "--exact"
+                && args[1] == key
+                && args[2] == "--skip"
+                && race_suffix(nonce),
+            "bad child arguments"
+        );
         let deadline = RaceTime::now() + WAIT;
         let dir = std::env::current_dir().unwrap_or_else(|_| panic!("cwd"));
-        let tmp = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap().join("target/tmp");
+        let tmp = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("target/tmp");
         let parent = dir.parent().expect("fixture");
-        assert!(parent.parent() == Some(tmp.as_path()) && parent.file_name().and_then(|s| s.to_str())
-            .and_then(|s| s.strip_prefix("ref-ops-")).is_some_and(race_suffix)
-            && dir == parent.join(tag), "wrong fixture");
+        assert!(
+            parent.parent() == Some(tmp.as_path())
+                && parent
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .and_then(|s| s.strip_prefix("ref-ops-"))
+                    .is_some_and(race_suffix)
+                && dir == parent.join(tag),
+            "wrong fixture"
+        );
         let root = attachments::state_dir(&dir).unwrap_or_else(|_| panic!("private root"));
-        let file = root.slot_file(INVITE).ok().flatten().expect("missing invitation");
-        let record = file.read(4096).unwrap_or_else(|_| panic!("invitation read"));
-        let invite: Invitation = serde_json::from_slice(&record).unwrap_or_else(|_| panic!("invitation"));
-        assert!(race_suffix(&invite.answer) && (key == RACE_SMOKE) == (invite.race == Race::Smoke)
-            && invite.pid != std::process::id() && root.id() == invite.state);
+        let file = root
+            .slot_file(INVITE)
+            .ok()
+            .flatten()
+            .expect("missing invitation");
+        let record = file
+            .read(4096)
+            .unwrap_or_else(|_| panic!("invitation read"));
+        let invite: Invitation =
+            serde_json::from_slice(&record).unwrap_or_else(|_| panic!("invitation"));
+        assert!(
+            race_suffix(&invite.answer)
+                && (key == RACE_SMOKE) == (invite.race == Race::Smoke)
+                && invite.pid != std::process::id()
+                && root.id() == invite.state
+        );
         let socket = timeout_at(deadline, async {
-            let mut socket = TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, invite.port)).await?;
+            let mut socket =
+                TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, invite.port)).await?;
             socket.write_all(nonce.as_bytes()).await?;
             socket.write_u32(std::process::id()).await?;
             let mut answer = [0; 32];
             socket.read_exact(&mut answer).await?;
-            ensure!(answer.as_slice() == invite.answer.as_bytes() && socket.read_u32().await? == invite.pid);
+            ensure!(
+                answer.as_slice() == invite.answer.as_bytes()
+                    && socket.read_u32().await? == invite.pid
+            );
             Ok::<_, anyhow::Error>(socket)
-        }).await.ok().and_then(Result::ok).expect("parent handshake");
+        })
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .expect("parent handshake");
         // Do not open even the Store before the live parent matches this round.
         assert!(file.verify().is_ok() && root.verify().is_ok());
         invite.same_slot(&dir, Some(RESUME_FILE));
@@ -4783,7 +6499,8 @@ mod tests {
     async fn race_round(key: &str, race: Race, reverse: bool) {
         #[cfg(windows)]
         let system = std::env::var_os("SystemRoot")
-            .filter(|v| !v.is_empty()).expect("missing SystemRoot");
+            .filter(|v| !v.is_empty())
+            .expect("missing SystemRoot");
         let (root, _) = crate::ops::tests::fixture(false).await;
         // One ticket vetoes recursive cleanup on any failure, including setup and teardown.
         let active = root.task();
@@ -4795,36 +6512,72 @@ mod tests {
         std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
         assert!(builder.create(&dir).is_ok() && builder.create(dir.join("data")).is_ok());
         let state = attachments::state_dir(&dir).unwrap_or_else(|_| panic!("private state"));
-        let data = attachments::state_dir(&dir.join("data")).unwrap_or_else(|_| panic!("private data"));
+        let data =
+            attachments::state_dir(&dir.join("data")).unwrap_or_else(|_| panic!("private data"));
         assert!(state.id().0 == data.id().0 && state.id() != data.id());
         let (hub, watch) = race_hub(&dir);
         let mid = crate::util::random_hex(32);
-        let sentinel = test_session("ses_witness", dir.to_str().expect("cwd"), SessionStatus::Idle, vec![text(&mid)]);
+        let sentinel = test_session(
+            "ses_witness",
+            dir.to_str().expect("cwd"),
+            SessionStatus::Idle,
+            vec![text(&mid)],
+        );
         hub.store.save(sentinel.persisted());
         assert!(hub.store.flush().is_ok());
         let now = ref_proto::now_ms();
         assert!(write_resume(&dir, &pair(now).0).is_ok());
-        let barrier = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await.unwrap_or_else(|_| panic!("loopback"));
+        let barrier = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap_or_else(|_| panic!("loopback"));
         let invite = Invitation {
-            race, reverse, port: barrier.local_addr().unwrap_or_else(|_| panic!("barrier")).port(),
-            pid: std::process::id(), answer: crate::util::random_hex(32), mid, now,
-            state: state.id(), data: data.id(),
-            lock: state.slot_file("update-resume.lock").ok().flatten().expect("lock").test_id(),
-            original: state.slot_file(RESUME_FILE).ok().flatten().expect("resume").test_id(),
+            race,
+            reverse,
+            port: barrier
+                .local_addr()
+                .unwrap_or_else(|_| panic!("barrier"))
+                .port(),
+            pid: std::process::id(),
+            answer: crate::util::random_hex(32),
+            mid,
+            now,
+            state: state.id(),
+            data: data.id(),
+            lock: state
+                .slot_file("update-resume.lock")
+                .ok()
+                .flatten()
+                .expect("lock")
+                .test_id(),
+            original: state
+                .slot_file(RESUME_FILE)
+                .ok()
+                .flatten()
+                .expect("resume")
+                .test_id(),
         };
         invite.same_store(&hub);
         invite.same_slot(&dir, Some(RESUME_FILE));
         let bytes = serde_json::to_vec(&invite).unwrap_or_else(|_| panic!("encode"));
-        let marker = state.publish_slot(INVITE, &bytes, || state.verify()).ok().expect("invitation");
+        let marker = state
+            .publish_slot(INVITE, &bytes, || state.verify())
+            .ok()
+            .expect("invitation");
         let marker_id = marker.test_id();
         drop(marker);
         let deadline = RaceTime::now() + WAIT;
         let spawn = {
-            let mut cmd = tokio::process::Command::new(std::env::current_exe().unwrap_or_else(|_| panic!("test binary")));
-            cmd.args(["--exact", key, "--skip", &tag]).current_dir(&dir).env_clear();
+            let mut cmd = tokio::process::Command::new(
+                std::env::current_exe().unwrap_or_else(|_| panic!("test binary")),
+            );
+            cmd.args(["--exact", key, "--skip", &tag])
+                .current_dir(&dir)
+                .env_clear();
             #[cfg(windows)]
             cmd.env("SystemRoot", system);
-            cmd.stdin(std::process::Stdio::null()).kill_on_drop(true).spawn()
+            cmd.stdin(std::process::Stdio::null())
+                .kill_on_drop(true)
+                .spawn()
         };
         let mut task = RaceTask::Idle;
         let Ok(mut child) = spawn else {
@@ -4839,18 +6592,28 @@ mod tests {
                 let mut challenge = [0; 32];
                 socket.read_exact(&mut challenge).await?;
                 let remote = socket.read_u32().await?;
-                ensure!(peer.ip().is_loopback() && challenge.as_slice() == nonce.as_bytes()
-                    && Some(remote) == pid && remote != invite.pid);
+                ensure!(
+                    peer.ip().is_loopback()
+                        && challenge.as_slice() == nonce.as_bytes()
+                        && Some(remote) == pid
+                        && remote != invite.pid
+                );
                 socket.write_all(invite.answer.as_bytes()).await?;
                 socket.write_u32(invite.pid).await?;
                 Ok::<_, anyhow::Error>(socket)
-            }).await;
+            })
+            .await;
             let Ok(Ok(socket)) = connected else {
-                assert!(task.retired(&hub).await, "unexpected restore before handshake");
+                assert!(
+                    task.retired(&hub).await,
+                    "unexpected restore before handshake"
+                );
                 return false;
             };
             race_peer(&hub, &invite, false, socket, deadline, &mut task).await
-        }).catch_unwind().await;
+        })
+        .catch_unwind()
+        .await;
         drop(barrier);
         // kill_on_drop is only a backstop. Observe an exit even on timeout,
         // protocol failure or unwind, before closing the generation or sweeping.
@@ -4861,22 +6624,32 @@ mod tests {
                 let killed = child.start_kill();
                 let reaped = tokio::time::timeout(WAIT, child.wait()).await;
                 assert!(matches!(reaped, Ok(Ok(_))), "unreaped child");
-                if killed.is_err() { eprintln!("child termination failed"); }
+                if killed.is_err() {
+                    eprintln!("child termination failed");
+                }
                 false
             }
         };
         drop(child);
         let passed = run.expect("parent controller");
         close_generation(hub, watch).await;
-        assert!(passed && exited, "{race:?} reverse={reverse} protocol={passed} exit={exited}");
+        assert!(
+            passed && exited,
+            "{race:?} reverse={reverse} protocol={passed} exit={exited}"
+        );
 
         let (next, watch) = race_hub(&dir);
         invite.same_store(&next);
         let rx = watch_lock(&next);
-        let end = if race == Race::Interrupt { End::Fenced } else { End::Empty };
+        let end = if race == Race::Interrupt {
+            End::Fenced
+        } else {
+            End::Empty
+        };
         let h = next.clone();
         let deadline = RaceTime::now() + WAIT;
-        let mut reopen = RaceTask::Running(tokio::spawn(async move { restore_after_update(&h).await }));
+        let mut reopen =
+            RaceTask::Running(tokio::spawn(async move { restore_after_update(&h).await }));
         let joined = matches!(timeout_at(deadline, reopen.join()).await, Ok(Ok(())))
             && RaceTime::now() < deadline;
         assert!(reopen.retired(&next).await, "unreaped reopen");
@@ -4886,22 +6659,40 @@ mod tests {
             invite.verdict(&next, end);
         }));
         close_generation(next, watch).await;
-        if let Err(failure) = checked { std::panic::resume_unwind(failure); }
+        if let Err(failure) = checked {
+            std::panic::resume_unwind(failure);
+        }
         // Teardown only, after both processes and the reopen have retired.
         // Do not depend on recursive removal clearing read-only attributes.
         invite.same_slot(&dir, (race == Race::Interrupt).then_some(CLAIMED_FILE));
-        assert!(object(&state, INVITE).unwrap_or_else(|_| panic!("invitation read")) == Some((marker_id, bytes.clone())),
-            "invitation changed");
+        assert!(
+            object(&state, INVITE).unwrap_or_else(|_| panic!("invitation read"))
+                == Some((marker_id, bytes.clone())),
+            "invitation changed"
+        );
         let clean = |name, id, bytes: &[u8]| {
             let file = state.slot_file(name).ok().flatten().expect("cleanup file");
-            assert!(file.test_id() == id && file.remove_seen(MAX_RESUME, &Sha256::digest(bytes).into(),
-                || state.verify()).is_ok(), "fixture cleanup");
+            assert!(
+                file.test_id() == id
+                    && file
+                        .remove_seen(MAX_RESUME, &Sha256::digest(bytes).into(), || state.verify())
+                        .is_ok(),
+                "fixture cleanup"
+            );
         };
         clean(INVITE, marker_id, &bytes);
         if race == Race::Interrupt {
-            clean(CLAIMED_FILE, invite.original, &serde_json::to_vec(&pair(now).0).unwrap_or_else(|_| panic!("encode")));
+            clean(
+                CLAIMED_FILE,
+                invite.original,
+                &serde_json::to_vec(&pair(now).0).unwrap_or_else(|_| panic!("encode")),
+            );
         }
-        assert!(object(&state, INVITE).unwrap_or_else(|_| panic!("invitation check")).is_none());
+        assert!(
+            object(&state, INVITE)
+                .unwrap_or_else(|_| panic!("invitation check"))
+                .is_none()
+        );
         invite.same_slot(&dir, None);
         // The fixture owner verifies the whole tree and checks removal after
         // the last handles (including Windows directory pins) have gone.
@@ -4912,14 +6703,20 @@ mod tests {
 
     #[tokio::test]
     async fn portable_processes_have_one_winner() {
-        if !race_child(RACE_SMOKE).await { race_round(RACE_SMOKE, Race::Smoke, false).await; }
+        if !race_child(RACE_SMOKE).await {
+            race_round(RACE_SMOKE, Race::Smoke, false).await;
+        }
     }
 
     #[tokio::test]
     async fn portable_processes_contend_on_claim_lock() {
-        if race_child(RACE_LOCK).await { return; }
+        if race_child(RACE_LOCK).await {
+            return;
+        }
         for race in [Race::Release, Race::Exhaust, Race::Interrupt] {
-            for reverse in [false, true] { race_round(RACE_LOCK, race, reverse).await; }
+            for reverse in [false, true] {
+                race_round(RACE_LOCK, race, reverse).await;
+            }
         }
     }
 
@@ -4927,26 +6724,41 @@ mod tests {
     async fn unissued_claim_does_not_quarantine() {
         let t = 1_760_000_000_000;
         for (a, r) in [(true, false), (true, true), (false, true)] {
-            for (start, end) in [(t + RESUME_TTL_MS, t + RESUME_TTL_MS + 1),
-                (t - MAX_FUTURE_SKEW_MS, t - MAX_FUTURE_SKEW_MS - 1)]
-            {
+            for (start, end) in [
+                (t + RESUME_TTL_MS, t + RESUME_TTL_MS + 1),
+                (t - MAX_FUTURE_SKEW_MS, t - MAX_FUTURE_SKEW_MS - 1),
+            ] {
                 let dir = temp_dir("unissued");
                 let hub = receiver(&dir);
                 let (resume, report) = pair(t);
-                if a { write_resume(&dir, &resume).unwrap(); }
-                if r { write_result(&dir, &report).unwrap(); }
+                if a {
+                    write_resume(&dir, &resume).unwrap();
+                }
+                if r {
+                    write_result(&dir, &report).unwrap();
+                }
                 let parent = slot(attachments::state_dir(&dir)).unwrap();
-                let before = || [RESUME_FILE, RESULT_FILE].map(|name| object(&parent, name).unwrap());
+                let before =
+                    || [RESUME_FILE, RESULT_FILE].map(|name| object(&parent, name).unwrap());
                 let original = before();
                 hub.update.claim_step.set_now(start);
-                at_step(&hub, if a { Step::BeforeRename } else { Step::BeforeFeedback }, || {
-                    let recovery = lock(&hub.update.recovery).clone().unwrap();
-                    assert!(!recovery.issued.load(Ordering::Acquire));
-                    assert!(matches!(lock(&recovery.incoming).as_ref(),
+                at_step(
+                    &hub,
+                    if a {
+                        Step::BeforeRename
+                    } else {
+                        Step::BeforeFeedback
+                    },
+                    || {
+                        let recovery = lock(&hub.update.recovery).clone().unwrap();
+                        assert!(!recovery.issued.load(Ordering::Acquire));
+                        assert!(matches!(lock(&recovery.incoming).as_ref(),
                         Some(Incoming::Portable { resume, feedback })
                             if resume.is_some() == a && feedback.is_some() == r));
-                    hub.update.claim_step.set_now(end);
-                }).await;
+                        hub.update.claim_step.set_now(end);
+                    },
+                )
+                .await;
                 assert!(before() == original && calls(&hub, IoPoint::BeforeCall).is_empty());
                 assert!(hub.update.status_for(true).error.as_deref() == Some(SLOT_ERROR));
                 assert!(lock(&hub.update.recovery).is_none());
@@ -4985,15 +6797,29 @@ mod tests {
                 } else {
                     hub.update.claim_step.set_now(t + RESUME_TTL_MS + 1);
                 }
-            }).await;
+            })
+            .await;
             assert_eq!(calls(&hub, IoPoint::ReturnedOk), expected);
             let attempts = calls(&hub, IoPoint::BeforeCall);
-            assert_eq!(attempts, if expected.is_empty() { vec![Rename] } else { expected.clone() });
+            assert_eq!(
+                attempts,
+                if expected.is_empty() {
+                    vec![Rename]
+                } else {
+                    expected.clone()
+                }
+            );
             assert_eq!(resume_path(&dir).exists(), expected.is_empty());
             assert_eq!(result_path(&dir).exists(), expected.len() < 2);
             assert_eq!(dir.join(CLAIMED_FILE).exists(), expected.len() < 3);
             assert!(hub.update.quarantined.load(Ordering::Acquire));
-            assert!(lock(&hub.update.recovery).as_ref().unwrap().issued.load(Ordering::Acquire));
+            assert!(
+                lock(&hub.update.recovery)
+                    .as_ref()
+                    .unwrap()
+                    .issued
+                    .load(Ordering::Acquire)
+            );
             restore_after_update(&hub).await;
             assert_eq!(calls(&hub, IoPoint::BeforeCall), attempts);
             assert!(hub.update.status_for(true).just_updated_from.is_none());
@@ -5004,17 +6830,28 @@ mod tests {
 
     #[tokio::test]
     async fn portable_pair_is_one_observation() {
-        for step in [Step::Observed, Step::BeforeRename, Step::Renamed, Step::BeforeFeedback] {
+        for step in [
+            Step::Observed,
+            Step::BeforeRename,
+            Step::Renamed,
+            Step::BeforeFeedback,
+        ] {
             let renamed = matches!(step, Step::Renamed | Step::BeforeFeedback);
             for name in [RESUME_FILE, RESULT_FILE, CLAIMED_FILE] {
-                if !renamed && name == CLAIMED_FILE { continue; }
+                if !renamed && name == CLAIMED_FILE {
+                    continue;
+                }
                 let dir = temp_dir("pair");
                 let hub = receiver(&dir);
                 let (resume, result) = pair(ref_proto::now_ms());
                 write_resume(&dir, &resume).unwrap();
                 write_result(&dir, &result).unwrap();
                 let path = dir.join(name);
-                let source = if name == CLAIMED_FILE { RESUME_FILE } else { name };
+                let source = if name == CLAIMED_FILE {
+                    RESUME_FILE
+                } else {
+                    name
+                };
                 let parent = slot(attachments::state_dir(&dir)).unwrap();
                 let original = object(&parent, source).unwrap().unwrap();
                 let replacement = dir.join("replacement");
@@ -5025,17 +6862,34 @@ mod tests {
                 let swap = at_step(&hub, step, || swap_observed(&path, &replacement, absent)).await;
                 #[cfg(windows)]
                 if swap == SwapEvidence::Denied {
-                    assert_eq!(calls(&hub, IoPoint::ReturnedOk), [SlotOp::Rename, SlotOp::Feedback, SlotOp::Claimed]);
+                    assert_eq!(
+                        calls(&hub, IoPoint::ReturnedOk),
+                        [SlotOp::Rename, SlotOp::Feedback, SlotOp::Claimed]
+                    );
                     assert!(object(&parent, "replacement").unwrap() == Some(copy));
                     drop(parent);
                     hub.store.close().unwrap();
                     std::fs::remove_dir_all(dir).unwrap();
                     continue;
                 }
-                assert_eq!(swap, if absent { SwapEvidence::Reappeared } else { SwapEvidence::Replaced });
+                assert_eq!(
+                    swap,
+                    if absent {
+                        SwapEvidence::Reappeared
+                    } else {
+                        SwapEvidence::Replaced
+                    }
+                );
                 assert!(object(&parent, name).unwrap() == Some(copy));
-                assert!(object(&parent, if absent { CLAIMED_FILE } else { "backup" }).unwrap() == Some(original));
-                let expected = if renamed { vec![SlotOp::Rename] } else { vec![] };
+                assert!(
+                    object(&parent, if absent { CLAIMED_FILE } else { "backup" }).unwrap()
+                        == Some(original)
+                );
+                let expected = if renamed {
+                    vec![SlotOp::Rename]
+                } else {
+                    vec![]
+                };
                 assert_eq!(calls(&hub, IoPoint::BeforeCall), expected);
                 assert_eq!(calls(&hub, IoPoint::ReturnedOk), expected);
                 drop(parent);
@@ -5051,29 +6905,44 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn portable_same_inode_still_requires_the_observed_bytes() {
-        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
         use std::io::Write;
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
         for name in [RESUME_FILE, RESULT_FILE] {
             let dir = temp_dir("rewrite");
             let hub = receiver(&dir);
             let (resume, result) = pair(ref_proto::now_ms());
-            for (leaf, data) in [(RESUME_FILE, serde_json::to_vec(&resume).unwrap()),
-                (RESULT_FILE, serde_json::to_vec(&result).unwrap())]
-            {
+            for (leaf, data) in [
+                (RESUME_FILE, serde_json::to_vec(&resume).unwrap()),
+                (RESULT_FILE, serde_json::to_vec(&result).unwrap()),
+            ] {
                 // Legacy private objects, not a permission change to a sealed file.
-                let mut file = std::fs::File::options().write(true).create_new(true).mode(0o600)
-                    .open(dir.join(leaf)).unwrap();
+                let mut file = std::fs::File::options()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(dir.join(leaf))
+                    .unwrap();
                 file.write_all(&data).unwrap();
             }
             let path = dir.join(name);
-            let identity = || { let m = path.metadata().unwrap(); (m.dev(), m.ino()) };
+            let identity = || {
+                let m = path.metadata().unwrap();
+                (m.dev(), m.ino())
+            };
             let original = identity();
             let old = std::fs::read(&path).unwrap();
             at_step(&hub, Step::BeforeRename, || {
-                std::fs::File::options().append(true).open(&path).unwrap().write_all(b" ").unwrap();
-            }).await;
+                std::fs::File::options()
+                    .append(true)
+                    .open(&path)
+                    .unwrap()
+                    .write_all(b" ")
+                    .unwrap();
+            })
+            .await;
             let new = std::fs::read(&path).unwrap();
-            let decoded = |bytes: &[u8]| serde_json::from_slice::<serde_json::Value>(bytes).unwrap();
+            let decoded =
+                |bytes: &[u8]| serde_json::from_slice::<serde_json::Value>(bytes).unwrap();
             assert!(identity() == original && new != old && decoded(&new) == decoded(&old));
             assert!(calls(&hub, IoPoint::BeforeCall).is_empty());
             assert!(result_path(&dir).exists() && resume_path(&dir).exists());
@@ -5094,7 +6963,11 @@ mod tests {
         assert!(consume_resume(&dir).is_none() && consume_result(&dir).is_none());
         let slot = PortableSlot::open(&dir, false).unwrap().unwrap();
         let snapshot = slot.snapshot().unwrap();
-        assert!(snapshot.validate(now + RESUME_TTL_MS + 1, &slot.scope(), None).is_err());
+        assert!(
+            snapshot
+                .validate(now + RESUME_TTL_MS + 1, &slot.scope(), None)
+                .is_err()
+        );
         assert!(result_path(&dir).exists() && resume_path(&dir).exists());
         drop(slot);
         std::fs::remove_dir_all(dir).unwrap();
@@ -5111,7 +6984,11 @@ mod tests {
             if initial_result || initial_resume {
                 write_result(if initial_result { &dir } else { &other }, &result).unwrap();
             }
-            let name = if initial_resume { RESULT_FILE } else { RESUME_FILE };
+            let name = if initial_resume {
+                RESULT_FILE
+            } else {
+                RESUME_FILE
+            };
             let late = dir.join(name);
             let source = other.join(name);
             let swap = at_step(&hub, Step::Observed, || swap_observed(&late, &source, true)).await;
@@ -5136,7 +7013,10 @@ mod tests {
         let mut slot = PortableSlot::open(&dir, false).unwrap().unwrap();
         let snapshot = slot.snapshot().unwrap();
         snapshot.validate(now, &slot.scope(), None).unwrap();
-        assert!(matches!(slot.consume_seen(snapshot, now, None, || now), Ok((None, None))));
+        assert!(matches!(
+            slot.consume_seen(snapshot, now, None, || now),
+            Ok((None, None))
+        ));
         drop(slot);
         write_resume(&dir, &pair(now).0).unwrap();
         assert!(consume_resume_at(&dir, now + RESUME_TTL_MS).is_some());
@@ -5149,13 +7029,19 @@ mod tests {
         let mut slot = PortableSlot::open(&dir, false).unwrap().unwrap();
         let snapshot = slot.snapshot().unwrap();
         snapshot.validate(now, &slot.scope(), None).unwrap();
-        assert!(matches!(slot.consume_seen(snapshot, now, None, || now), Ok((None, Some(_)))));
+        assert!(matches!(
+            slot.consume_seen(snapshot, now, None, || now),
+            Ok((None, Some(_)))
+        ));
         drop(slot);
         write_resume(&dir, &pair(now).0).unwrap();
         let mut slot = PortableSlot::open(&dir, false).unwrap().unwrap();
         let snapshot = slot.snapshot().unwrap();
         snapshot.validate(now, &slot.scope(), None).unwrap();
-        assert!(slot.consume_seen(snapshot, now, None, || now + RESUME_TTL_MS + 1).is_err());
+        assert!(
+            slot.consume_seen(snapshot, now, None, || now + RESUME_TTL_MS + 1)
+                .is_err()
+        );
         assert!(resume_path(&dir).exists());
         drop(slot);
         std::fs::remove_dir_all(dir).unwrap();
@@ -5165,7 +7051,8 @@ mod tests {
     fn pending_cleanup_needs_proven_nonpublication() {
         let dir = temp_dir("pending");
         let mut slot = PortableSlot::open(&dir, true).unwrap().unwrap();
-        slot.step.arm(Step::Pending, || anyhow::bail!("before second publication"));
+        slot.step
+            .arm(Step::Pending, || anyhow::bail!("before second publication"));
         assert!(slot.publish(&pair(ref_proto::now_ms()).0).is_err());
         assert!(dir.join(PENDING_FILE).exists());
         assert!(slot.discard().is_ok());
@@ -5204,7 +7091,12 @@ mod tests {
 
     #[tokio::test]
     async fn cancelled_waiter_cannot_orphan_claim() {
-        for step in [Step::Observed, Step::BeforeRename, Step::Renamed, Step::Removed] {
+        for step in [
+            Step::Observed,
+            Step::BeforeRename,
+            Step::Renamed,
+            Step::Removed,
+        ] {
             let dir = temp_dir("cancel");
             let hub = receiver(&dir);
             write_resume(&dir, &pair(ref_proto::now_ms()).0).unwrap();
@@ -5251,11 +7143,18 @@ mod tests {
                 write_result(&dir, &r).unwrap();
                 Step::BeforeFeedback
             };
-            let denied = File::options().read(true).share_mode(FILE_SHARE_READ).open(dir.join(name)).unwrap();
+            let denied = File::options()
+                .read(true)
+                .share_mode(FILE_SHARE_READ)
+                .open(dir.join(name))
+                .unwrap();
             at_step(&hub, step, || {
                 let recovery = lock(&hub.update.recovery).clone().unwrap();
-                assert!(lock(&recovery.incoming).is_some() && !recovery.issued.load(Ordering::Acquire));
-            }).await;
+                assert!(
+                    lock(&recovery.incoming).is_some() && !recovery.issued.load(Ordering::Acquire)
+                );
+            })
+            .await;
             assert!(calls(&hub, IoPoint::BeforeCall).is_empty() && dir.join(name).exists());
             assert!(hub.update.status_for(true).error.as_deref() == Some(SLOT_ERROR));
             assert!(hub.update.session_edit().is_ok() && lock(&hub.update.recovery).is_none());
@@ -5272,8 +7171,18 @@ mod tests {
         for (a, r, expired, step) in [
             (true, true, false, Step::FeedbackRemoved),
             (true, true, true, Step::Removed),
-            (true, false, false, Step::Io(SlotOp::Claimed, IoPoint::AfterSync)),
-            (false, true, false, Step::Io(SlotOp::Feedback, IoPoint::BeforeSync)),
+            (
+                true,
+                false,
+                false,
+                Step::Io(SlotOp::Claimed, IoPoint::AfterSync),
+            ),
+            (
+                false,
+                true,
+                false,
+                Step::Io(SlotOp::Feedback, IoPoint::BeforeSync),
+            ),
             (false, true, true, Step::FeedbackRemoved),
         ] {
             let dir = temp_dir("retained");
@@ -5282,16 +7191,29 @@ mod tests {
             let (mut resume, mut report) = pair(now);
             report.error = "private failure\nsecond line".into();
             resume.sessions.push(SuspendedSession {
-                id: "ses_keep".into(), kind: ResumeKind::None,
-                queue: ["first", "second"].map(|text| user_message(MessageSource::Human, text.into(), vec![])).into(),
+                id: "ses_keep".into(),
+                kind: ResumeKind::None,
+                queue: ["first", "second"]
+                    .map(|text| user_message(MessageSource::Human, text.into(), vec![]))
+                    .into(),
             });
-            if a { write_resume(&dir, &resume).unwrap(); }
-            if r { write_result(&dir, &report).unwrap(); }
+            if a {
+                write_resume(&dir, &resume).unwrap();
+            }
+            if r {
+                write_result(&dir, &report).unwrap();
+            }
             let body = a.then(|| serde_json::to_vec(&resume).unwrap());
             let error = r.then(|| serde_json::to_vec(&report).unwrap());
             drop((resume, report));
-            hub.update.claim_step.set_now(if expired { now + RESUME_TTL_MS + 1 } else { now });
-            hub.update.claim_step.arm(step, || anyhow::bail!("injected post-call failure"));
+            hub.update.claim_step.set_now(if expired {
+                now + RESUME_TTL_MS + 1
+            } else {
+                now
+            });
+            hub.update
+                .claim_step
+                .arm(step, || anyhow::bail!("injected post-call failure"));
             restore_after_update(&hub).await;
             assert!(lock(&hub.update.claim_step.0).is_none());
             assert!(!result_path(&dir).exists() && !resume_path(&dir).exists());
@@ -5305,7 +7227,9 @@ mod tests {
             restore_after_update(&hub).await;
             assert_eq!(calls(&hub, IoPoint::ReturnedOk), calls_before);
             let status = hub.update.status_for(true);
-            assert!(status.just_updated_from.is_none() && status.error.as_deref() == Some(SLOT_ERROR));
+            assert!(
+                status.just_updated_from.is_none() && status.error.as_deref() == Some(SLOT_ERROR)
+            );
             assert!(hub.update.session_edit().is_err());
             hub.store.close().unwrap();
             std::fs::remove_dir_all(dir).unwrap();
@@ -5319,7 +7243,9 @@ mod tests {
         let (resume, result) = pair(ref_proto::now_ms());
         write_resume(&dir, &resume).unwrap();
         write_result(&dir, &result).unwrap();
-        hub.update.claim_step.arm(Step::BeforeFeedback, || anyhow::bail!("cleanup refused"));
+        hub.update
+            .claim_step
+            .arm(Step::BeforeFeedback, || anyhow::bail!("cleanup refused"));
         restore_after_update(&hub).await;
         assert!(dir.join(CLAIMED_FILE).exists() && result_path(&dir).exists());
         assert!(hub.update.status_for(true).just_updated_from.is_none());
@@ -5337,7 +7263,9 @@ mod tests {
     #[tokio::test]
     async fn retire_worker_keeps_edit_until_reply() {
         let (dir, old, session, _) = queued_fixture();
-        suspend_for_apply(&old, &dir, "1", "2", None).unwrap().commit();
+        suspend_for_apply(&old, &dir, "1", "2", None)
+            .unwrap()
+            .commit();
         old.store.close().unwrap();
         drop(old);
         let hub = receiver(&dir);
@@ -5381,7 +7309,11 @@ mod tests {
             assert_eq!(resume_path(&dir).exists(), !issued);
             assert!(hub.shutdown.is_cancelled() && !hub.update.last_open_allowed());
             assert!(matches!(RestoreOwner::begin(&hub), Admission::Blocked));
-            drop(tokio::time::timeout(WAIT, hub.update.settle_edits()).await.unwrap());
+            drop(
+                tokio::time::timeout(WAIT, hub.update.settle_edits())
+                    .await
+                    .unwrap(),
+            );
             hub.store.close().unwrap();
             std::fs::remove_dir_all(dir).unwrap();
         }
@@ -5393,11 +7325,15 @@ mod tests {
         let dir = temp_dir("worker-lost");
         let hub = receiver(&dir);
         write_resume(&dir, &pair(ref_proto::now_ms()).0).unwrap();
-        hub.update.claim_step.arm(Step::BeforeRename, || panic!("injected worker loss"));
+        hub.update
+            .claim_step
+            .arm(Step::BeforeRename, || panic!("injected worker loss"));
         restore_after_update(&hub).await;
         let recovery = lock(&hub.update.recovery).clone().unwrap();
         assert!(lock(&recovery.incoming).is_some() && !recovery.issued.load(Ordering::Acquire));
-        assert!(hub.update.quarantined.load(Ordering::Acquire) && hub.update.session_edit().is_err());
+        assert!(
+            hub.update.quarantined.load(Ordering::Acquire) && hub.update.session_edit().is_err()
+        );
         restore_after_update(&hub).await;
         assert!(resume_path(&dir).exists() && calls(&hub, IoPoint::BeforeCall).is_empty());
         hub.store.close().unwrap();
@@ -5420,14 +7356,20 @@ mod tests {
             wait.recv_timeout(WAIT)?;
             Ok(())
         });
-        let Admission::Owner(owner) = RestoreOwner::begin(&hub) else { panic!("not admitted") };
+        let Admission::Owner(owner) = RestoreOwner::begin(&hub) else {
+            panic!("not admitted")
+        };
         let task = tokio::spawn(restore_owned(owner));
         tokio::time::timeout(WAIT, ready).await.unwrap().unwrap();
         task.abort();
         assert!(matches!(task.await, Err(e) if e.is_cancelled()));
         assert!(hub.update.session_edit().is_err() && !result_path(&dir).exists());
         release.send(()).unwrap();
-        drop(tokio::time::timeout(WAIT, hub.update.settle_edits()).await.unwrap());
+        drop(
+            tokio::time::timeout(WAIT, hub.update.settle_edits())
+                .await
+                .unwrap(),
+        );
         let recovery = lock(&hub.update.recovery).clone().unwrap();
         assert!(matches!(lock(&recovery.incoming).as_ref(),
             Some(Incoming::Portable { resume: None, feedback: Some(r) })
@@ -5443,13 +7385,21 @@ mod tests {
     #[tokio::test]
     async fn store_closed_before_retirement_cannot_complete_claim() {
         let (dir, old, _, _) = queued_fixture();
-        suspend_for_apply(&old, &dir, "1", "2", None).unwrap().commit();
+        suspend_for_apply(&old, &dir, "1", "2", None)
+            .unwrap()
+            .commit();
         old.store.close().unwrap();
         drop(old);
         let hub = receiver(&dir);
-        let Admission::Owner(owner) = RestoreOwner::begin(&hub) else { panic!("not admitted") };
+        let Admission::Owner(owner) = RestoreOwner::begin(&hub) else {
+            panic!("not admitted")
+        };
         let mut slot = PortableSlot::open(&dir, false).unwrap().unwrap();
-        let claim = slot.claim(ref_proto::now_ms(), Some(&hub.store), &owner).unwrap().0.unwrap();
+        let claim = slot
+            .claim(ref_proto::now_ms(), Some(&hub.store), &owner)
+            .unwrap()
+            .0
+            .unwrap();
         drop(slot);
         hub.store.close().unwrap();
         let result = retire_owned(&owner, claim).await;
@@ -5457,7 +7407,13 @@ mod tests {
         drop(owner);
         assert!(result.is_err() && hub.update.session_edit().is_err());
         assert!(lock(&hub.update.recovery).is_some());
-        assert_eq!(dir.join("data/attachments/.handoff").read_dir().unwrap().count(), 1);
+        assert_eq!(
+            dir.join("data/attachments/.handoff")
+                .read_dir()
+                .unwrap()
+                .count(),
+            1
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -5474,7 +7430,9 @@ mod tests {
             wait.recv_timeout(WAIT)?;
             Ok(())
         });
-        let Admission::Owner(owner) = RestoreOwner::begin(&hub) else { panic!("not admitted") };
+        let Admission::Owner(owner) = RestoreOwner::begin(&hub) else {
+            panic!("not admitted")
+        };
         let mut task = tokio::spawn(restore_owned(owner));
         tokio::select! {
             r = rx => r.unwrap(),
@@ -5498,17 +7456,25 @@ mod tests {
     #[tokio::test]
     async fn cancelled_receiver_cannot_release_edit_inside_retirement() {
         let (dir, old, session, msg) = queued_fixture();
-        suspend_for_apply(&old, &dir, "1", "2", None).unwrap().commit();
+        suspend_for_apply(&old, &dir, "1", "2", None)
+            .unwrap()
+            .commit();
         old.store.close().unwrap();
         drop(old);
         let hub = receiver(&dir);
         session.lock().messages.push(msg);
         hub.store.save(session.persisted());
         hub.store.flush().unwrap();
-        let Admission::Owner(owner) = RestoreOwner::begin(&hub) else { panic!("not admitted") };
+        let Admission::Owner(owner) = RestoreOwner::begin(&hub) else {
+            panic!("not admitted")
+        };
         let mut slot = PortableSlot::open(&dir, false).unwrap().unwrap();
         slot.step = hub.update.claim_step.clone();
-        let claim = slot.claim(ref_proto::now_ms(), Some(&hub.store), &owner).unwrap().0.unwrap();
+        let claim = slot
+            .claim(ref_proto::now_ms(), Some(&hub.store), &owner)
+            .unwrap()
+            .0
+            .unwrap();
         drop(slot);
         let (tx, rx) = tokio::sync::oneshot::channel();
         let (release, wait) = std::sync::mpsc::channel();
@@ -5530,7 +7496,13 @@ mod tests {
         assert!(held);
         drop(settle.await);
         assert!(hub.update.is_busy() && hub.update.session_edit().is_err());
-        assert_eq!(dir.join("data/attachments/.handoff").read_dir().unwrap().count(), 0);
+        assert_eq!(
+            dir.join("data/attachments/.handoff")
+                .read_dir()
+                .unwrap()
+                .count(),
+            0
+        );
         hub.store.close().unwrap();
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -5538,12 +7510,20 @@ mod tests {
     #[tokio::test]
     async fn pending_only_publish_failure_rolls_back_with_its_slot() {
         let (dir, hub, session, msg) = queued_fixture();
-        hub.update.claim_step.arm(Step::Pending, || anyhow::bail!("second write not issued"));
+        hub.update
+            .claim_step
+            .arm(Step::Pending, || anyhow::bail!("second write not issued"));
         assert!(suspend_for_apply(&hub, &dir, "1", "2", None).is_err());
         assert!(hub.update.claim_step.0.lock().unwrap().is_none());
         assert!(!dir.join(PENDING_FILE).exists() && !resume_path(&dir).exists());
         assert!(session.lock().queue.front().is_some_and(|q| q.id == msg.id));
-        assert_eq!(dir.join("data/attachments/.handoff").read_dir().unwrap().count(), 1);
+        assert_eq!(
+            dir.join("data/attachments/.handoff")
+                .read_dir()
+                .unwrap()
+                .count(),
+            1
+        );
         hub.store.close().unwrap();
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -5564,12 +7544,18 @@ mod tests {
             drop(edit);
             assert!(lock(&hub.update.recovery).is_none() && !hub.update.last_open_allowed());
             assert!(calls(&hub, IoPoint::BeforeCall).is_empty());
-            for status in [hub.update.status_for(true), hub.update.status_for(false),
-                watch.borrow().clone(), hub.update.subscribe_status().borrow().clone()]
-            {
+            for status in [
+                hub.update.status_for(true),
+                hub.update.status_for(false),
+                watch.borrow().clone(),
+                hub.update.subscribe_status().borrow().clone(),
+            ] {
                 assert_eq!(status.phase, UpdatePhase::Error);
                 assert!(status.error.as_deref() == Some(SLOT_ERROR));
-                assert!(!status.can_apply_update && status.cannot_apply_reason.as_deref() == Some(SLOT_ERROR));
+                assert!(
+                    !status.can_apply_update
+                        && status.cannot_apply_reason.as_deref() == Some(SLOT_ERROR)
+                );
             }
             // Explicit library retry only; releasing a reader never starts one.
             restore_after_update(&hub).await;
@@ -5593,7 +7579,9 @@ mod tests {
         let failed = hub.update.begin_handoff().ok();
         assert!(failed.is_none());
         drop(read);
-        let Admission::Owner(owner) = RestoreOwner::begin(&hub) else { panic!("not admitted") };
+        let Admission::Owner(owner) = RestoreOwner::begin(&hub) else {
+            panic!("not admitted")
+        };
         restore_after_update(&hub).await;
         assert!(owner.check().is_ok() && resume_path(&dir).exists());
         assert!(lock(&hub.update.state).restore_notice.is_none());
@@ -5601,10 +7589,16 @@ mod tests {
         owner.finish(true);
         assert!(matches!(RestoreOwner::begin(&hub), Admission::Other));
         drop(owner);
-        assert!(matches!(RestoreOwner::admit(&hub, stale, failed), Admission::Other));
+        assert!(matches!(
+            RestoreOwner::admit(&hub, stale, failed),
+            Admission::Other
+        ));
         assert!(hub.update.last_open_allowed() && lock(&hub.update.recovery).is_none());
         assert!(hub.update.status_for(true).error.as_deref() == Some(r.error.as_str()));
-        assert_eq!(calls(&hub, IoPoint::ReturnedOk), [SlotOp::Rename, SlotOp::Feedback, SlotOp::Claimed]);
+        assert_eq!(
+            calls(&hub, IoPoint::ReturnedOk),
+            [SlotOp::Rename, SlotOp::Feedback, SlotOp::Claimed]
+        );
         hub.store.close().unwrap();
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -5673,8 +7667,12 @@ mod tests {
     fn legacy_picture(mask: u8) -> serde_json::Value {
         let pic = attachments::tests::picture();
         let mut image = json!({"mime":pic.mime, "data":pic.data});
-        if mask & 1 != 0 { image["id"] = json!(null); }
-        if mask & 2 != 0 { image["size"] = json!(null); }
+        if mask & 1 != 0 {
+            image["id"] = json!(null);
+        }
+        if mask & 2 != 0 {
+            image["size"] = json!(null);
+        }
         image
     }
 
@@ -5689,7 +7687,9 @@ mod tests {
         let now = ref_proto::now_ms();
         for explicit in [false, true] {
             let mut raw = legacy_payload(now);
-            if explicit { raw["pending_update_tool"] = json!(null); }
+            if explicit {
+                raw["pending_update_tool"] = json!(null);
+            }
             publish_raw(&dir, RESUME_FILE, &raw);
             let a = consume_resume(&dir).unwrap();
             assert!(a.pending_update_tool.is_none() && a.sessions[0].kind == ResumeKind::None);
@@ -5710,7 +7710,17 @@ mod tests {
         }
         std::fs::remove_dir_all(dir).unwrap();
 
-        for case in ["unknown", "text", "wrong-layer", "goal", "data", "partial", "future", "tool", "empty-vec"] {
+        for case in [
+            "unknown",
+            "text",
+            "wrong-layer",
+            "goal",
+            "data",
+            "partial",
+            "future",
+            "tool",
+            "empty-vec",
+        ] {
             let dir = temp_dir("legacy-denied");
             let mut raw = legacy_payload(now);
             let m = &mut raw["sessions"][0]["queue"][0];
@@ -5720,10 +7730,12 @@ mod tests {
                 "wrong-layer" => m["size"] = json!(null),
                 "goal" => m["goal_context"] = json!({"text":"goal", "id":null}),
                 "empty-vec" => m["goal_context"] = json!({"text":"goal", "images":[]}),
-                "tool" => raw["pending_update_tool"] = json!({
-                    "session_id":"ses_a", "message_id":"msg_tool", "call_id":"call", "part_index":0,
-                    "from_version":"1", "to_version":ref_proto::APP_VERSION,
-                }),
+                "tool" => {
+                    raw["pending_update_tool"] = json!({
+                        "session_id":"ses_a", "message_id":"msg_tool", "call_id":"call", "part_index":0,
+                        "from_version":"1", "to_version":ref_proto::APP_VERSION,
+                    })
+                }
                 _ => {
                     let mut image = legacy_picture(3);
                     image["type"] = json!("image");
@@ -5761,24 +7773,41 @@ mod tests {
             opts.config_loader = Arc::new(|_| Config::default());
             opts.state_dir = Some(dir.clone());
             let hub = Hub::new(opts);
-            let s = test_session("ses_a", &dir.to_string_lossy(), SessionStatus::Idle,
-                vec![user_message(MessageSource::Human, "history".into(), vec![])]);
+            let s = test_session(
+                "ses_a",
+                &dir.to_string_lossy(),
+                SessionStatus::Idle,
+                vec![user_message(MessageSource::Human, "history".into(), vec![])],
+            );
             hub.store.save(s.persisted());
             hub.store.flush().unwrap();
             assert!(hub.store.load(&s.id).is_ok() && hub.session(&s.id).is_none());
             let mut raw = legacy_payload(now);
             let mut image = legacy_picture(3);
             image["type"] = json!("image");
-            raw["sessions"][0]["queue"][0]["parts"].as_array_mut().unwrap().push(image);
+            raw["sessions"][0]["queue"][0]["parts"]
+                .as_array_mut()
+                .unwrap()
+                .push(image);
             publish_raw(&dir, RESUME_FILE, &raw);
-            if with_error { write_result(&dir, &pair(now).1).unwrap(); }
-            hub.update.claim_step.set_now(if expired { now + RESUME_TTL_MS + 1 } else { now });
+            if with_error {
+                write_result(&dir, &pair(now).1).unwrap();
+            }
+            hub.update.claim_step.set_now(if expired {
+                now + RESUME_TTL_MS + 1
+            } else {
+                now
+            });
             restore_after_update(&hub).await;
             let status = hub.update.status_for(true);
             assert!(hub.update.last_open_allowed() && lock(&hub.update.recovery).is_none());
             assert_eq!(status.just_updated_from.is_some(), !expired && !with_error);
             assert!(status.error.as_deref() == (!expired && with_error).then_some("failed"));
-            assert!(!result_path(&dir).exists() && !resume_path(&dir).exists() && !dir.join(CLAIMED_FILE).exists());
+            assert!(
+                !result_path(&dir).exists()
+                    && !resume_path(&dir).exists()
+                    && !dir.join(CLAIMED_FILE).exists()
+            );
             if expired {
                 assert!(hub.session(&s.id).is_none());
                 write_resume(&dir, &pair(now).0).unwrap();
@@ -5786,7 +7815,12 @@ mod tests {
             } else {
                 let loaded = hub.session(&s.id).unwrap();
                 let st = loaded.lock();
-                assert!(st.messages.iter().chain(st.queue.iter()).any(|m| m.id == "msg_a"));
+                assert!(
+                    st.messages
+                        .iter()
+                        .chain(st.queue.iter())
+                        .any(|m| m.id == "msg_a")
+                );
             }
             crate::ops::shutdown_all(&hub).await;
             hub.store.close().unwrap();
@@ -5800,10 +7834,18 @@ mod tests {
         let hub = receiver(&dir);
         let t = ref_proto::now_ms();
         let mut raw = legacy_payload(t);
-        let stub = hub.store.attachments().unwrap().publish(attachments::tests::picture()).unwrap();
+        let stub = hub
+            .store
+            .attachments()
+            .unwrap()
+            .publish(attachments::tests::picture())
+            .unwrap();
         let mut image = serde_json::to_value(&stub).unwrap();
         image["type"] = json!("image");
-        raw["sessions"][0]["queue"][0]["parts"].as_array_mut().unwrap().push(image);
+        raw["sessions"][0]["queue"][0]["parts"]
+            .as_array_mut()
+            .unwrap()
+            .push(image);
         let typed: UpdateResume = serde_json::from_value(raw.clone()).unwrap();
         let scope = Scope::open(&dir, None).unwrap();
         attachments::pin_handoff(&hub.store, &typed, &scope).unwrap();
@@ -5817,7 +7859,10 @@ mod tests {
         std::fs::rename(resume_path(&dir), dir.join("legacy")).unwrap();
         publish_raw(&dir, RESUME_FILE, &serde_json::to_value(&typed).unwrap());
         hub.update.claim_step.set_now(t + RESUME_TTL_MS);
-        at_step(&hub, Step::BeforeRename, || hub.update.claim_step.set_now(t + RESUME_TTL_MS + 1)).await;
+        at_step(&hub, Step::BeforeRename, || {
+            hub.update.claim_step.set_now(t + RESUME_TTL_MS + 1)
+        })
+        .await;
         assert!(hub.update.session_edit().is_ok() && calls(&hub, IoPoint::BeforeCall).is_empty());
         attachments::verify_handoff(&hub.store, &typed, &scope).unwrap();
         assert!(claim_portable(&dir, t, Some(&hub.store)).unwrap().is_some());
@@ -5828,12 +7873,17 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn legacy_normalization_does_not_replace_the_digest() {
-        use std::os::unix::fs::OpenOptionsExt;
         use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
         let dir = temp_dir("legacy-bytes");
         let hub = receiver(&dir);
         let path = resume_path(&dir);
-        let mut file = std::fs::File::options().create_new(true).write(true).mode(0o600).open(&path).unwrap();
+        let mut file = std::fs::File::options()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&path)
+            .unwrap();
         let bytes = serde_json::to_vec(&legacy_payload(ref_proto::now_ms())).unwrap();
         file.write_all(&bytes).unwrap();
         at_step(&hub, Step::BeforeRename, || file.write_all(b" ").unwrap()).await;
@@ -5940,7 +7990,12 @@ mod tests {
         let hub = Hub::new(crate::HubOptions::new(dir.join("data")));
         let s = test_session("ses_pins", "/", SessionStatus::Idle, vec![]);
         hub.insert_session(s.clone());
-        let image = hub.store.attachments().unwrap().publish(attachments::tests::picture()).unwrap();
+        let image = hub
+            .store
+            .attachments()
+            .unwrap()
+            .publish(attachments::tests::picture())
+            .unwrap();
         let msg = user_message(MessageSource::Human, "queued".into(), vec![image]);
         s.lock().queue.push_back(msg.clone());
         (dir, hub, s, msg)
@@ -5962,15 +8017,23 @@ mod tests {
             assert!(failed.is_err());
             assert_eq!(s.lock().queue.front().unwrap().id, msg.id);
             assert!(hub.store.load_message(&s.id, &msg.id).unwrap().is_some());
-            suspend_for_apply(&hub, &dir, "1", "3", None).unwrap().commit();
+            suspend_for_apply(&hub, &dir, "1", "3", None)
+                .unwrap()
+                .commit();
             crate::ops::persist(&hub, &s);
             assert!(hub.store.load_message(&s.id, &msg.id).unwrap().is_none());
             assert_eq!(handoff.read_dir().unwrap().count(), 2);
             hub.store.close().unwrap();
             let store = Store::new(data);
             assert!(store.attachments().unwrap().read(&key).is_ok());
-            let ticket = claim_portable(&dir, ref_proto::now_ms(), Some(&store)).unwrap().unwrap();
-            assert!(claim_portable(&dir, ref_proto::now_ms(), Some(&store)).unwrap().is_none());
+            let ticket = claim_portable(&dir, ref_proto::now_ms(), Some(&store))
+                .unwrap()
+                .unwrap();
+            assert!(
+                claim_portable(&dir, ref_proto::now_ms(), Some(&store))
+                    .unwrap()
+                    .is_none()
+            );
             if case > 0 {
                 let mut saved = msg;
                 if case == 1 {
@@ -5980,7 +8043,10 @@ mod tests {
                 store.save(s.persisted());
             }
             assert_eq!(retire_handoff(&store, ticket).is_ok(), case == 2);
-            assert_eq!(handoff.read_dir().unwrap().count(), if case == 2 { 1 } else { 2 });
+            assert_eq!(
+                handoff.read_dir().unwrap().count(),
+                if case == 2 { 1 } else { 2 }
+            );
             store.close().unwrap();
             std::fs::remove_dir_all(dir).unwrap();
         }
@@ -5994,14 +8060,22 @@ mod tests {
         held.rollback().unwrap();
         assert_eq!(s.lock().queue.len(), 1);
         assert!(!resume_path(&dir).exists() && !dir.join(PENDING_FILE).exists());
-        suspend_for_apply(&hub, &dir, "1", "3", None).unwrap().commit();
+        suspend_for_apply(&hub, &dir, "1", "3", None)
+            .unwrap()
+            .commit();
         let claimed = dir.join(CLAIMED_FILE);
         std::fs::write(&claimed, b"occupied").unwrap();
         for _ in 0..2 {
             assert!(claim_portable(&dir, ref_proto::now_ms(), Some(&hub.store)).is_err());
         }
         assert!(resume_path(&dir).exists());
-        assert_eq!(dir.join("data/attachments/.handoff").read_dir().unwrap().count(), 2);
+        assert_eq!(
+            dir.join("data/attachments/.handoff")
+                .read_dir()
+                .unwrap()
+                .count(),
+            2
+        );
         hub.store.close().unwrap();
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -6010,7 +8084,9 @@ mod tests {
     async fn handoff_receipt_is_store_scoped() {
         let (dir, hub, _, _) = queued_fixture();
         let other = Store::new(dir.join("other"));
-        let resume = suspend_for_apply(&hub, &dir, "1", "2", None).unwrap().commit();
+        let resume = suspend_for_apply(&hub, &dir, "1", "2", None)
+            .unwrap()
+            .commit();
         let now = resume.created_at_ms;
         assert!(claim_portable(&dir, now + RESUME_TTL_MS + 1, Some(&hub.store)).is_err());
         assert!(resume_path(&dir).exists());
@@ -6022,8 +8098,16 @@ mod tests {
         slot.grant().unwrap();
         drop(slot);
         assert!(claim_portable(&second, now, Some(&hub.store)).is_err());
-        assert!(claim_portable(&dir, now, Some(&hub.store)).unwrap().is_some());
-        assert!(claim_portable(&dir, now, Some(&hub.store)).unwrap().is_none());
+        assert!(
+            claim_portable(&dir, now, Some(&hub.store))
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            claim_portable(&dir, now, Some(&hub.store))
+                .unwrap()
+                .is_none()
+        );
         other.close().unwrap();
         hub.store.close().unwrap();
         std::fs::remove_dir_all(dir).unwrap();
@@ -6033,8 +8117,11 @@ mod tests {
     async fn failed_pin_keeps_idle_attachment_queue() {
         use ref_proto::Request;
         let (dir, hub, s, msg) = queued_fixture();
-        let lock = std::fs::OpenOptions::new().read(true).write(true)
-            .open(dir.join("data/.attachments-write.lock")).unwrap();
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(dir.join("data/.attachments-write.lock"))
+            .unwrap();
         lock.lock().unwrap();
         assert!(suspend_for_apply(&hub, &dir, "1", "2", None).is_err());
         drop(lock);
@@ -6043,9 +8130,15 @@ mod tests {
         assert!(hub.store.load_message(&s.id, &msg.id).unwrap().is_some());
         let conn = hub.add_conn();
         conn.lock().hello = true;
-        let undo = Request::Undo { session_id: s.id.clone(), message_id: None };
+        let undo = Request::Undo {
+            session_id: s.id.clone(),
+            message_id: None,
+        };
         assert!(crate::api::handle(&hub, &conn, undo).await.is_err());
-        let remove = Request::RemoveQueued { session_id: s.id.clone(), message_id: msg.id.clone() };
+        let remove = Request::RemoveQueued {
+            session_id: s.id.clone(),
+            message_id: msg.id.clone(),
+        };
         let reply = crate::api::handle(&hub, &conn, remove).await.unwrap();
         assert!(reply["removed"] == true && reply["images"].as_array().unwrap().len() == 1);
         assert!(s.lock().queue.is_empty());
@@ -6060,8 +8153,12 @@ mod tests {
         let held = suspend_for_apply(&hub, &dir, "1", "2", None).unwrap();
         let conn = hub.add_conn();
         conn.lock().hello = true;
-        let close = Request::Close { session_id: s.id.clone() };
-        let delete = Request::Delete { session_id: s.id.clone() };
+        let close = Request::Close {
+            session_id: s.id.clone(),
+        };
+        let delete = Request::Delete {
+            session_id: s.id.clone(),
+        };
         for request in [close, delete] {
             assert!(crate::api::handle(&hub, &conn, request).await.is_err());
         }
@@ -6081,7 +8178,8 @@ mod tests {
         let (tx, rx) = tokio::sync::oneshot::channel();
         crate::engine::start_custom_run(&hub, &s, move |_, _, _| async move {
             rx.await.unwrap();
-        }).unwrap();
+        })
+        .unwrap();
         let first = s.lock().last_run_id.unwrap();
         let held = suspend_for_apply(&hub, &dir, "1", "2", None).unwrap();
         tx.send(()).unwrap();
@@ -6144,10 +8242,19 @@ mod tests {
         running.role = Role::Assistant;
         running.id = "msg_u".into();
         running.parts = vec![Part::Tool {
-            call_id: "call_u".into(), name: "ref_update".into(), purpose: "apply".into(),
-            input: json!({"action":"apply"}), raw_input: r#"{"action":"apply"}"#.into(),
-            state: ToolState::Running, output: None, meta: None, images: vec![], time: 1,
-            time_end: None, run_at: None, provider_data: None,
+            call_id: "call_u".into(),
+            name: "ref_update".into(),
+            purpose: "apply".into(),
+            input: json!({"action":"apply"}),
+            raw_input: r#"{"action":"apply"}"#.into(),
+            state: ToolState::Running,
+            output: None,
+            meta: None,
+            images: vec![],
+            time: 1,
+            time_end: None,
+            run_at: None,
+            provider_data: None,
         }];
         let s_updater = test_session("ses_updater", &cwd, SessionStatus::Running, vec![running]);
 
@@ -6163,8 +8270,9 @@ mod tests {
             from_version: "0.2.6".into(),
             to_version: "0.2.7".into(),
         };
-        let suspended =
-            suspend_for_apply(&hub, &state_dir, "0.2.6", "0.2.7", Some(pt.clone())).unwrap().commit();
+        let suspended = suspend_for_apply(&hub, &state_dir, "0.2.6", "0.2.7", Some(pt.clone()))
+            .unwrap()
+            .commit();
         assert_eq!(suspended.pending_update_tool, Some(pt));
 
         let kind_of = |id: &str| {
@@ -6493,12 +8601,16 @@ mod tests {
     }
 
     #[cfg(all(windows, ref_setup_fixture))]
-    async fn managed_reader(dir: &Path, identity: &Identity, last: &Outcome)
-        -> anyhow::Result<Option<(Claimed, Arc<ManagedResult>)>>
-    {
+    async fn managed_reader(
+        dir: &Path,
+        identity: &Identity,
+        last: &Outcome,
+    ) -> anyhow::Result<Option<(Claimed, Arc<ManagedResult>)>> {
         let root = temp_dir("managed-reader");
         let hub = receiver(&root);
-        let Admission::Owner(owner) = RestoreOwner::begin(&hub) else { anyhow::bail!(SLOT_ERROR) };
+        let Admission::Owner(owner) = RestoreOwner::begin(&hub) else {
+            anyhow::bail!(SLOT_ERROR)
+        };
         let result = claim_managed(dir, identity, last, None, &owner).await;
         owner.finish(result.is_ok());
         hub.store.close().map_err(anyhow::Error::msg)?;
@@ -6519,16 +8631,25 @@ mod tests {
         reserve(&dir)?;
         let now = ref_proto::now_ms();
         let body = ManagedResume {
-            install_id: identity.install_id, tx_id: last.tx_id,
+            install_id: identity.install_id,
+            tx_id: last.tx_id,
             resume: UpdateResume {
-                created_at_ms: now, updated_from: last.from_version.clone(),
-                updated_to: last.to_version.clone(), sessions: vec![], pending_update_tool: None,
+                created_at_ms: now,
+                updated_from: last.from_version.clone(),
+                updated_to: last.to_version.clone(),
+                sessions: vec![],
+                pending_update_tool: None,
             },
         };
         let report = ManagedResult {
-            install_id: identity.install_id, tx_id: last.tx_id, created_at_ms: now,
-            from_version: last.from_version.clone(), to_version: last.to_version.clone(),
-            restart: Restart::Failed, decision: Some(last.decision), receiver: None,
+            install_id: identity.install_id,
+            tx_id: last.tx_id,
+            created_at_ms: now,
+            from_version: last.from_version.clone(),
+            to_version: last.to_version.clone(),
+            restart: Restart::Failed,
+            decision: Some(last.decision),
+            receiver: None,
             error: Some("private failure\nsecond line".into()),
         };
         let expected = serde_json::to_vec(&report)?;
@@ -6537,9 +8658,17 @@ mod tests {
         drop((body, report));
         let root = temp_dir("managed-loss");
         let hub = receiver(&root);
-        let Admission::Owner(owner) = RestoreOwner::begin(&hub) else { anyhow::bail!(SLOT_ERROR) };
-        hub.update.claim_step.arm(Step::FeedbackRemoved, || anyhow::bail!("lost report reply"));
-        assert!(claim_managed(&dir, &identity, &last, None, &owner).await.is_err());
+        let Admission::Owner(owner) = RestoreOwner::begin(&hub) else {
+            anyhow::bail!(SLOT_ERROR)
+        };
+        hub.update
+            .claim_step
+            .arm(Step::FeedbackRemoved, || anyhow::bail!("lost report reply"));
+        assert!(
+            claim_managed(&dir, &identity, &last, None, &owner)
+                .await
+                .is_err()
+        );
         drop(owner); // no finish: the independent task lost its result
         assert!(!result_path(&dir).exists() && dir.join(CLAIMED_FILE).exists());
         assert!(hub.update.session_edit().is_err());

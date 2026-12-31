@@ -5,8 +5,8 @@ use crate::hub::Hub;
 use crate::subscription_patch::{self as patch, PatchError};
 use crate::subscription_store::{self as store, CommitPlan, Snapshot, StoreGuard};
 use crate::subscriptions::{
-    self, FetchOutcome, SUBSCRIPTIONS_STATE_FILE, SubscriptionState,
-    spec_matches_key, validate_interval_minutes, validate_subscription_url,
+    self, FetchOutcome, SUBSCRIPTIONS_STATE_FILE, SubscriptionState, spec_matches_key,
+    validate_interval_minutes, validate_subscription_url,
 };
 use ref_config::{PROFILES_FILE, ProfileManifest, SubscriptionSpec, resolve_profile_path};
 use ref_proto::{
@@ -207,7 +207,9 @@ fn wide_name(path: &Path) -> Result<Vec<u16>, ApiError> {
 #[cfg(windows)]
 fn create_stage(path: &Path) -> Result<File, ApiError> {
     use std::os::windows::io::FromRawHandle;
-    use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE, LocalFree};
+    use windows_sys::Win32::Foundation::{
+        GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE, LocalFree,
+    };
     use windows_sys::Win32::Security::Authorization::{
         ConvertStringSecurityDescriptorToSecurityDescriptorA, SDDL_REVISION_1,
     };
@@ -223,8 +225,12 @@ fn create_stage(path: &Path) -> Result<File, ApiError> {
     // before LocalFree; File takes ownership of a successful handle.
     unsafe {
         if ConvertStringSecurityDescriptorToSecurityDescriptorA(
-            dacl.as_ptr(), SDDL_REVISION_1, &mut descriptor, std::ptr::null_mut(),
-        ) == 0 {
+            dacl.as_ptr(),
+            SDDL_REVISION_1,
+            &mut descriptor,
+            std::ptr::null_mut(),
+        ) == 0
+        {
             return Err(PatchError::Unavailable.into());
         }
         let attrs = SECURITY_ATTRIBUTES {
@@ -233,8 +239,13 @@ fn create_stage(path: &Path) -> Result<File, ApiError> {
             bInheritHandle: 0,
         };
         let handle = CreateFileW(
-            name.as_ptr(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_DELETE,
-            &attrs, CREATE_NEW, 0, std::ptr::null_mut(),
+            name.as_ptr(),
+            GENERIC_READ | GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_DELETE,
+            &attrs,
+            CREATE_NEW,
+            0,
+            std::ptr::null_mut(),
         );
         LocalFree(descriptor);
         if handle == INVALID_HANDLE_VALUE {
@@ -353,14 +364,16 @@ fn publish_new(source: &Path, target: &Path) -> Result<(), ApiError> {
         #[cfg(target_os = "linux")]
         let ok = unsafe {
             libc::syscall(
-                libc::SYS_renameat2, libc::AT_FDCWD, src.as_ptr(),
-                libc::AT_FDCWD, dst.as_ptr(), libc::RENAME_NOREPLACE,
+                libc::SYS_renameat2,
+                libc::AT_FDCWD,
+                src.as_ptr(),
+                libc::AT_FDCWD,
+                dst.as_ptr(),
+                libc::RENAME_NOREPLACE,
             ) == 0
         };
         #[cfg(target_os = "macos")]
-        let ok = unsafe {
-            libc::renamex_np(src.as_ptr(), dst.as_ptr(), libc::RENAME_EXCL) == 0
-        };
+        let ok = unsafe { libc::renamex_np(src.as_ptr(), dst.as_ptr(), libc::RENAME_EXCL) == 0 };
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let ok = false;
         ok
@@ -431,10 +444,16 @@ fn write_local_cow(
 ) -> Result<(), ApiError> {
     let parent = target.parent().ok_or(PatchError::Unavailable)?;
     let original = writable_local(target)?;
-    let name = target.file_name().and_then(|n| n.to_str()).ok_or(PatchError::Unavailable)?;
+    let name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or(PatchError::Unavailable)?;
     let legacy = parent.join(format!("{name}{TMP_SUFFIX}"));
     let check_legacy = || -> Result<(), ApiError> {
-        if regular_metadata_opt(&legacy, "temporary file").map_err(|_| PatchError::Unavailable)?.is_some() {
+        if regular_metadata_opt(&legacy, "temporary file")
+            .map_err(|_| PatchError::Unavailable)?
+            .is_some()
+        {
             // A regular stale file may belong to another writer. Reject links
             // (including hard links) but never use or clean this old slot.
             local_id(&local_file(&legacy, false)?, false)?;
@@ -445,7 +464,10 @@ fn write_local_cow(
     ensure_config_dir(parent).map_err(|_| PatchError::Unavailable)?;
     store::check_path(target)?;
     let mut stage = LocalStage::new(target)?;
-    stage.file.write_all(bytes).and_then(|_| stage.file.sync_all())
+    stage
+        .file
+        .write_all(bytes)
+        .and_then(|_| stage.file.sync_all())
         .map_err(|_| PatchError::Unavailable)?;
     stage.verify(bytes)?;
     verify()?;
@@ -461,7 +483,9 @@ fn write_local_cow(
         publish_new(&stage.path, target)?;
     }
     #[cfg(unix)]
-    File::open(parent).and_then(|dir| dir.sync_all()).map_err(|_| unknown())?;
+    File::open(parent)
+        .and_then(|dir| dir.sync_all())
+        .map_err(|_| unknown())?;
     if local_id(&local_file(target, false).map_err(|_| unknown())?, true).map_err(|_| unknown())?
         != local_id(&stage.file, true).map_err(|_| unknown())?
     {
@@ -490,7 +514,9 @@ fn ensure_config_dir(dir: &Path) -> Result<(), String> {
                 use std::os::unix::fs::DirBuilderExt;
                 builder.mode(DIR_MODE);
             }
-            builder.recursive(true).create(dir)
+            builder
+                .recursive(true)
+                .create(dir)
                 .map_err(|e| format!("cannot create {}: {e}", dir.display()))
         }
         Err(e) => Err(format!("cannot stat {}: {e}", dir.display())),
@@ -686,7 +712,9 @@ fn resolve_external_profile(
     if file_name.eq_ignore_ascii_case(SUBSCRIPTIONS_STATE_FILE)
         || file_name.eq_ignore_ascii_case(PROFILES_FILE)
         || file_name.eq_ignore_ascii_case(UPDATE_CHECK_FILE)
-        || file_name.to_ascii_lowercase().starts_with(".ref-subscriptions.")
+        || file_name
+            .to_ascii_lowercase()
+            .starts_with(".ref-subscriptions.")
     {
         return Err("Reserved file cannot be used as a profile.".into());
     }
@@ -1231,7 +1259,10 @@ fn profile_identity(dir: &Path, path: &Path) -> ProfileIdentity {
 fn check_registration(dir: &Path, home: Option<&Path>, snap: &Snapshot) -> Result<(), ApiError> {
     let identity = profile_identity(dir, &snap.target.path);
     let mut registered = None;
-    let registrations = snap.manifest.files.iter()
+    let registrations = snap
+        .manifest
+        .files
+        .iter()
         .chain(&snap.manifest.active)
         .chain(snap.manifest.subscriptions.iter().map(|s| &s.file));
     for raw in registrations {
@@ -1300,7 +1331,9 @@ fn collect_manifest_profiles(
                 if raw.contains("://") {
                     warnings.push("Invalid profile path in profiles.json.".into());
                 } else {
-                    warnings.push(format!("Invalid profile entry {raw:?} in {PROFILES_FILE}: {err}"));
+                    warnings.push(format!(
+                        "Invalid profile entry {raw:?} in {PROFILES_FILE}: {err}"
+                    ));
                 }
             }
         }
@@ -1545,7 +1578,10 @@ fn verify_revision(snap: &Snapshot, expected: Option<&str>) -> Result<(), ApiErr
 pub(crate) fn require_editable(snap: &Snapshot) -> Result<(), ApiError> {
     match snap.status {
         Some(EditStatus::Ready | EditStatus::Conflict | EditStatus::TrustRequired)
-            if snap.spec.is_some() && snap.record().is_some() => Ok(()),
+            if snap.spec.is_some() && snap.record().is_some() =>
+        {
+            Ok(())
+        }
         _ => Err(PatchError::Unavailable.into()),
     }
 }
@@ -1612,14 +1648,16 @@ fn build_info(
     if !discovered.contains_key(&selected.state_key) && snap.effective.is_none() {
         return Err(ApiError::coded(ERR_NOT_FOUND, "Config profile not found."));
     }
-    let selected_decoded = snap.effective.as_deref().map_or_else(
-        DecodedProfile::empty,
-        decode_profile_bytes,
-    );
-    let override_key = manifest.active.is_none()
+    let selected_decoded = snap
+        .effective
+        .as_deref()
+        .map_or_else(DecodedProfile::empty, decode_profile_bytes);
+    let override_key = manifest
+        .active
+        .is_none()
         .then(|| profile_identity(config_dir, &config_dir.join(JSONC_OVERRIDE_FILE)));
-    let mut has_jsonc_override = meta.is_some()
-        && override_key.as_ref() == Some(&selected_dedup_key);
+    let mut has_jsonc_override =
+        meta.is_some() && override_key.as_ref() == Some(&selected_dedup_key);
     let mut files = Vec::with_capacity(discovered.len());
     for (key, prof) in &discovered {
         let is_selected = key == &selected.state_key
@@ -1632,7 +1670,8 @@ fn build_info(
             Err(err) if err.code.is_none() || err.code == Some(ERR_CONFIG_UNAVAILABLE) => {
                 // Keep the old registration diagnostic for a broken entry.
                 // Lock contention must not disclose the path or lock details.
-                if !prof.is_external && store::check_path(&prof.path).is_err()
+                if !prof.is_external
+                    && store::check_path(&prof.path).is_err()
                     && manifest.files.contains(&prof.display_file)
                 {
                     extra_warnings.push(format!("Unsafe config profile: {}", prof.display_file));
@@ -1654,10 +1693,10 @@ fn build_info(
         }
         let row_meta = listed_metadata(&row)?;
         damaged |= row.status == Some(EditStatus::Damaged);
-        let decoded = row.effective.as_deref().map_or_else(
-            DecodedProfile::empty,
-            decode_profile_bytes,
-        );
+        let decoded = row
+            .effective
+            .as_deref()
+            .map_or_else(DecodedProfile::empty, decode_profile_bytes);
         if row_meta.is_some()
             && override_key.as_ref() == Some(&profile_identity(config_dir, &prof.path))
         {
@@ -1668,7 +1707,9 @@ fn build_info(
             key == &active.state_key,
             row_meta.as_ref(),
             &decoded,
-            row.spec.as_ref().map(|spec| build_subscription_view(spec, row.state.as_ref())),
+            row.spec
+                .as_ref()
+                .map(|spec| build_subscription_view(spec, row.state.as_ref())),
         ));
     }
     if damaged {
@@ -1681,7 +1722,9 @@ fn build_info(
         selected_active,
         meta.as_ref(),
         &selected_decoded,
-        snap.spec.as_ref().map(|spec| build_subscription_view(spec, snap.state.as_ref())),
+        snap.spec
+            .as_ref()
+            .map(|spec| build_subscription_view(spec, snap.state.as_ref())),
     ));
     files.sort_by(|a, b| {
         (!a.active, a.file != ACTIVE_FILE, a.file.as_str()).cmp(&(
@@ -1789,7 +1832,8 @@ fn write_local(
         guard.finish_read()
     })?;
     let published = store::snapshot(guard, home, &snap.file).map_err(|_| unknown())?;
-    if published.target != snap.target || published.spec.is_some()
+    if published.target != snap.target
+        || published.spec.is_some()
         || published.manifest != snap.manifest
         || published.effective.as_deref() != Some(content.as_bytes())
     {
@@ -2111,7 +2155,11 @@ pub(crate) async fn set_config_subscription(
                 .ok_or(PatchError::Stale)?;
             *entry = spec;
             let mut state = snap.state.clone().ok_or(PatchError::Unavailable)?;
-            state.record.as_mut().ok_or(PatchError::Unavailable)?.renew();
+            state
+                .record
+                .as_mut()
+                .ok_or(PatchError::Unavailable)?
+                .renew();
             Some(state)
         } else {
             if !remove_from_subscriptions(dir, home, &mut manifest, key) {
@@ -2173,7 +2221,8 @@ fn override_ready(
     }
     let snap = store::snapshot(guard, home, &target.display_file)?;
     if snap.target != target
-        || profile_identity(dir, &target.path) != profile_identity(dir, &dir.join(JSONC_OVERRIDE_FILE))
+        || profile_identity(dir, &target.path)
+            != profile_identity(dir, &dir.join(JSONC_OVERRIDE_FILE))
     {
         return Err(PatchError::Stale.into());
     }
@@ -2285,14 +2334,13 @@ fn removal_probe(snap: &Snapshot, id: (u64, u64)) -> Result<&str, ApiError> {
     Ok(name)
 }
 
-fn remove_local(
-    guard: &StoreGuard,
-    home: Option<&Path>,
-    snap: &Snapshot,
-) -> Result<(), ApiError> {
+fn remove_local(guard: &StoreGuard, home: Option<&Path>, snap: &Snapshot) -> Result<(), ApiError> {
     let current = store::snapshot(guard, home, &snap.file)?;
-    if snap.target.is_external || snap.spec.is_some() || snap.effective.is_none()
-        || !snap.same_target(&current) || current.manifest != snap.manifest
+    if snap.target.is_external
+        || snap.spec.is_some()
+        || snap.effective.is_none()
+        || !snap.same_target(&current)
+        || current.manifest != snap.manifest
     {
         return Err(PatchError::Stale.into());
     }
@@ -2473,7 +2521,11 @@ mod tests {
         let ext_bak = resolve_profile(cfg_dir, Some(home), &team_bak_str).unwrap();
         assert!(ext_bak.is_external);
 
-        for slot in ["profiles.json", "subscriptions.txn", "subscriptions-state.json"] {
+        for slot in [
+            "profiles.json",
+            "subscriptions.txn",
+            "subscriptions-state.json",
+        ] {
             let file = format!("~/{slot}/team.json");
             assert!(resolve_profile(cfg_dir, Some(cfg_dir), &file).is_err());
             assert!(resolve_profile(cfg_dir, Some(home), &file).is_ok());
@@ -2640,9 +2692,7 @@ mod tests {
         assert!(publish_new(&a.path, &path).is_err());
         assert_eq!(std::fs::read(&path).unwrap(), old);
         drop(a);
-        let late = write_local_cow(&path, new, || {
-            write_local_cow(&path, b"{}", || Ok(()))
-        });
+        let late = write_local_cow(&path, new, || write_local_cow(&path, b"{}", || Ok(())));
         assert!(late.is_err());
         assert_eq!(std::fs::read(&path).unwrap(), b"{}");
 
@@ -2652,9 +2702,16 @@ mod tests {
         std::fs::write(&legacy, b"keep").unwrap();
         let mut other = None;
         let swapped = write_local_cow(&path, new, || {
-            let tmp = std::fs::read_dir(&root).unwrap().flatten()
-                .find(|e| e.file_name().to_string_lossy().starts_with(".ref-subscriptions."))
-                .unwrap().path();
+            let tmp = std::fs::read_dir(&root)
+                .unwrap()
+                .flatten()
+                .find(|e| {
+                    e.file_name()
+                        .to_string_lossy()
+                        .starts_with(".ref-subscriptions.")
+                })
+                .unwrap()
+                .path();
             std::fs::rename(&tmp, root.join("moved")).unwrap();
             let mut impostor = create_stage(&tmp).unwrap();
             impostor.write_all(new).unwrap();
@@ -2670,7 +2727,13 @@ mod tests {
 
     #[test]
     fn fallback_slot_must_survive_until_manifest_write() {
-        for slot in ["profiles/q.json", ACTIVE_FILE, JSONC_OVERRIDE_FILE, "absent", "external"] {
+        for slot in [
+            "profiles/q.json",
+            ACTIVE_FILE,
+            JSONC_OVERRIDE_FILE,
+            "absent",
+            "external",
+        ] {
             for change in ["bytes", "identity", "missing", "link"] {
                 if (!cfg!(unix) && change == "link") || (slot == "absent" && change != "bytes") {
                     continue;
@@ -2718,7 +2781,10 @@ mod tests {
                     }
                     _ => unreachable!(),
                 }
-                assert!(store::write_manifest(&guard, &manifest).is_err(), "{slot}: {change}");
+                assert!(
+                    store::write_manifest(&guard, &manifest).is_err(),
+                    "{slot}: {change}"
+                );
                 assert_eq!(std::fs::read(dir.join(PROFILES_FILE)).unwrap(), original);
                 assert_eq!(std::fs::read(dir.join(deleted)).unwrap(), b"{}");
                 assert!(!dir.join("subscriptions.txn").exists());

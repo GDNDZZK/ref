@@ -173,7 +173,10 @@ async fn seed_goal_history(
     assert!(image.write_to(&mut png, image::ImageFormat::Png).is_ok());
     let bytes = base64::engine::general_purpose::STANDARD.encode(png.into_inner());
     for (text, images) in [
-        ("frozen", vec![ref_proto::ImageData::new("image/png", bytes)]),
+        (
+            "frozen",
+            vec![ref_proto::ImageData::new("image/png", bytes)],
+        ),
         ("old-text", vec![]),
     ] {
         let req = Request::Prompt {
@@ -199,7 +202,11 @@ async fn text_only_goal_targets_only_fresh_text_once() {
 
     let m = mock(Arc::new(|n, _| match n {
         0 => Reply::Status(429, "retry".into()),
-        1 => Reply::Tools(vec![tool("c", "context_window", json!({"purpose":"check"}))]),
+        1 => Reply::Tools(vec![tool(
+            "c",
+            "context_window",
+            json!({"purpose":"check"}),
+        )]),
         _ => Reply::Text("ok".into()),
     }))
     .await;
@@ -241,7 +248,10 @@ async fn text_only_goal_targets_only_fresh_text_once() {
     let withdrawn = call(&hub, &conn, send("withdraw")).await;
     let remove = Request::RemoveQueued {
         session_id: sid.clone(),
-        message_id: withdrawn["message_id"].as_str().expect("withdraw id").into(),
+        message_id: withdrawn["message_id"]
+            .as_str()
+            .expect("withdraw id")
+            .into(),
     };
     assert!(call(&hub, &conn, remove).await["removed"] == Value::Bool(true));
     let accepted = call(&hub, &conn, send("first-new")).await;
@@ -253,7 +263,10 @@ async fn text_only_goal_targets_only_fresh_text_once() {
     wait_idle(&s).await;
     assert!(last_text(&s) == "ok" && m.count() == 3);
     let check = |history: &[ref_proto::Message]| {
-        let count = history.iter().filter(|msg| msg.goal_context.is_some()).count();
+        let count = history
+            .iter()
+            .filter(|msg| msg.goal_context.is_some())
+            .count();
         assert_eq!(count, 1);
         let fresh = &history[2];
         assert!(fresh.goal_context.is_some() && fresh.id == original.id);
@@ -295,7 +308,11 @@ async fn text_only_goal_targets_only_fresh_text_once() {
     control.lock().title_started = true;
     prompt(&hub, &control, "replay");
     wait_idle(&control).await;
-    assert!(messages(&control).iter().all(|msg| msg.goal_context.is_none()));
+    assert!(
+        messages(&control)
+            .iter()
+            .all(|msg| msg.goal_context.is_none())
+    );
     assert!(last_text(&control) == "ok");
     ops::close_session(&hub, &s).await;
     assert!(hub.session(&sid).is_none());

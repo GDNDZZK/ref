@@ -32,15 +32,24 @@ const VERSION: u32 = 1;
 type Result<T> = std::result::Result<T, ApiError>;
 
 fn unavailable() -> ApiError {
-    ApiError::coded(ERR_CONFIG_UNAVAILABLE, "Config storage is unavailable or unsafe.")
+    ApiError::coded(
+        ERR_CONFIG_UNAVAILABLE,
+        "Config storage is unavailable or unsafe.",
+    )
 }
 
 fn stale() -> ApiError {
-    ApiError::coded(ERR_CONFIG_STALE, "Config changed. Read it again before saving.")
+    ApiError::coded(
+        ERR_CONFIG_STALE,
+        "Config changed. Read it again before saving.",
+    )
 }
 
 fn unknown() -> ApiError {
-    ApiError::coded(ERR_CONFIG_COMMIT_UNKNOWN, "Config recovery required. Read again before retrying.")
+    ApiError::coded(
+        ERR_CONFIG_COMMIT_UNKNOWN,
+        "Config recovery required. Read again before retrying.",
+    )
 }
 
 fn require(ok: bool) -> Result<()> {
@@ -231,8 +240,10 @@ fn directory_id(dir: &Path) -> Result<FileId> {
             let mut info = BY_HANDLE_FILE_INFORMATION::default();
             // SAFETY: the directory handle and the output buffer outlive the call.
             require(unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } != 0)?;
-            require(info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)
-                == FILE_ATTRIBUTE_DIRECTORY)?;
+            require(
+                info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)
+                    == FILE_ATTRIBUTE_DIRECTORY,
+            )?;
             Ok(FileId(
                 info.dwVolumeSerialNumber.into(),
                 (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
@@ -248,7 +259,12 @@ fn directory_id(dir: &Path) -> Result<FileId> {
 #[cfg(unix)]
 fn create_private(path: &Path) -> io::Result<File> {
     use std::os::unix::fs::OpenOptionsExt;
-    File::options().read(true).write(true).mode(0o600).create_new(true).open(path)
+    File::options()
+        .read(true)
+        .write(true)
+        .mode(0o600)
+        .create_new(true)
+        .open(path)
 }
 
 #[cfg(windows)]
@@ -270,7 +286,9 @@ fn create_private(path: &Path) -> io::Result<File> {
 #[cfg(windows)]
 fn create_windows(path: &Path, directory: bool) -> io::Result<Option<File>> {
     use std::os::windows::io::FromRawHandle;
-    use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE, LocalFree};
+    use windows_sys::Win32::Foundation::{
+        GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE, LocalFree,
+    };
     use windows_sys::Win32::Security::Authorization::{
         ConvertStringSecurityDescriptorToSecurityDescriptorA, SDDL_REVISION_1,
     };
@@ -285,8 +303,12 @@ fn create_windows(path: &Path, directory: bool) -> io::Result<Option<File>> {
     // descriptor before LocalFree. A successful handle is owned by File.
     unsafe {
         if ConvertStringSecurityDescriptorToSecurityDescriptorA(
-            dacl.as_ptr(), SDDL_REVISION_1, &mut descriptor, std::ptr::null_mut(),
-        ) == 0 {
+            dacl.as_ptr(),
+            SDDL_REVISION_1,
+            &mut descriptor,
+            std::ptr::null_mut(),
+        ) == 0
+        {
             return Err(io::Error::last_os_error());
         }
         let attrs = SECURITY_ATTRIBUTES {
@@ -301,8 +323,13 @@ fn create_windows(path: &Path, directory: bool) -> io::Result<Option<File>> {
             return if ok == 0 { Err(err) } else { Ok(None) };
         }
         let handle = CreateFileW(
-            name.as_ptr(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
-            &attrs, CREATE_NEW, 0, std::ptr::null_mut(),
+            name.as_ptr(),
+            GENERIC_READ | GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            &attrs,
+            CREATE_NEW,
+            0,
+            std::ptr::null_mut(),
         );
         let result = if handle == INVALID_HANDLE_VALUE {
             Err(io::Error::last_os_error())
@@ -371,7 +398,9 @@ fn directory(path: &Path, create: bool) -> Result<()> {
 }
 
 fn open(path: &Path, write: bool) -> Result<Option<File>> {
-    let Some(meta) = metadata(path)? else { return Ok(None) };
+    let Some(meta) = metadata(path)? else {
+        return Ok(None);
+    };
     require(meta.is_file())?;
     let mut opts = File::options();
     opts.read(true).write(write);
@@ -404,7 +433,8 @@ fn check_parent(dir: &Path) -> Result<()> {
 fn check_parent(dir: &Path) -> Result<()> {
     use std::os::windows::fs::OpenOptionsExt;
     use windows_sys::Win32::Storage::FileSystem::{
-        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, READ_CONTROL,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+        READ_CONTROL,
     };
     let file = File::options()
         .read(true)
@@ -416,7 +446,12 @@ fn check_parent(dir: &Path) -> Result<()> {
 }
 
 fn acquire(path: &Path, create: bool, exclusive: bool) -> Result<File> {
-    acquire_until(path, create, exclusive, Instant::now() + Duration::from_secs(3))
+    acquire_until(
+        path,
+        create,
+        exclusive,
+        Instant::now() + Duration::from_secs(3),
+    )
 }
 
 fn acquire_until(path: &Path, create: bool, exclusive: bool, until: Instant) -> Result<File> {
@@ -437,7 +472,11 @@ fn acquire_until(path: &Path, create: bool, exclusive: bool, until: Instant) -> 
     };
     let id = file_id(&file, true)?;
     loop {
-        let result = if exclusive { file.try_lock() } else { file.try_lock_shared() };
+        let result = if exclusive {
+            file.try_lock()
+        } else {
+            file.try_lock_shared()
+        };
         match result {
             Ok(()) => break,
             Err(TryLockError::WouldBlock) if Instant::now() < until => {
@@ -479,7 +518,11 @@ fn nearest_parent(path: &Path) -> Result<(PathBuf, FileId)> {
 
 fn attributes(path: &Path, image: &Stamp) -> Result<Option<(std::time::SystemTime, String)>> {
     let Some(file) = open(path, false)? else {
-        return if image.is_none() { Ok(None) } else { Err(stale()) };
+        return if image.is_none() {
+            Ok(None)
+        } else {
+            Err(stale())
+        };
     };
     if Some(file_id(&file, false)?) != image.as_ref().map(|x| x.0) {
         return Err(stale());
@@ -488,7 +531,14 @@ fn attributes(path: &Path, image: &Stamp) -> Result<Option<(std::time::SystemTim
     #[cfg(unix)]
     let protection = {
         use std::os::unix::fs::MetadataExt;
-        format!("{}:{}:{}:{}:{}", meta.mode(), meta.uid(), meta.gid(), meta.ctime(), meta.ctime_nsec())
+        format!(
+            "{}:{}:{}:{}:{}",
+            meta.mode(),
+            meta.uid(),
+            meta.gid(),
+            meta.ctime(),
+            meta.ctime_nsec()
+        )
     };
     #[cfg(windows)]
     let protection = {
@@ -504,12 +554,21 @@ fn attributes(path: &Path, image: &Stamp) -> Result<Option<(std::time::SystemTim
             GetKernelObjectSecurity(
                 file.as_raw_handle(),
                 OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
-                descriptor.as_mut_ptr().cast(), descriptor.len() as u32, &mut len,
+                descriptor.as_mut_ptr().cast(),
+                descriptor.len() as u32,
+                &mut len,
             ) != 0
         })?;
-        format!("{}:{}", meta.file_attributes(), sha256(&descriptor[..len as usize]))
+        format!(
+            "{}:{}",
+            meta.file_attributes(),
+            sha256(&descriptor[..len as usize])
+        )
     };
-    Ok(Some((meta.modified().map_err(|_| unavailable())?, protection)))
+    Ok(Some((
+        meta.modified().map_err(|_| unavailable())?,
+        protection,
+    )))
 }
 
 #[derive(Default)]
@@ -542,7 +601,9 @@ impl ReadSet {
             (&self.profiles, PROFILES_FILE, MAX_MANIFEST, false),
             (&self.states, SUBSCRIPTIONS_STATE_FILE, MAX_STATES, true),
         ] {
-            if let Some(expected) = expected && &stamp(&read(&dir.join(name), max, private)?) != expected {
+            if let Some(expected) = expected
+                && &stamp(&read(&dir.join(name), max, private)?) != expected
+            {
                 return Err(stale());
             }
         }
@@ -614,7 +675,10 @@ impl StoreGuard {
     }
 
     fn deadline(&self) -> Instant {
-        let until = self.until.get().unwrap_or_else(|| Instant::now() + Duration::from_secs(3));
+        let until = self
+            .until
+            .get()
+            .unwrap_or_else(|| Instant::now() + Duration::from_secs(3));
         self.until.set(Some(until));
         until
     }
@@ -623,11 +687,15 @@ impl StoreGuard {
     // missing-file snapshot. The original ancestor and absence must survive.
     fn created_parent(&self, path: &Path) -> Result<()> {
         let mut reads = self.reads.borrow_mut();
-        if let Some(old) = reads.files.get_mut(path) && old.image.is_none() {
+        if let Some(old) = reads.files.get_mut(path)
+            && old.image.is_none()
+        {
             let now = nearest_parent(path)?;
             if now != old.parent {
-                if self.reading || !now.0.starts_with(&old.parent.0)
-                    || directory_id(&old.parent.0)? != old.parent.1 || metadata(path)?.is_some()
+                if self.reading
+                    || !now.0.starts_with(&old.parent.0)
+                    || directory_id(&old.parent.0)? != old.parent.1
+                    || metadata(path)?.is_some()
                 {
                     return Err(stale());
                 }
@@ -656,8 +724,14 @@ impl StoreGuard {
         };
         let file = if let Some(seen) = open(&lock, false).map_err(invalidate)? {
             let first = file_id(&seen, true).map_err(invalidate)?;
-            if self.parents.borrow().range(id..).any(|(_, p)| p.file.is_some()) {
-                return self.reorder(Some((id, dir, seen)), None, false)
+            if self
+                .parents
+                .borrow()
+                .range(id..)
+                .any(|(_, p)| p.file.is_some())
+            {
+                return self
+                    .reorder(Some((id, dir, seen)), None, false)
                     .map_err(|err| lock_error(&self.dir, self.pending.get(), err));
             }
             let held = match acquire_until(&lock, false, false, self.deadline()) {
@@ -685,7 +759,12 @@ impl StoreGuard {
             require(!self.preview)?;
             None
         };
-        let parent = ParentLock { dir, file, exclusive: false, stable: false };
+        let parent = ParentLock {
+            dir,
+            file,
+            exclusive: false,
+            stable: false,
+        };
         parent.check(id).map_err(invalidate)?;
         self.parents.borrow_mut().insert(id, parent);
         Ok(())
@@ -694,7 +773,10 @@ impl StoreGuard {
     // Release only before side effects. Preserve every lock identity across
     // the gap, and re-read all earlier observations before exposing new data.
     fn reorder(
-        &self, add: Option<(FileId, PathBuf, File)>, writer: Option<FileId>, stable: bool,
+        &self,
+        add: Option<(FileId, PathBuf, File)>,
+        writer: Option<FileId>,
+        stable: bool,
     ) -> Result<()> {
         let adding = add.is_some();
         let invalidate_add = |_: &ApiError| {
@@ -705,7 +787,11 @@ impl StoreGuard {
         self.check_lock().inspect_err(invalidate_add)?;
         let mut ids = BTreeMap::new();
         for (id, parent) in self.parents.borrow().iter() {
-            let prior = parent.file.as_ref().map(|f| file_id(f, true)).transpose()
+            let prior = parent
+                .file
+                .as_ref()
+                .map(|f| file_id(f, true))
+                .transpose()
                 .inspect_err(invalidate_add)?;
             ids.insert(*id, prior);
         }
@@ -719,7 +805,15 @@ impl StoreGuard {
         #[cfg(test)]
         pause_at("relock", &self.dir);
         let added = add.map(|(id, dir, seen)| {
-            parents.insert(id, ParentLock { dir, file: None, exclusive: false, stable: false });
+            parents.insert(
+                id,
+                ParentLock {
+                    dir,
+                    file: None,
+                    exclusive: false,
+                    stable: false,
+                },
+            );
             (id, seen)
         });
         let mut skipped = None;
@@ -729,34 +823,35 @@ impl StoreGuard {
             let prior = ids.get(id).copied().flatten();
             let exclusive = parent.exclusive || writer == Some(*id);
             let stable = stable || parent.stable;
-            let file = if let Some((_, seen)) = added.as_ref().filter(|(added_id, _)| added_id == id) {
-                // This is not a new, possibly lock-free parent. Pin the
-                // first handle through the entire gap; never create a lock.
-                match acquire_until(&lock, false, false, until) {
-                    Ok(file) => {
-                        if file_id(&file, true)? != file_id(seen, true)? {
-                            return Err(stale());
+            let file =
+                if let Some((_, seen)) = added.as_ref().filter(|(added_id, _)| added_id == id) {
+                    // This is not a new, possibly lock-free parent. Pin the
+                    // first handle through the entire gap; never create a lock.
+                    match acquire_until(&lock, false, false, until) {
+                        Ok(file) => {
+                            if file_id(&file, true)? != file_id(seen, true)? {
+                                return Err(stale());
+                            }
+                            Some(file)
                         }
-                        Some(file)
+                        Err(err) => {
+                            check_held(&lock, Some(seen))?;
+                            if directory_id(&parent.dir)? != *id {
+                                return Err(stale());
+                            }
+                            if !matches!(seen.try_lock_shared(), Err(TryLockError::WouldBlock)) {
+                                return Err(err);
+                            }
+                            skipped = Some(err);
+                            continue;
+                        }
                     }
-                    Err(err) => {
-                        check_held(&lock, Some(seen))?;
-                        if directory_id(&parent.dir)? != *id {
-                            return Err(stale());
-                        }
-                        if !matches!(seen.try_lock_shared(), Err(TryLockError::WouldBlock)) {
-                            return Err(err);
-                        }
-                        skipped = Some(err);
-                        continue;
+                } else {
+                    if prior.is_none() && metadata(&lock)?.is_some() {
+                        return Err(stale());
                     }
-                }
-            } else {
-                if prior.is_none() && metadata(&lock)?.is_some() {
-                    return Err(stale());
-                }
-                parent_file(&parent.dir, exclusive, stable, prior.is_none(), until)?
-            };
+                    parent_file(&parent.dir, exclusive, stable, prior.is_none(), until)?
+                };
             if prior.is_some() && file.as_ref().map(|f| file_id(f, true)).transpose()? != prior {
                 return Err(stale());
             }
@@ -780,14 +875,16 @@ impl StoreGuard {
         }
         self.lost.set(false);
         self.check_lock().inspect_err(invalidate_add)?;
-        if let Some(err) = skipped { return Err(err); }
+        if let Some(err) = skipped {
+            return Err(err);
+        }
         Ok(())
     }
 
     fn relock(&self, writer: Option<&Path>) -> Result<()> {
-        let writer = writer.map(|path| {
-            directory_id(path.parent().ok_or_else(unavailable)?)
-        }).transpose()?;
+        let writer = writer
+            .map(|path| directory_id(path.parent().ok_or_else(unavailable)?))
+            .transpose()?;
         if let Some(id) = writer {
             require(self.parents.borrow().contains_key(&id))?;
         }
@@ -811,7 +908,8 @@ impl StoreGuard {
     }
 
     fn check_read(&self) -> Result<()> {
-        self.check_lock().map_err(|err| lock_error(&self.dir, self.pending.get(), err))?;
+        self.check_lock()
+            .map_err(|err| lock_error(&self.dir, self.pending.get(), err))?;
         if decision_present(&self.dir)? {
             return Err(unknown());
         }
@@ -820,7 +918,10 @@ impl StoreGuard {
 
     fn verify(&self) -> Result<()> {
         self.check_read()?;
-        self.reads.borrow().verify(&self.dir).map_err(|err| lock_error(&self.dir, false, err))?;
+        self.reads
+            .borrow()
+            .verify(&self.dir)
+            .map_err(|err| lock_error(&self.dir, false, err))?;
         self.check_read()
     }
 
@@ -837,7 +938,10 @@ impl StoreGuard {
 
 fn check_root(dir: &Path) -> Result<()> {
     config_files::verify_regular_config_dir(dir).map_err(|_| {
-        ApiError::coded(ERR_CONFIG_UNAVAILABLE, "Config directory must be a regular directory.")
+        ApiError::coded(
+            ERR_CONFIG_UNAVAILABLE,
+            "Config directory must be a regular directory.",
+        )
     })?;
     directory(dir, false)
 }
@@ -876,7 +980,9 @@ pub(crate) fn lock(dir: &Path, create: bool) -> Result<StoreGuard> {
             return Err(unknown());
         }
         let file = acquire(&path, create && existing.is_none(), create)?;
-        if let Some(original) = existing && file_id(&original, true)? != file_id(&file, true)? {
+        if let Some(original) = existing
+            && file_id(&original, true)? != file_id(&file, true)?
+        {
             return Err(stale());
         }
         let mut guard = StoreGuard::new(dir, Some(file), create)?;
@@ -886,7 +992,8 @@ pub(crate) fn lock(dir: &Path, create: bool) -> Result<StoreGuard> {
             guard.finish_read()?;
         }
         Ok(guard)
-    })().map_err(|err| lock_error(dir, seen, err))
+    })()
+    .map_err(|err| lock_error(dir, seen, err))
 }
 
 fn migration_candidate(dir: &Path) -> Result<bool> {
@@ -894,16 +1001,25 @@ fn migration_candidate(dir: &Path) -> Result<bool> {
     if m.subscriptions.is_empty() {
         return Ok(false);
     }
-    let rows = table(&read(&dir.join(SUBSCRIPTIONS_STATE_FILE), MAX_STATES, true)?)?;
-    let candidates: HashSet<_> = rows.iter().filter_map(|(key, row)| {
-        (legacy(row) && decode(row).is_some_and(|state| state.content_sha256.is_some()))
-            .then_some(key.as_str())
-    }).collect();
+    let rows = table(&read(
+        &dir.join(SUBSCRIPTIONS_STATE_FILE),
+        MAX_STATES,
+        true,
+    )?)?;
+    let candidates: HashSet<_> = rows
+        .iter()
+        .filter_map(|(key, row)| {
+            (legacy(row) && decode(row).is_some_and(|state| state.content_sha256.is_some()))
+                .then_some(key.as_str())
+        })
+        .collect();
     // Tilde expansion depends on home, supplied only to recover().
-    Ok(!candidates.is_empty() && m.subscriptions.iter().any(|spec| {
-        spec.file.trim().starts_with('~') || resolve_profile(dir, None, &spec.file)
-            .is_ok_and(|target| candidates.contains(target.state_key.as_str()))
-    }))
+    Ok(!candidates.is_empty()
+        && m.subscriptions.iter().any(|spec| {
+            spec.file.trim().starts_with('~')
+                || resolve_profile(dir, None, &spec.file)
+                    .is_ok_and(|target| candidates.contains(target.state_key.as_str()))
+        }))
 }
 
 /// Reads never mkdir. Upgrade only for a decision or possible legacy work;
@@ -916,12 +1032,18 @@ pub(crate) fn lock_read(dir: &Path) -> Result<StoreGuard> {
         let original = open(&path, false)?;
         let checked = |exclusive| -> Result<File> {
             let file = acquire(&path, false, exclusive)?;
-            if let Some(first) = &original && file_id(first, true)? != file_id(&file, true)? {
+            if let Some(first) = &original
+                && file_id(first, true)? != file_id(&file, true)?
+            {
                 return Err(stale());
             }
             Ok(file)
         };
-        let mut shared = if original.is_some() { Some(checked(false)?) } else { None };
+        let mut shared = if original.is_some() {
+            Some(checked(false)?)
+        } else {
+            None
+        };
         let pending = decision_present(dir)?;
         seen |= pending;
         if seen && original.is_none() {
@@ -946,7 +1068,9 @@ pub(crate) fn lock_read(dir: &Path) -> Result<StoreGuard> {
                     guard.pending.set(decision_present(dir)?);
                     return Ok(guard);
                 }
-                Err(err) if seen || decision_present(dir)? => return Err(lock_error(dir, seen, err)),
+                Err(err) if seen || decision_present(dir)? => {
+                    return Err(lock_error(dir, seen, err));
+                }
                 Err(_) => {
                     // A read-only legacy root can still serve verified reads.
                     if original.is_some() || metadata(&path)?.is_some() {
@@ -958,7 +1082,8 @@ pub(crate) fn lock_read(dir: &Path) -> Result<StoreGuard> {
         let guard = StoreGuard::new(dir, shared, false)?;
         guard.finish_read()?;
         Ok(guard)
-    })().map_err(|err| lock_error(dir, seen, err))
+    })()
+    .map_err(|err| lock_error(dir, seen, err))
 }
 
 pub(crate) fn cleanup(dir: &Path) {
@@ -979,8 +1104,14 @@ pub(crate) fn cleanup(dir: &Path) {
 
 fn private_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
-    [PROFILES_FILE, SUBSCRIPTIONS_STATE_FILE, LOCK, TXN, "update-check.json"]
-        .contains(&lower.as_str())
+    [
+        PROFILES_FILE,
+        SUBSCRIPTIONS_STATE_FILE,
+        LOCK,
+        TXN,
+        "update-check.json",
+    ]
+    .contains(&lower.as_str())
         || lower.ends_with(".tmp.json")
         || lower.starts_with(".ref-subscriptions.")
 }
@@ -988,7 +1119,10 @@ fn private_name(name: &str) -> bool {
 /// Safe for use by the list view before opening unselected profiles.
 pub(crate) fn check_path(path: &Path) -> Result<()> {
     let parent = path.parent().ok_or_else(unavailable)?;
-    let name = path.file_name().and_then(|n| n.to_str()).ok_or_else(unavailable)?;
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(unavailable)?;
     require(!private_name(name))?;
     #[cfg(windows)]
     for component in path.components() {
@@ -1001,7 +1135,10 @@ pub(crate) fn check_path(path: &Path) -> Result<()> {
     if let Some(file) = open(path, false)? {
         file_id(&file, false)?;
         let real = dunce::canonicalize(path).map_err(|_| unavailable())?;
-        let actual = real.file_name().and_then(|n| n.to_str()).ok_or_else(unavailable)?;
+        let actual = real
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(unavailable)?;
         require(!private_name(actual))?;
     }
     Ok(())
@@ -1019,7 +1156,12 @@ fn canonical(path: &Path) -> Result<PathBuf> {
             require(!name.contains(':') && !name.ends_with([' ', '.']))?;
             // A missing short-name spelling can acquire a different long
             // identity on creation. Do not use it as a stable destination.
-            require(!name.split('~').skip(1).any(|s| s.starts_with(|c: char| c.is_ascii_digit())))?;
+            require(
+                !name
+                    .split('~')
+                    .skip(1)
+                    .any(|s| s.starts_with(|c: char| c.is_ascii_digit())),
+            )?;
         }
         tail.push(name);
         root = root.parent().ok_or_else(unavailable)?;
@@ -1062,11 +1204,14 @@ fn case_sensitive(parent: &Path) -> Result<bool> {
     if [libc::TMPFS_MAGIC as u32, libc::BTRFS_SUPER_MAGIC as u32].contains(&kind) {
         return Ok(true);
     }
-    require([
-        libc::EXT4_SUPER_MAGIC as u32,
-        libc::F2FS_SUPER_MAGIC as u32,
-        libc::OVERLAYFS_SUPER_MAGIC as u32,
-    ].contains(&kind))?;
+    require(
+        [
+            libc::EXT4_SUPER_MAGIC as u32,
+            libc::F2FS_SUPER_MAGIC as u32,
+            libc::OVERLAYFS_SUPER_MAGIC as u32,
+        ]
+        .contains(&kind),
+    )?;
     let mut flags: libc::c_long = 0;
     // SAFETY: the directory handle is live and flags is writable.
     require(unsafe { libc::ioctl(dir.as_raw_fd(), libc::FS_IOC_GETFLAGS, &mut flags) } == 0)?;
@@ -1093,10 +1238,16 @@ fn case_sensitive(parent: &Path) -> Result<bool> {
     let dir = directory_handle(parent)?;
     let mut info = FILE_CASE_SENSITIVE_INFO::default();
     // SAFETY: the buffer matches the requested class and the handle is live.
-    require(unsafe {
-        GetFileInformationByHandleEx(dir.as_raw_handle(), FileCaseSensitiveInfo,
-            (&raw mut info).cast(), size_of::<FILE_CASE_SENSITIVE_INFO>() as u32)
-    } != 0)?;
+    require(
+        unsafe {
+            GetFileInformationByHandleEx(
+                dir.as_raw_handle(),
+                FileCaseSensitiveInfo,
+                (&raw mut info).cast(),
+                size_of::<FILE_CASE_SENSITIVE_INFO>() as u32,
+            )
+        } != 0,
+    )?;
     Ok(info.Flags & 1 != 0)
 }
 
@@ -1170,16 +1321,22 @@ fn bound(
     let mut found = None;
     if metadata(&target.path)?.is_none() {
         for raw in manifest.files.iter().chain(manifest.active.iter()) {
-            let Ok(other) = resolve_profile(dir, home, raw) else { continue };
-            if other.path != target.path && other.state_key != target.state_key
-                && check_path(&other.path).is_ok() && metadata(&other.path)?.is_none()
+            let Ok(other) = resolve_profile(dir, home, raw) else {
+                continue;
+            };
+            if other.path != target.path
+                && other.state_key != target.state_key
+                && check_path(&other.path).is_ok()
+                && metadata(&other.path)?.is_none()
             {
                 require(!same_path(&other.path, &target.path)?)?;
             }
         }
     }
     for spec in &manifest.subscriptions {
-        let Ok(other) = resolve_profile(dir, home, &spec.file) else { continue };
+        let Ok(other) = resolve_profile(dir, home, &spec.file) else {
+            continue;
+        };
         if other.state_key != target.state_key && other.path != target.path {
             // A symlink or other forbidden entry cannot itself be the checked
             // regular target. Never follow it while inspecting another item.
@@ -1187,9 +1344,7 @@ fn bound(
                 // A forbidden *existing* component cannot be the regular
                 // target. Do not suppress uncertainty about a missing name.
                 let parent = other.path.parent().ok_or_else(unavailable)?;
-                if directory(parent, false).is_err()
-                    || fs::symlink_metadata(&other.path).is_ok()
-                {
+                if directory(parent, false).is_err() || fs::symlink_metadata(&other.path).is_ok() {
                     continue;
                 }
                 return Err(unavailable());
@@ -1219,7 +1374,9 @@ mod binary {
     }
 
     pub(super) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
-        STANDARD.decode(<&str>::deserialize(d)?).map_err(serde::de::Error::custom)
+        STANDARD
+            .decode(<&str>::deserialize(d)?)
+            .map_err(serde::de::Error::custom)
     }
 }
 
@@ -1238,18 +1395,24 @@ fn stamp(image: &Option<Image>) -> Stamp {
 }
 
 fn read(path: &Path, max: usize, private: bool) -> Result<Option<Image>> {
-    let Some(file) = open(path, false)? else { return Ok(None) };
+    let Some(file) = open(path, false)? else {
+        return Ok(None);
+    };
     let id = file_id(&file, private)?;
     let len = file.metadata().map_err(|_| unavailable())?.len();
     require(len <= max as u64)?;
     let mut bytes = Vec::new();
-    file.take((max as u64).saturating_add(1)).read_to_end(&mut bytes).map_err(|_| unavailable())?;
+    file.take((max as u64).saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|_| unavailable())?;
     require(bytes.len() as u64 == len)?;
     Ok(Some(Image { id, bytes }))
 }
 
 fn manifest(image: &Option<Image>) -> Result<ProfileManifest> {
-    let Some(img) = image else { return Ok(ProfileManifest::default()) };
+    let Some(img) = image else {
+        return Ok(ProfileManifest::default());
+    };
     let raw = std::str::from_utf8(&img.bytes).map_err(|_| unavailable())?;
     let m = ref_config::parse_profiles_manifest(raw).map_err(|_| unavailable())?;
     require(m.subscriptions.len() <= 1024)?;
@@ -1261,8 +1424,8 @@ type Table = BTreeMap<String, Box<RawValue>>;
 // Never treat a damaged table as empty. Keep unrecognized entries intact
 // when committing a different, valid entry. Duplicate keys are ambiguous.
 fn table(image: &Option<Image>) -> Result<Table> {
-    use serde::de::{Error, MapAccess, Visitor};
     use serde::Deserializer;
+    use serde::de::{Error, MapAccess, Visitor};
     struct Rows;
     impl<'de> Visitor<'de> for Rows {
         type Value = Table;
@@ -1282,7 +1445,9 @@ fn table(image: &Option<Image>) -> Result<Table> {
             Ok(states)
         }
     }
-    let Some(img) = image else { return Ok(Table::new()) };
+    let Some(img) = image else {
+        return Ok(Table::new());
+    };
     let mut reader = serde_json::Deserializer::from_slice(&img.bytes);
     let rows = reader.deserialize_map(Rows).map_err(|_| unavailable())?;
     reader.end().map_err(|_| unavailable())?;
@@ -1326,10 +1491,18 @@ fn decode(row: &RawValue) -> Option<SubscriptionState> {
 pub(crate) fn read_states(dir: &Path) -> Result<BTreeMap<String, SubscriptionState>> {
     check_root(dir)?;
     let image = read(&dir.join(SUBSCRIPTIONS_STATE_FILE), MAX_STATES, true)?;
-    Ok(table(&image)?.into_iter().filter_map(|(k, v)| decode(&v).map(|s| (k, s))).collect())
+    Ok(table(&image)?
+        .into_iter()
+        .filter_map(|(k, v)| decode(&v).map(|s| (k, s)))
+        .collect())
 }
 
-fn validate_record(record: &Record, state: &SubscriptionState, spec: &SubscriptionSpec, key: &str) -> Result<()> {
+fn validate_record(
+    record: &Record,
+    state: &SubscriptionState,
+    spec: &SubscriptionSpec,
+    key: &str,
+) -> Result<()> {
     require(record.schema == VERSION && state.schema == VERSION)?;
     require(record.binding.len() == 32 && record.revision.len() == 32)?;
     require(record.source_sha256 == sha256(spec.url.as_bytes()))?;
@@ -1376,7 +1549,11 @@ fn inspect(snap: &Snapshot, spec: &SubscriptionSpec, row: Option<&RawValue>) -> 
     };
     if validate_record(r, state, spec, &snap.target.state_key).is_err() {
         EditStatus::Damaged
-    } else if snap.effective.as_ref().is_none_or(|e| sha256(e) != r.effective_sha256) {
+    } else if snap
+        .effective
+        .as_ref()
+        .is_none_or(|e| sha256(e) != r.effective_sha256)
+    {
         EditStatus::Drift
     } else if r.trust_required {
         EditStatus::TrustRequired
@@ -1398,7 +1575,11 @@ pub(crate) fn snapshot(guard: &StoreGuard, home: Option<&Path>, file: &str) -> R
     let manifest_image = read(&dir.join(PROFILES_FILE), MAX_MANIFEST, false)?;
     let manifest = manifest(&manifest_image)?;
     let spec = bound(dir, home, &manifest, &target)?;
-    let limit = if spec.is_some() { MAX_LOCAL } else { usize::MAX };
+    let limit = if spec.is_some() {
+        MAX_LOCAL
+    } else {
+        usize::MAX
+    };
     let effective = read(&target.path, limit, false)?;
     if spec.is_none() && effective.is_none() && manifest.active.is_none() {
         // The inverse of looking up a missing default against the bindings:
@@ -1468,8 +1649,14 @@ pub(crate) fn snapshot(guard: &StoreGuard, home: Option<&Path>, file: &str) -> R
         return Err(stale());
     }
     let mut reads = guard.reads.borrow_mut();
-    if reads.profiles.as_ref().is_some_and(|s| s != &snap.manifest_stamp)
-        || reads.files.get(&snap.target.path).is_some_and(|old| old != &seen)
+    if reads
+        .profiles
+        .as_ref()
+        .is_some_and(|s| s != &snap.manifest_stamp)
+        || reads
+            .files
+            .get(&snap.target.path)
+            .is_some_and(|old| old != &seen)
         || (snap.spec.is_some() && reads.states.is_some() && reads.states != snap.state_stamp)
     {
         return Err(stale());
@@ -1520,7 +1707,9 @@ struct Slot {
 // protection we can reproduce on every forward and rollback stage. Verify
 // actual write access as well: deletion/rename permission is not enough.
 fn check_writable(path: &Path) -> Result<Option<FileId>> {
-    let Some(file) = open(path, true)? else { return Ok(None) };
+    let Some(file) = open(path, true)? else {
+        return Ok(None);
+    };
     let id = file_id(&file, true)?;
     #[cfg(unix)]
     {
@@ -1536,7 +1725,13 @@ fn check_writable(path: &Path) -> Result<Option<FileId>> {
         require(meta.mode() & 0o7777 == 0o600 && meta.gid() == gid)?;
     }
     #[cfg(windows)]
-    require(!file.metadata().map_err(|_| unavailable())?.permissions().readonly())?;
+    require(
+        !file
+            .metadata()
+            .map_err(|_| unavailable())?
+            .permissions()
+            .readonly(),
+    )?;
     check_acl(&file)?;
     Ok(Some(id))
 }
@@ -1553,16 +1748,19 @@ fn check_acl(file: &File) -> Result<()> {
             0,
         )
     };
-    require(size == -1 && matches!(
-        io::Error::last_os_error().raw_os_error(),
-        Some(libc::ENODATA | libc::ENOTSUP)
-    ))
+    require(
+        size == -1
+            && matches!(
+                io::Error::last_os_error().raw_os_error(),
+                Some(libc::ENODATA | libc::ENOTSUP)
+            ),
+    )
 }
 
 #[cfg(target_os = "macos")]
 fn check_acl(file: &File) -> Result<()> {
-    use std::os::fd::AsRawFd;
     use std::ffi::c_void;
+    use std::os::fd::AsRawFd;
     unsafe extern "C" {
         fn acl_get_fd(fd: i32) -> *mut c_void;
         fn acl_get_entry(acl: *mut c_void, index: i32, entry: *mut *mut c_void) -> i32;
@@ -1609,23 +1807,39 @@ fn check_acl(file: &File) -> Result<()> {
     // SAFETY: GetSecurityInfo owns the returned owner and ACL through
     // descriptor. Both allocations are released after their final uses.
     unsafe {
-        require(GetSecurityInfo(
-            file.as_raw_handle(), SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
-            &mut owner, null_mut(), &mut acl, null_mut(), &mut descriptor,
-        ) == 0)?;
+        require(
+            GetSecurityInfo(
+                file.as_raw_handle(),
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                &mut owner,
+                null_mut(),
+                &mut acl,
+                null_mut(),
+                &mut descriptor,
+            ) == 0,
+        )?;
         let result = (|| {
             let mut control = 0;
             let mut revision = 0;
             require(GetSecurityDescriptorControl(descriptor, &mut control, &mut revision) != 0)?;
             require(control & SE_DACL_PROTECTED != 0)?;
-            require(!owner.is_null() && !acl.is_null() && IsValidAcl(acl) != 0 && (*acl).AceCount == 1)?;
+            require(
+                !owner.is_null() && !acl.is_null() && IsValidAcl(acl) != 0 && (*acl).AceCount == 1,
+            )?;
             let mut entry = null_mut();
             require(GetAce(acl, 0, &mut entry) != 0)?;
             let header = &*entry.cast::<ACE_HEADER>();
-            require(u32::from(header.AceType) == ACCESS_ALLOWED_ACE_TYPE
-                && header.AceFlags == 0 && usize::from(header.AceSize) >= size_of::<ACCESS_ALLOWED_ACE>())?;
+            require(
+                u32::from(header.AceType) == ACCESS_ALLOWED_ACE_TYPE
+                    && header.AceFlags == 0
+                    && usize::from(header.AceSize) >= size_of::<ACCESS_ALLOWED_ACE>(),
+            )?;
             let ace = entry.cast::<ACCESS_ALLOWED_ACE>();
-            require((*ace).Mask == FILE_ALL_ACCESS && EqualSid(owner, (&raw mut (*ace).SidStart).cast()) != 0)?;
+            require(
+                (*ace).Mask == FILE_ALL_ACCESS
+                    && EqualSid(owner, (&raw mut (*ace).SidStart).cast()) != 0,
+            )?;
             let mut sid = null_mut();
             require(ConvertSidToStringSidA(owner, &mut sid) != 0)?;
             let text = std::ffi::CStr::from_ptr(sid.cast()).to_string_lossy();
@@ -1660,18 +1874,22 @@ fn replace(source: &Path, target: &Path, existing: bool) -> Result<()> {
     };
     let source = wide(source).map_err(|_| unavailable())?;
     let target = wide(target).map_err(|_| unavailable())?;
-    let flags = MOVEFILE_WRITE_THROUGH | if existing { MOVEFILE_REPLACE_EXISTING } else { 0 };
+    let flags = MOVEFILE_WRITE_THROUGH
+        | if existing {
+            MOVEFILE_REPLACE_EXISTING
+        } else {
+            0
+        };
     // SAFETY: both paths are NUL terminated and live until the call returns.
-    require(unsafe {
-        MoveFileExW(source.as_ptr(), target.as_ptr(), flags) != 0
-    })
+    require(unsafe { MoveFileExW(source.as_ptr(), target.as_ptr(), flags) != 0 })
 }
 
 #[cfg(unix)]
 fn replace(source: &Path, target: &Path, existing: bool) -> Result<()> {
     if !existing {
         use std::os::unix::ffi::OsStrExt;
-        let name = |p: &Path| std::ffi::CString::new(p.as_os_str().as_bytes()).map_err(|_| unavailable());
+        let name =
+            |p: &Path| std::ffi::CString::new(p.as_os_str().as_bytes()).map_err(|_| unavailable());
         let source = name(source)?;
         let target = name(target)?;
         // SAFETY: both paths are live NUL-terminated names. Do not fall
@@ -1679,8 +1897,12 @@ fn replace(source: &Path, target: &Path, existing: bool) -> Result<()> {
         #[cfg(target_os = "linux")]
         return require(unsafe {
             libc::syscall(
-                libc::SYS_renameat2, libc::AT_FDCWD, source.as_ptr(),
-                libc::AT_FDCWD, target.as_ptr(), libc::RENAME_NOREPLACE,
+                libc::SYS_renameat2,
+                libc::AT_FDCWD,
+                source.as_ptr(),
+                libc::AT_FDCWD,
+                target.as_ptr(),
+                libc::RENAME_NOREPLACE,
             ) == 0
         });
         #[cfg(target_os = "macos")]
@@ -1718,7 +1940,10 @@ impl Stage {
         check_parent(parent)?;
         let path = target.with_file_name(format!(".ref-subscriptions.{}", token()));
         let mut file = create_private(&path).map_err(|_| unavailable())?;
-        let stage = Self { path, id: file_id(&file, true)? };
+        let stage = Self {
+            path,
+            id: file_id(&file, true)?,
+        };
         check_acl(&file)?;
         boundary();
         file.write_all(bytes).map_err(|_| unavailable())?;
@@ -1743,7 +1968,10 @@ impl Stage {
                 swap.take();
                 let old = target.with_extension("previous");
                 fs::rename(target, &old).unwrap();
-                create_private(target).unwrap().write_all(&fs::read(old).unwrap()).unwrap();
+                create_private(target)
+                    .unwrap()
+                    .write_all(&fs::read(old).unwrap())
+                    .unwrap();
             }
         });
         boundary();
@@ -1758,8 +1986,14 @@ impl Stage {
 }
 
 impl Slot {
-    fn stage(path: &Path, old: Option<Image>, next: Option<Vec<u8>>) -> Result<(Self, Option<Stage>)> {
-        let Some(bytes) = next else { return Ok((Self { old, new: None }, None)) };
+    fn stage(
+        path: &Path,
+        old: Option<Image>,
+        next: Option<Vec<u8>>,
+    ) -> Result<(Self, Option<Stage>)> {
+        let Some(bytes) = next else {
+            return Ok((Self { old, new: None }, None));
+        };
         let (id, stage) = match &old {
             Some(img) if img.bytes == bytes => (img.id, None),
             _ => {
@@ -1767,7 +2001,13 @@ impl Slot {
                 (stage.id, Some(stage))
             }
         };
-        Ok((Self { old, new: Some(Image { id, bytes }) }, stage))
+        Ok((
+            Self {
+                old,
+                new: Some(Image { id, bytes }),
+            },
+            stage,
+        ))
     }
 
     fn side(&self, forward: bool) -> &Option<Image> {
@@ -1792,7 +2032,13 @@ impl Slot {
         Ok(image)
     }
 
-    fn install(&self, path: &Path, index: usize, forward: bool, stage: Option<&Stage>) -> Result<()> {
+    fn install(
+        &self,
+        path: &Path,
+        index: usize,
+        forward: bool,
+        stage: Option<&Stage>,
+    ) -> Result<()> {
         let desired = self.side(forward);
         self.preflight(path)?;
         if let (Some(stage), Some(image)) = (stage, desired) {
@@ -1809,7 +2055,9 @@ impl Slot {
             return Err(stale());
         }
         if desired.is_some() {
-            stage.ok_or_else(unavailable)?.publish(path, current.is_some())?;
+            stage
+                .ok_or_else(unavailable)?
+                .publish(path, current.is_some())?;
         } else {
             fs::remove_file(path).map_err(|_| unavailable())?;
             boundary();
@@ -1820,11 +2068,18 @@ impl Slot {
 }
 
 fn paths(dir: &Path, target: &ResolvedProfile) -> [PathBuf; 3] {
-    [target.path.clone(), dir.join(SUBSCRIPTIONS_STATE_FILE), dir.join(PROFILES_FILE)]
+    [
+        target.path.clone(),
+        dir.join(SUBSCRIPTIONS_STATE_FILE),
+        dir.join(PROFILES_FILE),
+    ]
 }
 
 fn location(dir: &Path, target: &ResolvedProfile) -> Result<String> {
-    Ok(sha256(&encode(&(canonical(dir)?, canonical(&target.path)?))?))
+    Ok(sha256(&encode(&(
+        canonical(dir)?,
+        canonical(&target.path)?,
+    ))?))
 }
 
 fn check_held(path: &Path, held: Option<&File>) -> Result<()> {
@@ -1846,8 +2101,8 @@ fn check_publisher(target: &ResolvedProfile, held: Option<&File>) -> Result<()> 
 
 #[cfg(unix)]
 fn readonly_parent(parent: &Path) -> Result<bool> {
-    use std::os::unix::fs::MetadataExt;
     use std::os::fd::AsRawFd;
+    use std::os::unix::fs::MetadataExt;
     check_parent(parent)?;
     let dir = directory_handle(parent)?;
     let meta = dir.metadata().map_err(|_| unavailable())?;
@@ -1856,8 +2111,14 @@ fn readonly_parent(parent: &Path) -> Result<bool> {
     if meta.mode() & 0o222 != 0 || unsafe { libc::geteuid() } == 0 {
         return Ok(false);
     }
-    Ok(unsafe { libc::faccessat(dir.as_raw_fd(), c".".as_ptr(), libc::W_OK, libc::AT_EACCESS) } < 0
-        && matches!(io::Error::last_os_error().raw_os_error(), Some(libc::EACCES | libc::EROFS)))
+    Ok(
+        unsafe { libc::faccessat(dir.as_raw_fd(), c".".as_ptr(), libc::W_OK, libc::AT_EACCESS) }
+            < 0
+            && matches!(
+                io::Error::last_os_error().raw_os_error(),
+                Some(libc::EACCES | libc::EROFS)
+            ),
+    )
 }
 
 #[cfg(windows)]
@@ -1866,7 +2127,11 @@ fn readonly_parent(_: &Path) -> Result<bool> {
 }
 
 fn parent_file(
-    dir: &Path, exclusive: bool, stable: bool, create: bool, until: Instant,
+    dir: &Path,
+    exclusive: bool,
+    stable: bool,
+    create: bool,
+    until: Instant,
 ) -> Result<Option<File>> {
     let lock = dir.join(PARENT_LOCK);
     if exclusive {
@@ -1891,7 +2156,13 @@ fn publisher(target: &ResolvedProfile, changing: bool, create: bool) -> Result<O
     if !changing && metadata(parent)?.is_none() {
         return Ok(None);
     }
-    let held = parent_file(parent, changing, true, create, Instant::now() + Duration::from_secs(3))?;
+    let held = parent_file(
+        parent,
+        changing,
+        true,
+        create,
+        Instant::now() + Duration::from_secs(3),
+    )?;
     if changing {
         check_writable(&target.path)?;
     }
@@ -1902,7 +2173,9 @@ impl Journal {
     fn load(dir: &Path) -> Result<Option<(Self, Stamp)>> {
         let image = read(&dir.join(TXN), MAX_LOG, true)?;
         require(check_writable(&dir.join(TXN))? == image.as_ref().map(|i| i.id))?;
-        let Some(img) = image.as_ref() else { return Ok(None) };
+        let Some(img) = image.as_ref() else {
+            return Ok(None);
+        };
         let (digest, json) = img.bytes.split_at_checked(32).ok_or_else(unavailable)?;
         require(digest == &Sha256::digest(json)[..])?;
         let txn: Self = serde_json::from_slice(json).map_err(|_| unavailable())?;
@@ -1949,7 +2222,11 @@ impl Journal {
     }
 
     fn order(&self, forward: bool) -> [usize; 3] {
-        if self.slots[0].side(forward).is_none() { [2, 1, 0] } else { [0, 1, 2] }
+        if self.slots[0].side(forward).is_none() {
+            [2, 1, 0]
+        } else {
+            [0, 1, 2]
+        }
     }
 
     fn verify(&self, paths: &[PathBuf; 3], forward: bool) -> Result<()> {
@@ -2043,7 +2320,11 @@ impl Journal {
                 continue;
             }
             require(&current == self.slots[i].side(!forward))?;
-            let desired = if forward { &mut self.slots[i].new } else { &mut self.slots[i].old };
+            let desired = if forward {
+                &mut self.slots[i].new
+            } else {
+                &mut self.slots[i].old
+            };
             let mut stage = None;
             if let Some(image) = desired {
                 let tmp = Stage::write(path, &image.bytes)?;
@@ -2092,7 +2373,10 @@ fn next_states(
         record.reseal(key, spec)?;
         let bytes = encode(&state)?;
         require(bytes.len() <= MAX_ITEM)?;
-        rows.insert(key.clone(), serde_json::from_slice(&bytes).map_err(|_| unavailable())?);
+        rows.insert(
+            key.clone(),
+            serde_json::from_slice(&bytes).map_err(|_| unavailable())?,
+        );
     } else if expected.spec.is_some() {
         require(state.is_none())?;
         rows.remove(key);
@@ -2149,7 +2433,8 @@ pub(crate) fn write_manifest(guard: &StoreGuard, next: &ProfileManifest) -> Resu
         let (slot, stage) = Slot::stage(&path, original, bytes)?;
         slot.preflight(&path)?;
         guard.verify()?;
-        slot.install(&path, 2, true, stage.as_ref()).map_err(|_| unknown())?;
+        slot.install(&path, 2, true, stage.as_ref())
+            .map_err(|_| unknown())?;
     }
     let published = read(&path, MAX_MANIFEST, false).map_err(|_| unknown())?;
     if &manifest(&published).map_err(|_| unknown())? != next {
@@ -2180,7 +2465,12 @@ pub(crate) fn commit(guard: &StoreGuard, expected: &Snapshot, plan: CommitPlan) 
     check_target(dir, &target)?;
     let next = bound(dir, home, &plan.manifest, &target)?;
     require(expected.spec.is_some() || next.is_some())?;
-    require(expected.effective.as_ref().is_none_or(|e| e.len() <= MAX_LOCAL))?;
+    require(
+        expected
+            .effective
+            .as_ref()
+            .is_none_or(|e| e.len() <= MAX_LOCAL),
+    )?;
     require(plan.effective.as_ref().is_none_or(|e| e.len() <= MAX_LOCAL))?;
     let paths = paths(dir, &target);
     let states = read(&paths[1], MAX_STATES, true)?;
@@ -2212,7 +2502,13 @@ pub(crate) fn commit(guard: &StoreGuard, expected: &Snapshot, plan: CommitPlan) 
     guard.relock(changing.then_some(&target.path))?;
     let publisher = if metadata(parent)?.is_some() {
         let id = directory_id(parent)?;
-        guard.parents.borrow().get(&id).ok_or_else(stale)?.file.clone()
+        guard
+            .parents
+            .borrow()
+            .get(&id)
+            .ok_or_else(stale)?
+            .file
+            .clone()
     } else {
         None
     };
@@ -2245,7 +2541,12 @@ pub(crate) fn commit(guard: &StoreGuard, expected: &Snapshot, plan: CommitPlan) 
     log.verify(&paths, false)?;
     guard.verify()?;
     check_publisher(&target, publisher.as_deref())?;
-    let dependencies = || guard.reads.borrow().verify_files(changing.then_some(&target.path));
+    let dependencies = || {
+        guard
+            .reads
+            .borrow()
+            .verify_files(changing.then_some(&target.path))
+    };
     let mut published = None;
     let result = (|| -> Result<()> {
         let prepared = log.publish(dir, &None)?;
@@ -2283,7 +2584,8 @@ pub(crate) fn commit(guard: &StoreGuard, expected: &Snapshot, plan: CommitPlan) 
             Ok(Some((txn, saved))) if !txn.committed && published.as_ref() == Some(&saved) => {
                 // Do not release/reacquire the common lock during rollback.
                 txn.validate(dir, home, &target).map_err(|_| unknown())?;
-                txn.repair(guard, &target, publisher.as_deref(), saved).map_err(|_| unknown())?;
+                txn.repair(guard, &target, publisher.as_deref(), saved)
+                    .map_err(|_| unknown())?;
             }
             Ok(None) if published.is_none() && log.verify(&paths, false).is_ok() => {}
             _ => return Err(unknown()),
@@ -2294,7 +2596,9 @@ pub(crate) fn commit(guard: &StoreGuard, expected: &Snapshot, plan: CommitPlan) 
 }
 
 pub(crate) fn recover(guard: &StoreGuard, home: Option<&Path>) -> Result<()> {
-    guard.check_lock().map_err(|err| lock_error(&guard.dir, guard.pending.get(), err))?;
+    guard
+        .check_lock()
+        .map_err(|err| lock_error(&guard.dir, guard.pending.get(), err))?;
     if !guard.exclusive {
         return guard.finish_read();
     }
@@ -2311,17 +2615,25 @@ pub(crate) fn recover(guard: &StoreGuard, home: Option<&Path>) -> Result<()> {
     let Ok(Some(profiles)) = read(&dir.join(PROFILES_FILE), MAX_MANIFEST, false) else {
         return Ok(());
     };
-    let Ok(m) = manifest(&Some(profiles)) else { return Ok(()) };
+    let Ok(m) = manifest(&Some(profiles)) else {
+        return Ok(());
+    };
     if m.subscriptions.is_empty() {
         return Ok(());
     }
     let Ok(image) = read(&dir.join(SUBSCRIPTIONS_STATE_FILE), MAX_STATES, true) else {
         return Ok(());
     };
-    let Ok(rows) = table(&image) else { return Ok(()) };
+    let Ok(rows) = table(&image) else {
+        return Ok(());
+    };
     for spec in m.subscriptions {
-        let Ok(target) = resolve_profile(dir, home, &spec.file) else { continue };
-        let Some(row) = rows.get(&target.state_key) else { continue };
+        let Ok(target) = resolve_profile(dir, home, &spec.file) else {
+            continue;
+        };
+        let Some(row) = rows.get(&target.state_key) else {
+            continue;
+        };
         if !legacy(row) {
             continue;
         }
@@ -2332,7 +2644,9 @@ pub(crate) fn recover(guard: &StoreGuard, home: Option<&Path>) -> Result<()> {
             continue;
         };
         let Ok(record) = migrate(&snap) else { continue };
-        let Some(mut state) = snap.state.clone() else { continue };
+        let Some(mut state) = snap.state.clone() else {
+            continue;
+        };
         state.schema = VERSION;
         state.record = Some(record);
         state.etag = None;
@@ -2373,7 +2687,9 @@ fn pause_at(point: &str, path: &Path) {
     {
         return;
     }
-    let Some(root) = std::env::var_os("REF_TEST_STORE_GATE") else { return };
+    let Some(root) = std::env::var_os("REF_TEST_STORE_GATE") else {
+        return;
+    };
     let root = PathBuf::from(root);
     let ready = root.join("paused");
     if ready.exists() {
@@ -2392,7 +2708,8 @@ fn before_sync(path: &Path) -> Result<()> {
     pause_at("installed", path);
     FAIL_SYNC.with(|fail| {
         if let Some((target, count)) = fail.borrow_mut().as_mut()
-            && target.as_path() == path && *count > 0
+            && target.as_path() == path
+            && *count > 0
         {
             *count -= 1;
             return Err(unavailable());
@@ -2460,10 +2777,21 @@ mod tests {
         spec.auto_update = bytes == NEW;
         let mut state = snap.state.clone().unwrap_or_default();
         state.schema = VERSION;
-        state.record = Some(Record::new(&spec.url, String::from_utf8(bytes.to_owned()).unwrap()));
+        state.record = Some(Record::new(
+            &spec.url,
+            String::from_utf8(bytes.to_owned()).unwrap(),
+        ));
         state.content_sha256 = Some(sha256(bytes));
         manifest.subscriptions = vec![spec];
-        commit(guard, &snap, CommitPlan { manifest, state: Some(state), effective: Some(bytes.to_owned()) })
+        commit(
+            guard,
+            &snap,
+            CommitPlan {
+                manifest,
+                state: Some(state),
+                effective: Some(bytes.to_owned()),
+            },
+        )
     }
 
     fn interrupt(after: usize, f: impl FnOnce() -> Result<()>) -> bool {
@@ -2535,7 +2863,10 @@ mod tests {
             assert!(interrupt(stop, || bind(&guard, NEW)));
             let path = root.0.join(TEAM);
             fs::write(&path, b"{}").unwrap();
-            assert_eq!(recover(&guard, None).unwrap_err().code, Some(ERR_CONFIG_COMMIT_UNKNOWN));
+            assert_eq!(
+                recover(&guard, None).unwrap_err().code,
+                Some(ERR_CONFIG_COMMIT_UNKNOWN)
+            );
             assert!(fs::read(path).unwrap() == b"{}");
             assert!(root.0.join(TXN).exists());
             return;
@@ -2547,7 +2878,10 @@ mod tests {
     fn local_read_needs_neither_private_storage_nor_subscription_budget() {
         let root = Root::new();
         let local = "local.json";
-        let manifest = ProfileManifest { active: Some(local.into()), ..Default::default() };
+        let manifest = ProfileManifest {
+            active: Some(local.into()),
+            ..Default::default()
+        };
         fs::write(root.0.join(PROFILES_FILE), encode(&manifest).unwrap()).unwrap();
         fs::write(root.0.join(SUBSCRIPTIONS_STATE_FILE), b"{").unwrap();
         let mut raw = b"{}".to_vec();
@@ -2576,7 +2910,10 @@ mod tests {
         let mut next = manifest;
         next.files.push("nested/other.json".into());
         write_manifest(&guard, &next).unwrap();
-        assert_eq!(fs::read(root.0.join(SUBSCRIPTIONS_STATE_FILE)).unwrap(), b"{");
+        assert_eq!(
+            fs::read(root.0.join(SUBSCRIPTIONS_STATE_FILE)).unwrap(),
+            b"{"
+        );
         assert!(bind(&guard, NEW).is_err());
         assert!(!root.0.join("profiles").exists());
         assert!(!root.0.join(TXN).exists());
@@ -2641,7 +2978,8 @@ mod tests {
     #[test]
     fn readonly_parent_state_only() {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        let mode = |p: &Path, value| fs::set_permissions(p, fs::Permissions::from_mode(value)).unwrap();
+        let mode =
+            |p: &Path, value| fs::set_permissions(p, fs::Permissions::from_mode(value)).unwrap();
         for existing in [false, true] {
             let root = Root::new();
             let shared = Root::new();
@@ -2651,13 +2989,25 @@ mod tests {
             let dir = &root.0;
             // Seed a legacy binding, including a private state table, with
             // no writes through the external publisher.
-            let spec = SubscriptionSpec { file: name.into(), ..spec() };
-            let manifest = ProfileManifest { subscriptions: vec![spec], ..Default::default() };
+            let spec = SubscriptionSpec {
+                file: name.into(),
+                ..spec()
+            };
+            let manifest = ProfileManifest {
+                subscriptions: vec![spec],
+                ..Default::default()
+            };
             let row = serde_json::json!({"content_sha256": sha256(OLD), "etag":"old"});
             let key = resolve_profile(dir, None, name).unwrap().state_key;
             let rows = BTreeMap::from([(key, row)]);
-            create_private(&dir.join(PROFILES_FILE)).unwrap().write_all(&encode(&manifest).unwrap()).unwrap();
-            create_private(&dir.join(SUBSCRIPTIONS_STATE_FILE)).unwrap().write_all(&encode(&rows).unwrap()).unwrap();
+            create_private(&dir.join(PROFILES_FILE))
+                .unwrap()
+                .write_all(&encode(&manifest).unwrap())
+                .unwrap();
+            create_private(&dir.join(SUBSCRIPTIONS_STATE_FILE))
+                .unwrap()
+                .write_all(&encode(&rows).unwrap())
+                .unwrap();
             create_private(&path).unwrap().write_all(OLD).unwrap();
             let identity = path.metadata().unwrap().ino();
             if existing {
@@ -2688,10 +3038,20 @@ mod tests {
             }
             let guard = lock(dir, true).unwrap();
             let snap = snapshot(&guard, None, name).unwrap();
-            let next = ProfileManifest { files: vec![name.into()], ..Default::default() };
-            commit(&guard, &snap, CommitPlan {
-                manifest: next, state: None, effective: snap.effective.clone(),
-            }).unwrap();
+            let next = ProfileManifest {
+                files: vec![name.into()],
+                ..Default::default()
+            };
+            commit(
+                &guard,
+                &snap,
+                CommitPlan {
+                    manifest: next,
+                    state: None,
+                    effective: snap.effective.clone(),
+                },
+            )
+            .unwrap();
             assert!(snapshot(&guard, None, name).unwrap().spec.is_none());
             assert_eq!(fs::read(&path).unwrap(), OLD);
             assert_eq!(path.metadata().unwrap().ino(), identity);
@@ -2711,14 +3071,27 @@ mod tests {
         let name = missing.to_str().unwrap();
         let guard = lock(&root.0, true).unwrap();
         let manifest = ProfileManifest {
-            subscriptions: vec![SubscriptionSpec { file: name.into(), ..spec() }],
+            subscriptions: vec![SubscriptionSpec {
+                file: name.into(),
+                ..spec()
+            }],
             ..Default::default()
         };
-        create_private(&root.0.join(PROFILES_FILE)).unwrap().write_all(&encode(&manifest).unwrap()).unwrap();
+        create_private(&root.0.join(PROFILES_FILE))
+            .unwrap()
+            .write_all(&encode(&manifest).unwrap())
+            .unwrap();
         let snap = snapshot(&guard, None, name).unwrap();
-        commit(&guard, &snap, CommitPlan {
-            manifest: ProfileManifest::default(), state: None, effective: None,
-        }).unwrap();
+        commit(
+            &guard,
+            &snap,
+            CommitPlan {
+                manifest: ProfileManifest::default(),
+                state: None,
+                effective: None,
+            },
+        )
+        .unwrap();
         assert!(!root.0.join("other").exists());
     }
 
@@ -2739,12 +3112,23 @@ mod tests {
         let state = read(&s, MAX_STATES, true).unwrap();
         let profiles = read(&m, MAX_MANIFEST, false).unwrap();
         let log = Journal {
-            version: VERSION, committed: false, file: TEAM.into(),
+            version: VERSION,
+            committed: false,
+            file: TEAM.into(),
             location: location(dir, &target).unwrap(),
             slots: [
-                Slot { old: read(&e, MAX_LOCAL, false).unwrap(), new: None },
-                Slot { old: state, new: None },
-                Slot { old: profiles, new: None },
+                Slot {
+                    old: read(&e, MAX_LOCAL, false).unwrap(),
+                    new: None,
+                },
+                Slot {
+                    old: state,
+                    new: None,
+                },
+                Slot {
+                    old: profiles,
+                    new: None,
+                },
             ],
         };
         log.publish(dir, &None).unwrap();
@@ -2759,7 +3143,10 @@ mod tests {
             let count = unsafe { libc::getgroups(0, std::ptr::null_mut()) };
             assert!(count >= 0);
             let mut groups = vec![0; count as usize];
-            assert_eq!(unsafe { libc::getgroups(count, groups.as_mut_ptr()) }, count);
+            assert_eq!(
+                unsafe { libc::getgroups(count, groups.as_mut_ptr()) },
+                count
+            );
             if let Some(other) = groups.into_iter().find(|gid| *gid != old_gid) {
                 chown(parent, None, Some(other)).unwrap();
                 fs::set_permissions(parent, fs::Permissions::from_mode(0o2700)).unwrap();
@@ -2769,7 +3156,10 @@ mod tests {
         // Even an unchanged parent is not proof of the old group or ACL.
         let saved = fs::read(dir.join(TXN)).unwrap();
         for _ in 0..2 {
-            assert_eq!(recover(&guard, None).unwrap_err().code, Some(ERR_CONFIG_COMMIT_UNKNOWN));
+            assert_eq!(
+                recover(&guard, None).unwrap_err().code,
+                Some(ERR_CONFIG_COMMIT_UNKNOWN)
+            );
             assert_eq!(fs::read(dir.join(TXN)).unwrap(), saved);
             assert!(!e.exists());
         }
@@ -2798,12 +3188,21 @@ mod tests {
         for index in 0..16 {
             let file = format!("p{index}.json");
             fs::write(root.0.join(&file), &bytes).unwrap();
-            manifest.subscriptions.push(SubscriptionSpec { file: file.clone(), ..spec() });
+            manifest.subscriptions.push(SubscriptionSpec {
+                file: file.clone(),
+                ..spec()
+            });
             rows.insert(file, row.clone());
         }
-        create_private(&root.0.join(PROFILES_FILE)).unwrap().write_all(&encode(&manifest).unwrap()).unwrap();
+        create_private(&root.0.join(PROFILES_FILE))
+            .unwrap()
+            .write_all(&encode(&manifest).unwrap())
+            .unwrap();
         let state = root.0.join(SUBSCRIPTIONS_STATE_FILE);
-        create_private(&state).unwrap().write_all(&encode(&rows).unwrap()).unwrap();
+        create_private(&state)
+            .unwrap()
+            .write_all(&encode(&rows).unwrap())
+            .unwrap();
         let mut previous = None;
         for _ in 0..2 {
             let guard = lock_read(&root.0).unwrap();
@@ -2817,7 +3216,12 @@ mod tests {
             assert_eq!(snap.status, Some(EditStatus::BaselineMissing));
             assert!(!snap.revision.is_empty());
             assert!(migrate(&snap).is_ok());
-            assert!(snapshot(&guard, None, "local.json").unwrap().state_stamp.is_none());
+            assert!(
+                snapshot(&guard, None, "local.json")
+                    .unwrap()
+                    .state_stamp
+                    .is_none()
+            );
             let image = fs::read(&state).unwrap();
             assert_eq!(&*previous.get_or_insert_with(|| image.clone()), &image);
             assert!(!root.0.join(TXN).exists());
@@ -2825,9 +3229,16 @@ mod tests {
         let guard = lock(&root.0, true).unwrap();
         let snap = snapshot(&guard, None, "p15.json").unwrap();
         manifest.subscriptions.pop();
-        commit(&guard, &snap, CommitPlan {
-            manifest, state: None, effective: snap.effective.clone(),
-        }).unwrap();
+        commit(
+            &guard,
+            &snap,
+            CommitPlan {
+                manifest,
+                state: None,
+                effective: snap.effective.clone(),
+            },
+        )
+        .unwrap();
         assert_eq!(read_states(&root.0).unwrap().len(), 15);
         assert_eq!(fs::read(root.0.join("p15.json")).unwrap(), bytes);
         STATE_BUDGET.with(|limit| limit.set(MAX_STATES));
@@ -2846,12 +3257,18 @@ mod tests {
             for mode in [0o420, 0o640, 0o400] {
                 snapshot(&guard, None, TEAM).unwrap();
                 fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
-                assert_eq!(guard.finish_read().unwrap_err().code, Some(ERR_CONFIG_STALE));
+                assert_eq!(
+                    guard.finish_read().unwrap_err().code,
+                    Some(ERR_CONFIG_STALE)
+                );
                 guard.reset();
                 assert!(bind(&guard, NEW).is_err());
                 guard.reset();
                 assert!(!root.0.join(TXN).exists());
-                assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, mode);
+                assert_eq!(
+                    fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                    mode
+                );
                 assert_eq!(fs::read(&path).unwrap(), OLD);
             }
             fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
@@ -2862,8 +3279,11 @@ mod tests {
                 // mode alone must not authorize replacing the ACL.
                 let mut acl = 2u32.to_le_bytes().to_vec();
                 for (tag, perm, uid) in [
-                    (1u16, 6u16, u32::MAX), (2, 0, 1), (4, 0, u32::MAX),
-                    (16, 0, u32::MAX), (32, 0, u32::MAX),
+                    (1u16, 6u16, u32::MAX),
+                    (2, 0, 1),
+                    (4, 0, u32::MAX),
+                    (16, 0, u32::MAX),
+                    (32, 0, u32::MAX),
                 ] {
                     acl.extend(tag.to_le_bytes());
                     acl.extend(perm.to_le_bytes());
@@ -2873,7 +3293,13 @@ mod tests {
                 let key = c"system.posix_acl_access";
                 // SAFETY: the fixture handle, ACL and name remain live.
                 let result = unsafe {
-                    libc::fsetxattr(file.as_raw_fd(), key.as_ptr(), acl.as_ptr().cast(), acl.len(), 0)
+                    libc::fsetxattr(
+                        file.as_raw_fd(),
+                        key.as_ptr(),
+                        acl.as_ptr().cast(),
+                        acl.len(),
+                        0,
+                    )
                 };
                 if result == 0 {
                     assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o600);
@@ -2882,9 +3308,15 @@ mod tests {
                     assert!(check_acl(&file).is_err());
                     guard.reset();
                     // SAFETY: remove the exact attribute on the same fixture.
-                    assert_eq!(unsafe { libc::fremovexattr(file.as_raw_fd(), key.as_ptr()) }, 0);
+                    assert_eq!(
+                        unsafe { libc::fremovexattr(file.as_raw_fd(), key.as_ptr()) },
+                        0
+                    );
                 } else {
-                    assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ENOTSUP));
+                    assert_eq!(
+                        io::Error::last_os_error().raw_os_error(),
+                        Some(libc::ENOTSUP)
+                    );
                 }
             }
         }
@@ -2895,7 +3327,10 @@ mod tests {
             protected.set_readonly(true);
             snapshot(&guard, None, TEAM).unwrap();
             fs::set_permissions(&path, protected).unwrap();
-            assert_eq!(guard.finish_read().unwrap_err().code, Some(ERR_CONFIG_STALE));
+            assert_eq!(
+                guard.finish_read().unwrap_err().code,
+                Some(ERR_CONFIG_STALE)
+            );
             guard.reset();
             assert!(bind(&guard, NEW).is_err());
             guard.reset();
@@ -2917,19 +3352,32 @@ mod tests {
                 // SAFETY: both pointers are NUL terminated. The converted
                 // descriptor is owned until the SetFileSecurityW call ends.
                 unsafe {
-                    assert_ne!(ConvertStringSecurityDescriptorToSecurityDescriptorA(
-                        sddl.as_ptr(), SDDL_REVISION_1, &mut acl, std::ptr::null_mut(),
-                    ), 0);
+                    assert_ne!(
+                        ConvertStringSecurityDescriptorToSecurityDescriptorA(
+                            sddl.as_ptr(),
+                            SDDL_REVISION_1,
+                            &mut acl,
+                            std::ptr::null_mut(),
+                        ),
+                        0
+                    );
                     let ok = SetFileSecurityW(name.as_ptr(), DACL_SECURITY_INFORMATION, acl);
                     LocalFree(acl.cast());
                     assert_ne!(ok, 0);
                 }
             };
             let original = String::from_utf8(crate::update::user_dacl().unwrap()).unwrap();
-            let sid = original.strip_prefix("D:P(A;;GA;;;").unwrap().strip_suffix(")\0").unwrap();
+            let sid = original
+                .strip_prefix("D:P(A;;GA;;;")
+                .unwrap()
+                .strip_suffix(")\0")
+                .unwrap();
             snapshot(&guard, None, TEAM).unwrap();
             set(&format!("D:P(D;;0x2;;;{sid})(A;;GA;;;{sid})\0"));
-            assert_eq!(guard.finish_read().unwrap_err().code, Some(ERR_CONFIG_STALE));
+            assert_eq!(
+                guard.finish_read().unwrap_err().code,
+                Some(ERR_CONFIG_STALE)
+            );
             guard.reset();
             assert!(File::options().access_mode(DELETE).open(&path).is_ok());
             assert!(open(&path, true).is_err());
@@ -2954,16 +3402,28 @@ mod tests {
         // Fail after publishing E and again after renaming the rollback
         // image. Replay now sees desired E but must still sync its parent.
         FAIL_SYNC.with(|fail| fail.replace(Some((path.clone(), 3))));
-        assert_eq!(bind(&guard, NEW).unwrap_err().code, Some(ERR_CONFIG_COMMIT_UNKNOWN));
+        assert_eq!(
+            bind(&guard, NEW).unwrap_err().code,
+            Some(ERR_CONFIG_COMMIT_UNKNOWN)
+        );
         assert_eq!(fs::read(&path).unwrap(), OLD);
-        assert_eq!(recover(&guard, None).unwrap_err().code, Some(ERR_CONFIG_COMMIT_UNKNOWN));
+        assert_eq!(
+            recover(&guard, None).unwrap_err().code,
+            Some(ERR_CONFIG_COMMIT_UNKNOWN)
+        );
         assert!(root.0.join(TXN).exists());
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
-            assert_eq!(recover(&guard, None).unwrap_err().code, Some(ERR_CONFIG_COMMIT_UNKNOWN));
-            assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o640);
+            assert_eq!(
+                recover(&guard, None).unwrap_err().code,
+                Some(ERR_CONFIG_COMMIT_UNKNOWN)
+            );
+            assert_eq!(
+                fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o640
+            );
             fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
         }
         recover(&guard, None).unwrap();
@@ -2972,7 +3432,10 @@ mod tests {
         assert!(check_writable(&path).unwrap().is_some());
         let before = check_writable(&path).unwrap();
         SWAP_AFTER_VERIFY.with(|swap| swap.replace(Some(path.clone())));
-        assert_eq!(bind(&guard, NEW).unwrap_err().code, Some(ERR_CONFIG_COMMIT_UNKNOWN));
+        assert_eq!(
+            bind(&guard, NEW).unwrap_err().code,
+            Some(ERR_CONFIG_COMMIT_UNKNOWN)
+        );
         assert!(check_writable(&path).unwrap() != before);
         assert_eq!(fs::read(&path).unwrap(), OLD);
         assert!(recover(&guard, None).is_err());
@@ -2999,12 +3462,19 @@ mod tests {
             let a = Root::new();
             let b = Root::new();
             let shared = Root::new();
-            let path = if external { shared.0.join("shared.json") } else { a.0.join(TEAM) };
+            let path = if external {
+                shared.0.join("shared.json")
+            } else {
+                a.0.join(TEAM)
+            };
             let absolute = path.to_str().unwrap();
             let name = if external { absolute } else { TEAM };
             bind_file(&lock(&a.0, true).unwrap(), name, OLD).unwrap();
             fs::write(a.0.join("target-name"), name).unwrap();
-            let manifest = ProfileManifest { active: Some(absolute.into()), ..Default::default() };
+            let manifest = ProfileManifest {
+                active: Some(absolute.into()),
+                ..Default::default()
+            };
             fs::write(b.0.join(PROFILES_FILE), encode(&manifest).unwrap()).unwrap();
             let mut opts = crate::HubOptions::new(b.0.join("data"));
             opts.config_dir = Some(b.0.clone());
@@ -3014,17 +3484,26 @@ mod tests {
             let config = b.0.clone();
             opts.config_loader = Arc::new(move |cwd| {
                 loaded.fetch_add(1, Ordering::SeqCst);
-                ref_config::load_in(None, std::slice::from_ref(&config), Some(cwd), cwd, &|_| None)
+                ref_config::load_in(None, std::slice::from_ref(&config), Some(cwd), cwd, &|_| {
+                    None
+                })
             });
             let hub = crate::Hub::new(opts);
             assert!(hub.try_load_config(&b.0).is_ok());
             let mut child = Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "subscription_store::tests::shared_target_process_barrier"])
+                .args([
+                    "--exact",
+                    "subscription_store::tests::shared_target_process_barrier",
+                ])
                 .env(CHILD, &a.0)
                 .env("REF_TEST_STORE_POINT", "installed")
-                .env("REF_TEST_STORE_PATH", resolve_profile(&a.0, None, name).unwrap().path)
+                .env(
+                    "REF_TEST_STORE_PATH",
+                    resolve_profile(&a.0, None, name).unwrap().path,
+                )
                 .env("REF_TEST_STORE_GATE", &a.0)
-                .spawn().unwrap();
+                .spawn()
+                .unwrap();
             let until = Instant::now() + Duration::from_secs(10);
             while !a.0.join("paused").exists() {
                 assert!(child.try_wait().unwrap().is_none() && Instant::now() < until);
@@ -3034,13 +3513,33 @@ mod tests {
             assert!(hub.try_load_config(&b.0).is_err());
             assert_eq!(calls.load(Ordering::SeqCst), 1);
             let cwd = b.0.to_string_lossy().into_owned();
-            assert!(config_files::get_config_files(&hub, Some(absolute.into()), cwd.clone()).await.is_err());
-            assert!(config_files::save_config_file(
-                &hub, absolute.into(), "{}".into(), cwd.clone(), None, vec![],
-            ).await.is_err());
-            assert!(config_files::delete_config_file(&hub, absolute.into(), cwd, None).await.is_err());
+            assert!(
+                config_files::get_config_files(&hub, Some(absolute.into()), cwd.clone())
+                    .await
+                    .is_err()
+            );
+            assert!(
+                config_files::save_config_file(
+                    &hub,
+                    absolute.into(),
+                    "{}".into(),
+                    cwd.clone(),
+                    None,
+                    vec![],
+                )
+                .await
+                .is_err()
+            );
+            assert!(
+                config_files::delete_config_file(&hub, absolute.into(), cwd, None)
+                    .await
+                    .is_err()
+            );
             assert_eq!(fs::read(&path).unwrap(), NEW);
-            assert_eq!(fs::read(b.0.join(PROFILES_FILE)).unwrap(), encode(&manifest).unwrap());
+            assert_eq!(
+                fs::read(b.0.join(PROFILES_FILE)).unwrap(),
+                encode(&manifest).unwrap()
+            );
             child.kill().unwrap();
             child.wait().unwrap();
             // v1 cannot identify a dead foreign publisher. Recover its own
@@ -3069,12 +3568,18 @@ mod tests {
         let path = dir.join(TEAM);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(&path, OLD).unwrap();
-        let mut manifest = ProfileManifest { subscriptions: vec![spec()], ..Default::default() };
+        let mut manifest = ProfileManifest {
+            subscriptions: vec![spec()],
+            ..Default::default()
+        };
         fs::write(dir.join(PROFILES_FILE), encode(&manifest).unwrap()).unwrap();
         let row = serde_json::json!({"content_sha256": sha256(OLD), "etag":"legacy", "last_modified":"legacy"});
         let legacy = encode(&BTreeMap::from([(TEAM, row)])).unwrap();
         let state_path = dir.join(SUBSCRIPTIONS_STATE_FILE);
-        create_private(&state_path).unwrap().write_all(&legacy).unwrap();
+        create_private(&state_path)
+            .unwrap()
+            .write_all(&legacy)
+            .unwrap();
         assert!(snapshot(&guard, None, TEAM).unwrap().record().is_none());
         assert!(fs::read(&state_path).unwrap() == legacy);
         recover(&guard, None).unwrap();
@@ -3112,7 +3617,10 @@ mod tests {
         let path = root.0.join(SUBSCRIPTIONS_STATE_FILE);
         let unknown = r#"{"schema": 42, "future": 123456789012345678901234567890}"#;
         let initial = format!("{{\"other.json\":{unknown}}}");
-        create_private(&path).unwrap().write_all(initial.as_bytes()).unwrap();
+        create_private(&path)
+            .unwrap()
+            .write_all(initial.as_bytes())
+            .unwrap();
         bind(&guard, OLD).unwrap();
         let states = table(&read(&path, MAX_STATES, true).unwrap()).unwrap();
         assert!(states["other.json"].get() == unknown);
@@ -3125,11 +3633,13 @@ mod tests {
 
     fn gated(test: &str, point: &str, dir: &Path, path: &Path) -> std::process::Child {
         let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-            .arg("--exact").arg(format!("subscription_store::tests::{test}"))
+            .arg("--exact")
+            .arg(format!("subscription_store::tests::{test}"))
             .env("REF_TEST_STORE_POINT", point)
             .env("REF_TEST_STORE_PATH", path)
             .env("REF_TEST_STORE_GATE", dir)
-            .spawn().unwrap();
+            .spawn()
+            .unwrap();
         let until = Instant::now() + Duration::from_secs(15);
         while !dir.join("paused").exists() {
             assert!(child.try_wait().unwrap().is_none() && Instant::now() < until);
@@ -3156,7 +3666,12 @@ mod tests {
             let path = dir.join(TEAM);
             bind(&lock(dir, true).unwrap(), OLD).unwrap();
             let kill = |point: &str, target: &Path| {
-                let mut child = gated("killed_decisions_and_interrupted_repair", point, dir, target);
+                let mut child = gated(
+                    "killed_decisions_and_interrupted_repair",
+                    point,
+                    dir,
+                    target,
+                );
                 child.kill().unwrap();
                 child.wait().unwrap();
                 fs::remove_file(dir.join("paused")).unwrap();
@@ -3169,7 +3684,11 @@ mod tests {
             } else {
                 kill(point, dir);
             }
-            let expected = if matches!(point, "prepared" | "installed") { OLD } else { NEW };
+            let expected = if matches!(point, "prepared" | "installed") {
+                OLD
+            } else {
+                NEW
+            };
             for _ in 0..2 {
                 let guard = lock_read(dir).unwrap();
                 recover(&guard, None).unwrap();
@@ -3210,8 +3729,11 @@ mod tests {
             opts.home = None;
             let hub = crate::Hub::new(opts);
             let result = config_files::get_config_files(
-                &hub, Some("other.json".into()), dir.to_string_lossy().into_owned(),
-            ).await;
+                &hub,
+                Some("other.json".into()),
+                dir.to_string_lossy().into_owned(),
+            )
+            .await;
             match case.as_str() {
                 "busy" | "publish" => {
                     let value = result.unwrap();
@@ -3219,10 +3741,18 @@ mod tests {
                     let info: ref_proto::ConfigFilesInfo = serde_json::from_value(value).unwrap();
                     assert_eq!(info.selected_file, "other.json");
                     assert_eq!(info.raw_text.as_bytes(), OLD);
-                    assert!(info.files.iter().any(|row| row.file == "other.json" && row.active));
+                    assert!(
+                        info.files
+                            .iter()
+                            .any(|row| row.file == "other.json" && row.active)
+                    );
                     if case == "busy" {
                         assert_eq!(info.files.len(), 1);
-                        assert!(info.warnings.iter().any(|w| w == "Config profile unavailable."));
+                        assert!(
+                            info.warnings
+                                .iter()
+                                .any(|w| w == "Config profile unavailable.")
+                        );
                         assert!(!info.warnings.iter().any(|w| w.contains("candidate.json")));
                     } else {
                         let row = info.files.iter().find(|row| row.is_external).unwrap();
@@ -3234,7 +3764,9 @@ mod tests {
                 "missing" | "replace" | "old-parent" => {
                     // A successful list, even one without a candidate row, is
                     // not a safe response to a lost or replaced lock.
-                    let Err(err) = result else { panic!("returned a list after lock loss") };
+                    let Err(err) = result else {
+                        panic!("returned a list after lock loss")
+                    };
                     assert!(err == stale() || err == unavailable());
                 }
                 _ => unreachable!(),
@@ -3258,8 +3790,17 @@ mod tests {
             fs::write(dir.join(PROFILES_FILE), encode(&manifest).unwrap()).unwrap();
             fs::write(dir.join("other.json"), OLD).unwrap();
             fs::write(dir.join("case"), case).unwrap();
-            let mut child = gated("added_parent_cannot_lose_its_first_lock", "relock", dir, dir);
-            let target = if case == "old-parent" { dir.join(PARENT_LOCK) } else { lock.clone() };
+            let mut child = gated(
+                "added_parent_cannot_lose_its_first_lock",
+                "relock",
+                dir,
+                dir,
+            );
+            let target = if case == "old-parent" {
+                dir.join(PARENT_LOCK)
+            } else {
+                lock.clone()
+            };
             let saved = target.with_file_name("previous-lock");
             let original = file_id(&File::open(&target).unwrap(), true).unwrap();
             let move_lock = matches!(case, "missing" | "replace" | "old-parent");
@@ -3296,8 +3837,18 @@ mod tests {
                     assert!(file_id(&File::open(target).unwrap(), true).unwrap() != original);
                 }
             }
-            assert_eq!(fs::read(&q).unwrap(), if case == "publish" { PUBLISHED } else { PENDING });
-            assert_eq!(fs::read(dir.join(PROFILES_FILE)).unwrap(), encode(&manifest).unwrap());
+            assert_eq!(
+                fs::read(&q).unwrap(),
+                if case == "publish" {
+                    PUBLISHED
+                } else {
+                    PENDING
+                }
+            );
+            assert_eq!(
+                fs::read(dir.join(PROFILES_FILE)).unwrap(),
+                encode(&manifest).unwrap()
+            );
             drop(writer);
         }
     }
@@ -3331,7 +3882,10 @@ mod tests {
                 let guard = lock(&root, true).unwrap();
                 PARENT_TRACE.with(|trace| trace.replace(Some(Vec::new())));
                 for file in [&e, &q] {
-                    assert_eq!(snapshot(&guard, None, file).unwrap().effective.as_deref(), Some(OLD));
+                    assert_eq!(
+                        snapshot(&guard, None, file).unwrap().effective.as_deref(),
+                        Some(OLD)
+                    );
                 }
                 ready.send(()).unwrap();
                 wait_release.recv_timeout(timeout).unwrap();
@@ -3375,10 +3929,17 @@ mod tests {
             let snap = snapshot(&guard, None, TEAM).unwrap();
             let q = snapshot(&guard, None, "other/q.json").unwrap();
             let plan = CommitPlan {
-                manifest: ProfileManifest { active: Some(q.file), ..Default::default() },
-                state: None, effective: None,
+                manifest: ProfileManifest {
+                    active: Some(q.file),
+                    ..Default::default()
+                },
+                state: None,
+                effective: None,
             };
-            assert_eq!(commit(&guard, &snap, plan).unwrap_err().code, Some(ERR_CONFIG_STALE));
+            assert_eq!(
+                commit(&guard, &snap, plan).unwrap_err().code,
+                Some(ERR_CONFIG_STALE)
+            );
             return;
         }
         for replacement in [Some(OLD), Some(NEW), None] {
@@ -3388,7 +3949,8 @@ mod tests {
             let q = dir.join("other/q.json");
             fs::create_dir(q.parent().unwrap()).unwrap();
             fs::write(&q, OLD).unwrap();
-            let before = [PROFILES_FILE, SUBSCRIPTIONS_STATE_FILE, TEAM].map(|p| fs::read(dir.join(p)).unwrap());
+            let before = [PROFILES_FILE, SUBSCRIPTIONS_STATE_FILE, TEAM]
+                .map(|p| fs::read(dir.join(p)).unwrap());
             let mut child = gated("candidate_survives_relock", "relock", dir, dir);
             fs::rename(&q, q.with_extension("old")).unwrap();
             if let Some(bytes) = replacement {
@@ -3396,7 +3958,11 @@ mod tests {
             }
             fs::write(dir.join("release"), b"go").unwrap();
             assert!(child.wait().unwrap().success());
-            assert_eq!(before, [PROFILES_FILE, SUBSCRIPTIONS_STATE_FILE, TEAM].map(|p| fs::read(dir.join(p)).unwrap()));
+            assert_eq!(
+                before,
+                [PROFILES_FILE, SUBSCRIPTIONS_STATE_FILE, TEAM]
+                    .map(|p| fs::read(dir.join(p)).unwrap())
+            );
             assert!(!dir.join(TXN).exists());
         }
     }
@@ -3405,7 +3971,10 @@ mod tests {
     fn pending_precedes_lock_error() {
         if let Some(root) = std::env::var_os("REF_TEST_STORE_GATE") {
             let dir = PathBuf::from(root);
-            assert_eq!(lock_read(&dir).err().unwrap().code, Some(ERR_CONFIG_COMMIT_UNKNOWN));
+            assert_eq!(
+                lock_read(&dir).err().unwrap().code,
+                Some(ERR_CONFIG_COMMIT_UNKNOWN)
+            );
             return;
         }
         let root = Root::new();
@@ -3433,7 +4002,10 @@ mod tests {
             symlink(&state, &path).unwrap();
             check();
             fs::remove_file(&txn).unwrap();
-            assert_eq!(lock_read(dir).err().unwrap().code, Some(ERR_CONFIG_UNAVAILABLE));
+            assert_eq!(
+                lock_read(dir).err().unwrap().code,
+                Some(ERR_CONFIG_UNAVAILABLE)
+            );
             create_private(&txn).unwrap().write_all(b"pending").unwrap();
             fs::remove_file(&path).unwrap();
             create_private(&path).unwrap();
@@ -3455,8 +4027,14 @@ mod tests {
         let guard = lock(dir, true).unwrap();
         fs::rename(&path, dir.join("lost-lock")).unwrap();
         create_private(&path).unwrap();
-        assert_eq!(recover(&guard, None).unwrap_err().code, Some(ERR_CONFIG_COMMIT_UNKNOWN));
-        assert_eq!(guard.finish_read().unwrap_err().code, Some(ERR_CONFIG_COMMIT_UNKNOWN));
+        assert_eq!(
+            recover(&guard, None).unwrap_err().code,
+            Some(ERR_CONFIG_COMMIT_UNKNOWN)
+        );
+        assert_eq!(
+            guard.finish_read().unwrap_err().code,
+            Some(ERR_CONFIG_COMMIT_UNKNOWN)
+        );
         assert_eq!(fs::read(txn).unwrap(), b"pending");
         assert_eq!(fs::read(state).unwrap(), b"{}");
     }
@@ -3486,9 +4064,16 @@ mod tests {
         assert!(!cfg.warnings.join("").contains("PRIVATE_VALUE"));
         let path = root.0.join(TXN);
         create_private(&path).unwrap().write_all(b"torn").unwrap();
-        let failed = crate::start(hub.opts.clone(), "127.0.0.1", 0, crate::ws::Auth {
-            token: "fixture".into(), ..Default::default()
-        }).await;
+        let failed = crate::start(
+            hub.opts.clone(),
+            "127.0.0.1",
+            0,
+            crate::ws::Auth {
+                token: "fixture".into(),
+                ..Default::default()
+            },
+        )
+        .await;
         assert_eq!(failed.err().unwrap().to_string(), unknown().message);
         assert!(hub.try_load_config(&root.0).is_err());
         assert!(fs::read(path).unwrap() == b"torn");
@@ -3514,7 +4099,10 @@ mod tests {
         snap.state = Some(state);
         assert!(snap.same_target(&updated));
         fs::write(root.0.join(TEAM), NEW).unwrap();
-        assert_eq!(snapshot(&guard, None, TEAM).err().unwrap().code, Some(ERR_CONFIG_STALE));
+        assert_eq!(
+            snapshot(&guard, None, TEAM).err().unwrap().code,
+            Some(ERR_CONFIG_STALE)
+        );
         drop(guard);
         let guard = lock_read(&root.0).unwrap();
         assert!(snapshot(&guard, None, TEAM).unwrap().status == Some(EditStatus::Drift));

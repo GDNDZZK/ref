@@ -6,7 +6,9 @@ use std::io::{Cursor, Write};
 
 fn sample(format: ImageFormat) -> Vec<u8> {
     let mut bytes = Cursor::new(Vec::new());
-    DynamicImage::new_rgba8(2, 2).write_to(&mut bytes, format).unwrap();
+    DynamicImage::new_rgba8(2, 2)
+        .write_to(&mut bytes, format)
+        .unwrap();
     bytes.into_inner()
 }
 
@@ -20,7 +22,8 @@ fn input(bytes: &[u8]) -> ImageData {
 
 pub(crate) fn same_size_pair(depot: &Depot) -> [ImageData; 2] {
     let mut bytes = sample(ImageFormat::Jpeg);
-    let app1 = b"\xff\xe1\x00\x22Exif\0\0II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x01\0\0\0\0\0\0\0";
+    let app1 =
+        b"\xff\xe1\x00\x22Exif\0\0II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x01\0\0\0\0\0\0\0";
     bytes.splice(2..2, *app1);
     [1, 2].map(|value| {
         bytes[30] = value;
@@ -32,7 +35,9 @@ pub(crate) fn same_size_pair(depot: &Depot) -> [ImageData; 2] {
 }
 
 fn fixture() -> (PathBuf, Store) {
-    let dir = fixture_temp().unwrap_or_else(|_| panic!("fixture temp")).join(format!("ref 图片 (#%)-{}", crate::util::random_hex(16)));
+    let dir = fixture_temp()
+        .unwrap_or_else(|_| panic!("fixture temp"))
+        .join(format!("ref 图片 (#%)-{}", crate::util::random_hex(16)));
     let store = Store::new(dir.clone());
     (dir, store)
 }
@@ -74,7 +79,10 @@ fn shard_mapping_2_2_60() {
     assert_eq!(key.stub().id, Some(format!("blob:v1:abcd{tail}")));
     let (dir, store) = fixture();
     let depot = store.attachments().unwrap();
-    assert!(matches!(fs::shard(&depot.root, "ab", "cd", false), Err(Missing)));
+    assert!(matches!(
+        fs::shard(&depot.root, "ab", "cd", false),
+        Err(Missing)
+    ));
     assert!(!depot.root.path.join("ab").exists());
     for b in ["cd", "ef", "cd"] {
         fs::shard(&depot.root, "ab", b, true).unwrap();
@@ -104,14 +112,21 @@ fn roundtrip_and_dedup() {
         assert_eq!(publish(&depot, input(&bytes)), key);
         let second = shard.open(&key.leaf()).unwrap();
         assert_eq!(second.test_id(), first.test_id());
-        assert!(key.path(&depot.root.path).metadata().unwrap().permissions().readonly());
+        assert!(
+            key.path(&depot.root.path)
+                .metadata()
+                .unwrap()
+                .permissions()
+                .readonly()
+        );
         assert_eq!(depot.read(&key).unwrap(), bytes);
     }
     let mut animation = Vec::new();
     {
         let mut gif = gif::Encoder::new(&mut animation, 2, 2, &[0, 0, 0, 255, 255, 255]).unwrap();
         for color in [0, 1] {
-            gif.write_frame(&gif::Frame::from_indexed_pixels(2, 2, vec![color; 4], None)).unwrap();
+            gif.write_frame(&gif::Frame::from_indexed_pixels(2, 2, vec![color; 4], None))
+                .unwrap();
         }
     }
     let key = publish(&depot, input(&animation));
@@ -136,8 +151,18 @@ async fn reject_forged_or_oversized() {
         img.id = Some(id);
         assert_eq!(Key::parse(&img), Err(Damaged));
     }
-    for data in ["", "!!!=", "Zg", "Zg= ", "data:image/png;base64,Zg==", "Zm9v"] {
-        assert_eq!(depot.publish(ImageData::new("image/png", data)), Err(Invalid));
+    for data in [
+        "",
+        "!!!=",
+        "Zg",
+        "Zg= ",
+        "data:image/png;base64,Zg==",
+        "Zm9v",
+    ] {
+        assert_eq!(
+            depot.publish(ImageData::new("image/png", data)),
+            Err(Invalid)
+        );
     }
     let mut wrong = picture();
     wrong.mime = "image/jpeg".into();
@@ -145,10 +170,14 @@ async fn reject_forged_or_oversized() {
     let mut huge = Vec::new();
     {
         let mut gif = gif::Encoder::new(&mut huge, 8192, 8192, &[0; 6]).unwrap();
-        gif.write_frame(&gif::Frame::from_indexed_pixels(1, 1, vec![0], None)).unwrap();
+        gif.write_frame(&gif::Frame::from_indexed_pixels(1, 1, vec![0], None))
+            .unwrap();
     }
     assert_eq!(depot.publish(input(&huge)), Err(Limit));
-    assert_eq!(ingest(store.clone(), vec![picture(); MAX_IMAGES + 1]).await, Err(Limit.message()));
+    assert_eq!(
+        ingest(store.clone(), vec![picture(); MAX_IMAGES + 1]).await,
+        Err(Limit.message())
+    );
     let mut large = ImageData::new("image/png", "A".repeat(MAX_BYTES.div_ceil(3) * 4));
     assert_eq!(encoded_size(&large), Err(Limit));
     large.data.pop();
@@ -158,7 +187,10 @@ async fn reject_forged_or_oversized() {
         Err(Limit.message())
     );
     let name = Some("local name".to_owned());
-    let images = vec![NamedImage { image: key.stub(), name: name.clone() }];
+    let images = vec![NamedImage {
+        image: key.stub(),
+        name: name.clone(),
+    }];
     let restored = restore(store.clone(), images).await.unwrap();
     assert_eq!(restored[0].name, name);
     assert_eq!(restored[0].image, picture());
@@ -177,12 +209,16 @@ fn uri_roundtrip_and_permissions() {
     let key = publish(&depot, picture());
     let url = depot.model_uri(&key, &Config::default(), "build").unwrap();
     assert!(url.starts_with("file:///") && url.contains("%20%28%23%25%29"));
-    assert_eq!(reqwest::Url::parse(&url).unwrap().to_file_path().unwrap(),
-        dunce::canonicalize(key.path(&depot.root.path)).unwrap());
+    assert_eq!(
+        reqwest::Url::parse(&url).unwrap().to_file_path().unwrap(),
+        dunce::canonicalize(key.path(&depot.root.path)).unwrap()
+    );
     for action in ["deny", "ask"] {
         let cfg = Config {
-            permission: ref_config::PermissionRules::from_value(&serde_json::json!({"read": action}))
-                .0,
+            permission: ref_config::PermissionRules::from_value(
+                &serde_json::json!({"read": action}),
+            )
+            .0,
             ..Default::default()
         };
         assert!(depot.model_uri(&key, &cfg, "build").is_none());
@@ -226,11 +262,23 @@ fn private_atomic_publish() {
     #[cfg(windows)]
     crate::update::check_private(&disk::File::open(&path).unwrap()).unwrap();
     let shard = fs::shard(&depot.root, &key.hex[..2], &key.hex[2..4], false).unwrap();
-    assert!(shard.publish(&key.leaf(), b"replacement", || Ok(())).is_err());
-    assert!(shard.stage("new", |file| {
-        file.write_all(b"partial")?;
-        Err(std::io::ErrorKind::StorageFull.into())
-    }, || Ok(())).is_err());
+    assert!(
+        shard
+            .publish(&key.leaf(), b"replacement", || Ok(()))
+            .is_err()
+    );
+    assert!(
+        shard
+            .stage(
+                "new",
+                |file| {
+                    file.write_all(b"partial")?;
+                    Err(std::io::ErrorKind::StorageFull.into())
+                },
+                || Ok(())
+            )
+            .is_err()
+    );
     assert_eq!(path.parent().unwrap().read_dir().unwrap().count(), 1);
     assert_eq!(depot.read(&key).unwrap(), sample(ImageFormat::Png));
     disk::hard_link(&path, dir.join("alias")).unwrap();
@@ -258,7 +306,11 @@ fn matching_marker_rebinds_after_close() {
     .unwrap();
     let root = dir.join("attachments");
     let marker = root.join(".store-id");
-    let entries: Vec<_> = root.read_dir().unwrap().map(|e| e.unwrap().path()).collect();
+    let entries: Vec<_> = root
+        .read_dir()
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
     assert_eq!(entries, std::slice::from_ref(&marker));
     assert!(marker.metadata().unwrap().permissions().readonly());
     assert_eq!(disk::read(marker).unwrap(), id.as_bytes());
@@ -319,12 +371,14 @@ fn relative_parent_cannot_redirect_stage() {
     let (dir, store) = fixture();
     let depot = store.attachments().unwrap();
     let shard = fs::shard(&depot.root, "aa", "bb", true).unwrap();
-    shard.publish("final", b"complete", || {
-        for path in shard.path.ancestors().take(4) {
-            assert!(disk::rename(path, path.with_extension("moved")).is_err());
-        }
-        depot.check()
-    }).unwrap();
+    shard
+        .publish("final", b"complete", || {
+            for path in shard.path.ancestors().take(4) {
+                assert!(disk::rename(path, path.with_extension("moved")).is_err());
+            }
+            depot.check()
+        })
+        .unwrap();
     drop((shard, depot));
     store.close().unwrap();
     disk::remove_dir_all(dir).unwrap();
@@ -378,14 +432,16 @@ fn missing_or_changed_object() {
     let source = dir.join("client.jpg");
     let mut bytes = sample(ImageFormat::Jpeg);
     // A small little-endian EXIF IFD with one orientation tag.
-    let app1 = b"\xff\xe1\x00\x22Exif\0\0II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x01\0\0\0\0\0\0\0";
+    let app1 =
+        b"\xff\xe1\x00\x22Exif\0\0II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x01\0\0\0\0\0\0\0";
     bytes.splice(2..2, *app1);
     disk::write(&source, &bytes).unwrap();
     let original = input(&disk::read(&source).unwrap());
     let key = publish(&depot, original.clone());
     let db = Connection::open(&store.path).unwrap();
     for sid in ["one", "two"] {
-        let m = crate::session::user_message(MessageSource::Human, "image".into(), vec![key.stub()]);
+        let m =
+            crate::session::user_message(MessageSource::Human, "image".into(), vec![key.stub()]);
         db.execute(
             "INSERT INTO messages(session_id,seq,id,data) VALUES (?1,0,?2,?3)",
             rusqlite::params![sid, m.id, serde_json::to_string(&m).unwrap()],
@@ -397,7 +453,10 @@ fn missing_or_changed_object() {
     let path = key.path(&depot.root.path);
     assert_eq!(depot.read(&key).unwrap(), bytes);
     #[cfg(unix)]
-    disk::File::open(&path).unwrap().set_modified(std::time::SystemTime::UNIX_EPOCH).unwrap();
+    disk::File::open(&path)
+        .unwrap()
+        .set_modified(std::time::SystemTime::UNIX_EPOCH)
+        .unwrap();
     assert_eq!(depot.read(&key).unwrap(), bytes);
     writable(&path);
     assert!(depot.read(&key).is_err());
@@ -475,7 +534,8 @@ fn fixture_temp() -> std::io::Result<PathBuf> {
             }
 
             let depth = rest.split('\\').try_fold(0, |depth, part| {
-                let invalid = part.is_empty() || part.contains([':', '/']) || part.ends_with(['.', ' ']);
+                let invalid =
+                    part.is_empty() || part.contains([':', '/']) || part.ends_with(['.', ' ']);
                 (!invalid).then_some(depth + 1)
             })?;
             Some((drive, depth))
@@ -487,13 +547,21 @@ fn fixture_temp() -> std::io::Result<PathBuf> {
         let (drive, depth) = dos_shape(text).ok_or(InvalidInput)?;
         let wide: Vec<_> = drive.encode_utf16().chain([0]).collect();
         // SAFETY: wide is a NUL-terminated DOS drive root.
-        if !matches!(unsafe { GetDriveTypeW(wide.as_ptr()) }, DRIVE_FIXED | DRIVE_REMOVABLE) {
+        if !matches!(
+            unsafe { GetDriveTypeW(wide.as_ptr()) },
+            DRIVE_FIXED | DRIVE_REMOVABLE
+        ) {
             return Err(InvalidInput.into());
         }
 
         // Trusted, stable TEMP only. Pin each directory before opening its child.
         let mut pins = Vec::new();
-        for path in Path::new(text).ancestors().collect::<Vec<_>>().into_iter().rev() {
+        for path in Path::new(text)
+            .ancestors()
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+        {
             let file = disk::File::options()
                 .access_mode(FILE_READ_ATTRIBUTES)
                 .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)

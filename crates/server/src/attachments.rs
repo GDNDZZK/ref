@@ -16,7 +16,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::Semaphore;
 
-pub(crate) use fs::{Dir as StateDir, Entry as StateFile, Issue as SlotIssue, data_dir as state_dir};
+pub(crate) use fs::{
+    Dir as StateDir, Entry as StateFile, Issue as SlotIssue, data_dir as state_dir,
+};
 pub(crate) use repository::{
     Opened, open, pin_handoff, retire_checked, retire_handoff, verify_handoff,
 };
@@ -147,10 +149,13 @@ impl Key {
 
 fn human_images(m: &Message) -> impl Iterator<Item = (usize, &ImageData)> {
     let human = m.role == Role::User && matches!(m.source, MessageSource::Human);
-    m.parts.iter().enumerate().filter_map(move |(part, p)| match p {
-        Part::Image { image, .. } if human => Some((part, image)),
-        _ => None,
-    })
+    m.parts
+        .iter()
+        .enumerate()
+        .filter_map(move |(part, p)| match p {
+            Part::Image { image, .. } if human => Some((part, image)),
+            _ => None,
+        })
 }
 
 pub(crate) fn valid_import(m: &Message) -> bool {

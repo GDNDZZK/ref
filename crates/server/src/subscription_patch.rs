@@ -208,23 +208,35 @@ fn same(a: Option<&Node>, b: Option<&Node>, scope: Scope) -> bool {
     };
     match (&a.kind, &b.kind) {
         (Kind::Text(x), Kind::Text(y)) | (Kind::Atom(x), Kind::Atom(y)) => x == y,
-        (Kind::Number { decimal: x, token: u }, Kind::Number { decimal: y, token: v }) => {
-            x == y && match scope {
-                Scope::Payload | Scope::Exact => u == v,
-                Scope::Integer => u.parse::<u64>().is_ok() == v.parse::<u64>().is_ok(),
-                _ => true,
-            }
+        (
+            Kind::Number {
+                decimal: x,
+                token: u,
+            },
+            Kind::Number {
+                decimal: y,
+                token: v,
+            },
+        ) => {
+            x == y
+                && match scope {
+                    Scope::Payload | Scope::Exact => u == v,
+                    Scope::Integer => u.parse::<u64>().is_ok() == v.parse::<u64>().is_ok(),
+                    _ => true,
+                }
         }
         (Kind::Array(x), Kind::Array(y)) => {
             x.len() == y.len() && x.iter().zip(y).all(|(x, y)| same(Some(x), Some(y), scope))
         }
         (Kind::Object(x), Kind::Object(y)) if x.len() == y.len() => {
             if matches!(scope, Scope::Rules | Scope::Exact) {
-                in_order(x).into_iter().zip(in_order(y)).all(|((k, v), (l, w))| {
-                    k == l && same(Some(&v.value), Some(&w.value), scope)
-                })
+                in_order(x)
+                    .into_iter()
+                    .zip(in_order(y))
+                    .all(|((k, v), (l, w))| k == l && same(Some(&v.value), Some(&w.value), scope))
             } else {
-                x.iter().all(|(k, m)| same(Some(&m.value), b.get(k), scope.child(k)))
+                x.iter()
+                    .all(|(k, m)| same(Some(&m.value), b.get(k), scope.child(k)))
             }
         }
         _ => false,
@@ -332,7 +344,11 @@ impl Scanner<'_> {
                     let value = self.node(depth + 1)?;
                     self.trivia()?;
                     let comma = self.take(b',').then_some(self.pos - 1);
-                    let member = Member { start, value, comma };
+                    let member = Member {
+                        start,
+                        value,
+                        comma,
+                    };
                     if map.insert(key, member).is_some() {
                         return Err(PatchError::Invalid);
                     }
@@ -359,20 +375,27 @@ impl Scanner<'_> {
             }
             b'"' => Kind::Text(self.string()?),
             _ => {
-                while self.peek().is_some_and(|b| {
-                    b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+')
-                }) {
+                while self
+                    .peek()
+                    .is_some_and(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+'))
+                {
                     self.pos += 1;
                 }
                 let token = &self.raw[start..self.pos];
                 match token {
                     "true" | "false" | "null" => Kind::Atom(token.into()),
                     "" => return Err(PatchError::Invalid),
-                    _ => Kind::Number { decimal: decimal(token)?, token: token.into() },
+                    _ => Kind::Number {
+                        decimal: decimal(token)?,
+                        token: token.into(),
+                    },
                 }
             }
         };
-        Ok(Node { span: start..self.pos, kind })
+        Ok(Node {
+            span: start..self.pos,
+            kind,
+        })
     }
 }
 
@@ -399,7 +422,10 @@ pub(crate) fn parse(raw: &str) -> Result<Document> {
     if root.object().is_none() {
         return Err(PatchError::Invalid);
     }
-    Ok(Document { raw: raw.into(), root })
+    Ok(Document {
+        raw: raw.into(),
+        root,
+    })
 }
 
 // Prefix-free index. Path segments are decoded JSON keys, including "" and
@@ -602,7 +628,9 @@ impl<'a> Branch<'a> {
         let valid = if before.is_none() && count == 0 {
             after.is_none()
         } else {
-            after.and_then(Node::object).is_some_and(|m| m.len() == count)
+            after
+                .and_then(Node::object)
+                .is_some_and(|m| m.len() == count)
         };
         valid.then_some(()).ok_or(PatchError::Invalid)
     }
@@ -632,9 +660,15 @@ fn aliases(path: &[String]) -> Option<(usize, &'static [&'static str])> {
 }
 
 fn ambiguous(node: &Node, scope: Scope) -> bool {
-    let Some(map) = node.object() else { return false };
+    let Some(map) = node.object() else {
+        return false;
+    };
     alias_groups(scope).iter().any(|names| {
-        names.iter().filter(|&&k| map.contains_key(k)).nth(1).is_some()
+        names
+            .iter()
+            .filter(|&&k| map.contains_key(k))
+            .nth(1)
+            .is_some()
     }) || map.iter().any(|(k, m)| ambiguous(&m.value, scope.child(k)))
 }
 
@@ -673,9 +707,18 @@ fn check_aliases(root: &Node, patch: &Patch) -> Result<()> {
             }
         } else if let Action::Put(raw) = &op.action {
             let scope = op.path.iter().fold(Scope::Root, |s, k| s.child(k));
-            if matches!(scope, Scope::Providers | Scope::Provider | Scope::ProviderOptions
-                | Scope::Models | Scope::Model | Scope::Agents | Scope::Agent | Scope::Mcps | Scope::Mcp)
-                && ambiguous(&scan(raw)?, scope)
+            if matches!(
+                scope,
+                Scope::Providers
+                    | Scope::Provider
+                    | Scope::ProviderOptions
+                    | Scope::Models
+                    | Scope::Model
+                    | Scope::Agents
+                    | Scope::Agent
+                    | Scope::Mcps
+                    | Scope::Mcp
+            ) && ambiguous(&scan(raw)?, scope)
             {
                 blocked.push(op);
             }
@@ -688,16 +731,24 @@ fn require_clear(blocked: Vec<&Op>) -> Result<()> {
     if blocked.is_empty() {
         return Ok(());
     }
-    let ids = blocked.into_iter().map(|op| op.id.clone()).collect::<Option<Vec<_>>>();
+    let ids = blocked
+        .into_iter()
+        .map(|op| op.id.clone())
+        .collect::<Option<Vec<_>>>();
     Err(PatchError::Conflict(ids.ok_or(PatchError::Invalid)?))
 }
 
 fn members(node: Option<&Node>) -> impl Iterator<Item = (&str, &Node)> {
-    node.and_then(Node::object).into_iter().flatten().map(|(k, m)| (k.as_str(), &m.value))
+    node.and_then(Node::object)
+        .into_iter()
+        .flatten()
+        .map(|(k, m)| (k.as_str(), &m.value))
 }
 
 fn agent_names(root: &Node) -> impl Iterator<Item = &str> {
-    ["mode", "agent"].into_iter().flat_map(move |k| members(root.get(k)).map(|(id, _)| id))
+    ["mode", "agent"]
+        .into_iter()
+        .flat_map(move |k| members(root.get(k)).map(|(id, _)| id))
 }
 
 fn agent_node<'a>(root: &'a Node, layer: &str, name: &str) -> Option<&'a Node> {
@@ -743,7 +794,8 @@ impl<'a> Branch<'a> {
     }
 
     fn writes(&self) -> bool {
-        self.op.is_some_and(|op| matches!(op.action, Action::Put(_)))
+        self.op
+            .is_some_and(|op| matches!(op.action, Action::Put(_)))
             || self.children.values().any(Self::writes)
     }
 }
@@ -757,8 +809,10 @@ struct RulePin<'a> {
 fn block_overlaps(pins: &[RulePin<'_>], block: &Node, delay: bool, ids: &mut BTreeSet<String>) {
     let higher = tools(Some(block), delay);
     for pin in pins {
-        if pin.delay == delay && (higher.contains("*") || pin.keys.contains("*")
-            || higher.iter().any(|k| pin.keys.contains(k)))
+        if pin.delay == delay
+            && (higher.contains("*")
+                || pin.keys.contains("*")
+                || higher.iter().any(|k| pin.keys.contains(k)))
         {
             ids.insert(pin.id.to_owned());
         }
@@ -780,8 +834,14 @@ fn rule_layer<'a>(
         let b = field(after, key);
         path.push(key);
         if let Some(pin) = index.covering(&path) {
-            if (a.is_some() || pin.path.len() == path.len()) && let Some(id) = &pin.id {
-                pins.push(RulePin { id, delay, keys: tools(a, delay) });
+            if (a.is_some() || pin.path.len() == path.len())
+                && let Some(id) = &pin.id
+            {
+                pins.push(RulePin {
+                    id,
+                    delay,
+                    keys: tools(a, delay),
+                });
             }
         } else if !pins.is_empty() && !same(a, b, Scope::Rules) {
             for block in [a, b].into_iter().flatten() {
@@ -816,13 +876,21 @@ impl<'a> AgentLayer<'a> {
     ) -> Self {
         let parent = index.and_then(|i| i.children.get(layer));
         let branch = parent.and_then(|i| i.children.get(name));
-        let whole = parent.and_then(|i| i.op).or_else(|| branch.and_then(|i| i.op));
+        let whole = parent
+            .and_then(|i| i.op)
+            .or_else(|| branch.and_then(|i| i.op));
         let map = if whole.is_some() { old } else { next }.get(layer);
         let source = field(map, name);
         let object = source.and_then(Node::object).is_some()
             || (whole.is_none() && branch.is_some_and(Branch::writes));
         let masked = map.is_some_and(|m| m.object().is_none()) || (source.is_some() && !object);
-        Self { old: agent_node(old, layer, name), source, branch, object, masked }
+        Self {
+            old: agent_node(old, layer, name),
+            source,
+            branch,
+            object,
+            masked,
+        }
     }
 
     fn projected_field(&self, key: &str) -> Option<&'a Node> {
@@ -848,17 +916,24 @@ impl<'a> AgentLayer<'a> {
     // Losing a mask can expose disabled=true from a fixed compatibility
     // layer. Adding an explicit false cannot skip an already active layer.
     fn may_skip(&self, next: &Self) -> bool {
-        !self.disabled() && (next.disabled() || (self.masked && !next.masked)
-            || (next.projected_field("disable").is_none()
-                && (self.projected_field("disable").is_some()
-                    || (self.projected_field("disabled").is_some()
-                        && next.projected_field("disabled").is_none()))))
+        !self.disabled()
+            && (next.disabled()
+                || (self.masked && !next.masked)
+                || (next.projected_field("disable").is_none()
+                    && (self.projected_field("disable").is_some()
+                        || (self.projected_field("disabled").is_some()
+                            && next.projected_field("disabled").is_none()))))
     }
 
     fn changed(&self, other: &Self, keys: &[&str]) -> bool {
-        self.masked != other.masked || keys.iter().any(|k| {
-            !same(self.projected_field(k), other.projected_field(k), Scope::Rules)
-        })
+        self.masked != other.masked
+            || keys.iter().any(|k| {
+                !same(
+                    self.projected_field(k),
+                    other.projected_field(k),
+                    Scope::Rules,
+                )
+            })
     }
 }
 
@@ -889,9 +964,12 @@ fn agent_blockers(
     let agent_gate = agent_lost || agent_resumed || removed(&m, &x) != removed(&n, &y);
     if matches!(name, "plan" | "explore") && (mode_gate || agent_gate) {
         for pin in global {
-            if !pin.delay && (pin.keys.contains("*")
-                || ["edit", "write", "delete"].iter().any(|k| pin.keys.contains(*k))
-                || (name == "plan" && pin.keys.contains("bash")))
+            if !pin.delay
+                && (pin.keys.contains("*")
+                    || ["edit", "write", "delete"]
+                        .iter()
+                        .any(|k| pin.keys.contains(*k))
+                    || (name == "plan" && pin.keys.contains("bash")))
             {
                 ids.insert(pin.id.to_owned());
             }
@@ -901,7 +979,8 @@ fn agent_blockers(
     // Conversely, an unchanged but newly active delay can now shadow a
     // global delay. Its keys are raw tool names, not permission aliases.
     if !y.disabled() && global.iter().any(|pin| pin.delay) {
-        if !n.disabled() && (mode_resumed || agent_resumed)
+        if !n.disabled()
+            && (mode_resumed || agent_resumed)
             && let Some(delay) = n.projected_field("delay")
         {
             block_overlaps(global, delay, true, ids);
@@ -914,14 +993,18 @@ fn agent_blockers(
     let mut block = |layer: &str, keys: &[&str]| {
         for &key in keys {
             if let Some(pin) = index.covering(&[layer, name, key]) {
-                if (pin.path.len() == 3 || matches!(pin.action, Action::Remove)
+                if (pin.path.len() == 3
+                    || matches!(pin.action, Action::Remove)
                     || field(agent_node(old, layer, name), key).is_some())
                     && let Some(id) = &pin.id
                 {
                     ids.insert(id.clone());
                 }
-            } else if let Some(branch) = index.children.get(layer)
-                .and_then(|b| b.children.get(name)).and_then(|b| b.children.get(key))
+            } else if let Some(branch) = index
+                .children
+                .get(layer)
+                .and_then(|b| b.children.get(name))
+                .and_then(|b| b.children.get(key))
             {
                 let mut ops = Vec::new();
                 branch.collect(&mut ops);
@@ -945,8 +1028,7 @@ fn agent_blockers(
     }
     for group in [SPAWN, &["creatable"]] {
         let changed = x.changed(&y, group);
-        let assigned = !x.disabled() && !y.disabled()
-            && x.boolean(group).is_some() && !changed;
+        let assigned = !x.disabled() && !y.disabled() && x.boolean(group).is_some() && !changed;
         if changed || (!assigned && (mode_gate || agent_gate)) {
             block("mode", group);
         }
@@ -1012,8 +1094,13 @@ fn apply_checked(base: &Document, patch: &Patch, extra: Vec<String>) -> Result<D
         }
     }
     if !ids.is_empty() {
-        let ordered = patch.0.iter().filter_map(|op| op.id.as_ref())
-            .filter(|id| ids.contains(*id)).cloned().collect();
+        let ordered = patch
+            .0
+            .iter()
+            .filter_map(|op| op.id.as_ref())
+            .filter(|id| ids.contains(*id))
+            .cloned()
+            .collect();
         return Err(PatchError::Conflict(ordered));
     }
     let mut edits = Vec::new();
@@ -1022,7 +1109,11 @@ fn apply_checked(base: &Document, patch: &Patch, extra: Vec<String>) -> Result<D
     let mut raw = String::new();
     let mut cursor = 0;
     for (span, text) in edits {
-        raw.push_str(base.raw.get(cursor..span.start).ok_or(PatchError::Invalid)?);
+        raw.push_str(
+            base.raw
+                .get(cursor..span.start)
+                .ok_or(PatchError::Invalid)?,
+        );
         raw.push_str(&text);
         cursor = span.end;
         if raw.len() > BYTES {
@@ -1063,7 +1154,10 @@ impl Diff<'_> {
         }
 
         if scope != Scope::Rules
-            && !matches!(prior.and_then(|p| p.op).map(|op| &op.action), Some(Action::Put(_)))
+            && !matches!(
+                prior.and_then(|p| p.op).map(|op| &op.action),
+                Some(Action::Put(_))
+            )
             && let Some(map) = draft.and_then(Node::object)
             && base.is_none_or(|b| b.object().is_some())
             && !(base.is_none() && map.is_empty())
@@ -1076,7 +1170,11 @@ impl Diff<'_> {
                 (anchor, prior)
             };
             let mut keys: BTreeSet<&str> = map.keys().map(String::as_str).collect();
-            for obj in [base, anchor].into_iter().flatten().filter_map(Node::object) {
+            for obj in [base, anchor]
+                .into_iter()
+                .flatten()
+                .filter_map(Node::object)
+            {
                 keys.extend(obj.keys().map(String::as_str));
             }
             if let Some(branch) = prior {
@@ -1151,15 +1249,36 @@ fn public_removal(path: &[String]) -> bool {
     match path {
         [k] => matches!(
             k.as_str(),
-            "$name" | "$schema" | "model" | "small_model" | "default_agent" | "permission"
-                | "delay" | "tools" | "provider" | "enabled_providers" | "disabled_providers"
-                | "agent" | "mode" | "mcp" | "command" | "proxy" | "update" | "retry"
-                | "instructions" | "images" | "compaction" | "skills" | "tui"
+            "$name"
+                | "$schema"
+                | "model"
+                | "small_model"
+                | "default_agent"
+                | "permission"
+                | "delay"
+                | "tools"
+                | "provider"
+                | "enabled_providers"
+                | "disabled_providers"
+                | "agent"
+                | "mode"
+                | "mcp"
+                | "command"
+                | "proxy"
+                | "update"
+                | "retry"
+                | "instructions"
+                | "images"
+                | "compaction"
+                | "skills"
+                | "tui"
         ),
         [k, field] => matches!(
             (k.as_str(), field.as_str()),
-            ("retry", "max_delay" | "respect_headers" | "respect_body_fields" | "parse_error_text")
-                | ("images", "auto_resize")
+            (
+                "retry",
+                "max_delay" | "respect_headers" | "respect_body_fields" | "parse_error_text"
+            ) | ("images", "auto_resize")
                 | ("update", "check" | "prerelease" | "auto_download")
                 | ("compaction", "auto" | "recommend" | "threshold")
         ),
@@ -1169,25 +1288,29 @@ fn public_removal(path: &[String]) -> bool {
 
 pub(crate) fn changes(latest: &Document, patch: &Patch, blocked: &[String]) -> Vec<ConfigChange> {
     let blocked: BTreeSet<_> = blocked.iter().collect();
-    patch.0.iter().map(|op| {
-        let removed = matches!(op.action, Action::Remove);
-        ConfigChange {
-            id: op.id.clone(),
-            path: if removed && op.id.is_some() && !public_removal(&op.path) {
-                Vec::new()
-            } else {
-                op.path.clone()
-            },
-            kind: if removed {
-                ChangeKind::Removed
-            } else if latest.root.at(&op.path).is_some() {
-                ChangeKind::Set
-            } else {
-                ChangeKind::Added
-            },
-            blocked: op.id.as_ref().is_some_and(|id| blocked.contains(id)),
-        }
-    }).collect()
+    patch
+        .0
+        .iter()
+        .map(|op| {
+            let removed = matches!(op.action, Action::Remove);
+            ConfigChange {
+                id: op.id.clone(),
+                path: if removed && op.id.is_some() && !public_removal(&op.path) {
+                    Vec::new()
+                } else {
+                    op.path.clone()
+                },
+                kind: if removed {
+                    ChangeKind::Removed
+                } else if latest.root.at(&op.path).is_some() {
+                    ChangeKind::Set
+                } else {
+                    ChangeKind::Added
+                },
+                blocked: op.id.as_ref().is_some_and(|id| blocked.contains(id)),
+            }
+        })
+        .collect()
 }
 
 // Compare *inputs* to config::parse, including shadowed spellings and missing
@@ -1197,7 +1320,8 @@ fn field<'a>(node: Option<&'a Node>, key: &str) -> Option<&'a Node> {
 }
 
 fn stable(a: Option<&Node>, b: Option<&Node>, keys: &[&str]) -> bool {
-    keys.iter().all(|key| same(field(a, key), field(b, key), Scope::Exact))
+    keys.iter()
+        .all(|key| same(field(a, key), field(b, key), Scope::Exact))
 }
 
 // Objects extend lower objects, whereas null/scalars mask them. Inserting
@@ -1218,9 +1342,9 @@ fn dynamic(node: &Node) -> bool {
 
 fn introduced_reference(a: Option<&Node>, b: &Node) -> bool {
     match &b.kind {
-        Kind::Object(map) => map.iter().any(|(key, m)| {
-            introduced_reference(field(a, key), &m.value)
-        }),
+        Kind::Object(map) => map
+            .iter()
+            .any(|(key, m)| introduced_reference(field(a, key), &m.value)),
         _ => dynamic(b) && !same(a, Some(b), Scope::Plain),
     }
 }
@@ -1230,7 +1354,10 @@ fn introduced_reference(a: Option<&Node>, b: &Node) -> bool {
 fn implicit_inputs(root: &Node) -> Result<BTreeSet<&str>> {
     match &root.kind {
         Kind::Text(s) => Ok(BTreeSet::from([s.as_str()])),
-        Kind::Array(items) => items.iter().map(|n| n.text().ok_or(PatchError::TrustRequired)).collect(),
+        Kind::Array(items) => items
+            .iter()
+            .map(|n| n.text().ok_or(PatchError::TrustRequired))
+            .collect(),
         _ if root.atom("null") => Ok(BTreeSet::new()),
         _ => Err(PatchError::TrustRequired),
     }
@@ -1247,7 +1374,9 @@ fn check_inputs(a: &Node, b: &Node) -> Result<()> {
     }
     for key in ["instructions", "skills"] {
         let (old, new) = (paths(a, key), paths(b, key));
-        if !same(old, new, Scope::Plain) && let Some(n) = new {
+        if !same(old, new, Scope::Plain)
+            && let Some(n) = new
+        {
             let added = implicit_inputs(n)?;
             if !added.is_empty()
                 && !added.is_subset(&old.map(implicit_inputs).transpose()?.unwrap_or_default())
@@ -1262,9 +1391,8 @@ fn check_inputs(a: &Node, b: &Node) -> Result<()> {
     for (key, value) in members(Some(b)) {
         let introduced = match key {
             "instructions" => false,
-            "skills" => members(Some(value)).any(|(k, n)| {
-                k != "paths" && introduced_reference(field(a.get(key), k), n)
-            }),
+            "skills" => members(Some(value))
+                .any(|(k, n)| k != "paths" && introduced_reference(field(a.get(key), k), n)),
             _ => introduced_reference(a.get(key), value),
         };
         if introduced {
@@ -1277,10 +1405,32 @@ fn check_inputs(a: &Node, b: &Node) -> Result<()> {
 // Only these fields are consumed by config::apply_agent instead of being
 // forwarded as additional request options.
 fn agent_field(key: &str) -> bool {
-    matches!(key, "name" | "description" | "display_description" | "prompt" | "model"
-        | "variant" | "temperature" | "top_p" | "options" | "permission" | "tools"
-        | "disable" | "disabled" | "mode" | "hidden" | "color" | "creatable"
-        | "can_spawn" | "spawn" | "delay" | "steps" | "maxSteps" | "$schema")
+    matches!(
+        key,
+        "name"
+            | "description"
+            | "display_description"
+            | "prompt"
+            | "model"
+            | "variant"
+            | "temperature"
+            | "top_p"
+            | "options"
+            | "permission"
+            | "tools"
+            | "disable"
+            | "disabled"
+            | "mode"
+            | "hidden"
+            | "color"
+            | "creatable"
+            | "can_spawn"
+            | "spawn"
+            | "delay"
+            | "steps"
+            | "maxSteps"
+            | "$schema"
+    )
 }
 
 fn snake(key: &str) -> String {
@@ -1403,24 +1553,28 @@ fn check_overlays(root: &Node, patch: &Patch) -> Result<()> {
 fn safe_overlay(a: Option<&Node>, b: Option<&Node>, direct: bool) -> bool {
     // Model (capital M) is also `model` on Responses. In the direct
     // agent fields lower-case `model` is a selector, not a body write.
-    same_container(a, b) && stable(a, b, &["Model"])
+    same_container(a, b)
+        && stable(a, b, &["Model"])
         && (direct || stable(a, b, &["model"]))
         && ["body", "extraBody"].iter().all(|k| {
             let (x, y) = (field(a, k), field(b, k));
             // apply_agent deep-merges options but inserts a direct field
             // wholesale. Even {} can erase an earlier body.model.
             (!direct || x.is_some() == y.is_some())
-                && same_container(x, y) && stable(x, y, &["model", "Model"])
+                && same_container(x, y)
+                && stable(x, y, &["model", "Model"])
         })
 }
 
 fn safe_agent_routes(a: &Node, b: &Node) -> bool {
     ["mode", "agent"].iter().all(|layer| {
         let (old, new) = (a.get(layer), b.get(layer));
-        same_container(old, new) && members(old).chain(members(new)).all(|(id, _)| {
-            let (x, y) = (field(old, id), field(new, id));
-            safe_overlay(x, y, true) && safe_overlay(field(x, "options"), field(y, "options"), false)
-        })
+        same_container(old, new)
+            && members(old).chain(members(new)).all(|(id, _)| {
+                let (x, y) = (field(old, id), field(new, id));
+                safe_overlay(x, y, true)
+                    && safe_overlay(field(x, "options"), field(y, "options"), false)
+            })
     })
 }
 
@@ -1439,12 +1593,19 @@ fn safe_models(a: Option<&Node>, b: Option<&Node>) -> bool {
     old.into_iter().chain(new).flat_map(Object::keys).all(|id| {
         let x = field(a, id);
         let y = field(b, id);
-        same_container(x, y) && safe_headers(x, y)
+        same_container(x, y)
+            && safe_headers(x, y)
             && safe_overlay(field(x, "options"), field(y, "options"), false)
             && same_container(field(x, "variants"), field(y, "variants"))
-            && members(field(x, "variants")).chain(members(field(y, "variants"))).all(|(k, _)| {
-                safe_overlay(field(field(x, "variants"), k), field(field(y, "variants"), k), false)
-            })
+            && members(field(x, "variants"))
+                .chain(members(field(y, "variants")))
+                .all(|(k, _)| {
+                    safe_overlay(
+                        field(field(x, "variants"), k),
+                        field(field(y, "variants"), k),
+                        false,
+                    )
+                })
             && stable(x, y, &["id"])
             && !field(y, "headers").is_some_and(dynamic)
     })
@@ -1458,13 +1619,18 @@ fn safe_provider(a: &Node, b: &Node) -> bool {
     // An explicit key can be edited at the same destination. Never permit
     // a competing spelling to change which credential is actually selected.
     let key = |opts: Option<&Node>| {
-        (field(opts, "apiKey").is_some(), field(opts, "api_key").is_some())
+        (
+            field(opts, "apiKey").is_some(),
+            field(opts, "api_key").is_some(),
+        )
     };
     let ambiguous = key(y) == (true, true) || key(x) == (true, true);
-    let swapped = matches!((key(x), key(y)),
+    let swapped = matches!(
+        (key(x), key(y)),
         ((true, false), (false, true)) | ((false, true), (true, false))
     );
-    !swapped && !ambiguous
+    !swapped
+        && !ambiguous
         && same_container(x, y)
         && stable(Some(a), Some(b), &protocol)
         && stable(x, y, &route)
@@ -1509,9 +1675,8 @@ fn agent_choice<'a>(root: &'a Node, agent: &str) -> (Option<&'a Node>, Option<&'
             continue;
         }
         if let Some(v) = n.get("model") {
-            model = Some(v).filter(|n| {
-                !n.atom("null") && !n.text().is_some_and(|s| s.trim().is_empty())
-            });
+            model = Some(v)
+                .filter(|n| !n.atom("null") && !n.text().is_some_and(|s| s.trim().is_empty()));
         }
         if let Some(v) = n.get("variant").filter(|n| n.text().is_some()) {
             variant = Some(v).filter(|n| n.text() != Some(""));
@@ -1534,7 +1699,9 @@ fn may_inherit(root: &Node, name: &str, has_top: bool) -> bool {
     {
         return true;
     }
-    agent_choice(root, name).0.is_none_or(|m| model_ref(m).is_err())
+    agent_choice(root, name)
+        .0
+        .is_none_or(|m| model_ref(m).is_err())
 }
 
 fn recipient<'a>(root: &'a Node, agent: &str) -> Result<Option<Recipient<'a>>> {
@@ -1547,9 +1714,16 @@ fn recipient<'a>(root: &'a Node, agent: &str) -> Result<Option<Recipient<'a>>> {
         if explicit.is_none() && variant.is_some_and(dynamic) {
             return Err(PatchError::TrustRequired);
         }
-        return Ok(Some((p, m, explicit.or_else(|| variant.and_then(Node::text)))));
+        return Ok(Some((
+            p,
+            m,
+            explicit.or_else(|| variant.and_then(Node::text)),
+        )));
     }
-    root.get("model").filter(|v| !v.atom("null")).map(model_ref).transpose()
+    root.get("model")
+        .filter(|v| !v.atom("null"))
+        .map(model_ref)
+        .transpose()
 }
 
 fn sends(key: &str) -> bool {
@@ -1592,16 +1766,21 @@ impl Flows {
     }
 
     fn document(&mut self, root: &Node) {
-        self.shared |= ["instructions", "skills"].iter().any(|k| root.get(k).is_some())
+        self.shared |= ["instructions", "skills"]
+            .iter()
+            .any(|k| root.get(k).is_some())
             || members(root.get("command")).any(|(_, n)| n.get("template").is_some());
         for key in ["agent", "mode"] {
             self.layer(root.get(key));
         }
         for (_, p) in members(root.get("provider")) {
-            self.model_data |= has_key(p) || p.get("env").is_some()
+            self.model_data |= has_key(p)
+                || p.get("env").is_some()
                 || field(p.get("options"), "headers").is_some()
                 || members(p.get("models")).any(|(_, m)| {
-                    ["headers", "options", "variants"].iter().any(|k| m.get(k).is_some())
+                    ["headers", "options", "variants"]
+                        .iter()
+                        .any(|k| m.get(k).is_some())
                 });
         }
     }
@@ -1675,24 +1854,33 @@ impl<'a> Catalog<'a> {
         let disabled = filter_list(root.get("disabled_providers"));
         let mut models = BTreeMap::new();
         let mut dynamic_routes = BTreeSet::new();
-        let mut uncertain = ["enabled_providers", "disabled_providers", "proxy"].iter()
+        let mut uncertain = ["enabled_providers", "disabled_providers", "proxy"]
+            .iter()
             .any(|k| root.get(k).is_some_and(dynamic));
         for (id, p) in members(root.get("provider")) {
-            if disabled.contains(id) || (root.get("enabled_providers").is_some() && !allowed.contains(id)) {
+            if disabled.contains(id)
+                || (root.get("enabled_providers").is_some() && !allowed.contains(id))
+            {
                 continue;
             }
             let white = filter_list(p.get("whitelist"));
             let black = filter_list(p.get("blacklist"));
-            uncertain |= ["whitelist", "blacklist"].iter().any(|k| p.get(k).is_some_and(dynamic));
-            if ["api", "npm", "proxy", "env", "headers"].iter().any(|k| p.get(k).is_some_and(dynamic))
-                || ["baseURL", "baseUrl", "base_url", "headers", "proxy"].iter()
+            uncertain |= ["whitelist", "blacklist"]
+                .iter()
+                .any(|k| p.get(k).is_some_and(dynamic));
+            if ["api", "npm", "proxy", "env", "headers"]
+                .iter()
+                .any(|k| p.get(k).is_some_and(dynamic))
+                || ["baseURL", "baseUrl", "base_url", "headers", "proxy"]
+                    .iter()
                     .any(|k| field(p.get("options"), k).is_some_and(dynamic))
             {
                 dynamic_routes.insert(id);
             }
             let mut entries = BTreeMap::new();
             for (name, m) in members(p.get("models")) {
-                if (white.is_empty() || white.contains(name)) && !black.contains(name)
+                if (white.is_empty() || white.contains(name))
+                    && !black.contains(name)
                     && (m.object().is_some() || m.atom("null"))
                     && !m.get("disabled").is_some_and(|v| v.atom("true"))
                 {
@@ -1703,7 +1891,11 @@ impl<'a> Catalog<'a> {
                 models.insert(id, entries);
             }
         }
-        Self { models, uncertain, dynamic_routes }
+        Self {
+            models,
+            uncertain,
+            dynamic_routes,
+        }
     }
 
     fn get(&self, p: &str, m: &str) -> Option<&'a Node> {
@@ -1728,13 +1920,16 @@ fn preserves_masks(a: &Node, b: &Node, name: &str) -> bool {
             && (same(old, new, Scope::Exact)
                 || (old.is_some_and(|m| model_ref(m).is_ok())
                     && new.is_some_and(|m| model_ref(m).is_ok())))
-            && (*layer != "agent" || x.is_some() == y.is_some()
+            && (*layer != "agent"
+                || x.is_some() == y.is_some()
                 || !agent_disabled(agent_node(a, "mode", name)))
     })
 }
 
 fn agent_disabled(n: Option<&Node>) -> bool {
-    field(n, "disable").or_else(|| field(n, "disabled")).is_some_and(|v| v.atom("true"))
+    field(n, "disable")
+        .or_else(|| field(n, "disabled"))
+        .is_some_and(|v| v.atom("true"))
 }
 
 fn stable_choice(a: &Node, b: &Node, name: &str) -> bool {
@@ -1761,8 +1956,12 @@ fn compare_choice(
     let (Some((p, m, v)), Some((q, n, w))) = (a, b) else {
         return Err(PatchError::TrustRequired);
     };
-    if p != q || v != w || old.uncertain || new.uncertain
-        || old.dynamic_routes.contains(p) || new.dynamic_routes.contains(q)
+    if p != q
+        || v != w
+        || old.uncertain
+        || new.uncertain
+        || old.dynamic_routes.contains(p)
+        || new.dynamic_routes.contains(q)
     {
         return Err(PatchError::TrustRequired);
     }
@@ -1771,11 +1970,21 @@ fn compare_choice(
     if m == n {
         return Ok(());
     }
-    *budget = budget.checked_sub(x.span.len() + y.span.len()).ok_or(PatchError::Limit)?;
+    *budget = budget
+        .checked_sub(x.span.len() + y.span.len())
+        .ok_or(PatchError::Limit)?;
     if !stable(Some(x), Some(y), &["id", "headers", "options"])
-        || v.is_some_and(|k| !same(field(x.get("variants"), k), field(y.get("variants"), k), Scope::Exact))
+        || v.is_some_and(|k| {
+            !same(
+                field(x.get("variants"), k),
+                field(y.get("variants"), k),
+                Scope::Exact,
+            )
+        })
         || [x, y].iter().any(|node| {
-            ["headers", "options", "id"].iter().any(|k| node.get(k).is_some_and(dynamic))
+            ["headers", "options", "id"]
+                .iter()
+                .any(|k| node.get(k).is_some_and(dynamic))
         })
     {
         return Err(PatchError::TrustRequired);
@@ -1784,8 +1993,15 @@ fn compare_choice(
 }
 
 fn agent_present(root: &Node, name: &str) -> bool {
-    let mut present = matches!(name, ref_config::DEFAULT_AGENT | "plan" | "general" | "explore"
-        | "ref" | ref_config::COMPACTION_AGENT);
+    let mut present = matches!(
+        name,
+        ref_config::DEFAULT_AGENT
+            | "plan"
+            | "general"
+            | "explore"
+            | "ref"
+            | ref_config::COMPACTION_AGENT
+    );
     for layer in ["mode", "agent"] {
         if let Some(n) = agent_node(root, layer, name).filter(|n| n.object().is_some()) {
             present = !agent_disabled(Some(n));
@@ -1803,7 +2019,8 @@ fn default_agent(root: &Node) -> Result<&str> {
     // A missing named agent might be inherited. A disabled build can fall
     // through to any visible primary. Neither is evidence for a route.
     (name != ref_config::COMPACTION_AGENT && agent_present(root, name))
-        .then_some(name).ok_or(PatchError::TrustRequired)
+        .then_some(name)
+        .ok_or(PatchError::TrustRequired)
 }
 
 // parse prefers a visible non-subagent; ops excludes compaction and takes
@@ -1828,7 +2045,11 @@ fn check_recipients(old: &Document, next: &Document, patch: &Patch) -> Result<()
     flows.document(a);
     flows.document(b);
     flows.patch(patch)?;
-    if !flows.shared && flows.agents.is_empty() && flows.whole_agents.is_empty() && !flows.model_data {
+    if !flows.shared
+        && flows.agents.is_empty()
+        && flows.whole_agents.is_empty()
+        && !flows.model_data
+    {
         return Ok(());
     }
     let x = Catalog::new(a);
@@ -1872,8 +2093,13 @@ fn check_recipients(old: &Document, next: &Document, patch: &Patch) -> Result<()
         names.extend(agent_names(a).chain(agent_names(b)));
         names.insert(ref_config::DEFAULT_AGENT);
         if top_changed {
-            compare_choice(&x, &y, a.get("model").map(model_ref).transpose()?,
-                b.get("model").map(model_ref).transpose()?, &mut budget)?;
+            compare_choice(
+                &x,
+                &y,
+                a.get("model").map(model_ref).transpose()?,
+                b.get("model").map(model_ref).transpose()?,
+                &mut budget,
+            )?;
         } else if first_changed && a.get("model").is_none_or(|n| n.atom("null")) {
             return Err(PatchError::TrustRequired);
         }
@@ -1884,12 +2110,17 @@ fn check_recipients(old: &Document, next: &Document, patch: &Patch) -> Result<()
     for name in names {
         // Hidden targets can still be created by name. Visibility matters
         // separately for the descriptions sent to every spawning agent.
-        if (inherited || !flows.descriptions.is_empty()) && ["mode", "agent"].iter().any(|layer| {
-            let (before, after) = (agent_node(a, layer, name), agent_node(b, layer, name));
-            !stable(before, after, SPAWN)
-                || (inherited && flows.agents.contains(name) && !stable(before, after, &["creatable"]))
-                || (flows.descriptions.contains(name) && !stable(before, after, &["creatable", "hidden"]))
-        }) {
+        if (inherited || !flows.descriptions.is_empty())
+            && ["mode", "agent"].iter().any(|layer| {
+                let (before, after) = (agent_node(a, layer, name), agent_node(b, layer, name));
+                !stable(before, after, SPAWN)
+                    || (inherited
+                        && flows.agents.contains(name)
+                        && !stable(before, after, &["creatable"]))
+                    || (flows.descriptions.contains(name)
+                        && !stable(before, after, &["creatable", "hidden"]))
+            })
+        {
             return Err(PatchError::TrustRequired);
         }
         let changed = !stable_choice(a, b, name);
@@ -1903,7 +2134,9 @@ fn check_recipients(old: &Document, next: &Document, patch: &Patch) -> Result<()
         // parsed once per agent. Bound even unsuccessful selection proofs.
         for root in [a, b] {
             if let Some(model) = root.get("model") {
-                budget = budget.checked_sub(model.span.len()).ok_or(PatchError::Limit)?;
+                budget = budget
+                    .checked_sub(model.span.len())
+                    .ok_or(PatchError::Limit)?;
             }
         }
         let left = recipient(a, name)?;
@@ -1937,11 +2170,22 @@ fn check_recipients(old: &Document, next: &Document, patch: &Patch) -> Result<()
                 return Err(PatchError::TrustRequired);
             }
         }
-        compare_choice(&x, &y, recipient(a, left)?, recipient(b, right)?, &mut budget)?;
+        compare_choice(
+            &x,
+            &y,
+            recipient(a, left)?,
+            recipient(b, right)?,
+            &mut budget,
+        )?;
     }
     if !stable(Some(a), Some(b), &["small_model"]) {
-        compare_choice(&x, &y, a.get("small_model").map(model_ref).transpose()?,
-            b.get("small_model").map(model_ref).transpose()?, &mut budget)?;
+        compare_choice(
+            &x,
+            &y,
+            a.get("small_model").map(model_ref).transpose()?,
+            b.get("small_model").map(model_ref).transpose()?,
+            &mut budget,
+        )?;
     }
     for (name, _) in members(a.get("command")).chain(members(b.get("command"))) {
         let before = field(a.get("command"), name);
@@ -1950,8 +2194,13 @@ fn check_recipients(old: &Document, next: &Document, patch: &Patch) -> Result<()
             return Err(PatchError::TrustRequired);
         }
         if !stable(before, after, &["model"]) {
-            compare_choice(&x, &y, field(before, "model").map(model_ref).transpose()?,
-                field(after, "model").map(model_ref).transpose()?, &mut budget)?;
+            compare_choice(
+                &x,
+                &y,
+                field(before, "model").map(model_ref).transpose()?,
+                field(after, "model").map(model_ref).transpose()?,
+                &mut budget,
+            )?;
         }
     }
     Ok(())
@@ -1966,28 +2215,39 @@ fn safe_service_map(a: Option<&Node>, b: Option<&Node>, mcp: bool) -> bool {
     };
     // Removing an explicit ID can itself re-enable a built-in provider or
     // a command inherited from a different layer. New IDs need fresh trust.
-    old.len() == new.len() && old.iter().all(|(id, member)| {
-        let Some(next) = new.get(id) else { return false };
-        let a = &member.value;
-        let b = &next.value;
-        if same(Some(a), Some(b), Scope::Exact) {
-            return true;
-        }
-        if a.object().is_none() || b.object().is_none() {
-            return false;
-        }
-        if mcp {
-            // PATH, dynamic-library settings etc. are part of execution
-            // identity too. A local command also inherits implicit secrets.
-            let context = [
-                "type", "url", "command", "args", "cwd", "environment", "env", "headers", "enabled",
-            ];
-            stable(Some(a), Some(b), &context)
-                && !context.iter().any(|k| b.get(k).is_some_and(dynamic))
-        } else {
-            safe_provider(a, b)
-        }
-    })
+    old.len() == new.len()
+        && old.iter().all(|(id, member)| {
+            let Some(next) = new.get(id) else {
+                return false;
+            };
+            let a = &member.value;
+            let b = &next.value;
+            if same(Some(a), Some(b), Scope::Exact) {
+                return true;
+            }
+            if a.object().is_none() || b.object().is_none() {
+                return false;
+            }
+            if mcp {
+                // PATH, dynamic-library settings etc. are part of execution
+                // identity too. A local command also inherits implicit secrets.
+                let context = [
+                    "type",
+                    "url",
+                    "command",
+                    "args",
+                    "cwd",
+                    "environment",
+                    "env",
+                    "headers",
+                    "enabled",
+                ];
+                stable(Some(a), Some(b), &context)
+                    && !context.iter().any(|k| b.get(k).is_some_and(dynamic))
+            } else {
+                safe_provider(a, b)
+            }
+        })
 }
 
 pub(crate) fn check_destinations(old: &Document, next: &Document, patch: &Patch) -> Result<()> {
@@ -1998,14 +2258,30 @@ pub(crate) fn check_destinations(old: &Document, next: &Document, patch: &Patch)
     check_overlays(b, patch)?;
     let safe = same(a.get("proxy"), proxy, Scope::Exact)
         && safe_agent_routes(a, b)
-        && stable(Some(a), Some(b), &["enabled_providers", "disabled_providers"])
+        && stable(
+            Some(a),
+            Some(b),
+            &["enabled_providers", "disabled_providers"],
+        )
         && safe_service_map(a.get("provider"), b.get("provider"), false)
         && safe_service_map(a.get("mcp"), b.get("mcp"), true);
     // Even if an endpoint expression itself did not change, its expansion
     // is unknown. Do not combine it with a different credential context.
-    let changed_context = !stable(Some(a), Some(b), &[
-        "provider", "mcp", "model", "small_model", "agent", "mode", "instructions", "skills", "command",
-    ]);
+    let changed_context = !stable(
+        Some(a),
+        Some(b),
+        &[
+            "provider",
+            "mcp",
+            "model",
+            "small_model",
+            "agent",
+            "mode",
+            "instructions",
+            "skills",
+            "command",
+        ],
+    );
     if !safe || (proxy.is_some_and(dynamic) && changed_context) {
         return Err(PatchError::TrustRequired);
     }
@@ -2027,9 +2303,10 @@ fn check_source(old: &Document, next: &Document, patch: &Patch) -> Result<()> {
     check_inputs(&old.root, &next.root)?;
     if let Some(old) = old.root.get("provider").and_then(Node::object) {
         let new = next.root.get("provider");
-        if old.iter().any(|(id, entry)| {
-            has_key(&entry.value) && !field(new, id).is_some_and(has_key)
-        }) {
+        if old
+            .iter()
+            .any(|(id, entry)| has_key(&entry.value) && !field(new, id).is_some_and(has_key))
+        {
             return Err(PatchError::TrustRequired);
         }
     }
@@ -2067,7 +2344,11 @@ impl<'a> Basis<'a> {
             file: &snap.file,
             revision: &snap.revision,
             base: parse(&record.base)?,
-            candidate: record.candidate.as_ref().map(|c| parse(&c.raw)).transpose()?,
+            candidate: record
+                .candidate
+                .as_ref()
+                .map(|c| parse(&c.raw))
+                .transpose()?,
             saved: &record.patch,
         })
     }
@@ -2112,8 +2393,11 @@ impl<'a> Basis<'a> {
                 // Releasing a control pin can change which layers ran in
                 // `prior`. Never lose a still-pinned original blocker.
                 let kept: BTreeSet<_> = retained.0.iter().filter_map(|op| op.id.as_ref()).collect();
-                blocked.extend(shadowed(&previous, latest, self.saved)?.into_iter()
-                    .filter(|id| kept.contains(id)));
+                blocked.extend(
+                    shadowed(&previous, latest, self.saved)?
+                        .into_iter()
+                        .filter(|id| kept.contains(id)),
+                );
             }
             apply_checked(latest, retained, blocked)?
         } else {
@@ -2209,7 +2493,11 @@ impl<'a> Basis<'a> {
         if verified != expected {
             return Err(PatchError::Conflict(Vec::new()));
         }
-        if verified.0.iter().any(|op| op.id.is_none() && matches!(op.action, Action::Remove)) {
+        if verified
+            .0
+            .iter()
+            .any(|op| op.id.is_none() && matches!(op.action, Action::Remove))
+        {
             let visible = apply(&self.base, self.saved)?;
             if verified.0.iter().any(|op| !visible_removal(&visible, op)) {
                 return Err(PatchError::InvalidReset);
@@ -2226,8 +2514,10 @@ impl<'a> Basis<'a> {
 }
 
 fn visible_removal(visible: &Document, op: &Op) -> bool {
-    op.id.is_some() || !matches!(op.action, Action::Remove)
-        || public_removal(&op.path) || visible.root.at(&op.path).is_some()
+    op.id.is_some()
+        || !matches!(op.action, Action::Remove)
+        || public_removal(&op.path)
+        || visible.root.at(&op.path).is_some()
 }
 
 fn group(path: &[String]) -> Vec<String> {
@@ -2253,10 +2543,14 @@ fn select(
     if (ids.is_empty() && paths.is_empty()) || ids.len() > OPS || paths.len() > OPS {
         return Err(PatchError::InvalidReset);
     }
-    let saved: BTreeMap<_, _> = prior.0.iter()
+    let saved: BTreeMap<_, _> = prior
+        .0
+        .iter()
         .filter_map(|op| Some((op.id.as_ref()?, &op.path)))
         .collect();
-    let draft: BTreeSet<_> = pending.0.iter()
+    let draft: BTreeSet<_> = pending
+        .0
+        .iter()
         .filter(|op| op.id.is_none() && visible_removal(visible, op))
         .map(|op| &op.path)
         .collect();
@@ -2280,7 +2574,10 @@ fn select(
     for op in prior.0.iter().chain(&pending.0) {
         let path = group(&op.path);
         if !hits(&targets, &path)
-            && targets.range(path.clone()..).next().is_some_and(|p| p.starts_with(&path))
+            && targets
+                .range(path.clone()..)
+                .next()
+                .is_some_and(|p| p.starts_with(&path))
         {
             return Err(PatchError::InvalidReset);
         }
@@ -2314,7 +2611,11 @@ mod tests {
     }
 
     fn equivalent(actual: &Document, expected: &str) {
-        assert!(same(Some(&actual.root), Some(&doc(expected).root), Scope::Root));
+        assert!(same(
+            Some(&actual.root),
+            Some(&doc(expected).root),
+            Scope::Root
+        ));
     }
 
     fn pins(base: &Document, draft: &Document) -> Patch {
@@ -2326,13 +2627,22 @@ mod tests {
     }
 
     fn basis(base: Document, saved: &Patch, candidate: Option<Document>) -> Basis<'_> {
-        Basis { file: "test.json", revision: "v1", base, candidate, saved }
+        Basis {
+            file: "test.json",
+            revision: "v1",
+            base,
+            candidate,
+            saved,
+        }
     }
 
     fn items(ids: &[&str], paths: &[&[&str]]) -> ResetTarget {
         ResetTarget::Items {
             ids: ids.iter().map(|id| (*id).into()).collect(),
-            draft_paths: paths.iter().map(|p| p.iter().map(|s| (*s).into()).collect()).collect(),
+            draft_paths: paths
+                .iter()
+                .map(|p| p.iter().map(|s| (*s).into()).collect())
+                .collect(),
         }
     }
 
@@ -2351,7 +2661,11 @@ mod tests {
         let patch = pins(&base, &draft);
         let result = apply(&base, &patch).unwrap();
         equivalent(&result, &draft.raw);
-        assert!(result.raw.starts_with("\u{feff}{\r\n  // keep\r\n  \"\\u0061\" : 9007199254740992,"));
+        assert!(
+            result
+                .raw
+                .starts_with("\u{feff}{\r\n  // keep\r\n  \"\\u0061\" : 9007199254740992,")
+        );
         assert!(result.raw.contains("1.00e+3, /* keep */"));
         assert!(result.raw.contains("\\uD83D\\uDE80//\" // tail\r\n,"));
         assert!(result.raw.ends_with("}\r\n"));
@@ -2400,16 +2714,28 @@ mod tests {
         let extra = doc(r#"{"a":9,"other":false}"#);
         let updated = edit(&d, &equal, &extra, &p).unwrap();
         assert_eq!(updated.0.len(), 3);
-        equivalent(&apply(&doc(r#"{"a":10,"k":0}"#), &updated).unwrap(), &extra.raw);
+        equivalent(
+            &apply(&doc(r#"{"a":10,"k":0}"#), &updated).unwrap(),
+            &extra.raw,
+        );
         let basis = basis(d, &p, None);
         let first = basis.preview(&equal, &[], &items(&["op0"], &[])).unwrap();
         assert!(first.raw_text == equal.raw);
         assert_eq!(first.release_ids.len(), 1);
         let (after, _) = basis.propose(&equal, &first.release_ids).unwrap();
         assert_eq!(after.0.len(), 1);
-        let second = basis.preview(&equal, &first.release_ids, &items(&["op1"], &[])).unwrap();
+        let second = basis
+            .preview(&equal, &first.release_ids, &items(&["op1"], &[]))
+            .unwrap();
         assert!(second.raw_text == equal.raw);
-        assert!(basis.propose(&equal, &second.release_ids).unwrap().0.0.is_empty());
+        assert!(
+            basis
+                .propose(&equal, &second.release_ids)
+                .unwrap()
+                .0
+                .0
+                .is_empty()
+        );
         let changed = doc(r#"{"a":7}"#);
         let (re_pinned, _) = basis.propose(&changed, &second.release_ids).unwrap();
         assert_eq!(re_pinned.0.len(), 1);
@@ -2425,7 +2751,10 @@ mod tests {
         assert_eq!(p.0.len(), 3);
         let b2 = doc(r#"{"retry":{"max_delay":2,"respect_headers":true},"model":"p/b","more":3}"#);
         let effective = rebase(&b1, &b2, &p).unwrap();
-        equivalent(&effective, r#"{"retry":{"max_delay":9,"respect_headers":true},"local":false,"more":3}"#);
+        equivalent(
+            &effective,
+            r#"{"retry":{"max_delay":9,"respect_headers":true},"local":false,"more":3}"#,
+        );
         let marks = changes(&b2, &p, &[]);
         assert_eq!(marks[0].kind, ChangeKind::Added);
         assert_eq!(marks[1].kind, ChangeKind::Removed);
@@ -2438,13 +2767,30 @@ mod tests {
         }"#);
         let first = basis.preview(&draft, &[], &items(&["op1"], &[])).unwrap();
         assert!(first.raw_text.contains("// draft"));
-        let second = basis.preview(&doc(&first.raw_text), &first.release_ids, &items(&["op0"], &[])).unwrap();
+        let second = basis
+            .preview(
+                &doc(&first.raw_text),
+                &first.release_ids,
+                &items(&["op0"], &[]),
+            )
+            .unwrap();
         let after = doc(&second.raw_text);
-        equivalent(&after, r#"{"retry":{"max_delay":9,"respect_headers":true},"model":"p/b","more":3,"unsaved":"text"}"#);
-        let redel = doc(r#"{"retry":{"max_delay":9,"respect_headers":true},"more":3,"unsaved":"text"}"#);
+        equivalent(
+            &after,
+            r#"{"retry":{"max_delay":9,"respect_headers":true},"model":"p/b","more":3,"unsaved":"text"}"#,
+        );
+        let redel =
+            doc(r#"{"retry":{"max_delay":9,"respect_headers":true},"more":3,"unsaved":"text"}"#);
         let (saved, _) = basis.propose(&redel, &second.release_ids).unwrap();
-        assert!(saved.0.iter().any(|op| op.path == ["model"] && op.id.is_none()));
-        let all = basis.preview(&after, &second.release_ids, &ResetTarget::All).unwrap();
+        assert!(
+            saved
+                .0
+                .iter()
+                .any(|op| op.path == ["model"] && op.id.is_none())
+        );
+        let all = basis
+            .preview(&after, &second.release_ids, &ResetTarget::All)
+            .unwrap();
         assert!(all.raw_text == basis.base.raw);
         let final_draft = doc(&all.raw_text.replace("\"max_delay\":2", "\"max_delay\":7"));
         let (saved, next) = basis.propose(&final_draft, &all.release_ids).unwrap();
@@ -2459,18 +2805,30 @@ mod tests {
         let p = pins(&b, &d);
         let c = doc(r#"{"a":null,"b":"changed","new":true}"#);
         let blocked = rebase(&b, &c, &p).unwrap_err();
-        assert_eq!(blocked, PatchError::Conflict(vec!["op0".into(), "op1".into()]));
+        assert_eq!(
+            blocked,
+            PatchError::Conflict(vec!["op0".into(), "op1".into()])
+        );
         let basis = basis(b, &p, Some(c));
         let draft = doc(r#"{"a":{"n":9},"b":{"n":8},"old":false,"mine":42}"#);
-        assert!(matches!(basis.propose(&draft, &[]), Err(PatchError::Conflict(_))));
+        assert!(matches!(
+            basis.propose(&draft, &[]),
+            Err(PatchError::Conflict(_))
+        ));
         let incomplete = basis.preview(&draft, &[], &items(&["op0"], &[]));
         assert!(matches!(incomplete, Err(PatchError::Conflict(ids)) if ids.len() == 1));
-        let both = basis.preview(&draft, &[], &items(&["op0", "op1"], &[])).unwrap();
+        let both = basis
+            .preview(&draft, &[], &items(&["op0", "op1"], &[]))
+            .unwrap();
         let result = doc(&both.raw_text);
         equivalent(&result, r#"{"a":null,"b":"changed","new":true,"mine":42}"#);
-        let second = basis.preview(&result, &both.release_ids, &items(&[], &[&["mine"]])).unwrap();
+        let second = basis
+            .preview(&result, &both.release_ids, &items(&[], &[&["mine"]]))
+            .unwrap();
         assert!(second.changes.is_empty());
-        let (saved, effective) = basis.propose(&doc(&second.raw_text), &second.release_ids).unwrap();
+        let (saved, effective) = basis
+            .propose(&doc(&second.raw_text), &second.release_ids)
+            .unwrap();
         assert!(saved.0.is_empty());
         assert!(effective.raw == basis.latest().raw);
     }
@@ -2482,10 +2840,14 @@ mod tests {
         let p = pins(&b, &d);
         let basis = basis(b, &p, None);
         let reverted = doc(r#"{"empty":{"a":1},"created":{"a":2},"s":null}"#);
-        let preview = basis.preview(&reverted, &[], &items(&["op2"], &[])).unwrap();
+        let preview = basis
+            .preview(&reverted, &[], &items(&["op2"], &[]))
+            .unwrap();
         assert_eq!(preview.release_ids.len(), 1);
         let targets = items(&["op0", "op1"], &[]);
-        let reset = basis.preview(&reverted, &preview.release_ids, &targets).unwrap();
+        let reset = basis
+            .preview(&reverted, &preview.release_ids, &targets)
+            .unwrap();
         equivalent(&doc(&reset.raw_text), r#"{"empty":{},"s":null}"#);
         assert!(reset.changes.is_empty());
     }
@@ -2498,7 +2860,10 @@ mod tests {
         let c = doc(r#"{"agent":{"a":{"can_spawn":true}}}"#);
         assert!(matches!(rebase(&b, &c, &p), Err(PatchError::Conflict(_))));
         let deleted = pins(&b, &doc(r#"{"agent":{"a":{}}}"#));
-        assert!(matches!(rebase(&b, &c, &deleted), Err(PatchError::Conflict(_))));
+        assert!(matches!(
+            rebase(&b, &c, &deleted),
+            Err(PatchError::Conflict(_))
+        ));
         let basis = basis(b, &p, Some(c));
         let reset = basis.preview(&d, &[], &items(&["op0"], &[])).unwrap();
         equivalent(&doc(&reset.raw_text), &basis.latest().raw);
@@ -2527,12 +2892,22 @@ mod tests {
             items(&[], &[&["agent", "a", "spawn"]]),
             items(&[], &[&["absent"]]),
         ] {
-            assert!(matches!(basis.preview(&draft, &[], &target), Err(PatchError::InvalidReset)));
+            assert!(matches!(
+                basis.preview(&draft, &[], &target),
+                Err(PatchError::InvalidReset)
+            ));
         }
         let combined = items(&["op0"], &[&["extra", "n"]]);
         let restored = basis.preview(&draft, &[], &combined).unwrap();
-        equivalent(&doc(&restored.raw_text), r#"{"agent":{"a":{"spawn":true}},"list":[2]}"#);
-        for ids in [vec!["op1".into()], vec!["stale".into()], vec!["op0".into(), "op0".into()]] {
+        equivalent(
+            &doc(&restored.raw_text),
+            r#"{"agent":{"a":{"spawn":true}},"list":[2]}"#,
+        );
+        for ids in [
+            vec!["op1".into()],
+            vec!["stale".into()],
+            vec!["op0".into(), "op0".into()],
+        ] {
             assert!(basis.propose(&draft, &ids).is_err());
         }
     }
@@ -2540,7 +2915,9 @@ mod tests {
     #[test]
     fn unsafe_destination() {
         let b = doc(r#"{"provider":{"p":{"api":"https://example.invalid/v1","options":{}}}}"#);
-        let d = doc(r#"{"provider":{"p":{"api":"https://example.invalid/v1","options":{"apiKey":"{env:SYNTHETIC}","custom":false}}}}"#);
+        let d = doc(
+            r#"{"provider":{"p":{"api":"https://example.invalid/v1","options":{"apiKey":"{env:SYNTHETIC}","custom":false}}}}"#,
+        );
         let p = pins(&b, &d);
         check_destinations(&b, &d, &p).unwrap();
         for raw in [
@@ -2554,18 +2931,27 @@ mod tests {
             r#"{"provider":{"p":{"api":"https://example.invalid/v1"}},"k":"{file:never-read}"}"#,
             r#"{}"#,
         ] {
-            assert!(matches!(rebase(&b, &doc(raw), &p), Err(PatchError::TrustRequired)));
+            assert!(matches!(
+                rebase(&b, &doc(raw), &p),
+                Err(PatchError::TrustRequired)
+            ));
         }
         let unsafe_latest = doc(r#"{"provider":{"p":{"api":"other"}}}"#);
         let conflict = basis(b, &p, Some(unsafe_latest));
-        assert!(matches!(conflict.preview(&d, &[], &ResetTarget::All), Err(PatchError::TrustRequired)));
+        assert!(matches!(
+            conflict.preview(&d, &[], &ResetTarget::All),
+            Err(PatchError::TrustRequired)
+        ));
         let mcp = doc(r#"{"mcp":{"x":{"type":"local","command":["tool"],"cwd":"a","env":{}}}}"#);
         for raw in [
             r#"{"mcp":{"x":{"type":"local","command":["tool","arg"],"cwd":"a","env":{}}}}"#,
             r#"{"mcp":{"x":{"type":"local","command":["tool"],"cwd":"b","env":{}}}}"#,
             r#"{"mcp":{"x":{"type":"remote","url":"https://example.invalid"}}}"#,
         ] {
-            assert!(matches!(rebase(&mcp, &doc(raw), &Patch::default()), Err(PatchError::TrustRequired)));
+            assert!(matches!(
+                rebase(&mcp, &doc(raw), &Patch::default()),
+                Err(PatchError::TrustRequired)
+            ));
         }
         assert!(!format!("{p:?}").contains("SYNTHETIC"));
         let keyed = doc(r#"{"provider":{"p":{"options":{"apiKey":"configured"}}}}"#);
@@ -2602,12 +2988,16 @@ mod tests {
     // Prove that the first edit can actually be saved. The store only adds IDs.
     fn saved_pin(base: &Document, draft: &Document, path: &[&str]) -> Patch {
         let (patch, effective) = basis(doc(&base.raw), &Patch::default(), None)
-            .propose(draft, &[]).unwrap();
+            .propose(draft, &[])
+            .unwrap();
         equivalent(&effective, &draft.raw);
         assert_eq!(patch.0.len(), 1);
         let op = &patch.0[0];
         assert_eq!(op.path.as_slice(), path);
-        assert_eq!(matches!(op.action, Action::Remove), draft.root.at(&op.path).is_none());
+        assert_eq!(
+            matches!(op.action, Action::Remove),
+            draft.root.at(&op.path).is_none()
+        );
         let saved = pins(base, draft);
         assert_eq!(op.action, saved.0[0].action);
         saved
@@ -2628,8 +3018,14 @@ mod tests {
         let c = basis(doc(&b.raw), &p, Some(doc(&n.raw)));
         untrusted(b, n, &p);
         let target = items(&["op0"], &[]);
-        assert_eq!(c.preview(&d, &[], &target).unwrap_err(), PatchError::TrustRequired);
-        assert_eq!(c.propose(&doc("{}"), &["op0".into()]).unwrap_err(), PatchError::TrustRequired);
+        assert_eq!(
+            c.preview(&d, &[], &target).unwrap_err(),
+            PatchError::TrustRequired
+        );
+        assert_eq!(
+            c.propose(&doc("{}"), &["op0".into()]).unwrap_err(),
+            PatchError::TrustRequired
+        );
     }
 
     #[test]
@@ -2643,7 +3039,12 @@ mod tests {
         let creator = r#""agent":{"x":{"model":"p/m","spawn":true},"a":{"hidden":true}}"#;
         let child = creator.replace("\"hidden\"", r#""prompt":"SYNTHETIC","hidden""#);
         moved(creator, &child, &creator.replace("p/m", "q/m"), prompt);
-        moved(&creator.replacen("true", "false", 1), &child.replacen("true", "false", 1), creator, prompt);
+        moved(
+            &creator.replacen("true", "false", 1),
+            &child.replacen("true", "false", 1),
+            creator,
+            prompt,
+        );
         let p = pins(&routed(base), &routed(&local));
         rebase(&routed(base), &routed(&base.replace("p/m", "p/z")), &p).unwrap();
         for fixed in [
@@ -2653,11 +3054,17 @@ mod tests {
             let next = fixed.replace(r#""build":{"model":"p/m""#, r#""build":{"model":"q/m""#);
             rebase(&routed(&fixed), &routed(&next), &p).unwrap();
         }
-        let both = pins(&routed(base), &routed(&format!(r#"{local},"retry":{{"max_delay":2}}"#)));
+        let both = pins(
+            &routed(base),
+            &routed(&format!(r#"{local},"retry":{{"max_delay":2}}"#)),
+        );
         let next = routed(&base.replace("p/m", "q/m"));
         let c = basis(routed(base), &both, Some(next));
         for id in ["op0", "op1"] {
-            assert_eq!(c.propose(c.latest(), &[id.into()]).unwrap_err(), PatchError::TrustRequired);
+            assert_eq!(
+                c.propose(c.latest(), &[id.into()]).unwrap_err(),
+                PatchError::TrustRequired
+            );
         }
 
         let top = r#""model":"p/m""#;
@@ -2671,19 +3078,39 @@ mod tests {
             }
         }
         let described = r#""model":"p/m","mode":{"a":{"description":"label"}}"#;
-        for draft in [top, r#""model":"p/m","mode":{}"#, r#""model":"p/m","mode":{"a":{}}"#] {
+        for draft in [
+            top,
+            r#""model":"p/m","mode":{}"#,
+            r#""model":"p/m","mode":{"a":{}}"#,
+        ] {
             let p = pins(&routed(described), &routed(draft));
-            untrusted(routed(described), routed(&described.replace("p/m", "q/m")), &p);
+            untrusted(
+                routed(described),
+                routed(&described.replace("p/m", "q/m")),
+                &p,
+            );
         }
-        let display = routed(&format!(r#"{top},"agent":{{"a":{{"display_description":"label"}}}}"#));
+        let display = routed(&format!(
+            r#"{top},"agent":{{"a":{{"display_description":"label"}}}}"#
+        ));
         rebase(&routed(top), &routed(other), &pins(&routed(top), &display)).unwrap();
         // A whole saved Put may now cover an object (sticky atomic pin).
         for (path, raw) in [
             (vec!["mode".into()], r#"{"a":{"description":"SYNTHETIC"}}"#),
-            (vec!["agent".into(), "a".into()], r#"{"description":"SYNTHETIC"}"#),
+            (
+                vec!["agent".into(), "a".into()],
+                r#"{"description":"SYNTHETIC"}"#,
+            ),
         ] {
-            let p = Patch(vec![Op { id: Some("op0".into()), path, action: Action::Put(raw.into()) }]);
-            assert_eq!(check_source(&routed(top), &routed(other), &p), Err(PatchError::TrustRequired));
+            let p = Patch(vec![Op {
+                id: Some("op0".into()),
+                path,
+                action: Action::Put(raw.into()),
+            }]);
+            assert_eq!(
+                check_source(&routed(top), &routed(other), &p),
+                Err(PatchError::TrustRequired)
+            );
         }
 
         let fallback = r#""model":"p/m","default_agent":"compaction","agent":{"a":{"model":"q/m","hidden":true}}"#;
@@ -2699,9 +3126,16 @@ mod tests {
         let retry = routed(&format!(r#"{fallback},"retry":{{"max_delay":1}}"#));
         rebase(&routed(fallback), &retry, &p).unwrap();
         let prompt_edit = fallback.replace("\"hidden\"", r#""prompt":"SYNTHETIC","hidden""#);
-        basis(routed(fallback), &Patch::default(), None).propose(&routed(&prompt_edit), &[]).unwrap();
+        basis(routed(fallback), &Patch::default(), None)
+            .propose(&routed(&prompt_edit), &[])
+            .unwrap();
         let normal = fallback.replace("compaction", "build");
-        rebase(&routed(&normal), &routed(&normal.replace("true", "false")), &p).unwrap();
+        rebase(
+            &routed(&normal),
+            &routed(&normal.replace("true", "false")),
+            &p,
+        )
+        .unwrap();
     }
 
     #[test]
@@ -2784,9 +3218,16 @@ mod tests {
             let local = doc(&format!("{{{field},{}", &routes[1..]));
             let patch = pins(&doc(routes), &local);
             untrusted(doc(routes), doc(&routes.replace("p/m", "q/m")), &patch);
-            untrusted(doc(routes), doc(&routes.replace("p/m", "p/m#other")), &patch);
+            untrusted(
+                doc(routes),
+                doc(&routes.replace("p/m", "p/m#other")),
+                &patch,
+            );
             rebase(&doc(routes), &doc(&routes.replace("p/m", "p/z")), &patch).unwrap();
-            let sibling = doc(&routes.replace("{\"provider\"", r#"{"agent":{"other":{"model":"q/m"}},"provider""#));
+            let sibling = doc(&routes.replace(
+                "{\"provider\"",
+                r#"{"agent":{"other":{"model":"q/m"}},"provider""#,
+            ));
             rebase(&doc(routes), &sibling, &patch).unwrap();
             let added = routes.replace(r#""m":{},"z":{}"#, r#""z":{}"#);
             untrusted(doc(&added), doc(routes), &patch);
@@ -2798,11 +3239,22 @@ mod tests {
         untrusted(doc(fixed), doc(&fixed.replace("\"a\"", "\"b\"")), &empty);
         let auto = routes.replace(r#","model":"p/m""#, "");
         let first = auto.replace(r#""m":{},"z":{}"#, r#""m":{}"#);
-        let local = doc(&format!(r#"{{"agent":{{"build":{{"prompt":"private"}}}},{}"#, &first[1..]));
+        let local = doc(&format!(
+            r#"{{"agent":{{"build":{{"prompt":"private"}}}},{}"#,
+            &first[1..]
+        ));
         let patch = pins(&doc(&first), &local);
-        untrusted(doc(&first), doc(&first.replacen(r#""m":{}"#, "", 1)), &patch);
+        untrusted(
+            doc(&first),
+            doc(&first.replacen(r#""m":{}"#, "", 1)),
+            &patch,
+        );
         let switch = r#"{"instructions":["a"],"agent":{"build":{"model":"p/m"},"x":{"model":"q/m"}},"default_agent":"build"}"#;
-        untrusted(doc(switch), doc(&switch.replace(":\"build\"", ":\"x\"")), &empty);
+        untrusted(
+            doc(switch),
+            doc(&switch.replace(":\"build\"", ":\"x\"")),
+            &empty,
+        );
         let disabled = r#"{"mode":{"build":{"disable":true}},"agent":{"build":{"model":"p/m","prompt":"SYNTHETIC"}}}"#;
         untrusted(doc(disabled), doc(&disabled.replace("p/m", "q/m")), &empty);
         let filtered = routes.replace(r#""p":{"models""#, r#""p":{"blacklist":["z"],"models""#);
@@ -2812,8 +3264,14 @@ mod tests {
         let local = doc(&explicit.replace("p/m#high", "q/m"));
         let private = doc(&format!(r#"{{"instructions":["a"],{}"#, &explicit[1..]));
         let released = basis(private, &pinned, None);
-        assert!(matches!(released.preview(&local, &[], &ResetTarget::All), Err(PatchError::TrustRequired)));
-        assert!(matches!(released.propose(&local, &["op0".into()]), Err(PatchError::TrustRequired)));
+        assert!(matches!(
+            released.preview(&local, &[], &ResetTarget::All),
+            Err(PatchError::TrustRequired)
+        ));
+        assert!(matches!(
+            released.propose(&local, &["op0".into()]),
+            Err(PatchError::TrustRequired)
+        ));
     }
 
     #[test]
@@ -2827,7 +3285,8 @@ mod tests {
         untrusted(doc(header), doc(&header.replace('1', "1.0")), &empty);
         let key = r#"{"provider":{"p":{"options":{"api_key":"SYNTHETIC"}}}}"#;
         let (_, result) = basis(doc(r#"{"provider":{"p":{}}}"#), &empty, None)
-            .propose(&doc(key), &[]).unwrap();
+            .propose(&doc(key), &[])
+            .unwrap();
         equivalent(&result, key);
         for raw in [
             r#"{"agent":{"a":{"options":{"model":"x"}}}}"#,
@@ -2843,15 +3302,27 @@ mod tests {
             ));
         }
         let model = r#"{"provider":{"p":{"models":{"m":{"variants":{"v":{}}}}}}}"#;
-        untrusted(doc(model), doc(&model.replace(r#""v":{}"#, r#""v":{"extraBody":{"model":"u"}}"#)), &empty);
+        untrusted(
+            doc(model),
+            doc(&model.replace(r#""v":{}"#, r#""v":{"extraBody":{"model":"u"}}"#)),
+            &empty,
+        );
         let cross = r#"{"provider":{"p":{"models":{"m":{"options":{"serviceTier":1}}}}}}"#;
-        let mapped = format!(r#"{{"mode":{{"build":{{"service_tier":2}}}},{}"#, &cross[1..]);
+        let mapped = format!(
+            r#"{{"mode":{{"build":{{"service_tier":2}}}},{}"#,
+            &cross[1..]
+        );
         untrusted(doc(cross), doc(&mapped), &empty);
         let overlay = r#"{"mode":{"x":{"options":{"body":{"note":1}}}}}"#;
-        let both = format!(r#"{{"agent":{{"x":{{"extraBody":{{"note":2}}}}}},{}"#, &overlay[1..]);
+        let both = format!(
+            r#"{{"agent":{{"x":{{"extraBody":{{"note":2}}}}}},{}"#,
+            &overlay[1..]
+        );
         untrusted(doc(overlay), doc(&both), &empty);
         let ordinary = doc(r#"{"agent":{"a":{"options":{"z":1,"a":2}}}}"#);
-        let (patch, result) = basis(doc("{}"), &empty, None).propose(&ordinary, &[]).unwrap();
+        let (patch, result) = basis(doc("{}"), &empty, None)
+            .propose(&ordinary, &[])
+            .unwrap();
         assert_eq!(patch.0.len(), 2);
         assert!(result.raw.contains(r#""z":1,"a":2"#));
     }
@@ -2859,26 +3330,50 @@ mod tests {
     #[test]
     fn shadowed_rules_and_aliases() {
         for (base, local, next) in [
-            (r#"{"tools":{"bash":true}}"#, r#"{"tools":{"bash":false}}"#,
-             r#"{"permission":{"shell":"allow"}}"#),
-            (r#"{}"#, r#"{"permission":{"edit":"deny"}}"#,
-             r#"{"mode":{"a":{"tools":{"patch":true}}}}"#),
-            (r#"{}"#, r#"{"agent":{"a":{"tools":{"bash":false}}}}"#,
-             r#"{"agent":{"a":{"permission":{"b*":"allow"}}}}"#),
-            (r#"{}"#, r#"{"mode":{"a":{"permission":{"*":"deny"}}}}"#,
-             r#"{"agent":{"a":{"permission":{"read":"allow"}}}}"#),
-            (r#"{}"#, r#"{"mode":{"a":{"delay":{"bash":5}}}}"#,
-             r#"{"agent":{"a":{"delay":0}}}"#),
-            (r#"{"mode":{"a":{"spawn":true}}}"#, r#"{"mode":{"a":{"spawn":false}}}"#,
-             r#"{"agent":{"a":{"can_spawn":true}}}"#),
-            (r#"{}"#, r#"{"mode":{"a":{"disabled":true}}}"#,
-             r#"{"agent":{"a":{}}}"#),
+            (
+                r#"{"tools":{"bash":true}}"#,
+                r#"{"tools":{"bash":false}}"#,
+                r#"{"permission":{"shell":"allow"}}"#,
+            ),
+            (
+                r#"{}"#,
+                r#"{"permission":{"edit":"deny"}}"#,
+                r#"{"mode":{"a":{"tools":{"patch":true}}}}"#,
+            ),
+            (
+                r#"{}"#,
+                r#"{"agent":{"a":{"tools":{"bash":false}}}}"#,
+                r#"{"agent":{"a":{"permission":{"b*":"allow"}}}}"#,
+            ),
+            (
+                r#"{}"#,
+                r#"{"mode":{"a":{"permission":{"*":"deny"}}}}"#,
+                r#"{"agent":{"a":{"permission":{"read":"allow"}}}}"#,
+            ),
+            (
+                r#"{}"#,
+                r#"{"mode":{"a":{"delay":{"bash":5}}}}"#,
+                r#"{"agent":{"a":{"delay":0}}}"#,
+            ),
+            (
+                r#"{"mode":{"a":{"spawn":true}}}"#,
+                r#"{"mode":{"a":{"spawn":false}}}"#,
+                r#"{"agent":{"a":{"can_spawn":true}}}"#,
+            ),
+            (
+                r#"{}"#,
+                r#"{"mode":{"a":{"disabled":true}}}"#,
+                r#"{"agent":{"a":{}}}"#,
+            ),
         ] {
             let p = pins(&doc(base), &doc(local));
             let error = rebase(&doc(base), &doc(next), &p).unwrap_err();
             assert_eq!(error, PatchError::Conflict(vec!["op0".into()]));
             let b = basis(doc(base), &p, Some(doc(next)));
-            assert!(matches!(b.propose(&doc(local), &[]), Err(PatchError::Conflict(_))));
+            assert!(matches!(
+                b.propose(&doc(local), &[]),
+                Err(PatchError::Conflict(_))
+            ));
             let reset = b.preview(&doc(local), &[], &items(&["op0"], &[])).unwrap();
             equivalent(&doc(&reset.raw_text), next);
         }
@@ -2892,12 +3387,16 @@ mod tests {
         let p = pins(&b, &d);
         let c = doc(r#"{"agent":{"a":{"can_spawn":true}},"x":null,"permission":{"*":"allow"}}"#);
         let error = rebase(&b, &c, &p).unwrap_err();
-        assert_eq!(error, PatchError::Conflict(vec!["op0".into(), "op1".into(), "op2".into()]));
+        assert_eq!(
+            error,
+            PatchError::Conflict(vec!["op0".into(), "op1".into(), "op2".into()])
+        );
         let b = basis(b, &p, Some(c));
         let left = b.preview(&d, &[], &items(&["op2"], &[])).unwrap_err();
         assert_eq!(left, PatchError::Conflict(vec!["op0".into(), "op1".into()]));
         let fixed = r#"{"agent":{"a":{"permission":{"bash":"allow"}}}}"#;
-        let local = doc(&fixed.replace(r#""permission""#, r#""tools":{"bash":false},"permission""#));
+        let local =
+            doc(&fixed.replace(r#""permission""#, r#""tools":{"bash":false},"permission""#));
         let p = pins(&doc(fixed), &local);
         let other = doc(&fixed.replace(r#""a":"#, r#""b":{"permission":"allow"},"a":"#));
         rebase(&doc(fixed), &other, &p).unwrap();
@@ -2908,28 +3407,66 @@ mod tests {
         let plan = r#"{"mode":{"plan":{"disable":true}},"agent":{"plan":{}}}"#;
         let restored = r#"{"agent":{"plan":{}}}"#;
         for (base, local, next, path) in [
-            ("{}", r#"{"mode":{"a":{"creatable":false}}}"#,
-             r#"{"agent":{"a":{"creatable":true}}}"#, "mode.a.creatable"),
-            (r#"{"agent":{"a":{"spawn":true}}}"#, r#"{"agent":{"a":{}}}"#,
-             r#"{"agent":{"a":{"spawn":true}},"mode":{"a":{"can_spawn":true}}}"#, "agent.a.spawn"),
-            (plan, r#"{"mode":{"plan":{"disable":true}},"agent":{"plan":{}},"permission":{"edit":"deny"}}"#,
-             restored, "permission"),
-            (r#"{"agent":{"a":{}}}"#, r#"{"agent":{"a":{}},"mode":{"a":{"delay":5}}}"#,
-             r#"{"agent":{"a":{}},"mode":{"a":{"disable":true}}}"#, "mode.a.delay"),
-            (r#"{"agent":{"a":{"can_spawn":true}}}"#, r#"{"agent":{"a":{}}}"#,
-             r#"{"mode":{"a":{"spawn":true}}}"#, "agent.a.can_spawn"),
-            ("{}", r#"{"mode":{"a":{"delay":{"bash":5}}}}"#,
-             r#"{"mode":{"a":{"disabled":true}},"agent":{"a":{}}}"#, "mode.a.delay"),
-            (plan, r#"{"mode":{"plan":{"disable":true}},"agent":{"plan":{}},"tools":{"shell":false}}"#,
-             restored, "tools"),
-            (r#"{"mode":{"explore":{"disabled":true}},"permission":{"read":"deny"}}"#,
-             r#"{"mode":{"explore":{"disabled":true}}}"#,
-             r#"{"permission":{"read":"deny"}}"#, "permission"),
-            (r#"{"agent":{"a":{"creatable":true}}}"#, r#"{"agent":{"a":{"creatable":null}}}"#,
-             r#"{"agent":{"a":{"creatable":true}},"mode":{"a":{"creatable":true}}}"#, "agent.a.creatable"),
-            (r#"{"mode":{"a":{"disable":true,"delay":{"bash":0}}},"agent":{"a":{}}}"#,
-             r#"{"mode":{"a":{"disable":true,"delay":{"bash":0}}},"agent":{"a":{}},"delay":{"bash":5}}"#,
-             r#"{"mode":{"a":{"delay":{"bash":0}}},"agent":{"a":{}}}"#, "delay"),
+            (
+                "{}",
+                r#"{"mode":{"a":{"creatable":false}}}"#,
+                r#"{"agent":{"a":{"creatable":true}}}"#,
+                "mode.a.creatable",
+            ),
+            (
+                r#"{"agent":{"a":{"spawn":true}}}"#,
+                r#"{"agent":{"a":{}}}"#,
+                r#"{"agent":{"a":{"spawn":true}},"mode":{"a":{"can_spawn":true}}}"#,
+                "agent.a.spawn",
+            ),
+            (
+                plan,
+                r#"{"mode":{"plan":{"disable":true}},"agent":{"plan":{}},"permission":{"edit":"deny"}}"#,
+                restored,
+                "permission",
+            ),
+            (
+                r#"{"agent":{"a":{}}}"#,
+                r#"{"agent":{"a":{}},"mode":{"a":{"delay":5}}}"#,
+                r#"{"agent":{"a":{}},"mode":{"a":{"disable":true}}}"#,
+                "mode.a.delay",
+            ),
+            (
+                r#"{"agent":{"a":{"can_spawn":true}}}"#,
+                r#"{"agent":{"a":{}}}"#,
+                r#"{"mode":{"a":{"spawn":true}}}"#,
+                "agent.a.can_spawn",
+            ),
+            (
+                "{}",
+                r#"{"mode":{"a":{"delay":{"bash":5}}}}"#,
+                r#"{"mode":{"a":{"disabled":true}},"agent":{"a":{}}}"#,
+                "mode.a.delay",
+            ),
+            (
+                plan,
+                r#"{"mode":{"plan":{"disable":true}},"agent":{"plan":{}},"tools":{"shell":false}}"#,
+                restored,
+                "tools",
+            ),
+            (
+                r#"{"mode":{"explore":{"disabled":true}},"permission":{"read":"deny"}}"#,
+                r#"{"mode":{"explore":{"disabled":true}}}"#,
+                r#"{"permission":{"read":"deny"}}"#,
+                "permission",
+            ),
+            (
+                r#"{"agent":{"a":{"creatable":true}}}"#,
+                r#"{"agent":{"a":{"creatable":null}}}"#,
+                r#"{"agent":{"a":{"creatable":true}},"mode":{"a":{"creatable":true}}}"#,
+                "agent.a.creatable",
+            ),
+            (
+                r#"{"mode":{"a":{"disable":true,"delay":{"bash":0}}},"agent":{"a":{}}}"#,
+                r#"{"mode":{"a":{"disable":true,"delay":{"bash":0}}},"agent":{"a":{}},"delay":{"bash":5}}"#,
+                r#"{"mode":{"a":{"delay":{"bash":0}}},"agent":{"a":{}}}"#,
+                "delay",
+            ),
         ] {
             let (b, d, n) = (doc(base), doc(local), doc(next));
             let p = saved_pin(&b, &d, &path.split('.').collect::<Vec<_>>());
@@ -2942,7 +3479,9 @@ mod tests {
                 let reset = c.preview(&d, &[], &target).unwrap();
                 assert_eq!(reset.raw_text, next);
                 assert_eq!(reset.release_ids, ["op0"]);
-                let (patch, result) = c.propose(&doc(&reset.raw_text), &reset.release_ids).unwrap();
+                let (patch, result) = c
+                    .propose(&doc(&reset.raw_text), &reset.release_ids)
+                    .unwrap();
                 assert!(patch.0.is_empty());
                 assert_eq!(result.raw, next);
             }
@@ -2956,20 +3495,33 @@ mod tests {
         let c = basis(b, &parent, None);
         let (p, _) = c.propose(&d, &[]).unwrap();
         assert_eq!(p.0[0].path, ["mode", "a"]);
-        assert_eq!(rebase(&c.base, &n, &p).unwrap_err(), PatchError::Conflict(vec!["op0".into()]));
+        assert_eq!(
+            rebase(&c.base, &n, &p).unwrap_err(),
+            PatchError::Conflict(vec!["op0".into()])
+        );
 
         let b = doc(r#"{"agent":{"b":{"spawn":true}},"x":{"v":1}}"#);
-        let d = doc(r#"{"agent":{"b":{"spawn":false}},"mode":{"a":{"creatable":false}},"retry":{"max_delay":2},"x":{"v":2}}"#);
+        let d = doc(
+            r#"{"agent":{"b":{"spawn":false}},"mode":{"a":{"creatable":false}},"retry":{"max_delay":2},"x":{"v":2}}"#,
+        );
         let n = doc(r#"{"agent":{"b":{"can_spawn":true},"a":{"creatable":true}},"x":null}"#);
         let p = pins(&b, &d);
         let all = PatchError::Conflict(vec!["op0".into(), "op1".into(), "op3".into()]);
         assert_eq!(rebase(&b, &n, &p).unwrap_err(), all);
         let c = basis(b, &p, Some(n));
         assert_eq!(c.propose(c.latest(), &["op2".into()]).unwrap_err(), all);
-        assert_eq!(c.propose(&d, &["bad".into()]).unwrap_err(), PatchError::InvalidReset);
-        assert_eq!(c.preview(&d, &[], &items(&["op0", "op3"], &[])).unwrap_err(),
-            PatchError::Conflict(vec!["op1".into()]));
-        let reset = c.preview(&d, &[], &items(&["op0", "op1", "op3"], &[])).unwrap();
+        assert_eq!(
+            c.propose(&d, &["bad".into()]).unwrap_err(),
+            PatchError::InvalidReset
+        );
+        assert_eq!(
+            c.preview(&d, &[], &items(&["op0", "op3"], &[]))
+                .unwrap_err(),
+            PatchError::Conflict(vec!["op1".into()])
+        );
+        let reset = c
+            .preview(&d, &[], &items(&["op0", "op1", "op3"], &[]))
+            .unwrap();
         assert_eq!(reset.changes.len(), 1);
         assert_eq!(reset.changes[0].id.as_deref(), Some("op2"));
 
@@ -2980,25 +3532,52 @@ mod tests {
         let n = doc(r#"{"mode":{"a":{"disabled":true}},"agent":{"a":{"disable":true}}}"#);
         let p = pins(&b, &d);
         let c = basis(b, &p, Some(n));
-        assert_eq!(c.propose(c.latest(), &["op0".into()]).unwrap_err(),
-            PatchError::Conflict(vec!["op1".into()]));
+        assert_eq!(
+            c.propose(c.latest(), &["op0".into()]).unwrap_err(),
+            PatchError::Conflict(vec!["op1".into()])
+        );
 
         for (base, local, next) in [
-            (plan, r#"{"mode":{"plan":{"disable":true}},"agent":{"plan":{}},"tools":{"read":false}}"#, restored),
-            ("{}", r#"{"mode":{"a":{"creatable":false}}}"#, r#"{"agent":{"b":{"creatable":true}}}"#),
-            ("{}", r#"{"mode":{"a":{"delay":{"bash":5}}}}"#,
-             r#"{"mode":{"a":{"disable":false}},"agent":{"a":{"delay":{"shell":0}}}}"#),
-            ("{}", r#"{"mode":{"a":{"delay":5}}}"#,
-             r#"{"mode":{"a":{"disable":null,"disabled":true}}}"#),
-            ("{}", r#"{"mode":{"a":{"permission":{"edit":"deny"}}}}"#,
-             r#"{"mode":{"a":{"disable":true}},"agent":{"a":{}}}"#),
-            (r#"{"mode":{"a":{"disable":true,"delay":{"bash":0}}}}"#,
-             r#"{"mode":{"a":{"disable":true,"delay":{"bash":0}}},"delay":{"shell":5}}"#,
-             r#"{"mode":{"a":{"delay":{"bash":0}}}}"#),
-            (r#"{"agent":{"a":{"spawn":true}}}"#, r#"{"agent":{"a":{"can_spawn":false}}}"#,
-             r#"{"agent":{"a":{"spawn":true}},"mode":{"a":{"can_spawn":true}}}"#),
-            (r#"{"agent":{"a":{"creatable":false}}}"#, r#"{"agent":{"a":{"creatable":false}},"mode":{"a":{"creatable":false}}}"#,
-             r#"{"agent":{"a":{"creatable":false,"display_description":"label"}}}"#),
+            (
+                plan,
+                r#"{"mode":{"plan":{"disable":true}},"agent":{"plan":{}},"tools":{"read":false}}"#,
+                restored,
+            ),
+            (
+                "{}",
+                r#"{"mode":{"a":{"creatable":false}}}"#,
+                r#"{"agent":{"b":{"creatable":true}}}"#,
+            ),
+            (
+                "{}",
+                r#"{"mode":{"a":{"delay":{"bash":5}}}}"#,
+                r#"{"mode":{"a":{"disable":false}},"agent":{"a":{"delay":{"shell":0}}}}"#,
+            ),
+            (
+                "{}",
+                r#"{"mode":{"a":{"delay":5}}}"#,
+                r#"{"mode":{"a":{"disable":null,"disabled":true}}}"#,
+            ),
+            (
+                "{}",
+                r#"{"mode":{"a":{"permission":{"edit":"deny"}}}}"#,
+                r#"{"mode":{"a":{"disable":true}},"agent":{"a":{}}}"#,
+            ),
+            (
+                r#"{"mode":{"a":{"disable":true,"delay":{"bash":0}}}}"#,
+                r#"{"mode":{"a":{"disable":true,"delay":{"bash":0}}},"delay":{"shell":5}}"#,
+                r#"{"mode":{"a":{"delay":{"bash":0}}}}"#,
+            ),
+            (
+                r#"{"agent":{"a":{"spawn":true}}}"#,
+                r#"{"agent":{"a":{"can_spawn":false}}}"#,
+                r#"{"agent":{"a":{"spawn":true}},"mode":{"a":{"can_spawn":true}}}"#,
+            ),
+            (
+                r#"{"agent":{"a":{"creatable":false}}}"#,
+                r#"{"agent":{"a":{"creatable":false}},"mode":{"a":{"creatable":false}}}"#,
+                r#"{"agent":{"a":{"creatable":false,"display_description":"label"}}}"#,
+            ),
         ] {
             let p = pins(&doc(base), &doc(local));
             rebase(&doc(base), &doc(next), &p).unwrap();
@@ -3009,10 +3588,17 @@ mod tests {
     fn numeric_runtime_domains() {
         let raw = r#"{"mcp":{"x":{"timeout":1000.0}},"provider":{"p":{"options":{"chunkTimeout":1000.0},"models":{"m":{"limit":{"context":1000.0}}}}},"unknown":1.00e3}"#;
         let draft = doc(&raw.replace("1000.0", "1000").replace("1.00e3", "1000"));
-        let (p, e) = basis(doc(raw), &Patch::default(), None).propose(&draft, &[]).unwrap();
+        let (p, e) = basis(doc(raw), &Patch::default(), None)
+            .propose(&draft, &[])
+            .unwrap();
         assert_eq!(p.0.len(), 3);
         assert!(e.raw.contains("1.00e3") && !e.raw.contains("1000.0"));
-        assert_eq!(pins(&doc(r#"{"x":0.10000000000000001}"#), &doc(r#"{"x":0.1}"#)).0.len(), 1);
+        assert_eq!(
+            pins(&doc(r#"{"x":0.10000000000000001}"#), &doc(r#"{"x":0.1}"#))
+                .0
+                .len(),
+            1
+        );
     }
 
     #[test]
@@ -3041,7 +3627,11 @@ mod tests {
         let b = doc(r#"{"s":{"SYNTHETIC":0},"x":1}"#);
         let local = doc(r#"{"x":2}"#);
         let p = pins(&b, &local);
-        assert!(!serde_json::to_string(&changes(&b, &p, &[])).unwrap().contains("SYNTHETIC"));
+        assert!(
+            !serde_json::to_string(&changes(&b, &p, &[]))
+                .unwrap()
+                .contains("SYNTHETIC")
+        );
         let b = basis(b, &p, None);
         let draft = doc(r#"{"s":{},"x":2}"#);
         for target in [items(&["op1"], &[]), items(&[], &[&["s", "SYNTHETIC"]])] {
@@ -3052,9 +3642,14 @@ mod tests {
         let restore = b.preview(&draft, &[], &items(&["op0"], &[])).unwrap();
         assert!(restore.raw_text.contains("SYNTHETIC"));
         let hidden = b.preview(&local, &[], &items(&["op1"], &[])).unwrap();
-        assert!(!serde_json::to_string(&hidden).unwrap().contains("SYNTHETIC"));
+        assert!(
+            !serde_json::to_string(&hidden)
+                .unwrap()
+                .contains("SYNTHETIC")
+        );
         let visible = basis(doc(r#"{"s":{"a":1},"x":1}"#), &Patch::default(), None)
-            .preview(&draft, &[], &items(&[], &[&["x"]])).unwrap();
+            .preview(&draft, &[], &items(&[], &[&["x"]]))
+            .unwrap();
         assert_eq!(visible.changes[0].path, ["s", "a"]);
     }
 
@@ -3065,11 +3660,20 @@ mod tests {
         }
         let too_deep = format!("{{\"k\":{}0{}}}", "[".repeat(DEPTH), "]".repeat(DEPTH));
         assert!(matches!(parse(&too_deep), Err(PatchError::Limit)));
-        assert!(matches!(parse(&" ".repeat(BYTES + 1)), Err(PatchError::Limit)));
+        assert!(matches!(
+            parse(&" ".repeat(BYTES + 1)),
+            Err(PatchError::Limit)
+        ));
         let b = doc("{}");
-        let many = (0..=OPS).map(|i| format!("\"k{i}\":1")).collect::<Vec<_>>().join(",");
+        let many = (0..=OPS)
+            .map(|i| format!("\"k{i}\":1"))
+            .collect::<Vec<_>>()
+            .join(",");
         let d = doc(&format!("{{{many}}}"));
-        assert!(matches!(edit(&b, &b, &d, &Patch::default()), Err(PatchError::Limit)));
+        assert!(matches!(
+            edit(&b, &b, &d, &Patch::default()),
+            Err(PatchError::Limit)
+        ));
         // The raw document fits but serialized Put quotes do not.
         let text = "\\\"".repeat(BYTES / 3);
         let escaped = doc(&format!("{{\"k\":\"{text}\"}}"));

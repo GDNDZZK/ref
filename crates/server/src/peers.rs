@@ -536,7 +536,10 @@ fn peer_message(from: &Arc<Session>, text: &str) -> Message {
 /// Exclusive host helper. Both sessions must be current and delivery permitted;
 /// this legacy tuple has no rejection value. Tools use `try_deliver` instead.
 pub fn deliver(
-    hub: &Arc<Hub>, from: &Arc<Session>, target: &Arc<Session>, text: &str,
+    hub: &Arc<Hub>,
+    from: &Arc<Session>,
+    target: &Arc<Session>,
+    text: &str,
 ) -> (String, bool) {
     let msg = peer_message(from, text);
     let id = msg.id.clone();
@@ -579,8 +582,13 @@ impl Receipt {
 /// The caller holds its edit ticket. No lock on a connection, the registry
 /// or the message ledger may be held while acquiring the two sessions.
 fn try_deliver(
-    hub: &Arc<Hub>, from: &Arc<Session>, target: &Arc<Session>, msg: Option<Message>,
-    text: Option<&str>, report: bool, goal: Option<GoalPlan>,
+    hub: &Arc<Hub>,
+    from: &Arc<Session>,
+    target: &Arc<Session>,
+    msg: Option<Message>,
+    text: Option<&str>,
+    report: bool,
+    goal: Option<GoalPlan>,
 ) -> Result<Receipt, String> {
     const REJECTED: &str = "Message was not accepted.";
     let preview = text.map(|t| preview(t, PREVIEW_CHARS));
@@ -595,27 +603,37 @@ fn try_deliver(
     };
     let caller = sender.as_deref().unwrap_or(&st);
     for (session, state) in [(from, caller), (target, &*st)] {
-        if crate::api::editable(hub, session, state).is_err() || state.handoff_queue.is_some()
+        if crate::api::editable(hub, session, state).is_err()
+            || state.handoff_queue.is_some()
             || state.writable_from().is_none()
         {
             return Err(REJECTED.into());
         }
     }
     if let Some(plan) = &goal
-        && (st.info.goal != plan.before || st.info.agent != plan.agent || !Arc::ptr_eq(&plan.cfg, &st.cfg))
+        && (st.info.goal != plan.before
+            || st.info.agent != plan.agent
+            || !Arc::ptr_eq(&plan.cfg, &st.cfg))
     {
         return Err(REJECTED.into());
     }
     let accepted = if let Some(msg) = msg {
-        let (MessageSource::Peer { from_id, from_name, .. } | MessageSource::Spawn { from_id, from_name }) = &msg.source else {
+        let (MessageSource::Peer {
+            from_id, from_name, ..
+        }
+        | MessageSource::Spawn { from_id, from_name }) = &msg.source
+        else {
             return Err(REJECTED.into());
         };
         if *from_id != from.id || *from_name != caller.info.name {
             return Err(REJECTED.into());
         }
         let record = preview.map(|preview| PeerRecord {
-            from_id: from.id.clone(), to_id: target.id.clone(), to_name: st.info.name.clone(),
-            time: ref_proto::now_ms(), preview,
+            from_id: from.id.clone(),
+            to_id: target.id.clone(),
+            to_name: st.info.name.clone(),
+            time: ref_proto::now_ms(),
+            preview,
         });
         let id = msg.id.clone();
         let accepted = crate::engine::submit_peer_locked(hub, target, &mut st, msg, record)?;
@@ -630,7 +648,9 @@ fn try_deliver(
     let changed = goal.is_some() || accepted.is_some();
     if let Some(plan) = goal {
         st.info.goal = plan.next;
-        if st.info.goal.is_some() { st.force_persist = true; }
+        if st.info.goal.is_some() {
+            st.force_persist = true;
+        }
         hub.emit_info(&st);
     }
     let sent = accepted.map(|(id, accepted)| {
@@ -639,7 +659,11 @@ fn try_deliver(
         (id, queued)
     });
     let save_unconfirmed = changed && !crate::ops::persist_locked(hub, target, &st, false);
-    Ok(Receipt { info: st.info.clone(), sent, save_unconfirmed })
+    Ok(Receipt {
+        info: st.info.clone(),
+        sent,
+        save_unconfirmed,
+    })
 }
 
 #[cfg(test)]
@@ -651,13 +675,25 @@ async fn rejected_peer_does_not_report_or_record() {
     let from = Session::new(info, vec![], Default::default(), false, false);
     hub.insert_session(from.clone());
     let send = |target: &Arc<Session>| {
-        try_deliver(&hub, &from, target, Some(peer_message(&from, "fixture")), Some("fixture"), true, None)
+        try_deliver(
+            &hub,
+            &from,
+            target,
+            Some(peer_message(&from, "fixture")),
+            Some("fixture"),
+            true,
+            None,
+        )
     };
-    let owner = hub.begin_delete(&a.id).unwrap_or_else(|_| panic!("reserve"));
+    let owner = hub
+        .begin_delete(&a.id)
+        .unwrap_or_else(|_| panic!("reserve"));
     assert!(send(&a).is_err());
     drop(owner);
     crate::ops::close_session(&hub, &a).await;
-    let b = crate::ops::get_or_load(&hub, &a.id).await.unwrap_or_else(|_| panic!("load"));
+    let b = crate::ops::get_or_load(&hub, &a.id)
+        .await
+        .unwrap_or_else(|_| panic!("load"));
     assert!(send(&a).is_err());
     assert!(!from.lock().reported && lock(&hub.peer_msgs).is_empty());
     assert!(crate::engine::start_custom_run(&hub, &b, |_, _, _| async {}).is_ok());
@@ -679,7 +715,15 @@ fn send_message(hub: &Arc<Hub>, s: &Arc<Session>, input: &Value) -> Result<ToolO
         return Err(format!("Error: message exceeds {MAX_MESSAGE_BYTES} bytes."));
     }
     let target = resolve(hub, to, Some(&s.id))?;
-    let receipt = try_deliver(hub, s, &target, Some(peer_message(s, text)), Some(text), true, None)?;
+    let receipt = try_deliver(
+        hub,
+        s,
+        &target,
+        Some(peer_message(s, text)),
+        Some(text),
+        true,
+        None,
+    )?;
     let (id, queued) = receipt.sent.as_ref().expect("sent message");
     let name = &receipt.info.name;
     let mut out = format!("Delivered to \"{name}\" ({}). Message id {id}.", target.id);
@@ -1093,7 +1137,12 @@ fn plan_resume_goal(
             crate::goal::check_read_permissions(&target_cfg, &target_agent, &added)?;
         }
     }
-    Ok(Some(GoalPlan { cfg: target_cfg, agent: target_agent, before: current, next }))
+    Ok(Some(GoalPlan {
+        cfg: target_cfg,
+        agent: target_agent,
+        before: current,
+        next,
+    }))
 }
 
 async fn resume_session(
@@ -1157,17 +1206,25 @@ async fn resume_session(
         .map_err(|_| "Session may have resumed; check it before retrying.")?;
     let info = &receipt.info;
     let mut out = if was_live {
-        format!("Session \"{}\" (id {}) is already live (status: {}).",
-            info.name, target.id, status_word(&info.status))
+        format!(
+            "Session \"{}\" (id {}) is already live (status: {}).",
+            info.name,
+            target.id,
+            status_word(&info.status)
+        )
     } else {
-        format!("Resumed session \"{}\" (id {}) (agent {}, cwd {}).",
-            info.name, target.id, info.agent, info.cwd)
+        format!(
+            "Resumed session \"{}\" (id {}) (agent {}, cwd {}).",
+            info.name, target.id, info.agent, info.cwd
+        )
     };
     if changed {
         out.push_str(" Updated goal.");
     }
     let bound_files = files_requested.then(|| {
-        info.goal.as_ref().map_or_else(Vec::new, |g| g.files.clone())
+        info.goal
+            .as_ref()
+            .map_or_else(Vec::new, |g| g.files.clone())
     });
     let meta = if let Some((msg_id, queued)) = &receipt.sent {
         out.push_str(&format!(" Delivered prompt (message id {msg_id})."));

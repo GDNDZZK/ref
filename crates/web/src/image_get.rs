@@ -305,7 +305,9 @@ impl Tunnel {
             return Ok(());
         };
         // All members joined under this lock with the same representation.
-        let existing = members.first().and_then(|key| self.member(&candidate.object, key));
+        let existing = members
+            .first()
+            .and_then(|key| self.member(&candidate.object, key));
         let compatible = existing.is_some_and(|old| {
             candidate.stable && old.same_representation(candidate) && old.etag == candidate.etag
         });
@@ -331,7 +333,10 @@ impl Tunnel {
         }
         self.objects.get(object)?.iter().find_map(|key| {
             let grant = self.member(object, key)?;
-            if grant.resource.is_some_and(|variant| !variant.allows(self.readonly)) {
+            if grant
+                .resource
+                .is_some_and(|variant| !variant.allows(self.readonly))
+            {
                 return None;
             }
             let (bytes, expires) = grant.lease.as_ref()?;
@@ -403,9 +408,9 @@ impl ImageStore {
         let matches = |key: &Key| predicate(&key.sid, &key.mid, key.part);
         if let Some(tunnel) = self.tunnels.lock().unwrap().get_mut(&scope.0) {
             tunnel.entries.retain(|key, _| !matches(key));
-            tunnel.objects.retain(|_, members| {
-                retain_members(members, |key| !matches(key))
-            });
+            tunnel
+                .objects
+                .retain(|_, members| retain_members(members, |key| !matches(key)));
             tunnel.codes.retain(|_, code| !matches(&code.key));
         }
     }
@@ -631,7 +636,10 @@ impl ImageStore {
             lease: None,
         };
         let renew = !request.retry
-            && entry.version.as_ref().is_some_and(|old| old.same_representation(&candidate));
+            && entry
+                .version
+                .as_ref()
+                .is_some_and(|old| old.same_representation(&candidate));
         if !renew {
             tunnel.check_object(&candidate)?;
         }
@@ -646,10 +654,13 @@ impl ImageStore {
         entry.committed = generation.order;
         if !renew && let Some(old) = entry.version.take() {
             unlink(&mut tunnel.objects, &old.object, &generation.key);
-            tunnel.codes.retain(|_, code| !Arc::ptr_eq(&code.key, &generation.key));
+            tunnel
+                .codes
+                .retain(|_, code| !Arc::ptr_eq(&code.key, &generation.key));
         }
         let version = entry.version.get_or_insert_with(|| {
-            tunnel.objects
+            tunnel
+                .objects
                 .entry(candidate.object.clone())
                 .or_default()
                 .push(generation.key.clone());
@@ -952,20 +963,34 @@ mod tests {
         assert_eq!(decoded_size(&encoded, true).unwrap(), 20 * MIB);
         encoded.pop();
         encoded.push('A');
-        assert!(matches!(decoded_size(&encoded, true), Err(ImageError::Limit)));
         assert!(matches!(
-            store.prepare_data(&req, "image/png", &encoded, Some(ResourceVariant::OriginalV1)),
+            decoded_size(&encoded, true),
+            Err(ImageError::Limit)
+        ));
+        assert!(matches!(
+            store.prepare_data(
+                &req,
+                "image/png",
+                &encoded,
+                Some(ResourceVariant::OriginalV1)
+            ),
             Err(ImageError::Limit)
         ));
         drop(encoded);
         let mut encoded = "A".repeat(64 * MIB);
         assert_eq!(decoded_size(&encoded, false).unwrap(), 48 * MIB);
         encoded.push_str("AA==");
-        assert!(matches!(decoded_size(&encoded, false), Err(ImageError::Limit)));
+        assert!(matches!(
+            decoded_size(&encoded, false),
+            Err(ImageError::Limit)
+        ));
     }
 
     fn available(budget: &Budget) -> (usize, usize) {
-        (budget.objects.available_permits(), budget.bytes.available_permits())
+        (
+            budget.objects.available_permits(),
+            budget.bytes.available_permits(),
+        )
     }
 
     fn rolled_back(store: &ImageStore, req: &PendingImage, image: ImageData, error: ImageError) {
@@ -976,11 +1001,17 @@ mod tests {
                 available(&t.budget),
                 available(&store.budget),
                 (t.entries.len(), t.codes.len(), t.objects.len()),
-                (store.keys.available_permits(), store.codes.available_permits()),
+                (
+                    store.keys.available_permits(),
+                    store.codes.available_permits(),
+                ),
             )
         };
         let before = balance();
-        assert_eq!(store.prepare(req, image).err().unwrap().code(), error.code());
+        assert_eq!(
+            store.prepare(req, image).err().unwrap().code(),
+            error.code()
+        );
         assert_eq!(balance(), before);
     }
 
@@ -1058,13 +1089,23 @@ mod tests {
         for i in 1..=4 {
             let scope = store.open(ORIGIN.into(), false);
             for part in 0..128 {
-                store.prepare(&request(&store, &scope, part), png()).unwrap();
+                store
+                    .prepare(&request(&store, &scope, part), png())
+                    .unwrap();
             }
-            rolled_back(&store, &request(&store, &scope, 128), png(), ImageError::Busy);
+            rolled_back(
+                &store,
+                &request(&store, &scope, 128),
+                png(),
+                ImageError::Busy,
+            );
             store.prune(Instant::now());
             let local = available(&store.tunnels.lock().unwrap()[&scope.0].budget);
             assert_eq!(local, (0, 96 * MIB - 128 * PNG.len()));
-            assert_eq!(available(&store.budget), (512 - i * 128, 256 * MIB - i * 128 * PNG.len()));
+            assert_eq!(
+                available(&store.budget),
+                (512 - i * 128, 256 * MIB - i * 128 * PNG.len())
+            );
             scopes.push(scope);
         }
         let first = &scopes[0];
@@ -1105,7 +1146,10 @@ mod tests {
             let scope = store.open(ORIGIN.into(), false);
             let req = request(&store, &scope, 0);
             for size in [48 * MIB, (mib - 48) * MIB - PNG.len()] {
-                let local = store.tunnels.lock().unwrap()[&scope.0].budget.reserve(size).unwrap();
+                let local = store.tunnels.lock().unwrap()[&scope.0]
+                    .budget
+                    .reserve(size)
+                    .unwrap();
                 charges.push((local, store.budget.reserve(size).unwrap()));
             }
             let pool = if mib == 96 {
@@ -1138,7 +1182,10 @@ mod tests {
         store.prepare(&next, png()).unwrap();
         let late = request(&store, &spare, 1);
         store.close(&spare);
-        assert!(matches!(store.prepare(&late, png()), Err(ImageError::Unbound)));
+        assert!(matches!(
+            store.prepare(&late, png()),
+            Err(ImageError::Unbound)
+        ));
         assert_eq!(available(&store.budget), remaining);
         for scope in scopes {
             store.close(&scope);
@@ -1167,14 +1214,23 @@ mod tests {
         };
         let original = request(&store, &full, 0);
         let copy = request(&store, &observer, 0);
-        assert!(matches!(issue(&original, ObserverV1), Err(ImageError::ReadOnly)));
-        assert!(matches!(issue(&copy, OriginalV1), Err(ImageError::ReadOnly)));
+        assert!(matches!(
+            issue(&original, ObserverV1),
+            Err(ImageError::ReadOnly)
+        ));
+        assert!(matches!(
+            issue(&copy, OriginalV1),
+            Err(ImageError::ReadOnly)
+        ));
         let md = image_request(&store, &full, 0, Some(&"a".repeat(64)));
         assert!(matches!(issue(&md, OriginalV1), Err(ImageError::Invalid)));
         for (id, part) in [("mid:g:0", None), ("mid:0:1", Some(0))] {
             let mut wrong = request(&store, &full, 0);
             wrong.generation = store.generation(&full, "sid", id, "mid", part).unwrap();
-            assert!(matches!(issue(&wrong, OriginalV1), Err(ImageError::Invalid)));
+            assert!(matches!(
+                issue(&wrong, OriginalV1),
+                Err(ImageError::Invalid)
+            ));
         }
 
         let a = issue(&original, OriginalV1).unwrap();
@@ -1207,13 +1263,20 @@ mod tests {
         let next = |sid: &str| PendingImage {
             id: 1,
             scope: scope.clone(),
-            generation: store.generation(&scope, sid, "mid:0:0", "mid", Some(0)).unwrap(),
+            generation: store
+                .generation(&scope, sid, "mid:0:0", "mid", Some(0))
+                .unwrap(),
             markdown: false,
             retry: false,
             deadline: Instant::now() + Duration::from_secs(60),
         };
         let issue = |req: &PendingImage| {
-            store.prepare_data(req, "image/png", &png().data, Some(ResourceVariant::OriginalV1))
+            store.prepare_data(
+                req,
+                "image/png",
+                &png().data,
+                Some(ResourceVariant::OriginalV1),
+            )
         };
         let first = issue(&next("a")).unwrap();
         let a = issue(&next("a")).unwrap();
@@ -1284,14 +1347,20 @@ mod tests {
             let tunnels = store.tunnels.lock().unwrap();
             let t = &tunnels[&scope.0];
             assert!(grant(t, &other).etag == tag);
-            assert!(t.redeem(&a.object, ORIGIN, &cookie, Instant::now()).is_some());
+            assert!(
+                t.redeem(&a.object, ORIGIN, &cookie, Instant::now())
+                    .is_some()
+            );
         }
         store.deny_resource(&next("b").generation);
         {
             let mut tunnels = store.tunnels.lock().unwrap();
             let t = tunnels.get_mut(&scope.0).unwrap();
             assert!(t.bind(&other.bind, ORIGIN, Instant::now()).is_none());
-            assert!(t.redeem(&a.object, ORIGIN, &cookie, Instant::now()).is_none());
+            assert!(
+                t.redeem(&a.object, ORIGIN, &cookie, Instant::now())
+                    .is_none()
+            );
             assert!(t.objects.is_empty() && t.codes.is_empty());
             assert_eq!(available(&t.budget), (127, 96 * MIB - PNG.len()));
         }
@@ -1311,7 +1380,14 @@ mod tests {
             let t = tunnels.get_mut(&scope.0).unwrap();
             assert!(!grant(t, &random).stable);
             let key = &t.objects[&a.object][0];
-            t.entries.get_mut(key).unwrap().version.as_mut().unwrap().etag.clear();
+            t.entries
+                .get_mut(key)
+                .unwrap()
+                .version
+                .as_mut()
+                .unwrap()
+                .etag
+                .clear();
         }
         let before = available(&store.budget);
         assert!(matches!(issue(&next("b")), Err(ImageError::Invalid)));
@@ -1369,7 +1445,10 @@ mod tests {
                 t.prune(edge(forget));
                 assert_eq!(t.objects.contains_key(&second.object), before);
                 assert_eq!(available(&t.budget), (128, 96 * MIB));
-                assert_eq!(store.keys.available_permits(), if before { 4095 } else { 4096 });
+                assert_eq!(
+                    store.keys.available_permits(),
+                    if before { 4095 } else { 4096 }
+                );
                 tag
             };
             let fresh = issue();
@@ -1422,9 +1501,8 @@ mod tests {
 
         let old: [u8; 32] = Sha256::digest(cookie).into();
         let now = expires - Duration::from_nanos(1) + delta;
-        let valid = |t: &Tunnel, digest: &[u8; 32]| {
-            t.redeem(&fresh.object, ORIGIN, digest, now).is_some()
-        };
+        let valid =
+            |t: &Tunnel, digest: &[u8; 32]| t.redeem(&fresh.object, ORIGIN, digest, now).is_some();
         assert_eq!(valid(t, &old), now < expires);
         assert!(t.cookie.is_some());
         let rebound = t.bind(&fresh.bind, ORIGIN, now).unwrap();
@@ -1468,7 +1546,11 @@ mod tests {
             let tunnels = store.tunnels.lock().unwrap();
             let t = &tunnels[&scope.0];
             let g = grant(t, &link);
-            (g.lease.as_ref().unwrap().1, g.forget_at, t.cookie.as_ref().unwrap().expires)
+            (
+                g.lease.as_ref().unwrap().1,
+                g.forget_at,
+                t.cookie.as_ref().unwrap().expires,
+            )
         };
         let original = deadlines();
         let get = |conditional: bool| {
@@ -1607,7 +1689,10 @@ mod tests {
         }
         for stale in [&newer, &late, &denied] {
             assert!(!store.current(&stale.generation));
-            assert!(matches!(store.prepare(stale, png()), Err(ImageError::Unbound)));
+            assert!(matches!(
+                store.prepare(stale, png()),
+                Err(ImageError::Unbound)
+            ));
         }
         assert!(store.current(&other_part.generation));
         assert!(store.current(&other_digest.generation));

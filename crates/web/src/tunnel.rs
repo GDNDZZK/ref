@@ -112,8 +112,7 @@ pub async fn ws_handler(State(state): State<Arc<AppState>>, req: Request) -> Res
         .and_then(|(origin, host)| Some((origin.to_str().ok()?, host.to_str().ok()?)))
         .filter(|(origin, host)| origin_matches_host(origin, host, state.hosts.tls()))
         .filter(|_| {
-            headers.get_all(ORIGIN).iter().count() == 1
-                && headers.get_all(HOST).iter().count() == 1
+            headers.get_all(ORIGIN).iter().count() == 1 && headers.get_all(HOST).iter().count() == 1
         })
         .map(|(origin, _)| origin.to_owned());
     let Some(origin) = origin else {
@@ -726,7 +725,9 @@ async fn upstream_reply(
     heart: &mut PumpHeart,
     message: UpMessage,
 ) -> Result<Option<UpMessage>, Ended> {
-    let dispatch = images.begin_response(message).map_err(|_| Ended::BadFrame)?;
+    let dispatch = images
+        .begin_response(message)
+        .map_err(|_| Ended::BadFrame)?;
     match dispatch {
         Dispatch::Done(reply) => Ok(reply),
         Dispatch::Inspect {
@@ -1002,7 +1003,10 @@ fn to_browser(sealer: &mut Sealer, message: UpMessage) -> Option<UpMessage> {
 
 fn close_code_and_reason(close: UpCloseFrame) -> (u16, String) {
     match u16::from(close.code) {
-        CLOSE_BAD_MESSAGE | CLOSE_KEY_REJECTED | CLOSE_HANDSHAKE_TIMEOUT | CLOSE_UPSTREAM_LIMIT
+        CLOSE_BAD_MESSAGE
+        | CLOSE_KEY_REJECTED
+        | CLOSE_HANDSHAKE_TIMEOUT
+        | CLOSE_UPSTREAM_LIMIT
         | CLOSE_BUSY => (
             CLOSE_BACKEND_UNAVAILABLE,
             REASON_BACKEND_UNAVAILABLE.to_owned(),
@@ -1266,7 +1270,10 @@ mod tests {
             WriteStop::TimedOut.writing_upstream(),
             Ended::UpstreamClosed(None)
         ));
-        assert!(matches!(WriteStop::Io.writing_browser(), Ended::BrowserClosed));
+        assert!(matches!(
+            WriteStop::Io.writing_browser(),
+            Ended::BrowserClosed
+        ));
     }
 
     type TestPipe = tokio::io::Join<tokio::io::DuplexStream, tokio::io::DuplexStream>;
@@ -1429,7 +1436,10 @@ mod tests {
             let answer = json!({
                 "kind":"response", "id":rpc["id"], "ok":true, "result":result
             });
-            backend.send(UpMessage::text(answer.to_string())).await.unwrap();
+            backend
+                .send(UpMessage::text(answer.to_string()))
+                .await
+                .unwrap();
             reply = sealed_reply(page, opener).await;
             assert_eq!(reply["ok"], true);
         }
@@ -1690,7 +1700,10 @@ mod tests {
     // Block inside the worker, then cancel its waiter, not the worker itself.
     async fn detach_seal(state: &AppState) -> oneshot::Sender<()> {
         let (mut page, mut browser) = stage_sockets().await;
-        let (mut sealer, _) = state.key.root().server_channel(&[1; NONCE_LEN], &[2; NONCE_LEN]);
+        let (mut sealer, _) = state
+            .key
+            .root()
+            .server_channel(&[1; NONCE_LEN], &[2; NONCE_LEN]);
         let (started, waiting) = oneshot::channel();
         let (release, resume) = oneshot::channel();
         let work = slow(move || {
@@ -1921,7 +1934,11 @@ mod tests {
         // before attempting to kill or reap, even if the child exited first.
         let collect = async {
             tokio::try_join!(
-                async { capped(stdout, limit).await.map_err(|e| ("stdout", e.kind())) },
+                async {
+                    capped(stdout, limit)
+                        .await
+                        .map_err(|e| ("stdout", e.kind()))
+                },
                 async {
                     capped(stderr, REPORT_LIMIT)
                         .await
@@ -2092,7 +2109,10 @@ mod tests {
         // Abort only cancels the waiter, not the holding worker.
         assert!(SLOW_WORK.available_permits() < 2);
         release.send(()).unwrap();
-        let permits = timeout(WAIT, SLOW_WORK.acquire_many(2)).await.unwrap().unwrap();
+        let permits = timeout(WAIT, SLOW_WORK.acquire_many(2))
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(SLOW_WORK.available_permits(), 0);
         drop(permits);
     }
