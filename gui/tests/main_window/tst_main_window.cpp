@@ -12402,7 +12402,10 @@ void TestMainWindow::splitLocalScrollDoesNotMoveGrid()
 		const qreal top = s.offset(view);
 		s.wheel(s.center(view), 120);
 		s.wheel(s.center(view), -120);
-		QTRY_VERIFY(s.offset(view) > top && !scroller->property("wheeling").toBool());
+		const qreal pending = scroller->property("wheelRemaining").toReal();
+		QTRY_VERIFY2(s.offset(view) > top && !scroller->property("wheeling").toBool(),
+		             qPrintable(u"top=%1 initialDelta=%2 contentY=%3 wheeling=%4"_s.arg(top).arg(pending).arg(s.offset(view))
+		                            .arg(scroller->property("wheeling").toString())));
 		s.pixels(view, -10000);
 		QTRY_VERIFY(view->property("atYEnd").toBool());
 		const qreal end = s.offset(view);
@@ -12419,6 +12422,7 @@ void TestMainWindow::splitLocalScrollDoesNotMoveGrid()
 	QVERIFY(view);
 	QTRY_VERIFY(s.inside(view, s.pane) && view->property("contentHeight").toReal() > view->height());
 	checkWheel(view);
+	QVERIFY(!QTest::currentTestFailed());
 	const QPoint start = view->mapToScene(QPointF(8, 12)).toPoint();
 	QTest::mousePress(s.window, Qt::LeftButton, Qt::NoModifier, start);
 	QTest::mouseMove(s.window, start + QPoint(60, 0));
@@ -12426,16 +12430,23 @@ void TestMainWindow::splitLocalScrollDoesNotMoveGrid()
 	QVERIFY(!s.editor->property("selectedText").toString().isEmpty());
 	checkGrid();
 
-	s.queue(9);
-	auto* queue = findByTypePrefix(findByTypePrefix(s.composer, "QueueStrip"), "QQuickListView");
+	constexpr int queued = 9;
+	s.queue(queued);
+	auto* strip = findByTypePrefix(s.composer, "QueueStrip");
+	auto* queue = findByTypePrefix(strip, "QQuickListView");
 	QVERIFY(queue);
 	QTRY_VERIFY(s.inside(queue, s.pane) && !s.dock->property("scrollable").toBool());
+	// QueueRow animates independently of the strip. An empty range is also atYBeginning.
+	QTRY_COMPARE(queue->property("contentHeight").toReal(), queued * strip->property("queueRowHeight").toReal());
+	QTRY_VERIFY(queue->property("interactive").toBool());
 	checkWheel(queue);
+	QVERIFY(!QTest::currentTestFailed());
 	s.queue(0);
 	s.session->composer()->clearDraft();
 	s.ask(u"routing"_s);
 	QTRY_VERIFY(!s.dock->property("scrollable").toBool() && s.choices->height() > 50);
 	checkWheel(s.choices);
+	QVERIFY(!QTest::currentTestFailed());
 	const std::unique_ptr<QPointingDevice> screen(QTest::createTouchDevice());
 	// Qt Quick coalesces touch updates until the next frame, even across timer ticks.
 	const auto moveTouch = [&](QPoint point) {
