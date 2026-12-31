@@ -11095,6 +11095,11 @@ void TestMainWindow::sessionRowCloseButtonOnRow2KeepsRow1PinAndStatusStationary(
 	f.stub.setSession(u"ses_b"_s, sesB);
 	f.stub.broadcastSessions();
 	QTRY_COMPARE(f.workspace->sessions()->rowCount(), 2);
+	// MainFixture already has two rows. Apply the pin before creating the ListView,
+	// or its move transition can slide A out from under the stationary pointer.
+	QTRY_COMPARE(f.workspace->sessions()->pinnedCount(), 1);
+	QCOMPARE(f.workspace->sessions()->indexOf(u"ses_a"_s), 0);
+	QVERIFY(f.workspace->sessions()->isPinnedAt(0));
 
 	QQmlEngine engine;
 	QSignalSpy warningSpy(&engine, &QQmlEngine::warnings);
