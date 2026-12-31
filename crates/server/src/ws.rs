@@ -2,8 +2,7 @@
 
 use crate::hub::{Conn, Hub, PreviewPermits};
 use crate::util::lock;
-use futures_util::stream::SplitStream;
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{FutureExt, SinkExt, Stream, StreamExt};
 use ref_proto::{ClientFrame, InstanceInfo, Request, RestoreOffer, ServerFrame};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -328,7 +327,7 @@ where
 async fn read_loop(
     hub: &Arc<Hub>,
     conn: &Arc<Conn>,
-    mut source: SplitStream<WebSocketStream<TcpStream>>,
+    mut source: impl Stream<Item = tokio_tungstenite::tungstenite::Result<WsMsg>> + Unpin,
     auth: &Auth,
     query_role: Option<AccessRole>,
 ) {
@@ -413,15 +412,28 @@ async fn read_loop(
             }
             continue;
         }
-        // Protect both sampling and enqueue so a stale reply cannot follow a close.
-        let _directory = if matches!(&frame.req, Request::ListSessions) {
-            Some(hub.directory_guard().await)
-        } else {
-            None
+        // Keep subscription changes, directory sampling and reply enqueue together.
+        let _directory = match &frame.req {
+            Request::ListSessions if is_control(conn) => {
+                // --status reports an unknown count rather than timing out on a batch.
+                let Some(guard) = hub.directory_guard().now_or_never() else {
+                    let busy = "Session directory busy. Please retry.".into();
+                    send_rpc_result(conn, frame.id, Err(busy), None);
+                    continue;
+                };
+                Some(guard)
+            }
+            Request::ListSessions | Request::WatchAll { .. } => Some(hub.directory_guard().await),
+            _ => None,
         };
         let res = crate::api::handle(hub, conn, frame.req).await;
         send_rpc_result(conn, frame.id, res, None);
     }
+}
+
+fn is_control(conn: &Conn) -> bool {
+    let st = conn.lock();
+    !st.readonly && st.client == CONTROL_CLIENT
 }
 
 #[cfg(test)]
@@ -520,10 +532,8 @@ async fn handle_hello(
     } else {
         hub.effective_cwd(&cwd)
     };
-    let _directory = hub.directory_guard().await;
     {
         let mut st = conn.lock();
-        st.hello = true;
         st.readonly = readonly;
         st.frontend = is_frontend;
         st.cwd = cwd.clone();
@@ -539,8 +549,9 @@ async fn handle_hello(
         hub.frontend_joined();
     }
     tracing::info!(conn = conn.id, client = label, version, readonly, "hello");
-    if let Some(id) = frame.id {
-        hub.last_open.send_with_offer(|offer| {
+    let control = is_control(conn);
+    hub.last_open.send_with_offer(|offer| {
+        if let Some(id) = frame.id {
             conn.send(ServerFrame::Response {
                 id,
                 ok: true,
@@ -548,11 +559,15 @@ async fn handle_hello(
                 error: None,
                 code: None,
             });
-        });
-    }
-    conn.send(ServerFrame::Sessions {
-        sessions: hub.infos(),
+        }
+        // Don't admit broadcasts before the Hello reply. The CLI requests its own list.
+        let mut st = conn.lock();
+        st.hello = true;
+        st.initial_directory_pending = !control;
     });
+    if !control {
+        hub.send_initial_directory(conn);
+    }
     true
 }
 
@@ -712,7 +727,7 @@ mod tests {
     use crate::api::attach_socket;
     use crate::session::{self, same_handoff_message};
     use rusqlite::{Connection, types::Value as SqlValue};
-    use futures_util::{FutureExt, poll};
+    use futures_util::poll;
     use std::panic::AssertUnwindSafe;
     use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
     use tokio::time::timeout;
@@ -1271,6 +1286,110 @@ mod tests {
             }
             panic!("missing ping");
         }).await.expect("ping timeout")
+    }
+
+    // Ready input lets one poll distinguish a directory wait from socket latency.
+    async fn read_requests(hub: &Arc<Hub>, conn: &Arc<Conn>, requests: Vec<Request>) {
+        let frames = requests.into_iter().enumerate().map(|(i, req)| {
+            let frame = ClientFrame { id: Some(i as u64 + 1), req };
+            Ok(WsMsg::text(serde_json::to_string(&frame).unwrap()))
+        });
+        read_loop(hub, conn, futures_util::stream::iter(frames), &Auth::default(), None).await;
+    }
+
+    fn hello(client: &str, version: u32) -> Request {
+        Request::Hello {
+            client: client.into(), version, cwd: String::new(), token: None, notify: vec![],
+            client_pid: None, relaunch_args: None, client_cwd: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn frozen_directory_does_not_block_control() {
+        for version in [ref_proto::PROTOCOL_VERSION, ref_proto::PROTOCOL_VERSION + 1] {
+            let (hub, _) = fixture(false).await;
+            let c = hub.add_conn();
+            let _batch = hub.close_batch().await;
+            let requests = vec![hello(CONTROL_CLIENT, version), Request::ListSessions, Request::Shutdown];
+            let mut reader = std::pin::pin!(read_requests(&hub, &c, requests));
+            assert!(poll!(&mut reader).is_ready());
+            assert!(hub.shutdown.is_cancelled() && !c.lock().frontend);
+            assert!(matches!(c.out.drain().as_slice(), [
+                ServerFrame::Response { id: 1, ok: true, .. },
+                ServerFrame::Response { id: 2, ok: false, result, error: Some(_), .. },
+                ServerFrame::Response { id: 3, ok: true, .. },
+            ] if result.is_null()));
+        }
+    }
+
+    #[tokio::test]
+    async fn frozen_directory_defers_only_the_initial_sessions() {
+        let (hub, s) = fixture(false).await;
+        let c = hub.add_conn();
+        let mut batch = hub.close_batch().await;
+        let requests = vec![hello("ref-web", ref_proto::PROTOCOL_VERSION), Request::Ping];
+        let mut reader = std::pin::pin!(read_requests(&hub, &c, requests));
+        assert!(poll!(&mut reader).is_ready());
+        assert!(matches!(c.out.drain().as_slice(), [
+            ServerFrame::Response { id: 1, ok: true, .. },
+            ServerFrame::Response { id: 2, ok: true, .. },
+        ]));
+
+        let edit = hub.update.session_edit().unwrap();
+        crate::ops::close_in_batch(&hub, &s, &edit, Some(&mut batch)).await.unwrap();
+        drop(batch);
+        let frames = c.out.drain();
+        let mut lists = frames.iter().filter(|f| matches!(f, ServerFrame::Sessions { .. }));
+        assert!(matches!(lists.next(), Some(ServerFrame::Sessions { sessions }) if sessions.is_empty()));
+        assert!(lists.next().is_none());
+
+        // A no-op batch won't publish on drop. Only the newcomer needs the unchanged list.
+        let batch = hub.close_batch().await;
+        let newcomer = hub.add_conn();
+        let frame = ClientFrame { id: None, req: hello("ref-web", ref_proto::PROTOCOL_VERSION) };
+        assert!(handle_hello(&hub, &newcomer, &Auth::default(), Some(AccessRole::Observer), frame).await);
+        assert!(newcomer.out.drain().is_empty());
+        drop(batch);
+        timeout(SESSION_STOP_WAIT, newcomer.out.notify.notified()).await.unwrap();
+        assert!(matches!(newcomer.out.drain().as_slice(), [ServerFrame::Sessions { sessions }] if sessions.is_empty()));
+        assert!(c.out.drain().is_empty());
+    }
+
+    #[tokio::test]
+    async fn frozen_directory_serializes_subscriptions_and_replies() {
+        for req in [
+            Request::WatchAll { enabled: true },
+            Request::WatchAll { enabled: false },
+            Request::ListSessions,
+        ] {
+            let (hub, s) = fixture(false).await;
+            let c = hub.add_conn();
+            let before = matches!(req, Request::WatchAll { enabled: false });
+            let after = matches!(req, Request::WatchAll { enabled: true });
+            c.lock().hello = true;
+            c.lock().watch_all = before;
+            let mut batch = hub.close_batch().await;
+            let mut reader = std::pin::pin!(read_requests(&hub, &c, vec![req]));
+            assert!(poll!(&mut reader).is_pending());
+            assert_eq!(c.lock().watch_all, before);
+            assert!(c.out.drain().is_empty());
+
+            let edit = hub.update.session_edit().unwrap();
+            crate::ops::close_in_batch(&hub, &s, &edit, Some(&mut batch)).await.unwrap();
+            drop(batch);
+            timeout(SESSION_STOP_WAIT, reader).await.unwrap();
+            assert_eq!(c.lock().watch_all, after);
+            let frames = c.out.drain();
+            let mut events = frames.iter().filter(|f| matches!(f, ServerFrame::Sessions { .. }
+                | ServerFrame::Event { event: ref_proto::SessionEvent::Closed, .. } | ServerFrame::Response { .. }));
+            assert!(matches!(events.next(), Some(ServerFrame::Sessions { sessions }) if sessions.is_empty()));
+            if before {
+                assert!(matches!(events.next(), Some(ServerFrame::Event { session_id, .. }) if *session_id == s.id));
+            }
+            assert!(matches!(events.next(), Some(ServerFrame::Response { id: 1, ok: true, result, .. })
+                if result["sessions"] == json!([])));
+            assert!(events.next().is_none());
+        }
     }
 
     #[tokio::test]

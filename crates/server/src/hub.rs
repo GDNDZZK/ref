@@ -464,6 +464,7 @@ impl OutQueue {
 #[derive(Default)]
 pub struct ConnState {
     pub hello: bool,
+    pub(crate) initial_directory_pending: bool,
     /// Counts for the idle timeout (false for `ref-server --status/--stop` control clients).
     pub frontend: bool,
     /// True for read-only observer connections (enforces allowlist and skips non-observer broadcasts).
@@ -1111,6 +1112,18 @@ impl Hub {
         self.directory.lock().await
     }
 
+    pub(crate) fn send_initial_directory(&self, conn: &Conn) {
+        let Ok(_directory) = self.directory.try_lock() else {
+            // Even a batch with no retirements must eventually deliver the first list.
+            self.mark_dirty();
+            return;
+        };
+        // A broadcast since Hello may already have delivered it.
+        if std::mem::take(&mut conn.lock().initial_directory_pending) {
+            conn.send(ServerFrame::Sessions { sessions: self.infos() });
+        }
+    }
+
     pub(crate) async fn close_batch(&self) -> CloseBatch<'_> {
         CloseBatch { hub: self, directory: self.directory.lock().await, closed: Vec::new() }
     }
@@ -1417,15 +1430,17 @@ impl Directory {
         // Sample the generation first: a concurrent install must not hide a later removal.
         let epoch = lock(&hub.sessions).live_epoch.clone();
         let sessions = hub.infos();
-        if let Some((previous, infos)) = &self.last
-            && Arc::ptr_eq(previous, &epoch) && *infos == sessions
-        {
-            return;
-        }
+        let unchanged = self.last.as_ref().is_some_and(|(previous, infos)| {
+            Arc::ptr_eq(previous, &epoch) && *infos == sessions
+        });
         for c in hub.conns() {
-            if c.lock().hello {
-                c.send(ServerFrame::Sessions { sessions: sessions.clone() });
+            let mut st = c.lock();
+            if !st.hello || (unchanged && !st.initial_directory_pending) {
+                continue;
             }
+            st.initial_directory_pending = false;
+            drop(st);
+            c.send(ServerFrame::Sessions { sessions: sessions.clone() });
         }
         self.last = Some((epoch, sessions));
     }
