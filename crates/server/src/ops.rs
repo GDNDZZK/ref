@@ -2520,11 +2520,11 @@ pub(crate) mod tests {
                 assert!(cut == Staged && counts() == [0, 2, 1, 1, 2, 1] && rows == initial
                     && committed.at() <= cleaned.at() && cleaned.at() <= binding.at(), "ordered rejected C");
             } else {
-                // On this parent same-batch C is the sole execution. A future
-                // non-coalescible rewrite must instead commit B and C separately,
-                // not merely run two ordinary saves or skip a staged B.
-                let writes = 2 - skip;
-                assert!(counts() == [skip, 1, writes, writes, writes, 0] && matches_rows(&rows, &c)
+                // Only same-batch B is skipped. Each executed SaveLive starts once,
+                // including C when B was already staged.
+                let skipped = usize::from(cut != Staged);
+                let writes = 2 - skipped;
+                assert!(counts() == [skipped, writes, writes, writes, writes, 0] && matches_rows(&rows, &c)
                     && rows[1..3] == seed[1..] && rows[3][..3] == initial[3][..3]
                     && (skip == 0 || rows == initial), "ordered committed C");
             }

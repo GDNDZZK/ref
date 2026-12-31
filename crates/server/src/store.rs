@@ -13,6 +13,7 @@
 //! Legacy JSON files (`<data_dir>/sessions/<id>.json`) are imported once on startup; the
 //! directory is then renamed to `sessions.imported`.
 
+use crate::agent_switch::Rewrite;
 use crate::attachments::{self, Depot};
 use crate::update::resume::Claimed;
 use ref_proto::{Message, SessionInfo, compute_layout_meta};
@@ -133,8 +134,8 @@ pub(crate) struct SessionQuery {
 enum Cmd {
     Save(Box<Persisted>),
     Load(String, Reply<Persisted>),
-    SaveLive(Box<Persisted>, Arc<TextBase>),
-    SaveChecked(Box<Persisted>, Arc<TextBase>, Reply<SaveResult>),
+    SaveLive(Box<Persisted>, Arc<TextBase>, Vec<Rewrite>),
+    SaveChecked(Box<Persisted>, Arc<TextBase>, Vec<Rewrite>, Reply<SaveResult>),
     CheckTextSave(Arc<TextBase>, Reply<()>),
     CheckDelete(String, Reply<()>),
     CheckStash(String, Reply<()>),
@@ -388,7 +389,9 @@ impl Store {
     }
 
     pub(crate) fn save_live(&self, p: Persisted, base: Arc<TextBase>) -> bool {
-        if !base.bind(&p.info.id) || self.tx.send(Cmd::SaveLive(Box::new(p), base.clone())).is_err() {
+        if !base.bind(&p.info.id)
+            || self.tx.send(Cmd::SaveLive(Box::new(p), base.clone(), base.take_switches())).is_err()
+        {
             base.mark_conflict();
             tracing::warn!("session save unavailable");
             return false;
@@ -401,7 +404,7 @@ impl Store {
         let sid = p.info.id.clone();
         let (reply, rx) = mpsc::channel();
         if !base.bind(&p.info.id)
-            || self.tx.send(Cmd::SaveChecked(Box::new(p), base.clone(), reply)).is_err()
+            || self.tx.send(Cmd::SaveChecked(Box::new(p), base.clone(), base.take_switches(), reply)).is_err()
         {
             base.mark_conflict();
             return Err(conflict().0);
@@ -924,6 +927,8 @@ pub(crate) struct TextBase {
     floor: u64,
     frozen_ids: FrozenIds,
     state: Mutex<TextState>,
+    // Session-side only: transfer edits to the next snapshot under the session lock.
+    switches: Mutex<Vec<Rewrite>>,
     sid: std::sync::OnceLock<String>,
     last: Mutex<Option<LastSave>>,
     failed: AtomicBool,
@@ -958,11 +963,20 @@ impl TextBase {
         }
         Arc::new(Self {
             floor, frozen_ids, state: Mutex::new(state), failed: AtomicBool::new(false),
+            switches: Mutex::new(Vec::new()),
             sid, last: Mutex::new(None),
             notice: tokio::sync::watch::channel(false).0,
             #[cfg(test)]
             w3_close: std::sync::OnceLock::new(),
         })
+    }
+
+    pub(crate) fn record_switch(&self, edit: Rewrite) {
+        crate::util::lock(&self.switches).push(edit);
+    }
+
+    fn take_switches(&self) -> Vec<Rewrite> {
+        std::mem::take(&mut *crate::util::lock(&self.switches))
     }
 
     // Never wait on the DB thread's state mutex from a session lock.
@@ -1347,7 +1361,7 @@ fn db_thread(data_dir: &Path, path: &Path, rx: mpsc::Receiver<Cmd>, needs_check:
         }
         let skip = superseded_saves(&batch);
         #[cfg(test)]
-        if let [_, Cmd::SaveLive(p, a), Cmd::SaveLive(q, b), Cmd::SaveChecked(_, c, _)] = &batch[..]
+        if let [_, Cmd::SaveLive(p, a, _), Cmd::SaveLive(q, b, _), Cmd::SaveChecked(_, c, _, _)] = &batch[..]
             && Arc::ptr_eq(a, b) && Arc::ptr_eq(a, c) && p.window_start_seq > 0
             && q.window_start_seq == 0 && !skip.iter().any(|&s| s)
         {
@@ -1361,13 +1375,13 @@ fn db_thread(data_dir: &Path, path: &Path, rx: mpsc::Receiver<Cmd>, needs_check:
             match c {
                 Cmd::Save(_) | Cmd::SaveLive(..) if skip => {
                     #[cfg(test)]
-                    if let Cmd::SaveLive(p, _) = &c { hit(path, &p.info.id, P::LiveSkipped); }
+                    if let Cmd::SaveLive(p, ..) = &c { hit(path, &p.info.id, P::LiveSkipped); }
                 }
                 cmd @ (Cmd::Save(_) | Cmd::SaveLive(..) | Cmd::SaveChecked(..)) => {
-                    let (p, base, reply) = match cmd {
-                        Cmd::Save(p) => (p, None, None),
-                        Cmd::SaveLive(p, base) => (p, Some(base), None),
-                        Cmd::SaveChecked(p, base, r) => (p, Some(base), Some(r)),
+                    let (p, base, switches, reply) = match cmd {
+                        Cmd::Save(p) => (p, None, Vec::new(), None),
+                        Cmd::SaveLive(p, base, edits) => (p, Some(base), edits, None),
+                        Cmd::SaveChecked(p, base, edits, r) => (p, Some(base), edits, Some(r)),
                         _ => unreachable!(),
                     };
                     #[cfg(test)]
@@ -1376,9 +1390,9 @@ fn db_thread(data_dir: &Path, path: &Path, rx: mpsc::Receiver<Cmd>, needs_check:
                     }
                     let result = if text_only {
                         let b = base.clone().unwrap_or_else(TextBase::fresh);
-                        save_text_only(db, &mut cache, &mut total_sessions, &p, &b)
+                        commit_save(db, &mut cache, &mut total_sessions, &p, Some(&b), true, &switches)
                     } else if let Some(b) = &base {
-                        save_shared(db, &mut cache, &mut total_sessions, &p, Some(b))
+                        commit_save(db, &mut cache, &mut total_sessions, &p, Some(b), false, &switches)
                     } else {
                         let saved = save(db, &mut cache, &mut total_sessions, &p);
                         if saved.is_err() {
@@ -1732,7 +1746,9 @@ fn superseded_saves(batch: &[Cmd]) -> Vec<bool> {
         for later in &batch[i + 1..] {
             let (p, q) = match (current, later) {
                 (Cmd::Save(p), Cmd::Save(q)) => (p, q),
-                (Cmd::SaveLive(p, a), Cmd::SaveLive(q, b)) if Arc::ptr_eq(a, b) => (p, q),
+                // A later snapshot cannot prove the rewrite made by this one.
+                (Cmd::SaveLive(p, a, edits), Cmd::SaveLive(q, b, _))
+                    if edits.is_empty() && Arc::ptr_eq(a, b) => (p, q),
                 _ => break,
             };
             if q.info.id == p.info.id {
@@ -1755,8 +1771,8 @@ fn fail(c: Cmd, msg: &str) {
     let m = StoreError(msg.to_string());
     match c {
         Cmd::Save(_) => {}
-        Cmd::SaveLive(_, base) => base.mark_conflict(),
-        Cmd::SaveChecked(_, base, r) => {
+        Cmd::SaveLive(_, base, _) => base.mark_conflict(),
+        Cmd::SaveChecked(_, base, _, r) => {
             base.mark_conflict();
             answer(r, Err(conflict()));
         }
@@ -1819,7 +1835,7 @@ fn save(
     total_sessions: &mut usize,
     p: &Persisted,
 ) -> DbResult<()> {
-    save_shared(db, cache, total_sessions, p, None).map(|_| ())
+    commit_save(db, cache, total_sessions, p, None, false, &[]).map(|_| ())
 }
 
 struct StagedSave {
@@ -1830,23 +1846,13 @@ struct StagedSave {
     total: Option<usize>,
 }
 
-fn save_shared(db: &mut Connection, cache: &mut HashMap<String, Cached>, total_sessions: &mut usize,
-    p: &Persisted, base: Option<&TextBase>) -> DbResult<SaveResult> {
-    commit_save(db, cache, total_sessions, p, base, false)
-}
-
-fn save_text_only(db: &mut Connection, cache: &mut HashMap<String, Cached>, total_sessions: &mut usize,
-    p: &Persisted, base: &TextBase) -> DbResult<SaveResult> {
-    commit_save(db, cache, total_sessions, p, Some(base), true)
-}
-
 fn commit_save(db: &mut Connection, cache: &mut HashMap<String, Cached>, total_sessions: &mut usize,
-    p: &Persisted, base: Option<&TextBase>, text_only: bool) -> DbResult<SaveResult> {
+    p: &Persisted, base: Option<&TextBase>, text_only: bool, switches: &[Rewrite]) -> DbResult<SaveResult> {
     ensure(base.is_none_or(|b| !b.conflicted()))?;
     #[cfg(test)]
     let path = PathBuf::from(db.path().unwrap_or_default());
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let staged = stage_save(&tx, p, base, text_only)?;
+    let staged = stage_save(&tx, p, base, text_only, switches)?;
     #[cfg(test)]
     {
         let point = final_probe::Point::Staged;
@@ -2151,7 +2157,7 @@ fn same_live_binding(old: &Message, new: &Message) -> bool {
 }
 
 fn stage_save(tx: &rusqlite::Transaction<'_>, p: &Persisted, base: Option<&TextBase>,
-    text_only: bool) -> DbResult<StagedSave> {
+    text_only: bool, switches: &[Rewrite]) -> DbResult<StagedSave> {
     let sid = p.info.id.as_str();
     ensure(valid_id(sid) && base.is_none_or(|b| b.bind(sid)))?;
     let state = base.map(|b| b.state.lock().map_err(|_| conflict())).transpose()?;
@@ -2176,7 +2182,9 @@ fn stage_save(tx: &rusqlite::Transaction<'_>, p: &Persisted, base: Option<&TextB
             // Preserve the public full-history editor contract for a unique
             // same-position row only. Live writers always supply their base.
             let edit = base.is_none() && w == 0 && seq == idx as u64;
-            let accepted = edit || same_live_binding(m, &p.messages[idx]);
+            let new = &p.messages[idx];
+            let accepted = edit || same_live_binding(m, new)
+                || (seq == w + idx as u64 && Rewrite::permits(switches, seq, m, new));
             #[cfg(test)]
             if !accepted {
                 final_probe::hit(Path::new(tx.path().unwrap_or_default()), sid, final_probe::Point::BindingRejected);
@@ -5784,8 +5792,8 @@ mod tests {
         let p = persisted("s", "/", 1, vec![msg("a", "a")]);
         let mut narrow = p.clone();
         narrow.window_start_seq = 1;
-        assert_eq!(superseded_saves(&[Cmd::SaveLive(Box::new(narrow), base.clone()),
-            Cmd::SaveLive(Box::new(p), base)]), [false, false]);
+        assert_eq!(superseded_saves(&[Cmd::SaveLive(Box::new(narrow), base.clone(), vec![]),
+            Cmd::SaveLive(Box::new(p), base, vec![])]), [false, false]);
     }
 
     #[test]

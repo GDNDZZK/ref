@@ -14,8 +14,8 @@
 //! forgets a switch that was not delivered yet.
 
 use crate::hub::Hub;
-use crate::session::{REMINDER_PREFIX, SessionState, user_message};
-use ref_proto::{MessageSource, Part, Role, SessionEvent, now_ms};
+use crate::session::{REMINDER_PREFIX, SessionState, same_handoff_message, user_message};
+use ref_proto::{Message, MessageSource, Part, Role, SessionEvent, now_ms};
 use std::sync::Arc;
 
 /// The last switch the model has not answered yet.
@@ -24,6 +24,36 @@ pub struct AgentSwitch {
     from: String,
     /// The reminder message, once it is part of the conversation.
     message_id: Option<String>,
+}
+
+/// Only write_reminder can authorize changing a retained prompt.
+pub(crate) struct Rewrite {
+    seq: u64,
+    before: Message,
+    after: Message,
+}
+
+impl Rewrite {
+    pub(crate) fn permits(edits: &[Self], seq: u64, old: &Message, new: &Message) -> bool {
+        // Several switches may precede one enqueue. Require an unbroken chain.
+        let mut edits = edits.iter().filter(|edit| edit.seq == seq);
+        let Some(first) = edits.next() else { return false };
+        if old.role != Role::User || old.source != MessageSource::Reminder
+            || !matches!(old.parts.as_slice(), [Part::Text { .. }])
+            || !same_handoff_message(old, &first.before)
+        {
+            return false;
+        }
+
+        let mut current = &first.after;
+        for edit in edits {
+            if !same_handoff_message(current, &edit.before) {
+                return false;
+            }
+            current = &edit.after;
+        }
+        same_handoff_message(current, new)
+    }
 }
 
 fn reminder_text(from: &str, to: &str) -> String {
@@ -145,10 +175,16 @@ fn write_reminder(
     let at = existing.as_deref().and_then(|id| st.find_message(id));
     if let Some(at) = at {
         let message = &mut st.messages[at];
+        let before = message.clone();
         message.parts = vec![Part::Text {
             text,
             time: now_ms(),
         }];
+        st.text_base.record_switch(Rewrite {
+            seq: st.window_start_seq + at as u64,
+            before,
+            after: message.clone(),
+        });
         hub.emit_message(&st.info.id, message);
         return message.id.clone();
     }
@@ -168,4 +204,26 @@ fn remove_reminder(hub: &Arc<Hub>, st: &mut SessionState, id: &str) {
     let message_id = id.to_string();
     hub.emit(&st.info.id, SessionEvent::Removed { message_id });
     hub.emit_info(st);
+}
+
+#[test]
+fn rewrite_requires_exact_position_and_chain() {
+    let b = user_message(MessageSource::Reminder, reminder_text("a", "b"), vec![]);
+    let switched = |agent| Message {
+        parts: vec![Part::Text { text: reminder_text("a", agent), time: now_ms() }],
+        ..b.clone()
+    };
+    let c = switched("c");
+    let d = switched("d");
+    let mut edits = [
+        Rewrite { seq: 2, before: b.clone(), after: c.clone() },
+        Rewrite { seq: 2, before: c.clone(), after: d.clone() },
+    ];
+    assert!(Rewrite::permits(&edits, 2, &b, &d));
+    assert!(!Rewrite::permits(&[], 2, &b, &d));
+    assert!(!Rewrite::permits(&edits, 3, &b, &d));
+    assert!(!Rewrite::permits(&edits, 2, &c, &d));
+    assert!(!Rewrite::permits(&edits, 2, &b, &switched("e")));
+    edits[1].before.time += 1;
+    assert!(!Rewrite::permits(&edits, 2, &b, &d));
 }
