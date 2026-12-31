@@ -18,9 +18,14 @@ $script:fixtureStage = 'bootstrap'
 $script:fixtureStages = 'bootstrap|prepare|parse|binding|security|identity|root|exact|launcher|manifest|compile|preflight|install|payload|commands|git|ownership|handoff|removal|final'
 $script:evidencePhases = 'fixture|archive tool identity|release download|source digest|Authenticode and PE|SFX, header and tail|7z listing|review paths|archive name filter|reference extraction|reference tree|M0 and review inputs'
 $script:fixtureClasses = "bootstrap|setup|refusal|probe|git-version|bash|git-runtime|timeout|signature|digest|path|payload|version|assertion|access|io|process|evidence-identity|script-set|evidence-schema|$script:evidencePhases"
-$script:logToken = '(?:unavailable|no-match|download|digest|extract|unsafe-path|dll-missing|dll-mismatch|init-timeout|version|publish|rollback|retained|path|error|process:-?[0-9]{1,10}|maint:[0-9]{1,2}:(?:none|root|app|portable|archive|manifest|uninstaller|identity|registry|path|desktop|menu|state|work))'
+# One stdout frame, independently validated by the parent. No paths, URLs, IDs or commands.
+$script:logLeaf = '[\p{L}\p{N}_.+() -]{1,128}'
+$script:logToken = 'L[0-9]{1,9} [A-Za-z][A-Za-z0-9-]{0,63}' +
+    '(?: (?:cmd|field|class)=[a-z-]{1,32}){0,2}(?: (?:code|win32|line|offset)=-?[0-9]{1,10}){0,2}' +
+    "(?: file=$script:logLeaf)?"
+$script:logWindow = 128 # Keep both ends of a rollback storm within the 256 KiB stdout limit.
 $script:fixtureFrame = "Fixture error stage=($script:fixtureStages) line=([0-9]{1,6}) class=($script:fixtureClasses) " +
-    "exit=(none|-?[0-9]{1,10}) log=(none|$script:logToken(?:,$script:logToken){0,5})"
+    "exit=(none|-?[0-9]{1,10}) log=(none|unavailable|no-match|$script:logToken(?:,$script:logToken){0,$(2 * $script:logWindow)})"
 $script:setupLog = $null
 $script:isccFormat = 'Fixture error stage=compile tool=ISCC class={0} exit={1} file={2} line={3}'
 $script:isccFrame = 'Fixture error stage=compile tool=ISCC ' +
@@ -386,34 +391,77 @@ function Get-FailureClass($Failure) {
     return 'assertion'
 }
 
+function Format-SetupFileEvent([string] $EventName, [string] $Path) {
+    $leaf = [IO.Path]::GetFileName($Path)
+    if ($leaf -ne $env:USERNAME -and $leaf -cmatch "\A$script:logLeaf\z") { return "$EventName file=$leaf" }
+    return $EventName
+}
+
+function Get-SetupLogEvent([string] $Line) {
+    switch -Regex ($Line) {
+        'REFMAINT1 cmd=([a-z-]+) code=([0-9]+) field=([a-z]+) .* os=([0-9]+)' {
+            return "maint cmd=$($Matches[1]) field=$($Matches[3]) code=$($Matches[2]) win32=$($Matches[4])"
+        }
+        'RefSetup: (.+?) file=(.*)$' { return Format-SetupFileEvent $Matches[1] $Matches[2] }
+        'RefSetup: (.+)$' { return $Matches[1] }
+        'InitializeSetup returned False' { return 'InitializeSetup class=refused' }
+        '\b([a-z]{1,64}) raised an exception' { return "$($Matches[1]) class=exception" }
+        'Invalid, conflicting or repeated options|参数无效、冲突或重复' { return 'invalid-options' }
+        'already installed|已安装。请在应用内' { return 'already-installed' }
+        'standard user, without elevation|请使用普通用户' { return 'elevated' }
+        'Choose a local, private installation root|请选择本机的非公共' { return 'invalid-root' }
+        'folder identity or permissions|目录身份或权限' { return 'unsafe-root' }
+        'occupied or unreadable|位置已被占用' { return 'occupied' }
+        'Not enough disk space|磁盘空间不足' { return 'space-or-length' }
+        'existing command takes priority|已有同名命令' { return 'path-conflict' }
+        'Cannot verify command priority|无法安全核实' { return 'unknown-command' }
+        'Cannot safely determine whether PortableGit|无法确认是否需要' { return 'git-unavailable' }
+        'usable Git installation already exists|已有可用的 Git' { return 'git-exists' }
+        'PortableGit download or verification failed|PortableGit 下载或校验失败' { return 'download' }
+        'PortableGit SHA-256' { return 'digest' }
+        'PortableGit extraction failed|PortableGit 解压失败' { return 'extract' }
+        'Unsafe or changed PortableGit path|PortableGit 路径不安全' { return 'unsafe-path' }
+        'PortableGit initialization timed out|PortableGit 初始化超时' { return 'init-timeout' }
+        'PortableGit DLL (?:missing|缺失)[:：] *(.*)$' { return Format-SetupFileEvent 'dll-missing' $Matches[1] }
+        'PortableGit DLL (?:mismatch|不匹配)[:：] *(.*)$' { return Format-SetupFileEvent 'dll-mismatch' $Matches[1] }
+        'unexpected Git version|Git 版本不匹配' { return 'version' }
+        '(?:exited with code |退出码：)(-?[0-9]{1,10})\s*$' { return "process code=$($Matches[1])" }
+        'PortableGit publish:' { return 'publish' }
+        'PortableGit .*rollback:' { return 'rollback' }
+        'PortableGit: check files left in|PortableGit：请核查保留' { return 'retained' }
+        'Cannot safely interpret PATH|无法安全解析 PATH' { return 'invalid-path' }
+        'Runtime error \(at ([0-9]+):([0-9]+)\)' { return "runtime-error line=$($Matches[1]) offset=$($Matches[2])" }
+        '(?:Exit code|Installation result)[: ]+(-?[0-9]+)' { return "result code=$($Matches[1])" }
+        '(?:Error|Code)[: ]+([0-9]+)' { return "error code=$($Matches[1])" }
+        '\bPATH\b' { return 'path' }
+        '\b(exception|error|failed|aborted|denied|invalid|cannot|unable|mismatch|missing)\b' { return $Matches[1] }
+    }
+}
+
 function Get-SetupLogSummary {
     if (!$script:setupLog) { return 'none' }
     try {
-        $events = [Collections.Generic.Queue[string]]::new()
+        $first = [Collections.Generic.List[string]]::new()
+        $last = [Collections.Generic.Queue[string]]::new()
+        $number = 0
         foreach ($line in [IO.File]::ReadLines($script:setupLog)) {
-            $eventName = switch -Regex ($line) {
-                'REFMAINT1 cmd=[a-z-]+ code=([0-9]{1,2}) field=([a-z]+) ' { "maint:$($Matches[1]):$($Matches[2])"; break }
-                'PortableGit download or verification failed|PortableGit 下载或校验失败' { 'download'; break }
-                'PortableGit SHA-256' { 'digest'; break }
-                'PortableGit extraction failed|PortableGit 解压失败' { 'extract'; break }
-                'Unsafe or changed PortableGit path|PortableGit 路径不安全' { 'unsafe-path'; break }
-                'PortableGit DLL missing|PortableGit DLL 缺失' { 'dll-missing'; break }
-                'PortableGit DLL mismatch|PortableGit DLL 不匹配' { 'dll-mismatch'; break }
-                'PortableGit initialization timed out|PortableGit 初始化超时' { 'init-timeout'; break }
-                'unexpected Git version|Git 版本不匹配' { 'version'; break }
-                '(?:exited with code |退出码：)(-?[0-9]{1,10})\s*$' { "process:$($Matches[1])"; break }
-                'PortableGit publish:' { 'publish'; break }
-                'PortableGit .*rollback:' { 'rollback'; break }
-                'PortableGit: check files left in|PortableGit：请核查保留' { 'retained'; break }
-                'PATH registration|PATH changed|restore PATH' { 'path'; break }
-                '\b(error|failed)\b' { 'error' }
+            $number++
+            $eventName = Get-SetupLogEvent $line
+            if (!$eventName) { continue }
+            $entry = "L$number $eventName"
+            if ($entry -cnotmatch "\A$script:logToken\z") { continue }
+            if ($first.Count -lt $script:logWindow) {
+                $first.Add($entry)
+                continue
             }
-            if (!$eventName -or $eventName -cnotmatch "\A$script:logToken\z") { continue }
-            if ($events.Count -eq 6) { [void]$events.Dequeue() }
-            $events.Enqueue($eventName)
+            if ($last.Count -eq $script:logWindow) {
+                [void]$last.Dequeue()
+                if ($first.Count -eq $script:logWindow) { $first.Add('L0 truncated') }
+            }
+            $last.Enqueue($entry)
         }
-        if (!$events.Count) { return 'no-match' }
-        return $events.ToArray() -join ','
+        if (!$first.Count) { return 'no-match' }
+        return ($first.ToArray() + $last.ToArray()) -join ','
     } catch { return 'unavailable' }
 }
 
@@ -468,7 +516,13 @@ function Show-IsolatedResult([int] $Result, [string] $Text, [string] $Err) {
         throw ("$context " + ($script:isccFormat -f $Matches[1], $Matches[2], $Matches[3], $Matches[4]))
     }
     if ($Text -cmatch "\A$script:fixtureFrame\r?\n\z") {
-        throw "$context stage=$($Matches[1]) line=$($Matches[2]) class=$($Matches[3]) exit=$($Matches[4]) log=$($Matches[5]) stderr=$noise"
+        $context += " stage=$($Matches[1]) line=$($Matches[2]) class=$($Matches[3]) exit=$($Matches[4])"
+        $log = $Matches[5]
+        if ($log.StartsWith('L')) {
+            foreach ($entry in $log.Split(',')) { Write-Host "Setup /LOG $entry" }
+            $log = 'see-above'
+        }
+        throw "$context log=$log stderr=$noise"
     }
     if ($EvidenceOnly -and !$Err -and $Text.Length -le 4096 -and
         $Text -cmatch '\AReview candidate: observed S=([0-9]+)\r?\n\z') {
@@ -1712,6 +1766,19 @@ function Get-SetupLogs {
     Get-ChildItem -LiteralPath $env:TEMP -Force -File -Filter '*.txt' | ForEach-Object { $_.FullName }
 }
 
+function Invoke-LoggedSetup([string] $Exe, [string[]] $Arguments, [int] $Expected) {
+    # ParseSetupArguments accepts /LOG, not /LOG=<file>. TEMP is private to this suite.
+    $script:setupLog = $null
+    $old = @(Get-SetupLogs)
+    try {
+        Invoke-SetupCase $Exe ($Arguments + @('/LOG', '/LANG=en')) $Expected
+    } finally {
+        $logs = @(Get-SetupLogs | Where-Object { $_ -notin $old })
+        if ($logs.Count -eq 1) { $script:setupLog = $logs[0] }
+    }
+    if (!$script:setupLog) { throw 'Expected one new Setup log' }
+}
+
 function Read-NewSetupLog([string[]] $Old) {
     $logs = @(Get-SetupLogs | Where-Object { $_ -notin $Old })
     if ($logs.Count -ne 1) { throw 'Expected one new Setup log' }
@@ -2131,8 +2198,7 @@ function Test-PortableGit {
     $script:fixtureStage = 'compile'
     $exe = New-Fixture real
     $script:fixtureStage = 'install'
-    $script:setupLog = "$root\real-setup.log"
-    Invoke-SetupCase $exe ($request + "/LOG=$script:setupLog") 0
+    Invoke-LoggedSetup $exe $request 0
     $script:fixtureStage = 'payload'
     Assert-Generation $app '0.0.1' $fixtureKey
     Assert-Tree $app $fixtureArchive
@@ -2166,7 +2232,7 @@ function Test-PersistentShadow([string[]] $Arguments, [string] $Bin) {
         $key.SetValue('Path', $test.Raw, $test.Kind)
         Set-Item "Env:$name" $Bin
         try {
-            Invoke-SetupCase $Setup $Arguments $anyFailure
+            Invoke-LoggedSetup $Setup $Arguments $anyFailure
             if (Test-Path $productionKey) { throw 'Shadowed installation registered' }
         } finally {
             Assert-UserPath $test (Read-UserPath Environment) @()
@@ -2201,8 +2267,7 @@ function Test-Production {
     $argsBase = $silent + @("/ROOT=$parent", '/REFPATH=yes')
     Test-PersistentShadow $argsBase "$app\.ref-setup\bin"
     $script:fixtureStage = 'install'
-    $script:setupLog = "$root\production-setup.log"
-    Invoke-SetupCase $Setup ($argsBase + "/LOG=$script:setupLog") 0
+    Invoke-LoggedSetup $Setup $argsBase 0
     $script:fixtureStage = 'payload'
     Assert-Generation $app $version $productionKey
     Assert-Tree $app $archive
@@ -2213,8 +2278,10 @@ function Test-Production {
         if (!$display.Contains($version)) { throw "Wrong version from $entry" }
     }
     $script:fixtureStage = 'preflight'
-    $script:setupLog = "$root\reinstall.log"
-    Invoke-SetupCase $Setup ($argsBase + "/LOG=$script:setupLog") $anyFailure
+    Invoke-LoggedSetup $Setup $argsBase $anyFailure
+    if (!(Select-String -LiteralPath $script:setupLog -SimpleMatch 'ref is already installed.')) {
+        throw 'Unexpected reason for reinstall refusal'
+    }
     Assert-Tree $app $archive
     $script:fixtureStage = 'removal'
     $script:setupLog = "$root\uninstall.log"

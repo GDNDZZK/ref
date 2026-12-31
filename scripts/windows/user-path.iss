@@ -90,6 +90,12 @@ begin
       'PATH 过长。请缩短后重试。'));
 end;
 
+procedure PathReadError(Status: Integer);
+begin
+  Log('RefSetup: PathReadVariable win32=' + IntToStr(Status));
+  RaiseException('PATH: ' + SysErrorMessage(Status));
+end;
+
 function PathReadVariable(UserScope: Boolean; Name: String): TPathValue;
 var
   Key, Handle: HKEY;
@@ -111,7 +117,7 @@ begin
   Result.Raw := '';
   Status := PathOpenKey(Key, Subkey, 0, PathQueryAccess, Handle);
   if Status = PathNotFound then Exit;
-  if Status <> 0 then RaiseException('PATH: ' + SysErrorMessage(Status));
+  if Status <> 0 then PathReadError(Status);
   try
     { Query the stored bytes: RegGetValueW can reserve or supply a terminator. }
     Kind := 0;
@@ -120,7 +126,7 @@ begin
     Bytes := 0;
     Status := PathQuerySize(Handle, Name, 0, Kind, 0, Capacity);
     if Status <> PathNotFound then begin
-      if Status <> 0 then RaiseException('PATH: ' + SysErrorMessage(Status));
+      if Status <> 0 then PathReadError(Status);
       if (Kind <> PathString) and (Kind <> PathExpandString) then PathInvalid;
       if (Capacity < 2) or (Capacity mod 2 <> 0) then PathInvalid;
       if Capacity > 2 * PathMaxUnits then PathCheckSize(PathMaxUnits);
@@ -128,7 +134,7 @@ begin
       SetLength(Buffer, Capacity div 2);
       Bytes := Capacity;
       Status := PathQueryData(Handle, Name, 0, DataKind, Buffer, Bytes);
-      if Status <> 0 then RaiseException('PATH: ' + SysErrorMessage(Status));
+      if Status <> 0 then PathReadError(Status);
       if (Kind <> DataKind) or (Bytes <> Capacity) then PathInvalid;
       if Length(Buffer) <> Capacity div 2 then PathInvalid;
       if Pos(#0, Buffer) <> Length(Buffer) then PathInvalid;
@@ -139,7 +145,7 @@ begin
   finally
     CloseStatus := PathCloseKey(Handle);
   end;
-  if CloseStatus <> 0 then RaiseException('PATH: ' + SysErrorMessage(CloseStatus));
+  if CloseStatus <> 0 then PathReadError(CloseStatus);
 end;
 
 function ReadPath(UserScope: Boolean): TPathValue;
@@ -323,10 +329,14 @@ begin
   if Attributes = PathInvalidAttributes then begin
     ErrorCode := DLLGetLastError;
     if (ErrorCode = PathNotFound) or (ErrorCode = PathParentNotFound) then
-      Result := LocalFileMissing;
+      Result := LocalFileMissing
+    else Log('RefSetup: PathNodeState win32=' + IntToStr(ErrorCode));
     Exit;
   end;
-  if (Attributes and (PathReparse or PathOffline)) <> 0 then Exit;
+  if (Attributes and (PathReparse or PathOffline)) <> 0 then begin
+    Log('RefSetup: PathNodeState class=reparse-or-offline');
+    Exit;
+  end;
   if ((Attributes and PathDirectory) <> 0) = Directory then Result := LocalFilePresent;
 end;
 
@@ -395,6 +405,8 @@ begin
     if Dir = '' then Shadow := 'unknown\' + CommandName + '.exe'
     else Shadow := PathShadow(Dir, CommandName);
     if Shadow <> '' then begin
+      Log('RefSetup: PathRequest cmd=' + CommandName + ' offset=' + IntToStr(I) +
+        ' file=' + ExtractFileName(Shadow));
       PathPush(Plan.Conflicts, Shadow);
       Exit;
     end;

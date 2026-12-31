@@ -336,6 +336,7 @@ var
   Arg, Key, Value, Seen: String;
   Enabled: Boolean;
 begin
+  Log('RefSetup: ParseSetupArguments');
   Result := False;
   Seen := '|';
   for I := 1 to ParamCount do begin
@@ -482,6 +483,7 @@ var
   Conflict: String;
   Empty: TPathPlan;
 begin
+  Log('RefSetup: PlanEntries');
   Result := '';
   Plan.Paths := Empty;
   if not (Plan.WantRefPath or Plan.WantGitPath) then exit;
@@ -823,13 +825,17 @@ begin
     Status := RefCloseKey(Key);
     Result := CustomMessage('AlreadyInstalled');
   end;
-  if Status <> 0 then Result := SysErrorMessage(Status);
+  if Status <> 0 then begin
+    Log('RefSetup: CheckFirstInstall win32=' + IntToStr(Status));
+    Result := SysErrorMessage(Status);
+  end;
 end;
 
 function InitializeSetup: Boolean;
 var
   Reason: String;
 begin
+  Log('RefSetup: InitializeSetup');
   SetupResult := ExitIncomplete;
   InstallPlan.Target := '{#Target}';
   InstallPlan.Version := '{#DisplayVersion}';
@@ -853,6 +859,7 @@ end;
 
 procedure InitializeWizard;
 begin
+  Log('RefSetup: InitializeWizard');
   ExtractTemporaryFile('ref-preflight.exe');
   DetectGit(InstallPlan);
   CreateFirstPage;
@@ -1051,6 +1058,7 @@ var
   LockedExe: TFileStream;
   Parsed, Empty: TMaintReport;
 begin
+  Log('RefSetup: RunMaintenance cmd=' + Verb);
   Result := False;
   Report := Empty;
   Report.Code := MaintProtocolError;
@@ -1067,7 +1075,10 @@ begin
         if not SameText(GetSHA256OfFile(ExpandConstant(LauncherExe)), '{#LauncherHash}') then exit;
       if Params <> '' then Params := ' ' + Params;
       if not ExecAndCaptureOutput(Exe, Verb + Params, ExpandConstant('{sys}'),
-        SW_HIDE, ewWaitUntilTerminated, Code, Output) then exit;
+        SW_HIDE, ewWaitUntilTerminated, Code, Output) then begin
+        Log('RefSetup: RunMaintenance cmd=' + Verb + ' win32=' + IntToStr(Code));
+        exit;
+      end;
     finally
       LockedExe.Free;
     end;
@@ -1179,6 +1190,7 @@ function CheckSelection(var Plan: TInstallPlan): String;
 var
   CanProbe: Boolean;
 begin
+  Log('RefSetup: CheckSelection');
   ProblemControl := RootEdit;
   Result := LayoutError;
   if Result <> '' then exit;
@@ -1254,6 +1266,7 @@ end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
+  Log('RefSetup: PrepareToInstall');
   NeedsRestart := False;
   InstallPlan.Fresh := False;
   try
@@ -1645,6 +1658,7 @@ var
 begin
   case CurStep of
     ssInstall: begin
+      Log('RefSetup: ssInstall');
       if BeginEntries then Reason := CheckTargets(InstallPlan, False)
       else Reason := CustomMessage('InUse');
       if Reason = '' then Reason := CheckGitSelection(InstallPlan);
@@ -1656,6 +1670,7 @@ begin
       end;
     end;
     ssPostInstall: begin
+      Log('RefSetup: ssPostInstall');
       try
         try
           FinishInstall;
