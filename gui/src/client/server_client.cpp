@@ -228,7 +228,11 @@ void ServerClient::close()
 {
 	stopHeartbeat();
 	m_closeReason = ConnectionClosed;
-	m_socket.close();
+	// After a failed handshake Qt 6.12 would write a Close frame to a closed TCP socket.
+	if(isOpen())
+	{
+		m_socket.close();
+	}
 	if(m_socket.state() != QAbstractSocket::UnconnectedState)
 	{
 		m_socket.abort();

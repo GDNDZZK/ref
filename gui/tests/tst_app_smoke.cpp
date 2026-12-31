@@ -38,6 +38,8 @@
 #include <fcntl.h>
 #ifdef Q_OS_MACOS
 #include <libproc.h>
+#include <mach/mach_time.h>
+#include <sys/resource.h>
 #else
 #include <time.h>
 #include <unistd.h>
@@ -172,6 +174,9 @@ qint64 birthFloor()
 		return -1;
 	}
 	return now.tv_sec * hz + now.tv_nsec * hz / 1000000000;
+#elif defined(Q_OS_MACOS)
+	// Match ri_proc_start_abstime, not a wall-clock estimate of process birth.
+	return static_cast<qint64>(mach_absolute_time());
 #else
 	return QDateTime::currentMSecsSinceEpoch();
 #endif
@@ -199,14 +204,14 @@ qint64 serverBirth(quint32 pid)
 	birth = ((static_cast<qint64>(created.dwHighDateTime) << 32) | created.dwLowDateTime) / 10000 - 11644473600000LL;
 #elif defined(Q_OS_MACOS)
 	char path[PROC_PIDPATHINFO_MAXSIZE]{};
-	proc_bsdinfo info{};
+	rusage_info_v0 info{};
 	const int id = static_cast<int>(pid);
-	if(id <= 0 || proc_pidpath(id, path, sizeof(path)) <= 0 || proc_pidinfo(id, PROC_PIDTBSDINFO, 0, &info, sizeof(info)) != static_cast<int>(sizeof(info)))
+	if(id <= 0 || proc_pidpath(id, path, sizeof(path)) <= 0 || proc_pid_rusage(id, RUSAGE_INFO_V0, reinterpret_cast<rusage_info_t*>(&info)) != 0)
 	{
 		return -1;
 	}
 	image = QFile::decodeName(path);
-	birth = static_cast<qint64>(info.pbi_start_tvsec * 1000 + info.pbi_start_tvusec / 1000);
+	birth = static_cast<qint64>(info.ri_proc_start_abstime);
 #elif defined(Q_OS_LINUX)
 	const QString dir = u"/proc/%1/"_s.arg(pid);
 	QFile procStat(dir + u"stat"_s);
@@ -221,7 +226,10 @@ qint64 serverBirth(quint32 pid)
 #else
 	Q_UNUSED(pid)
 #endif
-	return !image.isEmpty() && QFileInfo(image) == QFileInfo(QStringLiteral(REF_SERVER_BINARY)) ? birth : -1;
+	const QFileInfo expected(QStringLiteral(REF_SERVER_BINARY));
+	std::error_code error;
+	const bool matches = std::filesystem::equivalent(QFileInfo(image).filesystemFilePath(), expected.filesystemFilePath(), error);
+	return matches && !error ? birth : -1;
 }
 
 bool nonInheritable(qintptr descriptor)
@@ -409,6 +417,11 @@ bool StartupCase::observeInstance(qint64 directPid)
 		return false;
 	}
 	birth = serverBirth(static_cast<quint32>(pid));
+	if(birth <= 0)
+	{
+		fail(Fault::Identity);
+		return false;
+	}
 	if(floor <= 0 || birth < floor || birth > birthFloor())
 	{
 		fail(Fault::Identity);
@@ -1203,12 +1216,13 @@ bool TestAppSmoke::configure(QProcess& child, const StartupCase& c, Child kind) 
 	{
 		return false;
 	}
-	env.insert(u"REF_STATE_DIR"_s, c.state);
-	env.insert(u"REF_DATA_DIR"_s, c.data);
-	env.insert(u"XDG_CONFIG_HOME"_s, c.config);
-	env.insert(u"TMPDIR"_s, c.tmp);
-	env.insert(u"TEMP"_s, c.tmp);
-	env.insert(u"TMP"_s, c.tmp);
+	// The server verifies native DOS paths component by component when opening the restore slot.
+	env.insert(u"REF_STATE_DIR"_s, QDir::toNativeSeparators(c.state));
+	env.insert(u"REF_DATA_DIR"_s, QDir::toNativeSeparators(c.data));
+	env.insert(u"XDG_CONFIG_HOME"_s, QDir::toNativeSeparators(c.config));
+	env.insert(u"TMPDIR"_s, QDir::toNativeSeparators(c.tmp));
+	env.insert(u"TEMP"_s, QDir::toNativeSeparators(c.tmp));
+	env.insert(u"TMP"_s, QDir::toNativeSeparators(c.tmp));
 	if(kind != Child::ExplicitGui)
 	{
 		if(!QDir(c.state).entryList(Entries).isEmpty() || !QDir(c.data).entryList(Entries).isEmpty() || !QDir(c.config).entryList(Entries).isEmpty()

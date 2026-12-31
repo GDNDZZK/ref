@@ -125,6 +125,10 @@ private slots:
 		const auto hello = await(client.open({.url = QUrl(u"ws://127.0.0.1:1/"_s)}, u"/work"_s, OpenTimeout)).value();
 		QVERIFY(!hello.has_value());
 		QVERIFY(!hello.error().message.isEmpty());
+		QTest::failOnWarning();
+		client.close();
+		client.close();
+		QVERIFY(!client.isOpen());
 	}
 
 	void responsesAreMatchedToRequestsById()
