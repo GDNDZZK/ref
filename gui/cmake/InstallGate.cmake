@@ -53,3 +53,25 @@ function(refgui_add_install_gate)
 	# Treat conflicting default CRTs and library machine types as errors.
 	target_link_options(refgui_install_gate INTERFACE /WX:4098,4272)
 endfunction()
+
+# Keep the portable GUI and standalone Setup probe on the same app-local CRT.
+function(refgui_msvc_runtime output)
+	if(DEFINED ENV{VCToolsRedistDir})
+		file(TO_CMAKE_PATH "$ENV{VCToolsRedistDir}" MSVC_REDIST_DIR)
+	endif()
+	set(CMAKE_INSTALL_SYSTEM_RUNTIME_LIBS_SKIP TRUE)
+	include(InstallRequiredSystemLibraries)
+
+	string(TOLOWER "${MSVC_CXX_ARCHITECTURE_ID}" arch)
+	set(crt "${MSVC_REDIST_DIR}/${arch}/Microsoft.VC${MSVC_TOOLSET_VERSION}.CRT")
+	if(NOT "${crt}/vcruntime140.dll" IN_LIST CMAKE_INSTALL_SYSTEM_RUNTIME_LIBS)
+		message(FATAL_ERROR "Expected Visual C++ runtime in ${crt}")
+	endif()
+	message(STATUS "Visual C++ runtime: ${crt}")
+
+	# The arm64 redist also ships the x64/ARM64EC FH4 helper. Native ARM64 does not import it.
+	if(arch STREQUAL "arm64")
+		list(REMOVE_ITEM CMAKE_INSTALL_SYSTEM_RUNTIME_LIBS "${crt}/vcruntime140_1.dll")
+	endif()
+	set(${output} "${CMAKE_INSTALL_SYSTEM_RUNTIME_LIBS}" PARENT_SCOPE)
+endfunction()

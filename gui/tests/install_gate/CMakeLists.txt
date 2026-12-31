@@ -8,12 +8,10 @@ if(CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
 	enable_testing()
 
 	# Only the standalone Setup fixture needs a private copy of the redistributable.
-	set(CMAKE_INSTALL_SYSTEM_RUNTIME_LIBS_SKIP TRUE)
-	include(InstallRequiredSystemLibraries)
-	if(NOT CMAKE_INSTALL_SYSTEM_RUNTIME_LIBS)
-		message(FATAL_ERROR "No Visual C++ runtime DLLs found for ${MSVC_CXX_ARCHITECTURE_ID}")
-	endif()
-	file(COPY ${CMAKE_INSTALL_SYSTEM_RUNTIME_LIBS} DESTINATION "${CMAKE_CURRENT_BINARY_DIR}/crt")
+	refgui_msvc_runtime(probe_runtime)
+	# New-GateProbe enumerates the whole directory, including stale copies on reconfigure.
+	file(REMOVE "${CMAKE_CURRENT_BINARY_DIR}/crt/vcruntime140_1.dll")
+	file(COPY ${probe_runtime} DESTINATION "${CMAKE_CURRENT_BINARY_DIR}/crt")
 endif()
 
 add_executable(tst_install_gate WIN32 ../tst_install_gate.cpp)

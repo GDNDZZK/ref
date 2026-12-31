@@ -50,11 +50,8 @@ if(WIN32)
 	# The Visual C++ runtime next to the program: the zip has no installer, and a machine
 	# without the redistributable would not start it. windeployqt's own way is to copy the
 	# redistributable's installer (vc_redist.x64.exe), which the user would have to run.
-	set(CMAKE_INSTALL_SYSTEM_RUNTIME_DESTINATION "${CMAKE_INSTALL_BINDIR}")
-	include(InstallRequiredSystemLibraries)
-	if(NOT CMAKE_INSTALL_SYSTEM_RUNTIME_LIBS)
-		message(WARNING "The Visual C++ runtime DLLs were not found; the package will lack them")
-	endif()
+	refgui_msvc_runtime(ref_gui_runtime)
+	install(PROGRAMS ${ref_gui_runtime} DESTINATION "${CMAKE_INSTALL_BINDIR}")
 	list(APPEND ref_gui_deploy_tool_options --no-compiler-runtime)
 
 	# The software OpenGL fallback is 20 MB of DLL that a desktop with a GPU driver never loads.
