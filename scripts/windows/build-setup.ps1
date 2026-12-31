@@ -259,6 +259,7 @@ function Assert-EvidenceIdentity([hashtable] $Report) {
     $size = if ($arm) { 66947504 } else { 69576064 }
     $id = if ($arm) { 813862789 } else { 813861383 }
     $name = if ($arm) { 'arm64' } else { '64-bit' }
+    $start = if ($arm) { 251390 } else { 251392 }
     $slice = $Report.slice
     if ($Report.status -cne 'Unverified' -or $Report.assetID -ne $id -or
         $Report.asset -cne "PortableGit-2.56.1.2-$name.7z.exe" -or $Report.sourceSHA256 -cne $hash -or
@@ -267,7 +268,11 @@ function Assert-EvidenceIdentity([hashtable] $Report) {
         $Report.toolSHA256 -cne '56b8cc9f4971cef253644fafe54063ed7fdca551d4dee0f8c6baa81b855acd72') {
         throw 'Unexpected evidence identity'
     }
-    if ($slice.sha256 -cne $Report.sliceSHA256 -or $slice.headerHex -cnotmatch '\A377abcaf271c[0-9a-f]{52}\z' -or
+    if ($slice.start -ne $start -or $slice.nextStart -ne ($start + 32 + $slice.nextOffset) -or
+        $slice.zeroPadding -ge 8 -or $slice.zeroPadding -lt 0 -or
+        ($slice.end + $slice.zeroPadding) -ne $Report.signature.offset -or
+        ($Report.signature.offset + $Report.signature.bytes) -ne $size -or
+        $slice.sha256 -cne $Report.sliceSHA256 -or $slice.headerHex -cnotmatch '\A377abcaf271c[0-9a-f]{52}\z' -or
         $slice.bytes -ne $Report.physicalSize -or $slice.bytes -ne (32 + $slice.nextOffset + $slice.nextSize) -or
         $slice.end -ne ($slice.start + $slice.bytes) -or ($slice.end + $slice.tailBytes) -ne $size) {
         throw 'Inconsistent observed slice'

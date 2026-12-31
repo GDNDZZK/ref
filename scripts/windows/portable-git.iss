@@ -795,7 +795,7 @@ begin
 end;
 #endif
 
-#ifdef RefSetupTest
+#ifndef RealPortable
 function GitWriteFixture(Path: String; Data: AnsiString): String;
 var
   H: NativeInt;
@@ -1186,6 +1186,7 @@ var
   Paths, Hashes: TArrayOfString;
   I, N: Integer;
 begin
+  // build-extra/post-install.bat (305dbeb6) and git-sdk-64/etc/post-install (1441750f).
   Paths := [GitSetupScript, 'etc/post-install/01-devices.post', 'etc/post-install/03-mtab.post',
     'etc/post-install/06-windows-files.post', 'etc/post-install/99-post-install-cleanup.post'];
   Hashes := ['{#PortableScript0}', '{#PortableScript1}', '{#PortableScript2}',
@@ -1483,15 +1484,15 @@ end;
 #else
 procedure GitCheckWindowsCopy(const Item: TGitBoundItem);
 var
-  Source: String;
+  SystemFile: String;
   Info: TGitFileInfo;
   H: NativeInt;
 begin
-  Source := GitWindowsSource(Item.Rel);
-  if (Source = '') or Item.IsDir then GitUnsafe(Item.Rel);
-  H := GitOpenExistingItem(Source, GitRead, GitShareRead, Info);
+  SystemFile := GitWindowsSource(Item.Rel);
+  if (SystemFile = '') or Item.IsDir then GitUnsafe(Item.Rel);
+  H := GitOpenExistingItem(SystemFile, GitRead, GitShareRead, Info);
   try
-    if GitDir(Info) or (Info.SizeHigh <> 0) or (Info.SizeLow <> Item.Size) then GitUnsafe(Source);
+    if GitDir(Info) or (Info.SizeHigh <> 0) or (Info.SizeLow <> Item.Size) then GitUnsafe(SystemFile);
     if GitHandleDigest(H) <> Item.SHA256 then GitUnsafe(Item.Rel);
   finally
     GitRelease(H);

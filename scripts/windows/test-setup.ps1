@@ -323,6 +323,27 @@ function Select-EvidenceFields([hashtable] $Data, [string] $Section) {
     return $clean
 }
 
+function Test-PortableDefines([hashtable] $Evidence) {
+    . "$PSScriptRoot\build-setup.ps1" -LoadFunctions
+    Get-PortableDefines $Evidence | Out-Null
+    foreach ($case in 'signature','source','tool','switch') {
+        $bad = $Evidence.Clone()
+        $bad.signature = $Evidence.signature.Clone()
+        switch ($case) {
+            'signature' { $bad.signature.status = 'NotSigned' }
+            'source' { $bad.sourceSHA256 = '0' * 64 }
+            'tool' { $bad.toolSHA256 = '0' * 64 }
+            'switch' { $bad.treeSHA256 += ' /DRefSetupTest=1' }
+        }
+        try { Get-PortableDefines $bad | Out-Null }
+        catch {
+            if ($_.Exception.Message -notin 'Unexpected evidence identity','Invalid TreeSHA256') { throw }
+            continue
+        }
+        throw "Accepted invalid PortableGit parameter: $case"
+    }
+}
+
 function Show-Completion([string] $Text) {
     if ($Text -cnotmatch '\A\{[^\r\n]+\}\r?\n\z' -or $Text.Length -gt 256KB) { throw 'Expected one completion' }
     try {
@@ -339,11 +360,7 @@ function Show-Completion([string] $Text) {
         if ($EvidenceOnly) {
             $clean.evidence = Select-EvidenceFields $report.evidence evidence
             if (!$Target.Equals($clean.evidence.target)) { throw 'Wrong evidence target' }
-            & {
-                param($Evidence)
-                . "$PSScriptRoot\build-setup.ps1" -LoadFunctions
-                Get-PortableDefines $Evidence | Out-Null
-            } $clean.evidence
+            Test-PortableDefines $clean.evidence
         }
     } catch { throw 'Invalid isolated completion report' }
     Write-Host ($clean | ConvertTo-Json -Compress -Depth 12)
@@ -2072,6 +2089,9 @@ function Test-Production {
     $archive = Join-Path $inputs "ref-all-$package-$Target.zip"
     if ((Get-FileHash -LiteralPath $Setup).Hash -cne $binding.setup -or
         (Get-FileHash -LiteralPath $archive).Hash -cne $binding.zip) { throw 'Changed production input' }
+    if ((Get-AuthenticodeSignature -LiteralPath $Setup).Status -ne 'NotSigned') {
+        throw 'Setup signature status differs from release notes'
+    }
     $before = Read-UserPath Environment
     $argsBase = $silent + @("/ROOT=$parent", '/REFPATH=yes')
     Test-PersistentShadow $argsBase "$app\.ref-setup\bin"

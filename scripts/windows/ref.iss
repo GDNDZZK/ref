@@ -1216,7 +1216,11 @@ end;
 function CloseGitStage(Reason: String): String;
 begin
   Result := Reason;
-  if PendingGit.Committed then exit;
+  if PendingGit.Committed then begin
+    if Result <> '' then Result := Result + #13#10 +
+      GitText('Installed Git was retained: ', '已保留安装完成的 Git：') + PendingGit.FinalDir;
+    exit;
+  end;
   if PendingGit.Root <> '' then RollbackPortable(PendingGit);
   if PendingGit.Notice = '' then exit;
   if Result <> '' then Result := Result + #13#10;
