@@ -4,7 +4,7 @@ use crate::util::lock;
 use ref_config::{Config, McpConfig, ProxyConfig};
 use ref_mcp::{McpClient, McpTool, ServerConfig, Transport};
 use ref_proto::{MCP_CONNECTED, MCP_CONNECTING, MCP_DISABLED, MCP_FAILED};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 #[cfg(test)]
@@ -250,7 +250,11 @@ impl McpManager {
     /// Reconciles running MCP servers against the active `configs`:
     /// removes and asynchronously closes servers that were removed, disabled, modified,
     /// or are in `McpStatus::Failed`, then starts connecting enabled servers.
-    pub(crate) fn reconcile(&self, configs: &[Config]) {
+    pub(crate) fn reconcile(
+        &self,
+        configs: &BTreeMap<String, Config>,
+        summary_cwd: Option<&str>,
+    ) -> Vec<(String, String)> {
         #[cfg(test)]
         self.reconciles.fetch_add(1, SeqCst);
         let mut to_close = Vec::new();
@@ -261,7 +265,7 @@ impl McpManager {
                     to_close.push(s.clone());
                     return false;
                 }
-                let wanted = configs.iter().any(|cfg| {
+                let wanted = configs.values().any(|cfg| {
                     cfg.mcp.get(&s.name).is_some_and(|sc| {
                         let expected_proxy = effective_proxy(sc, &cfg.proxy);
                         sc.enabled() && sc == &s.cfg && expected_proxy == s.proxy
@@ -279,9 +283,16 @@ impl McpManager {
                 tokio::spawn(async move { close_client(&name, client).await });
             }
         }
-        for cfg in configs {
-            self.start_servers(cfg);
+        let mut lines = Vec::new();
+        for (cwd, cfg) in configs {
+            if summary_cwd == Some(cwd.as_str()) {
+                // status_lines starts servers and reports from those same handles.
+                lines = self.status_lines(cfg);
+            } else {
+                self.start_servers(cfg);
+            }
         }
+        lines
     }
 
     pub(crate) async fn close_all(&self) {
@@ -374,7 +385,6 @@ async fn connect(server: Arc<McpServer>, conf: ServerConfig) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::BTreeMap;
 
     #[test]
     fn proxy_affects_remote_key_and_config_only() {
@@ -467,7 +477,8 @@ mod tests {
         };
         next_cfg.mcp.insert("local".into(), local.clone());
         next_cfg.mcp.insert("remote".into(), remote.clone());
-        mgr.reconcile(&[next_cfg]);
+        let configs = BTreeMap::from([("work".into(), next_cfg)]);
+        assert!(mgr.reconcile(&configs, None).is_empty());
 
         assert!(!local_srv.lock().closed);
         assert!(!local_srv.cancel.is_cancelled());

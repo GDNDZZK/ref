@@ -198,9 +198,9 @@ pub async fn handle(hub: &Arc<Hub>, conn: &Arc<Conn>, req: Request) -> Reply {
             {
                 extra_warnings.push(warning);
             }
-            let warnings =
-                crate::ops::reload_all_with_warnings(hub, Some(&cwd), extra_warnings).await?;
-            let config = config_info(hub, &cwd).await?;
+            let (cfg, warnings, mcp) =
+                crate::ops::reload_all_with_warnings(hub, &cwd, extra_warnings).await?;
+            let config = config_info_from(cfg, mcp);
             Ok(json!({ "config": config, "warnings": warnings }))
         }
         Request::GetConfigFiles { file, cwd } => {
@@ -2895,6 +2895,11 @@ async fn reload_config(hub: &Arc<Hub>, s: &Arc<Session>) -> Result<PromptPlan, A
 
 async fn config_info(hub: &Arc<Hub>, cwd: &str) -> Result<ServerConfigInfo, String> {
     let cfg = crate::ops::load_config(hub, cwd).await?;
+    let mcp = hub.mcp.status_lines(&cfg);
+    Ok(config_info_from(cfg, mcp))
+}
+
+fn config_info_from(cfg: ref_config::Config, mcp: Vec<(String, String)>) -> ServerConfigInfo {
     let agents = cfg
         .agents
         .values()
@@ -2941,16 +2946,15 @@ async fn config_info(hub: &Arc<Hub>, cwd: &str) -> Result<ServerConfigInfo, Stri
             source: "config".into(),
         })
         .collect();
-    let mcp = hub.mcp.status_lines(&cfg);
-    Ok(ServerConfigInfo {
+    ServerConfigInfo {
         agents,
-        default_agent: cfg.default_agent.clone(),
+        default_agent: cfg.default_agent,
         models,
         commands,
         mcp,
-        tui: cfg.tui.clone(),
+        tui: cfg.tui,
         warnings: cfg.warnings,
-    })
+    }
 }
 
 async fn run_shell(hub: Arc<Hub>, s: Arc<Session>, command: String) {

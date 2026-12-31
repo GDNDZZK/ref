@@ -8,6 +8,7 @@ use crate::store::{SaveResult, SaveWait, TextBase};
 use crate::update::SessionEdit;
 use ref_config::Config;
 use ref_proto::{HistoryChange, ModelRef, SessionEvent, SessionGoal, SessionInfo, SessionStatus};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -1039,32 +1040,61 @@ pub(crate) fn apply_reloaded_config(
 /// Reloads configuration across all live sessions and reconciles MCP servers.
 /// Broadcasts `ServerFrame::ConfigChanged` to connected frontends and returns deduplicated warnings.
 pub async fn reload_all(hub: &Arc<Hub>, trigger_cwd: Option<&str>) -> Result<Vec<String>, String> {
-    reload_all_with_warnings(hub, trigger_cwd, Vec::new()).await
+    let trigger = trigger_cwd.map(|c| reload_cwd(hub, c.trim())).transpose()?;
+    let (pending, configs, warnings) = prepare_reload(hub, trigger.as_deref(), Vec::new()).await?;
+    apply_pending(hub, &pending, &configs)?;
+    finish_reload(hub, &configs, None, &warnings);
+    Ok(warnings)
 }
 
-/// Like [`reload_all`], merging `extra_warnings` into both the broadcast and returned list.
+/// Return the trigger directory's config and MCP status from this reload.
 pub(crate) async fn reload_all_with_warnings(
+    hub: &Arc<Hub>,
+    cwd: &str,
+    extra_warnings: Vec<String>,
+) -> Result<(Config, Vec<String>, Vec<(String, String)>), String> {
+    let cwd = reload_cwd(hub, cwd)?;
+    let (pending, configs, warnings) = prepare_reload(hub, Some(&cwd), extra_warnings).await?;
+    let cfg = configs[&cwd].clone();
+    apply_pending(hub, &pending, &configs)?;
+    let mcp = finish_reload(hub, &configs, Some(&cwd), &warnings);
+    Ok((cfg, warnings, mcp))
+}
+
+fn reload_cwd(hub: &Hub, cwd: &str) -> Result<String, String> {
+    let cwd = hub.effective_cwd(cwd);
+    if !cwd.trim().is_empty() {
+        return Ok(cwd);
+    }
+    std::env::current_dir()
+        .map_err(|e| format!("Cannot determine working directory: {e}"))?
+        .into_os_string()
+        .into_string()
+        .map_err(|_| "Working directory is not valid UTF-8.".into())
+}
+
+async fn prepare_reload(
     hub: &Arc<Hub>,
     trigger_cwd: Option<&str>,
     extra_warnings: Vec<String>,
-) -> Result<Vec<String>, String> {
+) -> Result<(Vec<ReloadTicket>, BTreeMap<String, Config>, Vec<String>), String> {
     let mut cwds = Vec::new();
-    if let Some(c) = trigger_cwd.map(str::trim).filter(|c| !c.is_empty()) {
-        cwds.push(hub.effective_cwd(c));
+    if let Some(cwd) = trigger_cwd {
+        cwds.push(cwd.to_owned());
     }
+    let mut first = BTreeMap::new();
     for s in hub.sessions() {
-        let c = s.lock().info.cwd.clone();
-        if !cwds.contains(&c) {
-            cwds.push(c);
+        let before = ticket(&s, &s.lock());
+        if !cwds.contains(&before.cwd) {
+            cwds.push(before.cwd.clone());
         }
+        first.insert(s.id.clone(), before);
     }
-    if cwds.is_empty()
-        && let Ok(cur) = std::env::current_dir()
-    {
-        cwds.push(hub.effective_cwd(&cur.to_string_lossy()));
+    if cwds.is_empty() {
+        cwds.push(reload_cwd(hub, "")?);
     }
 
-    let mut configs = std::collections::BTreeMap::new();
+    let mut configs = BTreeMap::new();
     let mut warnings = Vec::new();
     push_unique_warnings(&mut warnings, &extra_warnings);
     for cwd in &cwds {
@@ -1073,47 +1103,67 @@ pub(crate) async fn reload_all_with_warnings(
         configs.insert(cwd.clone(), cfg);
     }
 
-    // Include sessions created during the first pass in MCP reconciliation,
-    // but finish every fallible load before mutating even the first session.
+    // Keep the original tickets across reads. Only new sessions need a snapshot.
     let mut pending = Vec::new();
     for s in hub.sessions() {
-        let (cwd, closed) = {
-            let st = s.lock();
-            (st.info.cwd.clone(), st.closed)
-        };
-        if closed {
-            continue;
+        let before = first.remove(&s.id).unwrap_or_else(|| ticket(&s, &s.lock()));
+        pending.push(before);
+    }
+    for before in &pending {
+        if !configs.contains_key(&before.cwd) {
+            let cfg = load_config(hub, &before.cwd).await?;
+            push_unique_warnings(&mut warnings, &cfg.warnings);
+            configs.insert(before.cwd.clone(), cfg);
         }
-        let cfg = match configs.get(&cwd) {
-            Some(c) => c.clone(),
-            None => {
-                let c = load_config(hub, &cwd).await?;
-                push_unique_warnings(&mut warnings, &c.warnings);
-                configs.insert(cwd.clone(), c.clone());
-                c
-            }
-        };
-        pending.push((s, cwd, cfg));
     }
     #[cfg(test)]
     crate::hub::tests::pause_at("reload-planned");
-    for (s, cwd, cfg) in pending {
+    Ok((pending, configs, warnings))
+}
+
+fn apply_pending(
+    hub: &Arc<Hub>,
+    pending: &[ReloadTicket],
+    configs: &BTreeMap<String, Config>,
+) -> Result<(), String> {
+    for before in pending {
+        let s = &before.session;
+        check_reload(hub, s, &s.lock(), before).map_err(|e| e.message)?;
+    }
+
+    // Preflight doesn't reserve sessions. Earlier writes cannot be rolled back.
+    for (applied, before) in pending.iter().enumerate() {
+        let s = &before.session;
+        let cfg = configs[&before.cwd].clone();
         let (info_changed, explicit_changed) = {
             let mut st = s.lock();
-            if st.info.cwd != cwd || crate::api::editable(hub, &s, &st).is_err() {
-                continue;
-            }
+            check_reload(hub, s, &st, before).map_err(|e| {
+                if applied == 0 {
+                    e.message
+                } else {
+                    format!("配置重载部分生效，请重试。{}", e.message)
+                }
+            })?;
             apply_reloaded_config(hub, &mut st, cfg)
         };
         if info_changed || explicit_changed {
-            persist(hub, &s);
+            persist(hub, s);
+            #[cfg(test)]
+            crate::hub::tests::pause_at("reload-saved");
         }
     }
+    Ok(())
+}
 
-    let active_configs: Vec<Config> = configs.into_values().collect();
-    hub.mcp.reconcile(&active_configs);
-    hub.broadcast_config_changed(warnings.clone());
-    Ok(warnings)
+fn finish_reload(
+    hub: &Arc<Hub>,
+    configs: &BTreeMap<String, Config>,
+    summary_cwd: Option<&str>,
+    warnings: &[String],
+) -> Vec<(String, String)> {
+    let mcp = hub.mcp.reconcile(configs, summary_cwd);
+    hub.broadcast_config_changed(warnings.to_vec());
+    mcp
 }
 
 #[cfg(test)]
@@ -3017,6 +3067,53 @@ pub(crate) mod tests {
         assert!(refused.is_err_and(|e| e.contains("foreground session")));
         f.check_return();
         assert!(result.is_err_and(|e| e == BUSY) && unchanged);
+    }
+
+    #[tokio::test]
+    async fn reload_late_busy_reports_partial() {
+        use ref_proto::ServerFrame;
+
+        let f = reload_fixture(true).await;
+        let mcp = f.hub.mcp.counts();
+        let h = f.hub.clone();
+        let work =
+            crate::hub::tests::paused("reload-saved", async move { reload_all(&h, None).await });
+        let close = paused_close(&f.hub, &f.a);
+        let result = work.finish();
+        let refused = close.finish();
+        assert!(refused.is_err_and(|e| e.contains("foreground session")));
+        f.check_return();
+        assert!(result.is_err_and(|e| e.contains("部分生效，请重试") && e.contains(BUSY)));
+
+        let check_models = |tail: &str| {
+            assert!(f.hub.store.flush().is_ok());
+            for (s, model) in [(&f.peer, "second"), (&f.a, tail)] {
+                assert_eq!(s.info().model.model, model);
+                let saved = f.hub.store.load(&s.id).unwrap_or_else(|_| panic!("saved"));
+                assert_eq!(saved.info.model.model, model);
+            }
+        };
+        let broadcasts = || {
+            f.conn
+                .out
+                .drain()
+                .into_iter()
+                .filter(|frame| matches!(frame, ServerFrame::ConfigChanged { .. }))
+                .count()
+        };
+        check_models("first");
+        assert_eq!(f.hub.mcp.counts(), mcp);
+        assert_eq!(broadcasts(), 0);
+
+        let warnings = reload_all(&f.hub, None).await.expect("retry");
+        assert_eq!(warnings, ["D1"]);
+        check_models("second");
+        let [lookups, starts, reads, reconciles] = mcp;
+        assert_eq!(
+            f.hub.mcp.counts(),
+            [lookups + 1, starts + 1, reads, reconciles + 1]
+        );
+        assert_eq!(broadcasts(), 1);
     }
 
     pub(crate) async fn close_history(hub: &Arc<Hub>, s: &Arc<Session>) {

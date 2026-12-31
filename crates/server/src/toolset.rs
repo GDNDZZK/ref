@@ -638,11 +638,11 @@ fn compact_context_tool(s: &Arc<Session>, input: &Value) -> ToolOutput {
 
 async fn reload_config_tool(hub: &Arc<Hub>, s: &Arc<Session>) -> ToolOutput {
     let cwd = s.lock().info.cwd.clone();
-    let warnings = match crate::ops::reload_all(hub, Some(&cwd)).await {
-        Ok(w) => w,
-        Err(e) => return ToolOutput::err(format!("Reload failed: {e}")),
-    };
-    let cfg = s.lock().cfg.clone();
+    let (cfg, warnings, mcp_lines) =
+        match crate::ops::reload_all_with_warnings(hub, &cwd, Vec::new()).await {
+            Ok(result) => result,
+            Err(e) => return ToolOutput::err(format!("Reload failed: {e}")),
+        };
     let model = cfg
         .model
         .as_ref()
@@ -664,7 +664,6 @@ async fn reload_config_tool(hub: &Arc<Hub>, s: &Arc<Session>) -> ToolOutput {
     } else {
         agents.join(", ")
     };
-    let mcp_lines = hub.mcp.status_lines(&cfg);
     let mcp_text = if mcp_lines.is_empty() {
         "none".to_string()
     } else {
