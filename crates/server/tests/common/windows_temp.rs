@@ -29,8 +29,13 @@ fn checked_temp() -> std::io::Result<PathBuf> {
         Some((drive, depth))
     }
 
-    // Drop only the optional final separator so the last open targets TEMP itself.
+    // Setup builds as the runner but executes under a separate, restricted account.
+    #[cfg(ref_setup_fixture)]
+    let raw = Path::new(env!("REF_SETUP_FIXTURE_ROOT")).join("temporary");
+    #[cfg(not(ref_setup_fixture))]
     let raw = Path::new(option_env!("TEMP").ok_or(InvalidInput)?);
+
+    // Drop only the optional final separator so the last open targets TEMP itself.
     let text = raw.to_str().ok_or(InvalidInput)?;
     let text = text.strip_suffix('\\').unwrap_or(text);
     let (drive, depth) = dos_shape(text).ok_or(InvalidInput)?;
@@ -63,7 +68,7 @@ fn checked_temp() -> std::io::Result<PathBuf> {
         pins.push(file);
     }
 
-    let canonical = dunce::canonicalize(raw)?;
+    let canonical = dunce::canonicalize(text)?;
     if canonical.to_str().and_then(dos_shape) != Some((drive, depth)) {
         return Err(InvalidData.into());
     }

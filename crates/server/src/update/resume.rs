@@ -5226,7 +5226,7 @@ mod tests {
     }
 
     fn pin_object(data: &Path) -> (String, Object) {
-        let path = data.join("attachments/.handoff");
+        let path = data.join("attachments").join(".handoff");
         let mut names = path.read_dir().unwrap_or_else(|_| panic!("pin directory"));
         let name = names.next().and_then(Result::ok).expect("pin").file_name();
         assert!(names.next().is_none());
@@ -6963,6 +6963,7 @@ mod tests {
                 .is_err()
         );
         assert!(result_path(&dir).exists() && resume_path(&dir).exists());
+        drop(snapshot);
         drop(slot);
         std::fs::remove_dir_all(dir).unwrap();
     }
