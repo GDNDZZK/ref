@@ -103,6 +103,8 @@ jobs:
           $params = @{ Target = $env:TARGET; FixtureRoot = "RefTest-$env:GITHUB_RUN_ID" }
           $report = ./scripts/windows/test-setup.ps1 @params -EvidenceOnly -RealArchive
           if ($env:MODE -ceq 'real-fixture') {
+            if (!(Get-Command ninja -ErrorAction SilentlyContinue)) { choco install ninja -y }
+            ninja --version
             ./scripts/windows/build-setup.ps1 -InstallCompiler "$env:RUNNER_TEMP\inno"
             New-Item -Type Directory "$env:RUNNER_TEMP\launcher" | Out-Null
             rustc --edition=2024 --target $env:TARGET -O scripts/windows/ref-launcher.rs -o "$env:RUNNER_TEMP\launcher\ref.exe"
@@ -152,7 +154,6 @@ jobs:
     name: build (${{ matrix.target }})
     needs: web
     strategy:
-      fail-fast: false
       matrix:
         include:
           - { target: x86_64-unknown-linux-gnu, os: ubuntu-22.04 }
@@ -226,7 +227,6 @@ jobs:
     name: gui (${{ matrix.target }})
     needs: web
     strategy:
-      fail-fast: false
       matrix:
         include:
           - { target: x86_64-unknown-linux-gnu, os: ubuntu-24.04 }
@@ -320,7 +320,6 @@ jobs:
     env:
       SETUP_MODE: ${{ needs.frontend.outputs.setup }}
     strategy:
-      fail-fast: false
       matrix:
         include:
           - { target: x86_64-unknown-linux-gnu, os: ubuntu-24.04 }
@@ -427,7 +426,7 @@ jobs:
                 throw 'ZIP changed during inspection'
               }
             } finally { $source.Dispose() }
-          } catch { throw 'Could not verify the production ZIP during inspection' }
+          } catch { throw "Production ZIP inspection failed ($target): $_" }
           "INSPECTED_ZIP=$digest" >> $env:GITHUB_ENV
 
       - uses: TheMrMilchmann/setup-msvc-dev@v4
@@ -783,12 +782,19 @@ jobs:
         run: |
           set -euo pipefail
           if [[ "$TAG" == v0.3.0-rc.12 && "$GITHUB_RUN_ATTEMPT" != 1 ]]; then exit 1; fi
-          commit=$(gh api "repos/$GH_REPO/commits/refs/tags/$TAG" --jq '.sha')
-          [[ "$commit" == "$GITHUB_SHA" ]] || { echo '::error::Release tag moved'; exit 1; }
           existing=$(gh api --paginate "repos/$GH_REPO/releases?per_page=100" --jq '.[].tag_name')
           if grep -Fqx -- "$TAG" <<< "$existing"; then
             echo 'Refusing to replace an existing release.' >&2
             exit 1
+          fi
+          object=$(gh api "repos/$GH_REPO/git/ref/tags/$TAG" --jq '.object | [.type, .sha] | @tsv')
+          read -r kind oid <<< "$object"
+          while [[ "$kind" == tag ]]; do
+            object=$(gh api "repos/$GH_REPO/git/tags/$oid" --jq '.object | [.type, .sha] | @tsv')
+            read -r kind oid <<< "$object"
+          done
+          if [[ "$kind" != commit || "$oid" != "$GITHUB_SHA" ]]; then
+            echo '::error::Release tag does not point to this commit.'; exit 1
           fi
           notes_file=".github/release-notes/$TAG.md"
           if [[ ! -f "$notes_file" && "$TAG" == *-* ]]; then notes_file=".github/release-notes/${TAG%%-*}.md"; fi

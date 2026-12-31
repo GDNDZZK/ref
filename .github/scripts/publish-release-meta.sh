@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Checks out (or initializes) the orphan `release-meta` branch, syncs release metadata
-# via sync-release-meta.py, commits if changed, and pushes with one conflict retry.
+# via sync-release-meta.py, commits if changed, and pushes once.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -26,8 +26,7 @@ git_remote() {
 }
 
 prepare_worktree() {
-  rm -rf "${WORK_DIR}"
-  mkdir -p "${WORK_DIR}"
+  mkdir -- "${WORK_DIR}"
   git -C "${WORK_DIR}" init -q
   git -C "${WORK_DIR}" remote add origin "${REMOTE_URL}"
 
@@ -45,31 +44,19 @@ prepare_worktree() {
   fi
 }
 
-for attempt in 1 2; do
-  prepare_worktree
-  python3 "${SCRIPT_DIR}/sync-release-meta.py" --output-dir "${WORK_DIR}"
+prepare_worktree
+python3 "${SCRIPT_DIR}/sync-release-meta.py" --output-dir "${WORK_DIR}"
 
-  git -C "${WORK_DIR}" add -A
-  if [[ -z "$(git -C "${WORK_DIR}" status --porcelain)" ]]; then
-    echo "No release metadata changes detected; skipping commit and push."
-    exit 0
-  fi
+git -C "${WORK_DIR}" add -A
+if [[ -z "$(git -C "${WORK_DIR}" status --porcelain)" ]]; then
+  echo "No release metadata changes detected; skipping commit and push."
+  exit 0
+fi
 
-  git -C "${WORK_DIR}" \
-    -c user.name="github-actions[bot]" \
-    -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
-    commit -m "chore(release-meta): sync release metadata"
+git -C "${WORK_DIR}" \
+  -c user.name="github-actions[bot]" \
+  -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+  commit -m "chore(release-meta): sync release metadata"
 
-  if git_remote -C "${WORK_DIR}" push origin "HEAD:refs/heads/${META_BRANCH}"; then
-    echo "Successfully pushed '${META_BRANCH}'."
-    exit 0
-  fi
-
-  if [[ "${attempt}" -eq 1 ]]; then
-    echo "Push to '${META_BRANCH}' failed (possible race); pulling latest and retrying once..." >&2
-    sleep 2
-  else
-    echo "::error::Failed to push '${META_BRANCH}' after retry." >&2
-    exit 1
-  fi
-done
+git_remote -C "${WORK_DIR}" push origin "HEAD:refs/heads/${META_BRANCH}"
+echo "Successfully pushed '${META_BRANCH}'."

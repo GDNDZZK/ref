@@ -17,7 +17,6 @@ import os
 import re
 import sys
 import tempfile
-import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -31,7 +30,6 @@ DEFAULT_API_URL = "https://api.github.com"
 DEFAULT_USER_AGENT = "ref-release-meta-sync"
 GITHUB_API_VERSION = "2022-11-28"
 HTTP_TIMEOUT_SECS = 30
-HTTP_MAX_ATTEMPTS = 3
 U64_MAX = (1 << 64) - 1
 
 _ASCII_ID_RE = re.compile(r"^[A-Za-z0-9-]+$", re.ASCII)
@@ -254,35 +252,12 @@ _HTTP_OPENER = urllib.request.build_opener(_CrossHostAuthStripRedirectHandler())
 
 
 def _http_get(url: str, headers: dict[str, str]) -> tuple[bytes, Any]:
-    last_err: Exception | None = None
-    for attempt in range(1, HTTP_MAX_ATTEMPTS + 1):
-        req = urllib.request.Request(url, headers=headers, method="GET")
-        try:
-            with _HTTP_OPENER.open(req, timeout=HTTP_TIMEOUT_SECS) as resp:
-                return resp.read(), resp.headers
-        except urllib.error.HTTPError as err:
-            last_err = err
-            # Retry transient server errors and rate-limit responses.
-            if err.code in (429, 500, 502, 503, 504) and attempt < HTTP_MAX_ATTEMPTS:
-                time.sleep(attempt * 2)
-                continue
-            body_snippet = ""
-            try:
-                body_snippet = err.read(300).decode("utf-8", errors="replace").strip()
-            except (OSError, http.client.HTTPException, ValueError) as read_err:
-                print(
-                    f"warning: failed to read HTTP {err.code} error body for {url}: {read_err}",
-                    file=sys.stderr,
-                )
-            detail = f": {body_snippet}" if body_snippet else ""
-            raise RuntimeError(f"HTTP {err.code} fetching {url}{detail}") from err
-        except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as err:
-            last_err = err
-            if attempt < HTTP_MAX_ATTEMPTS:
-                time.sleep(attempt * 2)
-                continue
-            raise RuntimeError(f"network error fetching {url}: {err}") from err
-    raise RuntimeError(f"failed fetching {url}: {last_err}")
+    req = urllib.request.Request(url, headers=headers, method="GET")
+    try:
+        with _HTTP_OPENER.open(req, timeout=HTTP_TIMEOUT_SECS) as resp:
+            return resp.read(), resp.headers
+    except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as err:
+        raise RuntimeError(f"network error fetching {url}: {err}") from err
 
 
 def _github_headers(token: str | None, accept: str) -> dict[str, str]:
@@ -1157,12 +1132,13 @@ def main(argv: list[str] | None = None) -> int:
     raw_releases = fetch_all_releases(api_url=api_url, repository=repository, token=token)
     assets = rc12_assets(raw_releases)
     expected = os.environ.get("RC12_MANIFEST", "")
-    publishing = os.environ.get("PUBLISH_TAG") == RC12
-    if not assets and (expected or publishing):
+    require_rc = os.environ.get("PUBLISH_TAG") == RC12
+    publishing = require_rc and os.environ.get("GITHUB_EVENT_NAME") == "push"
+    if not assets and (expected or require_rc):
         raise RuntimeError("missing rc.12 release")
     if args.readback:
         if assets:
-            if publishing and os.environ.get("GITHUB_EVENT_NAME") == "push" and not expected:
+            if publishing and not expected:
                 raise RuntimeError("missing rc.12 acceptance digest")
             readback(assets, token, expected or assets["SHA256SUMS"]["digest"][7:])
         return 0
