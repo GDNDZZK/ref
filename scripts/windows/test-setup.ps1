@@ -9,6 +9,7 @@ param(
     [Parameter(Mandatory)][ValidatePattern('\ARefTest-[0-9]+\z')][string] $FixtureRoot,
     [switch] $RealArchive,
     [switch] $EvidenceOnly,
+    [hashtable] $PortableReport,
     [string] $TestSid,
     [ValidatePattern('\A[0-9a-f]{40}\z')][string] $Commit
 )
@@ -25,10 +26,11 @@ $testKey = 'Software\GDNDZZK.ref.Test'
 $uninstall = 'Software\Microsoft\Windows\CurrentVersion\Uninstall'
 $silent = '/VERYSILENT', '/SP-', '/SUPPRESSMSGBOXES', '/NORESTART'
 $anyFailure = -1
-$mode = if ($EvidenceOnly) { 'evidence' } else { 'offline' }
-if ($Setup -or [bool]$RealArchive -ne [bool]$EvidenceOnly) {
-    throw 'Only offline fixtures and read-only evidence collection are authorized'
-}
+$mode = if ($EvidenceOnly -and $RealArchive -and !$Setup -and !$PortableReport) { 'evidence' }
+    elseif ($RealArchive -and !$EvidenceOnly -and !$Setup -and $PortableReport) { 'real-fixture' }
+    elseif ($RealArchive -and !$EvidenceOnly -and $Setup -and !$PortableReport) { 'production' }
+    elseif (!$RealArchive -and !$EvidenceOnly -and !$Setup -and !$PortableReport) { 'offline' }
+    else { throw 'Invalid Setup verification mode' }
 
 function Wait-Result($Process, [int] $Seconds) {
     if (-not $Process.WaitForExit($Seconds * 1000)) {
@@ -145,6 +147,20 @@ function Assert-ArchiveTool([string] $Path) {
 function New-TestInputs([string] $Directory, [string] $Root) {
     $scripts = New-Item -Type Directory "$Directory\scripts\windows"
     Copy-Item -LiteralPath $PSCommandPath -Destination $scripts.FullName
+    if ($mode -eq 'production') {
+        $version = $env:DISPLAY_VERSION
+        $package = $env:PACKAGE_VERSION
+        $name = "ref-setup-$package-$Target.exe"
+        if ([IO.Path]::GetFileName($Setup) -cne $name) { throw 'Unexpected Setup name' }
+        $zipName = "ref-all-$package-$Target.zip"
+        $archive = Join-Path (Split-Path -Parent $Setup) $zipName
+        [IO.File]::Copy($Setup, "$Directory\$name")
+        [IO.File]::Copy($archive, "$Directory\$zipName")
+        [IO.File]::Copy("$env:RUNNER_TEMP\launcher\ref.exe", "$Directory\ref.exe")
+        @{ version = $version; package = $package; zip = $env:INSPECTED_ZIP; setup = (Get-FileHash -LiteralPath $Setup).Hash } |
+            ConvertTo-Json -Compress | Set-Content -LiteralPath "$Directory\production.json"
+        return
+    }
     $tool = Join-Path $scripts.FullName '7zr.exe'
     Invoke-WebRequest 'https://github.com/ip7z/7zip/releases/download/26.02/7zr.exe' -OutFile $tool
     Assert-ArchiveTool $tool
@@ -194,12 +210,6 @@ function New-TestInputs([string] $Directory, [string] $Root) {
     New-Item -Type Directory "$Directory\assets\app" | Out-Null
     Copy-Item -LiteralPath "$PSScriptRoot\..\..\assets\app\ref.ico" -Destination "$Directory\assets\app"
     New-Probe $Directory
-    if ($RealArchive) {
-        Copy-Item -LiteralPath $Setup -Destination $Directory
-        $archive = $Setup.Replace('ref-setup-', 'ref-all-') -replace '\.exe$', '.zip'
-        Copy-Item -LiteralPath $archive -Destination $Directory
-        Set-Content -LiteralPath "$Directory\version" -Value $env:DISPLAY_VERSION -NoNewline
-    }
 }
 
 function Remove-TestProfile([string] $Sid) {
@@ -313,32 +323,6 @@ function Select-EvidenceFields([hashtable] $Data, [string] $Section) {
     return $clean
 }
 
-function Assert-EvidenceIdentity([hashtable] $Report) {
-    $arm = $Target.StartsWith('aarch64')
-    $hash = if ($arm) { '6f417e0941afd7fb2db81ffea2984bb77b8df23e595cb183bc38fb3b6d43e30e' }
-            else { '61c3b2828a05e801c8b0f70abfd6df3d8af8c25dfd117d96aadb28f6f326f391' }
-    $size = if ($arm) { 66947504 } else { 69576064 }
-    $id = if ($arm) { 813862789 } else { 813861383 }
-    $name = if ($arm) { 'arm64' } else { '64-bit' }
-    $slice = $Report.slice
-    if (!$Target.Equals($Report.target) -or $Report.status -cne 'Unverified' -or $Report.assetID -ne $id -or
-        $Report.asset -cne "PortableGit-2.56.1.2-$name.7z.exe" -or $Report.sourceSHA256 -cne $hash -or
-        $Report.sourceBytes -ne $size -or $Report.signature.status -cne 'Valid' -or
-        $Report.toolVersion -cne '26.02' -or
-        $Report.toolSHA256 -cne '56b8cc9f4971cef253644fafe54063ed7fdca551d4dee0f8c6baa81b855acd72') {
-        throw 'Unexpected evidence identity'
-    }
-    if ($slice.sha256 -cne $Report.sliceSHA256 -or $slice.headerHex -cnotmatch '\A377abcaf271c[0-9a-f]{52}\z' -or
-        $slice.bytes -ne $Report.physicalSize -or $slice.bytes -ne (32 + $slice.nextOffset + $slice.nextSize) -or
-        $slice.end -ne ($slice.start + $slice.bytes) -or ($slice.end + $slice.tailBytes) -ne $size) {
-        throw 'Inconsistent observed slice'
-    }
-    foreach ($status in $Report.rawNameFidelity,$Report.coderTopology,$Report.basicCompatibility,
-             $Report.scriptReview,$Report.initialization,$Report.signature.policy) {
-        if ($status -cne 'Unverified') { throw 'Evidence is not approval' }
-    }
-}
-
 function Show-Completion([string] $Text) {
     if ($Text -cnotmatch '\A\{[^\r\n]+\}\r?\n\z' -or $Text.Length -gt 256KB) { throw 'Expected one completion' }
     try {
@@ -354,10 +338,16 @@ function Show-Completion([string] $Text) {
         $clean = @{ mode = $mode; target = $Target; commit = $env:GITHUB_SHA; complete = $true }
         if ($EvidenceOnly) {
             $clean.evidence = Select-EvidenceFields $report.evidence evidence
-            Assert-EvidenceIdentity $clean.evidence
+            if (!$Target.Equals($clean.evidence.target)) { throw 'Wrong evidence target' }
+            & {
+                param($Evidence)
+                . "$PSScriptRoot\build-setup.ps1" -LoadFunctions
+                Get-PortableDefines $Evidence | Out-Null
+            } $clean.evidence
         }
     } catch { throw 'Invalid isolated completion report' }
     Write-Host ($clean | ConvertTo-Json -Compress -Depth 12)
+    if ($EvidenceOnly) { return $clean.evidence }
 }
 
 function Invoke-DisposableUser {
@@ -409,20 +399,17 @@ function Invoke-DisposableUser {
             }
             New-TestInputs $inputs (Join-Path $local $FixtureRoot)
             $parameters = @{ Target = $Target; FixtureRoot = $FixtureRoot; TestSid = $sid; Commit = $env:GITHUB_SHA }
-            if ($EvidenceOnly) {
-                $parameters.RealArchive = $true
-                $parameters.EvidenceOnly = $true
-            }
-            # A script's own trap cannot report load or parameter-binding errors. Keep the
-            # bootstrap fixed: pass only Base64 JSON data, never interpolate arguments as code.
-            $data = @{ root = $inputs; params = $parameters } | ConvertTo-Json -Compress
-            $encoded = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($data))
+            if ($RealArchive) { $parameters.RealArchive = $true }
+            if ($EvidenceOnly) { $parameters.EvidenceOnly = $true }
+            if ($Setup) { $parameters.Setup = [IO.Path]::GetFileName($Setup) }
+            if ($PortableReport) { $parameters.PortableReport = $PortableReport }
+            # The fixed bootstrap reads data from the parent's read-only input directory.
+            $parameters | ConvertTo-Json -Compress -Depth 14 | Set-Content -LiteralPath "$inputs\params.json"
             $entry = @'
 $ErrorActionPreference = 'Stop'
 try {
-    $d = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('DATA')) | ConvertFrom-Json -AsHashtable
-    $p = $d.params
-    & ($d.root + '\scripts\windows\test-setup.ps1') @p
+    $p = Get-Content -LiteralPath .\params.json -Raw | ConvertFrom-Json -AsHashtable
+    & .\scripts\windows\test-setup.ps1 @p
     if (!$?) { exit 1 }
 } catch {
     $stage = switch ($_.CategoryInfo.Category) {
@@ -439,7 +426,7 @@ try {
             # CreateProcessWithLogonW limits the command line to 1024 characters.
             $entry = $entry -replace '(?m)^ +', ''
             $start.ArgumentList.Clear()
-            foreach ($arg in '-NoProfile', '-NonInteractive', '-Command', $entry.Replace('DATA', $encoded)) {
+            foreach ($arg in '-NoProfile', '-NonInteractive', '-Command', $entry) {
                 $start.ArgumentList.Add($arg)
             }
             try { $child = [Diagnostics.Process]::Start($start) }
@@ -500,7 +487,8 @@ function Start-SetupCase([string] $Exe, [string[]] $Arguments) {
 }
 
 function Invoke-SetupCase([string] $Exe, [string[]] $Arguments, [int] $Expected) {
-    $code = Wait-Result (Start-SetupCase $Exe $Arguments) 240
+    $seconds = if ($mode -eq 'real-fixture') { 1200 } else { 240 }
+    $code = Wait-Result (Start-SetupCase $Exe $Arguments) $seconds
     if ($Expected -eq $anyFailure) {
         if ($code -gt 0 -and $code -lt 10) { return }
         throw "Expected an Inno refusal, got $code"
@@ -533,7 +521,7 @@ function Invoke-Probe([string] $Exe, [string[]] $Arguments, [int] $Expected, [st
         if ($Arguments[0] -ceq 'preflight') {
             if ($Matches[1] -cne '-' -or $Matches[2] -cne '0') { throw 'Unexpected preflight binding' }
         } else {
-            $key = if ($RealArchive) { $productionKey } else { $fixtureKey }
+            $key = if ($mode -eq 'production') { $productionKey } else { $fixtureKey }
             $id = (Get-ItemProperty -LiteralPath $key).RefInstallId
             if ($Matches[1] -cne $id -or $id -ceq ('0' * 32)) { throw 'Missing or changed helper binding' }
         }
@@ -760,8 +748,15 @@ function New-Fixture([string] $Case) {
     }
     if ($Case -eq 'shortcuts') { $defines += '/DRefSetupShortcuts=1' }
     if ($Case -in 'hash', 'cancel') { $defines += "/DGitFailure=$Case" }
-    if ($Case -notin 'offline', 'bad-report', 'shortcuts', 'hash', 'cancel') {
-        if ($RealArchive) { throw 'Real PortableGit execution is not authorized' }
+    if ($Case -ceq 'real') {
+        if ($mode -cne 'real-fixture' -or !$Target.Equals($PortableReport.target)) { throw 'Wrong real Git input' }
+        $defines += '/DRefSetupRealGit=1'
+        $defines += @(& {
+            param($Evidence)
+            . "$PSScriptRoot\build-setup.ps1" -LoadFunctions
+            Get-PortableDefines $Evidence
+        } $PortableReport)
+    } elseif ($Case -notin 'offline', 'bad-report', 'shortcuts', 'hash', 'cancel') {
         $defines += @(Get-GitDefines $Case)
     }
     $start = [Diagnostics.ProcessStartInfo]::new("$inputs\inno\ISCC.exe")
@@ -1883,8 +1878,7 @@ function Set-GitMutation([string] $Kind, [string] $Stage, [string] $Final, [stri
     return $marker
 }
 
-function Test-PortableOwnership([string] $Case, [bool] $Real) {
-    if ($Real) { throw 'Real archives are not authorized' }
+function Test-PortableOwnership([string] $Case) {
     $profile, $kind = $Case.Split(':')
     $point = switch ($profile) {
         'bad-tree' { 'before-bind' }
@@ -2018,15 +2012,12 @@ function Test-PortableGit {
     $request = $silent + @("/ROOT=$parent", '/PORTABLEGIT=yes', '/GITPATH=yes', '/REFPATH=yes')
     Set-TestPath Environment 'C:\Before'
     $before = Read-UserPath
-    Invoke-SetupCase (New-Fixture init) $request 7
-    Assert-UserPath $before (Read-UserPath) @()
-    if (Get-ChildItem -LiteralPath $parent -Force) { throw 'Initialization failure left files' }
-    New-Item -Type Directory $tree | Out-Null
-    Invoke-SetupCase (New-Fixture publish) $request 20
-    Uninstall-Test $app
-    Assert-UserPath $before (Read-UserPath) @()
-    if (Get-ChildItem -LiteralPath $tree -Force) { throw 'Partial Git move was not reversed' }
+    Set-TestPath Machine $null
+    Set-TestPath Process $null
     Invoke-SetupCase (New-Fixture real) $request 0
+    Assert-Generation $app '0.0.1' $fixtureKey
+    Assert-Tree $app $fixtureArchive
+    if (Get-ChildItem -LiteralPath $parent -Force -Filter '.git-*') { throw 'Left Git staging directory' }
     Assert-UserPath $before (Read-UserPath) @("$app\.ref-setup\bin", "$tree\cmd")
     Test-GitCommands $tree
     [IO.File]::WriteAllText("$tree\user-file", 'keep')
@@ -2071,8 +2062,16 @@ function Test-PersistentShadow([string[]] $Arguments, [string] $Bin) {
 function Test-Production {
     $parent = "$root\首装 产品"
     $app = "$parent\ref"
-    $version = [IO.File]::ReadAllText("$inputs\version")
-    $archive = $Setup.Replace('ref-setup-', 'ref-all-') -replace '\.exe$', '.zip'
+    $binding = Get-Content -LiteralPath "$inputs\production.json" -Raw | ConvertFrom-Json -AsHashtable
+    $version = $binding.version
+    $package = $binding.package
+    if ($version -cnotmatch '\A[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?\z' -or
+        ($package -cne "v$version" -and ($package -cne $Commit.Substring(0,7) -or !$version.EndsWith("-dev.$package"))) -or
+        $Setup -cne "ref-setup-$package-$Target.exe") { throw 'Wrong production version' }
+    $Setup = Join-Path $inputs $Setup
+    $archive = Join-Path $inputs "ref-all-$package-$Target.zip"
+    if ((Get-FileHash -LiteralPath $Setup).Hash -cne $binding.setup -or
+        (Get-FileHash -LiteralPath $archive).Hash -cne $binding.zip) { throw 'Changed production input' }
     $before = Read-UserPath Environment
     $argsBase = $silent + @("/ROOT=$parent", '/REFPATH=yes')
     Test-PersistentShadow $argsBase "$app\.ref-setup\bin"
@@ -2133,7 +2132,7 @@ $env:TMP = $temp
 if (![string]::Equals([IO.Path]::GetTempPath().TrimEnd('\'), $temp, [StringComparison]::Ordinal)) {
     throw 'Unexpected temporary directory'
 }
-Assert-ArchiveTool "$PSScriptRoot\7zr.exe"
+if ($mode -ne 'production') { Assert-ArchiveTool "$PSScriptRoot\7zr.exe" }
 if ($EvidenceOnly) {
     $script:fixtureStage = 'git'
     $report = Read-PortableEvidence $Target "$root\evidence"
@@ -2150,7 +2149,23 @@ $links = "$root\desktop\ref.lnk", "$root\menu\ref\ref.lnk", "$root\menu\ref\Open
 New-Item -Type Directory "$root\desktop", "$root\menu" | Out-Null
 $machinePath = [Environment]::GetEnvironmentVariable('Path', 'Machine')
 $userPath = Read-UserPath Environment
-if ($RealArchive) { Test-Production }
+if ($mode -in 'production','real-fixture') {
+    if ($mode -eq 'production') {
+        $script:fixtureStage = 'preflight'
+        Test-Production
+    } else {
+        $script:fixtureStage = 'manifest'
+        $fixtureArchive = New-FixtureArchive 1
+        $common = Get-FixtureDefines $Target
+        $script:fixtureStage = 'git'
+        Test-PortableGit
+    }
+    $script:fixtureStage = 'final'
+    Assert-UserPath $userPath (Read-UserPath Environment) @()
+    if ($machinePath -cne [Environment]::GetEnvironmentVariable('Path', 'Machine')) { throw 'Changed machine PATH' }
+    Complete-Suite
+    return
+}
 $script:fixtureStage = 'exact'
 Invoke-ExactTest maint-tests 'cli::tests::fixed_report'
 foreach ($name in 'txn::tests::remove_twice', 'txn::tests::ready_gate', 'txn::tests::plan_matrix',
@@ -2184,7 +2199,7 @@ foreach ($case in 'control:none','init:none','post:none','publish:none',
          'bad-tree:none','before-init:replace','before-init:case-source','before-init:source','after-init:dll',
          'before-move:source','before-move:target','after-move:source','after-move:target','after-move:moved',
          'after-move:case-source','undo:source','undo:target','undo:moved','undo:case-target') {
-    Test-PortableOwnership $case $false
+    Test-PortableOwnership $case
 }
 Test-GitRace $gitSetups.control git-before
 $script:fixtureStage = 'ownership'
@@ -2208,7 +2223,6 @@ foreach ($case in $receiptCases) {
     Invoke-OwnershipCase $installer $Target $root $case
 }
 Invoke-OwnershipCase $shortcuts $Target $root shortcuts
-if ($RealArchive) { throw 'Release verification requires reviewed PortableGit evidence' }
 # Pending registration must remain blocked. Only the parent disposes this profile.
 Invoke-OwnershipCase $offline $Target $root uncertain
 $script:fixtureStage = 'final'

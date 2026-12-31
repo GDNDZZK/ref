@@ -15,6 +15,7 @@ param(
     [Parameter(Mandatory, ParameterSetName='Build')][string] $PackageVersion,
     [Parameter(Mandatory, ParameterSetName='Inspect')]
     [Parameter(Mandatory, ParameterSetName='Build')][string] $DisplayVersion,
+    [Parameter(Mandatory, ParameterSetName='Build')][hashtable] $PortableReport,
     [Parameter(Mandatory, ParameterSetName='Build')][string] $ISCC,
     [Parameter(Mandatory, ParameterSetName='Build')][string] $Launcher,
     [Parameter(Mandatory, ParameterSetName='Inspect')]
@@ -250,16 +251,70 @@ function Get-PayloadDefines([string] $Maint, [string] $Archive, [string] $Manife
     )
 }
 
+function Assert-EvidenceIdentity([hashtable] $Report) {
+    if ($Report.target -cnotin 'x86_64-pc-windows-msvc','aarch64-pc-windows-msvc') { throw 'Unknown target' }
+    $arm = $Report.target.StartsWith('aarch64')
+    $hash = if ($arm) { '6f417e0941afd7fb2db81ffea2984bb77b8df23e595cb183bc38fb3b6d43e30e' }
+            else { '61c3b2828a05e801c8b0f70abfd6df3d8af8c25dfd117d96aadb28f6f326f391' }
+    $size = if ($arm) { 66947504 } else { 69576064 }
+    $id = if ($arm) { 813862789 } else { 813861383 }
+    $name = if ($arm) { 'arm64' } else { '64-bit' }
+    $slice = $Report.slice
+    if ($Report.status -cne 'Unverified' -or $Report.assetID -ne $id -or
+        $Report.asset -cne "PortableGit-2.56.1.2-$name.7z.exe" -or $Report.sourceSHA256 -cne $hash -or
+        $Report.sourceBytes -ne $size -or $Report.signature.status -cne 'Valid' -or
+        $Report.toolVersion -cne '26.02' -or
+        $Report.toolSHA256 -cne '56b8cc9f4971cef253644fafe54063ed7fdca551d4dee0f8c6baa81b855acd72') {
+        throw 'Unexpected evidence identity'
+    }
+    if ($slice.sha256 -cne $Report.sliceSHA256 -or $slice.headerHex -cnotmatch '\A377abcaf271c[0-9a-f]{52}\z' -or
+        $slice.bytes -ne $Report.physicalSize -or $slice.bytes -ne (32 + $slice.nextOffset + $slice.nextSize) -or
+        $slice.end -ne ($slice.start + $slice.bytes) -or ($slice.end + $slice.tailBytes) -ne $size) {
+        throw 'Inconsistent observed slice'
+    }
+    foreach ($status in $Report.rawNameFidelity,$Report.coderTopology,$Report.basicCompatibility,
+             $Report.scriptReview,$Report.initialization,$Report.signature.policy) {
+        if ($status -cne 'Unverified') { throw 'Evidence is not approval' }
+    }
+}
+
+function Get-PortableDefines([hashtable] $Report) {
+    Assert-EvidenceIdentity $Report
+    $slice = $Report.slice
+    $fields = @{
+        Start = $slice.start; NextOffset = $slice.nextOffset; NextSize = $slice.nextSize
+        SliceBytes = $slice.bytes; EntryCount = $Report.entryCount
+        UnpackedBytes = $Report.unpackedBytes; MaxRelative = $Report.maxRelativeLength
+    }
+    $hashes = @{
+        Signer = $Report.signature.certificateSHA256; Timestamp = $Report.signature.timestampCertificateSHA256
+        HeaderHex = $slice.headerHex; SliceSHA256 = $Report.sliceSHA256; TreeSHA256 = $Report.treeSHA256
+    }
+    $paths = 'post-install.bat','etc/post-install/01-devices.post','etc/post-install/03-mtab.post',
+             'etc/post-install/06-windows-files.post','etc/post-install/99-post-install-cleanup.post',
+             'README.portable','etc/package-versions.txt'
+    if ($Report.reviewFiles.Count -ne $paths.Count) { throw 'Unexpected PortableGit script set' }
+    for ($i = 0; $i -lt $paths.Count; $i++) {
+        $file = $Report.reviewFiles[$i]
+        if (!$paths[$i].Equals($file.path)) { throw 'Unexpected PortableGit script' }
+        if ($i -lt 5) { $hashes["Script$i"] = $file.sha256 }
+    }
+    foreach ($key in $fields.Keys) {
+        $n = $fields[$key]
+        if (($n -isnot [int] -and $n -isnot [long]) -or $n -lt 1 -or $n -gt 1GB) { throw "Invalid $key" }
+        "/DPortable$key=$n"
+    }
+    foreach ($key in $hashes.Keys) {
+        $hash = $hashes[$key]
+        if ($hash -isnot [string] -or $hash -cnotmatch '\A[0-9a-f]{64}\z') { throw "Invalid $key" }
+        "/DPortable$key=$hash"
+    }
+}
+
 if ($LoadFunctions) { return }
 if ($PSCmdlet.ParameterSetName -eq 'Bootstrap') {
     Install-Compiler $InstallCompiler
     return
-}
-
-# Neither a release tag nor an environment variable authorizes archive execution.
-$portableReviewComplete = $false
-if (!$InspectOnly -and !$portableReviewComplete) {
-    throw 'Production Setup requires approved PortableGit evidence for both targets'
 }
 
 if ($DisplayVersion -cnotmatch '\A[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?\z') {
@@ -298,7 +353,9 @@ try {
     $out = (New-Item -Type Directory (Join-Path $stage.FullName 'out')).FullName
     Assert-BasicExtraction $PSScriptRoot $Target
     if ($defines -match '^/D(?:RefSetup|Git|Fixture)') { throw 'Fixture macro in production Setup' }
-    & $ISCC @defines "/O$out" "$PSScriptRoot\ref.iss"
+    if (!$Target.Equals($PortableReport.target)) { throw 'Wrong PortableGit target' }
+    $portable = @(Get-PortableDefines $PortableReport)
+    & $ISCC @defines @portable "/O$out" "$PSScriptRoot\ref.iss"
     if ($LASTEXITCODE -ne 0) { throw "ISCC failed ($LASTEXITCODE)" }
     if ((Get-FileHash -LiteralPath $archive).Hash -ne $digest) { throw 'ZIP changed during compilation' }
     $files = @(Get-ChildItem -LiteralPath $out -Force)

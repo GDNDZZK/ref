@@ -89,6 +89,10 @@ jobs:
         if: needs.frontend.outputs.setup == 'real-fixture'
         with:
           targets: ${{ matrix.target }}
+      - uses: TheMrMilchmann/setup-msvc-dev@v4
+        if: needs.frontend.outputs.setup == 'real-fixture'
+        with:
+          arch: ${{ runner.arch == 'ARM64' && 'arm64' || 'x64' }}
       - name: Verify PortableGit
         shell: pwsh
         env:
