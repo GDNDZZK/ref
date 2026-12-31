@@ -15,7 +15,13 @@ param(
 )
 
 $script:fixtureStage = 'bootstrap'
-$script:fixtureStages = 'bootstrap|prepare|parse|binding|security|identity|root|exact|launcher|manifest|compile|preflight|git|ownership|handoff|removal|final'
+$script:fixtureStages = 'bootstrap|prepare|parse|binding|security|identity|root|exact|launcher|manifest|compile|preflight|install|payload|commands|git|ownership|handoff|removal|final'
+$script:evidencePhases = 'fixture|archive tool identity|release download|source digest|Authenticode and PE|SFX, header and tail|7z listing|review paths|archive name filter|reference extraction|reference tree|M0 and review inputs'
+$script:fixtureClasses = "bootstrap|setup|refusal|probe|git-version|bash|git-runtime|timeout|signature|digest|path|payload|version|assertion|access|io|process|evidence-identity|script-set|evidence-schema|$script:evidencePhases"
+$script:logToken = '(?:unavailable|no-match|download|digest|extract|unsafe-path|init-timeout|version|publish|rollback|retained|path|error|process:-?[0-9]{1,10}|maint:[0-9]{1,2}:(?:none|root|app|portable|archive|manifest|uninstaller|identity|registry|path|desktop|menu|state|work))'
+$script:fixtureFrame = "Fixture error stage=($script:fixtureStages) line=([0-9]{1,6}) class=($script:fixtureClasses) " +
+    "exit=(none|-?[0-9]{1,10}) log=(none|$script:logToken(?:,$script:logToken){0,5})"
+$script:setupLog = $null
 $script:isccFormat = 'Fixture error stage=compile tool=ISCC class={0} exit={1} file={2} line={3}'
 $script:isccFrame = 'Fixture error stage=compile tool=ISCC ' +
     'class=(start-failed|read-failed|timeout|stop-failed|empty|unrecognized|warning|option|identifier|type|syntax|directive|compiler) ' +
@@ -344,27 +350,111 @@ function Test-PortableDefines([hashtable] $Evidence) {
     }
 }
 
-function Show-Completion([string] $Text) {
-    if ($Text -cnotmatch '\A\{[^\r\n]+\}\r?\n\z' -or $Text.Length -gt 256KB) { throw 'Expected one completion' }
+# Never forward exception text, paths, download URLs or raw Setup logs from the disposable account.
+function Get-FailureClass($Failure) {
+    $message = $Failure.Exception.Message
+    if ($message -cmatch "\APortableGit evidence blocked: ($script:evidencePhases)\z") { return $Matches[1] }
+    switch -Regex ($message) {
+        '^Timeout:' { return 'timeout' }
+        'Unexpected evidence identity|Wrong evidence target' { return 'evidence-identity' }
+        'Unexpected PortableGit script' { return 'script-set' }
+        'evidence shape|evidence field|evidence text|evidence array|evidence bit|evidence number' { return 'evidence-schema' }
+        'signature|certificate' { return 'signature' }
+        'digest|SHA256|Changed production input' { return 'digest' }
+        '\bPATH\b' { return 'path' }
+        'payload|archive' { return 'payload' }
+        'version' { return 'version' }
+    }
+    $cause = $Failure.Exception.GetBaseException()
+    if ($cause -is [TimeoutException]) { return 'timeout' }
+    if ($cause -is [UnauthorizedAccessException]) { return 'access' }
+    if ($cause -is [IO.IOException]) { return 'io' }
+    if ($cause -is [ComponentModel.Win32Exception]) { return 'process' }
+    return 'assertion'
+}
+
+function Get-SetupLogSummary {
+    if (!$script:setupLog) { return 'none' }
     try {
+        $events = [Collections.Generic.Queue[string]]::new()
+        foreach ($line in [IO.File]::ReadLines($script:setupLog)) {
+            $eventName = switch -Regex ($line) {
+                'REFMAINT1 cmd=[a-z-]+ code=([0-9]{1,2}) field=([a-z]+) ' { "maint:$($Matches[1]):$($Matches[2])"; break }
+                'PortableGit download or verification failed|PortableGit 下载或校验失败' { 'download'; break }
+                'PortableGit SHA-256' { 'digest'; break }
+                'PortableGit extraction failed|PortableGit 解压失败' { 'extract'; break }
+                'Unsafe or changed PortableGit path|PortableGit 路径不安全' { 'unsafe-path'; break }
+                'PortableGit initialization timed out|PortableGit 初始化超时' { 'init-timeout'; break }
+                'unexpected Git version|Git 版本不匹配' { 'version'; break }
+                '(?:exited with code |退出码：)(-?[0-9]{1,10})\s*$' { "process:$($Matches[1])"; break }
+                'PortableGit publish:' { 'publish'; break }
+                'PortableGit .*rollback:' { 'rollback'; break }
+                'PortableGit: check files left in|PortableGit：请核查保留' { 'retained'; break }
+                'PATH registration|PATH changed|restore PATH' { 'path'; break }
+                '\b(error|failed)\b' { 'error' }
+            }
+            if (!$eventName -or $eventName -cnotmatch "\A$script:logToken\z") { continue }
+            if ($events.Count -eq 6) { [void]$events.Dequeue() }
+            $events.Enqueue($eventName)
+        }
+        if (!$events.Count) { return 'no-match' }
+        return $events.ToArray() -join ','
+    } catch { return 'unavailable' }
+}
+
+function Show-Completion([string] $Text) {
+    $reason = 'framing'
+    try {
+        if ($Text -cnotmatch '\A\{[^\r\n]+\}\r?\n\z' -or $Text.Length -gt 256KB) { throw 'Expected one completion' }
+        $reason = 'json'
         [Fixture.FileIdentity]::CheckJson($Text)
         $report = ConvertFrom-Json -InputObject $Text -AsHashtable -Depth 12
+        $reason = 'schema'
         foreach ($key in $report.psbase.Keys) {
             if ($key -cnotin 'mode','target','commit','complete','evidence') { throw 'Unexpected completion key' }
         }
+        $reason = 'binding'
         if ($report.psbase.Count -ne (4 + [int][bool]$EvidenceOnly) -or $report.complete -isnot [bool] -or !$report.complete -or
             !$mode.Equals($report.mode) -or !$Target.Equals($report.target) -or !$env:GITHUB_SHA.Equals($report.commit)) {
             throw 'Mismatched completion'
         }
         $clean = @{ mode = $mode; target = $Target; commit = $env:GITHUB_SHA; complete = $true }
         if ($EvidenceOnly) {
+            $reason = 'evidence'
             $clean.evidence = Select-EvidenceFields $report.evidence evidence
             if (!$Target.Equals($clean.evidence.target)) { throw 'Wrong evidence target' }
+            $reason = 'defines'
             Test-PortableDefines $clean.evidence
         }
-    } catch { throw 'Invalid isolated completion report' }
+    } catch {
+        $kind = Get-FailureClass $_
+        throw "Isolated $mode ($Target) stage=completion check=$reason class=$kind exit=0"
+    }
     Write-Host ($clean | ConvertTo-Json -Compress -Depth 12)
     if ($EvidenceOnly) { return $clean.evidence }
+}
+
+function Show-IsolatedResult([int] $Result, [string] $Text, [string] $Err) {
+    $context = "Isolated $mode ($Target) child-exit=$Result"
+    if ($Result -eq 0) {
+        if ($Err) { throw "$context stage=report unexpected stderr" }
+        return Show-Completion $Text
+    }
+
+    # Only a single allowlisted stdout frame can supply diagnostics. Never echo stderr.
+    $noise = if ($Err) { 'nonempty' } else { 'empty' }
+    if (!$EvidenceOnly -and $Text -cmatch "\A$script:isccFrame\r?\n\z") {
+        throw ("$context " + ($script:isccFormat -f $Matches[1], $Matches[2], $Matches[3], $Matches[4]))
+    }
+    if ($Text -cmatch "\A$script:fixtureFrame\r?\n\z") {
+        throw "$context stage=$($Matches[1]) line=$($Matches[2]) class=$($Matches[3]) exit=$($Matches[4]) log=$($Matches[5]) stderr=$noise"
+    }
+    if ($EvidenceOnly -and !$Err -and $Text.Length -le 4096 -and
+        $Text -cmatch '\AReview candidate: observed S=([0-9]+)\r?\n\z') {
+        throw "$context stage=git Review candidate: observed S=$($Matches[1])"
+    }
+    $kind = if ($Text) { 'unrecognized' } else { 'empty' }
+    throw "$context stage=report stdout=$kind stderr=$noise"
 }
 
 function Invoke-DisposableUser {
@@ -436,7 +526,7 @@ try {
         SecurityError { 'security' }
         default { 'prepare' }
     }
-    [Console]::Out.WriteLine('Fixture error stage=' + $stage + ' line=0')
+    [Console]::Out.WriteLine('Fixture error stage=' + $stage + ' line=0 class=bootstrap exit=none log=none')
     exit 1
 }
 '@
@@ -447,7 +537,7 @@ try {
                 $start.ArgumentList.Add($arg)
             }
             try { $child = [Diagnostics.Process]::Start($start) }
-            catch { throw "Isolated $mode failed: start-failed" }
+            catch { throw "Isolated $mode ($Target) failed: start-failed" }
             $result = $null
             try {
                 $stdout = [Fixture.FileIdentity]::ReadBounded($child, $child.StandardOutput.BaseStream, 256KB)
@@ -460,29 +550,12 @@ try {
                 $kind = if ($_.Exception.GetBaseException() -is [TimeoutException]) { 'timeout' } else { 'read-failed' }
                 if ($null -eq $result) {
                     try { if (!$child.HasExited) { $child.Kill($true) } }
-                    catch { throw "Isolated $mode failed: stop-failed" }
-                    throw "Isolated $mode failed: $kind"
+                    catch { throw "Isolated $mode ($Target) failed: stop-failed" }
+                    throw "Isolated $mode ($Target) failed: $kind"
                 }
-                throw "Isolated $mode failed ($result): $kind"
+                throw "Isolated $mode ($Target) failed ($result): $kind"
             } finally { $child.Dispose() }
-            # On failure, stdout carries just the trap frame, independently of native stderr.
-            if ($result -ne 0) {
-                $noise = if ($err) { 'nonempty' } else { 'empty' }
-                if (!$EvidenceOnly -and $text -cmatch "\A$script:isccFrame\r?\n\z") {
-                    throw ($script:isccFormat -f $Matches[1], $Matches[2], $Matches[3], $Matches[4])
-                }
-                if ($text -cmatch "\AFixture error stage=($script:fixtureStages) line=([0-9]{1,6})\r?\n\z") {
-                    throw "Fixture error stage=$($Matches[1]) line=$($Matches[2]) (stderr=$noise)"
-                }
-                if ($EvidenceOnly -and !$err -and $text.Length -le 4096 -and
-                    $text -cmatch '\AReview candidate: observed S=([0-9]+)\r?\n\z') {
-                    throw "Review candidate: observed S=$($Matches[1])"
-                }
-                $kind = if ($text) { 'unrecognized' } else { 'empty' }
-                throw "Isolated $mode failed ($result): stdout=$kind stderr=$noise"
-            }
-            if ($err) { throw "Isolated $mode failed ($result): unexpected stderr" }
-            Show-Completion $text
+            Show-IsolatedResult $result $text $err
         } finally {
             try { Remove-TestProfile $account.Sid.Value } finally { Remove-LocalUser -SID $account.Sid }
         }
@@ -508,9 +581,9 @@ function Invoke-SetupCase([string] $Exe, [string[]] $Arguments, [int] $Expected)
     $code = Wait-Result (Start-SetupCase $Exe $Arguments) $seconds
     if ($Expected -eq $anyFailure) {
         if ($code -gt 0 -and $code -lt 10) { return }
-        throw "Expected an Inno refusal, got $code"
+        throw "refusal exit=$code"
     }
-    if ($code -ne $Expected) { throw "$Exe exited $code; expected $Expected" }
+    if ($code -ne $Expected) { throw "setup exit=$code" }
 }
 
 function Invoke-Probe([string] $Exe, [string[]] $Arguments, [int] $Expected, [string] $Diagnostic, [int] $Seconds = 30) {
@@ -527,7 +600,7 @@ function Invoke-Probe([string] $Exe, [string[]] $Arguments, [int] $Expected, [st
     $stderr = $child.StandardError.ReadToEndAsync()
     if ($Expected -eq 0x81234567) { $child.StandardInput.Write('pipe') }
     $child.StandardInput.Close()
-    if ((Wait-Result $child $Seconds) -ne $Expected) { throw "Unexpected exit from $Exe ($($child.ExitCode))" }
+    if ((Wait-Result $child $Seconds) -ne $Expected) { throw "probe exit=$($child.ExitCode)" }
     $output = $stdout.GetAwaiter().GetResult()
     $err = $stderr.GetAwaiter().GetResult()
     if ([IO.Path]::GetFileName($Exe) -eq 'ref-maint.exe') {
@@ -1708,12 +1781,12 @@ function Test-GitCommands([string] $Tree) {
         $env:PATH = "$Tree\cmd;$env:SystemRoot\System32"
         if ((Get-Command git.exe -CommandType Application).Source -ne "$Tree\cmd\git.exe") { throw 'External Git' }
         $actual = & "$Tree\cmd\git.exe" --version
-        if ($LASTEXITCODE -ne 0 -or $actual -cne $expected) { throw 'Unexpected Git version' }
+        if ($LASTEXITCODE -ne 0 -or $actual -cne $expected) { throw "git-version exit=$LASTEXITCODE" }
         $actual = & "$Tree\bin\bash.exe" --noprofile --norc -c ($bash.Replace('{runtime}', $runtime))
-        if ($LASTEXITCODE -ne 0 -or $actual -cne $expected) { throw 'Unexpected Git via Bash' }
+        if ($LASTEXITCODE -ne 0 -or $actual -cne $expected) { throw "bash exit=$LASTEXITCODE" }
         $execPath = & "$Tree\cmd\git.exe" --exec-path
         if ($LASTEXITCODE -ne 0 -or [IO.Path]::GetFullPath($execPath) -ne "$Tree\$runtime\libexec\git-core") {
-            throw 'Git runtime is not from the deployed tree'
+            throw "git-runtime exit=$LASTEXITCODE"
         }
     } finally {
         $env:PATH = $old
@@ -2031,15 +2104,23 @@ function Test-PortableGit {
     $before = Read-UserPath
     Set-TestPath Machine $null
     Set-TestPath Process $null
-    Invoke-SetupCase (New-Fixture real) $request 0
+    $script:fixtureStage = 'compile'
+    $exe = New-Fixture real
+    $script:fixtureStage = 'install'
+    $script:setupLog = "$root\real-setup.log"
+    Invoke-SetupCase $exe ($request + "/LOG=$script:setupLog") 0
+    $script:fixtureStage = 'payload'
     Assert-Generation $app '0.0.1' $fixtureKey
     Assert-Tree $app $fixtureArchive
     if (Get-ChildItem -LiteralPath $parent -Force -Filter '.git-*') { throw 'Left Git staging directory' }
     Assert-UserPath $before (Read-UserPath) @("$app\.ref-setup\bin", "$tree\cmd")
+    $script:fixtureStage = 'commands'
     Test-GitCommands $tree
     [IO.File]::WriteAllText("$tree\user-file", 'keep')
     $snapshot = Get-TreeSnapshot $tree
     Set-TestPath Environment ((Read-UserPath).Raw + ';C:\After')
+    $script:fixtureStage = 'removal'
+    $script:setupLog = "$root\uninstall.log"
     $held = [IO.File]::Open("$tree\cmd\git.exe", 'Open', 'Read', 'None')
     try { Uninstall-Test $app } finally { $held.Dispose() }
     Assert-UserPath $before (Read-UserPath) @("$tree\cmd", 'C:\After')
@@ -2095,16 +2176,24 @@ function Test-Production {
     $before = Read-UserPath Environment
     $argsBase = $silent + @("/ROOT=$parent", '/REFPATH=yes')
     Test-PersistentShadow $argsBase "$app\.ref-setup\bin"
-    Invoke-SetupCase $Setup $argsBase 0
+    $script:fixtureStage = 'install'
+    $script:setupLog = "$root\production-setup.log"
+    Invoke-SetupCase $Setup ($argsBase + "/LOG=$script:setupLog") 0
+    $script:fixtureStage = 'payload'
     Assert-Generation $app $version $productionKey
     Assert-Tree $app $archive
     Assert-UserPath $before (Read-UserPath Environment) @("$app\.ref-setup\bin")
+    $script:fixtureStage = 'commands'
     foreach ($entry in 'ref.exe', 'ref-gui.exe', 'ref-server.exe', 'ref-web.exe', '.ref-setup\bin\ref.exe') {
         $display = Invoke-Probe "$app\$entry" '--version' 0
         if (!$display.Contains($version)) { throw "Wrong version from $entry" }
     }
-    Invoke-SetupCase $Setup $argsBase $anyFailure
+    $script:fixtureStage = 'preflight'
+    $script:setupLog = "$root\reinstall.log"
+    Invoke-SetupCase $Setup ($argsBase + "/LOG=$script:setupLog") $anyFailure
     Assert-Tree $app $archive
+    $script:fixtureStage = 'removal'
+    $script:setupLog = "$root\uninstall.log"
     Uninstall-Test $app $productionKey
     Assert-UserPath $before (Read-UserPath Environment) @()
     if (Get-ChildItem -LiteralPath $parent -Force) { throw 'Production uninstall left files' }
@@ -2130,7 +2219,15 @@ trap {
         if ($null -ne $_.InvocationInfo -and $_.InvocationInfo.ScriptLineNumber -cmatch '\A[0-9]{1,6}\z') {
             $line = $_.InvocationInfo.ScriptLineNumber
         }
-        [Console]::Out.WriteLine("Fixture error stage=$stage line=$line")
+        $exitCode = 'none'
+        if ($_.Exception.Message -cmatch '\A(setup|refusal|probe|git-version|bash|git-runtime) exit=(-?[0-9]{1,10})\z') {
+            $kind = $Matches[1]
+            $exitCode = $Matches[2]
+        } else {
+            $kind = Get-FailureClass $_
+        }
+        $log = Get-SetupLogSummary
+        [Console]::Out.WriteLine("Fixture error stage=$stage line=$line class=$kind exit=$exitCode log=$log")
     }
     exit 1
 }

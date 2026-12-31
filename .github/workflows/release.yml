@@ -93,6 +93,18 @@ jobs:
         if: needs.frontend.outputs.setup == 'real-fixture'
         with:
           arch: ${{ runner.arch == 'ARM64' && 'arm64' || 'x64' }}
+      - name: Prepare Ninja for the real fixture
+        if: needs.frontend.outputs.setup == 'real-fixture'
+        shell: pwsh
+        env:
+          TARGET: ${{ matrix.target }}
+        run: &prepare-ninja |
+          if (!(Get-Command ninja -ErrorAction SilentlyContinue)) {
+            choco install ninja -y
+            if ($LASTEXITCODE -ne 0) { throw "Prepare Ninja ($env:TARGET): choco install exited $LASTEXITCODE" }
+          }
+          ninja --version
+          if ($LASTEXITCODE -ne 0) { throw "Prepare Ninja ($env:TARGET): ninja --version exited $LASTEXITCODE" }
       - name: Verify PortableGit
         shell: pwsh
         env:
@@ -103,8 +115,6 @@ jobs:
           $params = @{ Target = $env:TARGET; FixtureRoot = "RefTest-$env:GITHUB_RUN_ID" }
           $report = ./scripts/windows/test-setup.ps1 @params -EvidenceOnly -RealArchive
           if ($env:MODE -ceq 'real-fixture') {
-            if (!(Get-Command ninja -ErrorAction SilentlyContinue)) { choco install ninja -y }
-            ninja --version
             ./scripts/windows/build-setup.ps1 -InstallCompiler "$env:RUNNER_TEMP\inno"
             New-Item -Type Directory "$env:RUNNER_TEMP\launcher" | Out-Null
             rustc --edition=2024 --target $env:TARGET -O scripts/windows/ref-launcher.rs -o "$env:RUNNER_TEMP\launcher\ref.exe"
@@ -436,9 +446,9 @@ jobs:
       - name: Prepare Ninja for the standalone GUI gate
         if: runner.os == 'Windows' && (env.SETUP_MODE == 'test' || env.SETUP_MODE == 'publish')
         shell: pwsh
-        run: |
-          if (!(Get-Command ninja -ErrorAction SilentlyContinue)) { choco install ninja -y }
-          ninja --version
+        env:
+          TARGET: ${{ matrix.target }}
+        run: *prepare-ninja
       - name: Build and exercise Setup and the pinned PortableGit archive
         if: runner.os == 'Windows' && (env.SETUP_MODE == 'test' || env.SETUP_MODE == 'publish')
         shell: pwsh
@@ -818,12 +828,17 @@ jobs:
         with:
           sparse-checkout: .github/scripts
           persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          ref: refs/heads/release-meta
+          path: previous-meta
+          persist-credentials: false
       - id: check
         env:
           GITHUB_TOKEN: ${{ github.token }}
           PUBLISH_TAG: ${{ github.ref_name }}
           RC12_MANIFEST: ${{ needs.rc12-acceptance.outputs.manifest_sha256 }}
-        run: python3 .github/scripts/sync-release-meta.py --readback
+        run: python3 .github/scripts/sync-release-meta.py --readback --existing-dir previous-meta
 
   # Syncs static release metadata to the orphan `release-meta` branch after publishing.
   sync-meta:

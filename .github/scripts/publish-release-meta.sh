@@ -48,7 +48,12 @@ prepare_worktree
 python3 "${SCRIPT_DIR}/sync-release-meta.py" --output-dir "${WORK_DIR}"
 
 git -C "${WORK_DIR}" add -A
-if [[ -z "$(git -C "${WORK_DIR}" status --porcelain)" ]]; then
+status=$(git -C "${WORK_DIR}" status --porcelain) || {
+  rc=$?
+  echo "::error::Failed to inspect '${META_BRANCH}' before commit (git status exit ${rc})" >&2
+  exit "${rc}"
+}
+if [[ -z "$status" ]]; then
   echo "No release metadata changes detected; skipping commit and push."
   exit 0
 fi

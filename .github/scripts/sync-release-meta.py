@@ -489,13 +489,50 @@ def rc12_assets(raw: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
     return assets
 
 
+def canonical_manifest(checks: dict[str, str]) -> str:
+    return "".join(f"{checks[name]}  {name}\n" for name in sorted(checks))
+
+
+def committed_rc12(previous: Path, old: dict) -> str:
+    entries = [r for r in old["releases"] if r["tag"] == RC12]
+    if not entries:
+        return ""
+    path = release_path_for_tag(RC12)
+    if len(entries) != 1:
+        raise RuntimeError("duplicate committed rc.12 index entry")
+    if entries[0]["path"] != path or entries[0]["prerelease"] is not True:
+        raise RuntimeError("invalid committed rc.12 index entry")
+
+    detail = json.loads((previous / path).read_text(encoding="utf-8"))
+    if detail["tag"] != RC12 or detail["prerelease"] is not True:
+        raise RuntimeError("invalid committed rc.12 detail")
+    checks = {a["name"]: a["sha256"] for a in detail["assets"]}
+    if len(detail["assets"]) != 26 or checks.keys() != rc12_names():
+        raise RuntimeError("invalid committed rc.12 asset set")
+    valid = all(isinstance(v, str) and re.fullmatch(r"[0-9a-f]{64}", v) for v in checks.values())
+    if not valid or len(set(checks.values())) != 26:
+        raise RuntimeError("invalid committed rc.12 asset digests")
+    return hashlib.sha256(canonical_manifest(checks).encode("ascii")).hexdigest()
+
+
+def expected_rc12(committed: str, supplied: str, *, publishing: bool, reading: bool) -> str:
+    if not publishing and not committed:
+        raise RuntimeError("rc.12 not indexed; first publication requires release.yml acceptance")
+    if reading and not publishing and not supplied:
+        return committed
+    if not supplied:
+        raise RuntimeError("missing rc.12 acceptance digest" if reading else "missing rc.12 readback digest")
+    if committed and committed != supplied:
+        raise RuntimeError("rc.12 digest differs from committed release-meta")
+    return supplied
+
+
 def rc12_manifest(assets: dict, text: str, expected: str) -> dict[str, str]:
     digest = hashlib.sha256(text.encode("ascii")).hexdigest()
     if digest != expected or assets["SHA256SUMS"]["digest"] != "sha256:" + digest:
         raise RuntimeError("rc.12 manifest digest mismatch")
-    checks = {name: assets[name]["digest"][7:] for name in sorted(rc12_names())}
-    canonical = "".join(f"{value}  {name}\n" for name, value in checks.items())
-    if text != canonical or len(set(checks.values())) != 26:
+    checks = {name: assets[name]["digest"][7:] for name in rc12_names()}
+    if text != canonical_manifest(checks) or len(set(checks.values())) != 26:
         raise RuntimeError("invalid rc.12 manifest or asset digest")
     return checks
 
@@ -520,9 +557,8 @@ def check_rc12(index: dict, files: dict, checks: dict, old: dict, publishing: bo
     digests = {a["name"]: a["sha256"] for a in detail["assets"]}
     if detail["tag"] != RC12 or not detail["prerelease"] or len(detail["assets"]) != 26 or digests != checks:
         raise RuntimeError("rc.12 detail mismatch")
-    if publishing or not any(r["tag"] == RC12 for r in old["releases"]):
-        if index["latest_all"] != RC12 or index["latest_stable"] != old["latest_stable"]:
-            raise RuntimeError("unexpected latest release while publishing rc.12")
+    if publishing and (index["latest_all"] != RC12 or index["latest_stable"] != old["latest_stable"]):
+        raise RuntimeError("unexpected latest release while publishing rc.12")
 
 
 def _dump_json(obj: Any) -> str:
@@ -1074,7 +1110,33 @@ def run_self_test() -> None:
     idx, details = build_metadata([rc, *sample_raw], lambda _: text)
     check_rc12(idx, details, checks, index1, True)
     check_rc12(dict(idx, latest_all="v0.3.0", latest_stable="v0.3.0"), details, checks, idx, False)
+    with tempfile.TemporaryDirectory() as tmp:
+        previous = Path(tmp)
+        write_metadata(previous, idx, details)
+        committed = committed_rc12(previous, idx)
+        assert committed == expected
+        assert not committed_rc12(previous, index1)
+    assert expected_rc12("", expected, publishing=True, reading=True) == expected
+    assert expected_rc12(committed, "", publishing=False, reading=True) == expected
+    assert expected_rc12(committed, expected, publishing=False, reading=False) == expected
+
+    # A replacement with mutually consistent assets, API digests and SHA256SUMS.
+    replaced = dict(checks)
+    replaced[assets[0]["name"]] = "b" * 64
+    changed_text = canonical_manifest(replaced)
+    changed_hash = hashlib.sha256(changed_text.encode()).hexdigest()
+    changed_assets = rc12_assets([rc])
+    for name, digest in {**replaced, "SHA256SUMS": changed_hash}.items():
+        changed_assets[name] = dict(changed_assets[name], digest="sha256:" + digest)
+    assert rc12_manifest(changed_assets, changed_text, changed_hash) == replaced
     for reject in (
+        lambda: expected_rc12("", "", publishing=True, reading=True),
+        lambda: expected_rc12("", expected, publishing=False, reading=True),
+        lambda: expected_rc12("", expected, publishing=False, reading=False),
+        lambda: expected_rc12(committed, "", publishing=False, reading=False),
+        lambda: expected_rc12(committed, changed_hash, publishing=False, reading=False),
+        lambda: expected_rc12(committed, changed_hash, publishing=False, reading=True),
+        lambda: rc12_manifest(changed_assets, changed_text, committed),
         lambda: rc12_assets([dict(rc, draft=True)]),
         lambda: rc12_assets([dict(rc, prerelease=False)]),
         lambda: rc12_assets([dict(rc, assets=assets[1:])]),
@@ -1104,7 +1166,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--existing-dir",
         type=Path,
         default=None,
-        help="Optional directory with previous metadata to compare against for generated_at debounce (default: --output-dir).",
+        help="Previous metadata for rc.12 verification and generated_at debounce (default: --output-dir).",
     )
     parser.add_argument(
         "--self-test",
@@ -1134,13 +1196,21 @@ def main(argv: list[str] | None = None) -> int:
     expected = os.environ.get("RC12_MANIFEST", "")
     require_rc = os.environ.get("PUBLISH_TAG") == RC12
     publishing = require_rc and os.environ.get("GITHUB_EVENT_NAME") == "push"
-    if not assets and (expected or require_rc):
+    previous = args.existing_dir or args.output_dir
+    if previous is None:
+        raise RuntimeError("readback requires --existing-dir for rc.12 verification")
+    index_path = previous / "index.json"
+    if assets and not index_path.is_file():
+        raise RuntimeError("missing committed release-meta index for rc.12")
+    old = json.loads(index_path.read_text(encoding="utf-8")) if index_path.exists() else {"releases": []}
+    committed = committed_rc12(previous, old)
+    if not assets and (expected or require_rc or committed):
         raise RuntimeError("missing rc.12 release")
+    if assets:
+        expected = expected_rc12(committed, expected, publishing=publishing, reading=args.readback)
     if args.readback:
         if assets:
-            if publishing and not expected:
-                raise RuntimeError("missing rc.12 acceptance digest")
-            readback(assets, token, expected or assets["SHA256SUMS"]["digest"][7:])
+            readback(assets, token, expected)
         return 0
 
     def load(asset: dict) -> str:
@@ -1150,8 +1220,6 @@ def main(argv: list[str] | None = None) -> int:
     if assets:
         manifest = assets["SHA256SUMS"]
         checks = rc12_manifest(assets, load(manifest), expected)
-        previous = (args.existing_dir or args.output_dir) / "index.json"
-        old = json.loads(previous.read_text(encoding="utf-8"))
         check_rc12(index_obj, release_files, checks, old, publishing)
     changed = write_metadata(
         output_dir=args.output_dir,
