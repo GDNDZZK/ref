@@ -1918,36 +1918,38 @@ pub(crate) fn finish_tool(
     new: ToolState,
     out: ref_tools::ToolOutput,
 ) {
-    update_tool(hub, s, msg_id, index, |p| {
-        if let Part::Tool {
-            state,
-            output,
-            meta,
-            images,
-            time_end,
-            run_at,
-            ..
-        } = p
-        {
-            *state = new;
-            *output = Some(out.text);
-            *meta = match (meta.take(), out.meta) {
-                (_, Some(m)) => Some(m),
-                (Some(Value::Object(mut old)), None) => {
-                    old.remove(LIVE_OUTPUT_KEY);
-                    if old.is_empty() {
-                        None
-                    } else {
-                        Some(Value::Object(old))
-                    }
+    update_tool(hub, s, msg_id, index, |p| finish_tool_part(p, new, out));
+}
+
+pub(crate) fn finish_tool_part(p: &mut Part, new: ToolState, out: ref_tools::ToolOutput) {
+    if let Part::Tool {
+        state,
+        output,
+        meta,
+        images,
+        time_end,
+        run_at,
+        ..
+    } = p
+    {
+        *state = new;
+        *output = Some(out.text);
+        *meta = match (meta.take(), out.meta) {
+            (_, Some(m)) => Some(m),
+            (Some(Value::Object(mut old)), None) => {
+                old.remove(LIVE_OUTPUT_KEY);
+                if old.is_empty() {
+                    None
+                } else {
+                    Some(Value::Object(old))
                 }
-                (old, None) => old,
-            };
-            *images = out.images;
-            *time_end = Some(now_ms());
-            *run_at = None;
-        }
-    });
+            }
+            (old, None) => old,
+        };
+        *images = out.images;
+        *time_end = Some(now_ms());
+        *run_at = None;
+    }
 }
 
 async fn execute_batch(

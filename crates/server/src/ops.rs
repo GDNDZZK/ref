@@ -383,7 +383,12 @@ fn loaded(hub: &Hub, s: Arc<Session>, owner: Option<&SidLease>) -> Result<Arc<Se
 
 /// Live session by id, loading it from disk if necessary.
 pub async fn get_or_load(hub: &Arc<Hub>, id: &str) -> Result<Arc<Session>, String> {
-    get_or_load_in(hub, id, None, None).await
+    get_or_load_in(hub, id, None, None, false).await
+}
+
+// The first save must include the claimed tool result, not loader cancellation.
+pub(crate) async fn load_update_caller(hub: &Arc<Hub>, id: &str) -> Result<Arc<Session>, String> {
+    get_or_load_in(hub, id, None, None, true).await
 }
 
 pub(crate) async fn load_for_attach(
@@ -395,7 +400,7 @@ pub(crate) async fn load_for_attach(
         biased;
         _ = conn.kill.cancelled() => Err("Connection closed.".into()),
         _ = hub.shutdown.cancelled() => Err("Connection closed.".into()),
-        result = get_or_load_in(hub, id, None, Some(conn)) => result,
+        result = get_or_load_in(hub, id, None, Some(conn), false) => result,
     }
 }
 
@@ -407,7 +412,7 @@ fn check_attach(hub: &Hub, attach: Option<&Conn>) -> Result<(), String> {
 }
 
 async fn get_or_load_in(
-    hub: &Arc<Hub>, id: &str, owner: Option<&SidLease>, attach: Option<&Conn>,
+    hub: &Arc<Hub>, id: &str, owner: Option<&SidLease>, attach: Option<&Conn>, defer_save: bool,
 ) -> Result<Arc<Session>, String> {
     check_attach(hub, attach)?;
     let ticket = hub.load_ticket(id)?;
@@ -507,7 +512,7 @@ async fn get_or_load_in(
     hub.mcp.start_servers(&cfg);
     #[cfg(test)]
     if let Some(p) = hub.w3_probe.get() { p.hit(Point::Started); }
-    if info_changed || explicit_changed || had_closed_at {
+    if !defer_save && (info_changed || explicit_changed || had_closed_at) {
         persist(hub, &s);
         #[cfg(test)]
         if let Some(p) = hub.w3_probe.get() { p.hit(Point::Saving); }
@@ -540,7 +545,7 @@ pub(crate) fn persist_locked(hub: &Hub, s: &Session, st: &SessionState, force: b
     hub.store.save_live(snapshot, st.text_base.clone())
 }
 
-fn enqueue_checked_locked(
+pub(crate) fn enqueue_checked_locked(
     hub: &Hub, s: &Session, st: &SessionState, force: bool, deadline: Option<tokio::time::Instant>,
 ) -> Result<SaveWait, String> {
     let in_time = || {

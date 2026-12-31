@@ -1740,7 +1740,11 @@ struct QueueCheck<'a> {
 async fn preflight_session<'a>(
     hub: &Arc<Hub>, entry: &'a SuspendedSession, pt: Option<&'a PendingUpdateTool>,
 ) -> Result<QueueCheck<'a>, String> {
-    let session = crate::ops::get_or_load(hub, &entry.id).await?;
+    let session = if pt.is_some() {
+        crate::ops::load_update_caller(hub, &entry.id).await?
+    } else {
+        crate::ops::get_or_load(hub, &entry.id).await?
+    };
     let checked = {
         let st = session.lock();
         if session.id != entry.id || st.info.id != entry.id {
@@ -1794,7 +1798,8 @@ fn checked_start(hub: &Hub, checked: &QueueCheck<'_>, st: &SessionState) -> Resu
     Ok(first)
 }
 
-fn install_queue(hub: &Arc<Hub>, checked: &QueueCheck<'_>) -> Result<(), String> {
+fn install_queue<'a>(hub: &Arc<Hub>, checked: &'a QueueCheck<'_>)
+    -> Result<std::sync::MutexGuard<'a, SessionState>, String> {
     let session = &checked.session;
     let entry = checked.entry;
     let mut st = session.lock();
@@ -1803,12 +1808,27 @@ fn install_queue(hub: &Arc<Hub>, checked: &QueueCheck<'_>) -> Result<(), String>
         st.messages.truncate(first);
         st.queue.extend(entry.queue.iter().cloned());
         st.force_persist = true;
-        if !crate::ops::persist_locked(hub, session, &st, true) {
-            return Err(SLOT_ERROR.into());
-        }
-        crate::engine::emit_queue(hub, session, &st);
     }
-    Ok(())
+    Ok(st)
+}
+
+fn install_claim(hub: &Arc<Hub>, checked: &QueueCheck<'_>, success: bool, error: Option<&str>)
+    -> anyhow::Result<Option<crate::store::SaveWait>> {
+    let mut st = install_queue(hub, checked).map_err(|_| anyhow::anyhow!(SLOT_ERROR))?;
+    if let Some(pt) = checked.pt {
+        // checked_start verified this writable tool slot under the same lock.
+        let index = checked.caller_index.context(SLOT_ERROR)?;
+        let (state, out) = settle_pending_update_tool(pt, success, error);
+        crate::engine::finish_tool_part(&mut st.messages[index].parts[pt.part_index], state, out);
+    } else if checked.entry.queue.is_empty() {
+        return Ok(None);
+    }
+    let wait = crate::ops::enqueue_checked_locked(hub, &checked.session, &st, true, None)
+        .map_err(|_| anyhow::anyhow!(SLOT_ERROR))?;
+    if !checked.entry.queue.is_empty() {
+        crate::engine::emit_queue(hub, &checked.session, &st);
+    }
+    Ok(Some(wait))
 }
 
 pub(crate) async fn load_suspended(hub: &Arc<Hub>, entry: SuspendedSession)
@@ -1823,7 +1843,15 @@ pub(crate) async fn load_suspended(hub: &Arc<Hub>, entry: SuspendedSession)
     if hub.shutdown.is_cancelled() || !hub.update.last_open_allowed() {
         return Err(SLOT_ERROR.into());
     }
-    install_queue(hub, &checked)?;
+    {
+        let st = install_queue(hub, &checked)?;
+        if !entry.queue.is_empty() {
+            if !crate::ops::persist_locked(hub, &checked.session, &st, true) {
+                return Err(SLOT_ERROR.into());
+            }
+            crate::engine::emit_queue(hub, &checked.session, &st);
+        }
+    }
     Ok((checked.session, entry.kind))
 }
 
@@ -2175,24 +2203,42 @@ async fn restore_sessions(
         owner.check()?;
         checked_start(hub, checked, &checked.session.lock()).map_err(|_| anyhow::anyhow!(SLOT_ERROR))?;
     }
-    for (_index, checked) in loaded.iter().enumerate() {
+    let mut receipts = Vec::new();
+    for (_index, checked) in (0..).zip(&loaded) {
         owner.check()?;
         #[cfg(test)]
         hub.update.claim_step.hit(Step::BeforeInstall(_index))?;
-        install_queue(hub, checked).map_err(|_| anyhow::anyhow!(SLOT_ERROR))?;
+        if let Some(wait) = install_claim(hub, checked, update_succeeded, error_text.as_deref())? {
+            receipts.push(wait);
+        }
         #[cfg(test)]
         hub.update.claim_step.hit(Step::Installed(_index))?;
     }
-    for (_index, checked) in loaded.into_iter().enumerate() {
+    // No member may start a run on the strength of enqueue alone.
+    if !receipts.is_empty() {
+        let committed = tokio::task::spawn_blocking(move || {
+            let deadline = std::time::Instant::now() + crate::ops::SESSION_STOP_WAIT;
+            receipts.into_iter().all(|wait| matches!(wait.wait(deadline.saturating_duration_since(std::time::Instant::now())),
+                Ok(crate::store::SaveResult::Committed)))
+        }).await.context(SLOT_ERROR)?;
+        ensure!(committed, SLOT_ERROR);
+    }
+    for (_index, checked) in (0..).zip(loaded) {
         owner.check()?;
         let session = &checked.session;
         ensure!(!session.lock().text_base.conflicted(), SLOT_ERROR);
         #[cfg(test)]
         hub.update.claim_step.hit(Step::BeforeDispatch(_index))?;
         if let Some(pt) = checked.pt {
-            let (state, out) = settle_pending_update_tool(pt, update_succeeded, error_text.as_deref());
-            crate::engine::finish_tool(hub, session, &pt.message_id, pt.part_index, state, out);
-            crate::ops::persist(hub, session);
+            let part = {
+                let st = session.lock();
+                let index = checked.caller_index.context(SLOT_ERROR)?;
+                let message = st.messages.get(index).filter(|m| m.id == pt.message_id).context(SLOT_ERROR)?;
+                message.parts.get(pt.part_index).context(SLOT_ERROR)?.clone()
+            };
+            hub.emit(&session.id, ref_proto::SessionEvent::Part {
+                message_id: pt.message_id.clone(), index: pt.part_index, part,
+            });
             crate::engine::resume_run(hub, session);
         } else {
             resume_by_kind(hub, session, checked.entry.kind.clone(), RestartCause::Update);
@@ -3225,6 +3271,7 @@ mod tests {
         committed: Gate,
         cleaned: Gate,
         checked: [Gate; 4],
+        answered: [Gate; 2],
     }
 
     impl PtGates {
@@ -3235,15 +3282,18 @@ mod tests {
                 live: arm(a, LiveStart), staged: arm(a, Staged), committed: arm(a, Committed),
                 cleaned: arm(a, AfterCleanup), checked: [arm(a, CheckedQueued), arm(a, CheckedStart),
                     arm(b, CheckedQueued), arm(b, CheckedStart)],
+                answered: [arm(a, Answered), arm(b, Answered)],
             }
         }
 
-        fn held(&self, peer: &Gate, baseline: usize) {
+        fn held(&self, peer: &Gate) {
             assert!(peer.reached(Duration::ZERO) && peer.count() == 1, "peer save gate");
-            for gate in [&self.live, &self.staged, &self.committed, &self.cleaned] {
-                assert_eq!(gate.count(), baseline, "caller save before peer");
+            assert_eq!(self.live.count(), 0, "unchecked caller save");
+            for gate in [&self.staged, &self.committed, &self.cleaned] {
+                assert_eq!(gate.count(), 1, "caller save before peer");
             }
-            assert!(self.checked.iter().all(|g| g.count() == 0), "unexpected checked save");
+            assert!(self.checked.iter().all(|g| g.count() == 1), "missing or duplicate checked save");
+            assert_eq!(self.answered.each_ref().map(Gate::count), [1, 0]);
         }
     }
 
@@ -3289,22 +3339,23 @@ mod tests {
         let probe = crate::ops::tests::Probe::install(&hub, None);
         let exits = exits(&hub);
         let gates = PtGates::arm(&hub.store.path, &a, &b);
-        let stop = final_probe::pause(&hub.store.path, &b, DbPoint::LiveStart);
-        // Gate::drop skips its expiry check during unwind. Keep an owner
-        // outside the controller even if it panics or loses its waiter.
-        let stop = Arc::new(std::sync::Mutex::new(stop));
-        let escape = Arc::clone(&stop);
-        let baseline = usize::from(queued);
-        let accepted = lab.accepted.clone();
-        let observed = c.clone();
-        let expected = r.clone();
-        let mut before = original.clone();
-        let peer_rows = other.clone();
+        // The peer has committed, but its receipt has not reached the restorer.
+        let stop = final_probe::pause(&hub.store.path, &b, DbPoint::BeforeAnswer);
         let deadline = Instant::now() + Duration::from_secs(12);
-        let control = during(&hub, Step::BeforeDispatch(0), move |h| {
-            assert!(lock(&stop).reached(deadline.saturating_duration_since(Instant::now())), "peer start");
-            gates.held(&lock(&stop), baseline);
-            let rec = material(h, &expected, result.as_ref());
+        let restoring = hub.clone();
+        let restore = tokio::spawn(async move { restore_after_update(&restoring).await });
+        assert!(stop.seen_before(1, deadline).await, "peer answer");
+        while hits(&hub, Step::Installed(1)) == 0 {
+            assert!(Instant::now() < deadline, "installation timeout");
+            tokio::task::yield_now().await;
+        }
+        gates.held(&stop);
+        let mut before = original.clone();
+        let mut delivered = other.clone();
+        let (da, db, rec) = {
+            let h = &hub;
+            let expected = &r;
+            let rec = material(h, expected, result.as_ref());
             let ops: &[SlotOp] = if feedback { &[SlotOp::Rename, SlotOp::Feedback, SlotOp::Claimed] }
                 else { &[SlotOp::Rename, SlotOp::Claimed] };
             assert!(calls(h, IoPoint::BeforeCall) == ops && calls(h, IoPoint::ReturnedOk) == ops);
@@ -3321,45 +3372,33 @@ mod tests {
             let da = winner(&expected.sessions[0]);
             let db = winner(&expected.sessions[1]);
             assert!(!Arc::ptr_eq(&da.base, &db.base));
-            let cancelled = pt_message(&before[2], &da.messages[1].parts[0], ToolState::Cancelled,
-                "Cancelled by user.".into());
-            same_messages(&da.messages, &[before[1].clone(), cancelled.clone()]);
-            same_messages(&db.messages, &peer_rows[1..]);
-            assert!(pt_events(h, &observed, &expected, true).is_none());
-            assert_eq!(accepted.load(Ordering::SeqCst), 0);
-            // Never call back through the paused FIFO. B has not opened its
-            // transaction, and A's installation cannot coalesce across B's base.
-            let cancelled_before = gates.committed.count() != 0;
-            if cancelled_before {
-                before[2] = cancelled;
-                before.extend_from_slice(&da.queue);
-            }
+            let state = if feedback { ToolState::Error } else { ToolState::Done };
+            before[2] = pt_message(&original[2], &da.messages[1].parts[0], state, pt_output(feedback));
+            same_messages(&da.messages, &before[1..]);
+            same_messages(&db.messages, &other[1..]);
+            assert!(pt_events(h, &c, expected, true).is_none());
+            assert_eq!(lab.accepted.load(Ordering::SeqCst), 0);
+            before.extend_from_slice(&da.queue);
+            delivered.extend_from_slice(&db.queue);
             snapshot(h, &da.session.id, &before, false);
-            snapshot(h, &db.session.id, &peer_rows, false);
+            snapshot(h, &db.session.id, &delivered, false);
             assert!(Instant::now() < deadline);
-            (stop, gates, da, db, before, cancelled_before, Arc::downgrade(&rec))
-        });
-        let observed = AssertUnwindSafe(timeout_at(deadline.into(), control)).catch_unwind().await;
-        let Ok(Ok((stop, gates, da, db, before, cancelled_before, rec))) = observed else {
-            let gate = lock(&escape);
-            gate.release();
-            let expired = gate.count() != 0 && !gate.reached(Duration::ZERO);
-            drop(gate);
-            if let Err(failure) = observed {
-                if expired {
-                    use std::io::Write as _;
-                    let _ = writeln!(std::io::stderr(), "peer hold expired");
-                }
-                std::panic::resume_unwind(failure);
-            }
-            panic!("installation window lost (peer hold expired: {expired})");
+            (da, db, Arc::downgrade(&rec))
         };
-        drop(escape);
-        let stop = Arc::try_unwrap(stop).ok().expect("gate owner").into_inner().ok().expect("gate");
-
+        let cancelled_before = matches!(before[2].parts[0], Part::Tool { state: ToolState::Cancelled, .. });
+        let reader = hub.clone();
+        let rows = [(a.clone(), before.clone()), (b.clone(), delivered.clone())];
+        tokio::task::spawn_blocking(move || {
+            for (sid, rows) in rows { snapshot(&reader, &sid, &rows, false); }
+        }).await.ok().expect("held snapshot");
+        gates.held(&stop);
+        let early_pair = hits(&hub, Step::BeforeDispatch(0)) != 0 || hits(&hub, Step::BeforeDispatch(1)) != 0;
+        assert!(!restore.is_finished() && !early_pair && hits(&hub, Step::Retiring) == 0);
+        assert!(matches!(rx.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Empty)));
+        stop.release();
+        assert!(matches!(timeout_at(deadline.into(), restore).await, Ok(Ok(()))));
+        assert!(stop.reached(Duration::ZERO) && Instant::now() < deadline, "peer hold expired");
         let mut settled = original;
-        let mut delivered = other.clone();
-        delivered.extend_from_slice(&db.queue);
         let dispatch = async {
             let keys: &[&str] = if queued { &["u", "p"] } else { &["p"] };
             expect_trace(&hub, &dispatched(prefixes(&[(&a, 1, keys, true), (&b, 1, &["w"], true)]), 2, false));
@@ -3387,18 +3426,11 @@ mod tests {
             let ra = pt_run(&hub, &da, &settled, false, false);
             let rb = pt_run(&hub, &db, &delivered, false, false);
             assert!(ra.0 != rb.0);
-            let reader = hub.clone();
-            let rows = [(a.clone(), before.clone()), (b.clone(), other.clone())];
-            tokio::task::spawn_blocking(move || {
-                for (sid, rows) in rows { snapshot(&reader, &sid, &rows, false); }
-            }).await.ok().expect("held snapshot");
-            gates.held(&stop, baseline);
-            (seen == [true, true], ra, rb)
+            assert_eq!(seen, [true, true]);
+            same_messages(&settled, &before);
+            (ra, rb)
         };
-        let observed = AssertUnwindSafe(timeout_at(deadline.into(), dispatch)).catch_unwind().await;
-        stop.release();
-        assert!(stop.reached(Duration::ZERO) && Instant::now() < deadline, "peer hold expired");
-        let Ok(Ok((early_pair, ra, rb))) = observed else { panic!("dispatch window lost") };
+        let (ra, rb) = timeout_at(deadline.into(), dispatch).await.expect("dispatch window lost");
 
         // Idle precedes finish_run's persist. In this isolated generation the
         // index and Draft are the only permanent Session owners. RunGuard and
@@ -3411,7 +3443,7 @@ mod tests {
                 tokio::task::yield_now().await;
             }
         }
-        while gates.live.count() <= baseline || gates.cleaned.count() <= baseline {
+        while gates.live.count() == 0 || gates.cleaned.count() <= 1 {
             assert!(Instant::now() < end, "missing later caller save");
             tokio::task::yield_now().await;
         }
@@ -3419,15 +3451,12 @@ mod tests {
         let sid = a.clone();
         let fence = tokio::task::spawn_blocking(move || final_probe::fence(&store, &sid, end));
         assert!(matches!(timeout_at(end.into(), fence).await, Ok(Ok(Ok(true)))), "store drain");
-        assert!(stop.reached(Duration::ZERO) && gates.checked.iter().all(|g| g.count() == 0));
-        assert_eq!(gates.live.count(), gates.cleaned.count());
+        assert!(stop.reached(Duration::ZERO) && gates.checked.iter().all(|g| g.count() == 1));
+        assert_eq!(gates.answered.each_ref().map(Gate::count), [1, 1]);
+        assert_eq!(gates.live.count() + 1, gates.cleaned.count());
         let caller_conflict = da.base.conflicted();
-        if queued {
-            assert!(caller_conflict && gates.committed.count() == baseline && gates.staged.count() == baseline);
-        } else {
-            assert!(!caller_conflict && gates.committed.count() > baseline
-                && gates.committed.count() == gates.cleaned.count());
-        }
+        assert!(!caller_conflict && gates.committed.count() > 1
+            && gates.committed.count() == gates.cleaned.count() && gates.staged.count() == gates.committed.count());
         let (run_a, tail_a) = pt_run(&hub, &da, &settled, caller_conflict, true);
         let (run_b, tail_b) = pt_run(&hub, &db, &delivered, false, true);
         assert!(run_a == ra.0 && run_b == rb.0 && tail_a.id == ra.1.id && tail_b.id == rb.1.id);
@@ -3445,7 +3474,7 @@ mod tests {
             [&a], |row| row.get(0)).ok().expect("terminal row");
         assert!(db_read.close().is_ok());
         let saved: serde_json::Value = serde_json::from_str(&raw).ok().expect("terminal data");
-        let disk_cancelled = cancelled_before && saved == json!(before[2]);
+        let disk_cancelled = saved["parts"][0]["state"] == json!(ToolState::Cancelled);
         let disk_matches_part = saved == json!(settled[2]);
         assert!(disk_cancelled != disk_matches_part && disk_cancelled == caller_conflict);
         let disk = if disk_cancelled { &before } else { &settled };
@@ -3460,8 +3489,7 @@ mod tests {
         PtEvidence { cancelled_before, early_pair, caller_conflict, disk_cancelled, disk_matches_part }
     }
 
-    // Diagnose this preimage only. A checked protocol will require new gates;
-    // a missed dispatch or missing model receipt is not a passing control.
+    // A missed dispatch or missing model request is not a passing control.
     async fn pt_matrix() -> Vec<(&'static str, bool, PtEvidence, PtEvidence)> {
         let mut cases = Vec::new();
         for mode in ["shared", "degraded", "text"] {
@@ -3561,8 +3589,6 @@ mod tests {
                             assert!(st.run.is_none() && st.last_run_id.is_none());
                         }
                         close_generation(hub, watch).await;
-                        // A queued caller can persist the loader's cancellation before
-                        // settlement. The gate control is not a terminal-state receipt.
                         if hit.is_some() { lab.finish(0).await; }
                         else { lab.expect_members(&[&caller.id, &peer.id]).await; }
                     }
