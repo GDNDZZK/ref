@@ -97,7 +97,9 @@ export const useConnectionStore = defineStore('connection', () => {
   const activeBackendUrl = computed(() =>
     resolved.value.direct ? resolved.value.url : (resolved.value.upstreamUrl ?? ''),
   )
-  const activeBackendToken = computed(() => (resolved.value.direct ? address.value?.token : resolved.value.token))
+  const activeBackendToken = computed(() =>
+    resolved.value.direct ? address.value?.token : resolved.value.token,
+  )
   const maskedBackendToken = computed(() => maskToken(activeBackendToken.value))
   function settleKey(accepted: boolean): void {
     keyOutcome?.(accepted)

@@ -64,9 +64,14 @@ describe('boot credentials', () => {
     expect(localStorage.getItem(BACKEND_STORAGE_KEY)).toBeNull()
     opened.mock.calls[0]![0](false)
     expect(onConnected).toHaveBeenCalledWith(false, {
-      url: 'wss://bridge.test:8443/ws', cwd: undefined, sessionId: 's', split: true,
+      url: 'wss://bridge.test:8443/ws',
+      cwd: undefined,
+      sessionId: 's',
+      split: true,
     })
-    const warnings = useNoticesStore().notices.map((notice) => notice.text).join(' ')
+    const warnings = useNoticesStore()
+      .notices.map((notice) => notice.text)
+      .join(' ')
     expect(warnings).toContain('access logs')
     expect(warnings).not.toMatch(/secret|other|clear text/)
   })
@@ -84,7 +89,9 @@ describe('boot credentials', () => {
     expect(setKey).toHaveBeenCalledExactlyOnceWith('old')
     expect(cleaned().href).toBe('https://bridge.test:8443/login?session=s')
     expect(start).toHaveBeenCalledWith('wss://bridge.test:8443/ws', undefined, {
-      direct: undefined, token: undefined, temporary: undefined,
+      direct: undefined,
+      token: undefined,
+      temporary: undefined,
     })
   })
 
@@ -112,7 +119,9 @@ describe('boot credentials', () => {
     expect(await boot()).toBeUndefined()
     expect(setKey).not.toHaveBeenCalled()
     expect(start).toHaveBeenCalledWith('ws://dev/ws', '/proj', {
-      direct: true, token: 'dev', temporary: undefined,
+      direct: true,
+      token: 'dev',
+      temporary: undefined,
     })
   })
 })

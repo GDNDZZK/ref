@@ -400,7 +400,10 @@ function inputValue(event: Event): string {
         </FormRow>
 
         <FormRow
-          :subscription-paths="[['agent', meta.name, 'can_spawn'], ['agent', meta.name, 'spawn']]"
+          :subscription-paths="[
+            ['agent', meta.name, 'can_spawn'],
+            ['agent', meta.name, 'spawn'],
+          ]"
           :label="t('config.editor.agents.canSpawn')"
           :can-reset="canResetAgentCanSpawn(meta.name)"
           @reset="resetAgentCanSpawn(meta.name)"
@@ -430,7 +433,10 @@ function inputValue(event: Event): string {
         </FormRow>
 
         <FormRow
-          :subscription-paths="[['agent', meta.name, 'disable'], ['agent', meta.name, 'disabled']]"
+          :subscription-paths="[
+            ['agent', meta.name, 'disable'],
+            ['agent', meta.name, 'disabled'],
+          ]"
           :label="t('config.editor.agents.disable')"
         >
           <div class="switch-wrap">
@@ -651,10 +657,7 @@ function inputValue(event: Event): string {
           />
         </FormRow>
 
-        <FormRow
-          :subscription-paths="[['agent', name, 'color']]"
-          :label="t('config.editor.agents.color')"
-        >
+        <FormRow :subscription-paths="[['agent', name, 'color']]" :label="t('config.editor.agents.color')">
           <ColorSwatchPicker
             :model-value="getStringAt(agentObj(name), ['color']) ?? ''"
             :label="t('config.editor.agents.color')"
@@ -678,7 +681,10 @@ function inputValue(event: Event): string {
         </FormRow>
 
         <FormRow
-          :subscription-paths="[['agent', name, 'can_spawn'], ['agent', name, 'spawn']]"
+          :subscription-paths="[
+            ['agent', name, 'can_spawn'],
+            ['agent', name, 'spawn'],
+          ]"
           :label="t('config.editor.agents.canSpawn')"
           :can-reset="canResetAgentCanSpawn(name)"
           @reset="resetAgentCanSpawn(name)"
@@ -708,7 +714,10 @@ function inputValue(event: Event): string {
         </FormRow>
 
         <FormRow
-          :subscription-paths="[['agent', name, 'disable'], ['agent', name, 'disabled']]"
+          :subscription-paths="[
+            ['agent', name, 'disable'],
+            ['agent', name, 'disabled'],
+          ]"
           :label="t('config.editor.agents.disable')"
         >
           <div class="switch-wrap">
@@ -733,10 +742,7 @@ function inputValue(event: Event): string {
           />
         </FormRow>
 
-        <FormRow
-          :subscription-paths="[['agent', name, 'top_p']]"
-          :label="t('config.editor.providers.topP')"
-        >
+        <FormRow :subscription-paths="[['agent', name, 'top_p']]" :label="t('config.editor.providers.topP')">
           <NumberField
             :model-value="getNumberAt(agentObj(name), ['top_p'])"
             :min="0"

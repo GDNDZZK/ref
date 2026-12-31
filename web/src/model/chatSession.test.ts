@@ -48,7 +48,9 @@ function pictureMessage(mid: string, count = 1): Message {
 async function unbound(load: Promise<string>): Promise<boolean> {
   const [result] = await Promise.allSettled([load])
   return (
-    result.status === 'rejected' && result.reason instanceof RefError && result.reason.code === 'preview_unbound'
+    result.status === 'rejected' &&
+    result.reason instanceof RefError &&
+    result.reason.code === 'preview_unbound'
   )
 }
 
@@ -1155,7 +1157,9 @@ describe('ChatSession', () => {
       session.previewDecodeFailed(preview, oldPreview, previewGeneration)
       expect(session.storedUrl(pending) === undefined).toBe(true)
       expect(session.previewUrl(pendingPreview) === undefined).toBe(true)
-      expect(session.storedError(stored) === undefined && session.previewError(preview) === undefined).toBe(true)
+      expect(session.storedError(stored) === undefined && session.previewError(preview) === undefined).toBe(
+        true,
+      )
       expect(session.seqOf(kept.id)).toBe(1)
       expect(session.seqOf('late') === undefined && session.seqOf(prompt.id) === undefined).toBe(true)
       expect(session.seqOf(prose.id) === undefined).toBe(true)
@@ -1163,7 +1167,9 @@ describe('ChatSession', () => {
       // No fresh request is needed to demonstrate revocation. An unbound Markdown load never leaves the client.
       const [refused] = await Promise.allSettled([session.markdownImageUrl('m', 0, 'a')])
       expect(
-        refused.status === 'rejected' && refused.reason instanceof RefError && refused.reason.code === 'preview_unbound',
+        refused.status === 'rejected' &&
+          refused.reason instanceof RefError &&
+          refused.reason.code === 'preview_unbound',
       ).toBe(true)
       expect(getImage.mock.calls.length).toBe(4)
 
@@ -1348,7 +1354,9 @@ describe('ChatSession', () => {
       expect(renewed === url && renewedMarkdown === markdown).toBe(true)
       const intact = () => {
         expect(session.storedUrl(stored) === url && session.previewUrl(preview) === markdown).toBe(true)
-        expect(session.storedError(stored) === undefined && session.previewError(preview) === undefined).toBe(true)
+        expect(session.storedError(stored) === undefined && session.previewError(preview) === undefined).toBe(
+          true,
+        )
         expect(getImage.mock.calls.length).toBe(4)
       }
       intact()
@@ -1358,7 +1366,9 @@ describe('ChatSession', () => {
       session.storedFailed(stored, url, session.imageGeneration)
       expect(session.storedUrl(stored) === undefined).toBe(true)
       expect(session.storedError(stored)).toBe('preview_unavailable')
-      expect(session.previewUrl(preview) === markdown && session.previewError(preview) === undefined).toBe(true)
+      expect(session.previewUrl(preview) === markdown && session.previewError(preview) === undefined).toBe(
+        true,
+      )
       session.previewDecodeFailed(preview, markdown, session.previewGeneration)
       expect(session.previewUrl(preview) === undefined).toBe(true)
       expect(session.previewError(preview)).toBe('preview_unavailable')
@@ -1389,7 +1399,9 @@ describe('ChatSession', () => {
         const caches = (hasStored: boolean, hasPreview: boolean) => {
           expect(session.storedUrl(stored) === (hasStored ? url : undefined)).toBe(true)
           expect(session.previewUrl(preview) === (hasPreview ? markdown : undefined)).toBe(true)
-          expect(session.storedError(stored) === undefined && session.previewError(preview) === undefined).toBe(true)
+          expect(
+            session.storedError(stored) === undefined && session.previewError(preview) === undefined,
+          ).toBe(true)
         }
         caches(true, true)
         expect(getImage.mock.calls.length).toBe(2)
@@ -1414,7 +1426,9 @@ describe('ChatSession', () => {
           session.storedFailed(stored, url, session.imageGeneration)
           expect(session.storedUrl(stored) === undefined).toBe(true)
           expect(session.storedError(stored)).toBe('preview_unavailable')
-          expect(session.previewUrl(preview) === markdown && session.previewError(preview) === undefined).toBe(true)
+          expect(
+            session.previewUrl(preview) === markdown && session.previewError(preview) === undefined,
+          ).toBe(true)
           session.previewDecodeFailed(preview, markdown, previewGeneration)
         } else {
           session.previewDecodeFailed(preview, markdown, session.previewGeneration)
@@ -1423,7 +1437,9 @@ describe('ChatSession', () => {
           expect(session.storedUrl(stored) === url && session.storedError(stored) === undefined).toBe(true)
           session.storedFailed(stored, url, imageGeneration)
         }
-        expect(session.storedUrl(stored) === undefined && session.previewUrl(preview) === undefined).toBe(true)
+        expect(session.storedUrl(stored) === undefined && session.previewUrl(preview) === undefined).toBe(
+          true,
+        )
         expect(session.storedError(stored)).toBe('preview_unavailable')
         expect(session.previewError(preview)).toBe('preview_unavailable')
         expect(getImage.mock.calls.length).toBe(3)
@@ -1507,7 +1523,14 @@ describe('ChatSession', () => {
         ...userMessage(`m${100 + i}`, `text ${100 + i}`),
         parts: [
           { type: 'text' as const, text: `text ${100 + i}`, time: 0 },
-          { type: 'image' as const, name: null, mime: 'image/png', data: '', id: `m${100 + i}:1:0`, size: 10 },
+          {
+            type: 'image' as const,
+            name: null,
+            mime: 'image/png',
+            data: '',
+            id: `m${100 + i}:1:0`,
+            size: 10,
+          },
         ],
       })),
       more_before: true,

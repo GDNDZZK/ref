@@ -303,10 +303,10 @@ function validChanges(changes: ConfigChange[], saved: boolean): boolean {
 export function validEdits(edits?: SubscriptionEdits | null): edits is SubscriptionEdits {
   return Boolean(
     edits &&
-      typeof edits.revision === 'string' &&
-      edits.revision &&
-      ['ready', 'conflict', 'trust_required', 'baseline_missing', 'drift', 'damaged'].includes(edits.status) &&
-      validChanges(edits.changes, true),
+    typeof edits.revision === 'string' &&
+    edits.revision &&
+    ['ready', 'conflict', 'trust_required', 'baseline_missing', 'drift', 'damaged'].includes(edits.status) &&
+    validChanges(edits.changes, true),
   )
 }
 
@@ -344,10 +344,7 @@ function validEntry(row: ConfigFileEntry): boolean {
 
 // Reads can legitimately describe missing files, syntax errors or a non-ready
 // subscription. Validate before the editor publishes any part of the snapshot.
-export function readFilesInfo(
-  info: ConfigFilesInfo,
-  file?: string,
-): ConfigFilesInfo | 'stale' | undefined {
+export function readFilesInfo(info: ConfigFilesInfo, file?: string): ConfigFilesInfo | 'stale' | undefined {
   if (!object(info)) return
   const selected = info.selected_file
   if (file !== undefined && file !== selected) return 'stale'
@@ -364,7 +361,8 @@ export function readFilesInfo(
   if (typeof info.config_dir !== 'string' || typeof info.raw_text !== 'string') return
   if (!strings(info.project_overrides) || !strings(info.warnings)) return
   if (typeof info.has_jsonc_override !== 'boolean' || !optionalText(info.env_config_override)) return
-  if (!object(info.env_status) || Object.values(info.env_status).some((flag) => typeof flag !== 'boolean')) return
+  if (!object(info.env_status) || Object.values(info.env_status).some((flag) => typeof flag !== 'boolean'))
+    return
   const valid = object(info.parsed) && info.parse_error == null
   const broken = info.parsed === null && typeof info.parse_error === 'string'
   if (!valid && !broken) return
@@ -403,9 +401,7 @@ export function saveRow(
 }
 
 type PreviewDecision =
-  | { kind: 'reject' }
-  | { kind: 'apply' }
-  | { kind: 'confirm'; hidden: number; visible: number }
+  { kind: 'reject' } | { kind: 'apply' } | { kind: 'confirm'; hidden: number; visible: number }
 
 const reject: PreviewDecision = { kind: 'reject' }
 const apply: PreviewDecision = { kind: 'apply' }
@@ -764,7 +760,7 @@ function checkBody(
     if (!path.length || path.length > MAX_PATH) return
     if (removed) {
       const visible = publicRemoval(path) || (!row.id && !!sent && literalPresent(saved, path))
-      if (visible !== (row.path.length > 0)) return
+      if (visible !== row.path.length > 0) return
     }
     const key = JSON.stringify(path)
     if (literal.has(key) || parents.has(key)) return

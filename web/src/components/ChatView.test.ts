@@ -1,7 +1,7 @@
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { createPinia } from 'pinia'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { nextTick, onMounted, ref, shallowReactive } from 'vue'
+import { h, nextTick, onMounted, ref, shallowReactive, shallowRef } from 'vue'
 import { useChatScroll } from '../composables/chatScroll.ts'
 import type { ChatScroll } from '../composables/chatScroll.ts'
 import { chatSessionKey, paneVisibleKey } from '../composables/chatSessionContext.ts'
@@ -144,7 +144,14 @@ function holdFrames(): { step(): Promise<void>; pending(): number; restore(): vo
 function attachments(id: string, count = 1) {
   const user = userMessage(id, 'attached')
   for (let part = 1; part <= count; part++) {
-    user.parts.push({ type: 'image', name: null, id: `${id}:${part}:0`, mime: 'image/png', data: '', size: 3 })
+    user.parts.push({
+      type: 'image',
+      name: null,
+      id: `${id}:${part}:0`,
+      mime: 'image/png',
+      data: '',
+      size: 3,
+    })
   }
   return user
 }
@@ -188,12 +195,15 @@ function viewerScene() {
     binds++
     return { status: 204 }
   })
-  async function open(initial: SessionSnapshot, options: {
-    observer?: boolean
-    bridge?: boolean
-    resync?: boolean
-    mountEarly?: boolean
-  } = {}) {
+  async function open(
+    initial: SessionSnapshot,
+    options: {
+      observer?: boolean
+      bridge?: boolean
+      resync?: boolean
+      mountEarly?: boolean
+    } = {},
+  ) {
     const { observer = false, bridge = true, resync = false, mountEarly = false } = options
     const wire = await orderedSession(observer, bridge)
     wires.push(wire)
@@ -267,19 +277,24 @@ async function mountImageChat(
   const getImage = vi.fn()
   const session = chatSessionWith({ getImage, messagesBefore, attach: vi.fn().mockResolvedValue(initial) })
   await session.attach(true)
-  const wrapper = mount(ChatView, {
-    props: { session },
-    attachTo: document.body,
-    global: {
-      plugins: [createPinia(), createAppI18n(['en'])],
-      provide: { [chatSessionKey as symbol]: session, [paneVisibleKey as symbol]: paneVisible },
-      stubs: { MetaRow: true },
+  // VTU setProps cannot replace a prop containing nested refs.
+  const activeSession = shallowRef(session)
+  const wrapper = mount(
+    { render: () => h(ChatView, { session: activeSession.value }) },
+    {
+      attachTo: document.body,
+      global: {
+        plugins: [createPinia(), createAppI18n(['en'])],
+        provide: { [chatSessionKey as symbol]: session, [paneVisibleKey as symbol]: paneVisible },
+        stubs: { MetaRow: true },
+      },
     },
-  })
+  )
   await flushPromises()
   return {
     wrapper,
     session,
+    activeSession,
     getImage,
     paneVisible,
     current: () => document.querySelector('.scrim img')?.getAttribute('src'),
@@ -962,7 +977,9 @@ describe('ChatView scroll geometry', () => {
         case 'session':
           other = chatSessionWith({ getImage, attach: vi.fn().mockResolvedValue(initial) })
           await other.attach(true)
-          await wrapper.setProps({ session: other })
+          chat.activeSession.value = other
+          await nextTick()
+          expect(wrapper.getComponent(ChatView).props('session')).toBe(other)
           break
         case 'disconnect':
           session.suspendImagePreviews()
@@ -1042,7 +1059,9 @@ describe('ChatView scroll geometry', () => {
             expect(session.imageGeneration).toBeGreaterThan(generation)
             expect(scene.frames.pending()).toBeGreaterThan(0)
             expect(session.blocks === blocks && user()?.vm.$ === row.vm.$).toBe(true)
-            expect(row.props('block') === block && row.findComponent(ImageThumbs).vm.$ === thumbs.vm.$).toBe(true)
+            expect(row.props('block') === block && row.findComponent(ImageThumbs).vm.$ === thumbs.vm.$).toBe(
+              true,
+            )
             expect(thumbs.props('images') === images && images[0]?.id === id).toBe(true)
             expect(button.isConnected && instances.get(button) === batch).toBe(true)
             const noReplacement = () => {
@@ -1080,7 +1099,9 @@ describe('ChatView scroll geometry', () => {
       const kept = userMessage('first', 'keep')
       const id = 'u:1:0'
       try {
-        const { wire, enter, count, load, button, session } = await scene.open(snapshot([kept, attachments('u')]))
+        const { wire, enter, count, load, button, session } = await scene.open(
+          snapshot([kept, attachments('u')]),
+        )
         enter(true)
         const pending = wire.take('get_image')
         expect(count(id)).toBe(1)
@@ -1109,7 +1130,9 @@ describe('ChatView scroll geometry', () => {
     const kept = attachments('first', 3)
     const id = 'u:1:0'
     try {
-      const { wire, session, enter, button, count, load, get } = await scene.open(snapshot([kept, attachments('u')]))
+      const { wire, session, enter, button, count, load, get } = await scene.open(
+        snapshot([kept, attachments('u')]),
+      )
       const occupied = Promise.allSettled([session.imageUrl('first:1:0'), session.imageUrl('first:2:0')])
       const first = wire.take('get_image')
       const second = wire.take('get_image')
@@ -1166,7 +1189,9 @@ describe('ChatView scroll geometry', () => {
   it('mounted image requires negotiated image GET', async (): Promise<void> => {
     const scene = viewerScene()
     try {
-      const { wire, get, enter, session, button } = await scene.open(snapshot([attachments('u')]), { bridge: false })
+      const { wire, get, enter, session, button } = await scene.open(snapshot([attachments('u')]), {
+        bridge: false,
+      })
       expect(session.seqOf('u')).toBe(0)
       enter(true)
       await flushPromises()
@@ -1225,7 +1250,8 @@ describe('ChatView scroll geometry', () => {
           expect(previous.isConnected).toBe(false)
           await wire.respond('get_image', imageResult('3'))
           const current = anchor.querySelector('img')
-          if (!current || current === previous || current.src !== previous.src) throw new Error('missing renewal')
+          if (!current || current === previous || current.src !== previous.src)
+            throw new Error('missing renewal')
           previous.dispatchEvent(new Event('error'))
           await nextTick()
           expect(current.isConnected && session.storedError(id) === undefined).toBe(true)
@@ -1268,7 +1294,8 @@ describe('ChatView scroll geometry', () => {
       const anchor = buttons[0]!
       const batch = instances.get(button)
       const blocks = session.blocks
-      const user = () => wrapper.findAllComponents(UserBlock).find((row) => row.props('block').messageId === 'u')
+      const user = () =>
+        wrapper.findAllComponents(UserBlock).find((row) => row.props('block').messageId === 'u')
       const row = user()
       if (!row || !batch) throw new Error('missing mounted attachment')
       const block = row.props('block')
@@ -1324,7 +1351,9 @@ describe('ChatView scroll geometry', () => {
         await act(anchor)
         const node = picture()
         const selection = load.mock.calls[3]
-        expect(selection?.[0] === keptId && selection[1] === false && selection[2]?.aborted === false).toBe(true)
+        expect(selection?.[0] === keptId && selection[1] === false && selection[2]?.aborted === false).toBe(
+          true,
+        )
         expect(node?.src === imageLink('3').url).toBe(true)
         return () => ({
           extraLoads: loads() - before,
@@ -1376,7 +1405,11 @@ describe('ChatView scroll geometry', () => {
           expect(button.isConnected && scene.frames.pending() > 0).toBe(true)
           await scene.frames.step()
           expect(button.isConnected).toBe(false)
-          expect({ opened, moved, painted: read() }).toEqual({ opened: onlyKept, moved: onlyKept, painted: onlyKept })
+          expect({ opened, moved, painted: read() }).toEqual({
+            opened: onlyKept,
+            moved: onlyKept,
+            painted: onlyKept,
+          })
           scene.assertDrained()
         } finally {
           scene.dispose()
@@ -1406,7 +1439,15 @@ describe('ChatView scroll geometry', () => {
         await wire.answer(request, imageResult('4'))
         const [result] = await direct
         expect(result.status === 'fulfilled' && result.value === imageLink('4').url).toBe(true)
-        const cached = { ...onlyKept, extraLoads: 1, totalLoads: 5, gets: 4, sends: 4, ordinary: 2, cached: true }
+        const cached = {
+          ...onlyKept,
+          extraLoads: 1,
+          totalLoads: 5,
+          gets: 4,
+          sends: 4,
+          ordinary: 2,
+          cached: true,
+        }
         expect(read()).toEqual(cached)
         for (const key of ['ArrowRight', 'ArrowLeft'] as const) {
           await act(key)
@@ -1509,100 +1550,105 @@ describe('ChatView scroll geometry', () => {
         { navigate: false, part: false },
         { navigate: true, part: false },
         { navigate: true, part: true },
-      ])('releases a revoked neighbor or selection before its reply %#', async ({ navigate, part }): Promise<void> => {
-        const scene = viewerScene()
-        try {
-          const { session, wire, buttons, load, get, count } = await scene.open(
-            snapshot([attachments('first'), attachments('u', part ? 2 : 1)]),
-          )
-          const anchor = buttons[0]!
-          const blocks = session.blocks
-          const generation = session.imageGeneration
-          observers.get(anchor)!(true)
-          await wire.respond('get_image', imageResult('1'))
-          expect(count(keptId)).toBe(1)
-          expect(load.mock.calls.length).toBe(1)
-          await act(anchor)
-          const node = picture()
-          expect(node?.src === imageLink('1').url).toBe(true)
-          expect(count(id)).toBe(1)
-          const pending = wire.take('get_image')
-          const reply = get.mock.results[1]
-          if (reply?.type !== 'return') throw new Error('missing neighbor request')
-          const answer = Promise.allSettled([reply.value])
-          const viewer = (index: number, key: string) => {
-            const call = load.mock.calls[index]
-            if (call?.[0] !== key || call[1] !== false || !call[2]) throw new Error('missing viewer')
-            expect(call[2].aborted).toBe(false)
-            return call[2]
-          }
-          const parent = viewer(1, keptId)
-          const child = viewer(2, id)
-          expect(child !== parent).toBe(true)
-          let selection: AbortSignal | undefined
-          if (navigate) {
-            await act('ArrowRight')
-            selection = viewer(3, id)
-            expect(selection !== child && selection !== parent).toBe(true)
-            expect(parent.aborted && child.aborted).toBe(true)
-            expect(document.querySelector('.scrim .loading-placeholder') !== null).toBe(true)
-          }
-          const noExtraWork = () => {
-            expect(load.mock.calls.length).toBe(navigate ? 4 : 3)
-            expect(get.mock.calls.length).toBe(2)
-            expect(wire.imageCount()).toBe(2)
+      ])(
+        'releases a revoked neighbor or selection before its reply %#',
+        async ({ navigate, part }): Promise<void> => {
+          const scene = viewerScene()
+          try {
+            const { session, wire, buttons, load, get, count } = await scene.open(
+              snapshot([attachments('first'), attachments('u', part ? 2 : 1)]),
+            )
+            const anchor = buttons[0]!
+            const blocks = session.blocks
+            const generation = session.imageGeneration
+            observers.get(anchor)!(true)
+            await wire.respond('get_image', imageResult('1'))
+            expect(count(keptId)).toBe(1)
+            expect(load.mock.calls.length).toBe(1)
+            await act(anchor)
+            const node = picture()
+            expect(node?.src === imageLink('1').url).toBe(true)
             expect(count(id)).toBe(1)
-            expect(count(id, true)).toBe(0)
-            expect(session.storedUrl(id) === undefined && session.storedError(id) === undefined).toBe(true)
-          }
-          noExtraWork()
-          expect(session.storedImageBound(id, true)).toBe(true)
-          expect(session.imageRevision(id)).toBe(0)
-          if (part) {
-            await wire.event({ type: 'part', message_id: 'u', index: 1, part: textPart('') })
-            expect(session.seqOf('u') === 1 && session.storedImageBound('u:2:0', true)).toBe(true)
-          } else {
-            await wire.event({ type: 'removed', message_id: 'u' })
-            expect(session.seqOf('u') === undefined).toBe(true)
-          }
-          expect(scene.frames.pending()).toBeGreaterThan(0)
-          expect(session.blocks === blocks && buttons[1]?.isConnected).toBe(true)
-          expect(session.imageGeneration).toBe(generation)
-          expect(session.imageRevision(id)).toBe(0)
-          expect(session.storedImagesEnabled && !session.storedImageBound(id, true)).toBe(true)
-          const revoked = () => {
-            noExtraWork()
-            expect(child.aborted).toBe(true)
-            expect(parent.aborted).toBe(navigate)
-            if (navigate) {
-              expect(selection?.aborted).toBe(true)
-              expect(document.querySelector('.scrim') === null).toBe(true)
-            } else {
-              expect(picture() === node && node?.isConnected).toBe(true)
-              expect(document.querySelector('.scrim .counter, .scrim .nav, .scrim .preview-error') === null).toBe(true)
-              expect(document.querySelector('.scrim')?.textContent?.includes('Retry')).toBe(false)
+            const pending = wire.take('get_image')
+            const reply = get.mock.results[1]
+            if (reply?.type !== 'return') throw new Error('missing neighbor request')
+            const answer = Promise.allSettled([reply.value])
+            const viewer = (index: number, key: string) => {
+              const call = load.mock.calls[index]
+              if (call?.[0] !== key || call[1] !== false || !call[2]) throw new Error('missing viewer')
+              expect(call[2].aborted).toBe(false)
+              return call[2]
             }
+            const parent = viewer(1, keptId)
+            const child = viewer(2, id)
+            expect(child !== parent).toBe(true)
+            let selection: AbortSignal | undefined
+            if (navigate) {
+              await act('ArrowRight')
+              selection = viewer(3, id)
+              expect(selection !== child && selection !== parent).toBe(true)
+              expect(parent.aborted && child.aborted).toBe(true)
+              expect(document.querySelector('.scrim .loading-placeholder') !== null).toBe(true)
+            }
+            const noExtraWork = () => {
+              expect(load.mock.calls.length).toBe(navigate ? 4 : 3)
+              expect(get.mock.calls.length).toBe(2)
+              expect(wire.imageCount()).toBe(2)
+              expect(count(id)).toBe(1)
+              expect(count(id, true)).toBe(0)
+              expect(session.storedUrl(id) === undefined && session.storedError(id) === undefined).toBe(true)
+            }
+            noExtraWork()
+            expect(session.storedImageBound(id, true)).toBe(true)
+            expect(session.imageRevision(id)).toBe(0)
+            if (part) {
+              await wire.event({ type: 'part', message_id: 'u', index: 1, part: textPart('') })
+              expect(session.seqOf('u') === 1 && session.storedImageBound('u:2:0', true)).toBe(true)
+            } else {
+              await wire.event({ type: 'removed', message_id: 'u' })
+              expect(session.seqOf('u') === undefined).toBe(true)
+            }
+            expect(scene.frames.pending()).toBeGreaterThan(0)
+            expect(session.blocks === blocks && buttons[1]?.isConnected).toBe(true)
+            expect(session.imageGeneration).toBe(generation)
+            expect(session.imageRevision(id)).toBe(0)
+            expect(session.storedImagesEnabled && !session.storedImageBound(id, true)).toBe(true)
+            const revoked = () => {
+              noExtraWork()
+              expect(child.aborted).toBe(true)
+              expect(parent.aborted).toBe(navigate)
+              if (navigate) {
+                expect(selection?.aborted).toBe(true)
+                expect(document.querySelector('.scrim') === null).toBe(true)
+              } else {
+                expect(picture() === node && node?.isConnected).toBe(true)
+                expect(
+                  document.querySelector('.scrim .counter, .scrim .nav, .scrim .preview-error') === null,
+                ).toBe(true)
+                expect(document.querySelector('.scrim')?.textContent?.includes('Retry')).toBe(false)
+              }
+            }
+            revoked()
+            await wire.answer(pending, reject ? {} : imageResult('2'))
+            const [result] = await answer
+            if (reject) {
+              expect(
+                result.status === 'rejected' &&
+                  result.reason instanceof RefError &&
+                  result.reason.code === 'preview_unavailable',
+              ).toBe(true)
+            } else {
+              expect(result.status === 'fulfilled' && result.value.url === imageLink('2').url).toBe(true)
+            }
+            revoked()
+            await scene.frames.step()
+            revoked()
+            scene.assertDrained()
+          } finally {
+            scene.dispose()
           }
-          revoked()
-          await wire.answer(pending, reject ? {} : imageResult('2'))
-          const [result] = await answer
-          if (reject) {
-            expect(
-              result.status === 'rejected' &&
-                result.reason instanceof RefError &&
-                result.reason.code === 'preview_unavailable',
-            ).toBe(true)
-          } else {
-            expect(result.status === 'fulfilled' && result.value.url === imageLink('2').url).toBe(true)
-          }
-          revoked()
-          await scene.frames.step()
-          revoked()
-          scene.assertDrained()
-        } finally {
-          scene.dispose()
-        }
-      })
+        },
+      )
     })
   })
 
@@ -1787,7 +1833,8 @@ describe('ChatView scroll geometry', () => {
 
       let finish!: (link: typeof first) => void
       getImage.mockReturnValueOnce(new Promise<typeof first>((resolve) => (finish = resolve)))
-      const repeat = () => session.applyEvent({ type: 'part', message_id: 'u', index: 1, part: user.parts[1]! })
+      const repeat = () =>
+        session.applyEvent({ type: 'part', message_id: 'u', index: 1, part: user.parts[1]! })
       repeat()
       await flushPromises()
       expect(opener.find('img').exists()).toBe(false)
@@ -1802,7 +1849,13 @@ describe('ChatView scroll geometry', () => {
       expect(current()).toBe(imageLink('5').url)
       expect(opener.get('img').attributes('src')).toBe(imageLink('5').url)
       expect(thumbs[1]!.get('img').element).toBe(neighbor)
-      expect(getImage.mock.calls.map(([, id]) => id)).toEqual(['u:1:0', 'other:1:0', 'u:1:0', 'u:1:0', 'u:1:0'])
+      expect(getImage.mock.calls.map(([, id]) => id)).toEqual([
+        'u:1:0',
+        'other:1:0',
+        'u:1:0',
+        'u:1:0',
+        'u:1:0',
+      ])
       session.applyEvent({ type: 'removed', message_id: 'u' })
       await vi.waitFor(() => expect(document.querySelector('.scrim')).toBeNull())
       expect(getImage).toHaveBeenCalledTimes(5)
@@ -1817,7 +1870,8 @@ describe('ChatView scroll geometry', () => {
     const { wrapper, session, getImage, current, dispose } = await mountImageChat(snapshot([message]))
     try {
       const target = wrapper.findAll('.inline-preview')[1]!
-      const repeat = () => session.applyEvent({ type: 'part', message_id: 'm', index: 0, part: textPart(text) })
+      const repeat = () =>
+        session.applyEvent({ type: 'part', message_id: 'm', index: 0, part: textPart(text) })
       getImage.mockResolvedValueOnce(imageLink('1'))
       observers.get(target.element)!(true)
       await flushPromises()
@@ -1849,7 +1903,9 @@ describe('ChatView scroll geometry', () => {
 
   it('reauthorizes a promoted attachment when its queued binding is withdrawn', async () => {
     const prompt = attachments('q')
-    const { wrapper, session, getImage, current, dispose } = await mountImageChat(snapshot([], { queued: [prompt] }))
+    const { wrapper, session, getImage, current, dispose } = await mountImageChat(
+      snapshot([], { queued: [prompt] }),
+    )
     try {
       getImage.mockResolvedValueOnce(imageLink('1')).mockResolvedValueOnce(imageLink('2'))
       session.applyEvent({ type: 'message', message: prompt })

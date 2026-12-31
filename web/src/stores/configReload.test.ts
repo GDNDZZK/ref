@@ -194,39 +194,45 @@ describe('config reload & config_changed coordination', () => {
     goodReads[status] = { ...SUBSCRIBED, subscription_edits: { ...edits, status } }
   }
   const snapshots = { ...malformedReads, ...staleReads, ...goodReads }
-  it.each(Object.keys(snapshots))('checks Get snapshots before publication #%#', async (scenario: string): Promise<void> => {
-    const pinia = getActivePinia()!
-    const connection = useConnectionStore()
-    const notices = useNoticesStore()
-    try {
-      connection.start('ws://direct/ws', '/proj', { direct: true })
-      handlers!.opened()
-      respond(sent[0]!['id'], { server_version: 'test', protocol: PROTOCOL_VERSION, cwd: '/proj' })
-      await vi.waitFor(() => expect(connection.state).toBe('open'))
-      const file = ['named', 'wrongFile'].includes(scenario) ? backup.file : undefined
-      const pending = connection.getConfigFiles(file)
-      expect(sent[1]?.['op'] === 'get_config_files' && sent[1]?.['file'] === file).toBe(true)
-      const body = { ...SAMPLE_FILES, ...snapshots[scenario], future: true }
-      respond(sent[1]!['id'], body)
-      const [out] = await Promise.allSettled([pending])
-      expect(out.status === 'fulfilled').toBe(scenario in goodReads)
-      if (out.status === 'fulfilled') {
-        const expected = scenario === 'defaults' ? { ...body, files: [{ ...row, extra: true }] } : body
-        expect(isDeepStrictEqual(out.value, JSON.parse(JSON.stringify(expected)))).toBe(true)
-      } else {
-        const error: unknown = out.reason
-        expect(error instanceof RefError && !(error instanceof RefResponseError) &&
-          error.code === (scenario in staleReads ? 'config_stale' : undefined)).toBe(true)
+  it.each(Object.keys(snapshots))(
+    'checks Get snapshots before publication #%#',
+    async (scenario: string): Promise<void> => {
+      const pinia = getActivePinia()!
+      const connection = useConnectionStore()
+      const notices = useNoticesStore()
+      try {
+        connection.start('ws://direct/ws', '/proj', { direct: true })
+        handlers!.opened()
+        respond(sent[0]!['id'], { server_version: 'test', protocol: PROTOCOL_VERSION, cwd: '/proj' })
+        await vi.waitFor(() => expect(connection.state).toBe('open'))
+        const file = ['named', 'wrongFile'].includes(scenario) ? backup.file : undefined
+        const pending = connection.getConfigFiles(file)
+        expect(sent[1]?.['op'] === 'get_config_files' && sent[1]?.['file'] === file).toBe(true)
+        const body = { ...SAMPLE_FILES, ...snapshots[scenario], future: true }
+        respond(sent[1]!['id'], body)
+        const [out] = await Promise.allSettled([pending])
+        expect(out.status === 'fulfilled').toBe(scenario in goodReads)
+        if (out.status === 'fulfilled') {
+          const expected = scenario === 'defaults' ? { ...body, files: [{ ...row, extra: true }] } : body
+          expect(isDeepStrictEqual(out.value, JSON.parse(JSON.stringify(expected)))).toBe(true)
+        } else {
+          const error: unknown = out.reason
+          expect(
+            error instanceof RefError &&
+              !(error instanceof RefResponseError) &&
+              error.code === (scenario in staleReads ? 'config_stale' : undefined),
+          ).toBe(true)
+        }
+        expect(sent.length === 2 && notices.notices.length === 0).toBe(true)
+      } finally {
+        connection.stop()
+        notices.clear()
+        handlers = undefined
+        disposePinia(pinia)
+        vi.unstubAllGlobals()
       }
-      expect(sent.length === 2 && notices.notices.length === 0).toBe(true)
-    } finally {
-      connection.stop()
-      notices.clear()
-      handlers = undefined
-      disposePinia(pinia)
-      vi.unstubAllGlobals()
-    }
-  })
+    },
+  )
 
   it('previews without saving, notifying or reloading, and releases IDs only on explicit save', async () => {
     const connection = useConnectionStore()

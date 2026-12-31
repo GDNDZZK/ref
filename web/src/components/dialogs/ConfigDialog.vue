@@ -1118,12 +1118,15 @@ function undoReset(forward: boolean): void {
 function changeLabel(change: ConfigChange, index: number): string {
   // Never echo arbitrary dynamic keys (especially removed headers or option keys).
   const [root, field] = change.path
-  const simple = /^(?:\$name|model|small_model|default_agent|permission|delay|instructions|skills|tools|proxy)$/
+  const simple =
+    /^(?:\$name|model|small_model|default_agent|permission|delay|instructions|skills|tools|proxy)$/
   if (change.path.length === 1 && root && simple.test(root)) return root
   if (change.path.length === 2 && root && field) {
-    const safe = /^(?:auto|recommend|threshold|max_delay|respect_headers|respect_body_fields|parse_error_text)$/
+    const safe =
+      /^(?:auto|recommend|threshold|max_delay|respect_headers|respect_body_fields|parse_error_text)$/
     if ((root === 'retry' || root === 'compaction') && safe.test(field)) return `${root}.${field}`
-    if (root === 'update' && ['prerelease', 'check', 'auto_download'].includes(field)) return `${root}.${field}`
+    if (root === 'update' && ['prerelease', 'check', 'auto_download'].includes(field))
+      return `${root}.${field}`
     if (root === 'tui' && ['sidebar', 'details', 'thinking'].includes(field)) return `${root}.${field}`
   }
   return t('config.editor.subscription.item', { number: index + 1 })
@@ -1532,7 +1535,9 @@ async function save(continueAfter = false): Promise<void> {
     const outcome = checkSave(info, sent)
     applyFilesInfo(info)
     const notice =
-      outcome === 'structureOnly' ? t('config.editor.subscription.structureOnly') : saveNoticeText(file, active)
+      outcome === 'structureOnly'
+        ? t('config.editor.subscription.structureOnly')
+        : saveNoticeText(file, active)
     notices.push('info', notice)
   })
   if (ok && action && !disposed && writable.value && !dirty.value) await proceed(action)
@@ -2035,7 +2040,10 @@ onBeforeUnmount(() => {
     <div v-if="extraReset" ref="extraPrompt" class="prompt-bar warn" role="alert">
       <span class="prompt-text">
         {{
-          t('config.editor.subscription.confirmExtra', { hidden: extraReset.hidden, visible: extraReset.visible })
+          t('config.editor.subscription.confirmExtra', {
+            hidden: extraReset.hidden,
+            visible: extraReset.visible,
+          })
         }}
       </span>
       <div class="prompt-actions">

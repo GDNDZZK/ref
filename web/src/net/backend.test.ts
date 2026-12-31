@@ -114,11 +114,24 @@ describe('backend', () => {
 
   it('rejects ambiguous and malformed overrides before URL normalization', () => {
     for (const url of [
-      '', 'http://host', 'ws:host', 'ws:///host', 'ws://@host', 'wss://u:p@host/ws',
-      'ws://host/#', 'ws://host/#secret', 'ws://host/?token=secret', 'ws://host/?a=1&%74oKen=secret',
-      'ws://host/\\path', 'ws://host/\npath', 'ws://host/\u0000path', ' ws://host',
+      '',
+      'http://host',
+      'ws:host',
+      'ws:///host',
+      'ws://@host',
+      'wss://u:p@host/ws',
+      'ws://host/#',
+      'ws://host/#secret',
+      'ws://host/?token=secret',
+      'ws://host/?a=1&%74oKen=secret',
+      'ws://host/\\path',
+      'ws://host/\npath',
+      'ws://host/\u0000path',
+      ' ws://host',
     ]) {
-      expect(() => temporaryFromSearch(`?server=${encodeURIComponent(url)}`)).toThrow('invalid ?server= parameters')
+      expect(() => temporaryFromSearch(`?server=${encodeURIComponent(url)}`)).toThrow(
+        'invalid ?server= parameters',
+      )
     }
     for (const suffix of ['server=ws://b', 'token=x&token=y', 'token=%09', 'token=a%26b', 'token=a%23b']) {
       const search = `?server=ws://host&${suffix}`

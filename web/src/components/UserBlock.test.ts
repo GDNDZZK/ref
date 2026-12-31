@@ -63,9 +63,11 @@ function observeImages() {
 function imageStub() {
   const url = `${location.origin}/api/image/v1/${'a'.repeat(64)}/${'b'.repeat(64)}`
   return {
-    imageUrl: vi.fn<(id: string, retry: boolean, signal: AbortSignal) => Promise<string>>().mockResolvedValue(url),
+    imageUrl: vi
+      .fn<(id: string, retry: boolean, signal: AbortSignal) => Promise<string>>()
+      .mockResolvedValue(url),
     storedImagesEnabled: true,
-    storedImageBound: (imageId: string, _residentOnly?: boolean): boolean => Boolean(imageId),
+    storedImageBound: (imageId: string): boolean => Boolean(imageId),
     imageGeneration: 0,
     imageRevision: () => 0,
     storedUrl: () => url,
@@ -409,7 +411,8 @@ describe('UserBlock', () => {
       try {
         await session.attach(true)
         const block = session.blocks.find((entry) => entry.kind === 'user')
-        if (!block || block.kind !== 'user' || block.images[0]?.id !== id) throw new Error('missing user block')
+        if (!block || block.kind !== 'user' || block.images[0]?.id !== id)
+          throw new Error('missing user block')
         // Deliberately retain this snapshot prop even after the transcript has moved on.
         const wrapper = mount(UserBlock, {
           props: { block, fresh: false },
@@ -443,7 +446,13 @@ describe('UserBlock', () => {
           expect(new Set(signals).size).toBe(views)
           expect(signals.every((signal) => signal?.aborted === false)).toBe(true)
           expect(getImage.mock.calls.length).toBe(sends)
-          session.applyEvent({ type: 'reset', messages: [], start_seq: 0, total_messages: 0, more_before: false })
+          session.applyEvent({
+            type: 'reset',
+            messages: [],
+            start_seq: 0,
+            total_messages: 0,
+            more_before: false,
+          })
           await flushPromises()
           const revoked = () => {
             expect(button.isConnected && session.seqOf('u') === undefined).toBe(true)

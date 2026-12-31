@@ -82,7 +82,10 @@ describe('resolveStartup', () => {
     for (const search of ['?server=', '?server=http://secret', '?server=wss://host&key=one']) {
       const env = environment({ search, directUrl: 'ws://dev/ws', hash: '#key=two' })
       expect(() => resolveStartup(env, URL)).toThrow(
-        expect.objectContaining({ messageKey: 'connection.invalidServer', message: 'invalid ?server= parameters' }),
+        expect.objectContaining({
+          messageKey: 'connection.invalidServer',
+          message: 'invalid ?server= parameters',
+        }),
       )
     }
   })

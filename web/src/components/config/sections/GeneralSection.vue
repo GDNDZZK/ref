@@ -602,10 +602,7 @@ function writeTri(path: readonly string[], state: TriState): void {
 
     <h3 class="sub-heading">{{ t('config.editor.general.tuiHeading') }}</h3>
 
-    <FormRow
-      :subscription-paths="[['tui', 'sidebar']]"
-      :label="t('config.editor.general.tuiSidebar')"
-    >
+    <FormRow :subscription-paths="[['tui', 'sidebar']]" :label="t('config.editor.general.tuiSidebar')">
       <Segmented
         :model-value="readTri(['tui', 'sidebar'])"
         :options="triOptions"
@@ -614,10 +611,7 @@ function writeTri(path: readonly string[], state: TriState): void {
       />
     </FormRow>
 
-    <FormRow
-      :subscription-paths="[['tui', 'thinking']]"
-      :label="t('config.editor.general.tuiThinking')"
-    >
+    <FormRow :subscription-paths="[['tui', 'thinking']]" :label="t('config.editor.general.tuiThinking')">
       <Segmented
         :model-value="readTri(['tui', 'thinking'])"
         :options="triOptions"
@@ -626,10 +620,7 @@ function writeTri(path: readonly string[], state: TriState): void {
       />
     </FormRow>
 
-    <FormRow
-      :subscription-paths="[['tui', 'details']]"
-      :label="t('config.editor.general.tuiDetails')"
-    >
+    <FormRow :subscription-paths="[['tui', 'details']]" :label="t('config.editor.general.tuiDetails')">
       <Segmented
         :model-value="readTri(['tui', 'details'])"
         :options="triOptions"

@@ -594,7 +594,9 @@ function baseUrlPlaceholderFor(id: string): string {
               spellcheck="false"
               @input="hasProvider(id) && renames.set(id, ($event.target as HTMLInputElement).value)"
               @blur="hasProvider(id) && canRename() && renames.blur(id)"
-              @keydown.enter.prevent="!$event.isComposing && hasProvider(id) && canRename() && renames.commit(id)"
+              @keydown.enter.prevent="
+                !$event.isComposing && hasProvider(id) && canRename() && renames.commit(id)
+              "
             />
             <DialogButton
               small

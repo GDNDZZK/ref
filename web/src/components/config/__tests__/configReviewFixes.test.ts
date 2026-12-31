@@ -861,18 +861,21 @@ describe('Visual options JSON editors, inline renames, and ConfigDialog validati
     wrapper.unmount()
   })
 
-  it.each(['providers', 'mcp'] as const)('opening and cancelling add leaves no draft #%#', async (section) => {
-    const { wrapper, saveConfigFile, dialogs } = await mountConfigDialog({}, section)
-    await wrapper.get('.top-actions button').trigger('click')
-    expect(wrapper.text()).not.toContain('Add this item first')
-    await wrapper.get('.add-panel input.text-input').setValue('')
-    expect(wrapper.text()).toContain('Add this item first')
-    await wrapper.get('.add-panel-footer button').trigger('click')
-    dialogs.requestClose()
-    expect(dialogs.current).toBeUndefined()
-    expect(saveConfigFile).not.toHaveBeenCalled()
-    wrapper.unmount()
-  })
+  it.each(['providers', 'mcp'] as const)(
+    'opening and cancelling add leaves no draft #%#',
+    async (section) => {
+      const { wrapper, saveConfigFile, dialogs } = await mountConfigDialog({}, section)
+      await wrapper.get('.top-actions button').trigger('click')
+      expect(wrapper.text()).not.toContain('Add this item first')
+      await wrapper.get('.add-panel input.text-input').setValue('')
+      expect(wrapper.text()).toContain('Add this item first')
+      await wrapper.get('.add-panel-footer button').trigger('click')
+      dialogs.requestClose()
+      expect(dialogs.current).toBeUndefined()
+      expect(saveConfigFile).not.toHaveBeenCalled()
+      wrapper.unmount()
+    },
+  )
 
   const panelId = '.add-panel input.text-input'
   const presetSelect = '.add-panel select'
@@ -1142,7 +1145,8 @@ describe('Visual options JSON editors, inline renames, and ConfigDialog validati
         const models = wrapper.getComponent(ProviderModelsEditor)
         const variant = scenario === 'variant'
         const model = ['blur', 'options', 'variant-name'].includes(scenario)
-        const target = variant ? variantDelete : model ? modelDelete : cardDelete
+        const parentDelete = model ? modelDelete : cardDelete
+        const target = variant ? variantDelete : parentDelete
         const remove = wrapper.get(target).element as HTMLButtonElement
         const selectors: Record<string, string> = {
           provider: 'input[placeholder="p"]',
@@ -1206,7 +1210,9 @@ describe('Visual options JSON editors, inline renames, and ConfigDialog validati
           final = { provider: { q: { models: { 'm::1': { variants, other: {} } } } } }
         } else if (parent) {
           const alias = scenario === 'alias'
-          const selector = alias ? 'input[placeholder="https://api.example.com/v1"]' : 'input[placeholder="p"]'
+          const selector = alias
+            ? 'input[placeholder="https://api.example.com/v1"]'
+            : 'input[placeholder="p"]'
           const input = cardOf(host, 'p').get(selector).element as HTMLInputElement
           remove.click()
           inputEvent(input, alias ? remoteUrl : 'edit')
@@ -1456,7 +1462,8 @@ describe('Visual options JSON editors, inline renames, and ConfigDialog validati
         expect(select.disabled).toBe(false)
         expect(old.disabled).toBe(false)
         const inherit = scenario === 'inherit' || scenario === 'reset'
-        const mode = inherit ? 'inherit' : scenario === 'system' ? 'system' : 'none'
+        const explicitMode = scenario === 'system' ? 'system' : 'none'
+        const mode = inherit ? 'inherit' : explicitMode
         const switched = inherit ? { name: 'P' } : withProxy(mode)
         const first = deleted ? {} : { provider: sibling ? { p: switched, q } : { p: switched } }
         const both = { provider: { p: switched, q: { options: { proxy: proxyB } } } }
@@ -1877,37 +1884,40 @@ describe('Visual options JSON editors, inline renames, and ConfigDialog validati
         const provider = scenario === 'provider'
         const commands = scenario === 'commands'
         const split = scenario === 'split'
+        let tab: 'providers' | 'commands' | 'mcp' = 'mcp'
+        let selector = removePair
         let doc: JsonObject = { mcp: { a: { command: ['tool'], env: { K: 'v' } } } }
         let first: JsonObject = { mcp: { a: { command: ['tool'] } } }
         let final: JsonObject = { mcp: { a: { command: ['new', 'command'] } } }
         if (provider) {
+          tab = 'providers'
+          selector = modelDelete
           doc = { provider: { p: { name: 'P', models: { m: {} } } } }
           first = { provider: { p: { name: 'P' } } }
           final = { provider: { p: { name: 'P', env: ['ENV_ONE'] } } }
         } else if (commands) {
+          tab = 'commands'
+          selector = cardDelete
           doc = { command: { a: { template: 'x' } } }
           first = {}
           final = { instructions: ['docs/A.md'] }
         } else if (split) {
+          selector = splitButton
           doc = splitBase
           first = splitFirst
           final = splitFinal
         }
-        const host = await mountConfigDialog(doc, provider ? 'providers' : commands ? 'commands' : 'mcp')
+        const host = await mountConfigDialog(doc, tab)
         const { wrapper } = host
         try {
           if (!commands) await expandCard(host, provider ? 'p' : 'a')
-          const section = provider
-            ? wrapper.getComponent(ProvidersSection)
-            : commands
-              ? wrapper.getComponent(CommandsSection)
-              : wrapper.getComponent(McpSection)
+          const sections = { providers: ProvidersSection, commands: CommandsSection, mcp: McpSection }
+          const section = wrapper.getComponent(sections[tab])
           if (commands) await wrapper.get('.string-list .add-row input').setValue('docs/A.md')
           else if (provider) await wrapper.get(providerEnv).setValue('ENV_ONE')
           else if (split) await wrapper.get(argDraft).setValue('--arg')
           else await wrapper.get(pasteInput).setValue('new command')
           const list = split ? wrapper.getComponent(StringListEditor) : undefined
-          const selector = commands ? cardDelete : provider ? modelDelete : split ? splitButton : removePair
           const button = wrapper.get(selector).element as HTMLButtonElement
           expect(button.disabled).toBe(false)
           button.click()
@@ -2033,7 +2043,9 @@ describe('Visual options JSON editors, inline renames, and ConfigDialog validati
     'other actions flush the same distributed draft #%#',
     async (scenario: string): Promise<void> => {
       const preview = scenario === 'preview'
-      const pin = preview ? ['model'] : scenario === 'changed-pin' ? ['mcp', 'a', 'command'] : undefined
+      let pin: string[] | undefined
+      if (preview) pin = ['model']
+      if (scenario === 'changed-pin') pin = ['mcp', 'a', 'command']
       const extra: JsonObject = preview ? { model: 'm' } : {}
       const host = await mountConfigDialog({ ...extra, ...splitBase }, 'mcp', pin)
       const { wrapper, dialogs, saveConfigFile, previewConfigReset } = host
@@ -2184,7 +2196,9 @@ describe('Visual options JSON editors, inline renames, and ConfigDialog validati
   it.each(directEdits)(
     'direct command edits win until feedback #%#',
     async (scenario: string, timing: 'immediate' | 'tick'): Promise<void> => {
-      const exec = scenario === 'split' ? 'tool sub' : scenario === 'blur-trim' ? 'tool ' : 'tool'
+      let exec = 'tool'
+      if (scenario === 'split') exec = 'tool sub'
+      if (scenario === 'blur-trim') exec = 'tool '
       const a = { type: 'local', command: [exec, 'old', 'tail'] }
       const host = await mountConfigDialog({ mcp: { a } }, 'mcp')
       const { wrapper } = host
@@ -2219,7 +2233,8 @@ describe('Visual options JSON editors, inline renames, and ConfigDialog validati
           const remove = scenario === 'remove'
           const up = scenario === 'up'
           const buttons = rows[up ? 1 : 0]!.findAll('button')
-          const button = buttons[remove ? 2 : up ? 0 : 1]!.element as HTMLButtonElement
+          const moveIndex = up ? 0 : 1
+          const button = buttons[remove ? 2 : moveIndex]!.element as HTMLButtonElement
           command = remove ? ['tool', 'tail'] : ['tool', 'tail', 'old']
           button.click()
         }
@@ -2350,6 +2365,12 @@ describe('Visual options JSON editors, inline renames, and ConfigDialog validati
     },
   )
 
+  function pasteText(scenario: string): string {
+    if (scenario === 'invalid') return '""'
+    if (scenario === 'spaces') return '   '
+    return 'other command'
+  }
+
   it.each(['invalid', 'spaces', 'repeat', 'same-blur'])(
     'rejected paste leaves no validation draft or command override #%#',
     async (scenario: string): Promise<void> => {
@@ -2362,7 +2383,7 @@ describe('Visual options JSON editors, inline renames, and ConfigDialog validati
         inputEvent(executable, 'edit')
         if (scenario === 'repeat') inputEvent(executable, 'again')
         if (scenario === 'same-blur') executable.dispatchEvent(new Event('blur'))
-        const raw = scenario === 'invalid' ? '""' : scenario === 'spaces' ? '   ' : 'other command'
+        const raw = pasteText(scenario)
         inputEvent(paste, raw)
         expect(paste.value).toBe('')
         await nextTick()
@@ -2391,12 +2412,15 @@ describe('Visual options JSON editors, inline renames, and ConfigDialog validati
         const card = () => cardOf(host, 'a')
         const section = wrapper.getComponent(McpSection)
         const list = wrapper.findAllComponents(StringListEditor)[0]!
-        const items = () => card().findAll(argItem).map((row) => row.element as HTMLInputElement)
+        const items = () =>
+          card()
+            .findAll(argItem)
+            .map((row) => row.element as HTMLInputElement)
         const rows = items()
         const executable = card().get('.mcp-exec-input').element as HTMLInputElement
         const paste = card().get(pasteInput).element as HTMLInputElement
         const invalid = scenario === 'invalid' || scenario === 'spaces'
-        const raw = scenario === 'invalid' ? '""' : scenario === 'spaces' ? '   ' : 'other command'
+        const raw = pasteText(scenario)
         if (scenario === 'empty') await card().get(argItem).setValue('')
         const before = section.emitted('update:doc')?.length ?? 0
         const changes = list.emitted('update:modelValue')?.length ?? 0
@@ -2580,7 +2604,8 @@ describe('Visual options JSON editors, inline renames, and ConfigDialog validati
       try {
         await expandCard(host, 'a')
         const section = wrapper.getComponent(McpSection)
-        const remove = wrapper.get(scenario === 'prune' ? removePair : cardDelete).element as HTMLButtonElement
+        const remove = wrapper.get(scenario === 'prune' ? removePair : cardDelete)
+          .element as HTMLButtonElement
         const selectors: Record<string, string> = {
           value: valueInput,
           url: mcpUrl,
@@ -2802,7 +2827,10 @@ describe('Visual options JSON editors, inline renames, and ConfigDialog validati
         const ids = () => section.findAll('.card-id').map((id) => id.text())
         const card = () => cardOf(host, 'a')
         const field = (selector: string) => card().get(selector).element as HTMLInputElement
-        const args = () => card().findAll(argItem).map((row) => (row.element as HTMLInputElement).value)
+        const args = () =>
+          card()
+            .findAll(argItem)
+            .map((row) => (row.element as HTMLInputElement).value)
         const exec = '.mcp-exec-input'
         expectOrderedDoc(section.props('doc'), parsed)
         expect(ids()).toEqual(Object.keys(parsed.mcp as JsonObject))
@@ -2820,7 +2848,8 @@ describe('Visual options JSON editors, inline renames, and ConfigDialog validati
             events.push(cards(editedArgs))
           }
         } else if (['C4', 'C5', 'C6'].includes(scenario)) {
-          const stale = field(scenario === 'C4' ? cwdInput : scenario === 'C5' ? valueInput : argItem)
+          const fields: Record<string, string> = { C4: cwdInput, C5: valueInput, C6: argItem }
+          const stale = field(fields[scenario]!)
           const remove = card().get(scenario === 'C4' ? removePair : cardDelete).element as HTMLButtonElement
           const list = wrapper.getComponent(StringListEditor)
           const kv = wrapper.getComponent(KeyValueEditor)
@@ -2842,7 +2871,9 @@ describe('Visual options JSON editors, inline renames, and ConfigDialog validati
           expect(section.emitted('update:doc')).toBeUndefined()
           expectOrderedDoc(section.props('doc'), parsed)
         } else if (scenario === 'R4' || scenario === 'R5') {
-          await card().get(exec).setValue(scenario === 'R4' ? 'newtool' : '')
+          await card()
+            .get(exec)
+            .setValue(scenario === 'R4' ? 'newtool' : '')
         } else if (scenario === 'R2' || scenario === 'C3') {
           const tail = scenario === 'R2' ? ['tail'] : []
           expect(field(exec).value).toBe('tool')
@@ -2853,7 +2884,9 @@ describe('Visual options JSON editors, inline renames, and ConfigDialog validati
           ])
         } else {
           expect(field('.kv-row .key-input').value).toBe('K')
-          await card().get(valueInput).setValue(scenario === 'C1' ? '' : 'edit')
+          await card()
+            .get(valueInput)
+            .setValue(scenario === 'C1' ? '' : 'edit')
         }
         events.push(expected)
         await nextTick()
@@ -2994,9 +3027,9 @@ describe('Visual options JSON editors, inline renames, and ConfigDialog validati
         const button = card().get(removePair).element as HTMLButtonElement
         const key = card().get('.key-input').element as HTMLInputElement
         const value = card().get(valueInput).element as HTMLInputElement
-        const source = rename ? '.rename-row input' : paste ? pasteInput : argDraft
+        const commandDraft = paste ? ([pasteInput, 'other command'] as const) : ([argDraft, '--arg'] as const)
+        const [source, text] = rename ? (['.rename-row input', 'b'] as const) : commandDraft
         const input = card().get(source).element as HTMLInputElement
-        const text = rename ? 'b' : paste ? 'other command' : '--arg'
         inputEvent(input, text)
         if (scenario !== 'same-tick') await nextTick()
         if (rename) {

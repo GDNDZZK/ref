@@ -71,7 +71,7 @@ describe('CompactionBlock', () => {
       imageGeneration: 0,
       imageRevision: () => 0,
       storedImagesEnabled: true,
-      storedImageBound: (imageId: string, _residentOnly?: boolean): boolean => imageId === 'c1:g:0',
+      storedImageBound: (imageId: string): boolean => imageId === 'c1:g:0',
       storedUrl: () => url,
       storedError: vi.fn(),
     }

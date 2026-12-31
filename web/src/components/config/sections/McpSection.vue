@@ -534,7 +534,9 @@ function writeHeaders(name: string, map: Record<string, string>): void {
               spellcheck="false"
               @input="hasServer(name) && renames.set(name, ($event.target as HTMLInputElement).value)"
               @blur="hasServer(name) && canRename() && renames.blur(name)"
-              @keydown.enter.prevent="!$event.isComposing && hasServer(name) && canRename() && renames.commit(name)"
+              @keydown.enter.prevent="
+                !$event.isComposing && hasServer(name) && canRename() && renames.commit(name)
+              "
             />
             <DialogButton
               small
@@ -546,10 +548,7 @@ function writeHeaders(name: string, map: Record<string, string>): void {
           </div>
         </FormRow>
 
-        <FormRow
-          :subscription-paths="[['mcp', name, 'type']]"
-          :label="t('config.editor.mcp.type')"
-        >
+        <FormRow :subscription-paths="[['mcp', name, 'type']]" :label="t('config.editor.mcp.type')">
           <div :inert="!canSwitchKind(name, canRename)" :aria-disabled="!canSwitchKind(name, canRename)">
             <Segmented
               :model-value="kindOf(name)"
@@ -561,10 +560,7 @@ function writeHeaders(name: string, map: Record<string, string>): void {
           <p v-if="!canSwitchKind(name, canRename)" role="status">{{ t('config.editor.invalidForm') }}</p>
         </FormRow>
 
-        <FormRow
-          :subscription-paths="[['mcp', name, 'timeout']]"
-          :label="t('config.editor.mcp.timeout')"
-        >
+        <FormRow :subscription-paths="[['mcp', name, 'timeout']]" :label="t('config.editor.mcp.timeout')">
           <NumberField
             :model-value="getNumberAt(serverObj(name), ['timeout'])"
             :min="1"
@@ -599,7 +595,10 @@ function writeHeaders(name: string, map: Record<string, string>): void {
           <FormRow
             vertical
             whole-field
-            :subscription-paths="[['mcp', name, 'command'], ['mcp', name, 'args']]"
+            :subscription-paths="[
+              ['mcp', name, 'command'],
+              ['mcp', name, 'args'],
+            ]"
             :label="t('config.editor.mcp.command')"
             :description="t('config.editor.mcp.commandDesc')"
             :error="executableError(name)"
@@ -632,7 +631,10 @@ function writeHeaders(name: string, map: Record<string, string>): void {
           <FormRow
             vertical
             whole-field
-            :subscription-paths="[['mcp', name, 'command'], ['mcp', name, 'args']]"
+            :subscription-paths="[
+              ['mcp', name, 'command'],
+              ['mcp', name, 'args'],
+            ]"
             :label="t('config.editor.mcp.args')"
             :description="t('config.editor.mcp.argsDesc')"
           >
@@ -647,10 +649,7 @@ function writeHeaders(name: string, map: Record<string, string>): void {
             />
           </FormRow>
 
-          <FormRow
-            :subscription-paths="[['mcp', name, 'cwd']]"
-            :label="t('config.editor.mcp.cwd')"
-          >
+          <FormRow :subscription-paths="[['mcp', name, 'cwd']]" :label="t('config.editor.mcp.cwd')">
             <input
               :value="getStringAt(serverObj(name), ['cwd']) ?? ''"
               type="text"
@@ -664,7 +663,10 @@ function writeHeaders(name: string, map: Record<string, string>): void {
 
           <FormRow
             vertical
-            :subscription-paths="[['mcp', name, 'environment'], ['mcp', name, 'env']]"
+            :subscription-paths="[
+              ['mcp', name, 'environment'],
+              ['mcp', name, 'env'],
+            ]"
             :label="t('config.editor.mcp.environment')"
           >
             <KeyValueEditor
@@ -678,10 +680,7 @@ function writeHeaders(name: string, map: Record<string, string>): void {
         </template>
 
         <template v-else>
-          <FormRow
-            :subscription-paths="[['mcp', name, 'url']]"
-            :label="t('config.editor.mcp.url')"
-          >
+          <FormRow :subscription-paths="[['mcp', name, 'url']]" :label="t('config.editor.mcp.url')">
             <input
               :value="getStringAt(serverObj(name), ['url']) ?? ''"
               type="text"
