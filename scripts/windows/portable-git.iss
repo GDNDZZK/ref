@@ -1166,6 +1166,10 @@ end;
 const
   GitPostDir = 'etc/post-install';
   GitMounts = 'etc/mtab';
+  GitBinPrefix = '{#GitRuntime}/bin/';
+  GitCoreDir = '{#GitRuntime}/libexec/git-core';
+  GitDllMarker = '{#GitRuntime}/libexec/git-core/dlls-copied';
+  GitEmptySHA256 = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855';
 
 function GitPostScript(Rel: String): Boolean;
 begin
@@ -1483,6 +1487,92 @@ begin
 end;
 
 #else
+// PortableGit 2.56.1.2 ships independent copies in both directories. Check
+// both directions against the bound tree, not just the number of DLLs.
+procedure GitCheckDllCopies(const Items: TGitBoundItems);
+var
+  I, Other, Pairs: Integer;
+  Rel, Name, Peer, CorePrefix: String;
+begin
+  CorePrefix := GitCoreDir + '/';
+  Pairs := 0;
+  for I := 0 to GetArrayLength(Items) - 1 do begin
+    Rel := Items[I].Rel;
+    if LowerCase(ExtractFileExt(Rel)) <> '.dll' then Continue;
+    if Pos(GitBinPrefix, Rel) = 1 then begin
+      Name := Copy(Rel, Length(GitBinPrefix) + 1, Length(Rel));
+      Peer := CorePrefix + Name;
+    end else if Pos(CorePrefix, Rel) = 1 then begin
+      Name := Copy(Rel, Length(CorePrefix) + 1, Length(Rel));
+      Peer := GitBinPrefix + Name;
+    end else Continue;
+    if Pos('/', Name) <> 0 then Continue;
+    Other := GitIndex(Items, Peer);
+    if Other < 0 then
+      RaiseException(GitText('PortableGit DLL missing: ', 'PortableGit DLL 缺失：') + Peer);
+    if Items[I].IsDir or Items[Other].IsDir or (Items[I].Size <> Items[Other].Size) or
+       (Items[I].SHA256 <> Items[Other].SHA256) then
+      RaiseException(GitText('PortableGit DLL mismatch: ', 'PortableGit DLL 不匹配：') + Rel);
+    if Pos(GitBinPrefix, Rel) = 1 then Pairs := Pairs + 1;
+  end;
+  if Pairs = 0 then RaiseException(GitText('PortableGit DLL missing: ', 'PortableGit DLL 缺失：') + GitBinPrefix);
+end;
+
+// build-extra 305dbeb6, portable/root/etc/post-install/13-copy-dlls.post:
+// an existing marker skips hard-linking git.exe and the DLLs. Keep the
+// marker in Git's inventory for publication and rollback, not ref's uninstall log.
+procedure GitInitializeWithDllCopies(var Stage: TGitStage);
+var
+  Locks: TGitHandles;
+  Marker: TGitBoundItem;
+  Info: TGitFileInfo;
+  Path: String;
+  H: NativeInt;
+  Parent: Integer;
+  ParentAttributes: DWORD;
+begin
+  GitCheckDllCopies(Stage.Pending);
+  if GitIndex(Stage.Pending, GitDllMarker) >= 0 then GitUnsafe(GitDllMarker);
+  try
+    GitPinPath(ExtractFileDir(Stage.Root), Stage.ParentID, Locks);
+    Path := GitPinParents(Stage, GitDllMarker, False, Locks);
+    GitCheckLongPath(ExtractFileDir(Path));
+    Parent := GitIndex(Stage.Pending, GitCoreDir);
+    GitReadInfo(Locks[GetArrayLength(Locks) - 1], GitCoreDir, Info);
+    ParentAttributes := Info.Attributes;
+
+    H := GitNewFile(Path);
+    try
+      GitReadInfo(H, Path, Info);
+      Marker.Rel := GitDllMarker;
+      Marker.SourceID := GitID(Info);
+      Marker.Links := Info.Links;
+      Marker.Stamp := GitStamp(Info);
+      Marker.Size := 0;
+      Marker.SHA256 := GitEmptySHA256;
+      GitInsertItem(Marker, Stage.Pending);
+    finally
+      GitRelease(H);
+    end;
+
+    // Only the pinned git-core directory's timestamp can change on creation.
+    GitReadInfo(Locks[GetArrayLength(Locks) - 1], GitCoreDir, Info);
+    if Info.Attributes <> ParentAttributes then GitUnsafe(GitCoreDir);
+    Stage.Pending[Parent].Stamp := GitStamp(Info);
+    H := GitOpenExistingItem(Path, GitRead, GitShareRead, Info);
+    try
+      GitMatchFile(Marker, Path, Info);
+      GitCheckLongPath(Path);
+      GitCheckStreams(Path, False);
+      GitRealChecks(Stage.Root, True, Stage.Busy);
+    finally
+      GitRelease(H);
+    end;
+  finally
+    GitUnpin(Locks);
+  end;
+end;
+
 procedure GitCheckWindowsCopy(const Item: TGitBoundItem);
 var
   SystemFile: String;
@@ -1551,7 +1641,7 @@ procedure GitRunChecks(Tree: String; Initialize: Boolean; var Stage: TGitStage);
 begin
   GitCheckInventory(Stage, Tree);
   if Initialize then begin
-    GitRealChecks(Tree, True, Stage.Busy);
+    GitInitializeWithDllCopies(Stage);
     GitAcceptPost(Stage);
   end;
   GitRealChecks(Tree, False, Stage.Busy);

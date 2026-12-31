@@ -18,7 +18,7 @@ $script:fixtureStage = 'bootstrap'
 $script:fixtureStages = 'bootstrap|prepare|parse|binding|security|identity|root|exact|launcher|manifest|compile|preflight|install|payload|commands|git|ownership|handoff|removal|final'
 $script:evidencePhases = 'fixture|archive tool identity|release download|source digest|Authenticode and PE|SFX, header and tail|7z listing|review paths|archive name filter|reference extraction|reference tree|M0 and review inputs'
 $script:fixtureClasses = "bootstrap|setup|refusal|probe|git-version|bash|git-runtime|timeout|signature|digest|path|payload|version|assertion|access|io|process|evidence-identity|script-set|evidence-schema|$script:evidencePhases"
-$script:logToken = '(?:unavailable|no-match|download|digest|extract|unsafe-path|init-timeout|version|publish|rollback|retained|path|error|process:-?[0-9]{1,10}|maint:[0-9]{1,2}:(?:none|root|app|portable|archive|manifest|uninstaller|identity|registry|path|desktop|menu|state|work))'
+$script:logToken = '(?:unavailable|no-match|download|digest|extract|unsafe-path|dll-missing|dll-mismatch|init-timeout|version|publish|rollback|retained|path|error|process:-?[0-9]{1,10}|maint:[0-9]{1,2}:(?:none|root|app|portable|archive|manifest|uninstaller|identity|registry|path|desktop|menu|state|work))'
 $script:fixtureFrame = "Fixture error stage=($script:fixtureStages) line=([0-9]{1,6}) class=($script:fixtureClasses) " +
     "exit=(none|-?[0-9]{1,10}) log=(none|$script:logToken(?:,$script:logToken){0,5})"
 $script:setupLog = $null
@@ -397,6 +397,8 @@ function Get-SetupLogSummary {
                 'PortableGit SHA-256' { 'digest'; break }
                 'PortableGit extraction failed|PortableGit 解压失败' { 'extract'; break }
                 'Unsafe or changed PortableGit path|PortableGit 路径不安全' { 'unsafe-path'; break }
+                'PortableGit DLL missing|PortableGit DLL 缺失' { 'dll-missing'; break }
+                'PortableGit DLL mismatch|PortableGit DLL 不匹配' { 'dll-mismatch'; break }
                 'PortableGit initialization timed out|PortableGit 初始化超时' { 'init-timeout'; break }
                 'unexpected Git version|Git 版本不匹配' { 'version'; break }
                 '(?:exited with code |退出码：)(-?[0-9]{1,10})\s*$' { "process:$($Matches[1])"; break }
@@ -1793,6 +1795,9 @@ function Test-GitCommands([string] $Tree) {
     if ((Test-Path "$Tree\post-install.bat") -or !(Test-Path "$Tree\$runtime\bin\git.exe")) {
         throw 'Incomplete PortableGit initialization'
     }
+    $marker = Get-Item -Force -LiteralPath "$Tree\$runtime\libexec\git-core\dlls-copied"
+    if ($marker.PSIsContainer -or $marker.Length -or ($marker.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+        !(Get-TestFileId $marker.FullName).EndsWith(':1')) { throw 'Invalid DLL copy marker' }
     $bash = 'g=$(command -v git) && [[ ${g%.exe}.exe -ef ./cmd/git.exe || ${g%.exe}.exe -ef ./{runtime}/bin/git.exe ]] && git --version'
     Push-Location $Tree
     $old = $env:PATH
