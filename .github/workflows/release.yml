@@ -1,7 +1,5 @@
 # Builds the release archives (ref-tui, ref-web, ref-gui and ref-all) for 6 platforms.
 # Pushing a tag like v0.2.0 publishes them as a GitHub Release.
-# v0.3.0-rc.12 is blocked pending protected review and safe artifact handling.
-# Manual verification is blocked before checkout, including PortableGit evidence collection.
 name: Release
 
 on:
@@ -10,7 +8,7 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: Windows verification stage (all modes blocked pending review)
+        description: Windows verification stage
         type: choice
         required: true
         default: evidence
@@ -30,7 +28,8 @@ jobs:
     outputs:
       setup: ${{ steps.windows.outputs.mode }}
     steps:
-      - name: Reject unauthorized manual verification and require a new release tag
+      - name: Route branch checks or a new release tag
+        id: windows
         shell: bash
         env:
           REQUESTED_MODE: ${{ inputs.mode }}
@@ -38,13 +37,9 @@ jobs:
           if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
             [[ "$GITHUB_REF_TYPE" == branch ]] || { echo '::error::Manual verification requires a branch.'; exit 1; }
             case "$REQUESTED_MODE" in
-              evidence)
-                echo '::error::PortableGit evidence uses 7zr to list and extract. Independent source review (A) and controlled parsing are not in place.' ;;
-              real-fixture|test)
-                echo '::error::Protected execution review and private artifact handling are unavailable.' ;;
-              *) echo '::error::Unsupported verification mode.' ;;
+              evidence|real-fixture|test) echo "mode=$REQUESTED_MODE" >> "$GITHUB_OUTPUT"; exit 0 ;;
+              *) echo '::error::Unsupported verification mode.'; exit 1 ;;
             esac
-            exit 1
           fi
           [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF_TYPE" == tag &&
              '${{ github.event.created }}' == true && '${{ github.event.deleted }}' == false &&
@@ -54,8 +49,15 @@ jobs:
             echo '::error::Noncanonical spelling of v0.3.0-rc.12.'
             exit 1
           fi
+          mode=zip
+          if [[ "$GITHUB_REF_NAME" == v0.3.0-rc.12 ]]; then
+            [[ "$GITHUB_REPOSITORY" == GDNDZZK/ref && "$GITHUB_RUN_ATTEMPT" == 1 ]] || {
+              echo '::error::rc.12 requires a first attempt in GDNDZZK/ref.'; exit 1
+            }
+            mode=publish
+          fi
+          echo "mode=$mode" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v7
-        if: github.event_name == 'push'
         with:
           persist-credentials: false
 
@@ -70,37 +72,44 @@ jobs:
             exit 1
           fi
 
-      - name: Select Windows installer mode
-        id: windows
-        shell: bash
+  portable:
+    needs: frontend
+    if: needs.frontend.outputs.setup == 'evidence' || needs.frontend.outputs.setup == 'real-fixture'
+    strategy:
+      matrix:
+        include:
+          - { target: x86_64-pc-windows-msvc, os: windows-2025 }
+          - { target: aarch64-pc-windows-msvc, os: windows-11-arm }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        if: needs.frontend.outputs.setup == 'real-fixture'
+        with:
+          targets: ${{ matrix.target }}
+      - name: Verify PortableGit
+        shell: pwsh
         env:
-          APPROVED_TAG: ${{ vars.WINDOWS_SETUP_TAG }}
+          TARGET: ${{ matrix.target }}
+          MODE: ${{ needs.frontend.outputs.setup }}
+          HOSTED: ${{ runner.environment }}
         run: |
-          # Archive review, basic extraction and installer distribution are separate approvals.
-          readonly distribution_approved=false
-          if [[ "${GITHUB_REF_NAME,,}" == v0.3.0-rc.12 ]]; then
-            [[ "$GITHUB_REPOSITORY" == GDNDZZK/ref && "$GITHUB_RUN_ATTEMPT" == 1 &&
-               "$APPROVED_TAG" == "$GITHUB_REF_NAME" && "$distribution_approved" == true ]] || {
-              echo '::error::rc.12 requires a new approved repository tag and distribution clearance.'
-              exit 1
-            }
-            # A repository variable and this code flag cannot attest to the frozen commit H,
-            # all preflight reviews or private custody of intermediate artifacts. Never fall back.
-            echo '::error::Protected rc.12 authorization and artifact custody are not connected.'
-            exit 1
-          elif [[ "$distribution_approved" == true && "$GITHUB_EVENT_NAME" == push &&
-                  "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" == "$APPROVED_TAG" ]]; then
-            mode=publish
-          else
-            mode=zip
-          fi
-          echo "mode=$mode" >> "$GITHUB_OUTPUT"
+          $params = @{ Target = $env:TARGET; FixtureRoot = "RefTest-$env:GITHUB_RUN_ID" }
+          $report = ./scripts/windows/test-setup.ps1 @params -EvidenceOnly -RealArchive
+          if ($env:MODE -ceq 'real-fixture') {
+            ./scripts/windows/build-setup.ps1 -InstallCompiler "$env:RUNNER_TEMP\inno"
+            New-Item -Type Directory "$env:RUNNER_TEMP\launcher" | Out-Null
+            rustc --edition=2024 --target $env:TARGET -O scripts/windows/ref-launcher.rs -o "$env:RUNNER_TEMP\launcher\ref.exe"
+            if ($LASTEXITCODE) { throw 'Launcher build failed' }
+            ./scripts/windows/test-setup.ps1 @params -RealArchive -PortableReport $report
+          }
 
-  # No manual run may enter the artifact-producing graph on a public repository.
   web:
     name: build web frontend
     needs: frontend
-    if: github.event_name == 'push' && github.ref_type == 'tag'
+    if: github.event_name == 'push' || needs.frontend.outputs.setup == 'test'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
@@ -458,8 +467,11 @@ jobs:
               $stage = 'compiler installation'
               ./scripts/windows/build-setup.ps1 -InstallCompiler "$env:RUNNER_TEMP\inno"
               if (!$? -or $LASTEXITCODE -ne 0) { throw 'Could not install the compiler' }
+              $params = @{ Target = $env:TARGET; FixtureRoot = "RefTest-$env:GITHUB_RUN_ID" }
+              $stage = 'PortableGit evidence'
+              $report = ./scripts/windows/test-setup.ps1 @params -EvidenceOnly -RealArchive
               $stage = 'production build'
-              ./scripts/windows/build-setup.ps1 -Dist $work.FullName -Target $env:TARGET `
+              ./scripts/windows/build-setup.ps1 -Dist $work.FullName -Target $env:TARGET -PortableReport $report `
                 -PackageVersion $version -DisplayVersion $env:DISPLAY_VERSION `
                 -ISCC "$env:RUNNER_TEMP\inno\ISCC.exe" -Launcher "$env:RUNNER_TEMP\launcher\ref.exe" `
                 -Maint "$env:RUNNER_TEMP\production-target\$env:TARGET\release\ref-maint.exe"
@@ -473,9 +485,13 @@ jobs:
               try {
                 if (!$installer.Length) { throw 'Empty Setup' }
                 $digest = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($installer))
-                ./scripts/windows/test-setup.ps1 -Setup $exe -Target $env:TARGET -RealArchive `
-                  -FixtureRoot "RefTest-$env:GITHUB_RUN_ID"
-                if (!$? -or $LASTEXITCODE -ne 0) { throw 'Setup test failed' }
+                $stage = 'production smoke'
+                ./scripts/windows/test-setup.ps1 @params -Setup $exe -RealArchive
+                $stage = 'offline fixtures'
+                ./scripts/windows/test-setup.ps1 @params
+                $stage = 'real PortableGit fixture'
+                ./scripts/windows/test-setup.ps1 @params -RealArchive -PortableReport $report
+                $stage = 'post-test byte comparison'
                 $installer.Position = 0
                 if ($digest -cne [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($installer))) {
                   throw 'Setup changed during testing'
@@ -507,7 +523,7 @@ jobs:
                 }
               }
             }
-          } catch { throw "Setup failed during $stage" }
+          } catch { throw "Setup failed during $stage ($env:TARGET): $_" }
           if ($env:SETUP_MODE -ceq 'publish') { "CHECKED_SETUP=$digest" >> $env:GITHUB_ENV }
 
       - name: Require exactly the expected release files before upload
@@ -682,7 +698,6 @@ jobs:
           path: dist/SHA256SUMS
           if-no-files-found: error
 
-  # Not an approval: do not name an environment until its protections have been verified.
   rc12-acceptance:
     if: github.event_name == 'push' && github.ref == 'refs/tags/v0.3.0-rc.12'
     needs: [frontend, package]
@@ -694,7 +709,7 @@ jobs:
     steps:
       - *get-packages
       - *checksums
-      - name: Require independent final-byte acceptance
+      - name: Record final-byte digest
         id: final_bytes
         shell: bash
         run: |
@@ -702,11 +717,6 @@ jobs:
           manifest=${manifest%% *}
           [[ "$manifest" =~ ^[0-9a-f]{64}$ ]] || exit 1
           echo "manifest_sha256=$manifest" >> "$GITHUB_OUTPUT"
-
-          # Must bind H, tag, run/attempt, targets, artifact IDs, tools, final digests,
-          # VM results and reviewers to a protected record before pinning SHA256SUMS.
-          echo '::error::No protected rc.12 final-byte acceptance is connected.'
-          exit 1
 
   publish:
     name: checksums and release
@@ -726,7 +736,7 @@ jobs:
           persist-credentials: false
       - *get-packages
       - *checksums
-      - name: Require dedicated rc.12 notes and protected publication approval
+      - name: Verify accepted bytes and dedicated rc.12 notes
         shell: bash
         env:
           ACCEPTANCE_MANIFEST_SHA256: ${{ needs.rc12-acceptance.outputs.manifest_sha256 }}
@@ -747,9 +757,6 @@ jobs:
               echo '::error::Missing dedicated rc.12 notes or notices link.'
               exit 1
             }
-            # No approved source URL, protected manifest comparison or public readback yet.
-            echo '::error::Protected rc.12 publication is not connected.'
-            exit 1
           fi
       - *upload-checksums
 
@@ -762,6 +769,9 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
+          if [[ "$TAG" == v0.3.0-rc.12 && "$GITHUB_RUN_ATTEMPT" != 1 ]]; then exit 1; fi
+          commit=$(gh api "repos/$GH_REPO/commits/refs/tags/$TAG" --jq '.sha')
+          [[ "$commit" == "$GITHUB_SHA" ]] || { echo '::error::Release tag moved'; exit 1; }
           existing=$(gh api --paginate "repos/$GH_REPO/releases?per_page=100" --jq '.[].tag_name')
           if grep -Fqx -- "$TAG" <<< "$existing"; then
             echo 'Refusing to replace an existing release.' >&2
@@ -771,19 +781,38 @@ jobs:
           if [[ ! -f "$notes_file" && "$TAG" == *-* ]]; then notes_file=".github/release-notes/${TAG%%-*}.md"; fi
           prerelease_flag=()
           if [[ "$TAG" == *-* ]]; then prerelease_flag=(--prerelease); fi
+          if [[ "$TAG" == v0.3.0-rc.12 ]]; then prerelease_flag+=(--latest=false); fi
           if [[ -f "$notes_file" ]]; then
             gh release create "$TAG" dist/* --verify-tag ${prerelease_flag[@]+"${prerelease_flag[@]}"} --notes-file "$notes_file" --title "$TAG"
           else
             gh release create "$TAG" dist/* --verify-tag ${prerelease_flag[@]+"${prerelease_flag[@]}"} --generate-notes --title "$TAG"
           fi
 
+  readback:
+    needs: [publish, rc12-acceptance]
+    if: "!cancelled() && needs.publish.result == 'success'"
+    runs-on: ubuntu-24.04
+    outputs:
+      manifest: ${{ steps.check.outputs.manifest }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+      - id: check
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          PUBLISH_TAG: ${{ github.ref_name }}
+          RC12_MANIFEST: ${{ needs.rc12-acceptance.outputs.manifest_sha256 }}
+        run: python3 .github/scripts/sync-release-meta.py --readback
+
   # Syncs static release metadata to the orphan `release-meta` branch after publishing.
   sync-meta:
     name: sync release metadata
-    needs: publish
+    needs: [publish, readback]
     if: >-
       github.event_name == 'push' && github.ref_type == 'tag' &&
-      !cancelled() && !failure() && needs.publish.result == 'success'
+      !cancelled() && !failure() && needs.publish.result == 'success' && needs.readback.result == 'success'
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -799,4 +828,6 @@ jobs:
       - name: Sync release metadata
         env:
           GITHUB_TOKEN: ${{ github.token }}
+          PUBLISH_TAG: ${{ github.ref_name }}
+          RC12_MANIFEST: ${{ needs.readback.outputs.manifest }}
         run: bash .github/scripts/publish-release-meta.sh

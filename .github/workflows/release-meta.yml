@@ -10,20 +10,40 @@ concurrency:
   cancel-in-progress: false
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
+  readback:
+    runs-on: ubuntu-24.04
+    outputs:
+      manifest: ${{ steps.check.outputs.manifest }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+      - id: check
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          PUBLISH_TAG: ${{ github.event.release.tag_name }}
+        run: python3 .github/scripts/sync-release-meta.py --readback
   sync:
+    needs: readback
+    permissions:
+      contents: write
     name: sync release metadata
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ github.event.repository.default_branch || 'main' }}
+          ref: ${{ github.event.repository.default_branch }}
           sparse-checkout: .github/scripts
           persist-credentials: false
 
       - name: Sync release metadata
         env:
           GITHUB_TOKEN: ${{ github.token }}
+          PUBLISH_TAG: ${{ github.event.release.tag_name }}
+          RC12_MANIFEST: ${{ needs.readback.outputs.manifest }}
         run: bash .github/scripts/publish-release-meta.sh
