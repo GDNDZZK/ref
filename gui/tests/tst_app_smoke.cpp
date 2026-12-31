@@ -29,6 +29,7 @@
 #include <filesystem>
 #include <functional>
 #include <limits>
+#include <source_location>
 #include <utility>
 
 #ifdef Q_OS_WIN
@@ -280,11 +281,15 @@ struct StartupCase : QObject
 	bool held = false, hello = false, replied = false, httpClosed = false, closing = false;
 	bool proved = false, closed = false, stopping = false, exited = false;
 
-	void fail(Fault why)
+	void fail(Fault why, std::source_location where = std::source_location::current())
 	{
 		if(fault == Fault::None)
 		{
 			fault = why;
+			// Keep the first failing check, never the instance record, HTTP headers or RPC bodies.
+			qInfo() << "Startup proof failed at tst_app_smoke.cpp line" << where.line()
+			        << "rpc" << id << "pending" << pending << "http held/replied/closed" << held << replied << httpClosed
+			        << "ws closing/state/error" << closing << control.state() << control.error();
 			loop.quit();
 		}
 	}
