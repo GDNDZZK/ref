@@ -2209,7 +2209,10 @@ async fn unsafe_effective_never_loaded() {
                 .await
                 .unwrap_or_else(|err| {
                     let hits = srv.hits.load(Ordering::SeqCst);
-                    panic!("explicit layer: step={step} code={:?} hits={hits}", err.code);
+                    panic!(
+                        "explicit layer: step={step} code={:?} hits={hits}",
+                        err.code
+                    );
                 })
         };
         let team = json!({

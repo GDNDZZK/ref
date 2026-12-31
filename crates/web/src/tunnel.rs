@@ -1506,7 +1506,9 @@ mod tests {
         tokio::pin!(send);
         std::future::poll_fn(|cx| {
             let result = send.as_mut().poll(cx);
-            if result.is_pending() && let Some(tx) = WRITE_PENDING.take() {
+            if result.is_pending()
+                && let Some(tx) = WRITE_PENDING.take()
+            {
                 tx.send(()).expect("pending write observer");
             }
             result
