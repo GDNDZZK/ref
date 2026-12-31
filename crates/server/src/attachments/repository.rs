@@ -50,6 +50,13 @@ impl Lease {
         }))
     }
 
+    fn locked_root(&self, create: bool) -> Result<Arc<fs::Dir>, Failure> {
+        let root = fs::open_root(&self.data, create)?;
+        #[cfg(unix)]
+        root.lock_root(self.exclusive)?;
+        Ok(root)
+    }
+
     pub(super) fn verify(&self) -> Result<(), Failure> {
         self.data.verify()?;
         self.entry.verify()
@@ -83,8 +90,6 @@ impl Opened {
 }
 
 fn attach(db: &Connection, lease: Arc<Lease>, root: Arc<fs::Dir>) -> Result<Depot, Failure> {
-    #[cfg(unix)]
-    root.lock_root(lease.exclusive)?;
     let (identity, bound) = identity(db)?;
     require(bound)?;
     let marker = root.open(".store-id")?.id;
@@ -98,11 +103,9 @@ fn attach(db: &Connection, lease: Arc<Lease>, root: Arc<fs::Dir>) -> Result<Depo
     Ok(depot)
 }
 
-fn initialize(data: &Arc<fs::Dir>, lease: &Lease, db: &Connection) -> Result<(), Failure> {
+fn initialize(lease: &Lease, db: &Connection) -> Result<Arc<fs::Dir>, Failure> {
     require(lease.exclusive)?;
-    let root = fs::open_root(data, true)?;
-    #[cfg(unix)]
-    root.lock_root(true)?;
+    let root = lease.locked_root(true)?;
     let tx =
         Transaction::new_unchecked(db, TransactionBehavior::Immediate).map_err(|_| Unavailable)?;
     let (id, bound) = identity(&tx)?;
@@ -135,7 +138,7 @@ fn initialize(data: &Arc<fs::Dir>, lease: &Lease, db: &Connection) -> Result<(),
         if marked {
             marker.resync()?;
         }
-        data.sync()?;
+        lease.data.sync()?;
         root.sync()?;
         lease.verify()?;
         let changed = tx
@@ -146,7 +149,10 @@ fn initialize(data: &Arc<fs::Dir>, lease: &Lease, db: &Connection) -> Result<(),
             .map_err(|_| Unavailable)?;
         require(changed == 1)?;
     }
-    tx.commit().map_err(|_| Unavailable)
+    tx.commit().map_err(|_| Unavailable)?;
+    // Keep the locked handle through attach. A concurrent fork can keep the
+    // old flock alive until exec, blocking a new lock on our own root.
+    Ok(root)
 }
 
 pub(crate) fn open(data_dir: &Path, db: &Connection) -> Result<Opened, Failure> {
@@ -157,17 +163,20 @@ pub(crate) fn open(data_dir: &Path, db: &Connection) -> Result<Opened, Failure> 
     let mut expected = None;
     let mut disabled = false;
     if let Ok(lease) = Lease::acquire(&data, true) {
-        if matches!(identity(db), Ok((_, false))) {
+        let root = if matches!(identity(db), Ok((_, false))) {
             let previous: i64 = db
                 .pragma_query_value(None, "synchronous", |r| r.get(0))
                 .map_err(|_| Unavailable)?;
             db.pragma_update(None, "synchronous", "FULL")
                 .map_err(|_| Unavailable)?;
-            disabled = initialize(&data, &lease, db).is_err();
+            let initialized = initialize(&lease, db);
             db.pragma_update(None, "synchronous", previous)
                 .map_err(|_| Unavailable)?;
-        }
-        if let Ok(depot) = fs::open_root(&data, false).and_then(|root| attach(db, lease, root)) {
+            initialized
+        } else {
+            lease.locked_root(false)
+        };
+        if let Ok(depot) = root.and_then(|root| attach(db, lease, root)) {
             expected = Some(depot.binding());
         } else {
             disabled = true;
@@ -192,7 +201,8 @@ pub(crate) fn open(data_dir: &Path, db: &Connection) -> Result<Opened, Failure> 
     let depot = if disabled {
         None
     } else {
-        fs::open_root(&lease.data, false)
+        lease
+            .locked_root(false)
             .and_then(|root| attach(db, lease.clone(), root))
             .ok()
             .filter(|d| expected.is_none_or(|binding| binding == d.binding()))
@@ -424,4 +434,32 @@ pub(crate) fn retire_checked(
         require(depot.matches_database(&tx) && check_manifest(depot, &bytes)?.id == id)
     })?;
     tx.commit().map_err(|_| Unavailable)
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn bootstrap_keeps_the_locked_root_through_attach() {
+    let dir = super::tests::fixture_temp().join(crate::util::random_hex(32));
+    std::fs::create_dir(&dir).unwrap();
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(
+        "CREATE TABLE attachment_store(singleton INTEGER, id TEXT, bound INTEGER);
+         INSERT INTO attachment_store VALUES(1, '0123456789abcdef0123456789abcdef', 0);",
+    )
+    .unwrap();
+    let data = fs::data_dir(&dir).unwrap();
+    let lease = Lease::acquire(&data, true).unwrap();
+    let root = initialize(&lease, &db).unwrap();
+
+    // Model an inherited descriptor still holding the original flock.
+    let held = root.clone();
+    assert!(matches!(lease.locked_root(false), Err(Busy)));
+    let depot = attach(&db, lease, root).unwrap();
+    assert!(Arc::ptr_eq(&depot.root, &held));
+    drop((held, depot, data));
+
+    let opened = open(&dir, &db).unwrap();
+    assert!(opened.checkout(&db).is_some());
+    drop(opened);
+    std::fs::remove_dir_all(dir).unwrap();
 }

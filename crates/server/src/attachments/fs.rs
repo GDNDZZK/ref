@@ -151,6 +151,16 @@ impl Dir {
         } else {
             self.file.try_lock_shared()
         };
+        #[cfg(all(target_os = "macos", debug_assertions))]
+        if self.parent.is_some()
+            && let Err(err) = &locked
+        {
+            let (kind, code) = match err {
+                TryLockError::WouldBlock => (io::ErrorKind::WouldBlock, None),
+                TryLockError::Error(e) => (e.kind(), e.raw_os_error()),
+            };
+            eprintln!("attachment root lock: exclusive={exclusive} kind={kind:?} os={code:?}");
+        }
         locked.map_err(|e| match e {
             TryLockError::WouldBlock => Busy,
             TryLockError::Error(_) => Unavailable,
