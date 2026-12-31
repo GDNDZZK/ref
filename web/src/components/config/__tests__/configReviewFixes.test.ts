@@ -1523,11 +1523,12 @@ describe('Visual options JSON editors, inline renames, and ConfigDialog validati
         const before = section.emitted('update:doc')?.length ?? 0
         await wrapper.get(modelDelete).trigger('click')
         await nextTick()
+        const root: Element = wrapper.element
         const retained = {
-          card: wrapper.element.querySelector('.card') === card,
-          model: wrapper.element.querySelector('.model-key') === model,
-          name: wrapper.element.querySelector<HTMLInputElement>(modelDraft)?.value,
-          env: wrapper.element.querySelector<HTMLInputElement>(providerEnv)?.value,
+          card: root.querySelector('.card') === card,
+          model: root.querySelector('.model-key') === model,
+          name: root.querySelector<HTMLInputElement>(modelDraft)?.value,
+          env: root.querySelector<HTMLInputElement>(providerEnv)?.value,
           hint: wrapper.find('.model-card [role="status"]').exists(),
           updates: (section.emitted('update:doc')?.length ?? 0) - before,
         }

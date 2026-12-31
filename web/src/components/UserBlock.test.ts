@@ -419,7 +419,8 @@ describe('UserBlock', () => {
             provide: { [chatSessionKey as symbol]: session },
           },
         })
-        const button = wrapper.element.querySelector<HTMLButtonElement>('button.thumb')
+        const root: Element = wrapper.element
+        const button = root.querySelector<HTMLButtonElement>('button.thumb')
         let enter!: (shown: boolean) => void
         try {
           if (!button) throw new Error('missing thumbnail')
