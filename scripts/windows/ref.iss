@@ -99,8 +99,6 @@ en.AlreadyInstalled=ref is already installed. Check for updates in the app.
 zhCN.AlreadyInstalled=ref 已安装。请在应用内检查更新。
 en.OrdinaryUser=Run Setup as a standard user, without elevation.
 zhCN.OrdinaryUser=请使用普通用户运行安装器，不要以管理员身份运行。
-en.ChangeRoot=Change installation root
-zhCN.ChangeRoot=更改安装根目录
 en.SetupFailed=Installation incomplete. Check the files before uninstalling. Do not start ref.
 zhCN.SetupFailed=安装不完整。请勿启动 ref，请核查文件后卸载。
 en.RegistrationFailed=ref was installed, but some shortcuts or PATH changes failed. Check your user PATH for concurrent changes. You can open ref-gui.exe from the installation folder.
@@ -177,10 +175,6 @@ en.GitSource=Source and release
 zhCN.GitSource=源码及发布页
 en.GitLicense=Licenses
 zhCN.GitLicense=许可证
-en.Retry=Retry
-zhCN.Retry=重试
-en.RefOnly=Install ref only
-zhCN.RefOnly=仅安装 ref
 en.Cancel=Cancel
 zhCN.Cancel=取消
 en.OpenFolder=Open installation folder
@@ -1181,12 +1175,6 @@ begin
   Result := '';
 end;
 
-procedure SkipPortable;
-begin
-  PortableCheck.Checked := False;
-  RefreshOptions(InstallPlan);
-end;
-
 function CheckSelection(var Plan: TInstallPlan): String;
 var
   CanProbe: Boolean;
@@ -1216,27 +1204,13 @@ end;
 function NextButtonClick(CurPageID: Integer): Boolean;
 var
   Reason: String;
-  Choice: Integer;
 begin
   Result := True;
   if CurPageID <> wpSelectDir then exit;
   Reason := CheckSelection(InstallPlan);
   if Reason = '' then exit;
   Result := False;
-  if WizardSilent or (ProblemControl <> PortableCheck) then begin
-    ShowProblem(Reason);
-    exit;
-  end;
-  InstallPlan.Expanded := True;
-  RefreshOptions(InstallPlan);
-  Choice := TaskDialogMsgBox(CustomMessage('GitFailed'), Reason, mbError, MB_YESNO, [
-    CustomMessage('ChangeRoot'), CustomMessage('RefOnly')], 0);
-  if Choice = IDNO then begin
-    SkipPortable;
-    Reason := CheckSelection(InstallPlan);
-    Result := Reason = '';
-    if not Result then ShowProblem(Reason);
-  end else if RootEdit.CanFocus then WizardForm.ActiveControl := RootEdit;
+  ShowProblem(Reason);
 end;
 
 function CloseGitStage(Reason: String): String;
@@ -1275,8 +1249,6 @@ begin
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
-var
-  Choice: Integer;
 begin
   NeedsRestart := False;
   InstallPlan.Fresh := False;
@@ -1285,29 +1257,18 @@ begin
       Result := CustomMessage('InvalidRoot');
       exit;
     end;
-    repeat
-      Result := CheckSelection(InstallPlan);
-      if Result = '' then Result := CheckTargets(InstallPlan, True);
-      if Result <> '' then exit;
-      if not InstallPlan.WantPortable then break;
-      Result := TryStage;
-      if Result = '' then break;
-      if WizardSilent or PendingGit.Busy then begin
-        Log(Result);
-        exit;
-      end;
-      Choice := TaskDialogMsgBox(CustomMessage('GitFailed'), Result, mbError, MB_YESNOCANCEL, [
-        CustomMessage('Retry'), CustomMessage('RefOnly'), CustomMessage('Cancel')], 0);
-      if Choice = IDNO then SkipPortable
-      else if Choice <> IDYES then begin
-        ExitRequested := True;
-        exit;
-      end;
-    until False;
-    InstallPlan.Fresh := True;
+    Result := CheckSelection(InstallPlan);
+    if Result = '' then Result := CheckTargets(InstallPlan, True);
+    if (Result = '') and InstallPlan.WantPortable then Result := TryStage;
+    InstallPlan.Fresh := Result = '';
   except
     Result := CloseGitStage(GetExceptionMessage);
-    Log(Result);
+  end;
+  if Result = '' then exit;
+  Log(Result);
+  if not WizardSilent then begin
+    MsgBox(Result, mbError, MB_OK);
+    ExitRequested := True;
   end;
 end;
 
@@ -1548,10 +1509,10 @@ begin
   if not Result then StageError := WithCause(Reason, CustomMessage('MaintError'));
 end;
 
-procedure SealWithoutRefPath(Reason: String; Desktop, Menu: Boolean);
+procedure SealWithoutRefPath(Reason: String);
 begin
   if not ConfirmPath(False) then StageError := WithCause(Reason, StageError)
-  else if not RegisterShortcuts(Desktop, Menu, False) then StageError := WithCause(Reason, StageError)
+  else if not RegisterShortcuts(False, False, False) then StageError := WithCause(Reason, StageError)
   else RegistrationFailure(Reason, False, False);
 end;
 
@@ -1566,7 +1527,7 @@ begin
     StageError := WithCause(Reason, StageError);
     exit;
   end;
-  SealWithoutRefPath(Reason, False, False);
+  SealWithoutRefPath(Reason);
 end;
 
 function RegisterPath(const Paths: TPathPlan): Boolean;
@@ -1590,7 +1551,7 @@ begin
 #endif
     if CheckGitSelection(InstallPlan) <> '' then begin
       { No write attempted: release only this transaction's intent. }
-      SealWithoutRefPath(CustomMessage('GitChanged'), False, False);
+      SealWithoutRefPath(CustomMessage('GitChanged'));
       exit;
     end;
     if not CommitPath(Paths) then begin
@@ -1600,7 +1561,7 @@ begin
       end;
       Reason := CustomMessage('PathUncertain');
       if PathWriteUncertain then Reason := CustomMessage('GitPathUncertain');
-      SealWithoutRefPath(Reason, InstallPlan.WantDesktop, InstallPlan.WantStartMenu);
+      SealWithoutRefPath(Reason);
       exit;
     end;
     ChangedEnvironment := Length(Paths.Added) <> 0;

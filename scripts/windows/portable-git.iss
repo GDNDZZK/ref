@@ -14,11 +14,24 @@
   #error Unsupported PortableGit target
 #endif
 
-// Both real targets need reviewed slice, signer, M0 and post-install rules.
+#ifdef RefSetupTest
+  #if RefSetupTest != "1"
+    #error Invalid PortableGit test mode
+  #endif
+  #ifdef RefSetupRealGit
+    #if RefSetupRealGit != "1" || defined(RefSetupShortcuts)
+      #error Invalid real Git fixture
+    #endif
+  #endif
+#endif
 #if !defined(RefSetupTest) || defined(RefSetupRealGit)
-  #error Real PortableGit extraction and initialization are not approved
-#elif RefSetupTest != "1"
-  #error Invalid PortableGit test mode
+  #if defined(GitFixture) || defined(GitFailure) || defined(GitBarrier)
+    #error Real Git cannot use fault injection
+  #endif
+  #define RealPortable
+#endif
+#if defined(RealPortable) || defined(GitFixture)
+  #define PortableArchive
 #endif
 #ifdef GitFixture
   #if GitFixture != "1"
@@ -48,6 +61,19 @@ const
   GitFixtureResult = 'initialized';
   GitPostBytes = 11;
   GitMaxRelative = 29; // etc/post-install/fixture.post
+#elif defined(RealPortable)
+  GitBytes = {#GitAssetBytes};
+  GitSourceSHA256 = '{#GitSHA256}';
+  GitStart = {#PortableStart};
+  GitNextOffset = {#PortableNextOffset};
+  GitNextSize = {#PortableNextSize};
+  GitHeaderHex = '{#PortableHeaderHex}';
+  GitSliceSHA256 = '{#PortableSliceSHA256}';
+  GitTreeSHA256 = '{#PortableTreeSHA256}';
+  GitEntryCount = {#PortableEntryCount};
+  GitUnpackedBytes = {#PortableUnpackedBytes};
+  GitMaxRelative = {#PortableMaxRelative};
+  GitPostBytes = 16777216; // 16 MiB for network configuration copies
 #else
   // Offline selection, cancellation and bad-hash tests have no payload.
   GitBytes = {#GitAssetBytes};
@@ -214,7 +240,7 @@ begin
   RaiseException(GitText('PortableGit installation cancelled.', '已取消安装 PortableGit。'));
 end;
 
-#ifndef RefSetupTest
+#ifdef RealPortable
 function GitSaveEnvironment: NativeUInt;
   external 'GetEnvironmentStringsW@kernel32.dll stdcall setuponly';
 function GitSetEnvironment(Block: String): BOOL;
@@ -234,6 +260,7 @@ begin
   Temp := ExpandConstant('{tmp}');
   Result := 'ComSpec=' + Win + '\System32\cmd.exe' + #0 +
     'HOME=' + Temp + #0 +
+    'MSYS=winsymlinks:sys' + #0 +
     'PATH=' + Tree + '\cmd;' + Win + '\System32' + #0 +
     'PATHEXT=.COM;.EXE;.BAT;.CMD' + #0 +
     'SystemDrive=' + ExtractFileDrive(Win) + #0 +
@@ -250,27 +277,135 @@ begin
     RaiseException(ProgramName + GitText(' exited with code ', ' 退出码：') + IntToStr(Code));
 end;
 
-procedure GitInitialize(Tree: String);
+// x86 STARTUPINFOW and JOBOBJECT_BASIC_ACCOUNTING_INFORMATION.
+type
+  TGitStartup = record
+    Bytes: DWORD;
+    Reserved: array[0..9] of DWORD;
+    Flags: DWORD;
+    Hidden: array[0..4] of DWORD;
+  end;
+  TGitProcess = record
+    Process, Thread, ProcessID, ThreadID: DWORD;
+  end;
+  TGitAccounting = record
+    Times: array[0..3] of Int64;
+    Faults, Total, Active, Terminated: DWORD;
+  end;
+
+function GitCreateJob(Security, Name: NativeUInt): NativeUInt;
+  external 'CreateJobObjectW@kernel32.dll stdcall setuponly';
+function GitLaunch(Exe, Command: String; ProcessAttrs, ThreadAttrs: NativeUInt; Inherit: BOOL;
+  Flags: DWORD; Environment: NativeUInt; Dir: String; var Startup: TGitStartup; var Child: TGitProcess): BOOL;
+  external 'CreateProcessW@kernel32.dll stdcall setuponly';
+function GitAssign(Job, Process: NativeUInt): BOOL;
+  external 'AssignProcessToJobObject@kernel32.dll stdcall setuponly';
+function GitResume(Thread: NativeUInt): DWORD;
+  external 'ResumeThread@kernel32.dll stdcall setuponly';
+function GitAccounting(Job: NativeUInt; Kind: DWORD; var Info: TGitAccounting; Bytes, Returned: DWORD): BOOL;
+  external 'QueryInformationJobObject@kernel32.dll stdcall setuponly';
+function GitExit(Process: NativeUInt; var Code: DWORD): BOOL;
+  external 'GetExitCodeProcess@kernel32.dll stdcall setuponly';
+function GitStopSuspended(Process: NativeUInt; Code: DWORD): BOOL;
+  external 'TerminateProcess@kernel32.dll stdcall setuponly';
+function GitCloseProcessHandle(H: NativeUInt): BOOL;
+  external 'CloseHandle@kernel32.dll stdcall setuponly';
+
+const
+  BasicAccounting = 1;
+  AccountingBytes = 48;
+  StartupBytes = 68;
+  UseShowWindow = 1;
+  CreateSuspended = 4;
+
+procedure GitWaitForTree(Job: NativeUInt; var Busy: Boolean);
 var
-  I, Code: Integer;
-  Started: Boolean;
+  Info: TGitAccounting;
+  I: Integer;
 begin
-#if GitFailure == "init"
-  RaiseException('PortableGit: initialization failure fixture');
-#endif
-  Started := Exec(Tree + '\git-bash.exe',
-    '--needs-console --hide --no-cd --command=post-install.bat', Tree,
-    SW_HIDE, ewWaitUntilTerminated, Code);
-  GitCheckExit('git-bash.exe', Started, Code);
   for I := 1 to GitMaxPolls do begin
-    if GitAttributes(Tree + '\' + GitSetupScript) = GitInvalidAttributes then begin
-      if DLLGetLastError = GitMissingFile then Exit;
+    if not GitAccounting(Job, BasicAccounting, Info, AccountingBytes, 0) then
       RaiseException(SysErrorMessage(DLLGetLastError));
+    if Info.Active = 0 then begin
+      Busy := False;
+      Exit;
     end;
     Sleep(GitPollIntervalMs);
   end;
-  RaiseException(GitText('PortableGit post-install.bat did not finish.',
-    'PortableGit post-install.bat 未完成。'));
+  RaiseException(GitText('PortableGit initialization timed out.', 'PortableGit 初始化超时。'));
+end;
+
+procedure GitInitializeReal(Tree: String; var Busy: Boolean);
+var
+  Startup: TGitStartup;
+  Child: TGitProcess;
+  Job: NativeUInt;
+  Code: DWORD;
+  Exe, Command: String;
+begin
+  Exe := Tree + '\git-bash.exe';
+  Command := '"' + Exe + '" --needs-console --hide --no-cd --command=post-install.bat';
+  Startup.Bytes := StartupBytes;
+  Startup.Flags := UseShowWindow;
+  Job := GitCreateJob(0, 0);
+  if Job = 0 then RaiseException(SysErrorMessage(DLLGetLastError));
+  try
+    // Assign before any descendant can start. A timeout leaves Busy set.
+    if not GitLaunch(Exe, Command, 0, 0, False, CreateSuspended, 0, Tree, Startup, Child) then
+      RaiseException(SysErrorMessage(DLLGetLastError));
+    try
+      if not GitAssign(Job, Child.Process) then begin
+        Code := DLLGetLastError;
+        if not GitStopSuspended(Child.Process, 1) then RaiseException(SysErrorMessage(DLLGetLastError));
+        RaiseException(SysErrorMessage(Code));
+      end;
+      Busy := True;
+      if GitResume(Child.Thread) <> 1 then begin
+        if not GitStopSuspended(Child.Process, 1) then RaiseException(SysErrorMessage(DLLGetLastError));
+        RaiseException('PortableGit: ResumeThread');
+      end;
+      GitWaitForTree(Job, Busy);
+      if not GitExit(Child.Process, Code) then RaiseException(SysErrorMessage(DLLGetLastError));
+      GitCheckExit(Exe, True, Code);
+    finally
+      if not GitCloseProcessHandle(Child.Thread) then Log('PortableGit: thread close failed');
+      if not GitCloseProcessHandle(Child.Process) then Log('PortableGit: process close failed');
+    end;
+  finally
+    if not GitCloseProcessHandle(Job) then Log('PortableGit: job close failed');
+  end;
+end;
+
+procedure GitCheckSigner;
+var
+  Code: Integer;
+  Started: Boolean;
+  Saved: NativeUInt;
+  Params, Sys: String;
+begin
+  Sys := ExpandConstant('{sys}');
+  // No user input in the command. The download stays locked throughout.
+  Params := '-NoLogo -NoProfile -NonInteractive -Command "' +
+    '$ErrorActionPreference=''Stop''; $s=Microsoft.PowerShell.Security\Get-AuthenticodeSignature ' +
+    '-LiteralPath ($env:TEMP+''\{#GitAsset}''); ' +
+    'function Hash($c){[BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($c.RawData)).Replace(''-'','''')} ' +
+    'if ($s.Status -ne ''Valid'' -or $s.SignatureType -ne ''Authenticode'' -or ' +
+    '(Hash $s.SignerCertificate) -ne ''{#PortableSigner}'' -or ' +
+    '(Hash $s.TimeStamperCertificate) -ne ''{#PortableTimestamp}'') {exit 1}; exit 0"';
+  Saved := GitSaveEnvironment;
+  if Saved = 0 then RaiseException(SysErrorMessage(DLLGetLastError));
+  try
+    if not GitSetEnvironment(GitEnvironment(Sys)) then RaiseException(SysErrorMessage(DLLGetLastError));
+    try
+      Started := Exec(Sys + '\WindowsPowerShell\v1.0\powershell.exe', Params, Sys,
+        SW_HIDE, ewWaitUntilTerminated, Code);
+      GitCheckExit('PortableGit Authenticode', Started, Code);
+    finally
+      if not GitRestoreEnvironment(Saved) then RaiseException(SysErrorMessage(DLLGetLastError));
+    end;
+  finally
+    if not GitFreeEnvironment(Saved) then RaiseException(SysErrorMessage(DLLGetLastError));
+  end;
 end;
 
 procedure GitCheckVersion(Tree, ProgramName, Params: String);
@@ -288,7 +423,7 @@ begin
     RaiseException(ProgramName + GitText(': unexpected Git version.', '：Git 版本不匹配。'));
 end;
 
-procedure GitRealChecks(Tree: String; Initialize: Boolean);
+procedure GitRealChecks(Tree: String; Initialize: Boolean; var Busy: Boolean);
 var
   Saved: NativeUInt;
 begin
@@ -298,7 +433,10 @@ begin
     if not GitSetEnvironment(GitEnvironment(Tree)) then
       RaiseException(SysErrorMessage(DLLGetLastError));
     try
-      if Initialize then GitInitialize(Tree);
+      if Initialize then begin
+        GitInitializeReal(Tree, Busy);
+        Exit;
+      end;
       GitCheckVersion(Tree, GitWrapper, '--version');
       // MSYS can omit the .exe suffix. Check file identity, not a path prefix.
       GitCheckVersion(Tree, GitShell, '--noprofile --norc -c "g=$(command -v git) && ' +
@@ -525,7 +663,7 @@ begin
   end;
 end;
 
-#ifdef GitFixture
+#ifdef PortableArchive
 procedure GitCheckLongPath(Path: String); forward;
 #endif
 
@@ -544,7 +682,7 @@ begin
     H := GitOpenExistingItem(Path, GitDelete or GitReadAttributes, GitShareRead, Info);
     try
       if GitID(Info) <> Expected then GitUnsafe(Path);
-#ifdef GitFixture
+#ifdef PortableArchive
       GitCheckLongPath(Path);
 #endif
       GitDispose(H, Path);
@@ -569,7 +707,7 @@ begin
   if not CreateDir(Result) then GitUnsafe(Result);
 end;
 
-#ifdef GitFixture
+#ifdef PortableArchive
 function GitSliceLength(Source: TFileStream): Int64;
 var
   Total, Remaining: Int64;
@@ -657,6 +795,7 @@ begin
 end;
 #endif
 
+#ifdef RefSetupTest
 function GitWriteFixture(Path: String; Data: AnsiString): String;
 var
   H: NativeInt;
@@ -677,6 +816,8 @@ begin
     GitRelease(H);
   end;
 end;
+
+#endif
 
 function GitDownload: String;
 #if GitFailure == "hash"
@@ -703,7 +844,7 @@ begin
   finally
     GitRemoveOwned(Result, Expected, False, GetSHA256OfString('invalid fixture'));
   end;
-#elif defined(RefSetupTest)
+#elif !defined(RealPortable)
   Log('GitFixture: offline');
   RaiseException('PortableGit: offline fixture');
 #else
@@ -716,7 +857,7 @@ begin
 #endif
 end;
 
-#ifdef GitFixture
+#ifdef PortableArchive
 type
   TGitFindData = record
     Attributes: DWORD;
@@ -729,11 +870,13 @@ type
 const
   GitEnumerationEnd = 18; // ERROR_NO_MORE_FILES
   GitEqual = 2; // CSTR_EQUAL
+#ifdef GitFixture
   GitFixtureEntries = 19; // ten files, nine directories
   GitFixtureScript = 'etc/post-install/fixture.post';
   GitFixtureOutput = 'init.ok';
   // Let Inno 7.1.1's 50 ms progress interval elapse before the next file.
   GitFixtureStartPauseMs = 100;
+#endif
 
 function GitFindFirst(Pattern: String; var Data: TGitFindData): NativeInt;
   external 'FindFirstFileW@kernel32.dll stdcall setuponly';
@@ -985,16 +1128,23 @@ end;
 
 function GitIndex(const Items: TGitBoundItems; Rel: String): Integer;
 var
-  I: Integer;
+  First, Last, Mid, Order: Integer;
 begin
   Result := -1;
-  for I := 0 to GetArrayLength(Items) - 1 do
-    if Items[I].Rel = Rel then begin
-      Result := I;
+  First := 0;
+  Last := GetArrayLength(Items) - 1;
+  while First <= Last do begin
+    Mid := (First + Last) div 2;
+    Order := GitOrder(Items[Mid].Rel, Rel, False);
+    if Order = 0 then begin
+      Result := Mid;
       Exit;
     end;
+    if Order < 0 then First := Mid + 1 else Last := Mid - 1;
+  end;
 end;
 
+#ifdef GitFixture
 procedure GitRequireContent(const Items: TGitBoundItems; Rel: String; Data: AnsiString);
 var
   I: Integer;
@@ -1012,6 +1162,48 @@ begin
   if GitIndex(Items, GitFixtureOutput) <> -1 then GitUnsafe(GitFixtureOutput);
 end;
 
+#else
+const
+  GitPostDir = 'etc/post-install';
+  GitMounts = 'etc/mtab';
+
+function GitPostScript(Rel: String): Boolean;
+begin
+  Result := (Rel = GitSetupScript) or (Rel = GitPostDir) or
+    (Pos(GitPostDir + '/', Rel) = 1);
+end;
+
+function GitWindowsSource(Rel: String): String;
+begin
+  Result := '';
+  if (Rel = 'etc/hosts') or (Rel = 'etc/protocols') or
+     (Rel = 'etc/services') or (Rel = 'etc/networks') then
+    Result := ExpandConstant('{win}\System32\drivers\etc\') + Copy(Rel, 5, 8);
+end;
+
+procedure GitCheckPostScripts(const Items: TGitBoundItems);
+var
+  Paths, Hashes: TArrayOfString;
+  I, N: Integer;
+begin
+  Paths := [GitSetupScript, 'etc/post-install/01-devices.post', 'etc/post-install/03-mtab.post',
+    'etc/post-install/06-windows-files.post', 'etc/post-install/99-post-install-cleanup.post'];
+  Hashes := ['{#PortableScript0}', '{#PortableScript1}', '{#PortableScript2}',
+    '{#PortableScript3}', '{#PortableScript4}'];
+  for I := 0 to GetArrayLength(Paths) - 1 do begin
+    N := GitIndex(Items, Paths[I]);
+    if N < 0 then GitUnsafe(Paths[I]);
+    if Items[N].IsDir or (Items[N].SHA256 <> Hashes[I]) then GitUnsafe(Paths[I]);
+  end;
+  N := 0;
+  for I := 0 to GetArrayLength(Items) - 1 do begin
+    if GitPostScript(Items[I].Rel) then N := N + 1;
+    if (Items[I].Rel = GitMounts) or (GitWindowsSource(Items[I].Rel) <> '') then GitUnsafe(Items[I].Rel);
+  end;
+  if N <> GetArrayLength(Paths) + 1 then GitUnsafe(GitPostDir);
+end;
+#endif
+
 procedure GitBindSource(var Stage: TGitStage);
 var
   Candidate: TGitBoundItems;
@@ -1025,8 +1217,10 @@ begin
 end;
 
 var
-  GitExtractCancelled, GitExtractReported: Boolean;
-  GitSawZero: Boolean;
+  GitExtractCancelled: Boolean;
+#ifdef GitFixture
+  GitExtractReported, GitSawZero: Boolean;
+#endif
 
 procedure GitFixtureBarrier(Point: String);
 #ifdef GitBarrier
@@ -1057,6 +1251,7 @@ end;
 function OnExtract(const ArchiveName, FileName: String; const Progress, ProgressMax: Int64): Boolean;
 begin
   Result := GitProgress('extract', Progress, ProgressMax);
+#ifdef GitFixture
   if (ProgressMax > 0) and (Progress = 0) and not GitSawZero then begin
     GitSawZero := True;
     Sleep(GitFixtureStartPauseMs);
@@ -1074,6 +1269,7 @@ begin
     Result := False;
 #endif
   end;
+#endif
   if not Result then GitExtractCancelled := True;
 end;
 
@@ -1214,7 +1410,8 @@ begin
   end;
 end;
 
-function GitInitialize(var Stage: TGitStage): String;
+#ifdef GitFixture
+function GitInitializeFixture(var Stage: TGitStage): String;
 #if GitFailure != "post"
 var
   Locks: TGitHandles;
@@ -1275,13 +1472,91 @@ begin
   if Initialize then begin
     GitFixtureBarrier('before-init');
     GitCheckInventory(Stage, Tree);
-    OutputID := GitInitialize(Stage);
+    OutputID := GitInitializeFixture(Stage);
     GitFixtureBarrier('after-init');
     GitAcceptPost(Stage, OutputID);
   end;
   GitCheckInventory(Stage, Tree);
   GitCheckPostResults(Tree, Stage.Pending);
 end;
+
+#else
+procedure GitCheckWindowsCopy(const Item: TGitBoundItem);
+var
+  Source: String;
+  Info: TGitFileInfo;
+  H: NativeInt;
+begin
+  Source := GitWindowsSource(Item.Rel);
+  if (Source = '') or Item.IsDir then GitUnsafe(Item.Rel);
+  H := GitOpenExistingItem(Source, GitRead, GitShareRead, Info);
+  try
+    if GitDir(Info) or (Info.SizeHigh <> 0) or (Info.SizeLow <> Item.Size) then GitUnsafe(Source);
+    if GitHandleDigest(H) <> Item.SHA256 then GitUnsafe(Item.Rel);
+  finally
+    GitRelease(H);
+  end;
+end;
+
+procedure GitCheckPostResults(Tree: String; const Items: TGitBoundItems);
+var
+  Paths: TArrayOfString;
+  I, N: Integer;
+begin
+  if ProbeLocalFile(GitPath(Tree, GitSetupScript)) <> LocalFileMissing then GitUnsafe(Tree);
+  if GitIndex(Items, GitPostDir) >= 0 then GitUnsafe(GitPostDir);
+  // MSYS winsymlinks:sys, regular file: !<symlink> + UTF-16LE BOM + /proc/mounts + NUL.
+  N := GitIndex(Items, GitMounts);
+  if N < 0 then GitUnsafe(GitMounts);
+  if Items[N].IsDir or (Items[N].Size <> 38) or
+    (Items[N].SHA256 <> 'a4ae02c5b911f6d8d47a2ba1336807ec055217b5c01b12c497fadea11f140d16') then GitUnsafe(GitMounts);
+  Paths := ['etc/hosts', 'etc/protocols', 'etc/services', 'etc/networks'];
+  for I := 0 to GetArrayLength(Paths) - 1 do begin
+    N := GitIndex(Items, Paths[I]);
+    if N < 0 then GitUnsafe(Paths[I]);
+    GitCheckWindowsCopy(Items[N]);
+  end;
+end;
+
+procedure GitAcceptPost(var Stage: TGitStage);
+var
+  Candidate: TGitBoundItems;
+  I, Previous: Integer;
+  Rel: String;
+begin
+  Candidate := GitReadTree(Stage.Root, Stage.PrivateID);
+  GitCheckPostResults(Stage.Root, Candidate);
+  // Only the batch file and cleanup.post's directory disappear.
+  for I := 0 to GetArrayLength(Stage.Pending) - 1 do begin
+    Rel := Stage.Pending[I].Rel;
+    if (GitIndex(Candidate, Rel) < 0) <> GitPostScript(Rel) then GitUnsafe(Rel);
+  end;
+  for I := 0 to GetArrayLength(Candidate) - 1 do begin
+    Rel := Candidate[I].Rel;
+    if (Rel = GitMounts) or (GitWindowsSource(Rel) <> '') then Continue;
+    Previous := GitIndex(Stage.Pending, Rel);
+    if Previous < 0 then GitUnsafe(Rel);
+    // Adding network files changes the parent timestamp but never its identity.
+    if Rel = 'etc' then begin
+      if not Candidate[I].IsDir or (Candidate[I].SourceID <> Stage.Pending[Previous].SourceID) then
+        GitUnsafe(Rel);
+    end else GitCheckRecord(Candidate[I], Stage.Pending[Previous], False);
+  end;
+  Stage.Pending := Candidate;
+end;
+
+procedure GitRunChecks(Tree: String; Initialize: Boolean; var Stage: TGitStage);
+begin
+  GitCheckInventory(Stage, Tree);
+  if Initialize then begin
+    GitRealChecks(Tree, True, Stage.Busy);
+    GitAcceptPost(Stage);
+  end;
+  GitRealChecks(Tree, False, Stage.Busy);
+  GitCheckInventory(Stage, Tree);
+  GitCheckPostResults(Tree, Stage.Pending);
+end;
+#endif
 
 function VerifyPortable(Tree: String; Initialize: Boolean; var Stage: TGitStage): Boolean;
 var
@@ -1312,8 +1587,10 @@ begin
     Stage.PrivateID := GitPin(Stage.Root, '', Locks);
     if GitEmptyTarget(Stage.Root) <> Stage.PrivateID then GitUnsafe(Stage.Root);
     GitExtractCancelled := False;
+#ifdef GitFixture
     GitExtractReported := False;
     GitSawZero := False;
+#endif
     try
       ExtractArchive(Archive, Stage.Root, '', True, @OnExtract);
     except
@@ -1321,8 +1598,10 @@ begin
         GetExceptionMessage);
     end;
     if GitExtractCancelled then GitReportCancellation;
+#ifdef GitFixture
     if not GitExtractReported then
       RaiseException('GitFixture: missing intermediate extraction progress');
+#endif
     if not GitProgress('init', 0, 0) then GitReportCancellation;
     GitFixtureBarrier('before-bind');
     GitBindSource(Stage);
@@ -1342,6 +1621,9 @@ var
   Locks: TGitHandles;
 begin
   Count := GitSliceLength(Source);
+#ifdef RealPortable
+  if Count <> {#PortableSliceBytes} then GitUnsafe(Directory);
+#endif
   Path := Directory + '\payload.7z';
   try
     GitPin(Directory, DirID, Locks);
@@ -1369,7 +1651,9 @@ var
   IsDir: Boolean;
   Locks: TGitHandles;
 begin
+#ifdef GitFixture
   if (GitEntryCount <> GitFixtureEntries) or (GitUnpackedBytes > 2 * MiB) then GitUnsafe(Archive);
+#endif
   try
     // The test runner owns this input. Never delete or modify it.
     GitPinPath(ExtractFileDir(Archive), '', Locks);
@@ -1378,6 +1662,9 @@ begin
     Locked := TFileStream.Create(Archive, GitReadDenyWrite);
     try
       GitVerifyLocked(Locked, Archive, ID, GitSourceSHA256, GitBytes);
+#ifdef RealPortable
+      GitCheckSigner;
+#endif
       Directory := GitNewDirectory(Temp);
       DirID := GitDirectoryID(Directory);
       try
@@ -1520,7 +1807,8 @@ begin
     if Stage.Pending[I].IsDir then begin
       if Stage.Pending[I].CreatedFinal then
         if not GitUndoDirectory(Stage, I, True) then Result := False;
-      if not GitUndoDirectory(Stage, I, False) then Result := False;
+      if Stage.Pending[I].SourceID <> '' then
+        if not GitUndoDirectory(Stage, I, False) then Result := False;
       Continue;
     end;
     try
@@ -1541,7 +1829,7 @@ var
 begin
   if Stage.Committed or (Stage.Root = '') then Exit;
   Complete := False;
-#ifdef GitFixture
+#ifdef PortableArchive
   if not Stage.Busy then begin
     try
       Complete := True;
@@ -1589,12 +1877,12 @@ begin
     try
       GitPinPath(Temp, '', Locks);
       Stage.ParentID := GitDirectoryID(Plan.RootDir);
-#ifdef GitFixture
+#ifdef PortableArchive
       Stage.OriginalID := GitEmptyTarget(Stage.FinalDir);
 #endif
       Archive := GitDownload;
       if not GitProgress('check', 0, 0) then GitReportCancellation;
-#ifdef GitFixture
+#ifdef PortableArchive
       GitStageArchive(Archive, Temp, Stage);
 #else
       GitUnsafe(Archive);
@@ -1624,17 +1912,33 @@ begin
 end;
 
 function PublishPortable(var Stage: TGitStage): Boolean;
+#ifdef RealPortable
+var
+  I: Integer;
+#endif
 begin
   Result := False;
-#ifdef GitFixture
+#ifdef PortableArchive
   if not Stage.Ready or Stage.Busy or Stage.Committed then Exit;
   try
     if not GitProgress('publish', 0, 0) then GitReportCancellation;
     GitMoveItems(Stage);
     if not VerifyPortable(Stage.FinalDir, False, Stage) then GitUnsafe(Stage.FinalDir);
     GitCheckRemainder(Stage);
+#ifdef GitFixture
     // No synthetic Git may commit or reach PATH registration.
     RaiseException('GitFixture: verified publication; rolling back before commit');
+#else
+    for I := GetArrayLength(Stage.Pending) - 1 downto 0 do begin
+      if not Stage.Pending[I].IsDir then Continue;
+      if not GitUndoDirectory(Stage, I, False) then GitUnsafe(Stage.Root);
+      Stage.Pending[I].SourceID := '';
+    end;
+    if not GitUndoDirectory(Stage, -1, False) then GitUnsafe(Stage.Root);
+    Stage.Root := '';
+    Stage.Committed := True;
+    Result := True;
+#endif
   except
     Log('PortableGit publish: ' + GetExceptionMessage);
   end;
