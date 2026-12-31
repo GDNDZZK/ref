@@ -808,25 +808,26 @@ struct Blocked {
 impl Blocked {
     async fn start(mut pair: Pair, upstream: bool) -> Self {
         pair.request(json!({"op":"get_config","id":7})).await;
-        // Winsock can accept one whole large send into an empty queue. Prime it
-        // with the first half; keep the original total payload and truncation bound.
-        const FRAMES: usize = if cfg!(windows) { 2 } else { 1 };
-        const PART: usize = PAYLOAD / FRAMES;
-        let (mut reader, healthy, overhead) = if upstream {
-            for id in 8..8 + FRAMES {
-                let mut rpc = format!(r#"{{"op":"get_config","id":{id},"pad":""#);
-                rpc.push_str(&"x".repeat(PART - rpc.len() - 2));
-                rpc.push_str("\"}");
+        #[cfg(windows)]
+        let (part, payload, started) = timeout(STEP_TIMEOUT, Self::fill(&mut pair, upstream))
+            .await
+            .expect("Windows write pressure setup timed out");
+        #[cfg(not(windows))]
+        let (part, payload) = {
+            if upstream {
+                let rpc = Self::padded_rpc(8, PAYLOAD);
                 send_checked(&mut pair.page, Kind::Text, rpc.as_bytes()).await;
-            }
-            (pair.peer.into_inner(), pair.page.ws, 0)
-        } else {
-            for _ in 0..FRAMES {
+            } else {
                 pair.peer
-                    .send(Message::binary(vec![0; PART]))
+                    .send(Message::binary(vec![0; PAYLOAD]))
                     .await
                     .unwrap();
             }
+            (PAYLOAD, PAYLOAD)
+        };
+        let (mut reader, healthy, overhead) = if upstream {
+            (pair.peer.into_inner(), pair.page.ws, 0)
+        } else {
             (pair.page.ws.into_inner(), pair.peer, channel::TAG_LEN)
         };
         // Header, mask (client only) and some body. Keep the window shut until exit/close.
@@ -838,14 +839,50 @@ impl Blocked {
         let header = if upstream { [0x81, 0xff] } else { [0x82, 127] };
         assert_eq!(prefix[..2], header);
         let size = u64::from_be_bytes(prefix[2..10].try_into().unwrap());
-        assert_eq!(size, (PART + overhead) as u64);
+        assert_eq!(size, (part + overhead) as u64);
+        #[cfg(not(windows))]
+        let started = Instant::now();
         Self {
             reader,
             healthy,
-            started: Instant::now(),
-            length: PAYLOAD + overhead,
+            started,
+            length: payload + overhead,
             upstream,
         }
+    }
+
+    fn padded_rpc(id: usize, bytes: usize) -> String {
+        let mut rpc = format!(r#"{{"op":"get_config","id":{id},"pad":""#);
+        rpc.push_str(&"x".repeat(bytes - rpc.len() - 2));
+        rpc.push_str("\"}");
+        rpc
+    }
+
+    // Winsock can queue both 4 MiB writes even with SO_RCVBUF constrained.
+    // Coalesce a Ping with each frame. A Pong means the pump got past that
+    // write. Silence is only a candidate: require both timed close and truncation.
+    #[cfg(windows)]
+    async fn fill(pair: &mut Pair, upstream: bool) -> (usize, usize, Instant) {
+        const PART: usize = 64 << 10;
+        const MAX_BYTES: usize = 8 * PAYLOAD;
+        for index in 0..MAX_BYTES / PART {
+            let (ws, data) = if upstream {
+                let rpc = Self::padded_rpc(8 + index, PART);
+                let wire = pair.page.seal(Kind::Text, rpc.as_bytes());
+                (&mut pair.page.ws, Message::binary(wire))
+            } else {
+                (&mut pair.peer, Message::binary(vec![0; PART]))
+            };
+            let marker = index.to_be_bytes().to_vec();
+            let started = Instant::now();
+            ws.feed(data).await.unwrap();
+            ws.send(Message::Ping(marker.clone().into())).await.unwrap();
+            match timeout(SETTLE, ws.next()).await {
+                Err(_) => return (PART, (index + 1) * PART, started),
+                Ok(frame) => assert_eq!(frame.unwrap().unwrap(), Message::Pong(marker.into())),
+            }
+        }
+        panic!("Winsock accepted {MAX_BYTES} bytes: upstream={upstream}");
     }
 
     async fn write_timeout(&mut self) {
@@ -860,7 +897,11 @@ impl Blocked {
         };
         tokio::time::timeout_at(until.into(), wait)
             .await
-            .unwrap_or_else(|_| panic!("missing write timeout close: upstream={}", self.upstream));
+            .unwrap_or_else(|_| {
+                let upstream = self.upstream;
+                let length = self.length;
+                panic!("missing write timeout close: upstream={upstream} length={length}");
+            });
         elapsed_near(self.started, SILENCE);
     }
 

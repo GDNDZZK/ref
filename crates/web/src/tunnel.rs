@@ -1497,32 +1497,30 @@ mod tests {
     // The current-thread test and its pump share a thread, not a global hook.
     #[cfg(windows)]
     thread_local! {
-        static WRITE_PENDING: std::cell::Cell<Option<tokio::sync::oneshot::Sender<()>>> =
+        static WRITE_PENDING: std::cell::Cell<Option<oneshot::Sender<bool>>> =
             const { std::cell::Cell::new(None) };
     }
 
     #[cfg(windows)]
     pub(super) async fn observe_write<F: Future>(send: F) -> F::Output {
+        let Some(tx) = WRITE_PENDING.take() else {
+            return send.await;
+        };
+        // A first-poll Pending can also be a cooperative yield. Keep polling
+        // the very same send under write_until's original deadline.
         tokio::pin!(send);
-        std::future::poll_fn(|cx| {
-            let result = send.as_mut().poll(cx);
-            if result.is_pending()
-                && let Some(tx) = WRITE_PENDING.take()
-            {
-                tx.send(()).expect("pending write observer");
-            }
-            result
-        })
-        .await
+        let probe = timeout(Duration::from_millis(100), &mut send).await;
+        tx.send(probe.is_err()).expect("write observer");
+        match probe {
+            Ok(result) => result,
+            Err(_) => send.await,
+        }
     }
 
     async fn blocked_upstream_write() {
         use tokio_tungstenite::tungstenite::protocol::Role;
 
-        const PAYLOAD: usize = 8 << 20;
-        // Winsock can queue a whole large send despite the small receive window.
-        // Prime the queue first, keeping the same total payload and truncation bound.
-        const FIRST: usize = if cfg!(windows) { PAYLOAD / 2 } else { PAYLOAD };
+        const PART: usize = if cfg!(windows) { 1 << 20 } else { 8 << 20 };
         const WINDOW: u32 = 16 << 10;
         let socket = tokio::net::TcpSocket::new_v4().unwrap();
         socket.set_recv_buffer_size(WINDOW).unwrap();
@@ -1553,22 +1551,36 @@ mod tests {
         let image = bind_test_image(&http, &mut page, &mut sealer, &mut opener, &mut backend).await;
         assert_eq!(image_status(&http, &image).await, StatusCode::OK);
 
-        let wire = sealer.seal(Kind::Binary, &vec![b'x'; FIRST]);
-        page.send(UpMessage::binary(wire)).await.unwrap();
+        #[cfg(not(windows))]
+        let payload = {
+            let wire = sealer.seal(Kind::Binary, &vec![b'x'; PART]);
+            page.send(UpMessage::binary(wire)).await.unwrap();
+            PART
+        };
+        // A fixed number of sends cannot predict Winsock's queue depth. Stop
+        // at the first blocked write: the pump cannot read another frame.
+        #[cfg(windows)]
+        let payload = {
+            const MAX_BYTES: usize = 64 << 20;
+            let mut sent = 0;
+            loop {
+                assert!(sent < MAX_BYTES, "no pending write after {sent} bytes");
+                let (tx, pending) = oneshot::channel();
+                WRITE_PENDING.set(Some(tx));
+                let wire = sealer.seal(Kind::Binary, &vec![b'x'; PART]);
+                page.send(UpMessage::binary(wire)).await.unwrap();
+                sent += PART;
+                if pending.await.expect("upstream write not polled") {
+                    break sent;
+                }
+            }
+        };
         let mut raw = backend.into_inner();
         let mut prefix = [0; 32];
         raw.read_exact(&mut prefix).await.unwrap();
         assert_eq!(&prefix[..2], &[0x82, 0xff]);
         let size = u64::from_be_bytes(prefix[2..10].try_into().unwrap());
-        assert_eq!(size, FIRST as u64);
-        #[cfg(windows)]
-        {
-            let (tx, pending) = tokio::sync::oneshot::channel();
-            WRITE_PENDING.set(Some(tx));
-            let wire = sealer.seal(Kind::Binary, &vec![b'x'; PAYLOAD - FIRST]);
-            page.send(UpMessage::binary(wire)).await.unwrap();
-            pending.await.expect("upstream write did not block");
-        }
+        assert_eq!(size, PART as u64);
         assert_eq!(image_status(&http, &image).await, StatusCode::OK);
         state.shutdown.cancel();
         state.tunnels.close();
@@ -1589,7 +1601,7 @@ mod tests {
         assert_eq!(state.active.available_permits(), MAX_ACTIVE);
         let mut tail = Vec::new();
         raw.read_to_end(&mut tail).await.unwrap();
-        assert!(prefix.len() + tail.len() < PAYLOAD, "write did not block");
+        assert!(prefix.len() + tail.len() < payload, "write did not block");
     }
 
     #[tokio::test]
