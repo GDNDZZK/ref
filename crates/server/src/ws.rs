@@ -862,7 +862,9 @@ mod tests {
 
     #[tokio::test]
     async fn peer_close_is_answered_before_writer_cancellation() {
-        use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Role, frame::coding::CloseCode};
+        use tokio_tungstenite::tungstenite::protocol::{
+            CloseFrame, Role, frame::coding::CloseCode,
+        };
 
         let (hub, _, _) = history().await;
         let conn = hub.add_conn();
