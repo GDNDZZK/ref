@@ -138,16 +138,20 @@ pub(crate) fn write_cow_json(target: &Path, bytes: &[u8]) -> Result<(), String> 
     let tmp = parent.join(format!("{file_name}{TMP_SUFFIX}"));
     remove_stale_tmp(&tmp)?;
 
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create_new(true);
+    // A later first subscription must be able to journal this manifest.
+    // An inherited Windows ACL cannot be reproduced on rollback.
+    #[cfg(windows)]
+    let mut file = create_stage(&tmp).map_err(|err| err.message)?;
     #[cfg(unix)]
-    {
+    let mut file = {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(FILE_MODE);
-    }
-    let mut file = opts
-        .open(&tmp)
-        .map_err(|e| format!("cannot create {}: {e}", tmp.display()))?;
+        File::options()
+            .write(true)
+            .create_new(true)
+            .mode(FILE_MODE)
+            .open(&tmp)
+            .map_err(|e| format!("cannot create {}: {e}", tmp.display()))?
+    };
     let write_res = (|| -> std::io::Result<()> {
         file.write_all(bytes)?;
         file.flush()?;
