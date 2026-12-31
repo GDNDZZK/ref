@@ -508,9 +508,25 @@ struct ResetFixture : EditorFixture
 	StubConfigServer::Script& script = stub.m_scripts[file];
 	QJsonArray prior;
 
+	// Hundreds of rows share these RPCs. Wake on completion, not QTRY's 50 ms polling step.
+	bool waitForReply()
+	{
+		if(!editor.isLoading() && !editor.isSaving())
+		{
+			return true;
+		}
+		QSignalSpy changed(&editor, &Editor::busyStateChanged);
+		return changed.wait(AwaitTimeout) && !editor.isLoading() && !editor.isSaving();
+	}
+
 	void load(const QString& raw, const QJsonArray& marks, bool local = false)
 	{
-		QTRY_VERIFY(connection.isConnected());
+		if(!connection.isConnected())
+		{
+			QSignalSpy connected(&connection, &workspace::Connection::connected);
+			QVERIFY(connected.wait(AwaitTimeout));
+		}
+		QVERIFY(connection.isConnected());
 		if(!local)
 		{
 			stub.m_activeSubscription = QJsonObject{{u"url"_s, u"https://example.org/"_s}, {u"interval_minutes"_s, 120}};
@@ -518,7 +534,8 @@ struct ResetFixture : EditorFixture
 		stub.m_activeRaw = raw;
 		script.changes = marks;
 		editor.open();
-		QTRY_VERIFY(editor.canEdit() && !editor.isLoading());
+		QVERIFY(waitForReply());
+		QVERIFY(editor.canEdit() && !editor.isLoading());
 		QVERIFY(editor.setMode(u"json"_s));
 	}
 
@@ -566,8 +583,9 @@ struct ResetFixture : EditorFixture
 		const auto draft = editor.rawText();
 		script.previewRelease = release;
 		editor.resetOverrides(target, all);
-		QTRY_COMPARE(stub.m_requests.size(), count + 1);
-		QTRY_VERIFY(!editor.isLoading());
+		QVERIFY(waitForReply());
+		QCOMPARE(stub.m_requests.size(), count + 1);
+		QVERIFY(!editor.isLoading());
 		const auto request = stub.m_requests.last();
 		QCOMPARE(request.value(u"op"_s).toString(), u"preview_config_reset"_s);
 		QCOMPARE(request.value(u"file"_s).toString(), file);
@@ -603,8 +621,9 @@ struct ResetFixture : EditorFixture
 		// Probe the outgoing ledger without assuming an unresolved candidate can be saved.
 		stub.m_rejectSave = script.status == "conflict"_L1;
 		editor.save();
-		QTRY_COMPARE(stub.m_requests.size(), count + 1);
-		QTRY_COMPARE(saved.size() + failed.size(), 1);
+		QVERIFY(waitForReply());
+		QCOMPARE(stub.m_requests.size(), count + 1);
+		QCOMPARE(saved.size() + failed.size(), 1);
 		QCOMPARE(saved.size(), stub.m_rejectSave ? 0 : 1);
 		const auto request = stub.m_requests.last();
 		QCOMPARE(request.value(u"op"_s).toString(), u"save_config_file"_s);
@@ -780,9 +799,10 @@ struct EvidenceFixture : ResetFixture
 		QSignalSpy replaced(&editor, &Editor::draftReplaced);
 		const auto count = fake.requests().size();
 		editor.save();
-		QTRY_COMPARE(fake.requests().size(), count + 1);
-		QTRY_VERIFY(!editor.isLoading());
-		QTRY_COMPARE(saved.size() + failed.size(), 1);
+		QVERIFY(waitForReply());
+		QCOMPARE(fake.requests().size(), count + 1);
+		QVERIFY(!editor.isLoading());
+		QCOMPARE(saved.size() + failed.size(), 1);
 		QCOMPARE(calls(u"save_config_file"_s), 1);
 		const auto request = fake.requests().last();
 		QCOMPARE(request.value(u"op"_s).toString(), u"save_config_file"_s);
@@ -813,7 +833,8 @@ struct EvidenceFixture : ResetFixture
 		editor.discard();
 		QVERIFY(!editor.canEdit());
 		editor.open();
-		QTRY_VERIFY(editor.canEdit() && !editor.isBusy());
+		QVERIFY(waitForReply());
+		QVERIFY(editor.canEdit() && !editor.isBusy());
 		QCOMPARE(fake.requests().size(), count + 3);
 		QCOMPARE(fake.requests().last().value(u"op"_s).toString(), u"get_config_files"_s);
 		QCOMPARE(calls(u"save_config_file"_s), 1);
@@ -1000,7 +1021,8 @@ struct SaveRefusalFixture : ResetFixture
 				answer(request);
 		};
 		editor.save();
-		QTRY_VERIFY(failed.size() == 1);
+		QVERIFY(waitForReply());
+		QVERIFY(failed.size() == 1);
 		QVERIFY(fake.requests().size() == count + 1);
 		checkWrite(fake.requests().last(), draft);
 		checkRefusal();
@@ -1071,7 +1093,8 @@ struct SaveRefusalFixture : ResetFixture
 		frame.insert(u"result"_s, invalid);
 		fake.onRequest = answer;
 		fake.send(frame);
-		QTRY_VERIFY(!editor.isBusy());
+		QVERIFY(waitForReply());
+		QVERIFY(!editor.isBusy());
 		QVERIFY(!editor.canEdit() && !editor.errorText().isEmpty() && editor.rawText() == a);
 		fake.respond(read, fresh);
 		barrier(); // one extra, explicit Get, not an editor read
@@ -1079,7 +1102,8 @@ struct SaveRefusalFixture : ResetFixture
 		QVERIFY(editor.rawText() == a && editor.selectedFile() == file && !editor.canEdit());
 		QVERIFY(editor.warnings().isEmpty() && toast.isEmpty() && saved.isEmpty());
 		retry();
-		QTRY_VERIFY(editor.canEdit() && !editor.isBusy());
+		QVERIFY(waitForReply());
+		QVERIFY(editor.canEdit() && !editor.isBusy());
 		QVERIFY(fake.requests().size() == count + 3);
 		const auto again = fake.requests().last();
 		QVERIFY(again.value(u"op"_s).toString() == "get_config_files"_L1);
@@ -1093,7 +1117,8 @@ struct SaveRefusalFixture : ResetFixture
 		editor.setRawText(c);
 		if(!local && !named) script.savedChanges = QJsonArray{change(u"x"_s, u"new"_s)};
 		editor.save();
-		QTRY_VERIFY(saved.size() == 1);
+		QVERIFY(waitForReply());
+		QVERIFY(saved.size() == 1);
 		barrier();
 		QVERIFY(fake.requests().size() == count + 5 && failed.size() == 2 && toast.size() == 1);
 		const auto write = fake.requests().at(count + 3);
