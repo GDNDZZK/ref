@@ -347,7 +347,7 @@ async fn read_loop(
                     Ok(None) => {}
                     Ok(Some(Err(e))) => tracing::debug!(conn = conn.id, %e, "close reply failed"),
                     Ok(Some(Ok(_))) => tracing::debug!(conn = conn.id, "frame after close"),
-                    Err(_) => tracing::debug!(conn = conn.id, "close reply timed out"),
+                    Err(_) => tracing::warn!(conn = conn.id, "close reply timed out"),
                 }
                 break;
             }

@@ -413,6 +413,16 @@ async fn controlled_web(env: &Env, listener: &TcpListener) -> Web {
     .await
 }
 
+#[cfg(windows)]
+fn narrow_connected(tcp: &TcpStream) {
+    use std::os::windows::io::AsSocket;
+
+    let handle = tcp.as_socket().try_clone_to_owned().unwrap();
+    let socket = TcpSocket::from_std_stream(handle.into());
+    socket.set_recv_buffer_size(WINDOW).unwrap();
+    assert!(socket.recv_buffer_size().unwrap() <= WINDOW);
+}
+
 async fn narrow_ws(web: &Web) -> Ws {
     use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
 
@@ -422,6 +432,8 @@ async fn narrow_ws(web: &Web) -> Ws {
         .connect((std::net::Ipv4Addr::LOCALHOST, web.port).into())
         .await
         .unwrap();
+    #[cfg(windows)]
+    narrow_connected(&tcp);
     let url = format!("ws://{LOOPBACK}:{}/ws", web.port);
     let mut request = url.into_client_request().unwrap();
     request
@@ -511,6 +523,8 @@ impl Pair {
         send_checked(&mut page, Kind::Binary, CONNECT).await;
         let peer = timeout(STEP_TIMEOUT, async {
             let tcp = listener.accept().await.unwrap().0;
+            #[cfg(windows)]
+            narrow_connected(&tcp);
             #[cfg(target_os = "linux")]
             let base = Instant::now();
             let peer = tokio_tungstenite::accept_async(TestStream::Plain(tcp))

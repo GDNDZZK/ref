@@ -1027,7 +1027,26 @@ async fn close_browser(browser: &mut BrowserSocket, code: u16, reason: &str) {
         code: CloseCode::from(code),
         reason: reason.into(),
     };
-    let _ = tokio::time::timeout(CLOSE_TIMEOUT, browser.send(UpMessage::Close(Some(frame)))).await;
+    let close = async {
+        browser.send(UpMessage::Close(Some(frame))).await?;
+        if code == CLOSE_BUSY {
+            // Frame zero can already have prompted connect_upstream. Dropping with
+            // unread data can reset TCP before the browser sees the busy code.
+            let mut reply = browser.recv().await.transpose()?;
+            if matches!(reply, Some(UpMessage::Binary(_))) {
+                reply = browser.recv().await.transpose()?;
+            }
+            if !matches!(reply, None | Some(UpMessage::Close(_))) {
+                tracing::debug!("unexpected frame during busy close");
+            }
+        }
+        Ok::<_, WsError>(())
+    };
+    match tokio::time::timeout(CLOSE_TIMEOUT, close).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => tracing::debug!(code, %e, "browser close failed"),
+        Err(_) => tracing::warn!(code, "browser close timed out"),
+    }
 }
 
 #[cfg(test)]
@@ -1476,8 +1495,9 @@ mod tests {
         use tokio_tungstenite::tungstenite::protocol::Role;
 
         const PAYLOAD: usize = 8 << 20;
+        const WINDOW: u32 = 16 << 10;
         let socket = tokio::net::TcpSocket::new_v4().unwrap();
-        socket.set_recv_buffer_size(16 << 10).unwrap();
+        socket.set_recv_buffer_size(WINDOW).unwrap();
         socket
             .bind((std::net::Ipv4Addr::LOCALHOST, 0).into())
             .unwrap();
@@ -1492,6 +1512,16 @@ mod tests {
         let state = Arc::new(state);
         let ((mut page, mut sealer, mut opener), mut backend) =
             tokio::join!(narrow_pump(&state), accept_backend(&listener));
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsSocket;
+
+            // Constrain the accepted socket, not just the listener.
+            let handle = backend.get_ref().as_socket().try_clone_to_owned().unwrap();
+            let socket = tokio::net::TcpSocket::from_std_stream(handle.into());
+            socket.set_recv_buffer_size(WINDOW).unwrap();
+            assert!(socket.recv_buffer_size().unwrap() <= WINDOW);
+        }
         let image = bind_test_image(&http, &mut page, &mut sealer, &mut opener, &mut backend).await;
         assert_eq!(image_status(&http, &image).await, StatusCode::OK);
 
