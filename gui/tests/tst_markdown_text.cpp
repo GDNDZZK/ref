@@ -2059,11 +2059,23 @@ void TestMarkdownText::tailIsolatedFromPreviousBlock()
 	const MarkdownStyle style = testStyle();
 	QTextDocument doc;
 	const ImportResult committed = importMarkdown(&doc, u"# H\n\n- a\n\n"_s, style, ImportContext{});
+	const auto empty = appendMarkdown(&doc, committed.nextBlockNumber, u">"_s, style, ImportContext{});
+	QCOMPARE(doc.blockCount(), committed.nextBlockNumber);
+	QCOMPARE(empty.nextBlockNumber, committed.nextBlockNumber);
+	QVERIFY(doc.lastBlock().textList());
 	appendMarkdown(&doc, committed.nextBlockNumber, u"p"_s, style, ImportContext{});
 	const QTextBlock tailBlock = doc.lastBlock();
 	QCOMPARE(tailBlock.text(), u"p"_s);
 	QCOMPARE(tailBlock.blockFormat().headingLevel(), 0);
 	QVERIFY(tailBlock.textList() == nullptr);
+	appendMarkdown(&doc, committed.nextBlockNumber, u"> "_s, style, ImportContext{});
+	QCOMPARE(doc.blockCount(), committed.nextBlockNumber);
+	QVERIFY(doc.lastBlock().textList());
+
+	const auto table = importMarkdown(&doc, u"| a | b |\n|---|---|\n| 1 | 2 |\n\n"_s, style, ImportContext{});
+	const auto before = documentSignature(doc);
+	appendMarkdown(&doc, table.nextBlockNumber, u">"_s, style, ImportContext{});
+	QCOMPARE(documentSignature(doc), before);
 }
 
 QTEST_MAIN(TestMarkdownText)

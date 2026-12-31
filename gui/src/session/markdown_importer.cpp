@@ -1789,6 +1789,12 @@ ImportResult appendMarkdown(
 	}
 
 	const ImportResult result = runImport(document, cursor, markdown, style, context);
+	// A tail like ">" has no leaf yet. Undo the extra paragraph, not a table's frame end.
+	if(result.nextBlockNumber == fromBlockNumber && fromBlockNumber > 0
+	   && document->characterAt(cursor.position() - 1) == QChar::ParagraphSeparator)
+	{
+		cursor.deletePreviousChar();
+	}
 	cursor.endEditBlock();
 	return result;
 }
