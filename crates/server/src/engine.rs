@@ -1169,7 +1169,7 @@ fn plain_include(api: ApiKind, model: &Model, value: &Value) -> bool {
 fn plain_temperature(provider: &Provider, model: &Model, value: &Value) -> bool {
     let opts = &model.options;
     if opts.get("temperature").is_some_and(|v| v != value)
-        || model.temperature.is_some_and(|t| Value::from(t) != *value)
+        || model.temperature.map(Value::from).as_ref().is_some_and(|v| v != value)
     {
         return false;
     }

@@ -953,18 +953,18 @@ mod tests {
     async fn loopback_role(
         hub: &Arc<Hub>, readonly: bool, mismatch: bool,
     ) -> (ClientWs, tokio::task::JoinHandle<()>) {
-        let listener = TcpListener::bind("127.0.0.1:0").await.ok().expect("bind");
-        let addr = listener.local_addr().ok().expect("addr");
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap_or_else(|_| panic!("bind"));
+        let addr = listener.local_addr().unwrap_or_else(|_| panic!("addr"));
         let (auth, _) = resolve_hosts(&["127.0.0.1".into()], String::new());
         let auth = auth.with_observer_token(Some("fixture".into()));
         let h = hub.clone();
         let prior = hub.conns();
         let mut task = tokio::spawn(async move {
-            let (stream, peer) = listener.accept().await.ok().expect("accept");
+            let (stream, peer) = listener.accept().await.unwrap_or_else(|_| panic!("accept"));
             handle_conn(h, stream, peer, Arc::new(auth)).await;
         });
         let hello = AssertUnwindSafe(async {
-            let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/")).await.ok().expect("connect");
+            let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/")).await.unwrap_or_else(|_| panic!("connect"));
             send_frame(&mut ws, 1, Request::Hello {
                 client: if mismatch { CONTROL_CLIENT } else { "test" }.into(),
                 version: ref_proto::PROTOCOL_VERSION + u32::from(mismatch),
@@ -995,7 +995,7 @@ mod tests {
             let [c] = clients.as_slice() else { panic!("connections"); };
             assert_eq!(load_state(&hub, &x, c).await, (true, None, 1, 4));
             let frame = ClientFrame { id, req: attach_req(&x, true) };
-            let text = serde_json::to_string(&frame).ok().expect("encode");
+            let text = serde_json::to_string(&frame).unwrap_or_else(|_| panic!("encode"));
             assert!(matches!(timeout(SESSION_STOP_WAIT, ws.send(WsMsg::text(text))).await, Ok(Ok(()))));
             p.reached(Point::ConfigWait, 1).await;
             load_state(&hub, &x, c).await
@@ -1488,7 +1488,7 @@ mod tests {
             send_frame(ws, ping, Request::Ping).await;
             let mut seen = vec![];
             while let Some(Ok(WsMsg::Text(text))) = ws.next().await {
-                let frame: ServerFrame = serde_json::from_str(&text).ok().expect("phase decode");
+                let frame: ServerFrame = serde_json::from_str(&text).unwrap_or_else(|_| panic!("phase decode"));
                 if let ServerFrame::Response { id, ok, result, error, code } = &frame && *id == ping {
                     assert!(*ok && result == &json!({}) && error.is_none() && code.is_none());
                     return seen;
@@ -1534,17 +1534,17 @@ mod tests {
         fn values(row: &rusqlite::Row<'_>) -> rusqlite::Result<Vec<SqlValue>> {
             (0..row.as_ref().column_count()).map(|i| row.get(i)).collect()
         }
-        let tx = db.unchecked_transaction().ok().expect("close image start");
+        let tx = db.unchecked_transaction().unwrap_or_else(|_| panic!("close image start"));
         let parent = tx.query_row(
             "SELECT id,info,cwd,title,name,created_at,updated_at,extra,parent,pinned_at,closed_at,stashed_resume
              FROM sessions WHERE id=?1", [sid], values,
-        ).ok().expect("close image parent");
+        ).unwrap_or_else(|_| panic!("close image parent"));
         let messages = {
             let mut stmt = tx.prepare(
                 "SELECT seq,id,time,data,layout_meta FROM messages WHERE session_id=?1 ORDER BY seq",
-            ).ok().expect("close image prepare");
-            let rows = stmt.query_map([sid], values).ok().expect("close image query");
-            rows.collect::<rusqlite::Result<Vec<_>>>().ok().expect("close image rows")
+            ).unwrap_or_else(|_| panic!("close image prepare"));
+            let rows = stmt.query_map([sid], values).unwrap_or_else(|_| panic!("close image query"));
+            rows.collect::<rusqlite::Result<Vec<_>>>().unwrap_or_else(|_| panic!("close image rows"))
         };
         assert!(tx.commit().is_ok(), "close image end");
         (parent, messages)
@@ -1756,7 +1756,7 @@ mod tests {
                 if let Some(text) = errors.into_iter().last() { last = Some(text); }
                 if order == Order::FailedClose && reply == Some(2) {
                     let draft = &failed.as_ref().expect("failed close").draft;
-                    let expected = serde_json::to_value(draft).ok().expect("draft encode");
+                    let expected = serde_json::to_value(draft).unwrap_or_else(|_| panic!("draft encode"));
                     assert!(draft.raw_text() == "copy this", "copyable draft");
                     assert!(frames.iter().any(|f| matches!(f, ServerFrame::Response { id: 2, ok: true, result, .. }
                         if result["snapshot"]["info"]["id"] == s.id

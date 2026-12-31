@@ -439,7 +439,7 @@ async fn stalled_get(web: &Web, link: &Link, cookie: &str, tag: &str) -> Reader 
     assert_eq!(value("content-length").parse::<usize>().unwrap(), link.size);
     let mut prefix = [0; GIF.len()];
     reader.read_exact(&mut prefix).await.unwrap();
-    assert!(&prefix == GIF);
+    assert!(prefix == GIF);
     reader
 }
 

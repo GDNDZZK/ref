@@ -14,7 +14,7 @@ fn chunk<'a>(input: &mut &'a [u8]) -> Result<(&'a [u8], &'a [u8])> {
     let len = u32::from_le_bytes(header[4..].try_into().unwrap()) as usize;
     let data = &input[8..];
     let body = data.get(..len).ok_or(InvalidImage)?;
-    if len % 2 != 0 && data.get(len) != Some(&0) {
+    if !len.is_multiple_of(2) && data.get(len) != Some(&0) {
         return Err(InvalidImage);
     }
     *input = &data[len + len % 2..];

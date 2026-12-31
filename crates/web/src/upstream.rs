@@ -783,20 +783,19 @@ mod tests {
         let keepalive = Keepalive::new(String::new(), shutdown.clone());
 
         // An idle, already upgraded candidate must be dropped without waiting for hello.
+        let (done, waiter) = oneshot::channel();
         let attach = async {
             let endpoint = target(&b);
             let ws = web_connector().connect(&endpoint, TEST_WAIT).await.unwrap();
-            let (done, waiter) = oneshot::channel();
             let cmd = KeepaliveCmd::AttachExisting {
                 ws: Box::new(ws),
                 endpoint,
                 done,
             };
             assert!(keepalive.tx.try_send(cmd).is_ok());
-            waiter
         };
         timeout(TEST_WAIT, async {
-            let (waiter, mut idle) = tokio::join!(attach, accept_hello(&b));
+            let ((), mut idle) = tokio::join!(attach, accept_hello(&b));
             drop(waiter);
             check_disconnected(&mut idle).await;
         })

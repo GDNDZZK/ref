@@ -3499,7 +3499,7 @@ mod tests {
     async fn prompt_handoff_precedes_read() {
         let f = reload_fixture(false).await;
         let fence = f.hub.update.settle_edits().await;
-        let blocked = f.hub.update.session_edit().err().expect("handoff");
+        let Err(blocked) = f.hub.update.session_edit() else { panic!("handoff") };
         let result = handle(&f.hub, &f.conn, prompt_req(&f.a, vec![])).await;
         drop(fence);
         assert!(result.is_err_and(|e| e.message == blocked));
@@ -3514,7 +3514,7 @@ mod tests {
             .join(format!("ref-prompt-{}", crate::util::random_hex(8)));
         let root = dir.join("settings");
         assert!(std::fs::create_dir_all(&root).is_ok());
-        let root = dunce::canonicalize(root).ok().expect("settings");
+        let root = dunce::canonicalize(root).unwrap_or_else(|_| panic!("settings"));
         let mut opts = crate::HubOptions::new(dir.clone());
         opts.home = None;
         opts.config_dir = Some(root.clone());
@@ -3576,7 +3576,7 @@ mod tests {
         let mut starts = f.hub.mcp.counts()[1];
         let mut last = None;
         for i in 1..=2 {
-            let result = handle(&f.hub, &f.conn, prompt_req(&f.a, vec![])).await.ok().expect("accepted");
+            let result = handle(&f.hub, &f.conn, prompt_req(&f.a, vec![])).await.unwrap_or_else(|_| panic!("accepted"));
             let mut st = f.a.lock();
             assert!(result["queued"] == true && st.queue.len() == i
                 && result["message_id"] == st.queue.back().unwrap().id);
@@ -3610,7 +3610,7 @@ mod tests {
         let goal = ref_proto::GoalUpdate { text: Some("deny".into()), files: None };
         assert!(crate::api::attach_socket(&hub, &c, 1, attach(Some(goal))).await
             .is_err_and(|e| e.code == Some(ref_proto::ERR_READ_ONLY)));
-        let busy = hub.update.session_edit().err().expect("edit busy");
+        let Err(busy) = hub.update.session_edit() else { panic!("edit busy") };
         assert!(handle(&hub, &c, attach(None)).await.is_err_and(|e| e.message == busy));
         drop(fence);
         const MISS: &str = "Session not found or history unavailable.";
@@ -3935,7 +3935,7 @@ mod tests {
         let data = serde_json::to_vec(&crate::store::Persisted {
             info, messages, reported: false, context_notice: false, model_explicit: false,
             window_start_seq: 0, force_persist: false,
-        }).ok().expect("history fixture");
+        }).unwrap_or_else(|_| panic!("history fixture"));
         assert!(std::fs::write(legacy.join("s.json"), data).is_ok());
         let mut opts = crate::HubOptions::new(dir);
         opts.home = None;
@@ -3949,8 +3949,8 @@ mod tests {
     async fn history_attach(hub: &Arc<Hub>, conn: &Arc<Conn>) -> SessionSnapshot {
         let result = handle(hub, conn, Request::Attach {
             session_id: "s".into(), foreground: true, limit: None, goal: None,
-        }).await.ok().expect("attach");
-        serde_json::from_value(result["snapshot"].clone()).ok().expect("snapshot")
+        }).await.unwrap_or_else(|_| panic!("attach"));
+        serde_json::from_value(result["snapshot"].clone()).unwrap_or_else(|_| panic!("snapshot"))
     }
 
     #[tokio::test]
@@ -3963,9 +3963,9 @@ mod tests {
         let snap = history_attach(&hub, &conn).await;
         assert!(snap.start_seq == 3 && snap.total_messages == 4 && snap.messages.len() == 1);
         let result = messages(&hub, "s".into(), None, Some(0), Some(4), None)
-            .await.ok().expect("range");
+            .await.unwrap_or_else(|_| panic!("range"));
         let page: Vec<Message> = serde_json::from_value(result["messages"].clone())
-            .ok().expect("messages");
+            .unwrap_or_else(|_| panic!("messages"));
         assert!(page.iter().map(|m| m.id.as_str()).eq(["history-dup@0", "c", "history-dup@2", "t"]));
         for (i, body) in [(0, "old\ntext"), (2, "new")] {
             let m = &page[i];
@@ -3974,7 +3974,7 @@ mod tests {
         }
         for i in (1..4).rev() {
             let prev = messages(&hub, "s".into(), Some(page[i].id.clone()), None, None, Some(1))
-                .await.ok().expect("before");
+                .await.unwrap_or_else(|_| panic!("before"));
             assert!(prev["start_seq"] == i - 1 && prev["end_seq"] == i
                 && prev["messages"][0]["id"] == page[i - 1].id.as_str());
         }
@@ -3983,10 +3983,10 @@ mod tests {
                 Err(e) if e.code.is_none() && e.message == IMAGE_GONE));
             assert!(undo(&hub, &conn, "s".into(), Some(mid.into())).await.is_err());
         }
-        let tail = get_image(&hub, &conn, "s".into(), "t:1:0".into()).await.ok().expect("tail image");
+        let tail = get_image(&hub, &conn, "s".into(), "t:1:0".into()).await.unwrap_or_else(|_| panic!("tail image"));
         assert!(tail["image"]["data"].as_str().is_some_and(|data| !data.is_empty()));
         let _ = conn.out.drain();
-        let reply = undo(&hub, &conn, "s".into(), None).await.ok().expect("undo tail");
+        let reply = undo(&hub, &conn, "s".into(), None).await.unwrap_or_else(|_| panic!("undo tail"));
         assert!(reply["text"] == "tail" && reply["images"].as_array().is_some_and(|a| a.len() == 1));
         assert!(conn.out.drain().into_iter().any(|f| matches!(f, ref_proto::ServerFrame::Event {
             event: ref_proto::SessionEvent::Reset { start_seq: 2, total_messages: 3, messages, .. }, ..
@@ -4011,7 +4011,7 @@ mod tests {
             ]);
             assert!(hub.store.flush().is_ok());
             {
-                let db = rusqlite::Connection::open(&hub.store.path).ok().expect("fixture");
+                let db = rusqlite::Connection::open(&hub.store.path).unwrap_or_else(|_| panic!("fixture"));
                 if !indexed {
                     assert!(db.execute_batch("DROP INDEX messages_id").is_ok());
                 }
@@ -4031,16 +4031,16 @@ mod tests {
             ] {
                 assert!(matches!(before(id).await, Err(e) if e.message == MESSAGE_GONE));
             }
-            let pair = before("history-gap@5@2").await.ok().expect("pair");
+            let pair = before("history-gap@5@2").await.unwrap_or_else(|_| panic!("pair"));
             assert!(pair["start_seq"] == 3 && pair["end_seq"] == 5
                 && pair["messages"][0]["id"] == "history-dup@3");
-            let large = before("history-dup@3").await.ok().expect("oversize first row");
+            let large = before("history-dup@3").await.unwrap_or_else(|_| panic!("oversize first row"));
             assert!(large["start_seq"] == 2 && large["end_seq"] == 3
                 && large["messages"][0]["id"] == "history-dup@2@2");
-            let first = before("history-dup@2@2").await.ok().expect("first rows");
+            let first = before("history-dup@2@2").await.unwrap_or_else(|_| panic!("first rows"));
             assert!(first["start_seq"] == 0 && first["end_seq"] == 2);
             let forward = messages(&hub, "s".into(), None, Some(2), Some(6), None)
-                .await.ok().expect("forward");
+                .await.unwrap_or_else(|_| panic!("forward"));
             assert!(forward["end_seq"] == 3 && forward["messages"] == large["messages"]);
             let s = hub.session("s").expect("live");
             let mut shadow = user_message(Human, "held".into(), vec![]);
@@ -4089,7 +4089,7 @@ mod tests {
             && again.messages[0].id == "history-dup@3");
         assert!(hub.store.flush().is_ok());
         {
-            let db = rusqlite::Connection::open(&hub.store.path).ok().expect("fixture");
+            let db = rusqlite::Connection::open(&hub.store.path).unwrap_or_else(|_| panic!("fixture"));
             assert!(matches!(db.execute("DELETE FROM messages WHERE session_id='s' AND seq=1", []), Ok(1)));
         }
         // A fresh single-hit query alone would now grant the old ambiguous key.
@@ -4183,8 +4183,8 @@ mod tests {
         let image = |id: &str| Request::GetImage { session_id: "s".into(), image_id: format!("{id}:1:0") };
         let old = ask(range_req(0, 1, None)).await;
         assert!(exact_page(&old, 0, &[("p", "old", true)]));
-        let a = ask(image("p")).await.ok().expect("prefix image");
-        let b = ask(image("t")).await.ok().expect("tail image");
+        let a = ask(image("p")).await.unwrap_or_else(|_| panic!("prefix image"));
+        let b = ask(image("t")).await.unwrap_or_else(|_| panic!("tail image"));
         assert!(a["image"]["data"].as_str().is_some_and(|v| !v.is_empty())
             && b["image"]["data"].as_str().is_some_and(|v| !v.is_empty())
             && a["image"]["data"] != b["image"]["data"]);
@@ -4262,7 +4262,7 @@ mod tests {
         ]);
         assert!(hub.store.flush().is_ok());
         {
-            let db = rusqlite::Connection::open(&hub.store.path).ok().expect("fixture");
+            let db = rusqlite::Connection::open(&hub.store.path).unwrap_or_else(|_| panic!("fixture"));
             if !indexed {
                 assert!(db.execute_batch("DROP INDEX messages_id").is_ok());
             }
@@ -4291,7 +4291,7 @@ mod tests {
         for (anchor, seq, alias) in [("d", 2, "history-dup@2"), ("history-dup@2", 1, "history-dup@1"),
             ("history-dup@1", 0, "history-gap@0")]
         {
-            let v = ask(before_req(anchor, Some(1))).await.ok().expect("disk anchor");
+            let v = ask(before_req(anchor, Some(1))).await.unwrap_or_else(|_| panic!("disk anchor"));
             assert!(v["start_seq"] == seq && v["end_seq"] == seq + 1 && v["messages"][0]["id"] == alias);
         }
         assert!(page_gone(&ask(before_req("history-gap@2", None)).await));
@@ -4368,8 +4368,8 @@ mod tests {
             st.messages.extend((0..1001).map(|i| text_row(&format!("n{i}"), "short")));
         }
         for (limit, count) in [(Some(0), 1), (Some(1), 1), (None, 100), (Some(u32::MAX), 1000)] {
-            let next = handle(&hub, &conn, range_req(3, u64::MAX, limit)).await.ok().expect("forward");
-            let prev = handle(&hub, &conn, before_req("n1000", limit)).await.ok().expect("backward");
+            let next = handle(&hub, &conn, range_req(3, u64::MAX, limit)).await.unwrap_or_else(|_| panic!("forward"));
+            let prev = handle(&hub, &conn, before_req("n1000", limit)).await.unwrap_or_else(|_| panic!("backward"));
             assert!(next["start_seq"] == 3 && next["end_seq"] == 3 + count
                 && prev["start_seq"] == 1003 - count && prev["end_seq"] == 1003);
         }
@@ -4563,7 +4563,7 @@ mod tests {
         let (h, c) = (hub.clone(), conn.clone());
         let pending = paused("undo-restored", async move { undo(&h, &c, "s".into(), None).await });
         {
-            let db = rusqlite::Connection::open(&hub.store.path).ok().expect("fixture");
+            let db = rusqlite::Connection::open(&hub.store.path).unwrap_or_else(|_| panic!("fixture"));
             assert!(matches!(db.execute("UPDATE messages SET id='t' WHERE session_id='s' AND seq=0", []), Ok(1)));
         }
         assert!(matches!(pending.finish(), Err(e) if e.message == UNDO_CHANGED && e.code.is_none()));
@@ -4601,7 +4601,7 @@ mod tests {
             // install this read's base, or call this while FirstReceived is held.
             let saved = || {
                 assert!(hub.store.flush().is_ok(), "undo FIFO");
-                let loaded = hub.store.load_for_live(&s.id).ok().expect("undo stored history");
+                let loaded = hub.store.load_for_live(&s.id).unwrap_or_else(|_| panic!("undo stored history"));
                 assert!(loaded.p.window_start_seq == 0 && loaded.dup_anchor.is_none(), "undo stored window");
                 json!(loaded.p)
             };
@@ -4711,8 +4711,8 @@ mod tests {
                 assert!(handle(&hub, &conn, close).await.is_ok()
                     && answered.seen_before(1, Instant::now() + SESSION_STOP_WAIT).await
                     && hub.session(&s.id).is_none() && matches!(events().as_slice(), [E::Closed]), "undo Close");
-                let reply = handle(&hub, &conn, attach_req(&s, true)).await.ok().expect("undo Attach");
-                let snap: SessionSnapshot = serde_json::from_value(reply["snapshot"].clone()).ok().expect("undo snapshot");
+                let reply = handle(&hub, &conn, attach_req(&s, true)).await.unwrap_or_else(|_| panic!("undo Attach"));
+                let snap: SessionSnapshot = serde_json::from_value(reply["snapshot"].clone()).unwrap_or_else(|_| panic!("undo snapshot"));
                 let new = hub.session(&s.id).expect("undo reopened");
                 assert!(!Arc::ptr_eq(&new, &s) && snap.info == new.info() && snap.info.agent == "worker"
                     && snap.start_seq == 0 && !snap.more_before && snap.total_messages == 2 && snap.queued.is_empty()
@@ -4742,11 +4742,11 @@ mod tests {
         conn.lock().hello = true;
         let path = hub.opts.data_dir.join("spec.md");
         assert!(std::fs::write(&path, "fixture").is_ok());
-        let path = dunce::canonicalize(path).ok().expect("fixture").to_string_lossy().into_owned();
+        let path = dunce::canonicalize(path).unwrap_or_else(|_| panic!("fixture")).to_string_lossy().into_owned();
         let tool: Part = serde_json::from_value(json!({
             "type": "tool", "call_id": "call", "name": "create_session", "state": "done",
             "meta": { "goal_files": [path] }, "images": [{ "mime": "image/png", "data": "AQ==" }]
-        })).ok().expect("tool");
+        })).unwrap_or_else(|_| panic!("tool"));
         let mut m = crate::session::new_message(Role::Assistant, MessageSource::Human, vec![tool]);
         m.id = "answer".into();
         s.lock().messages.push(m.clone());

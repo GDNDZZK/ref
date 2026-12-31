@@ -570,7 +570,7 @@ const SESSION_BUSY: &str = "Session changed or busy. Please retry.";
 pub(crate) const LOAD_UNAVAILABLE: &str = "Session not found or history unavailable.";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SidIntent { Close, Delete, Pin, Stash, Restore }
+pub(crate) enum SidIntent { Close, Delete, Pin, #[cfg(test)] Stash, Restore }
 
 /// A try-reservation, not a lock guard. Share the lease itself if work can
 /// outlive its requester; never drop the last owner under `sessions`.
@@ -920,6 +920,7 @@ impl Hub {
     }
 
     /// Take before the first live lookup, not after reading the database.
+    #[cfg(test)]
     pub(crate) fn load_epoch(&self) -> Arc<()> {
         lock(&self.sessions).epoch.clone()
     }
@@ -1024,10 +1025,6 @@ impl Hub {
         std::ptr::eq(self, &*owner.hub) && lock(&self.sessions).owns(owner)
     }
 
-    pub(crate) fn stash_busy(&self, sid: &str) -> bool {
-        matches!(lock(&self.sessions).intents.get(sid), Some((SidIntent::Stash | SidIntent::Restore, _)))
-    }
-
     pub(crate) fn begin_delete(self: &Arc<Self>, sid: &str) -> Result<DeleteLease, String> {
         self.begin_sid(sid, SidIntent::Delete)
     }
@@ -1084,7 +1081,13 @@ impl Hub {
     pub(crate) fn retire_locked(
         &self, s: &Arc<Session>, owner: &Arc<SidLease>, batch: &mut CloseBatch<'_>,
     ) -> Result<(), String> {
-        if !matches!(owner.kind, SidIntent::Close | SidIntent::Delete | SidIntent::Stash)
+        let retires_session = match owner.kind {
+            SidIntent::Close | SidIntent::Delete => true,
+            #[cfg(test)]
+            SidIntent::Stash => true,
+            SidIntent::Pin | SidIntent::Restore => false,
+        };
+        if !retires_session
             || !self.loadable_for(&s.id, Some(owner))?.is_some_and(|now| Arc::ptr_eq(&now, s))
         {
             return Err(SESSION_BUSY.into());
@@ -1553,7 +1556,7 @@ pub(crate) mod tests {
     }
 
     fn ticket(hub: &Arc<Hub>, id: &str) -> LoadTicket {
-        hub.load_ticket(id).ok().expect("ticket")
+        hub.load_ticket(id).unwrap_or_else(|_| panic!("ticket"))
     }
 
     #[tokio::test]
@@ -1646,7 +1649,7 @@ pub(crate) mod tests {
             info.id = "replacement".into();
             let candidate = Session::new(info, vec![], Default::default(), false, false);
             let old = ticket(&hub, &candidate.id);
-            drop(hub.begin_sid(&candidate.id, kind).ok().expect("reserve"));
+            drop(hub.begin_sid(&candidate.id, kind).unwrap_or_else(|_| panic!("reserve")));
             let fresh = ticket(&hub, &candidate.id);
             let peer = ticket(&hub, &candidate.id);
             drop((old, peer));

@@ -748,6 +748,7 @@ pub(crate) fn finish_close_owned(
 ) -> Result<(), String> {
     let prepared = match owner.kind {
         SidIntent::Close | SidIntent::Delete => st.closed && st.info.closed_at == Some(at),
+        #[cfg(test)]
         SidIntent::Stash => !st.closed,
         _ => false,
     };
@@ -1333,7 +1334,7 @@ pub(crate) mod tests {
                 ServerFrame::Event { .. } | ServerFrame::Response { .. })));
         }
         assert!(hub.store.flush().is_ok());
-        let saved = hub.store.load(&x.id).ok().expect("history");
+        let saved = hub.store.load(&x.id).unwrap_or_else(|_| panic!("history"));
         let st = x.lock();
         assert!(saved.info.closed_at.is_some() && saved.info.closed_at == st.info.closed_at);
         assert!(saved.info.goal.is_none() && saved.messages.len() == 1 && saved.messages[0].raw_text() == "keep");
@@ -1697,7 +1698,7 @@ pub(crate) mod tests {
             self.owner.verify().expect("fixture identity");
             assert!(!self.owner.busy.swap(true, SeqCst), "fixture connection busy");
             rusqlite::Connection::open_with_flags(&self.store.path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
-                .ok().expect("fixture connection")
+                .unwrap_or_else(|_| panic!("fixture connection"))
         }
 
         // Leave busy set on a failed/unobserved close, even if rusqlite retries on Drop.
@@ -1731,8 +1732,8 @@ pub(crate) mod tests {
         assert!(owner.ready && !owner.spent && owner.watch.is_none(), "fixture stage");
         owner.verify().expect("fixture identity");
         check_tree(&owner.path, owner.parent.id().0).expect("fixture contents");
-        for entry in fs::read_dir(&owner.path).ok().expect("fixture contents") {
-            let entry = entry.ok().expect("fixture entry");
+        for entry in fs::read_dir(&owner.path).unwrap_or_else(|_| panic!("fixture contents")) {
+            let entry = entry.unwrap_or_else(|_| panic!("fixture entry"));
             assert!(entry.file_name() == ".attachments.lock"
                 && fs::read_dir(entry.path()).is_ok_and(|mut dir| dir.next().is_none()),
                 "unexpected fixture contents");
@@ -1794,7 +1795,7 @@ pub(crate) mod tests {
     #[cfg(unix)]
     fn entry_id(path: &Path) -> (u64, u64) {
         use std::os::unix::fs::MetadataExt;
-        let meta = path.symlink_metadata().ok().expect("entry identity");
+        let meta = path.symlink_metadata().unwrap_or_else(|_| panic!("entry identity"));
         (meta.dev(), meta.ino())
     }
 
@@ -1859,7 +1860,7 @@ pub(crate) mod tests {
             let (a, b) = std::thread::scope(|scope| {
                 let thread = scope.spawn(|| claim(&names[5]));
                 let b = claim(&names[5]);
-                (thread.join().ok().expect("claim worker"), b)
+                (thread.join().unwrap_or_else(|_| panic!("claim worker")), b)
             });
             let mut winner = match (a, b) {
                 (Ok(w), Err(CleanupFault::Collision)) | (Err(CleanupFault::Collision), Ok(w)) => w,
@@ -1998,7 +1999,7 @@ pub(crate) mod tests {
         drop(tx);
         assert!(receive_before(&rx, Instant::now() + SESSION_STOP_WAIT).is_err());
 
-        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().ok().expect("runtime");
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap_or_else(|_| panic!("runtime"));
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| rt.block_on(async {
             let outer = container();
             let child = claim_leaf(outer.leaf.as_ref().unwrap(), &outer.path, Family::Ops, &"b".repeat(32)).unwrap();
@@ -2148,7 +2149,7 @@ pub(crate) mod tests {
         let pending = PendingDb { hub, db: Some(hub.connect()) };
         let db = pending.db.as_ref().expect("switch reader");
         assert!(db.busy_timeout(Duration::from_millis(500)).is_ok(), "switch busy limit");
-        let tx = db.unchecked_transaction().ok().expect("switch read begin");
+        let tx = db.unchecked_transaction().unwrap_or_else(|_| panic!("switch read begin"));
         let rows = disk(&tx, sid);
         assert!(tx.commit().is_ok(), "switch read commit");
         rows
@@ -2197,9 +2198,9 @@ pub(crate) mod tests {
         hub: &FixtureHub, conn: &Arc<Conn>, original: &Arc<Session>, want: &Frozen,
     ) -> Arc<Session> {
         use serde_json::json;
-        let reply = crate::api::handle(hub, conn, attach_req(original, true)).await.ok().expect("switch Attach");
+        let reply = crate::api::handle(hub, conn, attach_req(original, true)).await.unwrap_or_else(|_| panic!("switch Attach"));
         let snap: ref_proto::SessionSnapshot = serde_json::from_value(reply["snapshot"].clone())
-            .ok().expect("switch snapshot");
+            .unwrap_or_else(|_| panic!("switch snapshot"));
         let live = hub.session(&original.id).expect("switch attached");
         let base = live.lock().text_base.clone();
         let actual = switch_live(hub, &live, conn, &base, &want.info.agent, false);
@@ -2219,7 +2220,7 @@ pub(crate) mod tests {
         let mut retain = RetainOnLoss { busy: &hub.owner.busy, pending: true };
         hub.owner.verify().expect("switch identity");
         assert!(hub.store.reference_lease() == Ok(!text_only), "switch lease");
-        if !text_only { drop(hub.store.attachments().ok().expect("switch depot")); }
+        if !text_only { drop(hub.store.attachments().unwrap_or_else(|_| panic!("switch depot"))); }
         assert!(switch_disk(&hub, &s.id).is_empty(), "switch unpersisted seed");
         // White-box history, not a model request. Keep fixture_with's original Human.
         let (base, seed) = {
@@ -2303,8 +2304,8 @@ pub(crate) mod tests {
             if !first && !rewrite { break; }
             let saves = [FP::LiveStart, FP::Staged, FP::Committed, FP::AfterCleanup].map(gate);
             let req = Request::SetAgent { session_id: s.id.clone(), agent: agent.into() };
-            let reply = crate::api::handle(&hub, &conn, req).await.ok()
-                .expect(if first { "switch B entry" } else { "switch C entry" });
+            let reply = crate::api::handle(&hub, &conn, req).await
+                .unwrap_or_else(|_| panic!("switch {} entry", if first { "B" } else { "C" }));
             let next = switch_live(&hub, &s, &conn, &base, agent, true);
             let info = s.info();
             assert!(reply["session"] == json!(info), "switch reply");
@@ -2443,7 +2444,7 @@ pub(crate) mod tests {
     ) -> Frozen {
         use serde_json::json;
         let req = Request::SetAgent { session_id: s.id.clone(), agent: agent.into() };
-        let reply = crate::api::handle(hub, conn, req).await.ok().expect("ordered switch entry");
+        let reply = crate::api::handle(hub, conn, req).await.unwrap_or_else(|_| panic!("ordered switch entry"));
         let next = switch_live(hub, s, conn, base, agent, true);
         let first = agent == "worker";
         check_switch_note(previous, &next, first);
@@ -2788,7 +2789,7 @@ pub(crate) mod tests {
             let n = if cut == IdleC { 1 } else { 2 };
             for (i, &agent) in ["worker", last][..n].iter().enumerate() {
                 let req = Request::SetAgent { session_id: s.id.clone(), agent: agent.into() };
-                let reply = crate::api::handle(&hub, &conn, req).await.ok().expect("delivery busy switch");
+                let reply = crate::api::handle(&hub, &conn, req).await.unwrap_or_else(|_| panic!("delivery busy switch"));
                 let (info, draft) = capture(agent, true);
                 assert!(reply["session"] == json!(info) && info_only(&info) && info.busy_since == start.busy_since
                     && json!(draft.messages) == json!(a.messages), "delivery pending only");
@@ -2823,7 +2824,7 @@ pub(crate) mod tests {
 
             let (want, rows) = if cut == IdleC {
                 let req = Request::SetAgent { session_id: s.id.clone(), agent: "review".into() };
-                let reply = crate::api::handle(&hub, &conn, req).await.ok().expect("delivery idle switch");
+                let reply = crate::api::handle(&hub, &conn, req).await.unwrap_or_else(|_| panic!("delivery idle switch"));
                 let (info, c) = capture("review", false);
                 check_switch_note(&delivered, &c, false);
                 assert!(reply["session"] == json!(info) && matches!(switch_events(&conn, &s.id).as_slice(),
@@ -3011,7 +3012,7 @@ pub(crate) mod tests {
         pub fn baseline(&self) -> Baseline {
             assert!(self.hub.store.flush().is_ok());
             let states = [&self.peer, &self.a].map(|s| {
-                let saved = self.hub.store.exists(&s.id).then(|| self.hub.store.load(&s.id).ok().expect("saved"));
+                let saved = self.hub.store.exists(&s.id).then(|| self.hub.store.load(&s.id).unwrap_or_else(|_| panic!("saved")));
                 let st = s.lock();
                 let state = serde_json::json!([
                     saved, st.info, st.model_explicit, st.system, st.messages, st.queue,
@@ -3148,7 +3149,7 @@ pub(crate) mod tests {
         assert_eq!(c.out.drain().iter().filter(|f| matches!(f, ref_proto::ServerFrame::Event {
             session_id, event: SessionEvent::Closed } if session_id == &s.id)).count(), 1);
         hub.remove_conn(c.id);
-        let saved = hub.store.load(&s.id).ok().expect("closed history");
+        let saved = hub.store.load(&s.id).unwrap_or_else(|_| panic!("closed history"));
         let st = s.lock();
         assert!(st.info.closed_at.is_some() && saved.info.closed_at == st.info.closed_at);
         assert!(!saved.messages.is_empty() && saved.messages.iter().map(|m| &m.id)
@@ -3173,7 +3174,7 @@ pub(crate) mod tests {
         cut.at(SetupPoint::Connected).await;
         let db = pending.db.as_ref().expect("fixture connection");
         assert!(matches!(db.execute("UPDATE messages SET data='{' WHERE session_id=? AND seq=0", [&old.id]), Ok(1)));
-        let s = get_or_load(&hub, &old.id).await.ok().expect("reopen");
+        let s = get_or_load(&hub, &old.id).await.unwrap_or_else(|_| panic!("reopen"));
         assert!(hub.store.flush().is_ok());
         {
             let st = s.lock();
@@ -3190,7 +3191,7 @@ pub(crate) mod tests {
             cwd: hub.opts.data_dir.to_str().expect("fixture cwd").into(),
             agent: None, model: None, name: None, unique_suffix: true, parent: None,
             must_report: false, goal: None,
-        }).await.ok().expect("create")
+        }).await.unwrap_or_else(|_| panic!("create"))
     }
 
     pub(crate) async fn history() -> (FixtureHub, Arc<Session>, Arc<Session>) {
@@ -3255,7 +3256,7 @@ pub(crate) mod tests {
     fn run_driven<F: Future<Output = ()>>(slots: usize, work: impl FnOnce(Arc<CleanupClock>) -> F) {
         let clock = Arc::new(CleanupClock::default());
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().max_blocking_threads(slots)
-            .build().ok().expect("driver runtime");
+            .build().unwrap_or_else(|_| panic!("driver runtime"));
         // Catch outside block_on as well: ordinary Runtime::drop can wait forever
         // for an already running blocking job. Shutdown itself is not a join proof.
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -3407,7 +3408,7 @@ pub(crate) mod tests {
             assert_eq!(p.count(Point::ConfigWork), 0);
             assert_eq!(p.count(Point::DbResult), 1);
             assert_eq!(p.count(Point::WorkerDone), 1);
-            check_cancelled(&hub, &x, &p, starts, &[c.clone()]);
+            check_cancelled(&hub, &x, &p, starts, std::slice::from_ref(&c));
         });
     }
 
@@ -3424,7 +3425,7 @@ pub(crate) mod tests {
                 assert!(crate::api::handle(&hub, &other, attach_req(&x, false)).await.is_ok());
                 hub.session(&x.id).expect("live")
             } else {
-                get_or_load(&hub, &x.id).await.ok().expect("ordinary")
+                get_or_load(&hub, &x.id).await.unwrap_or_else(|_| panic!("ordinary"))
             }
         });
         p.drive(&mut second, Point::ConfigWait, 1).await;
@@ -3552,7 +3553,7 @@ pub(crate) mod tests {
                 hub.session(&x.id).expect("registered attach winner")
             } else {
                 timeout(SESSION_STOP_WAIT, get_or_load(&hub, &x.id)).await
-                    .expect("ordinary timeout").ok().expect("ordinary winner")
+                    .expect("ordinary timeout").unwrap_or_else(|_| panic!("ordinary winner"))
             };
             check_winner(&winner);
             check_counts(2, 1, 0);
@@ -3579,7 +3580,7 @@ pub(crate) mod tests {
         check_counts(2, 1, usize::from(!cancel));
         check_winner(&winner);
         assert!(hub.store.flush().is_ok());
-        let saved = hub.store.load(&x.id).ok().expect("reopened history");
+        let saved = hub.store.load(&x.id).unwrap_or_else(|_| panic!("reopened history"));
         assert!(saved.info.closed_at.is_none() && winner.info().closed_at.is_none());
         assert!(saved.messages.len() == 1 && saved.messages[0].id == x.lock().messages[0].id);
         assert!(saved.messages[0].raw_text() == "keep");
@@ -3989,11 +3990,11 @@ pub(crate) mod tests {
         check();
         assert!(locked);
         close_session(&hub, &s).await;
-        let stale = hub.load_ticket(&s.id).ok().expect("ticket");
+        let stale = hub.load_ticket(&s.id).unwrap_or_else(|_| panic!("ticket"));
         let deleting = hub.begin_delete(&s.id).unwrap_or_else(|_| panic!("delete"));
         assert!(get_or_load(&hub, &s.id).await.is_err());
         assert!(hub.install_loaded(s.clone(), &stale).is_err());
-        let during = hub.load_ticket(&s.id).ok().expect("ticket");
+        let during = hub.load_ticket(&s.id).unwrap_or_else(|_| panic!("ticket"));
         drop(deleting);
         assert!(hub.install_loaded(s.clone(), &during).is_err());
         let reopened = get_or_load(&hub, &s.id).await.unwrap_or_else(|_| panic!("load"));
@@ -4068,8 +4069,8 @@ pub(crate) mod tests {
     fn message_row(seq: usize, m: &ref_proto::Message) -> Vec<rusqlite::types::Value> {
         let meta = ref_proto::compute_layout_meta(seq as u64, m);
         vec![(seq as i64).into(), m.id.clone().into(), m.time.into(),
-            serde_json::to_string(m).ok().expect("message encoding").into(),
-            serde_json::to_string(&meta).ok().expect("layout encoding").into()]
+            serde_json::to_string(m).unwrap_or_else(|_| panic!("message encoding")).into(),
+            serde_json::to_string(&meta).unwrap_or_else(|_| panic!("layout encoding")).into()]
     }
 
     fn matches_rows(actual: &[Vec<rusqlite::types::Value>], want: &Frozen) -> bool {
@@ -4081,7 +4082,7 @@ pub(crate) mod tests {
             "model_explicit":want.model_explicit});
         let V::Text(raw) = &actual[0][7] else { return false; };
         if !serde_json::from_str::<serde_json::Value>(raw).is_ok_and(|v| v == extra) { return false; }
-        if actual[0] != vec![V::Text(i.id.clone()), serde_json::to_string(i).ok().expect("info encoding").into(),
+        if actual[0] != vec![V::Text(i.id.clone()), serde_json::to_string(i).unwrap_or_else(|_| panic!("info encoding")).into(),
             i.cwd.clone().into(), i.title.clone().into(), i.name.clone().into(), i.created_at.into(),
             i.updated_at.into(), raw.clone().into(), i.parent.clone().into(), i.pinned_at.into(),
             i.closed_at.into(), V::Null] { return false; }
@@ -4317,8 +4318,8 @@ pub(crate) mod tests {
                 r.live = live.checked_duration_since(t);
                 if waiting.at() > live || live < target || live > saves[0].queued.at()
                     || saves[0].queued.at() > saves[1].queued.at() { return Err("sequence"); }
-                for i in 0..2 {
-                    let conflict = bases[i].conflicted();
+                for (i, base) in bases.iter().enumerate() {
+                    let conflict = base.conflicted();
                     r.sides[i].at_queue_conflict = Some(conflict);
                     r.record(!conflict, "queue conflict");
                 }
@@ -4738,7 +4739,7 @@ pub(crate) mod tests {
         run_driven(4, |clock| async move {
             let (mut hub, s) = fixture(false).await;
             hub.owner.clock = clock;
-            let edit = hub.update.session_edit().ok().expect("edit");
+            let edit = hub.update.session_edit().unwrap_or_else(|_| panic!("edit"));
             let start = arm(&hub.store.path, "", FP::Start);
             let settled = arm(&hub.store.path, "", FP::Settled);
             let queued = arm(&hub.store.path, &s.id, FP::CheckedQueued);
@@ -4769,7 +4770,7 @@ pub(crate) mod tests {
                 stimulus(&s.lock(), &s.id, &["keep"], &[]).expect("active seed"),
                 stimulus(&other.lock(), &other.id, &["second"], &[]).expect("active peer"),
             ];
-            let edit = hub.update.session_edit().ok().expect("edit");
+            let edit = hub.update.session_edit().unwrap_or_else(|_| panic!("edit"));
             let settled = arm(&hub.store.path, "", FP::Settled);
             hub.shutdown.cancel();
             let mut work = Box::pin(shutdown_all(&hub));
@@ -4819,7 +4820,7 @@ pub(crate) mod tests {
         let read = |path: &str| Request::GetGoalFile {
             session_id: s.id.clone(), message_id: mid.into(), call_id: "k".into(), path: path.into(),
         };
-        let file = crate::api::handle(hub, c, read(&paths[0])).await.ok().expect("bound file");
+        let file = crate::api::handle(hub, c, read(&paths[0])).await.unwrap_or_else(|_| panic!("bound file"));
         assert!(file["file"]["text"] == "first" && file["file"]["path"] == paths[0]);
         let other = crate::api::handle(hub, c, read(&paths[1])).await;
         assert!(matches!(other, Err(e) if e.code.is_none()
@@ -4867,14 +4868,14 @@ pub(crate) mod tests {
         let paths = [("a.md", "first"), ("b.md", "other")].map(|(name, body)| {
             let path = hub.opts.data_dir.join(name);
             assert!(fs::write(&path, body).is_ok());
-            dunce::canonicalize(path).ok().expect("private file").to_str().expect("fixture path").to_owned()
+            dunce::canonicalize(path).unwrap_or_else(|_| panic!("private file")).to_str().expect("fixture path").to_owned()
         });
         assert!(paths[0] != paths[1]);
         let part = match change {
             "goal" | "call" => serde_json::from_value(json!({
                 "type":"tool", "call_id":"k", "name":"create_session", "input":{}, "raw_input":"{}",
                 "state":"done", "output":"ok", "time":1, "time_end":2, "meta":{"goal_files":[paths[0]]}
-            })).ok().expect("completed tool"),
+            })).unwrap_or_else(|_| panic!("completed tool")),
             _ => Part::Text { text: "old".into(), time: 1 },
         };
         let mut answer = crate::session::new_message(Role::Assistant, MessageSource::Human, vec![part]);
@@ -4892,7 +4893,7 @@ pub(crate) mod tests {
         let pending = PendingDb { hub: &hub, db: Some(hub.connect()) };
         let db = pending.db.as_ref().expect("independent connection");
         let read = |sid: &str| -> Rows {
-            let tx = db.unchecked_transaction().ok().expect("read begin");
+            let tx = db.unchecked_transaction().unwrap_or_else(|_| panic!("read begin"));
             let rows = disk(&tx, sid);
             assert!(tx.commit().is_ok(), "read commit");
             rows
@@ -4901,7 +4902,7 @@ pub(crate) mod tests {
         assert!(matches_rows(&seeded, &old), "seed rows");
         let (s, before) = if reopen {
             close_history(&hub, &seed).await;
-            let live = get_or_load(&hub, &seed.id).await.ok().expect("reopen");
+            let live = get_or_load(&hub, &seed.id).await.unwrap_or_else(|_| panic!("reopen"));
             assert!(!Arc::ptr_eq(&live, &seed) && hub.store.flush().is_ok());
             let reopened = {
                 let st = live.lock();
@@ -4935,7 +4936,7 @@ pub(crate) mod tests {
                 "append" => b.parts.push(serde_json::from_value(json!({
                     "type":"tool", "call_id":"c9", "name":"bash", "input":{}, "raw_input":"{}",
                     "state":"running"
-                })).ok().expect("new tool")),
+                })).unwrap_or_else(|_| panic!("new tool"))),
                 "call" => {
                     let Part::Tool { call_id, .. } = &mut b.parts[0] else { panic!("call") };
                     *call_id = "j".into();
@@ -5061,7 +5062,7 @@ pub(crate) mod tests {
         if !success {
             assert!(!frames.iter().any(|f| matches!(f, ServerFrame::HistoryChanged {
                 change: Some(HistoryChange::Upserted { session }), .. } if session.id == s.id)));
-            let copy = crate::api::handle(&hub, &conn, attach_req(&s, true)).await.ok().expect("copy draft");
+            let copy = crate::api::handle(&hub, &conn, attach_req(&s, true)).await.unwrap_or_else(|_| panic!("copy draft"));
             assert!(connected() && copy["snapshot"]["messages"] == draft);
             assert!(hub.store.flush().is_ok() && read(&s.id) == before, "copied rows");
             if change == "goal" {
@@ -5069,7 +5070,7 @@ pub(crate) mod tests {
                 // live edit. The host removal is NOT a successful Close.
                 hub.remove_conn(conn.id);
                 assert!(hub.remove_session(&s.id).is_some_and(|old| Arc::ptr_eq(&old, &s)));
-                let reader = get_or_load(&hub, &s.id).await.ok().expect("isolated reader");
+                let reader = get_or_load(&hub, &s.id).await.unwrap_or_else(|_| panic!("isolated reader"));
                 assert!(!Arc::ptr_eq(&reader, &s) && json!(reader.lock().messages) == original);
                 let fresh = hub.add_conn();
                 fresh.lock().hello = true;

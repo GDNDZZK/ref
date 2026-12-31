@@ -1735,7 +1735,7 @@ async fn load_from_history_marks_unfinished_tools_cancelled() {
         let rows = tokio::task::spawn_blocking(move || {
             assert!(store.flush().is_ok());
             let db = rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-                .ok().expect("history reader");
+                .unwrap_or_else(|_| panic!("history reader"));
             let result = db.prepare(
                 "SELECT seq,id,time,data,layout_meta FROM messages WHERE session_id=?1 ORDER BY seq",
             ).and_then(|mut query| {
@@ -1744,8 +1744,8 @@ async fn load_from_history_marks_unfinished_tools_cancelled() {
                 })?.collect::<rusqlite::Result<Vec<HistoryRow>>>()
             });
             assert!(db.close().is_ok());
-            result.ok().expect("history rows")
-        }).await.ok().expect("history worker");
+            result.unwrap_or_else(|_| panic!("history rows"))
+        }).await.unwrap_or_else(|_| panic!("history worker"));
         assert!(rows.len() == expected.len());
         for (i, (seq, id, time, data, layout)) in rows.iter().enumerate() {
             let m = &expected[i];
@@ -1796,7 +1796,7 @@ async fn load_from_history_marks_unfinished_tools_cancelled() {
     assert!(matches!(&next.parts[..], [Part::Tool { call_id, name, state: ToolState::Running,
         output: None, time_end: None, .. }] if call_id == "c9" && name == "bash"));
     assert!(hub.remove_session(&s.id).is_some_and(|old| Arc::ptr_eq(&old, &s)));
-    let loaded = ref_server::ops::get_or_load(&hub, &s.id).await.ok().expect("reopen");
+    let loaded = ref_server::ops::get_or_load(&hub, &s.id).await.unwrap_or_else(|_| panic!("reopen"));
     assert!(!Arc::ptr_eq(&s, &loaded) && hub.session(&s.id).is_some_and(|live| Arc::ptr_eq(&live, &loaded)));
     assert!(loaded.info().live);
     assert!(matches!(
@@ -1830,7 +1830,7 @@ async fn retained_compaction_source_cannot_become_human() {
             assert!(store.flush().is_ok());
             let db = rusqlite::Connection::open_with_flags(
                 &store.path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-            ).ok().expect("source reader");
+            ).unwrap_or_else(|_| panic!("source reader"));
             let read = || -> rusqlite::Result<(Vec<SqlValue>, Vec<HistoryRow>)> {
                 let tx = db.unchecked_transaction()?;
                 let parent = tx.query_row(
@@ -1850,8 +1850,8 @@ async fn retained_compaction_source_cannot_become_human() {
             };
             let result = read();
             assert!(db.close().is_ok());
-            result.ok().expect("source rows")
-        }).await.ok().expect("source worker")
+            result.unwrap_or_else(|_| panic!("source rows"))
+        }).await.unwrap_or_else(|_| panic!("source worker"))
     }
 
     async fn conflict(c: &Conn, sid: &str, frames: &mut Vec<ServerFrame>) {
@@ -1888,7 +1888,7 @@ async fn retained_compaction_source_cannot_become_human() {
         assert!(serde_json::from_str::<Value>(data).ok() == Some(json!(original)));
         assert!(serde_json::from_str::<ref_proto::MessageLayoutMeta>(layout).ok()
             == Some(ref_proto::compute_layout_meta(0, &original)));
-        let saved = hub.store.load(&s.id).ok().expect("read source");
+        let saved = hub.store.load(&s.id).unwrap_or_else(|_| panic!("read source"));
         assert!(saved.window_start_seq == 0 && saved.info.closed_at.is_none());
         assert!(json!(saved.messages) == json!([original]));
         let mut frames = checked_drain(&conn);
@@ -1923,7 +1923,7 @@ async fn retained_compaction_source_cannot_become_human() {
         let first = tokio::time::timeout_at(d.into(), ref_server::api::handle(&hub, &conn, request)).await;
         let t1 = std::time::Instant::now();
         assert!(first.is_ok() && t0 <= t1 && t1 < d, "source close deadline");
-        let result = first.ok().expect("source close");
+        let result = first.unwrap_or_else(|_| panic!("source close"));
         if control {
             assert!(result.is_ok() && hub.session(&s.id).is_none());
             let after = image(&hub, &s).await;
@@ -2866,7 +2866,8 @@ async fn large_original_read_boundary() {
     assert!(bodies[0].to_string().contains("![image1](file:///"));
     let args = json!({"path":native.get().unwrap(), "purpose":"size boundary"});
     let replay = &non_system(&bodies[1])[1]["tool_calls"][0]["function"]["arguments"];
-    assert!(*replay == args.to_string());
+    let encoded = args.to_string();
+    assert!(replay.as_str() == Some(encoded.as_str()));
     assert!(
         tool_results(&bodies[1])[0]["content"]
             .as_str()

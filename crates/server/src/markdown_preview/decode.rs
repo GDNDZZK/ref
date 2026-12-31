@@ -333,7 +333,7 @@ fn animation_copy<'a>(
             return Err(InvalidImage);
         }
         let mut pixels = frame.into_buffer().into_raw();
-        for pixel in pixels.chunks_exact_mut(4) {
+        for pixel in pixels.as_chunks_mut::<4>().0 {
             if pixel[3] == 0 {
                 pixel[..3].fill(0);
             }

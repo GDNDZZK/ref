@@ -1255,8 +1255,7 @@ impl PortableSlot {
             if let Some(tx) = &tx && tx.send(event).is_err() { lost.set(true); }
         };
         #[cfg(test)]
-        let witness: Option<&dyn Fn((u64, u64), &Result<(), std::fs::TryLockError>, bool)> =
-            if tx.is_some() { Some(&report) } else { None };
+        let witness = tx.is_some().then_some(&report as &dyn Fn(_, &_, _));
         let held = dir.slot_lock(#[cfg(test)] witness);
         #[cfg(test)]
         if let Some(step) = step {
@@ -2439,18 +2438,18 @@ mod tests {
             std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
             assert!(builder.create(&dir).is_ok() && builder.create(dir.join("data")).is_ok());
             // Check both original leaves before resolving names (including reparse points).
-            let state_id = attachments::state_dir(&dir).ok().expect("private state").id();
+            let state_id = attachments::state_dir(&dir).unwrap_or_else(|_| panic!("private state")).id();
             let raw = dir.join("data");
-            let data_id = attachments::state_dir(&raw).ok().expect("private data").id();
-            let dir = dunce::canonicalize(&dir).ok().expect("canonical state");
-            let data = dunce::canonicalize(&raw).ok().expect("canonical data");
+            let data_id = attachments::state_dir(&raw).unwrap_or_else(|_| panic!("private data")).id();
+            let dir = dunce::canonicalize(&dir).unwrap_or_else(|_| panic!("canonical state"));
+            let data = dunce::canonicalize(&raw).unwrap_or_else(|_| panic!("canonical data"));
             assert!(data.is_absolute() && data.is_dir() && data.to_str().is_some_and(|s|
                 Path::new(s).as_os_str() == data.as_os_str()), "data spelling");
             assert!(data.as_os_str() == dir.join("data").as_os_str() && state_id.0 == data_id.0
-                && attachments::state_dir(&dir).ok().expect("state").id() == state_id
-                && attachments::state_dir(&data).ok().expect("data").id() == data_id, "private identity");
+                && attachments::state_dir(&dir).unwrap_or_else(|_| panic!("state")).id() == state_id
+                && attachments::state_dir(&data).unwrap_or_else(|_| panic!("data")).id() == data_id, "private identity");
             assert!(builder.create(dir.join(".git")).is_ok(), "fallback boundary");
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.ok().expect("loopback");
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap_or_else(|_| panic!("loopback"));
             let mut config = Config {
                 default_agent: "build".into(), model: ref_proto::ModelRef::parse("mock/m"),
                 project_root: Some(data), proxy: ref_config::ProxyConfig::Direct,
@@ -2461,7 +2460,7 @@ mod tests {
             });
             let mut provider = ProviderConfig {
                 id: "mock".into(), name: "Mock".into(), api: Some("chat".into()),
-                base_url: Some(format!("http://{}", listener.local_addr().ok().expect("address"))),
+                base_url: Some(format!("http://{}", listener.local_addr().unwrap_or_else(|_| panic!("address")))),
                 api_key: Some("test".into()), proxy: ref_config::ProxyConfig::Direct, ..Default::default()
             };
             provider.models.insert("m".into(), ModelConfig {
@@ -2474,7 +2473,7 @@ mod tests {
             let connections = accepted.clone();
             let model = tokio::spawn(async move {
                 loop {
-                    let (mut stream, _) = listener.accept().await.ok().expect("accept");
+                    let (mut stream, _) = listener.accept().await.unwrap_or_else(|_| panic!("accept"));
                     connections.fetch_add(1, Ordering::SeqCst);
                     let mut bytes = Vec::new();
                     let end = loop {
@@ -2482,7 +2481,7 @@ mod tests {
                         if let Some(i) = bytes.windows(4).position(|w| w == b"\r\n\r\n") { break i + 4; }
                     };
                     assert!(end <= 65536, "header size");
-                    let mut lines = std::str::from_utf8(&bytes[..end - 4]).ok().expect("headers").split("\r\n");
+                    let mut lines = std::str::from_utf8(&bytes[..end - 4]).unwrap_or_else(|_| panic!("headers")).split("\r\n");
                     assert!(lines.next() == Some("POST /chat/completions HTTP/1.1"), "chat route");
                     let mut len = None;
                     let mut sid = None;
@@ -2491,7 +2490,7 @@ mod tests {
                         let value = value.trim_matches([' ', '\t']);
                         if name.eq_ignore_ascii_case("content-length") {
                             assert!(len.is_none(), "duplicate length");
-                            len = Some(value.parse::<usize>().ok().expect("length"));
+                            len = Some(value.parse::<usize>().unwrap_or_else(|_| panic!("length")));
                         } else if name.eq_ignore_ascii_case("x-session-id") {
                             assert!(sid.is_none() && crate::store::valid_id(value), "session header");
                             sid = Some(value.to_owned());
@@ -2503,7 +2502,7 @@ mod tests {
                     let read = bytes.len();
                     bytes.resize(end + len, 0);
                     assert!(stream.read_exact(&mut bytes[read..]).await.is_ok());
-                    let body: serde_json::Value = serde_json::from_slice(&bytes[end..]).ok().expect("request");
+                    let body: serde_json::Value = serde_json::from_slice(&bytes[end..]).unwrap_or_else(|_| panic!("request"));
                     assert!(body["messages"].is_array() && body["model"] == "m");
                     let observation = tx.as_ref().map(|_| (sid.clone(), pt_wire(&body)));
                     let reply = concat!(
@@ -2525,7 +2524,7 @@ mod tests {
 
         fn open(&self, mode: &str) -> (Arc<Hub>, w3_db::Watch) {
             let data = self.config.project_root.clone().expect("pinned root");
-            assert!(attachments::state_dir(&data).ok().expect("reopen data").id() == self.data_id
+            assert!(attachments::state_dir(&data).unwrap_or_else(|_| panic!("reopen data")).id() == self.data_id
                 && dunce::canonicalize(&data).is_ok_and(|p| p.as_os_str() == data.as_os_str()), "data drift");
             let mut opts = crate::HubOptions::new(data.clone());
             opts.is_mock = true;
@@ -2549,7 +2548,7 @@ mod tests {
             if mode == "degraded" { assert!(std::fs::rename(&marker, &hidden).is_ok()); }
             let _lease = (mode == "text").then(|| {
                 let f = std::fs::OpenOptions::new().read(true).write(true).open(data.join(".attachments.lock"))
-                    .ok().expect("lease");
+                    .unwrap_or_else(|_| panic!("lease"));
                 assert!(f.try_lock().is_ok());
                 f
             });
@@ -2687,23 +2686,23 @@ mod tests {
 
     fn snapshot_at(path: &Path, data: &Path, sid: &str, rows: &[Message], bad_first: bool) {
         let db = rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-            .ok().expect("reader");
-        let tx = db.unchecked_transaction().ok().expect("snapshot");
+            .unwrap_or_else(|_| panic!("reader"));
+        let tx = db.unchecked_transaction().unwrap_or_else(|_| panic!("snapshot"));
         let (info, cwd): (String, String) = tx.query_row(
             "SELECT info,cwd FROM sessions WHERE id=?1 AND closed_at IS NULL",
-            [sid], |r| Ok((r.get(0)?, r.get(1)?))).ok().expect("parent");
+            [sid], |r| Ok((r.get(0)?, r.get(1)?))).unwrap_or_else(|_| panic!("parent"));
         assert!(Path::new(&cwd).as_os_str() == data.as_os_str()
             && serde_json::from_str::<SessionInfo>(&info).is_ok_and(|i|
                 i.id == sid && i.title == "fixed" && i.cwd == cwd), "parent route");
         let mut stmt = tx.prepare("SELECT seq,id,time,data,layout_meta FROM messages WHERE session_id=?1 ORDER BY seq")
-            .ok().expect("rows");
-        let mut actual = stmt.query([sid]).ok().expect("query");
+            .unwrap_or_else(|_| panic!("rows"));
+        let mut actual = stmt.query([sid]).unwrap_or_else(|_| panic!("query"));
         for (i, m) in rows.iter().enumerate() {
             let row = actual.next().ok().flatten().expect("missing row");
             assert!(row.get::<_, u64>(0).ok() == Some(i as u64)
                 && row.get::<_, String>(1).is_ok_and(|v| v == m.id) && row.get::<_, i64>(2).ok() == Some(m.time));
-            let data: String = row.get(3).ok().expect("body");
-            let layout: String = row.get(4).ok().expect("layout");
+            let data: String = row.get(3).unwrap_or_else(|_| panic!("body"));
+            let layout: String = row.get(4).unwrap_or_else(|_| panic!("layout"));
             assert!(serde_json::from_str::<ref_proto::MessageLayoutMeta>(&layout).ok()
                 == Some(ref_proto::compute_layout_meta(i as u64, m)));
             if bad_first && i == 0 { assert!(data == "{"); }
@@ -2717,13 +2716,13 @@ mod tests {
 
     fn rewrite(hub: &Hub, sid: &str, rows: &[Message], reverse: bool, bad_first: bool) {
         let db = rusqlite::Connection::open_with_flags(&hub.store.path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
-            .ok().expect("independent writer");
-        let tx = db.unchecked_transaction().ok().expect("write");
+            .unwrap_or_else(|_| panic!("independent writer"));
+        let tx = db.unchecked_transaction().unwrap_or_else(|_| panic!("write"));
         assert!(tx.execute("DELETE FROM messages WHERE session_id=?1", [sid]).is_ok_and(|n| n > 0), "remove rows");
         for n in 0..rows.len() {
             let i = if reverse { rows.len() - 1 - n } else { n };
             let m = &rows[i];
-            let data = if bad_first && i == 0 { "{".into() } else { serde_json::to_string(m).ok().expect("body") };
+            let data = if bad_first && i == 0 { "{".into() } else { serde_json::to_string(m).unwrap_or_else(|_| panic!("body")) };
             let layout = ref_proto::compute_layout_meta(i as u64, m);
             assert!(matches!(tx.execute("INSERT INTO messages(session_id,seq,id,time,data,layout_meta) VALUES(?,?,?,?,?,?)",
                 rusqlite::params![sid, i as u64, m.id, m.time, data, json!(layout).to_string()]), Ok(1)), "write row");
@@ -2849,8 +2848,8 @@ mod tests {
     fn same_messages(a: &[Message], b: &[Message]) {
         assert_eq!(a.len(), b.len(), "draft length");
         for (x, y) in a.iter().zip(b) {
-            let left = serde_json::to_value(x).ok().expect("actual message");
-            let right = serde_json::to_value(y).ok().expect("expected message");
+            let left = serde_json::to_value(x).unwrap_or_else(|_| panic!("actual message"));
+            let right = serde_json::to_value(y).unwrap_or_else(|_| panic!("expected message"));
             assert!(left == right, "draft content");
         }
     }
@@ -2954,9 +2953,9 @@ mod tests {
             assert!(release.send(()).is_ok() && done.recv_timeout(WAIT).ok() == Some(true));
             (owner, evidence)
         });
-        tokio::time::timeout(WAIT, restore_after_update(hub)).await.ok().expect("restore timeout");
+        tokio::time::timeout(WAIT, restore_after_update(hub)).await.unwrap_or_else(|_| panic!("restore timeout"));
         let (owner, evidence) = tokio::time::timeout(WAIT, control).await
-            .ok().expect("control timeout").ok().expect("control");
+            .unwrap_or_else(|_| panic!("control timeout")).unwrap_or_else(|_| panic!("control"));
         if let Some(rec) = lock(&hub.update.recovery).as_ref() {
             assert!(owner.ptr_eq(&Arc::downgrade(rec)), "changed recovery");
         }
@@ -2993,7 +2992,7 @@ mod tests {
             assert!(hits(hub, Step::BeforeDispatch(i)) == 0);
         }
         let dir = hub.opts.state_dir.as_deref().expect("state");
-        assert!(!dir.join(RESUME_FILE).try_exists().ok().expect("slot"));
+        assert!(!dir.join(RESUME_FILE).try_exists().unwrap_or_else(|_| panic!("slot")));
         let trace = lock(&hub.update.claim_step.3).len();
         let issued = calls(hub, IoPoint::BeforeCall);
         let expected: &[SlotOp] = if result.is_some() {
@@ -3005,7 +3004,7 @@ mod tests {
         assert!(Arc::ptr_eq(&rec, &material(hub, r, result)) && lock(&hub.update.claim_step.3).len() == trace);
         let old = json!({"sessions":[{"id":r.sessions[0].id}]});
         publish_raw(dir, "last-open.json", &old);
-        let parent = attachments::state_dir(dir).ok().expect("last-open root");
+        let parent = attachments::state_dir(dir).unwrap_or_else(|_| panic!("last-open root"));
         let original = object(&parent, "last-open.json").ok().flatten().expect("last-open");
         crate::last_open::start(hub).await;
         hub.last_open.send_with_offer(|offer| assert!(offer.is_none()));
@@ -3077,7 +3076,7 @@ mod tests {
                 rewrite(&old, &s.id, &rows, reverse, false);
                 close_generation(old, watch).await;
                 let (hub, watch) = lab.open(mode);
-                let live = crate::ops::get_or_load(&hub, &s.id).await.ok().expect("cold");
+                let live = crate::ops::get_or_load(&hub, &s.id).await.unwrap_or_else(|_| panic!("cold"));
                 let winner = resident(&hub, &s.id, &rows, 3);
                 assert!(Arc::ptr_eq(&winner, &live));
                 let original = freeze(&hub, &live);
@@ -3390,7 +3389,7 @@ mod tests {
         let rows = [(a.clone(), before.clone()), (b.clone(), delivered.clone())];
         tokio::task::spawn_blocking(move || {
             for (sid, rows) in rows { snapshot(&reader, &sid, &rows, false); }
-        }).await.ok().expect("held snapshot");
+        }).await.unwrap_or_else(|_| panic!("held snapshot"));
         gates.held(&stop);
         let early_pair = hits(&hub, Step::BeforeDispatch(0)) != 0 || hits(&hub, Step::BeforeDispatch(1)) != 0;
         assert!(!restore.is_finished() && !early_pair && hits(&hub, Step::Retiring) == 0);
@@ -3468,12 +3467,12 @@ mod tests {
         // Classify the physical caller independently of the conflict flag.
         // Both full snapshots below must then agree with the entire history.
         let db_read = rusqlite::Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-            .ok().expect("terminal reader");
+            .unwrap_or_else(|_| panic!("terminal reader"));
         let raw: String = db_read.query_row(
             "SELECT data FROM messages WHERE session_id=?1 AND seq=2 AND id='p'",
-            [&a], |row| row.get(0)).ok().expect("terminal row");
+            [&a], |row| row.get(0)).unwrap_or_else(|_| panic!("terminal row"));
         assert!(db_read.close().is_ok());
-        let saved: serde_json::Value = serde_json::from_str(&raw).ok().expect("terminal data");
+        let saved: serde_json::Value = serde_json::from_str(&raw).unwrap_or_else(|_| panic!("terminal data"));
         let disk_cancelled = saved["parts"][0]["state"] == json!(ToolState::Cancelled);
         let disk_matches_part = saved == json!(settled[2]);
         assert!(disk_cancelled != disk_matches_part && disk_cancelled == caller_conflict);
@@ -3845,9 +3844,9 @@ mod tests {
                         let (hub, watch) = lab.open(mode);
                         restore_after_update(&hub).await;
                         assert!(hub.sessions().is_empty() && hits(&hub, Step::WindowTaken) == 0);
-                        let live = crate::ops::get_or_load(&hub, &s.id).await.ok().expect("reload");
+                        let live = crate::ops::get_or_load(&hub, &s.id).await.unwrap_or_else(|_| panic!("reload"));
                         assert!(live.lock().queue.is_empty());
-                        let saved = hub.store.load(&s.id).ok().expect("history");
+                        let saved = hub.store.load(&s.id).unwrap_or_else(|_| panic!("history"));
                         for id in ["a", "b"] { assert!(saved.messages.iter().filter(|m| m.id == id).count() == 1); }
                         close_generation(hub, watch).await;
                     }
@@ -3880,14 +3879,14 @@ mod tests {
         // before lookup, so isolate the existing resident predicate as well.
         let lab = Lab::new().await;
         let (old, watch) = lab.open("shared");
-        let img = old.store.attachments().ok().expect("depot").publish(attachments::tests::picture()).ok().expect("image");
+        let img = old.store.attachments().unwrap_or_else(|_| panic!("depot")).publish(attachments::tests::picture()).unwrap_or_else(|_| panic!("image"));
         let frozen = user_message(MessageSource::Human, "image".into(), vec![img]);
         let q = text("q");
         let rows = history_tail(&[frozen.clone(), q.clone()]);
         let s = seed(&old, &rows).await;
         close_generation(old, watch).await;
         let (hub, watch) = lab.open("text");
-        let live = crate::ops::get_or_load(&hub, &s.id).await.ok().expect("projection");
+        let live = crate::ops::get_or_load(&hub, &s.id).await.unwrap_or_else(|_| panic!("projection"));
         {
             let st = live.lock();
             assert!(st.window_start_seq == 1 && st.text_base.floor() == 3 && st.writable_from() == Some(2));
@@ -3903,30 +3902,30 @@ mod tests {
     }
 
     fn pin(hub: &Hub, r: &UpdateResume) -> Object {
-        let scope = Scope::open(hub.opts.state_dir.as_deref().unwrap(), None).ok().expect("scope");
+        let scope = Scope::open(hub.opts.state_dir.as_deref().unwrap(), None).unwrap_or_else(|_| panic!("scope"));
         assert!(attachments::verify_handoff(&hub.store, r, &scope).is_ok());
         pin_object(&hub.opts.data_dir).1
     }
 
     fn pin_object(data: &Path) -> (String, Object) {
         let path = data.join("attachments/.handoff");
-        let mut names = path.read_dir().ok().expect("pin directory");
+        let mut names = path.read_dir().unwrap_or_else(|_| panic!("pin directory"));
         let name = names.next().and_then(Result::ok).expect("pin").file_name();
         assert!(names.next().is_none());
-        let root = attachments::state_dir(&path).ok().expect("pin root");
-        let name = name.into_string().ok().expect("name");
+        let root = attachments::state_dir(&path).unwrap_or_else(|_| panic!("pin root"));
+        let name = name.into_string().unwrap_or_else(|_| panic!("name"));
         let evidence = object(&root, &name).ok().flatten().expect("pin object");
         (name, evidence)
     }
 
     fn image_slots(dir: &Path, r: &UpdateResume, result: Option<&UpdateResultFile>) -> [Option<Object>; 2] {
-        let root = attachments::state_dir(dir).ok().expect("slot root");
+        let root = attachments::state_dir(dir).unwrap_or_else(|_| panic!("slot root"));
         for name in [PENDING_FILE, CLAIMED_FILE] {
-            assert!(object(&root, name).ok().expect("fence").is_none(), "unexpected fence");
+            assert!(object(&root, name).unwrap_or_else(|_| panic!("fence")).is_none(), "unexpected fence");
         }
-        let slots = [RESUME_FILE, RESULT_FILE].map(|name| object(&root, name).ok().expect("read slot"));
-        let resume = serde_json::to_vec(r).ok().expect("encode resume");
-        let feedback = result.map(|f| serde_json::to_vec(f).ok().expect("encode result"));
+        let slots = [RESUME_FILE, RESULT_FILE].map(|name| object(&root, name).unwrap_or_else(|_| panic!("read slot")));
+        let resume = serde_json::to_vec(r).unwrap_or_else(|_| panic!("encode resume"));
+        let feedback = result.map(|f| serde_json::to_vec(f).unwrap_or_else(|_| panic!("encode result")));
         assert!(slots[0].as_ref().map(|v| &v.1) == Some(&resume)
             && slots[1].as_ref().map(|v| &v.1) == feedback.as_ref(), "published bytes");
         let now = ref_proto::now_ms();
@@ -3940,8 +3939,8 @@ mod tests {
         result: Option<&UpdateResultFile>) {
         let dir = hub.opts.state_dir.as_deref().expect("state");
         let slots = image_slots(dir, r, result);
-        let scope = Scope::open(dir, None).ok().expect("scope");
-        let lease = hub.store.reference_lease().ok().expect("lease mode");
+        let scope = Scope::open(dir, None).unwrap_or_else(|_| panic!("scope"));
+        let lease = hub.store.reference_lease().unwrap_or_else(|_| panic!("lease mode"));
         assert!(hub.store.attachments().is_err() && hub.sessions().is_empty());
         assert!(lock(&hub.update.recovery).is_none() && !hub.update.quarantined.load(Ordering::Acquire));
         check_observer(hub, c);
@@ -3977,7 +3976,7 @@ mod tests {
         let ordered = old.sessions();
         let i = usize::from(!image_first);
         let (image, plain) = (&ordered[i], &ordered[1 - i]);
-        let [stub, other] = attachments::tests::same_size_pair(&old.store.attachments().ok().expect("depot"));
+        let [stub, other] = attachments::tests::same_size_pair(&old.store.attachments().unwrap_or_else(|_| panic!("depot")));
         assert!(stub.is_stub() && other.is_stub() && stub.size == other.size && stub.id != other.id);
         let key = attachments::Key::parse(&stub).ok().flatten().expect("key");
         let mut q = user_message(MessageSource::Human, "image".into(), vec![stub]);
@@ -3986,7 +3985,7 @@ mod tests {
         image.lock().queue.push_back(q.clone());
         plain.lock().queue.push_back(plain_q.clone());
         let r = suspend_for_apply(&old, &lab.dir, "1", ref_proto::APP_VERSION, None)
-            .ok().expect("publish").commit();
+            .unwrap_or_else(|_| panic!("publish")).commit();
         assert!(r.sessions.len() == 2 && r.sessions[i].id == image.id && r.sessions[1 - i].id == plain.id);
         assert!(r.updated_from == "1" && r.updated_to == ref_proto::APP_VERSION && r.pending_update_tool.is_none());
         same_messages(&r.sessions[i].queue, std::slice::from_ref(&q));
@@ -3995,11 +3994,11 @@ mod tests {
         let result = feedback.then(|| pair(ref_proto::now_ms()).1);
         let feedback = result.as_ref();
         if let Some(f) = feedback { assert!(write_result(&lab.dir, f).is_ok()); }
-        let scope = Scope::open(&lab.dir, None).ok().expect("published scope");
+        let scope = Scope::open(&lab.dir, None).unwrap_or_else(|_| panic!("published scope"));
         let slots = image_slots(&lab.dir, &r, feedback);
         let before = pin_object(&old.opts.data_dir);
         assert!(pin(&old, &r) == before.1 && validate(&r, &scope, Some(&old.store)).is_ok());
-        assert!(old.store.attachments().ok().expect("publisher").read(&key).is_ok());
+        assert!(old.store.attachments().unwrap_or_else(|_| panic!("publisher")).read(&key).is_ok());
         for e in &r.sessions { snapshot(&old, &e.id, &rows, false); }
         close_generation(old, watch).await;
 
@@ -4017,7 +4016,7 @@ mod tests {
             // A fresh capable generation verifies the originals without claiming them.
             let (reader, watch) = lab.open("shared");
             assert!(pin(&reader, &r) == before.1 && pin_object(&reader.opts.data_dir) == before);
-            assert!(reader.store.attachments().ok().expect("reader").read(&key).is_ok());
+            assert!(reader.store.attachments().unwrap_or_else(|_| panic!("reader")).read(&key).is_ok());
             assert!(image_slots(&lab.dir, &r, feedback) == slots && reader.sessions().is_empty());
             close_generation(reader, watch).await;
             lab.finish(0).await;
@@ -4025,7 +4024,7 @@ mod tests {
         }
 
         assert!(pin(&hub, &r) == before.1);
-        assert!(hub.store.attachments().ok().expect("reader").read(&key).is_ok());
+        assert!(hub.store.attachments().unwrap_or_else(|_| panic!("reader")).read(&key).is_ok());
         assert!(load_suspended(&hub, r.sessions[i].clone()).await.is_err());
         assert!(hits(&hub, Step::WindowTaken) == 0 && hub.sessions().is_empty());
         let victim = if fault == "text" { 1 - i } else { i };
@@ -4055,7 +4054,7 @@ mod tests {
         } else {
             let mut winners = Vec::new();
             for e in &r.sessions {
-                let live = crate::ops::get_or_load(&hub, &e.id).await.ok().expect("reopen");
+                let live = crate::ops::get_or_load(&hub, &e.id).await.unwrap_or_else(|_| panic!("reopen"));
                 assert!(Arc::ptr_eq(&resident(&hub, &e.id, &rows, 1), &live));
                 winners.push(live);
             }
@@ -4091,7 +4090,7 @@ mod tests {
             assert!(hits(&hub, Step::BeforeInstall(0)) == 0);
             refused(&hub, &c, &r, feedback, &want).await;
             assert!(pin(&hub, &r) == before.1 && pin_object(&hub.opts.data_dir) == before);
-            assert!(hub.store.attachments().ok().expect("reader").read(&key).is_ok());
+            assert!(hub.store.attachments().unwrap_or_else(|_| panic!("reader")).read(&key).is_ok());
         }
         close_generation(hub, watch).await;
         if fault == "control" { lab.expect_members(&[&r.sessions[0].id, &r.sessions[1].id]).await; }
@@ -4179,7 +4178,7 @@ mod tests {
             let mut r = pair(ref_proto::now_ms()).0;
             r.sessions = vec![entry(&a, vec![text("q")]), entry(&b, vec![text("w")])];
             r.pending_update_tool = Some(pending(&a.id));
-            let scope = Scope::open(&lab.dir, None).ok().expect("scope");
+            let scope = Scope::open(&lab.dir, None).unwrap_or_else(|_| panic!("scope"));
             assert!(validate(&r, &scope, Some(&hub.store)).is_ok());
             match fault {
                 "sid" => r.sessions[1].id = a.id.clone(),
@@ -4196,7 +4195,7 @@ mod tests {
             }).await;
             assert!(!hub.update.last_open_allowed() && lock(&hub.update.recovery).is_none());
             assert!(lock(&hub.update.claim_step.3).is_empty());
-            let bytes = std::fs::read(lab.dir.join(RESUME_FILE)).ok().expect("unissued");
+            let bytes = std::fs::read(lab.dir.join(RESUME_FILE)).unwrap_or_else(|_| panic!("unissued"));
             assert!(serde_json::from_slice::<serde_json::Value>(&bytes).ok() == Some(json!(r)));
             close_generation(hub, watch).await;
             lab.finish(0).await;
@@ -4216,7 +4215,7 @@ mod tests {
         let (hub, watch) = lab.open("shared");
         let c = observer(&hub);
         hub.update.claim_step.arm(Step::PrefixWorker, || panic!("lost prefix worker"));
-        tokio::time::timeout(WAIT, restore_after_update(&hub)).await.ok().expect("restore timeout");
+        tokio::time::timeout(WAIT, restore_after_update(&hub)).await.unwrap_or_else(|_| panic!("restore timeout"));
         assert!(matches!(&lock(&hub.update.claim_step.3)[..], [
             PrefixTrace::At(Step::WindowTaken), PrefixTrace::At(Step::PrefixWorker), PrefixTrace::JoinFailed,
         ]));
@@ -4234,7 +4233,7 @@ mod tests {
         let s = seed(&hub, &[running(), text("other")]).await;
         let e = entry(&s, vec![]);
         let pt = pending(&s.id);
-        let checked = preflight_session(&hub, &e, Some(&pt)).await.ok().expect("resident");
+        let checked = preflight_session(&hub, &e, Some(&pt)).await.unwrap_or_else(|_| panic!("resident"));
         assert!(checked.caller_index == Some(0) && install_queue(&hub, &checked).is_ok());
         s.lock().messages.swap(0, 1);
         assert!(pending_matches(&s.lock(), &pt, true));
@@ -4428,13 +4427,13 @@ mod tests {
 
     impl Invitation {
         fn same_slot(&self, dir: &Path, leaf: Option<&str>) {
-            let state = attachments::state_dir(dir).ok().expect("state identity");
-            let data = attachments::state_dir(&dir.join("data")).ok().expect("data identity");
+            let state = attachments::state_dir(dir).unwrap_or_else(|_| panic!("state identity"));
+            let data = attachments::state_dir(&dir.join("data")).unwrap_or_else(|_| panic!("data identity"));
             let file = state.slot_file("update-resume.lock").ok().flatten().expect("lock file");
             assert!(state.id() == self.state && data.id() == self.data && file.test_id() == self.lock);
-            let bytes = serde_json::to_vec(&pair(self.now).0).ok().expect("encode");
+            let bytes = serde_json::to_vec(&pair(self.now).0).unwrap_or_else(|_| panic!("encode"));
             for name in [RESUME_FILE, RESULT_FILE, PENDING_FILE, CLAIMED_FILE] {
-                let actual = object(&state, name).ok().expect("slot read");
+                let actual = object(&state, name).unwrap_or_else(|_| panic!("slot read"));
                 let expected = (Some(name) == leaf).then_some((self.original, bytes.clone()));
                 assert!(actual == expected, "slot changed");
             }
@@ -4442,7 +4441,7 @@ mod tests {
         }
 
         fn same_store(&self, hub: &Hub) {
-            let saved = hub.store.load("ses_witness").ok().expect("store sentinel");
+            let saved = hub.store.load("ses_witness").unwrap_or_else(|_| panic!("store sentinel"));
             assert!(saved.info.id == "ses_witness" && saved.messages.len() == 1
                 && saved.messages[0].id == self.mid && saved.messages[0].raw_text() == "prompt"
                 && hub.sessions().is_empty(), "wrong store");
@@ -4749,16 +4748,16 @@ mod tests {
         assert!(args.len() == 4 && args[0] == "--exact" && args[1] == key && args[2] == "--skip"
             && race_suffix(nonce), "bad child arguments");
         let deadline = RaceTime::now() + WAIT;
-        let dir = std::env::current_dir().ok().expect("cwd");
+        let dir = std::env::current_dir().unwrap_or_else(|_| panic!("cwd"));
         let tmp = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap().join("target/tmp");
         let parent = dir.parent().expect("fixture");
         assert!(parent.parent() == Some(tmp.as_path()) && parent.file_name().and_then(|s| s.to_str())
             .and_then(|s| s.strip_prefix("ref-ops-")).is_some_and(race_suffix)
             && dir == parent.join(tag), "wrong fixture");
-        let root = attachments::state_dir(&dir).ok().expect("private root");
+        let root = attachments::state_dir(&dir).unwrap_or_else(|_| panic!("private root"));
         let file = root.slot_file(INVITE).ok().flatten().expect("missing invitation");
-        let record = file.read(4096).ok().expect("invitation read");
-        let invite: Invitation = serde_json::from_slice(&record).ok().expect("invitation");
+        let record = file.read(4096).unwrap_or_else(|_| panic!("invitation read"));
+        let invite: Invitation = serde_json::from_slice(&record).unwrap_or_else(|_| panic!("invitation"));
         assert!(race_suffix(&invite.answer) && (key == RACE_SMOKE) == (invite.race == Race::Smoke)
             && invite.pid != std::process::id() && root.id() == invite.state);
         let socket = timeout_at(deadline, async {
@@ -4795,8 +4794,8 @@ mod tests {
         #[cfg(unix)]
         std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
         assert!(builder.create(&dir).is_ok() && builder.create(dir.join("data")).is_ok());
-        let state = attachments::state_dir(&dir).ok().expect("private state");
-        let data = attachments::state_dir(&dir.join("data")).ok().expect("private data");
+        let state = attachments::state_dir(&dir).unwrap_or_else(|_| panic!("private state"));
+        let data = attachments::state_dir(&dir.join("data")).unwrap_or_else(|_| panic!("private data"));
         assert!(state.id().0 == data.id().0 && state.id() != data.id());
         let (hub, watch) = race_hub(&dir);
         let mid = crate::util::random_hex(32);
@@ -4805,9 +4804,9 @@ mod tests {
         assert!(hub.store.flush().is_ok());
         let now = ref_proto::now_ms();
         assert!(write_resume(&dir, &pair(now).0).is_ok());
-        let barrier = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await.ok().expect("loopback");
+        let barrier = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await.unwrap_or_else(|_| panic!("loopback"));
         let invite = Invitation {
-            race, reverse, port: barrier.local_addr().ok().expect("barrier").port(),
+            race, reverse, port: barrier.local_addr().unwrap_or_else(|_| panic!("barrier")).port(),
             pid: std::process::id(), answer: crate::util::random_hex(32), mid, now,
             state: state.id(), data: data.id(),
             lock: state.slot_file("update-resume.lock").ok().flatten().expect("lock").test_id(),
@@ -4815,13 +4814,13 @@ mod tests {
         };
         invite.same_store(&hub);
         invite.same_slot(&dir, Some(RESUME_FILE));
-        let bytes = serde_json::to_vec(&invite).ok().expect("encode");
+        let bytes = serde_json::to_vec(&invite).unwrap_or_else(|_| panic!("encode"));
         let marker = state.publish_slot(INVITE, &bytes, || state.verify()).ok().expect("invitation");
         let marker_id = marker.test_id();
         drop(marker);
         let deadline = RaceTime::now() + WAIT;
         let spawn = {
-            let mut cmd = tokio::process::Command::new(std::env::current_exe().ok().expect("test binary"));
+            let mut cmd = tokio::process::Command::new(std::env::current_exe().unwrap_or_else(|_| panic!("test binary")));
             cmd.args(["--exact", key, "--skip", &tag]).current_dir(&dir).env_clear();
             #[cfg(windows)]
             cmd.env("SystemRoot", system);
@@ -4891,7 +4890,7 @@ mod tests {
         // Teardown only, after both processes and the reopen have retired.
         // Do not depend on recursive removal clearing read-only attributes.
         invite.same_slot(&dir, (race == Race::Interrupt).then_some(CLAIMED_FILE));
-        assert!(object(&state, INVITE).ok().expect("invitation read") == Some((marker_id, bytes.clone())),
+        assert!(object(&state, INVITE).unwrap_or_else(|_| panic!("invitation read")) == Some((marker_id, bytes.clone())),
             "invitation changed");
         let clean = |name, id, bytes: &[u8]| {
             let file = state.slot_file(name).ok().flatten().expect("cleanup file");
@@ -4900,9 +4899,9 @@ mod tests {
         };
         clean(INVITE, marker_id, &bytes);
         if race == Race::Interrupt {
-            clean(CLAIMED_FILE, invite.original, &serde_json::to_vec(&pair(now).0).ok().expect("encode"));
+            clean(CLAIMED_FILE, invite.original, &serde_json::to_vec(&pair(now).0).unwrap_or_else(|_| panic!("encode")));
         }
-        assert!(object(&state, INVITE).ok().expect("invitation check").is_none());
+        assert!(object(&state, INVITE).unwrap_or_else(|_| panic!("invitation check")).is_none());
         invite.same_slot(&dir, None);
         // The fixture owner verifies the whole tree and checks removal after
         // the last handles (including Windows directory pins) have gone.

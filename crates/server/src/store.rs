@@ -458,6 +458,7 @@ impl Store {
         self.call(|r| Cmd::LoadDisplayRange(sid.into(), start, end, window, r))
     }
 
+    #[cfg(test)]
     pub(crate) fn load_message(
         &self,
         session_id: &str,
@@ -4414,7 +4415,7 @@ mod tests {
     fn legacy(dir: &Path, sid: &str, messages: Vec<Message>) {
         let source = dir.join("sessions");
         assert!(std::fs::create_dir_all(&source).is_ok());
-        let data = serde_json::to_vec(&persisted(sid, "/", 1, messages)).ok().expect("legacy data");
+        let data = serde_json::to_vec(&persisted(sid, "/", 1, messages)).unwrap_or_else(|_| panic!("legacy data"));
         assert!(std::fs::write(source.join(format!("{sid}.json")), data).is_ok());
     }
 
@@ -4443,16 +4444,16 @@ mod tests {
         for _ in 0..3 {
             let a = Store::new(dir.clone());
             assert!(a.exists("s") && dir.join("sessions.imported/s.json").is_file());
-            let all = a.load("s").ok().expect("raw history").messages;
+            let all = a.load("s").unwrap_or_else(|_| panic!("raw history")).messages;
             assert!(all.len() == 4 && all.iter().zip(&messages).all(|(m, orig)|
                 crate::session::same_handoff_message(m, orig)));
             assert!(matches!(a.load_message("other", "x"), Ok(Some(m)) if m.raw_text() == "body-0"));
             assert!(a.load_message("s", "x").is_err());
-            let strict = a.load_messages_range_strict("s", 1, 4).ok().expect("strict epoch");
+            let strict = a.load_messages_range_strict("s", 1, 4).unwrap_or_else(|_| panic!("strict epoch"));
             assert!(strict.first_summary == Some(true) && strict.writable_start == 3
                 && strict.messages.len() == 1 && strict.messages[0].id == "tail");
             assert!(strict.dup_anchor.is_some_and(|m| m.id == "history-dup@2"));
-            let page = a.load_display_range("s", 0, 3, 3).ok().expect("projected history");
+            let page = a.load_display_range("s", 0, 3, 3).unwrap_or_else(|_| panic!("projected history"));
             for i in [0, 2] {
                 assert!(page[i].id == format!("history-dup@{i}") && page[i].source == MessageSource::Reminder);
                 assert!(page[i].raw_text().contains(&messages[i].raw_text()));
@@ -4481,11 +4482,11 @@ mod tests {
         legacy(&dir, "s", messages);
         let a = Store::new(dir.clone());
         assert!(a.exists("s"));
-        let db = Connection::open(&a.path).ok().expect("open");
+        let db = Connection::open(&a.path).unwrap_or_else(|_| panic!("open"));
         assert!(db.execute_batch("UPDATE messages SET data='{' WHERE seq=0").is_ok());
         for sql in ["", "DROP INDEX messages_id"] {
             assert!(db.execute_batch(sql).is_ok());
-            let page = a.load_display_range("s", 0, 3, 8).ok().expect("page");
+            let page = a.load_display_range("s", 0, 3, 8).unwrap_or_else(|_| panic!("page"));
             assert!(page[0].id == "history-gap@0@2" && page[1].id == "history-dup@1@1"
                 && page[2].id == "history-dup@2@2");
             assert!(page[1].goal_context.is_none() && page[1].parts.iter().all(|p| matches!(p, Part::Text { .. })));
@@ -4494,7 +4495,7 @@ mod tests {
                 && !text.contains("private"));
             for (i, expected) in page.iter().enumerate() {
                 let end = i as u64 + 1;
-                let (one, s, e) = a.load_messages_before("s", end, 10, 1, 8).ok().expect("byte limit");
+                let (one, s, e) = a.load_messages_before("s", end, 10, 1, 8).unwrap_or_else(|_| panic!("byte limit"));
                 assert!(s + 1 == end && e == end && one.len() == 1 && one[0].id == expected.id);
                 assert!(a.load_message("s", &one[0].id).is_err());
             }
@@ -4517,7 +4518,7 @@ mod tests {
         legacy(&dir, "s", vec![one.clone(), one.clone(), one]);
         let a = Store::new(dir.clone());
         assert!(matches!(a.load_message("s", "absent"), Ok(None)));
-        let db = Connection::open(&a.path).ok().expect("open");
+        let db = Connection::open(&a.path).unwrap_or_else(|_| panic!("open"));
         assert!(matches!(a.load_bound("s", "x", Some(0)), Ok(None)));
         assert!(matches!(a.load_bound("s", "x", Some(1)), Ok(Some((0, _)))));
         assert!(a.load_bound("s", "x", Some(2)).is_err());
@@ -4547,7 +4548,7 @@ mod tests {
         legacy(&dir, &sid, messages);
         let a = Store::new(dir.clone());
         assert!(a.exists(&sid));
-        let db = Connection::open(&a.path).ok().expect("open");
+        let db = Connection::open(&a.path).unwrap_or_else(|_| panic!("open"));
         assert!(db.execute_batch("CREATE TEMP TABLE old AS SELECT * FROM messages; DELETE FROM messages;
             INSERT INTO messages SELECT * FROM old ORDER BY seq DESC;").is_ok());
         let check = |w, id: &str| a.check_prefix(&sid, w, vec!["free".into(), id.into()]);
@@ -4611,7 +4612,7 @@ mod tests {
         assert!(rows.len() == 3);
         verify_rows(&rows[1..2], 0, &gap.messages[..1]);
         verify_rows(&rows[2..], 2, &gap.messages[1..]);
-        let got = load("gap", None).ok().expect("gap read");
+        let got = load("gap", None).unwrap_or_else(|_| panic!("gap read"));
         assert!(got.window_start_seq == 0 && json!(got) == json!(gap));
 
         let invalid = persisted("invalid", "/", 1, vec![msg("bad@id", "old")]);
@@ -4621,7 +4622,7 @@ mod tests {
         assert!(serde_json::from_str::<SessionInfo>(raw).is_ok_and(|i| json!(i) == json!(invalid.info)));
         verify_rows(&rows[1..], 0, &invalid.messages);
         let SqlValue::Text(data) = &rows[1][3] else { panic!("invalid fixture") };
-        let decoded = serde_json::from_str::<Message>(data).ok().expect("decodable row");
+        let decoded = serde_json::from_str::<Message>(data).unwrap_or_else(|_| panic!("decodable row"));
         assert!(!valid_id(&decoded.id) && json!(decoded) == json!(invalid.messages[0]));
         let result = load("invalid", (!text_only).then(|| cached(&invalid)));
         if text_only {
@@ -4641,7 +4642,7 @@ mod tests {
         reference.id = None;
         reference.size = None;
         assert!(cached(&image).msgs != cached(&projected).msgs);
-        let got = load("image", Some(cached(&image))).ok().expect("image read");
+        let got = load("image", Some(cached(&image))).unwrap_or_else(|_| panic!("image read"));
         let want = if text_only { &projected } else { &image };
         assert!(json!(got) == json!(want));
 
@@ -4673,8 +4674,8 @@ mod tests {
             legacy(&root.dir, "invalid", vec![msg("bad@id", "old")]);
             let mut image = msg("ref", "image");
             root.run("shared", |a, _| {
-                let depot = a.attachments().ok().expect("depot");
-                let original = depot.publish(attachments::tests::picture()).ok().expect("publish");
+                let depot = a.attachments().unwrap_or_else(|_| panic!("depot"));
+                let original = depot.publish(attachments::tests::picture()).unwrap_or_else(|_| panic!("publish"));
                 assert!(original.id.is_some() && original.size.is_some() && original.data.is_empty());
                 image.parts.push(Part::Image { image: original, name: Some("name".into()) });
                 a.save(persisted("image", "/", 1, vec![image.clone()]));
@@ -4685,7 +4686,7 @@ mod tests {
                     UPDATE messages SET data='{' WHERE session_id='tolerant' AND seq=1;
                     DELETE FROM messages WHERE session_id='tolerant' AND seq=2;
                     UPDATE sessions SET info='{' WHERE id='info';").is_ok());
-                let p = a.load("tolerant").ok().expect("tolerant read");
+                let p = a.load("tolerant").unwrap_or_else(|_| panic!("tolerant read"));
                 assert!(p.window_start_seq == 0 && !p.reported && !p.model_explicit && !p.context_notice);
                 assert!(json!(p.messages) == json!([msg("x", "body-0"), msg("x", "body-3")]));
                 assert!(a.load("absent").is_err() && a.load("info").is_err());
@@ -4697,14 +4698,14 @@ mod tests {
                     image.id = None;
                     image.size = None;
                 }
-                let p = a.load("image").ok().expect("reference");
+                let p = a.load("image").unwrap_or_else(|_| panic!("reference"));
                 assert!(json!(p.messages) == json!([image]));
 
                 for (kind, sid) in &cases {
                     let old = persisted(sid, "/", 1, vec![msg("m", "old")]);
                     let mut new = persisted(sid, "/", 2, vec![msg("m", "new")]);
                     new.reported = true;
-                    let read = || a.load(sid).ok().expect("plain load");
+                    let read = || a.load(sid).unwrap_or_else(|_| panic!("plain load"));
                     assert!(json!(read()) == json!(old));
                     let (ready, paused) = mpsc::sync_channel(1);
                     let (go, resume) = mpsc::sync_channel(1);
@@ -4717,7 +4718,7 @@ mod tests {
                         let hit = paused.recv_timeout(DB_BUSY_TIMEOUT).is_ok();
                         let unused = PAUSES.lock().unwrap().remove(sid);
                         assert!(hit && unused.is_none());
-                        let tx = db.unchecked_transaction().ok().expect("writer");
+                        let tx = db.unchecked_transaction().unwrap_or_else(|_| panic!("writer"));
                         if *kind == "delete" {
                             assert!(matches!(tx.execute("DELETE FROM messages WHERE session_id=?1", [sid]), Ok(1)));
                             assert!(matches!(tx.execute("DELETE FROM sessions WHERE id=?1", [sid]), Ok(1)));
@@ -4737,7 +4738,7 @@ mod tests {
                             verify_rows(&actual[1..], 0, if *kind == "rollback" { &old.messages } else { &new.messages });
                         }
                         assert!(release.0.send(()).is_ok());
-                        pending.join().ok().expect("reader")
+                        pending.join().unwrap_or_else(|_| panic!("reader"))
                     });
                     match *kind {
                         "delete" => assert!(matches!(a.load(sid), Err(e) if e == format!("Session not found: {sid}"))),
@@ -4786,8 +4787,8 @@ mod tests {
             });
             root.run(mode, |a, db| {
                 assert!(a.load_messages_range_strict("badrepeat", 0, N + 2).is_err());
-                let LiveLoad { mut p, base, .. } = a.load_for_live("long").ok().expect("untrimmed");
-                let all = a.load_messages_range_strict("long", 0, N + 1).ok().expect("long range");
+                let LiveLoad { mut p, base, .. } = a.load_for_live("long").unwrap_or_else(|_| panic!("untrimmed"));
+                let all = a.load_messages_range_strict("long", 0, N + 1).unwrap_or_else(|_| panic!("long range"));
                 assert!(p.window_start_seq == 0 && p.messages.len() as u64 == N + 1);
                 assert!(all.writable_start == 0 && all.dup_anchor.is_none() && all.messages.len() == p.messages.len());
                 assert!(p.messages.iter().zip(&all.messages).all(|(x, y)| same(x, y)));
@@ -4797,16 +4798,16 @@ mod tests {
 
                 for &(sid, start, barrier) in &windows[..4] {
                     let w = barrier + 1;
-                    let anchor = a.load_display_range(sid, barrier, w, w).ok().expect("display").remove(0);
+                    let anchor = a.load_display_range(sid, barrier, w, w).unwrap_or_else(|_| panic!("display")).remove(0);
                     if sid == "bad" { assert!(same(&anchor, &crate::session::history_gap(barrier))); } else {
                         assert!(anchor.id == format!("history-dup@{barrier}") && anchor.raw_text().contains("barrier"));
                     }
                     let mut tail = Vec::new();
                     for target in [1, 3, 4] {
                         let end = w + tail.len() as u64;
-                        let seal = walk_rows(db, sid, start, end, |_, _, _| Ok(())).ok().expect("raw seal");
-                        let strict = a.load_messages_range_strict(sid, start, end).ok().expect("range");
-                        let LiveLoad { mut p, base, dup_anchor } = a.load_for_live(sid).ok().expect("live window");
+                        let seal = walk_rows(db, sid, start, end, |_, _, _| Ok(())).unwrap_or_else(|_| panic!("raw seal"));
+                        let strict = a.load_messages_range_strict(sid, start, end).unwrap_or_else(|_| panic!("range"));
+                        let LiveLoad { mut p, base, dup_anchor } = a.load_for_live(sid).unwrap_or_else(|_| panic!("live window"));
                         assert!(strict.seal == seal && strict.first_summary == Some(start == 1));
                         assert!(strict.writable_start == w && p.window_start_seq == w);
                         assert!(base.floor() == if mode == "text" { w } else { 0 });
@@ -4824,11 +4825,11 @@ mod tests {
             });
             root.run(mode, |a, _| {
                 for &(sid, _, barrier) in &windows[..4] {
-                    let live = a.load_for_live(sid).ok().expect("tail reopened");
+                    let live = a.load_for_live(sid).unwrap_or_else(|_| panic!("tail reopened"));
                     assert!(live.p.window_start_seq == barrier + 1 && live.p.messages.len() == 4);
                     assert!(live.p.messages.iter().enumerate().all(|(i, m)| same(m, &msg(&format!("t{i}"), "tail"))));
                     if sid != "invalid" || mode != "text" {
-                        let p = a.load(sid).ok().expect("full history");
+                        let p = a.load(sid).unwrap_or_else(|_| panic!("full history"));
                         assert!(p.messages.len() as u64 == barrier + 5 - u64::from(sid == "bad"));
                     }
                 }
@@ -4844,7 +4845,7 @@ mod tests {
                     close_history(&hub, &seed).await;
                     assert!(matches!(db.execute("UPDATE messages SET data='{' WHERE session_id=?1 AND seq=?2",
                         params![seed.id, N]), Ok(1)));
-                    let live = get_or_load(&hub, &seed.id).await.ok().expect("winner");
+                    let live = get_or_load(&hub, &seed.id).await.unwrap_or_else(|_| panic!("winner"));
                     assert!(hub.store.flush().is_ok() && crate::ops::registered(&hub, &live));
                     let st = live.lock();
                     assert!(!st.text_base.conflicted() && st.window_start_seq == N + 1 && st.history_barrier);
@@ -4876,14 +4877,14 @@ mod tests {
             legacy(&dir, "s", history(&ids, summary));
             let a = Store::new(dir.clone());
             assert!(a.exists("s"));
-            let db = Connection::open(&a.path).ok().expect("open");
+            let db = Connection::open(&a.path).unwrap_or_else(|_| panic!("open"));
             if let Some(seq) = bad {
                 assert!(db.execute("UPDATE messages SET data='{' WHERE seq=?1", [seq]).is_ok());
             }
-            let LiveLoad { p, dup_anchor, .. } = a.load_for_live("s").ok().expect("recover tail");
+            let LiveLoad { p, dup_anchor, .. } = a.load_for_live("s").unwrap_or_else(|_| panic!("recover tail"));
             assert!(dup_anchor.is_some() == (w > summary.unwrap_or(0) as u64));
             if let Some(anchor) = dup_anchor {
-                let page = a.load_display_range("s", w - 1, w, w).ok().expect("barrier page");
+                let page = a.load_display_range("s", w - 1, w, w).unwrap_or_else(|_| panic!("barrier page"));
                 assert!(crate::session::same_handoff_message(&anchor, &page[0]));
             }
             assert!(p.window_start_seq == w && p.messages.len() + w as usize == ids.len());
@@ -4899,13 +4900,13 @@ mod tests {
         let dir = tmp();
         legacy(&dir, "s", history(&["x", "c", "x", "t"], Some(1)));
         let a = Store::new(dir.clone());
-        let loaded = a.load_for_live("s").ok().expect("cross-window");
+        let loaded = a.load_for_live("s").unwrap_or_else(|_| panic!("cross-window"));
         assert!(loaded.base.id_floor() == 3 && loaded.base.ambiguous("x"));
-        let db = Connection::open(&a.path).ok().expect("open");
+        let db = Connection::open(&a.path).unwrap_or_else(|_| panic!("open"));
         let before = snapshot(&db, "s");
         a.save(persisted("s", "/", 3, vec![msg("x", "replacement")]));
         assert!(a.load_message("s", "x").is_err() && snapshot(&db, "s") == before);
-        let strict = || a.load_messages_range_strict("s", 1, 4).ok().expect("strict");
+        let strict = || a.load_messages_range_strict("s", 1, 4).unwrap_or_else(|_| panic!("strict"));
         let first = strict();
         assert!(db.execute_batch("DROP INDEX messages_id; UPDATE messages SET id='t' WHERE seq=0").is_ok());
         let second = strict();
@@ -4921,21 +4922,21 @@ mod tests {
     fn frozen_inline_and_reference_never_bind_to_each_other() {
         let (dir, seed, image) = mixed_store();
         assert!(seed.close().is_ok());
-        let db = Connection::open(&seed.path).ok().expect("open");
+        let db = Connection::open(&seed.path).unwrap_or_else(|_| panic!("open"));
         let mut old = msg("image", "inline");
         old.parts.push(Part::Image { image: attachments::tests::picture(), name: None });
-        let data = serde_json::to_string(&old).ok().expect("inline");
-        let layout = serde_json::to_string(&compute_layout_meta(0, &old)).ok().expect("layout");
+        let data = serde_json::to_string(&old).unwrap_or_else(|_| panic!("inline"));
+        let layout = serde_json::to_string(&compute_layout_meta(0, &old)).unwrap_or_else(|_| panic!("layout"));
         assert!(db.execute("UPDATE messages SET id='image',data=?1,layout_meta=?2 WHERE seq=0",
             params![data, layout]).is_ok());
         let before = snapshot(&db, "s");
         for mode in ["shared", "degraded", "text"] {
             let a = history_mode(&dir, mode);
-            let LiveLoad { mut p, base, .. } = a.load_for_live("s").ok().expect("mixed");
+            let LiveLoad { mut p, base, .. } = a.load_for_live("s").unwrap_or_else(|_| panic!("mixed"));
             assert!(p.window_start_seq == 2 && base.id_floor() == 2 && base.ambiguous("image"));
             assert!(base.floor() == if mode == "text" { 2 } else { 0 });
             assert!(a.load_message("s", "image").is_err());
-            let page = a.load_display_range("s", 0, 2, 2).ok().expect("mixed page");
+            let page = a.load_display_range("s", 0, 2, 2).unwrap_or_else(|_| panic!("mixed page"));
             assert!(page[0].raw_text().contains("inline") && page[1].raw_text().contains("keep"));
             assert!(page.iter().all(|m| m.prompt_images().is_empty()));
             p.messages.push(msg(mode, "append"));
@@ -4945,7 +4946,7 @@ mod tests {
         }
         drop(db);
         let a = Store::new(dir.clone());
-        let all = a.load("s").ok().expect("raw mixed");
+        let all = a.load("s").unwrap_or_else(|_| panic!("raw mixed"));
         assert!(all.messages[1].image("image:1:0") == Some(&image));
         assert!(a.close().is_ok() && std::fs::remove_dir_all(dir).is_ok());
     }
@@ -4969,15 +4970,15 @@ mod tests {
                 legacy(&dir, "s", history(&["x", "c", "x", "history-dup@2"], summary));
                 let seed = Store::new(dir.clone());
                 assert!(seed.exists("s") && seed.close().is_ok());
-                let db = Connection::open(&seed.path).ok().expect("open");
+                let db = Connection::open(&seed.path).unwrap_or_else(|_| panic!("open"));
                 let before = snapshot(&db, "s");
                 for round in 0..3 {
                     let a = history_mode(&dir, mode);
-                    let LiveLoad { mut p, base, dup_anchor } = a.load_for_live("s").ok().expect("load frozen");
+                    let LiveLoad { mut p, base, dup_anchor } = a.load_for_live("s").unwrap_or_else(|_| panic!("load frozen"));
                     assert!(base.id_floor() == 4 && base.ambiguous("x") && !base.ambiguous("c"));
                     assert!(dup_anchor.is_some_and(|m| m.id == "history-dup@3"));
                     assert!(p.window_start_seq == 4 && p.messages.len() == usize::from(round != 0));
-                    let page = a.load_display_range("s", 2, 3, 4).ok().expect("alias page");
+                    let page = a.load_display_range("s", 2, 3, 4).unwrap_or_else(|_| panic!("alias page"));
                     assert!(page[0].id == "history-dup@2@1" && page[0].raw_text().contains("body-2"));
                     if round == 0 {
                         for append in [Some("next"), None, Some("new")] {
@@ -5006,8 +5007,8 @@ mod tests {
             let seed = Store::new(dir.clone());
             assert!(seed.exists("s") && seed.close().is_ok());
             let a = history_mode(&dir, mode);
-            let LiveLoad { mut p, base, .. } = a.load_for_live("s").ok().expect("full tail");
-            let db = Connection::open(&a.path).ok().expect("open");
+            let LiveLoad { mut p, base, .. } = a.load_for_live("s").unwrap_or_else(|_| panic!("full tail"));
+            let db = Connection::open(&a.path).unwrap_or_else(|_| panic!("open"));
             assert!(db.execute_batch("UPDATE messages SET data=json_set(data,'$.other',1)").is_ok());
             let before = snapshot(&db, "s");
             p.messages.push(msg("b", "new"));
@@ -5028,7 +5029,7 @@ mod tests {
     impl HistoryRoot {
         fn new() -> Self {
             let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()
-                .ok().expect("history runtime");
+                .unwrap_or_else(|_| panic!("history runtime"));
             let (owner, _) = runtime.block_on(crate::ops::tests::fixture(false));
             let dir = owner.opts.data_dir.join(crate::util::random_hex(32));
             let mut builder = std::fs::DirBuilder::new();
@@ -5044,7 +5045,7 @@ mod tests {
             let mut watch = w3_db::arm(&self.dir).expect("history generation");
             let a = history_mode(&self.dir, mode);
             let db = Connection::open_with_flags(&a.path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
-                .ok().expect("history connection");
+                .unwrap_or_else(|_| panic!("history connection"));
             let outcome = catch_unwind(AssertUnwindSafe(|| test(&a, &db)));
             let closed = db.close().is_ok();
             let deadline = std::time::Instant::now() + DB_BUSY_TIMEOUT;
@@ -5071,7 +5072,7 @@ mod tests {
     }
 
     fn committed(a: &Store, db: &Connection, p: &Persisted, base: &Arc<TextBase>) {
-        let ticket = a.save_checked(p.clone(), base.clone()).ok().expect("enqueue good");
+        let ticket = a.save_checked(p.clone(), base.clone()).unwrap_or_else(|_| panic!("enqueue good"));
         assert!(ticket.wait(DB_BUSY_TIMEOUT) == Ok(SaveResult::Committed));
         let rows = snapshot(db, &p.info.id);
         assert!(rows.len() == 1 + p.window_start_seq as usize + p.messages.len());
@@ -5125,7 +5126,7 @@ mod tests {
             let mut part = json!(reasoning);
             part[key] = value;
             cases.push((finished(vec![reasoning.clone()]),
-                finished(vec![serde_json::from_value(part).ok().expect("reasoning")])));
+                finished(vec![serde_json::from_value(part).unwrap_or_else(|_| panic!("reasoning"))])));
         }
         for state in [ToolState::Done, ToolState::Error, ToolState::Denied, ToolState::Cancelled] {
             let old = tool("k", "read", state);
@@ -5137,7 +5138,7 @@ mod tests {
                 let mut part = json!(old);
                 part[key] = value;
                 cases.push((finished(vec![old.clone()]),
-                    finished(vec![serde_json::from_value(part).ok().expect("tool")])));
+                    finished(vec![serde_json::from_value(part).unwrap_or_else(|_| panic!("tool"))])));
             }
         }
         for name in ["create_session", "resume_session"] {
@@ -5203,7 +5204,7 @@ mod tests {
                 for (sid, initial, draft) in &cases {
                     let before = snapshot(db, sid);
                     verify_rows(&before[1..], 0, initial);
-                    let LiveLoad { mut p, base, .. } = a.load_for_live(sid).ok().expect("old base");
+                    let LiveLoad { mut p, base, .. } = a.load_for_live(sid).unwrap_or_else(|_| panic!("old base"));
                     let w = if initial.len() == 4 { 2 } else { 0 };
                     assert!(p.window_start_seq == w && base.id_floor() == w && !base.conflicted());
                     assert!(base.floor() == if mode == "text" { w } else { 0 });
@@ -5216,7 +5217,7 @@ mod tests {
                         if mode != "text" { expect(sid, P::AfterCleanup, None, cases.len() + 1, false); }
                         let stage = arm(&a.path, sid, P::Staged);
                         let answered = arm(&a.path, sid, P::Answered);
-                        let ticket = a.save_checked(p.clone(), base.clone()).ok().expect("enqueue draft");
+                        let ticket = a.save_checked(p.clone(), base.clone()).unwrap_or_else(|_| panic!("enqueue draft"));
                         // Don't let a waiter timeout cause the very conflict under test.
                         assert!(answered.reached(DB_BUSY_TIMEOUT));
                         let receipt = ticket.wait(DB_BUSY_TIMEOUT);
@@ -5233,7 +5234,7 @@ mod tests {
                         assert!(a.save_checked(p, base).is_err() && a.flush().is_ok());
                         assert!(answered.count() == 1 && snapshot(db, sid) == before);
                     }
-                    let LiveLoad { p, base, .. } = a.load_for_live(sid).ok().expect("fresh reader");
+                    let LiveLoad { p, base, .. } = a.load_for_live(sid).unwrap_or_else(|_| panic!("fresh reader"));
                     assert!(serde_json::json!(p.messages) == serde_json::json!(&initial[w as usize..]));
                     committed(a, db, &p, &base);
                 }
@@ -5258,7 +5259,7 @@ mod tests {
             root.run("shared", |a, _| assert!(a.exists("main")));
             let mut expected = Vec::new();
             root.run(mode, |a, db| {
-                let LiveLoad { mut p, base, .. } = a.load_for_live("main").ok().expect("open");
+                let LiveLoad { mut p, base, .. } = a.load_for_live("main").unwrap_or_else(|_| panic!("open"));
                 let save = |p: &Persisted| committed(a, db, p, &base);
                 save(&p);
                 let goal = GoalInjection { text: "goal".into(), images: vec![] };
@@ -5332,7 +5333,7 @@ mod tests {
                 save(&p);
                 expected = p.messages[1..].to_vec();
 
-                let LiveLoad { mut p, base, .. } = a.load_for_live("move").ok().expect("move");
+                let LiveLoad { mut p, base, .. } = a.load_for_live("move").unwrap_or_else(|_| panic!("move"));
                 assert!(p.window_start_seq == 2);
                 let prefix = snapshot(db, "move");
                 p.messages.remove(0);
@@ -5342,7 +5343,7 @@ mod tests {
                 assert!(snapshot(db, "move")[1..] == prefix[1..3]);
 
                 if mode != "text" {
-                    let mut edit = a.load("edit").ok().expect("editor");
+                    let mut edit = a.load("edit").unwrap_or_else(|_| panic!("editor"));
                     edit.messages[0] = finished(msg("b", "new").parts);
                     a.save(edit.clone());
                     assert!(a.flush().is_ok());
@@ -5367,7 +5368,7 @@ mod tests {
                 }
             });
             root.run(mode, |a, db| {
-                let LiveLoad { mut p, base, .. } = a.load_for_live("main").ok().expect("reopen");
+                let LiveLoad { mut p, base, .. } = a.load_for_live("main").unwrap_or_else(|_| panic!("reopen"));
                 assert!(p.window_start_seq == 1 && json!(p.messages) == json!(expected));
                 p.messages.push(msg("after", "append"));
                 committed(a, db, &p, &base);
@@ -5388,8 +5389,8 @@ mod tests {
             let seed = Store::new(dir.clone());
             assert!(seed.exists("s") && seed.close().is_ok());
             let a = history_mode(&dir, mode);
-            let db = Connection::open(&a.path).ok().expect("open");
-            let LiveLoad { mut p, base, .. } = a.load_for_live("s").ok().expect("load");
+            let db = Connection::open(&a.path).unwrap_or_else(|_| panic!("open"));
+            let LiveLoad { mut p, base, .. } = a.load_for_live("s").unwrap_or_else(|_| panic!("load"));
             let mut summary = msg("summary", "context");
             summary.source = MessageSource::Compaction;
             p.messages.insert(0, summary);
@@ -5397,7 +5398,7 @@ mod tests {
             assert!(delivered(&a, p, base).is_ok());
             let before = snapshot(&db, "s");
             for case in ["old slot", "truncated", "order", "time", "source"] {
-                let LiveLoad { mut p, base, .. } = a.load_for_live("s").ok().expect("reload");
+                let LiveLoad { mut p, base, .. } = a.load_for_live("s").unwrap_or_else(|_| panic!("reload"));
                 match case {
                     "old slot" => assert!(p.messages[1].parts.pop().is_some()),
                     "truncated" => {
@@ -5438,8 +5439,8 @@ mod tests {
                 let seed = Store::new(dir.clone());
                 assert!(seed.exists("s") && seed.close().is_ok());
                 let a = history_mode(&dir, mode);
-                let db = Connection::open(&a.path).ok().expect("open");
-                let LiveLoad { mut p, base, .. } = a.load_for_live("s").ok().expect("load frozen");
+                let db = Connection::open(&a.path).unwrap_or_else(|_| panic!("open"));
+                let LiveLoad { mut p, base, .. } = a.load_for_live("s").unwrap_or_else(|_| panic!("load frozen"));
                 p.messages.push(msg("draft", "keep"));
                 match change {
                     "window" => p.window_start_seq = 2,
@@ -5609,12 +5610,12 @@ mod tests {
         let action = if orphan { "orphan" } else { "delete" };
         let ack = dir.join("child-done");
         assert!(!ack.exists());
-        let mut child = Command::new(std::env::current_exe().ok().expect("test binary"))
+        let mut child = Command::new(std::env::current_exe().unwrap_or_else(|_| panic!("test binary")))
             .args(["--exact", "store::tests::shared_window_requires_its_physical_prefix"])
             .env_remove("REF_DUMP_REQUESTS").env("REF_TEST_WINDOW_CHILD", name)
             .env("REF_TEST_WINDOW_ACTION", action).env("REF_TEST_WINDOW_PARENT", std::process::id().to_string())
             .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
-            .spawn().ok().expect("spawn child");
+            .spawn().unwrap_or_else(|_| panic!("spawn child"));
         let end = std::time::Instant::now() + Duration::from_secs(30);
         loop {
             match child.try_wait() {
@@ -5628,7 +5629,7 @@ mod tests {
             }
         }
         assert!(std::fs::read_to_string(ack).is_ok_and(|s| s == format!("{}:{action}", child.id())));
-        let db = Connection::open(dir.join(DB_FILE)).ok().expect("db");
+        let db = Connection::open(dir.join(DB_FILE)).unwrap_or_else(|_| panic!("db"));
         assert!(!exists(&db, "s").unwrap());
         assert_eq!(snapshot(&db, "s").len(), if orphan { 3 } else { 0 });
     }
@@ -5646,7 +5647,7 @@ mod tests {
             match action.as_str() {
                 "delete" => assert!(b.delete("s").is_ok()),
                 "orphan" => {
-                    let mut db = Connection::open(&b.path).ok().expect("db");
+                    let mut db = Connection::open(&b.path).unwrap_or_else(|_| panic!("db"));
                     let tx = db.transaction().unwrap();
                     assert!(matches!(tx.execute("DELETE FROM sessions WHERE id='s'", []), Ok(1)));
                     tx.commit().unwrap();
@@ -5655,7 +5656,7 @@ mod tests {
             }
             assert!(b.close().is_ok());
             use std::io::Write;
-            let mut ack = std::fs::File::create_new(dir.join("child-done")).ok().expect("ack");
+            let mut ack = std::fs::File::create_new(dir.join("child-done")).unwrap_or_else(|_| panic!("ack"));
             assert!(write!(ack, "{}:{action}", std::process::id()).is_ok());
             return;
         }
@@ -6789,21 +6790,21 @@ mod tests {
 
         // Keep the 1500-row normal-window case above. Now isolate nearly all of
         // it and verify the same one-row tail and two strict reads without an ID index.
-        let db = Connection::open(&store.path).ok().expect("open");
+        let db = Connection::open(&store.path).unwrap_or_else(|_| panic!("open"));
         assert!(db.execute_batch("UPDATE messages SET id='dense',data=json_set(data,'$.id','dense'),
             layout_meta=json_set(layout_meta,'$.id','dense')
             WHERE session_id='ses_09999' AND seq>3500 AND seq<4999").is_ok());
         for sql in ["", "DROP INDEX messages_id"] {
             assert!(db.execute_batch(sql).is_ok());
-            let loaded = store.load_for_live("ses_09999").ok().expect("dense");
+            let loaded = store.load_for_live("ses_09999").unwrap_or_else(|_| panic!("dense"));
             assert!(loaded.base.id_floor() == 4999 && loaded.p.messages.len() == 1);
-            let read = || store.load_messages_range_strict("ses_09999", 3500, 4999).ok().expect("epoch");
+            let read = || store.load_messages_range_strict("ses_09999", 3500, 4999).unwrap_or_else(|_| panic!("epoch"));
             let first = read();
             assert!(first.writable_start == 4999 && first.seal == read().seal);
             assert!(store.load_bound("ses_09999", "dense", Some(4999)).is_err());
             for limit in [1, 1000] {
                 let (page, start, end) = store.load_messages_before("ses_09999", 4999, limit, 1 << 20, 4999)
-                    .ok().expect("dense page");
+                    .unwrap_or_else(|_| panic!("dense page"));
                 assert!(page.len() == limit && start + limit as u64 == end && end == 4999);
                 assert!(page.iter().enumerate().all(|(i, m)| m.id == format!("history-dup@{}", start + i as u64)));
             }

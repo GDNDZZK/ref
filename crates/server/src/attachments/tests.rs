@@ -32,7 +32,7 @@ pub(crate) fn same_size_pair(depot: &Depot) -> [ImageData; 2] {
 }
 
 fn fixture() -> (PathBuf, Store) {
-    let dir = fixture_temp().ok().expect("fixture temp").join(format!("ref 图片 (#%)-{}", crate::util::random_hex(16)));
+    let dir = fixture_temp().unwrap_or_else(|_| panic!("fixture temp")).join(format!("ref 图片 (#%)-{}", crate::util::random_hex(16)));
     let store = Store::new(dir.clone());
     (dir, store)
 }

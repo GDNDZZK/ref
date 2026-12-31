@@ -18,6 +18,8 @@ const SLOT_LOCK: &str = "update-resume.lock";
 pub(super) const WRITER: &str = ".attachments-write.lock";
 pub(super) type Id = (u64, u64);
 type Result<T> = std::result::Result<T, Failure>;
+#[cfg(test)]
+type LockWitness<'a> = &'a dyn Fn(Id, &std::result::Result<(), TryLockError>, bool);
 
 pub(crate) enum Issue {
     Before(Failure),
@@ -253,7 +255,7 @@ impl Dir {
 
     pub(crate) fn slot_lock(
         self: &Arc<Self>,
-        #[cfg(test)] witness: Option<&dyn Fn(Id, &std::result::Result<(), TryLockError>, bool)>,
+        #[cfg(test)] witness: Option<LockWitness<'_>>,
     ) -> Result<Entry> {
         lock_inner(self, SLOT_LOCK, true, #[cfg(test)] witness)
     }
@@ -497,7 +499,7 @@ pub(super) fn lock(data: &Arc<Dir>, name: &str, exclusive: bool) -> Result<Entry
 
 fn lock_inner(
     data: &Arc<Dir>, name: &str, exclusive: bool,
-    #[cfg(test)] witness: Option<&dyn Fn(Id, &std::result::Result<(), TryLockError>, bool)>,
+    #[cfg(test)] witness: Option<LockWitness<'_>>,
 ) -> Result<Entry> {
     require(matches!(name, LEASE | WRITER | SLOT_LOCK))?;
     let entry = match data.entry(name, Kind::Private, false) {
