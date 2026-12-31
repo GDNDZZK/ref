@@ -2192,7 +2192,7 @@ async fn unsafe_effective_never_loaded() {
             )
             .unwrap();
         }
-        let cfg = home.join("xdg/ref");
+        let cfg = home.join("xdg").join("ref");
         let path = cfg.join("ref.jsonc");
         let srv = start_http_server(Arc::new(|_| {
             MockResp::ok_json(r#"{"model":"p/b"}"#.into(), None, None)
@@ -2204,6 +2204,14 @@ async fn unsafe_effective_never_loaded() {
         opts.server_cwd = Some(home.clone());
         let hub = ref_server::Hub::new(opts);
         let conn = client(&hub);
+        let checked = async |step: &'static str, req| {
+            ref_server::api::handle(&hub, &conn, req)
+                .await
+                .unwrap_or_else(|err| {
+                    let hits = srv.hits.load(Ordering::SeqCst);
+                    panic!("explicit layer: step={step} code={:?} hits={hits}", err.code);
+                })
+        };
         let team = json!({
             "proxy":"direct", "update":{"check":"off"}, "model":"p/a",
             "mcp":{"idle":{"command":["unused"],"enabled":false}},
@@ -2216,12 +2224,12 @@ async fn unsafe_effective_never_loaded() {
             release_ids: vec![],
             cwd: None,
         };
-        let _ = call(&hub, &conn, save_team).await;
+        let _ = checked("save", save_team).await;
         let select = Request::SelectConfigFile {
             file: TEAM.into(),
             cwd: None,
         };
-        let _ = call(&hub, &conn, select).await;
+        let _ = checked("select", select).await;
         // A reserved explicit name cannot have a successful checked load.
         // Only this negative control needs its old session before binding.
         let early = if case == "reserved" {
@@ -2229,7 +2237,7 @@ async fn unsafe_effective_never_loaded() {
         } else {
             None
         };
-        let created = info(call(&hub, &conn, create_at(&srv.base, "ref.jsonc")).await);
+        let created = info(checked("create", create_at(&srv.base, "ref.jsonc")).await);
         assert_eq!(
             created.subscription_edits.unwrap().status,
             EditStatus::Ready
@@ -2362,14 +2370,14 @@ async fn unsafe_effective_never_loaded() {
             // Drift of an idle subscription must not suppress an unrelated
             // explicit override or expose the idle expansion to the loader.
             fs::write(&path, substitute).unwrap();
-            let _ = call(&hub, &conn, Request::ReloadConfig { cwd: None }).await;
+            let _ = checked("plain-reload", Request::ReloadConfig { cwd: None }).await;
             let frames = conn.out.drain();
             assert!(
                 frames
                     .iter()
                     .any(|f| matches!(f, ServerFrame::ConfigChanged { .. }))
             );
-            let status = call(&hub, &conn, Request::McpStatus { cwd: None }).await;
+            let status = checked("status", Request::McpStatus { cwd: None }).await;
             assert_eq!(status["servers"], json!(mcp));
             assert_eq!(live.lock().cfg.model.as_ref().unwrap().key(), model);
             assert_eq!(live.info().model.key(), model);
@@ -2386,7 +2394,7 @@ async fn unsafe_effective_never_loaded() {
                     denied().await;
                 } else {
                     assert_eq!(case, "control");
-                    let _ = call(&hub, &conn, Request::ReloadConfig { cwd: None }).await;
+                    let _ = checked("control-reload", Request::ReloadConfig { cwd: None }).await;
                     #[cfg(target_os = "linux")]
                     check_note(&watch, false);
                 }
