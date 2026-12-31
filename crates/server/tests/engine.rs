@@ -5538,7 +5538,7 @@ fn frames_ok(frames: &[ServerFrame], stream: F2Stream, case: &F2Case<'_>) -> boo
                 };
                 if history_seen
                     || stream == Readback(Reattached)
-                    || (stream == Readback(OldAttached) && !closed)
+                    || closed
                     || !final_info(session)
                     || session.live
                     || session.attached != 0
@@ -5621,7 +5621,7 @@ async fn reopen_f2(
     history: &F2History<'_>,
 ) {
     check_reopen(hub, s, case.end, case.needles, Some(history)).await;
-    // Lists may coalesce across Close/Attach; the old subscription ends at Closed.
+    // The batch publishes history and the final directory before Closed.
     check_readback(conn, ReadRole::OldAttached, case);
     check_readback(notes, ReadRole::NotifyOnly, case);
 }
@@ -6631,7 +6631,7 @@ fn check_order_controls(
     for role in [OldAttached, NotifyOnly, BeforeAttach, Reattached] {
         let readback = |frames: &[ServerFrame]| frames_ok(frames, F2Stream::Readback(role), case);
         let base = match role {
-            OldAttached => vec![info.clone(), closed.clone(), history.clone()],
+            OldAttached => vec![info.clone(), history.clone(), closed.clone()],
             NotifyOnly | BeforeAttach => vec![history.clone()],
             Reattached => vec![info.clone()],
         };
@@ -6645,7 +6645,7 @@ fn check_order_controls(
             OldAttached => {
                 assert!(readback(std::slice::from_ref(&closed)));
                 assert!(
-                    readback(&base[..2]) && !readback(&base[..1]),
+                    readback(&base[1..]) && !readback(&base[..2]),
                     "missing closed"
                 );
                 assert!(
@@ -6653,11 +6653,11 @@ fn check_order_controls(
                     "duplicate closed"
                 );
                 let mut moved = base.clone();
-                moved.swap(0, 1);
+                moved.rotate_left(1);
                 assert!(!readback(&moved), "info after closed");
                 moved = base.clone();
                 moved.swap(1, 2);
-                assert!(!readback(&moved), "history before closed");
+                assert!(!readback(&moved), "history after closed");
             }
             NotifyOnly | BeforeAttach => {
                 assert!(readback(&[]));
