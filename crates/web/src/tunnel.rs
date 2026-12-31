@@ -807,10 +807,13 @@ async fn send_upstream(
     upstream: &mut Ws,
     message: UpMessage,
 ) -> Result<(), WriteStop> {
+    let send = upstream.send(message);
+    #[cfg(all(test, windows))]
+    let send = tests::observe_write(send);
     write_until(
         &state.shutdown,
         Instant::now() + state.heartbeat.pong_timeout,
-        upstream.send(message),
+        send,
     )
     .await
 }
@@ -1491,10 +1494,33 @@ mod tests {
             .status()
     }
 
+    // The current-thread test and its pump share a thread, not a global hook.
+    #[cfg(windows)]
+    thread_local! {
+        static WRITE_PENDING: std::cell::Cell<Option<tokio::sync::oneshot::Sender<()>>> =
+            const { std::cell::Cell::new(None) };
+    }
+
+    #[cfg(windows)]
+    pub(super) async fn observe_write<F: Future>(send: F) -> F::Output {
+        tokio::pin!(send);
+        std::future::poll_fn(|cx| {
+            let result = send.as_mut().poll(cx);
+            if result.is_pending() && let Some(tx) = WRITE_PENDING.take() {
+                tx.send(()).expect("pending write observer");
+            }
+            result
+        })
+        .await
+    }
+
     async fn blocked_upstream_write() {
         use tokio_tungstenite::tungstenite::protocol::Role;
 
         const PAYLOAD: usize = 8 << 20;
+        // Winsock can queue a whole large send despite the small receive window.
+        // Prime the queue first, keeping the same total payload and truncation bound.
+        const FIRST: usize = if cfg!(windows) { PAYLOAD / 2 } else { PAYLOAD };
         const WINDOW: u32 = 16 << 10;
         let socket = tokio::net::TcpSocket::new_v4().unwrap();
         socket.set_recv_buffer_size(WINDOW).unwrap();
@@ -1525,14 +1551,22 @@ mod tests {
         let image = bind_test_image(&http, &mut page, &mut sealer, &mut opener, &mut backend).await;
         assert_eq!(image_status(&http, &image).await, StatusCode::OK);
 
-        let wire = sealer.seal(Kind::Binary, &vec![b'x'; PAYLOAD]);
+        let wire = sealer.seal(Kind::Binary, &vec![b'x'; FIRST]);
         page.send(UpMessage::binary(wire)).await.unwrap();
         let mut raw = backend.into_inner();
         let mut prefix = [0; 32];
         raw.read_exact(&mut prefix).await.unwrap();
         assert_eq!(&prefix[..2], &[0x82, 0xff]);
         let size = u64::from_be_bytes(prefix[2..10].try_into().unwrap());
-        assert_eq!(size, PAYLOAD as u64);
+        assert_eq!(size, FIRST as u64);
+        #[cfg(windows)]
+        {
+            let (tx, pending) = tokio::sync::oneshot::channel();
+            WRITE_PENDING.set(Some(tx));
+            let wire = sealer.seal(Kind::Binary, &vec![b'x'; PAYLOAD - FIRST]);
+            page.send(UpMessage::binary(wire)).await.unwrap();
+            pending.await.expect("upstream write did not block");
+        }
         assert_eq!(image_status(&http, &image).await, StatusCode::OK);
         state.shutdown.cancel();
         state.tunnels.close();

@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::time::timeout;
-use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 
 const BACKEND_TOKEN: &str = "backend-secret";
 const WRONG_KEY: &str = "this is not the key at all";
@@ -808,22 +808,26 @@ struct Blocked {
 impl Blocked {
     async fn start(mut pair: Pair, upstream: bool) -> Self {
         pair.request(json!({"op":"get_config","id":7})).await;
-        let (mut reader, healthy, length) = if upstream {
-            let mut rpc = String::from(r#"{"op":"get_config","id":8,"pad":""#);
-            rpc.push_str(&"x".repeat(PAYLOAD - rpc.len() - 2));
-            rpc.push_str("\"}");
-            send_checked(&mut pair.page, Kind::Text, rpc.as_bytes()).await;
-            (pair.peer.into_inner(), pair.page.ws, PAYLOAD)
+        // Winsock can accept one whole large send into an empty queue. Prime it
+        // with the first half; keep the original total payload and truncation bound.
+        const FRAMES: usize = if cfg!(windows) { 2 } else { 1 };
+        const PART: usize = PAYLOAD / FRAMES;
+        let (mut reader, healthy, overhead) = if upstream {
+            for id in 8..8 + FRAMES {
+                let mut rpc = format!(r#"{{"op":"get_config","id":{id},"pad":""#);
+                rpc.push_str(&"x".repeat(PART - rpc.len() - 2));
+                rpc.push_str("\"}");
+                send_checked(&mut pair.page, Kind::Text, rpc.as_bytes()).await;
+            }
+            (pair.peer.into_inner(), pair.page.ws, 0)
         } else {
-            pair.peer
-                .send(Message::binary(vec![0; PAYLOAD]))
-                .await
-                .unwrap();
-            (
-                pair.page.ws.into_inner(),
-                pair.peer,
-                PAYLOAD + channel::TAG_LEN,
-            )
+            for _ in 0..FRAMES {
+                pair.peer
+                    .send(Message::binary(vec![0; PART]))
+                    .await
+                    .unwrap();
+            }
+            (pair.page.ws.into_inner(), pair.peer, channel::TAG_LEN)
         };
         // Header, mask (client only) and some body. Keep the window shut until exit/close.
         let mut prefix = [0; 32];
@@ -834,12 +838,12 @@ impl Blocked {
         let header = if upstream { [0x81, 0xff] } else { [0x82, 127] };
         assert_eq!(prefix[..2], header);
         let size = u64::from_be_bytes(prefix[2..10].try_into().unwrap());
-        assert_eq!(size, length as u64);
+        assert_eq!(size, (PART + overhead) as u64);
         Self {
             reader,
             healthy,
             started: Instant::now(),
-            length,
+            length: PAYLOAD + overhead,
             upstream,
         }
     }
@@ -854,7 +858,9 @@ impl Blocked {
                 assert!(self.healthy.next().await.unwrap().unwrap().is_close());
             }
         };
-        tokio::time::timeout_at(until.into(), wait).await.unwrap();
+        tokio::time::timeout_at(until.into(), wait)
+            .await
+            .unwrap_or_else(|_| panic!("missing write timeout close: upstream={}", self.upstream));
         elapsed_near(self.started, SILENCE);
     }
 
@@ -1094,16 +1100,29 @@ impl Pair {
         }
     }
 
+    fn probe_failure(event: Option<Result<Message, WsError>>) -> String {
+        match event {
+            None => "eof".into(),
+            Some(Err(WsError::Io(e))) => format!("I/O {:?}", e.kind()),
+            Some(Err(WsError::Protocol(_))) => "protocol error".into(),
+            Some(Err(_)) => "websocket error".into(),
+            Some(Ok(Message::Close(_))) => "empty close".into(),
+            Some(Ok(_)) => "unexpected frame".into(),
+        }
+    }
+
     async fn expires(mut self, ping: Instant) {
         let deadline = ping + SILENCE + SLACK;
         assert!(Instant::now() < ping + SILENCE - SLACK);
         let page = async {
+            let mut pongs = 0;
             loop {
                 let event = self.page.ws.next().await;
                 let at = Instant::now();
                 match event {
                     Some(Ok(Message::Ping(data))) if data.is_empty() => {
                         self.page.ws.flush().await.unwrap();
+                        pongs += 1;
                     }
                     Some(Ok(Message::Close(Some(frame)))) => {
                         assert!(at.duration_since(ping).abs_diff(SILENCE) <= SLACK);
@@ -1111,7 +1130,11 @@ impl Pair {
                         assert_eq!(frame.reason.as_str(), "backend connection closed");
                         break;
                     }
-                    _ => panic!("missing probe timeout close"),
+                    other => {
+                        let kind = Self::probe_failure(other);
+                        let elapsed = at.duration_since(ping);
+                        panic!("missing probe close: {kind}, {elapsed:?}, pongs={pongs}");
+                    }
                 }
             }
         };
