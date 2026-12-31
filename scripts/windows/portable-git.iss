@@ -302,7 +302,7 @@ type
 function GitCreateJob(Security, Name: NativeUInt): NativeUInt;
   external 'CreateJobObjectW@kernel32.dll stdcall setuponly';
 function GitLaunch(Exe, Command: String; ProcessAttrs, ThreadAttrs: NativeUInt; Inherit: BOOL;
-  Flags: DWORD; Environment: NativeUInt; Dir: String; var Startup: TGitStartup; var Child: TGitProcess): BOOL;
+  Flags: DWORD; Environment, Dir: String; var Startup: TGitStartup; var Child: TGitProcess): BOOL;
   external 'CreateProcessW@kernel32.dll stdcall setuponly';
 function GitAssign(Job, Process: NativeUInt): BOOL;
   external 'AssignProcessToJobObject@kernel32.dll stdcall setuponly';
@@ -323,6 +323,7 @@ const
   StartupBytes = 68;
   UseShowWindow = 1;
   CreateSuspended = 4;
+  CreateUnicodeEnvironment = $0400;
 
 procedure GitWaitForTree(Job: NativeUInt; var Busy: Boolean);
 var
@@ -341,7 +342,7 @@ begin
   RaiseException(GitText('PortableGit initialization timed out.', 'PortableGit 初始化超时。'));
 end;
 
-procedure GitInitializeReal(Tree: String; var Busy: Boolean);
+function GitInitializeReal(Tree: String; var Busy: Boolean): DWORD;
 var
   Startup: TGitStartup;
   Child: TGitProcess;
@@ -358,7 +359,8 @@ begin
   if Job = 0 then GitWinError('CreateJobObjectW', DLLGetLastError);
   try
     // Assign before any descendant can start. A timeout leaves Busy set.
-    if not GitLaunch(Exe, Command, 0, 0, False, CreateSuspended, 0, Tree, Startup, Child) then
+    if not GitLaunch(Exe, Command, 0, 0, False, CreateSuspended or CreateUnicodeEnvironment,
+      GitEnvironment(Tree), Tree, Startup, Child) then
       GitWinError(Exe, DLLGetLastError);
     try
       if not GitAssign(Job, Child.Process) then begin
@@ -373,7 +375,8 @@ begin
       end;
       GitWaitForTree(Job, Busy);
       if not GitExit(Child.Process, Code) then GitWinError('GetExitCodeProcess', DLLGetLastError);
-      GitCheckExit(Exe, True, Code);
+      Log('RefSetup: GitInitializeExit code=' + IntToStr(Code));
+      Result := Code;
     finally
       if not GitCloseProcessHandle(Child.Thread) then Log('PortableGit: thread close failed');
       if not GitCloseProcessHandle(Child.Process) then Log('PortableGit: process close failed');
@@ -425,14 +428,23 @@ begin
   Log('RefSetup: GitCheckVersion file=' + ExtractFileName(ProgramName));
   Started := ExecAndCaptureOutput(Tree + '\' + ProgramName, Params, Tree,
     SW_HIDE, ewWaitUntilTerminated, Code, Output);
+  if Started and (ProgramName = GitShell) then begin
+    case Code of
+      31: Log('RefSetup: GitCheckVersion class=command-not-found');
+      32: Log('RefSetup: GitCheckVersion class=command-identity');
+      33: Log('RefSetup: GitCheckVersion class=exec-path');
+    end;
+  end;
   GitCheckExit(ProgramName, Started, Code);
-  if Output.Error or (GetArrayLength(Output.StdOut) <> 1) then
+  if Output.Error or (Length(Output.StdErr) <> 0) or (Length(Output.StdOut) <> 1) then begin
+    Log('RefSetup: GitCheckVersion class=invalid-output file=' + ExtractFileName(ProgramName));
     RaiseException(ProgramName + GitText(': invalid output.', '：输出异常。'));
+  end;
   if Output.StdOut[0] <> 'git version ' + Copy('{#GitTag}', 2, Length('{#GitTag}')) then
     RaiseException(ProgramName + GitText(': unexpected Git version.', '：Git 版本不匹配。'));
 end;
 
-procedure GitRealChecks(Tree: String; Initialize: Boolean; var Busy: Boolean);
+procedure GitRealChecks(Tree: String);
 var
   Saved: NativeUInt;
 begin
@@ -442,15 +454,13 @@ begin
     if not GitSetEnvironment(GitEnvironment(Tree)) then
       GitWinError('SetEnvironmentStringsW', DLLGetLastError);
     try
-      if Initialize then begin
-        GitInitializeReal(Tree, Busy);
-        Exit;
-      end;
       GitCheckVersion(Tree, GitWrapper, '--version');
       // MSYS can omit the .exe suffix. Check file identity, not a path prefix.
-      GitCheckVersion(Tree, GitShell, '--noprofile --norc -c "g=$(command -v git) && ' +
+      GitCheckVersion(Tree, GitShell, '--noprofile --norc -c "g=$(command -v git) || exit 31; ' +
         '[[ ${g%.exe}.exe -ef ./{#GitRuntime}/bin/git.exe || ' +
-        '${g%.exe}.exe -ef ./cmd/git.exe ]] && git --version"');
+        '${g%.exe}.exe -ef ./cmd/git.exe ]] || exit 32; ' +
+        'p=$(git --exec-path) && [[ $p -ef ./{#GitRuntime}/libexec/git-core ]] || exit 33; ' +
+        'git --version"');
     finally
       if not GitRestoreEnvironment(Saved) then
         GitWinError('SetEnvironmentStringsW', DLLGetLastError);
@@ -1528,7 +1538,7 @@ end;
 // build-extra 305dbeb6, portable/root/etc/post-install/13-copy-dlls.post:
 // an existing marker skips hard-linking git.exe and the DLLs. Keep the
 // marker in Git's inventory for publication and rollback, not ref's uninstall log.
-procedure GitInitializeWithDllCopies(var Stage: TGitStage);
+function GitInitializeWithDllCopies(var Stage: TGitStage): DWORD;
 var
   Locks: TGitHandles;
   Marker: TGitBoundItem;
@@ -1572,7 +1582,7 @@ begin
       GitMatchFile(Marker, Path, Info);
       GitCheckLongPath(Path);
       GitCheckStreams(Path, False);
-      GitRealChecks(Stage.Root, True, Stage.Busy);
+      Result := GitInitializeReal(Stage.Root, Stage.Busy);
     finally
       GitRelease(H);
     end;
@@ -1603,8 +1613,9 @@ var
   Paths: TArrayOfString;
   I, N: Integer;
 begin
-  if ProbeLocalFile(GitPath(Tree, GitSetupScript)) <> LocalFileMissing then GitUnsafe(Tree);
+  if ProbeLocalFile(GitPath(Tree, GitSetupScript)) <> LocalFileMissing then GitUnsafe(GitSetupScript);
   if GitIndex(Items, GitPostDir) >= 0 then GitUnsafe(GitPostDir);
+  if ProbeLocalDirectory(GitPath(Tree, GitPostDir)) <> LocalFileMissing then GitUnsafe(GitPostDir);
   // MSYS winsymlinks:sys, regular file: !<symlink> + UTF-16LE BOM + /proc/mounts + NUL.
   N := GitIndex(Items, GitMounts);
   if N < 0 then GitUnsafe(GitMounts);
@@ -1626,7 +1637,9 @@ var
 begin
   Log('RefSetup: GitAcceptPost');
   Candidate := GitReadTree(Stage.Root, Stage.PrivateID);
+  Log('RefSetup: GitCheckPostResults');
   GitCheckPostResults(Stage.Root, Candidate);
+  Log('RefSetup: GitCheckPostDelta');
   // Only the batch file and cleanup.post's directory disappear.
   for I := 0 to GetArrayLength(Stage.Pending) - 1 do begin
     Rel := Stage.Pending[I].Rel;
@@ -1647,14 +1660,21 @@ begin
 end;
 
 procedure GitRunChecks(Tree: String; Initialize: Boolean; var Stage: TGitStage);
+var
+  Code: DWORD;
 begin
   Log('RefSetup: GitCheckInventory');
   GitCheckInventory(Stage, Tree);
   if Initialize then begin
-    GitInitializeWithDllCopies(Stage);
+    Code := GitInitializeWithDllCopies(Stage);
+    // Bind M1 before deciding the exit status: rollback must also use M1.
     GitAcceptPost(Stage);
+    // build-extra/post-install.bat ends in DEL post-install.bat. cmd can
+    // return 1 on its next read. Only the complete, verified delta permits it.
+    if Code = 1 then Log('RefSetup: GitSelfDeleteVerified code=1')
+    else GitCheckExit('git-bash.exe', True, Code);
   end;
-  GitRealChecks(Tree, False, Stage.Busy);
+  GitRealChecks(Tree);
   Log('RefSetup: GitCheckInventory');
   GitCheckInventory(Stage, Tree);
   Log('RefSetup: GitCheckPostResults');
@@ -1866,7 +1886,9 @@ begin
 #endif
     end;
   end;
+  Log('RefSetup: GitCheckRemainder');
   GitCheckRemainder(Stage);
+  Log('RefSetup: GitPublishedInventory');
   GitCheckInventory(Stage, Stage.FinalDir);
 end;
 
@@ -1903,6 +1925,21 @@ begin
   end;
 end;
 
+function GitScriptRemoved(Tree: String; const Item: TGitBoundItem): Boolean;
+begin
+  Result := False;
+#ifdef RealPortable
+  if not GitPostScript(Item.Rel) then Exit;
+  if Item.IsDir then begin
+    Result := ProbeLocalDirectory(GitPath(Tree, Item.Rel)) = LocalFileMissing;
+    Exit;
+  end;
+#else
+  if Item.Rel <> GitSetupScript then Exit;
+#endif
+  Result := ProbeLocalFile(GitPath(Tree, Item.Rel)) = LocalFileMissing;
+end;
+
 function GitUndoItems(var Stage: TGitStage): Boolean;
 var
   I: Integer;
@@ -1910,6 +1947,7 @@ begin
   Result := True;
   GitFixtureBarrier('undo');
   for I := GetArrayLength(Stage.Pending) - 1 downto 0 do begin
+    if GitScriptRemoved(Stage.Root, Stage.Pending[I]) then Continue;
     if Stage.Pending[I].IsDir then begin
       if Stage.Pending[I].CreatedFinal then
         if not GitUndoDirectory(Stage, I, True) then Result := False;
@@ -1918,8 +1956,6 @@ begin
       Continue;
     end;
     try
-      if Stage.Pending[I].Rel = GitSetupScript then
-        if ProbeLocalFile(GitPath(Stage.Root, GitSetupScript)) = LocalFileMissing then Continue;
       GitActOnBoundItem(Stage, I, False);
     except
       Result := False;
@@ -2040,6 +2076,7 @@ begin
     // No synthetic Git may commit or reach PATH registration.
     RaiseException('GitFixture: verified publication; rolling back before commit');
 #else
+    Log('RefSetup: GitRemoveStaging');
     for I := GetArrayLength(Stage.Pending) - 1 downto 0 do begin
       if not Stage.Pending[I].IsDir then Continue;
       if not GitUndoDirectory(Stage, I, False) then GitUnsafe(Stage.Root);

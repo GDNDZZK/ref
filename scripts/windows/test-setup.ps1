@@ -15,7 +15,7 @@ param(
 )
 
 $script:fixtureStage = 'bootstrap'
-$script:fixtureStages = 'bootstrap|prepare|parse|binding|security|identity|root|exact|launcher|manifest|compile|preflight|install|payload|commands|git|ownership|handoff|removal|final'
+$script:fixtureStages = 'bootstrap|prepare|parse|binding|security|identity|root|exact|launcher|manifest|compile|preflight|install|payload|commands|git|ownership|handoff|removal|retained|final'
 $script:evidencePhases = 'fixture|archive tool identity|release download|source digest|Authenticode and PE|SFX, header and tail|7z listing|review paths|archive name filter|reference extraction|reference tree|M0 and review inputs'
 $script:fixtureClasses = "bootstrap|setup|refusal|probe|git-version|bash|git-runtime|timeout|signature|digest|path|payload|version|assertion|access|io|process|evidence-identity|script-set|evidence-schema|$script:evidencePhases"
 # One stdout frame, independently validated by the parent. No paths, URLs, IDs or commands.
@@ -25,7 +25,8 @@ $script:logToken = 'L[0-9]{1,9} [A-Za-z][A-Za-z0-9-]{0,63}' +
     "(?: file=$script:logLeaf)?"
 $script:logWindow = 128 # Keep both ends of a rollback storm within the 256 KiB stdout limit.
 $script:fixtureFrame = "Fixture error stage=($script:fixtureStages) line=([0-9]{1,6}) class=($script:fixtureClasses) " +
-    "exit=(none|-?[0-9]{1,10}) log=(none|unavailable|no-match|$script:logToken(?:,$script:logToken){0,$(2 * $script:logWindow)})"
+    "exit=(none|-?[0-9]{1,10}) log=(none|unavailable|no-match|$script:logToken(?:,$script:logToken){0,$(2 * $script:logWindow)})" +
+    '(?: win32=(-?[0-9]{1,10}))?(?: exact=([0-9]{1,3}))?'
 $script:setupLog = $null
 $script:isccFormat = 'Fixture error stage=compile tool=ISCC class={0} exit={1} file={2} line={3}'
 $script:isccFrame = 'Fixture error stage=compile tool=ISCC ' +
@@ -37,6 +38,13 @@ $testKey = 'Software\GDNDZZK.ref.Test'
 $uninstall = 'Software\Microsoft\Windows\CurrentVersion\Uninstall'
 $silent = '/VERYSILENT', '/SP-', '/SUPPRESSMSGBOXES', '/NORESTART'
 $anyFailure = -1
+# Avoid installer detection on manifestless harnesses such as ref_win_install.exe.
+$harnessFiles = @{
+    'ref-maint' = 'cli-tests.exe'; 'ref_win_install' = 'win-tests.exe'
+    'ownership' = 'ownership.exe'; 'ref_server' = 'ref_server.exe'
+}
+$script:exactCount = 0
+$script:activeExact = 0
 $mode = if ($EvidenceOnly -and $RealArchive -and !$Setup -and !$PortableReport) { 'evidence' }
     elseif ($RealArchive -and !$EvidenceOnly -and !$Setup -and $PortableReport) { 'real-fixture' }
     elseif ($RealArchive -and !$EvidenceOnly -and $Setup -and !$PortableReport) { 'production' }
@@ -202,11 +210,10 @@ function New-TestInputs([string] $Directory, [string] $Root) {
         $tests = $messages | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object {
             $_.reason -eq 'compiler-artifact' -and $_.profile.test -and $_.executable
         }
-        foreach ($name in 'ownership', 'ref_win_install', 'ref_server', 'ref-maint') {
+        foreach ($name in $harnessFiles.Keys) {
             $harness = @($tests | Where-Object { $_.target.name -ceq $name })
             if ($harness.Count -ne 1) { throw "Expected one $name test binary" }
-            $output = if ($name -ceq 'ref-maint') { 'maint-tests' } else { $name }
-            [IO.File]::Copy($harness[0].executable, "$Directory\$output.exe")
+            [IO.File]::Copy($harness[0].executable, (Join-Path $Directory $harnessFiles[$name]))
         }
         New-GateProbe $Directory "$build\gate" $Target
     } finally {
@@ -518,6 +525,8 @@ function Show-IsolatedResult([int] $Result, [string] $Text, [string] $Err) {
     if ($Text -cmatch "\A$script:fixtureFrame\r?\n\z") {
         $context += " stage=$($Matches[1]) line=$($Matches[2]) class=$($Matches[3]) exit=$($Matches[4])"
         $log = $Matches[5]
+        if ($Matches.ContainsKey(6)) { $context += " win32=$($Matches[6])" }
+        if ($Matches.ContainsKey(7)) { $context += " exact=$($Matches[7])" }
         if ($log.StartsWith('L')) {
             foreach ($entry in $log.Split(',')) { Write-Host "Setup /LOG $entry" }
             $log = 'see-above'
@@ -1601,11 +1610,15 @@ function Invoke-OwnershipCase([string] $Setup, [string] $Target, [string] $Fixtu
 }
 
 function Invoke-ExactTest([string] $Binary, [string] $Name) {
-    $result = Invoke-Probe "$inputs\$Binary.exe" @('--exact', $Name, '--nocapture', '--color', 'never') 0 -Seconds 300
+    $script:exactCount++
+    $script:activeExact = $script:exactCount
+    $exe = Join-Path $inputs $harnessFiles[$Binary]
+    $result = Invoke-Probe $exe @('--exact', $Name, '--nocapture', '--color', 'never') 0 -Seconds 300
     if ($result -cnotmatch "(?m)^test $([regex]::Escape($Name)) \.\.\. ok\r?$" -or
         $result -cnotmatch '(?m)^test result: ok\. 1 passed; 0 failed; 0 ignored;') {
         throw 'Expected exactly one passing test'
     }
+    $script:activeExact = 0
 }
 
 function Get-HandoffSnapshot([string] $App) {
@@ -1859,24 +1872,28 @@ function Test-GitSelection {
 function Test-GitCommands([string] $Tree) {
     $expected = 'git version 2.56.1.windows.2'
     $runtime = if ($Target.StartsWith('aarch64')) { 'clangarm64' } else { 'ucrt64' }
-    if ((Test-Path "$Tree\post-install.bat") -or !(Test-Path "$Tree\$runtime\bin\git.exe")) {
+    if ((Test-Path -LiteralPath "$Tree\post-install.bat") -or (Test-Path -LiteralPath "$Tree\etc\post-install") -or
+        !(Test-Path -LiteralPath "$Tree\$runtime\bin\git.exe" -PathType Leaf)) {
         throw 'Incomplete PortableGit initialization'
     }
     $marker = Get-Item -Force -LiteralPath "$Tree\$runtime\libexec\git-core\dlls-copied"
     if ($marker.PSIsContainer -or $marker.Length -or ($marker.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
         !(Get-TestFileId $marker.FullName).EndsWith(':1')) { throw 'Invalid DLL copy marker' }
-    $bash = 'g=$(command -v git) && [[ ${g%.exe}.exe -ef ./cmd/git.exe || ${g%.exe}.exe -ef ./{runtime}/bin/git.exe ]] && git --version'
-    Push-Location $Tree
+    $bash = 'g=$(command -v git) || exit 31; ' +
+        '[[ ${g%.exe}.exe -ef ./cmd/git.exe || ${g%.exe}.exe -ef ./{runtime}/bin/git.exe ]] || exit 32; ' +
+        'p=$(git --exec-path) && [[ $p -ef ./{runtime}/libexec/git-core ]] || exit 33; git --version'
+    Push-Location -LiteralPath $Tree
     $old = $env:PATH
     try {
         $env:PATH = "$Tree\cmd;$env:SystemRoot\System32"
         if ((Get-Command git.exe -CommandType Application).Source -ne "$Tree\cmd\git.exe") { throw 'External Git' }
-        $actual = & "$Tree\cmd\git.exe" --version
-        if ($LASTEXITCODE -ne 0 -or $actual -cne $expected) { throw "git-version exit=$LASTEXITCODE" }
-        $actual = & "$Tree\bin\bash.exe" --noprofile --norc -c ($bash.Replace('{runtime}', $runtime))
-        if ($LASTEXITCODE -ne 0 -or $actual -cne $expected) { throw "bash exit=$LASTEXITCODE" }
-        $execPath = & "$Tree\cmd\git.exe" --exec-path
-        if ($LASTEXITCODE -ne 0 -or [IO.Path]::GetFullPath($execPath) -ne "$Tree\$runtime\libexec\git-core") {
+        $actual = @(& "$Tree\cmd\git.exe" --version)
+        if ($LASTEXITCODE -ne 0 -or $actual.Count -ne 1 -or $actual[0] -cne $expected) { throw "git-version exit=$LASTEXITCODE" }
+        $actual = @(& "$Tree\bin\bash.exe" --noprofile --norc -c ($bash.Replace('{runtime}', $runtime)))
+        if ($LASTEXITCODE -ne 0 -or $actual.Count -ne 1 -or $actual[0] -cne $expected) { throw "bash exit=$LASTEXITCODE" }
+        $execPath = @(& "$Tree\cmd\git.exe" --exec-path)
+        if ($LASTEXITCODE -ne 0 -or $execPath.Count -ne 1 -or ![IO.Path]::IsPathFullyQualified($execPath[0]) -or
+            [IO.Path]::GetFullPath($execPath[0]) -ne "$Tree\$runtime\libexec\git-core") {
             throw "git-runtime exit=$LASTEXITCODE"
         }
     } finally {
@@ -1898,10 +1915,10 @@ function Get-ItemSnapshot([string] $Path) {
 }
 
 function Get-TreeSnapshot([string] $Tree) {
-    $items = @(Get-ItemSnapshot $Tree)
-    foreach ($node in Get-ChildItem -LiteralPath $Tree -Force -Recurse) {
-        $items += Get-ItemSnapshot $node.FullName
-    }
+    $items = @(
+        Get-ItemSnapshot $Tree
+        foreach ($node in Get-ChildItem -LiteralPath $Tree -Force -Recurse) { Get-ItemSnapshot $node.FullName }
+    )
     [Array]::Sort($items, [StringComparer]::Ordinal)
     return ($items -join "`n")
 }
@@ -2213,6 +2230,7 @@ function Test-PortableGit {
     $script:setupLog = "$root\uninstall.log"
     $held = [IO.File]::Open("$tree\cmd\git.exe", 'Open', 'Read', 'None')
     try { Uninstall-Test $app } finally { $held.Dispose() }
+    $script:fixtureStage = 'retained'
     Assert-UserPath $before (Read-UserPath) @("$tree\cmd", 'C:\After')
     if ($snapshot -cne (Get-TreeSnapshot $tree)) { throw 'Uninstall changed Git' }
     Test-GitCommands $tree
@@ -2318,7 +2336,11 @@ trap {
             $kind = Get-FailureClass $_
         }
         $log = Get-SetupLogSummary
-        [Console]::Out.WriteLine("Fixture error stage=$stage line=$line class=$kind exit=$exitCode log=$log")
+        $frame = "Fixture error stage=$stage line=$line class=$kind exit=$exitCode log=$log"
+        $cause = $_.Exception.GetBaseException()
+        if ($cause -is [ComponentModel.Win32Exception]) { $frame += " win32=$($cause.NativeErrorCode)" }
+        if ($script:activeExact) { $frame += " exact=$script:activeExact" }
+        [Console]::Out.WriteLine($frame)
     }
     exit 1
 }
@@ -2375,7 +2397,7 @@ if ($mode -in 'production','real-fixture') {
     return
 }
 $script:fixtureStage = 'exact'
-Invoke-ExactTest maint-tests 'cli::tests::fixed_report'
+Invoke-ExactTest ref-maint 'cli::tests::fixed_report'
 foreach ($name in 'txn::tests::remove_twice', 'txn::tests::ready_gate', 'txn::tests::plan_matrix',
          'store::tests::guard_vectors', 'store::tests::interrupt_each_boundary', 'entries::tests::bounded_frames',
          'entries::tests::interrupt_receipt', 'entries::tests::literal_link_target',
