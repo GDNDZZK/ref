@@ -3021,10 +3021,14 @@ void TestMainWindow::configDialogSupportsOpencodeAliasesInlineRenameTopBarLockAn
 	renameField->setProperty("text", u"renamed-prov"_s);
 	QMetaObject::invokeMethod(renameField, "edited");
 	QVERIFY(findByName(configDialog, u"configSaveButton"_s)->isEnabled());
+	QSignalSpy saved(f.workspace->configEditor(), &workspace::ConfigEditorController::saved);
 	QMetaObject::invokeMethod(configDialog, "triggerSave");
 	QTRY_COMPARE(f.stub.saveConfigCalls(), 1);
 	QVERIFY(f.stub.savedConfigRawText().contains(u"\"renamed-prov\""_s));
 	QVERIFY(!f.stub.savedConfigRawText().contains(u"\"legacy\""_s));
+	// requestQuitWindow rejects a close during save without opening the dirty guard.
+	QTRY_COMPARE(saved.size(), 1);
+	QVERIFY(!f.workspace->configEditor()->isBusy() && !f.workspace->configEditor()->isDirty());
 
 	// 4) Closing the window while ConfigDialog has unsaved changes prompts `quitWindow` confirmation.
 	f.workspace->configEditor()->setStringAt({u"$name"_s}, u"Unsaved Edit"_s);
@@ -12429,13 +12433,19 @@ void TestMainWindow::splitLocalScrollDoesNotMoveGrid()
 	QTRY_VERIFY(!s.dock->property("scrollable").toBool() && s.choices->height() > 50);
 	checkWheel(s.choices);
 	const std::unique_ptr<QPointingDevice> screen(QTest::createTouchDevice());
+	// Qt Quick coalesces touch updates until the next frame, even across timer ticks.
+	const auto moveTouch = [&](QPoint point) {
+		QTest::touchEvent(s.window, screen.get()).move(0, point, s.window);
+		QSignalSpy frame(s.window, &QQuickWindow::afterAnimating);
+		s.window->update();
+		return frame.wait();
+	};
 	const auto swipe = [&](QPoint point, int direction) {
 		QTest::touchEvent(s.window, screen.get()).press(0, point, s.window);
 		for(int i = 0; i < 4; ++i)
 		{
 			point.ry() += direction * 18;
-			QTest::touchEvent(s.window, screen.get()).move(0, point, s.window);
-			QTest::qWait(30); // deliver separate touch frames
+			QVERIFY(moveTouch(point));
 		}
 		QTest::touchEvent(s.window, screen.get()).release(0, point, s.window);
 		QTRY_VERIFY2(!s.choices->property("moving").toBool() && !s.dock->property("moving").toBool() && !s.outer->property("moving").toBool(),
@@ -12490,8 +12500,7 @@ void TestMainWindow::splitLocalScrollDoesNotMoveGrid()
 			for(int i = 0; i < 3; ++i)
 			{
 				point.ry() += direction * 10;
-				QTest::touchEvent(s.window, screen.get()).move(0, point, s.window);
-				QTest::qWait(30);
+				QVERIFY(moveTouch(point));
 			}
 			const bool held = scrollBar->property("pressed").toBool();
 			const qreal dragged = s.offset(viewport) - before;
