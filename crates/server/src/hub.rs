@@ -806,7 +806,7 @@ pub struct Hub {
     #[cfg(test)]
     pub(crate) w3_probe: std::sync::OnceLock<Arc<crate::ops::tests::Probe>>,
     dirty: Arc<Notify>,
-    directory: tokio::sync::Mutex<Directory>,
+    directory: Arc<tokio::sync::Mutex<Directory>>,
     idle: Mutex<IdleState>,
     pub(crate) peer_msgs: Mutex<HashMap<String, PeerRecord>>,
     pub(crate) files_cache: Mutex<HashMap<String, FileList>>,
@@ -848,7 +848,7 @@ impl Hub {
             #[cfg(test)]
             w3_probe: std::sync::OnceLock::new(),
             dirty: Arc::new(Notify::new()),
-            directory: tokio::sync::Mutex::default(),
+            directory: Arc::default(),
             idle: Mutex::new(IdleState::default()),
             peer_msgs: Mutex::new(HashMap::new()),
             files_cache: Mutex::new(HashMap::new()),
@@ -1674,18 +1674,19 @@ impl Drop for CloseBatch<'_> {
 /// Debounced `Sessions` broadcast.
 async fn broadcaster(hub: Weak<Hub>) {
     loop {
-        let (dirty, shutdown) = {
+        let (dirty, shutdown, directory) = {
             let Some(h) = hub.upgrade() else { return };
-            (h.dirty.clone(), h.shutdown.clone())
+            (h.dirty.clone(), h.shutdown.clone(), h.directory.clone())
         };
-        // The strong ref is dropped while waiting (notify_one stores a permit).
+        // Never retain the Hub (and its Store sender) across a wait, including
+        // a directory freeze. The last owner may be waiting for store exit.
         tokio::select! {
             _ = dirty.notified() => {}
             _ = shutdown.cancelled() => return,
         }
         tokio::time::sleep(SESSIONS_DEBOUNCE).await;
+        let mut directory = directory.lock().await;
         let Some(h) = hub.upgrade() else { return };
-        let mut directory = h.directory.lock().await;
         // Attaching again in the foreground can change only `viewed`.
         h.last_open.observe(&h);
         directory.publish(&h);

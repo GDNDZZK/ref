@@ -5003,6 +5003,12 @@ pub(crate) mod w3_db {
                 return false;
             };
             if receive_before(rx, d).is_err() {
+                eprintln!(
+                    "store exit not observed: starts={} exits={} expired={}",
+                    self.end.starts.load(Ordering::SeqCst),
+                    self.end.exits.load(Ordering::SeqCst),
+                    Instant::now() >= d,
+                );
                 return false;
             }
             let Ok(table) = registry() else {
