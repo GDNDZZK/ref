@@ -204,11 +204,13 @@ jobs:
 
       # A tar file, because artifacts lose the executable bit of their files.
       - name: Collect the programs
+        env:
+          TARGET: ${{ matrix.target }}
         shell: bash
         run: |
           suffix=""
-          [[ "${{ matrix.target }}" == *windows* ]] && suffix=".exe"
-          tar -C "target/${{ matrix.target }}/release" -czf programs.tar.gz \
+          [[ "$TARGET" == *windows* ]] && suffix=".exe"
+          tar -C "target/$TARGET/release" -czf programs.tar.gz \
             "ref$suffix" "ref-web$suffix" "ref-server$suffix"
 
       - uses: actions/upload-artifact@v7
@@ -263,9 +265,11 @@ jobs:
             mermaid_bundle="$(cygpath -m "$mermaid_bundle")"
             math_bundle="$(cygpath -m "$math_bundle")"
           fi
-          echo "REF_GUI_DISPLAY_VERSION=$display_version" >> "$GITHUB_ENV"
-          echo "REF_GUI_MERMAID_BUNDLE=$mermaid_bundle" >> "$GITHUB_ENV"
-          echo "REF_GUI_MATH_BUNDLE=$math_bundle" >> "$GITHUB_ENV"
+          {
+            echo "REF_GUI_DISPLAY_VERSION=$display_version"
+            echo "REF_GUI_MERMAID_BUNDLE=$mermaid_bundle"
+            echo "REF_GUI_MATH_BUNDLE=$math_bundle"
+          } >> "$GITHUB_ENV"
 
       - uses: dtolnay/rust-toolchain@stable
         if: runner.os == 'Windows'
@@ -383,7 +387,12 @@ jobs:
           set -euo pipefail
           mkdir verify
           archive=(dist/ref-gui-*)
-          if [[ "$archive" == *.zip ]]; then 7z x -y -overify "$archive" > /dev/null; else tar -xzf "$archive" -C verify; fi
+          [[ ${#archive[@]} == 1 && -f "${archive[0]}" ]] || { echo '::error::Expected one GUI archive'; exit 1; }
+          if [[ "${archive[0]}" == *.zip ]]; then
+            7z x -y -overify "${archive[0]}" > /dev/null
+          else
+            tar -xzf "${archive[0]}" -C verify
+          fi
           scripts/verify-gui-package.sh verify/ref-gui-*
 
       - uses: dtolnay/rust-toolchain@stable
@@ -756,11 +765,11 @@ jobs:
           if [[ "${GITHUB_REF_NAME,,}" == v0.3.0-rc.12 ]]; then
             notes_file=.github/release-notes/v0.3.0-rc.12.md
             notices=https://github.com/GDNDZZK/ref/blob/v0.3.0-rc.12/docs/third-party-notices.md
-            [[ -f "$notes_file" && ! -L "$notes_file" ]] &&
-              grep -Fq -e "]($notices)" -e "<$notices>" -- "$notes_file" || {
+            if [[ ! -f "$notes_file" || -L "$notes_file" ]] ||
+              ! grep -Fq -e "]($notices)" -e "<$notices>" -- "$notes_file"; then
               echo '::error::Missing dedicated rc.12 notes or notices link.'
               exit 1
-            }
+            fi
           fi
       - *upload-checksums
 
