@@ -18,11 +18,12 @@ $script:fixtureStage = 'bootstrap'
 $script:fixtureStages = 'bootstrap|prepare|parse|binding|security|identity|root|exact|launcher|manifest|compile|preflight|install|payload|commands|git|ownership|handoff|removal|retained|final'
 $script:evidencePhases = 'fixture|archive tool identity|release download|source digest|Authenticode and PE|SFX, header and tail|7z listing|review paths|archive name filter|reference extraction|reference tree|M0 and review inputs'
 $script:fixtureClasses = "bootstrap|setup|refusal|probe|git-version|bash|git-runtime|timeout|signature|digest|path|payload|version|assertion|access|io|process|evidence-identity|script-set|evidence-schema|$script:evidencePhases"
-# One stdout frame, independently validated by the parent. No paths, URLs, IDs or commands.
+# One stdout frame, independently validated by the parent. No absolute paths, URLs, IDs or commands.
 $script:logLeaf = '[\p{L}\p{N}_.+() -]{1,128}'
+$script:logRelative = '(?:bin|cmd|dev|docs|etc|usr|ucrt64|clangarm64)/(?!/)(?![^,\s]*(?:\.\.|//))[\p{L}\p{N}_.+()@/-]{1,240}'
 $script:logToken = 'L[0-9]{1,9} [A-Za-z][A-Za-z0-9-]{0,63}' +
-    '(?: (?:cmd|field|class)=[a-z-]{1,32}){0,2}(?: (?:code|win32|line|offset)=-?[0-9]{1,10}){0,2}' +
-    "(?: file=$script:logLeaf)?"
+    '(?: (?:cmd|field|class|check)=[a-z-]{1,32}){0,2}(?: (?:code|win32|line|offset)=-?[0-9]{1,10}){0,2}' +
+    "(?: file=$script:logLeaf| rel=$script:logRelative)?"
 $script:logWindow = 128 # Keep both ends of a rollback storm within the 256 KiB stdout limit.
 $script:fixtureFrame = "Fixture error stage=($script:fixtureStages) line=([0-9]{1,6}) class=($script:fixtureClasses) " +
     "exit=(none|-?[0-9]{1,10}) log=(none|unavailable|no-match|$script:logToken(?:,$script:logToken){0,$(2 * $script:logWindow)})" +
@@ -375,7 +376,7 @@ function Test-PortableDefines([hashtable] $Evidence) {
     }
 }
 
-# Never forward exception text, paths, download URLs or raw Setup logs from the disposable account.
+# Never forward exception text, absolute paths, URLs or raw logs from the disposable account.
 function Get-FailureClass($Failure) {
     $message = $Failure.Exception.Message
     if ($message -cmatch "\APortableGit evidence blocked: ($script:evidencePhases)\z") { return $Matches[1] }
@@ -408,6 +409,13 @@ function Get-SetupLogEvent([string] $Line) {
     switch -Regex ($Line) {
         'REFMAINT1 cmd=([a-z-]+) code=([0-9]+) field=([a-z]+) .* os=([0-9]+)' {
             return "maint cmd=$($Matches[1]) field=$($Matches[3]) code=$($Matches[2]) win32=$($Matches[4])"
+        }
+        'RefSetup: (.+?) rel=(.*)$' {
+            $eventName, $relative = $Matches[1], $Matches[2]
+            if ($relative -cmatch "\A$script:logRelative\z" -and $relative.Split('/') -notcontains $env:USERNAME) {
+                return "$eventName rel=$relative"
+            }
+            return $eventName
         }
         'RefSetup: (.+?) file=(.*)$' { return Format-SetupFileEvent $Matches[1] $Matches[2] }
         'RefSetup: (.+)$' { return $Matches[1] }
@@ -1879,6 +1887,13 @@ function Test-GitCommands([string] $Tree) {
     $marker = Get-Item -Force -LiteralPath "$Tree\$runtime\libexec\git-core\dlls-copied"
     if ($marker.PSIsContainer -or $marker.Length -or ($marker.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
         !(Get-TestFileId $marker.FullName).EndsWith(':1')) { throw 'Invalid DLL copy marker' }
+    $mtab = Get-Item -Force -LiteralPath "$Tree\etc\mtab"
+    $required = [IO.FileAttributes]'System,Archive'
+    if (($mtab.Attributes -band $required) -ne $required -or ($mtab.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+        !(Get-TestFileId $mtab.FullName).EndsWith(':1') -or
+        (Get-FileHash -LiteralPath $mtab.FullName).Hash -ne 'a4ae02c5b911f6d8d47a2ba1336807ec055217b5c01b12c497fadea11f140d16') {
+        throw 'Invalid MSYS mount table'
+    }
     $bash = 'g=$(command -v git) || exit 31; ' +
         '[[ ${g%.exe}.exe -ef ./cmd/git.exe || ${g%.exe}.exe -ef ./{runtime}/bin/git.exe ]] || exit 32; ' +
         'p=$(git --exec-path) && [[ $p -ef ./{runtime}/libexec/git-core ]] || exit 33; git --version'
@@ -1891,10 +1906,13 @@ function Test-GitCommands([string] $Tree) {
         if ($LASTEXITCODE -ne 0 -or $actual.Count -ne 1 -or $actual[0] -cne $expected) { throw "git-version exit=$LASTEXITCODE" }
         $actual = @(& "$Tree\bin\bash.exe" --noprofile --norc -c ($bash.Replace('{runtime}', $runtime)))
         if ($LASTEXITCODE -ne 0 -or $actual.Count -ne 1 -or $actual[0] -cne $expected) { throw "bash exit=$LASTEXITCODE" }
-        $execPath = @(& "$Tree\cmd\git.exe" --exec-path)
-        if ($LASTEXITCODE -ne 0 -or $execPath.Count -ne 1 -or ![IO.Path]::IsPathFullyQualified($execPath[0]) -or
-            [IO.Path]::GetFullPath($execPath[0]) -ne "$Tree\$runtime\libexec\git-core") {
-            throw "git-runtime exit=$LASTEXITCODE"
+        # Git writes UTF-8, not the console code page, even with a non-ASCII installation root.
+        $output = Invoke-Probe "$Tree\cmd\git.exe" '--exec-path' 0
+        if ($output -cnotmatch '\A[^\r\n]+\r?\n\z') { throw 'git-runtime exit=0' }
+        $execPath = $output.TrimEnd([char[]]"`r`n")
+        if (![IO.Path]::IsPathFullyQualified($execPath) -or
+            [IO.Path]::GetFullPath($execPath) -ne "$Tree\$runtime\libexec\git-core") {
+            throw 'git-runtime exit=0'
         }
     } finally {
         $env:PATH = $old
@@ -2052,6 +2070,17 @@ function Set-GitMutation([string] $Kind, [string] $Stage, [string] $Final, [stri
             New-Item -Type HardLink -Path "$Outside\linked" -Target $marker | Out-Null
             return $marker
         }
+        'attributes' {
+            $marker = "$Stage\docs\filler"
+            [IO.File]::SetAttributes($marker, 'Hidden')
+            return $marker
+        }
+        'clear-archive' {
+            $marker = "$Final\LICENSE.txt"
+            if (!([IO.File]::GetAttributes($marker) -band [IO.FileAttributes]::Archive)) { throw 'Missing rename bit' }
+            [IO.File]::SetAttributes($marker, 'Normal')
+            return $marker
+        }
         'content' {
             $marker = "$Stage\LICENSE.txt"
             $data = [IO.File]::ReadAllBytes($marker)
@@ -2146,6 +2175,12 @@ function Test-PortableOwnership([string] $Case) {
     if ($expected -eq 20 -and !$log.Contains('PortableGit publish: ')) { throw 'Missing publication attempt' }
     if ($profile -eq 'init' -and !$log.Contains('PortableGit: initialization failure fixture')) { throw 'Missed init' }
     if ($profile -eq 'publish' -and !$log.Contains('PortableGit: partial publish fixture')) { throw 'Missed move' }
+    if ($kind -eq 'attributes' -and !$log.Contains('GitUnsafe check=attributes rel=docs/filler')) {
+        throw 'Missing relative path or attribute check'
+    }
+    if ($kind -eq 'clear-archive' -and !$log.Contains('GitUnsafe check=attributes file=LICENSE.txt')) {
+        throw 'Missed cleared archive bit'
+    }
     if ($expected -eq 20) {
         Assert-NoEntries "$parent\ref" $before
         Uninstall-Test "$parent\ref"
@@ -2158,7 +2193,7 @@ function Test-PortableOwnership([string] $Case) {
     } else {
         if ((Get-TestFileId $final) -cne $finalID) { throw 'Replaced existing target' }
         $left = @(Get-ChildItem -LiteralPath $final -Force -Recurse)
-        $count = if ($kind -in 'target','moved','case-target') { 1 } else { 0 }
+        $count = if ($kind -in 'target','moved','case-target','clear-archive') { 1 } else { 0 }
         if ($left.Count -ne $count) { throw 'Unexpected published items' }
     }
     if ($marker -and $sentinel -cne (Get-ItemSnapshot $marker)) { throw 'Lost sentinel' }
@@ -2427,6 +2462,7 @@ foreach ($case in 'control:none','init:none','post:none','publish:none',
          'before-bind:hidden','before-bind:empty','before-bind:post','before-bind:bat',
          'before-bind:missing','before-bind:content','before-bind:stream','before-bind:hardlink','before-bind:junction',
          'bad-tree:none','before-init:replace','before-init:case-source','before-init:source','after-init:dll',
+         'before-move:attributes','after-move:clear-archive',
          'before-move:source','before-move:target','after-move:source','after-move:target','after-move:moved',
          'after-move:case-source','undo:source','undo:target','undo:moved','undo:case-target') {
     Test-PortableOwnership $case

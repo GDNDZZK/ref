@@ -195,9 +195,10 @@ type
     Usable: Boolean;
   end;
   TGitBoundItem = record
-    Rel, SourceID, FinalID, SHA256, Stamp: String;
+    Rel, SourceID, FinalID, SHA256: String;
     Size: Int64;
-    Links: Cardinal;
+    Links, Attributes: Cardinal;
+    Modified: TFileTime;
     IsDir, CreatedFinal, Moved: Boolean;
   end;
   TGitBoundItems = array of TGitBoundItem;
@@ -1434,9 +1435,9 @@ var
   Directory: Boolean;
 begin
   FileName := AddBackslash(Tree) + Relative;
-  if ProbeLocalFile(FileName) <> LocalFilePresent then GitUnsafe(FileName);
+  if ProbeLocalFile(FileName) <> LocalFilePresent then GitUnsafe(FileName, 'program-probe');
   Result := GitIdentity(FileName, Directory);
-  if Directory then GitUnsafe(FileName);
+  if Directory then GitUnsafe(FileName, 'program-type');
 end;
 
 function SelectedPublishedGit(const Probe: TGitProbe): Boolean;
