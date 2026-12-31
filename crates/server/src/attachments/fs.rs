@@ -455,6 +455,8 @@ impl Entry {
 
     pub(super) fn resync(&self) -> Result<()> {
         self.verify()?;
+        // Only for fully verified existing files. Windows cannot flush a read-only handle.
+        #[cfg(not(windows))]
         self.file.sync_all().map_err(|_| Unavailable)?;
         self.dir.sync()?;
         self.verify()

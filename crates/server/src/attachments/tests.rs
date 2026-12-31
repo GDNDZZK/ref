@@ -116,7 +116,12 @@ fn roundtrip_and_dedup() {
         assert_eq!(key.mime(), mime);
         assert_eq!(key.size, bytes.len() as u64);
         assert_eq!(key.hex, digest(&bytes));
+        let shard = fs::shard(&depot.root, &key.hex[..2], &key.hex[2..4], false).unwrap();
+        let first = shard.open(&key.leaf()).unwrap();
         assert_eq!(publish(&depot, input(&bytes)), key);
+        let second = shard.open(&key.leaf()).unwrap();
+        assert_eq!(second.test_id(), first.test_id());
+        assert!(key.path(&depot.root.path).metadata().unwrap().permissions().readonly());
         assert_eq!(depot.read(&key).unwrap(), bytes);
     }
     let mut animation = Vec::new();
@@ -251,6 +256,51 @@ fn private_atomic_publish() {
     drop((shard, depot, second));
     other.close().unwrap();
     store.close().unwrap();
+    disk::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn matching_marker_rebinds_after_close() {
+    let (dir, store) = fixture();
+    let depot = store.attachments().unwrap();
+    let id = depot.identity.clone();
+    let marker_id = depot.marker;
+    drop(depot);
+    store.close().unwrap();
+
+    let db = Connection::open_with_flags(
+        dir.join("ref.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+    )
+    .unwrap();
+    let root = dir.join("attachments");
+    let marker = root.join(".store-id");
+    let entries: Vec<_> = root.read_dir().unwrap().map(|e| e.unwrap().path()).collect();
+    assert_eq!(entries, std::slice::from_ref(&marker));
+    assert!(marker.metadata().unwrap().permissions().readonly());
+    assert_eq!(disk::read(marker).unwrap(), id.as_bytes());
+
+    let changed = db
+        .execute(
+            "UPDATE attachment_store SET bound=0 WHERE singleton=1 AND id=? AND bound=1",
+            [&id],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+
+    let opened = gc::open_at(&dir, &db, false, 0).unwrap();
+    let rebound = opened.checkout(&db).unwrap();
+    assert_eq!(rebound.identity, id);
+    assert_eq!(rebound.marker, marker_id);
+    let bound: i64 = db
+        .query_row(
+            "SELECT bound FROM attachment_store WHERE singleton=1 AND id=?",
+            [&id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(bound, 1);
+    drop((opened, db));
     disk::remove_dir_all(dir).unwrap();
 }
 

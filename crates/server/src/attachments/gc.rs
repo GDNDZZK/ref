@@ -101,7 +101,7 @@ fn initialize(data: &Arc<fs::Dir>, lease: &Lease, db: &Connection) -> Result<(),
     let (id, bound) = identity(&tx)?;
     lease.verify()?;
     if !bound {
-        // The only resumable interruption is a durable matching marker with
+        // The only resumable interruption is a matching marker with
         // no other state. A bound database never reaches the create path.
         let mut marked = false;
         for e in root.entries()? {
