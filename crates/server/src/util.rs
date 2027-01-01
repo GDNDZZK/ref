@@ -126,16 +126,56 @@ fn ceil_boundary(s: &str, mut i: usize) -> usize {
     i.min(s.len())
 }
 
-/// Atomic file write: temp file in the same directory + rename. `private` => mode 0600.
+/// Create `path` (non-recursively), using mode `0700` on Unix. Existing directories are not modified.
+pub(crate) fn create_dir_private(path: &Path) -> std::io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(path)
+}
+
+/// Create `path` and any missing parents, using mode `0700` on Unix for newly created directories.
+/// Existing directories are left untouched (never chmodded, never rejecting 775 or symlinks).
+pub(crate) fn create_dir_all_private(path: &Path) -> std::io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(path)
+}
+
+/// Atomic file write: temp file in the same directory + sync + rename. `private` => mode 0600 on Unix.
+/// If `path` is an existing symlink to a file, writes alongside and replaces its target so the symlink stays intact.
 pub(crate) fn write_atomic(path: &Path, data: &[u8], private: bool) -> std::io::Result<()> {
     use std::io::Write;
-    // Windows: files under the user profile are already private to the user.
-    #[cfg(not(unix))]
-    let _ = private;
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
+    // Windows: files under the user profile use the system default user permissions.
+    let target = match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => match std::fs::canonicalize(path) {
+            Ok(real) => std::borrow::Cow::Owned(real),
+            Err(_) => std::borrow::Cow::Borrowed(path),
+        },
+        _ => std::borrow::Cow::Borrowed(path),
+    };
+    if let Some(dir) = target.parent()
+        && !dir.as_os_str().is_empty()
+    {
+        if private {
+            create_dir_all_private(dir)?;
+        } else {
+            std::fs::create_dir_all(dir)?;
+        }
     }
-    let tmp = path.with_extension(format!("tmp{}", random_hex(6)));
+    let stem = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file");
+    let tmp = target.with_file_name(format!(".{stem}.tmp-{}", random_hex(8)));
     let res = (|| {
         let mut opts = std::fs::OpenOptions::new();
         opts.write(true).create_new(true);
@@ -148,14 +188,19 @@ pub(crate) fn write_atomic(path: &Path, data: &[u8], private: bool) -> std::io::
         }
         let mut f = opts.open(&tmp)?;
         f.write_all(data)?;
-        // Best effort: the data is already written; a failed sync only weakens crash durability.
-        f.sync_all().ok();
+        f.sync_all()?;
         drop(f);
-        std::fs::rename(&tmp, path)
+        std::fs::rename(&tmp, target.as_ref())
     })();
-    if res.is_err() {
-        // The write error is the one to report; a failed cleanup adds nothing.
-        let _ = std::fs::remove_file(&tmp);
+    if res.is_err()
+        && let Err(clean_err) = std::fs::remove_file(&tmp)
+        && clean_err.kind() != std::io::ErrorKind::NotFound
+    {
+        tracing::warn!(
+            path = %tmp.display(),
+            error = %clean_err,
+            "failed to remove temporary file after atomic write error"
+        );
     }
     res
 }

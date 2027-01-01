@@ -423,7 +423,7 @@ pub enum MessageSource {
     Instructions { paths: Vec<String> },
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 pub struct Message {
     pub id: String,
     pub role: Role,
@@ -660,7 +660,7 @@ impl ToolState {
 // `Part::Tool` is much larger than the other variants. Boxing it would change every place that
 // builds or matches parts for a small memory saving, so the size difference is accepted.
 #[allow(clippy::large_enum_variant)]
-#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Part {
     Text {

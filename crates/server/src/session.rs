@@ -173,7 +173,7 @@ impl Session {
 }
 
 pub(crate) fn same_handoff_message(a: &Message, b: &Message) -> bool {
-    matches!((serde_json::to_vec(a), serde_json::to_vec(b)), (Ok(x), Ok(y)) if x == y)
+    a == b
 }
 
 fn with_handoff(
