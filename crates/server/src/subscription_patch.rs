@@ -3261,6 +3261,7 @@ mod tests {
         ] {
             untrusted(doc("{}"), doc(raw), &empty);
         }
+        let model = r#"{"provider":{"p":{"models":{"m":{"variants":{"v":{}}}}}}}"#;
         untrusted(
             doc(model),
             doc(&model.replace(r#""v":{}"#, r#""v":{"extraBody":{"model":"u"}}"#)),

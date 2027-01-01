@@ -268,7 +268,6 @@ Item {
 		if (chat.activeBlocks !== nextBlocks)
 			chat.activeBlocks = nextBlocks
 	}
-	Component.onCompleted: syncChatSession()
 	onSessionChanged: {
 		syncChatSession()
 		if (lightboxLoader.item)
@@ -765,6 +764,7 @@ Item {
 	}
 
 	Component.onCompleted: {
+		syncChatSession()
 		armKeys()
 		if (composerShown)
 			focusInput()

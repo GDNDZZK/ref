@@ -481,6 +481,7 @@ async fn mock_isolation_and_revalidation_in_flight() {
             agent: s.info().agent,
         },
         text: text.into(),
+        resolved: None,
     };
     crate::ops::persist(&hub, &s);
     {

@@ -128,13 +128,15 @@ fn ceil_boundary(s: &str, mut i: usize) -> usize {
 
 /// Create `path` (non-recursively), using mode `0700` on Unix. Existing directories are not modified.
 pub(crate) fn create_dir_private(path: &Path) -> std::io::Result<()> {
-    let mut builder = std::fs::DirBuilder::new();
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
+        std::fs::DirBuilder::new().mode(0o700).create(path)
     }
-    builder.create(path)
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir(path)
+    }
 }
 
 /// Create `path` and any missing parents, using mode `0700` on Unix for newly created directories.

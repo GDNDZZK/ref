@@ -503,6 +503,7 @@ impl ImageStore {
             return false;
         };
         let mut tunnel = tunnel.lock().unwrap();
+        let tunnel = &mut *tunnel;
         let MapEntry::Occupied(entry) = tunnel.entries.entry(generation.key.clone()) else {
             return false;
         };
@@ -531,6 +532,7 @@ impl ImageStore {
             return;
         };
         let mut tunnel = tunnel.lock().unwrap();
+        let tunnel = &mut *tunnel;
         let MapEntry::Occupied(entry) = tunnel.entries.entry(generation.key.clone()) else {
             return;
         };
@@ -599,6 +601,7 @@ impl ImageStore {
         let bind_digest = Sha256::digest(&bind).into();
         let tunnel = self.tunnel(&request.scope.0).ok_or(ImageError::Unbound)?;
         let mut tunnel = tunnel.lock().unwrap();
+        let tunnel = &mut *tunnel;
         let now = Instant::now();
         if request.deadline <= now || !tunnel.current(generation) {
             return Err(ImageError::Unbound);

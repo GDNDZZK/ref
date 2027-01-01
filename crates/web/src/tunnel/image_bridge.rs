@@ -543,7 +543,7 @@ impl ImageBridge {
                 }
                 Rpc::Hello
             }
-            "get_image" => return self.image_request(&client, message),
+            "get_image" => return self.image_request(&client, message.is_binary()),
             "list_sessions" => Rpc::LiveList,
             "attach" => Rpc::Attach {
                 sid: tracked_id(sid)?,
@@ -613,7 +613,7 @@ impl ImageBridge {
     fn image_request(
         &mut self,
         client: &Client<'_>,
-        message: UpMessage,
+        is_binary: bool,
     ) -> Result<Direction, BadFrame> {
         let id = client.id.ok_or(BadFrame)?;
         let reject = |code| Ok(Direction::Browser(error(id, code)));
@@ -704,7 +704,7 @@ impl ImageBridge {
             "id": id, "op": "get_image", "session_id": sid, "image_id": image_id,
         })
         .to_string();
-        Ok(Direction::Upstream(if message.is_binary() {
+        Ok(Direction::Upstream(if is_binary {
             UpMessage::binary(wire.into_bytes())
         } else {
             UpMessage::text(wire)

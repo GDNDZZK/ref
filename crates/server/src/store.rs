@@ -862,6 +862,7 @@ impl Store {
 pub(crate) struct StrictRange {
     pub(crate) writable_start: u64,
     pub(crate) messages: Vec<Message>,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) revision: u64,
     pub(crate) first_summary: Option<bool>,
     pub(crate) dup_anchor: Option<Message>,
@@ -1040,6 +1041,7 @@ fn open(data_dir: &Path, path: &Path) -> DbResult<Connection> {
         .recursive(true)
         .create(data_dir)
         .map_err(|e| format!("cannot create {}: {e}", data_dir.display()))?;
+    #[cfg(unix)]
     let existed = path.symlink_metadata().is_ok();
     let conn =
         Connection::open(path).map_err(|e| format!("cannot open {}: {e}", path.display()))?;
@@ -4030,7 +4032,15 @@ mod tests {
             .collect();
         let mut p = persisted("ses_inc", "/", 10, messages);
         assert_eq!(
-            commit_save(&mut db, &mut cache, &mut total, p.clone(), Some(&base)).unwrap(),
+            commit_save(
+                &mut db,
+                &mut cache,
+                &mut total,
+                p.clone(),
+                Some(&base),
+                None,
+            )
+            .unwrap(),
             SaveResult::Committed
         );
         assert_eq!(total, 1);
@@ -4039,7 +4049,15 @@ mod tests {
         // Identical snapshot: zero SQL writes and revision stays at 1.
         let before_unchanged = db.total_changes();
         assert_eq!(
-            commit_save(&mut db, &mut cache, &mut total, p.clone(), Some(&base)).unwrap(),
+            commit_save(
+                &mut db,
+                &mut cache,
+                &mut total,
+                p.clone(),
+                Some(&base),
+                None,
+            )
+            .unwrap(),
             SaveResult::Committed
         );
         assert_eq!(db.total_changes(), before_unchanged);
@@ -4049,7 +4067,15 @@ mod tests {
         p.messages[25] = msg("m25", "edited-25");
         let before_one = db.total_changes();
         assert_eq!(
-            commit_save(&mut db, &mut cache, &mut total, p.clone(), Some(&base)).unwrap(),
+            commit_save(
+                &mut db,
+                &mut cache,
+                &mut total,
+                p.clone(),
+                Some(&base),
+                None,
+            )
+            .unwrap(),
             SaveResult::Committed
         );
         assert_eq!(db.total_changes() - before_one, 2);
@@ -4059,7 +4085,7 @@ mod tests {
         p.messages.truncate(45);
         let before_trunc = db.total_changes();
         assert_eq!(
-            commit_save(&mut db, &mut cache, &mut total, p, Some(&base)).unwrap(),
+            commit_save(&mut db, &mut cache, &mut total, p, Some(&base), None).unwrap(),
             SaveResult::Committed
         );
         assert_eq!(db.total_changes() - before_trunc, 6);
@@ -4101,6 +4127,7 @@ mod tests {
                     vec![msg("a1", "1"), msg("a2", "2"), msg("a3", "3")],
                 )),
                 base_a.clone(),
+                None,
                 tx,
             ),
         ];
