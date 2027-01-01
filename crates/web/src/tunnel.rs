@@ -60,7 +60,8 @@ pub const MAX_HANDSHAKES: usize = 16;
 pub const MAX_ACTIVE: usize = 16;
 pub(crate) const FAST_BYTES: usize = 64 << 10;
 pub(crate) const STAGE_TIMEOUT: Duration = Duration::from_secs(10);
-static SLOW_WORK: Semaphore = Semaphore::const_new(2);
+const MAX_SLOW_WORK: usize = 8;
+static SLOW_WORK: Semaphore = Semaphore::const_new(MAX_SLOW_WORK);
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(60);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(90);
@@ -677,11 +678,8 @@ impl PumpHeart {
     }
 }
 
-fn stage_deadline(images: &ImageBridge) -> Instant {
-    let end = Instant::now() + STAGE_TIMEOUT;
-    images
-        .nearest_deadline()
-        .map_or(end, |(t, _)| end.min(t.into()))
+fn stage_deadline() -> Instant {
+    Instant::now() + STAGE_TIMEOUT
 }
 
 async fn await_stage<T>(
@@ -740,7 +738,7 @@ async fn upstream_reply(
                     state,
                     slow(move || inspect(message, observer_hello)),
                     heart,
-                    stage_deadline(images),
+                    stage_deadline(),
                     observer_hello,
                 )
                 .await??
@@ -937,7 +935,7 @@ async fn pump(
                 state,
                 work,
                 &mut heart,
-                stage_deadline(images),
+                stage_deadline(),
                 images.awaiting_observer_hello(),
             )
             .await
@@ -1815,7 +1813,7 @@ mod tests {
         release
     }
 
-    async fn stage_near_image_expiry() {
+    async fn stage_near_image_expiry(release: oneshot::Sender<()>) {
         let listener = TcpListener::bind((LOOPBACK, 0)).await.unwrap();
         let mut state = test_state(format!("ws://{}", listener.local_addr().unwrap()));
         state.heartbeat.ping_interval = Duration::from_secs(2);
@@ -1842,28 +1840,82 @@ mod tests {
             }
         }
 
-        // The image has five seconds left, less than a fresh ten-second stage.
+        // The image has five seconds left, less than a fresh ten-second stage. Release one
+        // slow-work slot shortly after image expiry (still well within STAGE_TIMEOUT): the large
+        // chat frame must pass without 4400/4413, followed by a single preview_timeout for id 2.
         let expiry = start + Duration::from_secs(60);
         let enter = expiry - STAGE_TIMEOUT / 2;
         while let Ok(msg) = tokio::time::timeout_at(enter, page.next()).await {
             assert!(msg.unwrap().unwrap().is_ping());
             page.flush().await.unwrap();
         }
-        peer.send(UpMessage::binary(vec![0; FAST_BYTES + 1]))
-            .await
-            .unwrap();
-        loop {
+        let release_at = expiry + Duration::from_secs(1);
+        tokio::spawn(async move {
+            tokio::time::sleep_until(release_at).await;
+            let _ = release.send(());
+        });
+        let payload = vec![b'x'; FAST_BYTES + 1];
+        peer.send(UpMessage::binary(payload.clone())).await.unwrap();
+        let mut saw_large = false;
+        let mut saw_timeout = false;
+        while !(saw_large && saw_timeout) {
             match page.next().await.unwrap().unwrap() {
                 UpMessage::Ping(_) => page.flush().await.unwrap(),
-                UpMessage::Close(Some(frame)) => {
-                    assert_eq!(u16::from(frame.code), CLOSE_UPSTREAM_LIMIT);
-                    break;
+                UpMessage::Binary(wire) => {
+                    let (kind, plain) = opener.open(&wire).unwrap();
+                    match kind {
+                        Kind::Binary => {
+                            assert_eq!(plain, payload);
+                            saw_large = true;
+                        }
+                        Kind::Text => {
+                            let reply: serde_json::Value = serde_json::from_slice(&plain).unwrap();
+                            assert_eq!(reply["id"], 2);
+                            assert_eq!(reply["ok"], false);
+                            assert_eq!(reply["code"], "preview_timeout");
+                            saw_timeout = true;
+                        }
+                    }
                 }
-                _ => panic!("image deadline lost during slow admission"),
+                other => panic!("unexpected frame near image expiry: {other:?}"),
             }
         }
         assert!(Instant::now() >= expiry);
-        assert!(Instant::now() < expiry + Duration::from_secs(3));
+        assert!(Instant::now() < expiry + Duration::from_secs(4));
+
+        // Tunnel stays healthy: heartbeat ping and subsequent ordinary RPCs both succeed.
+        let mut saw_ping = false;
+        let next_rpc = br#"{"id":4,"op":"ping"}"#;
+        let wire = sealer.seal(Kind::Text, next_rpc);
+        page.send(UpMessage::binary(wire)).await.unwrap();
+        let forwarded = peer.next().await.unwrap().unwrap().into_data();
+        let actual: serde_json::Value = serde_json::from_slice(&forwarded).unwrap();
+        assert_eq!(actual["id"], 4);
+        for reply in [
+            r#"{"kind":"response","id":3,"ok":true,"result":{}}"#,
+            r#"{"kind":"response","id":4,"ok":true,"result":{}}"#,
+        ] {
+            peer.send(UpMessage::text(reply)).await.unwrap();
+        }
+        let mut replied = Vec::new();
+        while replied.len() < 2 || !saw_ping {
+            match page.next().await.unwrap().unwrap() {
+                UpMessage::Ping(_) => {
+                    saw_ping = true;
+                    page.flush().await.unwrap();
+                }
+                UpMessage::Binary(wire) => {
+                    let (kind, plain) = opener.open(&wire).unwrap();
+                    assert_eq!(kind, Kind::Text);
+                    let reply: serde_json::Value = serde_json::from_slice(&plain).unwrap();
+                    assert_eq!(reply["ok"], true);
+                    replied.push(reply["id"].as_u64().unwrap());
+                }
+                other => panic!("unexpected frame after image expiry: {other:?}"),
+            }
+        }
+        assert_eq!(replied, vec![3, 4]);
+        page.close(None).await.unwrap();
         state.tunnels.close();
         state.tunnels.wait().await;
         assert_eq!(state.active.available_permits(), MAX_ACTIVE);
@@ -1885,7 +1937,7 @@ mod tests {
         };
         let state = Arc::new(state);
         let mut releases = Vec::new();
-        for remaining in [1, 0] {
+        for remaining in (0..MAX_SLOW_WORK).rev() {
             let waiter = test_state(url.clone());
             releases.push(timeout(WAIT, detach_seal(&waiter)).await.unwrap());
             assert_eq!(SLOW_WORK.available_permits(), remaining);
@@ -1935,9 +1987,8 @@ mod tests {
         state.tunnels.wait().await;
         assert_eq!(state.active.available_permits(), MAX_ACTIVE);
 
-        stage_near_image_expiry().await;
-        assert_eq!(SLOW_WORK.available_permits(), 0);
-        releases.pop().unwrap().send(()).unwrap();
+        stage_near_image_expiry(releases.pop().unwrap()).await;
+        assert_eq!(SLOW_WORK.available_permits(), 1);
         let (done, finished) = oneshot::channel();
         let completed = tokio::spawn(slow(move || {
             let frame = UpMessage::binary(vec![0; FAST_BYTES + 1]);
@@ -1946,19 +1997,24 @@ mod tests {
             inspected
         }));
         finished.await.unwrap();
-        // The result is still unclaimed. Only the other detached worker holds a slot.
+        // The result is still unclaimed. The remaining detached workers still hold their slots.
         let one = SLOW_WORK.acquire().await.unwrap();
         assert!(SLOW_WORK.try_acquire().is_err());
         let _inspected = completed.await.unwrap().unwrap();
-        releases.pop().unwrap().send(()).unwrap();
-        let two = SLOW_WORK.acquire().await.unwrap();
-        drop((one, two));
-        assert_eq!(SLOW_WORK.available_permits(), 2);
+        for release in releases {
+            release.send(()).unwrap();
+        }
+        let rest = SLOW_WORK
+            .acquire_many((MAX_SLOW_WORK - 1) as u32)
+            .await
+            .unwrap();
+        drop((one, rest));
+        assert_eq!(SLOW_WORK.available_permits(), MAX_SLOW_WORK);
     }
 
     const LIST_LIMIT: usize = 64 << 10;
     const REPORT_LIMIT: usize = 4 << 10;
-    const EXACT_BUDGET: Duration = Duration::from_secs(85);
+    const EXACT_BUDGET: Duration = Duration::from_secs(90);
 
     async fn capped(
         r: impl tokio::io::AsyncRead + Unpin,
@@ -2112,7 +2168,7 @@ mod tests {
             good.replace("70.01", "inf"),
             good.replace("70.01", "70.010"),
             good.replace("70.01", "69.99"),
-            good.replace("70.01", "85.01"),
+            good.replace("70.01", "90.01"),
             good.replace("ok\n\n", "ok\n"),
         ] {
             assert!(parse(bad.as_bytes()).is_none());
@@ -2140,7 +2196,7 @@ mod tests {
         let argv: Vec<_> = std::env::args_os().skip(1).collect();
         if argv.iter().any(|arg| arg == std::ffi::OsStr::new(MARKER)) {
             assert!(matches_child(&argv), "invalid isolated child arguments");
-            let until = Instant::now() + Duration::from_secs(80);
+            let until = Instant::now() + Duration::from_secs(85);
             tokio::time::timeout_at(until, saturated_pump())
                 .await
                 .unwrap();
@@ -2184,9 +2240,9 @@ mod tests {
         task.abort();
         assert!(task.await.unwrap_err().is_cancelled());
         // Abort only cancels the waiter, not the holding worker.
-        assert!(SLOW_WORK.available_permits() < 2);
+        assert!(SLOW_WORK.available_permits() < MAX_SLOW_WORK);
         release.send(()).unwrap();
-        let permits = timeout(WAIT, SLOW_WORK.acquire_many(2))
+        let permits = timeout(WAIT, SLOW_WORK.acquire_many(MAX_SLOW_WORK as u32))
             .await
             .unwrap()
             .unwrap();
