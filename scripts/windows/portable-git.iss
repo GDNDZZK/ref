@@ -795,61 +795,66 @@ begin
     end;
 end;
 
-procedure GitAppend(var List: TArrayOfString; var Count: Integer; const Item: String);
-var
-  Cap: Integer;
+function GitFindPattern(const Dir: String): String;
 begin
-  Cap := GetArrayLength(List);
-  if Count >= Cap then begin
-    if Cap < 64 then Cap := 64 else Cap := Cap * 2;
-    SetArrayLength(List, Cap);
-  end;
-  List[Count] := Item;
-  Count := Count + 1;
+  Result := Dir + '\*';
+  if (Length(Result) >= 248) and (Copy(Result, 1, 4) <> '\\?\') then
+    Result := '\\?\' + Result;
 end;
 
-procedure GitRecordTree(const Root, Rel: String; var Files, Dirs: TArrayOfString;
-  var FileCount, DirCount: Integer);
+// Record relative file and directory paths iteratively (BFS: parents before children).
+procedure GitRecordStage(var Stage: TGitStage);
 var
-  Dir, Name, ChildRel: String;
+  FileList, DirList: TStringList;
+  QueueIndex, I: Integer;
+  Rel, Dir, Name, ChildRel: String;
   Found: TGitFindData;
   H: NativeInt;
   Code: DWORD;
 begin
-  if Rel = '' then Dir := Root else Dir := Root + '\' + Rel;
-  H := GitFindFirst(Dir + '\*', Found);
-  if H = -1 then GitWinError(Dir, DLLGetLastError, 'find-first');
-  try
-    repeat
-      Name := GitLongName(Found);
-      if (Name = '.') or (Name = '..') then Continue;
-      if Rel = '' then ChildRel := Name else ChildRel := Rel + '\' + Name;
-      if (Found.Attributes and FILE_ATTRIBUTE_REPARSE_POINT) <> 0 then
-        GitUnsafe(Root + '\' + ChildRel, 'reparse');
-      if (Found.Attributes and FILE_ATTRIBUTE_DIRECTORY) <> 0 then begin
-        GitAppend(Dirs, DirCount, ChildRel);
-        GitRecordTree(Root, ChildRel, Files, Dirs, FileCount, DirCount);
-      end else
-        GitAppend(Files, FileCount, ChildRel);
-    until not GitFindNext(H, Found);
-    Code := DLLGetLastError;
-    if Code <> GitEnumerationEnd then GitWinError(Dir, Code, 'find-next');
-  finally
-    if not GitFindClose(H) then GitWinError(Dir, DLLGetLastError, 'find-close');
-  end;
-end;
-
-procedure GitRecordStage(var Stage: TGitStage);
-var
-  FileCount, DirCount: Integer;
-begin
+  Log('RefSetup: GitRecordStage');
   SetArrayLength(Stage.Files, 0);
   SetArrayLength(Stage.Dirs, 0);
-  FileCount := 0;
-  DirCount := 0;
-  GitRecordTree(Stage.Root, '', Stage.Files, Stage.Dirs, FileCount, DirCount);
-  SetArrayLength(Stage.Files, FileCount);
-  SetArrayLength(Stage.Dirs, DirCount);
+  FileList := TStringList.Create;
+  try
+    DirList := TStringList.Create;
+    try
+      QueueIndex := -1;
+      while QueueIndex < DirList.Count do begin
+        if QueueIndex < 0 then Rel := '' else Rel := DirList.Strings[QueueIndex];
+        QueueIndex := QueueIndex + 1;
+        if Rel = '' then Dir := Stage.Root else Dir := Stage.Root + '\' + Rel;
+        H := GitFindFirst(GitFindPattern(Dir), Found);
+        if H = -1 then GitWinError(Dir, DLLGetLastError, 'find-first');
+        try
+          repeat
+            Name := GitLongName(Found);
+            if (Name = '.') or (Name = '..') then Continue;
+            if Rel = '' then ChildRel := Name else ChildRel := Rel + '\' + Name;
+            if (Found.Attributes and FILE_ATTRIBUTE_REPARSE_POINT) <> 0 then Continue;
+            if (Found.Attributes and FILE_ATTRIBUTE_DIRECTORY) <> 0 then
+              DirList.Add(ChildRel)
+            else
+              FileList.Add(ChildRel);
+          until not GitFindNext(H, Found);
+          Code := DLLGetLastError;
+          if Code <> GitEnumerationEnd then GitWinError(Dir, Code, 'find-next');
+        finally
+          if not GitFindClose(H) then GitWinError(Dir, DLLGetLastError, 'find-close');
+        end;
+      end;
+      SetArrayLength(Stage.Files, FileList.Count);
+      for I := 0 to FileList.Count - 1 do
+        Stage.Files[I] := FileList.Strings[I];
+      SetArrayLength(Stage.Dirs, DirList.Count);
+      for I := 0 to DirList.Count - 1 do
+        Stage.Dirs[I] := DirList.Strings[I];
+    finally
+      DirList.Free;
+    end;
+  finally
+    FileList.Free;
+  end;
 end;
 
 function GitTopName(const Rel: String): String;
