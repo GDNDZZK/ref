@@ -9,7 +9,6 @@ from __future__ import annotations
 import argparse
 import contextlib
 import functools
-import hashlib
 import http.client
 import io
 import json
@@ -17,6 +16,7 @@ import os
 import re
 import sys
 import tempfile
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -30,6 +30,7 @@ DEFAULT_API_URL = "https://api.github.com"
 DEFAULT_USER_AGENT = "ref-release-meta-sync"
 GITHUB_API_VERSION = "2022-11-28"
 HTTP_TIMEOUT_SECS = 30
+HTTP_MAX_ATTEMPTS = 3
 U64_MAX = (1 << 64) - 1
 
 _ASCII_ID_RE = re.compile(r"^[A-Za-z0-9-]+$", re.ASCII)
@@ -252,12 +253,35 @@ _HTTP_OPENER = urllib.request.build_opener(_CrossHostAuthStripRedirectHandler())
 
 
 def _http_get(url: str, headers: dict[str, str]) -> tuple[bytes, Any]:
-    req = urllib.request.Request(url, headers=headers, method="GET")
-    try:
-        with _HTTP_OPENER.open(req, timeout=HTTP_TIMEOUT_SECS) as resp:
-            return resp.read(), resp.headers
-    except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as err:
-        raise RuntimeError(f"network error fetching {url}: {err}") from err
+    last_err: Exception | None = None
+    for attempt in range(1, HTTP_MAX_ATTEMPTS + 1):
+        req = urllib.request.Request(url, headers=headers, method="GET")
+        try:
+            with _HTTP_OPENER.open(req, timeout=HTTP_TIMEOUT_SECS) as resp:
+                return resp.read(), resp.headers
+        except urllib.error.HTTPError as err:
+            last_err = err
+            # Retry transient server errors and rate-limit responses.
+            if err.code in (429, 500, 502, 503, 504) and attempt < HTTP_MAX_ATTEMPTS:
+                time.sleep(attempt * 2)
+                continue
+            body_snippet = ""
+            try:
+                body_snippet = err.read(300).decode("utf-8", errors="replace").strip()
+            except (OSError, http.client.HTTPException, ValueError) as read_err:
+                print(
+                    f"warning: failed to read HTTP {err.code} error body for {url}: {read_err}",
+                    file=sys.stderr,
+                )
+            detail = f": {body_snippet}" if body_snippet else ""
+            raise RuntimeError(f"HTTP {err.code} fetching {url}{detail}") from err
+        except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as err:
+            last_err = err
+            if attempt < HTTP_MAX_ATTEMPTS:
+                time.sleep(attempt * 2)
+                continue
+            raise RuntimeError(f"network error fetching {url}: {err}") from err
+    raise RuntimeError(f"failed fetching {url}: {last_err}")
 
 
 def _github_headers(token: str | None, accept: str) -> dict[str, str]:
@@ -455,110 +479,6 @@ def build_metadata(
         "releases": index_releases,
     }
     return index_obj, release_files
-
-
-RC12 = "v0.3.0-rc.12"
-
-
-def rc12_names() -> set[str]:
-    names = set()
-    for arch in ("aarch64", "x86_64"):
-        for platform in ("apple-darwin", "unknown-linux-gnu", "pc-windows-msvc"):
-            target = f"{arch}-{platform}"
-            suffix = "tar.gz"
-            if platform == "pc-windows-msvc":
-                names.add(f"ref-setup-{RC12}-{target}.exe")
-                suffix = "zip"
-            names.update(f"ref-{kind}-{RC12}-{target}.{suffix}" for kind in ("tui", "web", "gui", "all"))
-    return names
-
-
-def rc12_assets(raw: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
-    matches = [r for r in raw if r.get("tag_name") == RC12]
-    if not matches:
-        return {}
-    release, = matches
-    if release.get("draft") is not False or release.get("prerelease") is not True or release.get("name") != RC12:
-        raise RuntimeError("expected a published rc.12 prerelease")
-    assets = {a["name"]: a for a in release["assets"]}
-    if len(release["assets"]) != 27 or assets.keys() != rc12_names() | {"SHA256SUMS"}:
-        raise RuntimeError("unexpected rc.12 assets")
-    for name, asset in assets.items():
-        if asset["state"] != "uploaded" or asset["size"] <= 0 or not re.fullmatch("sha256:[0-9a-f]{64}", asset["digest"]):
-            raise RuntimeError(f"invalid uploaded rc.12 asset: {name}")
-    return assets
-
-
-def canonical_manifest(checks: dict[str, str]) -> str:
-    return "".join(f"{checks[name]}  {name}\n" for name in sorted(checks))
-
-
-def committed_rc12(previous: Path, old: dict) -> str:
-    entries = [r for r in old["releases"] if r["tag"] == RC12]
-    if not entries:
-        return ""
-    path = release_path_for_tag(RC12)
-    if len(entries) != 1:
-        raise RuntimeError("duplicate committed rc.12 index entry")
-    if entries[0]["path"] != path or entries[0]["prerelease"] is not True:
-        raise RuntimeError("invalid committed rc.12 index entry")
-
-    detail = json.loads((previous / path).read_text(encoding="utf-8"))
-    if detail["tag"] != RC12 or detail["prerelease"] is not True:
-        raise RuntimeError("invalid committed rc.12 detail")
-    checks = {a["name"]: a["sha256"] for a in detail["assets"]}
-    if len(detail["assets"]) != 26 or checks.keys() != rc12_names():
-        raise RuntimeError("invalid committed rc.12 asset set")
-    valid = all(isinstance(v, str) and re.fullmatch(r"[0-9a-f]{64}", v) for v in checks.values())
-    if not valid or len(set(checks.values())) != 26:
-        raise RuntimeError("invalid committed rc.12 asset digests")
-    return hashlib.sha256(canonical_manifest(checks).encode("ascii")).hexdigest()
-
-
-def expected_rc12(committed: str, supplied: str, *, publishing: bool, reading: bool) -> str:
-    if not publishing and not committed:
-        raise RuntimeError("rc.12 not indexed; first publication requires release.yml acceptance")
-    if reading and not publishing and not supplied:
-        return committed
-    if not supplied:
-        raise RuntimeError("missing rc.12 acceptance digest" if reading else "missing rc.12 readback digest")
-    if committed and committed != supplied:
-        raise RuntimeError("rc.12 digest differs from committed release-meta")
-    return supplied
-
-
-def rc12_manifest(assets: dict, text: str, expected: str) -> dict[str, str]:
-    digest = hashlib.sha256(text.encode("ascii")).hexdigest()
-    if digest != expected or assets["SHA256SUMS"]["digest"] != "sha256:" + digest:
-        raise RuntimeError("rc.12 manifest digest mismatch")
-    checks = {name: assets[name]["digest"][7:] for name in rc12_names()}
-    if text != canonical_manifest(checks) or len(set(checks.values())) != 26:
-        raise RuntimeError("invalid rc.12 manifest or asset digest")
-    return checks
-
-
-def readback(assets: dict, token: str | None, expected: str) -> None:
-    manifest = assets["SHA256SUMS"]
-    text = fetch_sha256sums_for_asset(manifest, token)
-    checks = rc12_manifest(assets, text, expected)
-    for name, digest in checks.items():
-        asset = assets[name]
-        request = urllib.request.Request(asset["browser_download_url"], headers={"User-Agent": DEFAULT_USER_AGENT})
-        with urllib.request.urlopen(request, timeout=HTTP_TIMEOUT_SECS) as stream:
-            actual = hashlib.file_digest(stream, "sha256").hexdigest()
-        if actual != digest:
-            raise RuntimeError(f"download digest mismatch: {name}")
-    with open(os.environ["GITHUB_OUTPUT"], "a", encoding="ascii") as output:
-        print(f"manifest={expected}", file=output)
-
-
-def check_rc12(index: dict, files: dict, checks: dict, old: dict, publishing: bool) -> None:
-    detail = files[release_path_for_tag(RC12)]
-    digests = {a["name"]: a["sha256"] for a in detail["assets"]}
-    if detail["tag"] != RC12 or not detail["prerelease"] or len(detail["assets"]) != 26 or digests != checks:
-        raise RuntimeError("rc.12 detail mismatch")
-    if publishing and (index["latest_all"] != RC12 or index["latest_stable"] != old["latest_stable"]):
-        raise RuntimeError("unexpected latest release while publishing rc.12")
 
 
 def _dump_json(obj: Any) -> str:
@@ -1100,56 +1020,6 @@ def run_self_test() -> None:
     else:
         raise AssertionError("expected RuntimeError when SHA256SUMS download fails")
 
-    checks = {name: hashlib.sha256(name.encode()).hexdigest() for name in sorted(rc12_names())}
-    text = "".join(f"{digest}  {name}\n" for name, digest in checks.items())
-    expected = hashlib.sha256(text.encode()).hexdigest()
-    assets = [{"name": name, "state": "uploaded", "size": 1, "digest": "sha256:" + digest}
-              for name, digest in {**checks, "SHA256SUMS": expected}.items()]
-    rc = dict(tag_name=RC12, name=RC12, prerelease=True, draft=False, assets=assets)
-    assert rc12_manifest(rc12_assets([rc]), text, expected) == checks
-    idx, details = build_metadata([rc, *sample_raw], lambda _: text)
-    check_rc12(idx, details, checks, index1, True)
-    check_rc12(dict(idx, latest_all="v0.3.0", latest_stable="v0.3.0"), details, checks, idx, False)
-    with tempfile.TemporaryDirectory() as tmp:
-        previous = Path(tmp)
-        write_metadata(previous, idx, details)
-        committed = committed_rc12(previous, idx)
-        assert committed == expected
-        assert not committed_rc12(previous, index1)
-    assert expected_rc12("", expected, publishing=True, reading=True) == expected
-    assert expected_rc12(committed, "", publishing=False, reading=True) == expected
-    assert expected_rc12(committed, expected, publishing=False, reading=False) == expected
-
-    # A replacement with mutually consistent assets, API digests and SHA256SUMS.
-    replaced = dict(checks)
-    replaced[assets[0]["name"]] = "b" * 64
-    changed_text = canonical_manifest(replaced)
-    changed_hash = hashlib.sha256(changed_text.encode()).hexdigest()
-    changed_assets = rc12_assets([rc])
-    for name, digest in {**replaced, "SHA256SUMS": changed_hash}.items():
-        changed_assets[name] = dict(changed_assets[name], digest="sha256:" + digest)
-    assert rc12_manifest(changed_assets, changed_text, changed_hash) == replaced
-    for reject in (
-        lambda: expected_rc12("", "", publishing=True, reading=True),
-        lambda: expected_rc12("", expected, publishing=False, reading=True),
-        lambda: expected_rc12("", expected, publishing=False, reading=False),
-        lambda: expected_rc12(committed, "", publishing=False, reading=False),
-        lambda: expected_rc12(committed, changed_hash, publishing=False, reading=False),
-        lambda: expected_rc12(committed, changed_hash, publishing=False, reading=True),
-        lambda: rc12_manifest(changed_assets, changed_text, committed),
-        lambda: rc12_assets([dict(rc, draft=True)]),
-        lambda: rc12_assets([dict(rc, prerelease=False)]),
-        lambda: rc12_assets([dict(rc, assets=assets[1:])]),
-        lambda: rc12_manifest(rc12_assets([rc]), text, "a" * 64),
-        lambda: check_rc12(idx, details, checks, dict(index1, latest_stable=None), True),
-        lambda: check_rc12(idx, details, {}, index1, True),
-    ):
-        try:
-            reject()
-        except RuntimeError:
-            continue
-        raise AssertionError("accepted invalid rc.12 metadata")
-
     print("sync-release-meta.py self-test passed.")
 
 
@@ -1166,14 +1036,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--existing-dir",
         type=Path,
         default=None,
-        help="Previous metadata for rc.12 verification and generated_at debounce (default: --output-dir).",
+        help="Optional directory with previous metadata to compare against for generated_at debounce (default: --output-dir).",
     )
     parser.add_argument(
         "--self-test",
         action="store_true",
         help="Run offline self-tests without making network requests.",
     )
-    parser.add_argument("--readback", action="store_true")
     return parser.parse_args(argv)
 
 
@@ -1183,7 +1052,7 @@ def main(argv: list[str] | None = None) -> int:
         run_self_test()
         return 0
 
-    if args.output_dir is None and not args.readback:
+    if args.output_dir is None:
         print("error: --output-dir is required unless --self-test is specified", file=sys.stderr)
         return 2
 
@@ -1192,35 +1061,10 @@ def main(argv: list[str] | None = None) -> int:
     api_url = os.environ.get("GITHUB_API_URL", "").strip() or DEFAULT_API_URL
 
     raw_releases = fetch_all_releases(api_url=api_url, repository=repository, token=token)
-    assets = rc12_assets(raw_releases)
-    expected = os.environ.get("RC12_MANIFEST", "")
-    require_rc = os.environ.get("PUBLISH_TAG") == RC12
-    publishing = require_rc and os.environ.get("GITHUB_EVENT_NAME") == "push"
-    previous = args.existing_dir or args.output_dir
-    if previous is None:
-        raise RuntimeError("readback requires --existing-dir for rc.12 verification")
-    index_path = previous / "index.json"
-    if assets and not index_path.is_file():
-        raise RuntimeError("missing committed release-meta index for rc.12")
-    old = json.loads(index_path.read_text(encoding="utf-8")) if index_path.exists() else {"releases": []}
-    committed = committed_rc12(previous, old)
-    if not assets and (expected or require_rc or committed):
-        raise RuntimeError("missing rc.12 release")
-    if assets:
-        expected = expected_rc12(committed, expected, publishing=publishing, reading=args.readback)
-    if args.readback:
-        if assets:
-            readback(assets, token, expected)
-        return 0
-
-    def load(asset: dict) -> str:
-        return fetch_sha256sums_for_asset(asset, token)
-
-    index_obj, release_files = build_metadata(raw_releases, sha256sums_loader=load)
-    if assets:
-        manifest = assets["SHA256SUMS"]
-        checks = rc12_manifest(assets, load(manifest), expected)
-        check_rc12(index_obj, release_files, checks, old, publishing)
+    index_obj, release_files = build_metadata(
+        raw_releases,
+        sha256sums_loader=lambda asset: fetch_sha256sums_for_asset(asset, token),
+    )
     changed = write_metadata(
         output_dir=args.output_dir,
         index_obj=index_obj,

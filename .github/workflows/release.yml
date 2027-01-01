@@ -44,19 +44,7 @@ jobs:
           [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF_TYPE" == tag &&
              '${{ github.event.created }}' == true && '${{ github.event.deleted }}' == false &&
              "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9a-zA-Z.-]+)?$ ]] || exit 1
-          # Actions expressions ignore case. Never route an alias through the ordinary ZIP path.
-          if [[ "${GITHUB_REF_NAME,,}" == v0.3.0-rc.12 && "$GITHUB_REF_NAME" != v0.3.0-rc.12 ]]; then
-            echo '::error::Noncanonical spelling of v0.3.0-rc.12.'
-            exit 1
-          fi
-          mode=zip
-          if [[ "$GITHUB_REF_NAME" == v0.3.0-rc.12 ]]; then
-            [[ "$GITHUB_REPOSITORY" == GDNDZZK/ref && "$GITHUB_RUN_ATTEMPT" == 1 ]] || {
-              echo '::error::rc.12 requires a first attempt in GDNDZZK/ref.'; exit 1
-            }
-            mode=publish
-          fi
-          echo "mode=$mode" >> "$GITHUB_OUTPUT"
+          echo "mode=publish" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
@@ -561,18 +549,13 @@ jobs:
           from pathlib import Path
           env = os.environ
           version = env['GITHUB_REF_NAME'] if env['GITHUB_EVENT_NAME'] == 'push' else env['GITHUB_SHA'][:7]
-          rc12 = version.casefold() == 'v0.3.0-rc.12'
-          if rc12 and version != 'v0.3.0-rc.12':
-              raise SystemExit('Noncanonical spelling of v0.3.0-rc.12')
-          if rc12 and env['SETUP_MODE'] != 'publish':
-              raise SystemExit('rc.12 cannot be released without both installers')
           targets = [f'{arch}-{os}' for arch in ('aarch64', 'x86_64')
                      for os in ('unknown-linux-gnu', 'apple-darwin', 'pc-windows-msvc')]
           def names(target):
               win = target.endswith('-windows-msvc')
               suffix = '.zip' if win else '.tar.gz'
               expected = {f'ref-{kind}-{version}-{target}{suffix}' for kind in ('tui', 'web', 'gui', 'all')}
-              if win and (rc12 or env['SETUP_MODE'] == 'publish'):
+              if win and env['SETUP_MODE'] == 'publish':
                   expected.add(f'ref-setup-{version}-{target}.exe')
               return expected
           def exact(directory, expected, folders=False):
@@ -642,10 +625,9 @@ jobs:
                   raise SystemExit('Unexpected package target')
               expected = names(target)
               exact(dist, expected)
-              if rc12 or env['SETUP_MODE'] == 'test':
-                  for name in expected:
-                      if name.endswith(('.zip', '.tar.gz')):
-                          verify_notices(dist / name, name.removesuffix('.zip').removesuffix('.tar.gz'))
+              for name in expected:
+                  if name.endswith(('.zip', '.tar.gz')):
+                      verify_notices(dist / name, name.removesuffix('.zip').removesuffix('.tar.gz'))
               if env['RUNNER_OS'] == 'Windows':
                   checked = {'all': ('zip', 'INSPECTED_ZIP')}
                   if env['SETUP_MODE'] == 'publish':
@@ -670,8 +652,9 @@ jobs:
                   (source / name).rename(dist / name)
               assets.update(expected)
           exact(dist, assets)
-          if rc12 and len(assets) != 26:
-              raise SystemExit('rc.12 requires 24 archives and two installers')
+          expected_count = 26 if env['SETUP_MODE'] == 'publish' else 24
+          if len(assets) != expected_count:
+              raise SystemExit(f'Expected {expected_count} release assets, found {len(assets)}')
           digests = set()
           with (dist / 'SHA256SUMS').open('x', encoding='ascii') as out:
               for name in sorted(assets):
@@ -681,10 +664,9 @@ jobs:
                       raise SystemExit('Duplicate release digest')
                   digests.add(digest)
                   print(f'{digest}  {name}', file=out)
-          if rc12:
-              exact(dist, assets | {'SHA256SUMS'})
-              if len((dist / 'SHA256SUMS').read_bytes().splitlines()) != 26:
-                  raise SystemExit('Expected 26 rc.12 checksums')
+          exact(dist, assets | {'SHA256SUMS'})
+          if len((dist / 'SHA256SUMS').read_bytes().splitlines()) != expected_count:
+              raise SystemExit(f'Expected {expected_count} checksums in SHA256SUMS')
           PY
           if [[ "$TARGET" == aggregate ]]; then (cd dist && sha256sum --strict --quiet -c SHA256SUMS); fi
 
@@ -720,34 +702,10 @@ jobs:
           path: dist/SHA256SUMS
           if-no-files-found: error
 
-  rc12-acceptance:
-    if: github.event_name == 'push' && github.ref == 'refs/tags/v0.3.0-rc.12'
-    needs: [frontend, package]
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: read
-    outputs:
-      manifest_sha256: ${{ steps.final_bytes.outputs.manifest_sha256 }}
-    steps:
-      - *get-packages
-      - *checksums
-      - name: Record final-byte digest
-        id: final_bytes
-        shell: bash
-        run: |
-          manifest=$(sha256sum -- dist/SHA256SUMS)
-          manifest=${manifest%% *}
-          [[ "$manifest" =~ ^[0-9a-f]{64}$ ]] || exit 1
-          echo "manifest_sha256=$manifest" >> "$GITHUB_OUTPUT"
-
   publish:
     name: checksums and release
-    needs: [frontend, package, rc12-acceptance]
-    if: >-
-      github.event_name == 'push' && github.ref_type == 'tag' && !cancelled() && !failure() &&
-      needs.frontend.result == 'success' && needs.package.result == 'success' &&
-      ((github.ref == 'refs/tags/v0.3.0-rc.12' && needs.rc12-acceptance.result == 'success') ||
-       (github.ref != 'refs/tags/v0.3.0-rc.12' && needs.rc12-acceptance.result == 'skipped'))
+    needs: [frontend, package]
+    if: github.event_name == 'push' && github.ref_type == 'tag'
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -758,28 +716,6 @@ jobs:
           persist-credentials: false
       - *get-packages
       - *checksums
-      - name: Verify accepted bytes and dedicated rc.12 notes
-        shell: bash
-        env:
-          ACCEPTANCE_MANIFEST_SHA256: ${{ needs.rc12-acceptance.outputs.manifest_sha256 }}
-        run: |
-          if [[ "$GITHUB_REF_NAME" == v0.3.0-rc.12 ]]; then
-            manifest=$(sha256sum -- dist/SHA256SUMS)
-            manifest=${manifest%% *}
-            [[ "$ACCEPTANCE_MANIFEST_SHA256" =~ ^[0-9a-f]{64}$ && "$manifest" == "$ACCEPTANCE_MANIFEST_SHA256" ]] || {
-              echo '::error::Missing, invalid or mismatched rc.12 manifest digest.'
-              exit 1
-            }
-          fi
-          if [[ "${GITHUB_REF_NAME,,}" == v0.3.0-rc.12 ]]; then
-            notes_file=.github/release-notes/v0.3.0-rc.12.md
-            notices=https://github.com/GDNDZZK/ref/blob/v0.3.0-rc.12/docs/third-party-notices.md
-            if [[ ! -f "$notes_file" || -L "$notes_file" ]] ||
-              ! grep -Fq -e "]($notices)" -e "<$notices>" -- "$notes_file"; then
-              echo '::error::Missing dedicated rc.12 notes or notices link.'
-              exit 1
-            fi
-          fi
       - *upload-checksums
 
       # The text of the release is .github/release-notes/<tag>.md when that file exists
@@ -791,7 +727,6 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          if [[ "$TAG" == v0.3.0-rc.12 && "$GITHUB_RUN_ATTEMPT" != 1 ]]; then exit 1; fi
           existing=$(gh api --paginate "repos/$GH_REPO/releases?per_page=100" --jq '.[].tag_name')
           if grep -Fqx -- "$TAG" <<< "$existing"; then
             echo 'Refusing to replace an existing release.' >&2
@@ -809,44 +744,18 @@ jobs:
           notes_file=".github/release-notes/$TAG.md"
           if [[ ! -f "$notes_file" && "$TAG" == *-* ]]; then notes_file=".github/release-notes/${TAG%%-*}.md"; fi
           prerelease_flag=()
-          if [[ "$TAG" == *-* ]]; then prerelease_flag=(--prerelease); fi
-          if [[ "$TAG" == v0.3.0-rc.12 ]]; then prerelease_flag+=(--latest=false); fi
+          if [[ "$TAG" == *-* ]]; then prerelease_flag=(--prerelease --latest=false); fi
           if [[ -f "$notes_file" ]]; then
             gh release create "$TAG" dist/* --verify-tag ${prerelease_flag[@]+"${prerelease_flag[@]}"} --notes-file "$notes_file" --title "$TAG"
           else
             gh release create "$TAG" dist/* --verify-tag ${prerelease_flag[@]+"${prerelease_flag[@]}"} --generate-notes --title "$TAG"
           fi
 
-  readback:
-    needs: [publish, rc12-acceptance]
-    if: "!cancelled() && needs.publish.result == 'success'"
-    runs-on: ubuntu-24.04
-    outputs:
-      manifest: ${{ steps.check.outputs.manifest }}
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          sparse-checkout: .github/scripts
-          persist-credentials: false
-      - uses: actions/checkout@v7
-        with:
-          ref: refs/heads/release-meta
-          path: previous-meta
-          persist-credentials: false
-      - id: check
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-          PUBLISH_TAG: ${{ github.ref_name }}
-          RC12_MANIFEST: ${{ needs.rc12-acceptance.outputs.manifest_sha256 }}
-        run: python3 .github/scripts/sync-release-meta.py --readback --existing-dir previous-meta
-
   # Syncs static release metadata to the orphan `release-meta` branch after publishing.
   sync-meta:
     name: sync release metadata
-    needs: [publish, readback]
-    if: >-
-      github.event_name == 'push' && github.ref_type == 'tag' &&
-      !cancelled() && !failure() && needs.publish.result == 'success' && needs.readback.result == 'success'
+    needs: [publish]
+    if: github.event_name == 'push' && github.ref_type == 'tag'
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -862,6 +771,4 @@ jobs:
       - name: Sync release metadata
         env:
           GITHUB_TOKEN: ${{ github.token }}
-          PUBLISH_TAG: ${{ github.ref_name }}
-          RC12_MANIFEST: ${{ needs.readback.outputs.manifest }}
         run: bash .github/scripts/publish-release-meta.sh
