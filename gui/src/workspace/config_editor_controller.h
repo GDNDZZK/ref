@@ -13,6 +13,7 @@
 #include <QVariant>
 #include <QVariantList>
 #include <QVariantMap>
+#include <QTimer>
 
 #include <optional>
 
@@ -206,22 +207,10 @@ private:
 		int end = 0;
 	};
 	struct ResetStep { DraftState before; DraftState after; };
-	struct KnownPaths
-	{
-		QMap<QString, QStringList> paths;
-		QMap<QString, QString> puts;
-		void clear()
-		{
-			paths.clear();
-			puts.clear();
-		}
-		bool operator==(const KnownPaths&) const = default;
-	};
 	struct ResetCheck
 	{
 		QStringList extra;
 		int hidden = 0;
-		KnownPaths next;
 		bool operator==(const ResetCheck&) const = default;
 	};
 	struct ResetReview
@@ -235,18 +224,15 @@ private:
 		DraftState before;
 		proto::ResetTarget target;
 		proto::SubscriptionEdits saved;
-		KnownPaths known;
 		QList<proto::ConfigChange> marks;
 		proto::ConfigResetPreview preview;
 		ResetCheck check;
 	};
-	static bool matchesSavedScope(const proto::SubscriptionEdits& prior, const KnownPaths& known,
-	                              const QList<proto::ConfigChange>& changes, const OrderedJsonObject& baseline,
-	                              const OrderedJsonObject& result, const QStringList& released);
 	std::optional<ResetCheck> extraReleases(const ResetReview& review) const;
 	bool currentReview(const ResetReview& review) const;
 	void adoptReset(ResetReview review);
 	void clearReview();
+	void syncChanges() const;
 	DraftState draft() const;
 	void restoreDraft(const DraftState& state, const OrderedJsonObject& root);
 	bool restoreSavedEdits();
@@ -259,7 +245,7 @@ private:
 	};
 	BeforeInstall beforeInstall() const;
 	void notifyInstalled(const BeforeInstall& before, Installation kind, bool busyChanged, bool failed = false);
-	void updateChanges(bool branch = true);
+	void updateChanges(bool branch = true, bool defer = false);
 	bool visualRoundTripSafe(QStringView raw) const;
 	std::optional<QString> expectedRevision() const;
 	QString editError(const QString& code) const;
@@ -296,14 +282,14 @@ private:
 	QString m_baselineRawText;
 	bool m_hasValidBaseline = true;
 	std::optional<proto::SubscriptionEdits> m_edits;
-	// Adopted evidence about saved removals constrains this baseline, not an undo step.
-	KnownPaths m_knownPaths;
 	std::optional<proto::ConfigSubscription> m_savedBinding;
 	QStringList m_releaseIds;
 	std::optional<OrderedJsonObject> m_anchor;
 	QList<proto::ConfigChange> m_anchorChanges;
 	DraftOrigins m_origins;
-	QList<proto::ConfigChange> m_changes;
+	mutable QList<proto::ConfigChange> m_changes;
+	mutable bool m_changesDirty = false;
+	QTimer m_changesTimer;
 	std::optional<ResetReview> m_resetReview;
 	QList<ResetStep> m_undo;
 	QList<ResetStep> m_redo;

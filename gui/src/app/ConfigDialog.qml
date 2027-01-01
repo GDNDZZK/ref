@@ -36,7 +36,7 @@ FocusScope {
 	readonly property bool canCreateSelected: editor.canEdit && !editor.selectedFileExists && !isSubscribedProfile
 	readonly property bool canSave: editor.canEdit && !editor.busy && !showingPreview && !hasBlockingError
 		&& (effectiveDirty || canCreateSelected)
-	readonly property bool canReset: editor.canEdit && !editor.busy && !hasBlockingError && !pendingDirtyAction
+	readonly property bool canReset: editor.canEdit && (editor.editStatus === "ready" || editor.editStatus === "conflict") && !editor.busy && !hasBlockingError && !pendingDirtyAction
 	readonly property var changes: editor.subscriptionChanges
 	property bool sectionHasError: false
 	property bool sectionHasPending: false
@@ -56,9 +56,9 @@ FocusScope {
 		switch (editor.editStatus) {
 		case "conflict": return qsTr("Upstream conflict. Reset the conflicting items together or reset all, then save.")
 		case "trust_required": return qsTr("The destination changed. Review the source and create a separate subscription.")
-		case "baseline_missing":
-		case "damaged":
-		case "drift": return qsTr("Subscription baseline unavailable. Keep a copy and reload or explicitly unlink.")
+		case "drift": return qsTr("Local file drifted from subscription baseline. You can still save locally, refresh to review changes, or unlink.")
+		case "baseline_missing": return qsTr("Subscription baseline missing. You can still save locally, refresh, or unlink.")
+		case "damaged": return qsTr("Subscription state unavailable. Keep a copy and reload or explicitly unlink.")
 		default: return String(editor.selectedSubscription.lastError ?? "")
 		}
 	}

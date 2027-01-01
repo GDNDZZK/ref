@@ -361,10 +361,8 @@ bool sameBinding(const proto::ConfigSubscription& a, const proto::ConfigSubscrip
 
 bool matchesSave(const proto::ConfigFilesInfo& info, const QString& file, const QString& sent,
                  const QString& baseline, const std::optional<proto::SubscriptionEdits>& prior,
-                 const QStringList& released, const QMap<QString, QStringList>& known,
-                 const std::optional<proto::ConfigSubscription>& binding, std::optional<OrderedJsonObject>& resultRoot)
+                 const QStringList& released, const std::optional<proto::ConfigSubscription>& binding)
 {
-	resultRoot.reset();
 	if(info.selectedFile != file || !validSelection(info) || info.subscriptionEdits.has_value() != prior.has_value()
 	   || info.parseError || !info.parsed.isObject() || !ConfigJsonPatcher::parseJsonc(info.rawText))
 	{
@@ -385,14 +383,21 @@ bool matchesSave(const proto::ConfigFilesInfo& info, const QString& file, const 
 	}
 
 	const auto& next = *info.subscriptionEdits;
-	const bool unchanged = next.revision == prior->revision;
-	if(next.status != "ready"_L1)
+	const bool statusOk = next.status == "ready"_L1
+		|| (prior->status == "drift"_L1 && next.status == "drift"_L1)
+		|| (prior->status == "baseline_missing"_L1 && next.status == "baseline_missing"_L1);
+	if(!statusOk)
 	{
 		return false;
 	}
+	const bool unchanged = next.revision == prior->revision;
 	// Only a structural no-op can return the old token and the old source text.
-	if(unchanged && (prior->status != "ready"_L1 || !released.isEmpty() || info.rawText != baseline
+	if(unchanged && (prior->status != next.status || !released.isEmpty() || info.rawText != baseline
 	                 || next.changes.size() != prior->changes.size()))
+	{
+		return false;
+	}
+	if(prior->status == "conflict"_L1 && !prior->changes.isEmpty() && released.isEmpty())
 	{
 		return false;
 	}
@@ -412,23 +417,14 @@ bool matchesSave(const proto::ConfigFilesInfo& info, const QString& file, const 
 		{
 			return false;
 		}
-		if(old != saved.cend() && !item.path.isEmpty())
+		if(old != saved.cend() && !old->path.isEmpty() && !item.path.isEmpty() && old->path != item.path)
 		{
-			const auto path = old->path.isEmpty() ? known.value(*item.id) : old->path;
-			if(!path.isEmpty() && path != item.path)
-			{
-				return false;
-			}
+			return false;
 		}
 	}
 	const auto draft = ConfigJsonPatcher::comparisonRoot(sent);
 	const auto returned = ConfigJsonPatcher::comparisonRoot(info.rawText);
-	if(!draft || !returned || *draft != *returned)
-	{
-		return false;
-	}
-	resultRoot = *returned;
-	return true;
+	return draft && returned && *draft == *returned;
 }
 
 QVariantMap fileEntryToMap(const proto::ConfigFileEntry& entry)
@@ -473,6 +469,15 @@ ConfigEditorController::ConfigEditorController(Connection& connection, BackendCo
 	, m_connection(connection)
 	, m_backendConfig(backendConfig)
 {
+	m_changesTimer.setSingleShot(true);
+	m_changesTimer.setInterval(120);
+	connect(&m_changesTimer, &QTimer::timeout, this, [this] {
+		if(m_changesDirty)
+		{
+			syncChanges();
+			emit draftEditsChanged();
+		}
+	});
 	connect(&m_connection, &Connection::stateChanged, this, [this] {
 		const auto before = beforeInstall();
 		const bool failed = m_saving && m_savePhase != SavePhase::Finishing;
@@ -486,8 +491,9 @@ ConfigEditorController::ConfigEditorController(Connection& connection, BackendCo
 		{
 			m_errorText = editError(uncertain ? u"config_commit_unknown"_s : QString());
 		}
+		m_changesTimer.stop();
+		m_changesDirty = false;
 		m_loaded = false;
-		m_knownPaths.clear();
 		m_savedBinding.reset();
 		m_resetReview.reset();
 		m_loading = m_saving = false;
@@ -863,7 +869,7 @@ void ConfigEditorController::setRawText(const QString& newText)
 	}
 
 	updateDirty(m_rawText != m_baselineRawText);
-	updateChanges();
+	updateChanges(true, m_mode == "json"_L1);
 	emit rawTextChanged();
 }
 
@@ -1398,7 +1404,6 @@ void ConfigEditorController::applyServerInfo(const proto::ConfigFilesInfo& info,
 {
 	const auto before = beforeInstall();
 	m_loaded = false;
-	m_knownPaths.clear();
 	m_savedBinding.reset();
 	m_configDir = info.configDir;
 	m_selectedFile = info.selectedFile;
@@ -1640,7 +1645,6 @@ QCoro::Task<> ConfigEditorController::saveTask()
 	const auto baselineRoot = m_baselineRoot;
 	const bool validBaseline = m_hasValidBaseline;
 	const auto released = m_releaseIds;
-	const auto known = m_knownPaths;
 	const auto binding = m_savedBinding;
 	const auto cwd = optionalCwd();
 	const auto current = [this, self, epoch, serial] {
@@ -1652,7 +1656,7 @@ QCoro::Task<> ConfigEditorController::saveTask()
 	const auto sameDraft = [&] {
 		if(!owns() || version != m_draftSerial || !canEdit() || m_loading || m_resetReview || !m_parseError.isEmpty()
 		   || fileName != m_selectedFile || wasSubscribed != m_selectedFileSubscribed || mode != m_mode || raw != m_rawText
-		   || expected != expectedRevision() || released != m_releaseIds || known != m_knownPaths || cwd != optionalCwd()
+		   || expected != expectedRevision() || released != m_releaseIds || cwd != optionalCwd()
 		   || validBaseline != m_hasValidBaseline || baseline != m_baselineRawText || baselineRoot != m_baselineRoot
 		   || binding.has_value() != m_savedBinding.has_value() || (binding && !sameBinding(*binding, *m_savedBinding))
 		   || prior.has_value() != m_edits.has_value())
@@ -1713,11 +1717,8 @@ QCoro::Task<> ConfigEditorController::saveTask()
 	{
 		co_return;
 	}
-	std::optional<OrderedJsonObject> resultRoot;
 	const bool accepted = result && sameDraft()
-		&& matchesSave(*result, fileName, content, baseline, prior, released, known.paths, binding, resultRoot)
-		&& (!wasSubscribed || (prior && validBaseline && resultRoot && result->subscriptionEdits
-		    && matchesSavedScope(*prior, known, result->subscriptionEdits->changes, baselineRoot, *resultRoot, released)));
+		&& matchesSave(*result, fileName, content, baseline, prior, released, binding);
 	if(!accepted)
 	{
 		// Preserve V4's provenance/code policy. Install its lock and message together
@@ -2091,8 +2092,9 @@ void ConfigEditorController::reset()
 	const bool busy = isBusy();
 	const bool failed = m_savePhase == SavePhase::Preparing || m_savePhase == SavePhase::Sent;
 	m_savePhase = SavePhase::None;
+	m_changesTimer.stop();
+	m_changesDirty = false;
 	m_loaded = false;
-	m_knownPaths.clear();
 	m_savedBinding.reset();
 	++m_fetchSerial;
 	++m_mutationEpoch;
