@@ -1320,6 +1320,7 @@ QCoro::Task<Workspace::Done> Workspace::show(QString sessionId, std::optional<re
 		// The user has moved on to another session, entered split view, detached, or disconnected meanwhile.
 		// Only release an extra server-side subscription when nobody else needs this session,
 		// and never call detach()/background() on an unattached controller.
+		bool unzoomed = false;
 		if(attached && m_connection.isConnected())
 		{
 			const bool stillForegroundNeeded = (m_current != nullptr && m_current->sessionId() == sessionId)
@@ -1336,23 +1337,23 @@ QCoro::Task<Workspace::Done> Workspace::show(QString sessionId, std::optional<re
 						if(targetPtr && targetPtr->isAttached())
 						{
 							beginUnzooming(sessionId);
+							unzoomed = true;
 							const Result<void> bg = co_await targetPtr->background();
 							if(!self)
 							{
 								co_return Result<void>();
 							}
-							endUnzooming(sessionId);
 							logDropped(bg, "background"_L1, sessionId);
 						}
 						else
 						{
 							beginUnzooming(sessionId);
+							unzoomed = true;
 							const Result<void> detached = co_await m_connection.backend().client().detach(sessionId);
 							if(!self)
 							{
 								co_return Result<void>();
 							}
-							endUnzooming(sessionId);
 							logDropped(detached, "detach"_L1, sessionId);
 						}
 					}
@@ -1371,6 +1372,10 @@ QCoro::Task<Workspace::Done> Workspace::show(QString sessionId, std::optional<re
 		if(m_split && m_tiles.indexOf(sessionId) >= 0 && !m_leaving.contains(sessionId))
 		{
 			syncTiles();
+		}
+		if(unzoomed && self)
+		{
+			endUnzooming(sessionId);
 		}
 		co_return Result<void>();
 	}

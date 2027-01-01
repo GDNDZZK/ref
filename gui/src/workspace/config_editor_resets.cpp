@@ -567,18 +567,6 @@ void ConfigEditorController::resetOverrides(const QVariantMap& target, bool all)
 	}
 	m_changesTimer.stop();
 	syncChanges();
-	const QPointer<ConfigEditorController> self(this);
-	const int epoch = m_mutationEpoch, serial = m_fetchSerial;
-	const auto version = m_draftSerial;
-	if(std::exchange(m_draftEditsPending, false))
-	{
-		emit draftEditsChanged();
-		if(!self || epoch != m_mutationEpoch || serial != m_fetchSerial || version != m_draftSerial
-		   || isBusy() || !canEdit() || !hasResetBaseline(m_edits) || !m_anchor || !m_parseError.isEmpty())
-		{
-			return;
-		}
-	}
 	proto::ResetTarget selection{.all = all};
 	if(!all)
 	{
@@ -590,10 +578,21 @@ void ConfigEditorController::resetOverrides(const QVariantMap& target, bool all)
 		}
 		if(!currentTarget(selection, m_changes, *m_edits, m_releaseIds))
 		{
+			const QPointer<ConfigEditorController> self(this);
+			const int epoch = m_mutationEpoch, serial = m_fetchSerial;
+			const auto version = m_draftSerial;
 			setErrorText(editError(u"invalid_reset"_s));
+			if(self && epoch == m_mutationEpoch && serial == m_fetchSerial && version == m_draftSerial
+			   && std::exchange(m_draftEditsPending, false))
+			{
+				emit draftEditsChanged();
+			}
 			return;
 		}
 	}
+	const QPointer<ConfigEditorController> self(this);
+	const int epoch = m_mutationEpoch, serial = m_fetchSerial;
+	const auto version = m_draftSerial;
 	setErrorText({});
 	if(!self || epoch != m_mutationEpoch || serial != m_fetchSerial || version != m_draftSerial)
 	{
@@ -739,6 +738,10 @@ QCoro::Task<> ConfigEditorController::previewResetTask(QString file, QString exp
 	if(!currentReview(review))
 	{
 		setLoading(false);
+		if(current() && review.version == m_draftSerial && std::exchange(m_draftEditsPending, false))
+		{
+			emit draftEditsChanged();
+		}
 		co_return;
 	}
 	auto result = co_await m_connection.backend().client().previewConfigReset(
@@ -774,6 +777,10 @@ QCoro::Task<> ConfigEditorController::previewResetTask(QString file, QString exp
 	if(current())
 	{
 		setLoading(false);
+		if(current() && review.version == m_draftSerial && std::exchange(m_draftEditsPending, false))
+		{
+			emit draftEditsChanged();
+		}
 	}
 }
 

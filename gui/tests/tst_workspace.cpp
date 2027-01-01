@@ -52,6 +52,14 @@ public:
 	{
 		fake.onRequest = [this](const QJsonObject& request) { answer(request); };
 		fake.onHello = [this](const QJsonObject& hello) {
+			for(const QString& id : std::as_const(m_foregroundIds))
+			{
+				if(m_sessions.contains(id))
+				{
+					m_sessions[id][u"attached"_s] = std::max(0, m_sessions[id].value(u"attached"_s).toInt() - 1);
+				}
+			}
+			m_foregroundIds.clear();
 			QJsonObject result{{u"server_version"_s, FakeServerVersion}, {u"protocol"_s, m_protocol}};
 			if(m_readonly)
 			{
@@ -222,6 +230,7 @@ public:
 
 	void remove(const QString& id)
 	{
+		m_foregroundIds.remove(id);
 		m_sessions.remove(id);
 		broadcast();
 	}
@@ -358,12 +367,16 @@ public:
 				m_heldDetach = request;
 				return;
 			}
-			if(m_sessions.contains(id))
+			const bool wasForeground = m_foregroundIds.remove(id);
+			if(wasForeground && m_sessions.contains(id))
 			{
-				m_sessions[id][u"attached"_s] = 0;
+				m_sessions[id][u"attached"_s] = std::max(0, m_sessions[id].value(u"attached"_s).toInt() - 1);
 			}
 			m_fake.respond(request, {});
-			broadcast();
+			if(wasForeground)
+			{
+				broadcast();
+			}
 		}
 		else if(op == u"close"_s)
 		{
@@ -652,6 +665,7 @@ public:
 				}
 				(*it)[u"live"_s] = false;
 				(*it)[u"attached"_s] = 0;
+				m_foregroundIds.remove(it.key());
 				members.append(QJsonObject{{u"session_id"_s, it.key()}, {u"position"_s, pos++}, {u"info"_s, *it}});
 			}
 			if(members.isEmpty())
@@ -683,6 +697,7 @@ public:
 					{
 						m_sessions[sid][u"live"_s] = false;
 						m_sessions[sid][u"attached"_s] = 0;
+						m_foregroundIds.remove(sid);
 					}
 					members.append(QJsonObject{{u"session_id"_s, sid}, {u"position"_s, pos++}, {u"info"_s, m_sessions.value(sid)}});
 				}
@@ -748,6 +763,7 @@ public:
 			{
 				m_sessions[sid][u"live"_s] = false;
 				m_sessions[sid][u"attached"_s] = 0;
+				m_foregroundIds.remove(sid);
 			}
 			for(int i = 0; i < m_groups.size(); ++i)
 			{
@@ -1018,7 +1034,19 @@ public:
 		QJsonObject info = m_sessions.value(id);
 		const bool wasLive = info.value(u"live"_s).toBool(true);
 		info[u"live"_s] = true;
-		info[u"attached"_s] = request.value(u"foreground"_s).toBool() ? 1 : 0;
+		const bool foreground = !m_readonly && request.value(u"foreground"_s).toBool();
+		if(foreground)
+		{
+			if(!m_foregroundIds.contains(id))
+			{
+				m_foregroundIds.insert(id);
+				info[u"attached"_s] = info.value(u"attached"_s).toInt() + 1;
+			}
+		}
+		else if(m_foregroundIds.remove(id))
+		{
+			info[u"attached"_s] = std::max(0, info.value(u"attached"_s).toInt() - 1);
+		}
 		m_sessions[id] = info;
 		if(!wasLive)
 		{
@@ -1046,6 +1074,7 @@ public:
 
 	FakeBackend& m_fake;
 	QMap<QString, QJsonObject> m_sessions;
+	QSet<QString> m_foregroundIds;
 	QMap<QString, QJsonArray> m_messages;
 	QMap<QString, QJsonArray> m_questions;
 	bool m_holdQuestionReply = false;
@@ -4584,20 +4613,18 @@ void TestWorkspace::splitTilesTrackAttachedOnlyInfoEventsWithoutSessionsBroadcas
 	QVERIFY(f.workspace->session(u"ses_c"_s) == nullptr);
 
 	// Another client attaches ses_b: only an Info event arrives (no Sessions broadcast).
-	QJsonObject sesBAttached = f.stub.info(u"ses_b"_s);
-	sesBAttached[u"attached"_s] = 1;
+	f.stub.setAttached(u"ses_b"_s, 1);
 	f.fake.send({{u"kind"_s, u"event"_s},
 	             {u"session_id"_s, u"ses_b"_s},
-	             {u"event"_s, QJsonObject{{u"type"_s, u"info"_s}, {u"info"_s, sesBAttached}}}});
+	             {u"event"_s, QJsonObject{{u"type"_s, u"info"_s}, {u"info"_s, f.stub.info(u"ses_b"_s)}}}});
 	QTRY_COMPARE(f.workspace->tiles()->rowCount(), 0);
 	QTRY_VERIFY(!f.workspace->session(u"ses_b"_s)->isAttached());
 
 	// Another client releases ses_c (which has no ChatSession yet): Info event adds its tile and attaches it.
-	QJsonObject sesCFree = f.stub.info(u"ses_c"_s);
-	sesCFree[u"attached"_s] = 0;
+	f.stub.setAttached(u"ses_c"_s, 0);
 	f.fake.send({{u"kind"_s, u"event"_s},
 	             {u"session_id"_s, u"ses_c"_s},
-	             {u"event"_s, QJsonObject{{u"type"_s, u"info"_s}, {u"info"_s, sesCFree}}}});
+	             {u"event"_s, QJsonObject{{u"type"_s, u"info"_s}, {u"info"_s, f.stub.info(u"ses_c"_s)}}}});
 	QTRY_COMPARE(f.workspace->tiles()->rowCount(), 1);
 	QCOMPARE(f.workspace->visibleSessionIds(), (QStringList{u"ses_c"_s}));
 	QTRY_VERIFY(f.workspace->session(u"ses_c"_s) != nullptr && f.workspace->session(u"ses_c"_s)->isAttached());

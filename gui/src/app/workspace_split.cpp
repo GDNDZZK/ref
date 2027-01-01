@@ -642,6 +642,7 @@ QCoro::Task<> Workspace::zoomTask(QString sessionId)
 	const bool superseded = !stillCurrent() || (zoomedPtr && zoomedPtr->attachGeneration() != attachGen);
 	if(superseded)
 	{
+		bool unzoomed = false;
 		if(attached && m_connection.isConnected())
 		{
 			const bool stillForegroundNeeded = (m_current != nullptr && m_current->sessionId() == sessionId)
@@ -658,23 +659,23 @@ QCoro::Task<> Workspace::zoomTask(QString sessionId)
 						if(zoomedPtr && zoomedPtr->isAttached())
 						{
 							beginUnzooming(sessionId);
+							unzoomed = true;
 							const Result<void> bg = co_await zoomedPtr->background();
 							if(!self)
 							{
 								co_return;
 							}
-							endUnzooming(sessionId);
 							logDropped(bg, "background"_L1, sessionId);
 						}
 						else
 						{
 							beginUnzooming(sessionId);
+							unzoomed = true;
 							const Result<void> detached = co_await m_connection.backend().client().detach(sessionId);
 							if(!self)
 							{
 								co_return;
 							}
-							endUnzooming(sessionId);
 							logDropped(detached, "detach"_L1, sessionId);
 						}
 					}
@@ -705,6 +706,10 @@ QCoro::Task<> Workspace::zoomTask(QString sessionId)
 		if(m_split && m_tiles.indexOf(sessionId) >= 0 && !m_leaving.contains(sessionId))
 		{
 			syncTiles();
+		}
+		if(unzoomed && self)
+		{
+			endUnzooming(sessionId);
 		}
 		co_return;
 	}
