@@ -1066,24 +1066,17 @@ void SessionDirectory::onFrame(const proto::ServerFrame& frame)
 		}
 		QSet<QString> newLiveIds;
 		newLiveIds.reserve(sessions->sessions.size());
-		bool sessionAdded = false;
 		for(const proto::SessionInfo& info : sessions->sessions)
 		{
 			newLiveIds.insert(info.id);
 			m_pendingClosedHistoryIds.remove(info.id);
 			m_awaitingCloseHistoryIds.remove(info.id);
-			if(!oldLiveIds.contains(info.id))
-			{
-				sessionAdded = true;
-			}
 		}
-		bool sessionClosed = false;
 		bool unnotifiedClose = false;
 		for(const QString& oldId : std::as_const(oldLiveIds))
 		{
 			if(!newLiveIds.contains(oldId))
 			{
-				sessionClosed = true;
 				if(!m_pendingClosedHistoryIds.remove(oldId))
 				{
 					m_awaitingCloseHistoryIds.insert(oldId);
@@ -1098,16 +1091,9 @@ void SessionDirectory::onFrame(const proto::ServerFrame& frame)
 			{
 				m_closeFallbackTimer.start();
 			}
-			else
+			else if(m_awaitingCloseHistoryIds.isEmpty())
 			{
-				if(m_awaitingCloseHistoryIds.isEmpty())
-				{
-					m_closeFallbackTimer.stop();
-				}
-				if(!sessionClosed && !sessionAdded)
-				{
-					refreshHistory(false);
-				}
+				m_closeFallbackTimer.stop();
 			}
 		}
 		return;

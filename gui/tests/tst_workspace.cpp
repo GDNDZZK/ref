@@ -1318,6 +1318,7 @@ private slots:
 	void anOfferAnsweredElsewhereKeepsTheViewsAndAttachesTheLiveOnes();
 	void anOfferIgnoredElsewhereClosesTheViewsWithoutAttaching();
 	void theViewedSessionIsNotOpenedInFrontInSplitView();
+	void switchingSessionsDoesNotRefetchHistory();
 };
 
 void TestWorkspace::opensTheSessionFromTheCommandLine()
@@ -3251,11 +3252,11 @@ void TestWorkspace::resolveSessionsInvalidatesOnHistoryChangedAndLiveNameChange(
 	QTRY_VERIFY(f.workspace->knownSessions().value(u"ids"_s).toMap().value(u"ses_old"_s).toBool());
 	QVERIFY(!f.workspace->knownSessions().value(u"ids"_s).toMap().contains(u"ses_late"_s));
 
-	// Status-only live update (including the 1s delayed history refresh) does not invalidate resolved sessions.
+	// Status-only live update neither triggers a delayed history refresh nor invalidates resolved sessions.
 	const qsizetype historyCallsBefore = f.stub.requests(u"list_history"_s).size();
 	f.stub.setState(u"ses_a"_s, u"running"_s);
 	QTest::qWait(1300);
-	QVERIFY(f.stub.requests(u"list_history"_s).size() > historyCallsBefore);
+	QCOMPARE(f.stub.requests(u"list_history"_s).size(), historyCallsBefore);
 	f.workspace->requestSessionResolution(u"ses_old"_s);
 	f.workspace->requestSessionResolution(u"ses_late"_s);
 	QTest::qWait(QuietMs);
@@ -4441,6 +4442,27 @@ void TestWorkspace::theViewedSessionIsNotOpenedInFrontInSplitView()
 	QVERIFY(!stub.requests(u"attach"_s).last().value(u"foreground"_s).toBool());
 	QTest::qWait(settleMs);
 	QVERIFY(workspace.current() == nullptr); // not opened in front
+}
+
+void TestWorkspace::switchingSessionsDoesNotRefetchHistory()
+{
+	Fixture f(refgui::proto::ProtocolVersion, true, {}, [](StubServer& stub) {
+		stub.addHistory(u"hist_1"_s, 10);
+	});
+	QTRY_VERIFY(f.workspace->historyLoaded());
+	QTRY_COMPARE(f.workspace->sessions()->rowCount(), 2);
+	const qsizetype historyCallsBefore = f.stub.requests(u"list_history"_s).size();
+
+	f.workspace->openSession(u"ses_b"_s);
+	QTRY_COMPARE(f.workspace->currentId(), u"ses_b"_s);
+	f.workspace->openSession(u"ses_a"_s);
+	QTRY_COMPARE(f.workspace->currentId(), u"ses_a"_s);
+	QTest::qWait(1200);
+	QCOMPARE(f.stub.requests(u"list_history"_s).size(), historyCallsBefore);
+
+	// Real HistoryChanged events still trigger a history refresh.
+	f.stub.pushHistoryChanged();
+	QTRY_VERIFY(f.stub.requests(u"list_history"_s).size() > historyCallsBefore);
 }
 
 QTEST_MAIN(TestWorkspace)

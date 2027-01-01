@@ -1442,6 +1442,14 @@ void TstSessionList::sessionsFrameResumeAndCloseCoordinateWithoutDuplicateHistor
 	QTest::qWait(200);
 	QCOMPARE(historyRequests.size(), requestsAfterInit);
 
+	// 1b. Same live ID set with only attached count/title changes -> only setLive, 0 list_history RPCs even past HistoryDelay.
+	const QJsonObject h2Attached = sessionInfoJson(u"ses_h2"_s, {.title = u"H2 active"_s, .createdAt = 20, .attached = 1, .live = true});
+	fake.send({{u"kind"_s, u"sessions"_s}, {u"sessions"_s, QJsonArray{live1, h2Attached}}});
+	QTRY_VERIFY(directory.find(u"ses_h2"_s) != nullptr && directory.find(u"ses_h2"_s)->attached == 1);
+	QCOMPARE(directory.find(u"ses_h2"_s)->title, u"H2 active"_s);
+	QTest::qWait(1150);
+	QCOMPARE(historyRequests.size(), requestsAfterInit);
+
 	// 2. Closing ses_h2: SessionsFrame followed by HistoryChanged(Upserted) -> 0 list_history RPCs.
 	const QJsonObject h2Closed = sessionInfoJson(u"ses_h2"_s, {.title = u"H2"_s, .createdAt = 20, .live = false, .closedAt = 400});
 	fake.send({{u"kind"_s, u"sessions"_s}, {u"sessions"_s, QJsonArray{live1}}});
