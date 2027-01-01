@@ -1715,7 +1715,7 @@ mod tests {
         ));
 
         let edit = hub.update.session_edit().unwrap();
-        crate::ops::close_in_batch(&hub, &s, &edit, Some(&mut batch))
+        crate::ops::close_in_batch(&hub, &s, &edit, Some(&mut batch), None)
             .await
             .unwrap();
         drop(batch);
@@ -1776,7 +1776,7 @@ mod tests {
             assert!(c.out.drain().is_empty());
 
             let edit = hub.update.session_edit().unwrap();
-            crate::ops::close_in_batch(&hub, &s, &edit, Some(&mut batch))
+            crate::ops::close_in_batch(&hub, &s, &edit, Some(&mut batch), None)
                 .await
                 .unwrap();
             drop(batch);

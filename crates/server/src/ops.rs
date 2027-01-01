@@ -658,7 +658,7 @@ pub(crate) fn enqueue_checked_locked(
     };
     snapshot.force_persist |= force;
     in_time()?;
-    hub.store.save_checked(snapshot, st.text_base.clone())
+    hub.store.save_checked(snapshot, st.text_base.clone(), None)
 }
 
 /// Abort, persist and unload a live session; clients learn of the new history entry.
@@ -737,7 +737,7 @@ pub(crate) async fn close_in_edit(
     s: &Arc<Session>,
     edit: &SessionEdit,
 ) -> Result<(), String> {
-    close_in_batch(hub, s, edit, None).await
+    close_in_batch(hub, s, edit, None, None).await
 }
 
 pub(crate) async fn close_in_batch<'a>(
@@ -745,9 +745,10 @@ pub(crate) async fn close_in_batch<'a>(
     s: &Arc<Session>,
     edit: &SessionEdit,
     batch: Option<&mut CloseBatch<'a>>,
+    stash: Option<String>,
 ) -> Result<(), String> {
     let owner = Arc::new(hub.begin_sid(&s.id, SidIntent::Close)?);
-    close_inner(hub, s, edit, &owner, false, batch).await
+    close_inner(hub, s, edit, &owner, false, batch, stash).await
 }
 
 pub(crate) async fn close_peer_in_edit(
@@ -758,7 +759,7 @@ pub(crate) async fn close_peer_in_edit(
     let owner = Arc::new(hub.begin_sid(&s.id, SidIntent::Close)?);
     #[cfg(test)]
     crate::hub::tests::pause_at("peer-close-reserved");
-    close_inner(hub, s, edit, &owner, true, None).await
+    close_inner(hub, s, edit, &owner, true, None, None).await
 }
 
 pub(crate) async fn close_owned(
@@ -770,7 +771,7 @@ pub(crate) async fn close_owned(
     if owner.kind != SidIntent::Delete {
         return Err(SESSION_GONE.into());
     }
-    close_inner(hub, s, edit, owner, false, None).await
+    close_inner(hub, s, edit, owner, false, None, None).await
 }
 
 async fn close_inner<'a>(
@@ -780,8 +781,8 @@ async fn close_inner<'a>(
     owner: &Arc<SidLease>,
     peer: bool,
     batch: Option<&mut CloseBatch<'a>>,
+    stash: Option<String>,
 ) -> Result<(), String> {
-    {
         let mut st = s.lock();
         can_close(hub, s, &st, owner, peer)?;
         crate::engine::abort_locked(hub, s, &mut st, true);
@@ -816,7 +817,7 @@ async fn close_inner<'a>(
         snapshot.info.closed_at = st.info.closed_at;
         let info = snapshot.info.clone();
         let base = st.text_base.clone();
-        let queued = hub.store.save_checked(snapshot, base.clone());
+        let queued = hub.store.save_checked(snapshot, base.clone(), stash);
         let draft = CloseDraft {
             hub: Arc::downgrade(hub),
             attached: st.info.attached,

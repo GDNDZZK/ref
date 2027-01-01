@@ -147,7 +147,12 @@ enum Cmd {
     Save(Box<Persisted>),
     Load(String, Reply<Persisted>),
     SaveLive(Box<Persisted>, Arc<TextBase>),
-    SaveChecked(Box<Persisted>, Arc<TextBase>, Reply<SaveResult>),
+    SaveChecked(
+        Box<Persisted>,
+        Arc<TextBase>,
+        Option<String>,
+        Reply<SaveResult>,
+    ),
     LoadForLive(String, Reply<LiveLoad>),
     LoadMessagesRangeStrict(String, u64, u64, Reply<StrictRange>),
     LoadDisplayRange(String, u64, u64, u64, Reply<Vec<Message>>),
@@ -210,7 +215,7 @@ enum Cmd {
     DeleteSession(String, Reply<bool>),
     SetPinned(String, Option<i64>, Reply<Option<SessionInfo>>),
     SetStashedResume(String, Option<String>, Reply<()>),
-    TakeStashedResume(String, Reply<Option<String>>),
+    ReadStashedResume(String, Reply<Option<String>>),
     ListGroups(Reply<Vec<RawGroup>>),
     CreateGroup {
         id: String,
@@ -236,7 +241,8 @@ enum Cmd {
         group_id: String,
         session_id: String,
         position: Option<u32>,
-        reply: Reply<Vec<RawGroup>>,
+        append: bool,
+        reply: Reply<()>,
     },
     MoveGroupMember {
         from_group_id: Option<String>,
@@ -389,13 +395,14 @@ impl Store {
         &self,
         p: Persisted,
         base: Arc<TextBase>,
+        stash: Option<String>,
     ) -> Result<SaveWait, String> {
         if !base.bind(&p.info.id) {
             return Err(CONFLICT_MSG.to_string());
         }
         let (reply, rx) = mpsc::channel();
         self.tx
-            .send(Cmd::SaveChecked(Box::new(p), base, reply))
+            .send(Cmd::SaveChecked(Box::new(p), base, stash, reply))
             .map_err(|_| STORE_UNAVAILABLE.to_string())?;
         Ok(SaveWait { rx })
     }
@@ -718,11 +725,11 @@ impl Store {
         self.call(|r| Cmd::SetStashedResume(id.to_string(), resume, r))
     }
 
-    pub(crate) fn take_stashed_resume(&self, id: &str) -> Result<Option<String>, String> {
+    pub(crate) fn read_stashed_resume(&self, id: &str) -> Result<Option<String>, String> {
         if !valid_id(id) {
             return Ok(None);
         }
-        self.call(|r| Cmd::TakeStashedResume(id.to_string(), r))
+        self.call(|r| Cmd::ReadStashedResume(id.to_string(), r))
     }
 
     pub(crate) fn list_groups_raw(&self) -> Result<Vec<RawGroup>, String> {
@@ -776,11 +783,13 @@ impl Store {
         group_id: String,
         session_id: String,
         position: Option<u32>,
-    ) -> Result<Vec<RawGroup>, String> {
+        append: bool,
+    ) -> Result<(), String> {
         self.call(|reply| Cmd::AddToGroup {
             group_id,
             session_id,
             position,
+            append,
             reply,
         })
     }
@@ -1290,14 +1299,21 @@ fn db_thread(data_dir: &Path, path: &Path, rx: mpsc::Receiver<Cmd>) {
             match c {
                 Cmd::Save(_) | Cmd::SaveLive(..) if skip => {}
                 cmd @ (Cmd::Save(_) | Cmd::SaveLive(..) | Cmd::SaveChecked(..)) => {
-                    let (p, base, reply) = match cmd {
-                        Cmd::Save(p) => (*p, None, None),
-                        Cmd::SaveLive(p, base) => (*p, Some(base), None),
-                        Cmd::SaveChecked(p, base, r) => (*p, Some(base), Some(r)),
+                    let (p, base, stash, reply) = match cmd {
+                        Cmd::Save(p) => (*p, None, None, None),
+                        Cmd::SaveLive(p, base) => (*p, Some(base), None, None),
+                        Cmd::SaveChecked(p, base, stash, r) => (*p, Some(base), stash, Some(r)),
                         _ => unreachable!(),
                     };
                     let sid = p.info.id.clone();
-                    let result = commit_save(db, &mut cache, &mut total_sessions, p, base.as_deref());
+                    let result = commit_save(
+                        db,
+                        &mut cache,
+                        &mut total_sessions,
+                        p,
+                        base.as_deref(),
+                        stash.as_deref(),
+                    );
                     if let Err(err) = &result {
                         if err.conflict
                             && let Some(b) = &base
@@ -1483,8 +1499,8 @@ fn db_thread(data_dir: &Path, path: &Path, rx: mpsc::Receiver<Cmd>) {
                 Cmd::SetStashedResume(id, resume, r) => {
                     answer(r, set_stashed_resume(db, &id, resume.as_deref()));
                 }
-                Cmd::TakeStashedResume(id, r) => {
-                    answer(r, take_stashed_resume(db, &id));
+                Cmd::ReadStashedResume(id, r) => {
+                    answer(r, read_stashed_resume(db, &id));
                 }
                 Cmd::ListGroups(r) => {
                     answer(r, list_groups_raw(db));
@@ -1518,9 +1534,13 @@ fn db_thread(data_dir: &Path, path: &Path, rx: mpsc::Receiver<Cmd>) {
                     group_id,
                     session_id,
                     position,
+                    append,
                     reply,
                 } => {
-                    answer(reply, add_to_group(db, &group_id, &session_id, position));
+                    answer(
+                        reply,
+                        add_to_group(db, &group_id, &session_id, position, append),
+                    );
                 }
                 Cmd::MoveGroupMember {
                     from_group_id,
@@ -1628,7 +1648,7 @@ fn fail(c: Cmd, msg: &str) {
     let m = StoreError::from(msg.to_string());
     match c {
         Cmd::Save(_) | Cmd::SaveLive(..) => {}
-        Cmd::SaveChecked(_, _, r) => answer(r, Err(m)),
+        Cmd::SaveChecked(_, _, _, r) => answer(r, Err(m)),
         Cmd::LoadForLive(_, r) => answer(r, Err(m)),
         Cmd::LoadMessagesRangeStrict(_, _, _, r) => answer(r, Err(m)),
         Cmd::LoadDisplayRange(_, _, _, _, r) => answer(r, Err(m)),
@@ -1653,13 +1673,13 @@ fn fail(c: Cmd, msg: &str) {
         Cmd::Flush(r) => answer(r, Err(m)),
         Cmd::SetPinned(_, _, r) => answer(r, Err(m)),
         Cmd::SetStashedResume(_, _, r) => answer(r, Err(m)),
-        Cmd::TakeStashedResume(_, r) => answer(r, Err(m)),
+        Cmd::ReadStashedResume(_, r) => answer(r, Err(m)),
+        Cmd::AddToGroup { reply: r, .. } => answer(r, Err(m)),
         Cmd::ListGroups(r)
         | Cmd::CreateGroup { reply: r, .. }
         | Cmd::RenameGroup { reply: r, .. }
         | Cmd::SetGroupLocked { reply: r, .. }
         | Cmd::DeleteGroup { reply: r, .. }
-        | Cmd::AddToGroup { reply: r, .. }
         | Cmd::MoveGroupMember { reply: r, .. }
         | Cmd::RemoveFromGroup { reply: r, .. }
         | Cmd::MergeGroups { reply: r, .. }
@@ -1708,7 +1728,7 @@ fn save(
     total_sessions: &mut usize,
     p: Persisted,
 ) -> DbResult<()> {
-    commit_save(db, cache, total_sessions, p, None).map(|_| ())
+    commit_save(db, cache, total_sessions, p, None, None).map(|_| ())
 }
 
 fn commit_save(
@@ -1717,6 +1737,7 @@ fn commit_save(
     total_sessions: &mut usize,
     p: Persisted,
     base: Option<&TextBase>,
+    stash: Option<&str>,
 ) -> DbResult<SaveResult> {
     let sid = p.info.id.clone();
     ensure(valid_id(&sid) && base.is_none_or(|b| b.bind(&sid)))?;
@@ -1742,7 +1763,7 @@ fn commit_save(
     }
 
     // Fast path: unchanged snapshot against matching committed revision avoids a write transaction.
-    if let ExpectedRev::Exact(exp_rev) = expected
+    if stash.is_none() && let ExpectedRev::Exact(exp_rev) = expected
         && let Some(cached) = cache.get(&sid)
         && cached.revision == exp_rev
         && cached.window_start_seq == w
@@ -1769,7 +1790,7 @@ fn commit_save(
 
     if fresh {
         ensure(w == 0)?;
-        if new_end == 0 && !p.force_persist {
+        if new_end == 0 && !p.force_persist && stash.is_none() {
             tx.commit()?;
             return Ok(SaveResult::SkippedEmpty);
         }
@@ -1785,7 +1806,7 @@ fn commit_save(
     };
     ensure(w <= old_end)?;
 
-    if !fresh
+    if stash.is_none() && !fresh
         && let Some(c) = cached
         && c.window_start_seq == w
         && c.end == new_end
@@ -1807,26 +1828,67 @@ fn commit_save(
     let info_json = serde_json::to_string(i)?;
     let extra_json = serde_json::to_string(&extra)?;
     if fresh {
-        tx.prepare_cached(
-            "INSERT INTO sessions(id,info,cwd,title,name,created_at,updated_at,extra,parent,pinned_at,closed_at)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
-        )?
-        .execute(params![
-            &i.id,
-            &info_json,
-            &i.cwd,
-            &i.title,
-            &i.name,
-            i.created_at,
-            i.updated_at,
-            &extra_json,
-            &i.parent,
-            i.pinned_at,
-            i.closed_at
-        ])?;
+        if let Some(stashed_resume) = stash {
+            tx.prepare_cached(
+                "INSERT INTO sessions(id,info,cwd,title,name,created_at,updated_at,extra,parent,pinned_at,closed_at,stashed_resume)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+            )?
+            .execute(params![
+                &i.id,
+                &info_json,
+                &i.cwd,
+                &i.title,
+                &i.name,
+                i.created_at,
+                i.updated_at,
+                &extra_json,
+                &i.parent,
+                i.pinned_at,
+                i.closed_at,
+                stashed_resume
+            ])?;
+        } else {
+            tx.prepare_cached(
+                "INSERT INTO sessions(id,info,cwd,title,name,created_at,updated_at,extra,parent,pinned_at,closed_at)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+            )?
+            .execute(params![
+                &i.id,
+                &info_json,
+                &i.cwd,
+                &i.title,
+                &i.name,
+                i.created_at,
+                i.updated_at,
+                &extra_json,
+                &i.parent,
+                i.pinned_at,
+                i.closed_at
+            ])?;
+        }
     } else {
-        let updated = tx
-            .prepare_cached(
+        let updated = if let Some(stashed_resume) = stash {
+            tx.prepare_cached(
+                "UPDATE sessions
+                 SET info=?2,cwd=?3,title=?4,name=?5,created_at=?6,updated_at=?7,extra=?8,parent=?9,pinned_at=?10,closed_at=?11,stashed_resume=?12
+                 WHERE id=?1",
+            )?
+            .execute(params![
+                &i.id,
+                &info_json,
+                &i.cwd,
+                &i.title,
+                &i.name,
+                i.created_at,
+                i.updated_at,
+                &extra_json,
+                &i.parent,
+                i.pinned_at,
+                i.closed_at,
+                stashed_resume
+            ])?
+        } else {
+            tx.prepare_cached(
                 "UPDATE sessions
                  SET info=?2,cwd=?3,title=?4,name=?5,created_at=?6,updated_at=?7,extra=?8,parent=?9,pinned_at=?10,closed_at=?11
                  WHERE id=?1",
@@ -1843,7 +1905,8 @@ fn commit_save(
                 &i.parent,
                 i.pinned_at,
                 i.closed_at
-            ])?;
+            ])?
+        };
         ensure(updated == 1)?;
     }
 
@@ -3057,23 +3120,12 @@ fn set_stashed_resume(db: &Connection, id: &str, resume: Option<&str>) -> DbResu
     Ok(())
 }
 
-fn take_stashed_resume(db: &mut Connection, id: &str) -> DbResult<Option<String>> {
-    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let val: Option<String> = tx
-        .query_row(
-            "SELECT stashed_resume FROM sessions WHERE id = ?1",
-            [id],
-            |r| r.get(0),
-        )
+fn read_stashed_resume(db: &Connection, id: &str) -> DbResult<Option<String>> {
+    let val: Option<String> = db
+        .prepare_cached("SELECT stashed_resume FROM sessions WHERE id = ?1")?
+        .query_row([id], |r| r.get(0))
         .optional()?
         .flatten();
-    if val.is_some() {
-        tx.execute(
-            "UPDATE sessions SET stashed_resume = NULL WHERE id = ?1",
-            [id],
-        )?;
-    }
-    tx.commit()?;
     Ok(val)
 }
 
@@ -3237,23 +3289,72 @@ fn delete_group(db: &mut Connection, group_id: &str) -> DbResult<Vec<RawGroup>> 
     list_groups_raw(db)
 }
 
+fn next_group_position(tx: &Connection, group_id: &str) -> DbResult<i64> {
+    let next: i64 = tx
+        .prepare_cached(
+            "SELECT COALESCE(MAX(position) + 1, 0) FROM session_group_members WHERE group_id = ?1",
+        )?
+        .query_row([group_id], |r| r.get(0))?;
+    Ok(next)
+}
+
 fn upsert_member_at(
     tx: &Connection,
     group_id: &str,
     session_id: &str,
     position: Option<u32>,
 ) -> DbResult<()> {
-    let mut members = group_member_ids(tx, group_id)?;
-    let existing = members.iter().position(|s| s == session_id);
-    if existing.is_some() && position.is_none() {
+    let Some(target_pos) = position else {
+        let existing: Option<i64> = tx
+            .prepare_cached(
+                "SELECT position FROM session_group_members WHERE group_id = ?1 AND session_id = ?2",
+            )?
+            .query_row(params![group_id, session_id], |r| r.get(0))
+            .optional()?;
+        if existing.is_some() {
+            return Ok(());
+        }
+        let next_pos = next_group_position(tx, group_id)?;
+        tx.prepare_cached(
+            "INSERT INTO session_group_members (group_id, session_id, position) VALUES (?1, ?2, ?3)",
+        )?
+        .execute(params![group_id, session_id, next_pos])?;
         return Ok(());
+    };
+    let target_pos = target_pos as usize;
+    let mut stmt = tx.prepare_cached(
+        "SELECT session_id, position FROM session_group_members WHERE group_id = ?1 ORDER BY position ASC, session_id ASC",
+    )?;
+    let mut members: Vec<(String, i64)> = stmt
+        .query_map([group_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(stmt);
+
+    let existing = members.iter().position(|(s, _)| s == session_id);
+    let moved = existing.map(|idx| members.remove(idx));
+    let idx = target_pos.min(members.len());
+    if let Some((sid, old_pos)) = moved {
+        members.insert(idx, (sid, old_pos));
+    } else {
+        tx.prepare_cached(
+            "INSERT INTO session_group_members (group_id, session_id, position) VALUES (?1, ?2, ?3)",
+        )?
+        .execute(params![group_id, session_id, idx as i64])?;
+        members.insert(idx, (session_id.to_string(), idx as i64));
     }
-    if let Some(idx) = existing {
-        members.remove(idx);
+
+    let mut upd = tx.prepare_cached(
+        "UPDATE session_group_members SET position = ?1 WHERE group_id = ?2 AND session_id = ?3",
+    )?;
+    for (new_pos, (sid, old_pos)) in members.iter().enumerate() {
+        let pos = new_pos as i64;
+        if *old_pos != pos {
+            upd.execute(params![pos, group_id, sid])?;
+        }
     }
-    let idx = position.map_or(members.len(), |p| (p as usize).min(members.len()));
-    members.insert(idx, session_id.to_string());
-    write_group_members(tx, group_id, &members)
+    Ok(())
 }
 
 fn add_to_group(
@@ -3261,18 +3362,28 @@ fn add_to_group(
     group_id: &str,
     session_id: &str,
     position: Option<u32>,
-) -> DbResult<Vec<RawGroup>> {
+    append: bool,
+) -> DbResult<()> {
     let now = ref_proto::now_ms();
     let tx = db.transaction()?;
     ensure_group_exists(&tx, group_id)?;
     ensure_session_exists(&tx, session_id)?;
-    upsert_member_at(&tx, group_id, session_id, position)?;
-    tx.execute(
-        "UPDATE session_groups SET updated_at = ?1 WHERE id = ?2",
-        params![now, group_id],
-    )?;
+    if append {
+        let pos = match position {
+            Some(p) => i64::from(p),
+            None => next_group_position(&tx, group_id)?,
+        };
+        tx.prepare_cached(
+            "INSERT OR IGNORE INTO session_group_members (group_id, session_id, position) VALUES (?1, ?2, ?3)",
+        )?
+        .execute(params![group_id, session_id, pos])?;
+    } else {
+        upsert_member_at(&tx, group_id, session_id, position)?;
+    }
+    tx.prepare_cached("UPDATE session_groups SET updated_at = ?1 WHERE id = ?2")?
+        .execute(params![now, group_id])?;
     tx.commit()?;
-    list_groups_raw(db)
+    Ok(())
 }
 
 fn move_group_member(
@@ -4004,7 +4115,7 @@ mod tests {
         let p1 = persisted("ses_rev", "/", 1, vec![msg("m1", "initial")]);
         assert_eq!(
             store
-                .save_checked(p1, base1.clone())
+                .save_checked(p1, base1.clone(), None)
                 .unwrap()
                 .wait(DB_BUSY_TIMEOUT)
                 .unwrap(),
@@ -4017,7 +4128,7 @@ mod tests {
         p2.messages.push(msg("m2", "winner"));
         assert_eq!(
             store
-                .save_checked(p2, loaded.base.clone())
+                .save_checked(p2, loaded.base.clone(), None)
                 .unwrap()
                 .wait(DB_BUSY_TIMEOUT)
                 .unwrap(),
@@ -4033,7 +4144,7 @@ mod tests {
         );
         assert!(
             store
-                .save_checked(stale, base1.clone())
+                .save_checked(stale, base1.clone(), None)
                 .unwrap()
                 .wait(DB_BUSY_TIMEOUT)
                 .is_err()
@@ -4066,7 +4177,7 @@ mod tests {
         let p = persisted("ses_retry", "/", 1, vec![msg("m1", "first")]);
         assert_eq!(
             store
-                .save_checked(p.clone(), base.clone())
+                .save_checked(p.clone(), base.clone(), None)
                 .unwrap()
                 .wait(DB_BUSY_TIMEOUT)
                 .unwrap(),
@@ -4091,7 +4202,7 @@ mod tests {
         p2.messages.push(msg("m2", "second"));
         assert!(
             store
-                .save_checked(p2.clone(), base.clone())
+                .save_checked(p2.clone(), base.clone(), None)
                 .unwrap()
                 .wait(DB_BUSY_TIMEOUT)
                 .is_err()
@@ -4102,7 +4213,7 @@ mod tests {
         drop(db);
         assert_eq!(
             store
-                .save_checked(p2, base.clone())
+                .save_checked(p2, base.clone(), None)
                 .unwrap()
                 .wait(DB_BUSY_TIMEOUT)
                 .unwrap(),
@@ -4842,7 +4953,6 @@ mod tests {
         store.save(persisted("ses_2", "/a", 20, vec![msg("m2", "b")]));
         store.save(persisted("ses_3", "/a", 30, vec![msg("m3", "c")]));
         store.flush().unwrap();
-
         let gs = store
             .create_group(
                 "grp_1".into(),
@@ -4896,6 +5006,114 @@ mod tests {
         assert!(gs.is_empty());
 
         let _ = store.close();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn transactional_stash_and_non_destructive_read() {
+        let dir = tmp();
+        let store = Store::new(dir.clone());
+        let base = TextBase::fresh();
+        let p = persisted("ses_stash_tx", "/a", 10, vec![msg("m1", "hi")]);
+        let payload = r#"{"kind":"continue","pending_queue":[]}"#.to_string();
+        assert_eq!(
+            store
+                .save_checked(p.clone(), base.clone(), Some(payload.clone()))
+                .unwrap()
+                .wait(DB_BUSY_TIMEOUT)
+                .unwrap(),
+            SaveResult::Committed
+        );
+        // Non-destructive read returns the same payload repeatedly.
+        assert_eq!(
+            store.read_stashed_resume("ses_stash_tx").unwrap().as_deref(),
+            Some(payload.as_str())
+        );
+        assert_eq!(
+            store.read_stashed_resume("ses_stash_tx").unwrap().as_deref(),
+            Some(payload.as_str())
+        );
+        // Ordinary save with stash=None must leave stashed_resume intact.
+        let mut p2 = p;
+        p2.messages.push(msg("m2", "follow-up"));
+        assert_eq!(
+            store
+                .save_checked(p2, base.clone(), None)
+                .unwrap()
+                .wait(DB_BUSY_TIMEOUT)
+                .unwrap(),
+            SaveResult::Committed
+        );
+        assert_eq!(
+            store.read_stashed_resume("ses_stash_tx").unwrap().as_deref(),
+            Some(payload.as_str())
+        );
+        store.set_stashed_resume("ses_stash_tx", None).unwrap();
+        assert!(store.read_stashed_resume("ses_stash_tx").unwrap().is_none());
+
+        let _ = store.close();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn add_to_group_append_100_and_interactive_position() {
+        let dir = tmp();
+        let path = dir.join(DB_FILE);
+        let mut conn = open(&dir, &path).unwrap();
+        let mut cache = HashMap::new();
+        let mut total_sessions = 0usize;
+        for i in 0..100u32 {
+            save(
+                &mut conn,
+                &mut cache,
+                &mut total_sessions,
+                persisted(
+                    &format!("ses_{i:03}"),
+                    "/a",
+                    i as i64,
+                    vec![msg(&format!("m{i}"), "x")],
+                ),
+            )
+            .unwrap();
+        }
+        create_group(&mut conn, "grp_100", "Batch", &[]).unwrap();
+
+        let before = conn.total_changes();
+        for i in 0..100u32 {
+            add_to_group(&mut conn, "grp_100", &format!("ses_{i:03}"), Some(i), true).unwrap();
+        }
+        let delta = conn.total_changes() - before;
+        // 100 member INSERTs + 100 group updated_at UPDATEs; zero DELETE-all rebuilds.
+        assert_eq!(delta, 200);
+
+        let gs = list_groups_raw(&conn).unwrap();
+        assert_eq!(gs.len(), 1);
+        assert_eq!(gs[0].members.len(), 100);
+        for (i, (sid, pos, _)) in gs[0].members.iter().enumerate() {
+            assert_eq!(sid, &format!("ses_{i:03}"));
+            assert_eq!(*pos, i as u32);
+        }
+
+        // Interactive add without position is a no-op for an existing member.
+        let before_dup = conn.total_changes();
+        add_to_group(&mut conn, "grp_100", "ses_000", None, false).unwrap();
+        assert_eq!(conn.total_changes() - before_dup, 1); // only updated_at
+
+        // Interactive move of ses_000 to position 2 shifts only the 3 affected rows (+ updated_at).
+        let before_move = conn.total_changes();
+        add_to_group(&mut conn, "grp_100", "ses_000", Some(2), false).unwrap();
+        assert_eq!(conn.total_changes() - before_move, 4);
+
+        let gs = list_groups_raw(&conn).unwrap();
+        let head: Vec<&str> = gs[0]
+            .members
+            .iter()
+            .take(4)
+            .map(|(sid, _, _)| sid.as_str())
+            .collect();
+        assert_eq!(head, vec!["ses_001", "ses_002", "ses_000", "ses_003"]);
+
+        drop(conn);
         let _ = std::fs::remove_dir_all(dir);
     }
     #[test]

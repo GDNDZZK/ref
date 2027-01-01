@@ -25,6 +25,51 @@ pub(crate) struct StashedResume {
     pub(crate) pending_queue: Vec<Message>,
 }
 
+#[derive(Serialize)]
+struct StashedResumeRef<'a> {
+    kind: &'a StashResumeKind,
+    pending_queue: &'a std::collections::VecDeque<Message>,
+}
+
+fn collect_queue_attachment_keys(
+    queue: &std::collections::VecDeque<Message>,
+) -> Result<Vec<crate::attachments::Key>, ApiError> {
+    let mut keys = Vec::new();
+    for m in queue {
+        for part in &m.parts {
+            match part {
+                ref_proto::Part::Image { image, .. } => {
+                    if let Some(key) = crate::attachments::Key::parse(image)
+                        .map_err(|f| ApiError::from(f.message()))?
+                    {
+                        keys.push(key);
+                    }
+                }
+                ref_proto::Part::Tool { images, .. } => {
+                    for image in images {
+                        if let Some(key) = crate::attachments::Key::parse(image)
+                            .map_err(|f| ApiError::from(f.message()))?
+                        {
+                            keys.push(key);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(goal) = &m.goal_context {
+            for image in &goal.images {
+                if let Some(key) = crate::attachments::Key::parse(image)
+                    .map_err(|f| ApiError::from(f.message()))?
+                {
+                    keys.push(key);
+                }
+            }
+        }
+    }
+    Ok(keys)
+}
+
 fn default_group_name() -> String {
     format!("Stash {}", chrono::Local::now().format("%Y-%m-%d %H:%M"))
 }
@@ -95,7 +140,36 @@ async fn stash_live_session<'a>(
     edit: &Arc<SessionEdit>,
     batch: &mut CloseBatch<'a>,
 ) -> Result<(), ApiError> {
-    let (kind, pending_queue) = {
+    if !crate::store::valid_id(&s.id) {
+        return Err(ApiError::from(format!("Invalid session id: {}", s.id)));
+    }
+
+    let attachment_keys = {
+        let st = s.lock();
+        if st.text_base.conflicted()
+            || st.closed
+            || hub.shutdown.is_cancelled()
+            || !hub.session(&s.id).is_some_and(|live| Arc::ptr_eq(&live, s))
+        {
+            return Err(ApiError::from(RETRY));
+        }
+        collect_queue_attachment_keys(&st.queue)?
+    };
+    if !attachment_keys.is_empty() {
+        let store = hub.store.clone();
+        in_edit(edit, move || -> Result<(), String> {
+            let depot = store.attachments()?;
+            for key in &attachment_keys {
+                depot.read(key).map_err(|f| f.message())?;
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| ApiError::from(e.to_string()))?
+        .map_err(ApiError::from)?;
+    }
+
+    let (resume_json, pending_queue, prev_force) = {
         let mut st = s.lock();
         if st.text_base.conflicted()
             || st.closed
@@ -139,48 +213,36 @@ async fn stash_live_session<'a>(
                 }
             }
         };
+        let resume_json = serde_json::to_string(&StashedResumeRef {
+            kind: &kind,
+            pending_queue: &st.queue,
+        })
+        .map_err(|e| ApiError::from(e.to_string()))?;
         let pending_queue: Vec<Message> = st.queue.drain(..).collect();
         if !pending_queue.is_empty() {
             crate::engine::emit_queue(hub, s, &st);
         }
+        let prev_force = st.force_persist;
         st.force_persist = true;
-        (kind, pending_queue)
+        (resume_json, pending_queue, prev_force)
     };
 
-    let resume_json = if matches!(kind, StashResumeKind::None) && pending_queue.is_empty() {
-        None
-    } else {
-        let payload = StashedResume {
-            kind,
-            pending_queue,
-        };
-        Some(serde_json::to_string(&payload).map_err(|e| ApiError::from(e.to_string()))?)
-    };
-
-    if let Err(error) = crate::ops::close_in_batch(hub, s, edit, Some(batch)).await {
-        if let Some(raw) = resume_json.as_ref() {
-            let payload: StashedResume =
-                serde_json::from_str(raw).map_err(|_| ApiError::from(RETRY))?;
-            let mut st = s.lock();
-            if !st.closed && hub.session(&s.id).is_some_and(|live| Arc::ptr_eq(&live, s)) {
-                for m in payload.pending_queue.into_iter().rev() {
+    if let Err(error) =
+        crate::ops::close_in_batch(hub, s, edit, Some(batch), Some(resume_json)).await
+    {
+        let mut st = s.lock();
+        if !st.closed && hub.session(&s.id).is_some_and(|live| Arc::ptr_eq(&live, s)) {
+            st.force_persist = prev_force;
+            if !pending_queue.is_empty() {
+                for m in pending_queue.into_iter().rev() {
                     st.queue.push_front(m);
                 }
                 crate::engine::emit_queue(hub, s, &st);
-                if !crate::ops::persist_locked(hub, s, &st, true) {
-                    tracing::warn!("stash recovery snapshot refused");
-                }
             }
         }
         return Err(ApiError::from(error));
     }
 
-    let store = hub.store.clone();
-    let sid = s.id.clone();
-    in_edit(edit, move || store.set_stashed_resume(&sid, resume_json))
-        .await
-        .map_err(|e| ApiError::from(e.to_string()))?
-        .map_err(ApiError::from)?;
     Ok(())
 }
 
@@ -207,6 +269,9 @@ async fn prepare_session_for_group<'a>(
     batch: Option<&mut CloseBatch<'a>>,
     edit: &Arc<SessionEdit>,
 ) -> Result<(), ApiError> {
+    if !crate::store::valid_id(session_id) {
+        return Err(ApiError::from(format!("Invalid session id: {session_id}")));
+    }
     if let Some(s) = hub.session(session_id) {
         if let Some(batch) = batch {
             stash_live_session(hub, &s, edit, batch).await?;
@@ -232,36 +297,88 @@ async fn prepare_session_for_group<'a>(
 async fn restore_session(
     hub: &Arc<Hub>,
     session_id: &str,
+    group_id: &str,
     edit: &Arc<SessionEdit>,
 ) -> Result<bool, ApiError> {
-    if let Some(live) = hub.session(session_id) {
-        if live.lock().text_base.conflicted() {
-            return Err(ApiError::from(RETRY));
-        }
-        return Ok(false);
-    }
-    let s = crate::ops::get_or_load(hub, session_id)
-        .await
-        .map_err(ApiError::from)?;
-
     let store = hub.store.clone();
     let sid = session_id.to_string();
-    let raw_resume = in_edit(edit, move || store.take_stashed_resume(&sid))
+    let raw_resume = in_edit(edit, move || store.read_stashed_resume(&sid))
         .await
-        .map_err(|e| ApiError::from(e.to_string()))?
-        .map_err(ApiError::from)?;
+        .map_err(|e| {
+            tracing::warn!(
+                group = %group_id,
+                session = %session_id,
+                stage = "read_resume",
+                error = %e,
+                "stash restore failed"
+            );
+            ApiError::from(e.to_string())
+        })?
+        .map_err(|e| {
+            tracing::warn!(
+                group = %group_id,
+                session = %session_id,
+                stage = "read_resume",
+                error = %e,
+                "stash restore failed"
+            );
+            ApiError::from(e)
+        })?;
 
-    let Some(raw) = raw_resume else {
-        return Ok(true);
+    let resume = match raw_resume {
+        None => None,
+        Some(raw) => match serde_json::from_str::<StashedResume>(&raw) {
+            Ok(r) => Some(r),
+            Err(e) => {
+                tracing::warn!(
+                    group = %group_id,
+                    session = %session_id,
+                    stage = "decode_resume",
+                    error = %e,
+                    "corrupt stashed_resume; keeping stored value and group member"
+                );
+                return Err(ApiError::from(format!(
+                    "Corrupt stashed resume for session {session_id}: {e}"
+                )));
+            }
+        },
     };
-    let resume = match serde_json::from_str::<StashedResume>(&raw) {
-        Ok(r) => r,
-        Err(e) => {
-            tracing::warn!(session = %session_id, "ignoring corrupt stashed_resume: {e}");
-            return Ok(true);
+
+    let (s, was_live) = if let Some(live) = hub.session(session_id) {
+        let st = live.lock();
+        if st.closed || st.text_base.conflicted() {
+            tracing::warn!(
+                group = %group_id,
+                session = %session_id,
+                stage = "check_live",
+                "live session unavailable for stash restore"
+            );
+            return Err(ApiError::from(RETRY));
         }
+        drop(st);
+        (live, true)
+    } else {
+        let s = crate::ops::get_or_load(hub, session_id)
+            .await
+            .map_err(|e| {
+                tracing::warn!(
+                    group = %group_id,
+                    session = %session_id,
+                    stage = "load_session",
+                    error = %e,
+                    "stash restore failed"
+                );
+                ApiError::from(e)
+            })?;
+        (s, false)
     };
-    if !resume.pending_queue.is_empty() {
+
+    let Some(resume) = resume else {
+        return Ok(!was_live);
+    };
+
+    let had_queue = !resume.pending_queue.is_empty();
+    {
         let mut st = s.lock();
         if st.closed
             || st.text_base.conflicted()
@@ -269,11 +386,59 @@ async fn restore_session(
                 .session(&s.id)
                 .is_some_and(|live| Arc::ptr_eq(&live, &s))
         {
+            tracing::warn!(
+                group = %group_id,
+                session = %session_id,
+                stage = "install_queue",
+                "session unavailable before installing stashed queue"
+            );
             return Err(ApiError::from(RETRY));
         }
-        st.queue.extend(resume.pending_queue);
-        crate::engine::emit_queue(hub, &s, &st);
+        for m in resume.pending_queue {
+            if !st.queue.iter().any(|existing| existing.id == m.id) {
+                st.queue.push_back(m);
+            }
+        }
     }
+
+    let store = hub.store.clone();
+    let sid = session_id.to_string();
+    in_edit(edit, move || store.set_stashed_resume(&sid, None))
+        .await
+        .map_err(|e| {
+            tracing::warn!(
+                group = %group_id,
+                session = %session_id,
+                stage = "clear_resume",
+                error = %e,
+                "clearing stashed_resume failed; session restore can be retried"
+            );
+            ApiError::from(RETRY)
+        })?
+        .map_err(|e| {
+            tracing::warn!(
+                group = %group_id,
+                session = %session_id,
+                stage = "clear_resume",
+                error = %e,
+                "clearing stashed_resume failed; session restore can be retried"
+            );
+            ApiError::from(format!(
+                "Failed to clear stashed resume for session {session_id}: {e}"
+            ))
+        })?;
+
+    if had_queue {
+        let st = s.lock();
+        if !st.closed
+            && hub
+                .session(&s.id)
+                .is_some_and(|live| Arc::ptr_eq(&live, &s))
+        {
+            crate::engine::emit_queue(hub, &s, &st);
+        }
+    }
+
     let reminder = match resume.kind {
         StashResumeKind::None => None,
         StashResumeKind::Continue => Some(
@@ -329,12 +494,18 @@ pub(crate) async fn stash_all(hub: &Arc<Hub>, name: Option<String>) -> Result<Va
             let store = hub.store.clone();
             let gid = group_id.clone();
             let sid = s.id.clone();
-            if let Err(e) = in_edit(&edit, move || store.add_to_group(gid, sid, None))
+            let pos = u32::try_from(added).ok();
+            if let Err(e) = in_edit(&edit, move || store.add_to_group(gid, sid, pos, true))
                 .await
                 .map_err(|e| ApiError::from(e.to_string()))
                 .and_then(|r| r.map_err(ApiError::from))
             {
-                tracing::warn!("group membership failed; retaining stashed queue");
+                tracing::warn!(
+                    group = %group_id,
+                    session = %s.id,
+                    error = %e.message,
+                    "group membership failed; retaining stashed resume"
+                );
                 return Err(e);
             }
             Ok(())
@@ -343,15 +514,33 @@ pub(crate) async fn stash_all(hub: &Arc<Hub>, name: Option<String>) -> Result<Va
         match step {
             Ok(()) => added += 1,
             Err(e) => {
+                tracing::warn!(
+                    group = %group_id,
+                    session = %s.id,
+                    added,
+                    error = %e.message,
+                    "stash_all failed"
+                );
                 drop(batch);
                 if added == 0 {
                     let store = hub.store.clone();
                     let gid = group_id.clone();
-                    if !matches!(
-                        in_edit(&edit, move || store.delete_group(gid)).await,
-                        Ok(Ok(_))
-                    ) {
-                        tracing::warn!("empty stash group cleanup failed");
+                    match in_edit(&edit, move || store.delete_group(gid)).await {
+                        Ok(Ok(_)) => {}
+                        Ok(Err(err)) => {
+                            tracing::warn!(
+                                group = %group_id,
+                                error = %err,
+                                "empty stash group cleanup failed"
+                            );
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                group = %group_id,
+                                error = %err,
+                                "empty stash group cleanup task failed"
+                            );
+                        }
                     }
                 } else if let Ok(groups) = list_groups_hydrated(hub).await {
                     hub.broadcast_groups_changed(groups);
@@ -458,15 +647,19 @@ pub(crate) async fn add_to_group(
 ) -> Result<Value, ApiError> {
     let edit = Arc::new(hub.update.session_edit().map_err(ApiError::from)?);
     let _guard = hub.stash_lock.lock().await;
+    let groups_before = list_groups_hydrated(hub).await?;
+    if !groups_before.iter().any(|g| g.id == group_id) {
+        return Err(ApiError::from(format!("Stash group not found: {group_id}")));
+    }
     prepare_group_members(hub, std::slice::from_ref(&session_id), stash_live, &edit).await?;
     let store = hub.store.clone();
-    let raw = in_edit(&edit, move || {
-        store.add_to_group(group_id, session_id, position)
+    in_edit(&edit, move || {
+        store.add_to_group(group_id, session_id, position, false)
     })
     .await
     .map_err(|e| ApiError::from(e.to_string()))?
     .map_err(ApiError::from)?;
-    let groups = hydrate_groups(hub, raw);
+    let groups = list_groups_hydrated(hub).await?;
     hub.broadcast_groups_changed(groups.clone());
     Ok(json!({ "groups": groups }))
 }
@@ -481,6 +674,18 @@ pub(crate) async fn move_group_member(
 ) -> Result<Value, ApiError> {
     let edit = Arc::new(hub.update.session_edit().map_err(ApiError::from)?);
     let _guard = hub.stash_lock.lock().await;
+    let groups_before = list_groups_hydrated(hub).await?;
+    if !groups_before.iter().any(|g| g.id == to_group_id) {
+        return Err(ApiError::from(format!(
+            "Stash group not found: {to_group_id}"
+        )));
+    }
+    if let Some(from_id) = &from_group_id
+        && from_id != &to_group_id
+        && !groups_before.iter().any(|g| g.id == *from_id)
+    {
+        return Err(ApiError::from(format!("Stash group not found: {from_id}")));
+    }
     prepare_group_members(hub, std::slice::from_ref(&session_id), stash_live, &edit).await?;
     let store = hub.store.clone();
     let raw = in_edit(&edit, move || {
@@ -538,29 +743,46 @@ pub(crate) async fn restore_group(hub: &Arc<Hub>, group_id: String) -> Result<Va
 
     let mut restored_ids = Vec::new();
     let mut consumed = std::collections::HashSet::new();
-    let mut partial = false;
+    let mut failed: Vec<(String, String)> = Vec::new();
     for m in &group.members {
-        let Ok(restored) = restore_session(hub, &m.session_id, &edit).await else {
-            partial = true;
-            continue;
-        };
-        consumed.insert(m.session_id.clone());
-        if restored {
-            restored_ids.push(m.session_id.clone());
+        match restore_session(hub, &m.session_id, &group_id, &edit).await {
+            Ok(restored) => {
+                consumed.insert(m.session_id.clone());
+                if restored {
+                    restored_ids.push(m.session_id.clone());
+                }
+            }
+            Err(err) => {
+                tracing::warn!(
+                    group = %group_id,
+                    session = %m.session_id,
+                    error = %err.message,
+                    "stash group member restore failed"
+                );
+                failed.push((m.session_id.clone(), err.message));
+            }
         }
     }
 
     let store = hub.store.clone();
-    let raw = in_edit(&edit, move || {
-        store.finish_restore_group(group_id, consumed)
-    })
-    .await
-    .map_err(|e| ApiError::from(e.to_string()))?
-    .map_err(ApiError::from)?;
+    let gid = group_id.clone();
+    let raw = in_edit(&edit, move || store.finish_restore_group(gid, consumed))
+        .await
+        .map_err(|e| ApiError::from(e.to_string()))?
+        .map_err(ApiError::from)?;
     let groups = hydrate_groups(hub, raw);
     hub.broadcast_groups_changed(groups.clone());
-    if partial {
-        return Err(ApiError::from(RETRY));
+    if !failed.is_empty() {
+        let summary = failed
+            .iter()
+            .map(|(sid, msg)| format!("{sid}: {msg}"))
+            .collect::<Vec<_>>()
+            .join("; ");
+        return Err(ApiError::from(format!(
+            "Failed to restore {} of {} session(s) in group {group_id}: {summary}",
+            failed.len(),
+            group.members.len()
+        )));
     }
     Ok(json!({ "restored_ids": restored_ids, "groups": groups }))
 }
@@ -583,7 +805,7 @@ pub(crate) async fn restore_group_member(
         )));
     }
 
-    let restored = restore_session(hub, &session_id, &edit).await?;
+    let restored = restore_session(hub, &session_id, &group_id, &edit).await?;
     let store = hub.store.clone();
     let raw = in_edit(&edit, move || {
         store.finish_restore_group_member(group_id, session_id)
@@ -594,6 +816,7 @@ pub(crate) async fn restore_group_member(
     let groups = hydrate_groups(hub, raw);
     hub.broadcast_groups_changed(groups.clone());
     Ok(json!({ "restored": restored, "groups": groups }))
+}
 }
 #[cfg(test)]
 mod tests {
@@ -753,7 +976,10 @@ mod tests {
         c.out.drain();
         let busy = hub.begin_delete("b").unwrap();
         let err = restore_group(&hub, gid.clone()).await.unwrap_err();
-        assert_eq!(err.message, RETRY);
+        assert!(
+            err.message.contains("Failed to restore 1 of 2") && err.message.contains("b"),
+            "{err:?}"
+        );
         assert!(hub.session("a").is_some() && hub.session("b").is_none());
         let groups = list_groups_hydrated(&hub).await.unwrap();
         assert_eq!(groups[0].members.len(), 1);
@@ -787,7 +1013,8 @@ mod tests {
         hub.store.close().unwrap();
         let store = crate::store::Store::new(dir.clone());
         assert!(store.attachments().unwrap().read(&key).is_ok());
-        let json = store.take_stashed_resume(&s.id).unwrap().unwrap();
+        let json = store.read_stashed_resume(&s.id).unwrap().unwrap();
+        assert_eq!(store.read_stashed_resume(&s.id).unwrap().as_deref(), Some(json.as_str()));
         let resume: StashedResume = serde_json::from_str(&json).unwrap();
         assert_eq!(resume.pending_queue[0].id, queued.id);
         store.close().unwrap();
@@ -870,6 +1097,151 @@ mod tests {
         hub.store.flush().unwrap();
         let persisted = hub.store.load("ses_live").unwrap();
         assert_eq!(persisted.info.id, "ses_live");
+
+        let _ = hub.store.close();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn text_only_active_and_queued_stash_succeeds_without_attachment_depot() {
+        let name = format!("ref-stash-nodepot-{}", crate::util::random_hex(8));
+        let dir = crate::ops::tests::scratch_dir().join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Occupy `attachments` with a regular file so attachments::open fails while SQLite works.
+        std::fs::write(dir.join("attachments"), b"not a directory").unwrap();
+        let mut opts = crate::HubOptions::new(dir.clone());
+        opts.home = None;
+        let hub = Hub::new(opts);
+        assert!(hub.store.attachments().is_err());
+
+        let s = make_session("ses_text_only", 1);
+        let queued = user_message(MessageSource::Human, "queued text".into(), vec![]);
+        {
+            let mut st = s.lock();
+            st.info.status = SessionStatus::Running;
+            st.queue.push_back(queued.clone());
+        }
+        hub.insert_session(s.clone());
+
+        let res = stash_all(&hub, Some("NoDepot".into())).await.unwrap();
+        assert!(res["group"]["id"].as_str().is_some());
+        assert!(hub.session("ses_text_only").is_none());
+
+        let raw = hub.store.read_stashed_resume("ses_text_only").unwrap().unwrap();
+        let resume: StashedResume = serde_json::from_str(&raw).unwrap();
+        assert!(matches!(resume.kind, StashResumeKind::Continue));
+        assert_eq!(resume.pending_queue.len(), 1);
+        assert_eq!(resume.pending_queue[0].id, queued.id);
+
+        let _ = hub.store.close();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn stash_close_failure_restores_queue_before_new_items() {
+        let (hub, dir) = test_hub("close-fail-queue");
+        let s = make_session("ses_fail_close", 1);
+        let q1 = user_message(MessageSource::Human, "first".into(), vec![]);
+        let q2 = user_message(MessageSource::Human, "second".into(), vec![]);
+        {
+            let mut st = s.lock();
+            st.queue.push_back(q1.clone());
+            st.queue.push_back(q2.clone());
+        }
+        hub.insert_session(s.clone());
+
+        // Hold delete lease on this sid so close_in_batch fails cleanly.
+        let lease = hub.begin_delete("ses_fail_close").unwrap();
+        let edit = Arc::new(hub.update.session_edit().unwrap());
+        let mut batch = hub.close_batch().await;
+        let err = stash_live_session(&hub, &s, &edit, &mut batch)
+            .await
+            .unwrap_err();
+        drop(batch);
+        drop(lease);
+        assert!(!err.message.is_empty());
+
+        let st = s.lock();
+        assert!(!st.closed);
+        assert!(!st.force_persist);
+        let ids: Vec<&str> = st.queue.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, vec![q1.id.as_str(), q2.id.as_str()]);
+        drop(st);
+
+        assert!(hub.store.read_stashed_resume("ses_fail_close").unwrap().is_none());
+        let _ = hub.store.close();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn restore_clear_failure_keeps_member_and_retry_does_not_duplicate_queue() {
+        let (hub, dir) = test_hub("clear-fail-retry");
+        let s = make_session("ses_retry_restore", 1);
+        let queued = user_message(MessageSource::Human, "held item".into(), vec![]);
+        s.lock().queue.push_back(queued.clone());
+        hub.insert_session(s.clone());
+
+        let res = stash_all(&hub, Some("Retry".into())).await.unwrap();
+        let gid = res["group"]["id"].as_str().unwrap().to_string();
+        assert!(hub.session("ses_retry_restore").is_none());
+
+        // Block clearing stashed_resume to NULL while allowing reads.
+        let conn = rusqlite::Connection::open(dir.join("ref.db")).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER block_clear BEFORE UPDATE OF stashed_resume ON sessions
+             WHEN NEW.stashed_resume IS NULL
+             BEGIN SELECT RAISE(ABORT, 'clear_blocked'); END;",
+        )
+        .unwrap();
+
+        let err = restore_group(&hub, gid.clone()).await.unwrap_err();
+        assert!(err.message.contains("ses_retry_restore"), "{err:?}");
+        // Session loaded, queue installed once, stashed_resume still stored, group still holds member.
+        let live = hub.session("ses_retry_restore").unwrap();
+        assert_eq!(live.lock().queue.len(), 1);
+        assert!(
+            hub.store
+                .read_stashed_resume("ses_retry_restore")
+                .unwrap()
+                .is_some()
+        );
+        let groups = list_groups_hydrated(&hub).await.unwrap();
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].members.len(), 1);
+
+        // Remove failure trigger and retry: must succeed, clear stashed_resume, and NOT duplicate queue.
+        conn.execute_batch("DROP TRIGGER block_clear;").unwrap();
+        drop(conn);
+        restore_group(&hub, gid).await.unwrap();
+        assert_eq!(live.lock().queue.len(), 1);
+        assert_eq!(live.lock().queue[0].id, queued.id);
+        assert!(
+            hub.store
+                .read_stashed_resume("ses_retry_restore")
+                .unwrap()
+                .is_none()
+        );
+        assert!(list_groups_hydrated(&hub).await.unwrap().is_empty());
+
+        let _ = hub.store.close();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn locked_group_retained_after_restore() {
+        let (hub, dir) = test_hub("locked-restore");
+        hub.insert_session(make_session("ses_lock_a", 1));
+        let res = stash_all(&hub, Some("Locked".into())).await.unwrap();
+        let gid = res["group"]["id"].as_str().unwrap().to_string();
+        set_group_locked(&hub, gid.clone(), true).await.unwrap();
+
+        restore_group(&hub, gid.clone()).await.unwrap();
+        assert!(hub.session("ses_lock_a").is_some());
+        let groups = list_groups_hydrated(&hub).await.unwrap();
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].id, gid);
+        assert!(groups[0].locked);
+        assert_eq!(groups[0].members.len(), 1);
 
         let _ = hub.store.close();
         let _ = std::fs::remove_dir_all(&dir);
