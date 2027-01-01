@@ -471,13 +471,19 @@ pub(crate) fn snapshot_with(
             row.map(Box::as_ref),
             tables.states.is_some(),
         );
-        let record_rev = snap.record().map_or("", |r| r.revision.as_str());
-        let row_sha = row.map(|r| sha256(r.get().as_bytes()));
+        let nonce = match status {
+            EditStatus::Damaged | EditStatus::BaselineMissing | EditStatus::Drift => {
+                row.map(|r| sha256(r.get().as_bytes())).unwrap_or_default()
+            }
+            _ => snap
+                .record()
+                .map(|r| r.revision.clone())
+                .unwrap_or_default(),
+        };
         snap.revision = sha256(&encode(&(
-            record_rev,
+            nonce,
             &snap.target.state_key,
             spec,
-            row_sha,
             eff_sha,
         ))?);
         snap.status = Some(status);

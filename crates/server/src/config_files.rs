@@ -987,12 +987,37 @@ fn build_info(
     } = collect_manifest_profiles(config_dir, home, manifest)?;
 
     let raw = selected_raw.map(str::trim).filter(|s| !s.is_empty());
-    let snap = store::snapshot_with(
+    let mut snap = store::snapshot_with(
         config_dir,
         home,
         &tables,
         raw.unwrap_or(&active.display_file),
     )?;
+    if snap.status == Some(EditStatus::BaselineMissing)
+        && let Ok(migrated) = store::migrate(&snap)
+    {
+        let mut state = snap.state.clone().unwrap_or_default();
+        state.schema = 1;
+        state.etag = None;
+        state.last_modified = None;
+        state.last_error = None;
+        state.content_sha256 = Some(store::sha256(migrated.base.as_bytes()));
+        state.record = Some(migrated);
+        if store::commit(
+            config_dir,
+            &snap,
+            CommitPlan {
+                manifest: snap.manifest.clone(),
+                state: Some(state),
+                effective: snap.effective.clone(),
+            },
+        )
+        .is_ok()
+            && let Ok(updated) = store::snapshot(config_dir, home, &snap.file)
+        {
+            snap = updated;
+        }
+    }
     let selected = &snap.target;
     let subscription_edits = subscription_edits(&snap)?;
     let meta = file_metadata_opt(&selected.path, &selected.display_file)?;
@@ -1222,6 +1247,9 @@ pub(crate) async fn save_config_file(
                     let migrated = store::migrate(&snap)?;
                     let mut migrated_state = snap.state.clone().unwrap_or_default();
                     migrated_state.schema = 1;
+                    migrated_state.etag = None;
+                    migrated_state.last_modified = None;
+                    migrated_state.last_error = None;
                     migrated_state.content_sha256 = Some(store::sha256(migrated.base.as_bytes()));
                     migrated_state.record = Some(migrated);
                     let mut migrated_snap = snap.clone();
@@ -1249,7 +1277,6 @@ pub(crate) async fn save_config_file(
                         return Err(PatchError::InvalidReset.into());
                     }
                     require_object(&content)?;
-                    // Keep the manifest subscription and any existing baseline untouched:
                     // do not fabricate a remote baseline or silently re-enable auto-overwrite.
                     store::commit(
                         dir,
