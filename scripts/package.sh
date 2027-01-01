@@ -10,10 +10,10 @@
 # `cmake --install` of ref-gui (see gui/cmake/Deploy.cmake); it holds no ref-server.
 # Each archive holds one folder of the same name:
 #
-#   ref-tui-<version>-<target>/   ref, ref-server, README*.md, LICENSE, docs/
-#   ref-web-<version>-<target>/   ref-web, ref-server, README*.md, LICENSE, docs/
-#   ref-gui-<version>-<target>/   the GUI, ref-server, README*.md, LICENSE, docs/
-#   ref-all-<version>-<target>/   ref, ref-web, the GUI, ref-server, README*.md, LICENSE, docs/
+#   ref-tui-<version>-<target>/   ref, ref-server, README*.md, LICENSE*, docs/
+#   ref-web-<version>-<target>/   ref-web, ref-server, README*.md, LICENSE*, docs/
+#   ref-gui-<version>-<target>/   the GUI, ref-server, README*.md, LICENSE*, docs/
+#   ref-all-<version>-<target>/   ref, ref-web, the GUI, ref-server, README*.md, LICENSE*, docs/
 #
 # The GUI is the content of STAGE (ref-gui, lib/, plugins/, qml/, qt.conf) and on Linux also
 # ref-gui.desktop and ref.svg. On macOS it is ref.app with ref-server inside, signed; the
@@ -24,7 +24,7 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-SHARED_FILES=(README.md README.zh-CN.md LICENSE)
+SHARED_FILES=(README.md README.zh-CN.md LICENSE LICENSE.EXCEPTION)
 SHARED_DIRS=(docs)
 
 KINDS=(tui web gui all)

@@ -587,7 +587,7 @@ jobs:
                       raise SystemExit(f'Invalid asset in {directory}')
 
           def verify_notices(archive: Path, root: str) -> None:
-              files = ('LICENSE', 'README.md', 'README.zh-CN.md',
+              files = ('LICENSE', 'LICENSE.EXCEPTION', 'README.md', 'README.zh-CN.md',
                        'docs/third-party-notices.md', 'docs/third-party-licenses.md')
               required = {f'{root}/{p}'.casefold(): p for p in files}
               seen = set()
