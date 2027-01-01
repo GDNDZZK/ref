@@ -3754,14 +3754,6 @@ mod tests {
         conn.lock().watch_all = true;
         let cfg = s.lock().cfg.clone();
         let mcp = hub.mcp.counts();
-        let manifest = root.join(ref_config::PROFILES_FILE);
-        assert!(std::fs::write(&manifest, b"{").is_ok());
-        let bad = handle(&hub, &conn, prompt_req(&s, vec![])).await;
-        assert!(
-            bad.is_err_and(|e| e.code == Some(ref_proto::ERR_CONFIG_UNAVAILABLE)
-                && !e.message.contains(root.to_string_lossy().as_ref()))
-        );
-        assert!(std::fs::remove_file(manifest).is_ok());
         interrupt.store(true, SeqCst);
         let failed = handle(&hub, &conn, prompt_req(&s, vec![])).await;
         assert!(

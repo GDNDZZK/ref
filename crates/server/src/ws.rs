@@ -869,7 +869,7 @@ mod tests {
         assert!(edits_free(&hub).await);
         assert_eq!(load_refs(&hub, &x.id), None);
         let p = Probe::install(&hub, None);
-        let guard = hub.config_files_lock.lock().await;
+        let guard = p.lock_config().await;
         let preview = hub.preview_slots.available_permits();
         let clients: [_; GLOBAL_ATTACHES] = std::array::from_fn(|_| hub.add_conn());
         let mut pending = Vec::new();
@@ -1004,7 +1004,7 @@ mod tests {
             load_state(&hub, &x, &c).await,
             (true, None, CONNECTION_ATTACHES, GLOBAL_ATTACHES)
         );
-        let guard = hub.config_files_lock.lock().await;
+        let guard = p.lock_config().await;
         let (writer, mut peer) = tokio::io::duplex(16);
         let ws = WebSocketStream::from_raw_socket(writer, Role::Server, None).await;
         send_rpc_result(&c, Some(1), Ok(json!({})), None);
@@ -1075,7 +1075,7 @@ mod tests {
         let p = Probe::install(&hub, Some(point));
         let release = Release(p.clone());
         let guard = if point == Point::ConfigWait {
-            Some(hub.config_files_lock.lock().await)
+            Some(p.lock_config().await)
         } else {
             None
         };
@@ -1129,8 +1129,7 @@ mod tests {
         assert!(
             matches!(status, std::task::Poll::Ready(Err(e)) if e.message == "Connection closed.")
         );
-        assert_eq!(before_lock_free, point == Point::DbResult);
-        assert_eq!(after_lock_free, point == Point::DbResult);
+        assert!(before_lock_free && after_lock_free);
         assert_eq!(
             counts,
             (
@@ -1259,7 +1258,7 @@ mod tests {
         let (hub, x, _) = history().await;
         let starts = hub.mcp.counts()[1];
         let p = Probe::install(&hub, None);
-        let guard = hub.config_files_lock.lock().await;
+        let guard = p.lock_config().await;
         let mark = hub.task(); // Includes the handshake; unwinding cannot certify a join.
         let (mut ws, mut task) = loopback(&hub, false).await;
         let clients = hub.conns();

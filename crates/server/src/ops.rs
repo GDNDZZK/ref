@@ -112,7 +112,8 @@ async fn load_checked_in(
     check_attach(hub, attach)?;
     #[cfg(test)]
     if let Some(p) = hub.w3_probe.get() {
-        p.hit(Point::ConfigWait);
+        p.wait_config().await;
+        check_attach(hub, attach)?;
     }
     let kill = attach.map(|c| c.kill.clone());
     let hub = hub.clone();
@@ -1412,6 +1413,7 @@ pub(crate) mod tests {
         changed: Notify,
         hold: Option<Point>,
         resume: Notify,
+        config_gate: tokio::sync::Mutex<()>,
         tx: mpsc::SyncSender<()>,
         rx: std::sync::Mutex<Option<mpsc::Receiver<()>>>,
     }
@@ -1433,6 +1435,7 @@ pub(crate) mod tests {
                 changed: Notify::new(),
                 hold,
                 resume: Notify::new(),
+                config_gate: tokio::sync::Mutex::new(()),
                 tx,
                 rx: std::sync::Mutex::new(Some(rx)),
             })
@@ -1444,6 +1447,15 @@ pub(crate) mod tests {
             p
         }
 
+        pub(crate) async fn lock_config(&self) -> tokio::sync::MutexGuard<'_, ()> {
+            self.config_gate.lock().await
+        }
+
+        pub(crate) async fn wait_config(&self) {
+            self.hit(Point::ConfigWait);
+            let _ = self.config_gate.lock().await;
+        }
+
         fn record(&self, point: Point) -> bool {
             let old = self.counts[point as usize].fetch_add(1, SeqCst);
             self.changed.notify_one();
@@ -1453,7 +1465,6 @@ pub(crate) mod tests {
         pub(crate) fn hit(&self, point: Point) {
             self.record(point);
         }
-
         pub(crate) fn count(&self, point: Point) -> usize {
             self.counts[point as usize].load(SeqCst)
         }
@@ -2025,7 +2036,7 @@ pub(crate) mod tests {
 
         // Poll the actual request once. Keep it pinned while Close obtains its intent.
         pub async fn reserve_during_read<F: Future + Unpin>(&self, work: &mut F) -> PausedClose {
-            let guard = self.hub.config_files_lock.lock().await;
+            let guard = self.probe.lock_config().await;
             assert!(futures_util::poll!(work).is_pending());
             assert_eq!(self.probe.count(Point::ConfigWait), 1);
             let close = paused_close(&self.hub, &self.a);
@@ -2261,7 +2272,7 @@ pub(crate) mod tests {
         let mut work = Box::pin(try_attach_socket(&hub, &c, 1, attach_req(&x, true)));
         p.drive(&mut work, Point::ConfigWork, 1).await;
         let during = load_state(&hub, &x, &c).await;
-        let held_before = hub.config_files_lock.try_lock().is_err();
+        let free_before = hub.config_files_lock.try_lock().is_ok();
         let mut pending = None;
         let settled = if cancel {
             c.kill.cancel();
@@ -2277,28 +2288,22 @@ pub(crate) mod tests {
             true
         };
         let after = load_state(&hub, &x, &c).await;
-        let held = hub.config_files_lock.try_lock().is_err();
+        let free_after = hub.config_files_lock.try_lock().is_ok();
         let cwd = x.info().cwd;
-        let mut next = std::pin::pin!(load_config(&hub, &cwd));
-        let status = futures_util::poll!(&mut next);
-        let waiting = (
-            status.is_pending(),
-            p.count(Point::ConfigWait),
-            p.count(Point::ConfigWork),
+        // Concurrent config reads do not serialize on `config_files_lock`.
+        assert!(
+            tokio::time::timeout(SESSION_STOP_WAIT, load_config(&hub, &cwd))
+                .await
+                .is_ok_and(|r| r.is_ok())
         );
+        assert_eq!(p.count(Point::ConfigWait), 2);
+        assert_eq!(p.count(Point::ConfigWork), 2);
         drop(release);
         if let Some(work) = pending {
             assert!(
                 tokio::time::timeout(SESSION_STOP_WAIT, work)
                     .await
                     .is_ok_and(|r| r.is_err())
-            );
-        }
-        if status.is_pending() {
-            assert!(
-                tokio::time::timeout(SESSION_STOP_WAIT, next)
-                    .await
-                    .is_ok_and(|r| r.is_ok())
             );
         }
         p.reached(Point::WorkerDone, 3).await;
@@ -2312,9 +2317,7 @@ pub(crate) mod tests {
             (false, Some(1), CONNECTION_ATTACHES - 1, GLOBAL_ATTACHES - 1)
         );
         assert_eq!(after, (true, None, CONNECTION_ATTACHES, GLOBAL_ATTACHES));
-        assert!(settled && held_before && held);
-        assert_eq!(waiting, (true, 2, 1));
-        assert_eq!(p.count(Point::ConfigWork), 2);
+        assert!(settled && free_before && free_after);
         assert_eq!(p.count(Point::WorkerDone), 3);
         check_cancelled(&hub, &x, &p, starts, std::slice::from_ref(&c));
     }
@@ -2456,7 +2459,7 @@ pub(crate) mod tests {
                 load_state(&hub, &x, &c).await,
                 (true, None, CONNECTION_ATTACHES, GLOBAL_ATTACHES)
             );
-            let guard = hub.config_files_lock.lock().await;
+            let guard = p.lock_config().await;
             let mut work = Box::pin(try_attach_socket(&hub, &c, 1, attach_req(&x, true)));
             p.drive(&mut work, Point::ConfigWait, 1).await;
             assert_eq!(
@@ -2474,7 +2477,7 @@ pub(crate) mod tests {
                 assert!(matches!(timeout(SESSION_STOP_WAIT, ready).await, Ok(Ok(()))));
                 drop(guard);
                 assert!(futures_util::poll!(&mut work).is_pending());
-                assert!(hub.config_files_lock.try_lock().is_err());
+                assert!(hub.config_files_lock.try_lock().is_ok());
                 assert_eq!(
                     load_state(&hub, &x, &c).await,
                     (false, Some(1), CONNECTION_ATTACHES - 1, GLOBAL_ATTACHES - 1)
@@ -2482,10 +2485,9 @@ pub(crate) mod tests {
                 c.kill.cancel();
                 let status = futures_util::poll!(&mut work);
                 let after = load_state(&hub, &x, &c).await;
-                let held = hub.config_files_lock.try_lock().is_err();
+                assert!(hub.config_files_lock.try_lock().is_ok());
                 assert!(matches!(status, std::task::Poll::Ready(Err(e)) if e.message == "Connection closed."));
                 assert_eq!(after, (true, None, CONNECTION_ATTACHES, GLOBAL_ATTACHES));
-                assert!(held);
                 assert_eq!(p.count(Point::ConfigWork), 0);
                 assert_eq!(p.count(Point::ConfigSkipped), 0);
             }).catch_unwind().await;
@@ -2537,7 +2539,7 @@ pub(crate) mod tests {
         let mut first =
             std::pin::pin!(try_attach_socket(&hub, &c, 1, attach_req(&x, true)));
         p.drive(&mut first, Point::DbResult, 1).await;
-        let guard = hub.config_files_lock.lock().await;
+        let guard = p.lock_config().await;
         let mut second = std::pin::pin!(async {
             if attach {
                 assert!(
