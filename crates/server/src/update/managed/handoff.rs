@@ -109,7 +109,7 @@ pub(crate) fn user_dacl() -> Result<Vec<u8>> {
     Ok(format!("D:P(A;;GA;;;{})\0", user_sid()?).into_bytes())
 }
 
-pub(crate) enum ParentPrivacy {
+enum ParentPrivacy {
     Private,
     // Process TokenUser, never the untrusted trustee.
     OtherAllow(String),
@@ -129,7 +129,7 @@ pub(crate) fn check_private(file: &File) -> Result<()> {
     parent_privacy(file)?.require_private()
 }
 
-pub(crate) fn parent_privacy(file: &File) -> Result<ParentPrivacy> {
+fn parent_privacy(file: &File) -> Result<ParentPrivacy> {
     use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT};
     use windows_sys::Win32::Security::{DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION};
 

@@ -260,9 +260,7 @@ pub async fn start(hub: &Arc<Hub>) {
 /// session that cannot be restored is listed in `failed` and does not affect the others.
 pub(crate) async fn answer(hub: &Arc<Hub>, accept: bool) -> Result<Value, ApiError> {
     if hub.shutdown.is_cancelled() || !hub.update.last_open_allowed() {
-        return Err(ApiError::from(
-            "Stopped sessions cannot be restored until the update handoff is verified.",
-        ));
+        return Err(ApiError::from("Server is shutting down."));
     }
     let Some(offer) = hub.last_open.take_offer(accept) else {
         return Err(ApiError::coded(ERR_NO_RESTORE_OFFER, NOTHING_TO_RESTORE));
@@ -299,12 +297,15 @@ pub(crate) async fn answer(hub: &Arc<Hub>, accept: bool) -> Result<Value, ApiErr
 /// releases the lock with the process.
 fn claim(state_dir: &Path) -> Option<File> {
     let path = state_dir.join(LOCK_FILE);
-    let opened = std::fs::create_dir_all(state_dir).and_then(|()| {
-        OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(&path)
+    let opened = crate::util::create_dir_all_private(state_dir).and_then(|()| {
+        let mut opts = OpenOptions::new();
+        opts.create(true).truncate(false).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        opts.open(&path)
     });
     let file = match opened {
         Ok(file) => file,
@@ -380,7 +381,6 @@ fn proto_offer(offer: &[Offered], viewed: Option<&String>) -> Option<RestoreOffe
 mod tests {
     use super::*;
     use crate::HubOptions;
-    use crate::attachments::state_dir;
     use crate::hub::Conn;
     use crate::ops::CreateOpts;
     use crate::session::{PendingPerm, Session, new_message, user_message};
@@ -390,7 +390,6 @@ mod tests {
         Message, MessageSource, Part, PermissionRequest, Request, Role, ServerFrame, SessionStatus,
         ToolState, UpdatePhase, now_ms,
     };
-    use sha2::{Digest, Sha256};
     use std::time::{Duration, Instant};
 
     fn private_dir(path: &Path) {
@@ -935,11 +934,8 @@ mod tests {
 
     fn update_dir(name: &str) -> PathBuf {
         let dir = temp_dir(name);
-        state_dir(&dir).unwrap().verify().unwrap();
         for name in ["data", "state"] {
-            let path = dir.join(name);
-            private_dir(&path);
-            state_dir(&path).unwrap().verify().unwrap();
+            private_dir(&dir.join(name));
         }
         dir
     }
@@ -1030,34 +1026,6 @@ mod tests {
         (s, call)
     }
 
-    const RESUME: &str = "update-resume.json";
-    const RESULT: &str = "update-result.json";
-    const PENDING: &str = "update-resume.pending";
-    const CLAIMED: &str = "update-resume.claimed";
-    const MAX_FIXTURE: u64 = 1 << 20;
-    type FileId = (u64, u64);
-    type SlotImage = [Option<(FileId, Vec<u8>)>; 4];
-
-    fn slot_image(state: &Path) -> SlotImage {
-        let dir = state_dir(state).unwrap();
-        [RESUME, RESULT, PENDING, CLAIMED].map(|name| {
-            dir.slot_file(name)
-                .unwrap()
-                .map(|file| (file.test_id(), file.read(MAX_FIXTURE).unwrap()))
-        })
-    }
-
-    fn assert_slot(state: &Path, parent: FileId, expected: &SlotImage) {
-        assert!(state_dir(state).unwrap().id() == parent);
-        assert!(&slot_image(state) == expected);
-    }
-
-    fn empty_slot(state: &Path) -> FileId {
-        let parent = state_dir(state).unwrap().id();
-        assert_slot(state, parent, &Default::default());
-        parent
-    }
-
     fn handoff(sid: &str, kind: ResumeKind) -> UpdateResume {
         UpdateResume {
             created_at_ms: now_ms(),
@@ -1069,113 +1037,6 @@ mod tests {
                 kind,
             }],
             pending_update_tool: None,
-        }
-    }
-
-    fn assert_resume(bytes: &[u8], expected: &UpdateResume) {
-        assert!(bytes == serde_json::to_vec(expected).unwrap().as_slice());
-        let a: UpdateResume = serde_json::from_slice(bytes).unwrap();
-        assert!((0..=resume::RESUME_TTL_MS).contains(&(now_ms() - a.created_at_ms)));
-        assert!(a.updated_from == "0.2.6" && a.updated_to == ref_proto::APP_VERSION);
-        assert!(a.pending_update_tool.is_none());
-        let [entry] = a.sessions.as_slice() else {
-            panic!("expected one session")
-        };
-        assert!(entry.id == expected.sessions[0].id && entry.kind == expected.sessions[0].kind);
-        assert!(entry.queue.is_empty());
-    }
-
-    fn grant(state: &Path, a: &UpdateResume) -> FileId {
-        let parent = empty_slot(state);
-        write_resume(state, a).unwrap();
-        assert!(state_dir(state).unwrap().id() == parent);
-        let [Some((id, bytes)), None, None, None] = slot_image(state) else {
-            panic!("expected only a granted resume");
-        };
-        assert_resume(&bytes, a);
-        id
-    }
-
-    #[derive(Clone, Copy)]
-    enum BlockCase {
-        Missed,
-        PendingOnly,
-        PendingPair,
-        Claimed,
-        BadResume,
-        BadPending,
-        BadClaimed,
-    }
-
-    fn seed_block(state: &Path, case: BlockCase, a: &UpdateResume) {
-        use BlockCase::*;
-
-        let bytes = serde_json::to_vec(a).unwrap();
-        let digest: [u8; 32] = Sha256::digest(&bytes).into();
-        // write_resume takes the lock itself. For X, rename that exact granted file.
-        let original = match case {
-            Missed => {
-                grant(state, a);
-                return;
-            }
-            Claimed => Some(grant(state, a)),
-            _ => None,
-        };
-        let dir = state_dir(state).unwrap();
-        let held = dir.slot_lock(None).unwrap();
-        if let Some(id) = original {
-            let granted = [Some((id, bytes.clone())), None, None, None];
-            assert_slot(state, dir.id(), &granted);
-            let file = dir.slot_file(RESUME).unwrap().unwrap();
-            assert!(file.test_id() == id);
-            let check = || {
-                held.verify()?;
-                for name in [RESULT, PENDING, CLAIMED] {
-                    assert!(dir.slot_file(name)?.is_none());
-                }
-                Ok(())
-            };
-            let x = file
-                .claim_seen(CLAIMED, MAX_FIXTURE, &digest, check, || {})
-                .unwrap();
-            assert!(x.test_id() == id);
-            assert_slot(state, dir.id(), &[None, None, None, Some((id, bytes))]);
-            return;
-        }
-
-        assert_slot(state, dir.id(), &Default::default());
-        let mut expected: [Option<&[u8]>; 4] = [None; 4];
-        match case {
-            PendingOnly | PendingPair => {
-                dir.publish(PENDING, &digest, || held.verify()).unwrap();
-                expected[2] = Some(&digest);
-                if matches!(case, PendingPair) {
-                    dir.publish(RESUME, &bytes, || held.verify()).unwrap();
-                    expected[0] = Some(&bytes);
-                }
-            }
-            BadResume | BadPending | BadClaimed => {
-                // P and X block by presence, not by decoding their contents.
-                let (index, name) = match case {
-                    BadResume => (0, RESUME),
-                    BadPending => (2, PENDING),
-                    _ => (3, CLAIMED),
-                };
-                dir.publish(name, b"invalid", || held.verify()).unwrap();
-                expected[index] = Some(b"invalid");
-            }
-            Missed | Claimed => unreachable!(),
-        }
-        let image = slot_image(state);
-        assert!(
-            image
-                .each_ref()
-                .map(|f| f.as_ref().map(|(_, b)| b.as_slice()))
-                == expected
-        );
-        if let [Some((_, raw)), None, Some((_, pending)), None] = &image {
-            assert_resume(raw, a);
-            assert!(pending.as_slice() == &Sha256::digest(raw)[..]);
         }
     }
 
@@ -1287,150 +1148,31 @@ mod tests {
         assert!(status.error.is_none() && status.just_updated_from.as_deref() == from);
     }
 
-    fn assert_blocked(hub: &Hub, missed: bool) {
-        const ERROR: &str =
-            "Cannot verify the update handoff. Inspect update state before retrying.";
-        assert!(!hub.shutdown.is_cancelled() && !hub.update.last_open_allowed());
-        let status = hub.update.status_for(true);
-        assert!(status.phase == UpdatePhase::Error && status.error.as_deref() == Some(ERROR));
-        assert!(status.just_updated_from.is_none());
-        assert_eq!(hub.update.is_busy(), missed);
-        if missed {
-            assert!(
-                !status.can_apply_update && status.cannot_apply_reason.as_deref() == Some(ERROR)
-            );
-        }
-        drop(hub.update.session_edit().unwrap());
-    }
-
-    fn assert_refused(reply: Result<Value, ApiError>) {
-        let Err(err) = reply else {
-            panic!("answer unexpectedly succeeded")
-        };
-        assert!(err.code.is_none());
-        assert!(
-            err.message
-                == "Stopped sessions cannot be restored until the update handoff is verified."
-        );
-    }
-
-    async fn blocked_copy(case: BlockCase, old_kind: ResumeKind, kind: ResumeKind, reopen: bool) {
-        let dir = update_dir("blocked-update");
+    #[tokio::test]
+    async fn corrupt_update_resume_does_not_block_stopped_offer() {
+        let dir = update_dir("corrupt-update");
         let hub = portable_hub(&dir);
         let (s, call) = stored_running(&hub, &dir).await;
         let original = history(&hub, &s.id);
-        let (_, old) = old_file(&dir, &[(&s.id, old_kind)]);
-        let state = dir.join("state");
-        let parent = empty_slot(&state);
-        seed_block(&state, case, &handoff(&s.id, kind));
-        let image = slot_image(&state);
-        let hub = if reopen {
-            assert!(matches!(case, BlockCase::Claimed));
-            close_hub(hub);
-            portable_hub(&dir)
-        } else {
-            hub
-        };
-        let conn = before_restore(&hub, &dir);
-        let unchanged = || {
-            assert_untracked(&hub, &dir);
-            assert!(restore_frames(&conn).is_empty());
-            assert!(hub.sessions().is_empty());
-            assert!(std::fs::read(file_path(&dir)).unwrap() == old);
-            assert_slot(&state, parent, &image);
-            assert_running(&hub, &s.id, &call);
-            assert_same(&history(&hub, &s.id), &original);
-        };
-        unchanged();
-
-        let missed = matches!(case, BlockCase::Missed);
-        let edit = missed.then(|| hub.update.session_edit().unwrap());
-        restore_after_update(&hub).await;
-        drop(edit);
-        assert_blocked(&hub, missed);
-        unchanged();
-        start(&hub).await;
-        assert_blocked(&hub, missed);
-        unchanged();
-        for accept in [true, false] {
-            assert_refused(
-                crate::api::handle(&hub, &conn, Request::AnswerRestore { accept }).await,
-            );
-            assert_blocked(&hub, missed);
-            unchanged();
-        }
-        close_hub(hub);
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[tokio::test]
-    async fn failed_update_never_offers_stopped_copy() {
-        use BlockCase::*;
-
-        for old in [ResumeKind::Continue, reprompt()] {
-            for case in [
-                Missed,
-                PendingOnly,
-                PendingPair,
-                Claimed,
-                BadResume,
-                BadPending,
-                BadClaimed,
-            ] {
-                blocked_copy(case, old.clone(), ResumeKind::Continue, false).await;
-            }
-            blocked_copy(Claimed, old, ResumeKind::Continue, true).await;
-        }
-        // Same idle handoff as the granted control below, but P is still present.
-        blocked_copy(PendingPair, ResumeKind::Continue, ResumeKind::None, false).await;
-    }
-
-    #[tokio::test]
-    async fn missed_restore_does_not_consume_an_existing_offer() {
-        let dir = update_dir("existing-offer");
-        let hub = portable_hub(&dir);
-        let (s, call) = stored_running(&hub, &dir).await;
-        let original = history(&hub, &s.id);
-        let (file, old) = old_file(&dir, &[(&s.id, ResumeKind::Continue)]);
+        let (file, _) = old_file(&dir, &[(&s.id, ResumeKind::Continue)]);
         let offer = interrupted(&hub, &s.id);
         let state = dir.join("state");
-        let parent = empty_slot(&state);
+        std::fs::write(resume::resume_path(&state), b"{corrupt").unwrap();
         let conn = before_restore(&hub, &dir);
+
         restore_after_update(&hub).await;
         assert_ready(&hub, None);
-        assert_untracked(&hub, &dir);
-        assert!(hub.sessions().is_empty());
-        assert_slot(&state, parent, &Default::default());
-        assert!(restore_frames(&conn).is_empty());
+        assert!(!resume::resume_path(&state).exists());
         start(&hub).await;
+        assert_tracker(&hub, &dir, &file, Some(&offer));
         assert_offer_frame(&conn, &offer);
-        let unchanged = || {
-            assert_tracker(&hub, &dir, &file, Some(&offer));
-            assert!(restore_frames(&conn).is_empty() && hub.sessions().is_empty());
-            assert!(std::fs::read(file_path(&dir)).unwrap() == old);
-            assert_slot(&state, parent, &Default::default());
-            assert_running(&hub, &s.id, &call);
-            assert_same(&history(&hub, &s.id), &original);
-        };
-        unchanged();
+        assert_running(&hub, &s.id, &call);
+        assert_same(&history(&hub, &s.id), &original);
 
-        let edit = hub.update.session_edit().unwrap();
-        restore_after_update(&hub).await;
-        drop(edit);
-        assert_blocked(&hub, true);
-        unchanged();
-        for accept in [true, false] {
-            let edit = hub.update.session_edit().unwrap();
-            assert_refused(answer(&hub, accept).await);
-            drop(edit);
-            assert_blocked(&hub, true);
-            unchanged();
-            assert_refused(
-                crate::api::handle(&hub, &conn, Request::AnswerRestore { accept }).await,
-            );
-            assert_blocked(&hub, true);
-            unchanged();
-        }
+        let reply = crate::api::handle(&hub, &conn, Request::AnswerRestore { accept: false })
+            .await
+            .unwrap();
+        assert!(reply == json!({ "restored_ids": [], "failed": [] }));
         close_hub(hub);
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -1442,7 +1184,6 @@ mod tests {
         running: Option<&Message>,
     ) -> Arc<Conn> {
         let state = dir.join("state");
-        let parent = empty_slot(&state);
         let original = history(hub, &old.id);
         assert!(stored_info(hub, &old.id).closed_at.is_none());
         assert_eq!(original.len(), if running.is_some() { 2 } else { 1 });
@@ -1450,12 +1191,12 @@ mod tests {
         if let Some(call) = running {
             assert_running(hub, &old.id, call);
         }
-        grant(&state, &handoff(&old.id, ResumeKind::None));
+        write_resume(&state, &handoff(&old.id, ResumeKind::None)).unwrap();
         let conn = before_restore(hub, dir);
 
         restore_after_update(hub).await;
         assert_ready(hub, Some("0.2.6"));
-        assert_slot(&state, parent, &Default::default());
+        assert!(!resume::resume_path(&state).exists());
         assert_untracked(hub, dir);
         assert!(restore_frames(&conn).is_empty());
         assert_eq!(hub.sessions().len(), 1);
@@ -1485,7 +1226,7 @@ mod tests {
         start(hub).await;
         assert!(Arc::ptr_eq(&hub.session(&old.id).unwrap(), &live));
         assert_ready(hub, Some("0.2.6"));
-        assert_slot(&state, parent, &Default::default());
+        assert!(!resume::resume_path(&state).exists());
         conn
     }
 
@@ -1549,7 +1290,6 @@ mod tests {
                 let (file, _) = old_file(&dir, &[(&s.id, kind.clone())]);
                 let offer = interrupted(&hub, &s.id);
                 let state = dir.join("state");
-                let parent = empty_slot(&state);
                 let conn = before_restore(&hub, &dir);
                 if inspect_empty {
                     restore_after_update(&hub).await;
@@ -1557,13 +1297,13 @@ mod tests {
                 assert_ready(&hub, None);
                 assert_untracked(&hub, &dir);
                 assert!(hub.sessions().is_empty());
-                assert_slot(&state, parent, &Default::default());
+                assert!(!resume::resume_path(&state).exists());
                 assert!(restore_frames(&conn).is_empty());
                 start(&hub).await;
                 assert_tracker(&hub, &dir, &file, Some(&offer));
                 assert_offer_frame(&conn, &offer);
                 assert!(hub.sessions().is_empty());
-                assert_slot(&state, parent, &Default::default());
+                assert!(!resume::resume_path(&state).exists());
                 assert_running(&hub, &s.id, &call);
                 assert_same(&history(&hub, &s.id), &original);
 
@@ -1573,7 +1313,7 @@ mod tests {
                 assert!(restore_frames(&conn) == vec![(false, Vec::<String>::new())]);
                 assert_tracker(&hub, &dir, &LastOpenFile::default(), None);
                 assert!(hub.sessions().is_empty());
-                assert_slot(&state, parent, &Default::default());
+                assert!(!resume::resume_path(&state).exists());
                 assert_running(&hub, &s.id, &call);
                 assert_same(&history(&hub, &s.id), &original);
                 close_hub(hub);

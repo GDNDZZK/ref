@@ -28,7 +28,7 @@ pub use apply::{cleanup_stale_artifacts, run_apply_update};
 #[cfg(windows)]
 pub use managed::run_managed;
 #[cfg(windows)]
-pub(crate) use managed::{ParentPrivacy, check_private, parent_privacy, user_dacl};
+pub(crate) use managed::{check_private, user_dacl};
 pub use resume::restore_after_update;
 
 #[cfg(all(test, windows, ref_setup_fixture))]
@@ -49,12 +49,6 @@ const WRITABLE_UNKNOWN: u8 = 0;
 const WRITABLE_FALSE: u8 = 1;
 const WRITABLE_TRUE: u8 = 2;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RestoreNotice {
-    Missed, // No owner inspected the handoff.
-    Before, // Inspection failed before issuing any mutation.
-}
-
 #[derive(Debug, Clone, Default)]
 struct UpdateState {
     latest_release: Option<github::GithubRelease>,
@@ -64,11 +58,6 @@ struct UpdateState {
     total_bytes: Option<u64>,
     error: Option<String>,
     just_updated_from: Option<String>,
-    restoring: bool,
-    restore_id: Option<Arc<()>>,
-    restore_notice: Option<RestoreNotice>,
-    restore_epoch: Arc<()>,
-    restore_tail: std::sync::Weak<()>,
 }
 
 /// Combined outcome of [`UpdateManager::check_update`], pairing the status snapshot with an
@@ -99,10 +88,6 @@ pub struct UpdateManager {
     pending_update_tool: Mutex<Option<resume::PendingUpdateTool>>,
     edits: Arc<RwLock<()>>,
     departing: AtomicBool,
-    quarantined: AtomicBool,
-    recovery: Mutex<Option<Arc<resume::Recovery>>>,
-    #[cfg(test)]
-    claim_step: Arc<resume::Breakpoint>,
 }
 
 impl UpdateManager {
@@ -137,11 +122,7 @@ impl UpdateManager {
             just_updated_from: None,
         });
         let mgr = Self {
-            state: Mutex::new(UpdateState {
-                #[cfg(windows)]
-                restoring: matches!(&scope, Ok(Some(_))),
-                ..Default::default()
-            }),
+            state: Mutex::new(UpdateState::default()),
             is_mock,
             state_dir,
             layout,
@@ -154,10 +135,6 @@ impl UpdateManager {
             pending_update_tool: Mutex::new(None),
             edits: Arc::new(RwLock::new(())),
             departing: AtomicBool::new(false),
-            quarantined: AtomicBool::new(false),
-            recovery: Mutex::new(None),
-            #[cfg(test)]
-            claim_step: Arc::default(),
         };
         mgr.notify_status(&mgr.status_for(true));
         mgr
@@ -170,11 +147,7 @@ impl UpdateManager {
             .try_read_owned()
             .map_err(|_| HANDOFF_BUSY)?;
         // The updater may own the queues even after releasing the write guard.
-        if self.departing.load(Ordering::Acquire) || self.quarantined.load(Ordering::Acquire) {
-            return Err(HANDOFF_BUSY.into());
-        }
-        let state = lock(&self.state);
-        if state.restoring && state.restore_id.is_none() {
+        if self.departing.load(Ordering::Acquire) {
             return Err(HANDOFF_BUSY.into());
         }
         Ok(edit)
@@ -186,7 +159,7 @@ impl UpdateManager {
             .clone()
             .try_write_owned()
             .map_err(|_| HANDOFF_BUSY)?;
-        if self.departing.load(Ordering::Acquire) || self.quarantined.load(Ordering::Acquire) {
+        if self.departing.load(Ordering::Acquire) {
             return Err(HANDOFF_BUSY.into());
         }
         Ok(edit)
@@ -206,23 +179,11 @@ impl UpdateManager {
     }
 
     pub fn is_busy(&self) -> bool {
-        let state = lock(&self.state);
-        self.restore_blocked(&state) || Self::is_busy_phase(state.phase)
-    }
-
-    fn restore_blocked(&self, state: &UpdateState) -> bool {
-        state.restoring
-            || state.restore_notice == Some(RestoreNotice::Missed)
-            || self.quarantined.load(Ordering::Acquire)
+        Self::is_busy_phase(lock(&self.state).phase)
     }
 
     pub(crate) fn last_open_allowed(&self) -> bool {
-        let state = lock(&self.state);
         !self.departing.load(Ordering::Acquire)
-            && !self.quarantined.load(Ordering::Acquire)
-            && !state.restoring
-            && state.restore_id.is_none()
-            && state.restore_notice.is_none()
     }
 
     pub fn set_pending_update_tool(&self, tool: resume::PendingUpdateTool) {
@@ -285,11 +246,6 @@ impl UpdateManager {
         let scope = self.checked_scope()?;
         if let Some(owner) = &scope {
             ref_win_install::txn::update_allowed(owner).map_err(|e| e.to_string())?;
-            let state = self
-                .state_dir
-                .as_deref()
-                .ok_or("Cannot locate the update state directory")?;
-            resume::ensure_no_pending(state, owner).map_err(|e| format!("{e:#}"))?;
         }
         Ok(scope)
     }
@@ -399,34 +355,26 @@ impl UpdateManager {
                 None => (None, None, None, false, false, false),
             };
 
-        let quarantined = self.quarantined.load(Ordering::Acquire);
-        let blocked = if quarantined || st.restore_notice == Some(RestoreNotice::Missed) {
-            Some(resume::SLOT_ERROR.to_owned())
-        } else if st.restoring {
-            Some("Waiting for update restart feedback".to_owned())
-        } else {
-            None
-        };
         #[cfg(windows)]
-        let blocked = blocked.or_else(|| {
-            if Self::is_busy_phase(st.phase) {
-                Some("Update already in progress".to_owned())
-            } else if self.is_mock {
-                None
-            } else {
-                match (
-                    self.update_scope(),
-                    &st.latest_release,
-                    ref_proto::RELEASE_TARGET,
-                ) {
-                    (Err(e), _, _) => Some(e),
-                    (Ok(Some(owner)), Some(release), Some(target)) if has_update => {
-                        install::managed_eligible(&owner, release, target).err()
-                    }
-                    _ => None,
+        let blocked: Option<String> = if Self::is_busy_phase(st.phase) {
+            Some("Update already in progress".to_owned())
+        } else if self.is_mock {
+            None
+        } else {
+            match (
+                self.update_scope(),
+                &st.latest_release,
+                ref_proto::RELEASE_TARGET,
+            ) {
+                (Err(e), _, _) => Some(e),
+                (Ok(Some(owner)), Some(release), Some(target)) if has_update => {
+                    install::managed_eligible(&owner, release, target).err()
                 }
+                _ => None,
             }
-        });
+        };
+        #[cfg(not(windows))]
+        let blocked: Option<String> = None;
         let should_probe_writable = has_update && is_release_build && !self.is_mock && has_assets;
         let should_probe_writable = should_probe_writable && blocked.is_none();
         let writable = if !should_probe_writable {
@@ -452,16 +400,11 @@ impl UpdateManager {
                 writable,
                 has_matching_assets: has_assets,
             });
-        let (can_apply_update, cannot_apply_reason) = {
-            match blocked {
-                Some(reason) => (false, Some(reason)),
-                None => (can_apply_update, cannot_apply_reason),
-            }
+        let (can_apply_update, cannot_apply_reason) = match blocked {
+            Some(reason) => (false, Some(reason)),
+            None => (can_apply_update, cannot_apply_reason),
         };
 
-        // A missed restore must survive late check results, not overwrite
-        // another task's phase, progress or real error in the shared state.
-        let notice = st.phase == UpdatePhase::Idle && (quarantined || st.restore_notice.is_some());
         UpdateStatusInfo {
             current_version,
             is_release_build,
@@ -473,13 +416,10 @@ impl UpdateManager {
             has_update,
             can_apply_update,
             cannot_apply_reason,
-            phase: if notice { UpdatePhase::Error } else { st.phase },
+            phase: st.phase,
             downloaded_bytes: st.downloaded_bytes,
             total_bytes: st.total_bytes,
-            error: st
-                .error
-                .clone()
-                .or_else(|| notice.then(|| resume::SLOT_ERROR.to_owned())),
+            error: st.error.clone(),
             checked_at: st.checked_at,
             just_updated_from: st.just_updated_from.clone(),
         }
@@ -520,9 +460,6 @@ impl UpdateManager {
                 let checked_at = checked.checked_at;
                 let status = {
                     let mut st = lock(&self.state);
-                    if self.restore_blocked(&st) {
-                        return;
-                    }
                     st.latest_release = release.clone();
                     st.checked_at = Some(checked_at);
                     if !Self::is_busy_phase(st.phase)
@@ -564,11 +501,7 @@ impl UpdateManager {
         {
             let mut st = lock(&self.state);
             let blocked = cfg!(windows) && (st.phase == UpdatePhase::Error || st.error.is_some());
-            if self.restore_blocked(&st)
-                || st.restore_notice.is_some()
-                || Self::is_busy_phase(st.phase)
-                || blocked
-            {
+            if Self::is_busy_phase(st.phase) || blocked {
                 return;
             }
             st.phase = UpdatePhase::Downloading;
@@ -668,7 +601,7 @@ impl UpdateManager {
 
         let busy = {
             let mut st = lock(&self.state);
-            if self.restore_blocked(&st) || Self::is_busy_phase(st.phase) {
+            if Self::is_busy_phase(st.phase) {
                 true
             } else {
                 st.phase = UpdatePhase::Checking;
@@ -840,7 +773,7 @@ impl UpdateManager {
         };
         {
             let st = lock(&self.state);
-            if self.restore_blocked(&st) || !Self::needs_catalog_sync(&st, expected_tag) {
+            if !Self::needs_catalog_sync(&st, expected_tag) {
                 return;
             }
         }
@@ -872,7 +805,7 @@ impl UpdateManager {
 
         let local_status = {
             let mut st = lock(&self.state);
-            if self.restore_blocked(&st) || !Self::needs_catalog_sync(&st, &release.tag) {
+            if !Self::needs_catalog_sync(&st, &release.tag) {
                 return;
             }
             st.latest_release = Some(release);
@@ -974,7 +907,7 @@ impl UpdateManager {
         // Single-flight guard: return current status if an update is already in progress.
         {
             let st = lock(&self.state);
-            if self.restore_blocked(&st) || Self::is_busy_phase(st.phase) {
+            if Self::is_busy_phase(st.phase) {
                 return Ok(self.build_status(&st, true));
             }
         }
@@ -1088,7 +1021,7 @@ impl UpdateManager {
         // Transition atomically to Downloading (re-checking single-flight under lock).
         let initial_status = {
             let mut st = lock(&self.state);
-            if self.restore_blocked(&st) || Self::is_busy_phase(st.phase) {
+            if Self::is_busy_phase(st.phase) {
                 return Ok(self.build_status(&st, true));
             }
             st.phase = UpdatePhase::Downloading;
@@ -1421,24 +1354,18 @@ mod tests {
             macos_app_only: false,
         };
         hub.update.set_post_update_error("restart failed".into());
-        for restoring in [false, true] {
-            lock(&hub.update.state).restoring = restoring;
-            hub.update
-                .predownload_in_background(
-                    &hub,
-                    &release,
-                    &layout,
-                    install::windows_target(),
-                    &ref_config::ProxyConfig::Direct,
-                )
-                .await;
-            let status = hub.update.status_for(true);
-            assert_eq!(status.phase, UpdatePhase::Error);
-            assert_eq!(status.error.as_deref(), Some("restart failed"));
-            if restoring {
-                assert!(!status.can_apply_update);
-            }
-        }
+        hub.update
+            .predownload_in_background(
+                &hub,
+                &release,
+                &layout,
+                install::windows_target(),
+                &ref_config::ProxyConfig::Direct,
+            )
+            .await;
+        let status = hub.update.status_for(true);
+        assert_eq!(status.phase, UpdatePhase::Error);
+        assert_eq!(status.error.as_deref(), Some("restart failed"));
         hub.store.close().unwrap();
         if dir.exists() {
             std::fs::remove_dir_all(dir).unwrap();
@@ -2345,7 +2272,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn missed_restore_survives_late_check() {
+    async fn failed_restore_allows_subsequent_update_checks() {
         let dir = std::env::temp_dir().join(crate::util::random_hex(16));
         let tag = "v99.2.6";
         let index = make_test_index(
@@ -2363,47 +2290,25 @@ mod tests {
             (200, None, body.unwrap())
         })
         .await;
-        let hub = make_test_hub(&dir, &base, false, "missed");
-        let conn = hub.add_conn();
-        {
-            let mut st = conn.lock();
-            st.hello = true;
-            st.frontend = true;
-        }
-        let mut watch = hub.update.subscribe_status();
-        let cwd = dir.to_string_lossy();
-        let check = hub.update.check_update(&hub, &cwd, true, Some(false), true);
-        tokio::pin!(check);
-        let wait = Duration::from_secs(15);
-        tokio::time::timeout(wait, async {
-            tokio::select! {
-                biased;
-                r = watch.changed() => r.unwrap(),
-                _ = &mut check => panic!("check never suspended"),
-            }
-        })
-        .await
-        .unwrap();
-        assert_eq!(watch.borrow().phase, UpdatePhase::Checking);
+        let hub = make_test_hub(&dir, &base, false, "retry");
+        let state_dir = hub.opts.state_dir.as_ref().unwrap();
+        std::fs::create_dir_all(state_dir).unwrap();
+        std::fs::write(resume::resume_path(state_dir), b"{corrupt").unwrap();
         restore_after_update(&hub).await;
-        let missed = |s: &UpdateStatusInfo| {
-            !s.can_apply_update && s.cannot_apply_reason.as_deref() == Some(resume::SLOT_ERROR)
-        };
-        assert!(missed(&watch.borrow()) && watch.borrow().error.is_none());
-        assert!(conn.out.drain().into_iter().any(|frame| matches!(frame,
-            ref_proto::ServerFrame::UpdateStatus { status } if missed(&status) && status.phase == UpdatePhase::Checking)));
-        let outcome = tokio::time::timeout(wait, check).await.unwrap().unwrap();
+        assert!(!hub.update.is_busy());
+        assert!(hub.update.last_open_allowed());
+        assert!(hub.update.session_edit().is_ok());
+
+        let cwd = dir.to_string_lossy();
+        let outcome = hub
+            .update
+            .check_update(&hub, &cwd, true, Some(false), true)
+            .await
+            .unwrap();
         assert!(outcome.catalog.is_some());
-        for status in [
-            outcome.status,
-            hub.update.status_for(false),
-            hub.update.subscribe_status().borrow().clone(),
-        ] {
-            assert!(missed(&status) && status.phase == UpdatePhase::Error);
-            assert!(status.error.as_deref() == Some(resume::SLOT_ERROR));
-        }
-        assert!(hub.update.is_busy() && !hub.update.last_open_allowed());
-        assert!(lock(&hub.update.recovery).is_none());
+        assert_eq!(outcome.status.phase, UpdatePhase::Idle);
+        assert_eq!(outcome.status.latest_tag.as_deref(), Some(tag));
+        assert!(outcome.status.error.is_none());
         stop.cancel();
         server.await.unwrap();
         hub.store.close().unwrap();
@@ -2423,10 +2328,9 @@ mod tests {
         let status = hub.update.status_for(true);
         assert_eq!(status.phase, UpdatePhase::Applying);
         assert!(status.error.is_none() && status.downloaded_bytes == 100);
-        assert!(status.cannot_apply_reason.as_deref() == Some(resume::SLOT_ERROR));
         hub.update.set_post_update_error("first cause".into());
-        assert!(hub.update.status_for(false).error.as_deref() == Some("first cause"));
-        assert!(hub.update.is_busy() && hub.update.session_edit().is_ok());
+        assert_eq!(hub.update.status_for(false).error.as_deref(), Some("first cause"));
+        assert!(!hub.update.is_busy() && hub.update.session_edit().is_ok());
         hub.store.close().unwrap();
         std::fs::remove_dir_all(dir).unwrap();
     }

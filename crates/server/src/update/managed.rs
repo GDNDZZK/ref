@@ -3,7 +3,7 @@
 mod handoff;
 mod process;
 
-pub(crate) use handoff::{ParentPrivacy, check_private, parent_privacy, user_dacl};
+pub(crate) use handoff::{check_private, user_dacl};
 pub(super) use process::is_receiver;
 
 use std::path::{Path, PathBuf};
@@ -37,8 +37,7 @@ pub(super) struct ManagedStage {
 }
 
 impl ManagedStage {
-    fn begin(root: Locked, spec: &PackageSpec, state: &Path) -> Result<Self> {
-        resume::ensure_no_pending(state, root.owner())?;
+    fn begin(root: Locked, spec: &PackageSpec) -> Result<Self> {
         let work = txn::begin(&root, spec)?;
         Ok(Self {
             root,
@@ -243,18 +242,13 @@ pub(super) async fn managed_stage(
         archive_name: name,
         archive_sha256: sha,
     };
-    let state = hub
-        .update
-        .state_dir
-        .clone()
-        .context("missing update state directory")?;
     let mut stage = wait_blocking(hub, cache_only, move || {
         let root = ref_win_install::lock(&owner, false)?;
         ensure!(
             txn::current_version(root.owner())? == ref_proto::APP_VERSION,
             "installed version changed"
         );
-        ManagedStage::begin(root, &spec, &state)
+        ManagedStage::begin(root, &spec)
     })
     .await?;
     if stage.work.as_ref().is_some_and(|w| !w.cached) {
@@ -341,8 +335,6 @@ pub(super) async fn run_pipeline(
         let install_id = stage.root.owner().install_id;
         let tx_id = stage.tx;
         let dir = resume::handoff_dir(state_dir, install_id, tx_id)?;
-        resume::reserve(&dir)?;
-        let scope = resume::Scope::open(&dir, Some(format!("{install_id}/{tx_id}")))?;
         let mut process = UpdatePlan {
             server_pid: std::process::id(),
             server_exe: layout.install_dir.join("ref-server.exe"),
@@ -364,7 +356,6 @@ pub(super) async fn run_pipeline(
         let created = process::capture(&mut process)?;
         Ok((
             dir,
-            scope,
             ManagedPlan {
                 install_id,
                 tx_id,
@@ -375,7 +366,7 @@ pub(super) async fn run_pipeline(
             },
         ))
     };
-    let (dir, scope, plan) = match build() {
+    let (dir, plan) = match build() {
         Ok(prepared) => prepared,
         Err(e) => return stage.fail(e),
     };
@@ -399,16 +390,15 @@ pub(super) async fn run_pipeline(
             tx_id: stage.tx,
             resume: resume.clone(),
         };
-        resume::publish_once(&resume::resume_path(&dir), &serde_json::to_vec(&envelope)?)
+        resume::write_managed_resume(&dir, &envelope)
     };
-    let suspended =
-        match resume::suspend_with(hub, &scope, &from_version, &to_version, pending, publish) {
-            Ok(suspended) => suspended,
-            Err(e) => {
-                handoff.reject();
-                return stage.fail(e);
-            }
-        };
+    let suspended = match resume::suspend_with(hub, &from_version, &to_version, pending, publish) {
+        Ok(suspended) => suspended,
+        Err(e) => {
+            handoff.reject();
+            return stage.fail(e);
+        }
+    };
     let go = handoff.go();
     match settle_go(hub, &dir, stage.tx, &mut stage.armed, suspended, go) {
         Ok(Some(granted)) => {
@@ -440,8 +430,12 @@ fn settle_go(
         }
         Err(handoff::GoFailure::NotSent(e)) => {
             let mut error = anyhow!("GO not sent: {e}");
-            if let Err(cleanup) = resume::discard_ungranted(dir, tx) {
-                error = cleanup.context(format!("{error:#}; cannot remove stale resume"));
+            let path = resume::resume_path(dir);
+            if let Err(cleanup) = std::fs::remove_file(&path)
+                && cleanup.kind() != std::io::ErrorKind::NotFound
+            {
+                error = anyhow::Error::from(cleanup)
+                    .context(format!("{error:#}; cannot remove stale resume {}", path.display()));
             }
             super::fail_pending_update_tool(hub, "Update handoff not sent");
             if let Err(rollback) = suspended.rollback() {
@@ -463,7 +457,7 @@ fn settle_go(
 }
 
 fn report(dir: &Path, result: &ManagedResult) -> Result<()> {
-    resume::publish_once(&resume::result_path(dir), &serde_json::to_vec(result)?)
+    resume::write_managed_result(dir, result)
         .context("cannot publish final restart feedback")
 }
 
@@ -694,17 +688,14 @@ mod tests {
             let install_id = Id([1; 16]);
             let tx_id = Id([2; 16]);
             let dir = checked(resume::handoff_dir(&state, install_id, tx_id));
-            checked(resume::reserve(&dir));
-            let attempt = format!("{install_id}/{tx_id}");
-            let scope = checked(resume::Scope::open(&dir, Some(attempt)));
             let path = resume::resume_path(&dir);
-            let suspended = checked(resume::suspend_with(&hub, &scope, "1", "2", None, |data| {
+            let suspended = checked(resume::suspend_with(&hub, "1", "2", None, |data| {
                 let envelope = resume::ManagedResume {
                     install_id,
                     tx_id,
                     resume: data.clone(),
                 };
-                resume::publish_once(&path, &serde_json::to_vec(&envelope)?)
+                resume::write_managed_resume(&dir, &envelope)
             }));
             assert!(hub.update.session_edit().is_err());
             assert!(session.lock().queue.is_empty());
@@ -712,13 +703,6 @@ mod tests {
             let saved = || checked(hub.store.load_message(&session.id, &msg.id)).is_some();
             assert!(saved());
 
-            let pin = || {
-                let mut files = checked(fs::read_dir(root.join("data/attachments/.handoff")));
-                let file = checked(files.next().expect("missing handoff pin"));
-                assert!(files.next().is_none());
-                (file.file_name(), checked(fs::read(file.path())))
-            };
-            let before = pin();
             let envelope = checked(fs::read(&path));
             let deny = || checked(File::options().read(true).share_mode(0).open(&path));
             let denied = deny_discard.then(deny);
@@ -749,7 +733,6 @@ mod tests {
             }
             crate::ops::shutdown_all(&hub).await;
             assert!(saved() == (rejected || uncertain));
-            assert!(pin() == before);
             checked(hub.store.close());
             checked(fs::remove_dir_all(root));
         }
@@ -774,21 +757,20 @@ mod tests {
         };
         let state = base.join("handoff").join("test-state");
         let begin = || -> Result<_> {
-            ManagedStage::begin(ref_win_install::lock(&owner, false)?, &spec, &state)
+            ManagedStage::begin(ref_win_install::lock(&owner, false)?, &spec)
         };
         let mut opts = crate::HubOptions::new(base.join("handoff").join("test-data"));
         opts.home = None;
-        opts.state_dir = Some(state.clone());
+        opts.state_dir = Some(state);
         let hub = Hub::new(opts);
         phase(&hub, UpdatePhase::Downloading);
         let (running, ready) = tokio::sync::oneshot::channel();
         let (release, wait) = std::sync::mpsc::channel();
         let (finished, settled) = tokio::sync::oneshot::channel();
         let job = {
-            let (owner, spec, state) = (owner.clone(), spec.clone(), state.clone());
+            let (owner, spec) = (owner.clone(), spec.clone());
             move || -> Result<()> {
-                let stage =
-                    ManagedStage::begin(ref_win_install::lock(&owner, false)?, &spec, &state)?;
+                let stage = ManagedStage::begin(ref_win_install::lock(&owner, false)?, &spec)?;
                 running.send(()).unwrap();
                 wait.recv_timeout(std::time::Duration::from_secs(10))
                     .unwrap();
