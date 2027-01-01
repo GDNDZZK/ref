@@ -1199,6 +1199,7 @@ pub(crate) fn register_pending_attach(
     }
 }
 
+#[cfg(test)]
 pub(crate) fn acquire_attach(hub: &Hub, conn: &Conn) -> Result<AttachPermits, ApiError> {
     const STOPPED: &str = "Connection closed.";
     if conn.kill.is_cancelled() || hub.shutdown.is_cancelled() {
@@ -1214,6 +1215,29 @@ pub(crate) fn acquire_attach(hub: &Hub, conn: &Conn) -> Result<AttachPermits, Ap
         .clone()
         .try_acquire_owned()
         .map_err(|_| ApiError::from("Server busy attaching sessions. Please retry."))?;
+    Ok(AttachPermits {
+        _connection: local,
+        _global: global,
+    })
+}
+
+async fn acquire_slot(
+    hub: &Hub,
+    conn: &Conn,
+    sem: &Arc<tokio::sync::Semaphore>,
+) -> Result<tokio::sync::OwnedSemaphorePermit, ApiError> {
+    const STOPPED: &str = "Connection closed.";
+    tokio::select! {
+        biased;
+        _ = conn.kill.cancelled() => Err(STOPPED.into()),
+        _ = hub.shutdown.cancelled() => Err(STOPPED.into()),
+        res = sem.clone().acquire_owned() => res.map_err(|_| STOPPED.into()),
+    }
+}
+
+pub(crate) async fn acquire_attach_wait(hub: &Hub, conn: &Conn) -> Result<AttachPermits, ApiError> {
+    let local = acquire_slot(hub, conn, &conn.attach_slots).await?;
+    let global = acquire_slot(hub, conn, &hub.attach_slots).await?;
     Ok(AttachPermits {
         _connection: local,
         _global: global,

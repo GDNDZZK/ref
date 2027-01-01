@@ -4,10 +4,12 @@
 use crate::api::ApiError;
 use crate::hub::{CloseBatch, Conn, Hub, SidIntent, SidLease};
 use crate::session::{Session, SessionState, cancel_unfinished};
-use crate::store::{SaveResult, SaveWait, TextBase};
+use crate::store::{SaveResult, SaveWait, StashColumn, TextBase};
 use crate::update::SessionEdit;
 use ref_config::Config;
-use ref_proto::{HistoryChange, ModelRef, SessionEvent, SessionGoal, SessionInfo, SessionStatus};
+use ref_proto::{
+    HistoryChange, Message, ModelRef, SessionEvent, SessionGoal, SessionInfo, SessionStatus,
+};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -332,7 +334,28 @@ pub(crate) fn check_reload(
 
 /// Check only under the source session lock.
 pub(crate) fn update_held(hub: &Hub, s: &Session, st: &SessionState) -> bool {
-    st.handoff_queue.is_some() || hub.update.deferred_update_tool_for(&s.id).is_some()
+    update_held_except(hub, s, st, None)
+}
+
+fn update_held_except(
+    hub: &Hub,
+    s: &Session,
+    st: &SessionState,
+    allowed_handoff: Option<&Arc<[Message]>>,
+) -> bool {
+    if hub.update.deferred_update_tool_for(&s.id).is_some() {
+        return true;
+    }
+    match (&st.handoff_queue, allowed_handoff) {
+        (None, _) => false,
+        (Some(cur), Some(allowed)) => !Arc::ptr_eq(cur, allowed),
+        (Some(_), None) => true,
+    }
+}
+
+pub(crate) struct StashClose {
+    pub(crate) resume_json: String,
+    pub(crate) held_queue: Option<Arc<[Message]>>,
 }
 
 pub(crate) fn combined_conflict() -> String {
@@ -655,7 +678,7 @@ pub(crate) fn enqueue_checked_locked(
     };
     snapshot.force_persist |= force;
     in_time()?;
-    hub.store.save_checked(snapshot, st.text_base.clone(), None)
+    hub.store.save_checked(snapshot, st.text_base.clone(), StashColumn::Keep)
 }
 
 /// Abort, persist and unload a live session; clients learn of the new history entry.
@@ -704,6 +727,7 @@ fn can_close(
     st: &SessionState,
     owner: &SidLease,
     peer: bool,
+    allowed_handoff: Option<&Arc<[Message]>>,
 ) -> Result<(), String> {
     if owner.sid != s.id
         || !matches!(owner.kind, SidIntent::Close | SidIntent::Delete)
@@ -717,7 +741,7 @@ fn can_close(
     if st.text_base.conflicted() {
         return Err(SAVE_CONFLICT.into());
     }
-    if update_held(hub, s, st) {
+    if update_held_except(hub, s, st, allowed_handoff) {
         return Err("Session update is in progress. Please retry.".into());
     }
     if peer && st.info.attached > 0 {
@@ -742,7 +766,7 @@ pub(crate) async fn close_in_batch<'a>(
     s: &Arc<Session>,
     edit: &SessionEdit,
     batch: Option<&mut CloseBatch<'a>>,
-    stash: Option<String>,
+    stash: Option<StashClose>,
 ) -> Result<(), String> {
     let owner = Arc::new(hub.begin_sid(&s.id, SidIntent::Close)?);
     close_inner(hub, s, edit, &owner, false, batch, stash).await
@@ -778,11 +802,15 @@ async fn close_inner<'a>(
     owner: &Arc<SidLease>,
     peer: bool,
     batch: Option<&mut CloseBatch<'a>>,
-    stash: Option<String>,
+    stash: Option<StashClose>,
 ) -> Result<(), String> {
+    let (stash_col, held_queue) = match stash {
+        Some(s) => (StashColumn::Set(s.resume_json), s.held_queue),
+        None => (StashColumn::Keep, None),
+    };
     {
         let mut st = s.lock();
-        can_close(hub, s, &st, owner, peer)?;
+        can_close(hub, s, &st, owner, peer, held_queue.as_ref())?;
         crate::engine::abort_locked(hub, s, &mut st, true);
     }
     if !crate::engine::wait_idle(s, SESSION_STOP_WAIT).await {
@@ -800,11 +828,20 @@ async fn close_inner<'a>(
     let deadline = tokio::time::Instant::now() + SESSION_STOP_WAIT;
     let (closed_info, mut draft, queued) = {
         let mut st = s.lock();
-        can_close(hub, s, &st, owner, peer)?;
+        can_close(hub, s, &st, owner, peer, held_queue.as_ref())?;
         if st.run.is_some() {
             return Err("Session restarted. Please retry close.".into());
         }
-        let Some(mut snapshot) = st.persisted_locked() else {
+        let saved_handoff = if held_queue.is_some() {
+            st.handoff_queue.take()
+        } else {
+            None
+        };
+        let snapshot = st.persisted_locked();
+        if saved_handoff.is_some() {
+            st.handoff_queue = saved_handoff;
+        }
+        let Some(mut snapshot) = snapshot else {
             st.text_base.mark_conflict();
             return Err(SAVE_CONFLICT.into());
         };
@@ -815,7 +852,7 @@ async fn close_inner<'a>(
         snapshot.info.closed_at = st.info.closed_at;
         let info = snapshot.info.clone();
         let base = st.text_base.clone();
-        let queued = hub.store.save_checked(snapshot, base.clone(), stash);
+        let queued = hub.store.save_checked(snapshot, base.clone(), stash_col);
         let draft = CloseDraft {
             hub: Arc::downgrade(hub),
             attached: st.info.attached,
@@ -860,6 +897,14 @@ async fn close_inner<'a>(
             closed_info.closed_at.ok_or(SESSION_GONE)?,
             batch,
         )?;
+        if let Some(held) = &held_queue
+            && st
+                .handoff_queue
+                .as_ref()
+                .is_some_and(|cur| Arc::ptr_eq(cur, held))
+        {
+            st.handoff_queue = None;
+        }
         draft.armed = false;
     }
     announce_closed(hub, closed_info).await;

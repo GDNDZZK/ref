@@ -148,6 +148,7 @@ async fn stash_live_session<'a>(
         let st = s.lock();
         if st.text_base.conflicted()
             || st.closed
+            || crate::ops::update_held(hub, s, &st)
             || hub.shutdown.is_cancelled()
             || !hub.session(&s.id).is_some_and(|live| Arc::ptr_eq(&live, s))
         {
@@ -169,10 +170,11 @@ async fn stash_live_session<'a>(
         .map_err(ApiError::from)?;
     }
 
-    let (resume_json, pending_queue, prev_force) = {
+    let (resume_json, pending_queue, held_queue, prev_force) = {
         let mut st = s.lock();
         if st.text_base.conflicted()
             || st.closed
+            || crate::ops::update_held(hub, s, &st)
             || hub.shutdown.is_cancelled()
             || !hub.session(&s.id).is_some_and(|live| Arc::ptr_eq(&live, s))
         {
@@ -219,18 +221,33 @@ async fn stash_live_session<'a>(
         })
         .map_err(|e| ApiError::from(e.to_string()))?;
         let pending_queue: Vec<Message> = st.queue.drain(..).collect();
-        if !pending_queue.is_empty() {
+        let held_queue: Option<Arc<[Message]>> =
+            (!pending_queue.is_empty()).then(|| Arc::from(pending_queue.as_slice()));
+        if let Some(held) = &held_queue {
+            st.handoff_queue = Some(held.clone());
             crate::engine::emit_queue(hub, s, &st);
         }
         let prev_force = st.force_persist;
         st.force_persist = true;
-        (resume_json, pending_queue, prev_force)
+        (resume_json, pending_queue, held_queue, prev_force)
     };
 
+    let stash_close = crate::ops::StashClose {
+        resume_json,
+        held_queue: held_queue.clone(),
+    };
     if let Err(error) =
-        crate::ops::close_in_batch(hub, s, edit, Some(batch), Some(resume_json)).await
+        crate::ops::close_in_batch(hub, s, edit, Some(batch), Some(stash_close)).await
     {
         let mut st = s.lock();
+        if let Some(held) = &held_queue
+            && st
+                .handoff_queue
+                .as_ref()
+                .is_some_and(|cur| Arc::ptr_eq(cur, held))
+        {
+            st.handoff_queue = None;
+        }
         if !st.closed && hub.session(&s.id).is_some_and(|live| Arc::ptr_eq(&live, s)) {
             st.force_persist = prev_force;
             if !pending_queue.is_empty() {
@@ -242,7 +259,6 @@ async fn stash_live_session<'a>(
         }
         return Err(ApiError::from(error));
     }
-
     Ok(())
 }
 
@@ -377,11 +393,11 @@ async fn restore_session(
         return Ok(!was_live);
     };
 
-    let had_queue = !resume.pending_queue.is_empty();
-    {
+    let (to_restore, hold, wait) = {
         let mut st = s.lock();
         if st.closed
             || st.text_base.conflicted()
+            || crate::ops::update_held(hub, &s, &st)
             || !hub
                 .session(&s.id)
                 .is_some_and(|live| Arc::ptr_eq(&live, &s))
@@ -394,48 +410,104 @@ async fn restore_session(
             );
             return Err(ApiError::from(RETRY));
         }
+        let mut to_restore: Vec<Message> = Vec::new();
         for m in resume.pending_queue {
-            if !st.queue.iter().any(|existing| existing.id == m.id) {
-                st.queue.push_back(m);
+            if !st.messages.iter().any(|existing| existing.id == m.id)
+                && !st.queue.iter().any(|existing| existing.id == m.id)
+                && !to_restore.iter().any(|existing| existing.id == m.id)
+            {
+                to_restore.push(m);
             }
         }
+        let hold: Arc<[Message]> = Arc::from(to_restore.as_slice());
+        st.handoff_queue = Some(hold.clone());
+        let Some(snapshot) = st.persisted_locked() else {
+            st.handoff_queue = None;
+            st.text_base.mark_conflict();
+            return Err(ApiError::from(RETRY));
+        };
+        let wait = match hub.store.save_checked(
+            snapshot,
+            st.text_base.clone(),
+            crate::store::StashColumn::Clear,
+        ) {
+            Ok(w) => w,
+            Err(e) => {
+                st.handoff_queue = None;
+                tracing::warn!(
+                    group = %group_id,
+                    session = %session_id,
+                    stage = "clear_resume",
+                    error = %e,
+                    "clearing stashed_resume failed; session restore can be retried"
+                );
+                return Err(ApiError::from(format!(
+                    "Failed to clear stashed resume for session {session_id}: {e}"
+                )));
+            }
+        };
+        (to_restore, hold, wait)
+    };
+
+    let deadline = tokio::time::Instant::now() + crate::ops::SESSION_STOP_WAIT;
+    let receipt = in_edit(edit, move || {
+        wait.wait(deadline.saturating_duration_since(tokio::time::Instant::now()))
+    });
+    let committed = match tokio::time::timeout_at(deadline, receipt).await {
+        Ok(Ok(Ok(_))) => Ok(()),
+        Ok(Ok(Err(e))) => Err(format!(
+            "Failed to clear stashed resume for session {session_id}: {e}"
+        )),
+        Ok(Err(e)) => Err(e.to_string()),
+        Err(_) => Err(RETRY.to_string()),
+    };
+    if let Err(err) = committed {
+        let mut st = s.lock();
+        if st
+            .handoff_queue
+            .as_ref()
+            .is_some_and(|cur| Arc::ptr_eq(cur, &hold))
+        {
+            st.handoff_queue = None;
+            if !to_restore.is_empty() {
+                crate::ops::persist_locked(hub, &s, &st, false);
+            }
+        }
+        tracing::warn!(
+            group = %group_id,
+            session = %session_id,
+            stage = "clear_resume",
+            error = %err,
+            "clearing stashed_resume failed; session restore can be retried"
+        );
+        return Err(ApiError::from(err));
     }
 
-    let store = hub.store.clone();
-    let sid = session_id.to_string();
-    in_edit(edit, move || store.set_stashed_resume(&sid, None))
-        .await
-        .map_err(|e| {
-            tracing::warn!(
-                group = %group_id,
-                session = %session_id,
-                stage = "clear_resume",
-                error = %e,
-                "clearing stashed_resume failed; session restore can be retried"
-            );
-            ApiError::from(RETRY)
-        })?
-        .map_err(|e| {
-            tracing::warn!(
-                group = %group_id,
-                session = %session_id,
-                stage = "clear_resume",
-                error = %e,
-                "clearing stashed_resume failed; session restore can be retried"
-            );
-            ApiError::from(format!(
-                "Failed to clear stashed resume for session {session_id}: {e}"
-            ))
-        })?;
-
-    if had_queue {
-        let st = s.lock();
+    {
+        let mut st = s.lock();
+        if st
+            .handoff_queue
+            .as_ref()
+            .is_some_and(|cur| Arc::ptr_eq(cur, &hold))
+        {
+            st.handoff_queue = None;
+        }
+        let had_queue = !to_restore.is_empty();
         if !st.closed
             && hub
                 .session(&s.id)
                 .is_some_and(|live| Arc::ptr_eq(&live, &s))
         {
-            crate::engine::emit_queue(hub, &s, &st);
+            for m in to_restore {
+                if !st.messages.iter().any(|existing| existing.id == m.id)
+                    && !st.queue.iter().any(|existing| existing.id == m.id)
+                {
+                    st.queue.push_back(m);
+                }
+            }
+            if had_queue {
+                crate::engine::emit_queue(hub, &s, &st);
+            }
         }
     }
 
@@ -1208,9 +1280,10 @@ mod tests {
 
         let err = restore_group(&hub, gid.clone()).await.unwrap_err();
         assert!(err.message.contains("ses_retry_restore"), "{err:?}");
-        // Session loaded, queue installed once, stashed_resume still stored, group still holds member.
+        // Session loaded, live queue NOT exposed until DB clear succeeds, stashed_resume intact.
         let live = hub.session("ses_retry_restore").unwrap();
-        assert_eq!(live.lock().queue.len(), 1);
+        assert!(live.lock().queue.is_empty());
+        assert!(live.lock().handoff_queue.is_none());
         assert!(
             hub.store
                 .read_stashed_resume("ses_retry_restore")
@@ -1255,6 +1328,63 @@ mod tests {
         assert!(groups[0].locked);
         assert_eq!(groups[0].members.len(), 1);
 
+        let _ = hub.store.close();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn running_stash_close_failure_preserves_persisted_queue() {
+        let (hub, dir) = test_hub("running-stash-fail");
+        let s = make_session("ses_run_fail", 1);
+        let queued = user_message(MessageSource::Human, "queued prompt".into(), vec![]);
+        s.lock().queue.push_back(queued.clone());
+        hub.insert_session(s.clone());
+        crate::ops::persist(&hub, &s);
+        hub.store.flush().unwrap();
+
+        // Start a run so abort triggers finish_run -> ops::persist during wait_idle.
+        crate::engine::start_custom_run(&hub, &s, move |_, _, cancel| async move {
+            cancel.cancelled().await;
+        })
+        .unwrap();
+
+        // Block setting stashed_resume so the checked close fails after finish_run persists.
+        let conn = rusqlite::Connection::open(dir.join("ref.db")).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER block_stash BEFORE UPDATE OF stashed_resume ON sessions
+             WHEN NEW.stashed_resume IS NOT NULL
+             BEGIN SELECT RAISE(ABORT, 'stash_blocked'); END;",
+        )
+        .unwrap();
+        drop(conn);
+
+        let edit = Arc::new(hub.update.session_edit().unwrap());
+        let mut batch = hub.close_batch().await;
+        let err = stash_live_session(&hub, &s, &edit, &mut batch)
+            .await
+            .unwrap_err();
+        drop(batch);
+        assert!(err.message.contains("stash_blocked"), "{err:?}");
+
+        let st = s.lock();
+        assert!(!st.closed);
+        assert!(st.handoff_queue.is_none());
+        assert_eq!(st.queue.len(), 1);
+        assert_eq!(st.queue[0].id, queued.id);
+        drop(st);
+
+        hub.store.flush().unwrap();
+        let persisted = hub.store.load("ses_run_fail").unwrap();
+        assert!(
+            persisted.messages.iter().any(|m| m.id == queued.id),
+            "persisted queue must survive failed stash after finish_run"
+        );
+        assert!(
+            hub.store
+                .read_stashed_resume("ses_run_fail")
+                .unwrap()
+                .is_none()
+        );
         let _ = hub.store.close();
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -188,6 +188,37 @@ fn read_bounded(path: &Path, max_bytes: u64) -> io::Result<Option<Vec<u8>>> {
     Ok(Some(bytes))
 }
 
+fn claim_file(path: &Path) -> io::Result<Option<PathBuf>> {
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(RESUME_FILE);
+    let claimed = path.with_file_name(format!(
+        "{name}.claiming-{}-{}",
+        std::process::id(),
+        crate::util::random_hex(6)
+    ));
+    match std::fs::rename(path, &claimed) {
+        Ok(()) => Ok(Some(claimed)),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+fn claim_and_read(path: &Path, max_bytes: u64) -> io::Result<Option<(PathBuf, Vec<u8>)>> {
+    let Some(claimed) = claim_file(path)? else {
+        return Ok(None);
+    };
+    match read_bounded(&claimed, max_bytes) {
+        Ok(Some(bytes)) => Ok(Some((claimed, bytes))),
+        Ok(None) => Ok(None),
+        Err(e) => {
+            remove_or_warn(&claimed);
+            Err(e)
+        }
+    }
+}
+
 fn write_json<T: Serialize>(path: &Path, value: &T) -> anyhow::Result<()> {
     let bytes = serde_json::to_vec(value)?;
     ensure!(
@@ -272,8 +303,8 @@ pub fn consume_resume(state_dir: &Path) -> Option<UpdateResume> {
 
 pub(crate) fn consume_resume_at(state_dir: &Path, now_ms: i64) -> Option<UpdateResume> {
     let path = resume_path(state_dir);
-    let bytes = match read_bounded(&path, MAX_RESUME) {
-        Ok(Some(b)) => b,
+    let (claimed, bytes) = match claim_and_read(&path, MAX_RESUME) {
+        Ok(Some(v)) => v,
         Ok(None) => return None,
         Err(e) => {
             tracing::warn!(
@@ -294,11 +325,11 @@ pub(crate) fn consume_resume_at(state_dir: &Path, now_ms: i64) -> Option<UpdateR
                 category = ?e.classify(),
                 "ignoring malformed update resume file"
             );
-            archive_or_warn(&path, "corrupt");
+            archive_or_warn(&claimed, "corrupt");
             return None;
         }
     };
-    remove_or_warn(&path);
+    remove_or_warn(&claimed);
     if !is_fresh(resume.created_at_ms, now_ms) {
         tracing::warn!(
             path = %path.display(),
@@ -315,8 +346,8 @@ pub fn consume_result(state_dir: &Path) -> Option<UpdateResultFile> {
 
 pub(crate) fn consume_result_at(state_dir: &Path, now_ms: i64) -> Option<UpdateResultFile> {
     let path = result_path(state_dir);
-    let bytes = match read_bounded(&path, MAX_RESUME) {
-        Ok(Some(b)) => b,
+    let (claimed, bytes) = match claim_and_read(&path, MAX_RESUME) {
+        Ok(Some(v)) => v,
         Ok(None) => return None,
         Err(e) => {
             tracing::warn!(
@@ -337,11 +368,11 @@ pub(crate) fn consume_result_at(state_dir: &Path, now_ms: i64) -> Option<UpdateR
                 category = ?e.classify(),
                 "ignoring malformed update result file"
             );
-            archive_or_warn(&path, "corrupt");
+            archive_or_warn(&claimed, "corrupt");
             return None;
         }
     };
-    remove_or_warn(&path);
+    remove_or_warn(&claimed);
     if !is_fresh(result.created_at_ms, now_ms) {
         tracing::warn!(
             path = %path.display(),
@@ -1279,18 +1310,30 @@ async fn restore_managed_dir(hub: &Arc<Hub>, dir: &Path, owner: &Identity, last:
 
     let resume_file = resume_path(dir);
     let result_file = result_path(dir);
+    let claimed_resume = match claim_file(&resume_file) {
+        Ok(Some(path)) => path,
+        Ok(None) => return false,
+        Err(e) => {
+            tracing::warn!(
+                path = %resume_file.display(),
+                error = %e,
+                "failed to claim managed update resume file"
+            );
+            return false;
+        }
+    };
     let had_failure = restore_raw_sessions(
         hub,
-        &resume_file,
+        &claimed_resume,
         data.resume,
         success,
         error_text.as_deref(),
     )
     .await;
     if had_failure {
-        archive_or_warn(&resume_file, "partial");
+        archive_or_warn(&claimed_resume, "partial");
     } else {
-        remove_or_warn(&resume_file);
+        remove_or_warn(&claimed_resume);
     }
     remove_or_warn(&result_file);
     true
@@ -1343,8 +1386,8 @@ async fn restore_after_update_at(hub: &Arc<Hub>, now_ms: i64) {
         let result_file = result_file.clone();
         move || {
             (
-                read_bounded(&resume_file, MAX_RESUME),
-                read_bounded(&result_file, MAX_RESUME),
+                claim_and_read(&resume_file, MAX_RESUME),
+                claim_and_read(&result_file, MAX_RESUME),
             )
         }
     })
@@ -1354,33 +1397,33 @@ async fn restore_after_update_at(hub: &Arc<Hub>, now_ms: i64) {
         (Ok(None), Ok(None))
     });
 
-    let mut consumed_result = false;
+    let mut claimed_result = None;
     let parsed_result: Option<UpdateResultFile> = match result_read {
-        Ok(Some(bytes)) => {
-            consumed_result = true;
-            match serde_json::from_slice::<UpdateResultFile>(&bytes) {
-                Ok(res) if is_fresh(res.created_at_ms, now_ms) => Some(res),
-                Ok(_) => {
-                    tracing::warn!(
-                        path = %result_file.display(),
-                        "ignoring expired update result file"
-                    );
-                    None
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        path = %result_file.display(),
-                        line = e.line(),
-                        column = e.column(),
-                        category = ?e.classify(),
-                        "ignoring malformed update result file"
-                    );
-                    archive_or_warn(&result_file, "corrupt");
-                    consumed_result = false;
-                    None
-                }
+        Ok(Some((claimed, bytes))) => match serde_json::from_slice::<UpdateResultFile>(&bytes) {
+            Ok(res) if is_fresh(res.created_at_ms, now_ms) => {
+                claimed_result = Some(claimed);
+                Some(res)
             }
-        }
+            Ok(_) => {
+                tracing::warn!(
+                    path = %result_file.display(),
+                    "ignoring expired update result file"
+                );
+                remove_or_warn(&claimed);
+                None
+            }
+            Err(e) => {
+                tracing::warn!(
+                    path = %result_file.display(),
+                    line = e.line(),
+                    column = e.column(),
+                    category = ?e.classify(),
+                    "ignoring malformed update result file"
+                );
+                archive_or_warn(&claimed, "corrupt");
+                None
+            }
+        },
         Ok(None) => None,
         Err(e) => {
             tracing::warn!(
@@ -1392,16 +1435,16 @@ async fn restore_after_update_at(hub: &Arc<Hub>, now_ms: i64) {
         }
     };
 
-    let resume_bytes = match resume_read {
-        Ok(Some(bytes)) => bytes,
+    let (claimed_resume, resume_bytes) = match resume_read {
+        Ok(Some(v)) => v,
         Ok(None) => {
             if let Some(res) = parsed_result {
                 tracing::warn!("previous update reported an error");
                 hub.update.set_post_update_error(res.error);
                 hub.broadcast_update_status(&hub.update.status_for(true));
             }
-            if consumed_result {
-                remove_or_warn(&result_file);
+            if let Some(claimed) = claimed_result {
+                remove_or_warn(&claimed);
             }
             return;
         }
@@ -1416,8 +1459,8 @@ async fn restore_after_update_at(hub: &Arc<Hub>, now_ms: i64) {
                 hub.update.set_post_update_error(res.error);
                 hub.broadcast_update_status(&hub.update.status_for(true));
             }
-            if consumed_result {
-                remove_or_warn(&result_file);
+            if let Some(claimed) = claimed_result {
+                remove_or_warn(&claimed);
             }
             return;
         }
@@ -1433,13 +1476,13 @@ async fn restore_after_update_at(hub: &Arc<Hub>, now_ms: i64) {
                 category = ?e.classify(),
                 "ignoring malformed update resume file"
             );
-            archive_or_warn(&resume_file, "corrupt");
+            archive_or_warn(&claimed_resume, "corrupt");
             if let Some(res) = parsed_result {
                 hub.update.set_post_update_error(res.error);
                 hub.broadcast_update_status(&hub.update.status_for(true));
             }
-            if consumed_result {
-                remove_or_warn(&result_file);
+            if let Some(claimed) = claimed_result {
+                remove_or_warn(&claimed);
             }
             return;
         }
@@ -1450,9 +1493,9 @@ async fn restore_after_update_at(hub: &Arc<Hub>, now_ms: i64) {
             path = %resume_file.display(),
             "ignoring expired update resume file"
         );
-        remove_or_warn(&resume_file);
-        if consumed_result {
-            remove_or_warn(&result_file);
+        remove_or_warn(&claimed_resume);
+        if let Some(claimed) = claimed_result {
+            remove_or_warn(&claimed);
         }
         return;
     }
@@ -1482,7 +1525,7 @@ async fn restore_after_update_at(hub: &Arc<Hub>, now_ms: i64) {
 
     let had_failure = restore_raw_sessions(
         hub,
-        &resume_file,
+        &claimed_resume,
         raw,
         update_succeeded,
         error_text.as_deref(),
@@ -1490,12 +1533,12 @@ async fn restore_after_update_at(hub: &Arc<Hub>, now_ms: i64) {
     .await;
 
     if had_failure {
-        archive_or_warn(&resume_file, "partial");
+        archive_or_warn(&claimed_resume, "partial");
     } else {
-        remove_or_warn(&resume_file);
+        remove_or_warn(&claimed_resume);
     }
-    if consumed_result {
-        remove_or_warn(&result_file);
+    if let Some(claimed) = claimed_result {
+        remove_or_warn(&claimed);
     }
 }
 
@@ -1770,8 +1813,10 @@ mod tests {
             assert!(hub.update.last_open_allowed());
             assert!(!hub.update.is_busy());
             assert!(hub.update.session_edit().is_ok());
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-            std::fs::remove_file(&path).unwrap();
+            if path.exists() {
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+                std::fs::remove_file(&path).unwrap();
+            }
         }
 
         hub.store.close().unwrap();
@@ -2541,5 +2586,60 @@ mod tests {
         assert!(!should_mark_just_updated(false, "v", "v"));
         assert!(!should_mark_just_updated(false, "", "0.2.7-rc.9"));
         assert!(!should_mark_just_updated(false, "0.2.7-rc.9", ""));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_restore_after_update_claims_once() {
+        let dir = temp_dir("claim-race");
+        let state_dir = dir.join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let cwd = dir.to_string_lossy().to_string();
+
+        let make_hub = |name: &str| {
+            let data_dir = dir.join(name);
+            let mut opts = crate::HubOptions::new(data_dir);
+            opts.home = None;
+            opts.is_mock = true;
+            opts.config_loader = Arc::new(|_| Config::default());
+            opts.state_dir = Some(state_dir.clone());
+            let hub = Hub::new(opts);
+            let s = test_session(
+                "ses_race",
+                &cwd,
+                SessionStatus::Idle,
+                vec![user_message(MessageSource::Human, "hi".into(), vec![])],
+            );
+            hub.store.save(s.persisted());
+            hub.store.flush().unwrap();
+            hub
+        };
+        let hub_a = make_hub("data_a");
+        let hub_b = make_hub("data_b");
+
+        let resume = UpdateResume {
+            created_at_ms: ref_proto::now_ms(),
+            updated_from: "0.2.6".into(),
+            updated_to: ref_proto::APP_VERSION.into(),
+            sessions: vec![SuspendedSession {
+                id: "ses_race".into(),
+                queue: vec![],
+                kind: ResumeKind::Continue,
+            }],
+            pending_update_tool: None,
+        };
+        write_resume(&state_dir, &resume).unwrap();
+
+        tokio::join!(restore_after_update(&hub_a), restore_after_update(&hub_b));
+
+        let restored = usize::from(hub_a.session("ses_race").is_some())
+            + usize::from(hub_b.session("ses_race").is_some());
+        assert_eq!(restored, 1, "exactly one startup may claim and replay resume");
+        assert!(!resume_path(&state_dir).exists());
+
+        crate::ops::shutdown_all(&hub_a).await;
+        crate::ops::shutdown_all(&hub_b).await;
+        hub_a.store.close().unwrap();
+        hub_b.store.close().unwrap();
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

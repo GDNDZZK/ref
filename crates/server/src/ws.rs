@@ -421,19 +421,23 @@ async fn read_loop(
                 send_rpc_result(conn, Some(id), Err(err), None);
                 continue;
             }
-            let permits = match crate::api::acquire_attach(hub, conn) {
-                Ok(p) => p,
-                Err(err) => {
-                    send_rpc_result(conn, Some(id), Err(err), None);
-                    continue;
-                }
+            let Ok(queue_permit) = conn.attach_queue.clone().try_acquire_owned() else {
+                let busy = crate::api::ApiError::from(
+                    "Too many concurrent attach requests. Please retry.",
+                );
+                send_rpc_result(conn, Some(id), Err(busy), None);
+                continue;
             };
             let guard = crate::api::register_pending_attach(conn, session_id, id);
             let hub = hub.clone();
             let conn = conn.clone();
             let req = frame.req;
             tokio::spawn(async move {
+                let _queue_permit = queue_permit;
                 let _guard = guard;
+                let Ok(permits) = crate::api::acquire_attach_wait(&hub, &conn).await else {
+                    return;
+                };
                 let res = tokio::select! {
                     biased;
                     _ = conn.kill.cancelled() => return,
@@ -457,14 +461,21 @@ async fn read_loop(
                 send_rpc_result(conn, Some(id), Err(err), None);
                 continue;
             }
-            let permits = match crate::api::acquire_attach(hub, conn) {
+            let Ok(_queue_permit) = conn.attach_queue.clone().try_acquire_owned() else {
+                let busy = crate::api::ApiError::from(
+                    "Too many concurrent attach requests. Please retry.",
+                );
+                send_rpc_result(conn, Some(id), Err(busy), None);
+                continue;
+            };
+            let _guard = crate::api::register_pending_attach(conn, session_id, id);
+            let permits = match crate::api::acquire_attach_wait(hub, conn).await {
                 Ok(p) => p,
                 Err(err) => {
                     send_rpc_result(conn, Some(id), Err(err), None);
                     continue;
                 }
             };
-            let _guard = crate::api::register_pending_attach(conn, session_id, id);
             match crate::api::attach_socket(hub, conn, id, frame.req, permits).await {
                 Ok(()) => {
                     #[cfg(test)]
@@ -753,18 +764,33 @@ fn dispatch_preview(hub: &Arc<Hub>, conn: &Arc<Conn>, frame: ClientFrame) {
 }
 
 fn dispatch_read(hub: &Arc<Hub>, conn: &Arc<Conn>, frame: ClientFrame) {
-    let permits = conn
-        .read_slots
-        .clone()
-        .try_acquire_owned()
-        .and_then(|c| hub.read_slots.clone().try_acquire_owned().map(|h| (c, h)));
-    let Ok(permits) = permits else {
+    let Ok(queue_permit) = conn.read_queue.clone().try_acquire_owned() else {
         let busy = crate::api::ApiError::from("Server busy reading session data. Please retry.");
         send_rpc_result(conn, frame.id, Err(busy), None);
         return;
     };
     let (hub, conn) = (hub.clone(), conn.clone());
     tokio::spawn(async move {
+        let _queue_permit = queue_permit;
+        let local = tokio::select! {
+            biased;
+            _ = conn.kill.cancelled() => return,
+            _ = hub.shutdown.cancelled() => return,
+            res = conn.read_slots.clone().acquire_owned() => match res {
+                Ok(p) => p,
+                Err(_) => return,
+            },
+        };
+        let global = tokio::select! {
+            biased;
+            _ = conn.kill.cancelled() => return,
+            _ = hub.shutdown.cancelled() => return,
+            res = hub.read_slots.clone().acquire_owned() => match res {
+                Ok(p) => p,
+                Err(_) => return,
+            },
+        };
+        let permits = (local, global);
         let res = tokio::select! {
             biased;
             _ = conn.kill.cancelled() => return,
@@ -3429,5 +3455,70 @@ mod tests {
             })
             .count();
         assert_eq!(info_count, 2);
+    }
+
+    #[tokio::test]
+    async fn burst_attaches_and_reads_queue_without_false_busy() {
+        let (hub, s) = fixture(false).await;
+        let extra = crate::hub::CONNECTION_ATTACHES + 2;
+        let mut sids = vec![s.id.clone()];
+        let cwd = s.info().cwd;
+        for i in 1..extra {
+            let sid = format!("ses_burst_{i}");
+            let other = crate::session::Session::new(
+                ref_proto::SessionInfo {
+                    id: sid.clone(),
+                    name: sid.clone(),
+                    cwd: cwd.clone(),
+                    ..s.info()
+                },
+                Vec::new(),
+                Arc::new(ref_config::Config::default()),
+                false,
+                false,
+            );
+            hub.insert_session(other);
+            sids.push(sid);
+        }
+        let (mut ws, mut task) = loopback(&hub, false).await;
+        for (i, sid) in sids.iter().enumerate() {
+            let req = Request::Attach {
+                session_id: sid.clone(),
+                foreground: true,
+                limit: None,
+                goal: None,
+            };
+            send_frame(&mut ws, 10 + i as u64, req).await;
+        }
+        let mut attach_ok = std::collections::HashSet::new();
+        for _ in 0..sids.len() {
+            let (id, ok, _, err) = next_response(&mut ws, SESSION_STOP_WAIT).await;
+            assert!(ok, "attach {id} failed: {err:?}");
+            attach_ok.insert(id);
+        }
+        assert_eq!(attach_ok.len(), sids.len());
+
+        let read_burst = crate::hub::CONNECTION_READS + 2;
+        for i in 0..read_burst {
+            let req = Request::ListHistory {
+                cwd: None,
+                limit: Some(10),
+                offset: None,
+                exclude_live: false,
+                creator: None,
+                query: None,
+            };
+            send_frame(&mut ws, 100 + i as u64, req).await;
+        }
+        let mut read_ok = std::collections::HashSet::new();
+        for _ in 0..read_burst {
+            let (id, ok, _, err) = next_response(&mut ws, SESSION_STOP_WAIT).await;
+            assert!(ok, "read {id} failed: {err:?}");
+            read_ok.insert(id);
+        }
+        assert_eq!(read_ok.len(), read_burst);
+
+        let _ = ws.close(None).await;
+        let _ = timeout(WRITER_JOIN_TIMEOUT, &mut task).await;
     }
 }

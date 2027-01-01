@@ -45,8 +45,10 @@ pub(crate) type PreviewPermits = (OwnedSemaphorePermit, OwnedSemaphorePermit);
 // Item budgets, not byte limits. A slow connection cannot occupy the hub.
 pub(crate) const CONNECTION_ATTACHES: usize = 4;
 pub(crate) const GLOBAL_ATTACHES: usize = 8;
+pub(crate) const CONNECTION_ATTACH_QUEUE: usize = 64;
 pub(crate) const CONNECTION_READS: usize = 4;
 pub(crate) const GLOBAL_READS: usize = 16;
+pub(crate) const CONNECTION_READ_QUEUE: usize = 64;
 pub(crate) struct AttachPermits {
     pub(crate) _connection: OwnedSemaphorePermit,
     pub(crate) _global: OwnedSemaphorePermit,
@@ -375,7 +377,9 @@ pub struct Conn {
     pub kill: CancellationToken,
     pub(crate) preview_slots: Arc<Semaphore>,
     pub(crate) attach_slots: Arc<Semaphore>,
+    pub(crate) attach_queue: Arc<Semaphore>,
     pub(crate) read_slots: Arc<Semaphore>,
+    pub(crate) read_queue: Arc<Semaphore>,
 }
 
 impl Conn {
@@ -1149,7 +1153,9 @@ impl Hub {
             kill: CancellationToken::new(),
             preview_slots: Arc::new(Semaphore::new(CONNECTION_PREVIEWS)),
             attach_slots: Arc::new(Semaphore::new(CONNECTION_ATTACHES)),
+            attach_queue: Arc::new(Semaphore::new(CONNECTION_ATTACH_QUEUE)),
             read_slots: Arc::new(Semaphore::new(CONNECTION_READS)),
+            read_queue: Arc::new(Semaphore::new(CONNECTION_READ_QUEUE)),
         });
         lock(&self.conns).insert(id, c.clone());
         c

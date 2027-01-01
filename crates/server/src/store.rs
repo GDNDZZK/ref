@@ -143,16 +143,18 @@ pub(crate) struct SessionQuery {
     pub exclude_ids: Vec<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum StashColumn {
+    Keep,
+    Set(String),
+    Clear,
+}
+
 enum Cmd {
     Save(Box<Persisted>),
     Load(String, Reply<Persisted>),
     SaveLive(Box<Persisted>, Arc<TextBase>),
-    SaveChecked(
-        Box<Persisted>,
-        Arc<TextBase>,
-        Option<String>,
-        Reply<SaveResult>,
-    ),
+    SaveChecked(Box<Persisted>, Arc<TextBase>, StashColumn, Reply<SaveResult>),
     LoadForLive(String, Reply<LiveLoad>),
     LoadMessagesRangeStrict(String, u64, u64, Reply<StrictRange>),
     LoadDisplayRange(String, u64, u64, u64, Reply<Vec<Message>>),
@@ -214,7 +216,6 @@ enum Cmd {
     Infos(Vec<String>, Reply<Vec<SessionInfo>>),
     DeleteSession(String, Reply<bool>),
     SetPinned(String, Option<i64>, Reply<Option<SessionInfo>>),
-    SetStashedResume(String, Option<String>, Reply<()>),
     ReadStashedResume(String, Reply<Option<String>>),
     ListGroups(Reply<Vec<RawGroup>>),
     CreateGroup {
@@ -395,7 +396,7 @@ impl Store {
         &self,
         p: Persisted,
         base: Arc<TextBase>,
-        stash: Option<String>,
+        stash: StashColumn,
     ) -> Result<SaveWait, String> {
         if !base.bind(&p.info.id) {
             return Err(CONFLICT_MSG.to_string());
@@ -712,17 +713,6 @@ impl Store {
             return Ok(None);
         }
         self.call(|r| Cmd::SetPinned(id.to_string(), pinned_at, r))
-    }
-
-    pub(crate) fn set_stashed_resume(
-        &self,
-        id: &str,
-        resume: Option<String>,
-    ) -> Result<(), String> {
-        if !valid_id(id) {
-            return Err(format!("Invalid session id: {id}"));
-        }
-        self.call(|r| Cmd::SetStashedResume(id.to_string(), resume, r))
     }
 
     pub(crate) fn read_stashed_resume(&self, id: &str) -> Result<Option<String>, String> {
@@ -1302,8 +1292,8 @@ fn db_thread(data_dir: &Path, path: &Path, rx: mpsc::Receiver<Cmd>) {
                 Cmd::Save(_) | Cmd::SaveLive(..) if skip => {}
                 cmd @ (Cmd::Save(_) | Cmd::SaveLive(..) | Cmd::SaveChecked(..)) => {
                     let (p, base, stash, reply) = match cmd {
-                        Cmd::Save(p) => (*p, None, None, None),
-                        Cmd::SaveLive(p, base) => (*p, Some(base), None, None),
+                        Cmd::Save(p) => (*p, None, StashColumn::Keep, None),
+                        Cmd::SaveLive(p, base) => (*p, Some(base), StashColumn::Keep, None),
                         Cmd::SaveChecked(p, base, stash, r) => (*p, Some(base), stash, Some(r)),
                         _ => unreachable!(),
                     };
@@ -1314,7 +1304,7 @@ fn db_thread(data_dir: &Path, path: &Path, rx: mpsc::Receiver<Cmd>) {
                         &mut total_sessions,
                         p,
                         base.as_deref(),
-                        stash.as_deref(),
+                        &stash,
                     );
                     if let Err(err) = &result {
                         if err.conflict
@@ -1498,9 +1488,6 @@ fn db_thread(data_dir: &Path, path: &Path, rx: mpsc::Receiver<Cmd>) {
                     cache.remove(&id);
                     answer(r, set_pinned(db, &id, pinned_at));
                 }
-                Cmd::SetStashedResume(id, resume, r) => {
-                    answer(r, set_stashed_resume(db, &id, resume.as_deref()));
-                }
                 Cmd::ReadStashedResume(id, r) => {
                     answer(r, read_stashed_resume(db, &id));
                 }
@@ -1674,7 +1661,6 @@ fn fail(c: Cmd, msg: &str) {
         Cmd::Attachments(r) => answer(r, Err(m)),
         Cmd::Flush(r) => answer(r, Err(m)),
         Cmd::SetPinned(_, _, r) => answer(r, Err(m)),
-        Cmd::SetStashedResume(_, _, r) => answer(r, Err(m)),
         Cmd::ReadStashedResume(_, r) => answer(r, Err(m)),
         Cmd::AddToGroup { reply: r, .. } => answer(r, Err(m)),
         Cmd::ListGroups(r)
@@ -1730,7 +1716,7 @@ fn save(
     total_sessions: &mut usize,
     p: Persisted,
 ) -> DbResult<()> {
-    commit_save(db, cache, total_sessions, p, None, None).map(|_| ())
+    commit_save(db, cache, total_sessions, p, None, &StashColumn::Keep).map(|_| ())
 }
 
 fn commit_save(
@@ -1739,7 +1725,7 @@ fn commit_save(
     total_sessions: &mut usize,
     p: Persisted,
     base: Option<&TextBase>,
-    stash: Option<&str>,
+    stash: &StashColumn,
 ) -> DbResult<SaveResult> {
     let sid = p.info.id.clone();
     ensure(valid_id(&sid) && base.is_none_or(|b| b.bind(&sid)))?;
@@ -1764,8 +1750,9 @@ fn commit_save(
         ensure(b.id_floor() <= w)?;
     }
 
+    let stash_unchanged = matches!(stash, StashColumn::Keep);
     // Fast path: unchanged snapshot against matching committed revision avoids a write transaction.
-    if stash.is_none()
+    if stash_unchanged
         && let ExpectedRev::Exact(exp_rev) = expected
         && let Some(cached) = cache.get(&sid)
         && cached.revision == exp_rev
@@ -1793,7 +1780,7 @@ fn commit_save(
 
     if fresh {
         ensure(w == 0)?;
-        if new_end == 0 && !p.force_persist && stash.is_none() {
+        if new_end == 0 && !p.force_persist && stash_unchanged {
             tx.commit()?;
             return Ok(SaveResult::SkippedEmpty);
         }
@@ -1809,7 +1796,7 @@ fn commit_save(
     };
     ensure(w <= old_end)?;
 
-    if stash.is_none()
+    if stash_unchanged
         && !fresh
         && let Some(c) = cached
         && c.window_start_seq == w
@@ -1832,7 +1819,7 @@ fn commit_save(
     let info_json = serde_json::to_string(i)?;
     let extra_json = serde_json::to_string(&extra)?;
     if fresh {
-        if let Some(stashed_resume) = stash {
+        if let StashColumn::Set(stashed_resume) = stash {
             tx.prepare_cached(
                 "INSERT INTO sessions(id,info,cwd,title,name,created_at,updated_at,extra,parent,pinned_at,closed_at,stashed_resume)
                  VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
@@ -1877,8 +1864,13 @@ fn commit_save(
                 && c.info.name == i.name
                 && c.info.parent == i.parent
         });
+        let stash_param = match stash {
+            StashColumn::Keep => None,
+            StashColumn::Set(s) => Some(Some(s.as_str())),
+            StashColumn::Clear => Some(None),
+        };
         let updated = if fts_unchanged {
-            if let Some(stashed_resume) = stash {
+            if let Some(stashed_resume) = stash_param {
                 tx.prepare_cached(
                     "UPDATE sessions
                      SET info=?2,created_at=?3,updated_at=?4,extra=?5,pinned_at=?6,closed_at=?7,stashed_resume=?8
@@ -1910,7 +1902,7 @@ fn commit_save(
                     i.closed_at
                 ])?
             }
-        } else if let Some(stashed_resume) = stash {
+        } else if let Some(stashed_resume) = stash_param {
             tx.prepare_cached(
                 "UPDATE sessions
                  SET info=?2,cwd=?3,title=?4,name=?5,created_at=?6,updated_at=?7,extra=?8,parent=?9,pinned_at=?10,closed_at=?11,stashed_resume=?12
@@ -3155,19 +3147,6 @@ fn set_pinned(
 // Stash resume & group persistence
 // ---------------------------------------------------------------------------
 
-fn set_stashed_resume(db: &Connection, id: &str, resume: Option<&str>) -> DbResult<()> {
-    let tx = rusqlite::Transaction::new_unchecked(db, rusqlite::TransactionBehavior::Immediate)?;
-    let n = tx.execute(
-        "UPDATE sessions SET stashed_resume = ?1 WHERE id = ?2",
-        params![resume, id],
-    )?;
-    if n == 0 {
-        return Err(format!("Session not found: {id}").into());
-    }
-    tx.commit()?;
-    Ok(())
-}
-
 fn read_stashed_resume(db: &Connection, id: &str) -> DbResult<Option<String>> {
     let val: Option<String> = db
         .prepare_cached("SELECT stashed_resume FROM sessions WHERE id = ?1")?
@@ -4187,7 +4166,7 @@ mod tests {
         let p1 = persisted("ses_rev", "/", 1, vec![msg("m1", "initial")]);
         assert_eq!(
             store
-                .save_checked(p1, base1.clone(), None)
+                .save_checked(p1, base1.clone(), StashColumn::Keep)
                 .unwrap()
                 .wait(DB_BUSY_TIMEOUT)
                 .unwrap(),
@@ -4200,7 +4179,7 @@ mod tests {
         p2.messages.push(msg("m2", "winner"));
         assert_eq!(
             store
-                .save_checked(p2, loaded.base.clone(), None)
+                .save_checked(p2, loaded.base.clone(), StashColumn::Keep)
                 .unwrap()
                 .wait(DB_BUSY_TIMEOUT)
                 .unwrap(),
@@ -4216,7 +4195,7 @@ mod tests {
         );
         assert!(
             store
-                .save_checked(stale, base1.clone(), None)
+                .save_checked(stale, base1.clone(), StashColumn::Keep)
                 .unwrap()
                 .wait(DB_BUSY_TIMEOUT)
                 .is_err()
@@ -4249,7 +4228,7 @@ mod tests {
         let p = persisted("ses_retry", "/", 1, vec![msg("m1", "first")]);
         assert_eq!(
             store
-                .save_checked(p.clone(), base.clone(), None)
+                .save_checked(p.clone(), base.clone(), StashColumn::Keep)
                 .unwrap()
                 .wait(DB_BUSY_TIMEOUT)
                 .unwrap(),
@@ -4274,7 +4253,7 @@ mod tests {
         p2.messages.push(msg("m2", "second"));
         assert!(
             store
-                .save_checked(p2.clone(), base.clone(), None)
+                .save_checked(p2.clone(), base.clone(), StashColumn::Keep)
                 .unwrap()
                 .wait(DB_BUSY_TIMEOUT)
                 .is_err()
@@ -4285,7 +4264,7 @@ mod tests {
         drop(db);
         assert_eq!(
             store
-                .save_checked(p2, base.clone(), None)
+                .save_checked(p2, base.clone(), StashColumn::Keep)
                 .unwrap()
                 .wait(DB_BUSY_TIMEOUT)
                 .unwrap(),
@@ -5090,7 +5069,7 @@ mod tests {
         let payload = r#"{"kind":"continue","pending_queue":[]}"#.to_string();
         assert_eq!(
             store
-                .save_checked(p.clone(), base.clone(), Some(payload.clone()))
+                .save_checked(p.clone(), base.clone(), StashColumn::Set(payload.clone()))
                 .unwrap()
                 .wait(DB_BUSY_TIMEOUT)
                 .unwrap(),
@@ -5116,7 +5095,7 @@ mod tests {
         p2.messages.push(msg("m2", "follow-up"));
         assert_eq!(
             store
-                .save_checked(p2, base.clone(), None)
+                .save_checked(p2.clone(), base.clone(), StashColumn::Keep)
                 .unwrap()
                 .wait(DB_BUSY_TIMEOUT)
                 .unwrap(),
@@ -5129,7 +5108,14 @@ mod tests {
                 .as_deref(),
             Some(payload.as_str())
         );
-        store.set_stashed_resume("ses_stash_tx", None).unwrap();
+        assert_eq!(
+            store
+                .save_checked(p2, base.clone(), StashColumn::Clear)
+                .unwrap()
+                .wait(DB_BUSY_TIMEOUT)
+                .unwrap(),
+            SaveResult::Committed
+        );
         assert!(store.read_stashed_resume("ses_stash_tx").unwrap().is_none());
 
         let _ = store.close();
