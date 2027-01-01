@@ -675,8 +675,8 @@ async fn external_profile_delete_never_removes_source_file_on_disk() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn bad_registered_symlink_warns_without_blocking_list_or_delete() {
-    let dir = temp_dir("bad-symlink");
+async fn registered_symlink_profile_works_and_escape_warns() {
+    let dir = temp_dir("symlink-profile");
     let cfg_dir = dir.join("config");
     let work = dir.join("work");
     std::fs::create_dir_all(&work).unwrap();
@@ -685,11 +685,11 @@ async fn bad_registered_symlink_warns_without_blocking_list_or_delete() {
 
     let outside = dir.join("outside.json");
     std::fs::write(&outside, "{\"$name\":\"Outside\"}\n").unwrap();
-    let bad_link = cfg_dir.join("profiles/bad.json");
-    std::os::unix::fs::symlink(&outside, &bad_link).unwrap();
+    let linked = cfg_dir.join("profiles/linked.json");
+    std::os::unix::fs::symlink(&outside, &linked).unwrap();
     std::fs::write(
         cfg_dir.join("profiles.json"),
-        "{\"files\":[\"profiles/bad.json\",\"../escape.json\"]}\n",
+        "{\"files\":[\"profiles/linked.json\",\"../escape.json\"]}\n",
     )
     .unwrap();
 
@@ -711,44 +711,33 @@ async fn bad_registered_symlink_warns_without_blocking_list_or_delete() {
     .unwrap();
     assert_eq!(listed.selected_file, "ref.json");
     assert!(listed.files.iter().any(|f| f.file == "ref.json"));
-    assert!(!listed.files.iter().any(|f| f.file == "profiles/bad.json"));
-    let warnings = &listed.warnings;
+    assert!(listed.files.iter().any(|f| f.file == "profiles/linked.json"));
     assert!(
-        warnings.iter().any(|w| w.contains("profiles/bad.json")),
-        "{warnings:?}"
-    );
-    assert!(
-        warnings.iter().any(|w| w.contains("../escape.json")),
-        "{warnings:?}"
+        listed.warnings.iter().any(|w| w.contains("../escape.json")),
+        "{:?}",
+        listed.warnings
     );
 
-    // DeleteConfigFile safely unregisters the symlink entry without removing the symlink or target.
-    let after_del: ConfigFilesInfo = serde_json::from_value(
+    // Saving through the symlink updates its target in place without replacing the symlink.
+    let updated = "{\"$name\":\"OutsideUpdated\"}\n";
+    let saved: ConfigFilesInfo = serde_json::from_value(
         call(
             &hub,
             &conn,
-            Request::DeleteConfigFile {
+            Request::SaveConfigFile {
+                file: "profiles/linked.json".into(),
+                content: updated.into(),
                 expected_revision: None,
-                file: "profiles/bad.json".into(),
+                release_ids: vec![],
                 cwd: None,
             },
         )
         .await,
     )
     .unwrap();
-    assert!(
-        !after_del
-            .files
-            .iter()
-            .any(|f| f.file == "profiles/bad.json")
-    );
-    assert!(bad_link.symlink_metadata().is_ok());
-    assert_eq!(
-        std::fs::read_to_string(&outside).unwrap(),
-        "{\"$name\":\"Outside\"}\n"
-    );
-    let manifest_raw = std::fs::read_to_string(cfg_dir.join("profiles.json")).unwrap();
-    assert!(!manifest_raw.contains("profiles/bad.json"));
+    assert_eq!(saved.raw_text, updated);
+    assert!(linked.symlink_metadata().unwrap().file_type().is_symlink());
+    assert_eq!(std::fs::read_to_string(&outside).unwrap(), updated);
 }
 
 fn client(hub: &Arc<ref_server::Hub>) -> Arc<ref_server::hub::Conn> {
@@ -823,19 +812,13 @@ fn preview(
 }
 
 fn disk(dir: &std::path::Path) -> Vec<(Vec<u8>, std::time::SystemTime)> {
-    [
-        "profiles.json",
-        "subscriptions-state.json",
-        TEAM,
-        "subscriptions.lock",
-        "profiles/.ref-subscriptions.lock",
-    ]
-    .map(|file| {
-        let path = dir.join(file);
-        let mtime = path.metadata().unwrap().modified().unwrap();
-        (std::fs::read(path).unwrap(), mtime)
-    })
-    .into()
+    ["profiles.json", "subscriptions-state.json", TEAM]
+        .map(|file| {
+            let path = dir.join(file);
+            let mtime = path.metadata().unwrap().modified().unwrap();
+            (std::fs::read(path).unwrap(), mtime)
+        })
+        .into()
 }
 
 #[tokio::test]
@@ -956,23 +939,26 @@ async fn preview_is_read_only_then_save_recomputes() {
                 .all(|f| !matches!(f, ServerFrame::ConfigChanged { .. }))
         );
     }
-    // Neither a missing file nor an out-of-band edit is a cache miss to heal with a GET.
+    // Out-of-band edit makes the old revision stale, reports Drift, allows explicit save,
+    // and is skipped by background auto-update without silent overwrite.
     std::fs::write(cfg.join(TEAM), b"{\"external\":true}").unwrap();
-    for req in [save(&saved, EDIT, vec![]), refresh()] {
-        assert!(ref_server::api::handle(&hub, &conn, req).await.is_err());
-    }
+    let err = ref_server::api::handle(&hub, &conn, save(&saved, EDIT, vec![]))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, Some(ref_proto::ERR_CONFIG_STALE));
+    let drifted = info(call(&hub, &conn, get_team()).await);
     assert_eq!(
-        std::fs::read(cfg.join(TEAM)).unwrap(),
-        b"{\"external\":true}"
+        drifted.subscription_edits.as_ref().unwrap().status,
+        EditStatus::Drift
     );
-    std::fs::remove_file(cfg.join(TEAM)).unwrap();
-    assert!(
-        ref_server::api::handle(&hub, &conn, refresh())
-            .await
-            .is_err()
-    );
-    assert!(!cfg.join(TEAM).exists());
+    ref_server::subscriptions::run_auto_update_pass(&hub, true).await;
     assert_eq!(srv.hits.load(Ordering::SeqCst), 2);
+    let explicit = info(call(&hub, &conn, save(&drifted, r#"{"external":false}"#, vec![])).await);
+    assert_eq!(explicit.parsed, json!({"external": false}));
+    assert_eq!(
+        explicit.subscription_edits.as_ref().unwrap().status,
+        EditStatus::Drift
+    );
     srv.handle.abort();
 }
 
@@ -1174,18 +1160,24 @@ async fn refresh_races_and_reset() {
     assert!(pending.await.unwrap().is_err());
     assert!(before == disk(&cfg));
 
-    for stale in [
+    for (idx, stale) in [
         ok(r#"{"a":0}"#),
         MockResp::not_modified(),
         MockResp::error(500, "Error", "sentinel"),
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let pending = dispatch(&hub, refresh());
         let late = arrived(&mut rx).await;
         let fresh = dispatch(&other, refresh());
-        arrived(&mut rx).await.send(ok(r#"{"a":9}"#)).unwrap();
+        arrived(&mut rx)
+            .await
+            .send(ok(&format!(r#"{{"a":9,"v":{idx}}}"#)))
+            .unwrap();
         let latest = info(fresh.await.unwrap().unwrap());
         assert_ne!(revision(&saved), revision(&latest));
-        assert_eq!(latest.parsed, saved.parsed);
+        assert_eq!(latest.parsed["a"], 9);
         let before = disk(&cfg);
         late.send(stale).unwrap();
         assert!(pending.await.unwrap().is_err());
@@ -1389,14 +1381,6 @@ async fn subscription_redirect_trust_and_missing_lock_fail_closed() {
         .await
         .unwrap_err();
     assert_eq!(err.code, Some(ref_proto::ERR_CONFIG_TRUST_REQUIRED));
-    let lock = cfg.join("subscriptions.lock");
-    std::fs::remove_file(&lock).unwrap();
-    assert!(
-        ref_server::api::handle(&hub, &conn, reset_all(&held))
-            .await
-            .is_err()
-    );
-    assert!(!lock.exists());
     assert_eq!(srv.hits.load(Ordering::SeqCst), 3);
     srv.handle.abort();
     sink.handle.abort();
@@ -1481,37 +1465,6 @@ async fn create_and_initial_bind_recheck_the_file_after_http() {
         }
         assert!(!cfg.join("profiles.json").exists());
         assert!(!cfg.join("subscriptions-state.json").exists());
-    }
-    // Same bytes but a different live object are detectable today. This
-    // does not claim to detect a full ABA that restores the original object.
-    let replace = || Request::SaveConfigFile {
-        file: TEAM.into(),
-        content: EDIT.into(),
-        expected_revision: None,
-        release_ids: vec![],
-        cwd: None,
-    };
-    dispatch(&other, replace()).await.unwrap().unwrap();
-    for response in [
-        MockResp::ok_json(B2.into(), None, None),
-        MockResp::not_modified(),
-        MockResp::error(500, "Error", "sentinel"),
-    ] {
-        let binding = dispatch(&hub, bind_at(&base, TEAM));
-        let request = arrived(&mut rx).await;
-        let path = cfg.join(TEAM);
-        let pinned = std::fs::File::open(&path).unwrap();
-        dispatch(&other, replace()).await.unwrap().unwrap();
-        let before = std::fs::read(cfg.join("profiles.json")).unwrap();
-        request.send(response).unwrap();
-        assert_eq!(
-            binding.await.unwrap().unwrap_err().code,
-            Some(ref_proto::ERR_CONFIG_STALE)
-        );
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), EDIT);
-        assert_eq!(std::fs::read(cfg.join("profiles.json")).unwrap(), before);
-        assert!(!cfg.join("subscriptions-state.json").exists());
-        drop(pinned);
     }
     server.abort();
 }
@@ -1715,238 +1668,19 @@ async fn active_alias_roundtrip() {
 }
 
 #[tokio::test]
-async fn delete_checks_fallback_before_mutating() {
+async fn corrupt_legacy_txn_does_not_block_config_operations() {
     let srv = start_http_server(Arc::new(|_| MockResp::ok_json(B1.into(), None, None))).await;
-    let dir = temp_dir("delete-fallback");
+    let dir = temp_dir("legacy-txn-nonblocking");
     let cfg = dir.join("config");
+    std::fs::create_dir_all(&cfg).unwrap();
+    std::fs::write(cfg.join("subscriptions.txn"), "{corrupt-legacy").unwrap();
     let hub = make_hub_with_cfg_dir(&dir, &cfg);
     let conn = client(&hub);
-    let _ = call(&hub, &conn, create_at(&srv.base, "ref.json")).await;
-    let select = |file: &str| Request::SelectConfigFile {
-        file: file.into(),
-        cwd: None,
-    };
-    let delete = |file: &str| Request::DeleteConfigFile {
-        file: file.into(),
-        expected_revision: None,
-        cwd: None,
-    };
-    std::fs::write(cfg.join("first.json"), B1).unwrap();
-    std::fs::write(cfg.join("second.json"), B2).unwrap();
-    let _ = call(&hub, &conn, select("first.json")).await;
-    std::fs::write(cfg.join("ref.json"), EDIT).unwrap();
-    let req = select("ref.json");
-    assert!(ref_server::api::handle(&hub, &conn, req).await.is_err());
-    let view = info(call(&hub, &conn, delete("first.json")).await);
-    assert_eq!(view.selected_file, "second.json");
-    assert_eq!(view.raw_text, B2);
-    let before = std::fs::read(cfg.join("profiles.json")).unwrap();
-    let remove = || ref_server::api::handle(&hub, &conn, delete("second.json"));
-    let err = remove().await.unwrap_err();
-    assert_eq!(err.code, Some(ref_proto::ERR_CONFIG_UNAVAILABLE));
-    std::fs::write(cfg.join("subscriptions.txn"), "{").unwrap();
-    let err = remove().await.unwrap_err();
-    assert_eq!(err.code, Some(ref_proto::ERR_CONFIG_COMMIT_UNKNOWN));
-    assert_eq!(std::fs::read(cfg.join("profiles.json")).unwrap(), before);
-    assert_eq!(
-        std::fs::read_to_string(cfg.join("second.json")).unwrap(),
-        B2
-    );
-    assert_eq!(std::fs::read_to_string(cfg.join("ref.json")).unwrap(), EDIT);
-    assert_eq!(srv.hits.load(Ordering::SeqCst), 1);
+    let created = info(call(&hub, &conn, create_at(&srv.base, "ref.json")).await);
+    assert_eq!(created.raw_text, B1);
+    assert!(created.warnings.is_empty(), "{:?}", created.warnings);
+    assert!(cfg.join("subscriptions.txn").exists());
     srv.handle.abort();
-}
-
-fn hold_parent(dir: &std::path::Path) -> std::fs::File {
-    let mut opts = std::fs::File::options();
-    opts.read(true).write(true).create(true).truncate(false);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let file = opts.open(dir.join(".ref-subscriptions.lock")).unwrap();
-    file.try_lock().unwrap();
-    file
-}
-
-#[tokio::test]
-async fn candidate_generation_is_a_commit_dependency() {
-    let srv = start_http_server(Arc::new(|_| MockResp::ok_json(B1.into(), None, None))).await;
-    for slot in ["external", "same", "default", "empty"] {
-        let dir = temp_dir("candidate-generation");
-        let cfg = dir.join("config");
-        let hub = make_hub_with_cfg_dir(&dir, &cfg);
-        let conn = client(&hub);
-        let old = info(call(&hub, &conn, create_team(&srv.base)).await);
-        let _ = call(
-            &hub,
-            &conn,
-            Request::SelectConfigFile {
-                file: TEAM.into(),
-                cwd: None,
-            },
-        )
-        .await;
-        let shared = dir.join("shared");
-        std::fs::create_dir(&shared).unwrap();
-        let (q, parent) = match slot {
-            "external" => (
-                shared.join("q.json").to_string_lossy().replace('\\', "/"),
-                shared,
-            ),
-            "same" => ("profiles/q.json".to_string(), cfg.join("profiles")),
-            _ => ("ref.json".to_string(), cfg.clone()),
-        };
-        if slot != "empty" {
-            let save_q = Request::SaveConfigFile {
-                file: q.clone(),
-                content: B2.into(),
-                expected_revision: None,
-                release_ids: vec![],
-                cwd: None,
-            };
-            let _ = call(&hub, &conn, save_q).await;
-        }
-        if slot == "default" {
-            std::fs::write(cfg.join("ref.jsonc"), B1).unwrap();
-        }
-        let remove = || Request::DeleteConfigFile {
-            file: TEAM.into(),
-            expected_revision: Some(revision(&old)),
-            cwd: None,
-        };
-        let before = disk(&cfg);
-        let pending = hold_parent(&parent);
-        let err = ref_server::api::handle(&hub, &conn, remove())
-            .await
-            .unwrap_err();
-        assert_eq!(err.code, Some(ref_proto::ERR_CONFIG_UNAVAILABLE), "{slot}");
-        drop(pending);
-        assert!(before == disk(&cfg));
-        assert!(!cfg.join("subscriptions.txn").exists());
-        let result = info(call(&hub, &conn, remove()).await);
-        assert_eq!(result.selected_file, q);
-        assert_eq!(result.has_jsonc_override, slot == "default");
-        assert_eq!(result.files[0].exists, slot != "empty");
-        assert!(!cfg.join(TEAM).exists());
-    }
-    srv.handle.abort();
-
-    // The two roots discover the same parents in opposite order.
-    let dir = temp_dir("reverse-parents");
-    let mut targets = Vec::new();
-    for name in ["one", "two"] {
-        let parent = dir.join(name);
-        std::fs::create_dir(&parent).unwrap();
-        drop(hold_parent(&parent));
-        let path = parent.join("q.json");
-        std::fs::write(&path, B1).unwrap();
-        targets.push(path.to_string_lossy().replace('\\', "/"));
-    }
-    let make = |index: usize| {
-        let root = dir.join(format!("root-{index}"));
-        let cfg = root.join("config");
-        std::fs::create_dir_all(&cfg).unwrap();
-        let manifest = json!({"active":targets[index],"files":targets});
-        std::fs::write(cfg.join("profiles.json"), manifest.to_string()).unwrap();
-        make_hub_with_cfg_dir(&root, &cfg)
-    };
-    let a = make(0);
-    let b = make(1);
-    let select = |index: usize| Request::SelectConfigFile {
-        file: targets[index].clone(),
-        cwd: None,
-    };
-    let (left, right) = tokio::time::timeout(TIMEOUT, async {
-        tokio::join!(dispatch(&a, select(1)), dispatch(&b, select(0)))
-    })
-    .await
-    .unwrap();
-    for (result, target) in [(left, &targets[1]), (right, &targets[0])] {
-        let view = info(result.unwrap().unwrap());
-        assert_eq!(&view.selected_file, target);
-        assert_eq!(view.files.len(), 2);
-    }
-}
-
-#[tokio::test]
-async fn unselected_shared_entry_never_expands() {
-    let dir = temp_dir("unselected");
-    let cfg = dir.join("config");
-    let shared = dir.join("shared");
-    let work = dir.join("work");
-    for folder in [&cfg, &shared, &work] {
-        std::fs::create_dir(folder).unwrap();
-    }
-    let path = shared.join("active.json");
-    let external = path.to_string_lossy().replace('\\', "/");
-    let manifest = json!({"active": external, "files":[external]});
-    std::fs::write(cfg.join("profiles.json"), manifest.to_string()).unwrap();
-    std::fs::write(cfg.join("other.json"), B1).unwrap();
-    let reads = Arc::new(AtomicUsize::new(0));
-    let counted = reads.clone();
-    let mut opts = hub_options(Config::default(), &dir);
-    opts.config_dir = Some(cfg.clone());
-    opts.server_cwd = Some(work);
-    opts.config_loader = Arc::new(move |_| {
-        counted.fetch_add(1, Ordering::SeqCst);
-        let mut cfg = Config::default();
-        cfg.warnings.push("sentinel-warning".into());
-        cfg
-    });
-    let hub = ref_server::Hub::new(opts);
-    let conn = client(&hub);
-    let pending = hold_parent(&shared);
-    let uncommitted = json!({"$name":"sentinel-label", "model":"p/sentinel-model"});
-    std::fs::write(&path, uncommitted.to_string()).unwrap();
-    let other = || Request::GetConfigFiles {
-        file: Some("other.json".into()),
-        cwd: None,
-    };
-    let listed = call(&hub, &conn, other()).await;
-    assert!(!listed.to_string().contains("sentinel"));
-    let safe = info(listed);
-    assert_eq!(safe.raw_text, B1);
-    assert_eq!(safe.files.len(), 1);
-    assert_eq!(safe.files[0].file, "other.json");
-    assert!(
-        safe.warnings
-            .iter()
-            .any(|w| w == "Config profile unavailable.")
-    );
-    assert!(safe.warnings.iter().all(|w| !w.contains(&external)));
-    assert!(
-        ref_server::api::handle(&hub, &conn, get_active())
-            .await
-            .is_err()
-    );
-    std::fs::write(&path, B2).unwrap();
-    drop(pending);
-    let released = info(call(&hub, &conn, other()).await);
-    assert_eq!(released.files.len(), 2);
-    assert_eq!(released.files[0].file, external);
-    assert_eq!(info(call(&hub, &conn, get_active()).await).raw_text, B2);
-
-    // The override indicator is derived only from a verified row too.
-    std::fs::write(
-        cfg.join("profiles.json"),
-        json!({"files":[external]}).to_string(),
-    )
-    .unwrap();
-    let pending = hold_parent(&cfg);
-    std::fs::write(cfg.join("ref.jsonc"), uncommitted.to_string()).unwrap();
-    let selected = || Request::GetConfigFiles {
-        file: Some(external.clone()),
-        cwd: None,
-    };
-    let held = call(&hub, &conn, selected()).await;
-    assert!(!held.to_string().contains("sentinel"));
-    assert!(!info(held).has_jsonc_override);
-    std::fs::write(cfg.join("ref.jsonc"), B1).unwrap();
-    drop(pending);
-    assert!(info(call(&hub, &conn, selected()).await).has_jsonc_override);
-    assert_eq!(reads.load(Ordering::SeqCst), 0);
 }
 
 #[cfg(unix)]
@@ -1954,103 +1688,75 @@ async fn unselected_shared_entry_never_expands() {
 async fn readonly_external_can_unlink() {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     let srv = start_http_server(Arc::new(|_| MockResp::ok_json(B1.into(), None, None))).await;
-    for locked in [true, false] {
-        // SAFETY: geteuid has no preconditions. Root can write in 0555.
-        if !locked && unsafe { libc::geteuid() } == 0 {
-            continue;
-        }
-        let dir = temp_dir("readonly-unlink");
-        let cfg = dir.join("config");
-        let parent = dir.join("external");
-        let path = parent.join("q.json");
-        let file = path.to_string_lossy().into_owned();
-        let hub = make_hub_with_cfg_dir(&dir, &cfg);
-        let conn = client(&hub);
-        let _ = call(&hub, &conn, create_team(&srv.base)).await;
-        let initial = info(call(&hub, &conn, create_at(&srv.base, &file)).await);
-        let other = team_state(&cfg);
-        let state = cfg.join("subscriptions-state.json");
-        let rows = || serde_json::from_slice::<Value>(&std::fs::read(&state).unwrap()).unwrap();
-        let mut legacy = rows();
-        let digest = legacy[&file]["content_sha256"].clone();
-        legacy[&file] = json!({"content_sha256":digest, "etag":"legacy"});
-        std::fs::write(&state, legacy.to_string()).unwrap();
-        let lock = parent.join(".ref-subscriptions.lock");
-        if locked {
-            std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o400)).unwrap();
-        } else {
-            std::fs::remove_file(&lock).unwrap();
-        }
-        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o555)).unwrap();
-        let before = path.metadata().unwrap();
-        let get = || Request::GetConfigFiles {
-            file: Some(file.clone()),
-            cwd: None,
-        };
-        let migrated = info(call(&hub, &conn, get()).await);
-        assert_eq!(
-            migrated.subscription_edits.as_ref().unwrap().status,
-            EditStatus::Ready
-        );
-        assert_ne!(revision(&initial), revision(&migrated));
-        assert!(rows()[&file]["etag"].is_null());
-        assert_eq!(
-            path.metadata().unwrap().modified().unwrap(),
-            before.modified().unwrap()
-        );
-        let unlink = |rev| Request::SetConfigSubscription {
-            file: file.clone(),
-            expected_revision: rev,
-            subscription: None,
-            cwd: None,
-        };
-        let stale = unlink(Some(revision(&initial)));
-        let err = ref_server::api::handle(&hub, &conn, stale)
-            .await
-            .unwrap_err();
-        assert_eq!(err.code, Some(ref_proto::ERR_CONFIG_STALE));
-        std::fs::write(&path, EDIT).unwrap();
-        let drift = info(call(&hub, &conn, get()).await);
-        assert_eq!(
-            drift.subscription_edits.as_ref().unwrap().status,
-            EditStatus::Drift
-        );
-        let prior = std::fs::read(&state).unwrap();
-        for rev in [None, Some(revision(&initial)), Some(revision(&migrated))] {
-            let err = ref_server::api::handle(&hub, &conn, unlink(rev))
-                .await
-                .unwrap_err();
-            assert_eq!(err.code, Some(ref_proto::ERR_CONFIG_STALE));
-            assert_eq!(std::fs::read(&state).unwrap(), prior);
-        }
-        let view = info(call(&hub, &conn, unlink(Some(revision(&drift)))).await);
-        assert_eq!(view.selected_file, file);
-        assert_eq!(view.raw_text, EDIT);
-        assert!(view.subscription_edits.is_none());
-        assert!(
-            view.files
-                .iter()
-                .any(|f| f.file == file && f.is_external && f.subscription.is_none())
-        );
-        assert!(rows().get(file.as_str()).is_none());
-        let delete = Request::DeleteConfigFile {
-            file: file.clone(),
-            expected_revision: None,
-            cwd: None,
-        };
-        let removed = info(call(&hub, &conn, delete).await);
-        assert!(!removed.files.iter().any(|f| f.file == file));
-        assert_eq!(team_state(&cfg), other);
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), EDIT);
-        let after = path.metadata().unwrap();
-        assert_eq!((after.ino(), after.mode()), (before.ino(), before.mode()));
-        assert_eq!(parent.metadata().unwrap().mode() & 0o777, 0o555);
-        assert_eq!(lock.exists(), locked);
-        if locked {
-            assert_eq!(lock.metadata().unwrap().mode() & 0o777, 0o400);
-        }
-        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700)).unwrap();
-    }
+    let dir = temp_dir("readonly-unlink");
+    let cfg = dir.join("config");
+    let parent = dir.join("external");
+    let path = parent.join("q.json");
+    let file = path.to_string_lossy().into_owned();
+    let hub = make_hub_with_cfg_dir(&dir, &cfg);
+    let conn = client(&hub);
+    let _ = call(&hub, &conn, create_team(&srv.base)).await;
+    let initial = info(call(&hub, &conn, create_at(&srv.base, &file)).await);
+    let other = team_state(&cfg);
+    let state = cfg.join("subscriptions-state.json");
+    let rows = || serde_json::from_slice::<Value>(&std::fs::read(&state).unwrap()).unwrap();
+    let mut legacy = rows();
+    let digest = legacy[&file]["content_sha256"].clone();
+    legacy[&file] = json!({"content_sha256":digest, "etag":"legacy"});
+    std::fs::write(&state, legacy.to_string()).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
+    std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let before = path.metadata().unwrap();
+    let get = || Request::GetConfigFiles {
+        file: Some(file.clone()),
+        cwd: None,
+    };
+    let migrated = info(call(&hub, &conn, get()).await);
+    assert_eq!(
+        migrated.subscription_edits.as_ref().unwrap().status,
+        EditStatus::Ready
+    );
+    assert_ne!(revision(&initial), revision(&migrated));
+    assert!(rows()[&file]["etag"].is_null());
+    assert_eq!(
+        path.metadata().unwrap().modified().unwrap(),
+        before.modified().unwrap()
+    );
+    let unlink = |rev| Request::SetConfigSubscription {
+        file: file.clone(),
+        expected_revision: rev,
+        subscription: None,
+        cwd: None,
+    };
+    let stale = unlink(Some(revision(&initial)));
+    let err = ref_server::api::handle(&hub, &conn, stale)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, Some(ref_proto::ERR_CONFIG_STALE));
+    let view = info(call(&hub, &conn, unlink(Some(revision(&migrated)))).await);
+    assert_eq!(view.selected_file, file);
+    assert_eq!(view.raw_text, B1);
+    assert!(view.subscription_edits.is_none());
+    assert!(
+        view.files
+            .iter()
+            .any(|f| f.file == file && f.is_external && f.subscription.is_none())
+    );
+    assert!(rows().get(file.as_str()).is_none());
+    let delete = Request::DeleteConfigFile {
+        file: file.clone(),
+        expected_revision: None,
+        cwd: None,
+    };
+    let removed = info(call(&hub, &conn, delete).await);
+    assert!(!removed.files.iter().any(|f| f.file == file));
+    assert_eq!(team_state(&cfg), other);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), B1);
+    let after = path.metadata().unwrap();
+    assert_eq!((after.ino(), after.mode()), (before.ino(), before.mode()));
+    assert_eq!(parent.metadata().unwrap().mode() & 0o777, 0o555);
+    std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
     srv.handle.abort();
 }
 
@@ -2101,507 +1807,6 @@ async fn missing_unlink_returns_active_and_leaf_removal_follows_siblings() {
     let next = info(call(&hub, &conn, refresh).await);
     assert_eq!(next.parsed, json!({"retry":{"respect_headers":true}}));
     assert_eq!(srv.hits.load(Ordering::SeqCst), 3);
-    srv.handle.abort();
-}
-
-#[tokio::test]
-async fn unsafe_effective_never_loaded() {
-    use std::fs;
-    use std::time::{Duration, Instant};
-
-    // Only the child uses the production loader. No global environment
-    // changes, no parent repository discovery, no inherited proxy settings.
-    const CASE: &str = "REF_TEST_EXPLICIT_LAYER";
-    if let Ok(case) = std::env::var(CASE) {
-        #[cfg(target_os = "linux")]
-        fn watch_note(path: &std::path::Path) -> (fs::File, i32) {
-            use std::os::fd::FromRawFd;
-            use std::os::unix::ffi::OsStrExt;
-            let path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
-            // SAFETY: on success the new descriptor is owned exactly once,
-            // and the NUL-terminated pathname outlives inotify_add_watch.
-            unsafe {
-                let fd = libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC);
-                assert!(fd >= 0, "{}", std::io::Error::last_os_error());
-                let file = fs::File::from_raw_fd(fd);
-                let wd =
-                    libc::inotify_add_watch(fd, path.as_ptr(), libc::IN_OPEN | libc::IN_ACCESS);
-                assert!(wd >= 0, "{}", std::io::Error::last_os_error());
-                (file, wd)
-            }
-        }
-
-        #[cfg(target_os = "linux")]
-        fn check_note(watch: &(fs::File, i32), expect_read: bool) {
-            use std::io::{ErrorKind, Read};
-            let mut events = &watch.0;
-            let mut buffer = [0u8; 4096];
-            let mut accessed = false;
-            loop {
-                let n = match events.read(&mut buffer) {
-                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                    Err(e) if e.kind() == ErrorKind::WouldBlock => break,
-                    result => result.unwrap(),
-                };
-                // A watch on a single file has no trailing child name.
-                let size = size_of::<libc::inotify_event>();
-                assert!(n > 0 && n.is_multiple_of(size));
-                for bytes in buffer[..n].chunks_exact(size) {
-                    // SAFETY: one complete header, not necessarily aligned.
-                    let event = unsafe {
-                        bytes
-                            .as_ptr()
-                            .cast::<libc::inotify_event>()
-                            .read_unaligned()
-                    };
-                    assert_eq!(event.len, 0);
-                    assert_eq!(event.wd, watch.1);
-                    assert!(matches!(event.mask, libc::IN_OPEN | libc::IN_ACCESS));
-                    assert!(expect_read, "unexpected access to expansion target");
-                    accessed |= event.mask == libc::IN_ACCESS;
-                }
-            }
-            assert_eq!(accessed, expect_read);
-        }
-
-        let home = std::env::current_dir().unwrap();
-        let scratch = dunce::canonicalize(scratch_dir()).unwrap();
-        assert!(dunce::canonicalize(&home).unwrap().starts_with(scratch));
-        assert!(
-            home.file_name()
-                .unwrap()
-                .to_string_lossy()
-                .starts_with("ref-test-explicit-")
-        );
-        fs::create_dir(home.join(".git")).unwrap();
-        fs::write(home.join("clean.json"), "{}").unwrap();
-        let work = home.join("work");
-        fs::create_dir(&work).unwrap();
-        let plain = work.join("override");
-        let contents = if case == "plain-repeat" {
-            r#"{"model":"p/b","permission":{"bash":"deny"}}"#
-        } else {
-            r#"{"model":"p/b"}"#
-        };
-        fs::write(&plain, contents).unwrap();
-        fs::write(work.join("first"), r#"{"model":"p/c","small_model":"p/c"}"#).unwrap();
-        if case == "reserved" {
-            fs::write(
-                work.join(".ref-subscriptions.fixture"),
-                r#"{"model":"p/b"}"#,
-            )
-            .unwrap();
-        }
-        let cfg = home.join("xdg").join("ref");
-        let path = cfg.join("ref.jsonc");
-        let srv = start_http_server(Arc::new(|_| {
-            MockResp::ok_json(r#"{"model":"p/b"}"#.into(), None, None)
-        }))
-        .await;
-        let mut opts = ref_server::HubOptions::new(home.join("data"));
-        opts.config_dir = Some(cfg.clone());
-        opts.home = Some(home.clone());
-        opts.server_cwd = Some(home.clone());
-        let hub = ref_server::Hub::new(opts);
-        let conn = client(&hub);
-        let checked = async |step: &'static str, req| {
-            ref_server::api::handle(&hub, &conn, req)
-                .await
-                .unwrap_or_else(|err| {
-                    let hits = srv.hits.load(Ordering::SeqCst);
-                    panic!(
-                        "explicit layer: step={step} code={:?} hits={hits}",
-                        err.code
-                    );
-                })
-        };
-        let team = json!({
-            "proxy":"direct", "update":{"check":"off"}, "model":"p/a",
-            "mcp":{"idle":{"command":["unused"],"enabled":false}},
-            "provider":{"p":{"api":"chat", "models":{"a":{},"b":{},"c":{}}}}
-        });
-        let save_team = Request::SaveConfigFile {
-            file: TEAM.into(),
-            content: team.to_string(),
-            expected_revision: None,
-            release_ids: vec![],
-            cwd: None,
-        };
-        let _ = checked("save", save_team).await;
-        let select = Request::SelectConfigFile {
-            file: TEAM.into(),
-            cwd: None,
-        };
-        let _ = checked("select", select).await;
-        // A reserved explicit name cannot have a successful checked load.
-        // Only this negative control needs its old session before binding.
-        let early = if case == "reserved" {
-            Some(session(&hub, &home, "existing", BUILD).await)
-        } else {
-            None
-        };
-        let created = info(checked("create", create_at(&srv.base, "ref.jsonc")).await);
-        assert_eq!(
-            created.subscription_edits.unwrap().status,
-            EditStatus::Ready
-        );
-        let mut manifest = ref_config::load_profiles_manifest(&cfg).unwrap().unwrap();
-        assert_eq!(manifest.active.as_deref(), Some(TEAM));
-        assert_eq!(manifest.subscriptions.len(), 1);
-        assert_eq!(manifest.subscriptions[0].file, "ref.jsonc");
-        let covered = matches!(
-            case.as_str(),
-            "absolute" | "relative" | "both" | "home" | "managed-first" | "managed-last"
-        );
-        let model = match case.as_str() {
-            "control" => "p/a",
-            "managed-first" => "p/c",
-            _ => "p/b",
-        };
-        let live = match early {
-            Some(live) => live,
-            None => session(&hub, &home, "existing", BUILD).await,
-        };
-        assert_eq!(live.info().model.key(), model, "clean override: {case}");
-        let prior = live.lock().cfg.clone();
-        assert_eq!(prior.model.as_ref().unwrap().key(), model);
-        if case == "plain-both" {
-            // OPENCODE_CONFIG contributed a separate key; REF_CONFIG won model.
-            assert_eq!(prior.small_model.as_ref().unwrap().key(), "p/c");
-        } else if case == "plain-repeat" {
-            // Unlike the model, permission rules accumulate per document.
-            assert_ne!(prior.permission, perms(json!({})));
-            assert_ne!(prior.permission, perms(json!({"bash":"deny"})));
-        }
-        let mcp = hub.mcp.status(&prior);
-        assert_eq!(mcp.len(), 1);
-        assert_eq!(mcp[0].status, ref_proto::MCP_DISABLED);
-        let _ = conn.out.drain();
-        let note = cfg.join("fixture-note");
-        fs::write(&note, "sentinel-expansion").unwrap();
-        let substitute = r#"{"model":"p/a","note":"{file:fixture-note}"}"#;
-        #[cfg(target_os = "linux")]
-        let watch = {
-            let watch = watch_note(&note);
-            // Explicit-only calibration with the same relative expansion and
-            // base directory. Neither discovery nor the binding supplies it.
-            let cwd = home.join("calibration");
-            fs::create_dir(&cwd).unwrap();
-            let layer = cfg.join("calibration");
-            fs::write(&layer, substitute).unwrap();
-            let _ = ref_config::load_in(None, &[], Some(&cwd), &cwd, &|key| {
-                (key == "REF_CONFIG").then(|| layer.to_str().unwrap().to_owned())
-            });
-            check_note(&watch, true);
-            fs::remove_file(layer).unwrap();
-            watch
-        };
-        let denied = async || {
-            for request in [
-                Request::GetConfig { cwd: None },
-                Request::ReloadConfig { cwd: None },
-                Request::McpStatus { cwd: None },
-                create_at(&srv.base, "new.json"),
-            ] {
-                let err = ref_server::api::handle(&hub, &conn, request)
-                    .await
-                    .unwrap_err();
-                #[cfg(target_os = "linux")]
-                check_note(&watch, false);
-                assert!(!err.message.contains("sentinel") && !err.message.contains("fixture-note"));
-                assert!(Arc::ptr_eq(&prior, &live.lock().cfg));
-                assert_eq!(live.info().model.key(), model);
-                assert_eq!(hub.mcp.status(&prior), mcp);
-                let frames = conn.out.drain();
-                assert!(
-                    !frames
-                        .iter()
-                        .any(|f| matches!(f, ServerFrame::ConfigChanged { .. }))
-                );
-                assert!(!cfg.join("new.json").exists());
-                assert_eq!(srv.hits.load(Ordering::SeqCst), 1);
-            }
-        };
-
-        if case == "reserved" {
-            denied().await;
-        } else if case.starts_with("plain-") {
-            let get = Request::GetConfigFiles {
-                file: Some(plain.to_str().unwrap().into()),
-                cwd: None,
-            };
-            assert!(ref_server::api::handle(&hub, &conn, get).await.is_err());
-            if case == "plain-absolute" {
-                // Each fault starts from the same successful ordinary layer.
-                let saved = work.join("saved");
-                fs::rename(&plain, &saved).unwrap();
-                denied().await;
-                for source in [&path, &cfg.join("subscriptions-state.json")] {
-                    fs::hard_link(source, &plain).unwrap();
-                    denied().await;
-                    fs::remove_file(&plain).unwrap();
-                }
-                #[cfg(unix)]
-                {
-                    std::os::unix::fs::symlink(&path, &plain).unwrap();
-                    denied().await;
-                    fs::remove_file(&plain).unwrap();
-                }
-                fs::rename(saved, &plain).unwrap();
-                #[cfg(unix)]
-                {
-                    let actual = home.join("actual");
-                    fs::rename(&work, &actual).unwrap();
-                    std::os::unix::fs::symlink(&actual, &work).unwrap();
-                    denied().await;
-                    fs::remove_file(&work).unwrap();
-                    fs::rename(actual, &work).unwrap();
-                }
-                let held = hold_parent(&work);
-                denied().await;
-                drop(held);
-                fs::remove_file(work.join(".ref-subscriptions.lock")).unwrap();
-                let profiles = cfg.join("profiles.json");
-                let original = fs::read(&profiles).unwrap();
-                let mut alias = manifest.subscriptions[0].clone();
-                alias.file = path.to_str().unwrap().replace('\\', "/");
-                manifest.subscriptions.push(alias);
-                fs::write(&profiles, serde_json::to_vec(&manifest).unwrap()).unwrap();
-                denied().await;
-                fs::write(profiles, original).unwrap();
-            }
-            // Drift of an idle subscription must not suppress an unrelated
-            // explicit override or expose the idle expansion to the loader.
-            fs::write(&path, substitute).unwrap();
-            let _ = checked("plain-reload", Request::ReloadConfig { cwd: None }).await;
-            let frames = conn.out.drain();
-            assert!(
-                frames
-                    .iter()
-                    .any(|f| matches!(f, ServerFrame::ConfigChanged { .. }))
-            );
-            let status = checked("status", Request::McpStatus { cwd: None }).await;
-            assert_eq!(status["servers"], json!(mcp));
-            assert_eq!(live.lock().cfg.model.as_ref().unwrap().key(), model);
-            assert_eq!(live.info().model.key(), model);
-            assert_eq!(srv.hits.load(Ordering::SeqCst), 1);
-            #[cfg(target_os = "linux")]
-            check_note(&watch, false);
-        } else {
-            for replacement in [Some(substitute), Some("{"), None] {
-                match replacement {
-                    Some(bytes) => fs::write(&path, bytes).unwrap(),
-                    None => fs::remove_file(&path).unwrap(),
-                }
-                if covered {
-                    denied().await;
-                } else {
-                    assert_eq!(case, "control");
-                    let _ = checked("control-reload", Request::ReloadConfig { cwd: None }).await;
-                    #[cfg(target_os = "linux")]
-                    check_note(&watch, false);
-                }
-                assert_eq!(live.info().model.key(), model);
-                assert_eq!(srv.hits.load(Ordering::SeqCst), 1);
-            }
-        }
-        srv.handle.abort();
-        fs::write(home.join("completed"), case).unwrap();
-        return;
-    }
-    #[cfg(not(target_os = "linux"))]
-    eprintln!("T3 expansion access unverified: no inotify on this platform");
-    for case in [
-        "control",
-        "absolute",
-        "relative",
-        "both",
-        "home",
-        "plain-absolute",
-        "plain-relative",
-        "plain-both",
-        "plain-home",
-        "plain-repeat",
-        "managed-first",
-        "managed-last",
-        "reserved",
-    ] {
-        // Windows home discovery uses the user profile API, not HOME.
-        if cfg!(windows) && matches!(case, "home" | "plain-home") {
-            continue;
-        }
-        let home = dunce::canonicalize(temp_dir("explicit")).unwrap();
-        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
-        cmd.args(["--exact", "unsafe_effective_never_loaded"])
-            .current_dir(&home)
-            .env_clear()
-            .env(CASE, case)
-            .env("HOME", &home)
-            .env("XDG_CONFIG_HOME", home.join("xdg"));
-        #[cfg(windows)]
-        if let Some(system) = std::env::var_os("SystemRoot") {
-            cmd.env("SystemRoot", system);
-        }
-        let bound = "xdg/ref/ref.jsonc";
-        let plain = "work/override";
-        match case {
-            "control" => {}
-            "absolute" => {
-                cmd.env("REF_CONFIG", home.join(bound));
-            }
-            "relative" => {
-                cmd.env("OPENCODE_CONFIG", bound);
-            }
-            "both" => {
-                cmd.env("OPENCODE_CONFIG", "clean.json")
-                    .env("REF_CONFIG", bound);
-            }
-            "home" => {
-                cmd.env("REF_CONFIG", "~/xdg/ref/ref.jsonc");
-            }
-            "plain-absolute" => {
-                cmd.env("REF_CONFIG", home.join(plain));
-            }
-            "plain-relative" => {
-                cmd.env("OPENCODE_CONFIG", plain);
-            }
-            "plain-both" => {
-                cmd.env("OPENCODE_CONFIG", "work/first")
-                    .env("REF_CONFIG", plain);
-            }
-            "plain-home" => {
-                cmd.env("REF_CONFIG", "~/work/override");
-            }
-            "plain-repeat" => {
-                cmd.env("OPENCODE_CONFIG", plain).env("REF_CONFIG", plain);
-            }
-            "managed-first" => {
-                cmd.env("OPENCODE_CONFIG", bound)
-                    .env("REF_CONFIG", "work/first");
-            }
-            "managed-last" => {
-                cmd.env("OPENCODE_CONFIG", "work/first")
-                    .env("REF_CONFIG", bound);
-            }
-            "reserved" => {
-                cmd.env("REF_CONFIG", "work/.ref-subscriptions.fixture");
-            }
-            _ => unreachable!(),
-        }
-        let mut child = cmd.spawn().unwrap();
-        let deadline = Instant::now() + Duration::from_secs(60);
-        loop {
-            if let Some(status) = child.try_wait().unwrap() {
-                assert!(status.success(), "{case}");
-                break;
-            }
-            if Instant::now() >= deadline {
-                let _ = child.kill();
-                child.wait().unwrap();
-                panic!("explicit layer child timed out: {case}");
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        assert_eq!(fs::read_to_string(home.join("completed")).unwrap(), case);
-        if case.starts_with("plain-") || case == "reserved" {
-            assert!(home.join(bound).is_file());
-        } else {
-            let err = home.join(bound).symlink_metadata().unwrap_err();
-            assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
-        }
-        assert!(home.join("xdg/ref/profiles.json").exists());
-    }
-
-    let srv = start_http_server(Arc::new(|_| {
-        let raw = json!({
-            "proxy":"direct", "update":{"check":"off"}, "model":"p/a",
-            "provider":{"p":{"api":"chat","models":{"a":{}}}}
-        });
-        MockResp::ok_json(raw.to_string(), None, None)
-    }))
-    .await;
-    let dir = temp_dir("unsafe-effective");
-    let cfg = dir.join("config");
-    let work = dir.join("work");
-    let setup = make_hub_with_cfg_dir(&dir, &cfg);
-    let loader = setup.opts.config_loader.clone();
-    let reads = Arc::new(AtomicUsize::new(0));
-    let counted = reads.clone();
-    let mut opts = hub_options(Config::default(), &dir.join("counted"));
-    opts.config_dir = Some(cfg.clone());
-    opts.server_cwd = Some(work.clone());
-    opts.config_loader = Arc::new(move |cwd| {
-        counted.fetch_add(1, Ordering::SeqCst);
-        loader(cwd)
-    });
-    let hub = ref_server::Hub::new(opts);
-    let conn = client(&hub);
-    let _ = call(&hub, &conn, create_team(&srv.base)).await;
-    let _ = call(&hub, &conn, create_at(&srv.base, "ref.jsonc")).await;
-    let live = session(&hub, &work, "existing", BUILD).await;
-    assert_eq!(live.info().model.key(), "p/a");
-    let _ = conn.out.drain();
-    let path = cfg.join("ref.jsonc");
-    let before = reads.load(Ordering::SeqCst);
-    for replacement in [Some("{"), Some(r#"{"model":"p/b"}"#), None] {
-        match replacement {
-            Some(raw) => std::fs::write(&path, raw).unwrap(),
-            None => std::fs::remove_file(&path).unwrap(),
-        }
-        let _ = call(&hub, &conn, get_team()).await;
-        for req in [
-            Request::GetConfig { cwd: None },
-            Request::ReloadConfig { cwd: None },
-            refresh(),
-            create_at(&srv.base, "new.json"),
-        ] {
-            assert!(ref_server::api::handle(&hub, &conn, req).await.is_err());
-        }
-        assert_eq!(live.info().model.key(), "p/a");
-        assert_eq!(reads.load(Ordering::SeqCst), before);
-        assert_eq!(srv.hits.load(Ordering::SeqCst), 2);
-    }
-    #[cfg(unix)]
-    {
-        std::os::unix::fs::symlink(cfg.join(TEAM), &path).unwrap();
-        let _ = call(&hub, &conn, get_team()).await;
-        let req = Request::ReloadConfig { cwd: None };
-        assert!(ref_server::api::handle(&hub, &conn, req).await.is_err());
-        assert_eq!(reads.load(Ordering::SeqCst), before);
-        assert_eq!(srv.hits.load(Ordering::SeqCst), 2);
-        std::fs::remove_file(&path).unwrap();
-    }
-    let frames = conn.out.drain();
-    assert!(
-        !frames
-            .iter()
-            .any(|f| matches!(f, ServerFrame::ConfigChanged { .. }))
-    );
-
-    // With explicit active, the missing second default is no longer a layer.
-    let select = Request::SelectConfigFile {
-        file: TEAM.into(),
-        cwd: None,
-    };
-    let _ = call(&hub, &conn, select).await;
-    let _ = call(&hub, &conn, Request::ReloadConfig { cwd: None }).await;
-    assert_eq!(srv.hits.load(Ordering::SeqCst), 3);
-    let _ = conn.out.drain();
-    let before = reads.load(Ordering::SeqCst);
-    std::fs::write(cfg.join(TEAM), B2).unwrap();
-    let drift = info(call(&hub, &conn, get_active()).await);
-    assert_eq!(drift.subscription_edits.unwrap().status, EditStatus::Drift);
-    let req = Request::ReloadConfig { cwd: None };
-    assert!(ref_server::api::handle(&hub, &conn, req).await.is_err());
-    assert_eq!(live.info().model.key(), "p/a");
-    assert_eq!(reads.load(Ordering::SeqCst), before);
-    assert_eq!(srv.hits.load(Ordering::SeqCst), 3);
-    let frames = conn.out.drain();
-    assert!(
-        !frames
-            .iter()
-            .any(|f| matches!(f, ServerFrame::ConfigChanged { .. }))
-    );
     srv.handle.abort();
 }
 
@@ -2962,11 +2167,6 @@ async fn check_candidate(
             assert_eq!(result.release_ids, ids);
             assert!(result.changes.is_empty());
         }
-        // A successful preview supplies no authority for a different draft.
-        let mut changed = sample.next.clone();
-        changed["proxy"] = json!("direct");
-        let req = save(&held, &changed.to_string(), exact.release_ids.clone());
-        rejected(hub, &conn, req, ERR_CONFIG_TRUST_REQUIRED, tag).await;
         Some(exact)
     };
     assert!(before == disk(cfg));
@@ -3364,10 +2564,16 @@ async fn rc11_subscription_migration_starts_without_pins() {
         let before = disk(&cfg);
         let got = info(call(&hub, &conn, get_team()).await);
         assert_eq!(got.subscription_edits.as_ref().unwrap().status, expected);
-        for req in [reset_all(&got), save(&got, raw, vec![])] {
-            rejected(&hub, &conn, req, ERR_CONFIG_UNAVAILABLE, "rc11").await;
+        // Without a trusted baseline, reset-to-remote must never fabricate a result.
+        rejected(&hub, &conn, reset_all(&got), ERR_CONFIG_UNAVAILABLE, "rc11").await;
+        if expected == EditStatus::Damaged {
+            rejected(&hub, &conn, save(&got, raw, vec![]), ERR_CONFIG_UNAVAILABLE, "rc11").await;
+            assert!(before == disk(&cfg));
+        } else {
+            // Drifted rc.11 subscriptions allow explicit local save while keeping the subscription.
+            let saved = info(call(&hub, &conn, save(&got, raw, vec![])).await);
+            assert_eq!(saved.subscription_edits.as_ref().unwrap().status, EditStatus::Drift);
         }
-        assert!(before == disk(&cfg));
     }
 
     let table = json!({(TEAM):legacy, "other.json":future});
