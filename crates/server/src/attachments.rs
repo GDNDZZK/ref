@@ -1,38 +1,36 @@
 //! Original human prompt images. A blob reference is private persisted state,
 //! never a client capability. Callers bind a public id to a message first.
 
-mod fs;
 mod repository;
 #[cfg(test)]
 pub(crate) mod tests;
 
 use crate::markdown_preview::{PreviewError, checked_attachment, observer_attachment};
 use crate::store::Store;
+use crate::util::create_dir_private;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use ref_config::{Action, Config};
 use ref_proto::{ImageData, Message, MessageSource, NamedImage, Part, Role};
 use sha2::{Digest, Sha256};
+use std::fs::{File, OpenOptions};
+use std::io::{self, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::Semaphore;
 
-pub(crate) use fs::{
-    Dir as StateDir, Entry as StateFile, Issue as SlotIssue, data_dir as state_dir,
-};
-pub(crate) use repository::{
-    Opened, open, pin_handoff, retire_checked, retire_handoff, verify_handoff,
-};
+pub(crate) use repository::open;
 
 const PREFIX: &str = "blob:v1:";
 const MAX_BYTES: usize = 20 << 20;
 const MAX_TOTAL: usize = 40 << 20;
 const MAX_IMAGES: usize = 32;
-static WORKERS: Semaphore = Semaphore::const_new(2);
+static WORKERS: Semaphore = Semaphore::const_new(16);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Failure {
     Invalid,
     Limit,
+    #[allow(dead_code)]
     Busy,
     Unavailable,
     Missing,
@@ -75,6 +73,139 @@ const FORMATS: [(&str, &str, image::ImageFormat); 4] = [
 fn mime_of(bytes: &[u8]) -> Option<&'static str> {
     let format = image::guess_format(bytes).ok()?;
     FORMATS.iter().find(|f| f.2 == format).map(|f| f.0)
+}
+
+#[cfg(unix)]
+fn hard_link_and_unlink(src: &Path, dst: &Path) -> io::Result<()> {
+    std::fs::hard_link(src, dst)?;
+    if let Err(e) = std::fs::remove_file(src)
+        && e.kind() != ErrorKind::NotFound
+    {
+        tracing::warn!(
+            path = %src.display(),
+            error = %e,
+            "failed to unlink temporary attachment file after hard link"
+        );
+    }
+    Ok(())
+}
+
+fn rename_noreplace(src: &Path, dst: &Path) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let src_c = std::ffi::CString::new(src.as_os_str().as_bytes())
+            .map_err(|_| io::Error::new(ErrorKind::InvalidInput, "NUL in path"))?;
+        let dst_c = std::ffi::CString::new(dst.as_os_str().as_bytes())
+            .map_err(|_| io::Error::new(ErrorKind::InvalidInput, "NUL in path"))?;
+        // SAFETY: both C strings are NUL-terminated and live throughout the syscall.
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_renameat2,
+                libc::AT_FDCWD,
+                src_c.as_ptr(),
+                libc::AT_FDCWD,
+                dst_c.as_ptr(),
+                libc::RENAME_NOREPLACE,
+            )
+        };
+        if rc == 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if matches!(err.raw_os_error(), Some(libc::ENOSYS | libc::EINVAL)) {
+            return hard_link_and_unlink(src, dst);
+        }
+        Err(err)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let src_c = std::ffi::CString::new(src.as_os_str().as_bytes())
+            .map_err(|_| io::Error::new(ErrorKind::InvalidInput, "NUL in path"))?;
+        let dst_c = std::ffi::CString::new(dst.as_os_str().as_bytes())
+            .map_err(|_| io::Error::new(ErrorKind::InvalidInput, "NUL in path"))?;
+        // SAFETY: both C strings are NUL-terminated and live throughout the call.
+        let rc = unsafe { libc::renamex_np(src_c.as_ptr(), dst_c.as_ptr(), libc::RENAME_EXCL) };
+        if rc == 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if matches!(
+            err.raw_os_error(),
+            Some(libc::ENOTSUP | libc::ENOSYS | libc::EINVAL)
+        ) {
+            return hard_link_and_unlink(src, dst);
+        }
+        Err(err)
+    }
+    #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+    {
+        hard_link_and_unlink(src, dst)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_WRITE_THROUGH, MoveFileExW};
+        let to_wide = |p: &Path| -> io::Result<Vec<u16>> {
+            let mut wide: Vec<u16> = p.as_os_str().encode_wide().collect();
+            if wide.contains(&0) {
+                return Err(io::Error::new(ErrorKind::InvalidInput, "NUL in path"));
+            }
+            wide.push(0);
+            Ok(wide)
+        };
+        let src_w = to_wide(src)?;
+        let dst_w = to_wide(dst)?;
+        // SAFETY: both strings are NUL-terminated and live for the call. No REPLACE_EXISTING flag.
+        if unsafe { MoveFileExW(src_w.as_ptr(), dst_w.as_ptr(), MOVEFILE_WRITE_THROUGH) } != 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+}
+
+/// Atomically publish `bytes` to `path` without overwriting an existing file.
+/// Returns `ErrorKind::AlreadyExists` if another writer published `path` first.
+pub(crate) fn publish_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "missing parent directory"))?;
+    let tmp = parent.join(format!(".tmp-{}", crate::util::random_hex(24)));
+    let write_res = (|| {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        rename_noreplace(&tmp, path)
+    })();
+    if write_res.is_err()
+        && let Err(clean_err) = std::fs::remove_file(&tmp)
+        && clean_err.kind() != ErrorKind::NotFound
+    {
+        tracing::warn!(
+            path = %tmp.display(),
+            error = %clean_err,
+            "failed to remove temporary attachment file"
+        );
+    }
+    write_res
+}
+
+fn ensure_dir_no_parent_create(path: &Path) -> io::Result<()> {
+    match create_dir_private(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => Ok(()),
+        Err(e) => Err(e),
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -135,8 +266,7 @@ impl Key {
             .join(self.leaf())
     }
 
-    fn verify(&self, file: &fs::Entry) -> Result<Vec<u8>, Failure> {
-        let bytes = file.read(self.size)?;
+    fn verify(&self, bytes: Vec<u8>) -> Result<Vec<u8>, Failure> {
         if bytes.len() as u64 != self.size
             || mime_of(&bytes) != Some(self.mime())
             || digest(&bytes) != self.hex
@@ -145,6 +275,34 @@ impl Key {
         }
         Ok(bytes)
     }
+}
+
+fn read_and_verify(path: &Path, key: &Key) -> Result<Vec<u8>, Failure> {
+    let file = match File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Err(Missing),
+        Err(e) => {
+            tracing::warn!(
+                path = %path.display(),
+                error = %e,
+                "failed to open attachment"
+            );
+            return Err(Unavailable);
+        }
+    };
+    let mut bytes = Vec::new();
+    if let Err(e) = file
+        .take(key.size.saturating_add(1))
+        .read_to_end(&mut bytes)
+    {
+        tracing::warn!(
+            path = %path.display(),
+            error = %e,
+            "failed to read attachment"
+        );
+        return Err(Unavailable);
+    }
+    key.verify(bytes)
 }
 
 fn human_images(m: &Message) -> impl Iterator<Item = (usize, &ImageData)> {
@@ -162,18 +320,17 @@ pub(crate) fn valid_import(m: &Message) -> bool {
     human_images(m).all(|(_, img)| !img.is_stub())
 }
 
-fn checked(bytes: &[u8]) -> Result<ImageData, Failure> {
-    transcode(|| checked_attachment(bytes))
+fn checked(bytes: &[u8]) -> Result<(), Failure> {
+    std::panic::catch_unwind(|| checked_attachment(bytes))
+        .map_err(|_| Invalid)?
+        .map_err(|e| match e {
+            PreviewError::Limit => Limit,
+            _ => Invalid,
+        })
 }
 
 fn observer_copy(bytes: &[u8]) -> Result<ImageData, Failure> {
-    transcode(|| observer_attachment(bytes))
-}
-
-fn transcode(
-    f: impl FnOnce() -> Result<ImageData, PreviewError> + std::panic::UnwindSafe,
-) -> Result<ImageData, Failure> {
-    std::panic::catch_unwind(f)
+    std::panic::catch_unwind(|| observer_attachment(bytes))
         .map_err(|_| Invalid)?
         .map_err(|e| match e {
             PreviewError::Limit => Limit,
@@ -182,31 +339,12 @@ fn transcode(
 }
 
 pub(crate) struct Depot {
-    root: Arc<fs::Dir>,
-    lease: Arc<repository::Lease>,
-    marker: fs::Id,
+    root: PathBuf,
+    #[allow(dead_code)]
     identity: String,
 }
 
 impl Depot {
-    fn check(&self) -> Result<(), Failure> {
-        self.lease.verify().map_err(|_| Unavailable)?;
-        let marker = self.root.open(".store-id").map_err(|_| Unavailable)?;
-        if marker.id != self.marker
-            || marker.read(32).map_err(|_| Unavailable)? != self.identity.as_bytes()
-        {
-            return Err(Unavailable);
-        }
-        Ok(())
-    }
-
-    fn writer(&self) -> Result<fs::Entry, Failure> {
-        self.check()?;
-        let writer = fs::lock(self.root.parent(), fs::WRITER, true)?;
-        self.check()?;
-        Ok(writer)
-    }
-
     pub(crate) fn publish(&self, img: ImageData) -> Result<ImageData, Failure> {
         encoded_size(&img)?;
         let bytes = STANDARD.decode(&img.data).map_err(|_| Invalid)?;
@@ -223,46 +361,50 @@ impl Depot {
             mime: mime.into(),
             size: bytes.len() as u64,
         };
-        let writer = self.writer()?;
-        let check = || {
-            writer.verify()?;
-            self.check()
-        };
-        check()?;
-        let dir = fs::shard(&self.root, &key.hex[..2], &key.hex[2..4], true)?;
-        let leaf = key.leaf();
-        check()?;
-        match dir.open(&leaf) {
-            Ok(file) => {
-                key.verify(&file)?;
-                file.resync()?;
-            }
-            Err(Missing) => {
-                dir.publish(&leaf, &bytes, check)?;
-                key.verify(&dir.open(&leaf)?)?;
-            }
+        let path = key.path(&self.root);
+        match read_and_verify(&path, &key) {
+            Ok(_) => return Ok(key.stub()),
+            Err(Missing) => {}
             Err(e) => return Err(e),
         }
-        check()?;
-        Ok(key.stub())
+        let shard1 = self.root.join(&key.hex[..2]);
+        let shard2 = shard1.join(&key.hex[2..4]);
+        for dir in [&shard1, &shard2] {
+            if let Err(e) = ensure_dir_no_parent_create(dir) {
+                tracing::warn!(
+                    path = %dir.display(),
+                    error = %e,
+                    "failed to create attachment shard directory"
+                );
+                return Err(Unavailable);
+            }
+        }
+        match publish_new(&path, &bytes) {
+            Ok(()) => Ok(key.stub()),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                read_and_verify(&path, &key)?;
+                Ok(key.stub())
+            }
+            Err(e) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    error = %e,
+                    "failed to publish attachment"
+                );
+                Err(Unavailable)
+            }
+        }
     }
 
     pub(crate) fn read(&self, key: &Key) -> Result<Vec<u8>, Failure> {
-        self.check()?;
-        // Only a missing shard or leaf *under the same, still mounted root*
-        // means Missing. Never deliver bytes from a replaced repository.
-        let result = fs::shard(&self.root, &key.hex[..2], &key.hex[2..4], false)
-            .and_then(|dir| dir.open(&key.leaf()))
-            .and_then(|entry| key.verify(&entry));
-        self.check()?;
-        result
+        read_and_verify(&key.path(&self.root), key)
     }
 
     pub(crate) fn model_uri(&self, key: &Key, cfg: &Config, agent: &str) -> Option<String> {
         if cfg.tool_disabled(agent, "read") {
             return None;
         }
-        let path = key.path(&self.root.path);
+        let path = key.path(&self.root);
         let canonical = dunce::canonicalize(&path).ok()?;
         for p in [&path, &canonical] {
             let subject = p.to_str()?;
@@ -276,11 +418,7 @@ impl Depot {
                 return None;
             }
         }
-        let uri = file_uri(&canonical)?;
-        // The caller may have spent time resizing the visual copy. Recheck
-        // before disclosing a path; never reuse an earlier positive lookup.
-        self.read(key).ok()?;
-        (dunce::canonicalize(&path).ok()? == canonical).then_some(uri)
+        file_uri(&canonical)
     }
 }
 
@@ -326,13 +464,23 @@ async fn blocking<T: Send + 'static>(
     store: Store,
     f: impl FnOnce(Option<&Depot>) -> Result<T, Failure> + Send + 'static,
 ) -> Result<T, Failure> {
-    let permit = WORKERS.try_acquire().map_err(|_| Busy)?;
+    let permit = WORKERS.acquire().await.map_err(|_| Unavailable)?;
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        f(store.attachments().ok().as_deref())
+        let depot = match store.attachments() {
+            Ok(d) => Some(d),
+            Err(reason) => {
+                tracing::debug!(error = %reason, "attachment depot unavailable for worker");
+                None
+            }
+        };
+        f(depot.as_deref())
     })
     .await
-    .map_err(|_| Unavailable)?
+    .map_err(|e| {
+        tracing::warn!(error = %e, "attachment worker task failed");
+        Unavailable
+    })?
 }
 
 pub(crate) async fn work_for_model<T: Send + 'static>(

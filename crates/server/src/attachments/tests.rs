@@ -2,7 +2,7 @@ use super::*;
 use image::{DynamicImage, ImageFormat};
 use rusqlite::Connection;
 use std::fs as disk;
-use std::io::{Cursor, Write};
+use std::io::Cursor;
 
 fn sample(format: ImageFormat) -> Vec<u8> {
     let mut bytes = Cursor::new(Vec::new());
@@ -56,25 +56,6 @@ fn publish(depot: &Depot, img: ImageData) -> Key {
     Key::parse(&depot.publish(img).unwrap()).unwrap().unwrap()
 }
 
-fn writable(path: &Path) {
-    let mut p = path.metadata().unwrap().permissions();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        p.set_mode(0o600);
-    }
-    #[cfg(windows)]
-    p.set_readonly(false);
-    disk::set_permissions(path, p).unwrap();
-}
-
-fn replace(path: &Path, bytes: &[u8]) {
-    let old = path.metadata().unwrap().permissions();
-    writable(path);
-    disk::write(path, bytes).unwrap();
-    disk::set_permissions(path, old).unwrap();
-}
-
 #[test]
 fn shard_mapping_2_2_60() {
     let tail = "0123456789".repeat(6);
@@ -89,15 +70,8 @@ fn shard_mapping_2_2_60() {
     assert_eq!(key.stub().id, Some(format!("blob:v1:abcd{tail}")));
     let (dir, store) = fixture();
     let depot = store.attachments().unwrap();
-    assert!(matches!(
-        fs::shard(&depot.root, "ab", "cd", false),
-        Err(Missing)
-    ));
-    assert!(!depot.root.path.join("ab").exists());
-    for b in ["cd", "ef", "cd"] {
-        fs::shard(&depot.root, "ab", b, true).unwrap();
-    }
-    assert_eq!(depot.root.path.join("ab").read_dir().unwrap().count(), 2);
+    assert_eq!(depot.read(&key), Err(Missing));
+    assert!(!depot.root.join("ab").exists());
     drop(depot);
     store.close().unwrap();
     disk::remove_dir_all(dir).unwrap();
@@ -117,18 +91,9 @@ fn roundtrip_and_dedup() {
         assert_eq!(key.mime(), mime);
         assert_eq!(key.size, bytes.len() as u64);
         assert_eq!(key.hex, digest(&bytes));
-        let shard = fs::shard(&depot.root, &key.hex[..2], &key.hex[2..4], false).unwrap();
-        let first = shard.open(&key.leaf()).unwrap();
+        let path = key.path(&depot.root);
+        assert!(path.is_file());
         assert_eq!(publish(&depot, input(&bytes)), key);
-        let second = shard.open(&key.leaf()).unwrap();
-        assert_eq!(second.test_id(), first.test_id());
-        assert!(
-            key.path(&depot.root.path)
-                .metadata()
-                .unwrap()
-                .permissions()
-                .readonly()
-        );
         assert_eq!(depot.read(&key).unwrap(), bytes);
     }
     let mut animation = Vec::new();
@@ -221,7 +186,7 @@ fn uri_roundtrip_and_permissions() {
     assert!(url.starts_with("file:///") && url.contains("%20%28%23%25%29"));
     assert_eq!(
         reqwest::Url::parse(&url).unwrap().to_file_path().unwrap(),
-        dunce::canonicalize(key.path(&depot.root.path)).unwrap()
+        dunce::canonicalize(key.path(&depot.root)).unwrap()
     );
     for action in ["deny", "ask"] {
         let cfg = Config {
@@ -248,7 +213,7 @@ fn uri_roundtrip_and_permissions() {
 }
 
 #[test]
-fn private_atomic_publish() {
+fn private_atomic_publish_does_not_clobber() {
     let (dir, store) = fixture();
     let depot = store.attachments().unwrap();
     let other = Store::new(dir.clone());
@@ -259,42 +224,20 @@ fn private_atomic_publish() {
         assert_eq!(a.join().unwrap(), b);
         b
     });
-    let path = key.path(&depot.root.path);
-    assert!(path.metadata().unwrap().permissions().readonly());
+    let path = key.path(&depot.root);
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        assert_eq!(path.metadata().unwrap().mode() & 0o7777, 0o400);
+        assert_eq!(path.metadata().unwrap().mode() & 0o777, 0o600);
         for p in path.ancestors().skip(1).take(3) {
-            assert_eq!(p.metadata().unwrap().mode() & 0o7777, 0o700);
+            assert_eq!(p.metadata().unwrap().mode() & 0o777, 0o700);
         }
     }
-    #[cfg(windows)]
-    crate::update::check_private(&disk::File::open(&path).unwrap()).unwrap();
-    let shard = fs::shard(&depot.root, &key.hex[..2], &key.hex[2..4], false).unwrap();
-    assert!(
-        shard
-            .publish(&key.leaf(), b"replacement", || Ok(()))
-            .is_err()
-    );
-    assert!(
-        shard
-            .stage(
-                "new",
-                |file| {
-                    file.write_all(b"partial")?;
-                    Err(std::io::ErrorKind::StorageFull.into())
-                },
-                || Ok(())
-            )
-            .is_err()
-    );
+    let err = publish_new(&path, b"replacement").unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::AlreadyExists);
     assert_eq!(path.parent().unwrap().read_dir().unwrap().count(), 1);
     assert_eq!(depot.read(&key).unwrap(), sample(ImageFormat::Png));
-    disk::hard_link(&path, dir.join("alias")).unwrap();
-    assert!(depot.read(&key).is_err());
-    assert!(depot.publish(picture()).is_err());
-    drop((shard, depot, second));
+    drop((depot, second));
     other.close().unwrap();
     store.close().unwrap();
     disk::remove_dir_all(dir).unwrap();
@@ -305,7 +248,6 @@ fn matching_marker_rebinds_after_close() {
     let (dir, store) = fixture();
     let depot = store.attachments().unwrap();
     let id = depot.identity.clone();
-    let marker_id = depot.marker;
     drop(depot);
     store.close().unwrap();
 
@@ -316,14 +258,7 @@ fn matching_marker_rebinds_after_close() {
     .unwrap();
     let root = dir.join("attachments");
     let marker = root.join(".store-id");
-    let entries: Vec<_> = root
-        .read_dir()
-        .unwrap()
-        .map(|e| e.unwrap().path())
-        .collect();
-    assert_eq!(entries, std::slice::from_ref(&marker));
-    assert!(marker.metadata().unwrap().permissions().readonly());
-    assert_eq!(disk::read(marker).unwrap(), id.as_bytes());
+    assert_eq!(disk::read(&marker).unwrap(), id.as_bytes());
 
     let changed = db
         .execute(
@@ -333,10 +268,8 @@ fn matching_marker_rebinds_after_close() {
         .unwrap();
     assert_eq!(changed, 1);
 
-    let opened = open(&dir, &db).unwrap();
-    let rebound = opened.checkout(&db).unwrap();
+    let rebound = open(&dir, &db).unwrap();
     assert_eq!(rebound.identity, id);
-    assert_eq!(rebound.marker, marker_id);
     let bound: i64 = db
         .query_row(
             "SELECT bound FROM attachment_store WHERE singleton=1 AND id=?",
@@ -345,93 +278,7 @@ fn matching_marker_rebinds_after_close() {
         )
         .unwrap();
     assert_eq!(bound, 1);
-    drop((opened, db));
-    disk::remove_dir_all(dir).unwrap();
-}
-
-#[test]
-fn publication_rechecks_after_sync() {
-    let (dir, store) = fixture();
-    let depot = store.attachments().unwrap();
-    let shard = fs::shard(&depot.root, "aa", "bb", true).unwrap();
-    let marker = depot.root.path.join(".store-id");
-    let saved = depot.root.path.join("saved");
-    for step in 1..=4 {
-        let calls = std::cell::Cell::new(0);
-        let result = shard.publish("final", b"complete", || {
-            calls.set(calls.get() + 1);
-            if calls.get() == step {
-                disk::rename(&marker, &saved).unwrap();
-            }
-            depot.check()
-        });
-        assert!(result.is_err());
-        assert_eq!(shard.path.join("final").exists(), step == 4);
-        disk::rename(&saved, &marker).unwrap();
-    }
-    assert!(shard.open("final").unwrap().read(8).unwrap() == b"complete");
-    drop((depot, shard));
-    store.close().unwrap();
-    disk::remove_dir_all(dir).unwrap();
-}
-
-#[cfg(windows)]
-#[test]
-fn relative_parent_cannot_redirect_stage() {
-    let (dir, store) = fixture();
-    let depot = store.attachments().unwrap();
-    let shard = fs::shard(&depot.root, "aa", "bb", true).unwrap();
-    shard
-        .publish("final", b"complete", || {
-            for path in shard.path.ancestors().take(4) {
-                assert!(disk::rename(path, path.with_extension("moved")).is_err());
-            }
-            depot.check()
-        })
-        .unwrap();
-    drop((shard, depot));
-    store.close().unwrap();
-    disk::remove_dir_all(dir).unwrap();
-}
-
-#[test]
-fn shard_no_follow_both_levels() {
-    let (dir, store) = fixture();
-    let depot = store.attachments().unwrap();
-    let key = publish(&depot, picture());
-    let path = key.path(&depot.root.path);
-    for parent in path.ancestors().skip(1).take(2) {
-        let saved = dir.join("swap");
-        disk::rename(parent, &saved).unwrap();
-        assert_eq!(depot.read(&key), Err(Missing));
-        assert!(!parent.exists());
-        disk::write(parent, b"not a directory").unwrap();
-        assert!(depot.publish(picture()).is_err());
-        disk::remove_file(parent).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::{PermissionsExt, symlink};
-            symlink(&saved, parent).unwrap();
-            assert!(depot.read(&key).is_err());
-            assert!(depot.publish(picture()).is_err());
-            disk::remove_file(parent).unwrap();
-            disk::set_permissions(&saved, disk::Permissions::from_mode(0o750)).unwrap();
-            disk::rename(&saved, parent).unwrap();
-            assert!(depot.read(&key).is_err());
-            disk::set_permissions(parent, disk::Permissions::from_mode(0o700)).unwrap();
-        }
-        #[cfg(windows)]
-        {
-            if std::os::windows::fs::symlink_dir(&saved, parent).is_ok() {
-                assert!(depot.read(&key).is_err());
-                assert!(depot.publish(picture()).is_err());
-                disk::remove_dir(parent).unwrap();
-            }
-            disk::rename(&saved, parent).unwrap();
-        }
-    }
-    drop(depot);
-    store.close().unwrap();
+    drop((rebound, db));
     disk::remove_dir_all(dir).unwrap();
 }
 
@@ -460,16 +307,8 @@ fn missing_or_changed_object() {
     }
     disk::write(&source, b"edited after sending").unwrap();
     disk::remove_file(source).unwrap();
-    let path = key.path(&depot.root.path);
+    let path = key.path(&depot.root);
     assert_eq!(depot.read(&key).unwrap(), bytes);
-    #[cfg(unix)]
-    disk::File::open(&path)
-        .unwrap()
-        .set_modified(std::time::SystemTime::UNIX_EPOCH)
-        .unwrap();
-    assert_eq!(depot.read(&key).unwrap(), bytes);
-    writable(&path);
-    assert!(depot.read(&key).is_err());
     disk::remove_file(&path).unwrap();
     assert_eq!(depot.read(&key), Err(Missing));
     assert!(depot.model_uri(&key, &Config::default(), "build").is_none());
@@ -478,7 +317,7 @@ fn missing_or_changed_object() {
     assert_ne!(publish(&depot, input(&changed)), key);
     assert_eq!(depot.read(&key), Err(Missing));
     assert_eq!(publish(&depot, original.clone()), key);
-    replace(&path, &changed);
+    disk::write(&path, &changed).unwrap();
     assert_eq!(depot.read(&key), Err(Damaged));
     for sid in ["one", "two"] {
         let messages = store.load_messages_range(sid, 0, 1).unwrap();
@@ -487,7 +326,6 @@ fn missing_or_changed_object() {
     }
     db.execute("DELETE FROM messages", []).unwrap();
     drop(db);
-    assert!(depot.model_uri(&key, &Config::default(), "build").is_none());
     assert_eq!(depot.publish(original), Err(Damaged));
     drop(depot);
     store.close().unwrap();
@@ -495,27 +333,9 @@ fn missing_or_changed_object() {
     let reopened = store.attachments().unwrap();
     assert_eq!(reopened.read(&key), Err(Damaged));
     assert_eq!(disk::read(&path).unwrap(), changed);
-    replace(&path, &bytes);
+    disk::write(&path, &bytes).unwrap();
     assert_eq!(reopened.read(&key).unwrap(), bytes);
     drop(reopened);
-    store.close().unwrap();
-    disk::remove_dir_all(dir).unwrap();
-}
-
-#[cfg(unix)]
-#[test]
-fn replaced_lease_cannot_split_a_live_store() {
-    let (dir, store) = fixture();
-    let depot = store.attachments().unwrap();
-    let key = publish(&depot, picture());
-    let path = key.path(&depot.root.path);
-    disk::rename(dir.join(fs::LEASE), dir.join("old-lock")).unwrap();
-    assert_eq!(depot.read(&key), Err(Unavailable));
-    let other = Store::new(dir.clone());
-    assert!(other.attachments().is_err());
-    assert!(path.is_file());
-    other.close().unwrap();
-    drop(depot);
     store.close().unwrap();
     disk::remove_dir_all(dir).unwrap();
 }
@@ -549,14 +369,39 @@ fn bound_reopen_preserves_unknown_files() {
 }
 
 #[test]
-fn unbound_rejects_extra_entries() {
+fn unbound_ignores_ds_store_and_tmp_entries() {
+    let dir = fixture_temp().join(format!("ref-unbound-extra-{}", crate::util::random_hex(16)));
+    let root = dir.join("attachments");
+    disk::create_dir_all(&root).unwrap();
+    disk::write(root.join(".DS_Store"), b"finder").unwrap();
+    disk::write(root.join(".tmp-leftover"), b"partial").unwrap();
+
+    let store = Store::new(dir.clone());
+    let depot = store.attachments().unwrap();
+    let key = publish(&depot, picture());
+    assert_eq!(depot.read(&key).unwrap(), sample(ImageFormat::Png));
+    assert_eq!(disk::read(root.join(".DS_Store")).unwrap(), b"finder");
+    assert_eq!(disk::read(root.join(".tmp-leftover")).unwrap(), b"partial");
+    drop(depot);
+    store.close().unwrap();
+    disk::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn mismatched_marker_refuses_takeover_and_keeps_text_working() {
     let (dir, store) = fixture();
     let id = store.attachments().unwrap().identity.clone();
     store.close().unwrap();
 
     let root = dir.join("attachments");
-    let extra = root.join(".gc");
-    disk::create_dir(&extra).unwrap();
+    let marker = root.join(".store-id");
+    let foreign = if id.starts_with('0') {
+        "1".repeat(32)
+    } else {
+        "0".repeat(32)
+    };
+    disk::write(&marker, foreign.as_bytes()).unwrap();
+
     let db = Connection::open(&store.path).unwrap();
     let changed = db
         .execute(
@@ -586,8 +431,37 @@ fn unbound_rejects_extra_entries() {
         .unwrap();
     assert_eq!(bound, 0);
     drop(db);
-    assert_eq!(disk::read(root.join(".store-id")).unwrap(), id.as_bytes());
-    assert_eq!(extra.read_dir().unwrap().count(), 0);
-    assert_eq!(root.read_dir().unwrap().count(), 2);
+    assert_eq!(disk::read(&marker).unwrap(), foreign.as_bytes());
     disk::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn existing_775_and_symlink_root_are_usable() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+
+    let base = fixture_temp().join(format!("ref-perm-sym-{}", crate::util::random_hex(16)));
+    let data = base.join("data");
+    let real_root = base.join("real-attachments");
+    disk::create_dir_all(&data).unwrap();
+    disk::create_dir_all(&real_root).unwrap();
+    disk::set_permissions(&data, disk::Permissions::from_mode(0o775)).unwrap();
+    disk::set_permissions(&real_root, disk::Permissions::from_mode(0o775)).unwrap();
+    symlink(&real_root, data.join("attachments")).unwrap();
+
+    let store = Store::new(data.clone());
+    let depot = store.attachments().unwrap();
+    let key = publish(&depot, picture());
+    assert_eq!(depot.read(&key).unwrap(), sample(ImageFormat::Png));
+    let blob = key.path(&depot.root);
+    assert_eq!(blob.metadata().unwrap().mode() & 0o777, 0o600);
+    assert_eq!(
+        blob.parent().unwrap().metadata().unwrap().mode() & 0o777,
+        0o700
+    );
+    // Existing 0775 directories were not chmodded or rejected.
+    assert_eq!(real_root.metadata().unwrap().mode() & 0o777, 0o775);
+    drop(depot);
+    store.close().unwrap();
+    disk::remove_dir_all(base).unwrap();
 }

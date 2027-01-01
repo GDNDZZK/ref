@@ -68,7 +68,7 @@ impl Write for Output {
     }
 }
 
-fn jpeg(bytes: &[u8], output: &mut Output) -> Result<()> {
+fn decode_jpeg(bytes: &[u8]) -> Result<DynamicImage> {
     use image::metadata::Orientation;
     use zune_jpeg::zune_core::bytestream::ZCursor;
     use zune_jpeg::zune_core::colorspace::ColorSpace;
@@ -104,7 +104,11 @@ fn jpeg(bytes: &[u8], output: &mut Output) -> Result<()> {
     {
         image.apply_orientation(orientation);
     }
-    image
+    Ok(image)
+}
+
+fn jpeg(bytes: &[u8], output: &mut Output) -> Result<()> {
+    decode_jpeg(bytes)?
         .write_with_encoder(JpegEncoder::new_with_quality(output, 92))
         .map_err(image_error)
 }
@@ -460,6 +464,68 @@ pub(super) fn decode_preview(bytes: &[u8], gui: bool) -> Result<ImageData> {
 
 pub(super) fn decode_observer(bytes: &[u8]) -> Result<ImageData> {
     decode(bytes, OutputMode::Observer)
+}
+
+pub(super) fn validate_image(bytes: &[u8]) -> Result<()> {
+    if bytes.len() > MAX_BYTES {
+        return Err(Limit);
+    }
+    let input = Cursor::new(bytes);
+    match ref_tools::image_mime(bytes) {
+        Some("image/gif") => {
+            let mut options = gif::DecodeOptions::new();
+            options.check_frame_consistency(true);
+            options.check_lzw_end_code(true);
+            let mut decoder = options.read_info(bytes).map_err(|_| InvalidImage)?;
+            let (w, h) = (decoder.width(), decoder.height());
+            let cost = raster(w.into(), h.into())? + FRAME_OVERHEAD;
+            let mut work = 0;
+            while decoder.read_next_frame().map_err(|_| InvalidImage)?.is_some() {
+                work += cost;
+                if work > ANIMATION_WORK {
+                    return Err(Limit);
+                }
+            }
+            if work == 0 {
+                return Err(InvalidImage);
+            }
+            Ok(())
+        }
+        Some("image/jpeg") => {
+            let _ = decode_jpeg(bytes)?;
+            Ok(())
+        }
+        Some("image/png") => {
+            if !bytes.ends_with(b"\0\0\0\0IEND\xaeB`\x82") {
+                return Err(InvalidImage);
+            }
+            let mut decoder = PngDecoder::with_limits(input, limits()).map_err(image_error)?;
+            check(&mut decoder)?;
+            if !decoder.is_apng().map_err(image_error)? {
+                let _ = decoder.orientation().map_err(image_error)?;
+                let _ = DynamicImage::from_decoder(decoder).map_err(image_error)?;
+                return Ok(());
+            }
+            let cost = animation_raster(&decoder)?;
+            let decoder = decoder.apng().map_err(image_error)?;
+            animation(decoder, cost)?;
+            Ok(())
+        }
+        Some("image/webp") => {
+            webp::preflight(bytes)?;
+            let mut decoder = WebPDecoder::new(input).map_err(image_error)?;
+            check(&mut decoder)?;
+            if !decoder.has_animation() {
+                let _ = decoder.orientation().map_err(image_error)?;
+                let _ = DynamicImage::from_decoder(decoder).map_err(image_error)?;
+                return Ok(());
+            }
+            let cost = animation_raster(&decoder)?;
+            animation(decoder, cost)?;
+            Ok(())
+        }
+        _ => Err(InvalidImage),
+    }
 }
 
 fn decode(bytes: &[u8], mode: OutputMode) -> Result<ImageData> {

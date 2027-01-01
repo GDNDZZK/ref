@@ -55,9 +55,9 @@ impl From<PreviewError> for ApiError {
     }
 }
 
-/// Pure byte validation/transcoding, under the attachment worker budget.
-pub(crate) fn checked_attachment(bytes: &[u8]) -> Result<ImageData> {
-    decode::decode_preview(bytes, false)
+/// Pure byte validation without re-encoding or base64 output, under the attachment worker budget.
+pub(crate) fn checked_attachment(bytes: &[u8]) -> Result<()> {
+    decode::validate_image(bytes)
 }
 
 pub(crate) fn observer_attachment(bytes: &[u8]) -> Result<ImageData> {
