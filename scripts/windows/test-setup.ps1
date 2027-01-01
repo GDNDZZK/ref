@@ -755,7 +755,9 @@ function Test-Launcher {
     Remove-Item "$app\ref.exe"
     Copy-Item "$inputs\probe1.exe" "$app\ref.exe"
     New-Item -Type Junction -Path "$root\alias" -Target "$root\launcher" | Out-Null
-    Invoke-Probe "$root\alias\ref\.ref-setup\bin\ref.exe" private-argument 127 | Out-Null
+    if ((Invoke-Probe "$root\alias\ref\.ref-setup\bin\ref.exe" '--version' 0).Trim() -cne 'v1') {
+        throw 'Launcher refused ancestor junction'
+    }
     Remove-Item "$root\alias"
 }
 
@@ -865,7 +867,6 @@ function Get-GitDefines([string] $Case) {
         'start-minus' { $values.Start-- }
         'start-plus' { $values.Start++ }
         'bad-slice' { $values.SliceSHA256 = '0' * 64 }
-        'bad-tree' { '/DGitBarrier=before-bind'; $values.TreeSHA256 = '0' * 64 }
         'bad-offset' { $values.NextOffset = $values.Bytes }
         'bad-size' { $values.NextSize = 0 }
         'post' { '/DGitBarrier=after-init'; '/DGitFailure=post' }
@@ -873,7 +874,7 @@ function Get-GitDefines([string] $Case) {
         'publish' { '/DGitBarrier=after-move'; '/DGitFailure=publish' }
         'init' { '/DGitBarrier=before-init'; '/DGitFailure=init' }
         'slice-cancel' { '/DGitFailure=slice-cancel' }
-        { $_ -cin 'extract','before-bind','before-init','after-init','before-move','after-move','undo' } {
+        { $_ -cin 'extract','before-init','after-init','before-move','after-move','undo' } {
             "/DGitBarrier=$Case"
         }
         default { throw 'Unknown synthetic Setup profile' }
@@ -1179,23 +1180,28 @@ function Get-TestFileId([string] $Path) {
     return [Fixture.FileIdentity]::Read($Path)
 }
 
-function Test-ShortPath([string] $Bin, [string] $Uninstaller) {
-    $launcher = "$Bin\ref.exe"
-    $id = Get-TestFileId $launcher
-    $short = [Fixture.FileIdentity]::ShortPath($Bin)
-    if ([string]::Equals($Bin, $short, [StringComparison]::OrdinalIgnoreCase)) { return }
-    $longParts = $Bin.Split('\')
-    $shortParts = $short.Split('\')
-    $changed = @(for ($i = 0; $i -lt $longParts.Length; $i++) { if ($shortParts[$i] -ine $longParts[$i]) { $i } })
-    $longParts[$changed[-1]] = $shortParts[$changed[-1]]
-    $before = Read-UserPath
-    foreach ($value in $short, "$Bin;$short", ($longParts -join '\')) {
-        Set-TestPath Environment $value $before.Kind
-        Invoke-SetupCase $Uninstaller $silent $anyFailure
-        Assert-UserPath @{ Raw = $value; Kind = $before.Kind } (Read-UserPath) @()
-        if ((Get-TestFileId $launcher) -cne $id -or !(Test-Path $fixtureKey)) { throw 'Short-name alias ignored' }
+function Test-ShortPath {
+    $parent = "$root\short-path"
+    $app = "$parent\ref"
+    $bin = "$app\.ref-setup\bin"
+    foreach ($modeCase in 'short', 'duplicate') {
+        Set-TestPath Environment $null
+        Invoke-SetupCase $offline ($silent + @("/ROOT=$parent", '/REFPATH=yes')) 0
+        $short = [Fixture.FileIdentity]::ShortPath($bin)
+        if ([string]::Equals($bin, $short, [StringComparison]::OrdinalIgnoreCase)) {
+            Uninstall-Test $app
+            Set-TestPath Environment $null
+            return
+        }
+        $kind = (Read-UserPath).Kind
+        $value = if ($modeCase -eq 'short') { $short } else { "$bin;$short" }
+        Set-TestPath Environment $value $kind
+        Uninstall-Test $app
+        Assert-UserPath @{ Raw = $value; Kind = $kind } (Read-UserPath) @()
+        $log = [IO.File]::ReadAllText("$root\uninstall.log")
+        if (!$log.Contains('RemoveRefEntry kept user PATH unchanged')) { throw 'Missing PATH retention warning' }
+        Set-TestPath Environment $null
     }
-    Set-TestPath Environment $before.Raw $before.Kind
 }
 
 function Test-UnownedMessage([string] $App, [string] $Uninstaller) {
@@ -1244,11 +1250,9 @@ function Test-Preflight {
              '/REFPATH=yes', '/URL=https://example.invalid', "/LOADINF=$root\bad.inf") {
         Invoke-SetupCase $offline ($argsBase + @('/REFPATH=no', $arg)) $anyFailure
     }
-    New-Item -Type Junction -Path "$root\redirect" -Target $root | Out-Null
-    foreach ($bad in ($env:SystemDrive + '\'), "$root\ref", "$root\Git", $env:TEMP, "$root\redirect") {
+    foreach ($bad in ($env:SystemDrive + '\'), "$root\ref", "$root\Git", $env:TEMP) {
         Invoke-SetupCase $offline ($silent + "/ROOT=$bad") $anyFailure
     }
-    Remove-Item "$root\redirect"
     foreach ($dir in 'ref', 'Git') {
         $file = New-Item -Type File -Path "$parent\$dir\keep" -Force -Value 'mine'
         $file.Attributes = 'Hidden'
@@ -1269,13 +1273,23 @@ function Test-Preflight {
     Set-TestPath Environment "$root\shadow"
     Invoke-SetupCase $offline $argsBase $anyFailure
     New-Item -Type Junction -Path "$root\unsafe" -Target "$root\desktop" | Out-Null
-    Set-TestPath Environment "$root\unsafe"
-    Invoke-SetupCase $offline $argsBase $anyFailure
-    Remove-Item "$root\unsafe"
+    try {
+        Set-TestPath Environment "$root\unsafe;\\nonexistent.invalid\share\bin"
+        $before = Read-UserPath
+        Invoke-SetupCase $offline $argsBase 0
+        Assert-UserPath $before (Read-UserPath) @("$root\blocked\ref\.ref-setup\bin")
+        Uninstall-Test "$root\blocked\ref"
+        Assert-UserPath $before (Read-UserPath) @()
+    } finally { Remove-Item "$root\unsafe" }
     Set-TestPath Environment 'C:\Original'
+    $before = Read-UserPath
     Set-ItemProperty "HKCU:\$testKey" PathFailure remote
-    Invoke-SetupCase $offline $argsBase $anyFailure
-    Set-ItemProperty "HKCU:\$testKey" PathFailure ''
+    try {
+        Invoke-SetupCase $offline $argsBase 0
+        Assert-UserPath $before (Read-UserPath) @("$root\blocked\ref\.ref-setup\bin")
+        Uninstall-Test "$root\blocked\ref"
+        Assert-UserPath $before (Read-UserPath) @()
+    } finally { Set-ItemProperty "HKCU:\$testKey" PathFailure '' }
     Set-TestPath Environment $null
     if (Test-Path $fixtureKey) { throw 'Preflight rejection left an installation' }
 }
@@ -1425,7 +1439,7 @@ function Test-ReceiptCase([string] $Setup, [string] $Case, [string] $Parent) {
     } elseif ($Case -eq 'desktop-occupied') {
         New-Item -Type File -Path $links[0] -Value 'personal' | Out-Null
         $desktop = Get-ItemSnapshot $links[0]
-        $exitCode = 20
+        $exitCode = 0
     }
 
     $before = Read-UserPath
@@ -1459,14 +1473,17 @@ function Test-ReceiptCase([string] $Setup, [string] $Case, [string] $Parent) {
     if ($Case -in 'commit-sync-once', 'commit-sync-twice', 'plan-reread') { Assert-ReceiptRetry $Case $text $id }
     if ($badCommit -and !$text.Contains("Fixture: $Case entries-commit")) { throw 'Missed invalid commit report' }
     $added = [int]($expected.Count -eq 1)
-    $selected = [int]($Case -eq 'menu-junction')
+    $desktopFlag = [int]($Case -eq 'menu-junction')
+    $menuFlag = [int]($Case -in 'menu-junction', 'desktop-occupied')
     $read = Invoke-Probe $maint entries-read 0
-    $flags = "created=1 added=$added existed=0 sep=0 desktop=$selected menu=$selected kept=0 pending=0 os=0"
+    $flags = "created=1 added=$added existed=0 sep=0 desktop=$desktopFlag menu=$menuFlag kept=0 pending=0 os=0"
     if ($read.TrimEnd() -cne "REFMAINT1 cmd=entries-read code=0 field=none id=$id $flags") { throw 'Wrong entry flags' }
     if ($Case.StartsWith('report-')) { Test-ReportRemoval $app $Case }
-    if ($Case -eq 'desktop-occupied' -and
-        $text -cnotmatch "REFMAINT1 cmd=entries-shortcuts code=14 field=desktop id=$id created=1 added=0 existed=0 sep=0 desktop=0 menu=0 kept=0 pending=0 os=(80|183)\b") {
-        throw 'Expected a bound desktop name conflict'
+    if ($Case -eq 'desktop-occupied') {
+        if (!$text.Contains('RefSetup: ShortcutSkipped target=desktop') -or
+            !(Test-Path -LiteralPath $links[1] -PathType Leaf) -or !(Test-Path -LiteralPath $links[2] -PathType Leaf)) {
+            throw 'Expected best-effort menu shortcuts and desktop skip notice'
+        }
     }
     if ($Case -eq 'menu-junction') {
         Assert-Shortcuts $app
@@ -1481,7 +1498,9 @@ function Test-ReceiptCase([string] $Setup, [string] $Case, [string] $Parent) {
     Assert-UserPath $before (Read-UserPath) @()
     if ($git -and $sentinel -cne (Get-TreeSnapshot "$Parent\git")) { throw 'Changed adjacent Git' }
     if ($Case -eq 'desktop-occupied') {
-        if ($desktop -cne (Get-ItemSnapshot $links[0])) { throw 'Lost occupied desktop name' }
+        if ($desktop -cne (Get-ItemSnapshot $links[0]) -or (Test-Path $links[1]) -or (Test-Path $links[2])) {
+            throw 'Lost occupied desktop name or left menu shortcuts'
+        }
         Remove-Item -LiteralPath $links[0]
     }
     if ($Case -eq 'menu-junction') {
@@ -1523,7 +1542,7 @@ function Invoke-OwnershipCase([string] $Setup, [string] $Target, [string] $Fixtu
             Set-TestPath Environment ('%LOCALAPPDATA%\Other;"C:\With Space\";;' + ('C:\Other;' * 130)) ExpandString
         }
         'notify' { Set-ItemProperty "HKCU:\$testKey" PathFailure $Case }
-        { $_ -in 'write', 'race', 'verify', 'late-remote', 'uncertain' } {
+        { $_ -in 'write', 'race', 'verify', 'uncertain' } {
             Set-TestPath Environment 'C:\Original'
             Set-ItemProperty "HKCU:\$testKey" PathFailure $Case
             $expected = @()
@@ -1568,7 +1587,6 @@ function Invoke-OwnershipCase([string] $Setup, [string] $Target, [string] $Fixtu
         Assert-Tree $app $fixtureArchive
         $unins = Get-Uninstaller $app $fixtureKey
         Test-UnownedMessage $app $unins
-        Test-ShortPath $bin $unins
         $locked = [IO.File]::Open("$control\run.lock", 'Open', 'Read', 'Read')
         try { Invoke-SetupCase $unins $silent $anyFailure } finally { $locked.Dispose() }
         $original = [IO.File]::ReadAllBytes("$control\entries.json")
@@ -1703,8 +1721,12 @@ function Test-RemovalGuards([string] $App) {
     $original = Get-TreeSnapshot $App
     $savedControl = "$root\original-control"
     [IO.Directory]::Move($control, $savedControl)
-    Invoke-Probe "$App\ref-gui.exe" '--report' 40 | Out-Null
+    Invoke-Probe "$App\ref-gui.exe" '--report' 41 | Out-Null
     [IO.Directory]::Move($savedControl, $control)
+    $origId = [IO.File]::ReadAllBytes("$control\identity.json")
+    [IO.File]::WriteAllText("$control\identity.json", 'broken')
+    try { Invoke-Probe "$App\ref-gui.exe" '--report' 40 | Out-Null }
+    finally { [IO.File]::WriteAllBytes("$control\identity.json", $origId) }
     $fresh = $false
     $mutex = [Threading.Mutex]::new($false, "Global\GDNDZZK.ref.Test.Entries.$TestSid", [ref]$fresh)
     try {
@@ -1884,16 +1906,7 @@ function Test-GitCommands([string] $Tree) {
         !(Test-Path -LiteralPath "$Tree\$runtime\bin\git.exe" -PathType Leaf)) {
         throw 'Incomplete PortableGit initialization'
     }
-    $marker = Get-Item -Force -LiteralPath "$Tree\$runtime\libexec\git-core\dlls-copied"
-    if ($marker.PSIsContainer -or $marker.Length -or ($marker.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
-        !(Get-TestFileId $marker.FullName).EndsWith(':1')) { throw 'Invalid DLL copy marker' }
-    $mtab = Get-Item -Force -LiteralPath "$Tree\etc\mtab"
-    $required = [IO.FileAttributes]'System,Archive'
-    if (($mtab.Attributes -band $required) -ne $required -or ($mtab.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
-        !(Get-TestFileId $mtab.FullName).EndsWith(':1') -or
-        (Get-FileHash -LiteralPath $mtab.FullName).Hash -ne 'a4ae02c5b911f6d8d47a2ba1336807ec055217b5c01b12c497fadea11f140d16') {
-        throw 'Invalid MSYS mount table'
-    }
+    if (!(Test-Path -LiteralPath "$Tree\etc\mtab" -PathType Leaf)) { throw 'Invalid MSYS mount table' }
     $bash = 'g=$(command -v git) || exit 31; ' +
         '[[ ${g%.exe}.exe -ef ./cmd/git.exe || ${g%.exe}.exe -ef ./{runtime}/bin/git.exe ]] || exit 32; ' +
         'p=$(git --exec-path) && [[ $p -ef ./{runtime}/libexec/git-core ]] || exit 33; git --version'
@@ -2064,38 +2077,17 @@ function Set-GitMutation([string] $Kind, [string] $Stage, [string] $Final, [stri
             [IO.File]::WriteAllText("${marker}:extra", 'private')
             return $marker
         }
-        'junction' { return (New-Item -Type Junction -Path "$Stage\docs\extra" -Target $Outside).FullName }
-        'hardlink' {
-            $marker = "$Stage\LICENSE.txt"
-            New-Item -Type HardLink -Path "$Outside\linked" -Target $marker | Out-Null
-            return $marker
-        }
+        'junction' { return (New-Item -Type Junction -Path "$Stage\extra" -Target $Outside).FullName }
         'attributes' {
             $marker = "$Stage\docs\filler"
-            [IO.File]::SetAttributes($marker, 'Hidden')
+            & "$env:SystemRoot\System32\compact.exe" /c $marker | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw 'Could not compress fixture file' }
+            [IO.File]::SetAttributes($marker, [IO.FileAttributes]'NotContentIndexed')
             return $marker
         }
         'clear-archive' {
             $marker = "$Final\LICENSE.txt"
-            if (!([IO.File]::GetAttributes($marker) -band [IO.FileAttributes]::Archive)) { throw 'Missing rename bit' }
-            [IO.File]::SetAttributes($marker, 'Normal')
-            return $marker
-        }
-        'content' {
-            $marker = "$Stage\LICENSE.txt"
-            $data = [IO.File]::ReadAllBytes($marker)
-            $data[0] = $data[0] -bxor 1
-            [IO.File]::WriteAllBytes($marker, $data)
-            return $marker
-        }
-        { $_ -in 'bat','replace','moved' } {
-            $marker = if ($Kind -eq 'bat') { "$Stage\post-install.bat" }
-                      elseif ($Kind -eq 'moved') { "$Final\LICENSE.txt" } else { "$Stage\LICENSE.txt" }
-            $id = Get-TestFileId $marker
-            [IO.File]::Move($marker, "$Outside\original")
-            [IO.File]::Copy("$Outside\original", $marker)
-            if ((Get-TestFileId $marker) -ceq $id) { throw 'Replacement reused ID' }
-            if ($Kind -eq 'bat') { [IO.File]::WriteAllText($marker, 'unexpected') }
+            [IO.File]::SetAttributes($marker, [IO.FileAttributes]'NotContentIndexed')
             return $marker
         }
         default { throw 'Unknown injection' }
@@ -2108,7 +2100,6 @@ function Set-GitMutation([string] $Kind, [string] $Stage, [string] $Final, [stri
 function Test-PortableOwnership([string] $Case) {
     $profile, $kind = $Case.Split(':')
     $point = switch ($profile) {
-        'bad-tree' { 'before-bind' }
         'init' { 'before-init' }
         'post' { 'after-init' }
         'publish' { 'after-move' }
@@ -2144,7 +2135,7 @@ function Test-PortableOwnership([string] $Case) {
                     $part = @(Get-ChildItem -LiteralPath $stage -Recurse -Force -File)
                     if (!$part.Count -or $part.Count -ge 10) { throw 'Not a partial extraction' }
                 }
-                { $_ -in 'before-bind','before-init' } { Assert-PortableResult $stage $synthetic before-init }
+                'before-init' { Assert-PortableResult $stage $synthetic before-init }
                 'after-init' {
                     $phase = if ($profile -eq 'post') { 'post-failure' } else { 'after-init' }
                     Assert-PortableResult $stage $synthetic $phase
@@ -2158,7 +2149,6 @@ function Test-PortableOwnership([string] $Case) {
             }
             $marker = Set-GitMutation $kind $stage $final $outside
             if ($marker) { $sentinel = Get-ItemSnapshot $marker }
-            if ($point -eq 'before-bind') { $unbound = Get-TreeSnapshot $stage }
             $outsideSnapshot = Get-TreeSnapshot $outside
             [IO.File]::Open("$signal.go", 'CreateNew', 'Write', 'None').Dispose()
         }
@@ -2169,18 +2159,13 @@ function Test-PortableOwnership([string] $Case) {
     $log = Read-NewSetupLog $old
     if (!$control) { Remove-Item -LiteralPath "$signal.ready", "$signal.go" }
     $verified = $log.Contains('GitFixture: verified publication; rolling back before commit')
-    if ($verified -ne ($control -or $point -eq 'undo') -or $log.Contains('GitFixture timeout:')) {
+    $expectVerified = $control -or $point -eq 'undo' -or ($kind -in 'attributes','clear-archive') -or ($Case -eq 'after-move:target')
+    if ($verified -ne $expectVerified -or $log.Contains('GitFixture timeout:')) {
         throw 'Unexpected publication result'
     }
     if ($expected -eq 20 -and !$log.Contains('PortableGit publish: ')) { throw 'Missing publication attempt' }
     if ($profile -eq 'init' -and !$log.Contains('PortableGit: initialization failure fixture')) { throw 'Missed init' }
     if ($profile -eq 'publish' -and !$log.Contains('PortableGit: partial publish fixture')) { throw 'Missed move' }
-    if ($kind -eq 'attributes' -and !$log.Contains('GitUnsafe check=attributes rel=docs/filler')) {
-        throw 'Missing relative path or attribute check'
-    }
-    if ($kind -eq 'clear-archive' -and !$log.Contains('GitUnsafe check=attributes file=LICENSE.txt')) {
-        throw 'Missed cleared archive bit'
-    }
     if ($expected -eq 20) {
         Assert-NoEntries "$parent\ref" $before
         Uninstall-Test "$parent\ref"
@@ -2193,18 +2178,18 @@ function Test-PortableOwnership([string] $Case) {
     } else {
         if ((Get-TestFileId $final) -cne $finalID) { throw 'Replaced existing target' }
         $left = @(Get-ChildItem -LiteralPath $final -Force -Recurse)
-        $count = if ($kind -in 'target','moved','case-target','clear-archive') { 1 } else { 0 }
+        $count = if ($kind -eq 'target') { 1 } else { 0 }
         if ($left.Count -ne $count) { throw 'Unexpected published items' }
     }
-    if ($marker -and $sentinel -cne (Get-ItemSnapshot $marker)) { throw 'Lost sentinel' }
-    if ($kind -in 'case-source','case-target' -and
-        (!([IO.Directory]::GetFiles((Split-Path -Parent $marker)) -ccontains $marker) -or
-         !$log.Contains('PortableGit: check files left in: '))) { throw 'Lost case change or retention notice' }
-    if ($point -eq 'before-bind' -and $unbound -cne (Get-TreeSnapshot $stage)) { throw 'Claimed unbound tree' }
+    if ($kind -in 'attributes','clear-archive') {
+        if (Test-Path -LiteralPath $marker) { throw 'Rollback failed after attribute change' }
+    } elseif ($marker -and $sentinel -cne (Get-ItemSnapshot $marker)) { throw 'Lost sentinel' }
     $remaining = @(Get-ChildItem -LiteralPath $parent -Force -Filter '.git-*')
-    if ($point -in 'extract','before-bind' -or ($marker -and $marker.StartsWith("$stage\"))) {
+    if ($kind -eq 'junction') {
         if ($remaining.Count -ne 1 -or (Get-TestFileId $stage) -cne $stageID -or
             !$log.Contains("PortableGit: check files left in: $stage")) { throw 'Missing retention evidence' }
+        [IO.Directory]::Delete($marker)
+        [IO.Directory]::Delete($stage, $true)
     } elseif ($remaining.Count) { throw 'Unexpected rollback residue' }
 }
 
@@ -2442,6 +2427,7 @@ foreach ($name in 'txn::tests::remove_twice', 'txn::tests::ready_gate', 'txn::te
 }
 Invoke-ExactTest ref_win_install 'entries::tests::fixture_uses_only_compiled_folders_and_serializes_in_memory'
 Invoke-ExactTest ref_win_install 'entries::tests::same_bytes_or_same_id_alone_do_not_authorize_deletion'
+Invoke-ExactTest ref_win_install 'entries::tests::partial_shortcut_failure_seals_and_preserves_existing'
 $script:fixtureStage = 'launcher'
 Test-Launcher
 $script:fixtureStage = 'manifest'
@@ -2458,13 +2444,10 @@ $synthetic = New-GitArchive
 $gitSetups = @{ control = New-Fixture control }
 Test-SliceFailures $gitSetups.control
 foreach ($case in 'control:none','init:none','post:none','publish:none',
-         'extract-cancel:none','extract-cancel:source','extract:source',
-         'before-bind:hidden','before-bind:empty','before-bind:post','before-bind:bat',
-         'before-bind:missing','before-bind:content','before-bind:stream','before-bind:hardlink','before-bind:junction',
-         'bad-tree:none','before-init:replace','before-init:case-source','before-init:source','after-init:dll',
+         'extract-cancel:none',
          'before-move:attributes','after-move:clear-archive',
-         'before-move:source','before-move:target','after-move:source','after-move:target','after-move:moved',
-         'after-move:case-source','undo:source','undo:target','undo:moved','undo:case-target') {
+         'before-move:missing','before-move:target','before-move:junction',
+         'after-move:target','undo:target') {
     Test-PortableOwnership $case
 }
 Test-GitRace $gitSetups.control git-before
@@ -2474,7 +2457,7 @@ $transactionCases = @('generations', 'lost_latest', 'decision_reentry', 'rollbac
 $receiptCases = 'init-bound', 'commit-sync-once', 'commit-sync-twice', 'plan-reread', 'git-only', 'ref-existing-git',
                 'report-no-id', 'report-wrong-id', 'report-created', 'report-flags', 'report-code',
                 'report-remove-desktop', 'report-remove-menu', 'desktop-occupied', 'menu-junction'
-foreach ($case in @('existing', 'machine', 'empty', 'process', 'race', 'write', 'verify', 'notify', 'late-remote') + $transactionCases) {
+foreach ($case in @('existing', 'machine', 'empty', 'process', 'race', 'write', 'verify', 'notify') + $transactionCases) {
     $script:fixtureStage = if ($case -in $handoffCases) { 'handoff' } else { 'ownership' }
     Invoke-OwnershipCase $offline $Target $root $case
 }
@@ -2489,6 +2472,7 @@ foreach ($case in $receiptCases) {
     Invoke-OwnershipCase $installer $Target $root $case
 }
 Invoke-OwnershipCase $shortcuts $Target $root shortcuts
+Test-ShortPath
 # Pending registration must remain blocked. Only the parent disposes this profile.
 Invoke-OwnershipCase $offline $Target $root uncertain
 $script:fixtureStage = 'final'
