@@ -1099,9 +1099,7 @@ async fn shutdown_all_until(
         let running = s.lock().run.is_some();
         let now = Instant::now();
         if running && now < stop {
-            if Instant::now() < stop {
-                let _ = timeout_at(stop, crate::engine::wait_idle(&s, stop - now)).await;
-            }
+            let _ = timeout_at(stop, crate::engine::wait_idle(&s, stop - now)).await;
         }
         if expired() {
             return;

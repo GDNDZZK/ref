@@ -1748,9 +1748,13 @@ mod tests {
         let cfg_dir = root.clone();
         let project_root = dir.clone();
         opts.config_loader = Arc::new(move |cwd| {
-            ref_config::load_in(None, &[cfg_dir.clone()], Some(&project_root), cwd, &|_| {
-                None
-            })
+            ref_config::load_in(
+                None,
+                std::slice::from_ref(&cfg_dir),
+                Some(&project_root),
+                cwd,
+                &|_| None,
+            )
         });
         let hub = Hub::new(opts);
         hub.update.set_api_base(format!("http://{addr}"));

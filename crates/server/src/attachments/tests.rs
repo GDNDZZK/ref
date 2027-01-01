@@ -20,20 +20,6 @@ fn input(bytes: &[u8]) -> ImageData {
     ImageData::new(mime_of(bytes).unwrap(), STANDARD.encode(bytes))
 }
 
-pub(crate) fn same_size_pair(depot: &Depot) -> [ImageData; 2] {
-    let mut bytes = sample(ImageFormat::Jpeg);
-    let app1 =
-        b"\xff\xe1\x00\x22Exif\0\0II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x01\0\0\0\0\0\0\0";
-    bytes.splice(2..2, *app1);
-    [1, 2].map(|value| {
-        bytes[30] = value;
-        let stub = depot.publish(input(&bytes)).unwrap();
-        let key = Key::parse(&stub).unwrap().unwrap();
-        assert!(depot.read(&key).unwrap() == bytes);
-        stub
-    })
-}
-
 #[cfg(windows)]
 #[path = "../../tests/common/windows_temp.rs"]
 mod windows_temp;
