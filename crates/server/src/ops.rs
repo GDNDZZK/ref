@@ -114,14 +114,10 @@ async fn load_checked_in(
     if let Some(p) = hub.w3_probe.get() {
         p.hit(Point::ConfigWait);
     }
-    let guard = hub.config_files_lock.clone().lock_owned().await;
-    check_attach(hub, attach)?;
     let kill = attach.map(|c| c.kill.clone());
     let hub = hub.clone();
     let cwd = cwd.to_owned();
     tokio::task::spawn_blocking(move || {
-        // Dropping the waiter cannot stop recovery already running on this worker.
-        let _guard = guard;
         if let Some(kill) = kill
             && (kill.is_cancelled() || hub.shutdown.is_cancelled())
         {

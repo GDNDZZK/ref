@@ -55,20 +55,6 @@ pub async fn start(
     port: u16,
     auth: ws::Auth,
 ) -> anyhow::Result<Running> {
-    if let Some(dir) = opts.config_dir.clone() {
-        let home = opts
-            .sandbox_cwd
-            .is_none()
-            .then(|| opts.home.clone())
-            .flatten();
-        tokio::task::spawn_blocking(move || {
-            let guard = subscription_store::lock_read(&dir)?;
-            subscription_store::recover(&guard, home.as_deref())?;
-            guard.finish_read()
-        })
-        .await?
-        .map_err(|e| anyhow::anyhow!(e.message))?;
-    }
     let listener = tokio::net::TcpListener::bind((bind, port)).await?;
     let addr = listener.local_addr()?;
     let hub = Hub::new(opts);

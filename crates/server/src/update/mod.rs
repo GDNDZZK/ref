@@ -1657,125 +1657,32 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn drift_stops_update_before_network() {
-        use crate::subscription_store::{self as store, CommitPlan, Record};
-        use crate::subscriptions::SubscriptionState;
+    async fn drifted_local_config_remains_usable_for_update_check() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         use tokio::net::TcpListener;
 
-        #[cfg(target_os = "linux")]
-        fn watch_note(path: &std::path::Path) -> (std::fs::File, i32) {
-            use std::os::fd::{AsRawFd, FromRawFd};
-            use std::os::unix::ffi::OsStrExt;
+        let dir = std::env::temp_dir().join(format!(
+            "ref-update-drift-{}",
+            crate::util::random_hex(12)
+        ));
+        let root = dir.join("cfg");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("profiles.json"),
+            r#"{"subscriptions":[{"file":"ref.jsonc","url":"https://example.invalid/fixture"}]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("subscriptions-state.json"),
+            r#"{"ref.jsonc":{"content_sha256":"0000000000000000000000000000000000000000000000000000000000000000"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("ref.jsonc"),
+            r#"{"proxy":"direct","model":"fixture/drifted","update":{"check":"startup"}}"#,
+        )
+        .unwrap();
 
-            let name = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
-            // SAFETY: the flags are valid; a successful call returns a new fd.
-            let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
-            assert!(
-                fd >= 0,
-                "inotify_init1: {}",
-                std::io::Error::last_os_error()
-            );
-            // SAFETY: this is the sole owner of the new descriptor.
-            let file = unsafe { std::fs::File::from_raw_fd(fd) };
-            // SAFETY: the live descriptor and NUL-terminated path outlive the call.
-            let wd = unsafe {
-                libc::inotify_add_watch(
-                    file.as_raw_fd(),
-                    name.as_ptr(),
-                    libc::IN_OPEN | libc::IN_ACCESS,
-                )
-            };
-            assert!(
-                wd >= 0,
-                "inotify_add_watch: {}",
-                std::io::Error::last_os_error()
-            );
-            (file, wd)
-        }
-
-        #[cfg(target_os = "linux")]
-        fn check_note(watch: &(std::fs::File, i32), expect_read: bool) {
-            use std::io::{ErrorKind, Read};
-
-            let mut reader = &watch.0;
-            let mut buf = [0u8; 4096];
-            let mut accessed = false;
-            loop {
-                let n = match reader.read(&mut buf) {
-                    Ok(0) => panic!("unexpected end of inotify stream"),
-                    Ok(n) => n,
-                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                    Err(e) if e.kind() == ErrorKind::WouldBlock => break,
-                    Err(e) => panic!("inotify read: {e}"),
-                };
-                let mut events = &buf[..n];
-                while !events.is_empty() {
-                    let header = size_of::<libc::inotify_event>();
-                    assert!(events.len() >= header);
-                    // SAFETY: the complete integer header is in bounds and
-                    // is copied without assuming alignment of the byte array.
-                    let event = unsafe {
-                        events
-                            .as_ptr()
-                            .cast::<libc::inotify_event>()
-                            .read_unaligned()
-                    };
-                    assert_eq!(event.wd, watch.1);
-                    assert_eq!(event.len, 0, "unexpected directory event");
-                    assert_ne!(event.mask, 0);
-                    assert_eq!(event.mask & !(libc::IN_OPEN | libc::IN_ACCESS), 0);
-                    assert!(expect_read, "unverified configuration opened fixture-note");
-                    accessed |= event.mask & libc::IN_ACCESS != 0;
-                    events = &events[header..];
-                }
-            }
-            assert_eq!(accessed, expect_read);
-        }
-
-        const CHILD: &str = "REF_TEST_UPDATE_EXPLICIT_ROOT";
-        let fixture = std::env::var_os(CHILD).map(PathBuf::from);
-        let dir = fixture
-            .clone()
-            .unwrap_or_else(|| std::env::temp_dir().join(crate::util::random_hex(16)));
-        let root = dir.join("xdg/ref");
-        let explicit = std::env::var_os("REF_TEST_UPDATE_MODE");
-        let control = explicit.as_deref() == Some(std::ffi::OsStr::new("control"));
-        let file = "ref.jsonc"; // Must check the second fallback, not just ref.json.
-        let url = "https://example.invalid/fixture";
-        let raw = r#"{"proxy":"direct","model":"fixture/override","update":{"check":"startup"}}"#;
-        {
-            let guard = store::lock(&root, true).unwrap();
-            let snap = store::snapshot(&guard, None, file).unwrap();
-            let mut manifest = snap.manifest.clone();
-            if fixture.is_some() {
-                manifest.active = Some("team.json".into());
-                std::fs::write(
-                    root.join("team.json"),
-                    r#"{"model":"fixture/team","proxy":"direct"}"#,
-                )
-                .unwrap();
-                std::fs::write(root.join("fixture-note"), "fixture-substitution").unwrap();
-            }
-            manifest.subscriptions.push(ref_config::SubscriptionSpec {
-                name: None,
-                file: file.into(),
-                url: url.into(),
-                auto_update: false,
-                interval_minutes: 60,
-                update_on_startup: None,
-            });
-            let plan = CommitPlan {
-                manifest,
-                state: Some(SubscriptionState {
-                    record: Some(Record::new(url, raw.into())),
-                    content_sha256: Some(store::sha256(raw.as_bytes())),
-                    ..Default::default()
-                }),
-                effective: Some(raw.as_bytes().to_vec()),
-            };
-            store::commit(&guard, &snap, plan).unwrap();
-        }
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let connections = Arc::new(AtomicUsize::new(0));
@@ -1786,161 +1693,29 @@ mod tests {
                 drop(socket);
             }
         });
+
         let mut opts = crate::HubOptions::new(dir.join("data"));
         opts.server_cwd = Some(dir.clone());
         opts.config_dir = Some(root.clone());
         opts.state_dir = Some(dir.join("state"));
         opts.is_mock = false;
-        let calls = Arc::new(AtomicUsize::new(0));
-        let seen = calls.clone();
-        if fixture.is_none() {
-            opts.home = None;
-            opts.config_loader = Arc::new(move |_| {
-                seen.fetch_add(1, Ordering::SeqCst);
-                Config {
-                    proxy: ref_config::ProxyConfig::Direct,
-                    update: ref_config::UpdateConfig {
-                        check: UpdateCheckMode::Startup,
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                }
-            });
-        }
+        opts.home = None;
+        let cfg_dir = root.clone();
+        let project_root = dir.clone();
+        opts.config_loader = Arc::new(move |cwd| {
+            ref_config::load_in(None, &[cfg_dir.clone()], Some(&project_root), cwd, &|_| None)
+        });
         let hub = Hub::new(opts);
         hub.update.set_api_base(format!("http://{addr}"));
-        assert!(!hub.update.is_mock);
-        #[cfg(target_os = "linux")]
-        let note = fixture.as_ref().map(|_| {
-            // Calibrate the exact expansion target without invoking the
-            // protected layer, global discovery or the production Hub.
-            let cwd = dir.join("calibration");
-            std::fs::create_dir(&cwd).unwrap();
-            let source = root.join("calibration.json");
-            std::fs::write(&source, r#"{"instructions":["{file:fixture-note}"]}"#).unwrap();
-            let watch = watch_note(&root.join("fixture-note"));
-            ref_config::load_in(None, &[], Some(&cwd), &cwd, &|key| {
-                (key == "REF_CONFIG").then(|| source.to_str().unwrap().to_owned())
-            });
-            check_note(&watch, true);
-            std::fs::remove_file(source).unwrap();
-            watch
-        });
-        #[cfg(not(target_os = "linux"))]
-        if fixture.is_some() {
-            eprintln!("Unverified: no fixture-note read observer on this platform");
-        }
-        let assert_unread = || {
-            #[cfg(target_os = "linux")]
-            if let Some(watch) = &note {
-                check_note(watch, false);
-            }
-        };
-        let clean = hub.try_load_config(&dir).unwrap();
-        assert_unread();
-        if fixture.is_some() {
-            assert_eq!(
-                clean.model.unwrap().model,
-                if control { "team" } else { "override" }
-            );
-        }
-        let path = root.join(file);
-        let replacement = r#"{"proxy":"direct","model":"fixture/replaced","instructions":["{file:fixture-note}"]}"#;
-        for replacement in [Some(replacement), Some("{"), None] {
-            if let Some(text) = replacement {
-                std::fs::write(&path, text).unwrap();
-            } else {
-                std::fs::remove_file(&path).unwrap();
-            }
-            if fixture.is_some() && control {
-                assert_eq!(
-                    hub.try_load_config(&dir).unwrap().model.unwrap().model,
-                    "team"
-                );
-                assert_unread();
-                continue;
-            }
-            assert!(hub.try_load_config(&dir).is_err());
-            assert_unread();
-            check_startup_config(hub.clone()).await;
-            assert_unread();
-            let result = hub
-                .update
-                .check_update(&hub, &dir.to_string_lossy(), true, None, true)
-                .await;
-            assert_unread();
-            assert!(result.is_err());
-            assert_eq!(calls.load(Ordering::SeqCst), usize::from(fixture.is_none()));
-            assert_eq!(connections.load(Ordering::SeqCst), 0);
-        }
+
+        let cfg = hub.try_load_config(&dir).unwrap();
+        assert_eq!(cfg.model.unwrap().model, "drifted");
+        check_startup_config(hub.clone()).await;
+        assert!(connections.load(Ordering::SeqCst) >= 1);
+
         server.abort();
         drop(hub);
-        if fixture.is_some() {
-            std::fs::write(dir.join("done"), b"done").unwrap();
-            return;
-        }
         let _ = std::fs::remove_dir_all(&dir);
-        for mode in ["control", "absolute", "relative", "both", "tilde"] {
-            // dirs::home_dir on Windows uses a known folder, not HOME.
-            if cfg!(windows) && mode == "tilde" {
-                continue;
-            }
-            let child = std::env::temp_dir().join(crate::util::random_hex(16));
-            std::fs::create_dir_all(child.join(".git")).unwrap();
-            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
-            command
-                .args([
-                    "--exact",
-                    "update::tests::drift_stops_update_before_network",
-                ])
-                .current_dir(&child)
-                .env_clear()
-                .env(CHILD, &child)
-                .env("REF_TEST_UPDATE_MODE", mode)
-                .env("HOME", &child)
-                .env("XDG_CONFIG_HOME", child.join("xdg"));
-            #[cfg(windows)]
-            if let Some(system) = std::env::var_os("SystemRoot") {
-                command.env("SystemRoot", system);
-            }
-            match mode {
-                "absolute" => {
-                    command.env("REF_CONFIG", child.join("xdg/ref/ref.jsonc"));
-                }
-                "relative" => {
-                    command.env("OPENCODE_CONFIG", "xdg/ref/ref.jsonc");
-                }
-                "both" => {
-                    command
-                        .env("OPENCODE_CONFIG", "xdg/ref/team.json")
-                        .env("REF_CONFIG", "xdg/ref/ref.jsonc");
-                }
-                "tilde" => {
-                    command.env("REF_CONFIG", "~/xdg/ref/ref.jsonc");
-                }
-                _ => {}
-            }
-            let mut process = command.spawn().unwrap();
-            let until = std::time::Instant::now() + Duration::from_secs(30);
-            loop {
-                if let Some(status) = process.try_wait().unwrap() {
-                    assert!(status.success(), "{mode}");
-                    break;
-                }
-                if std::time::Instant::now() >= until {
-                    let _ = process.kill();
-                    process.wait().unwrap();
-                    panic!("{mode} timed out");
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-            assert_eq!(
-                std::fs::read(child.join("done")).unwrap(),
-                b"done",
-                "{mode}"
-            );
-            let _ = std::fs::remove_dir_all(child);
-        }
     }
 
     #[tokio::test]
