@@ -244,6 +244,7 @@ impl SessionState {
             model_explicit: self.model_explicit,
             window_start_seq: self.window_start_seq,
             force_persist: self.force_persist,
+            revision: None,
         }
     }
 

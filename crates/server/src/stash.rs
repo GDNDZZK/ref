@@ -89,32 +89,18 @@ fn in_edit<T: Send + 'static>(
     })
 }
 
-async fn preflight(hub: &Hub, sid: &str) -> Result<(), ApiError> {
-    let store = hub.store.clone();
-    let sid = sid.to_owned();
-    tokio::task::spawn_blocking(move || store.check_stash(&sid))
-        .await
-        .map_err(|_| ApiError::from(RETRY))?
-        .map_err(ApiError::from)
-}
-
 async fn stash_live_session<'a>(
     hub: &'a Arc<Hub>,
     s: &Arc<Session>,
     edit: &Arc<SessionEdit>,
     batch: &mut CloseBatch<'a>,
 ) -> Result<(), ApiError> {
-    preflight(hub, &s.id).await?;
     let (kind, pending_queue) = {
         let mut st = s.lock();
-        let active = st.run.is_some()
-            || !st.queue.is_empty()
-            || !matches!(st.info.status, SessionStatus::Idle);
         if st.text_base.conflicted()
             || st.closed
             || hub.shutdown.is_cancelled()
             || !hub.session(&s.id).is_some_and(|live| Arc::ptr_eq(&live, s))
-            || (hub.store.needs_text_check() && active)
         {
             return Err(ApiError::from(RETRY));
         }
@@ -225,19 +211,9 @@ async fn prepare_session_for_group<'a>(
         if let Some(batch) = batch {
             stash_live_session(hub, &s, edit, batch).await?;
         } else {
-            let base = {
-                let st = s.lock();
-                if !crate::ops::persist_locked(hub, &s, &st, true) {
-                    return Err(ApiError::from(RETRY));
-                }
-                st.text_base.clone()
-            };
-            if hub.store.needs_text_check() {
-                let store = hub.store.clone();
-                in_edit(edit, move || store.check_text_save(base))
-                    .await
-                    .map_err(|_| ApiError::from(RETRY))?
-                    .map_err(ApiError::from)?;
+            let st = s.lock();
+            if !crate::ops::persist_locked(hub, &s, &st, true) {
+                return Err(ApiError::from(RETRY));
             }
         }
         return Ok(());
@@ -258,7 +234,6 @@ async fn restore_session(
     session_id: &str,
     edit: &Arc<SessionEdit>,
 ) -> Result<bool, ApiError> {
-    preflight(hub, session_id).await?;
     if let Some(live) = hub.session(session_id) {
         if live.lock().text_base.conflicted() {
             return Err(ApiError::from(RETRY));

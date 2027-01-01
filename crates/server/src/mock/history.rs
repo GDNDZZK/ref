@@ -188,6 +188,7 @@ pub fn save(store: &Store, cfg: &Config, cwd: &str) -> Result<(), String> {
             model_explicit: false,
             window_start_seq: 0,
             force_persist: false,
+            revision: None,
         });
     }
     store.flush()
