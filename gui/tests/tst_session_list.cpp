@@ -577,12 +577,14 @@ void TstSessionList::directoryHistoryDebounceIsNotPostponedByLaterFrames()
 	QTRY_VERIFY(historyRequests > 0);
 	const qsizetype requestsBefore = historyRequests;
 
-	// Status-only updates restart nothing: later frames join the first change's debounce.
+	// A debounced history refresh is not postponed by later status frames or duplicate requests.
 	const QJsonObject runningFrame{{u"kind"_s, u"sessions"_s}, {u"sessions"_s, QJsonArray{sessionInfoJson(u"s1"_s, {.title = u"T s1"_s, .createdAt = 1, .state = u"running"_s, .live = true})}}};
 	const QJsonObject idleFrame{{u"kind"_s, u"sessions"_s}, {u"sessions"_s, QJsonArray{infoJson(u"s1"_s, 1, true)}}};
+	directory.refreshHistory(false);
 	fake.send(runningFrame);
 	QTest::qWait(DebounceWaitMs);
 	fake.send(idleFrame);
+	directory.refreshHistory(false);
 	QTRY_VERIFY_WITH_TIMEOUT(historyRequests > requestsBefore, OneDebounceMs);
 }
 

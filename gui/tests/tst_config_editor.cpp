@@ -728,7 +728,7 @@ struct DispatchFixture : ResetFixture
 		{
 			script.preview = uR"({"n":1,"y":1,"x":1})"_s;
 			script.previewChanges = {};
-			reject(pick(u"Y"_s), {u"N"_s, u"Y"_s}, false, false);
+			reject(pick(u"Y"_s), {u"N"_s, u"Y"_s, u"UNKNOWN"_s}, false, false);
 		}
 		checkTarget(pick(u"Y"_s), {u"Y"_s});
 		QVERIFY(editor.isDirty() && editor.canEdit() && editor.parseError().isEmpty() && !editor.isBusy());

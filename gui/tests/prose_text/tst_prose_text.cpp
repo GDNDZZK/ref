@@ -1303,7 +1303,7 @@ void TestProseText::coalescesRuntimeUpdatesAndSkipsNoopReimports()
 
 	markdown->setLinkColor(QColor(u"#112233"_s));
 	f.flush();
-	const int singleImportSignals = contentsSpy.size();
+	const qsizetype singleImportSignals = contentsSpy.size();
 	QVERIFY(singleImportSignals > 0);
 
 	contentsSpy.clear();

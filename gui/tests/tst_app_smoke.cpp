@@ -422,7 +422,7 @@ bool StartupCase::observeInstance(qint64 directPid)
 		fail(Fault::Identity);
 		return false;
 	}
-	if(files.isEmpty() || (files.size() == 1 && QRegularExpression(u"^[0-9]+\\.tmp[0-9a-f]{6}$"_s).match(files.first()).hasMatch()))
+	if(files.isEmpty() || (files.size() == 1 && QRegularExpression(u"^\\.[0-9]+\\.json\\.tmp-[0-9a-f]{8}\\z"_s).match(files.first()).hasMatch()))
 	{
 		return false; // write_atomic has not published yet
 	}
@@ -775,7 +775,7 @@ bool StartupCase::checkCache() const
 	const QString version = record.value(u"version"_s).toString().section(u'+', 0, 0);
 	const QString pre = version.section(u'-', 1).toLower();
 	const bool prerelease = !pre.isEmpty() && pre != u"dev"_s && !pre.startsWith(u"dev."_s);
-	return checked > 0 && privateDir(state) && QDir(state).entryList({u"update-check.tmp*"_s}, Entries).isEmpty()
+	return checked > 0 && privateDir(state) && QDir(state).entryList({u"update-check.tmp*"_s, u".update-check.json.tmp-*"_s}, Entries).isEmpty()
 	    && evidenceObject(evidenceFile(QDir(state).filePath(u"update-check.json"_s)), cache) && cache.size() == 6
 	    && cache.value(u"checked_at"_s).toInteger() == checked && cache.value(u"include_prerelease"_s) == QJsonValue(prerelease)
 	    && cache.value(u"etag_index"_s).isNull() && cache.value(u"cached_index"_s).isNull()
