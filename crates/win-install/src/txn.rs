@@ -709,13 +709,30 @@ fn next_workspace(root: &Locked, state: &State, spec: &PackageSpec) -> R<Workspa
         )?;
         let mut archive = zip.file().try_clone()?;
         archive.rewind()?;
+        let mut tx_id = Id(rand::random());
+        while tx_id == cached_tx.tx_id {
+            tx_id = Id(rand::random());
+        }
+        let tx = Txn {
+            tx_id,
+            generation,
+            spec: spec.clone(),
+            old_display,
+            directory: None,
+            archive: cached_tx.archive.clone(),
+            updater: None,
+            new: None,
+            old: None,
+            candidate: None,
+            ops: Vec::new(),
+        };
         return Ok(Workspace {
-            tx_id: cached_tx.tx_id,
+            tx_id,
             generation,
             archive,
             cached: true,
             node: zip,
-            tx: cached_tx.clone(),
+            tx,
         });
     }
     let tx_id = Id(rand::random());
@@ -810,7 +827,6 @@ fn cleanup_workspace(root: &Locked, work: Workspace) -> R<()> {
     let Workspace {
         tx_id,
         archive,
-        cached,
         node,
         tx,
         ..
@@ -835,17 +851,15 @@ fn cleanup_workspace(root: &Locked, work: Workspace) -> R<()> {
     if let Some(updater) = &tx.updater {
         let _ = reclaim(&dir, "updater.exe", &Item::File(updater.clone()));
     }
-    if !cached {
-        if let Some(arch) = &tx.archive
-            && let Some(file) = fs::open(&dir.path().join("package.zip"), Mode::Modify)?
-            && !file.is_dir()
-            && file.id() == arch.id
-        {
-            fs::remove(file)?;
-        }
-        drop(dir);
-        let _ = reclaim(&root.work, &tx_id.to_string(), &Item::Dir(dir_id));
+    if let Some(arch) = &tx.archive
+        && let Some(file) = fs::open(&dir.path().join("package.zip"), Mode::Modify)?
+        && !file.is_dir()
+        && file.id() == arch.id
+    {
+        fs::remove(file)?;
     }
+    drop(dir);
+    let _ = reclaim(&root.work, &tx_id.to_string(), &Item::Dir(dir_id));
     Ok(())
 }
 
@@ -853,12 +867,11 @@ pub fn cache(root: &Locked, mut work: Workspace) -> R<()> {
     let mut state = load(root)?;
     ensure(state.phase == Phase::Ready)?;
     if work.cached {
-        ensure(
-            state
-                .cache
-                .as_ref()
-                .is_some_and(|tx| tx.tx_id == work.tx_id),
-        )?;
+        ensure(state.cache.as_ref().is_some_and(|tx| {
+            tx.spec == work.tx.spec
+                && tx.generation == work.generation
+                && tx.archive.as_ref().map(|a| a.id) == Some(work.node.id())
+        }))?;
         inspect_work(&mut work)?;
         return Ok(());
     }
@@ -1039,6 +1052,35 @@ pub fn prepare(root: &Locked, mut work: Workspace) -> R<PathBuf> {
     ensure(state.phase == Phase::Ready)?;
     let prepared = (|| -> R<PathBuf> {
         let pkg = inspect_work(&mut work)?;
+        if work.cached {
+            ensure(state.cache.as_ref().is_some_and(|tx| {
+                tx.spec == work.tx.spec
+                    && tx.generation == work.generation
+                    && tx.archive.as_ref().map(|a| a.id) == Some(work.node.id())
+            }))?;
+            let archive_bytes = work.node.file().metadata()?.len();
+            let required_bytes = budget(&pkg, state.current.as_ref())?
+                .checked_add(archive_bytes)
+                .ok_or_else(recovery)?;
+            if fs::free_space(&root.work)? < required_bytes {
+                return Err(MaintenanceError::new(ErrorKind::Capacity, "work"));
+            }
+            let dir = fs::create(&root.work, &work.tx_id.to_string(), true)?;
+            work.tx.directory = Some(dir.id());
+            let zip = fs::create(&dir, "package.zip", false)?;
+            work.tx.archive = Some(FileRec::from_node(&zip)?);
+            let mut src = work.node.file();
+            src.rewind()?;
+            io::copy(&mut src, &mut zip.file())?;
+            zip.file().sync_all()?;
+            let copy = FileRec::from_node(&zip)?;
+            ensure(copy.sha256 == work.tx.spec.archive_sha256 && copy.bytes == archive_bytes)?;
+            work.tx.archive = Some(copy);
+            let mut cloned = zip.file().try_clone()?;
+            cloned.rewind()?;
+            work.archive = cloned;
+            work.node = zip;
+        }
         stage(root, state.current.as_ref(), &mut work, &pkg)?;
         check_moves(root, &state, &work.tx, Mode::Read)?;
         let old = state.current()?;
@@ -1066,8 +1108,11 @@ pub fn prepare(root: &Locked, mut work: Workspace) -> R<PathBuf> {
             return Err(err);
         }
     };
-    if work.cached {
-        state.cache = None;
+    if work.cached
+        && let Err(err) = evict_cache(root, &mut state)
+    {
+        let _ = cleanup_workspace(root, work);
+        return Err(err);
     }
     state.phase = Phase::Preparing;
     state.pending = Some(work.tx);

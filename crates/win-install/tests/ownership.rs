@@ -557,17 +557,31 @@ fn work_residue() {
     let permissions = fs::metadata(&server).unwrap().permissions();
     let mut readonly = permissions.clone();
     readonly.set_readonly(true);
-    fs::set_permissions(&server, readonly).unwrap();
+    fs::set_permissions(&server, readonly.clone()).unwrap();
     let work = download();
     assert_eq!(
         txn::prepare(&root, work).unwrap_err().kind,
         ErrorKind::Conflict
     );
     assert_eq!(active(&owner).1["phase"], "Ready");
-    fs::set_permissions(&server, permissions).unwrap();
+    fs::set_permissions(&server, permissions.clone()).unwrap();
     let work = download();
-    let cache = control(&owner).join("work").join(work.tx_id.to_string());
+    let cache_id = work.tx_id;
+    let cache = control(&owner).join("work").join(cache_id.to_string());
     txn::cache(&root, work).unwrap();
+    // Staging a cached workspace uses a separate tx dir and never mutates Ready/cache.
+    fs::set_permissions(&server, readonly).unwrap();
+    let cached = txn::begin(&root, &spec).unwrap();
+    assert!(cached.cached);
+    assert_ne!(cached.tx_id, cache_id);
+    assert_eq!(
+        txn::prepare(&root, cached).unwrap_err().kind,
+        ErrorKind::Conflict
+    );
+    fs::set_permissions(&server, permissions).unwrap();
+    let cached = txn::begin(&root, &spec).unwrap();
+    assert!(cached.cached);
+    txn::discard(&root, cached).unwrap();
     let ready = slots(&owner);
     fs::remove_file(cache.join("package.zip")).unwrap();
     assert!(txn::begin(&root, &spec).is_err());
