@@ -1,6 +1,6 @@
 //! One browser WebSocket ⇄ one upstream connection. The browser proves it knows the key first
-//! (`channel`); the image bridge exchanges authorized get_image results for short-lived
-//! same-origin links before the pump seals frames for the browser.
+//! (`channel`); the image bridge exchanges authorized get_image results for global same-origin
+//! cached links before the pump seals frames for the browser.
 
 mod image_bridge;
 
@@ -460,7 +460,7 @@ async fn admitted(
         &mut images,
     )
     .await;
-    // Invalidate first: even the closing handshake can stall on a broken peer.
+    // Abort any pending conversion workers before the closing handshake.
     drop(images);
     finish(&mut browser, &mut upstream, ended).await;
 }
@@ -1463,11 +1463,9 @@ mod tests {
             assert_eq!(reply["ok"], true);
         }
         let link = &reply["result"]["image"];
-        let scope = link["scope"].as_str().unwrap();
         let object = link["object"].as_str().unwrap();
-        let path = format!("/api/image/v1/{scope}");
-        let body = json!({"bind":link["bind"]}).to_string();
-        let req = axum::http::Request::post(format!("{path}/bind"))
+        let body = json!({"bind": link["bind"]}).to_string();
+        let req = axum::http::Request::post("/api/image/v1/bind")
             .header(HOST, LOOPBACK)
             .header(ORIGIN, format!("http://{LOOPBACK}"))
             .header("content-type", "application/json")
@@ -1477,7 +1475,7 @@ mod tests {
         assert_eq!(bound.status(), StatusCode::NO_CONTENT);
         let cookie = bound.headers()["set-cookie"].to_str().unwrap();
         let pair = cookie.split_once(';').unwrap().0;
-        (format!("{path}/{object}"), pair.to_owned())
+        (format!("/api/image/v1/{object}"), pair.to_owned())
     }
 
     async fn image_status(http: &Arc<AppState>, image: &(String, String)) -> StatusCode {
@@ -1582,12 +1580,14 @@ mod tests {
         state.shutdown.cancel();
         state.tunnels.close();
 
-        // Stop halfway through close: scope already gone, both sockets still owned.
+        // Stop halfway through close: shutdown stops serving on `state`, while closing one
+        // tunnel leaves the global image cache intact for other connections (`http`).
         let mut client = page.into_inner();
         let first = client.read_u8().await.unwrap();
         assert_eq!(first, 0x88);
         assert_eq!(state.active.available_permits(), MAX_ACTIVE - 1);
-        assert_eq!(image_status(&http, &image).await, StatusCode::NOT_FOUND);
+        assert_eq!(image_status(&state, &image).await, StatusCode::NOT_FOUND);
+        assert_eq!(image_status(&http, &image).await, StatusCode::OK);
         let mut page = TestPage::from_partially_read(client, vec![first], Role::Client, None).await;
         let UpMessage::Close(Some(frame)) = page.next().await.unwrap().unwrap() else {
             panic!("healthy tab lost shutdown close");

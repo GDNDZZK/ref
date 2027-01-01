@@ -576,13 +576,13 @@ async fn observer_images_are_live_only_and_never_reuse_owner_links() {
         assert!(link.get("data").is_none());
     }
     let link = &view["result"]["image"];
-    for field in ["scope", "object", "bind"] {
+    for field in ["object", "bind"] {
         assert_ne!(link[field], full["result"]["image"][field]);
     }
-    let base = format!("/api/image/v1/{}", link["scope"].as_str().unwrap());
+    assert_eq!(link["stable"], true);
     let bind = web
         .http
-        .post(web.url(&format!("{base}/bind")))
+        .post(web.url("/api/image/v1/bind"))
         .header("origin", web.origin())
         .header("content-type", "application/json")
         .body(json!({"bind": link["bind"]}).to_string())
@@ -596,10 +596,17 @@ async fn observer_images_are_live_only_and_never_reuse_owner_links() {
         .split(';')
         .next()
         .unwrap();
-    let path = format!("{base}/{}", link["object"].as_str().unwrap());
-    let get = || web.http.get(web.url(&path)).header("cookie", cookie);
-    let image = get().send().await.unwrap();
+    let obs_path = format!("/api/image/v1/{}", link["object"].as_str().unwrap());
+    let owner_path = format!(
+        "/api/image/v1/{}",
+        full["result"]["image"]["object"].as_str().unwrap()
+    );
+    let get = |path: &str| web.http.get(web.url(path)).header("cookie", cookie);
+    let image = get(&obs_path).send().await.unwrap();
     assert_eq!(image.status(), 200);
+    // Observer cookie cannot fetch owner-only objects even if it knows the object id.
+    let forbidden = get(&owner_path).send().await.unwrap();
+    assert_eq!(forbidden.status(), 404);
 
     let close = rpc(
         &mut owner,
@@ -618,12 +625,13 @@ async fn observer_images_are_live_only_and_never_reuse_owner_links() {
     .await;
     assert_eq!(denied["ok"], false);
     assert!(denied["result"].is_null());
-    let old = get()
+    // Already cached immutable observer image still revalidates cleanly via ETag.
+    let cached = get(&obs_path)
         .header("if-none-match", image.headers()["etag"].clone())
         .send()
         .await
         .unwrap();
-    assert_eq!(old.status(), 404);
+    assert_eq!(cached.status(), 304);
 }
 
 #[tokio::test]

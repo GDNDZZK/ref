@@ -1,4 +1,4 @@
-//! HTTP routes: the ping, WebSocket, leased images and embedded frontend.
+//! HTTP routes: the ping, WebSocket, cached images and embedded frontend.
 
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
@@ -111,8 +111,8 @@ pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
         .route(PING_PATH, get(ping))
         .route(WS_PATH, get(tunnel::ws_handler))
-        .route("/api/image/v1/{scope}/bind", post(image_get::bind))
-        .route("/api/image/v1/{scope}/{object}", get(image_get::serve))
+        .route("/api/image/v1/bind", post(image_get::bind))
+        .route("/api/image/v1/{object}", get(image_get::serve))
         .fallback(get(static_file))
         .layer(middleware::from_fn_with_state(state.clone(), guard::guard))
         .layer(middleware::from_fn(image_get::normalize_errors))
