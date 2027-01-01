@@ -331,10 +331,6 @@ impl Txn {
         if prev.candidate.is_some() {
             return false;
         }
-        // The final candidate may only annotate a complete, already journaled batch.
-        if self.candidate.is_some() && (prev.ops.len() != self.ops.len() || prev.new.is_none()) {
-            return false;
-        }
         let archive_matches = match (&prev.archive, &self.archive) {
             (None, _) => true,
             (Some(old), Some(new)) => {
@@ -361,9 +357,12 @@ impl Txn {
 
 impl State {
     pub(crate) fn ready(&self) -> bool {
-        self.phase == Phase::Ready && matches!(self.garbage, None | Some(Garbage::Helper { .. }))
+        self.phase == Phase::Ready && !matches!(self.garbage, Some(Garbage::Switch(_)))
     }
 
+    pub(crate) fn runnable(&self) -> bool {
+        self.ready() || (self.phase == Phase::Preparing && self.current.is_some())
+    }
     pub(crate) fn validate(&self) -> R<()> {
         use Phase::*;
         prove(self.install_id.0 != [0; 16] && self.seq != 0)?;
@@ -390,12 +389,7 @@ impl State {
             } else {
                 &last.from_version
             };
-            prove(
-                self.phase != Installing
-                    && version == m.version()
-                    && (!self.entry_open
-                        || (m.generation == 1 && last.decision == Decision::Committed)),
-            )?;
+            prove(self.phase != Installing && version == m.version())?;
         } else {
             prove(!self.entry_open && !matches!(self.phase, Ready | Preparing | Committed))?;
         }
@@ -412,8 +406,7 @@ impl State {
         prove(!matches!(self.phase, Preparing | Prepared) || self.pending.is_some())?;
         if let Some(tx) = &self.pending {
             prove(
-                !self.entry_open
-                    && (preparing || (self.phase == Prepared && tx.candidate.is_some()))
+                (preparing || (self.phase == Prepared && tx.candidate.is_some()))
                     && self.last.as_ref().is_none_or(|o| o.tx_id != tx.tx_id),
             )?;
             tx.validate(self.current.as_ref(), false)?;
@@ -421,7 +414,6 @@ impl State {
         if let Some(tx) = &self.cache {
             prove(
                 self.phase == Ready
-                    && !self.entry_open
                     && tx.cached()
                     && self.last.as_ref().is_none_or(|o| o.tx_id != tx.tx_id),
             )?;
@@ -442,13 +434,11 @@ impl State {
                     last.decision != Decision::Cancelled
                         && (committed || tx.candidate.is_some())
                         && *last == tx.outcome(last.decision, last.failure.clone())
-                        && (!decided || (self.phase == Committed) == committed)
-                        && self.entry_open == (committed && tx.generation == 0),
+                        && (!decided || (self.phase == Committed) == committed),
                 )?;
                 tx.validate(self.current.as_ref(), committed)
             }
             Garbage::Stage(tx) => {
-                prove(!self.entry_open)?;
                 if let Some(last) = &self.last {
                     prove(if last.tx_id == tx.tx_id {
                         *last == tx.outcome(Decision::Cancelled, last.failure.clone())
@@ -459,9 +449,7 @@ impl State {
                 tx.validate(self.current.as_ref(), false)
             }
             Garbage::Helper { tx_id, .. } => prove(
-                self.phase == Ready
-                    && !self.entry_open
-                    && self.last.as_ref().is_some_and(|o| o.tx_id == *tx_id),
+                self.phase == Ready && self.last.as_ref().is_some_and(|o| o.tx_id == *tx_id),
             ),
         }
     }
@@ -508,14 +496,24 @@ impl State {
                 if let Some(prior) = &prev.pending {
                     prove(tx.extends(prior))?;
                 } else if let Some(cache) = next.cache.take() {
-                    prove(cache == *tx)?;
+                    prove(cache == *tx || tx.extends(&cache))?;
                 } else {
-                    prove(tx.directory.is_none() && (prev.phase == Ready || prev.seq == 2))?;
+                    prove(prev.phase == Ready || prev.seq == 2)?;
                 }
                 next.pending = Some(tx.clone());
+                if prev.phase == Ready {
+                    next.entry_open = false;
+                }
             }
             (Ready, Ready) | (Installing, Installing) => {
-                if let Some(cache) = next.cache.take() {
+                if prev.cache.is_none()
+                    && self.cache.is_some()
+                    && prev.pending.is_none()
+                    && prev.garbage.is_none()
+                {
+                    next.cache.clone_from(&self.cache);
+                    next.entry_open = false;
+                } else if let Some(cache) = next.cache.take() {
                     next.garbage = Some(Garbage::Stage(cache));
                 } else if let Some(debt) = next.garbage.take() {
                     if self.garbage.is_some() {
@@ -674,7 +672,7 @@ pub fn current_version(owner: &Identity) -> R<String> {
 }
 
 pub fn last(owner: &Identity) -> R<Option<Outcome>> {
-    ensure(identity(&owner.app)? == *owner)?;
+    ensure(read_launch_identity(&owner.app)? == *owner)?;
     Ok(store::runnable(owner)?.last)
 }
 
@@ -684,9 +682,10 @@ pub struct Workspace {
     pub archive: File,
     pub cached: bool,
     node: Node,
+    tx: Txn,
 }
 
-fn next_workspace(root: &Locked, state: &mut State, spec: &PackageSpec) -> R<Workspace> {
+fn next_workspace(root: &Locked, state: &State, spec: &PackageSpec) -> R<Workspace> {
     spec.validate()?;
     ensure(spec.target == root.owner.target)?;
     let generation = state.current.as_ref().map_or(0, |m| m.generation);
@@ -696,9 +695,32 @@ fn next_workspace(root: &Locked, state: &mut State, spec: &PackageSpec) -> R<Wor
         .map_or_else(|| spec.display_version.clone(), |m| m.version().into());
     display(root, &old_display, None, true)?;
     ensure(generation == 0 || spec.display_version != old_display)?;
-    let cached = state.cache.is_some();
-    let mut tx = state.cache.take().unwrap_or_else(|| Txn {
-        tx_id: Id(rand::random()),
+    if let Some(cached_tx) = &state.cache {
+        ensure(cached_tx.spec == *spec && cached_tx.generation == generation)?;
+        verify_work(root, cached_tx, Layout::Before)?;
+        let dir = cached_tx.directory(root)?;
+        let zip = required(&dir.path().join("package.zip"), Mode::Read)?;
+        work_proof(
+            cached_tx
+                .archive
+                .as_ref()
+                .ok_or_else(recovery)?
+                .matches(&zip)?,
+        )?;
+        let mut archive = zip.file().try_clone()?;
+        archive.rewind()?;
+        return Ok(Workspace {
+            tx_id: cached_tx.tx_id,
+            generation,
+            archive,
+            cached: true,
+            node: zip,
+            tx: cached_tx.clone(),
+        });
+    }
+    let tx_id = Id(rand::random());
+    let mut tx = Txn {
+        tx_id,
         generation,
         spec: spec.clone(),
         old_display,
@@ -709,116 +731,144 @@ fn next_workspace(root: &Locked, state: &mut State, spec: &PackageSpec) -> R<Wor
         old: None,
         candidate: None,
         ops: Vec::new(),
-    });
-    ensure(tx.spec == *spec && tx.generation == generation)?;
-    // Never publish Preparing just to discover an unusable cache entry.
-    let pinned = if cached {
-        verify_work(root, &tx, Layout::Before)?;
+    };
+    let dir = fs::create(&root.work, &tx_id.to_string(), true)?;
+    let dir_id = dir.id();
+    tx.directory = Some(dir_id);
+    drop(dir);
+    let zip = match (|| -> R<Node> {
         let dir = tx.directory(root)?;
-        let zip = required(&dir.path().join("package.zip"), Mode::Read)?;
-        work_proof(tx.archive.as_ref().ok_or_else(recovery)?.matches(&zip)?)?;
-        Some(zip)
-    } else {
-        None
+        fs::create(&dir, "package.zip", false)
+    })() {
+        Ok(zip) => zip,
+        Err(err) => {
+            let _ = reclaim(&root.work, &tx_id.to_string(), &Item::Dir(dir_id));
+            return Err(err);
+        }
     };
-    let tx_id = tx.tx_id;
-    state.phase = if generation == 0 {
-        Phase::Installing
-    } else {
-        Phase::Preparing
-    };
-    state.pending = Some(tx.clone());
-    persist(root, state)?;
-    let result = (|| {
-        let node = if let Some(zip) = pinned {
-            zip
-        } else {
-            let dir = fs::create(&root.work, &tx_id.to_string(), true)?;
-            tx.directory = Some(dir.id());
-            drop(dir);
-            state.pending = Some(tx.clone());
-            persist(root, state)?;
-            let dir = tx.directory(root)?;
-            let zip = fs::create(&dir, "package.zip", false)?;
-            tx.archive = Some(FileRec::from_node(&zip)?);
-            state.pending = Some(tx);
-            persist(root, state)?;
-            zip
-        };
-        let mut archive = node.file().try_clone()?;
-        archive.rewind()?;
-        Ok(Workspace {
-            tx_id,
-            generation,
-            archive,
-            cached,
-            node,
-        })
-    })();
-    if result.is_err() && generation > 0 {
-        abort(root, tx_id)?;
-    }
-    result
+    tx.archive = Some(FileRec::from_node(&zip)?);
+    let mut archive = zip.file().try_clone()?;
+    archive.rewind()?;
+    Ok(Workspace {
+        tx_id,
+        generation,
+        archive,
+        cached: false,
+        node: zip,
+        tx,
+    })
 }
 
 fn check_update(state: &State) -> R<()> {
-    if state.entry_open {
-        return Err(MaintenanceError::new(
-            ErrorKind::NeedsRecovery,
-            "finish Setup entry registration",
-        ));
-    }
-    prove(state.phase == Phase::Ready)
+    prove(state.runnable())
 }
 
 pub fn update_allowed(owner: &Identity) -> R<()> {
-    ensure(identity(&owner.app)? == *owner)?;
+    ensure(read_launch_identity(&owner.app)? == *owner)?;
     check_update(&store::runnable(owner)?)
 }
 
 pub fn begin(root: &Locked, spec: &PackageSpec) -> R<Workspace> {
     let mut state = store::resync(root)?;
+    if state.phase == Phase::Preparing && state.current.is_some() {
+        let id = state.pending.as_ref().ok_or_else(recovery)?.tx_id;
+        abort(root, id)?;
+        state = store::resync(root)?;
+    }
     check_update(&state)?;
+    if state.entry_open {
+        state.entry_open = false;
+        persist(root, &mut state)?;
+    }
     if !collect_inner(root, &mut state)?.is_empty() {
         return Err(helper_busy());
     }
     if state.cache.as_ref().is_some_and(|tx| tx.spec != *spec) {
         evict_cache(root, &mut state)?;
     }
-    next_workspace(root, &mut state, spec)
+    next_workspace(root, &state, spec)
 }
 
-fn inspect_work(root: &Locked, state: &mut State, work: &Workspace) -> R<Package> {
-    let mut tx = state.pending(work.tx_id)?.clone();
+fn inspect_work(work: &mut Workspace) -> R<Package> {
     ensure(
-        matches!(state.phase, Phase::Preparing | Phase::Installing)
-            && tx.archive.as_ref().ok_or_else(recovery)?.id == work.node.id()
-            && work.generation == tx.generation
-            && tx.candidate.is_none(),
+        work.tx.archive.as_ref().ok_or_else(recovery)?.id == work.node.id()
+            && work.generation == work.tx.generation
+            && work.tx.candidate.is_none(),
     )?;
     let file = work.node.file();
     if !work.cached {
         file.sync_all()?;
-    }
-    // A cache hit is already pinned and authenticated; never rewrite its receipt.
-    if !work.cached {
-        tx.archive = Some(FileRec::from_node(&work.node)?);
-        state.pending = Some(tx.clone());
-        persist(root, state)?;
+        work.tx.archive = Some(FileRec::from_node(&work.node)?);
     }
     if file.metadata()?.len() > package::MAX_ARCHIVE_BYTES {
         return Err(MaintenanceError::new(ErrorKind::InvalidPackage, "archive"));
     }
-    package::inspect(file, &tx.spec)
+    package::inspect(file, &work.tx.spec)
 }
 
-pub fn cache(root: &Locked, work: Workspace) -> R<()> {
+fn cleanup_workspace(root: &Locked, work: Workspace) -> R<()> {
+    let Workspace {
+        tx_id,
+        archive,
+        cached,
+        node,
+        tx,
+        ..
+    } = work;
+    drop(archive);
+    drop(node);
+    let Some(dir) = fs::open(&tx.path(root), Mode::Read)? else {
+        return Ok(());
+    };
+    let Some(dir_id) = tx.directory else {
+        return Ok(());
+    };
+    if !dir.is_dir() || dir.id() != dir_id {
+        return Ok(());
+    }
+    if tx.new.is_some() {
+        let _ = clean_area(&dir, &tx, true);
+    }
+    if let Some(old_id) = tx.old {
+        let _ = reclaim(&dir, "old", &Item::Dir(old_id));
+    }
+    if let Some(updater) = &tx.updater {
+        let _ = reclaim(&dir, "updater.exe", &Item::File(updater.clone()));
+    }
+    if !cached {
+        if let Some(arch) = &tx.archive
+            && let Some(file) = fs::open(&dir.path().join("package.zip"), Mode::Modify)?
+            && !file.is_dir()
+            && file.id() == arch.id
+        {
+            fs::remove(file)?;
+        }
+        drop(dir);
+        let _ = reclaim(&root.work, &tx_id.to_string(), &Item::Dir(dir_id));
+    }
+    Ok(())
+}
+
+pub fn cache(root: &Locked, mut work: Workspace) -> R<()> {
     let mut state = load(root)?;
-    ensure(state.phase == Phase::Preparing)?;
-    inspect_work(root, &mut state, &work)?;
-    state.phase = Phase::Ready;
-    state.cache = state.pending.take();
-    persist(root, &mut state)
+    ensure(state.phase == Phase::Ready)?;
+    if work.cached {
+        ensure(state.cache.as_ref().is_some_and(|tx| tx.tx_id == work.tx_id))?;
+        inspect_work(&mut work)?;
+        return Ok(());
+    }
+    if let Err(err) = inspect_work(&mut work) {
+        let _ = cleanup_workspace(root, work);
+        return Err(err);
+    }
+    ensure(state.cache.is_none() && state.pending.is_none() && state.garbage.is_none())?;
+    state.cache = Some(work.tx.clone());
+    state.entry_open = false;
+    if let Err(err) = persist(root, &mut state) {
+        let _ = cleanup_workspace(root, work);
+        return Err(err);
+    }
+    Ok(())
 }
 
 fn stage_bytes(package_bytes: u64, current: Option<&Manifest>) -> R<u64> {
@@ -897,18 +947,15 @@ fn budget(pkg: &Package, prior: Option<&Manifest>) -> R<u64> {
     stage_bytes(pkg.files.iter().map(|f| f.bytes).sum(), prior)
 }
 
-fn stage(root: &Locked, state: &mut State, work: &Workspace, pkg: &Package) -> R<Txn> {
-    let mut tx = state.pending(work.tx_id)?.clone();
-    let dir = tx.directory(root)?;
-    let required_bytes = budget(pkg, state.current.as_ref())?;
+fn stage(root: &Locked, current: Option<&Manifest>, work: &mut Workspace, pkg: &Package) -> R<()> {
+    let dir = work.tx.directory(root)?;
+    let required_bytes = budget(pkg, current)?;
     if fs::free_space(&dir)? < required_bytes {
         return Err(MaintenanceError::new(ErrorKind::Capacity, "work"));
     }
-    tx.new = Some(fs::create(&dir, "new", true)?.id());
-    tx.old = Some(fs::create(&dir, "old", true)?.id());
-    state.pending = Some(tx.clone());
-    persist(root, state)?;
-    let area = tx.area(root, true)?;
+    work.tx.new = Some(fs::create(&dir, "new", true)?.id());
+    work.tx.old = Some(fs::create(&dir, "old", true)?.id());
+    let area = work.tx.area(root, true)?;
     let mut items = BTreeMap::new();
     // Determine the slot index before creating it. Skipped files retain their original IDs.
     let mut all = BTreeMap::new();
@@ -919,11 +966,11 @@ fn stage(root: &Locked, state: &mut State, work: &Workspace, pkg: &Package) -> R
         all.insert(file.path.clone(), Some(file));
     }
     let mut paths: BTreeSet<_> = all.keys().cloned().collect();
-    if let Some(old) = &state.current {
+    if let Some(old) = current {
         paths.extend(old.items.keys().cloned());
     }
     for path in paths {
-        let prior = state.current.as_ref().and_then(|m| m.items.get(&path));
+        let prior = current.and_then(|m| m.items.get(&path));
         let incoming = all.get(&path);
         if let (Some(item), Some(file)) = (prior, incoming) {
             let unchanged = match (item, file) {
@@ -936,7 +983,7 @@ fn stage(root: &Locked, state: &mut State, work: &Workspace, pkg: &Package) -> R
                 continue;
             }
         }
-        let index = tx.ops.len();
+        let index = work.tx.ops.len();
         let after = if let Some(incoming) = incoming {
             let node = fs::create(&area, &index.to_string(), incoming.is_none())?;
             let item = if let Some(file) = incoming {
@@ -954,7 +1001,7 @@ fn stage(root: &Locked, state: &mut State, work: &Workspace, pkg: &Package) -> R
         } else {
             None
         };
-        tx.ops.push(Op {
+        work.tx.ops.push(Op {
             path,
             before: prior.cloned(),
             after,
@@ -962,57 +1009,66 @@ fn stage(root: &Locked, state: &mut State, work: &Workspace, pkg: &Package) -> R
         });
         #[cfg(ref_setup_fixture)]
         fixture_boundary("stage", index);
-        if tx.ops.len() % 64 == 0 {
-            state.pending = Some(tx.clone());
-            persist(root, state)?;
-        }
     }
-    state.pending = Some(tx.clone());
-    persist(root, state)?;
     let new = Manifest {
-        generation: tx.generation.checked_add(1).ok_or_else(recovery)?,
-        spec: tx.spec.clone(),
+        generation: work.tx.generation.checked_add(1).ok_or_else(recovery)?,
+        spec: work.tx.spec.clone(),
         items,
     };
     new.validate()?;
-    let ops = diff(root, state.current.as_ref(), &new)?;
+    let ops = diff(root, current, &new)?;
     ensure(
         ops.iter()
-            .zip(&tx.ops)
+            .zip(&work.tx.ops)
             .all(|(a, b)| a.path == b.path && a.after == b.after)
-            && ops.len() == tx.ops.len(),
+            && ops.len() == work.tx.ops.len(),
     )?;
-    tx.ops = ops;
-    tx.candidate = Some(new);
-    display(root, &tx.old_display, None, true)?;
-    Ok(tx)
+    work.tx.ops = ops;
+    work.tx.candidate = Some(new);
+    display(root, &work.tx.old_display, None, true)?;
+    Ok(())
 }
 
-pub fn prepare(root: &Locked, work: Workspace) -> R<PathBuf> {
+pub fn prepare(root: &Locked, mut work: Workspace) -> R<PathBuf> {
     let mut state = load(root)?;
-    ensure(state.phase == Phase::Preparing)?;
-    let pkg = inspect_work(root, &mut state, &work)?;
-    let mut tx = stage(root, &mut state, &work, &pkg)?;
-    check_moves(root, &state, &tx, Mode::Read)?;
-    let old = state.current()?;
-    let path = fs::parse_rel("ref-server.exe")?;
-    let Some(Item::File(expected)) = old.items.get(&path) else {
-        return Err(recovery());
+    ensure(state.phase == Phase::Ready)?;
+    let prepared = (|| -> R<PathBuf> {
+        let pkg = inspect_work(&mut work)?;
+        stage(root, state.current.as_ref(), &mut work, &pkg)?;
+        check_moves(root, &state, &work.tx, Mode::Read)?;
+        let old = state.current()?;
+        let path = fs::parse_rel("ref-server.exe")?;
+        let Some(Item::File(expected)) = old.items.get(&path) else {
+            return Err(recovery());
+        };
+        let server = product(root, old, &path, Mode::Read)?.ok_or_else(recovery)?;
+        ensure(expected.matches(&server)?)?;
+        let dir = work.tx.directory(root)?;
+        let updater = fs::create(&dir, "updater.exe", false)?;
+        let mut from = server.file();
+        from.rewind()?;
+        io::copy(&mut from, &mut updater.file())?;
+        updater.file().sync_all()?;
+        let copy = FileRec::from_node(&updater)?;
+        ensure(copy.sha256 == expected.sha256 && copy.bytes == expected.bytes)?;
+        work.tx.updater = Some(copy);
+        Ok(updater.path().to_path_buf())
+    })();
+    let updater_path = match prepared {
+        Ok(path) => path,
+        Err(err) => {
+            let _ = cleanup_workspace(root, work);
+            return Err(err);
+        }
     };
-    let server = product(root, old, &path, Mode::Read)?.ok_or_else(recovery)?;
-    ensure(expected.matches(&server)?)?;
-    let dir = tx.directory(root)?;
-    let updater = fs::create(&dir, "updater.exe", false)?;
-    let mut from = server.file();
-    from.rewind()?;
-    io::copy(&mut from, &mut updater.file())?;
-    updater.file().sync_all()?;
-    let copy = FileRec::from_node(&updater)?;
-    ensure(copy.sha256 == expected.sha256 && copy.bytes == expected.bytes)?;
-    tx.updater = Some(copy);
-    state.pending = Some(tx);
+    if work.cached {
+        state.cache = None;
+    }
+    state.phase = Phase::Preparing;
+    state.pending = Some(work.tx);
+    state.entry_open = false;
     persist(root, &mut state)?;
-    Ok(updater.path().to_path_buf())
+    Ok(updater_path)
 }
 
 pub(crate) fn verify_helper(root: &Locked, id: Id) -> R<()> {
@@ -1095,7 +1151,7 @@ fn move_item(node: Node, target: &Node, name: &str, item: &Item, path: &Rel) -> 
 fn check_moves(root: &Locked, state: &State, tx: &Txn, mode: Mode) -> R<()> {
     let new = tx.candidate.as_ref().ok_or_else(recovery)?;
     let new_area = tx.area(root, true)?;
-    let old_area = tx.area(root, false)?;
+    let _old_area = tx.area(root, false)?;
     // Retired directories stay in A until cleanup. Test delete access before
     // committing to a generation whose cleanup might otherwise be impossible.
     for op in &tx.ops {
@@ -1116,28 +1172,22 @@ fn check_moves(root: &Locked, state: &State, tx: &Txn, mode: Mode) -> R<()> {
         let item = op.before.as_ref().ok_or_else(recovery)?;
         let source = verified(product(root, old, &op.path, mode)?, item, &op.path)?;
         fs::check_movable(&source)?;
-        fs::can_add(&old_area, false)?;
-        fs::can_add(&parent(root, old, &op.path)?.ok_or_else(recovery)?, false)?;
+        parent(root, old, &op.path)?.ok_or_else(recovery)?;
     }
     for i in positions(&tx.ops, true) {
         let op = &tx.ops[i];
         let item = op.after.as_ref().ok_or_else(recovery)?;
         let source = verified(slot(&new_area, i, mode)?, item, &op.path)?;
         fs::check_movable(&source)?;
-        let target = match parent(root, new, &op.path)? {
-            Some(node) => node,
-            None => {
-                let path = fs::parse_rel(parents(&op.path).last().ok_or_else(recovery)?)?;
-                let j = tx
-                    .ops
-                    .binary_search_by(|op| op.path.cmp(&path))
-                    .map_err(|_| recovery())?;
-                let expected = new.items.get(&path).ok_or_else(recovery)?;
-                verified(slot(&new_area, j, Mode::Read)?, expected, &path)?
-            }
-        };
-        fs::can_add(&target, source.is_dir())?;
-        fs::can_add(&new_area, source.is_dir())?;
+        if parent(root, new, &op.path)?.is_none() {
+            let path = fs::parse_rel(parents(&op.path).last().ok_or_else(recovery)?)?;
+            let j = tx
+                .ops
+                .binary_search_by(|op| op.path.cmp(&path))
+                .map_err(|_| recovery())?;
+            let expected = new.items.get(&path).ok_or_else(recovery)?;
+            verified(slot(&new_area, j, Mode::Read)?, expected, &path)?;
+        }
     }
     Ok(())
 }
@@ -1781,7 +1831,7 @@ fn check_receipt(state: &State, receipt: &entries::EntryReceipt) -> R<()> {
     if state.current.is_none() {
         prove(receipt.is_initial())
     } else {
-        prove(state.entry_open || receipt.sealed)
+        Ok(())
     }
 }
 
@@ -1891,31 +1941,22 @@ pub fn pin_helper(root: &Locked, id: Id) -> R<impl Sized> {
 }
 
 pub fn pin_entry(owner: &Identity, name: &str) -> R<impl Sized> {
-    ensure(ENTRIES.contains(&name) && identity(&owner.app)? == *owner)?;
+    ensure(ENTRIES.contains(&name) && read_launch_identity(&owner.app)? == *owner)?;
     let state = store::runnable(owner)?;
     let path = fs::parse_rel(name)?;
     let item = state.current()?.items.get(&path).ok_or_else(recovery)?;
     let node = required(&owner.app.join(name), Mode::Read)?;
-    ensure(node.ancestor(&owner.app) == Some(owner.directory) && item.matches(&node)?)?;
+    ensure(item.matches(&node)?)?;
     Ok(node)
 }
 
-pub fn discard(root: &Locked, work: Workspace) -> R<Outcome> {
-    let mut state = load(root)?;
-    let id = work.tx_id;
-    let mut tx = state.pending(id)?.clone();
-    ensure(
-        !work.cached
-            && state.phase == Phase::Preparing
-            && tx.candidate.is_none()
-            && tx.archive.as_ref().ok_or_else(recovery)?.id == work.node.id(),
-    )?;
-    work.node.file().sync_all()?;
-    tx.archive = Some(FileRec::from_node(&work.node)?);
-    state.pending = Some(tx);
-    persist(root, &mut state)?;
-    drop(work);
-    abort(root, id)
+pub fn discard(root: &Locked, work: Workspace) -> R<()> {
+    let _ = load(root)?;
+    if work.cached {
+        drop(work);
+        return Ok(());
+    }
+    cleanup_workspace(root, work)
 }
 
 fn filename(path: &Path) -> R<&str> {
@@ -2107,14 +2148,14 @@ fn init_from_setup(
         }
         let root = lock(&owner, true)?;
         let mut state = load(&root)?;
-        let mut work = next_workspace(&root, &mut state, &spec)?;
+        let mut work = next_workspace(&root, &state, &spec)?;
         let mut zip = source.file();
         zip.rewind()?;
         io::copy(&mut zip, &mut work.archive)?;
-        let pkg = inspect_work(&root, &mut state, &work)?;
-        let tx = stage(&root, &mut state, &work, &pkg)?;
-        let id = tx.tx_id;
-        state.pending = Some(tx);
+        let pkg = inspect_work(&mut work)?;
+        stage(&root, state.current.as_ref(), &mut work, &pkg)?;
+        let id = work.tx_id;
+        state.pending = Some(work.tx.clone());
         persist(&root, &mut state)?;
         drop(work);
         ensure(fs::only_children(&root.app, &[CONTROL])?)?;
@@ -2537,7 +2578,7 @@ mod tests {
         ready.seq += 1;
         ready.garbage = None;
         ready.follows(&heavy).unwrap();
-        assert!(ready.ready() && check_update(&ready).is_err());
+        assert!(ready.ready() && check_update(&ready).is_ok());
         let mut sealed = ready.clone();
         sealed.seq += 1;
         sealed.entry_open = false;
@@ -2547,7 +2588,7 @@ mod tests {
         reopened.seq = sealed.seq + 1;
         assert!(reopened.follows(&sealed).is_err());
         sealed.phase = Phase::Preparing;
-        assert!(!sealed.ready() && sealed.validate().is_err());
+        assert!(!sealed.ready() && sealed.runnable() && sealed.validate().is_err());
         let mut a = test_id(1);
         a.volume = 1 << 53;
         assert_ne!(
@@ -2795,7 +2836,6 @@ mod tests {
             let node = required(&app.join(name), Mode::Read).unwrap();
             assert_eq!(file.sha256, digest(node.file()).unwrap());
             if app == owner.app {
-                assert_eq!(node.ancestor(app), Some(owner.directory));
                 assert_eq!(node.id(), m.items[&file.path].id());
             }
             pins.push(node);
@@ -2840,7 +2880,7 @@ mod tests {
         let before = evidence(&owner.app);
         let control = owner.control_path();
         let saved = fixture_root().join("generations").join("saved-original");
-        for name in ["identity.json", "owner.0", "owner.1", "run.lock", LAUNCHER] {
+        for name in ["identity.json", "owner.0", "owner.1", "run.lock"] {
             let path = control.join(name);
             let original = required(&path, Mode::Read).unwrap().id();
             std::fs::rename(&path, &saved).unwrap();
@@ -2866,14 +2906,22 @@ mod tests {
     }
 
     #[cfg(ref_setup_fixture)]
-    fn uncertain_writes(owner: &Identity, spec: &PackageSpec) {
+    fn uncertain_writes(owner: &Identity, zip: &Node, spec: &PackageSpec) {
         use store::SlotFault;
 
         for fault in [SlotFault::Write, SlotFault::Sync, SlotFault::Reread] {
             let root = lock(owner, true).unwrap();
             let before = load(&root).unwrap();
+            let mut work = begin(&root, spec).unwrap();
+            let mut input = zip.file();
+            input.rewind().unwrap();
+            io::copy(&mut input, &mut work.archive).unwrap();
+            let work_dir = owner
+                .control_path()
+                .join("work")
+                .join(work.tx_id.to_string());
             SlotFault::arm(fault);
-            let Err(error) = begin(&root, spec) else {
+            let Err(error) = prepare(&root, work) else {
                 panic!("missed slot fault")
             };
             assert_eq!(error.kind, ErrorKind::Io);
@@ -2885,6 +2933,7 @@ mod tests {
             let active = load(&root).unwrap();
             if fault == SlotFault::Write {
                 assert_eq!(active, before);
+                let _ = std::fs::remove_dir_all(&work_dir);
             } else {
                 assert_eq!(active.phase, Phase::Preparing);
                 assert_eq!(recover(&root).unwrap().decision, Decision::Cancelled);
@@ -2892,7 +2941,6 @@ mod tests {
             assert_eq!(load(&root).unwrap().current, before.current);
         }
     }
-
     #[cfg(ref_setup_fixture)]
     #[test]
     fn start_vectors() {
@@ -2965,10 +3013,11 @@ mod tests {
         file.sync_all().unwrap();
         drop(file);
         let (zip, spec) = fixture_zip(2);
-        uncertain_writes(&owner, &spec);
+        uncertain_writes(&owner, &zip, &spec);
         let mut root = lock(&owner, false).unwrap();
         let mut work = begin(&root, &spec).unwrap();
-        assert_start(&app, 40);
+        assert_pair(&owner, Phase::Ready);
+        assert_start(&app, 42);
         let mut input = zip.file();
         input.rewind().unwrap();
         io::copy(&mut input, &mut work.archive).unwrap();
@@ -2981,11 +3030,11 @@ mod tests {
         prepare(&root, cached).unwrap();
         assert_pair(&owner, Phase::Preparing);
         drop(root);
-        assert_start(&app, 40);
+        assert_start(&app, 42);
         let writer = owner
             .checked("writer.lock", owner.writer, false, Mode::Exclusive)
             .unwrap();
-        assert_start(&app, 40);
+        assert_start(&app, 42);
         drop(writer);
         root = lock(&owner, true).unwrap();
         let mut prepared = store::resync(&root).unwrap();

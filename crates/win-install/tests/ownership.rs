@@ -559,12 +559,11 @@ fn work_residue() {
     readonly.set_readonly(true);
     fs::set_permissions(&server, readonly).unwrap();
     let work = download();
-    let id = work.tx_id;
     assert_eq!(
         txn::prepare(&root, work).unwrap_err().kind,
         ErrorKind::Conflict
     );
-    assert_eq!(txn::abort(&root, id).unwrap().decision, Decision::Cancelled);
+    assert_eq!(active(&owner).1["phase"], "Ready");
     fs::set_permissions(&server, permissions).unwrap();
     let work = download();
     let cache = control(&owner).join("work").join(work.tx_id.to_string());
@@ -580,45 +579,28 @@ fn work_residue() {
     txn::discard(&root, work).unwrap();
     let mut work = txn::begin(&root, &spec).unwrap();
     work.archive.write_all(b"partial").unwrap();
-    assert_eq!(
-        txn::discard(&root, work).unwrap().decision,
-        Decision::Cancelled
-    );
+    txn::discard(&root, work).unwrap();
+    assert_eq!(active(&owner).1["phase"], "Ready");
+    // Dropping an unpublished download never locks out startup or future updates.
     let mut lost = txn::begin(&root, &spec).unwrap();
     lost.archive.write_all(b"partial").unwrap();
     lost.archive.sync_all().unwrap();
     let dir = control(&owner).join("work").join(lost.tx_id.to_string());
     drop((lost, root));
-    let reject = || {
-        let before = slots(&owner);
-        for _ in 0..2 {
-            let error = txn::recover(&lock(&owner, true).unwrap()).unwrap_err();
-            assert_eq!(
-                (error.kind, error.stage),
-                (ErrorKind::NeedsRecovery, "work")
-            );
-            assert_eq!(before, slots(&owner));
-        }
-    };
-    reject();
-    let saved = fixture_root().join("work_residue/partial");
-    fs::rename(dir.join("package.zip"), &saved).unwrap();
-    assert_eq!(fs::read(&saved).unwrap(), b"partial");
-    restored(&owner, Decision::Cancelled, 1, &path);
+    assert_eq!(active(&owner).1["phase"], "Ready");
+    assert!(matches!(classify(&owner.app, TARGET), Scope::Managed(_)));
+    assert_eq!(fs::read(dir.join("package.zip")).unwrap(), b"partial");
+    fs::remove_dir_all(&dir).unwrap();
+    // Killing a child mid-stage before publish leaves Ready unchanged and app runnable.
     let mut child = Driver::start(3, false);
-    let index = child.pause("stage", 0);
+    let _index = child.pause("stage", 0);
     let (_, state) = active(&owner);
-    assert_eq!(state["phase"], "Preparing");
-    assert_eq!(state["pending"]["ops"].as_array().unwrap().len(), 0);
-    let dir = tx_dir(&owner, &state);
-    let fragment = dir.join(format!("new/{index}"));
-    assert!(fragment.try_exists().unwrap());
+    assert_eq!(state["phase"], "Ready");
+    assert!(state["pending"].is_null());
     child.interrupt();
-    reject();
-    fs::rename(fragment, fixture_root().join("work_residue/fragment")).unwrap();
-    let unknown = dir.join("personal");
-    fs::write(&unknown, b"mine").unwrap();
-    reject();
-    fs::rename(unknown, fixture_root().join("work_residue/personal")).unwrap();
-    restored(&owner, Decision::Cancelled, 1, &path);
+    assert!(matches!(classify(&owner.app, TARGET), Scope::Managed(_)));
+    for entry in fs::read_dir(control(&owner).join("work")).unwrap() {
+        fs::remove_dir_all(entry.unwrap().path()).unwrap();
+    }
+    assert_generation(&owner, fixture_root(), 1, &path);
 }

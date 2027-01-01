@@ -67,6 +67,21 @@ impl Kind {
         }
     }
 
+    fn order(self) -> u8 {
+        match self {
+            Self::Desktop => 0,
+            Self::Menu => 1,
+            Self::Folder => 2,
+        }
+    }
+
+    fn permitted(self, selected: Selection) -> bool {
+        match self {
+            Self::Desktop => selected.desktop,
+            Self::Menu | Self::Folder => selected.menu,
+        }
+    }
+
     fn target(self, app: &Path) -> PathBuf {
         match self {
             Self::Desktop | Self::Menu => app.join(GUI),
@@ -102,6 +117,7 @@ struct Selection {
     menu: bool,
 }
 
+#[cfg(test)]
 impl Selection {
     fn check_literal(self, app: &Path) -> R<()> {
         if self.desktop {
@@ -264,47 +280,40 @@ impl EntryReceipt {
         };
 
         if let Some(dir) = &self.menu_dir {
-            let ready = selected.menu && selected.desktop == self.desktop();
             let named = dir.path.is_absolute() && dir.path.file_name() == Some(MENU_DIR.as_ref());
-            if !ready || !named || dir.id.volume != dir.parent.volume {
+            if !selected.menu || !named || dir.id.volume != dir.parent.volume {
                 return Err(invalid());
             }
         }
-        let expected = [Kind::Desktop, Kind::Menu, Kind::Folder]
-            .into_iter()
-            .filter(|kind| match kind {
-                Kind::Desktop => selected.desktop,
-                Kind::Menu | Kind::Folder => selected.menu,
-            });
-        let mut actual = self.shortcuts.iter();
-        for kind in expected {
-            let Some(link) = actual.next() else {
-                if self.sealed {
-                    return Err(invalid());
-                }
-                break;
-            };
-            if link.kind != kind || link.target.as_os_str() != kind.target(app).as_os_str() {
+        let mut prev_order: Option<u8> = None;
+        for link in &self.shortcuts {
+            let order = link.kind.order();
+            if !link.kind.permitted(selected) || prev_order.is_some_and(|prev| prev >= order) {
+                return Err(invalid());
+            }
+            prev_order = Some(order);
+            if link.target.as_os_str() != link.kind.target(app).as_os_str() {
                 return Err(invalid());
             }
             let named =
-                link.path.is_absolute() && link.path.file_name() == Some(kind.name().as_ref());
+                link.path.is_absolute() && link.path.file_name() == Some(link.kind.name().as_ref());
             if !named || link.parent.volume != link.id.volume {
                 return Err(invalid());
             }
-            if kind != Kind::Desktop {
+            if link.kind != Kind::Desktop {
                 let dir = self.menu_dir.as_ref().ok_or_else(invalid)?;
-                let expected = dir.path.join(kind.name());
+                let expected = dir.path.join(kind_name(link.kind));
                 if link.parent != dir.id || link.path.as_os_str() != expected.as_os_str() {
                     return Err(invalid());
                 }
             }
         }
-        if actual.next().is_some() {
-            return Err(invalid());
-        }
         Ok(())
     }
+}
+
+fn kind_name(kind: Kind) -> &'static str {
+    kind.name()
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -473,7 +482,7 @@ fn check_short(frame: &[u8], prev: &Envelope, app: &Path) -> R<()> {
 
     // EOF alone does not prove that any canonical successor fits this frame.
     let mut next = prev.clone();
-    let Some(selected) = prev.receipt.selection else {
+    if prev.receipt.selection.is_none() {
         for desktop in [false, true] {
             for menu in [false, true] {
                 next.receipt.selection = Some(Selection { desktop, menu });
@@ -483,17 +492,21 @@ fn check_short(frame: &[u8], prev: &Envelope, app: &Path) -> R<()> {
             }
         }
         return Err(invalid());
-    };
-    if selected.desktop == prev.receipt.desktop() && selected.menu == prev.receipt.menu() {
-        next.receipt.sealed = true;
-    } else {
-        // Never invent a missing path or FileId. Only the outer checksum may be partial.
-        let id = prev.install_id;
-        let header = format!(r#"{{"schema":{SCHEMA},"installId":"{id}","receipt":"#);
-        let bytes = body.strip_prefix(header.as_bytes()).ok_or_else(invalid)?;
-        let mut de = serde_json::Deserializer::from_slice(bytes);
-        next.receipt = EntryReceipt::deserialize(&mut de).map_err(|_| invalid())?;
     }
+    let mut sealed = prev.clone();
+    sealed.receipt.sealed = true;
+    if sealed.receipt.validate(app).is_ok()
+        && sealed.receipt.follows(&prev.receipt).is_ok()
+        && sealed.has_prefix(body)?
+    {
+        return Ok(());
+    }
+    // Never invent a missing path or FileId. Only the outer checksum may be partial.
+    let id = prev.install_id;
+    let header = format!(r#"{{"schema":{SCHEMA},"installId":"{id}","receipt":"#);
+    let bytes = body.strip_prefix(header.as_bytes()).ok_or_else(invalid)?;
+    let mut de = serde_json::Deserializer::from_slice(bytes);
+    next.receipt = EntryReceipt::deserialize(&mut de).map_err(|_| invalid())?;
     next.receipt.validate(app)?;
     next.receipt.follows(&prev.receipt)?;
     if !next.has_prefix(body)? {
@@ -652,7 +665,6 @@ impl Envelope {
             return Err(invalid());
         }
         retry(self.receipt.selection == Some(selected))?;
-        selected.check_literal(&self.app)?;
         let mut pins = Vec::new();
         for link in &self.receipt.shortcuts {
             let original = link
@@ -671,24 +683,39 @@ impl Envelope {
         }
         self.receipt.select(selected)?;
         self.persist(file)?;
-        // Keep all three objects pinned through the final group acknowledgement.
-        let mut pins = Vec::new();
         let app = self.app.clone();
-        selected.check_literal(&app)?;
+        // Desktop and Start Menu shortcuts are independent best-effort options.
+        // Only receipt/state corruption aborts installation; shortcut failures leave
+        // existing user files intact and seal the subset that actually succeeded.
         if selected.desktop {
-            let desktop = shell::folder(Kind::Desktop)
+            let desktop = shell::check_literal(&app)
+                .and_then(|()| shell::folder(Kind::Desktop))
                 .and_then(|path| directory(&path))
-                .map_err(at("desktop"))?;
-            let node = self
-                .publish(file, &app, &desktop, Kind::Desktop)
-                .map_err(at("desktop"))?;
-            pins.push(node);
+                .and_then(|dir| self.publish(file, &app, &dir, Kind::Desktop))
+                .map_err(at("desktop"));
+            if let Err(error) = desktop
+                && fatal_entry(&error)
+            {
+                return Err(error);
+            }
         }
         if selected.menu {
-            let menu = self.menu_dir(file).map_err(at("menu"))?;
-            for kind in [Kind::Menu, Kind::Folder] {
-                let node = self.publish(file, &app, &menu, kind).map_err(at("menu"))?;
-                pins.push(node);
+            let menu = shell::check_literal(&app)
+                .and_then(|()| self.menu_dir(file))
+                .map_err(at("menu"));
+            match menu {
+                Ok(dir) => {
+                    for kind in [Kind::Menu, Kind::Folder] {
+                        let published = self.publish(file, &app, &dir, kind).map_err(at("menu"));
+                        if let Err(error) = published
+                            && fatal_entry(&error)
+                        {
+                            return Err(error);
+                        }
+                    }
+                }
+                Err(error) if fatal_entry(&error) => return Err(error),
+                Err(_) => {}
             }
         }
         self.receipt.sealed = true;
@@ -780,7 +807,21 @@ fn write_link(mut file: &File, bytes: &[u8], expected: Digest) -> R<()> {
     Ok(())
 }
 
+fn fatal_entry(error: &MaintenanceError) -> bool {
+    error.stage == "state" || error.kind == ErrorKind::NeedsRecovery
+}
+
 fn original_directory(path: &Path, id: FileId) -> R<Option<Node>> {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    match std::fs::symlink_metadata(path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err.into()),
+        Ok(meta) if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 => {
+            return Err(conflict());
+        }
+        Ok(_) => {}
+    }
     match fs::open(path, Mode::Read)? {
         Some(node) if !node.is_dir() || node.id() != id => Err(conflict()),
         other => Ok(other),
@@ -791,12 +832,11 @@ impl Shortcut {
     // The receipt binds the verified target, working directory and zero arguments
     // to these exact bytes. Never let Shell parse a user replacement.
     fn matches(&self, node: &Node) -> R<bool> {
-        let same_path = self.path.as_os_str() == node.path().as_os_str();
+        let same_path = self.path.as_os_str().eq_ignore_ascii_case(node.path().as_os_str());
         if !same_path || node.is_dir() || self.id != node.id() {
             return Ok(false);
         }
-        let parent = node.path().parent().ok_or_else(invalid)?;
-        if node.ancestor(parent) != Some(self.parent) || node.file().metadata()?.len() > MAX_LINK {
+        if node.file().metadata()?.len() > MAX_LINK {
             return Ok(false);
         }
         Ok(crate::digest(node.file())? == self.sha256)
@@ -810,7 +850,7 @@ impl Shortcut {
             (base.join(MENU_DIR), menu.ok_or_else(invalid)?.parent)
         };
         let path = parent.join(self.kind.name());
-        if path.as_os_str() != self.path.as_os_str() {
+        if !path.as_os_str().eq_ignore_ascii_case(self.path.as_os_str()) {
             return Err(conflict());
         }
         let Some(_known) = original_directory(&base, base_id)? else {
@@ -827,9 +867,6 @@ impl Shortcut {
         let Some(node) = fs::open(&path, mode)? else {
             return Ok(None);
         };
-        if self.kind != Kind::Desktop && node.ancestor(&base) != Some(base_id) {
-            return Err(conflict());
-        }
         if !self.matches(&node)? {
             return Err(conflict());
         }
@@ -851,7 +888,7 @@ impl MenuDir {
         }
         let programs = shell::folder(Kind::Menu)?;
         let path = programs.join(MENU_DIR);
-        if path.as_os_str() != self.path.as_os_str() {
+        if !path.as_os_str().eq_ignore_ascii_case(self.path.as_os_str()) {
             return Ok(1);
         }
         let Some(_programs) = original_directory(&programs, self.parent)? else {
@@ -865,7 +902,7 @@ impl MenuDir {
         let Some(dir) = fs::open(&path, Mode::Modify)? else {
             return Ok(0);
         };
-        if !dir.is_dir() || dir.id() != self.id || dir.ancestor(&programs) != Some(self.parent) {
+        if !dir.is_dir() || dir.id() != self.id {
             return Ok(1);
         }
         if !dir.empty()? {
@@ -1368,6 +1405,8 @@ mod tests {
             .rposition(|w| w == digest)
             .unwrap();
         let needs_new_object = (4..=7).contains(&index);
+        let mut sealed_before = before.clone();
+        sealed_before.receipt.sealed = true;
         for len in [
             1,
             12,
@@ -1380,7 +1419,11 @@ mod tests {
         ] {
             let range = start..start + len;
             cut[range.clone()].copy_from_slice(&image[range]);
-            if !before.receipt.committed || needs_new_object && len < receipt_end {
+            let seal_prefix = before.receipt.selection.is_some()
+                && sealed_before.has_prefix(&cut[start + 1..start + len])?;
+            if !before.receipt.committed
+                || (needs_new_object && len < receipt_end && !seal_prefix)
+            {
                 rejected(&cut);
                 continue;
             }
@@ -1393,7 +1436,6 @@ mod tests {
         }
         Ok(())
     }
-
     fn check_short_prefixes(image: &[u8]) -> R<()> {
         let after = |index: usize, field: &str| {
             let start = index * FRAME_BYTES;
@@ -1575,8 +1617,11 @@ mod tests {
         receipt = reload(receipt)?;
         assert!(!receipt.menu());
         assert!(receipt.select(NONE).is_err());
+        // A partial subset can now seal cleanly (e.g., if one shortcut failed).
         receipt.sealed = true;
-        assert!(receipt.validate(Path::new(APP)).is_err());
+        receipt = reload(receipt)?;
+        assert!(!receipt.menu());
+        receipt.sealed = false;
         receipt.shortcuts.push(menu_link(Kind::Folder, 4));
         let mut receipt = reload(receipt)?;
         assert!(receipt.menu());
@@ -1841,5 +1886,44 @@ mod tests {
         link.sha256.0[0] ^= 1;
         assert!(!link.matches(&node)?);
         fs::remove(node)
+    }
+
+    #[cfg(ref_setup_fixture)]
+    #[test]
+    fn partial_shortcut_failure_seals_and_preserves_existing() -> R<()> {
+        let root = directory(Path::new(env!("REF_SETUP_FIXTURE_ROOT")))?;
+        let name = format!("partial-shortcuts-{:032x}", rand::random::<u128>());
+        drop(fs::create(&root, &name, true)?);
+        let app = root.path().join(name);
+        let dir = directory(&app)?;
+        drop(fs::create(&dir, GUI, false)?);
+        let desktop_dir = shell::folder(Kind::Desktop)?;
+        let occupied = desktop_dir.join(Kind::Desktop.name());
+        std::fs::write(&occupied, b"user-shortcut")?;
+        let ledger = fs::create(&dir, RECEIPT, false)?;
+        let file = ledger.file();
+        let mut record = envelope(EntryReceipt::default());
+        record.app = app.clone();
+        record.persist(file)?;
+        record.receipt.plan(ADDED)?;
+        record.persist(file)?;
+        record.receipt.commit(true)?;
+        record.persist(file)?;
+        let both = Selection {
+            desktop: true,
+            menu: true,
+        };
+        record.install_links(file, both, false)?;
+        assert!(record.receipt.sealed);
+        assert!(!record.receipt.desktop());
+        assert!(record.receipt.menu());
+        assert_eq!(std::fs::read(&occupied)?, b"user-shortcut");
+        assert_eq!(record.receipt.remove_links()?, 0);
+        assert_eq!(std::fs::read(&occupied)?, b"user-shortcut");
+        std::fs::remove_file(&occupied)?;
+        fs::remove(ledger)?;
+        fs::remove(crate::required(&app.join(GUI), Mode::Modify)?)?;
+        drop(dir);
+        fs::remove(crate::required(&app, Mode::Modify)?)
     }
 }
