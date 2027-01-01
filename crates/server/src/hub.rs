@@ -1630,7 +1630,9 @@ pub(crate) mod tests {
         let cfg_dir = dir.clone();
         let w = work.clone();
         opts.config_loader = Arc::new(move |cwd| {
-            ref_config::load_in(None, std::slice::from_ref(&cfg_dir), Some(&w), cwd, &|_| None)
+            ref_config::load_in(None, std::slice::from_ref(&cfg_dir), Some(&w), cwd, &|_| {
+                None
+            })
         });
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()

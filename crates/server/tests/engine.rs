@@ -4354,7 +4354,7 @@ async fn check_reopen(
     needles: &[String],
     f2: Option<&F2History<'_>>,
 ) {
-    let (start, mut ids) = {
+    let (start, ids) = {
         let st = s.lock();
         (
             st.window_start_seq,

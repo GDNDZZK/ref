@@ -483,11 +483,7 @@ fn address(req: &Request, tls: bool, bind: bool) -> Option<(&str, String)> {
     if tail.contains('/') {
         return None;
     }
-    let valid_tail = if bind {
-        tail == "bind"
-    } else {
-        hex_id(tail)
-    };
+    let valid_tail = if bind { tail == "bind" } else { hex_id(tail) };
     if !valid_tail {
         return None;
     }
@@ -860,7 +856,10 @@ mod tests {
         assert_eq!(decoded_size(&encoded, true).unwrap(), 20 * MIB);
         encoded.pop();
         encoded.push('A');
-        assert!(matches!(decoded_size(&encoded, true), Err(ImageError::Limit)));
+        assert!(matches!(
+            decoded_size(&encoded, true),
+            Err(ImageError::Limit)
+        ));
         drop(encoded);
         let mut big = "A".repeat(64 * MIB);
         assert_eq!(decoded_size(&big, false).unwrap(), 48 * MIB);
@@ -1009,7 +1008,10 @@ mod tests {
             .unwrap();
         let retry_res = serve(State(state.clone()), retry_req).await;
         assert_eq!(retry_res.status(), StatusCode::OK);
-        assert_eq!(retry_res.headers()[header::CACHE_CONTROL], "private, no-store");
+        assert_eq!(
+            retry_res.headers()[header::CACHE_CONTROL],
+            "private, no-store"
+        );
 
         // Owner cookie can also read observer objects.
         let owner_reads_obs = axum::http::Request::builder()

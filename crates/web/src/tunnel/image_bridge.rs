@@ -946,7 +946,10 @@ pub(super) mod tests {
         // completed() silently reaps timed-out 50 and returns 51.
         forward(&mut b, request(51, "fast:0:0"));
         let fast_wire = UpMessage::binary(serde_json::to_vec(&answer(51)).unwrap());
-        assert!(matches!(b.begin_response(fast_wire), Ok(Dispatch::Done(None))));
+        assert!(matches!(
+            b.begin_response(fast_wire),
+            Ok(Dispatch::Done(None))
+        ));
         release_slow.send(()).unwrap();
         assert!(left_slow.await.unwrap());
         let next = read(b.completed().await.unwrap());
@@ -1007,11 +1010,8 @@ pub(super) mod tests {
         }
 
         // Observer cannot send non-hello before confirmed readonly hello, nor markdown preview.
-        let mut obs = ImageBridge::new(
-            Arc::new(ImageStore::new()),
-            "http://localhost".into(),
-            true,
-        );
+        let mut obs =
+            ImageBridge::new(Arc::new(ImageStore::new()), "http://localhost".into(), true);
         assert!(obs.awaiting_observer_hello());
         assert!(
             obs.request(UpMessage::text(r#"{"id":2,"op":"ping"}"#))

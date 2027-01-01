@@ -951,14 +951,15 @@ async fn preview_is_read_only_then_save_recomputes() {
         .await
         .unwrap_err();
     assert_eq!(err.code, Some(ref_proto::ERR_CONFIG_STALE));
-    let drifted = info(call(&hub, &conn, get_team()).await);
+    let drifted = self::info(call(&hub, &conn, get_team()).await);
     assert_eq!(
         drifted.subscription_edits.as_ref().unwrap().status,
         EditStatus::Drift
     );
     ref_server::subscriptions::run_auto_update_pass(&hub, true).await;
     assert_eq!(srv.hits.load(Ordering::SeqCst), 2);
-    let explicit = info(call(&hub, &conn, save(&drifted, r#"{"external":false}"#, vec![])).await);
+    let req = save(&drifted, r#"{"external":false}"#, vec![]);
+    let explicit = self::info(call(&hub, &conn, req).await);
     assert_eq!(explicit.parsed, json!({"external": false}));
     assert_eq!(
         explicit.subscription_edits.as_ref().unwrap().status,

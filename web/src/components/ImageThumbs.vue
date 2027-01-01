@@ -72,9 +72,7 @@ function viewerItem(image: ImageRef, index: number, viewer: Viewer) {
 const items = computed(() => props.images.map((image, index) => viewerItem(image, index, index)))
 const standaloneItems = computed(() =>
   props.images.map((image, index) =>
-    index === open.value
-      ? viewerItem(image, index, 'selection')
-      : { caption: imageCaption(image), url: '' },
+    index === open.value ? viewerItem(image, index, 'selection') : { caption: imageCaption(image), url: '' },
   ),
 )
 

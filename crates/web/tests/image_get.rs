@@ -197,7 +197,10 @@ impl Link {
         assert_ne!(value, self.bind);
         assert!(set.contains("; Path=/api/image/v1/;"));
         for flag in ["HttpOnly", "SameSite=Strict", "Max-Age=86400"] {
-            assert!(set.split("; ").any(|s| s == flag), "missing {flag} in {set}");
+            assert!(
+                set.split("; ").any(|s| s == flag),
+                "missing {flag} in {set}"
+            );
         }
         assert_eq!(set.contains("; Secure"), web.tls);
         assert!(!set.to_ascii_lowercase().contains("domain="));
@@ -214,7 +217,12 @@ async fn assert_denied(req: RequestBuilder) {
     assert_eq!(response.status(), 404);
     let headers = response.headers();
     assert_eq!(headers["cache-control"], "no-store");
-    for forbidden in ["etag", "set-cookie", "location", "access-control-allow-origin"] {
+    for forbidden in [
+        "etag",
+        "set-cookie",
+        "location",
+        "access-control-allow-origin",
+    ] {
         assert!(!headers.contains_key(forbidden));
     }
     assert!(response.bytes().await.unwrap().is_empty());
@@ -303,9 +311,11 @@ async fn global_url_reuse_across_tabs_etag_and_non_stable_retries() {
 
     // Upstream errors preserve known codes without leaking raw upstream error text.
     tab2.ask(5, STORED, false).await;
-    tab2.reject(5, "attachment_missing", "attachment_missing").await;
+    tab2.reject(5, "attachment_missing", "attachment_missing")
+        .await;
     tab2.ask(6, STORED, false).await;
-    tab2.reject(6, "unknown_internal", "preview_unavailable").await;
+    tab2.reject(6, "unknown_internal", "preview_unavailable")
+        .await;
 }
 
 #[tokio::test]
@@ -330,7 +340,9 @@ async fn cookie_auth_security_and_role_isolation() {
     let mut observer = Tab::open_as(&web, &listener, OBSERVER_KEY, true).await;
 
     let owner_link = owner.link(2, STORED, GIF, false, Some("original-v1")).await;
-    let obs_link = observer.link(2, STORED, GIF, false, Some("observer-v1")).await;
+    let obs_link = observer
+        .link(2, STORED, GIF, false, Some("observer-v1"))
+        .await;
     assert_ne!(owner_link.object, obs_link.object);
 
     let owner_cookie = owner_link.bind(&web).await;
