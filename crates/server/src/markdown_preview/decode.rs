@@ -480,7 +480,11 @@ pub(super) fn validate_image(bytes: &[u8]) -> Result<()> {
             let (w, h) = (decoder.width(), decoder.height());
             let cost = raster(w.into(), h.into())? + FRAME_OVERHEAD;
             let mut work = 0;
-            while decoder.read_next_frame().map_err(|_| InvalidImage)?.is_some() {
+            while decoder
+                .read_next_frame()
+                .map_err(|_| InvalidImage)?
+                .is_some()
+            {
                 work += cost;
                 if work > ANIMATION_WORK {
                     return Err(Limit);

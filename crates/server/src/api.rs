@@ -344,7 +344,8 @@ pub async fn handle(hub: &Arc<Hub>, conn: &Arc<Conn>, req: Request) -> Reply {
             if let Request::Attach { session_id, .. } = &req {
                 conn.lock().pending_attach.remove(session_id);
             }
-            let mut snapshot = attach(hub, conn, req, readonly, None, std::convert::identity).await?;
+            let mut snapshot =
+                attach(hub, conn, req, readonly, None, std::convert::identity).await?;
             crate::session::trim_snapshot_page_bytes(&mut snapshot);
             Ok(json!({ "snapshot": snapshot }))
         }

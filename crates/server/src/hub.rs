@@ -103,9 +103,7 @@ impl QueuedFrame {
 
     /// Directly encodes into the wire JSON string without constructing an intermediate `Value`.
     /// Called one item at a time on the writer task, never under the queue or session lock.
-    pub(crate) fn into_wire_json(
-        self,
-    ) -> (String, Option<PreviewPermits>, Option<AttachPermits>) {
+    pub(crate) fn into_wire_json(self) -> (String, Option<PreviewPermits>, Option<AttachPermits>) {
         match self {
             Self::Regular(frame, permits) => {
                 let txt = serde_json::to_string(&frame).expect("ServerFrame serializes");
@@ -1618,8 +1616,8 @@ pub(crate) mod tests {
         assert!(!Arc::ptr_eq(&injected, &default_loader()));
         assert!(Arc::ptr_eq(&default_loader(), &default_loader()));
 
-        let root = std::env::temp_dir()
-            .join(format!("ref-hub-cfg-{}", crate::util::random_hex(12)));
+        let root =
+            std::env::temp_dir().join(format!("ref-hub-cfg-{}", crate::util::random_hex(12)));
         let dir = root.join("cfg");
         let work = root.join("work");
         std::fs::create_dir_all(&dir).unwrap();

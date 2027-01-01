@@ -1014,7 +1014,10 @@ mod tests {
         let store = crate::store::Store::new(dir.clone());
         assert!(store.attachments().unwrap().read(&key).is_ok());
         let json = store.read_stashed_resume(&s.id).unwrap().unwrap();
-        assert_eq!(store.read_stashed_resume(&s.id).unwrap().as_deref(), Some(json.as_str()));
+        assert_eq!(
+            store.read_stashed_resume(&s.id).unwrap().as_deref(),
+            Some(json.as_str())
+        );
         let resume: StashedResume = serde_json::from_str(&json).unwrap();
         assert_eq!(resume.pending_queue[0].id, queued.id);
         store.close().unwrap();
@@ -1127,7 +1130,11 @@ mod tests {
         assert!(res["group"]["id"].as_str().is_some());
         assert!(hub.session("ses_text_only").is_none());
 
-        let raw = hub.store.read_stashed_resume("ses_text_only").unwrap().unwrap();
+        let raw = hub
+            .store
+            .read_stashed_resume("ses_text_only")
+            .unwrap()
+            .unwrap();
         let resume: StashedResume = serde_json::from_str(&raw).unwrap();
         assert!(matches!(resume.kind, StashResumeKind::Continue));
         assert_eq!(resume.pending_queue.len(), 1);
@@ -1168,7 +1175,12 @@ mod tests {
         assert_eq!(ids, vec![q1.id.as_str(), q2.id.as_str()]);
         drop(st);
 
-        assert!(hub.store.read_stashed_resume("ses_fail_close").unwrap().is_none());
+        assert!(
+            hub.store
+                .read_stashed_resume("ses_fail_close")
+                .unwrap()
+                .is_none()
+        );
         let _ = hub.store.close();
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -448,8 +448,10 @@ fn settle_go(
             if let Err(cleanup) = std::fs::remove_file(&path)
                 && cleanup.kind() != std::io::ErrorKind::NotFound
             {
-                error = anyhow::Error::from(cleanup)
-                    .context(format!("{error:#}; cannot remove stale resume {}", path.display()));
+                error = anyhow::Error::from(cleanup).context(format!(
+                    "{error:#}; cannot remove stale resume {}",
+                    path.display()
+                ));
             }
             super::fail_pending_update_tool(hub, "Update handoff not sent");
             if let Err(rollback) = suspended.rollback() {
@@ -471,8 +473,7 @@ fn settle_go(
 }
 
 fn report(dir: &Path, result: &ManagedResult) -> Result<()> {
-    resume::write_managed_result(dir, result)
-        .context("cannot publish final restart feedback")
+    resume::write_managed_result(dir, result).context("cannot publish final restart feedback")
 }
 
 fn check_decision(owner: &Identity, result: &ManagedResult, decision: Decision) -> Result<()> {
@@ -770,9 +771,8 @@ mod tests {
             archive_sha256: apply::compute_file_sha256(&archive)?.parse()?,
         };
         let state = base.join("handoff").join("test-state");
-        let begin = || -> Result<_> {
-            ManagedStage::begin(ref_win_install::lock(&owner, false)?, &spec)
-        };
+        let begin =
+            || -> Result<_> { ManagedStage::begin(ref_win_install::lock(&owner, false)?, &spec) };
         let mut opts = crate::HubOptions::new(base.join("handoff").join("test-data"));
         opts.home = None;
         opts.state_dir = Some(state);
@@ -905,7 +905,11 @@ mod tests {
         let mut prepared = prepared.finish(false)?.unwrap();
         assert!(prepared.published);
         let prepared_tx = prepared.tx;
-        assert!(prepared.fail::<()>(anyhow!("post-prepare failure")).is_err());
+        assert!(
+            prepared
+                .fail::<()>(anyhow!("post-prepare failure"))
+                .is_err()
+        );
         assert!(!prepared.armed);
         drop(prepared);
         let last = txn::last(&owner)?.unwrap();

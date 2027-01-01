@@ -279,10 +279,7 @@ async fn load_proxy_for(hub: &Arc<Hub>, cwd: Option<&str>) -> Result<ProxyConfig
         .await
         .map(|cfg| cfg.proxy)
         .map_err(|err| {
-            tracing::warn!(
-                "subscription proxy config load failed: code={:?}",
-                err.code
-            );
+            tracing::warn!("subscription proxy config load failed: code={:?}", err.code);
             NETWORK.into()
         })
 }
@@ -403,8 +400,7 @@ fn finish_drifted_or_legacy_fetch(
             let (mut record, trust) = if let Some(existing) = snap.record()
                 && let Ok(base_doc) = patch::parse(&existing.base)
             {
-                let local_patch =
-                    patch::edit(&base_doc, &base_doc, &local_doc, &existing.patch)?;
+                let local_patch = patch::edit(&base_doc, &base_doc, &local_doc, &existing.patch)?;
                 let mut rec = existing.clone();
                 rec.patch = local_patch;
                 rec.effective_sha256 = store::sha256(local_bytes);
@@ -554,8 +550,7 @@ fn finish_fetch(
             Err(ApiError::from(error))
         }
         Ok(FetchOutcome::NotModified) => {
-            if state.last_error.is_some()
-                || needs_check_timestamp_write(state.last_checked_at, now)
+            if state.last_error.is_some() || needs_check_timestamp_write(state.last_checked_at, now)
             {
                 state.last_checked_at = Some(now);
                 state.last_error = None;
@@ -601,9 +596,7 @@ async fn refresh_with_mode<T: Send + 'static>(
     })
     .await?;
     let (etag, modified) = match expected.status {
-        Some(EditStatus::Ready)
-            if expected.record().is_some_and(|r| r.candidate.is_none()) =>
-        {
+        Some(EditStatus::Ready) if expected.record().is_some_and(|r| r.candidate.is_none()) => {
             let st = expected.state.as_ref();
             (
                 st.and_then(|s| s.etag.as_deref()),
@@ -784,9 +777,7 @@ async fn run_auto_update_pass_inner(
                 }
                 map.insert("__proxy__".into(), now_inst + PERSISTENT_ERROR_BACKOFF);
             }
-            tracing::warn!(
-                "subscription auto-update failed to load proxy config: reason={reason}"
-            );
+            tracing::warn!("subscription auto-update failed to load proxy config: reason={reason}");
             return;
         }
     };

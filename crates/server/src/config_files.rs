@@ -323,7 +323,10 @@ fn discover_root_profiles(dir: &Path) -> Result<Vec<ResolvedProfile>, ApiError> 
                 e.kind(),
                 e.raw_os_error()
             );
-            return Err(ApiError::from(format!("Cannot read {}: {e}", dir.display())));
+            return Err(ApiError::from(format!(
+                "Cannot read {}: {e}",
+                dir.display()
+            )));
         }
     };
     let mut out = Vec::new();
@@ -1215,10 +1218,7 @@ pub(crate) async fn save_config_file(
                     let draft = patch::parse(&content)?;
                     let (ops, effective) = patch::propose(&snap, &draft, &release_ids)?;
                     let prior = snap.record().ok_or(PatchError::Unavailable)?;
-                    if prior.patch == ops
-                        && prior.candidate.is_none()
-                        && release_ids.is_empty()
-                    {
+                    if prior.patch == ops && prior.candidate.is_none() && release_ids.is_empty() {
                         let mut info = build_info(hub, dir, Some(&snap.file), &cwd)?;
                         if let Some(warnings) = info["warnings"].as_array_mut() {
                             warnings.push(json!("Only structural subscription edits are saved."));
@@ -1258,7 +1258,10 @@ pub(crate) async fn save_config_file(
 
                     let draft = patch::parse(&content)?;
                     let (ops, effective) = patch::propose(&migrated_snap, &draft, &release_ids)?;
-                    let record = migrated_state.record.as_mut().ok_or(PatchError::Unavailable)?;
+                    let record = migrated_state
+                        .record
+                        .as_mut()
+                        .ok_or(PatchError::Unavailable)?;
                     record.patch = ops;
                     record.effective_sha256 = store::sha256(effective.raw.as_bytes());
                     record.renew();
@@ -1847,7 +1850,12 @@ mod tests {
             let link = cfg_dir.join("linked.json");
             std::os::unix::fs::symlink(&outside, &link).unwrap();
             write_atomic(&link, b"{\"v\":2}\n", true).unwrap();
-            assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+            assert!(
+                std::fs::symlink_metadata(&link)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
             assert_eq!(std::fs::read_to_string(&outside).unwrap(), "{\"v\":2}\n");
         }
         std::fs::remove_dir_all(&root).unwrap();

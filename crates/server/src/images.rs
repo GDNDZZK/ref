@@ -226,7 +226,8 @@ async fn prepare_attachments_with_budget(
                     && let Some(depot) = depot
                     && let Some(uri) = depot.model_uri(&slot.key, &cfg, agent)
                 {
-                    parts[slot.part] = UserContent::Text(format!("![image{}]({uri})", slot.ordinal));
+                    parts[slot.part] =
+                        UserContent::Text(format!("![image{}]({uri})", slot.ordinal));
                 }
                 continue;
             }
@@ -546,8 +547,16 @@ mod tests {
         let ChatMessage::User(newer_parts) = &v_msgs[1] else {
             panic!("expected user message");
         };
-        assert!(older_parts.iter().any(|p| matches!(p, UserContent::Text(t) if t == IMAGE_BUDGET_OMITTED)));
-        assert!(newer_parts.iter().any(|p| matches!(p, UserContent::Image(_))));
+        assert!(
+            older_parts
+                .iter()
+                .any(|p| matches!(p, UserContent::Text(t) if t == IMAGE_BUDGET_OMITTED))
+        );
+        assert!(
+            newer_parts
+                .iter()
+                .any(|p| matches!(p, UserContent::Image(_)))
+        );
 
         let _ = store.close();
         let _ = std::fs::remove_dir_all(dir);

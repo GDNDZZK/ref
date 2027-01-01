@@ -757,12 +757,7 @@ fn dispatch_read(hub: &Arc<Hub>, conn: &Arc<Conn>, frame: ClientFrame) {
         .read_slots
         .clone()
         .try_acquire_owned()
-        .and_then(|c| {
-            hub.read_slots
-                .clone()
-                .try_acquire_owned()
-                .map(|h| (c, h))
-        });
+        .and_then(|c| hub.read_slots.clone().try_acquire_owned().map(|h| (c, h)));
     let Ok(permits) = permits else {
         let busy = crate::api::ApiError::from("Server busy reading session data. Please retry.");
         send_rpc_result(conn, frame.id, Err(busy), None);
@@ -830,8 +825,8 @@ fn err_frame(id: u64, e: crate::api::ApiError) -> ServerFrame {
 mod tests {
     use super::*;
     use crate::api::{acquire_attach, attach_socket, register_pending_attach};
-    use crate::hub::{CONNECTION_ATTACHES, GLOBAL_ATTACHES};
     use crate::hub::tests::load_refs;
+    use crate::hub::{CONNECTION_ATTACHES, GLOBAL_ATTACHES};
 
     async fn try_attach_socket(
         hub: &Arc<Hub>,
@@ -934,7 +929,8 @@ mod tests {
         assert_eq!(p.count(Point::WorkerDone), GLOBAL_ATTACHES);
         check_cancelled(&hub, &x, &p, starts, &clients);
         if !stop {
-            let mut next = std::pin::pin!(try_attach_socket(&hub, &other, 3, attach_req(&y, false)));
+            let mut next =
+                std::pin::pin!(try_attach_socket(&hub, &other, 3, attach_req(&y, false)));
             assert!(matches!(poll!(&mut next), std::task::Poll::Ready(Ok(()))));
             assert!(matches!(
                 other.out.drain().first(),
@@ -2167,7 +2163,9 @@ mod tests {
         let (mut ws, mut task) = loopback(&hub, true).await;
         let peers = hub.conns();
         let stage = AssertUnwindSafe(async {
-            let [peer] = peers.as_slice() else { panic!("observer count"); };
+            let [peer] = peers.as_slice() else {
+                panic!("observer count");
+            };
             let clients: [_; 7] = std::array::from_fn(|_| {
                 let c = hub.add_conn();
                 c.lock().hello = true;
@@ -2212,7 +2210,9 @@ mod tests {
                         send_frame(&mut ws, id, req).await;
                     }
                     phase(&mut ws, 90 + step as u64).await
-                }).await.expect("warning phase");
+                })
+                .await
+                .expect("warning phase");
                 // The ping fences only this socket. These queues have no writer;
                 // Attach and WatchDone have already passed the respective enqueues.
                 let side = clients.each_ref().map(|c| c.out.drain());
@@ -2230,8 +2230,13 @@ mod tests {
             let mut last = None;
             for (step, reply, expected, frames, side) in batches {
                 let errors = warnings(&frames, &s.id, reply);
-                assert!(errors.iter().map(String::as_str).eq(expected), "observer phase {step}");
-                if let Some(text) = errors.into_iter().last() { last = Some(text); }
+                assert!(
+                    errors.iter().map(String::as_str).eq(expected),
+                    "observer phase {step}"
+                );
+                if let Some(text) = errors.into_iter().last() {
+                    last = Some(text);
+                }
                 for (i, frames) in side.iter().enumerate() {
                     let expected = match (step, i) {
                         (2, 0 | 2) => Some(SAVE_CONFLICT),
@@ -2239,14 +2244,19 @@ mod tests {
                         _ => None,
                     };
                     let errors = warnings(frames, &s.id, None);
-                    assert!(errors.iter().map(String::as_str).eq(expected), "control {i} phase {step}");
+                    assert!(
+                        errors.iter().map(String::as_str).eq(expected),
+                        "control {i} phase {step}"
+                    );
                 }
             }
             assert!(last.as_deref() == Some(both.as_str()));
             assert_eq!(p.count(Point::WatchReady), 1);
             assert_eq!(p.count(Point::WatchDone), 1);
             assert!(Arc::ptr_eq(&base, &s.lock().text_base));
-        }).catch_unwind().await;
+        })
+        .catch_unwind()
+        .await;
         drop(release);
         if stage.is_err() {
             for peer in &peers {
@@ -2442,9 +2452,7 @@ mod tests {
             }
             send_frame(&mut c, 6, attach_req(&s, false)).await;
             assert_eq!(
-                next_response(&mut c, crate::ops::SESSION_STOP_WAIT)
-                    .await
-                    .0,
+                next_response(&mut c, crate::ops::SESSION_STOP_WAIT).await.0,
                 6
             );
             send_frame(&mut c, 60, attach_req(&s, false)).await;
@@ -2469,10 +2477,9 @@ mod tests {
             let mut responses = std::collections::HashMap::new();
             let mut errors = 0;
             while responses.len() < expected_count || errors < 1 {
-                let Some(Ok(WsMsg::Text(text))) =
-                    timeout(crate::ops::SESSION_STOP_WAIT, c.next())
-                        .await
-                        .expect("responses timeout")
+                let Some(Ok(WsMsg::Text(text))) = timeout(crate::ops::SESSION_STOP_WAIT, c.next())
+                    .await
+                    .expect("responses timeout")
                 else {
                     panic!("closed while waiting for responses");
                 };

@@ -27,10 +27,7 @@ const VERSION: u32 = 1;
 type Result<T> = std::result::Result<T, ApiError>;
 
 fn unavailable() -> ApiError {
-    ApiError::coded(
-        ERR_CONFIG_UNAVAILABLE,
-        "Config storage is unavailable.",
-    )
+    ApiError::coded(ERR_CONFIG_UNAVAILABLE, "Config storage is unavailable.")
 }
 
 fn stale() -> ApiError {
@@ -229,10 +226,7 @@ fn read_manifest(dir: &Path) -> Result<ProfileManifest> {
         unavailable()
     })?;
     let m = ref_config::parse_profiles_manifest(raw).map_err(|e| {
-        tracing::warn!(
-            "failed to parse profiles manifest {}: {e}",
-            path.display()
-        );
+        tracing::warn!("failed to parse profiles manifest {}: {e}", path.display());
         unavailable()
     })?;
     require(m.subscriptions.len() <= 1024)?;
@@ -328,7 +322,11 @@ fn decode(row: &RawValue) -> Option<SubscriptionState> {
     }
 }
 
-fn validate_record(record: &Record, state: &SubscriptionState, spec: &SubscriptionSpec) -> Result<()> {
+fn validate_record(
+    record: &Record,
+    state: &SubscriptionState,
+    spec: &SubscriptionSpec,
+) -> Result<()> {
     require(record.schema == VERSION && state.schema == VERSION)?;
     require(!record.binding.is_empty() && !record.revision.is_empty())?;
     require(record.source_sha256 == sha256(spec.url.as_bytes()))?;
@@ -480,12 +478,7 @@ pub(crate) fn snapshot_with(
                 .map(|r| r.revision.clone())
                 .unwrap_or_default(),
         };
-        snap.revision = sha256(&encode(&(
-            nonce,
-            &snap.target.state_key,
-            spec,
-            eff_sha,
-        ))?);
+        snap.revision = sha256(&encode(&(nonce, &snap.target.state_key, spec, eff_sha))?);
         snap.status = Some(status);
     }
     Ok(snap)
@@ -680,10 +673,8 @@ mod tests {
 
     impl Root {
         fn new() -> Self {
-            let dir = std::env::temp_dir().join(format!(
-                "ref-sub-store-{}",
-                crate::util::random_hex(12)
-            ));
+            let dir =
+                std::env::temp_dir().join(format!("ref-sub-store-{}", crate::util::random_hex(12)));
             fs::create_dir_all(&dir).unwrap();
             Self(dir)
         }
@@ -796,7 +787,10 @@ mod tests {
 
         // Binding another file must not overwrite the corrupt table with an empty one.
         assert!(bind_file(&root.0, "other.json", br#"{"b":2}"#).is_err());
-        assert_eq!(fs::read(root.0.join(SUBSCRIPTIONS_STATE_FILE)).unwrap(), corrupt);
+        assert_eq!(
+            fs::read(root.0.join(SUBSCRIPTIONS_STATE_FILE)).unwrap(),
+            corrupt
+        );
 
         // Explicit unlink removes the subscription from profiles.json and leaves
         // both the effective file and corrupt state file untouched.
@@ -813,7 +807,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(fs::read(root.0.join("ref.json")).unwrap(), br#"{"a":1}"#);
-        assert_eq!(fs::read(root.0.join(SUBSCRIPTIONS_STATE_FILE)).unwrap(), corrupt);
+        assert_eq!(
+            fs::read(root.0.join(SUBSCRIPTIONS_STATE_FILE)).unwrap(),
+            corrupt
+        );
         assert!(snapshot(&root.0, None, "ref.json").unwrap().spec.is_none());
     }
 

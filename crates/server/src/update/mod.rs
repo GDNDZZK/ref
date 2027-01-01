@@ -1426,12 +1426,18 @@ mod tests {
         // Status queries use cached scope and do not re-scan disk/registry on every call.
         let cached = manager.status_for(true);
         assert!(!cached.can_apply_update);
-        assert_ne!(cached.cannot_apply_reason.as_deref(), Some(scope_err.as_str()));
+        assert_ne!(
+            cached.cannot_apply_reason.as_deref(),
+            Some(scope_err.as_str())
+        );
         // A startup scope error is still surfaced directly from the cached scope.
         manager.scope = Err(scope_err.clone());
         let status = manager.status_for(true);
         assert!(!status.can_apply_update);
-        assert_eq!(status.cannot_apply_reason.as_deref(), Some(scope_err.as_str()));
+        assert_eq!(
+            status.cannot_apply_reason.as_deref(),
+            Some(scope_err.as_str())
+        );
         lock(&manager.state).phase = UpdatePhase::Downloading;
         let busy = manager.status_for(true);
         assert!(!busy.can_apply_update);
@@ -1702,10 +1708,8 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
         use tokio::net::TcpListener;
 
-        let dir = std::env::temp_dir().join(format!(
-            "ref-update-drift-{}",
-            crate::util::random_hex(12)
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("ref-update-drift-{}", crate::util::random_hex(12)));
         let root = dir.join("cfg");
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(
@@ -1744,7 +1748,9 @@ mod tests {
         let cfg_dir = root.clone();
         let project_root = dir.clone();
         opts.config_loader = Arc::new(move |cwd| {
-            ref_config::load_in(None, &[cfg_dir.clone()], Some(&project_root), cwd, &|_| None)
+            ref_config::load_in(None, &[cfg_dir.clone()], Some(&project_root), cwd, &|_| {
+                None
+            })
         });
         let hub = Hub::new(opts);
         hub.update.set_api_base(format!("http://{addr}"));
@@ -2145,7 +2151,10 @@ mod tests {
         assert_eq!(status.phase, UpdatePhase::Applying);
         assert!(status.error.is_none() && status.downloaded_bytes == 100);
         hub.update.set_post_update_error("first cause".into());
-        assert_eq!(hub.update.status_for(false).error.as_deref(), Some("first cause"));
+        assert_eq!(
+            hub.update.status_for(false).error.as_deref(),
+            Some("first cause")
+        );
         assert!(!hub.update.is_busy() && hub.update.session_edit().is_ok());
         hub.store.close().unwrap();
         std::fs::remove_dir_all(dir).unwrap();

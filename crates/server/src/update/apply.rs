@@ -850,9 +850,7 @@ fn report_portable_failure(plan: &UpdatePlan, message: String) -> Result<()> {
 #[cfg(windows)]
 fn finish_portable_swap(cleanup: Result<()>) {
     if let Err(err) = cleanup {
-        eprintln!(
-            "ref-server --apply-update: warning: swap succeeded but cleanup failed: {err:#}"
-        );
+        eprintln!("ref-server --apply-update: warning: swap succeeded but cleanup failed: {err:#}");
     }
 }
 

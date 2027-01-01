@@ -1141,9 +1141,8 @@ async fn shutdown_all_until(
     if expired() {
         return;
     }
-    let worker = tokio::task::spawn_blocking(move || {
-        wait_final(pending, flush, deadline.into_std())
-    });
+    let worker =
+        tokio::task::spawn_blocking(move || wait_final(pending, flush, deadline.into_std()));
     if expired() {
         return;
     }
@@ -2537,8 +2536,7 @@ pub(crate) mod tests {
         let p = Probe::install(&hub, Some(Point::DbResult));
         let release = Release(p.clone());
         let (c, other) = (hub.add_conn(), hub.add_conn());
-        let mut first =
-            std::pin::pin!(try_attach_socket(&hub, &c, 1, attach_req(&x, true)));
+        let mut first = std::pin::pin!(try_attach_socket(&hub, &c, 1, attach_req(&x, true)));
         p.drive(&mut first, Point::DbResult, 1).await;
         let guard = p.lock_config().await;
         let mut second = std::pin::pin!(async {
@@ -2846,9 +2844,11 @@ pub(crate) mod tests {
             }),
         };
         let (h, conn) = (hub.clone(), c.clone());
-        let work = crate::hub::tests::paused(point, async move {
-            try_attach_socket(&h, &conn, 1, req).await
-        });
+        let work =
+            crate::hub::tests::paused(
+                point,
+                async move { try_attach_socket(&h, &conn, 1, req).await },
+            );
         match change {
             "stop" => hub.shutdown.cancel(),
             "kill" => c.kill.cancel(),

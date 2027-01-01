@@ -1584,9 +1584,9 @@ fn db_thread(data_dir: &Path, path: &Path, rx: mpsc::Receiver<Cmd>) {
                     answer(reply, finish_restore_group(db, &group_id, &consumed));
                 }
                 Cmd::Attachments(r) => {
-                    let result = depot
-                        .clone()
-                        .ok_or_else(|| StoreError::from(attachments::Failure::Unavailable.message()));
+                    let result = depot.clone().ok_or_else(|| {
+                        StoreError::from(attachments::Failure::Unavailable.message())
+                    });
                     answer(r, result);
                 }
                 Cmd::Flush(r) => {
@@ -1765,7 +1765,8 @@ fn commit_save(
     }
 
     // Fast path: unchanged snapshot against matching committed revision avoids a write transaction.
-    if stash.is_none() && let ExpectedRev::Exact(exp_rev) = expected
+    if stash.is_none()
+        && let ExpectedRev::Exact(exp_rev) = expected
         && let Some(cached) = cache.get(&sid)
         && cached.revision == exp_rev
         && cached.window_start_seq == w
@@ -1808,7 +1809,8 @@ fn commit_save(
     };
     ensure(w <= old_end)?;
 
-    if stash.is_none() && !fresh
+    if stash.is_none()
+        && !fresh
         && let Some(c) = cached
         && c.window_start_seq == w
         && c.end == new_end
@@ -2351,7 +2353,10 @@ fn load_for_live(
         force_persist: false,
         revision: Some(extra.revision),
     };
-    cache.insert(id.to_string(), Cached::from_persisted(p.clone(), extra.revision));
+    cache.insert(
+        id.to_string(),
+        Cached::from_persisted(p.clone(), extra.revision),
+    );
     Ok(LiveLoad {
         p,
         base,
@@ -3083,9 +3088,11 @@ fn set_pinned(
 ) -> DbResult<Option<SessionInfo>> {
     let tx = db.transaction()?;
     let row: Option<(String, Option<String>)> = tx
-        .query_row("SELECT info, extra FROM sessions WHERE id = ?1", [id], |r| {
-            Ok((r.get(0)?, r.get(1)?))
-        })
+        .query_row(
+            "SELECT info, extra FROM sessions WHERE id = ?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
         .optional()?;
     let Some((raw, extra_raw)) = row else {
         return Ok(None);
@@ -3778,7 +3785,6 @@ mod tests {
         store.flush().unwrap();
         (dir, store, image)
     }
-
 
     fn legacy(dir: &Path, sid: &str, messages: Vec<Message>) {
         let source = dir.join("sessions");
@@ -5053,11 +5059,17 @@ mod tests {
         );
         // Non-destructive read returns the same payload repeatedly.
         assert_eq!(
-            store.read_stashed_resume("ses_stash_tx").unwrap().as_deref(),
+            store
+                .read_stashed_resume("ses_stash_tx")
+                .unwrap()
+                .as_deref(),
             Some(payload.as_str())
         );
         assert_eq!(
-            store.read_stashed_resume("ses_stash_tx").unwrap().as_deref(),
+            store
+                .read_stashed_resume("ses_stash_tx")
+                .unwrap()
+                .as_deref(),
             Some(payload.as_str())
         );
         // Ordinary save with stash=None must leave stashed_resume intact.
@@ -5072,7 +5084,10 @@ mod tests {
             SaveResult::Committed
         );
         assert_eq!(
-            store.read_stashed_resume("ses_stash_tx").unwrap().as_deref(),
+            store
+                .read_stashed_resume("ses_stash_tx")
+                .unwrap()
+                .as_deref(),
             Some(payload.as_str())
         );
         store.set_stashed_resume("ses_stash_tx", None).unwrap();

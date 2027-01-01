@@ -156,10 +156,7 @@ pub(crate) fn submit_peer_locked(
 ) -> Result<PeerAccepted, String> {
     const REJECTED: &str = "Message was not accepted.";
     crate::api::editable(hub, s, st).map_err(|_| REJECTED)?;
-    if st.handoff_queue.is_some()
-        || st.writable_from().is_none()
-        || msg.role != Role::User
-    {
+    if st.handoff_queue.is_some() || st.writable_from().is_none() || msg.role != Role::User {
         return Err(REJECTED.into());
     }
     let queued = queue_submission(hub, s, st);

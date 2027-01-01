@@ -194,8 +194,7 @@ fn write_json<T: Serialize>(path: &Path, value: &T) -> anyhow::Result<()> {
         bytes.len() as u64 <= MAX_RESUME,
         "update handoff file exceeds size limit"
     );
-    write_atomic(path, &bytes, true)
-        .with_context(|| format!("cannot write {}", path.display()))
+    write_atomic(path, &bytes, true).with_context(|| format!("cannot write {}", path.display()))
 }
 
 fn remove_or_warn(path: &Path) {
@@ -376,8 +375,7 @@ fn verify_managed_resume(
         "expired update resume"
     );
     ensure!(
-        data.resume.updated_from == last.from_version
-            && data.resume.updated_to == last.to_version,
+        data.resume.updated_from == last.from_version && data.resume.updated_to == last.to_version,
         "wrong resume versions"
     );
     Ok(())
@@ -397,7 +395,10 @@ fn verify_result(
             && result.to_version == last.to_version,
         "wrong restart transaction or versions"
     );
-    ensure!(is_fresh(result.created_at_ms, now_ms), "expired restart feedback");
+    ensure!(
+        is_fresh(result.created_at_ms, now_ms),
+        "expired restart feedback"
+    );
     ensure!(
         result.decision == Some(last.decision),
         "unconfirmed installation decision"
@@ -844,11 +845,17 @@ fn queue_start(
         || hub.shutdown.is_cancelled()
         || !st.queue.is_empty()
     {
-        return Err(format!("session {} is busy or unavailable for restore", s.id));
+        return Err(format!(
+            "session {} is busy or unavailable for restore",
+            s.id
+        ));
     }
     let ids: HashSet<_> = entry.queue.iter().map(|m| &m.id).collect();
     if ids.len() != entry.queue.len() {
-        return Err(format!("duplicate message id in queued handoff for {}", s.id));
+        return Err(format!(
+            "duplicate message id in queued handoff for {}",
+            s.id
+        ));
     }
     let len = st.messages.len();
     let Some(first) = st.messages.iter().position(|m| ids.contains(&m.id)) else {
@@ -890,9 +897,7 @@ async fn check_queue_attachments(hub: &Hub, queue: &[Message]) -> anyhow::Result
     tokio::task::spawn_blocking(move || {
         let depot = store.attachments().map_err(anyhow::Error::msg)?;
         for key in keys {
-            depot
-                .read(&key)
-                .map_err(|e| anyhow::anyhow!(e.message()))?;
+            depot.read(&key).map_err(|e| anyhow::anyhow!(e.message()))?;
         }
         Ok(())
     })
@@ -1186,20 +1191,18 @@ async fn read_managed_handoff(
     let feedback = loop {
         match read_bounded(&result_file, MAX_RESUME) {
             Ok(Some(rbytes)) => match serde_json::from_slice::<ManagedResult>(&rbytes) {
-                Ok(fb) => {
-                    match verify_result(&fb, owner, last, ref_proto::now_ms()) {
-                        Ok(true) => break Some(fb),
-                        Ok(false) => return Ok(None),
-                        Err(e) => {
-                            tracing::warn!(
-                                path = %result_file.display(),
-                                error = %e,
-                                "managed restart feedback verification failed"
-                            );
-                            break None;
-                        }
+                Ok(fb) => match verify_result(&fb, owner, last, ref_proto::now_ms()) {
+                    Ok(true) => break Some(fb),
+                    Ok(false) => return Ok(None),
+                    Err(e) => {
+                        tracing::warn!(
+                            path = %result_file.display(),
+                            error = %e,
+                            "managed restart feedback verification failed"
+                        );
+                        break None;
                     }
-                }
+                },
                 Err(e) => {
                     tracing::warn!(
                         path = %result_file.display(),
@@ -1250,18 +1253,12 @@ async fn read_managed_handoff(
 
 #[cfg(windows)]
 async fn restore_managed_dir(hub: &Arc<Hub>, dir: &Path, owner: &Identity, last: &Outcome) -> bool {
-    let Some((data, feedback)) = (match read_managed_handoff(
-        hub,
-        dir,
-        owner,
-        last,
-        ref_proto::now_ms(),
-    )
-    .await
-    {
-        Ok(v) => v,
-        Err(_) => return false,
-    }) else {
+    let Some((data, feedback)) =
+        (match read_managed_handoff(hub, dir, owner, last, ref_proto::now_ms()).await {
+            Ok(v) => v,
+            Err(_) => return false,
+        })
+    else {
         return false;
     };
 
@@ -1282,8 +1279,14 @@ async fn restore_managed_dir(hub: &Arc<Hub>, dir: &Path, owner: &Identity, last:
 
     let resume_file = resume_path(dir);
     let result_file = result_path(dir);
-    let had_failure =
-        restore_raw_sessions(hub, &resume_file, data.resume, success, error_text.as_deref()).await;
+    let had_failure = restore_raw_sessions(
+        hub,
+        &resume_file,
+        data.resume,
+        success,
+        error_text.as_deref(),
+    )
+    .await;
     if had_failure {
         archive_or_warn(&resume_file, "partial");
     } else {
@@ -1803,7 +1806,12 @@ mod tests {
             hub.store.flush().unwrap();
             hub.store.close().unwrap();
             // Delete the blob file so ses_d's queued image is missing.
-            let hex = stub.id.as_deref().unwrap().strip_prefix("blob:v1:").unwrap();
+            let hex = stub
+                .id
+                .as_deref()
+                .unwrap()
+                .strip_prefix("blob:v1:")
+                .unwrap();
             std::fs::remove_file(
                 dir.join("data/attachments")
                     .join(&hex[..2])
@@ -1814,7 +1822,11 @@ mod tests {
             stub
         };
 
-        let msg_d = user_message(MessageSource::Human, "broken-img".into(), vec![stub_missing]);
+        let msg_d = user_message(
+            MessageSource::Human,
+            "broken-img".into(),
+            vec![stub_missing],
+        );
         let now = ref_proto::now_ms();
         let raw_json = json!({
             "created_at_ms": now,
@@ -2235,8 +2247,12 @@ mod tests {
         assert_eq!(just_ok.as_deref(), Some("0.2.6"));
 
         // 2. Failure with matching update-result.json error file.
-        let (st_err, out_err, phase_err, just_err) =
-            run_case("settle-err", "0.2.7", Some(("0.2.6", "0.2.7", "file locked"))).await;
+        let (st_err, out_err, phase_err, just_err) = run_case(
+            "settle-err",
+            "0.2.7",
+            Some(("0.2.6", "0.2.7", "file locked")),
+        )
+        .await;
         assert_eq!(st_err, ToolState::Error);
         assert_eq!(out_err, "Update from 0.2.6 to 0.2.7 failed: file locked");
         assert_eq!(phase_err, UpdatePhase::Error);
