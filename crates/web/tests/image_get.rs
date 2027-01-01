@@ -1717,10 +1717,11 @@ async fn isolation_and_expiry() {
     let tag = first(one.get(&web, &ca), GIF).await;
     let url = web.url(&one.path());
     deny(web.http.get(&url).header("If-None-Match", tag.as_str())).await;
+    // Another scope's cookie alongside the target scope cookie is ignored, not rejected.
+    revalidate(one.get(&web, &format!("{ca}; {cb}")), &tag).await;
     for invalid in [
         &cb,
         &format!("{ca}; {ca}"),
-        &format!("{ca}; {cb}"),
         &cb.replace(&two.scope, &one.scope),
     ] {
         deny(one.get(&web, invalid).header("If-None-Match", tag.as_str())).await;
