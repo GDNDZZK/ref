@@ -152,7 +152,7 @@ describe('CompactionBlock', () => {
     await flushPromises()
     expect(thumbnail.aborted).toBe(true)
     expect(selected.aborted).toBe(false)
-    expect(opener.querySelector('img')).toBeNull()
+    expect(opener.querySelector('img')?.getAttribute('src')).toBe(url)
     expect(document.querySelector('.scrim img')?.getAttribute('src')).toBe(url)
     window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))
     await flushPromises()

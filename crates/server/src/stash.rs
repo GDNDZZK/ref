@@ -817,7 +817,7 @@ pub(crate) async fn restore_group_member(
     hub.broadcast_groups_changed(groups.clone());
     Ok(json!({ "restored": restored, "groups": groups }))
 }
-}
+
 #[cfg(test)]
 mod tests {
     use super::*;
