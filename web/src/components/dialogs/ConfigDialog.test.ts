@@ -2688,7 +2688,9 @@ describe('ConfigDialog', () => {
 
   it('vetoes a backend switch during preview and invalidates on sign-out', async () => {
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ status: 204 }))
-    onTestFinished(() => vi.unstubAllGlobals())
+    onTestFinished(() => {
+      vi.unstubAllGlobals()
+    })
     const { wrapper, dialogs, previewConfigReset, saveConfigFile } = await setup(subscribed())
     let resolve!: (value: ConfigResetPreview) => void
     previewConfigReset.mockImplementationOnce(() => new Promise((done) => (resolve = done)))

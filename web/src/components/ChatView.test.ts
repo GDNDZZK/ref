@@ -564,7 +564,7 @@ describe('ChatView scroll geometry', () => {
     const { wrapper, getImage, current, dispose } = await mountImageChat(initial)
     try {
       const thumb = wrapper.get('button.thumb')
-      const inlineRoot = wrapper.element.querySelector('.inline-preview')!
+      const inlineRoot = wrapper.element.querySelector('.inline-preview') as HTMLElement
       const firstStored = imageLink('a')
       const retryStored = imageLink('b')
       const firstPreview = imageLink('c')
