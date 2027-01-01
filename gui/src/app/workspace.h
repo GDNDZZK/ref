@@ -443,6 +443,9 @@ private:
 	static bool hasJumpTarget(const QVariantMap& target);
 	QCoro::Task<> zoomTask(QString sessionId);
 	QCoro::Task<> unzoomTask();
+	bool isUnzooming(const QString& sessionId) const;
+	void beginUnzooming(const QString& sessionId);
+	void endUnzooming(const QString& sessionId);
 	void syncTiles();
 	void reorderTiles();
 	void drainTileAttachQueue();
@@ -532,9 +535,10 @@ private:
 	static constexpr int MaxConcurrentTileAttaches = 2;
 	QStringList m_tileAttachQueue;
 	QSet<QString> m_lastSplitRetained;
-	QSet<QString> m_unzooming; // unzoomed sessions whose foreground the backend has not yet been told to give up
+	QHash<QString, int> m_unzooming; // unzoomed sessions whose foreground the backend has not yet been told to give up
 	QJSEngine* m_engine = nullptr;
 	int m_showSerial = 0;
+	quint64 m_zoomSerial = 0;
 	bool m_split = false;
 	QString m_splitFilter;
 	bool m_floatingMode = false;

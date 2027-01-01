@@ -66,6 +66,8 @@ public:
 	void forgetPersisted(const QString& sessionId);
 	// Takes `info` in, e.g. the answer to a rename, without waiting for the backend's list frame.
 	void update(const proto::SessionInfo& info);
+	// Updates only the `attached` count of a known live session without emitting sessionUpdated.
+	void updateAttached(const QString& sessionId, quint32 attached);
 	void setLiveOrder(const QStringList& ids);
 	// Clears cached session lists and stops pending refresh timers (e.g. on backend switch).
 	void reset();

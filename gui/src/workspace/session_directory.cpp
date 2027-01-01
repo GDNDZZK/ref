@@ -289,6 +289,28 @@ void SessionDirectory::update(const proto::SessionInfo& info)
 	emit sessionUpdated(info);
 }
 
+void SessionDirectory::updateAttached(const QString& sessionId, quint32 attached)
+{
+	if(sessionId.isEmpty())
+	{
+		return;
+	}
+	for(qsizetype i = 0; i < m_liveSessions.size(); ++i)
+	{
+		if(m_liveSessions.at(i).id == sessionId)
+		{
+			if(m_liveSessions.at(i).attached == attached)
+			{
+				return;
+			}
+			QList<proto::SessionInfo> sessions = m_liveSessions;
+			sessions[i].attached = attached;
+			setLive(std::move(sessions));
+			return;
+		}
+	}
+}
+
 void SessionDirectory::setLiveOrder(const QStringList& ids)
 {
 	m_live.setLiveOrder(ids);
@@ -543,21 +565,43 @@ QCoro::Task<SessionDirectory::Result<proto::DirListing>> SessionDirectory::listD
 
 QCoro::Task<SessionDirectory::Result<void>> SessionDirectory::setWatchAll(bool enabled)
 {
+	const QPointer<SessionDirectory> self(this);
 	m_watchAll = enabled;
 	const auto watching = co_await m_backend.client().watchAll(enabled);
+	if(!self)
+	{
+		co_return Result<void>();
+	}
 	if(!watching)
 	{
 		co_return std::unexpected(watching.error());
+	}
+	if(enabled && m_watchAll)
+	{
+		setLive(*watching);
 	}
 	co_return Result<void>();
 }
 
 QCoro::Task<> SessionDirectory::resubscribe()
 {
+	const QPointer<SessionDirectory> self(this);
 	const auto watching = co_await m_backend.client().watchAll(true);
-	if(!watching && !client::isConnectionLost(watching.error()))
+	if(!self)
 	{
-		qCWarning(lcDirectory).noquote() << "watching all sessions again failed:" << watching.error();
+		co_return;
+	}
+	if(!watching)
+	{
+		if(!client::isConnectionLost(watching.error()))
+		{
+			qCWarning(lcDirectory).noquote() << "watching all sessions again failed:" << watching.error();
+		}
+		co_return;
+	}
+	if(m_watchAll)
+	{
+		setLive(*watching);
 	}
 }
 
@@ -1103,6 +1147,17 @@ void SessionDirectory::onFrame(const proto::ServerFrame& frame)
 		if(!m_connection.isReadOnly())
 		{
 			handleHistoryChanged(*historyChanged);
+		}
+		return;
+	}
+	if(const auto* eventFrame = std::get_if<proto::EventFrame>(&frame))
+	{
+		if(const auto* infoEvent = std::get_if<proto::InfoEvent>(&eventFrame->event))
+		{
+			if(!infoEvent->info.id.isEmpty() && infoEvent->info.id == eventFrame->sessionId)
+			{
+				updateAttached(infoEvent->info.id, infoEvent->info.attached);
+			}
 		}
 	}
 }

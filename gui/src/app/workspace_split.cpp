@@ -143,13 +143,19 @@ void Workspace::toggleSplit()
 // WatchAll brings events for the live sessions.
 QCoro::Task<> Workspace::enterSplit()
 {
+	const QPointer<Workspace> self(this);
 	m_lastSplitRetained.clear();
 	m_tileAttachQueue.clear();
 	++m_showSerial;
+	++m_zoomSerial;
 	m_split = true;
 	emit splitViewChanged();
 	syncTiles();
 	const Result<void> watching = co_await m_directory.setWatchAll(true);
+	if(!self)
+	{
+		co_return;
+	}
 	toastFailure(watching);
 	if(!m_split)
 	{
@@ -167,6 +173,7 @@ QCoro::Task<> Workspace::leaveSplit(bool adoptZoomed, QString openId, QVariantMa
 	{
 		co_return;
 	}
+	const QPointer<Workspace> self(this);
 	ChatSession* handedOver = adoptZoomed && openId.isEmpty() && !m_zoomed.isEmpty() && !m_leaving.contains(m_zoomed)
 	                              ? session(m_zoomed)
 	                              : nullptr;
@@ -178,6 +185,7 @@ QCoro::Task<> Workspace::leaveSplit(bool adoptZoomed, QString openId, QVariantMa
 	}
 
 	m_split = false;
+	++m_zoomSerial;
 	const bool wasZoomed = !m_zoomed.isEmpty();
 	m_zoomed.clear();
 	setFocusedTile({});
@@ -201,6 +209,10 @@ QCoro::Task<> Workspace::leaveSplit(bool adoptZoomed, QString openId, QVariantMa
 		auto task = show(openId);
 		const int serial = m_showSerial;
 		const Result<void> shown = co_await std::move(task);
+		if(!self)
+		{
+			co_return;
+		}
 		openOk = serial == m_showSerial && !toastFailure(shown);
 	}
 	if(m_split)
@@ -209,8 +221,19 @@ QCoro::Task<> Workspace::leaveSplit(bool adoptZoomed, QString openId, QVariantMa
 	}
 	if(m_current != nullptr && !m_current->isForeground())
 	{
-		const Result<void> resumed = co_await m_current->attach(true);
-		if(toastFailure(resumed) && m_current != nullptr && m_current->sessionId() == openId)
+		const QPointer<ChatSession> currentPtr(m_current);
+		const int serial = m_showSerial;
+		const QString id = m_current->sessionId();
+		const auto stillCurrent = [self, serial, id, currentPtr]() {
+			return self && !self->m_split && serial == self->m_showSerial && self->m_current == currentPtr
+			       && !self->m_leaving.contains(id) && self->m_chats.value(id) == currentPtr;
+		};
+		const Result<void> resumed = co_await m_current->attach(true, std::nullopt, stillCurrent);
+		if(!self)
+		{
+			co_return;
+		}
+		if(stillCurrent() && toastFailure(resumed) && m_current != nullptr && m_current->sessionId() == openId)
 		{
 			openOk = false;
 		}
@@ -224,6 +247,10 @@ QCoro::Task<> Workspace::leaveSplit(bool adoptZoomed, QString openId, QVariantMa
 		m_current->jumpToTarget(target);
 	}
 	const Result<void> watching = co_await m_directory.setWatchAll(false);
+	if(!self)
+	{
+		co_return;
+	}
 	toastFailure(watching);
 	if(m_split)
 	{
@@ -235,6 +262,25 @@ QCoro::Task<> Workspace::leaveSplit(bool adoptZoomed, QString openId, QVariantMa
 		{
 			detachUnwaited(other);
 		}
+	}
+}
+
+bool Workspace::isUnzooming(const QString& sessionId) const
+{
+	return m_unzooming.value(sessionId, 0) > 0;
+}
+
+void Workspace::beginUnzooming(const QString& sessionId)
+{
+	++m_unzooming[sessionId];
+}
+
+void Workspace::endUnzooming(const QString& sessionId)
+{
+	auto it = m_unzooming.find(sessionId);
+	if(it != m_unzooming.end() && --(*it) <= 0)
+	{
+		m_unzooming.erase(it);
 	}
 }
 
@@ -254,7 +300,7 @@ QStringList Workspace::collectTileIds(bool applyFilter) const
 			continue;
 		}
 		// While unzooming, the backend still counts the session as foreground until detach is answered.
-		const bool free = m_readOnly || info.attached == 0 || info.id == m_zoomed || m_unzooming.contains(info.id);
+		const bool free = m_readOnly || info.attached == 0 || info.id == m_zoomed || isUnzooming(info.id);
 		if(info.live && free)
 		{
 			infos.append(&info);
@@ -292,7 +338,7 @@ QVariantList Workspace::splitCreators() const
 		{
 			continue;
 		}
-		const bool free = m_readOnly || info.attached == 0 || info.id == m_zoomed || m_unzooming.contains(info.id);
+		const bool free = m_readOnly || info.attached == 0 || info.id == m_zoomed || isUnzooming(info.id);
 		if(!info.live || !free || !info.parent || info.parent->isEmpty())
 		{
 			continue;
@@ -339,6 +385,7 @@ void Workspace::syncTiles()
 	{
 		if(m_leaving.contains(m_zoomed))
 		{
+			++m_zoomSerial;
 			m_zoomed.clear();
 			emit zoomedChanged();
 			updateCommandContext();
@@ -469,28 +516,36 @@ QCoro::Task<> Workspace::attachTile(ChatSession* tile)
 		return self && self->m_split && self->m_tiles.indexOf(id) >= 0 && self->m_zoomed != id
 		       && !self->m_leaving.contains(id) && self->m_chats.value(id) == tilePtr;
 	};
-	const Result<void> attached = co_await tile->attach(false, std::nullopt, stillCurrent);
+	auto attachOp = tile->attach(false, std::nullopt, stillCurrent);
+	const quint64 attachGen = tile->attachGeneration();
+	const Result<void> attached = co_await std::move(attachOp);
 	if(!self)
 	{
 		co_return;
 	}
 	m_tileAttaching.remove(id);
-	if(!stillCurrent())
+	const bool superseded = !stillCurrent() || (tilePtr && tilePtr->attachGeneration() != attachGen);
+	if(superseded)
 	{
 		drainTileAttachQueue();
 		if(attached && m_connection.isConnected())
 		{
 			const bool stillNeeded = (m_current != nullptr && m_current->sessionId() == id)
-			                         || (m_split && m_tiles.indexOf(id) >= 0 && !m_leaving.contains(id))
-			                         || (tilePtr && tilePtr->isAttaching());
+			                         || (m_split && (m_tiles.indexOf(id) >= 0 || backgroundTileIds().contains(id)) && !m_leaving.contains(id))
+			                         || (tilePtr && tilePtr->isAttachingCurrent());
 			if(!stillNeeded && !m_leaving.contains(id))
 			{
 				const Result<void> detached = co_await m_connection.backend().client().detach(id);
-				if(self)
+				if(!self)
 				{
-					logDropped(detached, "detach"_L1, id);
+					co_return;
 				}
+				logDropped(detached, "detach"_L1, id);
 			}
+		}
+		if(m_split && m_tiles.indexOf(id) >= 0 && !m_leaving.contains(id))
+		{
+			syncTiles();
 		}
 		co_return;
 	}
@@ -536,13 +591,20 @@ void Workspace::zoomTile(const QString& sessionId)
 
 QCoro::Task<> Workspace::zoomTask(QString sessionId)
 {
+	const QPointer<Workspace> self(this);
+	const quint64 zoomGen = ++m_zoomSerial;
 	if(ChatSession* previous = session(m_zoomed); previous != nullptr && previous->isAttached())
 	{
 		const QString previousId = previous->sessionId();
-		m_unzooming.insert(previousId);
-		logDropped(co_await previous->background(), "background"_L1, previousId);
-		m_unzooming.remove(previousId);
-		if(!m_split)
+		beginUnzooming(previousId);
+		const Result<void> bg = co_await previous->background();
+		if(!self)
+		{
+			co_return;
+		}
+		endUnzooming(previousId);
+		logDropped(bg, "background"_L1, previousId);
+		if(!m_split || zoomGen != m_zoomSerial)
 		{
 			co_return;
 		}
@@ -564,7 +626,88 @@ QCoro::Task<> Workspace::zoomTask(QString sessionId)
 	emit zoomedChanged();
 	emit visibleSessionIdsChanged();
 	updateCommandContext();
-	const Result<void> attached = co_await zoomed->attach(true);
+	const QPointer<ChatSession> zoomedPtr(zoomed);
+	const auto stillCurrent = [self, zoomGen, sessionId, zoomedPtr]() {
+		return self && self->m_split && zoomGen == self->m_zoomSerial && self->m_zoomed == sessionId
+		       && self->m_tiles.indexOf(sessionId) >= 0 && !self->m_leaving.contains(sessionId)
+		       && self->m_chats.value(sessionId) == zoomedPtr;
+	};
+	auto attachOp = zoomed->attach(true, std::nullopt, stillCurrent);
+	const quint64 attachGen = zoomed->attachGeneration();
+	const Result<void> attached = co_await std::move(attachOp);
+	if(!self)
+	{
+		co_return;
+	}
+	const bool superseded = !stillCurrent() || (zoomedPtr && zoomedPtr->attachGeneration() != attachGen);
+	if(superseded)
+	{
+		if(attached && m_connection.isConnected())
+		{
+			const bool stillForegroundNeeded = (m_current != nullptr && m_current->sessionId() == sessionId)
+			                                   || (m_split && m_zoomed == sessionId);
+			const bool newerAttachInFlight = zoomedPtr && zoomedPtr->isAttachingCurrent();
+			if(!stillForegroundNeeded && !newerAttachInFlight)
+			{
+				const bool retainedTile = m_split && (m_tiles.indexOf(sessionId) >= 0 || backgroundTileIds().contains(sessionId))
+				                          && !m_leaving.contains(sessionId);
+				if(retainedTile)
+				{
+					if(!isUnzooming(sessionId))
+					{
+						if(zoomedPtr && zoomedPtr->isAttached())
+						{
+							beginUnzooming(sessionId);
+							const Result<void> bg = co_await zoomedPtr->background();
+							if(!self)
+							{
+								co_return;
+							}
+							endUnzooming(sessionId);
+							logDropped(bg, "background"_L1, sessionId);
+						}
+						else
+						{
+							beginUnzooming(sessionId);
+							const Result<void> detached = co_await m_connection.backend().client().detach(sessionId);
+							if(!self)
+							{
+								co_return;
+							}
+							endUnzooming(sessionId);
+							logDropped(detached, "detach"_L1, sessionId);
+						}
+					}
+				}
+				else if(!m_leaving.contains(sessionId))
+				{
+					if(zoomedPtr && zoomedPtr->isAttached())
+					{
+						const Result<void> detached = co_await zoomedPtr->detach();
+						if(!self)
+						{
+							co_return;
+						}
+						logDropped(detached, "detach"_L1, sessionId);
+					}
+					else
+					{
+						const Result<void> detached = co_await m_connection.backend().client().detach(sessionId);
+						if(!self)
+						{
+							co_return;
+						}
+						logDropped(detached, "detach"_L1, sessionId);
+					}
+				}
+			}
+		}
+		if(m_split && m_tiles.indexOf(sessionId) >= 0 && !m_leaving.contains(sessionId))
+		{
+			syncTiles();
+		}
+		co_return;
+	}
 	toastFailure(attached);
 	if(!attached && m_zoomed == sessionId && (session(sessionId) == nullptr || !session(sessionId)->isForeground()))
 	{
@@ -572,6 +715,10 @@ QCoro::Task<> Workspace::zoomTask(QString sessionId)
 		emit zoomedChanged();
 		emit visibleSessionIdsChanged();
 		updateCommandContext();
+		if(m_split && m_tiles.indexOf(sessionId) >= 0 && !m_leaving.contains(sessionId))
+		{
+			syncTiles();
+		}
 	}
 }
 
@@ -587,6 +734,8 @@ void Workspace::unzoom()
 // A zoomed session was in the foreground; back in its tile it watches again.
 QCoro::Task<> Workspace::unzoomTask()
 {
+	const QPointer<Workspace> self(this);
+	++m_zoomSerial;
 	const QString id = std::exchange(m_zoomed, QString());
 	emit zoomedChanged();
 	emit visibleSessionIdsChanged();
@@ -596,8 +745,13 @@ QCoro::Task<> Workspace::unzoomTask()
 	{
 		// Until the answer, the backend counts the session as attached in the foreground, and an update of
 		// its session list would take the tile away.
-		m_unzooming.insert(id);
-		logDropped(co_await tile->background(), "background"_L1, id);
-		m_unzooming.remove(id);
+		beginUnzooming(id);
+		const Result<void> bg = co_await tile->background();
+		if(!self)
+		{
+			co_return;
+		}
+		endUnzooming(id);
+		logDropped(bg, "background"_L1, id);
 	}
 }

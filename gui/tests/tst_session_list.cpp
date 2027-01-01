@@ -98,6 +98,7 @@ private slots:
 	void incrementalHistoryChangedUpdatesAtTopWithoutExtraRpcOrClearingLaterPages();
 	void nonTopHistoryChangedPreservesVisibleRowsAndRefreshesPage0OnReturnToTop();
 	void sessionsFrameResumeAndCloseCoordinateWithoutDuplicateHistoryRpc();
+	void infoEventUpdatesAttachedOnlyChangesOnKnownLiveSessions();
 };
 
 void TstSessionList::sortsLiveByCreationAndHistoryByUpdate()
@@ -1481,6 +1482,60 @@ void TstSessionList::sessionsFrameResumeAndCloseCoordinateWithoutDuplicateHistor
 	const qsizetype requestsAfterReload = historyRequests.size();
 	fake.send({{u"kind"_s, u"history_changed"_s}});
 	QTRY_VERIFY(historyRequests.size() >= requestsAfterReload + 2);
+}
+
+void TstSessionList::infoEventUpdatesAttachedOnlyChangesOnKnownLiveSessions()
+{
+	FakeBackend fake;
+	const QJsonObject live1 = sessionInfoJson(u"ses_1"_s, {.title = u"Live 1"_s, .createdAt = 10, .attached = 0, .live = true});
+	fake.onRequest = [&fake, &live1](const QJsonObject& request) {
+		const QString op = request.value(u"op"_s).toString();
+		if(op == u"list_sessions"_s)
+		{
+			fake.respond(request, {{u"sessions"_s, QJsonArray{live1}}});
+		}
+		else if(op == u"list_history"_s)
+		{
+			fake.respond(request, {{u"sessions"_s, QJsonArray()}, {u"total"_s, 0}});
+		}
+	};
+	workspace::Connection connection(Backend::Source(Backend::Mode::Remote{{fake.url(), u"token"_s}}), u"/work"_s);
+	Backend& backend = connection.backend();
+	SessionDirectory directory(connection);
+	backend.start();
+	QTRY_COMPARE(directory.live().count(), 1);
+	QCOMPARE(directory.find(u"ses_1"_s)->attached, 0u);
+
+	QSignalSpy liveChanged(&directory, &SessionDirectory::liveChanged);
+	QJsonObject attachedInfo = live1;
+	attachedInfo[u"attached"_s] = 1;
+	fake.send({{u"kind"_s, u"event"_s},
+	           {u"session_id"_s, u"ses_1"_s},
+	           {u"event"_s, QJsonObject{{u"type"_s, u"info"_s}, {u"info"_s, attachedInfo}}}});
+	QTRY_COMPARE(directory.find(u"ses_1"_s)->attached, 1u);
+	QCOMPARE(directory.live().data(directory.live().index(0), SessionListModel::AttachedRole).toInt(), 1);
+	QVERIFY(liveChanged.count() >= 1);
+
+	liveChanged.clear();
+	QJsonObject detachedInfo = live1;
+	detachedInfo[u"attached"_s] = 0;
+	fake.send({{u"kind"_s, u"event"_s},
+	           {u"session_id"_s, u"ses_1"_s},
+	           {u"event"_s, QJsonObject{{u"type"_s, u"info"_s}, {u"info"_s, detachedInfo}}}});
+	QTRY_COMPARE(directory.find(u"ses_1"_s)->attached, 0u);
+	QCOMPARE(directory.live().data(directory.live().index(0), SessionListModel::AttachedRole).toInt(), 0);
+	QVERIFY(liveChanged.count() >= 1);
+
+	// Info events for unknown/closed sessions must not synthesize ghost live entries.
+	liveChanged.clear();
+	const QJsonObject ghostInfo = sessionInfoJson(u"ses_ghost"_s, {.title = u"Ghost"_s, .createdAt = 20, .attached = 0, .live = true});
+	fake.send({{u"kind"_s, u"event"_s},
+	           {u"session_id"_s, u"ses_ghost"_s},
+	           {u"event"_s, QJsonObject{{u"type"_s, u"info"_s}, {u"info"_s, ghostInfo}}}});
+	QTest::qWait(100);
+	QCOMPARE(directory.live().count(), 1);
+	QVERIFY(directory.find(u"ses_ghost"_s) == nullptr);
+	QCOMPARE(liveChanged.count(), 0);
 }
 QTEST_MAIN(TstSessionList)
 #include "tst_session_list.moc"

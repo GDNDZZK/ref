@@ -74,6 +74,7 @@ public:
 		m_sessions.insert(id, sessionInfoJson(id, {.title = u"Title "_s + id, .cwd = cwd, .createdAt = created, .live = false, .parent = parent}));
 	}
 	void setName(const QString& id, const QString& name) { m_sessions[id][u"name"_s] = name; }
+	void setAttached(const QString& id, int count) { m_sessions[id][u"attached"_s] = count; }
 	void setState(const QString& id, const QString& state)
 	{
 		m_sessions[id][u"status"_s] = QJsonObject{{u"state"_s, state}};
@@ -1330,6 +1331,9 @@ private slots:
 	void theViewedSessionIsNotOpenedInFrontInSplitView();
 	void switchingSessionsDoesNotRefetchHistory();
 	void rapidSwitchDiscardsStaleAttachRepliesWithoutDetachingLatest();
+	void splitTilesTrackAttachedOnlyInfoEventsWithoutSessionsBroadcast();
+	void staleZoomAndSingleToSplitAttachesDoNotReviveForegroundOrLeaveBlankTile();
+	void chatSessionImageEpochsStayBoundedAndRefreshAfterEviction();
 };
 
 void TestWorkspace::opensTheSessionFromTheCommandLine()
@@ -4564,6 +4568,161 @@ void TestWorkspace::rapidSwitchDiscardsStaleAttachRepliesWithoutDetachingLatest(
 	QVERIFY(!f.workspace->session(u"ses_b"_s)->isAttached());
 	QCOMPARE(toasts.count(), 0);
 	f.stub.holdAttach(false);
+}
+
+void TestWorkspace::splitTilesTrackAttachedOnlyInfoEventsWithoutSessionsBroadcast()
+{
+	Fixture f(refgui::proto::ProtocolVersion, true, {}, [](StubServer& stub) {
+		stub.add(u"ses_c"_s, 3);
+		stub.setAttached(u"ses_c"_s, 1); // initially open in another client; no ChatSession exists here
+	});
+	QTRY_COMPARE(f.workspace->sessions()->rowCount(), 3);
+	f.workspace->toggleSplit();
+	QTRY_COMPARE(f.workspace->tiles()->rowCount(), 1);
+	QCOMPARE(f.workspace->visibleSessionIds(), (QStringList{u"ses_b"_s}));
+	QTRY_VERIFY(f.workspace->session(u"ses_b"_s)->isAttached());
+	QVERIFY(f.workspace->session(u"ses_c"_s) == nullptr);
+
+	// Another client attaches ses_b: only an Info event arrives (no Sessions broadcast).
+	QJsonObject sesBAttached = f.stub.info(u"ses_b"_s);
+	sesBAttached[u"attached"_s] = 1;
+	f.fake.send({{u"kind"_s, u"event"_s},
+	             {u"session_id"_s, u"ses_b"_s},
+	             {u"event"_s, QJsonObject{{u"type"_s, u"info"_s}, {u"info"_s, sesBAttached}}}});
+	QTRY_COMPARE(f.workspace->tiles()->rowCount(), 0);
+	QTRY_VERIFY(!f.workspace->session(u"ses_b"_s)->isAttached());
+
+	// Another client releases ses_c (which has no ChatSession yet): Info event adds its tile and attaches it.
+	QJsonObject sesCFree = f.stub.info(u"ses_c"_s);
+	sesCFree[u"attached"_s] = 0;
+	f.fake.send({{u"kind"_s, u"event"_s},
+	             {u"session_id"_s, u"ses_c"_s},
+	             {u"event"_s, QJsonObject{{u"type"_s, u"info"_s}, {u"info"_s, sesCFree}}}});
+	QTRY_COMPARE(f.workspace->tiles()->rowCount(), 1);
+	QCOMPARE(f.workspace->visibleSessionIds(), (QStringList{u"ses_c"_s}));
+	QTRY_VERIFY(f.workspace->session(u"ses_c"_s) != nullptr && f.workspace->session(u"ses_c"_s)->isAttached());
+	QVERIFY(!f.workspace->session(u"ses_c"_s)->isForeground());
+}
+
+void TestWorkspace::staleZoomAndSingleToSplitAttachesDoNotReviveForegroundOrLeaveBlankTile()
+{
+	Fixture f(refgui::proto::ProtocolVersion, true, {}, [](StubServer& stub) {
+		stub.add(u"ses_c"_s, 3);
+	});
+	QTRY_COMPARE(f.workspace->sessions()->rowCount(), 3);
+
+	// 1. Zoom B while its background attach is still in flight, then unzoom before zoom replies.
+	f.stub.holdAttach(true);
+	f.workspace->toggleSplit();
+	QTRY_COMPARE(f.workspace->tiles()->rowCount(), 2);
+	QTRY_COMPARE(f.stub.heldAttachCount(), 2);
+	f.workspace->zoomTile(u"ses_b"_s);
+	QTRY_COMPARE(f.stub.heldAttachCount(), 3);
+	f.workspace->unzoom();
+	QCOMPARE(f.workspace->zoomedId(), QString());
+
+	// Release late zoom attach first, then release remaining background attaches.
+	f.stub.releaseAttachAt(2);
+	QTRY_COMPARE(f.stub.info(u"ses_b"_s).value(u"attached"_s).toInt(), 0);
+	f.stub.holdAttach(false);
+	f.stub.releaseAttachAt(0);
+	f.stub.releaseAttachAt(0);
+	QTRY_VERIFY(f.workspace->session(u"ses_b"_s)->isAttached());
+	QTRY_VERIFY(f.workspace->session(u"ses_c"_s)->isAttached());
+	QVERIFY(!f.workspace->session(u"ses_b"_s)->isForeground());
+	QCOMPARE(f.workspace->zoomedId(), QString());
+	QTRY_COMPARE(f.stub.info(u"ses_b"_s).value(u"attached"_s).toInt(), 0);
+
+	// 2. Zoom an already-attached tile, unzoom while zoom attach is held, then release the late zoom reply.
+	f.stub.holdAttach(true);
+	f.workspace->zoomTile(u"ses_b"_s);
+	QTRY_COMPARE(f.stub.heldAttachCount(), 1);
+	const qsizetype detachesBeforeUnzoom = f.stub.requests(u"detach"_s).size();
+	f.workspace->unzoom();
+	QTRY_COMPARE(f.stub.requests(u"detach"_s).size(), detachesBeforeUnzoom + 1);
+	QTest::qWait(settleMs);
+	f.stub.holdAttach(false);
+	f.stub.releaseAttachAt(0);
+	QTRY_COMPARE(f.stub.requests(u"detach"_s).size(), detachesBeforeUnzoom + 2);
+	QTRY_COMPARE(f.stub.info(u"ses_b"_s).value(u"attached"_s).toInt(), 0);
+	QVERIFY(f.workspace->session(u"ses_b"_s)->isAttached());
+	QVERIFY(!f.workspace->session(u"ses_b"_s)->isForeground());
+	QCOMPARE(f.workspace->zoomedId(), QString());
+
+	// 3. Single-view switch to B in flight, immediately enter split view: stale reply detaches and re-queues tile.
+	f.workspace->toggleSplit();
+	QTRY_VERIFY(!f.workspace->isSplitView());
+	QTRY_VERIFY(!f.workspace->session(u"ses_b"_s)->isAttached());
+	QTRY_VERIFY(!f.workspace->session(u"ses_c"_s)->isAttached());
+	f.stub.holdAttach(true);
+	f.workspace->openSession(u"ses_b"_s);
+	QTRY_COMPARE(f.stub.heldAttachCount(), 1);
+	QVERIFY(f.workspace->session(u"ses_b"_s)->isAttaching());
+	f.workspace->toggleSplit();
+	QTRY_VERIFY(f.workspace->isSplitView());
+	QTRY_COMPARE(f.workspace->tiles()->rowCount(), 2);
+	QTRY_COMPARE(f.stub.heldAttachCount(), 2);
+	f.stub.holdAttach(false);
+	f.stub.releaseAttachAt(0);
+	f.stub.releaseAttachAt(0);
+	QTRY_VERIFY(f.workspace->session(u"ses_b"_s)->isAttached());
+	QTRY_VERIFY(f.workspace->session(u"ses_c"_s)->isAttached());
+	QVERIFY(!f.workspace->session(u"ses_b"_s)->isForeground());
+	QCOMPARE(f.workspace->currentId(), u"ses_a"_s);
+	QTRY_COMPARE(f.stub.info(u"ses_b"_s).value(u"attached"_s).toInt(), 0);
+}
+
+void TestWorkspace::chatSessionImageEpochsStayBoundedAndRefreshAfterEviction()
+{
+	const QJsonObject imgMsg{
+		{u"id"_s, u"m_img"_s},
+		{u"role"_s, u"user"_s},
+		{u"time"_s, 1},
+		{u"parts"_s, QJsonArray{QJsonObject{{u"type"_s, u"image"_s},
+		                                    {u"id"_s, u"m_img:0:0"_s},
+		                                    {u"mime"_s, u"image/png"_s},
+		                                    {u"data"_s, QString()},
+		                                    {u"size"_s, 64},
+		                                    {u"name"_s, u"shot.png"_s}}}},
+	};
+	Fixture f(refgui::proto::ProtocolVersion, false, QJsonArray{imgMsg});
+	ChatSession* session = f.workspace->current();
+	QVERIFY(session != nullptr);
+	QTRY_VERIFY(session->isAttached());
+	f.workspace->settings()->setMessageWindowSize(5);
+
+	const quint64 firstEpoch = session->messageImageEpoch(u"m_img:0:0"_s);
+	QVERIFY(firstEpoch > 0);
+	QCOMPARE(session->messageImageEpoch(u"m_img:0:0"_s), firstEpoch);
+	QCOMPARE(session->trackedMessageImageEpochCount(), qsizetype(1));
+
+	// Evict m_img and many pure-text messages by sliding the window forward.
+	for(int i = 0; i < 25; ++i)
+	{
+		const QJsonObject msg{
+			{u"id"_s, u"m_txt_%1"_s.arg(i)},
+			{u"role"_s, u"user"_s},
+			{u"time"_s, 2 + i},
+			{u"parts"_s, QJsonArray{QJsonObject{{u"type"_s, u"text"_s}, {u"text"_s, u"line %1"_s.arg(i)}, {u"time"_s, 2 + i}}}},
+		};
+		f.fake.send({{u"kind"_s, u"event"_s},
+		             {u"session_id"_s, u"ses_a"_s},
+		             {u"event"_s, QJsonObject{{u"type"_s, u"message"_s}, {u"message"_s, msg}}}});
+	}
+	QTRY_COMPARE(session->totalMessages(), 26);
+	QTRY_COMPARE(session->trackedMessageImageEpochCount(), qsizetype(0));
+	QCOMPARE(session->messageImageEpoch(u"m_img:0:0"_s), quint64(0));
+	QCOMPARE(session->trackedMessageImageEpochCount(), qsizetype(0));
+
+	// Re-entering the window allocates a strictly newer epoch to bust cached thumbnails.
+	f.fake.send({{u"kind"_s, u"event"_s},
+	             {u"session_id"_s, u"ses_a"_s},
+	             {u"event"_s, QJsonObject{{u"type"_s, u"reset"_s}, {u"messages"_s, QJsonArray{imgMsg}}}}});
+	QTRY_COMPARE(session->totalMessages(), 1);
+	const quint64 secondEpoch = session->messageImageEpoch(u"m_img:0:0"_s);
+	QVERIFY(secondEpoch > firstEpoch);
+	QCOMPARE(session->messageImageEpoch(u"m_img:0:0"_s), secondEpoch);
+	QCOMPARE(session->trackedMessageImageEpochCount(), qsizetype(1));
 }
 
 QTEST_MAIN(TestWorkspace)

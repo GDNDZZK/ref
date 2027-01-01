@@ -88,6 +88,7 @@ SessionController::SessionController(client::Backend& backend, QObject* parent)
 			m_subscribed = false;
 			++m_pageGen;
 			++m_attachGen;
+			m_inflightAttachGen = 0;
 			setLoadingOlder(false);
 			setLoadingNewer(false);
 		}
@@ -162,6 +163,7 @@ QCoro::Task<SessionController::Result<void>> SessionController::attach(QString s
 	const bool onlyModeChanges = m_subscribed && m_attached && sessionId == m_sessionId && !wasDeferred;
 	const int limit = static_cast<int>(m_model.pageSize());
 	const quint64 gen = ++m_attachGen;
+	m_inflightAttachGen = gen;
 	++m_attachingCount;
 	const auto snapshot = co_await m_backend.client().attach(sessionId, foreground, limit, std::move(goal));
 	if(!self)
@@ -169,6 +171,10 @@ QCoro::Task<SessionController::Result<void>> SessionController::attach(QString s
 		co_return std::unexpected(destroyedError());
 	}
 	--m_attachingCount;
+	if(m_inflightAttachGen == gen)
+	{
+		m_inflightAttachGen = 0;
+	}
 	const bool stale = gen != m_attachGen || (stillCurrent && !stillCurrent());
 	if(stale)
 	{
@@ -207,6 +213,7 @@ QCoro::Task<SessionController::Result<void>> SessionController::detach()
 	m_attached = false; // also when the request fails: a lost connection detaches anyway
 	++m_pageGen;
 	++m_attachGen;
+	m_inflightAttachGen = 0;
 	m_offWindowMessageIds.clear();
 	setLoadingOlder(false);
 	setLoadingNewer(false);
@@ -219,6 +226,8 @@ QCoro::Task<SessionController::Result<void>> SessionController::background()
 {
 	Q_ASSERT(m_attached);
 	m_foreground = false;
+	++m_attachGen;
+	m_inflightAttachGen = 0;
 	co_return co_await m_backend.client().detach(m_sessionId);
 }
 
@@ -808,10 +817,15 @@ QCoro::Task<SessionController::Result<void>> SessionController::reattach()
 	}
 	const int limit = static_cast<int>(m_model.pageSize());
 	const quint64 gen = ++m_attachGen;
+	m_inflightAttachGen = gen;
 	const auto snapshot = co_await m_backend.client().attach(m_sessionId, m_foreground, limit);
 	if(!self)
 	{
 		co_return std::unexpected(destroyedError());
+	}
+	if(m_inflightAttachGen == gen)
+	{
+		m_inflightAttachGen = 0;
 	}
 	if(!m_attached || gen != m_attachGen)
 	{

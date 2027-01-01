@@ -328,6 +328,7 @@ bool ConfigEditorController::restoreSavedEdits()
 	m_anchorChanges = m_edits ? m_edits->changes : QList<proto::ConfigChange>{};
 	m_changes = m_anchorChanges;
 	m_changesDirty = false;
+	m_draftEditsPending = false;
 	m_selectionStart = m_selectionEnd = 0;
 	return clearDraftSteps();
 }
@@ -470,10 +471,12 @@ void ConfigEditorController::updateChanges(bool branch, bool defer)
 		m_changesTimer.stop();
 		m_changes = m_anchorChanges;
 		m_changesDirty = false;
+		m_draftEditsPending = false;
 		emit draftEditsChanged();
 		return;
 	}
 	m_changesDirty = true;
+	m_draftEditsPending = true;
 	if(defer)
 	{
 		m_changesTimer.start();
@@ -481,6 +484,7 @@ void ConfigEditorController::updateChanges(bool branch, bool defer)
 	}
 	m_changesTimer.stop();
 	syncChanges();
+	m_draftEditsPending = false;
 	emit draftEditsChanged();
 }
 
@@ -563,6 +567,18 @@ void ConfigEditorController::resetOverrides(const QVariantMap& target, bool all)
 	}
 	m_changesTimer.stop();
 	syncChanges();
+	const QPointer<ConfigEditorController> self(this);
+	const int epoch = m_mutationEpoch, serial = m_fetchSerial;
+	const auto version = m_draftSerial;
+	if(std::exchange(m_draftEditsPending, false))
+	{
+		emit draftEditsChanged();
+		if(!self || epoch != m_mutationEpoch || serial != m_fetchSerial || version != m_draftSerial
+		   || isBusy() || !canEdit() || !hasResetBaseline(m_edits) || !m_anchor || !m_parseError.isEmpty())
+		{
+			return;
+		}
+	}
 	proto::ResetTarget selection{.all = all};
 	if(!all)
 	{
@@ -578,9 +594,6 @@ void ConfigEditorController::resetOverrides(const QVariantMap& target, bool all)
 			return;
 		}
 	}
-	const QPointer<ConfigEditorController> self(this);
-	const int epoch = m_mutationEpoch, serial = m_fetchSerial;
-	const auto version = m_draftSerial;
 	setErrorText({});
 	if(!self || epoch != m_mutationEpoch || serial != m_fetchSerial || version != m_draftSerial)
 	{

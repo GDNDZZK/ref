@@ -230,6 +230,7 @@ private slots:
 	void observerSnapshotThenBarrierAndReset();
 	void streamingPendingChangesDoNotEmitSpuriousTurnSignals();
 	void staleAttachDoesNotAdoptOrOverwriteState();
+	void backgroundInvalidatesInFlightForegroundAttach();
 };
 
 void TestSessionController::createShowsTheSnapshot()
@@ -1931,6 +1932,41 @@ void TestSessionController::staleAttachDoesNotAdoptOrOverwriteState()
 	const auto failResult = await(std::move(failTask));
 	QVERIFY(failResult && !failResult->has_value());
 	QVERIFY(!f.controller.isAttached());
+	QVERIFY(!f.controller.isAttaching());
+}
+
+void TestSessionController::backgroundInvalidatesInFlightForegroundAttach()
+{
+	Fixture f;
+	QVERIFY(await(f.controller.attach(u"ses_1"_s, false)));
+	QVERIFY(f.controller.isAttached());
+	QVERIFY(!f.controller.isForeground());
+
+	QList<QJsonObject> heldAttaches;
+	f.fake.onRequest = [&](const QJsonObject& request) {
+		if(request.value(u"op"_s).toString() == u"attach"_s)
+		{
+			heldAttaches.append(request);
+			return;
+		}
+		f.answer(request);
+	};
+
+	auto promoteTask = f.controller.attach(u"ses_1"_s, true);
+	QTRY_COMPARE(heldAttaches.size(), 1);
+	QVERIFY(f.controller.isAttaching());
+	QVERIFY(f.controller.isAttachingCurrent());
+
+	QVERIFY(await(f.controller.background()));
+	QVERIFY(f.controller.isAttached());
+	QVERIFY(!f.controller.isForeground());
+	QVERIFY(!f.controller.isAttachingCurrent());
+
+	f.fake.respond(heldAttaches.takeFirst(), f.snapshot);
+	const auto promoteResult = await(std::move(promoteTask));
+	QVERIFY(promoteResult && promoteResult->has_value());
+	QVERIFY(f.controller.isAttached());
+	QVERIFY(!f.controller.isForeground());
 	QVERIFY(!f.controller.isAttaching());
 }
 

@@ -3979,6 +3979,29 @@ private slots:
 		QVERIFY(!f.editor.isDirty());
 		QVERIFY(f.stub.m_requests.last().contains(u"expected_revision"_s));
 	}
+
+	void debouncedDraftEditsChangedNotSwallowedByEarlySyncOrInvalidReset()
+	{
+		ResetFixture f;
+		f.load(u"{\"default_agent\":\"build\"}\n"_s, {});
+		QSignalSpy editsSpy(&f.editor, &Editor::draftEditsChanged);
+
+		// 1. Calling subscriptionChanges() (early syncChanges()) during the 120ms debounce window must not swallow draftEditsChanged().
+		f.editor.setRawText(u"{\"default_agent\":\"plan\"}\n"_s);
+		QCOMPARE(editsSpy.count(), 0);
+		QCOMPARE(f.editor.subscriptionChanges().size(), 1);
+		QTRY_COMPARE(editsSpy.count(), 1);
+
+		// 2. An invalid resetOverrides() during the 120ms debounce window must still emit draftEditsChanged() once without looping.
+		editsSpy.clear();
+		f.editor.setRawText(u"{\"default_agent\":\"explore\"}\n"_s);
+		QCOMPARE(editsSpy.count(), 0);
+		f.editor.resetOverrides(QVariantMap{{u"ids"_s, QStringList{u"missing-id"_s}}}, false);
+		QCOMPARE(editsSpy.count(), 1);
+		QVERIFY(!f.editor.errorText().isEmpty());
+		QTest::qWait(200);
+		QCOMPARE(editsSpy.count(), 1);
+	}
 };
 
 QTEST_GUILESS_MAIN(TestConfigEditor)

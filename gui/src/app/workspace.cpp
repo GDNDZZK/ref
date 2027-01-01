@@ -91,6 +91,7 @@ Workspace::Workspace(refgui::cli::LaunchOptions options, QString settingsPath, Q
 		if(!m_connection.isConnected())
 		{
 			++m_showSerial;
+			++m_zoomSerial;
 			emit clearImageCacheRequested();
 			const bool hadResolved = invalidateResolvedSessions();
 			rebuildKnownSessions(hadResolved);
@@ -983,15 +984,22 @@ ChatSession& Workspace::chat(const QString& sessionId)
 			cwd = info.cwd;
 			agent = info.agent;
 			const refgui::proto::SessionInfo* existing = m_directory.find(sessionId);
-			if(existing != nullptr && info.id == sessionId && !m_leaving.contains(sessionId)
-			   && (existing->title != info.title || existing->name != info.name || existing->cwd != info.cwd || existing->goal != info.goal))
+			if(existing != nullptr && info.id == sessionId && !m_leaving.contains(sessionId))
 			{
-				refgui::proto::SessionInfo updated = *existing;
-				updated.title = info.title;
-				updated.name = info.name;
-				updated.cwd = info.cwd;
-				updated.goal = info.goal;
-				m_directory.update(updated);
+				if(existing->title != info.title || existing->name != info.name || existing->cwd != info.cwd || existing->goal != info.goal)
+				{
+					refgui::proto::SessionInfo updated = *existing;
+					updated.title = info.title;
+					updated.name = info.name;
+					updated.cwd = info.cwd;
+					updated.goal = info.goal;
+					updated.attached = info.attached;
+					m_directory.update(updated);
+				}
+				else if(existing->attached != info.attached)
+				{
+					m_directory.updateAttached(sessionId, info.attached);
+				}
 			}
 		});
 		connect(slot->composer(), &refgui::composer::ComposerModel::toastRequested, this, &Workspace::toast);
@@ -1300,39 +1308,69 @@ QCoro::Task<Workspace::Done> Workspace::show(QString sessionId, std::optional<re
 		return self && serial == self->m_showSerial && !self->m_leaving.contains(sessionId)
 		       && self->m_chats.value(sessionId) == targetPtr;
 	};
-	const Result<void> attached = co_await target.attach(true, std::move(goal), stillCurrent);
+	auto attachOp = target.attach(true, std::move(goal), stillCurrent);
+	const quint64 attachGen = target.attachGeneration();
+	const Result<void> attached = co_await std::move(attachOp);
 	if(!self)
 	{
 		co_return Result<void>();
 	}
-	if(!stillCurrent())
+	if(!stillCurrent() || (targetPtr && targetPtr->attachGeneration() != attachGen))
 	{
-		// The user has moved on to another session, detached, or disconnected meanwhile.
+		// The user has moved on to another session, entered split view, detached, or disconnected meanwhile.
 		// Only release an extra server-side subscription when nobody else needs this session,
 		// and never call detach()/background() on an unattached controller.
 		if(attached && m_connection.isConnected())
 		{
-			const bool stillCurrentSession = m_current != nullptr && m_current->sessionId() == sessionId;
-			const bool activeTile = m_split && m_tiles.indexOf(sessionId) >= 0 && !m_leaving.contains(sessionId);
-			const bool newerAttachInFlight = targetPtr && targetPtr->isAttaching();
-			if(!stillCurrentSession && !newerAttachInFlight)
+			const bool stillForegroundNeeded = (m_current != nullptr && m_current->sessionId() == sessionId)
+			                                   || (m_split && m_zoomed == sessionId);
+			const bool activeTile = m_split && (m_tiles.indexOf(sessionId) >= 0 || backgroundTileIds().contains(sessionId))
+			                        && !m_leaving.contains(sessionId);
+			const bool newerAttachInFlight = targetPtr && targetPtr->isAttachingCurrent();
+			if(!stillForegroundNeeded && !newerAttachInFlight)
 			{
 				if(activeTile)
 				{
-					if(targetPtr && targetPtr->isAttached())
+					if(!isUnzooming(sessionId))
 					{
-						logDropped(co_await targetPtr->background(), "background"_L1, sessionId);
-					}
-					else
-					{
-						logDropped(co_await m_connection.backend().client().detach(sessionId), "detach"_L1, sessionId);
+						if(targetPtr && targetPtr->isAttached())
+						{
+							beginUnzooming(sessionId);
+							const Result<void> bg = co_await targetPtr->background();
+							if(!self)
+							{
+								co_return Result<void>();
+							}
+							endUnzooming(sessionId);
+							logDropped(bg, "background"_L1, sessionId);
+						}
+						else
+						{
+							beginUnzooming(sessionId);
+							const Result<void> detached = co_await m_connection.backend().client().detach(sessionId);
+							if(!self)
+							{
+								co_return Result<void>();
+							}
+							endUnzooming(sessionId);
+							logDropped(detached, "detach"_L1, sessionId);
+						}
 					}
 				}
 				else if(!m_leaving.contains(sessionId))
 				{
-					logDropped(co_await m_connection.backend().client().detach(sessionId), "detach"_L1, sessionId);
+					const Result<void> detached = co_await m_connection.backend().client().detach(sessionId);
+					if(!self)
+					{
+						co_return Result<void>();
+					}
+					logDropped(detached, "detach"_L1, sessionId);
 				}
 			}
+		}
+		if(m_split && m_tiles.indexOf(sessionId) >= 0 && !m_leaving.contains(sessionId))
+		{
+			syncTiles();
 		}
 		co_return Result<void>();
 	}
@@ -1346,7 +1384,12 @@ QCoro::Task<Workspace::Done> Workspace::show(QString sessionId, std::optional<re
 	if(shouldDetachOld)
 	{
 		const QString oldId = old->sessionId();
-		logDropped(co_await old->detach(), "detach"_L1, oldId);
+		const Result<void> detached = co_await old->detach();
+		if(!self)
+		{
+			co_return Result<void>();
+		}
+		logDropped(detached, "detach"_L1, oldId);
 	}
 	co_return Result<void>();
 }
@@ -1370,7 +1413,7 @@ void Workspace::detachCurrent()
 			const bool downgradeToTile = old->isAttached() && !m_leaving.contains(id);
 			if(downgradeToTile)
 			{
-				m_unzooming.insert(id);
+				beginUnzooming(id);
 			}
 			setCurrent(nullptr);
 			if(downgradeToTile)
@@ -1394,9 +1437,15 @@ void Workspace::detachCurrent()
 
 QCoro::Task<> Workspace::backgroundInSplit(ChatSession* session)
 {
+	const QPointer<Workspace> self(this);
 	const QString id = session->sessionId();
-	logDropped(co_await session->background(), "background"_L1, id);
-	m_unzooming.remove(id);
+	const Result<void> bg = co_await session->background();
+	if(!self)
+	{
+		co_return;
+	}
+	endUnzooming(id);
+	logDropped(bg, "background"_L1, id);
 }
 
 void Workspace::newSession(const QString& cwd, const QJSValue& cb)

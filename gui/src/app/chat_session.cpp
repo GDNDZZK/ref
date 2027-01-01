@@ -85,7 +85,7 @@ ChatSession::ChatSession(Backend& backend, const refgui::workspace::BackendConfi
 	connect(&m_controller, &refgui::session::SessionController::messagesEvicted, this, [this](const QStringList& messageIds) {
 		for(const QString& messageId : messageIds)
 		{
-			m_messageImageEpochs[messageId] += 1;
+			m_messageImageEpochs.remove(messageId);
 		}
 		emit messagesEvicted(messageIds);
 	});
@@ -116,13 +116,28 @@ ChatSession::ChatSession(Backend& backend, const refgui::workspace::BackendConfi
 	        [this](const QString& callId) { sendQuestionReply(callId, std::nullopt); });
 }
 
-int ChatSession::messageImageEpoch(const QString& imageId) const
+quint64 ChatSession::messageImageEpoch(const QString& imageId) const
 {
 	if(imageId.isEmpty())
 	{
 		return 0;
 	}
-	return m_messageImageEpochs.value(imageId.section(u':', 0, -3), 0);
+	const QString messageId = imageId.section(u':', 0, -3);
+	if(messageId.isEmpty())
+	{
+		return 0;
+	}
+	if(const auto it = m_messageImageEpochs.constFind(messageId); it != m_messageImageEpochs.cend())
+	{
+		return it.value();
+	}
+	if(!m_controller.model().containsMessage(messageId))
+	{
+		return 0;
+	}
+	const quint64 epoch = m_nextImageEpoch++;
+	m_messageImageEpochs.insert(messageId, epoch);
+	return epoch;
 }
 
 QCoro::Task<refgui::client::Result<void>> ChatSession::attach(bool foreground,
@@ -130,12 +145,14 @@ QCoro::Task<refgui::client::Result<void>> ChatSession::attach(bool foreground,
                                                               std::function<bool()> stillCurrent)
 {
 	const QPointer<ChatSession> self(this); // the session can be gone when the answer arrives
-	const auto result = co_await m_controller.attach(m_sessionId, foreground, std::move(goal), stillCurrent);
+	auto attachOp = m_controller.attach(m_sessionId, foreground, std::move(goal), stillCurrent);
+	const quint64 attachGen = m_controller.attachGeneration();
+	const auto result = co_await std::move(attachOp);
 	if(!self)
 	{
 		co_return result;
 	}
-	if(stillCurrent && !stillCurrent())
+	if(m_controller.attachGeneration() != attachGen || (stillCurrent && !stillCurrent()))
 	{
 		co_return result;
 	}

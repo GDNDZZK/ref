@@ -472,9 +472,10 @@ ConfigEditorController::ConfigEditorController(Connection& connection, BackendCo
 	m_changesTimer.setSingleShot(true);
 	m_changesTimer.setInterval(120);
 	connect(&m_changesTimer, &QTimer::timeout, this, [this] {
-		if(m_changesDirty)
+		if(m_changesDirty || m_draftEditsPending)
 		{
 			syncChanges();
+			m_draftEditsPending = false;
 			emit draftEditsChanged();
 		}
 	});
@@ -493,6 +494,7 @@ ConfigEditorController::ConfigEditorController(Connection& connection, BackendCo
 		}
 		m_changesTimer.stop();
 		m_changesDirty = false;
+		m_draftEditsPending = false;
 		m_loaded = false;
 		m_savedBinding.reset();
 		m_resetReview.reset();
@@ -2094,6 +2096,7 @@ void ConfigEditorController::reset()
 	m_savePhase = SavePhase::None;
 	m_changesTimer.stop();
 	m_changesDirty = false;
+	m_draftEditsPending = false;
 	m_loaded = false;
 	m_savedBinding.reset();
 	++m_fetchSerial;

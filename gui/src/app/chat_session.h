@@ -103,7 +103,8 @@ public:
 
 	const QString& sessionId() const { return m_sessionId; }
 	int imageGeneration() const { return m_imageGeneration; }
-	Q_INVOKABLE int messageImageEpoch(const QString& imageId) const;
+	Q_INVOKABLE quint64 messageImageEpoch(const QString& imageId) const;
+	qsizetype trackedMessageImageEpochCount() const { return m_messageImageEpochs.size(); }
 	QString cwd() const { return m_controller.info().cwd; }
 	bool isAttached() const { return m_controller.isAttached(); }
 	bool isForeground() const { return m_controller.isForeground(); }
@@ -125,6 +126,8 @@ public:
 	bool isReattachDeferred() const { return m_controller.isReattachDeferred(); }
 	// An attach is on its way (SessionController::isAttaching).
 	bool isAttaching() const { return m_controller.isAttaching(); }
+	bool isAttachingCurrent() const { return m_controller.isAttachingCurrent(); }
+	quint64 attachGeneration() const { return m_controller.attachGeneration(); }
 
 	QAbstractItemModel* blocks();
 	// A reply is being produced or still being shown.
@@ -299,7 +302,8 @@ private:
 	const refgui::proto::SessionInfo& effectiveInfo() const;
 	QString m_sessionId;
 	int m_imageGeneration = 0;
-	QHash<QString, int> m_messageImageEpochs;
+	mutable QHash<QString, quint64> m_messageImageEpochs;
+	mutable quint64 m_nextImageEpoch = 1;
 	refgui::session::SessionController m_controller;
 	struct SelectedPreview
 	{

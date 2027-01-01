@@ -289,6 +289,7 @@ private:
 	DraftOrigins m_origins;
 	mutable QList<proto::ConfigChange> m_changes;
 	mutable bool m_changesDirty = false;
+	bool m_draftEditsPending = false;
 	QTimer m_changesTimer;
 	std::optional<ResetReview> m_resetReview;
 	QList<ResetStep> m_undo;

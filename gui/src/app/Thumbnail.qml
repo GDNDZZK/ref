@@ -41,7 +41,7 @@ Item {
 		property string errorCode: ""
 		property int cacheGeneration: currentCacheGeneration()
 		readonly property int sessionGeneration: session ? session.imageGeneration : 0
-		property int messageGeneration: currentMessageGeneration()
+		property double messageGeneration: currentMessageGeneration()
 		property int retryGeneration: 0
 		readonly property string cacheTag: cacheGeneration + "-" + sessionGeneration + "-" + messageGeneration + "-" + retryGeneration
 		onSessionIdChanged: {

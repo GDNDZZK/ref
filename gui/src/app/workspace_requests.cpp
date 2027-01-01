@@ -445,6 +445,7 @@ void Workspace::restoreDefaultBackend()
 void Workspace::applyBackendSwitch(refgui::client::Backend::Source source)
 {
 	++m_showSerial;
+	++m_zoomSerial;
 	m_options.start = {};
 	m_options.watch = false;
 	setReadOnly(false);

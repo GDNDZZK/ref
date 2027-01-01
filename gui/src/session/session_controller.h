@@ -77,6 +77,8 @@ public:
 	bool isReattachDeferred() const { return m_reattachDeferred; }
 	// An attach is on its way (attach()): the backend makes the session live with it.
 	bool isAttaching() const { return m_attachingCount > 0; }
+	bool isAttachingCurrent() const { return m_inflightAttachGen != 0 && m_inflightAttachGen == m_attachGen; }
+	quint64 attachGeneration() const { return m_attachGen; }
 	bool isForeground() const { return m_attached && m_foreground; }
 	// The session has work going on (an LLM response, tools, a question to the user).
 	bool isBusy() const;
@@ -238,6 +240,7 @@ private:
 	bool m_reattachDeferred = false; // the reattach a reconnect left to resumeDeferredReattach()
 	int m_attachingCount = 0; // attach() calls in flight
 	quint64 m_attachGen = 0;
+	quint64 m_inflightAttachGen = 0;
 	proto::SessionInfo m_info;
 	QList<proto::Message> m_queued;
 	QList<proto::QuestionRequest> m_questions;
