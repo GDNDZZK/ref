@@ -327,6 +327,24 @@ impl SessionState {
         page(&self.messages, self.messages.len(), limit).0
     }
 
+    /// Bounded candidate suffix with images stripped to stubs, without per-message JSON sizing.
+    /// Call `trim_snapshot_page_bytes` outside the session lock to enforce `PAGE_BYTES`.
+    pub(crate) fn display_page_candidates(&self, limit: Option<u32>) -> Vec<Message> {
+        if self.history_barrier && self.window_start_seq > 0 && self.messages.is_empty() {
+            return self.dup_anchor.iter().cloned().collect();
+        }
+        let limit = limit.map_or(PAGE_DEFAULT, |l| (l as usize).clamp(1, PAGE_MAX));
+        let start = self.messages.len().saturating_sub(limit);
+        self.messages[start..]
+            .iter()
+            .map(|m| {
+                let mut m = m.clone();
+                m.strip_image_data();
+                m
+            })
+            .collect()
+    }
+
     /// `Reset` event with the newest page of messages.
     pub(crate) fn reset_event(&self) -> SessionEvent {
         let total_messages = self.window_start_seq + self.messages.len() as u64;
@@ -387,6 +405,29 @@ pub(crate) fn page(messages: &[Message], end: usize, limit: Option<u32>) -> (Vec
     out.reverse();
     let more = end > out.len();
     (out, more)
+}
+
+/// Enforces `PAGE_BYTES` on a snapshot's candidate suffix outside the session lock, keeping at
+/// least the newest message even if it alone exceeds `PAGE_BYTES`, and updates `start_seq` and
+/// `more_before` to match `page()`.
+pub(crate) fn trim_snapshot_page_bytes(snapshot: &mut ref_proto::SessionSnapshot) {
+    let mut keep = 0usize;
+    let mut bytes = 0usize;
+    for m in snapshot.messages.iter().rev() {
+        if bytes >= PAGE_BYTES {
+            break;
+        }
+        bytes += serde_json::to_string(m).expect("Message serializes").len();
+        keep += 1;
+    }
+    if keep < snapshot.messages.len() {
+        let drop_count = snapshot.messages.len() - keep;
+        snapshot.messages.drain(..drop_count);
+        snapshot.start_seq = snapshot
+            .total_messages
+            .saturating_sub(snapshot.messages.len() as u64);
+        snapshot.more_before = snapshot.start_seq > 0;
+    }
 }
 
 /// Forward slice of `messages[start..end]` capped at `limit` and `PAGE_BYTES` (at least one

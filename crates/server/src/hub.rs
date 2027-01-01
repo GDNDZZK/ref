@@ -340,11 +340,27 @@ const CONNECTION_PREVIEWS: usize = 2;
 pub(crate) type PreviewPermits = (OwnedSemaphorePermit, OwnedSemaphorePermit);
 
 // Item budgets, not byte limits. A slow connection cannot occupy the hub.
-const CONNECTION_ATTACHES: usize = 1;
-const GLOBAL_ATTACHES: usize = 4;
+pub(crate) const CONNECTION_ATTACHES: usize = 4;
+pub(crate) const GLOBAL_ATTACHES: usize = 8;
+pub(crate) const CONNECTION_READS: usize = 4;
+pub(crate) const GLOBAL_READS: usize = 16;
 pub(crate) struct AttachPermits {
     pub(crate) _connection: OwnedSemaphorePermit,
     pub(crate) _global: OwnedSemaphorePermit,
+}
+
+#[derive(serde::Serialize)]
+struct AttachResult<'a> {
+    snapshot: &'a SessionSnapshot,
+}
+
+#[derive(serde::Serialize)]
+struct AttachWireResponse<'a> {
+    kind: &'static str,
+    id: u64,
+    ok: bool,
+    result: AttachResult<'a>,
+    error: Option<&'static str>,
 }
 
 // Keep the existing hot path inline. Box only the infrequent snapshot so
@@ -366,9 +382,10 @@ impl QueuedFrame {
             Self::Regular(frame, permits) => (frame, permits, None),
             Self::Attach {
                 id,
-                snapshot,
+                mut snapshot,
                 permits,
             } => {
+                crate::session::trim_snapshot_page_bytes(&mut snapshot);
                 let frame = ServerFrame::Response {
                     id,
                     ok: true,
@@ -377,6 +394,37 @@ impl QueuedFrame {
                     code: None,
                 };
                 (frame, None, Some(permits))
+            }
+        }
+    }
+
+    /// Directly encodes into the wire JSON string without constructing an intermediate `Value`.
+    /// Called one item at a time on the writer task, never under the queue or session lock.
+    pub(crate) fn into_wire_json(
+        self,
+    ) -> (String, Option<PreviewPermits>, Option<AttachPermits>) {
+        match self {
+            Self::Regular(frame, permits) => {
+                let txt = serde_json::to_string(&frame).expect("ServerFrame serializes");
+                (txt, permits, None)
+            }
+            Self::Attach {
+                id,
+                mut snapshot,
+                permits,
+            } => {
+                crate::session::trim_snapshot_page_bytes(&mut snapshot);
+                let wire = AttachWireResponse {
+                    kind: "response",
+                    id,
+                    ok: true,
+                    result: AttachResult {
+                        snapshot: &snapshot,
+                    },
+                    error: None,
+                };
+                let txt = serde_json::to_string(&wire).expect("Attach response serializes");
+                (txt, None, Some(permits))
             }
         }
     }
@@ -599,6 +647,8 @@ pub struct ConnState {
     /// When the window last came to the front, as a hub stamp (see `Hub::next_stamp`); the
     /// connection time until the first `SetFocus`.
     pub(crate) focus_stamp: u64,
+    /// In-flight socket attach request id per session id; used to drop superseded/detached attaches.
+    pub(crate) pending_attach: HashMap<String, u64>,
 }
 
 impl ConnState {
@@ -618,6 +668,7 @@ pub struct Conn {
     pub kill: CancellationToken,
     pub(crate) preview_slots: Arc<Semaphore>,
     pub(crate) attach_slots: Arc<Semaphore>,
+    pub(crate) read_slots: Arc<Semaphore>,
 }
 
 impl Conn {
@@ -799,6 +850,7 @@ pub struct Hub {
     pub shutdown: CancellationToken,
     pub(crate) preview_slots: Arc<Semaphore>,
     pub(crate) attach_slots: Arc<Semaphore>,
+    pub(crate) read_slots: Arc<Semaphore>,
     #[cfg(test)]
     pub(crate) preview_gate: std::sync::OnceLock<(Notify, Notify)>,
     #[cfg(test)]
@@ -841,6 +893,7 @@ impl Hub {
             shutdown: CancellationToken::new(),
             preview_slots: Arc::new(Semaphore::new(GLOBAL_PREVIEWS)),
             attach_slots: Arc::new(Semaphore::new(GLOBAL_ATTACHES)),
+            read_slots: Arc::new(Semaphore::new(GLOBAL_READS)),
             #[cfg(test)]
             preview_gate: std::sync::OnceLock::new(),
             #[cfg(test)]
@@ -1393,13 +1446,18 @@ impl Hub {
 
     /// Emit an `Info` event and schedule a session-list broadcast.
     pub(crate) fn emit_info(&self, st: &SessionState) {
+        self.emit_info_only(st);
+        self.mark_dirty();
+    }
+
+    /// Emit an `Info` event to subscribers without scheduling a directory broadcast.
+    pub(crate) fn emit_info_only(&self, st: &SessionState) {
         self.emit(
             &st.info.id,
             SessionEvent::Info {
                 info: st.info.clone(),
             },
         );
-        self.mark_dirty();
     }
 
     pub fn set_status(&self, st: &mut SessionState, status: SessionStatus) {
@@ -1521,6 +1579,7 @@ impl Hub {
             kill: CancellationToken::new(),
             preview_slots: Arc::new(Semaphore::new(CONNECTION_PREVIEWS)),
             attach_slots: Arc::new(Semaphore::new(CONNECTION_ATTACHES)),
+            read_slots: Arc::new(Semaphore::new(CONNECTION_READS)),
         });
         lock(&self.conns).insert(id, c.clone());
         c
@@ -1544,6 +1603,7 @@ impl Hub {
         }
         let was_fg = {
             let mut state = c.lock();
+            state.pending_attach.remove(&s.id);
             state.watch.remove(&s.id);
             state.fg.remove(&s.id)
         };
@@ -1551,7 +1611,7 @@ impl Hub {
             st.info.attached = st.info.attached.saturating_sub(1);
             // A failed final save restores the draft and publishes the correction.
             if !st.closed {
-                self.emit_info(&st);
+                self.emit_info_only(&st);
             }
         }
     }
@@ -1563,7 +1623,11 @@ impl Hub {
         // Retirement must still see this connection until every bit has been
         // settled. The snapshot is a work list, not proof of a debit.
         c.kill.cancel();
-        let fg: Vec<_> = c.lock().fg.iter().cloned().collect();
+        let fg: Vec<_> = {
+            let mut state = c.lock();
+            state.pending_attach.clear();
+            state.fg.iter().cloned().collect()
+        };
         #[cfg(test)]
         tests::pause_at("disconnect");
         for sid in fg {
@@ -1573,6 +1637,7 @@ impl Hub {
         }
         let was_frontend = {
             let mut state = c.lock();
+            state.pending_attach.clear();
             state.fg.clear();
             state.watch.clear();
             state.frontend
@@ -1626,10 +1691,9 @@ impl Directory {
         // Sample the generation first: a concurrent install must not hide a later removal.
         let epoch = lock(&hub.sessions).live_epoch.clone();
         let sessions = hub.infos();
-        let unchanged = self
-            .last
-            .as_ref()
-            .is_some_and(|(previous, infos)| Arc::ptr_eq(previous, &epoch) && *infos == sessions);
+        let unchanged = self.last.as_ref().is_some_and(|(previous, infos)| {
+            Arc::ptr_eq(previous, &epoch) && directory_same(infos, &sessions)
+        });
         for c in hub.conns() {
             let mut st = c.lock();
             if !st.hello || (unchanged && !st.initial_directory_pending) {
@@ -1643,6 +1707,22 @@ impl Directory {
         }
         self.last = Some((epoch, sessions));
     }
+}
+
+fn session_info_same_ignoring_attached(a: &SessionInfo, b: &SessionInfo) -> bool {
+    if a.attached == b.attached {
+        return a == b;
+    }
+    let mut b_norm = b.clone();
+    b_norm.attached = a.attached;
+    a == &b_norm
+}
+
+fn directory_same(a: &[SessionInfo], b: &[SessionInfo]) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b.iter())
+            .all(|(x, y)| session_info_same_ignoring_attached(x, y))
 }
 
 /// Hold the directory across retirements, not the individual session locks.
@@ -2268,5 +2348,166 @@ pub(crate) mod tests {
         drop(lease);
         assert!(install(&late, &ticket(&hub, id)).is_ok_and(|s| Arc::ptr_eq(&s, &late)));
         hub.session_installed();
+    }
+
+    #[test]
+    fn attach_wire_json_matches_server_frame_and_trims_page_bytes() {
+        use crate::session::{PAGE_BYTES, user_message};
+        use ref_proto::MessageSource;
+
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../../proto/fixtures/session_event/info.json"))
+                .unwrap();
+        let info: SessionInfo = serde_json::from_value(fixture["info"].clone()).unwrap();
+        let big_text = "x".repeat(PAGE_BYTES / 2 + 1024);
+        let m0 = user_message(MessageSource::Human, big_text.clone(), vec![]);
+        let m1 = user_message(MessageSource::Human, big_text.clone(), vec![]);
+        let m2 = user_message(MessageSource::Human, big_text, vec![]);
+
+        let make_snapshot = || SessionSnapshot {
+            info: info.clone(),
+            messages: vec![m0.clone(), m1.clone(), m2.clone()],
+            more_before: false,
+            total_messages: 3,
+            start_seq: 0,
+            layout_metas: vec![],
+            last_compaction_seq: None,
+            pending_permissions: vec![],
+            pending_questions: vec![],
+            queued: vec![],
+        };
+        let local = Arc::new(Semaphore::new(2));
+        let global = Arc::new(Semaphore::new(2));
+        let permits = || AttachPermits {
+            _connection: local.clone().try_acquire_owned().unwrap(),
+            _global: global.clone().try_acquire_owned().unwrap(),
+        };
+
+        let wire = QueuedFrame::Attach {
+            id: 42,
+            snapshot: Box::new(make_snapshot()),
+            permits: permits(),
+        }
+        .into_wire_json()
+        .0;
+        let frame = QueuedFrame::Attach {
+            id: 42,
+            snapshot: Box::new(make_snapshot()),
+            permits: permits(),
+        }
+        .into_frame()
+        .0;
+        assert_eq!(wire, serde_json::to_string(&frame).unwrap());
+
+        let decoded: serde_json::Value = serde_json::from_str(&wire).unwrap();
+        assert_eq!(decoded["kind"], "response");
+        assert_eq!(decoded["id"], 42);
+        assert_eq!(decoded["ok"], true);
+        assert!(decoded["error"].is_null());
+        assert!(decoded.get("code").is_none());
+        let snap: SessionSnapshot =
+            serde_json::from_value(decoded["result"]["snapshot"].clone()).unwrap();
+        // Two messages already exceed PAGE_BYTES, so m0 is trimmed and start_seq/more_before update.
+        assert_eq!(snap.messages.len(), 2);
+        assert_eq!(snap.messages[0].id, m1.id);
+        assert_eq!(snap.messages[1].id, m2.id);
+        assert_eq!(snap.start_seq, 1);
+        assert!(snap.more_before);
+
+        // Single oversized message (> PAGE_BYTES) must still be returned intact.
+        let huge = user_message(MessageSource::Human, "y".repeat(PAGE_BYTES + 4096), vec![]);
+        let single_wire = QueuedFrame::Attach {
+            id: 43,
+            snapshot: Box::new(SessionSnapshot {
+                info,
+                messages: vec![huge.clone()],
+                more_before: false,
+                total_messages: 1,
+                start_seq: 0,
+                layout_metas: vec![],
+                last_compaction_seq: None,
+                pending_permissions: vec![],
+                pending_questions: vec![],
+                queued: vec![],
+            }),
+            permits: permits(),
+        }
+        .into_wire_json()
+        .0;
+        let single_val: serde_json::Value = serde_json::from_str(&single_wire).unwrap();
+        let single_snap: SessionSnapshot =
+            serde_json::from_value(single_val["result"]["snapshot"].clone()).unwrap();
+        assert_eq!(single_snap.messages.len(), 1);
+        assert_eq!(single_snap.messages[0].id, huge.id);
+        assert_eq!(single_snap.start_seq, 0);
+        assert!(!single_snap.more_before);
+    }
+
+    #[tokio::test]
+    async fn directory_ignores_attached_only_changes() {
+        let dir = std::env::temp_dir().join(format!("ref-hub-dir-{}", crate::util::random_hex(8)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut opts = HubOptions::new(dir.clone());
+        opts.home = None;
+        let hub = Hub::new(opts);
+        let s = crate::session::Session::new(
+            SessionInfo {
+                id: "ses_dir".into(),
+                name: "ses_dir".into(),
+                title: String::new(),
+                agent: "build".into(),
+                model: ref_proto::ModelRef::default(),
+                cwd: "/tmp".into(),
+                created_at: 1,
+                updated_at: 1,
+                status: SessionStatus::Idle,
+                attached: 0,
+                live: true,
+                parent: None,
+                must_report: false,
+                context: Default::default(),
+                todos: Vec::new(),
+                busy_since: None,
+                last_error: None,
+                pinned_at: None,
+                closed_at: None,
+                goal: None,
+            },
+            Vec::new(),
+            Arc::new(Config::default()),
+            false,
+            false,
+        );
+        hub.insert_session(s.clone());
+
+        let c1 = hub.add_conn();
+        c1.lock().hello = true;
+        c1.lock().initial_directory_pending = true;
+        let mut directory = Directory::default();
+        directory.publish(&hub);
+        assert_eq!(c1.out.drain().len(), 1);
+
+        // Changing only `attached` must NOT trigger a Sessions broadcast to existing clients,
+        // while a newcomer with initial_directory_pending still gets the live count.
+        s.lock().info.attached = 2;
+        let newcomer = hub.add_conn();
+        newcomer.lock().hello = true;
+        newcomer.lock().initial_directory_pending = true;
+        directory.publish(&hub);
+        assert!(c1.out.drain().is_empty());
+        let newcomer_frames = newcomer.out.drain();
+        assert!(matches!(
+            newcomer_frames.as_slice(),
+            [ServerFrame::Sessions { sessions }] if sessions.len() == 1 && sessions[0].attached == 2
+        ));
+
+        // Real change (status/title) still broadcasts to everyone.
+        s.lock().info.title = "Real change".into();
+        directory.publish(&hub);
+        assert_eq!(c1.out.drain().len(), 1);
+        assert_eq!(newcomer.out.drain().len(), 1);
+
+        let _ = hub.store.close();
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

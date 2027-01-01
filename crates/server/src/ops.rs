@@ -695,7 +695,7 @@ impl Drop for CloseDraft {
                 && let Some(hub) = self.hub.upgrade()
                 && registered(&hub, &self.session)
             {
-                hub.emit_info(&st);
+                hub.emit_info_only(&st);
             }
         }
     }
@@ -2235,14 +2235,34 @@ pub(crate) mod tests {
         (hub, s, y)
     }
 
+    async fn try_attach_socket(
+        hub: &Arc<Hub>,
+        conn: &Arc<crate::hub::Conn>,
+        id: u64,
+        req: Request,
+    ) -> Result<(), crate::api::ApiError> {
+        let permits = crate::api::acquire_attach(hub, conn)?;
+        let _guard = match &req {
+            Request::Attach { session_id, .. } => {
+                Some(crate::api::register_pending_attach(conn, session_id, id))
+            }
+            _ => None,
+        };
+        crate::api::attach_socket(hub, conn, id, req, permits).await
+    }
+
     async fn worker_cut(cancel: bool) {
+        use crate::hub::{CONNECTION_ATTACHES, GLOBAL_ATTACHES};
         let (hub, x, _) = history().await;
         let starts = hub.mcp.counts()[1];
         let c = hub.add_conn();
         let p = Probe::install(&hub, Some(Point::ConfigWork));
         let release = Release(p.clone());
-        assert_eq!(load_state(&hub, &x, &c).await, (true, None, 1, 4));
-        let mut work = Box::pin(crate::api::attach_socket(&hub, &c, 1, attach_req(&x, true)));
+        assert_eq!(
+            load_state(&hub, &x, &c).await,
+            (true, None, CONNECTION_ATTACHES, GLOBAL_ATTACHES)
+        );
+        let mut work = Box::pin(try_attach_socket(&hub, &c, 1, attach_req(&x, true)));
         p.drive(&mut work, Point::ConfigWork, 1).await;
         let during = load_state(&hub, &x, &c).await;
         let held_before = hub.config_files_lock.try_lock().is_err();
@@ -2291,8 +2311,11 @@ pub(crate) mod tests {
                 .await
                 .is_ok()
         );
-        assert_eq!(during, (false, Some(1), 0, 3));
-        assert_eq!(after, (true, None, 1, 4));
+        assert_eq!(
+            during,
+            (false, Some(1), CONNECTION_ATTACHES - 1, GLOBAL_ATTACHES - 1)
+        );
+        assert_eq!(after, (true, None, CONNECTION_ATTACHES, GLOBAL_ATTACHES));
         assert!(settled && held_before && held);
         assert_eq!(waiting, (true, 2, 1));
         assert_eq!(p.count(Point::ConfigWork), 2);
@@ -2432,12 +2455,18 @@ pub(crate) mod tests {
             let starts = hub.mcp.counts()[1];
             let c = hub.add_conn();
             let p = Probe::install(&hub, None);
-            assert_eq!(load_state(&hub, &x, &c).await, (true, None, 1, 4));
+            use crate::hub::{CONNECTION_ATTACHES, GLOBAL_ATTACHES};
+            assert_eq!(
+                load_state(&hub, &x, &c).await,
+                (true, None, CONNECTION_ATTACHES, GLOBAL_ATTACHES)
+            );
             let guard = hub.config_files_lock.lock().await;
-            let mut work = Box::pin(crate::api::attach_socket(&hub, &c, 1, attach_req(&x, true)));
+            let mut work = Box::pin(try_attach_socket(&hub, &c, 1, attach_req(&x, true)));
             p.drive(&mut work, Point::ConfigWait, 1).await;
-            assert_eq!(load_state(&hub, &x, &c).await, (false, Some(1), 0, 3));
-
+            assert_eq!(
+                load_state(&hub, &x, &c).await,
+                (false, Some(1), CONNECTION_ATTACHES - 1, GLOBAL_ATTACHES - 1)
+            );
             // Dropping the only sender also unblocks recv_timeout on unwind.
             let (release, wait) = mpsc::channel();
             let (started, ready) = tokio::sync::oneshot::channel();
@@ -2450,13 +2479,16 @@ pub(crate) mod tests {
                 drop(guard);
                 assert!(futures_util::poll!(&mut work).is_pending());
                 assert!(hub.config_files_lock.try_lock().is_err());
-                assert_eq!(load_state(&hub, &x, &c).await, (false, Some(1), 0, 3));
+                assert_eq!(
+                    load_state(&hub, &x, &c).await,
+                    (false, Some(1), CONNECTION_ATTACHES - 1, GLOBAL_ATTACHES - 1)
+                );
                 c.kill.cancel();
                 let status = futures_util::poll!(&mut work);
                 let after = load_state(&hub, &x, &c).await;
                 let held = hub.config_files_lock.try_lock().is_err();
                 assert!(matches!(status, std::task::Poll::Ready(Err(e)) if e.message == "Connection closed."));
-                assert_eq!(after, (true, None, 1, 4));
+                assert_eq!(after, (true, None, CONNECTION_ATTACHES, GLOBAL_ATTACHES));
                 assert!(held);
                 assert_eq!(p.count(Point::ConfigWork), 0);
                 assert_eq!(p.count(Point::ConfigSkipped), 0);
@@ -2507,7 +2539,7 @@ pub(crate) mod tests {
         let release = Release(p.clone());
         let (c, other) = (hub.add_conn(), hub.add_conn());
         let mut first =
-            std::pin::pin!(crate::api::attach_socket(&hub, &c, 1, attach_req(&x, true)));
+            std::pin::pin!(try_attach_socket(&hub, &c, 1, attach_req(&x, true)));
         p.drive(&mut first, Point::DbResult, 1).await;
         let guard = hub.config_files_lock.lock().await;
         let mut second = std::pin::pin!(async {
@@ -2633,7 +2665,10 @@ pub(crate) mod tests {
             assert!(b.lock().fg.is_empty());
             assert_eq!(b.lock().watch.contains(&x.id), attach);
             for c in [&a, &b] {
-                assert_eq!(c.attach_slots.available_permits(), 1);
+                assert_eq!(
+                    c.attach_slots.available_permits(),
+                    crate::hub::CONNECTION_ATTACHES
+                );
                 assert!(
                     c.out
                         .drain()
@@ -2641,7 +2676,10 @@ pub(crate) mod tests {
                         .all(|f| matches!(f, ServerFrame::Sessions { .. }))
                 );
             }
-            assert_eq!(hub.attach_slots.available_permits(), 4);
+            assert_eq!(
+                hub.attach_slots.available_permits(),
+                crate::hub::GLOBAL_ATTACHES
+            );
         };
 
         // Drive just the load kernel on another thread. Its private lock must not
@@ -2656,13 +2694,19 @@ pub(crate) mod tests {
             assert!(hub.session(&x.id).is_none());
             check_counts(1, 0, 0);
             let winner = if attach {
-                let request = crate::api::attach_socket(&hub, &b, 2, attach_req(&x, false));
+                let request = try_attach_socket(&hub, &b, 2, attach_req(&x, false));
                 assert!(matches!(
                     timeout(SESSION_STOP_WAIT, request).await,
                     Ok(Ok(()))
                 ));
-                assert_eq!(b.attach_slots.available_permits(), 0);
-                assert_eq!(hub.attach_slots.available_permits(), 3);
+                assert_eq!(
+                    b.attach_slots.available_permits(),
+                    crate::hub::CONNECTION_ATTACHES - 1
+                );
+                assert_eq!(
+                    hub.attach_slots.available_permits(),
+                    crate::hub::GLOBAL_ATTACHES - 1
+                );
                 let frames = b.out.drain();
                 let mut business = frames
                     .iter()
@@ -2670,9 +2714,6 @@ pub(crate) mod tests {
                 assert!(matches!(business.next(), Some(ServerFrame::Response {
                     id: 2, ok: true, result, error: None, code: None,
                 }) if result["snapshot"]["info"]["id"] == x.id));
-                assert!(matches!(business.next(), Some(ServerFrame::Event {
-                    session_id, event: SessionEvent::Info { .. },
-                }) if session_id == &x.id));
                 assert!(business.next().is_none());
                 hub.session(&x.id).expect("registered attach winner")
             } else {
@@ -2807,7 +2848,7 @@ pub(crate) mod tests {
         };
         let (h, conn) = (hub.clone(), c.clone());
         let work = crate::hub::tests::paused(point, async move {
-            crate::api::attach_socket(&h, &conn, 1, req).await
+            try_attach_socket(&h, &conn, 1, req).await
         });
         match change {
             "stop" => hub.shutdown.cancel(),
@@ -2841,7 +2882,10 @@ pub(crate) mod tests {
                 .count(),
             usize::from(accepted)
         );
-        assert_eq!(hub.attach_slots.available_permits(), 4);
+        assert_eq!(
+            hub.attach_slots.available_permits(),
+            crate::hub::GLOBAL_ATTACHES
+        );
     }
 
     #[tokio::test]

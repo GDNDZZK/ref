@@ -121,7 +121,7 @@ fn allowed_for_observer(req: &Request) -> bool {
 }
 
 /// Return the role checked here so Attach can bind it across admission and loading.
-fn check_access(conn: &Conn, req: &Request) -> Result<bool, ApiError> {
+pub(crate) fn check_access(conn: &Conn, req: &Request) -> Result<bool, ApiError> {
     let readonly = conn.lock().readonly;
     if readonly && !allowed_for_observer(req) {
         return Err(ApiError::coded(
@@ -341,7 +341,11 @@ pub async fn handle(hub: &Arc<Hub>, conn: &Arc<Conn>, req: Request) -> Reply {
             Ok(json!({ "session": s.info() }))
         }
         req @ Request::Attach { .. } => {
-            let snapshot = attach(hub, conn, req, readonly, std::convert::identity).await?;
+            if let Request::Attach { session_id, .. } = &req {
+                conn.lock().pending_attach.remove(session_id);
+            }
+            let mut snapshot = attach(hub, conn, req, readonly, None, std::convert::identity).await?;
+            crate::session::trim_snapshot_page_bytes(&mut snapshot);
             Ok(json!({ "snapshot": snapshot }))
         }
         Request::Messages {
@@ -362,6 +366,7 @@ pub async fn handle(hub: &Arc<Hub>, conn: &Arc<Conn>, req: Request) -> Reply {
             path,
         } => get_goal_file(hub, session_id, message_id, call_id, path).await,
         Request::Detach { session_id } => {
+            conn.lock().pending_attach.remove(&session_id);
             if let Some(s) = hub.session(&session_id) {
                 #[cfg(test)]
                 crate::hub::tests::pause_at("detach");
@@ -1163,20 +1168,55 @@ fn attach_warning(conn: &Conn, readonly: bool, sid: &str, text: &str) {
     conn.send(frame);
 }
 
-async fn acquire_attach(hub: &Hub, conn: &Conn) -> Result<AttachPermits, ApiError> {
-    const STOPPED: &str = "Connection closed.";
-    // The serial reader waits here, before acquiring an edit or touching the
-    // session registry. Cancelling either wait drops any partial acquisition.
-    tokio::select! {
-        biased;
-        _ = conn.kill.cancelled() => Err(STOPPED.into()),
-        _ = hub.shutdown.cancelled() => Err(STOPPED.into()),
-        result = async {
-            let local = conn.attach_slots.clone().acquire_owned().await.map_err(|_| STOPPED)?;
-            let global = hub.attach_slots.clone().acquire_owned().await.map_err(|_| STOPPED)?;
-            Ok(AttachPermits { _connection: local, _global: global })
-        } => result,
+pub(crate) struct PendingAttachGuard {
+    conn: Arc<Conn>,
+    sid: String,
+    id: u64,
+}
+
+impl Drop for PendingAttachGuard {
+    fn drop(&mut self) {
+        let mut c = self.conn.lock();
+        if c.pending_attach.get(&self.sid).copied() == Some(self.id) {
+            c.pending_attach.remove(&self.sid);
+        }
     }
+}
+
+pub(crate) fn register_pending_attach(
+    conn: &Arc<Conn>,
+    session_id: &str,
+    id: u64,
+) -> PendingAttachGuard {
+    conn.lock()
+        .pending_attach
+        .insert(session_id.to_string(), id);
+    PendingAttachGuard {
+        conn: conn.clone(),
+        sid: session_id.to_string(),
+        id,
+    }
+}
+
+pub(crate) fn acquire_attach(hub: &Hub, conn: &Conn) -> Result<AttachPermits, ApiError> {
+    const STOPPED: &str = "Connection closed.";
+    if conn.kill.is_cancelled() || hub.shutdown.is_cancelled() {
+        return Err(STOPPED.into());
+    }
+    let local = conn
+        .attach_slots
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| ApiError::from("Too many concurrent attach requests. Please retry."))?;
+    let global = hub
+        .attach_slots
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| ApiError::from("Server busy attaching sessions. Please retry."))?;
+    Ok(AttachPermits {
+        _connection: local,
+        _global: global,
+    })
 }
 
 pub(crate) async fn attach_socket(
@@ -1184,13 +1224,13 @@ pub(crate) async fn attach_socket(
     conn: &Arc<Conn>,
     id: u64,
     req: Request,
+    permits: AttachPermits,
 ) -> Result<(), ApiError> {
     let readonly = check_access(conn, &req)?;
     if !matches!(&req, Request::Attach { .. }) {
         return Err("Expected Attach.".into());
     }
-    let permits = acquire_attach(hub, conn).await?;
-    attach(hub, conn, req, readonly, move |snapshot| {
+    attach(hub, conn, req, readonly, Some(id), move |snapshot| {
         conn.out.enqueue_attach(id, snapshot, permits);
     })
     .await
@@ -1203,8 +1243,10 @@ async fn attach<T>(
     conn: &Arc<Conn>,
     req: Request,
     readonly: bool,
+    expected_id: Option<u64>,
     accept: impl FnOnce(SessionSnapshot) -> T,
 ) -> Result<T, ApiError> {
+    const STALE_ATTACH: &str = "Attach request cancelled.";
     let Request::Attach {
         session_id,
         foreground,
@@ -1214,8 +1256,16 @@ async fn attach<T>(
     else {
         return Err("Expected Attach.".into());
     };
-    if conn.kill.is_cancelled() || hub.shutdown.is_cancelled() || conn.lock().readonly != readonly {
-        return Err("Connection closed.".into());
+    {
+        let c = conn.lock();
+        if conn.kill.is_cancelled() || hub.shutdown.is_cancelled() || c.readonly != readonly {
+            return Err("Connection closed.".into());
+        }
+        if let Some(id) = expected_id
+            && c.pending_attach.get(&session_id).copied() != Some(id)
+        {
+            return Err(STALE_ATTACH.into());
+        }
     }
     let _edit = hub.update.session_edit()?;
     if !crate::store::valid_id(&session_id) {
@@ -1226,8 +1276,16 @@ async fn attach<T>(
     } else {
         crate::ops::load_for_attach(hub, &session_id, conn).await?
     };
-    if conn.kill.is_cancelled() || hub.shutdown.is_cancelled() || conn.lock().readonly != readonly {
-        return Err("Connection closed.".into());
+    {
+        let c = conn.lock();
+        if conn.kill.is_cancelled() || hub.shutdown.is_cancelled() || c.readonly != readonly {
+            return Err("Connection closed.".into());
+        }
+        if let Some(id) = expected_id
+            && c.pending_attach.get(&session_id).copied() != Some(id)
+        {
+            return Err(STALE_ATTACH.into());
+        }
     }
     let next_goal = match goal.filter(|u| !u.is_empty()) {
         Some(update) => {
@@ -1269,10 +1327,16 @@ async fn attach<T>(
         }
         #[cfg(test)]
         crate::hub::tests::pause_at("register");
-        let opened_in_front = {
+        let (opened_in_front, attached_changed) = {
             let mut c = conn.lock();
             if conn.kill.is_cancelled() || hub.shutdown.is_cancelled() || c.readonly != readonly {
                 return Err("Session is no longer available.".into());
+            }
+            if let Some(id) = expected_id {
+                if c.pending_attach.get(&session_id).copied() != Some(id) {
+                    return Err(STALE_ATTACH.into());
+                }
+                c.pending_attach.remove(&session_id);
             }
             if let Some(next) = change {
                 st.info.goal = next;
@@ -1280,18 +1344,20 @@ async fn attach<T>(
                     st.force_persist = true;
                 }
             }
+            let mut attached_changed = false;
             if foreground {
                 c.watch.remove(&session_id);
                 if c.fg.insert(session_id.clone()) {
                     st.info.attached += 1;
+                    attached_changed = true;
                 }
             } else if !c.fg.contains(&session_id) {
                 c.watch.insert(session_id.clone());
             }
-            foreground && c.frontend
+            (foreground && c.frontend, attached_changed)
         };
         let total_messages = st.window_start_seq + st.messages.len() as u64;
-        let messages = st.display_page(limit);
+        let messages = st.display_page_candidates(limit);
         let start_seq = total_messages.saturating_sub(messages.len() as u64);
         let more_before = start_seq > 0;
         let queued = st
@@ -1316,8 +1382,10 @@ async fn attach<T>(
             queued,
         };
         let accepted = accept(snapshot);
-        if !readonly {
+        if goal_changed {
             hub.emit_info(&st);
+        } else if attached_changed {
+            hub.emit_info_only(&st);
         }
         let conflict = st.text_base.conflicted();
         if readonly && conflict && st.history_barrier {
@@ -3797,8 +3865,9 @@ mod tests {
             text: Some("deny".into()),
             files: None,
         };
+        let permits = crate::api::acquire_attach(&hub, &c).unwrap();
         assert!(
-            crate::api::attach_socket(&hub, &c, 1, attach(Some(goal)))
+            crate::api::attach_socket(&hub, &c, 1, attach(Some(goal)), permits)
                 .await
                 .is_err_and(|e| e.code == Some(ref_proto::ERR_READ_ONLY))
         );

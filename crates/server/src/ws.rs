@@ -297,9 +297,7 @@ where
         }
         let flush = async {
             for item in conn.out.take() {
-                let (frame, preview, attach) = item.into_frame();
-                let txt = serde_json::to_string(&frame).expect("ServerFrame serializes");
-                drop(frame);
+                let (txt, preview, attach) = item.into_wire_json();
                 sink.feed(WsMsg::text(txt)).await?;
                 if preview.is_some() || attach.is_some() {
                     sink.flush().await?;
@@ -413,15 +411,80 @@ async fn read_loop(
             continue;
         }
         if let Some(id) = frame.id
-            && matches!(&frame.req, Request::Attach { .. })
+            && let Request::Attach {
+                session_id,
+                goal: None,
+                ..
+            } = &frame.req
         {
-            match crate::api::attach_socket(hub, conn, id, frame.req).await {
+            if let Err(err) = crate::api::check_access(conn, &frame.req) {
+                send_rpc_result(conn, Some(id), Err(err), None);
+                continue;
+            }
+            let permits = match crate::api::acquire_attach(hub, conn) {
+                Ok(p) => p,
+                Err(err) => {
+                    send_rpc_result(conn, Some(id), Err(err), None);
+                    continue;
+                }
+            };
+            let guard = crate::api::register_pending_attach(conn, session_id, id);
+            let hub = hub.clone();
+            let conn = conn.clone();
+            let req = frame.req;
+            tokio::spawn(async move {
+                let _guard = guard;
+                let res = tokio::select! {
+                    biased;
+                    _ = conn.kill.cancelled() => return,
+                    _ = hub.shutdown.cancelled() => return,
+                    r = crate::api::attach_socket(&hub, &conn, id, req, permits) => r,
+                };
+                match res {
+                    Ok(()) => {
+                        #[cfg(test)]
+                        after_attach(&hub, id).await;
+                    }
+                    Err(e) => send_rpc_result(&conn, Some(id), Err(e), None),
+                }
+            });
+            continue;
+        }
+        if let Some(id) = frame.id
+            && let Request::Attach { session_id, .. } = &frame.req
+        {
+            if let Err(err) = crate::api::check_access(conn, &frame.req) {
+                send_rpc_result(conn, Some(id), Err(err), None);
+                continue;
+            }
+            let permits = match crate::api::acquire_attach(hub, conn) {
+                Ok(p) => p,
+                Err(err) => {
+                    send_rpc_result(conn, Some(id), Err(err), None);
+                    continue;
+                }
+            };
+            let _guard = crate::api::register_pending_attach(conn, session_id, id);
+            match crate::api::attach_socket(hub, conn, id, frame.req, permits).await {
                 Ok(()) => {
                     #[cfg(test)]
                     after_attach(hub, id).await;
                 }
                 Err(e) => send_rpc_result(conn, Some(id), Err(e), None),
             }
+            continue;
+        }
+        if frame.id.is_some()
+            && matches!(
+                &frame.req,
+                Request::GetImage { .. } | Request::ListHistory { .. }
+            )
+        {
+            if let Err(err) = crate::api::check_access(conn, &frame.req) {
+                send_rpc_result(conn, frame.id, Err(err), None);
+                continue;
+            }
+            dispatch_read(hub, conn, frame);
             continue;
         }
         // Keep subscription changes, directory sampling and reply enqueue together.
@@ -689,6 +752,34 @@ fn dispatch_preview(hub: &Arc<Hub>, conn: &Arc<Conn>, frame: ClientFrame) {
     });
 }
 
+fn dispatch_read(hub: &Arc<Hub>, conn: &Arc<Conn>, frame: ClientFrame) {
+    let permits = conn
+        .read_slots
+        .clone()
+        .try_acquire_owned()
+        .and_then(|c| {
+            hub.read_slots
+                .clone()
+                .try_acquire_owned()
+                .map(|h| (c, h))
+        });
+    let Ok(permits) = permits else {
+        let busy = crate::api::ApiError::from("Server busy reading session data. Please retry.");
+        send_rpc_result(conn, frame.id, Err(busy), None);
+        return;
+    };
+    let (hub, conn) = (hub.clone(), conn.clone());
+    tokio::spawn(async move {
+        let res = tokio::select! {
+            biased;
+            _ = conn.kill.cancelled() => return,
+            _ = hub.shutdown.cancelled() => return,
+            r = crate::api::handle(&hub, &conn, frame.req) => r,
+        };
+        send_rpc_result(&conn, frame.id, res, Some(permits));
+    });
+}
+
 fn is_async_update_request(req: &Request) -> bool {
     matches!(
         req,
@@ -738,8 +829,25 @@ fn err_frame(id: u64, e: crate::api::ApiError) -> ServerFrame {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::attach_socket;
+    use crate::api::{acquire_attach, attach_socket, register_pending_attach};
+    use crate::hub::{CONNECTION_ATTACHES, GLOBAL_ATTACHES};
     use crate::hub::tests::load_refs;
+
+    async fn try_attach_socket(
+        hub: &Arc<Hub>,
+        conn: &Arc<Conn>,
+        id: u64,
+        req: Request,
+    ) -> Result<(), crate::api::ApiError> {
+        let permits = acquire_attach(hub, conn)?;
+        let _guard = match &req {
+            Request::Attach { session_id, .. } => {
+                Some(register_pending_attach(conn, session_id, id))
+            }
+            _ => None,
+        };
+        attach_socket(hub, conn, id, req, permits).await
+    }
     use crate::ops::tests::{Point, Probe, Release, attach_req, fixture};
     use crate::ops::tests::{barrier_fixture, check_cancelled, edits_free, history, load_state};
     use crate::ops::{SAVE_CONFLICT, SESSION_STOP_WAIT};
@@ -763,29 +871,30 @@ mod tests {
         let p = Probe::install(&hub, None);
         let guard = hub.config_files_lock.lock().await;
         let preview = hub.preview_slots.available_permits();
-        let clients: [_; 4] = std::array::from_fn(|_| hub.add_conn());
+        let clients: [_; GLOBAL_ATTACHES] = std::array::from_fn(|_| hub.add_conn());
         let mut pending = Vec::new();
         for (i, c) in clients.iter().enumerate() {
-            let mut work = Box::pin(attach_socket(&hub, c, 1, attach_req(&x, true)));
+            let mut work = Box::pin(try_attach_socket(&hub, c, 1, attach_req(&x, true)));
             p.drive(&mut work, Point::ConfigWait, i + 1).await;
             assert_eq!(
                 load_state(&hub, &x, c).await,
-                (false, Some(i + 1), 0, 3 - i)
+                (
+                    false,
+                    Some(i + 1),
+                    CONNECTION_ATTACHES - 1,
+                    GLOBAL_ATTACHES - 1 - i
+                )
             );
             assert!(hub.session(&x.id).is_none());
             pending.push(work);
         }
         assert_eq!(hub.attach_slots.available_permits(), 0);
         let other = hub.add_conn();
-        {
-            let mut waiter = std::pin::pin!(attach_socket(&hub, &other, 2, attach_req(&y, false)));
-            assert!(poll!(&mut waiter).is_pending());
-            assert_eq!(other.attach_slots.available_permits(), 0);
-            assert_eq!(hub.attach_slots.available_permits(), 0);
-            assert_eq!(load_refs(&hub, &y.id), None);
-            assert!(other.lock().watch.is_empty() && other.out.drain().is_empty());
-        }
-        assert_eq!(other.attach_slots.available_permits(), 1);
+        assert!(acquire_attach(&hub, &other).is_err());
+        assert_eq!(other.attach_slots.available_permits(), CONNECTION_ATTACHES);
+        assert_eq!(hub.attach_slots.available_permits(), 0);
+        assert_eq!(load_refs(&hub, &y.id), None);
+        assert!(other.lock().watch.is_empty() && other.out.drain().is_empty());
         if stop {
             hub.shutdown.cancel();
         }
@@ -799,13 +908,13 @@ mod tests {
                 rejected += 1;
             }
             if !stop {
-                let remaining = 3 - i;
+                let remaining = GLOBAL_ATTACHES - 1 - i;
                 assert_eq!(
                     load_state(&hub, &x, c).await,
                     (
                         remaining == 0,
                         (remaining != 0).then_some(remaining),
-                        1,
+                        CONNECTION_ATTACHES,
                         i + 1
                     )
                 );
@@ -818,14 +927,14 @@ mod tests {
         let global = hub.attach_slots.available_permits();
         let settled = edits_free(&hub).await;
         let refs = load_refs(&hub, &x.id);
-        assert_eq!(locals, [1; 4]);
-        assert_eq!((global, settled, refs), (4, true, None));
-        assert_eq!(rejected, 4);
-        assert_eq!(p.count(Point::ConfigWait), 4);
-        assert_eq!(p.count(Point::WorkerDone), 4);
+        assert_eq!(locals, [CONNECTION_ATTACHES; GLOBAL_ATTACHES]);
+        assert_eq!((global, settled, refs), (GLOBAL_ATTACHES, true, None));
+        assert_eq!(rejected, GLOBAL_ATTACHES);
+        assert_eq!(p.count(Point::ConfigWait), GLOBAL_ATTACHES);
+        assert_eq!(p.count(Point::WorkerDone), GLOBAL_ATTACHES);
         check_cancelled(&hub, &x, &p, starts, &clients);
         if !stop {
-            let mut next = std::pin::pin!(attach_socket(&hub, &other, 3, attach_req(&y, false)));
+            let mut next = std::pin::pin!(try_attach_socket(&hub, &other, 3, attach_req(&y, false)));
             assert!(matches!(poll!(&mut next), std::task::Poll::Ready(Ok(()))));
             assert!(matches!(
                 other.out.drain().first(),
@@ -835,11 +944,11 @@ mod tests {
                     ..
                 })
             ));
-            assert_eq!(other.attach_slots.available_permits(), 1);
+            assert_eq!(other.attach_slots.available_permits(), CONNECTION_ATTACHES);
         }
         assert_eq!(p.count(Point::ConfigWork), 0);
         assert_eq!(hub.preview_slots.available_permits(), preview);
-        assert_eq!(hub.attach_slots.available_permits(), 4);
+        assert_eq!(hub.attach_slots.available_permits(), GLOBAL_ATTACHES);
         drop(guard);
         assert!(
             timeout(SESSION_STOP_WAIT, hub.config_files_lock.lock())
@@ -891,12 +1000,15 @@ mod tests {
         let starts = hub.mcp.counts()[1];
         let p = Probe::install(&hub, None);
         let c = hub.add_conn();
-        assert_eq!(load_state(&hub, &x, &c).await, (true, None, 1, 4));
+        assert_eq!(
+            load_state(&hub, &x, &c).await,
+            (true, None, CONNECTION_ATTACHES, GLOBAL_ATTACHES)
+        );
         let guard = hub.config_files_lock.lock().await;
         let (writer, mut peer) = tokio::io::duplex(16);
         let ws = WebSocketStream::from_raw_socket(writer, Role::Server, None).await;
         send_rpc_result(&c, Some(1), Ok(json!({})), None);
-        let mut work = Box::pin(attach_socket(&hub, &c, 2, attach_req(&x, true)));
+        let mut work = Box::pin(try_attach_socket(&hub, &c, 2, attach_req(&x, true)));
         let mark = hub.task();
         let mut writer = tokio::spawn(write_loop(c.clone(), ws, WRITE_TIMEOUT));
         let stage = AssertUnwindSafe(async {
@@ -924,7 +1036,10 @@ mod tests {
         }
         mark.reaped();
         assert!(matches!(joined, Ok(Ok(()))), "writer failed");
-        assert_eq!(stage.ok(), Some((false, Some(1), 0, 3)));
+        assert_eq!(
+            stage.ok(),
+            Some((false, Some(1), CONNECTION_ATTACHES - 1, GLOBAL_ATTACHES - 1))
+        );
         send_rpc_result(&c, Some(3), Ok(json!({})), None);
         assert!(c.kill.is_cancelled() && c.out.drain().is_empty());
         let status = poll!(&mut work);
@@ -938,7 +1053,7 @@ mod tests {
         assert!(
             matches!(status, std::task::Poll::Ready(Err(e)) if e.message == "Connection closed.")
         );
-        assert_eq!(after, (true, None, 1, 4));
+        assert_eq!(after, (true, None, CONNECTION_ATTACHES, GLOBAL_ATTACHES));
         assert_eq!(p.count(Point::ConfigWork), 0);
         assert_eq!(p.count(Point::WorkerDone), 1);
         check_cancelled(&hub, &x, &p, starts, std::slice::from_ref(&c));
@@ -953,7 +1068,10 @@ mod tests {
         let all = hub.add_conn();
         all.lock().hello = true;
         all.lock().watch_all = true;
-        assert_eq!(load_state(&hub, &x, &c).await, (true, None, 1, 4));
+        assert_eq!(
+            load_state(&hub, &x, &c).await,
+            (true, None, CONNECTION_ATTACHES, GLOBAL_ATTACHES)
+        );
         let p = Probe::install(&hub, Some(point));
         let release = Release(p.clone());
         let guard = if point == Point::ConfigWait {
@@ -974,7 +1092,7 @@ mod tests {
             if direct {
                 crate::api::handle(&hub, &c, req).await.map(|_| ())
             } else {
-                attach_socket(&hub, &c, 2, req).await
+                try_attach_socket(&hub, &c, 2, req).await
             }
         });
         p.drive(&mut work, point, 1).await;
@@ -997,11 +1115,17 @@ mod tests {
                 .await
                 .is_ok()
         );
+        let used = usize::from(!direct);
         assert_eq!(
             during,
-            (false, Some(1), usize::from(direct), 3 + usize::from(direct))
+            (
+                false,
+                Some(1),
+                CONNECTION_ATTACHES - used,
+                GLOBAL_ATTACHES - used
+            )
         );
-        assert_eq!(after, (true, None, 1, 4));
+        assert_eq!(after, (true, None, CONNECTION_ATTACHES, GLOBAL_ATTACHES));
         assert!(
             matches!(status, std::task::Poll::Ready(Err(e)) if e.message == "Connection closed.")
         );
@@ -1143,7 +1267,10 @@ mod tests {
             let [c] = clients.as_slice() else {
                 panic!("connections");
             };
-            assert_eq!(load_state(&hub, &x, c).await, (true, None, 1, 4));
+            assert_eq!(
+                load_state(&hub, &x, c).await,
+                (true, None, CONNECTION_ATTACHES, GLOBAL_ATTACHES)
+            );
             let frame = ClientFrame {
                 id,
                 req: attach_req(&x, true),
@@ -1164,6 +1291,8 @@ mod tests {
         let joined = timeout(WRITER_JOIN_TIMEOUT, &mut task).await;
         // No business locks on timeout. Cleanup cannot turn missing evidence into success.
         let snapshot = if matches!(joined, Ok(Ok(()))) && stage.is_ok() {
+            p.reached(Point::WorkerDone, 1).await;
+            tokio::task::yield_now().await;
             Some((
                 hub.conns().is_empty(),
                 load_state(&hub, &x, &clients[0]).await,
@@ -1181,9 +1310,20 @@ mod tests {
             matches!(joined, Ok(Ok(()))),
             "reader did not finish normally"
         );
-        let local = usize::from(id.is_none());
-        assert_eq!(stage.ok(), Some((false, Some(1), local, 3 + local)));
-        assert_eq!(snapshot, Some((true, (true, None, 1, 4))));
+        let used = usize::from(id.is_some());
+        assert_eq!(
+            stage.ok(),
+            Some((
+                false,
+                Some(1),
+                CONNECTION_ATTACHES - used,
+                GLOBAL_ATTACHES - used
+            ))
+        );
+        assert_eq!(
+            snapshot,
+            Some((true, (true, None, CONNECTION_ATTACHES, GLOBAL_ATTACHES)))
+        );
         assert!(
             timeout(SESSION_STOP_WAIT, hub.config_files_lock.lock())
                 .await
@@ -1214,7 +1354,7 @@ mod tests {
             conn.lock().hello = true;
             let preview = hub.preview_slots.available_permits();
             assert!(
-                crate::api::attach_socket(&hub, &conn, 1, attach_req(&s, true))
+                try_attach_socket(&hub, &conn, 1, attach_req(&s, true))
                     .await
                     .is_ok()
             );
@@ -1230,23 +1370,29 @@ mod tests {
                 tokio::time::timeout(WRITER_JOIN_TIMEOUT, peer.read_u8()).await,
                 Ok(Ok(_))
             ));
-            assert_eq!(conn.attach_slots.available_permits(), 0);
-            assert_eq!(hub.attach_slots.available_permits(), 3);
+            assert_eq!(
+                conn.attach_slots.available_permits(),
+                CONNECTION_ATTACHES - 1
+            );
+            assert_eq!(hub.attach_slots.available_permits(), GLOBAL_ATTACHES - 1);
             assert_eq!(hub.preview_slots.available_permits(), preview);
             assert!(s.state.try_lock().is_ok() && conn.st.try_lock().is_ok());
-            let mut next = std::pin::pin!(crate::api::attach_socket(
-                &hub,
-                &conn,
-                2,
-                attach_req(&s, true)
-            ));
-            assert!(futures_util::poll!(&mut next).is_pending());
-            assert_eq!(hub.attach_slots.available_permits(), 3);
+
+            // Connection can acquire up to CONNECTION_ATTACHES slots, then rejects synchronously.
+            let mut extra = Vec::new();
+            for _ in 1..CONNECTION_ATTACHES {
+                extra.push(acquire_attach(&hub, &conn).unwrap());
+            }
+            assert_eq!(conn.attach_slots.available_permits(), 0);
+            assert!(acquire_attach(&hub, &conn).is_err());
+            drop(extra);
+            assert_eq!(hub.attach_slots.available_permits(), GLOBAL_ATTACHES - 1);
             assert!(conn.out.drain().is_empty());
+
             let other = hub.add_conn();
             other.lock().hello = true;
             assert!(
-                crate::api::attach_socket(&hub, &other, 3, attach_req(&s, false))
+                try_attach_socket(&hub, &other, 3, attach_req(&s, false))
                     .await
                     .is_ok()
             );
@@ -1270,14 +1416,9 @@ mod tests {
                 .await
                 .expect("writer timeout");
             assert!(joined.is_ok() || (end == "abort" && joined.is_err_and(|e| e.is_cancelled())));
-            assert!(
-                tokio::time::timeout(WRITER_JOIN_TIMEOUT, next)
-                    .await
-                    .is_ok_and(|r| r.is_err())
-            );
             assert!(conn.kill.is_cancelled());
-            assert_eq!(hub.attach_slots.available_permits(), 4);
-            assert_eq!(conn.attach_slots.available_permits(), 1);
+            assert_eq!(hub.attach_slots.available_permits(), GLOBAL_ATTACHES);
+            assert_eq!(conn.attach_slots.available_permits(), CONNECTION_ATTACHES);
             send_rpc_result(&conn, Some(4), Ok(json!({})), None);
             assert!(conn.out.drain().is_empty());
         }
@@ -1287,10 +1428,10 @@ mod tests {
     async fn attach_waiters_release_partial_permits() {
         let (hub, s) = fixture(false).await;
         let mut occupied = vec![];
-        for id in 1..=4 {
+        for id in 1..=(GLOBAL_ATTACHES as u64) {
             let conn = hub.add_conn();
             assert!(
-                crate::api::attach_socket(&hub, &conn, id, attach_req(&s, false))
+                try_attach_socket(&hub, &conn, id, attach_req(&s, false))
                     .await
                     .is_ok()
             );
@@ -1298,52 +1439,32 @@ mod tests {
         }
         assert_eq!(hub.attach_slots.available_permits(), 0);
         let other = hub.add_conn();
-        let mut next = std::pin::pin!(crate::api::attach_socket(
-            &hub,
-            &other,
-            5,
-            attach_req(&s, false)
-        ));
-        assert!(futures_util::poll!(&mut next).is_pending());
-        assert_eq!(other.attach_slots.available_permits(), 0);
+        // Saturated global slots reject synchronously and must not leak local permit.
+        assert!(acquire_attach(&hub, &other).is_err());
+        assert_eq!(other.attach_slots.available_permits(), CONNECTION_ATTACHES);
         assert!(other.lock().watch.is_empty() && other.out.drain().is_empty());
         let fence = tokio::time::timeout(WRITER_JOIN_TIMEOUT, hub.update.settle_edits())
             .await
             .expect("edit held");
         drop(fence);
-        let killed = hub.add_conn();
-        let mut blocked = std::pin::pin!(crate::api::attach_socket(
-            &hub,
-            &killed,
-            6,
-            attach_req(&s, false)
-        ));
-        assert!(futures_util::poll!(&mut blocked).is_pending());
-        killed.kill.cancel();
-        assert!(blocked.await.is_err());
-        assert_eq!(killed.attach_slots.available_permits(), 1);
+
         occupied[0].out.stop();
         assert!(
-            tokio::time::timeout(WRITER_JOIN_TIMEOUT, next)
+            try_attach_socket(&hub, &other, 100, attach_req(&s, false))
                 .await
-                .is_ok_and(|r| r.is_ok())
+                .is_ok()
         );
         assert!(other.lock().watch.contains(&s.id));
+
         let last = hub.add_conn();
-        let mut pending = std::pin::pin!(crate::api::attach_socket(
-            &hub,
-            &last,
-            7,
-            attach_req(&s, false)
-        ));
-        assert!(futures_util::poll!(&mut pending).is_pending());
         hub.shutdown.cancel();
-        assert!(pending.await.is_err() && last.attach_slots.available_permits() == 1);
+        assert!(acquire_attach(&hub, &last).is_err());
+        assert_eq!(last.attach_slots.available_permits(), CONNECTION_ATTACHES);
         for c in occupied {
             c.out.stop();
         }
         other.out.stop();
-        assert_eq!(hub.attach_slots.available_permits(), 4);
+        assert_eq!(hub.attach_slots.available_permits(), GLOBAL_ATTACHES);
     }
 
     fn permission(sid: &str) -> ref_proto::PermissionRequest {
@@ -1407,7 +1528,7 @@ mod tests {
                 .any(|f| matches!(f, ServerFrame::Response { .. }))
         );
         assert!(
-            crate::api::attach_socket(&hub, &conn, id, attach_req(&s, true))
+            try_attach_socket(&hub, &conn, id, attach_req(&s, true))
                 .await
                 .is_ok()
         );
@@ -1440,7 +1561,7 @@ mod tests {
                 .await
                 .is_ok_and(|j| j.is_ok())
         );
-        assert_eq!(hub.attach_slots.available_permits(), 4);
+        assert_eq!(hub.attach_slots.available_permits(), GLOBAL_ATTACHES);
     }
 
     #[tokio::test]
@@ -1466,12 +1587,15 @@ mod tests {
             conn.lock().readonly = readonly;
             let fence = hub.update.settle_edits().await;
             assert!(
-                crate::api::attach_socket(&hub, &conn, 1, attach_req(&s, true))
+                try_attach_socket(&hub, &conn, 1, attach_req(&s, true))
                     .await
                     .is_err()
             );
             drop(fence);
-            assert!(conn.out.drain().is_empty() && hub.attach_slots.available_permits() == 4);
+            assert!(
+                conn.out.drain().is_empty()
+                    && hub.attach_slots.available_permits() == GLOBAL_ATTACHES
+            );
             {
                 let mut st = s.lock();
                 st.history_barrier = true;
@@ -1483,7 +1607,7 @@ mod tests {
             // No yield between marking the conflict and inspecting the FIFO:
             // the independent conflict watcher cannot supply this warning.
             assert!(
-                crate::api::attach_socket(&hub, &conn, 2, attach_req(&s, true))
+                try_attach_socket(&hub, &conn, 2, attach_req(&s, true))
                     .await
                     .is_ok()
             );
@@ -2317,9 +2441,14 @@ mod tests {
                     .unwrap_or_else(|_| panic!("encode"));
                 assert!(c.send(WsMsg::text(text)).await.is_ok());
             }
-            for _ in 0..2 {
-                send_frame(&mut c, 6, attach_req(&s, false)).await;
-            }
+            send_frame(&mut c, 6, attach_req(&s, false)).await;
+            assert_eq!(
+                next_response(&mut c, crate::ops::SESSION_STOP_WAIT)
+                    .await
+                    .0,
+                6
+            );
+            send_frame(&mut c, 60, attach_req(&s, false)).await;
             send_frame(&mut c, 7, missing()).await;
             if observer {
                 send_frame(
@@ -2337,15 +2466,23 @@ mod tests {
                 )
                 .await;
             }
-            let mut responses = vec![];
+            let expected_count = if observer { 3 } else { 2 };
+            let mut responses = std::collections::HashMap::new();
             let mut errors = 0;
-            for frame in through_ping(&mut c).await {
-                match frame {
+            while responses.len() < expected_count || errors < 1 {
+                let Some(Ok(WsMsg::Text(text))) =
+                    timeout(crate::ops::SESSION_STOP_WAIT, c.next())
+                        .await
+                        .expect("responses timeout")
+                else {
+                    panic!("closed while waiting for responses");
+                };
+                match serde_json::from_str::<ServerFrame>(&text).unwrap() {
                     ServerFrame::Response { id, ok, code, .. } => {
                         if id == 8 {
                             assert!(code.as_deref() == Some(ref_proto::ERR_READ_ONLY));
                         }
-                        responses.push((id, ok));
+                        responses.insert(id, ok);
                     }
                     ServerFrame::Toast {
                         level: ref_proto::ToastLevel::Error,
@@ -2354,11 +2491,12 @@ mod tests {
                     _ => {}
                 }
             }
-            let mut expected = vec![(6, true), (6, true), (7, false)];
+            assert_eq!(responses.get(&60), Some(&true));
+            assert_eq!(responses.get(&7), Some(&false));
             if observer {
-                expected.push((8, false));
+                assert_eq!(responses.get(&8), Some(&false));
             }
-            assert!(responses == expected && errors == 1 && s.info().goal.is_none());
+            assert!(errors == 1 && s.info().goal.is_none());
             let mut control = connect(false, true).await;
             send_frame(&mut control, 9, attach_req(&s, true)).await;
             let (id, ok, _, _) = next_response(&mut control, crate::ops::SESSION_STOP_WAIT).await;
@@ -3110,5 +3248,146 @@ mod tests {
         http_stop.cancel();
         let _ = gh_server.await;
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn slow_attach_and_reads_do_not_block_ping_or_other_sid() {
+        let (hub, x, y) = history().await;
+        let p = Probe::install(&hub, Some(Point::DbResult));
+        let release = Release(p.clone());
+        let (mut ws, mut task) = loopback(&hub, false).await;
+
+        // Start a slow cold Attach for x (blocks at DbResult without holding config_files_lock).
+        send_frame(&mut ws, 10, attach_req(&x, true)).await;
+        p.reached(Point::DbResult, 1).await;
+        // While x is stalled in cold load, Ping, Attach(y - already live), and ListHistory must respond!
+        send_frame(&mut ws, 11, Request::Ping).await;
+        let (id, ok, _, err) = next_response(&mut ws, crate::ops::SESSION_STOP_WAIT).await;
+        assert_eq!((id, ok), (11, true), "{err:?}");
+
+        send_frame(&mut ws, 12, attach_req(&y, true)).await;
+        let (id, ok, _, err) = next_response(&mut ws, crate::ops::SESSION_STOP_WAIT).await;
+        assert_eq!((id, ok), (12, true), "{err:?}");
+
+        send_frame(
+            &mut ws,
+            13,
+            Request::ListHistory {
+                cwd: None,
+                limit: Some(10),
+                offset: None,
+                exclude_live: None,
+                creator: None,
+                query: None,
+            },
+        )
+        .await;
+        let (id, ok, _, err) = next_response(&mut ws, crate::ops::SESSION_STOP_WAIT).await;
+        assert_eq!((id, ok), (13, true), "{err:?}");
+
+        // Release x's cold load and verify its attach completes too.
+        drop(release);
+        let (id, ok, _, err) = next_response(&mut ws, crate::ops::SESSION_STOP_WAIT).await;
+        assert_eq!((id, ok), (10, true), "{err:?}");
+
+        let _ = ws.close(None).await;
+        let _ = timeout(WRITER_JOIN_TIMEOUT, &mut task).await;
+    }
+
+    #[tokio::test]
+    async fn detach_cancels_inflight_attach_without_resurrecting_subscription() {
+        let (hub, x, _) = history().await;
+        let p = Probe::install(&hub, Some(Point::DbResult));
+        let release = Release(p.clone());
+        let (mut ws, mut task) = loopback(&hub, false).await;
+
+        // Start cold attach for x (stalls before x is even loaded in hub).
+        send_frame(&mut ws, 20, attach_req(&x, true)).await;
+        p.reached(Point::DbResult, 1).await;
+
+        // Detach x BEFORE x finishes loading!
+        send_frame(
+            &mut ws,
+            21,
+            Request::Detach {
+                session_id: x.id.clone(),
+            },
+        )
+        .await;
+        let (id, ok, _, err) = next_response(&mut ws, crate::ops::SESSION_STOP_WAIT).await;
+        assert_eq!((id, ok), (21, true), "{err:?}");
+
+        // Release the slow load; attach 20 must fail cleanly and NOT subscribe the connection.
+        drop(release);
+        let (id, ok, _, _) = next_response(&mut ws, crate::ops::SESSION_STOP_WAIT).await;
+        assert_eq!((id, ok), (20, false));
+
+        for c in hub.conns() {
+            let st = c.lock();
+            assert!(!st.fg.contains(&x.id));
+            assert!(!st.watch.contains(&x.id));
+            assert!(!st.pending_attach.contains_key(&x.id));
+        }
+        if let Some(loaded) = hub.session(&x.id) {
+            assert_eq!(loaded.info().attached, 0);
+        }
+
+        let _ = ws.close(None).await;
+        let _ = timeout(WRITER_JOIN_TIMEOUT, &mut task).await;
+    }
+
+    #[tokio::test]
+    async fn attach_only_change_does_not_broadcast_sessions() {
+        let (hub, s) = fixture(false).await;
+        let watcher = hub.add_conn();
+        watcher.lock().hello = true;
+        watcher.lock().watch_all = true;
+        let other = hub.add_conn();
+        other.lock().hello = true;
+
+        // Let initial directory settle.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        watcher.out.drain();
+        other.out.drain();
+
+        // Foreground attach and detach change only `attached`.
+        assert!(
+            try_attach_socket(&hub, &other, 1, attach_req(&s, true))
+                .await
+                .is_ok()
+        );
+        assert_eq!(s.info().attached, 1);
+        crate::api::handle(
+            &hub,
+            &other,
+            Request::Detach {
+                session_id: s.id.clone(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(s.info().attached, 0);
+
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let watcher_frames = watcher.out.drain();
+        assert!(
+            !watcher_frames
+                .iter()
+                .any(|f| matches!(f, ServerFrame::Sessions { .. })),
+            "attach/detach must not broadcast Sessions: {watcher_frames:?}"
+        );
+        let info_count = watcher_frames
+            .iter()
+            .filter(|f| {
+                matches!(
+                    f,
+                    ServerFrame::Event {
+                        event: ref_proto::SessionEvent::Info { .. },
+                        ..
+                    }
+                )
+            })
+            .count();
+        assert_eq!(info_count, 2);
     }
 }
