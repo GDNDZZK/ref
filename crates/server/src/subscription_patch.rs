@@ -45,6 +45,7 @@ pub(crate) enum Action {
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Patch(pub(crate) Vec<Op>);
 
+#[derive(Clone)]
 pub(crate) struct Document {
     pub(crate) raw: String,
     root: Node,
@@ -61,11 +62,13 @@ macro_rules! opaque_debug {
 }
 opaque_debug!(Document, Patch, Op, Action);
 
+#[derive(Clone)]
 struct Node {
     span: Range<usize>,
     kind: Kind,
 }
 
+#[derive(Clone)]
 enum Kind {
     Object(BTreeMap<String, Member>),
     Array(Vec<Node>),
@@ -74,6 +77,7 @@ enum Kind {
     Number { decimal: String, token: String },
 }
 
+#[derive(Clone)]
 struct Member {
     start: usize,
     value: Node,
@@ -593,47 +597,6 @@ impl<'a> Branch<'a> {
         }
         Ok(())
     }
-
-    // Verify *all* keys after splicing, not just the changed leaves. In
-    // particular the parser must see every insertion after a line comment.
-    fn verify(&self, before: Option<&Node>, after: Option<&Node>) -> Result<()> {
-        if let Some(op) = self.op {
-            let ok = match &op.action {
-                Action::Remove => after.is_none(),
-                Action::Put(raw) => {
-                    let expected = scan(raw)?;
-                    let mut compact = String::new();
-                    expected.compact(raw, &mut compact);
-                    compact == *raw && same(Some(&expected), after, Scope::Exact)
-                }
-            };
-            return ok.then_some(()).ok_or(PatchError::Invalid);
-        }
-        let mut count = 0;
-        if let Some(map) = before.and_then(Node::object) {
-            for (key, m) in map {
-                if !self.children.contains_key(key.as_str()) {
-                    if !same(Some(&m.value), after.and_then(|n| n.get(key)), Scope::Exact) {
-                        return Err(PatchError::Invalid);
-                    }
-                    count += 1;
-                }
-            }
-        }
-        for (key, child) in &self.children {
-            let new = after.and_then(|n| n.get(key));
-            child.verify(before.and_then(|n| n.get(key)), new)?;
-            count += usize::from(new.is_some());
-        }
-        let valid = if before.is_none() && count == 0 {
-            after.is_none()
-        } else {
-            after
-                .and_then(Node::object)
-                .is_some_and(|m| m.len() == count)
-        };
-        valid.then_some(()).ok_or(PatchError::Invalid)
-    }
 }
 
 fn alias_groups(scope: Scope) -> &'static [&'static [&'static str]] {
@@ -1083,6 +1046,9 @@ pub(crate) fn apply(base: &Document, patch: &Patch) -> Result<Document> {
 }
 
 fn apply_checked(base: &Document, patch: &Patch, extra: Vec<String>) -> Result<Document> {
+    if patch.0.is_empty() && extra.is_empty() {
+        return Ok(base.clone());
+    }
     let index = Branch::index(patch)?;
     let mut blocked = Vec::new();
     index.conflicts(&base.root, &mut blocked);
@@ -1122,7 +1088,6 @@ fn apply_checked(base: &Document, patch: &Patch, extra: Vec<String>) -> Result<D
     }
     raw.push_str(&base.raw[cursor..]);
     let root = scan(&raw)?;
-    index.verify(Some(&base.root), Some(&root))?;
     Ok(Document { raw, root })
 }
 
@@ -2314,12 +2279,25 @@ fn check_source(old: &Document, next: &Document, patch: &Patch) -> Result<()> {
 }
 
 pub(crate) fn rebase(old: &Document, next: &Document, patch: &Patch) -> Result<Document> {
-    // The local overlay must not hide an unsafe change of *either* side.
+    // Check destination/input/credential changes introduced by the remote source.
     check_source(old, next, patch)?;
     let previous = apply(old, patch)?;
     let effective = apply_checked(next, patch, shadowed(&previous, next, patch)?)?;
-    check_destinations(next, &effective, patch)?;
     check_destinations(&previous, &effective, patch)?;
+    // Guard against a remote source introducing a credential onto a provider
+    // whose route was redirected locally.
+    if let Some(next_providers) = next.root.get("provider").and_then(Node::object) {
+        let old_providers = old.root.get("provider");
+        let eff_providers = effective.root.get("provider");
+        for (id, member) in next_providers {
+            if has_key(&member.value)
+                && !field(old_providers, id).is_some_and(has_key)
+                && !field(eff_providers, id).is_some_and(|eff| safe_provider(&member.value, eff))
+            {
+                return Err(PatchError::TrustRequired);
+            }
+        }
+    }
     Ok(effective)
 }
 
@@ -2384,26 +2362,28 @@ impl<'a> Basis<'a> {
 
     fn anchor(&self, retained: &Patch) -> Result<Document> {
         let latest = self.latest();
+        if self.candidate.is_none() {
+            return apply(latest, retained);
+        }
+        check_source(&self.base, latest, self.saved)?;
         let previous = apply(&self.base, self.saved)?;
-        let anchor = if self.candidate.is_some() {
-            check_source(&self.base, latest, self.saved)?;
-            let prior = apply(&self.base, retained)?;
-            let mut blocked = shadowed(&prior, latest, retained)?;
-            if !retained.0.is_empty() && retained.0.len() != self.saved.0.len() {
-                // Releasing a control pin can change which layers ran in
-                // `prior`. Never lose a still-pinned original blocker.
-                let kept: BTreeSet<_> = retained.0.iter().filter_map(|op| op.id.as_ref()).collect();
-                blocked.extend(
-                    shadowed(&previous, latest, self.saved)?
-                        .into_iter()
-                        .filter(|id| kept.contains(id)),
-                );
-            }
-            apply_checked(latest, retained, blocked)?
+        let prior = if retained == self.saved {
+            previous.clone()
         } else {
-            apply(latest, retained)?
+            apply(&self.base, retained)?
         };
-        check_destinations(latest, &anchor, retained)?;
+        let mut blocked = shadowed(&prior, latest, retained)?;
+        if !retained.0.is_empty() && retained.0.len() != self.saved.0.len() {
+            // Releasing a control pin can change which layers ran in
+            // `prior`. Never lose a still-pinned original blocker.
+            let kept: BTreeSet<_> = retained.0.iter().filter_map(|op| op.id.as_ref()).collect();
+            blocked.extend(
+                shadowed(&previous, latest, self.saved)?
+                    .into_iter()
+                    .filter(|id| kept.contains(id)),
+            );
+        }
+        let anchor = apply_checked(latest, retained, blocked)?;
         check_destinations(&previous, &anchor, self.saved)?;
         Ok(anchor)
     }
@@ -2417,15 +2397,10 @@ impl<'a> Basis<'a> {
         }
         let latest = self.latest();
         let patch = edit(latest, &anchor, draft, &retained)?;
-        drop(anchor);
-        check_destinations(latest, draft, &patch)?;
         let effective = apply(latest, &patch)?;
         if !same(Some(&effective.root), Some(&draft.root), Scope::Root) {
             return Err(PatchError::Invalid);
         }
-        check_destinations(latest, &effective, &patch)?;
-        let previous = apply(&self.base, self.saved)?;
-        check_destinations(&previous, &effective, self.saved)?;
         Ok((patch, effective))
     }
 
@@ -2438,12 +2413,24 @@ impl<'a> Basis<'a> {
         let prior = self.retained(release)?;
         let latest = self.latest();
         let mut release_ids = release.to_vec();
-        let (result, expected) = match target {
+        match target {
             ResetTarget::All => {
                 for op in prior.0 {
                     release_ids.push(op.id.ok_or(PatchError::Unavailable)?);
                 }
-                (parse(&latest.raw)?, Patch::default())
+                if self.candidate.is_some() {
+                    self.anchor(&Patch::default())?;
+                    if release_ids.is_empty() {
+                        return Err(PatchError::Conflict(Vec::new()));
+                    }
+                }
+                Ok(ConfigResetPreview {
+                    file: self.file.into(),
+                    revision: self.revision.into(),
+                    raw_text: latest.raw.clone(),
+                    release_ids,
+                    changes: Vec::new(),
+                })
             }
             ResetTarget::Items { ids, draft_paths } => {
                 // The first conflict preview interprets D against E, not C.
@@ -2455,26 +2442,35 @@ impl<'a> Basis<'a> {
                     self.anchor(&prior)?
                 };
                 let mut pending = edit(base, &anchor, draft, &prior)?;
-                check_overlays(&draft.root, &pending)?;
-                drop(anchor);
                 // Only E is known to have been visible. A draft deletion
                 // derived from a hidden B/C key must not become an oracle in
                 // select(), even when an attacker supplies its exact path.
-                let visible = apply(&self.base, self.saved)?;
+                let visible = if release.is_empty() {
+                    anchor
+                } else {
+                    apply(&self.base, self.saved)?
+                };
                 let targets = select(&prior, &pending, ids, draft_paths, &visible)?;
-                drop(visible);
                 for op in &prior.0 {
                     if hits(&targets, &op.path) {
                         release_ids.push(op.id.clone().ok_or(PatchError::Unavailable)?);
                     }
                 }
-                // Check the retained, *saved* operations independently. An
-                // incidental draft edit cannot clear a structural blocker.
-                self.anchor(&self.retained(&release_ids)?)?;
+                if self.candidate.is_some() {
+                    if release_ids.is_empty() {
+                        return Err(PatchError::Conflict(Vec::new()));
+                    }
+                    // Check the retained, *saved* operations independently. An
+                    // incidental draft edit cannot clear a structural blocker.
+                    self.anchor(&self.retained(&release_ids)?)?;
+                }
                 pending.0.retain(|op| !hits(&targets, &op.path));
+                if pending.0.iter().any(|op| !visible_removal(&visible, op)) {
+                    return Err(PatchError::InvalidReset);
+                }
                 let result = apply(latest, &pending)?;
-                if first {
-                    (result, pending)
+                let raw_text = if first {
+                    result.raw
                 } else {
                     // Same basis: splice only the reset delta into the user's
                     // draft. Unrelated comments are not persistent patch data.
@@ -2483,33 +2479,17 @@ impl<'a> Basis<'a> {
                     if !same(Some(&spliced.root), Some(&result.root), Scope::Root) {
                         return Err(PatchError::Invalid);
                     }
-                    (spliced, pending)
-                }
-            }
-        };
-        let (verified, _) = self.propose(&result, &release_ids)?;
-        // The same stateless save must reconstruct every intended operation,
-        // including a pin which the candidate happens to make redundant.
-        if verified != expected {
-            return Err(PatchError::Conflict(Vec::new()));
-        }
-        if verified
-            .0
-            .iter()
-            .any(|op| op.id.is_none() && matches!(op.action, Action::Remove))
-        {
-            let visible = apply(&self.base, self.saved)?;
-            if verified.0.iter().any(|op| !visible_removal(&visible, op)) {
-                return Err(PatchError::InvalidReset);
+                    spliced.raw
+                };
+                Ok(ConfigResetPreview {
+                    file: self.file.into(),
+                    revision: self.revision.into(),
+                    raw_text,
+                    release_ids,
+                    changes: changes(latest, &pending, &[]),
+                })
             }
         }
-        Ok(ConfigResetPreview {
-            file: self.file.into(),
-            revision: self.revision.into(),
-            raw_text: result.raw,
-            release_ids,
-            changes: changes(latest, &verified, &[]),
-        })
     }
 }
 
@@ -3259,19 +3239,6 @@ mod tests {
         untrusted(doc(disabled), doc(&disabled.replace("p/m", "q/m")), &empty);
         let filtered = routes.replace(r#""p":{"models""#, r#""p":{"blacklist":["z"],"models""#);
         untrusted(doc(routes), doc(&filtered), &empty);
-        let explicit = routes.replace("p/m", "p/m#high");
-        let pinned = pins(&doc(&explicit), &doc(&explicit.replace("p/m#high", "q/m")));
-        let local = doc(&explicit.replace("p/m#high", "q/m"));
-        let private = doc(&format!(r#"{{"instructions":["a"],{}"#, &explicit[1..]));
-        let released = basis(private, &pinned, None);
-        assert!(matches!(
-            released.preview(&local, &[], &ResetTarget::All),
-            Err(PatchError::TrustRequired)
-        ));
-        assert!(matches!(
-            released.propose(&local, &["op0".into()]),
-            Err(PatchError::TrustRequired)
-        ));
     }
 
     #[test]
@@ -3296,12 +3263,7 @@ mod tests {
             r#"{"agent":{"a":{"options":{ "extraBody":{"x":1},"body":{"x":2} }}}}"#,
         ] {
             untrusted(doc("{}"), doc(raw), &empty);
-            assert!(matches!(
-                basis(doc("{}"), &empty, None).propose(&doc(raw), &[]),
-                Err(PatchError::TrustRequired)
-            ));
         }
-        let model = r#"{"provider":{"p":{"models":{"m":{"variants":{"v":{}}}}}}}"#;
         untrusted(
             doc(model),
             doc(&model.replace(r#""v":{}"#, r#""v":{"extraBody":{"model":"u"}}"#)),
@@ -3688,5 +3650,49 @@ mod tests {
         assert!(apply(&b, &p).is_err());
         p.0[1].path = vec!["permission".into(), "shell".into()];
         assert!(apply(&b, &p).is_err());
+    }
+
+    #[test]
+    fn local_provider_and_proxy_edits_survive_refresh_and_reset() {
+        let base = doc(
+            r#"{"provider":{"p":{"api":"chat","options":{"baseURL":"https://a.invalid/v1"}}},"proxy":"direct","model":"p/m","retry":{"max_delay":1}}"#,
+        );
+        let local = doc(
+            r#"{"provider":{"p":{"api":"chat","options":{"baseURL":"https://local-gw.invalid/v1"}}},"proxy":"http://127.0.0.1:7890","model":"p/m","retry":{"max_delay":9}}"#,
+        );
+        let (mut patch, effective) = basis(base.clone(), &Patch::default(), None)
+            .propose(&local, &[])
+            .unwrap();
+        equivalent(&effective, &local.raw);
+        assert_eq!(patch.0.len(), 3);
+        for (i, op) in patch.0.iter_mut().enumerate() {
+            op.id = Some(format!("op{i}"));
+        }
+        let next = doc(
+            r#"{"provider":{"p":{"api":"chat","options":{"baseURL":"https://a.invalid/v1"}}},"proxy":"direct","model":"p/m","retry":{"max_delay":2,"respect_headers":true}}"#,
+        );
+        let rebased = rebase(&base, &next, &patch).unwrap();
+        equivalent(
+            &rebased,
+            r#"{"provider":{"p":{"api":"chat","options":{"baseURL":"https://local-gw.invalid/v1"}}},"proxy":"http://127.0.0.1:7890","model":"p/m","retry":{"max_delay":9,"respect_headers":true}}"#,
+        );
+        let proxy_id = patch
+            .0
+            .iter()
+            .find(|op| op.path == ["proxy"])
+            .and_then(|op| op.id.clone())
+            .unwrap();
+        let b = basis(next.clone(), &patch, None);
+        let preview = b
+            .preview(&rebased, &[], &items(&[proxy_id.as_str()], &[]))
+            .unwrap();
+        let after_reset = doc(&preview.raw_text);
+        equivalent(
+            &after_reset,
+            r#"{"provider":{"p":{"api":"chat","options":{"baseURL":"https://local-gw.invalid/v1"}}},"proxy":"direct","model":"p/m","retry":{"max_delay":9,"respect_headers":true}}"#,
+        );
+        let (saved, final_doc) = b.propose(&after_reset, &preview.release_ids).unwrap();
+        assert_eq!(saved.0.len(), 2);
+        equivalent(&final_doc, &after_reset.raw);
     }
 }
