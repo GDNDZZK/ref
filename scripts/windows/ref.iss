@@ -121,6 +121,10 @@ en.UninstallPathRetry=Uninstall is incomplete and ref startup is blocked. Check 
 zhCN.UninstallPathRetry=卸载尚未完成，ref 启动已停用。请核查用户 PATH，解决问题后以同一用户从“已安装的应用”重试卸载。
 en.Retained=Modified or unrecognized items were kept: %1. Check your installation folder and shortcuts.
 zhCN.Retained=已保留 %1 个修改过或无法确认归属的项目。请检查安装目录和快捷方式。
+en.ShortcutSkipped=Some shortcuts were not created (existing files were preserved):
+zhCN.ShortcutSkipped=部分快捷方式未创建（已保留现有文件）：
+en.UninstallPathKept=Uninstall completed, but your user PATH was not modified because the ref entry could not be verified. Check your user PATH manually.
+zhCN.UninstallPathKept=卸载已完成，但因无法确认 ref PATH 项，未修改用户 PATH。请手动检查用户 PATH。
 en.InstallPayload=Installing and verifying ref…
 zhCN.InstallPayload=正在安装并核验 ref…
 en.InstallEntries=Applying your installation options…
@@ -194,18 +198,10 @@ type
     FirstGit, Bash, Root, Source, Conflict: String;
     Usable: Boolean;
   end;
-  TGitBoundItem = record
-    Rel, SourceID, FinalID, SHA256: String;
-    Size: Int64;
-    Links, Attributes: Cardinal;
-    Modified: TFileTime;
-    IsDir, CreatedFinal, Moved: Boolean;
-  end;
-  TGitBoundItems = array of TGitBoundItem;
   TGitStage = record
-    Root, FinalDir, ParentID, PrivateID, OriginalID, FinalID, Notice: String;
-    Pending: TGitBoundItems;
-    BaseBound, Ready, CreatedFinal, Busy, Committed: Boolean;
+    Root, FinalDir, Notice: String;
+    MovedTop: TArrayOfString;
+    Ready, CreatedFinal, Busy, Committed: Boolean;
   end;
   TPathValue = record
     Exists: Boolean;
@@ -249,7 +245,7 @@ var
   RefPathCheck, DesktopCheck, MenuCheck, PortableCheck, GitPathCheck: TNewCheckBox;
   ProblemControl: TWinControl;
   InitialRoot, LayoutError: String;
-  PlannedGitSearch, StagedGitId, StagedBashId: String;
+  PlannedGitSearch: String;
   SetupResult: Integer;
 
 procedure OpenLocation(Value: String);
@@ -426,8 +422,7 @@ begin
     Result := FmtMessage(CustomMessage('ChooseParent'), [Leaf]);
     exit;
   end;
-  { Inno may reconnect a mapped drive before NextButtonClick, even in silent mode. }
-  if ProbeLocalDirectory(Value + '\ref') = LocalFileUnknown then exit;
+  if not PathIsFixedDrive(Value) then exit;
   Plan.RootDir := Value;
   Plan.AppDir := Value + '\ref';
   WizardForm.DirEdit.Text := Plan.AppDir;
@@ -503,9 +498,7 @@ begin
     Conflict := Plan.Paths.Conflicts[0];
     if SameText(ChangeFileExt(ExtractFileName(Conflict), ''), 'git') then
       ProblemControl := GitPathCheck;
-    if PathStartsWith(Conflict, 'unknown\', False) then
-      Result := FmtMessage(CustomMessage('UnknownCommand'), [ExtractFileName(Conflict)])
-    else Result := CustomMessage('PathConflict') + #13#10 + Conflict;
+    Result := CustomMessage('PathConflict') + #13#10 + Conflict;
   except
     Result := GetExceptionMessage;
   end;
@@ -891,9 +884,8 @@ const
   LauncherExe = '{app}\.ref-setup\bin\ref.exe';
 
 var
-  BoundId, StageError: String;
-  CreatedApp, ChangedEnvironment: Boolean;
-  UninstallCheckAdded: Boolean;
+  BoundId, StageError, UninstallPathNotice: String;
+  CreatedApp, ChangedEnvironment, SkippedDesktop, SkippedMenu: Boolean;
   KeptItems: Cardinal;
 #ifdef RefSetupTest
   ReportInjected: Boolean;
@@ -1105,13 +1097,19 @@ begin
   if Result then Free := Free - Count;
 end;
 
+const
+  RefDeviceCapacity = 512;
+
+function RefQueryDevice(Device, Buffer: String; Capacity: Cardinal): Cardinal;
+  external 'QueryDosDeviceW@kernel32.dll stdcall setuponly';
+
 function VolumeDevice(Dir: String): String;
 var
   Buffer: String;
 begin
   Result := '';
-  SetLength(Buffer, PathDeviceCapacity);
-  if PathQueryDevice(Copy(Dir, 1, 2), Buffer, PathDeviceCapacity) = 0 then exit;
+  SetLength(Buffer, RefDeviceCapacity);
+  if RefQueryDevice(Copy(Dir, 1, 2), Buffer, RefDeviceCapacity) = 0 then exit;
   Result := Copy(Buffer, 1, Pos(#0, Buffer) - 1);
 end;
 
@@ -1132,7 +1130,7 @@ begin
   if Length(Location) + 1 + Length('{#GitAsset}') > MaxInstallPath then exit;
   if Length(Location) + GitStageSuffixLength + Length('\payload.7z') > MaxInstallPath then exit;
   if Length(Location) + 1 + Length('{#AllPackage}') > MaxInstallPath then exit;
-  if ProbeLocalDirectory(Location) <> LocalFilePresent then exit;
+  if not PathDirPresent(Location) then exit;
   TargetDevice := VolumeDevice(Root);
   TempDevice := VolumeDevice(Location);
   if (TargetDevice = '') or (TempDevice = '') then exit;
@@ -1234,7 +1232,7 @@ begin
       GitText('Installed Git was retained: ', '已保留安装完成的 Git：') + PendingGit.FinalDir;
     exit;
   end;
-  if PendingGit.Root <> '' then RollbackPortable(PendingGit);
+  RollbackPortable(PendingGit);
   if PendingGit.Notice = '' then exit;
   if Result <> '' then Result := Result + #13#10;
   Result := Result + PendingGit.Notice;
@@ -1245,7 +1243,7 @@ function TryStage: String;
 var
   Empty: TGitStage;
 begin
-  if PendingGit.Busy or (PendingGit.Root <> '') or PendingGit.Committed then begin
+  if PendingGit.Busy or (PendingGit.Root <> '') or PendingGit.Committed or PendingGit.CreatedFinal then begin
     Result := CustomMessage('InUse');
     exit;
   end;
@@ -1429,16 +1427,6 @@ begin
   end;
 end;
 
-function GitProgramId(Tree, Relative: String): String;
-var
-  FileName: String;
-  Directory: Boolean;
-begin
-  FileName := AddBackslash(Tree) + Relative;
-  if ProbeLocalFile(FileName) <> LocalFilePresent then GitUnsafe(FileName, 'program-probe');
-  Result := GitIdentity(FileName, Directory);
-  if Directory then GitUnsafe(FileName, 'program-type');
-end;
 
 function SelectedPublishedGit(const Probe: TGitProbe): Boolean;
 begin
@@ -1466,8 +1454,8 @@ begin
 
     { The move can make our pair visible in a standard root or an existing PATH entry. }
     if PendingGit.Committed then begin
-      if GitProgramId(PendingGit.FinalDir, GitWrapper) <> StagedGitId then exit;
-      if GitProgramId(PendingGit.FinalDir, GitShell) <> StagedBashId then exit;
+      if not PathFilePresent(PendingGit.FinalDir + '\' + GitWrapper) then exit;
+      if not PathFilePresent(PendingGit.FinalDir + '\' + GitShell) then exit;
     end;
     if Current.Usable then begin
       if not PendingGit.Committed or not SelectedPublishedGit(Current) then exit;
@@ -1502,18 +1490,14 @@ function RegisterShortcuts(Desktop, Menu, Added: Boolean): Boolean;
 var
   Report: TMaintReport;
   Params, Reason: String;
-  LinkFailure: Boolean;
 begin
+  SkippedDesktop := False;
+  SkippedMenu := False;
   Params := '--desktop ' + Bit(Desktop) + ' --menu ' + Bit(Menu);
   Result := False;
   Reason := '';
   if not RunMaintenance(MaintExe, 'entries-shortcuts', Params, Report) then begin
     Reason := StageError;
-    LinkFailure := (Desktop and (Report.Field = 'desktop')) or (Menu and (Report.Field = 'menu'));
-    if LinkFailure and EntryError(Report.Code) then begin
-      RegistrationFailure(Reason, Added, False);
-      exit;
-    end;
     if (Report.Code <> MaintIO) or (Report.Field <> 'state') then exit;
     if not ObserveEntries('entries-read', Reason, Report) then exit;
     if not ConfirmedPath(Report, Added) then exit;
@@ -1523,8 +1507,19 @@ begin
       exit;
     end;
   end;
-  Result := ConfirmedPath(Report, Added) and (Report.Desktop = Desktop) and (Report.Menu = Menu);
-  if not Result then StageError := WithCause(Reason, CustomMessage('MaintError'));
+  Result := ConfirmedPath(Report, Added) and (not Report.Desktop or Desktop) and (not Report.Menu or Menu);
+  if not Result then begin
+    StageError := WithCause(Reason, CustomMessage('MaintError'));
+    exit;
+  end;
+  if Desktop and not Report.Desktop then begin
+    SkippedDesktop := True;
+    Log('RefSetup: ShortcutSkipped target=desktop');
+  end;
+  if Menu and not Report.Menu then begin
+    SkippedMenu := True;
+    Log('RefSetup: ShortcutSkipped target=menu');
+  end;
 end;
 
 procedure SealWithoutRefPath(Reason: String);
@@ -1589,16 +1584,7 @@ end;
 
 function PublishBoundGit: Boolean;
 begin
-  Result := False;
-  try
-    StagedGitId := GitBoundProgramId(PendingGit, GitWrapper);
-    StagedBashId := GitBoundProgramId(PendingGit, GitShell);
-    if GitProgramId(PendingGit.Root, GitWrapper) <> StagedGitId then exit;
-    if GitProgramId(PendingGit.Root, GitShell) <> StagedBashId then exit;
-    Result := PublishPortable(PendingGit);
-  except
-    Log(GetExceptionMessage);
-  end;
+  Result := PublishPortable(PendingGit);
 end;
 
 #ifdef RefSetupTest
@@ -1711,6 +1697,11 @@ begin
       Result := Result + CustomMessage('PathManual') + #13#10 +
         StringJoin(#13#10, InstallPlan.Paths.Requested) + #13#10;
   end;
+  if SkippedDesktop or SkippedMenu then begin
+    Result := Result + CustomMessage('ShortcutSkipped') + #13#10;
+    if SkippedDesktop then Result := Result + '- ' + CustomMessage('Desktop') + #13#10;
+    if SkippedMenu then Result := Result + '- ' + CustomMessage('Menu') + #13#10;
+  end;
   if not InstallPlan.Git.Usable then begin
     ProbeOK := DetectGit(InstallPlan);
     if not ProbeOK then Result := Result + CustomMessage('GitUnavailable') + #13#10
@@ -1793,12 +1784,10 @@ var
   Report: TMaintReport;
 begin
   Result := False;
-  UninstallCheckAdded := False;
   if IsAdmin then StageError := CustomMessage('OrdinaryUser')
   else if RunMaintenance(MaintExe, 'check', '', Report) then begin
     BoundId := Report.InstallId;
     CreatedApp := Report.Created;
-    UninstallCheckAdded := Report.Added;
     Result := True;
     exit;
   end;
@@ -1831,24 +1820,16 @@ var
   Report: TMaintReport;
 begin
   Result := False;
-  { Avoid freezing on an unreadable value. Only remove-plan authorizes removal. }
-  if UninstallCheckAdded then begin
-    try
-      ReadPath(True);
-    except
-      StageError := CustomMessage('UninstallPathCheck');
-      exit;
-    end;
-  end;
+  UninstallPathNotice := '';
   if not RunMaintenance(MaintExe, 'remove-plan', '', Report) then exit;
   try
     if not RemoveRefEntry(Report) then begin
-      StageError := WithCause(CustomMessage('PathUncertain'), CustomMessage('UninstallPathRetry'));
-      exit;
+      Log('RefSetup: RemoveRefEntry kept user PATH unchanged');
+      UninstallPathNotice := CustomMessage('UninstallPathKept');
     end;
   except
-    StageError := WithCause(GetExceptionMessage, CustomMessage('UninstallPathRetry'));
-    exit;
+    Log('RefSetup: RemoveRefEntry error=' + GetExceptionMessage);
+    UninstallPathNotice := CustomMessage('UninstallPathKept');
   end;
   if not RunMaintenance(MaintExe, 'remove-execute', '', Report) then exit;
   KeptItems := Report.Kept;
@@ -1875,6 +1856,7 @@ begin
     end;
     usPostUninstall: begin
       if ChangedEnvironment then NotifyEnvironment;
+      if UninstallPathNotice <> '' then UninstallMessage(UninstallPathNotice, mbInformation);
       if KeptItems > 0 then
         UninstallMessage(FmtMessage(CustomMessage('Retained'), [IntToStr(KeptItems)]) + #13#10 +
           ExpandConstant('{app}'), mbInformation);
