@@ -1,0 +1,166 @@
+{
+  "tag": "v0.3.0-rc.12",
+  "name": "v0.3.0-rc.12",
+  "published_at": "2027-01-01T05:35:17Z",
+  "prerelease": true,
+  "html_url": "https://github.com/GDNDZZK/ref/releases/tag/v0.3.0-rc.12",
+  "body": "# ref 0.3.0-rc.12\n\nChanges since `v0.3.0-rc.11`:\n\n- **Back up before upgrading.** Stop the old backend and all other writers. Take one consistent snapshot of `ref.db`, any uncheckpointed WAL (`ref.db-wal`), the legacy `sessions/` directory if present, the configuration directory and any external profiles. Keep it private.\n  - Upgrade `ref-server`, `ref`, `ref-gui` and `ref-web` together to protocol 8. Refresh open Web pages. Cross-version controls are limited to `--status` and `--stop`.\n  - Do not share files with the old backend. It cannot open the v6 database and may unlink subscriptions on save. **To roll back, restore the entire pre-upgrade snapshot**, not just the old binaries.\n- **Saving local edits keeps a configuration profile subscribed.** Unmodified fields follow the source. Use *Unlink* to stop following it and keep the current file.\n  - In the Web and desktop editors, reset an override to follow the source again. Reset changes only the draft. **Save even if the text looks unchanged.** The backend checks the file revision on save.\n  - An rc.11 subscription can migrate only if the profile is valid and its SHA-256 matches the recorded digest. Even formatting changes can prevent migration. Previously unlinked profiles stay local.\n  - Reload now reports conflicts if a session changes during reload. Check the current state before trying again. On success you see the configuration actually applied.\n- **Stashing sessions.** Clients now receive one updated session list before the close notifications for a batch, so a stale list no longer brings stashed sessions back into view.\n  - **Known issue:** after a disconnect, reconnecting a client may reopen a session you stashed on another client.\n- **Switching agents.** Switching again before the next turn now saves the revised agent reminder without causing a history conflict.\n- **New images attached to your prompts are stored as received by the server.** The v6 database references files in the adjacent `attachments/` directory. Existing inline images stay in `ref.db`. Attachment files are not automatically reclaimed.\n  - On Windows, attaching the same image again verifies and reuses the existing read-only file without flushing it to disk again. New files are still flushed before and after renaming. Survival of a hard power loss is not guaranteed.\n  - After upgrading, always back up and restore the database and the entire `attachments/` directory together, including hidden metadata. Do not delete individual files: multiple messages can share an image.\n  - Originals may contain location metadata. The copy sent to a vision model may be resized. If the model can use `read` and has permission to read the attachment, a request may include its server-side `file:` URI. Even a text-only model may see your server username and the image digest.\n- **Web connections and image privacy (`ref-web`).** When you sign in with a full-access Web key, `ref-web` now connects to temporary `?server=` targets on your behalf. The browser no longer connects directly. The Web key and backend token are separate. The page delays retries when the bridge is busy and stops reconnecting automatically on an upstream limit error.\n  - The browser now fetches chat images with same-origin GET requests. **Plain HTTP exposes images and image access credentials.** Use HTTPS and verify the certificate. Protect the separate connection from `ref-web` to `ref-server`, for example with an SSH tunnel.\n  - The browser may privately cache authorized uploads served at stable image URLs. **Seven days is the cache freshness period, not a deletion deadline.** Revoking access or signing out cannot erase local copies.\n- **Markdown in `ref-web` and `ref-gui`.** Task lists now support `[~]` (in progress) and `[-]` (cancelled). Follow the marker with a space and a description on the same line. Long lines scroll horizontally within each code block.\n- **Windows x64 and ARM64:** Setup is for first installation only. Use the in-app updater with the same architecture’s `ref-all` ZIP, not another Setup. **Setup is unsigned.** Before running or extracting a download, match its SHA-256 to the exact filename in this release’s `SHA256SUMS`.\n  - Setup reuses a usable Git and Git Bash. **If it finds none, it downloads [PortableGit](https://github.com/git-for-windows/git/releases/tag/v2.56.1.windows.2) and adds Git to your user `PATH` by default.** To skip the download, clear *Install PortableGit* under *Customize installation*. The download comes directly from Git for Windows, and Setup checks its signature and SHA-256. Uninstalling ref leaves Git, its user `PATH` entry and your files in place.\n- **License exception:** [an additional permission](https://github.com/GDNDZZK/ref/blob/v0.3.0-rc.12/LICENSE.EXCEPTION) under GPLv3 section 7 allows distributing ref with the Microsoft Visual C++ Runtime.\n- **Unverified:** the GUI on a real machine, interactive installation, real cross-version upgrades, hard power-loss recovery and SetupLdr decoder licensing (4.40/4.43).\n\n[Third-party notices](https://github.com/GDNDZZK/ref/blob/v0.3.0-rc.12/docs/third-party-notices.md)\n\n---\n\n# ref 0.3.0-rc.12（简体中文）\n\n相比 `v0.3.0-rc.11` 的本次改动：\n\n- **升级前请先备份。** 停止旧后端及其他写入程序。将 `ref.db`、尚未写回数据库的 WAL（`ref.db-wal`）、旧版 `sessions/` 目录（如有）、配置目录和外部方案按同一时点成套备份，妥善保密。\n  - 将 `ref-server`、`ref`、`ref-gui` 和 `ref-web` 一起升级到协议 8，刷新已打开的 Web 页面。跨版本控制仅限 `--status` 和 `--stop`。\n  - 不要与旧后端共用文件。旧后端无法打开 v6 数据库，保存配置时还可能解除订阅。**回退时请恢复完整的升级前快照**，不能只换回旧程序。\n- **保存本地修改不再解除配置方案的订阅。** 未修改的字段继续跟随订阅源。若要停止跟随并保留当前文件，请点击*解除订阅*。\n  - 在 Web 和桌面端编辑器中，可重置本地覆盖项，让它重新跟随订阅源。重置只改草稿，**即使文字没变也要保存。** 后端会在保存时核对文件版本。\n  - 只有方案文件有效且 SHA-256 与原记录一致，rc.11 的订阅才可迁移。即使只改排版也可能阻止迁移。此前已解除订阅的方案仍是本地方案。\n  - 重载配置期间若会话发生冲突，后端会报错。请核对当前状态后再试。成功时返回实际应用的配置。\n- **暂存会话。** 批量暂存时，后端先发送一次更新后的会话列表，再通知客户端关闭各会话，避免旧列表让已暂存的会话重新出现。\n  - **已知问题：** 客户端断线重连时，仍可能重新打开你在其他客户端已暂存的会话。\n- **切换 agent。** 在下一轮对话前再次切换 agent 时，更新后的切换提醒现在能正常保存，不再引发历史记录冲突。\n- **你在提示中新增的图片按服务器收到的原始字节保存。** v6 数据库引用同级 `attachments/` 目录中的文件。旧内联图仍留在 `ref.db` 中。附件文件不会自动回收，请预留磁盘空间。\n  - 在 Windows 上重复添加同一张图片时，会先核验并复用已有的只读文件，不再额外刷盘。新文件仍在改名前后刷盘。不保证硬断电后能恢复。\n  - 升级后，数据库与整个 `attachments/` 目录（含隐藏元数据）须成套备份和恢复。多条消息可能共用同一张图片，请勿单独删除文件。\n  - 原图可能包含位置元数据。发给视觉模型的副本可能经过缩放。若模型可用 `read` 工具且有权读取附件，请求中可能包含该附件在服务端的 `file:` 地址。即使是纯文本模型，也可能看到你在服务器上的用户名和图片摘要。\n- **Web 连接与图片隐私（`ref-web`）。** 使用全权限 Web 密钥登录后，临时 `?server=` 目标改由 `ref-web` 连接，不再由浏览器直连。Web 密钥与后端令牌分开使用。桥接服务繁忙时页面会延迟重试，收到上游超限错误时则停止自动重连。\n  - 浏览器改用同源 GET 请求获取聊天图片。**普通 HTTP 会明文传输图片和取图凭据。** 请使用 HTTPS 并核验证书。`ref-web` 到 `ref-server` 的连接需另行保护，例如使用 SSH 隧道。\n  - 获准访问的上传图片若使用稳定地址，浏览器可将其存入私有缓存。**7 天是缓存新鲜期，不是删除期限。** 撤权或退出登录都无法抹去本地副本。\n- **`ref-web` 和 `ref-gui` 的 Markdown 显示。** 任务列表新增 `[~]`（进行中）和 `[-]`（已取消）。请在标记后加一个空格，在同一行写上任务描述。代码长行可在各自的代码块内横向滚动。\n- **Windows x64 和 ARM64**：Setup 仅供首装。更新请在应用内使用同架构的 `ref-all` ZIP，不要重跑安装器。**Setup 未签名。** 运行或解压前，请对照本版 `SHA256SUMS` 中的同名文件核对 SHA-256。\n  - 已有可用的 Git 和 Git Bash 时直接复用。**没有时，安装器默认下载 [PortableGit](https://github.com/git-for-windows/git/releases/tag/v2.56.1.windows.2)，并将 Git 添加到用户 `PATH`。** 若不想下载，请在*自定义安装*中取消勾选*安装 PortableGit*。安装器从 Git for Windows 官方发布页直接下载，并核验签名和 SHA-256。卸载 ref 会保留 Git、它的用户 `PATH` 项及用户文件。\n- **许可例外**：依 GPLv3 第 7 条给予[附加许可](https://github.com/GDNDZZK/ref/blob/v0.3.0-rc.12/LICENSE.EXCEPTION)，允许 ref 与 Microsoft Visual C++ 运行库一起分发。\n- **未验证**：实机图形界面操作、交互安装、真实跨代升级、硬断电恢复和 SetupLdr 解码器（4.40/4.43）的许可义务。\n\n[第三方声明](https://github.com/GDNDZZK/ref/blob/v0.3.0-rc.12/docs/third-party-notices.md)\n",
+  "assets": [
+    {
+      "name": "ref-all-v0.3.0-rc.12-aarch64-apple-darwin.tar.gz",
+      "size": 76725859,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.12/ref-all-v0.3.0-rc.12-aarch64-apple-darwin.tar.gz",
+      "sha256": "166270590f8e4c7579f5a4e937f7a0715d509b64849d6afc3424a712f5f2f80c"
+    },
+    {
+      "name": "ref-all-v0.3.0-rc.12-aarch64-pc-windows-msvc.zip",
+      "size": 69027088,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.12/ref-all-v0.3.0-rc.12-aarch64-pc-windows-msvc.zip",
+      "sha256": "f597c0dca294d6311ee6505908004fa081ec185fa756ceb875bc74c8ad0582b4"
+    },
+    {
+      "name": "ref-all-v0.3.0-rc.12-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 82932684,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.12/ref-all-v0.3.0-rc.12-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "2e751469b02211353d6a4d523e5bd52eddb02037853e3f5e9a985b7887c91e1c"
+    },
+    {
+      "name": "ref-all-v0.3.0-rc.12-x86_64-apple-darwin.tar.gz",
+      "size": 78763851,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.12/ref-all-v0.3.0-rc.12-x86_64-apple-darwin.tar.gz",
+      "sha256": "c326c7b5b7bfd69509f70aaaaf80f9dd7006d8b8e0425d431e4abe07ae15e9e0"
+    },
+    {
+      "name": "ref-all-v0.3.0-rc.12-x86_64-pc-windows-msvc.zip",
+      "size": 67305947,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.12/ref-all-v0.3.0-rc.12-x86_64-pc-windows-msvc.zip",
+      "sha256": "d5160b60fe318febc1ee5af263c630d601d0ddb9c834aa93159f8e159d2ea770"
+    },
+    {
+      "name": "ref-all-v0.3.0-rc.12-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 84210392,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.12/ref-all-v0.3.0-rc.12-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "1a9787f7d291398c529e9ad70cce18622de78b256b5ffbaa3760bc89b0b74d38"
+    },
+    {
+      "name": "ref-gui-v0.3.0-rc.12-aarch64-apple-darwin.tar.gz",
+      "size": 64620425,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.12/ref-gui-v0.3.0-rc.12-aarch64-apple-darwin.tar.gz",
+      "sha256": "0705b8d36929ed67efd6ac66570bf40c712b9216d4be96d7208fb78f231a2b50"
+    },
+    {
+      "name": "ref-gui-v0.3.0-rc.12-aarch64-pc-windows-msvc.zip",
+      "size": 57162692,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.12/ref-gui-v0.3.0-rc.12-aarch64-pc-windows-msvc.zip",
+      "sha256": "645a4fe296862a8df59a344845be43debc04d7578ebb6bdb27c5408ea80dfbf5"
+    },
+    {
+      "name": "ref-gui-v0.3.0-rc.12-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 70492999,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.12/ref-gui-v0.3.0-rc.12-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "d1046a94a9feb61f29fb96e6d7791ed74bf7639a969ff9cb33b9955001c5ec06"
+    },
+    {
+      "name": "ref-gui-v0.3.0-rc.12-x86_64-apple-darwin.tar.gz",
+      "size": 66505875,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.12/ref-gui-v0.3.0-rc.12-x86_64-apple-darwin.tar.gz",
+      "sha256": "5aee0fcc3df734fa6eee0008b32eb616e402712b77f6d5a6cef2fbb40642da21"
+    },
+    {
+      "name": "ref-gui-v0.3.0-rc.12-x86_64-pc-windows-msvc.zip",
+      "size": 55191239,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.12/ref-gui-v0.3.0-rc.12-x86_64-pc-windows-msvc.zip",
+      "sha256": "f2840fcfa7e15ec184ca14eb3af71d0230759e644d333a2c7036d7d205b49b97"
+    },
+    {
+      "name": "ref-gui-v0.3.0-rc.12-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 71277957,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.12/ref-gui-v0.3.0-rc.12-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "dc5f45d47f9efc99071184562f2beb6b0da608c951b0bc6916745f2d2406d6e6"
+    },
+    {
+      "name": "ref-setup-v0.3.0-rc.12-aarch64-pc-windows-msvc.exe",
+      "size": 71647813,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.12/ref-setup-v0.3.0-rc.12-aarch64-pc-windows-msvc.exe",
+      "sha256": "e0810f4206d935ef0118739b82b14deed9278e5a8caec4f7322fceda35cc57c9"
+    },
+    {
+      "name": "ref-setup-v0.3.0-rc.12-x86_64-pc-windows-msvc.exe",
+      "size": 69963970,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.12/ref-setup-v0.3.0-rc.12-x86_64-pc-windows-msvc.exe",
+      "sha256": "68d8809d036fffba2ca40fe6b1e9707573a3daf63f22b156086bca94061daae8"
+    },
+    {
+      "name": "ref-tui-v0.3.0-rc.12-aarch64-apple-darwin.tar.gz",
+      "size": 17456802,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.12/ref-tui-v0.3.0-rc.12-aarch64-apple-darwin.tar.gz",
+      "sha256": "ea1e688a89cc051a3662172f45d9091c8dcfe079d1d318e4df144b79c53880cc"
+    },
+    {
+      "name": "ref-tui-v0.3.0-rc.12-aarch64-pc-windows-msvc.zip",
+      "size": 17856478,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.12/ref-tui-v0.3.0-rc.12-aarch64-pc-windows-msvc.zip",
+      "sha256": "6a4d66f1b40a1d7f5bb4afbcf90d12e97158f182be6cae2480cf275d054bc646"
+    },
+    {
+      "name": "ref-tui-v0.3.0-rc.12-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 18108548,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.12/ref-tui-v0.3.0-rc.12-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "16776c41e30080ee24222eec5a675fe024ec46405699986a6b0451dadc02b647"
+    },
+    {
+      "name": "ref-tui-v0.3.0-rc.12-x86_64-apple-darwin.tar.gz",
+      "size": 18264862,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.12/ref-tui-v0.3.0-rc.12-x86_64-apple-darwin.tar.gz",
+      "sha256": "4b057c470e5f4deabe239572c4adbd98538717b5eac1cf12ce28d045f5721253"
+    },
+    {
+      "name": "ref-tui-v0.3.0-rc.12-x86_64-pc-windows-msvc.zip",
+      "size": 18912353,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.12/ref-tui-v0.3.0-rc.12-x86_64-pc-windows-msvc.zip",
+      "sha256": "0ddd17931990ba2b723b7bad4dd08930e4244520b9da926d123b6e413744caa6"
+    },
+    {
+      "name": "ref-tui-v0.3.0-rc.12-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 19192032,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.12/ref-tui-v0.3.0-rc.12-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "14d51ffd92f5a0611297028510a07afeffda72b58f9934abdac545db32c5bb59"
+    },
+    {
+      "name": "ref-web-v0.3.0-rc.12-aarch64-apple-darwin.tar.gz",
+      "size": 21920640,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.12/ref-web-v0.3.0-rc.12-aarch64-apple-darwin.tar.gz",
+      "sha256": "e73fdb3ea2a7ea5af0229182898063655546bbc4cf2b499660deb1fd4729202a"
+    },
+    {
+      "name": "ref-web-v0.3.0-rc.12-aarch64-pc-windows-msvc.zip",
+      "size": 22396220,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.12/ref-web-v0.3.0-rc.12-aarch64-pc-windows-msvc.zip",
+      "sha256": "64668ad6c2210b541f91814f458fd2fc3d9eefc1a46360df241d5cce846178f9"
+    },
+    {
+      "name": "ref-web-v0.3.0-rc.12-aarch64-unknown-linux-gnu.tar.gz",
+      "size": 22336235,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.12/ref-web-v0.3.0-rc.12-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "519a376519dc58761e97d324c250c1b6526ac1a1a938837d8bbfdd672d844d31"
+    },
+    {
+      "name": "ref-web-v0.3.0-rc.12-x86_64-apple-darwin.tar.gz",
+      "size": 22879753,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.12/ref-web-v0.3.0-rc.12-x86_64-apple-darwin.tar.gz",
+      "sha256": "4c9244e0c5a561576e96e92f59dde1ec1eaa89d9a25e463a553c70e92bf5514b"
+    },
+    {
+      "name": "ref-web-v0.3.0-rc.12-x86_64-pc-windows-msvc.zip",
+      "size": 23316091,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.12/ref-web-v0.3.0-rc.12-x86_64-pc-windows-msvc.zip",
+      "sha256": "a555069e93b6da8f6b8ed41e2e83520e17f7ff74c30abdc71cc8e691fe0f76cd"
+    },
+    {
+      "name": "ref-web-v0.3.0-rc.12-x86_64-unknown-linux-gnu.tar.gz",
+      "size": 23406227,
+      "url": "https://github.com/GDNDZZK/ref/releases/download/v0.3.0-rc.12/ref-web-v0.3.0-rc.12-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "79475499c0805d88af0fbb0d64c41af171a6f41caeaed0c4f5bee88e280e9f32"
+    }
+  ]
+}
