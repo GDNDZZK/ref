@@ -74,7 +74,13 @@ function observe(): void {
   visible.value = false
   observer?.disconnect()
   observer = undefined
-  if (!paneVisible.value || document.hidden || !root.value) return
+  if (!paneVisible.value || document.hidden || !root.value) {
+    request?.abort()
+    request = undefined
+    ready.value = false
+    failure.value = ''
+    return
+  }
   const batch = new IntersectionObserver((entries) => {
     if (batch !== observer || !paneVisible.value || document.hidden) return
     for (const entry of entries) visible.value = entry.isIntersecting
@@ -90,10 +96,28 @@ watch(
     // Ignore cosmetic rerenders, including while a request is still pending.
     if (shown && wasShown && image.id === previous.id && revision === oldRevision) return
     request?.abort()
-    ready.value = false
-    failure.value = ''
-    if (image.id === previous.id && oldRevision > 0 && revision === 0) return
-    if (shown) void loadPreview()
+    request = undefined
+    const unchanged = image.id === previous.id && revision === oldRevision
+    if (!unchanged) {
+      ready.value = false
+      failure.value = ''
+      if (image.id === previous.id && oldRevision > 0 && revision === 0) return
+    }
+    if (!shown) {
+      if (!paneVisible.value || document.hidden || !ready.value || !session.previewUrl(image.id!)) {
+        ready.value = false
+        failure.value = ''
+      }
+      return
+    }
+    if (unchanged && ready.value && session.previewGeneration === generation) {
+      const controller = new AbortController()
+      if (session.retainPreviewImage(image.id!, controller.signal)) {
+        request = controller
+        return
+      }
+    }
+    void loadPreview()
   },
 )
 

@@ -1168,7 +1168,10 @@ function imageKey(image: ImageRef): string {
 }
 
 const lightboxIndex = computed({
-  get: () => sessionImages.value.findIndex((image) => imageKey(image) === selectedKey.value),
+  get: () => {
+    if (!lightboxOpen.value) return -1
+    return sessionImages.value.findIndex((image) => imageKey(image) === selectedKey.value)
+  },
   set: (index: number) => {
     const image = sessionImages.value[index]
     if (!image) return
@@ -1176,7 +1179,9 @@ const lightboxIndex = computed({
   },
 })
 
-const selectedImage = computed(() => sessionImages.value[lightboxIndex.value])
+const selectedImage = computed(() =>
+  lightboxOpen.value ? sessionImages.value[lightboxIndex.value] : undefined,
+)
 const selectedRevision = computed(() => {
   const id = selectedImage.value?.id
   return id ? props.session.imageRevision(id) : 0
@@ -1202,8 +1207,9 @@ function selectionError({ session, preview, id }: SelectionLease): string | unde
 }
 
 // The lease check belongs to the selection. A thumbnail can renew its shared link.
-const lightboxItems = computed<LightboxItem[]>(() =>
-  sessionImages.value.map((image, index) => {
+const lightboxItems = computed<LightboxItem[]>(() => {
+  if (!lightboxOpen.value) return []
+  return sessionImages.value.map((image, index) => {
     const caption = imageCaption(image) || t('chat.preview.image')
     const lease = selection.value
     if (index !== lightboxIndex.value || !lease || !currentSelection(lease)) return { caption, url: '' }
@@ -1218,8 +1224,8 @@ const lightboxItems = computed<LightboxItem[]>(() =>
       else session.storedFailed(id, url, generation)
     }
     return { url, caption, error, decodeFailed, selectionId }
-  }),
-)
+  })
+})
 
 function releaseSelection(): void {
   selectedRequest?.abort()
@@ -1234,9 +1240,12 @@ function clearLightbox(): void {
   selectedKey.value = undefined
 }
 
-watch(sessionImages, () => {
-  if (!selectedImage.value) clearLightbox()
-})
+watch(
+  () => (lightboxOpen.value ? sessionImages.value : undefined),
+  (list) => {
+    if (list && !selectedImage.value) clearLightbox()
+  },
+)
 watch(
   () => props.session.previewGeneration,
   () => {
@@ -1342,7 +1351,7 @@ provide(imageLightboxKey, {
     const list = sessionImages.value
     const index = list.findIndex((candidate) => imageKey(candidate) === imageKey(target))
     if (index < 0) return
-    lightboxIndex.value = index
+    selectedKey.value = imageKey(list[index]!)
     everOpenedLightbox.value = true
     lightboxOpen.value = true
   },

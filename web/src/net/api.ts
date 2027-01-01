@@ -436,13 +436,13 @@ export class RefApi {
     }
     if (retry) request.web_retry = true
     checkTransport()
-    const started = performance.now()
     const result = await this.callWhole<{ image?: unknown }>(request).catch((error: unknown) => {
       if (error instanceof RefError && error.code) throw error
       throw new RefError('Image unavailable', 'preview_unavailable')
     })
     checkTransport()
-    const link = await acceptLink(info, result?.image, started, retry)
+    const received = performance.now()
+    const link = await acceptLink(info, result?.image, received, retry)
     checkTransport()
     return link
   }

@@ -31,8 +31,14 @@ interface ViewerRequest {
   revision: number
   controller: AbortController
 }
+interface SettledViewer {
+  status: 'ready' | 'failed'
+  id: string
+  generation: number
+  revision: number
+}
 const requests = new Map<Viewer, ViewerRequest>()
-const settled = shallowReactive(new Map<Viewer, 'ready' | 'failed'>())
+const settled = shallowReactive(new Map<Viewer, SettledViewer>())
 const elements = new Map<number, Element>()
 const indices = new WeakMap<Element, number>()
 const visible = new Set<number>()
@@ -41,7 +47,15 @@ let observer: IntersectionObserver | undefined
 function viewerItem(image: ImageRef, viewer: Viewer) {
   const { id } = image
   const generation = session.imageGeneration
-  const status = settled.get(viewer)
+  const entry = settled.get(viewer)
+  const matches =
+    entry !== undefined &&
+    id !== undefined &&
+    entry.id === id &&
+    entry.generation === generation &&
+    entry.revision === session.imageRevision(id) &&
+    bound(id)
+  const status = matches ? entry?.status : undefined
   const url = id && status ? session.storedUrl(id) : undefined
   const code = id ? status && session.storedError(id) : 'preview_unavailable'
   const unavailable = !url && status === 'failed'
@@ -61,6 +75,15 @@ function release(viewer: Viewer): void {
   requests.get(viewer)?.controller.abort()
   requests.delete(viewer)
   settled.delete(viewer)
+}
+
+function detach(viewer: Viewer): void {
+  requests.get(viewer)?.controller.abort()
+  requests.delete(viewer)
+  const entry = settled.get(viewer)
+  if (entry && (entry.status !== 'ready' || !session.storedUrl(entry.id))) {
+    settled.delete(viewer)
+  }
 }
 
 function bound(id: ImageRef['id'] | undefined): boolean {
@@ -92,18 +115,41 @@ async function load(index: number, retry = false, viewer: Viewer = index): Promi
   }
   if (controller.signal.aborted || !viewing(viewer, index) || props.images[index]?.id !== id) return
   if (generation !== session.imageGeneration || revision !== session.imageRevision(id)) return
-  settled.set(viewer, failed ? 'failed' : 'ready')
+  settled.set(viewer, { status: failed ? 'failed' : 'ready', id, generation, revision })
 }
 
 function syncViewer(index: number, viewer: Viewer = index): void {
   const id = props.images[index]?.id
   if (!id || !viewing(viewer, index)) return release(viewer)
+  const generation = session.imageGeneration
+  const revision = session.imageRevision(id)
   const current = requests.get(viewer)
-  if (current?.index === index && current.id === id && current.generation === session.imageGeneration) {
-    const revision = session.imageRevision(id)
+  if (current?.index === index && current.id === id && current.generation === generation) {
     if (current.revision === revision) return
     // Removal forgets a positive revision before the transcript drops the old block.
     if (revision === 0) return release(viewer)
+  }
+  const previous = settled.get(viewer)
+  if (
+    previous?.id === id &&
+    previous.generation === generation &&
+    previous.revision > 0 &&
+    revision === 0
+  ) {
+    return release(viewer)
+  }
+  if (
+    viewer !== 'selection' &&
+    previous?.status === 'ready' &&
+    previous.id === id &&
+    previous.generation === generation &&
+    previous.revision === revision
+  ) {
+    const controller = new AbortController()
+    if (session.retainStoredImage(id, controller.signal)) {
+      requests.set(viewer, { index, id, generation, revision, controller })
+      return
+    }
   }
   void load(index, false, viewer)
 }
@@ -140,7 +186,7 @@ watch(
         else {
           entering.delete(index)
           visible.delete(index)
-          release(index)
+          detach(index)
         }
       }
       for (const index of entering) {
@@ -153,7 +199,9 @@ watch(
     onCleanup(() => {
       batch.disconnect()
       observer = undefined
-      for (const index of visible) release(index)
+      for (const viewer of new Set([...visible, ...requests.keys(), ...settled.keys()])) {
+        release(viewer)
+      }
       visible.clear()
       release('selection')
     })
@@ -174,6 +222,21 @@ watch(
     exposed,
   ],
   () => {
+    for (const viewer of [...settled.keys()]) {
+      if (viewer === 'selection' || visible.has(viewer)) continue
+      const entry = settled.get(viewer)
+      const id = props.images[viewer]?.id
+      if (
+        !entry ||
+        !id ||
+        entry.id !== id ||
+        entry.generation !== session.imageGeneration ||
+        entry.revision !== session.imageRevision(id) ||
+        !bound(id)
+      ) {
+        release(viewer)
+      }
+    }
     for (const index of visible) syncViewer(index)
     const index = open.value
     if (index !== undefined && bound(props.images[index]?.id)) syncViewer(index, 'selection')

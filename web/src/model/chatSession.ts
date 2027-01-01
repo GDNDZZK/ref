@@ -53,6 +53,22 @@ function emptyCompactionStream(): CompactionStreamState {
   return { active: false, text: '', reasoning: '', model: '', note: '' }
 }
 
+function partHasStoredImages(part: Part): boolean {
+  if (part.type === 'image') return Boolean(part.id)
+  if (part.type === 'tool') return Boolean(part.images?.some((image) => Boolean(image.id)))
+  return false
+}
+
+function replacementHasStoredImages(replacement: Message | Part): boolean {
+  if ('parts' in replacement) {
+    return (
+      replacement.parts.some(partHasStoredImages) ||
+      Boolean(replacement.goal_context?.images?.some((image) => Boolean(image.id)))
+    )
+  }
+  return partHasStoredImages(replacement)
+}
+
 export interface ChatSessionDeps {
   api(): RefApi
   notify(level: ToastLevel, text: string): void
@@ -817,6 +833,22 @@ export class ChatSession {
     if (generation === this.imageGeneration) this.images.decodeFailed(id, url)
   }
 
+  retainStoredImage(id: string, signal: AbortSignal): boolean {
+    if (!this.storedImagesEnabled || !this.storedImageBound(id)) return false
+    return this.images.retainViewer(id, signal)
+  }
+
+  retainPreviewImage(id: string, signal: AbortSignal): boolean {
+    const match = MARKDOWN_IMAGE_ID.exec(id)
+    if (!match) return false
+    const mid = match[1]!
+    const known = this.messageImages.get(mid)?.has(id)
+    if (!known || !this.previewsEnabled || !this.transcript.previewText(mid, Number(match[2]))) {
+      return false
+    }
+    return this.previews.retainViewer(id, signal)
+  }
+
   // New viewers always go through load, even if a mounted node still has a URL.
   imageUrl(imageId: string, retry = false, signal?: AbortSignal): Promise<string> {
     const match = MARKDOWN_IMAGE_ID.exec(imageId)
@@ -949,10 +981,11 @@ export class ChatSession {
   private applyReplacement(event: Extract<SessionEvent, { type: 'message' | 'part' }>, now: number): void {
     const mid = event.type === 'message' ? event.message.id : event.message_id
     const index = event.type === 'part' ? event.index : undefined
+    const hasExisting = this.messageImages.has(mid)
     // Transcript mutates parts in place. Only text that survives at the same index
     // and is previewable on both sides can keep its gallery positions.
     const previous = new Map<number, string>()
-    if (this.messageImages.has(mid)) {
+    if (hasExisting) {
       const remember = (part: Part, i: number) => {
         if (part.type !== 'text') return
         const text = this.transcript.previewText(mid, i)
@@ -962,9 +995,11 @@ export class ChatSession {
       else event.message.parts.forEach(remember)
     }
     this.transcript.apply(event, now)
-    this.dropPreviewMessage(mid, index, previous)
+    if (hasExisting) this.dropPreviewMessage(mid, index, previous)
     const replacement = event.type === 'message' ? event.message : event.part
-    this.replaceStoredImages(mid, this.seqOf(mid) !== undefined ? replacement : undefined, index)
+    if (hasExisting || replacementHasStoredImages(replacement)) {
+      this.replaceStoredImages(mid, this.seqOf(mid) !== undefined ? replacement : undefined, index)
+    }
   }
 
   private replaceStoredImages(messageId: string, replacement?: Message | Part, index?: number): void {
@@ -999,12 +1034,23 @@ export class ChatSession {
   }
 
   private dropChangedPreviews(messageId: string, index: number): void {
-    if (!this.gallery.size && !this.messageImages.has(messageId)) return
+    const ids = this.messageImages.get(messageId)
+    if (!ids) return
+    const prefix = `${messageId}:m${index}:`
+    let hasPreview = false
+    for (const id of ids) {
+      if (id.startsWith(prefix)) {
+        hasPreview = true
+        break
+      }
+    }
+    if (!hasPreview) return
     for (const block of this.blocks) {
       if (block.messageId !== messageId || block.kind !== 'markdown' || !block.previewReady) continue
       if (index !== block.partIndex) continue
       if (block.partText !== this.transcript.previewText(messageId, index)) {
         this.dropPreviewMessage(messageId, index)
+        return
       }
     }
   }

@@ -1947,12 +1947,17 @@ describe('ChatView scroll geometry', () => {
         ...thumbs.slice(0, 4).map((target) => ({ target, isIntersecting: false })),
       ])
       await flushPromises()
-      expect(wrapper.findAll('button.thumb img')).toHaveLength(2)
+      expect(wrapper.findAll('button.thumb img')).toHaveLength(4)
+      expect(thumbs[0]!.querySelector('img')).toBeNull()
+      expect(thumbs[1]!.querySelector('img')).toBeNull()
+      expect(thumbs[2]!.querySelector('img')?.src).toBe(imageLink('3').url)
+      expect(thumbs[3]!.querySelector('img')?.src).toBe(imageLink('4').url)
       const fifth = thumbs[4]!
       const sixth = thumbs[5]!
       const enter = observers.get(fifth)!
       enter(false)
       await nextTick()
+      expect(fifth.querySelector('img')?.src).toBe(imageLink('5').url)
       enter(true)
       await flushPromises()
       expect(fifth.querySelector('img')?.src).toBe(imageLink('5').url)
@@ -2342,6 +2347,7 @@ describe('ChatView scroll geometry', () => {
     expect(getImage).toHaveBeenCalledTimes(4)
     observers.get(placeholders[1]!)!(false)
     await nextTick()
+    expect(thumb.querySelector('img')?.src).toBe(imageLink('b').url)
     vi.spyOn(performance, 'now').mockReturnValue(performance.now() + 31_000)
     const fresh = imageLink('c')
     getImage.mockResolvedValue(fresh)
@@ -2368,6 +2374,28 @@ describe('ChatView scroll geometry', () => {
     expect(getImage).toHaveBeenCalledTimes(6)
     wrapper.unmount()
     session.dispose()
+  })
+
+  it('does not rebuild the lightbox gallery index on streaming updates while closed', async () => {
+    const prose = assistantMessage('m', [textPart('![one](a)')], { time_end: 1 })
+    const reply = assistantMessage('m2', [textPart('hello')])
+    const { session, dispose } = await mountImageChat(snapshot([prose, reply]))
+    try {
+      const previewImages = vi.spyOn(session, 'previewImages')
+      const before = session.blocks
+      session.applyEvent({
+        type: 'delta',
+        message_id: 'm2',
+        index: 0,
+        delta: { type: 'text', text: ' world' },
+      })
+      session.applyEvent({ type: 'part', message_id: 'm2', index: 0, part: textPart('hello world!') })
+      await vi.waitFor(() => expect(session.blocks).not.toBe(before))
+      await flushPromises()
+      expect(previewImages).not.toHaveBeenCalled()
+    } finally {
+      dispose()
+    }
   })
 
   it.each<Activity>(['thinking', 'running', 'compacting', 'waiting_permission', 'waiting_question', 'idle'])(

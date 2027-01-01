@@ -7,6 +7,11 @@ import type { ImageLink } from '../net/imageGet.ts'
 
 const MIB = 1024 * 1024
 const MAX_ACTIVE = 2
+const TRANSIENT_BACKOFF_MS = [1_500, 3_000, 6_000] as const
+
+function isTransientFailure(code: string): boolean {
+  return code === 'preview_busy' || code === 'preview_timeout'
+}
 
 export function markdownImageId(messageId: string, partIndex: number, src: string): string {
   const digest = bytesToHex(sha256(new TextEncoder().encode(src)))
@@ -46,11 +51,17 @@ class Queue {
 
 const queues = new WeakMap<RefApi, Queue>()
 
+interface Failure {
+  code: string
+  attempts: number
+  retryAfter?: number
+}
+
 interface Pending {
   controller: AbortController
   promise: Promise<ImageLink>
   retry: boolean
-  priorFailure?: string
+  priorFailure?: Failure
   viewers: number
   started: boolean
 }
@@ -58,7 +69,7 @@ interface Pending {
 export class ImagePreviews {
   private readonly pending = new Map<string, Pending>()
   private readonly links = shallowReactive(new Map<string, ImageLink>())
-  private readonly failures = shallowReactive(new Map<string, string>())
+  private readonly failures = shallowReactive(new Map<string, Failure>())
   private readonly active = new Map<string, Set<AbortSignal>>()
   private readonly capacity: number
   private readonly maxBytes: number
@@ -75,13 +86,21 @@ export class ImagePreviews {
   }
 
   error(id: string): string | undefined {
-    return this.failures.get(id)
+    return this.failures.get(id)?.code
   }
 
   decodeFailed(id: string, url: string): void {
     if (this.url(id) !== url) return
     this.removeLink(id)
-    this.failures.set(id, 'preview_unavailable')
+    this.failures.set(id, { code: 'preview_unavailable', attempts: 1 })
+  }
+
+  retainViewer(id: string, signal: AbortSignal): boolean {
+    if (signal.aborted) return false
+    const cached = this.links.get(id)
+    if (!cached || performance.now() >= cached.expiresAt) return false
+    this.retain(id, signal)
+    return true
   }
 
   private retain(id: string, signal: AbortSignal): void {
@@ -108,7 +127,7 @@ export class ImagePreviews {
     if (job.viewers !== 0 || this.active.has(id)) return
     this.pending.delete(id)
     job.controller.abort()
-    if (job.retry && job.priorFailure !== undefined && !this.pending.has(id) && !this.failures.has(id)) {
+    if (job.priorFailure !== undefined && !this.pending.has(id) && !this.failures.has(id)) {
       this.failures.set(id, job.priorFailure)
     }
   }
@@ -154,8 +173,9 @@ export class ImagePreviews {
     if (signal?.aborted) return Promise.reject(signal.reason)
     if (signal) this.retain(id, signal)
     const failure = this.failures.get(id)
-    if (retry) this.failures.delete(id)
-    else if (failure) return Promise.reject(new RefError('Preview failed', failure))
+    const backoffElapsed = failure?.retryAfter !== undefined && performance.now() >= failure.retryAfter
+    if (retry || backoffElapsed) this.failures.delete(id)
+    else if (failure) return Promise.reject(new RefError('Preview failed', failure.code))
     const cached = this.links.get(id)
     if (!retry && cached && performance.now() < cached.expiresAt) return Promise.resolve(cached.url)
     if (cached) this.removeLink(id)
@@ -165,8 +185,11 @@ export class ImagePreviews {
       pending.controller.abort()
       this.pending.delete(id)
     }
-    const job = this.pending.get(id) ?? this.schedule(api, sid, id, retry)
-    if (retry && failure !== undefined && job.priorFailure === undefined) job.priorFailure = failure
+    const priorAttempts = !retry && backoffElapsed && failure ? failure.attempts : 0
+    const job = this.pending.get(id) ?? this.schedule(api, sid, id, retry, priorAttempts)
+    if ((retry || backoffElapsed) && failure !== undefined && job.priorFailure === undefined) {
+      job.priorFailure = failure
+    }
     job.viewers++
     const url = job.promise.then((link) => {
       job.controller.signal.throwIfAborted()
@@ -181,7 +204,7 @@ export class ImagePreviews {
     return url.finally(() => signal.removeEventListener('abort', leave))
   }
 
-  private schedule(api: RefApi, sid: string, id: string, retry: boolean): Pending {
+  private schedule(api: RefApi, sid: string, id: string, retry: boolean, priorAttempts: number): Pending {
     let queue = queues.get(api)
     if (!queue) {
       queue = new Queue()
@@ -205,8 +228,11 @@ export class ImagePreviews {
       .catch((error: unknown) => {
         signal.throwIfAborted()
         this.pending.delete(id)
-        const code = error instanceof RefError ? error.code : undefined
-        this.failures.set(id, code ?? 'preview_unavailable')
+        const code = (error instanceof RefError ? error.code : undefined) ?? 'preview_unavailable'
+        const attempts = priorAttempts + 1
+        const delay = TRANSIENT_BACKOFF_MS[Math.min(attempts - 1, TRANSIENT_BACKOFF_MS.length - 1)]!
+        const retryAfter = isTransientFailure(code) ? performance.now() + delay : undefined
+        this.failures.set(id, { code, attempts, ...(retryAfter !== undefined ? { retryAfter } : {}) })
         throw error
       })
     const job = Object.assign(state, { promise })

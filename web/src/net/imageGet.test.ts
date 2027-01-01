@@ -174,18 +174,22 @@ describe('image GET', () => {
     expect(fetch).toHaveBeenCalledOnce()
   })
 
-  it('deducts RPC and binding latency from the lease', async () => {
+  it('starts the lease when the RPC reply arrives and still deducts binding latency', async () => {
     const now = vi.spyOn(performance, 'now').mockReturnValue(0)
-    const { api, fetch } = setup()
-    const slow = api.getImage('s', 'a')
-    now.mockReturnValue(29_500)
-    await expect(slow).rejects.toMatchObject({ code: 'preview_unavailable' })
-    expect(fetch).not.toHaveBeenCalled()
+    const { api, fetch, connection } = setup()
+    connection.request.mockImplementationOnce(async () => {
+      now.mockReturnValue(40_000)
+      return { image }
+    })
+    const delayed = await api.getImage('s', 'a')
+    expect(delayed).toEqual({ url: base + image.object, mime: image.mime, size: 1024, expiresAt: 69_000 })
+    expect(fetch).toHaveBeenCalledOnce()
+
     fetch.mockImplementationOnce(async () => {
-      now.mockReturnValue(60_000)
+      now.mockReturnValue(70_000)
       return { status: 204 }
     })
-    await expect(api.getImage('s', 'a')).rejects.toMatchObject({ code: 'preview_unavailable' })
-    expect(fetch).toHaveBeenCalledOnce()
+    await expect(api.getImage('s', 'a', true)).rejects.toMatchObject({ code: 'preview_unavailable' })
+    expect(fetch).toHaveBeenCalledTimes(2)
   })
 })

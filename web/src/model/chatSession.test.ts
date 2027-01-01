@@ -995,6 +995,56 @@ describe('ChatSession', () => {
     }
   })
 
+  it('backs off transient image errors and retains cached viewers', async (): Promise<void> => {
+    const now = vi.spyOn(performance, 'now').mockReturnValue(1_000)
+    const { api, session } = setup()
+    const message = assistantMessage('m', [textPart('![](a)')], { time_end: 1 })
+    api.attach.mockResolvedValue(snapshot([pictureMessage('u'), message]))
+    const getImage = vi.fn()
+    Object.assign(api, { getImage })
+    try {
+      await session.attach(true)
+      const stored = 'u:1:0'
+      const preview = markdownImageId('m', 0, 'a')
+      const loadPreview = (retry = false) => session.markdownImageUrl('m', 0, 'a', retry)
+      getImage
+        .mockRejectedValueOnce(new RefError('busy', 'preview_busy'))
+        .mockRejectedValueOnce(new RefError('slow', 'preview_timeout'))
+        .mockResolvedValueOnce({ ...link('a'), expiresAt: 35_000 })
+      await expect(session.imageUrl(stored)).rejects.toMatchObject({ code: 'preview_busy' })
+      await expect(session.imageUrl(stored)).rejects.toMatchObject({ code: 'preview_busy' })
+      expect(getImage).toHaveBeenCalledTimes(1)
+
+      now.mockReturnValue(2_500)
+      await expect(session.imageUrl(stored)).rejects.toMatchObject({ code: 'preview_timeout' })
+      expect(getImage).toHaveBeenCalledTimes(2)
+      now.mockReturnValue(5_499)
+      await expect(session.imageUrl(stored)).rejects.toMatchObject({ code: 'preview_timeout' })
+      expect(getImage).toHaveBeenCalledTimes(2)
+
+      now.mockReturnValue(5_500)
+      expect(await session.imageUrl(stored)).toBe(link('a').url)
+      expect(getImage).toHaveBeenCalledTimes(3)
+      const viewer = new AbortController()
+      expect(session.retainStoredImage(stored, viewer.signal)).toBe(true)
+      now.mockReturnValue(35_000)
+      expect(session.retainStoredImage(stored, new AbortController().signal)).toBe(false)
+      viewer.abort()
+
+      getImage.mockRejectedValueOnce(new RefError('missing', 'attachment_missing'))
+      await expect(loadPreview()).rejects.toMatchObject({ code: 'attachment_missing' })
+      now.mockReturnValue(100_000)
+      await expect(loadPreview()).rejects.toMatchObject({ code: 'attachment_missing' })
+      expect(getImage).toHaveBeenCalledTimes(4)
+      getImage.mockResolvedValueOnce({ ...link('b'), expiresAt: 130_000 })
+      expect(await loadPreview(true)).toBe(link('b').url)
+      expect(session.retainPreviewImage(preview, new AbortController().signal)).toBe(true)
+    } finally {
+      now.mockRestore()
+      session.dispose()
+    }
+  })
+
   it('invalidates only the affected tool, goal, queued or message links on replacement', async () => {
     const { api, session } = setup()
     const stub = (id: string) => ({ id, mime: 'image/png', data: '', size: 12 })
