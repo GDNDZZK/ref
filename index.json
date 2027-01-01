@@ -1,9 +1,15 @@
 {
   "schema_version": 1,
-  "generated_at": "2027-01-01T05:36:49Z",
+  "generated_at": "2027-01-01T20:59:46Z",
   "latest_stable": "v0.2.8",
-  "latest_all": "v0.3.0-rc.12",
+  "latest_all": "v0.3.0-rc.13",
   "releases": [
+    {
+      "tag": "v0.3.0-rc.13",
+      "prerelease": true,
+      "published_at": "2027-01-01T20:59:20Z",
+      "path": "releases/0/3/0/rc.13.json"
+    },
     {
       "tag": "v0.3.0-rc.12",
       "prerelease": true,
