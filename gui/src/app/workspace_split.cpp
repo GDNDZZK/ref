@@ -3,6 +3,8 @@
 
 #include "workspace/toast_text.h"
 
+#include <QPointer>
+
 #include <algorithm>
 #include <optional>
 #include <utility>
@@ -387,7 +389,7 @@ void Workspace::syncTiles()
 	for(ChatSession* tile : m_tiles.tiles())
 	{
 		const QString id = tile->sessionId();
-		if(!tile->isAttached() && !m_tileAttaching.contains(id) && !m_tileAttachQueue.contains(id))
+		if(!tile->isAttached() && !tile->isAttaching() && id != m_zoomed && !m_tileAttaching.contains(id) && !m_tileAttachQueue.contains(id))
 		{
 			m_tileAttachQueue.append(id);
 		}
@@ -444,12 +446,12 @@ void Workspace::drainTileAttachQueue()
 	while(m_split && m_tileAttaching.size() < MaxConcurrentTileAttaches && !m_tileAttachQueue.isEmpty())
 	{
 		const QString id = m_tileAttachQueue.takeFirst();
-		if(m_tiles.indexOf(id) < 0 || m_leaving.contains(id) || m_tileAttaching.contains(id))
+		if(m_tiles.indexOf(id) < 0 || m_leaving.contains(id) || id == m_zoomed || m_tileAttaching.contains(id))
 		{
 			continue;
 		}
 		ChatSession* tile = findSession(id);
-		if(tile == nullptr || tile->isAttached())
+		if(tile == nullptr || tile->isAttached() || tile->isAttaching())
 		{
 			continue;
 		}
@@ -459,10 +461,39 @@ void Workspace::drainTileAttachQueue()
 
 QCoro::Task<> Workspace::attachTile(ChatSession* tile)
 {
+	const QPointer<Workspace> self(this);
+	const QPointer<ChatSession> tilePtr(tile);
 	const QString id = tile->sessionId();
 	m_tileAttaching.insert(id);
-	const Result<void> attached = co_await tile->attach(false);
+	const auto stillCurrent = [self, id, tilePtr]() {
+		return self && self->m_split && self->m_tiles.indexOf(id) >= 0 && self->m_zoomed != id
+		       && !self->m_leaving.contains(id) && self->m_chats.value(id) == tilePtr;
+	};
+	const Result<void> attached = co_await tile->attach(false, std::nullopt, stillCurrent);
+	if(!self)
+	{
+		co_return;
+	}
 	m_tileAttaching.remove(id);
+	if(!stillCurrent())
+	{
+		drainTileAttachQueue();
+		if(attached && m_connection.isConnected())
+		{
+			const bool stillNeeded = (m_current != nullptr && m_current->sessionId() == id)
+			                         || (m_split && m_tiles.indexOf(id) >= 0 && !m_leaving.contains(id))
+			                         || (tilePtr && tilePtr->isAttaching());
+			if(!stillNeeded && !m_leaving.contains(id))
+			{
+				const Result<void> detached = co_await m_connection.backend().client().detach(id);
+				if(self)
+				{
+					logDropped(detached, "detach"_L1, id);
+				}
+			}
+		}
+		co_return;
+	}
 	if(!attached)
 	{
 		toast(refgui::workspace::ToastLevel::Error, refgui::workspace::toastText(u"%1: %2"_s.arg(nameOf(id), refgui::workspace::oneLine(attached.error()))));
