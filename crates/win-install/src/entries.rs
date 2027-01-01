@@ -832,7 +832,10 @@ impl Shortcut {
     // The receipt binds the verified target, working directory and zero arguments
     // to these exact bytes. Never let Shell parse a user replacement.
     fn matches(&self, node: &Node) -> R<bool> {
-        let same_path = self.path.as_os_str().eq_ignore_ascii_case(node.path().as_os_str());
+        let same_path = self
+            .path
+            .as_os_str()
+            .eq_ignore_ascii_case(node.path().as_os_str());
         if !same_path || node.is_dir() || self.id != node.id() {
             return Ok(false);
         }
@@ -1421,8 +1424,7 @@ mod tests {
             cut[range.clone()].copy_from_slice(&image[range]);
             let seal_prefix = before.receipt.selection.is_some()
                 && sealed_before.has_prefix(&cut[start + 1..start + len])?;
-            if !before.receipt.committed
-                || (needs_new_object && len < receipt_end && !seal_prefix)
+            if !before.receipt.committed || (needs_new_object && len < receipt_end && !seal_prefix)
             {
                 rejected(&cut);
                 continue;

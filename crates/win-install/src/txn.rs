@@ -448,9 +448,9 @@ impl State {
                 }
                 tx.validate(self.current.as_ref(), false)
             }
-            Garbage::Helper { tx_id, .. } => prove(
-                self.phase == Ready && self.last.as_ref().is_some_and(|o| o.tx_id == *tx_id),
-            ),
+            Garbage::Helper { tx_id, .. } => {
+                prove(self.phase == Ready && self.last.as_ref().is_some_and(|o| o.tx_id == *tx_id))
+            }
         }
     }
 
@@ -853,7 +853,12 @@ pub fn cache(root: &Locked, mut work: Workspace) -> R<()> {
     let mut state = load(root)?;
     ensure(state.phase == Phase::Ready)?;
     if work.cached {
-        ensure(state.cache.as_ref().is_some_and(|tx| tx.tx_id == work.tx_id))?;
+        ensure(
+            state
+                .cache
+                .as_ref()
+                .is_some_and(|tx| tx.tx_id == work.tx_id),
+        )?;
         inspect_work(&mut work)?;
         return Ok(());
     }

@@ -763,7 +763,8 @@ fn open_portable_entry(path: &Path, delete: bool) -> R<Option<(File, FileId, boo
         return Err(unsafe_path("reparse point"));
     }
     let meta = info!(&file, FileStandardInfo, FILE_STANDARD_INFO);
-    Ok(Some((file, file_id(&file)?, meta.Directory)))
+    let id = file_id(&file)?;
+    Ok(Some((file, id, meta.Directory)))
 }
 
 pub(crate) fn portable_id(path: &Path) -> R<Option<FileId>> {
@@ -865,8 +866,8 @@ pub(crate) fn walk_portable(path: &Path) -> R<Vec<PortableItem>> {
         let rel = parent_rel.join(name);
         let full = path.join(&rel);
         check_portable_limit(items.len(), &rel, &full)?;
-        let (file, id, dir) =
-            open_portable_entry(&full, false)?.ok_or_else(|| conflict("portable item disappeared"))?;
+        let (file, id, dir) = open_portable_entry(&full, false)?
+            .ok_or_else(|| conflict("portable item disappeared"))?;
         if dir && has_control_child(&full)? {
             return Err(unsafe_path("installation marker"));
         }
@@ -1500,7 +1501,10 @@ mod tests {
         drop(handle);
         // Normal opens follow ancestor junctions cleanly.
         let via_junction = get(&link.join("sentinel"), Mode::Read);
-        assert_eq!(via_junction.id(), get(&outside.join("sentinel"), Mode::Read).id());
+        assert_eq!(
+            via_junction.id(),
+            get(&outside.join("sentinel"), Mode::Read).id()
+        );
         drop(via_junction);
         // Portable scratch traversal still refuses to follow a junction into external trees.
         assert!(walk_portable(&root).is_err());

@@ -130,12 +130,7 @@ function syncViewer(index: number, viewer: Viewer = index): void {
     if (revision === 0) return release(viewer)
   }
   const previous = settled.get(viewer)
-  if (
-    previous?.id === id &&
-    previous.generation === generation &&
-    previous.revision > 0 &&
-    revision === 0
-  ) {
+  if (previous?.id === id && previous.generation === generation && previous.revision > 0 && revision === 0) {
     return release(viewer)
   }
   if (

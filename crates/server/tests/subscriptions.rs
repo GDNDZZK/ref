@@ -711,7 +711,12 @@ async fn registered_symlink_profile_works_and_escape_warns() {
     .unwrap();
     assert_eq!(listed.selected_file, "ref.json");
     assert!(listed.files.iter().any(|f| f.file == "ref.json"));
-    assert!(listed.files.iter().any(|f| f.file == "profiles/linked.json"));
+    assert!(
+        listed
+            .files
+            .iter()
+            .any(|f| f.file == "profiles/linked.json")
+    );
     assert!(
         listed.warnings.iter().any(|w| w.contains("../escape.json")),
         "{:?}",
@@ -2567,12 +2572,22 @@ async fn rc11_subscription_migration_starts_without_pins() {
         // Without a trusted baseline, reset-to-remote must never fabricate a result.
         rejected(&hub, &conn, reset_all(&got), ERR_CONFIG_UNAVAILABLE, "rc11").await;
         if expected == EditStatus::Damaged {
-            rejected(&hub, &conn, save(&got, raw, vec![]), ERR_CONFIG_UNAVAILABLE, "rc11").await;
+            rejected(
+                &hub,
+                &conn,
+                save(&got, raw, vec![]),
+                ERR_CONFIG_UNAVAILABLE,
+                "rc11",
+            )
+            .await;
             assert!(before == disk(&cfg));
         } else {
             // Drifted rc.11 subscriptions allow explicit local save while keeping the subscription.
             let saved = info(call(&hub, &conn, save(&got, raw, vec![])).await);
-            assert_eq!(saved.subscription_edits.as_ref().unwrap().status, EditStatus::Drift);
+            assert_eq!(
+                saved.subscription_edits.as_ref().unwrap().status,
+                EditStatus::Drift
+            );
         }
     }
 

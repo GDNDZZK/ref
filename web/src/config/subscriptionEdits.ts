@@ -412,9 +412,7 @@ export function saveRow(
 }
 
 export type PreviewDecision =
-  | { kind: 'reject' }
-  | { kind: 'apply' }
-  | { kind: 'confirm'; hidden: number; visible: number }
+  { kind: 'reject' } | { kind: 'apply' } | { kind: 'confirm'; hidden: number; visible: number }
 
 const reject: PreviewDecision = { kind: 'reject' }
 const apply: PreviewDecision = { kind: 'apply' }

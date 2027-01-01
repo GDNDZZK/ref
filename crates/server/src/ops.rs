@@ -780,6 +780,7 @@ async fn close_inner<'a>(
     batch: Option<&mut CloseBatch<'a>>,
     stash: Option<String>,
 ) -> Result<(), String> {
+    {
         let mut st = s.lock();
         can_close(hub, s, &st, owner, peer)?;
         crate::engine::abort_locked(hub, s, &mut st, true);

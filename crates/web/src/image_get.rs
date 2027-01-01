@@ -654,14 +654,18 @@ impl ImageStore {
             if !candidate.stable {
                 return None;
             }
-            tunnel.objects.get(&candidate.object)?.iter().find_map(|key| {
-                let grant = tunnel.member(&candidate.object, key)?;
-                grant
-                    .lease
-                    .as_ref()
-                    .filter(|(_, expires)| *expires > now)
-                    .map(|(bytes, _)| bytes.clone())
-            })
+            tunnel
+                .objects
+                .get(&candidate.object)?
+                .iter()
+                .find_map(|key| {
+                    let grant = tunnel.member(&candidate.object, key)?;
+                    grant
+                        .lease
+                        .as_ref()
+                        .filter(|(_, expires)| *expires > now)
+                        .map(|(bytes, _)| bytes.clone())
+                })
         });
         let code = BindCode {
             key: generation.key.clone(),
@@ -1173,7 +1177,10 @@ mod tests {
         store.close(&spare);
         assert_eq!(store.codes.available_permits(), 4096);
         assert_eq!(store.keys.available_permits(), 4096);
-        assert_eq!(available(&store.budget), (GLOBAL_MAX_OBJECTS, GLOBAL_MAX_BYTES));
+        assert_eq!(
+            available(&store.budget),
+            (GLOBAL_MAX_OBJECTS, GLOBAL_MAX_BYTES)
+        );
     }
 
     fn object_capacity() {
@@ -1197,7 +1204,10 @@ mod tests {
             );
             store.prune(Instant::now());
             let local = available(&tunnel_lock(&store, &scope).lock().unwrap().budget);
-            assert_eq!(local, (0, TUNNEL_MAX_BYTES - TUNNEL_MAX_OBJECTS * PNG.len()));
+            assert_eq!(
+                local,
+                (0, TUNNEL_MAX_BYTES - TUNNEL_MAX_OBJECTS * PNG.len())
+            );
             assert_eq!(
                 available(&store.budget),
                 (
@@ -1221,10 +1231,16 @@ mod tests {
         store.invalidate(first, None, None, Some(0));
         drop(bytes);
         let local = || available(&tunnel_lock(&store, first).lock().unwrap().budget);
-        assert_eq!(local(), (0, TUNNEL_MAX_BYTES - TUNNEL_MAX_OBJECTS * PNG.len()));
+        assert_eq!(
+            local(),
+            (0, TUNNEL_MAX_BYTES - TUNNEL_MAX_OBJECTS * PNG.len())
+        );
         rolled_back(&store, &next, png(), ImageError::Busy);
         drop(fragment);
-        assert_eq!(local(), (1, TUNNEL_MAX_BYTES - (TUNNEL_MAX_OBJECTS - 1) * PNG.len()));
+        assert_eq!(
+            local(),
+            (1, TUNNEL_MAX_BYTES - (TUNNEL_MAX_OBJECTS - 1) * PNG.len())
+        );
         assert_eq!(
             available(&store.budget),
             (1, GLOBAL_MAX_BYTES - (GLOBAL_MAX_OBJECTS - 1) * PNG.len())
@@ -1238,7 +1254,10 @@ mod tests {
             store.close(&scope);
         }
         store.close(&spare);
-        assert_eq!(available(&store.budget), (GLOBAL_MAX_OBJECTS, GLOBAL_MAX_BYTES));
+        assert_eq!(
+            available(&store.budget),
+            (GLOBAL_MAX_OBJECTS, GLOBAL_MAX_BYTES)
+        );
     }
 
     fn byte_capacity() {
@@ -1263,7 +1282,12 @@ mod tests {
                 need -= chunk;
             }
             let pool = if mib == 192 {
-                tunnel_lock(&store, &scope).lock().unwrap().budget.bytes.clone()
+                tunnel_lock(&store, &scope)
+                    .lock()
+                    .unwrap()
+                    .budget
+                    .bytes
+                    .clone()
             } else {
                 store.budget.bytes.clone()
             };
@@ -1303,7 +1327,10 @@ mod tests {
         for scope in scopes {
             store.close(&scope);
         }
-        assert_eq!(available(&store.budget), (GLOBAL_MAX_OBJECTS, GLOBAL_MAX_BYTES));
+        assert_eq!(
+            available(&store.budget),
+            (GLOBAL_MAX_OBJECTS, GLOBAL_MAX_BYTES)
+        );
     }
 
     fn grant<'a>(t: &'a Tunnel, link: &Link) -> &'a Grant {
@@ -1497,7 +1524,10 @@ mod tests {
             (GLOBAL_MAX_OBJECTS - 1, GLOBAL_MAX_BYTES - PNG.len())
         );
         drop(slow);
-        assert_eq!(available(&store.budget), (GLOBAL_MAX_OBJECTS, GLOBAL_MAX_BYTES));
+        assert_eq!(
+            available(&store.budget),
+            (GLOBAL_MAX_OBJECTS, GLOBAL_MAX_BYTES)
+        );
 
         // A conflicting occupied address must not destroy the retry snapshot.
         let stable = issue(&next("a")).unwrap();
@@ -1530,7 +1560,10 @@ mod tests {
         let mut t = lock.lock().unwrap();
         assert!(!t.objects.contains_key(&random.object));
         assert!(t.bind(&random.bind, ORIGIN, Instant::now()).is_none());
-        assert_eq!(available(&t.budget), (TUNNEL_MAX_OBJECTS - 1, TUNNEL_MAX_BYTES - PNG.len()));
+        assert_eq!(
+            available(&t.budget),
+            (TUNNEL_MAX_OBJECTS - 1, TUNNEL_MAX_BYTES - PNG.len())
+        );
     }
 
     fn synthetic_expiry_edges() {
@@ -1676,7 +1709,11 @@ mod tests {
             let mut t = lock.lock().unwrap();
             let cookie = t.bind(&first.bind, ORIGIN, Instant::now()).unwrap();
             let code: [u8; 32] = Sha256::digest(&link.bind).into();
-            (cookie, grant(&t, &link).etag.clone(), t.codes[&code].expires)
+            (
+                cookie,
+                grant(&t, &link).etag.clone(),
+                t.codes[&code].expires,
+            )
         };
         let deadlines = || {
             let lock = tunnel_lock(&store, &scope);
@@ -1751,7 +1788,10 @@ mod tests {
         tunnel_lock(&store, &scope).lock().unwrap().budget = Budget::new(1, PNG.len());
         let first = store.prepare(&request(&store, &scope, 0), png()).unwrap();
         assert_eq!(available(&store.budget), (0, 0));
-        assert_eq!(available(&tunnel_lock(&store, &scope).lock().unwrap().budget), (0, 0));
+        assert_eq!(
+            available(&tunnel_lock(&store, &scope).lock().unwrap().budget),
+            (0, 0)
+        );
         // Renewing the same live image at 100% full budget must succeed without double-charging.
         let renewed = store.prepare(&request(&store, &scope, 0), png()).unwrap();
         assert_eq!(renewed.object, first.object);
@@ -1825,7 +1865,9 @@ mod tests {
         let scope = store.open(ORIGIN.into(), false);
         let other_scope = store.open(ORIGIN.into(), false);
         let issue = || store.prepare(&request(&store, &scope, 0), png()).unwrap();
-        let other_link = store.prepare(&request(&store, &other_scope, 0), png()).unwrap();
+        let other_link = store
+            .prepare(&request(&store, &other_scope, 0), png())
+            .unwrap();
         let other_cookie = {
             let lock = tunnel_lock(&store, &other_scope);
             let mut t = lock.lock().unwrap();
@@ -1887,7 +1929,10 @@ mod tests {
             .header(header::CONTENT_TYPE, "application/json; charset=utf-8")
             .body(Body::from(format!(r#"{{"bind":"{}"}}"#, link.bind)))
             .unwrap();
-        assert_eq!(bind(State(state.clone()), cross_bind).await.status(), StatusCode::NOT_FOUND);
+        assert_eq!(
+            bind(State(state.clone()), cross_bind).await.status(),
+            StatusCode::NOT_FOUND
+        );
 
         let tag = {
             let lock = tunnel_lock(&store, &scope);
@@ -1905,7 +1950,10 @@ mod tests {
             .header(header::COOKIE, format!("{other_pair}; {cookie}"))
             .body(Body::empty())
             .unwrap();
-        assert_eq!(serve(State(state.clone()), multi_line).await.status(), StatusCode::OK);
+        assert_eq!(
+            serve(State(state.clone()), multi_line).await.status(),
+            StatusCode::OK
+        );
 
         // Conditional GET returns 304 with ETag.
         let cond = axum::http::Request::builder()
@@ -1928,7 +1976,10 @@ mod tests {
             .header(header::COOKIE, cookie.as_str())
             .body(Body::empty())
             .unwrap();
-        assert_eq!(serve(State(state.clone()), dup_lines).await.status(), StatusCode::NOT_FOUND);
+        assert_eq!(
+            serve(State(state.clone()), dup_lines).await.status(),
+            StatusCode::NOT_FOUND
+        );
 
         for bad_cookie in [
             format!("{cookie}; {cookie}"),
@@ -1942,7 +1993,10 @@ mod tests {
                 .header(header::COOKIE, bad_cookie.as_str())
                 .body(Body::empty())
                 .unwrap();
-            assert_eq!(serve(State(state.clone()), req).await.status(), StatusCode::NOT_FOUND);
+            assert_eq!(
+                serve(State(state.clone()), req).await.status(),
+                StatusCode::NOT_FOUND
+            );
         }
         let cross_get = axum::http::Request::builder()
             .uri(&url)
@@ -1951,7 +2005,10 @@ mod tests {
             .header(header::COOKIE, cookie.as_str())
             .body(Body::empty())
             .unwrap();
-        assert_eq!(serve(State(state.clone()), cross_get).await.status(), StatusCode::NOT_FOUND);
+        assert_eq!(
+            serve(State(state.clone()), cross_get).await.status(),
+            StatusCode::NOT_FOUND
+        );
     }
 
     #[test]
